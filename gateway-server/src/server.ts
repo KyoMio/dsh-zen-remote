@@ -3,6 +3,7 @@
 import http from 'node:http';
 import { IncomingMessage, ServerResponse } from 'node:http';
 
+import type { GatewayIceServer } from './config.js';
 import {
   bindRequestTrustedProxies,
   buildAuthRoutes,
@@ -93,6 +94,10 @@ export interface GatewayApiServerOptions {
   masterKey: Buffer;
   /** 对外可达基础 URL；缺省时 joinUri 取请求 Host 头 */
   publicUrl?: string;
+  /** Optional public STUN hostname/IP fallback when consoleHost is null */
+  publicStunHost?: string;
+  /** Optional static ICE/TURN server entries for hosted PWA assignments */
+  iceServers?: readonly GatewayIceServer[];
   /** GC-6a 只读运行态元信息（/admin/runtime 展示与安全告警）；缺省按保守值呈现 */
   runtimeMeta?: GatewayRuntimeMeta;
   /** PG-5 运行时统计注入（在线设备数 / 实时中转速率）；缺省全 0 */
@@ -213,6 +218,8 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
   const config: ApiServerConfig = {
     publicUrl: options.publicUrl,
     runtimeMeta: options.runtimeMeta,
+    ...(options.publicStunHost !== undefined ? { publicStunHost: options.publicStunHost } : {}),
+    ...(options.iceServers !== undefined ? { iceServers: options.iceServers } : {}),
   };
   let cachedSettings: ExtendedSystemSettings | null = null;
   let cachedSettingsAt = 0;
