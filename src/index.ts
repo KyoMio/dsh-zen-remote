@@ -2240,10 +2240,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                       ...(typeof body.authCookie === 'string' && body.authCookie !== '' ? { authCookie: body.authCookie } : {}),
                     }
                     const out = await servingHostedDirectSignal(reqPayload)
-                    if (!out.ok) {
+                    const capReached = !out.ok && out.reason === 'session-cap-reached'
+                    if (!out.ok && !capReached && out.reason !== 'datachannel-unavailable') {
                       telemetryClient.recordError({ subsystem: 'hosted_webrtc', errorCode: 'webrtc_failed', httpStatus: 400 })
                     }
-                    responseJson(res, out.ok ? 200 : 400, out)
+                    responseJson(res, out.ok ? 200 : (capReached ? 503 : 400), out)
                     return
                   }
                   const grant = typeof body.grant === 'string' ? body.grant : ''
