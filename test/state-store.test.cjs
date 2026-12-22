@@ -465,7 +465,8 @@ test('ensurePeerIdentity: an existing legal serverId is never overwritten by the
   writeStateFile(file, () => ({ version: 1, serverId: 'abcd1234' }))
 
   const identity = ensurePeerIdentity(file)
-  assert.equal(identity.nodeId, identity.nodeId)
+  assert.equal(identity.nodeId, readStateFile(file).peerIdentity.nodeId, 'the generated nodeId is persisted on disk')
+  assert.equal(peerCrypto.verifySelfCertifyingNodeId(identity.nodeId, identity.publicKeyHex), true, 'the generated identity is self-certifying')
   assert.notEqual(identity.nodeId, 'abcd1234', 'the fresh nodeId has no reason to equal the old serverId')
   assert.equal(identity.serverId, 'abcd1234', 'the OLD serverId is preserved')
   assert.equal(readStateFile(file).serverId, 'abcd1234', 'and on disk too')

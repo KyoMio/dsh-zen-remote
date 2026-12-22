@@ -317,6 +317,48 @@ export interface EffectiveUserQuota {
   monthlyRelayUsedBytes: number;
 }
 
+/** 默认组行缺失（损坏库）时的兜底：按当前 system_settings 合成 grp_default 记录 */
+export function buildSyntheticDefaultGroup(settings: SystemSettings): UserGroupRecord {
+  const epoch = new Date(0).toISOString();
+  return {
+    id: DEFAULT_GROUP_ID,
+    code: DEFAULT_GROUP_CODE,
+    name: DEFAULT_GROUP_NAME,
+    description: '',
+    isDefault: true,
+    maxNetworks: settings.maxNetworksPerUser,
+    maxPeersPerNetwork: settings.defaultMaxPeers,
+    relayRateKbps: settings.relayRateKbps,
+    monthlyRelayQuotaBytes: null,
+    createdAt: epoch,
+    updatedAt: epoch,
+  };
+}
+
+/** 组配额是否已到期（<= nowMs）；null 或无法解析的时间戳视为未到期 */
+export function isUserGroupExpired(groupExpiresAt: string | null, nowMs: number): boolean {
+  const expiresMs = groupExpiresAt !== null ? Date.parse(groupExpiresAt) : Number.NaN;
+  return Number.isFinite(expiresMs) && expiresMs <= nowMs;
+}
+
+/**
+ * 有效组解析（两个 store 与管理员用户列表共用同一语义）：
+ * groupExpiresAt 到期（<= nowMs）时跳过登记组改取默认组，isExpiredFallback = true；
+ * 未到期但登记组在 groupById 中缺失时同样回退默认组，isExpiredFallback 保持 false
+ * （只有配额到期才算过期回退）。默认组也缺失时 effectiveGroup 为 undefined，由调用方合成兜底。
+ */
+export function resolveEffectiveGroupFromMap(
+  user: Pick<UserRecord, 'groupId' | 'groupExpiresAt'>,
+  groupById: ReadonlyMap<string, UserGroupRecord>,
+  fallbackDefaultGroup: UserGroupRecord | undefined,
+  nowMs: number,
+): { assigned: UserGroupRecord | null; effectiveGroup: UserGroupRecord | undefined; isExpiredFallback: boolean } {
+  const isExpiredFallback = isUserGroupExpired(user.groupExpiresAt, nowMs);
+  const assigned = groupById.get(user.groupId) ?? null;
+  const effectiveGroup = (!isExpiredFallback ? assigned ?? undefined : undefined) ?? fallbackDefaultGroup;
+  return { assigned, effectiveGroup, isExpiredFallback };
+}
+
 /**
  * 组字段校验（纯函数，两个 store 的 createUserGroup / updateUserGroup 共用）：
  * 违反任一规则直接抛带说明的 Error——这是 API 层的输入校验，不是业务性拒绝（StoreError）。
@@ -754,6 +796,12 @@ export interface PublicNetworkSummary {
   admissionMode: AdmissionMode;
 }
 
+/** 单个虚拟网络的成员计数摘要（占席数 + 待审批数） */
+export interface NetworkMemberStats {
+  totalDevices: number;
+  pendingCount: number;
+}
+
 export interface GatewayStore {
   // 系统动态设置（基础 4 键：HTTP 响应只见这 4 个键，修改配额键时同事务双向同步当前默认组）
   getSettings(): Promise<SystemSettings>;
@@ -797,8 +845,9 @@ export interface GatewayStore {
   /** 默认组抛 cannot-delete-default-group；仍有用户引用抛 group-in-use */
   deleteUserGroup(id: string): Promise<void>;
   /**
-   * 用户的有效配额：登记组不存在或 groupExpiresAt 已到期时回退默认组（isExpiredFallback=true），
-   * 并带出当月（UTC）已用中转字节。用户不存在抛 user-not-found。
+   * 用户的有效配额：登记组不存在时回退默认组（isExpiredFallback=false）；仅 groupExpiresAt
+   * 已到期时回退默认组并置 isExpiredFallback=true。同时带出当月（UTC）已用中转字节。
+   * 用户不存在抛 user-not-found。
    */
   resolveEffectiveUserQuota(userId: string, nowMs?: number): Promise<EffectiveUserQuota>;
   /** 网络属主的有效配额；网络不存在抛 network-not-found */
@@ -806,6 +855,8 @@ export interface GatewayStore {
 
   /** 用户在指定 UTC 年月（YYYY-MM）已累计的中转字节；无行返回 0 */
   getMonthlyRelayUsage(userId: string, yearMonth: string): Promise<number>;
+  /** 批量读取指定 UTC 年月（YYYY-MM）全部用户的中转字节映射（无行者不在 Map 中） */
+  listMonthlyRelayUsage(yearMonth: string): Promise<Map<string, number>>;
 
   reserveRelayLease(input: RelayLeaseRequest, nowMs?: number): Promise<RelayLease | null>;
   settleRelayBatch(input: RelayUsageBatch): Promise<RelayUsageBatch>;
@@ -839,6 +890,8 @@ export interface GatewayStore {
    */
   createNetwork(input: CreateNetworkInput): Promise<NetworkRecord>;
   listNetworksByOwner(ownerId: string): Promise<NetworkRecord[]>;
+  /** 按属主聚合统计每个用户拥有的网络数（无网络者不在 Map 中） */
+  countNetworksByOwner(): Promise<Map<string, number>>;
   /** 活跃账号名下的网络公开摘要（供节点端按网关地址发现并申请人工审批入网） */
   listPublicNetworks(): Promise<PublicNetworkSummary[]>;
   getNetwork(id: string): Promise<NetworkRecord | null>;
@@ -859,6 +912,10 @@ export interface GatewayStore {
   updateMemberProfile(networkId: string, nodeId: string, patch: MemberProfilePatch): Promise<MemberRecord>;
   removeMember(networkId: string, nodeId: string): Promise<void>;
   listMembers(networkId: string): Promise<MemberRecord[]>;
+  /** 汇总全库 network_members 的累计中转字节总数 */
+  sumCumulativeRelayBytes(): Promise<number>;
+  /** 批量按 networkId 统计占席成员数（SEAT_OCCUPYING_STATUSES）与待审批数（pending）；空列表直接返回空 Map */
+  countNetworkMemberStats(networkIds: ReadonlyArray<string>): Promise<Map<string, NetworkMemberStats>>;
   findMemberByPwaLabel(label: string): Promise<PwaMemberLookup | null>;
   findMemberByHostedRouteId(routeId: string): Promise<PwaMemberLookup | null>;
   /** 批量累加中继字节并更新 lastIp / natType / lastSeenAt */

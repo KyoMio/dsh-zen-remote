@@ -306,17 +306,26 @@
           handleShellUpdatedReload(ev.data.type === 'dsh-pwa-entry-changed', ev.data)
         }
       })
-      navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).then(function (reg) {
-        window.__DSH_PWA__.reg = reg
-        if (window.__DSH_PWA__ && window.__DSH_PWA__.hosted && window.__DSH_PWA__.hosted.statusUrl) {
-          var targetSw = reg.active || reg.waiting || reg.installing
-          if (targetSw && typeof targetSw.postMessage === 'function') {
-            targetSw.postMessage({ type: 'dsh-hosted-meta', statusUrl: window.__DSH_PWA__.hosted.statusUrl, lang: LANG })
-          }
+      var SW_UPDATE_THROTTLE_MS = 60000
+      var lastSwUpdateAt = 0
+      function sendHostedMeta(targetSw) {
+        if (authLost) return
+        if (!(window.__DSH_PWA__ && window.__DSH_PWA__.hosted && window.__DSH_PWA__.hosted.statusUrl)) return
+        var payload = {
+          type: 'dsh-hosted-meta',
+          statusUrl: window.__DSH_PWA__.hosted.statusUrl,
+          lang: LANG
         }
-        return navigator.serviceWorker.ready
-      }).then(function (readyReg) {
-        if (window.__DSH_PWA__.shellChecked || !document.getElementById('root')) return
+        if (targetSw && typeof targetSw.postMessage === 'function') {
+          try {
+            targetSw.postMessage(payload)
+            return
+          } catch (e) {}
+        }
+        postToActiveSw(payload)
+      }
+      function sendWarmShell(targetSw) {
+        if (authLost || !document.getElementById('root')) return
         var entry = typeof document.querySelector === 'function' && document.querySelector('script[type="module"][src]')
         var payload = {
           type: 'dsh-warm-shell',
@@ -325,10 +334,70 @@
           launchId: currentLaunchId()
         }
         whenShellWarmReady(function (assets) {
+          if (authLost) return
           if (!payload.launchId) payload.launchId = currentLaunchId()
           payload.assets = assets || collectObservedAssets()
+          if (targetSw && typeof targetSw.postMessage === 'function') {
+            try {
+              targetSw.postMessage(payload)
+              return
+            } catch (e) {}
+          }
           postToActiveSw(payload)
         })
+      }
+      function requestSwUpdate() {
+        if (authLost) return
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+        var reg = window.__DSH_PWA__ && window.__DSH_PWA__.reg
+        if (!reg || typeof reg.update !== 'function') return
+        var now = Date.now()
+        if (lastSwUpdateAt > 0 && now - lastSwUpdateAt < SW_UPDATE_THROTTLE_MS) return
+        lastSwUpdateAt = now
+        try {
+          var p = reg.update()
+          if (p && typeof p.catch === 'function') p.catch(function () {})
+        } catch (e) {}
+      }
+      if (typeof navigator.serviceWorker.addEventListener === 'function') {
+        navigator.serviceWorker.addEventListener('controllerchange', function () {
+          if (authLost) return
+          var reg = window.__DSH_PWA__ && window.__DSH_PWA__.reg
+          var ctrl = navigator.serviceWorker.controller || (reg && reg.active) || null
+          sendHostedMeta(ctrl)
+          if (shellWarmReady) {
+            var readyPayload = {
+              type: 'dsh-pwa-shell-ready',
+              assets: collectObservedAssets(),
+              launchId: currentLaunchId()
+            }
+            if (ctrl && typeof ctrl.postMessage === 'function') {
+              try { ctrl.postMessage(readyPayload) } catch (e) {}
+            } else {
+              postToActiveSw(readyPayload)
+            }
+          }
+          if (!(window.__DSH_PWA__ && window.__DSH_PWA__.shellChecked)) sendWarmShell(ctrl)
+        })
+      }
+      if (typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', function () {
+          if (document.visibilityState === 'visible' || (document.visibilityState === undefined && document.hidden === false)) {
+            requestSwUpdate()
+          }
+        })
+      }
+      if (typeof window.addEventListener === 'function') {
+        window.addEventListener('online', requestSwUpdate)
+      }
+      navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).then(function (reg) {
+        window.__DSH_PWA__.reg = reg
+        var targetSw = reg.active || reg.waiting || reg.installing
+        sendHostedMeta(targetSw)
+        return navigator.serviceWorker.ready
+      }).then(function (readyReg) {
+        if (window.__DSH_PWA__.shellChecked || !document.getElementById('root')) return
+        sendWarmShell(null)
       }).catch(function (err) {
         console.warn('[dsh-pwa] SW registration failed:', err)
       })
@@ -382,6 +451,9 @@
   var slowTimer = null
   var guardPollTimer = null
   var guardObserver = null
+  var postMountBlankObserver = null
+  var postMountBlankCheckTimer = null
+  var POST_MOUNT_BLANK_COALESCE_MS = 250
   var postMountBlankTimer = null
   var postMountBlankConfirmTimer = null
   var postMountBlankSignature = ''
@@ -872,7 +944,14 @@
     if (!root) return '0'
     return String(root.childElementCount || 0) + ':' + String(typeof root.innerText === 'string' ? root.innerText.trim().length : 0)
   }
+  function clearPostMountBlankCheckTimer() {
+    if (postMountBlankCheckTimer) {
+      clearTimeout(postMountBlankCheckTimer)
+      postMountBlankCheckTimer = null
+    }
+  }
   function clearPostMountBlankTimers() {
+    clearPostMountBlankCheckTimer()
     if (postMountBlankTimer) {
       clearTimeout(postMountBlankTimer)
       postMountBlankTimer = null
@@ -884,6 +963,7 @@
     postMountBlankSignature = ''
   }
   function syncPostMountBlankState() {
+    clearPostMountBlankCheckTimer()
     if (authLost || !bootShell) return
     var route = currentRouteKey()
     if (route !== postMountRouteKey) {
@@ -924,6 +1004,37 @@
     }, 1500)
   }
 
+  function shouldCheckPostMountBlank(records) {
+    for (var i = 0; i < records.length; i += 1) {
+      var rec = records[i]
+      if (!rec) return true
+      if (rec.type === 'attributes') {
+        if (!rec.attributeName || rec.attributeName === 'aria-hidden') return true
+        continue
+      }
+      if (rec.type === 'childList') {
+        if (rec.removedNodes && rec.removedNodes.length > 0) return true
+        continue
+      }
+      return true
+    }
+    return false
+  }
+
+  function schedulePostMountBlankCheck(records) {
+    if (authLost || !bootShell) return
+    if (bootShell.el.parentNode || postMountBlankTimer || postMountBlankConfirmTimer || !records || !records.length) {
+      syncPostMountBlankState()
+      return
+    }
+    if (!shouldCheckPostMountBlank(records)) return
+    if (postMountBlankCheckTimer) return
+    postMountBlankCheckTimer = setTimeout(function () {
+      postMountBlankCheckTimer = null
+      syncPostMountBlankState()
+    }, POST_MOUNT_BLANK_COALESCE_MS)
+  }
+
   function stopBootGuard() {
     bootGuardStopped = true
     clearTimeout(preparingTimer)
@@ -931,6 +1042,11 @@
     clearRetryState()
     if (guardPollTimer) clearInterval(guardPollTimer)
     if (guardObserver) guardObserver.disconnect()
+    if (postMountBlankObserver) {
+      postMountBlankObserver.disconnect()
+      postMountBlankObserver = null
+    }
+    clearPostMountBlankTimers()
   }
 
   function onUiMounted() {
@@ -942,8 +1058,8 @@
     reportPwaDiag('ui-mounted', '')
     var root = document.getElementById('root')
     if (!root || !bootShell || typeof MutationObserver !== 'function') return
-    var observer = new MutationObserver(syncPostMountBlankState)
-    observer.observe(root, { childList: true, subtree: true, attributeFilter: ['aria-hidden'] })
+    postMountBlankObserver = new MutationObserver(schedulePostMountBlankCheck)
+    postMountBlankObserver.observe(root, { childList: true, subtree: true, attributeFilter: ['aria-hidden'] })
     syncPostMountBlankState()
   }
 
