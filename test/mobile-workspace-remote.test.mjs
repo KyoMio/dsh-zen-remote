@@ -595,7 +595,7 @@ function makeJsxRuntime() {
   }
 }
 
-function makeBrowserGlobals({ phone = true } = {}) {
+function makeBrowserGlobals({ phone = true, tablet = false } = {}) {
   const listeners = () => {
     const map = new Map()
     return {
@@ -625,11 +625,23 @@ function makeBrowserGlobals({ phone = true } = {}) {
       for (const fn of this.listeners) fn({ matches, media: this.media })
     },
   }
+  const tabletQuery = {
+    media: '(min-width: 768px) and (max-width: 1023px)',
+    matches: tablet,
+    listeners: new Set(),
+    addEventListener(type, fn) { if (type === 'change') this.listeners.add(fn) },
+    removeEventListener(type, fn) { if (type === 'change') this.listeners.delete(fn) },
+    dispatch(matches) {
+      this.matches = matches
+      for (const fn of this.listeners) fn({ matches, media: this.media })
+    },
+  }
   const windowStub = {
     ...listeners(),
     location: { origin: 'https://example.test', href: 'https://example.test/' },
     matchMedia(query) {
       if (query === '(max-width: 767px)') return phoneQuery
+      if (query === '(min-width: 768px) and (max-width: 1023px)') return tabletQuery
       return {
         matches: phone && query === '(max-width: 767px)',
         addEventListener() {},
@@ -637,6 +649,7 @@ function makeBrowserGlobals({ phone = true } = {}) {
       }
     },
     phoneQuery,
+    tabletQuery,
     confirm: () => true,
     alert: () => {},
   }
@@ -666,7 +679,10 @@ function makeStorage(initial = {}) {
 }
 
 function renderHarness(input) {
-  const { windowStub, documentStub } = makeBrowserGlobals({ phone: input.phone ?? true })
+  const { windowStub, documentStub } = makeBrowserGlobals({
+    phone: input.phone ?? true,
+    tablet: input.tablet ?? false,
+  })
   const initialStorage = {}
   if (input.savedTitle !== undefined) initialStorage[WORKSPACE_TITLE_STORAGE_KEY] = input.savedTitle
   if (input.cachedSessions !== undefined) initialStorage[SESSION_LIST_CACHE_KEY] = JSON.stringify(input.cachedSessions)
@@ -744,12 +760,14 @@ function renderHarness(input) {
     error: null,
   }
   const locale = input.lang === 'en' ? en : zh
+  const connRef = { state: input.connectionState ?? 'connected' }
   const props = {
     useStore: (sel) => sel(storeState),
     useSessions: (sel) => sel(sessionsSnapshot),
     useWorkspaces: (sel) => sel(workspacesSnapshot),
     useSessionPendingInteraction: (sel) => sel(new Map()),
-    useConnectionState: (sel) => sel('connected'),
+    useConnectionState: (sel) => sel(connRef.state),
+    ...(input.reconnectHost !== undefined ? { reconnectHost: input.reconnectHost } : {}),
     actions,
     openSession() {},
     startSession(id) { started.push(id) },
@@ -788,7 +806,7 @@ function renderHarness(input) {
     if (prevLocation === undefined) delete globalThis.location
     else Object.defineProperty(globalThis, 'location', { value: prevLocation, configurable: true, writable: true })
   }
-  return { render, cleanup, fetched, actions, data, started, windowStub, home, workspacesSnapshot, sessionsSnapshot, advanceTime, storeState }
+  return { render, cleanup, fetched, actions, data, started, windowStub, home, workspacesSnapshot, sessionsSnapshot, advanceTime, storeState, connRef }
 }
 
 const WS_ITEM = (workspaceId, title, sessionIds = []) => ({
@@ -1919,3 +1937,111 @@ test('MF-6 auth-lost cancels buffered notification open and blocks later MobileH
     h.cleanup()
   }
 })
+
+test('MobileHome online event triggers reconnectHost with cooldown on phone/tablet and stays no-op on desktop', (t) => {
+  const realDateNow = Date.now
+  let fakeNow = 10_000
+  Date.now = () => fakeNow
+  t.after(() => { Date.now = realDateNow })
+
+  let reconnectCalls = 0
+  const harness = renderHarness({
+    phone: true,
+    connectionState: 'disconnected',
+    reconnectHost: () => { reconnectCalls += 1 },
+  })
+  try {
+    harness.render()
+    // First online event while disconnected calls reconnectHost once.
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(reconnectCalls, 1, 'online while disconnected triggers reconnectHost once')
+
+    // Rapid repeat online events within cooldown do not trigger duplicate reconnects.
+    fakeNow += 500
+    harness.windowStub.dispatchEvent(new Event('online'))
+    fakeNow += 500
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(reconnectCalls, 1, 'rapid repeat online events within cooldown are suppressed')
+
+    // After cooldown expires, another online event while still disconnected triggers reconnectHost again.
+    fakeNow += harness.home.ONLINE_RECONNECT_COOLDOWN_MS
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(reconnectCalls, 2, 'online after cooldown triggers reconnectHost again')
+
+    // When connected and reachable, online does not call reconnectHost.
+    harness.connRef.state = 'connected'
+    harness.render()
+    fakeNow += harness.home.ONLINE_RECONNECT_COOLDOWN_MS + 100
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(reconnectCalls, 2, 'online while connected and reachable does not call reconnectHost')
+
+    // When connected but revalidationUnreachable is true, online triggers reconnectHost.
+    harness.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:revalidation-status', { detail: { status: 'unreachable' } }))
+    harness.render()
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(reconnectCalls, 3, 'online while revalidationUnreachable triggers reconnectHost')
+  } finally {
+    harness.cleanup()
+  }
+
+  // Desktop (>= 1024px: phone=false, tablet=false) stays a strict no-op.
+  let desktopReconnects = 0
+  const desktop = renderHarness({
+    phone: false,
+    tablet: false,
+    connectionState: 'disconnected',
+    reconnectHost: () => { desktopReconnects += 1 },
+  })
+  try {
+    assert.equal(desktop.render(), null)
+    desktop.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(desktopReconnects, 0, 'desktop viewport never triggers reconnectHost on online')
+  } finally {
+    desktop.cleanup()
+  }
+})
+
+test('MobileHome tablet viewport (768px–1023px) renders only floating session-conn-banner with Retry while >=1024px renders null', () => {
+  let retryClicks = 0
+  const tablet = renderHarness({
+    phone: false,
+    tablet: true,
+    connectionState: 'disconnected',
+    reconnectHost: () => { retryClicks += 1 },
+  })
+  try {
+    // Before the 3s grace period expires, tablet renders null.
+    assert.equal(tablet.render(), null, 'tablet renders null during 3s disconnect grace period')
+
+    tablet.advanceTime(3000)
+    const tree = tablet.render()
+    assert.ok(tree, 'tablet renders floating banner after 3s disconnect grace period')
+    assert.equal(tree.props?.['data-mobile-nav'], 'session-conn-banner', 'tablet root element is session-conn-banner')
+    assert.equal(tree.props?.['data-state'], 'disconnected')
+    assert.equal(findAll(tree, byMobileNav('home')).length, 0, 'tablet does not render phone home shell')
+    const retryBtn = findOne(tree, byMobileNav('conn-banner-retry'))
+    retryBtn.props.onClick()
+    assert.equal(retryClicks, 1, 'tablet Retry button calls reconnectHost')
+
+    // Once reconnected, tablet returns to null.
+    tablet.connRef.state = 'connected'
+    assert.equal(tablet.render(), null, 'tablet returns to null once reconnected')
+  } finally {
+    tablet.cleanup()
+  }
+
+  // Desktop (>= 1024px) renders null even after 3s disconnected.
+  const desktop = renderHarness({
+    phone: false,
+    tablet: false,
+    connectionState: 'disconnected',
+  })
+  try {
+    assert.equal(desktop.render(), null)
+    desktop.advanceTime(3000)
+    assert.equal(desktop.render(), null, 'desktop (>=1024px) renders nothing even when disconnected')
+  } finally {
+    desktop.cleanup()
+  }
+})
+

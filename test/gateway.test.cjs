@@ -6814,3 +6814,319 @@ test('gateway: async gzip compresses buffered HTML, plugin-hashes, and plugin-de
   const health = await request(SHARED_PORT, { path: '/lan-gate/status' })
   assert.strictEqual(health.status, 200)
 })
+
+test('inject.js: dsh-pwa-auth-lost throttles repeat location.replace("/") via sessionStorage while keeping T.authLost overlay visible', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const makeEl = (tag) => {
+    const el = {
+      tagName: String(tag || 'DIV').toUpperCase(),
+      id: '',
+      textContent: '',
+      innerHTML: '',
+      style: { cssText: '' },
+      children: [],
+      parentNode: null,
+      attributes: {},
+      listeners: {},
+      hidden: false,
+      get childElementCount() { return this.children.length },
+      get firstElementChild() { return this.children[0] || null },
+      appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+      remove() {
+        if (!this.parentNode) return
+        this.parentNode.children = this.parentNode.children.filter((c) => c !== this)
+        this.parentNode = null
+      },
+      setAttribute(k, v) { this.attributes[k] = String(v) },
+      removeAttribute(k) { delete this.attributes[k] },
+      getAttribute(k) { return this.attributes[k] ?? null },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
+      querySelector(sel) {
+        if (sel === '[data-act="retry"]') return this._findByAttr('data-act', 'retry')
+        return null
+      },
+      _findByAttr(k, v) {
+        for (const c of this.children) {
+          if (c.getAttribute(k) === v) return c
+          const nested = c._findByAttr?.(k, v)
+          if (nested) return nested
+        }
+        return null
+      },
+    }
+    return el
+  }
+  const findById = (node, id) => {
+    if (!node) return null
+    if (node.id === id) return node
+    for (const c of node.children || []) {
+      const hit = findById(c, id)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  const body = makeEl('body')
+  const head = makeEl('head')
+  const root = body.appendChild(makeEl('div')); root.id = 'root'
+  const boot = body.appendChild(makeEl('div')); boot.id = 'dsh-zen-boot'
+  const msg = boot.appendChild(makeEl('div')); msg.id = 'dsh-zen-boot-msg'
+  const retry = boot.appendChild(makeEl('button')); retry.setAttribute('data-act', 'retry'); retry.hidden = true
+
+  const swListeners = {}
+  const removedKeys = []
+  const replacedUrls = []
+  const sessionStore = new Map()
+  let nowMs = 50_000
+  const FakeDate = class extends Date {
+    static now() { return nowMs }
+  }
+  const nav = {
+    language: 'en-US',
+    onLine: true,
+    serviceWorker: {
+      addEventListener: (type, fn) => { (swListeners[type] ||= []).push(fn) },
+      register: () => Promise.resolve({}),
+      ready: new Promise(() => {}),
+    },
+  }
+  const win = {
+    __DSH_PWA__: {},
+    navigator: nav,
+    location: {
+      origin: 'https://d.example',
+      host: 'd.example',
+      pathname: '/',
+      search: '',
+      href: 'https://d.example/',
+      replace: (u) => { replacedUrls.push(u) },
+      reload: () => {},
+    },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() { return true },
+  }
+  const doc = {
+    readyState: 'interactive',
+    documentElement: { getAttribute: () => null },
+    body,
+    head,
+    getElementById: (id) => findById(body, id) || findById(head, id),
+    createElement: (tag) => makeEl(tag),
+    querySelector: () => null,
+    addEventListener() {},
+  }
+  const sandbox = {
+    window: win,
+    self: win,
+    document: doc,
+    location: win.location,
+    navigator: nav,
+    localStorage: {
+      getItem: () => null,
+      setItem: () => {},
+      removeItem: (k) => { removedKeys.push(k) },
+    },
+    sessionStorage: {
+      getItem: (k) => (sessionStore.has(k) ? sessionStore.get(k) : null),
+      setItem: (k, v) => { sessionStore.set(k, String(v)) },
+      removeItem: (k) => { sessionStore.delete(k) },
+    },
+    Date: FakeDate,
+    CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail } },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    URL,
+    console,
+  }
+
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+  assert.ok((swListeners.message || []).length > 0, 'SW message listener registered')
+
+  // First auth-lost clears all 4 keys, shows T.authLost + retry button, and calls location.replace('/').
+  for (const fn of swListeners.message) fn({ data: { type: 'dsh-pwa-auth-lost' } })
+  assert.deepStrictEqual(removedKeys.slice().sort(), [
+    'dsh-mobile-nav.harvested-chips',
+    'dsh-mobile-nav.session-list',
+    'dsh-mobile-nav.workspace',
+    'dsh-mobile-nav.workspace-title',
+  ])
+  assert.deepStrictEqual(replacedUrls, ['/'])
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), boot)
+  assert.match(msg.textContent, /pairing|Pair/i)
+  assert.strictEqual(retry.hidden, false)
+
+  // Second auth-lost within 15s window still clears keys and keeps T.authLost overlay visible, but stops redirecting.
+  nowMs += 3_000
+  for (const fn of swListeners.message) fn({ data: { type: 'dsh-pwa-auth-lost' } })
+  assert.deepStrictEqual(replacedUrls, ['/'], 'repeat auth-lost within 15s window must not call location.replace again')
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), boot, 'T.authLost boot overlay remains mounted')
+  assert.strictEqual(retry.hidden, false, 'manual Pair/Retry button remains visible')
+
+  // After 15s window expires, another auth-lost is permitted to redirect again.
+  nowMs += 15_000
+  for (const fn of swListeners.message) fn({ data: { type: 'dsh-pwa-auth-lost' } })
+  assert.deepStrictEqual(replacedUrls, ['/', '/'], 'auth-lost redirects again after 15s throttle window expires')
+})
+
+test('inject.js: non-desktop device launched at >=1024px attaches boot connection guard on rotate below 1024px', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const makeEl = (tag) => {
+    const el = {
+      tagName: String(tag || 'DIV').toUpperCase(),
+      id: '',
+      textContent: '',
+      innerHTML: '',
+      style: { cssText: '' },
+      children: [],
+      parentNode: null,
+      attributes: {},
+      listeners: {},
+      hidden: false,
+      get childElementCount() { return this.children.length },
+      get firstElementChild() { return this.children[0] || null },
+      appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+      remove() {
+        if (!this.parentNode) return
+        this.parentNode.children = this.parentNode.children.filter((c) => c !== this)
+        this.parentNode = null
+      },
+      setAttribute(k, v) { this.attributes[k] = String(v) },
+      removeAttribute(k) { delete this.attributes[k] },
+      getAttribute(k) { return this.attributes[k] ?? null },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
+      querySelector(sel) {
+        if (sel === '[data-act="retry"]') return this._findByAttr('data-act', 'retry')
+        if (sel === '[data-dsh-boot]') return this.children.find((c) => c.hasAttribute('data-dsh-boot')) || null
+        return null
+      },
+      _findByAttr(k, v) {
+        for (const c of this.children) {
+          if (c.getAttribute(k) === v) return c
+          const nested = c._findByAttr?.(k, v)
+          if (nested) return nested
+        }
+        return null
+      },
+    }
+    return el
+  }
+  const findById = (node, id) => {
+    if (!node) return null
+    if (node.id === id) return node
+    for (const c of node.children || []) {
+      const hit = findById(c, id)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  const body = makeEl('body')
+  const head = makeEl('head')
+  const root = body.appendChild(makeEl('div')); root.id = 'root'
+  const boot = body.appendChild(makeEl('div')); boot.id = 'dsh-zen-boot'
+  const msg = boot.appendChild(makeEl('div')); msg.id = 'dsh-zen-boot-msg'; msg.textContent = 'Starting…'
+  const retry = boot.appendChild(makeEl('button')); retry.setAttribute('data-act', 'retry'); retry.hidden = true
+
+  const winListeners = {}
+  const desktopMq = {
+    media: '(min-width: 1024px)',
+    matches: true,
+    listeners: new Set(),
+    addEventListener(type, fn) { if (type === 'change') this.listeners.add(fn) },
+    removeEventListener(type, fn) { if (type === 'change') this.listeners.delete(fn) },
+    setMatches(next) {
+      this.matches = next
+      for (const fn of [...this.listeners]) fn({ matches: next, media: this.media })
+    },
+  }
+  const nav = { language: 'en-US', onLine: true }
+  const win = {
+    __DSH_PWA__: {},
+    navigator: nav,
+    location: {
+      origin: 'https://d.example',
+      host: 'd.example',
+      pathname: '/',
+      search: '',
+      href: 'https://d.example/',
+      replace: () => {},
+      reload: () => {},
+    },
+    matchMedia: (q) => (q === '(min-width: 1024px)' ? desktopMq : { matches: false, addEventListener() {}, removeEventListener() {} }),
+    addEventListener: (type, fn) => { (winListeners[type] ||= []).push(fn) },
+    removeEventListener: () => {},
+    dispatchEvent: (ev) => {
+      for (const fn of winListeners[ev.type] || []) fn(ev)
+      return true
+    },
+  }
+  const doc = {
+    readyState: 'interactive',
+    documentElement: { getAttribute: () => null },
+    body,
+    head,
+    getElementById: (id) => findById(body, id) || findById(head, id),
+    createElement: (tag) => makeEl(tag),
+    querySelector: () => null,
+    addEventListener() {},
+  }
+  const timers = []
+  const sandbox = {
+    window: win,
+    self: win,
+    document: doc,
+    location: win.location,
+    navigator: nav,
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail } },
+    setTimeout: (fn, ms) => { const entry = { fn, ms, cleared: false }; timers.push(entry); return timers.length },
+    clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    URL,
+    console,
+  }
+
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+
+  // At 1024px landscape launch, no boot connection listeners are attached yet, only the matchMedia listener.
+  assert.strictEqual((winListeners.offline || []).length, 0, 'no offline boot guard listener while >=1024px')
+  assert.strictEqual((winListeners.online || []).length, 0, 'no online boot guard listener while >=1024px')
+  assert.strictEqual((winListeners['dsh-pwa:revalidation-status'] || []).length, 0, 'no revalidation-status listener while >=1024px')
+  assert.strictEqual(desktopMq.listeners.size, 1, 'non-desktop at >=1024px attaches matchMedia change listener')
+
+  // Rotate to portrait (<1024px): guard installs immediately and detaches the one-shot matchMedia listener.
+  desktopMq.setMatches(false)
+  assert.strictEqual(desktopMq.listeners.size, 0, 'matchMedia listener cleans up after installing guard')
+  assert.strictEqual((winListeners.offline || []).length, 1, 'offline listener installed after rotating <1024px')
+  assert.strictEqual((winListeners.online || []).length, 1, 'online listener installed after rotating <1024px')
+  assert.strictEqual((winListeners['dsh-pwa:revalidation-status'] || []).length, 1, 'revalidation-status listener installed after rotating <1024px')
+
+  // Verify subsequent offline, online, and dsh-pwa:revalidation-status events are handled.
+  nav.onLine = false
+  win.dispatchEvent({ type: 'offline' })
+  assert.strictEqual(retry.hidden, false, 'offline event surfaces boot issue with retry button')
+
+  nav.onLine = true
+  win.dispatchEvent({ type: 'online' })
+  assert.strictEqual(retry.hidden, true, 'online event clears offline boot issue')
+
+  const slowTimer = timers.find((t) => !t.cleared && t.ms === 12000)
+  assert.ok(slowTimer, 'boot shell schedules 12s slow timer after rotating below 1024px')
+  slowTimer.fn()
+  const slowMsg = msg.textContent
+  win.dispatchEvent(new sandbox.CustomEvent('dsh-pwa:revalidation-status', { detail: { status: 'unreachable', reason: 'timeout' } }))
+  assert.strictEqual(retry.hidden, false, 'revalidation-status unreachable surfaces boot issue')
+  assert.notStrictEqual(msg.textContent, slowMsg, 'revalidation-status unreachable updates boot message to unreachable copy')
+
+  win.dispatchEvent(new sandbox.CustomEvent('dsh-pwa:revalidation-status', { detail: { status: 'reachable' } }))
+  assert.strictEqual(msg.textContent, slowMsg, 'revalidation-status reachable restores non-issue boot message')
+})
+

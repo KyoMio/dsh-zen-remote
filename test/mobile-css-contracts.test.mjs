@@ -1001,3 +1001,30 @@ test('PWA boot shell and overlay CSS support legacy body[data-ds-dark-theme]; ma
   assert.equal(manifest.background_color, '#ffffff', 'manifest background_color must stay #ffffff for iOS light launch')
   assert.equal(manifest.theme_color, '#ffffff', 'manifest theme_color must stay #ffffff for iOS light launch')
 })
+
+test('HOME_CSS adds tablet-scoped (768px–1023px) session-conn-banner styles without relaxing 767px phone shell', () => {
+  const phoneStart = HOME_CSS.indexOf('@media (max-width: 767px)')
+  const tabletStart = HOME_CSS.indexOf('@media (min-width: 768px) and (max-width: 1023px)')
+  assert.ok(phoneStart >= 0, 'HOME_CSS keeps @media (max-width: 767px) phone block')
+  assert.ok(tabletStart > phoneStart, 'HOME_CSS adds tablet-scoped @media (min-width: 768px) and (max-width: 1023px) block')
+
+  const tabletBlock = HOME_CSS.slice(tabletStart)
+  assert.doesNotMatch(tabletBlock, /@media\s*\(min-width:\s*1024px\)/, 'tablet block must not target >=1024px')
+  assert.doesNotMatch(tabletBlock, /\[data-mobile-nav="home"\]/, 'tablet block must not include phone home shell rules')
+  assert.doesNotMatch(tabletBlock, /\[data-mobile-nav="home-top"\]/, 'tablet block must not include phone home-top rules')
+
+  const bannerRule = ruleBody(tabletBlock, '[data-mobile-nav="session-conn-banner"]', 'HOME_CSS tablet session-conn-banner')
+  assert.match(bannerRule, /position:\s*fixed;/)
+  assert.match(bannerRule, /z-index:\s*25;/)
+  assert.match(bannerRule, /pointer-events:\s*auto;/)
+
+  const dotRule = ruleBody(tabletBlock, '[data-mobile-nav="conn-banner-dot"]', 'HOME_CSS tablet conn-banner-dot')
+  assert.match(dotRule, /border-radius:\s*999px;/)
+
+  const textRule = ruleBody(tabletBlock, '[data-mobile-nav="conn-banner-text"]', 'HOME_CSS tablet conn-banner-text')
+  assert.match(textRule, /text-overflow:\s*ellipsis;/)
+
+  const retryRule = ruleBody(tabletBlock, '[data-mobile-nav="conn-banner-retry"]', 'HOME_CSS tablet conn-banner-retry')
+  assert.match(retryRule, /cursor:\s*pointer;/)
+})
+

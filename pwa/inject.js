@@ -262,6 +262,23 @@
     }
   } catch (e) {}
 
+  var AUTH_LOST_REDIRECT_KEY = 'dsh_auth_lost_redirect_at'
+  var AUTH_LOST_REDIRECT_WINDOW_MS = 15000
+  function canRedirectAuthLost() {
+    try {
+      if (typeof sessionStorage !== 'undefined' && typeof sessionStorage.getItem === 'function') {
+        var rawPrev = sessionStorage.getItem(AUTH_LOST_REDIRECT_KEY)
+        var prevAt = rawPrev === null || rawPrev === '' ? NaN : Number(rawPrev)
+        var now = Date.now()
+        if (!isNaN(prevAt) && now - prevAt < AUTH_LOST_REDIRECT_WINDOW_MS) return false
+        if (typeof sessionStorage.setItem === 'function') {
+          sessionStorage.setItem(AUTH_LOST_REDIRECT_KEY, String(now))
+        }
+      }
+    } catch (e) {}
+    return true
+  }
+
   if ('serviceWorker' in navigator) {
     var bootSw = function () {
       armShellWarmFallback()
@@ -297,7 +314,7 @@
               window.dispatchEvent(new CustomEvent('dsh-pwa:auth-lost'))
             } catch (e) {}
           }
-          location.replace('/')
+          if (canRedirectAuthLost()) location.replace('/')
           return
         }
         if (ev.data.type === 'dsh-pwa-revalidation-status') {
@@ -1326,14 +1343,37 @@
     startPendingShellWatcher()
   }
 
+  var bootGuardInstalled = false
+  var bootGuardMediaWatched = false
   function installBootConnectionGuard() {
-    if (!isNonDesktop || !document.body || isDesktopWidth()) return
+    if (!isNonDesktop || !document.body) return
+    if (bootGuardInstalled) return
+    if (isDesktopWidth()) {
+      if (!bootGuardMediaWatched && typeof window.matchMedia === 'function') {
+        var mq = window.matchMedia('(min-width: 1024px)')
+        if (mq) {
+          bootGuardMediaWatched = true
+          var onViewportChange = function (ev) {
+            var desktopNow = ev && typeof ev.matches === 'boolean' ? ev.matches : Boolean(mq.matches)
+            if (desktopNow) return
+            if (typeof mq.removeEventListener === 'function') mq.removeEventListener('change', onViewportChange)
+            else if (typeof mq.removeListener === 'function') mq.removeListener(onViewportChange)
+            bootGuardMediaWatched = false
+            installBootConnectionGuard()
+          }
+          if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onViewportChange)
+          else if (typeof mq.addListener === 'function') mq.addListener(onViewportChange)
+        }
+      }
+      return
+    }
     if (typeof document.getElementById !== 'function' || bootGuardStopped) return
     if (!document.getElementById('root')) {
       stopBootGuard()
       if (bootShell) bootShell.el.remove()
       return
     }
+    bootGuardInstalled = true
     if (!bootShell) startBootShell(document.getElementById(BOOT_ID))
     reportPwaDiag('boot', isRetryNavigation() ? 'retry' : 'interactive')
     if (typeof window.addEventListener === 'function') {
