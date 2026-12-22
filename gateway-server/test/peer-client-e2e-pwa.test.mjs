@@ -544,19 +544,19 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
 
     const assignment = await manager.syncNow();
     assert.ok(assignment && assignment.enabled);
-    assert.deepEqual(assignment.stunServers, [
+    const expectedStunServers = [
       `stun:gw-ice.example.test:${gw.udpPorts.primaryPort}`,
-    ]);
-    assert.deepEqual(assignment.iceServers, staticIceServers);
+    ];
+    const expectedIceServers = [{ urls: expectedStunServers }, ...staticIceServers];
+    assert.deepEqual(assignment.stunServers, expectedStunServers);
+    assert.deepEqual(assignment.iceServers, expectedIceServers);
 
-    // 1. GET /pwa/direct/ice returns configured TURN iceServers + stunServers with no-store, private
+    // 1. GET /pwa/direct/ice returns gateway STUN + configured TURN iceServers + stunServers with no-store, private
     const iceRes = await httpRequest(`http://127.0.0.1:${lanGatePort}`, 'GET', '/pwa/direct/ice');
     assert.equal(iceRes.status, 200, iceRes.text);
     assert.equal(iceRes.headers['cache-control'], 'no-store, private');
-    assert.deepEqual(iceRes.json.iceServers, staticIceServers);
-    assert.deepEqual(iceRes.json.stunServers, [
-      `stun:gw-ice.example.test:${gw.udpPorts.primaryPort}`,
-    ]);
+    assert.deepEqual(iceRes.json.iceServers, expectedIceServers);
+    assert.deepEqual(iceRes.json.stunServers, expectedStunServers);
 
     // 2. pwaBoot HTML exposes only hasIceServers: true and never embeds TURN credentials
     const htmlRes = await httpRequest(`http://127.0.0.1:${lanGatePort}`, 'GET', '/', {

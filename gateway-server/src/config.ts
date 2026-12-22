@@ -51,7 +51,7 @@ export interface GatewayConfig {
   peerReconnectGraceMs?: number;
   /** Optional wildcard PWA base domain, env `ZR_GATEWAY_PWA_BASE_DOMAIN` */
   pwaBaseDomain?: string;
-  /** Optional public STUN hostname/IP fallback when consoleHost is unavailable, env `ZR_GATEWAY_PUBLIC_STUN_HOST` */
+  /** Optional public STUN hostname/IP override for hosted PWA assignments, env `ZR_GATEWAY_PUBLIC_STUN_HOST` */
   publicStunHost?: string;
   /** Optional static ICE/TURN server entries for hosted PWA assignments, env `ZR_GATEWAY_ICE_SERVERS` */
   iceServers?: GatewayIceServer[];
@@ -63,7 +63,8 @@ const ICE_CONTROL_RE = /[\u0000-\u001f\u007f]/;
 const ICE_URL_RE = /^([a-z]+):([^\s]+)$/i;
 const ICE_SCHEMES = new Set(['stun', 'stuns', 'turn', 'turns']);
 const HOST_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
-const MAX_ICE_SERVERS = 16;
+export const MAX_ICE_SERVERS = 16;
+export const MAX_ICE_SERVERS_JSON_BYTES = 16_384;
 const MAX_ICE_URLS_PER_SERVER = 8;
 
 function isValidIceHost(host: string): boolean {
@@ -222,14 +223,22 @@ function parseIceServers(raw: string): GatewayIceServer[] | undefined {
       }
       credential = entry['credential'];
     }
-    if ((username !== undefined) !== (credential !== undefined)) {
-      throw new Error(`ZR_GATEWAY_ICE_SERVERS[${i}] must specify both username and credential together`);
+    const hasTurnUrl = (Array.isArray(urls) ? urls : [urls]).some((url) => /^turns?:/i.test(url));
+    if (hasTurnUrl) {
+      if (username === undefined || credential === undefined) {
+        throw new Error(`ZR_GATEWAY_ICE_SERVERS[${i}] turn or turns URLs require both username and credential`);
+      }
+    } else if (username !== undefined || credential !== undefined) {
+      throw new Error(`ZR_GATEWAY_ICE_SERVERS[${i}] must not specify username or credential on stun-only entries`);
     }
     out.push({
       urls,
       ...(username !== undefined ? { username } : {}),
       ...(credential !== undefined ? { credential } : {}),
     });
+  }
+  if (Buffer.byteLength(JSON.stringify(out), 'utf8') > MAX_ICE_SERVERS_JSON_BYTES) {
+    throw new Error(`ZR_GATEWAY_ICE_SERVERS serialized size must not exceed ${MAX_ICE_SERVERS_JSON_BYTES} bytes`);
   }
   return out;
 }

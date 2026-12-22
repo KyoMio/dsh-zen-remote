@@ -98,8 +98,8 @@ node --experimental-sqlite dist/main.js
 | `ZR_GATEWAY_UDP_ALT_PORT` | 主端口 + 1（即 `19394`） | 辅助 UDP 口（1–65535）：用于对端 NAT 类型探测；设 `0` 关闭（关闭后打洞成功率下降，不推荐） |
 | `ZR_GATEWAY_PUBLIC_URL` | （空） | 反向代理后的对外 URL（不带末尾斜杠，如 `https://zr.example.com`）；设置后邀请链接用这个域名拼接。不设则用本机地址 |
 | `ZR_GATEWAY_PWA_BASE_DOMAIN` | （空） | 可选的手机 PWA 泛域名基础域（如 `zr.example.com` 或 `example.com`）；空库或首次初始化该键时自动写入并启用隧道 |
-| `ZR_GATEWAY_PUBLIC_STUN_HOST` | （空） | 可选的公网 STUN 主机名或 IP 回退值；在外部反向代理等无法推导 `consoleHost` 的场景下用于生成托管 PWA 下发的 `stun:` 地址 |
-| `ZR_GATEWAY_ICE_SERVERS` | （空） | 可选的静态 ICE/TURN 服务器 JSON 数组（如 `[{"urls":"turns:turn.example.com:5349?transport=tcp","username":"...","credential":"..."}]`），随托管 PWA 分配下发并仅经 `/pwa/direct/ice` 交付给 PWA 客户端 |
+| `ZR_GATEWAY_PUBLIC_STUN_HOST` | （空） | 可选的公网 STUN 主机名或 IP，用于生成托管 PWA 下发的 `stun:` 地址；显式配置优先于推导出的 `consoleHost`。控制台经 TCP 反向代理或 CDN 暴露、无法转发 UDP 时配置此项 |
+| `ZR_GATEWAY_ICE_SERVERS` | （空） | 可选的静态 ICE/TURN 服务器 JSON 数组（如 `[{"urls":"turns:turn.example.com:5349?transport=tcp","username":"...","credential":"..."}]`），随托管 PWA 分配下发并仅经 `/pwa/direct/ice` 交付给 PWA 客户端。含 `turn:`/`turns:` URL 的条目必须同时提供 `username` 与 `credential`，仅含 `stun:`/`stuns:` 的条目不得携带凭据。配置非空时网关会把自身 STUN 地址前置合并进下发的 `iceServers` |
 | `ZR_GATEWAY_DATA_DIR` | `./data` | 数据目录：SQLite 库与 `0600` 权限的 `master.key`。Docker 镜像里固定为 `/data` |
 | `ZR_GATEWAY_CERT_DIR` | `./certs`（Docker 内固定为 `/certs`） | TLS 证书目录：存放 `fullchain.pem` / `privkey.pem` 或其他可选证书文件，管理面板上传与宿主机续期共用 |
 | `ZR_GATEWAY_DATABASE_URL` | （空） | PostgreSQL 连接串；未设则使用内置 SQLite（WAL 模式）。小规模部署用默认 SQLite 即可 |

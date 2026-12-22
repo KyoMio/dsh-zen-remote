@@ -144,10 +144,16 @@ test('UdpStunService binds dual-stack by default, answers IPv4 and IPv6 RFC 5389
     onNatDetected: (rec) => observed.push(rec),
   });
   const { primaryPort, altPort } = await svc.bind();
+  t.after(async () => {
+    try { await svc.close(); } catch {}
+  });
   assert.ok(primaryPort > 0);
   assert.ok(altPort !== null && altPort > 0);
 
   const v4Sock = dgram.createSocket('udp4');
+  t.after(() => {
+    try { v4Sock.close(); } catch {}
+  });
   let v6Sock = null;
   try {
     await new Promise((r) => v4Sock.bind(0, '127.0.0.1', r));
@@ -201,16 +207,23 @@ test('UdpStunService binds dual-stack by default, answers IPv4 and IPv6 RFC 5389
     // 3. IPv6 RFC 5389 Binding Request against dual-stack socket (when IPv6 loopback is available)
     let ipv6LoopbackOk = false;
     try {
-      v6Sock = dgram.createSocket('udp6');
+      const candidate = dgram.createSocket('udp6');
+      v6Sock = candidate;
+      t.after(() => {
+        try { candidate.close(); } catch {}
+      });
       await new Promise((resolve, reject) => {
-        v6Sock.once('error', reject);
-        v6Sock.bind(0, '::1', () => {
-          v6Sock.removeListener('error', reject);
+        candidate.once('error', reject);
+        candidate.bind(0, '::1', () => {
+          candidate.removeListener('error', reject);
           resolve();
         });
       });
       ipv6LoopbackOk = true;
     } catch {
+      if (v6Sock !== null) {
+        try { v6Sock.close(); } catch {}
+      }
       v6Sock = null;
     }
     if (ipv6LoopbackOk && v6Sock !== null) {
@@ -230,9 +243,10 @@ test('UdpStunService binds dual-stack by default, answers IPv4 and IPv6 RFC 5389
       t.diagnostic('IPv6 loopback unavailable in test host; skipping live ::1 probe');
     }
   } finally {
-    v4Sock.close();
-    if (v6Sock !== null) v6Sock.close();
-    await svc.close();
+    try { v4Sock.close(); } catch {}
+    if (v6Sock !== null) {
+      try { v6Sock.close(); } catch {}
+    }
   }
 });
 

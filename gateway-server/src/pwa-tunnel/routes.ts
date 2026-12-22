@@ -1,5 +1,6 @@
 import type { IncomingMessage } from 'node:http';
 
+import { MAX_ICE_SERVERS, type GatewayIceServer } from '../config.js';
 import {
   ApiError,
   SlidingWindowRateLimiter,
@@ -347,7 +348,7 @@ function formatStunHost(host: string): string {
 
 function buildPublicStunServers(ctx: RouteContext, host: string | null): string[] {
   const meta = ctx.config.runtimeMeta;
-  const effectiveHost = host ?? ctx.config.publicStunHost ?? null;
+  const effectiveHost = ctx.config.publicStunHost ?? host ?? null;
   if (effectiveHost === null || effectiveHost.length === 0 || meta === undefined || meta.udpPort <= 0) return [];
   const stunHost = formatStunHost(effectiveHost);
   const servers = [`stun:${stunHost}:${meta.udpPort}`];
@@ -355,6 +356,23 @@ function buildPublicStunServers(ctx: RouteContext, host: string | null): string[
     servers.push(`stun:${stunHost}:${meta.udpAltPort}`);
   }
   return servers;
+}
+
+export function mergeHostedIceServers(
+  iceServers: readonly GatewayIceServer[],
+  stunServers: readonly string[],
+): GatewayIceServer[] {
+  if (iceServers.length === 0 || stunServers.length === 0) return iceServers.slice(0, MAX_ICE_SERVERS);
+  const kept = iceServers.slice(0, MAX_ICE_SERVERS - 1);
+  const existing = new Set<string>();
+  for (const entry of kept) {
+    for (const url of typeof entry.urls === 'string' ? [entry.urls] : entry.urls) {
+      existing.add(url.toLowerCase());
+    }
+  }
+  const remainingStuns = stunServers.filter((url) => !existing.has(url.toLowerCase()));
+  if (remainingStuns.length === 0) return iceServers.slice(0, MAX_ICE_SERVERS);
+  return [{ urls: remainingStuns }, ...kept];
 }
 
 async function handleGetHostedAssignment(ctx: RouteContext): Promise<void> {
@@ -397,7 +415,11 @@ async function handleGetHostedAssignment(ctx: RouteContext): Promise<void> {
   const statusUrl = `${statusOrigin}/api/v1/hosted-pwa/status?routeId=${encodeURIComponent(addr.routeId)}`;
   const vapidHost = consoleHost ?? state.baseDomain;
   const generation = ctx.pwaTunnel?.tunnel?.getRouteGeneration(addr.routeId) ?? 1;
-  const iceServers = ctx.config.iceServers;
+  const stunServers = buildPublicStunServers(ctx, consoleHost);
+  const configuredIceServers = ctx.config.iceServers;
+  const iceServers = configuredIceServers !== undefined && configuredIceServers.length > 0
+    ? mergeHostedIceServers(configuredIceServers, stunServers)
+    : undefined;
 
   sendOk(ctx.res, {
     enabled: true,
@@ -412,7 +434,7 @@ async function handleGetHostedAssignment(ctx: RouteContext): Promise<void> {
     publicUrl: addr.publicUrl,
     statusUrl,
     vapidSubject: vapidHost !== null ? `mailto:pwa@${vapidHost}` : 'mailto:pwa@localhost',
-    stunServers: buildPublicStunServers(ctx, consoleHost),
+    stunServers,
     ...(iceServers !== undefined && iceServers.length > 0 ? { iceServers } : {}),
     tutorialUrl: state.tutorialUrl,
   });
