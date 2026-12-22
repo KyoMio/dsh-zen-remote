@@ -1764,6 +1764,7 @@ function createImplicitLaunchState(clientId, ready) {
   }
   launchStates.set(launchId, state)
   if (!launchStateForId(currentLaunchId)) currentLaunchId = launchId
+  pruneLaunchStates()
   return state
 }
 function createAnonymousLaunchState() {
@@ -1807,12 +1808,20 @@ function launchIdForMessageEvent(event) {
   const sourceId = event && event.source && typeof event.source.id === 'string' ? event.source.id : ''
   if (explicit !== '') {
     const state = launchStateForId(explicit)
-    if (!state) return ''
-    if (sourceId !== '') {
-      if (state.clientId && state.clientId !== sourceId) return ''
-      if (!state.clientId) state.clientId = sourceId
+    if (state) {
+      if (sourceId !== '') {
+        if (state.clientId && state.clientId !== sourceId) return ''
+        if (!state.clientId) state.clientId = sourceId
+      }
+      return state.launchId
     }
-    return state.launchId
+    if (sourceId !== '') {
+      const byClient = findLaunchStateByClient(sourceId)
+      if (byClient) return byClient.launchId
+      return createImplicitLaunchState(sourceId, true).launchId
+    }
+    if (launchStates.size > 0) return ''
+    return createImplicitLaunchState('', true).launchId
   }
   if (sourceId !== '') {
     const byClient = findLaunchStateByClient(sourceId)

@@ -97,10 +97,13 @@
   <button type="button" data-act="retry">Retry</button>
   <script>
     // This page is also served directly from the offline cache.
-    var zh = String((typeof navigator !== 'undefined' && navigator.language) || '').toLowerCase().indexOf('zh') === 0
-    document.documentElement.lang = zh ? 'zh-CN' : 'en'
     var params = new URLSearchParams(location.search || '')
     var meta = (window && window.__DSH_OFFLINE_META__) || {}
+    var rawLang = (typeof meta.lang === 'string' && meta.lang.trim())
+      ? meta.lang.trim()
+      : ((typeof navigator !== 'undefined' && navigator.language) || '')
+    var zh = String(rawLang).toLowerCase().indexOf('zh') === 0
+    document.documentElement.lang = zh ? 'zh-CN' : 'en'
     var reason = params.get('reason') || (window && window.__DSH_OFFLINE_REASON__) || meta.reason || ''
     var COPY = {
       desktop_offline: {
@@ -356,18 +359,49 @@
       writeOfflineBackoff(next)
       return next
     }
+    function isOfflineNow() {
+      return typeof navigator !== 'undefined' && navigator.onLine === false
+    }
+    function canAutoRecover() {
+      return !reloading && document.hidden !== true && !isOfflineNow()
+    }
+    function runLanReconnectTick() {
+      if (!canAutoRecover()) return
+      if (typeof fetch !== 'function') {
+        reconnect()
+        return
+      }
+      if (pollInFlight) return
+      pollInFlight = true
+      var gen = ++pollGeneration
+      probeOriginShell().then(function (recovered) {
+        if (gen !== pollGeneration) return
+        pollInFlight = false
+        if (reloading) return
+        if (recovered) {
+          if (document.hidden === true) {
+            pendingReloadOnVisible = true
+            return
+          }
+          reconnect()
+          return
+        }
+        if (canAutoRecover()) scheduleAutoReconnect()
+      })
+    }
     function scheduleAutoReconnect() {
       clearAutoRetryTimer()
+      if (!canAutoRecover()) return
       var attempt = readOfflineBackoff()
       writeOfflineBackoff(Math.min(3, attempt + 1))
       var delay = jitteredDelay(attempt)
       if (typeof setTimeout === 'function') {
         autoRetryTimer = setTimeout(function () {
           autoRetryTimer = null
-          reconnect()
+          runLanReconnectTick()
         }, delay)
       } else {
-        autoRetryInterval = setInterval(function () { reconnect() }, delay)
+        autoRetryInterval = setInterval(function () { runLanReconnectTick() }, delay)
       }
     }
     function clearAutoRetryTimer() {
@@ -636,7 +670,48 @@
       }
       scheduleNextPoll()
     } else {
+      if (typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', function () {
+          if (reloading) return
+          if (document.hidden === true) {
+            clearAutoRetryTimer()
+            abortInFlightPoll()
+          } else if (pendingReloadOnVisible) {
+            reconnect()
+          } else if (!isOfflineNow()) {
+            if (typeof fetch === 'function') {
+              clearAutoRetryTimer()
+              runLanReconnectTick()
+            } else {
+              scheduleAutoReconnect()
+            }
+          }
+        })
+      }
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('offline', function () {
+          if (reloading) return
+          clearAutoRetryTimer()
+          abortInFlightPoll()
+        })
+      }
       scheduleAutoReconnect()
+    }
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('online', function () {
+        if (reloading) return
+        clearOfflineBackoff()
+        pollAttempt = 0
+        if (document.hidden === true) return
+        if (statusEndpoint && typeof fetch === 'function') {
+          clearPollTimer()
+          if (!pollInFlight) pollOnce()
+        } else {
+          clearAutoRetryTimer()
+          runLanReconnectTick()
+        }
+      })
     }
   </script>
 </body>

@@ -5484,3 +5484,101 @@ test('sw: content-hash cache reuses unchanged plugins and package chunks across 
   assert.ok(swAuth.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'explicit 401 on /lan-gate/plugin-hashes broadcasts auth-lost')
   assert.strictEqual(swAuth.cacheStores.has('dsh-mobile-pwa-plugins-v1'), false, 'explicit 401 purges PLUGIN_CACHE')
 })
+
+test('sw: stale launchId after worker takeover adopts claimed client via source.id without hijacking other clients', async () => {
+  const manifest = {
+    rev: 'g-takeover-new',
+    entries: [{ id: 'pkg-a', rev: 'aaaa2222', url: 'plugins/??pkg-a/client.js&rev=aaaa2222' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa2222', rev: 'aaaa2222', entries: ['pkg-a'] }]
+  }
+  const newHtml = manifestHtml(manifest).replace('/assets/index-HashOne1.js', '/assets/index-NewTakeover2.js')
+  const observedAsset = ORIGIN + '/assets/chunk-Claimed1.js'
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      return new Response(newHtml, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"takeover-v2"' }
+      })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  }, { autoWarmReady: false })
+
+  // A claimed tab left open from a previous worker posts ready + warm-shell with a stale launchId.
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-shell-ready', launchId: 'old-worker-1', assets: [observedAsset] },
+    source: { id: 'client-claimed' },
+    waitUntil: () => {}
+  })
+  assert.strictEqual(rootCalls, 0, 'dsh-pwa-shell-ready only adopts and marks ready without fetching root')
+
+  let warmDone
+  sw.listeners.message({
+    data: {
+      type: 'dsh-warm-shell',
+      launchId: 'old-worker-1',
+      entry: ORIGIN + '/assets/index-OldTakeover1.js',
+      bootSig: 'old-boot-sig',
+      assets: [observedAsset]
+    },
+    source: { id: 'client-claimed' },
+    waitUntil: (p) => { warmDone = p }
+  })
+  assert.ok(warmDone, 'dsh-warm-shell with stale launchId adopts client and schedules refreshAppShell')
+  await warmDone
+  assert.ok(rootCalls >= 1, 'refreshAppShell revalidated root for the adopted tab')
+  assert.ok(
+    sw.clientMessages.some((m) => m.type === 'dsh-pwa-entry-changed' || m.type === 'dsh-pwa-shell-updated'),
+    'adopted tab receives shell update notification after worker takeover'
+  )
+  const runtimeCache = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  assert.ok(await runtimeCache.match(observedAsset), 'observed assets from adopted tab are prewarmed')
+
+  // A second tab navigates on the new worker and gets its own launchId bound to client-active.
+  const navActive = dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }, { clientId: 'client-active' })
+  const activeHtml = await (await navActive).text()
+  const activeLaunchId = (activeHtml.match(/<meta name="dsh-pwa-launch-id" content="([^"]+)"/) || [])[1]
+  assert.ok(activeLaunchId)
+
+  // client-claimed cannot hijack client-active's launch state by spoofing activeLaunchId.
+  const callsBeforeSpoof = rootCalls
+  let spoofWarmDone = null
+  sw.listeners.message({
+    data: {
+      type: 'dsh-warm-shell',
+      launchId: activeLaunchId,
+      entry: ORIGIN + '/assets/index-OldTakeover1.js',
+      bootSig: 'old-boot-sig',
+      assets: []
+    },
+    source: { id: 'client-claimed' },
+    waitUntil: (p) => { spoofWarmDone = p }
+  })
+  assert.strictEqual(spoofWarmDone, null, 'mismatched source.id cannot hijack another client launch state')
+  assert.strictEqual(rootCalls, callsBeforeSpoof)
+
+  // Posting with client-claimed's own stale launchId still succeeds via its adopted client state.
+  let secondWarmDone = null
+  sw.listeners.message({
+    data: {
+      type: 'dsh-warm-shell',
+      launchId: 'old-worker-1',
+      entry: ORIGIN + '/assets/index-NewTakeover2.js',
+      bootSig: '',
+      assets: []
+    },
+    source: { id: 'client-claimed' },
+    waitUntil: (p) => { secondWarmDone = p }
+  })
+  assert.ok(secondWarmDone, 'client-claimed keeps using its adopted launch state alongside newer tabs')
+  await secondWarmDone
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-shell-ready', launchId: activeLaunchId, assets: [] },
+    source: { id: 'client-active' },
+    waitUntil: () => {}
+  })
+  await navActive.waitUntilDone()
+})
+
