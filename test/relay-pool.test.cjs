@@ -719,3 +719,321 @@ test('probeAndRestoreAll caps concurrent probes at 8 and tolerates concurrent un
   )
   pool.stop()
 })
+
+async function makeOfflinePairedPool(t, count) {
+  const stateFile = tempStateFile(t)
+  const env = new Map()
+  const { created, factory } = makeFakeClientFactory(env)
+  const pool = mod.createRelayPool(
+    baseOptions(stateFile, {
+      createClient: factory,
+      getMaxServers: () => count,
+    }),
+  )
+  for (let i = 1; i <= count; i += 1) {
+    const result = await pool.pair({ serverUrl: `http://10.6.0.${i}:3088`, token: `t${i}` })
+    assert.equal(result.ok, true, `server ${i} paired`)
+  }
+  await settle()
+  assert.equal(pool.entries().length, count)
+  assert.equal(created.length, count)
+  assert.equal(created.every((client) => client.state === 'offline'), true)
+  return { pool, created, env }
+}
+
+function installWaveOneDeferredProbes(clients) {
+  const calls = clients.map(() => 0)
+  const restoreCalls = clients.map(() => 0)
+  const resolvers = new Map()
+  clients.forEach((client, index) => {
+    const baseRestore = client.networkRestored.bind(client)
+    client.networkRestored = () => {
+      restoreCalls[index] += 1
+      return baseRestore()
+    }
+    if (index < 8) {
+      client.probeHealth = () => {
+        calls[index] += 1
+        return new Promise((resolve) => {
+          resolvers.set(index, (ok) => resolve(ok))
+        })
+      }
+    } else {
+      client.probeHealth = () => {
+        calls[index] += 1
+        return Promise.resolve(false)
+      }
+    }
+  })
+  const resolve = (index, ok) => {
+    const resolver = resolvers.get(index)
+    assert.ok(resolver, `wave-1 probe ${index} is in flight`)
+    resolvers.delete(index)
+    resolver(ok)
+  }
+  return { calls, restoreCalls, resolve }
+}
+
+test('probeAndRestoreAll skips a queued wave-2 entry that is unpaired before its turn', async (t) => {
+  const { pool, created } = await makeOfflinePairedPool(t, 9)
+  const probes = installWaveOneDeferredProbes(created)
+
+  const sweep = pool.probeAndRestoreAll()
+  await settle()
+  assert.deepEqual(probes.calls.slice(0, 8), [1, 1, 1, 1, 1, 1, 1, 1], 'wave 1 fills the 8 workers')
+  assert.equal(probes.calls[8], 0, 'the ninth entry waits behind the 8-worker cap')
+
+  const queued = pool.entries()[8]
+  assert.equal(pool.unpair(queued.entryId), true)
+  for (let i = 0; i < 8; i += 1) probes.resolve(i, false)
+
+  const outcome = await sweep
+  assert.deepEqual(outcome, { reachable: false, reconnected: false })
+  assert.equal(probes.calls[8], 0, 'a wave-2 entry removed while queued is never probed')
+  assert.equal(created[8].stopped, true)
+  pool.stop()
+})
+
+test('probeAndRestoreAll skips a queued wave-2 entry that recovered to online before its turn', async (t) => {
+  const { pool, created, env } = await makeOfflinePairedPool(t, 9)
+  const probes = installWaveOneDeferredProbes(created)
+
+  const sweep = pool.probeAndRestoreAll()
+  await settle()
+  assert.deepEqual(probes.calls.slice(0, 8), [1, 1, 1, 1, 1, 1, 1, 1], 'wave 1 fills the 8 workers')
+  assert.equal(probes.calls[8], 0, 'the ninth entry waits behind the 8-worker cap')
+
+  env.set('http://10.6.0.9:3088|t9', { serverId: '99999999', serverName: 's9' })
+  await created[8].connect()
+  assert.equal(created[8].state, 'online')
+  for (let i = 0; i < 8; i += 1) probes.resolve(i, false)
+
+  const outcome = await sweep
+  assert.deepEqual(outcome, { reachable: false, reconnected: false })
+  assert.equal(probes.calls[8], 0, 'a wave-2 entry already online when its turn comes is never probed')
+  pool.stop()
+})
+
+test('probeAndRestoreAll ignores a wave-1 entry removed mid-probe even when its probe resolves true', async (t) => {
+  const { pool, created } = await makeOfflinePairedPool(t, 9)
+  const probes = installWaveOneDeferredProbes(created)
+
+  const sweep = pool.probeAndRestoreAll()
+  await settle()
+  assert.deepEqual(probes.calls.slice(0, 8), [1, 1, 1, 1, 1, 1, 1, 1], 'wave 1 fills the 8 workers')
+  assert.equal(probes.calls[8], 0, 'the ninth entry waits behind the 8-worker cap')
+
+  const removed = pool.entries()[0]
+  assert.equal(pool.unpair(removed.entryId), true)
+  probes.resolve(0, true)
+  for (let i = 1; i < 8; i += 1) probes.resolve(i, false)
+
+  const outcome = await sweep
+  assert.deepEqual(outcome, { reachable: false, reconnected: false }, 'the removed entry must not mark reachable')
+  assert.equal(probes.calls[0], 1)
+  assert.equal(probes.calls[8], 1, 'the queued wave-2 entry was still probed and failed')
+  assert.equal(probes.restoreCalls[0], 0, 'the removed entry never calls networkRestored')
+  assert.equal(probes.restoreCalls.slice(1).every((count) => count === 0), true)
+  pool.stop()
+})
+
+test('probeAndRestoreAll ignores a probe whose entry recovered online mid-probe', async (t) => {
+  const { pool, created, env } = await makeOfflinePairedPool(t, 1)
+  const client = created[0]
+  let probeCalls = 0
+  let resolveProbe
+  client.probeHealth = () => {
+    probeCalls += 1
+    return new Promise((resolve) => {
+      resolveProbe = resolve
+    })
+  }
+  let restoreCalls = 0
+  client.networkRestored = () => {
+    restoreCalls += 1
+    return true
+  }
+
+  const sweep = pool.probeAndRestoreAll()
+  await settle()
+  assert.equal(probeCalls, 1)
+
+  env.set('http://10.6.0.1:3088|t1', { serverId: '11111111', serverName: 's1' })
+  await client.connect()
+  assert.equal(client.state, 'online')
+  resolveProbe(true)
+
+  assert.deepEqual(await sweep, { reachable: false, reconnected: false })
+  assert.equal(restoreCalls, 0, 'an entry already online when its probe resolves is not restored again')
+  pool.stop()
+})
+
+test('probeAndRestoreAll ignores a stale probe after a same-URL re-pair with new credentials', async (t) => {
+  const { pool, created } = await makeOfflinePairedPool(t, 1)
+  const client = created[0]
+  let resolveProbe
+  client.probeHealth = () =>
+    new Promise((resolve) => {
+      resolveProbe = resolve
+    })
+  let restoreCalls = 0
+  client.networkRestored = () => {
+    restoreCalls += 1
+    return true
+  }
+
+  const sweep = pool.probeAndRestoreAll()
+  await settle()
+  const repair = await pool.pair({ serverUrl: 'http://10.6.0.1:3088', token: 't-new' })
+  assert.equal(repair.ok, true)
+  assert.equal(repair.replaced, true)
+  assert.equal(created.length, 1, 'same-URL re-pair reuses the entry and its client')
+  await settle()
+  assert.equal(client.state, 'offline', 'the new credentials still cannot reach the server')
+
+  resolveProbe(true)
+  assert.deepEqual(await sweep, { reachable: false, reconnected: false }, 'the old-credential probe must not mark reachable')
+  assert.equal(restoreCalls, 0, 'the old-credential probe must not restore the new credentials')
+  pool.stop()
+})
+
+test('overlapping probeAndRestoreAll calls share one pool-wide 8-probe concurrency cap', async (t) => {
+  const { pool, created } = await makeOfflinePairedPool(t, 16)
+  let inFlight = 0
+  let maxInFlight = 0
+  let totalCalls = 0
+  const pending = []
+  created.forEach((client) => {
+    client.probeHealth = () => {
+      inFlight += 1
+      totalCalls += 1
+      if (inFlight > maxInFlight) maxInFlight = inFlight
+      return new Promise((resolve) => {
+        pending.push((ok) => {
+          inFlight -= 1
+          resolve(ok)
+        })
+      })
+    }
+  })
+
+  const first = pool.probeAndRestoreAll()
+  const second = pool.probeAndRestoreAll()
+  await settle()
+
+  for (let wave = 0; wave < 4; wave += 1) {
+    assert.equal(totalCalls, 8 * (wave + 1))
+    assert.equal(inFlight, 8, 'both sweeps together keep exactly 8 probes in flight')
+    assert.equal(maxInFlight, 8, 'global in-flight probes never exceed 8')
+    const batch = pending.splice(0)
+    assert.equal(batch.length, 8)
+    for (const resolve of batch) resolve(false)
+    await settle()
+  }
+
+  assert.equal(totalCalls, 32, 'both sweeps probed all 16 offline entries')
+  assert.equal(maxInFlight, 8)
+  const outcomes = await Promise.all([first, second])
+  assert.deepEqual(outcomes, [
+    { reachable: false, reconnected: false },
+    { reachable: false, reconnected: false },
+  ])
+  pool.stop()
+})
+
+test('pool.stop() wakes queued probe waiters before in-flight probes settle', async (t) => {
+  const { pool, created } = await makeOfflinePairedPool(t, 9)
+  const probes = installWaveOneDeferredProbes(created)
+
+  const first = pool.probeAndRestoreAll()
+  await settle()
+  assert.deepEqual(probes.calls.slice(0, 8), [1, 1, 1, 1, 1, 1, 1, 1], 'the first sweep occupies all 8 slots')
+  assert.equal(probes.calls[8], 0)
+
+  let secondSettled = false
+  const second = pool.probeAndRestoreAll().then((result) => {
+    secondSettled = true
+    return result
+  })
+  await settle()
+  assert.equal(secondSettled, false, 'the second sweep waits behind the occupied slots')
+  assert.equal(probes.calls[8], 0, 'no queued entry was probed while waiting')
+
+  pool.stop()
+  await settle()
+  assert.equal(secondSettled, true, 'stop() resolves queued waiters before the in-flight probes settle')
+  assert.deepEqual(await second, { reachable: false, reconnected: false })
+
+  for (let i = 0; i < 8; i += 1) probes.resolve(i, true)
+  const firstOutcome = await first
+  assert.deepEqual(firstOutcome, { reachable: false, reconnected: false }, 'stopped in-flight entries never mark reachable')
+  assert.equal(probes.restoreCalls.every((count) => count === 0), true, 'no networkRestored() is called after stop()')
+})
+
+test('probeAndRestoreAll re-probes with new credentials after a same-URL re-pair', async (t) => {
+  const stateFile = tempStateFile(t)
+  const requests = []
+  const pendingPings = []
+  const fetchImpl = async (url, init) => {
+    const pathname = new URL(String(url)).pathname
+    const token = init?.headers?.authorization?.replace(/^Bearer /, '')
+    requests.push({ pathname, token })
+    if (pathname.endsWith('/v1/handshake')) throw new TypeError('offline')
+    if (pathname.endsWith('/ping')) {
+      return new Promise((resolve) => {
+        pendingPings.push({ token, resolve })
+      })
+    }
+    throw new Error(`unexpected request ${pathname}`)
+  }
+  const pool = mod.createRelayPool({
+    stateFile,
+    computeOwnFingerprints: () => ({}),
+    fetchImpl,
+    requestTimeoutMs: 5_000,
+    infoRefreshMs: 0,
+  })
+  t.after(() => pool.stop())
+
+  const paired = await pool.pair({ serverUrl: 'http://10.7.0.1:3088', token: 'tok-old' })
+  assert.equal(paired.ok, true)
+  await settle()
+  assert.equal(pool.entries()[0].client.state, 'offline')
+
+  const firstSweep = pool.probeAndRestoreAll()
+  await settle()
+  assert.deepEqual(
+    requests.filter((entry) => entry.pathname.endsWith('/ping')).map((entry) => entry.token),
+    ['tok-old'],
+    'the first sweep sends one /ping with the old credentials',
+  )
+  const staleProbe = pool.entries()[0].client.probeHealth()
+
+  const repair = await pool.pair({ serverUrl: 'http://10.7.0.1:3088', token: 'tok-new' })
+  assert.equal(repair.ok, true)
+  assert.equal(repair.replaced, true)
+  await settle()
+  assert.equal(pool.entries().length, 1)
+  assert.equal(pool.entries()[0].client.state, 'offline', 'the new credentials still fail their handshake')
+
+  const secondSweep = pool.probeAndRestoreAll()
+  await settle()
+  const pings = requests.filter((entry) => entry.pathname.endsWith('/ping'))
+  const oldPing = pendingPings.find((entry) => entry.token === 'tok-old')
+  const newPing = pendingPings.find((entry) => entry.token === 'tok-new')
+
+  if (oldPing !== undefined) oldPing.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+  if (newPing !== undefined) newPing.resolve(new Response(JSON.stringify({ ok: false }), { status: 503 }))
+  const [firstOutcome, secondOutcome] = await Promise.all([firstSweep, secondSweep])
+
+  assert.deepEqual(
+    pings.map((entry) => entry.token),
+    ['tok-old', 'tok-new'],
+    'the new credentials send their own /ping instead of reusing the old in-flight probe',
+  )
+  assert.ok(oldPing, 'the old /ping was in flight')
+  assert.ok(newPing, 'the new /ping was in flight')
+  assert.deepEqual(firstOutcome, { reachable: false, reconnected: false }, 'the stale old-credential probe is ignored')
+  assert.deepEqual(secondOutcome, { reachable: false, reconnected: false }, 'the failing new-credential probe is not reachable')
+  assert.equal(await staleProbe, false, 'an old-epoch /ping resolves false even when its response was successful')
+})
