@@ -951,7 +951,14 @@ test('SettingsSection keeps form-level peer join failures off input aria-invalid
       password: collectNodes(tree, (n) => n.props?.id === 'zr-settings-peer-password')[0],
     }
   }
-  const alertText = () => textOfNode(collectNodes(h.getTree(), (n) => n.props?.id !== undefined && n.props?.role === 'alert'))
+  const alertText = () => textOfNode(
+    collectNodes(
+      h.getTree(),
+      (n) => n.props?.id !== undefined && (
+        n.props?.role === 'alert' || (typeof n.type === 'function' && n.type.name === 'FormError')
+      ),
+    ),
+  )
   const joinButton = () => collectNodes(
     h.getTree(),
     (n) => n.type === h.ButtonStub && textOfNode(n).includes('wizard.peer.requestJoin'),

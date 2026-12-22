@@ -777,7 +777,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     overflow-y: hidden !important;
     scrollbar-width: none !important;
     -webkit-overflow-scrolling: touch;
-    margin-bottom: -2px;
+    margin-bottom: 0;
   }
   [data-mobile-nav="attach-chips"]::-webkit-scrollbar {
     display: none !important;
@@ -896,7 +896,6 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     height: 36px;
     padding: 0;
     border-radius: 8px;
-    overflow: hidden;
   }
   [data-mobile-nav="attach-chip-art"] {
     position: relative;
@@ -913,6 +912,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   [data-kind="image"] > [data-mobile-nav="attach-chip-art"] {
     width: 100%;
     height: 100%;
+    border-radius: 8px;
   }
   /* The <img> is stacked over the paperclip, not swapped for it: a format the
      engine cannot decode (HEIC outside WebKit) simply paints nothing and the
@@ -932,6 +932,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     text-overflow: ellipsis;
   }
   [data-mobile-nav="attach-chip-remove"] {
+    position: relative;
     display: grid;
     place-items: center;
     flex: none;
@@ -945,6 +946,17 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     cursor: pointer;
     touch-action: manipulation;
   }
+  [data-mobile-nav="attach-chip-remove"]::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 100%;
+    height: 100%;
+    min-width: var(--zr-target-min, 24px);
+    min-height: var(--zr-target-min, 24px);
+    transform: translate(-50%, -50%);
+  }
   /* On a tile the × floats in the corner over the picture, so it needs its own
      ground to stay legible against an arbitrary photo. */
   [data-kind="image"] > [data-mobile-nav="attach-chip-remove"] {
@@ -956,8 +968,15 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     background: rgba(0, 0, 0, .55);
     color: #fff;
   }
-  [data-mobile-nav="attach-chip-remove"]:active {
+  [data-kind="image"] > [data-mobile-nav="attach-chip-remove"]::before {
+    top: -1px;
+    right: -1px;
+    left: auto;
+    transform: none;
+  }
+  [data-mobile-nav="attach-chip-remove"]:active svg {
     transform: scale(.9);
+    transform-origin: center;
   }
 
   /* --- 8. the official stats strip leaves the composer ---

@@ -16,6 +16,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { copyTextToClipboard } from '../clipboard.ts'
+import { useAnnouncer } from '../LiveRegion.tsx'
 
 export interface WizardCardProps {
   title: string
@@ -31,6 +32,7 @@ export interface WizardCardProps {
 export function WizardCard({ title, children, copyText, copyLabel, copiedLabel, closeLabel, primaryAction, onClose }: WizardCardProps): ReactNode {
   const [copied, setCopied] = useState(false)
   const copiedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const { announce, announcer } = useAnnouncer()
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
@@ -47,6 +49,7 @@ export function WizardCard({ title, children, copyText, copyLabel, copiedLabel, 
     if (copyText === undefined || copyText === null || copyText === '') return
     if (await copyTextToClipboard(copyText)) {
       setCopied(true)
+      announce(copiedLabel)
       if (copiedTimer.current !== undefined) clearTimeout(copiedTimer.current)
       copiedTimer.current = setTimeout(() => setCopied(false), 2000)
     }
@@ -69,6 +72,7 @@ export function WizardCard({ title, children, copyText, copyLabel, copiedLabel, 
           ) : null}
           {primaryAction}
         </div>
+        {announcer}
       </div>
     </div>
   )

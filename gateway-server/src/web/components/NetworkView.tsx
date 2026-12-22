@@ -49,6 +49,7 @@ import type { UsageLevel } from '../format';
 import { Modal } from './Modal';
 import { ChevronIcon, LockIcon, RefreshIcon, SettingsIcon } from './Icons';
 import { DeviceDetail } from './DeviceDetail';
+import { handleTableRowPointerClick } from './AccessibleTable';
 import type {
   AdmissionMode,
   DevicePwaGrantResult,
@@ -965,19 +966,27 @@ export function NetworkView(props: NetworkViewProps) {
             <p>{t('devices.emptyBody')}</p>
           </div>
         ) : (
-          <table className="device-table">
-            <thead>
-              <tr>
-                <th scope="col">{t('network.devices')}</th>
-                <th scope="col">{t('devices.status')}</th>
-                <th scope="col">{t('devices.connections')}</th>
-                <th scope="col" className="mono-col">
+          <table role="table" className="device-table">
+            <thead role="rowgroup">
+              <tr role="row">
+                <th role="columnheader" scope="col">{t('network.devices')}</th>
+                <th role="columnheader" scope="col">{t('devices.status')}</th>
+                <th role="columnheader" scope="col">{t('devices.connections')}</th>
+                <th role="columnheader" scope="col" className="mono-col">
                   {t('devices.latency')}
                 </th>
-                <th scope="col" aria-hidden="true" />
+                <th role="columnheader" scope="col" aria-hidden="true" />
               </tr>
             </thead>
-            <tbody>
+            <tbody
+              role="rowgroup"
+              onClick={(event) =>
+                handleTableRowPointerClick(event, (nodeId) => {
+                  onUi({ confirmTarget: null });
+                  setDetailNodeId(nodeId);
+                })
+              }
+            >
               {joinedMembers.map((member) => {
                 const status = memberStatusView(member.status, member.online, t);
                 const { direct, relay, blocked, latency } = summarizeMemberConnections(member, joinedMembers, links);
@@ -986,35 +995,33 @@ export function NetworkView(props: NetworkViewProps) {
                 const lastSeenText = member.online ? null : relativeText(t, relativeTime(member.lastSeenAt, Date.now()));
                 return (
                   <tr
+                    role="row"
                     key={member.nodeId}
+                    data-device-id={member.nodeId}
                     className={`device-row${member.status === 'paused' ? ' is-paused' : ''}`}
-                    tabIndex={0}
-                    aria-label={displayName(member, t)}
-                    onClick={() => {
-                      onUi({ confirmTarget: null });
-                      setDetailNodeId(member.nodeId);
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault();
-                        onUi({ confirmTarget: null });
-                        setDetailNodeId(member.nodeId);
-                      }
-                    }}
                   >
-                    <td className="device-cell-name">
-                      <div className="device-name-line">
-                        <span className="device-name">{displayName(member, t)}</span>
-                        {member.pluginVersion && (
-                          <span className="device-version mono">v{member.pluginVersion}</span>
-                        )}
-                        {isMemberPluginOutdated(member.pluginVersion, maxPluginVer) && (
-                          <span className="badge badge-warn">{t('devices.pluginOutdatedBadge')}</span>
-                        )}
-                      </div>
-                      {member.note !== null && <div className="device-note">{member.note}</div>}
+                    <td role="cell" className="device-cell-name" data-label={t('network.devices')}>
+                      <button
+                        type="button"
+                        className="row-trigger-btn"
+                        onClick={() => {
+                          onUi({ confirmTarget: null });
+                          setDetailNodeId(member.nodeId);
+                        }}
+                      >
+                        <span className="device-name-line">
+                          <span className="device-name">{displayName(member, t)}</span>
+                          {member.pluginVersion && (
+                            <span className="device-version mono">v{member.pluginVersion}</span>
+                          )}
+                          {isMemberPluginOutdated(member.pluginVersion, maxPluginVer) && (
+                            <span className="badge badge-warn">{t('devices.pluginOutdatedBadge')}</span>
+                          )}
+                        </span>
+                        {member.note !== null && <span className="device-note">{member.note}</span>}
+                      </button>
                     </td>
-                    <td className="device-cell-status">
+                    <td role="cell" className="device-cell-status" data-label={t('devices.status')}>
                       <span className="status-inline">
                         <span className="dot-row">
                           <span className={`dot ${status.dot}`} aria-hidden="true" />
@@ -1027,7 +1034,7 @@ export function NetworkView(props: NetworkViewProps) {
                         )}
                       </span>
                     </td>
-                    <td className="device-cell-conn">
+                    <td role="cell" className="device-cell-conn" data-label={t('devices.connections')}>
                       <div className="conn-summary">
                         {showConn ? (
                           <>
@@ -1055,8 +1062,10 @@ export function NetworkView(props: NetworkViewProps) {
                         )}
                       </div>
                     </td>
-                    <td className="device-cell-latency mono">{latency}</td>
-                    <td className="row-arrow" aria-hidden="true">
+                    <td role="cell" className="device-cell-latency mono" data-label={t('devices.latency')}>
+                      {latency}
+                    </td>
+                    <td role="cell" className="row-arrow" aria-hidden="true">
                       <ChevronIcon direction="right" size={14} />
                     </td>
                   </tr>

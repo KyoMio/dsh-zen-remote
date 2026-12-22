@@ -1,12 +1,13 @@
 'use strict'
 
-const SHELL_CACHE = 'dsh-mobile-pwa-shell-v7'
+const SHELL_CACHE = 'dsh-mobile-pwa-shell-v8'
 const RUNTIME_CACHE = 'dsh-mobile-pwa-runtime-v4'
 const META_CACHE = 'dsh-mobile-pwa-meta-v1'
 const PLUGIN_CACHE = 'dsh-mobile-pwa-plugins-v1'
 // v3 pages can start a second session list from inline code before validation.
 const NAV_CACHE = 'dsh-mobile-pwa-nav-v6'
 const META_KEY = '/__dsh_pwa_meta.json'
+const VAPID_KEY = '/__dsh_pwa_vapid.json'
 const APP_SHELL_KEY = '/__dsh_app_shell__'
 const BOOT_HASHES_KEY = '/__dsh_boot_hashes__'
 const OFFLINE_PATH = '/pwa/offline.html'
@@ -18,6 +19,9 @@ const PLUGIN_PARTIAL_MAX_ENTRIES = 256
 const LEGACY_WHOLE_BATCH_MAX_ENTRIES = 160
 const PLUGIN_DELTA_MAX_ENTRIES = 160
 const PLUGIN_DELTA_MAX_BYTES = 8000
+const PLUGIN_DIRECT_CONCURRENCY = 3
+const PLUGIN_DELTA_CONCURRENCY = 2
+const PREWARM_CONCURRENCY = 2
 const MAX_PART_ENTRIES = 256
 const MAX_PART_BYTES = 16 * 1024 * 1024
 const MAX_PLUGIN_BATCH_BYTES = 48 * 1024 * 1024
@@ -41,6 +45,7 @@ const SHELL_PATHS = new Set([
   '/pwa/icons/icon-192.png',
   '/pwa/icons/icon-512.png',
   '/pwa/icons/icon-maskable.svg',
+  '/pwa/icons/icon-maskable-192.png',
   '/pwa/icons/icon-maskable-512.png',
   OFFLINE_PATH
 ])
@@ -940,6 +945,53 @@ function clearInFlightFetches() {
   inFlightComboFetches.clear()
   inFlightHashFetches.clear()
 }
+async function runBoundedPool(items, concurrency, shouldStop, workerFn) {
+  if (!Array.isArray(items) || items.length === 0) return
+  const stop = typeof shouldStop === 'function' ? shouldStop : () => false
+  const limit = Math.max(1, Math.min(Math.floor(Number(concurrency) || 1), items.length))
+  let nextIndex = 0
+  let halted = false
+  let failed = false
+  let firstError
+  const recordError = (error) => {
+    halted = true
+    if (!failed) {
+      failed = true
+      firstError = error
+    }
+  }
+  const shouldHalt = () => {
+    if (halted) return true
+    try {
+      if (stop()) {
+        halted = true
+        return true
+      }
+    } catch (error) {
+      recordError(error)
+      return true
+    }
+    return false
+  }
+  async function runWorker() {
+    while (true) {
+      if (shouldHalt()) return
+      const index = nextIndex
+      if (index >= items.length) return
+      nextIndex += 1
+      try {
+        await workerFn(items[index], index)
+      } catch (error) {
+        recordError(error)
+        return
+      }
+    }
+  }
+  const workers = []
+  for (let i = 0; i < limit; i += 1) workers.push(runWorker())
+  await Promise.allSettled(workers)
+  if (failed) throw firstError
+}
 function fetchBootPluginHashesShared(boot, epoch) {
   if (!boot) return Promise.resolve({ kind: 'unavailable' })
   if (boot.hashesLoaded) return Promise.resolve({ kind: 'ok' })
@@ -963,7 +1015,7 @@ function fetchBootPluginHashesShared(boot, epoch) {
     }
     if (epoch !== pairingEpoch) return { kind: 'stale' }
     if (res && await isExplicitDeviceRevocation(res)) {
-      await notifyAuthLost()
+      if (epoch === pairingEpoch) await notifyAuthLost()
       return { kind: 'stale' }
     }
     if (res && res.status === 409) return { kind: 'conflict' }
@@ -1002,7 +1054,7 @@ function fetchSinglePartShared(entry, epoch) {
     }
     if (epoch !== pairingEpoch) return { kind: 'stale' }
     if (res && await isExplicitDeviceRevocation(res)) {
-      await notifyAuthLost()
+      if (epoch === pairingEpoch) await notifyAuthLost()
       return { kind: 'stale' }
     }
     if (res && res.status === 409) return { kind: 'mismatch' }
@@ -1037,32 +1089,46 @@ async function fetchMissingDirect(misses, event, epoch, budget) {
   const fetched = new Map()
   const stores = []
   const bytesBudget = budget || createPluginByteBudget(0)
+  let stale = false
+  let mismatch = false
+  let tooLarge = false
   async function flushStores() {
     if (stores.length > 0) {
-      try { await Promise.all(stores) } catch (e) {}
+      const pending = stores.slice()
       stores.length = 0
+      await Promise.allSettled(pending)
     }
   }
-  for (const miss of misses) {
-    if (epoch !== pairingEpoch) return { stale: true }
-    const result = await fetchSinglePartShared(miss.entry, epoch)
-    if (epoch !== pairingEpoch || result.kind === 'stale') return { stale: true }
-    if (result.kind === 'mismatch') return { mismatch: true }
-    if (result.kind !== 'ok') continue
-    if (!bytesBudget.add(result.part.length)) {
-      await flushStores()
-      return { tooLarge: true }
-    }
-    fetched.set(miss.entry.id + '\u0000' + miss.entry.rev, result.part)
-    if (result.storePromise) {
-      if (event && typeof event.waitUntil === 'function') event.waitUntil(result.storePromise)
-      else stores.push(result.storePromise)
-    }
+  const shouldStop = () => stale || mismatch || tooLarge || epoch !== pairingEpoch
+  try {
+    await runBoundedPool(misses, PLUGIN_DIRECT_CONCURRENCY, shouldStop, async (miss) => {
+      const result = await fetchSinglePartShared(miss.entry, epoch)
+      if (result.kind === 'ok' && result.storePromise) {
+        if (event && typeof event.waitUntil === 'function') event.waitUntil(result.storePromise)
+        else stores.push(result.storePromise)
+      }
+      if (epoch !== pairingEpoch || result.kind === 'stale') {
+        stale = true
+        return
+      }
+      if (result.kind === 'mismatch') {
+        mismatch = true
+        return
+      }
+      if (result.kind !== 'ok') return
+      if (stale || mismatch || tooLarge) return
+      if (!bytesBudget.add(result.part.length)) {
+        tooLarge = true
+        return
+      }
+      fetched.set(miss.entry.id + '\u0000' + miss.entry.rev, result.part)
+    })
+  } finally {
+    await flushStores()
   }
-  if (stores.length > 0) {
-    try { await Promise.all(stores) } catch (e) {}
-    if (epoch !== pairingEpoch) return { stale: true }
-  }
+  if (epoch !== pairingEpoch || stale) return { stale: true }
+  if (mismatch) return { mismatch: true }
+  if (tooLarge) return { tooLarge: true }
   return fetched.size === misses.length ? { map: fetched } : null
 }
 function fetchMissingDeltaShared(misses, epoch) {
@@ -1083,7 +1149,7 @@ function fetchMissingDeltaShared(misses, epoch) {
       const res = await fetch(request)
       if (epoch !== pairingEpoch) return { kind: 'stale' }
       if (res && await isExplicitDeviceRevocation(res)) {
-        await notifyAuthLost()
+        if (epoch === pairingEpoch) await notifyAuthLost()
         return { kind: 'stale' }
       }
       if (res && res.status === 409) return { kind: 'mismatch' }
@@ -1145,37 +1211,56 @@ async function fetchMissingDelta(misses, event, epoch, budget) {
   const merged = new Map()
   const stores = []
   const bytesBudget = budget || createPluginByteBudget(0)
+  let stale = false
+  let mismatch = false
+  let tooLarge = false
+  let incomplete = false
   async function flushStores() {
     if (stores.length > 0) {
-      try { await Promise.all(stores) } catch (e) {}
+      const pending = stores.slice()
       stores.length = 0
+      await Promise.allSettled(pending)
     }
   }
-  for (const chunk of chunks) {
-    if (epoch !== pairingEpoch) return { stale: true }
-    const result = await fetchMissingDeltaShared(chunk, epoch)
-    if (epoch !== pairingEpoch || result.kind === 'stale') return { stale: true }
-    if (result.kind === 'mismatch') return { mismatch: true }
-    if (result.kind !== 'ok') {
-      await flushStores()
-      if (epoch !== pairingEpoch) return { stale: true }
-      if (merged.size > 0) return { map: merged, incomplete: true }
-      return null
-    }
-    for (const pair of result.map.entries()) {
-      if (!bytesBudget.add(pair[1].length)) {
-        await flushStores()
-        return { tooLarge: true }
+  const shouldStop = () => stale || mismatch || tooLarge || incomplete || epoch !== pairingEpoch
+  try {
+    await runBoundedPool(chunks, PLUGIN_DELTA_CONCURRENCY, shouldStop, async (chunk) => {
+      const result = await fetchMissingDeltaShared(chunk, epoch)
+      if (result.kind === 'ok' && result.storePromise) {
+        if (event && typeof event.waitUntil === 'function') event.waitUntil(result.storePromise)
+        else stores.push(result.storePromise)
       }
-      merged.set(pair[0], pair[1])
-    }
-    if (result.storePromise) {
-      if (event && typeof event.waitUntil === 'function') event.waitUntil(result.storePromise)
-      else stores.push(result.storePromise)
-    }
+      if (epoch !== pairingEpoch || result.kind === 'stale') {
+        stale = true
+        return
+      }
+      if (result.kind === 'mismatch') {
+        mismatch = true
+        return
+      }
+      if (result.kind !== 'ok') {
+        incomplete = true
+        return
+      }
+      if (stale || mismatch || tooLarge) return
+      for (const pair of result.map.entries()) {
+        if (!bytesBudget.add(pair[1].length)) {
+          tooLarge = true
+          return
+        }
+        merged.set(pair[0], pair[1])
+      }
+    })
+  } finally {
+    await flushStores()
   }
-  await flushStores()
-  if (epoch !== pairingEpoch) return { stale: true }
+  if (epoch !== pairingEpoch || stale) return { stale: true }
+  if (mismatch) return { mismatch: true }
+  if (tooLarge) return { tooLarge: true }
+  if (incomplete) {
+    if (merged.size > 0) return { map: merged, incomplete: true }
+    return null
+  }
   for (const miss of misses) {
     if (!merged.has(miss.entry.id + '\u0000' + miss.entry.rev)) return null
   }
@@ -1764,6 +1849,7 @@ function createImplicitLaunchState(clientId, ready) {
   }
   launchStates.set(launchId, state)
   if (!launchStateForId(currentLaunchId)) currentLaunchId = launchId
+  pruneLaunchStates()
   return state
 }
 function createAnonymousLaunchState() {
@@ -1807,12 +1893,21 @@ function launchIdForMessageEvent(event) {
   const sourceId = event && event.source && typeof event.source.id === 'string' ? event.source.id : ''
   if (explicit !== '') {
     const state = launchStateForId(explicit)
-    if (!state) return ''
-    if (sourceId !== '') {
-      if (state.clientId && state.clientId !== sourceId) return ''
-      if (!state.clientId) state.clientId = sourceId
+    if (state) {
+      if (sourceId !== '') {
+        if (state.clientId && state.clientId !== sourceId) return ''
+        if (!state.clientId) state.clientId = sourceId
+      }
+      return state.launchId
     }
-    return state.launchId
+    if (explicit.startsWith(SW_INSTANCE_ID + '-')) return ''
+    if (sourceId !== '') {
+      const byClient = findLaunchStateByClient(sourceId)
+      if (byClient) return byClient.launchId
+      return createImplicitLaunchState(sourceId, true).launchId
+    }
+    if (launchStates.size > 0) return ''
+    return createImplicitLaunchState('', true).launchId
   }
   if (sourceId !== '') {
     const byClient = findLaunchStateByClient(sourceId)
@@ -1897,6 +1992,37 @@ self.addEventListener('message', (event) => {
     if (!targetLaunchId) return
     if (Array.isArray(msg.assets)) rememberObservedAssets(msg.assets, pairingEpoch, targetLaunchId)
     refreshAppShell(event)
+    return
+  }
+  if (msg.type === 'dsh-pwa-vapid') {
+    const rawVapid = typeof msg.vapid === 'string' ? msg.vapid.trim() : ''
+    if (!rawVapid) return
+    const decodedVapid = decodeBase64Url(rawVapid)
+    if (!decodedVapid || decodedVapid.length === 0) return
+    const pageKeys = vapidPageKeys(msg, event)
+    if (isRevokedVapidPage(pageKeys)) return
+    if (pageKeys.length === 0 && authLostCleanupInFlight && rawVapid === lastRevokedVapidKey) return
+    const isKnownPage = pageKeys.length === 0 || pageKeys.some((pageKey) => activeVapidPageIds.has(pageKey))
+    if (!vapidClearedByAuthLost && rawVapid === cachedVapidKey) {
+      for (const pageKey of pageKeys) activeVapidPageIds.add(pageKey)
+      if (isKnownPage) {
+        const saveVapid = persistVapidKey(rawVapid, vapidGeneration, pairingEpoch)
+        if (typeof event.waitUntil === 'function') event.waitUntil(saveVapid)
+        return
+      }
+      vapidGeneration += 1
+      const saveVapid = persistVapidKey(rawVapid, vapidGeneration, pairingEpoch)
+      if (typeof event.waitUntil === 'function') event.waitUntil(saveVapid)
+      return
+    }
+    vapidGeneration += 1
+    const gen = vapidGeneration
+    const ep = pairingEpoch
+    cachedVapidKey = rawVapid
+    vapidClearedByAuthLost = false
+    for (const pageKey of pageKeys) activeVapidPageIds.add(pageKey)
+    const saveVapid = persistVapidKey(rawVapid, gen, ep)
+    if (typeof event.waitUntil === 'function') event.waitUntil(saveVapid)
     return
   }
   if (msg.type !== 'dsh-hosted-meta') return
@@ -2296,13 +2422,15 @@ async function detectHostedOfflineMeta(preloadedMeta) {
   if (!meta) return null
   const statusUrl = sanitizeStatusUrl(meta.statusUrl)
   if (!statusUrl) return null
+  const lang = typeof meta.lang === 'string' ? meta.lang : ''
   const base = {
     reason: 'edge_outage',
     state: null,
     deviceName: null,
     lastSeenAt: null,
     checkedAt: null,
-    statusUrl
+    statusUrl,
+    lang
   }
   let timer = null
   try {
@@ -2327,7 +2455,7 @@ async function detectHostedOfflineMeta(preloadedMeta) {
     const deviceName = sanitizeDeviceName(data && data.deviceName !== undefined ? data.deviceName : root && root.deviceName)
     const lastSeenAt = sanitizeIsoDate(data && data.lastSeenAt !== undefined ? data.lastSeenAt : root && root.lastSeenAt)
     const checkedAt = sanitizeIsoDate(data && data.checkedAt !== undefined ? data.checkedAt : root && root.checkedAt)
-    return { reason, state, deviceName, lastSeenAt, checkedAt, statusUrl }
+    return { reason, state, deviceName, lastSeenAt, checkedAt, statusUrl, lang }
   } catch (e) {
     return base
   } finally {
@@ -2577,49 +2705,63 @@ async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUr
     for (const raw of observedAssetsForEpoch(epoch, targetLaunchId)) pushRaw(raw)
     for (const path of PWA_SWR_PATHS) pushRaw(self.location.origin + path)
     const all = assetUrls.concat(swrUrls, comboUrls, otherUrls).slice(0, PREWARM_MAX_URLS)
+    const shouldStop = () => epoch !== pairingEpoch || (typeof docSeq === 'number' && !launchDocOrderOk(epoch, docSeq))
+    const nonComboTargets = []
+    const comboTargets = []
     for (let i = 0; i < all.length; i += 1) {
-      if (epoch !== pairingEpoch) return
-      if (typeof docSeq === 'number' && !launchDocOrderOk(epoch, docSeq)) return
-      const targetUrl = all[i]
       try {
-        const p = new URL(targetUrl)
-        if (isPluginComboUrl(p)) {
-          await prewarmComboUrl(p, epoch, allowRecheck, conflicts, launchContext)
-          if (epoch !== pairingEpoch) return
-          continue
-        }
+        const p = new URL(all[i])
+        if (isPluginComboUrl(p)) comboTargets.push(p)
+        else nonComboTargets.push({ targetUrl: all[i], parsed: p })
+      } catch (e) {}
+    }
+    let shellCachePromise = null
+    let runtimeCachePromise = null
+    const openCacheOnce = (swrPath) => {
+      if (swrPath) {
+        if (!shellCachePromise) shellCachePromise = caches.open(SHELL_CACHE)
+        return shellCachePromise
+      }
+      if (!runtimeCachePromise) runtimeCachePromise = caches.open(RUNTIME_CACHE)
+      return runtimeCachePromise
+    }
+    await runBoundedPool(nonComboTargets, PREWARM_CONCURRENCY, shouldStop, async (item) => {
+      const targetUrl = item.targetUrl
+      const p = item.parsed
+      try {
         const swrPath = PWA_SWR_PATHS.has(p.pathname)
-        const c = await caches.open(swrPath ? SHELL_CACHE : RUNTIME_CACHE)
-        if (epoch !== pairingEpoch) return
+        const c = await openCacheOnce(swrPath)
+        if (shouldStop()) return
         const chunk = !swrPath ? parsePluginChunkUrl(p) : null
         const boot = chunk ? await getActiveBoot(epoch) : null
-        if (epoch !== pairingEpoch) return
+        if (shouldStop()) return
         let chunkOwner = chunk && boot && boot.entries ? boot.entries.get(chunk.ownerId) : null
         if (chunkOwner && chunkOwner.rev !== chunk.rev) chunkOwner = null
         if (chunk && chunkOwner && !chunkOwner.hash && !boot.hashesLoaded && await hasCachedChunkHashes(c)) {
           await fetchBootPluginHashesShared(boot, epoch)
-          if (epoch !== pairingEpoch) return
+          if (shouldStop()) return
         }
         const lookupUrl = (chunk && chunkOwner && isContentHash(chunkOwner.hash))
           ? pluginChunkHashCacheUrl(chunk.ownerId, chunk.fileName, chunkOwner.hash, boot.releaseKey || '')
           : targetUrl
         const hit = await c.match(lookupUrl)
-        if (epoch !== pairingEpoch) return
+        if (shouldStop()) return
         if (hit) {
           const hitOk = hit.ok && isCacheEntryEligible(p, hit) && (swrPath ? swrPayloadOk(p, hit) : immutablePayloadOk(p, hit))
-          if (hitOk) continue
+          if (hitOk) return
           try { await c.delete(lookupUrl) } catch (e) {}
-          if (epoch !== pairingEpoch) return
+          if (shouldStop()) return
         }
         const res = await fetch(typeof Request === 'function' ? new Request(targetUrl, { credentials: 'same-origin' }) : { url: targetUrl, method: 'GET' })
         if (epoch !== pairingEpoch) return
         if (res && await isExplicitDeviceRevocation(res)) {
-          await notifyAuthLost()
+          if (epoch === pairingEpoch) await notifyAuthLost()
           return
         }
+        if (shouldStop()) return
         const ok = swrPath ? swrPayloadOk(p, res) : immutablePayloadOk(p, res)
         if (res && res.ok && !isEndlessResponse(res) && ok && isCacheEntryEligible(p, res)) {
-          if (epoch !== pairingEpoch) return
+          if (shouldStop()) return
           const headerHash = chunk ? responseHeader(res, 'x-dsh-chunk-owner-hash') : null
           const ownerHash = chunk
             ? ((chunkOwner && isContentHash(chunkOwner.hash) ? chunkOwner.hash : '') ||
@@ -2631,6 +2773,13 @@ async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUr
             await c.put(targetUrl, typeof res.clone === 'function' ? res.clone() : res)
           }
         }
+      } catch (e) {}
+    })
+    for (let i = 0; i < comboTargets.length; i += 1) {
+      if (shouldStop()) return
+      try {
+        await prewarmComboUrl(comboTargets[i], epoch, allowRecheck, conflicts, launchContext)
+        if (epoch !== pairingEpoch) return
       } catch (e) {}
     }
   } catch (e) {}
@@ -2852,8 +3001,37 @@ async function notifyAuthLost() {
   activeBootInvalidated = false
   activeBootInvalidatedEpoch = -1
   bootInvalidationSeq += 1
-  await Promise.allSettled([caches.delete(NAV_CACHE), caches.delete(RUNTIME_CACHE), caches.delete(PLUGIN_CACHE), caches.delete(SHELL_CACHE)])
-  await broadcastToClients({ type: 'dsh-pwa-auth-lost' })
+  vapidGeneration += 1
+  const gen = vapidGeneration
+  const ep = pairingEpoch
+  lastRevokedVapidKey = cachedVapidKey
+  vapidClearedByAuthLost = true
+  authLostCleanupInFlight = true
+  for (const pageKey of activeVapidPageIds) revokedVapidPageIds.add(pageKey)
+  activeVapidPageIds.clear()
+  cachedVapidKey = ''
+  try {
+    const vapidCleanup = serializeVapidCacheOp(async () => {
+      if (vapidGeneration !== gen || pairingEpoch !== ep) return false
+      const cache = await caches.open(META_CACHE)
+      if (vapidGeneration !== gen || pairingEpoch !== ep) return false
+      await cache.delete(VAPID_KEY)
+      vapidPersistedKey = ''
+      return true
+    })
+    await Promise.allSettled([
+      caches.delete(NAV_CACHE),
+      caches.delete(RUNTIME_CACHE),
+      caches.delete(PLUGIN_CACHE),
+      caches.delete(SHELL_CACHE),
+      vapidCleanup
+    ])
+    if (vapidGeneration !== gen || pairingEpoch !== ep) return false
+    await broadcastToClients({ type: 'dsh-pwa-auth-lost' }, () => vapidGeneration === gen && pairingEpoch === ep)
+    return vapidGeneration === gen && pairingEpoch === ep
+  } finally {
+    authLostCleanupInFlight = false
+  }
 }
 
 let activeRevalidation = null
@@ -3621,30 +3799,226 @@ async function networkFirstNavigation(req) {
   }
 }
 
+let cachedVapidKey = ''
+let vapidGeneration = 0
+let vapidCacheQueue = Promise.resolve()
+let vapidClearedByAuthLost = false
+let activeVapidPageIds = new Set()
+let revokedVapidPageIds = new Set()
+let lastRevokedVapidKey = ''
+let authLostCleanupInFlight = false
+let vapidPersistedKey = ''
+
+function vapidPageKeys(msg, event) {
+  const keys = []
+  if (msg && typeof msg.pageId === 'string' && msg.pageId.trim()) keys.push('page:' + msg.pageId.trim())
+  const source = event && event.source
+  if (source && typeof source.id === 'string' && source.id) keys.push('source:' + source.id)
+  return keys
+}
+
+function isRevokedVapidPage(keys) {
+  for (const key of keys) {
+    if (revokedVapidPageIds.has(key)) return true
+  }
+  return false
+}
+
+function persistVapidKey(rawVapid, gen, ep) {
+  return serializeVapidCacheOp(async () => {
+    if (vapidGeneration !== gen || pairingEpoch !== ep) return
+    if (vapidPersistedKey === rawVapid) return
+    const cache = await caches.open(META_CACHE)
+    if (vapidGeneration !== gen || pairingEpoch !== ep) return
+    try {
+      await cache.put(VAPID_KEY, new Response(JSON.stringify({ vapid: rawVapid }), {
+        headers: { 'Content-Type': 'application/json' }
+      }))
+      vapidPersistedKey = rawVapid
+    } catch (e) {
+      vapidPersistedKey = ''
+      try { await cache.delete(VAPID_KEY) } catch (_) {}
+    }
+  })
+}
+
+function serializeVapidCacheOp(fn) {
+  const run = vapidCacheQueue.then(fn, fn).catch(() => {})
+  vapidCacheQueue = run.then(() => {}, () => {})
+  return run
+}
+
+function decodeBase64Url(input) {
+  if (typeof input !== 'string') return null
+  const normalized = input.trim().replace(/-/g, '+').replace(/_/g, '/')
+  if (!normalized || /[^A-Za-z0-9+/=]/.test(normalized)) return null
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4)
+  if (typeof atob === 'function') {
+    try {
+      const raw = atob(padded)
+      const out = new Uint8Array(raw.length)
+      for (let i = 0; i < raw.length; i += 1) out[i] = raw.charCodeAt(i)
+      return out
+    } catch (e) {
+      return null
+    }
+  }
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  const bytes = []
+  for (let i = 0; i < padded.length; i += 4) {
+    const c0 = alphabet.indexOf(padded[i])
+    const c1 = alphabet.indexOf(padded[i + 1])
+    const c2 = padded[i + 2] === '=' ? -1 : alphabet.indexOf(padded[i + 2])
+    const c3 = padded[i + 3] === '=' ? -1 : alphabet.indexOf(padded[i + 3])
+    if (c0 < 0 || c1 < 0 || (padded[i + 2] !== '=' && c2 < 0) || (padded[i + 3] !== '=' && c3 < 0)) return null
+    bytes.push((c0 << 2) | (c1 >> 4))
+    if (c2 >= 0) bytes.push(((c1 & 15) << 4) | (c2 >> 2))
+    if (c3 >= 0) bytes.push(((c2 & 3) << 6) | c3)
+  }
+  return new Uint8Array(bytes)
+}
+
+async function resolvePushApplicationServerKey(event) {
+  const gen = vapidGeneration
+  const ep = pairingEpoch
+  let vapid = cachedVapidKey
+  if (!vapid) {
+    try {
+      const loaded = await serializeVapidCacheOp(async () => {
+        if (vapidGeneration !== gen || pairingEpoch !== ep) return null
+        const cache = await caches.open(META_CACHE)
+        if (vapidGeneration !== gen || pairingEpoch !== ep) return null
+        const res = await cache.match(VAPID_KEY)
+        if (vapidGeneration !== gen || pairingEpoch !== ep) return null
+        if (res && typeof res.json === 'function') {
+          const parsed = await res.json()
+          if (vapidGeneration !== gen || pairingEpoch !== ep) return null
+          if (parsed && typeof parsed.vapid === 'string' && parsed.vapid.trim()) {
+            return parsed.vapid.trim()
+          }
+        }
+        return null
+      })
+      if (vapidGeneration !== gen || pairingEpoch !== ep) return null
+      if (loaded) {
+        vapid = loaded
+        cachedVapidKey = vapid
+      }
+    } catch (e) {}
+  }
+  if (vapidGeneration !== gen || pairingEpoch !== ep) return null
+  if (vapid) {
+    const decoded = decodeBase64Url(vapid)
+    if (decoded && decoded.length > 0) return decoded
+  }
+  if (vapidClearedByAuthLost) return null
+  const oldKey = event && event.oldSubscription && event.oldSubscription.options
+    ? event.oldSubscription.options.applicationServerKey
+    : null
+  return oldKey || null
+}
+
+function sanitizeNotificationUrl(raw) {
+  if (typeof raw !== 'string') return '/'
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.charAt(0) !== '/' || trimmed.charAt(1) === '/' || trimmed.indexOf('\\') >= 0 || /[\r\n\0]/.test(trimmed)) {
+    return '/'
+  }
+  return trimmed
+}
+
 self.addEventListener('push', (event) => {
   let data = {}
   try { data = event.data ? event.data.json() : {} } catch (e) {}
   const title = data.title || T.pushTitle
+  const rawData = (data.data && typeof data.data === 'object') ? data.data : {}
+  const targetUrl = sanitizeNotificationUrl(rawData.url || data.url)
+  const rawSessionId = typeof rawData.sessionId === 'string' && rawData.sessionId.trim()
+    ? rawData.sessionId.trim()
+    : (typeof data.sessionId === 'string' && data.sessionId.trim() ? data.sessionId.trim() : '')
+  const notifData = { url: targetUrl }
+  if (rawSessionId) notifData.sessionId = rawSessionId
   const options = {
     body: data.body || T.pushBody,
     icon: '/pwa/icons/icon-192.png',
     badge: '/pwa/icons/badge-96.png',
     tag: data.tag || 'dsh-agent-done',
     renotify: true,
-    data: data.data || {}
+    data: notifData
   }
   event.waitUntil(self.registration.showNotification(title, options))
 })
 
+self.addEventListener('pushsubscriptionchange', (event) => {
+  const work = (async () => {
+    const gen = vapidGeneration
+    const ep = pairingEpoch
+    let sub = event && event.newSubscription ? event.newSubscription : null
+    if (!sub && vapidClearedByAuthLost) return
+    if (!sub && self.registration && self.registration.pushManager && typeof self.registration.pushManager.subscribe === 'function') {
+      const key = await resolvePushApplicationServerKey(event)
+      if (vapidGeneration !== gen || pairingEpoch !== ep) return
+      if (!key) return
+      sub = await self.registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: key
+      })
+      if (vapidGeneration !== gen || pairingEpoch !== ep) return
+    }
+    if (vapidGeneration !== gen || pairingEpoch !== ep) return
+    if (!sub) return
+    const payload = typeof sub.toJSON === 'function' ? sub.toJSON() : sub
+    if (!payload || !payload.endpoint) return
+    const res = await fetch('/pwa/push/subscribe', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subscription: payload })
+    })
+    if (vapidGeneration !== gen || pairingEpoch !== ep) return
+    if (res && (await isExplicitDeviceRevocation(res) || res.status === 401 || res.status === 403)) {
+      if (vapidGeneration !== gen || pairingEpoch !== ep) return
+      const applied = await notifyAuthLost()
+      if (applied === false) return
+      try {
+        if (typeof sub.unsubscribe === 'function') await sub.unsubscribe()
+      } catch (e) {}
+    }
+  })().catch(() => {})
+  if (event && typeof event.waitUntil === 'function') event.waitUntil(work)
+})
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close()
-  const target = (event.notification.data && event.notification.data.url) || '/'
+  const notifData = (event.notification && event.notification.data && typeof event.notification.data === 'object')
+    ? event.notification.data
+    : {}
+  const target = sanitizeNotificationUrl(notifData.url)
+  const sessionId = typeof notifData.sessionId === 'string' ? notifData.sessionId.trim() : ''
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (list) => {
       for (const client of list) {
-        if ('focus' in client) { client.navigate(target); return client.focus() }
+        if (!client || typeof client.focus !== 'function') continue
+        let focused
+        try {
+          focused = await client.focus()
+        } catch (e) {
+          continue
+        }
+        const receiver = focused && typeof focused.postMessage === 'function' ? focused : client
+        if (receiver && typeof receiver.postMessage === 'function') {
+          receiver.postMessage({
+            type: 'dsh-pwa-notification-click',
+            sessionId: sessionId || null,
+            url: target
+          })
+        }
+        return focused || client
       }
-      return self.clients.openWindow(target)
+      if (self.clients && typeof self.clients.openWindow === 'function') {
+        return self.clients.openWindow(target)
+      }
+      return undefined
     })
   )
 })

@@ -61,6 +61,22 @@ import { derivePeerStatusView } from '../src/client-data/settings-form.ts'
 import { registerGatewayWizard, WIZARD_BUNDLE_KEY } from '../src/client/wizard/register-wizard.ts'
 import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
 
+const CLIENT_BUNDLE = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+const COMPONENT_FACTORY_CACHE = new Map()
+
+function getComponentBundleFactory(entry) {
+  let factory = COMPONENT_FACTORY_CACHE.get(entry)
+  if (!factory) {
+    const patched = CLIENT_BUNDLE.replace(
+      '__modules["client/index.js"](__localRequire, module, module.exports);',
+      `return __localRequire(${JSON.stringify(entry)});`,
+    )
+    factory = new Function('window', patched)
+    COMPONENT_FACTORY_CACHE.set(entry, factory)
+  }
+  return factory
+}
+
 test('official Step 1 renders dynamic OFFICIAL_GATEWAY OAuth links without hardcoded host literals', () => {
   const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
   assert.match(pairing, /OFFICIAL_GATEWAY \+ '\/signin\?mode=signup'/)
@@ -139,7 +155,7 @@ test('the rejoin and self-hosted result back actions return to peer configuratio
 
 test('PeerOAuthPairing does not kick joining or online back to select when initial props update during GatewayWizard polling', async (t) => {
   const savedFetch = globalThis.fetch
-  const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const bundle = CLIENT_BUNDLE
   const patched = bundle.replace(
     '__modules["client/index.js"](__localRequire, module, module.exports);',
     'return __localRequire("./client/wizard/PeerOAuthPairing.js");',
@@ -1272,13 +1288,8 @@ test('wizard consolidates secondary switches into Advanced Options modal and avo
     },
   }
 
-  const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    'return __localRequire("./client/wizard/GatewayWizard.js");',
-  )
   let mod
-  new Function('window', patched)({
+  getComponentBundleFactory('./client/wizard/GatewayWizard.js')({
     __ModuleLoader__: {
       load(reg) {
         mod = reg.factory((id) => stubs[id] ?? {})
@@ -1531,13 +1542,8 @@ function createComponentHarness(t, opts) {
     },
   }
 
-  const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    `return __localRequire(${JSON.stringify(opts.entry)});`,
-  )
   let mod
-  new Function('window', patched)({
+  getComponentBundleFactory(opts.entry)({
     __ModuleLoader__: {
       load(reg) {
         mod = reg.factory((id) => stubs[id] ?? {})
@@ -1591,10 +1597,15 @@ function createComponentHarness(t, opts) {
       }
     }
   }
+  const flushAsync = async () => {
+    await Promise.resolve()
+    await new Promise((resolve) => setImmediate(resolve))
+    await Promise.resolve()
+  }
   const settle = async () => {
     for (let tick = 0; tick < 14; tick++) {
       renderCycle()
-      await new Promise((resolve) => setTimeout(resolve, 15))
+      await flushAsync()
       if (!dirty) break
     }
     renderCycle()
@@ -3131,6 +3142,11 @@ test('registerGatewayWizard saveRowFields rejects on mutate=false; GatewayWizard
       }, { interval: 15 })
 
       await sw.props.onChange(true)
+      await t.waitFor(() => {
+        hw.renderCycle()
+        const currentSw = hw.collectNodes(hw.getTree(), (n) => n.type === hw.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0]
+        assert.equal(currentSw.props.disabled, false)
+      }, { interval: 15 })
       await hw.settle()
       await fake.advanceBy(1_000)
       assert.equal(stateStoreMod.readTelemetryState(stateFile).telemetryPrompted, true)
@@ -6218,4 +6234,628 @@ test('E-P2-2: legacy hosted gateway omitting networkId works end-to-end across G
   assert.equal(getOAuthProps().hostedTicket, prevTicket, 'mismatched response networkId=net-B is rejected')
   hPeer.dispose()
   hGw.dispose()
+})
+
+test('keyboard ARIA: roving primitives, TabList/TabPanel, RadioGroup, ProxyCard, PeerAdvancedModal, RelayProbeChips, ShareRangeSheet, and GatewayWizard', async (t) => {
+  const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const loadClientModule = (entry, reactStub) => {
+    const patched = bundle.replace(
+      '__modules["client/index.js"](__localRequire, module, module.exports);',
+      `return __localRequire(${JSON.stringify(entry)});`,
+    )
+    const stubs = {
+      react: reactStub,
+      'react/jsx-runtime': {
+        jsx: (type, props) => ({ type, props }),
+        jsxs: (type, props) => ({ type, props }),
+        Fragment: Symbol('Fragment'),
+      },
+      '@deepseek-ai/dsh-client-ui-primitives': {
+        Switch: (props) => ({ type: 'switch', props }),
+        IconCheckOutlineRegular: () => null,
+        IconCloseOutlineRegular: () => null,
+      },
+    }
+    let exported
+    new Function('window', patched)({
+      __ModuleLoader__: {
+        load(reg) {
+          exported = reg.factory((id) => stubs[id] ?? {})
+        },
+      },
+    })
+    return exported
+  }
+
+  const createTreeRenderer = () => {
+    const instances = new Map()
+    let currentKey = ''
+    let hookIdx = 0
+    const reactStub = {
+      useState(init) {
+        const inst = instances.get(currentKey)
+        const i = hookIdx++
+        if (!(i in inst.states)) {
+          inst.states[i] = typeof init === 'function' ? init() : init
+        }
+        const setState = (next) => {
+          inst.states[i] = typeof next === 'function' ? next(inst.states[i]) : next
+        }
+        return [inst.states[i], setState]
+      },
+      useRef(init) {
+        const inst = instances.get(currentKey)
+        const i = hookIdx++
+        if (!(i in inst.refs)) inst.refs[i] = { current: init }
+        return inst.refs[i]
+      },
+      useCallback(fn) {
+        return fn
+      },
+      useMemo(fn) {
+        return fn()
+      },
+      useEffect() {},
+      useSyncExternalStore(_sub, getSnapshot) {
+        return getSnapshot()
+      },
+    }
+    const expand = (node, pathKey = 'root') => {
+      if (node === null || node === undefined || typeof node !== 'object') return node
+      if (Array.isArray(node)) return node.map((child, idx) => expand(child, `${pathKey}.${idx}`))
+      if (typeof node.type === 'function') {
+        const key = `${pathKey}:${node.type.name || 'fn'}`
+        if (!instances.has(key)) instances.set(key, { states: [], refs: [] })
+        const prevKey = currentKey
+        const prevIdx = hookIdx
+        currentKey = key
+        hookIdx = 0
+        const rendered = node.type(node.props ?? {})
+        currentKey = prevKey
+        hookIdx = prevIdx
+        return expand(rendered, key)
+      }
+      if (node.props && 'children' in node.props) {
+        return { ...node, props: { ...node.props, children: expand(node.props.children, pathKey) } }
+      }
+      return node
+    }
+    const collect = (node, predicate, out = []) => {
+      if (node === null || node === undefined || typeof node !== 'object') return out
+      if (Array.isArray(node)) {
+        for (const child of node) collect(child, predicate, out)
+        return out
+      }
+      if (predicate(node)) out.push(node)
+      if (node.props?.children !== undefined) collect(node.props.children, predicate, out)
+      return out
+    }
+    const attachMockRefs = (tree) => {
+      const focused = []
+      const buttons = collect(tree, (n) => n.type === 'button' && typeof n.props?.ref === 'function')
+      for (const btn of buttons) {
+        const fakeEl = {
+          id: btn.props.id ?? '',
+          role: btn.props.role ?? '',
+          focus() {
+            focused.push(btn)
+          },
+        }
+        btn.props.ref(fakeEl)
+      }
+      return focused
+    }
+    const assertNoDanglingAriaControls = (tree, label) => {
+      const ids = new Set(
+        collect(tree, (n) => typeof n.props?.id === 'string' && n.props.id !== '').map((n) => n.props.id),
+      )
+      const controllers = collect(tree, (n) => typeof n.props?.['aria-controls'] === 'string')
+      assert.ok(controllers.length > 0, `${label}: expected active aria-controls`)
+      for (const ctrl of controllers) {
+        const targetId = ctrl.props['aria-controls']
+        assert.ok(ids.has(targetId), `${label}: dangling aria-controls="${targetId}"`)
+      }
+    }
+    const makeKeyEvent = (key, modifiers = {}) => {
+      let prevented = false
+      return {
+        key,
+        altKey: modifiers.altKey === true,
+        ctrlKey: modifiers.ctrlKey === true,
+        metaKey: modifiers.metaKey === true,
+        preventDefault() { prevented = true },
+        get prevented() { return prevented },
+      }
+    }
+    return { reactStub, expand, collect, attachMockRefs, assertNoDanglingAriaControls, makeKeyEvent }
+  }
+
+  // 1. Pure roving helpers: ArrowLeft/Right/Up/Down, Home/End, wrapping, disabled skipping, null active fallback
+  {
+    const r = createTreeRenderer()
+    const rovingMod = loadClientModule('./client/a11y/roving.js', r.reactStub)
+    const items = [
+      { value: 'a', disabled: false },
+      { value: 'b', disabled: true },
+      { value: 'c', disabled: false },
+      { value: 'd', disabled: false },
+    ]
+    assert.equal(rovingMod.nextRovingIndex(items, 0, 'ArrowRight'), 2, 'ArrowRight skips disabled index 1')
+    assert.equal(rovingMod.nextRovingIndex(items, 2, 'ArrowLeft'), 0, 'ArrowLeft skips disabled index 1')
+    assert.equal(rovingMod.nextRovingIndex(items, 3, 'ArrowDown'), 0, 'ArrowDown wraps around')
+    assert.equal(rovingMod.nextRovingIndex(items, 0, 'ArrowUp'), 3, 'ArrowUp wraps to last enabled')
+    assert.equal(rovingMod.nextRovingIndex(items, 2, 'Home'), 0, 'Home jumps to first enabled')
+    assert.equal(rovingMod.nextRovingIndex(items, 0, 'End'), 3, 'End jumps to last enabled')
+    assert.equal(rovingMod.nextRovingIndex(items, 0, 'Enter'), -1, 'non-navigation keys ignored')
+    assert.equal(rovingMod.resolveRovingActiveIndex(items, null), 0, 'null active falls back to first enabled')
+    assert.equal(rovingMod.resolveRovingActiveIndex(items, 'b'), 0, 'disabled active falls back to first enabled')
+    assert.equal(rovingMod.resolveRovingActiveIndex(items, 'c'), 2, 'enabled active keeps its index')
+    assert.equal(
+      rovingMod.nextRovingIndex([{ value: 'x', disabled: true }], 0, 'ArrowRight'),
+      -1,
+      'all disabled returns -1',
+    )
+    const defaultPanel = r.expand({ type: rovingMod.TabPanel, props: { idPrefix: 'x', value: 'a', children: null } })
+    assert.equal(defaultPanel.props.role, 'tabpanel')
+    assert.equal(defaultPanel.props.tabIndex, 0, 'TabPanel defaults to tabIndex=0 so static content stays reachable')
+    const overridePanel = r.expand({ type: rovingMod.TabPanel, props: { idPrefix: 'x', value: 'a', tabIndex: -1, children: null } })
+    assert.equal(overridePanel.props.tabIndex, -1, 'TabPanel honors an explicit tabIndex override')
+  }
+
+  // 2. ProxyCard: TabList + TabPanel ARIA, roving tabIndex, Arrow/Home/End, data-selected, zero dangling aria-controls
+  {
+    const r = createTreeRenderer()
+    const proxyMod = loadClientModule('./client/wizard/cards/ProxyCard.js', r.reactStub)
+    const props = { t: (k) => k, domain: 'example.com', upstreamPort: 3080, onCheck: () => {}, onClose: () => {} }
+    let tree = r.expand({ type: proxyMod.ProxyCard, props })
+    const tablist = r.collect(tree, (n) => n.props?.role === 'tablist')[0]
+    assert.ok(tablist, 'ProxyCard renders role="tablist"')
+    assert.equal(tablist.props['aria-label'], 'wizard.card.proxyTitle')
+    let tabs = r.collect(tree, (n) => n.props?.role === 'tab')
+    assert.equal(tabs.length, 3)
+    assert.deepEqual(tabs.map((x) => x.props.tabIndex), [0, -1, -1])
+    assert.deepEqual(tabs.map((x) => x.props['aria-selected']), [true, false, false])
+    assert.deepEqual(tabs.map((x) => x.props['data-selected']), [true, false, false])
+    assert.equal(tabs[1].props['aria-controls'], undefined, 'inactive tab omits aria-controls')
+    assert.equal(tabs[2].props['aria-controls'], undefined, 'inactive tab omits aria-controls')
+    r.assertNoDanglingAriaControls(tree, 'ProxyCard initial')
+    const panel = r.collect(tree, (n) => n.props?.role === 'tabpanel')[0]
+    assert.ok(panel, 'ProxyCard renders role="tabpanel"')
+    assert.equal(panel.props.id, tabs[0].props['aria-controls'])
+    assert.equal(panel.props['aria-labelledby'], tabs[0].props.id)
+    assert.equal(panel.props.tabIndex, 0, 'ProxyCard tabpanel is a tab stop for its non-focusable snippet content')
+
+    let focused = r.attachMockRefs(tree)
+    const evRight = r.makeKeyEvent('ArrowRight')
+    tabs[0].props.onKeyDown(evRight)
+    assert.equal(evRight.prevented, true)
+    assert.equal(focused[0], tabs[1], 'ArrowRight focuses caddy tab')
+
+    tree = r.expand({ type: proxyMod.ProxyCard, props })
+    tabs = r.collect(tree, (n) => n.props?.role === 'tab')
+    assert.deepEqual(tabs.map((x) => x.props.tabIndex), [-1, 0, -1])
+    assert.deepEqual(tabs.map((x) => x.props['data-selected']), [false, true, false])
+    r.assertNoDanglingAriaControls(tree, 'ProxyCard after ArrowRight')
+
+    focused = r.attachMockRefs(tree)
+    const evEnd = r.makeKeyEvent('End')
+    tabs[1].props.onKeyDown(evEnd)
+    assert.equal(evEnd.prevented, true)
+    assert.equal(focused[0], tabs[2], 'End focuses lucky tab')
+
+    tree = r.expand({ type: proxyMod.ProxyCard, props })
+    tabs = r.collect(tree, (n) => n.props?.role === 'tab')
+    assert.deepEqual(tabs.map((x) => x.props['aria-selected']), [false, false, true])
+    r.assertNoDanglingAriaControls(tree, 'ProxyCard after End')
+  }
+
+  // 2b. Modifier chords belong to the browser and the OS: Alt/Ctrl/Meta plus
+  // ArrowRight/Home/End must not preventDefault, move focus, or change selection.
+  {
+    const r = createTreeRenderer()
+    const proxyMod = loadClientModule('./client/wizard/cards/ProxyCard.js', r.reactStub)
+    const props = { t: (k) => k, domain: 'example.com', upstreamPort: 3080, onCheck: () => {}, onClose: () => {} }
+    for (const modifier of ['altKey', 'ctrlKey', 'metaKey']) {
+      for (const key of ['ArrowRight', 'Home', 'End']) {
+        const label = `${modifier}+${key}`
+        const tree = r.expand({ type: proxyMod.ProxyCard, props })
+        const tabs = r.collect(tree, (n) => n.props?.role === 'tab')
+        const focused = r.attachMockRefs(tree)
+        const ev = r.makeKeyEvent(key, { [modifier]: true })
+        tabs[0].props.onKeyDown(ev)
+        assert.equal(ev.prevented, false, `${label} must reach the browser untouched`)
+        assert.equal(focused.length, 0, `${label} must not move focus`)
+        const after = r.collect(r.expand({ type: proxyMod.ProxyCard, props }), (n) => n.props?.role === 'tab')
+        assert.deepEqual(after.map((x) => x.props['aria-selected']), [true, false, false], `${label} keeps the selected tab`)
+        assert.deepEqual(after.map((x) => x.props.tabIndex), [0, -1, -1], `${label} keeps the roving tab stop`)
+      }
+    }
+  }
+
+  // 3. PeerAdvancedModal: TabList + TabPanel ARIA, disabled skips navigation, zero dangling aria-controls
+  {
+    const r = createTreeRenderer()
+    const advMod = loadClientModule('./client/wizard/PeerAdvancedJoin.js', r.reactStub)
+    let cfg = { mode: 'advanced', gatewayAddress: '', networkId: '', joinKey: '' }
+    const makeProps = (busy) => ({
+      t: (k) => k,
+      config: cfg,
+      hostName: 'mac',
+      gatewayUrl: '',
+      gatewayEmail: '',
+      gatewayPassword: '',
+      selectionToken: '',
+      candidateNetworks: [],
+      selectedNetId: '',
+      busy,
+      error: null,
+      onChange: (next) => { cfg = next },
+      onHostNameChange: () => {},
+      onGatewayUrlChange: () => {},
+      onGatewayEmailChange: () => {},
+      onGatewayPasswordChange: () => {},
+      onSelectedNetIdChange: () => {},
+      onSubmit: () => {},
+      onClose: () => {},
+      errorCopy: (e) => e,
+    })
+    let tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+    const tablist = r.collect(tree, (n) => n.props?.role === 'tablist')[0]
+    assert.equal(tablist.props['aria-label'], 'wizard.peer.advancedModalTitle')
+    let tabs = r.collect(tree, (n) => n.props?.role === 'tab')
+    assert.deepEqual(tabs.map((x) => x.props.tabIndex), [0, -1])
+    assert.deepEqual(tabs.map((x) => x.props['data-selected']), [true, false])
+    r.assertNoDanglingAriaControls(tree, 'PeerAdvancedModal initial')
+
+    const focused = r.attachMockRefs(tree)
+    tabs[0].props.onKeyDown(r.makeKeyEvent('ArrowRight'))
+    assert.equal(focused[0], tabs[1])
+    assert.equal(cfg.mode, 'gateway')
+
+    tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+    tabs = r.collect(tree, (n) => n.props?.role === 'tab')
+    assert.deepEqual(tabs.map((x) => x.props['aria-selected']), [false, true])
+    assert.deepEqual(tabs.map((x) => x.props.tabIndex), [-1, 0])
+    r.assertNoDanglingAriaControls(tree, 'PeerAdvancedModal gateway')
+
+    // When busy=true, all tabs are disabled and ArrowLeft does not switch mode
+    const busyTree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(true) })
+    const busyTabs = r.collect(busyTree, (n) => n.props?.role === 'tab')
+    assert.deepEqual(busyTabs.map((x) => x.props.disabled), [true, true])
+    busyTabs[1].props.onKeyDown(r.makeKeyEvent('ArrowLeft'))
+    assert.equal(cfg.mode, 'gateway', 'disabled tabs do not change selection on ArrowLeft')
+
+    // Tab switches preserve the manual form draft: type the three manual
+    // fields, switch to the gateway tab and back, and find them untouched.
+    cfg = { mode: 'advanced', gatewayAddress: '', networkId: '', joinKey: '' }
+    tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+    const typeInto = (id, value) => {
+      const input = r.collect(tree, (n) => n.type === 'input' && n.props?.id === id)[0]
+      assert.ok(input, `expected input #${id}`)
+      input.props.onChange({ currentTarget: { value }, target: { value } })
+      tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+    }
+    typeInto('zr-wizard-peer-adv-gateway', 'relay.example.com:19393')
+    typeInto('zr-wizard-peer-adv-net', '0123456789abcdef')
+    typeInto('zr-wizard-peer-adv-key', 'join-secret')
+    assert.deepEqual(cfg, {
+      mode: 'advanced',
+      gatewayAddress: 'relay.example.com:19393',
+      networkId: '0123456789abcdef',
+      joinKey: 'join-secret',
+    })
+    tabs = r.collect(tree, (n) => n.props?.role === 'tab')
+    tabs[0].props.onKeyDown(r.makeKeyEvent('ArrowRight'))
+    assert.equal(cfg.mode, 'gateway', 'ArrowRight switches to the gateway tab')
+    tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+    tabs = r.collect(tree, (n) => n.props?.role === 'tab')
+    assert.deepEqual(tabs.map((x) => x.props['aria-selected']), [false, true])
+    tabs[1].props.onKeyDown(r.makeKeyEvent('ArrowLeft'))
+    assert.equal(cfg.mode, 'advanced', 'ArrowLeft switches back to the manual tab')
+    assert.equal(cfg.gatewayAddress, 'relay.example.com:19393', 'manual gateway address survives the tab round-trip')
+    assert.equal(cfg.networkId, '0123456789abcdef', 'manual network id survives the tab round-trip')
+    assert.equal(cfg.joinKey, 'join-secret', 'manual join key survives the tab round-trip')
+    tree = r.expand({ type: advMod.PeerAdvancedModal, props: makeProps(false) })
+    const advPanel = r.collect(tree, (n) => n.props?.role === 'tabpanel')[0]
+    assert.equal(advPanel.props.tabIndex, 0, 'PeerAdvancedModal tabpanel is a tab stop for its static content')
+    assert.deepEqual(
+      r.collect(tree, (n) => n.type === 'input')
+        .filter((n) => typeof n.props.id === 'string' && n.props.id.startsWith('zr-wizard-peer-adv-'))
+        .map((n) => [n.props.id, n.props.value]),
+      [
+        ['zr-wizard-peer-adv-gateway', 'relay.example.com:19393'],
+        ['zr-wizard-peer-adv-net', '0123456789abcdef'],
+        ['zr-wizard-peer-adv-key', 'join-secret'],
+      ],
+      'manual inputs still show the typed draft after Right then Left',
+    )
+  }
+
+  // 4. RelayProbeChips in PeerSuccess.tsx: aria-pressed + data-selected preservation
+  {
+    const r = createTreeRenderer()
+    const successMod = loadClientModule('./client/wizard/PeerSuccess.js', r.reactStub)
+    const probes = [
+      { relayId: 'hk-1', name: 'Hong Kong', rttMs: 32 },
+      { relayId: 'sg-1', name: 'Singapore', rttMs: 55 },
+    ]
+    const treeAuto = r.expand({
+      type: successMod.RelayProbeChips,
+      props: { t: (k) => k, values: probes, recommended: 'hk-1', selected: null, onSelect: () => {} },
+    })
+    const autoBtns = r.collect(treeAuto, (n) => n.type === 'button')
+    assert.equal(autoBtns.length, 3)
+    assert.deepEqual(autoBtns.map((b) => b.props['aria-pressed']), [true, false, false])
+    assert.deepEqual(autoBtns.map((b) => b.props['data-selected']), ['true', undefined, undefined])
+
+    const treeRelay = r.expand({
+      type: successMod.RelayProbeChips,
+      props: { t: (k) => k, values: probes, recommended: 'hk-1', selected: 'sg-1', onSelect: () => {} },
+    })
+    const relayBtns = r.collect(treeRelay, (n) => n.type === 'button')
+    assert.deepEqual(relayBtns.map((b) => b.props['aria-pressed']), [false, false, true])
+    assert.deepEqual(relayBtns.map((b) => b.props['data-selected']), [undefined, undefined, 'true'])
+  }
+
+  // 5. ShareRangeSheet: RadioGroup roving tabIndex, ArrowDown/End, Left/Right, data-selected preservation
+  {
+    const r = createTreeRenderer()
+    const shareMod = loadClientModule('./client/share/share-sheet.js', r.reactStub)
+    const props = { t: (k) => k, busy: false, onConfirm: () => {}, onClose: () => {} }
+    let tree = r.expand({ type: shareMod.ShareRangeSheet, props })
+    const group = r.collect(tree, (n) => n.props?.role === 'radiogroup')[0]
+    assert.ok(group, 'ShareRangeSheet renders role="radiogroup"')
+    assert.equal(group.props['aria-label'], 'sharePickerTitle')
+    let radios = r.collect(tree, (n) => n.props?.role === 'radio')
+    assert.ok(radios.length >= 2)
+    assert.equal(radios[0].props.tabIndex, 0)
+    assert.equal(radios[1].props.tabIndex, -1)
+    assert.equal(radios[0].props['aria-checked'], true)
+    assert.equal(radios[0].props['data-selected'], '', 'preserves empty-string data-selected on active share option')
+    assert.equal(radios[1].props['data-selected'], undefined)
+
+    const focused = r.attachMockRefs(tree)
+    const evRight = r.makeKeyEvent('ArrowRight')
+    radios[0].props.onKeyDown(evRight)
+    assert.equal(evRight.prevented, true, 'ArrowRight is handled by the share radio group')
+    assert.equal(focused[0], radios[1], 'ArrowRight moves focus to the next option')
+
+    tree = r.expand({ type: shareMod.ShareRangeSheet, props })
+    radios = r.collect(tree, (n) => n.props?.role === 'radio')
+    assert.equal(radios[0].props.tabIndex, -1)
+    assert.equal(radios[1].props.tabIndex, 0)
+    assert.equal(radios[1].props['aria-checked'], true)
+    assert.equal(radios[1].props['data-selected'], '')
+
+    const focusedAfterRight = r.attachMockRefs(tree)
+    const evLeft = r.makeKeyEvent('ArrowLeft')
+    radios[1].props.onKeyDown(evLeft)
+    assert.equal(evLeft.prevented, true, 'ArrowLeft is handled by the share radio group')
+    assert.equal(focusedAfterRight[0], radios[0], 'ArrowLeft moves focus back to the previous option')
+
+    tree = r.expand({ type: shareMod.ShareRangeSheet, props })
+    radios = r.collect(tree, (n) => n.props?.role === 'radio')
+    assert.equal(radios[0].props.tabIndex, 0)
+    assert.equal(radios[1].props.tabIndex, -1)
+    assert.equal(radios[0].props['aria-checked'], true)
+    assert.equal(radios[0].props['data-selected'], '')
+
+    const focusedForDown = r.attachMockRefs(tree)
+    const evDown = r.makeKeyEvent('ArrowDown')
+    radios[0].props.onKeyDown(evDown)
+    assert.equal(evDown.prevented, true)
+    assert.equal(focusedForDown[0], radios[1])
+
+    tree = r.expand({ type: shareMod.ShareRangeSheet, props })
+    radios = r.collect(tree, (n) => n.props?.role === 'radio')
+    assert.equal(radios[1].props.tabIndex, 0)
+    assert.equal(radios[1].props['aria-checked'], true)
+
+    const focusedForEnd = r.attachMockRefs(tree)
+    const evEnd = r.makeKeyEvent('End')
+    radios[1].props.onKeyDown(evEnd)
+    assert.equal(evEnd.prevented, true)
+    assert.equal(focusedForEnd[0], radios.at(-1), 'End focuses the last share option')
+
+    tree = r.expand({ type: shareMod.ShareRangeSheet, props })
+    radios = r.collect(tree, (n) => n.props?.role === 'radio')
+    assert.equal(radios.at(-1).props.tabIndex, 0)
+    assert.equal(radios.at(-1).props['aria-checked'], true)
+  }
+
+  // 6. GatewayWizard: goal cards RadioGroup (roving tabIndex + data-selected + onDoubleClick)
+  {
+    const snapshot = { scopeStatus: 'ready', deviceToken: { configured: false } }
+    const formStub = {
+      subscribe: () => () => {},
+      getSnapshot: () => snapshot,
+      savedRoleIsClient: () => false,
+      savedRoleIsPeer: () => false,
+      rowRoleKnown: () => false,
+      rowValue: () => undefined,
+    }
+    const h = createComponentHarness(t, {
+      entry: './client/wizard/GatewayWizard.js',
+      fetch: async (url) => {
+        const u = String(url)
+        if (u.includes('/peer/status')) {
+          return new Response(JSON.stringify({ configured: false }), { status: 200 })
+        }
+        if (u.endsWith('/admin/wizard/status')) {
+          return new Response(JSON.stringify({
+            ok: true,
+            mode: 'off',
+            domain: '',
+            httpsPort: 443,
+            publicUrl: '',
+            cfTokenConfigured: false,
+            tunnelTokenConfigured: false,
+            caddyRunning: false,
+            cloudflaredRunning: false,
+            gatewayActualPort: 3088,
+            lastHostProbe: null,
+            lastExternalVerification: null,
+            lastForwardedSource: null,
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      render: (mod) => mod.GatewayWizard({
+        t: (k) => k,
+        config: formStub,
+        saveRowFields: async () => true,
+      }),
+    })
+    await h.settle()
+    const startBtn = h.collectNodes(h.getTree(), (n) => n.type === 'button' && h.textOf(n) === 'wizard.overview.startSetup')[0]
+    assert.ok(startBtn, 'expected Start Setup button')
+    startBtn.props.onClick()
+    await h.settle()
+
+    const goalCards = h.collectNodes(h.getTree(), (n) => n.type === 'button' && n.props?.className === 'zr-wizard-goalCard')
+    assert.equal(goalCards.length, 2)
+    assert.equal(goalCards[0].props.role, 'radio')
+    assert.equal(goalCards[1].props.role, 'radio')
+    assert.equal(goalCards[0].props.tabIndex, 0, 'first goal card is the single Tab stop')
+    assert.equal(goalCards[1].props.tabIndex, -1, 'second goal card has roving tabIndex=-1')
+    assert.equal(typeof goalCards[1].props.onDoubleClick, 'function', 'LAN goal card preserves onDoubleClick')
+    assert.equal(goalCards[0].props['data-selected'], true)
+    assert.equal(goalCards[1].props['data-selected'], false)
+
+    // ArrowRight moves selection to LAN card and updates roving tabIndex + data-selected
+    let prevented = false
+    goalCards[0].props.onKeyDown({ key: 'ArrowRight', preventDefault() { prevented = true } })
+    assert.equal(prevented, true)
+    await h.settle()
+    const updatedGoalCards = h.collectNodes(h.getTree(), (n) => n.type === 'button' && n.props?.className === 'zr-wizard-goalCard')
+    assert.equal(updatedGoalCards[0].props.tabIndex, -1)
+    assert.equal(updatedGoalCards[1].props.tabIndex, 0)
+    assert.equal(updatedGoalCards[1].props['aria-checked'], true)
+    assert.equal(updatedGoalCards[1].props['data-selected'], true)
+    h.dispose()
+  }
+})
+
+test('GatewayWizard verify-step TabPanels keep the zr-wizard-formStack class', async (t) => {
+  const readTabPanels = (harness) => harness.collectNodes(
+    harness.getTree(),
+    (n) => typeof n.type === 'function' && n.type.name === 'TabPanel',
+  ).map((panel) => panel.type(panel.props))
+
+  // Host verify step: the pair-target panel holding the web / desktop tabs.
+  {
+    const snapshot = { scopeStatus: 'ready', deviceToken: { configured: false } }
+    const host = createComponentHarness(t, {
+      entry: './client/wizard/GatewayWizard.js',
+      fetch: async (url) => {
+        const target = String(url)
+        if (target.endsWith('/admin/wizard/verify')) {
+          return new Response(JSON.stringify({ ok: false, reason: 'no-public-url' }), { status: 200 })
+        }
+        if (target.endsWith('/admin/status')) {
+          return new Response(JSON.stringify({ ok: true, gatewayReachable: true, viaGateway: false, gateway: { devices: [] } }), { status: 200 })
+        }
+        if (target.endsWith('/wizard/status')) {
+          return new Response(JSON.stringify({
+            ok: true,
+            mode: 'caddy',
+            domain: 'dsh.example.com',
+            httpsPort: 443,
+            publicUrl: 'https://dsh.example.com',
+            gatewayActualPort: 3088,
+          }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      render: (mod) => mod.GatewayWizard({
+        t: (k) => k,
+        config: {
+          subscribe: () => () => {},
+          getSnapshot: () => snapshot,
+          savedRoleIsClient: () => false,
+          savedRoleIsPeer: () => false,
+          rowRoleKnown: () => true,
+          rowValue: (key) => {
+            if (key === 'role') return 'host'
+            if (key === 'ingressMode') return 'caddy'
+            if (key === 'ingressDomain') return 'dsh.example.com'
+            if (key === 'ingressHttpsPort') return '443'
+            if (key === 'ingressPublicUrl') return 'https://dsh.example.com'
+            return undefined
+          },
+        },
+        saveRowFields: async () => true,
+        reconcileClientConfig: () => {},
+      }),
+    })
+    await host.settle()
+    const pairPhone = host.collectNodes(host.getTree(), (n) => n.type === 'button' && host.textOf(n) === 'wizard.overview.pairPhone')[0]
+    assert.ok(pairPhone, 'host overview exposes the Pair Phone entry into the verify step')
+    pairPhone.props.onClick()
+    await host.settle()
+    const pairTargetPanel = readTabPanels(host).find((panel) => panel.props.id === 'zr-wizard-pair-target-panel-web')
+    assert.ok(pairTargetPanel, 'verify step renders the pair-target tabpanel')
+    assert.equal(pairTargetPanel.props.role, 'tabpanel')
+    assert.equal(
+      pairTargetPanel.props.className,
+      'zr-wizard-formStack',
+      'pair-target tabpanel keeps the flex-column stack its children spaced by',
+    )
+    assert.equal(pairTargetPanel.props.tabIndex, 0, 'pair-target tabpanel is a keyboard tab stop')
+    host.dispose()
+  }
+
+  // Client verify step: the server-picker panel, rendered only with 2+ servers.
+  {
+    const snapshot = { scopeStatus: 'ready', deviceToken: { configured: false } }
+    const servers = [
+      { entryId: 'srv-a', serverUrl: 'https://a.example.com', serverName: 'mac-mini', state: 'connected' },
+      { entryId: 'srv-b', serverUrl: 'https://b.example.com', serverName: 'studio', state: 'unreachable' },
+    ]
+    const client = createComponentHarness(t, {
+      entry: './client/wizard/GatewayWizard.js',
+      fetch: async (url) => {
+        const target = String(url)
+        if (target.endsWith('/admin/wizard/verify')) {
+          return new Response(JSON.stringify({ ok: false, reason: 'no-public-url' }), { status: 200 })
+        }
+        if (target.endsWith('/client/status')) {
+          return new Response(JSON.stringify({ state: 'connected', servers, maxServers: 8 }), { status: 200 })
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      },
+      render: (mod) => mod.GatewayWizard({
+        t: (k) => k,
+        config: {
+          subscribe: () => () => {},
+          getSnapshot: () => snapshot,
+          savedRoleIsClient: () => true,
+          savedRoleIsPeer: () => false,
+          rowRoleKnown: () => true,
+          rowValue: (key) => (key === 'role' ? 'client' : undefined),
+        },
+        saveRowFields: async () => true,
+        reconcileClientConfig: () => {},
+      }),
+    })
+    await client.settle()
+    const manageServers = client.collectNodes(client.getTree(), (n) => n.type === 'button' && client.textOf(n) === 'wizard.overview.manageServers')[0]
+    assert.ok(manageServers, 'client overview exposes Manage Servers')
+    manageServers.props.onClick()
+    await client.settle()
+    const viewStatus = client.collectNodes(client.getTree(), (n) => n.type === 'button' && client.textOf(n) === 'wizard.serversModal.viewStatus')[0]
+    assert.ok(viewStatus, 'servers modal exposes View Status into the verify step')
+    viewStatus.props.onClick()
+    await client.settle()
+    const serverPanel = readTabPanels(client).find((panel) => panel.props.id === 'zr-wizard-client-server-panel-srv-a')
+    assert.ok(serverPanel, 'verify step renders the server-picker tabpanel')
+    assert.equal(serverPanel.props.role, 'tabpanel')
+    assert.equal(
+      serverPanel.props.className,
+      'zr-wizard-formStack',
+      'server-picker tabpanel keeps the flex-column stack its children spaced by',
+    )
+    assert.equal(serverPanel.props.tabIndex, 0, 'server-picker tabpanel is a keyboard tab stop')
+    client.dispose()
+  }
 })

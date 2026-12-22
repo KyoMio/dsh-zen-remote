@@ -13,6 +13,7 @@ import { useEffect, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 
 import { copyTextToClipboard } from '../clipboard';
+import { FormError } from './LiveRegion';
 import { ConsoleApiError } from '../store/console-store';
 import type {
   AdminSettingsData,
@@ -237,7 +238,7 @@ export function HotConfigForm(props: {
           )}
         </FormField>
 
-        {errorKey !== null && <p className="form-error">{t(errorKey)}</p>}
+        <FormError>{errorKey !== null ? t(errorKey) : null}</FormError>
         <div className="modal-foot">
           {saved && errorKey === null && (
             <p className="form-status-ok" role="status">
@@ -505,7 +506,7 @@ function SmtpForm(props: {
           </button>
         </div>
 
-        {errorKey !== null && <p className="form-error">{t(errorKey)}</p>}
+        <FormError>{errorKey !== null ? t(errorKey) : null}</FormError>
         <div className="modal-foot">
           {saved && errorKey === null && (
             <p className="form-status-ok" role="status">
@@ -656,9 +657,9 @@ export function ApiKeySection(props: {
 
   return (
     <div>
-      <p className="section-title" style={{ margin: '0 0 6px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 6px' }}>
         {t('admin.apiKeyTitle')}
-      </p>
+      </h3>
       <p className="field-hint" style={{ margin: '0 0 12px' }}>
         {t('admin.apiKeyHint')}
       </p>
@@ -782,9 +783,9 @@ export function TlsCertSection(props: {
   if (tls === null) {
     return (
       <div>
-        <p className="section-title" style={{ margin: '0 0 8px' }}>
+        <h3 className="section-title" style={{ margin: '0 0 8px' }}>
           {t('admin.tlsSectionTitle')}
-        </p>
+        </h3>
         <p className="field-hint">{t('app.loading')}</p>
       </div>
     );
@@ -901,9 +902,9 @@ export function TlsCertSection(props: {
   return (
     <div>
       <div className="tls-status-head">
-        <p className="section-title" style={{ margin: 0 }}>
+        <h3 className="section-title" style={{ margin: 0 }}>
           {t('admin.tlsSectionTitle')}
-        </p>
+        </h3>
         <span className="admin-status-pill">
           <span className={tls.tlsActive ? 'dot ok' : 'dot muted'} aria-hidden="true" />
           {t(tls.tlsActive ? 'admin.tlsStateOn' : 'admin.tlsStateOff')}
@@ -1048,7 +1049,7 @@ export function TlsCertSection(props: {
         </div>
 
         {tls.availableFiles.length === 0 && <p className="field-hint">{t('admin.tlsNoFilesHint')}</p>}
-        {selectErrorKey !== null && <p className="form-error">{t(selectErrorKey)}</p>}
+        <FormError>{selectErrorKey !== null ? t(selectErrorKey) : null}</FormError>
         <div className="tls-actions-row">
           {selectStatusText !== null && selectErrorKey === null && (
             <p className="form-status-ok" role="status">
@@ -1153,7 +1154,7 @@ export function TlsCertSection(props: {
           />
         </div>
 
-        {uploadErrorKey !== null && <p className="form-error">{t(uploadErrorKey)}</p>}
+        <FormError>{uploadErrorKey !== null ? t(uploadErrorKey) : null}</FormError>
         <div className="tls-actions-row">
           {uploadStatusText !== null && uploadErrorKey === null && (
             <p className="form-status-ok" role="status">
@@ -1191,9 +1192,9 @@ export function SmtpSettingsSection(props: {
   const { t, client, settings, onSettingsChanged } = props;
   return (
     <div>
-      <p className="section-title" style={{ margin: '0 0 10px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 10px' }}>
         {t('admin.smtpTitle')}
-      </p>
+      </h3>
       <SmtpForm t={t} client={client} settings={settings} onSettingsChanged={onSettingsChanged} />
       <div className="menu-sep" style={{ margin: '16px 0 14px' }} aria-hidden="true" />
       <SmtpTestForm t={t} client={client} settings={settings} />
@@ -1288,9 +1289,9 @@ export function UpdateSettingsSection(props: {
 
   return (
     <div>
-      <p className="section-title" style={{ margin: '0 0 10px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 10px' }}>
         {t('admin.updateSectionTitle')}
-      </p>
+      </h3>
       <div className="setting-form">
         <dl className="meta-grid update-meta-grid">
           <div className="meta-item">
@@ -1365,10 +1366,10 @@ export function UpdateSettingsSection(props: {
           </span>
         </div>
 
-        {updateView?.lastCheckError && (
-          <p className="form-error">{t('admin.updateCheckFailed', { reason: updateView.lastCheckError })}</p>
-        )}
-        {errorText !== null && <p className="form-error">{errorText}</p>}
+        <FormError>
+          {updateView?.lastCheckError ? t('admin.updateCheckFailed', { reason: updateView.lastCheckError }) : null}
+        </FormError>
+        <FormError>{errorText}</FormError>
 
         {summary !== null && !summary.updateAvailable && updateView?.lastCheckedAt && !updateView.lastCheckError && (
           <p className="form-status-ok" role="status">
@@ -1546,9 +1547,9 @@ export function PwaTunnelSection(props: {
 
   return (
     <div>
-      <p className="section-title" style={{ margin: '0 0 6px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 6px' }}>
         {t('admin.pwaSectionTitle')}
-      </p>
+      </h3>
       <p className="field-hint" style={{ margin: '0 0 12px' }}>
         {t('admin.pwaSectionDesc')}{' '}
         <a href={tutorialUrl} target="_blank" rel="noreferrer">
@@ -1700,7 +1701,7 @@ export function PwaTunnelSection(props: {
             </button>
           </div>
 
-          {saveErrorKey !== null && <p className="form-error">{t(saveErrorKey)}</p>}
+          <FormError>{saveErrorKey !== null ? t(saveErrorKey) : null}</FormError>
           {verifyFeedback !== null && (
             <p className={verifyFeedback.ok ? 'form-status-ok' : 'form-error'} role="status">
               {verifyFeedback.text}

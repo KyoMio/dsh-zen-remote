@@ -4,7 +4,6 @@ import { describe, test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -16,24 +15,13 @@ const CHILD_PATH = path.join(TEST_ROOT, 'pc19-shutdown-child.mjs');
 const READY_DEADLINE_MS = 10_000;
 const EXIT_FALLBACK_MS = 10_000;
 
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const s = net.createServer();
-    s.once('error', reject);
-    s.listen(0, '127.0.0.1', () => {
-      const { port } = s.address();
-      s.close(() => resolve(port));
-    });
-  });
-}
-
 function waitForReady(capture, deadlineMs = READY_DEADLINE_MS) {
   const startedAt = Date.now();
   return new Promise((resolve, reject) => {
     const tick = () => {
-      const match = capture.stdout.match(/PC19_CHILD_READY bytes=(\d+) net=([0-9a-f]+) sender=([0-9a-f]+)/);
+      const match = capture.stdout.match(/PC19_CHILD_READY bytes=(\d+) net=([0-9a-f]+) sender=([0-9a-f]+) port=(\d+)/);
       if (match !== null) {
-        resolve({ bytes: Number(match[1]), netId: match[2], senderNodeId: match[3] });
+        resolve({ bytes: Number(match[1]), netId: match[2], senderNodeId: match[3], port: Number(match[4]) });
         return;
       }
       if (Date.now() - startedAt > deadlineMs) {
@@ -66,14 +54,13 @@ describe('PC-19 第二片：真实 SIGTERM 子进程（SQLite os.tmpdir 零 skip
     for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
   });
 
-  test('正常 SIGTERM：真实 main() 入口退出 0，重开 SQLite 读回末批累计', async () => {
+  test('正常 SIGTERM：真实主入口组装退出 0，重开 SQLite 读回末批累计', async (t) => {
     const dataDir = makeTmpDir('zr-pc19-sd-');
     dirs.push(dataDir);
-    const port = await freePort();
     const child = spawn(process.execPath, ['--experimental-sqlite', CHILD_PATH], {
       env: {
         ...process.env,
-        ZR_GATEWAY_PORT: String(port),
+        ZR_GATEWAY_PORT: '0',
         ZR_GATEWAY_UDP_ALT_PORT: '0',
         ZR_GATEWAY_DATA_DIR: dataDir,
         ZR_GATEWAY_ADMIN_USER: 'pc19sd-admin@local',
@@ -81,11 +68,17 @@ describe('PC-19 第二片：真实 SIGTERM 子进程（SQLite os.tmpdir 零 skip
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    t.after(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+    });
     const capture = { stdout: '', stderr: '', fallbackKilled: false };
     child.stdout.on('data', (d) => { capture.stdout += d; });
     child.stderr.on('data', (d) => { capture.stderr += d; });
 
     const ready = await waitForReady(capture);
+    assert.ok(ready.port > 0, `子进程必须回传内核分配的实际监听端口，实际 ${ready.port}`);
     child.kill('SIGTERM');
     const outcome = await waitForExit(child, capture);
     assert.equal(outcome.fallbackKilled, false, '正常关停必须在兜底 deadline 内自行退出');

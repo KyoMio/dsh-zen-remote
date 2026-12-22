@@ -13,7 +13,13 @@ import type { SmtpSecurityMode } from '../mail/smtp-client.js';
 import { renderSmtpTestEmail } from '../mail/templates.js';
 import type { MailLocale } from '../mail/templates.js';
 import { generatePassword, hashPassword } from '../master-key.js';
-import { DEFAULT_GROUP_ID, validateGroupInput } from '../store/types.js';
+import {
+  DEFAULT_GROUP_ID,
+  buildSyntheticDefaultGroup,
+  currentUtcYearMonth,
+  resolveEffectiveGroupFromMap,
+  validateGroupInput,
+} from '../store/types.js';
 import { normalizeBaseDomain } from '../pwa-tunnel/domain.js';
 import { computePwaTunnelState } from '../pwa-tunnel/routes.js';
 import {
@@ -453,19 +459,18 @@ async function handleGetRuntime(ctx: RouteContext): Promise<void> {
 
   // 聚合在线设备 / 实时中转速率 / 累计中转字节（store 库值 + 注入的运行时统计）
   const ext = await ctx.store.getExtendedSettings();
-  const users = await ctx.store.listUsers();
+  const cumulativeRelayBytes = await ctx.store.sumCumulativeRelayBytes();
   let onlineDevices = 0;
   let totalLiveRelayKbps = 0;
-  let cumulativeRelayBytes = 0;
-  for (const user of users) {
-    onlineDevices += ctx.runtime.getOnlineCountByUser(user.id);
-    totalLiveRelayKbps += ctx.runtime.getRelayKbpsByUser(user.id);
-    const networks = await ctx.store.listNetworksByOwner(user.id);
-    for (const network of networks) {
-      const members = await ctx.store.listMembers(network.id);
-      for (const member of members) {
-        cumulativeRelayBytes += member.cumulativeRelayBytes;
-      }
+  if (ctx.runtime.snapshotRuntimeStats !== undefined) {
+    const snapshot = ctx.runtime.snapshotRuntimeStats();
+    onlineDevices = snapshot.totalOnlineDevices;
+    totalLiveRelayKbps = snapshot.totalLiveRelayKbps;
+  } else {
+    const users = await ctx.store.listUsers();
+    for (const user of users) {
+      onlineDevices += ctx.runtime.getOnlineCountByUser(user.id);
+      totalLiveRelayKbps += ctx.runtime.getRelayKbpsByUser(user.id);
     }
   }
 
@@ -769,10 +774,17 @@ async function handleDeleteGroup(ctx: RouteContext, params: Record<string, strin
  * 管理员视角的用户行（严格 19 键）：publicUser 三件套 + 账号字段 + 有效组配额视图，
  * 无 passwordHash。admin 不受组配额约束（maxNetworks / monthlyRelayQuotaBytes 为 null）。
  */
-async function adminUserRow(ctx: RouteContext, user: UserRecord): Promise<Record<string, unknown>> {
-  const networks = await ctx.store.listNetworksByOwner(user.id);
-  const quota = await ctx.store.resolveEffectiveUserQuota(user.id);
-  const assigned = await ctx.store.getUserGroup(user.groupId);
+function formatAdminUserRow(input: {
+  user: UserRecord;
+  assigned: UserGroupRecord | null;
+  effectiveGroup: UserGroupRecord;
+  isExpiredFallback: boolean;
+  networkCount: number;
+  onlineDevices: number;
+  relayKbps: number;
+  monthlyRelayBytes: number;
+}): Record<string, unknown> {
+  const { user, assigned, effectiveGroup, isExpiredFallback, networkCount, onlineDevices, relayKbps, monthlyRelayBytes } = input;
   const isAdmin = user.role === 'admin';
   return {
     id: user.id,
@@ -784,25 +796,86 @@ async function adminUserRow(ctx: RouteContext, user: UserRecord): Promise<Record
     groupId: user.groupId,
     groupCode: assigned?.code ?? null,
     groupName: assigned?.name ?? null,
-    effectiveGroupId: quota.group.id,
-    effectiveGroupName: quota.group.name,
+    effectiveGroupId: effectiveGroup.id,
+    effectiveGroupName: effectiveGroup.name,
     groupExpiresAt: user.groupExpiresAt,
+    isExpiredFallback,
+    maxNetworks: isAdmin ? null : effectiveGroup.maxNetworks,
+    networkCount,
+    onlineDevices,
+    relayKbps,
+    monthlyRelayBytes,
+    monthlyRelayQuotaBytes: isAdmin ? null : effectiveGroup.monthlyRelayQuotaBytes,
+  };
+}
+
+async function adminUserRow(ctx: RouteContext, user: UserRecord): Promise<Record<string, unknown>> {
+  const networks = await ctx.store.listNetworksByOwner(user.id);
+  const quota = await ctx.store.resolveEffectiveUserQuota(user.id);
+  const assigned = await ctx.store.getUserGroup(user.groupId);
+  return formatAdminUserRow({
+    user,
+    assigned,
+    effectiveGroup: quota.group,
     isExpiredFallback: quota.isExpiredFallback,
-    maxNetworks: isAdmin ? null : quota.group.maxNetworks,
     networkCount: networks.length,
     onlineDevices: ctx.runtime.getOnlineCountByUser(user.id),
     relayKbps: ctx.runtime.getRelayKbpsByUser(user.id),
     monthlyRelayBytes: quota.monthlyRelayUsedBytes,
-    monthlyRelayQuotaBytes: isAdmin ? null : quota.group.monthlyRelayQuotaBytes,
-  };
+  });
 }
 
 async function handleListUsers(ctx: RouteContext): Promise<void> {
   await requireAdmin(ctx);
-  const users = await ctx.store.listUsers();
-  const rows = [];
+  const nowMs = Date.now();
+  const yearMonth = currentUtcYearMonth(nowMs);
+  const [users, groups, networkCounts, monthlyUsage] = await Promise.all([
+    ctx.store.listUsers(),
+    ctx.store.listUserGroups(),
+    ctx.store.countNetworksByOwner(),
+    ctx.store.listMonthlyRelayUsage(yearMonth),
+  ]);
+  const groupById = new Map<string, UserGroupRecord>();
+  let activeDefaultGroup: UserGroupRecord | undefined;
+  for (const group of groups) {
+    groupById.set(group.id, group);
+    if (group.isDefault && activeDefaultGroup === undefined) {
+      activeDefaultGroup = group;
+    }
+  }
+  const fallbackDefaultGroup = activeDefaultGroup ?? groupById.get(DEFAULT_GROUP_ID);
+  let syntheticDefaultGroup: UserGroupRecord | undefined;
+  const getSyntheticDefaultGroup = async (): Promise<UserGroupRecord> => {
+    if (syntheticDefaultGroup === undefined) {
+      syntheticDefaultGroup = buildSyntheticDefaultGroup(await ctx.store.getSettings());
+    }
+    return syntheticDefaultGroup;
+  };
+
+  const runtimeSnapshot = ctx.runtime.snapshotRuntimeStats?.();
+  const rows: Array<Record<string, unknown>> = [];
   for (const user of users) {
-    rows.push(await adminUserRow(ctx, user));
+    const resolved = resolveEffectiveGroupFromMap(user, groupById, fallbackDefaultGroup, nowMs);
+    const { assigned, isExpiredFallback } = resolved;
+    const effectiveGroup = resolved.effectiveGroup ?? (await getSyntheticDefaultGroup());
+    rows.push(
+      formatAdminUserRow({
+        user,
+        assigned,
+        effectiveGroup,
+        isExpiredFallback,
+        networkCount: networkCounts.get(user.id) ?? 0,
+        onlineDevices:
+          runtimeSnapshot !== undefined
+            ? (runtimeSnapshot.onlineByUser.get(user.id) ?? 0)
+            : ctx.runtime.getOnlineCountByUser(user.id),
+        relayKbps:
+          runtimeSnapshot !== undefined
+            ? (runtimeSnapshot.relayKbpsByUser.get(user.id) ?? 0)
+            : ctx.runtime.getRelayKbpsByUser(user.id),
+        monthlyRelayBytes: monthlyUsage.get(user.id) ?? 0,
+      }),
+    );
   }
   sendOk(ctx.res, rows);
 }
