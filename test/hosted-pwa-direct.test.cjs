@@ -1937,6 +1937,87 @@ test('HostedDirectBridge.handleSignal: adaptive ICE gathering finishes fast on c
   }
 })
 
+test('HostedDirectBridge.handleSignal: post-complete drain wins over an already-expired candidate budget', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.after(() => t.mock.timers.reset())
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i += 1) await Promise.resolve()
+  }
+
+  // 1. Adaptive settle expires at 400 ms before answerSdp arrives, yet the
+  //    40 ms post-complete window still captures a relay candidate at 410 ms.
+  {
+    const { peers, module } = createMockNdcModule()
+    const bridge = new HostedDirectBridge({ getTargetPort: () => 3080, loadNdc: async () => module })
+    t.after(() => bridge.close())
+    let resolved = null
+    const p = bridge.handleSignal({ deviceId: 'dev-settle-before-answer', offerSdp: 'v=0' }).then((r) => { resolved = r; return r })
+    await flushMicrotasks()
+    peers[0].emitCandidate('candidate:2 1 UDP 1686052607 203.0.113.9 50001 typ srflx raddr 192.168.1.20 rport 50000', '0')
+    t.mock.timers.tick(390)
+    await flushMicrotasks()
+    peers[0].emitGatheringState('complete')
+    t.mock.timers.tick(10)
+    await flushMicrotasks()
+    assert.equal(resolved, null, 'settle expiry must not settle before answerSdp arrives')
+    t.mock.timers.tick(5)
+    await flushMicrotasks()
+    peers[0].emitDescription('v=0\r\nsettle-before-answer', 'answer')
+    await flushMicrotasks()
+    assert.equal(resolved, null, 'must not settle at 405 ms when complete already fired')
+    t.mock.timers.tick(5)
+    await flushMicrotasks()
+    peers[0].emitCandidate('candidate:3 1 UDP 41885439 198.51.100.7 50002 typ relay raddr 203.0.113.9 rport 50001', '0')
+    await flushMicrotasks()
+    t.mock.timers.tick(39)
+    await flushMicrotasks()
+    assert.equal(resolved, null, 'must wait the full trailing window after the relay candidate')
+    t.mock.timers.tick(1)
+    const res = await p
+    assert.equal(res.ok, true)
+    assert.deepEqual(res.candidates.map((c) => c.candidate), [
+      'candidate:2 1 UDP 1686052607 203.0.113.9 50001 typ srflx raddr 192.168.1.20 rport 50000',
+      'candidate:3 1 UDP 41885439 198.51.100.7 50002 typ relay raddr 203.0.113.9 rport 50001',
+    ])
+  }
+
+  // 2. Max gather budget expires at 2200 ms before answerSdp arrives; the
+  //    complete drain still waits for and returns the relay candidate at 2210 ms.
+  {
+    const { peers, module } = createMockNdcModule()
+    const bridge = new HostedDirectBridge({ getTargetPort: () => 3080, loadNdc: async () => module })
+    t.after(() => bridge.close())
+    let resolved = null
+    const p = bridge.handleSignal({ deviceId: 'dev-max-before-answer', offerSdp: 'v=0' }).then((r) => { resolved = r; return r })
+    await flushMicrotasks()
+    t.mock.timers.tick(2190)
+    await flushMicrotasks()
+    peers[0].emitGatheringState('complete')
+    t.mock.timers.tick(10)
+    await flushMicrotasks()
+    assert.equal(resolved, null, 'max gather expiry must not settle before answerSdp arrives')
+    t.mock.timers.tick(5)
+    await flushMicrotasks()
+    peers[0].emitDescription('v=0\r\nmax-before-answer', 'answer')
+    await flushMicrotasks()
+    assert.equal(resolved, null, 'must not return empty candidates at 2205 ms when complete already fired')
+    t.mock.timers.tick(5)
+    await flushMicrotasks()
+    peers[0].emitCandidate('candidate:3 1 UDP 41885439 198.51.100.7 50002 typ relay raddr 203.0.113.9 rport 50001', '0')
+    await flushMicrotasks()
+    t.mock.timers.tick(39)
+    await flushMicrotasks()
+    assert.equal(resolved, null, 'must wait the full trailing window after the relay candidate')
+    t.mock.timers.tick(1)
+    const res = await p
+    assert.equal(res.ok, true)
+    assert.deepEqual(res.candidates.map((c) => c.candidate), [
+      'candidate:3 1 UDP 41885439 198.51.100.7 50002 typ relay raddr 203.0.113.9 rport 50001',
+    ])
+  }
+})
+
 test('HostedDirectBridge.handleSignal: decouples answerSdp readiness from candidate gathering timeout', async (t) => {
   const {
     HostedDirectBridge,

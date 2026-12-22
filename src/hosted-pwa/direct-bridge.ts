@@ -508,11 +508,10 @@ export class HostedDirectBridge {
       }
       const finishWhenReady = () => {
         if (settled || answerSdp === null) return
-        if (candidateBudgetExpired) {
-          done()
+        if (!gathered) {
+          if (candidateBudgetExpired) done()
           return
         }
-        if (!gathered) return
         // The complete drain owns settlement from here: clear the adaptive,
         // max-gather, and answer timers so they cannot cut it short.
         clearTimeout(maxGatherTimer)
