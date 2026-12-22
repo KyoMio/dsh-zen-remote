@@ -307,6 +307,7 @@ test('orphan guard: a gateway whose parent died exits within a few seconds', { t
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-orphan-'))
   const SPAWNER = 'const { spawn } = require("node:child_process");' +
     'const c = spawn(process.execPath, [process.env.GW], { env: process.env, stdio: ["ignore", "pipe", "pipe"] });' +
+    'if (c.pid) process.stdout.write("[spawner] child_pid=" + c.pid + "\\n");' +
     'c.stdout.on("data", (d) => process.stdout.write(d)); c.stderr.on("data", (d) => process.stderr.write(d));' +
     'c.on("exit", () => process.exit(0))'
   const dummyTarget = net.createServer(() => {})
@@ -323,9 +324,18 @@ test('orphan guard: a gateway whose parent died exits within a few seconds', { t
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
-  t.after(() => { try { parent.kill('SIGKILL') } catch (e) {} })
+  let grandchildPid = null
+  t.after(() => {
+    try { parent.kill('SIGKILL') } catch (e) {}
+    if (grandchildPid) { try { process.kill(grandchildPid, 'SIGKILL') } catch (e) {} }
+  })
   let out = ''
-  parent.stdout.on('data', (d) => { out += d })
+  const captureGrandchildPid = () => {
+    if (grandchildPid) return
+    const m = out.match(/\[spawner\] child_pid=(\d+)/)
+    if (m) grandchildPid = Number(m[1])
+  }
+  parent.stdout.on('data', (d) => { out += d; captureGrandchildPid() })
   parent.stderr.on('data', (d) => { out += d })
   try {
     let timer
@@ -348,6 +358,8 @@ test('orphan guard: a gateway whose parent died exits within a few seconds', { t
       parent.stderr.on('data', check)
       check()
     })
+    captureGrandchildPid()
+    assert.ok(grandchildPid, 'spawner reported grandchild pid: ' + out)
     const listened = out.match(/listening on \S+:(\d+)/)
     assert.ok(listened, 'the listening line names the port: ' + out)
     const livePort = Number(listened[1])
@@ -368,6 +380,7 @@ test('orphan guard: a gateway whose parent died exits within a few seconds', { t
     assert.strictEqual(freed, true, 'the orphaned gateway gave the port back on its own\n--- gateway output ---\n' + out)
   } finally {
     try { parent.kill('SIGKILL') } catch (e) {}
+    if (grandchildPid) { try { process.kill(grandchildPid, 'SIGKILL') } catch (e) {} }
     try { fs.rmSync(home, { recursive: true, force: true }) } catch (e) {}
   }
 })
