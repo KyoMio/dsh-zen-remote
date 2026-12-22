@@ -512,6 +512,117 @@ test('client adapter-rules pluggable: two concurrent mock adapters isolate stamp
   assert.equal(constructedWs.length, 2, 'bridged mock-beta WS on Server B connects')
 })
 
+test('client adapter-rules validation: rejects duplicate plugin, duplicate stamp, and duplicate note cssVar', async () => {
+  const { assertValidClientAdapterRules } = await import('../src/client/adapter-rules/index.ts')
+  assert.throws(
+    () => assertValidClientAdapterRules([{ plugin: 'dup-plugin' }, { plugin: 'dup-plugin' }]),
+    /duplicate plugin "dup-plugin"/,
+  )
+  assert.throws(
+    () => assertValidClientAdapterRules(
+      [{ plugin: 'alpha' }, { plugin: 'beta' }],
+      () => 'data-zr-bridge-same',
+    ),
+    /both stamp data-zr-bridge-same/,
+  )
+  assert.throws(
+    () => assertValidClientAdapterRules([
+      { plugin: 'alpha', unbridgedNote: { cssVar: '--zr-shared', messageKey: 'a' } },
+      { plugin: 'beta', unbridgedNote: { cssVar: '--zr-shared', messageKey: 'b' } },
+    ]),
+    /both write --zr-shared/,
+  )
+  assert.doesNotThrow(() => assertValidClientAdapterRules([
+    { plugin: 'dsh-better-sidebar', unbridgedNote: { cssVar: '--zr-plain', messageKey: 'a' } },
+    { plugin: '@dsh/better-sidebar', unbridgedNote: { cssVar: '--zr-scoped', messageKey: 'b' } },
+  ]))
+})
+
+test('client adapter-rules pluggable: scoped and unscoped plugins with colliding raw chars stay isolated in both orders', async (t) => {
+  const { installRemoteSessionGuard } = await import('../src/client/effects/remote-session.ts')
+  const { bridgeStampAttribute, getRemoteStatusStore } = await import('../src/client-data/remote-status.ts')
+
+  const plainRule = {
+    plugin: 'dsh-better-sidebar',
+    unbridgedNote: { cssVar: '--zr-plain-note', zh: '未桥接', en: 'Unbridged' },
+  }
+  const scopedRule = {
+    plugin: '@dsh/better-sidebar',
+    unbridgedNote: { cssVar: '--zr-scoped-note', zh: '作用域未桥接', en: 'Scoped unbridged' },
+  }
+  const plainAttr = bridgeStampAttribute(plainRule.plugin)
+  const scopedAttr = bridgeStampAttribute(scopedRule.plugin)
+  assert.notEqual(plainAttr, scopedAttr)
+
+  for (const order of [[plainRule, scopedRule], [scopedRule, plainRule]]) {
+    const attrs = new Map()
+    const styleProps = new Map()
+    const root = {
+      getAttribute: (k) => attrs.get(k) ?? null,
+      setAttribute: (k, v) => attrs.set(k, v),
+      removeAttribute: (k) => attrs.delete(k),
+      style: {
+        setProperty: (k, v) => styleProps.set(k, v),
+        removeProperty: (k) => styleProps.delete(k),
+      },
+    }
+    const realFetch = globalThis.fetch
+    const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document')
+    const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window')
+    globalThis.document = {
+      documentElement: root,
+      body: null,
+      head: { appendChild() {} },
+      createElement: () => ({ dataset: {}, textContent: '', remove() {} }),
+      querySelectorAll: () => [],
+      visibilityState: 'visible',
+      addEventListener() {},
+      removeEventListener() {},
+    }
+    globalThis.window = { WebSocket: class extends EventTarget {}, location: { href: 'https://app.test/' } }
+    globalThis.fetch = async () => ({
+      ok: true,
+      json: async () => ({
+        state: 'online',
+        closed: {},
+        bridgedPlugins: ['@dsh/better-sidebar'],
+        servers: { cccc3333: { state: 'online', bridgedPlugins: ['@dsh/better-sidebar'] } },
+      }),
+    })
+    const SESSION = 'zr~cccc3333~s1'
+    const uiSession = { current: { value: { key: SESSION }, subscribe: () => () => {} } }
+    const effects = new Map()
+    const ctx = {
+      effect: (producer, label) => { effects.set(label, producer) },
+      get: (name) => (name === 'uiSession' ? uiSession : undefined),
+      sessions: {
+        list: {
+          getSnapshot: () => ({ byId: { [SESSION]: { retainedBy: { mainView: 1 } } } }),
+          subscribe: () => () => {},
+        },
+      },
+    }
+    const disposes = []
+    try {
+      installRemoteSessionGuard(ctx, order)
+      for (const producer of effects.values()) disposes.push(producer())
+      await getRemoteStatusStore().refresh()
+      assert.equal(attrs.get(scopedAttr), '1', 'bridged scoped plugin receives its stamp')
+      assert.equal(attrs.has(plainAttr), false, 'unbridged unscoped plugin must NOT receive a stamp')
+      assert.equal(styleProps.has('--zr-scoped-note'), false)
+      assert.equal(styleProps.has('--zr-plain-note'), true)
+      assert.ok(typeof styleProps.get('--zr-plain-note') === 'string' && styleProps.get('--zr-plain-note').length > 0)
+    } finally {
+      for (const dispose of disposes) dispose()
+      globalThis.fetch = realFetch
+      if (prevDoc === undefined) delete globalThis.document
+      else Object.defineProperty(globalThis, 'document', prevDoc)
+      if (prevWin === undefined) delete globalThis.window
+      else Object.defineProperty(globalThis, 'window', prevWin)
+    }
+  }
+})
+
 test('PB-11 pluggable: every registered adapter is well-formed', async () => {
   const adaptersMod = await importLib('adapters/index.js')
   const core = await importLib('plugin-adapter-core.js')

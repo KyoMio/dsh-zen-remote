@@ -198,25 +198,32 @@ export function shouldStampBridgeForSession(
   return shouldStampBridgeAttribute(resolveServerStatusView(view, sessionId)?.bridgedPlugins, plugin)
 }
 
-/** Characters a clean unscoped plugin name shares with an html attribute
- * name; anything else (the `@` and `/` of scoped npm names, `.`, ...) is
- * folded to `-` so the stamp stays settable via setAttribute. */
-const BRIDGE_STAMP_SAFE = /^[a-z0-9_-]+$/
+/** The one plugin-name shape that needs no escaping: lowercase words joined by
+ * single hyphens. Never starts with `-`, never contains `--`. */
+const BRIDGE_STAMP_PLAIN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 
-/** Build the html-level bridge stamp attribute name for one plugin. Clean
- * unscoped names stay verbatim (the adapter stylesheets key their
- * `:not([data-zr-bridge-<plugin>="1"])` gates on the literal); scoped npm
- * names (`@scope/pkg`) carry characters an attribute name rejects, so they
- * are lowercased, folded to single hyphens, and trimmed. */
+/** Build the html-level bridge stamp attribute name for one plugin.
+ *
+ * Two disjoint forms, so distinct plugin names NEVER share a stamp. Folding
+ * every stray character to `-` sent `@scope/my-plugin`, `@scope-my/plugin`
+ * and `my.plugin` to one attribute, so bridging any single one of them
+ * un-hid all three:
+ *
+ * - a {@link BRIDGE_STAMP_PLAIN} name is used verbatim, byte-identical to the
+ *   literal the adapter stylesheets gate on
+ *   (`:not([data-zr-bridge-<plugin>="1"])`);
+ * - every other name (scoped npm names, dots, underscores, uppercase, `--`,
+ *   an empty string) takes `data-zr-bridge--<utf8 hex>`.
+ *
+ * The forms cannot collide: a plain name never begins with `-`. The hex is a
+ * lossless encoding of the raw name, so the escape form is injective too. Both
+ * forms are legal html attribute names (no `@`, `/`, `.` or quotes) and carry
+ * no CSS selector metacharacters. */
 export function bridgeStampAttribute(plugin: string): string {
-  const key = BRIDGE_STAMP_SAFE.test(plugin)
-    ? plugin
-    : plugin
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, '-')
-      .replace(/-+/g, '-')
-      .replace(/^-|-$/g, '')
-  return `data-zr-bridge-${key}`
+  if (BRIDGE_STAMP_PLAIN.test(plugin)) return `data-zr-bridge-${plugin}`
+  let hex = ''
+  for (const byte of new TextEncoder().encode(plugin)) hex += byte.toString(16).padStart(2, '0')
+  return `data-zr-bridge--${hex}`
 }
 
 /** The locale keys `describeRemoteStatus` needs. */

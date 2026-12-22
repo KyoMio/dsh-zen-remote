@@ -311,11 +311,26 @@ test('PB-14 & MS-6: bridgedPlugins parsing, shouldStampBridgeAttribute, and shou
   assert.equal(bridgeStampAttribute('dsh-better-sidebar'), 'data-zr-bridge-dsh-better-sidebar')
   assert.equal(bridgeStampAttribute('other-panel'), 'data-zr-bridge-other-panel')
   // Scoped npm names are legal PLUGIN_PATTERN inputs but their `@` / `/` throw
-  // InvalidCharacterError in setAttribute; the stamp folds them to a valid
-  // attribute name while unscoped names stay verbatim for stylesheet selectors.
+  // InvalidCharacterError in setAttribute. The escape form carries the raw name
+  // losslessly, so names the old dash folding merged stay distinct stamps.
   const scopedStamp = bridgeStampAttribute('@scope/my-plugin')
-  assert.equal(scopedStamp, 'data-zr-bridge-scope-my-plugin')
-  assert.match(scopedStamp, /^data-zr-bridge-[a-z0-9_-]+$/)
+  assert.equal(scopedStamp, `data-zr-bridge--${Buffer.from('@scope/my-plugin', 'utf8').toString('hex')}`)
+  assert.match(scopedStamp, /^data-zr-bridge--[0-9a-f]+$/)
+  assert.notEqual(scopedStamp, bridgeStampAttribute('@scope-my-plugin'), 'the escaped form never collapses onto a plain name')
+  // Four names that all fell onto one attribute once. Plain names stay verbatim;
+  // every other shape takes the hex escape, so no two plugins can be bridged as
+  // one, and `dsh-better-sidebar` keeps the literal its stylesheet gates on.
+  const colliding = ['dsh-better-sidebar', '@dsh/better-sidebar', '@dsh-better/sidebar', 'dsh.better-sidebar']
+  const collisionStamps = colliding.map((plugin) => bridgeStampAttribute(plugin))
+  assert.equal(collisionStamps[0], 'data-zr-bridge-dsh-better-sidebar')
+  assert.equal(new Set(collisionStamps).size, colliding.length, `the four names must produce four distinct attributes, got ${JSON.stringify(collisionStamps)}`)
+  for (const [index, attr] of collisionStamps.entries()) {
+    assert.match(attr, /^data-zr-bridge-{1,2}[a-z0-9_-]+$/, 'every stamp is a legal html attribute name')
+    const hex = /^data-zr-bridge--([0-9a-f]+)$/.exec(attr)
+    if (hex !== null) {
+      assert.equal(Buffer.from(hex[1], 'hex').toString('utf8'), colliding[index], 'the escape form decodes back to the raw plugin name')
+    }
+  }
   assert.equal(shouldStampBridgeAttribute(['dsh-better-sidebar'], 'dsh-better-sidebar'), true)
   assert.equal(shouldStampBridgeAttribute(['other-panel'], 'dsh-better-sidebar'), false)
   assert.equal(shouldStampBridgeAttribute(undefined, 'dsh-better-sidebar'), false)

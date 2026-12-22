@@ -21,6 +21,14 @@ const sidebarStart = sidebarRuleSource.indexOf('export const DSH_BETTER_SIDEBAR_
 const sidebarSheet = sidebarRuleSource.slice(sidebarStart)
 assert.ok(sidebarSheet.length > 0, 'the dsh-better-sidebar adapter stylesheet must exist')
 
+test('adapter registry wires the sidebar stylesheet into CLIENT_ADAPTER_RULES at runtime', async () => {
+  const { CLIENT_ADAPTER_RULES } = await import('../src/client/adapter-rules/index.ts')
+  const { DSH_BETTER_SIDEBAR_REMOTE_SESSION_CSS } = await import('../src/client/adapter-rules/dsh-better-sidebar.ts')
+  const entry = CLIENT_ADAPTER_RULES.find((rule) => rule.plugin === 'dsh-better-sidebar')
+  assert.ok(entry !== undefined, 'dsh-better-sidebar rule must be registered in CLIENT_ADAPTER_RULES')
+  assert.equal(entry.remoteSessionCss, DSH_BETTER_SIDEBAR_REMOTE_SESSION_CSS)
+})
+
 /*
  * The model-menu group rules (T52) and the native-option rule (T52-fix) both
  * key on attributes the COMPONENTS themselves write, so their shape is worth
