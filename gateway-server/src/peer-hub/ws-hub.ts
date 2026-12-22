@@ -1831,6 +1831,16 @@ export class PeerWsHub {
             connSeq: conn.connSeq,
             startAfterMs: 20,
           });
+          sendJson(conn.ws, {
+            type: 'punch-coordinate',
+            peerNodeId: other.nodeId,
+            publicKeyHex: other.publicKeyHex,
+            lanEndpoints: other.lanEndpoints,
+            reflexiveEndpoint: endpointString(other.reflexive),
+            natType: other.natType,
+            connSeq: other.connSeq,
+            startAfterMs: 20,
+          });
         }
       }
     }
