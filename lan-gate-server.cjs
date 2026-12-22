@@ -35,6 +35,7 @@ const http2 = require('node:http2')
 const https = require('node:https')
 const zlib = require('node:zlib')
 const net = require('node:net')
+const dns = require('node:dns')
 const tls = require('node:tls')
 const fs = require('node:fs')
 const path = require('node:path')
@@ -659,6 +660,164 @@ function isPrivateOrLoopbackIp(ip) {
   }
   var lower = String(ip || '').toLowerCase()
   return /^f[cd][0-9a-f]{2}:/.test(lower) || /^fe[89ab][0-9a-f]:/.test(lower)
+}
+function stripIpBrackets(host) {
+  var s = String(host || '').trim()
+  if (s.charAt(0) === '[' && s.charAt(s.length - 1) === ']') return s.slice(1, -1)
+  return s
+}
+function parseIpv6Groups(ip) {
+  var raw = String(ip || '').toLowerCase()
+  if (!raw) return null
+  var pct = raw.indexOf('%')
+  if (pct >= 0) raw = raw.slice(0, pct)
+  var dbl = raw.indexOf('::')
+  if (dbl >= 0 && raw.indexOf('::', dbl + 2) >= 0) return null
+  var leftStr = dbl >= 0 ? raw.slice(0, dbl) : raw
+  var rightStr = dbl >= 0 ? raw.slice(dbl + 2) : ''
+  var leftParts = leftStr ? leftStr.split(':') : []
+  var rightParts = rightStr ? rightStr.split(':') : []
+  function expandPart(part, isLast) {
+    if (isLast && part.indexOf('.') >= 0) {
+      var m4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(part)
+      if (!m4) return null
+      var a = Number(m4[1]), b = Number(m4[2]), c = Number(m4[3]), d = Number(m4[4])
+      if (a > 255 || b > 255 || c > 255 || d > 255) return null
+      return [(a << 8) | b, (c << 8) | d]
+    }
+    if (!/^[0-9a-f]{1,4}$/.test(part)) return null
+    return [parseInt(part, 16)]
+  }
+  var left = []
+  for (var i = 0; i < leftParts.length; i++) {
+    var expandedL = expandPart(leftParts[i], dbl < 0 && i === leftParts.length - 1)
+    if (!expandedL) return null
+    for (var li = 0; li < expandedL.length; li++) left.push(expandedL[li])
+  }
+  var right = []
+  for (var j = 0; j < rightParts.length; j++) {
+    var expandedR = expandPart(rightParts[j], j === rightParts.length - 1)
+    if (!expandedR) return null
+    for (var ri = 0; ri < expandedR.length; ri++) right.push(expandedR[ri])
+  }
+  if (dbl < 0) {
+    return left.length === 8 ? left : null
+  }
+  var missing = 8 - (left.length + right.length)
+  if (missing < 1) return null
+  var out = left.slice()
+  for (var z = 0; z < missing; z++) out.push(0)
+  for (var k = 0; k < right.length; k++) out.push(right[k])
+  return out
+}
+function isNonPublicIpv4(ip) {
+  var m4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip)
+  if (!m4) return true
+  var a = Number(m4[1]), b = Number(m4[2]), c = Number(m4[3]), d = Number(m4[4])
+  if (a > 255 || b > 255 || c > 255 || d > 255) return true
+  if (a === 0) return true // 0.0.0.0/8
+  if (a === 10) return true // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true // 100.64.0.0/10
+  if (a === 127) return true // 127.0.0.0/8
+  if (a === 169 && b === 254) return true // 169.254.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true // 172.16.0.0/12
+  if (a === 192 && b === 168) return true // 192.168.0.0/16
+  if (a >= 224) return true // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+  return false
+}
+function isNonPublicIp(rawIp) {
+  var ip = stripIpBrackets(rawIp)
+  if (!ip) return true
+  var pct = ip.indexOf('%')
+  if (pct >= 0) ip = ip.slice(0, pct)
+  if (net.isIPv4(ip)) return isNonPublicIpv4(ip)
+  if (net.isIPv6(ip)) {
+    var g = parseIpv6Groups(ip)
+    if (!g) return true
+    var zeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0
+    if (zeroPrefix && g[5] === 0) return true // ::, ::1, and ::/96
+    if (zeroPrefix && g[5] === 0xffff) {
+      var mappedV4 = ((g[6] >> 8) & 0xff) + '.' + (g[6] & 0xff) + '.' + ((g[7] >> 8) & 0xff) + '.' + (g[7] & 0xff)
+      return isNonPublicIpv4(mappedV4) // ::ffff:0:0/96 IPv4-mapped
+    }
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+      var nat64V4 = ((g[6] >> 8) & 0xff) + '.' + (g[6] & 0xff) + '.' + ((g[7] >> 8) & 0xff) + '.' + (g[7] & 0xff)
+      return isNonPublicIpv4(nat64V4) // 64:ff9b::/96 NAT64 well-known prefix
+    }
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) return true // 64:ff9b:1::/48 local-use NAT64
+    if ((g[0] & 0xfe00) === 0xfc00) return true // fc00::/7
+    if ((g[0] & 0xffc0) === 0xfe80) return true // fe80::/10
+    if ((g[0] & 0xff00) === 0xff00) return true // ff00::/8
+    return false
+  }
+  return true
+}
+function validatePushEndpointUrl(rawEndpoint) {
+  if (typeof rawEndpoint !== 'string' || !rawEndpoint) return { ok: false, reason: 'bad-url' }
+  var u
+  try { u = new URL(rawEndpoint) } catch (e) { return { ok: false, reason: 'bad-url' } }
+  if (u.username || u.password) return { ok: false, reason: 'credentials' }
+  var host = stripIpBrackets(u.hostname).toLowerCase()
+  if (!host) return { ok: false, reason: 'bad-host' }
+  var allowHttpLoopback = process.env.LAN_GATE_ALLOW_HTTP_PUSH === '1' && u.protocol === 'http:' && host === '127.0.0.1'
+  if (allowHttpLoopback) return { ok: true, url: u, host: host, allowHttpLoopback: true }
+  if (u.protocol !== 'https:') return { ok: false, reason: 'bad-protocol' }
+  var hostNoDot = host.replace(/\.+$/, '')
+  if (!hostNoDot || hostNoDot === 'localhost' || hostNoDot.endsWith('.localhost') || hostNoDot.endsWith('.local') || hostNoDot.endsWith('.internal')) {
+    return { ok: false, reason: 'non-public-host' }
+  }
+  if (net.isIP(host) && isNonPublicIp(host)) return { ok: false, reason: 'non-public-ip' }
+  return { ok: true, url: u, host: host, allowHttpLoopback: false }
+}
+function resolvePublicPushHost(hostname, cb) {
+  dns.lookup(hostname, { all: true }, function (err, addresses) {
+    if (err) {
+      // Unresolvable hostnames cannot be connected to; deliverPush enforces
+      // fail-closed DNS-pinned validation before opening any socket.
+      if (err.code === 'ENOTFOUND' || err.code === 'EAI_AGAIN' || err.code === 'ENODATA') {
+        cb(null, [])
+        return
+      }
+      cb(err)
+      return
+    }
+    if (!Array.isArray(addresses) || addresses.length === 0) {
+      cb(null, [])
+      return
+    }
+    for (var i = 0; i < addresses.length; i++) {
+      if (!addresses[i] || isNonPublicIp(addresses[i].address)) {
+        cb(new Error('push endpoint resolved to non-public IP'))
+        return
+      }
+    }
+    cb(null, addresses)
+  })
+}
+function createPublicPushLookup() {
+  return function publicPushLookup(hostname, options, callback) {
+    if (typeof options === 'function') { callback = options; options = {} }
+    var opts = options || {}
+    var lookupOpts = { all: true }
+    if (opts.family) lookupOpts.family = opts.family
+    if (opts.hints) lookupOpts.hints = opts.hints
+    if (opts.verbatim !== undefined) lookupOpts.verbatim = opts.verbatim
+    dns.lookup(hostname, lookupOpts, function (err, addresses) {
+      if (err) { callback(err); return }
+      if (!Array.isArray(addresses) || addresses.length === 0) {
+        callback(new Error('push endpoint resolved no addresses'))
+        return
+      }
+      for (var i = 0; i < addresses.length; i++) {
+        if (!addresses[i] || isNonPublicIp(addresses[i].address)) {
+          callback(new Error('push endpoint resolved to non-public IP'))
+          return
+        }
+      }
+      if (opts.all) callback(null, addresses)
+      else callback(null, addresses[0].address, addresses[0].family)
+    })
+  }
 }
 function hasForwardHeaders(req) { return req.headers['x-forwarded-for'] !== undefined || req.headers['x-forwarded-proto'] !== undefined || req.headers['x-forwarded-host'] !== undefined }
 
@@ -2235,14 +2394,28 @@ function pushSubscribeHandler(req, res, device) {
     if (bodyErrorResponse(req, res, bodyErr)) return
     if (!body) { json(req, res, 400, { ok: false }); return }
     var sub = body.subscription
-    // Real push services are always https; the loopback-http exception exists for tests.
-    var allowHttpLoopback = process.env.LAN_GATE_ALLOW_HTTP_PUSH === '1' && typeof (sub && sub.endpoint) === 'string' && /^http:\/\/127\.0\.0\.1[:/]/.test(sub.endpoint)
-    if (!sub || typeof sub.endpoint !== 'string' || (!/^https:\/\//.test(sub.endpoint) && !allowHttpLoopback)) { json(req, res, 400, { ok: false, reason: 'bad-subscription' }); return }
+    var check = validatePushEndpointUrl(sub && sub.endpoint)
+    if (!sub || !check.ok) { json(req, res, 400, { ok: false, reason: 'bad-subscription' }); return }
     var isNew = !state.pushSubscriptions[device.id]
     if (isNew && Object.keys(state.pushSubscriptions).length >= MAX_PUSH_SUBSCRIPTIONS) { json(req, res, 429, { ok: false, reason: 'too-many-subscriptions' }); return }
-    state.pushSubscriptions[device.id] = { endpoint: sub.endpoint, keys: sub.keys || {}, at: Date.now(), ua: String(req.headers['user-agent'] || '').slice(0, 160) }
-    saveState()
-    json(req, res, 200, { ok: true })
+    function commitSubscription() {
+      if (res.writableEnded || res.destroyed) return
+      if (!state.devices[device.id] || state.devices[device.id] !== device) { json(req, res, 401, { ok: false, reason: 'unpaired' }); return }
+      var stillNew = !state.pushSubscriptions[device.id]
+      if (stillNew && Object.keys(state.pushSubscriptions).length >= MAX_PUSH_SUBSCRIPTIONS) { json(req, res, 429, { ok: false, reason: 'too-many-subscriptions' }); return }
+      state.pushSubscriptions[device.id] = { endpoint: sub.endpoint, keys: sub.keys || {}, at: Date.now(), ua: String(req.headers['user-agent'] || '').slice(0, 160) }
+      saveState()
+      json(req, res, 200, { ok: true })
+    }
+    if (check.allowHttpLoopback || net.isIP(check.host)) {
+      commitSubscription()
+      return
+    }
+    resolvePublicPushHost(check.host, function (dnsErr) {
+      if (res.writableEnded || res.destroyed) return
+      if (dnsErr) { json(req, res, 400, { ok: false, reason: 'bad-subscription' }); return }
+      commitSubscription()
+    })
   })
 }
 function pushStatusHandler(req, res, device) {
@@ -2264,14 +2437,19 @@ function pushToggleHandler(req, res, device) {
 // scheme is honored (real push services are https; tests use http loopback).
 function deliverPush(subscription, payload, cb) {
   if (!webpush) { cb(new Error('web-push-unavailable')); return }
+  var preCheck = validatePushEndpointUrl(subscription && subscription.endpoint)
+  if (!preCheck.ok) { cb(new Error('push endpoint rejected: ' + preCheck.reason)); return }
   var details
   try { details = webpush.generateRequestDetails(subscription, payload, { TTL: 3600 }) } catch (e) { cb(e); return }
-  var u
-  try { u = new URL(details.endpoint) } catch (e) { cb(e); return }
-  var mod = u.protocol === 'https:' ? https : http
+  var check = validatePushEndpointUrl(details.endpoint)
+  if (!check.ok) { cb(new Error('push endpoint rejected: ' + check.reason)); return }
+  var u = check.url
+  var mod = check.allowHttpLoopback ? http : https
   var settled = false
   var done = function (err) { if (settled) return; settled = true; cb(err) }
-  var pReq = mod.request({ hostname: u.hostname, port: u.port, path: u.pathname + u.search, method: details.method, headers: details.headers }, function (pRes) {
+  var reqOpts = { hostname: check.host, port: u.port, path: u.pathname + u.search, method: details.method, headers: details.headers }
+  if (!check.allowHttpLoopback) reqOpts.lookup = createPublicPushLookup()
+  var pReq = mod.request(reqOpts, function (pRes) {
     var chunks = []
     pRes.on('data', function (c) { if (chunks.length < 8) chunks.push(c) })
     pRes.on('error', function (e) { done(e) })

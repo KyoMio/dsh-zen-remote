@@ -1299,6 +1299,111 @@ test('WebPush: subscribe requires a paired device; send delivers VAPID-signed en
   }
 })
 
+test('WebPush SSRF: rejects non-public endpoints at subscribe time and fails closed for pre-existing persisted subscriptions', async () => {
+  let probeConnections = 0
+  const probeServer = net.createServer((sock) => {
+    probeConnections++
+    sock.destroy()
+  })
+  await new Promise((resolve, reject) => {
+    probeServer.on('error', reject)
+    probeServer.listen(0, '127.0.0.1', resolve)
+  })
+  const probePort = probeServer.address().port
+  const target = await startMockTarget(0)
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-push-ssrf-test-'))
+  let gw = startGatewayAt(home, 0, target.address().port)
+  let port = await gw.ready
+  try {
+    const { cookie } = await pairDevice(port)
+    const keys = fakeSubscription(probePort).keys
+    const blockedEndpoints = [
+      'https://127.0.0.1:' + probePort + '/internal-health-check',
+      'https://[::1]/push',
+      'https://[::ffff:127.0.0.1]/push',
+      'https://[::ffff:10.0.0.1]/push',
+      'https://[::ffff:169.254.169.254]/push',
+      'https://[64:ff9b::127.0.0.1]/push',
+      'https://[64:ff9b::169.254.169.254]/push',
+      'https://[64:ff9b:1::93.184.216.34]/push',
+      'https://[::]/push',
+      'https://[fc00::1]/push',
+      'https://[fe80::1]/push',
+      'https://[ff02::1]/push',
+      'https://169.254.169.254/latest/meta-data/',
+      'https://10.0.0.1/push',
+      'https://172.16.0.1/push',
+      'https://192.168.1.1/push',
+      'https://100.64.0.1/push',
+      'https://0.0.0.0/push',
+      'https://224.0.0.1/push',
+      'https://240.0.0.1/push',
+      'https://localhost:' + probePort + '/push',
+      'https://printer.local/push',
+      'https://metadata.internal/push',
+      'https://user:pass@93.184.216.34/push',
+      'http://127.0.0.1:' + probePort + '/push',
+    ]
+    for (const endpoint of blockedEndpoints) {
+      const subRes = await request(port, {
+        method: 'POST',
+        path: '/pwa/push/subscribe',
+        headers: { ...REMOTE_HEADERS, cookie },
+        body: { subscription: { endpoint, keys } },
+      })
+      assert.strictEqual(subRes.status, 400, 'must reject ' + endpoint)
+      assert.deepStrictEqual(JSON.parse(subRes.body), { ok: false, reason: 'bad-subscription' }, endpoint)
+    }
+
+    const sendAfterBlocked = await request(port, { method: 'POST', path: '/pwa/push/send', body: { title: 'SSRF check' } })
+    assert.strictEqual(sendAfterBlocked.status, 200)
+    assert.deepStrictEqual(JSON.parse(sendAfterBlocked.body), { ok: true, sent: 0, failed: 0 })
+    assert.strictEqual(probeConnections, 0, 'blocked subscriptions must initiate zero outbound connections')
+
+    // Public IPv4-mapped IPv6 and public NAT64 endpoints remain allowed at subscribe time.
+    for (const allowedEndpoint of [
+      'https://[::ffff:93.184.216.34]/push',
+      'https://[64:ff9b::93.184.216.34]/push',
+    ]) {
+      const okRes = await request(port, {
+        method: 'POST',
+        path: '/pwa/push/subscribe',
+        headers: { ...REMOTE_HEADERS, cookie },
+        body: { subscription: { endpoint: allowedEndpoint, keys } },
+      })
+      assert.strictEqual(okRes.status, 200, 'must allow public ' + allowedEndpoint)
+      assert.deepStrictEqual(JSON.parse(okRes.body), { ok: true }, allowedEndpoint)
+    }
+
+    // Pre-existing non-public subscription persisted before this fix must also fail closed inside deliverPush.
+    const statusBefore = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+    const devId = statusBefore.devices[0].id
+    await stopAll(null, gw.child)
+    gw = null
+    const statePath = path.join(home, 'lan-gate-state.json')
+    const persisted = JSON.parse(fs.readFileSync(statePath, 'utf8'))
+    persisted.pushSubscriptions = persisted.pushSubscriptions || {}
+    persisted.pushSubscriptions[devId] = {
+      endpoint: 'https://127.0.0.1:' + probePort + '/legacy-ssrf',
+      keys,
+      at: Date.now(),
+      ua: 'legacy-test',
+    }
+    fs.writeFileSync(statePath, JSON.stringify(persisted, null, 2))
+
+    gw = startGatewayAt(home, 0, target.address().port)
+    port = await gw.ready
+    const sendLegacy = await request(port, { method: 'POST', path: '/pwa/push/send', body: { title: 'Legacy SSRF check' } })
+    assert.strictEqual(sendLegacy.status, 200)
+    assert.deepStrictEqual(JSON.parse(sendLegacy.body), { ok: true, sent: 0, failed: 1 })
+    assert.strictEqual(probeConnections, 0, 'deliverPush must fail closed without connecting to pre-existing non-public endpoint')
+  } finally {
+    await stopAll(target, gw && gw.child)
+    if (probeServer.listening) await new Promise((r) => probeServer.close(r))
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('gateway + inject.js: one shell handles failed boot, blank root recovery and lost pairing', async () => {
   const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'zh-CN' } })
   const injectSrc = page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)[1]
