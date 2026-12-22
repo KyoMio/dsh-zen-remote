@@ -2228,7 +2228,7 @@ const FAVICON_LINK = '<link rel="icon" href="/pwa/icons/icon.svg" type="image/sv
 // exactly that. Left empty on purpose.
 const THEME_META = ''
 const APPLE_META = '<meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Zen Remote">'
-const APPLE_TOUCH = '<link rel="apple-touch-icon" href="/pwa/icons/icon-192.png">'
+const APPLE_TOUCH = '<link rel="apple-touch-icon" href="/pwa/icons/icon-maskable-192.png">'
 
 // ---- first-paint launch splash ----------------------------------------------
 // Inlined into the first HTML response (and cached in NAV_CACHE for 0-RTT
@@ -3039,8 +3039,10 @@ function isContentAddressedAsset(pathname) {
 
 // The launch signature binds the weak ETag to the full launch identity: the
 // ordered __DSH_BOOT__ graph, every script/stylesheet URL, inline script
-// hashes (UUID polyfill / pwaBoot / boot shell) and the pwaBoot config digest.
-// Unknown shell structures are never eligible for 304.
+// hashes (UUID polyfill / pwaBoot / boot shell), the pwaBoot config digest and
+// the injected shell head tags (icon, apple-touch-icon, manifest, PWA meta) so
+// an icon-link upgrade invalidates a stale 304. Unknown shell structures are
+// never eligible for 304.
 function hashText(value) {
   return crypto.createHash('sha256').update(String(value || '')).digest('base64')
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
@@ -3162,8 +3164,16 @@ function isLaunchStructureValid(html) {
 function launchSignatureFromHtml(html, bootSig, bootDigest) {
   var text = String(html || '')
   var identities = []
+  var shellHead = []
   var inline = []
   eachHtmlTag(text, function (tag, attrs, meta) {
+    if (tag === 'meta') {
+      var metaName = readHtmlAttr(attrs, 'name').toLowerCase()
+      if (metaName === 'mobile-web-app-capable' || metaName === 'apple-mobile-web-app-title') {
+        shellHead.push('meta:' + metaName + ':' + decodeHtmlAttr(readHtmlAttr(attrs, 'content')))
+      }
+      return
+    }
     if (tag === 'script') {
       if (meta.closeStart >= 0) inline.push(hashText(text.slice(meta.end, meta.closeStart)))
       var src = decodeHtmlAttr(readHtmlAttr(attrs, 'src'))
@@ -3177,11 +3187,22 @@ function launchSignatureFromHtml(html, bootSig, bootDigest) {
     if (!href) return
     var isPreload = rel.indexOf('preload') !== -1 || rel.indexOf('modulepreload') !== -1
     var isStyle = rel.indexOf('stylesheet') !== -1 || as === 'style'
-    if (!isPreload && !isStyle && as !== 'script') return
-    identities.push('link:' + rel + ':' + as + ':' + normalizeRouteKey(href))
+    if (isPreload || isStyle || as === 'script') {
+      identities.push('link:' + rel + ':' + as + ':' + normalizeRouteKey(href))
+      return
+    }
+    var relTokens = rel.split(/\s+/)
+    if (relTokens.indexOf('icon') !== -1 || relTokens.indexOf('apple-touch-icon') !== -1 || relTokens.indexOf('manifest') !== -1) {
+      var type = decodeHtmlAttr(readHtmlAttr(attrs, 'type'))
+      var sizes = decodeHtmlAttr(readHtmlAttr(attrs, 'sizes'))
+      var shellHref = normalizeRouteKey(href)
+      if (relTokens.indexOf('manifest') !== -1) shellHref = shellHref.split('?')[0]
+      shellHead.push('link:' + rel + ':' + type + ':' + sizes + ':' + shellHref)
+    }
   })
   return JSON.stringify({
     identities: identities,
+    shellHead: shellHead,
     inline: inline,
     boot: bootSig,
     pwaBoot: bootDigest

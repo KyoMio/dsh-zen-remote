@@ -425,7 +425,7 @@ test('sw: auth loss races reject in-flight plugin fetches/reads/401s without del
     assert.strictEqual(harness.putCalls.length, putsBefore, 'revoked fetch never writes caches')
     assert.ok(harness.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'revocation broadcasts auth-lost')
     assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-plugins-v1'))
-    assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-shell-v7'))
+    assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-shell-v8'))
   }
 
   // 2. Hung cache read: revocation during PLUGIN_CACHE.match rejects the cached script.
@@ -486,7 +486,7 @@ test('sw: auth loss races reject in-flight plugin fetches/reads/401s without del
     assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-nav-v6'))
     assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-runtime-v4'))
     assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-plugins-v1'))
-    assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-shell-v7'))
+    assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-shell-v8'))
   }
 })
 

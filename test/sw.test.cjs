@@ -173,15 +173,72 @@ test('sw: true static shell (icons/manifest) is cache-first — cached copy serv
   assert.strictEqual(res2.marker, 'shell-v1', 'served from cache')
   assert.strictEqual(networkCalls, 1, 'no second network call for a cached shell asset')
 
-  // Verify install precaches SVG icons including badge.svg and icon.svg in SHELL_CACHE v7
+  // Verify install precaches SVG icons including badge.svg and icon.svg in SHELL_CACHE v8
   let installed
   sw.listeners.install({ waitUntil: (p) => { installed = p } })
   await installed
-  const shellStore = sw.cacheStores.get('dsh-mobile-pwa-shell-v7')
-  assert.ok(shellStore, 'SHELL_CACHE v7 exists')
+  const shellStore = sw.cacheStores.get('dsh-mobile-pwa-shell-v8')
+  assert.ok(shellStore, 'SHELL_CACHE v8 exists')
   for (const iconPath of ['/pwa/icons/badge.svg', '/pwa/icons/icon.svg', '/pwa/icons/icon-maskable.svg']) {
     assert.ok(shellStore.has(iconPath), `${iconPath} precached on install`)
   }
+})
+
+test('sw: upgrading from SHELL_CACHE v7 retires the stale manifest and precaches the new maskable-192/PNG-shortcut manifest', async () => {
+  const freshManifest = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'manifest.json'), 'utf8')
+  const legacyManifest = JSON.stringify({
+    name: 'Zen Remote',
+    icons: [
+      { src: '/pwa/icons/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any maskable' },
+      { src: '/pwa/icons/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' }
+    ],
+    shortcuts: [
+      { name: 'New conversation', short_name: 'New chat', url: '/', icons: [{ src: '/pwa/icons/icon.svg', sizes: 'any', type: 'image/svg+xml' }] }
+    ]
+  })
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u.endsWith('/pwa/manifest.json')) return new Response(freshManifest, { status: 200, headers: { 'Content-Type': 'application/manifest+json' } })
+    if (u.endsWith('/pwa/offline.html')) return new Response(OFFLINE_PAGE, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u.endsWith('.svg')) return new Response('<svg/>', { status: 200, headers: { 'Content-Type': 'image/svg+xml' } })
+    if (u.endsWith('.png')) return new Response('png', { status: 200, headers: { 'Content-Type': 'image/png' } })
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  const legacyShell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  await legacyShell.put('/pwa/manifest.json', new Response(legacyManifest, { status: 200, headers: { 'Content-Type': 'application/manifest+json' } }))
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  await navCache.put('/__dsh_app_shell__', new Response('current launch'))
+  for (const step of ['install', 'activate']) {
+    const work = []
+    sw.listeners[step]({ waitUntil: (p) => work.push(p) })
+    await Promise.all(work)
+  }
+  assert.equal(sw.cacheStores.has('dsh-mobile-pwa-shell-v7'), false, 'the obsolete v7 shell cache is deleted on activation')
+  assert.ok(await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__'), 'NAV_CACHE v6 survives activation')
+  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v8')
+  const stored = await shell.match('/pwa/manifest.json')
+  assert.ok(stored, 'the upgraded worker precaches the manifest into the v8 shell cache')
+  const storedText = await stored.text()
+  assert.strictEqual(storedText, freshManifest, 'the stale v7 manifest is replaced by the current manifest')
+  const storedManifest = JSON.parse(storedText)
+  assert.ok(
+    storedManifest.icons.some((icon) => icon.src === '/pwa/icons/icon-maskable-192.png' && icon.sizes === '192x192' && icon.type === 'image/png' && icon.purpose === 'maskable'),
+    'the fresh manifest declares a standalone 192x192 maskable PNG icon'
+  )
+  assert.ok(!storedManifest.icons.some((icon) => /\bany\b/.test(icon.purpose || '') && /\bmaskable\b/.test(icon.purpose || '')), 'no combined any maskable entry survives')
+  assert.ok(
+    storedManifest.shortcuts[0].icons.some((icon) => icon.src === '/pwa/icons/icon-192.png' && icon.type === 'image/png'),
+    'shortcut icons use PNG instead of SVG'
+  )
+  assert.ok(!storedText.includes('icon.svg'), 'the legacy SVG shortcut icon is gone')
+  assert.ok(await shell.match('/pwa/icons/icon-maskable-192.png'), 'the new maskable 192 icon is precached on install')
+  const res = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/pwa/manifest.json', mode: 'cors' }).waitUntilDone()
+  const servedManifest = JSON.parse(await res.text())
+  assert.ok(
+    servedManifest.icons.some((icon) => icon.src === '/pwa/icons/icon-maskable-192.png' && icon.purpose === 'maskable'),
+    'a manifest request after upgrade returns the current manifest'
+  )
+  assert.ok(!servedManifest.icons.some((icon) => icon.purpose === 'any maskable'), 'the old combined-purpose manifest is never served')
 })
 
 test('sw: losing one icon during an upgrade still retires pre-check and preview HTML', async () => {
@@ -203,7 +260,7 @@ test('sw: losing one icon during an upgrade still retires pre-check and preview 
   }
   for (const old of retired) assert.equal(sw.cacheStores.has(old), false, old + ' must not run obsolete inline boot code')
   assert.ok(await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__'), 'NAV_CACHE v6 survives activation')
-  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v8')
   assert.ok(await shell.match('/pwa/offline.html'))
   assert.ok(await shell.match('/pwa/icons/badge.svg'))
   assert.equal(await shell.match('/pwa/icons/icon.svg'), undefined)
@@ -1453,7 +1510,7 @@ test('sw: non-JS MIME is rejected by plugin caches and PWA_SWR prewarm', async (
   assert.match(res.headers.get('content-type') || '', /application\/json/, 'non-JS response is passed through untouched')
   const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
   assert.equal(await pluginCache.match(ORIGIN + '/plugins/??mime-a/client.js&rev=abcdef12'), undefined, 'non-JS bytes never enter PLUGIN_CACHE')
-  const shellCache = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  const shellCache = await sw.caches.open('dsh-mobile-pwa-shell-v8')
   assert.equal(await shellCache.match(ORIGIN + '/pwa/app.css'), undefined, 'HTML login page never enters SWR shell cache')
   assert.equal(await shellCache.match(ORIGIN + '/pwa/touch-gestures.js'), undefined)
 })
@@ -1998,7 +2055,7 @@ test('sw: ordinary GET business 403/401 passes through without auth loss or cach
   await runtime.put(ORIGIN + '/api/keep', new Response('keep'))
   const plugin = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
   await plugin.put(ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111', new Response('part'))
-  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v8')
   await shell.put('/pwa/manifest.json', new Response('manifest'))
 
   const api403 = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/api/settings', mode: 'cors' }).waitUntilDone()
@@ -2334,7 +2391,7 @@ test('sw: known combo whole-batch read rejects private entry and treats it as mi
 
 test('sw: SWR network-failure fallback rejects and removes an ineligible cached response', async () => {
   const sw = loadSw(async () => { throw new Error('offline') })
-  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v8')
   const cssUrl = ORIGIN + '/pwa/app.css'
   await shell.put(cssUrl, new Response('<html>login</html>', { headers: { 'Content-Type': 'text/html; charset=utf-8' } }))
   await assert.rejects(dispatchFetch(sw, { method: 'GET', url: cssUrl, mode: 'cors' }), /offline/)
@@ -3056,7 +3113,7 @@ test('sw: an HTML response at an icon URL is neither precached nor served from S
   let installed
   sw.listeners.install({ waitUntil: (p) => { installed = p } })
   await installed
-  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v8')
   assert.equal(await shell.match('/pwa/icons/icon-192.png'), undefined, 'HTML at an icon URL is rejected by install precache')
   assert.ok(await shell.match('/pwa/icons/icon.svg'), 'valid SVG icon is still precached')
   const req = { method: 'GET', url: ORIGIN + '/pwa/icons/icon-192.png', mode: 'no-cors' }
@@ -3086,7 +3143,7 @@ test('sw: private entries in SHELL_CACHE are treated as misses, removed, and ref
     if (u.endsWith('/pwa/manifest.json')) return new Response('{"name":"fresh"}', { status: 200, headers: { 'Content-Type': 'application/manifest+json' } })
     return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
   })
-  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v8')
   const cssUrl = ORIGIN + '/pwa/app.css'
   const manifestUrl = ORIGIN + '/pwa/manifest.json'
   await shell.put(cssUrl, new Response('body{color:old}', { headers: { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'private, max-age=60' } }))
@@ -3504,7 +3561,7 @@ test('sw: retry navigation 401/403 clears pairing caches and still returns the s
     await runtime.put(ORIGIN + '/assets/keep-Abc12345.js', new Response('keep'))
     const plugin = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
     await plugin.put(ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111', new Response('part'))
-    const shell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+    const shell = await sw.caches.open('dsh-mobile-pwa-shell-v8')
     await shell.put('/pwa/manifest.json', new Response('{}'))
     const res = await dispatchFetch(sw, {
       method: 'GET',
@@ -3514,7 +3571,7 @@ test('sw: retry navigation 401/403 clears pairing caches and still returns the s
     assert.strictEqual(res.status, status, 'the server response status is preserved for retry ' + status)
     assert.strictEqual(await res.text(), '<html><body>pairing-wall</body></html>', 'the pairing page body is preserved')
     assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'retry ' + status + ' broadcasts auth-lost')
-    for (const name of ['dsh-mobile-pwa-nav-v6', 'dsh-mobile-pwa-runtime-v4', 'dsh-mobile-pwa-plugins-v1', 'dsh-mobile-pwa-shell-v7']) {
+    for (const name of ['dsh-mobile-pwa-nav-v6', 'dsh-mobile-pwa-runtime-v4', 'dsh-mobile-pwa-plugins-v1', 'dsh-mobile-pwa-shell-v8']) {
       assert.strictEqual(sw.cacheStores.has(name), false, 'retry ' + status + ' clears ' + name)
     }
   }
@@ -5664,7 +5721,7 @@ test('sw: bounded fetch pools enforce exact concurrency caps for fetchMissingDir
     for (const p of assetPaths) {
       assert.ok(await runtimeCache.match(ORIGIN + p), p + ' cached by prewarm')
     }
-    const shellCache = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+    const shellCache = await sw.caches.open('dsh-mobile-pwa-shell-v8')
     for (const p of ['/pwa/app.css', '/pwa/touch-gestures.js', '/pwa/direct-client.js']) {
       assert.ok(await shellCache.match(ORIGIN + p), p + ' SWR path cached by prewarm')
     }
@@ -5694,7 +5751,7 @@ test('sw: prewarmImmutableUrls opens SHELL_CACHE and RUNTIME_CACHE at most once 
   }
   await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
   assert.strictEqual(openCounts['dsh-mobile-pwa-runtime-v4'], 1, 'RUNTIME_CACHE opened exactly once across 12 assets')
-  assert.strictEqual(openCounts['dsh-mobile-pwa-shell-v7'], 1, 'SHELL_CACHE opened exactly once across 3 SWR assets')
+  assert.strictEqual(openCounts['dsh-mobile-pwa-shell-v8'], 1, 'SHELL_CACHE opened exactly once across 3 SWR assets')
 })
 
 test('sw: bounded pools halt remaining queued items on pairingEpoch change, 409 mismatch, 401 revocation, and MAX_PLUGIN_BATCH_BYTES overflow', async () => {
@@ -6277,7 +6334,7 @@ test('sw: an in-flight prewarm 401 in the same pairing epoch still triggers auth
   assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'the in-flight prewarm 401 still broadcasts auth-lost')
   assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-nav-v6'), false, 'the in-flight prewarm 401 still clears NAV_CACHE')
   assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-runtime-v4'), false, 'the in-flight prewarm 401 still clears RUNTIME_CACHE')
-  assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-shell-v7'), false, 'the in-flight prewarm 401 still clears SHELL_CACHE')
+  assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-shell-v8'), false, 'the in-flight prewarm 401 still clears SHELL_CACHE')
 })
 
 test('sw: bounded pool records the first worker error, halts new items, and waits for in-flight workers to settle', async () => {

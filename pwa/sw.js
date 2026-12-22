@@ -1,6 +1,6 @@
 'use strict'
 
-const SHELL_CACHE = 'dsh-mobile-pwa-shell-v7'
+const SHELL_CACHE = 'dsh-mobile-pwa-shell-v8'
 const RUNTIME_CACHE = 'dsh-mobile-pwa-runtime-v4'
 const META_CACHE = 'dsh-mobile-pwa-meta-v1'
 const PLUGIN_CACHE = 'dsh-mobile-pwa-plugins-v1'
@@ -44,6 +44,7 @@ const SHELL_PATHS = new Set([
   '/pwa/icons/icon-192.png',
   '/pwa/icons/icon-512.png',
   '/pwa/icons/icon-maskable.svg',
+  '/pwa/icons/icon-maskable-192.png',
   '/pwa/icons/icon-maskable-512.png',
   OFFLINE_PATH
 ])
