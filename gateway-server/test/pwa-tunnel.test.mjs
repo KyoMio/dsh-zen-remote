@@ -2718,3 +2718,210 @@ describe('Review R2-R4 Regressions: Authoritative Public URL, Dual-Port Isolatio
     }
   });
 });
+
+describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () => {
+  test('resolveGatewayConfig validates ZR_GATEWAY_PUBLIC_STUN_HOST and ZR_GATEWAY_ICE_SERVERS fail-fast', () => {
+    // Valid public STUN hosts: DNS, IPv4, IPv6 (unbracketed & bracketed)
+    assert.equal(
+      resolveGatewayConfig({ ZR_GATEWAY_PUBLIC_STUN_HOST: 'STUN.Example.COM' }).publicStunHost,
+      'stun.example.com',
+    );
+    assert.equal(
+      resolveGatewayConfig({ ZR_GATEWAY_PUBLIC_STUN_HOST: '203.0.113.10' }).publicStunHost,
+      '203.0.113.10',
+    );
+    assert.equal(
+      resolveGatewayConfig({ ZR_GATEWAY_PUBLIC_STUN_HOST: '2001:DB8::1' }).publicStunHost,
+      '[2001:db8::1]',
+    );
+    assert.equal(
+      resolveGatewayConfig({ ZR_GATEWAY_PUBLIC_STUN_HOST: '[2001:db8::2]' }).publicStunHost,
+      '[2001:db8::2]',
+    );
+
+    // Invalid public STUN hosts throw at startup
+    for (const badHost of [
+      'https://stun.example.com',
+      'stun:stun.example.com:3478',
+      'stun.example.com:3478',
+      '*.example.com',
+      'bad host',
+      '2001:db8::1%eth0',
+      '999.999.999.999',
+      '   ',
+    ]) {
+      assert.throws(
+        () => resolveGatewayConfig({ ZR_GATEWAY_PUBLIC_STUN_HOST: badHost }),
+        /ZR_GATEWAY_PUBLIC_STUN_HOST/,
+        `expected invalid STUN host to throw: ${badHost}`,
+      );
+    }
+
+    // Valid static TURN/ICE servers
+    const iceJson = JSON.stringify([
+      {
+        urls: [
+          'turn:turn.example.com:3478?transport=udp',
+          'turns:turn.example.com:5349?transport=tcp',
+        ],
+        username: 'turn-user',
+        credential: 'turn-secret',
+      },
+      {
+        urls: 'turn:[2001:db8::5]:3478',
+      },
+    ]);
+    const cfg = resolveGatewayConfig({ ZR_GATEWAY_ICE_SERVERS: iceJson });
+    assert.deepEqual(cfg.iceServers, [
+      {
+        urls: [
+          'turn:turn.example.com:3478?transport=udp',
+          'turns:turn.example.com:5349?transport=tcp',
+        ],
+        username: 'turn-user',
+        credential: 'turn-secret',
+      },
+      {
+        urls: 'turn:[2001:db8::5]:3478',
+      },
+    ]);
+    assert.equal(resolveGatewayConfig({ ZR_GATEWAY_ICE_SERVERS: '[]' }).iceServers, undefined);
+
+    // Invalid static TURN/ICE servers throw at startup
+    for (const badIce of [
+      'not-json',
+      '{"urls":"turn:turn.example.com"}',
+      JSON.stringify([{ urls: 'https://turn.example.com:443', username: 'u', credential: 'p' }]),
+      JSON.stringify([{ urls: 'stun:stun.example.com:3478?transport=tcp' }]),
+      JSON.stringify([{ urls: 'turn:turn.example.com:3478?foo=bar', username: 'u', credential: 'p' }]),
+      JSON.stringify([{ urls: 'turn:turn.example.com:99999', username: 'u', credential: 'p' }]),
+      JSON.stringify([{ urls: 'turn:turn.example.com:3478', username: 'u' }]),
+      JSON.stringify([{ urls: 'turn:turn.example.com:3478', credential: 'p' }]),
+      JSON.stringify([{ urls: 'turn:turn.example.com:3478', username: '', credential: 'p' }]),
+      JSON.stringify([{ urls: [] }]),
+      JSON.stringify(Array.from({ length: 17 }, () => ({ urls: 'turn:turn.example.com:3478' }))),
+    ]) {
+      assert.throws(
+        () => resolveGatewayConfig({ ZR_GATEWAY_ICE_SERVERS: badIce }),
+        /ZR_GATEWAY_ICE_SERVERS/,
+        `expected invalid ICE servers to throw: ${badIce}`,
+      );
+    }
+  });
+
+  test('handleGetHostedAssignment falls back to publicStunHost when consoleHost is null and emits static TURN iceServers', async () => {
+    const dataDir = makeTmpDir('zr-stun-turn-assign-');
+    const certDir = path.join(dataDir, 'certs');
+    fs.mkdirSync(certDir, { recursive: true });
+    // Wildcard-only cert (*.gw.example.com without apex gw.example.com) + unset publicUrl
+    // puts the tunnel in status='ready' while resolveAssignmentConsoleHost returns null.
+    const { certPem, keyPem } = generateSanCert({
+      cn: '*.gw.example.com',
+      san: 'DNS:*.gw.example.com',
+    });
+    fs.writeFileSync(path.join(certDir, 'fullchain.pem'), certPem);
+    fs.writeFileSync(path.join(certDir, 'privkey.pem'), keyPem);
+
+    const iceServers = [
+      {
+        urls: [
+          'turn:turn.example.com:3478?transport=udp',
+          'turns:turn.example.com:5349?transport=tcp',
+        ],
+        username: 'turn-user',
+        credential: 'turn-secret',
+      },
+    ];
+    const gw = await startGateway({
+      port: 0,
+      udpAltPort: 19594,
+      publicUrl: undefined,
+      dataDir,
+      certDir,
+      databaseUrl: undefined,
+      adminUser: 'admin@local',
+      adminPassword: 'TestAdminPassword!2026',
+      allowSignup: false,
+      defaultMaxPeers: 8,
+      maxNetworksPerUser: 3,
+      relayRateKbps: 4096,
+      publicStunHost: 'stun-fallback.example.com',
+      iceServers,
+    });
+    try {
+      const login = await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'TestAdminPassword!2026' },
+        rejectUnauthorized: false,
+      });
+      assert.equal(login.status, 200);
+      const adminCookie = login.cookie;
+
+      const enableTunnel = await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaTunnelEnabled: true },
+        rejectUnauthorized: false,
+      });
+      assert.equal(enableTunnel.status, 200);
+
+      const created = await apiJson(gw.base, 'POST', '/api/v1/networks', {
+        cookie: adminCookie,
+        body: { name: 'StunTurnNet', admissionMode: 'manual' },
+        rejectUnauthorized: false,
+      });
+      assert.equal(created.status, 200);
+      const net = created.json.data;
+      const peer = generatePeerIdentity();
+      await gw.store.upsertMemberJoinAttempt({
+        networkId: net.id,
+        nodeId: peer.nodeId,
+        publicKeyHex: peer.publicKeyHex,
+        name: 'Peer 1',
+        joinKeyMatched: false,
+        ip: '127.0.0.1',
+      });
+      await gw.store.transitionMemberStatus(net.id, peer.nodeId, 'approve');
+
+      const fetchAssignment = async () => {
+        const ts = Date.now();
+        const pathname = '/api/v1/hosted-pwa/assignment';
+        return apiJson(gw.base, 'GET', pathname, {
+          headers: {
+            'x-zr-network-id': net.id,
+            'x-zr-node-id': peer.nodeId,
+            'x-zr-timestamp': String(ts),
+            'x-zr-signature': peer.signHostedAuth(net.id, 'GET', pathname, ts),
+          },
+          rejectUnauthorized: false,
+        });
+      };
+
+      // With publicUrl unset & wildcard-only SAN (consoleHost === null), buildPublicStunServers falls back to publicStunHost
+      const assign1 = await fetchAssignment();
+      assert.equal(assign1.status, 200);
+      assert.equal(assign1.json.data.enabled, true);
+      assert.deepEqual(assign1.json.data.stunServers, [
+        `stun:stun-fallback.example.com:${gw.udpPorts.primaryPort}`,
+        `stun:stun-fallback.example.com:${gw.udpPorts.altPort}`,
+      ]);
+      assert.deepEqual(assign1.json.data.iceServers, iceServers);
+
+      // Once consoleHost is set via publicUrl, consoleHost takes precedence over publicStunHost
+      const patchUrl = await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { publicUrl: 'https://console.example.com' },
+        rejectUnauthorized: false,
+      });
+      assert.equal(patchUrl.status, 200);
+      const assign2 = await fetchAssignment();
+      assert.equal(assign2.status, 200);
+      assert.deepEqual(assign2.json.data.stunServers, [
+        `stun:console.example.com:${gw.udpPorts.primaryPort}`,
+        `stun:console.example.com:${gw.udpPorts.altPort}`,
+      ]);
+      assert.deepEqual(assign2.json.data.iceServers, iceServers);
+    } finally {
+      await gw.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});

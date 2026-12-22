@@ -97,6 +97,8 @@ All optional; defaults apply when omitted. Invalid configuration values fail fas
 | `ZR_GATEWAY_UDP_ALT_PORT` | primary + 1 (`19394`) | Secondary UDP port (`1–65535`) for NAT classification; set `0` to disable (lowers direct hole-punch success rate, not recommended) |
 | `ZR_GATEWAY_PUBLIC_URL` | *(empty)* | External public URL without a trailing slash (e.g. `https://zr.example.com` or `https://zr.example.com:19393`), used to build `zr-net://` invite links |
 | `ZR_GATEWAY_PWA_BASE_DOMAIN` | *(empty)* | Optional wildcard base domain for self-hosted mobile PWA tunnels (e.g. `zr.example.com` or `example.com`); seeds `pwa_base_domain` and enables the tunnel on first initialization |
+| `ZR_GATEWAY_PUBLIC_STUN_HOST` | *(empty)* | Optional public hostname or IP fallback used to emit `stun:` URLs in hosted PWA assignments when `consoleHost` is unavailable (e.g. behind an external reverse proxy) |
+| `ZR_GATEWAY_ICE_SERVERS` | *(empty)* | Optional JSON array of static ICE/TURN servers (`[{"urls":"turns:turn.example.com:5349?transport=tcp","username":"...","credential":"..."}]`) emitted in hosted PWA assignments and delivered to PWA clients only via `/pwa/direct/ice` |
 | `ZR_GATEWAY_DATA_DIR` | `./data` (`/data` in Docker) | Data directory storing SQLite DB and `0600` `master.key` |
 | `ZR_GATEWAY_CERT_DIR` | `./certs` (`/certs` in Docker) | TLS certificate directory (`fullchain.pem` / `privkey.pem` or other selectable PEM files) |
 | `ZR_GATEWAY_DATABASE_URL` | *(empty)* | PostgreSQL connection string; omit to use built-in SQLite (WAL mode) |

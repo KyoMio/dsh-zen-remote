@@ -337,12 +337,22 @@ function resolveAssignmentConsoleHost(state: PwaTunnelState, certSan: readonly s
   return null;
 }
 
+function formatStunHost(host: string): string {
+  const trimmed = host.trim();
+  if (trimmed.includes(':') && !trimmed.startsWith('[')) {
+    return `[${trimmed}]`;
+  }
+  return trimmed;
+}
+
 function buildPublicStunServers(ctx: RouteContext, host: string | null): string[] {
   const meta = ctx.config.runtimeMeta;
-  if (host === null || meta === undefined || meta.udpPort <= 0) return [];
-  const servers = [`stun:${host}:${meta.udpPort}`];
+  const effectiveHost = host ?? ctx.config.publicStunHost ?? null;
+  if (effectiveHost === null || effectiveHost.length === 0 || meta === undefined || meta.udpPort <= 0) return [];
+  const stunHost = formatStunHost(effectiveHost);
+  const servers = [`stun:${stunHost}:${meta.udpPort}`];
   if (meta.udpAltPort > 0 && meta.udpAltPort !== meta.udpPort) {
-    servers.push(`stun:${host}:${meta.udpAltPort}`);
+    servers.push(`stun:${stunHost}:${meta.udpAltPort}`);
   }
   return servers;
 }
@@ -387,6 +397,7 @@ async function handleGetHostedAssignment(ctx: RouteContext): Promise<void> {
   const statusUrl = `${statusOrigin}/api/v1/hosted-pwa/status?routeId=${encodeURIComponent(addr.routeId)}`;
   const vapidHost = consoleHost ?? state.baseDomain;
   const generation = ctx.pwaTunnel?.tunnel?.getRouteGeneration(addr.routeId) ?? 1;
+  const iceServers = ctx.config.iceServers;
 
   sendOk(ctx.res, {
     enabled: true,
@@ -402,6 +413,7 @@ async function handleGetHostedAssignment(ctx: RouteContext): Promise<void> {
     statusUrl,
     vapidSubject: vapidHost !== null ? `mailto:pwa@${vapidHost}` : 'mailto:pwa@localhost',
     stunServers: buildPublicStunServers(ctx, consoleHost),
+    ...(iceServers !== undefined && iceServers.length > 0 ? { iceServers } : {}),
     tutorialUrl: state.tutorialUrl,
   });
 }

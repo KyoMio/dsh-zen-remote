@@ -1,8 +1,16 @@
 // 网关配置解析：env 变量 → GatewayConfig，全部显式默认值与范围校验。
 // 错误一律在启动期抛出（配置错了宁可起不来，也不要带病运行）。
+import net from 'node:net';
 import path from 'node:path';
 
+import { isPlainObject } from './plain-object.js';
 import { normalizeBaseDomain } from './pwa-tunnel/domain.js';
+
+export interface GatewayIceServer {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
 
 export interface GatewayConfig {
   /** 主 HTTP 端口，env `ZR_GATEWAY_PORT`，默认 19393 */
@@ -43,9 +51,188 @@ export interface GatewayConfig {
   peerReconnectGraceMs?: number;
   /** Optional wildcard PWA base domain, env `ZR_GATEWAY_PWA_BASE_DOMAIN` */
   pwaBaseDomain?: string;
+  /** Optional public STUN hostname/IP fallback when consoleHost is unavailable, env `ZR_GATEWAY_PUBLIC_STUN_HOST` */
+  publicStunHost?: string;
+  /** Optional static ICE/TURN server entries for hosted PWA assignments, env `ZR_GATEWAY_ICE_SERVERS` */
+  iceServers?: GatewayIceServer[];
 }
 
 type Env = Record<string, string | undefined>;
+
+const ICE_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+const ICE_URL_RE = /^([a-z]+):([^\s]+)$/i;
+const ICE_SCHEMES = new Set(['stun', 'stuns', 'turn', 'turns']);
+const HOST_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+const MAX_ICE_SERVERS = 16;
+const MAX_ICE_URLS_PER_SERVER = 8;
+
+function isValidIceHost(host: string): boolean {
+  if (host.startsWith('[') || host.endsWith(']')) {
+    if (!host.startsWith('[') || !host.endsWith(']')) return false;
+    const inner = host.slice(1, -1);
+    return inner.length > 0 && !inner.includes('%') && net.isIPv6(inner);
+  }
+  if (host.includes(':')) return false;
+  if (net.isIPv4(host)) return true;
+  if (host.length === 0 || host.length > 253 || /^[0-9.]+$/.test(host)) return false;
+  const labels = host.split('.');
+  return labels.every((label) => HOST_LABEL_RE.test(label));
+}
+
+function parsePublicStunHost(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > 253 || ICE_CONTROL_RE.test(trimmed) || /\s/.test(trimmed)) {
+    throw new Error('ZR_GATEWAY_PUBLIC_STUN_HOST must be a valid hostname or IP address');
+  }
+  if (trimmed.startsWith('[') || trimmed.endsWith(']')) {
+    if (!isValidIceHost(trimmed)) {
+      throw new Error('ZR_GATEWAY_PUBLIC_STUN_HOST must be a valid hostname or IP address');
+    }
+    return trimmed.toLowerCase();
+  }
+  if (trimmed.includes(':')) {
+    if (trimmed.includes('%') || !net.isIPv6(trimmed)) {
+      throw new Error('ZR_GATEWAY_PUBLIC_STUN_HOST must be a valid hostname or IP address');
+    }
+    return `[${trimmed.toLowerCase()}]`;
+  }
+  if (!isValidIceHost(trimmed)) {
+    throw new Error('ZR_GATEWAY_PUBLIC_STUN_HOST must be a valid hostname or IP address');
+  }
+  return trimmed.toLowerCase();
+}
+
+function validateIceUrl(raw: unknown, entryIndex: number): string {
+  if (typeof raw !== 'string') {
+    throw new Error(`ZR_GATEWAY_ICE_SERVERS[${entryIndex}].urls must contain only strings`);
+  }
+  const value = raw.trim();
+  if (value.length === 0 || value.length > 512 || ICE_CONTROL_RE.test(value)) {
+    throw new Error(`ZR_GATEWAY_ICE_SERVERS[${entryIndex}] has an invalid ICE URL`);
+  }
+  const match = ICE_URL_RE.exec(value);
+  if (match === null) {
+    throw new Error(`ZR_GATEWAY_ICE_SERVERS[${entryIndex}] has an invalid ICE URL`);
+  }
+  const scheme = match[1]!.toLowerCase();
+  if (!ICE_SCHEMES.has(scheme)) {
+    throw new Error(`ZR_GATEWAY_ICE_SERVERS[${entryIndex}] uses unsupported ICE URL scheme "${scheme}"`);
+  }
+  const rest = match[2]!;
+  const queryAt = rest.indexOf('?');
+  const authority = queryAt >= 0 ? rest.slice(0, queryAt) : rest;
+  const query = queryAt >= 0 ? rest.slice(queryAt + 1) : '';
+  if (authority.includes('/') || authority.includes('#') || authority.includes('@')) {
+    throw new Error(`ZR_GATEWAY_ICE_SERVERS[${entryIndex}] has a malformed ICE URL authority`);
+  }
+  if (query.length > 0) {
+    if (scheme === 'stun' || scheme === 'stuns') {
+      throw new Error(`ZR_GATEWAY_ICE_SERVERS[${entryIndex}] does not allow query parameters on ${scheme}: URLs`);
+    }
+    if (!/^transport=(udp|tcp)$/.test(query)) {
+      throw new Error(`ZR_GATEWAY_ICE_SERVERS[${entryIndex}] only allows ?transport=udp or ?transport=tcp`);
+    }
+  }
+  let host: string;
+  let portText: string | null = null;
+  if (authority.startsWith('[')) {
+    const close = authority.indexOf(']');
+    if (close < 0) {
+      throw new Error(`ZR_GATEWAY_ICE_SERVERS[${entryIndex}] has a malformed IPv6 ICE URL host`);
+    }
+    host = authority.slice(0, close + 1);
+    const after = authority.slice(close + 1);
+    if (after.length > 0) {
+      if (!after.startsWith(':')) {
+        throw new Error(`ZR_GATEWAY_ICE_SERVERS[${entryIndex}] has a malformed ICE URL port`);
+      }
+      portText = after.slice(1);
+    }
+  } else {
+    const colon = authority.indexOf(':');
+    if (colon >= 0) {
+      if (authority.lastIndexOf(':') !== colon) {
+        throw new Error(`ZR_GATEWAY_ICE_SERVERS[${entryIndex}] must bracket IPv6 hosts in ICE URLs`);
+      }
+      host = authority.slice(0, colon);
+      portText = authority.slice(colon + 1);
+    } else {
+      host = authority;
+    }
+  }
+  if (!isValidIceHost(host)) {
+    throw new Error(`ZR_GATEWAY_ICE_SERVERS[${entryIndex}] has an invalid ICE URL host`);
+  }
+  if (portText !== null) {
+    if (!/^[1-9]\d{0,4}$/.test(portText)) {
+      throw new Error(`ZR_GATEWAY_ICE_SERVERS[${entryIndex}] has an invalid ICE URL port`);
+    }
+    const port = Number(portText);
+    if (port < 1 || port > 65535) {
+      throw new Error(`ZR_GATEWAY_ICE_SERVERS[${entryIndex}] port must be in [1, 65535]`);
+    }
+  }
+  return value;
+}
+
+function parseIceServers(raw: string): GatewayIceServer[] | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error('ZR_GATEWAY_ICE_SERVERS must be valid JSON');
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error('ZR_GATEWAY_ICE_SERVERS must be a JSON array');
+  }
+  if (parsed.length === 0) return undefined;
+  if (parsed.length > MAX_ICE_SERVERS) {
+    throw new Error(`ZR_GATEWAY_ICE_SERVERS must contain at most ${MAX_ICE_SERVERS} entries`);
+  }
+  const out: GatewayIceServer[] = [];
+  for (let i = 0; i < parsed.length; i += 1) {
+    const entry = parsed[i];
+    if (!isPlainObject(entry)) {
+      throw new Error(`ZR_GATEWAY_ICE_SERVERS[${i}] must be a JSON object`);
+    }
+    const rawUrls = entry['urls'];
+    let urls: string | string[];
+    if (typeof rawUrls === 'string') {
+      urls = validateIceUrl(rawUrls, i);
+    } else if (Array.isArray(rawUrls)) {
+      if (rawUrls.length === 0 || rawUrls.length > MAX_ICE_URLS_PER_SERVER) {
+        throw new Error(`ZR_GATEWAY_ICE_SERVERS[${i}].urls must contain 1..${MAX_ICE_URLS_PER_SERVER} URLs`);
+      }
+      urls = rawUrls.map((u) => validateIceUrl(u, i));
+    } else {
+      throw new Error(`ZR_GATEWAY_ICE_SERVERS[${i}].urls must be a string or non-empty string array`);
+    }
+
+    let username: string | undefined;
+    if (entry['username'] !== undefined) {
+      if (typeof entry['username'] !== 'string' || entry['username'].length === 0 || ICE_CONTROL_RE.test(entry['username'])) {
+        throw new Error(`ZR_GATEWAY_ICE_SERVERS[${i}].username must be a non-empty string`);
+      }
+      username = entry['username'];
+    }
+    let credential: string | undefined;
+    if (entry['credential'] !== undefined) {
+      if (typeof entry['credential'] !== 'string' || entry['credential'].length === 0 || ICE_CONTROL_RE.test(entry['credential'])) {
+        throw new Error(`ZR_GATEWAY_ICE_SERVERS[${i}].credential must be a non-empty string`);
+      }
+      credential = entry['credential'];
+    }
+    if ((username !== undefined) !== (credential !== undefined)) {
+      throw new Error(`ZR_GATEWAY_ICE_SERVERS[${i}] must specify both username and credential together`);
+    }
+    out.push({
+      urls,
+      ...(username !== undefined ? { username } : {}),
+      ...(credential !== undefined ? { credential } : {}),
+    });
+  }
+  return out;
+}
 
 function intInRange(env: Env, name: string, fallback: number, min: number, max: number): number {
   const raw = env[name];
@@ -97,6 +284,12 @@ export function resolveGatewayConfig(env: Env = process.env, cwd: string = proce
     }
     pwaBaseDomain = normalized;
   }
+  const publicStunHostRaw = optionalNonEmpty(env, 'ZR_GATEWAY_PUBLIC_STUN_HOST');
+  const publicStunHost =
+    publicStunHostRaw !== undefined ? parsePublicStunHost(publicStunHostRaw) : undefined;
+  const iceServersRaw = optionalNonEmpty(env, 'ZR_GATEWAY_ICE_SERVERS');
+  const iceServers =
+    iceServersRaw !== undefined ? parseIceServers(iceServersRaw) : undefined;
 
   return {
     port,
@@ -119,5 +312,7 @@ export function resolveGatewayConfig(env: Env = process.env, cwd: string = proce
     ...(optionalNonEmpty(env, 'ZR_GATEWAY_RELAY_AUTHORITY_FILE') !== undefined
       ? { relayAuthorityFile: env['ZR_GATEWAY_RELAY_AUTHORITY_FILE'] } : {}),
     ...(pwaBaseDomain !== undefined ? { pwaBaseDomain } : {}),
+    ...(publicStunHost !== undefined ? { publicStunHost } : {}),
+    ...(iceServers !== undefined ? { iceServers } : {}),
   };
 }
