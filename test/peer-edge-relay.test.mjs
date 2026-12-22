@@ -13,6 +13,7 @@ import { PeerEdgeRelay, RelayLineReporter, probeEdgePing, probeEdgeSample, probe
 import { PeerMux } from '../lib/peer/mux.js'
 import { egressTagForEndpoint, egressTagForIp } from '../lib/peer/punch.js'
 import { encodeFrameHeader, PEER_FRAME_MAGIC, PEER_FRAME_VERSION, PeerFrameType } from '../lib/peer/wire.js'
+import { waitFor } from './helpers/wait.cjs'
 
 function encodeWsText(text) {
   const payload = Buffer.from(text, 'utf8')
@@ -158,10 +159,12 @@ test('single ping miss does not bypass hysteresis while receiver WS is open, and
   const edgePort = server.address().port
 
   let round = 0
+  let probeCount = 0
   const controls = []
   const relay = new PeerEdgeRelay({
     identity,
     probeImpl: async (origin) => {
+      probeCount += 1
       if (origin.endsWith(`:${edgePort}`)) {
         // Round 1: edge1 responds 80ms; Round 2: edge1 misses once; Round 3: edge1 responds 80ms;
         // Rounds 4 & 5: edge2 is faster (10ms) for 2 rounds, triggering switch attempt (which fails dial).
@@ -192,28 +195,37 @@ test('single ping miss does not bypass hysteresis while receiver WS is open, and
     }
     round = 1
     relay.handle(catalog)
-    await new Promise((r) => setTimeout(r, 80))
+    await waitFor(() => relay.relayId === 'edge1', { timeoutMs: 2000, label: 'edge1 initial connect' })
     assert.equal(relay.relayId, 'edge1')
 
     // Single transient ping miss on edge1 must NOT switch to edge2
+    const probesBeforeRound2 = probeCount
     round = 2
     relay.handle(catalog)
-    await new Promise((r) => setTimeout(r, 50))
+    await waitFor(() => probeCount >= probesBeforeRound2 + 2, { timeoutMs: 2000, label: 'round 2 probes' })
+    await sleep(30) // guardrail-exempt: negative assertion — ensure single ping miss does not trigger edge2 ticket
     assert.equal(relay.relayId, 'edge1')
     assert.equal(controls.filter((c) => c.type === 'relay-ticket' && c.relayId === 'edge2').length, 0)
 
     // Rounds 4 & 5: edge2 qualifies (10ms vs 80ms), tries dial -> ticket null -> clears candidate
+    const probesBeforeRound4 = probeCount
     round = 4
     relay.handle(catalog)
-    await new Promise((r) => setTimeout(r, 50))
+    await waitFor(() => probeCount >= probesBeforeRound4 + 2, { timeoutMs: 2000, label: 'round 4 probes' })
+    await new Promise(setImmediate)
     round = 5
     relay.handle(catalog)
-    await new Promise((r) => setTimeout(r, 50))
+    await waitFor(
+      () => controls.filter((c) => c.type === 'relay-ticket' && c.relayId === 'edge2').length === 1,
+      { timeoutMs: 2000, label: 'edge2 switch ticket' },
+    )
     assert.equal(controls.filter((c) => c.type === 'relay-ticket' && c.relayId === 'edge2').length, 1)
     // Next round starts streak from 1 again instead of retrying dial immediately on 1 sample
+    const probesBeforeRound6 = probeCount
     round = 6
     relay.handle(catalog)
-    await new Promise((r) => setTimeout(r, 50))
+    await waitFor(() => probeCount >= probesBeforeRound6 + 2, { timeoutMs: 2000, label: 'round 6 probes' })
+    await sleep(30) // guardrail-exempt: negative assertion — ensure streak reset does not immediately retry edge2 ticket
     assert.equal(controls.filter((c) => c.type === 'relay-ticket' && c.relayId === 'edge2').length, 1)
   } finally {
     relay.reset()
@@ -316,9 +328,7 @@ test('manual preferredRelayId switches immediately, stays pinned over faster edg
     residences: [],
   }
   relay.handle(catalog)
-  for (let i = 0; i < 40 && relay.relayId !== 'fast'; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
+  await waitFor(() => relay.relayId === 'fast', { timeoutMs: 2000, label: 'fast relay connect' })
   assert.equal(relay.relayId, 'fast')
   assert.equal(relay.preferredRelayId, null)
   assert.deepEqual(
@@ -327,22 +337,18 @@ test('manual preferredRelayId switches immediately, stays pinned over faster edg
   )
 
   relay.setPreferredRelay('slow')
-  for (let i = 0; i < 40 && relay.relayId !== 'slow'; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
+  await waitFor(() => relay.relayId === 'slow', { timeoutMs: 2000, label: 'slow preferred connect' })
   assert.equal(relay.preferredRelayId, 'slow')
   assert.equal(relay.relayId, 'slow')
 
   // Subsequent catalog probes must stay pinned on 'slow' even though 'fast' is >25% & >20ms faster
   relay.handle(catalog)
-  await new Promise((resolve) => setTimeout(resolve, 40))
+  await sleep(40) // guardrail-exempt: negative assertion — confirm catalog re-probe stays pinned on slow
   assert.equal(relay.relayId, 'slow')
 
   // Clearing preference restores auto-selection back to 'fast'
   relay.setPreferredRelay(null)
-  for (let i = 0; i < 40 && relay.relayId !== 'fast'; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
+  await waitFor(() => relay.relayId === 'fast', { timeoutMs: 2000, label: 'restore auto fast relay' })
   assert.equal(relay.preferredRelayId, null)
   assert.equal(relay.relayId, 'fast')
   assert.ok(routeEvents.includes(slowOrigin))
@@ -390,11 +396,12 @@ test('pinned preferredRelayId retries on short interval and reclaims route after
 
   relay.setPreferredRelay('pinned')
   relay.handle(catalog)
-  for (let i = 0; i < 60 && relay.relayId !== 'backup'; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-  // Wait one microtask turn so #measure().finally() schedules the next probe
-  await new Promise((resolve) => setTimeout(resolve, 20))
+  await waitFor(() => relay.relayId === 'backup', { timeoutMs: 2000, label: 'backup fallback' })
+  // Wait until #measure().finally() schedules the next probe
+  await waitFor(
+    () => scheduled.some((entry) => entry.ms === 3_000 || entry.ms === 15_000),
+    { timeoutMs: 2000, label: 'fast retry timer scheduled' },
+  )
   assert.equal(relay.relayId, 'backup', 'falls back when pinned edge transiently fails')
   assert.equal(relay.preferredRelayId, 'pinned')
   assert.ok(scheduled.some((entry) => entry.ms === 3_000 || entry.ms === 15_000), 'schedules fast retry when pinned relay is absent')
@@ -402,7 +409,7 @@ test('pinned preferredRelayId retries on short interval and reclaims route after
 
   tickets.length = 0
   relay.handle(catalog)
-  for (let i = 0; i < 40 && tickets.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 10))
+  await waitFor(() => tickets.length > 0, { timeoutMs: 2000, label: 'pinned retry ticket' })
   assert.deepEqual(tickets, ['pinned'], 'failed preferred probe must not replace the live backup and reset hosted downloads')
 
   // Once pinned edge recovers, firing the scheduled retry reclaims the pinned edge
@@ -410,9 +417,7 @@ test('pinned preferredRelayId retries on short interval and reclaims route after
   const retry = scheduled.findLast((entry) => entry.ms === 3_000 || entry.ms === 15_000)
   assert.ok(retry)
   retry.fn()
-  for (let i = 0; i < 60 && relay.relayId !== 'pinned'; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
+  await waitFor(() => relay.relayId === 'pinned', { timeoutMs: 2000, label: 'reclaim pinned relay' })
   assert.equal(relay.relayId, 'pinned', 'reclaims pinned edge on short retry interval')
 })
 
@@ -443,7 +448,7 @@ test('short-lived preferred receive sockets yield to a stable backup without cha
     receiveRouteChanged(edge) { events.push(edge?.origin ?? null) },
   })
   async function waitForRoutes(count) {
-    for (let i = 0; i < 60 && events.length < count; i++) await new Promise((resolve) => setTimeout(resolve, 10))
+    await waitFor(() => events.length >= count, { timeoutMs: 2000, label: `${count} route events` })
     assert.equal(events.length, count)
     await new Promise(setImmediate)
   }
@@ -737,7 +742,7 @@ test('closed-loop ARQ loss ejects fake-fast sj-1, converges to tw-1, and ignores
     residences: [],
   }
   relay.handle(catalog)
-  for (let i = 0; i < 100 && relay.relayId !== 'sj-1'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'sj-1', { timeoutMs: 2000, label: 'sj-1 connect' })
   assert.equal(relay.relayId, 'sj-1')
 
   relay.reportDataPlaneSample({ relayId: 'sj-1', lossRate: 0.15, sentFrames: 40 })
@@ -745,13 +750,13 @@ test('closed-loop ARQ loss ejects fake-fast sj-1, converges to tw-1, and ignores
     now += 1_000
     relay.reportDataPlaneSample({ relayId: 'sj-1', lossRate: 0.15, sentFrames: 40 })
   }
-  await sleep(30)
+  await sleep(30) // guardrail-exempt: negative assertion — 9s of loss stays below ejection threshold
   assert.equal(relay.relayId, 'sj-1', '9s of loss stays below the sustained threshold')
   assert.equal(relay.probes.find((probe) => probe.relayId === 'sj-1')?.ejected ?? false, false)
 
   now += 1_000
   relay.reportDataPlaneSample({ relayId: 'sj-1', lossRate: 0.15, sentFrames: 40 })
-  for (let i = 0; i < 100 && relay.relayId !== 'tw-1'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'tw-1', { timeoutMs: 2000, label: 'tw-1 failover' })
   assert.equal(relay.relayId, 'tw-1')
   const sjProbe = () => relay.probes.find((probe) => probe.relayId === 'sj-1')
   const twProbe = () => relay.probes.find((probe) => probe.relayId === 'tw-1')
@@ -764,7 +769,7 @@ test('closed-loop ARQ loss ejects fake-fast sj-1, converges to tw-1, and ignores
   for (let i = 0; i < 20; i += 1) {
     now += 30_000
     relay.handle(catalog)
-    await sleep(25)
+    await sleep(25) // guardrail-exempt: negative assertion — confirm periodic probe stays on tw-1 during ejection
     assert.equal(relay.relayId, 'tw-1', `stayed on tw-1 at periodic probe ${i}`)
   }
   assert.equal(routeEvents.length, routesAfterConverge)
@@ -777,7 +782,7 @@ test('closed-loop ARQ loss ejects fake-fast sj-1, converges to tw-1, and ignores
     now += 1_000
     relay.reportDataPlaneSample({ relayId: 'tw-1', lossRate: 0, sentFrames: 40 })
   }
-  await sleep(30)
+  await sleep(30) // guardrail-exempt: negative assertion — confirm zero-loss samples do not eject tw-1
   assert.equal(relay.relayId, 'tw-1')
   assert.equal(twProbe()?.ejected ?? false, false)
   assert.equal(twProbe()?.stickyPenaltyMs ?? 0, 0)
@@ -825,7 +830,7 @@ test('vantage mismatch flags edges whose egress tag diverges from the STUN mappe
   const aligned = makeRelay()
   aligned.setLocalEgressTag(directTag)
   aligned.handle(catalog)
-  for (let i = 0; i < 100 && aligned.relayId !== 'direct'; i += 1) await sleep(10)
+  await waitFor(() => aligned.relayId === 'direct', { timeoutMs: 2000, label: 'aligned direct connect' })
   assert.equal(aligned.relayId, 'direct')
   const proxyProbe = aligned.probes.find((probe) => probe.relayId === 'proxy')
   const directProbe = aligned.probes.find((probe) => probe.relayId === 'direct')
@@ -836,15 +841,19 @@ test('vantage mismatch flags edges whose egress tag diverges from the STUN mappe
 
   const late = makeRelay()
   late.handle(catalog)
-  for (let i = 0; i < 100 && late.relayId !== 'proxy'; i += 1) await sleep(10)
+  await waitFor(() => late.relayId === 'proxy', { timeoutMs: 2000, label: 'late proxy connect' })
   assert.equal(late.relayId, 'proxy')
   assert.equal(late.probes.find((probe) => probe.relayId === 'proxy')?.vantageMismatch, true)
   late.setLocalEgressTag(directTag)
   assert.equal(late.probes.find((probe) => probe.relayId === 'proxy')?.vantageMismatch, true)
-  for (let i = 0; i < 5 && late.relayId !== 'direct'; i += 1) {
-    await sleep(30)
-    late.handle(catalog)
-  }
+  await waitFor(
+    () => {
+      if (late.relayId === 'direct') return true
+      late.handle(catalog)
+      return false
+    },
+    { timeoutMs: 2000, intervalMs: 30, label: 'late switch to direct' },
+  )
   assert.equal(late.relayId, 'direct')
 })
 
@@ -876,7 +885,7 @@ test('Happy Eyeballs races the top two candidates when the primary blackholes', 
     ],
     residences: [],
   })
-  for (let i = 0; i < 150 && relay.relayId !== 'fast'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'fast', { timeoutMs: 2000, label: 'fast relay connect' })
   const elapsed = performance.now() - startedAt
   assert.equal(relay.relayId, 'fast')
   assert.ok(elapsed < 1500, `expected failover well below the 4.5s serial dial timeout, got ${Math.round(elapsed)}ms`)
@@ -914,9 +923,9 @@ test('Happy Eyeballs closes the losing websocket when a slow primary connects af
     ],
     residences: [],
   })
-  for (let i = 0; i < 100 && relay.relayId !== 'secondary'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'secondary', { timeoutMs: 2000, label: 'secondary relay connect' })
   assert.equal(relay.relayId, 'secondary')
-  for (let i = 0; i < 250 && !primaryClosed; i += 1) await sleep(10)
+  await waitFor(() => primaryClosed, { timeoutMs: 3000, label: 'primary losing websocket closed' })
   assert.equal(primaryClosed, true, 'late losing websocket must be closed cleanly')
   assert.equal(relay.relayId, 'secondary')
 })
@@ -1117,9 +1126,9 @@ test('M12: Happy Eyeballs authorizes only the first challenge winner and never a
     ],
     residences: [],
   })
-  for (let i = 0; i < 120 && relay.relayId !== 'edge-a'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'edge-a', { timeoutMs: 2000, label: 'edge-a connect' })
   assert.equal(relay.relayId, 'edge-a')
-  for (let i = 0; i < 300 && !(loserConnections > 0 && loserClosed === loserConnections); i += 1) await sleep(5)
+  await waitFor(() => loserConnections > 0 && loserClosed === loserConnections, { timeoutMs: 2000, label: 'losing candidate closed' })
   assert.ok(loserConnections > 0, 'the slower candidate was dialed')
   assert.equal(loserClosed, loserConnections, 'the losing candidate connection was abandoned before auth')
   assert.deepEqual(tickets, [{ relayId: 'edge-a', purpose: 'receive' }])
@@ -1178,7 +1187,7 @@ test('M12: winner ticket failure closes that socket and falls back to the next c
     ],
     residences: [],
   })
-  for (let i = 0; i < 500 && relay.relayId !== 'edge-b'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'edge-b', { timeoutMs: 5000, label: 'edge-b connect' })
   assert.equal(relay.relayId, 'edge-b')
   assert.deepEqual(adoptCalls, [{ relayId: 'edge-b', generation: 1 }])
   assert.deepEqual(authFrames.map((frame) => frame.relayId), ['edge-b'])
@@ -1204,10 +1213,10 @@ test('M13: reset cancels in-flight receive dials before any ticket request or au
   })
   t.after(() => relay.reset())
   relay.handle({ type: 'relay-catalog', relays: [{ relayId: 'edge-a', origin }], residences: [] })
-  for (let i = 0; i < 50 && !connected; i += 1) await sleep(5)
+  await waitFor(() => connected, { timeoutMs: 2000, label: 'edge-a dial connected' })
   assert.equal(connected, true)
   relay.reset()
-  await sleep(220)
+  await sleep(220) // guardrail-exempt: negative assertion — confirm reset prevents old dial from requesting ticket
   assert.equal(relay.relayId, null)
   assert.equal(tickets.length, 0, 'reset must prevent the old dial from requesting a ticket')
 })
@@ -1240,12 +1249,12 @@ test('M13: reset during ticket wait drops the late ticket and never sends auth',
   })
   t.after(() => relay.reset())
   relay.handle({ type: 'relay-catalog', relays: [{ relayId: 'edge-a', origin }], residences: [] })
-  for (let i = 0; i < 80 && pendingTickets.length === 0; i += 1) await sleep(5)
+  await waitFor(() => pendingTickets.length > 0, { timeoutMs: 2000, label: 'pending ticket requested' })
   assert.equal(pendingTickets.length, 1)
   const request = pendingTickets[0]
   relay.reset()
   relay.handle({ type: 'relay-ticket', requestId: request.requestId, ticket: 'late-ticket' })
-  await sleep(40)
+  await sleep(40) // guardrail-exempt: negative assertion — confirm late ticket after reset sends no auth frames
   assert.equal(authFrames.length, 0)
   assert.equal(relay.relayId, null)
 })
@@ -1273,7 +1282,7 @@ test('M13: reset prevents an old sender dial failure from writing backoff into t
     residences: [{ relayId: 'edge-a', nodeId: '01234567', generation: 1, expiresAt: Date.now() + 60_000 }],
   }
   relay.handle(catalog)
-  await sleep(20)
+  await waitFor(() => relay.probes.length > 0, { timeoutMs: 2000, label: 'initial catalog probe' })
   const fakeData = Buffer.concat([
     encodeFrameHeader({
       magic: PEER_FRAME_MAGIC,
@@ -1288,16 +1297,16 @@ test('M13: reset prevents an old sender dial failure from writing backoff into t
     Buffer.alloc(16),
   ])
   relay.trySend(fakeData)
-  for (let i = 0; i < 50 && sendTickets.length === 0; i += 1) await sleep(5)
+  await waitFor(() => sendTickets.length > 0, { timeoutMs: 2000, label: 'first send ticket' })
   assert.equal(sendTickets.length, 1)
   relay.reset()
   for (const request of held) relay.handle({ type: 'relay-ticket', requestId: request.requestId, ticket: null })
-  await sleep(20)
+  await new Promise(setImmediate)
   holdSendTickets = false
   relay.handle(catalog)
-  await sleep(20)
+  await waitFor(() => relay.probes.length > 0, { timeoutMs: 2000, label: 'post-reset catalog probe' })
   relay.trySend(fakeData)
-  for (let i = 0; i < 50 && sendTickets.length < 2; i += 1) await sleep(5)
+  await waitFor(() => sendTickets.length >= 2, { timeoutMs: 2000, label: 'second send ticket' })
   assert.equal(sendTickets.length, 2, 'new epoch sender dial must not be blocked by a stale backoff')
 })
 
@@ -1397,27 +1406,28 @@ test('M14: other-edge and central WS ARQ loss are excluded from the current rece
   B.ensureSession(a.nodeId, a.publicKeyHex, 'A')
   A.setPeerTransportProfile(b.nodeId, { rtoMs: 20, rtoMaxMs: 100, stallSuspectMs: 60_000 })
   A.enableRelayPath(b.nodeId)
-  for (let i = 0; i < 100; i += 1) {
+  await waitFor(() => {
     const session = A.sessions.get(b.nodeId)
-    if (session?.ciphers !== null && session?.path === 'ws') break
-    await sleep(5)
-  }
+    return session?.ciphers !== null && session?.path === 'ws'
+  }, { timeoutMs: 2000, label: 'ws session ready' })
   assert.equal(A.sessionPath(b.nodeId), 'ws')
   deliver = false
   void A.createFetchForPeer(b.nodeId)('http://peer/stalled').catch(() => {})
   let onOtherEdge = null
-  for (let i = 0; i < 80; i += 1) {
+  await waitFor(() => {
     onOtherEdge = A.collectRelayArqTelemetry('edge-b#1')
-    if (onOtherEdge !== null && onOtherEdge.lostFrames > 0) break
-    await sleep(10)
-  }
+    return onOtherEdge !== null && onOtherEdge.lostFrames > 0
+  }, { timeoutMs: 2000, label: 'edge-b#1 ARQ loss' })
   assert.ok(onOtherEdge !== null && onOtherEdge.sentFrames > 0 && onOtherEdge.lostFrames > 0)
   assert.equal(A.collectRelayArqTelemetry('edge-a#1'), null, 'loss on another edge must not be attributed to the receive edge')
 
   lineRef.value = null
   const beforeCentral = A.collectRelayArqTelemetry()
   void A.createFetchForPeer(b.nodeId)('http://peer/central').catch(() => {})
-  await sleep(80)
+  await waitFor(
+    () => (A.collectRelayArqTelemetry()?.sentFrames ?? 0) > (beforeCentral?.sentFrames ?? 0),
+    { timeoutMs: 2000, label: 'central WS frames counted' },
+  )
   assert.equal(A.collectRelayArqTelemetry('edge-a#1'), null, 'central WS fallback loss must not be attributed to the receive edge')
   assert.ok((A.collectRelayArqTelemetry()?.sentFrames ?? 0) > (beforeCentral?.sentFrames ?? 0), 'central WS frames are still counted in the aggregate')
   const central = new PeerMux({
@@ -1447,7 +1457,7 @@ test('M14: 40s gap and zero-traffic samples reset the sustained loss timer witho
   })
   t.after(() => relay.reset())
   relay.handle({ type: 'relay-catalog', relays: [{ relayId: 'edge-a', origin }], residences: [] })
-  for (let i = 0; i < 100 && relay.relayId !== 'edge-a'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'edge-a', { timeoutMs: 2000, label: 'edge-a connect' })
   assert.equal(relay.relayId, 'edge-a')
 
   relay.reportDataPlaneSample({ relayId: 'edge-a', generation: 1, lossRate: 0.1, sentFrames: 100 })
@@ -1455,12 +1465,12 @@ test('M14: 40s gap and zero-traffic samples reset the sustained loss timer witho
   relay.reportDataPlaneSample({ relayId: 'edge-a', generation: 1, sentFrames: 0, lostFrames: 0, lossRate: 0, retransmits: 0 })
   now += 5_000
   relay.reportDataPlaneSample({ relayId: 'edge-a', generation: 1, lossRate: 0.1, sentFrames: 100 })
-  await sleep(20)
+  await sleep(20) // guardrail-exempt: negative assertion — confirm reset loss timer does not eject edge-a
   assert.equal(relay.relayId, 'edge-a')
   assert.equal(relay.probes.find((probe) => probe.relayId === 'edge-a')?.ejected ?? false, false)
   now += 40_000
   relay.reportDataPlaneSample({ relayId: 'edge-a', generation: 1, lossRate: 0.1, sentFrames: 100 })
-  await sleep(20)
+  await sleep(20) // guardrail-exempt: negative assertion — confirm 40s gap resets loss timer without ejecting
   assert.equal(relay.relayId, 'edge-a')
   assert.equal(relay.probes.find((probe) => probe.relayId === 'edge-a')?.ejected ?? false, false)
   assert.equal(relay.probes.find((probe) => probe.relayId === 'edge-a')?.stickyPenaltyMs ?? 0, 0)
@@ -1495,11 +1505,11 @@ test('M14: healthy current receiver is never re-dialed when force-switching to a
   }
   relay.setPreferredRelay('current')
   relay.handle(catalog)
-  for (let i = 0; i < 100 && relay.relayId !== 'current'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'current', { timeoutMs: 2000, label: 'current relay connect' })
   assert.equal(relay.relayId, 'current')
   assert.equal(currentConnections, 1)
   relay.setPreferredRelay(null)
-  for (let i = 0; i < 100 && relay.relayId !== 'faster'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'faster', { timeoutMs: 2000, label: 'faster relay switch' })
   assert.equal(relay.relayId, 'faster')
   assert.equal(currentConnections, 1, 'healthy current edge must not be re-dialed during switch')
 })
@@ -1556,7 +1566,7 @@ test('M15: edge relay rejects a mismatched X-ZR-Relay-Id and accepts legacy edge
   })
   t.after(() => relay.reset())
   relay.handle({ type: 'relay-catalog', relays: [{ relayId: 'edge-a', origin: mockOrigin }], residences: [] })
-  await sleep(40)
+  await sleep(40) // guardrail-exempt: negative assertion — confirm rejected probe leaves relayId null
   assert.equal(relay.relayId, null)
   assert.equal(relay.probes[0]?.rttMs, null)
   assert.equal(relay.probes[0]?.identityRejected, true)
@@ -1653,7 +1663,7 @@ test('M15: one hanging edge does not block dialing the fast edge and is aborted 
     ],
     residences: [],
   })
-  for (let i = 0; i < 120 && relay.relayId !== 'fast'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'fast', { timeoutMs: 2000, label: 'fast relay connect' })
   const elapsed = performance.now() - started
   assert.equal(relay.relayId, 'fast')
   assert.ok(elapsed < 800, `dial blocked by slow edge for ${Math.round(elapsed)}ms`)
@@ -1680,7 +1690,7 @@ test('M15: reset aborts an in-flight probe round', async (t) => {
     relays: [{ relayId: 'slow', origin: 'https://slow.example.test' }],
     residences: [],
   })
-  for (let i = 0; i < 40 && signal === null; i += 1) await sleep(5)
+  await waitFor(() => signal !== null, { timeoutMs: 2000, label: 'probe abort signal captured' })
   assert.ok(signal)
   assert.equal(signal.aborted, false)
   relay.reset()
@@ -1731,7 +1741,7 @@ test('M14: real PeerMux + PeerEdgeRelay line identity drives ejection and isolat
     residences: [{ relayId: 'edge-a', nodeId: b.nodeId, generation: 7, expiresAt: now + 600_000 }],
   }
   relay.handle(catalog)
-  for (let i = 0; i < 120 && relay.relayId !== 'edge-a'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'edge-a', { timeoutMs: 2000, label: 'edge-a connect' })
   assert.equal(relay.relayId, 'edge-a')
   const probeFrame = Buffer.concat([
     encodeFrameHeader({
@@ -1747,10 +1757,10 @@ test('M14: real PeerMux + PeerEdgeRelay line identity drives ejection and isolat
     Buffer.alloc(16),
   ])
   let routeLine = null
-  for (let i = 0; i < 120 && routeLine === null; i += 1) {
+  await waitFor(() => {
     routeLine = relay.trySendLine(probeFrame)
-    if (routeLine === null) await sleep(10)
-  }
+    return routeLine !== null
+  }, { timeoutMs: 2000, label: 'edge-a send line ready' })
   assert.deepEqual(routeLine, { relayId: 'edge-a', generation: 7 })
 
   let forwardToB = true
@@ -1781,31 +1791,29 @@ test('M14: real PeerMux + PeerEdgeRelay line identity drives ejection and isolat
   B.ensureSession(a.nodeId, a.publicKeyHex, 'A')
   A.setPeerTransportProfile(b.nodeId, { rtoMs: 20, rtoMaxMs: 100, stallSuspectMs: 60_000 })
   A.enableRelayPath(b.nodeId)
-  for (let i = 0; i < 120; i += 1) {
+  await waitFor(() => {
     const session = A.sessions.get(b.nodeId)
-    if (session?.ciphers !== null && session?.path === 'ws') break
-    await sleep(5)
-  }
+    return session?.ciphers !== null && session?.path === 'ws'
+  }, { timeoutMs: 2000, label: 'ws session ready' })
   assert.equal(A.sessionPath(b.nodeId), 'ws')
   reporter.report()
   forwardToB = false
 
   const driveLossRound = async (label, lineKey) => {
     void A.createFetchForPeer(b.nodeId)(`http://peer/${label}`, { method: 'POST', body: 'x'.repeat(20_000) }).catch(() => {})
-    await sleep(10)
+    await new Promise(setImmediate)
     now += 1_000
     let sample = null
-    for (let i = 0; i < 150; i += 1) {
-      await sleep(10)
+    await waitFor(() => {
       sample = A.collectRelayArqTelemetry(lineKey)
-      if (sample !== null && sample.sentFrames >= 8 && sample.lostFrames > 0 && sample.lossRate >= 0.08) break
-    }
+      return sample !== null && sample.sentFrames >= 8 && sample.lostFrames > 0 && sample.lossRate >= 0.08
+    }, { timeoutMs: 2000, label: `lossy round ${label} on ${lineKey}` })
     assert.ok(
       sample !== null && sample.sentFrames >= 8 && sample.lostFrames > 0 && sample.lossRate >= 0.08,
       `lossy round ${label} did not record ARQ loss on ${lineKey}`,
     )
     reporter.report()
-    await sleep(5)
+    await new Promise(setImmediate)
     return sample
   }
   const driveLossRounds = async (count, prefix, lineKey) => {
@@ -1832,7 +1840,7 @@ test('M14: real PeerMux + PeerEdgeRelay line identity drives ejection and isolat
     now += 1_000
     reporter.report()
   }
-  await sleep(20)
+  await sleep(20) // guardrail-exempt: negative assertion — confirm old generation loss does not eject new generation
   assert.equal(relay.relayId, 'edge-a', 'old generation loss must not eject the new generation')
   assert.equal(relay.probes.find((probe) => probe.relayId === 'edge-a')?.ejected ?? false, false)
   assert.equal(A.collectRelayArqTelemetry('edge-a#7'), null)
@@ -1841,7 +1849,7 @@ test('M14: real PeerMux + PeerEdgeRelay line identity drives ejection and isolat
   assert.ok(newSample !== null && newSample.lostFrames > 0, 'new generation loss is attributed to the new line')
   assert.equal(A.collectRelayArqTelemetry('edge-a#7'), null)
   await driveLossRounds(8, 'new-more', 'edge-a#8')
-  for (let i = 0; i < 500 && relay.relayId !== 'edge-b'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'edge-b', { timeoutMs: 5000, label: 'edge-b failover' })
   assert.equal(relay.relayId, 'edge-b')
   assert.equal(relay.probes.find((probe) => probe.relayId === 'edge-a')?.ejected, true)
 })
@@ -1882,7 +1890,7 @@ test('M15: identity-rejected preferredRelayId is never ticketed or dialed and re
     ],
     residences: [],
   })
-  for (let i = 0; i < 120 && relay.relayId !== 'backup'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'backup', { timeoutMs: 2000, label: 'backup relay connect' })
   assert.equal(relay.relayId, 'backup')
   assert.deepEqual(tickets, ['backup'], 'identity-rejected preferred relay must not be ticketed')
   assert.equal(relay.probes.find((probe) => probe.relayId === 'pinned')?.identityRejected, true)
@@ -1906,14 +1914,14 @@ test('M15: identity-rejected preferredRelayId is never ticketed or dialed and re
   t.after(() => onlyRelay.reset())
   onlyRelay.setPreferredRelay('pinned')
   onlyRelay.handle({ type: 'relay-catalog', relays: [{ relayId: 'pinned', origin: pinnedOrigin }], residences: [] })
-  await sleep(60)
+  await sleep(60) // guardrail-exempt: negative assertion — confirm identity-rejected preferred relay requests no tickets
   assert.equal(onlyRelay.relayId, null)
   assert.equal(onlyTickets.length, 0, 'identity-rejected preferred relay must not request tickets')
   assert.equal(onlyRelay.probes[0]?.identityRejected, true)
 
   pinnedRelayId = 'pinned'
   onlyRelay.handle({ type: 'relay-catalog', relays: [{ relayId: 'pinned', origin: pinnedOrigin }], residences: [] })
-  for (let i = 0; i < 120 && onlyRelay.relayId !== 'pinned'; i += 1) await sleep(10)
+  await waitFor(() => onlyRelay.relayId === 'pinned', { timeoutMs: 2000, label: 'pinned relay recovery' })
   assert.equal(onlyRelay.relayId, 'pinned')
   assert.deepEqual(onlyTickets, ['pinned'])
 })
@@ -1949,7 +1957,7 @@ test('M15: identity-rejected edge on a send route requests no send ticket and do
     residences: [{ relayId: 'edge-a', nodeId: '01234567', generation: 1, expiresAt: Date.now() + 60_000 }],
   }
   relay.handle(catalog)
-  for (let i = 0; i < 100 && relay.probes[0]?.identityRejected !== true; i += 1) await sleep(5)
+  await waitFor(() => relay.probes[0]?.identityRejected === true, { timeoutMs: 2000, label: 'identity rejection recorded' })
   assert.equal(relay.probes[0]?.identityRejected, true)
   assert.equal(tickets.length, 0)
 
@@ -1968,7 +1976,7 @@ test('M15: identity-rejected edge on a send route requests no send ticket and do
   ])
   assert.equal(relay.trySend(fakeData), false)
   assert.equal(relay.trySendLine(fakeData), null)
-  await sleep(40)
+  await sleep(40) // guardrail-exempt: negative assertion — confirm identity-rejected send route requests no send tickets
   assert.equal(tickets.filter(({ purpose }) => purpose === 'send').length, 0, 'identity-rejected send route must not request send tickets')
   assert.equal(tickets.length, 0)
   assert.equal(connections, 0, 'identity-rejected edge must not be dialed for send')
@@ -1976,11 +1984,11 @@ test('M15: identity-rejected edge on a send route requests no send ticket and do
 
   rejected = false
   relay.handle(catalog)
-  for (let i = 0; i < 120 && relay.relayId !== 'edge-a'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'edge-a', { timeoutMs: 2000, label: 'edge-a identity recovery' })
   assert.equal(relay.relayId, 'edge-a')
-  for (let i = 0; i < 120 && !relay.trySend(fakeData); i += 1) await sleep(10)
+  await waitFor(() => relay.trySend(fakeData), { timeoutMs: 2000, label: 'send route restored' })
   assert.equal(tickets.filter(({ purpose }) => purpose === 'send').length, 1, 'matching identity restores send ticketing')
-  await sleep(20)
+  await waitFor(() => connections === 2, { timeoutMs: 2000, label: 'receive and send connections established' })
   assert.equal(connections, 2, 'one receive connection and one send connection after identity recovery')
 })
 
@@ -2020,14 +2028,14 @@ test('M15: identity-rejected preferredRelayId stays isolated through a failed pr
     residences: [],
   }
   relay.handle(catalog)
-  for (let i = 0; i < 100 && (probeCalls < 1 || relay.probes[0]?.identityRejected !== true); i += 1) await sleep(5)
+  await waitFor(() => probeCalls >= 1 && relay.probes[0]?.identityRejected === true, { timeoutMs: 2000, label: 'first probe identity rejected' })
   assert.equal(relay.probes[0]?.identityRejected, true)
   assert.equal(tickets.length, 0)
 
   mode = 'timeout'
   relay.handle(catalog)
-  for (let i = 0; i < 100 && probeCalls < 2; i += 1) await sleep(5)
-  await sleep(40)
+  await waitFor(() => probeCalls >= 2, { timeoutMs: 2000, label: 'second probe round completed' })
+  await sleep(40) // guardrail-exempt: negative assertion — confirm failed probe preserves identity rejection
   assert.equal(probeCalls, 2)
   assert.equal(relay.probes[0]?.identityRejected, true, 'failed probe round must not clear the persisted identity rejection')
   assert.equal(tickets.length, 0, 'identity-rejected preferred relay must stay unticketed while probes fail')
@@ -2035,7 +2043,7 @@ test('M15: identity-rejected preferredRelayId stays isolated through a failed pr
 
   mode = 'match'
   relay.handle(catalog)
-  for (let i = 0; i < 120 && relay.relayId !== 'pinned'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'pinned', { timeoutMs: 2000, label: 'pinned relay recovered' })
   assert.equal(relay.relayId, 'pinned')
   assert.equal(relay.probes[0]?.identityRejected, undefined)
   assert.deepEqual(
@@ -2088,29 +2096,29 @@ test('M15: a legacy 204 probe without X-ZR-Relay-Id cannot clear a persisted ide
   ])
 
   relay.handle(catalog)
-  for (let i = 0; i < 120 && relay.probes[0]?.identityRejected !== true; i += 1) await sleep(5)
+  await waitFor(() => relay.probes[0]?.identityRejected === true, { timeoutMs: 2000, label: 'identity rejection recorded' })
   assert.equal(relay.probes[0]?.identityRejected, true)
   assert.equal(relay.relayId, null)
   assert.equal(tickets.length, 0)
   assert.equal(connections, 0)
-  await sleep(20)
+  await new Promise(setImmediate)
 
   pingHeaders = { 'x-zr-egress-tag': 'aaaaaaaaaaaa' }
   relay.handle(catalog)
-  for (let i = 0; i < 120 && typeof relay.probes[0]?.rttMs !== 'number'; i += 1) await sleep(5)
+  await waitFor(() => typeof relay.probes[0]?.rttMs === 'number', { timeoutMs: 2000, label: 'legacy probe rtt recorded' })
   assert.equal(typeof relay.probes[0]?.rttMs, 'number')
-  await sleep(20)
+  await sleep(20) // guardrail-exempt: negative assertion — confirm missing relay-id header preserves rejection
   assert.equal(relay.probes[0]?.identityRejected, true, 'missing relay-id header must not clear the persisted rejection')
   assert.equal(relay.relayId, null)
   assert.equal(tickets.length, 0, 'legacy probe must not restore receive ticketing')
   assert.equal(relay.trySend(fakeData), false)
-  await sleep(30)
+  await sleep(30) // guardrail-exempt: negative assertion — confirm legacy probe does not restore send ticketing
   assert.equal(tickets.length, 0, 'legacy probe must not restore send ticketing')
   assert.equal(connections, 0)
 
   pingHeaders = { 'x-zr-relay-id': 'edge-a', 'x-zr-egress-tag': 'aaaaaaaaaaaa' }
   relay.handle(catalog)
-  for (let i = 0; i < 120 && relay.relayId !== 'edge-a'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'edge-a', { timeoutMs: 2000, label: 'matching relay-id clears rejection' })
   assert.equal(relay.relayId, 'edge-a', 'explicit matching relay-id header clears the rejection')
   assert.equal(relay.probes[0]?.identityRejected, undefined)
   assert.deepEqual(
@@ -2118,7 +2126,7 @@ test('M15: a legacy 204 probe without X-ZR-Relay-Id cannot clear a persisted ide
     [{ relayId: 'edge-a', purpose: 'receive' }],
   )
 
-  for (let i = 0; i < 120 && !relay.trySend(fakeData); i += 1) await sleep(10)
+  await waitFor(() => relay.trySend(fakeData), { timeoutMs: 2000, label: 'send route restored after identity recovery' })
   assert.equal(tickets.filter(({ purpose }) => purpose === 'send').length, 1, 'matching identity restores send ticketing')
   assert.equal(connections, 2, 'one receive and one send WebSocket after recovery')
 })
@@ -2179,14 +2187,14 @@ test('M15: send dial discards a late relay ticket once the relay is identity-rej
   ])
 
   relay.handle(catalog)
-  for (let i = 0; i < 100 && relay.probes.length === 0; i += 1) await sleep(5)
+  await waitFor(() => relay.probes.length > 0, { timeoutMs: 2000, label: 'initial probe recorded' })
   assert.equal(relay.probes.length, 1)
-  await sleep(20)
+  await sleep(20) // guardrail-exempt: negative assertion — confirm initial probe state does not request tickets
   assert.equal(tickets.length, 0)
   assert.equal(connections, 0)
 
   assert.equal(relay.trySend(fakeData), false)
-  for (let i = 0; i < 100 && heldTickets.length === 0; i += 1) await sleep(5)
+  await waitFor(() => heldTickets.length > 0, { timeoutMs: 2000, label: 'held send ticket requested' })
   assert.equal(heldTickets.length, 1)
   assert.equal(heldTickets[0].purpose, 'send')
   assert.equal(connections, 0)
@@ -2194,12 +2202,12 @@ test('M15: send dial discards a late relay ticket once the relay is identity-rej
 
   mode = 'mismatch'
   relay.handle(catalog)
-  for (let i = 0; i < 100 && relay.probes[0]?.identityRejected !== true; i += 1) await sleep(5)
+  await waitFor(() => relay.probes[0]?.identityRejected === true, { timeoutMs: 2000, label: 'mismatch identity rejected' })
   assert.equal(relay.probes[0]?.identityRejected, true)
   assert.equal(tickets.length, 1, 'rejected relay must not request another ticket')
 
   relay.handle({ type: 'relay-ticket', requestId: heldTickets[0].requestId, ticket: 'late-ticket' })
-  await sleep(40)
+  await sleep(40) // guardrail-exempt: negative assertion — confirm late ticket after identity rejection opens no socket
   assert.equal(connections, 0, 'late ticket after identity rejection must not open a WebSocket')
   assert.equal(authFrames, 0, 'late ticket after identity rejection must not send auth')
   assert.equal(tickets.length, 1)
@@ -2264,15 +2272,15 @@ test('M15: relay-miss on an established sender pauses the route, refreshes and s
     Buffer.alloc(16),
   ])
   relay.handle(catalog)
-  for (let i = 0; i < 120 && relay.relayId !== 'edge-a'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'edge-a', { timeoutMs: 2000, label: 'edge-a connect' })
   assert.equal(relay.relayId, 'edge-a')
   let line = null
-  for (let i = 0; i < 120 && line === null; i += 1) {
+  await waitFor(() => {
     line = relay.trySendLine(fakeData)
-    if (line === null) await sleep(10)
-  }
+    return line !== null
+  }, { timeoutMs: 2000, label: 'edge-a send line ready' })
   assert.deepEqual(line, { relayId: 'edge-a', generation: 1 })
-  for (let i = 0; i < 120 && sendBinaryFrames < 1; i += 1) await sleep(5)
+  await waitFor(() => sendBinaryFrames >= 1, { timeoutMs: 2000, label: 'sender binary frame received' })
   assert.ok(sendSocket !== null, 'sender WebSocket must be established')
   assert.ok(sendTextFrames.some((text) => {
     try { return JSON.parse(text).type === 'auth' } catch { return false }
@@ -2282,14 +2290,14 @@ test('M15: relay-miss on an established sender pauses the route, refreshes and s
   const routeEventsBefore = routeEvents.length
   const refreshesBefore = refreshControls.length
   sendSocket.write(encodeWsText(JSON.stringify({ type: 'relay-miss', nodeId: '01234567' })))
-  for (let i = 0; i < 100 && routeEvents.length === routeEventsBefore; i += 1) await sleep(5)
+  await waitFor(() => routeEvents.length > routeEventsBefore, { timeoutMs: 2000, label: 'relay-miss routeChanged event' })
   assert.equal(routeEvents.length, routeEventsBefore + 1, 'relay-miss must call routeChanged for the paused peer')
   assert.equal(routeEvents.at(-1), '01234567')
   assert.equal(refreshControls.length, refreshesBefore + 1, 'relay-miss must call refresh()')
 
   assert.equal(relay.trySendLine(fakeData), null, 'relay-miss must immediately pause the route')
   assert.equal(relay.trySend(fakeData), false)
-  await sleep(50)
+  await sleep(50) // guardrail-exempt: negative assertion — confirm no frame sent on paused old route
   assert.equal(sendBinaryFrames, 1, 'no frame may be sent on the paused old route')
 })
 

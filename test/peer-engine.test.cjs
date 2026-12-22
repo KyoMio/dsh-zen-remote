@@ -33,21 +33,19 @@ const {
   versionDismissKey,
 } = require('../lib/peer/version-sync.js')
 
+const { waitFor: sharedWaitFor } = require('./helpers/wait.cjs')
+
 const INDEX_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href
 const NET_ID = '0123456789abcdef'
 const KEEPALIVE_MS = 3500
 const PONG_DELAY_MS = 10
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const tick = () => new Promise((resolve) => setImmediate(resolve))
 const randomHex = (bytes) => crypto.randomBytes(bytes).toString('hex')
 
-async function waitFor(predicate, label = 'condition', ms = 3000) {
-  const deadline = Date.now() + ms
-  while (Date.now() < deadline) {
-    if (await predicate()) return
-    await sleep(5)
-  }
-  assert.ok(await predicate(), `${label} within ${ms}ms`)
+function waitFor(predicate, label = 'condition', timeoutMs = 3000) {
+  return sharedWaitFor(predicate, { label, timeoutMs, intervalMs: 5 })
 }
 
 function manualClock(initialMs = 0) {
@@ -664,6 +662,7 @@ test('PC-08b network-updated: rise, shrink+freed slot, min with local cap, idemp
     const diskBefore = fs.readFileSync(stateFile, 'utf8')
     const mountsBefore = mounts.length
     send({ type: 'network-updated', networkId: NET_ID, maxPeers: 4 })
+    // guardrail-exempt: negative-absence window verifying same-value update does not rewrite state file
     await sleep(30)
     assert.equal(fs.statSync(stateFile).ino, inoBefore, 'same-value update must not rewrite state file')
     assert.equal(fs.readFileSync(stateFile, 'utf8'), diskBefore)
@@ -689,6 +688,7 @@ test('PC-08b network-updated: rise, shrink+freed slot, min with local cap, idemp
     ]) {
       send(message)
     }
+    // guardrail-exempt: negative-absence window verifying invalid network-updated messages are ignored
     await sleep(30)
     assert.equal(engine.status().maxPeers, 8)
     assert.equal(fs.readFileSync(stateFile, 'utf8'), diskBefore)
@@ -941,13 +941,13 @@ async function buildRttPair(t, { cap, rttCap }) {
       gateB.onPing = () => { pingSeen = true }
       clock.advanceUntil(() => sniffA.lastPingAt !== before, KEEPALIVE_MS * 2)
       assert.ok(sniffA.lastPingAt !== before, 'keepalive ping sent')
-      await waitFor(() => pingSeen, 'B receives PING', 500)
+      await waitFor(() => pingSeen, 'B receives PING', 2000)
       gateB.onPing = null
       const delta = sniffA.lastPingAt + rtt - clock.now()
       if (delta > 0) clock.advance(delta)
       if (pongCount === pongsBefore) {
         await new Promise((resolve, reject) => {
-          const tmr = setTimeout(() => { pongWaiter = null; reject(new Error('pong timeout')) }, 500)
+          const tmr = setTimeout(() => { pongWaiter = null; reject(new Error('pong timeout')) }, 2000)
           pongWaiter = () => { clearTimeout(tmr); resolve() }
         }).catch(() => {})
       }
@@ -959,7 +959,7 @@ async function buildRttPair(t, { cap, rttCap }) {
   const drain = async (ms, step = 1000) => {
     for (let left = ms; left > 0; left -= step) {
       clock.advance(Math.min(step, left))
-      await sleep(2)
+      await tick()
     }
   }
 
@@ -1185,6 +1185,7 @@ test('re-anchoring: changed endpoints re-anchor, unchanged/additive STUN preserv
     await env.waitReady()
     const framesAfterReady = oldEpFrames
     env.clock.advance(6000)
+    // guardrail-exempt: negative-absence window verifying old endpoint receives no further frames
     await sleep(30)
     assert.equal(oldEpFrames, framesAfterReady)
   }
@@ -1201,6 +1202,7 @@ test('re-anchoring: changed endpoints re-anchor, unchanged/additive STUN preserv
       lanEndpoints: [endpointOf(env.socketB)],
       reflexiveEndpoint: '203.0.113.5:4000',
     })
+    // guardrail-exempt: negative-absence window verifying same-endpoint update does not re-anchor
     await sleep(40)
     assert.equal(env.peerOf().path, 'lan')
     assert.equal(env.logs.some((line) => line.includes('re-anchored')), false)
@@ -1290,7 +1292,7 @@ test('T3: pure UDP rebind preserves MuxSession while connSeq/WS reconnect reset 
   let hangingSettled = false
   const hangingFetch = mountedFetch('http://peer/hang')
   hangingFetch.then(() => { hangingSettled = true }, () => { hangingSettled = true })
-  await sleep(10)
+  await tick()
 
   for (const s of sockets) if (!s.destroyed) s.write(wsFrame({ type: 'punch-coordinate', peerNodeId: identityB.nodeId, publicKeyHex: identityB.publicKeyHex, lanEndpoints: ['127.0.0.1:19999'], reflexiveEndpoint: null, connSeq: 10 }))
   await waitFor(() => logs.some((l) => l.includes('re-anchored') && l.includes('endpoints changed')), 'pure UDP rebind')
@@ -1302,7 +1304,7 @@ test('T3: pure UDP rebind preserves MuxSession while connSeq/WS reconnect reset 
 
   const hangingFetchAfterWs = mountedFetch('http://peer/hang-ws')
   hangingFetchAfterWs.catch(() => {})
-  await sleep(10)
+  await tick()
   for (const s of sockets) s.destroy()
   await waitFor(() => engine.status().gatewayState === 'offline', 'ws offline')
   clock.advance(1100)
@@ -1448,6 +1450,7 @@ test('PC-01b: missing/malformed welcome stun degrades to unknown; explicit udpPr
   const n1 = await startBareNode(t, gateway)
   await waitFor(() => n1.engine.status().gatewayState === 'authorized', 'n1 auth')
   await waitFor(() => n1.engine.status().natType === 'unknown', 'n1 unknown')
+  // guardrail-exempt: negative-absence window verifying no STUN packet sent
   await sleep(30)
   assert.equal(listener.packets.length, 0)
   assert.ok(n1.logs.some((l) => /stun/i.test(l)))
@@ -1464,6 +1467,7 @@ test('PC-01b: missing/malformed welcome stun degrades to unknown; explicit udpPr
   gateway.welcome = authorizedWelcome({ stun: { primaryPort: listener.port, altPort: null } })
   const nNull = await startBareNode(t, gateway, { udpProbe: null })
   await waitFor(() => nNull.engine.status().gatewayState === 'authorized', 'nNull auth')
+  // guardrail-exempt: negative-absence window verifying udpProbe:null sends no STUN packet
   await sleep(30)
   assert.equal(listener.packets.length, 0)
   assert.equal(nNull.engine.status().natType, null)
@@ -1474,6 +1478,7 @@ test('PC-01b: missing/malformed welcome stun degrades to unknown; explicit udpPr
   gateway.welcome = authorizedWelcome({ stun: { primaryPort: welcomeListener.port, altPort: null } })
   const nOverride = await startBareNode(t, gateway, { udpProbe: { primaryPort: listener.port, altPort: 0 } })
   await waitFor(() => listener.packets.length >= 1, 'explicit udpProbe receives packet')
+  // guardrail-exempt: negative-absence window verifying welcomeListener receives no STUN packet
   await sleep(30)
   assert.equal(welcomeListener.packets.length, 0)
   assert.equal(listener.packets[0].parsed.type, 'stun-probe')
@@ -1500,12 +1505,14 @@ test('PC-01b/fix1: STUN follows WS connection generation, deduplicates resend, d
   await waitFor(() => listener2.packets.length >= 2, 're-probed on new port')
 
   gateway.resendWelcome()
+  // guardrail-exempt: negative-absence window verifying duplicate welcome does not re-probe
   await sleep(40)
   assert.equal(listener2.packets.length, 2, 'duplicate welcome on same WS does not re-probe')
 
   await waitFor(() => node.engine.status().natType === 'unknown', 'fresh probe times out at 120ms')
   listener1.replyNonce(staleNonce1, 43000)
   listener2.replyNonce(staleNonce2, 44000)
+  // guardrail-exempt: negative-absence window verifying stale probe reply is ignored
   await sleep(40)
   assert.equal(node.engine.status().natType, 'unknown', 'stale probe reply ignored')
 
@@ -1516,6 +1523,7 @@ test('PC-01b/fix1: STUN follows WS connection generation, deduplicates resend, d
   await waitFor(() => listener1.packets.some((p) => p.parsed.nonce !== staleNonce1), 'fresh probe after rejoin')
   await node.engine.leaveNetwork()
   assert.equal(node.engine.status().natType, null)
+  // guardrail-exempt: real-clock wait past 120ms stunProbeTimeoutMs verifying late result is dropped
   await sleep(160) // past 120ms stunProbeTimeoutMs
   assert.equal(node.engine.status().natType, null, 'late leave result does not land')
 })
@@ -1536,6 +1544,7 @@ test('nat-updated control message sets natType and reprobePunch re-triggers STUN
   const beforeReprobe = listener.packets.length
   node.engine.reprobePunch()
   await waitFor(() => listener.packets.length > beforeReprobe, 'reprobePunch sends fresh STUN probe')
+  // guardrail-exempt: real-clock wait past 120ms stunProbeTimeoutMs verifying timeout preserves natType
   await sleep(150) // wait past 120ms timeout without reply
   assert.equal(node.engine.status().natType, 'cone', 'timeout does not clobber verified natType')
 })
@@ -1554,6 +1563,7 @@ test('self-hosted gateway disables multi-edge relay probing and selection when e
     residences: [],
   })
   node.engine.setPreferredRelay('edge-a')
+  // guardrail-exempt: negative-absence window verifying unknown relay preference is ignored
   await sleep(60)
   const status = node.engine.status()
   assert.equal(status.relayRoute, null)
@@ -1802,8 +1812,7 @@ test('T2: onPeerRelayDemoted syncs member state, restores relay ARQ profile, and
   holdBDataFrames = true
   const reanchorUpload = mountedFetch('http://peer/burst-1', { method: 'POST', body: Buffer.alloc(25 * 1100, 0x41) })
   reanchorUpload.catch(() => {})
-  await waitFor(() => engineRelayFrames.length >= 16, 'burst frames sent over WS')
-  await sleep(30)
+  await waitFor(() => engineRelayFrames.length >= 25, 'resetPeerForReanchor(false) restores relay window=64')
   assert.ok(engineRelayFrames.length >= 25, `resetPeerForReanchor(false) must restore relay window=64, sent ${engineRelayFrames.length}`)
   holdBDataFrames = false
   for (const f of heldDataFrames.splice(0)) muxB.handleGatewayFrame(f)
@@ -1864,7 +1873,7 @@ test('T2: onPeerRelayDemoted syncs member state, restores relay ARQ profile, and
   // UDP keepalive & ciphers on A must stay alive (never wiping ciphers into a blackhole)
   const pingsBefore = natSocketA.pingSends.length
   clock.advance(KEEPALIVE_MS)
-  await sleep(10)
+  await waitFor(() => natSocketA.pingSends.length > pingsBefore, 'onPeerRelayDemoted preserves UDP session & keepalive')
   assert.ok(natSocketA.pingSends.length > pingsBefore, 'onPeerRelayDemoted must preserve UDP session & keepalive')
 
   // ARQ window must also be restored to 64 (not stuck at p2p's 16)
@@ -1872,8 +1881,7 @@ test('T2: onPeerRelayDemoted syncs member state, restores relay ARQ profile, and
   holdBDataFrames = true
   const afterDemoteUpload = mountedFetch('http://peer/burst-2', { method: 'POST', body: Buffer.alloc(25 * 1100, 0x42) })
   afterDemoteUpload.catch(() => {})
-  await waitFor(() => engineRelayFrames.length >= 16, 'burst-2 frames sent over WS')
-  await sleep(30)
+  await waitFor(() => engineRelayFrames.length >= 25, 'onPeerRelayDemoted restores relay window=64')
   assert.ok(engineRelayFrames.length >= 25, `onPeerRelayDemoted must restore relay window=64, sent ${engineRelayFrames.length}`)
   holdBDataFrames = false
   for (const f of heldDataFrames.splice(0)) muxB.handleGatewayFrame(f)
@@ -2053,6 +2061,7 @@ test('T2 ws-version-handshake: legacy 0.1.0 inference, peer-joined pluginOutdate
   await waitFor(() => engine.status().gatewayState === 'incompatible', 'gatewayState incompatible')
   assert.equal(engine.status().deniedReason, 'version-incompatible:plugin-too-old')
   assert.equal(engine.status().peers.length, 0)
+  // guardrail-exempt: negative-absence window verifying version-incompatible does not auto-reconnect
   await sleep(100)
   assert.equal(gateway.upgradeCount(), upgradesBefore, 'version-incompatible must not auto-reconnect')
 })
@@ -2194,13 +2203,14 @@ test('fast 200ms follow-up RTT probe promotes under cap=300 without waiting 5s k
   muxB.enableRelayPath(identityA.nodeId)
   await waitFor(() => muxB.sessionPath(identityA.nodeId) !== 'none', 'muxB WS relay ready')
   await waitFor(() => mgrB.peerState(identityA.nodeId)?.state === 'direct', 'both punch managers direct')
-  await sleep(30)
+  await tick()
 
   // Step in 50ms virtual ticks (<500ms total << 5000ms keepalive) so an in-flight UDP
   // PING/PONG never jumps past the 210ms (cap*0.7) promote threshold on slow runners.
   for (let stepped = 0; stepped < 480; stepped += 50) {
     if (engine.status().peers[0]?.path === 'lan') break
     clock.advance(50)
+    // guardrail-exempt: real-UDP I/O yield between virtual clock steps
     await sleep(15)
   }
   await waitFor(() => engine.status().peers[0]?.path === 'lan', 'promoted within <500ms virtual time via fast follow-up probe')
@@ -2449,6 +2459,7 @@ async function buildDualEnginePair(t, { directCap = 300, bHandlerReadyInitially 
   const stepClock = async (totalMs, stepMs = 100) => {
     for (let left = totalMs; left > 0; left -= stepMs) {
       clock.advance(Math.min(stepMs, left))
+      // guardrail-exempt: real-UDP I/O yield between virtual clock steps
       await sleep(6)
     }
   }
@@ -2496,6 +2507,7 @@ test('T5: punch-coordinate preserves pluginVersion, re-anchor suppresses demote 
     reflexiveEndpoint: null,
     connSeq: 1,
   })
+  // guardrail-exempt: negative-absence window verifying missing pluginVersion does not wipe version
   await sleep(20)
   assert.equal(env.engineA.status().peers[0].pluginVersion, '2.5.3', 'missing pluginVersion on punch-coordinate must not wipe version')
 
@@ -2508,6 +2520,7 @@ test('T5: punch-coordinate preserves pluginVersion, re-anchor suppresses demote 
     connSeq: 1,
   })
   await waitFor(() => env.logsA.some((l) => l.includes('re-anchored') && l.includes('endpoints changed')), 'A re-anchored')
+  // guardrail-exempt: negative-absence window verifying A re-anchor does not send WS demote beacon to B
   await sleep(30)
   assert.equal(env.engineB.status().peers[0].directDemoted, false, 're-anchor on A must not send WS demote beacon that marks B demoted')
   assert.equal(env.logsB.some((l) => l.includes('demoted to relay')), false, 'B must not receive peer relay demotion from A re-anchor')
@@ -2550,6 +2563,7 @@ test('T5: punch-coordinate preserves pluginVersion, re-anchor suppresses demote 
   for (let stepped = 0; stepped < 15_000; stepped += 50) {
     if (env.engineA.status().peers[0]?.path === 'lan' && env.engineB.status().peers[0]?.path === 'lan') break
     env.clock.advance(50)
+    // guardrail-exempt: real-UDP I/O yield between virtual clock steps
     await sleep(10)
   }
   assert.equal(env.engineA.status().peers[0]?.path, 'lan', 'A recovers to lan once 30s cooldown expires')
@@ -2749,7 +2763,7 @@ test('Task 4: relay ARQ profile uses window=160 (p2p stays 16) and onPunchFallba
   wsDataFrames = 0
   const burstPromise = mountedFetch('http://peer/burst-160', { method: 'POST', body: Buffer.alloc(100 * 1151, 0x55) })
   burstPromise.catch(() => {})
-  await sleep(60)
+  await waitFor(() => wsDataFrames >= 100, 'relay window=256 allows >=100 inflight DATA frames')
   assert.ok(wsDataFrames >= 100, `expected >=100 inflight DATA frames under relay window=256, got ${wsDataFrames}`)
 })
 
@@ -2774,6 +2788,7 @@ test('Task 5: demoteDirect enforces 30s local cooldown and ACK(0) probe does not
   env.gateB.onPing = () => { fastProbePing = true }
   const senderB = env.mgrB.frameSenderFor(env.identityA.nodeId)
   senderB(PeerFrameType.ACK, 0, Buffer.alloc(0), 0)
+  // guardrail-exempt: negative-absence window verifying ACK(0) during cooldown does not triggerFastProbe
   await sleep(30)
   env.gateB.onPing = null
   assert.equal(fastProbePing, false, 'ACK(0) probe during active cooldown must not triggerFastProbe')
@@ -2991,13 +3006,13 @@ test('Slice 1: onEncryptedFrame triggers fast-probe when cap <= 0 after cooldown
   const peerOf = () => engine.status().peers.find((p) => p.nodeId === identityB.nodeId)
   await waitFor(() => logs.some((l) => l.includes('direct ready')), 'ready')
 
-  const waitTick = async (predicate, ms = 200) => {
-    const deadline = Date.now() + ms
-    while (Date.now() < deadline) {
-      if (predicate()) return true
-      await sleep(5)
+  const waitTick = async (predicate, timeoutMs = 500) => {
+    try {
+      await sharedWaitFor(predicate, { timeoutMs, intervalMs: 5, label: 'keepalive tick transition' })
+      return true
+    } catch {
+      return Boolean(predicate())
     }
-    return Boolean(predicate())
   }
 
   // Advance keepalives with real PONGs flowing so it promotes to lan
@@ -3020,6 +3035,7 @@ test('Slice 1: onEncryptedFrame triggers fast-probe when cap <= 0 after cooldown
   // Keep keepalives answered for 8 ticks (28s < 30s hold; next keepalive is at 31.5s)
   for (let i = 0; i < 8; i++) {
     clock.advance(KEEPALIVE_MS)
+    // guardrail-exempt: real-UDP PONG exchange yield between virtual keepalive ticks
     await sleep(10)
   }
   assert.equal(peerOf()?.path, 'relay', 'cap=0 stays relay during 30s hold')
@@ -3030,9 +3046,9 @@ test('Slice 1: onEncryptedFrame triggers fast-probe when cap <= 0 after cooldown
   let fastProbePing = false
   gateB.onPing = () => { fastProbePing = true }
   mgrB.frameSenderFor(identityA.nodeId)(PeerFrameType.ACK, 0, Buffer.alloc(0), 0)
-  await waitFor(() => fastProbePing, 'onEncryptedFrame triggers fast-probe with cap=0 after cooldown', 500)
+  await waitFor(() => fastProbePing, 'onEncryptedFrame triggers fast-probe with cap=0 after cooldown', 2000)
   gateB.onPing = null
-  await waitFor(() => peerOf()?.path === 'lan', 'cap=0 promotes from fast-probe PONG', 500)
+  await waitFor(() => peerOf()?.path === 'lan', 'cap=0 promotes from fast-probe PONG', 2000)
 })
 
 test('Slice 1: exponential backoff (30s -> 60s -> 120s -> 240s -> 300s) and 120s stable direct reset', async (t) => {
@@ -3219,6 +3235,7 @@ test('Slice 3: welcome forceRelay=true skips STUN & beginPunch and immediately e
       connSeq: 1,
     }))
   }
+  // guardrail-exempt: negative-absence window verifying punch-coordinate suppressed during forceRelay=true
   await sleep(30)
   assert.equal(logs.some((l) => l.includes('beginPunch(')), false, 'punch-coordinate suppressed during forceRelay=true')
   assert.equal(engine.status().peers[0]?.path, 'relay')
@@ -3272,6 +3289,7 @@ test('Slice 3: welcome forceRelay=true skips STUN & beginPunch and immediately e
       connSeq: 1,
     }))
   }
+  // guardrail-exempt: negative-absence window verifying peer remains on relay under forceRelay
   await sleep(30)
   assert.equal(engine.status().peers[0]?.path, 'relay')
 
@@ -3445,7 +3463,7 @@ test('Slice 4: parsePeerTuning sanitizes bounds/cross-field invariants and welco
   // With cap=100 & directPromoteRatio=0.5, threshold is 50ms: 60ms RTT samples must stay relay
   await waitFor(() => engine.status().peers[0]?.directRttMs !== null, 'first RTT sample recorded')
   clock.advance(KEEPALIVE_MS)
-  await sleep(10)
+  await tick()
   assert.equal(engine.status().peers[0]?.path, 'relay', '60ms RTT stays relay under directPromoteRatio=0.5')
 
   // Live network-updated.peerTuning updates ratio=0.85 & streak=1 -> next sample promotes to lan!
@@ -3585,7 +3603,7 @@ test('Perf: over-cap keepalive RTT samples during active ARQ transfer do not tri
   // Start an in-flight ARQ write (unacked by bare PeerPunchManager) -> active traffic!
   const inflightPromise = mountedFetch('http://peer.local/upload', { method: 'POST', body: Buffer.alloc(4096, 0x41) })
   inflightPromise.catch(() => {})
-  await sleep(10)
+  await tick()
 
   // Over-cap queueing spikes (500ms > 100ms) while ARQ has active traffic must NOT demote to relay!
   await emitSample(500)
@@ -3716,8 +3734,10 @@ test('Perf: encrypted UDP ACK(0) promotion beacon clears peer-relay hold after 2
   mgrB.beginPunch({ peerNodeId: identityA.nodeId, peerPublicKeyHex: identityA.publicKeyHex, lanEndpoints: [] })
   engine.resumeFromState()
   await waitFor(() => logs.some((l) => l.includes('direct ready')) && mgrB.peerState(identityA.nodeId)?.state === 'direct', 'direct ready')
+  // guardrail-exempt: real-UDP PING/PONG I/O yield between virtual clock steps
   await sleep(20)
   clock.advance(150)
+  // guardrail-exempt: real-UDP PING/PONG I/O yield between virtual clock steps
   await sleep(20)
   clock.advance(150)
   await waitFor(() => engine.status().peers[0]?.path === 'p2p', 'promoted to p2p')
@@ -3726,8 +3746,10 @@ test('Perf: encrypted UDP ACK(0) promotion beacon clears peer-relay hold after 2
   muxB.setDirectPath(identityA.nodeId, mgrB.frameSenderFor(identityA.nodeId))
   // Step clock across keepalive ticks cleanly without inflating virtual RTT > directMaxRttMs.
   clock.advance(KEEPALIVE_MS)
+  // guardrail-exempt: real-UDP PING/PONG I/O yield between virtual keepalive ticks
   await sleep(20)
   clock.advance(KEEPALIVE_MS)
+  // guardrail-exempt: real-UDP PING/PONG I/O yield between virtual keepalive ticks
   await sleep(20)
 
   // B demotes to relay via WS PING(0) -> A gets peer-relay demotion with 30s hold.
@@ -3738,8 +3760,10 @@ test('Perf: encrypted UDP ACK(0) promotion beacon clears peer-relay hold after 2
   clock.advance(2_500)
   muxB.setDirectPath(identityA.nodeId, mgrB.frameSenderFor(identityA.nodeId))
   mgrB.frameSenderFor(identityA.nodeId)(PeerFrameType.ACK, 0, Buffer.alloc(0), 0)
+  // guardrail-exempt: real-UDP ACK(0) & fast-probe I/O yield between virtual clock steps
   await sleep(20)
   clock.advance(150)
+  // guardrail-exempt: real-UDP fast-probe PONG I/O yield between virtual clock steps
   await sleep(20)
   clock.advance(150)
   await waitFor(() => engine.status().peers[0]?.path === 'p2p', 'peer-relay hold cleared by ACK(0) so both re-promote together')

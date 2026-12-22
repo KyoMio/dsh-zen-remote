@@ -17,6 +17,7 @@ const assert = require('node:assert/strict')
 const http = require('node:http')
 const zlib = require('node:zlib')
 const { startResetServer } = require('./util.cjs')
+const { waitFor: sharedWaitFor } = require('./helpers/wait.cjs')
 const { createRelayClient, relayCredentialsDigest, volatileUpdateTouchesServerName, uploadBudgetMs, PEER_UPLOAD_RECOVERY_MARGIN_MS, RelayError } = require('../lib/relay-client.js')
 const { encodeBinaryEnvelope, BINARY_ENVELOPE_REQUEST_HEADER, BINARY_ENVELOPE_ENCODING } = require('../lib/invoke-binary.js')
 
@@ -141,12 +142,8 @@ function makeClient(port, overrides = {}) {
   return { client, setUrl: (v) => { url = v }, setToken: (v) => { token = v } }
 }
 
-async function waitFor(predicate, ms = 2000) {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > ms) throw new Error('waitFor timeout')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
+function waitFor(predicate, timeoutMs = 3000, label = 'condition') {
+  return sharedWaitFor(predicate, { timeoutMs, label })
 }
 
 /** Collect a whole stream, capturing the thrown error if any. */
@@ -414,15 +411,15 @@ test('invoke: a timeout fails the CALL but leaves the connection state alone (T3
 })
 
 test('invoke: the round-trip budget scales with the body size (T31-fix)', async () => {
-  // Base budget 30 ms; the body carries 2 MiB, buying +4 s. A server that
-  // answers in 120 ms — four times the base budget, far inside the scaled
+  // Base budget 120 ms; the body carries 2 MiB, buying +4 s. A server that
+  // answers in 240 ms — twice the base budget, far inside the scaled
   // one — must succeed. It would have timed out under a flat budget.
   const relay = await startFakeRelay()
   relay.scenario.invoke = (req, res) => {
-    setTimeout(() => { if (!res.destroyed) sendJson(res, 200, { ok: true, value: 'slow but in budget' }) }, 120)
+    setTimeout(() => { if (!res.destroyed) sendJson(res, 200, { ok: true, value: 'slow but in budget' }) }, 240)
   }
   try {
-    const { client } = makeClient(relay.port, { requestTimeoutMs: 30 })
+    const { client } = makeClient(relay.port, { requestTimeoutMs: 120 })
     await client.connect()
     const bigArgs = { request: { sessionId: 'session-a', content: [{ type: 'image', mediaType: 'image/png', data: 'A'.repeat(2 * 1024 * 1024) }] } }
     const value = await client.invoke('session', 'prompt', bigArgs)
@@ -626,15 +623,15 @@ test('upload: a timeout fails the CALL and leaves the connection state alone (th
 })
 
 test('upload: the budget scales with the declared size (the T31-fix rule)', async () => {
-  // Base budget 30 ms; a declared 2 MiB buys +4 s. A server that answers in
-  // 120 ms — four times the base budget, far inside the scaled one — must
+  // Base budget 120 ms; a declared 2 MiB buys +4 s. A server that answers in
+  // 240 ms — twice the base budget, far inside the scaled one — must
   // succeed; it would have timed out under a flat budget.
   const relay = await startFakeRelay()
   relay.scenario.upload = (req, res) => {
-    setTimeout(() => { if (!res.destroyed) sendJson(res, 200, RECEIPT_ENVELOPE) }, 120)
+    setTimeout(() => { if (!res.destroyed) sendJson(res, 200, RECEIPT_ENVELOPE) }, 240)
   }
   try {
-    const { client } = makeClient(relay.port, { requestTimeoutMs: 30 })
+    const { client } = makeClient(relay.port, { requestTimeoutMs: 120 })
     await client.connect()
     const result = await client.upload({ sessionId: 'session-a', body: byteStreamOf(Buffer.from('x')), bytes: 2 * 1024 * 1024 })
     assert.equal(result.status, 200)
@@ -688,7 +685,7 @@ test('upload (T51-fix): a mid-flight transport death fails the CALL and leaves t
         }
         sent += 1
         controller.enqueue(new Uint8Array(8192).fill(1))
-        await new Promise((resolve) => setTimeout(resolve, 10))
+        await new Promise((resolve) => setTimeout(resolve, 10)) // guardrail-exempt: simulated upload drip pacing so server reset lands mid-stream
       },
     })
     await assert.rejects(
@@ -1139,6 +1136,7 @@ test('T43-fix: revoked cancels an ARMED ladder — the wall lands mid-retry, the
     assert.equal(client.lastError, 'revoked')
     const hits = handshakeHits(relay)
     clock.advance(10 * 60_000)
+    // guardrail-exempt: negative-absence window verifying no handshake fires after revoked
     await sleep(30)
     assert.equal(handshakeHits(relay), hits, 'not one request left the client after the wall')
     assert.equal(client.state, 'revoked')
@@ -1163,6 +1161,7 @@ test('T43-fix: incompatible cancels an ARMED ladder the same way', async () => {
     assert.equal(clock.pending, 0)
     const hits = handshakeHits(relay)
     clock.advance(10 * 60_000)
+    // guardrail-exempt: negative-absence window verifying no handshake fires after incompatible
     await sleep(30)
     assert.equal(handshakeHits(relay), hits)
   } finally { await relay.stop() }
@@ -1183,6 +1182,7 @@ test('T43: unpaired never reconnects, and clearing the credentials cancels a pen
     assert.equal(clock.pending, 0)
     const hits = handshakeHits(relay)
     clock.advance(120_000)
+    // guardrail-exempt: negative-absence window verifying unpaired client stays silent
     await sleep(30)
     assert.equal(handshakeHits(relay), hits, 'an unpaired client stays silent')
   } finally { await relay.stop() }
@@ -1230,6 +1230,7 @@ test('T43: stop() cancels the armed retry — the row teardown leaves nothing be
     assert.equal(client.nextRetryAt, null)
     const hits = handshakeHits(relay)
     clock.advance(120_000)
+    // guardrail-exempt: negative-absence window verifying stopped client stays silent
     await sleep(30)
     assert.equal(handshakeHits(relay), hits)
   } finally { await relay.stop() }
@@ -1318,6 +1319,7 @@ test('T43-fix: credentialsChanged during an in-flight connect follows up ONCE wi
     // second request may start — the running dial belongs to the OLD token.
     setToken('tok-2')
     client.credentialsChanged()
+    // guardrail-exempt: negative-absence window verifying nothing dials while old attempt is in flight
     await sleep(40)
     assert.equal(relay.seen.length, 1, 'nothing dials while the old attempt is in flight')
 
@@ -1329,6 +1331,7 @@ test('T43-fix: credentialsChanged during an in-flight connect follows up ONCE wi
     assert.equal(client.state, 'online')
     await waitFor(() => relay.seen.length === 2, 3000)
     assert.equal(relay.seen[1].headers.authorization, 'Bearer tok-2', 'the follow-up dialed the NEW credentials')
+    // guardrail-exempt: negative-absence window verifying no extra follow-up loop
     await sleep(50)
     assert.equal(relay.seen.length, 2, 'exactly one follow-up, no loop')
     assert.equal(client.state, 'online')
@@ -1359,7 +1362,7 @@ test('T43-fix: concurrent connects while a retry is armed join into ONE handshak
     // the fired timer added nothing.
     assert.equal(handshakeHits(relay), 2, 'the fired retry stacked no extra handshake')
     assert.ok(clock.pending <= 1)
-    await sleep(30)
+    await waitFor(() => clock.pending === 0, 2000, 'success cleared retry timers')
     assert.equal(handshakeHits(relay), 2)
     assert.equal(clock.pending, 0, 'the success cleared the machinery')
   } finally { await relay.stop() }
@@ -1408,6 +1411,7 @@ test('#56: a retry that joined an in-flight handshake re-arms the ladder when it
 
     // T2 fires and JOINS the stalled handshake — no new wire attempt.
     clock.advance(2000)
+    // guardrail-exempt: negative-absence window verifying fired retry joined in-flight handshake
     await sleep(30)
     assert.equal(handshakeHits(relay), 2, 'the fired retry joined the in-flight handshake')
     assert.equal(client.state, 'offline')
@@ -1460,6 +1464,7 @@ test('#56: a manual reconnect that joined an in-flight handshake re-arms the lad
     // The user's 立即重连 cancels the armed wait and JOINS the stalled
     // handshake — its death must re-arm the ladder all the same.
     assert.equal(client.reconnect(), true)
+    // guardrail-exempt: negative-absence window verifying manual reconnect joined in-flight handshake
     await sleep(30)
     assert.equal(handshakeHits(relay), 2, 'the manual reconnect joined the in-flight handshake')
     assert.equal(client.state, 'offline')
@@ -1703,6 +1708,7 @@ test('T59 stream: an old-format bare ping neither errors nor notifies', async ()
     const iterator = client.openStream('session', 'follow', {})
     const next = await iterator.next()
     assert.equal(next.done, true)
+    // guardrail-exempt: negative-absence window verifying bare ping triggers no notification
     await sleep(30)
     assert.equal(notifications, 0, 'a bare ping carries nothing worth announcing')
     assert.equal(client.state, 'online')
@@ -1729,6 +1735,7 @@ test('T59 queueDeviceName: online push, same-name no-op, offline queued for the 
     // The same name again (the settings page's own write echoing back): a
     // no-op BY CONTRACT — this is the anti-bounce rule.
     client.queueDeviceName('书房的新名字')
+    // guardrail-exempt: negative-absence window verifying equal device name does not push
     await sleep(40)
     assert.equal(pushes(), 1, 'an equal name never travels')
 
@@ -1738,6 +1745,7 @@ test('T59 queueDeviceName: online push, same-name no-op, offline queued for the 
     await assert.rejects(() => client.invoke('session', 'page', {}))
     await waitFor(() => client.state === 'offline')
     client.queueDeviceName('离线改名')
+    // guardrail-exempt: negative-absence window verifying offline queues without pushing
     await sleep(20)
     assert.equal(pushes(), 1, 'offline queues only')
     relay.scenario.handshake = HANDSHAKE_OK
@@ -1751,6 +1759,7 @@ test('T59 queueDeviceName: online push, same-name no-op, offline queued for the 
     // again is the echo — while the OLD name would legitimately travel (the
     // user actively saved it).
     client.queueDeviceName('离线改名')
+    // guardrail-exempt: negative-absence window verifying echoed device name does not push
     await sleep(40)
     assert.equal(pushes(), 2, 'a name the server already records is the echo, not a push')
     client.queueDeviceName('书房的新名字')
@@ -1777,6 +1786,7 @@ test('T59: a pushed rename outranks the stale stream heartbeat until the server 
     await waitFor(() => relay.seen.some((hit) => hit.url === DEVICE_NAME))
     await waitFor(() => client.handshakeInfo.deviceName === '新名')
     // Let the stale ping land now that the local record is authoritative.
+    // guardrail-exempt: negative-absence window verifying stale heartbeat does not revert device name
     await sleep(40)
     assert.equal(client.handshakeInfo.deviceName, '新名', 'the old heartbeat did NOT pull the name back — no overwrite loop')
     assert.equal(client.state, 'online')
@@ -1854,6 +1864,7 @@ test('PB-2: the info refresh folds a changed plugins table — a consent flip ne
     relay.scenario.handshake = () => [200, { ok: true, relayProtocol: 1, serverId: 'abcd1234', serverName: '假服务器', dshVersion: '9.9.9-test', fingerprints: {} }]
     clock.advance(30_000)
     await waitFor(() => handshakeBodies() === 3)
+    // guardrail-exempt: negative-absence window verifying field-less refresh preserves plugins table
     await sleep(40)
     assert.deepEqual(client.handshakeInfo.plugins, { 'some-panel': { version: '1.0.0', digest: 'digest-a', serverScopeConsent: true } }, 'the stored table survives a field-less refresh')
   } finally { await relay.stop() }
@@ -1886,6 +1897,7 @@ test('PB-2-fix: an UNCHANGED plugins table refreshes silently — no notify, sam
     }]
     clock.advance(30_000)
     await waitFor(() => handshakeBodies() === 2, 3000, 'the unchanged-content refresh still ran')
+    // guardrail-exempt: negative-absence window verifying unchanged table never wakes subscriber
     await sleep(40)
     assert.equal(notifications, 0, 'an unchanged table never wakes a subscriber')
     assert.equal(client.handshakeInfo.plugins, tableBefore, 'the previous object is kept — identity is the nothing-moved proof')
@@ -1968,6 +1980,7 @@ test('T59-fix: an info refresh overlapping a push drops the answer\'s deviceName
     }
     const iterator = client.openStream('session', 'follow', {})
     await iterator.next()
+    // guardrail-exempt: negative-absence window verifying stale heartbeat does not revert device name
     await sleep(30)
     assert.equal(client.handshakeInfo.deviceName, 'B', 'the stale heartbeat did not pull the name back')
     // A clean refresh (no push overlap) retires the authority.
@@ -2000,6 +2013,7 @@ test('T59-fix: a re-pair during an in-flight push voids the answer', async () =>
     client.credentialsChanged()
     await waitFor(() => relay.seen.filter((hit) => hit.url === HANDSHAKE).length >= 2, 2000)
     sendJson(pushRes, 200, { ok: true, name: '新名' })
+    // guardrail-exempt: negative-absence window verifying stale push answer never lands after server switch
     await sleep(30)
     assert.equal(client.handshakeInfo.deviceName, 'A', 'the answer about the OLD server never landed')
     assert.equal(client.state, 'online')
@@ -2073,6 +2087,7 @@ test('T59-fix2: a push whose connection dies MID-FLIGHT re-queues instead of dro
     // world moved: the name re-queues (syncing stays true) instead of being
     // silently dropped with the dead connection.
     sendJson(pushRes, 200, { ok: true, name: 'B' })
+    // guardrail-exempt: negative-absence window verifying push answer while offline never confirms
     await sleep(30)
     assert.equal(client.deviceNameSyncing, true, 'the name waited in the queue')
     assert.notEqual(client.handshakeInfo.deviceName, 'B', 'never confirmed while offline')

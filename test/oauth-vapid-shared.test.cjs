@@ -11,24 +11,17 @@ const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { waitFor } = require('./helpers/wait.cjs')
 
 const INDEX_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href
 const STATE_STORE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'state-store.js')).href
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const tick = () => new Promise((resolve) => setImmediate(resolve))
 
 function sendJson(res, status, body) {
   const bytes = Buffer.from(JSON.stringify(body))
   res.writeHead(status, { 'content-type': 'application/json', 'content-length': String(bytes.length) })
   res.end(bytes)
-}
-
-async function waitFor(predicate, timeoutMs = 3000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return true
-    await sleep(10)
-  }
-  return predicate()
 }
 
 function makeIndexCtx(services) {
@@ -95,6 +88,7 @@ test('VAPID auto-fill and background renewal share one singleton and sync the em
       if (url === '/api/v1/oauth/token') {
         const body = JSON.parse(raw || '{}')
         tokenRequests.push({ body, headers: req.headers })
+        // guardrail-exempt: simulated mock gateway response latency for single-flight overlap
         await sleep(25)
         if (body.grant_type !== 'refresh_token' || body.refresh_token !== oldRefresh) {
           sendJson(res, 400, { ok: false, error: { code: 'invalid_grant' } })
@@ -201,6 +195,7 @@ test('VAPID auto-fill and background renewal share one singleton and sync the em
   // Stopping the row disposes the shared client and leaves no renewal loop.
   for (const stop of harness.record.effects) stop()
   const requestsAtStop = tokenRequests.length
+  // guardrail-exempt: negative-absence window verifying stopped row makes no further refresh requests
   await sleep(80)
   assert.equal(tokenRequests.length, requestsAtStop)
 })
@@ -229,8 +224,10 @@ async function startCompactRefreshGateway(options = {}) {
     grantId: '0123456789abcdef',
     rotations: 0,
     tokenRequests: [],
+    tokenResponsesSent: 0,
     profileRequests: [],
     hotRequests: [],
+    hotResponsesSent: 0,
     hotSubject: 'mailto:admin@localhost',
     hotStatus: 'missing',
     profileEmail: options.profileEmail ?? 'oauth-user@example.com',
@@ -245,6 +242,7 @@ async function startCompactRefreshGateway(options = {}) {
         const body = raw === '' ? null : JSON.parse(raw)
         const url = String(req.url).split('?')[0]
         if (url === '/api/v1/oauth/token' && req.method === 'POST') {
+          res.once('finish', () => { state.tokenResponsesSent += 1 })
           state.tokenRequests.push(body)
           if (state.mode === '503') {
             sendJson(res, 503, { ok: false, error: { code: 'gateway-unavailable' } })
@@ -261,6 +259,7 @@ async function startCompactRefreshGateway(options = {}) {
           state.refresh = nextRefresh
           state.rotations += 1
           state.grace = { previous, consumed: false }
+          // guardrail-exempt: simulated mock gateway response latency
           if (state.refreshDelayMs > 0) await sleep(state.refreshDelayMs)
           sendJson(res, 200, {
             ok: true,
@@ -281,6 +280,7 @@ async function startCompactRefreshGateway(options = {}) {
           return
         }
         if (url === '/lan-gate/vapid-subject' && req.method === 'POST') {
+          res.once('finish', () => { state.hotResponsesSent += 1 })
           state.hotRequests.push(body)
           if (body?.clearOAuth === true) {
             const hadOAuth = state.hotStatus === 'oauth-auto'
@@ -301,6 +301,7 @@ async function startCompactRefreshGateway(options = {}) {
             }
             state.hotSubject = body.vapidSubject
             state.hotStatus = 'oauth-auto'
+            // guardrail-exempt: simulated mock gateway response latency
             if (state.hotDelayMs > 0) await sleep(state.hotDelayMs)
           }
           sendJson(res, 200, {
@@ -380,12 +381,13 @@ test('MF-03: overlapping apply rows share one client per state file and dispose 
   writePairingOAuth(file, { ...current, expiresAt: Date.now() - 1_000 })
   const row3 = makeMinimalApplyCtx()
   index.apply(row3.ctx, { role: 'client' })
+  // guardrail-exempt: negative-absence window verifying shared client stays alive without re-hydrating
   await sleep(120)
   assert.equal(gateway.state.tokenRequests.length, 1, 'stopping one row keeps the shared client alive and running')
   for (const stop of [...row2.effects, ...row3.effects]) stop()
   const row4 = makeMinimalApplyCtx()
   index.apply(row4.ctx, { role: 'client' })
-  assert.equal(await waitFor(() => gateway.state.tokenRequests.length === 2, 2500), true, 'last lease release disposes; next apply starts a fresh client')
+  assert.equal(await waitFor(() => gateway.state.tokenRequests.length === 2, { timeoutMs: 2500 }), true, 'last lease release disposes; next apply starts a fresh client')
   for (const stop of row4.effects) stop()
 })
 
@@ -430,12 +432,13 @@ test('MF-06: VAPID 5s-style polling respects refresh backoff and never profiles 
   const gw = harness.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway').config
   gw.gatewayEvent('spawn', { port: gateway.port, generation: 1 })
   gw.onGatewayPort(gateway.port, 1)
-  assert.equal(await waitFor(() => gateway.state.tokenRequests.length >= 1), true)
-  await sleep(60)
+  assert.equal(await waitFor(() => gateway.state.tokenResponsesSent >= 1), true)
+  await tick()
   for (let i = 0; i < 8; i += 1) {
-    await sleep(20)
+    await tick()
     gw.onGatewayPort(gateway.port, 1)
   }
+  // guardrail-exempt: negative-absence window verifying 503 backoff suppresses /token storm
   await sleep(120)
   assert.equal(gateway.state.tokenRequests.length, 1, '8 rapid VAPID triggers during 503 backoff issue at most one /token request')
   assert.equal(gateway.state.profileRequests.length, 0, 'profile is never called while the access token is expired in backoff')
@@ -485,12 +488,13 @@ test('MF-06: earlyExpiry access token in backoff serves profile at most once and
   const gw = harness.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway').config
   gw.gatewayEvent('spawn', { port: gateway.port, generation: 1 })
   gw.onGatewayPort(gateway.port, 1)
-  assert.equal(await waitFor(() => gateway.state.tokenRequests.length >= 1), true)
-  await sleep(60)
+  assert.equal(await waitFor(() => gateway.state.tokenResponsesSent >= 1), true)
+  await tick()
   for (let i = 0; i < 8; i += 1) {
-    await sleep(20)
+    await tick()
     gw.onGatewayPort(gateway.port, 1)
   }
+  // guardrail-exempt: negative-absence window verifying earlyExpiry backoff prevents refresh storms
   await sleep(120)
   assert.equal(gateway.state.tokenRequests.length, 1, 'earlyExpiry backoff prevents refresh storms')
   assert.ok(gateway.state.profileRequests.length <= 1, 'valid access token profile fetch is not repeated during backoff')
@@ -540,10 +544,10 @@ test('R2-06: switching away from the applied OAuth account clears its VAPID subj
   const gw = harness.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway').config
   gw.gatewayEvent('spawn', { port: gateway.port, generation: 1 })
   gw.onGatewayPort(gateway.port, 1)
-  assert.equal(await waitFor(() => gateway.state.hotRequests.some((body) => body?.vapidSubject === 'mailto:oauth-user@example.com')), true)
+  assert.equal(await waitFor(() => gateway.state.hotResponsesSent >= 1 && gateway.state.hotRequests.some((body) => body?.vapidSubject === 'mailto:oauth-user@example.com')), true)
   assert.equal(gateway.state.hotStatus, 'oauth-auto')
   assert.equal(gateway.state.tokenRequests.length, 0)
-  await sleep(30)
+  await tick()
 
   // Account A -> account B where B's access token is expired and refresh returns 503.
   gateway.state.mode = '503'
@@ -563,9 +567,10 @@ test('R2-06: switching away from the applied OAuth account clears its VAPID subj
   assert.equal(gateway.state.hotStatus, 'missing')
   const profileCountAtClear = gateway.state.profileRequests.length
   for (let i = 0; i < 5; i += 1) {
-    await sleep(20)
+    await tick()
     gw.onGatewayPort(gateway.port, 1)
   }
+  // guardrail-exempt: negative-absence window verifying B backoff prevents repeated /token polling
   await sleep(100)
   assert.equal(gateway.state.tokenRequests.length, 1, 'B backoff prevents repeated /token polling')
   assert.equal(gateway.state.profileRequests.length, profileCountAtClear, 'B expired token never calls /profile')
@@ -614,8 +619,8 @@ test('R2-06: same applied account identity keeps the VAPID subject while its acc
   const gw = harness.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway').config
   gw.gatewayEvent('spawn', { port: gateway.port, generation: 1 })
   gw.onGatewayPort(gateway.port, 1)
-  assert.equal(await waitFor(() => gateway.state.hotRequests.some((body) => body?.vapidSubject === 'mailto:oauth-user@example.com')), true)
-  await sleep(30)
+  assert.equal(await waitFor(() => gateway.state.hotResponsesSent >= 1 && gateway.state.hotRequests.some((body) => body?.vapidSubject === 'mailto:oauth-user@example.com')), true)
+  await tick()
   gateway.state.mode = '503'
   const sameIdentityExpired = {
     gateway: gateway.url,
@@ -628,9 +633,10 @@ test('R2-06: same applied account identity keeps the VAPID subject while its acc
   }
   writePairingOAuth(file, sameIdentityExpired)
   gw.onGatewayPort(gateway.port, 1)
-  assert.equal(await waitFor(() => gateway.state.tokenRequests.length === 1), true)
-  await sleep(120)
+  assert.equal(await waitFor(() => gateway.state.tokenResponsesSent >= 1 && gateway.state.tokenRequests.length === 1), true)
+  await tick()
   gw.onGatewayPort(gateway.port, 1)
+  // guardrail-exempt: negative-absence window verifying same-identity backoff avoids /token storm and clearOAuth
   await sleep(80)
   assert.equal(gateway.state.tokenRequests.length, 1, 'backoff respected for same identity')
   assert.equal(gateway.state.hotRequests.some((body) => body?.clearOAuth === true), false, 'same identity keeps its applied VAPID subject')
@@ -700,9 +706,10 @@ test('R3-02: in-flight first VAPID write keeps its applied key so switching to a
   assert.equal(gateway.state.tokenRequests.length, 1, 'B attempted refresh only once before entering backoff')
   const profileCount = gateway.state.profileRequests.length
   for (let i = 0; i < 4; i += 1) {
-    await sleep(20)
+    await tick()
     gw.onGatewayPort(gateway.port, 1)
   }
+  // guardrail-exempt: negative-absence window verifying B backoff prevents repeated /token polling
   await sleep(100)
   assert.equal(gateway.state.tokenRequests.length, 1, 'B backoff prevents repeated /token polling')
   assert.equal(gateway.state.profileRequests.length, profileCount)
@@ -763,8 +770,8 @@ test('R3-02: explicit logout with clear failure leaves the shared client cancele
   const gw = harness.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway').config
   gw.gatewayEvent('spawn', { port: gateway.port, generation: 1 })
   gw.onGatewayPort(gateway.port, 1)
-  assert.equal(await waitFor(() => gateway.state.hotRequests.some((body) => body?.vapidSubject === 'mailto:oauth-user@example.com')), true)
-  await sleep(30)
+  assert.equal(await waitFor(() => gateway.state.hotResponsesSent >= 1 && gateway.state.hotRequests.some((body) => body?.vapidSubject === 'mailto:oauth-user@example.com')), true)
+  await tick()
 
   const server = http.createServer((req, res) => { void registeredHandler(req, res) })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -836,10 +843,10 @@ test('R4-01: failed B VAPID write keeps A possibly applied so B expiry in backof
   const gw = harness.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway').config
   gw.gatewayEvent('spawn', { port: gateway.port, generation: 1 })
   gw.onGatewayPort(gateway.port, 1)
-  assert.equal(await waitFor(() => gateway.state.hotRequests.some((body) => body?.vapidSubject === 'mailto:oauth-user@example.com')), true)
+  assert.equal(await waitFor(() => gateway.state.hotResponsesSent >= 1 && gateway.state.hotRequests.some((body) => body?.vapidSubject === 'mailto:oauth-user@example.com')), true)
   assert.equal(gateway.state.hotStatus, 'oauth-auto')
   assert.equal(gateway.state.hotSubject, 'mailto:oauth-user@example.com')
-  await sleep(40)
+  await tick()
 
   // Account B (fresh access token) cannot write its VAPID subject; the gateway
   // still holds A's email while both A and B are possibly applied.
@@ -855,14 +862,15 @@ test('R4-01: failed B VAPID write keeps A possibly applied so B expiry in backof
     generation: 1,
   }
   const hotBeforeB = gateway.state.hotRequests.length
+  const hotRespBeforeB = gateway.state.hotResponsesSent
   writePairingOAuth(file, accountB)
   gw.onGatewayPort(gateway.port, 1)
   assert.equal(
-    await waitFor(() => gateway.state.hotRequests.slice(hotBeforeB).some((body) => body?.vapidSubject === 'mailto:account-b@example.com')),
+    await waitFor(() => gateway.state.hotResponsesSent > hotRespBeforeB && gateway.state.hotRequests.slice(hotBeforeB).some((body) => body?.vapidSubject === 'mailto:account-b@example.com')),
     true,
     'B attempts its VAPID write',
   )
-  await sleep(60)
+  await tick()
   assert.equal(gateway.state.hotStatus, 'oauth-auto', 'failed B write leaves A applied on the gateway')
   assert.equal(gateway.state.hotSubject, 'mailto:oauth-user@example.com')
   assert.equal(gateway.state.tokenRequests.length, 0)
@@ -885,9 +893,10 @@ test('R4-01: failed B VAPID write keeps A possibly applied so B expiry in backof
   assert.equal(gateway.state.hotSubject, 'mailto:admin@localhost')
   const clearCount = gateway.state.hotRequests.filter((body) => body?.clearOAuth === true).length
   for (let i = 0; i < 4; i += 1) {
-    await sleep(20)
+    await tick()
     gw.onGatewayPort(gateway.port, 1)
   }
+  // guardrail-exempt: negative-absence window verifying B backoff prevents repeated /token polling
   await sleep(100)
   assert.equal(gateway.state.tokenRequests.length, 1, 'B backoff prevents repeated /token polling')
   assert.equal(gateway.state.profileRequests.length, profileCount)
@@ -938,9 +947,9 @@ test('R5-01: same-email authorization key switch only converges the possible-app
   const gw = harness.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway').config
   gw.gatewayEvent('spawn', { port: gateway.port, generation: 1 })
   gw.onGatewayPort(gateway.port, 1)
-  assert.equal(await waitFor(() => gateway.state.hotRequests.some((body) => body?.vapidSubject === subject)), true)
+  assert.equal(await waitFor(() => gateway.state.hotResponsesSent >= 1 && gateway.state.hotRequests.some((body) => body?.vapidSubject === subject)), true)
   assert.equal(gateway.state.hotRequests.filter((body) => body?.vapidSubject === subject).length, 1)
-  await sleep(40)
+  await tick()
 
   // A -> B with the same email: the unchanged subject still needs a fresh
   // postVapidSubject confirmation before the key set may converge to { B }.
@@ -948,11 +957,11 @@ test('R5-01: same-email authorization key switch only converges the possible-app
   writePairingOAuth(file, accountB)
   gw.onGatewayPort(gateway.port, 1)
   assert.equal(
-    await waitFor(() => gateway.state.hotRequests.filter((body) => body?.vapidSubject === subject).length >= 2),
+    await waitFor(() => gateway.state.hotResponsesSent >= 2 && gateway.state.hotRequests.filter((body) => body?.vapidSubject === subject).length >= 2),
     true,
     'same-email key switch confirms through postVapidSubject',
   )
-  await sleep(60)
+  await tick()
   assert.equal(gateway.state.tokenRequests.length, 0)
   assert.equal(gateway.state.hotRequests.filter((body) => body?.clearOAuth === true).length, 0)
 
@@ -960,8 +969,9 @@ test('R5-01: same-email authorization key switch only converges the possible-app
   const accountBExpired = { ...accountB, expiresAt: now - 60_000, generation: 2 }
   writePairingOAuth(file, accountBExpired)
   gw.onGatewayPort(gateway.port, 1)
-  assert.equal(await waitFor(() => gateway.state.tokenRequests.length === 1), true, 'B expires into 503 backoff')
-  await sleep(100)
+  assert.equal(await waitFor(() => gateway.state.tokenResponsesSent >= 1 && gateway.state.tokenRequests.length === 1), true, 'B expires into 503 backoff')
+  // guardrail-exempt: negative-absence window verifying confirmed B does not clearOAuth
+  await sleep(80)
   assert.equal(gateway.state.hotStatus, 'oauth-auto', 'confirmed same-email B converges and keeps its VAPID subject')
   assert.equal(gateway.state.hotRequests.filter((body) => body?.clearOAuth === true).length, 0)
 
@@ -972,11 +982,11 @@ test('R5-01: same-email authorization key switch only converges the possible-app
   writePairingOAuth(file, accountC)
   gw.onGatewayPort(gateway.port, 1)
   assert.equal(
-    await waitFor(() => gateway.state.hotRequests.filter((body) => body?.vapidSubject === subject).length >= 3),
+    await waitFor(() => gateway.state.hotResponsesSent >= 3 && gateway.state.hotRequests.filter((body) => body?.vapidSubject === subject).length >= 3),
     true,
     'failed same-email confirmation is still attempted',
   )
-  await sleep(60)
+  await tick()
   assert.equal(gateway.state.hotStatus, 'oauth-auto', 'failed C confirmation leaves the previous subject applied')
   gateway.state.mode = '503'
   const accountCExpired = { ...accountC, expiresAt: now - 60_000, generation: 2 }

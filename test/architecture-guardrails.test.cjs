@@ -2688,6 +2688,264 @@ const PARAM_CLOCK_TEST_FILE = ['test', 'param-clock.test.cjs'].join('/')
 const MOCK_ORDER_BEFORE_TEST_FILE = ['test', 'mock-order-before.test.cjs'].join('/')
 const MOCK_ORDER_RESET_TEST_FILE = ['test', 'mock-order-reset.test.cjs'].join('/')
 const MOCK_ORDER_OK_TEST_FILE = ['test', 'mock-order-ok.test.cjs'].join('/')
+const BARE_SLEEP_FIXTURE_FILE = ['test', 'bare-sleep-fixture.test.cjs'].join('/')
+const NARROW_POLL_FIXTURE_FILE = ['test', 'narrow-poll-fixture.test.cjs'].join('/')
+
+// Per-file ratchet baseline for legacy bare fixed sleeps (await sleep / delay /
+// new Promise((r) => setTimeout(r, ms))). All refactored test files and any new
+// test file default to 0.
+const BARE_FIXED_SLEEP_BASELINE = Object.freeze({
+  'test/admin-routes.test.cjs': 27,
+  'test/cli-bootstrap.test.cjs': 11,
+  'test/cli-ipc.test.cjs': 2,
+  'test/cli-peer-commands.test.cjs': 3,
+  'test/cli-setup.test.cjs': 1,
+  'test/client-peer-routes.test.cjs': 1,
+  'test/desktop-onboarding.test.mjs': 3,
+  'test/fetch-route-intercept.test.cjs': 2,
+  'test/file-download.test.mjs': 1,
+  'test/gateway-hardening.test.cjs': 1,
+  'test/gateway.test.cjs': 1,
+  'test/hosted-gateway-gating.test.cjs': 1,
+  'test/hosted-tls-security.test.cjs': 1,
+  'test/intercept-core.test.cjs': 3,
+  'test/mobile-workspace-remote.test.mjs': 1,
+  'test/oauth-renewal-experiment.test.cjs': 1,
+  'test/peer-arq.test.cjs': 6,
+  'test/peer-ws-client.test.cjs': 6,
+  'test/plugin-route-intercept-v2.test.cjs': 2,
+  'test/plugin-route-intercept.test.cjs': 1,
+  'test/push-policy.test.cjs': 2,
+  'test/relay-e2e.test.cjs': 1,
+  'test/relay-server.test.cjs': 8,
+  'test/relay-stream.test.cjs': 14,
+  'test/remote-workspace-sidebar.test.mjs': 1,
+  'test/remote-workspace-visibility.test.mjs': 4,
+  'test/role-wiring.test.cjs': 1,
+  'test/wizard-ui.test.mjs': 6,
+  'gateway-server/test/peer-client-e2e.test.mjs': 3,
+  'gateway-server/test/peer-hub.test.mjs': 6,
+  'gateway-server/test/pg-integration.test.mjs': 1,
+  'gateway-server/test/resilience-p0.test.mjs': 3,
+  'gateway-server/test/store.test.mjs': 1,
+  'gateway-server/test/update.test.mjs': 1,
+})
+
+function hasGuardrailExemptComment(lines, line1) {
+  const cur = lines[line1 - 1] ?? ''
+  const prev = lines[line1 - 2] ?? ''
+  return SHORT_REAL_DEADLINE_GUARD_MARKER_RE.test(cur) || SHORT_REAL_DEADLINE_GUARD_MARKER_RE.test(prev)
+}
+
+function setTimeoutPromiseMs(expr) {
+  const cur = unwrapParens(expr)
+  if (cur === undefined || !ts.isNewExpression(cur)) return null
+  if (!ts.isIdentifier(cur.expression) || cur.expression.text !== 'Promise') return null
+  if (!cur.arguments || cur.arguments.length !== 1) return null
+  const cb = unwrapParens(cur.arguments[0])
+  if (cb === undefined || (!ts.isArrowFunction(cb) && !ts.isFunctionExpression(cb))) return null
+  if (cb.parameters.length < 1 || !ts.isIdentifier(cb.parameters[0].name)) return null
+  const resolveName = cb.parameters[0].name.text
+  let foundMs = null
+  const checkCall = (call) => {
+    const target = unwrapParens(call)
+    if (target === undefined || !ts.isCallExpression(target)) return
+    if (!ts.isIdentifier(target.expression) || target.expression.text !== 'setTimeout') return
+    if (target.arguments.length >= 2) {
+      const arg0 = unwrapParens(target.arguments[0])
+      if (arg0 !== undefined && ts.isIdentifier(arg0) && arg0.text === resolveName) {
+        const ms = numericLiteralValue(target.arguments[1])
+        foundMs = ms === null ? -1 : ms
+      }
+    }
+  }
+  if (ts.isBlock(cb.body)) {
+    if (cb.body.statements.length === 1 && ts.isExpressionStatement(cb.body.statements[0])) {
+      checkCall(cb.body.statements[0].expression)
+    }
+  } else {
+    checkCall(cb.body)
+  }
+  return foundMs
+}
+
+function fixedSleepAwaitMs(awaitNode) {
+  const expr = unwrapParens(awaitNode.expression)
+  if (expr === undefined) return null
+  if (ts.isCallExpression(expr) && ts.isIdentifier(expr.expression)) {
+    const name = expr.expression.text
+    if ((name === 'sleep' || name === 'delay') && expr.arguments.length >= 1) {
+      const ms = numericLiteralValue(expr.arguments[0])
+      return ms === null ? -1 : ms
+    }
+  }
+  return setTimeoutPromiseMs(expr)
+}
+
+function isInsideWaitHelperDefinition(node) {
+  let cur = node.parent
+  while (cur !== undefined) {
+    if (ts.isFunctionDeclaration(cur) && cur.name !== undefined && /^(waitFor|waitTick|sleep|delay)$/.test(cur.name.text)) {
+      return true
+    }
+    if (
+      (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur))
+      && cur.parent !== undefined
+      && ts.isVariableDeclaration(cur.parent)
+      && ts.isIdentifier(cur.parent.name)
+      && /^(waitFor|waitTick|sleep|delay)$/.test(cur.parent.name.text)
+    ) {
+      return true
+    }
+    cur = cur.parent
+  }
+  return false
+}
+
+function isPollingLoopNode(loop) {
+  if (ts.isWhileStatement(loop)) return true
+  if (!ts.isForStatement(loop)) return false
+  if (
+    loop.condition !== undefined
+    && ts.isBinaryExpression(unwrapParens(loop.condition))
+    && unwrapParens(loop.condition).operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+  ) return true
+  let hasEarlyExit = false
+  const visit = (child) => {
+    if (ts.isBreakStatement(child) || ts.isReturnStatement(child)) hasEarlyExit = true
+    ts.forEachChild(child, visit)
+  }
+  ts.forEachChild(loop.statement, visit)
+  return hasEarlyExit
+}
+
+function isInsidePollingLoop(node) {
+  let cur = node.parent
+  while (cur !== undefined) {
+    if ((ts.isForStatement(cur) || ts.isWhileStatement(cur)) && isPollingLoopNode(cur)) return true
+    cur = cur.parent
+  }
+  return false
+}
+
+function scanBareFixedSleeps(files) {
+  const findings = new Map()
+  for (const { file, text } of files) {
+    const { sf, lines } = parseTestHygieneSource(file, text)
+    const fileFindings = []
+    const visit = (node) => {
+      if (ts.isAwaitExpression(node)) {
+        const ms = fixedSleepAwaitMs(node)
+        if (ms !== null && !isInsideWaitHelperDefinition(node) && !isInsidePollingLoop(node)) {
+          const line = lineOf(sf, node)
+          if (!hasGuardrailExemptComment(lines, line)) {
+            fileFindings.push({ line, ms })
+          }
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+    if (fileFindings.length > 0) findings.set(file, fileFindings)
+  }
+  return findings
+}
+
+function enforceBareFixedSleepRatchet(files, baseline = BARE_FIXED_SLEEP_BASELINE) {
+  const findings = scanBareFixedSleeps(files)
+  const offenders = []
+  for (const [file, items] of findings.entries()) {
+    const allowed = baseline[file] ?? 0
+    if (items.length > allowed) {
+      const sampleLines = items.slice(0, 5).map(({ line }) => `${file}:${line}`).join(', ')
+      offenders.push(
+        `${file} 发现 ${items.length} 处裸固定等待（基线上限 ${allowed}，示例：${sampleLines}）：`
+        + `请改用 test/helpers/wait.cjs 的 waitFor(...) 或事件/回调钩子；若为负向断言或模拟延迟，请在同行或前一行注明 // guardrail-exempt: <原因>。`,
+      )
+    }
+  }
+  return offenders
+}
+
+function extractPollingLoopBound(condition) {
+  let bound = null
+  const visit = (node) => {
+    const cur = unwrapParens(node)
+    if (cur === undefined || !ts.isBinaryExpression(cur)) return
+    const op = cur.operatorToken.kind
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      visit(cur.left)
+      visit(cur.right)
+    } else if (op === ts.SyntaxKind.LessThanToken || op === ts.SyntaxKind.LessThanEqualsToken) {
+      const v = numericLiteralValue(cur.right)
+      if (v !== null) bound = v
+    }
+  }
+  visit(condition)
+  return bound
+}
+
+function scanNarrowPollingCaps(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    const { sf, lines } = parseTestHygieneSource(file, text)
+    const visit = (node) => {
+      if (
+        ts.isCallExpression(node)
+        && ts.isIdentifier(node.expression)
+        && node.expression.text === 'waitFor'
+        && node.arguments.length >= 2
+      ) {
+        const arg1 = unwrapParens(node.arguments[1])
+        let timeoutMs = numericLiteralValue(arg1)
+        if (timeoutMs === null && arg1 !== undefined && ts.isObjectLiteralExpression(arg1)) {
+          for (const prop of arg1.properties) {
+            if (
+              ts.isPropertyAssignment(prop)
+              && getPropertyNameText(prop.name) === 'timeoutMs'
+            ) {
+              timeoutMs = numericLiteralValue(prop.initializer)
+            }
+          }
+        }
+        if (timeoutMs !== null && timeoutMs < 500) {
+          const line = lineOf(sf, node)
+          if (!hasGuardrailExemptComment(lines, line)) {
+            offenders.push(
+              `${file}:${line} waitFor timeoutMs=${timeoutMs} 小于 500ms：CI 负载抖动下极易提前超时，`
+              + `请设为 >=500（推荐默认 2000-3000ms），或注明 // guardrail-exempt: <原因>。`,
+            )
+          }
+        }
+      } else if (ts.isForStatement(node) && isPollingLoopNode(node) && node.condition !== undefined) {
+        const bound = extractPollingLoopBound(node.condition)
+        if (bound !== null) {
+          let stepMs = null
+          const findSleep = (child) => {
+            if (ts.isAwaitExpression(child)) {
+              const ms = fixedSleepAwaitMs(child)
+              if (ms !== null && ms > 0) stepMs = ms
+            }
+            ts.forEachChild(child, findSleep)
+          }
+          findSleep(node.statement)
+          if (stepMs !== null && bound * stepMs < 500) {
+            const line = lineOf(sf, node)
+            if (!hasGuardrailExemptComment(lines, line)) {
+              offenders.push(
+                `${file}:${line} 轮询循环上限 ${bound}x${stepMs}ms=${bound * stepMs}ms 小于 500ms：`
+                + `请改用 test/helpers/wait.cjs 的 waitFor(..., { timeoutMs: 2000 })，或提高上限至 >=500ms。`,
+              )
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
 
 test('⑰ test robustness: short real deadlines, narrow close budgets, and unguarded POSIX mode assertions', () => {
   const pastShortDeadline = [
@@ -2837,6 +3095,51 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
     'valid compound win32 guards must pass',
   )
 
+  const bareSleepDetected = enforceBareFixedSleepRatchet([
+    {
+      file: BARE_SLEEP_FIXTURE_FILE,
+      text: "test('bare sleeps', async () => {\n  await sleep(50)\n  await delay(30)\n  await new Promise((r) => setTimeout(r, 80))\n})\n",
+    },
+  ], {})
+  assert.equal(bareSleepDetected.length, 1, 'expected bare sleep ratchet to catch unexempted sleeps: ' + JSON.stringify(bareSleepDetected))
+  assert.ok(bareSleepDetected[0].includes(BARE_SLEEP_FIXTURE_FILE) && bareSleepDetected[0].includes('3'))
+  assert.deepEqual(
+    enforceBareFixedSleepRatchet([
+      {
+        file: BARE_SLEEP_FIXTURE_FILE,
+        text: "async function waitFor(fn) {\n  await new Promise((r) => setTimeout(r, 10))\n}\ntest('ok', async () => {\n  await new Promise(setImmediate)\n  await sleep(30) // guardrail-exempt: negative assertion\n})\n",
+      },
+    ], {}),
+    [],
+    'waitFor helpers, setImmediate yields, and guardrail-exempt sleeps must pass',
+  )
+  assert.deepEqual(
+    enforceBareFixedSleepRatchet([
+      { file: BARE_SLEEP_FIXTURE_FILE, text: "test('legacy', async () => {\n  await sleep(20)\n})\n" },
+    ], { [BARE_SLEEP_FIXTURE_FILE]: 1 }),
+    [],
+    'legacy files at or below baseline must pass the ratchet',
+  )
+
+  const narrowPollDetected = scanNarrowPollingCaps([
+    {
+      file: NARROW_POLL_FIXTURE_FILE,
+      text: "test('narrow', async () => {\n  await waitFor(() => ready, 250)\n  await waitFor(() => ready, { timeoutMs: 300 })\n  for (let i = 0; i < 40 && !ready; i += 1) await sleep(10)\n})\n",
+    },
+  ])
+  assert.equal(narrowPollDetected.length, 3, 'expected narrow polling cap scanner to catch all 3 patterns: ' + JSON.stringify(narrowPollDetected))
+  assert.ok(narrowPollDetected.every((line) => line.includes(NARROW_POLL_FIXTURE_FILE)))
+  assert.deepEqual(
+    scanNarrowPollingCaps([
+      {
+        file: NARROW_POLL_FIXTURE_FILE,
+        text: "test('wide', async () => {\n  await waitFor(() => ready, 2000)\n  await waitFor(() => ready, { timeoutMs: 500 })\n  for (let i = 0; i < 100 && !ready; i += 1) await sleep(10)\n  // guardrail-exempt: intentional short timeout test\n  await waitFor(() => ready, { timeoutMs: 100 })\n})\n",
+      },
+    ]),
+    [],
+    'polling caps >= 500ms and guardrail-exempt waits must pass',
+  )
+
   const inputs = testHygieneScanInputs()
   const shortOffenders = scanShortRealDeadlines(inputs)
   assert.deepEqual(shortOffenders, [], '发现小于 100ms 的真实墙钟微期限：\n  ' + shortOffenders.join('\n  '))
@@ -2844,6 +3147,10 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
   assert.deepEqual(budgetOffenders, [], '发现小于 300ms 的关停预算：\n  ' + budgetOffenders.join('\n  '))
   const modeOffenders = scanBarePosixModeAssertions(inputs)
   assert.deepEqual(modeOffenders, [], '发现缺少 win32 平台守卫的 POSIX 权限位断言：\n  ' + modeOffenders.join('\n  '))
+  const bareSleepOffenders = enforceBareFixedSleepRatchet(inputs)
+  assert.deepEqual(bareSleepOffenders, [], '发现超出基线的裸固定等待：\n  ' + bareSleepOffenders.join('\n  '))
+  const narrowPollOffenders = scanNarrowPollingCaps(inputs)
+  assert.deepEqual(narrowPollOffenders, [], '发现小于 500ms 的窄轮询超时上限：\n  ' + narrowPollOffenders.join('\n  '))
 })
 
 // ---------------------------------------------------------------------------

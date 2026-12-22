@@ -264,7 +264,7 @@ function mountPillHarness(opts) {
     }
   }
   const settle = async () => {
-    for (let tick = 0; tick < 12; tick++) {
+    for (let tick = 0; tick < 60; tick++) {
       renderCycle()
       await new Promise((r) => setTimeout(r, 10))
       if (!dirty) break

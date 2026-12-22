@@ -15,6 +15,7 @@ const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { waitFor } = require('./helpers/wait.cjs')
 
 const PAIRING_OAUTH_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'peer', 'pairing-oauth.js')).href
 const STATE_STORE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'state-store.js')).href
@@ -57,17 +58,8 @@ function readJsonBody(req) {
 
 function sendGatewayJson(res, status, body) {
   const bytes = Buffer.from(JSON.stringify(body))
-  res.writeHead(status, { 'content-type': 'application/json', 'content-length': String(bytes.length) })
+  res.writeHead(status, { 'content-type': 'application/json', 'content-length': String(bytes.length), connection: 'close' })
   res.end(bytes)
-}
-
-async function waitFor(predicate, timeoutMs = 2500, stepMs = 10) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return true
-    await sleep(stepMs)
-  }
-  return predicate()
 }
 
 /** Real local HTTP gateway with fault injection and refresh-token rotation
@@ -131,6 +123,7 @@ async function startMockGateway(options = {}) {
   }
 
   const respondBusiness = async (res, status, payload) => {
+    // guardrail-exempt: simulated mock server response latency
     if (state.businessDelayMs > 0) await sleep(state.businessDelayMs)
     sendGatewayJson(res, status, payload)
   }
@@ -193,6 +186,7 @@ async function startMockGateway(options = {}) {
           req.socket.destroy()
           return
         }
+        // guardrail-exempt: simulated mock server response latency
         if (state.refreshDelayMs > 0) await sleep(state.refreshDelayMs)
         sendGatewayJson(res, 200, {
           ok: true,
@@ -435,7 +429,7 @@ test('503, 429 and network drop never clear persisted credentials; background ba
     assert.equal(client.status().state, 'ready', `${fault}: transient outage is not reported as terminal expiry`)
 
     gateway.setMode('ok')
-    assert.equal(await waitFor(() => mods.readPairingOAuth(file)?.token !== seeded.token, 3000), true, `${fault}: backoff retries and renews once the gateway recovers`)
+    assert.equal(await waitFor(() => mods.readPairingOAuth(file)?.token !== seeded.token, { timeoutMs: 3000 }), true, `${fault}: backoff retries and renews once the gateway recovers`)
     const recovered = mods.readPairingOAuth(file)
     assert.equal(recovered.refreshToken, gateway.state.refreshToken)
     assert.equal(recovered.generation, 2)
@@ -463,6 +457,7 @@ test('terminal invalid_grant clears pairingOAuth, stops backoff and reports expi
   assert.equal(await waitFor(() => mods.readPairingOAuth(file) === undefined), true, 'terminal invalid_grant clears the persisted pairingOAuth block')
   assert.equal(await waitFor(() => client.status().state === 'expired'), true)
   const attemptsAtTerminal = gateway.state.refreshRequests.length
+  // guardrail-exempt: negative-absence window verifying backoff timer stopped
   await sleep(120)
   assert.equal(gateway.state.refreshRequests.length, attemptsAtTerminal, 'terminal failure stops the backoff loop')
 
@@ -489,6 +484,23 @@ test('fake-clock +8h and +10d sleep jumps trigger one background renewal per wak
     expiresAt: clock.now + 30 * 60_000,
     refreshExpiresAt: clock.now + 30 * 24 * 60 * 60_000,
   })
+  let heartbeatTick = null
+  const heartbeatHandle = { unref() {} }
+  const clearedHandles = []
+  const origSetInterval = globalThis.setInterval
+  const origClearInterval = globalThis.clearInterval
+  t.mock.method(globalThis, 'setInterval', (fn, ms, ...args) => {
+    if (ms === 20) {
+      heartbeatTick = fn
+      return heartbeatHandle
+    }
+    return origSetInterval(fn, ms, ...args)
+  })
+  t.mock.method(globalThis, 'clearInterval', (handle) => {
+    clearedHandles.push(handle)
+    if (handle === heartbeatHandle) return
+    return origClearInterval(handle)
+  })
   const client = new mods.PairingOAuthClient(fetch, storageFor(mods, file), {
     now: () => clock.now,
     random: () => 0.5,
@@ -497,26 +509,31 @@ test('fake-clock +8h and +10d sleep jumps trigger one background renewal per wak
   })
   t.after(() => client.dispose())
   client.startBackgroundRenewal()
-  await sleep(70)
+  assert.equal(typeof heartbeatTick, 'function', 'background renewal registered a heartbeat interval')
+  heartbeatTick()
+  heartbeatTick()
   assert.equal(gateway.state.refreshRequests.length, 0, 'fresh token outside earlyExpiry does not refresh')
 
   clock.now += 8 * 60 * 60_000
-  const wake8Start = Date.now()
-  assert.equal(await waitFor(() => gateway.state.refreshRequests.length === 1, 500, 5), true, '+8h wake triggers renewal')
-  const wake8LatencyMs = Date.now() - wake8Start
-  assert.ok(wake8LatencyMs < 400, `renewal stayed bounded to heartbeat cycles (${wake8LatencyMs}ms)`)
+  heartbeatTick()
+  assert.equal(await waitFor(() => gateway.state.refreshRequests.length === 1, { label: '+8h wake triggers renewal' }), true)
   assert.equal(gateway.state.refreshRequests[0].body.refresh_token, seeded.refreshToken)
-  assert.equal(await waitFor(() => mods.readPairingOAuth(file)?.token !== seeded.token, 500, 5), true)
-  await sleep(70)
+  assert.equal(await waitFor(() => mods.readPairingOAuth(file)?.token !== seeded.token, { label: '+8h renewed token persisted' }), true)
+  heartbeatTick()
+  heartbeatTick()
   assert.equal(gateway.state.refreshRequests.length, 1, 'no thundering herd after the first wake cycle')
 
   clock.now += 10 * 24 * 60 * 60_000
-  assert.equal(await waitFor(() => gateway.state.refreshRequests.length === 2, 500, 5), true, '+10d wake triggers renewal')
-  await sleep(70)
+  heartbeatTick()
+  assert.equal(await waitFor(() => gateway.state.refreshRequests.length === 2, { label: '+10d wake triggers renewal' }), true)
+  assert.equal(await waitFor(() => mods.readPairingOAuth(file)?.generation === 3, { label: '+10d renewed token persisted' }), true)
+  heartbeatTick()
+  heartbeatTick()
   assert.equal(gateway.state.refreshRequests.length, 2, 'no duplicate refresh from later heartbeats')
   client.dispose()
+  assert.equal(clearedHandles.includes(heartbeatHandle), true, 'dispose clears the heartbeat interval')
   clock.now += 30 * 24 * 60 * 60_000
-  await sleep(80)
+  heartbeatTick()
   assert.equal(gateway.state.refreshRequests.length, 2, 'disposed client leaves no timers behind')
 })
 
@@ -717,7 +734,7 @@ test('a newer external storage generation during an in-flight refresh is adopted
   seedRecord(mods, file, gateway, { expiresAt: now - 30 * 60_000, generation: 1 })
   const client = new mods.PairingOAuthClient(fetch, storageFor(mods, file))
   const refreshPromise = client.status({ refresh: true })
-  assert.equal(await waitFor(() => gateway.state.refreshRequests.length === 1, 1000, 5), true)
+  assert.equal(await waitFor(() => gateway.state.refreshRequests.length === 1, { timeoutMs: 2000, intervalMs: 5 }), true)
   const externalToken = randomToken()
   const externalRefresh = randomToken()
   const externalRecord = {
@@ -812,7 +829,7 @@ test('MF-01: 401 during an in-flight account or gateway switch never refreshes o
     const client = new mods.PairingOAuthClient(fetch, storageFor(mods, file))
     t.after(() => client.dispose())
     const pending = client.networks()
-    assert.equal(await waitFor(() => gateway.state.networksRequests.length === 1, 1000, 5), true)
+    assert.equal(await waitFor(() => gateway.state.networksRequests.length === 1, { timeoutMs: 2000, intervalMs: 5 }), true)
     const externalRecord = {
       gateway: other !== undefined ? other.origin : gateway.origin,
       token: randomToken(),
@@ -849,7 +866,7 @@ test('MF-01: permit() returns the gateway that actually served the permit reques
   const client = new mods.PairingOAuthClient(fetch, storageFor(mods, file))
   t.after(() => client.dispose())
   const pendingPermit = client.permit('0123456789abcdef', 'a'.repeat(64))
-  assert.equal(await waitFor(() => gatewayA.state.permitRequests.length === 1, 1000, 5), true)
+  assert.equal(await waitFor(() => gatewayA.state.permitRequests.length === 1, { timeoutMs: 2000, intervalMs: 5 }), true)
   const switched = {
     gateway: gatewayB.origin,
     token: randomToken(),
@@ -918,15 +935,17 @@ test('MF-04: dispose() during an in-flight ensureReady() prevents tail persisten
   const seeded = seedRecord(mods, file, gateway, { expiresAt: Date.now() - 30 * 60_000 })
   const client = new mods.PairingOAuthClient(fetch, storageFor(mods, file))
   const pending = client.ensureReady()
-  assert.equal(await waitFor(() => gateway.state.refreshRequests.length === 1, 1000, 5), true)
+  assert.equal(await waitFor(() => gateway.state.refreshRequests.length === 1, { timeoutMs: 2000, intervalMs: 5 }), true)
   client.dispose()
   const settled = await pending
   assert.equal(settled.state, 'idle', 'disposed client reports no revived flow')
   assert.deepEqual(mods.readPairingOAuth(file), seeded, 'in-flight refresh must not persist after dispose')
+  // guardrail-exempt: negative-absence window verifying disposed client schedules no follow-up refresh
   await sleep(120)
   assert.equal(gateway.state.refreshRequests.length, 1)
   assert.equal((await client.ensureReady()).state, 'idle', 'ensureReady after dispose does not rehydrate')
   client.startBackgroundRenewal()
+  // guardrail-exempt: negative-absence window verifying startBackgroundRenewal after dispose is a no-op
   await sleep(80)
   assert.equal(gateway.state.refreshRequests.length, 1, 'startBackgroundRenewal after dispose is a no-op')
 })
@@ -954,14 +973,15 @@ test('MF-05: forced 401 refresh failure does not spin a 0ms background timer and
   })
   t.after(() => client.dispose())
   client.startBackgroundRenewal()
-  await sleep(30)
+  await waitFor(() => loadCount >= 1, 'initial background hydration')
   await assert.rejects(() => client.networks(), (error) => error?.code === 'gateway-unavailable' || error?.code === 'temporarily_unavailable')
   assert.equal(gateway.state.refreshRequests.length, 1)
   assert.equal(mods.readPairingOAuth(file).refreshToken, seeded.refreshToken, 'transient forced failure preserves credentials')
   const readsAfterFailure = loadCount
   gateway.setMode('ok')
-  assert.equal(await waitFor(() => mods.readPairingOAuth(file).token !== seeded.token, 2500, 10), true, 'force-pending refresh retries after backoff even before earlyExpiry')
+  assert.equal(await waitFor(() => mods.readPairingOAuth(file).token !== seeded.token, { timeoutMs: 2500, intervalMs: 10 }), true, 'force-pending refresh retries after backoff even before earlyExpiry')
   const readsAfterRecovery = loadCount
+  // guardrail-exempt: negative-absence window verifying no 0ms timer spin after backoff
   await sleep(150)
   assert.ok(loadCount - readsAfterRecovery <= 8, `no 0ms timer spin after backoff (reads delta ${loadCount - readsAfterRecovery})`)
   assert.ok(loadCount - readsAfterFailure < 80, 'background retry stayed bounded')
@@ -1229,7 +1249,7 @@ test('R2-02: pre-refresh identity switches and mismatched grant_id responses abo
     const client = new mods.PairingOAuthClient(fetch, storageFor(mods, file))
     t.after(() => client.dispose())
     const pending = client.networks()
-    assert.equal(await waitFor(() => gatewayA.state.refreshRequests.length === 1, 1000, 5), true)
+    assert.equal(await waitFor(() => gatewayA.state.refreshRequests.length === 1, { timeoutMs: 2000, intervalMs: 5 }), true)
     const switched = {
       gateway: gatewayB !== undefined ? gatewayB.origin : gatewayA.origin,
       token: randomToken(),

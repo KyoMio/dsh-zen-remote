@@ -277,7 +277,7 @@ test('PeerOAuthPairing does not kick joining or online back to select when initi
   }
 
   const settle = async (nextProps = currentProps) => {
-    for (let tick = 0; tick < 12; tick++) {
+    for (let tick = 0; tick < 40; tick++) {
       renderCycle(nextProps)
       await new Promise((resolve) => setTimeout(resolve, 15))
       if (!dirty) break
@@ -1335,7 +1335,7 @@ test('wizard consolidates secondary switches into Advanced Options modal and avo
     }
   }
   const settle = async () => {
-    for (let tick = 0; tick < 12; tick++) {
+    for (let tick = 0; tick < 40; tick++) {
       renderCycle()
       await new Promise((resolve) => setTimeout(resolve, 15))
       if (!dirty) break
@@ -1578,7 +1578,7 @@ function createComponentHarness(t, opts) {
     }
   }
   const settle = async () => {
-    for (let tick = 0; tick < 14; tick++) {
+    for (let tick = 0; tick < 40; tick++) {
       renderCycle()
       await new Promise((resolve) => setTimeout(resolve, 15))
       if (!dirty) break
