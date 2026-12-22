@@ -20,12 +20,21 @@ import {
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { SqliteStore } from '../dist/store/sqlite-store.js';
 import { PgStore } from '../dist/store/pg-store.js';
+import { deriveHostedRouteId } from '../dist/pwa-tunnel/domain.js';
 import {
   DEFAULT_ADVANCED_TUNING,
   mergeAndValidateAdvancedTuning,
   parseStoredAdvancedTuning,
 } from '../dist/store/advanced-tuning.js';
-import { decideJoinAttempt, StoreError } from '../dist/store/types.js';
+import {
+  DEFAULT_GROUP_CODE,
+  DEFAULT_GROUP_ID,
+  DEFAULT_GROUP_NAME,
+  buildSyntheticDefaultGroup,
+  decideJoinAttempt,
+  resolveEffectiveGroupFromMap,
+  StoreError,
+} from '../dist/store/types.js';
 import { gatewayLeaveMessage, verifyGatewayLeaveSignature } from '../dist/peer-hub/peer-crypto.js';
 import { TENANT_HASH } from './helpers/fixtures.mjs';
 import { exerciseRelayLedger } from './helpers/relay-ledger.mjs';
@@ -2316,6 +2325,767 @@ describe('Slice 1 advancedTuning store persistence & validation', () => {
     } finally {
       await s2.close();
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('hosted_route_id persistence, backfill, and index query plan', () => {
+  const BACKFILL_SELECT_SQL =
+    'SELECT network_id, node_id FROM network_members WHERE hosted_route_id IS NULL ORDER BY network_id, node_id LIMIT $1 FOR UPDATE';
+  const BACKFILL_UPDATE_SQL =
+    'UPDATE network_members AS m SET hosted_route_id = v.hosted_route_id FROM unnest($1::text[], $2::text[], $3::text[]) AS v(network_id, node_id, hosted_route_id) WHERE m.network_id = v.network_id AND m.node_id = v.node_id AND m.hosted_route_id IS NULL';
+
+  function createBackfillStore(initialRows) {
+    const members = initialRows.map((row) => ({ ...row }));
+    members.sort((a, b) => a.network_id.localeCompare(b.network_id) || a.node_id.localeCompare(b.node_id));
+    const statements = [];
+    const store = new PgStore(async (sql, params = []) => {
+      const compact = sql.replace(/\s+/g, ' ').trim();
+      statements.push({ sql: compact, params });
+      if (/^(BEGIN|COMMIT|ROLLBACK)$/i.test(compact)) return { rows: [] };
+      if (compact === BACKFILL_SELECT_SQL) {
+        assert.equal(params.length, 1);
+        assert.ok(Number.isInteger(params[0]) && params[0] > 0);
+        const pending = members.filter((m) => m.hosted_route_id === null).slice(0, params[0]);
+        return { rows: pending.map((m) => ({ network_id: m.network_id, node_id: m.node_id })) };
+      }
+      if (compact === BACKFILL_UPDATE_SQL) {
+        const [networkIds, nodeIds, routeIds] = params;
+        assert.ok(Array.isArray(networkIds) && Array.isArray(nodeIds) && Array.isArray(routeIds));
+        assert.equal(networkIds.length, nodeIds.length);
+        assert.equal(networkIds.length, routeIds.length);
+        for (let i = 0; i < networkIds.length; i += 1) {
+          const member = members.find((m) => m.network_id === networkIds[i] && m.node_id === nodeIds[i]);
+          assert.ok(member, `UPDATE references unknown member ${networkIds[i]}/${nodeIds[i]}`);
+          assert.equal(routeIds[i], deriveHostedRouteId(networkIds[i], nodeIds[i]));
+          if (member.hosted_route_id === null) member.hosted_route_id = routeIds[i];
+        }
+        return { rows: [] };
+      }
+      throw new Error(`unexpected SQL in backfill test: ${compact}`);
+    });
+    return { store, members, statements };
+  }
+
+  test('EXPLAIN QUERY PLAN uses idx_members_hosted_route_id instead of full table scan', async () => {
+    const store = new SqliteStore();
+    try {
+      const queries = [
+        "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = ? AND status <> 'revoked' LIMIT 1",
+        "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = ? AND status <> 'revoked' AND pwa_subdomain IS NULL LIMIT 1",
+      ];
+      for (const sql of queries) {
+        const plan = store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all('0123456789abcdef');
+        const details = plan.map((row) => String(row.detail)).join('\n');
+        assert.match(details, /SEARCH network_members USING INDEX idx_members_hosted_route_id/);
+        assert.doesNotMatch(details, /SCAN network_members/);
+      }
+
+      const indexes = store.db.prepare('PRAGMA index_list(network_members)').all();
+      const routeIdx = indexes.find((idx) => idx.name === 'idx_members_hosted_route_id');
+      assert.ok(routeIdx, 'idx_members_hosted_route_id must exist');
+      assert.equal(routeIdx.unique, 0, 'idx_members_hosted_route_id must be non-unique');
+    } finally {
+      await store.close();
+    }
+  });
+
+  test('SQLite legacy migration backfills hosted_route_id idempotently and preserves lookup semantics across statuses', async () => {
+    const dir = tmpDir('hosted-route-migrate');
+    const dbPath = path.join(dir, 'legacy.sqlite');
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE system_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE users (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE networks (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        admission_mode TEXT NOT NULL,
+        join_key_enc TEXT NOT NULL,
+        max_peers INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE network_members (
+        network_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        name TEXT,
+        note TEXT,
+        pwa_subdomain TEXT,
+        status TEXT NOT NULL,
+        public_key_hex TEXT NOT NULL,
+        candidate_public_key_hex TEXT,
+        device_role TEXT,
+        last_ip TEXT,
+        nat_type TEXT NOT NULL DEFAULT 'unknown',
+        cumulative_relay_bytes INTEGER NOT NULL DEFAULT 0,
+        last_seen_at TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (network_id, node_id)
+      );
+    `);
+    legacy.prepare("INSERT INTO users VALUES ('u1', 'u1@local', 'hash', 'admin', 1, '2026-01-01T00:00:00Z')").run();
+    legacy.prepare("INSERT INTO networks VALUES ('net-legacy', 'u1', 'Legacy', 'both', 'enc', 16, '2026-01-01T00:00:00Z')").run();
+
+    const seeded = [
+      { nodeId: '10000001', name: 'Pending', status: 'pending', pwaSubdomain: null },
+      { nodeId: '10000002', name: 'Authorized', status: 'authorized', pwaSubdomain: null },
+      { nodeId: '10000003', name: 'Paused', status: 'paused', pwaSubdomain: null },
+      { nodeId: '10000004', name: 'Mismatch', status: 'mismatch', pwaSubdomain: null },
+      { nodeId: '10000005', name: 'Revoked', status: 'revoked', pwaSubdomain: null },
+      { nodeId: '10000006', name: 'Custom', status: 'authorized', pwaSubdomain: 'studio' },
+    ];
+    const insert = legacy.prepare(
+      "INSERT INTO network_members VALUES ('net-legacy', ?, ?, NULL, ?, ?, 'pk', NULL, 'member', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')",
+    );
+    for (const row of seeded) {
+      insert.run(row.nodeId, row.name, row.pwaSubdomain, row.status);
+    }
+    legacy.close();
+
+    const s1 = new SqliteStore({ path: dbPath });
+    try {
+      const stored = s1.db
+        .prepare('SELECT node_id, hosted_route_id FROM network_members WHERE network_id = ? ORDER BY node_id')
+        .all('net-legacy');
+      assert.equal(stored.length, seeded.length);
+      for (const row of stored) {
+        assert.equal(row.hosted_route_id, deriveHostedRouteId('net-legacy', String(row.node_id)));
+      }
+
+      for (const row of seeded) {
+        const routeId = deriveHostedRouteId('net-legacy', row.nodeId);
+        const byRoute = await s1.findMemberByHostedRouteId(`  ${routeId.toUpperCase()}  `);
+        const byAutoLabel = await s1.findMemberByPwaLabel(`  D-${routeId.toUpperCase()} `);
+        if (row.status === 'revoked') {
+          assert.equal(byRoute, null);
+          assert.equal(byAutoLabel, null);
+        } else {
+          const expected = {
+            networkId: 'net-legacy',
+            nodeId: row.nodeId,
+            status: row.status,
+            name: row.name,
+            pwaSubdomain: row.pwaSubdomain,
+          };
+          assert.deepEqual(byRoute, expected);
+          if (row.pwaSubdomain === null) {
+            assert.deepEqual(byAutoLabel, expected);
+          } else {
+            assert.equal(byAutoLabel, null);
+            assert.deepEqual(await s1.findMemberByPwaLabel(' STUDIO '), expected);
+          }
+        }
+      }
+      assert.equal(await s1.findMemberByHostedRouteId('not-a-hex-route'), null);
+      assert.equal(await s1.findMemberByPwaLabel('   '), null);
+    } finally {
+      await s1.close();
+    }
+
+    // Reopening must be idempotent and leave all hosted_route_id values intact.
+    const s2 = new SqliteStore({ path: dbPath });
+    try {
+      const nullCount = s2.db
+        .prepare('SELECT COUNT(*) AS n FROM network_members WHERE hosted_route_id IS NULL')
+        .get();
+      assert.equal(Number(nullCount.n), 0);
+      const authRoute = deriveHostedRouteId('net-legacy', '10000002');
+      assert.equal((await s2.findMemberByHostedRouteId(authRoute))?.nodeId, '10000002');
+    } finally {
+      await s2.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('PgStore initSchema backfills NULL hosted_route_id rows idempotently and uses indexed queries', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(`
+        CREATE TABLE network_members (
+          network_id TEXT NOT NULL,
+          node_id TEXT NOT NULL,
+          name TEXT,
+          note TEXT,
+          pwa_subdomain TEXT,
+          hosted_route_id TEXT,
+          status TEXT NOT NULL,
+          public_key_hex TEXT NOT NULL,
+          candidate_public_key_hex TEXT,
+          device_role TEXT,
+          last_ip TEXT,
+          nat_type TEXT NOT NULL DEFAULT 'unknown',
+          cumulative_relay_bytes INTEGER NOT NULL DEFAULT 0,
+          last_seen_at TEXT,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (network_id, node_id)
+        );
+      `);
+      db.prepare(
+        "INSERT INTO network_members VALUES ('net-pg', 'aa112233', 'Alpha', NULL, NULL, NULL, 'authorized', 'pk1', NULL, 'owner', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')",
+      ).run();
+      db.prepare(
+        "INSERT INTO network_members VALUES ('net-pg', 'bb112233', 'Revoked', NULL, NULL, NULL, 'revoked', 'pk2', NULL, 'member', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')",
+      ).run();
+
+      const executedSql = [];
+      const pg = new PgStore(async (sql, params = []) => {
+        executedSql.push(sql);
+        const trimmed = sql.trim();
+        if (/^(BEGIN|COMMIT|ROLLBACK)$/i.test(trimmed)) return { rows: [] };
+        if (/^CREATE INDEX IF NOT EXISTS idx_members_hosted_route_id/i.test(trimmed)) {
+          db.exec(trimmed);
+          return { rows: [] };
+        }
+        if (/^UPDATE network_members AS m\s+SET hosted_route_id = v\.hosted_route_id\s+FROM unnest\(\$1::text\[\], \$2::text\[\], \$3::text\[\]\)/i.test(trimmed)) {
+          const [networkIds, nodeIds, routeIds] = params;
+          assert.equal(networkIds.length, nodeIds.length);
+          assert.equal(networkIds.length, routeIds.length);
+          const update = db.prepare(
+            'UPDATE network_members SET hosted_route_id = ? WHERE network_id = ? AND node_id = ? AND hosted_route_id IS NULL',
+          );
+          for (let i = 0; i < networkIds.length; i += 1) {
+            update.run(routeIds[i], networkIds[i], nodeIds[i]);
+          }
+          return { rows: [] };
+        }
+        if (
+          !/\bnetwork_members\b/i.test(trimmed) ||
+          /^(CREATE TABLE|ALTER TABLE|CREATE UNIQUE INDEX)/i.test(trimmed)
+        ) {
+          return { rows: [] };
+        }
+        const values = [];
+        const sqliteSql = sql.replace(/\$(\d+)/g, (_, idx) => {
+          values.push(params[Number(idx) - 1]);
+          return '?';
+        }).replace(/\s+FOR\s+UPDATE\s*$/i, '');
+        if (/^\s*SELECT\b/i.test(sqliteSql)) {
+          return { rows: db.prepare(sqliteSql).all(...values) };
+        }
+        db.prepare(sqliteSql).run(...values);
+        return { rows: [] };
+      });
+
+      await pg.initSchema();
+      const routeAlpha = deriveHostedRouteId('net-pg', 'aa112233');
+      const routeRevoked = deriveHostedRouteId('net-pg', 'bb112233');
+      const rows = db
+        .prepare('SELECT node_id, hosted_route_id FROM network_members ORDER BY node_id')
+        .all()
+        .map((r) => ({ ...r }));
+      assert.deepEqual(rows, [
+        { node_id: 'aa112233', hosted_route_id: routeAlpha },
+        { node_id: 'bb112233', hosted_route_id: routeRevoked },
+      ]);
+      assert.equal((await pg.findMemberByHostedRouteId(routeAlpha))?.nodeId, 'aa112233');
+      assert.equal((await pg.findMemberByPwaLabel(`d-${routeAlpha}`))?.nodeId, 'aa112233');
+      assert.equal(await pg.findMemberByHostedRouteId(routeRevoked), null);
+      assert.ok(
+        executedSql.some((sql) =>
+          /^UPDATE network_members AS m\s+SET hosted_route_id = v\.hosted_route_id\s+FROM unnest\(\$1::text\[\], \$2::text\[\], \$3::text\[\]\)/i.test(
+            sql.trim(),
+          ),
+        ),
+        'backfill must use the batched unnest UPDATE',
+      );
+      const lockIndex = executedSql.findIndex((sql) => /^SELECT pg_advisory_xact_lock\(\$1::bigint\)$/i.test(sql.trim()));
+      assert.ok(lockIndex > 0, 'index creation must take a transaction-scoped advisory lock');
+      assert.equal(executedSql[lockIndex - 1].trim().toUpperCase(), 'BEGIN');
+      assert.match(executedSql[lockIndex + 1].trim(), /^CREATE INDEX IF NOT EXISTS idx_members_hosted_route_id/i);
+      assert.equal(executedSql[lockIndex + 2].trim().toUpperCase(), 'COMMIT');
+
+      // Second initSchema has no NULL rows: backfill probes and commits without an UPDATE.
+      executedSql.length = 0;
+      await pg.initSchema();
+      assert.equal(
+        executedSql.some((sql) => /^\s*UPDATE network_members AS m\b/i.test(sql)),
+        false,
+        'no backfill UPDATE may run when 0 rows need backfill',
+      );
+      assert.equal(
+        executedSql.some((sql) =>
+          /^\s*SELECT\s+network_id,\s*node_id\s+FROM\s+network_members\b[\s\S]*ORDER BY network_id, node_id\s+LIMIT \$1\s+FOR UPDATE\s*$/i.test(
+            sql,
+          ),
+        ),
+        true,
+        'empty backfill probe still locks in primary-key order',
+      );
+    } finally {
+      db.close();
+    }
+  });
+
+  test('PgStore backfillHostedRouteIds drains 1200 NULL rows in three ordered short-transaction unnest batches', async () => {
+    const initial = [];
+    for (let i = 0; i < 1200; i += 1) {
+      initial.push({
+        network_id: `net-${String(i % 7).padStart(2, '0')}`,
+        node_id: (i + 1).toString(16).padStart(8, '0'),
+        hosted_route_id: null,
+      });
+    }
+    initial.push({ network_id: 'net-00', node_id: 'ffffffff', hosted_route_id: '0123456789abcdef' });
+    const { store, members, statements } = createBackfillStore(initial);
+
+    await store.backfillHostedRouteIds();
+
+    assert.equal(members.filter((m) => m.hosted_route_id === null).length, 0);
+    for (const m of members) {
+      const expected = m.network_id === 'net-00' && m.node_id === 'ffffffff'
+        ? '0123456789abcdef'
+        : deriveHostedRouteId(m.network_id, m.node_id);
+      assert.equal(m.hosted_route_id, expected);
+    }
+    const kinds = statements.map(({ sql }) =>
+      sql === BACKFILL_SELECT_SQL ? 'SELECT' : sql === BACKFILL_UPDATE_SQL ? 'UPDATE' : sql.toUpperCase());
+    assert.deepEqual(kinds, [
+      'BEGIN', 'SELECT', 'UPDATE', 'COMMIT',
+      'BEGIN', 'SELECT', 'UPDATE', 'COMMIT',
+      'BEGIN', 'SELECT', 'UPDATE', 'COMMIT',
+    ]);
+    const selects = statements.filter(({ sql }) => sql === BACKFILL_SELECT_SQL);
+    assert.deepEqual(selects.map(({ params }) => params), [[500], [500], [500]]);
+    const updates = statements.filter(({ sql }) => sql === BACKFILL_UPDATE_SQL);
+    assert.deepEqual(updates.map(({ params }) => params[0].length), [500, 500, 200]);
+
+    // A second run with no NULL rows probes once inside a short transaction with no UPDATE.
+    statements.length = 0;
+    await store.backfillHostedRouteIds();
+    assert.deepEqual(statements.map(({ sql }) => sql), ['BEGIN', BACKFILL_SELECT_SQL, 'COMMIT']);
+    assert.deepEqual(statements[1].params, [500]);
+  });
+
+  test('PgStore backfillHostedRouteIds honors explicit batchSize and stops after the short tail batch', async () => {
+    const initial = Array.from({ length: 5 }, (_, i) => ({
+      network_id: 'net-tail',
+      node_id: `0000000${i}`,
+      hosted_route_id: null,
+    }));
+    const { store, members, statements } = createBackfillStore(initial);
+
+    await store.backfillHostedRouteIds(2);
+
+    assert.equal(members.filter((m) => m.hosted_route_id === null).length, 0);
+    const kinds = statements.map(({ sql }) =>
+      sql === BACKFILL_SELECT_SQL ? 'SELECT' : sql === BACKFILL_UPDATE_SQL ? 'UPDATE' : sql.toUpperCase());
+    assert.deepEqual(kinds, [
+      'BEGIN', 'SELECT', 'UPDATE', 'COMMIT',
+      'BEGIN', 'SELECT', 'UPDATE', 'COMMIT',
+      'BEGIN', 'SELECT', 'UPDATE', 'COMMIT',
+    ]);
+    assert.deepEqual(
+      statements.filter(({ sql }) => sql === BACKFILL_SELECT_SQL).map(({ params }) => params),
+      [[2], [2], [2]],
+    );
+    assert.deepEqual(
+      statements.filter(({ sql }) => sql === BACKFILL_UPDATE_SQL).map(({ params }) => params[0].length),
+      [2, 2, 1],
+    );
+  });
+
+  test('PgStore backfillHostedRouteIds only probes inside a short transaction when no NULL rows exist', async () => {
+    const { store, statements } = createBackfillStore([
+      { network_id: 'net-done', node_id: 'aaaaaaaa', hosted_route_id: 'fedcba9876543210' },
+    ]);
+
+    await store.backfillHostedRouteIds();
+
+    assert.deepEqual(statements.map(({ sql }) => sql), ['BEGIN', BACKFILL_SELECT_SQL, 'COMMIT']);
+  });
+});
+
+describe('GatewayStore batch aggregate methods', () => {
+  test('SqliteStore sumCumulativeRelayBytes, countNetworkMemberStats, countNetworksByOwner, listMonthlyRelayUsage', async () => {
+    const store = new SqliteStore({ seed: { allowSignup: false, maxNetworksPerUser: 10, defaultMaxPeers: 16, relayRateKbps: 4096 } });
+    try {
+      assert.equal(await store.sumCumulativeRelayBytes(), 0);
+      assert.equal((await store.countNetworksByOwner()).size, 0);
+      assert.equal((await store.countNetworkMemberStats([])).size, 0);
+      assert.equal((await store.listMonthlyRelayUsage('2026-12')).size, 0);
+
+      const u1 = await store.createUser({ email: 'agg-u1@local', passwordHash: TENANT_HASH, role: 'user' });
+      const u2 = await store.createUser({ email: 'agg-u2@local', passwordHash: TENANT_HASH, role: 'user' });
+      const u3 = await store.createUser({ email: 'agg-u3@local', passwordHash: TENANT_HASH, role: 'user' });
+
+      const n1 = await store.createNetwork({ ownerId: u1.id, name: 'n1', admissionMode: 'both', joinKeyEnc: 'k1', maxPeers: 8 });
+      const n2 = await store.createNetwork({ ownerId: u1.id, name: 'n2', admissionMode: 'both', joinKeyEnc: 'k2', maxPeers: 8 });
+      const n3 = await store.createNetwork({ ownerId: u2.id, name: 'n3', admissionMode: 'both', joinKeyEnc: 'k3', maxPeers: 8 });
+
+      // n1: 1 authorized, 1 paused, 1 mismatch, 2 pending, 1 revoked -> totalDevices=3, pendingCount=2
+      await store.upsertMemberJoinAttempt({ networkId: n1.id, nodeId: 'auth1', publicKeyHex: 'aa'.repeat(32), joinKeyMatched: true, verifiedJoinKeyEnc: 'k1' });
+      await store.upsertMemberJoinAttempt({ networkId: n1.id, nodeId: 'paus1', publicKeyHex: 'bb'.repeat(32), joinKeyMatched: true, verifiedJoinKeyEnc: 'k1' });
+      await store.transitionMemberStatus(n1.id, 'paus1', 'pause');
+      await store.upsertMemberJoinAttempt({ networkId: n1.id, nodeId: 'mism1', publicKeyHex: 'cc'.repeat(32), joinKeyMatched: true, verifiedJoinKeyEnc: 'k1' });
+      await store.upsertMemberJoinAttempt({ networkId: n1.id, nodeId: 'mism1', publicKeyHex: 'cd'.repeat(32), joinKeyMatched: true, verifiedJoinKeyEnc: 'k1' });
+      await store.upsertMemberJoinAttempt({ networkId: n1.id, nodeId: 'pend1', publicKeyHex: 'dd'.repeat(32), joinKeyMatched: false });
+      await store.upsertMemberJoinAttempt({ networkId: n1.id, nodeId: 'pend2', publicKeyHex: 'de'.repeat(32), joinKeyMatched: false });
+      await store.upsertMemberJoinAttempt({ networkId: n1.id, nodeId: 'revk1', publicKeyHex: 'ee'.repeat(32), joinKeyMatched: false });
+      await store.transitionMemberStatus(n1.id, 'revk1', 'reject');
+
+      // n2: 0 members
+      // n3: 1 authorized
+      await store.upsertMemberJoinAttempt({ networkId: n3.id, nodeId: 'auth3', publicKeyHex: 'ff'.repeat(32), joinKeyMatched: true, verifiedJoinKeyEnc: 'k3' });
+
+      await store.flushMemberTelemetry([
+        { networkId: n1.id, nodeId: 'auth1', relayBytesDelta: 1500, lastSeenAt: '2026-12-10T00:00:00.000Z' },
+        { networkId: n1.id, nodeId: 'paus1', relayBytesDelta: 500, lastSeenAt: '2026-12-11T00:00:00.000Z' },
+        { networkId: n3.id, nodeId: 'auth3', relayBytesDelta: 3000, lastSeenAt: '2026-12-12T00:00:00.000Z' },
+        { networkId: n3.id, nodeId: 'auth3', relayBytesDelta: 700, lastSeenAt: '2026-11-12T00:00:00.000Z' },
+      ]);
+
+      assert.equal(await store.sumCumulativeRelayBytes(), 5700);
+
+      const ownerCounts = await store.countNetworksByOwner();
+      assert.equal(ownerCounts.get(u1.id), 2);
+      assert.equal(ownerCounts.get(u2.id), 1);
+      assert.equal(ownerCounts.get(u3.id), undefined);
+
+      const memberStats = await store.countNetworkMemberStats([n1.id, n2.id, n3.id, n1.id]);
+      assert.deepEqual(memberStats.get(n1.id), { totalDevices: 3, pendingCount: 2 });
+      assert.equal(memberStats.get(n2.id), undefined);
+      assert.deepEqual(memberStats.get(n3.id), { totalDevices: 1, pendingCount: 0 });
+
+      const decUsage = await store.listMonthlyRelayUsage('2026-12');
+      assert.equal(decUsage.get(u1.id), 2000);
+      assert.equal(decUsage.get(u2.id), 3000);
+      assert.equal(decUsage.get(u3.id), undefined);
+
+      const novUsage = await store.listMonthlyRelayUsage('2026-11');
+      assert.equal(novUsage.get(u1.id), undefined);
+      assert.equal(novUsage.get(u2.id), 700);
+    } finally {
+      await store.close();
+    }
+  });
+
+  test('SqliteStore sumCumulativeRelayBytes and listMonthlyRelayUsage handle totals >= 2^53 without ERR_OUT_OF_RANGE', async () => {
+    const store = new SqliteStore({ seed: { allowSignup: false, maxNetworksPerUser: 10, defaultMaxPeers: 16, relayRateKbps: 4096 } });
+    try {
+      const owner = await store.createUser({ email: 'bigint-owner@local', passwordHash: TENANT_HASH, role: 'user' });
+      const n1 = await store.createNetwork({ ownerId: owner.id, name: 'big-1', admissionMode: 'key', joinKeyEnc: 'k1', maxPeers: 4 });
+      const n2 = await store.createNetwork({ ownerId: owner.id, name: 'big-2', admissionMode: 'key', joinKeyEnc: 'k2', maxPeers: 4 });
+      await store.upsertMemberJoinAttempt({
+        networkId: n1.id,
+        nodeId: 'a1000001',
+        publicKeyHex: 'ab'.repeat(32),
+        joinKeyMatched: true,
+        verifiedJoinKeyEnc: n1.joinKeyEnc,
+      });
+      await store.upsertMemberJoinAttempt({
+        networkId: n2.id,
+        nodeId: 'a2000002',
+        publicKeyHex: 'ac'.repeat(32),
+        joinKeyMatched: true,
+        verifiedJoinKeyEnc: n2.joinKeyEnc,
+      });
+      await store.flushMemberTelemetry([
+        { networkId: n1.id, nodeId: 'a1000001', relayBytesDelta: 2 ** 52, lastSeenAt: '2026-12-10T00:00:00.000Z' },
+        { networkId: n2.id, nodeId: 'a2000002', relayBytesDelta: 2 ** 52, lastSeenAt: '2026-12-11T00:00:00.000Z' },
+      ]);
+      assert.equal(await store.sumCumulativeRelayBytes(), 2 ** 53);
+      assert.equal((await store.listMonthlyRelayUsage('2026-12')).get(owner.id), 2 ** 53);
+      assert.equal(await store.getMonthlyRelayUsage(owner.id, '2026-12'), 2 ** 53);
+      const quota = await store.resolveEffectiveUserQuota(owner.id, Date.parse('2026-12-15T00:00:00.000Z'));
+      assert.equal(quota.monthlyRelayUsedBytes, 2 ** 53);
+    } finally {
+      await store.close();
+    }
+  });
+
+  test('SqliteStore reserveRelayLease handles reserved SUM(outstanding_bytes) >= 2^53 without ERR_OUT_OF_RANGE', async () => {
+    const store = new SqliteStore({ seed: { allowSignup: false, maxNetworksPerUser: 10, defaultMaxPeers: 16, relayRateKbps: 4096 } });
+    try {
+      const nowMs = Date.parse('2026-12-15T00:00:00.000Z');
+      const yearMonth = '2026-12';
+      const big = 2 ** 52;
+      const insertLease = store.db.prepare(
+        `INSERT INTO relay_byte_leases
+           (lease_id, relay_id, network_id, owner_id, year_month, requested_bytes, granted_bytes, outstanding_bytes, expires_at_ms, closed)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+      );
+
+      const admin = await store.createUser({ email: 'lease-admin@local', passwordHash: TENANT_HASH, role: 'admin' });
+      const adminNet = await store.createNetwork({ ownerId: admin.id, name: 'lease-admin-net', admissionMode: 'manual', joinKeyEnc: '', maxPeers: 4 });
+      insertLease.run('lease-a1', 'relay-1', adminNet.id, admin.id, yearMonth, big, big, big, nowMs + 30_000);
+      insertLease.run('lease-a2', 'relay-1', adminNet.id, admin.id, yearMonth, big, big, big, nowMs + 30_000);
+
+      const granted = await store.reserveRelayLease(
+        { leaseId: 'lease-a3', relayId: 'relay-1', networkId: adminNet.id, bytes: 1024 },
+        nowMs,
+      );
+      assert.equal(granted?.bytes, 1024);
+      const adminTotals = await store.getRelayLedgerTotals(admin.id, yearMonth);
+      assert.equal(adminTotals.reservedBytes, 2 ** 53 + 1024);
+
+      const capped = await store.createUserGroup({
+        code: 'leasecapped',
+        name: 'Lease Capped',
+        maxNetworks: 10,
+        maxPeersPerNetwork: 8,
+        relayRateKbps: 4096,
+        monthlyRelayQuotaBytes: 4096,
+      });
+      const member = await store.createUser({ email: 'lease-member@local', passwordHash: TENANT_HASH, role: 'user', groupId: capped.id });
+      const memberNet = await store.createNetwork({ ownerId: member.id, name: 'lease-member-net', admissionMode: 'manual', joinKeyEnc: '', maxPeers: 4 });
+      insertLease.run('lease-m1', 'relay-2', memberNet.id, member.id, yearMonth, big, big, big, nowMs + 30_000);
+      insertLease.run('lease-m2', 'relay-2', memberNet.id, member.id, yearMonth, big, big, big, nowMs + 30_000);
+      const denied = await store.reserveRelayLease(
+        { leaseId: 'lease-m3', relayId: 'relay-2', networkId: memberNet.id, bytes: 1024 },
+        nowMs,
+      );
+      assert.equal(denied, null);
+      assert.equal((await store.getRelayLedgerTotals(member.id, yearMonth)).reservedBytes, 2 ** 53);
+    } finally {
+      await store.close();
+    }
+  });
+
+  test('SqliteStore countNetworkMemberStats merges 505 unique networks across 500-row chunks and deduplicates ids', async () => {
+    const store = new SqliteStore({ seed: { allowSignup: false, maxNetworksPerUser: 10, defaultMaxPeers: 16, relayRateKbps: 4096 } });
+    try {
+      const owner = await store.createUser({ email: 'chunk-owner@local', passwordHash: TENANT_HASH, role: 'user' });
+      const total = 505;
+      const ids = Array.from({ length: total }, (_, i) => `net${String(i).padStart(4, '0')}`);
+      const createdAt = '2026-12-01T00:00:00.000Z';
+      const insertNetwork = store.db.prepare(
+        'INSERT INTO networks (id, owner_id, name, admission_mode, join_key_enc, max_peers, peer_direct_max_rtt_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      );
+      const insertMember = store.db.prepare(
+        "INSERT INTO network_members (network_id, node_id, status, public_key_hex, nat_type, cumulative_relay_bytes, created_at) VALUES (?, ?, ?, ?, 'unknown', 0, ?)",
+      );
+      for (let i = 0; i < total; i++) {
+        const id = ids[i];
+        insertNetwork.run(id, owner.id, `chunk-net-${i}`, 'key', 'k', 8, 300, createdAt);
+        insertMember.run(id, 'node0001', 'authorized', 'ab'.repeat(32), createdAt);
+        if (i === 0) insertMember.run(id, 'node0002', 'paused', 'cd'.repeat(32), createdAt);
+        if (i === total - 1) {
+          insertMember.run(id, 'node0002', 'authorized', 'ce'.repeat(32), createdAt);
+          insertMember.run(id, 'node0003', 'pending', 'cf'.repeat(32), createdAt);
+        }
+      }
+      const requested = [...ids, ids[0], ids[250], ids[total - 1]];
+      const stats = await store.countNetworkMemberStats(requested);
+      assert.equal(stats.size, total);
+      for (const id of ids) {
+        assert.ok(stats.has(id), `missing stats for ${id}`);
+      }
+      assert.deepEqual(stats.get(ids[0]), { totalDevices: 2, pendingCount: 0 });
+      assert.deepEqual(stats.get(ids[499]), { totalDevices: 1, pendingCount: 0 });
+      assert.deepEqual(stats.get(ids[500]), { totalDevices: 1, pendingCount: 0 });
+      assert.deepEqual(stats.get(ids[total - 1]), { totalDevices: 2, pendingCount: 1 });
+    } finally {
+      await store.close();
+    }
+  });
+
+  test('PgStore batch aggregate SQL contracts, empty-list short-circuit, and numeric parsing', async () => {
+    const calls = [];
+    const store = new PgStore(async (sql, params = []) => {
+      calls.push({ sql, params });
+      if (sql.includes('SUM(cumulative_relay_bytes)')) {
+        return { rows: [{ total: '9876543210' }] };
+      }
+      if (sql.includes('FROM networks GROUP BY owner_id')) {
+        return { rows: [{ owner_id: 'u1', count: '3' }, { owner_id: 'u2', count: '1' }] };
+      }
+      if (sql.includes('FROM monthly_relay_usage WHERE year_month = $1')) {
+        return { rows: [{ user_id: 'u1', relay_bytes: '4096' }] };
+      }
+      if (sql.includes('WHERE network_id = ANY($1::text[])')) {
+        return { rows: [{ network_id: 'n1', total_devices: '4', pending_count: '2' }] };
+      }
+      return { rows: [] };
+    });
+
+    assert.equal(await store.sumCumulativeRelayBytes(), 9876543210);
+    const ownerCounts = await store.countNetworksByOwner();
+    assert.equal(ownerCounts.get('u1'), 3);
+    assert.equal(ownerCounts.get('u2'), 1);
+
+    const usage = await store.listMonthlyRelayUsage('2026-12');
+    assert.equal(usage.get('u1'), 4096);
+
+    const callsBeforeEmpty = calls.length;
+    const emptyStats = await store.countNetworkMemberStats([]);
+    assert.equal(emptyStats.size, 0);
+    assert.equal(calls.length, callsBeforeEmpty, 'empty networkIds must not execute SQL');
+
+    const stats = await store.countNetworkMemberStats(['n1', 'n2', 'n1']);
+    assert.deepEqual(stats.get('n1'), { totalDevices: 4, pendingCount: 2 });
+    assert.equal(stats.get('n2'), undefined);
+    const lastCall = calls.at(-1);
+    assert.deepEqual(lastCall.params, [['n1', 'n2']], 'duplicate networkIds are deduplicated');
+  });
+});
+
+describe('buildSyntheticDefaultGroup and resolveEffectiveGroupFromMap', () => {
+  const epoch = new Date(0).toISOString();
+  const settings = { allowSignup: false, maxNetworksPerUser: 4, defaultMaxPeers: 6, relayRateKbps: 512 };
+  const defaultGroup = {
+    id: DEFAULT_GROUP_ID,
+    code: DEFAULT_GROUP_CODE,
+    name: DEFAULT_GROUP_NAME,
+    description: '默认组',
+    isDefault: true,
+    maxNetworks: 4,
+    maxPeersPerNetwork: 6,
+    relayRateKbps: 512,
+    monthlyRelayQuotaBytes: null,
+    createdAt: epoch,
+    updatedAt: epoch,
+  };
+  const vipGroup = {
+    ...defaultGroup,
+    id: 'grp_vip000000000000',
+    code: 'vip',
+    name: 'VIP',
+    isDefault: false,
+    maxNetworks: 20,
+    maxPeersPerNetwork: 16,
+    relayRateKbps: 4096,
+  };
+  const T0 = Date.parse('2026-11-01T00:00:00.000Z');
+
+  test('buildSyntheticDefaultGroup maps quota settings and fixed epoch timestamps', () => {
+    assert.deepEqual(buildSyntheticDefaultGroup(settings), {
+      id: DEFAULT_GROUP_ID,
+      code: DEFAULT_GROUP_CODE,
+      name: DEFAULT_GROUP_NAME,
+      description: '',
+      isDefault: true,
+      maxNetworks: 4,
+      maxPeersPerNetwork: 6,
+      relayRateKbps: 512,
+      monthlyRelayQuotaBytes: null,
+      createdAt: epoch,
+      updatedAt: epoch,
+    });
+  });
+
+  test('resolveEffectiveGroupFromMap keeps assigned group when not expired and present', () => {
+    const groupById = new Map([['grp_vip000000000000', vipGroup], [DEFAULT_GROUP_ID, defaultGroup]]);
+    const result = resolveEffectiveGroupFromMap(
+      { groupId: vipGroup.id, groupExpiresAt: '2026-11-02T00:00:00.000Z' },
+      groupById,
+      defaultGroup,
+      T0,
+    );
+    assert.deepEqual(result, { assigned: vipGroup, effectiveGroup: vipGroup, isExpiredFallback: false });
+  });
+
+  test('resolveEffectiveGroupFromMap falls back to default group on expiration boundary', () => {
+    const groupById = new Map([[vipGroup.id, vipGroup], [DEFAULT_GROUP_ID, defaultGroup]]);
+    const atExpiry = resolveEffectiveGroupFromMap(
+      { groupId: vipGroup.id, groupExpiresAt: '2026-11-01T00:00:00.000Z' },
+      groupById,
+      defaultGroup,
+      T0,
+    );
+    assert.deepEqual(atExpiry, { assigned: vipGroup, effectiveGroup: defaultGroup, isExpiredFallback: true });
+    const afterExpiry = resolveEffectiveGroupFromMap(
+      { groupId: vipGroup.id, groupExpiresAt: '2026-10-31T23:59:59.999Z' },
+      groupById,
+      defaultGroup,
+      T0,
+    );
+    assert.deepEqual(afterExpiry, { assigned: vipGroup, effectiveGroup: defaultGroup, isExpiredFallback: true });
+  });
+
+  test('resolveEffectiveGroupFromMap treats unparsable expiration as non-expired', () => {
+    const groupById = new Map([[vipGroup.id, vipGroup], [DEFAULT_GROUP_ID, defaultGroup]]);
+    const result = resolveEffectiveGroupFromMap({ groupId: vipGroup.id, groupExpiresAt: 'not-a-date' }, groupById, defaultGroup, T0);
+    assert.deepEqual(result, { assigned: vipGroup, effectiveGroup: vipGroup, isExpiredFallback: false });
+  });
+
+  test('resolveEffectiveGroupFromMap falls back when assigned group is missing without expired flag', () => {
+    const groupById = new Map([[DEFAULT_GROUP_ID, defaultGroup]]);
+    const result = resolveEffectiveGroupFromMap(
+      { groupId: 'grp_missing00000000', groupExpiresAt: '2026-11-02T00:00:00.000Z' },
+      groupById,
+      defaultGroup,
+      T0,
+    );
+    assert.deepEqual(result, { assigned: null, effectiveGroup: defaultGroup, isExpiredFallback: false });
+  });
+
+  test('resolveEffectiveGroupFromMap returns undefined effectiveGroup when default group is missing too', () => {
+    const result = resolveEffectiveGroupFromMap(
+      { groupId: 'grp_missing00000000', groupExpiresAt: null },
+      new Map(),
+      undefined,
+      T0,
+    );
+    assert.deepEqual(result, { assigned: null, effectiveGroup: undefined, isExpiredFallback: false });
+  });
+
+  test('resolveEffectiveGroupFromMap matches SqliteStore.resolveEffectiveUserQuota across branches', async () => {
+    const store = new SqliteStore({ seed: settings });
+    try {
+      const vip = await store.createUserGroup({
+        code: 'vip',
+        name: 'VIP',
+        maxNetworks: 20,
+        maxPeersPerNetwork: 16,
+        relayRateKbps: 4096,
+      });
+      const user = await store.createUser({ email: 'map-match@local', passwordHash: 'h', role: 'user', groupId: vip.id });
+      const groups = await store.listUserGroups();
+      const groupById = new Map(groups.map((g) => [g.id, g]));
+      const fallback = groups.find((g) => g.isDefault);
+
+      await store.updateUserByAdmin(user.id, { groupExpiresAt: '2026-11-02T00:00:00.000Z' });
+      const activeQuota = await store.resolveEffectiveUserQuota(user.id, T0);
+      const activeMap = resolveEffectiveGroupFromMap(await store.findUserById(user.id), groupById, fallback, T0);
+      assert.equal(activeMap.effectiveGroup.id, activeQuota.group.id);
+      assert.equal(activeMap.isExpiredFallback, activeQuota.isExpiredFallback);
+      assert.equal(activeMap.isExpiredFallback, false);
+
+      const expiredAt = Date.parse('2026-11-02T00:00:01.000Z');
+      const expiredQuota = await store.resolveEffectiveUserQuota(user.id, expiredAt);
+      const expiredMap = resolveEffectiveGroupFromMap(await store.findUserById(user.id), groupById, fallback, expiredAt);
+      assert.equal(expiredMap.effectiveGroup.id, expiredQuota.group.id);
+      assert.equal(expiredMap.effectiveGroup.code, 'default');
+      assert.equal(expiredMap.isExpiredFallback, expiredQuota.isExpiredFallback);
+      assert.equal(expiredMap.isExpiredFallback, true);
+
+      await store.updateUserByAdmin(user.id, { groupExpiresAt: '2026-11-02T00:00:00.000Z' });
+      store.db.prepare('UPDATE users SET group_id = ? WHERE id = ?').run('grp_missing00000000', user.id);
+      const missingQuota = await store.resolveEffectiveUserQuota(user.id, T0);
+      const missingMap = resolveEffectiveGroupFromMap(await store.findUserById(user.id), groupById, fallback, T0);
+      assert.equal(missingMap.effectiveGroup.id, missingQuota.group.id);
+      assert.equal(missingMap.isExpiredFallback, missingQuota.isExpiredFallback);
+      assert.equal(missingMap.isExpiredFallback, false);
+    } finally {
+      await store.close();
+    }
+  });
+
+  test('SqliteStore synthetic default group fallback equals buildSyntheticDefaultGroup', async () => {
+    const store = new SqliteStore({ seed: settings });
+    try {
+      store.db.prepare('DELETE FROM user_groups').run();
+      const user = await store.createUser({ email: 'no-groups@local', passwordHash: 'h', role: 'user' });
+      assert.equal(user.groupId, DEFAULT_GROUP_ID);
+      const quota = await store.resolveEffectiveUserQuota(user.id, T0);
+      assert.deepEqual(quota.group, buildSyntheticDefaultGroup(await store.getSettings()));
+      assert.equal(quota.isExpiredFallback, false);
+    } finally {
+      await store.close();
     }
   });
 });
