@@ -21,14 +21,17 @@ import {
   SETTINGS_KEYS,
   SEAT_OCCUPYING_STATUSES,
   StoreError,
+  buildSyntheticDefaultGroup,
   currentUtcYearMonth,
   decodeMemberStatus,
   decideJoinAttempt,
   decideOtpVerify,
   decideTransition,
   encodeSettingsValue,
+  isUserGroupExpired,
   parseExtendedSettingsRows,
   parseSettingsRows,
+  resolveEffectiveGroupFromMap,
   resolveInviteTtlMs,
   validateGroupInput,
   PEER_DIRECT_MAX_RTT_MS_DEFAULT,
@@ -54,6 +57,7 @@ import type {
   MemberRecord,
   MemberStatus,
   NatType,
+  NetworkMemberStats,
   NetworkPatch,
   NetworkRecord,
   PwaMemberLookup,
@@ -963,43 +967,37 @@ export class PgStore implements GatewayStore {
     groupExpiresAt: string | null,
     nowMs: number,
   ): Promise<{ group: UserGroupRecord; isExpiredFallback: boolean }> {
-    const expiresMs = groupExpiresAt !== null ? Date.parse(groupExpiresAt) : Number.NaN;
-    const isExpiredFallback = Number.isFinite(expiresMs) && expiresMs <= nowMs;
-    let row: Row | undefined;
-    if (!isExpiredFallback) {
+    const groupById = new Map<string, UserGroupRecord>();
+    if (!isUserGroupExpired(groupExpiresAt, nowMs)) {
       const found = await q('SELECT * FROM user_groups WHERE id = $1', [assignedGroupId]);
-      row = found.rows[0] as Row | undefined;
+      const assignedRow = found.rows[0] as Row | undefined;
+      if (assignedRow !== undefined) {
+        const assigned = mapGroupRow(assignedRow);
+        groupById.set(assigned.id, assigned);
+      }
     }
-    if (row === undefined) {
+    let fallbackDefaultGroup: UserGroupRecord | undefined;
+    if (groupById.size === 0) {
       const activeDefault = await q('SELECT * FROM user_groups WHERE is_default = TRUE LIMIT 1', []);
-      row = activeDefault.rows[0] as Row | undefined;
+      let fallbackRow = activeDefault.rows[0] as Row | undefined;
+      if (fallbackRow === undefined) {
+        const fallback = await q('SELECT * FROM user_groups WHERE id = $1', [DEFAULT_GROUP_ID]);
+        fallbackRow = fallback.rows[0] as Row | undefined;
+      }
+      if (fallbackRow !== undefined) {
+        fallbackDefaultGroup = mapGroupRow(fallbackRow);
+        groupById.set(fallbackDefaultGroup.id, fallbackDefaultGroup);
+      }
     }
-    if (row === undefined) {
-      const fallback = await q('SELECT * FROM user_groups WHERE id = $1', [DEFAULT_GROUP_ID]);
-      row = fallback.rows[0] as Row | undefined;
-    }
+    const { effectiveGroup, isExpiredFallback } = resolveEffectiveGroupFromMap(
+      { groupId: assignedGroupId, groupExpiresAt },
+      groupById,
+      fallbackDefaultGroup,
+      nowMs,
+    );
     return {
-      group: row !== undefined ? mapGroupRow(row) : await this.syntheticDefaultGroupOn(q),
+      group: effectiveGroup ?? buildSyntheticDefaultGroup(await this.querySettingsOn(q)),
       isExpiredFallback,
-    };
-  }
-
-  /** 默认组行缺失（损坏库）时的兜底：按当前 system_settings 合成 grp_default 记录 */
-  private async syntheticDefaultGroupOn(q: PgQueryFn): Promise<UserGroupRecord> {
-    const settings = await this.querySettingsOn(q);
-    const epoch = new Date(0).toISOString();
-    return {
-      id: DEFAULT_GROUP_ID,
-      code: DEFAULT_GROUP_CODE,
-      name: DEFAULT_GROUP_NAME,
-      description: '',
-      isDefault: true,
-      maxNetworks: settings.maxNetworksPerUser,
-      maxPeersPerNetwork: settings.defaultMaxPeers,
-      relayRateKbps: settings.relayRateKbps,
-      monthlyRelayQuotaBytes: null,
-      createdAt: epoch,
-      updatedAt: epoch,
     };
   }
 
@@ -1040,6 +1038,59 @@ export class PgStore implements GatewayStore {
       yearMonth,
     ]);
     return rows.length > 0 ? toNum((rows[0] as Row).relay_bytes) : 0;
+  }
+
+  async listMonthlyRelayUsage(yearMonth: string): Promise<Map<string, number>> {
+    const { rows } = await this.query('SELECT user_id, relay_bytes FROM monthly_relay_usage WHERE year_month = $1', [
+      yearMonth,
+    ]);
+    const usage = new Map<string, number>();
+    for (const raw of rows) {
+      const row = raw as Row;
+      usage.set(str(row.user_id), toNum(row.relay_bytes));
+    }
+    return usage;
+  }
+
+  async countNetworksByOwner(): Promise<Map<string, number>> {
+    const { rows } = await this.query('SELECT owner_id, COUNT(*) AS count FROM networks GROUP BY owner_id', []);
+    const counts = new Map<string, number>();
+    for (const raw of rows) {
+      const row = raw as Row;
+      counts.set(str(row.owner_id), toNum(row.count));
+    }
+    return counts;
+  }
+
+  async sumCumulativeRelayBytes(): Promise<number> {
+    const { rows } = await this.query(
+      'SELECT COALESCE(SUM(cumulative_relay_bytes), 0) AS total FROM network_members',
+      [],
+    );
+    return rows.length > 0 ? toNum((rows[0] as Row).total) : 0;
+  }
+
+  async countNetworkMemberStats(networkIds: ReadonlyArray<string>): Promise<Map<string, NetworkMemberStats>> {
+    const stats = new Map<string, NetworkMemberStats>();
+    if (networkIds.length === 0) return stats;
+    const uniqueIds = [...new Set(networkIds)];
+    const { rows } = await this.query(
+      `SELECT network_id,
+         COALESCE(SUM(CASE WHEN status IN (${OCCUPYING_SQL}) THEN 1 ELSE 0 END), 0) AS total_devices,
+         COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count
+       FROM network_members
+       WHERE network_id = ANY($1::text[])
+       GROUP BY network_id`,
+      [uniqueIds],
+    );
+    for (const raw of rows) {
+      const row = raw as Row;
+      stats.set(str(row.network_id), {
+        totalDevices: toNum(row.total_devices),
+        pendingCount: toNum(row.pending_count),
+      });
+    }
+    return stats;
   }
 
   async reserveRelayLease(input: RelayLeaseRequest, nowMs = Date.now()): Promise<RelayLease | null> {
@@ -1222,24 +1273,8 @@ export class PgStore implements GatewayStore {
     groupExpiresAt: string | null,
     nowMs: number,
   ): Promise<number> {
-    const expiresMs = groupExpiresAt !== null ? Date.parse(groupExpiresAt) : Number.NaN;
-    const expired = Number.isFinite(expiresMs) && expiresMs <= nowMs;
-    let rows: Array<Record<string, unknown>> = [];
-    if (!expired) {
-      const found = await tx('SELECT max_networks FROM user_groups WHERE id = $1', [assignedGroupId]);
-      rows = found.rows;
-    }
-    if (rows.length === 0) {
-      const activeDefault = await tx('SELECT max_networks FROM user_groups WHERE is_default = TRUE LIMIT 1', []);
-      rows = activeDefault.rows;
-    }
-    if (rows.length === 0) {
-      const fallback = await tx('SELECT max_networks FROM user_groups WHERE id = $1', [DEFAULT_GROUP_ID]);
-      rows = fallback.rows;
-    }
-    if (rows.length > 0) return toNum((rows[0] as Row).max_networks);
-    const settings = await this.querySettingsOn(tx);
-    return settings.maxNetworksPerUser;
+    const { group } = await this.resolveEffectiveGroupOn(tx, assignedGroupId, groupExpiresAt, nowMs);
+    return group.maxNetworks;
   }
 
   async createNetwork(input: CreateNetworkInput): Promise<NetworkRecord> {
