@@ -8,6 +8,7 @@ import {
   keyboardLift as lift,
   safetyPad,
   VISUAL_VIEWPORT_HEIGHT_VAR,
+  VISUAL_VIEWPORT_TOP_VAR,
 } from '../src/client/effects/keyboard-avoid.ts'
 import { KEYBOARD_DEFAULTS, parseClientConfig } from '../src/client/client-config.ts'
 import { COMPOSER_CSS } from '../src/client/styles/composer.css.ts'
@@ -517,7 +518,7 @@ test('iPadOS 13+ Safari detection enables standalone viewport heal while skippin
   assert.deepEqual(macRes, { timers: 0, winListeners: 0, docListeners: 0 }, 'macOS desktop skips viewport heal')
 })
 
-test('installKeyboardAvoid publishes --mnav-vvh on visualViewport changes, suppresses on pinch-zoom, and cleans up on detach/dispose', (t) => {
+function createKeyboardAvoidHarness(t, { width, innerHeight = 844, height = 844, offsetTop = 0, scale = 1 }) {
   const props = new Map()
   const attrs = new Map()
   const root = {
@@ -529,11 +530,22 @@ test('installKeyboardAvoid publishes --mnav-vvh on visualViewport changes, suppr
     removeAttribute(name) { attrs.delete(name) },
   }
   const viewport = Object.assign(new EventTarget(), {
-    height: 844,
-    offsetTop: 0,
-    scale: 1,
+    height,
+    offsetTop,
+    scale,
   })
-  const narrow = Object.assign(new EventTarget(), { matches: true })
+  const queries = new Map()
+  const mediaListFor = (source) => {
+    let list = queries.get(source)
+    if (!list) {
+      const matches = source === '(max-width: 767px)' ? width <= 767
+        : source === '(max-width: 1023px)' ? width <= 1023
+        : false
+      list = Object.assign(new EventTarget(), { matches })
+      queries.set(source, list)
+    }
+    return list
+  }
   const doc = Object.assign(new EventTarget(), {
     documentElement: root,
     activeElement: null,
@@ -549,8 +561,8 @@ test('installKeyboardAvoid publishes --mnav-vvh on visualViewport changes, suppr
   const globals = {
     window: {
       visualViewport: viewport,
-      matchMedia: () => narrow,
-      innerHeight: 844,
+      matchMedia: mediaListFor,
+      innerHeight,
       setTimeout: () => 1,
       clearTimeout: () => {},
     },
@@ -580,13 +592,47 @@ test('installKeyboardAvoid publishes --mnav-vvh on visualViewport changes, suppr
   let dispose
   installKeyboardAvoid({ effect: (start) => { dispose = start() } })
 
+  const setWidth = (nextWidth) => {
+    width = nextWidth
+    for (const [source, matches] of [
+      ['(max-width: 767px)', nextWidth <= 767],
+      ['(max-width: 1023px)', nextWidth <= 1023],
+    ]) {
+      const list = queries.get(source)
+      if (!list || list.matches === matches) continue
+      list.matches = matches
+      list.dispatchEvent(Object.assign(new Event('change'), { matches }))
+    }
+  }
+
+  return {
+    props,
+    attrs,
+    viewport,
+    flushRaf,
+    setWidth,
+    dispose: () => dispose(),
+  }
+}
+
+test('installKeyboardAvoid publishes --mnav-vvh and --mnav-vvt on visualViewport changes, suppresses on pinch-zoom, and cleans up on detach/dispose', (t) => {
+  const { props, viewport, flushRaf, setWidth, dispose } = createKeyboardAvoidHarness(t, { width: 390 })
+
   // Initial attach publishes --mnav-vvh even when composer is not focused
   assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '844px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '0px')
 
   // Soft keyboard shrinks visualViewport (fractional height rounds cleanly)
   viewport.height = 492.6
   viewport.dispatchEvent(new Event('resize'))
   flushRaf()
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '493px')
+
+  // Scroll-only pan updates --mnav-vvt without waiting for a resize
+  viewport.offsetTop = 100
+  viewport.dispatchEvent(new Event('scroll'))
+  flushRaf()
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '100px')
   assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '493px')
 
   // Pinch-zoom (scale > 1.01) suppresses --mnav-vvh so CSS falls back to 100dvh
@@ -595,6 +641,7 @@ test('installKeyboardAvoid publishes --mnav-vvh on visualViewport changes, suppr
   viewport.dispatchEvent(new Event('resize'))
   flushRaf()
   assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+  assert.equal(props.has(VISUAL_VIEWPORT_TOP_VAR), false)
 
   // Returning to scale <= 1.01 restores --mnav-vvh
   viewport.scale = 1.01
@@ -602,38 +649,113 @@ test('installKeyboardAvoid publishes --mnav-vvh on visualViewport changes, suppr
   viewport.dispatchEvent(new Event('resize'))
   flushRaf()
   assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '510px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '100px')
 
   // Non-positive height removes --mnav-vvh
   viewport.height = 0
   viewport.dispatchEvent(new Event('resize'))
   flushRaf()
   assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+  assert.equal(props.has(VISUAL_VIEWPORT_TOP_VAR), false)
 
   // Restore height, then transition to desktop viewport -> detach cleans up --mnav-vvh
   viewport.height = 700
   viewport.dispatchEvent(new Event('resize'))
   flushRaf()
   assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '700px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '100px')
 
-  narrow.matches = false
-  narrow.dispatchEvent(Object.assign(new Event('change'), { matches: false }))
+  setWidth(1024)
   assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+  assert.equal(props.has(VISUAL_VIEWPORT_TOP_VAR), false)
 
   // Viewport events while detached do not re-set --mnav-vvh
   viewport.height = 600
+  viewport.offsetTop = 200
   viewport.dispatchEvent(new Event('resize'))
+  viewport.dispatchEvent(new Event('scroll'))
   flushRaf()
   assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+  assert.equal(props.has(VISUAL_VIEWPORT_TOP_VAR), false)
 
   // Returning to phone re-attaches and publishes current height, then dispose cleans up
-  narrow.matches = true
-  narrow.dispatchEvent(Object.assign(new Event('change'), { matches: true }))
+  setWidth(390)
   assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '600px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '200px')
 
   dispose()
   assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+  assert.equal(props.has(VISUAL_VIEWPORT_TOP_VAR), false)
   viewport.height = 500
+  viewport.offsetTop = 50
   viewport.dispatchEvent(new Event('resize'))
+  viewport.dispatchEvent(new Event('scroll'))
   flushRaf()
   assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+  assert.equal(props.has(VISUAL_VIEWPORT_TOP_VAR), false)
+})
+
+test('installKeyboardAvoid updates --mnav-vvh and --mnav-vvt before the lift rAF runs', (t) => {
+  const { props, viewport, flushRaf } = createKeyboardAvoidHarness(t, { width: 390 })
+
+  viewport.height = 512.4
+  viewport.offsetTop = 37
+  viewport.dispatchEvent(new Event('resize'))
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '512px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '37px')
+
+  viewport.height = 600
+  viewport.offsetTop = 88
+  viewport.dispatchEvent(new Event('scroll'))
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '600px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '88px')
+
+  flushRaf()
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '600px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '88px')
+})
+
+test('installKeyboardAvoid publishes visual viewport vars at 844x390 landscape, keeps lift phone-only, and clears them at 1024px', (t) => {
+  const { props, attrs, viewport, flushRaf, setWidth } = createKeyboardAvoidHarness(t, {
+    width: 844,
+    innerHeight: 390,
+    height: 390,
+  })
+
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '390px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '0px')
+
+  // Keyboard opens in 844x390 landscape: vars track vvh/vvt, composer lift stays phone-only
+  viewport.height = 180
+  viewport.offsetTop = 96
+  viewport.dispatchEvent(new Event('resize'))
+  flushRaf()
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '180px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '96px')
+  assert.equal(props.has('--mnav-kb-lift'), false)
+  assert.equal(attrs.has('data-mnav-kb'), false)
+
+  viewport.offsetTop = 112
+  viewport.dispatchEvent(new Event('scroll'))
+  flushRaf()
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '112px')
+  assert.equal(props.has('--mnav-kb-lift'), false)
+
+  // Crossing 1024px drops both vars even if the visual viewport keeps reporting values
+  setWidth(1024)
+  assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+  assert.equal(props.has(VISUAL_VIEWPORT_TOP_VAR), false)
+  viewport.height = 300
+  viewport.offsetTop = 40
+  viewport.dispatchEvent(new Event('resize'))
+  viewport.dispatchEvent(new Event('scroll'))
+  flushRaf()
+  assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+  assert.equal(props.has(VISUAL_VIEWPORT_TOP_VAR), false)
+
+  // Returning to 844x390 republishes without enabling composer lift
+  setWidth(844)
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '300px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '40px')
+  assert.equal(props.has('--mnav-kb-lift'), false)
 })

@@ -497,7 +497,8 @@ body[data-ds-dark-theme] [data-zen-remote="settings"] .zr-settings-push-status[d
 @media (max-width: 767px) {
   [data-zen-remote="settings"] .zr-settings-modalBackdrop {
     box-sizing: border-box;
-    padding-bottom: calc(16px + max(0px, calc(100dvh - var(--mnav-vvh, 100dvh))));
+    padding-top: calc(16px + var(--mnav-vvt, 0px));
+    padding-bottom: calc(16px + max(0px, calc(100dvh - var(--mnav-vvt, 0px) - var(--mnav-vvh, 100dvh))));
   }
   [data-zen-remote="settings"] .zr-settings-modal {
     box-sizing: border-box;

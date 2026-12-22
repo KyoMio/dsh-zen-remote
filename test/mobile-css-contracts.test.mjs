@@ -1005,7 +1005,7 @@ test('PWA boot shell and overlay CSS support legacy body[data-ds-dark-theme]; ma
   assert.equal(manifest.theme_color, '#ffffff', 'manifest theme_color must stay #ffffff for iOS light launch')
 })
 
-test('mobile select 16px iOS auto-zoom floor and --mnav-vvh modal sizing in Settings and Wizard CSS', () => {
+test('mobile select 16px iOS auto-zoom floor and --mnav-vvh/--mnav-vvt modal sizing in Settings and Wizard CSS', () => {
   const floorRe = /font-size:\s*max\(16px,\s*calc\(1em\s*\*\s*var\(--dsh-pwa-font-scale,\s*1\)\)\);/
 
   // 1. Settings CSS: <=1023px select floor + >=36px min-height on compact rows
@@ -1037,15 +1037,20 @@ test('mobile select 16px iOS auto-zoom floor and --mnav-vvh modal sizing in Sett
     '[data-zen-remote="settings"] .zr-settings-modalBackdrop',
     'SETTINGS_CSS <=767px modalBackdrop',
   )
-  assert.match(settingsBackdrop, /padding-bottom:[^;]*calc\(100dvh\s*-\s*var\(--mnav-vvh,\s*100dvh\)\)/)
+  assert.match(settingsBackdrop, /padding-top:\s*calc\(16px\s*\+\s*var\(--mnav-vvt,\s*0px\)\);/)
+  assert.match(
+    settingsBackdrop,
+    /padding-bottom:\s*calc\(16px\s*\+\s*max\(0px,\s*calc\(100dvh\s*-\s*var\(--mnav-vvt,\s*0px\)\s*-\s*var\(--mnav-vvh,\s*100dvh\)\)\)\);/,
+  )
   const settingsModal = ruleBody(
     settingsPhoneBody,
     '[data-zen-remote="settings"] .zr-settings-modal',
     'SETTINGS_CSS <=767px modal',
   )
   assert.match(settingsModal, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*32px\);/)
-  assert.ok(!outsideMediaBlocks(SETTINGS_CSS, settingsPhoneBlocks).includes('--mnav-vvh'),
-    'SETTINGS_CSS --mnav-vvh rules must stay inside @media (max-width: 767px)')
+  const settingsOutside = outsideMediaBlocks(SETTINGS_CSS, settingsPhoneBlocks)
+  assert.ok(!settingsOutside.includes('--mnav-vvh') && !settingsOutside.includes('--mnav-vvt'),
+    'SETTINGS_CSS --mnav-vvh/--mnav-vvt rules must stay inside @media (max-width: 767px)')
 
   // 3. Wizard CSS: <=1023px select floor placed AFTER base select rules
   const wizardTabletBlocks = mediaBlocks(WIZARD_CSS, 'max-width:\\s*1023px')
@@ -1057,11 +1062,15 @@ test('mobile select 16px iOS auto-zoom floor and --mnav-vvh modal sizing in Sett
     'WIZARD_CSS mobile select override must come after base .zr-wizard-advSelect rule')
   const wizardSelectRule = ruleBody(
     wizardSelectFloorBlock.body,
-    '[data-zen-remote="wizard"] .zr-wizard-select,\n  [data-zen-remote="wizard-card"] .zr-wizard-select,\n  [data-zen-remote="wizard-modal"] .zr-wizard-advSelect',
+    '[data-zen-remote="wizard"] .zr-wizard-select,\n  [data-zen-remote="wizard-card"] .zr-wizard-select,\n  [data-zen-remote="wizard-modal"] .zr-wizard-select,\n  [data-zen-remote="wizard-modal"] .zr-wizard-advSelect',
     'WIZARD_CSS <=1023px select floor',
   )
   assert.match(wizardSelectRule, floorRe)
   assert.match(wizardSelectRule, /min-height:\s*36px;/)
+  assert.ok(
+    wizardSelectFloorBlock.body.includes('[data-zen-remote="wizard-modal"] .zr-wizard-select'),
+    'WIZARD_CSS <=1023px select floor must explicitly cover wizard-modal .zr-wizard-select',
+  )
 
   // 4. Wizard CSS: <=767px --mnav-vvh modal height and backdrop bottom padding
   const wizardPhoneBlocks = mediaBlocks(WIZARD_CSS, 'max-width:\\s*767px')
@@ -1072,7 +1081,11 @@ test('mobile select 16px iOS auto-zoom floor and --mnav-vvh modal sizing in Sett
     '[data-zen-remote="wizard-modal"],\n  [data-zen-remote="wizard-card"]',
     'WIZARD_CSS <=767px modal/card backdrops',
   )
-  assert.match(wizardBackdrops, /padding-bottom:[^;]*calc\(100dvh\s*-\s*var\(--mnav-vvh,\s*100dvh\)\)/)
+  assert.match(wizardBackdrops, /padding-top:\s*calc\(16px\s*\+\s*var\(--mnav-vvt,\s*0px\)\);/)
+  assert.match(
+    wizardBackdrops,
+    /padding-bottom:\s*calc\(16px\s*\+\s*max\(0px,\s*calc\(100dvh\s*-\s*var\(--mnav-vvt,\s*0px\)\s*-\s*var\(--mnav-vvh,\s*100dvh\)\)\)\);/,
+  )
   const wizardDialogs = ruleBody(
     wizardPhoneBody,
     '[data-zen-remote="wizard-modal"] .zr-wizard-modalDialog,\n  [data-zen-remote="wizard-card"] .zr-wizard-cardPanel',
@@ -1084,7 +1097,73 @@ test('mobile select 16px iOS auto-zoom floor and --mnav-vvh modal sizing in Sett
     '[data-zen-remote="wizard-modal"] .zr-wizard-modalDialog[data-peer-flow="true"]',
     'WIZARD_CSS <=767px peer-flow modalDialog',
   )
-  assert.match(wizardPeerFlow, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*24px\);/)
-  assert.ok(!outsideMediaBlocks(WIZARD_CSS, wizardPhoneBlocks).includes('--mnav-vvh'),
-    'WIZARD_CSS --mnav-vvh rules must stay inside @media (max-width: 767px)')
+  assert.match(wizardPeerFlow, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*32px\);/)
+
+  // 5. Wizard CSS: landscape phone block follows <=767px and keeps vvh keyboard compensation
+  const wizardLandscapeBlocks = mediaBlocks(
+    WIZARD_CSS,
+    'max-height:\\s*480px\\s*\\)\\s*and\\s*\\(orientation:\\s*landscape',
+  )
+  assert.equal(wizardLandscapeBlocks.length, 1, 'WIZARD_CSS must carry exactly one landscape phone block')
+  const wizardLandscape = wizardLandscapeBlocks[0]
+  assert.ok(
+    wizardLandscape.start > wizardPhoneBlocks[0].end,
+    'WIZARD_CSS landscape block must come after @media (max-width: 767px) so its dialog max-height wins',
+  )
+  const wizardLandscapeBackdrop = ruleBody(
+    wizardLandscape.body,
+    '[data-zen-remote="wizard-modal"][data-peer-flow="true"]',
+    'WIZARD_CSS landscape peer-flow backdrop',
+  )
+  assert.match(wizardLandscapeBackdrop, /padding:\s*6px;/)
+  assert.match(wizardLandscapeBackdrop, /padding-top:\s*calc\(6px\s*\+\s*var\(--mnav-vvt,\s*0px\)\);/)
+  assert.match(
+    wizardLandscapeBackdrop,
+    /padding-bottom:\s*calc\(6px\s*\+\s*max\(0px,\s*calc\(100dvh\s*-\s*var\(--mnav-vvt,\s*0px\)\s*-\s*var\(--mnav-vvh,\s*100dvh\)\)\)\);/,
+  )
+  const wizardLandscapeDialog = ruleBody(
+    wizardLandscape.body,
+    '[data-zen-remote="wizard-modal"] .zr-wizard-modalDialog[data-peer-flow="true"]',
+    'WIZARD_CSS landscape peer-flow modalDialog',
+  )
+  assert.match(wizardLandscapeDialog, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*12px\);/)
+
+  // 6. Wizard CSS: <=1023px short landscape keeps non-peer dialogs scrollable inside the viewport
+  const wizardShortLandscapeBlocks = mediaBlocks(
+    WIZARD_CSS,
+    'max-width:\\s*1023px\\s*\\)\\s*and\\s*\\(max-height:\\s*480px\\s*\\)\\s*and\\s*\\(orientation:\\s*landscape',
+  )
+  assert.equal(wizardShortLandscapeBlocks.length, 1, 'WIZARD_CSS must gate short-landscape dialog scroll to <=1023px')
+  const wizardShortLandscape = wizardShortLandscapeBlocks[0]
+  assert.ok(
+    wizardShortLandscape.start > wizardLandscape.start,
+    'WIZARD_CSS short-landscape non-peer rules must follow the peer landscape block',
+  )
+  const wizardShortBackdrop = ruleBody(
+    wizardShortLandscape.body,
+    '[data-zen-remote="wizard-modal"]',
+    'WIZARD_CSS short-landscape modal backdrop',
+  )
+  assert.match(wizardShortBackdrop, /padding:\s*6px;/)
+  assert.match(wizardShortBackdrop, /padding-top:\s*calc\(6px\s*\+\s*var\(--mnav-vvt,\s*0px\)\);/)
+  assert.match(
+    wizardShortBackdrop,
+    /padding-bottom:\s*calc\(6px\s*\+\s*max\(0px,\s*calc\(100dvh\s*-\s*var\(--mnav-vvt,\s*0px\)\s*-\s*var\(--mnav-vvh,\s*100dvh\)\)\)\);/,
+  )
+  const wizardShortDialog = ruleBody(
+    wizardShortLandscape.body,
+    '[data-zen-remote="wizard-modal"] .zr-wizard-modalDialog',
+    'WIZARD_CSS short-landscape any modalDialog',
+  )
+  assert.match(wizardShortDialog, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*12px\);/)
+  assert.match(wizardShortDialog, /overflow-y:\s*auto;/)
+
+  const wizardVarsOutside = outsideMediaBlocks(
+    WIZARD_CSS,
+    [...wizardPhoneBlocks, wizardLandscape, wizardShortLandscape],
+  )
+  assert.ok(
+    !wizardVarsOutside.includes('--mnav-vvh') && !wizardVarsOutside.includes('--mnav-vvt'),
+    'WIZARD_CSS --mnav-vvh/--mnav-vvt rules must stay inside the phone and landscape blocks',
+  )
 })
