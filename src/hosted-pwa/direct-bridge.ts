@@ -29,7 +29,7 @@ export interface NdcPeerConnection {
   close(): void
 }
 
-interface NdcIceServerObject {
+export interface NdcIceServerObject {
   hostname: string
   port: number
   username?: string
@@ -70,8 +70,8 @@ export interface HostedDirectBridgeOptions {
   gatherTimeoutMs?: number
   gatherSettleMs?: number
   answerTimeoutMs?: number
-  ndcModule?: NdcModule
   onLog?: (msg: string) => void
+  loadNdc?: () => Promise<NdcModule | { default?: NdcModule } | null>
 }
 
 export type IceCandidateType = 'host' | 'srflx' | 'prflx' | 'relay'
@@ -165,6 +165,8 @@ export function resolveHostedIceServers(
 
 export const MAX_CHUNK_BYTES = 16 * 1024
 export const MAX_DC_MESSAGE_BYTES = 128 * 1024
+export const COMPLETE_DRAIN_CAP_MS = 150
+export const COMPLETE_DRAIN_DEBOUNCE_MS = 40
 const MAX_WS_INBOUND_BYTES = 32 * 1024 * 1024
 const MAX_WS_OUTBOUND_BYTES = 64 * 1024 * 1024
 
@@ -356,6 +358,7 @@ interface DirectSession {
   drainTimer: ReturnType<typeof setTimeout> | null
   pumping: boolean
   closed: boolean
+  cancelGather?: () => void
 }
 
 export class HostedDirectBridge {
@@ -390,15 +393,11 @@ export class HostedDirectBridge {
   }
 
   async #loadNdc(): Promise<NdcModule | null> {
-    if (this.opts.ndcModule !== undefined) {
-      this.#available = true
-      return this.opts.ndcModule
-    }
     if (this.#ndcPromise !== null) return this.#ndcPromise
     this.#ndcPromise = (async () => {
       try {
-        const mod = (await import('node-datachannel')) as unknown as NdcModule & { default?: NdcModule }
-        const resolved = typeof mod.PeerConnection === 'function' ? mod : mod.default
+        const mod = (await (this.opts.loadNdc ? this.opts.loadNdc() : import('node-datachannel'))) as unknown as (NdcModule & { default?: NdcModule }) | null | undefined
+        const resolved = mod && typeof mod.PeerConnection === 'function' ? mod : mod?.default
         if (resolved && typeof resolved.PeerConnection === 'function') {
           this.#available = true
           return resolved
@@ -459,66 +458,83 @@ export class HostedDirectBridge {
     const settleMs = Math.min(this.opts.gatherSettleMs ?? DEFAULT_ICE_GATHER_SETTLE_MS, maxGatherMs)
     const answerTimeoutMs = this.opts.answerTimeoutMs ?? Math.max(DEFAULT_ICE_ANSWER_TIMEOUT_MS, maxGatherMs)
 
-    let cancelGather = () => {}
     const gatherPromise = new Promise<void>((resolve) => {
       let settled = false
       let completeDrainTimer: ReturnType<typeof setTimeout> | null = null
+      let completeDrainDeadline: number | null = null
       let settleTimer: ReturnType<typeof setTimeout> | null = null
+      const clearSettleTimer = () => {
+        if (settleTimer === null) return
+        clearTimeout(settleTimer)
+        settleTimer = null
+      }
       const done = () => {
         if (settled) return
         settled = true
         clearTimeout(maxGatherTimer)
         clearTimeout(answerTimer)
-        if (settleTimer !== null) {
-          clearTimeout(settleTimer)
-          settleTimer = null
-        }
+        clearSettleTimer()
         if (completeDrainTimer !== null) {
           clearTimeout(completeDrainTimer)
           completeDrainTimer = null
         }
         resolve()
       }
-      cancelGather = done
-
-      const onCandidateBudgetExpired = () => {
-        if (settled || candidateBudgetExpired) return
-        candidateBudgetExpired = true
-        clearTimeout(maxGatherTimer)
-        if (settleTimer !== null) {
-          clearTimeout(settleTimer)
-          settleTimer = null
-        }
+      session.cancelGather = done
+      const scheduleCompleteDrain = (delayMs: number) => {
+        if (settled) return
         if (completeDrainTimer !== null) {
           clearTimeout(completeDrainTimer)
           completeDrainTimer = null
         }
+        if (delayMs <= 0) {
+          done()
+          return
+        }
+        completeDrainTimer = setTimeout(done, delayMs)
+        if (typeof completeDrainTimer.unref === 'function') completeDrainTimer.unref()
+      }
+      const onCandidateBudgetExpired = () => {
+        if (settled || candidateBudgetExpired) return
+        candidateBudgetExpired = true
+        clearTimeout(maxGatherTimer)
+        clearSettleTimer()
         if (answerSdp !== null) done()
       }
-
       const armSettleTimer = () => {
         if (settled || gathered || candidateBudgetExpired || settleTimer !== null) return
         settleTimer = setTimeout(onCandidateBudgetExpired, settleMs)
         if (typeof settleTimer.unref === 'function') settleTimer.unref()
       }
-
       const finishWhenReady = () => {
-        if (answerSdp === null) return
+        if (settled || answerSdp === null) return
         if (candidateBudgetExpired) {
           done()
           return
         }
         if (!gathered) return
-        if (localCandidates.length > 0) {
+        // The complete drain owns settlement from here: clear the adaptive,
+        // max-gather, and answer timers so they cannot cut it short.
+        clearTimeout(maxGatherTimer)
+        clearTimeout(answerTimer)
+        clearSettleTimer()
+        const now = Date.now()
+        if (completeDrainDeadline === null) {
+          completeDrainDeadline = now + COMPLETE_DRAIN_CAP_MS
+        }
+        const remainingMs = completeDrainDeadline - now
+        if (remainingMs <= 0) {
           done()
           return
         }
         // On Windows, node-datachannel can deliver gathering 'complete' on its
-        // own callback before queued onLocalCandidate callbacks drain.
-        if (completeDrainTimer === null) {
-          completeDrainTimer = setTimeout(done, 150)
-          if (typeof completeDrainTimer.unref === 'function') completeDrainTimer.unref()
-        }
+        // own callback before queued onLocalCandidate callbacks drain. Keep a
+        // short trailing window after each candidate up to the 150 ms cap so
+        // staggered host, srflx, and relay candidates are all returned.
+        const delayMs = localCandidates.length === 0
+          ? remainingMs
+          : Math.min(COMPLETE_DRAIN_DEBOUNCE_MS, remainingMs)
+        scheduleCompleteDrain(delayMs)
       }
 
       const maxGatherTimer = setTimeout(onCandidateBudgetExpired, maxGatherMs)
@@ -536,11 +552,12 @@ export class HostedDirectBridge {
       })
       pc.onLocalCandidate((candidate, mid) => {
         try {
+          if (settled) return
           localCandidates.push({ candidate, mid })
           if (isRemoteIceCandidateType(classifyIceCandidateType(candidate))) {
             armSettleTimer()
           }
-          if (completeDrainTimer !== null) finishWhenReady()
+          if (completeDrainDeadline !== null) finishWhenReady()
         } catch { /* ignore */ }
       })
       pc.onGatheringStateChange((state) => {
@@ -594,12 +611,15 @@ export class HostedDirectBridge {
         }
       }
     } catch (err) {
-      cancelGather()
+      session.cancelGather?.()
       this.#closeSession(sessionId)
       return { ok: false, reason: err instanceof Error ? err.message : 'signal-failed' }
     }
 
     await gatherPromise
+    if (session.closed) {
+      return { ok: false, reason: 'session-closed' }
+    }
     if (answerSdp === null) {
       this.#closeSession(sessionId)
       return { ok: false, reason: 'answer-timeout' }
@@ -646,6 +666,7 @@ export class HostedDirectBridge {
     if (!s) return
     s.closed = true
     this.#sessions.delete(sessionId)
+    s.cancelGather?.()
     if (s.drainTimer !== null) {
       clearTimeout(s.drainTimer)
       s.drainTimer = null
