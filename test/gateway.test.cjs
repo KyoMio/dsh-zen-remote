@@ -6971,6 +6971,12 @@ test('inject.js: dsh-pwa-auth-lost throttles repeat location.replace("/") via se
   nowMs += 15_000
   for (const fn of swListeners.message) fn({ data: { type: 'dsh-pwa-auth-lost' } })
   assert.deepStrictEqual(replacedUrls, ['/', '/'], 'auth-lost redirects again after 15s throttle window expires')
+
+  // A system clock rollback (now < stored timestamp) must not suppress the
+  // redirect forever: the guard only throttles timestamps in the past.
+  nowMs = 60_000
+  for (const fn of swListeners.message) fn({ data: { type: 'dsh-pwa-auth-lost' } })
+  assert.deepStrictEqual(replacedUrls, ['/', '/', '/'], 'clock rollback still permits the auth-lost redirect')
 })
 
 test('inject.js: non-desktop device launched at >=1024px attaches boot connection guard on rotate below 1024px', async () => {
@@ -7102,9 +7108,10 @@ test('inject.js: non-desktop device launched at >=1024px attaches boot connectio
   assert.strictEqual((winListeners['dsh-pwa:revalidation-status'] || []).length, 0, 'no revalidation-status listener while >=1024px')
   assert.strictEqual(desktopMq.listeners.size, 1, 'non-desktop at >=1024px attaches matchMedia change listener')
 
-  // Rotate to portrait (<1024px): guard installs immediately and detaches the one-shot matchMedia listener.
+  // Rotate to portrait (<1024px): guard installs immediately while the viewport
+  // watcher stays attached for later landscape round-trips until real UI mounts.
   desktopMq.setMatches(false)
-  assert.strictEqual(desktopMq.listeners.size, 0, 'matchMedia listener cleans up after installing guard')
+  assert.strictEqual(desktopMq.listeners.size, 1, 'matchMedia listener stays attached after installing guard')
   assert.strictEqual((winListeners.offline || []).length, 1, 'offline listener installed after rotating <1024px')
   assert.strictEqual((winListeners.online || []).length, 1, 'online listener installed after rotating <1024px')
   assert.strictEqual((winListeners['dsh-pwa:revalidation-status'] || []).length, 1, 'revalidation-status listener installed after rotating <1024px')
@@ -7130,3 +7137,502 @@ test('inject.js: non-desktop device launched at >=1024px attaches boot connectio
   assert.strictEqual(msg.textContent, slowMsg, 'revalidation-status reachable restores non-issue boot message')
 })
 
+function createLandscapeBootFixture(options = {}) {
+  const makeEl = (tag) => {
+    const el = {
+      tagName: String(tag || 'DIV').toUpperCase(),
+      id: '',
+      className: '',
+      textContent: '',
+      innerHTML: '',
+      style: { cssText: '' },
+      children: [],
+      parentNode: null,
+      attributes: {},
+      listeners: {},
+      hidden: false,
+      get childElementCount() { return this.children.length },
+      get firstElementChild() { return this.children[0] || null },
+      appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+      removeChild(child) {
+        this.children = this.children.filter((c) => c !== child)
+        child.parentNode = null
+        return child
+      },
+      remove() {
+        if (!this.parentNode) return
+        this.parentNode.removeChild(this)
+      },
+      setAttribute(k, v) { this.attributes[k] = String(v) },
+      removeAttribute(k) { delete this.attributes[k] },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
+      removeEventListener(type, fn) {
+        if (!this.listeners[type]) return
+        this.listeners[type] = this.listeners[type].filter((entry) => entry !== fn)
+      },
+      querySelector(sel) {
+        if (sel === '[data-act="retry"]' || sel === '[data-act=retry]') return this._find((c) => c.getAttribute('data-act') === 'retry')
+        if (sel === '.zb-msg') return this._find((c) => c.className === 'zb-msg')
+        if (sel === '[data-dsh-boot]') return this._find((c) => c.hasAttribute('data-dsh-boot'))
+        return null
+      },
+      _find(predicate) {
+        for (const child of this.children) {
+          if (predicate(child)) return child
+          const nested = child._find(predicate)
+          if (nested) return nested
+        }
+        return null
+      },
+    }
+    return el
+  }
+  const findById = (node, id) => {
+    if (!node) return null
+    if (node.id === id) return node
+    for (const child of node.children || []) {
+      const hit = findById(child, id)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  const body = makeEl('body')
+  const head = makeEl('head')
+  const root = body.appendChild(makeEl('div')); root.id = 'root'
+  const boot = body.appendChild(makeEl('div'))
+  boot.id = 'dsh-zen-boot'
+  boot.setAttribute('data-zr-path', 'lan')
+  boot.setAttribute('data-zr-cache', 'live')
+  const msg = boot.appendChild(makeEl('div'))
+  msg.id = 'dsh-zen-boot-msg'
+  msg.className = 'zb-msg'
+  msg.textContent = 'Starting…'
+  const actions = boot.appendChild(makeEl('div'))
+  const retry = actions.appendChild(makeEl('button'))
+  retry.setAttribute('data-act', 'retry')
+  retry.hidden = true
+
+  const winListeners = {}
+  const desktopMq = {
+    media: '(min-width: 1024px)',
+    matches: options.desktop ?? true,
+    listeners: new Set(),
+    addEventListener(type, fn) { if (type === 'change') this.listeners.add(fn) },
+    removeEventListener(type, fn) { if (type === 'change') this.listeners.delete(fn) },
+    setMatches(next) {
+      this.matches = next
+      for (const fn of [...this.listeners]) fn({ matches: next, media: this.media })
+    },
+  }
+  const replacedUrls = []
+  const localData = new Map()
+  const sessionData = new Map()
+  const localStorageStub = {
+    getItem: (key) => (localData.has(key) ? localData.get(key) : null),
+    setItem: (key, value) => { localData.set(key, String(value)) },
+    removeItem: (key) => { localData.delete(key) },
+  }
+  const sessionStorageStub = {
+    getItem: (key) => (sessionData.has(key) ? sessionData.get(key) : null),
+    setItem: (key, value) => { sessionData.set(key, String(value)) },
+    removeItem: (key) => { sessionData.delete(key) },
+  }
+  const swListeners = {}
+  const nav = {
+    language: 'en-US',
+    onLine: true,
+    ...(options.serviceWorker
+      ? {
+          serviceWorker: {
+            addEventListener: (type, fn) => { (swListeners[type] ||= []).push(fn) },
+            removeEventListener: (type, fn) => {
+              if (swListeners[type]) swListeners[type] = swListeners[type].filter((entry) => entry !== fn)
+            },
+            register: () => new Promise(() => {}),
+            ready: new Promise(() => {}),
+          },
+        }
+      : {}),
+  }
+  const win = {
+    __DSH_PWA__: {},
+    navigator: nav,
+    location: {
+      origin: 'https://d.example',
+      host: 'd.example',
+      pathname: '/',
+      search: '',
+      href: 'https://d.example/',
+      replace: (url) => { replacedUrls.push(url) },
+      reload: () => {},
+    },
+    matchMedia: (query) => (query === '(min-width: 1024px)' ? desktopMq : { matches: false, addEventListener() {}, removeEventListener() {} }),
+    addEventListener(type, fn) { (winListeners[type] ||= []).push(fn) },
+    removeEventListener(type, fn) {
+      if (!winListeners[type]) return
+      winListeners[type] = winListeners[type].filter((entry) => entry !== fn)
+    },
+    dispatchEvent(ev) {
+      for (const fn of [...(winListeners[ev.type] || [])]) fn(ev)
+      return true
+    },
+  }
+  const docListeners = {}
+  const doc = {
+    readyState: options.readyState ?? 'interactive',
+    documentElement: { getAttribute: () => null },
+    body,
+    head,
+    createElement: (tag) => makeEl(tag),
+    getElementById: (id) => findById(body, id) || findById(head, id),
+    querySelector: () => null,
+    addEventListener(type, fn) { (docListeners[type] ||= []).push(fn) },
+    removeEventListener(type, fn) {
+      if (!docListeners[type]) return
+      docListeners[type] = docListeners[type].filter((entry) => entry !== fn)
+    },
+  }
+  const observers = []
+  class FakeMutationObserver {
+    constructor(cb) {
+      this.cb = cb
+      this.disconnected = false
+      this.targets = []
+      observers.push(this)
+    }
+    observe(target) { this.targets.push(target) }
+    disconnect() { this.disconnected = true }
+  }
+  const timers = []
+  let nowMs = options.nowMs ?? 1_000_000
+  class FakeDate extends Date {
+    constructor(...args) {
+      if (args.length === 0) super(nowMs)
+      else super(...args)
+    }
+    static now() { return nowMs }
+  }
+  const sandbox = {
+    window: win,
+    self: win,
+    document: doc,
+    location: win.location,
+    navigator: nav,
+    localStorage: localStorageStub,
+    sessionStorage: sessionStorageStub,
+    Date: FakeDate,
+    MutationObserver: FakeMutationObserver,
+    CustomEvent: class CustomEvent {
+      constructor(type, init) {
+        this.type = type
+        this.detail = init?.detail
+      }
+    },
+    setTimeout: (fn, ms) => {
+      const entry = { fn, ms, cleared: false }
+      timers.push(entry)
+      return timers.length
+    },
+    clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true },
+    setInterval: () => 1,
+    clearInterval: () => {},
+    URL,
+    console,
+  }
+  return {
+    body, head, root, boot, msg, retry, desktopMq, nav, win, winListeners, doc, docListeners,
+    observers, timers, sandbox, replacedUrls, findById, makeEl, swListeners, localStorageStub, sessionStorageStub,
+    advanceClock: (ms) => { nowMs += ms },
+    now: () => nowMs,
+  }
+}
+
+test('inject.js + inline fallback: landscape launch rotates to portrait once, clears the inline timer/observer/click and Retry navigates once', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'en-US' } })
+  const inlineSrc = extractBootShellScript(page.body)
+  const fx = createLandscapeBootFixture()
+
+  vm.runInNewContext(injectSrc, fx.sandbox, { filename: 'inject.js' })
+  vm.runInNewContext(inlineSrc, fx.sandbox, { filename: 'boot-shell.js' })
+
+  assert.strictEqual(typeof fx.boot.__dshBootCleanup, 'function', 'inline fallback exposes its cleanup hook on #dsh-zen-boot')
+  const inlineTimer = fx.timers.find((timer) => timer.ms === 12000)
+  assert.ok(inlineTimer && !inlineTimer.cleared, 'inline fallback owns an active 12s slow timer while landscape')
+  const inlineObserver = fx.observers[0]
+  assert.ok(inlineObserver && !inlineObserver.disconnected, 'inline fallback owns the first #root observer')
+  assert.strictEqual(fx.retry.listeners.click.length, 1, 'inline fallback attaches one Retry click listener')
+
+  fx.desktopMq.setMatches(false)
+
+  assert.strictEqual(inlineTimer.cleared, true, 'portrait takeover cancels the inline 12s timer')
+  assert.strictEqual(inlineObserver.disconnected, true, 'portrait takeover disconnects the inline observer')
+  assert.notStrictEqual(typeof fx.boot.__dshBootCleanup, 'function', 'portrait takeover clears the inline cleanup hook')
+  assert.strictEqual(fx.timers.filter((timer) => !timer.cleared && timer.ms === 12000).length, 1, 'exactly one 12s slow timer remains after takeover')
+  assert.strictEqual(fx.retry.listeners.click.length, 1, 'exactly one Retry click listener remains after takeover')
+
+  for (const fn of [...fx.retry.listeners.click]) fn()
+  assert.deepStrictEqual(fx.replacedUrls, ['/?__dsh_pwa_retry=1'], 'one Retry click performs one navigation')
+  assert.strictEqual(fx.timers.filter((timer) => timer.ms === 6000).length, 1, 'one Retry click schedules exactly one reset timer')
+})
+
+test('inject.js: a detached #dsh-zen-boot is reused after rotating below 1024px and showBoot remounts it for an issue', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'en-US' } })
+  const inlineSrc = extractBootShellScript(page.body)
+  const fx = createLandscapeBootFixture()
+
+  vm.runInNewContext(injectSrc, fx.sandbox, { filename: 'inject.js' })
+  vm.runInNewContext(inlineSrc, fx.sandbox, { filename: 'boot-shell.js' })
+
+  const inlineTimer = fx.timers.find((timer) => timer.ms === 12000)
+  const inlineObserver = fx.observers[0]
+  assert.ok(inlineTimer && !inlineTimer.cleared)
+  assert.ok(inlineObserver && !inlineObserver.disconnected)
+
+  fx.boot.remove()
+  assert.strictEqual(fx.findById(fx.body, 'dsh-zen-boot'), null, 'landscape boot shell is detached before rotation')
+
+  fx.desktopMq.setMatches(false)
+
+  assert.strictEqual(inlineTimer.cleared, true, 'takeover cancels the inline 12s timer for a detached shell')
+  assert.strictEqual(inlineObserver.disconnected, true, 'takeover disconnects the inline observer for a detached shell')
+  assert.strictEqual(fx.retry.listeners.click.length, 1, 'takeover leaves one Retry click listener for a detached shell')
+  assert.strictEqual(fx.findById(fx.body, 'dsh-zen-boot'), fx.boot, 'showBoot remounts the retained shell after rotation')
+
+  fx.boot.remove()
+  fx.retry.hidden = true
+  fx.nav.onLine = false
+  fx.win.dispatchEvent({ type: 'offline' })
+
+  assert.strictEqual(fx.findById(fx.body, 'dsh-zen-boot'), fx.boot, 'showBoot remounts a detached #dsh-zen-boot for an issue')
+  assert.strictEqual(fx.boot.getAttribute('data-state'), 'issue')
+  assert.strictEqual(fx.retry.hidden, false, 'issue state exposes the Retry action')
+  assert.match(fx.msg.textContent, /offline|网络/i)
+})
+
+test('inject.js: landscape auth-lost (redirect throttled) recovers the T.authLost pairing button on rotate to portrait', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'en-US' } })
+  const inlineSrc = extractBootShellScript(page.body)
+  const fx = createLandscapeBootFixture({ serviceWorker: true })
+  const clearedKeys = [
+    'dsh-mobile-nav.session-list',
+    'dsh-mobile-nav.harvested-chips',
+    'dsh-mobile-nav.workspace',
+    'dsh-mobile-nav.workspace-title',
+  ]
+  for (const key of clearedKeys) fx.localStorageStub.setItem(key, 'stale')
+
+  vm.runInNewContext(injectSrc, fx.sandbox, { filename: 'inject.js' })
+  vm.runInNewContext(inlineSrc, fx.sandbox, { filename: 'boot-shell.js' })
+
+  assert.strictEqual(typeof fx.boot.__dshBootCleanup, 'function', 'inline fallback owns the landscape shell')
+  const inlineTimer = fx.timers.find((timer) => timer.ms === 12000 && !timer.cleared)
+  const inlineObserver = fx.observers[0]
+  assert.ok(inlineTimer, 'inline fallback armed its 12s timer in landscape')
+  assert.ok(inlineObserver && !inlineObserver.disconnected, 'inline fallback observed #root in landscape')
+
+  fx.sessionStorageStub.setItem('dsh_auth_lost_redirect_at', String(fx.now() - 1000))
+  for (const fn of [...(fx.swListeners.message || [])]) fn({ data: { type: 'dsh-pwa-auth-lost' } })
+  assert.deepStrictEqual(fx.replacedUrls, [], 'throttled auth-lost keeps the landscape page alive')
+  assert.strictEqual(fx.win.__DSH_PWA__.authLost, true)
+  for (const key of clearedKeys) {
+    assert.strictEqual(fx.localStorageStub.getItem(key), null, `auth-lost cleared ${key}`)
+  }
+  assert.strictEqual(inlineTimer.cleared, false, 'landscape auth-lost leaves the inline fallback alive until takeover')
+  const onlineBefore = (fx.winListeners.online || []).length
+  const revalidationBefore = (fx.winListeners['dsh-pwa:revalidation-status'] || []).length
+
+  fx.desktopMq.setMatches(false)
+
+  assert.strictEqual(inlineTimer.cleared, true, 'portrait takeover cancels the inline 12s timer')
+  assert.strictEqual(inlineObserver.disconnected, true, 'portrait takeover disconnects the inline observer')
+  assert.notStrictEqual(typeof fx.boot.__dshBootCleanup, 'function', 'portrait takeover clears the inline cleanup hook')
+  assert.strictEqual((fx.swListeners.message || []).length, 1, 'portrait takeover removes the inline SW message listener')
+  assert.strictEqual(fx.retry.listeners.click.length, 1, 'exactly one pairing Retry click listener remains')
+  assert.strictEqual(fx.boot.getAttribute('data-state'), 'issue')
+  assert.strictEqual(fx.retry.hidden, false, 'auth lost exposes the re-pair button')
+  assert.match(fx.retry.textContent, /pair again|重新配对/i)
+  assert.strictEqual((fx.winListeners.offline || []).length, 0, 'auth-lost recovery does not install boot connection guard listeners')
+  assert.strictEqual((fx.winListeners.online || []).length, onlineBefore, 'auth-lost recovery adds no auto-reconnect online listener')
+  assert.strictEqual((fx.winListeners['dsh-pwa:revalidation-status'] || []).length, revalidationBefore)
+
+  for (const fn of [...fx.retry.listeners.click]) fn()
+  assert.deepStrictEqual(fx.replacedUrls, ['/'], 'pairing Retry navigates to pairing once')
+})
+
+test('inject.js: rotating after the landscape inline timer reached slow keeps slow + Retry without resetting the timer', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'en-US' } })
+  const inlineSrc = extractBootShellScript(page.body)
+
+  const fx = createLandscapeBootFixture()
+  vm.runInNewContext(injectSrc, fx.sandbox, { filename: 'inject.js' })
+  vm.runInNewContext(inlineSrc, fx.sandbox, { filename: 'boot-shell.js' })
+  const inlineTimer = fx.timers.find((timer) => timer.ms === 12000 && !timer.cleared)
+  assert.ok(inlineTimer, 'inline fallback armed the 12s slow timer')
+  fx.advanceClock(12_000)
+  inlineTimer.fn()
+  assert.strictEqual(fx.boot.getAttribute('data-state'), 'slow')
+  assert.strictEqual(fx.retry.hidden, false)
+
+  fx.desktopMq.setMatches(false)
+
+  assert.strictEqual(fx.boot.getAttribute('data-state'), 'slow', 'slow state survives rotation to portrait')
+  assert.strictEqual(fx.retry.hidden, false, 'Retry stays visible instead of being hidden again')
+  assert.strictEqual(fx.retry.textContent, 'Retry')
+  assert.strictEqual(fx.retry.listeners.click.length, 1)
+  assert.strictEqual(
+    fx.timers.filter((timer) => !timer.cleared && (timer.ms === 8000 || timer.ms === 12000)).length,
+    0,
+    'already-slow shell schedules no fresh 8s/12s timers on takeover',
+  )
+  for (const fn of [...fx.retry.listeners.click]) fn()
+  assert.deepStrictEqual(fx.replacedUrls, ['/?__dsh_pwa_retry=1'], 'one Retry click performs one navigation')
+  assert.strictEqual(fx.timers.filter((timer) => timer.ms === 6000 && !timer.cleared).length, 1)
+
+  const elapsed = createLandscapeBootFixture()
+  vm.runInNewContext(injectSrc, elapsed.sandbox, { filename: 'inject.js' })
+  vm.runInNewContext(inlineSrc, elapsed.sandbox, { filename: 'boot-shell.js' })
+  elapsed.advanceClock(13_000)
+  elapsed.desktopMq.setMatches(false)
+  assert.strictEqual(elapsed.boot.getAttribute('data-state'), 'slow', 'elapsed >= 12s enters slow even before the inline timer fires')
+  assert.strictEqual(elapsed.retry.hidden, false)
+  assert.strictEqual(
+    elapsed.timers.filter((timer) => !timer.cleared && (timer.ms === 8000 || timer.ms === 12000)).length,
+    0,
+  )
+})
+
+test('inject.js: portrait -> landscape slow expiry -> portrait syncs slow + Retry with one listener and stops the watcher on UI mount', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'en-US' } })
+  const inlineSrc = extractBootShellScript(page.body)
+  const fx = createLandscapeBootFixture({ desktop: false, readyState: 'loading' })
+
+  vm.runInNewContext(injectSrc, fx.sandbox, { filename: 'inject.js' })
+  vm.runInNewContext(inlineSrc, fx.sandbox, { filename: 'boot-shell.js' })
+  fx.doc.readyState = 'interactive'
+  for (const fn of [...(fx.docListeners.readystatechange || [])]) fn()
+
+  assert.strictEqual(fx.desktopMq.listeners.size, 1, 'portrait launch installs the persistent desktop viewport watcher')
+  assert.strictEqual(fx.retry.listeners.click.length, 1)
+  const preparingTimer = fx.timers.find((timer) => timer.ms === 8000 && !timer.cleared)
+  const slowTimer = fx.timers.find((timer) => timer.ms === 12000 && !timer.cleared)
+  assert.ok(preparingTimer && slowTimer, 'portrait boot shell armed 8s/12s timers')
+
+  fx.advanceClock(1_000)
+  fx.desktopMq.setMatches(true)
+  assert.strictEqual(fx.desktopMq.listeners.size, 1, 'watcher stays attached while rotating to landscape')
+  assert.strictEqual(fx.boot.getAttribute('data-state'), 'starting')
+  assert.strictEqual(fx.retry.hidden, true)
+
+  fx.advanceClock(12_000)
+  fx.desktopMq.setMatches(false)
+  assert.strictEqual(fx.desktopMq.listeners.size, 1)
+  assert.strictEqual(fx.boot.getAttribute('data-state'), 'slow', 'returning to portrait syncs the elapsed slow state')
+  assert.strictEqual(fx.retry.hidden, false, 'returning to portrait shows the Retry action')
+  assert.strictEqual(fx.retry.listeners.click.length, 1, 'viewport round-trip keeps a single Retry click listener')
+
+  // Timers that fire late cannot downgrade the elapsed slow state.
+  preparingTimer.fn()
+  slowTimer.fn()
+  assert.strictEqual(fx.boot.getAttribute('data-state'), 'slow')
+  assert.strictEqual(fx.retry.hidden, false)
+
+  for (const fn of [...fx.retry.listeners.click]) fn()
+  assert.deepStrictEqual(fx.replacedUrls, ['/?__dsh_pwa_retry=1'])
+  assert.strictEqual(fx.timers.filter((timer) => timer.ms === 6000 && !timer.cleared).length, 1)
+
+  // Real UI mount tears down the guard and the persistent viewport watcher.
+  fx.root.appendChild(fx.makeEl('main'))
+  const guardObserver = fx.observers.find((observer) => !observer.disconnected && observer.targets.includes(fx.root))
+  assert.ok(guardObserver, 'boot guard observes #root before mount')
+  guardObserver.cb()
+  assert.strictEqual(fx.findById(fx.body, 'dsh-zen-boot'), null, 'mounted UI removes the boot shell')
+  assert.strictEqual(fx.desktopMq.listeners.size, 0, 'mounted UI stops the persistent viewport watcher')
+})
+
+test('inject.js: landscape auth-lost after real UI mount re-arms the viewport watcher and recovers T.authLost on portrait return', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'en-US' } })
+  const inlineSrc = extractBootShellScript(page.body)
+  const fx = createLandscapeBootFixture({ desktop: false, readyState: 'loading', serviceWorker: true })
+  const clearedKeys = [
+    'dsh-mobile-nav.session-list',
+    'dsh-mobile-nav.harvested-chips',
+    'dsh-mobile-nav.workspace',
+    'dsh-mobile-nav.workspace-title',
+  ]
+
+  vm.runInNewContext(injectSrc, fx.sandbox, { filename: 'inject.js' })
+  vm.runInNewContext(inlineSrc, fx.sandbox, { filename: 'boot-shell.js' })
+  fx.doc.readyState = 'interactive'
+  for (const fn of [...(fx.docListeners.readystatechange || [])]) fn()
+
+  assert.strictEqual(fx.desktopMq.matches, false)
+  assert.strictEqual(fx.desktopMq.listeners.size, 1, 'portrait boot installs the viewport watcher')
+  assert.ok(fx.findById(fx.body, 'dsh-zen-boot'), 'portrait boot shell mounted before real UI')
+
+  // Step 1: mount real UI, which stops the boot guard and releases the watcher.
+  fx.root.appendChild(fx.makeEl('main'))
+  const guardObserver = fx.observers.find((observer) => !observer.disconnected && observer.targets.includes(fx.root))
+  assert.ok(guardObserver, 'boot guard observes #root before mount')
+  guardObserver.cb()
+  assert.strictEqual(guardObserver.disconnected, true, 'real UI mount stops the boot guard observer')
+  assert.strictEqual(fx.desktopMq.listeners.size, 0, 'real UI mount releases the viewport watcher')
+  assert.strictEqual(fx.findById(fx.body, 'dsh-zen-boot'), null, 'real UI mount removes the boot shell')
+  const offlineBefore = (fx.winListeners.offline || []).length
+  const onlineBefore = (fx.winListeners.online || []).length
+  const revalidationBefore = (fx.winListeners['dsh-pwa:revalidation-status'] || []).length
+  const observersBefore = fx.observers.length
+
+  // Step 2: rotate to landscape after the watcher was released.
+  fx.advanceClock(5_000)
+  fx.desktopMq.setMatches(true)
+  assert.strictEqual(fx.desktopMq.listeners.size, 0, 'landscape rotation after UI mount has no watcher')
+
+  // Step 3: throttled auth-lost arrives while landscape; showBoot early-returns,
+  // so the handler re-arms the viewport watcher for the portrait return.
+  fx.sessionStorageStub.setItem('dsh_auth_lost_redirect_at', String(fx.now() - 1000))
+  for (const key of clearedKeys) fx.localStorageStub.setItem(key, 'stale')
+  for (const fn of [...(fx.swListeners.message || [])]) fn({ data: { type: 'dsh-pwa-auth-lost' } })
+  assert.deepStrictEqual(fx.replacedUrls, [], 'throttled auth-lost keeps the landscape page alive')
+  assert.strictEqual(fx.win.__DSH_PWA__.authLost, true)
+  for (const key of clearedKeys) {
+    assert.strictEqual(fx.localStorageStub.getItem(key), null, `auth-lost cleared ${key}`)
+  }
+  assert.strictEqual(fx.desktopMq.listeners.size, 1, 'landscape auth-lost re-arms the viewport watcher')
+  assert.strictEqual(fx.findById(fx.body, 'dsh-zen-boot'), null, 'landscape showBoot remains a no-op')
+  assert.strictEqual((fx.winListeners.offline || []).length, offlineBefore, 'no boot guard listener is installed during recovery')
+  assert.strictEqual((fx.winListeners.online || []).length, onlineBefore)
+  assert.strictEqual((fx.winListeners['dsh-pwa:revalidation-status'] || []).length, revalidationBefore)
+  assert.strictEqual(fx.observers.length, observersBefore, 'recovery does not reinstall the boot guard observer')
+
+  // Step 4: rotate back to portrait; the re-armed watcher recovers the overlay.
+  fx.advanceClock(1_000)
+  fx.desktopMq.setMatches(false)
+  assert.strictEqual(fx.findById(fx.body, 'dsh-zen-boot'), fx.boot, 'portrait return remounts #dsh-zen-boot')
+  assert.strictEqual(fx.boot.getAttribute('data-state'), 'issue')
+  assert.strictEqual(fx.retry.hidden, false, 'auth-lost overlay exposes the re-pair button')
+  assert.match(fx.retry.textContent, /pair again|重新配对/i)
+  assert.strictEqual(fx.retry.listeners.click.length, 1, 'one pairing Retry click listener is bound')
+  assert.strictEqual(fx.desktopMq.listeners.size, 1, 'viewport watcher stays armed for later rotations')
+  assert.strictEqual(fx.observers.length, observersBefore, 'portrait recovery keeps the boot guard stopped')
+  assert.strictEqual((fx.winListeners.offline || []).length, offlineBefore)
+  assert.strictEqual((fx.winListeners.online || []).length, onlineBefore)
+  assert.strictEqual((fx.winListeners['dsh-pwa:revalidation-status'] || []).length, revalidationBefore)
+
+  fx.win.dispatchEvent({ type: 'offline' })
+  fx.win.dispatchEvent({ type: 'online' })
+  assert.deepStrictEqual(fx.replacedUrls, [], 'auto reconnect stays inert under auth loss')
+  assert.strictEqual(fx.boot.getAttribute('data-state'), 'issue')
+  assert.strictEqual(fx.retry.hidden, false)
+
+  for (const fn of [...fx.retry.listeners.click]) fn()
+  assert.deepStrictEqual(fx.replacedUrls, ['/'], 'pairing Retry navigates to pairing once')
+})

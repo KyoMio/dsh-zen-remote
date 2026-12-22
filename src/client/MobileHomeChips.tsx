@@ -11,6 +11,7 @@ import {
 import type { Translate } from '@deepseek-ai/dsh-client-ui-slots'
 import type { MobileNavKey } from './locales.ts'
 import { isChipEnabled, toggleChip, useChipsPrefs } from './chips-store.ts'
+import { isPwaAuthLost } from './pwa-auth-lost.ts'
 import { BETTER_TOGGLE } from './sidebar-panels.ts'
 
 type IconFC = (props: { size?: number }) => React.JSX.Element
@@ -113,6 +114,7 @@ export function readCachedHarvestedChips(): HarvestedChip[] {
 
 export function writeCachedHarvestedChips(chips: readonly HarvestedChip[]): void {
   if (typeof localStorage === 'undefined') return
+  if (isPwaAuthLost()) return
   try {
     const serializable = chips
       .slice(0, MAX_CACHED_HARVESTED_CHIPS)
@@ -319,7 +321,7 @@ function useHarvestedChips(): readonly HarvestedChip[] {
   const [harvested, setHarvested] = useState<readonly HarvestedChip[]>(() => readCachedHarvestedChips())
   useEffect(() => {
     const initialCached = readCachedHarvestedChips()
-    let settled = initialCached.length === 0
+    let settled = initialCached.length === 0 || isPwaAuthLost()
     let settleTimer: ReturnType<typeof setTimeout> | null = null
     const sync = (): void => {
       const live = scanHarvest()
@@ -368,9 +370,21 @@ function useHarvestedChips(): readonly HarvestedChip[] {
       attributes: true,
       attributeFilter: ['aria-label'],
     })
+    const onAuthLost = (): void => {
+      if (settleTimer !== null) {
+        clearTimeout(settleTimer)
+        settleTimer = null
+      }
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('dsh-pwa:auth-lost', onAuthLost)
+    }
     return () => {
       observer.disconnect()
       if (settleTimer !== null) clearTimeout(settleTimer)
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('dsh-pwa:auth-lost', onAuthLost)
+      }
     }
   }, [])
   return harvested

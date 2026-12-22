@@ -18,6 +18,7 @@ import {
   reportContractDegraded,
 } from './compat/host-contracts.ts'
 import { NS } from './locales.ts'
+import { markPwaAuthLost } from './pwa-auth-lost.ts'
 import { GO_HOME_EVENT, readSavedWorkspaceTitle, writeSavedWorkspaceTitle } from './nav-store.ts'
 import { hasLayer, popLayer, pushLayer } from './history-nav.ts'
 import { isVirtual } from '../virtual-id.ts'
@@ -78,6 +79,11 @@ interface DshPwaRuntime extends StandaloneCheckWindow {
 
 export type MobileConnectionBannerState = 'offline' | 'disconnected' | 'connecting'
 
+export interface ReconnectHostOptions {
+  /** When false, a host without a live connection service must not reload the page. Default true. */
+  allowReload?: boolean
+}
+
 export function resolveMobileConnectionBanner(input: {
   connectionState: ConnectionStateLike | undefined
   browserOffline: boolean
@@ -110,7 +116,7 @@ export type MobileHomeProps =
      */
     useSessionPendingInteraction?: UsePendingInteractions
     useConnectionState?: UseConnectionState
-    reconnectHost?: () => void
+    reconnectHost?: (opts?: ReconnectHostOptions) => void
   }
 
 export const PHONE_QUERY = '(max-width: 767px)'
@@ -151,6 +157,15 @@ export function isPhoneViewport(): boolean {
     return window.matchMedia(PHONE_QUERY).matches
   } catch {
     return false
+  }
+}
+
+function matchLiveMobileShell(): boolean | undefined {
+  try {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
+    return window.matchMedia(PHONE_QUERY).matches || window.matchMedia(TABLET_QUERY).matches
+  } catch {
+    return undefined
   }
 }
 
@@ -630,9 +645,11 @@ export function MobileHome({
     if (typeof window === 'undefined') return
     const onOnline = (): void => {
       setBrowserOffline(false)
+      if (isPwaAuthLost()) return
       const current = onlineReconnectStateRef.current
-      if (!current.active) return
-      if (current.connectionState !== 'connected' || current.revalidationUnreachable) {
+      const active = matchLiveMobileShell() ?? current.active
+      if (!active) return
+      if (current.connectionState === 'disconnected' || current.revalidationUnreachable) {
         if (typeof current.reconnectHost !== 'function') return
         const now = Date.now()
         if (
@@ -642,7 +659,7 @@ export function MobileHome({
           return
         }
         lastOnlineReconnectAtRef.current = now
-        current.reconnectHost()
+        current.reconnectHost({ allowReload: false })
       }
     }
     const onOffline = (): void => setBrowserOffline(true)
@@ -950,6 +967,7 @@ export function MobileHome({
   useEffect(() => {
     const onAuthLost = (): void => {
       authLostObserved = true
+      markPwaAuthLost()
       consumePendingNotificationSession()
     }
     if (typeof window.addEventListener === 'function') {

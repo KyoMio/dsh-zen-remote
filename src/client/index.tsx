@@ -11,6 +11,7 @@ import {
   isPhoneViewport,
   setPendingNotificationSession,
 } from './MobileHome.tsx'
+import type { ReconnectHostOptions } from './MobileHome.tsx'
 import { MobileHeaderActions, MobileHeaderUtilities } from './MobileSessionHeader.tsx'
 import { MobileSessionInfo } from './MobileSessionInfo.tsx'
 import { MobileAttachButton } from './MobileAttachButton.tsx'
@@ -33,6 +34,7 @@ import { installKeyboardGuard } from './effects/keyboard-guard.ts'
 import { installKeyboardAvoid } from './effects/keyboard-avoid.ts'
 import { SharePreview } from './share/share-preview.tsx'
 import { NS } from './locales.ts'
+import { markPwaAuthLost } from './pwa-auth-lost.ts'
 import type { MobileNavKey } from './locales.ts'
 import { SettingsSection } from './settings/SettingsSection.tsx'
 import { registerSettingsPage } from './settings/register-settings.ts'
@@ -132,10 +134,10 @@ function connectionInject(ctx: ClientContext) {
     hooks: {
       connectionState: conn === undefined ? NO_CONNECTION_SOURCE : conn.state,
     },
-    reconnectHost: () => {
+    reconnectHost: (opts?: ReconnectHostOptions) => {
       const live = ctx.get('connection') as ConnectionLike | undefined
       if (live !== undefined && typeof live.reconnect === 'function') live.reconnect()
-      else if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') window.location.reload()
+      else if (opts?.allowReload !== false && typeof window !== 'undefined' && typeof window.location?.reload === 'function') window.location.reload()
     },
   }
 }
@@ -793,6 +795,7 @@ export function apply(ctx: ClientContext): void {
     }
     const onAuthLost = (): void => {
       authLostReached = true
+      markPwaAuthLost()
       cancelPending()
       setPendingNotificationSession(null)
     }

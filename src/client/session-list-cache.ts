@@ -1,6 +1,7 @@
 import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SessionId } from './compat/types.ts'
 import type { WorkspaceFilter } from './nav-store.ts'
+import { isPwaAuthLost } from './pwa-auth-lost.ts'
 
 export const SESSION_LIST_CACHE_KEY = 'dsh-mobile-nav.session-list'
 export const MAX_CACHED_SESSION_ROWS = 80
@@ -72,6 +73,7 @@ export function readCachedSessionRows(): CachedSessionRow[] {
 
 export function writeCachedSessionRows(rows: readonly CachedSessionRow[]): void {
   if (typeof localStorage === 'undefined') return
+  if (isPwaAuthLost()) return
   try {
     const payload = rows.slice(0, MAX_CACHED_SESSION_ROWS).map((row) => ({
       id: row.id,

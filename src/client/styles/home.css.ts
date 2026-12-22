@@ -1079,7 +1079,8 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     padding: 6px 12px;
     border-radius: 999px;
     border: 1px solid rgba(61, 92, 255, .28);
-    background: var(--dsw-alias-bg-base, rgba(255, 255, 255, .96));
+    background: #eef2ff;
+    background: color-mix(in srgb, var(--dsw-alias-bg-base, #ffffff) 88%, #3D5CFF);
     color: var(--dsw-alias-label-primary, #111318);
     font-size: 12px;
     line-height: 1.3;
@@ -1087,11 +1088,15 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     pointer-events: auto;
   }
   [data-mobile-nav="conn-banner"][data-state="disconnected"],
-  [data-mobile-nav="conn-banner"][data-state="offline"],
+  [data-mobile-nav="conn-banner"][data-state="offline"] {
+    border-color: rgba(217, 119, 6, .34);
+    background: rgba(217, 119, 6, .12);
+  }
   [data-mobile-nav="session-conn-banner"][data-state="disconnected"],
   [data-mobile-nav="session-conn-banner"][data-state="offline"] {
     border-color: rgba(217, 119, 6, .34);
-    background: rgba(217, 119, 6, .12);
+    background: #fef3c7;
+    background: color-mix(in srgb, var(--dsw-alias-bg-base, #ffffff) 86%, #d97706);
   }
   body[data-ds-dark-theme] [data-mobile-nav="conn-banner"],
   html[data-ds-theme-source="dark"] [data-mobile-nav="conn-banner"] {
@@ -1102,15 +1107,22 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   body[data-ds-dark-theme] [data-mobile-nav="session-conn-banner"],
   html[data-ds-theme-source="dark"] [data-mobile-nav="session-conn-banner"] {
     border-color: rgba(110, 139, 255, .32);
-    background: rgba(28, 30, 36, .95);
+    background: #1c1f26;
+    background: color-mix(in srgb, var(--dsw-alias-bg-base, #151517) 88%, #8299ff);
     color: var(--dsw-alias-label-primary, #f4f5f7);
   }
   body[data-ds-dark-theme] [data-mobile-nav="conn-banner"][data-state="disconnected"],
-  body[data-ds-dark-theme] [data-mobile-nav="conn-banner"][data-state="offline"],
-  body[data-ds-dark-theme] [data-mobile-nav="session-conn-banner"][data-state="disconnected"],
-  body[data-ds-dark-theme] [data-mobile-nav="session-conn-banner"][data-state="offline"] {
+  body[data-ds-dark-theme] [data-mobile-nav="conn-banner"][data-state="offline"] {
     border-color: rgba(245, 158, 11, .38);
     background: rgba(245, 158, 11, .16);
+  }
+  body[data-ds-dark-theme] [data-mobile-nav="session-conn-banner"][data-state="disconnected"],
+  body[data-ds-dark-theme] [data-mobile-nav="session-conn-banner"][data-state="offline"],
+  html[data-ds-theme-source="dark"] [data-mobile-nav="session-conn-banner"][data-state="disconnected"],
+  html[data-ds-theme-source="dark"] [data-mobile-nav="session-conn-banner"][data-state="offline"] {
+    border-color: rgba(245, 158, 11, .38);
+    background: #3b2a12;
+    background: color-mix(in srgb, var(--dsw-alias-bg-base, #151517) 86%, #f59e0b);
   }
   [data-mobile-nav="conn-banner-dot"] {
     width: 7px;
@@ -1134,6 +1146,8 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   }
   [data-mobile-nav="conn-banner-retry"] {
     flex: none;
+    min-height: var(--zr-target-min, 24px);
+    min-width: var(--zr-target-min, 24px);
     padding: 3px 10px;
     border: none;
     border-radius: 999px;
@@ -1193,7 +1207,8 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     padding: 6px 12px;
     border-radius: 999px;
     border: 1px solid rgba(61, 92, 255, .28);
-    background: var(--dsw-alias-bg-base, rgba(255, 255, 255, .96));
+    background: #eef2ff;
+    background: color-mix(in srgb, var(--dsw-alias-bg-base, #ffffff) 88%, #3D5CFF);
     color: var(--dsw-alias-label-primary, #111318);
     font-size: 12px;
     line-height: 1.3;
@@ -1203,12 +1218,14 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   [data-mobile-nav="session-conn-banner"][data-state="disconnected"],
   [data-mobile-nav="session-conn-banner"][data-state="offline"] {
     border-color: rgba(217, 119, 6, .34);
-    background: rgba(217, 119, 6, .12);
+    background: #fef3c7;
+    background: color-mix(in srgb, var(--dsw-alias-bg-base, #ffffff) 86%, #d97706);
   }
   body[data-ds-dark-theme] [data-mobile-nav="session-conn-banner"],
   html[data-ds-theme-source="dark"] [data-mobile-nav="session-conn-banner"] {
     border-color: rgba(110, 139, 255, .32);
-    background: rgba(28, 30, 36, .95);
+    background: #1c1f26;
+    background: color-mix(in srgb, var(--dsw-alias-bg-base, #151517) 88%, #8299ff);
     color: var(--dsw-alias-label-primary, #f4f5f7);
   }
   body[data-ds-dark-theme] [data-mobile-nav="session-conn-banner"][data-state="disconnected"],
@@ -1216,7 +1233,8 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   html[data-ds-theme-source="dark"] [data-mobile-nav="session-conn-banner"][data-state="disconnected"],
   html[data-ds-theme-source="dark"] [data-mobile-nav="session-conn-banner"][data-state="offline"] {
     border-color: rgba(245, 158, 11, .38);
-    background: rgba(245, 158, 11, .16);
+    background: #3b2a12;
+    background: color-mix(in srgb, var(--dsw-alias-bg-base, #151517) 86%, #f59e0b);
   }
   [data-mobile-nav="conn-banner-dot"] {
     width: 7px;
@@ -1240,6 +1258,8 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   }
   [data-mobile-nav="conn-banner-retry"] {
     flex: none;
+    min-height: var(--zr-target-min, 24px);
+    min-width: var(--zr-target-min, 24px);
     padding: 3px 10px;
     border: none;
     border-radius: 999px;

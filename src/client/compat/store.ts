@@ -23,6 +23,7 @@ import type {
   StoreInstance,
   StoreSpec,
 } from '@deepseek-ai/dsh-client-ui-slots'
+import { isPwaAuthLost } from '../pwa-auth-lost.ts'
 
 export interface SnapshotStore<T> {
   getSnapshot(): T
@@ -59,6 +60,7 @@ export function createSnapshotStore<T>(
 
   const persist = (): void => {
     if (persistName === undefined || typeof localStorage === 'undefined') return
+    if (isPwaAuthLost()) return
     try {
       localStorage.setItem(persistName, JSON.stringify(state))
     } catch (error) {
