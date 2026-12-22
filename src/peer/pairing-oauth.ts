@@ -183,8 +183,8 @@ export class PairingOAuthClient {
   readonly #heartbeatMs: number
   readonly #backoffMs: readonly number[]
   readonly #earlyExpiryCapMs: number
-  readonly #setTimeout: typeof setTimeout
-  readonly #clearTimeout: typeof clearTimeout
+  readonly #setTimeout: typeof setTimeout | undefined
+  readonly #clearTimeout: typeof clearTimeout | undefined
 
   constructor(
     private readonly fetchImpl: typeof fetch = fetch,
@@ -196,8 +196,8 @@ export class PairingOAuthClient {
     this.#heartbeatMs = options.heartbeatMs ?? DEFAULT_HEARTBEAT_MS
     this.#backoffMs = options.backoffMs ?? DEFAULT_BACKOFF_MS
     this.#earlyExpiryCapMs = options.earlyExpiryCapMs ?? DEFAULT_EARLY_EXPIRY_CAP_MS
-    this.#setTimeout = options.setTimeout ?? globalThis.setTimeout
-    this.#clearTimeout = options.clearTimeout ?? globalThis.clearTimeout
+    this.#setTimeout = options.setTimeout
+    this.#clearTimeout = options.clearTimeout
   }
 
   #safeLoadStorage(): StorageLoadResult {
@@ -376,7 +376,7 @@ export class PairingOAuthClient {
   }
 
   #clearTimer(flow: Flow): void {
-    if (flow.timer !== undefined) this.#clearTimeout(flow.timer)
+    if (flow.timer !== undefined) (this.#clearTimeout ?? globalThis.clearTimeout)(flow.timer)
     flow.timer = undefined
   }
 
@@ -393,7 +393,7 @@ export class PairingOAuthClient {
         flow.abort.abort()
         return
       }
-      flow.timer = this.#setTimeout(() => {
+      flow.timer = (this.#setTimeout ?? globalThis.setTimeout)(() => {
         if (this.#disposed || this.#flow !== flow || flow.abort.signal.aborted) return
         this.#armTimer(flow)
       }, Math.min(MAX_TIMEOUT_MS, remaining))
@@ -419,7 +419,7 @@ export class PairingOAuthClient {
       this.#expireFlow(flow, 'expired', true)
       return
     }
-    flow.timer = this.#setTimeout(() => {
+    flow.timer = (this.#setTimeout ?? globalThis.setTimeout)(() => {
       if (this.#disposed || this.#flow !== flow || flow.abort.signal.aborted) return
       flow.timer = undefined
       if (flow.state !== 'ready') return
@@ -837,7 +837,7 @@ export class PairingOAuthClient {
   }
 
   #clearRenewTimer(): void {
-    if (this.#renewTimer !== undefined) this.#clearTimeout(this.#renewTimer)
+    if (this.#renewTimer !== undefined) (this.#clearTimeout ?? globalThis.clearTimeout)(this.#renewTimer)
     this.#renewTimer = undefined
   }
 
@@ -855,7 +855,7 @@ export class PairingOAuthClient {
     this.#clearRenewTimer()
     if (!this.#backgroundActive || this.#disposed) return
     const delay = Math.max(MIN_RENEW_DELAY_MS, Math.min(MAX_TIMEOUT_MS, delayMs))
-    const timer = this.#setTimeout(() => {
+    const timer = (this.#setTimeout ?? globalThis.setTimeout)(() => {
       if (this.#disposed) return
       if (this.#renewTimer !== timer) return
       this.#renewTimer = undefined

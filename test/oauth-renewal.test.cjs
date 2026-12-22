@@ -22,6 +22,20 @@ const CLIENT_ROUTES_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'clien
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const GRACE_WINDOW_MS = 30_000
+const WAIT_TIMEOUT_MS = 5000
+
+function withRealTimeout(promise, label, timeoutMs = WAIT_TIMEOUT_MS) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = globalThis.setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+    if (typeof timer.unref === 'function') timer.unref()
+  })
+  return Promise.race([promise, timeout]).finally(() => {
+    globalThis.clearTimeout(timer)
+  })
+}
 
 function randomToken() {
   return randomBytes(32).toString('base64url')
@@ -66,7 +80,8 @@ function createManualTimers(clock) {
   const pending = new Map()
   const waiters = []
   const notify = () => {
-    while (waiters.length > 0) waiters.shift()()
+    const snapshot = waiters.splice(0)
+    for (const fn of snapshot) fn()
   }
   return {
     pending,
@@ -79,25 +94,56 @@ function createManualTimers(clock) {
     clearTimeout(id) {
       pending.delete(id)
     },
-    waitForTimer(predicate = () => pending.size > 0) {
-      if (predicate()) return Promise.resolve()
-      return new Promise((resolve) => {
+    waitForTimer(predicate = () => pending.size > 0, timeoutMs = WAIT_TIMEOUT_MS) {
+      if ([...pending.values()].some((entry) => predicate(entry))) return Promise.resolve()
+      return new Promise((resolve, reject) => {
+        let settled = false
+        let timeout
+        const cleanup = () => {
+          globalThis.clearTimeout(timeout)
+          const index = waiters.indexOf(check)
+          if (index >= 0) waiters.splice(index, 1)
+        }
+        const finish = () => {
+          if (settled) return
+          settled = true
+          cleanup()
+          resolve()
+        }
         const check = () => {
-          if (predicate()) resolve()
+          if (settled) return
+          if ([...pending.values()].some((entry) => predicate(entry))) finish()
           else waiters.push(check)
         }
+        timeout = globalThis.setTimeout(() => {
+          if (settled) return
+          settled = true
+          cleanup()
+          reject(new Error(`waitForTimer timed out after ${timeoutMs}ms`))
+        }, timeoutMs)
+        if (typeof timeout.unref === 'function') timeout.unref()
         waiters.push(check)
       })
     },
-    advance(ms) {
-      clock.now += ms
-      const due = [...pending.entries()]
-        .filter(([, entry]) => entry.dueAt <= clock.now)
-        .sort((a, b) => a[1].dueAt - b[1].dueAt)
-      for (const [id, entry] of due) {
-        if (!pending.has(id)) continue
-        pending.delete(id)
-        entry.fn()
+    advance(ms, maxSteps = 1000) {
+      const target = clock.now + ms
+      clock.now = target
+      let steps = 0
+      for (;;) {
+        let dueId
+        let dueEntry
+        for (const [id, entry] of pending) {
+          if (entry.dueAt > target) continue
+          if (dueEntry === undefined || entry.dueAt < dueEntry.dueAt) {
+            dueId = id
+            dueEntry = entry
+          }
+        }
+        if (dueEntry === undefined) break
+        steps += 1
+        if (steps > maxSteps) throw new Error('manual timer spin detected')
+        pending.delete(dueId)
+        dueEntry.fn()
       }
     },
   }
@@ -316,9 +362,27 @@ async function startMockGateway(options = {}) {
     url,
     origin: url,
     setMode(mode) { state.mode = mode },
-    waitForRefresh(count = 1) {
+    waitForRefresh(count = 1, timeoutMs = WAIT_TIMEOUT_MS) {
       if (state.refreshRequests.length >= count) return Promise.resolve()
-      return new Promise((resolve) => { refreshWaiters.push({ count, resolve }) })
+      return new Promise((resolve, reject) => {
+        let settled = false
+        let timer
+        const finish = (error) => {
+          if (settled) return
+          settled = true
+          globalThis.clearTimeout(timer)
+          if (error !== undefined) reject(error)
+          else resolve()
+        }
+        const waiter = { count, resolve: () => finish() }
+        timer = globalThis.setTimeout(() => {
+          const index = refreshWaiters.indexOf(waiter)
+          if (index >= 0) refreshWaiters.splice(index, 1)
+          finish(new Error(`waitForRefresh(${count}) timed out after ${timeoutMs}ms`))
+        }, timeoutMs)
+        if (typeof timer.unref === 'function') timer.unref()
+        refreshWaiters.push(waiter)
+      })
     },
     async close() {
       server.closeAllConnections?.()
@@ -510,7 +574,7 @@ test('503, 429 and network drop never clear persisted credentials; background ba
     await timers.waitForTimer(() => [...timers.pending.values()].some((entry) => entry.ms >= 1_000 && entry.ms <= 60_000))
     gateway.setMode('ok')
     timers.advance(2_000)
-    await recoveredPromise
+    await withRealTimeout(recoveredPromise, `${fault}: recovery`)
     const recovered = mods.readPairingOAuth(file)
     assert.notEqual(recovered.token, seeded.token, `${fault}: backoff retries and renews once the gateway recovers`)
     assert.equal(recovered.refreshToken, gateway.state.refreshToken)
@@ -1052,12 +1116,33 @@ test('MF-05: forced 401 refresh failure does not spin a 0ms background timer and
   const readsAfterFailure = loadCount
   gateway.setMode('ok')
   timers.advance(backoffTimer.ms)
-  await recoveredPromise
+  await withRealTimeout(recoveredPromise, 'MF-05 recovery')
   const readsAfterRecovery = loadCount
+  await timers.waitForTimer((entry) => entry.ms >= 1_000 && entry.ms <= 60 * 60_000)
+  const nextRenewTimer = [...timers.pending.values()].find((entry) => entry.ms >= 1_000 && entry.ms <= 60 * 60_000)
+  assert.ok(nextRenewTimer, 'recovery arms the next normal renewal cycle timer')
+  assert.ok(nextRenewTimer.ms >= 1_000, `recovered renewal timer is not a 0ms spin (ms=${nextRenewTimer.ms})`)
+  assert.equal([...timers.pending.values()].some((entry) => entry.ms < 1_000), false, 'no 0ms timer remains after recovery')
+  const refreshRequestsAfterRecovery = gateway.state.refreshRequests.length
   timers.advance(150)
+  assert.equal(gateway.state.refreshRequests.length, refreshRequestsAfterRecovery, 'advancing inside the normal renewal window issues no extra refresh')
   assert.ok(loadCount - readsAfterRecovery <= 8, `no 0ms timer spin after backoff (reads delta ${loadCount - readsAfterRecovery})`)
   assert.ok(loadCount - readsAfterFailure < 80, 'background retry stayed bounded')
   assert.equal(gateway.state.refreshRequests.length, 2)
+})
+
+test('manual timer waitForTimer waits past unrelated timers without spinning notify()', async () => {
+  const clock = { now: 1_000 }
+  const timers = createManualTimers(clock)
+  let resolved = false
+  const wait = timers.waitForTimer((entry) => entry.ms <= 60_000).then(() => { resolved = true })
+  const guarded = withRealTimeout(wait, 'waitForTimer ignores unrelated timer')
+  timers.setTimeout(() => {}, 600_000)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(resolved, false, 'an unrelated 600_000ms timer does not satisfy the predicate')
+  timers.setTimeout(() => {}, 5_000)
+  await guarded
+  assert.equal(resolved, true, 'a matching 5_000ms timer wakes the waiter')
 })
 
 test('MF-07: storage load/clear I/O failures degrade safely without uncaught exceptions', async (t) => {

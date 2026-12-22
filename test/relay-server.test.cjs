@@ -757,6 +757,60 @@ test('invoke: accepts payload up to maxInvokeBodyBytes (production ceiling MAX_I
   } finally { await server.stop() }
 })
 
+test('invoke: the production default ceiling rejects a declared 72 MiB + 1 body with 413 and does not reject exactly 72 MiB', async () => {
+  const { EventEmitter } = require('node:events')
+  const parts = makeParts('invoke-default-ceiling')
+  parts.store.share('session-a')
+
+  const invokeWithDeclaredLength = async (contentLength) => {
+    const req = Object.assign(new EventEmitter(), {
+      method: 'POST',
+      url: '/_dsh/zen-remote/relay/v1/invoke',
+      headers: {
+        ...AUTH,
+        'content-type': 'application/json',
+        'content-length': String(contentLength),
+      },
+      socket: { remoteAddress: '127.0.0.1' },
+    })
+    const headers = new Map()
+    let statusCode = 0
+    const chunks = []
+    const res = Object.assign(new EventEmitter(), {
+      statusCode,
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false,
+      setHeader(name, value) { headers.set(name.toLowerCase(), value) },
+      getHeader(name) { return headers.get(name.toLowerCase()) },
+      writeHead(code) { this.statusCode = code; this.headersSent = true; return this },
+      end(chunk) {
+        if (chunk !== undefined) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)))
+        this.writableEnded = true
+        this.emit('finish')
+      },
+      destroy() { this.destroyed = true; this.emit('close') },
+    })
+    const pending = parts.handler(req, res)
+    req.emit('end')
+    await pending
+    return {
+      status: res.statusCode,
+      body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+    }
+  }
+
+  const overLimit = await invokeWithDeclaredLength(MAX_INVOKE_BODY_BYTES + 1)
+  assert.equal(overLimit.status, 413, 'declared 72 MiB + 1 is rejected by the production default Content-Length gate')
+  assert.deepEqual(overLimit.body, { ok: false, error: { code: 'payload-too-large', details: {} } })
+  assert.equal(parts.calls.length, 0)
+
+  const atLimit = await invokeWithDeclaredLength(MAX_INVOKE_BODY_BYTES)
+  assert.equal(atLimit.status, 400, 'declared exactly 72 MiB passes the Content-Length gate and reaches body validation')
+  assert.deepEqual(atLimit.body, { ok: false, error: { code: 'bad-request' } })
+  assert.equal(parts.calls.length, 0)
+})
+
 test('invoke: malformed JSON stays a 400, distinct from the 413 oversize answer', async () => {
   const parts = makeParts('invoke-bad-json')
   const server = await startServer(parts.handler)
