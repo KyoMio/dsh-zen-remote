@@ -77,6 +77,11 @@ import type {
   VerifyEmailOtpInput,
 } from './types.js';
 
+/** 旧库 hosted_route_id 回填批量：每批独立短事务，避免大表长事务与锁竞争 */
+const HOSTED_ROUTE_BACKFILL_BATCH_SIZE = 500;
+/** hosted_route_id 索引创建的事务级咨询锁 key：双实例并发 initSchema 时串行 DDL，避免系统目录 23505 */
+const HOSTED_ROUTE_INDEX_LOCK_KEY = 1515279694;
+
 const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
   `CREATE TABLE IF NOT EXISTS system_settings (
     key TEXT PRIMARY KEY,
@@ -124,6 +129,7 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
     name TEXT,
     note TEXT,
     pwa_subdomain TEXT,
+    hosted_route_id TEXT,
     status TEXT NOT NULL CHECK (status IN ('pending','authorized','paused','mismatch','revoked')),
     public_key_hex TEXT NOT NULL,
     candidate_public_key_hex TEXT,
@@ -137,6 +143,7 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
   )`,
   "ALTER TABLE network_members ADD COLUMN IF NOT EXISTS device_role TEXT CHECK (device_role IN ('owner', 'member'))",
   'ALTER TABLE network_members ADD COLUMN IF NOT EXISTS pwa_subdomain TEXT',
+  'ALTER TABLE network_members ADD COLUMN IF NOT EXISTS hosted_route_id TEXT',
   'CREATE UNIQUE INDEX IF NOT EXISTS idx_members_pwa_subdomain ON network_members(pwa_subdomain) WHERE pwa_subdomain IS NOT NULL',
   // GC-2：用户组 / 月度中转流量 / 邮箱 OTP
   `CREATE TABLE IF NOT EXISTS user_groups (
@@ -407,6 +414,54 @@ export class PgStore implements GatewayStore {
   async initSchema(): Promise<void> {
     for (const ddl of PG_SCHEMA_STATEMENTS) {
       await this.query(ddl, []);
+    }
+    await this.backfillHostedRouteIds();
+    await this.inTransaction(async (tx) => {
+      await tx('SELECT pg_advisory_xact_lock($1::bigint)', [HOSTED_ROUTE_INDEX_LOCK_KEY]);
+      await tx(
+        'CREATE INDEX IF NOT EXISTS idx_members_hosted_route_id ON network_members(hosted_route_id)',
+        [],
+      );
+    });
+  }
+
+  private async backfillHostedRouteIds(batchSize = HOSTED_ROUTE_BACKFILL_BATCH_SIZE): Promise<void> {
+    while (true) {
+      // 选批与 unnest 更新同处一个短事务：SELECT ... FOR UPDATE 按主键顺序真实锁定目标行，
+      // 并发实例持锁顺序一致，避免 UPDATE FROM 计划不保证加锁顺序导致 40P01 死锁。
+      const batchLength = await this.inTransaction(async (tx) => {
+        const { rows } = await tx(
+          `SELECT network_id, node_id
+           FROM network_members
+           WHERE hosted_route_id IS NULL
+           ORDER BY network_id, node_id
+           LIMIT $1
+           FOR UPDATE`,
+          [batchSize],
+        );
+        if (rows.length === 0) return 0;
+        const networkIds: string[] = [];
+        const nodeIds: string[] = [];
+        const routeIds: string[] = [];
+        for (const row of rows) {
+          const networkId = str(row.network_id);
+          const nodeId = str(row.node_id);
+          networkIds.push(networkId);
+          nodeIds.push(nodeId);
+          routeIds.push(deriveHostedRouteId(networkId, nodeId));
+        }
+        await tx(
+          `UPDATE network_members AS m
+           SET hosted_route_id = v.hosted_route_id
+           FROM unnest($1::text[], $2::text[], $3::text[]) AS v(network_id, node_id, hosted_route_id)
+           WHERE m.network_id = v.network_id
+             AND m.node_id = v.node_id
+             AND m.hosted_route_id IS NULL`,
+          [networkIds, nodeIds, routeIds],
+        );
+        return rows.length;
+      });
+      if (batchLength === 0 || batchLength < batchSize) break;
     }
   }
 
@@ -1416,9 +1471,10 @@ export class PgStore implements GatewayStore {
           );
           return mapMemberRow(updated.rows[0] as Row);
         }
+        const hostedRouteId = deriveHostedRouteId(input.networkId, input.nodeId);
         const inserted = await tx(
-          'INSERT INTO network_members (network_id, node_id, name, note, status, public_key_hex, candidate_public_key_hex, nat_type, created_at, device_role) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9) RETURNING *',
-          [input.networkId, input.nodeId, input.name ?? null, input.note ?? null, nextStatus, input.publicKeyHex, 'unknown', new Date(), deviceRole],
+          'INSERT INTO network_members (network_id, node_id, name, note, hosted_route_id, status, public_key_hex, candidate_public_key_hex, nat_type, created_at, device_role) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9, $10) RETURNING *',
+          [input.networkId, input.nodeId, input.name ?? null, input.note ?? null, hostedRouteId, nextStatus, input.publicKeyHex, 'unknown', new Date(), deviceRole],
         );
         return mapMemberRow(inserted.rows[0] as Row);
       }
@@ -1521,16 +1577,6 @@ export class PgStore implements GatewayStore {
     };
   }
 
-  private findPwaLookupByRouteId(rows: Row[], targetRouteId: string): PwaMemberLookup | null {
-    for (const raw of rows) {
-      const row = raw as Row;
-      if (deriveHostedRouteId(str(row.network_id), str(row.node_id)) === targetRouteId) {
-        return this.mapPwaLookup(row);
-      }
-    }
-    return null;
-  }
-
   async findMemberByPwaLabel(label: string): Promise<PwaMemberLookup | null> {
     const normalized = label.trim().toLowerCase();
     if (normalized.length === 0) return null;
@@ -1543,21 +1589,21 @@ export class PgStore implements GatewayStore {
     }
     const autoMatch = /^d-([a-f0-9]{16})$/.exec(normalized);
     if (autoMatch === null) return null;
-    const candidates = await this.query(
-      "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked' AND pwa_subdomain IS NULL",
-      [],
+    const fallback = await this.query(
+      "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = $1 AND status <> 'revoked' AND pwa_subdomain IS NULL LIMIT 1",
+      [autoMatch[1] as string],
     );
-    return this.findPwaLookupByRouteId(candidates.rows as Row[], autoMatch[1] as string);
+    return fallback.rows.length > 0 ? this.mapPwaLookup(fallback.rows[0] as Row) : null;
   }
 
   async findMemberByHostedRouteId(routeId: string): Promise<PwaMemberLookup | null> {
     const normalized = routeId.trim().toLowerCase();
     if (!/^[a-f0-9]{16}$/.test(normalized)) return null;
     const { rows } = await this.query(
-      "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked'",
-      [],
+      "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = $1 AND status <> 'revoked' LIMIT 1",
+      [normalized],
     );
-    return this.findPwaLookupByRouteId(rows as Row[], normalized);
+    return rows.length > 0 ? this.mapPwaLookup(rows[0] as Row) : null;
   }
 
   async removeMember(networkId: string, nodeId: string): Promise<void> {
