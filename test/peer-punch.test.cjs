@@ -463,6 +463,37 @@ test('manager lanEndpoints(): real interface enumeration carrying the bound port
   }
 })
 
+test('enableIpv6: false is honored even when PeerPunchManager owns its primary socket', async (t) => {
+  const created = []
+  const origCreateSocket = dgram.createSocket.bind(dgram)
+  t.mock.method(dgram, 'createSocket', (opts) => {
+    const type = typeof opts === 'string' ? opts : opts?.type
+    const sock = origCreateSocket(opts)
+    created.push({ type, sock })
+    return sock
+  })
+  const mgr = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: generatePeerIdentity(),
+    bindHost: '127.0.0.1',
+    enableIpv6: false,
+    clock: manualClock(),
+    interfaces: () => ({
+      en0: [
+        { address: '192.168.1.10', family: 'IPv4', internal: false },
+        { address: 'fd00::10', family: 'IPv6', internal: false },
+      ],
+    }),
+  })
+  t.after(() => mgr.close())
+  await mgr.ready()
+  assert.deepEqual(created.map((entry) => entry.type), ['udp4'], 'explicit enableIpv6: false creates zero IPv6 sockets')
+  assert.equal(mgr.getPrimarySocket(), created[0].sock)
+  const endpoints = mgr.lanEndpoints()
+  const port = created[0].sock.address().port
+  assert.deepEqual(endpoints, [`192.168.1.10:${port}`], 'only IPv4 endpoints are advertised')
+})
+
 // -- 2. dual-port STUN self-check ---------------------------------------------------
 
 test('probe: both gateway ports agree + reflexive ip is local → public', async () => {
@@ -692,6 +723,78 @@ test('probe: serverPortRole fallback handles port-rewritten stun-reply sources',
     await new Promise((resolve) => altSocket.close(resolve))
     await new Promise((resolve) => responder.close(resolve))
   }
+})
+
+class FakeStunSocket extends EventEmitter {
+  constructor() {
+    super()
+    this.port = 41000
+    this.sent = []
+    this.closed = false
+  }
+  address() {
+    if (this.closed) {
+      throw Object.assign(new Error('not running'), { code: 'ERR_SOCKET_DGRAM_NOT_RUNNING' })
+    }
+    return { address: '127.0.0.1', port: this.port, family: 'IPv4' }
+  }
+  send(buf, port, host, callback) {
+    if (this.closed) {
+      throw Object.assign(new Error('Not running'), { code: 'ERR_SOCKET_DGRAM_NOT_RUNNING' })
+    }
+    this.sent.push({ port, host, bytes: Buffer.from(buf) })
+    if (typeof callback === 'function') process.nextTick(() => callback(null))
+  }
+  close() {
+    this.closed = true
+  }
+}
+
+for (const trigger of ['close', 'error']) {
+  test(`probeStunNatType settles null when the reused socket emits ${trigger} before the retry timer fires`, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    t.after(() => t.mock.timers.reset())
+    const socket = new FakeStunSocket()
+    const probe = probeStunNatType({
+      primaryHost: '127.0.0.1',
+      primaryPort: 40000,
+      altPort: 40001,
+      networkId: NET_ID,
+      identity: PROBE_IDENTITY,
+      socket,
+      timeoutMs: 1500,
+    })
+    assert.equal(socket.sent.length, 2, 'initial probes sent from the reused socket')
+    if (trigger === 'close') socket.closed = true
+    socket.emit(trigger, Object.assign(new Error('bad fd'), { code: 'EBADF' }))
+    const result = await probe
+    assert.deepEqual(result, { reflexiveEndpoint: null, natType: 'unknown' })
+    t.mock.timers.tick(5_000)
+    await Promise.resolve()
+    assert.equal(socket.sent.length, 2, 'aborted probe clears the retry timer and never resends')
+    assert.equal(trigger === 'close' ? socket.closed : true, true)
+  })
+}
+
+test('probeStunNatType catches a dead-socket retry send instead of throwing from the timer', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.after(() => t.mock.timers.reset())
+  const socket = new FakeStunSocket()
+  const probe = probeStunNatType({
+    primaryHost: '127.0.0.1',
+    primaryPort: 40000,
+    altPort: 40001,
+    networkId: NET_ID,
+    identity: PROBE_IDENTITY,
+    socket,
+    timeoutMs: 1500,
+  })
+  assert.equal(socket.sent.length, 2)
+  socket.closed = true
+  t.mock.timers.tick(400)
+  const result = await probe
+  assert.deepEqual(result, { reflexiveEndpoint: null, natType: 'unknown' })
+  assert.equal(socket.sent.length, 2, 'the failed retry never reached the wire')
 })
 
 test('two managers punch through real loopback UDP and derive interop E2EE ciphers < 200ms', async () => {
@@ -2861,73 +2964,89 @@ test('probeStunNatType resolves to cone when interfaces throws ERR_SYSTEM_ERROR'
   assert.deepEqual(uncaught, [])
 })
 
-async function waitForCondition(predicate, label, ms = 2000) {
-  const deadline = Date.now() + ms
-  while (Date.now() < deadline) {
-    if (predicate()) return
-    await sleep(5)
-  }
-  assert.ok(predicate(), `${label} within ${ms}ms`)
-}
+const tick = () => new Promise((resolve) => setImmediate(resolve))
 
-test('PeerPunchManager recovers owned IPv4 socket on fatal error, handles bind failure, and suppresses callback after close', async (t) => {
-  const waitFor = waitForCondition
-  let now = 0
-  const clock = {
-    now: () => now,
-    setTimeout: (fn, ms) => setTimeout(fn, ms),
-    clearTimeout: (handle) => clearTimeout(handle),
-  }
+test('PeerPunchManager recovers owned IPv4 socket with bounded bind retry backoff and send-path recovery', async (t) => {
+  const clock = manualClock()
   const recovered = []
-  const origCreateSocket = dgram.createSocket.bind(dgram)
-  let nextReplacementMode = 'real'
-  let delayedSocket = null
+  const created = []
+  const bindPlan = [
+    'ok',
+    'async-error',
+    'sync-throw',
+    'async-error',
+    'async-error',
+    'async-error',
+    'ok',
+    'ok',
+    'ok',
+    'async-error',
+    'ok',
+  ]
+  let assignedPort = 54321
 
-  class ControlledUdpSocket extends EventEmitter {
+  class ScriptedUdp4Socket extends EventEmitter {
     constructor(port) {
       super()
-      this._port = 0
-      this._assignedPort = port
+      this.assignedPort = port
+      this.port = 0
+      this.bound = false
       this.closed = false
-      this.unreffed = false
-      this.bindArgs = null
+      this.closeCalls = 0
+      this.bindCalls = []
+      this.sent = []
+      this.throwOnSend = null
     }
-    unref() { this.unreffed = true; return this }
+    unref() { return this }
     address() {
-      if (this._port <= 0) throw new Error('not bound')
-      return { address: '127.0.0.1', port: this._port }
+      if (!this.bound || this.closed) {
+        throw Object.assign(new Error('not running'), { code: 'ERR_SOCKET_DGRAM_NOT_RUNNING' })
+      }
+      return { address: '127.0.0.1', port: this.port, family: 'IPv4' }
     }
     bind(opts) {
-      this.bindArgs = opts
-      if (nextReplacementMode === 'bind-error') {
-        nextReplacementMode = 'real'
-        process.nextTick(() => {
-          this.emit('error', Object.assign(new Error('bind failed'), { code: 'EADDRNOTAVAIL' }))
-        })
-      } else if (nextReplacementMode === 'delayed') {
-        nextReplacementMode = 'real'
-        delayedSocket = this
-      } else {
-        process.nextTick(() => {
-          this._port = this._assignedPort
-          this.emit('listening')
-        })
+      this.bindCalls.push(opts)
+      const outcome = bindPlan.shift() ?? 'ok'
+      if (outcome === 'sync-throw') {
+        throw Object.assign(new Error('bind threw'), { code: 'EADDRINUSE' })
       }
+      process.nextTick(() => {
+        if (this.closed) return
+        if (outcome === 'async-error') {
+          this.emit('error', Object.assign(new Error('bind failed'), { code: 'EADDRNOTAVAIL' }))
+          return
+        }
+        this.bound = true
+        this.port = this.assignedPort
+        this.emit('listening')
+      })
     }
-    send() {}
-    close() { this.closed = true }
+    send(bytes, port, address, callback) {
+      if (this.closed) {
+        throw Object.assign(new Error('Not running'), { code: 'ERR_SOCKET_DGRAM_NOT_RUNNING' })
+      }
+      if (this.throwOnSend) throw this.throwOnSend
+      this.sent.push({ bytes: Buffer.from(bytes), port, address })
+      if (typeof callback === 'function') process.nextTick(() => callback(null))
+    }
+    close() {
+      this.closeCalls += 1
+      this.closed = true
+      this.bound = false
+    }
   }
 
-  t.mock.method(dgram, 'createSocket', (opts) => {
-    if (nextReplacementMode !== 'real') {
-      return new ControlledUdpSocket(54321)
-    }
-    return origCreateSocket(opts)
+  t.mock.method(dgram, 'createSocket', () => {
+    const sock = new ScriptedUdp4Socket(assignedPort++)
+    created.push(sock)
+    return sock
   })
 
+  const local = generatePeerIdentity()
+  const peer = generatePeerIdentity()
   const mgr = new PeerPunchManager({
     networkId: NET_ID,
-    identity: generatePeerIdentity(),
+    identity: local,
     socket6: null,
     bindHost: '127.0.0.1',
     clock,
@@ -2937,101 +3056,214 @@ test('PeerPunchManager recovers owned IPv4 socket on fatal error, handles bind f
   await mgr.ready()
 
   const first = mgr.getPrimarySocket()
-  const firstPort = first.address().port
-  assert.ok(firstPort > 0)
+  assert.equal(first, created[0])
+  assert.ok(first.address().port > 0)
+  assert.equal(clock.pendingCount(), 0)
 
-  // First fatal error at clock.now() === 0 must recover immediately
   first.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
-  await waitFor(() => recovered.length === 1, 'initial IPv4 recovery')
-  assert.deepEqual(recovered, [4])
-  const second = mgr.getPrimarySocket()
-  assert.notEqual(second, first)
-  assert.ok(second.address().port > 0 && second.address().port !== firstPort)
+  assert.equal(created.length, 2, 'first replacement is created immediately')
+  assert.equal(first.closed, true)
+  assert.equal(first.closeCalls, 1, 'faulted socket is closed exactly once')
+  assert.equal(mgr.getPrimarySocket(), null, 'unbound replacement is not exposed')
+  const failedAsync = created[1]
+  assert.deepEqual(failedAsync.bindCalls, [{ port: 0, address: '127.0.0.1' }])
+  await tick()
+  assert.equal(failedAsync.closed, true, 'async bind failure closes the failed replacement')
+  assert.equal(recovered.length, 0)
+  assert.equal(clock.pendingCount(), 1, '500ms retry timer is armed')
+  assert.equal(mgr.getPrimarySocket(), null)
 
-  // Within 1000ms cooldown, another fatal error is ignored
-  second.emit('error', Object.assign(new Error('net unreachable'), { code: 'ENETUNREACH' }))
-  await sleep(30)
-  assert.equal(mgr.getPrimarySocket(), second)
-  assert.deepEqual(recovered, [4])
+  clock.advance(499)
+  assert.equal(created.length, 2, 'retry does not fire early')
+  clock.advance(1)
+  assert.equal(created.length, 3, '500ms retry creates the next replacement')
+  const failedSync = created[2]
+  assert.equal(failedSync.closed, true, 'sync bind throw closes the failed replacement')
+  assert.equal(clock.pendingCount(), 1, '1000ms retry timer is armed')
+  assert.equal(mgr.getPrimarySocket(), null)
+  assert.equal(recovered.length, 0)
 
-  // Async bind error on replacement clears recoveringSocket so future recovery is not locked
-  now += 1_000
-  nextReplacementMode = 'bind-error'
-  second.emit('error', Object.assign(new Error('net unreachable'), { code: 'ENETUNREACH' }))
-  await waitFor(() => mgr.getPrimarySocket() !== second && mgr.getPrimarySocket().closed === true, 'failed replacement closed')
-  assert.deepEqual(recovered, [4])
+  clock.advance(999)
+  assert.equal(created.length, 3)
+  clock.advance(1)
+  assert.equal(created.length, 4, '1000ms retry creates the next replacement')
+  const failedThird = created[3]
+  await tick()
+  assert.equal(failedThird.closed, true)
+  assert.equal(clock.pendingCount(), 1)
+  assert.equal(recovered.length, 0)
 
-  const failedReplacement = mgr.getPrimarySocket()
-  now += 1_000
-  failedReplacement.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
-  await waitFor(() => recovered.length === 2, 'subsequent recovery after bind error')
+  clock.advance(1_999)
+  assert.equal(created.length, 4)
+  clock.advance(1)
+  assert.equal(created.length, 5, '2000ms retry creates the next replacement')
+  const failedFourth = created[4]
+  await tick()
+  assert.equal(failedFourth.closed, true)
+  assert.equal(clock.pendingCount(), 1)
+
+  clock.advance(4_999)
+  assert.equal(created.length, 5)
+  clock.advance(1)
+  assert.equal(created.length, 6, '5000ms retry creates the next replacement')
+  const failedFifth = created[5]
+  await tick()
+  assert.equal(failedFifth.closed, true)
+  assert.equal(clock.pendingCount(), 1)
+
+  clock.advance(4_999)
+  assert.equal(created.length, 6)
+  clock.advance(1)
+  assert.equal(created.length, 7, 'retry backoff holds at the 5000ms cap')
+  const recoveredSocket = created[6]
+  await tick()
+  assert.equal(recoveredSocket.bound, true)
+  assert.equal(clock.pendingCount(), 0)
+  assert.deepEqual(recovered, [4])
+  assert.equal(mgr.getPrimarySocket(), recoveredSocket)
+
+  mgr.beginPunch({
+    peerNodeId: peer.nodeId,
+    peerPublicKeyHex: peer.publicKeyHex,
+    lanEndpoints: ['127.0.0.1:43210'],
+  })
+  const sentHello = recoveredSocket.sent.find((entry) => JSON.parse(entry.bytes.toString('utf8')).kind === 'zr-hello')
+  assert.ok(sentHello, 'recovered socket sends HELLO')
+  assert.equal(sentHello.port, 43210)
+
+  const peerEph = generateEphemeralX25519()
+  recoveredSocket.emit('message', buildPeerHandshakeEnvelope({
+    kind: 'hello',
+    networkId: NET_ID,
+    identity: peer,
+    selfEphPubHex: peerEph.publicKeyHex,
+    peerNodeId: local.nodeId,
+    peerEphPubHex: null,
+    nonce: randomBytes(8).toString('hex'),
+    timestamp: clock.now(),
+  }), { address: '127.0.0.1', port: 43211 })
+  const sentAck = recoveredSocket.sent.find((entry) => (
+    entry.port === 43211 && JSON.parse(entry.bytes.toString('utf8')).kind === 'zr-hello-ack'
+  ))
+  assert.ok(sentAck, 'recovered socket receives HELLO and replies with ACK')
+  mgr.dropPeer(peer.nodeId)
+  assert.equal(clock.pendingCount(), 0)
+
+  recoveredSocket.throwOnSend = Object.assign(new Error('Not running'), { code: 'ERR_SOCKET_DGRAM_NOT_RUNNING' })
+  mgr.beginPunch({
+    peerNodeId: peer.nodeId,
+    peerPublicKeyHex: peer.publicKeyHex,
+    lanEndpoints: ['127.0.0.1:43212'],
+  })
+  assert.equal(recoveredSocket.closed, true, 'send failure triggers bounded recovery')
+  assert.equal(created.length, 8)
+  const sendRecovered = created[7]
+  assert.equal(mgr.getPrimarySocket(), null)
+  assert.deepEqual(sendRecovered.bindCalls, [{ port: 0, address: '127.0.0.1' }])
+  mgr.dropPeer(peer.nodeId)
+  await tick()
+  assert.equal(sendRecovered.bound, true)
+  assert.equal(mgr.getPrimarySocket(), sendRecovered)
   assert.deepEqual(recovered, [4, 4])
-  const third = mgr.getPrimarySocket()
-  assert.notEqual(third, failedReplacement)
-  assert.ok(third.address().port > 0)
+  assert.equal(clock.pendingCount(), 0)
 
-  // Closing during in-flight recovery suppresses late listening callback
-  now += 1_000
-  nextReplacementMode = 'delayed'
-  third.emit('error', Object.assign(new Error('invalid'), { code: 'EINVAL' }))
-  assert.ok(delayedSocket !== null)
-  assert.equal(delayedSocket.unreffed, true)
+  clock.advance(500)
+  sendRecovered.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
+  assert.equal(created.length, 8, 'fatal error inside cooldown defers socket creation')
+  assert.equal(sendRecovered.closed, true, 'faulted socket is invalidated immediately during cooldown')
+  assert.equal(mgr.getPrimarySocket(), null, 'faulted socket is no longer exposed during cooldown')
+  assert.equal(mgr.lanEndpoints().filter((ep) => !ep.startsWith('[')).length, 0, 'faulted IPv4 port is omitted during cooldown')
+  assert.equal(clock.pendingCount(), 1, 'deferred replacement timer is scheduled for remaining cooldown')
+  assert.deepEqual(recovered, [4, 4])
+
+  clock.advance(500)
+  assert.equal(created.length, 9, 'deferred replacement runs when cooldown expires')
+  const cooldownRecovered = created[8]
+  await tick()
+  assert.equal(cooldownRecovered.bound, true)
+  assert.equal(mgr.getPrimarySocket(), cooldownRecovered)
+  assert.deepEqual(recovered, [4, 4, 4])
+
+  clock.advance(1_000)
+  cooldownRecovered.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
+  assert.equal(created.length, 10)
+  const retryPending = created[9]
+  await tick()
+  assert.equal(retryPending.closed, true)
+  assert.equal(clock.pendingCount(), 1, 'failed replacement leaves a retry timer pending')
+  assert.equal(mgr.getPrimarySocket(), null)
+
   mgr.close()
-  delayedSocket._port = delayedSocket._assignedPort
-  delayedSocket.emit('listening')
-  assert.deepEqual(recovered, [4, 4])
+  assert.equal(clock.pendingCount(), 0, 'close clears the pending retry timer')
+  assert.equal(mgr.getPrimarySocket(), null)
+  for (const sock of created) {
+    assert.equal(sock.closeCalls, 1, 'every created socket is dereferenced and closed exactly once')
+  }
+  clock.advance(10_000)
+  await tick()
+  assert.equal(created.length, 10, 'no retry runs after close')
+  assert.equal(retryPending.closed, true)
+  assert.deepEqual(recovered, [4, 4, 4])
 })
 
-test('PeerPunchManager recovers owned IPv6 socket6 on fatal error with 1000ms cooldown and onSocketRecovered(6)', async (t) => {
-  const waitFor = waitForCondition
-  let now = 5_000
-  const clock = {
-    now: () => now,
-    setTimeout: (fn, ms) => setTimeout(fn, ms),
-    clearTimeout: (handle) => clearTimeout(handle),
-  }
+test('PeerPunchManager recovers owned IPv6 socket6 with bounded bind retry backoff and clears timer on close', async (t) => {
+  const clock = manualClock()
   const recovered = []
   const ipv6Sockets = []
-  let nextIpv6BindError = false
-  let nextIpv6Port = 41001
+  const bindPlan = ['ok', 'async-error', 'sync-throw', 'ok', 'ok', 'async-error', 'ok']
+  let nextPort = 41001
 
-  class FakeIpv6Socket extends EventEmitter {
+  class ScriptedUdp6Socket extends EventEmitter {
     constructor(opts, port) {
       super()
       this.createOpts = opts
-      this._assignedPort = port
-      this._port = 0
+      this.assignedPort = port
+      this.port = 0
+      this.bound = false
       this.closed = false
+      this.closeCalls = 0
       this.unreffed = false
-      this.bindOpts = null
+      this.bindCalls = []
     }
-    unref() { this.unreffed = true; return this }
+    unref() {
+      this.unreffed = true
+      return this
+    }
     address() {
-      if (this._port <= 0) throw new Error('not bound')
-      return { address: '::', port: this._port, family: 'IPv6' }
+      if (!this.bound || this.closed) {
+        throw Object.assign(new Error('not running'), { code: 'ERR_SOCKET_DGRAM_NOT_RUNNING' })
+      }
+      return { address: '::', port: this.port, family: 'IPv6' }
     }
     bind(opts) {
-      this.bindOpts = opts
-      if (nextIpv6BindError) {
-        nextIpv6BindError = false
-        process.nextTick(() => {
-          this.emit('error', Object.assign(new Error('v6 bind error'), { code: 'EADDRNOTAVAIL' }))
-        })
-        return
+      this.bindCalls.push(opts)
+      const outcome = bindPlan.shift() ?? 'ok'
+      if (outcome === 'sync-throw') {
+        throw Object.assign(new Error('v6 bind threw'), { code: 'EADDRINUSE' })
       }
       process.nextTick(() => {
-        this._port = this._assignedPort
+        if (this.closed) return
+        if (outcome === 'async-error') {
+          this.emit('error', Object.assign(new Error('v6 bind failed'), { code: 'EADDRNOTAVAIL' }))
+          return
+        }
+        this.bound = true
+        this.port = this.assignedPort
         this.emit('listening')
       })
     }
     send() {}
-    close() { this.closed = true }
+    close() {
+      this.closeCalls += 1
+      this.closed = true
+      this.bound = false
+    }
   }
 
   const origCreateSocket = dgram.createSocket.bind(dgram)
   t.mock.method(dgram, 'createSocket', (opts) => {
     if (opts && typeof opts === 'object' && opts.type === 'udp6') {
-      const sock = new FakeIpv6Socket(opts, nextIpv6Port++)
+      const sock = new ScriptedUdp6Socket(opts, nextPort++)
       ipv6Sockets.push(sock)
       return sock
     }
@@ -3061,40 +3293,670 @@ test('PeerPunchManager recovers owned IPv6 socket6 on fatal error with 1000ms co
   const first6 = ipv6Sockets[0]
   assert.deepEqual(first6.createOpts, { type: 'udp6', ipv6Only: true })
   assert.equal(first6.unreffed, true)
-  assert.deepEqual(first6.bindOpts, { port: 0, address: '::' })
+  assert.deepEqual(first6.bindCalls, [{ port: 0, address: '::' }])
   assert.ok(mgr.lanEndpoints().includes('[fd00::10]:41001'))
 
-  // Fatal error recovers socket6, updates LAN endpoints, and fires onSocketRecovered(6)
   first6.emit('error', Object.assign(new Error('net unreachable'), { code: 'ENETUNREACH' }))
-  await waitFor(() => recovered.length === 1, 'IPv6 socket recovery')
-  assert.deepEqual(recovered, [6])
   assert.equal(first6.closed, true)
   assert.equal(ipv6Sockets.length, 2)
-  const second6 = ipv6Sockets[1]
-  assert.deepEqual(second6.createOpts, { type: 'udp6', ipv6Only: true })
-  assert.equal(second6.unreffed, true)
-  assert.deepEqual(second6.bindOpts, { port: 0, address: '::' })
-  assert.ok(mgr.lanEndpoints().includes('[fd00::10]:41002'))
+  const failedAsync6 = ipv6Sockets[1]
+  assert.equal(failedAsync6.unreffed, true)
+  assert.deepEqual(failedAsync6.bindCalls, [{ port: 0, address: '::' }])
+  await tick()
+  assert.equal(failedAsync6.closed, true)
+  assert.equal(recovered.length, 0)
+  assert.equal(clock.pendingCount(), 1, '500ms IPv6 retry timer is armed')
 
-  // Within 1000ms cooldown, another fatal error does not recreate socket6
-  now += 500
-  second6.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
-  await sleep(30)
+  clock.advance(499)
   assert.equal(ipv6Sockets.length, 2)
-  assert.deepEqual(recovered, [6])
+  clock.advance(1)
+  assert.equal(ipv6Sockets.length, 3, '500ms retry creates IPv6 replacement')
+  const failedSync6 = ipv6Sockets[2]
+  assert.equal(failedSync6.closed, true)
+  assert.equal(clock.pendingCount(), 1, '1000ms IPv6 retry timer is armed')
+  assert.equal(recovered.length, 0)
 
-  // Async bind failure clears recoveringSocket6 so recovery still works after next cooldown
-  now += 500
-  nextIpv6BindError = true
-  second6.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
-  await waitFor(() => ipv6Sockets.length === 3 && ipv6Sockets[2].closed === true, 'failed v6 replacement closed')
+  clock.advance(999)
+  assert.equal(ipv6Sockets.length, 3)
+  clock.advance(1)
+  assert.equal(ipv6Sockets.length, 4, '1000ms retry creates IPv6 replacement')
+  const recovered6 = ipv6Sockets[3]
+  assert.deepEqual(recovered6.createOpts, { type: 'udp6', ipv6Only: true })
+  assert.equal(recovered6.unreffed, true)
+  assert.deepEqual(recovered6.bindCalls, [{ port: 0, address: '::' }])
+  await tick()
+  assert.equal(recovered6.bound, true)
+  assert.equal(clock.pendingCount(), 0)
   assert.deepEqual(recovered, [6])
-
-  now += 1_000
-  ipv6Sockets[2].emit('error', Object.assign(new Error('addr not avail'), { code: 'EADDRNOTAVAIL' }))
-  await waitFor(() => recovered.length === 2, 'IPv6 recovery after bind error')
-  assert.deepEqual(recovered, [6, 6])
-  assert.equal(ipv6Sockets.length, 4)
   assert.ok(mgr.lanEndpoints().includes('[fd00::10]:41004'))
+
+  recovered6.emit('error', Object.assign(new Error('net unreachable'), { code: 'ENETUNREACH' }))
+  assert.equal(recovered6.closed, true)
+  assert.equal(ipv6Sockets.length, 5)
+  const second6 = ipv6Sockets[4]
+  await tick()
+  assert.equal(second6.bound, true)
+  assert.deepEqual(recovered, [6, 6])
+  assert.ok(mgr.lanEndpoints().includes('[fd00::10]:41005'))
+
+  clock.advance(500)
+  second6.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
+  assert.equal(ipv6Sockets.length, 5, 'fatal IPv6 error inside cooldown defers replacement')
+  assert.equal(second6.closed, true, 'faulted IPv6 socket is invalidated immediately during cooldown')
+  assert.equal(mgr.lanEndpoints().includes('[fd00::10]:41005'), false, 'faulted IPv6 port is omitted during cooldown')
+  assert.equal(clock.pendingCount(), 1, 'deferred IPv6 replacement timer is armed for remaining cooldown')
+  assert.deepEqual(recovered, [6, 6])
+
+  clock.advance(500)
+  assert.equal(ipv6Sockets.length, 6, 'deferred IPv6 replacement runs when cooldown expires')
+  const retryPending6 = ipv6Sockets[5]
+  await tick()
+  assert.equal(retryPending6.closed, true)
+  assert.equal(clock.pendingCount(), 1, 'failed IPv6 replacement leaves a retry timer pending')
+
+  mgr.close()
+  assert.equal(clock.pendingCount(), 0, 'close clears the IPv6 retry timer')
+  for (const sock of ipv6Sockets) {
+    assert.equal(sock.closeCalls, 1, 'every IPv6 socket is closed exactly once')
+  }
+  clock.advance(10_000)
+  await tick()
+  assert.equal(ipv6Sockets.length, 6, 'no IPv6 retry runs after close')
+  assert.equal(retryPending6.closed, true)
+  assert.deepEqual(recovered, [6, 6])
 })
 
+test('getPrimarySocket returns null while the replacement socket is unbound and never rebinds it', async (t) => {
+  const clock = manualClock()
+  const recovered = []
+  const created = []
+  let nextPort = 55001
+
+  class DeferredBindUdp4Socket extends EventEmitter {
+    constructor(port) {
+      super()
+      this.assignedPort = port
+      this.port = 0
+      this.bound = false
+      this.closed = false
+      this.bindCalls = []
+      this.pendingBind = null
+    }
+    unref() { return this }
+    address() {
+      if (!this.bound || this.closed) {
+        throw Object.assign(new Error('not running'), { code: 'ERR_SOCKET_DGRAM_NOT_RUNNING' })
+      }
+      return { address: '127.0.0.1', port: this.port, family: 'IPv4' }
+    }
+    bind(opts) {
+      this.bindCalls.push(opts)
+      if (this.bindCalls.length > 1) {
+        throw Object.assign(new Error('bind already called'), { code: 'ERR_SOCKET_BIND_ALREADY_CALLED' })
+      }
+      this.pendingBind = () => {
+        if (this.closed) return
+        this.bound = true
+        this.port = this.assignedPort
+        this.emit('listening')
+      }
+    }
+    send() {}
+    close() {
+      this.closed = true
+      this.bound = false
+    }
+  }
+
+  t.mock.method(dgram, 'createSocket', () => {
+    const sock = new DeferredBindUdp4Socket(nextPort++)
+    created.push(sock)
+    return sock
+  })
+
+  const mgr = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: generatePeerIdentity(),
+    socket6: null,
+    bindHost: '127.0.0.1',
+    clock,
+    onSocketRecovered: (family) => recovered.push(family),
+  })
+  t.after(() => mgr.close())
+  created[0].pendingBind()
+  await mgr.ready()
+
+  const first = mgr.getPrimarySocket()
+  assert.equal(first, created[0])
+  assert.deepEqual(first.bindCalls, [{ port: 0, address: '127.0.0.1' }])
+
+  first.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
+  assert.equal(created.length, 2)
+  const replacement = created[1]
+  assert.equal(mgr.getPrimarySocket(), null, 'unbound replacement is never returned')
+  assert.deepEqual(replacement.bindCalls, [{ port: 0, address: '127.0.0.1' }])
+  assert.equal(mgr.getPrimarySocket(), null)
+  assert.equal(replacement.bindCalls.length, 1, 'replacement bind(0) is called only once')
+  assert.equal(recovered.length, 0)
+
+  replacement.pendingBind()
+  await tick()
+  assert.equal(mgr.getPrimarySocket(), replacement)
+  assert.equal(replacement.bindCalls.length, 1)
+  assert.deepEqual(recovered, [4])
+  assert.equal(clock.pendingCount(), 0)
+})
+
+test('PeerPunchManager ready() resolves when the initial owned socket bind fails and recovery retries on the virtual clock', async (t) => {
+  const clock = manualClock()
+  const recovered = []
+  const created = []
+  const outcomes = ['async-error', 'async-error', 'ok']
+  let nextPort = 56001
+
+  class BindFailUdp4Socket extends EventEmitter {
+    constructor(port) {
+      super()
+      this.assignedPort = port
+      this.port = 0
+      this.bound = false
+      this.closed = false
+      this.bindCalls = []
+    }
+    unref() { return this }
+    address() {
+      if (!this.bound || this.closed) {
+        throw Object.assign(new Error('not running'), { code: 'ERR_SOCKET_DGRAM_NOT_RUNNING' })
+      }
+      return { address: '127.0.0.1', port: this.port, family: 'IPv4' }
+    }
+    bind(opts) {
+      this.bindCalls.push(opts)
+      const outcome = outcomes.shift() ?? 'ok'
+      process.nextTick(() => {
+        if (this.closed) return
+        if (outcome === 'async-error') {
+          this.emit('error', Object.assign(new Error('bind failed'), { code: 'EADDRNOTAVAIL' }))
+          return
+        }
+        this.bound = true
+        this.port = this.assignedPort
+        this.emit('listening')
+      })
+    }
+    send() {}
+    close() {
+      this.closed = true
+      this.bound = false
+    }
+  }
+
+  t.mock.method(dgram, 'createSocket', () => {
+    const sock = new BindFailUdp4Socket(nextPort++)
+    created.push(sock)
+    return sock
+  })
+
+  const mgr = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: generatePeerIdentity(),
+    socket6: null,
+    bindHost: '127.0.0.1',
+    clock,
+    onSocketRecovered: (family) => recovered.push(family),
+  })
+  t.after(() => mgr.close())
+  await mgr.ready()
+  await tick()
+  assert.equal(created.length, 2, 'initial async bind error starts an immediate replacement')
+  assert.equal(created[0].closed, true)
+  assert.equal(created[1].closed, true)
+  assert.equal(mgr.getPrimarySocket(), null)
+  assert.equal(clock.pendingCount(), 1, 'failed replacement arms the 500ms retry timer')
+  assert.deepEqual(recovered, [])
+
+  clock.advance(499)
+  assert.equal(created.length, 2)
+  clock.advance(1)
+  assert.equal(created.length, 3, 'retry creates a bound replacement')
+  await tick()
+  assert.equal(created[2].bound, true)
+  assert.equal(mgr.getPrimarySocket(), created[2])
+  assert.deepEqual(recovered, [4])
+  assert.equal(clock.pendingCount(), 0)
+})
+
+test('lanEndpoints() omits a family while its socket is faulted or in bind backoff and restores it on recovery', async (t) => {
+  const clock = manualClock()
+  const created = []
+  const bindPlan = ['ok', 'ok', 'async-error', 'ok', 'async-error', 'ok']
+  let nextPort = 43001
+
+  class ScriptedLanSocket extends EventEmitter {
+    constructor(type, port) {
+      super()
+      this.type = type
+      this.assignedPort = port
+      this.port = 0
+      this.bound = false
+      this.closed = false
+      this.closeCalls = 0
+      this.bindCalls = []
+    }
+    unref() { return this }
+    address() {
+      if (!this.bound || this.closed) {
+        throw Object.assign(new Error('not running'), { code: 'ERR_SOCKET_DGRAM_NOT_RUNNING' })
+      }
+      return {
+        address: this.type === 'udp6' ? '::' : '127.0.0.1',
+        port: this.port,
+        family: this.type === 'udp6' ? 'IPv6' : 'IPv4',
+      }
+    }
+    bind(opts) {
+      this.bindCalls.push(opts)
+      const outcome = bindPlan.shift() ?? 'ok'
+      process.nextTick(() => {
+        if (this.closed) return
+        if (outcome === 'async-error') {
+          this.emit('error', Object.assign(new Error('bind failed'), { code: 'EADDRNOTAVAIL' }))
+          return
+        }
+        this.bound = true
+        this.port = this.assignedPort
+        this.emit('listening')
+      })
+    }
+    send() {}
+    close() {
+      this.closeCalls += 1
+      this.closed = true
+      this.bound = false
+    }
+  }
+
+  t.mock.method(dgram, 'createSocket', (opts) => {
+    const type = typeof opts === 'string' ? opts : opts?.type
+    const sock = new ScriptedLanSocket(type, nextPort++)
+    created.push(sock)
+    return sock
+  })
+
+  let failInterfaces = false
+  const mgr = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: generatePeerIdentity(),
+    bindHost: '127.0.0.1',
+    enableIpv6: true,
+    clock,
+    interfaces: () => {
+      if (failInterfaces) throw transientNetworkError()
+      return {
+        en0: [
+          { address: '192.168.1.10', family: 'IPv4', internal: false },
+          { address: 'fd00::10', family: 'IPv6', internal: false },
+        ],
+      }
+    },
+  })
+  t.after(() => mgr.close())
+  await mgr.ready()
+  assert.equal(created.length, 2)
+  const [sock4, sock6] = created
+  assert.equal(sock4.type, 'udp4')
+  assert.equal(sock6.type, 'udp6')
+  assert.deepEqual(mgr.lanEndpoints(), ['192.168.1.10:43001', '[fd00::10]:43002'])
+
+  sock4.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
+  assert.equal(sock4.closeCalls, 1)
+  assert.equal(created.length, 3, 'IPv4 replacement socket created')
+  assert.deepEqual(mgr.lanEndpoints(), ['[fd00::10]:43002'], 'IPv4 endpoints omitted while recovering')
+  failInterfaces = true
+  assert.deepEqual(mgr.lanEndpoints(), ['[fd00::10]:43002'], 'failed interface read cannot resurrect a dead family port')
+  failInterfaces = false
+  await tick()
+  assert.equal(created[2].closed, true)
+  assert.equal(created[2].closeCalls, 1)
+  assert.deepEqual(mgr.lanEndpoints(), ['[fd00::10]:43002'], 'IPv4 endpoints stay omitted during bind backoff')
+
+  clock.advance(500)
+  await tick()
+  const recovered4 = created[3]
+  assert.equal(recovered4.bound, true)
+  assert.deepEqual(mgr.lanEndpoints(), ['192.168.1.10:43004', '[fd00::10]:43002'])
+
+  sock6.emit('error', Object.assign(new Error('net unreachable'), { code: 'ENETUNREACH' }))
+  assert.equal(sock6.closeCalls, 1)
+  assert.equal(created.length, 5, 'IPv6 replacement socket created')
+  assert.deepEqual(mgr.lanEndpoints(), ['192.168.1.10:43004'], 'IPv6 endpoints omitted while recovering')
+  await tick()
+  assert.equal(created[4].closed, true)
+  assert.deepEqual(mgr.lanEndpoints(), ['192.168.1.10:43004'], 'IPv6 endpoints stay omitted during bind backoff')
+
+  clock.advance(500)
+  await tick()
+  const recovered6 = created[5]
+  assert.equal(recovered6.bound, true)
+  assert.deepEqual(mgr.lanEndpoints(), ['192.168.1.10:43004', '[fd00::10]:43006'])
+})
+
+test('PeerPunchManager.close() immediately after a socket fault closes each socket exactly once', async (t) => {
+  const clock = manualClock()
+  const created = []
+  let nextPort = 44001
+
+  class CloseCountingSocket extends EventEmitter {
+    constructor(port) {
+      super()
+      this.assignedPort = port
+      this.port = 0
+      this.bound = false
+      this.closed = false
+      this.closeCalls = 0
+    }
+    unref() { return this }
+    address() {
+      if (!this.bound || this.closed) {
+        throw Object.assign(new Error('not running'), { code: 'ERR_SOCKET_DGRAM_NOT_RUNNING' })
+      }
+      return { address: '127.0.0.1', port: this.port, family: 'IPv4' }
+    }
+    bind() {
+      process.nextTick(() => {
+        if (this.closed) return
+        this.bound = true
+        this.port = this.assignedPort
+        this.emit('listening')
+      })
+    }
+    send() {}
+    close() {
+      this.closeCalls += 1
+      if (this.closeCalls > 1) {
+        throw Object.assign(new Error('already closed'), { code: 'ERR_SOCKET_DGRAM_NOT_RUNNING' })
+      }
+      this.closed = true
+      this.bound = false
+    }
+  }
+
+  t.mock.method(dgram, 'createSocket', () => {
+    const sock = new CloseCountingSocket(nextPort++)
+    created.push(sock)
+    return sock
+  })
+  const mgr = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: generatePeerIdentity(),
+    socket6: null,
+    bindHost: '127.0.0.1',
+    clock,
+  })
+  t.after(() => mgr.close())
+  await mgr.ready()
+  const first = mgr.getPrimarySocket()
+  assert.equal(first, created[0])
+
+  first.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
+  assert.equal(first.closeCalls, 1, 'faulted socket closed once')
+  assert.equal(created.length, 2, 'replacement created synchronously')
+  const replacement = created[1]
+  assert.equal(mgr.getPrimarySocket(), null, 'replacement is not exposed before listening')
+  assert.doesNotThrow(() => mgr.close())
+  assert.equal(first.closeCalls, 1)
+  assert.equal(replacement.closeCalls, 1, 'in-flight replacement dereferenced and closed once')
+  assert.equal(clock.pendingCount(), 0)
+  await tick()
+  assert.equal(created.length, 2, 'no retry runs after close')
+  assert.equal(replacement.closeCalls, 1)
+  assert.equal(mgr.getPrimarySocket(), null)
+})
+
+test('owned socket recovery re-probes active punching and direct sessions without a keepalive tick', async (t) => {
+  const clock = manualClock()
+  const A = generatePeerIdentity()
+  const B = generatePeerIdentity()
+  const C = generatePeerIdentity()
+
+  const raw = await openSocket('127.0.0.1')
+  const helloPackets = []
+  const helloWaiters = []
+  raw.on('message', (buf, rinfo) => {
+    let parsed = null
+    try { parsed = JSON.parse(buf.toString('utf8')) } catch {}
+    if (parsed?.kind !== 'zr-hello') return
+    const packet = { parsed, rinfo }
+    if (helloWaiters.length > 0) helloWaiters.shift()(packet)
+    else helloPackets.push(packet)
+  })
+  const nextHello = () => (
+    helloPackets.length > 0
+      ? Promise.resolve(helloPackets.shift())
+      : new Promise((resolve) => helloWaiters.push(resolve))
+  )
+
+  const sockB = await openSocket('127.0.0.1')
+  const bSent = []
+  const bSendWaiters = []
+  const origBSend = sockB.send.bind(sockB)
+  sockB.send = (buf, ...args) => {
+    let header = null
+    try { header = decodeFrameHeader(buf) } catch {}
+    const entry = { header, port: args[0] }
+    bSent.push(entry)
+    for (let i = bSendWaiters.length - 1; i >= 0; i -= 1) {
+      if (!bSendWaiters[i].predicate(entry)) continue
+      const waiter = bSendWaiters[i]
+      bSendWaiters.splice(i, 1)
+      waiter.resolve(entry)
+    }
+    return origBSend(buf, ...args)
+  }
+  const waitBSendSince = (fromIndex, predicate) => {
+    const existing = bSent.slice(fromIndex).find(predicate)
+    if (existing) return Promise.resolve(existing)
+    return new Promise((resolve) => bSendWaiters.push({ predicate, resolve }))
+  }
+
+  const created = []
+  const origCreateSocket = dgram.createSocket.bind(dgram)
+  t.mock.method(dgram, 'createSocket', (opts) => {
+    const sock = origCreateSocket(opts)
+    const entry = { sock, listening: defer() }
+    sock.once('listening', () => entry.listening.resolve())
+    created.push(entry)
+    return sock
+  })
+
+  const aReady = defer()
+  const bReady = defer()
+  const dataAfterRecovery = defer()
+  const mgrA = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: A,
+    socket6: null,
+    bindHost: '127.0.0.1',
+    enableIpv6: false,
+    clock,
+    onDirectReady: () => aReady.resolve(),
+    onEncryptedFrame: (_header, plaintext) => {
+      if (Buffer.from(plaintext).toString('utf8') === 'after-recovery') dataAfterRecovery.resolve()
+    },
+  })
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: B,
+    socket: sockB,
+    socket6: null,
+    enableIpv6: false,
+    clock,
+    onDirectReady: () => bReady.resolve(),
+  })
+  t.after(async () => {
+    const waits = []
+    for (const entry of created) {
+      let open = false
+      try { entry.sock.address(); open = true } catch {}
+      if (open) waits.push(waitClose(entry.sock))
+    }
+    for (const sock of [sockB, raw]) {
+      let open = false
+      try { sock.address(); open = true } catch {}
+      if (open) waits.push(waitClose(sock))
+    }
+    try { mgrA.close() } catch {}
+    try { mgrB.close() } catch {}
+    try { raw.close() } catch {}
+    await Promise.all(waits)
+  })
+
+  await mgrA.ready()
+  await mgrB.ready()
+  const firstSock = mgrA.getPrimarySocket()
+  assert.equal(firstSock, created[0].sock)
+  const firstPort = firstSock.address().port
+
+  mgrB.beginPunch({ peerNodeId: A.nodeId, peerPublicKeyHex: A.publicKeyHex, lanEndpoints: [] })
+  mgrA.beginPunch({
+    peerNodeId: B.nodeId,
+    peerPublicKeyHex: B.publicKeyHex,
+    lanEndpoints: [endpointOf(sockB)],
+    reflexiveEndpoint: null,
+  })
+  await withTimeout(Promise.all([aReady.promise, bReady.promise]), 1000, 'pair direct ready')
+  const ciphersBefore = mgrA.sessionCiphers(B.nodeId)
+  assert.ok(ciphersBefore, 'direct session derived ciphers before the socket fault')
+
+  const firstHelloWaiter = nextHello()
+  mgrA.beginPunch({
+    peerNodeId: C.nodeId,
+    peerPublicKeyHex: C.publicKeyHex,
+    lanEndpoints: [`127.0.0.1:${raw.address().port}`],
+    reflexiveEndpoint: null,
+  })
+  const firstHello = await withTimeout(firstHelloWaiter, 1000, 'initial punching HELLO')
+  assert.equal(firstHello.rinfo.port, firstPort)
+  assert.equal(mgrA.peerState(C.nodeId)?.state, 'punching')
+
+  const secondHelloWaiter = nextHello()
+  const clockBefore = clock.now()
+  const bSentBefore = bSent.length
+  firstSock.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
+  assert.equal(created.length, 2, 'replacement socket created immediately')
+  const secondSock = created[1].sock
+  assert.notEqual(secondSock, firstSock)
+  await withTimeout(created[1].listening.promise, 1000, 'replacement socket bound')
+  const secondPort = secondSock.address().port
+
+  const secondHello = await withTimeout(secondHelloWaiter, 1000, 'punching HELLO after socket recovery')
+  assert.equal(secondHello.rinfo.port, secondPort, 'fresh HELLO leaves the replacement socket')
+  assert.notEqual(secondHello.parsed.nonce, firstHello.parsed.nonce, 'punching session restarted its handshake')
+  await withTimeout(
+    waitBSendSince(bSentBefore, (entry) => entry.header?.frameType === PeerFrameType.PONG && entry.port === secondPort),
+    1000,
+    'peer PONG for the direct recovery PING',
+  )
+  assert.equal(mgrA.peerState(B.nodeId)?.state, 'direct')
+  assert.equal(mgrA.peerState(C.nodeId)?.state, 'punching')
+  assert.equal(mgrA.sessionCiphers(B.nodeId), ciphersBefore, 'direct recovery keeps live ciphers')
+  assert.equal(clock.now(), clockBefore, 'recovery re-probes without waiting for a keepalive tick')
+
+  mgrB.frameSenderFor(A.nodeId)(PeerFrameType.DATA, 1, Buffer.from('after-recovery'), 0)
+  await withTimeout(dataAfterRecovery.promise, 1000, 'B delivers DATA to A over the recovered endpoint')
+})
+
+test('repeated socket recovery preserves lastSeen so silent direct peers still trip onDirectLost on time', async (t) => {
+  const A = generatePeerIdentity()
+  const B = generatePeerIdentity()
+  const clock = manualClock(0)
+  const sockB = dgram.createSocket('udp4')
+  await new Promise((resolve) => sockB.bind(0, '127.0.0.1', resolve))
+  t.after(() => { try { sockB.close() } catch {} })
+
+  const created = []
+  const origCreateSocket = dgram.createSocket.bind(dgram)
+  t.mock.method(dgram, 'createSocket', (opts) => {
+    const sock = origCreateSocket(opts)
+    const listening = defer()
+    sock.once('listening', () => listening.resolve())
+    created.push({ sock, listening })
+    return sock
+  })
+
+  const aReady = defer()
+  const bReady = defer()
+  const lostAt = []
+  const mgrA = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: A,
+    socket6: null,
+    bindHost: '127.0.0.1',
+    enableIpv6: false,
+    clock,
+    keepAliveMs: 5_000,
+    lossTimeoutMs: 15_000,
+    onDirectReady: (id) => { if (id === B.nodeId) aReady.resolve() },
+    onDirectLost: (id) => { if (id === B.nodeId) lostAt.push(clock.now()) },
+  })
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: B,
+    socket: sockB,
+    socket6: null,
+    enableIpv6: false,
+    clock,
+    keepAliveMs: 5_000,
+    lossTimeoutMs: 15_000,
+    onDirectReady: (id) => { if (id === A.nodeId) bReady.resolve() },
+  })
+  t.after(() => { mgrA.close(); mgrB.close() })
+
+  await mgrA.ready()
+  await mgrB.ready()
+  mgrB.beginPunch({ peerNodeId: A.nodeId, peerPublicKeyHex: A.publicKeyHex, lanEndpoints: [] })
+  mgrA.beginPunch({
+    peerNodeId: B.nodeId,
+    peerPublicKeyHex: B.publicKeyHex,
+    lanEndpoints: [endpointOf(sockB)],
+    reflexiveEndpoint: null,
+  })
+  await withTimeout(Promise.all([aReady.promise, bReady.promise]), 1000, 'pair direct ready')
+  // Silence B completely so no authenticated packet arrives after t=0.
+  mgrB.close()
+
+  clock.advance(14_000)
+  assert.deepEqual(lostAt, [], 'still before 15s loss deadline')
+  const firstSock = mgrA.getPrimarySocket()
+  firstSock.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
+  await withTimeout(created[1].listening.promise, 1000, 'replacement socket bound at 14s')
+
+  clock.advance(1_000)
+  assert.deepEqual(lostAt, [15_000], 'recovery at 14s does not postpone onDirectLost beyond lastSeen + 15s')
+})
+
+test('probeStunNatType on a closed socket cleans up its bind error listener without leaking', async () => {
+  const closedSock = dgram.createSocket('udp4')
+  await new Promise((resolve) => closedSock.close(resolve))
+  const before = closedSock.listenerCount('error')
+  const identity = generatePeerIdentity()
+  const r1 = await probeStunNatType({
+    socket: closedSock,
+    primaryHost: '127.0.0.1',
+    primaryPort: 3478,
+    networkId: NET_ID,
+    identity,
+    timeoutMs: 500,
+  })
+  const r2 = await probeStunNatType({
+    socket: closedSock,
+    primaryHost: '127.0.0.1',
+    primaryPort: 3478,
+    networkId: NET_ID,
+    identity,
+    timeoutMs: 500,
+  })
+  assert.deepEqual(r1, { reflexiveEndpoint: null, natType: 'unknown' })
+  assert.deepEqual(r2, { reflexiveEndpoint: null, natType: 'unknown' })
+  assert.equal(closedSock.listenerCount('error'), before, 'no error listeners leaked across repeated closed-socket probes')
+})

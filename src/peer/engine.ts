@@ -1475,6 +1475,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
   const runStunProbeOnce = (welcomeStun: unknown, edge?: { origin: string; generation: number }, refresh = false): void => {
     if (stopped || punch === null || forceRelayFromGateway) return
+    const punchManager = punch
+    const primarySocket = punchManager.getPrimarySocket()
+    if (primarySocket === null) return
     if (options.udpProbe === null) return
     if (edge === undefined) {
       if ((!refresh && stunProbedAtEpoch === connEpoch) || edgeRelay.generation !== undefined) return
@@ -1510,18 +1513,34 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       // 承重墙：从打洞层自己的 socket 发探测——网关记录并广播的
       // reflexiveEndpoint 必须是 peers 真能打到的那个端口。临时探测 socket
       // 一关，反射端口就成了黑洞，同机回环与真实 cone NAT 都打不通。
-      ...(punch !== null ? { socket: punch.getPrimarySocket() } : {}),
+      socket: primarySocket,
       timeoutMs: options.stunProbeTimeoutMs ?? 2000,
       ...(options.networkInterfaces !== undefined ? { interfaces: options.networkInterfaces } : {}),
     })
       .then((result) => {
-        if (stopped || epoch !== connEpoch || edgeRelay.generation !== generation) return
+        if (
+          stopped ||
+          epoch !== connEpoch ||
+          edgeRelay.generation !== generation ||
+          punch !== punchManager ||
+          punchManager.getPrimarySocket() !== primarySocket
+        ) {
+          return
+        }
         if (result.natType !== 'unknown' || natType === null) natType = result.natType
         edgeRelay.setLocalEgressTag(egressTagForEndpoint(result.reflexiveEndpoint))
         log(`peer engine: STUN probe → ${result.natType} (${result.reflexiveEndpoint ?? 'no reflexive answer'})`)
       })
       .catch(() => {
-        if (stopped || epoch !== connEpoch || edgeRelay.generation !== generation) return
+        if (
+          stopped ||
+          epoch !== connEpoch ||
+          edgeRelay.generation !== generation ||
+          punch !== punchManager ||
+          punchManager.getPrimarySocket() !== primarySocket
+        ) {
+          return
+        }
         if (natType === null) natType = 'unknown'
       })
   }
