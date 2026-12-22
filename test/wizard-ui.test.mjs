@@ -6682,6 +6682,12 @@ test('keyboard ARIA: roving primitives, TabList/TabPanel, RadioGroup, ProxyCard,
         return fn()
       },
       useEffect() {},
+      useId() {
+        const inst = instances.get(currentKey)
+        const i = hookIdx++
+        if (!(i in inst.ids)) inst.ids[i] = `${currentKey}:id${i}`
+        return inst.ids[i]
+      },
       useSyncExternalStore(_sub, getSnapshot) {
         return getSnapshot()
       },
@@ -6691,7 +6697,7 @@ test('keyboard ARIA: roving primitives, TabList/TabPanel, RadioGroup, ProxyCard,
       if (Array.isArray(node)) return node.map((child, idx) => expand(child, `${pathKey}.${idx}`))
       if (typeof node.type === 'function') {
         const key = `${pathKey}:${node.type.name || 'fn'}`
-        if (!instances.has(key)) instances.set(key, { states: [], refs: [] })
+        if (!instances.has(key)) instances.set(key, { states: [], refs: [], ids: [] })
         const prevKey = currentKey
         const prevIdx = hookIdx
         currentKey = key

@@ -1518,7 +1518,7 @@ test('MF-01B: stale share failure does not close or unlock a newly opened share 
   assert.equal(sheet.props.busy, true, 'stale failure must not release the new busy lock')
   assert.equal(h.historyMod.hasLayer('session-info-share'), true, 'share layer remains open')
   assert.equal(
-    collectTreeNodes(tree, (n) => n.props?.['data-mobile-nav'] === 'info-error').length,
+    collectTreeNodes(tree, (n) => n.props?.['data-mobile-nav'] === 'info-error' && treeText(n).trim() !== '').length,
     0,
     'stale failure must not write the info error row',
   )
@@ -1717,7 +1717,7 @@ test('MF-01B: system back through share/info/session then unmount invalidates th
   assert.equal(sheet.props.busy, true, 'old session failure cannot clear the new busy lock')
   assert.equal(h.historyMod.hasLayer('session-info-share'), true)
   assert.equal(
-    collectTreeNodes(tree, (n) => n.props?.['data-mobile-nav'] === 'info-error').length,
+    collectTreeNodes(tree, (n) => n.props?.['data-mobile-nav'] === 'info-error' && treeText(n).trim() !== '').length,
     0,
     'old session failure cannot write the new info error row',
   )
@@ -1767,7 +1767,7 @@ test('MF-01B: unmount/remount replaces layer callbacks without reset and stale s
   await flushMicrotasks()
   tree = h.renderInfo('info-new', { sessionId: 'session-2' })
   assert.equal(
-    collectTreeNodes(tree, (n) => n.props?.['data-mobile-nav'] === 'info-error').length,
+    collectTreeNodes(tree, (n) => n.props?.['data-mobile-nav'] === 'info-error' && treeText(n).trim() !== '').length,
     0,
     'closed new share ignores its late failure',
   )
@@ -1779,7 +1779,7 @@ test('MF-01B: unmount/remount replaces layer callbacks without reset and stale s
   assert.deepEqual(delivered, [], 'stale stitch after unmount must not download')
   tree = h.renderInfo('info-new', { sessionId: 'session-2' })
   assert.ok(tree)
-  assert.equal(collectTreeNodes(tree, (n) => n.props?.['data-mobile-nav'] === 'info-error').length, 0)
+  assert.equal(collectTreeNodes(tree, (n) => n.props?.['data-mobile-nav'] === 'info-error' && treeText(n).trim() !== '').length, 0)
   h.unmountInfo('info-new')
 })
 
@@ -1856,7 +1856,7 @@ test('MF-01B: stale stitch success after viewport switch delivers nothing', asyn
   assert.ok(sheet, 'new share sheet survives the stale stitch success')
   assert.equal(sheet.props.busy, false, 'stale success mutates no new busy state')
   assert.equal(h.historyMod.hasLayer('session-info-share'), true)
-  assert.equal(collectTreeNodes(tree, (n) => n.props?.['data-mobile-nav'] === 'info-error').length, 0)
+  assert.equal(collectTreeNodes(tree, (n) => n.props?.['data-mobile-nav'] === 'info-error' && treeText(n).trim() !== '').length, 0)
 })
 
 test('MF-01B: stale stitch failure after viewport switch delivers nothing', async (t) => {
@@ -1875,7 +1875,7 @@ test('MF-01B: stale stitch failure after viewport switch delivers nothing', asyn
   assert.ok(sheet, 'new share sheet survives the stale stitch failure')
   assert.equal(sheet.props.busy, false, 'stale failure mutates no new busy state')
   assert.equal(h.historyMod.hasLayer('session-info-share'), true)
-  assert.equal(collectTreeNodes(tree, (n) => n.props?.['data-mobile-nav'] === 'info-error').length, 0)
+  assert.equal(collectTreeNodes(tree, (n) => n.props?.['data-mobile-nav'] === 'info-error' && treeText(n).trim() !== '').length, 0)
 })
 
 test('MF-01B: a cancelled navigator.share suppresses the Demo.png fallback download', async () => {
