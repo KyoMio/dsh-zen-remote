@@ -14,6 +14,7 @@ import type { CSSProperties, FormEvent, KeyboardEvent as ReactKeyboardEvent } fr
 import type { Locale, LocaleKey, TranslateFn } from '../i18n/locales';
 import type { PublicAuthMeta, SessionMeta, UiLocalState } from '../store/console-store';
 import { BrandMark, EyeIcon, EyeOffIcon, GlobeIcon, MoonIcon, SunIcon } from './Icons';
+import { FormError, StatusNotice } from './LiveRegion';
 
 export type LoginMode = 'login' | 'signup' | 'forgot';
 
@@ -206,6 +207,7 @@ export function LoginView(props: LoginViewProps) {
 
   const [otpCode, setOtpCode] = useState('');
   const [codeHint, setCodeHint] = useState<LocaleKey | null>(null);
+  const [codeSeq, setCodeSeq] = useState(0);
   const sendCodeSeq = useRef(0);
   const cooldown = useResendCooldown();
   const [newPassword, setNewPassword] = useState('');
@@ -279,6 +281,7 @@ export function LoginView(props: LoginViewProps) {
     const result = await onSendOtp(mode === 'forgot' ? 'reset_password' : 'signup', email, isCurrent);
     if (!isCurrent()) return;
     if (result !== null) {
+      setCodeSeq((count) => count + 1);
       setCodeHint('auth.codeSent');
       cooldown.start(result.cooldownSec);
     }
@@ -341,11 +344,9 @@ export function LoginView(props: LoginViewProps) {
           {cooldown.seconds > 0 ? t('auth.resendCooldown', { n: cooldown.seconds }) : t('auth.sendCode')}
         </button>
       </div>
-      {codeHint !== null && (
-        <p className="login-hint" style={{ margin: '6px 0 0' }}>
-          {t(codeHint)}
-        </p>
-      )}
+      <StatusNotice className="login-hint" style={{ margin: '6px 0 0' }} announceSeq={codeSeq}>
+        {codeHint !== null ? t(codeHint) : null}
+      </StatusNotice>
     </div>
   ) : null;
 
@@ -385,6 +386,8 @@ export function LoginView(props: LoginViewProps) {
           <h1 className="login-brand-title">{t('app.title')}</h1>
         </div>
 
+        <StatusNotice className="login-hint">{resetDone ? t('auth.resetDone') : null}</StatusNotice>
+
         {forgot ? (
           <form onSubmit={(e) => void handleSubmit(e)}>
             <div style={{ marginBottom: 12 }}>
@@ -410,7 +413,7 @@ export function LoginView(props: LoginViewProps) {
             <button type="submit" className="btn primary block" disabled={busy}>
               {t('auth.resetPassword')}
             </button>
-            {errorKey !== null && <p className="form-error">{t(errorKey)}</p>}
+            <FormError>{errorKey !== null ? t(errorKey) : null}</FormError>
             <div style={{ marginTop: 12, textAlign: 'center' }}>
               <button type="button" className="back-link" onClick={exitForgot}>
                 {t('auth.backToLogin')}
@@ -419,7 +422,6 @@ export function LoginView(props: LoginViewProps) {
           </form>
         ) : (
           <form onSubmit={(e) => void handleSubmit(e)}>
-            {resetDone && <p className="login-hint">{t('auth.resetDone')}</p>}
             {signupAllowed && (
               <div className="tabs" role="tablist" aria-label={t('a11y.authMode')} onKeyDown={handleTablistKeyDown}>
                 <button

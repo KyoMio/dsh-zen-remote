@@ -19,6 +19,7 @@ import type { LocaleKey, TranslateFn } from '../i18n/locales';
 import type { AdminUserRow, ConsoleClient, UiLocalState, UserGroup, UserRole } from '../store/console-store';
 import { adminErrorToKey, readLocale } from './AdminView';
 import { CheckIcon, CopyIcon, EditIcon, PlusIcon, TrashIcon, UsersIcon } from './Icons';
+import { FormError } from './LiveRegion';
 import { Modal } from './Modal';
 import { PasswordField } from './LoginView';
 
@@ -336,7 +337,7 @@ function CreateUserModal(props: {
             </p>
           </div>
 
-          {errorKey !== null && <p className="form-error">{t(errorKey)}</p>}
+          <FormError>{errorKey !== null ? t(errorKey) : null}</FormError>
           <div className="modal-foot">
             <button type="button" className="btn" onClick={onClose}>
               {t('common.cancel')}
@@ -492,7 +493,7 @@ function EditUserModal(props: {
             </p>
           </div>
 
-          {errorKey !== null && <p className="form-error">{t(errorKey)}</p>}
+          <FormError>{errorKey !== null ? t(errorKey) : null}</FormError>
           <div className="modal-foot">
             <button type="button" className="btn" onClick={onClose}>
               {t('common.cancel')}
@@ -540,7 +541,7 @@ function ResetPasswordModal(props: {
           <p className="field-hint" style={{ margin: '0 0 12px' }}>
             {t('admin.tempPasswordOnce')}
           </p>
-          {errorKey !== null && <p className="form-error">{t(errorKey)}</p>}
+          <FormError>{errorKey !== null ? t(errorKey) : null}</FormError>
           <div className="modal-foot">
             <button type="button" className="btn primary" disabled={busy} onClick={() => void reset()}>
               {t('admin.resetPassword')}
@@ -1011,7 +1012,7 @@ function GroupFormModal(props: {
             <p className="field-hint">{t('admin.quotaThrottleNote')}</p>
           </div>
 
-          {errorKey !== null && <p className="form-error">{t(errorKey)}</p>}
+          <FormError>{errorKey !== null ? t(errorKey) : null}</FormError>
           <div className="modal-foot">
             <button type="button" className="btn" onClick={onClose}>
               {t('common.cancel')}

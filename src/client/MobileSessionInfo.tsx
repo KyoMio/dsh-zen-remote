@@ -14,6 +14,7 @@ import { workspaceTitleOf } from './compat/store.ts'
 import { agentPresetOf } from './compat/types.ts'
 import type { RenameResult, SessionId, UseJobs } from './compat/types.ts'
 import { NS } from './locales.ts'
+import { FormError } from './LiveRegion.tsx'
 import { GO_HOME_EVENT, SESSION_INFO_EVENT } from './nav-store.ts'
 import { hasLayer, popLayer, pushLayer } from './history-nav.ts'
 import { fetchShareExport, ShareFetchError } from './share/fetch-share.ts'
@@ -591,7 +592,9 @@ export function MobileSessionInfo({
           </div>
         )}
 
-        {error !== null && <div data-mobile-nav="info-error">{t('infoActionError', { message: error })}</div>}
+        <FormError as="div" data-mobile-nav="info-error">
+          {error !== null ? t('infoActionError', { message: error }) : null}
+        </FormError>
         {/* Degraded-outcome notice (review 07+08): same container metrics as
             the error row, but informational colors and no prefix template —
             the export itself succeeded, only the single-long-image form did

@@ -121,6 +121,7 @@ import {
 import { NS } from '../locales.ts'
 import { clientConfig, notifyClientConfigChanged } from '../client-config.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
+import { FormError, StatusNotice, useAnnouncer } from '../LiveRegion.tsx'
 import {
   OPEN_WIZARD_EVENT,
   consumePendingOpenWizardFocus,
@@ -359,6 +360,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const { t, config } = props
 
   const [modalOpen, setModalOpen] = useState(false)
+  const { announce, announcer } = useAnnouncer()
   const [devicesModalOpen, setDevicesModalOpen] = useState(false)
   const [advancedModalOpen, setAdvancedModalOpen] = useState(false)
   const [step, setStep] = useState<WizardStep>('pick')
@@ -374,6 +376,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [allowRemoteEnvsBusy, setAllowRemoteEnvsBusy] = useState(false)
   const [showRemoteEnvironments, setShowRemoteEnvironments] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
+  const [formErrorSeq, setFormErrorSeq] = useState(0)
   const [savingConfig, setSavingConfig] = useState(false)
   const [hostSavedInSession, setHostSavedInSession] = useState(false)
   const [wizardStatus, setWizardStatus] = useState<WizardStatusBody | undefined>()
@@ -1415,6 +1418,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const advanceFromConfigure = async (): Promise<void> => {
     setFormError(null)
     if (!readiness.ok) {
+      setFormErrorSeq((seq) => seq + 1)
       setFormError(readiness.error)
       return
     }
@@ -1617,6 +1621,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     const text = t('wizard.desktop.copiedText', { address: resolvedHostEndpoint, code: desktopPairing.code })
     if (await copyTextToClipboard(text)) {
       setDesktopCopied(true)
+      announce(t('wizard.card.copied'))
     }
   }
 
@@ -1632,10 +1637,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     const trimmedUrl = clientServerUrl.trim()
     const normalizedCode = normalizePairingCode(clientPairCode)
     if (trimmedUrl === '' || !/^https?:\/\//i.test(trimmedUrl)) {
+      setFormErrorSeq((seq) => seq + 1)
       setFormError('bad-client-url')
       return
     }
     if (normalizedCode === '') {
+      setFormErrorSeq((seq) => seq + 1)
       setFormError('bad-client-code')
       return
     }
@@ -3001,11 +3008,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
               </div>
             </div>
 
-            {peerView?.gatewayState === 'incompatible' ? (
-              <p className="zr-wizard-notice" data-tone="error" style={{ marginTop: 8 }}>
-                {t('wizard.peer.incompatibleHint')}
-              </p>
-            ) : null}
+            <FormError className="zr-wizard-notice" data-tone="error" style={{ marginTop: 8 }}>
+              {peerView?.gatewayState === 'incompatible' ? t('wizard.peer.incompatibleHint') : null}
+            </FormError>
 
             {(() => {
               const peerVersionPrompt = shouldShowPeerVersionPrompt(peerView, isVersionDismissed)
@@ -3190,6 +3195,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         void copyTextToClipboard(overviewReadyUrl).then((ok) => {
                           if (ok) {
                             setHostedUrlCopied(true)
+                            announce(t('wizard.card.copied'))
                             setTimeout(() => setHostedUrlCopied(false), 1800)
                           }
                         })
@@ -3249,6 +3255,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             void copyTextToClipboard(hostedWebPair.code).then((ok) => {
                               if (ok) {
                                 setHostedWebPairCopied(true)
+                                announce(t('wizard.card.copied'))
                                 setTimeout(() => setHostedWebPairCopied(false), 1800)
                               }
                             })
@@ -4017,16 +4024,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         </div>
                       )}
 
-                      {tokenNotice === 'failed' ? (
-                        <p className="zr-wizard-notice" data-tone="error">
-                          {t('wizard.token.saveFailed')}
-                        </p>
-                      ) : null}
-                      {formError !== null ? (
-                        <p className="zr-wizard-notice" data-tone="error">
-                          {t(formError === 'bad-domain' ? 'wizard.badDomain' : formError === 'bad-port' ? 'wizard.badPort' : formError === 'missing-token' ? 'wizard.missingToken' : 'wizard.badServerUrl')}
-                        </p>
-                      ) : null}
+                      <FormError className="zr-wizard-notice" data-tone="error">
+                        {tokenNotice === 'failed' ? t('wizard.token.saveFailed') : null}
+                      </FormError>
+                      <FormError className="zr-wizard-notice" data-tone="error" announceSeq={formErrorSeq}>
+                        {formError !== null
+                          ? t(formError === 'bad-domain' ? 'wizard.badDomain' : formError === 'bad-port' ? 'wizard.badPort' : formError === 'missing-token' ? 'wizard.missingToken' : 'wizard.badServerUrl')
+                          : null}
+                      </FormError>
                     </>
                   ) : (
                     <>
@@ -4035,11 +4040,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       <p className="zr-wizard-notice">
                         {t('wizard.client.poolCapNote', { count: serverRows.length, max: poolSummary.maxServers })}
                       </p>
-                      {poolSummary.limitReached ? (
-                        <p className="zr-wizard-notice" data-tone="error">
-                          {t('wizard.overview.limitNote', { max: poolSummary.maxServers })}
-                        </p>
-                      ) : null}
+                      <FormError className="zr-wizard-notice" data-tone="error">
+                        {poolSummary.limitReached ? t('wizard.overview.limitNote', { max: poolSummary.maxServers }) : null}
+                      </FormError>
                       <div className="zr-wizard-formStack">
                         <div className="zr-wizard-field">
                           <label className="zr-wizard-label" htmlFor="zr-wizard-client-device">{t('wizard.client.deviceName')}</label>
@@ -4086,15 +4089,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         </div>
                       </div>
 
-                      {formError === 'bad-client-url' ? (
-                        <p className="zr-wizard-notice" data-tone="error">{t('settings.client.failInvalid')}</p>
-                      ) : null}
-                      {formError === 'bad-client-code' ? (
-                        <p className="zr-wizard-notice" data-tone="error">{t('settings.client.failBadCode')}</p>
-                      ) : null}
-                      {clientClaimFail !== null ? (
-                        <p className="zr-wizard-notice" data-tone="error">{claimFailCopy(clientClaimFail.code, clientClaimFail.retryAfterMs, t)}</p>
-                      ) : null}
+                      <FormError className="zr-wizard-notice" data-tone="error" announceSeq={formErrorSeq}>
+                        {formError === 'bad-client-url' ? t('settings.client.failInvalid') : null}
+                      </FormError>
+                      <FormError className="zr-wizard-notice" data-tone="error" announceSeq={formErrorSeq}>
+                        {formError === 'bad-client-code' ? t('settings.client.failBadCode') : null}
+                      </FormError>
+                      <FormError className="zr-wizard-notice" data-tone="error">
+                        {clientClaimFail !== null ? claimFailCopy(clientClaimFail.code, clientClaimFail.retryAfterMs, t) : null}
+                      </FormError>
                     </>
                   )}
                 </div>
@@ -4193,7 +4196,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             }}
                           >{t('wizard.peer.leave')}</button>}
                         </div>
-                        {peerActionFailed && <p className="zr-wizard-notice" data-tone="error">{t('wizard.peer.actionFailed')}</p>}
+                        <FormError className="zr-wizard-notice" data-tone="error">
+                          {peerActionFailed ? t('wizard.peer.actionFailed') : null}
+                        </FormError>
                       </div>
                     )}
                   </section>
@@ -4267,14 +4272,24 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           </div>
                         </div>
                       ) : null}
-                      {tunnelPath && tunnelCheck !== undefined ? (() => {
-                        const copy = tunnelCheckCopy(tunnelCheck)
-                        return <p className="zr-wizard-notice" data-tone={copy.tone === 'error' ? 'error' : undefined}>
-                          {copy.key === 'wizard.check.failed'
-                            ? t('wizard.check.failed', { reason: tunnelCheck.ok ? '' : String(tunnelCheck.reason) })
-                            : t(copy.key as Parameters<typeof t>[0])}
-                        </p>
-                      })() : null}
+                      {(() => {
+                        const copy = tunnelPath && tunnelCheck !== undefined ? tunnelCheckCopy(tunnelCheck) : null
+                        const text = copy === null
+                          ? null
+                          : copy.key === 'wizard.check.failed'
+                            ? t('wizard.check.failed', { reason: tunnelCheck && !tunnelCheck.ok ? String(tunnelCheck.reason) : '' })
+                            : t(copy.key as Parameters<typeof t>[0])
+                        return (
+                          <>
+                            <FormError className="zr-wizard-notice" data-tone="error">
+                              {copy?.tone === 'error' ? text : null}
+                            </FormError>
+                            <StatusNotice className="zr-wizard-notice">
+                              {copy !== null && copy.tone !== 'error' ? text : null}
+                            </StatusNotice>
+                          </>
+                        )
+                      })()}
                       {tunnelPath && tunnelResult !== undefined && !tunnelResult.ok && tunnelResult.reason === 'tunnel-conflict' && tunnelResult.existing !== undefined ? (
                         <div className="zr-wizard-field">
                           <p className="zr-wizard-label">{t('wizard.tunnel.conflict')}</p>
@@ -4288,19 +4303,27 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           </div>
                         </div>
                       ) : null}
-                      {tunnelPath && tunnelResult !== undefined && tunnelResult.ok ? <p className="zr-wizard-notice">{t('wizard.tunnel.ok')}</p> : null}
-                      {tunnelPath && tunnelResult !== undefined && !tunnelResult.ok && tunnelResult.reason !== 'tunnel-conflict' ? (() => {
-                        const copy = tunnelFailureCopy(tunnelResult.reason, tunnelResult.detail)
-                        return <p className="zr-wizard-notice" data-tone="error">{t(copy.key as Parameters<typeof t>[0], copy.params)}</p>
-                      })() : null}
-                      {caddyPath && caddyStartError !== undefined ? (
-                        <p className="zr-wizard-notice" data-tone="error">
-                          {t('wizard.caddy.startFailed', { reason: t(caddyStartError.key as Parameters<typeof t>[0], caddyStartError.params) })}
-                          {caddyStartError.installUrl !== undefined ? (
-                            <> <a className="zr-wizard-link" href={caddyStartError.installUrl} target="_blank" rel="noreferrer">{caddyStartError.installUrl}</a></>
-                          ) : null}
-                        </p>
-                      ) : null}
+                      <StatusNotice className="zr-wizard-notice">
+                        {tunnelPath && tunnelResult !== undefined && tunnelResult.ok ? t('wizard.tunnel.ok') : null}
+                      </StatusNotice>
+                      <FormError className="zr-wizard-notice" data-tone="error">
+                        {tunnelPath && tunnelResult !== undefined && !tunnelResult.ok && tunnelResult.reason !== 'tunnel-conflict'
+                          ? (() => {
+                              const copy = tunnelFailureCopy(tunnelResult.reason, tunnelResult.detail)
+                              return t(copy.key as Parameters<typeof t>[0], copy.params)
+                            })()
+                          : null}
+                      </FormError>
+                      <FormError className="zr-wizard-notice" data-tone="error">
+                        {caddyPath && caddyStartError !== undefined ? (
+                          <>
+                            {t('wizard.caddy.startFailed', { reason: t(caddyStartError.key as Parameters<typeof t>[0], caddyStartError.params) })}
+                            {caddyStartError.installUrl !== undefined ? (
+                              <> <a className="zr-wizard-link" href={caddyStartError.installUrl} target="_blank" rel="noreferrer">{caddyStartError.installUrl}</a></>
+                            ) : null}
+                          </>
+                        ) : null}
+                      </FormError>
 
                       <ul className="zr-wizard-lights">
                         {LIGHT_ORDER.map(({ key, light }) => {
@@ -4320,10 +4343,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         })}
                       </ul>
 
-                      {startResult !== undefined && !startResult.ok ? (() => {
-                        const copy = startFailureCopy(startResult)
-                        return <p className="zr-wizard-notice" data-tone="error">{t('wizard.startFailed', { reason: t(copy.key, copy.params) })}</p>
-                      })() : null}
+                      <FormError className="zr-wizard-notice" data-tone="error">
+                        {startResult !== undefined && !startResult.ok
+                          ? (() => {
+                              const copy = startFailureCopy(startResult)
+                              return t('wizard.startFailed', { reason: t(copy.key, copy.params) })
+                            })()
+                          : null}
+                      </FormError>
 
                       <TabList
                         idPrefix="zr-wizard-pair-target"
@@ -4363,12 +4390,25 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             </div>
                           ) : null}
 
-                          {poll?.result === 'pass' ? <p className="zr-wizard-notice" data-tone="ok">{t('wizard.verifyPass', { deviceId: poll.deviceId })}</p> : null}
-                          {poll?.result === 'cookie-insecure' ? <p className="zr-wizard-notice" data-tone="error">{t('wizard.verifyCookieInsecure')}</p> : null}
-                          {poll?.result === 'code-expired' ? <p className="zr-wizard-notice" data-tone="error">{t('wizard.verifyExpired')}</p> : null}
-                          {poll?.result === 'stale' ? <p className="zr-wizard-notice" data-tone="error">{t('wizard.verifyStale')}</p> : null}
-                          {webPairRequested && (poll?.result === 'pending' || poll?.result === 'not-started') ? <p className="zr-wizard-hint">{t('wizard.verifyPending')}</p> : null}
-                          {!webPairRequested && poll === undefined ? <p className="zr-wizard-hint">{t('wizard.verifyNotStarted')}</p> : null}
+                          <StatusNotice className="zr-wizard-notice" data-tone="ok">
+                            {poll?.result === 'pass' ? t('wizard.verifyPass', { deviceId: poll.deviceId }) : null}
+                          </StatusNotice>
+                          <FormError className="zr-wizard-notice" data-tone="error">
+                            {poll?.result === 'cookie-insecure'
+                              ? t('wizard.verifyCookieInsecure')
+                              : poll?.result === 'code-expired'
+                                ? t('wizard.verifyExpired')
+                                : poll?.result === 'stale'
+                                  ? t('wizard.verifyStale')
+                                  : null}
+                          </FormError>
+                          <StatusNotice className="zr-wizard-hint">
+                            {webPairRequested && (poll?.result === 'pending' || poll?.result === 'not-started')
+                              ? t('wizard.verifyPending')
+                              : !webPairRequested && poll === undefined
+                                ? t('wizard.verifyNotStarted')
+                                : null}
+                          </StatusNotice>
                         </>
                       ) : (
                         <div className="zr-wizard-desktopBox">
@@ -4614,9 +4654,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             </div>
 
             <div className="zr-wizard-modalBody">
-              {deviceError ? (
-                <p className="zr-wizard-notice" data-tone="error">{t('settings.actionFail')}</p>
-              ) : null}
+              <FormError className="zr-wizard-notice" data-tone="error">
+                {deviceError ? t('settings.actionFail') : null}
+              </FormError>
 
               {allDevices.length === 0 ? (
                 <p className="zr-wizard-notice">{t('settings.devicesEmpty')}</p>
@@ -4832,14 +4872,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             <div className="zr-wizard-modalBody">
               {/* MS-8: a full pool shouts here too — this is the surface a
                   user at 8/8 lands on when they try to add one more. */}
-              {poolSummary.limitReached ? (
-                <p className="zr-wizard-notice" data-tone="error">
-                  {t('wizard.overview.limitNote', { max: poolSummary.maxServers })}
-                </p>
-              ) : null}
-              {serverActionFailed ? (
-                <p className="zr-wizard-notice" data-tone="error">{t('settings.actionFail')}</p>
-              ) : null}
+              <FormError className="zr-wizard-notice" data-tone="error">
+                {poolSummary.limitReached ? t('wizard.overview.limitNote', { max: poolSummary.maxServers }) : null}
+              </FormError>
+              <FormError className="zr-wizard-notice" data-tone="error">
+                {serverActionFailed ? t('settings.actionFail') : null}
+              </FormError>
 
               {serverRows.length === 0 ? (
                 <p className="zr-wizard-notice">{t('settings.client.serversEmpty', { max: poolSummary.maxServers })}</p>
@@ -5032,17 +5070,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   </button>
                 </div>
               ) : null}
-              {peerSummary.limitReached === true ? (
-                <p className="zr-wizard-notice" data-tone="error">
-                  {t('wizard.overview.peerMountFull', { max: String(peerSummary.maxServers ?? '') })}
-                </p>
-              ) : null}
-              {peerActionFailed ? (
-                <p className="zr-wizard-notice" data-tone="error">{t('wizard.peer.actionFailed')}</p>
-              ) : null}
-              {peerNotice === 'trustOk' ? (
-                <p className="zr-wizard-notice" data-tone="ok">{t('wizard.peer.trustOk')}</p>
-              ) : null}
+              <FormError className="zr-wizard-notice" data-tone="error">
+                {peerSummary.limitReached === true ? t('wizard.overview.peerMountFull', { max: String(peerSummary.maxServers ?? '') }) : null}
+              </FormError>
+              <FormError className="zr-wizard-notice" data-tone="error">
+                {peerActionFailed ? t('wizard.peer.actionFailed') : null}
+              </FormError>
+              <StatusNotice className="zr-wizard-notice" data-tone="ok">
+                {peerNotice === 'trustOk' ? t('wizard.peer.trustOk') : null}
+              </StatusNotice>
 
               {peerDevices.length === 0 ? (
                 <p className="zr-wizard-notice">{t('wizard.peer.devicesModalEmpty')}</p>
@@ -5069,9 +5105,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           <span className="zr-wizard-hint">{device.nodeId}</span>
                         </div>
 
+                        <FormError className="zr-wizard-notice" data-tone="error">
+                          {device.path === 'mismatch' ? t('wizard.peer.mismatchNote') : null}
+                        </FormError>
                         {device.path === 'mismatch' ? (
                           <>
-                            <p className="zr-wizard-notice" data-tone="error">{t('wizard.peer.mismatchNote')}</p>
                             <div className="zr-wizard-deviceActions">
                               <button
                                 type="button"
@@ -5290,6 +5328,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         void copyTextToClipboard(activeHostedTicketModal.loginUrl).then((ok) => {
                           if (ok) {
                             setHostedTicketCopied(true)
+                            announce(t('wizard.card.copied'))
                             setTimeout(() => setHostedTicketCopied(false), 1800)
                           }
                         })
@@ -5674,6 +5713,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           </div>
         </div>
       ) : null}
+      {announcer}
     </div>
   )
 }

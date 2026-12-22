@@ -61,6 +61,19 @@
     }
     .zb-checklist li { overflow-wrap: anywhere; }
     .zb-poll { font-size: 12px; line-height: 1.4; color: var(--zb-muted); max-width: 320px; overflow-wrap: anywhere; }
+    .zb-poll:empty {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 1px;
+      height: 1px;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
     button {
       margin: 8px 0 auto; appearance: none; border: 0; border-radius: 999px;
       padding: 0 24px; min-height: 48px; background: var(--zb-accent); color: var(--zb-bg);
@@ -93,7 +106,7 @@
       </ul>
     </div>
   </div>
-  <div class="zb-poll" data-shadow-poll hidden></div>
+  <div class="zb-poll" data-shadow-poll role="status" aria-live="polite" aria-atomic="true"></div>
   <button type="button" data-act="retry">Retry</button>
   <script>
     // This page is also served directly from the offline cache.
@@ -288,7 +301,6 @@
         }
       }
       pollNote.textContent = msg
-      pollNote.hidden = !msg
     }
 
     renderReasonAndShadow(false)
@@ -335,7 +347,6 @@
     function showRetryStillUnreachable() {
       if (pollNote) {
         pollNote.textContent = SHADOW_COPY.retryStill
-        pollNote.hidden = false
         return
       }
       if (desc) desc.textContent = SHADOW_COPY.retryStill

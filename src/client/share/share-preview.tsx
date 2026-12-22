@@ -3,6 +3,7 @@ import type { CSSProperties } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { agentPresetOf, mainSessionIdOf } from '../compat/types.ts'
 import { NS } from '../locales.ts'
+import { StatusNotice } from '../LiveRegion.tsx'
 import { fetchShareExport } from './fetch-share.ts'
 import { ShareFetchError } from './fetch-share.ts'
 import { stitchSliceBlobs, supportsPngStitch } from './png-stitch.ts'
@@ -232,9 +233,9 @@ export function SharePreview({ useSessions, t }: SharePreviewProps) {
         >
           {exportBusy !== null ? `导出中 ${exportBusy}` : '导出 PNG'}
         </button>
-        {exportNote !== null
-          ? <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{exportNote}</span>
-          : null}
+        <StatusNotice as="span" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {exportNote}
+        </StatusNotice>
         <button type="button" style={CLOSE_STYLE} onClick={() => setGone(true)}>
           ✕
         </button>
