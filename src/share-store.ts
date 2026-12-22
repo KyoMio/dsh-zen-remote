@@ -40,6 +40,9 @@ export interface ShareStore {
   share(sessionId: string): boolean
   /** Remove a session from the table. True when it was actually removed. */
   unshare(sessionId: string, reason: UnshareReason): boolean
+  /** Remove every session from the table in a single persisted write,
+   * emitting `unshared` events in deterministic order. Returns removed ids. */
+  unshareAll(reason: UnshareReason): string[]
   /** Whether the session itself is in the table (inheritance NOT applied). */
   isShared(sessionId: string): boolean
   /** Whether the session is reachable for remote access: itself shared, or
@@ -109,7 +112,8 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
 
   const sessions = new Map<string, Row>()
 
-  const activityFlushedAt = new Map<string, number>()
+  let lastActivityFlushAt: number | undefined
+  let activityDirty = false
 
   const listeners = new Set<(event: ShareEvent) => void>()
 
@@ -169,24 +173,29 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
     }
   }
 
-  function persist(): void {
+  function persist(fsync = true): void {
     const fileSessions: Record<string, PersistedRow> = Object.create(null)
     for (const [id, row] of sessions) {
       fileSessions[id] = { sharedAt: row.sharedAt, lastActivityAt: row.lastActivityAt }
     }
     try {
-      writeStateFile(file, (current) => ({ ...current, version: FILE_VERSION, sessions: fileSessions }))
+      writeStateFile(
+        file,
+        (current) => ({ ...current, version: FILE_VERSION, sessions: fileSessions }),
+        { fsync },
+      )
       lastWriteError = undefined
+      activityDirty = false
     } catch (error) {
       lastWriteError = error
     }
   }
 
-  function flushActivity(id: string, t: number): void {
-    const flushedAt = activityFlushedAt.get(id)
-    if (flushedAt !== undefined && t - flushedAt < ACTIVITY_FLUSH_INTERVAL_MS) return
-    activityFlushedAt.set(id, t)
-    persist()
+  function flushActivity(t: number): void {
+    if (!activityDirty) return
+    if (lastActivityFlushAt !== undefined && t - lastActivityFlushAt < ACTIVITY_FLUSH_INTERVAL_MS) return
+    lastActivityFlushAt = t
+    persist(false)
   }
 
   const store: ShareStore = {
@@ -197,13 +206,13 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
       const existing = sessions.get(sessionId)
       if (existing !== undefined) {
         existing.lastActivityAt = t
-        activityFlushedAt.set(sessionId, t)
-        persist()
+        lastActivityFlushAt = t
+        persist(true)
         return false
       }
       sessions.set(sessionId, { sharedAt: t, lastActivityAt: t, busy: false })
-      activityFlushedAt.set(sessionId, t)
-      persist()
+      lastActivityFlushAt = t
+      persist(true)
       emit({ type: 'shared', sessionId })
       return true
     },
@@ -211,10 +220,24 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
     unshare(sessionId, reason) {
       if (!isValidId(sessionId) || !sessions.has(sessionId)) return false
       sessions.delete(sessionId)
-      activityFlushedAt.delete(sessionId)
-      persist()
+      lastActivityFlushAt = now()
+      persist(true)
       emit({ type: 'unshared', sessionId, reason })
       return true
+    },
+
+    unshareAll(reason) {
+      if (sessions.size === 0) return []
+      const removed = [...sessions.entries()]
+        .sort((a, b) => a[1].sharedAt - b[1].sharedAt || (a[0] < b[0] ? -1 : 1))
+        .map(([id]) => id)
+      for (const id of removed) {
+        sessions.delete(id)
+        emit({ type: 'unshared', sessionId: id, reason })
+      }
+      lastActivityFlushAt = now()
+      persist(true)
+      return removed
     },
 
     isShared(sessionId) {
@@ -247,7 +270,8 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
       if (row === undefined) return
       const t = now()
       row.lastActivityAt = t
-      flushActivity(sessionId, t)
+      activityDirty = true
+      flushActivity(t)
     },
 
     setBusy(sessionId, busy) {
@@ -257,7 +281,8 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
       if (!busy) {
         const t = now()
         row.lastActivityAt = t
-        flushActivity(sessionId, t)
+        activityDirty = true
+        flushActivity(t)
       }
     },
 
@@ -268,8 +293,17 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
       for (const [id, row] of sessions) {
         if (!row.busy && t - row.lastActivityAt >= idleMs) expired.push(id)
       }
+      if (expired.length === 0) {
+        flushActivity(t)
+        return expired
+      }
       expired.sort()
-      for (const id of expired) store.unshare(id, 'idle')
+      for (const id of expired) {
+        sessions.delete(id)
+        emit({ type: 'unshared', sessionId: id, reason: 'idle' })
+      }
+      lastActivityFlushAt = t
+      persist(true)
       return expired
     },
 

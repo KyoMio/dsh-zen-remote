@@ -756,7 +756,7 @@ export function createAdminHandler(options: AdminHandlerOptions): AdminHandler {
           }
           const store: ShareStore = options.store
           if (action === 'unshare-all') {
-            for (const entry of store.list()) store.unshare(entry.sessionId, 'manual')
+            store.unshareAll('manual')
             sharesCoordinator.invalidateSummaryList()
             responseJson(res, 200, { ok: true })
             return

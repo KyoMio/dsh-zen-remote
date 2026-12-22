@@ -1225,10 +1225,16 @@ test('PB-26a: agent/created records a subagent child in the parent index AT ONCE
   assert.equal(afterStartup.sessions['parent-resume'].lastActivityAt, oldStamp, 'the other parent is untouched')
 
   // A cold-restored child (source 'resume') is indexed the same way, before
-  // the early return that keeps resumes out of the share table.
-  created({ agent: { id: 'side-resume', session: child('side-resume', 'parent-resume') }, source: 'resume' })
+  // the early return that keeps resumes out of the share table. Run on a fresh
+  // apply() so the global 60s activity-flush window from the startup check
+  // above does not coalesce this independent disk-flush observation.
+  const { ctx: resumeCtx, listeners: resumeListeners } = makeCtx()
+  index.apply(resumeCtx, {})
+  const resumeCreated = resumeListeners.find((l) => l.event === 'agent/created').listener
+  const resumeOnEvent = resumeListeners.find((l) => l.event === 'session/event').listener
+  resumeCreated({ agent: { id: 'side-resume', session: child('side-resume', 'parent-resume') }, source: 'resume' })
   assert.equal(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['side-resume'], undefined, "source 'resume' still never shares")
-  onEvent({ id: 'side-resume' }, { type: 'user/message' })
+  resumeOnEvent({ id: 'side-resume' }, { type: 'user/message' })
   assert.ok(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['parent-resume'].lastActivityAt > oldStamp, 'a resumed child is linked too')
 
   // The control: a top-level creation records nothing, and a stranger's

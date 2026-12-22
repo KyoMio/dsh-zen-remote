@@ -14,6 +14,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { syncBuiltinESMExports } = require('node:module')
 
 const MODULE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'share-store.js')).href
 
@@ -425,4 +426,114 @@ test('invalid session ids are rejected by every method', (t) => {
   }
   assert.deepEqual(store.list(), [], 'nothing leaked into the table')
   assert.deepEqual(events, [], 'no events for hostile ids')
+})
+
+function countDiskWrites(fn) {
+  const realRenameSync = fs.renameSync
+  const realFsyncSync = fs.fsyncSync
+  let writes = 0
+  let fsyncs = 0
+  fs.renameSync = function countedRenameSync(src, dest) {
+    writes += 1
+    return realRenameSync(src, dest)
+  }
+  fs.fsyncSync = function countedFsyncSync(fd) {
+    fsyncs += 1
+    return realFsyncSync(fd)
+  }
+  syncBuiltinESMExports()
+  try {
+    const result = fn()
+    return { result, writes, fsyncs }
+  } finally {
+    fs.renameSync = realRenameSync
+    fs.fsyncSync = realFsyncSync
+    syncBuiltinESMExports()
+  }
+}
+
+test('touching 20 distinct sessions within 60 seconds performs at most 1 state write without fsync', (t) => {
+  const clock = makeClock(T0)
+  const file = tempFile(t)
+  const store = createShareStore({ file, idleHours: 48, now: clock.now })
+  for (let i = 0; i < 20; i += 1) store.share(`s-${i}`)
+
+  // Still within 60s of the last share(): touching all 20 sessions writes 0 times.
+  clock.advance(10_000)
+  const withinWindow = countDiskWrites(() => {
+    for (let i = 0; i < 20; i += 1) store.touch(`s-${i}`)
+  })
+  assert.equal(withinWindow.writes, 0, 'touches inside the global 60s window do not write')
+  assert.equal(withinWindow.fsyncs, 0)
+
+  // Past the 60s window: touching all 20 sessions coalesces into exactly 1 write (fsync: false).
+  clock.advance(51_000)
+  const afterWindow = countDiskWrites(() => {
+    for (let i = 0; i < 20; i += 1) {
+      clock.advance(50)
+      store.touch(`s-${i}`)
+    }
+  })
+  assert.equal(afterWindow.writes, 1, '20 distinct sessions touched in a burst coalesce to 1 write')
+  assert.equal(afterWindow.fsyncs, 0, 'periodic activity-only flush skips fsync')
+  const persisted = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.equal(persisted.sessions['s-0'].lastActivityAt, T0 + 61_050)
+})
+
+test('sweep() with multiple expired sessions performs 1 fsynced write and emits sorted unshared events', (t) => {
+  const clock = makeClock(T0)
+  const file = tempFile(t)
+  const store = createShareStore({ file, idleHours: 1, now: clock.now })
+  store.share('s-c')
+  store.share('s-a')
+  store.share('s-b')
+  store.share('s-busy')
+  store.setBusy('s-busy', true)
+
+  const events = recorder(store)
+  clock.advance(HOUR)
+
+  const { result: expired, writes, fsyncs } = countDiskWrites(() => store.sweep())
+  assert.deepEqual(expired, ['s-a', 's-b', 's-c'])
+  assert.equal(writes, 1, 'sweep persists once for all expired sessions')
+  assert.equal(fsyncs, 1, 'structural sweep write keeps fsync: true')
+  assert.deepEqual(events, [
+    { type: 'unshared', sessionId: 's-a', reason: 'idle' },
+    { type: 'unshared', sessionId: 's-b', reason: 'idle' },
+    { type: 'unshared', sessionId: 's-c', reason: 'idle' },
+  ])
+  const persisted = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.deepEqual(Object.keys(persisted.sessions), ['s-busy'])
+})
+
+test('unshareAll removes all sessions in 1 fsynced write and emits deterministic unshared events', (t) => {
+  const clock = makeClock(T0)
+  const file = tempFile(t)
+  const store = createShareStore({ file, idleHours: 48, now: clock.now })
+  const events = recorder(store)
+
+  // Empty store is a no-op with 0 disk writes.
+  const empty = countDiskWrites(() => store.unshareAll('manual'))
+  assert.deepEqual(empty.result, [])
+  assert.equal(empty.writes, 0)
+  assert.deepEqual(events, [])
+
+  store.share('s-b')
+  store.share('s-a')
+  clock.advance(1_000)
+  store.share('s-c')
+  events.length = 0
+
+  const { result: removed, writes, fsyncs } = countDiskWrites(() => store.unshareAll('manual'))
+  assert.deepEqual(removed, ['s-a', 's-b', 's-c'], 'sharedAt ascending, ties broken by sessionId')
+  assert.equal(writes, 1, 'unshareAll persists once for all sessions')
+  assert.equal(fsyncs, 1, 'structural unshareAll write keeps fsync: true')
+  assert.deepEqual(store.list(), [])
+  assert.deepEqual(events, [
+    { type: 'unshared', sessionId: 's-a', reason: 'manual' },
+    { type: 'unshared', sessionId: 's-b', reason: 'manual' },
+    { type: 'unshared', sessionId: 's-c', reason: 'manual' },
+  ])
+  const persisted = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.deepEqual(persisted.sessions, {})
 })

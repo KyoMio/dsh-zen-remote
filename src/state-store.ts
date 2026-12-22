@@ -432,7 +432,16 @@ function repairStateFilePermissions(filePath: string): void {
  * decide what that means (share-store records it, loadServerId degrades, the
  * migration helpers swallow it).
  */
-export function writeStateFile(filePath: string, updater: (current: ZenRemoteStateFile) => ZenRemoteStateFile): void {
+export interface WriteStateFileOptions {
+  /** Whether to fsync the staged file before atomic rename. Defaults to true. */
+  fsync?: boolean
+}
+
+export function writeStateFile(
+  filePath: string,
+  updater: (current: ZenRemoteStateFile) => ZenRemoteStateFile,
+  options?: WriteStateFileOptions,
+): void {
   const current = readStateFileStrict(filePath)
   const next = updater(current)
   const safe: ZenRemoteStateFile = isPlainObject(next) ? (next as ZenRemoteStateFile) : { version: 1 }
@@ -475,7 +484,7 @@ export function writeStateFile(filePath: string, updater: (current: ZenRemoteSta
   }
   atomicWriteFileSync(filePath, JSON.stringify(out), {
     mode: 0o600,
-    fsync: true,
+    fsync: options?.fsync ?? true,
     strictChmod: true,
     fallbackDirectWrite: false,
   })

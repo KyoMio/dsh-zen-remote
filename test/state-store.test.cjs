@@ -977,3 +977,34 @@ test('clearPairingOAuthIfMatches clears only on the complete snapshot inside the
     assert.equal(fs.statSync(file).mode & 0o777, 0o600)
   }
 })
+
+test('writeStateFile defaults to fsync: true and honors fsync: false when requested', (t) => {
+  const { writeStateFile, readStateFile } = mod
+  const file = tempStateFile(t)
+  const realFsyncSync = fs.fsyncSync
+  let fsyncCalls = 0
+  fs.fsyncSync = function countedFsyncSync(fd) {
+    fsyncCalls += 1
+    return realFsyncSync(fd)
+  }
+  syncBuiltinESMExports()
+  try {
+    writeStateFile(file, () => ({ version: 1, serverId: 'abcd1234' }))
+    assert.equal(fsyncCalls, 1, 'default writeStateFile calls fsyncSync')
+
+    writeStateFile(file, (current) => ({ ...current, sessions: { s1: { sharedAt: 1, lastActivityAt: 2 } } }), { fsync: true })
+    assert.equal(fsyncCalls, 2, 'explicit fsync: true calls fsyncSync')
+
+    writeStateFile(file, (current) => ({ ...current, sessions: { s1: { sharedAt: 1, lastActivityAt: 3 } } }), { fsync: false })
+    assert.equal(fsyncCalls, 2, 'explicit fsync: false skips fsyncSync')
+  } finally {
+    fs.fsyncSync = realFsyncSync
+    syncBuiltinESMExports()
+  }
+  const onDisk = readStateFile(file)
+  assert.equal(onDisk.serverId, 'abcd1234')
+  assert.deepEqual(onDisk.sessions, { s1: { sharedAt: 1, lastActivityAt: 3 } })
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, 'fsync: false still enforces 0600 permissions')
+  }
+})
