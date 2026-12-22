@@ -36,6 +36,18 @@ function scriptKindFor(filePath) {
   return ts.ScriptKind.JS
 }
 
+// Cache only standalone read-only ts.createSourceFile parses; never share
+// SourceFile instances across distinct ts.createProgram compilations.
+const standaloneSourceFileCache = new Map()
+
+function getCachedSourceFile(filePath, text) {
+  const cached = standaloneSourceFileCache.get(filePath)
+  if (cached && cached.text === text) return cached.sf
+  const sf = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true, scriptKindFor(filePath))
+  standaloneSourceFileCache.set(filePath, { text, sf })
+  return sf
+}
+
 function lineOf(sourceFile, node) {
   return sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1
 }
@@ -50,20 +62,26 @@ function programClosure(configPath) {
   const configFile = ts.readConfigFile(configPath, ts.sys.readFile)
   assert.ok(!configFile.error, `无法读取 ${configPath}`)
   const parsed = ts.parseJsonConfigFileContent(configFile.config, ts.sys, path.dirname(configPath))
-  const prog = ts.createProgram(parsed.fileNames, parsed.options)
+  const prog = ts.createProgram(parsed.fileNames, {
+    ...parsed.options,
+    skipLibCheck: true,
+    skipDefaultLibCheck: true,
+    noLib: true,
+    types: [],
+  })
   const out = new Set()
+  const sourceFiles = new Map()
   for (const sf of prog.getSourceFiles()) {
     if (prog.isSourceFileFromExternalLibrary(sf) || prog.isSourceFileDefaultLibrary(sf)) continue
     const rel = path.relative(root, sf.fileName).split('\\').join('/')
     if (rel.startsWith('..') || rel.startsWith('node_modules/')) continue
     out.add(rel)
+    sourceFiles.set(rel, sf)
   }
-  return out
+  return { closure: out, sourceFiles }
 }
 
-function collectModuleSpecifiers(filePath) {
-  const text = read(filePath)
-  const sf = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true, scriptKindFor(filePath))
+function collectModuleSpecifiersFromSourceFile(sf) {
   const specifiers = []
   const visit = (node) => {
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
@@ -80,9 +98,14 @@ function collectModuleSpecifiers(filePath) {
   return specifiers
 }
 
+function collectModuleSpecifiers(filePath, existingSourceFile = null) {
+  const sf = existingSourceFile ?? getCachedSourceFile(filePath, read(filePath))
+  return collectModuleSpecifiersFromSourceFile(sf)
+}
+
 test('① every non-test src file is inside a tsconfig program closure', () => {
-  const hostClosure = programClosure(path.join(root, 'tsconfig.json'))
-  const clientClosure = programClosure(path.join(root, 'tsconfig.client.json'))
+  const { closure: hostClosure, sourceFiles: hostSourceFiles } = programClosure(path.join(root, 'tsconfig.json'))
+  const { closure: clientClosure } = programClosure(path.join(root, 'tsconfig.client.json'))
   const closure = new Set([...hostClosure, ...clientClosure])
   const uncovered = srcFiles.filter((f) => !closure.has(f))
   assert.deepEqual(
@@ -101,7 +124,7 @@ test('① every non-test src file is inside a tsconfig program closure', () => {
   const missingHostClientData = []
   for (const hostFile of hostEntryFiles) {
     if (!fs.existsSync(path.join(root, hostFile))) continue
-    for (const spec of collectModuleSpecifiers(hostFile)) {
+    for (const spec of collectModuleSpecifiers(hostFile, hostSourceFiles.get(hostFile) ?? null)) {
       const match = /(?:^|\/)(?:lib\/)?client-data\/([^/'"]+?)(?:\.(?:[cm]?js|ts))?$/.exec(spec)
       if (!match) continue
       const target = `src/client-data/${match[1]}.ts`
@@ -122,16 +145,11 @@ test('① every non-test src file is inside a tsconfig program closure', () => {
 // (the gateway server runs in its own child process; importing it into the
 // DSH host process collapses the boundary the secret relay depends on).
 // ---------------------------------------------------------------------------
-test('② only lan-gate.mjs may reference the lan-gate-server module', () => {
+function scanLanGateServerReferences(files) {
   const offenders = []
-  const binFiles = walk(path.join(root, 'bin')).filter((f) => /\.(mjs|cjs)$/.test(f)).map((f) => `bin/${f}`)
-  const scriptFiles = walk(path.join(root, 'scripts')).filter((f) => /\.(mjs|cjs)$/.test(f)).map((f) => `scripts/${f}`)
-  const scanFiles = [...srcFiles, 'dsh-push.mjs', ...binFiles, ...scriptFiles]
-    .filter((f) => f !== 'lan-gate.mjs' && f !== 'scripts/lan-gate.mjs')
-
-  for (const f of scanFiles) {
-    const sf = ts.createSourceFile(f, read(f), ts.ScriptTarget.Latest, true, scriptKindFor(f))
-    const isCssFile = f.endsWith('.css.ts')
+  for (const { file, text } of files) {
+    const sf = getCachedSourceFile(file, text)
+    const isCssFile = file.endsWith('.css.ts')
     const visit = (node) => {
       if (
         ts.isStringLiteral(node) ||
@@ -141,17 +159,27 @@ test('② only lan-gate.mjs may reference the lan-gate-server module', () => {
         ts.isTemplateTail(node)
       ) {
         const isModuleSpec = ts.isImportDeclaration(node.parent) || ts.isExportDeclaration(node.parent)
-        const text = isCssFile && !isModuleSpec
+        const literal = isCssFile && !isModuleSpec
           ? node.text.replace(/\/\*[\s\S]*?\*\//g, '')
           : node.text
-        if (text.includes('lan-gate-server')) {
-          offenders.push(`${f}:${lineOf(sf, node)}`)
+        if (literal.includes('lan-gate-server')) {
+          offenders.push(`${file}:${lineOf(sf, node)}`)
         }
       }
       ts.forEachChild(node, visit)
     }
     ts.forEachChild(sf, visit)
   }
+  return offenders
+}
+
+test('② only lan-gate.mjs may reference the lan-gate-server module', () => {
+  const binFiles = walk(path.join(root, 'bin')).filter((f) => /\.(mjs|cjs)$/.test(f)).map((f) => `bin/${f}`)
+  const scriptFiles = walk(path.join(root, 'scripts')).filter((f) => /\.(mjs|cjs)$/.test(f)).map((f) => `scripts/${f}`)
+  const scanFiles = [...srcFiles, 'dsh-push.mjs', ...binFiles, ...scriptFiles]
+    .filter((f) => f !== 'lan-gate.mjs' && f !== 'scripts/lan-gate.mjs')
+
+  const offenders = scanLanGateServerReferences(scanFiles.map((file) => ({ file, text: read(file) })))
   assert.deepEqual(
     offenders,
     [],
@@ -1882,7 +1910,7 @@ const SHARED_HELPER_PENDING = new Set(['src/intercept.ts#isPlainObject'])
 function scanSharedHelperDefinitions(files) {
   const offenders = []
   for (const { file, text } of files) {
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    const sf = getCachedSourceFile(file, text)
     const visit = (node) => {
       let name = null
       if (ts.isFunctionDeclaration(node) && node.name) name = node.name.text
@@ -2127,7 +2155,7 @@ function isMicroDeadlineContext(node) {
 }
 
 function parseTestHygieneSource(file, text) {
-  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+  const sf = getCachedSourceFile(file, text)
   return { file, text, lines: text.split('\n'), sf }
 }
 
@@ -2609,6 +2637,7 @@ function isAssertCallExpression(call) {
 function scanBarePosixModeAssertions(files) {
   const offenders = []
   for (const { file, text } of files) {
+    if (!/0[oO][0-7]+/.test(text)) continue
     const { sf } = parseTestHygieneSource(file, text)
     const modeVars = new Set()
     const collectModeVars = (node) => {
@@ -2974,7 +3003,7 @@ function scanBareRenameSyncViolations(files) {
   const offenders = []
   for (const { file, text } of files) {
     if (file === 'src/fs-atomic.ts') continue
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    const sf = getCachedSourceFile(file, text)
     const { renameAliases } = collectFsRenameBindings(sf)
     const visit = (node) => {
       if (ts.isCallExpression(node)) {
@@ -3929,7 +3958,7 @@ function scanBareNetworkInterfacesViolations(files) {
   const offenders = []
   for (const { file, text } of files) {
     if (file === 'src/network-interfaces.ts') continue
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    const sf = getCachedSourceFile(file, text)
     const rootScope = createNetworkScope(null)
     const ctx = {
       offenders,
@@ -4372,4 +4401,42 @@ test('⑳ network interface enumeration goes through src/network-interfaces.ts (
     [],
     '发现绕过 src/network-interfaces.ts 的裸 networkInterfaces 调用：\n  ' + offenders.join('\n  '),
   )
+})
+
+// ---------------------------------------------------------------------------
+// MF-123-1: the text checks ahead of each AST scan are a parse-cost skip, never
+// a verdict. Escaped spellings, comments between the tokens of `Date.now`, and
+// optional chaining all reach the same AST matcher as the plain form.
+// ---------------------------------------------------------------------------
+test('MF-123-1 adversarial spellings cannot skip the AST guardrail scans', () => {
+  const escapedGatewayImport = scanLanGateServerReferences([
+    { file: EXAMPLE_STORE_FILE, text: "import './lan-gate-\\u0073erver.cjs'\n" },
+  ])
+  assert.equal(escapedGatewayImport.length, 1, `漏检转义导入：${JSON.stringify(escapedGatewayImport)}`)
+
+  const splitDateCalls = scanShortRealDeadlines([
+    { file: 'test/oauth-renewal.test.cjs', text: "test('comment split', () => {\n  write({ expiresAt: Date /* UTC */ .now() + 30 })\n})\n" },
+    { file: 'test/oauth-renewal.test.cjs', text: "test('optional chain', () => {\n  write({ expiresAt: Date?.now() + 50 })\n})\n" },
+  ])
+  assert.equal(splitDateCalls.length, 2, `漏检 Date.now 变体：${JSON.stringify(splitDateCalls)}`)
+
+  const escapedHelper = scanSharedHelperDefinitions([
+    { file: 'src/relay-filter.ts', text: 'function isRec\\u006frd(value) { return value !== null }\n' },
+  ])
+  assert.equal(escapedHelper.length, 1, `漏检转义函数名：${JSON.stringify(escapedHelper)}`)
+
+  const escapedBudget = scanNarrowCloseBudgets([
+    { file: 'gateway-server/test/full-server.test.mjs', text: "test('close', async () => {\n  await startGateway(makeConfig(), { \"closeBudgetM\\u0073\": 100 })\n})\n" },
+  ])
+  assert.equal(escapedBudget.length, 1, `漏检转义属性名：${JSON.stringify(escapedBudget)}`)
+
+  const escapedRename = scanBareRenameSyncViolations([
+    { file: EXAMPLE_STORE_FILE, text: "import fs from 'node:fs'\nexport function save(src, dst) { fs.renameS\\u0079nc(src, dst) }\n" },
+  ])
+  assert.equal(escapedRename.length, 1, `漏检转义方法名：${JSON.stringify(escapedRename)}`)
+
+  const escapedNetwork = scanBareNetworkInterfacesViolations([
+    { file: EXAMPLE_NETWORK_FILE, text: "import os from 'os'\nexport function read() { return os.networkInterf\\u0061ces() }\n" },
+  ])
+  assert.equal(escapedNetwork.length, 1, `漏检转义网卡调用：${JSON.stringify(escapedNetwork)}`)
 })
