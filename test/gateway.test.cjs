@@ -2,7 +2,7 @@
 'use strict'
 const { test, before, after, beforeEach } = require('node:test')
 const assert = require('node:assert')
-const { execFileSync } = require('node:child_process')
+const { execFileSync, spawn } = require('node:child_process')
 const net = require('node:net')
 const http = require('node:http')
 const http2 = require('node:http2')
@@ -483,6 +483,70 @@ test('gateway: plugin-delta is authenticated, allowlisted against the boot manif
   assert.strictEqual(getOnly.status, 405)
 })
 
+test('gateway: forced gzip failure on plugin-delta returns an error while optional gzip still falls back to raw body', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-gzip-fail-'))
+  const hookFile = path.join(tmpDir, 'gzip-fail-hook.cjs')
+  fs.writeFileSync(hookFile, [
+    "'use strict'",
+    "const zlib = require('node:zlib')",
+    'zlib.gzip = function (buf, opts, cb) {',
+    "  if (typeof opts === 'function') cb = opts",
+    "  setImmediate(function () { cb(new Error('forced-gzip-failure')) })",
+    '}',
+  ].join('\n'))
+
+  const graph = {
+    rev: 'gzip-fail-rev',
+    entries: [{ id: 'pkg-fail', rev: 'aaaa1111', url: 'plugins/??pkg-fail/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-fail/client.js&rev=bbbb2222', rev: 'bbbb2222', entries: ['pkg-fail'] }],
+  }
+  const page = '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-abc12345.css"><script>globalThis["__DSH_BOOT__"] = '
+    + JSON.stringify(graph)
+    + '</script><script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div><!-- '
+    + 'z'.repeat(2048) + ' --></body></html>'
+  const pluginBody = 'export const gzipFailPart = 1;\n'
+  sharedHandler = (req, res) => {
+    if (String(req.url || '').startsWith('/plugins/??')) {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end(pluginBody)
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(page)
+  }
+
+  const gw = startGateway(0, sharedUpstream.address().port, {
+    NODE_OPTIONS: (process.env.NODE_OPTIONS ? process.env.NODE_OPTIONS + ' ' : '') + '--require="' + hookFile.replace(/\\/g, '/') + '"',
+  })
+  t.after(async () => {
+    await stopAll(null, gw.child)
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
+  })
+  const port = await gw.ready
+  const paired = await pairDevice(port, 'gzip-fail-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+
+  const boot = await request(port, { path: '/', headers: { ...headers, accept: 'text/html' } })
+  assert.strictEqual(boot.status, 200)
+
+  const fallback = await request(port, { path: '/', headers: { ...headers, accept: 'text/html', 'accept-encoding': 'gzip' } })
+  assert.strictEqual(fallback.status, 200, 'optional gzip failure keeps the 200 raw fallback')
+  assert.strictEqual(fallback.headers['content-encoding'], undefined)
+  assert.match(fallback.headers.vary || '', /\bAccept-Encoding\b/i)
+  assert.strictEqual(fallback.headers['content-length'], String(fallback.raw.length))
+  assert.ok(fallback.body.includes('id="root"'))
+
+  const deltaFail = await request(port, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers: { ...headers, 'accept-encoding': 'gzip' },
+    body: JSON.stringify([{ id: 'pkg-fail', rev: 'aaaa1111' }]),
+  })
+  assert.strictEqual(deltaFail.status, 500, 'forced gzip failure must not return 200 uncompressed payload')
+  assert.strictEqual(deltaFail.headers['content-encoding'], undefined)
+  assert.deepStrictEqual(JSON.parse(deltaFail.body), { ok: false, reason: 'compression-failed' })
+})
+
 test('gateway: revalidate GET / carries a weak ETag, answers 304 on match, and never precedes 401/403', async () => {
   const graph1 = {
     rev: 'etag-1',
@@ -501,7 +565,7 @@ test('gateway: revalidate GET / carries a weak ETag, answers 304 on match, and n
       { phase: 'application', url: 'plugins/??pkg-b/client.js,pkg-a/client.js&rev=f0f0a0a0', rev: 'f0f0a0a0', entries: ['pkg-b', 'pkg-a'] }
     ]
   }
-  const pageFor = (graph) => '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-abc12345.css"><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script><script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div></body></html>'
+  const pageFor = (graph) => '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-abc12345.css"><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script><script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div><!-- ' + 'p'.repeat(2048) + ' --></body></html>'
   let currentHtml = pageFor(graph1)
   let upstreamStatus = 200
   sharedHandler = (_req, res) => {
@@ -525,6 +589,15 @@ test('gateway: revalidate GET / carries a weak ETag, answers 304 on match, and n
   assert.strictEqual(notModified.body, '')
   assert.strictEqual(notModified.headers['cache-control'], 'no-store')
   assert.strictEqual(notModified.headers.etag, first.headers.etag)
+  assert.match(notModified.headers.vary || '', /\bAccept-Encoding\b/i, 'compressible HTML 304 varies on Accept-Encoding')
+
+  const postRevalidate = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/',
+    headers: { ...headers, 'if-none-match': first.headers.etag, 'accept-encoding': 'gzip' },
+  })
+  assert.strictEqual(postRevalidate.status, 200, 'POST revalidation never answers 304')
+  assert.strictEqual(postRevalidate.headers['content-encoding'], 'gzip')
 
   const mismatch = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': 'W/"other"' } })
   assert.strictEqual(mismatch.status, 200)
@@ -551,6 +624,46 @@ test('gateway: revalidate GET / carries a weak ETag, answers 304 on match, and n
   upstreamStatus = 403
   const forbidden = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
   assert.strictEqual(forbidden.status, 403, 'upstream 403 is checked before If-None-Match can return 304')
+})
+
+test('gateway: HTML 304 preserves upstream Vary dimensions alongside Accept-Encoding for identity and gzip requests', async () => {
+  const graph = {
+    rev: 'vary-rev',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=e0e0f0f0', rev: 'e0e0f0f0', entries: ['pkg-a'] }],
+  }
+  const page = '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-abc12345.css"><script>globalThis["__DSH_BOOT__"] = '
+    + JSON.stringify(graph)
+    + '</script><script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div><!-- '
+    + 'v'.repeat(2048) + ' --></body></html>'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'Vary': 'Accept-Language, Origin' })
+    res.end(page)
+  }
+  const paired = await pairDevice(SHARED_PORT, 'vary-phone')
+  const base = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+
+  for (const acceptEncoding of ['identity', 'gzip']) {
+    const headers = { ...base, 'accept-encoding': acceptEncoding }
+    const first = await request(SHARED_PORT, { path: '/', headers })
+    assert.strictEqual(first.status, 200)
+    assert.strictEqual(first.headers['content-encoding'], acceptEncoding === 'gzip' ? 'gzip' : undefined)
+    const firstVary = String(first.headers.vary || '')
+    assert.match(firstVary, /\bAccept-Language\b/i)
+    assert.match(firstVary, /\bOrigin\b/i)
+    assert.match(firstVary, /\bAccept-Encoding\b/i)
+    assert.strictEqual((firstVary.match(/\bAccept-Encoding\b/gi) || []).length, 1, 'Accept-Encoding appears once in 200 Vary')
+
+    const notModified = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+    assert.strictEqual(notModified.status, 304, acceptEncoding)
+    assert.strictEqual(notModified.raw.length, 0)
+    const notModifiedVary = String(notModified.headers.vary || '')
+    assert.match(notModifiedVary, /\bAccept-Language\b/i, '304 keeps upstream Accept-Language dimension')
+    assert.match(notModifiedVary, /\bOrigin\b/i, '304 keeps upstream Origin dimension')
+    assert.match(notModifiedVary, /\bAccept-Encoding\b/i, '304 keeps Accept-Encoding dimension')
+    assert.strictEqual((notModifiedVary.match(/\bAccept-Encoding\b/gi) || []).length, 1, 'Accept-Encoding appears once in 304 Vary')
+    assert.strictEqual(notModifiedVary, firstVary, '304 Vary matches 200 Vary')
+  }
 })
 
 function extractBootShellScript(html) {
@@ -3255,7 +3368,7 @@ test('KMN-25: setVapidDetails failure keeps the previous VAPID slots and status 
     '}',
   ].join('\n'))
   const target = await startMockTarget(0)
-  const gw = startGateway(0, target.address().port, { NODE_OPTIONS: `--require ${preloadPath}` })
+  const gw = startGateway(0, target.address().port, { NODE_OPTIONS: '--require="' + preloadPath.replace(/\\/g, '/') + '"' })
   const port = await gw.ready
   try {
     const statusOf = async () => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
@@ -4069,7 +4182,7 @@ test('KMN-26: reload-cert VAPID clear/update failure returns 500 and rolls back 
     '}',
   ].join('\n'))
   const target = await startMockTarget(0)
-  const gw = startGateway(0, target.address().port, { NODE_OPTIONS: `--require ${preloadPath}` })
+  const gw = startGateway(0, target.address().port, { NODE_OPTIONS: '--require="' + preloadPath.replace(/\\/g, '/') + '"' })
   const port = await gw.ready
   try {
     const statusOf = async () => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
@@ -5182,6 +5295,7 @@ test('gateway: PWA assets serve pre-compressed buffers with weak ETag, 304 Not M
   assert.strictEqual(swPlain.headers['service-worker-allowed'], '/')
   assert.strictEqual(swPlain.headers['content-length'], String(swPlain.raw.length))
   assert.match(swPlain.headers.etag || '', /^W\/"[A-Za-z0-9_-]+"$/)
+  assert.match(swPlain.headers.vary || '', /\bAccept-Encoding\b/i, 'uncompressed compressible asset still varies on Accept-Encoding')
 
   const swGz = await request(SHARED_PORT, { path: '/pwa/sw.js', headers: { 'accept-encoding': 'gzip' } })
   assert.strictEqual(swGz.status, 200)
@@ -5209,6 +5323,16 @@ test('gateway: PWA assets serve pre-compressed buffers with weak ETag, 304 Not M
   assert.strictEqual(swHead.headers['content-encoding'], 'gzip')
   assert.strictEqual(swHead.headers['content-length'], String(swGz.raw.length))
   assert.strictEqual(swHead.headers['service-worker-allowed'], '/')
+  assert.match(swHead.headers.vary || '', /\bAccept-Encoding\b/i)
+
+  const swPost = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/pwa/sw.js',
+    headers: { 'if-none-match': swPlain.headers.etag, 'accept-encoding': 'gzip' },
+  })
+  assert.strictEqual(swPost.status, 200, 'POST with a matching If-None-Match must not answer 304')
+  assert.strictEqual(swPost.headers['content-encoding'], 'gzip')
+  assert.deepStrictEqual(zlib.gunzipSync(swPost.raw), swPlain.raw)
 
   const injectPlain = await request(SHARED_PORT, { path: '/pwa/inject.js', headers: { 'accept-encoding': 'identity' } })
   assert.strictEqual(injectPlain.status, 200)
@@ -5248,6 +5372,7 @@ test('gateway: PWA assets serve pre-compressed buffers with weak ETag, 304 Not M
   assert.strictEqual(handoffRes.status, 200)
   assert.strictEqual(handoffRes.headers['content-type'], 'application/manifest+json; charset=utf-8')
   assert.strictEqual(handoffRes.headers['cache-control'], 'no-store')
+  assert.strictEqual(handoffRes.headers['content-length'], String(handoffRes.raw.length))
   const handoffJson = JSON.parse(handoffRes.body)
   assert.strictEqual(handoffJson.start_url, '/lan-gate/pwa-handoff?t=' + encodeURIComponent(handoffTok))
 
@@ -5255,63 +5380,100 @@ test('gateway: PWA assets serve pre-compressed buffers with weak ETag, 304 Not M
   assert.strictEqual(handoffHead.status, 200)
   assert.strictEqual(handoffHead.raw.length, 0)
   assert.strictEqual(handoffHead.headers['cache-control'], 'no-store')
+  assert.strictEqual(handoffHead.headers['content-length'], String(handoffRes.raw.length))
 
   const baseManifest = await request(SHARED_PORT, { path: '/pwa/manifest.json' })
   assert.strictEqual(baseManifest.status, 200)
   assert.strictEqual(JSON.parse(baseManifest.body).start_url, '/', 'cached base manifest start_url is not mutated')
 })
 
-test('gateway: servePwaAsset and serveManifest perform zero per-request disk reads and request paths use async zlib.gzip', async (t) => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'lan-gate-server.cjs'), 'utf8')
-  function extractFn(name) {
-    const start = src.indexOf('function ' + name + '(')
-    assert.ok(start >= 0, 'found function ' + name)
-    let depth = 0
-    let inBody = false
-    for (let i = start; i < src.length; i++) {
-      if (src[i] === '{') { depth++; inBody = true }
-      else if (src[i] === '}') {
-        depth--
-        if (inBody && depth === 0) return src.slice(start, i + 1)
-      }
-    }
-    throw new Error('unterminated function ' + name)
-  }
-
-  for (const fnName of ['maybeGzip', 'sendPluginPartsResponse', 'pluginHashesHandler', 'sendUpstreamResponse']) {
-    assert.ok(!extractFn(fnName).includes('gzipSync'), fnName + ' must not call zlib.gzipSync')
-  }
-  for (const fnName of ['servePwaAsset', 'serveManifest']) {
-    assert.ok(!extractFn(fnName).includes('readFileSync'), fnName + ' must not call fs.readFileSync')
-  }
-
-  // Dynamic check: instrument fs.readFileSync inside a live gateway child process and verify
-  // zero reads under pwa/ occur after startup across repeated asset, 304, and handoff manifest requests.
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-pwa-disk-'))
-  const logFile = path.join(tmpDir, 'pwa-reads.log')
-  const hookFile = path.join(tmpDir, 'fs-hook.cjs')
+test('gateway: live hooked child performs zero post-startup pwa disk reads and gzipSync, and survives disconnect before async gzip callback', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-pwa-runtime-'))
+  const readLog = path.join(tmpDir, 'pwa-reads.log')
+  const zlibLog = path.join(tmpDir, 'zlib-calls.log')
+  const releaseFile = path.join(tmpDir, 'release-gzip')
+  const hookFile = path.join(tmpDir, 'runtime-hook.cjs')
   const pwaDirAbs = path.resolve(path.join(__dirname, '..', 'pwa'))
-  fs.writeFileSync(logFile, '')
+  const delayMarker = 'ZR-DELAY-GZIP-CALLBACK-MARKER'
+  fs.writeFileSync(readLog, '')
+  fs.writeFileSync(zlibLog, '')
   fs.writeFileSync(hookFile, [
     "'use strict'",
     "const fs = require('node:fs')",
     "const path = require('node:path')",
-    'const logPath = ' + JSON.stringify(logFile),
+    "const zlib = require('node:zlib')",
+    'const readLog = ' + JSON.stringify(readLog),
+    'const zlibLog = ' + JSON.stringify(zlibLog),
+    'const releaseFile = ' + JSON.stringify(releaseFile),
     'const pwaDir = ' + JSON.stringify(pwaDirAbs),
+    'const delayMarker = Buffer.from(' + JSON.stringify(delayMarker) + ')',
     'const origReadFileSync = fs.readFileSync',
     'fs.readFileSync = function (filePath) {',
     '  try {',
     "    if (typeof filePath === 'string' && path.resolve(filePath).indexOf(pwaDir) === 0) {",
-    "      fs.appendFileSync(logPath, path.resolve(filePath) + '\\n')",
+    "      fs.appendFileSync(readLog, path.resolve(filePath) + '\\n')",
     '    }',
     '  } catch (e) {}',
     '  return origReadFileSync.apply(this, arguments)',
     '}',
+    'function note(line) { try { fs.appendFileSync(zlibLog, line + \'\\n\') } catch (e) {} }',
+    'const origGzipSync = zlib.gzipSync',
+    'zlib.gzipSync = function () { note(\'gzipSync\'); return origGzipSync.apply(this, arguments) }',
+    'const origGzip = zlib.gzip',
+    'zlib.gzip = function (buf, opts, cb) {',
+    '  note(\'gzip\')',
+    '  const delayed = Buffer.isBuffer(buf) && buf.indexOf(delayMarker) !== -1',
+    '  if (!delayed) return origGzip.apply(this, arguments)',
+    '  return origGzip.call(this, buf, opts, function (err, gz) {',
+    '    note(\'delayed-wait\')',
+    '    const timer = setInterval(function () {',
+    '      let ready = false',
+    '      try { ready = fs.existsSync(releaseFile) } catch (e) {}',
+    '      if (!ready) return',
+    '      clearInterval(timer)',
+    '      note(\'delayed-cb\')',
+    '      cb(err, gz)',
+    '    }, 10)',
+    '  })',
+    '}',
   ].join('\n'))
 
-  const target = await startMockTarget(0)
-  const gw = startGateway(0, target.address().port, {
-    NODE_OPTIONS: (process.env.NODE_OPTIONS ? process.env.NODE_OPTIONS + ' ' : '') + '--require=' + hookFile,
+  const entries = []
+  for (let i = 0; i < 40; i++) {
+    const rev = 'aaaa' + String(i).padStart(4, '0')
+    entries.push({ id: 'pkg-hooked-' + String(i).padStart(2, '0'), rev, url: 'plugins/??pkg-hooked-' + String(i).padStart(2, '0') + '/client.js&rev=' + rev })
+  }
+  const graph = {
+    rev: 'zero-disk-rev',
+    entries,
+    batches: [{ phase: 'application', url: 'plugins/??' + entries[0].id + '/client.js&rev=bbbb1111', rev: 'bbbb1111', entries: [entries[0].id] }],
+  }
+  const bootHtml = '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-abc12345.css"><script>globalThis["__DSH_BOOT__"] = '
+    + JSON.stringify(graph)
+    + '</script><script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div><main>boot</main></body></html>'
+  const delayedHtml = '<!doctype html><html><head></head><body><div id="root"></div><main>' + delayMarker + ' ' + 'd'.repeat(2048) + '</main></body></html>'
+  const pluginBody = 'export const v = ' + JSON.stringify('p'.repeat(4096)) + ';\n'
+  const target = http.createServer((req, res) => {
+    if (req.url && req.url.startsWith('/plugins/??')) {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end(pluginBody)
+      return
+    }
+    if (req.url === '/delayed') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(delayedHtml)
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(bootHtml)
+  })
+  await new Promise((resolve, reject) => {
+    target.on('error', reject)
+    target.listen(0, '127.0.0.1', resolve)
+  })
+  const targetPort = target.address().port
+  const gw = startGateway(0, targetPort, {
+    NODE_OPTIONS: (process.env.NODE_OPTIONS ? process.env.NODE_OPTIONS + ' ' : '') + '--require="' + hookFile.replace(/\\/g, '/') + '"',
   })
   t.after(async () => {
     await stopAll(target, gw.child)
@@ -5319,10 +5481,12 @@ test('gateway: servePwaAsset and serveManifest perform zero per-request disk rea
   })
   const port = await gw.ready
 
-  // Startup should have preloaded pwa/ assets; clear the log now so only post-startup reads appear.
-  const startupReads = fs.readFileSync(logFile, 'utf8').trim()
+  // Startup preloads pwa/ assets and pre-compresses them with gzipSync; clear both logs so only post-startup calls appear.
+  const startupReads = fs.readFileSync(readLog, 'utf8').trim()
   assert.ok(startupReads.length > 0, 'startup preloads pwa/ assets into memory')
-  fs.writeFileSync(logFile, '')
+  assert.ok(fs.readFileSync(zlibLog, 'utf8').split('\n').includes('gzipSync'), 'startup pre-compresses pwa assets')
+  fs.writeFileSync(readLog, '')
+  fs.writeFileSync(zlibLog, '')
 
   const paired = await pairDevice(port, 'zero-disk-phone')
   const page = await request(port, { path: '/', headers: { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html' } })
@@ -5340,8 +5504,132 @@ test('gateway: servePwaAsset and serveManifest perform zero per-request disk rea
     assert.strictEqual(man.status, 200)
   }
 
-  const perRequestReads = fs.readFileSync(logFile, 'utf8').trim()
+  const htmlGz = await request(port, {
+    path: '/',
+    headers: { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'accept-encoding': 'gzip' },
+  })
+  assert.strictEqual(htmlGz.status, 200)
+  assert.strictEqual(htmlGz.headers['content-encoding'], 'gzip')
+
+  const hashesGz = await request(port, {
+    path: '/lan-gate/plugin-hashes?rev=zero-disk-rev',
+    headers: { ...REMOTE_HEADERS, cookie: paired.cookie, 'accept-encoding': 'gzip' },
+  })
+  assert.strictEqual(hashesGz.status, 200)
+  assert.strictEqual(hashesGz.headers['content-encoding'], 'gzip')
+
+  const deltaGz = await request(port, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers: { ...REMOTE_HEADERS, cookie: paired.cookie, 'accept-encoding': 'gzip', 'content-type': 'application/json' },
+    body: JSON.stringify([{ id: entries[0].id, rev: entries[0].rev }]),
+  })
+  assert.strictEqual(deltaGz.status, 200)
+  assert.strictEqual(deltaGz.headers['content-encoding'], 'gzip')
+
+  const perRequestReads = fs.readFileSync(readLog, 'utf8').trim()
   assert.strictEqual(perRequestReads, '', 'zero fs.readFileSync calls under pwa/ during request handling')
+  const zlibLines = fs.readFileSync(zlibLog, 'utf8').split('\n').filter(Boolean)
+  assert.strictEqual(zlibLines.filter((line) => line === 'gzipSync').length, 0, 'zero zlib.gzipSync calls after startup')
+  assert.ok(zlibLines.filter((line) => line === 'gzip').length >= 3, 'async zlib.gzip used for HTML, plugin-hashes, and plugin-delta responses')
+
+  // Client disconnects while the async gzip callback is still pending: hook delays the callback
+  // until told to release, so the client is gone before the gateway's write callback runs.
+  async function waitForZlib(predicate, label) {
+    for (let i = 0; i < 250; i++) {
+      if (predicate(fs.readFileSync(zlibLog, 'utf8'))) return
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    throw new Error('timed out waiting for ' + label)
+  }
+  let delayedReq
+  const closed = new Promise((resolve) => {
+    delayedReq = http.request({
+      host: '127.0.0.1',
+      port,
+      path: '/delayed',
+      headers: { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'accept-encoding': 'gzip' },
+    })
+    delayedReq.on('error', () => {})
+    delayedReq.on('close', resolve)
+    delayedReq.end()
+  })
+  await waitForZlib((text) => text.includes('delayed-wait'), 'gzip callback wait')
+  delayedReq.destroy()
+  await closed
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  fs.writeFileSync(releaseFile, 'release')
+  await waitForZlib((text) => text.includes('delayed-cb'), 'gzip callback release')
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  const health = await request(port, { path: '/lan-gate/status' })
+  assert.strictEqual(health.status, 200)
+})
+
+test('gateway: PWA asset cache loads real directory and symlink alias and terminates on ancestor symlink loop', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-pwa-symlink-'))
+  let gw = null
+  t.after(async () => {
+    if (gw) await stopAll(null, gw)
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
+  })
+  const pkgDir = path.join(tmpDir, 'pkg')
+  const pwaDir = path.join(pkgDir, 'pwa')
+  const realDir = path.join(pwaDir, 'real')
+  const home = path.join(tmpDir, 'home')
+  fs.mkdirSync(realDir, { recursive: true })
+  fs.mkdirSync(home, { recursive: true })
+  const cssBody = '.symlink-alias-check { color: red; }\n'
+  fs.writeFileSync(path.join(realDir, 'alias-check.css'), cssBody)
+  try {
+    fs.symlinkSync('real', path.join(pwaDir, 'alias'), 'dir')
+    fs.symlinkSync('..', path.join(realDir, 'loop'), 'dir')
+  } catch (err) {
+    if (process.platform !== 'win32') throw err
+    t.skip('directory symlinks are not permitted on this Windows host')
+    return
+  }
+  fs.copyFileSync(path.join(__dirname, '..', 'lan-gate-server.cjs'), path.join(pkgDir, 'lan-gate-server.cjs'))
+
+  gw = spawn(process.execPath, [path.join(pkgDir, 'lan-gate-server.cjs')], {
+    env: {
+      ...process.env,
+      DSH_HOME: home,
+      LAN_GATE_HOST: '127.0.0.1',
+      LAN_GATE_PORT: '0',
+      LAN_GATE_TARGET_PORT: '1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let logs = ''
+  gw.stdout.on('data', (d) => { logs += d })
+  gw.stderr.on('data', (d) => { logs += d })
+  const port = await new Promise((resolve, reject) => {
+    let settled = false
+    const finish = (err, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (err) reject(err)
+      else resolve(value)
+    }
+    const onData = () => {
+      const m = /\[lan-gate\] listening on \S+:(\d+)/.exec(logs)
+      if (m) finish(null, Number(m[1]))
+    }
+    const timer = setTimeout(() => finish(new Error('copied gateway did not listen: ' + logs)), 4000)
+    if (typeof timer.unref === 'function') timer.unref()
+    gw.stdout.on('data', onData)
+    gw.stderr.on('data', onData)
+    gw.once('error', (err) => finish(err))
+    gw.once('exit', (code, signal) => finish(new Error('copied gateway exited before listening (code=' + code + ', signal=' + signal + '): ' + logs)))
+    onData()
+  })
+
+  for (const p of ['/pwa/real/alias-check.css', '/pwa/alias/alias-check.css']) {
+    const res = await request(port, { path: p })
+    assert.strictEqual(res.status, 200, p + ' is cached and served')
+    assert.strictEqual(res.body, cssBody, p + ' body matches')
+  }
 })
 
 test('gateway: async gzip compresses buffered HTML, plugin-hashes, and plugin-delta and survives mid-flight disconnect', async () => {
@@ -5388,6 +5676,15 @@ test('gateway: async gzip compresses buffered HTML, plugin-hashes, and plugin-de
   assert.strictEqual(hashesJson.ok, true)
   assert.strictEqual(Object.keys(hashesJson.hashes).length, 40)
 
+  const hashesPlain = await request(SHARED_PORT, {
+    path: '/lan-gate/plugin-hashes?rev=async-gzip-rev',
+    headers: { ...headers, 'accept-encoding': 'identity' },
+  })
+  assert.strictEqual(hashesPlain.status, 200)
+  assert.strictEqual(hashesPlain.headers['content-encoding'], undefined)
+  assert.match(hashesPlain.headers.vary || '', /\bAccept-Encoding\b/i, 'uncompressed >=1024B response still varies on Accept-Encoding')
+  assert.strictEqual(hashesPlain.headers['content-length'], String(hashesPlain.raw.length))
+
   const deltaRes = await request(SHARED_PORT, {
     method: 'POST',
     path: '/lan-gate/plugin-delta',
@@ -5412,4 +5709,3 @@ test('gateway: async gzip compresses buffered HTML, plugin-hashes, and plugin-de
   const health = await request(SHARED_PORT, { path: '/lan-gate/status' })
   assert.strictEqual(health.status, 200)
 })
-
