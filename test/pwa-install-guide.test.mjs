@@ -8,6 +8,7 @@ import {
   PWA_INSTALL_SNOOZE_MS,
   detectPwaInstallPlatform,
   isInAppWebViewUserAgent,
+  isIosOrIpadOsUserAgent,
   isPwaInstallGuideEligible,
   isPwaGatewayContext,
   isViaGatewayContext,
@@ -315,4 +316,263 @@ test('MobileHome: home-settings opens Settings directly without a drawer sheet a
   )
   assert.match(chipsCssSrc, /\[data-mobile-nav="home-install"\],\s*\[data-mobile-nav="home-settings"\]/)
   assert.match(chipsCssSrc, /\[data-mobile-nav="home-install"\] \+ \[data-mobile-nav="home-settings"\]/)
+})
+
+test('iPadOS 13+ touch heuristics, global WebViews, unlisted iOS WKWebViews, and anchored tokens', () => {
+  const macSafariUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15'
+  const ipadChromeUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1'
+  const ipadEdgeUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) EdgiOS/131.0.0.0 Mobile/15E148 Safari/605.1.15'
+  const ipadFirefoxUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/132.0 Mobile/15E148 Safari/605.1.15'
+  const ipadUnlistedWkWebViewUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148'
+  const iosUnlistedWkWebViewUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148'
+  const iosFirefoxNoSafariUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/132.0 Mobile/15E148'
+  const macDesktopCustomUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) CustomDesktopApp/1.0'
+
+  // iPadOS 13+ (Macintosh UA + maxTouchPoints > 1)
+  assert.equal(isIosOrIpadOsUserAgent(macSafariUa, 5), true)
+  assert.equal(detectPwaInstallPlatform(macSafariUa, false, 5), 'ios-safari')
+  assert.equal(detectPwaInstallPlatform(ipadChromeUa, false, 5), 'ios-alt-browser')
+  assert.equal(detectPwaInstallPlatform(ipadEdgeUa, false, 5), 'ios-alt-browser')
+  assert.equal(detectPwaInstallPlatform(ipadFirefoxUa, false, 5), 'ios-alt-browser')
+  assert.equal(isInAppWebViewUserAgent(ipadUnlistedWkWebViewUa, 5), true)
+  assert.equal(detectPwaInstallPlatform(ipadUnlistedWkWebViewUa, false, 5), 'in-app-webview')
+  assert.equal(detectPwaInstallPlatform(ipadUnlistedWkWebViewUa, true, 5), 'in-app-webview')
+
+  // Desktop macOS (maxTouchPoints <= 1) is never classified as iPadOS or WebView
+  for (const touchPoints of [0, 1, undefined]) {
+    assert.equal(isIosOrIpadOsUserAgent(macSafariUa, touchPoints), false)
+    assert.equal(isInAppWebViewUserAgent(macSafariUa, touchPoints), false)
+    assert.notEqual(detectPwaInstallPlatform(macSafariUa, false, touchPoints), 'ios-safari')
+    assert.equal(isInAppWebViewUserAgent(macDesktopCustomUa, touchPoints), false)
+  }
+
+  // Unlisted iOS WKWebView vs alternative iOS browsers
+  assert.equal(isInAppWebViewUserAgent(iosUnlistedWkWebViewUa), true)
+  assert.equal(detectPwaInstallPlatform(iosUnlistedWkWebViewUa, false), 'in-app-webview')
+  assert.equal(detectPwaInstallPlatform(iosUnlistedWkWebViewUa, true), 'in-app-webview')
+  assert.equal(isInAppWebViewUserAgent(iosFirefoxNoSafariUa), false)
+  assert.equal(detectPwaInstallPlatform(iosFirefoxNoSafariUa, false), 'ios-alt-browser')
+
+  // Global in-app WebViews and Android "; wv)" WebViews
+  const globalAndWvUas = [
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 [FBAN/FBIOS;FBAV/480.0.0.0]',
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36 [FB_IAB/FB4A;FBAV/480.0.0.0]',
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Instagram 350.0.0',
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Line/14.15.0',
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Twitter for iPhone',
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 LinkedInApp/9.29',
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1 Snapchat/13.10',
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Telegram/11.2',
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Slack/24.10',
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Discord/250.0',
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP2A.240805.005; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36',
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Mobile Safari/537.36 xhs/8.40.0',
+  ]
+  for (const ua of globalAndWvUas) {
+    assert.equal(isInAppWebViewUserAgent(ua), true, `expected in-app WebView: ${ua}`)
+    assert.equal(detectPwaInstallPlatform(ua, false), 'in-app-webview', ua)
+    assert.equal(detectPwaInstallPlatform(ua, true), 'in-app-webview', `in-app WebView wins over deferred prompt: ${ua}`)
+  }
+
+  // Anchored xhs and Line/ avoid false positives on ordinary browser tokens
+  const nonWebViewUas = [
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 maxhs/1.0',
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 xhsbrowser/2.0',
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 OnlineReader/1.0',
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 MQQBrowser/14.5',
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1',
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1',
+    macSafariUa,
+  ]
+  for (const ua of nonWebViewUas) {
+    assert.equal(isInAppWebViewUserAgent(ua), false, `must not false-positive as WebView: ${ua}`)
+  }
+})
+
+test('client pwa-install-guide.ts and server lan-gate-server.cjs WebView detection stay in exact sync', () => {
+  const clientSrc = readFileSync(new URL('../src/client/pwa-install-guide.ts', import.meta.url), 'utf8')
+  const serverSrc = readFileSync(new URL('../lan-gate-server.cjs', import.meta.url), 'utf8')
+  const clientReMatch = clientSrc.match(/const IN_APP_WEBVIEW_RE = (\/.*\/[a-z]*)/)
+  const serverReMatch = serverSrc.match(/var IN_APP_WEBVIEW_UA_RE = (\/.*\/[a-z]*)/)
+  assert.ok(clientReMatch && serverReMatch, 'both client and server define IN_APP_WEBVIEW regex')
+  assert.equal(serverReMatch[1], clientReMatch[1], 'client and server IN_APP_WEBVIEW regexes must match identically')
+
+  const serverFnMatch = serverSrc.match(/var IN_APP_WEBVIEW_UA_RE = [\s\S]*?^}/m)
+  assert.ok(serverFnMatch, 'extract server isInAppWebViewUA')
+  const serverIsInAppWebViewUA = vm.runInNewContext(`(function(){ ${serverFnMatch[0]}; return isInAppWebViewUA })()`)
+
+  const matrix = [
+    ['Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 MicroMessenger/8.0.50', true],
+    ['Mozilla/5.0 (Linux; Android 14) Mobile Safari/537.36 MQQBrowser/14.5 QQ/9.0', true],
+    ['Mozilla/5.0 (Linux; Android 14) Feishu/7.0', true],
+    ['Mozilla/5.0 (Linux; Android 14) DingTalk/7.0', true],
+    ['Mozilla/5.0 (Linux; Android 14) xhslink/1.0 Xiaohongshu', true],
+    ['Mozilla/5.0 (Linux; Android 14) xhs/8.0', true],
+    ['Mozilla/5.0 (Linux; Android 14) BytedanceWebview/1.0 aweme/30.0', true],
+    ['Mozilla/5.0 (Linux; Android 14) Weibo/14.0', true],
+    ['Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Mobile/15E148 [FBAN/FBIOS;FBAV/480.0]', true],
+    ['Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Mobile/15E148 Instagram 350.0', true],
+    ['Mozilla/5.0 (Linux; Android 14) Chrome/131.0 Mobile Safari/537.36 Line/14.15', true],
+    ['Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Mobile/15E148 Twitter for iPhone', true],
+    ['Mozilla/5.0 (Linux; Android 14) Chrome/131.0 Mobile Safari/537.36 LinkedInApp/9.29', true],
+    ['Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) Version/18.1 Mobile/15E148 Safari/604.1 Snapchat/13.10', true],
+    ['Mozilla/5.0 (Linux; Android 14) Chrome/131.0 Mobile Safari/537.36 Telegram/11.2', true],
+    ['Mozilla/5.0 (Linux; Android 14) Chrome/131.0 Mobile Safari/537.36 Slack/24.10', true],
+    ['Mozilla/5.0 (Linux; Android 14) Chrome/131.0 Mobile Safari/537.36 Discord/250.0', true],
+    ['Mozilla/5.0 (Linux; Android 14; Pixel 8; wv) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36', true],
+    ['Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148', true],
+    ['Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Version/18.1 Mobile/15E148 Safari/604.1', false],
+    ['Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 CriOS/131.0 Mobile/15E148 Safari/604.1', false],
+    ['Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.1 Safari/605.1.15', false],
+    ['Mozilla/5.0 (Linux; Android 14) Chrome/131.0 Mobile Safari/537.36 maxhs/1.0 OnlineReader/1.0', false],
+  ]
+  for (const [ua, expected] of matrix) {
+    assert.equal(isInAppWebViewUserAgent(ua), expected, `client mismatch for ${ua}`)
+    assert.equal(serverIsInAppWebViewUA(ua), expected, `server mismatch for ${ua}`)
+  }
+})
+
+test('pwa/inject.js detects iPadOS 13+, excludes desktop macOS, and evaluates standalone mode dynamically', async () => {
+  const injectSrc = readFileSync(new URL('../pwa/inject.js', import.meta.url), 'utf8')
+  const macSafariUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15'
+
+  const createInjectEnv = ({ userAgent, maxTouchPoints = 0, standalone = false, displayModes = [], referrer = '', permission = 'default' }) => {
+    const activeModes = new Set(displayModes)
+    const bodyChildren = []
+    const makeEl = (tag) => {
+      const el = {
+        tagName: tag.toUpperCase(),
+        id: '',
+        innerHTML: '',
+        textContent: '',
+        style: {},
+        children: [],
+        parentNode: null,
+        attributes: {},
+        setAttribute(k, v) { this.attributes[k] = v },
+        getAttribute(k) { return this.attributes[k] ?? null },
+        removeAttribute(k) { delete this.attributes[k] },
+        appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+        remove() {
+          if (this.parentNode) {
+            const idx = this.parentNode.children.indexOf(this)
+            if (idx >= 0) this.parentNode.children.splice(idx, 1)
+            this.parentNode = null
+          }
+        },
+        querySelector() { return { addEventListener() {} } },
+        addEventListener() {},
+      }
+      return el
+    }
+    const head = makeEl('head')
+    const body = makeEl('body')
+    body.children = bodyChildren
+    const doc = {
+      referrer,
+      readyState: 'loading',
+      visibilityState: 'visible',
+      title: 'DSH',
+      head,
+      body,
+      documentElement: makeEl('html'),
+      createElement: makeEl,
+      getElementById(id) { return [...head.children, ...body.children].find((c) => c.id === id) || null },
+      addEventListener() {},
+    }
+    const nav = {
+      language: 'en-US',
+      userAgent,
+      maxTouchPoints,
+      standalone,
+      onLine: true,
+      serviceWorker: {
+        addEventListener() {},
+        register: async () => ({}),
+        ready: Promise.resolve({}),
+      },
+    }
+    const win = {
+      location: { origin: 'https://zen.example.test', href: 'https://zen.example.test/', pathname: '/', search: '' },
+      matchMedia: (q) => ({ matches: activeModes.has(q) }),
+      PushManager: function PushManager() {},
+      Notification: Object.assign(function FakeNotification() {}, {
+        permission,
+        requestPermission: async () => permission,
+      }),
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      sessionStorage: { getItem: () => null, setItem() {} },
+      navigator: nav,
+      document: doc,
+      addEventListener() {},
+      dispatchEvent: () => true,
+      fetch: async () => new Response('{}', { status: 200 }),
+      __DSH_PWA__: { lang: 'en', vapid: 'test-vapid-key' },
+    }
+    const sandbox = {
+      window: win,
+      location: win.location,
+      document: doc,
+      navigator: nav,
+      localStorage: win.localStorage,
+      sessionStorage: win.sessionStorage,
+      CustomEvent: globalThis.CustomEvent,
+      Response,
+      URL,
+      Date,
+      Math,
+      Object,
+      JSON,
+      Promise,
+      Number,
+      Boolean,
+      String,
+      Error,
+      isFinite,
+      fetch: (...args) => win.fetch(...args),
+      setTimeout: () => 1,
+      clearTimeout() {},
+      setInterval: () => 1,
+      clearInterval() {},
+      atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
+      console,
+    }
+    vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+    return { win, nav, doc, body, activeModes, pwa: win.__DSH_PWA__ }
+  }
+
+  // 1. iPadOS 13+ Safari (non-standalone): treated as iOS needing Home Screen install
+  const ipadEnv = createInjectEnv({ userAgent: macSafariUa, maxTouchPoints: 5, permission: 'denied' })
+  assert.equal(ipadEnv.pwa.classifyPushFailure(new Error('x')), 'unsupported')
+  await assert.rejects(() => ipadEnv.pwa.subscribe(), (err) => err.pushReason === 'unsupported')
+  ipadEnv.pwa.askPush(true)
+  const iosCard = ipadEnv.body.children.find((c) => c.id === 'dsh-pwa-notif-hint')
+  assert.ok(iosCard && iosCard.innerHTML.includes('Home Screen'), 'iPadOS Safari shows Home Screen push guidance')
+
+  // 2. Dynamic standalone evaluation in inject.js: fullscreen, standalone, navigator.standalone, android-app://
+  ipadEnv.activeModes.add('(display-mode: fullscreen)')
+  assert.equal(ipadEnv.pwa.classifyPushFailure(new Error('x')), 'permission-denied', 'fullscreen display-mode unlocks iPadOS push dynamically')
+  await assert.rejects(() => ipadEnv.pwa.subscribe(), (err) => err.pushReason === 'permission-denied')
+  ipadEnv.activeModes.clear()
+  assert.equal(ipadEnv.pwa.classifyPushFailure(new Error('x')), 'unsupported')
+
+  ipadEnv.activeModes.add('(display-mode: standalone)')
+  assert.equal(ipadEnv.pwa.classifyPushFailure(new Error('x')), 'permission-denied')
+  ipadEnv.activeModes.clear()
+
+  ipadEnv.nav.standalone = true
+  assert.equal(ipadEnv.pwa.classifyPushFailure(new Error('x')), 'permission-denied')
+  ipadEnv.nav.standalone = false
+
+  ipadEnv.doc.referrer = 'android-app://com.example.zen'
+  assert.equal(ipadEnv.pwa.classifyPushFailure(new Error('x')), 'permission-denied')
+  ipadEnv.doc.referrer = ''
+  assert.equal(ipadEnv.pwa.classifyPushFailure(new Error('x')), 'unsupported')
+
+  // 3. Desktop macOS Safari (maxTouchPoints <= 1): NOT treated as iOS
+  for (const touchPoints of [0, 1]) {
+    const macEnv = createInjectEnv({ userAgent: macSafariUa, maxTouchPoints: touchPoints, permission: 'denied' })
+    assert.equal(macEnv.pwa.classifyPushFailure(new Error('x')), 'permission-denied', `desktop macOS (touchPoints=${touchPoints}) must not be treated as iOS`)
+    await assert.rejects(() => macEnv.pwa.subscribe(), (err) => err.pushReason === 'permission-denied')
+  }
 })

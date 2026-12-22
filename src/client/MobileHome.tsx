@@ -1018,6 +1018,7 @@ export function MobileHome({
     ? detectPwaInstallPlatform(
         typeof navigator !== 'undefined' ? navigator.userAgent : '',
         hasDeferredInstallPrompt,
+        typeof navigator !== 'undefined' ? navigator.maxTouchPoints : 0,
       )
     : 'other-mobile'
   const offerCopyLink = showPwaInstallGuide && shouldOfferCopyLink(installPlatform)

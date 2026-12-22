@@ -2233,7 +2233,20 @@ test('in-app WebView pre-intercept leaves one-time hosted ticket/grant and hando
   const wechatUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50'
   const qqUa = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Mobile Safari/537.36 MQQBrowser/14.5 QQ/9.0'
   const feishuUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Lark/7.0'
+  const instagramUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Instagram 350.0.0'
+  const facebookUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 [FBAN/FBIOS;FBAV/480.0.0.0]'
+  const lineUa = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Line/14.15.0'
+  const twitterUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Twitter for iPhone'
+  const linkedinUa = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 LinkedInApp/9.29'
+  const snapchatUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1 Snapchat/13.10'
+  const telegramUa = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Telegram/11.2'
+  const slackUa = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Slack/24.10'
+  const discordUa = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Discord/250.0'
+  const androidWvUa = 'Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP2A.240805.005; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36'
+  const unlistedIosWkWebViewUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148'
   const safariUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1'
+  const iosChromeUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1'
+  const nonWebViewAnchoredGuardUa = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 maxhs/1.0 OnlineReader/1.0'
 
   const ticket = JSON.parse((await request(port, {
     method: 'POST', path: '/lan-gate/hosted/preapproved-ticket', body: { name: 'WebView phone' },
@@ -2244,6 +2257,17 @@ test('in-app WebView pre-intercept leaves one-time hosted ticket/grant and hando
     [wechatUa, 'zh-CN,zh;q=0.9', '请改用系统浏览器打开'],
     [qqUa, 'en-US,en;q=0.9', 'Open in your system browser'],
     [feishuUa, 'zh-CN,zh;q=0.9', '请改用系统浏览器打开'],
+    [instagramUa, 'en-US,en;q=0.9', 'Open in your system browser'],
+    [facebookUa, 'en-US,en;q=0.9', 'Open in your system browser'],
+    [lineUa, 'en-US,en;q=0.9', 'Open in your system browser'],
+    [twitterUa, 'en-US,en;q=0.9', 'Open in your system browser'],
+    [linkedinUa, 'en-US,en;q=0.9', 'Open in your system browser'],
+    [snapchatUa, 'en-US,en;q=0.9', 'Open in your system browser'],
+    [telegramUa, 'en-US,en;q=0.9', 'Open in your system browser'],
+    [slackUa, 'en-US,en;q=0.9', 'Open in your system browser'],
+    [discordUa, 'en-US,en;q=0.9', 'Open in your system browser'],
+    [androidWvUa, 'en-US,en;q=0.9', 'Open in your system browser'],
+    [unlistedIosWkWebViewUa, 'en-US,en;q=0.9', 'Open in your system browser'],
   ]) {
     const r = await request(port, {
       path: `/lan-gate/hosted/redeem?ticket=${encodeURIComponent(ticket)}`,
@@ -2336,7 +2360,7 @@ test('in-app WebView pre-intercept leaves one-time hosted ticket/grant and hando
   const handoffMatch = /\/pwa\/manifest\.json\?handoff=([^"&]+)/.exec(htmlRes.body)
   assert.ok(handoffMatch, 'authenticated page embeds a handoff token')
   const handoff = decodeURIComponent(handoffMatch[1])
-  for (const ua of [wechatUa, qqUa, feishuUa]) {
+  for (const ua of [wechatUa, qqUa, feishuUa, instagramUa, facebookUa, lineUa, twitterUa, linkedinUa, snapchatUa, telegramUa, slackUa, discordUa, androidWvUa, unlistedIosWkWebViewUa]) {
     const r = await request(port, {
       path: `/lan-gate/pwa-handoff?t=${encodeURIComponent(handoff)}`,
       headers: { ...REMOTE_HEADERS, 'user-agent': ua, accept: 'text/html' },
@@ -2359,6 +2383,14 @@ test('in-app WebView pre-intercept leaves one-time hosted ticket/grant and hando
   assert.equal(safariHandoff.status, 303, 'the untouched handoff token still works in Safari')
   assert.equal(safariHandoff.headers.location, '/')
   assert.match(String(safariHandoff.headers['set-cookie']?.[0] || ''), /^lg_device=/)
+
+  for (const nonWebViewUa of [safariUa, iosChromeUa, nonWebViewAnchoredGuardUa]) {
+    const pairLandingNormal = await request(port, {
+      path: '/?code=ABCD2345',
+      headers: { ...REMOTE_HEADERS, 'user-agent': nonWebViewUa, accept: 'text/html' },
+    })
+    assert.equal(pairLandingNormal.status, 401, `non-WebView UA must get normal pairing page: ${nonWebViewUa}`)
+  }
 
   for (const landingPath of ['/?code=ABCD2345', '/', '/pair', '/?handoff=ignored']) {
     const pairLandingWebView = await request(port, {

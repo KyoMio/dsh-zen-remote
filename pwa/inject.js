@@ -1315,10 +1315,29 @@
   var pushSupported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
   var SNOOZE_KEY = 'dsh-pwa-notif-snooze'
   var SNOOZE_MS = 7 * 24 * 3600 * 1000
-  // iOS grants Web Push only to home-screen installs, never to a Safari tab.
-  var isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
-  var isStandalone = window.navigator.standalone === true ||
-    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
+  // iOS / iPadOS grants Web Push only to home-screen installs, never to a Safari tab.
+  function isIosOrIpadOs() {
+    try {
+      var ua = String((navigator && navigator.userAgent) || '')
+      if (/iPad|iPhone|iPod/i.test(ua)) return true
+      var touchPoints = Number(navigator && navigator.maxTouchPoints)
+      if (/Macintosh/i.test(ua) && isFinite(touchPoints) && touchPoints > 1) return true
+    } catch (e) {}
+    return false
+  }
+  function isStandaloneMode() {
+    try {
+      if (typeof window.matchMedia === 'function') {
+        var standaloneMq = window.matchMedia('(display-mode: standalone)')
+        if (standaloneMq && standaloneMq.matches) return true
+        var fullscreenMq = window.matchMedia('(display-mode: fullscreen)')
+        if (fullscreenMq && fullscreenMq.matches) return true
+      }
+      if (window.navigator && window.navigator.standalone === true) return true
+      if (typeof document !== 'undefined' && typeof document.referrer === 'string' && document.referrer.indexOf('android-app://') === 0) return true
+    } catch (e) {}
+    return false
+  }
 
   function pushError(reason, message) {
     var err = new Error(message || reason)
@@ -1332,8 +1351,8 @@
       permission = window.Notification && window.Notification.permission ? String(window.Notification.permission) : ''
     } catch (e) {}
     return {
-      isIOS: isIOS,
-      isStandalone: isStandalone,
+      isIOS: isIosOrIpadOs(),
+      isStandalone: isStandaloneMode(),
       permission: permission,
       onLine: navigator.onLine !== false,
       vapidMissing: !(window.__DSH_PWA__ && window.__DSH_PWA__.vapid)
@@ -1482,7 +1501,7 @@
       markPushFailure('unsupported')
       return Promise.reject(pushError('unsupported', T.unsupported))
     }
-    if (isIOS && !isStandalone) {
+    if (isIosOrIpadOs() && !isStandaloneMode()) {
       markPushFailure('unsupported')
       return Promise.reject(pushError('unsupported', T.pushReasonUnsupported))
     }
@@ -1610,8 +1629,9 @@
       showPushFailureCard('vapid-invalid', true)
       return
     }
-    if (!pushSupported || (isIOS && !isStandalone)) {
-      if (isIOS && !isStandalone) {
+    var iosNonStandalone = isIosOrIpadOs() && !isStandaloneMode()
+    if (!pushSupported || iosNonStandalone) {
+      if (iosNonStandalone) {
         markPushFailure('unsupported')
         card(T.cardTitle, T.iosBody + '<div style="margin-top:6px">' + T.pushBrowserGuidance + '</div>' + vapidMissingHintHtml(), BTN_CLOSE)
           .querySelector('[data-act="off"]').addEventListener('click', function () {
@@ -1649,7 +1669,7 @@
   }
 
   if (!window.__DSH_PWA__.pushFallback) {
-    if (!pushSupported || (isIOS && !isStandalone)) {
+    if (!pushSupported || (isIosOrIpadOs() && !isStandaloneMode())) {
       window.__DSH_PWA__.pushFallback = { active: true, reason: 'unsupported' }
     } else if (window.Notification.permission === 'denied') {
       window.__DSH_PWA__.pushFallback = { active: true, reason: 'permission-denied' }
@@ -1657,7 +1677,7 @@
   }
 
   var isPhoneViewport = Boolean(window.matchMedia && window.matchMedia('(max-width: 767px)').matches)
-  if (pushSupported || (isIOS && !isStandalone && !isPhoneViewport)) {
+  if (pushSupported || (isIosOrIpadOs() && !isStandaloneMode() && !isPhoneViewport)) {
     var snoozedAt = 0
     try { snoozedAt = Number(localStorage.getItem(SNOOZE_KEY) || 0) } catch (e) {}
     // Migrate the old permanent dismissal to a snooze so previously dismissed

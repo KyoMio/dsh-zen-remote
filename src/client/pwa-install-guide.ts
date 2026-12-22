@@ -11,13 +11,26 @@ export type PwaInstallPlatform =
   | 'android-cn-vendor'
   | 'other-mobile'
 
-const IN_APP_WEBVIEW_RE = /MicroMessenger|QQ\/|Qzone|Lark|Feishu|DingTalk|Xiaohongshu|XiaoHongShu|xhslink|discover\/|xhs|BytedanceWebview|aweme|Douyin|Weibo/i
+const IN_APP_WEBVIEW_RE = /MicroMessenger|QQ\/|Qzone|Lark|Feishu|DingTalk|Xiaohongshu|xhslink|discover\/|\bxhs\b|BytedanceWebview|aweme|Douyin|Weibo|FBAN|FBAV|FB_IAB|FBIOS|FB4A|Instagram|Line\/|Twitter|LinkedInApp|Snapchat|Telegram|Slack|Discord|;\s*wv\)/i
 const IOS_ALT_BROWSER_RE = /CriOS|EdgiOS|FxiOS|OPiOS/i
 const ANDROID_CN_VENDOR_RE = /HuaweiBrowser|MiuiBrowser|XiaoMi|HeyTapBrowser|OPPO|VivoBrowser|Quark|UCBrowser|baidubrowser|MQQBrowser/i
 
-/** True when the User-Agent belongs to an in-app WebView (WeChat, QQ, Feishu, ...). */
-export function isInAppWebViewUserAgent(ua: string): boolean {
-  return IN_APP_WEBVIEW_RE.test(ua)
+/** True when the User-Agent represents iOS or iPadOS 13+ (desktop Macintosh UA with touch screen). */
+export function isIosOrIpadOsUserAgent(ua: string, maxTouchPoints = 0): boolean {
+  if (/iPhone|iPad|iPod/i.test(ua)) return true
+  return /Macintosh/i.test(ua) && typeof maxTouchPoints === 'number' && Number.isFinite(maxTouchPoints) && maxTouchPoints > 1
+}
+
+/** True when an Apple mobile/iPadOS UA lacks Safari/ and is not a known alternative iOS browser. */
+function isUnlistedIosWebViewUserAgent(ua: string, maxTouchPoints = 0): boolean {
+  return isIosOrIpadOsUserAgent(ua, maxTouchPoints)
+    && !/Safari\//i.test(ua)
+    && !IOS_ALT_BROWSER_RE.test(ua)
+}
+
+/** True when the User-Agent belongs to an in-app WebView (Chinese/global apps, Android wv, or unlisted iOS WKWebView). */
+export function isInAppWebViewUserAgent(ua: string, maxTouchPoints = 0): boolean {
+  return IN_APP_WEBVIEW_RE.test(ua) || isUnlistedIosWebViewUserAgent(ua, maxTouchPoints)
 }
 
 export interface StandaloneCheckWindow {
@@ -114,14 +127,15 @@ export function isViaGatewayContext(
 export function detectPwaInstallPlatform(
   ua: string,
   hasDeferredPrompt: boolean,
+  maxTouchPoints = 0,
 ): PwaInstallPlatform {
   // In-app WebViews never install cleanly and can burn one-time pairing links;
   // they always come first, even when a deferred prompt was captured.
-  if (isInAppWebViewUserAgent(ua)) return 'in-app-webview'
+  if (isInAppWebViewUserAgent(ua, maxTouchPoints)) return 'in-app-webview'
   if (hasDeferredPrompt) return 'native-prompt'
-  if (/iPhone|iPad|iPod/i.test(ua)) {
+  if (isIosOrIpadOsUserAgent(ua, maxTouchPoints)) {
     if (IOS_ALT_BROWSER_RE.test(ua)) return 'ios-alt-browser'
-    return /Safari/i.test(ua) ? 'ios-safari' : 'other-mobile'
+    return /Safari\//i.test(ua) ? 'ios-safari' : 'in-app-webview'
   }
   if (/Android/i.test(ua)) {
     if (/Firefox\//i.test(ua)) return 'android-firefox'

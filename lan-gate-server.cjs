@@ -1263,12 +1263,18 @@ function copyOf(lang) { return COPY[lang] || COPY.zh }
 // close the tag early.
 function copyScript(lang) { return 'var C=' + JSON.stringify(copyOf(lang)).replace(/</g, '\\u003c') + ';' }
 
-// In-app WebViews (WeChat, QQ, Feishu, DingTalk, Xiaohongshu, Douyin, Weibo)
-// cannot install the PWA and can burn a one-time login link before the user
-// reaches a real browser. Detect them on the server so the credential stays
-// untouched until a system browser opens the same URL.
-var IN_APP_WEBVIEW_UA_RE = /MicroMessenger|QQ\/|Qzone|Lark|Feishu|DingTalk|Xiaohongshu|XiaoHongShu|xhslink|discover\/|xhs|BytedanceWebview|aweme|Douyin|Weibo/i
-function isInAppWebViewUA(ua) { return IN_APP_WEBVIEW_UA_RE.test(String(ua || '')) }
+// In-app WebViews (Chinese/global apps, Android "; wv)", and unlisted iOS
+// WKWebViews) cannot install the PWA and can burn a one-time login link before
+// the user reaches a real browser. Detect them on the server so the credential
+// stays untouched until a system browser opens the same URL.
+var IN_APP_WEBVIEW_UA_RE = /MicroMessenger|QQ\/|Qzone|Lark|Feishu|DingTalk|Xiaohongshu|xhslink|discover\/|\bxhs\b|BytedanceWebview|aweme|Douyin|Weibo|FBAN|FBAV|FB_IAB|FBIOS|FB4A|Instagram|Line\/|Twitter|LinkedInApp|Snapchat|Telegram|Slack|Discord|;\s*wv\)/i
+var IOS_ALT_BROWSER_UA_RE = /CriOS|EdgiOS|FxiOS|OPiOS/i
+function isInAppWebViewUA(ua) {
+  var s = String(ua || '')
+  if (IN_APP_WEBVIEW_UA_RE.test(s)) return true
+  if (/iPhone|iPad|iPod/i.test(s) && !/Safari\//i.test(s) && !IOS_ALT_BROWSER_UA_RE.test(s)) return true
+  return false
+}
 
 // A browser document navigation (sec-fetch-mode: navigate, or an Accept that
 // offers text/html before JSON) is not an API call, even when the mixed Accept
