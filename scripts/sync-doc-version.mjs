@@ -73,7 +73,12 @@ if (existsSync(gatewayPkgPath)) {
   }
 }
 
-const targets = ['README.md', 'README.zh-CN.md'].flatMap((file) => [
+const DEFAULT_DOC_TARGETS = ['docs/cli-and-setup.en.md', 'docs/cli-and-setup.md']
+const docTargetFiles = process.env.ZR_SYNC_DOC_TARGETS
+  ? process.env.ZR_SYNC_DOC_TARGETS.split(',').map((s) => s.trim()).filter(Boolean)
+  : DEFAULT_DOC_TARGETS
+
+const targets = docTargetFiles.flatMap((file) => [
   {
     file,
     label: 'profile dependency example',

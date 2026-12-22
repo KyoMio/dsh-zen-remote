@@ -3113,7 +3113,23 @@ test('⑱ cross-platform atomic writes go through src/fs-atomic.ts (no bare rena
 // 为 AGENTS.md、CONTRIBUTING.md、docs/testing.md、docs/release.md、docs/codebase-map.md；跳过
 // 围栏代码块、URL、锚点、占位符、lib/ 编译产物路径与根目录外路径。
 // ---------------------------------------------------------------------------
-const ACTIVE_DOCS = ['AGENTS.md', 'CONTRIBUTING.md', 'docs/testing.md', 'docs/release.md', 'docs/codebase-map.md']
+const ACTIVE_DOCS = [
+  'AGENTS.md',
+  'CONTRIBUTING.md',
+  'README.md',
+  'README.zh-CN.md',
+  'docs/testing.md',
+  'docs/release.md',
+  'docs/codebase-map.md',
+  'docs/cli-and-setup.en.md',
+  'docs/cli-and-setup.md',
+  'docs/configuration.en.md',
+  'docs/configuration.md',
+  'docs/api-and-compatibility.en.md',
+  'docs/api-and-compatibility.md',
+  'docs/visual-walkthrough.en.md',
+  'docs/visual-walkthrough.md',
+]
 const DOC_FILE_EXTENSIONS = new Set([
   'md', 'markdown', 'json', 'jsonc', 'yml', 'yaml',
   'ts', 'tsx', 'mts', 'cts', 'mjs', 'cjs', 'js', 'jsx',
@@ -3248,6 +3264,24 @@ function parseDocLocalReferences(docRel, text) {
         if (rel) refs.push({ doc: docRel, line: lineNo, raw, rel })
       }
     }
+    const imgRe = /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/gi
+    let imgMatch
+    while ((imgMatch = imgRe.exec(line)) !== null) {
+      const raw = imgMatch[1] || imgMatch[2]
+      const rel = resolveDocReference(docRel, raw, { alwaysRelative: true })
+      if (rel) refs.push({ doc: docRel, line: lineNo, raw, rel })
+    }
+    const sourceRe = /<source\b[^>]*?\bsrcset\s*=\s*(?:"([^"]+)"|'([^']+)')/gi
+    let sourceMatch
+    while ((sourceMatch = sourceRe.exec(line)) !== null) {
+      const srcset = sourceMatch[1] || sourceMatch[2]
+      for (const entry of srcset.split(',')) {
+        const raw = entry.trim().split(/\s+/)[0]
+        if (!raw) continue
+        const rel = resolveDocReference(docRel, raw, { alwaysRelative: true })
+        if (rel) refs.push({ doc: docRel, line: lineNo, raw, rel })
+      }
+    }
   })
   return refs
 }
@@ -3336,6 +3370,32 @@ test('⑲ active docs reference existing non-ignored local files', () => {
   assert.ok(
     linkBad.missing.some((hit) => hit.includes('-> ' + FIXTURE_DOC_AGENTS)),
     'Markdown 链接不得回退仓根，错误链接必须按文档目录解析并报错：' + JSON.stringify(linkBad.missing),
+  )
+
+  const htmlImgFixture = [
+    '<picture>',
+    '  <source media="(prefers-color-scheme: dark)" srcset="docs/images/missing-dark.png">',
+    '  <img src="docs/images/missing-light.png" alt="missing">',
+    '</picture>',
+    '<img src="https://example.com/external.svg" alt="ext">',
+    '<img src="assets/home.png" alt="ok">',
+  ].join('\n')
+  const htmlImgAudit = auditDocLocalReferences('README.md', htmlImgFixture)
+  assert.ok(
+    htmlImgAudit.missing.some((hit) => hit.includes('docs/images/missing-dark.png')),
+    'HTML <source srcset> missing local image must be reported',
+  )
+  assert.ok(
+    htmlImgAudit.missing.some((hit) => hit.includes('docs/images/missing-light.png')),
+    'HTML <img src> missing local image must be reported',
+  )
+  assert.ok(
+    !htmlImgAudit.missing.some((hit) => hit.includes('example.com')),
+    'external HTML img URLs must be skipped',
+  )
+  assert.ok(
+    !htmlImgAudit.missing.some((hit) => hit.includes('assets/home.png')),
+    'existing local HTML img must pass',
   )
 
   const realMissing = []
@@ -4372,4 +4432,252 @@ test('⑳ network interface enumeration goes through src/network-interfaces.ts (
     [],
     '发现绕过 src/network-interfaces.ts 的裸 networkInterfaces 调用：\n  ' + offenders.join('\n  '),
   )
+})
+
+// ---------------------------------------------------------------------------
+// ㉑ README 健康与文档同步门禁：
+// 1. README.md 与 README.zh-CN.md 均 <= 250 行、<= 20 KiB，无超过 400 字符的散文/表格行，
+//    且前 40 行内进入快速开始/安装章节；
+// 2. 两份 README 中的本地图片 100% 包裹在含 prefers-color-scheme: dark 的 <picture> 中
+//    （0 张未适配深色模式的本地图片）；
+// 3. 中英文 README 标题层级结构与本地图片数量严格齐平；
+// 4. src/config.ts 中 export const Config = z.object({...}) 的全部字段均在配置参考文档中登记。
+// ---------------------------------------------------------------------------
+const README_MAX_LINES = 250
+const README_MAX_BYTES = 20 * 1024
+const README_MAX_LINE_CHARS = 400
+const README_QUICKSTART_MAX_LINE = 40
+
+function extractConfigSchemaFields(configSource) {
+  const startMatch = /export\s+const\s+Config\s*=\s*z\.object\(\{/.exec(configSource)
+  if (!startMatch) return []
+  const bodyStart = startMatch.index + startMatch[0].length
+  const rest = configSource.slice(bodyStart)
+  const endIdx = rest.indexOf('\n})')
+  const body = endIdx === -1 ? rest : rest.slice(0, endIdx)
+  const fields = []
+  for (const line of body.split('\n')) {
+    const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*:/.exec(line)
+    if (m) fields.push(m[1])
+  }
+  return fields
+}
+
+function extractMarkdownHeadings(text) {
+  const stripped = stripFencedCodeBlocks(text)
+  const headings = []
+  for (const line of stripped.split('\n')) {
+    const m = /^(#{1,6})\s+(.+?)\s*$/.exec(line)
+    if (m) headings.push({ level: m[1].length, text: m[2] })
+  }
+  return headings
+}
+
+function scanReadmeLocalImages(docRel, text) {
+  const stripped = stripFencedCodeBlocks(text)
+  const pictureRanges = []
+  const pictureRe = /<picture\b[^>]*>([\s\S]*?)<\/picture>/gi
+  let picMatch
+  while ((picMatch = pictureRe.exec(stripped)) !== null) {
+    const inner = picMatch[1]
+    const hasDarkSource = /<source\b[^>]*prefers-color-scheme:\s*dark[^>]*\bsrcset\s*=/i.test(inner)
+      || /<source\b[^>]*\bsrcset\s*=[^>]*prefers-color-scheme:\s*dark/i.test(inner)
+    pictureRanges.push({
+      start: picMatch.index,
+      end: picMatch.index + picMatch[0].length,
+      hasDarkSource,
+    })
+  }
+
+  const localImages = []
+  const unadapted = []
+
+  const mdImgRe = /!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g
+  let mdMatch
+  while ((mdMatch = mdImgRe.exec(stripped)) !== null) {
+    const raw = mdMatch[1]
+    if (isExternalDocTarget(raw)) continue
+    const lineNo = stripped.slice(0, mdMatch.index).split('\n').length
+    localImages.push({ raw, line: lineNo })
+    unadapted.push(`${docRel}:${lineNo} unadapted Markdown local image (${raw})`)
+  }
+
+  const htmlImgRe = /<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*>/gi
+  let htmlMatch
+  while ((htmlMatch = htmlImgRe.exec(stripped)) !== null) {
+    const raw = htmlMatch[1] || htmlMatch[2]
+    if (isExternalDocTarget(raw)) continue
+    const lineNo = stripped.slice(0, htmlMatch.index).split('\n').length
+    localImages.push({ raw, line: lineNo })
+    const enclosing = pictureRanges.find((r) => htmlMatch.index >= r.start && htmlMatch.index < r.end)
+    if (!enclosing || !enclosing.hasDarkSource) {
+      unadapted.push(`${docRel}:${lineNo} unadapted HTML local image (${raw}) — wrap in <picture> with prefers-color-scheme: dark`)
+    }
+  }
+
+  return { localImages, unadapted }
+}
+
+function auditReadmeHealth({ enText, zhText, configFields, configDocs }) {
+  const violations = []
+  const pairs = [
+    { docRel: 'README.md', text: enText, qsRe: /^##\s+(?:Quick Start|Install)\b/i },
+    { docRel: 'README.zh-CN.md', text: zhText, qsRe: /^##\s+(?:快速开始|安装)/ },
+  ]
+
+  const stats = {}
+  for (const { docRel, text, qsRe } of pairs) {
+    const lines = text.split('\n')
+    const bytes = Buffer.byteLength(text, 'utf8')
+    if (lines.length > README_MAX_LINES) {
+      violations.push(`${docRel}: ${lines.length} lines exceeds budget of ${README_MAX_LINES}`)
+    }
+    if (bytes > README_MAX_BYTES) {
+      violations.push(`${docRel}: ${bytes} bytes exceeds budget of ${README_MAX_BYTES} bytes (20 KiB)`)
+    }
+
+    const strippedLines = stripFencedCodeBlocks(text).split('\n')
+    strippedLines.forEach((line, idx) => {
+      if (line.length > README_MAX_LINE_CHARS) {
+        violations.push(`${docRel}:${idx + 1} line length ${line.length} exceeds ${README_MAX_LINE_CHARS} chars`)
+      }
+    })
+
+    const qsIdx = strippedLines.findIndex((line) => qsRe.test(line))
+    if (qsIdx === -1 || qsIdx + 1 > README_QUICKSTART_MAX_LINE) {
+      violations.push(`${docRel}: Quick Start / Install heading must appear at or before line ${README_QUICKSTART_MAX_LINE} (found at line ${qsIdx === -1 ? 'none' : qsIdx + 1})`)
+    }
+
+    const imgAudit = scanReadmeLocalImages(docRel, text)
+    violations.push(...imgAudit.unadapted)
+    stats[docRel] = {
+      headings: extractMarkdownHeadings(text),
+      localImageCount: imgAudit.localImages.length,
+    }
+  }
+
+  const enLevels = stats['README.md'].headings.map((h) => h.level)
+  const zhLevels = stats['README.zh-CN.md'].headings.map((h) => h.level)
+  if (enLevels.join(',') !== zhLevels.join(',')) {
+    violations.push(
+      `README heading structure mismatch: README.md=[${enLevels.join(',')}] vs README.zh-CN.md=[${zhLevels.join(',')}]`,
+    )
+  }
+
+  if (stats['README.md'].localImageCount !== stats['README.zh-CN.md'].localImageCount) {
+    violations.push(
+      `README local image count mismatch: README.md=${stats['README.md'].localImageCount} vs README.zh-CN.md=${stats['README.zh-CN.md'].localImageCount}`,
+    )
+  }
+
+  for (const { docRel, text } of configDocs) {
+    for (const field of configFields) {
+      if (!text.includes('`' + field + '`')) {
+        violations.push(`${docRel}: missing Config field documentation for \`${field}\``)
+      }
+    }
+  }
+
+  return violations
+}
+
+test('㉑ README health: budget, dark-mode images, EN/ZH parity, and Config schema coverage', () => {
+  const sampleAdaptivePicture = [
+    '<picture>',
+    '  <source media="(prefers-color-scheme: dark)" srcset="assets/logo/dsh-zen-remote-horizontal-dark.svg">',
+    '  <source media="(prefers-color-scheme: light)" srcset="assets/logo/dsh-zen-remote-horizontal-adaptive.svg">',
+    '  <img src="assets/logo/dsh-zen-remote-horizontal-adaptive.svg" alt="logo">',
+    '</picture>',
+  ].join('\n')
+
+  const validEn = `${sampleAdaptivePicture}\n\n## Quick Start\n\n### Install\n\nRun \`npx dsh-zen-remote setup\`.\n`
+  const validZh = `${sampleAdaptivePicture}\n\n## 快速开始\n\n### 安装\n\n运行 \`npx dsh-zen-remote setup\`。\n`
+  const sampleFields = ['role', 'ingressMode']
+  const validConfigDocs = [
+    { docRel: 'docs/configuration.en.md', text: '| `role` | `host` |\n| `ingressMode` | `off` |\n' },
+    { docRel: 'docs/configuration.md', text: '| `role` | `host` |\n| `ingressMode` | `off` |\n' },
+  ]
+
+  assert.deepEqual(
+    auditReadmeHealth({ enText: validEn, zhText: validZh, configFields: sampleFields, configDocs: validConfigDocs }),
+    [],
+    'valid synthetic README & config fixture must pass',
+  )
+
+  const overLines = auditReadmeHealth({
+    enText: validEn + '\n'.repeat(250),
+    zhText: validZh,
+    configFields: sampleFields,
+    configDocs: validConfigDocs,
+  })
+  assert.ok(overLines.some((v) => v.includes('exceeds budget of 250')), 'over-250-line fixture must fail')
+
+  const overBytes = auditReadmeHealth({
+    enText: validEn + ('a'.repeat(200) + '\n').repeat(110),
+    zhText: validZh,
+    configFields: sampleFields,
+    configDocs: validConfigDocs,
+  })
+  assert.ok(overBytes.some((v) => v.includes('exceeds budget of 20480')), 'over-20-KiB fixture must fail')
+
+  const unadaptedMd = auditReadmeHealth({
+    enText: validEn + '\n![raw](assets/home.png)\n',
+    zhText: validZh,
+    configFields: sampleFields,
+    configDocs: validConfigDocs,
+  })
+  assert.ok(unadaptedMd.some((v) => v.includes('unadapted Markdown local image')), 'unadapted Markdown image must fail')
+
+  const unadaptedHtml = auditReadmeHealth({
+    enText: validEn + '\n<img src="assets/home.png" alt="raw">\n',
+    zhText: validZh,
+    configFields: sampleFields,
+    configDocs: validConfigDocs,
+  })
+  assert.ok(unadaptedHtml.some((v) => v.includes('unadapted HTML local image')), 'unadapted HTML image must fail')
+
+  const droppedHeading = auditReadmeHealth({
+    enText: validEn,
+    zhText: `${sampleAdaptivePicture}\n\n## 快速开始\n\n运行 \`npx dsh-zen-remote setup\`。\n`,
+    configFields: sampleFields,
+    configDocs: validConfigDocs,
+  })
+  assert.ok(droppedHeading.some((v) => v.includes('heading structure mismatch')), 'dropped ZH heading must fail')
+
+  const missingField = auditReadmeHealth({
+    enText: validEn,
+    zhText: validZh,
+    configFields: sampleFields,
+    configDocs: [
+      { docRel: 'docs/configuration.en.md', text: '| `role` | `host` |\n' },
+      { docRel: 'docs/configuration.md', text: '| `role` | `host` |\n| `ingressMode` | `off` |\n' },
+    ],
+  })
+  assert.ok(
+    missingField.some((v) => v.includes('docs/configuration.en.md') && v.includes('ingressMode')),
+    'omitted Config field must fail and name the missing field',
+  )
+
+  const configFields = extractConfigSchemaFields(read('src/config.ts'))
+  assert.ok(configFields.length >= 37, `expected at least 37 Config fields in src/config.ts, got ${configFields.length}`)
+
+  const enText = read('README.md')
+  const zhText = read('README.zh-CN.md')
+  const realViolations = auditReadmeHealth({
+    enText,
+    zhText,
+    configFields,
+    configDocs: [
+      { docRel: 'docs/configuration.en.md', text: read('docs/configuration.en.md') },
+      { docRel: 'docs/configuration.md', text: read('docs/configuration.md') },
+    ],
+  })
+  assert.deepEqual(
+    realViolations,
+    [],
+    'README health guardrail violations:\n  ' + realViolations.join('\n  '),
+  )
+
+  assert.match(enText, /0\.35\.x/, 'README.md must document dsh-better-sidebar 0.35.x support')
+  assert.match(zhText, /0\.35\.x/, 'README.zh-CN.md must document dsh-better-sidebar 0.35.x support')
 })
