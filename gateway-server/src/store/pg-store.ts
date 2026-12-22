@@ -308,27 +308,6 @@ function isPgUniqueViolation(error: unknown): boolean {
 /** 占席状态 IN 列表（PC-10 统一口径，来源 SEAT_OCCUPYING_STATUSES；编译期常量，无注入面） */
 const OCCUPYING_SQL = SEAT_OCCUPYING_STATUSES.map((status) => `'${status}'`).join(',');
 
-const VALID_NAT_TYPES: ReadonlySet<string> = new Set(['cone', 'symmetric', 'public', 'unknown']);
-
-function compareText(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-interface CoalescedMemberTelemetry {
-  networkId: string;
-  nodeId: string;
-  relayBytesDelta: number;
-  lastIp: string | null;
-  natType: string | null;
-  lastSeenAt: string | null;
-}
-
-interface AggregatedMonthlyUsage {
-  networkId: string;
-  yearMonth: string;
-  relayBytes: number;
-}
-
 export class PgStore implements GatewayStore {
   private readonly query: PgQueryFn;
   private readonly options: PgStoreOptions;
@@ -1567,15 +1546,23 @@ export class PgStore implements GatewayStore {
   async flushMemberTelemetry(updates: TelemetryUpdate[]): Promise<void> {
     if (updates.length === 0) return;
 
+    // 批内所有省略 lastSeenAt 的条目统一归入入口时刻的单一 UTC 月份快照，
+    // 不随批内处理耗时跨月分裂。
+    const batchNowIso = new Date().toISOString();
+    const batchNowYearMonth = batchNowIso.slice(0, 7);
+
     // Coalesce duplicate (networkId, nodeId) entries deterministically before the bulk UPDATE.
     // Monthly relay usage is accumulated per original update so cross-month entries, mixed
     // relayBytesSettledSeparately flags, and positive/negative deltas preserve sequential semantics.
     const memberMap = new Map<string, CoalescedMemberTelemetry>();
     const usageMap = new Map<string, AggregatedMonthlyUsage>();
-    let fallbackYearMonth: string | undefined;
 
     for (const update of updates) {
-      const delta = update.relayBytesDelta ?? 0;
+      const lastSeenAt = update.lastSeenAt;
+      // 逐条校验每个非空 lastSeenAt，重复项合并前也不掩盖非法时间戳。
+      const yearMonth =
+        lastSeenAt !== undefined && lastSeenAt !== null ? telemetryYearMonth(lastSeenAt) : batchNowYearMonth;
+      const delta = telemetryDeltaToBigInt(update.relayBytesDelta ?? 0);
       const memberKey = `${update.networkId}\0${update.nodeId}`;
       const existing = memberMap.get(memberKey);
       if (existing === undefined) {
@@ -1585,7 +1572,7 @@ export class PgStore implements GatewayStore {
           relayBytesDelta: delta,
           lastIp: update.lastIp ?? null,
           natType: update.natType ?? null,
-          lastSeenAt: update.lastSeenAt ?? null,
+          lastSeenAt: lastSeenAt ?? null,
         });
       } else {
         existing.relayBytesDelta += delta;
@@ -1598,19 +1585,12 @@ export class PgStore implements GatewayStore {
             existing.natType = update.natType;
           }
         }
-        if (update.lastSeenAt !== undefined && update.lastSeenAt !== null) {
-          existing.lastSeenAt = update.lastSeenAt;
+        if (lastSeenAt !== undefined && lastSeenAt !== null) {
+          existing.lastSeenAt = lastSeenAt;
         }
       }
 
-      if (delta > 0 && update.relayBytesSettledSeparately !== true) {
-        let yearMonth: string;
-        if (update.lastSeenAt !== undefined && update.lastSeenAt !== null) {
-          yearMonth = update.lastSeenAt.slice(0, 7);
-        } else {
-          fallbackYearMonth ??= new Date().toISOString().slice(0, 7);
-          yearMonth = fallbackYearMonth;
-        }
+      if (delta > 0n && update.relayBytesSettledSeparately !== true) {
         const usageKey = `${update.networkId}\0${yearMonth}`;
         const existingUsage = usageMap.get(usageKey);
         if (existingUsage === undefined) {
@@ -1630,14 +1610,14 @@ export class PgStore implements GatewayStore {
     );
     const networkIds: string[] = [];
     const nodeIds: string[] = [];
-    const relayBytesDeltas: number[] = [];
+    const relayBytesDeltas: string[] = [];
     const lastIps: Array<string | null> = [];
     const natTypes: Array<string | null> = [];
     const lastSeenAts: Array<string | null> = [];
     for (const row of memberRows) {
       networkIds.push(row.networkId);
       nodeIds.push(row.nodeId);
-      relayBytesDeltas.push(row.relayBytesDelta);
+      relayBytesDeltas.push(row.relayBytesDelta.toString());
       lastIps.push(row.lastIp);
       natTypes.push(row.natType);
       lastSeenAts.push(row.lastSeenAt);
@@ -1648,33 +1628,38 @@ export class PgStore implements GatewayStore {
     );
     const usageNetworkIds: string[] = [];
     const usageYearMonths: string[] = [];
-    const usageRelayBytes: number[] = [];
+    const usageRelayBytes: string[] = [];
     for (const row of usageRows) {
       usageNetworkIds.push(row.networkId);
       usageYearMonths.push(row.yearMonth);
-      usageRelayBytes.push(row.relayBytes);
+      usageRelayBytes.push(row.relayBytes.toString());
     }
 
     await this.inTransaction(async (tx) => {
       await tx(
-        `UPDATE network_members AS m SET
+        `WITH locked AS MATERIALIZED (
+           SELECT m.network_id, m.node_id
+           FROM network_members AS m
+           JOIN unnest($1::text[], $2::text[]) AS k(network_id, node_id)
+             ON m.network_id = k.network_id AND m.node_id = k.node_id
+           ORDER BY m.network_id, m.node_id
+           FOR UPDATE
+         )
+         UPDATE network_members AS m SET
            cumulative_relay_bytes = m.cumulative_relay_bytes + v.relay_bytes_delta,
            last_ip = COALESCE(v.last_ip, m.last_ip),
            nat_type = COALESCE(v.nat_type, m.nat_type),
            last_seen_at = COALESCE(v.last_seen_at, m.last_seen_at)
-         FROM (
-           SELECT *
-           FROM unnest(
-             $1::text[],
-             $2::text[],
-             $3::bigint[],
-             $4::text[],
-             $5::text[],
-             $6::timestamptz[]
-           ) AS u(network_id, node_id, relay_bytes_delta, last_ip, nat_type, last_seen_at)
-           ORDER BY u.network_id, u.node_id
-         ) AS v
-         WHERE m.network_id = v.network_id AND m.node_id = v.node_id`,
+         FROM unnest(
+           $1::text[],
+           $2::text[],
+           $3::bigint[],
+           $4::text[],
+           $5::text[],
+           $6::timestamptz[]
+         ) AS v(network_id, node_id, relay_bytes_delta, last_ip, nat_type, last_seen_at)
+         JOIN locked AS l ON l.network_id = v.network_id AND l.node_id = v.node_id
+         WHERE m.network_id = l.network_id AND m.node_id = l.node_id`,
         [networkIds, nodeIds, relayBytesDeltas, lastIps, natTypes, lastSeenAts],
       );
 
@@ -1699,4 +1684,93 @@ export class PgStore implements GatewayStore {
       await this.options.onClose();
     }
   }
+}
+
+// ── 遥测批次聚合辅助（flushMemberTelemetry 专用） ──
+
+const VALID_NAT_TYPES: ReadonlySet<string> = new Set(['cone', 'symmetric', 'public', 'unknown']);
+
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function telemetryDeltaToBigInt(delta: number): bigint {
+  // 非整数、负数与非安全整数一律拒收：BIGINT 列不接受小数，负数会让成员表与月度表
+  // 的累计口径分叉，超出安全整数的值在转换前已丢失精度。全部在开启事务前中止整批。
+  if (!Number.isSafeInteger(delta) || delta < 0) {
+    throw new RangeError(`invalid relayBytesDelta: must be a non-negative safe integer, received ${String(delta)}`);
+  }
+  return BigInt(delta);
+}
+
+const STRICT_LAST_SEEN_AT = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-](\d{2}):?(\d{2}))?)?$/;
+
+function telemetryYearMonth(lastSeenAt: string): string {
+  if (typeof lastSeenAt !== 'string' || lastSeenAt.length === 0) {
+    throw new RangeError('invalid lastSeenAt timestamp: must be a non-empty parseable timestamp');
+  }
+  // Date.parse 会静默接受前导空格、带符号的扩展年份与小进位时间，也会把
+  // 2026-02-29 / 2026-04-31 滚到次月；先做锚定的完整格式与真实日历/时间核对。
+  const match = STRICT_LAST_SEEN_AT.exec(lastSeenAt);
+  if (match === null) {
+    throw new RangeError(`invalid lastSeenAt timestamp format: ${lastSeenAt}`);
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  // PostgreSQL timestamptz 不接受年份 0000 与超过 ±15:59 的偏移，提前在 JS 侧拒收，
+  // 避免同成员前项非法被后项合法覆盖后仍累加字节。
+  if (year < 1) {
+    throw new RangeError(`lastSeenAt has an out-of-range year: ${lastSeenAt}`);
+  }
+  const calendarDate = new Date(0);
+  calendarDate.setUTCFullYear(year);
+  calendarDate.setUTCMonth(month - 1);
+  calendarDate.setUTCDate(day);
+  if (
+    calendarDate.getUTCFullYear() !== year ||
+    calendarDate.getUTCMonth() + 1 !== month ||
+    calendarDate.getUTCDate() !== day
+  ) {
+    throw new RangeError(`lastSeenAt is not a real calendar date: ${lastSeenAt}`);
+  }
+  if (match[4] !== undefined) {
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = match[6] === undefined ? 0 : Number(match[6]);
+    if (hour > 23 || minute > 59 || second > 59) {
+      throw new RangeError(`lastSeenAt has an out-of-range time: ${lastSeenAt}`);
+    }
+  }
+  if (match[7] !== undefined) {
+    const offsetHour = Number(match[7]);
+    const offsetMinute = Number(match[8]);
+    if (offsetHour > 15 || offsetMinute > 59) {
+      throw new RangeError(`lastSeenAt has an out-of-range timezone offset: ${lastSeenAt}`);
+    }
+  }
+  const ms = Date.parse(lastSeenAt);
+  if (!Number.isFinite(ms)) {
+    throw new RangeError(`invalid lastSeenAt timestamp: ${lastSeenAt}`);
+  }
+  const yearMonth = new Date(ms).toISOString().slice(0, 7);
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(yearMonth)) {
+    throw new RangeError(`lastSeenAt timestamp does not yield a valid YYYY-MM month: ${lastSeenAt}`);
+  }
+  return yearMonth;
+}
+
+interface CoalescedMemberTelemetry {
+  networkId: string;
+  nodeId: string;
+  relayBytesDelta: bigint;
+  lastIp: string | null;
+  natType: string | null;
+  lastSeenAt: string | null;
+}
+
+interface AggregatedMonthlyUsage {
+  networkId: string;
+  yearMonth: string;
+  relayBytes: bigint;
 }
