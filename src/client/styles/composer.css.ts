@@ -931,6 +931,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     text-overflow: ellipsis;
   }
   [data-mobile-nav="attach-chip-remove"] {
+    position: relative;
     display: grid;
     place-items: center;
     flex: none;
@@ -944,6 +945,17 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     cursor: pointer;
     touch-action: manipulation;
   }
+  [data-mobile-nav="attach-chip-remove"]::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 100%;
+    height: 100%;
+    min-width: var(--zr-target-min, 24px);
+    min-height: var(--zr-target-min, 24px);
+    transform: translate(-50%, -50%);
+  }
   /* On a tile the × floats in the corner over the picture, so it needs its own
      ground to stay legible against an arbitrary photo. */
   [data-kind="image"] > [data-mobile-nav="attach-chip-remove"] {
@@ -954,6 +966,12 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     height: 16px;
     background: rgba(0, 0, 0, .55);
     color: #fff;
+  }
+  [data-kind="image"] > [data-mobile-nav="attach-chip-remove"]::before {
+    top: -1px;
+    right: -1px;
+    left: auto;
+    transform: none;
   }
   [data-mobile-nav="attach-chip-remove"]:active {
     transform: scale(.9);

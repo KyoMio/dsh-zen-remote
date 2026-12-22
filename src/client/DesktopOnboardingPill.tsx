@@ -112,6 +112,7 @@ export const DESKTOP_ONBOARDING_CSS = `
   font-weight: 600;
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-close {
+  position: relative;
   border: none;
   background: transparent;
   color: var(--dsw-alias-label-tertiary, inherit);
@@ -120,6 +121,17 @@ export const DESKTOP_ONBOARDING_CSS = `
   border-radius: 6px;
   font-size: 14px;
   line-height: 1;
+}
+[data-zen-remote="desktop-onboarding"] .zr-onboarding-close::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 100%;
+  height: 100%;
+  min-width: var(--zr-target-min, 24px);
+  min-height: var(--zr-target-min, 24px);
+  transform: translate(-50%, -50%);
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-popoverBody {
   margin: 0;

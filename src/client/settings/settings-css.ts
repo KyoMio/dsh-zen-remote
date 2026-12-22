@@ -83,10 +83,14 @@ export const SETTINGS_CSS = `
   color: var(--dsw-alias-state-warning-primary, #b8860b);
 }
 [data-zen-remote="settings"] .zr-settings-reset {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--zr-target-min, 24px);
+  box-sizing: border-box;
   font-size: 12px;
   border: none;
   background: none;
-  padding: 0;
+  padding: 2px 4px;
   cursor: pointer;
   color: var(--dsw-alias-label-secondary);
 }
