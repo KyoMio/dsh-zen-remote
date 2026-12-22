@@ -1,4 +1,5 @@
 import { MODEL_MENU_PORTAL_SELECTOR } from '../compat/host-contracts.ts'
+import { PHONE_MEDIA_QUERY, PHONE_STANDALONE_MEDIA_QUERY } from '../sidebar-panels.ts'
 
 //
 
@@ -70,7 +71,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   display: none !important;
 }
 
-@media (max-width: 767px) {
+@media ${PHONE_MEDIA_QUERY} {
   /* --- 1. flatten the two official groups ---
      \`_tools\` and \`_trailing\` only exist to cluster controls left/right.
      display:contents dissolves them into \`_row\`, so the six leaf controls
@@ -1061,7 +1062,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   }
 }
 
-@media (max-width: 767px) and (display-mode: standalone) {
+@media ${PHONE_STANDALONE_MEDIA_QUERY} {
   [data-slot="conversation.composer.bar"] > [class$="_root"] {
     padding-bottom: clamp(22px, var(--mnav-sab), 28px) !important;
   }

@@ -1,15 +1,16 @@
 import { CONVERSATION_HEADER } from '../compat/conversation-header.ts'
+import { PHONE_MEDIA_QUERY } from '../sidebar-panels.ts'
 
 // home — phone-only app shell (S1, 2026-08-17): the full-screen session list
 // and the two-level page stack. Appended LAST so its rules win the ties
 // against the shared <=1023px block in layout/compat/misc.
 //
-// Everything lives inside (max-width: 767px): the tablet range keeps the
+// Everything lives inside PHONE_MEDIA_QUERY: the tablet range keeps the
 // v1.0.0 drawer and the desktop stays a strict no-op.
 
-export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
+export const HOME_CSS = `/* ---------- phone app shell (< 768px or landscape phone) ---------- */
 
-@media (max-width: 767px) {
+@media ${PHONE_MEDIA_QUERY} {
   /* --- the document never scrolls (S1.1, 2026-08-17) ---
      Real-device symptom: the workspace title bar, the session header, the
      composer and the FAB all slid with the finger — every fixed surface

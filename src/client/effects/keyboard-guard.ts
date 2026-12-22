@@ -2,8 +2,7 @@ import type { ClientContext } from '../compat/types.ts'
 import { findComposerField } from '../compat/composer-input.ts'
 import { MODEL_MENU_SELECTORS } from '../compat/host-contracts.ts'
 import { KEYBOARD_MIN_SHRINK_PX } from './keyboard-avoid.ts'
-
-const PHONE_QUERY = '(max-width: 767px)'
+import { PHONE_MEDIA_QUERY } from '../sidebar-panels.ts'
 
 const COMPOSER = '[data-slot="conversation.composer.bar"]'
 
@@ -71,7 +70,7 @@ export function computeModelSheetGeometry(input: {
  */
 export function installKeyboardGuard(ctx: ClientContext): void {
   ctx.effect(() => {
-    const narrow = window.matchMedia(PHONE_QUERY)
+    const narrow = window.matchMedia(PHONE_MEDIA_QUERY)
     let lastIntent = 0
     let granted = false
     let searchGranted = false

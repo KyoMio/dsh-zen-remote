@@ -274,3 +274,157 @@ test('KMN-35 non-standalone mobile viewport uses dynamic height and clips horizo
   assert.match(COMPOSER_CSS, /--dsh-composer-text-max-height:\s*clamp\(112px,\s*28dvh,\s*156px\)\s*!important;/)
   assert.match(COMPOSER_CSS, /padding-bottom:\s*clamp\(12px,\s*var\(--mnav-sab\),\s*20px\)\s*!important;/)
 })
+
+function evaluateMediaQuery(query, env) {
+  const orientation = env.width >= env.height ? 'landscape' : 'portrait'
+  return query.split(',').some((branch) => {
+    const clauses = branch.trim().split(/\s+and\s+/i)
+    return clauses.every((raw) => {
+      const clause = raw.trim().replace(/^\(/, '').replace(/\)$/, '')
+      const maxW = /^max-width:\s*(\d+)px$/i.exec(clause)
+      if (maxW) return env.width <= Number(maxW[1])
+      const minW = /^min-width:\s*(\d+)px$/i.exec(clause)
+      if (minW) return env.width >= Number(minW[1])
+      const maxH = /^max-height:\s*(\d+)px$/i.exec(clause)
+      if (maxH) return env.height <= Number(maxH[1])
+      const orient = /^orientation:\s*(landscape|portrait)$/i.exec(clause)
+      if (orient) return orientation === orient[1].toLowerCase()
+      const ptr = /^pointer:\s*(coarse|fine|none)$/i.exec(clause)
+      if (ptr) return env.pointer === ptr[1].toLowerCase()
+      return false
+    })
+  })
+}
+
+test('shared PHONE_MEDIA_QUERY activates phone effects on landscape phones and stays inactive on tablet/desktop', async (t) => {
+  const { PHONE_MEDIA_QUERY } = await import('../src/client/sidebar-panels.ts')
+  const { installKeyboardAvoid } = await import('../src/client/effects/keyboard-avoid.ts')
+  const { installKeyboardGuard } = await import('../src/client/effects/keyboard-guard.ts')
+  const { installModalBack } = await import('../src/client/effects/modal-back.ts')
+  const { installGestures } = await import('../src/client/effects/gestures.ts')
+
+  assert.equal(evaluateMediaQuery(PHONE_MEDIA_QUERY, { width: 390, height: 844, pointer: 'coarse' }), true)
+  assert.equal(evaluateMediaQuery(PHONE_MEDIA_QUERY, { width: 852, height: 393, pointer: 'coarse' }), true)
+  assert.equal(evaluateMediaQuery(PHONE_MEDIA_QUERY, { width: 932, height: 430, pointer: 'coarse' }), true)
+  assert.equal(evaluateMediaQuery(PHONE_MEDIA_QUERY, { width: 820, height: 1180, pointer: 'coarse' }), false)
+  assert.equal(evaluateMediaQuery(PHONE_MEDIA_QUERY, { width: 1024, height: 768, pointer: 'fine' }), false)
+  assert.equal(evaluateMediaQuery(PHONE_MEDIA_QUERY, { width: 900, height: 450, pointer: 'fine' }), false)
+
+  for (const scenario of [
+    { name: 'landscape phone 852x393', width: 852, height: 393, pointer: 'coarse', expected: true },
+    { name: 'landscape phone 932x430', width: 932, height: 430, pointer: 'coarse', expected: true },
+    { name: 'portrait tablet 820x1180', width: 820, height: 1180, pointer: 'coarse', expected: false },
+    { name: 'desktop 1024x768', width: 1024, height: 768, pointer: 'fine', expected: false },
+  ]) {
+    const queries = []
+    const docListeners = []
+    const vvListeners = []
+    const doc = Object.assign(new EventTarget(), {
+      documentElement: {
+        style: { setProperty() {}, removeProperty() {} },
+        setAttribute() {},
+        removeAttribute() {},
+      },
+      body: {},
+      activeElement: null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener(type, fn, opts) { docListeners.push(type); EventTarget.prototype.addEventListener.call(this, type, fn, opts) },
+    })
+    const vv = Object.assign(new EventTarget(), {
+      height: scenario.height,
+      width: scenario.width,
+      offsetTop: 0,
+      scale: 1,
+      addEventListener(type, fn, opts) { vvListeners.push(type); EventTarget.prototype.addEventListener.call(this, type, fn, opts) },
+    })
+    const globals = {
+      window: {
+        innerWidth: scenario.width,
+        innerHeight: scenario.height,
+        visualViewport: vv,
+        matchMedia: (q) => {
+          queries.push(q)
+          return Object.assign(new EventTarget(), { matches: evaluateMediaQuery(q, scenario) })
+        },
+        setTimeout: () => 1,
+        clearTimeout: () => {},
+        requestAnimationFrame: () => 1,
+        cancelAnimationFrame: () => {},
+      },
+      document: doc,
+      Element: class {},
+      HTMLElement: class {},
+      MutationObserver: class { observe() {} disconnect() {} },
+      fetch: () => Promise.resolve({ ok: false }),
+    }
+    const saved = []
+    for (const [key, value] of Object.entries(globals)) {
+      saved.push([key, Object.getOwnPropertyDescriptor(globalThis, key)])
+      globalThis[key] = value
+    }
+    const cleanups = []
+    try {
+      const ctx = { effect: (fn) => { const off = fn(); if (typeof off === 'function') cleanups.push(off) } }
+      installKeyboardAvoid(ctx)
+      installKeyboardGuard(ctx)
+      installModalBack(ctx)
+      installGestures(ctx)
+
+      assert.ok(queries.length >= 5, `${scenario.name}: expected all phone effects to query matchMedia`)
+      assert.ok(queries.every((q) => q === PHONE_MEDIA_QUERY), `${scenario.name}: every effect must use shared PHONE_MEDIA_QUERY`)
+      assert.equal(vvListeners.includes('resize'), scenario.expected, `${scenario.name}: keyboard-avoid listener state`)
+      assert.equal(docListeners.includes('touchstart'), scenario.expected, `${scenario.name}: gestures listener state`)
+      assert.equal(docListeners.includes('keydown'), scenario.expected, `${scenario.name}: keyboard-guard listener state`)
+    } finally {
+      for (const off of cleanups) off()
+      for (const [key, before] of saved) {
+        if (before) Object.defineProperty(globalThis, key, before)
+        else delete globalThis[key]
+      }
+    }
+  }
+})
+
+test('?mobile-nav-inset debug helper supports horizontal safe-area overrides (--mnav-sal / --mnav-sar) and cleans up', async (t) => {
+  const { installDebugBadge } = await import('../src/client/debug.ts')
+  const cases = [
+    { search: '?mobile-nav-inset=54', expected: { '--mnav-sat': '54px' } },
+    { search: '?mobile-nav-inset=54,34', expected: { '--mnav-sat': '54px', '--mnav-sab': '34px' } },
+    { search: '?mobile-nav-inset=54,34,44', expected: { '--mnav-sat': '54px', '--mnav-sab': '34px', '--mnav-sal': '44px', '--mnav-sar': '44px' } },
+    { search: '?mobile-nav-inset=0,21,44,20', expected: { '--mnav-sat': '0px', '--mnav-sab': '21px', '--mnav-sal': '44px', '--mnav-sar': '20px' } },
+  ]
+
+  for (const { search, expected } of cases) {
+    const props = new Map()
+    const globals = {
+      location: { search },
+      document: Object.assign(new EventTarget(), {
+        documentElement: {
+          style: {
+            setProperty: (k, v) => props.set(k, v),
+            removeProperty: (k) => props.delete(k),
+          },
+        },
+      }),
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    }
+    const saved = []
+    for (const [key, value] of Object.entries(globals)) {
+      saved.push([key, Object.getOwnPropertyDescriptor(globalThis, key)])
+      globalThis[key] = value
+    }
+    const cleanups = []
+    try {
+      installDebugBadge({ effect: (fn) => { const off = fn(); if (typeof off === 'function') cleanups.push(off) } })
+      assert.deepEqual(Object.fromEntries(props), expected, `inset param ${search}`)
+      for (const off of cleanups) off()
+      assert.equal(props.size, 0, `cleanup after ${search} must remove all --mnav-* overrides`)
+    } finally {
+      for (const [key, before] of saved) {
+        if (before) Object.defineProperty(globalThis, key, before)
+        else delete globalThis[key]
+      }
+    }
+  }
+})

@@ -35,7 +35,10 @@ export const OFFICIAL_PANEL = '[data-sidebar-right-panel]'
 export const OFFICIAL_PANEL_OPEN = '[data-sidebar-right-panel][data-sidebar-right-open]'
 export const OFFICIAL_EXPAND = '[data-sidebar-right-expand]'
 export const OFFICIAL_COLLAPSE = '[data-sidebar-right-toggle]'
+export const PORTRAIT_PHONE_QUERY = '(max-width: 767px)'
 export const LANDSCAPE_PHONE_QUERY = '(min-width: 768px) and (max-width: 1023px) and (max-height: 500px) and (orientation: landscape) and (pointer: coarse)'
+export const PHONE_MEDIA_QUERY = `${PORTRAIT_PHONE_QUERY}, ${LANDSCAPE_PHONE_QUERY}`
+export const PHONE_STANDALONE_MEDIA_QUERY = `${PORTRAIT_PHONE_QUERY} and (display-mode: standalone), ${LANDSCAPE_PHONE_QUERY} and (display-mode: standalone)`
 
 export const BETTER_ROOT = '[data-dsh-better-sidebar]'
 export const BETTER_TOGGLE = '[data-dsh-better-sidebar] button[class$="_toggleButton"]'

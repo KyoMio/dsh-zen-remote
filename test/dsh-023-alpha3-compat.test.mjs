@@ -585,7 +585,7 @@ test('Mobile Settings (DSH 0.2.2+): applies safe-area insets without squeezing w
   )
   assert.match(
     styles.MISC_CSS,
-    /@media \(max-width: 767px\) \{\s*\[data-shortcut-modal="settings"\]:has\(> \[class\$="_navTitle"\]\) \{[^}]*box-sizing: border-box !important;[^}]*width: 100% !important;[^}]*max-width: none !important;[^}]*padding-top: var\(--mnav-sat\) !important;[^}]*padding-bottom: var\(--mnav-sab\) !important;/,
+    /@media \(max-width: 767px\),\s*\(min-width: 768px\) and \(max-width: 1023px\) and \(max-height: 500px\) and \(orientation: landscape\) and \(pointer: coarse\) \{\s*\[data-shortcut-modal="settings"\]:has\(> \[class\$="_navTitle"\]\) \{[^}]*box-sizing: border-box !important;[^}]*width: 100% !important;[^}]*max-width: none !important;[^}]*padding-top: var\(--mnav-sat\) !important;[^}]*padding-bottom: var\(--mnav-sab\) !important;[^}]*padding-left: var\(--mnav-sal\) !important;[^}]*padding-right: var\(--mnav-sar\) !important;/,
   )
   assert.match(
     styles.MISC_CSS,

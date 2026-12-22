@@ -19,6 +19,16 @@ import {
   AUTO_RESUME_PLUGIN_SELECTOR,
 } from '../src/client/compat/host-contracts.ts'
 
+import {
+  LANDSCAPE_PHONE_QUERY,
+  PHONE_MEDIA_QUERY,
+  PHONE_STANDALONE_MEDIA_QUERY,
+} from '../src/client/sidebar-panels.ts'
+
+const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const PHONE_MEDIA_HEAD = `@media ${PHONE_MEDIA_QUERY} {`
+const PHONE_STANDALONE_HEAD = `@media ${PHONE_STANDALONE_MEDIA_QUERY}`
+
 const stripCssComments = (css) => css.replace(/\/\*[\s\S]*?\*\//g, '')
 
 const ruleBody = (css, selector, label) => {
@@ -38,8 +48,8 @@ test('tablet safe-area: >=1024px standalone rule and ungated :root variables', (
   assert.match(body, /padding-bottom:\s*var\(--mnav-sab\)\s*!important/)
   assert.ok(/min-width:\s*1024px/.test(rule[0]) && /display-mode:\s*standalone/.test(rule[0]))
 
-  const rootVars = /:root\s*\{[^}]*--mnav-sat:\s*env\(safe-area-inset-top,\s*0px\)[^}]*--mnav-sab:\s*env\(safe-area-inset-bottom,\s*0px\)[^}]*\}/.exec(BASE_CSS)
-  assert.ok(rootVars, '--mnav-sat/--mnav-sab must stay defined on :root in BASE_CSS')
+  const rootVars = /:root\s*\{[^}]*--mnav-sat:\s*env\(safe-area-inset-top,\s*0px\)[^}]*--mnav-sab:\s*env\(safe-area-inset-bottom,\s*0px\)[^}]*--mnav-sal:\s*env\(safe-area-inset-left,\s*0px\)[^}]*--mnav-sar:\s*env\(safe-area-inset-right,\s*0px\)[^}]*\}/.exec(BASE_CSS)
+  assert.ok(rootVars, '--mnav-sat/--mnav-sab/--mnav-sal/--mnav-sar must stay defined on :root in BASE_CSS')
   assert.ok(!/@media[^{]*\{[^@]*:root\s*\{[^}]*--mnav-sat/.test(BASE_CSS))
 })
 
@@ -105,8 +115,8 @@ test('the message fade belongs to the active session header', () => {
 })
 
 test('composer bar bottom clearance in phone browser and standalone PWA', () => {
-  const phoneStart = COMPOSER_CSS.indexOf('@media (max-width: 767px) {')
-  const standaloneStart = COMPOSER_CSS.indexOf('@media (max-width: 767px) and (display-mode: standalone)')
+  const phoneStart = COMPOSER_CSS.indexOf(PHONE_MEDIA_HEAD)
+  const standaloneStart = COMPOSER_CSS.indexOf(PHONE_STANDALONE_HEAD)
   assert.ok(phoneStart !== -1 && standaloneStart > phoneStart)
   const phoneBlock = COMPOSER_CSS.slice(phoneStart, standaloneStart)
   const standaloneBlock = COMPOSER_CSS.slice(standaloneStart)
@@ -118,8 +128,8 @@ test('composer bar bottom clearance in phone browser and standalone PWA', () => 
   assert.match(standaloneBarRule, /padding-bottom:\s*clamp\(22px,\s*var\(--mnav-sab\),\s*28px\)\s*!important;/)
 })
 
-test('KMN-12 mobile attachment optimization stays strictly inside @media (max-width: 767px)', () => {
-  const phoneStart = COMPOSER_CSS.indexOf('@media (max-width: 767px) {')
+test('KMN-12 mobile attachment optimization stays strictly inside the phone media block', () => {
+  const phoneStart = COMPOSER_CSS.indexOf(PHONE_MEDIA_HEAD)
   const desktopStart = COMPOSER_CSS.indexOf('@media (min-width: 768px)')
   assert.ok(phoneStart > 0 && desktopStart > phoneStart)
   const phoneBlock = COMPOSER_CSS.slice(phoneStart, desktopStart)
@@ -202,7 +212,7 @@ test('info-sheet stacking promotion and UI-1 turn-tail clock + info-card stat ke
   assert.ok(tailRow)
   assert.ok(/height:\s*auto\s*!important/.test(tailRow) && /overflow:\s*visible\s*!important/.test(tailRow))
 
-  const contentPhone = /@media \(max-width: 767px\) \{/.exec(CONTENT_CSS)
+  const contentPhone = new RegExp(`@media ${escapeRegExp(PHONE_MEDIA_QUERY)} \\{`).exec(CONTENT_CSS)
   assert.ok(contentPhone && CONTENT_CSS.indexOf('[data-chat-flow-kind="turn-tail"]') > contentPhone.index)
 
   for (const [name, dict] of [['zh', zh], ['en', en]]) {
@@ -902,13 +912,13 @@ test('KMN-59 turn-tail and phase _actions/_root rules exclude presented file car
   // >=1024px stays a pixel no-op, and no plugin stylesheet fights the host
   // card internals. Parse the full block by brace depth: an `indexOf` check
   // would also accept a rule that landed after the block closed.
-  const contentPhoneBlocks = mediaBlocks(CONTENT_CSS, 'max-width:\\s*767px')
-  assert.ok(contentPhoneBlocks.length > 0, 'CONTENT_CSS has no complete @media (max-width: 767px) block')
+  const contentPhoneBlocks = mediaBlocks(CONTENT_CSS, escapeRegExp(PHONE_MEDIA_QUERY).replace(/^\\\(/, '').replace(/\\\)$/, ''))
+  assert.ok(contentPhoneBlocks.length > 0, 'CONTENT_CSS has no complete phone media block')
   const turnTailSelector = '[data-chat-flow-kind="turn-tail"] [class$="_actions"]:not([data-presented-file] *)'
   assert.ok(contentPhoneBlocks.some((block) => block.body.includes(turnTailSelector)),
-    'CONTENT_CSS turn-tail actions rules must live inside @media (max-width: 767px)')
+    'CONTENT_CSS turn-tail actions rules must live inside the phone media block')
   assert.ok(!outsideMediaBlocks(CONTENT_CSS, contentPhoneBlocks).includes(turnTailSelector),
-    'CONTENT_CSS turn-tail actions rules leaked outside @media (max-width: 767px)')
+    'CONTENT_CSS turn-tail actions rules leaked outside the phone media block')
 
   const layoutTabletBlocks = mediaBlocks(MOBILE_CSS, 'max-width:\\s*1023px')
   assert.ok(layoutTabletBlocks.length === 1, 'MOBILE_CSS must carry exactly one complete @media (max-width: 1023px) block')
@@ -955,4 +965,57 @@ test('mobile conversation root clips overflow and hides desktop width handles in
       'the active conversation root overflow rule must not leak into a desktop media block',
     )
   }
+})
+
+test('unified phone media query and horizontal safe-area padding across stylesheets, boot shell, and offline fallbacks', () => {
+  assert.ok(PHONE_MEDIA_QUERY.includes('(max-width: 767px)'))
+  assert.ok(PHONE_MEDIA_QUERY.includes(LANDSCAPE_PHONE_QUERY))
+
+  for (const [name, css] of [
+    ['CONTENT_CSS', CONTENT_CSS],
+    ['COMPOSER_CSS', COMPOSER_CSS],
+    ['HOME_CSS', HOME_CSS],
+    ['HEADER_CSS', HEADER_CSS],
+    ['MISC_CSS', MISC_CSS],
+  ]) {
+    assert.ok(css.includes(PHONE_MEDIA_HEAD), `${name} must use the unified portrait + landscape phone media query`)
+  }
+  assert.ok(COMPOSER_CSS.includes(PHONE_STANDALONE_HEAD), 'COMPOSER_CSS standalone block must include landscape phones')
+
+  const frameRule = ruleBody(LAYOUT_CSS, '[data-mobile-nav="frame"]', 'LAYOUT_CSS frame horizontal safe-area')
+  assert.match(frameRule, /box-sizing:\s*border-box\s*!important;/)
+  assert.match(frameRule, /padding-left:\s*var\(--mnav-sal\)\s*!important;/)
+  assert.match(frameRule, /padding-right:\s*var\(--mnav-sar\)\s*!important;/)
+
+  const fullscreenPanelRule = ruleBody(LAYOUT_CSS, '[data-sidebar-right-panel="fullscreen"]', 'LAYOUT_CSS fullscreen panel horizontal safe-area')
+  assert.match(fullscreenPanelRule, /box-sizing:\s*border-box\s*!important;/)
+  assert.match(fullscreenPanelRule, /padding-top:\s*var\(--mnav-sat\)\s*!important;/)
+  assert.match(fullscreenPanelRule, /padding-bottom:\s*var\(--mnav-sab\)\s*!important;/)
+  assert.match(fullscreenPanelRule, /padding-left:\s*var\(--mnav-sal\)\s*!important;/)
+  assert.match(fullscreenPanelRule, /padding-right:\s*var\(--mnav-sar\)\s*!important;/)
+
+  const settingsModalRule = ruleBody(MISC_CSS, '[data-shortcut-modal="settings"]:has(> [class$="_navTitle"])', 'MISC_CSS settings modal horizontal safe-area')
+  assert.match(settingsModalRule, /padding-left:\s*var\(--mnav-sal\)\s*!important;/)
+  assert.match(settingsModalRule, /padding-right:\s*var\(--mnav-sar\)\s*!important;/)
+
+  const rootDir = path.join(import.meta.dirname, '..')
+  const offlineHtml = fs.readFileSync(path.join(rootDir, 'pwa', 'offline.html'), 'utf8')
+  assert.match(offlineHtml, /max\(24px,\s*env\(safe-area-inset-right\)\)/)
+  assert.match(offlineHtml, /max\(24px,\s*env\(safe-area-inset-left\)\)/)
+  assert.doesNotMatch(offlineHtml, /viewport-fit=cover/i)
+
+  const lanGate = fs.readFileSync(path.join(rootDir, 'lan-gate-server.cjs'), 'utf8')
+  const bootLine = lanGate.split('\n').find((line) => line.includes('#dsh-zen-boot{position:fixed'))
+  assert.ok(bootLine, '#dsh-zen-boot CSS rule must exist in lan-gate-server.cjs')
+  assert.match(bootLine, /box-sizing:border-box/)
+  assert.match(bootLine, /max\(24px,env\(safe-area-inset-right\)\)/)
+  assert.match(bootLine, /max\(24px,env\(safe-area-inset-left\)\)/)
+
+  const swJs = fs.readFileSync(path.join(rootDir, 'pwa', 'sw.js'), 'utf8')
+  const inlineOfflineLine = swJs.split('\n').find((line) => line.includes("T.offlineTitle + '</title><style>body{"))
+  assert.ok(inlineOfflineLine, 'inline offline fallback HTML must exist in pwa/sw.js')
+  assert.match(inlineOfflineLine, /box-sizing:border-box/)
+  assert.match(inlineOfflineLine, /max\(16px,env\(safe-area-inset-right\)\)/)
+  assert.match(inlineOfflineLine, /max\(16px,env\(safe-area-inset-left\)\)/)
+  assert.doesNotMatch(inlineOfflineLine, /viewport-fit=cover/i)
 })

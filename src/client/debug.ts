@@ -27,16 +27,24 @@ export function installDebugBadge(ctx: ClientContext): void {
   ctx.effect(() => {
     const raw = new URLSearchParams(location.search).get('mobile-nav-inset')
     if (raw === null) return () => {}
-    const [topRaw, bottomRaw] = raw.split(',')
-    const top = Number(topRaw)
+    const parseInset = (part?: string): number =>
+      part === undefined || part.trim() === '' ? Number.NaN : Number(part)
+    const [topRaw, bottomRaw, leftRaw, rightRaw] = raw.split(',')
+    const top = parseInset(topRaw)
     if (!Number.isFinite(top)) return () => {}
     const root = document.documentElement
     root.style.setProperty('--mnav-sat', `${top}px`)
-    const bottom = bottomRaw === undefined ? Number.NaN : Number(bottomRaw)
+    const bottom = parseInset(bottomRaw)
     if (Number.isFinite(bottom)) root.style.setProperty('--mnav-sab', `${bottom}px`)
+    const left = parseInset(leftRaw)
+    const right = rightRaw === undefined ? left : parseInset(rightRaw)
+    if (Number.isFinite(left)) root.style.setProperty('--mnav-sal', `${left}px`)
+    if (Number.isFinite(right)) root.style.setProperty('--mnav-sar', `${right}px`)
     return () => {
       root.style.removeProperty('--mnav-sat')
       root.style.removeProperty('--mnav-sab')
+      root.style.removeProperty('--mnav-sal')
+      root.style.removeProperty('--mnav-sar')
     }
   }, 'dsh-mobile-nav: fake safe-area inset')
 
@@ -94,7 +102,8 @@ export function installDebugBadge(ctx: ClientContext): void {
     const probe = document.createElement('div')
     probe.style.cssText =
       'position:fixed;visibility:hidden;pointer-events:none;' +
-      'padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)'
+      'padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);' +
+      'padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inset-right,0px)'
     document.body.appendChild(probe)
 
     const badge = document.createElement('div')
@@ -168,7 +177,7 @@ export function installDebugBadge(ctx: ClientContext): void {
         `previewCol ${vis('[data-aionui-preview-col]')}  explorerCol ${vis('[data-aionui-explorer-col]')}`,
         `previewOpen ${frame?.hasAttribute('data-aionui-preview-open') ?? '?'}  explorerOpen ${frame?.hasAttribute('data-aionui-explorer-open') ?? '?'}  previewFull ${frame?.hasAttribute('data-mobile-preview-full') ?? '?'}`,
         `header ${vis(CONVERSATION_HEADER)} h${Math.round(document.querySelector(CONVERSATION_HEADER)?.getBoundingClientRect().height ?? 0)}  composer ${q(COMPOSER_INPUT)}`,
-        `sat ${getComputedStyle(document.documentElement).getPropertyValue('--mnav-sat').trim() || '?'}  sab ${getComputedStyle(document.documentElement).getPropertyValue('--mnav-sab').trim() || '?'}`,
+        `sat ${getComputedStyle(document.documentElement).getPropertyValue('--mnav-sat').trim() || '?'}  sab ${getComputedStyle(document.documentElement).getPropertyValue('--mnav-sab').trim() || '?'}  sal ${getComputedStyle(document.documentElement).getPropertyValue('--mnav-sal').trim() || '?'}  sar ${getComputedStyle(document.documentElement).getPropertyValue('--mnav-sar').trim() || '?'}`,
         (() => {
           /* Bottom-gap forensics: real env values + who ends where. */
           const ps = getComputedStyle(probe)
@@ -205,7 +214,7 @@ export function installDebugBadge(ctx: ClientContext): void {
           const framePadTop = frame === null ? '—' : getComputedStyle(frame).paddingTop
           const vv = window.visualViewport
           return [
-            `env sat ${ps.paddingTop} sab ${ps.paddingBottom}`,
+            `env sat ${ps.paddingTop} sab ${ps.paddingBottom} sal ${ps.paddingLeft} sar ${ps.paddingRight}`,
             `screen ${screen.width}x${screen.height} avail ${screen.availWidth}x${screen.availHeight}`,
             `vh ${innerHeight} vv ${Math.round(vv?.height ?? -1)} outH ${outerHeight}`,
             `scrXY ${screenX},${screenY} vvOff ${Math.round(vv?.offsetTop ?? -1)} vvPage ${Math.round(vv?.pageTop ?? -1)} vvScale ${vv?.scale ?? '?'}`,

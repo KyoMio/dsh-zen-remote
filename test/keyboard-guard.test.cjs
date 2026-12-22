@@ -62,7 +62,7 @@ test('T72 css: 0.3.0 document-portal model menu gets the full-width bottom sheet
 })
 
 test('T72 css: the two-role rule sits inside the phone media block', () => {
-  const blockStart = css.indexOf('@media (max-width: 767px)')
+  const blockStart = css.indexOf('@media ${PHONE_MEDIA_QUERY}')
   const blockEnd = css.indexOf('\n}\n', blockStart)
   // The rules reference the constant — count its USES inside the block.
   const at = css.indexOf('${MODEL_MENU}', blockStart)
@@ -334,7 +334,7 @@ test('T72 guard: the composer rules are untouched', async () => {
 })
 
 test('model search css: search-active sheet pins near top and neutralizes auto-highlighted row fill on phones', () => {
-  const blockStart = css.indexOf('@media (max-width: 767px)')
+  const blockStart = css.indexOf('@media ${PHONE_MEDIA_QUERY}')
   const blockEnd = css.indexOf('\n}\n', blockStart)
   const phoneBlock = css.slice(blockStart, blockEnd)
 

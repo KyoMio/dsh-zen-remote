@@ -3,6 +3,7 @@ import {
   SESSION_PANEL_ASIDE,
   SUBAGENT_POPOVER_PORTAL_SELECTOR,
 } from '../compat/host-contracts.ts'
+import { PHONE_MEDIA_QUERY } from '../sidebar-panels.ts'
 
 // header — session-page header five-piece reflow (S2, 2026-08-17). Scoped
 // entirely to (max-width: 767px) and appended LAST (after home.css.ts) so
@@ -58,7 +59,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
   display: none;
 }
 
-@media (max-width: 767px) {
+@media ${PHONE_MEDIA_QUERY} {
   :root {
     --dsh-frame-overlay-top: calc(var(--mnav-sat) + 12px);
   }

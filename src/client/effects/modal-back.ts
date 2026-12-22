@@ -20,8 +20,8 @@
 
 import type { ClientContext } from '../compat/types.ts'
 import { hasLayer, popLayer, pushLayer } from '../history-nav.ts'
+import { PHONE_MEDIA_QUERY } from '../sidebar-panels.ts'
 
-const PHONE = '(max-width: 767px)'
 const MODAL = '[aria-modal="true"]:not([data-mobile-nav])'
 let seq = 0
 
@@ -33,7 +33,7 @@ function escapeTo(el: Element): void {
 
 export function installModalBack(ctx: ClientContext): void {
   ctx.effect(() => {
-    const phone = window.matchMedia(PHONE)
+    const phone = window.matchMedia(PHONE_MEDIA_QUERY)
     const tracked = new Map<Element, string>()
 
     const sync = (): void => {

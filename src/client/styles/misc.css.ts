@@ -3,6 +3,7 @@ import {
   AUTO_RESUME_LEGACY_SELECTOR,
   AUTO_RESUME_PLUGIN_SELECTOR,
 } from '../compat/host-contracts.ts'
+import { PHONE_MEDIA_QUERY } from '../sidebar-panels.ts'
 
 // misc — split from the former mobile stylesheet (2026-08-16), order preserved.
 // Do not reorder: styles/index.ts concatenates in this exact order.
@@ -81,8 +82,8 @@ export const MISC_CSS = `  /* ---------- hero spacing on mobile ---------- */
   }
 }
 
-/* ---------- phone (<768px): DSH 0.2.2+ full-viewport Settings safe-area inset + Hero chips ---------- */
-@media (max-width: 767px) {
+/* ---------- phone (<768px or landscape phone): DSH 0.2.2+ full-viewport Settings safe-area inset + Hero chips ---------- */
+@media ${PHONE_MEDIA_QUERY} {
   [data-shortcut-modal="settings"]:has(> [class$="_navTitle"]) {
     box-sizing: border-box !important;
     width: 100% !important;
@@ -90,8 +91,8 @@ export const MISC_CSS = `  /* ---------- hero spacing on mobile ---------- */
     height: 100% !important;
     padding-top: var(--mnav-sat) !important;
     padding-bottom: var(--mnav-sab) !important;
-    padding-left: env(safe-area-inset-left, 0px) !important;
-    padding-right: env(safe-area-inset-right, 0px) !important;
+    padding-left: var(--mnav-sal) !important;
+    padding-right: var(--mnav-sar) !important;
   }
 
   [data-phase="hero"] :is([class*="_heroWorkspaceRow_"], [class$="_heroWorkspaceRow"], [class*="_heroWorkspaceRow "]) {

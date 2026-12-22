@@ -1,8 +1,7 @@
 import type { ClientContext } from '../compat/types.ts'
 import { findComposerField } from '../compat/composer-input.ts'
 import { clientConfig, KEYBOARD_DEFAULTS, type KeyboardTuning } from '../client-config.ts'
-
-const PHONE_QUERY = '(max-width: 767px)'
+import { PHONE_MEDIA_QUERY } from '../sidebar-panels.ts'
 
 const LIFT_VAR = '--mnav-kb-lift'
 
@@ -167,7 +166,7 @@ export function installKeyboardAvoid(ctx: ClientContext): void {
     const vv = window.visualViewport
     if (vv === null || vv === undefined) return () => {}
     const viewport = vv
-    const narrow = window.matchMedia(PHONE_QUERY)
+    const narrow = window.matchMedia(PHONE_MEDIA_QUERY)
     const root = document.documentElement
     let frame = 0
     let applied = 0

@@ -1,8 +1,6 @@
 import type { ClientContext } from '../compat/types.ts'
 import { GO_HOME_EVENT } from '../nav-store.ts'
-import { closeOpenSidebar } from '../sidebar-panels.ts'
-
-const PHONE_QUERY = '(max-width: 767px)'
+import { closeOpenSidebar, PHONE_MEDIA_QUERY } from '../sidebar-panels.ts'
 
 const SHEET_SELECTOR = '[data-mobile-nav="info-sheet"], [data-mobile-nav="home-sheet"]'
 
@@ -20,7 +18,7 @@ function closeSheet(sheet: HTMLElement): void {
 
 function installSheetDragClose(ctx: ClientContext): void {
   ctx.effect(() => {
-    const narrow = window.matchMedia(PHONE_QUERY)
+    const narrow = window.matchMedia(PHONE_MEDIA_QUERY)
     interface Drag { sheet: HTMLElement; startY: number; lastY: number; startTime: number; dragging: boolean }
     let drag: Drag | null = null
 
@@ -154,7 +152,7 @@ function handleEdgeSwipeBack(): void {
 
 function installEdgeSwipeBack(ctx: ClientContext): void {
   ctx.effect(() => {
-    const narrow = window.matchMedia(PHONE_QUERY)
+    const narrow = window.matchMedia(PHONE_MEDIA_QUERY)
     let start: { x: number; y: number; eligible: boolean } | null = null
 
     const onTouchStart = (event: TouchEvent): void => {

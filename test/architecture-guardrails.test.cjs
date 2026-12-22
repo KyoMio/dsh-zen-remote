@@ -452,6 +452,14 @@ test('③ conversation header selectors share one host slot boundary', () => {
 // does not cancel a second strip painted on the scroll body or app shell.
 const FADE_OWNER = '[data-mobile-view="session"] [data-phase="active"] [data-slot="conversation.header"] header:not([class$="_headerBlank"])::after'
 
+const { PHONE_MEDIA_QUERY } = require('../src/client/sidebar-panels.ts')
+
+function isPhoneMediaParent(parent) {
+  const normalized = parent.trim().replace(/\s+/g, ' ')
+  return /^@media\s*\(\s*max-width\s*:\s*767px\s*\)$/i.test(normalized)
+    || normalized === `@media ${PHONE_MEDIA_QUERY}`
+}
+
 function checkMessageEdges(css, source) {
   const errors = []
   let owners = 0
@@ -463,7 +471,7 @@ function checkMessageEdges(css, source) {
       const where = `${source}: ${sel}`
       if (sel === FADE_OWNER) {
         owners++
-        if (!gradient || !parents.some(p => /^@media\s*\(\s*max-width\s*:\s*767px\s*\)$/i.test(p))) {
+        if (!gradient || !parents.some(isPhoneMediaParent)) {
           errors.push(`${where} 必须在手机断点内绘制渐隐`)
         }
         continue

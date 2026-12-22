@@ -1,12 +1,14 @@
+import { PHONE_MEDIA_QUERY } from '../sidebar-panels.ts'
+
 const cssMod = (local: string): string =>
   `:is([class*="_${local}_"], [class$="_${local}"], [class*="_${local} "])`
 
 const MD = cssMod('markdown')
 const TABLE_SCROLL = cssMod('tableScroll')
 
-export const CONTENT_CSS = `/* ---------- chat markdown content (< 768px) ---------- */
+export const CONTENT_CSS = `/* ---------- chat markdown content (< 768px or landscape phone) ---------- */
 
-@media (max-width: 767px) {
+@media ${PHONE_MEDIA_QUERY} {
   /* Inline code: upstream renders it display:inline-flex — an atomic inline
      box that can never wrap across lines, so one long code span walks off
      the right edge of the screen. Plain inline keeps the background pill
