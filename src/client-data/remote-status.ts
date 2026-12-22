@@ -198,9 +198,10 @@ export function shouldStampBridgeForSession(
   return shouldStampBridgeAttribute(resolveServerStatusView(view, sessionId)?.bridgedPlugins, plugin)
 }
 
-export const BRIDGE_STAMP_PLUGIN = 'dsh-better-sidebar'
-
-export const BRIDGE_STAMP_ATTRIBUTE = `data-zr-bridge-${BRIDGE_STAMP_PLUGIN}`
+/** Build the html-level bridge stamp attribute name for one plugin. */
+export function bridgeStampAttribute(plugin: string): string {
+  return `data-zr-bridge-${plugin}`
+}
 
 /** The locale keys `describeRemoteStatus` needs. */
 export type RemoteStatusTextKey =

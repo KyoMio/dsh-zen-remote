@@ -368,7 +368,6 @@ export const zh = {
   'remoteStatusPeerOfflineClick': '远程节点已离线，无法操作',
   'remoteStatusUnshareFail': '关闭远程失败，请稍后再试',
   'remoteStatusUnshareFailCode': '关闭远程失败（{code}），请稍后再试',
-  'remoteBridgeUnbridgedNote': 'better-sidebar 未在远程会话桥接（服务端未安装、版本不匹配或未允许整机数据），请在主服务端核对插件版本与桥接开关；文件与改动请以会话内消息为准',
   // 远程分组标题的后缀（后台 merge-streams 拿不到界面语言，固定用中文）；
   // 这里登记英文对照，供界面侧需要复述同样状态时使用。
   'remoteGroupOffline': '（离线）',
@@ -1333,7 +1332,6 @@ export const en: Record<MobileNavKey, string> = {
   'remoteStatusPeerOfflineClick': 'Remote peer is offline — nothing to do',
   'remoteStatusUnshareFail': 'Closing the remote failed — try again later',
   'remoteStatusUnshareFailCode': 'Closing the remote failed ({code}) — try again later',
-  'remoteBridgeUnbridgedNote': 'better-sidebar is not bridged for this remote session (missing on server, version mismatch, or consent off) — check plugin version and bridge consent on the host; treat files and changes as session messages only',
   // Remote group title suffixes (the background merger cannot know the UI
   // language and always uses the Chinese forms); the English equivalents
   // live here for UI surfaces that restate the same status.
