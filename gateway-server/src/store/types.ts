@@ -317,6 +317,48 @@ export interface EffectiveUserQuota {
   monthlyRelayUsedBytes: number;
 }
 
+/** 默认组行缺失（损坏库）时的兜底：按当前 system_settings 合成 grp_default 记录 */
+export function buildSyntheticDefaultGroup(settings: SystemSettings): UserGroupRecord {
+  const epoch = new Date(0).toISOString();
+  return {
+    id: DEFAULT_GROUP_ID,
+    code: DEFAULT_GROUP_CODE,
+    name: DEFAULT_GROUP_NAME,
+    description: '',
+    isDefault: true,
+    maxNetworks: settings.maxNetworksPerUser,
+    maxPeersPerNetwork: settings.defaultMaxPeers,
+    relayRateKbps: settings.relayRateKbps,
+    monthlyRelayQuotaBytes: null,
+    createdAt: epoch,
+    updatedAt: epoch,
+  };
+}
+
+/** 组配额是否已到期（<= nowMs）；null 或无法解析的时间戳视为未到期 */
+export function isUserGroupExpired(groupExpiresAt: string | null, nowMs: number): boolean {
+  const expiresMs = groupExpiresAt !== null ? Date.parse(groupExpiresAt) : Number.NaN;
+  return Number.isFinite(expiresMs) && expiresMs <= nowMs;
+}
+
+/**
+ * 有效组解析（两个 store 与管理员用户列表共用同一语义）：
+ * groupExpiresAt 到期（<= nowMs）时跳过登记组改取默认组，isExpiredFallback = true；
+ * 未到期但登记组在 groupById 中缺失时同样回退默认组，isExpiredFallback 保持 false
+ * （只有配额到期才算过期回退）。默认组也缺失时 effectiveGroup 为 undefined，由调用方合成兜底。
+ */
+export function resolveEffectiveGroupFromMap(
+  user: Pick<UserRecord, 'groupId' | 'groupExpiresAt'>,
+  groupById: ReadonlyMap<string, UserGroupRecord>,
+  fallbackDefaultGroup: UserGroupRecord | undefined,
+  nowMs: number,
+): { assigned: UserGroupRecord | null; effectiveGroup: UserGroupRecord | undefined; isExpiredFallback: boolean } {
+  const isExpiredFallback = isUserGroupExpired(user.groupExpiresAt, nowMs);
+  const assigned = groupById.get(user.groupId) ?? null;
+  const effectiveGroup = (!isExpiredFallback ? assigned ?? undefined : undefined) ?? fallbackDefaultGroup;
+  return { assigned, effectiveGroup, isExpiredFallback };
+}
+
 /**
  * 组字段校验（纯函数，两个 store 的 createUserGroup / updateUserGroup 共用）：
  * 违反任一规则直接抛带说明的 Error——这是 API 层的输入校验，不是业务性拒绝（StoreError）。
@@ -803,8 +845,9 @@ export interface GatewayStore {
   /** 默认组抛 cannot-delete-default-group；仍有用户引用抛 group-in-use */
   deleteUserGroup(id: string): Promise<void>;
   /**
-   * 用户的有效配额：登记组不存在或 groupExpiresAt 已到期时回退默认组（isExpiredFallback=true），
-   * 并带出当月（UTC）已用中转字节。用户不存在抛 user-not-found。
+   * 用户的有效配额：登记组不存在时回退默认组（isExpiredFallback=false）；仅 groupExpiresAt
+   * 已到期时回退默认组并置 isExpiredFallback=true。同时带出当月（UTC）已用中转字节。
+   * 用户不存在抛 user-not-found。
    */
   resolveEffectiveUserQuota(userId: string, nowMs?: number): Promise<EffectiveUserQuota>;
   /** 网络属主的有效配额；网络不存在抛 network-not-found */

@@ -4694,4 +4694,79 @@ describe('Slice 2 PeerWsHub live advancedTuning & peerTuning broadcast', () => {
       await store.close();
     }
   });
+
+  test('PeerWsHub all rate entry points scan the limiter window once and never per network', async () => {
+    const store = new SqliteStore();
+    const masterKey = deriveMasterKeyFromSecret('single-pass-rate-test');
+    const now = 60_000;
+    const hub = new PeerWsHub({ store, masterKey, now: () => now, rateTickMs: null, flushMs: null });
+    try {
+      const stubWs = { terminate() {} };
+      hub.conns.set('net-1', new Map([['node-a', { ownerId: 'user-1', state: 'authorized', ws: stubWs }]]));
+      hub.conns.set('net-2', new Map([['node-b', { ownerId: 'user-1', state: 'authorized', ws: stubWs }]]));
+      hub.conns.set('net-zero', new Map([['node-c', { ownerId: 'user-2', state: 'authorized', ws: stubWs }]]));
+      hub.conns.set('net-3', new Map([['node-d', { ownerId: 'user-2', state: 'authorized', ws: stubWs }]]));
+      hub.limiter.tryRelay({ networkId: 'net-1', nodeId: 'node-a', peerNodeId: 'node-x' }, 10_240, 100_000);
+      hub.limiter.tryRelay({ networkId: 'net-2', nodeId: 'node-b', peerNodeId: 'node-y' }, 5_120, 100_000);
+      hub.limiter.tryRelay({ networkId: 'net-3', nodeId: 'node-d', peerNodeId: 'node-z' }, 20_480, 100_000);
+      hub.limiter.tryRelay({ networkId: 'net-offline', nodeId: 'node-off', peerNodeId: 'node-w' }, 4_096, 100_000);
+
+      const unsubscribe = [
+        hub.subscribe('net-1', () => {}),
+        hub.subscribe('net-2', () => {}),
+        hub.subscribe('net-zero', () => {}),
+      ];
+      const baseline = hub.limiter.snapshotAllNetworkRates();
+      for (const id of ['net-1', 'net-2', 'net-zero']) {
+        hub.lastPublishedKbps.set(id, baseline.get(id) ?? 0);
+      }
+
+      const origSnapshotAll = hub.limiter.snapshotAllNetworkRates.bind(hub.limiter);
+      const origLiveByNetwork = hub.limiter.liveRelayKbpsByNetwork.bind(hub.limiter);
+      let snapshotAllCalls = 0;
+      let liveByNetworkCalls = 0;
+      hub.limiter.snapshotAllNetworkRates = () => {
+        snapshotAllCalls += 1;
+        return origSnapshotAll();
+      };
+      hub.limiter.liveRelayKbpsByNetwork = (networkId) => {
+        liveByNetworkCalls += 1;
+        return origLiveByNetwork(networkId);
+      };
+      const resetCounters = () => {
+        snapshotAllCalls = 0;
+        liveByNetworkCalls = 0;
+      };
+      const assertSinglePass = (label) => {
+        assert.equal(snapshotAllCalls, 1, `${label} must call snapshotAllNetworkRates once`);
+        assert.equal(liveByNetworkCalls, 0, `${label} must not call liveRelayKbpsByNetwork per network`);
+      };
+
+      const expectedUser1 = (baseline.get('net-1') ?? 0) + (baseline.get('net-2') ?? 0);
+      const expectedTotal = expectedUser1 + (baseline.get('net-3') ?? 0);
+
+      resetCounters();
+      assert.equal(hub.getRelayKbpsByUser('user-1'), expectedUser1);
+      assertSinglePass('getRelayKbpsByUser');
+
+      resetCounters();
+      assert.equal(hub.getTotalLiveRelayKbps(), expectedTotal);
+      assertSinglePass('getTotalLiveRelayKbps');
+
+      resetCounters();
+      const snapshot = hub.snapshotRuntimeStats();
+      assert.equal(snapshot.totalLiveRelayKbps, expectedTotal);
+      assert.equal(snapshot.relayKbpsByUser.get('user-1'), expectedUser1);
+      assertSinglePass('snapshotRuntimeStats');
+
+      resetCounters();
+      hub.tickRates();
+      assertSinglePass('tickRates');
+
+      for (const unsub of unsubscribe) unsub();
+    } finally {
+      await hub.close();
+      await store.close();
+    }
+  });
 });

@@ -1223,7 +1223,13 @@ function runTestChild(mode, schema, deadlineMs) {
     assert.equal(emptyStats.size, 0);
 
     const sumBefore = await store.sumCumulativeRelayBytes();
-    assert.ok(sumBefore >= 357, `expected cumulative relay bytes >= 357, got ${sumBefore}`);
+    const ym = new Date().toISOString().slice(0, 7);
+    const usageBefore = (await store.listMonthlyRelayUsage(ym)).get(net.ownerId) ?? 0;
+    const delta = 1_234;
+    await store.flushMemberTelemetry([
+      { networkId: net.id, nodeId: '51aaaaaa', relayBytesDelta: delta, lastSeenAt: `${ym}-15T00:00:00.000Z` },
+    ]);
+    assert.equal((await store.sumCumulativeRelayBytes()) - sumBefore, delta);
 
     const ownerCounts = await store.countNetworksByOwner();
     assert.ok((ownerCounts.get(net.ownerId) ?? 0) >= 1);
@@ -1232,8 +1238,7 @@ function runTestChild(mode, schema, deadlineMs) {
     assert.deepEqual(memberStats.get(net.id), { totalDevices: 2, pendingCount: 0 });
     assert.equal(memberStats.get('non-existent-net'), undefined);
 
-    const ym = new Date().toISOString().slice(0, 7);
     const usage = await store.listMonthlyRelayUsage(ym);
-    assert.ok((usage.get(net.ownerId) ?? 0) >= 357);
+    assert.equal((usage.get(net.ownerId) ?? 0) - usageBefore, delta);
   });
 });

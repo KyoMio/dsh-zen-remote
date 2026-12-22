@@ -2543,13 +2543,20 @@ export class PeerWsHub {
 
   /** 3s 速率跳动：每网总速率与上次推送值不同才推（恒零不推） */
   private tickRates(): void {
+    if (this.subscribers.size === 0) return;
+    const ratesByNetwork = this.limiter.snapshotAllNetworkRates();
     for (const networkId of this.subscribers.keys()) {
-      const total = this.limiter.liveRelayKbpsByNetwork(networkId);
+      const total = this.networkLiveRelayKbps(networkId, ratesByNetwork.get(networkId) ?? 0);
       const last = this.lastPublishedKbps.get(networkId);
       if (last !== undefined && Math.abs(total - last) < 1e-9) continue;
       this.lastPublishedKbps.set(networkId, total);
       void this.publishTopology(networkId);
     }
+  }
+
+  /** 单网实时中转速率唯一取数点：所有对外速率查询与快照都经此，扩展/替换只需改这里 */
+  private networkLiveRelayKbps(networkId: string, precomputedPrimaryKbps?: number): number {
+    return precomputedPrimaryKbps ?? this.limiter.liveRelayKbpsByNetwork(networkId);
   }
 
   /** Check if a peer currently holds an authorized active WS connection. */
@@ -2666,18 +2673,22 @@ export class PeerWsHub {
   }
 
   getRelayKbpsByUser(userId: string): number {
+    if (this.conns.size === 0) return 0;
+    const ratesByNetwork = this.limiter.snapshotAllNetworkRates();
     let total = 0;
     for (const [networkId, net] of this.conns) {
       const owned = [...net.values()].some((conn) => conn.ownerId === userId);
-      if (owned) total += this.limiter.liveRelayKbpsByNetwork(networkId);
+      if (owned) total += this.networkLiveRelayKbps(networkId, ratesByNetwork.get(networkId) ?? 0);
     }
     return total;
   }
 
   getTotalLiveRelayKbps(): number {
+    if (this.conns.size === 0) return 0;
+    const ratesByNetwork = this.limiter.snapshotAllNetworkRates();
     let total = 0;
     for (const networkId of this.conns.keys()) {
-      total += this.limiter.liveRelayKbpsByNetwork(networkId);
+      total += this.networkLiveRelayKbps(networkId, ratesByNetwork.get(networkId) ?? 0);
     }
     return total;
   }
@@ -2690,7 +2701,7 @@ export class PeerWsHub {
     const onlineByUser = new Map<string, number>();
     const relayKbpsByUser = new Map<string, number>();
     for (const [networkId, net] of this.conns) {
-      const networkRate = ratesByNetwork.get(networkId) ?? 0;
+      const networkRate = this.networkLiveRelayKbps(networkId, ratesByNetwork.get(networkId) ?? 0);
       totalLiveRelayKbps += networkRate;
       let firstOwner: string | null = null;
       let ownersForNet: Set<string> | null = null;

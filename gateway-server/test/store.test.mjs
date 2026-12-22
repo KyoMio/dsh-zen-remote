@@ -25,7 +25,15 @@ import {
   mergeAndValidateAdvancedTuning,
   parseStoredAdvancedTuning,
 } from '../dist/store/advanced-tuning.js';
-import { decideJoinAttempt, StoreError } from '../dist/store/types.js';
+import {
+  DEFAULT_GROUP_CODE,
+  DEFAULT_GROUP_ID,
+  DEFAULT_GROUP_NAME,
+  buildSyntheticDefaultGroup,
+  decideJoinAttempt,
+  resolveEffectiveGroupFromMap,
+  StoreError,
+} from '../dist/store/types.js';
 import { gatewayLeaveMessage, verifyGatewayLeaveSignature } from '../dist/peer-hub/peer-crypto.js';
 import { TENANT_HASH } from './helpers/fixtures.mjs';
 import { exerciseRelayLedger } from './helpers/relay-ledger.mjs';
@@ -2073,6 +2081,126 @@ describe('GatewayStore batch aggregate methods', () => {
     }
   });
 
+  test('SqliteStore sumCumulativeRelayBytes and listMonthlyRelayUsage handle totals >= 2^53 without ERR_OUT_OF_RANGE', async () => {
+    const store = new SqliteStore({ seed: { allowSignup: false, maxNetworksPerUser: 10, defaultMaxPeers: 16, relayRateKbps: 4096 } });
+    try {
+      const owner = await store.createUser({ email: 'bigint-owner@local', passwordHash: TENANT_HASH, role: 'user' });
+      const n1 = await store.createNetwork({ ownerId: owner.id, name: 'big-1', admissionMode: 'key', joinKeyEnc: 'k1', maxPeers: 4 });
+      const n2 = await store.createNetwork({ ownerId: owner.id, name: 'big-2', admissionMode: 'key', joinKeyEnc: 'k2', maxPeers: 4 });
+      await store.upsertMemberJoinAttempt({
+        networkId: n1.id,
+        nodeId: 'a1000001',
+        publicKeyHex: 'ab'.repeat(32),
+        joinKeyMatched: true,
+        verifiedJoinKeyEnc: n1.joinKeyEnc,
+      });
+      await store.upsertMemberJoinAttempt({
+        networkId: n2.id,
+        nodeId: 'a2000002',
+        publicKeyHex: 'ac'.repeat(32),
+        joinKeyMatched: true,
+        verifiedJoinKeyEnc: n2.joinKeyEnc,
+      });
+      await store.flushMemberTelemetry([
+        { networkId: n1.id, nodeId: 'a1000001', relayBytesDelta: 2 ** 52, lastSeenAt: '2026-12-10T00:00:00.000Z' },
+        { networkId: n2.id, nodeId: 'a2000002', relayBytesDelta: 2 ** 52, lastSeenAt: '2026-12-11T00:00:00.000Z' },
+      ]);
+      assert.equal(await store.sumCumulativeRelayBytes(), 2 ** 53);
+      assert.equal((await store.listMonthlyRelayUsage('2026-12')).get(owner.id), 2 ** 53);
+      assert.equal(await store.getMonthlyRelayUsage(owner.id, '2026-12'), 2 ** 53);
+      const quota = await store.resolveEffectiveUserQuota(owner.id, Date.parse('2026-12-15T00:00:00.000Z'));
+      assert.equal(quota.monthlyRelayUsedBytes, 2 ** 53);
+    } finally {
+      await store.close();
+    }
+  });
+
+  test('SqliteStore reserveRelayLease handles reserved SUM(outstanding_bytes) >= 2^53 without ERR_OUT_OF_RANGE', async () => {
+    const store = new SqliteStore({ seed: { allowSignup: false, maxNetworksPerUser: 10, defaultMaxPeers: 16, relayRateKbps: 4096 } });
+    try {
+      const nowMs = Date.parse('2026-12-15T00:00:00.000Z');
+      const yearMonth = '2026-12';
+      const big = 2 ** 52;
+      const insertLease = store.db.prepare(
+        `INSERT INTO relay_byte_leases
+           (lease_id, relay_id, network_id, owner_id, year_month, requested_bytes, granted_bytes, outstanding_bytes, expires_at_ms, closed)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+      );
+
+      const admin = await store.createUser({ email: 'lease-admin@local', passwordHash: TENANT_HASH, role: 'admin' });
+      const adminNet = await store.createNetwork({ ownerId: admin.id, name: 'lease-admin-net', admissionMode: 'manual', joinKeyEnc: '', maxPeers: 4 });
+      insertLease.run('lease-a1', 'relay-1', adminNet.id, admin.id, yearMonth, big, big, big, nowMs + 30_000);
+      insertLease.run('lease-a2', 'relay-1', adminNet.id, admin.id, yearMonth, big, big, big, nowMs + 30_000);
+
+      const granted = await store.reserveRelayLease(
+        { leaseId: 'lease-a3', relayId: 'relay-1', networkId: adminNet.id, bytes: 1024 },
+        nowMs,
+      );
+      assert.equal(granted?.bytes, 1024);
+      const adminTotals = await store.getRelayLedgerTotals(admin.id, yearMonth);
+      assert.equal(adminTotals.reservedBytes, 2 ** 53 + 1024);
+
+      const capped = await store.createUserGroup({
+        code: 'leasecapped',
+        name: 'Lease Capped',
+        maxNetworks: 10,
+        maxPeersPerNetwork: 8,
+        relayRateKbps: 4096,
+        monthlyRelayQuotaBytes: 4096,
+      });
+      const member = await store.createUser({ email: 'lease-member@local', passwordHash: TENANT_HASH, role: 'user', groupId: capped.id });
+      const memberNet = await store.createNetwork({ ownerId: member.id, name: 'lease-member-net', admissionMode: 'manual', joinKeyEnc: '', maxPeers: 4 });
+      insertLease.run('lease-m1', 'relay-2', memberNet.id, member.id, yearMonth, big, big, big, nowMs + 30_000);
+      insertLease.run('lease-m2', 'relay-2', memberNet.id, member.id, yearMonth, big, big, big, nowMs + 30_000);
+      const denied = await store.reserveRelayLease(
+        { leaseId: 'lease-m3', relayId: 'relay-2', networkId: memberNet.id, bytes: 1024 },
+        nowMs,
+      );
+      assert.equal(denied, null);
+      assert.equal((await store.getRelayLedgerTotals(member.id, yearMonth)).reservedBytes, 2 ** 53);
+    } finally {
+      await store.close();
+    }
+  });
+
+  test('SqliteStore countNetworkMemberStats merges 505 unique networks across 500-row chunks and deduplicates ids', async () => {
+    const store = new SqliteStore({ seed: { allowSignup: false, maxNetworksPerUser: 10, defaultMaxPeers: 16, relayRateKbps: 4096 } });
+    try {
+      const owner = await store.createUser({ email: 'chunk-owner@local', passwordHash: TENANT_HASH, role: 'user' });
+      const total = 505;
+      const ids = Array.from({ length: total }, (_, i) => `net${String(i).padStart(4, '0')}`);
+      const createdAt = '2026-12-01T00:00:00.000Z';
+      const insertNetwork = store.db.prepare(
+        'INSERT INTO networks (id, owner_id, name, admission_mode, join_key_enc, max_peers, peer_direct_max_rtt_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      );
+      const insertMember = store.db.prepare(
+        "INSERT INTO network_members (network_id, node_id, status, public_key_hex, nat_type, cumulative_relay_bytes, created_at) VALUES (?, ?, ?, ?, 'unknown', 0, ?)",
+      );
+      for (let i = 0; i < total; i++) {
+        const id = ids[i];
+        insertNetwork.run(id, owner.id, `chunk-net-${i}`, 'key', 'k', 8, 300, createdAt);
+        insertMember.run(id, 'node0001', 'authorized', 'ab'.repeat(32), createdAt);
+        if (i === 0) insertMember.run(id, 'node0002', 'paused', 'cd'.repeat(32), createdAt);
+        if (i === total - 1) {
+          insertMember.run(id, 'node0002', 'authorized', 'ce'.repeat(32), createdAt);
+          insertMember.run(id, 'node0003', 'pending', 'cf'.repeat(32), createdAt);
+        }
+      }
+      const requested = [...ids, ids[0], ids[250], ids[total - 1]];
+      const stats = await store.countNetworkMemberStats(requested);
+      assert.equal(stats.size, total);
+      for (const id of ids) {
+        assert.ok(stats.has(id), `missing stats for ${id}`);
+      }
+      assert.deepEqual(stats.get(ids[0]), { totalDevices: 2, pendingCount: 0 });
+      assert.deepEqual(stats.get(ids[499]), { totalDevices: 1, pendingCount: 0 });
+      assert.deepEqual(stats.get(ids[500]), { totalDevices: 1, pendingCount: 0 });
+      assert.deepEqual(stats.get(ids[total - 1]), { totalDevices: 2, pendingCount: 1 });
+    } finally {
+      await store.close();
+    }
+  });
+
   test('PgStore batch aggregate SQL contracts, empty-list short-circuit, and numeric parsing', async () => {
     const calls = [];
     const store = new PgStore(async (sql, params = []) => {
@@ -2110,5 +2238,162 @@ describe('GatewayStore batch aggregate methods', () => {
     assert.equal(stats.get('n2'), undefined);
     const lastCall = calls.at(-1);
     assert.deepEqual(lastCall.params, [['n1', 'n2']], 'duplicate networkIds are deduplicated');
+  });
+});
+
+describe('buildSyntheticDefaultGroup and resolveEffectiveGroupFromMap', () => {
+  const epoch = new Date(0).toISOString();
+  const settings = { allowSignup: false, maxNetworksPerUser: 4, defaultMaxPeers: 6, relayRateKbps: 512 };
+  const defaultGroup = {
+    id: DEFAULT_GROUP_ID,
+    code: DEFAULT_GROUP_CODE,
+    name: DEFAULT_GROUP_NAME,
+    description: '默认组',
+    isDefault: true,
+    maxNetworks: 4,
+    maxPeersPerNetwork: 6,
+    relayRateKbps: 512,
+    monthlyRelayQuotaBytes: null,
+    createdAt: epoch,
+    updatedAt: epoch,
+  };
+  const vipGroup = {
+    ...defaultGroup,
+    id: 'grp_vip000000000000',
+    code: 'vip',
+    name: 'VIP',
+    isDefault: false,
+    maxNetworks: 20,
+    maxPeersPerNetwork: 16,
+    relayRateKbps: 4096,
+  };
+  const T0 = Date.parse('2026-11-01T00:00:00.000Z');
+
+  test('buildSyntheticDefaultGroup maps quota settings and fixed epoch timestamps', () => {
+    assert.deepEqual(buildSyntheticDefaultGroup(settings), {
+      id: DEFAULT_GROUP_ID,
+      code: DEFAULT_GROUP_CODE,
+      name: DEFAULT_GROUP_NAME,
+      description: '',
+      isDefault: true,
+      maxNetworks: 4,
+      maxPeersPerNetwork: 6,
+      relayRateKbps: 512,
+      monthlyRelayQuotaBytes: null,
+      createdAt: epoch,
+      updatedAt: epoch,
+    });
+  });
+
+  test('resolveEffectiveGroupFromMap keeps assigned group when not expired and present', () => {
+    const groupById = new Map([['grp_vip000000000000', vipGroup], [DEFAULT_GROUP_ID, defaultGroup]]);
+    const result = resolveEffectiveGroupFromMap(
+      { groupId: vipGroup.id, groupExpiresAt: '2026-11-02T00:00:00.000Z' },
+      groupById,
+      defaultGroup,
+      T0,
+    );
+    assert.deepEqual(result, { assigned: vipGroup, effectiveGroup: vipGroup, isExpiredFallback: false });
+  });
+
+  test('resolveEffectiveGroupFromMap falls back to default group on expiration boundary', () => {
+    const groupById = new Map([[vipGroup.id, vipGroup], [DEFAULT_GROUP_ID, defaultGroup]]);
+    const atExpiry = resolveEffectiveGroupFromMap(
+      { groupId: vipGroup.id, groupExpiresAt: '2026-11-01T00:00:00.000Z' },
+      groupById,
+      defaultGroup,
+      T0,
+    );
+    assert.deepEqual(atExpiry, { assigned: vipGroup, effectiveGroup: defaultGroup, isExpiredFallback: true });
+    const afterExpiry = resolveEffectiveGroupFromMap(
+      { groupId: vipGroup.id, groupExpiresAt: '2026-10-31T23:59:59.999Z' },
+      groupById,
+      defaultGroup,
+      T0,
+    );
+    assert.deepEqual(afterExpiry, { assigned: vipGroup, effectiveGroup: defaultGroup, isExpiredFallback: true });
+  });
+
+  test('resolveEffectiveGroupFromMap treats unparsable expiration as non-expired', () => {
+    const groupById = new Map([[vipGroup.id, vipGroup], [DEFAULT_GROUP_ID, defaultGroup]]);
+    const result = resolveEffectiveGroupFromMap({ groupId: vipGroup.id, groupExpiresAt: 'not-a-date' }, groupById, defaultGroup, T0);
+    assert.deepEqual(result, { assigned: vipGroup, effectiveGroup: vipGroup, isExpiredFallback: false });
+  });
+
+  test('resolveEffectiveGroupFromMap falls back when assigned group is missing without expired flag', () => {
+    const groupById = new Map([[DEFAULT_GROUP_ID, defaultGroup]]);
+    const result = resolveEffectiveGroupFromMap(
+      { groupId: 'grp_missing00000000', groupExpiresAt: '2026-11-02T00:00:00.000Z' },
+      groupById,
+      defaultGroup,
+      T0,
+    );
+    assert.deepEqual(result, { assigned: null, effectiveGroup: defaultGroup, isExpiredFallback: false });
+  });
+
+  test('resolveEffectiveGroupFromMap returns undefined effectiveGroup when default group is missing too', () => {
+    const result = resolveEffectiveGroupFromMap(
+      { groupId: 'grp_missing00000000', groupExpiresAt: null },
+      new Map(),
+      undefined,
+      T0,
+    );
+    assert.deepEqual(result, { assigned: null, effectiveGroup: undefined, isExpiredFallback: false });
+  });
+
+  test('resolveEffectiveGroupFromMap matches SqliteStore.resolveEffectiveUserQuota across branches', async () => {
+    const store = new SqliteStore({ seed: settings });
+    try {
+      const vip = await store.createUserGroup({
+        code: 'vip',
+        name: 'VIP',
+        maxNetworks: 20,
+        maxPeersPerNetwork: 16,
+        relayRateKbps: 4096,
+      });
+      const user = await store.createUser({ email: 'map-match@local', passwordHash: 'h', role: 'user', groupId: vip.id });
+      const groups = await store.listUserGroups();
+      const groupById = new Map(groups.map((g) => [g.id, g]));
+      const fallback = groups.find((g) => g.isDefault);
+
+      await store.updateUserByAdmin(user.id, { groupExpiresAt: '2026-11-02T00:00:00.000Z' });
+      const activeQuota = await store.resolveEffectiveUserQuota(user.id, T0);
+      const activeMap = resolveEffectiveGroupFromMap(await store.findUserById(user.id), groupById, fallback, T0);
+      assert.equal(activeMap.effectiveGroup.id, activeQuota.group.id);
+      assert.equal(activeMap.isExpiredFallback, activeQuota.isExpiredFallback);
+      assert.equal(activeMap.isExpiredFallback, false);
+
+      const expiredAt = Date.parse('2026-11-02T00:00:01.000Z');
+      const expiredQuota = await store.resolveEffectiveUserQuota(user.id, expiredAt);
+      const expiredMap = resolveEffectiveGroupFromMap(await store.findUserById(user.id), groupById, fallback, expiredAt);
+      assert.equal(expiredMap.effectiveGroup.id, expiredQuota.group.id);
+      assert.equal(expiredMap.effectiveGroup.code, 'default');
+      assert.equal(expiredMap.isExpiredFallback, expiredQuota.isExpiredFallback);
+      assert.equal(expiredMap.isExpiredFallback, true);
+
+      await store.updateUserByAdmin(user.id, { groupExpiresAt: '2026-11-02T00:00:00.000Z' });
+      store.db.prepare('UPDATE users SET group_id = ? WHERE id = ?').run('grp_missing00000000', user.id);
+      const missingQuota = await store.resolveEffectiveUserQuota(user.id, T0);
+      const missingMap = resolveEffectiveGroupFromMap(await store.findUserById(user.id), groupById, fallback, T0);
+      assert.equal(missingMap.effectiveGroup.id, missingQuota.group.id);
+      assert.equal(missingMap.isExpiredFallback, missingQuota.isExpiredFallback);
+      assert.equal(missingMap.isExpiredFallback, false);
+    } finally {
+      await store.close();
+    }
+  });
+
+  test('SqliteStore synthetic default group fallback equals buildSyntheticDefaultGroup', async () => {
+    const store = new SqliteStore({ seed: settings });
+    try {
+      store.db.prepare('DELETE FROM user_groups').run();
+      const user = await store.createUser({ email: 'no-groups@local', passwordHash: 'h', role: 'user' });
+      assert.equal(user.groupId, DEFAULT_GROUP_ID);
+      const quota = await store.resolveEffectiveUserQuota(user.id, T0);
+      assert.deepEqual(quota.group, buildSyntheticDefaultGroup(await store.getSettings()));
+      assert.equal(quota.isExpiredFallback, false);
+    } finally {
+      await store.close();
+    }
   });
 });

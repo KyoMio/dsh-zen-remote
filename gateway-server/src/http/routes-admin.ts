@@ -14,10 +14,10 @@ import { renderSmtpTestEmail } from '../mail/templates.js';
 import type { MailLocale } from '../mail/templates.js';
 import { generatePassword, hashPassword } from '../master-key.js';
 import {
-  DEFAULT_GROUP_CODE,
   DEFAULT_GROUP_ID,
-  DEFAULT_GROUP_NAME,
+  buildSyntheticDefaultGroup,
   currentUtcYearMonth,
+  resolveEffectiveGroupFromMap,
   validateGroupInput,
 } from '../store/types.js';
 import { normalizeBaseDomain } from '../pwa-tunnel/domain.js';
@@ -847,21 +847,7 @@ async function handleListUsers(ctx: RouteContext): Promise<void> {
   let syntheticDefaultGroup: UserGroupRecord | undefined;
   const getSyntheticDefaultGroup = async (): Promise<UserGroupRecord> => {
     if (syntheticDefaultGroup === undefined) {
-      const settings = await ctx.store.getSettings();
-      const epoch = new Date(0).toISOString();
-      syntheticDefaultGroup = {
-        id: DEFAULT_GROUP_ID,
-        code: DEFAULT_GROUP_CODE,
-        name: DEFAULT_GROUP_NAME,
-        description: '',
-        isDefault: true,
-        maxNetworks: settings.maxNetworksPerUser,
-        maxPeersPerNetwork: settings.defaultMaxPeers,
-        relayRateKbps: settings.relayRateKbps,
-        monthlyRelayQuotaBytes: null,
-        createdAt: epoch,
-        updatedAt: epoch,
-      };
+      syntheticDefaultGroup = buildSyntheticDefaultGroup(await ctx.store.getSettings());
     }
     return syntheticDefaultGroup;
   };
@@ -869,13 +855,9 @@ async function handleListUsers(ctx: RouteContext): Promise<void> {
   const runtimeSnapshot = ctx.runtime.snapshotRuntimeStats?.();
   const rows: Array<Record<string, unknown>> = [];
   for (const user of users) {
-    const expiresMs = user.groupExpiresAt !== null ? Date.parse(user.groupExpiresAt) : Number.NaN;
-    const isExpiredFallback = Number.isFinite(expiresMs) && expiresMs <= nowMs;
-    const assigned = groupById.get(user.groupId) ?? null;
-    const effectiveGroup =
-      (!isExpiredFallback ? assigned ?? undefined : undefined) ??
-      fallbackDefaultGroup ??
-      (await getSyntheticDefaultGroup());
+    const resolved = resolveEffectiveGroupFromMap(user, groupById, fallbackDefaultGroup, nowMs);
+    const { assigned, isExpiredFallback } = resolved;
+    const effectiveGroup = resolved.effectiveGroup ?? (await getSyntheticDefaultGroup());
     rows.push(
       formatAdminUserRow({
         user,
