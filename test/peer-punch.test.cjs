@@ -2860,3 +2860,241 @@ test('probeStunNatType resolves to cone when interfaces throws ERR_SYSTEM_ERROR'
   }
   assert.deepEqual(uncaught, [])
 })
+
+async function waitForCondition(predicate, label, ms = 2000) {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await sleep(5)
+  }
+  assert.ok(predicate(), `${label} within ${ms}ms`)
+}
+
+test('PeerPunchManager recovers owned IPv4 socket on fatal error, handles bind failure, and suppresses callback after close', async (t) => {
+  const waitFor = waitForCondition
+  let now = 0
+  const clock = {
+    now: () => now,
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (handle) => clearTimeout(handle),
+  }
+  const recovered = []
+  const origCreateSocket = dgram.createSocket.bind(dgram)
+  let nextReplacementMode = 'real'
+  let delayedSocket = null
+
+  class ControlledUdpSocket extends EventEmitter {
+    constructor(port) {
+      super()
+      this._port = 0
+      this._assignedPort = port
+      this.closed = false
+      this.unreffed = false
+      this.bindArgs = null
+    }
+    unref() { this.unreffed = true; return this }
+    address() {
+      if (this._port <= 0) throw new Error('not bound')
+      return { address: '127.0.0.1', port: this._port }
+    }
+    bind(opts) {
+      this.bindArgs = opts
+      if (nextReplacementMode === 'bind-error') {
+        nextReplacementMode = 'real'
+        process.nextTick(() => {
+          this.emit('error', Object.assign(new Error('bind failed'), { code: 'EADDRNOTAVAIL' }))
+        })
+      } else if (nextReplacementMode === 'delayed') {
+        nextReplacementMode = 'real'
+        delayedSocket = this
+      } else {
+        process.nextTick(() => {
+          this._port = this._assignedPort
+          this.emit('listening')
+        })
+      }
+    }
+    send() {}
+    close() { this.closed = true }
+  }
+
+  t.mock.method(dgram, 'createSocket', (opts) => {
+    if (nextReplacementMode !== 'real') {
+      return new ControlledUdpSocket(54321)
+    }
+    return origCreateSocket(opts)
+  })
+
+  const mgr = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: generatePeerIdentity(),
+    socket6: null,
+    bindHost: '127.0.0.1',
+    clock,
+    onSocketRecovered: (family) => recovered.push(family),
+  })
+  t.after(() => mgr.close())
+  await mgr.ready()
+
+  const first = mgr.getPrimarySocket()
+  const firstPort = first.address().port
+  assert.ok(firstPort > 0)
+
+  // First fatal error at clock.now() === 0 must recover immediately
+  first.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
+  await waitFor(() => recovered.length === 1, 'initial IPv4 recovery')
+  assert.deepEqual(recovered, [4])
+  const second = mgr.getPrimarySocket()
+  assert.notEqual(second, first)
+  assert.ok(second.address().port > 0 && second.address().port !== firstPort)
+
+  // Within 1000ms cooldown, another fatal error is ignored
+  second.emit('error', Object.assign(new Error('net unreachable'), { code: 'ENETUNREACH' }))
+  await sleep(30)
+  assert.equal(mgr.getPrimarySocket(), second)
+  assert.deepEqual(recovered, [4])
+
+  // Async bind error on replacement clears recoveringSocket so future recovery is not locked
+  now += 1_000
+  nextReplacementMode = 'bind-error'
+  second.emit('error', Object.assign(new Error('net unreachable'), { code: 'ENETUNREACH' }))
+  await waitFor(() => mgr.getPrimarySocket() !== second && mgr.getPrimarySocket().closed === true, 'failed replacement closed')
+  assert.deepEqual(recovered, [4])
+
+  const failedReplacement = mgr.getPrimarySocket()
+  now += 1_000
+  failedReplacement.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
+  await waitFor(() => recovered.length === 2, 'subsequent recovery after bind error')
+  assert.deepEqual(recovered, [4, 4])
+  const third = mgr.getPrimarySocket()
+  assert.notEqual(third, failedReplacement)
+  assert.ok(third.address().port > 0)
+
+  // Closing during in-flight recovery suppresses late listening callback
+  now += 1_000
+  nextReplacementMode = 'delayed'
+  third.emit('error', Object.assign(new Error('invalid'), { code: 'EINVAL' }))
+  assert.ok(delayedSocket !== null)
+  assert.equal(delayedSocket.unreffed, true)
+  mgr.close()
+  delayedSocket._port = delayedSocket._assignedPort
+  delayedSocket.emit('listening')
+  assert.deepEqual(recovered, [4, 4])
+})
+
+test('PeerPunchManager recovers owned IPv6 socket6 on fatal error with 1000ms cooldown and onSocketRecovered(6)', async (t) => {
+  const waitFor = waitForCondition
+  let now = 5_000
+  const clock = {
+    now: () => now,
+    setTimeout: (fn, ms) => setTimeout(fn, ms),
+    clearTimeout: (handle) => clearTimeout(handle),
+  }
+  const recovered = []
+  const ipv6Sockets = []
+  let nextIpv6BindError = false
+  let nextIpv6Port = 41001
+
+  class FakeIpv6Socket extends EventEmitter {
+    constructor(opts, port) {
+      super()
+      this.createOpts = opts
+      this._assignedPort = port
+      this._port = 0
+      this.closed = false
+      this.unreffed = false
+      this.bindOpts = null
+    }
+    unref() { this.unreffed = true; return this }
+    address() {
+      if (this._port <= 0) throw new Error('not bound')
+      return { address: '::', port: this._port, family: 'IPv6' }
+    }
+    bind(opts) {
+      this.bindOpts = opts
+      if (nextIpv6BindError) {
+        nextIpv6BindError = false
+        process.nextTick(() => {
+          this.emit('error', Object.assign(new Error('v6 bind error'), { code: 'EADDRNOTAVAIL' }))
+        })
+        return
+      }
+      process.nextTick(() => {
+        this._port = this._assignedPort
+        this.emit('listening')
+      })
+    }
+    send() {}
+    close() { this.closed = true }
+  }
+
+  const origCreateSocket = dgram.createSocket.bind(dgram)
+  t.mock.method(dgram, 'createSocket', (opts) => {
+    if (opts && typeof opts === 'object' && opts.type === 'udp6') {
+      const sock = new FakeIpv6Socket(opts, nextIpv6Port++)
+      ipv6Sockets.push(sock)
+      return sock
+    }
+    return origCreateSocket(opts)
+  })
+
+  const interfaces = () => ({
+    en0: [
+      { address: '192.168.1.10', family: 'IPv4', internal: false },
+      { address: 'fd00::10', family: 'IPv6', internal: false },
+    ],
+  })
+
+  const mgr = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: generatePeerIdentity(),
+    bindHost: '127.0.0.1',
+    enableIpv6: true,
+    clock,
+    interfaces,
+    onSocketRecovered: (family) => recovered.push(family),
+  })
+  t.after(() => mgr.close())
+  await mgr.ready()
+
+  assert.equal(ipv6Sockets.length, 1)
+  const first6 = ipv6Sockets[0]
+  assert.deepEqual(first6.createOpts, { type: 'udp6', ipv6Only: true })
+  assert.equal(first6.unreffed, true)
+  assert.deepEqual(first6.bindOpts, { port: 0, address: '::' })
+  assert.ok(mgr.lanEndpoints().includes('[fd00::10]:41001'))
+
+  // Fatal error recovers socket6, updates LAN endpoints, and fires onSocketRecovered(6)
+  first6.emit('error', Object.assign(new Error('net unreachable'), { code: 'ENETUNREACH' }))
+  await waitFor(() => recovered.length === 1, 'IPv6 socket recovery')
+  assert.deepEqual(recovered, [6])
+  assert.equal(first6.closed, true)
+  assert.equal(ipv6Sockets.length, 2)
+  const second6 = ipv6Sockets[1]
+  assert.deepEqual(second6.createOpts, { type: 'udp6', ipv6Only: true })
+  assert.equal(second6.unreffed, true)
+  assert.deepEqual(second6.bindOpts, { port: 0, address: '::' })
+  assert.ok(mgr.lanEndpoints().includes('[fd00::10]:41002'))
+
+  // Within 1000ms cooldown, another fatal error does not recreate socket6
+  now += 500
+  second6.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
+  await sleep(30)
+  assert.equal(ipv6Sockets.length, 2)
+  assert.deepEqual(recovered, [6])
+
+  // Async bind failure clears recoveringSocket6 so recovery still works after next cooldown
+  now += 500
+  nextIpv6BindError = true
+  second6.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
+  await waitFor(() => ipv6Sockets.length === 3 && ipv6Sockets[2].closed === true, 'failed v6 replacement closed')
+  assert.deepEqual(recovered, [6])
+
+  now += 1_000
+  ipv6Sockets[2].emit('error', Object.assign(new Error('addr not avail'), { code: 'EADDRNOTAVAIL' }))
+  await waitFor(() => recovered.length === 2, 'IPv6 recovery after bind error')
+  assert.deepEqual(recovered, [6, 6])
+  assert.equal(ipv6Sockets.length, 4)
+  assert.ok(mgr.lanEndpoints().includes('[fd00::10]:41004'))
+})
+
