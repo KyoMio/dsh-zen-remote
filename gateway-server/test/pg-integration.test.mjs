@@ -1423,6 +1423,10 @@ function runTestChild(mode, schema, deadlineMs) {
         { networkId: net.id, nodeId: '51aaaaaa', relayBytesDelta: 50 },
         { networkId: net.id, nodeId: '52aaaaaa', relayBytesDelta: 7, natType: 'bogus' },
       ]),
+      (err) => {
+        assert.equal(err.code, '23514', 'NAT CHECK 失败应为 PostgreSQL check_violation (23514)');
+        return true;
+      },
     );
     const afterFail = await store.listMembers(net.id);
     assert.equal(
@@ -1441,6 +1445,329 @@ function runTestChild(mode, schema, deadlineMs) {
     assert.equal(afterRetry.find((m) => m.nodeId === '52aaaaaa').cumulativeRelayBytes, b0 + 7);
   });
 
+  test('批量遥测：重复成员合并、COALESCE 保留空值、跨月/多网络月度累计、缺失网络与已单独结算增量', { timeout: 30_000 }, async () => {
+    const net2 = await store.createNetwork({
+      ownerId: adminId,
+      name: 'pc19-telemetry-2',
+      admissionMode: 'key',
+      joinKeyEnc: enc('pc19-k2'),
+      maxPeers: 4,
+    });
+    const joined2 = await store.upsertMemberJoinAttempt({
+      verifiedJoinKeyEnc: net2.joinKeyEnc,
+      networkId: net2.id,
+      nodeId: '53aaaaaa',
+      name: 'node-53aaaaaa',
+      publicKeyHex: '53aaaaaa' + 'a'.repeat(56),
+      joinKeyMatched: true,
+    });
+    assert.equal(joined2.status, 'authorized');
+
+    const beforeRows = await store.listMembers(net.id);
+    const aBefore = beforeRows.find((m) => m.nodeId === '51aaaaaa');
+    const bBefore = beforeRows.find((m) => m.nodeId === '52aaaaaa');
+    const usageOctBefore = await store.getMonthlyRelayUsage(adminId, '2026-10');
+    const usageNovBefore = await store.getMonthlyRelayUsage(adminId, '2026-11');
+
+    await store.flushMemberTelemetry([
+      // Duplicate (net.id, 51aaaaaa) across two months + null fields on second entry
+      {
+        networkId: net.id,
+        nodeId: '51aaaaaa',
+        relayBytesDelta: 100,
+        lastIp: '10.9.9.1',
+        natType: 'symmetric',
+        lastSeenAt: '2026-10-05T00:00:00.000Z',
+      },
+      {
+        networkId: net.id,
+        nodeId: '51aaaaaa',
+        relayBytesDelta: 200,
+        lastIp: null,
+        natType: null,
+        lastSeenAt: '2026-11-01T12:00:00.000Z',
+      },
+      // Separately settled positive delta: updates member cumulative_relay_bytes, not monthly_relay_usage
+      {
+        networkId: net.id,
+        nodeId: '51aaaaaa',
+        relayBytesDelta: 75,
+        relayBytesSettledSeparately: true,
+      },
+      // Zero delta: updates member cumulative_relay_bytes, does not affect monthly_relay_usage
+      {
+        networkId: net.id,
+        nodeId: '52aaaaaa',
+        relayBytesDelta: 0,
+        lastSeenAt: '2026-09-01T00:00:00.000Z',
+      },
+      // Second network owned by same admin in 2026-10
+      {
+        networkId: net2.id,
+        nodeId: '53aaaaaa',
+        relayBytesDelta: 150,
+        lastIp: '10.9.9.3',
+        natType: 'public',
+        lastSeenAt: '2026-10-20T00:00:00.000Z',
+      },
+      // Missing network row: silently ignored
+      {
+        networkId: 'missing-network-id',
+        nodeId: '99aaaaaa',
+        relayBytesDelta: 999,
+        lastSeenAt: '2026-10-20T00:00:00.000Z',
+      },
+    ]);
+
+    const afterRows = await store.listMembers(net.id);
+    const aAfter = afterRows.find((m) => m.nodeId === '51aaaaaa');
+    const bAfter = afterRows.find((m) => m.nodeId === '52aaaaaa');
+    const net2Rows = await store.listMembers(net2.id);
+    const cAfter = net2Rows.find((m) => m.nodeId === '53aaaaaa');
+
+    assert.equal(aAfter.cumulativeRelayBytes, aBefore.cumulativeRelayBytes + 375);
+    assert.equal(aAfter.lastIp, '10.9.9.1', 'null lastIp on later duplicate preserves earlier non-null value');
+    assert.equal(aAfter.natType, 'symmetric', 'null natType on later duplicate preserves earlier non-null value');
+    assert.equal(aAfter.lastSeenAt, '2026-11-01T12:00:00.000Z');
+
+    assert.equal(bAfter.cumulativeRelayBytes, bBefore.cumulativeRelayBytes);
+    assert.equal(bAfter.natType, bBefore.natType);
+
+    assert.equal(cAfter.cumulativeRelayBytes, 150);
+    assert.equal(cAfter.lastIp, '10.9.9.3');
+    assert.equal(cAfter.natType, 'public');
+
+    assert.equal(await store.getMonthlyRelayUsage(adminId, '2026-10'), usageOctBefore + 250);
+    assert.equal(await store.getMonthlyRelayUsage(adminId, '2026-11'), usageNovBefore + 200);
+    assert.equal(await store.getMonthlyRelayUsage(adminId, '2026-09'), 0);
+  });
+
+  test('批量遥测：负数与非安全整数 relayBytesDelta 抛 RangeError 且零写入', { timeout: 30_000 }, async () => {
+    const beforeRows = await store.listMembers(net.id);
+    const a0 = beforeRows.find((m) => m.nodeId === '51aaaaaa').cumulativeRelayBytes;
+    const b0 = beforeRows.find((m) => m.nodeId === '52aaaaaa').cumulativeRelayBytes;
+    const usageBefore = await store.getMonthlyRelayUsage(adminId, '2026-07');
+
+    for (const badDelta of [1.9, 0.75, -1, -10, Number.MAX_SAFE_INTEGER + 1]) {
+      await assert.rejects(
+        store.flushMemberTelemetry([
+          { networkId: net.id, nodeId: '51aaaaaa', relayBytesDelta: badDelta, lastSeenAt: '2026-07-05T00:00:00.000Z' },
+          { networkId: net.id, nodeId: '52aaaaaa', relayBytesDelta: 13, lastSeenAt: '2026-07-05T00:00:00.000Z' },
+        ]),
+        (error) => error instanceof RangeError,
+      );
+    }
+
+    const afterFail = await store.listMembers(net.id);
+    assert.equal(afterFail.find((m) => m.nodeId === '51aaaaaa').cumulativeRelayBytes, a0);
+    assert.equal(afterFail.find((m) => m.nodeId === '52aaaaaa').cumulativeRelayBytes, b0);
+    assert.equal(await store.getMonthlyRelayUsage(adminId, '2026-07'), usageBefore);
+  });
+
+  test('批量遥测：安全整数相加超过 MAX_SAFE_INTEGER 经 BigInt 精确累加', { timeout: 30_000 }, async () => {
+    const bigOwner = await store.createUser({ email: 'pc19-bigint@local', passwordHash: 'pw', role: 'user' });
+    const bigNet = await store.createNetwork({
+      ownerId: bigOwner.id,
+      name: 'pc19-bigint',
+      admissionMode: 'key',
+      joinKeyEnc: enc('pc19-big-k'),
+      maxPeers: 2,
+    });
+    const joinedBig = await store.upsertMemberJoinAttempt({
+      verifiedJoinKeyEnc: bigNet.joinKeyEnc,
+      networkId: bigNet.id,
+      nodeId: '54aaaaaa',
+      name: 'node-54aaaaaa',
+      publicKeyHex: '54aaaaaa' + 'a'.repeat(56),
+      joinKeyMatched: true,
+    });
+    assert.equal(joinedBig.status, 'authorized');
+
+    await store.flushMemberTelemetry([
+      { networkId: bigNet.id, nodeId: '54aaaaaa', relayBytesDelta: 9007199254740991, lastSeenAt: '2026-05-15T00:00:00.000Z' },
+      { networkId: bigNet.id, nodeId: '54aaaaaa', relayBytesDelta: 2, lastSeenAt: '2026-05-15T00:00:00.000Z' },
+    ]);
+
+    const memberRow = (await store.query(
+      'SELECT cumulative_relay_bytes::text AS bytes FROM network_members WHERE network_id = $1 AND node_id = $2',
+      [bigNet.id, '54aaaaaa'],
+    )).rows[0];
+    const usageRow = (await store.query(
+      'SELECT relay_bytes::text AS bytes FROM monthly_relay_usage WHERE user_id = $1 AND year_month = $2',
+      [bigOwner.id, '2026-05'],
+    )).rows[0];
+    assert.equal(String(memberRow.bytes), '9007199254740993');
+    assert.equal(String(usageRow.bytes), '9007199254740993');
+  });
+
+  test('批量遥测：重复成员前项非法时间戳不被后续合法时间掩盖，整批拒绝且零写入', { timeout: 30_000 }, async () => {
+    const beforeRows = await store.listMembers(net.id);
+    const a0 = beforeRows.find((m) => m.nodeId === '51aaaaaa').cumulativeRelayBytes;
+    const usageBefore = await store.getMonthlyRelayUsage(adminId, '2026-06');
+    const invalidTimestamps = [
+      '2026-02-29T12:00:00.000Z',
+      '+002026-02-29T12:00:00.000Z',
+      ' 2026-02-29 12:00:00+00:00',
+      '2026-04-31T00:00:00.000Z',
+      '2026-02-28T12:00:00Z ',
+      '2026-02-28T24:00:00Z',
+      '2026-02-28T12:60:00Z',
+      '2026-03-01T00:30:00+16:00',
+      '2026-03-01T00:30:00+15:60',
+      '0000-05-10T12:00:00Z',
+    ];
+
+    for (const invalidAt of invalidTimestamps) {
+      await assert.rejects(
+        store.flushMemberTelemetry([
+          { networkId: net.id, nodeId: '51aaaaaa', relayBytesDelta: 11, lastSeenAt: invalidAt },
+          { networkId: net.id, nodeId: '51aaaaaa', relayBytesDelta: 12, lastSeenAt: '2026-06-15T00:00:00.000Z' },
+        ]),
+        (error) => error instanceof RangeError,
+      );
+    }
+
+    const afterFail = await store.listMembers(net.id);
+    assert.equal(afterFail.find((m) => m.nodeId === '51aaaaaa').cumulativeRelayBytes, a0);
+    assert.equal(await store.getMonthlyRelayUsage(adminId, '2026-06'), usageBefore);
+  });
+
+  test('批量遥测：合法时区偏移按 UTC 归入正确月份', { timeout: 30_000 }, async () => {
+    const usageFebBefore = await store.getMonthlyRelayUsage(adminId, '2026-02');
+    const usageMarBefore = await store.getMonthlyRelayUsage(adminId, '2026-03');
+
+    await store.flushMemberTelemetry([
+      { networkId: net.id, nodeId: '51aaaaaa', relayBytesDelta: 21, lastSeenAt: '2026-03-01T00:30:00+02:00' },
+      { networkId: net.id, nodeId: '51aaaaaa', relayBytesDelta: 22, lastSeenAt: '2026-02-28T23:30:00-02:00' },
+    ]);
+
+    assert.equal(await store.getMonthlyRelayUsage(adminId, '2026-02'), usageFebBefore + 21);
+    assert.equal(await store.getMonthlyRelayUsage(adminId, '2026-03'), usageMarBefore + 22);
+  });
+
+  test('批量遥测：同成员前序重复项含非法 natType 不被后续合法项掩盖，整批回滚', { timeout: 30_000 }, async () => {
+    const beforeRows = await store.listMembers(net.id);
+    const a0 = beforeRows.find((m) => m.nodeId === '51aaaaaa').cumulativeRelayBytes;
+    const usageBefore = await store.getMonthlyRelayUsage(adminId, '2026-12');
+
+    await assert.rejects(
+      store.flushMemberTelemetry([
+        { networkId: net.id, nodeId: '51aaaaaa', relayBytesDelta: 30, natType: 'bogus', lastSeenAt: '2026-12-01T00:00:00.000Z' },
+        { networkId: net.id, nodeId: '51aaaaaa', relayBytesDelta: 40, natType: 'cone', lastSeenAt: '2026-12-01T00:00:00.000Z' },
+      ]),
+    );
+
+    const afterFail = await store.listMembers(net.id);
+    assert.equal(afterFail.find((m) => m.nodeId === '51aaaaaa').cumulativeRelayBytes, a0);
+    assert.equal(await store.getMonthlyRelayUsage(adminId, '2026-12'), usageBefore);
+  });
+
+  test('批量遥测：同成员先传非法 lastSeenAt 后传合法时间，整批失败且两表零写入', { timeout: 30_000 }, async () => {
+    const beforeRows = await store.listMembers(net.id);
+    const a0 = beforeRows.find((m) => m.nodeId === '51aaaaaa').cumulativeRelayBytes;
+    const b0 = beforeRows.find((m) => m.nodeId === '52aaaaaa').cumulativeRelayBytes;
+    const usageBefore = await store.getMonthlyRelayUsage(adminId, '2026-08');
+
+    await assert.rejects(
+      store.flushMemberTelemetry([
+        { networkId: net.id, nodeId: '51aaaaaa', relayBytesDelta: 31, lastSeenAt: 'bad-date' },
+        { networkId: net.id, nodeId: '51aaaaaa', relayBytesDelta: 41, lastSeenAt: '2026-08-15T00:00:00.000Z' },
+        { networkId: net.id, nodeId: '52aaaaaa', relayBytesDelta: 13, lastSeenAt: '2026-08-15T00:00:00.000Z' },
+      ]),
+    );
+
+    const afterFail = await store.listMembers(net.id);
+    assert.equal(afterFail.find((m) => m.nodeId === '51aaaaaa').cumulativeRelayBytes, a0, '成员表不得写入任何增量');
+    assert.equal(afterFail.find((m) => m.nodeId === '52aaaaaa').cumulativeRelayBytes, b0, '同批其他成员也不得写入');
+    assert.equal(await store.getMonthlyRelayUsage(adminId, '2026-08'), usageBefore, '月度表不得写入异常月份或增量');
+  });
+
+  test('批量遥测：多并发重叠批次反序提交同一成员子集，零死锁且最终字节精确累加', { timeout: 30_000 }, async () => {
+    const beforeRows = await store.listMembers(net.id);
+    const a0 = beforeRows.find((m) => m.nodeId === '51aaaaaa').cumulativeRelayBytes;
+    const b0 = beforeRows.find((m) => m.nodeId === '52aaaaaa').cumulativeRelayBytes;
+    const usageBefore = await store.getMonthlyRelayUsage(adminId, '2027-04');
+    const batchCount = 12;
+    const deltasA = [];
+    const deltasB = [];
+    const batches = [];
+    for (let i = 0; i < batchCount; i++) {
+      const deltaA = 100 + i;
+      const deltaB = 200 + i;
+      deltasA.push(deltaA);
+      deltasB.push(deltaB);
+      const entries = [
+        { networkId: net.id, nodeId: '51aaaaaa', relayBytesDelta: deltaA, lastSeenAt: '2027-04-10T00:00:00.000Z' },
+        { networkId: net.id, nodeId: '52aaaaaa', relayBytesDelta: deltaB, lastSeenAt: '2027-04-10T00:00:00.000Z' },
+      ];
+      batches.push(i % 2 === 0 ? entries : entries.reverse());
+    }
+
+    const results = await Promise.allSettled(batches.map((entries) => store.flushMemberTelemetry(entries)));
+    const rejected = results.filter((r) => r.status === 'rejected');
+    assert.equal(
+      rejected.length,
+      0,
+      `并发重叠批次不得出现死锁或其他失败：${rejected.map((r) => String(r.reason)).join('; ')}`,
+    );
+
+    const afterRows = await store.listMembers(net.id);
+    assert.equal(
+      afterRows.find((m) => m.nodeId === '51aaaaaa').cumulativeRelayBytes,
+      a0 + deltasA.reduce((sum, delta) => sum + delta, 0),
+    );
+    assert.equal(
+      afterRows.find((m) => m.nodeId === '52aaaaaa').cumulativeRelayBytes,
+      b0 + deltasB.reduce((sum, delta) => sum + delta, 0),
+    );
+    assert.equal(
+      await store.getMonthlyRelayUsage(adminId, '2027-04'),
+      usageBefore + deltasA.reduce((sum, delta) => sum + delta, 0) + deltasB.reduce((sum, delta) => sum + delta, 0),
+      '月度累计必须精确等于各批正向增量之和',
+    );
+  });
+
+  test('批量遥测：成员 UPDATE 成功但月度 UPSERT 失败，整批回滚后两表均保持原值', { timeout: 30_000 }, async () => {
+    const beforeRows = await store.listMembers(net.id);
+    const a0 = beforeRows.find((m) => m.nodeId === '51aaaaaa').cumulativeRelayBytes;
+    const b0 = beforeRows.find((m) => m.nodeId === '52aaaaaa').cumulativeRelayBytes;
+    const usageBefore = await store.getMonthlyRelayUsage(adminId, '2027-05');
+    const fnName = `${ownedSchema}.pc19_fail_monthly_upsert`;
+    try {
+      await withRootClient(rawUrl, async (c) => {
+        await c.query(
+          `CREATE OR REPLACE FUNCTION ${fnName}() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+             RAISE EXCEPTION 'forced monthly upsert failure';
+           END
+           $$`,
+        );
+        await c.query(
+          `CREATE TRIGGER pc19_fail_monthly_upsert_trigger
+           BEFORE INSERT OR UPDATE ON ${ownedSchema}.monthly_relay_usage
+           FOR EACH ROW EXECUTE FUNCTION ${fnName}()`,
+        );
+      });
+      await assert.rejects(
+        store.flushMemberTelemetry([
+          { networkId: net.id, nodeId: '51aaaaaa', relayBytesDelta: 37, lastSeenAt: '2027-05-15T00:00:00.000Z' },
+          { networkId: net.id, nodeId: '52aaaaaa', relayBytesDelta: 47, lastSeenAt: '2027-05-15T00:00:00.000Z' },
+        ]),
+        /forced monthly upsert failure/,
+      );
+    } finally {
+      await withRootClient(rawUrl, async (c) => {
+        await c.query(`DROP TRIGGER IF EXISTS pc19_fail_monthly_upsert_trigger ON ${ownedSchema}.monthly_relay_usage`);
+        await c.query(`DROP FUNCTION IF EXISTS ${fnName}()`);
+      });
+    }
+
+    const afterFail = await store.listMembers(net.id);
+    assert.equal(afterFail.find((m) => m.nodeId === '51aaaaaa').cumulativeRelayBytes, a0, '第一条 SQL 已执行的成员更新必须回滚');
+    assert.equal(afterFail.find((m) => m.nodeId === '52aaaaaa').cumulativeRelayBytes, b0, '同批其他成员更新必须回滚');
+    assert.equal(await store.getMonthlyRelayUsage(adminId, '2027-05'), usageBefore, '月度表不得残留写入');
+  });
+
   test('T3 PgStore autoUpdateEnabled 默认值与读写持久化', { timeout: 30_000 }, async () => {
     const ext = await store.getExtendedSettings();
     assert.equal(ext.autoUpdateEnabled, true);
@@ -1449,5 +1776,29 @@ function runTestChild(mode, schema, deadlineMs) {
     assert.equal((await store.getExtendedSettings()).autoUpdateEnabled, false);
     await store.updateExtendedSettings({ autoUpdateEnabled: true });
     assert.equal((await store.getExtendedSettings()).autoUpdateEnabled, true);
+  });
+
+  test('PgStore batch aggregates: sumCumulativeRelayBytes, countNetworkMemberStats, countNetworksByOwner, listMonthlyRelayUsage', { timeout: 30_000 }, async () => {
+    const emptyStats = await store.countNetworkMemberStats([]);
+    assert.equal(emptyStats.size, 0);
+
+    const sumBefore = await store.sumCumulativeRelayBytes();
+    const ym = new Date().toISOString().slice(0, 7);
+    const usageBefore = (await store.listMonthlyRelayUsage(ym)).get(net.ownerId) ?? 0;
+    const delta = 1_234;
+    await store.flushMemberTelemetry([
+      { networkId: net.id, nodeId: '51aaaaaa', relayBytesDelta: delta, lastSeenAt: `${ym}-15T00:00:00.000Z` },
+    ]);
+    assert.equal((await store.sumCumulativeRelayBytes()) - sumBefore, delta);
+
+    const ownerCounts = await store.countNetworksByOwner();
+    assert.ok((ownerCounts.get(net.ownerId) ?? 0) >= 1);
+
+    const memberStats = await store.countNetworkMemberStats([net.id, 'non-existent-net']);
+    assert.deepEqual(memberStats.get(net.id), { totalDevices: 2, pendingCount: 0 });
+    assert.equal(memberStats.get('non-existent-net'), undefined);
+
+    const usage = await store.listMonthlyRelayUsage(ym);
+    assert.equal((usage.get(net.ownerId) ?? 0) - usageBefore, delta);
   });
 });

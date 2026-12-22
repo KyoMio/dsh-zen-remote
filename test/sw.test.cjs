@@ -5641,3 +5641,179 @@ test('push and notificationclick preserve sessionId/url, focus + postMessage wit
   assert.deepStrictEqual(opened, ['/?session=sess-99', '/', '/'])
 })
 
+test('sw: stale launchId after worker takeover adopts claimed client via source.id without hijacking other clients', async () => {
+  const manifest = {
+    rev: 'g-takeover-new',
+    entries: [{ id: 'pkg-a', rev: 'aaaa2222', url: 'plugins/??pkg-a/client.js&rev=aaaa2222' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa2222', rev: 'aaaa2222', entries: ['pkg-a'] }]
+  }
+  const newHtml = manifestHtml(manifest).replace('/assets/index-HashOne1.js', '/assets/index-NewTakeover2.js')
+  const observedAsset = ORIGIN + '/assets/chunk-Claimed1.js'
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      return new Response(newHtml, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"takeover-v2"' }
+      })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  }, { autoWarmReady: false })
+
+  // A claimed tab left open from a previous worker posts ready + warm-shell with a stale launchId.
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-shell-ready', launchId: 'old-worker-1', assets: [observedAsset] },
+    source: { id: 'client-claimed' },
+    waitUntil: () => {}
+  })
+  assert.strictEqual(rootCalls, 0, 'dsh-pwa-shell-ready only adopts and marks ready without fetching root')
+
+  let warmDone
+  sw.listeners.message({
+    data: {
+      type: 'dsh-warm-shell',
+      launchId: 'old-worker-1',
+      entry: ORIGIN + '/assets/index-OldTakeover1.js',
+      bootSig: 'old-boot-sig',
+      assets: [observedAsset]
+    },
+    source: { id: 'client-claimed' },
+    waitUntil: (p) => { warmDone = p }
+  })
+  assert.ok(warmDone, 'dsh-warm-shell with stale launchId adopts client and schedules refreshAppShell')
+  await warmDone
+  assert.ok(rootCalls >= 1, 'refreshAppShell revalidated root for the adopted tab')
+  assert.ok(
+    sw.clientMessages.some((m) => m.type === 'dsh-pwa-entry-changed' || m.type === 'dsh-pwa-shell-updated'),
+    'adopted tab receives shell update notification after worker takeover'
+  )
+  const runtimeCache = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  assert.ok(await runtimeCache.match(observedAsset), 'observed assets from adopted tab are prewarmed')
+
+  // A second tab navigates on the new worker and gets its own launchId bound to client-active.
+  const navActive = dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }, { clientId: 'client-active' })
+  const activeHtml = await (await navActive).text()
+  const activeLaunchId = (activeHtml.match(/<meta name="dsh-pwa-launch-id" content="([^"]+)"/) || [])[1]
+  assert.ok(activeLaunchId)
+
+  // client-claimed cannot hijack client-active's launch state by spoofing activeLaunchId.
+  const callsBeforeSpoof = rootCalls
+  let spoofWarmDone = null
+  sw.listeners.message({
+    data: {
+      type: 'dsh-warm-shell',
+      launchId: activeLaunchId,
+      entry: ORIGIN + '/assets/index-OldTakeover1.js',
+      bootSig: 'old-boot-sig',
+      assets: []
+    },
+    source: { id: 'client-claimed' },
+    waitUntil: (p) => { spoofWarmDone = p }
+  })
+  assert.strictEqual(spoofWarmDone, null, 'mismatched source.id cannot hijack another client launch state')
+  assert.strictEqual(rootCalls, callsBeforeSpoof)
+
+  // Posting with client-claimed's own stale launchId still succeeds via its adopted client state.
+  let secondWarmDone = null
+  sw.listeners.message({
+    data: {
+      type: 'dsh-warm-shell',
+      launchId: 'old-worker-1',
+      entry: ORIGIN + '/assets/index-NewTakeover2.js',
+      bootSig: '',
+      assets: []
+    },
+    source: { id: 'client-claimed' },
+    waitUntil: (p) => { secondWarmDone = p }
+  })
+  assert.ok(secondWarmDone, 'client-claimed keeps using its adopted launch state alongside newer tabs')
+  await secondWarmDone
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-shell-ready', launchId: activeLaunchId, assets: [] },
+    source: { id: 'client-active' },
+    waitUntil: () => {}
+  })
+  await navActive.waitUntilDone()
+})
+
+test('sw: notifyAuthLost rejects messages carrying a launchId issued by the current worker', async () => {
+  const manifest = {
+    rev: 'g-revoked-launch',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/?__dsh_pwa_retry=1') {
+      return new Response('unauthorized', { status: 401, headers: { 'Content-Type': 'text/plain' } })
+    }
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      return new Response(manifestHtml(manifest), {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"revoked-1"' }
+      })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  }, { autoWarmReady: false })
+
+  const nav = dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }, { clientId: 'client-revoked' })
+  const html = await (await nav).text()
+  const launchId = (html.match(/<meta name="dsh-pwa-launch-id" content="([^"]+)"/) || [])[1]
+  assert.ok(launchId, 'navigation launch carries a current-worker launchId')
+  assert.ok(launchId.indexOf('-') > 0)
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-shell-ready', launchId, assets: [] },
+    source: { id: 'client-revoked' },
+    waitUntil: () => {}
+  })
+  await nav.waitUntilDone()
+  const rootCallsBefore = rootCalls
+  sw.clientMessages.length = 0
+
+  // A 401 retry navigation performs auth loss, clearing launchStates and advancing pairingEpoch.
+  const retry = await dispatchFetch(sw, {
+    method: 'GET',
+    url: ORIGIN + '/?__dsh_pwa_retry=1',
+    mode: 'navigate'
+  }).waitUntilDone()
+  assert.strictEqual(retry.status, 401)
+  await retry.text()
+  assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'))
+  sw.clientMessages.length = 0
+
+  // Replaying the same current-worker launchId from the original client must be rejected.
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-shell-ready', launchId, assets: [ORIGIN + '/assets/revoked-chunk-Abcd1234.js'] },
+    source: { id: 'client-revoked' },
+    waitUntil: () => {}
+  })
+  let warmDone = null
+  sw.listeners.message({
+    data: {
+      type: 'dsh-warm-shell',
+      launchId,
+      entry: ORIGIN + '/assets/index-HashOne1.js',
+      bootSig: '',
+      assets: []
+    },
+    source: { id: 'client-revoked' },
+    waitUntil: (p) => { warmDone = p }
+  })
+  for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve))
+  assert.strictEqual(warmDone, null, 'revoked current-worker launchId must not trigger refreshAppShell')
+  assert.strictEqual(rootCalls, rootCallsBefore, 'revoked launchId must not revalidate root')
+  assert.ok(
+    !sw.clientMessages.some((m) => m.type === 'dsh-pwa-entry-changed' || m.type === 'dsh-pwa-shell-updated'),
+    'revoked launchId must not notify clients of shell updates'
+  )
+  assert.ok(
+    !sw.fetchCalls.includes(ORIGIN + '/assets/revoked-chunk-Abcd1234.js'),
+    'revoked launchId must not prewarm observed assets'
+  )
+  const runtimeCache = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  assert.strictEqual(await runtimeCache.match(ORIGIN + '/assets/revoked-chunk-Abcd1234.js'), undefined)
+})

@@ -73,13 +73,15 @@ test('HostedPwaManager: a newer receiver supersedes in-flight discovery and reje
   assert.deepEqual(leases.map(row => row.generation), [2, 3, 3])
 })
 
-test('HostedPwaManager + CSR: builds valid ECDSA PKCS#10 CSR, authenticates via Ed25519, syncs cert & ARI, redeems grant', async () => {
+test('HostedPwaManager + CSR: builds valid ECDSA PKCS#10 CSR, authenticates via Ed25519, syncs cert & ARI, redeems grant', async (t) => {
   const { buildEcdsaCsrPem, ensureHostedKeyMaterial } = await import(CSR_URL)
   const { HostedPwaManager } = await import(MANAGER_URL)
   const { generatePeerIdentity } = await import(CRYPTO_URL)
 
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-mgr-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const certTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-cert-'))
+  t.after(() => fs.rmSync(certTemp, { recursive: true, force: true }))
   const identity = generatePeerIdentity()
   const networkId = '1122334455667788aabbccddeeff0011'
   const routeId = 'abcdef0123456789'
@@ -95,8 +97,9 @@ test('HostedPwaManager + CSR: builds valid ECDSA PKCS#10 CSR, authenticates via 
   const csrFile = path.join(certTemp, 'test.csr.pem')
   fs.writeFileSync(csrFile, csrPem)
   const csrText = execFileSync('openssl', ['req', '-in', csrFile, '-noout', '-verify', '-text'], { encoding: 'utf8' })
-  assert.match(csrText, new RegExp(`CN=${fqdn}`))
-  assert.match(csrText, new RegExp(`DNS:${fqdn}`))
+  const escapedFqdn = fqdn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  assert.match(csrText, new RegExp(`CN\\s*=\\s*${escapedFqdn}`))
+  assert.match(csrText, new RegExp(`DNS:${escapedFqdn}`))
 
   const edPub = crypto.createPublicKey({
     key: { kty: 'OKP', crv: 'Ed25519', x: Buffer.from(identity.publicKeyHex, 'hex').toString('base64url') },
@@ -249,17 +252,17 @@ test('HostedPwaManager + CSR: builds valid ECDSA PKCS#10 CSR, authenticates via 
   } finally {
     mockControlGateway.close()
     mockLanGate.close()
-    fs.rmSync(home, { recursive: true, force: true })
-    fs.rmSync(certTemp, { recursive: true, force: true })
   }
 })
 
-test('C-P1-2: HostedPwaManager clears local hosted route on network switch before reloading new cert with networkId', async () => {
+test('C-P1-2: HostedPwaManager clears local hosted route on network switch before reloading new cert with networkId', async (t) => {
   const { HostedPwaManager } = await import(MANAGER_URL)
   const { generatePeerIdentity } = await import(CRYPTO_URL)
 
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-switch-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const certTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-switch-cert-'))
+  t.after(() => fs.rmSync(certTemp, { recursive: true, force: true }))
   const identity = generatePeerIdentity()
   const routesByNet = {
     'net-1': { routeId: 'route-1111', fqdn: 'd-route-1111.example.test', certPem: makeTestCert(certTemp, 'd-route-1111.example.test') },
@@ -361,8 +364,6 @@ test('C-P1-2: HostedPwaManager clears local hosted route on network switch befor
     manager.stop()
     mockControlGateway.close()
     mockLanGate.close()
-    fs.rmSync(home, { recursive: true, force: true })
-    fs.rmSync(certTemp, { recursive: true, force: true })
   }
 })
 

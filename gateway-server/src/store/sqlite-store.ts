@@ -23,14 +23,17 @@ import {
   SETTINGS_KEYS,
   SEAT_OCCUPYING_STATUSES,
   StoreError,
+  buildSyntheticDefaultGroup,
   currentUtcYearMonth,
   decodeMemberStatus,
   decideJoinAttempt,
   decideOtpVerify,
   decideTransition,
   encodeSettingsValue,
+  isUserGroupExpired,
   parseExtendedSettingsRows,
   parseSettingsRows,
+  resolveEffectiveGroupFromMap,
   resolveInviteTtlMs,
   validateGroupInput,
   PEER_DIRECT_MAX_RTT_MS_DEFAULT,
@@ -56,6 +59,7 @@ import type {
   MemberRecord,
   MemberStatus,
   NatType,
+  NetworkMemberStats,
   NetworkPatch,
   NetworkRecord,
   PwaMemberLookup,
@@ -488,40 +492,34 @@ export class SqliteStore implements GatewayStore {
     groupExpiresAt: string | null,
     nowMs: number,
   ): { group: UserGroupRecord; isExpiredFallback: boolean } {
-    const expiresMs = groupExpiresAt !== null ? Date.parse(groupExpiresAt) : Number.NaN;
-    const isExpiredFallback = Number.isFinite(expiresMs) && expiresMs <= nowMs;
-    let row: Row | undefined;
-    if (!isExpiredFallback) {
-      row = this.getGroupRowById(assignedGroupId);
+    const groupById = new Map<string, UserGroupRecord>();
+    if (!isUserGroupExpired(groupExpiresAt, nowMs)) {
+      const assignedRow = this.getGroupRowById(assignedGroupId);
+      if (assignedRow !== undefined) {
+        const assigned = mapGroupRow(assignedRow);
+        groupById.set(assigned.id, assigned);
+      }
     }
-    if (row === undefined) {
-      row = this.db.prepare('SELECT * FROM user_groups WHERE is_default = 1 LIMIT 1').get() as Row | undefined;
+    let fallbackDefaultGroup: UserGroupRecord | undefined;
+    if (groupById.size === 0) {
+      let row = this.db.prepare('SELECT * FROM user_groups WHERE is_default = 1 LIMIT 1').get() as Row | undefined;
+      if (row === undefined) {
+        row = this.getGroupRowById(DEFAULT_GROUP_ID);
+      }
+      if (row !== undefined) {
+        fallbackDefaultGroup = mapGroupRow(row);
+        groupById.set(fallbackDefaultGroup.id, fallbackDefaultGroup);
+      }
     }
-    if (row === undefined) {
-      row = this.getGroupRowById(DEFAULT_GROUP_ID);
-    }
+    const { effectiveGroup, isExpiredFallback } = resolveEffectiveGroupFromMap(
+      { groupId: assignedGroupId, groupExpiresAt },
+      groupById,
+      fallbackDefaultGroup,
+      nowMs,
+    );
     return {
-      group: row !== undefined ? mapGroupRow(row) : this.syntheticDefaultGroup(),
+      group: effectiveGroup ?? buildSyntheticDefaultGroup(this.getSettingsSync()),
       isExpiredFallback,
-    };
-  }
-
-  /** 默认组行缺失（损坏库）时的兜底：按当前 system_settings 合成 grp_default 记录 */
-  private syntheticDefaultGroup(): UserGroupRecord {
-    const settings = this.getSettingsSync();
-    const epoch = new Date(0).toISOString();
-    return {
-      id: DEFAULT_GROUP_ID,
-      code: DEFAULT_GROUP_CODE,
-      name: DEFAULT_GROUP_NAME,
-      description: '',
-      isDefault: true,
-      maxNetworks: settings.maxNetworksPerUser,
-      maxPeersPerNetwork: settings.defaultMaxPeers,
-      relayRateKbps: settings.relayRateKbps,
-      monthlyRelayQuotaBytes: null,
-      createdAt: epoch,
-      updatedAt: epoch,
     };
   }
 
@@ -895,7 +893,7 @@ export class SqliteStore implements GatewayStore {
     const { group, isExpiredFallback } = this.resolveEffectiveGroupSync(user.groupId, user.groupExpiresAt, at);
     const yearMonth = currentUtcYearMonth(at);
     const usageRow = this.db
-      .prepare('SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = ? AND year_month = ?')
+      .prepare('SELECT CAST(relay_bytes AS TEXT) AS relay_bytes FROM monthly_relay_usage WHERE user_id = ? AND year_month = ?')
       .get(userId, yearMonth) as Row | undefined;
     return {
       group,
@@ -917,9 +915,66 @@ export class SqliteStore implements GatewayStore {
 
   async getMonthlyRelayUsage(userId: string, yearMonth: string): Promise<number> {
     const row = this.db
-      .prepare('SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = ? AND year_month = ?')
+      .prepare('SELECT CAST(relay_bytes AS TEXT) AS relay_bytes FROM monthly_relay_usage WHERE user_id = ? AND year_month = ?')
       .get(userId, yearMonth) as Row | undefined;
     return row === undefined ? 0 : toNum(row.relay_bytes);
+  }
+
+  async listMonthlyRelayUsage(yearMonth: string): Promise<Map<string, number>> {
+    const rows = this.db
+      .prepare('SELECT user_id, CAST(relay_bytes AS TEXT) AS relay_bytes FROM monthly_relay_usage WHERE year_month = ?')
+      .all(yearMonth) as Row[];
+    const usage = new Map<string, number>();
+    for (const row of rows) {
+      usage.set(str(row.user_id), toNum(row.relay_bytes));
+    }
+    return usage;
+  }
+
+  async countNetworksByOwner(): Promise<Map<string, number>> {
+    const rows = this.db
+      .prepare('SELECT owner_id, COUNT(*) AS count FROM networks GROUP BY owner_id')
+      .all() as Row[];
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+      counts.set(str(row.owner_id), toNum(row.count));
+    }
+    return counts;
+  }
+
+  async sumCumulativeRelayBytes(): Promise<number> {
+    const row = this.db
+      .prepare('SELECT CAST(COALESCE(SUM(cumulative_relay_bytes), 0) AS TEXT) AS total FROM network_members')
+      .get() as Row | undefined;
+    return row === undefined ? 0 : toNum(row.total);
+  }
+
+  async countNetworkMemberStats(networkIds: ReadonlyArray<string>): Promise<Map<string, NetworkMemberStats>> {
+    const stats = new Map<string, NetworkMemberStats>();
+    if (networkIds.length === 0) return stats;
+    const uniqueIds = [...new Set(networkIds)];
+    const chunkSize = 500;
+    for (let offset = 0; offset < uniqueIds.length; offset += chunkSize) {
+      const chunk = uniqueIds.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(
+          `SELECT network_id,
+            COALESCE(SUM(CASE WHEN status IN (${OCCUPYING_SQL}) THEN 1 ELSE 0 END), 0) AS total_devices,
+            COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count
+           FROM network_members
+           WHERE network_id IN (${placeholders})
+           GROUP BY network_id`,
+        )
+        .all(...chunk) as Row[];
+      for (const row of rows) {
+        stats.set(str(row.network_id), {
+          totalDevices: toNum(row.total_devices),
+          pendingCount: toNum(row.pending_count),
+        });
+      }
+    }
+    return stats;
   }
 
   async reserveRelayLease(input: RelayLeaseRequest, nowMs = Date.now()): Promise<RelayLease | null> {
@@ -942,12 +997,12 @@ export class SqliteStore implements GatewayStore {
       if (!user.active) return null;
       const { group, isExpiredFallback } = this.resolveEffectiveGroupSync(user.groupId, user.groupExpiresAt, nowMs);
       const { yearMonth, expiresAt } = relayLeaseWindow(nowMs, isExpiredFallback ? null : user.groupExpiresAt);
-      const usage = this.db.prepare('SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = ? AND year_month = ?')
+      const usage = this.db.prepare('SELECT CAST(relay_bytes AS TEXT) AS relay_bytes FROM monthly_relay_usage WHERE user_id = ? AND year_month = ?')
         .get(ownerId, yearMonth) as Row | undefined;
-      const reserved = this.db.prepare('SELECT COALESCE(SUM(outstanding_bytes), 0) AS bytes FROM relay_byte_leases WHERE owner_id = ? AND year_month = ?')
+      const reserved = this.db.prepare('SELECT CAST(COALESCE(SUM(outstanding_bytes), 0) AS TEXT) AS bytes FROM relay_byte_leases WHERE owner_id = ? AND year_month = ?')
         .get(ownerId, yearMonth) as Row;
       const granted = balanceForLease(input, user.role === 'admin' ? null : group.monthlyRelayQuotaBytes,
-        Number(usage?.relay_bytes ?? 0), Number(reserved.bytes));
+        Number(usage?.relay_bytes ?? 0), toNum(reserved.bytes));
       if (granted === null) return null;
       this.db.prepare(`INSERT INTO relay_byte_leases
         (lease_id, relay_id, network_id, owner_id, year_month, requested_bytes, granted_bytes, outstanding_bytes, expires_at_ms)
@@ -987,10 +1042,10 @@ export class SqliteStore implements GatewayStore {
 
   async getRelayLedgerTotals(ownerId: string, yearMonth: string): Promise<RelayLedgerTotals> {
     const row = this.db.prepare(`SELECT
-      COALESCE((SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = $owner AND year_month = $month), 0) AS data_bytes,
-      (SELECT COALESCE(SUM(outstanding_bytes), 0) FROM relay_byte_leases WHERE owner_id = $owner AND year_month = $month) AS reserved_bytes,
-      (SELECT COALESCE(SUM(b.control_bytes), 0) FROM relay_usage_batches b JOIN relay_byte_leases l ON l.lease_id = b.lease_id
-        WHERE l.owner_id = $owner AND l.year_month = $month) AS control_bytes`)
+      COALESCE((SELECT CAST(relay_bytes AS TEXT) FROM monthly_relay_usage WHERE user_id = $owner AND year_month = $month), '0') AS data_bytes,
+      CAST((SELECT COALESCE(SUM(outstanding_bytes), 0) FROM relay_byte_leases WHERE owner_id = $owner AND year_month = $month) AS TEXT) AS reserved_bytes,
+      CAST((SELECT COALESCE(SUM(b.control_bytes), 0) FROM relay_usage_batches b JOIN relay_byte_leases l ON l.lease_id = b.lease_id
+        WHERE l.owner_id = $owner AND l.year_month = $month) AS TEXT) AS control_bytes`)
       .get({ owner: ownerId, month: yearMonth }) as Row;
     return { dataBytes: Number(row.data_bytes), controlBytes: Number(row.control_bytes), reservedBytes: Number(row.reserved_bytes) };
   }
