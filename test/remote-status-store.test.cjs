@@ -310,6 +310,12 @@ test('PB-14 & MS-6: bridgedPlugins parsing, shouldStampBridgeAttribute, and shou
 
   assert.equal(bridgeStampAttribute('dsh-better-sidebar'), 'data-zr-bridge-dsh-better-sidebar')
   assert.equal(bridgeStampAttribute('other-panel'), 'data-zr-bridge-other-panel')
+  // Scoped npm names are legal PLUGIN_PATTERN inputs but their `@` / `/` throw
+  // InvalidCharacterError in setAttribute; the stamp folds them to a valid
+  // attribute name while unscoped names stay verbatim for stylesheet selectors.
+  const scopedStamp = bridgeStampAttribute('@scope/my-plugin')
+  assert.equal(scopedStamp, 'data-zr-bridge-scope-my-plugin')
+  assert.match(scopedStamp, /^data-zr-bridge-[a-z0-9_-]+$/)
   assert.equal(shouldStampBridgeAttribute(['dsh-better-sidebar'], 'dsh-better-sidebar'), true)
   assert.equal(shouldStampBridgeAttribute(['other-panel'], 'dsh-better-sidebar'), false)
   assert.equal(shouldStampBridgeAttribute(undefined, 'dsh-better-sidebar'), false)

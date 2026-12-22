@@ -480,7 +480,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     width: 78px;
     border: none;
     border-radius: 17px;
-    background: var(--dsw-alias-state-error-primary, #d4494c);
+    background: var(--dsw-alias-state-error-primary, var(--zr-danger-solid, #c23b3b));
     color: #fff;
     font-size: 13px;
     font-weight: 600;

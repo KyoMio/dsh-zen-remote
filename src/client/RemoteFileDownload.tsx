@@ -23,6 +23,7 @@ import type { SessionId } from './compat/types.ts'
 import { isVirtual } from '../virtual-id.ts'
 import { isPwaGatewayContext, isViaGatewayContext } from './pwa-install-guide.ts'
 import { NS } from './locales.ts'
+import { useAnnouncer } from './LiveRegion.tsx'
 import {
   WEB_SHARE_NOT_ALLOWED_TTL_MS,
   canWebShareFileName,
@@ -146,6 +147,8 @@ function FileActionButton({
   const [phase, setPhase] = useState<ActionPhase>('idle')
   const [failure, setFailure] = useState<string | undefined>(undefined)
   const [resolvedPath, setResolvedPath] = useState<string | undefined>(absolutePath)
+  const { announce, announcer } = useAnnouncer()
+  const prevPhaseRef = useRef<ActionPhase>('idle')
   const buttonRef = useRef<HTMLButtonElement | null>(null)
   const actionUrlRef = useRef<string | undefined>(actionUrl)
   actionUrlRef.current = actionUrl
@@ -193,6 +196,17 @@ function FileActionButton({
       clearTimeout(timer)
     }
   }, [phase])
+
+  useEffect(() => {
+    const prev = prevPhaseRef.current
+    prevPhaseRef.current = phase
+    if (prev === phase) return
+    if (phase === 'ready') {
+      announce(t('fileActionShareReady'))
+    } else if (phase === 'error') {
+      announce(`${t('fileActionFailed')}${failure === undefined ? '' : ` (${failure})`}`)
+    }
+  }, [phase, failure, announce, t])
 
   const onClick = async (): Promise<void> => {
     if (phase === 'busy') return
@@ -250,20 +264,24 @@ function FileActionButton({
         : idleLabel
   const className = `zr-download-action zr-file-action${compact === true ? ' zr-file-action-compact' : ''}`
   return (
-    <button
-      ref={buttonRef}
-      type="button"
-      className={className}
-      data-phase={phase}
-      data-zr-file-action={mode}
-      aria-label={label}
-      title={failure === undefined ? label : `${label} — ${failure}`}
-      onClick={() => {
-        void onClick()
-      }}
-    >
-      {label}
-    </button>
+    <>
+      <button
+        ref={buttonRef}
+        type="button"
+        className={className}
+        data-phase={phase}
+        data-zr-file-action={mode}
+        aria-busy={phase === 'busy'}
+        aria-label={label}
+        title={failure === undefined ? label : `${label} — ${failure}`}
+        onClick={() => {
+          void onClick()
+        }}
+      >
+        {label}
+      </button>
+      {announcer}
+    </>
   )
 }
 

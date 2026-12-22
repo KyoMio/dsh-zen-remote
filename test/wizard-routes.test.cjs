@@ -856,18 +856,14 @@ test('the wizard effect disposal stops the managed Caddy before unregistering', 
     // time — point it at the fixture home for the whole test.
     const savedHome = process.env.DSH_HOME
     process.env.DSH_HOME = home
+    let server
     try {
       index.apply(ctx, { port: 47000, ingressMode: 'caddy', ingressDomain: 'dsh.example.com', ingressHttpsPort: 443 })
-    } catch (error) {
-      process.env.DSH_HOME = savedHome
-      throw error
-    }
 
-    const wizardRoute = routes.find((r) => r.path === '/_dsh/zen-remote/admin/wizard')
-    assert.ok(wizardRoute, 'the wizard prefix registered')
-    const server = http.createServer((req, res) => { void wizardRoute.handler(req, res) })
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-    try {
+      const wizardRoute = routes.find((r) => r.path === '/_dsh/zen-remote/admin/wizard')
+      assert.ok(wizardRoute, 'the wizard prefix registered')
+      server = http.createServer((req, res) => { void wizardRoute.handler(req, res) })
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
       const port = server.address().port
       const start = await request(port, { method: 'POST', path: '/_dsh/zen-remote/admin/wizard/caddy/start', headers: { origin: `http://127.0.0.1:${port}` } })
       assert.equal(start.status, 200)
@@ -883,8 +879,9 @@ test('the wizard effect disposal stops the managed Caddy before unregistering', 
       assert.equal(runChild.terminated, true, 'the managed Caddy was terminated by the row disposal')
       assert.equal(JSON.parse((await request(port, { method: 'GET', path: '/_dsh/zen-remote/admin/wizard/caddy/status', headers: { origin: `http://127.0.0.1:${port}` } })).body).state, 'stopped', 'degraded, not never-started')
     } finally {
-      await new Promise((resolve) => server.close(resolve))
-      process.env.DSH_HOME = savedHome
+      if (server?.listening) await new Promise((resolve) => server.close(resolve))
+      if (savedHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = savedHome
     }
   } finally {
     fs.rmSync(home, { recursive: true, force: true })

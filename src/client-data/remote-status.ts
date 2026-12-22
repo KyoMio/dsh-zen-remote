@@ -198,9 +198,25 @@ export function shouldStampBridgeForSession(
   return shouldStampBridgeAttribute(resolveServerStatusView(view, sessionId)?.bridgedPlugins, plugin)
 }
 
-/** Build the html-level bridge stamp attribute name for one plugin. */
+/** Characters a clean unscoped plugin name shares with an html attribute
+ * name; anything else (the `@` and `/` of scoped npm names, `.`, ...) is
+ * folded to `-` so the stamp stays settable via setAttribute. */
+const BRIDGE_STAMP_SAFE = /^[a-z0-9_-]+$/
+
+/** Build the html-level bridge stamp attribute name for one plugin. Clean
+ * unscoped names stay verbatim (the adapter stylesheets key their
+ * `:not([data-zr-bridge-<plugin>="1"])` gates on the literal); scoped npm
+ * names (`@scope/pkg`) carry characters an attribute name rejects, so they
+ * are lowercased, folded to single hyphens, and trimmed. */
 export function bridgeStampAttribute(plugin: string): string {
-  return `data-zr-bridge-${plugin}`
+  const key = BRIDGE_STAMP_SAFE.test(plugin)
+    ? plugin
+    : plugin
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '')
+  return `data-zr-bridge-${key}`
 }
 
 /** The locale keys `describeRemoteStatus` needs. */
