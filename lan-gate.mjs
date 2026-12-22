@@ -26,9 +26,17 @@ const CONFIG_ENV = {
 }
 
 function resolveTargetProtocol(webServer) {
-  return (webServer && typeof webServer.protocol === 'string' && webServer.protocol)
-    ? webServer.protocol
-    : 'http:'
+  if (!webServer) return undefined
+  return (typeof webServer.protocol === 'string' && webServer.protocol) ? webServer.protocol : undefined
+}
+
+function normalizeTargetProtocol(value) {
+  return String(value || '').toLowerCase() === 'https:' ? 'https:' : 'http:'
+}
+
+function unbracketTargetHost(raw) {
+  const trimmed = String(raw || '').trim()
+  return trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1) : trimmed
 }
 
 // Inline on purpose — dsh-host-webserver exports isWildcardHost() only from
@@ -36,9 +44,21 @@ function resolveTargetProtocol(webServer) {
 // named export would throw at load time.
 function resolveTargetHost(webServer) {
   const raw = (webServer && typeof webServer.host === 'string') ? webServer.host.trim() : ''
-  const unbracketed = (raw.startsWith('[') && raw.endsWith(']')) ? raw.slice(1, -1) : raw
-  if (!unbracketed || unbracketed === '0.0.0.0' || unbracketed === '::') return '127.0.0.1'
+  const unbracketed = unbracketTargetHost(raw)
+  if (!unbracketed) return ''
+  if (unbracketed === '*' || unbracketed === '0.0.0.0') return '127.0.0.1'
+  if (unbracketed === '::' || unbracketed === '::0' || unbracketed === '0:0:0:0:0:0:0:0') return '::1'
   return unbracketed
+}
+
+function fileTargetHost(fileConfig) {
+  if (!fileConfig || fileConfig.targetHost === undefined || fileConfig.targetHost === null) return ''
+  return unbracketTargetHost(fileConfig.targetHost)
+}
+
+function fileTargetProtocol(fileConfig) {
+  if (!fileConfig || fileConfig.targetProtocol === undefined || fileConfig.targetProtocol === null) return undefined
+  return String(fileConfig.targetProtocol)
 }
 
 function formatHostForUrl(host) {
@@ -72,7 +92,8 @@ export function apply(ctx, config) {
      LAN_GATE_TARGET_PORT=xyz）若原样漏过去，子进程鉴权地址会变成
      127.0.0.1:NaN。 */
   const childEnv = (hostedEnabled) => {
-    const resolved = resolveConfig(config ?? {}, readFileConfig(), process.env)
+    const fileConfig = readFileConfig()
+    const resolved = resolveConfig(config ?? {}, fileConfig, process.env)
     const values = resolved.values
     const env = { ...process.env }
     for (const [key, envName] of Object.entries(CONFIG_ENV)) {
@@ -112,11 +133,21 @@ export function apply(ctx, config) {
       const hostPort = ctx.webServer && typeof ctx.webServer.port === 'number' ? ctx.webServer.port : undefined
       if (hostPort !== undefined && hostPort > 0) env.LAN_GATE_TARGET_PORT = String(hostPort)
     }
-    const targetProto = resolveTargetProtocol(ctx.webServer)
-    const targetHost = resolveTargetHost(ctx.webServer)
+    const detectedProto = resolveTargetProtocol(ctx.webServer)
+    const detectedHost = resolveTargetHost(ctx.webServer)
+    if (env.LAN_GATE_TARGET_HOST === undefined && detectedHost) env.LAN_GATE_TARGET_HOST = detectedHost
+    const fileProto = fileTargetProtocol(fileConfig)
+    if (env.LAN_GATE_TARGET_PROTOCOL === undefined) {
+      if (detectedProto !== undefined) env.LAN_GATE_TARGET_PROTOCOL = detectedProto
+      else if (ctx.webServer && fileProto === undefined) env.LAN_GATE_TARGET_PROTOCOL = 'http:'
+    }
+    const targetProto = normalizeTargetProtocol(
+      env.LAN_GATE_TARGET_PROTOCOL !== undefined ? env.LAN_GATE_TARGET_PROTOCOL : fileProto,
+    )
+    const targetHost = (env.LAN_GATE_TARGET_HOST !== undefined
+      ? unbracketTargetHost(env.LAN_GATE_TARGET_HOST)
+      : fileTargetHost(fileConfig)) || '127.0.0.1'
     const targetHostForUrl = formatHostForUrl(targetHost)
-    env.LAN_GATE_TARGET_HOST = targetHost
-    env.LAN_GATE_TARGET_PROTOCOL = targetProto
     if (typeof hostedSecret === 'string' && hostedSecret !== '') {
       const tp = Number(env.LAN_GATE_TARGET_PORT || 3080)
       if (env.LAN_GATE_HOSTED_GRANT_VERIFY_URL === undefined) {
@@ -125,7 +156,7 @@ export function apply(ctx, config) {
     } else {
       delete env.LAN_GATE_HOSTED_GRANT_VERIFY_URL
     }
-    return { env, values, targetProto, targetHost, targetHostForUrl }
+    return { env, values, targetProto, targetHostForUrl }
   }
 
   const scheduleCrashRestart = (spawnedAt, outcome, hostedFlag, spawnedHandle, myGen) => {
@@ -164,7 +195,7 @@ export function apply(ctx, config) {
       // authenticatedUrl 是 connection 服务的公开方法，0.1.1 没有它——用它是不是
       // 函数来判断跑在哪一版，比看版本号可靠。只把这个 URL 交给子进程，密钥一律
       // 不传。
-      const { env, values, targetProto, targetHost, targetHostForUrl } = childEnv(hostedFlag)
+      const { env, values, targetProto, targetHostForUrl } = childEnv(hostedFlag)
       const targetPort = Number(env.LAN_GATE_TARGET_PORT || 3080)
       const baseUrl = targetProto + '//' + targetHostForUrl + ':' + targetPort
       let tokenUrl = resolveUpstreamTokenUrl(ctx, ctx.webServer, baseUrl)
@@ -196,8 +227,6 @@ export function apply(ctx, config) {
       if (isBatchWrapper || nodePath === process.execPath) env['ELECTRON_RUN_AS_NODE'] = '1'
       if (tokenUrl !== undefined) env['LAN_GATE_UPSTREAM_TOKEN_URL'] = tokenUrl
       else delete env['LAN_GATE_UPSTREAM_TOKEN_URL']
-      env['LAN_GATE_TARGET_HOST'] = targetHost
-      env['LAN_GATE_TARGET_PROTOCOL'] = targetProto
       handle = ctx.subprocess.spawn({
         argv: [nodePath, serverFile],
         cwd: here,

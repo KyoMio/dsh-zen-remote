@@ -88,14 +88,18 @@ function formatUrlHost(h) {
   var s = String(h || '')
   return s.indexOf(':') >= 0 && s.charAt(0) !== '[' ? '[' + s + ']' : s
 }
+function formatHostPort(host, port) {
+  return formatUrlHost(host) + ':' + port
+}
 const TARGET_HOST = unbracketHost(cfg('LAN_GATE_TARGET_HOST', 'targetHost', '127.0.0.1')) || '127.0.0.1'
 const TARGET_PORT = Number(cfg('LAN_GATE_TARGET_PORT', 'targetPort', 3080))
+var TARGET_AUTHORITY = formatHostPort(TARGET_HOST, TARGET_PORT)
 // 0.1.2 browser auth: the host half hands us a one-use token URL via env.
 // ABSENT env = 0.1.1 mode — every auth-exchange branch below short-circuits
 // and proxying behaves exactly as before. Only the token value is kept (and
 // never written to any response, log, or state file).
 var UPSTREAM_TOKEN = null
-var TARGET_PROTOCOL = String(process.env.LAN_GATE_TARGET_PROTOCOL || '').toLowerCase() === 'https:' ? 'https:' : 'http:'
+var TARGET_PROTOCOL = String(cfg('LAN_GATE_TARGET_PROTOCOL', 'targetProtocol', 'http:') || '').toLowerCase() === 'https:' ? 'https:' : 'http:'
 ;(function () {
   var url = process.env.LAN_GATE_UPSTREAM_TOKEN_URL
   if (!url) return
@@ -104,6 +108,9 @@ var TARGET_PROTOCOL = String(process.env.LAN_GATE_TARGET_PROTOCOL || '').toLower
     if (parsed.protocol === 'https:') TARGET_PROTOCOL = 'https:'
     UPSTREAM_TOKEN = parsed.searchParams.get('token') || null
   } catch (e) { UPSTREAM_TOKEN = null }
+})()
+var TARGET_URL_BASE = (function () {
+  try { return new URL(TARGET_PROTOCOL + '//' + TARGET_AUTHORITY) } catch (e) { return null }
 })()
 function isLoopbackTrustedHost(h) {
   var host = unbracketHost(h).toLowerCase()
@@ -1566,7 +1573,7 @@ function statusHandler(req, res) {
     }
   })
   json(req, res, 200, {
-    state: 'running', host: LISTEN_HOST, port: PROXY_PORT, target: formatUrlHost(TARGET_HOST) + ':' + TARGET_PORT, pwa: true,
+    state: 'running', host: LISTEN_HOST, port: PROXY_PORT, target: TARGET_AUTHORITY, pwa: true,
     // 0.1.2 浏览器鉴权模式：token 存在 = 自动交换；缺失 = 0.1.1 直连。只报有无。
     upstreamAuth: UPSTREAM_TOKEN === null ? 'none' : 'token',
     pairing: (pairing && pairing.expiresAt > Date.now()) ? pairing : null,
@@ -2486,9 +2493,16 @@ function deliverPush(subscription, payload, cb) {
 
 function stripGatewayCookie(rawCookie) {
   if (!rawCookie) return ''
-  return String(rawCookie).split(';').map(function (part) { return part.trim() }).filter(function (part) {
-    return part !== '' && part.indexOf('lg_device=') !== 0
-  }).join('; ')
+  var parts = String(rawCookie).split(';')
+  var kept = []
+  for (var i = 0; i < parts.length; i++) {
+    var part = parts[i].trim()
+    if (part === '') continue
+    var eq = part.indexOf('=')
+    if (eq >= 0 && part.slice(0, eq).trim() === COOKIE_NAME) continue
+    kept.push(part)
+  }
+  return kept.join('; ')
 }
 
 function normalizeUpstreamSetCookies(rawCookies, isHttps) {
@@ -2518,7 +2532,7 @@ function extractUpstreamAuthCookiePair(rawCookies) {
 
 function hasFreshUpstreamAuthCookie(rawCookie) {
   var auth = cachedUpstreamAuth
-  if (!rawCookie || !auth || auth.target !== TARGET_HOST + ':' + TARGET_PORT) return false
+  if (!rawCookie || !auth || auth.target !== TARGET_AUTHORITY) return false
   var parts = String(rawCookie).split(';')
   var found = false
   for (var i = 0; i < parts.length; i++) {
@@ -2563,7 +2577,7 @@ function appendSetCookies(outHeaders, extraSetCookies) {
 
 function resolveUpstreamAuth(client, rawCookie, forceFresh, cb) {
   if (UPSTREAM_TOKEN === null) { cb(null); return }
-  var targetKey = TARGET_HOST + ':' + TARGET_PORT
+  var targetKey = TARGET_AUTHORITY
   if (!forceFresh && cachedUpstreamAuth !== null && cachedUpstreamAuth.target === targetKey) {
     if (hasFreshUpstreamAuthCookie(rawCookie)) {
       cb(null)
@@ -2583,7 +2597,7 @@ function recordUpstreamAuthCookies(rawCookies) {
   var extracted = extractUpstreamAuthCookiePair(list)
   if (!extracted) return null
   cachedUpstreamAuth = {
-    target: TARGET_HOST + ':' + TARGET_PORT,
+    target: TARGET_AUTHORITY,
     cookieName: extracted.cookieName,
     cookiePair: extracted.cookiePair,
     setCookies: list.slice()
@@ -2759,10 +2773,15 @@ function cleanHeaders(req, clientIp, device) {
     // reach upstream, never one a client brought along.
     if (lk.indexOf('x-zen-remote-') === 0) continue
     if (wantsHtml && lk === 'accept-encoding') continue
+    if (lk === 'cookie') {
+      var strippedCookie = stripGatewayCookie(headers[k])
+      if (strippedCookie) out['cookie'] = strippedCookie
+      continue
+    }
     out[k] = headers[k]
   }
-  var targetAuthority = formatUrlHost(TARGET_HOST) + ':' + TARGET_PORT
-  var targetOrigin = TARGET_PROTOCOL + '//' + targetAuthority
+  var targetOrigin = TARGET_URL_BASE ? TARGET_URL_BASE.origin : TARGET_PROTOCOL + '//' + TARGET_AUTHORITY
+  var targetHostHeader = TARGET_URL_BASE ? TARGET_URL_BASE.host : TARGET_AUTHORITY
   // DSH's /api trust fence validates browser Origin/Referer against its own
   // origin; dropping Origin (the old behavior) or leaking the public domain
   // breaks state-changing plugin calls (e.g. dshmarket installs). Requests
@@ -2773,7 +2792,7 @@ function cleanHeaders(req, clientIp, device) {
   if (typeof headers.referer === 'string') {
     try { var refUrl = new URL(headers.referer); out['referer'] = targetOrigin + refUrl.pathname + refUrl.search } catch (e) { delete out['referer'] }
   }
-  out['host'] = targetAuthority
+  out['host'] = targetHostHeader
   out['x-forwarded-for'] = clientIp
   // Marking headers: only for requests that passed device auth. The local
   // user's requests stay unmarked — DSH sees them exactly as when it is
@@ -4669,7 +4688,7 @@ server.listen(PROXY_PORT, LISTEN_HOST, function () {
   var bound = server.address()
   if (bound && typeof bound.port === 'number') PROXY_PORT = bound.port
   writeRuntimePort(PROXY_PORT)
-  console.log('[lan-gate] listening on ' + LISTEN_HOST + ':' + PROXY_PORT + ' -> ' + formatUrlHost(TARGET_HOST) + ':' + TARGET_PORT + ' (pwa=on, auth=pairing)')
+  console.log('[lan-gate] listening on ' + LISTEN_HOST + ':' + PROXY_PORT + ' -> ' + TARGET_AUTHORITY + ' (pwa=on, auth=pairing)')
 })
 
 var sweep = setInterval(function () {

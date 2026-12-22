@@ -10,7 +10,7 @@ const https = require('node:https')
 const net = require('node:net')
 const os = require('node:os')
 const path = require('node:path')
-const { startGateway, request, stopAll, pairDevice, REMOTE_HEADERS } = require('./util.cjs')
+const { startGateway, startGatewayAt, request, stopAll, pairDevice, REMOTE_HEADERS } = require('./util.cjs')
 
 function makeSelfSignedCert(dir, san) {
   const keyPath = path.join(dir, 'key.pem')
@@ -36,21 +36,54 @@ async function canBindHost(host) {
   })
 }
 
+function isIpv4Loopback(address) {
+  return /^127\./.test(String(address || ''))
+}
+
 async function pickNonLoopbackTrustedIpv4() {
-  if (await canBindHost('127.0.0.2')) return '127.0.0.2'
-  const ifaces = os.networkInterfaces()
-  for (const entries of Object.values(ifaces)) {
+  const candidates = []
+  for (const entries of Object.values(os.networkInterfaces())) {
     for (const entry of entries || []) {
-      if (entry.family === 'IPv4' && !entry.internal && entry.address && entry.address !== '127.0.0.1') {
-        if (await canBindHost(entry.address)) return entry.address
+      if (entry.family === 'IPv4' && !entry.internal && entry.address && !isIpv4Loopback(entry.address)) {
+        candidates.push(entry.address)
       }
     }
+  }
+  for (const address of candidates) {
+    if (await canBindHost(address)) return address
   }
   return null
 }
 
 function formatHostForUrl(host) {
   return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+}
+
+const HTTPS_443_REDIRECT_PRELOAD = (() => {
+  const source = [
+    "import https from 'node:https'",
+    'const realRequest = https.request',
+    'https.request = function (options, callback) {',
+    "  if (options && typeof options === 'object' && options.port === 443 && process.env.ZR_TEST_HTTPS_443_PORT) {",
+    '    options = Object.assign({}, options, { port: Number(process.env.ZR_TEST_HTTPS_443_PORT) })',
+    '  }',
+    '  return realRequest.call(this, options, callback)',
+    '}',
+  ].join('\n')
+  return `--import=data:text/javascript;base64,${Buffer.from(source).toString('base64')}`
+})()
+
+function upstreamCookieNames(rawCookie) {
+  return String(rawCookie || '').split(';').map((part) => {
+    const eq = part.indexOf('=')
+    return eq >= 0 ? part.slice(0, eq).trim() : ''
+  }).filter(Boolean)
+}
+
+function assertNoGatewayCookie(rawCookie, deviceToken, label) {
+  const raw = String(rawCookie || '')
+  assert.ok(!raw.includes(deviceToken), `${label}: device token must not reach the upstream`)
+  assert.ok(!upstreamCookieNames(raw).includes('lg_device'), `${label}: trimmed cookie name lg_device must be stripped`)
 }
 
 async function startUpstreamServer({ host, protocol, cert }) {
@@ -176,6 +209,8 @@ async function verifyTargetProxy({ host, protocol, cert }) {
     assert.equal(JSON.parse(status.body).target, expectedAuthority)
 
     const { cookie } = await pairDevice(gwPort, 'Target Test Device')
+    const deviceToken = cookie.slice(cookie.indexOf('=') + 1)
+    const deviceCookieVariants = [cookie, `lg_device =${deviceToken}`, `lg_device\t=${deviceToken}`]
 
     // 1. First navigation triggers upstream auth exchange (401 -> GET /?token=secret-tok -> 303 + Set-Cookie)
     const first = await request(gwPort, {
@@ -203,36 +238,79 @@ async function verifyTargetProxy({ host, protocol, cert }) {
     assert.ok(exchangeReq, 'token exchange must reach upstream')
     assert.equal(exchangeReq.headers.host, expectedAuthority)
 
-    // 2. Subsequent HTTP request with upstream cookie succeeds with rewritten Origin/Referer/Host
-    const second = await request(gwPort, {
-      path: '/chat',
+    // 2. Subsequent HTTP requests with upstream cookie succeed with rewritten Origin/Referer/Host
+    // for the standard device cookie and spacing variants that parseCookies still accepts.
+    for (const deviceCookie of deviceCookieVariants) {
+      const second = await request(gwPort, {
+        path: '/chat',
+        headers: {
+          ...REMOTE_HEADERS,
+          accept: 'text/html',
+          cookie: `${deviceCookie}; ${authCookie}; theme=dark; lg_device_extra=keep`,
+          origin: 'https://public.example.test',
+          referer: 'https://public.example.test/chat?id=42',
+        },
+      })
+      assert.equal(second.status, 200, `gateway must accept ${JSON.stringify(deviceCookie)}`)
+      assert.ok(second.body.includes('upstream-ok'))
+      const authedReq = up.seenHttp[up.seenHttp.length - 1]
+      assert.equal(authedReq.headers.host, expectedAuthority)
+      assert.equal(authedReq.headers.origin, expectedOrigin)
+      assert.equal(authedReq.headers.referer, `${expectedOrigin}/chat?id=42`)
+      const forwardedCookie = String(authedReq.headers.cookie || '')
+      assert.match(forwardedCookie, /(?:^|;\s*)dsh-auth-x=v1(?:;|$)/, 'normal HTTP proxy must forward upstream auth cookies')
+      assert.match(forwardedCookie, /(?:^|;\s*)theme=dark(?:;|$)/, 'other upstream cookies must survive filtering')
+      assert.match(forwardedCookie, /(?:^|;\s*)lg_device_extra=keep(?:;|$)/, 'prefix-similar cookie names must not be stripped')
+      assertNoGatewayCookie(forwardedCookie, deviceToken, `normal HTTP proxy ${JSON.stringify(deviceCookie)}`)
+    }
+
+    // 3. A non-navigation probe with only the device cookie (no fresh upstream dsh-auth cookie)
+    // reuses cachedUpstreamAuth, forwards the cached dsh-auth cookie, and skips a fresh exchange.
+    const exchangeCount = up.seenHttp.filter((r) => r.path.includes('token=secret-tok')).length
+    assert.equal(exchangeCount, 1, 'first navigation should exchange the token exactly once')
+    const probe = await request(gwPort, {
+      path: '/api/ping',
       headers: {
         ...REMOTE_HEADERS,
-        accept: 'text/html',
-        cookie: `${cookie}; ${authCookie}`,
-        origin: 'https://public.example.test',
-        referer: 'https://public.example.test/chat?id=42',
+        accept: 'application/json',
+        cookie,
       },
     })
-    assert.equal(second.status, 200)
-    assert.ok(second.body.includes('upstream-ok'))
-    const authedReq = up.seenHttp[up.seenHttp.length - 1]
-    assert.equal(authedReq.headers.host, expectedAuthority)
-    assert.equal(authedReq.headers.origin, expectedOrigin)
-    assert.equal(authedReq.headers.referer, `${expectedOrigin}/chat?id=42`)
+    assert.equal(probe.status, 200)
+    const probeReq = up.seenHttp[up.seenHttp.length - 1]
+    assert.match(
+      String(probeReq.headers.cookie || ''),
+      /(?:^|;\s*)dsh-auth-x=v1(?:;|$)/,
+      'cached upstream auth cookie must be forwarded to the upstream',
+    )
+    assertNoGatewayCookie(probeReq.headers.cookie, deviceToken, 'cached auth probe')
+    assert.equal(
+      up.seenHttp.filter((r) => r.path.includes('token=secret-tok')).length,
+      1,
+      'cachedUpstreamAuth must match the canonical target authority and skip a fresh exchange',
+    )
 
-    // 3. WebSocket upgrade forwards bracketed Host and protocol-accurate Origin/Referer
-    const wsRes = await wsUpgradeViaGateway(gwPort, {
-      path: '/ws',
-      cookie: `${cookie}; ${authCookie}`,
-      origin: 'https://public.example.test',
-      referer: 'https://public.example.test/ws?stream=1',
-    })
-    assert.equal(wsRes.echoed, true)
-    assert.equal(up.seenUpgrades.length, 1)
-    assert.equal(up.seenUpgrades[0].headers.host, expectedAuthority)
-    assert.equal(up.seenUpgrades[0].headers.origin, expectedOrigin)
-    assert.equal(up.seenUpgrades[0].headers.referer, `${expectedOrigin}/ws?stream=1`)
+    // 4. WebSocket upgrades forward bracketed Host, protocol-accurate Origin/Referer, and
+    // strip every accepted lg_device cookie spelling.
+    for (let i = 0; i < deviceCookieVariants.length; i++) {
+      const deviceCookie = deviceCookieVariants[i]
+      const wsRes = await wsUpgradeViaGateway(gwPort, {
+        path: '/ws',
+        cookie: `${deviceCookie}; ${authCookie}; ws-pref=1; lg_device_extra=w`,
+        origin: 'https://public.example.test',
+        referer: 'https://public.example.test/ws?stream=1',
+      })
+      assert.equal(wsRes.echoed, true, `gateway must accept WebSocket with ${JSON.stringify(deviceCookie)}`)
+      assert.equal(up.seenUpgrades.length, i + 1)
+      assert.equal(up.seenUpgrades[i].headers.host, expectedAuthority)
+      assert.equal(up.seenUpgrades[i].headers.origin, expectedOrigin)
+      assert.equal(up.seenUpgrades[i].headers.referer, `${expectedOrigin}/ws?stream=1`)
+      const upgradedCookie = String(up.seenUpgrades[i].headers.cookie || '')
+      assert.match(upgradedCookie, /(?:^|;\s*)dsh-auth-x=v1(?:;|$)/, 'WebSocket upgrade must forward upstream auth cookies')
+      assert.match(upgradedCookie, /(?:^|;\s*)ws-pref=1(?:;|$)/, 'WebSocket upgrade must keep other upstream cookies')
+      assert.match(upgradedCookie, /(?:^|;\s*)lg_device_extra=w(?:;|$)/, 'WebSocket upgrade must keep prefix-similar cookies')
+      assertNoGatewayCookie(upgradedCookie, deviceToken, `WebSocket upgrade ${JSON.stringify(deviceCookie)}`)
+    }
   } finally {
     await stopAll(up, gw.child)
   }
@@ -263,6 +341,149 @@ test('gateway proxies HTTP, WebSocket upgrades, and auth exchange to HTTPS loopb
     if (await canBindHost('::1')) {
       await verifyTargetProxy({ host: '::1', protocol: 'https:', cert })
     }
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true })
+  }
+})
+
+async function verifyDefaultPortAuthority({ host, cert }) {
+  const up = await startUpstreamServer({ host, protocol: 'https:', cert })
+  const hostForUrl = formatHostForUrl(host)
+  const expectedAuthority = `${hostForUrl}:443`
+  const expectedOrigin = `https://${hostForUrl}`
+  const nodeOptions = [process.env.NODE_OPTIONS, HTTPS_443_REDIRECT_PRELOAD].filter(Boolean).join(' ')
+  const gw = startGateway(0, 443, {
+    LAN_GATE_TARGET_HOST: host,
+    LAN_GATE_TARGET_PROTOCOL: 'https:',
+    ZR_TEST_HTTPS_443_PORT: String(up.port),
+    NODE_OPTIONS: nodeOptions,
+  })
+  try {
+    const gwPort = await gw.ready
+    const status = await request(gwPort, { path: '/lan-gate/status' })
+    assert.equal(status.status, 200)
+    assert.equal(JSON.parse(status.body).target, expectedAuthority)
+
+    const { cookie } = await pairDevice(gwPort, 'Default Port Device')
+    const res = await request(gwPort, {
+      path: '/api/same-origin',
+      headers: {
+        ...REMOTE_HEADERS,
+        accept: 'application/json',
+        cookie: `${cookie}; dsh-auth-x=v1`,
+        origin: 'https://public.example.test',
+        referer: 'https://public.example.test/chat?id=7',
+      },
+    })
+    assert.equal(res.status, 200)
+    const forwarded = up.seenHttp[up.seenHttp.length - 1]
+    assert.equal(forwarded.headers.host, hostForUrl)
+    assert.equal(forwarded.headers.origin, expectedOrigin)
+    assert.equal(forwarded.headers.referer, `${expectedOrigin}/chat?id=7`)
+    const { sameOriginPost } = await import('../lib/http.js')
+    assert.equal(
+      sameOriginPost({ headers: forwarded.headers }),
+      true,
+      `default port authority must keep Host/Origin same-origin for ${expectedAuthority}`,
+    )
+  } finally {
+    await stopAll(up, gw.child)
+  }
+}
+
+test('gateway normalizes default HTTPS port 443 in Host/Origin for IPv4 and IPv6 upstreams', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-upstream-443-'))
+  try {
+    const cert = makeSelfSignedCert(tempDir, 'DNS:localhost,IP:127.0.0.1,IP:::1')
+    await verifyDefaultPortAuthority({ host: '127.0.0.1', cert })
+    if (await canBindHost('::1')) {
+      await verifyDefaultPortAuthority({ host: '::1', cert })
+    }
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('gateway child reads targetHost and targetProtocol from lan-gate.config.json', async () => {
+  const ipv6 = await canBindHost('::1')
+  const host = ipv6 ? '::1' : '127.0.0.1'
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-file-config-target-'))
+  const certDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-file-config-tls-'))
+  let up = null
+  let gw = null
+  try {
+    const cert = makeSelfSignedCert(certDir, ipv6 ? 'DNS:localhost,IP:127.0.0.1,IP:::1' : 'DNS:localhost,IP:127.0.0.1')
+    fs.writeFileSync(
+      path.join(home, 'lan-gate.config.json'),
+      JSON.stringify({ targetHost: host, targetProtocol: 'https:' }),
+    )
+    up = await startUpstreamServer({ host, protocol: 'https:', cert })
+    const hostForUrl = formatHostForUrl(host)
+    const expectedAuthority = `${hostForUrl}:${up.port}`
+    gw = startGatewayAt(home, 0, up.port, {
+      LAN_GATE_TARGET_HOST: undefined,
+      LAN_GATE_TARGET_PROTOCOL: undefined,
+      LAN_GATE_UPSTREAM_TOKEN_URL: undefined,
+    })
+    const gwPort = await gw.ready
+    const status = await request(gwPort, { path: '/lan-gate/status' })
+    assert.equal(status.status, 200)
+    const statusBody = JSON.parse(status.body)
+    assert.equal(statusBody.target, expectedAuthority, 'status target must come from the config file')
+    assert.equal(statusBody.upstreamAuth, 'none')
+
+    const page = await request(gwPort, {
+      path: '/',
+      headers: { accept: 'text/html', cookie: 'dsh-auth-x=v1' },
+    })
+    assert.equal(page.status, 200, 'real HTTPS proxy request must succeed against the file-configured target')
+    assert.ok(page.body.includes('upstream-ok'))
+    const forwarded = up.seenHttp.find((r) => r.path === '/' && r.headers.host === expectedAuthority)
+    assert.ok(forwarded, 'forwarded Host must match the file-configured authority')
+  } finally {
+    if (gw) await stopAll(up, gw.child)
+    else if (up) await new Promise((resolve) => up.close(resolve))
+    fs.rmSync(home, { recursive: true, force: true })
+    fs.rmSync(certDir, { recursive: true, force: true })
+  }
+})
+
+async function verifyNonLoopbackSelfSignedRejected({ host, cert }) {
+  const up = await startUpstreamServer({ host, protocol: 'https:', cert })
+  const gw = startGateway(0, up.port, {
+    LAN_GATE_TARGET_HOST: host,
+    LAN_GATE_TARGET_PROTOCOL: 'https:',
+  })
+  try {
+    const gwPort = await gw.ready
+    const { cookie } = await pairDevice(gwPort, 'TLS Reject Device')
+    const res = await request(gwPort, {
+      path: '/',
+      headers: { ...REMOTE_HEADERS, accept: 'text/html', cookie },
+    })
+    assert.equal(res.status, 502, 'plain HTTPS proxy must reject a non-loopback self-signed upstream')
+    assert.equal(up.seenHttp.length, 0, 'TLS rejection must happen before any HTTP request reaches the upstream')
+
+    await assert.rejects(
+      wsUpgradeViaGateway(gwPort, { path: '/ws', cookie }),
+      /ws socket closed early|expected 101/i,
+    )
+    assert.equal(up.seenUpgrades.length, 0, 'WebSocket upgrade must not tunnel to an untrusted HTTPS upstream')
+  } finally {
+    await stopAll(up, gw.child)
+  }
+}
+
+test('gateway rejects non-loopback self-signed HTTPS upstreams on proxy and WebSocket paths', async (t) => {
+  const host = await pickNonLoopbackTrustedIpv4()
+  if (!host) {
+    t.skip('no non-loopback IPv4 address bindable on this host')
+    return
+  }
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-upstream-untrusted-tls-'))
+  try {
+    const cert = makeSelfSignedCert(tempDir, `DNS:localhost,IP:127.0.0.1,IP:::1,IP:${host}`)
+    await verifyNonLoopbackSelfSignedRejected({ host, cert })
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true })
   }
