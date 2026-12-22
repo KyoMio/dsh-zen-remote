@@ -2,7 +2,7 @@
 'use strict'
 const { test, before, after, beforeEach } = require('node:test')
 const assert = require('node:assert')
-const { execFileSync } = require('node:child_process')
+const { execFileSync, spawn } = require('node:child_process')
 const net = require('node:net')
 const http = require('node:http')
 const http2 = require('node:http2')
@@ -5173,3 +5173,104 @@ test('gateway: pwaBoot viaGateway flag and ETag separate local direct pages from
   const remoteAgain = await request(SHARED_PORT, { path: '/', headers: remoteHeaders })
   assert.strictEqual(remoteAgain.headers.etag, remote.headers.etag, 'paired remote ETag stays stable')
 })
+
+test('gateway: launch ETag changes when only the injected apple-touch-icon link changes (same upstream HTML and boot graph)', async () => {
+  const graph = {
+    rev: 'apple-touch-etag',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=e0e0f0f0', rev: 'e0e0f0f0', entries: ['pkg-a'] }],
+  }
+  const page = '<!doctype html><html><head><base href="/"><link rel="stylesheet" href="/assets/index-abc12345.css">'
+    + '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>'
+    + '<script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div></body></html>'
+  const target = await startMockTarget(0, page)
+  const gw = startGateway(0, target.address().port)
+  const oldDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-apple-touch-etag-'))
+  let oldGw = null
+  try {
+    const port = await gw.ready
+    const paired = await pairDevice(port, 'apple-touch-etag-phone')
+    const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+    const current = await request(port, { path: '/', headers })
+    assert.strictEqual(current.status, 200)
+    assert.match(current.headers.etag || '', /^W\/"[A-Za-z0-9_-]+"$/)
+    assert.ok(current.body.includes('<link rel="apple-touch-icon" href="/pwa/icons/icon-maskable-192.png">'))
+    const sameEtag = await request(port, { path: '/', headers: { ...headers, 'if-none-match': current.headers.etag } })
+    assert.strictEqual(sameEtag.status, 304, 'unchanged launch answers 304')
+
+    const oldHome = path.join(oldDir, 'home')
+    fs.mkdirSync(oldHome, { recursive: true })
+    fs.cpSync(path.join(__dirname, '..', 'pwa'), path.join(oldDir, 'pwa'), { recursive: true })
+    const serverSource = fs.readFileSync(path.join(__dirname, '..', 'lan-gate-server.cjs'), 'utf8')
+    const oldAppleTouch = "const APPLE_TOUCH = '<link rel=\"apple-touch-icon\" href=\"/pwa/icons/icon-192.png\">'"
+    const newAppleTouch = "const APPLE_TOUCH = '<link rel=\"apple-touch-icon\" href=\"/pwa/icons/icon-maskable-192.png\">'"
+    assert.ok(serverSource.includes(newAppleTouch), 'current gateway injects the maskable 192 apple-touch-icon')
+    const oldScript = path.join(oldDir, 'lan-gate-server.cjs')
+    fs.writeFileSync(oldScript, serverSource.replace(newAppleTouch, oldAppleTouch))
+    fs.copyFileSync(path.join(gw.home, 'lan-gate-state.json'), path.join(oldHome, 'lan-gate-state.json'))
+    oldGw = startGatewayFromScript(oldScript, oldHome, target.address().port)
+    const oldPort = await oldGw.ready
+    const legacy = await request(oldPort, { path: '/', headers })
+    assert.strictEqual(legacy.status, 200)
+    assert.match(legacy.headers.etag || '', /^W\/"[A-Za-z0-9_-]+"$/)
+    assert.ok(legacy.body.includes('<link rel="apple-touch-icon" href="/pwa/icons/icon-192.png">'))
+    assert.notStrictEqual(
+      current.headers.etag,
+      legacy.headers.etag,
+      'the same upstream HTML/boot graph with a different apple-touch-icon must produce a different launch ETag',
+    )
+
+    const revalidated = await request(port, { path: '/', headers: { ...headers, 'if-none-match': legacy.headers.etag } })
+    assert.strictEqual(revalidated.status, 200, 'a cached launch with the old apple-touch-icon ETag is not answered 304')
+    assert.ok(revalidated.body.includes('<link rel="apple-touch-icon" href="/pwa/icons/icon-maskable-192.png">'))
+    assert.strictEqual(revalidated.headers.etag, current.headers.etag)
+  } finally {
+    if (oldGw) await stopAll(null, oldGw.child)
+    await stopAll(target, gw.child)
+    fs.rmSync(oldDir, { recursive: true, force: true })
+  }
+})
+
+function startGatewayFromScript(scriptPath, home, targetPort) {
+  const child = spawn(process.execPath, [scriptPath], {
+    cwd: path.join(__dirname, '..'),
+    env: {
+      ...process.env,
+      DSH_HOME: home,
+      LAN_GATE_PORT: '0',
+      LAN_GATE_TARGET_PORT: String(targetPort),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let out = ''
+  const result = { child, logs: () => out }
+  child.stdout.on('data', (chunk) => { out += chunk })
+  child.stderr.on('data', (chunk) => { out += chunk })
+  result.ready = new Promise((resolve, reject) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      reject(new Error('legacy gateway did not become ready within 4000ms: ' + out))
+    }, 4000)
+    if (typeof timer.unref === 'function') timer.unref()
+    const onData = () => {
+      if (settled) return
+      const m = out.match(/\[lan-gate\] listening on \S+:(\d+)/)
+      if (!m) return
+      settled = true
+      clearTimeout(timer)
+      resolve(Number(m[1]))
+    }
+    child.stdout.on('data', onData)
+    child.stderr.on('data', onData)
+    child.once('exit', (code, signal) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(new Error(`legacy gateway exited before listening (code=${code}, signal=${signal}): ${out}`))
+    })
+    onData()
+  })
+  return result
+}
