@@ -1579,20 +1579,40 @@ test('gateway + inject.js: one shell handles failed boot, blank root recovery an
   for (const cb of docListeners.DOMContentLoaded ?? []) cb()
   assert.equal(swListeners.message.length, 1)
   const realChild = makeEl('div')
+  realChild.textContent = 'Mounted'
   root.appendChild(realChild)
+  let innerTextReads = 0
+  Object.defineProperty(root, 'innerText', {
+    configurable: true,
+    get() { innerTextReads += 1; return '' },
+    set() {}
+  })
+  const flushBlankSchedule = () => {
+    for (const t of timers) {
+      if (!t.cleared && t.ms === 250) {
+        t.cleared = true
+        t.fn()
+      }
+    }
+  }
   for (const obs of observers) { if (!obs.disconnected) obs.cb() }
   assert.strictEqual(findById(body, 'dsh-zen-boot'), null)
+  assert.equal(innerTextReads, 0, 'mount and diagnostics must not read root.innerText')
 
   assert.ok(timers.find((t) => t.ms === 12000).cleared, 'a completed boot cancels the slow message')
   // A transient empty root should never cover a recovered workspace.
   realChild.remove()
   notify()
+  flushBlankSchedule()
   root.appendChild(realChild)
   notify()
+  flushBlankSchedule()
   assert.ok(timers.find((t) => t.ms === 1500).cleared)
   assert.strictEqual(findById(body, 'dsh-zen-boot'), null)
   realChild.remove()
   for (const obs of observers) { if (!obs.disconnected && obs.targets.includes(root)) obs.cb() }
+  assert.strictEqual(timers.findLast((t) => !t.cleared && t.ms === 1500), undefined, 'blank check is coalesced onto coarse timer instead of running synchronously per mutation')
+  flushBlankSchedule()
   assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'guard waits for 1500ms debounce before appearing')
   const blankTimer = timers.findLast((t) => !t.cleared && t.ms === 1500)
   assert.ok(blankTimer, 'post-mount empty #root arms 1500ms blank watchdog timer')
@@ -1614,20 +1634,23 @@ test('gateway + inject.js: one shell handles failed boot, blank root recovery an
   recoveredChild.textContent = 'Workspaces'
   root.appendChild(recoveredChild)
   for (const obs of observers) { if (!obs.disconnected && obs.targets.includes(root)) obs.cb() }
+  flushBlankSchedule()
   assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'guard removes itself when #root recovers')
 
-  // Collapsed/visually blank #root child post-mount (no home shell, zero height, empty innerText) -> triggers guard after 1500ms
+  // Collapsed/visually blank #root child post-mount (hidden home, empty visible shell) -> triggers guard after 3000ms confirmation window
   recoveredChild.remove()
   const emptyShell = makeEl('div')
+  emptyShell.textContent = '   '
   root.appendChild(emptyShell)
   root.getBoundingClientRect = () => ({ height: 0, width: 393 })
-  root.innerText = '   '
   for (const obs of observers) { if (!obs.disconnected && obs.targets.includes(root)) obs.cb() }
   const hiddenHome = makeEl('div')
   hiddenHome.setAttribute('data-mobile-nav', 'home')
   hiddenHome.setAttribute('aria-hidden', 'true')
+  hiddenHome.textContent = 'Hidden home text'
   root.appendChild(hiddenHome)
   notify()
+  flushBlankSchedule()
   const collapsedTimer = timers.findLast((t) => !t.cleared && t.ms === 1500)
   assert.ok(collapsedTimer, 'collapsed empty post-mount UI arms 1500ms blank watchdog timer')
   collapsedTimer.cleared = true
@@ -1638,10 +1661,12 @@ test('gateway + inject.js: one shell handles failed boot, blank root recovery an
   collapsedConfirm.fn()
   assert.ok(findById(body, 'dsh-zen-boot'), 'collapsed empty post-mount UI displays #dsh-zen-boot')
 
-  // A fixed workspace can paint text with a collapsed parent.
-  root.innerText = 'Sessions loaded'
+  // A fixed workspace can paint text with a collapsed parent without reading innerText.
+  emptyShell.textContent = 'Sessions loaded'
   for (const obs of observers) { if (!obs.disconnected && obs.targets.includes(root)) obs.cb() }
+  flushBlankSchedule()
   assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'guard clears once visible UI text recovers')
+  assert.equal(innerTextReads, 0, 'post-mount blank checks never force synchronous root.innerText layout reads')
 
   // dsh-pwa-auth-lost after mount still displays guard overlay, clears all 4 nav keys, and calls location.replace('/')
   for (const fn of swListeners.message || []) fn({ data: { type: 'dsh-pwa-auth-lost' } })
@@ -4603,8 +4628,17 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
   for (const obs of observers) { if (!obs.disconnected) obs.cb() }
   assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'real UI dismisses the shell')
   assert.ok(removedSessionKeys.includes('dsh_offline_retry'), 'formal UI mount clears the offline retry backoff counter')
+  const flushBlankSchedule = () => {
+    for (const t of timers) {
+      if (!t.cleared && t.ms === 250) {
+        t.cleared = true
+        t.fn()
+      }
+    }
+  }
   home.remove()
   for (const obs of observers) { if (!obs.disconnected) obs.cb() }
+  flushBlankSchedule()
   const blankTimer = timers.findLast((t) => !t.cleared && t.ms === 1500)
   assert.ok(blankTimer)
   blankTimer.cleared = true
@@ -4612,6 +4646,7 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
   assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'one blank tick does not cover the screen')
   root.appendChild(home)
   for (const obs of observers) { if (!obs.disconnected) obs.cb() }
+  flushBlankSchedule()
   const pendingConfirm = timers.findLast((t) => !t.cleared && t.ms === 1500)
   if (pendingConfirm) {
     pendingConfirm.cleared = true
@@ -4620,8 +4655,9 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
   assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'a short session-switch blank never flashes a full-screen error')
   // Persistent blank still recovers the shell after both stability ticks.
   home.remove()
-  root.innerText = ''
+  root.textContent = ''
   for (const obs of observers) { if (!obs.disconnected) obs.cb() }
+  flushBlankSchedule()
   const blank2 = timers.findLast((t) => !t.cleared && t.ms === 1500)
   assert.ok(blank2)
   blank2.cleared = true
@@ -4641,6 +4677,7 @@ test('gateway + inject.js: sw-unreachable keeps normal loading, blank guard wait
   home2.appendChild(row2)
   root.appendChild(home2)
   for (const obs of observers) { if (!obs.disconnected) obs.cb() }
+  flushBlankSchedule()
   assert.strictEqual(findById(body, 'dsh-zen-boot'), null)
   win.__DSH_BOOT__ = {
     rev: 'g-new',

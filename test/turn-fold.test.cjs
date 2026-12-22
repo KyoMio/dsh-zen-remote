@@ -103,17 +103,17 @@ test('TURN_FOLD_CSS invariant: BORN_FOLDED covers every PROCESS_KINDS, phone + o
   }
 })
 
-test('synchronous MutationObserver markWholeRows, root ACTIVE_ATTR lifecycle, and stale open sweep', () => {
+test('shared hub markWholeRows + scan wiring, root ACTIVE_ATTR lifecycle, and stale open sweep', () => {
   const attach = effectSrc.match(/const attach = \(\): void => \{([\s\S]*?)\n {4}\}/)
   const detach = effectSrc.match(/const detach = \(\): void => \{([\s\S]*?)\n {4}\}/)
   assert.ok(attach && detach)
   assert.match(attach[1], /setAttribute\(ACTIVE_ATTR, ''\)/)
   assert.match(detach[1], /removeAttribute\(ACTIVE_ATTR\)/)
 
-  const wiring = effectSrc.match(/observer = new MutationObserver\(([\s\S]*?)\n {6}\}\)/)
+  const wiring = effectSrc.match(/unsubscribe = subscribeDomObserver\(\{([\s\S]*?)\n {6}\}\)/)
   assert.ok(wiring)
   assert.match(wiring[1], /markWholeRows\(records\)/)
-  assert.match(wiring[1], /schedule\(\)/)
+  assert.match(wiring[1], /scan\(\)/)
   const mark = effectSrc.match(/const markWholeRows = [\s\S]*?\n {4}\}/)
   assert.ok(mark)
   assert.match(mark[0], /foldsWholeRow\(row, thinks\)\) row\.setAttribute\(FOLD, ''\)/)

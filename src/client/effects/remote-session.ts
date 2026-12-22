@@ -8,6 +8,7 @@ import { installRemoteWebSocketGuard } from '../remote-fetch.ts'
 import { en, zh } from '../locales.ts'
 import { REMOTE_SERVER_ATTRIBUTE } from '../../client-data/model-group-side.ts'
 import { isPwaGatewayContext, isViaGatewayContext } from '../pwa-install-guide.ts'
+import { recordsTouchSelector, subscribeDomObserver } from './dom-observer-hub.ts'
 
 export const REMOTE_EXPORT_ITEM_ATTR = 'data-zen-remote-export-item'
 export const REMOTE_EXPORT_ICON_SELECTOR =
@@ -284,15 +285,17 @@ export function installRemoteSessionGuard(ctx: ClientContext): void {
       syncViaGatewayMenuItems(document)
     }
     sync()
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, {
+    const unsubscribe = subscribeDomObserver({
       childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['disabled', 'aria-disabled'],
+      attributes: ['disabled', 'aria-disabled'],
+      match: (records) => recordsTouchSelector(records, '[data-context-menu]', {
+        skipChatFlow: true,
+        includeAttributes: ['disabled', 'aria-disabled'],
+      }),
+      onMutation: sync,
     })
     return () => {
-      observer.disconnect()
+      unsubscribe()
       for (const el of document.querySelectorAll(`[${REMOTE_EXPORT_ITEM_ATTR}]`)) el.removeAttribute(REMOTE_EXPORT_ITEM_ATTR)
       for (const el of document.querySelectorAll(`[${VIA_GATEWAY_HOST_ITEM_ATTR}]`)) el.removeAttribute(VIA_GATEWAY_HOST_ITEM_ATTR)
     }

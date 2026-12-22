@@ -1,8 +1,10 @@
 import type { ClientContext } from '../compat/types.ts'
+import { recordsTouchSelector, subscribeDomObserver } from './dom-observer-hub.ts'
 
 const PHONE_QUERY = '(max-width: 767px)'
 
 const BAR_SELECTOR = '[data-slot="conversation.composer.bar"]'
+const COMPOSER_RELEVANT_SELECTOR = `${BAR_SELECTOR}, [data-slot="conversation.input.dock"], [data-mobile-nav="composer-chips"]`
 
 /**
  * Where a secondary control can legally sit in the composer, as ONE selector
@@ -280,20 +282,21 @@ export function installModelSheetExtras(ctx: ClientContext): void {
       }
     }
 
-    // Synchronous in the observer callback, never behind rAF: the callback is
-    // a microtask and runs before this frame paints, so the strip and the
-    // parked nodes are in place the first time their frame is drawn. A rAF
-    // would land a frame late (AGENTS.md's "晚一帧" rule). Body-level
-    // childList is the same shape modal-back.ts uses. The observer also sees
-    // this effect's own moves; sync is idempotent, so the extra pass is a
-    // no-op.
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, { childList: true, subtree: true })
+    const unsubscribe = subscribeDomObserver({
+      childList: true,
+      match: (records) => {
+        for (const bar of bars.keys()) {
+          if (!bar.isConnected) return true
+        }
+        return recordsTouchSelector(records, COMPOSER_RELEVANT_SELECTOR, { skipChatFlow: true })
+      },
+      onMutation: sync,
+    })
     phone.addEventListener('change', sync)
     sync()
 
     return () => {
-      observer.disconnect()
+      unsubscribe()
       phone.removeEventListener('change', sync)
       releaseAll()
     }

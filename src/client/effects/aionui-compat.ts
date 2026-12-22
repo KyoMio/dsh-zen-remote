@@ -1,4 +1,5 @@
 import type { ClientContext } from '../compat/types.ts'
+import { recordsTouchAttributes, subscribeDomObserver } from './dom-observer-hub.ts'
 
 /** dsh-web-ui 兼容：explorer / preview 列的显隐标记与升起动画（同域同机制，合并一处）。 */
 export function installAionuiCompat(ctx: ClientContext): void {
@@ -108,13 +109,16 @@ export function installAionuiCompat(ctx: ClientContext): void {
       }
       document.addEventListener('click', onTap, true)
       document.addEventListener('click', onCollapse, true)
-      const observer = new MutationObserver(sync)
-      observer.observe(document.body, { attributes: true, subtree: true, attributeFilter: ['style'] })
+      const unsubscribe = subscribeDomObserver({
+        attributes: ['style'],
+        match: (records) => recordsTouchAttributes(records, ['style'], '[data-aionui-preview-col]'),
+        onMutation: sync,
+      })
       sync()
       cleanup = () => {
         document.removeEventListener('click', onTap, true)
         document.removeEventListener('click', onCollapse, true)
-        observer.disconnect()
+        unsubscribe()
       }
     }
     install()
@@ -139,7 +143,7 @@ export function installAionuiCompat(ctx: ClientContext): void {
         cleanup = undefined
         return
       }
-      const cols = ['[data-aionui-explorer-col]', '[data-aionui-preview-col]']
+      const cols = ['[data-aionui-explorer-col]', '[data-aionui-preview-col]'] as const
       const seen = new Map<string, boolean>()
       const play = (el: Element): void => {
         el.animate(
@@ -150,8 +154,8 @@ export function installAionuiCompat(ctx: ClientContext): void {
           { duration: 280, easing: 'cubic-bezier(.16, 1, .3, 1)', fill: 'backwards' },
         )
       }
-      const check = (): void => {
-        for (const sel of cols) {
+      const check = (targets: readonly string[] = cols): void => {
+        for (const sel of targets) {
           const el = document.querySelector(sel)
           if (el === null) continue
           const visible = getComputedStyle(el).visibility === 'visible'
@@ -160,13 +164,35 @@ export function installAionuiCompat(ctx: ClientContext): void {
           seen.set(sel, visible)
         }
       }
-      const observer = new MutationObserver(check)
-      // Visibility flips come through inline style mutations (suite) or the
-      // explorer-open marker on the frame; class changes are watched too.
-      observer.observe(document.body, { attributes: true, subtree: true, attributeFilter: ['style', 'class', 'data-aionui-explorer-open'] })
+      const changedColsFor = (records: readonly MutationRecord[]): string[] => {
+        const affected: string[] = []
+        if (
+          recordsTouchAttributes(records, ['data-aionui-explorer-open'])
+          || recordsTouchAttributes(records, ['style', 'class'], '[data-aionui-explorer-col]')
+        ) {
+          affected.push('[data-aionui-explorer-col]')
+        }
+        if (
+          recordsTouchAttributes(records, ['data-aionui-preview-open'])
+          || recordsTouchAttributes(records, ['style', 'class'], '[data-aionui-preview-col]')
+        ) {
+          affected.push('[data-aionui-preview-col]')
+        }
+        return affected
+      }
+      // Visibility flips come through inline style/class mutations on the
+      // columns or the explorer/preview open markers on the frame.
+      const unsubscribe = subscribeDomObserver({
+        attributes: ['style', 'class', 'data-aionui-explorer-open', 'data-aionui-preview-open'],
+        match: (records) => changedColsFor(records).length > 0,
+        onMutation: (records) => {
+          const affected = changedColsFor(records)
+          check(affected.length > 0 ? affected : cols)
+        },
+      })
       check()
       cleanup = () => {
-        observer.disconnect()
+        unsubscribe()
       }
     }
     install()

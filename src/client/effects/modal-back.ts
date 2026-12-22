@@ -20,6 +20,7 @@
 
 import type { ClientContext } from '../compat/types.ts'
 import { hasLayer, popLayer, pushLayer } from '../history-nav.ts'
+import { recordsTouchAttributes, recordsTouchSelector, subscribeDomObserver } from './dom-observer-hub.ts'
 
 const PHONE = '(max-width: 767px)'
 const MODAL = '[aria-modal="true"]:not([data-mobile-nav])'
@@ -65,13 +66,23 @@ export function installModalBack(ctx: ClientContext): void {
       }
     }
 
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-modal'] })
+    const unsubscribe = subscribeDomObserver({
+      childList: true,
+      attributes: ['aria-modal'],
+      match: (records) => {
+        for (const el of tracked.keys()) {
+          if (!el.isConnected) return true
+        }
+        if (recordsTouchAttributes(records, ['aria-modal'])) return true
+        return recordsTouchSelector(records, '[aria-modal="true"]', { skipChatFlow: true })
+      },
+      onMutation: sync,
+    })
     phone.addEventListener('change', sync)
     sync()
 
     return () => {
-      observer.disconnect()
+      unsubscribe()
       phone.removeEventListener('change', sync)
       for (const id of tracked.values()) if (hasLayer(id)) popLayer(id)
       tracked.clear()

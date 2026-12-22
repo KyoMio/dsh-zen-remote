@@ -384,6 +384,8 @@
   var guardObserver = null
   var postMountBlankTimer = null
   var postMountBlankConfirmTimer = null
+  var postMountBlankScheduleTimer = null
+  var POST_MOUNT_BLANK_CHECK_DELAY_MS = 250
   var postMountBlankSignature = ''
   var postMountRouteKey = ''
   var retryPending = false
@@ -414,6 +416,82 @@
     return state === 'issue' || state === 'retrying'
   }
 
+  var NON_VISIBLE_TAGS = { SCRIPT: 1, STYLE: 1, TEMPLATE: 1, LINK: 1, META: 1, NOSCRIPT: 1 }
+  var SELF_VISIBLE_TAGS = { IMG: 1, SVG: 1, CANVAS: 1, VIDEO: 1, AUDIO: 1, IFRAME: 1, INPUT: 1, TEXTAREA: 1, SELECT: 1, HR: 1 }
+
+  function isNonVisibleStructuralEl(el) {
+    if (!el) return true
+    var tag = el.tagName ? String(el.tagName).toUpperCase() : ''
+    if (NON_VISIBLE_TAGS[tag]) return true
+    if (el.hidden === true) return true
+    if (typeof el.hasAttribute === 'function' && (el.hasAttribute('hidden') || el.hasAttribute('data-dsh-boot'))) return true
+    if (typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true') return true
+    return false
+  }
+
+  function hasNonLayoutVisibleContent(rootEl) {
+    if (!rootEl) return false
+    function walk(node, isRoot) {
+      if (!node) return false
+      if (node.nodeType === 3) {
+        return typeof node.textContent === 'string' && node.textContent.trim().length > 0
+      }
+      var hasDomNodeType = typeof node.nodeType === 'number'
+      if (hasDomNodeType && node.nodeType !== 1) return false
+      if (!isRoot && isNonVisibleStructuralEl(node)) return false
+      var tag = node.tagName ? String(node.tagName).toUpperCase() : ''
+      if (!isRoot && SELF_VISIBLE_TAGS[tag]) return true
+      if (node.childNodes && typeof node.childNodes.length === 'number') {
+        for (var i = 0; i < node.childNodes.length; i += 1) {
+          if (walk(node.childNodes[i], false)) return true
+        }
+        return false
+      }
+      if (typeof node.textContent === 'string' && node.textContent.trim().length > 0) return true
+      var children = node.children
+      if (children && typeof children.length === 'number') {
+        for (var j = 0; j < children.length; j += 1) {
+          if (walk(children[j], false)) return true
+        }
+      }
+      return false
+    }
+    return walk(rootEl, true)
+  }
+
+  function nonLayoutTextLen(rootEl, limit) {
+    if (!rootEl) return 0
+    var cap = typeof limit === 'number' && limit > 0 ? limit : 256
+    var total = 0
+    function walk(node, isRoot) {
+      if (!node || total >= cap) return
+      if (node.nodeType === 3) {
+        if (typeof node.textContent === 'string') total += node.textContent.trim().length
+        return
+      }
+      var hasDomNodeType = typeof node.nodeType === 'number'
+      if (hasDomNodeType && node.nodeType !== 1) return
+      if (!isRoot && isNonVisibleStructuralEl(node)) return
+      if (node.childNodes && typeof node.childNodes.length === 'number') {
+        for (var i = 0; i < node.childNodes.length && total < cap; i += 1) {
+          walk(node.childNodes[i], false)
+        }
+        return
+      }
+      if (typeof node.textContent === 'string') {
+        total += node.textContent.trim().length
+      }
+      var children = node.children
+      if (children && typeof children.length === 'number') {
+        for (var j = 0; j < children.length && total < cap; j += 1) {
+          walk(children[j], false)
+        }
+      }
+    }
+    walk(rootEl, true)
+    return total > cap ? cap : total
+  }
+
   function reportPwaDiag(ev, detail) {
     try {
       var fetchFn = window && typeof window.fetch === 'function'
@@ -423,9 +501,7 @@
       diagSent += 1
       var root = typeof document.getElementById === 'function' ? document.getElementById('root') : null
       var home = typeof document.querySelector === 'function' ? document.querySelector('[data-mobile-nav="home"]') : null
-      var txtRaw = root && typeof root.innerText === 'string'
-        ? root.innerText
-        : (document.body && typeof document.body.innerText === 'string' ? document.body.innerText : '')
+      var textLen = nonLayoutTextLen(root || document.body, 4096)
       var pwaObj = window.__DSH_PWA__
       var st = pwaObj && typeof pwaObj.directStats === 'function' ? pwaObj.directStats() : null
       var modeVal = st && st.mode ? String(st.mode) : (pwaObj && pwaObj.connectionState && pwaObj.connectionState.mode ? String(pwaObj.connectionState.mode) : '')
@@ -440,7 +516,7 @@
           mode: modeVal.slice(0, 16),
           rootCount: root ? root.childElementCount : -1,
           hasHome: Boolean(home),
-          textLen: txtRaw.trim().length
+          textLen: textLen
         })
       }).catch(function () {})
     } catch (e) {}
@@ -452,11 +528,8 @@
     if (home && home.getAttribute('aria-hidden') !== 'true') return false
     if (!isRealUiMounted()) return true
     var root = document.getElementById('root')
-    // A fixed workspace can be visible even when its parent has no height.
-    if (typeof root.innerText === 'string') return !root.innerText.trim()
-    if (typeof root.getBoundingClientRect !== 'function') return false
-    var rect = root.getBoundingClientRect()
-    return !rect || rect.height < 40
+    if (!root) return true
+    return !hasNonLayoutVisibleContent(root)
   }
 
   var BOOT_ID = ['dsh', 'zen', 'boot'].join('-')
@@ -870,7 +943,13 @@
   function postMountBlankSignatureOf() {
     var root = typeof document.getElementById === 'function' ? document.getElementById('root') : null
     if (!root) return '0'
-    return String(root.childElementCount || 0) + ':' + String(typeof root.innerText === 'string' ? root.innerText.trim().length : 0)
+    return String(root.childElementCount || 0) + ':' + String(nonLayoutTextLen(root, 256))
+  }
+  function clearPostMountBlankSchedule() {
+    if (postMountBlankScheduleTimer !== null) {
+      clearTimeout(postMountBlankScheduleTimer)
+      postMountBlankScheduleTimer = null
+    }
   }
   function clearPostMountBlankTimers() {
     if (postMountBlankTimer) {
@@ -882,6 +961,18 @@
       postMountBlankConfirmTimer = null
     }
     postMountBlankSignature = ''
+  }
+  function schedulePostMountBlankCheck() {
+    if (authLost || !bootShell) return
+    if (postMountBlankScheduleTimer !== null) return
+    if (typeof setTimeout === 'function') {
+      postMountBlankScheduleTimer = setTimeout(function () {
+        postMountBlankScheduleTimer = null
+        syncPostMountBlankState()
+      }, POST_MOUNT_BLANK_CHECK_DELAY_MS)
+    } else {
+      syncPostMountBlankState()
+    }
   }
   function syncPostMountBlankState() {
     if (authLost || !bootShell) return
@@ -929,6 +1020,7 @@
     clearTimeout(preparingTimer)
     clearTimeout(slowTimer)
     clearRetryState()
+    clearPostMountBlankSchedule()
     if (guardPollTimer) clearInterval(guardPollTimer)
     if (guardObserver) guardObserver.disconnect()
   }
@@ -942,7 +1034,7 @@
     reportPwaDiag('ui-mounted', '')
     var root = document.getElementById('root')
     if (!root || !bootShell || typeof MutationObserver !== 'function') return
-    var observer = new MutationObserver(syncPostMountBlankState)
+    var observer = new MutationObserver(schedulePostMountBlankCheck)
     observer.observe(root, { childList: true, subtree: true, attributeFilter: ['aria-hidden'] })
     syncPostMountBlankState()
   }
