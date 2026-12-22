@@ -4,7 +4,7 @@ import type net from 'node:net'
 import { safeNetworkInterfaces } from '../network-interfaces.js'
 import { normalizeIceServerList, normalizeStunServerList, parseIceUrl, type HostedIceServer } from './guidance.js'
 
-interface NdcDataChannel {
+export interface NdcDataChannel {
   getLabel(): string
   isOpen(): boolean
   onOpen(cb: () => void): void
@@ -18,7 +18,7 @@ interface NdcDataChannel {
   close(): void
 }
 
-interface NdcPeerConnection {
+export interface NdcPeerConnection {
   onLocalDescription(cb: (sdp: string, type: string) => void): void
   onLocalCandidate(cb: (candidate: string, mid: string) => void): void
   onGatheringStateChange(cb: (state: string) => void): void
@@ -37,7 +37,7 @@ interface NdcIceServerObject {
   relayType?: 'TurnUdp' | 'TurnTcp' | 'TurnTls'
 }
 
-interface NdcModule {
+export interface NdcModule {
   PeerConnection: new (peerName: string, config: { iceServers: (string | NdcIceServerObject)[]; portRangeBegin?: number; portRangeEnd?: number }) => NdcPeerConnection
   cleanup?: () => void
 }
@@ -68,7 +68,33 @@ export interface HostedDirectBridgeOptions {
   getStunServers?: () => string[]
   getIceServers?: () => HostedIceServer[]
   gatherTimeoutMs?: number
+  gatherSettleMs?: number
+  answerTimeoutMs?: number
+  ndcModule?: NdcModule
   onLog?: (msg: string) => void
+}
+
+export type IceCandidateType = 'host' | 'srflx' | 'prflx' | 'relay'
+
+export const DEFAULT_ICE_GATHER_SETTLE_MS = 400
+export const DEFAULT_ICE_GATHER_MAX_MS = 2200
+export const DEFAULT_ICE_ANSWER_TIMEOUT_MS = 3500
+
+const ICE_CANDIDATE_TYPE_RE = /\btyp\s+(host|srflx|prflx|relay)\b/i
+const ICE_MDNS_HOST_RE = /\.local\b/i
+
+export function classifyIceCandidateType(candidate: string): IceCandidateType | null {
+  if (typeof candidate !== 'string' || candidate.length === 0) return null
+  const match = ICE_CANDIDATE_TYPE_RE.exec(candidate)
+  if (match && match[1]) {
+    return match[1].toLowerCase() as IceCandidateType
+  }
+  if (ICE_MDNS_HOST_RE.test(candidate)) return 'host'
+  return null
+}
+
+export function isRemoteIceCandidateType(type: IceCandidateType | null): boolean {
+  return type === 'srflx' || type === 'relay' || type === 'prflx'
 }
 
 function formatIceHost(host: string): string {
@@ -364,6 +390,10 @@ export class HostedDirectBridge {
   }
 
   async #loadNdc(): Promise<NdcModule | null> {
+    if (this.opts.ndcModule !== undefined) {
+      this.#available = true
+      return this.opts.ndcModule
+    }
     if (this.#ndcPromise !== null) return this.#ndcPromise
     this.#ndcPromise = (async () => {
       try {
@@ -423,19 +453,62 @@ export class HostedDirectBridge {
     let answerSdp: string | null = null
     let answerType = 'answer'
     let gathered = false
+    let candidateBudgetExpired = false
 
+    const maxGatherMs = this.opts.gatherTimeoutMs ?? DEFAULT_ICE_GATHER_MAX_MS
+    const settleMs = Math.min(this.opts.gatherSettleMs ?? DEFAULT_ICE_GATHER_SETTLE_MS, maxGatherMs)
+    const answerTimeoutMs = this.opts.answerTimeoutMs ?? Math.max(DEFAULT_ICE_ANSWER_TIMEOUT_MS, maxGatherMs)
+
+    let cancelGather = () => {}
     const gatherPromise = new Promise<void>((resolve) => {
       let settled = false
       let completeDrainTimer: ReturnType<typeof setTimeout> | null = null
+      let settleTimer: ReturnType<typeof setTimeout> | null = null
       const done = () => {
         if (settled) return
         settled = true
-        clearTimeout(timer)
-        if (completeDrainTimer !== null) clearTimeout(completeDrainTimer)
+        clearTimeout(maxGatherTimer)
+        clearTimeout(answerTimer)
+        if (settleTimer !== null) {
+          clearTimeout(settleTimer)
+          settleTimer = null
+        }
+        if (completeDrainTimer !== null) {
+          clearTimeout(completeDrainTimer)
+          completeDrainTimer = null
+        }
         resolve()
       }
+      cancelGather = done
+
+      const onCandidateBudgetExpired = () => {
+        if (settled || candidateBudgetExpired) return
+        candidateBudgetExpired = true
+        clearTimeout(maxGatherTimer)
+        if (settleTimer !== null) {
+          clearTimeout(settleTimer)
+          settleTimer = null
+        }
+        if (completeDrainTimer !== null) {
+          clearTimeout(completeDrainTimer)
+          completeDrainTimer = null
+        }
+        if (answerSdp !== null) done()
+      }
+
+      const armSettleTimer = () => {
+        if (settled || gathered || candidateBudgetExpired || settleTimer !== null) return
+        settleTimer = setTimeout(onCandidateBudgetExpired, settleMs)
+        if (typeof settleTimer.unref === 'function') settleTimer.unref()
+      }
+
       const finishWhenReady = () => {
-        if (answerSdp === null || !gathered) return
+        if (answerSdp === null) return
+        if (candidateBudgetExpired) {
+          done()
+          return
+        }
+        if (!gathered) return
         if (localCandidates.length > 0) {
           done()
           return
@@ -447,8 +520,12 @@ export class HostedDirectBridge {
           if (typeof completeDrainTimer.unref === 'function') completeDrainTimer.unref()
         }
       }
-      const timer = setTimeout(done, this.opts.gatherTimeoutMs ?? 500)
-      if (typeof timer.unref === 'function') timer.unref()
+
+      const maxGatherTimer = setTimeout(onCandidateBudgetExpired, maxGatherMs)
+      if (typeof maxGatherTimer.unref === 'function') maxGatherTimer.unref()
+
+      const answerTimer = setTimeout(done, answerTimeoutMs)
+      if (typeof answerTimer.unref === 'function') answerTimer.unref()
 
       pc.onLocalDescription((sdp, type) => {
         try {
@@ -460,6 +537,9 @@ export class HostedDirectBridge {
       pc.onLocalCandidate((candidate, mid) => {
         try {
           localCandidates.push({ candidate, mid })
+          if (isRemoteIceCandidateType(classifyIceCandidateType(candidate))) {
+            armSettleTimer()
+          }
           if (completeDrainTimer !== null) finishWhenReady()
         } catch { /* ignore */ }
       })
@@ -514,6 +594,7 @@ export class HostedDirectBridge {
         }
       }
     } catch (err) {
+      cancelGather()
       this.#closeSession(sessionId)
       return { ok: false, reason: err instanceof Error ? err.message : 'signal-failed' }
     }
