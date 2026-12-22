@@ -85,7 +85,7 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     box-sizing: border-box;
     padding: 12px;
     border-radius: 16px;
-    background: var(--dsw-alias-bg-layer-2, #ffffff);
+    background: var(--dsw-alias-bg-layer-2, var(--zr-surface-card, #ffffff));
     box-shadow: 0 8px 32px rgba(0, 0, 0, .28);
     animation: dsh-mobile-nav-sheet-up .22s var(--ds-ease-out, ease-in-out);
   }
@@ -108,7 +108,7 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     display: flex;
     gap: 2px;
     padding: 2px;
-    background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06));
+    background: var(--dsw-alias-interactive-bg-hover, var(--zr-surface-bg, #f5f6f8));
     border-radius: 12px;
   }
   [data-mobile-nav="info-tab"] {
@@ -117,7 +117,7 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     border: none;
     border-radius: 10px;
     background: transparent;
-    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .5));
+    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
     font-family: inherit;
     font-size: 14px;
     cursor: pointer;
@@ -125,8 +125,8 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     -webkit-tap-highlight-color: transparent;
   }
   [data-mobile-nav="info-tab"][data-selected] {
-    background: var(--dsw-alias-bg-layer-2, #ffffff);
-    color: var(--dsw-alias-label-primary, inherit);
+    background: var(--dsw-alias-bg-layer-2, var(--zr-surface-card, #ffffff));
+    color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
     font-weight: 600;
     box-shadow: 0 1px 3px rgba(0, 0, 0, .12);
   }
@@ -141,13 +141,13 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     border: none;
     border-radius: 50%;
     background: transparent;
-    color: var(--dsw-alias-label-secondary, inherit);
+    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
     cursor: pointer;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
   }
   [data-mobile-nav="info-close"]:active {
-    background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06));
+    background: var(--dsw-alias-interactive-bg-hover, var(--zr-surface-bg, #f5f6f8));
   }
 
   /* --- badges: agent preset, subagent count, cwd --- */
@@ -165,8 +165,8 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     max-width: 100%;
     padding: 4px 10px;
     border-radius: 999px;
-    background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06));
-    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .6));
+    background: var(--dsw-alias-interactive-bg-hover, var(--zr-surface-bg, #f5f6f8));
+    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
     font-size: 12px;
     line-height: 18px;
     overflow: hidden;
@@ -192,11 +192,11 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     min-height: 48px;
     padding: 8px 4px;
     border-radius: 12px;
-    background: var(--dsw-alias-bg-layer-1, rgba(0, 0, 0, .03));
+    background: var(--dsw-alias-bg-layer-1, var(--zr-surface-bg, #f5f6f8));
     text-align: center;
   }
   [data-mobile-nav="info-stat-value"] {
-    color: var(--dsw-alias-label-primary, inherit);
+    color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
     font-size: 17px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
@@ -231,7 +231,7 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     min-width: 0;
   }
   [data-mobile-nav="info-remote-label"] {
-    color: var(--dsw-alias-label-primary, inherit);
+    color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
     font-size: 13px;
     line-height: 1.3;
   }
@@ -253,7 +253,7 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     padding: 0;
     border: none;
     border-radius: 13px;
-    background: var(--dsw-alias-label-tertiary, rgba(0, 0, 0, .4));
+    background: var(--dsw-alias-label-tertiary, var(--zr-label-tertiary, #595f6b));
     cursor: pointer;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
@@ -291,8 +291,17 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     margin-bottom: 8px;
     padding: 8px 10px;
     border-radius: 10px;
-    background: var(--dsw-alias-state-warn-bg, rgba(217, 119, 6, .12));
+    background: var(--dsw-alias-state-warn-bg, var(--zr-warn-bg, #fbf5e8));
     color: var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508));
+    font-size: 12px;
+    line-height: 1.4;
+  }
+  [data-mobile-nav="info-notice"] {
+    margin-bottom: 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--dsw-alias-interactive-bg-hover, var(--zr-surface-bg, #f5f6f8));
+    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
     font-size: 12px;
     line-height: 1.4;
   }
@@ -313,7 +322,7 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     border: 1px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, .12));
     border-radius: 12px;
     background: transparent;
-    color: var(--dsw-alias-label-primary, inherit);
+    color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
     font-family: inherit;
     font-size: 13px;
     cursor: pointer;
@@ -321,7 +330,7 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     -webkit-tap-highlight-color: transparent;
   }
   [data-mobile-nav="info-action"]:active:not(:disabled) {
-    background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06));
+    background: var(--dsw-alias-interactive-bg-hover, var(--zr-surface-bg, #f5f6f8));
   }
   [data-mobile-nav="info-action"]:disabled {
     opacity: .5;

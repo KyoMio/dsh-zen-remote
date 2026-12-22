@@ -83,6 +83,9 @@ export function RemoteHeaderIcon({ sessionId, shares, useSessions, t }: RemoteHe
   if (virtual || !snap.ready || snap.role !== 'host' || row?.origin === 'subagent') return null
   const entry = snap.entries.find((candidate) => candidate.sessionId === sessionId)
   const description = describeShare(entry, Date.now(), t)
+  const detail = description.viewerText !== undefined
+    ? `${description.viewerText} · ${description.remainingText}`
+    : description.remainingText
   const toggle = (): void => {
     if (entry === undefined) {
       if (!window.confirm(t('shareRemoteConfirmOn'))) return
@@ -102,8 +105,9 @@ export function RemoteHeaderIcon({ sessionId, shares, useSessions, t }: RemoteHe
       className="zr-remote-toggle"
       data-zen-remote="remote-toggle"
       data-state={description.state}
-      title={description.remainingText}
-      aria-label={description.remainingText}
+      title={detail}
+      aria-label={t('infoRemoteAccess')}
+      aria-description={detail}
       aria-pressed={description.state !== 'off'}
       onClick={toggle}
     >

@@ -522,12 +522,10 @@ export const WIZARD_CSS = `
 [data-zen-remote="wizard"] .zr-wizard-input:focus-visible {
   outline: 2px solid var(--zr-focus-ring, #2f55c6);
   outline-offset: 2px;
-  box-shadow: 0 0 0 2px var(--dsw-alias-bg-layer-2, var(--zr-surface-knockout, #ffffff));
 }
 @media (forced-colors: active) {
   [data-zen-remote="wizard"] .zr-wizard-input:focus-visible {
     outline: 2px solid Highlight;
-    box-shadow: none;
   }
 }
 [data-zen-remote="wizard"] .zr-wizard-row {

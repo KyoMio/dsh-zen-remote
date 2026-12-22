@@ -16,6 +16,7 @@ import { SETTINGS_CSS } from '../src/client/settings/settings-css.ts'
 import { REMOTE_STATUS_CSS } from '../src/client/remote-status-css.ts'
 import { REMOTE_SHARE_CSS } from '../src/client/remote-share-css.ts'
 import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
+import { readNoteTheme } from '../src/client/share/rasterize.ts'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -210,13 +211,13 @@ test('compiled client bundle: RemoteStatusIcon, RemoteHeaderIcon, and DEFAULT_SH
   const { localRequire } = loadClientBundleModules()
   const { RemoteStatusIcon } = localRequire('./client/RemoteStatusIcon.js')
   const { RemoteHeaderIcon } = localRequire('./client/RemoteHeaderIcon.js')
-  const { DEFAULT_SHARE_THEME } = localRequire('./client/share/share-card.js')
+  const { ShareCard, DEFAULT_SHARE_THEME } = localRequire('./client/share/share-card.js')
 
   // share-card DEFAULT_SHARE_THEME uses verified light tokens without duplicating hex literals
   assert.equal(DEFAULT_SHARE_THEME.textTertiary, A11Y_LIGHT_COLORS.labelTertiary)
   assert.equal(DEFAULT_SHARE_THEME.accent, A11Y_LIGHT_COLORS.accent)
 
-  const t = (key) => key
+  const t = (key, params) => (params && params.count !== undefined ? `${key}:${params.count}` : key)
   const virtualId = 'zr~abcd1234~sess1'
   const statusCases = [
     { state: 'online', versionMismatch: false, expectedState: 'online', expectedShape: 'dot', expectedTag: 'circle' },
@@ -257,9 +258,10 @@ test('compiled client bundle: RemoteStatusIcon, RemoteHeaderIcon, and DEFAULT_SH
 
   const shareCases = [
     { entry: undefined, expectedState: 'off', expectedPressed: false, expectedShape: null },
-    { entry: { sessionId: 'local-1', viewers: 0, busy: false, idleRemainingMs: 60_000 }, expectedState: 'on', expectedPressed: true, expectedShape: 'check' },
-    { entry: { sessionId: 'local-1', viewers: 2, busy: false, idleRemainingMs: 60_000 }, expectedState: 'watched', expectedPressed: true, expectedShape: 'dot' },
+    { entry: { sessionId: 'local-1', viewers: 0, busy: false, remainingMs: 7_200_000, asOf: Date.now() }, expectedState: 'on', expectedPressed: true, expectedShape: 'check' },
+    { entry: { sessionId: 'local-1', viewers: 2, busy: false, remainingMs: 7_200_000, asOf: Date.now() }, expectedState: 'watched', expectedPressed: true, expectedShape: 'dot' },
   ]
+  const shareButtonProps = []
   for (const { entry, expectedState, expectedPressed, expectedShape } of shareCases) {
     const shares = {
       subscribe: () => () => {},
@@ -282,6 +284,15 @@ test('compiled client bundle: RemoteStatusIcon, RemoteHeaderIcon, and DEFAULT_SH
     assert.equal(tree.type, 'button')
     assert.equal(tree.props['data-state'], expectedState)
     assert.equal(tree.props['aria-pressed'], expectedPressed)
+    assert.equal(tree.props['aria-label'], 'infoRemoteAccess', 'toggle button keeps a stable functional name')
+    assert.equal(tree.props['title'], tree.props['aria-description'], 'dynamic countdown/status is exposed via aria-description and title')
+    assert.ok(tree.props['aria-description'] !== 'infoRemoteAccess')
+    if (expectedState === 'watched') {
+      assert.ok(tree.props['title'].includes('settings.shareViewers:2'), 'watched detail names the viewer count')
+    } else {
+      assert.ok(!tree.props['title'].includes('settings.shareViewers'), 'non-watched detail omits viewer count')
+    }
+    shareButtonProps.push({ state: expectedState, label: tree.props['aria-label'], detail: tree.props['aria-description'] })
     const badgeSvgs = findAll(tree, (n) => n.type === 'svg' && n.props['data-badge-shape'] !== undefined)
     if (expectedShape === null) {
       assert.equal(badgeSvgs.length, 0, 'off state must render unbadged globe')
@@ -293,6 +304,112 @@ test('compiled client bundle: RemoteStatusIcon, RemoteHeaderIcon, and DEFAULT_SH
         assert.equal(badgeSvgs[0].props['data-tone'], 'ok')
       }
     }
+  }
+  const onProps = shareButtonProps.find((p) => p.state === 'on')
+  const watchedProps = shareButtonProps.find((p) => p.state === 'watched')
+  assert.equal(onProps.label, watchedProps.label, 'on and watched expose the same stable accessible name')
+  assert.notEqual(onProps.detail, watchedProps.detail, 'watched must differ from on in title/aria-description')
+
+  // M1: user-bubble list markers and image placeholder use bubbleText (white on dark bubble),
+  // while the light page footer keeps textTertiary.
+  const card = renderTree(ShareCard({
+    title: 'Card',
+    turns: [
+      { role: 'user', seq: 1, blocks: [{ kind: 'text', text: '1. first item' }, { kind: 'image' }] },
+      { role: 'assistant', seq: 2, blocks: [{ kind: 'text', text: '- assistant item' }] },
+    ],
+    copy: { turnsLabel: () => '1 turn', generatedBy: 'generated', image: 'image' },
+  }))
+  const userTurn = findAll(card, (n) => n.type === 'div' && n.props['data-share-role'] === 'user')[0]
+  assert.ok(userTurn, 'share card must render the user turn')
+  const userColored = findAll(userTurn, (n) => typeof n.props?.style?.color === 'string').map((n) => n.props.style.color)
+  assert.ok(userColored.length >= 2, 'user bubble must color its list marker and image placeholder')
+  assert.ok(userColored.includes('#ffffff'), 'user list/image placeholder must use bubbleText')
+  assert.ok(!userColored.includes(A11Y_LIGHT_COLORS.labelTertiary), 'user bubble must not use light-page textTertiary')
+  const footer = findAll(card, (n) => n.type === 'div' && n.props['data-share-footer'] !== undefined)[0]
+  const footerColored = findAll(footer, (n) => typeof n.props?.style?.color === 'string').map((n) => n.props.style.color)
+  assert.ok(footerColored.includes(A11Y_LIGHT_COLORS.labelTertiary), 'light page footer keeps textTertiary')
+  const assistantTurn = findAll(card, (n) => n.type === 'div' && n.props['data-share-role'] === 'assistant')[0]
+  const assistantColored = findAll(assistantTurn, (n) => typeof n.props?.style?.color === 'string').map((n) => n.props.style.color)
+  assert.ok(assistantColored.includes(A11Y_LIGHT_COLORS.labelTertiary), 'assistant list markers keep textTertiary')
+})
+
+test('M2/M3: three-state dark-theme tokens and paired dark surface fallbacks meet contrast requirements', () => {
+  const white = parseHex('#ffffff')
+  const lightBg = parseHex(A11Y_LIGHT_COLORS.surfaceBg)
+  const lightCard = parseHex(A11Y_LIGHT_COLORS.surfaceCard)
+  const lightWarnBg = parseHex(A11Y_LIGHT_COLORS.warnBg)
+  const darkBg = parseHex(A11Y_DARK_COLORS.surfaceBg)
+  const darkCard = parseHex(A11Y_DARK_COLORS.surfaceCard)
+  const darkWarnBg = parseHex(A11Y_DARK_COLORS.warnBg)
+
+  // M2: dark detection covers body marker, html source=dark, system prefers-color-scheme,
+  // and explicit html source=light restores light tokens last.
+  assert.match(A11Y_TOKENS_CSS, /body\[data-ds-dark-theme\],\s*\nhtml\[data-ds-theme-source="dark"\]\s*\{[\s\S]*--zr-label-primary:\s*#e7eaee/)
+  assert.match(A11Y_TOKENS_CSS, /@media\s*\(prefers-color-scheme:\s*dark\)\s*\{\s*:root:not\(\[data-ds-theme-source="light"\]\)\s*\{[\s\S]*--zr-label-primary:\s*#e7eaee/)
+  const lightRuleIndex = A11Y_TOKENS_CSS.indexOf('html[data-ds-theme-source="light"] {')
+  const darkRuleIndex = A11Y_TOKENS_CSS.indexOf('html[data-ds-theme-source="dark"]')
+  const mediaIndex = A11Y_TOKENS_CSS.indexOf('@media (prefers-color-scheme: dark)')
+  assert.ok(lightRuleIndex > mediaIndex && lightRuleIndex > darkRuleIndex, 'explicit light token rule must come last')
+  assert.match(A11Y_TOKENS_CSS.slice(lightRuleIndex), /--zr-label-primary:\s*#111827/)
+
+  // M3: paired foreground/background tokens pass AA in both themes.
+  for (const [fg, bg, label] of [
+    [A11Y_LIGHT_COLORS.labelPrimary, A11Y_LIGHT_COLORS.surfaceCard, 'light primary/card'],
+    [A11Y_LIGHT_COLORS.labelSecondary, A11Y_LIGHT_COLORS.surfaceBg, 'light secondary/bg'],
+    [A11Y_LIGHT_COLORS.labelTertiary, A11Y_LIGHT_COLORS.surfaceBg, 'light tertiary/bg'],
+    [A11Y_LIGHT_COLORS.labelTertiary, A11Y_LIGHT_COLORS.surfaceCard, 'light tertiary/card'],
+    [A11Y_LIGHT_COLORS.warn, A11Y_LIGHT_COLORS.warnBg, 'light warn/warn-bg'],
+    [A11Y_DARK_COLORS.labelPrimary, A11Y_DARK_COLORS.surfaceCard, 'dark primary/card'],
+    [A11Y_DARK_COLORS.labelSecondary, A11Y_DARK_COLORS.surfaceBg, 'dark secondary/bg'],
+    [A11Y_DARK_COLORS.labelTertiary, A11Y_DARK_COLORS.surfaceBg, 'dark tertiary/bg'],
+    [A11Y_DARK_COLORS.labelTertiary, A11Y_DARK_COLORS.surfaceCard, 'dark tertiary/card'],
+    [A11Y_DARK_COLORS.warn, A11Y_DARK_COLORS.warnBg, 'dark warn/warn-bg'],
+  ]) {
+    assert.ok(contrastRatio(parseHex(fg), parseHex(bg)) >= 4.5, `${label} must be >= 4.5:1`)
+  }
+  assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.focusRing), parseHex(A11Y_DARK_COLORS.surfaceBg)) >= 3.0)
+  assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.focusRing), lightCard) >= 3.0)
+  assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.labelTertiary), white) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.labelSecondary), lightBg) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.labelSecondary), darkBg) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.warn), lightWarnBg) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.warn), darkWarnBg) >= 4.5)
+
+  // M3 wiring: info sheet and onboarding fallbacks route through paired tokens.
+  for (const token of ['--zr-surface-card', '--zr-surface-bg', '--zr-warn-bg', '--zr-label-primary', '--zr-label-secondary']) {
+    assert.ok(INFO_CSS.includes(`var(${token}`), `INFO_CSS must route fallback through ${token}`)
+    assert.ok(gatewayOnboardingCss().includes(`var(${token}`), `onboarding CSS must route fallback through ${token}`)
+  }
+  const noticeRule = INFO_CSS.slice(INFO_CSS.indexOf('[data-mobile-nav="info-notice"]'))
+  assert.match(noticeRule, /\[data-mobile-nav="info-notice"\]\s*\{[^}]*var\(--zr-surface-bg,/)
+  assert.match(noticeRule, /\[data-mobile-nav="info-notice"\]\s*\{[^}]*var\(--zr-label-secondary,/)
+  assert.doesNotMatch(INFO_CSS, /\[data-mobile-nav="info-notice"\]\s*\{[^}]*rgba\(0, 0, 0/)
+  assert.doesNotMatch(INFO_CSS, /background:\s*var\(--dsw-alias-bg-layer-2,\s*#ffffff\)/)
+  assert.doesNotMatch(INFO_CSS, /background:\s*var\(--dsw-alias-state-warn-bg,\s*rgba\(/)
+})
+
+function gatewayOnboardingCss() {
+  return readFileSync(join(root, 'src', 'client', 'DesktopOnboardingPill.tsx'), 'utf8')
+}
+
+test('share rasterizer truncation-note fallback uses A11Y_LIGHT_COLORS.labelTertiary when no footer caption exists', () => {
+  const rasterizeSrc = readFileSync(join(root, 'src', 'client', 'share', 'rasterize.ts'), 'utf8')
+  assert.doesNotMatch(rasterizeSrc, /#81858c/i)
+  assert.match(rasterizeSrc, /import \{ A11Y_LIGHT_COLORS \} from '\.\.\/styles\/a11y-tokens\.css\.ts'/)
+  assert.match(rasterizeSrc, /let tertiary: string = A11Y_LIGHT_COLORS\.labelTertiary/)
+
+  const previousGetComputedStyle = globalThis.getComputedStyle
+  globalThis.getComputedStyle = () => ({ fontFamily: 'Inter' })
+  try {
+    const theme = readNoteTheme({ querySelector: () => null })
+    assert.equal(theme.tertiary, A11Y_LIGHT_COLORS.labelTertiary)
+    assert.equal(theme.border, 'rgba(0, 0, 0, 0.1)')
+    assert.equal(theme.fontFamily, 'Inter')
+    assert.ok(contrastRatio(parseHex(theme.tertiary), parseHex('#ffffff')) >= 4.5)
+  } finally {
+    if (previousGetComputedStyle === undefined) delete globalThis.getComputedStyle
+    else globalThis.getComputedStyle = previousGetComputedStyle
   }
 })
 
@@ -315,7 +432,11 @@ test('focus-visible rules are strictly scoped to Zen Remote selectors and forced
   const wizardFocusBlock = WIZARD_CSS.match(/\[data-zen-remote="wizard"\]\s*\.zr-wizard-input:focus\s*\{([^}]*)\}/)
   assert.ok(wizardFocusBlock)
   assert.doesNotMatch(wizardFocusBlock[1], /outline:\s*none/)
-  assert.match(WIZARD_CSS, /\[data-zen-remote="wizard"\]\s*\.zr-wizard-input:focus-visible\s*\{[^}]*outline:\s*2px solid/)
+  const wizardFocusVisibleBlock = WIZARD_CSS.match(/\[data-zen-remote="wizard"\]\s*\.zr-wizard-input:focus-visible\s*\{([^}]*)\}/)
+  assert.ok(wizardFocusVisibleBlock)
+  assert.match(wizardFocusVisibleBlock[1], /outline:\s*2px solid var\(--zr-focus-ring,\s*#2f55c6\)/)
+  assert.match(wizardFocusVisibleBlock[1], /outline-offset:\s*2px/)
+  assert.doesNotMatch(wizardFocusVisibleBlock[1], /box-shadow/)
   assert.match(WIZARD_CSS, /@media\s*\(forced-colors:\s*active\)[\s\S]*\.zr-wizard-input:focus-visible[\s\S]*outline:\s*2px solid Highlight/)
 
   // gateway global.css .modal must not have outline: none and must provide :focus-visible + forced-colors
@@ -323,11 +444,20 @@ test('focus-visible rules are strictly scoped to Zen Remote selectors and forced
   const modalBlock = gatewayCss.match(/\.modal\s*\{([^}]*)\}/)
   assert.ok(modalBlock)
   assert.doesNotMatch(modalBlock[1], /outline:\s*none/)
-  assert.match(gatewayCss, /\.modal:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--accent\)/)
-  assert.match(gatewayCss, /@media\s*\(forced-colors:\s*active\)[\s\S]*\.modal:focus-visible[\s\S]*outline:\s*2px solid Highlight/)
+  assert.match(gatewayCss, /\.modal:focus-visible,\s*\n\.modal-title:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--accent\);[^}]*outline-offset:\s*-3px/)
+  assert.match(gatewayCss, /@media\s*\(forced-colors:\s*active\)\s*\{[\s\S]*\.brand-home:focus-visible,\s*\n\s*\.menu-item:focus-visible,\s*\n\s*\.modal:focus-visible,\s*\n\s*\.modal-title:focus-visible\s*\{[^}]*outline:\s*2px solid Highlight;[^}]*outline-offset:\s*-2px/)
 
-  // gateway Modal.tsx <dialog> must carry tabIndex={-1}
+  // gateway Modal.tsx focuses the in-dialog title, never puts tabIndex on <dialog>
   const modalTsx = readFileSync(join(root, 'gateway-server', 'src', 'web', 'components', 'Modal.tsx'), 'utf8')
-  assert.match(modalTsx, /<dialog[\s\S]*tabIndex=\{-1\}/)
-  assert.match(modalTsx, /if \(!dialog\.contains\(document\.activeElement\)\)\s*\{\s*dialog\.focus\(\)/)
+  const dialogOpenTag = modalTsx.match(/<dialog\b[\s\S]*?>/)
+  assert.ok(dialogOpenTag)
+  assert.doesNotMatch(dialogOpenTag[0], /tabIndex=/)
+  assert.match(modalTsx, /<h2[\s\S]*tabIndex=\{-1\}/)
+  assert.match(modalTsx, /if \(!dialog\.contains\(document\.activeElement\)\)\s*\{\s*titleRef\.current\?\.focus\(\)/)
+})
+
+test('M7: forced-colors keeps badge glyph shapes distinguishable with system colors', () => {
+  const forcedBlock = A11Y_TOKENS_CSS.slice(A11Y_TOKENS_CSS.indexOf('@media (forced-colors: active)'))
+  assert.match(forcedBlock, /\.zr-badge-icon-glyph,\s*\n\s*\.zr-badge-icon-glyph\[data-tone="ok"\]\s*\{[^}]*forced-color-adjust:\s*none;[^}]*color:\s*ButtonText/)
+  assert.match(forcedBlock, /\.zr-badge-icon-glyph \.zr-badge-knockout\s*\{[^}]*fill:\s*ButtonFace;[^}]*stroke:\s*ButtonFace/)
 })
