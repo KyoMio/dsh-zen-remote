@@ -3,6 +3,7 @@ import type { CSSProperties, ReactNode } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import { IconCheckOutlineRegular, IconCloseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useFocusTrap } from '../a11y/useFocusTrap.ts'
+import { RadioGroup, RadioOption, useRovingList } from '../a11y/roving.tsx'
 import { NS } from '../locales.ts'
 import { SHARE_TURNS_PRESETS } from './fetch-share.ts'
 
@@ -129,6 +130,12 @@ export function ShareRangeSheet({ busy, onConfirm, onClose, t }: ShareRangeSheet
     { key: 'all', label: t('sharePickerAll'), value: 'all' },
     ...SHARE_TURNS_PRESETS.map((count) => ({ key: `last-${count}`, label: t('sharePickerLast', { count }), value: count })),
   ]
+  const roving = useRovingList({
+    items: options.map((option) => ({ value: option.value, disabled: busy })),
+    activeValue: preset,
+    onSelect: setPreset,
+    orientation: 'both',
+  })
 
   return (
     <div data-mobile-nav="share-range-layer" style={{ position: 'absolute', inset: 0, zIndex: 2 }}>
@@ -156,17 +163,16 @@ export function ShareRangeSheet({ busy, onConfirm, onClose, t }: ShareRangeSheet
           </button>
         </div>
 
-        <div role="radiogroup" aria-label={t('sharePickerTitle')} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-          {options.map((option) => {
+        <RadioGroup ariaLabel={t('sharePickerTitle')} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+          {options.map((option, index) => {
             const selected = preset === option.value
             return (
-              <button
+              <RadioOption
                 key={option.key}
-                type="button"
-                role="radio"
-                aria-checked={selected}
+                checked={selected}
                 disabled={busy}
-                data-selected={selected ? '' : undefined}
+                dataSelected={selected ? '' : undefined}
+                roving={roving.getItemProps(index)}
                 onClick={() => { setPreset(option.value) }}
                 style={{
                   ...OPTION_BASE,
@@ -180,10 +186,10 @@ export function ShareRangeSheet({ busy, onConfirm, onClose, t }: ShareRangeSheet
                     <IconCheckOutlineRegular size={16} />
                   </span>
                 )}
-              </button>
+              </RadioOption>
             )
           })}
-        </div>
+        </RadioGroup>
 
         <button
           type="button"

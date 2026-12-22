@@ -97,7 +97,27 @@ test('push_notify: handler sends the correct title/body payload to the gateway a
     assert.deepStrictEqual(result, { delivered: 3 })
     assert.strictEqual(calls.length, 1)
     assert.match(calls[0].url, /\/pwa\/push\/send$/)
-    assert.deepStrictEqual(calls[0].body, { title: 'Need a decision', body: 'pick A or B' })
+    assert.deepStrictEqual(calls[0].body, {
+      title: 'Need a decision',
+      body: 'pick A or B',
+      tag: 'dsh-tool-s1',
+      url: '/?session=s1',
+      sessionId: 's1',
+    })
+  })
+})
+
+test('push_notify: routes to the invoking session with a tool tag, encoded url and sessionId', async () => {
+  const mod = await freshImport()
+  const { ctx, registered } = makeCtx()
+  mod.apply(ctx)
+  const tool = registered[0]
+  await withMockFetch(() => ({ ok: true, status: 200, json: async () => ({ ok: true, sent: 1 }) }), async (calls) => {
+    await tool.execute({ title: 'Need a decision' }, fakeExec('sess/a 1'))
+    assert.strictEqual(calls.length, 1)
+    assert.strictEqual(calls[0].body.tag, 'dsh-tool-sess/a 1')
+    assert.strictEqual(calls[0].body.url, '/?session=sess%2Fa%201')
+    assert.strictEqual(calls[0].body.sessionId, 'sess/a 1')
   })
 })
 

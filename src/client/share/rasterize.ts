@@ -10,11 +10,12 @@
  * rasterizes sharp at the canvas's own resolution and the draw is a 1:1 copy.
  *
  * File layout, and why it matters:
- * - The top half is PURE planning math (no DOM, no React). It may import
- *   ONLY the pure constants module of this directory (share-constants.ts):
- *   test/share-image.test.mjs imports this file through Node type
- *   stripping, which EXECUTES every value import — JSX or DOM code would
- *   break the check, and any other module would widen the client bundle.
+ * - The top half is PURE planning math (no DOM, no React). Its imports stay
+ *   on pure constants modules (share-constants.ts, and a11y-tokens.css.ts
+ *   for verified color fallbacks): test/share-image.test.mjs imports this
+ *   file through Node type stripping, which EXECUTES every value import —
+ *   JSX or DOM code would break the check, and any other module would widen
+ *   the client bundle.
  * - The DOM half below only MEASURES and EXECUTES the pure plan's decisions:
  *   slice grouping, width lifting, scale factors, pixel-ratio fallback and
  *   truncation are all decided by the pure functions, and the SVG document the
@@ -28,6 +29,7 @@
  */
 
 import { BASE_CARD_WIDTH, USER_BUBBLE_MAX_RATIO, USER_BUBBLE_PAD_X, WIDE_SLICE_WIDTH } from './share-constants.ts'
+import { A11Y_LIGHT_COLORS } from '../styles/a11y-tokens.css.ts'
 
 /** Per-slice physical pixel budget (iOS canvas hard cap 16.7M minus margin). */
 export const SLICE_PIXEL_BUDGET = 12_000_000
@@ -660,8 +662,8 @@ function measureUltraTurn(root: ShadowRoot, card: HTMLElement, turn: TurnMeasure
   return { height, renderWidth: geo.renderWidth, scale: geo.scale }
 }
 
-function readNoteTheme(card: HTMLElement): { tertiary: string; border: string; fontFamily: string } {
-  let tertiary = '#81858c'
+export function readNoteTheme(card: HTMLElement): { tertiary: string; border: string; fontFamily: string } {
+  let tertiary: string = A11Y_LIGHT_COLORS.labelTertiary
   let border = 'rgba(0, 0, 0, 0.1)'
   let fontFamily = ''
   try {

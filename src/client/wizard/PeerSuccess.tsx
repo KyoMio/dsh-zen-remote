@@ -11,6 +11,7 @@ import {
 export { ticketMatchesReadyUrl, type HostedSuccessTicket }
 import { pairingSecondsLeft } from '../../client-data/wizard.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
+import { useAnnouncer } from '../LiveRegion.tsx'
 import type { NS } from '../locales.ts'
 
 type RelayProbe = { relayId: string; name?: string | undefined; rttMs: number | null }
@@ -28,6 +29,7 @@ export function RelayProbeChips({ t, values, recommended, selected, onSelect, bu
         <button
           type="button"
           className="zr-wizard-relayChipBtn"
+          aria-pressed={selected == null}
           data-selected={selected == null ? 'true' : undefined}
           disabled={busy}
           onClick={() => onSelect(null)}
@@ -40,6 +42,7 @@ export function RelayProbeChips({ t, values, recommended, selected, onSelect, bu
           <button
             type="button"
             className="zr-wizard-relayChipBtn"
+            aria-pressed={selected === relayId}
             data-selected={selected === relayId ? 'true' : undefined}
             data-recommended={recommended === relayId ? 'true' : undefined}
             title={name ? `${name} (${relayId})` : relayId}
@@ -133,6 +136,7 @@ export function PeerSuccess({
   const [now, setNow] = useState(() => Date.now())
   const [ticketCopied, setTicketCopied] = useState(false)
   const [urlCopied, setUrlCopied] = useState(false)
+  const { announce, announcer } = useAnnouncer()
   const mintedScopeRef = useRef<string | null>(null)
   const hostedMatchesNetwork = hostedStatusNetworkId === undefined
     || (status.networkId !== undefined && status.networkId !== '' && hostedStatusNetworkId === status.networkId)
@@ -233,6 +237,7 @@ export function PeerSuccess({
                     void copyTextToClipboard(activeTicket.loginUrl).then((ok) => {
                       if (ok) {
                         setTicketCopied(true)
+                        announce(t('wizard.card.copied'))
                         setTimeout(() => setTicketCopied(false), 1800)
                       }
                     })
@@ -280,6 +285,7 @@ export function PeerSuccess({
                   void copyTextToClipboard(readyUrl).then((ok) => {
                     if (ok) {
                       setUrlCopied(true)
+                      announce(t('wizard.card.copied'))
                       setTimeout(() => setUrlCopied(false), 1800)
                     }
                   })
@@ -361,5 +367,6 @@ export function PeerSuccess({
         <button type="button" className="zr-wizard-btn zr-wizard-btnPrimary" onClick={onDone}>{t('wizard.peer.pairing.done')}</button>
       </div>
     )}
+    {announcer}
   </div>
 }

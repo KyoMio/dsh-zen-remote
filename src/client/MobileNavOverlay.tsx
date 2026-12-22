@@ -193,10 +193,17 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
     if (!mobile) return
     let button: HTMLButtonElement | null = null
     let observer: MutationObserver | null = null
+    const syncFullscreenExpanded = (): void => {
+      if (button === null) return
+      const full = findFrame()?.hasAttribute('data-mobile-preview-full') ?? false
+      button.setAttribute('aria-expanded', String(full))
+    }
     const onClick = (): void => {
       findFrame()?.toggleAttribute('data-mobile-preview-full')
+      syncFullscreenExpanded()
     }
     const ensure = (): void => {
+      syncFullscreenExpanded()
       const col = document.querySelector('[data-aionui-preview-col]')
       if (col === null) return
       if (button === null) {
@@ -216,10 +223,16 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
         button.addEventListener('click', onClick)
       }
       if (button.parentElement !== col) col.appendChild(button)
+      syncFullscreenExpanded()
     }
     ensure()
     observer = new MutationObserver(ensure)
-    observer.observe(document.body, { childList: true, subtree: true })
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-mobile-preview-full'],
+    })
     return () => {
       observer.disconnect()
       button?.remove()
@@ -307,6 +320,7 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
           type="button"
           data-mobile-nav="fab"
           aria-label={t('open')}
+          aria-expanded={open}
           title={t('open')}
           onClick={() => toggleSidebar()}
         >

@@ -1,6 +1,8 @@
 (function () {
   'use strict'
   if (!window.__DSH_PWA__) window.__DSH_PWA__ = {}
+  var VAPID_PAGE_ID = 'p' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10)
+  var vapidSentWorkers = typeof WeakMap === 'function' ? new WeakMap() : null
 
   window.addEventListener('beforeinstallprompt', function (e) {
     if (e && typeof e.preventDefault === 'function') e.preventDefault()
@@ -139,6 +141,17 @@
       return true
     })
   }
+  function postVapidToSw(worker) {
+    if (authLost) return
+    var pwa = window.__DSH_PWA__
+    if (!pwa || !pwa.vapid) return
+    if (!worker || typeof worker.postMessage !== 'function') return
+    if (vapidSentWorkers && vapidSentWorkers.get(worker) === pwa.vapid) return
+    try {
+      worker.postMessage({ type: 'dsh-pwa-vapid', vapid: pwa.vapid, pageId: VAPID_PAGE_ID })
+      if (vapidSentWorkers) vapidSentWorkers.set(worker, pwa.vapid)
+    } catch (e) {}
+  }
   function collectObservedAssets() {
     var out = []
     var seen = {}
@@ -265,6 +278,10 @@
         if (ev.data.type === 'dsh-pwa-auth-lost') {
           reportPwaDiag('sw-auth-lost', '')
           authLost = true
+          if (window.__DSH_PWA__) {
+            window.__DSH_PWA__.pendingNotificationSession = null
+            window.__DSH_PWA__.authLost = true
+          }
           warmSignalGeneration += 1
           cancelShellWarmReady()
           stopBootGuard()
@@ -275,6 +292,11 @@
             localStorage.removeItem('dsh-mobile-nav.workspace')
             localStorage.removeItem('dsh-mobile-nav.workspace-title')
           } catch (e) {}
+          if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            try {
+              window.dispatchEvent(new CustomEvent('dsh-pwa:auth-lost'))
+            } catch (e) {}
+          }
           location.replace('/')
           return
         }
@@ -301,22 +323,63 @@
           applyLaunchMetaToBootShell(nextMeta)
           return
         }
+        if (ev.data.type === 'dsh-pwa-notification-click') {
+          if (authLost || (window.__DSH_PWA__ && window.__DSH_PWA__.authLost === true)) return
+          var clickedSessionId = typeof ev.data.sessionId === 'string' && ev.data.sessionId ? ev.data.sessionId : null
+          var clickedUrl = typeof ev.data.url === 'string' && ev.data.url.charAt(0) === '/' && ev.data.url.charAt(1) !== '/' ? ev.data.url : '/'
+          if (window.__DSH_PWA__) {
+            window.__DSH_PWA__.pendingNotificationSession = { sessionId: clickedSessionId, url: clickedUrl }
+          }
+          if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            try {
+              window.dispatchEvent(new CustomEvent('dsh-pwa:notification-click', {
+                detail: {
+                  sessionId: clickedSessionId,
+                  url: clickedUrl
+                }
+              }))
+            } catch (e) {}
+          }
+          return
+        }
         if (ev.data.type === 'dsh-pwa-shell-updated' || ev.data.type === 'dsh-pwa-entry-changed') {
           reportPwaDiag('sw-shell-updated', '')
           handleShellUpdatedReload(ev.data.type === 'dsh-pwa-entry-changed', ev.data)
         }
       })
-      navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).then(function (reg) {
-        window.__DSH_PWA__.reg = reg
-        if (window.__DSH_PWA__ && window.__DSH_PWA__.hosted && window.__DSH_PWA__.hosted.statusUrl) {
-          var targetSw = reg.active || reg.waiting || reg.installing
-          if (targetSw && typeof targetSw.postMessage === 'function') {
-            targetSw.postMessage({ type: 'dsh-hosted-meta', statusUrl: window.__DSH_PWA__.hosted.statusUrl, lang: LANG })
-          }
+      var SW_UPDATE_THROTTLE_MS = 60000
+      var lastSwUpdateAt = 0
+      function sendHostedMeta(targetSw) {
+        if (authLost) return
+        if (!(window.__DSH_PWA__ && window.__DSH_PWA__.hosted && window.__DSH_PWA__.hosted.statusUrl)) return
+        var payload = {
+          type: 'dsh-hosted-meta',
+          statusUrl: window.__DSH_PWA__.hosted.statusUrl,
+          lang: LANG
         }
-        return navigator.serviceWorker.ready
-      }).then(function (readyReg) {
-        if (window.__DSH_PWA__.shellChecked || !document.getElementById('root')) return
+        if (targetSw && typeof targetSw.postMessage === 'function') {
+          try {
+            targetSw.postMessage(payload)
+            return
+          } catch (e) {}
+        }
+        postToActiveSw(payload)
+      }
+      function sendVapidKey(targetSw) {
+        if (authLost) return
+        if (!(window.__DSH_PWA__ && window.__DSH_PWA__.vapid)) return
+        if (targetSw && typeof targetSw.postMessage === 'function') {
+          postVapidToSw(targetSw)
+          return
+        }
+        postToActiveSw({
+          type: 'dsh-pwa-vapid',
+          vapid: window.__DSH_PWA__.vapid,
+          pageId: VAPID_PAGE_ID
+        })
+      }
+      function sendWarmShell(targetSw) {
+        if (authLost || !document.getElementById('root')) return
         var entry = typeof document.querySelector === 'function' && document.querySelector('script[type="module"][src]')
         var payload = {
           type: 'dsh-warm-shell',
@@ -325,10 +388,73 @@
           launchId: currentLaunchId()
         }
         whenShellWarmReady(function (assets) {
+          if (authLost) return
           if (!payload.launchId) payload.launchId = currentLaunchId()
           payload.assets = assets || collectObservedAssets()
+          if (targetSw && typeof targetSw.postMessage === 'function') {
+            try {
+              targetSw.postMessage(payload)
+              return
+            } catch (e) {}
+          }
           postToActiveSw(payload)
         })
+      }
+      function requestSwUpdate() {
+        if (authLost) return
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+        var reg = window.__DSH_PWA__ && window.__DSH_PWA__.reg
+        if (!reg || typeof reg.update !== 'function') return
+        var now = Date.now()
+        if (lastSwUpdateAt > 0 && now - lastSwUpdateAt < SW_UPDATE_THROTTLE_MS) return
+        lastSwUpdateAt = now
+        try {
+          var p = reg.update()
+          if (p && typeof p.catch === 'function') p.catch(function () {})
+        } catch (e) {}
+      }
+      if (typeof navigator.serviceWorker.addEventListener === 'function') {
+        navigator.serviceWorker.addEventListener('controllerchange', function () {
+          if (authLost) return
+          var reg = window.__DSH_PWA__ && window.__DSH_PWA__.reg
+          var ctrl = navigator.serviceWorker.controller || (reg && reg.active) || null
+          sendHostedMeta(ctrl)
+          sendVapidKey(ctrl)
+          if (shellWarmReady) {
+            var readyPayload = {
+              type: 'dsh-pwa-shell-ready',
+              assets: collectObservedAssets(),
+              launchId: currentLaunchId()
+            }
+            if (ctrl && typeof ctrl.postMessage === 'function') {
+              try { ctrl.postMessage(readyPayload) } catch (e) {}
+            } else {
+              postToActiveSw(readyPayload)
+            }
+          }
+          if (!(window.__DSH_PWA__ && window.__DSH_PWA__.shellChecked)) sendWarmShell(ctrl)
+        })
+      }
+      if (typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', function () {
+          if (document.visibilityState === 'visible' || (document.visibilityState === undefined && document.hidden === false)) {
+            requestSwUpdate()
+          }
+        })
+      }
+      if (typeof window.addEventListener === 'function') {
+        window.addEventListener('online', requestSwUpdate)
+      }
+      navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).then(function (reg) {
+        window.__DSH_PWA__.reg = reg
+        var targetSw = reg.active || reg.waiting || reg.installing
+        sendHostedMeta(targetSw)
+        sendVapidKey(targetSw)
+        return navigator.serviceWorker.ready
+      }).then(function (readyReg) {
+        sendVapidKey(readyReg && readyReg.active)
+        if (window.__DSH_PWA__.shellChecked || !document.getElementById('root')) return
+        sendWarmShell(null)
       }).catch(function (err) {
         console.warn('[dsh-pwa] SW registration failed:', err)
       })
@@ -382,6 +508,9 @@
   var slowTimer = null
   var guardPollTimer = null
   var guardObserver = null
+  var postMountBlankObserver = null
+  var postMountBlankCheckTimer = null
+  var POST_MOUNT_BLANK_COALESCE_MS = 250
   var postMountBlankTimer = null
   var postMountBlankConfirmTimer = null
   var postMountBlankSignature = ''
@@ -872,7 +1001,14 @@
     if (!root) return '0'
     return String(root.childElementCount || 0) + ':' + String(typeof root.innerText === 'string' ? root.innerText.trim().length : 0)
   }
+  function clearPostMountBlankCheckTimer() {
+    if (postMountBlankCheckTimer) {
+      clearTimeout(postMountBlankCheckTimer)
+      postMountBlankCheckTimer = null
+    }
+  }
   function clearPostMountBlankTimers() {
+    clearPostMountBlankCheckTimer()
     if (postMountBlankTimer) {
       clearTimeout(postMountBlankTimer)
       postMountBlankTimer = null
@@ -884,6 +1020,7 @@
     postMountBlankSignature = ''
   }
   function syncPostMountBlankState() {
+    clearPostMountBlankCheckTimer()
     if (authLost || !bootShell) return
     var route = currentRouteKey()
     if (route !== postMountRouteKey) {
@@ -924,6 +1061,37 @@
     }, 1500)
   }
 
+  function shouldCheckPostMountBlank(records) {
+    for (var i = 0; i < records.length; i += 1) {
+      var rec = records[i]
+      if (!rec) return true
+      if (rec.type === 'attributes') {
+        if (!rec.attributeName || rec.attributeName === 'aria-hidden') return true
+        continue
+      }
+      if (rec.type === 'childList') {
+        if (rec.removedNodes && rec.removedNodes.length > 0) return true
+        continue
+      }
+      return true
+    }
+    return false
+  }
+
+  function schedulePostMountBlankCheck(records) {
+    if (authLost || !bootShell) return
+    if (bootShell.el.parentNode || postMountBlankTimer || postMountBlankConfirmTimer || !records || !records.length) {
+      syncPostMountBlankState()
+      return
+    }
+    if (!shouldCheckPostMountBlank(records)) return
+    if (postMountBlankCheckTimer) return
+    postMountBlankCheckTimer = setTimeout(function () {
+      postMountBlankCheckTimer = null
+      syncPostMountBlankState()
+    }, POST_MOUNT_BLANK_COALESCE_MS)
+  }
+
   function stopBootGuard() {
     bootGuardStopped = true
     clearTimeout(preparingTimer)
@@ -931,6 +1099,11 @@
     clearRetryState()
     if (guardPollTimer) clearInterval(guardPollTimer)
     if (guardObserver) guardObserver.disconnect()
+    if (postMountBlankObserver) {
+      postMountBlankObserver.disconnect()
+      postMountBlankObserver = null
+    }
+    clearPostMountBlankTimers()
   }
 
   function onUiMounted() {
@@ -942,8 +1115,8 @@
     reportPwaDiag('ui-mounted', '')
     var root = document.getElementById('root')
     if (!root || !bootShell || typeof MutationObserver !== 'function') return
-    var observer = new MutationObserver(syncPostMountBlankState)
-    observer.observe(root, { childList: true, subtree: true, attributeFilter: ['aria-hidden'] })
+    postMountBlankObserver = new MutationObserver(schedulePostMountBlankCheck)
+    postMountBlankObserver.observe(root, { childList: true, subtree: true, attributeFilter: ['aria-hidden'] })
     syncPostMountBlankState()
   }
 
@@ -976,6 +1149,7 @@
     '#dsh-zen-update-banner{position:fixed;top:max(8px,env(safe-area-inset-top));left:max(8px,env(safe-area-inset-left));right:max(8px,env(safe-area-inset-right));z-index:2147483008;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 10px 8px 14px;border-radius:12px;border:1px solid rgba(15,17,21,.12);background:rgba(255,255,255,.96);color:#111318;font:13px/1.4 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.14);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}' +
     '#dsh-zen-update-banner button{appearance:none;border:0;border-radius:999px;padding:6px 14px;min-height:32px;background:#3D5CFF;color:#fff;font:inherit;font-weight:600;cursor:pointer;touch-action:manipulation}' +
     '@media (prefers-color-scheme:dark){#dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}#dsh-zen-update-banner button{background:#8299ff;color:#151517}}' +
+    'body[data-ds-dark-theme] #dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}body[data-ds-dark-theme] #dsh-zen-update-banner button{background:#8299ff;color:#151517}' +
     'html[data-ds-theme-source="light"] #dsh-zen-update-banner{background:rgba(255,255,255,.96);color:#111318;border-color:rgba(15,17,21,.12)}html[data-ds-theme-source="light"] #dsh-zen-update-banner button{background:#3D5CFF;color:#fff}' +
     'html[data-ds-theme-source="dark"] #dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}html[data-ds-theme-source="dark"] #dsh-zen-update-banner button{background:#8299ff;color:#151517}' +
     '@media (min-width:1024px){#dsh-zen-update-banner{display:none!important}}'
@@ -1010,6 +1184,7 @@
     '#dsh-pwa-foreground-reminder .dsh-pwa-notif-badge svg{width:15px;height:15px;display:block}' +
     '#dsh-pwa-foreground-reminder .dsh-pwa-notif-reminder-text{flex:1 1 auto;min-width:0;color:var(--n-fg)}' +
     '@media (prefers-color-scheme:dark){#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{' + NOTIF_THEME_DARK + '}}' +
+    '@media (max-width:1023px){body[data-ds-dark-theme] #dsh-pwa-notif-hint,body[data-ds-dark-theme] #dsh-pwa-foreground-reminder{' + NOTIF_THEME_DARK + '}}' +
     'html[data-ds-theme-source="light"] #dsh-pwa-notif-hint,html[data-ds-theme-source="light"] #dsh-pwa-foreground-reminder{' + NOTIF_THEME_LIGHT + '}' +
     'html[data-ds-theme-source="dark"] #dsh-pwa-notif-hint,html[data-ds-theme-source="dark"] #dsh-pwa-foreground-reminder{' + NOTIF_THEME_DARK + '}'
   function ensureNotifStyle() {
@@ -1315,8 +1490,9 @@
   var pushSupported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
   var SNOOZE_KEY = 'dsh-pwa-notif-snooze'
   var SNOOZE_MS = 7 * 24 * 3600 * 1000
-  // iOS grants Web Push only to home-screen installs, never to a Safari tab.
-  var isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
+  // iOS / iPadOS 13+ Safari grants Web Push only to home-screen installs, never to a Safari tab.
+  var isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (/Macintosh/.test(navigator.userAgent) && typeof navigator.maxTouchPoints === 'number' && navigator.maxTouchPoints > 1)
   var isStandalone = window.navigator.standalone === true ||
     (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
 
@@ -1353,7 +1529,7 @@
     if (c.permission === 'denied' || /notallowed|permission|denied/i.test(text)) return 'permission-denied'
     if (c.onLine === false || name === 'AbortError' || name === 'NetworkError' || name === 'TimeoutError' ||
         /network|timeout|abort|failed to fetch|load failed|offline|unreachable/i.test(text)) return 'channel-unreachable'
-    if (c.vapidMissing === true || /vapid|applicationserverkey|invalidaccesserror|badjwttoken|invalid.*(?:key|subject)/i.test(text)) return 'vapid-invalid'
+    if (c.vapidMissing === true || name === 'InvalidStateError' || /vapid|applicationserverkey|invalidaccesserror|invalidstateerror|badjwttoken|invalid.*(?:key|subject)/i.test(text)) return 'vapid-invalid'
     return 'channel-unreachable'
   }
 
@@ -1478,6 +1654,7 @@
   }
 
   window.__DSH_PWA__.subscribe = function subscribe() {
+    if (authLost) return Promise.resolve(null)
     if (!pushSupported) {
       markPushFailure('unsupported')
       return Promise.reject(pushError('unsupported', T.unsupported))
@@ -1505,12 +1682,15 @@
     // real iPhone PWA 2026-10-21; it worked after a restart, i.e. a race).
     // navigator.serviceWorker.ready is the only reliable gate.
     return perm.then(function (state) {
+      if (authLost) return null
       if (state !== 'granted') throw pushError('permission-denied', T.denied)
       return navigator.serviceWorker.ready
     }).then(function (reg) {
+      if (authLost || !reg) return null
       window.__DSH_PWA__.reg = reg
       return doSubscribe(reg)
     }).catch(function (err) {
+      if (authLost) return null
       var reason = classifyPushFailure(err, pushContext())
       markPushFailure(reason)
       throw pushError(reason, (err && err.message) || reason)
@@ -1533,11 +1713,13 @@
   }
 
   function postSubscription(sub) {
+    if (authLost || !sub) return Promise.resolve(null)
     return fetch('/pwa/push/subscribe', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ subscription: sub.toJSON() })
     }).then(function (res) {
+      if (authLost) return null
       if (!res || res.ok) {
         clearPushFailure()
         return res
@@ -1550,25 +1732,100 @@
     })
   }
 
+  function keyBytesFrom(raw) {
+    if (!raw) return null
+    if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(raw)) {
+      return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+    }
+    if (typeof raw.byteLength === 'number') {
+      try { return new Uint8Array(raw) } catch (e) {}
+    }
+    return null
+  }
+
+  function bytesEqual(a, b) {
+    if (!a || !b || a.length !== b.length) return false
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false
+    }
+    return true
+  }
+
+  function subscriptionKeyMatches(sub, expectedKey) {
+    if (!sub || !expectedKey) return false
+    var existing = keyBytesFrom(sub.options && sub.options.applicationServerKey)
+    if (!existing) return false
+    return bytesEqual(existing, expectedKey)
+  }
+
+  function hasSubscriptionServerKey(sub) {
+    return Boolean(sub && sub.options && 'applicationServerKey' in sub.options)
+  }
+
+  function resubscribeWithKey(reg, sub, key) {
+    if (authLost) return Promise.resolve(null)
+    var unsub = sub && typeof sub.unsubscribe === 'function'
+      ? Promise.resolve(sub.unsubscribe())
+      : Promise.resolve()
+    return unsub.then(function () {
+      if (authLost) return null
+      return reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: key
+      })
+    })
+  }
+
   function doSubscribe(reg) {
+    if (authLost) return Promise.resolve(null)
     var key
     try { key = vapidKeyBytes() } catch (err) { return Promise.reject(err) }
-    return reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: key
+    var getSub = reg && reg.pushManager && typeof reg.pushManager.getSubscription === 'function'
+      ? reg.pushManager.getSubscription()
+      : Promise.resolve(null)
+    return getSub.then(function (existing) {
+      if (authLost) return null
+      if (existing && hasSubscriptionServerKey(existing)) {
+        if (subscriptionKeyMatches(existing, key)) return existing
+        return resubscribeWithKey(reg, existing, key)
+      }
+      return reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: key
+      })
     }).then(function (sub) {
+      if (authLost || !sub) return null
       return postSubscription(sub)
     })
   }
 
   function resyncPush() {
-    if (!pushSupported || window.Notification.permission !== 'granted') return Promise.resolve()
+    if (authLost || !pushSupported || window.Notification.permission !== 'granted') return Promise.resolve()
     return navigator.serviceWorker.ready.then(function (reg) {
+      if (authLost || !reg) return
       return reg.pushManager.getSubscription().then(function (sub) {
-        if (sub) return postSubscription(sub)
-        return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKeyBytes() }).then(postSubscription)
+        if (authLost) return
+        if (sub) {
+          if (window.__DSH_PWA__ && window.__DSH_PWA__.vapid && hasSubscriptionServerKey(sub)) {
+            var key = vapidKeyBytes()
+            if (!subscriptionKeyMatches(sub, key)) {
+              return resubscribeWithKey(reg, sub, key).then(function (newSub) {
+                if (authLost || !newSub) return
+                return postSubscription(newSub)
+              })
+            }
+          }
+          if (authLost) return
+          return postSubscription(sub)
+        }
+        if (authLost) return
+        return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKeyBytes() }).then(function (created) {
+          if (authLost || !created) return
+          return postSubscription(created)
+        })
       })
     }).catch(function (err) {
+      if (authLost) return
       var reason = classifyPushFailure(err, pushContext())
       markPushFailure(reason)
       console.warn('[dsh-pwa] push resync failed (' + reason + '):', err)

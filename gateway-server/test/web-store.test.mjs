@@ -3292,4 +3292,413 @@ describe('UX invariants: on-demand short-lived invite & hidden user-group/speed-
       'invite generation must not redirect to settings confirm modal',
     );
   });
+
+  test('TopBar and LoginView runtime ARIA & keyboard navigation (Tab close, Home/End, roving tabIndex, menuitemcheckbox, zero dangling aria-controls)', async () => {
+    const reactPkg = await import('react');
+    const React = reactPkg.default ?? reactPkg;
+    const jsxRuntime = await import('react/jsx-runtime');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+
+    const loadWebComponent = (relPath, overrides = {}) => {
+      const abs = path.join(gatewayRoot, relPath);
+      const source = fs.readFileSync(abs, 'utf8');
+      const transpiled = ts.transpileModule(source, {
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2022,
+          jsx: ts.JsxEmit.ReactJSX,
+          esModuleInterop: true,
+        },
+        fileName: abs,
+      }).outputText;
+
+      const cache = new Map();
+      const localRequire = (spec) => {
+        if (spec === 'react') return overrides.react ?? React;
+        if (spec === 'react/jsx-runtime') return overrides.jsxRuntime ?? jsxRuntime;
+        if (spec in overrides) return overrides[spec];
+        if (spec.startsWith('.')) {
+          const resolvedDir = path.dirname(abs);
+          const candidateTsx = path.resolve(resolvedDir, `${spec}.tsx`);
+          const candidateTs = path.resolve(resolvedDir, `${spec}.ts`);
+          const target = fs.existsSync(candidateTsx) ? candidateTsx : candidateTs;
+          if (cache.has(target)) return cache.get(target);
+          const mod = loadWebComponent(path.relative(gatewayRoot, target), overrides);
+          cache.set(target, mod);
+          return mod;
+        }
+        throw new Error(`Unexpected import in web component test: ${spec}`);
+      };
+
+      const mod = { exports: {} };
+      new Function('require', 'module', 'exports', transpiled)(localRequire, mod, mod.exports);
+      return mod.exports;
+    };
+
+    const assertNoDanglingAriaControlsHtml = (html, label) => {
+      const ids = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+      const controls = [...html.matchAll(/\baria-controls="([^"]+)"/g)].map((m) => m[1]);
+      for (const target of controls) {
+        assert.ok(ids.has(target), `${label}: dangling aria-controls="${target}"`);
+      }
+      return { ids, controls };
+    };
+
+    const t = (key, vars) => translate('en', key, vars);
+
+    // 1. LoginView: zero dangling aria-controls in both login and signup modes
+    const { LoginView } = loadWebComponent('src/web/components/LoginView.tsx');
+    const makeLoginProps = (loginMode) => ({
+      t,
+      locale: 'en',
+      theme: 'light',
+      onToggleLocale: () => {},
+      onToggleTheme: () => {},
+      meta: { allowSignup: true, maxNetworksPerUser: 4 },
+      policy: { allowSignup: true, requireEmailVerification: false, smtpConfigured: false },
+      busy: false,
+      errorKey: null,
+      ui: {
+        loginMode,
+        loginEmail: 'user@example.com',
+        loginPassword: '',
+        networkSwitcherOpen: false,
+        accountMenuOpen: false,
+        dialog: null,
+      },
+      onUi: () => {},
+      onSubmit: async () => true,
+      onSendOtp: async () => null,
+      onDismissError: () => {},
+    });
+
+    const prevWindow = globalThis.window;
+    globalThis.window = { location: { search: '' } };
+    let loginHtml;
+    let signupHtml;
+    try {
+      loginHtml = renderToStaticMarkup(React.createElement(LoginView, makeLoginProps('login')));
+      signupHtml = renderToStaticMarkup(React.createElement(LoginView, makeLoginProps('signup')));
+    } finally {
+      globalThis.window = prevWindow;
+    }
+    const loginCheck = assertNoDanglingAriaControlsHtml(loginHtml, 'LoginView login mode');
+    assert.deepEqual(loginCheck.controls, ['login-panel-login']);
+    assert.ok(loginHtml.includes('id="login-panel-login"'));
+    assert.ok(!loginHtml.includes('aria-controls="login-panel-signup"'));
+
+    const signupCheck = assertNoDanglingAriaControlsHtml(signupHtml, 'LoginView signup mode');
+    assert.deepEqual(signupCheck.controls, ['login-panel-signup']);
+    assert.ok(signupHtml.includes('id="login-panel-signup"'));
+    assert.ok(!signupHtml.includes('aria-controls="login-panel-login"'));
+
+    // 2. TopBar markup checks (closed, network menu open, account menu open)
+    const { TopBar } = loadWebComponent('src/web/components/TopBar.tsx');
+    const baseTopBarProps = {
+      t,
+      user: { id: 'u1', email: 'admin@example.com', role: 'admin', disabled: false, createdAt: 0 },
+      quota: { usedNetworks: 1, maxNetworks: 1, maxPeersPerNetwork: 8, isExpiredFallback: false },
+      networks: [
+        { id: 'n1', name: 'Home', maxPeers: 8, admissionMode: 'manual', peerCount: 2, onlineCount: 1, pendingCount: 0 },
+        { id: 'n2', name: 'Office', maxPeers: 8, admissionMode: 'both', peerCount: 3, onlineCount: 2, pendingCount: 0 },
+      ],
+      topology: {},
+      selectedNetworkId: 'n1',
+      onSelectNetwork: () => {},
+      onCreateNetwork: () => {},
+      onGoHome: () => {},
+      view: 'networks',
+      onChangeView: () => {},
+      theme: 'dark',
+      onToggleTheme: () => {},
+      onToggleLocale: () => {},
+      onLogout: () => {},
+      onOpenAccountSettings: () => {},
+      ui: {
+        loginMode: 'login',
+        loginEmail: '',
+        loginPassword: '',
+        networkSwitcherOpen: false,
+        accountMenuOpen: false,
+        dialog: null,
+      },
+      onUi: () => {},
+    };
+
+    const closedHtml = renderToStaticMarkup(React.createElement(TopBar, baseTopBarProps));
+    const closedCheck = assertNoDanglingAriaControlsHtml(closedHtml, 'TopBar closed');
+    assert.deepEqual(closedCheck.controls, [], 'closed TopBar triggers must not emit dangling aria-controls');
+
+    const switcherHtml = renderToStaticMarkup(
+      React.createElement(TopBar, {
+        ...baseTopBarProps,
+        ui: { ...baseTopBarProps.ui, networkSwitcherOpen: true },
+      }),
+    );
+    const switcherCheck = assertNoDanglingAriaControlsHtml(switcherHtml, 'TopBar switcher open');
+    assert.deepEqual(switcherCheck.controls, ['topbar-network-menu']);
+    assert.ok(switcherHtml.includes('id="topbar-network-menu"'));
+    assert.ok(switcherHtml.includes('aria-label="Switch network"'));
+    assert.ok(switcherHtml.includes('class="menu-sep" role="separator"'));
+    assert.ok(!switcherHtml.includes('class="menu-sep" aria-hidden="true"'));
+    const switcherMenuItems = [...switcherHtml.matchAll(/<button[^>]*data-menu-item[^>]*>/g)].map((m) => m[0]);
+    assert.equal(switcherMenuItems.length, 3);
+    for (const btn of switcherMenuItems) {
+      assert.ok(btn.includes('tabindex="-1"'), `expected roving tabIndex=-1 on menu item: ${btn}`);
+    }
+
+    const accountHtml = renderToStaticMarkup(
+      React.createElement(TopBar, {
+        ...baseTopBarProps,
+        ui: { ...baseTopBarProps.ui, accountMenuOpen: true },
+      }),
+    );
+    const accountCheck = assertNoDanglingAriaControlsHtml(accountHtml, 'TopBar account open');
+    assert.deepEqual(accountCheck.controls, ['topbar-account-menu']);
+    assert.ok(accountHtml.includes('id="topbar-account-menu"'));
+    assert.ok(accountHtml.includes('aria-label="Account menu"'));
+    assert.ok(accountHtml.includes('class="account-identity" role="presentation"'));
+    assert.ok(accountHtml.includes('role="menuitemcheckbox" aria-checked="true" tabindex="-1"'));
+    assert.ok(!accountHtml.includes('class="menu-sep" aria-hidden="true"'));
+
+    // 3. TopBar runtime keyboard behavior: ArrowDown/ArrowUp/Home/End (skipping disabled), Escape, Tab/Shift+Tab.
+    // The hook stub executes effect callbacks so the open-menu initial focus effect (and every
+    // close path) is exercised for real instead of being swallowed.
+    const prevDocument = globalThis.document;
+    const prevHTMLElement = globalThis.HTMLElement;
+    class FakeHTMLElement {
+      constructor(name, disabled = false) {
+        this.name = name;
+        this.disabled = disabled;
+        this.focusedCount = 0;
+      }
+      focus() {
+        this.focusedCount += 1;
+        globalThis.document.activeElement = this;
+      }
+    }
+    const triggerEl = new FakeHTMLElement('trigger');
+    const item0 = new FakeHTMLElement('Home');
+    const item1 = new FakeHTMLElement('Office');
+    const item2Disabled = new FakeHTMLElement('Create', true);
+    const fakeMenuEl = {
+      querySelectorAll(sel) {
+        assert.equal(sel, '[data-menu-item]:not([disabled])');
+        return [item0, item1, item2Disabled].filter((el) => !el.disabled);
+      },
+    };
+    let activeHooks = null;
+    const hookReact = {
+      useRef(init) { return activeHooks.useRef(init); },
+      useCallback(fn) { return activeHooks.useCallback(fn); },
+      useEffect(fn, deps) { return activeHooks.useEffect(fn, deps); },
+    };
+    const { TopBar: TopBarInteractive } = loadWebComponent('src/web/components/TopBar.tsx', {
+      react: hookReact,
+      jsxRuntime: {
+        jsx: (type, props) => ({ type, props }),
+        jsxs: (type, props) => ({ type, props }),
+        Fragment: Symbol('Fragment'),
+      },
+    });
+    const collect = (node, pred, out = []) => {
+      if (node === null || node === undefined || typeof node !== 'object') return out;
+      if (Array.isArray(node)) {
+        for (const c of node) collect(c, pred, out);
+        return out;
+      }
+      if (pred(node)) out.push(node);
+      if (node.props?.children !== undefined) collect(node.props.children, pred, out);
+      return out;
+    };
+    const createHooks = () => {
+      const slots = [];
+      let cursor = 0;
+      let pendingEffects = [];
+      return {
+        begin() {
+          cursor = 0;
+          pendingEffects = [];
+        },
+        useRef(init) {
+          const i = cursor++;
+          if (slots[i] === undefined) slots[i] = { current: init };
+          return slots[i];
+        },
+        useCallback(fn) {
+          cursor += 1;
+          return fn;
+        },
+        useEffect(fn, deps) {
+          const i = cursor++;
+          const prev = slots[i];
+          if (
+            prev !== undefined
+            && prev.deps !== undefined
+            && prev.deps.length === deps.length
+            && deps.every((value, index) => Object.is(value, prev.deps[index]))
+          ) return;
+          slots[i] = { deps };
+          pendingEffects.push(fn);
+        },
+        flushEffects() {
+          const run = pendingEffects;
+          pendingEffects = [];
+          for (const fn of run) fn();
+        },
+      };
+    };
+    const makeKey = (key, shiftKey = false) => {
+      let prevented = false;
+      return { key, shiftKey, preventDefault() { prevented = true; }, get prevented() { return prevented; } };
+    };
+    const mountSwitcher = (open) => {
+      const hooks = createHooks();
+      activeHooks = hooks;
+      const patches = [];
+      const render = (openState) => {
+        hooks.begin();
+        const tree = TopBarInteractive({
+          ...baseTopBarProps,
+          user: { ...baseTopBarProps.user, role: 'user' },
+          ui: { ...baseTopBarProps.ui, networkSwitcherOpen: openState },
+          onUi: (patch) => patches.push(patch),
+        });
+        return tree;
+      };
+      let tree = render(open);
+      let trigger = collect(tree, (n) => n.type === 'button' && n.props?.className === 'net-switcher')[0];
+      assert.ok(trigger);
+      trigger.props.ref.current = triggerEl;
+      hooks.flushEffects();
+      let menu = null;
+      if (open) {
+        menu = collect(tree, (n) => n.props?.id === 'topbar-network-menu')[0];
+        assert.ok(menu);
+        menu.props.ref.current = fakeMenuEl;
+        hooks.flushEffects();
+      }
+      return {
+        patches,
+        get tree() { return tree; },
+        get trigger() { return trigger; },
+        get menu() { return menu; },
+        // Applies a store patch the way the console store would: re-renders,
+        // reattaches refs, and runs effects. Does not count as a new callback.
+        applyPatch(patch) {
+          tree = render(patch.networkSwitcherOpen === true);
+          trigger = collect(tree, (n) => n.type === 'button' && n.props?.className === 'net-switcher')[0];
+          trigger.props.ref.current = triggerEl;
+          if (patch.networkSwitcherOpen === true) {
+            menu = collect(tree, (n) => n.props?.id === 'topbar-network-menu')[0];
+            menu.props.ref.current = fakeMenuEl;
+          } else {
+            menu = null;
+          }
+          hooks.flushEffects();
+        },
+      };
+    };
+    const openViaKeyboard = () => {
+      globalThis.document = {
+        activeElement: triggerEl,
+        addEventListener() {},
+        removeEventListener() {},
+      };
+      const view = mountSwitcher(false);
+      const evOpen = makeKey('ArrowDown');
+      view.trigger.props.onKeyDown(evOpen);
+      assert.equal(evOpen.prevented, true, 'ArrowDown on trigger opens the menu');
+      assert.deepEqual(view.patches, [{ networkSwitcherOpen: true, accountMenuOpen: false }], 'ArrowDown requests the menu open');
+      view.applyPatch({ networkSwitcherOpen: true, accountMenuOpen: false });
+      assert.ok(view.menu, 'open patch renders the network menu');
+      return view;
+    };
+
+    globalThis.HTMLElement = FakeHTMLElement;
+    try {
+      // 3a. Keyboard open runs the real initial focus effect: focus lands on the first enabled item.
+      {
+        const focusBefore = item0.focusedCount;
+        const view = openViaKeyboard();
+        assert.equal(item0.focusedCount, focusBefore + 1, 'opening by keyboard moves initial focus to the first enabled item');
+        assert.equal(globalThis.document.activeElement, item0, 'first enabled item is active after keyboard open');
+
+        const evDown = makeKey('ArrowDown');
+        view.menu.props.onKeyDown(evDown);
+        assert.equal(evDown.prevented, true);
+        assert.equal(globalThis.document.activeElement, item1, 'ArrowDown moves to Office');
+
+        const evWrap = makeKey('ArrowDown');
+        view.menu.props.onKeyDown(evWrap);
+        assert.equal(globalThis.document.activeElement, item0, 'ArrowDown skips disabled Create and wraps to Home');
+
+        const evEnd = makeKey('End');
+        view.menu.props.onKeyDown(evEnd);
+        assert.equal(evEnd.prevented, true);
+        assert.equal(globalThis.document.activeElement, item1, 'End focuses last enabled item (skipping disabled)');
+
+        const evHome = makeKey('Home');
+        view.menu.props.onKeyDown(evHome);
+        assert.equal(evHome.prevented, true);
+        assert.equal(globalThis.document.activeElement, item0, 'Home focuses first enabled item');
+      }
+
+      // 3b. Tab on the open menu closes it exactly once and leaves focus movement to the browser.
+      {
+        const view = openViaKeyboard();
+        const before = view.patches.length;
+        const evTab = makeKey('Tab');
+        view.menu.props.onKeyDown(evTab);
+        assert.equal(evTab.prevented, false, 'Tab does not prevent default focus movement');
+        assert.equal(view.patches.length, before + 1, 'Tab close callback fires exactly once');
+        assert.deepEqual(view.patches.at(-1), { networkSwitcherOpen: false }, 'Tab closes menu');
+        assert.equal(globalThis.document.activeElement, item0, 'Tab close does not yank focus back to the trigger');
+      }
+
+      // 3c. Shift+Tab inside the open menu closes it exactly once and does not prevent default.
+      {
+        const view = openViaKeyboard();
+        assert.equal(globalThis.document.activeElement, item0, 'focus starts on a menu item after keyboard open');
+        const before = view.patches.length;
+        const evShiftTabInMenu = makeKey('Tab', true);
+        view.menu.props.onKeyDown(evShiftTabInMenu);
+        assert.equal(evShiftTabInMenu.prevented, false, 'Shift+Tab in the menu does not prevent default');
+        assert.equal(view.patches.length, before + 1, 'menu Shift+Tab close callback fires exactly once');
+        assert.deepEqual(view.patches.at(-1), { networkSwitcherOpen: false }, 'menu Shift+Tab closes the menu');
+        assert.equal(globalThis.document.activeElement, item0, 'menu Shift+Tab close leaves focus to the browser');
+      }
+
+      // 3d. Shift+Tab on the open trigger closes it exactly once and does not prevent default.
+      {
+        const view = openViaKeyboard();
+        globalThis.document.activeElement = triggerEl;
+        assert.equal(globalThis.document.activeElement, triggerEl, 'focus is on the trigger before Shift+Tab');
+        const before = view.patches.length;
+        const evShiftTab = makeKey('Tab', true);
+        view.trigger.props.onKeyDown(evShiftTab);
+        assert.equal(evShiftTab.prevented, false, 'Shift+Tab on open trigger does not prevent default');
+        assert.equal(view.patches.length, before + 1, 'Shift+Tab close callback fires exactly once');
+        assert.deepEqual(view.patches.at(-1), { networkSwitcherOpen: false }, 'Shift+Tab closes menu');
+        assert.equal(globalThis.document.activeElement, triggerEl, 'Shift+Tab close leaves focus where the browser puts it');
+      }
+
+      // 3e. Escape on the open menu closes it exactly once and restores focus to the trigger.
+      {
+        const view = openViaKeyboard();
+        const before = view.patches.length;
+        const triggerFocusBefore = triggerEl.focusedCount;
+        const evEsc = makeKey('Escape');
+        view.menu.props.onKeyDown(evEsc);
+        assert.equal(evEsc.prevented, true);
+        assert.equal(view.patches.length, before + 1, 'Escape close callback fires exactly once');
+        assert.deepEqual(view.patches.at(-1), { networkSwitcherOpen: false }, 'Escape closes menu');
+        assert.equal(triggerEl.focusedCount, triggerFocusBefore + 1, 'Escape focuses the trigger');
+        assert.equal(globalThis.document.activeElement, triggerEl, 'Escape restores focus to trigger');
+      }
+    } finally {
+      globalThis.document = prevDocument;
+      globalThis.HTMLElement = prevHTMLElement;
+    }
+  });
 });

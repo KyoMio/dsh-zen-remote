@@ -17,6 +17,7 @@ import { useEffect, useId, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ModalDialog } from '../a11y/ModalDialog.tsx'
 import { copyTextToClipboard } from '../clipboard.ts'
+import { useAnnouncer } from '../LiveRegion.tsx'
 
 export interface WizardCardProps {
   title: string
@@ -33,6 +34,7 @@ export function WizardCard({ title, children, copyText, copyLabel, copiedLabel, 
   const [copied, setCopied] = useState(false)
   const copiedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const titleId = useId()
+  const { announce, announcer } = useAnnouncer()
 
   useEffect(() => {
     return () => {
@@ -44,6 +46,7 @@ export function WizardCard({ title, children, copyText, copyLabel, copiedLabel, 
     if (copyText === undefined || copyText === null || copyText === '') return
     if (await copyTextToClipboard(copyText)) {
       setCopied(true)
+      announce(copiedLabel)
       if (copiedTimer.current !== undefined) clearTimeout(copiedTimer.current)
       copiedTimer.current = setTimeout(() => setCopied(false), 2000)
     }
@@ -70,6 +73,7 @@ export function WizardCard({ title, children, copyText, copyLabel, copiedLabel, 
         ) : null}
         {primaryAction}
       </div>
+      {announcer}
     </ModalDialog>
   )
 }

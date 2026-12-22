@@ -4,6 +4,7 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import { useFocusTrap } from '../a11y/useFocusTrap.ts'
 import { agentPresetOf, mainSessionIdOf } from '../compat/types.ts'
 import { NS } from '../locales.ts'
+import { StatusNotice } from '../LiveRegion.tsx'
 import { fetchShareExport } from './fetch-share.ts'
 import { ShareFetchError } from './fetch-share.ts'
 import { stitchSliceBlobs, supportsPngStitch } from './png-stitch.ts'
@@ -247,11 +248,17 @@ export function SharePreview({ useSessions, t }: SharePreviewProps) {
         >
           {exportBusy !== null ? `导出中 ${exportBusy}` : '导出 PNG'}
         </button>
-        {exportNote !== null
-          ? <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{exportNote}</span>
-          : null}
-        <button type="button" aria-label={t('infoClose')} style={CLOSE_STYLE} onClick={() => setGone(true)}>
-          ✕
+        <StatusNotice as="span" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          {exportNote}
+        </StatusNotice>
+        <button
+          type="button"
+          style={CLOSE_STYLE}
+          aria-label={t('sharePreviewClose')}
+          title={t('sharePreviewClose')}
+          onClick={() => setGone(true)}
+        >
+          <span aria-hidden="true">✕</span>
         </button>
       </div>
       <div ref={cardHostRef} style={{ padding: '16px', display: 'flex', justifyContent: 'center', minHeight: '120px' }}>
@@ -293,6 +300,12 @@ const CAPTION_STYLE: CSSProperties = {
 }
 
 const CLOSE_STYLE: CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  minWidth: 'var(--zr-target-min, 24px)',
+  minHeight: 'var(--zr-target-min, 24px)',
+  boxSizing: 'border-box',
   marginLeft: '8px',
   border: 'none',
   borderRadius: '6px',
@@ -305,6 +318,12 @@ const CLOSE_STYLE: CSSProperties = {
 }
 
 const EXPORT_STYLE: CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  minWidth: 'var(--zr-target-min, 24px)',
+  minHeight: 'var(--zr-target-min, 24px)',
+  boxSizing: 'border-box',
   marginLeft: 'auto',
   border: 'none',
   borderRadius: '6px',

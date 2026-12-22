@@ -19,6 +19,8 @@ import type { ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useFocusTrap } from '../a11y/useFocusTrap.ts'
+import { FormField } from '../FormField.tsx'
+import { RadioGroup, TabList, TabPanel, useRovingList } from '../a11y/roving.tsx'
 import { REMOTE_STATUS_ROUTE } from '../../client-data/remote-status.ts'
 import type {
   AdminStatusBody,
@@ -121,6 +123,7 @@ import {
 import { NS } from '../locales.ts'
 import { clientConfig, notifyClientConfigChanged } from '../client-config.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
+import { FormError, StatusNotice, useAnnouncer } from '../LiveRegion.tsx'
 import {
   OPEN_WIZARD_EVENT,
   consumePendingOpenWizardFocus,
@@ -359,6 +362,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const { t, config } = props
 
   const [modalOpen, setModalOpen] = useState(false)
+  const { announce, announcer } = useAnnouncer()
   const [devicesModalOpen, setDevicesModalOpen] = useState(false)
   const [advancedModalOpen, setAdvancedModalOpen] = useState(false)
   const [step, setStep] = useState<WizardStep>('pick')
@@ -374,6 +378,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [allowRemoteEnvsBusy, setAllowRemoteEnvsBusy] = useState(false)
   const [showRemoteEnvironments, setShowRemoteEnvironments] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
+  const [formErrorSeq, setFormErrorSeq] = useState(0)
   const [savingConfig, setSavingConfig] = useState(false)
   const [hostSavedInSession, setHostSavedInSession] = useState(false)
   const [wizardStatus, setWizardStatus] = useState<WizardStatusBody | undefined>()
@@ -1458,6 +1463,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const advanceFromConfigure = async (): Promise<void> => {
     setFormError(null)
     if (!readiness.ok) {
+      setFormErrorSeq((seq) => seq + 1)
       setFormError(readiness.error)
       return
     }
@@ -1660,6 +1666,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     const text = t('wizard.desktop.copiedText', { address: resolvedHostEndpoint, code: desktopPairing.code })
     if (await copyTextToClipboard(text)) {
       setDesktopCopied(true)
+      announce(t('wizard.card.copied'))
     }
   }
 
@@ -1675,10 +1682,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     const trimmedUrl = clientServerUrl.trim()
     const normalizedCode = normalizePairingCode(clientPairCode)
     if (trimmedUrl === '' || !/^https?:\/\//i.test(trimmedUrl)) {
+      setFormErrorSeq((seq) => seq + 1)
       setFormError('bad-client-url')
       return
     }
     if (normalizedCode === '') {
+      setFormErrorSeq((seq) => seq + 1)
       setFormError('bad-client-code')
       return
     }
@@ -2656,6 +2665,64 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     openWizardAt('configure', { role: 'client' })
   }
 
+  const goalDisabled = disabled || peerBusy
+  const selectGoal = useCallback((goal: 'official' | 'lan'): void => {
+    if (goal === 'official') {
+      setFormError(null)
+      setPeerFail(null)
+      setSelfHostedAdvancedOpen(false)
+      setWizardRole('peer')
+      setPeerSelfHosted(false)
+    } else {
+      setFormError(null)
+      setWizardRole('host')
+      setKeepPeerRole(false)
+      selectPath('lan')
+    }
+  }, [selectPath])
+  const goalRoving = useRovingList<'official' | 'lan'>({
+    items: [
+      ...(hasOfficialGateway ? [{ value: 'official' as const, disabled: goalDisabled }] : []),
+      { value: 'lan' as const, disabled: goalDisabled },
+    ],
+    activeValue: wizardRole === 'peer' && !showSelfHosted
+      ? 'official'
+      : wizardRole === 'host' && path === 'lan'
+        ? 'lan'
+        : null,
+    onSelect: selectGoal,
+  })
+
+  const nonPeerRoleOptions = ROLE_OPTIONS.filter(([role]) => role !== 'peer')
+  const selectAdvancedRole = useCallback((nextRole: 'peer-self-hosted' | (typeof ROLE_OPTIONS)[number][0]): void => {
+    setFormError(null)
+    if (nextRole === 'peer-self-hosted') {
+      setWizardRole('peer')
+      setPeerSelfHosted(true)
+    } else {
+      setWizardRole(nextRole)
+      setKeepPeerRole(false)
+    }
+  }, [])
+  const roleRoving = useRovingList<'peer-self-hosted' | (typeof ROLE_OPTIONS)[number][0]>({
+    items: [
+      ...(hasOfficialGateway ? [{ value: 'peer-self-hosted' as const, disabled }] : []),
+      ...nonPeerRoleOptions.map(([roleValue]) => ({ value: roleValue, disabled })),
+    ],
+    activeValue: wizardRole === 'peer' && showSelfHosted
+      ? 'peer-self-hosted'
+      : wizardRole === 'peer'
+        ? null
+        : wizardRole,
+    onSelect: selectAdvancedRole,
+  })
+
+  const pathRoving = useRovingList<(typeof PATH_OPTIONS)[number][0]>({
+    items: PATH_OPTIONS.map(([value]) => ({ value, disabled })),
+    activeValue: path,
+    onSelect: selectPath,
+  })
+
   return (
     <div data-zen-remote="wizard">
       <div className="zr-wizard-header">
@@ -2985,11 +3052,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
               </div>
             </div>
 
-            {peerView?.gatewayState === 'incompatible' ? (
-              <p className="zr-wizard-notice" data-tone="error" style={{ marginTop: 8 }}>
-                {t('wizard.peer.incompatibleHint')}
-              </p>
-            ) : null}
+            <FormError className="zr-wizard-notice" data-tone="error" style={{ marginTop: 8 }}>
+              {peerView?.gatewayState === 'incompatible' ? t('wizard.peer.incompatibleHint') : null}
+            </FormError>
 
             {(() => {
               const peerVersionPrompt = shouldShowPeerVersionPrompt(peerView, isVersionDismissed)
@@ -3174,6 +3239,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         void copyTextToClipboard(overviewReadyUrl).then((ok) => {
                           if (ok) {
                             setHostedUrlCopied(true)
+                            announce(t('wizard.card.copied'))
                             setTimeout(() => setHostedUrlCopied(false), 1800)
                           }
                         })
@@ -3233,6 +3299,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             void copyTextToClipboard(hostedWebPair.code).then((ok) => {
                               if (ok) {
                                 setHostedWebPairCopied(true)
+                                announce(t('wizard.card.copied'))
                                 setTimeout(() => setHostedWebPairCopied(false), 1800)
                               }
                             })
@@ -3501,7 +3568,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     <>
                       <p className="zr-wizard-stepIntro">{t('wizard.pick.simpleTitle')}</p>
                       <p className="zr-wizard-hint" style={{ margin: 0 }}>{t('wizard.pick.simpleHint')}</p>
-                      <div className="zr-wizard-goalGrid" role="radiogroup" aria-label={t('wizard.pick.simpleTitle')}>
+                      <RadioGroup className="zr-wizard-goalGrid" ariaLabel={t('wizard.pick.simpleTitle')}>
                         {hasOfficialGateway && (
                           <button
                             type="button"
@@ -3510,14 +3577,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             className="zr-wizard-goalCard"
                             data-goal="official"
                             data-selected={wizardRole === 'peer' && !showSelfHosted}
-                            disabled={disabled || peerBusy}
-                            onClick={() => {
-                              setFormError(null)
-                              setPeerFail(null)
-                              setSelfHostedAdvancedOpen(false)
-                              setWizardRole('peer')
-                              setPeerSelfHosted(false)
-                            }}
+                            disabled={goalDisabled}
+                            {...goalRoving.getItemProps(0)}
+                            onClick={() => selectGoal('official')}
                           >
                             <div className="zr-wizard-pathHead">
                               <span className="zr-wizard-pathRadio" data-selected={wizardRole === 'peer' && !showSelfHosted} aria-hidden="true" />
@@ -3534,19 +3596,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           className="zr-wizard-goalCard"
                           data-goal="lan"
                           data-selected={wizardRole === 'host' && path === 'lan'}
-                          disabled={disabled || peerBusy}
-                          onClick={() => {
-                            setFormError(null)
-                            setWizardRole('host')
-                            setKeepPeerRole(false)
-                            selectPath('lan')
-                          }}
+                          disabled={goalDisabled}
+                          {...goalRoving.getItemProps(hasOfficialGateway ? 1 : 0)}
+                          onClick={() => selectGoal('lan')}
                           onDoubleClick={() => {
-                            if (disabled || peerBusy) return
-                            setFormError(null)
-                            setWizardRole('host')
-                            setKeepPeerRole(false)
-                            selectPath('lan')
+                            if (goalDisabled) return
+                            selectGoal('lan')
                             setStep(stepAfterPick())
                           }}
                         >
@@ -3557,7 +3612,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           </div>
                           <p className="zr-wizard-pathDesc">{t('wizard.pick.lanDesc')}</p>
                         </button>
-                      </div>
+                      </RadioGroup>
                     </>
                   )}
                   <section
@@ -3690,7 +3745,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       <summary>{t('wizard.pick.advancedSummary')}</summary>
                       <div className="zr-wizard-advancedBody">
                         <p className="zr-wizard-sectionTitle">{t('wizard.role.sectionTitle')}</p>
-                        <div className="zr-wizard-roleGrid" role="radiogroup" aria-label={t('wizard.role.sectionTitle')}>
+                        <RadioGroup className="zr-wizard-roleGrid" ariaLabel={t('wizard.role.sectionTitle')}>
                           {hasOfficialGateway && (
                             <button
                               type="button"
@@ -3699,11 +3754,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                               className="zr-wizard-path"
                               data-selected={wizardRole === 'peer' && showSelfHosted}
                               disabled={disabled}
-                              onClick={() => {
-                                setFormError(null)
-                                setWizardRole('peer')
-                                setPeerSelfHosted(true)
-                              }}
+                              {...roleRoving.getItemProps(0)}
+                              onClick={() => selectAdvancedRole('peer-self-hosted')}
                             >
                               <div className="zr-wizard-pathHead">
                                 <span className="zr-wizard-pathRadio" data-selected={wizardRole === 'peer' && showSelfHosted} aria-hidden="true" />
@@ -3712,7 +3764,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                               <p className="zr-wizard-pathDesc">{t('wizard.role.peerDesc')}</p>
                             </button>
                           )}
-                          {ROLE_OPTIONS.filter(([role]) => role !== 'peer').map(([roleValue, nameKey, descKey]) => {
+                          {nonPeerRoleOptions.map(([roleValue, nameKey, descKey], index) => {
                             const selected = wizardRole === roleValue
                             return (
                               <button
@@ -3723,11 +3775,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                                 className="zr-wizard-path"
                                 data-selected={selected}
                                 disabled={disabled}
-                                onClick={() => {
-                                  setFormError(null)
-                                  setWizardRole(roleValue)
-                                  setKeepPeerRole(false)
-                                }}
+                                {...roleRoving.getItemProps((hasOfficialGateway ? 1 : 0) + index)}
+                                onClick={() => selectAdvancedRole(roleValue)}
                               >
                                 <div className="zr-wizard-pathHead">
                                   <span className="zr-wizard-pathRadio" data-selected={selected} aria-hidden="true" />
@@ -3737,13 +3786,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                               </button>
                             )
                           })}
-                        </div>
+                        </RadioGroup>
 
                         {wizardRole === 'host' ? (
                           <>
                             <p className="zr-wizard-sectionTitle">{t('wizard.ingressSectionTitle')}</p>
-                            <div className="zr-wizard-paths" role="radiogroup" aria-label={t('wizard.ingressSectionTitle')}>
-                              {PATH_OPTIONS.map(([value, nameKey, descKey]) => {
+                            <RadioGroup className="zr-wizard-paths" ariaLabel={t('wizard.ingressSectionTitle')}>
+                              {PATH_OPTIONS.map(([value, nameKey, descKey], index) => {
                                 const selected = path === value
                                 return (
                                   <button
@@ -3754,6 +3803,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                                     className="zr-wizard-path"
                                     data-selected={selected}
                                     disabled={disabled}
+                                    {...pathRoving.getItemProps(index)}
                                     onClick={() => {
                                       selectPath(value)
                                     }}
@@ -3771,7 +3821,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                                   </button>
                                 )
                               })}
-                            </div>
+                            </RadioGroup>
                           </>
                         ) : wizardRole === 'client' ? (
                           <p className="zr-wizard-notice">{t('wizard.role.clientPickNote')}</p>
@@ -4022,16 +4072,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         </div>
                       )}
 
-                      {tokenNotice === 'failed' ? (
-                        <p className="zr-wizard-notice" data-tone="error">
-                          {t('wizard.token.saveFailed')}
-                        </p>
-                      ) : null}
-                      {formError !== null ? (
-                        <p className="zr-wizard-notice" data-tone="error">
-                          {t(formError === 'bad-domain' ? 'wizard.badDomain' : formError === 'bad-port' ? 'wizard.badPort' : formError === 'missing-token' ? 'wizard.missingToken' : 'wizard.badServerUrl')}
-                        </p>
-                      ) : null}
+                      <FormError className="zr-wizard-notice" data-tone="error">
+                        {tokenNotice === 'failed' ? t('wizard.token.saveFailed') : null}
+                      </FormError>
+                      <FormError className="zr-wizard-notice" data-tone="error" announceSeq={formErrorSeq}>
+                        {formError !== null
+                          ? t(formError === 'bad-domain' ? 'wizard.badDomain' : formError === 'bad-port' ? 'wizard.badPort' : formError === 'missing-token' ? 'wizard.missingToken' : 'wizard.badServerUrl')
+                          : null}
+                      </FormError>
                     </>
                   ) : (
                     <>
@@ -4040,11 +4088,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       <p className="zr-wizard-notice">
                         {t('wizard.client.poolCapNote', { count: serverRows.length, max: poolSummary.maxServers })}
                       </p>
-                      {poolSummary.limitReached ? (
-                        <p className="zr-wizard-notice" data-tone="error">
-                          {t('wizard.overview.limitNote', { max: poolSummary.maxServers })}
-                        </p>
-                      ) : null}
+                      <FormError className="zr-wizard-notice" data-tone="error">
+                        {poolSummary.limitReached ? t('wizard.overview.limitNote', { max: poolSummary.maxServers }) : null}
+                      </FormError>
                       <div className="zr-wizard-formStack">
                         <div className="zr-wizard-field">
                           <label className="zr-wizard-label" htmlFor="zr-wizard-client-device">{t('wizard.client.deviceName')}</label>
@@ -4091,15 +4137,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         </div>
                       </div>
 
-                      {formError === 'bad-client-url' ? (
-                        <p className="zr-wizard-notice" data-tone="error">{t('settings.client.failInvalid')}</p>
-                      ) : null}
-                      {formError === 'bad-client-code' ? (
-                        <p className="zr-wizard-notice" data-tone="error">{t('settings.client.failBadCode')}</p>
-                      ) : null}
-                      {clientClaimFail !== null ? (
-                        <p className="zr-wizard-notice" data-tone="error">{claimFailCopy(clientClaimFail.code, clientClaimFail.retryAfterMs, t)}</p>
-                      ) : null}
+                      <FormError className="zr-wizard-notice" data-tone="error" announceSeq={formErrorSeq}>
+                        {formError === 'bad-client-url' ? t('settings.client.failInvalid') : null}
+                      </FormError>
+                      <FormError className="zr-wizard-notice" data-tone="error" announceSeq={formErrorSeq}>
+                        {formError === 'bad-client-code' ? t('settings.client.failBadCode') : null}
+                      </FormError>
+                      <FormError className="zr-wizard-notice" data-tone="error">
+                        {clientClaimFail !== null ? claimFailCopy(clientClaimFail.code, clientClaimFail.retryAfterMs, t) : null}
+                      </FormError>
                     </>
                   )}
                 </div>
@@ -4198,7 +4244,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             }}
                           >{t('wizard.peer.leave')}</button>}
                         </div>
-                        {peerActionFailed && <p className="zr-wizard-notice" data-tone="error">{t('wizard.peer.actionFailed')}</p>}
+                        <FormError className="zr-wizard-notice" data-tone="error">
+                          {peerActionFailed ? t('wizard.peer.actionFailed') : null}
+                        </FormError>
                       </div>
                     )}
                   </section>
@@ -4272,14 +4320,24 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           </div>
                         </div>
                       ) : null}
-                      {tunnelPath && tunnelCheck !== undefined ? (() => {
-                        const copy = tunnelCheckCopy(tunnelCheck)
-                        return <p className="zr-wizard-notice" data-tone={copy.tone === 'error' ? 'error' : undefined}>
-                          {copy.key === 'wizard.check.failed'
-                            ? t('wizard.check.failed', { reason: tunnelCheck.ok ? '' : String(tunnelCheck.reason) })
-                            : t(copy.key as Parameters<typeof t>[0])}
-                        </p>
-                      })() : null}
+                      {(() => {
+                        const copy = tunnelPath && tunnelCheck !== undefined ? tunnelCheckCopy(tunnelCheck) : null
+                        const text = copy === null
+                          ? null
+                          : copy.key === 'wizard.check.failed'
+                            ? t('wizard.check.failed', { reason: tunnelCheck && !tunnelCheck.ok ? String(tunnelCheck.reason) : '' })
+                            : t(copy.key as Parameters<typeof t>[0])
+                        return (
+                          <>
+                            <FormError className="zr-wizard-notice" data-tone="error">
+                              {copy?.tone === 'error' ? text : null}
+                            </FormError>
+                            <StatusNotice className="zr-wizard-notice">
+                              {copy !== null && copy.tone !== 'error' ? text : null}
+                            </StatusNotice>
+                          </>
+                        )
+                      })()}
                       {tunnelPath && tunnelResult !== undefined && !tunnelResult.ok && tunnelResult.reason === 'tunnel-conflict' && tunnelResult.existing !== undefined ? (
                         <div className="zr-wizard-field">
                           <p className="zr-wizard-label">{t('wizard.tunnel.conflict')}</p>
@@ -4293,19 +4351,27 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           </div>
                         </div>
                       ) : null}
-                      {tunnelPath && tunnelResult !== undefined && tunnelResult.ok ? <p className="zr-wizard-notice">{t('wizard.tunnel.ok')}</p> : null}
-                      {tunnelPath && tunnelResult !== undefined && !tunnelResult.ok && tunnelResult.reason !== 'tunnel-conflict' ? (() => {
-                        const copy = tunnelFailureCopy(tunnelResult.reason, tunnelResult.detail)
-                        return <p className="zr-wizard-notice" data-tone="error">{t(copy.key as Parameters<typeof t>[0], copy.params)}</p>
-                      })() : null}
-                      {caddyPath && caddyStartError !== undefined ? (
-                        <p className="zr-wizard-notice" data-tone="error">
-                          {t('wizard.caddy.startFailed', { reason: t(caddyStartError.key as Parameters<typeof t>[0], caddyStartError.params) })}
-                          {caddyStartError.installUrl !== undefined ? (
-                            <> <a className="zr-wizard-link" href={caddyStartError.installUrl} target="_blank" rel="noreferrer">{caddyStartError.installUrl}</a></>
-                          ) : null}
-                        </p>
-                      ) : null}
+                      <StatusNotice className="zr-wizard-notice">
+                        {tunnelPath && tunnelResult !== undefined && tunnelResult.ok ? t('wizard.tunnel.ok') : null}
+                      </StatusNotice>
+                      <FormError className="zr-wizard-notice" data-tone="error">
+                        {tunnelPath && tunnelResult !== undefined && !tunnelResult.ok && tunnelResult.reason !== 'tunnel-conflict'
+                          ? (() => {
+                              const copy = tunnelFailureCopy(tunnelResult.reason, tunnelResult.detail)
+                              return t(copy.key as Parameters<typeof t>[0], copy.params)
+                            })()
+                          : null}
+                      </FormError>
+                      <FormError className="zr-wizard-notice" data-tone="error">
+                        {caddyPath && caddyStartError !== undefined ? (
+                          <>
+                            {t('wizard.caddy.startFailed', { reason: t(caddyStartError.key as Parameters<typeof t>[0], caddyStartError.params) })}
+                            {caddyStartError.installUrl !== undefined ? (
+                              <> <a className="zr-wizard-link" href={caddyStartError.installUrl} target="_blank" rel="noreferrer">{caddyStartError.installUrl}</a></>
+                            ) : null}
+                          </>
+                        ) : null}
+                      </FormError>
 
                       <ul className="zr-wizard-lights">
                         {LIGHT_ORDER.map(({ key, light }) => {
@@ -4325,37 +4391,31 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         })}
                       </ul>
 
-                      {startResult !== undefined && !startResult.ok ? (() => {
-                        const copy = startFailureCopy(startResult)
-                        return <p className="zr-wizard-notice" data-tone="error">{t('wizard.startFailed', { reason: t(copy.key, copy.params) })}</p>
-                      })() : null}
+                      <FormError className="zr-wizard-notice" data-tone="error">
+                        {startResult !== undefined && !startResult.ok
+                          ? (() => {
+                              const copy = startFailureCopy(startResult)
+                              return t('wizard.startFailed', { reason: t(copy.key, copy.params) })
+                            })()
+                          : null}
+                      </FormError>
 
-                      <div className="zr-wizard-targetTabs" role="tablist">
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={pairTarget === 'web'}
-                          className="zr-wizard-targetTab"
-                          data-selected={pairTarget === 'web'}
-                          disabled={disabled}
-                          onClick={() => setPairTarget('web')}
-                        >
-                          {t('wizard.pairTarget.web')}
-                        </button>
-                        <button
-                          type="button"
-                          role="tab"
-                          aria-selected={pairTarget === 'desktop-client'}
-                          className="zr-wizard-targetTab"
-                          data-selected={pairTarget === 'desktop-client'}
-                          disabled={disabled}
-                          onClick={() => setPairTarget('desktop-client')}
-                        >
-                          {t('wizard.pairTarget.desktop')}
-                        </button>
-                      </div>
+                      <TabList
+                        idPrefix="zr-wizard-pair-target"
+                        ariaLabel={t('wizard.pairTarget.label')}
+                        className="zr-wizard-targetTabs"
+                        tabClassName="zr-wizard-targetTab"
+                        disabled={disabled}
+                        value={pairTarget}
+                        onChange={setPairTarget}
+                        tabs={[
+                          { value: 'web', label: t('wizard.pairTarget.web') },
+                          { value: 'desktop-client', label: t('wizard.pairTarget.desktop') },
+                        ]}
+                      />
 
-                      {pairTarget === 'web' ? (
+                      <TabPanel idPrefix="zr-wizard-pair-target" value={pairTarget} className="zr-wizard-formStack">
+                        {pairTarget === 'web' ? (
                         <>
                           {webPairRequested && visiblePairing !== null ? (
                             <div className="zr-wizard-pairPanel">
@@ -4378,12 +4438,25 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             </div>
                           ) : null}
 
-                          {poll?.result === 'pass' ? <p className="zr-wizard-notice" data-tone="ok">{t('wizard.verifyPass', { deviceId: poll.deviceId })}</p> : null}
-                          {poll?.result === 'cookie-insecure' ? <p className="zr-wizard-notice" data-tone="error">{t('wizard.verifyCookieInsecure')}</p> : null}
-                          {poll?.result === 'code-expired' ? <p className="zr-wizard-notice" data-tone="error">{t('wizard.verifyExpired')}</p> : null}
-                          {poll?.result === 'stale' ? <p className="zr-wizard-notice" data-tone="error">{t('wizard.verifyStale')}</p> : null}
-                          {webPairRequested && (poll?.result === 'pending' || poll?.result === 'not-started') ? <p className="zr-wizard-hint">{t('wizard.verifyPending')}</p> : null}
-                          {!webPairRequested && poll === undefined ? <p className="zr-wizard-hint">{t('wizard.verifyNotStarted')}</p> : null}
+                          <StatusNotice className="zr-wizard-notice" data-tone="ok">
+                            {poll?.result === 'pass' ? t('wizard.verifyPass', { deviceId: poll.deviceId }) : null}
+                          </StatusNotice>
+                          <FormError className="zr-wizard-notice" data-tone="error">
+                            {poll?.result === 'cookie-insecure'
+                              ? t('wizard.verifyCookieInsecure')
+                              : poll?.result === 'code-expired'
+                                ? t('wizard.verifyExpired')
+                                : poll?.result === 'stale'
+                                  ? t('wizard.verifyStale')
+                                  : null}
+                          </FormError>
+                          <StatusNotice className="zr-wizard-hint">
+                            {webPairRequested && (poll?.result === 'pending' || poll?.result === 'not-started')
+                              ? t('wizard.verifyPending')
+                              : !webPairRequested && poll === undefined
+                                ? t('wizard.verifyNotStarted')
+                                : null}
+                          </StatusNotice>
                         </>
                       ) : (
                         <div className="zr-wizard-desktopBox">
@@ -4423,6 +4496,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           </div>
                         </div>
                       )}
+                      </TabPanel>
                     </>
                   ) : (
                     <>
@@ -4431,74 +4505,86 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           entry the last pairing (or the management modal)
                           touched. */}
                       {serverRows.length > 1 ? (
-                        <div className="zr-wizard-targetTabs" role="tablist" aria-label={t('wizard.client.serverPicker')}>
-                          {serverRows.map((server) => {
-                            const selected = activeServer?.entryId === server.entryId
-                            return (
-                              <button
-                                key={server.entryId}
-                                type="button"
-                                role="tab"
-                                aria-selected={selected}
-                                className="zr-wizard-targetTab"
-                                data-selected={selected}
-                                onClick={() => setActiveClientEntryId(server.entryId)}
-                              >
-                                {server.displayName !== '' ? server.displayName : server.serverUrl}
-                              </button>
-                            )
-                          })}
-                        </div>
+                        <TabList
+                          idPrefix="zr-wizard-client-server"
+                          ariaLabel={t('wizard.client.serverPicker')}
+                          className="zr-wizard-targetTabs"
+                          tabClassName="zr-wizard-targetTab"
+                          value={activeServer?.entryId ?? serverRows[0]?.entryId ?? ''}
+                          onChange={setActiveClientEntryId}
+                          tabs={serverRows.map((server) => ({
+                            value: server.entryId,
+                            label: server.displayName !== '' ? server.displayName : server.serverUrl,
+                          }))}
+                        />
                       ) : null}
 
-                      {activeServer !== undefined ? (
-                        <div className="zr-wizard-serviceInfo">
-                          <span className="zr-wizard-dot" data-state={serverDotState(activeServer.state)} />
-                          <span className="zr-wizard-lightName">{activeServer.displayName !== '' ? activeServer.displayName : activeServer.serverUrl}</span>
-                          <span className="zr-wizard-hint">{activeServer.serverUrl}</span>
-                        </div>
-                      ) : null}
+                      {(() => {
+                        const serverBody = (
+                          <>
+                            {activeServer !== undefined ? (
+                              <div className="zr-wizard-serviceInfo">
+                                <span className="zr-wizard-dot" data-state={serverDotState(activeServer.state)} />
+                                <span className="zr-wizard-lightName">{activeServer.displayName !== '' ? activeServer.displayName : activeServer.serverUrl}</span>
+                                <span className="zr-wizard-hint">{activeServer.serverUrl}</span>
+                              </div>
+                            ) : null}
 
-                      <ul className="zr-wizard-lights">
-                        {CLIENT_LIGHT_ORDER.map(({ key, light }) => (
-                          <li key={key} className="zr-wizard-light" data-state={serverLights[light]}>
-                            <div className="zr-wizard-lightMain">
-                              <span className="zr-wizard-dot" data-state={serverLights[light]} />
-                              <span className="zr-wizard-lightName">{t(key)}</span>
-                            </div>
-                            <span className="zr-wizard-lightState" data-state={serverLights[light]}>{t(LIGHT_LABEL[serverLights[light]])}</span>
-                          </li>
-                        ))}
-                      </ul>
+                            <ul className="zr-wizard-lights">
+                              {CLIENT_LIGHT_ORDER.map(({ key, light }) => (
+                                <li key={key} className="zr-wizard-light" data-state={serverLights[light]}>
+                                  <div className="zr-wizard-lightMain">
+                                    <span className="zr-wizard-dot" data-state={serverLights[light]} />
+                                    <span className="zr-wizard-lightName">{t(key)}</span>
+                                  </div>
+                                  <span className="zr-wizard-lightState" data-state={serverLights[light]}>{t(LIGHT_LABEL[serverLights[light]])}</span>
+                                </li>
+                              ))}
+                            </ul>
 
-                      {activeServer !== undefined ? (
-                        <div className="zr-wizard-row">
-                          {activeServer.nextRetryAt !== undefined ? (
-                            <button
-                              type="button"
-                              className="zr-wizard-btn zr-wizard-btnPrimary"
-                              disabled={serverBusyEntry !== null}
-                              onClick={() => { void runServerAction(CLIENT_RECONNECT_ROUTE, activeServer.entryId, { entryId: activeServer.entryId }) }}
+                            {activeServer !== undefined ? (
+                              <div className="zr-wizard-row">
+                                {activeServer.nextRetryAt !== undefined ? (
+                                  <button
+                                    type="button"
+                                    className="zr-wizard-btn zr-wizard-btnPrimary"
+                                    disabled={serverBusyEntry !== null}
+                                    onClick={() => { void runServerAction(CLIENT_RECONNECT_ROUTE, activeServer.entryId, { entryId: activeServer.entryId }) }}
+                                  >
+                                    {serverBusyEntry === activeServer.entryId ? t('settings.client.reconnectBusy') : t('settings.client.reconnect')}
+                                  </button>
+                                ) : null}
+                                <button
+                                  type="button"
+                                  className="zr-wizard-btn"
+                                  disabled={serverBusyEntry !== null}
+                                  onClick={() => {
+                                    if (!window.confirm(t('settings.client.unpairServerConfirm'))) return
+                                    const entryId = activeServer.entryId
+                                    void runServerAction(CLIENT_UNPAIR_ROUTE, entryId, { entryId }).then(() => {
+                                      setActiveClientEntryId((current) => (current === entryId ? undefined : current))
+                                    })
+                                  }}
+                                >
+                                  {t('settings.client.serverRemove')}
+                                </button>
+                              </div>
+                            ) : null}
+                          </>
+                        )
+                        if (serverRows.length > 1) {
+                          return (
+                            <TabPanel
+                              idPrefix="zr-wizard-client-server"
+                              value={activeServer?.entryId ?? serverRows[0]?.entryId ?? ''}
+                              className="zr-wizard-formStack"
                             >
-                              {serverBusyEntry === activeServer.entryId ? t('settings.client.reconnectBusy') : t('settings.client.reconnect')}
-                            </button>
-                          ) : null}
-                          <button
-                            type="button"
-                            className="zr-wizard-btn"
-                            disabled={serverBusyEntry !== null}
-                            onClick={() => {
-                              if (!window.confirm(t('settings.client.unpairServerConfirm'))) return
-                              const entryId = activeServer.entryId
-                              void runServerAction(CLIENT_UNPAIR_ROUTE, entryId, { entryId }).then(() => {
-                                setActiveClientEntryId((current) => (current === entryId ? undefined : current))
-                              })
-                            }}
-                          >
-                            {t('settings.client.serverRemove')}
-                          </button>
-                        </div>
-                      ) : null}
+                              {serverBody}
+                            </TabPanel>
+                          )
+                        }
+                        return serverBody
+                      })()}
 
                       {/* Legacy row-token fallback: a pre-pool pairing kept
                           its token in the row — unpairing it stays possible
@@ -4618,9 +4704,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             </div>
 
             <div className="zr-wizard-modalBody">
-              {deviceError ? (
-                <p className="zr-wizard-notice" data-tone="error">{t('settings.actionFail')}</p>
-              ) : null}
+              <FormError className="zr-wizard-notice" data-tone="error">
+                {deviceError ? t('settings.actionFail') : null}
+              </FormError>
 
               {allDevices.length === 0 ? (
                 <p className="zr-wizard-notice">{t('settings.devicesEmpty')}</p>
@@ -4838,14 +4924,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             <div className="zr-wizard-modalBody">
               {/* MS-8: a full pool shouts here too — this is the surface a
                   user at 8/8 lands on when they try to add one more. */}
-              {poolSummary.limitReached ? (
-                <p className="zr-wizard-notice" data-tone="error">
-                  {t('wizard.overview.limitNote', { max: poolSummary.maxServers })}
-                </p>
-              ) : null}
-              {serverActionFailed ? (
-                <p className="zr-wizard-notice" data-tone="error">{t('settings.actionFail')}</p>
-              ) : null}
+              <FormError className="zr-wizard-notice" data-tone="error">
+                {poolSummary.limitReached ? t('wizard.overview.limitNote', { max: poolSummary.maxServers }) : null}
+              </FormError>
+              <FormError className="zr-wizard-notice" data-tone="error">
+                {serverActionFailed ? t('settings.actionFail') : null}
+              </FormError>
 
               {serverRows.length === 0 ? (
                 <p className="zr-wizard-notice">{t('settings.client.serversEmpty', { max: poolSummary.maxServers })}</p>
@@ -5040,17 +5124,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                   </button>
                 </div>
               ) : null}
-              {peerSummary.limitReached === true ? (
-                <p className="zr-wizard-notice" data-tone="error">
-                  {t('wizard.overview.peerMountFull', { max: String(peerSummary.maxServers ?? '') })}
-                </p>
-              ) : null}
-              {peerActionFailed ? (
-                <p className="zr-wizard-notice" data-tone="error">{t('wizard.peer.actionFailed')}</p>
-              ) : null}
-              {peerNotice === 'trustOk' ? (
-                <p className="zr-wizard-notice" data-tone="ok">{t('wizard.peer.trustOk')}</p>
-              ) : null}
+              <FormError className="zr-wizard-notice" data-tone="error">
+                {peerSummary.limitReached === true ? t('wizard.overview.peerMountFull', { max: String(peerSummary.maxServers ?? '') }) : null}
+              </FormError>
+              <FormError className="zr-wizard-notice" data-tone="error">
+                {peerActionFailed ? t('wizard.peer.actionFailed') : null}
+              </FormError>
+              <StatusNotice className="zr-wizard-notice" data-tone="ok">
+                {peerNotice === 'trustOk' ? t('wizard.peer.trustOk') : null}
+              </StatusNotice>
 
               {peerDevices.length === 0 ? (
                 <p className="zr-wizard-notice">{t('wizard.peer.devicesModalEmpty')}</p>
@@ -5077,9 +5159,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           <span className="zr-wizard-hint">{device.nodeId}</span>
                         </div>
 
+                        <FormError className="zr-wizard-notice" data-tone="error">
+                          {device.path === 'mismatch' ? t('wizard.peer.mismatchNote') : null}
+                        </FormError>
                         {device.path === 'mismatch' ? (
                           <>
-                            <p className="zr-wizard-notice" data-tone="error">{t('wizard.peer.mismatchNote')}</p>
                             <div className="zr-wizard-deviceActions">
                               <button
                                 type="button"
@@ -5313,48 +5397,56 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     </div>
                     <div className="zr-wizard-advGroupCard">
                       <div className="zr-wizard-advItem" data-disabled={idleHoursState.locked ? 'true' : undefined}>
-                        <div className="zr-wizard-bridgeMeta">
-                          <label className="zr-wizard-lightName" htmlFor="zr-wizard-idleHours">{t('settings.fieldIdleHours')}</label>
-                          <div className="zr-wizard-advControlRow">
-                            <input
-                              id="zr-wizard-idleHours"
-                              type="text"
-                              inputMode="decimal"
-                              className="zr-wizard-input zr-wizard-advInput"
-                              aria-label={t('settings.fieldIdleHours')}
-                              data-invalid={idleHoursInvalid ? 'true' : undefined}
-                              disabled={disabled || idleHoursState.locked || advBusyField === 'idleHours'}
-                              value={idleHoursDraft}
-                              onChange={(event) => {
-                                const nextText = event.currentTarget.value
-                                setIdleHoursDraft(nextText)
-                                setIdleHoursInvalid(IDLE_HOURS_FIELD_SPEC.parse(nextText) === undefined)
-                              }}
-                              onKeyDown={(event) => {
-                                if (event.key === 'Enter') {
-                                  event.preventDefault()
-                                  void commitNumericField('idleHours', idleHoursDraft)
-                                }
-                              }}
-                              onBlur={() => { void commitNumericField('idleHours', idleHoursDraft) }}
-                            />
-                            {idleHoursDirty ? (
-                              <button
-                                type="button"
-                                className="zr-wizard-btn"
-                                disabled={disabled || idleHoursState.locked || advBusyField !== null}
-                                onMouseDown={(event) => event.preventDefault()}
-                                onClick={() => { void commitNumericField('idleHours', idleHoursDraft) }}
-                              >
-                                {advBusyField === 'idleHours' ? t('settings.saving') : t('settings.save')}
-                              </button>
-                            ) : null}
-                          </div>
-                          {idleHoursInvalid ? (
-                            <p className="zr-wizard-advError" data-invalid="true">{t('settings.invalidHours')}</p>
-                          ) : null}
-                          <span className="zr-wizard-hint">{t('settings.fieldIdleHoursHint')}</span>
-                        </div>
+                        <FormField
+                          id="zr-wizard-idleHours"
+                          className="zr-wizard-bridgeMeta"
+                          label={t('settings.fieldIdleHours')}
+                          labelClassName="zr-wizard-lightName"
+                          hint={t('settings.fieldIdleHoursHint')}
+                          hintClassName="zr-wizard-hint"
+                          hintAs="span"
+                          error={idleHoursInvalid ? t('settings.invalidHours') : undefined}
+                          errorClassName="zr-wizard-advError"
+                          invalid={idleHoursInvalid}
+                        >
+                          {(fieldProps) => (
+                            <div className="zr-wizard-advControlRow">
+                              <input
+                                {...fieldProps}
+                                type="text"
+                                inputMode="decimal"
+                                className="zr-wizard-input zr-wizard-advInput"
+                                aria-label={t('settings.fieldIdleHours')}
+                                data-invalid={idleHoursInvalid ? 'true' : undefined}
+                                disabled={disabled || idleHoursState.locked || advBusyField === 'idleHours'}
+                                value={idleHoursDraft}
+                                onChange={(event) => {
+                                  const nextText = event.currentTarget.value
+                                  setIdleHoursDraft(nextText)
+                                  setIdleHoursInvalid(IDLE_HOURS_FIELD_SPEC.parse(nextText) === undefined)
+                                }}
+                                onKeyDown={(event) => {
+                                  if (event.key === 'Enter') {
+                                    event.preventDefault()
+                                    void commitNumericField('idleHours', idleHoursDraft)
+                                  }
+                                }}
+                                onBlur={() => { void commitNumericField('idleHours', idleHoursDraft) }}
+                              />
+                              {idleHoursDirty ? (
+                                <button
+                                  type="button"
+                                  className="zr-wizard-btn"
+                                  disabled={disabled || idleHoursState.locked || advBusyField !== null}
+                                  onMouseDown={(event) => event.preventDefault()}
+                                  onClick={() => { void commitNumericField('idleHours', idleHoursDraft) }}
+                                >
+                                  {advBusyField === 'idleHours' ? t('settings.saving') : t('settings.save')}
+                                </button>
+                              ) : null}
+                            </div>
+                          )}
+                        </FormField>
                         {modalFieldMeta('idleHours')}
                       </div>
 
@@ -5460,72 +5552,88 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       ))}
 
                       <div className="zr-wizard-advItem" data-disabled={pushDebounceState.locked ? 'true' : undefined}>
-                        <div className="zr-wizard-bridgeMeta">
-                          <label className="zr-wizard-lightName" htmlFor="zr-wizard-pushDebounceMs">{t('settings.fieldPushDebounceMs')}</label>
-                          <div className="zr-wizard-advControlRow">
-                            <input
-                              id="zr-wizard-pushDebounceMs"
-                              type="text"
-                              inputMode="numeric"
-                              className="zr-wizard-input zr-wizard-advInput"
-                              aria-label={t('settings.fieldPushDebounceMs')}
-                              data-invalid={pushDebounceInvalid ? 'true' : undefined}
-                              disabled={disabled || pushDebounceState.locked || advBusyField === 'pushDebounceMs'}
-                              value={pushDebounceDraft}
-                              onChange={(event) => {
-                                const nextText = event.currentTarget.value
-                                setPushDebounceDraft(nextText)
-                                setPushDebounceInvalid(PUSH_DEBOUNCE_FIELD_SPEC.parse(nextText) === undefined)
-                              }}
-                              onKeyDown={(event) => {
-                                if (event.key === 'Enter') {
-                                  event.preventDefault()
-                                  void commitNumericField('pushDebounceMs', pushDebounceDraft)
-                                }
-                              }}
-                              onBlur={() => { void commitNumericField('pushDebounceMs', pushDebounceDraft) }}
-                            />
-                            {pushDebounceDirty ? (
-                              <button
-                                type="button"
-                                className="zr-wizard-btn"
-                                disabled={disabled || pushDebounceState.locked || advBusyField !== null}
-                                onMouseDown={(event) => event.preventDefault()}
-                                onClick={() => { void commitNumericField('pushDebounceMs', pushDebounceDraft) }}
-                              >
-                                {advBusyField === 'pushDebounceMs' ? t('settings.saving') : t('settings.save')}
-                              </button>
-                            ) : null}
-                          </div>
-                          {pushDebounceInvalid ? (
-                            <p className="zr-wizard-advError" data-invalid="true">{t('settings.invalidNonNegativeInt')}</p>
-                          ) : null}
-                          <span className="zr-wizard-hint">{t('settings.fieldPushDebounceMsHint')}</span>
-                        </div>
+                        <FormField
+                          id="zr-wizard-pushDebounceMs"
+                          className="zr-wizard-bridgeMeta"
+                          label={t('settings.fieldPushDebounceMs')}
+                          labelClassName="zr-wizard-lightName"
+                          hint={t('settings.fieldPushDebounceMsHint')}
+                          hintClassName="zr-wizard-hint"
+                          hintAs="span"
+                          error={pushDebounceInvalid ? t('settings.invalidNonNegativeInt') : undefined}
+                          errorClassName="zr-wizard-advError"
+                          invalid={pushDebounceInvalid}
+                        >
+                          {(fieldProps) => (
+                            <div className="zr-wizard-advControlRow">
+                              <input
+                                {...fieldProps}
+                                type="text"
+                                inputMode="numeric"
+                                className="zr-wizard-input zr-wizard-advInput"
+                                aria-label={t('settings.fieldPushDebounceMs')}
+                                data-invalid={pushDebounceInvalid ? 'true' : undefined}
+                                disabled={disabled || pushDebounceState.locked || advBusyField === 'pushDebounceMs'}
+                                value={pushDebounceDraft}
+                                onChange={(event) => {
+                                  const nextText = event.currentTarget.value
+                                  setPushDebounceDraft(nextText)
+                                  setPushDebounceInvalid(PUSH_DEBOUNCE_FIELD_SPEC.parse(nextText) === undefined)
+                                }}
+                                onKeyDown={(event) => {
+                                  if (event.key === 'Enter') {
+                                    event.preventDefault()
+                                    void commitNumericField('pushDebounceMs', pushDebounceDraft)
+                                  }
+                                }}
+                                onBlur={() => { void commitNumericField('pushDebounceMs', pushDebounceDraft) }}
+                              />
+                              {pushDebounceDirty ? (
+                                <button
+                                  type="button"
+                                  className="zr-wizard-btn"
+                                  disabled={disabled || pushDebounceState.locked || advBusyField !== null}
+                                  onMouseDown={(event) => event.preventDefault()}
+                                  onClick={() => { void commitNumericField('pushDebounceMs', pushDebounceDraft) }}
+                                >
+                                  {advBusyField === 'pushDebounceMs' ? t('settings.saving') : t('settings.save')}
+                                </button>
+                              ) : null}
+                            </div>
+                          )}
+                        </FormField>
                         {modalFieldMeta('pushDebounceMs')}
                       </div>
 
                       <div className="zr-wizard-advItem" data-disabled={langState.locked ? 'true' : undefined}>
-                        <div className="zr-wizard-bridgeMeta">
-                          <label className="zr-wizard-lightName" htmlFor="zr-wizard-lang">{t('settings.fieldLang')}</label>
-                          <div className="zr-wizard-advControlRow">
-                            <select
-                              id="zr-wizard-lang"
-                              className="zr-wizard-advSelect"
-                              aria-label={t('settings.fieldLang')}
-                              disabled={disabled || langState.locked || advBusyField !== null}
-                              value={langState.value}
-                              onChange={(event) => { void saveModalSelect('lang', event.currentTarget.value) }}
-                            >
-                              {PUSH_LANG_OPTIONS.map((option) => (
-                                <option key={option} value={option}>
-                                  {option === 'auto' ? t('settings.langAuto') : option === 'zh' ? t('settings.langZh') : t('settings.langEn')}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                          <span className="zr-wizard-hint">{t('settings.fieldLangHint')}</span>
-                        </div>
+                        <FormField
+                          id="zr-wizard-lang"
+                          className="zr-wizard-bridgeMeta"
+                          label={t('settings.fieldLang')}
+                          labelClassName="zr-wizard-lightName"
+                          hint={t('settings.fieldLangHint')}
+                          hintClassName="zr-wizard-hint"
+                          hintAs="span"
+                        >
+                          {(fieldProps) => (
+                            <div className="zr-wizard-advControlRow">
+                              <select
+                                {...fieldProps}
+                                className="zr-wizard-advSelect"
+                                aria-label={t('settings.fieldLang')}
+                                disabled={disabled || langState.locked || advBusyField !== null}
+                                value={langState.value}
+                                onChange={(event) => { void saveModalSelect('lang', event.currentTarget.value) }}
+                              >
+                                {PUSH_LANG_OPTIONS.map((option) => (
+                                  <option key={option} value={option}>
+                                    {option === 'auto' ? t('settings.langAuto') : option === 'zh' ? t('settings.langZh') : t('settings.langEn')}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                        </FormField>
                         {modalFieldMeta('lang')}
                       </div>
                     </div>
@@ -5672,6 +5780,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         void copyTextToClipboard(activeHostedTicketModal.loginUrl).then((ok) => {
                           if (ok) {
                             setHostedTicketCopied(true)
+                            announce(t('wizard.card.copied'))
                             setTimeout(() => setHostedTicketCopied(false), 1800)
                           }
                         })
@@ -5686,6 +5795,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           </div>
         </div>
       ) : null}
+      {announcer}
     </div>
   )
 }
