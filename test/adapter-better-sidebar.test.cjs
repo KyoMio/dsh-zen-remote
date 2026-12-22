@@ -123,8 +123,8 @@ test('PB-15: the 0.26.0 additions carry the right dispositions; both versions no
   const { adapter, rawAdapter } = await loadAdapter()
   assert.equal(rawAdapter.defaultConsent, true, 'dsh-better-sidebar adapter defaults whole-machine consent ON')
   assert.equal(adapter.defaultConsent, true)
-  assert.deepEqual(adapter.versions, ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1'])
-  for (const version of ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1']) {
+  assert.deepEqual(adapter.versions, ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1', '0.36.0'])
+  for (const version of ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1', '0.36.0']) {
     const core = await importLib('plugin-adapter-core.js')
     const adaptersMod = await importLib('adapters/index.js')
     const raw = adaptersMod.ADAPTERS.find((entry) => entry.plugin === 'dsh-better-sidebar')
@@ -215,6 +215,7 @@ const SURFACE_DIGEST_BY_VERSION = {
   '0.34.1': '7614a30a431915da',
   '0.35.0': '7614a30a431915da',
   '0.35.1': '7614a30a431915da',
+  '0.36.0': '2a00a0507b8e4e25',
 }
 
 async function loadAdapter(version = '0.25.0') {
@@ -1271,7 +1272,7 @@ test('0.34.0-alpha.0: the surface digest is whitelisted; the extractor widened n
   // byte-identical digest (excluding the requiresSurface-gated 0.34 routes).
   const pre34Only = { ...raw, routes: raw.routes.filter((route) => route.requiresSurface === undefined) }
   for (const version of raw.versions) {
-    if (version === '0.34.0-alpha.0' || version === '0.34.0-alpha.4' || version === '0.34.0' || version === '0.34.1' || version === '0.35.0' || version === '0.35.1') continue
+    if (version === '0.34.0-alpha.0' || version === '0.34.0-alpha.4' || version === '0.34.0' || version === '0.34.1' || version === '0.35.0' || version === '0.35.1' || version === '0.36.0') continue
     const gated = core.normalizeAdapter(raw, version, { surfaceDigest: SURFACE_DIGEST_BY_VERSION[version] })
     const baseline = core.normalizeAdapter(pre34Only, version)
     assert.equal(gated.digest, baseline.digest, `${version} keeps pre-0.34 digest byte-identical`)
@@ -1631,6 +1632,127 @@ test('0.34.0-rc generation: digest is whitelisted across all four rc releases, g
       body: JSON.stringify({ sessionId: 'session-a', hash: 'abc123' }),
     })
     assert.equal(infoSrv.status, 200, 'git.commit-info forwards on the server half')
+  } finally {
+    await server.stop()
+  }
+})
+
+// ---- 0.36.0 generation: digest whitelist, media namespace, five new methods, selection.rewrite timeout ----
+
+test('0.36.0 generation: digest is whitelisted, gated share routes stay active, five new methods forward with cwd strip, selection.rewrite widens timeout, clues and unknown stay refused', async () => {
+  const core = await importLib('plugin-adapter-core.js')
+  const surfaceMod = await importLib('adapters/dsh-better-sidebar/surface.js')
+  const adaptersMod = await importLib('adapters/index.js')
+  const methodsMod = await importLib('adapters/dsh-better-sidebar/methods.js')
+  const raw = adaptersMod.ADAPTERS.find((entry) => entry.plugin === 'dsh-better-sidebar')
+  assert.equal(typeof raw.surfaces['2a00a0507b8e4e25'], 'string', 'the 0.36.0 generation is whitelisted')
+
+  // Surface extractor recognizes the new `media` namespace without perturbing older surfaces.
+  const pre36 = `const api = {\n  "fs.tree": async () => {},\n  "git.init": async () => {},\n}\nregister("/sidebar/api");\n`
+  const withMedia = `${pre36}  "media.list": async () => {},\n`
+  const pre36Surface = surfaceMod.extractBetterSidebarSurface(pre36)
+  const withMediaSurface = surfaceMod.extractBetterSidebarSurface(withMedia)
+  assert.equal(pre36Surface.methods.includes('media.list'), false)
+  assert.ok(withMediaSurface.methods.includes('media.list'), 'media.list is extracted')
+  assert.notEqual(
+    surfaceMod.betterSidebarSurfaceDigest(pre36Surface),
+    surfaceMod.betterSidebarSurfaceDigest(withMediaSurface),
+    'adding media.list changes the surface digest',
+  )
+
+  // Listed 0.36.0 and an unlisted wire-identical 0.36.x normalize and retain the four gated share routes.
+  const sharePaths = [
+    '/sidebar/clues/share/export-preview',
+    '/sidebar/clues/share/export',
+    '/sidebar/clues/share/import-preview',
+    '/sidebar/clues/share/import',
+  ]
+  const normalized = core.normalizeAdapter(raw, '0.36.0', { surfaceDigest: '2a00a0507b8e4e25' })
+  assert.equal(normalized.declaration.version, '0.36.0')
+  for (const sharePath of sharePaths) {
+    assert.ok(normalized.routes.some((route) => route.path === sharePath), `0.36.0: ${sharePath} is retained`)
+  }
+  const unlisted = core.normalizeAdapter(raw, '0.36.1', { surfaceDigest: '2a00a0507b8e4e25' })
+  assert.equal(unlisted.declaration.version, '0.36.1')
+  for (const sharePath of sharePaths) {
+    assert.ok(unlisted.routes.some((route) => route.path === sharePath), `0.36.1: ${sharePath} is retained`)
+  }
+
+  // The five 0.36.0 methods are registered with the expected read/write kinds and sessionId scope.
+  assert.deepEqual(methodsMod.SIDEBAR_METHODS['media.list'], { kind: 'read', sessionField: 'sessionId' })
+  assert.deepEqual(methodsMod.SIDEBAR_METHODS['fs.realpath'], { kind: 'read', sessionField: 'sessionId' })
+  assert.deepEqual(methodsMod.SIDEBAR_METHODS['git.repositories'], { kind: 'read', sessionField: 'sessionId' })
+  assert.deepEqual(methodsMod.SIDEBAR_METHODS['git.publish'], { kind: 'write', sessionField: 'sessionId' })
+  assert.deepEqual(methodsMod.SIDEBAR_METHODS['selection.rewrite'], { kind: 'write', sessionField: 'sessionId' })
+
+  // selection.rewrite receives the widened 120s headerTimeoutMs budget, matching selection.translate.
+  const rewriteHookVerdict = raw.client.request({
+    method: 'POST',
+    pathname: '/sidebar/api/selection.rewrite',
+    route: raw.routes[0],
+    query: new URLSearchParams(),
+    body: { sessionId: 'session-a', text: 'hello', instruction: 'shorten' },
+  })
+  assert.deepEqual(rewriteHookVerdict, { allow: true, headerTimeoutMs: 120_000 })
+
+  const newMethods = ['media.list', 'fs.realpath', 'git.repositories', 'git.publish', 'selection.rewrite']
+
+  // Client half: all five new methods forward with real sessionId; unknown and clues.* still refuse.
+  const host = await startFakeHost()
+  const relay = fakeRelayClient()
+  const handle = await installedIntercept(host, relay, normalized, { currentSession: virtual('session-a') })
+  try {
+    for (const method of newMethods) {
+      const res = await host.get(`/sidebar/api/${method}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sessionId: virtual('session-a'), path: 'demo.txt' }),
+      })
+      assert.equal(res.status, 200, `${method} forwards for a remote session`)
+    }
+    assert.equal(relay.forwarded.length, newMethods.length)
+    for (let i = 0; i < newMethods.length; i += 1) {
+      assert.equal(relay.forwarded[i].path, `/sidebar/api/${newMethods[i]}`)
+      assert.equal(JSON.parse(relay.forwarded[i].body).sessionId, 'session-a')
+    }
+
+    const unknown = await host.get('/sidebar/api/media.invented-method', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sessionId: virtual('session-a') }),
+    })
+    assert.equal(unknown.status, 503, 'unknown methods still refuse on 0.36.0')
+    assert.equal((await unknown.json()).error.reason, 'adapter-method-unknown')
+
+    const clueDeny = await host.get('/sidebar/api/clues.list', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspaceId: 'ws-1' }),
+    })
+    assert.equal(clueDeny.status, 503, 'clues.* still refuses on 0.36.0')
+    assert.equal((await clueDeny.json()).error.reason, 'remote-clues-unsupported')
+  } finally {
+    handle.uninstall()
+    await host.stop()
+  }
+
+  // Server half: all five new methods forward with client cwd stripped; clues.* still refuses 403.
+  const loopbackHits = []
+  const server = await startServerSide({ loopbackHits, adapterVersion: '0.36.0' })
+  try {
+    for (let i = 0; i < newMethods.length; i += 1) {
+      const method = newMethods[i]
+      const res = await server.pluginPost(`/sidebar/api/${method}`, '', {
+        body: JSON.stringify({ sessionId: 'session-a', cwd: '/leaked', path: 'demo.txt' }),
+      })
+      assert.equal(res.status, 200, `${method} forwards on the server half`)
+      assert.equal(JSON.parse(loopbackHits[i].body).cwd, undefined, `${method} strips client cwd hint`)
+    }
+    const clueSrv = await server.pluginPost('/sidebar/api/clues.list', '', {
+      body: JSON.stringify({ sessionId: 'session-a', workspaceId: 'ws-1' }),
+    })
+    assert.equal(clueSrv.status, 403, 'clues.* refuses 403 on server half for 0.36.0')
+    assert.equal((await clueSrv.json()).error.code, 'remote-clues-unsupported')
   } finally {
     await server.stop()
   }

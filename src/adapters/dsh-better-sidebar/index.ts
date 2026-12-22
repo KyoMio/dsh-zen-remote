@@ -2,7 +2,7 @@
  * The dsh-better-sidebar adapter (PB-12), written against EXACTLY
  * versions 0.25.0, 0.26.0, 0.26.1, 0.28.0-alpha.0, 0.28.0, 0.28.1, 0.28.2,
  * 0.30.0, 0.30.1, 0.33.0, 0.34.0-alpha.0, 0.34.0-alpha.4, 0.34.0, 0.34.1,
- * 0.35.0 and 0.35.1 (PB-15 widened the list; 0.26.1 is a
+ * 0.35.0, 0.35.1 and 0.36.0 (PB-15 widened the list; 0.26.1 is a
  * perf-only patch with the same wire surface as 0.26.0; 0.26.0 is a JSON-api
  * superset of 0.25.0 — it grows fs.readPage and the sidechat dequeue/model/
  * models methods, and moves fs.write's content onto the new raw-text
@@ -55,7 +55,7 @@ const SIDEBAR_IMAGE_PROMPT_MAX_BODY_BYTES =
   SIDEBAR_MAX_BODY_BYTES + 4 * Math.ceil((20 * 1024 * 1024) / 3) + 4 * 8
 
 /** Surface generations that expose the four `/sidebar/clues/share/*` routes. */
-const CLUES_SHARE_SURFACES = ['4988812a1d408484', '3a32d16ca2975659', '7614a30a431915da'] as const
+const CLUES_SHARE_SURFACES = ['4988812a1d408484', '3a32d16ca2975659', '7614a30a431915da', '2a00a0507b8e4e25'] as const
 
 /** The method name out of a `/sidebar/api/*` pathname, or `''`. */
 const apiMethodOf = (pathname: string): string => sidebarMethodNameOf(pathname) ?? ''
@@ -130,7 +130,7 @@ export const dshBetterSidebarAdapter: BridgeAdapter = {
   // and `SIDEBAR_METHODS` entries remain registered so `0.25.0`–`0.34.0-alpha.0`
   // keep their identical route tables and digests while `0.34.0-alpha.4` stops
   // hitting them; `/sidebar/clues/share/*` stays gated on both 0.34 digests.
-  versions: ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1'],
+  versions: ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1', '0.36.0'],
   // PB-19 (ADR-0003): the wire-surface whitelist. Keys are digest16 over the
   // PB-18 extractor's reduction (`surface.ts` beside this file) of the npm
   // builds' lib/index.js, computed off /tmp/bs-versions/{version}/lib/index.js:
@@ -165,6 +165,11 @@ export const dshBetterSidebarAdapter: BridgeAdapter = {
     // host surface. Both additions are session-scoped git methods forwarded
     // through the same `/sidebar/api` route as every other git call.
     '7614a30a431915da': 'the 0.34.0-rc generation (0.34.0–0.35.1 identical, + git.init/git.commit-info)',
+    // 0.36.0: adds five session-scoped /sidebar/api/* methods (`media.list`,
+    // `fs.realpath`, `git.repositories`, `git.publish`, `selection.rewrite`)
+    // and the `media` namespace in surface.ts; no new HTTP routes or
+    // WebSocket upgrades. The four `/sidebar/clues/share/*` routes remain.
+    '2a00a0507b8e4e25': 'the 0.36.0 generation (+ media.list/fs.realpath/git.repositories/git.publish/selection.rewrite)',
   },
   routes: [
     {
@@ -334,15 +339,15 @@ export const dshBetterSidebarAdapter: BridgeAdapter = {
       }
       // Unknown method: refuse — never guess what a drifted version means.
       if (name !== '' && SIDEBAR_METHODS[name] === undefined) return { allow: false, reason: 'adapter-method-unknown' }
-      // 0.34.0-alpha.0: the selection translation answers ONLY when the
-      // model finishes — the upstream budget is 90 s
-      // (lib/index.js TRANSLATION_TIMEOUT_MS), four times the relay's
-      // plain 15 s header wait. Widen THIS call's header budget past the
+      // 0.34.0-alpha.0 / 0.36.0: selection.translate and selection.rewrite
+      // answer ONLY when the model finishes — the upstream budget is 90 s
+      // (TRANSLATION_TIMEOUT_MS / REWRITE_TIMEOUT_MS), six times the relay's
+      // plain 15 s header wait. Widen THESE calls' header budget past the
       // upstream budget (plus margin); cancellation keeps riding the
       // request's own abort signal, and every other method keeps the
       // plain budget. A timeout is a per-call performance fact — it is a
       // hook verdict field precisely so it never enters the route digest.
-      if (name === 'selection.translate') return { allow: true, headerTimeoutMs: 120_000 }
+      if (name === 'selection.translate' || name === 'selection.rewrite') return { allow: true, headerTimeoutMs: 120_000 }
       return { allow: true }
     },
     response: (ctx) => {
