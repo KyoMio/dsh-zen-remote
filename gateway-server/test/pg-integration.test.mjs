@@ -27,6 +27,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 import { PgStore } from '../dist/store/pg-store.js';
+import { deriveHostedRouteId } from '../dist/pwa-tunnel/domain.js';
 import { DEFAULT_ADVANCED_TUNING } from '../dist/store/advanced-tuning.js';
 import { StoreError, SETTINGS_KEYS } from '../dist/store/types.js';
 import { encryptSecret, hashPassword, loadOrCreateMasterKey } from '../dist/master-key.js';
@@ -368,6 +369,48 @@ function runTestChild(mode, schema, deadlineMs) {
     await legacy.initSchema();
     assert.deepEqual(await legacy.getNetwork(network.id), migrated);
     assert.deepEqual(await legacy.getNetwork(ungenerated.id), migratedEmpty);
+  });
+
+  test('legacy network_members backfill hosted_route_id and create non-unique index idempotently', async (t) => {
+    const schema = await createOwnedSchema(rawUrl);
+    t.after(() => dropOwnedSchema(rawUrl, schema));
+    const url = databaseUrlFor(schema, 'zr_hosted_route_migration');
+    let legacy = await PgStore.connect(url);
+    t.after(() => legacy.close());
+    const owner = await legacy.createUser({ email: 'route-legacy@local', passwordHash: 'unused', role: 'admin' });
+    const network = await legacy.createNetwork({ ownerId: owner.id, name: 'Hosted Route Legacy', admissionMode: 'both', joinKeyEnc: enc('route-key'), maxPeers: 8 });
+    await legacy.upsertMemberJoinAttempt({ networkId: network.id, nodeId: 'aa11bb22', name: 'Alpha', publicKeyHex: 'aa'.repeat(32), joinKeyMatched: true, verifiedJoinKeyEnc: network.joinKeyEnc });
+    await legacy.upsertMemberJoinAttempt({ networkId: network.id, nodeId: 'cc33dd44', name: 'Beta', publicKeyHex: 'cc'.repeat(32), joinKeyMatched: true, verifiedJoinKeyEnc: network.joinKeyEnc });
+    await legacy.updateMemberProfile(network.id, 'cc33dd44', { pwaSubdomain: 'beta' });
+    await legacy.close();
+
+    await withRootClient(url, (c) => c.query('ALTER TABLE network_members DROP COLUMN hosted_route_id'));
+    legacy = await PgStore.connect(url);
+
+    const routeA = deriveHostedRouteId(network.id, 'aa11bb22');
+    const routeB = deriveHostedRouteId(network.id, 'cc33dd44');
+    assert.equal((await legacy.findMemberByHostedRouteId(routeA))?.nodeId, 'aa11bb22');
+    assert.equal((await legacy.findMemberByPwaLabel(`d-${routeA}`))?.nodeId, 'aa11bb22');
+    assert.equal((await legacy.findMemberByHostedRouteId(routeB))?.pwaSubdomain, 'beta');
+    assert.equal(await legacy.findMemberByPwaLabel(`d-${routeB}`), null);
+    assert.equal((await legacy.findMemberByPwaLabel('beta'))?.nodeId, 'cc33dd44');
+
+    const { rows: idxRows } = await withRootClient(url, (c) =>
+      c.query(
+        `SELECT ix.indisunique
+         FROM pg_index ix
+         JOIN pg_class i ON i.oid = ix.indexrelid
+         JOIN pg_namespace n ON n.oid = i.relnamespace
+         WHERE n.nspname = $1 AND i.relname = 'idx_members_hosted_route_id'`,
+        [schema],
+      ),
+    );
+    assert.equal(idxRows.length, 1);
+    assert.equal(idxRows[0].indisunique, false);
+
+    // Repeated initSchema must remain idempotent.
+    await legacy.initSchema();
+    assert.equal((await legacy.findMemberByHostedRouteId(routeA))?.nodeId, 'aa11bb22');
   });
 
   test('owner pairingOwnerId resurrects revoked members and skips invite when ungenerated', async (t) => {

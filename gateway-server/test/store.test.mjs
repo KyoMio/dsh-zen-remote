@@ -20,6 +20,7 @@ import {
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { SqliteStore } from '../dist/store/sqlite-store.js';
 import { PgStore } from '../dist/store/pg-store.js';
+import { deriveHostedRouteId } from '../dist/pwa-tunnel/domain.js';
 import {
   DEFAULT_ADVANCED_TUNING,
   mergeAndValidateAdvancedTuning,
@@ -2005,6 +2006,233 @@ describe('Slice 1 advancedTuning store persistence & validation', () => {
     } finally {
       await s2.close();
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('hosted_route_id persistence, backfill, and index query plan', () => {
+  test('EXPLAIN QUERY PLAN uses idx_members_hosted_route_id instead of full table scan', async () => {
+    const store = new SqliteStore();
+    try {
+      const queries = [
+        "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = ? AND status <> 'revoked' LIMIT 1",
+        "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = ? AND status <> 'revoked' AND pwa_subdomain IS NULL LIMIT 1",
+      ];
+      for (const sql of queries) {
+        const plan = store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all('0123456789abcdef');
+        const details = plan.map((row) => String(row.detail)).join('\n');
+        assert.match(details, /SEARCH network_members USING INDEX idx_members_hosted_route_id/);
+        assert.doesNotMatch(details, /SCAN network_members/);
+      }
+
+      const indexes = store.db.prepare('PRAGMA index_list(network_members)').all();
+      const routeIdx = indexes.find((idx) => idx.name === 'idx_members_hosted_route_id');
+      assert.ok(routeIdx, 'idx_members_hosted_route_id must exist');
+      assert.equal(routeIdx.unique, 0, 'idx_members_hosted_route_id must be non-unique');
+    } finally {
+      await store.close();
+    }
+  });
+
+  test('SQLite legacy migration backfills hosted_route_id idempotently and preserves lookup semantics across statuses', async () => {
+    const dir = tmpDir('hosted-route-migrate');
+    const dbPath = path.join(dir, 'legacy.sqlite');
+    const legacy = new DatabaseSync(dbPath);
+    legacy.exec(`
+      CREATE TABLE system_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE users (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE networks (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        admission_mode TEXT NOT NULL,
+        join_key_enc TEXT NOT NULL,
+        max_peers INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE network_members (
+        network_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        name TEXT,
+        note TEXT,
+        pwa_subdomain TEXT,
+        status TEXT NOT NULL,
+        public_key_hex TEXT NOT NULL,
+        candidate_public_key_hex TEXT,
+        device_role TEXT,
+        last_ip TEXT,
+        nat_type TEXT NOT NULL DEFAULT 'unknown',
+        cumulative_relay_bytes INTEGER NOT NULL DEFAULT 0,
+        last_seen_at TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (network_id, node_id)
+      );
+    `);
+    legacy.prepare("INSERT INTO users VALUES ('u1', 'u1@local', 'hash', 'admin', 1, '2026-01-01T00:00:00Z')").run();
+    legacy.prepare("INSERT INTO networks VALUES ('net-legacy', 'u1', 'Legacy', 'both', 'enc', 16, '2026-01-01T00:00:00Z')").run();
+
+    const seeded = [
+      { nodeId: '10000001', name: 'Pending', status: 'pending', pwaSubdomain: null },
+      { nodeId: '10000002', name: 'Authorized', status: 'authorized', pwaSubdomain: null },
+      { nodeId: '10000003', name: 'Paused', status: 'paused', pwaSubdomain: null },
+      { nodeId: '10000004', name: 'Mismatch', status: 'mismatch', pwaSubdomain: null },
+      { nodeId: '10000005', name: 'Revoked', status: 'revoked', pwaSubdomain: null },
+      { nodeId: '10000006', name: 'Custom', status: 'authorized', pwaSubdomain: 'studio' },
+    ];
+    const insert = legacy.prepare(
+      "INSERT INTO network_members VALUES ('net-legacy', ?, ?, NULL, ?, ?, 'pk', NULL, 'member', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')",
+    );
+    for (const row of seeded) {
+      insert.run(row.nodeId, row.name, row.pwaSubdomain, row.status);
+    }
+    legacy.close();
+
+    const s1 = new SqliteStore({ path: dbPath });
+    try {
+      const stored = s1.db
+        .prepare('SELECT node_id, hosted_route_id FROM network_members WHERE network_id = ? ORDER BY node_id')
+        .all('net-legacy');
+      assert.equal(stored.length, seeded.length);
+      for (const row of stored) {
+        assert.equal(row.hosted_route_id, deriveHostedRouteId('net-legacy', String(row.node_id)));
+      }
+
+      for (const row of seeded) {
+        const routeId = deriveHostedRouteId('net-legacy', row.nodeId);
+        const byRoute = await s1.findMemberByHostedRouteId(`  ${routeId.toUpperCase()}  `);
+        const byAutoLabel = await s1.findMemberByPwaLabel(`  D-${routeId.toUpperCase()} `);
+        if (row.status === 'revoked') {
+          assert.equal(byRoute, null);
+          assert.equal(byAutoLabel, null);
+        } else {
+          const expected = {
+            networkId: 'net-legacy',
+            nodeId: row.nodeId,
+            status: row.status,
+            name: row.name,
+            pwaSubdomain: row.pwaSubdomain,
+          };
+          assert.deepEqual(byRoute, expected);
+          if (row.pwaSubdomain === null) {
+            assert.deepEqual(byAutoLabel, expected);
+          } else {
+            assert.equal(byAutoLabel, null);
+            assert.deepEqual(await s1.findMemberByPwaLabel(' STUDIO '), expected);
+          }
+        }
+      }
+      assert.equal(await s1.findMemberByHostedRouteId('not-a-hex-route'), null);
+      assert.equal(await s1.findMemberByPwaLabel('   '), null);
+    } finally {
+      await s1.close();
+    }
+
+    // Reopening must be idempotent and leave all hosted_route_id values intact.
+    const s2 = new SqliteStore({ path: dbPath });
+    try {
+      const nullCount = s2.db
+        .prepare('SELECT COUNT(*) AS n FROM network_members WHERE hosted_route_id IS NULL')
+        .get();
+      assert.equal(Number(nullCount.n), 0);
+      const authRoute = deriveHostedRouteId('net-legacy', '10000002');
+      assert.equal((await s2.findMemberByHostedRouteId(authRoute))?.nodeId, '10000002');
+    } finally {
+      await s2.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('PgStore initSchema backfills NULL hosted_route_id rows idempotently and uses indexed queries', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(`
+        CREATE TABLE network_members (
+          network_id TEXT NOT NULL,
+          node_id TEXT NOT NULL,
+          name TEXT,
+          note TEXT,
+          pwa_subdomain TEXT,
+          hosted_route_id TEXT,
+          status TEXT NOT NULL,
+          public_key_hex TEXT NOT NULL,
+          candidate_public_key_hex TEXT,
+          device_role TEXT,
+          last_ip TEXT,
+          nat_type TEXT NOT NULL DEFAULT 'unknown',
+          cumulative_relay_bytes INTEGER NOT NULL DEFAULT 0,
+          last_seen_at TEXT,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (network_id, node_id)
+        );
+      `);
+      db.prepare(
+        "INSERT INTO network_members VALUES ('net-pg', 'aa112233', 'Alpha', NULL, NULL, NULL, 'authorized', 'pk1', NULL, 'owner', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')",
+      ).run();
+      db.prepare(
+        "INSERT INTO network_members VALUES ('net-pg', 'bb112233', 'Revoked', NULL, NULL, NULL, 'revoked', 'pk2', NULL, 'member', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')",
+      ).run();
+
+      const executedSql = [];
+      const pg = new PgStore(async (sql, params = []) => {
+        executedSql.push(sql);
+        const trimmed = sql.trim();
+        if (/^(BEGIN|COMMIT|ROLLBACK)$/i.test(trimmed)) return { rows: [] };
+        if (/^CREATE INDEX IF NOT EXISTS idx_members_hosted_route_id/i.test(trimmed)) {
+          db.exec(trimmed);
+          return { rows: [] };
+        }
+        if (
+          !/\bnetwork_members\b/i.test(trimmed) ||
+          /^(CREATE TABLE|ALTER TABLE|CREATE UNIQUE INDEX)/i.test(trimmed)
+        ) {
+          return { rows: [] };
+        }
+        const values = [];
+        const sqliteSql = sql.replace(/\$(\d+)/g, (_, idx) => {
+          values.push(params[Number(idx) - 1]);
+          return '?';
+        });
+        if (/^\s*SELECT\b/i.test(sqliteSql)) {
+          return { rows: db.prepare(sqliteSql).all(...values) };
+        }
+        db.prepare(sqliteSql).run(...values);
+        return { rows: [] };
+      });
+
+      await pg.initSchema();
+      const routeAlpha = deriveHostedRouteId('net-pg', 'aa112233');
+      const routeRevoked = deriveHostedRouteId('net-pg', 'bb112233');
+      const rows = db
+        .prepare('SELECT node_id, hosted_route_id FROM network_members ORDER BY node_id')
+        .all()
+        .map((r) => ({ ...r }));
+      assert.deepEqual(rows, [
+        { node_id: 'aa112233', hosted_route_id: routeAlpha },
+        { node_id: 'bb112233', hosted_route_id: routeRevoked },
+      ]);
+      assert.equal((await pg.findMemberByHostedRouteId(routeAlpha))?.nodeId, 'aa112233');
+      assert.equal((await pg.findMemberByPwaLabel(`d-${routeAlpha}`))?.nodeId, 'aa112233');
+      assert.equal(await pg.findMemberByHostedRouteId(routeRevoked), null);
+
+      // Second initSchema should not start a backfill transaction when 0 rows need backfill.
+      executedSql.length = 0;
+      await pg.initSchema();
+      assert.equal(executedSql.includes('BEGIN'), false);
+    } finally {
+      db.close();
     }
   });
 });
