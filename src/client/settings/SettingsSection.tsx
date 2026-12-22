@@ -140,6 +140,31 @@ interface PairFail {
   retryAfterMs?: number
 }
 
+/** Which peer-join fields carry a field-level error for a given failure code.
+ * Form-level failures (rate-limited, gateway-unreachable, unexpected, ...)
+ * stay in the role="alert" container and mark no input invalid. */
+function peerJoinInvalidFields(fail: string | null): {
+  input: boolean
+  email: boolean
+  password: boolean
+  net: boolean
+} {
+  switch (fail) {
+    case 'invalid-invite':
+    case 'invalid-gateway':
+      return { input: true, email: false, password: false, net: false }
+    case 'email-required':
+      return { input: false, email: true, password: false, net: false }
+    case 'password-required':
+      return { input: false, email: false, password: true, net: false }
+    case 'credentials-required':
+    case 'auth-failed':
+      return { input: false, email: true, password: true, net: false }
+    default:
+      return { input: false, email: false, password: false, net: false }
+  }
+}
+
 async function postJson(url: string, payload: Record<string, unknown>): Promise<{ ok: boolean, sent: number, failed: number }> {
   try {
     const res = await fetch(url, {
@@ -550,6 +575,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [peerJoinBusy, setPeerJoinBusy] = useState(false)
   const [peerJoinFail, setPeerJoinFail] = useState<string | null>(null)
   const peerJoinErrorId = useId()
+  const peerJoinFields = peerJoinInvalidFields(peerJoinFail)
   const [peerLeaveNote, setPeerLeaveNote] = useState<string | undefined>()
   const [, setVersionDismissTick] = useState(0)
   const isVersionDismissed = (key: string): boolean => {
@@ -664,9 +690,15 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
       setPeerJoinFail(peerJoinMode === 'gateway' ? 'invalid-gateway' : 'invalid-invite')
       return
     }
-    if (peerJoinMode === 'gateway' && !usingSelectionStep && (peerGatewayEmail.trim() === '' || peerGatewayPassword === '')) {
-      setPeerJoinFail('credentials-required')
-      return
+    if (peerJoinMode === 'gateway' && !usingSelectionStep) {
+      if (peerGatewayEmail.trim() === '') {
+        setPeerJoinFail('email-required')
+        return
+      }
+      if (peerGatewayPassword === '') {
+        setPeerJoinFail('password-required')
+        return
+      }
     }
     setPeerJoinBusy(true)
     try {
@@ -1834,8 +1866,8 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               label={peerJoinMode === 'gateway' ? t('wizard.peer.gatewayUrl') : t('wizard.peer.inviteUri')}
               hint={peerJoinMode === 'gateway' ? t('wizard.peer.gatewayUrlHint') : t('wizard.peer.inviteUriHint')}
               hintClassName="zr-settings-hint"
-              invalid={peerJoinFail !== null}
-              describedBy={peerJoinFail !== null ? peerJoinErrorId : undefined}
+              invalid={peerJoinFields.input}
+              describedBy={peerJoinFields.input ? peerJoinErrorId : undefined}
             >
               {(fieldProps) => (
                 <input
@@ -1866,8 +1898,8 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                   headClassName="zr-settings-head"
                   style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 8 }}
                   label={t('wizard.peer.gatewayEmail')}
-                  invalid={peerJoinFail !== null}
-                  describedBy={peerJoinFail !== null ? peerJoinErrorId : undefined}
+                  invalid={peerJoinFields.email}
+                  describedBy={peerJoinFields.email ? peerJoinErrorId : undefined}
                 >
                   {(fieldProps) => (
                     <input
@@ -1897,8 +1929,8 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     headClassName="zr-settings-head"
                     style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 8 }}
                     label={t('wizard.peer.gatewayPassword')}
-                    invalid={peerJoinFail !== null}
-                    describedBy={peerJoinFail !== null ? peerJoinErrorId : undefined}
+                    invalid={peerJoinFields.password}
+                    describedBy={peerJoinFields.password ? peerJoinErrorId : undefined}
                   >
                     {(fieldProps) => (
                       <input
@@ -1927,8 +1959,8 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                 label={t('wizard.peer.selectNetwork')}
                 hint={t('wizard.peer.selectNetworkHint')}
                 hintClassName="zr-settings-hint"
-                invalid={peerJoinFail !== null}
-                describedBy={peerJoinFail !== null ? peerJoinErrorId : undefined}
+                invalid={peerJoinFields.net}
+                describedBy={peerJoinFields.net ? peerJoinErrorId : undefined}
               >
                 {(fieldProps) => (
                   <select
@@ -1983,13 +2015,15 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                             ? t('wizard.peer.joinManualDisabled')
                             : peerJoinFail === 'credentials-required'
                               ? t('wizard.peer.joinCredentialsRequired')
-                              : peerJoinFail === 'auth-failed'
-                                ? t('wizard.peer.joinAuthFailed')
-                                : peerJoinFail === 'selection-expired'
-                                  ? t('wizard.peer.joinSelectionExpired')
-                                  : peerJoinFail === 'rate-limited'
-                                    ? t('wizard.peer.joinRateLimited')
-                                    : t('wizard.peer.joinFailed', { reason: peerJoinFail })}
+                              : peerJoinFail === 'email-required' || peerJoinFail === 'password-required'
+                                ? t('wizard.peer.joinCredentialsRequired')
+                                : peerJoinFail === 'auth-failed'
+                                  ? t('wizard.peer.joinAuthFailed')
+                                  : peerJoinFail === 'selection-expired'
+                                    ? t('wizard.peer.joinSelectionExpired')
+                                    : peerJoinFail === 'rate-limited'
+                                      ? t('wizard.peer.joinRateLimited')
+                                      : t('wizard.peer.joinFailed', { reason: peerJoinFail })}
                 </span>
               )}
             </div>

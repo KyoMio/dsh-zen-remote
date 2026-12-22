@@ -13,9 +13,17 @@ function readFrameState(): { drawerOpen: boolean; explorerOpen: boolean } {
   }
   const frame = document.querySelector('[data-mobile-nav="frame"]')
   if (frame === null) return { drawerOpen: false, explorerOpen: false }
+  const explorerCol = document.querySelector('[data-aionui-explorer-col]')
+  const drawerOpen = !frame.hasAttribute('data-sidebar-collapsed')
   return {
-    drawerOpen: !frame.hasAttribute('data-sidebar-collapsed'),
-    explorerOpen: frame.hasAttribute('data-aionui-explorer-open'),
+    drawerOpen,
+    // Mirrors compat.css.ts: the explorer sheet is visible only when the
+    // host mounted its column, the frame carries the open marker, the
+    // preview sheet is not covering it, and the drawer is collapsed.
+    explorerOpen: explorerCol !== null
+      && frame.hasAttribute('data-aionui-explorer-open')
+      && !frame.hasAttribute('data-aionui-preview-open')
+      && !drawerOpen,
   }
 }
 
@@ -75,7 +83,12 @@ export function MobileNavToggle({ toggleSidebar, t }: MobileNavToggleProps) {
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ['data-mobile-nav', 'data-sidebar-collapsed', 'data-aionui-explorer-open'],
+        attributeFilter: [
+          'data-mobile-nav',
+          'data-sidebar-collapsed',
+          'data-aionui-explorer-open',
+          'data-aionui-preview-open',
+        ],
       })
     }
     apply()

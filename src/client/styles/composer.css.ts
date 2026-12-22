@@ -1047,10 +1047,15 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   }
   [data-mobile-nav="attach-error-dismiss"] {
     flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    min-height: 24px;
     border: none;
     background: transparent;
     color: inherit;
-    padding: 0 2px;
+    padding: 0;
     font-size: 12px;
     line-height: 1;
     cursor: pointer;

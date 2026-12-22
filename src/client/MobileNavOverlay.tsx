@@ -145,6 +145,7 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
       syncFullscreenExpanded()
     }
     const ensure = (): void => {
+      syncFullscreenExpanded()
       const col = document.querySelector('[data-aionui-preview-col]')
       if (col === null) return
       if (button === null) {
@@ -163,12 +164,17 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
         ].join('')
         button.addEventListener('click', onClick)
       }
-      syncFullscreenExpanded()
       if (button.parentElement !== col) col.appendChild(button)
+      syncFullscreenExpanded()
     }
     ensure()
     observer = new MutationObserver(ensure)
-    observer.observe(document.body, { childList: true, subtree: true })
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-mobile-preview-full'],
+    })
     return () => {
       observer.disconnect()
       button?.remove()

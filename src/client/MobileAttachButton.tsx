@@ -98,7 +98,7 @@ export function MobileAttachButton({ t, sessionId, useInput, inputActions, useSe
   liveDraft.current = draft
 
   useEffect(() => {
-    if (!isSubagent) {
+    if (!phoneViewport || !isSubagent) {
       setHostPickerReady(false)
       return undefined
     }
@@ -118,7 +118,7 @@ export function MobileAttachButton({ t, sessionId, useInput, inputActions, useSe
     return () => {
       observer.disconnect()
     }
-  }, [isSubagent, sessionId])
+  }, [phoneViewport, isSubagent, sessionId])
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
