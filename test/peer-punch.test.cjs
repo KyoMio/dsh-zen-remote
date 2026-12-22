@@ -36,6 +36,8 @@ const {
   PeerPunchManager,
   collectLanEndpoints,
   classifyPunchEndpoint,
+  egressTagForEndpoint,
+  egressTagForIp,
 } = require('../lib/peer/punch.js')
 const { generatePeerIdentity, buildPeerHandshakeEnvelope, generateEphemeralX25519, derivePeerSessionCiphers } = require('../lib/peer/crypto.js')
 const { PeerFrameType, decodeFrameHeader, packEncryptedFrame, unpackEncryptedFrame } = require('../lib/peer/wire.js')
@@ -497,6 +499,36 @@ test('probe: ports agree but reflexive ip is not local → cone', async () => {
     await primary.close()
     await alt.close()
   }
+})
+
+test('probe: IPv6 reflexive replies produce bracketed endpoints that parse as IPv6', async (t) => {
+  const primary = await startFakeStun()
+  t.after(async () => {
+    try { await primary.close() } catch {}
+  })
+  const alt = await startFakeStun()
+  t.after(async () => {
+    try { await alt.close() } catch {}
+  })
+  primary.behavior = (_packet, rinfo) => ({ ip: '2001:db8::1', port: 50000 })
+  alt.behavior = (_packet, rinfo) => ({ ip: '2001:db8::1', port: 50000 })
+  const result = await probeBoth(primary, alt)
+  assert.equal(result.reflexiveEndpoint, '[2001:db8::1]:50000')
+  assert.equal(
+    classifyPunchEndpoint(result.reflexiveEndpoint, ['2001:db8::1']),
+    'lan',
+    'parseEndpoint must accept the bracketed IPv6 endpoint and match the exact local address',
+  )
+  assert.equal(
+    classifyPunchEndpoint('2001:db8::1:50000', ['2001:db8::1']),
+    'p2p',
+    'unbracketed IPv6 endpoints are rejected by parseEndpoint',
+  )
+  assert.equal(
+    egressTagForEndpoint(result.reflexiveEndpoint),
+    egressTagForIp('2001:db8::1'),
+    'egress tagging strips the bracketed IPv6 host',
+  )
 })
 
 test('probe: primary and alt report different reflexive ports → symmetric', async () => {
