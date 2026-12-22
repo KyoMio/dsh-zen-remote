@@ -1,8 +1,10 @@
 'use strict'
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
+const { spawnSync } = require('node:child_process')
 const fs = require('node:fs')
 const http = require('node:http')
+const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { request } = require('./util.cjs')
@@ -51,6 +53,60 @@ test('checkGatewayShape: the faithful fake passes with no reasons', () => {
   const verdict = checkGatewayShape(new FakeTypertGateway())
   assert.equal(verdict.ok, true)
   assert.deepEqual(verdict.notes, [])
+})
+
+test('intercept-harness exit cleanup removes only the created home and restores a replaced DSH_HOME untouched', () => {
+  const harnessPath = path.join(__dirname, 'helpers', 'intercept-harness.cjs')
+  const originalHome = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-harness-original-'))
+  const replacementHome = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-harness-replacement-'))
+  const tempFiles = []
+  fs.writeFileSync(path.join(replacementHome, 'keep.txt'), 'keep')
+  try {
+    const script = [
+      "const fs = require('node:fs')",
+      `require(${JSON.stringify(harnessPath)})`,
+      'fs.writeFileSync(process.env.REPORT_FILE + ".created", process.env.DSH_HOME)',
+      'if (process.env.SCENARIO === "replaced") process.env.DSH_HOME = process.env.REPLACEMENT_HOME',
+      'process.on("exit", () => {',
+      '  fs.writeFileSync(process.env.REPORT_FILE, JSON.stringify({ dshHomeAfterCleanup: process.env.DSH_HOME }))',
+      '})',
+    ].join('\n')
+    const run = (scenario) => {
+      const reportPath = path.join(os.tmpdir(), `zr-harness-report-${process.pid}-${scenario}.json`)
+      const createdPath = `${reportPath}.created`
+      tempFiles.push(reportPath, createdPath)
+      const result = spawnSync(process.execPath, ['-e', script], {
+        cwd: path.join(__dirname, '..'),
+        env: {
+          ...process.env,
+          DSH_HOME: originalHome,
+          REPORT_FILE: reportPath,
+          REPLACEMENT_HOME: replacementHome,
+          SCENARIO: scenario,
+        },
+        encoding: 'utf8',
+      })
+      assert.equal(result.status, 0, result.stderr || result.stdout)
+      const createdHome = fs.readFileSync(createdPath, 'utf8')
+      assert.notEqual(createdHome, originalHome, 'the harness creates its own throwaway home')
+      assert.equal(fs.existsSync(createdHome), false, 'the created home is removed at exit')
+      const report = JSON.parse(fs.readFileSync(reportPath, 'utf8'))
+      return { createdHome, report }
+    }
+
+    const untouched = run('untouched')
+    assert.equal(untouched.report.dshHomeAfterCleanup, originalHome, 'the previous DSH_HOME is restored')
+    assert.equal(fs.existsSync(originalHome), true, 'the original home was never touched')
+
+    const replaced = run('replaced')
+    assert.equal(replaced.report.dshHomeAfterCleanup, replacementHome, 'a changed DSH_HOME is left as the caller set it')
+    assert.equal(fs.existsSync(replacementHome), true, 'the replacement directory survives the exit cleanup')
+    assert.equal(fs.existsSync(path.join(replacementHome, 'keep.txt')), true, 'files inside the replacement directory survive')
+  } finally {
+    fs.rmSync(originalHome, { recursive: true, force: true })
+    fs.rmSync(replacementHome, { recursive: true, force: true })
+    for (const file of tempFiles) fs.rmSync(file, { force: true })
+  }
 })
 
 test('checkGatewayShape: each broken shape fails with its own reason', () => {

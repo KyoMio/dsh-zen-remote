@@ -217,7 +217,7 @@ export function PwaMobileCard(props: PwaMobileCardProps) {
     <section className="pwa-mobile-card" aria-label={t('devices.pwaCardTitle')}>
       <div className="pwa-mobile-head">
         <div>
-          <h3 className="section-title" style={{ margin: 0 }}>{t('devices.pwaCardTitle')}</h3>
+          <h2 className="section-title" style={{ margin: 0 }}>{t('devices.pwaCardTitle')}</h2>
           <p className="pwa-mobile-sub">{t('devices.pwaCardSubtitle')}</p>
         </div>
         {tunnelReady && onMintGrant !== undefined && (
