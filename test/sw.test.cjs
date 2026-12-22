@@ -27,11 +27,12 @@ const ORIGIN = 'https://x.test'
 function loadSw(fetchImpl, opts) {
   const o = opts || {}
   const listeners = {}
-  const cacheStores = new Map()
+  const cacheStores = o.cacheStores || new Map()
   const keyOf = (reqOrKey) => (typeof reqOrKey === 'string' ? reqOrKey : reqOrKey.url)
   const putCalls = []
   const caches = {
     open: async (name) => {
+      if (o.openHook) await o.openHook(name)
       if (!cacheStores.has(name)) cacheStores.set(name, new Map())
       const store = cacheStores.get(name)
       return {
@@ -46,6 +47,7 @@ function loadSw(fetchImpl, opts) {
         },
         put: async (reqOrKey, res) => {
           putCalls.push(keyOf(reqOrKey))
+          if (o.putHook) await o.putHook(name, keyOf(reqOrKey), res)
           if (o.failNavWrite && keyOf(reqOrKey) === '/__dsh_app_shell__') throw new Error('quota')
           if (o.beforeNavWrite && keyOf(reqOrKey) === '/__dsh_app_shell__') await o.beforeNavWrite()
           if (o.putHangs) return new Promise(() => {})
@@ -173,15 +175,72 @@ test('sw: true static shell (icons/manifest) is cache-first — cached copy serv
   assert.strictEqual(res2.marker, 'shell-v1', 'served from cache')
   assert.strictEqual(networkCalls, 1, 'no second network call for a cached shell asset')
 
-  // Verify install precaches SVG icons including badge.svg and icon.svg in SHELL_CACHE v7
+  // Verify install precaches SVG icons including badge.svg and icon.svg in SHELL_CACHE v8
   let installed
   sw.listeners.install({ waitUntil: (p) => { installed = p } })
   await installed
-  const shellStore = sw.cacheStores.get('dsh-mobile-pwa-shell-v7')
-  assert.ok(shellStore, 'SHELL_CACHE v7 exists')
+  const shellStore = sw.cacheStores.get('dsh-mobile-pwa-shell-v8')
+  assert.ok(shellStore, 'SHELL_CACHE v8 exists')
   for (const iconPath of ['/pwa/icons/badge.svg', '/pwa/icons/icon.svg', '/pwa/icons/icon-maskable.svg']) {
     assert.ok(shellStore.has(iconPath), `${iconPath} precached on install`)
   }
+})
+
+test('sw: upgrading from SHELL_CACHE v7 retires the stale manifest and precaches the new maskable-192/PNG-shortcut manifest', async () => {
+  const freshManifest = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'manifest.json'), 'utf8')
+  const legacyManifest = JSON.stringify({
+    name: 'Zen Remote',
+    icons: [
+      { src: '/pwa/icons/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any maskable' },
+      { src: '/pwa/icons/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' }
+    ],
+    shortcuts: [
+      { name: 'New conversation', short_name: 'New chat', url: '/', icons: [{ src: '/pwa/icons/icon.svg', sizes: 'any', type: 'image/svg+xml' }] }
+    ]
+  })
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u.endsWith('/pwa/manifest.json')) return new Response(freshManifest, { status: 200, headers: { 'Content-Type': 'application/manifest+json' } })
+    if (u.endsWith('/pwa/offline.html')) return new Response(OFFLINE_PAGE, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u.endsWith('.svg')) return new Response('<svg/>', { status: 200, headers: { 'Content-Type': 'image/svg+xml' } })
+    if (u.endsWith('.png')) return new Response('png', { status: 200, headers: { 'Content-Type': 'image/png' } })
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+  const legacyShell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  await legacyShell.put('/pwa/manifest.json', new Response(legacyManifest, { status: 200, headers: { 'Content-Type': 'application/manifest+json' } }))
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  await navCache.put('/__dsh_app_shell__', new Response('current launch'))
+  for (const step of ['install', 'activate']) {
+    const work = []
+    sw.listeners[step]({ waitUntil: (p) => work.push(p) })
+    await Promise.all(work)
+  }
+  assert.equal(sw.cacheStores.has('dsh-mobile-pwa-shell-v7'), false, 'the obsolete v7 shell cache is deleted on activation')
+  assert.ok(await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__'), 'NAV_CACHE v6 survives activation')
+  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v8')
+  const stored = await shell.match('/pwa/manifest.json')
+  assert.ok(stored, 'the upgraded worker precaches the manifest into the v8 shell cache')
+  const storedText = await stored.text()
+  assert.strictEqual(storedText, freshManifest, 'the stale v7 manifest is replaced by the current manifest')
+  const storedManifest = JSON.parse(storedText)
+  assert.ok(
+    storedManifest.icons.some((icon) => icon.src === '/pwa/icons/icon-maskable-192.png' && icon.sizes === '192x192' && icon.type === 'image/png' && icon.purpose === 'maskable'),
+    'the fresh manifest declares a standalone 192x192 maskable PNG icon'
+  )
+  assert.ok(!storedManifest.icons.some((icon) => /\bany\b/.test(icon.purpose || '') && /\bmaskable\b/.test(icon.purpose || '')), 'no combined any maskable entry survives')
+  assert.ok(
+    storedManifest.shortcuts[0].icons.some((icon) => icon.src === '/pwa/icons/icon-192.png' && icon.type === 'image/png'),
+    'shortcut icons use PNG instead of SVG'
+  )
+  assert.ok(!storedText.includes('icon.svg'), 'the legacy SVG shortcut icon is gone')
+  assert.ok(await shell.match('/pwa/icons/icon-maskable-192.png'), 'the new maskable 192 icon is precached on install')
+  const res = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/pwa/manifest.json', mode: 'cors' }).waitUntilDone()
+  const servedManifest = JSON.parse(await res.text())
+  assert.ok(
+    servedManifest.icons.some((icon) => icon.src === '/pwa/icons/icon-maskable-192.png' && icon.purpose === 'maskable'),
+    'a manifest request after upgrade returns the current manifest'
+  )
+  assert.ok(!servedManifest.icons.some((icon) => icon.purpose === 'any maskable'), 'the old combined-purpose manifest is never served')
 })
 
 test('sw: losing one icon during an upgrade still retires pre-check and preview HTML', async () => {
@@ -203,7 +262,7 @@ test('sw: losing one icon during an upgrade still retires pre-check and preview 
   }
   for (const old of retired) assert.equal(sw.cacheStores.has(old), false, old + ' must not run obsolete inline boot code')
   assert.ok(await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__'), 'NAV_CACHE v6 survives activation')
-  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v8')
   assert.ok(await shell.match('/pwa/offline.html'))
   assert.ok(await shell.match('/pwa/icons/badge.svg'))
   assert.equal(await shell.match('/pwa/icons/icon.svg'), undefined)
@@ -1453,7 +1512,7 @@ test('sw: non-JS MIME is rejected by plugin caches and PWA_SWR prewarm', async (
   assert.match(res.headers.get('content-type') || '', /application\/json/, 'non-JS response is passed through untouched')
   const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
   assert.equal(await pluginCache.match(ORIGIN + '/plugins/??mime-a/client.js&rev=abcdef12'), undefined, 'non-JS bytes never enter PLUGIN_CACHE')
-  const shellCache = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  const shellCache = await sw.caches.open('dsh-mobile-pwa-shell-v8')
   assert.equal(await shellCache.match(ORIGIN + '/pwa/app.css'), undefined, 'HTML login page never enters SWR shell cache')
   assert.equal(await shellCache.match(ORIGIN + '/pwa/touch-gestures.js'), undefined)
 })
@@ -1998,7 +2057,7 @@ test('sw: ordinary GET business 403/401 passes through without auth loss or cach
   await runtime.put(ORIGIN + '/api/keep', new Response('keep'))
   const plugin = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
   await plugin.put(ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111', new Response('part'))
-  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v8')
   await shell.put('/pwa/manifest.json', new Response('manifest'))
 
   const api403 = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/api/settings', mode: 'cors' }).waitUntilDone()
@@ -2334,7 +2393,7 @@ test('sw: known combo whole-batch read rejects private entry and treats it as mi
 
 test('sw: SWR network-failure fallback rejects and removes an ineligible cached response', async () => {
   const sw = loadSw(async () => { throw new Error('offline') })
-  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v8')
   const cssUrl = ORIGIN + '/pwa/app.css'
   await shell.put(cssUrl, new Response('<html>login</html>', { headers: { 'Content-Type': 'text/html; charset=utf-8' } }))
   await assert.rejects(dispatchFetch(sw, { method: 'GET', url: cssUrl, mode: 'cors' }), /offline/)
@@ -3056,7 +3115,7 @@ test('sw: an HTML response at an icon URL is neither precached nor served from S
   let installed
   sw.listeners.install({ waitUntil: (p) => { installed = p } })
   await installed
-  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v8')
   assert.equal(await shell.match('/pwa/icons/icon-192.png'), undefined, 'HTML at an icon URL is rejected by install precache')
   assert.ok(await shell.match('/pwa/icons/icon.svg'), 'valid SVG icon is still precached')
   const req = { method: 'GET', url: ORIGIN + '/pwa/icons/icon-192.png', mode: 'no-cors' }
@@ -3086,7 +3145,7 @@ test('sw: private entries in SHELL_CACHE are treated as misses, removed, and ref
     if (u.endsWith('/pwa/manifest.json')) return new Response('{"name":"fresh"}', { status: 200, headers: { 'Content-Type': 'application/manifest+json' } })
     return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
   })
-  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  const shell = await sw.caches.open('dsh-mobile-pwa-shell-v8')
   const cssUrl = ORIGIN + '/pwa/app.css'
   const manifestUrl = ORIGIN + '/pwa/manifest.json'
   await shell.put(cssUrl, new Response('body{color:old}', { headers: { 'Content-Type': 'text/css; charset=utf-8', 'Cache-Control': 'private, max-age=60' } }))
@@ -3425,7 +3484,7 @@ test('offline.html: retry click shows bilingual busy/disabled state and unlocks 
       '[data-shadow-check-title]': {},
       '[data-shadow-tip="0"]': {},
       '[data-shadow-tip="1"]': {},
-      '[data-shadow-poll]': {}
+      '[data-shadow-poll]': { hidden: false }
     }
     let reloads = 0
     let nextId = 1
@@ -3504,7 +3563,7 @@ test('sw: retry navigation 401/403 clears pairing caches and still returns the s
     await runtime.put(ORIGIN + '/assets/keep-Abc12345.js', new Response('keep'))
     const plugin = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
     await plugin.put(ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111', new Response('part'))
-    const shell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+    const shell = await sw.caches.open('dsh-mobile-pwa-shell-v8')
     await shell.put('/pwa/manifest.json', new Response('{}'))
     const res = await dispatchFetch(sw, {
       method: 'GET',
@@ -3514,7 +3573,7 @@ test('sw: retry navigation 401/403 clears pairing caches and still returns the s
     assert.strictEqual(res.status, status, 'the server response status is preserved for retry ' + status)
     assert.strictEqual(await res.text(), '<html><body>pairing-wall</body></html>', 'the pairing page body is preserved')
     assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'retry ' + status + ' broadcasts auth-lost')
-    for (const name of ['dsh-mobile-pwa-nav-v6', 'dsh-mobile-pwa-runtime-v4', 'dsh-mobile-pwa-plugins-v1', 'dsh-mobile-pwa-shell-v7']) {
+    for (const name of ['dsh-mobile-pwa-nav-v6', 'dsh-mobile-pwa-runtime-v4', 'dsh-mobile-pwa-plugins-v1', 'dsh-mobile-pwa-shell-v8']) {
       assert.strictEqual(sw.cacheStores.has(name), false, 'retry ' + status + ' clears ' + name)
     }
   }
@@ -3930,7 +3989,7 @@ test('offline.html: consecutive auto retries keep backoff and synchronous naviga
       '[data-shadow-check-title]': {},
       '[data-shadow-tip="0"]': {},
       '[data-shadow-tip="1"]': {},
-      '[data-shadow-poll]': {}
+      '[data-shadow-poll]': { hidden: false }
     }
     let reloads = 0
     let nextId = 1
@@ -5483,6 +5542,2007 @@ test('sw: content-hash cache reuses unchanged plugins and package chunks across 
   assert.strictEqual(revokedCombo.status, 401)
   assert.ok(swAuth.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'explicit 401 on /lan-gate/plugin-hashes broadcasts auth-lost')
   assert.strictEqual(swAuth.cacheStores.has('dsh-mobile-pwa-plugins-v1'), false, 'explicit 401 purges PLUGIN_CACHE')
+})
+
+test('pushsubscriptionchange re-subscribes with current applicationServerKey and posts to /pwa/push/subscribe', async () => {
+  const posted = []
+  const subscribeCalls = []
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') {
+      return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    return new Response('', { status: 404 })
+  })
+  const origFetch = sw.context.fetch
+  sw.context.fetch = async (url, init) => {
+    posted.push({ url, method: init && init.method, body: init && init.body ? JSON.parse(init.body) : null })
+    return origFetch(url, init)
+  }
+  sw.context.self.registration = {
+    pushManager: {
+      subscribe: async (opts) => {
+        subscribeCalls.push(opts)
+        return {
+          toJSON: () => ({ endpoint: 'https://push.example.test/renewed-1', keys: { p256dh: 'p1', auth: 'a1' } })
+        }
+      }
+    }
+  }
+
+  // Case 1: falls back to oldSubscription.options.applicationServerKey when no cached VAPID key exists
+  const oldKey = new Uint8Array([1, 2, 3, 4]).buffer
+  const waits1 = []
+  sw.listeners.pushsubscriptionchange({
+    oldSubscription: { options: { applicationServerKey: oldKey } },
+    waitUntil: (p) => waits1.push(p)
+  })
+  await Promise.all(waits1)
+  assert.strictEqual(subscribeCalls.length, 1)
+  assert.strictEqual(subscribeCalls[0].userVisibleOnly, true)
+  assert.strictEqual(subscribeCalls[0].applicationServerKey, oldKey)
+  assert.strictEqual(posted.length, 1)
+  assert.strictEqual(posted[0].url, '/pwa/push/subscribe')
+  assert.strictEqual(posted[0].method, 'POST')
+  assert.strictEqual(posted[0].body.subscription.endpoint, 'https://push.example.test/renewed-1')
+
+  // Case 2: uses current VAPID key pushed from client even when oldSubscription is absent
+  const msgWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA' },
+    waitUntil: (p) => msgWaits.push(p)
+  })
+  await Promise.all(msgWaits)
+  const waits2 = []
+  sw.listeners.pushsubscriptionchange({
+    oldSubscription: null,
+    waitUntil: (p) => waits2.push(p)
+  })
+  await Promise.all(waits2)
+  assert.strictEqual(subscribeCalls.length, 2)
+  assert.deepStrictEqual(Array.from(subscribeCalls[1].applicationServerKey), [1, 2, 3, 4])
+  assert.strictEqual(posted.length, 2)
+  assert.strictEqual(posted[1].url, '/pwa/push/subscribe')
+})
+
+test('push and notificationclick preserve sessionId/url, focus + postMessage without client.navigate, and sanitize open redirects', async () => {
+  const shown = []
+  const opened = []
+  let navigateCalls = 0
+  let focusCalls = 0
+  const postedToClient = []
+  let activeClients = [{
+    focus: async () => { focusCalls += 1 },
+    navigate: () => { navigateCalls += 1 },
+    postMessage: (m) => { postedToClient.push(m) }
+  }]
+
+  const sw = loadSw(async () => new Response('', { status: 200 }), {
+    matchAllHook: async () => activeClients
+  })
+  sw.context.self.registration = {
+    showNotification: async (title, options) => { shown.push({ title, options }) }
+  }
+  sw.context.self.clients.openWindow = async (url) => { opened.push(url); return {} }
+
+  // push event preserves tag, sessionId, and relative same-origin url
+  const pushWaits = []
+  sw.listeners.push({
+    data: {
+      json: () => ({
+        title: 'DSH needs approval',
+        body: 'bash needs approval',
+        tag: 'dsh-approval-sess-42',
+        data: { sessionId: 'sess-42', url: '/?session=sess-42' }
+      })
+    },
+    waitUntil: (p) => pushWaits.push(p)
+  })
+  await Promise.all(pushWaits)
+  assert.strictEqual(shown.length, 1)
+  assert.strictEqual(shown[0].options.tag, 'dsh-approval-sess-42')
+  assert.deepStrictEqual({ ...shown[0].options.data }, { url: '/?session=sess-42', sessionId: 'sess-42' })
+
+  // notificationclick with an open window focuses + postMessages without calling client.navigate
+  let closed = false
+  const clickWaits1 = []
+  sw.listeners.notificationclick({
+    notification: {
+      close: () => { closed = true },
+      data: shown[0].options.data
+    },
+    waitUntil: (p) => clickWaits1.push(p)
+  })
+  await Promise.all(clickWaits1)
+  assert.strictEqual(closed, true)
+  assert.strictEqual(focusCalls, 1)
+  assert.strictEqual(navigateCalls, 0, 'notificationclick must not call client.navigate on open windows')
+  assert.strictEqual(opened.length, 0, 'notificationclick must not call openWindow when a window is open')
+  assert.deepStrictEqual(postedToClient.map((m) => ({ ...m })), [{
+    type: 'dsh-pwa-notification-click',
+    sessionId: 'sess-42',
+    url: '/?session=sess-42'
+  }])
+
+  // notificationclick with no open window falls back to openWindow and blocks open redirects
+  activeClients = []
+  const clickWaits2 = []
+  sw.listeners.notificationclick({
+    notification: {
+      close: () => {},
+      data: { sessionId: 'sess-99', url: '/?session=sess-99' }
+    },
+    waitUntil: (p) => clickWaits2.push(p)
+  })
+  await Promise.all(clickWaits2)
+  assert.deepStrictEqual(opened, ['/?session=sess-99'])
+
+  const clickWaits3 = []
+  sw.listeners.notificationclick({
+    notification: {
+      close: () => {},
+      data: { url: 'https://evil.example/phish' }
+    },
+    waitUntil: (p) => clickWaits3.push(p)
+  })
+  await Promise.all(clickWaits3)
+  assert.deepStrictEqual(opened, ['/?session=sess-99', '/'])
+
+  const clickWaits4 = []
+  sw.listeners.notificationclick({
+    notification: {
+      close: () => {},
+      data: { url: '//evil.example/phish' }
+    },
+    waitUntil: (p) => clickWaits4.push(p)
+  })
+  await Promise.all(clickWaits4)
+  assert.deepStrictEqual(opened, ['/?session=sess-99', '/', '/'])
+})
+
+test('pushsubscriptionchange skips subscribe without a VAPID key, and 401/403 triggers auth-lost + unsubscribe', async () => {
+  const subscribeCalls = []
+  let unsubscribeCalls = 0
+  const posted = []
+  let status = 200
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') {
+      return new Response(JSON.stringify({ ok: false, reason: 'device-revoked' }), {
+        status,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    }
+    return new Response('', { status: 404 })
+  })
+  const origFetch = sw.context.fetch
+  sw.context.fetch = async (url, init) => {
+    posted.push({ url, method: init && init.method })
+    return origFetch(url, init)
+  }
+  sw.context.self.registration = {
+    pushManager: {
+      subscribe: async (opts) => {
+        subscribeCalls.push(opts)
+        return {
+          toJSON: () => ({ endpoint: 'https://push.example.test/renewed-2', keys: { p256dh: 'p2', auth: 'a2' } }),
+          unsubscribe: async () => { unsubscribeCalls += 1; return true }
+        }
+      }
+    }
+  }
+
+  // No cached VAPID key and no oldSubscription key => no subscribe attempt
+  const waits1 = []
+  sw.listeners.pushsubscriptionchange({
+    oldSubscription: null,
+    waitUntil: (p) => waits1.push(p)
+  })
+  await Promise.all(waits1)
+  assert.strictEqual(subscribeCalls.length, 0, 'empty VAPID key must skip subscribe')
+  assert.strictEqual(posted.length, 0)
+
+  // Subscribe then 401 => notifyAuthLost + unsubscribe, cached VAPID cleared
+  const msgWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA' },
+    waitUntil: (p) => msgWaits.push(p)
+  })
+  await Promise.all(msgWaits)
+  status = 401
+  const waits2 = []
+  sw.listeners.pushsubscriptionchange({
+    oldSubscription: null,
+    waitUntil: (p) => waits2.push(p)
+  })
+  await Promise.all(waits2)
+  assert.strictEqual(subscribeCalls.length, 1)
+  assert.strictEqual(unsubscribeCalls, 1, 'revoked subscription unsubscribes')
+  assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), '401 broadcasts auth-lost')
+  assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-meta-v1') ? (await sw.cacheStores.get('dsh-mobile-pwa-meta-v1').has('/__dsh_pwa_vapid.json')) : false, false, 'VAPID key removed from META_CACHE')
+
+  // 403 device-revoked also triggers auth-lost
+  const authLostBefore = sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length
+  sw.context.self.registration.pushManager.subscribe = async (opts) => {
+    subscribeCalls.push(opts)
+    return {
+      toJSON: () => ({ endpoint: 'https://push.example.test/renewed-3', keys: { p256dh: 'p3', auth: 'a3' } }),
+      unsubscribe: async () => { unsubscribeCalls += 1; return true }
+    }
+  }
+  status = 403
+  const msgWaits2 = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA' },
+    waitUntil: (p) => msgWaits2.push(p)
+  })
+  await Promise.all(msgWaits2)
+  const waits3 = []
+  sw.listeners.pushsubscriptionchange({
+    oldSubscription: null,
+    waitUntil: (p) => waits3.push(p)
+  })
+  await Promise.all(waits3)
+  assert.ok(
+    sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length > authLostBefore,
+    '403 device-revoked broadcasts auth-lost'
+  )
+  assert.strictEqual(unsubscribeCalls, 2, '403 revoked subscription unsubscribes')
+})
+
+test('notifyAuthLost clears cached VAPID key and META_CACHE VAPID_KEY but keeps META_KEY', async () => {
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/?__dsh_pwa_retry=1') {
+      return new Response('unauthorized', { status: 401, headers: { 'Content-Type': 'text/plain' } })
+    }
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+  })
+  const meta = await sw.caches.open('dsh-mobile-pwa-meta-v1')
+  await meta.put('/__dsh_pwa_vapid.json', new Response(JSON.stringify({ vapid: 'AQIDBA' }), { headers: { 'Content-Type': 'application/json' } }))
+  await meta.put('/__dsh_pwa_meta.json', new Response(JSON.stringify({ statusUrl: 'https://s.example/x' }), { headers: { 'Content-Type': 'application/json' } }))
+  const msgWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA' },
+    waitUntil: (p) => msgWaits.push(p)
+  })
+  await Promise.all(msgWaits)
+  const metaStore = sw.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  assert.ok(metaStore.has('/__dsh_pwa_vapid.json'))
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/?__dsh_pwa_retry=1', mode: 'navigate' }).waitUntilDone()
+  assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'))
+  assert.strictEqual(metaStore.has('/__dsh_pwa_vapid.json'), false, 'VAPID_KEY deleted from META_CACHE')
+  assert.strictEqual(metaStore.has('/__dsh_pwa_meta.json'), true, 'META_KEY retained')
+})
+
+test('MF-3a: blocked old VAPID put, auth loss and new key B leave B persisted and in memory', async () => {
+  let releasePutA
+  let putAStartedResolve
+  const putAStarted = new Promise((resolve) => { putAStartedResolve = resolve })
+  const putAGate = new Promise((resolve) => { releasePutA = resolve })
+  const sw = loadSw(async () => new Response('', { status: 404 }), {
+    putHook: async (name, key, res) => {
+      if (name === 'dsh-mobile-pwa-meta-v1' && key === '/__dsh_pwa_vapid.json') {
+        const body = await res.clone().json().catch(() => ({}))
+        if (body.vapid === 'AQIDBA') {
+          putAStartedResolve()
+          await putAGate
+        }
+      }
+    }
+  })
+  const metaBefore = await sw.caches.open('dsh-mobile-pwa-meta-v1')
+  await metaBefore.put('/__dsh_pwa_meta.json', new Response(JSON.stringify({ statusUrl: 'https://old.example/x' }), { headers: { 'Content-Type': 'application/json' } }))
+  const waitsA = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA' },
+    waitUntil: (p) => waitsA.push(p)
+  })
+  await putAStarted
+  const authPromise = sw.context.notifyAuthLost()
+  await new Promise((resolve) => setImmediate(resolve))
+  const waitsB = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'BAUGBw' },
+    waitUntil: (p) => waitsB.push(p)
+  })
+  releasePutA()
+  await Promise.all([authPromise, ...waitsA, ...waitsB])
+  const metaStore = sw.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  const stored = metaStore.get('/__dsh_pwa_vapid.json')
+  assert.ok(stored, 'new key B is present after blocked old write A finishes')
+  assert.strictEqual((await stored.clone().json()).vapid, 'BAUGBw', 'persisted cache holds B, not A')
+  assert.strictEqual(metaStore.has('/__dsh_pwa_meta.json'), true, 'META_KEY survives')
+  assert.strictEqual(sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length, 0, 'stale auth-lost does not broadcast after B write')
+  const swRenew = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    return new Response('', { status: 404 })
+  })
+  const renewStore = await swRenew.caches.open('dsh-mobile-pwa-meta-v1')
+  await renewStore.put('/__dsh_pwa_vapid.json', new Response(JSON.stringify({ vapid: 'BAUGBw' }), { headers: { 'Content-Type': 'application/json' } }))
+  const subscribed = []
+  swRenew.context.self.registration = {
+    pushManager: {
+      subscribe: async (opts) => {
+        subscribed.push(Array.from(opts.applicationServerKey))
+        return { toJSON: () => ({ endpoint: 'https://push.example.test/renewed-b', keys: { p256dh: 'p', auth: 'a' } }) }
+      }
+    }
+  }
+  const origRenewFetch = swRenew.context.fetch
+  swRenew.context.fetch = async (url, init) => {
+    if (String(url).includes('/pwa/push/subscribe')) return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    return origRenewFetch(url, init)
+  }
+  const waitsRenew = []
+  swRenew.listeners.pushsubscriptionchange({ oldSubscription: null, until: (p) => waitsRenew.push(p), waitUntil: (p) => waitsRenew.push(p) })
+  await Promise.all(waitsRenew)
+  assert.deepStrictEqual(subscribed, [[4, 5, 6, 7]], 'renewal after race uses key B bytes')
+})
+
+test('MF-3b: openHook blocked delete and matchHook blocked old read cannot revive VAPID A', async () => {
+  let releaseDelete
+  let deleteStartedResolve
+  const deleteStarted = new Promise((resolve) => { deleteStartedResolve = resolve })
+  const deleteGate = new Promise((resolve) => { releaseDelete = resolve })
+  let blockOpen = false
+  const swOpen = loadSw(async () => new Response('', { status: 404 }), {
+    openHook: async (name) => {
+      if (name === 'dsh-mobile-pwa-meta-v1' && blockOpen) {
+        blockOpen = false
+        deleteStartedResolve()
+        await deleteGate
+      }
+    }
+  })
+  const seededA = await swOpen.caches.open('dsh-mobile-pwa-meta-v1')
+  await seededA.put('/__dsh_pwa_vapid.json', new Response(JSON.stringify({ vapid: 'AQIDBA' }), { headers: { 'Content-Type': 'application/json' } }))
+  blockOpen = true
+  const authLostWork = swOpen.context.notifyAuthLost()
+  await deleteStarted
+  let openSubCalls = 0
+  swOpen.context.self.registration = {
+    pushManager: { subscribe: async () => { openSubCalls += 1; return { toJSON: () => ({ endpoint: 'https://push.example.test/open-stale' }) } } }
+  }
+  const openWaits = []
+  swOpen.listeners.pushsubscriptionchange({ oldSubscription: null, waitUntil: (p) => openWaits.push(p) })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.strictEqual(openSubCalls, 0, 'openHook blocked destroy prevents subscribe from reading old key')
+  releaseDelete()
+  await authLostWork
+  await Promise.all(openWaits)
+  assert.strictEqual(openSubCalls, 0, 'old key remains unavailable after delete completes')
+  assert.strictEqual(swOpen.cacheStores.get('dsh-mobile-pwa-meta-v1').has('/__dsh_pwa_vapid.json'), false)
+
+  let releaseMatch
+  let matchStartedResolve
+  const matchStarted = new Promise((resolve) => { matchStartedResolve = resolve })
+  const matchGate = new Promise((resolve) => { releaseMatch = resolve })
+  const swRead = loadSw(async () => new Response('', { status: 404 }), {
+    matchHook: async (name, key, store) => {
+      if (name === 'dsh-mobile-pwa-meta-v1' && key === '/__dsh_pwa_vapid.json') {
+        const stored = store.get(key)
+        matchStartedResolve()
+        await matchGate
+        return stored instanceof Response ? stored.clone() : stored
+      }
+    }
+  })
+  const seededRead = await swRead.caches.open('dsh-mobile-pwa-meta-v1')
+  await seededRead.put('/__dsh_pwa_vapid.json', new Response(JSON.stringify({ vapid: 'AQIDBA' }), { headers: { 'Content-Type': 'application/json' } }))
+  let readSubCalls = 0
+  swRead.context.self.registration = {
+    pushManager: { subscribe: async () => { readSubCalls += 1; return { toJSON: () => ({ endpoint: 'https://push.example.test/read-stale' }) } } }
+  }
+  const readWaits = []
+  swRead.listeners.pushsubscriptionchange({ oldSubscription: null, waitUntil: (p) => readWaits.push(p) })
+  await matchStarted
+  const msgWaits = []
+  swRead.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'BAUGBw' },
+    waitUntil: (p) => msgWaits.push(p)
+  })
+  await new Promise((resolve) => setImmediate(resolve))
+  releaseMatch()
+  await Promise.all([...readWaits, ...msgWaits])
+  assert.strictEqual(readSubCalls, 0, 'blocked old read returns null after generation changes to B')
+  const readStore = swRead.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  assert.strictEqual((await readStore.get('/__dsh_pwa_vapid.json').clone().json()).vapid, 'BAUGBw', 'new key B stays in cache')
+})
+
+test('MF-3c: delayed 401 from old VAPID generation and blocked auth-loss cleanup never damage new key B', async () => {
+  let releaseFirstFetch
+  let firstFetchStartedResolve
+  const firstFetchStarted = new Promise((resolve) => { firstFetchStartedResolve = resolve })
+  const firstFetchGate = new Promise((resolve) => { releaseFirstFetch = resolve })
+  let postCalls = 0
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') {
+      postCalls += 1
+      if (postCalls === 1) {
+        firstFetchStartedResolve()
+        await firstFetchGate
+        return new Response('stale-unauthorized', { status: 401 })
+      }
+      return new Response('revoked', { status: 401 })
+    }
+    return new Response('', { status: 404 })
+  })
+  let firstUnsubscribed = 0
+  const subA = {
+    toJSON: () => ({ endpoint: 'https://push.example.test/old-gen', keys: { p256dh: 'old', auth: 'old' } }),
+    unsubscribe: async () => { firstUnsubscribed += 1; return true }
+  }
+  const waitsA = []
+  sw.listeners.pushsubscriptionchange({ newSubscription: subA, waitUntil: (p) => waitsA.push(p) })
+  await firstFetchStarted
+  const msgWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'BAUGBw' },
+    waitUntil: (p) => msgWaits.push(p)
+  })
+  await Promise.all(msgWaits)
+  const metaStore = sw.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  assert.strictEqual((await metaStore.get('/__dsh_pwa_vapid.json').clone().json()).vapid, 'BAUGBw')
+  const authBefore = sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length
+  releaseFirstFetch()
+  await Promise.all(waitsA)
+  assert.strictEqual(sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length, authBefore, 'new key write suppresses old 401 auth-lost')
+  assert.strictEqual(firstUnsubscribed, 0, 'old 401 does not unsubscribe after new key B')
+  assert.strictEqual((await metaStore.get('/__dsh_pwa_vapid.json').clone().json()).vapid, 'BAUGBw', 'key B is not deleted by old 401')
+
+  // Block notifyAuthLost's META_CACHE open while new key B is written.
+  let releaseCleanupOpen
+  let cleanupOpenStartedResolve
+  const cleanupOpenStarted = new Promise((resolve) => { cleanupOpenStartedResolve = resolve })
+  const cleanupOpenGate = new Promise((resolve) => { releaseCleanupOpen = resolve })
+  let blockCleanupOpen = false
+  const swCleanup = loadSw(async () => new Response('', { status: 404 }), {
+    openHook: async (name) => {
+      if (name === 'dsh-mobile-pwa-meta-v1' && blockCleanupOpen) {
+        blockCleanupOpen = false
+        cleanupOpenStartedResolve()
+        await cleanupOpenGate
+      }
+    }
+  })
+  const seedCleanup = await swCleanup.caches.open('dsh-mobile-pwa-meta-v1')
+  await seedCleanup.put('/__dsh_pwa_vapid.json', new Response(JSON.stringify({ vapid: 'AQIDBA' }), { headers: { 'Content-Type': 'application/json' } }))
+  blockCleanupOpen = true
+  const cleanupPromise = swCleanup.context.notifyAuthLost()
+  await cleanupOpenStarted
+  const cleanupMsg = []
+  swCleanup.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'BAUGBw' },
+    waitUntil: (p) => cleanupMsg.push(p)
+  })
+  releaseCleanupOpen()
+  await Promise.all([cleanupPromise, ...cleanupMsg])
+  const cleanStore = swCleanup.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  assert.strictEqual((await cleanStore.get('/__dsh_pwa_vapid.json').clone().json()).vapid, 'BAUGBw', 'new key B survives blocked old cleanup')
+  assert.strictEqual(swCleanup.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length, 0, 'stale cleanup does not broadcast auth-lost after new key B')
+})
+
+test('SW notificationclick: failed focus falls back to next window then openWindow', async () => {
+  const posted = []
+  let focus1 = 0
+  let focus2 = 0
+  const opened = []
+  const clients = [
+    {
+      focus: async () => { focus1 += 1; throw new Error('focus failed') },
+      postMessage: (m) => posted.push({ target: 1, m })
+    },
+    {
+      focus: async () => { focus2 += 1 },
+      postMessage: (m) => posted.push({ target: 2, m })
+    }
+  ]
+  let activeClients = clients
+  const sw = loadSw(async () => new Response('', { status: 200 }), {
+    matchAllHook: async () => activeClients
+  })
+  sw.context.self.registration = { showNotification: async () => {} }
+  sw.context.self.clients.openWindow = async (url) => { opened.push(url); return {} }
+  const waits = []
+  sw.listeners.notificationclick({
+    notification: { close: () => {}, data: { sessionId: 'sess-2', url: '/?session=sess-2' } },
+    waitUntil: (p) => waits.push(p)
+  })
+  await Promise.all(waits)
+  assert.strictEqual(focus1, 1, 'first window focus attempted')
+  assert.strictEqual(focus2, 1, 'second window focus attempted after first rejects')
+  assert.deepStrictEqual(posted.map((p) => ({ target: p.target, type: p.m.type, sessionId: p.m.sessionId })), [
+    { target: 2, type: 'dsh-pwa-notification-click', sessionId: 'sess-2' }
+  ])
+  assert.deepStrictEqual(opened, [], 'no openWindow when a later window focuses')
+
+  let failA = 0
+  let failB = 0
+  activeClients = [
+    { focus: async () => { failA += 1; throw new Error('a') }, postMessage: () => { throw new Error('must not post') } },
+    { focus: async () => { failB += 1; throw new Error('b') }, postMessage: () => { throw new Error('must not post') } }
+  ]
+  const waits2 = []
+  sw.listeners.notificationclick({
+    notification: { close: () => {}, data: { sessionId: 'sess-3', url: '/?session=sess-3' } },
+    waitUntil: (p) => waits2.push(p)
+  })
+  await Promise.all(waits2)
+  assert.strictEqual(failA, 1)
+  assert.strictEqual(failB, 1)
+  assert.deepStrictEqual(opened, ['/?session=sess-3'], 'all focus failures fall back to openWindow')
+})
+
+test('MF-3b-1: oldSubscription key fallback cannot revive A while auth-lost cleanup is blocked', async () => {
+  let releaseOpen
+  let openStartedResolve
+  const openStarted = new Promise((resolve) => { openStartedResolve = resolve })
+  const openGate = new Promise((resolve) => { releaseOpen = resolve })
+  let blockOpen = false
+  const sw = loadSw(async () => new Response('', { status: 404 }), {
+    openHook: async (name) => {
+      if (name === 'dsh-mobile-pwa-meta-v1' && blockOpen) {
+        blockOpen = false
+        openStartedResolve()
+        await openGate
+      }
+    }
+  })
+  const seeded = await sw.caches.open('dsh-mobile-pwa-meta-v1')
+  await seeded.put('/__dsh_pwa_vapid.json', new Response(JSON.stringify({ vapid: 'AQIDBA' }), { headers: { 'Content-Type': 'application/json' } }))
+  blockOpen = true
+  const authLost = sw.context.notifyAuthLost()
+  await openStarted
+  let subscribeCalls = 0
+  sw.context.self.registration = {
+    pushManager: { subscribe: async () => { subscribeCalls += 1; return { toJSON: () => ({ endpoint: 'https://push.example.test/stale-old-sub' }) } } }
+  }
+  const waits = []
+  sw.listeners.pushsubscriptionchange({
+    oldSubscription: { options: { applicationServerKey: new Uint8Array([1, 2, 3, 4]).buffer } },
+    waitUntil: (p) => waits.push(p)
+  })
+  await Promise.all(waits)
+  assert.strictEqual(subscribeCalls, 0, 'oldSubscription fallback is blocked after auth-loss clear')
+  releaseOpen()
+  await authLost
+  assert.strictEqual(subscribeCalls, 0)
+  assert.strictEqual(sw.cacheStores.get('dsh-mobile-pwa-meta-v1').has('/__dsh_pwa_vapid.json'), false)
+})
+
+test('MF-3b-2: same revoked page ready re-sending key A during blocked 401 cleanup does not cancel cleanup', async () => {
+  let releaseOpen
+  let openStartedResolve
+  const openStarted = new Promise((resolve) => { openStartedResolve = resolve })
+  const openGate = new Promise((resolve) => { releaseOpen = resolve })
+  let blockOpen = false
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') return new Response('revoked', { status: 401 })
+    return new Response('', { status: 404 })
+  }, {
+    openHook: async (name) => {
+      if (name === 'dsh-mobile-pwa-meta-v1' && blockOpen) {
+        blockOpen = false
+        openStartedResolve()
+        await openGate
+      }
+    }
+  })
+  const firstWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'page-same' },
+    waitUntil: (p) => firstWaits.push(p)
+  })
+  await Promise.all(firstWaits)
+  const metaStore = sw.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  assert.ok(metaStore.has('/__dsh_pwa_vapid.json'))
+  let unsubscribed = 0
+  const subA = {
+    toJSON: () => ({ endpoint: 'https://push.example.test/same-page', keys: { p256dh: 'p', auth: 'a' } }),
+    unsubscribe: async () => { unsubscribed += 1; return true }
+  }
+  blockOpen = true
+  const waits = []
+  sw.listeners.pushsubscriptionchange({ newSubscription: subA, waitUntil: (p) => waits.push(p) })
+  await openStarted
+  const resendWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'page-same' },
+    waitUntil: (p) => resendWaits.push(p)
+  })
+  assert.strictEqual(resendWaits.length, 0, 'revoked page resend skipped synchronously')
+  releaseOpen()
+  await Promise.all(waits)
+  assert.strictEqual(sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length, 1, 'auth-lost broadcasts once')
+  assert.strictEqual(unsubscribed, 1, '401 cleanup still unsubscribes')
+  assert.strictEqual(metaStore.has('/__dsh_pwa_vapid.json'), false, 'persistent VAPID key cleared')
+  assert.strictEqual(vm.runInContext('cachedVapidKey', sw.context), '', 'in-memory VAPID key cleared')
+})
+
+test('MF-3c: new key B written while blocked broadcast preserves B, suppresses auth-lost and unsubscribe', async () => {
+  let releaseMatchAll
+  let matchAllStartedResolve
+  const matchAllStarted = new Promise((resolve) => { matchAllStartedResolve = resolve })
+  const matchAllGate = new Promise((resolve) => { releaseMatchAll = resolve })
+  let blockMatchAll = false
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') return new Response('revoked', { status: 401 })
+    return new Response('', { status: 404 })
+  }, {
+    matchAllHook: async () => {
+      if (blockMatchAll) {
+        blockMatchAll = false
+        matchAllStartedResolve()
+        await matchAllGate
+      }
+      return [{ postMessage: (m) => sw.clientMessages.push(m) }]
+    }
+  })
+  let unsubscribed = 0
+  const subC = {
+    toJSON: () => ({ endpoint: 'https://push.example.test/broadcast-race', keys: { p256dh: 'p', auth: 'a' } }),
+    unsubscribe: async () => { unsubscribed += 1; return true }
+  }
+  blockMatchAll = true
+  const waits = []
+  sw.listeners.pushsubscriptionchange({ newSubscription: subC, waitUntil: (p) => waits.push(p) })
+  await matchAllStarted
+  const msgWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'BAUGBw', pageId: 'page-new' },
+    waitUntil: (p) => msgWaits.push(p)
+  })
+  await new Promise((resolve) => setImmediate(resolve))
+  releaseMatchAll()
+  await Promise.all([...waits, ...msgWaits])
+  assert.strictEqual(sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length, 0, 'stale auth-lost not broadcast after B')
+  assert.strictEqual(unsubscribed, 0, 'stale 401 cleanup does not unsubscribe after B')
+  const stored = sw.cacheStores.get('dsh-mobile-pwa-meta-v1').get('/__dsh_pwa_vapid.json')
+  assert.ok(stored, 'new key B remains persisted')
+  assert.strictEqual((await stored.clone().json()).vapid, 'BAUGBw')
+})
+
+test('MF-v4-a: undecodable VAPID message cannot clear auth-lost protection', async () => {
+  let releaseOpen
+  let openStartedResolve
+  const openStarted = new Promise((resolve) => { openStartedResolve = resolve })
+  const openGate = new Promise((resolve) => { releaseOpen = resolve })
+  let blockOpen = false
+  const sw = loadSw(async () => new Response('', { status: 404 }), {
+    openHook: async (name) => {
+      if (name === 'dsh-mobile-pwa-meta-v1' && blockOpen) {
+        blockOpen = false
+        openStartedResolve()
+        await openGate
+      }
+    }
+  })
+  const seeded = await sw.caches.open('dsh-mobile-pwa-meta-v1')
+  await seeded.put('/__dsh_pwa_vapid.json', new Response(JSON.stringify({ vapid: 'AQIDBA' }), { headers: { 'Content-Type': 'application/json' } }))
+  blockOpen = true
+  const authLost = sw.context.notifyAuthLost()
+  await openStarted
+  const generationBefore = vm.runInContext('vapidGeneration', sw.context)
+  const invalidWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'invalid!' },
+    waitUntil: (p) => invalidWaits.push(p)
+  })
+  assert.strictEqual(invalidWaits.length, 0, 'undecodable key is ignored before waitUntil')
+  assert.strictEqual(vm.runInContext('vapidGeneration', sw.context), generationBefore, 'invalid key does not bump generation')
+  assert.strictEqual(vm.runInContext('vapidClearedByAuthLost', sw.context), true, 'invalid key does not clear auth-lost protection')
+  let subscribeCalls = 0
+  sw.context.self.registration = {
+    pushManager: { subscribe: async () => { subscribeCalls += 1; return { toJSON: () => ({ endpoint: 'https://push.example.test/invalid-old' }) } } }
+  }
+  const waits = []
+  sw.listeners.pushsubscriptionchange({
+    oldSubscription: { options: { applicationServerKey: new Uint8Array([1, 2, 3, 4]).buffer } },
+    waitUntil: (p) => waits.push(p)
+  })
+  await Promise.all(waits)
+  assert.strictEqual(subscribeCalls, 0, 'oldSubscription A is not revived by invalid message')
+  releaseOpen()
+  await authLost
+  assert.strictEqual(sw.cacheStores.get('dsh-mobile-pwa-meta-v1').has('/__dsh_pwa_vapid.json'), false)
+})
+
+test('MF-v4-b: failed B put clears old A and a later page retry persists B for cold-start renewal', async () => {
+  let failBOnce = true
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') return new Response('revoked', { status: 401 })
+    return new Response('', { status: 404 })
+  }, {
+    putHook: async (name, key, res) => {
+      if (name !== 'dsh-mobile-pwa-meta-v1' || key !== '/__dsh_pwa_vapid.json') return
+      const body = await res.clone().json().catch(() => ({}))
+      if (body.vapid === 'BAUGBw' && failBOnce) {
+        failBOnce = false
+        throw new Error('QuotaExceededError')
+      }
+    }
+  })
+  const waitsA = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'page-a' },
+    waitUntil: (p) => waitsA.push(p)
+  })
+  await Promise.all(waitsA)
+  const metaStore = sw.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  assert.strictEqual((await metaStore.get('/__dsh_pwa_vapid.json').clone().json()).vapid, 'AQIDBA')
+  let releaseOpen
+  let openStartedResolve
+  const openStarted = new Promise((resolve) => { openStartedResolve = resolve })
+  const openGate = new Promise((resolve) => { releaseOpen = resolve })
+  let blockOpen = false
+  const swBlocked = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') return new Response('revoked', { status: 401 })
+    return new Response('', { status: 404 })
+  }, {
+    openHook: async (name) => {
+      if (name === 'dsh-mobile-pwa-meta-v1' && blockOpen) {
+        blockOpen = false
+        openStartedResolve()
+        await openGate
+      }
+    },
+    putHook: async (name, key, res) => {
+      if (name !== 'dsh-mobile-pwa-meta-v1' || key !== '/__dsh_pwa_vapid.json') return
+      const body = await res.clone().json().catch(() => ({}))
+      if (body.vapid === 'BAUGBw' && failBOnce) {
+        failBOnce = false
+        throw new Error('QuotaExceededError')
+      }
+    }
+  })
+  const blockedStore = await swBlocked.caches.open('dsh-mobile-pwa-meta-v1')
+  await blockedStore.put('/__dsh_pwa_vapid.json', new Response(JSON.stringify({ vapid: 'AQIDBA' }), { headers: { 'Content-Type': 'application/json' } }))
+  const blockedMetaStore = swBlocked.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  blockOpen = true
+  const subA = { toJSON: () => ({ endpoint: 'https://push.example.test/quota-old', keys: { p256dh: 'p', auth: 'a' } }) }
+  const waits401 = []
+  swBlocked.listeners.pushsubscriptionchange({ newSubscription: subA, waitUntil: (p) => waits401.push(p) })
+  await openStarted
+  const waitsB1 = []
+  swBlocked.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'BAUGBw', pageId: 'page-b1' },
+    waitUntil: (p) => waitsB1.push(p)
+  })
+  releaseOpen()
+  await Promise.all([...waits401, ...waitsB1])
+  assert.strictEqual(blockedMetaStore.has('/__dsh_pwa_vapid.json'), false, 'failed B put deletes residual old A')
+  const waitsB2 = []
+  swBlocked.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'BAUGBw', pageId: 'page-b2' },
+    waitUntil: (p) => waitsB2.push(p)
+  })
+  await Promise.all(waitsB2)
+  const persistedB = blockedMetaStore.get('/__dsh_pwa_vapid.json')
+  assert.ok(persistedB, 'later page retry persists B')
+  assert.strictEqual((await persistedB.clone().json()).vapid, 'BAUGBw')
+
+  const swRestart = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    return new Response('', { status: 404 })
+  }, {
+    cacheStores: swBlocked.cacheStores
+  })
+  const subscribed = []
+  swRestart.context.self.registration = {
+    pushManager: { subscribe: async (opts) => { subscribed.push(Array.from(opts.applicationServerKey)); return { toJSON: () => ({ endpoint: 'https://push.example.test/restart-b', keys: { p256dh: 'p', auth: 'a' } }) } } }
+  }
+  const restartWaits = []
+  swRestart.listeners.pushsubscriptionchange({ oldSubscription: null, waitUntil: (p) => restartWaits.push(p) })
+  await Promise.all(restartWaits)
+  assert.deepStrictEqual(subscribed, [[4, 5, 6, 7]], 'cold-start renewal uses B, never A')
+})
+
+test('MF-v4-c: new pairing page sending the same VAPID key invalidates an old page delayed 401', async () => {
+  let releaseFetch
+  let fetchStartedResolve
+  const fetchStarted = new Promise((resolve) => { fetchStartedResolve = resolve })
+  const fetchGate = new Promise((resolve) => { releaseFetch = resolve })
+  let postCalls = 0
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') {
+      postCalls += 1
+      if (postCalls === 1) {
+        fetchStartedResolve()
+        await fetchGate
+        return new Response('stale', { status: 401 })
+      }
+      return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    return new Response('', { status: 404 })
+  })
+  const waitsOld = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'old' },
+    source: { id: 'c1' },
+    waitUntil: (p) => waitsOld.push(p)
+  })
+  await Promise.all(waitsOld)
+  let unsubscribed = 0
+  const oldSub = {
+    toJSON: () => ({ endpoint: 'https://push.example.test/old-page', keys: { p256dh: 'p', auth: 'a' } }),
+    unsubscribe: async () => { unsubscribed += 1; return true }
+  }
+  const waits401 = []
+  sw.listeners.pushsubscriptionchange({ newSubscription: oldSub, waitUntil: (p) => waits401.push(p) })
+  await fetchStarted
+  const genBefore = vm.runInContext('vapidGeneration', sw.context)
+  const waitsNew = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'new' },
+    source: { id: 'c2' },
+    waitUntil: (p) => waitsNew.push(p)
+  })
+  assert.strictEqual(waitsNew.length, 1, 'same persisted key queues a no-op disk write')
+  assert.ok(vm.runInContext('vapidGeneration', sw.context) > genBefore, 'new pairing page bumps the VAPID generation')
+  releaseFetch()
+  await Promise.all([...waits401, ...waitsNew])
+  assert.strictEqual(sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length, 0, 'stale old-page 401 does not broadcast auth-lost')
+  assert.strictEqual(unsubscribed, 0, 'stale old-page 401 does not unsubscribe')
+  const stored = sw.cacheStores.get('dsh-mobile-pwa-meta-v1').get('/__dsh_pwa_vapid.json')
+  assert.ok(stored, 'same A key remains persisted')
+  assert.strictEqual((await stored.clone().json()).vapid, 'AQIDBA')
+})
+
+for (const failB of [false, true]) {
+  test(`MF-v5-b(${failB ? 'quota-failure' : 'success'}): blocked B write, two new pages send A, persisted key tracks disk then A recovers`, async () => {
+    let releaseB
+    let bStartedResolve
+    const bStarted = new Promise((resolve) => { bStartedResolve = resolve })
+    const bGate = new Promise((resolve) => { releaseB = resolve })
+    let blockB = false
+    const sw = loadSw(async () => new Response('', { status: 404 }), {
+      putHook: async (name, key, res) => {
+        if (name !== 'dsh-mobile-pwa-meta-v1' || key !== '/__dsh_pwa_vapid.json') return
+        if (!blockB) return
+        const body = await res.clone().json().catch(() => ({}))
+        if (body.vapid !== 'BAUGBw') return
+        blockB = false
+        bStartedResolve()
+        await bGate
+        if (failB) throw new Error('QuotaExceededError')
+      }
+    })
+    const waitsA0 = []
+    sw.listeners.message({
+      data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'page-a0' },
+      waitUntil: (p) => waitsA0.push(p)
+    })
+    await Promise.all(waitsA0)
+    const metaStore = sw.cacheStores.get('dsh-mobile-pwa-meta-v1')
+    assert.strictEqual((await metaStore.get('/__dsh_pwa_vapid.json').clone().json()).vapid, 'AQIDBA')
+    blockB = true
+    const waitsB = []
+    sw.listeners.message({
+      data: { type: 'dsh-pwa-vapid', vapid: 'BAUGBw', pageId: 'page-b' },
+      waitUntil: (p) => waitsB.push(p)
+    })
+    await bStarted
+    const waitsA2 = []
+    sw.listeners.message({
+      data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'page-a2' },
+      waitUntil: (p) => waitsA2.push(p)
+    })
+    const waitsA3 = []
+    sw.listeners.message({
+      data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'page-a3' },
+      waitUntil: (p) => waitsA3.push(p)
+    })
+    assert.strictEqual(waitsA3.length, 1, 'second new page queues the A write that follows B in FIFO')
+    releaseB()
+    await Promise.all([...waitsB, ...waitsA2, ...waitsA3])
+    const recovered = metaStore.get('/__dsh_pwa_vapid.json')
+    assert.ok(recovered, 'queued A write recovers disk after B success or failure')
+    assert.strictEqual((await recovered.clone().json()).vapid, 'AQIDBA')
+    assert.strictEqual(vm.runInContext('vapidPersistedKey', sw.context), 'AQIDBA', 'persisted key tracks recovered A')
+
+    const swRestart = loadSw(async (req) => {
+      const url = typeof req === 'string' ? req : req.url
+      if (url === '/pwa/push/subscribe') return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+      return new Response('', { status: 404 })
+    }, {
+      cacheStores: sw.cacheStores
+    })
+    const subscribed = []
+    swRestart.context.self.registration = {
+      pushManager: {
+        subscribe: async (opts) => {
+          subscribed.push(Array.from(opts.applicationServerKey))
+          return { toJSON: () => ({ endpoint: 'https://push.example.test/v5-restart-a', keys: { p256dh: 'p', auth: 'a' } }) }
+        }
+      }
+    }
+    const restartWaits = []
+    swRestart.listeners.pushsubscriptionchange({ oldSubscription: null, waitUntil: (p) => restartWaits.push(p) })
+    await Promise.all(restartWaits)
+    assert.deepStrictEqual(subscribed, [[1, 2, 3, 4]], 'cold-start renewal uses automatically recovered A')
+  })
+}
+
+test('MF-v5-c: known page resend after failed first write does not bump generation and valid 401 still cleans up', async () => {
+  let failFirstA = true
+  let releaseFetch
+  let fetchStartedResolve
+  const fetchStarted = new Promise((resolve) => { fetchStartedResolve = resolve })
+  const fetchGate = new Promise((resolve) => { releaseFetch = resolve })
+  let postCalls = 0
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') {
+      postCalls += 1
+      if (postCalls === 1) {
+        fetchStartedResolve()
+        await fetchGate
+        return new Response('stale', { status: 401 })
+      }
+      return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    return new Response('', { status: 404 })
+  }, {
+    putHook: async (name, key, res) => {
+      if (name !== 'dsh-mobile-pwa-meta-v1' || key !== '/__dsh_pwa_vapid.json') return
+      const body = await res.clone().json().catch(() => ({}))
+      if (body.vapid !== 'AQIDBA' || !failFirstA) return
+      failFirstA = false
+      throw new Error('QuotaExceededError')
+    }
+  })
+  const firstWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'same' },
+    source: { id: 'c1' },
+    waitUntil: (p) => firstWaits.push(p)
+  })
+  await Promise.all(firstWaits)
+  const metaStore = sw.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  assert.strictEqual(metaStore.has('/__dsh_pwa_vapid.json'), false, 'failed first A write leaves no disk key')
+  const generationAfterFirst = vm.runInContext('vapidGeneration', sw.context)
+  let unsubscribed = 0
+  const oldSub = {
+    toJSON: () => ({ endpoint: 'https://push.example.test/same-page-resend', keys: { p256dh: 'p', auth: 'a' } }),
+    unsubscribe: async () => { unsubscribed += 1; return true }
+  }
+  const waits401 = []
+  sw.listeners.pushsubscriptionchange({ newSubscription: oldSub, waitUntil: (p) => waits401.push(p) })
+  await fetchStarted
+  const resendWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'same' },
+    source: { id: 'c1' },
+    waitUntil: (p) => resendWaits.push(p)
+  })
+  await Promise.all(resendWaits)
+  assert.strictEqual(vm.runInContext('vapidGeneration', sw.context), generationAfterFirst, 'same known page resend never bumps generation')
+  assert.strictEqual((await metaStore.get('/__dsh_pwa_vapid.json').clone().json()).vapid, 'AQIDBA', 'same-page retry restores disk A')
+  releaseFetch()
+  await Promise.all(waits401)
+  assert.strictEqual(metaStore.has('/__dsh_pwa_vapid.json'), false, 'valid 401 clears the retried disk key')
+  assert.strictEqual(sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length, 1, 'valid 401 still broadcasts auth-lost once')
+  assert.strictEqual(unsubscribed, 1, 'valid 401 still unsubscribes once')
+})
+
+function makeDeferredGate() {
+  let resolve
+  const promise = new Promise((r) => { resolve = r })
+  return { promise, resolve }
+}
+async function settleEventLoop(turns) {
+  for (let i = 0; i < (turns || 1); i += 1) await new Promise((resolve) => setImmediate(resolve))
+}
+
+test('sw: bounded fetch pools enforce exact concurrency caps for fetchMissingDirect, fetchMissingDelta, and prewarmImmutableUrls', async () => {
+  // 1. fetchMissingDirect: 12 missing parts (30 total, 18 cached, delta unavailable -> direct fallback), cap 3
+  {
+    const ids = Array.from({ length: 30 }, (_, i) => 'direct-pkg-' + String(i).padStart(2, '0'))
+    const entries = ids.map((id, i) => {
+      const rev = (i + 1).toString(16).padStart(8, '0')
+      return { id, rev, url: 'plugins/??' + id + '/client.js&rev=' + rev }
+    })
+    const comboPath = '/plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=d1d1e2e2'
+    const comboUrl = ORIGIN + comboPath
+    const manifest = {
+      rev: 'g-bench-direct',
+      entries,
+      batches: [{ phase: 'application', url: comboPath, rev: 'd1d1e2e2', entries: ids }]
+    }
+    const parts = Object.fromEntries(ids.map((id) => [id, '/*' + id + '*/']))
+    const gate = makeDeferredGate()
+    let inFlight = 0
+    let maxInFlight = 0
+    let directCalls = 0
+    let markReached
+    const reachedCap = new Promise((resolve) => { markReached = resolve })
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      if (u === ORIGIN + '/lan-gate/plugin-delta') return new Response('unavailable', { status: 503 })
+      const m = u.match(/\/plugins\/\?\?([^/]+)\/client\.js&rev=([0-9a-f]{8})$/)
+      if (m) {
+        directCalls += 1
+        inFlight += 1
+        if (inFlight > maxInFlight) maxInFlight = inFlight
+        if (inFlight === 3) markReached()
+        try {
+          await gate.promise
+          return new Response(parts[m[1]], { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+        } finally {
+          inFlight -= 1
+        }
+      }
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    })
+    await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+    for (const entry of entries.slice(0, 18)) {
+      await pluginCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev, new Response(parts[entry.id], { headers: { 'Content-Type': 'text/javascript' } }))
+    }
+    const pending = dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' })
+    await reachedCap
+    await settleEventLoop(2)
+    assert.strictEqual(directCalls, 3, 'fetchMissingDirect starts exactly cap 3 fetches before releasing the gate')
+    assert.strictEqual(inFlight, 3, 'fetchMissingDirect keeps exactly cap 3 fetches in flight')
+    assert.strictEqual(maxInFlight, 3, 'fetchMissingDirect peak concurrency stays within cap 3 (maxInFlight=' + maxInFlight + ')')
+    gate.resolve()
+    const res = await pending.waitUntilDone()
+    assert.strictEqual(await res.text(), ids.map((id) => parts[id]).join('\n;\n'))
+    assert.strictEqual(directCalls, 12, 'all 12 missing parts fetched directly')
+    assert.strictEqual(maxInFlight, 3, 'fetchMissingDirect peak concurrency remains exactly cap 3 after release')
+    for (const entry of entries) {
+      const cached = await pluginCache.match(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev)
+      assert.ok(cached, entry.id + ' is cached after fetchMissingDirect completes')
+      assert.strictEqual(await cached.text(), parts[entry.id], entry.id + ' cached bytes match fetched part')
+    }
+  }
+
+  // 2. fetchMissingDelta: 16 delta chunks (256 entries with <=200-char IDs and long hex revs exceeding 8KB per chunk), cap 2
+  {
+    const pad = 'x'.repeat(184)
+    const revPad = 'a'.repeat(248)
+    const ids = Array.from({ length: 256 }, (_, i) => '@scope/' + pad + '-' + String(i).padStart(3, '0'))
+    const entries = ids.map((id, i) => {
+      const rev = revPad + (i + 1).toString(16).padStart(8, '0')
+      return { id, rev, url: 'plugins/??' + id + '/client.js&rev=' + rev }
+    })
+    const comboPath = '/plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=f1f2f3f4'
+    const comboUrl = ORIGIN + comboPath
+    const manifest = {
+      rev: 'g-bench-delta',
+      entries,
+      batches: [{ phase: 'application', url: comboPath, rev: 'f1f2f3f4', entries: ids }]
+    }
+    const parts = Object.fromEntries(ids.map((id, i) => [id, '/*d' + i + '*/']))
+    const gate = makeDeferredGate()
+    let inFlight = 0
+    let maxInFlight = 0
+    let deltaCalls = 0
+    let markReached
+    const reachedCap = new Promise((resolve) => { markReached = resolve })
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      if (u === ORIGIN + '/lan-gate/plugin-delta') {
+        deltaCalls += 1
+        inFlight += 1
+        if (inFlight > maxInFlight) maxInFlight = inFlight
+        if (inFlight === 2) markReached()
+        try {
+          const requested = JSON.parse(await req.text())
+          await gate.promise
+          return partsResponse(requested, requested.map((e) => parts[e.id]))
+        } finally {
+          inFlight -= 1
+        }
+      }
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    })
+    await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const pending = dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' })
+    await reachedCap
+    await settleEventLoop(2)
+    assert.strictEqual(deltaCalls, 2, 'fetchMissingDelta starts exactly cap 2 delta chunks before releasing the gate')
+    assert.strictEqual(inFlight, 2, 'fetchMissingDelta keeps exactly cap 2 delta chunks in flight')
+    assert.strictEqual(maxInFlight, 2, 'fetchMissingDelta peak concurrency stays within cap 2 (maxInFlight=' + maxInFlight + ')')
+    gate.resolve()
+    const res = await pending.waitUntilDone()
+    assert.strictEqual(await res.text(), ids.map((id) => parts[id]).join('\n;\n'))
+    assert.ok(deltaCalls >= 12, 'expected >= 12 delta chunks, got ' + deltaCalls)
+    assert.strictEqual(maxInFlight, 2, 'fetchMissingDelta peak concurrency remains exactly cap 2 after release')
+    const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+    for (const entry of entries) {
+      const cached = await pluginCache.match(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev)
+      assert.ok(cached, entry.id + ' delta part is cached')
+      assert.strictEqual(await cached.text(), parts[entry.id], entry.id + ' delta part bytes match')
+    }
+  }
+
+  // 3. prewarmImmutableUrls: 18 non-combo assets + 3 SWR paths, cap 2
+  {
+    const assetPaths = Array.from({ length: 18 }, (_, i) => '/assets/chunk-' + String(i).padStart(2, '0') + '-Abc12345.js')
+    const links = assetPaths.map((p) => '<link rel="preload" as="script" href="' + p + '">').join('')
+    const manifest = {
+      rev: 'g-bench-prewarm',
+      entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+      batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+    }
+    const html = manifestHtml(manifest, links)
+    const gate = makeDeferredGate()
+    let inFlight = 0
+    let maxInFlight = 0
+    let prewarmCalls = 0
+    let markReached
+    const reachedCap = new Promise((resolve) => { markReached = resolve })
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      prewarmCalls += 1
+      inFlight += 1
+      if (inFlight > maxInFlight) maxInFlight = inFlight
+      if (inFlight === 2) markReached()
+      try {
+        await gate.promise
+        const ct = u.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8'
+        return new Response('/*ok*/', { status: 200, headers: { 'Content-Type': ct } })
+      } finally {
+        inFlight -= 1
+      }
+    })
+    const pending = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+    await reachedCap
+    await settleEventLoop(2)
+    assert.strictEqual(prewarmCalls, 2, 'prewarmImmutableUrls starts exactly cap 2 fetches before releasing the gate')
+    assert.strictEqual(inFlight, 2, 'prewarmImmutableUrls keeps exactly cap 2 fetches in flight')
+    assert.strictEqual(maxInFlight, 2, 'prewarmImmutableUrls peak concurrency stays within cap 2 (maxInFlight=' + maxInFlight + ')')
+    gate.resolve()
+    await pending.waitUntilDone()
+    assert.ok(prewarmCalls >= 18, 'expected >= 18 prewarm asset fetches, got ' + prewarmCalls)
+    assert.strictEqual(maxInFlight, 2, 'prewarmImmutableUrls peak concurrency remains exactly cap 2 after release')
+    const runtimeCache = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+    for (const p of assetPaths) {
+      assert.ok(await runtimeCache.match(ORIGIN + p), p + ' cached by prewarm')
+    }
+    const shellCache = await sw.caches.open('dsh-mobile-pwa-shell-v8')
+    for (const p of ['/pwa/app.css', '/pwa/touch-gestures.js', '/pwa/direct-client.js']) {
+      assert.ok(await shellCache.match(ORIGIN + p), p + ' SWR path cached by prewarm')
+    }
+  }
+})
+
+test('sw: prewarmImmutableUrls opens SHELL_CACHE and RUNTIME_CACHE at most once per run', async () => {
+  const assetPaths = Array.from({ length: 12 }, (_, i) => `/assets/mod-${String(i).padStart(2, '0')}-Abc12345.js`)
+  const links = assetPaths.map((p) => `<link rel="preload" as="script" href="${p}">`).join('')
+  const manifest = {
+    rev: 'g-hoist-open',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const html = manifestHtml(manifest, links)
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    const ct = u.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8'
+    return new Response('/*asset*/', { status: 200, headers: { 'Content-Type': ct } })
+  })
+  const openCounts = {}
+  const origOpen = sw.caches.open
+  sw.caches.open = async (name) => {
+    openCounts[name] = (openCounts[name] || 0) + 1
+    return origOpen(name)
+  }
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  assert.strictEqual(openCounts['dsh-mobile-pwa-runtime-v4'], 1, 'RUNTIME_CACHE opened exactly once across 12 assets')
+  assert.strictEqual(openCounts['dsh-mobile-pwa-shell-v8'], 1, 'SHELL_CACHE opened exactly once across 3 SWR assets')
+})
+
+test('sw: bounded pools halt remaining queued items on pairingEpoch change, 409 mismatch, 401 revocation, and MAX_PLUGIN_BATCH_BYTES overflow', async () => {
+  // 1. pairingEpoch change mid-batch in fetchMissingDirect halts remaining items and avoids partial cache leaks
+  {
+    const ids = Array.from({ length: 18 }, (_, i) => 'epoch-pkg-' + String(i).padStart(2, '0'))
+    const entries = ids.map((id, i) => {
+      const rev = (i + 1).toString(16).padStart(8, '0')
+      return { id, rev, url: 'plugins/??' + id + '/client.js&rev=' + rev }
+    })
+    const comboPath = '/plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=e1e2e3e4'
+    const comboUrl = ORIGIN + comboPath
+    const manifest = {
+      rev: 'g-edge-epoch',
+      entries,
+      batches: [{ phase: 'application', url: comboPath, rev: 'e1e2e3e4', entries: ids }]
+    }
+    const gate = makeDeferredGate()
+    let inFlight = 0
+    let partCalls = 0
+    let markReached
+    const reachedCap = new Promise((resolve) => { markReached = resolve })
+    let sw
+    sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      if (u === ORIGIN + '/lan-gate/plugin-delta') return new Response('unavailable', { status: 503 })
+      if (u.includes('/plugins/??epoch-pkg-')) {
+        partCalls += 1
+        inFlight += 1
+        if (inFlight === 3) markReached()
+        try {
+          await gate.promise
+          return new Response('/*part*/', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+        } finally {
+          inFlight -= 1
+        }
+      }
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    })
+    await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+    for (const entry of entries.slice(0, 10)) {
+      await pluginCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev, new Response('/*cached*/', { headers: { 'Content-Type': 'text/javascript' } }))
+    }
+    // 8 missing > 40% of 18? Use 11 cached so 7 missing (7/18 = 38.8% <= 40%) -> partial direct fallback
+    await pluginCache.put(ORIGIN + '/plugins/??' + entries[10].id + '/client.js&rev=' + entries[10].rev, new Response('/*cached*/', { headers: { 'Content-Type': 'text/javascript' } }))
+    const pending = dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' })
+    await reachedCap
+    await settleEventLoop(2)
+    assert.strictEqual(partCalls, 3, 'fetchMissingDirect starts exactly cap 3 fetches before revocation')
+    await sw.context.notifyAuthLost()
+    gate.resolve()
+    const res = await pending.waitUntilDone()
+    assert.strictEqual(res.status, 401, 'stale pairingEpoch returns 401 staleAuthResponse')
+    assert.ok(partCalls <= 3, 'remaining queued parts halted after pairingEpoch change (partCalls=' + partCalls + ')')
+    assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-plugins-v1'), false, 'no partial cache writes leaked after epoch change')
+  }
+
+  // 2. Concurrent 409 mismatches in fetchMissingDelta halt queued chunks and trigger shell recheck once
+  {
+    const pad = 'm'.repeat(184)
+    const revPad = 'b'.repeat(248)
+    const ids = Array.from({ length: 180 }, (_, i) => '@scope/' + pad + '-' + String(i).padStart(3, '0'))
+    const entries = ids.map((id, i) => {
+      const rev = revPad + (i + 1).toString(16).padStart(8, '0')
+      return { id, rev, url: 'plugins/??' + id + '/client.js&rev=' + rev }
+    })
+    const comboPath = '/plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=40904090'
+    const comboUrl = ORIGIN + comboPath
+    const manifest = {
+      rev: 'g-edge-409',
+      entries,
+      batches: [{ phase: 'application', url: comboPath, rev: '40904090', entries: ids }]
+    }
+    const gate = makeDeferredGate()
+    let deltaCalls = 0
+    let inFlight = 0
+    let markReached
+    const reachedCap = new Promise((resolve) => { markReached = resolve })
+    let revalCalls = 0
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') {
+        if (req && req.headers && typeof req.headers.get === 'function' && req.headers.get('x-dsh-sw-revalidate') === '1') {
+          revalCalls += 1
+          return new Response(null, { status: 304, headers: { ETag: 'W/"409"' } })
+        }
+        return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"409"' } })
+      }
+      if (u === ORIGIN + '/lan-gate/plugin-delta') {
+        deltaCalls += 1
+        inFlight += 1
+        if (inFlight === 2) markReached()
+        try {
+          await gate.promise
+          return new Response(JSON.stringify({ ok: false, reason: 'not-in-manifest' }), { status: 409, headers: { 'Content-Type': 'application/json' } })
+        } finally {
+          inFlight -= 1
+        }
+      }
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    })
+    await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    revalCalls = 0
+    deltaCalls = 0
+    const pending = dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' })
+    await reachedCap
+    await settleEventLoop(2)
+    assert.strictEqual(deltaCalls, 2, 'fetchMissingDelta starts exactly cap 2 chunks before 409')
+    gate.resolve()
+    const res = await pending.waitUntilDone()
+    assert.strictEqual(res.status, 409, '409 mismatch returns 409')
+    assert.ok(deltaCalls <= 2, 'queued delta chunks halted on 409 (deltaCalls=' + deltaCalls + ')')
+    assert.strictEqual(revalCalls, 1, 'concurrent 409s trigger triggerShellRecheck at most once')
+    assert.strictEqual(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), false, '409 never triggers auth loss')
+  }
+
+  // 3. Concurrent 401 revocations in prewarmImmutableUrls halt queued URLs and broadcast auth-lost once
+  {
+    const assetPaths = Array.from({ length: 18 }, (_, i) => `/assets/revoked-${String(i).padStart(2, '0')}-Abc12345.js`)
+    const links = assetPaths.map((p) => `<link rel="preload" as="script" href="${p}">`).join('')
+    const manifest = {
+      rev: 'g-edge-401',
+      entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+      batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+    }
+    const html = manifestHtml(manifest, links)
+    const gate = makeDeferredGate()
+    let assetCalls = 0
+    let inFlight = 0
+    let markReached
+    const reachedCap = new Promise((resolve) => { markReached = resolve })
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      assetCalls += 1
+      inFlight += 1
+      if (inFlight === 2) markReached()
+      try {
+        await gate.promise
+        return new Response('revoked', { status: 401, headers: { 'X-DSH-Auth-Lost': '1' } })
+      } finally {
+        inFlight -= 1
+      }
+    })
+    const pending = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+    await reachedCap
+    await settleEventLoop(2)
+    assert.strictEqual(assetCalls, 2, 'prewarmImmutableUrls starts exactly cap 2 fetches before 401')
+    gate.resolve()
+    await pending.waitUntilDone()
+    const authLostMsgs = sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost')
+    assert.strictEqual(authLostMsgs.length, 1, 'concurrent 401s trigger notifyAuthLost exactly once')
+    assert.ok(assetCalls <= 2, 'remaining queued prewarm assets halted on 401 (assetCalls=' + assetCalls + ')')
+    assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-runtime-v4'), false, 'RUNTIME_CACHE cleared on auth loss')
+  }
+
+  // 4. MAX_PLUGIN_BATCH_BYTES overflow in fetchMissingDirect halts remaining queued items and returns 502
+  {
+    const ids = Array.from({ length: 30 }, (_, i) => 'big-pkg-' + String(i).padStart(2, '0'))
+    const entries = ids.map((id, i) => {
+      const rev = (i + 1).toString(16).padStart(8, '0')
+      return { id, rev, url: 'plugins/??' + id + '/client.js&rev=' + rev }
+    })
+    const comboPath = '/plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=b1b2b3b4'
+    const comboUrl = ORIGIN + comboPath
+    const manifest = {
+      rev: 'g-edge-big',
+      entries,
+      batches: [{ phase: 'application', url: comboPath, rev: 'b1b2b3b4', entries: ids }]
+    }
+    function fakeCachedPart(buffer) {
+      const headers = {
+        get: (name) => String(name).toLowerCase() === 'content-type' ? 'text/javascript; charset=utf-8' : null
+      }
+      return { ok: true, status: 200, headers, body: null, async arrayBuffer() { return buffer } }
+    }
+    const nearBudget = new ArrayBuffer(15 * 1024 * 1024)
+    const emptyPart = new ArrayBuffer(0)
+    const bigPayload = new Uint8Array(10 * 1024 * 1024)
+    bigPayload.fill(32)
+    const gate = makeDeferredGate()
+    let inFlight = 0
+    let partCalls = 0
+    let markReached
+    const reachedCap = new Promise((resolve) => { markReached = resolve })
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      if (u === ORIGIN + '/lan-gate/plugin-delta') return new Response('unavailable', { status: 503 })
+      if (u.includes('/plugins/??big-pkg-')) {
+        partCalls += 1
+        inFlight += 1
+        if (inFlight === 3) markReached()
+        try {
+          await gate.promise
+          return new Response(bigPayload, { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store' } })
+        } finally {
+          inFlight -= 1
+        }
+      }
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    })
+    await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+    for (let i = 0; i < 18; i += 1) {
+      const entry = entries[i]
+      const buffer = i < 3 ? nearBudget : emptyPart
+      await pluginCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev, fakeCachedPart(buffer))
+    }
+    const pending = dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' })
+    await reachedCap
+    await settleEventLoop(2)
+    assert.strictEqual(partCalls, 3, 'fetchMissingDirect starts exactly cap 3 fetches before byte overflow')
+    gate.resolve()
+    const res = await pending.waitUntilDone()
+    assert.strictEqual(res.status, 502, 'MAX_PLUGIN_BATCH_BYTES overflow returns 502')
+    assert.ok(partCalls <= 3, 'remaining queued parts halted on byte budget overflow (partCalls=' + partCalls + ')')
+    const runtimeCache = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+    assert.strictEqual(await runtimeCache.match(comboUrl), undefined, 'oversized combo is not cached')
+  }
+})
+
+test('sw: early stale and mismatch exits converge started plugin stores without event.waitUntil', async () => {
+  // 1. stale revocation: gated storePromise must settle before stale exit, and revocation leaves no PLUGIN_CACHE writeback
+  {
+    const ids = Array.from({ length: 30 }, (_, i) => 'store-pkg-' + String(i).padStart(2, '0'))
+    const entries = ids.map((id, i) => {
+      const rev = (i + 1).toString(16).padStart(8, '0')
+      return { id, rev, url: 'plugins/??' + id + '/client.js&rev=' + rev }
+    })
+    const comboPath = '/plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=57a1e001'
+    const comboUrl = ORIGIN + comboPath
+    const manifest = {
+      rev: 'g-converge-stale',
+      entries,
+      batches: [{ phase: 'application', url: comboPath, rev: '57a1e001', entries: ids }]
+    }
+    const parts = Object.fromEntries(ids.map((id) => [id, '/*' + id + '*/']))
+    const revocationGate = makeDeferredGate()
+    const storeGate = makeDeferredGate()
+    let markStorePutStarted
+    const storePutStarted = new Promise((resolve) => { markStorePutStarted = resolve })
+    const putState = { finished: 0 }
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      if (u === ORIGIN + '/lan-gate/plugin-delta') return new Response('unavailable', { status: 503 })
+      const m = u.match(/\/plugins\/\?\?(store-pkg-\d{2})\/client\.js&rev=[0-9a-f]{8}$/)
+      if (m) {
+        if (m[1] === 'store-pkg-18') return new Response(parts[m[1]], { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+        await revocationGate.promise
+        if (m[1] === 'store-pkg-19') {
+          return new Response('revoked', { status: 401, headers: { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' } })
+        }
+        return new Response('unavailable', { status: 503, headers: { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' } })
+      }
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    })
+    await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+    for (const entry of entries.slice(0, 18)) {
+      await pluginCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev, new Response(parts[entry.id], { headers: { 'Content-Type': 'text/javascript' } }))
+    }
+    const origOpen = sw.caches.open
+    sw.caches.open = async (name) => {
+      const cache = await origOpen(name)
+      if (name !== 'dsh-mobile-pwa-plugins-v1') return cache
+      return {
+        match: (...args) => cache.match(...args),
+        put: async (key, res) => {
+          const k = typeof key === 'string' ? key : key.url
+          if (k.includes('/plugins/??store-pkg-')) {
+            if (putState.finished === 0) markStorePutStarted()
+            await storeGate.promise
+            const out = await cache.put(key, res)
+            putState.finished += 1
+            return out
+          }
+          return cache.put(key, res)
+        },
+        delete: (...args) => cache.delete(...args),
+        keys: (...args) => cache.keys(...args),
+        addAll: (...args) => cache.addAll(...args)
+      }
+    }
+    let settled = false
+    const pending = dispatchFetchEvent(sw, { method: 'GET', url: comboUrl, mode: 'cors' }, { waitUntil: undefined })
+    pending.then(() => { settled = true }, () => { settled = true })
+    await storePutStarted
+    revocationGate.resolve()
+    let sawAuthLost = false
+    for (let i = 0; i < 50; i += 1) {
+      if (sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost')) {
+        sawAuthLost = true
+        break
+      }
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    assert.ok(sawAuthLost, '401 revocation broadcasts auth-lost')
+    await settleEventLoop(4)
+    assert.strictEqual(settled, false, 'stale exit waits for the gated storePromise before returning')
+    assert.strictEqual(putState.finished, 0, 'PLUGIN_CACHE write is still gated')
+    assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-plugins-v1'), false, 'revocation cleared PLUGIN_CACHE')
+    storeGate.resolve()
+    const res = await pending
+    assert.strictEqual(res.status, 401, 'stale pairingEpoch returns 401')
+    await res.text()
+    assert.strictEqual(putState.finished, 1, 'started storePromise converged before stale return')
+    assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-plugins-v1'), false, 'stale revocation leaves no PLUGIN_CACHE writeback after convergence')
+  }
+
+  // 2. mismatch: gated storePromise must settle before mismatch exit
+  {
+    const ids = Array.from({ length: 30 }, (_, i) => 'store-pkg-' + String(i).padStart(2, '0'))
+    const entries = ids.map((id, i) => {
+      const rev = (i + 1).toString(16).padStart(8, '0')
+      return { id, rev, url: 'plugins/??' + id + '/client.js&rev=' + rev }
+    })
+    const comboPath = '/plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=57a1e002'
+    const comboUrl = ORIGIN + comboPath
+    const manifest = {
+      rev: 'g-converge-mismatch',
+      entries,
+      batches: [{ phase: 'application', url: comboPath, rev: '57a1e002', entries: ids }]
+    }
+    const parts = Object.fromEntries(ids.map((id) => [id, '/*' + id + '*/']))
+    const mismatchGate = makeDeferredGate()
+    const storeGate = makeDeferredGate()
+    let markStorePutStarted
+    const storePutStarted = new Promise((resolve) => { markStorePutStarted = resolve })
+    let markBlocked
+    const blockedReady = new Promise((resolve) => { markBlocked = resolve })
+    let markReturned
+    const allReturned = new Promise((resolve) => { markReturned = resolve })
+    const putState = { finished: 0 }
+    let inFlight = 0
+    let maxInFlight = 0
+    let missingCalls = 0
+    let blockSignaled = false
+    let returnSignaled = false
+    const noteState = () => {
+      if (!blockSignaled && missingCalls >= 4 && inFlight === 3) {
+        blockSignaled = true
+        markBlocked()
+      }
+      if (!returnSignaled && missingCalls >= 4 && inFlight === 0) {
+        returnSignaled = true
+        markReturned()
+      }
+    }
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      if (u === ORIGIN + '/lan-gate/plugin-delta') return new Response('unavailable', { status: 503 })
+      const m = u.match(/\/plugins\/\?\?(store-pkg-\d{2})\/client\.js&rev=[0-9a-f]{8}$/)
+      if (m) {
+        missingCalls += 1
+        inFlight += 1
+        if (inFlight > maxInFlight) maxInFlight = inFlight
+        noteState()
+        try {
+          if (m[1] === 'store-pkg-18') {
+            return new Response(parts[m[1]], { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+          }
+          await mismatchGate.promise
+          return new Response(JSON.stringify({ ok: false, reason: 'manifest-mismatch' }), { status: 409, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } })
+        } finally {
+          inFlight -= 1
+          noteState()
+        }
+      }
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    })
+    await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+    for (const entry of entries.slice(0, 18)) {
+      await pluginCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev, new Response(parts[entry.id], { headers: { 'Content-Type': 'text/javascript' } }))
+    }
+    const origOpen = sw.caches.open
+    sw.caches.open = async (name) => {
+      const cache = await origOpen(name)
+      if (name !== 'dsh-mobile-pwa-plugins-v1') return cache
+      return {
+        match: (...args) => cache.match(...args),
+        put: async (key, res) => {
+          const k = typeof key === 'string' ? key : key.url
+          if (k.includes('/plugins/??store-pkg-')) {
+            if (putState.finished === 0) markStorePutStarted()
+            await storeGate.promise
+            const out = await cache.put(key, res)
+            putState.finished += 1
+            return out
+          }
+          return cache.put(key, res)
+        },
+        delete: (...args) => cache.delete(...args),
+        keys: (...args) => cache.keys(...args),
+        addAll: (...args) => cache.addAll(...args)
+      }
+    }
+    let settled = false
+    const pending = dispatchFetchEvent(sw, { method: 'GET', url: comboUrl, mode: 'cors' }, { waitUntil: undefined })
+    pending.then(() => { settled = true }, () => { settled = true })
+    await Promise.all([storePutStarted, blockedReady])
+    assert.strictEqual(inFlight, 3, 'mismatch test holds cap 3 fetches in flight')
+    assert.strictEqual(maxInFlight, 3, 'mismatch test peak stays within cap 3')
+    assert.strictEqual(missingCalls, 4, 'one worker starts one queued part while peers stay blocked')
+    mismatchGate.resolve()
+    await allReturned
+    await settleEventLoop(4)
+    assert.strictEqual(missingCalls, 4, 'no further parts start after mismatch')
+    assert.strictEqual(settled, false, 'mismatch exit waits for the gated storePromise before returning')
+    assert.strictEqual(putState.finished, 0, 'PLUGIN_CACHE write is still gated')
+    storeGate.resolve()
+    const res = await pending
+    assert.strictEqual(res.status, 409, 'mismatch returns 409')
+    await res.text()
+    assert.strictEqual(putState.finished, 1, 'started storePromise converged before mismatch return')
+    const cached = await pluginCache.match(ORIGIN + '/plugins/??' + entries[18].id + '/client.js&rev=' + entries[18].rev)
+    assert.ok(cached, 'converged mismatch-path store wrote the valid part')
+    assert.strictEqual(await cached.text(), parts[entries[18].id], 'stored part bytes match')
+  }
+})
+
+test('sw: delta byte-budget overflow converges its started storePromise without event.waitUntil', async () => {
+  function fakeCachedPart(buffer) {
+    const headers = {
+      get: (name) => String(name).toLowerCase() === 'content-type' ? 'text/javascript; charset=utf-8' : null
+    }
+    return { ok: true, status: 200, headers, body: null, async arrayBuffer() { return buffer } }
+  }
+  const medium = new ArrayBuffer(9 * 1024 * 1024)
+  const entries = Array.from({ length: 8 }, (_, i) => ({
+    id: 'batch-' + i,
+    rev: (i + 1).toString(16).padStart(8, '0'),
+    url: 'plugins/??batch-' + i + '/client.js&rev=' + (i + 1).toString(16).padStart(8, '0')
+  }))
+  const comboPath = '/plugins/??' + entries.map((e) => e.id + '/client.js').join(',') + '&rev=abc00003'
+  const comboUrl = ORIGIN + comboPath
+  const manifest = {
+    rev: 'g-converge-delta-budget',
+    entries,
+    batches: [{ phase: 'application', url: comboPath, rev: 'abc00003', entries: entries.map((e) => e.id) }]
+  }
+  const missing3 = entries.slice(5)
+  const partLen = 2 * 1024 * 1024
+  const deltaBody = new Uint8Array(partLen * 3 + 6)
+  deltaBody[partLen] = 10
+  deltaBody[partLen + 1] = 59
+  deltaBody[partLen + 2] = 10
+  deltaBody[partLen * 2 + 3] = 10
+  deltaBody[partLen * 2 + 4] = 59
+  deltaBody[partLen * 2 + 5] = 10
+  let deltaCalls = 0
+  let comboGets = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u === ORIGIN + '/lan-gate/plugin-delta') {
+      deltaCalls += 1
+      return new Response(deltaBody, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'X-DSH-Part-Meta': JSON.stringify(missing3.map((e) => ({ id: e.id, rev: e.rev }))),
+          'X-DSH-Part-Lengths': [partLen, partLen, partLen].join(',')
+        }
+      })
+    }
+    if (u === comboUrl) {
+      comboGets += 1
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+    }
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+  })
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  for (const entry of entries.slice(0, 5)) {
+    await pluginCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev, fakeCachedPart(medium))
+  }
+  const storeGate = makeDeferredGate()
+  let markStorePutStarted
+  const storePutStarted = new Promise((resolve) => { markStorePutStarted = resolve })
+  const putState = { calls: 0, finished: 0 }
+  const origOpen = sw.caches.open
+  sw.caches.open = async (name) => {
+    const cache = await origOpen(name)
+    if (name !== 'dsh-mobile-pwa-plugins-v1') return cache
+    return {
+      match: (...args) => cache.match(...args),
+      put: async (key, res) => {
+        const k = typeof key === 'string' ? key : key.url
+        if (k.includes('/plugins/??batch-')) {
+          putState.calls += 1
+          if (putState.calls === 1) markStorePutStarted()
+          await storeGate.promise
+          const out = await cache.put(key, res)
+          putState.finished += 1
+          return out
+        }
+        return cache.put(key, res)
+      },
+      delete: (...args) => cache.delete(...args),
+      keys: (...args) => cache.keys(...args),
+      addAll: (...args) => cache.addAll(...args)
+    }
+  }
+  let settled = false
+  const pending = dispatchFetchEvent(sw, { method: 'GET', url: comboUrl, mode: 'cors' }, { waitUntil: undefined })
+  pending.then(() => { settled = true }, () => { settled = true })
+  await storePutStarted
+  await settleEventLoop(6)
+  assert.strictEqual(deltaCalls, 1, 'one delta chunk is requested')
+  assert.strictEqual(settled, false, 'delta tooLarge exit waits for its gated storePromise before returning')
+  assert.strictEqual(putState.finished, 0, 'delta chunk writes are still gated')
+  storeGate.resolve()
+  const res = await pending
+  assert.strictEqual(res.status, 502, 'delta byte-budget overflow returns 502')
+  await res.text()
+  assert.strictEqual(putState.calls, 3, 'all delta chunk parts reach the cache put path')
+  assert.strictEqual(putState.finished, 3, 'delta storePromise fully converged before overflow return')
+  assert.strictEqual(comboGets, 0, 'no oversized whole-combo fallback is issued')
+})
+
+test('sw: an in-flight prewarm 401 in the same pairing epoch still triggers auth-loss after a newer document commits', async () => {
+  const manifestA = {
+    rev: 'g-prewarm-epoch-a',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const manifestC = Object.assign({}, manifestA, { rev: 'g-prewarm-epoch-c' })
+  const revokedAsset = '/assets/late-revoked-Abcd1234.js'
+  const htmlA = manifestHtml(manifestA, '<link rel="preload" as="script" href="' + revokedAsset + '">')
+  const htmlC = manifestHtml(manifestC)
+  const revokedUrl = ORIGIN + revokedAsset
+  const releaseGate = makeDeferredGate()
+  let markPrewarmStarted
+  const prewarmStarted = new Promise((resolve) => { markPrewarmStarted = resolve })
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/?__dsh_pwa_retry=1') {
+      return new Response(htmlC, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"prewarm-epoch-c"' } })
+    }
+    if (u === ORIGIN + '/') {
+      return new Response(htmlA, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"prewarm-epoch-a"' } })
+    }
+    if (u === revokedUrl) {
+      markPrewarmStarted()
+      await releaseGate.promise
+      return new Response('unauthorized', { status: 401, headers: { 'Content-Type': 'text/plain' } })
+    }
+    if (u.includes('/plugins/') || u.startsWith(ORIGIN + '/assets/')) {
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    }
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+  }, { autoWarmReady: false })
+  const navA = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const navARes = await navA
+  assert.strictEqual(navARes.status, 200)
+  await navARes.text()
+  await settleEventLoop(6)
+  sw.signalWarmReady()
+  await prewarmStarted
+  const retryPending = dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/?__dsh_pwa_retry=1', mode: 'navigate' })
+  const retry = await retryPending
+  assert.strictEqual(retry.status, 200)
+  await retry.text()
+  sw.signalWarmReady()
+  await retryPending.waitUntilDone()
+  await settleEventLoop(6)
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const committedC = await navCache.match('/__dsh_app_shell__')
+  assert.ok(committedC, 'the newer retry document committed in the same pairing epoch')
+  assert.strictEqual(committedC.headers.get('etag'), 'W/"prewarm-epoch-c"')
+  assert.ok(sw.cacheStores.has('dsh-mobile-pwa-runtime-v4'), 'caches are intact before the stale prewarm 401 arrives')
+  releaseGate.resolve()
+  await navA.waitUntilDone()
+  assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'the in-flight prewarm 401 still broadcasts auth-lost')
+  assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-nav-v6'), false, 'the in-flight prewarm 401 still clears NAV_CACHE')
+  assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-runtime-v4'), false, 'the in-flight prewarm 401 still clears RUNTIME_CACHE')
+  assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-shell-v8'), false, 'the in-flight prewarm 401 still clears SHELL_CACHE')
+})
+
+test('sw: bounded pool records the first worker error, halts new items, and waits for in-flight workers to settle', async () => {
+  const sw = loadSw(async () => new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } }))
+  const releaseWorkerA = makeDeferredGate()
+  let markAStarted
+  const aStarted = new Promise((resolve) => { markAStarted = resolve })
+  const started = []
+  let unhandledRejection
+  const recordRejection = (reason) => { unhandledRejection = reason }
+  process.on('unhandledRejection', recordRejection)
+  try {
+    const poolPromise = sw.context.runBoundedPool([0, 1, 2, 3, 4, 5], 3, () => false, async (item) => {
+      started.push(item)
+      if (item === 0) {
+        markAStarted()
+        await releaseWorkerA.promise
+        return
+      }
+      if (item === 1) throw new Error('worker-b-failed')
+    })
+    let poolSettled = false
+    poolPromise.then(() => { poolSettled = true }, () => { poolSettled = true })
+    await aStarted
+    await settleEventLoop(6)
+    assert.deepStrictEqual(started.slice(0, 3).sort(), [0, 1, 2], 'only the initial worker wave starts before the failure')
+    assert.strictEqual(poolSettled, false, 'the pool does not reject while worker A is still running')
+    assert.ok(started.indexOf(3) === -1, 'worker C does not start item 3 after worker B failed')
+    assert.strictEqual(unhandledRejection, undefined, 'failure rejection is not unhandled while worker A runs')
+    releaseWorkerA.resolve()
+    await assert.rejects(poolPromise, /worker-b-failed/)
+    assert.strictEqual(poolSettled, true, 'the pool settles after worker A completes')
+    assert.deepStrictEqual(started.slice(0, 3).sort(), [0, 1, 2], 'no queued item starts after the pool halts')
+    assert.strictEqual(unhandledRejection, undefined, 'the first error is reported through the pool rejection')
+  } finally {
+    process.removeListener('unhandledRejection', recordRejection)
+  }
+})
+
+test('sw: a stop-predicate error halts the bounded pool and waits for running workers before rejecting', async () => {
+  const sw = loadSw(async () => new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } }))
+  const releaseWorker = makeDeferredGate()
+  let markStarted
+  const started = new Promise((resolve) => { markStarted = resolve })
+  const workerItems = []
+  let stopCalls = 0
+  const poolPromise = sw.context.runBoundedPool([0, 1, 2, 3, 4], 2, () => {
+    stopCalls += 1
+    if (stopCalls === 3) throw new Error('stop-predicate-failed')
+    return false
+  }, async (item) => {
+    workerItems.push(item)
+    if (item === 0) {
+      markStarted()
+      await releaseWorker.promise
+    }
+  })
+  let poolSettled = false
+  poolPromise.then(() => { poolSettled = true }, () => { poolSettled = true })
+  await started
+  await settleEventLoop(6)
+  assert.deepStrictEqual(workerItems.slice().sort(), [0, 1], 'the stop-predicate error prevents any queued item from starting')
+  assert.strictEqual(poolSettled, false, 'the pool waits for the in-flight worker before rejecting')
+  releaseWorker.resolve()
+  await assert.rejects(poolPromise, /stop-predicate-failed/)
+  assert.deepStrictEqual(workerItems.slice().sort(), [0, 1], 'no queued item starts after the stop predicate threw')
+})
+
+test('sw: a shared fetch rejection still converges queued plugin storePromise writes before propagating', async () => {
+  // 1. fetchMissingDirect: worker A wrote a store, worker B's shared part fetch rejects
+  {
+    const entryA = { id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }
+    const entryB = { id: 'pkg-b', rev: 'bbbb2222', url: 'plugins/??pkg-b/client.js&rev=bbbb2222' }
+    const entryC = { id: 'pkg-c', rev: 'cccc3333', url: 'plugins/??pkg-c/client.js&rev=cccc3333' }
+    const manifest = {
+      rev: 'g-throw-direct',
+      entries: [entryA, entryB, entryC],
+      batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js,pkg-b/client.js,pkg-c/client.js&rev=d0d0e0e0', rev: 'd0d0e0e0', entries: ['pkg-a', 'pkg-b', 'pkg-c'] }]
+    }
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      if (u === ORIGIN + '/lan-gate/plugin-delta') return new Response('unavailable', { status: 503 })
+      if (u.startsWith(ORIGIN + '/plugins/??pkg-')) return new Response('/*part*/', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    }, { autoWarmReady: false })
+    const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+    const epoch = vm.runInContext('pairingEpoch', sw.context)
+    await sw.context.storePluginParts([entryA], [new TextEncoder().encode('/*A*/')], epoch)
+    assert.ok(await pluginCache.match(ORIGIN + '/plugins/??pkg-a/client.js&rev=' + entryA.rev))
+    const storeGate = makeDeferredGate()
+    const putCounts = { total: 0, finished: 0 }
+    const origOpen = sw.caches.open
+    sw.caches.open = async (name) => {
+      const cache = await origOpen(name)
+      if (name !== 'dsh-mobile-pwa-plugins-v1') return cache
+      return {
+        match: (...args) => cache.match(...args),
+        put: async (key, res) => {
+          const k = typeof key === 'string' ? key : key.url
+          if (k.includes('/plugins/??pkg-b') || k.includes('/plugins/??pkg-c')) {
+            putCounts.total += 1
+            await storeGate.promise
+            const out = await cache.put(key, res)
+            putCounts.finished += 1
+            return out
+          }
+          return cache.put(key, res)
+        },
+        delete: (...args) => cache.delete(...args),
+        keys: (...args) => cache.keys(...args),
+        addAll: (...args) => cache.addAll(...args)
+      }
+    }
+    const realFetchSinglePartShared = sw.context.fetchSinglePartShared
+    sw.context.fetchSinglePartShared = async (entry, epoch) => {
+      if (entry.id === 'pkg-c') throw new Error('shared-fetch-rejected')
+      if (entry.id === 'pkg-b') {
+        return {
+          kind: 'ok',
+          part: new TextEncoder().encode('/*B*/'),
+          storePromise: sw.context.storePluginParts([entry], [new TextEncoder().encode('/*B*/')], epoch)
+        }
+      }
+      return realFetchSinglePartShared(entry, epoch)
+    }
+    const directPromise = sw.context.fetchMissingDirect([{ entry: entryB }, { entry: entryC }], null, epoch, sw.context.createPluginByteBudget(0))
+    let settled = false
+    directPromise.then(() => { settled = true }, () => { settled = true })
+    await settleEventLoop(6)
+    assert.strictEqual(settled, false, 'fetchMissingDirect does not propagate while its gated store is pending')
+    storeGate.resolve()
+    await assert.rejects(directPromise, /shared-fetch-rejected/)
+    assert.strictEqual(putCounts.finished, 1, 'the started storePromise converged before the rejection propagated')
+  }
+
+  // 2. fetchMissingDelta: one chunk stored, the second chunk's shared fetch rejects
+  {
+    const pad = 'z'.repeat(170)
+    const revPad = 'c'.repeat(250)
+    const entries = Array.from({ length: 20 }, (_, i) => ({
+      id: 'chunk-' + pad + '-' + String(i).padStart(2, '0'),
+      rev: revPad + (i + 1).toString(16).padStart(8, '0'),
+      url: 'plugins/??chunk-' + pad + '-' + String(i).padStart(2, '0') + '/client.js&rev=' + revPad + (i + 1).toString(16).padStart(8, '0')
+    }))
+    const manifest = {
+      rev: 'g-throw-delta',
+      entries,
+      batches: [{ phase: 'application', url: 'plugins/??' + entries.map((e) => e.id + '/client.js').join(',') + '&rev=de1ta001', rev: 'de1ta001', entries: entries.map((e) => e.id) }]
+    }
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      if (u === ORIGIN + '/lan-gate/plugin-delta') return new Response('unavailable', { status: 503 })
+      if (u.startsWith(ORIGIN + '/plugins/??chunk-pkg-')) return new Response('/*part*/', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    }, { autoWarmReady: false })
+    const storeGate = makeDeferredGate()
+    let markStoreStarted
+    const storeStarted = new Promise((resolve) => { markStoreStarted = resolve })
+    const putState = { started: 0, finished: 0 }
+    const origOpen = sw.caches.open
+    sw.caches.open = async (name) => {
+      const cache = await origOpen(name)
+      if (name !== 'dsh-mobile-pwa-plugins-v1') return cache
+      return {
+        match: (...args) => cache.match(...args),
+        put: async (key, res) => {
+          const k = typeof key === 'string' ? key : key.url
+          if (k.includes('/plugins/??chunk-')) {
+            putState.started += 1
+            markStoreStarted()
+            await storeGate.promise
+            const out = await cache.put(key, res)
+            putState.finished += 1
+            return out
+          }
+          return cache.put(key, res)
+        },
+        delete: (...args) => cache.delete(...args),
+        keys: (...args) => cache.keys(...args),
+        addAll: (...args) => cache.addAll(...args)
+      }
+    }
+    const realFetchMissingDeltaShared = sw.context.fetchMissingDeltaShared
+    let deltaCall = 0
+    sw.context.fetchMissingDeltaShared = async (chunk, deltaEpoch) => {
+      deltaCall += 1
+      if (deltaCall === 1) {
+        const part = new TextEncoder().encode('/*D*/')
+        return {
+          kind: 'ok',
+          map: new Map([[chunk[0].entry.id + '\u0000' + chunk[0].entry.rev, part]]),
+          storePromise: sw.context.storePluginParts([chunk[0].entry], [part], deltaEpoch)
+        }
+      }
+      throw new Error('delta-shared-fetch-rejected')
+    }
+    const deltaEpoch = vm.runInContext('pairingEpoch', sw.context)
+    const deltaPromise = sw.context.fetchMissingDelta(
+      entries.map((entry) => ({ entry })),
+      null,
+      deltaEpoch,
+      sw.context.createPluginByteBudget(0)
+    )
+    let settled = false
+    deltaPromise.then(() => { settled = true }, () => { settled = true })
+    await storeStarted
+    await settleEventLoop(6)
+    assert.strictEqual(settled, false, 'fetchMissingDelta does not propagate while its gated store is pending')
+    storeGate.resolve()
+    await assert.rejects(deltaPromise, /delta-shared-fetch-rejected/)
+    assert.strictEqual(putState.started, 1, 'one delta chunk store was started')
+    assert.strictEqual(putState.finished, 1, 'the started delta storePromise converged before the rejection propagated')
+    assert.strictEqual(typeof realFetchMissingDeltaShared, 'function')
+  }
 })
 
 test('sw: stale launchId after worker takeover adopts claimed client via source.id without hijacking other clients', async () => {

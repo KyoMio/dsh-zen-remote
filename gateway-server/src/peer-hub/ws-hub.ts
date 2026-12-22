@@ -249,7 +249,11 @@ interface PeerView {
 const connKey = (networkId: string, nodeId: string): string => `${networkId}|${nodeId}`;
 
 function endpointString(reflexive: { ip: string; port: number } | null): string | null {
-  return reflexive !== null ? `${reflexive.ip}:${reflexive.port}` : null;
+  if (reflexive === null) return null;
+  const host = reflexive.ip.includes(':') && !(reflexive.ip.startsWith('[') && reflexive.ip.endsWith(']'))
+    ? `[${reflexive.ip}]`
+    : reflexive.ip;
+  return `${host}:${reflexive.port}`;
 }
 
 function peerView(conn: ConnState, stripDirectEndpoints = false): PeerView {

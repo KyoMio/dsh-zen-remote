@@ -8,6 +8,7 @@
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { ViaGatewayRefusalRule } from './plugin-adapter-core.js'
 
 /** Maximum JSON body read to recover a Typert correlation id from a guarded RPC. */
 const MAX_GUARD_RPC_BODY_BYTES = 64 * 1024
@@ -132,71 +133,105 @@ export function responseJson(res: ServerResponse, status: number, body: unknown)
   res.end(bytes)
 }
 
+export interface RemoteConnectionGuardOptions {
+  extraRefusals?: readonly ViaGatewayRefusalRule[]
+}
+
+function matchesViaGatewayRefusal(rule: ViaGatewayRefusalRule, path: string, method: string | undefined): boolean {
+  const pathMatches = rule.match === 'prefix'
+    ? (path === rule.path || path.startsWith(`${rule.path}/`))
+    : path === rule.path
+  if (!pathMatches) return false
+  if (rule.methods !== undefined && rule.methods.length > 0) {
+    return method !== undefined && rule.methods.includes(method)
+  }
+  return true
+}
+
+/**
+ * Create the via-gateway HTTP guard middleware. DSH sees the gateway's
+ * authenticated browser as an owner; keep its native login invitations,
+ * approvals, and host-local desktop operations local, plus any caller-supplied
+ * plugin refusal rules. Both PWA transports set `x-zen-remote-via`.
+ */
+export function createRemoteConnectionGuard(
+  options?: RemoteConnectionGuardOptions,
+): (req: IncomingMessage, res: ServerResponse, next: () => Promise<void>) => Promise<void> {
+  const extraRefusals: readonly ViaGatewayRefusalRule[] = options?.extraRefusals ? [...options.extraRefusals] : []
+  return async function guard(req: IncomingMessage, res: ServerResponse, next: () => Promise<void>): Promise<void> {
+    if (req.headers['x-zen-remote-via'] === undefined) return next()
+    let url: URL
+    try {
+      url = new URL(req.url ?? '/', 'http://dsh.internal')
+    } catch {
+      responseJson(res, 400, { ok: false, error: { code: 'invalid-url' } })
+      return
+    }
+    const path = url.pathname
+    // DSH refreshes this credential-free status on every browser reconnect,
+    // even when Settings is closed. All other methods stay local by default.
+    if (path === '/api/remoteConnection/status') return next()
+    if (
+      path === '/api/remoteConnection' || path.startsWith('/api/remoteConnection/') ||
+      path.startsWith('/pairing/') ||
+      (path === '/' && req.method === 'POST' && url.searchParams.get('login') === 'qr')
+    ) {
+      responseJson(res, 403, { ok: false, error: { code: 'via-gateway' } })
+      return
+    }
+    // Desktop-side file opening, directory picking, application launching and
+    // host configuration opening all act on the machine running DSH. A browser
+    // reaching DSH through the gateway must never trigger any of them.
+    if (path === '/api/present.open' || path === '/api/changes.open') {
+      if (req.method === 'GET') {
+        responseJson(res, 200, [])
+        return
+      }
+      refuseViaGateway(res)
+      return
+    }
+    if (path === '/open-in-app/apps') {
+      if (req.method === 'GET') {
+        responseJson(res, 200, { apps: [] })
+        return
+      }
+      refuseViaGateway(res)
+      return
+    }
+    if (path === '/open-in-app/open') {
+      refuseViaGateway(res)
+      return
+    }
+    if (path === '/open-in-app/icon' || path.startsWith('/open-in-app/icon/')) {
+      refuseViaGateway(res, 404)
+      return
+    }
+    const guardedRpc = Object.prototype.hasOwnProperty.call(GUARDED_RPCS, path)
+      ? GUARDED_RPCS[path]
+      : undefined
+    if (guardedRpc !== undefined) {
+      await guardedRpcResponse(req, res, guardedRpc)
+      return
+    }
+    for (const rule of extraRefusals) {
+      if (matchesViaGatewayRefusal(rule, path, req.method)) {
+        refuseViaGateway(res, rule.status ?? 403)
+        return
+      }
+    }
+    return next()
+  }
+}
+
+const defaultRemoteConnectionGuard = createRemoteConnectionGuard()
+
 /**
  * DSH sees the gateway's authenticated browser as an owner. Keep its native
  * login invitations and approvals local, including the anonymous redemption
  * routes which run before the /api dispatcher. Both PWA transports set via.
  */
 export async function guardRemoteConnection(req: IncomingMessage, res: ServerResponse, next: () => Promise<void>): Promise<void> {
-  if (req.headers['x-zen-remote-via'] === undefined) return next()
-  let url: URL
-  try {
-    url = new URL(req.url ?? '/', 'http://dsh.internal')
-  } catch {
-    responseJson(res, 400, { ok: false, error: { code: 'invalid-url' } })
-    return
-  }
-  const path = url.pathname
-  // DSH refreshes this credential-free status on every browser reconnect,
-  // even when Settings is closed. All other methods stay local by default.
-  if (path === '/api/remoteConnection/status') return next()
-  if (
-    path === '/api/remoteConnection' || path.startsWith('/api/remoteConnection/') ||
-    path.startsWith('/pairing/') ||
-    (path === '/' && req.method === 'POST' && url.searchParams.get('login') === 'qr')
-  ) {
-    responseJson(res, 403, { ok: false, error: { code: 'via-gateway' } })
-    return
-  }
-  // Desktop-side file opening, directory picking, application launching and
-  // host configuration opening all act on the machine running DSH. A browser
-  // reaching DSH through the gateway must never trigger any of them.
-  if (path === '/api/present.open' || path === '/api/changes.open') {
-    if (req.method === 'GET') {
-      responseJson(res, 200, [])
-      return
-    }
-    refuseViaGateway(res)
-    return
-  }
-  if (path === '/open-in-app/apps') {
-    if (req.method === 'GET') {
-      responseJson(res, 200, { apps: [] })
-      return
-    }
-    refuseViaGateway(res)
-    return
-  }
-  if (path === '/open-in-app/open') {
-    refuseViaGateway(res)
-    return
-  }
-  if (path === '/open-in-app/icon' || path.startsWith('/open-in-app/icon/')) {
-    refuseViaGateway(res, 404)
-    return
-  }
-  if (path === '/sidebar/api/open.external' && req.method === 'POST') {
-    refuseViaGateway(res)
-    return
-  }
-  const guardedRpc = Object.prototype.hasOwnProperty.call(GUARDED_RPCS, path)
-    ? GUARDED_RPCS[path]
-    : undefined
-  if (guardedRpc !== undefined) {
-    await guardedRpcResponse(req, res, guardedRpc)
-    return
-  }
-  return next()
+  return defaultRemoteConnectionGuard(req, res, next)
 }
 
 /**

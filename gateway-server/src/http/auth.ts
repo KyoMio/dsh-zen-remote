@@ -16,6 +16,7 @@ import { TLSSocket } from 'node:tls';
 import { checkPassword, PASSWORD_POLICY_MESSAGE } from './password-policy.js';
 
 import { decryptSecret, encryptSecret, hashPassword, verifyPassword } from '../master-key.js';
+import type { GatewayIceServer } from '../config.js';
 import { sendMail } from '../mail/smtp-client.js';
 import type { SmtpSecurityMode } from '../mail/smtp-client.js';
 import { renderOtpEmail } from '../mail/templates.js';
@@ -80,6 +81,10 @@ export interface ApiServerConfig {
   publicUrl: string | undefined;
   /** GC-6a 只读运行态元信息；缺省时 /admin/runtime 按保守值呈现 */
   runtimeMeta?: GatewayRuntimeMeta;
+  /** Optional public STUN hostname/IP fallback when consoleHost is null */
+  publicStunHost?: string;
+  /** Optional static ICE/TURN server entries for hosted PWA assignments */
+  iceServers?: readonly GatewayIceServer[];
 }
 
 /** 单遍运行时快照：全网在线设备总数、总实时中转速率以及按用户聚合表 */

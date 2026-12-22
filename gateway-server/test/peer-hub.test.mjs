@@ -9,6 +9,8 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import net from 'node:net';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { createGatewayApiServer } from '../dist/server.js';
 import { SqliteStore } from '../dist/store/sqlite-store.js';
@@ -22,6 +24,11 @@ import { UdpStunService } from '../dist/peer-hub/udp-stun.js';
 import { PeerWsHub } from '../dist/peer-hub/ws-hub.js';
 import WebSocket from 'ws';
 import { ADMIN_EMAIL, ADMIN_PASSWORD, TENANT_EMAIL, TENANT_HASH, TENANT_PASSWORD, seedSession, waitFor } from './helpers/fixtures.mjs';
+
+const pluginLib = process.env.ZR_TEST_PLUGIN_LIB === undefined
+  ? new URL('../../lib/', import.meta.url)
+  : pathToFileURL(path.resolve(process.env.ZR_TEST_PLUGIN_LIB) + path.sep);
+const { classifyPunchEndpoint } = await import(new URL('peer/punch.js', pluginLib).href);
 
 // ---------------------------------------------------------------- 节点身份（与 src/peer/crypto.ts 同一套自证明方案）
 
@@ -238,7 +245,7 @@ async function udpSocket() {
   });
 }
 
-function udpProbe(sock, port, node, { networkId, nonce = 'aa01', timestamp = Date.now(), signIt = true } = {}) {
+function udpProbe(sock, port, node, { networkId, nonce = 'aa01', timestamp = Date.now(), signIt = true, host = '127.0.0.1' } = {}) {
   const msg = {
     type: 'stun-probe',
     networkId,
@@ -248,7 +255,7 @@ function udpProbe(sock, port, node, { networkId, nonce = 'aa01', timestamp = Dat
     timestamp,
     signatureHex: signIt ? edSign(node.privateKeyHex, node.publicKeyHex, stunMessage(networkId, node.nodeId, nonce, timestamp)) : 'ff'.repeat(64),
   };
-  sock.send(Buffer.from(JSON.stringify(msg)), port, '127.0.0.1');
+  sock.send(Buffer.from(JSON.stringify(msg)), port, host);
 }
 
 function udpRecv(sock, { timeoutMs = 800 } = {}) {
@@ -531,7 +538,7 @@ async function startGateway(opts = {}) {
     primaryPort: 0,
     // PC-02: stunAltDisabled=true 模拟配置层 udpAltPort=0（组合根映射成 null）
     altPort: opts.stunAltDisabled ? null : 0,
-    host: '127.0.0.1',
+    host: opts.stunHost ?? '127.0.0.1',
     // PC-02: 缩短主/辅配对窗口，测「分类保留」不必等默认 10s
     ...(opts.stunWindowMs !== undefined ? { windowMs: opts.stunWindowMs } : {}),
     // 与生产组合根（main.ts）同款：准入绑定当前连接 token，代次守卫可测
@@ -539,11 +546,26 @@ async function startGateway(opts = {}) {
     lanEndpointsLookup: (networkId, nodeId) => hub.getLanEndpoints(networkId, nodeId),
     onNatDetected: (rec) => { natRecords.push(rec); hub.applyNatObservation(rec); },
   });
-  const udp = await stun.bind();
-
+  let udp;
+  let admin;
+  let tenant;
+  try {
+    udp = await stun.bind();
+    admin = await seedSession(store, { email: ADMIN_EMAIL, role: 'admin' });
+    tenant = await seedSession(store, { email: TENANT_EMAIL, role: 'user' });
+  } catch (error) {
+    await hub.close().catch(() => {});
+    await stun.close().catch(() => {});
+    await new Promise((resolve) => {
+      server.closeIdleConnections?.();
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    });
+    await relayMeter?.close().catch(() => {});
+    await store.close().catch(() => {});
+    throw error;
+  }
   const base = `http://127.0.0.1:${server.address().port}`;
-  const admin = await seedSession(store, { email: ADMIN_EMAIL, role: 'admin' });
-  const tenant = await seedSession(store, { email: TENANT_EMAIL, role: 'user' });
   const adminCookie = admin.cookie;
   const tenantCookie = tenant.cookie;
 
@@ -1623,6 +1645,61 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       for (const sock of socks.splice(0)) sock.close();
       await gw.close();
     }
+  });
+
+  test('IPv6 JSON stun-probe → ws-hub brackets reflexiveEndpoint and the peer layer parses it', async (t) => {
+    const sock = dgram.createSocket({ type: 'udp6', ipv6Only: true });
+    t.after(() => {
+      try { sock.close(); } catch {}
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        sock.once('error', reject);
+        sock.bind(0, '::1', () => {
+          sock.removeListener('error', reject);
+          resolve();
+        });
+      });
+    } catch {
+      t.skip('IPv6 loopback unavailable in this environment');
+      return;
+    }
+    const gw = await startGateway({ stunHost: '::1' });
+    t.after(async () => {
+      await gw.close();
+    });
+    const { net, a, wsB } = await setupPair(gw);
+    const sourcePort = sock.address().port;
+    udpProbe(sock, gw.udp.primaryPort, a, { networkId: net.id, nonce: 'e601', host: '::1' });
+    const reply = await udpRecv(sock);
+    assert.equal(reply.reflexiveIp, '::1');
+    assert.equal(reply.reflexivePort, sourcePort);
+    const punchLoopback = await wsJson(wsB);
+    assert.equal(punchLoopback.type, 'punch-coordinate');
+    assert.equal(punchLoopback.peerNodeId, a.nodeId);
+    assert.equal(punchLoopback.reflexiveEndpoint, `[::1]:${sourcePort}`);
+
+    gw.hub.applyNatObservation({
+      networkId: net.id,
+      nodeId: a.nodeId,
+      natType: 'cone',
+      reflexiveIp: '2001:db8::1',
+      reflexivePort: 50000,
+      serverPortRole: 'primary',
+    });
+    const punch = await wsJson(wsB);
+    assert.equal(punch.type, 'punch-coordinate');
+    assert.equal(punch.reflexiveEndpoint, '[2001:db8::1]:50000');
+    assert.equal(
+      classifyPunchEndpoint(punch.reflexiveEndpoint, ['2001:db8::1']),
+      'lan',
+      'ws-hub formatted endpoint must parse as IPv6 in the peer punch layer',
+    );
+    assert.equal(
+      classifyPunchEndpoint('2001:db8::1:50000', ['2001:db8::1']),
+      'p2p',
+      'unbracketed endpoint is rejected by parseEndpoint',
+    );
   });
 });
 
