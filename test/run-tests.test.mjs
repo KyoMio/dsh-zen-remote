@@ -45,27 +45,27 @@ test('resolveTimeoutMs and buildNodeTestArgs forward default --test-timeout=1200
   assert.equal(resolveTimeoutMs({ ZR_TEST_TIMEOUT_MS: '0' }), 0)
 
   assert.deepEqual(
-    buildNodeTestArgs({ concurrency: 4, testFiles: ['test/a.test.cjs'] }),
-    ['--test', '--test-concurrency=4', '--test-timeout=120000', 'test/a.test.cjs'],
+    buildNodeTestArgs({ concurrency: 4, testFiles: ['test/run-tests.test.mjs'] }),
+    ['--test', '--test-concurrency=4', '--test-timeout=120000', 'test/run-tests.test.mjs'],
   )
   assert.deepEqual(
-    buildNodeTestArgs({ concurrency: 2, timeoutMs: 0, testFiles: ['test/a.test.cjs'] }),
-    ['--test', '--test-concurrency=2', 'test/a.test.cjs'],
+    buildNodeTestArgs({ concurrency: 2, timeoutMs: 0, testFiles: ['test/run-tests.test.mjs'] }),
+    ['--test', '--test-concurrency=2', 'test/run-tests.test.mjs'],
   )
   assert.deepEqual(
     buildNodeTestArgs({
       concurrency: 4,
       extraArgs: ['--test-timeout=30000'],
-      testFiles: ['test/a.test.cjs'],
+      testFiles: ['test/run-tests.test.mjs'],
     }),
-    ['--test', '--test-concurrency=4', '--test-timeout=30000', 'test/a.test.cjs'],
+    ['--test', '--test-concurrency=4', '--test-timeout=30000', 'test/run-tests.test.mjs'],
   )
   assert.deepEqual(
     buildNodeTestArgs({
       concurrency: 4,
       extraArgs: ['--test-timeout', '30000'],
-      testFiles: ['test/a.test.cjs'],
+      testFiles: ['test/run-tests.test.mjs'],
     }),
-    ['--test', '--test-concurrency=4', '--test-timeout', '30000', 'test/a.test.cjs'],
+    ['--test', '--test-concurrency=4', '--test-timeout', '30000', 'test/run-tests.test.mjs'],
   )
 })
