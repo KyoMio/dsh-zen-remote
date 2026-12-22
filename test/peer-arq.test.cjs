@@ -2015,3 +2015,141 @@ test('Perf: batched onSack invokes pump() once per multi-bit SACK frame, applyCu
   assert.equal(clock.pendingCount(), 0)
   session.closeAll()
 })
+
+test('Fix MF-125-1: fast retransmit shortens deadline and subsequent write keeps the t=340 RTO', async () => {
+  const { session, sent, clock } = makeSession({ chunkSize: 100, windowSize: 16, rtoMs: 120, rtoMaxMs: 1000 })
+  const write = session.write(1, Buffer.alloc(400, 0xab))
+  assert.equal(sent.filter((f) => f.frameType === PeerFrameType.DATA).length, 4)
+
+  clock.advance(120)
+  assert.equal(sent.filter((f) => f.frameType === PeerFrameType.DATA && f.at === 120).length, 4)
+
+  clock.advance(100)
+  sent.length = 0
+  const bitmap = Buffer.alloc(8)
+  bitmap[0] = 0b1110
+  session.handleFrame(PeerFrameType.SACK, 1, bitmap, 0)
+  assert.deepEqual(
+    sent.filter((f) => f.frameType === PeerFrameType.DATA).map((f) => subheaderOf(f.payload).seq),
+    [0],
+    'seq 0 fast-retransmits at t=220',
+  )
+
+  clock.advance(30)
+  sent.length = 0
+  const write2 = session.write(1, Buffer.alloc(100, 0xcd))
+  assert.deepEqual(
+    sent.filter((f) => f.frameType === PeerFrameType.DATA).map((f) => subheaderOf(f.payload).seq),
+    [4],
+    'write at t=250 sends seq 4 with a later deadline (t=370)',
+  )
+
+  sent.length = 0
+  clock.advance(89)
+  assert.equal(sent.filter((f) => f.frameType === PeerFrameType.DATA).length, 0, 'no retransmit before t=339')
+  sent.length = 0
+  clock.advance(1)
+  assert.deepEqual(
+    sent.filter((f) => f.frameType === PeerFrameType.DATA).map((f) => subheaderOf(f.payload).seq),
+    [0],
+    'seq 0 retransmits at shortened deadline t=340',
+  )
+
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 5)
+  await Promise.all([write, write2])
+  session.closeAll()
+  assert.equal(clock.pendingCount(), 0)
+})
+
+test('Fix MF-125-1: dual-stream dynamic RTT keeps fast-retransmit deadline across a later armRto fast path', async () => {
+  const { session, sent, clock } = makeSession({ chunkSize: 100, windowSize: 16, rtoMs: 120, rtoMaxMs: 1000 })
+  const probe = session.write(3, Buffer.alloc(100, 0x11))
+  clock.advance(80)
+  session.handleFrame(PeerFrameType.ACK, 3, Buffer.alloc(0), 1)
+  await probe
+
+  const transfer = session.write(1, Buffer.alloc(400, 0x22))
+  assert.equal(sent.filter((f) => f.streamId === 1 && f.frameType === PeerFrameType.DATA).length, 4)
+
+  clock.advance(180)
+  assert.equal(sent.filter((f) => f.streamId === 1 && f.frameType === PeerFrameType.DATA && f.at === 260).length, 4)
+
+  clock.advance(70)
+  sent.length = 0
+  const bitmap = Buffer.alloc(8)
+  bitmap[0] = 0b1110
+  session.handleFrame(PeerFrameType.SACK, 1, bitmap, 0)
+  assert.deepEqual(
+    sent.filter((f) => f.frameType === PeerFrameType.DATA).map((f) => subheaderOf(f.payload).seq),
+    [0],
+    'seq 0 fast-retransmits at t=330 with adapted RTO deadline t=510',
+  )
+
+  clock.advance(120)
+  sent.length = 0
+  const extra = session.write(1, Buffer.alloc(100, 0x33))
+  assert.deepEqual(
+    sent.filter((f) => f.frameType === PeerFrameType.DATA).map((f) => subheaderOf(f.payload).seq),
+    [4],
+    'stream 3 RTT sample and later write keep stream 1 timer at the earlier deadline',
+  )
+
+  sent.length = 0
+  clock.advance(59)
+  assert.equal(sent.filter((f) => f.frameType === PeerFrameType.DATA).length, 0, 'no retransmit before t=509')
+  sent.length = 0
+  clock.advance(1)
+  assert.deepEqual(
+    sent.filter((f) => f.frameType === PeerFrameType.DATA).map((f) => subheaderOf(f.payload).seq),
+    [0],
+    'seq 0 retransmits at t=510 instead of the stale t=620 timer',
+  )
+
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 5)
+  await Promise.all([transfer, extra])
+  session.closeAll()
+  assert.equal(clock.pendingCount(), 0)
+})
+
+test('Fix MF-125-2: cumulative ACK plus SACK bitmap on one frame invokes pump() once and preserves frame order', async () => {
+  const { session, sent, clock } = makeSession({ chunkSize: 100, windowSize: 16, rtoMs: 120, rtoMaxMs: 1000 })
+  session.setTransportProfile({ windowSize: 16, initialWindowSize: 8, minWindowSize: 4, rtoMs: 120 })
+  const write = session.write(1, Buffer.alloc(20 * 100, 0x8a))
+  assert.equal(session.inflightTotal(), 8)
+  assert.equal(session.queuedTotal(), 12)
+
+  let pumpCalls = 0
+  const origPump = session.pump.bind(session)
+  session.pump = (...args) => {
+    pumpCalls += 1
+    return origPump(...args)
+  }
+
+  const bitmap = Buffer.alloc(8)
+  bitmap[0] = 0b1110
+  clock.advance(20)
+  sent.length = 0
+  session.handleFrame(PeerFrameType.SACK, 1, bitmap, 1)
+
+  assert.equal(pumpCalls, 1, 'single frame with cumulative ACK and SACK bitmap calls pump() once')
+  assert.deepEqual(
+    sent.filter((f) => f.frameType === PeerFrameType.DATA).map((f) => subheaderOf(f.payload).seq),
+    [8, 9, 10, 11, 12, 1],
+    'queued fragments emit in order before the fast retransmit of missing seq 1',
+  )
+  const tx = session.txStreams.get(1)
+  assert.equal(tx.cumulative, 1)
+  assert.equal(tx.inflight.has(0), false)
+  assert.equal(tx.inflight.has(2), false)
+  assert.equal(tx.inflight.has(4), false)
+  assert.equal(tx.inflight.has(1), true)
+
+  for (;;) {
+    const nextSeq = tx.nextSeq
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), nextSeq)
+    if (tx.inflight.size === 0 && tx.queueHead >= tx.queue.length) break
+  }
+  await write
+  session.closeAll()
+  assert.equal(clock.pendingCount(), 0)
+})

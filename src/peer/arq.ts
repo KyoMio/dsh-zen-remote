@@ -1371,34 +1371,32 @@ export class PeerArqSession {
   private onSack(streamId: number, payload: Uint8Array, ack: number): void {
     const tx = this.txStreams.get(streamId)
     const beforeCumulative = tx?.cumulative ?? 0
-    this.applyCumulative(streamId, ack)
-    if (!ArrayBuffer.isView(payload) || ack < 0) return
-    const view = asBufferView(payload)
-    const maxBytes = Math.min(view.byteLength, SACK_BITMAP_MAX_BYTES)
-    if (tx && this.txStreams.get(streamId) === tx) {
-      let settledAny = false
-      let sackNow: number | null = null
-      for (let byteIdx = 0; byteIdx < maxBytes; byteIdx++) {
-        const byte = view[byteIdx]
-        if (byte === 0) continue
-        const baseSeq = ack + (byteIdx << 3)
-        for (let subBit = 0; subBit < 8; subBit++) {
-          if ((byte & (1 << subBit)) !== 0) {
-            const sackedSeq = baseSeq + subBit
-            if (sackedSeq > tx.highestSacked) tx.highestSacked = sackedSeq
-            const frag = tx.inflight.get(sackedSeq)
-            if (!frag || frag.finWaiter) continue
-            if (sackNow === null) sackNow = this.clock.now()
-            this.onFragmentAcked(frag, sackNow)
-            tx.inflight.delete(sackedSeq)
-            this.settle(tx, frag)
-            settledAny = true
+    const cumulativeAccepted = this.applyCumulative(streamId, ack, true)
+    let settledAny = false
+    if (ArrayBuffer.isView(payload) && ack >= 0) {
+      const view = asBufferView(payload)
+      const maxBytes = Math.min(view.byteLength, SACK_BITMAP_MAX_BYTES)
+      if (tx && this.txStreams.get(streamId) === tx) {
+        let sackNow: number | null = null
+        for (let byteIdx = 0; byteIdx < maxBytes; byteIdx++) {
+          const byte = view[byteIdx]
+          if (byte === 0) continue
+          const baseSeq = ack + (byteIdx << 3)
+          for (let subBit = 0; subBit < 8; subBit++) {
+            if ((byte & (1 << subBit)) !== 0) {
+              const sackedSeq = baseSeq + subBit
+              if (sackedSeq > tx.highestSacked) tx.highestSacked = sackedSeq
+              const frag = tx.inflight.get(sackedSeq)
+              if (!frag || frag.finWaiter) continue
+              if (sackNow === null) sackNow = this.clock.now()
+              this.onFragmentAcked(frag, sackNow)
+              tx.inflight.delete(sackedSeq)
+              this.settle(tx, frag)
+              settledAny = true
+            }
           }
         }
-      }
-      if (settledAny) {
-        this.pump(streamId, tx)
-        if (tx.inflight.size === 0) {
+        if (settledAny && tx.inflight.size === 0) {
           if (tx.rtoTimer !== null) {
             this.clock.clearTimeout(tx.rtoTimer)
             tx.rtoTimer = null
@@ -1408,6 +1406,9 @@ export class PeerArqSession {
           tx.stallReported = false
         }
       }
+    }
+    if (tx && this.txStreams.get(streamId) === tx) {
+      if (cumulativeAccepted || settledAny) this.pump(streamId, tx)
     }
     const dupThresh = this.reliableTransport ? 1 : 3
     if (tx && this.txStreams.get(streamId) === tx && tx.highestSacked >= dupThresh && tx.inflight.size > 0) {
@@ -1421,6 +1422,7 @@ export class PeerArqSession {
         const fastCooldownMs = Math.max(20, (this.srttMs ?? this.rtoMs) * 0.75)
         let idx = 0
         let fastSent = 0
+        let minFastDeadline = Infinity
         for (const [seq, frag] of tx.inflight) {
           if (seq > tx.highestSacked) break
           const unackedAbove = inflightUpToHighest - 1 - idx
@@ -1434,10 +1436,12 @@ export class PeerArqSession {
           frag.lastSentAt = now
           frag.rto = this.effectiveInitialRto()
           frag.deadline = now + frag.rto
+          if (frag.deadline < minFastDeadline) minFastDeadline = frag.deadline
           this.trySendFrame(PeerFrameType.DATA, streamId, frag.payload, this.currentAck(streamId))
           fastSent += 1
           if (fastSent >= 8) break
         }
+        if (fastSent > 0) this.armRto(streamId, tx, minFastDeadline)
         if (
           fastSent > 0 &&
           this.minWindow < this.windowSize &&
@@ -1470,10 +1474,10 @@ export class PeerArqSession {
     }
   }
 
-  private applyCumulative(streamId: number, ack: number): void {
-    if (ack <= 0) return
+  private applyCumulative(streamId: number, ack: number, deferPump = false): boolean {
+    if (ack <= 0) return false
     const tx = this.txStreams.get(streamId)
-    if (!tx || ack < tx.cumulative || ack > tx.nextSeq) return
+    if (!tx || ack < tx.cumulative || ack > tx.nextSeq) return false
     const now = this.clock.now()
     tx.lastAckOrSackAt = now
     tx.stallReported = false
@@ -1489,7 +1493,7 @@ export class PeerArqSession {
       tx.inflight.delete(seq)
       this.settle(tx, frag)
     }
-    this.pump(streamId, tx)
+    if (!deferPump) this.pump(streamId, tx)
     if (tx.inflight.size === 0 && tx.queueHead >= tx.queue.length) {
       this.clock.clearTimeout(tx.progressTimer)
       tx.progressTimer = null
@@ -1504,6 +1508,7 @@ export class PeerArqSession {
       tx.stallReported = false
     }
     this.maybeClose(streamId)
+    return true
   }
 
   private settle(tx: TxStream, frag: TxFragment): void {
