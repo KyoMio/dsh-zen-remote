@@ -720,4 +720,148 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       relayPool.stop();
     }
   });
+
+  test('HostedPwaManager delivers gateway STUN fallback and static TURN iceServers strictly via /pwa/direct/ice and not pwaBoot HTML', { timeout: 25_000 }, async (t) => {
+    const tmpRoot = makeTmpDir('zr-cross-ice-e2e-');
+    const gwDataDir = path.join(tmpRoot, 'gw-data');
+    const pluginHome = path.join(tmpRoot, 'plugin-home');
+    fs.mkdirSync(gwDataDir, { recursive: true });
+    fs.mkdirSync(pluginHome, { recursive: true });
+
+    const hostedSecret = crypto.randomBytes(24).toString('hex');
+    const relaySecret = crypto.randomBytes(24).toString('hex');
+    const staticIceServers = [
+      {
+        urls: [
+          'turn:turn.example.com:3478?transport=udp',
+          'turns:turn.example.com:5349?transport=tcp',
+        ],
+        username: 'turn-e2e-user',
+        credential: 'turn-e2e-secret-value',
+      },
+    ];
+
+    const upstreamServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html><head></head><body><div id="root"></div></body></html>');
+    });
+    await new Promise((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve));
+    const upstreamPort = upstreamServer.address().port;
+    t.after(() => upstreamServer.close());
+
+    const gw = await startGateway({
+      port: 0,
+      udpAltPort: 0,
+      publicUrl: 'https://gw-ice.example.test',
+      dataDir: gwDataDir,
+      databaseUrl: undefined,
+      adminUser: ADMIN_EMAIL,
+      adminPassword: ADMIN_PASSWORD,
+      allowSignup: false,
+      defaultMaxPeers: 8,
+      maxNetworksPerUser: 3,
+      relayRateKbps: 4096,
+      pwaBaseDomain: 'gw-ice.example.test',
+      iceServers: staticIceServers,
+    });
+    t.after(async () => {
+      await gw.close();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    });
+
+    const loginRes = await httpRequest(gw.base, 'POST', '/api/v1/auth/login', {
+      body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD },
+    });
+    assert.equal(loginRes.status, 200);
+    const adminCookie = loginRes.setCookies[0].split(';', 1)[0];
+
+    const netRes = await httpRequest(gw.base, 'POST', '/api/v1/networks', {
+      cookie: adminCookie,
+      body: { name: 'IceE2ENet', admissionMode: 'manual' },
+    });
+    assert.equal(netRes.status, 200);
+    const network = netRes.json.data;
+
+    const identity = ensurePeerIdentity(path.join(pluginHome, 'zen-remote-state.json'));
+    await gw.store.upsertMemberJoinAttempt({
+      networkId: network.id,
+      nodeId: identity.nodeId,
+      publicKeyHex: identity.publicKeyHex,
+      name: 'Desktop Peer',
+      joinKeyMatched: false,
+      ip: '127.0.0.1',
+    });
+    await gw.store.transitionMemberStatus(network.id, identity.nodeId, 'approve');
+
+    const lanGateProc = spawn(process.execPath, [LAN_GATE_SCRIPT], {
+      env: {
+        ...process.env,
+        DSH_HOME: pluginHome,
+        LAN_GATE_PORT: '0',
+        LAN_GATE_HOST: '127.0.0.1',
+        LAN_GATE_TARGET_PORT: String(upstreamPort),
+        LAN_GATE_RELAY_SECRET: relaySecret,
+        LAN_GATE_HOSTED_SECRET: hostedSecret,
+        LAN_GATE_HOSTED_PORT: '0',
+        LAN_GATE_HOSTED_ENABLED: '1',
+        LAN_GATE_NO_BROWSER: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    t.after(async () => {
+      if (lanGateProc.exitCode !== null || lanGateProc.signalCode !== null) return;
+      const exited = once(lanGateProc, 'exit');
+      const timer = setTimeout(() => lanGateProc.kill('SIGKILL'), 2000);
+      lanGateProc.kill('SIGTERM');
+      try { await exited; } finally { clearTimeout(timer); }
+    });
+
+    const runtimePath = path.join(pluginHome, 'lan-gate-runtime.json');
+    await waitFor(() => {
+      if (!fs.existsSync(runtimePath)) return false;
+      const ports = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
+      return ports.pid === lanGateProc.pid && ports.port > 0;
+    }, 'lan-gate listener');
+    const { port: lanGatePort } = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
+
+    const manager = new HostedPwaManager({
+      dshHome: pluginHome,
+      identity,
+      getContext: () => ({
+        gatewayOrigin: gw.base,
+        networkId: network.id,
+        relayId: null,
+        generation: 1,
+      }),
+      getLocalGatewayPort: () => lanGatePort,
+      getHostedSecret: () => hostedSecret,
+    });
+    t.after(() => manager.stop());
+
+    const assignment = await manager.syncNow();
+    assert.ok(assignment && assignment.enabled);
+    const expectedStunServers = [
+      `stun:gw-ice.example.test:${gw.udpPorts.primaryPort}`,
+    ];
+    const expectedIceServers = [{ urls: expectedStunServers }, ...staticIceServers];
+    assert.deepEqual(assignment.stunServers, expectedStunServers);
+    assert.deepEqual(assignment.iceServers, expectedIceServers);
+
+    // 1. GET /pwa/direct/ice returns gateway STUN + configured TURN iceServers + stunServers with no-store, private
+    const iceRes = await httpRequest(`http://127.0.0.1:${lanGatePort}`, 'GET', '/pwa/direct/ice');
+    assert.equal(iceRes.status, 200, iceRes.text);
+    assert.equal(iceRes.headers['cache-control'], 'no-store, private');
+    assert.deepEqual(iceRes.json.iceServers, expectedIceServers);
+    assert.deepEqual(iceRes.json.stunServers, expectedStunServers);
+
+    // 2. pwaBoot HTML exposes only hasIceServers: true and never embeds TURN credentials
+    const htmlRes = await httpRequest(`http://127.0.0.1:${lanGatePort}`, 'GET', '/', {
+      headers: { accept: 'text/html' },
+    });
+    assert.equal(htmlRes.status, 200);
+    assert.ok(htmlRes.text.includes('"hasIceServers":true'), 'pwaBoot must include hasIceServers: true');
+    assert.ok(!htmlRes.text.includes('turn-e2e-secret-value'), 'pwaBoot must never embed TURN credentials');
+    assert.ok(!htmlRes.text.includes('turn-e2e-user'), 'pwaBoot must never embed TURN usernames');
+    assert.ok(!htmlRes.text.includes('"iceServers"'), 'pwaBoot must never embed raw iceServers');
+  });
 });

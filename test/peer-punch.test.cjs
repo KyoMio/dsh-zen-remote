@@ -36,6 +36,8 @@ const {
   PeerPunchManager,
   collectLanEndpoints,
   classifyPunchEndpoint,
+  egressTagForEndpoint,
+  egressTagForIp,
 } = require('../lib/peer/punch.js')
 const { generatePeerIdentity, buildPeerHandshakeEnvelope, generateEphemeralX25519, derivePeerSessionCiphers } = require('../lib/peer/crypto.js')
 const { PeerFrameType, decodeFrameHeader, packEncryptedFrame, unpackEncryptedFrame } = require('../lib/peer/wire.js')
@@ -57,6 +59,9 @@ function manualClock() {
     },
     clearTimeout(id) {
       timers.delete(id)
+    },
+    setNow(value) {
+      now = value
     },
     advance(ms) {
       const target = now + ms
@@ -497,6 +502,36 @@ test('probe: ports agree but reflexive ip is not local → cone', async () => {
     await primary.close()
     await alt.close()
   }
+})
+
+test('probe: IPv6 reflexive replies produce bracketed endpoints that parse as IPv6', async (t) => {
+  const primary = await startFakeStun()
+  t.after(async () => {
+    try { await primary.close() } catch {}
+  })
+  const alt = await startFakeStun()
+  t.after(async () => {
+    try { await alt.close() } catch {}
+  })
+  primary.behavior = (_packet, rinfo) => ({ ip: '2001:db8::1', port: 50000 })
+  alt.behavior = (_packet, rinfo) => ({ ip: '2001:db8::1', port: 50000 })
+  const result = await probeBoth(primary, alt)
+  assert.equal(result.reflexiveEndpoint, '[2001:db8::1]:50000')
+  assert.equal(
+    classifyPunchEndpoint(result.reflexiveEndpoint, ['2001:db8::1']),
+    'lan',
+    'parseEndpoint must accept the bracketed IPv6 endpoint and match the exact local address',
+  )
+  assert.equal(
+    classifyPunchEndpoint('2001:db8::1:50000', ['2001:db8::1']),
+    'p2p',
+    'unbracketed IPv6 endpoints are rejected by parseEndpoint',
+  )
+  assert.equal(
+    egressTagForEndpoint(result.reflexiveEndpoint),
+    egressTagForIp('2001:db8::1'),
+    'egress tagging strips the bracketed IPv6 host',
+  )
 })
 
 test('probe: primary and alt report different reflexive ports → symmetric', async () => {
@@ -3335,5 +3370,430 @@ test('SimulatedNat: mid-session NAT mapping expiry with external port rebind tri
     await natA.close()
     await natB.close()
     await stun.close()
+  }
+})
+
+function closeUdpOnAfter(t, socket) {
+  t.after(async () => {
+    const closed = new Promise((resolve) => socket.once('close', resolve))
+    try {
+      socket.close()
+    } catch {
+      return
+    }
+    await closed
+  })
+}
+
+function collectJsonPackets(socket) {
+  const packets = []
+  socket.on('message', (buf) => {
+    try { packets.push(JSON.parse(buf.toString('utf8'))) } catch {}
+  })
+  return packets
+}
+
+async function waitPacketCount(arr, expected, label) {
+  const deadline = Date.now() + 2000
+  while (arr.length < expected && Date.now() < deadline) await sleep(5)
+  assert.equal(arr.length, expected, label)
+}
+
+test('beginPunch resetWindow=true resets the window once preserving key/nonce; a second distinct reflexive endpoint cannot reset again', async (t) => {
+  const A = generatePeerIdentity()
+  const B = generatePeerIdentity()
+  const clock = manualClock()
+  let fallbacks = 0
+  const { mgr, socket } = await makeManager(A, clock, {
+    punchIntervalMs: 100,
+    punchRounds: 10,
+    punchWindowMs: 1000,
+    onPunchFallback: () => { fallbacks += 1 },
+  })
+  t.after(async () => { await closeManager({ mgr, socket }) })
+  const lanSink = await openSocket('127.0.0.1')
+  const ref1Sink = await openSocket('127.0.0.1')
+  const ref2Sink = await openSocket('127.0.0.1')
+  closeUdpOnAfter(t, lanSink)
+  closeUdpOnAfter(t, ref1Sink)
+  closeUdpOnAfter(t, ref2Sink)
+  const lanHellos = collectJsonPackets(lanSink)
+  const ref1Hellos = collectJsonPackets(ref1Sink)
+  const ref2Hellos = collectJsonPackets(ref2Sink)
+  const lanEp = endpointOf(lanSink)
+  const ref1Ep = endpointOf(ref1Sink)
+  const ref2Ep = endpointOf(ref2Sink)
+
+  // Round 0 fires immediately at t=0; advance 600ms -> rounds 0..6 (7 rounds), 400ms remaining.
+  mgr.beginPunch({
+    peerNodeId: B.nodeId,
+    peerPublicKeyHex: B.publicKeyHex,
+    lanEndpoints: [lanEp],
+    reflexiveEndpoint: null,
+  })
+  clock.advance(600)
+  await waitPacketCount(lanHellos, 7, '7 initial LAN HELLO rounds before reflexive arrival')
+  const initialNonce = lanHellos[0].nonce
+  const initialEph = lanHellos[0].ephPubHex
+
+  // First reflexive endpoint with explicit resetWindow:true resets window and rounds without rotating key/nonce.
+  mgr.beginPunch({
+    peerNodeId: B.nodeId,
+    peerPublicKeyHex: B.publicKeyHex,
+    lanEndpoints: [lanEp],
+    reflexiveEndpoint: ref1Ep,
+    resetWindow: true,
+  })
+  await waitPacketCount(ref1Hellos, 1, 'immediate round-0 HELLO to first reflexive endpoint')
+  await waitPacketCount(lanHellos, 8, 'active LAN candidate continues receiving HELLOs')
+  assert.equal(ref1Hellos[0].nonce, initialNonce, 'reset preserves active handshake nonce')
+  assert.equal(ref1Hellos[0].ephPubHex, initialEph, 'reset preserves active ephemeral X25519 key')
+
+  // Advancing to t=1100 (past the original 1000ms deadline) must NOT trigger fallback.
+  clock.advance(500)
+  assert.equal(fallbacks, 0, 'original 1000ms window was replaced by fresh 1000ms window')
+  await waitPacketCount(lanHellos, 13, 'active rounds through t=1100ms reach LAN candidate')
+  await waitPacketCount(ref1Hellos, 6, 'active rounds through t=1100ms reach first reflexive endpoint')
+
+  // A second, different reflexive endpoint with resetWindow:true must NOT extend the window again.
+  const lanBeforeSecond = lanHellos.length
+  mgr.beginPunch({
+    peerNodeId: B.nodeId,
+    peerPublicKeyHex: B.publicKeyHex,
+    lanEndpoints: [lanEp],
+    reflexiveEndpoint: ref2Ep,
+    resetWindow: true,
+  })
+  await waitPacketCount(ref2Hellos, 1, 'second reflexive candidate receives only the added-candidate HELLO')
+  assert.equal(lanHellos.length, lanBeforeSecond, 'second reset attempt must not restart rounds for existing candidates')
+  assert.equal(ref2Hellos[0].nonce, initialNonce, 'second reflexive arrival keeps the original nonce')
+  assert.equal(ref2Hellos[0].ephPubHex, initialEph, 'second reflexive arrival keeps the original ephemeral key')
+
+  clock.advance(499)
+  assert.equal(fallbacks, 0, 'fallback has not fired before the single reset window ends (t=1599ms)')
+  clock.advance(1)
+  assert.equal(fallbacks, 1, 'fallback fires at exactly t=1600ms (1000ms after first reflexive arrival)')
+})
+
+test('beginPunch honors resetWindow strictly: omitted and false only append candidates, true also resets when the reflexive endpoint is already a LAN candidate', async (t) => {
+  const scenarios = [
+    { label: 'omitted + new reflexive candidate', existingLan: false, includeReset: false, expectImmediateRefHello: true, expectFallbackAt: 1000 },
+    { label: 'false + new reflexive candidate', existingLan: false, includeReset: true, reset: false, expectImmediateRefHello: true, expectFallbackAt: 1000 },
+    { label: 'true + reflexive already a LAN candidate', existingLan: true, includeReset: true, reset: true, expectImmediateRefHello: false, expectFallbackAt: 1600 },
+    { label: 'omitted + reflexive already a LAN candidate', existingLan: true, includeReset: false, expectImmediateRefHello: false, expectFallbackAt: 1000 },
+    { label: 'false + reflexive already a LAN candidate', existingLan: true, includeReset: true, reset: false, expectImmediateRefHello: false, expectFallbackAt: 1000 },
+  ]
+  for (const scenario of scenarios) {
+    const A = generatePeerIdentity()
+    const B = generatePeerIdentity()
+    const clock = manualClock()
+    let fallbacks = 0
+    const { mgr, socket } = await makeManager(A, clock, {
+      punchIntervalMs: 100,
+      punchRounds: 10,
+      punchWindowMs: 1000,
+      onPunchFallback: () => { fallbacks += 1 },
+    })
+    t.after(async () => { await closeManager({ mgr, socket }) })
+    const lanSink = await openSocket('127.0.0.1')
+    const refSink = await openSocket('127.0.0.1')
+    closeUdpOnAfter(t, lanSink)
+    closeUdpOnAfter(t, refSink)
+    const lanHellos = collectJsonPackets(lanSink)
+    const refHellos = collectJsonPackets(refSink)
+    const lanEp = endpointOf(lanSink)
+    const refEp = endpointOf(refSink)
+    const initialEndpoints = scenario.existingLan ? [lanEp, refEp] : [lanEp]
+
+    mgr.beginPunch({
+      peerNodeId: B.nodeId,
+      peerPublicKeyHex: B.publicKeyHex,
+      lanEndpoints: initialEndpoints,
+      reflexiveEndpoint: null,
+    })
+    clock.advance(600)
+    await waitPacketCount(lanHellos, 7, `${scenario.label}: 7 initial LAN HELLOs`)
+    if (scenario.existingLan) await waitPacketCount(refHellos, 7, `${scenario.label}: 7 initial LAN rounds target the reflexive candidate too`)
+    const initial = lanHellos[0]
+
+    mgr.beginPunch({
+      peerNodeId: B.nodeId,
+      peerPublicKeyHex: B.publicKeyHex,
+      lanEndpoints: initialEndpoints,
+      reflexiveEndpoint: refEp,
+      ...(scenario.includeReset ? { resetWindow: scenario.reset } : {}),
+    })
+    if (scenario.expectImmediateRefHello) {
+      await waitPacketCount(refHellos, 1, `${scenario.label}: added candidate receives immediate HELLO`)
+      assert.equal(lanHellos.length, 7, `${scenario.label}: window was not reset, so existing candidates get no extra round`)
+      assert.equal(refHellos[0].nonce, initial.nonce, `${scenario.label}: nonce preserved`)
+      assert.equal(refHellos[0].ephPubHex, initial.ephPubHex, `${scenario.label}: ephemeral key preserved`)
+    } else if (scenario.expectFallbackAt === 1600) {
+      await waitPacketCount(lanHellos, 8, `${scenario.label}: explicit reset restarts round 0 for LAN candidates`)
+      await waitPacketCount(refHellos, 8, `${scenario.label}: explicit reset restarts round 0 for the LAN-listed reflexive endpoint`)
+      assert.equal(refHellos[7].nonce, initial.nonce, `${scenario.label}: nonce preserved across reset`)
+      assert.equal(refHellos[7].ephPubHex, initial.ephPubHex, `${scenario.label}: ephemeral key preserved across reset`)
+    } else {
+      assert.equal(lanHellos.length, 7, `${scenario.label}: no extra HELLO sent when the reflexive endpoint adds no candidate`)
+      assert.equal(refHellos.length, 7, `${scenario.label}: existing LAN candidates receive no extra HELLO`)
+    }
+
+    const untilFallback = scenario.expectFallbackAt - 600
+    clock.advance(untilFallback - 1)
+    assert.equal(fallbacks, 0, `${scenario.label}: no fallback before expected deadline`)
+    clock.advance(1)
+    assert.equal(fallbacks, 1, `${scenario.label}: fallback fires at t=${scenario.expectFallbackAt}ms`)
+  }
+})
+
+test('WAN window reset proof: post-deadline WAN HELLO completes without fallback only when resetWindow re-arms the window', async (t) => {
+  const LAN_A = 55555
+  const LAN_B = 55556
+  const WAN_A = 55655
+  const WAN_B = 55656
+  const runScenario = (resetWindow) => {
+    const clock = manualClock()
+    const A = generatePeerIdentity()
+    const B = generatePeerIdentity()
+    const makeBufferedSocket = (localWanPort) => {
+      const sock = new EventEmitter()
+      sock.sent = []
+      sock.address = () => ({ address: '127.0.0.1', port: localWanPort })
+      sock.close = () => {}
+      sock.send = (bytes, destPort) => {
+        sock.sent.push({ bytes: Buffer.from(bytes), port: destPort })
+      }
+      return sock
+    }
+    const sockA = makeBufferedSocket(WAN_A)
+    const sockB = makeBufferedSocket(WAN_B)
+    const readyA = []
+    const readyB = []
+    let fallbackA = 0
+    let fallbackB = 0
+    const mgrA = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: A,
+      socket: sockA,
+      clock,
+      punchIntervalMs: 100,
+      punchRounds: 10,
+      punchWindowMs: 1000,
+      onDirectReady: () => { readyA.push(1) },
+      onPunchFallback: () => { fallbackA += 1 },
+    })
+    const mgrB = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: B,
+      socket: sockB,
+      clock,
+      punchIntervalMs: 100,
+      punchRounds: 10,
+      punchWindowMs: 1000,
+      onDirectReady: () => { readyB.push(1) },
+      onPunchFallback: () => { fallbackB += 1 },
+    })
+    t.after(() => {
+      mgrA.close()
+      mgrB.close()
+    })
+    const deliverWanOnly = () => {
+      let delivered = 0
+      let dropped = 0
+      for (let guard = 0; guard < 500 && (sockA.sent.length > 0 || sockB.sent.length > 0); guard += 1) {
+        for (const packet of sockA.sent.splice(0)) {
+          if (packet.port === WAN_B) {
+            delivered += 1
+            mgrB.handlePacket(packet.bytes, { address: '127.0.0.1', port: WAN_A })
+          } else {
+            dropped += 1
+          }
+        }
+        for (const packet of sockB.sent.splice(0)) {
+          if (packet.port === WAN_A) {
+            delivered += 1
+            mgrA.handlePacket(packet.bytes, { address: '127.0.0.1', port: WAN_B })
+          } else {
+            dropped += 1
+          }
+        }
+      }
+      return { delivered, dropped }
+    }
+
+    // Original LAN candidates are unreachable: every LAN packet is dropped.
+    mgrA.beginPunch({
+      peerNodeId: B.nodeId,
+      peerPublicKeyHex: B.publicKeyHex,
+      lanEndpoints: [`127.0.0.1:${LAN_B}`],
+      reflexiveEndpoint: null,
+    })
+    mgrB.beginPunch({
+      peerNodeId: A.nodeId,
+      peerPublicKeyHex: A.publicKeyHex,
+      lanEndpoints: [`127.0.0.1:${LAN_A}`],
+      reflexiveEndpoint: null,
+    })
+    clock.advance(990)
+    assert.equal(fallbackA, 0, 'not expired before the original 1000ms deadline')
+    assert.equal(fallbackB, 0, 'not expired before the original 1000ms deadline')
+    assert.ok(sockA.sent.length > 0 && sockB.sent.length > 0, 'initial LAN candidates emitted HELLOs that the network drops')
+    sockA.sent.length = 0
+    sockB.sent.length = 0
+
+    // Independent WAN reflexive candidates arrive at 990ms; their HELLOs stay queued until after 1000ms.
+    mgrA.beginPunch({
+      peerNodeId: B.nodeId,
+      peerPublicKeyHex: B.publicKeyHex,
+      lanEndpoints: [`127.0.0.1:${LAN_B}`],
+      reflexiveEndpoint: `127.0.0.1:${WAN_B}`,
+      resetWindow,
+    })
+    mgrB.beginPunch({
+      peerNodeId: A.nodeId,
+      peerPublicKeyHex: A.publicKeyHex,
+      lanEndpoints: [`127.0.0.1:${LAN_A}`],
+      reflexiveEndpoint: `127.0.0.1:${WAN_A}`,
+      resetWindow,
+    })
+    const queuedA = sockA.sent.filter((packet) => packet.port === WAN_B)
+    const queuedB = sockB.sent.filter((packet) => packet.port === WAN_A)
+    assert.ok(queuedA.length > 0, 'A emitted a real WAN reflexive HELLO before the original deadline')
+    assert.ok(queuedB.length > 0, 'B emitted a real WAN reflexive HELLO before the original deadline')
+    assert.equal(readyA.length, 0)
+    assert.equal(readyB.length, 0)
+
+    clock.advance(20)
+    assert.equal(clock.now(), 1010)
+    if (resetWindow) {
+      assert.equal(fallbackA, 0, 'reset window survives the original deadline')
+      assert.equal(fallbackB, 0, 'reset window survives the original deadline')
+      assert.equal(mgrA.peerState(B.nodeId)?.state, 'punching')
+      assert.equal(mgrB.peerState(A.nodeId)?.state, 'punching')
+    } else {
+      assert.equal(fallbackA, 1, 'without reset the original window expires at t=1000ms')
+      assert.equal(fallbackB, 1, 'without reset the original window expires at t=1000ms')
+      assert.equal(mgrA.peerState(B.nodeId)?.state, 'idle')
+      assert.equal(mgrB.peerState(A.nodeId)?.state, 'idle')
+      assert.equal(readyA.length, 0, 'no handshake completed before the post-deadline WAN HELLOs arrive')
+      assert.equal(readyB.length, 0, 'no handshake completed before the post-deadline WAN HELLOs arrive')
+    }
+
+    const delivery = deliverWanOnly()
+    assert.ok(delivery.delivered > 0, 'post-deadline WAN HELLOs were actually delivered')
+    if (resetWindow) {
+      assert.equal(readyA.length, 1, 'A reaches direct after the original deadline when the window reset')
+      assert.equal(readyB.length, 1, 'B reaches direct after the original deadline when the window reset')
+      assert.ok(mgrA.sessionCiphers(B.nodeId), 'A derived ciphers')
+      assert.ok(mgrB.sessionCiphers(A.nodeId), 'B derived ciphers')
+      assert.equal(fallbackA, 0)
+      assert.equal(fallbackB, 0)
+    } else {
+      assert.equal(fallbackA, 1, 'late WAN delivery does not undo the already-fired fallback')
+      assert.equal(fallbackB, 1, 'late WAN delivery does not undo the already-fired fallback')
+    }
+  }
+
+  runScenario(false)
+  runScenario(true)
+})
+
+test('delayed-coordinate hold survives the original deadline for one reset; an overdue unheld window refuses hold and reset', async (t) => {
+  const A = generatePeerIdentity()
+  const B = generatePeerIdentity()
+  const clock = manualClock()
+  let fallbacks = 0
+  const { mgr, socket } = await makeManager(A, clock, {
+    punchIntervalMs: 100,
+    punchRounds: 10,
+    punchWindowMs: 1000,
+    onPunchFallback: () => { fallbacks += 1 },
+  })
+  t.after(async () => { await closeManager({ mgr, socket }) })
+  const lanSink = await openSocket('127.0.0.1')
+  const refSink = await openSocket('127.0.0.1')
+  closeUdpOnAfter(t, lanSink)
+  closeUdpOnAfter(t, refSink)
+  const lanHellos = collectJsonPackets(lanSink)
+  const refHellos = collectJsonPackets(refSink)
+  const lanEp = endpointOf(lanSink)
+  const refEp = endpointOf(refSink)
+
+  mgr.beginPunch({
+    peerNodeId: B.nodeId,
+    peerPublicKeyHex: B.publicKeyHex,
+    lanEndpoints: [lanEp],
+    reflexiveEndpoint: null,
+  })
+  await waitPacketCount(lanHellos, 1, 'initial LAN HELLO')
+  const initial = lanHellos[0]
+  clock.advance(990)
+  assert.equal(mgr.holdPunchWindowForDelayedCoordinate(B.nodeId, B.publicKeyHex, refEp, 20, true), true)
+  clock.setNow(1001)
+  assert.equal(fallbacks, 0, 'hold acquired before the deadline is still live after it')
+  mgr.beginPunch({
+    peerNodeId: B.nodeId,
+    peerPublicKeyHex: B.publicKeyHex,
+    lanEndpoints: [lanEp],
+    reflexiveEndpoint: refEp,
+    resetWindow: true,
+  })
+  await waitPacketCount(refHellos, 1, 'held window executes its single reset')
+  assert.equal(refHellos[0].nonce, initial.nonce, 'held reset preserves the session nonce')
+  assert.equal(refHellos[0].ephPubHex, initial.ephPubHex, 'held reset preserves the ephemeral key')
+  assert.equal(fallbacks, 0)
+  assert.equal(mgr.holdPunchWindowForDelayedCoordinate(B.nodeId, B.publicKeyHex, refEp, 20, true), false, 'one reset budget refuses a second hold')
+  clock.advance(999)
+  assert.equal(fallbacks, 0, 'no fallback before the renewed window ends')
+  clock.advance(1)
+  assert.equal(fallbacks, 1, 'renewed window falls back at its own deadline')
+  assert.equal(mgr.peerState(B.nodeId)?.state, 'idle')
+
+  for (const attempt of ['hold', 'reset']) {
+    const A2 = generatePeerIdentity()
+    const B2 = generatePeerIdentity()
+    const clock2 = manualClock()
+    let fallbacks2 = 0
+    const { mgr: mgr2, socket: socket2 } = await makeManager(A2, clock2, {
+      punchIntervalMs: 100,
+      punchRounds: 10,
+      punchWindowMs: 1000,
+      onPunchFallback: () => { fallbacks2 += 1 },
+    })
+    t.after(async () => { await closeManager({ mgr: mgr2, socket: socket2 }) })
+    const lanSink2 = await openSocket('127.0.0.1')
+    const refSink2 = await openSocket('127.0.0.1')
+    closeUdpOnAfter(t, lanSink2)
+    closeUdpOnAfter(t, refSink2)
+    const lanHellos2 = collectJsonPackets(lanSink2)
+    const refHellos2 = collectJsonPackets(refSink2)
+    const lanEp2 = endpointOf(lanSink2)
+    const refEp2 = endpointOf(refSink2)
+    mgr2.beginPunch({
+      peerNodeId: B2.nodeId,
+      peerPublicKeyHex: B2.publicKeyHex,
+      lanEndpoints: [lanEp2],
+      reflexiveEndpoint: null,
+    })
+    await waitPacketCount(lanHellos2, 1, `${attempt}: initial LAN HELLO`)
+    clock2.setNow(1001)
+    if (attempt === 'hold') {
+      assert.equal(mgr2.holdPunchWindowForDelayedCoordinate(B2.nodeId, B2.publicKeyHex, refEp2, 20, true), false)
+    } else {
+      mgr2.beginPunch({
+        peerNodeId: B2.nodeId,
+        peerPublicKeyHex: B2.publicKeyHex,
+        lanEndpoints: [lanEp2],
+        reflexiveEndpoint: refEp2,
+        resetWindow: true,
+      })
+    }
+    assert.equal(fallbacks2, 1, `${attempt}: overdue unheld window triggers fallback`)
+    assert.equal(mgr2.peerState(B2.nodeId)?.state, 'idle', `${attempt}: overdue session leaves punching`)
+    assert.equal(lanHellos2.length, 1, `${attempt}: expired window sends no HELLO`)
+    assert.equal(refHellos2.length, 0, `${attempt}: expired window sends no reflexive HELLO`)
+    clock2.advance(25)
+    assert.equal(fallbacks2, 1, `${attempt}: fallback fires once`)
+    assert.equal(mgr2.peerState(B2.nodeId)?.state, 'idle')
   }
 })

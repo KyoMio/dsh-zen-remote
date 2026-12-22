@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
+import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { buildRfc5389BindingResponse, UdpStunService } from '../dist/peer-hub/udp-stun.js';
+import {
+  buildRfc5389BindingResponse,
+  normalizePeerAddress,
+  UdpStunService,
+} from '../dist/peer-hub/udp-stun.js';
 
 function makeStunBindingRequest(txId) {
   const buf = Buffer.alloc(20);
@@ -214,5 +219,207 @@ test('UdpStunService records structured drop/rejection counters for every malfor
   } finally {
     sock.close();
     await svc.close();
+  }
+});
+
+test('normalizePeerAddress strips ::ffff: from IPv4-mapped IPv6 addresses only', () => {
+  assert.equal(normalizePeerAddress('::ffff:127.0.0.1'), '127.0.0.1');
+  assert.equal(normalizePeerAddress('::FFFF:198.51.100.7'), '198.51.100.7');
+  assert.equal(normalizePeerAddress('127.0.0.1'), '127.0.0.1');
+  assert.equal(normalizePeerAddress('2001:db8::1'), '2001:db8::1');
+  assert.equal(normalizePeerAddress('::1'), '::1');
+});
+
+test('UdpStunService binds dual-stack by default, answers IPv4 and IPv6 RFC 5389 requests, and normalizes ::ffff: NAT probes', async (t) => {
+  const observed = [];
+  let lanEndpoints = [];
+  const svc = new UdpStunService({
+    primaryPort: 0,
+    altPort: 0,
+    lanEndpointsLookup: () => lanEndpoints,
+    onNatDetected: (rec) => observed.push(rec),
+  });
+  const { primaryPort, altPort } = await svc.bind();
+  t.after(async () => {
+    try { await svc.close(); } catch {}
+  });
+  assert.ok(primaryPort > 0);
+  assert.ok(altPort !== null && altPort > 0);
+
+  const v4Sock = dgram.createSocket('udp4');
+  t.after(() => {
+    try { v4Sock.close(); } catch {}
+  });
+  let v6Sock = null;
+  try {
+    await new Promise((r) => v4Sock.bind(0, '127.0.0.1', r));
+    const v4Port = v4Sock.address().port;
+    lanEndpoints = [`127.0.0.1:${v4Port}`];
+
+    // 1. IPv4 RFC 5389 Binding Request against dual-stack socket
+    const tx4 = crypto.randomBytes(12);
+    const reply4 = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('ipv4 stun timeout')), 2000);
+      v4Sock.once('message', (msg) => { clearTimeout(timer); resolve(msg); });
+      v4Sock.send(makeStunBindingRequest(tx4), primaryPort, '127.0.0.1');
+    });
+    assert.deepEqual(decodeXorMappedAddress(reply4, tx4), { family: 4, port: v4Port, ip: '127.0.0.1' });
+
+    // 2. IPv4 JSON stun-probe on primary + alt preserves normalized IPv4 and 'public' NAT classification
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const pubHex = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex');
+    const nodeId = crypto.createHash('sha256').update(Buffer.from(pubHex, 'hex')).digest('hex').slice(0, 8);
+    const networkId = '0123456789abcdef';
+    const sendJsonProbe = async (destPort) => {
+      const nonce = crypto.randomBytes(8).toString('hex');
+      const timestamp = Date.now();
+      const msg = Buffer.from(`zr-stun-probe-v1|${networkId}|${nodeId}|${nonce}|${timestamp}`, 'utf8');
+      const signatureHex = sign(null, msg, privateKey).toString('hex');
+      const pkt = Buffer.from(JSON.stringify({
+        type: 'stun-probe',
+        networkId,
+        nodeId,
+        publicKeyHex: pubHex,
+        nonce,
+        timestamp,
+        signatureHex,
+      }));
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('json probe timeout')), 2000);
+        v4Sock.once('message', (m) => { clearTimeout(timer); resolve(JSON.parse(m.toString('utf8'))); });
+        v4Sock.send(pkt, destPort, '127.0.0.1');
+      });
+    };
+
+    const primaryReply = await sendJsonProbe(primaryPort);
+    assert.equal(primaryReply.reflexiveIp, '127.0.0.1');
+    assert.equal(primaryReply.reflexivePort, v4Port);
+    const altReply = await sendJsonProbe(altPort);
+    assert.equal(altReply.reflexiveIp, '127.0.0.1');
+    assert.equal(altReply.reflexivePort, v4Port);
+    assert.equal(observed.at(-1)?.reflexiveIp, '127.0.0.1');
+    assert.equal(observed.at(-1)?.natType, 'public');
+
+    // 3. IPv6 RFC 5389 Binding Request against dual-stack socket (when IPv6 loopback is available)
+    let ipv6LoopbackOk = false;
+    try {
+      const candidate = dgram.createSocket('udp6');
+      v6Sock = candidate;
+      t.after(() => {
+        try { candidate.close(); } catch {}
+      });
+      await new Promise((resolve, reject) => {
+        candidate.once('error', reject);
+        candidate.bind(0, '::1', () => {
+          candidate.removeListener('error', reject);
+          resolve();
+        });
+      });
+      ipv6LoopbackOk = true;
+    } catch {
+      if (v6Sock !== null) {
+        try { v6Sock.close(); } catch {}
+      }
+      v6Sock = null;
+    }
+    if (ipv6LoopbackOk && v6Sock !== null) {
+      const v6Port = v6Sock.address().port;
+      const tx6 = crypto.randomBytes(12);
+      const reply6 = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('ipv6 stun timeout')), 2000);
+        v6Sock.once('message', (msg) => { clearTimeout(timer); resolve(msg); });
+        v6Sock.send(makeStunBindingRequest(tx6), primaryPort, '::1');
+      });
+      assert.deepEqual(decodeXorMappedAddress(reply6, tx6), {
+        family: 6,
+        port: v6Port,
+        ip: '0:0:0:0:0:0:0:1',
+      });
+    } else {
+      t.diagnostic('IPv6 loopback unavailable in test host; skipping live ::1 probe');
+    }
+  } finally {
+    try { v4Sock.close(); } catch {}
+    if (v6Sock !== null) {
+      try { v6Sock.close(); } catch {}
+    }
+  }
+});
+
+test('UdpStunService falls back to udp4 on 0.0.0.0 when IPv6 is unavailable and respects explicit IPv4 hosts', async () => {
+  const attempts = [];
+  const svc = new UdpStunService({
+    primaryPort: 0,
+    altPort: 0,
+    onNatDetected: () => {},
+    createSocket: (opts) => {
+      const type = typeof opts === 'string' ? opts : opts.type;
+      attempts.push(opts);
+      if (type === 'udp6') {
+        const fake = new EventEmitter();
+        fake.bind = () => {
+          queueMicrotask(() => {
+            const err = new Error('Address family not supported');
+            err.code = 'EAFNOSUPPORT';
+            fake.emit('error', err);
+          });
+        };
+        fake.close = () => {};
+        return fake;
+      }
+      return dgram.createSocket(opts);
+    },
+  });
+  try {
+    const ports = await svc.bind();
+    assert.ok(ports.primaryPort > 0);
+    assert.ok(ports.altPort !== null && ports.altPort > 0);
+    assert.deepEqual(attempts, [
+      { type: 'udp6', ipv6Only: false },
+      { type: 'udp4' },
+      { type: 'udp4' },
+    ]);
+  } finally {
+    await svc.close();
+  }
+
+  // Non-IPv6 error (EADDRINUSE) must NOT silently fall back
+  const failSvc = new UdpStunService({
+    primaryPort: 0,
+    altPort: null,
+    onNatDetected: () => {},
+    createSocket: () => {
+      const fake = new EventEmitter();
+      fake.bind = () => {
+        queueMicrotask(() => {
+          const err = new Error('Address in use');
+          err.code = 'EADDRINUSE';
+          fake.emit('error', err);
+        });
+      };
+      fake.close = () => {};
+      return fake;
+    },
+  });
+  await assert.rejects(() => failSvc.bind(), { code: 'EADDRINUSE' });
+
+  // Explicit IPv4 host binds udp4 directly without trying udp6
+  const explicitAttempts = [];
+  const v4Svc = new UdpStunService({
+    primaryPort: 0,
+    altPort: null,
+    host: '127.0.0.1',
+    onNatDetected: () => {},
+    createSocket: (opts) => {
+      explicitAttempts.push(opts);
+      return dgram.createSocket(opts);
+    },
+  });
+  try {
+    const ports = await v4Svc.bind();
+    assert.ok(ports.primaryPort > 0);
+    assert.deepEqual(explicitAttempts, [{ type: 'udp4' }]);
+  } finally {
+    await v4Svc.close();
   }
 });

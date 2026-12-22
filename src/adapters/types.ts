@@ -21,6 +21,8 @@ import type {
   AdapterVerdict,
   AdapterSurfaceExtractor,
   AdapterSurfaceExtractResult,
+  TelemetryErrorCode,
+  ViaGatewayRefusalRule,
 } from '../plugin-adapter-core.js'
 
 export type {
@@ -28,6 +30,7 @@ export type {
   AdapterRequestContext,
   AdapterResponseContext,
   AdapterVerdict,
+  ViaGatewayRefusalRule,
   AdapterSurfaceExtractor,
   AdapterSurfaceExtractResult,
 }
@@ -64,6 +67,13 @@ export interface BridgeAdapter {
    * `pluginBridgeConsent[plugin]` is explicitly set in config. Other plugins
    * default OFF. Never part of the route-table wire digest. */
   defaultConsent?: boolean
+  /** Via-gateway HTTP refusal rules for host-side endpoints belonging to this
+   * plugin that must never execute over remote gateway access. Never part of
+   * the route-table wire digest. */
+  viaGatewayRefusals?: readonly ViaGatewayRefusalRule[]
+  /** Mapping from adapter-specific bridge refusal reason strings to bounded
+   * telemetry error codes. Never part of the route-table wire digest. */
+  refusalTelemetry?: Readonly<Record<string, TelemetryErrorCode>>
   /** The sub-client half: rewrite or refuse on the way OUT to the relay,
    * and map the answer's real session ids back to virtual form. */
   client?: {

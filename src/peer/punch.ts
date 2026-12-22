@@ -60,6 +60,8 @@ const NODE_ID_PATTERN = /^[0-9a-f]{8}$/
 const NETWORK_ID_PATTERN = /^[0-9a-fA-F]{16}$/
 const HEX64 = /^[0-9a-fA-F]{64}$/
 const MAX_PUNCH_CANDIDATES = 16
+const MAX_REFLEXIVE_WINDOW_RESETS = 1
+export const MAX_PUNCH_START_AFTER_MS = 2_000
 const FAST_PROBE_COOLDOWN_MS = 5_000
 
 export const STUN_PROBE_DOMAIN = 'zr-stun-probe-v1'
@@ -146,6 +148,11 @@ export function egressTagForIp(raw: string | null | undefined): string | null {
 export function egressTagForEndpoint(endpoint: string | null | undefined): string | null {
   if (typeof endpoint !== 'string' || endpoint.trim() === '') return null
   const value = endpoint.trim()
+  if (value.startsWith('[')) {
+    const close = value.indexOf(']:')
+    if (close <= 1) return null
+    return egressTagForIp(value.slice(1, close))
+  }
   const colon = value.lastIndexOf(':')
   const ip = colon > 0 ? value.slice(0, colon) : value
   return egressTagForIp(ip)
@@ -553,7 +560,7 @@ export async function probeStunNatType(options: {
 
     const primary = replies.get('primary')
     if (!primary) return { reflexiveEndpoint: null, natType: 'unknown' }
-    const reflexiveEndpoint = `${primary.ip}:${primary.port}`
+    const reflexiveEndpoint = formatEndpoint(primary.ip, primary.port)
     const alt = replies.get('alt')
     if (!alt) return { reflexiveEndpoint, natType: 'unknown' }
     if (primary.port !== alt.port) return { reflexiveEndpoint, natType: 'symmetric' }
@@ -623,6 +630,7 @@ export interface PunchPeerInfo {
   peerPublicKeyHex: string
   lanEndpoints: string[]
   reflexiveEndpoint?: string | null
+  resetWindow?: boolean
 }
 
 export interface PunchRemoteInfo {
@@ -696,10 +704,18 @@ interface PunchSession {
   peerEphPubHex: string | null
   derivedPair: string | null
   candidates: string[]
+  reflexiveEndpoint: string | null
+  reflexiveWindowResets: number
   endpoint: string | null
   ciphers: PeerSessionCiphers | null
   rttMs: number | null
   lastHelloSentAt: number | null
+  windowExpiryTimer: unknown | null
+  windowExpiresAt: number | null
+  windowDeadlineAt: number | null
+  // At most one delayed-coordinate hold per punch-window cycle; base deadline restored on release.
+  heldForDelayedCoordinate: boolean
+  windowHoldBaseExpiresAt: number | null
   pendingPings: PendingPing[]
   pingRetryTimer: unknown | null
   lastFastProbeAt: number | null
@@ -951,8 +967,11 @@ export class PeerPunchManager {
     }
     if (nodeId === this.identity.nodeId) throw new TypeError('cannot punch ourselves')
     const candidates: string[] = []
+    const nextReflexive = typeof peer.reflexiveEndpoint === 'string' && parseEndpoint(peer.reflexiveEndpoint)
+      ? peer.reflexiveEndpoint
+      : null
     const raw = [...(Array.isArray(peer.lanEndpoints) ? peer.lanEndpoints : [])]
-    if (peer.reflexiveEndpoint) raw.push(peer.reflexiveEndpoint)
+    if (nextReflexive) raw.push(nextReflexive)
     for (const endpoint of raw) {
       if (typeof endpoint === 'string' && parseEndpoint(endpoint) && !candidates.includes(endpoint)) {
         candidates.push(endpoint)
@@ -964,9 +983,14 @@ export class PeerPunchManager {
         for (const ep of candidates) {
           if (!existing.candidates.includes(ep)) existing.candidates.push(ep)
         }
+        if (nextReflexive !== null) existing.reflexiveEndpoint = nextReflexive
         return
       }
       if (existing.state === 'punching' && existing.peerPublicKeyHex === peer.peerPublicKeyHex) {
+        if (!this.isWindowLive(existing)) {
+          this.onPunchWindowExpired(existing)
+          return
+        }
         const added: string[] = []
         for (const ep of candidates) {
           if (!existing.candidates.includes(ep)) {
@@ -974,14 +998,103 @@ export class PeerPunchManager {
             added.push(ep)
           }
         }
-        if (added.length > 0) this.sendHellos(existing, added)
+        const shouldResetWindow =
+          peer.resetWindow === true &&
+          nextReflexive !== null &&
+          existing.reflexiveWindowResets < MAX_REFLEXIVE_WINDOW_RESETS
+        if (nextReflexive !== null) existing.reflexiveEndpoint = nextReflexive
+        if (shouldResetWindow) {
+          existing.reflexiveWindowResets += 1
+          this.schedulePunchRounds(existing)
+        } else if (added.length > 0) {
+          this.sendHellos(existing, added)
+        }
         return
       }
       this.clearSessionTimers(existing)
       this.sessions.delete(nodeId)
     }
-    const session = this.createSession(nodeId, peer.peerPublicKeyHex, candidates)
+    const session = this.createSession(nodeId, peer.peerPublicKeyHex, candidates, nextReflexive)
     this.startPunchRounds(session)
+  }
+
+  /**
+   * Keep an actively punching session from expiring while a delayed
+   * `startAfterMs` coordinate is in flight. The delayed announcement resets
+   * the window when it lands, retaining the session's ephemeral key and nonce;
+   * this guard only prevents the old deadline from firing during the wait.
+   * Replacing the pending coordinate transfers the same bounded hold onto the
+   * replacement timer. Returns true when a hold covers the new timer.
+   */
+  holdPunchWindowForDelayedCoordinate(
+    peerNodeId: string,
+    peerPublicKeyHex: string,
+    reflexiveEndpoint: string | null | undefined,
+    delayMs: number,
+    reflexiveArrived = true,
+  ): boolean {
+    if (this.closed || !reflexiveArrived || !Number.isFinite(delayMs) || delayMs <= 0) return false
+    if (typeof reflexiveEndpoint !== 'string' || parseEndpoint(reflexiveEndpoint) === null) return false
+    const session = this.sessions.get(peerNodeId.toLowerCase())
+    if (
+      session === undefined ||
+      session.state !== 'punching' ||
+      session.peerPublicKeyHex !== peerPublicKeyHex ||
+      session.windowDeadlineAt === null
+    ) {
+      return false
+    }
+    const now = this.clock.now()
+    // One tick past the delayed callback deadline, bounded per punch window.
+    const holdUntil = Math.min(
+      now + delayMs + 1,
+      session.windowDeadlineAt + MAX_PUNCH_START_AFTER_MS + 1,
+    )
+    if (session.windowHoldBaseExpiresAt !== null) {
+      if (session.windowExpiresAt === null || now >= session.windowExpiresAt) {
+        this.onPunchWindowExpired(session)
+        return false
+      }
+      if (
+        session.reflexiveWindowResets >= MAX_REFLEXIVE_WINDOW_RESETS ||
+        session.reflexiveEndpoint !== null
+      ) {
+        return false
+      }
+      this.armWindowExpiryAt(session, Math.max(session.windowDeadlineAt, holdUntil))
+      return true
+    }
+    if (session.windowExpiryTimer === null || session.windowExpiresAt === null) return false
+    if (now >= session.windowDeadlineAt) {
+      this.onPunchWindowExpired(session)
+      return false
+    }
+    if (
+      session.reflexiveWindowResets >= MAX_REFLEXIVE_WINDOW_RESETS ||
+      session.reflexiveEndpoint !== null ||
+      session.heldForDelayedCoordinate
+    ) {
+      return false
+    }
+    if (session.windowExpiresAt >= holdUntil) return false
+    session.windowHoldBaseExpiresAt = session.windowDeadlineAt
+    session.heldForDelayedCoordinate = true
+    this.armWindowExpiryAt(session, holdUntil)
+    return true
+  }
+
+  releaseDelayedCoordinateHold(peerNodeId: string): void {
+    if (this.closed) return
+    const session = this.sessions.get(peerNodeId.toLowerCase())
+    if (session === undefined || session.state !== 'punching' || session.windowHoldBaseExpiresAt === null) return
+    const base = session.windowHoldBaseExpiresAt
+    session.windowHoldBaseExpiresAt = null
+    const now = this.clock.now()
+    if (now >= base) {
+      this.onPunchWindowExpired(session)
+      return
+    }
+    this.armWindowExpiryAt(session, base)
   }
 
   /**
@@ -1100,7 +1213,12 @@ export class PeerPunchManager {
     }
   }
 
-  private createSession(nodeId: string, publicKeyHex: string, candidates: string[]): PunchSession {
+  private createSession(
+    nodeId: string,
+    publicKeyHex: string,
+    candidates: string[],
+    reflexiveEndpoint: string | null = null,
+  ): PunchSession {
     const session: PunchSession = {
       peerNodeId: nodeId,
       peerPublicKeyHex: publicKeyHex,
@@ -1112,10 +1230,17 @@ export class PeerPunchManager {
       peerEphPubHex: null,
       derivedPair: null,
       candidates,
+      reflexiveEndpoint,
+      reflexiveWindowResets: 0,
       endpoint: null,
       ciphers: null,
       rttMs: null,
       lastHelloSentAt: null,
+      windowExpiryTimer: null,
+      windowExpiresAt: null,
+      windowDeadlineAt: null,
+      heldForDelayedCoordinate: false,
+      windowHoldBaseExpiresAt: null,
       pendingPings: [],
       pingRetryTimer: null,
       lastFastProbeAt: null,
@@ -1144,6 +1269,20 @@ export class PeerPunchManager {
     session.timers.clear()
     session.directRetryTimer = null
     session.pingRetryTimer = null
+    session.windowExpiryTimer = null
+    session.windowExpiresAt = null
+    session.windowDeadlineAt = null
+    session.heldForDelayedCoordinate = false
+    session.windowHoldBaseExpiresAt = null
+  }
+
+  private isWindowLive(session: PunchSession): boolean {
+    if (session.state !== 'punching' || session.windowExpiryTimer === null) return false
+    const now = this.clock.now()
+    if (session.windowHoldBaseExpiresAt !== null) {
+      return session.windowExpiresAt !== null && now < session.windowExpiresAt
+    }
+    return session.windowDeadlineAt !== null && now < session.windowDeadlineAt
   }
 
   private clearPingRetryTimer(session: PunchSession): void {
@@ -1229,6 +1368,12 @@ export class PeerPunchManager {
     session.derivedPair = null
     session.ciphers = null
     session.rttMs = null
+    session.reflexiveWindowResets = 0
+    this.schedulePunchRounds(session)
+  }
+
+  private schedulePunchRounds(session: PunchSession): void {
+    this.clearSessionTimers(session)
     let round = 0
     const fire = (): void => {
       if (this.closed || session.state !== 'punching') return
@@ -1237,7 +1382,29 @@ export class PeerPunchManager {
       if (round < this.punchRoundsOrDefault()) this.armTimer(session, fire, this.punchIntervalMsOrDefault())
     }
     fire()
-    this.armTimer(session, () => this.onPunchWindowExpired(session), this.punchWindowMsOrDefault())
+    const deadlineAt = this.clock.now() + this.punchWindowMsOrDefault()
+    session.windowDeadlineAt = deadlineAt
+    this.armWindowExpiryAt(session, deadlineAt)
+  }
+
+  private armWindowExpiryAt(session: PunchSession, expiresAt: number): void {
+    if (session.windowExpiryTimer !== null) {
+      this.clock.clearTimeout(session.windowExpiryTimer)
+      session.timers.delete(session.windowExpiryTimer)
+      session.windowExpiryTimer = null
+      session.windowExpiresAt = null
+    }
+    const handle = this.clock.setTimeout(() => {
+      session.timers.delete(handle)
+      if (session.windowExpiryTimer === handle) {
+        session.windowExpiryTimer = null
+        session.windowExpiresAt = null
+      }
+      this.onPunchWindowExpired(session)
+    }, Math.max(0, expiresAt - this.clock.now()))
+    session.windowExpiryTimer = handle
+    session.windowExpiresAt = expiresAt
+    session.timers.add(handle)
   }
 
   private punchIntervalMsOrDefault(): number {

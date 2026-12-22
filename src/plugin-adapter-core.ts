@@ -27,9 +27,21 @@ import { isVirtual, fromVirtual } from './virtual-id.js'
 import { MAX_UPLOAD_BYTES } from './upload-limits.js'
 import type { BridgeLocator, NormalizedBridgeRoute, NormalizedDeclaration } from './plugin-bridge.js'
 import { BRIDGE_METHODS, DEFAULT_ROUTE_BODY_BYTES } from './plugin-bridge.js'
-import { isPlainObject as isRecord } from './plain-object.js'
+import { isPlainObject } from './plain-object.js'
+import { TELEMETRY_ERROR_CODES, type TelemetryErrorCode } from './telemetry/schema.js'
 
 export { fromVirtual }
+export type { TelemetryErrorCode }
+
+/** One via-gateway HTTP refusal rule declared by an adapter. Evaluated by
+ * `createRemoteConnectionGuard` on requests arriving with `x-zen-remote-via`.
+ * Never enters the adapter route-table digest. */
+export interface ViaGatewayRefusalRule {
+  path: string
+  match?: 'exact' | 'prefix'
+  methods?: readonly string[]
+  status?: number
+}
 
 /** Where a route's session id lives in a request (`AdapterRoute.locator`).
  * `query` names the search parameter; `path-segment` counts segments AFTER
@@ -209,6 +221,8 @@ export interface NormalizedAdapter {
 const PLUGIN_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/u
 const HEX16_PATTERN = /^[0-9a-f]{16}$/u
 const MAX_ROUTES = 64
+const TELEMETRY_ERROR_CODE_SET: ReadonlySet<string> = new Set<string>(TELEMETRY_ERROR_CODES)
+const FORBIDDEN_TELEMETRY_REASON_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
 
 /** The body cap an ADAPTER route may declare: the relay's own upload
  * budget (`MAX_UPLOAD_BYTES` in upload-limits.ts), which the better-sidebar
@@ -221,12 +235,18 @@ function fail(field: string, detail: string): never {
   throw new Error(`invalid adapter, ${field}: ${detail}`)
 }
 
+function isStrictPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!isPlainObject(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === null || proto === Object.prototype
+}
+
 /** Validate an adapter's optional `surfaceExtractor` descriptor. Exported so
  * host wiring can verify `entryFile` before reading from disk, using the same
  * rules as `normalizeAdapter`. */
 export function validateSurfaceExtractor(value: unknown): AdapterSurfaceExtractor | undefined {
   if (value === undefined) return undefined
-  if (!isRecord(value)) fail('surfaceExtractor', 'expected an object')
+  if (!isPlainObject(value)) fail('surfaceExtractor', 'expected an object')
   for (const key of Object.keys(value)) {
     if (key !== 'entryFile' && key !== 'extract') {
       fail(`surfaceExtractor.${key}`, 'unknown field (typo guard)')
@@ -251,6 +271,141 @@ export function validateSurfaceExtractor(value: unknown): AdapterSurfaceExtracto
     entryFile,
     extract: extract as AdapterSurfaceExtractor['extract'],
   }
+}
+
+function validateViaGatewayRefusalRule(rule: unknown, ruleIndex: number): ViaGatewayRefusalRule {
+  if (!isStrictPlainObject(rule)) fail(`viaGatewayRefusals[${ruleIndex}]`, 'expected an object')
+  for (const key of Object.keys(rule)) {
+    if (key !== 'path' && key !== 'match' && key !== 'methods' && key !== 'status') {
+      fail(`viaGatewayRefusals[${ruleIndex}].${key}`, 'unknown field (typo guard)')
+    }
+  }
+  const { path: rulePath, match: ruleMatch, methods: ruleMethods, status: ruleStatus } = rule
+  if (typeof rulePath !== 'string' || rulePath === '' || !rulePath.startsWith('/') || rulePath.includes('?') || rulePath.includes('#') || rulePath.includes('..') || /\s/u.test(rulePath)) {
+    fail(`viaGatewayRefusals[${ruleIndex}].path`, `"${String(rulePath)}" must be a plain absolute path`)
+  }
+  if (rulePath.startsWith('/_dsh/') || rulePath.startsWith('/api')) {
+    fail(`viaGatewayRefusals[${ruleIndex}].path`, `"${rulePath}" starts with a host-owned prefix (/_dsh/ or /api)`)
+  }
+  let match: 'exact' | 'prefix' | undefined
+  if (ruleMatch !== undefined) {
+    if (ruleMatch !== 'exact' && ruleMatch !== 'prefix') {
+      fail(`viaGatewayRefusals[${ruleIndex}].match`, 'must be "exact" or "prefix"')
+    }
+    match = ruleMatch
+  }
+  let methods: string[] | undefined
+  if (ruleMethods !== undefined) {
+    if (!Array.isArray(ruleMethods) || ruleMethods.length === 0) {
+      fail(`viaGatewayRefusals[${ruleIndex}].methods`, 'must be a non-empty array of HTTP methods')
+    }
+    methods = []
+    for (const entry of ruleMethods) {
+      if (typeof entry !== 'string') {
+        fail(`viaGatewayRefusals[${ruleIndex}].methods`, `${JSON.stringify(entry ?? null)} is not one of ${BRIDGE_METHODS.join(', ')}`)
+      }
+      if (!(BRIDGE_METHODS as readonly string[]).includes(entry)) {
+        fail(`viaGatewayRefusals[${ruleIndex}].methods`, `${JSON.stringify(entry)} is not one of ${BRIDGE_METHODS.join(', ')}`)
+      }
+      methods.push(entry)
+    }
+  }
+  let status: number | undefined
+  if (ruleStatus !== undefined) {
+    if (typeof ruleStatus !== 'number' || !Number.isInteger(ruleStatus) || ruleStatus < 400 || ruleStatus > 599) {
+      fail(`viaGatewayRefusals[${ruleIndex}].status`, 'must be an integer HTTP error status between 400 and 599')
+    }
+    status = ruleStatus
+  }
+  return {
+    path: rulePath,
+    ...(match !== undefined ? { match } : {}),
+    ...(methods !== undefined ? { methods } : {}),
+    ...(status !== undefined ? { status } : {}),
+  }
+}
+
+/** Validate an adapter's `viaGatewayRefusals` declaration and return a clean
+ * copy. Throws the field-naming adapter error on any illegal shape. */
+export function validateViaGatewayRefusals(value: unknown): ViaGatewayRefusalRule[] {
+  if (!Array.isArray(value)) {
+    fail('viaGatewayRefusals', 'must be an array of refusal rules')
+  }
+  const rules: ViaGatewayRefusalRule[] = []
+  for (const [ruleIndex, rule] of value.entries()) {
+    rules.push(validateViaGatewayRefusalRule(rule, ruleIndex))
+  }
+  return rules
+}
+
+function isValidRefusalReason(reason: string): boolean {
+  return reason !== '' && !FORBIDDEN_TELEMETRY_REASON_KEYS.has(reason)
+}
+
+function isValidTelemetryErrorCode(code: unknown): code is TelemetryErrorCode {
+  return typeof code === 'string' && TELEMETRY_ERROR_CODE_SET.has(code)
+}
+
+/** Validate an adapter's `refusalTelemetry` declaration and return a clean
+ * null-prototype map. Throws the field-naming adapter error on any illegal
+ * shape. */
+export function validateRefusalTelemetry(value: unknown): Record<string, TelemetryErrorCode> {
+  if (!isStrictPlainObject(value)) {
+    fail('refusalTelemetry', 'expected an object (refusal reason → TelemetryErrorCode)')
+  }
+  const normalized: Record<string, TelemetryErrorCode> = Object.create(null)
+  for (const [reason, code] of Object.entries(value)) {
+    if (!isValidRefusalReason(reason)) {
+      fail(`refusalTelemetry.${reason}`, 'reason key must be a non-empty plain string')
+    }
+    if (!isValidTelemetryErrorCode(code)) {
+      fail(`refusalTelemetry.${reason}`, `"${String(code)}" is not a valid TelemetryErrorCode`)
+    }
+    normalized[reason] = code
+  }
+  return normalized
+}
+
+/** Structural view of an adapter's two static refusal declarations. */
+export interface AdapterRefusalDeclaration {
+  readonly viaGatewayRefusals?: unknown
+  readonly refusalTelemetry?: unknown
+}
+
+/** Collect every valid via-gateway refusal rule declared across the adapters,
+ * independently of installed version matching or bridge registration.
+ * Malformed rules are skipped entry by entry so one bad declaration never
+ * disables valid rules. */
+export function collectViaGatewayRefusals(adapters: readonly AdapterRefusalDeclaration[]): ViaGatewayRefusalRule[] {
+  const collected: ViaGatewayRefusalRule[] = []
+  for (const adapter of adapters) {
+    const declared = adapter.viaGatewayRefusals
+    if (!Array.isArray(declared)) continue
+    for (const [ruleIndex, rule] of declared.entries()) {
+      try {
+        collected.push(validateViaGatewayRefusalRule(rule, ruleIndex))
+      } catch {
+        // Skip the malformed rule; valid rules in the same list stay active.
+      }
+    }
+  }
+  return collected
+}
+
+/** Collect every valid refusal-telemetry mapping declared across the adapters,
+ * independently of installed version matching or bridge registration.
+ * Malformed entries and reserved prototype keys are skipped. */
+export function collectRefusalTelemetry(adapters: readonly AdapterRefusalDeclaration[]): Record<string, TelemetryErrorCode> {
+  const collected: Record<string, TelemetryErrorCode> = Object.create(null)
+  for (const adapter of adapters) {
+    const declared = adapter.refusalTelemetry
+    if (!isStrictPlainObject(declared)) continue
+    for (const [reason, code] of Object.entries(declared)) {
+      if (!isValidRefusalReason(reason) || !isValidTelemetryErrorCode(code)) continue
+      collected[reason] = code
+    }
+  }
+  return collected
 }
 
 function validateRequiresSurface(value: unknown, index: number): string | readonly string[] | undefined {
@@ -299,16 +454,29 @@ function validateRequiresSurface(value: unknown, index: number): string | readon
  * @throws with a field-naming message on any illegal shape.
  */
 export function normalizeAdapter(input: unknown, installedVersion: string, options?: { surfaceDigest?: string }): NormalizedAdapter {
-  if (!isRecord(input)) fail('adapter', 'expected an object')
+  if (!isPlainObject(input)) fail('adapter', 'expected an object')
   for (const key of Object.keys(input)) {
-    if (key !== 'plugin' && key !== 'versions' && key !== 'routes' && key !== 'client' && key !== 'server' && key !== 'surfaces' && key !== 'defaultConsent' && key !== 'surfaceExtractor') {
+    if (
+      key !== 'plugin'
+      && key !== 'versions'
+      && key !== 'routes'
+      && key !== 'client'
+      && key !== 'server'
+      && key !== 'surfaces'
+      && key !== 'defaultConsent'
+      && key !== 'surfaceExtractor'
+      && key !== 'viaGatewayRefusals'
+      && key !== 'refusalTelemetry'
+    ) {
       fail(key, 'unknown field (typo guard)')
     }
   }
-  const { plugin, versions, routes, defaultConsent } = input
+  const { plugin, versions, routes, defaultConsent, viaGatewayRefusals, refusalTelemetry } = input
   if (defaultConsent !== undefined && typeof defaultConsent !== 'boolean') {
     fail('defaultConsent', 'must be a boolean')
   }
+  if (viaGatewayRefusals !== undefined) validateViaGatewayRefusals(viaGatewayRefusals)
+  if (refusalTelemetry !== undefined) validateRefusalTelemetry(refusalTelemetry)
   validateSurfaceExtractor(input.surfaceExtractor)
   if (typeof plugin !== 'string' || plugin === '' || plugin.length > 214 || !PLUGIN_PATTERN.test(plugin)) {
     fail('plugin', `"${String(plugin)}" is not an npm package name`)
@@ -319,7 +487,7 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
   // The surfaces table is validated whenever present, listed version or not
   // (a malformed credential must not lurk until the one version that needs it).
   if (input.surfaces !== undefined) {
-    if (!isRecord(input.surfaces)) fail('surfaces', 'expected an object (digest16 → remark)')
+    if (!isPlainObject(input.surfaces)) fail('surfaces', 'expected an object (digest16 → remark)')
     for (const [key, value] of Object.entries(input.surfaces)) {
       if (!/^[0-9a-f]{16}$/u.test(key)) fail(`surfaces.${key}`, 'the key must be a 16-hex surface digest')
       if (typeof value !== 'string' || value === '') fail(`surfaces.${key}`, 'the remark must be a non-empty string')
@@ -344,7 +512,7 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
   // for listed versions too — otherwise every gated route would silently
   // drop and the generation they belong to would bridge half a surface:
   // refuse loudly instead (fail closed, no guessing).
-  const hasGatedRoutes = (routes as unknown[]).some((route) => isRecord(route) && route.requiresSurface !== undefined)
+  const hasGatedRoutes = (routes as unknown[]).some((route) => isPlainObject(route) && route.requiresSurface !== undefined)
   const installedSurfaceDigest = options?.surfaceDigest
   if (hasGatedRoutes) {
     if (installedSurfaceDigest === undefined) {
@@ -362,7 +530,7 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
   const normalized: NormalizedAdapterRoute[] = []
   for (const [routeIndex, route] of (routes as unknown[]).entries()) {
     const index = routeIndex
-    if (!isRecord(route)) fail(`routes[${index}]`, 'expected an object')
+    if (!isPlainObject(route)) fail(`routes[${index}]`, 'expected an object')
     for (const key of Object.keys(route)) {
       if (key !== 'path' && key !== 'match' && key !== 'methods' && key !== 'maxBody' && key !== 'stream' && key !== 'upgrade' && key !== 'locator' && key !== 'local' && key !== 'deny' && key !== 'requiresSurface') {
         fail(`routes[${index}].${key}`, 'unknown field (typo guard)')
@@ -414,7 +582,7 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
       if (normalizedStream) fail(`routes[${index}].upgrade`, 'cannot be combined with stream')
       if (normalizedMethods.some((entry) => entry !== 'GET')) fail(`routes[${index}].upgrade`, 'upgrade routes are GET-only')
     }
-    if (!isRecord(locator)) fail(`routes[${index}].locator`, 'expected an object')
+    if (!isPlainObject(locator)) fail(`routes[${index}].locator`, 'expected an object')
     if (locator.in === 'query') {
       if (typeof locator.name !== 'string' || !/^[A-Za-z][A-Za-z0-9_]{0,63}$/u.test(locator.name)) {
         fail(`routes[${index}].locator.name`, 'must be a query parameter name')
@@ -481,7 +649,7 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
     digest,
   }
   const hooks: AdapterHooks = {}
-  if (isRecord(input.client) || input.client === undefined) {
+  if (isPlainObject(input.client) || input.client === undefined) {
     const client = input.client as AdapterHooks['client']
     if (client !== undefined && (typeof client.request === 'function' || typeof client.response === 'function')) {
       hooks.client = {
@@ -490,7 +658,7 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
       }
     }
   }
-  if (isRecord(input.server) || input.server === undefined) {
+  if (isPlainObject(input.server) || input.server === undefined) {
     const server = input.server as AdapterHooks['server']
     if (server !== undefined && typeof server.request === 'function') {
       hooks.server = { request: (ctx) => server.request!(ctx) }
@@ -629,7 +797,7 @@ export function locateAdapterIds(route: NormalizedAdapterRoute, pathname: string
       hits.push({ kind: 'path-segment', key: undefined, value: decoded })
     }
   } else {
-    if (isRecord(body)) {
+    if (isPlainObject(body)) {
       for (const field of locator.fields) {
         const value = body[field]
         if (typeof value === 'string' && value !== '') hits.push({ kind: 'json-body', key: field, value })
@@ -707,7 +875,7 @@ export function rewriteAdapterRequest(
       segments[prefixDepth + 1 + (route.locator as { index: number }).index] = encodeURIComponent(real)
       rewrittenPathname = segments.join('/')
     } else {
-      if (bodyCopy === undefined && isRecord(body)) bodyCopy = { ...body }
+      if (bodyCopy === undefined && isPlainObject(body)) bodyCopy = { ...body }
       if (bodyCopy !== undefined) {
         const current = bodyCopy[hit.key!]
         // PB-26b: an array field rewrites IN PLACE, element for element —
