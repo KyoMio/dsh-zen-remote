@@ -1822,6 +1822,7 @@ function createImplicitLaunchState(clientId, ready) {
   }
   launchStates.set(launchId, state)
   if (!launchStateForId(currentLaunchId)) currentLaunchId = launchId
+  pruneLaunchStates()
   return state
 }
 function createAnonymousLaunchState() {
@@ -1865,12 +1866,21 @@ function launchIdForMessageEvent(event) {
   const sourceId = event && event.source && typeof event.source.id === 'string' ? event.source.id : ''
   if (explicit !== '') {
     const state = launchStateForId(explicit)
-    if (!state) return ''
-    if (sourceId !== '') {
-      if (state.clientId && state.clientId !== sourceId) return ''
-      if (!state.clientId) state.clientId = sourceId
+    if (state) {
+      if (sourceId !== '') {
+        if (state.clientId && state.clientId !== sourceId) return ''
+        if (!state.clientId) state.clientId = sourceId
+      }
+      return state.launchId
     }
-    return state.launchId
+    if (explicit.startsWith(SW_INSTANCE_ID + '-')) return ''
+    if (sourceId !== '') {
+      const byClient = findLaunchStateByClient(sourceId)
+      if (byClient) return byClient.launchId
+      return createImplicitLaunchState(sourceId, true).launchId
+    }
+    if (launchStates.size > 0) return ''
+    return createImplicitLaunchState('', true).launchId
   }
   if (sourceId !== '') {
     const byClient = findLaunchStateByClient(sourceId)
@@ -2354,13 +2364,15 @@ async function detectHostedOfflineMeta(preloadedMeta) {
   if (!meta) return null
   const statusUrl = sanitizeStatusUrl(meta.statusUrl)
   if (!statusUrl) return null
+  const lang = typeof meta.lang === 'string' ? meta.lang : ''
   const base = {
     reason: 'edge_outage',
     state: null,
     deviceName: null,
     lastSeenAt: null,
     checkedAt: null,
-    statusUrl
+    statusUrl,
+    lang
   }
   let timer = null
   try {
@@ -2385,7 +2397,7 @@ async function detectHostedOfflineMeta(preloadedMeta) {
     const deviceName = sanitizeDeviceName(data && data.deviceName !== undefined ? data.deviceName : root && root.deviceName)
     const lastSeenAt = sanitizeIsoDate(data && data.lastSeenAt !== undefined ? data.lastSeenAt : root && root.lastSeenAt)
     const checkedAt = sanitizeIsoDate(data && data.checkedAt !== undefined ? data.checkedAt : root && root.checkedAt)
-    return { reason, state, deviceName, lastSeenAt, checkedAt, statusUrl }
+    return { reason, state, deviceName, lastSeenAt, checkedAt, statusUrl, lang }
   } catch (e) {
     return base
   } finally {

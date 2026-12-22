@@ -41,6 +41,8 @@ import {
   upsertPairedServer,
 } from './state-store.js'
 
+const PROBE_CONCURRENCY = MAX_PAIRED_SERVERS
+
 export interface ServerNameEntry {
   entryId: string
   serverName: string
@@ -128,6 +130,7 @@ interface PoolEntry {
   record: PairedServerRecord
   client: RelayClient
   unsubscribe: () => void
+  credentialEpoch: number
   virtual?: boolean
 }
 
@@ -173,6 +176,23 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
 
   const pool = new Map<string, PoolEntry>()
   const transientVirtuals = new Map<string, string | undefined>()
+  let activeProbes = 0
+  const probeWaiters: Array<(granted: boolean) => void> = []
+  const acquireProbeSlot = (): Promise<boolean> => {
+    if (activeProbes < PROBE_CONCURRENCY) {
+      activeProbes += 1
+      return Promise.resolve(true)
+    }
+    return new Promise<boolean>((resolve) => probeWaiters.push(resolve))
+  }
+  const releaseProbeSlot = (): void => {
+    const next = probeWaiters.shift()
+    if (next !== undefined) {
+      next(true)
+      return
+    }
+    activeProbes -= 1
+  }
 
   /** The handshake id a view should report: live handshake first, then the
    * persisted record (a fresh entry that never reached the server yet).
@@ -279,7 +299,7 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
   }
 
   const addEntry = (record: PairedServerRecord): void => {
-    const entry: PoolEntry = { record, client: createClientFor(record), unsubscribe: () => {} }
+    const entry: PoolEntry = { record, client: createClientFor(record), unsubscribe: () => {}, credentialEpoch: 0 }
     attach(entry)
     pool.set(record.id, entry)
     void entry.client.connect().catch(() => {})
@@ -339,6 +359,7 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
       const existing = pool.get(result.record.id)
       if (existing !== undefined) {
         existing.record = result.record
+        existing.credentialEpoch += 1
         // The getters read the swapped record per request; this both cancels
         // a pending retry wait and dials the new credentials immediately.
         existing.client.credentialsChanged()
@@ -384,6 +405,7 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
         record,
         client: createClientFor(record, input.fetchImpl, PEER_UPLOAD_RECOVERY_MARGIN_MS),
         unsubscribe: () => {},
+        credentialEpoch: 0,
         virtual: true,
       }
       attach(entry)
@@ -478,14 +500,37 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
     },
 
     async probeAndRestoreAll() {
+      const offlineEntries = [...pool.values()].filter((entry) => entry.client.state === 'offline')
+      if (offlineEntries.length === 0) return { reachable: false, reconnected: false }
       let reachable = false
       let reconnected = false
-      for (const entry of pool.values()) {
-        if (entry.client.state !== 'offline') continue
-        if (!(await entry.client.probeHealth())) continue
-        reachable = true
-        reconnected = entry.client.networkRestored() || reconnected
+      let nextIndex = 0
+      const workerCount = Math.min(PROBE_CONCURRENCY, offlineEntries.length)
+      const runWorker = async (): Promise<void> => {
+        while (nextIndex < offlineEntries.length) {
+          const entry = offlineEntries[nextIndex]
+          nextIndex += 1
+          if (entry === undefined) return
+          const epochBefore = entry.credentialEpoch
+          const isCurrent = (): boolean =>
+            pool.get(entry.record.id) === entry &&
+            entry.client.state === 'offline' &&
+            entry.credentialEpoch === epochBefore
+          if (!isCurrent()) continue
+          const granted = await acquireProbeSlot()
+          if (!granted) return
+          try {
+            if (!isCurrent()) continue
+            if (!(await entry.client.probeHealth())) continue
+            if (!isCurrent()) continue
+            reachable = true
+            reconnected = entry.client.networkRestored() || reconnected
+          } finally {
+            releaseProbeSlot()
+          }
+        }
       }
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
       return { reachable, reconnected }
     },
 
@@ -500,6 +545,7 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
       }
       pool.clear()
       transientVirtuals.clear()
+      for (const waiter of probeWaiters.splice(0)) waiter(false)
     },
   }
 }

@@ -7,7 +7,8 @@
 # cordis.patch.yml 挂的就是这一行。
 #
 # 2.0.0 起整包只有这一行 insert：主入口（lib/index.js）读行配置里的
-# role，host（默认）就绪地加载网关与推送子插件，client 只挂远程部件。
+# role，host（默认）加载网关与推送子插件，client 只挂远程部件，peer 同时
+# 挂载服务与拨出两半并加入虚拟网络。
 # 不要照 1.x 的老例子把网关行、推送行再各挂一行（行 id 以 -gateway /
 # -push 结尾的那两行）——网关行拿不到主行的配置，两行会各拉起一个网关
 # 抢 3088 端口。升级上来还残留着旧行的话，loader 会打一条警告并跳过，
@@ -19,7 +20,7 @@
       name: dsh-zen-remote
       path: file:///ABSOLUTE_PATH/dsh-zen-remote/lib/index.js
       config:
-        role: host                # host（主服务端，默认）| client（子客户端）
+        role: host                # host（主服务端，默认）| client（子客户端）| peer（节点端虚拟组网）
         serverName: My-Mac        # 服务端显示名，出现在子客户端分组标题里（≤40 字）
         port: 3088                # 网关端口
         host: 127.0.0.1           # 网关监听地址
