@@ -4410,7 +4410,7 @@ test('⑳ network interface enumeration goes through src/network-interfaces.ts (
 // ---------------------------------------------------------------------------
 test('MF-123-1 adversarial spellings cannot skip the AST guardrail scans', () => {
   const escapedGatewayImport = scanLanGateServerReferences([
-    { file: 'src/example-gateway.ts', text: "import './lan-gate-\\u0073erver.cjs'\n" },
+    { file: EXAMPLE_STORE_FILE, text: "import './lan-gate-\\u0073erver.cjs'\n" },
   ])
   assert.equal(escapedGatewayImport.length, 1, `漏检转义导入：${JSON.stringify(escapedGatewayImport)}`)
 
