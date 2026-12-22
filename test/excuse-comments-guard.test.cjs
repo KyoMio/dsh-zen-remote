@@ -205,6 +205,79 @@ test('正则字面量紧跟块注释或行注释不被词法吞没（/foo//*\\nT
   assert.equal(blockAfterRegexFlags[0].line, 1)
 })
 
+test('比较运算符紧跟行注释（`1 <// TODO`）在 JS/TS 各扩展名下都命中', async () => {
+  const { scanSource } = await loadScanner()
+  for (const rel of ['foo.ts', 'foo.mts', 'foo.js', 'foo.cjs', 'foo.mjs']) {
+    const todo = scanSource(rel, 'const x = 1 <// TODO\n2\n')
+    assert.equal(
+      todo.length,
+      1,
+      `${rel} 应命中 <// TODO，实际：${JSON.stringify(todo)}`,
+    )
+    assert.equal(todo[0].rule, 'excuse-comment')
+    assert.equal(todo[0].line, 1)
+
+    const ignored = scanSource(rel, 'const x = 1 <// @ts-ignore\n2\n')
+    assert.equal(ignored.length, 1, `${rel} 应命中 <// @ts-ignore`)
+    assert.equal(ignored[0].rule, 'ts-suppression')
+    assert.equal(ignored[0].line, 1)
+
+    const eslint = scanSource(rel, 'const x = 1 <// eslint-disable\n2\n')
+    assert.equal(eslint.length, 1, `${rel} 应命中 <// eslint-disable`)
+    assert.equal(eslint[0].rule, 'dead-eslint-disable')
+    assert.equal(eslint[0].line, 1)
+
+    const site = scanSource(rel, 'const x = 1 <// production-site.example\n2\n')
+    assert.equal(site.length, 1, `${rel} 应命中 <// 站点词`)
+    assert.equal(site[0].rule, 'production-site-term')
+    assert.equal(site[0].line, 1)
+  }
+})
+
+test('注释紧邻合法正则与伪字符串边界：不能吞掉行注释也不能把正则内容当注释', async () => {
+  const { scanSource } = await loadScanner()
+  const allExtensions = ['foo.ts', 'foo.mts', 'foo.cts', 'foo.js', 'foo.cjs', 'foo.mjs', 'foo.tsx', 'foo.jsx']
+  for (const rel of allExtensions) {
+    // 块注释的尾斜杠不属于后面的正则；行注释必须被识别。
+    const commentAfterRegex = scanSource(rel, "const re = /* note *//'/; // TODO\n")
+    assert.equal(
+      commentAfterRegex.length,
+      1,
+      `${rel} 应命中紧跟合法正则的行注释，实际：${JSON.stringify(commentAfterRegex)}`,
+    )
+    assert.equal(commentAfterRegex[0].rule, 'excuse-comment')
+    assert.equal(commentAfterRegex[0].line, 1)
+
+    // 正则内部 `[//]` 的双斜线不是注释。
+    const regexContent = scanSource(rel, 'const re = /* note *//[//]TODO/;\n')
+    assert.equal(regexContent.length, 0, `${rel} 不应把正则内部当注释：${JSON.stringify(regexContent)}`)
+  }
+  for (const rel of ['foo.ts', 'foo.mts', 'foo.js', 'foo.cjs', 'foo.mjs']) {
+    // 非 JSX 扩展名不得按 JSX 解析，字符串里的斜线/引号不能把后续 TODO 吞掉。
+    const pseudoString = scanSource(rel, 'const x = 1 <// see "a/b" TODO\n2;\n')
+    assert.equal(pseudoString.length, 1, `${rel} 应命中伪字符串场景下的 TODO：${JSON.stringify(pseudoString)}`)
+    assert.equal(pseudoString[0].rule, 'excuse-comment')
+    assert.equal(pseudoString[0].line, 1)
+  }
+})
+
+test('JS 扩展名中的尖括号与正则边界：不误判为泛型参数也不把正则内容当注释', async () => {
+  const { scanSource } = await loadScanner()
+  for (const rel of ['foo.js', 'foo.cjs', 'foo.mjs']) {
+    const commentAfterRegex = scanSource(rel, "const x = [0 < 1, 2 > /'/.source.length]; // TODO\n")
+    assert.equal(
+      commentAfterRegex.length,
+      1,
+      `${rel} 应命中数组比较后的行注释：${JSON.stringify(commentAfterRegex)}`,
+    )
+    assert.equal(commentAfterRegex[0].rule, 'excuse-comment')
+    assert.equal(commentAfterRegex[0].line, 1)
+
+    const regexContent = scanSource(rel, 'const x = [0 < 1, 2 > /[//]TODO/.source.length];\n')
+    assert.equal(regexContent.length, 0, `${rel} 不应把正则内部当注释：${JSON.stringify(regexContent)}`)
+  }
+})
+
 test('嵌套花括号回归：JSX 属性内箭头函数块不提前弹出 code 模式', async () => {
   const { scanSource } = await loadScanner()
   const src = [

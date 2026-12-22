@@ -67,7 +67,7 @@ function scriptKindForPath(fileName, jsxFallback) {
 }
 
 function parseSourceFile(fileName, src, jsxFallback = false) {
-  return ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, false, scriptKindForPath(fileName, jsxFallback));
+  return ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, scriptKindForPath(fileName, jsxFallback));
 }
 
 function isCssTemplateModule(rel) {
@@ -84,59 +84,46 @@ function templateChunkBounds(node, sf, src) {
 }
 
 function extractJsCommentsFromSourceFile(sf, src) {
-  const opaqueRanges = [];
+  const ranges = new Map();
+  const protectedRanges = [];
+  const addRanges = (list) => {
+    if (!list) return;
+    for (const range of list) ranges.set(range.pos, range);
+  };
   const protect = (start, end) => {
-    if (start < end) opaqueRanges.push([start, end]);
+    if (start < end) protectedRanges.push([start, end]);
   };
   const visit = (node) => {
     if (ts.isJsxText(node)) {
-      protect(node.pos, node.end);
+      protect(node.getStart(sf), node.end);
+    } else if (ts.isStringLiteral(node)) {
+      protect(node.getStart(sf) + 1, node.end - 1);
     } else if (
-      ts.isStringLiteral(node)
-      || ts.isNoSubstitutionTemplateLiteral(node)
+      ts.isNoSubstitutionTemplateLiteral(node)
       || ts.isTemplateHead(node)
       || ts.isTemplateMiddle(node)
       || ts.isTemplateTail(node)
-      || node.kind === ts.SyntaxKind.RegularExpressionLiteral
     ) {
-      // Protect the full literal token including delimiters so adjacent comments
-      // (such as `/foo//*\nTODO\n*/` or `/foo///TODO`) start cleanly at `node.end`.
-      protect(node.getStart(sf), node.end);
+      const bounds = templateChunkBounds(node, sf, src);
+      if (bounds) protect(bounds[0], bounds[1]);
+    } else if (node.kind === ts.SyntaxKind.RegularExpressionLiteral) {
+      protect(node.getStart(sf) + 1, node.end - 1);
     }
-    ts.forEachChild(node, visit);
+    addRanges(ts.getLeadingCommentRanges(src, node.pos));
+    addRanges(ts.getTrailingCommentRanges(src, node.end));
+    for (const child of node.getChildren(sf)) visit(child);
   };
-  ts.forEachChild(sf, visit);
-  if (opaqueRanges.length > 1) opaqueRanges.sort((a, b) => a[0] - b[0]);
-
-  const scanner = ts.createScanner(ts.ScriptTarget.Latest, false, sf.languageVariant);
+  visit(sf);
+  const isProtected = (pos) => protectedRanges.some(([start, end]) => pos >= start && pos < end);
   const out = [];
-  const scanGap = (gapStart, gapEnd) => {
-    if (gapStart >= gapEnd) return;
-    const nextLine = src.indexOf('//', gapStart);
-    const nextBlock = src.indexOf('/*', gapStart);
-    if ((nextLine === -1 || nextLine >= gapEnd) && (nextBlock === -1 || nextBlock >= gapEnd)) return;
-    scanner.setText(src, gapStart, gapEnd - gapStart);
-    while (true) {
-      const token = scanner.scan();
-      if (token === ts.SyntaxKind.EndOfFileToken) break;
-      if (token === ts.SyntaxKind.SingleLineCommentTrivia || token === ts.SyntaxKind.MultiLineCommentTrivia) {
-        const pos = scanner.getTokenPos();
-        const end = scanner.getTextPos();
-        const isBlock = token === ts.SyntaxKind.MultiLineCommentTrivia;
-        const text = src.slice(pos + 2, isBlock ? end - 2 : end);
-        const startLine = sf.getLineAndCharacterOfPosition(pos).line + 1;
-        const endLine = sf.getLineAndCharacterOfPosition(Math.max(pos, end - 1)).line + 1;
-        out.push({ kind: isBlock ? 'block' : 'line', startLine, endLine, text });
-      }
-    }
-  };
-
-  let cursor = 0;
-  for (const [start, end] of opaqueRanges) {
-    if (start > cursor) scanGap(cursor, start);
-    if (end > cursor) cursor = end;
+  for (const range of [...ranges.values()].sort((a, b) => a.pos - b.pos)) {
+    if (isProtected(range.pos)) continue;
+    const isBlock = range.kind === ts.SyntaxKind.MultiLineCommentTrivia;
+    const text = src.slice(range.pos + 2, isBlock ? range.end - 2 : range.end);
+    const startLine = sf.getLineAndCharacterOfPosition(range.pos).line + 1;
+    const endLine = sf.getLineAndCharacterOfPosition(Math.max(range.pos, range.end - 1)).line + 1;
+    out.push({ kind: isBlock ? 'block' : 'line', startLine, endLine, text });
   }
-  if (cursor < src.length) scanGap(cursor, src.length);
   return out;
 }
 
