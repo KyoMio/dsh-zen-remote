@@ -1795,11 +1795,20 @@ function servePwaAsset(req, res) {
   if (rel === 'sw.js') {
     // Keep the first offline navigation usable even if precaching failed.
     const offline = readPwaText('offline.html')
-    body = Buffer.from(body.toString('utf8').replace("const OFFLINE_TEMPLATE = ''", () =>
-      'const OFFLINE_TEMPLATE = ' + JSON.stringify(offline)))
+    body = Buffer.from(body.toString('utf8')
+      .replace("const OFFLINE_TEMPLATE = ''", () => 'const OFFLINE_TEMPLATE = ' + JSON.stringify(offline))
+      .replace("const INJECT_SCRIPT_PATH = ''", () => 'const INJECT_SCRIPT_PATH = ' + JSON.stringify(INJECT_JS_URL)))
   }
   const ext = path.extname(abs).toLowerCase()
-  const headers = { 'Content-Type': PWA_FILE_TYPES[ext] || 'application/octet-stream', 'Cache-Control': 'no-cache' }
+  let cacheControl = 'no-cache'
+  if (rel === 'inject.js') {
+    let versionParam = ''
+    try { versionParam = new URL(req.url || '/pwa/inject.js', 'http://x').searchParams.get('v') || '' } catch (e) {}
+    if (versionParam && versionParam === hashText(body.toString('utf8')).slice(0, 12)) {
+      cacheControl = 'public, max-age=31536000, immutable'
+    }
+  }
+  const headers = { 'Content-Type': PWA_FILE_TYPES[ext] || 'application/octet-stream', 'Cache-Control': cacheControl }
   // sw.js is served from /pwa/ but must control the whole app (scope "/",
   // matching start_url). This header is what lets a worker ask for a scope
   // wider than its own script directory — paired with { scope: '/' } on the
@@ -1881,6 +1890,43 @@ const UUID_POLYFILL = 'if(!window.crypto||!window.crypto.randomUUID){window.cryp
 function injectDeviceAttr(html, kind) { if (!kind) return html; var m = html.match(/<html[^>]*/i); if (!m) return html; return html.slice(0, m.index) + m[0] + ' data-lan-device="' + kind + '"' + html.slice(m.index + m[0].length) }
 function readPwaText(name) { try { return fs.readFileSync(path.join(PWA_DIR, name), 'utf8') } catch (e) { return '' } }
 const INJECT_JS = readPwaText('inject.js')
+const INJECT_JS_HASH = hashText(INJECT_JS).slice(0, 12)
+const INJECT_JS_URL = '/pwa/inject.js?v=' + INJECT_JS_HASH
+const PWA_INJECT_SCRIPT_RE = /^(?:\.\/|\/)?pwa\/inject\.js(?:\?v=[A-Za-z0-9_-]{8,64})?$/
+const PWA_INLINE_BOOTSTRAP = '(function(){' +
+  '"use strict";' +
+  'var p=window.__DSH_PWA__||(window.__DSH_PWA__={});' +
+  'if(!p._installListenersBound&&typeof window.addEventListener==="function"){' +
+    'p._installListenersBound=true;' +
+    'window.addEventListener("beforeinstallprompt",function(e){if(e&&typeof e.preventDefault==="function")e.preventDefault();p.deferredInstallPrompt=e;window.dispatchEvent(new CustomEvent("dsh-pwa:install-prompt-ready"))});' +
+    'window.addEventListener("appinstalled",function(){p.deferredInstallPrompt=null;window.dispatchEvent(new CustomEvent("dsh-pwa:app-installed"))});' +
+  '}' +
+  'var isNonDesktop=typeof document!=="undefined"&&document.documentElement&&typeof document.documentElement.getAttribute==="function"&&document.documentElement.getAttribute("data-lan-device") !== \'desktop\';' +
+  'if(isNonDesktop&&typeof window.fetch==="function"&&typeof window.Response==="function"){' +
+    'var origFetch=window.fetch.bind(window);' +
+    'var prefetchPromise=origFetch(\'/api/session/list\',{method:"POST",priority:"high",credentials:"same-origin",headers:{"Content-Type":"application/json"},body:JSON.stringify({type:"client-request",rpcId:"dsh-boot-prefetch-session-list",method:"session/list",payload:{args:{_request:{}}}})}).then(function(res){if(!res||!res.ok)return null;var ct=res.headers?String(res.headers.get("content-type")||"").toLowerCase():"";if(ct.indexOf("application/json")===-1)return null;return res.json()}).then(function(data){return data&&data.type==="server-response"&&data.result&&data.result.ok?data:null}).catch(function(){return null});' +
+    'var sessionListPrefetch={expiresAt:Date.now()+15000,promise:prefetchPromise};' +
+    'function consumeSessionListPrefetch(input,init){' +
+      'if(!sessionListPrefetch)return null;' +
+      'if(Date.now()>sessionListPrefetch.expiresAt){sessionListPrefetch=null;return null}' +
+      'var u=typeof input==="string"?input:(input&&input.url?input.url:"");' +
+      'var parsed;try{parsed=new URL(u,window.location.origin)}catch(e){return null}' +
+      'if(parsed.origin!==window.location.origin||parsed.pathname!=="/api/session/list")return null;' +
+      'var method=String((init&&init.method)||(input&&input.method)||"GET").toUpperCase();' +
+      'if(method!=="POST")return null;' +
+      'var rawBody=init&&typeof init.body==="string"?init.body:"";' +
+      'if(!rawBody)return null;' +
+      'var reqBody;try{reqBody=JSON.parse(rawBody)}catch(e){return null}' +
+      'if(!reqBody||reqBody.type!=="client-request"||reqBody.method!=="session/list"||typeof reqBody.rpcId!=="string")return null;' +
+      'var args=reqBody.payload&&reqBody.payload.args;' +
+      'if(!args||!args._request||typeof args._request!=="object"||Object.keys(args._request).length!==0)return null;' +
+      'var entry=sessionListPrefetch;sessionListPrefetch=null;' +
+      'return entry.promise.then(function(data){if(data){return new Response(JSON.stringify(Object.assign({},data,{rpcId:reqBody.rpcId})),{status:200,headers:{"Content-Type":"application/json"}})}return origFetch(input,init)})' +
+    '}' +
+    'p.consumeSessionListPrefetch=consumeSessionListPrefetch;' +
+    'window.fetch=function(input,init){var prefetched=consumeSessionListPrefetch(input,init);if(prefetched)return prefetched;return origFetch(input,init)}' +
+  '}' +
+'})();'
 
 // NOTE (2026-08-17): this used to be where an inline `DEVICE_CSS` <style>
 // block lived, injected into every response ahead of pwa/app.css. It is GONE
@@ -2182,19 +2228,20 @@ function bootShellScript(lang) {
     'var CO=' + copyJson + ';' +
     'var msg=document.getElementById("dsh-zen-boot-msg");' +
     'var btn=null;try{if(typeof el.querySelector==="function")btn=el.querySelector("[data-act=retry]")}catch(e){}' +
-    'var state="starting",retrying=false,resetTimer=null;' +
+    'var state="starting",retrying=false,resetTimer=null,slowTimer=null,obs=null,disposed=false;' +
     'var STATES={starting:{text:null,action:false,disabled:false},slow:{text:CO.slow,action:true,disabled:false},retrying:{text:CO.retrying,action:true,disabled:true},issue:{text:null,action:true,disabled:false}};' +
     'function setAttr(n,v){try{if(typeof el.setAttribute==="function")el.setAttribute(n,v)}catch(e){}}' +
-    'function apply(next){state=next;var def=STATES[next]||STATES.starting;var text=def.text;if(text&&msg&&typeof msg.textContent==="string"&&msg.textContent!==text)msg.textContent=text;if(typeof el.setAttribute==="function")el.setAttribute("data-state",next);if(btn){btn.hidden=!def.action;btn.disabled=Boolean(def.disabled);if(def.action&&typeof btn.textContent==="string"){var label=next==="retrying"?CO.retrying:CO.retry;if(btn.textContent!==label)btn.textContent=label}}}' +
-    'function scheduleReset(){if(typeof setTimeout!=="function")return;resetTimer=setTimeout(function(){resetTimer=null;retrying=false;if(btn)btn.disabled=false;apply("slow");if(msg)msg.textContent=CO.stillUnreachable},6000)}' +
-    'function retry(){if(retrying)return;retrying=true;apply("retrying");try{if(typeof location!=="undefined"&&typeof location.replace==="function")location.replace("/?__dsh_pwa_retry=1")}catch(e){}scheduleReset()}' +
+    'function apply(next){if(disposed)return;state=next;var def=STATES[next]||STATES.starting;var text=def.text;if(text&&msg&&typeof msg.textContent==="string"&&msg.textContent!==text)msg.textContent=text;if(typeof el.setAttribute==="function")el.setAttribute("data-state",next);if(btn){btn.hidden=!def.action;btn.disabled=Boolean(def.disabled);if(def.action&&typeof btn.textContent==="string"){var label=next==="retrying"?CO.retrying:CO.retry;if(btn.textContent!==label)btn.textContent=label}}}' +
+    'function scheduleReset(){if(disposed||typeof setTimeout!=="function")return;resetTimer=setTimeout(function(){resetTimer=null;if(disposed)return;retrying=false;if(btn)btn.disabled=false;apply("slow");if(msg)msg.textContent=CO.stillUnreachable},6000)}' +
+    'function retry(){if(disposed||retrying)return;retrying=true;apply("retrying");try{if(typeof location!=="undefined"&&typeof location.replace==="function")location.replace("/?__dsh_pwa_retry=1")}catch(e){}scheduleReset()}' +
     'if(btn&&typeof btn.addEventListener==="function")btn.addEventListener("click",retry);' +
-    'if(typeof setTimeout==="function"){setTimeout(function(){if(state==="starting")apply("slow")},12000)}' +
+    'if(typeof setTimeout==="function"){slowTimer=setTimeout(function(){slowTimer=null;if(!disposed&&state==="starting")apply("slow")},12000)}' +
+    'if(pwa)pwa._disposeBootFallback=function(){if(disposed)return;disposed=true;if(slowTimer!==null&&typeof clearTimeout==="function"){clearTimeout(slowTimer);slowTimer=null}if(resetTimer!==null&&typeof clearTimeout==="function"){clearTimeout(resetTimer);resetTimer=null}if(obs){obs.disconnect();obs=null}if(btn&&typeof btn.removeEventListener==="function")btn.removeEventListener("click",retry)};' +
     'function applyLaunchMeta(m){if(!m)return;if(m.cache)setAttr("data-zr-cache",String(m.cache));var t=m.serverTiming||m.server_timing||"";if(t)setAttr("data-zr-timing",String(t));if(m.edge!==undefined)setAttr("data-zr-edge",String(m.edge||""));if(m.home!==undefined)setAttr("data-zr-home",String(m.home||""));if(m.path)setAttr("data-zr-path",String(m.path))}' +
     'if(typeof navigator!=="undefined"&&navigator.serviceWorker&&typeof navigator.serviceWorker.addEventListener==="function"){navigator.serviceWorker.addEventListener("message",function(ev){var d=ev&&ev.data;if(d&&d.type==="dsh-pwa-launch-meta")applyLaunchMeta(d)})}' +
-    'function start(){var root=document.getElementById("root"),obs;' +
-    'function check(){if(root&&(!root.childElementCount||(root.childElementCount===1&&root.firstElementChild&&root.firstElementChild.hasAttribute&&root.firstElementChild.hasAttribute("data-dsh-boot"))))return;' +
-    'if(resetTimer!==null&&typeof clearTimeout==="function")clearTimeout(resetTimer);if(obs)obs.disconnect();if(el.parentNode)el.parentNode.removeChild(el)}' +
+    'function start(){if(disposed)return;var root=document.getElementById("root");' +
+    'function check(){if(disposed)return;if(root&&(!root.childElementCount||(root.childElementCount===1&&root.firstElementChild&&root.firstElementChild.hasAttribute&&root.firstElementChild.hasAttribute("data-dsh-boot"))))return;' +
+    'if(slowTimer!==null&&typeof clearTimeout==="function"){clearTimeout(slowTimer);slowTimer=null}if(resetTimer!==null&&typeof clearTimeout==="function"){clearTimeout(resetTimer);resetTimer=null}if(obs){obs.disconnect();obs=null}if(el.parentNode)el.parentNode.removeChild(el)}' +
     'if(root&&typeof MutationObserver==="function"){obs=new MutationObserver(check);obs.observe(root,{childList:true,subtree:true,attributes:true})}check()}' +
     'if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",start);else start()' +
     '})()</script>'
@@ -2335,11 +2382,10 @@ function pwaBoot(lang, viaGateway) {
   var vapidPub = state.vapid && state.vapid.publicKey ? state.vapid.publicKey : ''
   return '<script>window.__DSH_PWA__={vapid:"' + esc(vapidPub) + '",lang:"' + lang + '"' + hostedPart +
     '};window.__DSH_PWA__.vapidSubjectStatus="' + vapidSubjectStatus() + '"' +
-    ';window.__DSH_PWA__.viaGateway=' + (viaGateway === true ? 'true' : 'false') + ';' + INJECT_JS + '</script>'
+    ';window.__DSH_PWA__.viaGateway=' + (viaGateway === true ? 'true' : 'false') + ';' + PWA_INLINE_BOOTSTRAP + '</script>'
 }
 
 function injectHtml(html, kind, lang, manifestHref, pathContext, viaGateway) {
-  try { rememberBootManifestFromHtml(html) } catch (e) {}
   html = injectDeviceAttr(html, kind)
   if (kind !== 'desktop') html = coverViewport(html)
   html = stripExistingManifestLink(html)
@@ -2360,14 +2406,17 @@ function injectHtml(html, kind, lang, manifestHref, pathContext, viaGateway) {
   const manifestTag = manifestHref ? ('<link rel="manifest" href="' + esc(manifestHref) + '">') : MANIFEST_LINK
   const head = html.slice(headInsert, headTail)
   // Start the authenticated catalog read before the large DSH batches can
-  // occupy the tunnel. Leave the host's metadata and stylesheet order intact.
+  // occupy the tunnel. Keep only the tiny inline bootstrap ahead of head assets
+  // and defer the full external PWA runtime after head asset links.
   const firstAsset = kind === 'desktop' || !SPA_ROOT_RE.test(html) ? -1 :
     firstLaunchAssetIndex(head)
   const boot = '<script>' + UUID_POLYFILL + '</script>' + pwaBoot(lang, viaGateway)
-  const links = FAVICON_LINK + manifestTag + THEME_META + APPLE_META + APPLE_TOUCH +
-    '<link rel="stylesheet" href="/pwa/app.css">'
-  const content = firstAsset < 0 ? head + links + boot :
-    head.slice(0, firstAsset) + boot + head.slice(firstAsset) + links
+  const appCss = '<link rel="preload" href="/pwa/app.css" as="style" onload="this.onload=null;this.rel=\'stylesheet\'">' +
+    '<noscript><link rel="stylesheet" href="/pwa/app.css"></noscript>'
+  const injectScript = '<script defer src="' + INJECT_JS_URL + '"></script>'
+  const links = FAVICON_LINK + manifestTag + THEME_META + APPLE_META + APPLE_TOUCH + appCss
+  const content = firstAsset < 0 ? head + links + boot + injectScript :
+    head.slice(0, firstAsset) + boot + head.slice(firstAsset) + links + injectScript
   html = html.slice(0, headInsert) + content + html.slice(headTail)
   return kind === 'desktop' ? html : injectBootShell(html, lang, pathContext)
 }
@@ -2907,6 +2956,18 @@ function hashText(value) {
   return crypto.createHash('sha256').update(String(value || '')).digest('base64')
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
+function extractBootGraphFromScriptText(scriptText) {
+  try {
+    var text = String(scriptText || '')
+    var marker = /globalThis\[\s*["']__DSH_BOOT__["']\s*\]\s*=\s*/.exec(text)
+    if (!marker) return null
+    var raw = text.slice(marker.index + marker[0].length).trim()
+    if (!raw || raw.charAt(0) !== '{') return null
+    var graph = JSON.parse(raw)
+    if (!graph || typeof graph !== 'object' || !Array.isArray(graph.entries) || !Array.isArray(graph.batches)) return null
+    return graph
+  } catch (e) { return null }
+}
 function extractBootGraphFromHtml(html) {
   try {
     var text = String(html || '')
@@ -2915,15 +2976,10 @@ function extractBootGraphFromHtml(html) {
     var start = marker.index + marker[0].length
     var end = text.indexOf('</script>', start)
     if (end < 0) return null
-    var raw = text.slice(start, end).trim()
-    if (!raw || raw.charAt(0) !== '{') return null
-    var graph = JSON.parse(raw)
-    if (!graph || typeof graph !== 'object' || !Array.isArray(graph.entries) || !Array.isArray(graph.batches)) return null
-    return graph
+    return extractBootGraphFromScriptText(text.slice(marker.index, end))
   } catch (e) { return null }
 }
-function bootGraphSignatureFromHtml(html) {
-  var graph = extractBootGraphFromHtml(html)
+function bootGraphSignatureFromGraph(graph) {
   if (!graph) return null
   var entries = []
   for (var i = 0; i < graph.entries.length; i++) {
@@ -2951,8 +3007,11 @@ function bootGraphSignatureFromHtml(html) {
     batches: batches
   })
 }
+function bootGraphSignatureFromHtml(html) {
+  return bootGraphSignatureFromGraph(extractBootGraphFromHtml(html))
+}
 function pwaBootDigest(lang, viaGateway) {
-  return hashText(pwaBoot(lang, viaGateway))
+  return hashText(pwaBoot(lang, viaGateway) + '\0' + INJECT_JS_HASH)
 }
 function readHtmlAttr(attrs, name) {
   var text = String(attrs || '')
@@ -2998,28 +3057,101 @@ function isValidLaunchSuffix(suffix) {
   if (!m) return false
   return /^\s*(?:<\/html\s*>\s*)?$/i.test(rest.slice(m[0].length))
 }
+// Single-pass HTML metadata extraction: validates launch structure, extracts
+// the __DSH_BOOT__ graph + manifest, and computes the launch signature / ETag
+// in one eachHtmlTag scan instead of four separate full-document passes.
+function analyzeLaunchHtml(html, bootDigest) {
+  if (typeof html !== 'string' || html === '') {
+    return { bootSig: null, manifest: null, hasSpaRoot: false, structureValid: false, signature: null, etag: null }
+  }
+  var hasBootShell = false
+  var hasSpaRoot = false
+  var hasEntry = false
+  var invalidScript = false
+  var bootGraph = null
+  var identities = []
+  var inline = []
+  eachHtmlTag(html, function (tagName, attrs, tag) {
+    if (tagName === 'div') {
+      var id = readHtmlAttr(attrs, 'id')
+      if (id === 'dsh-zen-boot') hasBootShell = true
+      else if (id === 'root') hasSpaRoot = true
+      return
+    }
+    if (tagName === 'script') {
+      if (tag.closeStart < 0) {
+        invalidScript = true
+      } else {
+        var scriptText = html.slice(tag.end, tag.closeStart)
+        inline.push(hashText(scriptText))
+        if (!bootGraph && scriptText.indexOf('__DSH_BOOT__') !== -1) {
+          bootGraph = extractBootGraphFromScriptText(scriptText)
+        }
+      }
+      var src = decodeHtmlAttr(readHtmlAttr(attrs, 'src'))
+      if (!src) return
+      identities.push('script:' + normalizeRouteKey(src))
+      if (invalidScript) return
+      var type = readHtmlAttr(attrs, 'type').toLowerCase()
+      var isEntry = type === 'module' && /^(?:\.\/|\/)?assets\/index-[\w-]+\.js$/.test(src)
+      var isBootstrap = /^(?:\.\/|\/)?plugins\/\?\?@deepseek-ai\/dsh-client-modules\/client\.js&rev=[A-Za-z0-9._-]{1,128}$/i.test(src)
+      var isPwaInject = PWA_INJECT_SCRIPT_RE.test(src)
+      if (!isEntry && !isBootstrap && !isPwaInject) { invalidScript = true; return }
+      if (isEntry) hasEntry = true
+      return
+    }
+    if (tagName !== 'link') return
+    var rel = readHtmlAttr(attrs, 'rel').toLowerCase()
+    var as = readHtmlAttr(attrs, 'as').toLowerCase()
+    var href = decodeHtmlAttr(readHtmlAttr(attrs, 'href'))
+    if (!href) return
+    var isPreload = rel.indexOf('preload') !== -1 || rel.indexOf('modulepreload') !== -1
+    var isStyle = rel.indexOf('stylesheet') !== -1 || as === 'style'
+    if (!isPreload && !isStyle && as !== 'script') return
+    identities.push('link:' + rel + ':' + as + ':' + normalizeRouteKey(href))
+  })
+  var bootSig = bootGraph ? bootGraphSignatureFromGraph(bootGraph) : null
+  var manifest = bootGraph ? parseBootManifestFromGraph(bootGraph) : null
+  var bodyEnd = uniqueLaunchBodyCloseIndex(html)
+  var suffixValid = bodyEnd >= 0 && isValidLaunchSuffix(html.slice(bodyEnd))
+  var structureValid = hasBootShell && hasSpaRoot && suffixValid && !invalidScript && hasEntry && Boolean(bootSig) && Boolean(manifest)
+  var signature = structureValid ? JSON.stringify({
+    identities: identities,
+    inline: inline,
+    boot: bootSig,
+    pwaBoot: bootDigest
+  }) : null
+  var etag = signature ? weakEtagForSignature(signature) : null
+  return { bootSig: bootSig, manifest: manifest, hasSpaRoot: hasSpaRoot, structureValid: structureValid, signature: signature, etag: etag }
+}
 function isLaunchStructureValid(html) {
   if (typeof html !== 'string' || html === '') return false
-  if (html.indexOf('id="dsh-zen-boot"') === -1) return false
   var bodyEnd = uniqueLaunchBodyCloseIndex(html)
-  if (bodyEnd < 0) return false
-  var suffix = html.slice(bodyEnd)
-  if (!isValidLaunchSuffix(suffix)) return false
-  if (!SPA_ROOT_RE.test(html)) return false
+  if (bodyEnd < 0 || !isValidLaunchSuffix(html.slice(bodyEnd))) return false
+  var hasBootShell = false
+  var hasSpaRoot = false
   var hasEntry = false
   var invalid = false
   eachHtmlTag(html, function (tagName, attrs, tag) {
-    if (invalid || tagName !== 'script') return
+    if (invalid) return
+    if (tagName === 'div') {
+      var id = readHtmlAttr(attrs, 'id')
+      if (id === 'dsh-zen-boot') hasBootShell = true
+      else if (id === 'root') hasSpaRoot = true
+      return
+    }
+    if (tagName !== 'script') return
     if (tag.closeStart < 0) { invalid = true; return }
     var src = decodeHtmlAttr(readHtmlAttr(attrs, 'src'))
     if (!src) return
     var type = readHtmlAttr(attrs, 'type').toLowerCase()
     var isEntry = type === 'module' && /^(?:\.\/|\/)?assets\/index-[\w-]+\.js$/.test(src)
     var isBootstrap = /^(?:\.\/|\/)?plugins\/\?\?@deepseek-ai\/dsh-client-modules\/client\.js&rev=[A-Za-z0-9._-]{1,128}$/i.test(src)
-    if (!isEntry && !isBootstrap) { invalid = true; return }
+    var isPwaInject = PWA_INJECT_SCRIPT_RE.test(src)
+    if (!isEntry && !isBootstrap && !isPwaInject) { invalid = true; return }
     if (isEntry) hasEntry = true
   })
-  return !invalid && hasEntry
+  return !invalid && hasBootShell && hasSpaRoot && hasEntry
 }
 function launchSignatureFromHtml(html, bootSig, bootDigest) {
   var text = String(html || '')
@@ -3111,8 +3243,7 @@ function normalizeRouteKey(rawUrl) {
     return parsed.pathname + parsed.search
   } catch (e) { return '' }
 }
-function parseBootManifestFromHtml(html) {
-  var graph = extractBootGraphFromHtml(html)
+function parseBootManifestFromGraph(graph) {
   if (!graph) return null
   var entries = new Map()
   for (var i = 0; i < graph.entries.length; i++) {
@@ -3148,11 +3279,16 @@ function parseBootManifestFromHtml(html) {
   })
   return { rev: typeof graph.rev === 'string' ? graph.rev : '', entries: entries, batches: batches, singles: singles }
 }
-function rememberBootManifestFromHtml(html) {
-  var parsed = parseBootManifestFromHtml(html)
+function parseBootManifestFromHtml(html) {
+  return parseBootManifestFromGraph(extractBootGraphFromHtml(html))
+}
+function rememberBootManifest(parsed, hasSpaRoot) {
   if (parsed) bootManifest = parsed
-  else if (SPA_ROOT_RE.test(String(html || ''))) bootManifest = null
+  else if (hasSpaRoot) bootManifest = null
   return parsed
+}
+function rememberBootManifestFromHtml(html) {
+  return rememberBootManifest(parseBootManifestFromHtml(html), SPA_ROOT_RE.test(String(html || '')))
 }
 function resolveComboEntriesForRequest(reqUrl) {
   if (!bootManifest) return null
@@ -3791,11 +3927,9 @@ function sendUpstreamResponse(req, res, device, upRes, extraSetCookies) {
           : ''
         var lang = langOf(req)
         var html = injectHtml(Buffer.concat(chunks).toString('utf8'), kind, lang, manifestHref, bootPathContextFromReq(req), viaGateway)
-        var bootSig = bootGraphSignatureFromHtml(html)
-        var structureValid = isLaunchStructureValid(html) && Boolean(bootSig) && Boolean(parseBootManifestFromHtml(html))
-        var etag = structureValid
-          ? weakEtagForSignature(launchSignatureFromHtml(html, bootSig, pwaBootDigest(lang, viaGateway)))
-          : null
+        var launch = analyzeLaunchHtml(html, pwaBootDigest(lang, viaGateway))
+        try { rememberBootManifest(launch.manifest, launch.hasSpaRoot) } catch (e) {}
+        var etag = launch.etag
         if ((upRes.statusCode || 0) === 200 && etag) outHeaders['etag'] = etag
         if (etag && (upRes.statusCode || 0) === 200 && String(req.headers['x-dsh-sw-revalidate'] || '') === '1' &&
             ifNoneMatchMatches(req.headers['if-none-match'], etag)) {

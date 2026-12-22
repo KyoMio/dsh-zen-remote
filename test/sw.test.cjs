@@ -89,7 +89,7 @@ function loadSw(fetchImpl, opts) {
   }
   const context = vm.createContext({ self, caches, fetch: fetchFn, URL, Set, Response, Request, console,
     ReadableStream: o.noStreams ? undefined : ReadableStream, TextEncoder, setTimeout: o.setTimeout || setTimeout, clearTimeout: o.clearTimeout || clearTimeout })
-  vm.runInContext(SW_SOURCE, context, { filename: 'sw.js' })
+  vm.runInContext(o.source || SW_SOURCE, context, { filename: 'sw.js' })
   const rawMessage = listeners.message
   const signalWarmReady = () => {
     if (typeof rawMessage === 'function') rawMessage({ data: { type: 'dsh-pwa-shell-ready' }, waitUntil: () => {} })
@@ -5484,3 +5484,78 @@ test('sw: content-hash cache reuses unchanged plugins and package chunks across 
   assert.ok(swAuth.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'explicit 401 on /lan-gate/plugin-hashes broadcasts auth-lost')
   assert.strictEqual(swAuth.cacheStores.has('dsh-mobile-pwa-plugins-v1'), false, 'explicit 401 purges PLUGIN_CACHE')
 })
+
+test('sw: caches and prewarms versioned /pwa/inject.js in SHELL_CACHE independently of NAV_CACHE and accepts it in splitLaunchHtml', async () => {
+  const versionedPath = '/pwa/inject.js?v=AbCdEf012345'
+  const patchedSource = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'sw.js'), 'utf8')
+    .replace("const INJECT_SCRIPT_PATH = ''", () => 'const INJECT_SCRIPT_PATH = ' + JSON.stringify(versionedPath))
+  let injectFetches = 0
+  let authOk = true
+  const graph = {
+    rev: 'sw-versioned-inject',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const html = [
+    '<!doctype html><html><head><base href="/">',
+    '<script>window.__DSH_PWA__={vapid:"x",lang:"zh"};</script>',
+    '<link rel="preload" href="/pwa/app.css" as="style" onload="this.onload=null;this.rel=\'stylesheet\'">',
+    '<noscript><link rel="stylesheet" href="/pwa/app.css"></noscript>',
+    '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>',
+    '<script type="module" src="/assets/index-HashOne1.js"></script>',
+    '<script defer src="' + versionedPath + '"></script>',
+    '</head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
+  ].join('')
+
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u.endsWith(versionedPath)) {
+      injectFetches += 1
+      return new Response('/* runtime v1 */', { status: 200, headers: { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=31536000, immutable' } })
+    }
+    if (u.endsWith('/pwa/app.css')) return new Response('body{}', { status: 200, headers: { 'Content-Type': 'text/css; charset=utf-8' } })
+    if (u.endsWith('/pwa/touch-gestures.js') || u.endsWith('/pwa/direct-client.js')) return new Response('//js', { status: 200, headers: { 'Content-Type': 'application/javascript; charset=utf-8' } })
+    if (u.endsWith('.png')) return new Response('png', { status: 200, headers: { 'Content-Type': 'image/png' } })
+    if (u.endsWith('.svg')) return new Response('<svg/>', { status: 200, headers: { 'Content-Type': 'image/svg+xml' } })
+    if (u.endsWith('/pwa/manifest.json')) return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/manifest+json' } })
+    if (u.endsWith('/pwa/offline.html')) return new Response(OFFLINE_PAGE, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    if (u.includes('/assets/') || u.includes('/plugins/')) return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'application/javascript; charset=utf-8' } })
+    if (!authOk) return new Response('revoked', { status: 401, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"split-v1"' } })
+  }, { source: patchedSource })
+
+  let installed
+  sw.listeners.install({ waitUntil: (p) => { installed = p } })
+  await installed
+  const shellCache = await sw.caches.open('dsh-mobile-pwa-shell-v7')
+  assert.ok(await shellCache.match(versionedPath), 'install precaches versioned /pwa/inject.js in SHELL_CACHE')
+  assert.strictEqual(injectFetches, 1)
+
+  // Serve versioned /pwa/inject.js cache-first from SHELL_CACHE (first fetch populates full-origin key, second hits cache with zero extra network calls)
+  const firstFetch = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + versionedPath, mode: 'no-cors' })
+  assert.strictEqual(firstFetch.status, 200)
+  assert.strictEqual(await firstFetch.text(), '/* runtime v1 */')
+  const fetchesAfterPopulate = injectFetches
+  const cachedRes = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + versionedPath, mode: 'no-cors' })
+  assert.strictEqual(cachedRes.status, 200)
+  assert.strictEqual(await cachedRes.text(), '/* runtime v1 */')
+  assert.strictEqual(injectFetches, fetchesAfterPopulate, 'versioned /pwa/inject.js is served cache-first from SHELL_CACHE')
+
+  // Clear SHELL_CACHE entry and verify warm-shell prewarms it back into SHELL_CACHE (not RUNTIME_CACHE or NAV_CACHE)
+  await shellCache.delete(ORIGIN + versionedPath)
+  await shellCache.delete(versionedPath)
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  assert.ok(await shellCache.match(ORIGIN + versionedPath), 'prewarm populates versioned /pwa/inject.js in SHELL_CACHE')
+  const runtimeCache = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  assert.strictEqual(await runtimeCache.match(ORIGIN + versionedPath), undefined, 'versioned /pwa/inject.js does not enter RUNTIME_CACHE')
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  assert.strictEqual(await navCache.match(ORIGIN + versionedPath), undefined, 'versioned /pwa/inject.js does not enter NAV_CACHE')
+
+  // On 401 revocation, splitLaunchHtml accepts versioned /pwa/inject.js and strips it from the static splash
+  authOk = false
+  const revokedRes = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  const revokedText = await revokedRes.text()
+  assert.ok(revokedText.includes('id="dsh-zen-boot"'), 'revoked launch still renders script-free static splash')
+  assert.ok(!revokedText.includes(versionedPath), 'revoked launch strips deferred /pwa/inject.js from static splash')
+})
+

@@ -2,15 +2,18 @@
   'use strict'
   if (!window.__DSH_PWA__) window.__DSH_PWA__ = {}
 
-  window.addEventListener('beforeinstallprompt', function (e) {
-    if (e && typeof e.preventDefault === 'function') e.preventDefault()
-    window.__DSH_PWA__.deferredInstallPrompt = e
-    window.dispatchEvent(new CustomEvent('dsh-pwa:install-prompt-ready'))
-  })
-  window.addEventListener('appinstalled', function () {
-    window.__DSH_PWA__.deferredInstallPrompt = null
-    window.dispatchEvent(new CustomEvent('dsh-pwa:app-installed'))
-  })
+  if (!window.__DSH_PWA__._installListenersBound) {
+    window.__DSH_PWA__._installListenersBound = true
+    window.addEventListener('beforeinstallprompt', function (e) {
+      if (e && typeof e.preventDefault === 'function') e.preventDefault()
+      window.__DSH_PWA__.deferredInstallPrompt = e
+      window.dispatchEvent(new CustomEvent('dsh-pwa:install-prompt-ready'))
+    })
+    window.addEventListener('appinstalled', function () {
+      window.__DSH_PWA__.deferredInstallPrompt = null
+      window.dispatchEvent(new CustomEvent('dsh-pwa:app-installed'))
+    })
+  }
 
   var LANG = window.__DSH_PWA__.lang === 'en' || window.__DSH_PWA__.lang === 'zh'
     ? window.__DSH_PWA__.lang
@@ -822,6 +825,9 @@
     var msg = document.getElementById(BOOT_ID + '-msg')
     var action = el.querySelector('[data-act="retry"]')
     if (!msg || !action) return false
+    if (window.__DSH_PWA__ && typeof window.__DSH_PWA__._disposeBootFallback === 'function') {
+      window.__DSH_PWA__._disposeBootFallback()
+    }
     bootShell = { el: el, msg: msg, action: action, initial: msg.textContent }
     action.addEventListener('click', function () {
       clearOfflineRetryBackoff()
@@ -1239,7 +1245,7 @@
     document.head.appendChild(d)
   }
 
-  if (isNonDesktop && typeof window.fetch === 'function' && typeof window.Response === 'function') {
+  if (!window.__DSH_PWA__.consumeSessionListPrefetch && isNonDesktop && typeof window.fetch === 'function' && typeof window.Response === 'function') {
     var origFetch = window.fetch.bind(window)
     var prefetchPromise = origFetch('/api/session/list', {
       method: 'POST',

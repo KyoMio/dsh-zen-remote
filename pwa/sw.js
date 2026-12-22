@@ -11,6 +11,7 @@ const APP_SHELL_KEY = '/__dsh_app_shell__'
 const BOOT_HASHES_KEY = '/__dsh_boot_hashes__'
 const OFFLINE_PATH = '/pwa/offline.html'
 const OFFLINE_TEMPLATE = ''
+const INJECT_SCRIPT_PATH = ''
 const LAUNCH_RACE_MS = 800
 const WARM_READY_FALLBACK_MS = 10000
 const PREWARM_MAX_URLS = 128
@@ -42,13 +43,20 @@ const SHELL_PATHS = new Set([
   '/pwa/icons/icon-512.png',
   '/pwa/icons/icon-maskable.svg',
   '/pwa/icons/icon-maskable-512.png',
-  OFFLINE_PATH
+  OFFLINE_PATH,
+  ...(INJECT_SCRIPT_PATH ? [INJECT_SCRIPT_PATH] : [])
 ])
 const PWA_SWR_PATHS = new Set([
   '/pwa/app.css',
   '/pwa/touch-gestures.js',
   '/pwa/direct-client.js'
 ])
+const PWA_INJECT_SCRIPT_SRC_RE = /^(?:\.\/|\/)?pwa\/inject\.js(?:\?v=[A-Za-z0-9_-]{8,64})?$/
+function isVersionedInjectScriptUrl(url) {
+  if (!url || url.pathname !== '/pwa/inject.js') return false
+  const v = url.searchParams ? (url.searchParams.get('v') || '') : ''
+  return /^[A-Za-z0-9_-]{8,64}$/.test(v)
+}
 
 // A Vite content hash in the filename (/assets/index-CN7NIWNw.js, hashed
 // fonts, lazy language chunks): 8+ base64url characters after the last dash.
@@ -1872,7 +1880,7 @@ function rememberObservedAssets(list, epoch, launchId) {
     let parsed
     try { parsed = new URL(raw, self.location.origin) } catch (e) { continue }
     if (parsed.origin !== self.location.origin) continue
-    if (!isImmutableUrl(parsed) && !PWA_SWR_PATHS.has(parsed.pathname)) continue
+    if (!isImmutableUrl(parsed) && !PWA_SWR_PATHS.has(parsed.pathname) && !isVersionedInjectScriptUrl(parsed)) continue
     state.observedAssets.add(parsed.href)
   }
 }
@@ -2052,6 +2060,11 @@ self.addEventListener('fetch', (event) => {
       return
     }
     event.respondWith(networkFirstNavigation(req))
+    return
+  }
+
+  if (req.method === 'GET' && isVersionedInjectScriptUrl(url)) {
+    event.respondWith(cacheFirst(req, SHELL_CACHE, (res) => swrPayloadOk(url, res)))
     return
   }
 
@@ -2444,7 +2457,7 @@ function extractImmutableUrlsFromHtml(html) {
     if (/^(?:https?:|data:|blob:|mailto:|#)/i.test(unescaped)) return
     let parsed
     try { parsed = new URL(unescaped, self.location.origin + '/') } catch (e) { return }
-    if (parsed.origin !== self.location.origin || (!isImmutableUrl(parsed) && !PWA_SWR_PATHS.has(parsed.pathname))) return
+    if (parsed.origin !== self.location.origin || (!isImmutableUrl(parsed) && !PWA_SWR_PATHS.has(parsed.pathname) && !isVersionedInjectScriptUrl(parsed))) return
     const full = parsed.href
     if (!seen.has(full)) {
       seen.add(full)
@@ -2567,7 +2580,7 @@ async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUr
       if (p.origin !== self.location.origin || seen.has(p.href)) return
       seen.add(p.href)
       if (isPluginComboUrl(p)) comboUrls.push(p.href)
-      else if (PWA_SWR_PATHS.has(p.pathname)) swrUrls.push(p.href)
+      else if (PWA_SWR_PATHS.has(p.pathname) || isVersionedInjectScriptUrl(p)) swrUrls.push(p.href)
       else if (p.pathname.indexOf('/assets/') === 0) assetUrls.push(p.href)
       else otherUrls.push(p.href)
     }
@@ -2576,6 +2589,12 @@ async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUr
     }
     for (const raw of observedAssetsForEpoch(epoch, targetLaunchId)) pushRaw(raw)
     for (const path of PWA_SWR_PATHS) pushRaw(self.location.origin + path)
+    if (INJECT_SCRIPT_PATH) {
+      try {
+        const injectUrl = new URL(INJECT_SCRIPT_PATH, self.location.origin)
+        if (isVersionedInjectScriptUrl(injectUrl)) pushRaw(injectUrl.href)
+      } catch (e) {}
+    }
     const all = assetUrls.concat(swrUrls, comboUrls, otherUrls).slice(0, PREWARM_MAX_URLS)
     for (let i = 0; i < all.length; i += 1) {
       if (epoch !== pairingEpoch) return
@@ -2588,7 +2607,7 @@ async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUr
           if (epoch !== pairingEpoch) return
           continue
         }
-        const swrPath = PWA_SWR_PATHS.has(p.pathname)
+        const swrPath = PWA_SWR_PATHS.has(p.pathname) || isVersionedInjectScriptUrl(p) || p.pathname === '/pwa/inject.js'
         const c = await caches.open(swrPath ? SHELL_CACHE : RUNTIME_CACHE)
         if (epoch !== pairingEpoch) return
         const chunk = !swrPath ? parsePluginChunkUrl(p) : null
@@ -3401,7 +3420,8 @@ function splitLaunchHtml(html) {
       const type = readHtmlAttr(attrs, 'type').toLowerCase()
       const isEntry = type === 'module' && /^(?:\.\/|\/)?assets\/index-[\w-]+\.js$/.test(src)
       const isBootstrap = /^(?:\.\/|\/)?plugins\/\?\?@deepseek-ai\/dsh-client-modules\/client\.js&rev=[A-Za-z0-9._-]{1,128}$/i.test(src)
-      if (!isEntry && !isBootstrap) {
+      const isPwaInject = PWA_INJECT_SCRIPT_SRC_RE.test(src)
+      if (!isEntry && !isBootstrap && !isPwaInject) {
         invalid = true
         return
       }

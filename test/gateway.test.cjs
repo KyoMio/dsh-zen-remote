@@ -171,7 +171,11 @@ test('gateway: /pwa/sw.js response carries Service-Worker-Allowed: / so it can c
 
 test('gateway: injected bootstrap registers the service worker with scope "/"', async () => {
   const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html' } })
-  assert.match(page.body, /navigator\.serviceWorker\.register\(['"]\/pwa\/sw\.js['"],\s*\{\s*scope:\s*['"]\/['"]\s*\}\)/, 'register() call passes an explicit scope of "/"')
+  const extMatch = page.body.match(/<script\s+defer\s+src="(\/pwa\/inject\.js\?v=[A-Za-z0-9_-]{8,64})"><\/script>/)
+  assert.ok(extMatch, 'deferred versioned /pwa/inject.js script tag is injected')
+  const extScript = await request(SHARED_PORT, { path: extMatch[1] })
+  assert.strictEqual(extScript.status, 200)
+  assert.match(extScript.body, /navigator\.serviceWorker\.register\(['"]\/pwa\/sw\.js['"],\s*\{\s*scope:\s*['"]\/['"]\s*\}\)/, 'register() call passes an explicit scope of "/"')
 })
 
 test('gateway: strips an upstream-supplied manifest link so the gateway\'s own /pwa/manifest.json is the only one and actually governs', async () => {
@@ -723,8 +727,12 @@ test('gateway: injected inline scripts have balanced braces (quoting bug guard)'
     assert.doesNotThrow(() => new vm.Script(s), 'inline script compiles: ' + s.slice(0, 40))
   }
   assert.ok(page.body.includes('randomUUID'), 'uuid polyfill present')
-  assert.ok(page.body.includes('consumeSessionListPrefetch'), 'session list prefetch wired into inject.js')
-  assert.ok(page.body.includes('dsh-mobile-nav.session-list'), 'auth-lost handler clears cached session list')
+  assert.ok(page.body.includes('consumeSessionListPrefetch'), 'session list prefetch wired into inline bootstrap')
+  const extMatch = page.body.match(/<script\s+defer\s+src="(\/pwa\/inject\.js\?v=[A-Za-z0-9_-]{8,64})"><\/script>/)
+  assert.ok(extMatch, 'deferred external /pwa/inject.js tag present')
+  const extScript = await request(SHARED_PORT, { path: extMatch[1] })
+  assert.strictEqual(extScript.status, 200)
+  assert.ok(extScript.body.includes('dsh-mobile-nav.session-list'), 'auth-lost handler clears cached session list')
 })
 
 function deviceAttr(html) {
@@ -1406,7 +1414,12 @@ test('WebPush SSRF: rejects non-public endpoints at subscribe time and fails clo
 
 test('gateway + inject.js: one shell handles failed boot, blank root recovery and lost pairing', async () => {
   const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'zh-CN' } })
-  const injectSrc = page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)[1]
+  const inlineStub = page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)[1]
+  const extMatch = page.body.match(/<script\s+defer\s+src="(\/pwa\/inject\.js\?v=[A-Za-z0-9_-]{8,64})"><\/script>/)
+  assert.ok(extMatch, 'deferred external /pwa/inject.js tag present')
+  const extScript = await request(SHARED_PORT, { path: extMatch[1] })
+  assert.strictEqual(extScript.status, 200)
+  const injectSrc = inlineStub + '\n' + extScript.body
   let textWrites = 0
   const docListeners = {}
   const makeEl = (tag) => {
@@ -1662,7 +1675,12 @@ test('gateway + inject.js: one shell handles failed boot, blank root recovery an
 test('gateway + inject.js: active session shows an update banner and reloads once on idle Home; idle Home reloads immediately', async () => {
   const injectFor = async (lang) => {
     const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': lang === 'zh' ? 'zh-CN' : 'en' } })
-    return page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)[1]
+    const inlineStub = page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)[1]
+    const extMatch = page.body.match(/<script\s+defer\s+src="(\/pwa\/inject\.js\?v=[A-Za-z0-9_-]{8,64})"><\/script>/)
+    assert.ok(extMatch, 'deferred external /pwa/inject.js tag present')
+    const extScript = await request(SHARED_PORT, { path: extMatch[1] })
+    assert.strictEqual(extScript.status, 200)
+    return inlineStub + '\n' + extScript.body
   }
   const buildFixture = async (lang, homeVisible) => {
     const injectSrc = await injectFor(lang)
@@ -5172,4 +5190,178 @@ test('gateway: pwaBoot viaGateway flag and ETag separate local direct pages from
 
   const remoteAgain = await request(SHARED_PORT, { path: '/', headers: remoteHeaders })
   assert.strictEqual(remoteAgain.headers.etag, remote.headers.etag, 'paired remote ETag stays stable')
+})
+
+test('gateway: splits tiny inline bootstrap from deferred versioned /pwa/inject.js and non-blocking /pwa/app.css', async () => {
+  const graph = {
+    rev: 'split-bootstrap-test',
+    entries: [{ id: 'pkg-a', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=e0e0f0f0', rev: 'e0e0f0f0', entries: ['pkg-a'] }],
+  }
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head><meta charset="utf-8">' +
+      '<link rel="stylesheet" href="/assets/index-abc12345.css">' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<script type="module" src="/assets/index-HashOne1.js"></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'zh-CN' } })
+  assert.strictEqual(page.status, 200)
+
+  const inlineMatch = page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)
+  assert.ok(inlineMatch, 'tiny inline pwaBoot stub is present')
+  assert.ok(inlineMatch[1].length < 4096, `inline pwaBoot stub should be tiny (<4 KiB), got ${inlineMatch[1].length} bytes`)
+  assert.ok(inlineMatch[1].includes('beforeinstallprompt'), 'inline stub captures beforeinstallprompt early')
+  assert.ok(inlineMatch[1].includes('appinstalled'), 'inline stub captures appinstalled early')
+  assert.ok(inlineMatch[1].includes('consumeSessionListPrefetch'), 'inline stub starts early catalog prefetch')
+  assert.ok(!inlineMatch[1].includes('navigator.serviceWorker.register'), 'full SW/push runtime is not inlined')
+
+  const headEnd = page.body.indexOf('</head>')
+  const firstAssetAt = page.body.indexOf('<link rel="stylesheet" href="/assets/index-abc12345.css">')
+  const inlineBootAt = page.body.indexOf('<script>window.__DSH_PWA__=')
+  assert.ok(inlineBootAt > 0 && inlineBootAt < firstAssetAt, 'tiny inline bootstrap sits before the first head asset')
+
+  const asyncCssTag = '<link rel="preload" href="/pwa/app.css" as="style" onload="this.onload=null;this.rel=\'stylesheet\'">'
+  const noscriptCssTag = '<noscript><link rel="stylesheet" href="/pwa/app.css"></noscript>'
+  assert.ok(page.body.includes(asyncCssTag), '/pwa/app.css is loaded asynchronously via preload+onload')
+  assert.ok(page.body.includes(noscriptCssTag), '/pwa/app.css keeps a <noscript> stylesheet fallback')
+
+  const extMatch = page.body.match(/<script\s+defer\s+src="(\/pwa\/inject\.js\?v=[A-Za-z0-9_-]{8,64})"><\/script>/)
+  assert.ok(extMatch, 'deferred versioned /pwa/inject.js script tag is injected')
+  const extAt = page.body.indexOf(extMatch[0])
+  assert.ok(extAt > page.body.indexOf(noscriptCssTag) && extAt < headEnd, 'deferred /pwa/inject.js sits after head asset links before </head>')
+
+  const versionedRes = await request(SHARED_PORT, { path: extMatch[1] })
+  assert.strictEqual(versionedRes.status, 200)
+  assert.strictEqual(versionedRes.headers['cache-control'], 'public, max-age=31536000, immutable', 'matching content-hash version gets immutable cache header')
+
+  const unversionedRes = await request(SHARED_PORT, { path: '/pwa/inject.js' })
+  assert.strictEqual(unversionedRes.status, 200)
+  assert.strictEqual(unversionedRes.headers['cache-control'], 'no-cache', 'unversioned /pwa/inject.js stays no-cache')
+
+  const wrongVersionRes = await request(SHARED_PORT, { path: '/pwa/inject.js?v=wronghash123' })
+  assert.strictEqual(wrongVersionRes.status, 200)
+  assert.strictEqual(wrongVersionRes.headers['cache-control'], 'no-cache', 'mismatched ?v= stays no-cache')
+
+  const swRes = await request(SHARED_PORT, { path: '/pwa/sw.js' })
+  assert.strictEqual(swRes.status, 200)
+  assert.ok(swRes.body.includes('const INJECT_SCRIPT_PATH = ' + JSON.stringify(extMatch[1])), 'served /pwa/sw.js registers the exact versioned INJECT_SCRIPT_PATH')
+
+  assert.match(page.headers.etag || '', /^W\/"[A-Za-z0-9_-]+"$/, 'single-pass launch analysis emits weak ETag with deferred /pwa/inject.js')
+  const reval = await request(SHARED_PORT, {
+    path: '/',
+    headers: { accept: 'text/html', 'accept-language': 'zh-CN', 'x-dsh-sw-revalidate': '1', 'if-none-match': page.headers.etag }
+  })
+  assert.strictEqual(reval.status, 304, 'matching ETag answers 304 on SW revalidation')
+})
+
+test('gateway: bootShellScript fallback hands off cleanly when deferred /pwa/inject.js runs startBootShell', async () => {
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'zh-CN' } })
+  const inlineBoot = page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)[1]
+  const extMatch = page.body.match(/<script\s+defer\s+src="(\/pwa\/inject\.js\?v=[A-Za-z0-9_-]{8,64})"><\/script>/)
+  const extScript = await request(SHARED_PORT, { path: extMatch[1] })
+  const bodyBootMatch = page.body.match(/<div id="dsh-zen-boot"[\s\S]*?<\/div><script>([\s\S]*?)<\/script>/)
+  assert.ok(bodyBootMatch, 'inline bootShellScript is present after #dsh-zen-boot')
+
+  const clickListeners = []
+  let clearedTimers = 0
+  let disconnectedObservers = 0
+  const btn = {
+    hidden: true,
+    disabled: false,
+    textContent: '重试',
+    addEventListener(ev, fn) { if (ev === 'click') clickListeners.push(fn) },
+    removeEventListener(ev, fn) {
+      if (ev !== 'click') return
+      const idx = clickListeners.indexOf(fn)
+      if (idx >= 0) clickListeners.splice(idx, 1)
+    }
+  }
+  const msg = { textContent: '正在启动…' }
+  const el = {
+    id: 'dsh-zen-boot',
+    parentNode: { removeChild() {} },
+    attributes: {},
+    setAttribute(k, v) { this.attributes[k] = String(v) },
+    getAttribute(k) { return this.attributes[k] || null },
+    querySelector(sel) { return sel.includes('retry') ? btn : null },
+    remove() { this.parentNode = null }
+  }
+  const root = { childElementCount: 0, firstElementChild: null, querySelector: () => null }
+  const doc = {
+    readyState: 'interactive',
+    documentElement: { getAttribute: () => null },
+    head: { appendChild() {} },
+    body: { appendChild() {} },
+    getElementById(id) {
+      if (id === 'dsh-zen-boot') return el
+      if (id === 'dsh-zen-boot-msg') return msg
+      if (id === 'root') return root
+      return null
+    },
+    querySelector: () => null,
+    createElement: () => ({}),
+    addEventListener() {}
+  }
+  const win = {
+    location: { origin: 'https://d.example', pathname: '/', search: '', reload() {}, replace() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    Notification: { permission: 'default' },
+    navigator: { language: 'zh-CN', userAgent: '', onLine: true },
+    matchMedia: () => ({ matches: false }),
+    addEventListener() {},
+    dispatchEvent: () => true
+  }
+  class FakeObserver {
+    observe() {}
+    disconnect() { disconnectedObservers += 1 }
+  }
+  let nextTimerId = 1
+  const sandbox = {
+    window: win,
+    document: doc,
+    navigator: win.navigator,
+    location: win.location,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    MutationObserver: FakeObserver,
+    CustomEvent: globalThis.CustomEvent,
+    setTimeout: () => nextTimerId++,
+    clearTimeout: () => { clearedTimers += 1 },
+    Date, Math, Object, JSON, Promise, URL, Response, console
+  }
+  vm.runInNewContext(inlineBoot, sandbox, { filename: 'inline-boot.js' })
+  vm.runInNewContext(bodyBootMatch[1], sandbox, { filename: 'boot-shell-fallback.js' })
+  assert.strictEqual(clickListeners.length, 1, 'fallback binds its retry listener before deferred inject.js loads')
+  assert.strictEqual(typeof win.__DSH_PWA__._disposeBootFallback, 'function', 'fallback registers handoff disposer')
+
+  vm.runInNewContext(extScript.body, sandbox, { filename: 'inject.js' })
+  assert.strictEqual(clickListeners.length, 1, 'handoff removes fallback retry listener before inject.js binds its own')
+  assert.ok(clearedTimers >= 1, 'handoff clears fallback slow timer')
+  assert.ok(disconnectedObservers >= 1, 'handoff disconnects fallback MutationObserver')
+})
+
+test('gateway: single-pass launch HTML analysis rejects unknown external scripts and binds pwaBootDigest to external inject.js', async () => {
+  const graph = {
+    rev: 'single-pass-reject',
+    entries: [{ id: 'pkg-a', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=e0e0f0f0', rev: 'e0e0f0f0', entries: ['pkg-a'] }],
+  }
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<!doctype html><html><head>' +
+      '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>' +
+      '<script src="/unknown-third-party.js"></script>' +
+      '<script type="module" src="/assets/index-HashOne1.js"></script>' +
+      '</head><body><div id="root"></div></body></html>')
+  }
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html' } })
+  assert.strictEqual(page.status, 200)
+  assert.strictEqual(page.headers.etag, undefined, 'unknown external script still disqualifies ETag in single-pass analysis')
+
+  const serverSrc = fs.readFileSync(path.join(__dirname, '..', 'lan-gate-server.cjs'), 'utf8')
+  assert.ok(serverSrc.includes('function analyzeLaunchHtml('), 'single-pass analyzeLaunchHtml exists')
+  assert.ok(serverSrc.includes("hashText(pwaBoot(lang, viaGateway) + '\\0' + INJECT_JS_HASH)"), 'pwaBootDigest incorporates external INJECT_JS_HASH')
 })
