@@ -17,6 +17,7 @@ const path = require('node:path')
 const zlib = require('node:zlib')
 const { createHash } = require('node:crypto')
 const { pathToFileURL } = require('node:url')
+const { startResetServer } = require('./util.cjs')
 
 const load = (rel) => import(pathToFileURL(path.join(__dirname, '..', 'lib', 'wizard', rel)).href)
 
@@ -322,7 +323,7 @@ test('a corrupt archive is a typed download failure, not corrupt bytes on disk',
   assert.equal(binaryIo.binaryPath(home, 'cloudflared', { os: 'darwin', arch: 'arm64' }), undefined, 'nothing was installed')
 })
 
-test('an HTTP error answer and a dead endpoint both become typed download-failed errors', async () => {
+test('an HTTP error answer and a dead endpoint both become typed download-failed errors', async (t) => {
   const failure = await binaryIo.downloadBinary(home, 'caddy', mockUrl('/missing'), { platform: { os: 'linux', arch: 'amd64' } })
     .then(() => { throw new Error('must have failed') }, (error) => error)
   assert.equal(failure.code, 'download-failed')
@@ -331,11 +332,9 @@ test('an HTTP error answer and a dead endpoint both become typed download-failed
   assert.equal(failure.installUrl, binary.MANUAL_INSTALL_LINKS.caddy)
   assert.ok(failure.url.endsWith('/missing'))
 
-  const deadServer = http.createServer()
-  await new Promise((resolve) => deadServer.listen(0, '127.0.0.1', resolve))
-  const deadPort = deadServer.address().port
-  await new Promise((resolve) => deadServer.close(resolve))
-  const transport = await binaryIo.downloadBinary(home, 'caddy', `http://127.0.0.1:${deadPort}/caddy`, { platform: { os: 'linux', arch: 'amd64' } })
+  const reset = await startResetServer()
+  t.after(() => reset.close())
+  const transport = await binaryIo.downloadBinary(home, 'caddy', `http://127.0.0.1:${reset.port}/caddy`, { platform: { os: 'linux', arch: 'amd64' } })
     .then(() => { throw new Error('must have failed') }, (error) => error)
   assert.equal(transport.code, 'download-failed')
   assert.equal(transport.status, null, 'no answer, no status')

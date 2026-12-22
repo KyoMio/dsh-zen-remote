@@ -979,7 +979,7 @@ function GroupFormModal(props: {
               {t('admin.monthlyQuotaGb')}
             </label>
             <div className="setting-row" style={{ justifyContent: 'flex-start', gap: 12 }}>
-              <label className="radio-row" style={{ padding: 0 }}>
+              <label className="radio-row">
                 <input
                   type="checkbox"
                   checked={!quotaLimited}

@@ -16,6 +16,23 @@ import type { ClientContext } from '../compat/types.ts'
  *   zoom; modern browsers are covered by the stylesheet's
  *   touch-action: manipulation (which keeps pan and pinch zoom).
  */
+function subscribeMediaQuery(
+  mql: MediaQueryList,
+  listener: (event: MediaQueryListEvent) => void,
+): () => void {
+  if (typeof mql?.addEventListener === 'function') {
+    mql.addEventListener('change', listener)
+    return () => mql.removeEventListener('change', listener)
+  }
+  if (typeof mql?.addListener === 'function') {
+    mql.addListener(listener)
+    return () => {
+      if (typeof mql.removeListener === 'function') mql.removeListener(listener)
+    }
+  }
+  return () => {}
+}
+
 export function installPhoneChrome(ctx: ClientContext): void {
   ctx.effect(() => {
     const narrow = window.matchMedia('(max-width: 1023px)')
@@ -50,17 +67,27 @@ export function installPhoneChrome(ctx: ClientContext): void {
       }
       statusBarCap.remove()
     }
+    const syncThemeColor = (): void => {
+      if (narrow.matches && ownsThemeMeta) themeMeta.content = bodyBg()
+    }
     const onGestureStart = (event: Event) => event.preventDefault()
     if (narrow.matches) sync()
     const onChange = (event: MediaQueryListEvent) => (event.matches ? sync() : restore())
-    narrow.addEventListener('change', onChange)
-    const observer = new MutationObserver(() => {
-      if (narrow.matches && ownsThemeMeta) themeMeta.content = bodyBg()
-    })
-    observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
+    const unsubscribeNarrow = subscribeMediaQuery(narrow, onChange)
+    const colorScheme = window.matchMedia('(prefers-color-scheme: dark)')
+    const onColorSchemeChange = (): void => syncThemeColor()
+    const unsubscribeColorScheme = subscribeMediaQuery(colorScheme, onColorSchemeChange)
+    const observer = new MutationObserver(syncThemeColor)
+    if (document.body !== null) {
+      observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
+    }
+    if (document.documentElement !== null && document.documentElement !== undefined) {
+      observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-ds-theme-source'] })
+    }
     document.addEventListener('gesturestart', onGestureStart)
     return () => {
-      narrow.removeEventListener('change', onChange)
+      unsubscribeNarrow()
+      unsubscribeColorScheme()
       observer.disconnect()
       document.removeEventListener('gesturestart', onGestureStart)
       restore()

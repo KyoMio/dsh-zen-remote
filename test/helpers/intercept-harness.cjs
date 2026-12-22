@@ -6,8 +6,16 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 
-process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-intercept-'))
-process.on('exit', () => { try { fs.rmSync(process.env.DSH_HOME, { recursive: true, force: true }) } catch {} })
+const createdTmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-intercept-'))
+const prevDshHome = process.env.DSH_HOME
+process.env.DSH_HOME = createdTmpHome
+process.on('exit', () => {
+  try { fs.rmSync(createdTmpHome, { recursive: true, force: true }) } catch {}
+  if (process.env.DSH_HOME === createdTmpHome) {
+    if (prevDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevDshHome
+  }
+})
 for (const key of Object.keys(process.env)) {
   if (/^(?:LAN_GATE|DSH_PUSH)_/.test(key)) delete process.env[key]
 }
@@ -384,8 +392,15 @@ let workspaceClient
 function createUiModel() {
   if (workspaceClient === undefined) {
     let mod
+    const hadWindow = Object.prototype.hasOwnProperty.call(global, 'window')
+    const prevWindow = global.window
     global.window = { __ModuleLoader__: { load: ({ factory }) => { mod = factory(() => ({ isRemoteFailure: () => true, Service: class {}, RemoteSnapshotStream: class {} })) } } }
-    require(require.resolve('@deepseek-ai/dsh-api-workspace-controller/client'))
+    try {
+      require(require.resolve('@deepseek-ai/dsh-api-workspace-controller/client'))
+    } finally {
+      if (hadWindow) global.window = prevWindow
+      else delete global.window
+    }
     if (typeof mod?.ClientWorkspaceModel !== 'function') {
       throw new Error('dsh-api-workspace-controller/client did not export ClientWorkspaceModel')
     }

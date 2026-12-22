@@ -598,8 +598,9 @@ export function MobileSessionInfo({
         {/* Degraded-outcome notice (review 07+08): same container metrics as
             the error row, but informational colors and no prefix template —
             the export itself succeeded, only the single-long-image form did
-            not. Inline-styled (this feature adds no page CSS); role="status"
-            so assistive tech announces it as a polite status, not an alert. */}
+            not. Layout stays inline; colors live in info.css.ts so the
+            dark-theme fallback tokens stay paired. role="status" so assistive
+            tech announces it as a polite status, not an alert. */}
         {notice !== null && (
           <div
             data-mobile-nav="info-notice"
@@ -608,8 +609,6 @@ export function MobileSessionInfo({
               marginBottom: 8,
               padding: '8px 10px',
               borderRadius: 10,
-              background: 'var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06))',
-              color: 'var(--dsw-alias-label-secondary, rgba(0, 0, 0, .6))',
               fontSize: 12,
               lineHeight: 1.4,
             }}
