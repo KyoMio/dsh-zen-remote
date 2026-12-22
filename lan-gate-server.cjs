@@ -1760,21 +1760,34 @@ function actionHandler(req, res) {
 
 // Compress textual gateway responses (>=1 KiB) when the client accepts gzip.
 const GZIPPABLE_PWA_EXTS = { '.js': 1, '.mjs': 1, '.css': 1, '.html': 1, '.svg': 1, '.json': 1 }
-function maybeGzip(req, buf, headers) {
+function acceptsGzip(req) {
   var ae = String((req && req.headers && req.headers['accept-encoding']) || '')
-  if (buf.length >= 1024 && /\bgzip\b/i.test(ae)) {
-    var gz = zlib.gzipSync(buf, { level: 4 })
-    headers['content-encoding'] = 'gzip'
-    var varyKey = headers.Vary !== undefined ? 'Vary' : 'vary'
-    var vary = headers[varyKey] ? String(headers[varyKey]) : ''
-    if (!/\baccept-encoding\b/i.test(vary)) {
-      headers[varyKey] = vary ? vary + ', Accept-Encoding' : 'Accept-Encoding'
-    }
-    headers['content-length'] = String(gz.length)
-    return gz
+  return /\bgzip\b/i.test(ae)
+}
+function appendVaryAcceptEncoding(headers) {
+  var varyKey = headers.Vary !== undefined ? 'Vary' : 'vary'
+  var vary = headers[varyKey] ? String(headers[varyKey]) : ''
+  if (!/\baccept-encoding\b/i.test(vary)) {
+    headers[varyKey] = vary ? vary + ', Accept-Encoding' : 'Accept-Encoding'
+  }
+}
+function maybeGzip(req, buf, headers, cb) {
+  if (buf.length >= 1024 && acceptsGzip(req)) {
+    zlib.gzip(buf, { level: 4 }, function (err, gz) {
+      if (err || !gz) {
+        headers['content-length'] = String(buf.length)
+        cb(buf)
+        return
+      }
+      headers['content-encoding'] = 'gzip'
+      appendVaryAcceptEncoding(headers)
+      headers['content-length'] = String(gz.length)
+      cb(gz)
+    })
+    return
   }
   headers['content-length'] = String(buf.length)
-  return buf
+  cb(buf)
 }
 
 // ---- PWA asset serving ------------------------------------------------------
@@ -1783,31 +1796,86 @@ const PWA_FILE_TYPES = {
   '.css': 'text/css; charset=utf-8', '.html': 'text/html; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png',
   '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf'
 }
+const pwaAssetCache = new Map()
+let pwaManifestBase = null
+function loadPwaAssetCache() {
+  pwaAssetCache.clear()
+  pwaManifestBase = null
+  let offlineText = ''
+  try { offlineText = fs.readFileSync(path.join(PWA_DIR, 'offline.html'), 'utf8') } catch (e) {}
+  function walk(dir, prefix) {
+    let entries
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch (e) { return }
+    for (let i = 0; i < entries.length; i++) {
+      const ent = entries[i]
+      const abs = path.join(dir, ent.name)
+      const rel = prefix ? prefix + '/' + ent.name : ent.name
+      if (ent.isDirectory()) {
+        walk(abs, rel)
+        continue
+      }
+      if (!ent.isFile()) continue
+      let body
+      try { body = fs.readFileSync(abs) } catch (e) { continue }
+      if (rel === 'sw.js') {
+        // Keep the first offline navigation usable even if precaching failed.
+        body = Buffer.from(body.toString('utf8').replace("const OFFLINE_TEMPLATE = ''", () =>
+          'const OFFLINE_TEMPLATE = ' + JSON.stringify(offlineText)))
+      }
+      if (rel === 'manifest.json') {
+        try {
+          const parsed = JSON.parse(body.toString('utf8'))
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) pwaManifestBase = parsed
+        } catch (e) {}
+      }
+      const ext = path.extname(ent.name).toLowerCase()
+      const gzippable = Boolean(GZIPPABLE_PWA_EXTS[ext])
+      const gzip = (gzippable && body.length >= 1024) ? zlib.gzipSync(body, { level: 4 }) : null
+      pwaAssetCache.set(rel, {
+        body: body,
+        gzip: gzip,
+        etag: weakEtagForSignature(body),
+        contentType: PWA_FILE_TYPES[ext] || 'application/octet-stream',
+        serviceWorkerAllowed: rel === 'sw.js'
+      })
+    }
+  }
+  walk(PWA_DIR, '')
+}
+loadPwaAssetCache()
+
 function servePwaAsset(req, res) {
   const p = String(req.url || '').split('?')[0]
   if (p.indexOf('/pwa/') !== 0) return false
   const rel = p.slice('/pwa/'.length)
-  if (rel.indexOf('..') !== -1 || rel.indexOf('\0') !== -1) return false
-  const abs = path.normalize(path.join(PWA_DIR, rel))
-  if (abs.indexOf(path.normalize(PWA_DIR)) !== 0) return false
-  let body
-  try { body = fs.readFileSync(abs) } catch (e) { return false }
-  if (rel === 'sw.js') {
-    // Keep the first offline navigation usable even if precaching failed.
-    const offline = readPwaText('offline.html')
-    body = Buffer.from(body.toString('utf8').replace("const OFFLINE_TEMPLATE = ''", () =>
-      'const OFFLINE_TEMPLATE = ' + JSON.stringify(offline)))
+  if (!rel || rel.indexOf('..') !== -1 || rel.indexOf('\0') !== -1 || rel.indexOf('\\') !== -1) return false
+  const normalized = path.posix.normalize(rel).replace(/^\/+/, '')
+  if (!normalized || normalized.indexOf('..') === 0) return false
+  const entry = pwaAssetCache.get(normalized)
+  if (!entry) return false
+  if (ifNoneMatchMatches(req.headers['if-none-match'], entry.etag)) {
+    const notModifiedHeaders = { 'Cache-Control': 'no-cache', 'ETag': entry.etag }
+    // sw.js is served from /pwa/ but must control the whole app (scope "/",
+    // matching start_url). This header is what lets a worker ask for a scope
+    // wider than its own script directory — paired with { scope: '/' } on the
+    // register() call in inject.js.
+    if (entry.serviceWorkerAllowed) notModifiedHeaders['Service-Worker-Allowed'] = '/'
+    if (entry.gzip) notModifiedHeaders['Vary'] = 'Accept-Encoding'
+    res.writeHead(304, sanitizeOutHeaders(req, notModifiedHeaders))
+    res.end()
+    return true
   }
-  const ext = path.extname(abs).toLowerCase()
-  const headers = { 'Content-Type': PWA_FILE_TYPES[ext] || 'application/octet-stream', 'Cache-Control': 'no-cache' }
-  // sw.js is served from /pwa/ but must control the whole app (scope "/",
-  // matching start_url). This header is what lets a worker ask for a scope
-  // wider than its own script directory — paired with { scope: '/' } on the
-  // register() call in inject.js.
-  if (rel === 'sw.js') headers['Service-Worker-Allowed'] = '/'
-  const out = GZIPPABLE_PWA_EXTS[ext] ? maybeGzip(req, body, headers) : body
+  const headers = { 'Content-Type': entry.contentType, 'Cache-Control': 'no-cache', 'ETag': entry.etag }
+  if (entry.serviceWorkerAllowed) headers['Service-Worker-Allowed'] = '/'
+  let out = entry.body
+  if (entry.gzip && acceptsGzip(req)) {
+    out = entry.gzip
+    headers['content-encoding'] = 'gzip'
+    appendVaryAcceptEncoding(headers)
+  }
+  headers['content-length'] = String(out.length)
   res.writeHead(200, sanitizeOutHeaders(req, headers))
-  res.end(out)
+  res.end(req.method === 'HEAD' ? undefined : out)
   return true
 }
 
@@ -1819,24 +1887,18 @@ function serveManifest(req, res) {
   if (!handoff || !resolveInstallHandoff(handoff)) {
     return servePwaAsset(req, res)
   }
-  var body
-  try {
-    body = fs.readFileSync(path.join(PWA_DIR, 'manifest.json'), 'utf8')
-  } catch (e) {
-    return false
+  if (!pwaManifestBase) {
+    return pwaAssetCache.has('manifest.json') ? servePwaAsset(req, res) : false
   }
-  try {
-    var manifest = JSON.parse(body)
-    manifest.start_url = '/lan-gate/pwa-handoff?t=' + encodeURIComponent(handoff)
-    res.writeHead(200, sanitizeOutHeaders(req, {
-      'Content-Type': 'application/manifest+json; charset=utf-8',
-      'Cache-Control': 'no-store'
-    }))
-    res.end(req.method === 'HEAD' ? undefined : JSON.stringify(manifest))
-    return true
-  } catch (e) {
-    return servePwaAsset(req, res)
-  }
+  var manifest = Object.assign({}, pwaManifestBase, {
+    start_url: '/lan-gate/pwa-handoff?t=' + encodeURIComponent(handoff)
+  })
+  res.writeHead(200, sanitizeOutHeaders(req, {
+    'Content-Type': 'application/manifest+json; charset=utf-8',
+    'Cache-Control': 'no-store'
+  }))
+  res.end(req.method === 'HEAD' ? undefined : JSON.stringify(manifest))
+  return true
 }
 
 function pwaHandoffHandler(req, res, client, local, device) {
@@ -1879,7 +1941,11 @@ const UUID_POLYFILL = 'if(!window.crypto||!window.crypto.randomUUID){window.cryp
   'return h}}'
 
 function injectDeviceAttr(html, kind) { if (!kind) return html; var m = html.match(/<html[^>]*/i); if (!m) return html; return html.slice(0, m.index) + m[0] + ' data-lan-device="' + kind + '"' + html.slice(m.index + m[0].length) }
-function readPwaText(name) { try { return fs.readFileSync(path.join(PWA_DIR, name), 'utf8') } catch (e) { return '' } }
+function readPwaText(name) {
+  var cached = pwaAssetCache.get(name)
+  if (cached) return cached.body.toString('utf8')
+  try { return fs.readFileSync(path.join(PWA_DIR, name), 'utf8') } catch (e) { return '' }
+}
 const INJECT_JS = readPwaText('inject.js')
 
 // NOTE (2026-08-17): this used to be where an inline `DEVICE_CSS` <style>
@@ -3050,7 +3116,7 @@ function launchSignatureFromHtml(html, bootSig, bootDigest) {
   })
 }
 function weakEtagForSignature(signature) {
-  var digest = crypto.createHash('sha256').update(String(signature)).digest('base64')
+  var digest = crypto.createHash('sha256').update(Buffer.isBuffer(signature) ? signature : String(signature)).digest('base64')
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '').slice(0, 32)
   return 'W/"' + digest + '"'
 }
@@ -3543,16 +3609,27 @@ function sendPluginPartsResponse(req, res, entries, parts, extraSetCookies, forc
   }
   appendSetCookies(headers, extraSetCookies)
   var body = payload.body
-  if (forceGzip) {
-    body = zlib.gzipSync(body, { level: 4 })
-    headers['Content-Encoding'] = 'gzip'
-    headers['Content-Length'] = String(body.length)
-    headers['Vary'] = 'Accept-Encoding'
-  } else {
-    body = maybeGzip(req, body, headers)
+  function finish(outBody) {
+    if (res.writableEnded || res.destroyed) return
+    res.writeHead(200, sanitizeOutHeaders(req, headers))
+    res.end(req.method === 'HEAD' ? undefined : outBody)
   }
-  res.writeHead(200, sanitizeOutHeaders(req, headers))
-  res.end(req.method === 'HEAD' ? undefined : body)
+  if (forceGzip) {
+    zlib.gzip(body, { level: 4 }, function (err, gz) {
+      if (res.writableEnded || res.destroyed) return
+      if (err || !gz) {
+        headers['Content-Length'] = String(body.length)
+        finish(body)
+        return
+      }
+      headers['Content-Encoding'] = 'gzip'
+      headers['Content-Length'] = String(gz.length)
+      headers['Vary'] = 'Accept-Encoding'
+      finish(gz)
+    })
+  } else {
+    maybeGzip(req, body, headers, finish)
+  }
 }
 function handlePluginComboRequest(req, res, client, device, fallback, signal) {
   if (req.method !== 'GET' && req.method !== 'HEAD') { fallback(); return }
@@ -3678,9 +3755,11 @@ function pluginHashesHandler(req, res, client, device, signal) {
     var headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }
     appendSetCookies(headers, extraSetCookies)
     var payload = Buffer.from(JSON.stringify({ ok: true, rev: manifest.rev, hashes: hashes }), 'utf8')
-    var body = maybeGzip(req, payload, headers)
-    res.writeHead(200, sanitizeOutHeaders(req, headers))
-    res.end(body)
+    maybeGzip(req, payload, headers, function (body) {
+      if (res.writableEnded || res.destroyed) return
+      res.writeHead(200, sanitizeOutHeaders(req, headers))
+      res.end(body)
+    })
   }
   if (!missing.length) {
     sendHashes(null)
@@ -3809,9 +3888,14 @@ function sendUpstreamResponse(req, res, device, upRes, extraSetCookies) {
         }
         delete outHeaders['content-length']
         var rawBuf = Buffer.from(html, 'utf8')
-        var payload = maybeGzip(req, rawBuf, outHeaders)
-        res.writeHead(upRes.statusCode || 502, outHeaders)
-        res.end(payload)
+        var statusCode = upRes.statusCode || 502
+        maybeGzip(req, rawBuf, outHeaders, function (payload) {
+          if (res.writableEnded || res.destroyed) return
+          try {
+            res.writeHead(statusCode, outHeaders)
+            res.end(payload)
+          } catch (e) { try { res.end() } catch (e2) {} }
+        })
       } catch (e) { try { res.end() } catch (e2) {} }
     })
     upRes.on('error', function () { if (!done) { done = true; try { res.end() } catch (e) {} } })

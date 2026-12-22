@@ -5173,3 +5173,243 @@ test('gateway: pwaBoot viaGateway flag and ETag separate local direct pages from
   const remoteAgain = await request(SHARED_PORT, { path: '/', headers: remoteHeaders })
   assert.strictEqual(remoteAgain.headers.etag, remote.headers.etag, 'paired remote ETag stays stable')
 })
+
+test('gateway: PWA assets serve pre-compressed buffers with weak ETag, 304 Not Modified, HEAD, and handoff manifest no-store', async () => {
+  const swPlain = await request(SHARED_PORT, { path: '/pwa/sw.js', headers: { 'accept-encoding': 'identity' } })
+  assert.strictEqual(swPlain.status, 200)
+  assert.strictEqual(swPlain.headers['content-encoding'], undefined)
+  assert.strictEqual(swPlain.headers['cache-control'], 'no-cache')
+  assert.strictEqual(swPlain.headers['service-worker-allowed'], '/')
+  assert.strictEqual(swPlain.headers['content-length'], String(swPlain.raw.length))
+  assert.match(swPlain.headers.etag || '', /^W\/"[A-Za-z0-9_-]+"$/)
+
+  const swGz = await request(SHARED_PORT, { path: '/pwa/sw.js', headers: { 'accept-encoding': 'gzip' } })
+  assert.strictEqual(swGz.status, 200)
+  assert.strictEqual(swGz.headers['content-encoding'], 'gzip')
+  assert.match(swGz.headers.vary || '', /\bAccept-Encoding\b/i)
+  assert.strictEqual(swGz.headers['service-worker-allowed'], '/')
+  assert.strictEqual(swGz.headers['content-length'], String(swGz.raw.length))
+  assert.strictEqual(swGz.headers.etag, swPlain.headers.etag)
+  assert.deepStrictEqual(zlib.gunzipSync(swGz.raw), swPlain.raw)
+
+  const sw304 = await request(SHARED_PORT, { path: '/pwa/sw.js', headers: { 'if-none-match': swPlain.headers.etag, 'accept-encoding': 'gzip' } })
+  assert.strictEqual(sw304.status, 304)
+  assert.strictEqual(sw304.raw.length, 0)
+  assert.strictEqual(sw304.headers.etag, swPlain.headers.etag)
+  assert.strictEqual(sw304.headers['cache-control'], 'no-cache')
+  assert.strictEqual(sw304.headers['service-worker-allowed'], '/')
+
+  const swMismatch = await request(SHARED_PORT, { path: '/pwa/sw.js', headers: { 'if-none-match': 'W/"stale-etag"' } })
+  assert.strictEqual(swMismatch.status, 200)
+  assert.deepStrictEqual(swMismatch.raw, swPlain.raw)
+
+  const swHead = await request(SHARED_PORT, { method: 'HEAD', path: '/pwa/sw.js', headers: { 'accept-encoding': 'gzip' } })
+  assert.strictEqual(swHead.status, 200)
+  assert.strictEqual(swHead.raw.length, 0)
+  assert.strictEqual(swHead.headers['content-encoding'], 'gzip')
+  assert.strictEqual(swHead.headers['content-length'], String(swGz.raw.length))
+  assert.strictEqual(swHead.headers['service-worker-allowed'], '/')
+
+  const injectPlain = await request(SHARED_PORT, { path: '/pwa/inject.js', headers: { 'accept-encoding': 'identity' } })
+  assert.strictEqual(injectPlain.status, 200)
+  assert.strictEqual(injectPlain.headers['service-worker-allowed'], undefined)
+  assert.match(injectPlain.headers.etag || '', /^W\/"[A-Za-z0-9_-]+"$/)
+
+  const injectGz = await request(SHARED_PORT, { path: '/pwa/inject.js', headers: { 'accept-encoding': 'gzip' } })
+  assert.strictEqual(injectGz.status, 200)
+  assert.strictEqual(injectGz.headers['content-encoding'], 'gzip')
+  assert.deepStrictEqual(zlib.gunzipSync(injectGz.raw), injectPlain.raw)
+
+  const inject304 = await request(SHARED_PORT, { path: '/pwa/inject.js', headers: { 'if-none-match': injectPlain.headers.etag } })
+  assert.strictEqual(inject304.status, 304)
+  assert.strictEqual(inject304.raw.length, 0)
+  assert.strictEqual(inject304.headers.etag, injectPlain.headers.etag)
+  assert.strictEqual(inject304.headers['cache-control'], 'no-cache')
+
+  // Unknown /pwa/* path must still fall through synchronously to forwardRequest.
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('upstream-fallback')
+  }
+  const fallback = await request(SHARED_PORT, { path: '/pwa/does-not-exist-asset.txt' })
+  assert.strictEqual(fallback.status, 200)
+  assert.strictEqual(fallback.body, 'upstream-fallback')
+
+  // Handoff manifest preserves Cache-Control: no-store, HEAD behavior, and does not mutate cached base manifest.
+  sharedHandler = null
+  const paired = await pairDevice(SHARED_PORT, 'manifest-handoff-phone')
+  const page = await request(SHARED_PORT, { path: '/', headers: { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html' } })
+  const handoffMatch = /href="(\/pwa\/manifest\.json\?handoff=[^"]+)"/.exec(page.body)
+  assert.ok(handoffMatch, 'paired mobile page injects handoff manifest link')
+  const handoffPath = handoffMatch[1]
+  const handoffTok = new URL(handoffPath, 'http://x').searchParams.get('handoff')
+
+  const handoffRes = await request(SHARED_PORT, { path: handoffPath, headers: REMOTE_HEADERS })
+  assert.strictEqual(handoffRes.status, 200)
+  assert.strictEqual(handoffRes.headers['content-type'], 'application/manifest+json; charset=utf-8')
+  assert.strictEqual(handoffRes.headers['cache-control'], 'no-store')
+  const handoffJson = JSON.parse(handoffRes.body)
+  assert.strictEqual(handoffJson.start_url, '/lan-gate/pwa-handoff?t=' + encodeURIComponent(handoffTok))
+
+  const handoffHead = await request(SHARED_PORT, { method: 'HEAD', path: handoffPath, headers: REMOTE_HEADERS })
+  assert.strictEqual(handoffHead.status, 200)
+  assert.strictEqual(handoffHead.raw.length, 0)
+  assert.strictEqual(handoffHead.headers['cache-control'], 'no-store')
+
+  const baseManifest = await request(SHARED_PORT, { path: '/pwa/manifest.json' })
+  assert.strictEqual(baseManifest.status, 200)
+  assert.strictEqual(JSON.parse(baseManifest.body).start_url, '/', 'cached base manifest start_url is not mutated')
+})
+
+test('gateway: servePwaAsset and serveManifest perform zero per-request disk reads and request paths use async zlib.gzip', async (t) => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'lan-gate-server.cjs'), 'utf8')
+  function extractFn(name) {
+    const start = src.indexOf('function ' + name + '(')
+    assert.ok(start >= 0, 'found function ' + name)
+    let depth = 0
+    let inBody = false
+    for (let i = start; i < src.length; i++) {
+      if (src[i] === '{') { depth++; inBody = true }
+      else if (src[i] === '}') {
+        depth--
+        if (inBody && depth === 0) return src.slice(start, i + 1)
+      }
+    }
+    throw new Error('unterminated function ' + name)
+  }
+
+  for (const fnName of ['maybeGzip', 'sendPluginPartsResponse', 'pluginHashesHandler', 'sendUpstreamResponse']) {
+    assert.ok(!extractFn(fnName).includes('gzipSync'), fnName + ' must not call zlib.gzipSync')
+  }
+  for (const fnName of ['servePwaAsset', 'serveManifest']) {
+    assert.ok(!extractFn(fnName).includes('readFileSync'), fnName + ' must not call fs.readFileSync')
+  }
+
+  // Dynamic check: instrument fs.readFileSync inside a live gateway child process and verify
+  // zero reads under pwa/ occur after startup across repeated asset, 304, and handoff manifest requests.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-pwa-disk-'))
+  const logFile = path.join(tmpDir, 'pwa-reads.log')
+  const hookFile = path.join(tmpDir, 'fs-hook.cjs')
+  const pwaDirAbs = path.resolve(path.join(__dirname, '..', 'pwa'))
+  fs.writeFileSync(logFile, '')
+  fs.writeFileSync(hookFile, [
+    "'use strict'",
+    "const fs = require('node:fs')",
+    "const path = require('node:path')",
+    'const logPath = ' + JSON.stringify(logFile),
+    'const pwaDir = ' + JSON.stringify(pwaDirAbs),
+    'const origReadFileSync = fs.readFileSync',
+    'fs.readFileSync = function (filePath) {',
+    '  try {',
+    "    if (typeof filePath === 'string' && path.resolve(filePath).indexOf(pwaDir) === 0) {",
+    "      fs.appendFileSync(logPath, path.resolve(filePath) + '\\n')",
+    '    }',
+    '  } catch (e) {}',
+    '  return origReadFileSync.apply(this, arguments)',
+    '}',
+  ].join('\n'))
+
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port, {
+    NODE_OPTIONS: (process.env.NODE_OPTIONS ? process.env.NODE_OPTIONS + ' ' : '') + '--require=' + hookFile,
+  })
+  t.after(async () => {
+    await stopAll(target, gw.child)
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
+  })
+  const port = await gw.ready
+
+  // Startup should have preloaded pwa/ assets; clear the log now so only post-startup reads appear.
+  const startupReads = fs.readFileSync(logFile, 'utf8').trim()
+  assert.ok(startupReads.length > 0, 'startup preloads pwa/ assets into memory')
+  fs.writeFileSync(logFile, '')
+
+  const paired = await pairDevice(port, 'zero-disk-phone')
+  const page = await request(port, { path: '/', headers: { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html' } })
+  const handoffMatch = /href="(\/pwa\/manifest\.json\?handoff=[^"]+)"/.exec(page.body)
+  assert.ok(handoffMatch)
+
+  const swFirst = await request(port, { path: '/pwa/sw.js', headers: { 'accept-encoding': 'gzip' } })
+  assert.strictEqual(swFirst.status, 200)
+  for (let i = 0; i < 5; i++) {
+    const sw304 = await request(port, { path: '/pwa/sw.js', headers: { 'if-none-match': swFirst.headers.etag, 'accept-encoding': 'gzip' } })
+    assert.strictEqual(sw304.status, 304)
+    const inj = await request(port, { path: '/pwa/inject.js', headers: { 'accept-encoding': 'gzip' } })
+    assert.strictEqual(inj.status, 200)
+    const man = await request(port, { path: handoffMatch[1], headers: REMOTE_HEADERS })
+    assert.strictEqual(man.status, 200)
+  }
+
+  const perRequestReads = fs.readFileSync(logFile, 'utf8').trim()
+  assert.strictEqual(perRequestReads, '', 'zero fs.readFileSync calls under pwa/ during request handling')
+})
+
+test('gateway: async gzip compresses buffered HTML, plugin-hashes, and plugin-delta and survives mid-flight disconnect', async () => {
+  const entries = []
+  for (let i = 0; i < 40; i++) {
+    entries.push({ id: 'pkg-gzip-' + i, url: 'plugins/??pkg-gzip-' + i + '/client.js&rev=aaaa' + String(i).padStart(4, '0'), rev: 'aaaa' + String(i).padStart(4, '0') })
+  }
+  const graph = {
+    rev: 'async-gzip-rev',
+    entries,
+    batches: [{ phase: 'application', url: 'plugins/??pkg-gzip-0/client.js&rev=bbbb1111', rev: 'bbbb1111', entries: ['pkg-gzip-0'] }],
+  }
+  const largePadding = '<!-- ' + 'x'.repeat(2048) + ' -->'
+  const htmlPage = '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-abc12345.css"><script>globalThis["__DSH_BOOT__"] = '
+    + JSON.stringify(graph)
+    + '</script><script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div>' + largePadding + '</body></html>'
+  const pluginBody = 'export const v = ' + JSON.stringify('p'.repeat(4096)) + ';\n'
+
+  sharedHandler = (req, res) => {
+    if (req.url && req.url.startsWith('/plugins/??')) {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end(pluginBody)
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(htmlPage)
+  }
+
+  const paired = await pairDevice(SHARED_PORT, 'async-gzip-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, 'accept-encoding': 'gzip' }
+
+  const htmlRes = await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+  assert.strictEqual(htmlRes.status, 200)
+  assert.strictEqual(htmlRes.headers['content-encoding'], 'gzip')
+  assert.match(htmlRes.headers.vary || '', /\bAccept-Encoding\b/i)
+  const htmlText = zlib.gunzipSync(htmlRes.raw).toString('utf8')
+  assert.ok(htmlText.includes('window.__DSH_PWA__'))
+
+  const hashesRes = await request(SHARED_PORT, { path: '/lan-gate/plugin-hashes?rev=async-gzip-rev', headers })
+  assert.strictEqual(hashesRes.status, 200)
+  assert.strictEqual(hashesRes.headers['content-encoding'], 'gzip')
+  assert.match(hashesRes.headers.vary || '', /\bAccept-Encoding\b/i)
+  const hashesJson = JSON.parse(zlib.gunzipSync(hashesRes.raw).toString('utf8'))
+  assert.strictEqual(hashesJson.ok, true)
+  assert.strictEqual(Object.keys(hashesJson.hashes).length, 40)
+
+  const deltaRes = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify([{ id: entries[0].id, rev: entries[0].rev }]),
+  })
+  assert.strictEqual(deltaRes.status, 200)
+  assert.strictEqual(deltaRes.headers['content-encoding'], 'gzip')
+  assert.strictEqual(deltaRes.headers.vary, 'Accept-Encoding')
+  assert.ok(deltaRes.headers['x-dsh-part-meta'])
+  assert.ok(deltaRes.headers['x-dsh-part-lengths'])
+  assert.strictEqual(zlib.gunzipSync(deltaRes.raw).toString('utf8'), pluginBody)
+
+  // Client disconnects mid-request while response is being compressed: gateway must stay healthy.
+  await new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port: SHARED_PORT, path: '/', headers: { ...headers, accept: 'text/html' } })
+    req.on('error', () => resolve())
+    req.on('close', () => resolve())
+    req.end()
+    setImmediate(() => req.destroy())
+  })
+  const health = await request(SHARED_PORT, { path: '/lan-gate/status' })
+  assert.strictEqual(health.status, 200)
+})
+
