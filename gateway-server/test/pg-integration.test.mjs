@@ -379,9 +379,51 @@ function runTestChild(mode, schema, deadlineMs) {
     t.after(() => legacy.close());
     const owner = await legacy.createUser({ email: 'route-legacy@local', passwordHash: 'unused', role: 'admin' });
     const network = await legacy.createNetwork({ ownerId: owner.id, name: 'Hosted Route Legacy', admissionMode: 'both', joinKeyEnc: enc('route-key'), maxPeers: 8 });
-    await legacy.upsertMemberJoinAttempt({ networkId: network.id, nodeId: 'aa11bb22', name: 'Alpha', publicKeyHex: 'aa'.repeat(32), joinKeyMatched: true, verifiedJoinKeyEnc: network.joinKeyEnc });
-    await legacy.upsertMemberJoinAttempt({ networkId: network.id, nodeId: 'cc33dd44', name: 'Beta', publicKeyHex: 'cc'.repeat(32), joinKeyMatched: true, verifiedJoinKeyEnc: network.joinKeyEnc });
+    const members = [
+      { nodeId: 'aa11bb22', name: 'Alpha', publicKeyHex: 'aa'.repeat(32) },
+      { nodeId: 'cc33dd44', name: 'Beta', publicKeyHex: 'cc'.repeat(32) },
+      { nodeId: 'ee55ff66', name: 'Gamma', publicKeyHex: 'ee'.repeat(32) },
+      { nodeId: '1100aa11', name: 'Delta', publicKeyHex: '11'.repeat(32) },
+      { nodeId: '2200bb22', name: 'Epsilon', publicKeyHex: '22'.repeat(32) },
+      { nodeId: '3300cc33', name: 'Zeta', publicKeyHex: '33'.repeat(32) },
+    ];
+    const expectedRoutes = new Map(
+      members.map((m) => [m.nodeId, deriveHostedRouteId(network.id, m.nodeId)]),
+    );
+    for (const member of members) {
+      await legacy.upsertMemberJoinAttempt({
+        networkId: network.id,
+        nodeId: member.nodeId,
+        name: member.name,
+        publicKeyHex: member.publicKeyHex,
+        joinKeyMatched: true,
+        verifiedJoinKeyEnc: network.joinKeyEnc,
+      });
+    }
     await legacy.updateMemberProfile(network.id, 'cc33dd44', { pwaSubdomain: 'beta' });
+
+    // Before simulating the legacy table (drop column), new writes must persist
+    // hosted_route_id directly and route lookups must hit immediately.
+    const { rows: directRows } = await withRootClient(url, (c) =>
+      c.query(
+        `SELECT node_id, hosted_route_id FROM "${schema}".network_members WHERE network_id = $1 ORDER BY node_id`,
+        [network.id],
+      ),
+    );
+    assert.deepEqual(
+      directRows,
+      [...members]
+        .sort((a, b) => (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0))
+        .map((m) => ({ node_id: m.nodeId, hosted_route_id: expectedRoutes.get(m.nodeId) })),
+    );
+    for (const member of members) {
+      const route = expectedRoutes.get(member.nodeId);
+      assert.equal(
+        (await legacy.findMemberByHostedRouteId(route))?.nodeId,
+        member.nodeId,
+        `INSERT must write hosted_route_id for ${member.nodeId}`,
+      );
+    }
     await legacy.close();
 
     await withRootClient(url, (c) => c.query('ALTER TABLE network_members DROP COLUMN hosted_route_id'));
@@ -389,11 +431,25 @@ function runTestChild(mode, schema, deadlineMs) {
 
     const routeA = deriveHostedRouteId(network.id, 'aa11bb22');
     const routeB = deriveHostedRouteId(network.id, 'cc33dd44');
+    const routeC = deriveHostedRouteId(network.id, 'ee55ff66');
     assert.equal((await legacy.findMemberByHostedRouteId(routeA))?.nodeId, 'aa11bb22');
     assert.equal((await legacy.findMemberByPwaLabel(`d-${routeA}`))?.nodeId, 'aa11bb22');
     assert.equal((await legacy.findMemberByHostedRouteId(routeB))?.pwaSubdomain, 'beta');
     assert.equal(await legacy.findMemberByPwaLabel(`d-${routeB}`), null);
     assert.equal((await legacy.findMemberByPwaLabel('beta'))?.nodeId, 'cc33dd44');
+    assert.equal((await legacy.findMemberByHostedRouteId(routeC))?.nodeId, 'ee55ff66');
+    const { rows: backfilled } = await withRootClient(url, (c) =>
+      c.query(
+        `SELECT node_id, hosted_route_id FROM "${schema}".network_members WHERE network_id = $1 ORDER BY node_id`,
+        [network.id],
+      ),
+    );
+    assert.deepEqual(
+      backfilled,
+      [...members]
+        .sort((a, b) => (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0))
+        .map((m) => ({ node_id: m.nodeId, hosted_route_id: expectedRoutes.get(m.nodeId) })),
+    );
 
     const { rows: idxRows } = await withRootClient(url, (c) =>
       c.query(
@@ -411,6 +467,140 @@ function runTestChild(mode, schema, deadlineMs) {
     // Repeated initSchema must remain idempotent.
     await legacy.initSchema();
     assert.equal((await legacy.findMemberByHostedRouteId(routeA))?.nodeId, 'aa11bb22');
+    assert.equal((await legacy.findMemberByHostedRouteId(routeC))?.nodeId, 'ee55ff66');
+    const { rows: remainingNull } = await withRootClient(url, (c) =>
+      c.query(`SELECT COUNT(*)::int AS n FROM "${schema}".network_members WHERE hosted_route_id IS NULL`),
+    );
+    assert.equal(remainingNull[0].n, 0);
+
+    // Cross-batch on real PG: 5 historical NULL rows + 1 pre-existing non-null value,
+    // backfilled with batchSize=2 -> 2 + 2 + 1 (three short transactions).
+    const sentinelNode = '3300cc33';
+    const sentinelRoute = 'abcdef0123456789';
+    await withRootClient(url, async (c) => {
+      await c.query(`UPDATE "${schema}".network_members SET hosted_route_id = NULL WHERE network_id = $1`, [network.id]);
+      await c.query(
+        `UPDATE "${schema}".network_members SET hosted_route_id = $1 WHERE network_id = $2 AND node_id = $3`,
+        [sentinelRoute, network.id, sentinelNode],
+      );
+    });
+    await legacy.backfillHostedRouteIds(2);
+    const { rows: batchedRows } = await withRootClient(url, (c) =>
+      c.query(
+        `SELECT node_id, hosted_route_id FROM "${schema}".network_members WHERE network_id = $1 ORDER BY node_id`,
+        [network.id],
+      ),
+    );
+    assert.deepEqual(
+      batchedRows,
+      [...members]
+        .sort((a, b) => (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0))
+        .map((m) => ({
+          node_id: m.nodeId,
+          hosted_route_id: m.nodeId === sentinelNode ? sentinelRoute : expectedRoutes.get(m.nodeId),
+        })),
+      'batchSize=2 must fill all 5 NULL rows and preserve the pre-existing non-null value',
+    );
+    assert.equal((await legacy.findMemberByHostedRouteId(sentinelRoute))?.nodeId, sentinelNode);
+    assert.equal((await legacy.findMemberByHostedRouteId(expectedRoutes.get(sentinelNode))), null);
+  });
+
+  test('concurrent two-connection backfill and index creation serialize without 40P01 or 23505', { timeout: 30_000 }, async (t) => {
+    const schema = await createOwnedSchema(rawUrl);
+    t.after(() => dropOwnedSchema(rawUrl, schema));
+    const setupUrl = databaseUrlFor(schema, 'zr_hosted_route_race_setup');
+    const nodeIds = ['a0000001', 'a0000002', 'a0000003', 'a0000004', 'a0000005', 'a0000006'];
+    const sentinelNode = 'a0000006';
+    const sentinelRoute = 'f0e1d2c3b4a59687';
+    const setup = await PgStore.connect(setupUrl);
+    let network;
+    try {
+      const owner = await setup.createUser({ email: 'route-race@local', passwordHash: 'unused', role: 'admin' });
+      network = await setup.createNetwork({
+        ownerId: owner.id,
+        name: 'Hosted Route Race',
+        admissionMode: 'both',
+        joinKeyEnc: enc('race-key'),
+        maxPeers: 8,
+      });
+      for (let i = 0; i < nodeIds.length; i += 1) {
+        await setup.upsertMemberJoinAttempt({
+          networkId: network.id,
+          nodeId: nodeIds[i],
+          name: `Race ${i + 1}`,
+          publicKeyHex: String(i + 1).padStart(2, '0').repeat(32),
+          joinKeyMatched: true,
+          verifiedJoinKeyEnc: network.joinKeyEnc,
+        });
+      }
+    } finally {
+      await setup.close();
+    }
+    const expectedRoutes = new Map(
+      nodeIds.map((nodeId) => [nodeId, deriveHostedRouteId(network.id, nodeId)]),
+    );
+
+    // Simulate legacy state: missing hosted_route_id index, 5 NULL rows, 1 existing non-null value.
+    await withRootClient(setupUrl, async (c) => {
+      await c.query(`DROP INDEX IF EXISTS "${schema}".idx_members_hosted_route_id`);
+      await c.query(`UPDATE "${schema}".network_members SET hosted_route_id = NULL WHERE network_id = $1`, [network.id]);
+      await c.query(
+        `UPDATE "${schema}".network_members SET hosted_route_id = $1 WHERE network_id = $2 AND node_id = $3`,
+        [sentinelRoute, network.id, sentinelNode],
+      );
+      const idx = await c.query(
+        `SELECT to_regclass($1) AS idx`,
+        [`"${schema}".idx_members_hosted_route_id`],
+      );
+      assert.equal(idx.rows[0].idx, null, 'index must be absent before the concurrent reopen');
+    });
+
+    let raceA;
+    let raceB;
+    try {
+      const settled = await Promise.allSettled([
+        PgStore.connect(databaseUrlFor(schema, 'zr_hosted_route_race_a')),
+        PgStore.connect(databaseUrlFor(schema, 'zr_hosted_route_race_b')),
+      ]);
+      if (settled[0].status === 'fulfilled') raceA = settled[0].value;
+      if (settled[1].status === 'fulfilled') raceB = settled[1].value;
+      const failures = settled
+        .filter((r) => r.status === 'rejected')
+        .map((r) => `${r.reason?.code ?? 'error'}: ${r.reason?.message ?? r.reason}`);
+      assert.deepEqual(failures, [], 'both concurrent PgStore.connect calls must succeed without 40P01/23505');
+
+      const { rows: afterRace } = await withRootClient(setupUrl, (c) =>
+        c.query(
+          `SELECT node_id, hosted_route_id FROM "${schema}".network_members WHERE network_id = $1 ORDER BY node_id`,
+          [network.id],
+        ),
+      );
+      assert.deepEqual(
+        afterRace,
+        [...nodeIds].sort().map((nodeId) => ({
+          node_id: nodeId,
+          hosted_route_id: nodeId === sentinelNode ? sentinelRoute : expectedRoutes.get(nodeId),
+        })),
+        'all historical NULL rows must be backfilled while the pre-existing value is preserved',
+      );
+      const { rows: idxRows } = await withRootClient(setupUrl, (c) =>
+        c.query(
+          `SELECT ix.indisunique
+           FROM pg_index ix
+           JOIN pg_class i ON i.oid = ix.indexrelid
+           JOIN pg_namespace n ON n.oid = i.relnamespace
+           WHERE n.nspname = $1 AND i.relname = 'idx_members_hosted_route_id'`,
+          [schema],
+        ),
+      );
+      assert.equal(idxRows.length, 1);
+      assert.equal(idxRows[0].indisunique, false);
+      assert.equal((await raceA.findMemberByHostedRouteId(expectedRoutes.get('a0000001')))?.nodeId, 'a0000001');
+      assert.equal((await raceB.findMemberByHostedRouteId(sentinelRoute))?.nodeId, sentinelNode);
+    } finally {
+      await raceA?.close().catch(() => {});
+      await raceB?.close().catch(() => {});
+    }
   });
 
   test('owner pairingOwnerId resurrects revoked members and skips invite when ungenerated', async (t) => {

@@ -73,6 +73,11 @@ import type {
   VerifyEmailOtpInput,
 } from './types.js';
 
+/** 旧库 hosted_route_id 回填批量：每批独立短事务，避免大表长事务与锁竞争 */
+const HOSTED_ROUTE_BACKFILL_BATCH_SIZE = 500;
+/** hosted_route_id 索引创建的事务级咨询锁 key：双实例并发 initSchema 时串行 DDL，避免系统目录 23505 */
+const HOSTED_ROUTE_INDEX_LOCK_KEY = 1515279694;
+
 const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
   `CREATE TABLE IF NOT EXISTS system_settings (
     key TEXT PRIMARY KEY,
@@ -407,28 +412,53 @@ export class PgStore implements GatewayStore {
       await this.query(ddl, []);
     }
     await this.backfillHostedRouteIds();
-    await this.query(
-      'CREATE INDEX IF NOT EXISTS idx_members_hosted_route_id ON network_members(hosted_route_id)',
-      [],
-    );
+    await this.inTransaction(async (tx) => {
+      await tx('SELECT pg_advisory_xact_lock($1::bigint)', [HOSTED_ROUTE_INDEX_LOCK_KEY]);
+      await tx(
+        'CREATE INDEX IF NOT EXISTS idx_members_hosted_route_id ON network_members(hosted_route_id)',
+        [],
+      );
+    });
   }
 
-  private async backfillHostedRouteIds(): Promise<void> {
-    const { rows } = await this.query(
-      'SELECT network_id, node_id FROM network_members WHERE hosted_route_id IS NULL',
-      [],
-    );
-    if (rows.length === 0) return;
-    await this.inTransaction(async (tx) => {
-      for (const row of rows) {
-        const networkId = str(row.network_id);
-        const nodeId = str(row.node_id);
-        await tx(
-          'UPDATE network_members SET hosted_route_id = $3 WHERE network_id = $1 AND node_id = $2 AND hosted_route_id IS NULL',
-          [networkId, nodeId, deriveHostedRouteId(networkId, nodeId)],
+  private async backfillHostedRouteIds(batchSize = HOSTED_ROUTE_BACKFILL_BATCH_SIZE): Promise<void> {
+    while (true) {
+      // 选批与 unnest 更新同处一个短事务：SELECT ... FOR UPDATE 按主键顺序真实锁定目标行，
+      // 并发实例持锁顺序一致，避免 UPDATE FROM 计划不保证加锁顺序导致 40P01 死锁。
+      const batchLength = await this.inTransaction(async (tx) => {
+        const { rows } = await tx(
+          `SELECT network_id, node_id
+           FROM network_members
+           WHERE hosted_route_id IS NULL
+           ORDER BY network_id, node_id
+           LIMIT $1
+           FOR UPDATE`,
+          [batchSize],
         );
-      }
-    });
+        if (rows.length === 0) return 0;
+        const networkIds: string[] = [];
+        const nodeIds: string[] = [];
+        const routeIds: string[] = [];
+        for (const row of rows) {
+          const networkId = str(row.network_id);
+          const nodeId = str(row.node_id);
+          networkIds.push(networkId);
+          nodeIds.push(nodeId);
+          routeIds.push(deriveHostedRouteId(networkId, nodeId));
+        }
+        await tx(
+          `UPDATE network_members AS m
+           SET hosted_route_id = v.hosted_route_id
+           FROM unnest($1::text[], $2::text[], $3::text[]) AS v(network_id, node_id, hosted_route_id)
+           WHERE m.network_id = v.network_id
+             AND m.node_id = v.node_id
+             AND m.hosted_route_id IS NULL`,
+          [networkIds, nodeIds, routeIds],
+        );
+        return rows.length;
+      });
+      if (batchLength === 0 || batchLength < batchSize) break;
+    }
   }
 
   /**

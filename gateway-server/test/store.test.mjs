@@ -2011,6 +2011,43 @@ describe('Slice 1 advancedTuning store persistence & validation', () => {
 });
 
 describe('hosted_route_id persistence, backfill, and index query plan', () => {
+  const BACKFILL_SELECT_SQL =
+    'SELECT network_id, node_id FROM network_members WHERE hosted_route_id IS NULL ORDER BY network_id, node_id LIMIT $1 FOR UPDATE';
+  const BACKFILL_UPDATE_SQL =
+    'UPDATE network_members AS m SET hosted_route_id = v.hosted_route_id FROM unnest($1::text[], $2::text[], $3::text[]) AS v(network_id, node_id, hosted_route_id) WHERE m.network_id = v.network_id AND m.node_id = v.node_id AND m.hosted_route_id IS NULL';
+
+  function createBackfillStore(initialRows) {
+    const members = initialRows.map((row) => ({ ...row }));
+    members.sort((a, b) => a.network_id.localeCompare(b.network_id) || a.node_id.localeCompare(b.node_id));
+    const statements = [];
+    const store = new PgStore(async (sql, params = []) => {
+      const compact = sql.replace(/\s+/g, ' ').trim();
+      statements.push({ sql: compact, params });
+      if (/^(BEGIN|COMMIT|ROLLBACK)$/i.test(compact)) return { rows: [] };
+      if (compact === BACKFILL_SELECT_SQL) {
+        assert.equal(params.length, 1);
+        assert.ok(Number.isInteger(params[0]) && params[0] > 0);
+        const pending = members.filter((m) => m.hosted_route_id === null).slice(0, params[0]);
+        return { rows: pending.map((m) => ({ network_id: m.network_id, node_id: m.node_id })) };
+      }
+      if (compact === BACKFILL_UPDATE_SQL) {
+        const [networkIds, nodeIds, routeIds] = params;
+        assert.ok(Array.isArray(networkIds) && Array.isArray(nodeIds) && Array.isArray(routeIds));
+        assert.equal(networkIds.length, nodeIds.length);
+        assert.equal(networkIds.length, routeIds.length);
+        for (let i = 0; i < networkIds.length; i += 1) {
+          const member = members.find((m) => m.network_id === networkIds[i] && m.node_id === nodeIds[i]);
+          assert.ok(member, `UPDATE references unknown member ${networkIds[i]}/${nodeIds[i]}`);
+          assert.equal(routeIds[i], deriveHostedRouteId(networkIds[i], nodeIds[i]));
+          if (member.hosted_route_id === null) member.hosted_route_id = routeIds[i];
+        }
+        return { rows: [] };
+      }
+      throw new Error(`unexpected SQL in backfill test: ${compact}`);
+    });
+    return { store, members, statements };
+  }
+
   test('EXPLAIN QUERY PLAN uses idx_members_hosted_route_id instead of full table scan', async () => {
     const store = new SqliteStore();
     try {
@@ -2194,6 +2231,18 @@ describe('hosted_route_id persistence, backfill, and index query plan', () => {
           db.exec(trimmed);
           return { rows: [] };
         }
+        if (/^UPDATE network_members AS m\s+SET hosted_route_id = v\.hosted_route_id\s+FROM unnest\(\$1::text\[\], \$2::text\[\], \$3::text\[\]\)/i.test(trimmed)) {
+          const [networkIds, nodeIds, routeIds] = params;
+          assert.equal(networkIds.length, nodeIds.length);
+          assert.equal(networkIds.length, routeIds.length);
+          const update = db.prepare(
+            'UPDATE network_members SET hosted_route_id = ? WHERE network_id = ? AND node_id = ? AND hosted_route_id IS NULL',
+          );
+          for (let i = 0; i < networkIds.length; i += 1) {
+            update.run(routeIds[i], networkIds[i], nodeIds[i]);
+          }
+          return { rows: [] };
+        }
         if (
           !/\bnetwork_members\b/i.test(trimmed) ||
           /^(CREATE TABLE|ALTER TABLE|CREATE UNIQUE INDEX)/i.test(trimmed)
@@ -2204,7 +2253,7 @@ describe('hosted_route_id persistence, backfill, and index query plan', () => {
         const sqliteSql = sql.replace(/\$(\d+)/g, (_, idx) => {
           values.push(params[Number(idx) - 1]);
           return '?';
-        });
+        }).replace(/\s+FOR\s+UPDATE\s*$/i, '');
         if (/^\s*SELECT\b/i.test(sqliteSql)) {
           return { rows: db.prepare(sqliteSql).all(...values) };
         }
@@ -2226,13 +2275,117 @@ describe('hosted_route_id persistence, backfill, and index query plan', () => {
       assert.equal((await pg.findMemberByHostedRouteId(routeAlpha))?.nodeId, 'aa112233');
       assert.equal((await pg.findMemberByPwaLabel(`d-${routeAlpha}`))?.nodeId, 'aa112233');
       assert.equal(await pg.findMemberByHostedRouteId(routeRevoked), null);
+      assert.ok(
+        executedSql.some((sql) =>
+          /^UPDATE network_members AS m\s+SET hosted_route_id = v\.hosted_route_id\s+FROM unnest\(\$1::text\[\], \$2::text\[\], \$3::text\[\]\)/i.test(
+            sql.trim(),
+          ),
+        ),
+        'backfill must use the batched unnest UPDATE',
+      );
+      const lockIndex = executedSql.findIndex((sql) => /^SELECT pg_advisory_xact_lock\(\$1::bigint\)$/i.test(sql.trim()));
+      assert.ok(lockIndex > 0, 'index creation must take a transaction-scoped advisory lock');
+      assert.equal(executedSql[lockIndex - 1].trim().toUpperCase(), 'BEGIN');
+      assert.match(executedSql[lockIndex + 1].trim(), /^CREATE INDEX IF NOT EXISTS idx_members_hosted_route_id/i);
+      assert.equal(executedSql[lockIndex + 2].trim().toUpperCase(), 'COMMIT');
 
-      // Second initSchema should not start a backfill transaction when 0 rows need backfill.
+      // Second initSchema has no NULL rows: backfill probes and commits without an UPDATE.
       executedSql.length = 0;
       await pg.initSchema();
-      assert.equal(executedSql.includes('BEGIN'), false);
+      assert.equal(
+        executedSql.some((sql) => /^\s*UPDATE network_members AS m\b/i.test(sql)),
+        false,
+        'no backfill UPDATE may run when 0 rows need backfill',
+      );
+      assert.equal(
+        executedSql.some((sql) =>
+          /^\s*SELECT\s+network_id,\s*node_id\s+FROM\s+network_members\b[\s\S]*ORDER BY network_id, node_id\s+LIMIT \$1\s+FOR UPDATE\s*$/i.test(
+            sql,
+          ),
+        ),
+        true,
+        'empty backfill probe still locks in primary-key order',
+      );
     } finally {
       db.close();
     }
+  });
+
+  test('PgStore backfillHostedRouteIds drains 1200 NULL rows in three ordered short-transaction unnest batches', async () => {
+    const initial = [];
+    for (let i = 0; i < 1200; i += 1) {
+      initial.push({
+        network_id: `net-${String(i % 7).padStart(2, '0')}`,
+        node_id: (i + 1).toString(16).padStart(8, '0'),
+        hosted_route_id: null,
+      });
+    }
+    initial.push({ network_id: 'net-00', node_id: 'ffffffff', hosted_route_id: '0123456789abcdef' });
+    const { store, members, statements } = createBackfillStore(initial);
+
+    await store.backfillHostedRouteIds();
+
+    assert.equal(members.filter((m) => m.hosted_route_id === null).length, 0);
+    for (const m of members) {
+      const expected = m.network_id === 'net-00' && m.node_id === 'ffffffff'
+        ? '0123456789abcdef'
+        : deriveHostedRouteId(m.network_id, m.node_id);
+      assert.equal(m.hosted_route_id, expected);
+    }
+    const kinds = statements.map(({ sql }) =>
+      sql === BACKFILL_SELECT_SQL ? 'SELECT' : sql === BACKFILL_UPDATE_SQL ? 'UPDATE' : sql.toUpperCase());
+    assert.deepEqual(kinds, [
+      'BEGIN', 'SELECT', 'UPDATE', 'COMMIT',
+      'BEGIN', 'SELECT', 'UPDATE', 'COMMIT',
+      'BEGIN', 'SELECT', 'UPDATE', 'COMMIT',
+    ]);
+    const selects = statements.filter(({ sql }) => sql === BACKFILL_SELECT_SQL);
+    assert.deepEqual(selects.map(({ params }) => params), [[500], [500], [500]]);
+    const updates = statements.filter(({ sql }) => sql === BACKFILL_UPDATE_SQL);
+    assert.deepEqual(updates.map(({ params }) => params[0].length), [500, 500, 200]);
+
+    // A second run with no NULL rows probes once inside a short transaction with no UPDATE.
+    statements.length = 0;
+    await store.backfillHostedRouteIds();
+    assert.deepEqual(statements.map(({ sql }) => sql), ['BEGIN', BACKFILL_SELECT_SQL, 'COMMIT']);
+    assert.deepEqual(statements[1].params, [500]);
+  });
+
+  test('PgStore backfillHostedRouteIds honors explicit batchSize and stops after the short tail batch', async () => {
+    const initial = Array.from({ length: 5 }, (_, i) => ({
+      network_id: 'net-tail',
+      node_id: `0000000${i}`,
+      hosted_route_id: null,
+    }));
+    const { store, members, statements } = createBackfillStore(initial);
+
+    await store.backfillHostedRouteIds(2);
+
+    assert.equal(members.filter((m) => m.hosted_route_id === null).length, 0);
+    const kinds = statements.map(({ sql }) =>
+      sql === BACKFILL_SELECT_SQL ? 'SELECT' : sql === BACKFILL_UPDATE_SQL ? 'UPDATE' : sql.toUpperCase());
+    assert.deepEqual(kinds, [
+      'BEGIN', 'SELECT', 'UPDATE', 'COMMIT',
+      'BEGIN', 'SELECT', 'UPDATE', 'COMMIT',
+      'BEGIN', 'SELECT', 'UPDATE', 'COMMIT',
+    ]);
+    assert.deepEqual(
+      statements.filter(({ sql }) => sql === BACKFILL_SELECT_SQL).map(({ params }) => params),
+      [[2], [2], [2]],
+    );
+    assert.deepEqual(
+      statements.filter(({ sql }) => sql === BACKFILL_UPDATE_SQL).map(({ params }) => params[0].length),
+      [2, 2, 1],
+    );
+  });
+
+  test('PgStore backfillHostedRouteIds only probes inside a short transaction when no NULL rows exist', async () => {
+    const { store, statements } = createBackfillStore([
+      { network_id: 'net-done', node_id: 'aaaaaaaa', hosted_route_id: 'fedcba9876543210' },
+    ]);
+
+    await store.backfillHostedRouteIds();
+
+    assert.deepEqual(statements.map(({ sql }) => sql), ['BEGIN', BACKFILL_SELECT_SQL, 'COMMIT']);
   });
 });
