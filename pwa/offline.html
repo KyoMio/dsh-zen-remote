@@ -10,7 +10,7 @@
     html { overflow-x: clip; color-scheme: light dark; }
     body {
       --zb-bg: #fff; --zb-sub: #667085; --zb-track: rgba(15,17,21,.08); --zb-accent: #3D5CFF;
-      --zb-card: rgba(15,17,21,.035); --zb-border: rgba(15,17,21,.10); --zb-muted: #717b8c;
+      --zb-card: rgba(15,17,21,.035); --zb-border: rgba(15,17,21,.10); --zb-muted: #5b6474;
       --zb-warn: #f59e0b;
       box-sizing: border-box; min-height: 100vh; min-height: 100dvh; margin: 0;
       display: flex; flex-direction: column; align-items: center; gap: 12px;
@@ -61,6 +61,19 @@
     }
     .zb-checklist li { overflow-wrap: anywhere; }
     .zb-poll { font-size: 12px; line-height: 1.4; color: var(--zb-muted); max-width: 320px; overflow-wrap: anywhere; }
+    .zb-poll:empty {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 1px;
+      height: 1px;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border: 0;
+    }
     button {
       margin: 8px 0 auto; appearance: none; border: 0; border-radius: 999px;
       padding: 0 24px; min-height: 48px; background: var(--zb-accent); color: var(--zb-bg);
@@ -93,7 +106,7 @@
       </ul>
     </div>
   </div>
-  <div class="zb-poll" data-shadow-poll hidden></div>
+  <div class="zb-poll" data-shadow-poll role="status" aria-live="polite" aria-atomic="true"></div>
   <button type="button" data-act="retry">Retry</button>
   <script>
     // This page is also served directly from the offline cache.
@@ -288,7 +301,6 @@
         }
       }
       pollNote.textContent = msg
-      pollNote.hidden = !msg
     }
 
     renderReasonAndShadow(false)
@@ -335,7 +347,6 @@
     function showRetryStillUnreachable() {
       if (pollNote) {
         pollNote.textContent = SHADOW_COPY.retryStill
-        pollNote.hidden = false
         return
       }
       if (desc) desc.textContent = SHADOW_COPY.retryStill

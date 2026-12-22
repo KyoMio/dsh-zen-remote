@@ -57,9 +57,13 @@ export interface TopBarProps {
 
 /** 菜单项焦点循环：↑/↓ 移动，越过首尾回绕；被禁用的菜单项（GC-10b 建网达上限）
  * 不参与循环——`:not([disabled])` 过滤，↑/↓ 不会把焦点卡死在禁用按钮上 */
+function enabledMenuItems(menu: HTMLElement | null): HTMLElement[] {
+  if (menu === null) return [];
+  return Array.from(menu.querySelectorAll<HTMLElement>('[data-menu-item]:not([disabled])'));
+}
+
 function cycleMenuFocus(menu: HTMLElement | null, offset: 1 | -1): void {
-  if (menu === null) return;
-  const items = Array.from(menu.querySelectorAll<HTMLElement>('[data-menu-item]:not([disabled])'));
+  const items = enabledMenuItems(menu);
   if (items.length === 0) return;
   const current = document.activeElement instanceof HTMLElement ? items.indexOf(document.activeElement) : -1;
   let next: number;
@@ -71,11 +75,19 @@ function cycleMenuFocus(menu: HTMLElement | null, offset: 1 | -1): void {
   items[next]?.focus();
 }
 
+function focusMenuEdge(menu: HTMLElement | null, edge: 'first' | 'last'): void {
+  const items = enabledMenuItems(menu);
+  if (items.length === 0) return;
+  const target = edge === 'first' ? items[0] : items[items.length - 1];
+  target?.focus();
+}
+
 /** 两个菜单共用的行为：触发器/菜单引用、按打开方式决定首项聚焦、键盘导航、点击外部关闭 */
 function useMenuBehavior(open: boolean, close: () => void, openMenu: () => void) {
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const openedByPointerRef = useRef(false);
+  const initialFocusEdgeRef = useRef<'first' | 'last'>('first');
 
   useEffect(() => {
     if (!open) return;
@@ -91,15 +103,16 @@ function useMenuBehavior(open: boolean, close: () => void, openMenu: () => void)
     };
   }, [open, close]);
 
-  // 仅当由键盘触发打开时把焦点移入首个可用项（跳过禁用项，达上限时不卡死）；
+  // 仅当由键盘触发打开时把焦点移入首个/末个可用项（跳过禁用项，达上限时不卡死）；
   // 指针点击打开保留焦点在触发按钮，避免首项出现显眼焦点框。
   useEffect(() => {
     if (!open) {
       openedByPointerRef.current = false;
+      initialFocusEdgeRef.current = 'first';
       return;
     }
     if (openedByPointerRef.current) return;
-    menuRef.current?.querySelector<HTMLElement>('[data-menu-item]:not([disabled])')?.focus();
+    focusMenuEdge(menuRef.current, initialFocusEdgeRef.current);
   }, [open]);
 
   const onTriggerPointerDown = useCallback((): void => {
@@ -108,7 +121,10 @@ function useMenuBehavior(open: boolean, close: () => void, openMenu: () => void)
 
   const onTriggerClick = useCallback((event: ReactMouseEvent<HTMLButtonElement>, toggle: () => void): void => {
     // 键盘 Enter / Space 触发的 click（detail === 0）视作键盘打开，需移入菜单首项
-    if (event.detail === 0) openedByPointerRef.current = false;
+    if (event.detail === 0) {
+      openedByPointerRef.current = false;
+      initialFocusEdgeRef.current = 'first';
+    }
     toggle();
   }, []);
 
@@ -117,13 +133,22 @@ function useMenuBehavior(open: boolean, close: () => void, openMenu: () => void)
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
         openedByPointerRef.current = false;
+        initialFocusEdgeRef.current = event.key === 'ArrowUp' ? 'last' : 'first';
         if (!open) {
           openMenu();
         } else {
           cycleMenuFocus(menuRef.current, event.key === 'ArrowDown' ? 1 : -1);
         }
+      } else if (event.key === 'Home' && open) {
+        event.preventDefault();
+        focusMenuEdge(menuRef.current, 'first');
+      } else if (event.key === 'End' && open) {
+        event.preventDefault();
+        focusMenuEdge(menuRef.current, 'last');
       } else if (event.key === 'Escape' && open) {
         event.preventDefault();
+        close();
+      } else if (event.key === 'Tab' && open) {
         close();
       }
     },
@@ -136,12 +161,20 @@ function useMenuBehavior(open: boolean, close: () => void, openMenu: () => void)
         event.preventDefault();
         close();
         triggerRef.current?.focus();
+      } else if (event.key === 'Tab') {
+        close();
       } else if (event.key === 'ArrowDown') {
         event.preventDefault();
         cycleMenuFocus(menuRef.current, 1);
       } else if (event.key === 'ArrowUp') {
         event.preventDefault();
         cycleMenuFocus(menuRef.current, -1);
+      } else if (event.key === 'Home') {
+        event.preventDefault();
+        focusMenuEdge(menuRef.current, 'first');
+      } else if (event.key === 'End') {
+        event.preventDefault();
+        focusMenuEdge(menuRef.current, 'last');
       }
     },
     [close],
@@ -235,6 +268,7 @@ export function TopBar(props: TopBarProps) {
             className="net-switcher"
             aria-haspopup="menu"
             aria-expanded={ui.networkSwitcherOpen}
+            aria-controls={ui.networkSwitcherOpen ? 'topbar-network-menu' : undefined}
             onPointerDown={switcher.onTriggerPointerDown}
             onClick={(e) => switcher.onTriggerClick(e, toggleSwitcher)}
             onKeyDown={switcher.onTriggerKeyDown}
@@ -251,7 +285,14 @@ export function TopBar(props: TopBarProps) {
           </button>
 
           {ui.networkSwitcherOpen && (
-            <div className="menu menu-switcher" role="menu" ref={switcher.menuRef} onKeyDown={switcher.onKeyDown}>
+            <div
+              id="topbar-network-menu"
+              className="menu menu-switcher"
+              role="menu"
+              aria-label={t('a11y.networkMenu')}
+              ref={switcher.menuRef}
+              onKeyDown={switcher.onKeyDown}
+            >
               {networks.map((network) => {
                 const isCurrent = network.id === selectedNetworkId;
                 const counts = rowCounts(network);
@@ -261,6 +302,7 @@ export function TopBar(props: TopBarProps) {
                     type="button"
                     role="menuitemradio"
                     aria-checked={isCurrent}
+                    tabIndex={-1}
                     data-menu-item
                     className="menu-item"
                     onClick={() => {
@@ -281,7 +323,7 @@ export function TopBar(props: TopBarProps) {
                   </button>
                 );
               })}
-              <div className="menu-sep" aria-hidden="true" />
+              <div className="menu-sep" role="separator" />
               {/* 建网额度摘要（GC-10b / ui-ux-spec §3.1）：额度行不是菜单项，
                   不参与 ↑/↓ 焦点循环；管理员上限不限时显示「不限」 */}
               {quota !== null && (
@@ -303,6 +345,7 @@ export function TopBar(props: TopBarProps) {
               <button
                 type="button"
                 role="menuitem"
+                tabIndex={-1}
                 data-menu-item
                 className="menu-item"
                 disabled={quotaCreateBlocked}
@@ -330,6 +373,7 @@ export function TopBar(props: TopBarProps) {
           className="account-button"
           aria-haspopup="menu"
           aria-expanded={ui.accountMenuOpen}
+          aria-controls={ui.accountMenuOpen ? 'topbar-account-menu' : undefined}
           onPointerDown={account.onTriggerPointerDown}
           onClick={(e) => account.onTriggerClick(e, toggleAccount)}
           onKeyDown={account.onTriggerKeyDown}
@@ -344,17 +388,25 @@ export function TopBar(props: TopBarProps) {
         </button>
 
         {ui.accountMenuOpen && (
-          <div className="menu menu-account" role="menu" ref={account.menuRef} onKeyDown={account.onKeyDown}>
-            <div className="account-identity">
+          <div
+            id="topbar-account-menu"
+            className="menu menu-account"
+            role="menu"
+            aria-label={t('a11y.accountMenu')}
+            ref={account.menuRef}
+            onKeyDown={account.onKeyDown}
+          >
+            <div className="account-identity" role="presentation">
               <div className="account-email">{user.email}</div>
               <div className="account-role">
                 {user.role === 'admin' ? t('account.role.admin') : t('account.role.user')}
               </div>
             </div>
-            <div className="menu-sep" aria-hidden="true" />
+            <div className="menu-sep" role="separator" />
             <button
               type="button"
               role="menuitem"
+              tabIndex={-1}
               data-menu-item
               className="menu-item"
               onClick={() => {
@@ -367,11 +419,12 @@ export function TopBar(props: TopBarProps) {
               </span>
               <span className="menu-item-label">{t('account.settings')}</span>
             </button>
-            <div className="menu-sep" aria-hidden="true" />
+            <div className="menu-sep" role="separator" />
             <button
               type="button"
               role="menuitemradio"
               aria-checked={view === 'networks'}
+              tabIndex={-1}
               data-menu-item
               className="menu-item"
               onClick={() => {
@@ -395,6 +448,7 @@ export function TopBar(props: TopBarProps) {
                 type="button"
                 role="menuitemradio"
                 aria-checked={view === 'admin'}
+                tabIndex={-1}
                 data-menu-item
                 className="menu-item"
                 onClick={() => {
@@ -413,22 +467,44 @@ export function TopBar(props: TopBarProps) {
                 )}
               </button>
             )}
-            <div className="menu-sep" aria-hidden="true" />
-            <button type="button" role="menuitem" data-menu-item className="menu-item" onClick={onToggleTheme}>
+            <div className="menu-sep" role="separator" />
+            <button
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={theme === 'dark'}
+              tabIndex={-1}
+              data-menu-item
+              className="menu-item"
+              onClick={onToggleTheme}
+            >
               <span className="menu-icon" aria-hidden="true">
                 <MoonIcon size={15} />
               </span>
               <span className="menu-item-label">{t('account.darkMode')}</span>
               <span className="menu-item-state">{theme === 'dark' ? t('account.on') : t('account.off')}</span>
             </button>
-            <button type="button" role="menuitem" data-menu-item className="menu-item" onClick={onToggleLocale}>
+            <button
+              type="button"
+              role="menuitem"
+              tabIndex={-1}
+              data-menu-item
+              className="menu-item"
+              onClick={onToggleLocale}
+            >
               <span className="menu-icon" aria-hidden="true">
                 <GlobeIcon size={15} />
               </span>
               <span className="menu-item-label">{t('account.language')}</span>
             </button>
-            <div className="menu-sep" aria-hidden="true" />
-            <button type="button" role="menuitem" data-menu-item className="menu-item" onClick={onLogout}>
+            <div className="menu-sep" role="separator" />
+            <button
+              type="button"
+              role="menuitem"
+              tabIndex={-1}
+              data-menu-item
+              className="menu-item"
+              onClick={onLogout}
+            >
               <span className="menu-icon" aria-hidden="true">
                 <LogoutIcon size={15} />
               </span>
