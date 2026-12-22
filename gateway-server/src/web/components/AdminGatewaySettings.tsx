@@ -13,6 +13,7 @@ import { useEffect, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 
 import { copyTextToClipboard } from '../clipboard';
+import { FormError } from './LiveRegion';
 import { ConsoleApiError } from '../store/console-store';
 import type {
   AdminSettingsData,
@@ -230,7 +231,7 @@ export function HotConfigForm(props: {
           />
         </div>
 
-        {errorKey !== null && <p className="form-error">{t(errorKey)}</p>}
+        <FormError>{errorKey !== null ? t(errorKey) : null}</FormError>
         <div className="modal-foot">
           {saved && errorKey === null && (
             <p className="form-status-ok" role="status">
@@ -496,7 +497,7 @@ function SmtpForm(props: {
           </button>
         </div>
 
-        {errorKey !== null && <p className="form-error">{t(errorKey)}</p>}
+        <FormError>{errorKey !== null ? t(errorKey) : null}</FormError>
         <div className="modal-foot">
           {saved && errorKey === null && (
             <p className="form-status-ok" role="status">
@@ -1039,7 +1040,7 @@ export function TlsCertSection(props: {
         </div>
 
         {tls.availableFiles.length === 0 && <p className="field-hint">{t('admin.tlsNoFilesHint')}</p>}
-        {selectErrorKey !== null && <p className="form-error">{t(selectErrorKey)}</p>}
+        <FormError>{selectErrorKey !== null ? t(selectErrorKey) : null}</FormError>
         <div className="tls-actions-row">
           {selectStatusText !== null && selectErrorKey === null && (
             <p className="form-status-ok" role="status">
@@ -1144,7 +1145,7 @@ export function TlsCertSection(props: {
           />
         </div>
 
-        {uploadErrorKey !== null && <p className="form-error">{t(uploadErrorKey)}</p>}
+        <FormError>{uploadErrorKey !== null ? t(uploadErrorKey) : null}</FormError>
         <div className="tls-actions-row">
           {uploadStatusText !== null && uploadErrorKey === null && (
             <p className="form-status-ok" role="status">
@@ -1356,10 +1357,10 @@ export function UpdateSettingsSection(props: {
           </span>
         </div>
 
-        {updateView?.lastCheckError && (
-          <p className="form-error">{t('admin.updateCheckFailed', { reason: updateView.lastCheckError })}</p>
-        )}
-        {errorText !== null && <p className="form-error">{errorText}</p>}
+        <FormError>
+          {updateView?.lastCheckError ? t('admin.updateCheckFailed', { reason: updateView.lastCheckError }) : null}
+        </FormError>
+        <FormError>{errorText}</FormError>
 
         {summary !== null && !summary.updateAvailable && updateView?.lastCheckedAt && !updateView.lastCheckError && (
           <p className="form-status-ok" role="status">
@@ -1691,7 +1692,7 @@ export function PwaTunnelSection(props: {
             </button>
           </div>
 
-          {saveErrorKey !== null && <p className="form-error">{t(saveErrorKey)}</p>}
+          <FormError>{saveErrorKey !== null ? t(saveErrorKey) : null}</FormError>
           {verifyFeedback !== null && (
             <p className={verifyFeedback.ok ? 'form-status-ok' : 'form-error'} role="status">
               {verifyFeedback.text}

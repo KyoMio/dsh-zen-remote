@@ -3425,7 +3425,7 @@ test('offline.html: retry click shows bilingual busy/disabled state and unlocks 
       '[data-shadow-check-title]': {},
       '[data-shadow-tip="0"]': {},
       '[data-shadow-tip="1"]': {},
-      '[data-shadow-poll]': {}
+      '[data-shadow-poll]': { hidden: false }
     }
     let reloads = 0
     let nextId = 1
@@ -3930,7 +3930,7 @@ test('offline.html: consecutive auto retries keep backoff and synchronous naviga
       '[data-shadow-check-title]': {},
       '[data-shadow-tip="0"]': {},
       '[data-shadow-tip="1"]': {},
-      '[data-shadow-poll]': {}
+      '[data-shadow-poll]': { hidden: false }
     }
     let reloads = 0
     let nextId = 1

@@ -93,7 +93,7 @@
       </ul>
     </div>
   </div>
-  <div class="zb-poll" data-shadow-poll hidden></div>
+  <div class="zb-poll" data-shadow-poll role="status" aria-live="polite" aria-atomic="true"></div>
   <button type="button" data-act="retry">Retry</button>
   <script>
     // This page is also served directly from the offline cache.
@@ -285,7 +285,6 @@
         }
       }
       pollNote.textContent = msg
-      pollNote.hidden = !msg
     }
 
     renderReasonAndShadow(false)
@@ -332,7 +331,6 @@
     function showRetryStillUnreachable() {
       if (pollNote) {
         pollNote.textContent = SHADOW_COPY.retryStill
-        pollNote.hidden = false
         return
       }
       if (desc) desc.textContent = SHADOW_COPY.retryStill

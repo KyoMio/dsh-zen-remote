@@ -70,6 +70,7 @@ import type {
 } from '../../client-data/settings-form.ts'
 import { NS } from '../locales.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
+import { FormError, StatusNotice, useAnnouncer } from '../LiveRegion.tsx'
 import { qrPngDataUrl } from '../../client-data/qr.ts'
 import { remoteDropDiagnostics } from '../effects/remote-drop.ts'
 import { describeShare } from '../../client-data/shares.ts'
@@ -369,6 +370,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const clientGate = useMemo(createLatestGate, [])
 
   const [load, setLoad] = useState<Load>({ state: 'loading' })
+  const { announce, announcer } = useAnnouncer()
   const [clientLoad, setClientLoad] = useState<ClientLoad>({ state: 'loading' })
   const [now, setNow] = useState(() => Date.now())
   const [pairRole, setPairRole] = useState<PairRole>('web')
@@ -1943,9 +1945,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                       ? t('wizard.peer.rejoin')
                       : t('wizard.peer.join')}
               </Button>
-              {peerJoinFail !== null && (
-                <span className="zr-settings-hint" data-invalid="true">
-                  {peerJoinFail === 'invalid-invite'
+              <FormError as="span" className="zr-settings-hint" data-invalid="true">
+                {peerJoinFail !== null
+                  ? (peerJoinFail === 'invalid-invite'
                     ? t('wizard.peer.joinInvalid')
                     : peerJoinFail === 'invalid-gateway'
                       ? t('wizard.peer.joinGatewayInvalid')
@@ -1963,9 +1965,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                                   ? t('wizard.peer.joinSelectionExpired')
                                   : peerJoinFail === 'rate-limited'
                                     ? t('wizard.peer.joinRateLimited')
-                                    : t('wizard.peer.joinFailed', { reason: peerJoinFail })}
-                </span>
-              )}
+                                    : t('wizard.peer.joinFailed', { reason: peerJoinFail }))
+                  : null}
+              </FormError>
             </div>
           </div>
         </div>
@@ -2040,6 +2042,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     void copyTextToClipboard(effectiveHostedReadyUrl).then((ok) => {
                       if (ok) {
                         setHostedUrlCopied(true)
+                        announce(t('wizard.card.copied'))
                         window.setTimeout(() => setHostedUrlCopied(false), 1800)
                       }
                     })
@@ -2067,6 +2070,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                       void copyTextToClipboard(activeHostedTicketBox.loginUrl).then((ok) => {
                         if (ok) {
                           setHostedTicketCopied(true)
+                          announce(t('wizard.card.copied'))
                           window.setTimeout(() => setHostedTicketCopied(false), 1800)
                         }
                       })
@@ -2175,7 +2179,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                 <Button variant="outline" size="sm" disabled={!localOps || pairBusy} onClick={() => { void runPair() }}>
                   {pairBusy ? t('settings.pairingGenerating') : t('settings.pairingGenerate')}
                 </Button>
-                {pairFailed && <span className="zr-settings-hint" data-invalid="true">{t('settings.pairingFail')}</span>}
+                <FormError as="span" className="zr-settings-hint" data-invalid="true">
+                  {pairFailed ? t('settings.pairingFail') : null}
+                </FormError>
               </div>
               {shownPairing !== null && (
                 <div className="zr-settings-field">
@@ -2193,7 +2199,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
           <h3 className="zr-settings-card-title">{t('settings.devicesTitle')}</h3>
           {(data?.devices.length ?? 0) === 0 && <p className="zr-settings-hint">{t('settings.devicesEmpty')}</p>}
           {data?.devices.map(deviceRow)}
-          {deviceFailed && <p className="zr-settings-hint" data-invalid="true">{t('settings.actionFail')}</p>}
+          <FormError className="zr-settings-hint" data-invalid="true">
+            {deviceFailed ? t('settings.actionFail') : null}
+          </FormError>
           {(data?.devices.length ?? 0) > 0 && (
             <div className="zr-settings-row" style={{ paddingBottom: 12 }}>
               <Button variant="ghost" size="sm" disabled={!localOps || localBusy} onClick={() => {
@@ -2213,11 +2221,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
             <span className="zr-settings-badge" data-invalid={clientView?.limitReached === true ? 'true' : undefined}>{t('settings.client.poolCount', { count: serverRows.length, max: maxServers })}</span>
           </h3>
           <p className="zr-settings-hint" style={{ paddingTop: 4 }}>{t('settings.client.poolCapNote', { max: maxServers })}</p>
-          {clientView?.limitReached === true && (
-            <p className="zr-settings-limit-alert" data-invalid="true">
-              {t('settings.client.limitReached', { count: serverRows.length, max: maxServers })}
-            </p>
-          )}
+          <FormError className="zr-settings-limit-alert" data-invalid="true">
+            {clientView?.limitReached === true
+              ? t('settings.client.limitReached', { count: serverRows.length, max: maxServers })
+              : null}
+          </FormError>
           <div className="zr-settings-field">
             <div className="zr-settings-head">
               <label htmlFor="zr-settings-client-server">{t('settings.client.serverUrl')}</label>
@@ -2257,8 +2265,12 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
             <Button variant="outline" size="sm" disabled={!claimAllowed} onClick={() => { void runClaim() }}>
               {claimBusy ? t('settings.client.pairing') : t('settings.client.pair')}
             </Button>
-            {form.serverName.invalid && <span className="zr-settings-hint" data-invalid="true">{t('settings.client.fixDeviceName')}</span>}
-            {claimFail !== null && <span className="zr-settings-hint" data-invalid="true">{pairFailText(claimFail, t)}</span>}
+            <FormError as="span" className="zr-settings-hint" data-invalid="true">
+              {form.serverName.invalid ? t('settings.client.fixDeviceName') : null}
+            </FormError>
+            <FormError as="span" className="zr-settings-hint" data-invalid="true">
+              {claimFail !== null ? pairFailText(claimFail, t) : null}
+            </FormError>
           </div>
 
           <h3 className="zr-settings-card-title">{t('settings.client.serversTitle')}</h3>
@@ -2300,7 +2312,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               </div>
             )
           })}
-          {entryActionFailed && <p className="zr-settings-hint" data-invalid="true">{t('settings.actionFail')}</p>}
+          <FormError className="zr-settings-hint" data-invalid="true">
+            {entryActionFailed ? t('settings.actionFail') : null}
+          </FormError>
           {serverRows.length > 0 && (
             <div className="zr-settings-row" style={{ paddingBottom: 12 }}>
               <Button variant="ghost" size="sm" disabled={entryBusy !== null} onClick={() => { void runUnpairAllServers() }}>
@@ -2311,9 +2325,13 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
 
           <h3 className="zr-settings-card-title">{t('settings.client.statusTitle')}</h3>
           <div className="zr-settings-row" style={{ paddingBottom: 4 }}>
-            <p className="zr-settings-status-line" style={{ flex: 1 }} data-down={clientView !== undefined && (clientView.state === 'unreachable' || clientView.state === 'unexpected' || clientView.state === 'revoked' || clientView.state === 'invalid-url' || clientView.state === 'incompatible') ? 'true' : undefined}>
+            <StatusNotice
+              className="zr-settings-status-line"
+              style={{ flex: 1 }}
+              data-down={clientView !== undefined && (clientView.state === 'unreachable' || clientView.state === 'unexpected' || clientView.state === 'revoked' || clientView.state === 'invalid-url' || clientView.state === 'incompatible') ? 'true' : undefined}
+            >
               {clientView === undefined ? '' : clientStatusText(clientView, now, t)}
-            </p>
+            </StatusNotice>
             {/* T43 立即重连（#56 重订资格）：按钮看真实 offline 状态
                 （'unreachable' = wire 'offline'），不再要求 nextRetryAt ——
                 梯子可能恰好没有计时器在排（刚加入的握手死掉），那正是
@@ -2611,6 +2629,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
           <p className="zr-settings-hint">{t('settings.debug.hint')}</p>
         </div>
       </div>
+      {announcer}
     </div>
   )
 }
@@ -2674,7 +2693,9 @@ function SharesList({ shares, t }: { shares: SharesStore, t: SectionT }) {
       <h3 className="zr-settings-card-title">{t('settings.shareListTitle')}</h3>
       {entries.length === 0 && <p className="zr-settings-hint">{t('settings.shareListEmpty')}</p>}
       {entries.map(shareRow)}
-      {shareFailed && <p className="zr-settings-hint" data-invalid="true">{t('settings.shareActionFail')}</p>}
+      <FormError className="zr-settings-hint" data-invalid="true">
+        {shareFailed ? t('settings.shareActionFail') : null}
+      </FormError>
       {entries.length > 0 && (
         <div className="zr-settings-row" style={{ paddingBottom: 12 }}>
           <Button variant="ghost" size="sm" disabled={shareBusy} onClick={() => { void runUnshareAll() }}>

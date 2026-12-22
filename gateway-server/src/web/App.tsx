@@ -838,8 +838,9 @@ export function App() {
 
   if (state.boot === 'loading') {
     return (
-      <div className="boot-splash">
+      <div className="boot-splash" role="status" aria-live="polite">
         <span className="dot warn" aria-hidden="true" />
+        <span className="sr-only">{t('app.loading')}</span>
       </div>
     );
   }

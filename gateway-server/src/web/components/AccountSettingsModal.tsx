@@ -15,6 +15,7 @@ import type { LocaleKey, TranslateFn } from '../i18n/locales';
 import { ConsoleApiError } from '../store/console-store';
 import type { PublicUser } from '../store/console-store';
 import { OtpInput, PasswordField, useResendCooldown } from './LoginView';
+import { StatusNotice } from './LiveRegion';
 import { Modal } from './Modal';
 
 export interface AccountSettingsModalProps {
@@ -321,11 +322,9 @@ function ChangeEmailSection(props: {
               {cooldown.seconds > 0 ? t('auth.resendCooldown', { n: cooldown.seconds }) : t('auth.sendCode')}
             </button>
           </div>
-          {codeHint !== null && (
-            <p className="login-hint" style={{ margin: '6px 0 0' }}>
-              {t(codeHint)}
-            </p>
-          )}
+          <StatusNotice className="login-hint" style={{ margin: '6px 0 0' }}>
+            {codeHint !== null ? t(codeHint) : null}
+          </StatusNotice>
         </div>
       )}
 
