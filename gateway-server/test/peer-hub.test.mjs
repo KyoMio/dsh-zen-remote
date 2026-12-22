@@ -155,6 +155,22 @@ function wsSilence(ws, ms = 80) {
   });
 }
 
+/** 等待一次 WS ping/pong 往返：TCP 顺序保证此前发送的帧已先到达，返回后可检查队列是否为空。 */
+function wsPongBarrier(ws) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      ws.off('pong', onPong);
+      reject(new Error('ws pong timeout'));
+    }, 2000);
+    const onPong = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    ws.once('pong', onPong);
+    ws.ping();
+  });
+}
+
 function wsClosed(ws, { timeoutMs = 2000 } = {}) {
   return new Promise((resolve, reject) => {
     if (ws.__closed) { resolve(); return; } // close 可能已在上一拍同步触发过
@@ -1305,8 +1321,9 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       udpProbe(s1, altPort, a, { networkId: net.id, nonce: 'aa02' });
       await udpRecv(s1);
       assert.equal(gw.natRecords.at(-1).natType, 'cone', '辅口配对完成 cone 分类');
-      await wsSilence(wsB, 150); // 端点未变 → 不重复补发
-      await wsSilence(wsA, 150); // 本端同样不再重复补发
+      await Promise.all([wsPongBarrier(wsB), wsPongBarrier(wsA)]);
+      assert.equal(wsB.__textQueue.length + wsB.__binaryQueue.length, 0, '端点未变 → 不重复补发');
+      assert.equal(wsA.__textQueue.length + wsA.__binaryQueue.length, 0, '本端同样不再重复补发');
 
       // 反射端点变化（主口换新源端口）→ 再补发一次携带新端点；路由端点以
       // 主口观察为准。round-1 的槽位还在 10s 窗口内：s2 的 primary 探测先与
@@ -1328,7 +1345,15 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       }
       assert.equal(punch2.natType, 'symmetric');
       assert.equal(gw.natRecords.at(-1).reflexivePort, p2, '辅口配对发布的反射端点也以主口观察为准');
-      await wsSilence(wsB, 150);
+      const punchAtA2 = await wsJson(wsA);
+      assert.equal(punchAtA2.type, 'punch-coordinate');
+      assert.equal(punchAtA2.peerNodeId, b.nodeId);
+      assert.equal(punchAtA2.publicKeyHex, b.publicKeyHex);
+      assert.equal(punchAtA2.reflexiveEndpoint, null);
+      assert.equal(punchAtA2.startAfterMs, punch2.startAfterMs, '端点变化时双向补发携带一致 startAfterMs');
+      await Promise.all([wsPongBarrier(wsB), wsPongBarrier(wsA)]);
+      assert.equal(wsB.__textQueue.length + wsB.__binaryQueue.length, 0, '端点不变时不重复补发');
+      assert.equal(wsA.__textQueue.length + wsA.__binaryQueue.length, 0, '本端同样只补发一次');
     } finally {
       for (const sock of socks.splice(0)) sock.close();
       await gw.close();

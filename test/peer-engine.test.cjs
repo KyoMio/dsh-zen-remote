@@ -64,6 +64,9 @@ function manualClock(initialMs = 0) {
     clearTimeout(id) {
       timers.delete(id)
     },
+    setNow(value) {
+      now = value
+    },
     advance(ms) {
       const target = now + ms
       for (;;) {
@@ -95,6 +98,7 @@ function manualClock(initialMs = 0) {
       return predicate()
     },
     pendingCount: () => timers.size,
+    pendingTimes: () => [...timers.values()].map((timer) => timer.at),
   }
 }
 
@@ -4258,6 +4262,8 @@ test('punch-coordinate honors startAfterMs via injected clock, clamps upper boun
   assert.equal(engine.status().peers.some((p) => p.nodeId === peer1.nodeId), true, 'fires at startAfterMs')
 
   // 2. Clamps excessively large startAfterMs to the safe upper bound (2000ms).
+  const beforePeer2 = clock.pendingCount()
+  const peer2Due = clock.now() + 2000
   gateway.send({
     type: 'punch-coordinate',
     peerNodeId: peer2.nodeId,
@@ -4266,7 +4272,11 @@ test('punch-coordinate honors startAfterMs via injected clock, clamps upper boun
     reflexiveEndpoint: null,
     startAfterMs: 999_999,
   })
-  await sleep(20)
+  await waitFor(
+    () => clock.pendingCount() > beforePeer2 && clock.pendingTimes().includes(peer2Due),
+    'clamped startAfterMs timer armed at 2000ms',
+  )
+  assert.equal(clock.pendingTimes().includes(clock.now() + 999_999), false, 'oversized delay is not armed raw')
   clock.advance(1999)
   assert.equal(engine.status().peers.some((p) => p.nodeId === peer2.nodeId), false, 'clamped timer has not fired at 1999ms')
   clock.advance(1)
@@ -4274,6 +4284,7 @@ test('punch-coordinate honors startAfterMs via injected clock, clamps upper boun
 
   // 3. Superseding punch-coordinate replaces the earlier pending timer.
   logs.length = 0
+  const supersededDue = clock.now() + 150
   gateway.send({
     type: 'punch-coordinate',
     peerNodeId: peer1.nodeId,
@@ -4282,8 +4293,9 @@ test('punch-coordinate honors startAfterMs via injected clock, clamps upper boun
     reflexiveEndpoint: '203.0.113.10:4001',
     startAfterMs: 150,
   })
-  await sleep(20)
+  await waitFor(() => clock.pendingTimes().includes(supersededDue), 'first delayed punch timer armed')
   clock.advance(50)
+  const replacementDue = clock.now() + 150
   gateway.send({
     type: 'punch-coordinate',
     peerNodeId: peer1.nodeId,
@@ -4292,7 +4304,10 @@ test('punch-coordinate honors startAfterMs via injected clock, clamps upper boun
     reflexiveEndpoint: '203.0.113.10:4002',
     startAfterMs: 150,
   })
-  await sleep(20)
+  await waitFor(
+    () => clock.pendingTimes().includes(replacementDue) && !clock.pendingTimes().includes(supersededDue),
+    'replacement delayed punch timer armed and old one cleared',
+  )
   clock.advance(100)
   assert.equal(
     logs.some((l) => l.includes(`beginPunch(${peer1.nodeId})`)),
@@ -4307,6 +4322,7 @@ test('punch-coordinate honors startAfterMs via injected clock, clamps upper boun
   )
 
   // 4. peer-left cancels a pending delayed punch-coordinate timer.
+  const peer3Due = clock.now() + 150
   gateway.send({
     type: 'punch-coordinate',
     peerNodeId: peer3.nodeId,
@@ -4315,13 +4331,14 @@ test('punch-coordinate honors startAfterMs via injected clock, clamps upper boun
     reflexiveEndpoint: null,
     startAfterMs: 150,
   })
-  await sleep(20)
+  await waitFor(() => clock.pendingTimes().includes(peer3Due), 'peer3 delayed punch timer armed')
   gateway.send({ type: 'peer-left', nodeId: peer3.nodeId })
-  await sleep(20)
+  await waitFor(() => !clock.pendingTimes().includes(peer3Due), 'peer-left cleared pending timer handle')
   clock.advance(200)
   assert.equal(engine.status().peers.some((p) => p.nodeId === peer3.nodeId), false, 'peer-left cancelled pending timer')
 
   // 5. forceRelay=true cancels pending delayed punch-coordinate timers.
+  const peer4Due = clock.now() + 150
   gateway.send({
     type: 'punch-coordinate',
     peerNodeId: peer4.nodeId,
@@ -4330,15 +4347,17 @@ test('punch-coordinate honors startAfterMs via injected clock, clamps upper boun
     reflexiveEndpoint: null,
     startAfterMs: 150,
   })
-  await sleep(20)
+  await waitFor(() => clock.pendingTimes().includes(peer4Due), 'peer4 delayed punch timer armed')
   gateway.send({ type: 'network-updated', networkId: NET_ID, forceRelay: true })
   await waitFor(() => engine.status().forceRelay === true, 'forceRelay enabled')
+  await waitFor(() => !clock.pendingTimes().includes(peer4Due), 'forceRelay cleared pending timer handle')
   clock.advance(200)
   assert.equal(engine.status().peers.some((p) => p.nodeId === peer4.nodeId), false, 'forceRelay cancelled pending timer')
 
   // 6. stop() cancels pending delayed punch-coordinate timers cleanly.
   gateway.send({ type: 'network-updated', networkId: NET_ID, forceRelay: false })
   await waitFor(() => engine.status().forceRelay === false, 'forceRelay disabled')
+  const stopDue = clock.now() + 150
   gateway.send({
     type: 'punch-coordinate',
     peerNodeId: peer4.nodeId,
@@ -4347,8 +4366,9 @@ test('punch-coordinate honors startAfterMs via injected clock, clamps upper boun
     reflexiveEndpoint: null,
     startAfterMs: 150,
   })
-  await sleep(20)
+  await waitFor(() => clock.pendingTimes().includes(stopDue), 'stop test delayed punch timer armed')
   engine.stop()
+  assert.equal(clock.pendingTimes().includes(stopDue), false, 'stop() cleared pending timer handle')
   clock.advance(500)
   assert.equal(engine.status().peers.length, 0, 'stop() cleared all pending punch timers')
 })
@@ -4457,6 +4477,10 @@ test('delayed STUN (>500ms) WAN simulation: symmetric punch-coordinate with star
   assert.equal(logsB.some((l) => l.includes('punch fallback')), false, 'B has not fallen back at 650ms')
 
   // Gateway sends symmetric punch-coordinate with real reflexive endpoints and matching startAfterMs: 20.
+  const dueA = clockA.now() + 20
+  const dueB = clockB.now() + 20
+  const beforeA = clockA.pendingCount()
+  const beforeB = clockB.pendingCount()
   gwA.send({
     type: 'punch-coordinate',
     peerNodeId: idB.nodeId,
@@ -4475,7 +4499,11 @@ test('delayed STUN (>500ms) WAN simulation: symmetric punch-coordinate with star
     connSeq: 1,
     startAfterMs: 20,
   })
-  await sleep(20)
+  await waitFor(
+    () => clockA.pendingCount() > beforeA && clockA.pendingTimes().includes(dueA)
+      && clockB.pendingCount() > beforeB && clockB.pendingTimes().includes(dueB),
+    'both delayed WAN punch timers armed',
+  )
 
   // Both wait for startAfterMs (20ms) and launch synchronized punch windows.
   clockA.advance(20)
@@ -4494,3 +4522,792 @@ test('delayed STUN (>500ms) WAN simulation: symmetric punch-coordinate with star
   assert.equal(logsB.some((l) => l.includes('punch fallback')), false, 'B completed direct UDP without fallback')
 })
 
+async function startManualClockEngine(t, options = {}) {
+  const clock = manualClock()
+  const gateway = await startFakeWsGateway({ challenge: true })
+  gateway.welcome = options.welcome ?? authorizedWelcome()
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-peer-manual-'))
+  const stateFile = path.join(home, 'zen-remote-state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  writePeerNetwork(stateFile, {
+    gatewayWsUrl: `ws://127.0.0.1:${gateway.port}`,
+    gatewayHttpOrigin: `http://127.0.0.1:${gateway.port}`,
+    networkId: NET_ID,
+    joinedAt: 1,
+  })
+  const sock = await openUdp()
+  const logs = []
+  const pool = fakePool()
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: pool,
+    relayHandler: () => undefined,
+    relaySecret: () => 'test',
+    serverName: () => 'manual-clock-node',
+    udpSocket: sock,
+    udpProbe: null,
+    clock,
+    wsReconnectBaseMs: options.wsReconnectBaseMs ?? 60_000,
+    punch: { punchIntervalMs: 100, punchRounds: 10, punchWindowMs: 1000 },
+    log: (line) => logs.push(line),
+  })
+  t.after(async () => {
+    engine.stop()
+    await gateway.close()
+    try { sock.close() } catch {}
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+  engine.resumeFromState()
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'manual-clock engine authorized')
+  return { clock, gateway, engine, logs, pool, sock, stateFile, identity }
+}
+
+async function openPacketSink(t) {
+  const socket = await openUdp()
+  const packets = []
+  socket.on('message', (buf) => {
+    try { packets.push(JSON.parse(buf.toString('utf8'))) } catch {}
+  })
+  t.after(async () => {
+    const closed = new Promise((resolve) => socket.once('close', resolve))
+    try {
+      socket.close()
+    } catch {
+      return
+    }
+    await closed
+  })
+  return { socket, endpoint: endpointOf(socket), packets }
+}
+
+async function armDelayedCoordinate(gateway, clock, peer, startAfterMs = 137, extra = {}) {
+  const due = clock.now() + startAfterMs
+  gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: ['198.51.100.10:5000'],
+    reflexiveEndpoint: null,
+    connSeq: 1,
+    startAfterMs,
+    ...extra,
+  })
+  await waitFor(() => clock.pendingTimes().includes(due), `delayed punch-coordinate timer armed at ${due}`)
+  return due
+}
+
+async function cancelDelayedBy(t, env, peer, startAfterMs, action, label, extra = {}) {
+  const due = await armDelayedCoordinate(env.gateway, env.clock, peer, startAfterMs, extra)
+  const pending = action()
+  if (pending !== undefined && typeof pending.then === 'function') await pending
+  await waitFor(() => !env.clock.pendingTimes().includes(due), `${label}: delayed timer handle cleared`)
+  env.clock.advance(startAfterMs + 25)
+  assert.equal(env.engine.status().peers.some((p) => p.nodeId === peer.nodeId), false, `${label}: no ghost member`)
+  assert.equal(env.pool.mounted.includes(peer.nodeId), false, `${label}: no ghost virtual mount`)
+}
+
+test('punch-coordinate invalid startAfterMs values execute synchronously without advancing the clock', async (t) => {
+  const env = await startManualClockEngine(t)
+  const invalidValues = [undefined, 0, -5, 'bad', Number.NaN]
+  for (let i = 0; i < invalidValues.length; i += 1) {
+    const peer = generatePeerIdentity()
+    const value = invalidValues[i]
+    const message = {
+      type: 'punch-coordinate',
+      peerNodeId: peer.nodeId,
+      publicKeyHex: peer.publicKeyHex,
+      lanEndpoints: [`198.51.100.${40 + i}:5000`],
+      reflexiveEndpoint: null,
+      connSeq: 1,
+    }
+    if (value !== undefined) message.startAfterMs = value
+    env.gateway.send(message)
+    await waitFor(
+      () => env.logs.some((line) => line.includes(`beginPunch(${peer.nodeId})`)),
+      `startAfterMs=${String(value)} applies synchronously`,
+    )
+    assert.equal(env.engine.status().peers.some((p) => p.nodeId === peer.nodeId), true)
+  }
+  assert.equal(env.clock.now(), 0, 'invalid delays never waited on the injected clock')
+})
+
+test('delayed reflexive punch-coordinate crossing the original window deadline preserves key/nonce and sends the first reflexive HELLO at t+startAfterMs', async (t) => {
+  for (const [arrivalAt, expectedAt] of [[980, 1000], [990, 1010]]) {
+    const env = await startManualClockEngine(t)
+    const lan = await openPacketSink(t)
+    const reflexive = await openPacketSink(t)
+    const peer = generatePeerIdentity()
+    env.gateway.send({
+      type: 'peer-joined',
+      nodeId: peer.nodeId,
+      publicKeyHex: peer.publicKeyHex,
+      name: 'late-reflexive',
+      lanEndpoints: [lan.endpoint],
+      reflexiveEndpoint: null,
+      connSeq: 1,
+    })
+    await waitFor(() => lan.packets.length >= 1, `initial LAN HELLO before t=${arrivalAt}`)
+    const initial = lan.packets[0]
+    assert.equal(initial.kind, 'zr-hello')
+
+    env.clock.advance(arrivalAt)
+    assert.equal(env.logs.some((l) => l.includes('punch fallback')), false, `no fallback before delayed coordinate at ${arrivalAt}`)
+    const due = env.clock.now() + 20
+    const before = env.clock.pendingCount()
+    env.gateway.send({
+      type: 'punch-coordinate',
+      peerNodeId: peer.nodeId,
+      publicKeyHex: peer.publicKeyHex,
+      lanEndpoints: [lan.endpoint],
+      reflexiveEndpoint: reflexive.endpoint,
+      connSeq: 1,
+      startAfterMs: 20,
+    })
+    await waitFor(
+      () => env.clock.pendingCount() > before && env.clock.pendingTimes().includes(due),
+      `delayed reflexive coordinate armed at ${due}`,
+    )
+    if (arrivalAt === 980) {
+      env.clock.advance(20)
+    } else {
+      env.clock.advance(10)
+      assert.equal(env.clock.now(), 1000)
+      assert.equal(env.logs.some((l) => l.includes('punch fallback')), false, 'held window did not expire at the original deadline')
+      assert.equal(reflexive.packets.length, 0, 'no reflexive HELLO before startAfterMs')
+      env.clock.advance(10)
+    }
+    assert.equal(env.clock.now(), expectedAt)
+    await waitFor(() => reflexive.packets.length >= 1, `first reflexive HELLO at t=${expectedAt}`)
+    assert.equal(env.logs.some((l) => l.includes('punch fallback')), false, `no premature fallback for arrival at ${arrivalAt}`)
+    const hello = reflexive.packets[0]
+    assert.equal(hello.kind, 'zr-hello')
+    assert.equal(hello.timestamp, expectedAt, `first reflexive HELLO sent exactly at t=${expectedAt}`)
+    assert.equal(hello.nonce, initial.nonce, 'delayed window reset preserves the session nonce')
+    assert.equal(hello.ephPubHex, initial.ephPubHex, 'delayed window reset preserves the ephemeral X25519 key')
+  }
+})
+
+test('every non-authorized welcome status clears pending delayed punch-coordinate timers', async (t) => {
+  for (const [status, expectedState] of [['pending', 'pending-approval'], ['mismatch', 'mismatch'], ['paused', 'paused']]) {
+    const env = await startManualClockEngine(t)
+    await cancelDelayedBy(
+      t,
+      env,
+      generatePeerIdentity(),
+      137,
+      () => env.gateway.send({ type: 'welcome', status, maxPeers: 8, peers: [] }),
+      `welcome ${status}`,
+    )
+    assert.equal(env.engine.status().gatewayState, expectedState)
+  }
+})
+
+test('denied and paused control messages clear pending delayed punch-coordinate timers', async (t) => {
+  const deniedEnv = await startManualClockEngine(t)
+  await cancelDelayedBy(
+    t,
+    deniedEnv,
+    generatePeerIdentity(),
+    137,
+    () => deniedEnv.gateway.send({ type: 'denied', reason: 'removed' }),
+    'denied',
+  )
+  assert.equal(deniedEnv.engine.status().gatewayState, 'revoked')
+
+  const pausedEnv = await startManualClockEngine(t)
+  await cancelDelayedBy(
+    t,
+    pausedEnv,
+    generatePeerIdentity(),
+    137,
+    () => pausedEnv.gateway.send({ type: 'paused', pauseReason: 'member' }),
+    'paused',
+  )
+  assert.equal(pausedEnv.engine.status().gatewayState, 'paused')
+})
+
+test('forceRelay welcome and network-updated clear pending delayed punch-coordinate timers', async (t) => {
+  const updatedEnv = await startManualClockEngine(t)
+  await cancelDelayedBy(
+    t,
+    updatedEnv,
+    generatePeerIdentity(),
+    137,
+    () => updatedEnv.gateway.send({ type: 'network-updated', networkId: NET_ID, forceRelay: true }),
+    'network-updated forceRelay',
+  )
+  assert.equal(updatedEnv.engine.status().forceRelay, true)
+
+  const welcomeEnv = await startManualClockEngine(t)
+  await cancelDelayedBy(
+    t,
+    welcomeEnv,
+    generatePeerIdentity(),
+    137,
+    () => welcomeEnv.gateway.send({ ...authorizedWelcome(), forceRelay: true }),
+    'welcome forceRelay',
+  )
+  assert.equal(welcomeEnv.engine.status().forceRelay, true)
+})
+
+test('leaveNetwork (resetActiveSession) and stop clear pending delayed punch-coordinate timers', async (t) => {
+  const leaveEnv = await startManualClockEngine(t)
+  await cancelDelayedBy(
+    t,
+    leaveEnv,
+    generatePeerIdentity(),
+    137,
+    () => leaveEnv.engine.leaveNetwork(),
+    'leaveNetwork resetActiveSession',
+  )
+  assert.equal(leaveEnv.engine.status().gatewayState, 'unconfigured')
+
+  const stopEnv = await startManualClockEngine(t)
+  const stopPeer = generatePeerIdentity()
+  const stopDue = await armDelayedCoordinate(stopEnv.gateway, stopEnv.clock, stopPeer, 137)
+  stopEnv.engine.stop()
+  assert.equal(stopEnv.clock.pendingTimes().includes(stopDue), false, 'stop() cleared pending delayed timer handle')
+  stopEnv.clock.advance(200)
+  assert.equal(stopEnv.logs.some((l) => l.includes(`beginPunch(${stopPeer.nodeId})`)), false, 'stop() did not run stale delayed coordinate')
+  assert.equal(stopEnv.engine.status().peers.length, 0)
+})
+
+test('ws.close clears pending delayed punch-coordinate timers and the old connection epoch cannot replay them after reconnect', async (t) => {
+  const env = await startManualClockEngine(t, { wsReconnectBaseMs: 40 })
+  const peerOld = generatePeerIdentity()
+  const due = await armDelayedCoordinate(env.gateway, env.clock, peerOld, 137)
+  env.gateway.dropCurrentConnection()
+  await waitFor(() => env.engine.status().gatewayState !== 'authorized', 'engine left authorized after ws close')
+  await waitFor(() => !env.clock.pendingTimes().includes(due), 'ws.close cleared pending delayed timer handle')
+  env.clock.advance(40)
+  await waitFor(
+    () => env.gateway.upgradeCount() >= 2 && env.engine.status().gatewayState === 'authorized',
+    'engine reconnected and re-authorized',
+  )
+  env.logs.length = 0
+  env.clock.advance(200)
+  assert.equal(env.engine.status().peers.some((p) => p.nodeId === peerOld.nodeId), false, 'old connection generation delayed coordinate did not fire')
+  assert.equal(env.logs.some((l) => l.includes(`beginPunch(${peerOld.nodeId})`)), false, 'old epoch guard blocks stale timer replay')
+
+  const peerNew = generatePeerIdentity()
+  await armDelayedCoordinate(env.gateway, env.clock, peerNew, 137)
+  env.clock.advance(137)
+  await waitFor(() => env.engine.status().peers.some((p) => p.nodeId === peerNew.nodeId), 'new connection generation delayed coordinate fires')
+})
+
+test('authorized welcome with empty peers clears pending delayed coordinates without ghost mount', async (t) => {
+  const env = await startManualClockEngine(t)
+  const peer = generatePeerIdentity()
+  const due = await armDelayedCoordinate(env.gateway, env.clock, peer, 137)
+  env.gateway.send(authorizedWelcome())
+  await waitFor(() => !env.clock.pendingTimes().includes(due), 'authorized welcome cleared pending delayed timer handle')
+  env.clock.advance(200)
+  assert.equal(env.engine.status().peers.some((p) => p.nodeId === peer.nodeId), false, 'no ghost member from stale delayed coordinate')
+  assert.equal(env.pool.mounted.includes(peer.nodeId), false, 'no ghost virtual mount from stale delayed coordinate')
+})
+
+test('an immediate announcePeer for the same node clears its pending delayed punch-coordinate timer', async (t) => {
+  const env = await startManualClockEngine(t)
+  const peer = generatePeerIdentity()
+  const due = await armDelayedCoordinate(env.gateway, env.clock, peer, 137, {
+    lanEndpoints: ['198.51.100.10:5000'],
+  })
+  env.logs.length = 0
+  env.gateway.send({
+    type: 'peer-joined',
+    nodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    name: 'fresh-announce',
+    lanEndpoints: ['198.51.100.99:6000'],
+    reflexiveEndpoint: null,
+    connSeq: 2,
+  })
+  await waitFor(
+    () => env.engine.status().peers.some((p) => p.nodeId === peer.nodeId)
+      && !env.clock.pendingTimes().includes(due),
+    'immediate announcePeer replaced the pending delayed timer',
+  )
+  env.clock.advance(200)
+  assert.equal(
+    env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length,
+    1,
+    'stale delayed coordinate did not re-announce after immediate peer-joined',
+  )
+  assert.equal(env.logs.some((line) => line.includes('re-anchored')), false, 'stale delayed coordinate did not overwrite the immediate announcement')
+})
+
+test('authorized welcome preserves an existing direct member offline grace instead of letting a stale delayed coordinate cancel it', async (t) => {
+  const env = await startManualClockEngine(t, { welcome: authorizedWelcome({ peerDirectMaxRttMs: 0 }) })
+  const sockB = await openUdp()
+  t.after(async () => {
+    const closed = new Promise((resolve) => sockB.once('close', resolve))
+    try {
+      sockB.close()
+    } catch {
+      return
+    }
+    await closed
+  })
+  const peerB = generatePeerIdentity()
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: peerB,
+    socket: sockB,
+    clock: manualClock(),
+    punchIntervalMs: 100,
+    punchRounds: 10,
+    punchWindowMs: 1000,
+  })
+  t.after(() => mgrB.close())
+  await mgrB.ready()
+
+  env.gateway.send({
+    type: 'peer-joined',
+    nodeId: peerB.nodeId,
+    publicKeyHex: peerB.publicKeyHex,
+    name: 'direct-b',
+    lanEndpoints: [endpointOf(sockB)],
+    reflexiveEndpoint: null,
+    connSeq: 1,
+  })
+  mgrB.beginPunch({
+    peerNodeId: env.identity.nodeId,
+    peerPublicKeyHex: env.identity.publicKeyHex,
+    lanEndpoints: [endpointOf(env.sock)],
+    reflexiveEndpoint: null,
+  })
+  await waitFor(() => {
+    const member = env.engine.status().peers.find((p) => p.nodeId === peerB.nodeId)
+    return member !== undefined && (member.path === 'lan' || member.path === 'p2p')
+  }, 'direct member established')
+
+  const staleDue = await armDelayedCoordinate(env.gateway, env.clock, peerB, 137, {
+    lanEndpoints: [endpointOf(sockB)],
+    reflexiveEndpoint: null,
+  })
+  env.logs.length = 0
+  env.gateway.send(authorizedWelcome({ peers: [] }))
+  await waitFor(() => !env.clock.pendingTimes().includes(staleDue), 'authorized welcome cleared stale delayed coordinate')
+  const graceDue = env.clock.now() + 20_000
+  await waitFor(() => env.clock.pendingTimes().includes(graceDue), 'offline gone grace timer armed')
+  env.clock.advance(137)
+  assert.equal(env.clock.pendingTimes().includes(graceDue), true, 'stale coordinate did not cancel offline grace timer')
+  assert.equal(env.logs.some((l) => l.includes(`beginPunch(${peerB.nodeId})`)), false, 'stale coordinate did not re-announce the member')
+  env.clock.advance(20_000 - 137)
+  assert.equal(env.engine.status().peers.some((p) => p.nodeId === peerB.nodeId), false, 'member removed when offline grace expires')
+})
+
+test('repeated delayed punch-coordinate after the first window reset cannot push fallback past 1600ms', async (t) => {
+  const env = await startManualClockEngine(t)
+  const lan = await openPacketSink(t)
+  const reflexive = await openPacketSink(t)
+  const peer = generatePeerIdentity()
+  const fallbackCount = () => env.logs.filter((line) => line.includes('punch fallback')).length
+  env.gateway.send({
+    type: 'peer-joined',
+    nodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    name: 'repeat-delayed',
+    lanEndpoints: [lan.endpoint],
+    reflexiveEndpoint: null,
+    connSeq: 1,
+  })
+  await waitFor(() => env.logs.some((line) => line.includes(`beginPunch(${peer.nodeId})`)), 'initial punch started')
+  env.clock.advance(600)
+  assert.equal(fallbackCount(), 0)
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [lan.endpoint],
+    reflexiveEndpoint: reflexive.endpoint,
+    connSeq: 1,
+  })
+  await waitFor(
+    () => env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length >= 2,
+    'first reflexive arrival reset the punch window',
+  )
+  env.clock.advance(950)
+  assert.equal(env.clock.now(), 1550)
+  assert.equal(fallbackCount(), 0)
+
+  const sendDelayed = async (delayMs, previousDue) => {
+    const due = env.clock.now() + delayMs
+    env.gateway.send({
+      type: 'punch-coordinate',
+      peerNodeId: peer.nodeId,
+      publicKeyHex: peer.publicKeyHex,
+      lanEndpoints: [lan.endpoint],
+      reflexiveEndpoint: reflexive.endpoint,
+      connSeq: 1,
+      startAfterMs: delayMs,
+    })
+    await waitFor(
+      () => env.clock.pendingTimes().includes(due) && (previousDue === undefined || !env.clock.pendingTimes().includes(previousDue)),
+      `delayed coordinate armed at ${due}`,
+    )
+    return due
+  }
+
+  const due1 = await sendDelayed(20)
+  env.clock.advance(19)
+  const due2 = await sendDelayed(20, due1)
+  env.clock.advance(19)
+  const due3 = await sendDelayed(20, due2)
+  env.clock.advance(11)
+  assert.equal(env.clock.now(), 1599)
+  assert.equal(fallbackCount(), 0)
+  await sendDelayed(20, due3)
+  env.clock.advance(1)
+  assert.equal(env.clock.now(), 1600)
+  assert.equal(fallbackCount(), 1, 'repeated delayed coordinates cannot postpone the 1600ms fallback')
+  assert.equal(env.clock.pendingTimes().includes(1600), false, 'no hidden extension timer remains at the original deadline')
+})
+
+test('welcome clearing a delayed punch-coordinate restores the original 1000ms fallback deadline', async (t) => {
+  const env = await startManualClockEngine(t)
+  const lan = await openPacketSink(t)
+  const reflexive = await openPacketSink(t)
+  const peer = generatePeerIdentity()
+  const fallbackCount = () => env.logs.filter((line) => line.includes('punch fallback')).length
+  env.gateway.send({
+    type: 'peer-joined',
+    nodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    name: 'release-delayed',
+    lanEndpoints: [lan.endpoint],
+    reflexiveEndpoint: null,
+    connSeq: 1,
+  })
+  await waitFor(() => env.logs.some((line) => line.includes(`beginPunch(${peer.nodeId})`)), 'initial punch started')
+  env.clock.advance(990)
+  const delayedDue = env.clock.now() + 2000
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [lan.endpoint],
+    reflexiveEndpoint: reflexive.endpoint,
+    connSeq: 1,
+    startAfterMs: 2000,
+  })
+  await waitFor(() => env.clock.pendingTimes().includes(delayedDue), '2000ms delayed coordinate armed')
+  env.clock.advance(5)
+  assert.equal(env.clock.now(), 995)
+  env.gateway.send(authorizedWelcome({
+    peers: [{
+      nodeId: peer.nodeId,
+      publicKeyHex: peer.publicKeyHex,
+      name: 'release-delayed',
+      lanEndpoints: [lan.endpoint],
+      reflexiveEndpoint: null,
+      connSeq: 1,
+    }],
+  }))
+  await waitFor(() => !env.clock.pendingTimes().includes(delayedDue), 'welcome cleared delayed coordinate timer handle')
+  assert.equal(fallbackCount(), 0, 'fallback has not fired before the original base deadline')
+  env.clock.advance(5)
+  assert.equal(env.clock.now(), 1000)
+  assert.equal(fallbackCount(), 1, 'fallback fires at the original 1000ms deadline after delayed coordinate cancellation')
+})
+
+test('replacing a pending delayed punch-coordinate during its hold preserves the window, key/nonce, and single reset', async (t) => {
+  const env = await startManualClockEngine(t)
+  const lan = await openPacketSink(t)
+  const ref1 = await openPacketSink(t)
+  const ref2 = await openPacketSink(t)
+  const peer = generatePeerIdentity()
+  const fallbackCount = () => env.logs.filter((line) => line.includes('punch fallback')).length
+  env.gateway.send({
+    type: 'peer-joined',
+    nodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    name: 'replace-delayed',
+    lanEndpoints: [lan.endpoint],
+    reflexiveEndpoint: null,
+    connSeq: 1,
+  })
+  await waitFor(() => env.logs.some((line) => line.includes(`beginPunch(${peer.nodeId})`)), 'initial punch started')
+  await waitFor(() => lan.packets.length >= 1, 'initial LAN HELLO')
+  const initial = lan.packets[0]
+  assert.equal(initial.kind, 'zr-hello')
+
+  env.clock.advance(990)
+  const firstDue = 1010
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [lan.endpoint],
+    reflexiveEndpoint: ref1.endpoint,
+    connSeq: 1,
+    startAfterMs: 20,
+  })
+  await waitFor(
+    () => env.clock.pendingTimes().includes(firstDue) && env.clock.pendingTimes().includes(1011),
+    'first delayed coordinate and hold expiry armed',
+  )
+  assert.equal(fallbackCount(), 0)
+
+  env.clock.advance(5)
+  assert.equal(env.clock.now(), 995)
+  const replacementDue = env.clock.now() + 20
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [lan.endpoint],
+    reflexiveEndpoint: ref2.endpoint,
+    connSeq: 1,
+    startAfterMs: 20,
+  })
+  await waitFor(
+    () => !env.clock.pendingTimes().includes(firstDue)
+      && env.clock.pendingTimes().includes(replacementDue)
+      && env.clock.pendingTimes().includes(1016)
+      && !env.clock.pendingTimes().includes(1011),
+    'replacement transferred the hold to the new delayed timer',
+  )
+
+  env.clock.advance(5)
+  assert.equal(env.clock.now(), 1000)
+  assert.equal(fallbackCount(), 0, 'replacement hold survives the original 1000ms deadline')
+  assert.equal(ref1.packets.length, 0, 'superseded delayed coordinate never fired')
+  assert.equal(ref2.packets.length, 0, 'replacement waits for its own startAfterMs')
+
+  env.clock.advance(15)
+  assert.equal(env.clock.now(), 1015)
+  await waitFor(() => ref2.packets.length >= 1, 'replacement delayed coordinate fires')
+  assert.equal(fallbackCount(), 0, 'no fallback while the delayed reset executes')
+  const delayedHello = ref2.packets[0]
+  assert.equal(delayedHello.kind, 'zr-hello')
+  assert.equal(delayedHello.timestamp, 1015)
+  assert.equal(delayedHello.nonce, initial.nonce, 'delayed reset preserves the session nonce')
+  assert.equal(delayedHello.ephPubHex, initial.ephPubHex, 'delayed reset preserves the ephemeral key')
+  assert.equal(env.clock.pendingTimes().includes(1016), false, 'hold timer cleared by the reset window')
+
+  // The single reset budget is consumed: a later delayed coordinate cannot hold
+  // or extend the renewed window past its 2015ms deadline.
+  env.clock.advance(975)
+  assert.equal(env.clock.now(), 1990)
+  const lateDue = env.clock.now() + 50
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [lan.endpoint],
+    reflexiveEndpoint: ref2.endpoint,
+    connSeq: 1,
+    startAfterMs: 50,
+  })
+  await waitFor(() => env.clock.pendingTimes().includes(lateDue), 'post-reset delayed coordinate armed')
+  assert.equal(env.clock.pendingTimes().includes(2041), false, 'no new hold after the single reset')
+  env.clock.advance(25)
+  assert.equal(env.clock.now(), 2015)
+  assert.equal(fallbackCount(), 1, 'renewed window still falls back at its 2015ms deadline')
+})
+
+test('replacing an active hold with a shorter delay never shortens the original punch window', async (t) => {
+  const env = await startManualClockEngine(t)
+  const lan = await openPacketSink(t)
+  const ref1 = await openPacketSink(t)
+  const ref2 = await openPacketSink(t)
+  const peer = generatePeerIdentity()
+  const fallbackCount = () => env.logs.filter((line) => line.includes('punch fallback')).length
+  env.gateway.send({
+    type: 'peer-joined',
+    nodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    name: 'shorter-replace-hold',
+    lanEndpoints: [lan.endpoint],
+    reflexiveEndpoint: null,
+    connSeq: 1,
+  })
+  await waitFor(() => env.logs.some((line) => line.includes(`beginPunch(${peer.nodeId})`)), 'initial punch started')
+  await waitFor(() => lan.packets.length >= 1, 'initial LAN HELLO')
+  const initial = lan.packets[0]
+  assert.equal(initial.kind, 'zr-hello')
+
+  // Acquire a 200ms hold at t=900 (deadline=1000, holdUntil=1101).
+  env.clock.advance(900)
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [lan.endpoint],
+    reflexiveEndpoint: ref1.endpoint,
+    connSeq: 1,
+    startAfterMs: 200,
+  })
+  await waitFor(() => env.clock.pendingTimes().includes(1101), '200ms hold armed at t=1101')
+
+  // Replace with a 20ms delay at t=910 (callback at t=930, holdUntil=931 < 1000).
+  // The transferred hold expiry must floor at the original 1000ms deadline, not 931ms.
+  env.clock.advance(10)
+  assert.equal(env.clock.now(), 910)
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [lan.endpoint],
+    reflexiveEndpoint: ref2.endpoint,
+    connSeq: 1,
+    startAfterMs: 20,
+  })
+  await waitFor(
+    () => env.clock.pendingTimes().includes(930)
+      && env.clock.pendingTimes().includes(1000)
+      && !env.clock.pendingTimes().includes(931),
+    'shorter replacement floors expiry at original 1000ms deadline',
+  )
+
+  env.clock.advance(20)
+  assert.equal(env.clock.now(), 930)
+  await waitFor(() => ref2.packets.length >= 1, 'shorter replacement sends reflexive HELLO')
+  assert.equal(fallbackCount(), 0, 'no premature fallback at 930/931ms')
+  assert.equal(ref2.packets[0].nonce, initial.nonce)
+  assert.equal(ref2.packets[0].ephPubHex, initial.ephPubHex)
+})
+
+test('an overdue unheld punch window at deadline+1ms refuses hold and reset without extending its key/nonce', async (t) => {
+  for (const scenario of [
+    { label: 'delayed hold attempt', startAfterMs: 20 },
+    { label: 'immediate reset attempt', startAfterMs: 0 },
+  ]) {
+    const env = await startManualClockEngine(t)
+    const lan = await openPacketSink(t)
+    const reflexive = await openPacketSink(t)
+    const peer = generatePeerIdentity()
+    const fallbackCount = () => env.logs.filter((line) => line.includes('punch fallback')).length
+    env.gateway.send({
+      type: 'peer-joined',
+      nodeId: peer.nodeId,
+      publicKeyHex: peer.publicKeyHex,
+      name: `overdue-${scenario.startAfterMs}`,
+      lanEndpoints: [lan.endpoint],
+      reflexiveEndpoint: null,
+      connSeq: 1,
+    })
+    await waitFor(() => env.logs.some((line) => line.includes(`beginPunch(${peer.nodeId})`)), `${scenario.label}: initial punch started`)
+    await waitFor(() => lan.packets.length >= 1, `${scenario.label}: initial LAN HELLO`)
+    const initial = lan.packets[0]
+    assert.equal(initial.kind, 'zr-hello')
+
+    env.clock.setNow(1001)
+    assert.equal(env.clock.pendingTimes().includes(1000), true, 'overdue 1000ms timer has not fired yet')
+    const beforePackets = lan.packets.length
+    env.gateway.send({
+      type: 'punch-coordinate',
+      peerNodeId: peer.nodeId,
+      publicKeyHex: peer.publicKeyHex,
+      lanEndpoints: [lan.endpoint],
+      reflexiveEndpoint: reflexive.endpoint,
+      connSeq: 1,
+      ...(scenario.startAfterMs > 0 ? { startAfterMs: scenario.startAfterMs } : {}),
+    })
+    await waitFor(() => fallbackCount() === 1, `${scenario.label}: overdue window falls back`)
+    assert.equal(lan.packets.length, beforePackets, `${scenario.label}: expired window sends no HELLO`)
+    assert.equal(reflexive.packets.length, 0, `${scenario.label}: expired window sends no reflexive HELLO`)
+    assert.equal(env.clock.pendingTimes().includes(1022), false, `${scenario.label}: no hold expiry armed past the deadline`)
+
+    env.clock.advance(25)
+    assert.equal(fallbackCount(), 1, `${scenario.label}: fallback fires once`)
+    if (scenario.startAfterMs > 0) {
+      await waitFor(() => lan.packets.length >= beforePackets + 1, `${scenario.label}: later delayed coordinate starts a fresh handshake`)
+      const fresh = lan.packets[beforePackets]
+      assert.notEqual(fresh.nonce, initial.nonce, `${scenario.label}: expired nonce is not reused`)
+      assert.notEqual(fresh.ephPubHex, initial.ephPubHex, `${scenario.label}: expired ephemeral key is not reused`)
+    } else {
+      assert.equal(lan.packets.length, beforePackets, `${scenario.label}: expired window stays idle`)
+    }
+  }
+})
+
+test('cancelling a replaced delayed coordinate releases the transferred hold and falls back at the original deadline', async (t) => {
+  for (const scenario of [
+    {
+      label: 'welcome',
+      cancel: (env, peer, lan) => env.gateway.send(authorizedWelcome({
+        peers: [{
+          nodeId: peer.nodeId,
+          publicKeyHex: peer.publicKeyHex,
+          name: 'cancel-replaced',
+          lanEndpoints: [lan.endpoint],
+          reflexiveEndpoint: null,
+          connSeq: 1,
+        }],
+      })),
+    },
+    {
+      label: 'coordinate without hold',
+      cancel: (env, peer, lan) => env.gateway.send({
+        type: 'punch-coordinate',
+        peerNodeId: peer.nodeId,
+        publicKeyHex: peer.publicKeyHex,
+        lanEndpoints: [lan.endpoint],
+        reflexiveEndpoint: null,
+        connSeq: 1,
+      }),
+    },
+  ]) {
+    const env = await startManualClockEngine(t)
+    const lan = await openPacketSink(t)
+    const ref1 = await openPacketSink(t)
+    const ref2 = await openPacketSink(t)
+    const peer = generatePeerIdentity()
+    const fallbackCount = () => env.logs.filter((line) => line.includes('punch fallback')).length
+    env.gateway.send({
+      type: 'peer-joined',
+      nodeId: peer.nodeId,
+      publicKeyHex: peer.publicKeyHex,
+      name: 'cancel-replaced',
+      lanEndpoints: [lan.endpoint],
+      reflexiveEndpoint: null,
+      connSeq: 1,
+    })
+    await waitFor(() => env.logs.some((line) => line.includes(`beginPunch(${peer.nodeId})`)), `${scenario.label}: initial punch started`)
+    env.clock.advance(990)
+    const firstDue = 1010
+    env.gateway.send({
+      type: 'punch-coordinate',
+      peerNodeId: peer.nodeId,
+      publicKeyHex: peer.publicKeyHex,
+      lanEndpoints: [lan.endpoint],
+      reflexiveEndpoint: ref1.endpoint,
+      connSeq: 1,
+      startAfterMs: 20,
+    })
+    await waitFor(
+      () => env.clock.pendingTimes().includes(firstDue) && env.clock.pendingTimes().includes(1011),
+      `${scenario.label}: initial hold armed`,
+    )
+    env.clock.advance(5)
+    const replacementDue = env.clock.now() + 20
+    env.gateway.send({
+      type: 'punch-coordinate',
+      peerNodeId: peer.nodeId,
+      publicKeyHex: peer.publicKeyHex,
+      lanEndpoints: [lan.endpoint],
+      reflexiveEndpoint: ref2.endpoint,
+      connSeq: 1,
+      startAfterMs: 20,
+    })
+    await waitFor(
+      () => !env.clock.pendingTimes().includes(firstDue)
+        && env.clock.pendingTimes().includes(replacementDue)
+        && env.clock.pendingTimes().includes(1016),
+      `${scenario.label}: replacement hold armed`,
+    )
+    scenario.cancel(env, peer, lan)
+    await waitFor(
+      () => !env.clock.pendingTimes().includes(replacementDue) && !env.clock.pendingTimes().includes(1016),
+      `${scenario.label}: cancelled timer and hold released`,
+    )
+    assert.equal(fallbackCount(), 0, `${scenario.label}: no premature fallback before the base deadline`)
+    env.clock.advance(5)
+    assert.equal(env.clock.now(), 1000)
+    assert.equal(fallbackCount(), 1, `${scenario.label}: fallback fires at the original 1000ms deadline`)
+    assert.equal(ref1.packets.length + ref2.packets.length, 0, `${scenario.label}: no reflexive HELLO after cancellation`)
+  }
+})
