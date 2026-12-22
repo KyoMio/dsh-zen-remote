@@ -2641,3 +2641,333 @@ test('T52: the merged $events leg emits the catalog-refresh frame on serving tra
   assert.deepEqual(deferred.value, REFRESH, 'the pre-ready refresh left after the ready frame')
   await coldOpen.iterator.return?.(undefined)
 })
+
+function createDeferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+test('merged RPC handlers launch local dispatchRpc and remote relay invoke concurrently with verbatim signal (single-relay)', async (t) => {
+  const cases = [
+    {
+      endpoint: 'session/list',
+      payload: { args: { _request: {} } },
+      localValue: { items: [{ sessionId: 'local-1', updatedAt: 1 }] },
+      remoteValue: { items: [{ sessionId: 'remote-1', updatedAt: 2 }] },
+      expectedMethod: 'list',
+      checkMerged: (value) => assert.deepEqual(value.items.map((item) => item.sessionId), ['local-1', toVirtual(SERVER_ID, 'remote-1')]),
+    },
+    {
+      endpoint: 'session/modelCatalog',
+      payload: { args: {} },
+      localValue: LOCAL_CATALOG,
+      remoteValue: SERVER_CATALOG,
+      expectedMethod: 'modelCatalog',
+      checkMerged: (value) => assert.equal(value.groups.at(-1).id, toVirtual(SERVER_ID, 'codex')),
+    },
+    {
+      endpoint: 'models/catalog',
+      payload: { args: {} },
+      localValue: LOCAL_CATALOG,
+      remoteValue: SERVER_CATALOG,
+      capabilities: ['models/catalog'],
+      expectedMethod: 'catalog',
+      checkMerged: (value) => assert.equal(value.groups.at(-1).id, toVirtual(SERVER_ID, 'codex')),
+    },
+    {
+      endpoint: 'session/search',
+      payload: { args: { request: { query: 'hello' } } },
+      localValue: { items: [{ sessionId: 'local-hit', title: 'L' }], hasMore: false },
+      remoteValue: { items: [{ sessionId: 'remote-hit', title: 'R' }], hasMore: true },
+      expectedMethod: 'search',
+      checkMerged: (value) => assert.deepEqual(value.items.map((item) => item.sessionId), ['local-hit', toVirtual(SERVER_ID, 'remote-hit')]),
+    },
+    {
+      endpoint: 'agentPresets/list',
+      payload: { args: {} },
+      localValue: { presets: [{ id: 'standard', isDefault: true }] },
+      remoteValue: { presets: [{ id: 'ptc', isDefault: true }] },
+      expectedMethod: 'list',
+      checkMerged: (value) => assert.deepEqual(value.presets.map((preset) => preset.id), ['standard', toVirtual(SERVER_ID, 'ptc')]),
+    },
+  ]
+
+  for (const tc of cases) {
+    const localGate = createDeferred()
+    const remoteGate = createDeferred()
+    const gateway = new FakeTypertGateway()
+    gateway.dispatchRpc = function (endpoint, payload, signal, peer) {
+      gateway.rpcCalls.push({ endpoint, payload, signal, peer })
+      return localGate.promise
+    }
+    const relay = createFakeRelay()
+    if (tc.capabilities) {
+      relay.handshakeInfo = { ...relay.handshakeInfo, capabilities: tc.capabilities }
+    }
+    const { handle } = install(gateway, relay)
+    t.after(() => handle.uninstall())
+
+    relay.invoke = (namespace, method, args, signal) => {
+      relay.invokes.push({ namespace, method, args, signal })
+      return remoteGate.promise
+    }
+
+    const controller = new AbortController()
+    let settled = false
+    const pending = gateway.rpcBridge(tc.endpoint, tc.payload, controller.signal, gateway.operatorPeer()).then((res) => {
+      settled = true
+      return res
+    })
+
+    // Both local and remote must have started before either side resolves.
+    assert.equal(gateway.rpcCalls.length, 1, `${tc.endpoint}: local dispatchRpc should start immediately`)
+    assert.equal(relay.invokes.length, 1, `${tc.endpoint}: remote invoke should start while local is still pending`)
+    assert.equal(relay.invokes[0].method, tc.expectedMethod)
+    assert.equal(relay.invokes[0].signal, controller.signal, `${tc.endpoint}: caller signal must be forwarded verbatim`)
+    assert.equal(gateway.rpcCalls[0].signal, controller.signal)
+
+    // Resolving remote first must not finish before local resolves.
+    remoteGate.resolve(tc.remoteValue)
+    await Promise.resolve()
+    assert.equal(settled, false, `${tc.endpoint}: merged call must wait for local response`)
+
+    localGate.resolve({ ok: true, value: tc.localValue })
+    const res = await pending
+    assert.equal(res.ok, true)
+    tc.checkMerged(res.value)
+  }
+})
+
+test('merged RPC handlers overlap local and remote latency to max(T_local, T_remote) (single-relay)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const T_LOCAL = 120
+  const T_REMOTE = 150
+
+  const cases = [
+    {
+      endpoint: 'session/list',
+      payload: { args: { _request: {} } },
+      localValue: { items: [{ sessionId: 'l-1', updatedAt: 1 }] },
+      remoteValue: { items: [{ sessionId: 'r-1', updatedAt: 2 }] },
+    },
+    {
+      endpoint: 'session/modelCatalog',
+      payload: { args: {} },
+      localValue: LOCAL_CATALOG,
+      remoteValue: SERVER_CATALOG,
+    },
+    {
+      endpoint: 'session/search',
+      payload: { args: { request: { query: 'q' } } },
+      localValue: { items: [{ sessionId: 'l-1', title: 'L' }], hasMore: false },
+      remoteValue: { items: [{ sessionId: 'r-1', title: 'R' }], hasMore: false },
+    },
+    {
+      endpoint: 'agentPresets/list',
+      payload: { args: {} },
+      localValue: { presets: [{ id: 'standard', isDefault: true }] },
+      remoteValue: { presets: [{ id: 'ptc', isDefault: true }] },
+    },
+  ]
+
+  for (const tc of cases) {
+    const gateway = new FakeTypertGateway()
+    gateway.dispatchRpc = function (endpoint, payload, signal, peer) {
+      gateway.rpcCalls.push({ endpoint, payload, signal, peer })
+      return new Promise((resolve) => setTimeout(() => resolve({ ok: true, value: tc.localValue }), T_LOCAL))
+    }
+    const relay = createFakeRelay()
+    const { handle } = install(gateway, relay)
+    t.after(() => handle.uninstall())
+
+    relay.invoke = (namespace, method, args, signal) => {
+      relay.invokes.push({ namespace, method, args, signal })
+      return new Promise((resolve) => setTimeout(() => resolve(tc.remoteValue), T_REMOTE))
+    }
+
+    const start = Date.now()
+    let finishedAt = -1
+    const pending = gateway.rpcBridge(tc.endpoint, tc.payload, undefined, gateway.operatorPeer()).then((res) => {
+      finishedAt = Date.now()
+      return res
+    })
+
+    t.mock.timers.tick(T_LOCAL)
+    await Promise.resolve()
+    assert.equal(finishedAt, -1, `${tc.endpoint}: should still be waiting for slower remote`)
+
+    t.mock.timers.tick(T_REMOTE - T_LOCAL)
+    const res = await pending
+    assert.equal(res.ok, true)
+    assert.equal(finishedAt - start, Math.max(T_LOCAL, T_REMOTE), `${tc.endpoint}: elapsed time must equal max(T_local, T_remote)`)
+  }
+})
+
+test('merged RPC handlers return immediately on local failure or throw without awaiting remote, recording failure, mutating caches, or unhandledRejection (single-relay)', async (t) => {
+  const unhandled = []
+  const onUnhandled = (reason) => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  t.after(() => process.removeListener('unhandledRejection', onUnhandled))
+
+  const endpoints = [
+    { endpoint: 'session/list', payload: { args: { _request: {} } }, remoteOkValue: { items: [{ sessionId: 'r-1', cwd: '/remote/dir', updatedAt: 2 }] } },
+    { endpoint: 'session/modelCatalog', payload: { args: {} }, remoteOkValue: SERVER_CATALOG },
+    { endpoint: 'session/search', payload: { args: { request: { query: 'q' } } }, remoteOkValue: { items: [{ sessionId: 'r-1', title: 'R' }], hasMore: false } },
+    { endpoint: 'agentPresets/list', payload: { args: {} }, remoteOkValue: { presets: [{ id: 'ptc', isDefault: true }] } },
+  ]
+
+  for (const tc of endpoints) {
+    // 1) Local { ok: false } envelope with remote rejecting later
+    {
+      const localGate = createDeferred()
+      const remoteGate = createDeferred()
+      const gateway = new FakeTypertGateway()
+      gateway.dispatchRpc = () => localGate.promise
+      const relay = createFakeRelay()
+      relay.state = 'offline'
+      const { handle } = install(gateway, relay)
+      t.after(() => handle.uninstall())
+      relay.state = 'online'
+      relay.invoke = (namespace, method, args, signal) => {
+        relay.invokes.push({ namespace, method, args, signal })
+        return remoteGate.promise
+      }
+
+      const pending = gateway.rpcBridge(tc.endpoint, tc.payload, undefined, gateway.operatorPeer())
+      assert.equal(relay.invokes.length, 1)
+      const failEnvelope = { ok: false, error: { code: 'local-failed', message: 'boom' } }
+      localGate.resolve(failEnvelope)
+
+      const res = await pending
+      assert.deepEqual(res, failEnvelope, `${tc.endpoint}: local failure envelope must return immediately while remote is pending`)
+
+      // Rejecting remote later must not record a failure or emit unhandledRejection.
+      remoteGate.reject(new RelayError('offline', 'late remote error'))
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(handle.diagnostics().recentFailures.length, 0, `${tc.endpoint}: late remote failure must not be recorded`)
+    }
+
+    // 2a) Local { ok: false } envelope on session/list with remote succeeding later must not mutate CWD state
+    if (tc.endpoint === 'session/list') {
+      const localGate = createDeferred()
+      const remoteGate = createDeferred()
+      const gateway = new FakeTypertGateway({ rpc: { 'file/read': { ok: true, value: { content: 'local-file' } } } })
+      const origDispatch = gateway.dispatchRpc.bind(gateway)
+      let useGate = true
+      gateway.dispatchRpc = (...args) => (useGate ? localGate.promise : origDispatch(...args))
+      const relay = createFakeRelay()
+      relay.state = 'offline'
+      const { handle } = install(gateway, relay)
+      t.after(() => handle.uninstall())
+      relay.state = 'online'
+      relay.invoke = (namespace, method, args, signal) => {
+        relay.invokes.push({ namespace, method, args, signal })
+        return remoteGate.promise
+      }
+
+      const pending = gateway.rpcBridge('session/list', { args: { _request: {} } }, undefined, gateway.operatorPeer())
+      localGate.resolve({ ok: false, error: { code: 'local-failed', message: 'boom' } })
+      const res = await pending
+      assert.equal(res.ok, false)
+
+      remoteGate.resolve(tc.remoteOkValue)
+      await new Promise((resolve) => setImmediate(resolve))
+
+      // Because CWD state was not updated, a file/read for '/remote/dir/foo.txt' must stay local.
+      useGate = false
+      const invokesBeforeFileRead = relay.invokes.length
+      const fileRes = await gateway.rpcBridge('file/read', { args: { path: '/remote/dir/foo.txt' } }, undefined, gateway.operatorPeer())
+      assert.deepEqual(fileRes, { ok: true, value: { content: 'local-file' } })
+      assert.equal(relay.invokes.length, invokesBeforeFileRead, 'late remote session/list after local failure must not populate remote CWD state')
+    }
+
+    // 2b) Local { ok: false } envelope with remote succeeding later must not mutate catalog cache
+    if (tc.endpoint === 'session/modelCatalog') {
+      const localGate = createDeferred()
+      const remoteGate = createDeferred()
+      const gateway = new FakeTypertGateway({ rpc: { 'session/modelCatalog': { ok: true, value: LOCAL_CATALOG } } })
+      const origDispatch = gateway.dispatchRpc.bind(gateway)
+      let useGate = true
+      gateway.dispatchRpc = (...args) => (useGate ? localGate.promise : origDispatch(...args))
+      const relay = createFakeRelay()
+      relay.state = 'offline'
+      const { handle } = install(gateway, relay)
+      t.after(() => handle.uninstall())
+      relay.state = 'online'
+      relay.invoke = (namespace, method, args, signal) => {
+        relay.invokes.push({ namespace, method, args, signal })
+        return remoteGate.promise
+      }
+
+      const pending = gateway.rpcBridge('session/modelCatalog', { args: {} }, undefined, gateway.operatorPeer())
+      localGate.resolve({ ok: false, error: { code: 'local-failed', message: 'boom' } })
+      const res = await pending
+      assert.equal(res.ok, false)
+
+      remoteGate.resolve(SERVER_CATALOG)
+      await new Promise((resolve) => setImmediate(resolve))
+
+      // Going offline now must return local-only catalog because serverCatalogCache was never populated.
+      useGate = false
+      relay.transition('offline')
+      const offlineRes = await gateway.rpcBridge('session/modelCatalog', { args: {} }, undefined, gateway.operatorPeer())
+      assert.deepEqual(offlineRes.value, LOCAL_CATALOG, 'late remote catalog after local failure must not populate serverCatalogCache')
+    }
+
+    // 3) Local thrown error with remote rejecting later
+    {
+      const localGate = createDeferred()
+      const remoteGate = createDeferred()
+      const gateway = new FakeTypertGateway()
+      gateway.dispatchRpc = () => localGate.promise
+      const relay = createFakeRelay()
+      relay.state = 'offline'
+      const { handle } = install(gateway, relay)
+      t.after(() => handle.uninstall())
+      relay.state = 'online'
+      relay.invoke = (namespace, method, args, signal) => {
+        relay.invokes.push({ namespace, method, args, signal })
+        return remoteGate.promise
+      }
+
+      const pending = gateway.rpcBridge(tc.endpoint, tc.payload, undefined, gateway.operatorPeer())
+      assert.equal(relay.invokes.length, 1)
+      localGate.reject(new Error('local-exploded'))
+      await assert.rejects(pending, /local-exploded/)
+
+      remoteGate.reject(new RelayError('offline', 'late remote error after throw'))
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(handle.diagnostics().recentFailures.length, 0, `${tc.endpoint}: late remote failure after throw must not be recorded`)
+    }
+  }
+
+  assert.deepEqual(unhandled, [], 'no unhandledRejection events may occur on local failures')
+})
+
+test('session/list with request.cursor skips remote invoke even while local call is pending (single-relay)', async (t) => {
+  const localGate = createDeferred()
+  const gateway = new FakeTypertGateway()
+  gateway.dispatchRpc = (endpoint, payload, signal, peer) => {
+    gateway.rpcCalls.push({ endpoint, payload, signal, peer })
+    return localGate.promise
+  }
+  const relay = createFakeRelay()
+  const { handle } = install(gateway, relay)
+  t.after(() => handle.uninstall())
+
+  const pending = gateway.rpcBridge('session/list', { args: { _request: { cursor: 'cursor-1' } } }, undefined, gateway.operatorPeer())
+  assert.equal(gateway.rpcCalls.length, 1)
+  assert.equal(relay.invokes.length, 0, 'paginated session/list must not invoke remote relay while local is pending')
+
+  localGate.resolve({ ok: true, value: { items: [{ sessionId: 'local-page-2', updatedAt: 1 }] } })
+  const res = await pending
+  assert.equal(res.ok, true)
+  assert.deepEqual(res.value.items, [{ sessionId: 'local-page-2', updatedAt: 1 }])
+  assert.equal(relay.invokes.length, 0, 'paginated session/list must make zero remote calls')
+})
+

@@ -2446,3 +2446,304 @@ test('mergedGlobalStreamMulti merges remote workspaces into local replace frames
   assert.equal(replaced.type, 'replace')
   assert.deepEqual(replaced.value.items.map((w) => w.workspaceId), [VA('w-rep'), 'ws-local'])
 })
+
+function createDeferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+test('merged RPC handlers launch local and all online pool relays concurrently with verbatim signal (pool mode)', async (t) => {
+  const cases = [
+    {
+      endpoint: 'session/list',
+      payload: { args: { _request: {} } },
+      localValue: { items: [{ sessionId: 'local-1', updatedAt: 1 }] },
+      remoteA: { items: [{ sessionId: 'a-1', updatedAt: 2 }] },
+      remoteB: { items: [{ sessionId: 'b-1', updatedAt: 3 }] },
+      checkMerged: (value) => assert.deepEqual(value.items.map((row) => row.sessionId), ['local-1', VA('a-1'), VB('b-1')]),
+    },
+    {
+      endpoint: 'session/modelCatalog',
+      payload: { args: {} },
+      localValue: { groups: [{ id: 'local-prov', name: '本地' }], routableProviders: ['local-prov'] },
+      remoteA: { groups: [{ id: 'prov-a', name: 'ProvA' }], routableProviders: ['prov-a'] },
+      remoteB: { groups: [{ id: 'prov-b', name: 'ProvB' }], routableProviders: ['prov-b'] },
+      checkMerged: (value) => assert.deepEqual(value.groups.map((g) => g.id), ['local-prov', VA('prov-a'), VB('prov-b')]),
+    },
+    {
+      endpoint: 'session/search',
+      payload: { args: { request: { query: 'hello' } } },
+      localValue: { items: [{ sessionId: 'l-1', title: 'L' }], hasMore: false },
+      remoteA: { items: [{ sessionId: 'a-1', title: 'A' }], hasMore: false },
+      remoteB: { items: [{ sessionId: 'b-1', title: 'B' }], hasMore: true },
+      checkMerged: (value) => assert.deepEqual(value.items.map((row) => row.sessionId), ['l-1', VA('a-1'), VB('b-1')]),
+    },
+    {
+      endpoint: 'agentPresets/list',
+      payload: { args: {} },
+      localValue: { presets: [{ id: 'standard', isDefault: true }] },
+      remoteA: { presets: [{ id: 'ptc-a', isDefault: true }] },
+      remoteB: { presets: [{ id: 'ptc-b', isDefault: false }] },
+      checkMerged: (value) => assert.deepEqual(value.presets.map((p) => p.id), ['standard', VA('ptc-a'), VB('ptc-b')]),
+    },
+  ]
+
+  for (const tc of cases) {
+    const localGate = createDeferred()
+    const gateA = createDeferred()
+    const gateB = createDeferred()
+    const { relayA, relayB } = bothRelays()
+    const pool = bothPool(relayA, relayB)
+    const gateway = new FakeTypertGateway()
+    gateway.dispatchRpc = function (endpoint, payload, signal, peer) {
+      gateway.rpcCalls.push({ endpoint, payload, signal, peer })
+      return localGate.promise
+    }
+    const { handle } = installPool(gateway, pool)
+    t.after(() => handle.uninstall())
+
+    relayA.invoke = (namespace, method, args, signal) => {
+      relayA.invokes.push({ namespace, method, args, signal })
+      return gateA.promise
+    }
+    relayB.invoke = (namespace, method, args, signal) => {
+      relayB.invokes.push({ namespace, method, args, signal })
+      return gateB.promise
+    }
+
+    const controller = new AbortController()
+    const pending = gateway.rpcBridge(tc.endpoint, tc.payload, controller.signal, gateway.operatorPeer())
+
+    assert.equal(gateway.rpcCalls.length, 1, `${tc.endpoint}: local dispatchRpc must start immediately`)
+    assert.equal(relayA.invokes.length, 1, `${tc.endpoint}: relayA invoke must start while local is pending`)
+    assert.equal(relayB.invokes.length, 1, `${tc.endpoint}: relayB invoke must start while local is pending`)
+    assert.equal(relayA.invokes[0].signal, controller.signal)
+    assert.equal(relayB.invokes[0].signal, controller.signal)
+
+    // Resolve out-of-order (B, A, local) and verify deterministic pairing-order merge.
+    gateB.resolve(tc.remoteB)
+    gateA.resolve(tc.remoteA)
+    localGate.resolve({ ok: true, value: tc.localValue })
+
+    const res = await pending
+    assert.equal(res.ok, true)
+    tc.checkMerged(res.value)
+  }
+})
+
+test('merged RPC handlers overlap local and multi-server latency to max(T_local, T_A, T_B) (pool mode)', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const T_LOCAL = 120
+  const T_A = 100
+  const T_B = 180
+
+  const cases = [
+    {
+      endpoint: 'session/list',
+      payload: { args: { _request: {} } },
+      localValue: { items: [{ sessionId: 'local-1', updatedAt: 1 }] },
+      remoteA: { items: [{ sessionId: 'a-1', updatedAt: 2 }] },
+      remoteB: { items: [{ sessionId: 'b-1', updatedAt: 3 }] },
+    },
+    {
+      endpoint: 'session/modelCatalog',
+      payload: { args: {} },
+      localValue: { groups: [{ id: 'local-prov', name: '本地' }], routableProviders: ['local-prov'] },
+      remoteA: { groups: [{ id: 'prov-a', name: 'ProvA' }], routableProviders: ['prov-a'] },
+      remoteB: { groups: [{ id: 'prov-b', name: 'ProvB' }], routableProviders: ['prov-b'] },
+    },
+    {
+      endpoint: 'session/search',
+      payload: { args: { request: { query: 'q' } } },
+      localValue: { items: [{ sessionId: 'l-1', title: 'L' }], hasMore: false },
+      remoteA: { items: [{ sessionId: 'a-1', title: 'A' }], hasMore: false },
+      remoteB: { items: [{ sessionId: 'b-1', title: 'B' }], hasMore: false },
+    },
+    {
+      endpoint: 'agentPresets/list',
+      payload: { args: {} },
+      localValue: { presets: [{ id: 'standard', isDefault: true }] },
+      remoteA: { presets: [{ id: 'ptc-a', isDefault: true }] },
+      remoteB: { presets: [{ id: 'ptc-b', isDefault: false }] },
+    },
+  ]
+
+  for (const tc of cases) {
+    const { relayA, relayB } = bothRelays()
+    const pool = bothPool(relayA, relayB)
+    const gateway = new FakeTypertGateway()
+    gateway.dispatchRpc = function (endpoint, payload, signal, peer) {
+      gateway.rpcCalls.push({ endpoint, payload, signal, peer })
+      return new Promise((resolve) => setTimeout(() => resolve({ ok: true, value: tc.localValue }), T_LOCAL))
+    }
+    const { handle } = installPool(gateway, pool)
+    t.after(() => handle.uninstall())
+
+    relayA.invoke = () => new Promise((resolve) => setTimeout(() => resolve(tc.remoteA), T_A))
+    relayB.invoke = () => new Promise((resolve) => setTimeout(() => resolve(tc.remoteB), T_B))
+
+    const start = Date.now()
+    let finishedAt = -1
+    const pending = gateway.rpcBridge(tc.endpoint, tc.payload, undefined, gateway.operatorPeer()).then((res) => {
+      finishedAt = Date.now()
+      return res
+    })
+
+    t.mock.timers.tick(T_LOCAL)
+    await Promise.resolve()
+    assert.equal(finishedAt, -1, `${tc.endpoint}: should wait for slowest remote B`)
+
+    t.mock.timers.tick(T_B - T_LOCAL)
+    const res = await pending
+    assert.equal(res.ok, true)
+    assert.equal(finishedAt - start, Math.max(T_LOCAL, T_A, T_B), `${tc.endpoint}: elapsed time must equal max(T_local, T_A, T_B)`)
+  }
+})
+
+test('merged RPC handlers return immediately on local failure or throw without awaiting pool relays, recording failure, mutating caches, or unhandledRejection (pool mode)', async (t) => {
+  const unhandled = []
+  const onUnhandled = (reason) => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  t.after(() => process.removeListener('unhandledRejection', onUnhandled))
+
+  const endpoints = [
+    { endpoint: 'session/list', payload: { args: { _request: {} } } },
+    { endpoint: 'session/modelCatalog', payload: { args: {} } },
+    { endpoint: 'session/search', payload: { args: { request: { query: 'q' } } } },
+    { endpoint: 'agentPresets/list', payload: { args: {} } },
+  ]
+
+  for (const tc of endpoints) {
+    // 1) Local { ok: false } envelope with pending pool relays rejecting later
+    {
+      const localGate = createDeferred()
+      const gateA = createDeferred()
+      const gateB = createDeferred()
+      const { relayA, relayB } = bothRelays()
+      relayA.state = 'offline'
+      relayB.state = 'offline'
+      const pool = bothPool(relayA, relayB)
+      const gateway = new FakeTypertGateway()
+      gateway.dispatchRpc = () => localGate.promise
+      const { handle } = installPool(gateway, pool)
+      t.after(() => handle.uninstall())
+
+      relayA.state = 'online'
+      relayB.state = 'online'
+      relayA.invoke = () => gateA.promise
+      relayB.invoke = () => gateB.promise
+
+      const pending = gateway.rpcBridge(tc.endpoint, tc.payload, undefined, gateway.operatorPeer())
+      const failEnvelope = { ok: false, error: { code: 'local-failed', message: 'boom' } }
+      localGate.resolve(failEnvelope)
+
+      const res = await pending
+      assert.deepEqual(res, failEnvelope)
+
+      gateA.reject(new RelayError('offline', 'A failed late'))
+      gateB.reject(new RelayError('timeout', 'B failed late'))
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(handle.diagnostics().recentFailures.length, 0, `${tc.endpoint}: late pool failures must not be recorded`)
+    }
+
+    // 2) Local { ok: false } on session/modelCatalog must not populate serverCatalogCaches
+    if (tc.endpoint === 'session/modelCatalog') {
+      const localGate = createDeferred()
+      const gateA = createDeferred()
+      const gateB = createDeferred()
+      const { relayA, relayB } = bothRelays()
+      relayA.state = 'offline'
+      relayB.state = 'offline'
+      const pool = bothPool(relayA, relayB)
+      const localCatalog = { groups: [{ id: 'local-prov', name: '本地' }], routableProviders: ['local-prov'] }
+      const gateway = new FakeTypertGateway({ rpc: { 'session/modelCatalog': { ok: true, value: localCatalog } } })
+      const origDispatch = gateway.dispatchRpc.bind(gateway)
+      let useGate = true
+      gateway.dispatchRpc = (...args) => (useGate ? localGate.promise : origDispatch(...args))
+      const { handle } = installPool(gateway, pool)
+      t.after(() => handle.uninstall())
+
+      relayA.state = 'online'
+      relayB.state = 'online'
+      relayA.invoke = () => gateA.promise
+      relayB.invoke = () => gateB.promise
+
+      const pending = gateway.rpcBridge('session/modelCatalog', { args: {} }, undefined, gateway.operatorPeer())
+      localGate.resolve({ ok: false, error: { code: 'local-failed', message: 'boom' } })
+      const res = await pending
+      assert.equal(res.ok, false)
+
+      gateA.resolve({ groups: [{ id: 'prov-a', name: 'ProvA' }], routableProviders: ['prov-a'] })
+      gateB.resolve({ groups: [{ id: 'prov-b', name: 'ProvB' }], routableProviders: ['prov-b'] })
+      await new Promise((resolve) => setImmediate(resolve))
+
+      useGate = false
+      relayA.transition('offline')
+      relayB.transition('offline')
+      const offlineRes = await gateway.rpcBridge('session/modelCatalog', { args: {} }, undefined, gateway.operatorPeer())
+      assert.deepEqual(offlineRes.value.groups, localCatalog.groups, 'late remote catalogs after local failure must not populate serverCatalogCaches')
+    }
+
+    // 3) Local thrown error with pending pool relays rejecting later
+    {
+      const localGate = createDeferred()
+      const gateA = createDeferred()
+      const gateB = createDeferred()
+      const { relayA, relayB } = bothRelays()
+      relayA.state = 'offline'
+      relayB.state = 'offline'
+      const pool = bothPool(relayA, relayB)
+      const gateway = new FakeTypertGateway()
+      gateway.dispatchRpc = () => localGate.promise
+      const { handle } = installPool(gateway, pool)
+      t.after(() => handle.uninstall())
+
+      relayA.state = 'online'
+      relayB.state = 'online'
+      relayA.invoke = () => gateA.promise
+      relayB.invoke = () => gateB.promise
+
+      const pending = gateway.rpcBridge(tc.endpoint, tc.payload, undefined, gateway.operatorPeer())
+      localGate.reject(new Error('local-exploded'))
+      await assert.rejects(pending, /local-exploded/)
+
+      gateA.reject(new RelayError('offline', 'A failed late'))
+      gateB.reject(new RelayError('timeout', 'B failed late'))
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(handle.diagnostics().recentFailures.length, 0, `${tc.endpoint}: late pool failures after throw must not be recorded`)
+    }
+  }
+
+  assert.deepEqual(unhandled, [], 'no unhandledRejection events may occur on local failures in pool mode')
+})
+
+test('session/list with request.cursor skips all pool relays even while local call is pending (pool mode)', async (t) => {
+  const localGate = createDeferred()
+  const { relayA, relayB } = bothRelays()
+  const pool = bothPool(relayA, relayB)
+  const gateway = new FakeTypertGateway()
+  gateway.dispatchRpc = (endpoint, payload, signal, peer) => {
+    gateway.rpcCalls.push({ endpoint, payload, signal, peer })
+    return localGate.promise
+  }
+  const { handle } = installPool(gateway, pool)
+  t.after(() => handle.uninstall())
+
+  const pending = gateway.rpcBridge('session/list', { args: { _request: { cursor: 'cursor-pool' } } }, undefined, gateway.operatorPeer())
+  assert.equal(gateway.rpcCalls.length, 1)
+  assert.equal(relayA.invokes.length, 0)
+  assert.equal(relayB.invokes.length, 0)
+
+  localGate.resolve({ ok: true, value: { items: [{ sessionId: 'local-page-2', updatedAt: 1 }] } })
+  const res = await pending
+  assert.equal(res.ok, true)
+  assert.deepEqual(res.value.items, [{ sessionId: 'local-page-2', updatedAt: 1 }])
+  assert.equal(relayA.invokes.length, 0)
+  assert.equal(relayB.invokes.length, 0)
+})
+
