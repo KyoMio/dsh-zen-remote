@@ -50,17 +50,35 @@ export function installPhoneChrome(ctx: ClientContext): void {
       }
       statusBarCap.remove()
     }
+    const syncThemeColor = (): void => {
+      if (narrow.matches && ownsThemeMeta) themeMeta.content = bodyBg()
+    }
     const onGestureStart = (event: Event) => event.preventDefault()
     if (narrow.matches) sync()
     const onChange = (event: MediaQueryListEvent) => (event.matches ? sync() : restore())
     narrow.addEventListener('change', onChange)
-    const observer = new MutationObserver(() => {
-      if (narrow.matches && ownsThemeMeta) themeMeta.content = bodyBg()
-    })
-    observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
+    const colorScheme = window.matchMedia('(prefers-color-scheme: dark)')
+    const onColorSchemeChange = (): void => syncThemeColor()
+    if (typeof colorScheme?.addEventListener === 'function') {
+      colorScheme.addEventListener('change', onColorSchemeChange)
+    } else if (typeof colorScheme?.addListener === 'function') {
+      colorScheme.addListener(onColorSchemeChange)
+    }
+    const observer = new MutationObserver(syncThemeColor)
+    if (document.body !== null) {
+      observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
+    }
+    if (document.documentElement !== null && document.documentElement !== undefined) {
+      observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-ds-theme-source'] })
+    }
     document.addEventListener('gesturestart', onGestureStart)
     return () => {
       narrow.removeEventListener('change', onChange)
+      if (typeof colorScheme?.removeEventListener === 'function') {
+        colorScheme.removeEventListener('change', onColorSchemeChange)
+      } else if (typeof colorScheme?.removeListener === 'function') {
+        colorScheme.removeListener(onColorSchemeChange)
+      }
       observer.disconnect()
       document.removeEventListener('gesturestart', onGestureStart)
       restore()

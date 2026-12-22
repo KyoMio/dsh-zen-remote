@@ -956,3 +956,48 @@ test('mobile conversation root clips overflow and hides desktop width handles in
     )
   }
 })
+
+test('PWA boot shell, overlay CSS, and manifest support legacy body[data-ds-dark-theme] and dark launch defaults', () => {
+  const repoRoot = path.join(import.meta.dirname, '..')
+
+  // 1. BOOT_SHELL_CSS in lan-gate-server.cjs
+  const lanGateSrc = fs.readFileSync(path.join(repoRoot, 'lan-gate-server.cjs'), 'utf8')
+  const bootCssMatch = /const BOOT_SHELL_CSS\s*=\s*\[([\s\S]*?)\]\.join/.exec(lanGateSrc)
+  assert.ok(bootCssMatch, 'BOOT_SHELL_CSS array is missing in lan-gate-server.cjs')
+  const bootCss = bootCssMatch[1]
+  const bootMediaIdx = bootCss.indexOf('@media (prefers-color-scheme:dark){#dsh-zen-boot{')
+  const bootLegacyIdx = bootCss.indexOf('body[data-ds-dark-theme] #dsh-zen-boot{--zb-bg:#151517;')
+  const bootLightIdx = bootCss.indexOf('html[data-ds-theme-source="light"] #dsh-zen-boot{')
+  const bootDarkIdx = bootCss.indexOf('html[data-ds-theme-source="dark"] #dsh-zen-boot{')
+  assert.ok(bootMediaIdx >= 0, 'BOOT_SHELL_CSS missing prefers-color-scheme:dark rule')
+  assert.ok(bootLegacyIdx > bootMediaIdx, 'BOOT_SHELL_CSS missing body[data-ds-dark-theme] rule after prefers-color-scheme')
+  assert.ok(bootLightIdx > bootLegacyIdx, 'BOOT_SHELL_CSS html[data-ds-theme-source="light"] must follow body[data-ds-dark-theme] to keep precedence')
+  assert.ok(bootDarkIdx > bootLightIdx, 'BOOT_SHELL_CSS missing html[data-ds-theme-source="dark"] rule')
+
+  // 2. UPDATE_BANNER_CSS and NOTIF_HINT_CSS in pwa/inject.js
+  const injectSrc = fs.readFileSync(path.join(repoRoot, 'pwa', 'inject.js'), 'utf8')
+  const updateMediaIdx = injectSrc.indexOf('@media (prefers-color-scheme:dark){#dsh-zen-update-banner{')
+  const updateLegacyIdx = injectSrc.indexOf('body[data-ds-dark-theme] #dsh-zen-update-banner{')
+  const updateLegacyBtnIdx = injectSrc.indexOf('body[data-ds-dark-theme] #dsh-zen-update-banner button{')
+  const updateLightIdx = injectSrc.indexOf('html[data-ds-theme-source="light"] #dsh-zen-update-banner{')
+  const updateDarkIdx = injectSrc.indexOf('html[data-ds-theme-source="dark"] #dsh-zen-update-banner{')
+  assert.ok(updateMediaIdx >= 0, 'UPDATE_BANNER_CSS missing prefers-color-scheme:dark rule')
+  assert.ok(updateLegacyIdx > updateMediaIdx, 'UPDATE_BANNER_CSS missing body[data-ds-dark-theme] rule after prefers-color-scheme')
+  assert.ok(updateLegacyBtnIdx > updateLegacyIdx, 'UPDATE_BANNER_CSS missing body[data-ds-dark-theme] button rule')
+  assert.ok(updateLightIdx > updateLegacyBtnIdx, 'UPDATE_BANNER_CSS html[data-ds-theme-source="light"] must follow body[data-ds-dark-theme]')
+  assert.ok(updateDarkIdx > updateLightIdx, 'UPDATE_BANNER_CSS missing html[data-ds-theme-source="dark"] rule')
+
+  const notifMediaIdx = injectSrc.indexOf('@media (prefers-color-scheme:dark){#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{')
+  const notifLegacyIdx = injectSrc.indexOf('body[data-ds-dark-theme] #dsh-pwa-notif-hint,body[data-ds-dark-theme] #dsh-pwa-foreground-reminder{')
+  const notifLightIdx = injectSrc.indexOf('html[data-ds-theme-source="light"] #dsh-pwa-notif-hint,html[data-ds-theme-source="light"] #dsh-pwa-foreground-reminder{')
+  const notifDarkIdx = injectSrc.indexOf('html[data-ds-theme-source="dark"] #dsh-pwa-notif-hint,html[data-ds-theme-source="dark"] #dsh-pwa-foreground-reminder{')
+  assert.ok(notifMediaIdx >= 0, 'NOTIF_HINT_CSS missing prefers-color-scheme:dark rule')
+  assert.ok(notifLegacyIdx > notifMediaIdx, 'NOTIF_HINT_CSS missing body[data-ds-dark-theme] rule after prefers-color-scheme')
+  assert.ok(notifLightIdx > notifLegacyIdx, 'NOTIF_HINT_CSS html[data-ds-theme-source="light"] must follow body[data-ds-dark-theme]')
+  assert.ok(notifDarkIdx > notifLightIdx, 'NOTIF_HINT_CSS missing html[data-ds-theme-source="dark"] rule')
+
+  // 3. pwa/manifest.json dark launch colors
+  const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'pwa', 'manifest.json'), 'utf8'))
+  assert.equal(manifest.background_color, '#151517')
+  assert.equal(manifest.theme_color, '#151517')
+})

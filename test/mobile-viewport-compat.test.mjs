@@ -67,6 +67,164 @@ test('phone chrome attaches one solid status-bar backing, restores the host and 
   assert.equal(viewport.content, original)
 })
 
+test('phone chrome syncs theme-color on data-ds-theme-source, data-ds-dark-theme, and prefers-color-scheme changes with safe fallback', (t) => {
+  const setup = ({ colorSchemeFactory, existingHostThemeMeta = null } = {}) => {
+    const viewport = { content: 'width=device-width, initial-scale=1' }
+    const narrow = Object.assign(new EventTarget(), { matches: true })
+    const colorScheme = colorSchemeFactory ? colorSchemeFactory() : Object.assign(new EventTarget(), { matches: false })
+    const body = {
+      children: new Set(),
+      appendChild(el) { this.children.add(el); el.parentElement = this },
+    }
+    const documentElement = { tagName: 'HTML' }
+    const headChildren = new Set(existingHostThemeMeta ? [existingHostThemeMeta] : [])
+    let currentBg = 'rgb(255, 255, 255)'
+    const observations = []
+    let observerCallback = null
+    let disconnected = false
+
+    const doc = Object.assign(new EventTarget(), {
+      body,
+      documentElement,
+      head: {
+        querySelector: (selector) => {
+          if (selector !== 'meta[name="theme-color"]') return null
+          return [...headChildren].find((el) => el.name === 'theme-color') ?? null
+        },
+        appendChild(el) { headChildren.add(el); el.parentElement = this },
+      },
+      querySelector: (selector) => selector === 'meta[name="viewport"]' ? viewport : null,
+      createElement: () => ({
+        parentElement: null,
+        setAttribute(key, value) { this[key] = value },
+        remove() {
+          body.children.delete(this)
+          headChildren.delete(this)
+          this.parentElement = null
+        },
+      }),
+    })
+
+    const globals = {
+      window: {
+        matchMedia: (query) => (query === '(prefers-color-scheme: dark)' ? colorScheme : narrow),
+      },
+      document: doc,
+      getComputedStyle: () => ({ backgroundColor: currentBg }),
+      MutationObserver: class {
+        constructor(cb) { observerCallback = cb }
+        observe(target, options) { observations.push({ target, options }) }
+        disconnect() { disconnected = true }
+      },
+    }
+    const restores = []
+    for (const [key, value] of Object.entries(globals)) {
+      const before = Object.getOwnPropertyDescriptor(globalThis, key)
+      restores.push(() => {
+        if (before) Object.defineProperty(globalThis, key, before)
+        else delete globalThis[key]
+      })
+      globalThis[key] = value
+    }
+    const restoreGlobals = () => {
+      for (const fn of restores) fn()
+    }
+    t.after(restoreGlobals)
+
+    let dispose
+    installPhoneChrome({ effect: (start) => { dispose = start() } })
+    return {
+      narrow,
+      colorScheme,
+      body,
+      documentElement,
+      headChildren,
+      observations,
+      setBg: (bg) => { currentBg = bg },
+      triggerMutation: () => observerCallback?.([], {}),
+      isDisconnected: () => disconnected,
+      dispose: () => {
+        dispose()
+        restoreGlobals()
+      },
+    }
+  }
+
+  // 1. Standard MediaQueryList with addEventListener + MutationObserver on both body and documentElement
+  const env = setup()
+  assert.deepEqual(
+    env.observations.map((o) => ({ target: o.target, filter: o.options.attributeFilter })),
+    [
+      { target: env.body, filter: ['data-ds-dark-theme'] },
+      { target: env.documentElement, filter: ['data-ds-theme-source'] },
+    ],
+  )
+  const themeMeta = [...env.headChildren].find((el) => el.name === 'theme-color')
+  assert.ok(themeMeta, 'installPhoneChrome should append a theme-color meta tag on narrow viewports')
+  assert.equal(themeMeta.content, 'rgb(255, 255, 255)')
+
+  // DSH 0.3.0-rc.3+ data-ds-theme-source or legacy data-ds-dark-theme mutation
+  env.setBg('rgb(21, 21, 23)')
+  env.triggerMutation()
+  assert.equal(themeMeta.content, 'rgb(21, 21, 23)')
+
+  // OS prefers-color-scheme change event
+  env.setBg('rgb(248, 249, 250)')
+  env.colorScheme.matches = false
+  env.colorScheme.dispatchEvent(Object.assign(new Event('change'), { matches: false }))
+  assert.equal(themeMeta.content, 'rgb(248, 249, 250)')
+
+  // Desktop viewport removes owned themeMeta; subsequent theme changes are no-ops
+  env.narrow.matches = false
+  env.narrow.dispatchEvent(Object.assign(new Event('change'), { matches: false }))
+  assert.equal(env.headChildren.size, 0)
+  env.setBg('rgb(10, 10, 12)')
+  env.colorScheme.dispatchEvent(Object.assign(new Event('change'), { matches: true }))
+  assert.equal(themeMeta.content, 'rgb(248, 249, 250)')
+
+  // Returning to narrow re-attaches and syncs latest background
+  env.narrow.matches = true
+  env.narrow.dispatchEvent(Object.assign(new Event('change'), { matches: true }))
+  assert.equal(themeMeta.content, 'rgb(10, 10, 12)')
+
+  // Cleanup disconnects observer and removes prefers-color-scheme listener
+  env.dispose()
+  assert.equal(env.isDisconnected(), true)
+  env.setBg('rgb(99, 99, 99)')
+  env.colorScheme.dispatchEvent(Object.assign(new Event('change'), { matches: true }))
+  assert.equal(themeMeta.content, 'rgb(10, 10, 12)')
+
+  // 2. Fallback when MediaQueryList lacks addEventListener (legacy addListener/removeListener)
+  const legacyListeners = new Set()
+  const legacyEnv = setup({
+    colorSchemeFactory: () => ({
+      matches: false,
+      addListener(fn) { legacyListeners.add(fn) },
+      removeListener(fn) { legacyListeners.delete(fn) },
+    }),
+  })
+  assert.equal(legacyListeners.size, 1)
+  const legacyMeta = [...legacyEnv.headChildren].find((el) => el.name === 'theme-color')
+  legacyEnv.setBg('rgb(21, 21, 23)')
+  for (const fn of legacyListeners) fn({ matches: true })
+  assert.equal(legacyMeta.content, 'rgb(21, 21, 23)')
+  assert.doesNotThrow(() => legacyEnv.dispose())
+  assert.equal(legacyListeners.size, 0)
+
+  // 3. Fallback when MediaQueryList has neither addEventListener nor addListener
+  const bareEnv = setup({ colorSchemeFactory: () => ({ matches: false }) })
+  assert.doesNotThrow(() => bareEnv.dispose())
+
+  // 4. Existing host-owned meta[name="theme-color"] is left untouched
+  const hostMeta = { name: 'theme-color', content: '#123456', remove() { throw new Error('must not remove host meta') } }
+  const hostEnv = setup({ existingHostThemeMeta: hostMeta })
+  hostEnv.setBg('rgb(21, 21, 23)')
+  hostEnv.triggerMutation()
+  hostEnv.colorScheme.dispatchEvent(Object.assign(new Event('change'), { matches: true }))
+  assert.equal(hostMeta.content, '#123456')
+  assert.doesNotThrow(() => hostEnv.dispose())
+})
+
 test('isViewportSunkBelowStatusBar: standalone iOS sunk viewport vs Safari, black-translucent, landscape, Android, partial', () => {
   assert.equal(sunk({ standalone: true, screenHeight: 852, innerHeight: 793, envTop: 59 }), true)
   assert.equal(sunk({ standalone: false, screenHeight: 852, innerHeight: 793, envTop: 59 }), false)
