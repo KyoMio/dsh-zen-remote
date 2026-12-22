@@ -146,6 +146,11 @@ export function egressTagForIp(raw: string | null | undefined): string | null {
 export function egressTagForEndpoint(endpoint: string | null | undefined): string | null {
   if (typeof endpoint !== 'string' || endpoint.trim() === '') return null
   const value = endpoint.trim()
+  if (value.startsWith('[')) {
+    const close = value.indexOf(']:')
+    if (close <= 1) return null
+    return egressTagForIp(value.slice(1, close))
+  }
   const colon = value.lastIndexOf(':')
   const ip = colon > 0 ? value.slice(0, colon) : value
   return egressTagForIp(ip)
@@ -552,7 +557,7 @@ export async function probeStunNatType(options: {
 
     const primary = replies.get('primary')
     if (!primary) return { reflexiveEndpoint: null, natType: 'unknown' }
-    const reflexiveEndpoint = `${primary.ip}:${primary.port}`
+    const reflexiveEndpoint = formatEndpoint(primary.ip, primary.port)
     const alt = replies.get('alt')
     if (!alt) return { reflexiveEndpoint, natType: 'unknown' }
     if (primary.port !== alt.port) return { reflexiveEndpoint, natType: 'symmetric' }
