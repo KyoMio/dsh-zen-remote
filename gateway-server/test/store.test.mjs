@@ -404,6 +404,136 @@ describe('PgStore network partial patches', () => {
   });
 });
 
+describe('PgStore flushMemberTelemetry bulk batching', () => {
+  test('flushes 500 peers across 50 networks in at most 2 bulk SQL statements inside one transaction', async () => {
+    const queries = [];
+    const store = new PgStore(async (sql, params = []) => {
+      queries.push({ sql, params });
+      return { rows: [], rowCount: 0 };
+    });
+
+    const updates = [];
+    for (let n = 0; n < 50; n++) {
+      const networkId = `net-${String(n).padStart(2, '0')}`;
+      for (let p = 0; p < 10; p++) {
+        updates.push({
+          networkId,
+          nodeId: `node-${String(p).padStart(2, '0')}`,
+          relayBytesDelta: 100 + p,
+          lastIp: `10.0.${n}.${p + 1}`,
+          natType: p % 2 === 0 ? 'cone' : 'symmetric',
+          lastSeenAt: '2026-10-15T12:00:00.000Z',
+        });
+      }
+    }
+
+    await store.flushMemberTelemetry(updates);
+
+    assert.equal(queries[0].sql, 'BEGIN');
+    assert.equal(queries[queries.length - 1].sql, 'COMMIT');
+    const statements = queries.slice(1, -1);
+    assert.equal(statements.length, 2, 'must issue exactly 1 bulk UPDATE + 1 bulk INSERT ... ON CONFLICT');
+    assert.match(statements[0].sql, /UPDATE network_members[\s\S]*unnest\(/i);
+    assert.match(statements[0].sql, /ORDER BY u\.network_id, u\.node_id/i);
+    assert.equal(statements[0].params[0].length, 500);
+    assert.match(statements[1].sql, /INSERT INTO monthly_relay_usage[\s\S]*unnest\([\s\S]*JOIN networks[\s\S]*GROUP BY n\.owner_id, u\.year_month[\s\S]*ORDER BY n\.owner_id, u\.year_month[\s\S]*ON CONFLICT/i);
+    assert.equal(statements[1].params[0].length, 50);
+  });
+
+  test('skips monthly_relay_usage statement when no update has an unsettled positive relayBytesDelta', async () => {
+    const queries = [];
+    const store = new PgStore(async (sql, params = []) => {
+      queries.push({ sql, params });
+      return { rows: [], rowCount: 0 };
+    });
+
+    await store.flushMemberTelemetry([
+      { networkId: 'n1', nodeId: 'p1', relayBytesDelta: 0, lastIp: '10.0.0.1' },
+      { networkId: 'n1', nodeId: 'p2', relayBytesDelta: -50, natType: 'cone' },
+      { networkId: 'n1', nodeId: 'p3', relayBytesDelta: 500, relayBytesSettledSeparately: true },
+      { networkId: 'n2', nodeId: 'p4', lastSeenAt: '2026-10-15T00:00:00.000Z' },
+    ]);
+
+    assert.equal(queries[0].sql, 'BEGIN');
+    assert.equal(queries[queries.length - 1].sql, 'COMMIT');
+    const statements = queries.slice(1, -1);
+    assert.equal(statements.length, 1, 'must run only bulk UPDATE when no unsettled positive delta exists');
+    assert.match(statements[0].sql, /UPDATE network_members/i);
+  });
+
+  test('coalesces duplicates deterministically, sorts by PK, preserves invalid natType, and splits cross-month usage', async () => {
+    const queries = [];
+    const store = new PgStore(async (sql, params = []) => {
+      queries.push({ sql, params });
+      return { rows: [], rowCount: 0 };
+    });
+
+    await store.flushMemberTelemetry([
+      { networkId: 'net-b', nodeId: 'node-2', relayBytesDelta: 40, lastIp: '10.0.0.2', natType: 'bogus', lastSeenAt: '2026-10-05T00:00:00.000Z' },
+      { networkId: 'net-a', nodeId: 'node-1', relayBytesDelta: 100, lastIp: '10.0.0.1', natType: 'cone', lastSeenAt: '2026-10-05T00:00:00.000Z' },
+      { networkId: 'net-b', nodeId: 'node-2', relayBytesDelta: 60, lastIp: null, natType: 'symmetric', lastSeenAt: null },
+      { networkId: 'net-a', nodeId: 'node-1', relayBytesDelta: 200, lastIp: undefined, natType: null, lastSeenAt: '2026-11-01T12:00:00.000Z' },
+      { networkId: 'net-a', nodeId: 'node-1', relayBytesDelta: 50, relayBytesSettledSeparately: true },
+    ]);
+
+    const statements = queries.slice(1, -1);
+    assert.equal(statements.length, 2);
+
+    // Bulk UPDATE params: [networkIds, nodeIds, relayBytesDeltas, lastIps, natTypes, lastSeenAts]
+    assert.deepEqual(statements[0].params, [
+      ['net-a', 'net-b'],
+      ['node-1', 'node-2'],
+      [350, 100],
+      ['10.0.0.1', '10.0.0.2'],
+      ['cone', 'bogus'],
+      ['2026-11-01T12:00:00.000Z', '2026-10-05T00:00:00.000Z'],
+    ]);
+
+    // Bulk INSERT monthly_relay_usage params: [networkIds, yearMonths, relayBytes]
+    // net-a has 100 in 2026-10 and 200 in 2026-11 (50 settled separately is excluded); net-b has 40 in 2026-10 and 60 in current UTC month.
+    const currentMonth = new Date().toISOString().slice(0, 7);
+    const expectedUsage = new Map([
+      ['net-a|2026-10', 100],
+      ['net-a|2026-11', 200],
+      ['net-b|2026-10', 40],
+    ]);
+    expectedUsage.set(`net-b|${currentMonth}`, (expectedUsage.get(`net-b|${currentMonth}`) ?? 0) + 60);
+    const sortedExpected = [...expectedUsage.entries()]
+      .map(([k, v]) => {
+        const [networkId, yearMonth] = k.split('|');
+        return { networkId, yearMonth, relayBytes: v };
+      })
+      .sort((a, b) => (a.networkId < b.networkId ? -1 : a.networkId > b.networkId ? 1 : a.yearMonth < b.yearMonth ? -1 : a.yearMonth > b.yearMonth ? 1 : 0));
+
+    assert.deepEqual(statements[1].params, [
+      sortedExpected.map((r) => r.networkId),
+      sortedExpected.map((r) => r.yearMonth),
+      sortedExpected.map((r) => r.relayBytes),
+    ]);
+  });
+
+  test('rolls back transaction when a bulk statement fails and returns immediately on empty batch', async () => {
+    const queries = [];
+    const store = new PgStore(async (sql) => {
+      queries.push(sql);
+      if (sql.includes('UPDATE network_members')) {
+        throw new Error('check constraint violation');
+      }
+      return { rows: [], rowCount: 0 };
+    });
+
+    await store.flushMemberTelemetry([]);
+    assert.equal(queries.length, 0);
+
+    await assert.rejects(
+      store.flushMemberTelemetry([{ networkId: 'n1', nodeId: 'p1', relayBytesDelta: 10, natType: 'bogus' }]),
+      /check constraint violation/,
+    );
+    assert.equal(queries[0], 'BEGIN');
+    assert.equal(queries[queries.length - 1], 'ROLLBACK');
+  });
+});
+
 describe('SqliteStore', () => {
   const dir = tmpDir('store');
   const dbPath = path.join(dir, 'gateway.db');

@@ -308,6 +308,27 @@ function isPgUniqueViolation(error: unknown): boolean {
 /** 占席状态 IN 列表（PC-10 统一口径，来源 SEAT_OCCUPYING_STATUSES；编译期常量，无注入面） */
 const OCCUPYING_SQL = SEAT_OCCUPYING_STATUSES.map((status) => `'${status}'`).join(',');
 
+const VALID_NAT_TYPES: ReadonlySet<string> = new Set(['cone', 'symmetric', 'public', 'unknown']);
+
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+interface CoalescedMemberTelemetry {
+  networkId: string;
+  nodeId: string;
+  relayBytesDelta: number;
+  lastIp: string | null;
+  natType: string | null;
+  lastSeenAt: string | null;
+}
+
+interface AggregatedMonthlyUsage {
+  networkId: string;
+  yearMonth: string;
+  relayBytes: number;
+}
+
 export class PgStore implements GatewayStore {
   private readonly query: PgQueryFn;
   private readonly options: PgStoreOptions;
@@ -1545,40 +1566,129 @@ export class PgStore implements GatewayStore {
    */
   async flushMemberTelemetry(updates: TelemetryUpdate[]): Promise<void> {
     if (updates.length === 0) return;
-    await this.inTransaction(async (tx) => {
-      // 同批内按 networkId 缓存属主查询，避免重复 SELECT
-      const ownerCache = new Map<string, string | null>();
-      for (const update of updates) {
-        await tx(
-          `UPDATE network_members SET
-             cumulative_relay_bytes = cumulative_relay_bytes + $1,
-             last_ip = COALESCE($2, last_ip),
-             nat_type = COALESCE($3, nat_type),
-             last_seen_at = COALESCE($4, last_seen_at)
-           WHERE network_id = $5 AND node_id = $6`,
-          [
-            update.relayBytesDelta ?? 0,
-            update.lastIp ?? null,
-            update.natType ?? null,
-            update.lastSeenAt ?? null,
-            update.networkId,
-            update.nodeId,
-          ],
-        );
-        // 月度流量只对正向字节做原子累计（与成员更新同批事务，全成/全败）
-        const delta = update.relayBytesDelta ?? 0;
-        if (delta <= 0 || update.relayBytesSettledSeparately === true) continue;
-        let ownerId = ownerCache.get(update.networkId);
-        if (ownerId === undefined) {
-          const owner = await tx('SELECT owner_id FROM networks WHERE id = $1', [update.networkId]);
-          ownerId = owner.rows.length > 0 ? str((owner.rows[0] as Row).owner_id) : null;
-          ownerCache.set(update.networkId, ownerId);
+
+    // Coalesce duplicate (networkId, nodeId) entries deterministically before the bulk UPDATE.
+    // Monthly relay usage is accumulated per original update so cross-month entries, mixed
+    // relayBytesSettledSeparately flags, and positive/negative deltas preserve sequential semantics.
+    const memberMap = new Map<string, CoalescedMemberTelemetry>();
+    const usageMap = new Map<string, AggregatedMonthlyUsage>();
+    let fallbackYearMonth: string | undefined;
+
+    for (const update of updates) {
+      const delta = update.relayBytesDelta ?? 0;
+      const memberKey = `${update.networkId}\0${update.nodeId}`;
+      const existing = memberMap.get(memberKey);
+      if (existing === undefined) {
+        memberMap.set(memberKey, {
+          networkId: update.networkId,
+          nodeId: update.nodeId,
+          relayBytesDelta: delta,
+          lastIp: update.lastIp ?? null,
+          natType: update.natType ?? null,
+          lastSeenAt: update.lastSeenAt ?? null,
+        });
+      } else {
+        existing.relayBytesDelta += delta;
+        if (update.lastIp !== undefined && update.lastIp !== null) {
+          existing.lastIp = update.lastIp;
         }
-        if (ownerId === null) continue; // 网络行缺失：与成员 UPDATE 一样静默跳过
-        const yearMonth = (update.lastSeenAt ?? new Date().toISOString()).slice(0, 7);
+        if (update.natType !== undefined && update.natType !== null) {
+          // Keep any invalid natType from an earlier duplicate so the CHECK constraint still aborts the batch.
+          if (existing.natType === null || VALID_NAT_TYPES.has(existing.natType)) {
+            existing.natType = update.natType;
+          }
+        }
+        if (update.lastSeenAt !== undefined && update.lastSeenAt !== null) {
+          existing.lastSeenAt = update.lastSeenAt;
+        }
+      }
+
+      if (delta > 0 && update.relayBytesSettledSeparately !== true) {
+        let yearMonth: string;
+        if (update.lastSeenAt !== undefined && update.lastSeenAt !== null) {
+          yearMonth = update.lastSeenAt.slice(0, 7);
+        } else {
+          fallbackYearMonth ??= new Date().toISOString().slice(0, 7);
+          yearMonth = fallbackYearMonth;
+        }
+        const usageKey = `${update.networkId}\0${yearMonth}`;
+        const existingUsage = usageMap.get(usageKey);
+        if (existingUsage === undefined) {
+          usageMap.set(usageKey, {
+            networkId: update.networkId,
+            yearMonth,
+            relayBytes: delta,
+          });
+        } else {
+          existingUsage.relayBytes += delta;
+        }
+      }
+    }
+
+    const memberRows = [...memberMap.values()].sort(
+      (a, b) => compareText(a.networkId, b.networkId) || compareText(a.nodeId, b.nodeId),
+    );
+    const networkIds: string[] = [];
+    const nodeIds: string[] = [];
+    const relayBytesDeltas: number[] = [];
+    const lastIps: Array<string | null> = [];
+    const natTypes: Array<string | null> = [];
+    const lastSeenAts: Array<string | null> = [];
+    for (const row of memberRows) {
+      networkIds.push(row.networkId);
+      nodeIds.push(row.nodeId);
+      relayBytesDeltas.push(row.relayBytesDelta);
+      lastIps.push(row.lastIp);
+      natTypes.push(row.natType);
+      lastSeenAts.push(row.lastSeenAt);
+    }
+
+    const usageRows = [...usageMap.values()].sort(
+      (a, b) => compareText(a.networkId, b.networkId) || compareText(a.yearMonth, b.yearMonth),
+    );
+    const usageNetworkIds: string[] = [];
+    const usageYearMonths: string[] = [];
+    const usageRelayBytes: number[] = [];
+    for (const row of usageRows) {
+      usageNetworkIds.push(row.networkId);
+      usageYearMonths.push(row.yearMonth);
+      usageRelayBytes.push(row.relayBytes);
+    }
+
+    await this.inTransaction(async (tx) => {
+      await tx(
+        `UPDATE network_members AS m SET
+           cumulative_relay_bytes = m.cumulative_relay_bytes + v.relay_bytes_delta,
+           last_ip = COALESCE(v.last_ip, m.last_ip),
+           nat_type = COALESCE(v.nat_type, m.nat_type),
+           last_seen_at = COALESCE(v.last_seen_at, m.last_seen_at)
+         FROM (
+           SELECT *
+           FROM unnest(
+             $1::text[],
+             $2::text[],
+             $3::bigint[],
+             $4::text[],
+             $5::text[],
+             $6::timestamptz[]
+           ) AS u(network_id, node_id, relay_bytes_delta, last_ip, nat_type, last_seen_at)
+           ORDER BY u.network_id, u.node_id
+         ) AS v
+         WHERE m.network_id = v.network_id AND m.node_id = v.node_id`,
+        [networkIds, nodeIds, relayBytesDeltas, lastIps, natTypes, lastSeenAts],
+      );
+
+      if (usageRows.length > 0) {
         await tx(
-          'INSERT INTO monthly_relay_usage (user_id, year_month, relay_bytes) VALUES ($1, $2, $3) ON CONFLICT(user_id, year_month) DO UPDATE SET relay_bytes = monthly_relay_usage.relay_bytes + EXCLUDED.relay_bytes',
-          [ownerId, yearMonth, delta],
+          `INSERT INTO monthly_relay_usage (user_id, year_month, relay_bytes)
+           SELECT n.owner_id, u.year_month, SUM(u.relay_bytes)::bigint
+           FROM unnest($1::text[], $2::text[], $3::bigint[]) AS u(network_id, year_month, relay_bytes)
+           JOIN networks AS n ON n.id = u.network_id
+           GROUP BY n.owner_id, u.year_month
+           ORDER BY n.owner_id, u.year_month
+           ON CONFLICT (user_id, year_month) DO UPDATE
+           SET relay_bytes = monthly_relay_usage.relay_bytes + EXCLUDED.relay_bytes`,
+          [usageNetworkIds, usageYearMonths, usageRelayBytes],
         );
       }
     });
