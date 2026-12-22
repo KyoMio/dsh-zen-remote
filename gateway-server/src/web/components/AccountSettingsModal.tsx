@@ -97,9 +97,9 @@ function ChangePasswordSection(props: {
 
   return (
     <form onSubmit={(e) => void submit(e)} noValidate>
-      <p className="section-title" style={{ margin: '0 0 10px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 10px' }}>
         {t('accountSettings.changePasswordTitle')}
-      </p>
+      </h3>
       <PasswordField
         key={`pw-cur-${formKey}`}
         id="account-current-password"
@@ -253,9 +253,9 @@ function ChangeEmailSection(props: {
 
   return (
     <form onSubmit={(e) => void submit(e)} noValidate>
-      <p className="section-title" style={{ margin: '0 0 10px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 10px' }}>
         {t('accountSettings.changeEmailTitle')}
-      </p>
+      </h3>
       <p className="field-hint" style={{ margin: '0 0 10px' }}>
         {smtpConfigured ? t('accountSettings.emailCodeHint') : t('accountSettings.emailNoSmtpHint')}
       </p>

@@ -132,9 +132,9 @@ export function OneTimeSecret(props: {
 
   return (
     <div className="modal-body">
-      <p className="section-title" style={{ margin: '0 0 6px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 6px' }}>
         {props.label}
-      </p>
+      </h3>
       {props.hint !== undefined && (
         <p className="field-hint" style={{ margin: '0 0 10px' }}>
           {props.hint}
@@ -595,10 +595,10 @@ function UsersPanel(props: AdminUsersGroupsProps) {
   return (
     <div>
       <div className="panel-toolbar">
-        <p className="section-title" style={{ margin: 0 }}>
+        <h3 className="section-title" style={{ margin: 0 }}>
           {t('admin.tabUsers')}{' '}
           <span className="muted-count mono">{users.length}</span>
-        </p>
+        </h3>
         <button type="button" className="btn primary" onClick={() => setDialog({ kind: 'create' })}>
           <PlusIcon /> {t('admin.newUser')}
         </button>
@@ -611,32 +611,32 @@ function UsersPanel(props: AdminUsersGroupsProps) {
       )}
 
       <div className="table-wrapper">
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th scope="col">{t('admin.columnUser')}</th>
-              <th scope="col">{t('admin.columnRole')}</th>
-              <th scope="col">{t('admin.columnGroup')}</th>
-              <th scope="col">{t('admin.columnNetworks')}</th>
-              <th scope="col">{t('admin.columnMonthlyTraffic')}</th>
-              <th scope="col">{t('admin.columnOnline')}</th>
-              <th scope="col">{t('admin.columnRelay')}</th>
-              <th scope="col">{t('devices.status')}</th>
-              <th scope="col">{t('admin.columnActions')}</th>
+        <table role="table" className="data-table">
+          <thead role="rowgroup">
+            <tr role="row">
+              <th role="columnheader" scope="col">{t('admin.columnUser')}</th>
+              <th role="columnheader" scope="col">{t('admin.columnRole')}</th>
+              <th role="columnheader" scope="col">{t('admin.columnGroup')}</th>
+              <th role="columnheader" scope="col">{t('admin.columnNetworks')}</th>
+              <th role="columnheader" scope="col">{t('admin.columnMonthlyTraffic')}</th>
+              <th role="columnheader" scope="col">{t('admin.columnOnline')}</th>
+              <th role="columnheader" scope="col">{t('admin.columnRelay')}</th>
+              <th role="columnheader" scope="col">{t('devices.status')}</th>
+              <th role="columnheader" scope="col">{t('admin.columnActions')}</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody role="rowgroup">
             {users.map((user) => {
               const isSelf = user.id === currentUserId;
               const disableTarget = `disable-user:${user.id}`;
               const deleteTarget = `delete-user:${user.id}`;
               return (
-                <tr key={user.id} className={user.active ? undefined : 'user-disabled'}>
-                  <td data-label={t('admin.columnUser')}>
+                <tr role="row" key={user.id} className={user.active ? undefined : 'user-disabled'}>
+                  <td role="cell" data-label={t('admin.columnUser')}>
                     <div className="user-email mono">{user.email}</div>
                   </td>
-                  <td data-label={t('admin.columnRole')}>{user.role === 'admin' ? t('account.role.admin') : t('account.role.user')}</td>
-                  <td data-label={t('admin.columnGroup')}>
+                  <td role="cell" data-label={t('admin.columnRole')}>{user.role === 'admin' ? t('account.role.admin') : t('account.role.user')}</td>
+                  <td role="cell" data-label={t('admin.columnGroup')}>
                     {user.effectiveGroupName}
                     {user.groupExpiresAt !== null && (
                       <div className="device-note">
@@ -645,10 +645,10 @@ function UsersPanel(props: AdminUsersGroupsProps) {
                     )}
                     {user.isExpiredFallback && <div className="device-note">{t('account.groupExpired')}</div>}
                   </td>
-                  <td data-label={t('admin.columnNetworks')} className="mono">
+                  <td role="cell" data-label={t('admin.columnNetworks')} className="mono">
                     {user.networkCount} / {user.maxNetworks === null ? '∞' : user.maxNetworks}
                   </td>
-                  <td data-label={t('admin.columnMonthlyTraffic')} className="mono">
+                  <td role="cell" data-label={t('admin.columnMonthlyTraffic')} className="mono">
                     {formatBytesQuota(user.monthlyRelayBytes, locale)}
                     {user.monthlyRelayQuotaBytes !== null && (
                       <>
@@ -662,13 +662,13 @@ function UsersPanel(props: AdminUsersGroupsProps) {
                       label={t('admin.columnMonthlyTraffic')}
                     />
                   </td>
-                  <td data-label={t('admin.columnOnline')} className="mono">
+                  <td role="cell" data-label={t('admin.columnOnline')} className="mono">
                     {user.onlineDevices}
                   </td>
-                  <td data-label={t('admin.columnRelay')} className="mono">
+                  <td role="cell" data-label={t('admin.columnRelay')} className="mono">
                     {formatRate(user.relayKbps)}
                   </td>
-                  <td data-label={t('devices.status')}>
+                  <td role="cell" data-label={t('devices.status')}>
                     {!user.active ? (
                       <span className="dot-row">
                         <span className="dot muted" aria-hidden="true" />
@@ -686,7 +686,7 @@ function UsersPanel(props: AdminUsersGroupsProps) {
                       </span>
                     )}
                   </td>
-                  <td data-label={t('admin.columnActions')} className="admin-actions-cell">
+                  <td role="cell" data-label={t('admin.columnActions')} className="admin-actions-cell">
                     <button type="button" className="btn" onClick={() => setDialog({ kind: 'edit', user })}>
                       {t('admin.editUser')}
                     </button>
@@ -1058,10 +1058,10 @@ function GroupsPanel(props: AdminUsersGroupsProps) {
   return (
     <div>
       <div className="panel-toolbar">
-        <p className="section-title" style={{ margin: 0 }}>
+        <h3 className="section-title" style={{ margin: 0 }}>
           {t('admin.tabGroups')}{' '}
           <span className="muted-count mono">{groups.length}</span>
-        </p>
+        </h3>
         <button type="button" className="btn primary" onClick={() => setDialog({ kind: 'create' })}>
           <PlusIcon /> {t('admin.newGroup')}
         </button>
