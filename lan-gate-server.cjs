@@ -28,6 +28,26 @@
  * (the one runtime dependency; everything else is Node stdlib).
  */
 
+const INITIAL_PPID = process.ppid
+// CP4: a parent that dies without a SIGTERM (crash, kill -9) would leave this
+// child holding the port forever as an orphan. Every 5s the parent must still
+// exist — reparented to pid 1 or a subreaper (ppid changed from INITIAL_PPID),
+// or un-signalable for any reason other than EPERM (which means "exists, not
+// ours"), means it is gone: shut down. An invalid initial ppid (0/negative/NaN)
+// is never probed and never reported as gone.
+function checkParentGone(opts) {
+  var o = opts || {}
+  var initialPpid = o.initialPpid === undefined ? INITIAL_PPID : o.initialPpid
+  var currentPpid = o.currentPpid === undefined ? process.ppid : o.currentPpid
+  var kill = typeof o.kill === 'function' ? o.kill : function (pid, sig) { return process.kill(pid, sig) }
+  if (!(initialPpid > 0)) return false
+  if (currentPpid === 1 || currentPpid !== initialPpid) return true
+  try { kill(initialPpid, 0); return false } catch (e) { return !e || e.code !== 'EPERM' }
+}
+if (require.main !== module) {
+  module.exports = { checkParentGone: checkParentGone }
+  return
+}
 const os = require('node:os')
 const crypto = require('node:crypto')
 const http = require('node:http')
@@ -80,14 +100,26 @@ function cfg(envName, fileKey, fallback) {
 var PROXY_PORT = Number(cfg('LAN_GATE_PORT', 'port', 3088))
 const LISTEN_HOST = cfg('LAN_GATE_HOST', 'host', '127.0.0.1')
 const RATE_LIMIT_PER_MIN = Number(cfg('LAN_GATE_RATE_LIMIT', 'rateLimit', 120))
-const TARGET_HOST = '127.0.0.1'
+function unbracketHost(h) {
+  var s = String(h || '').trim()
+  return s.charAt(0) === '[' && s.charAt(s.length - 1) === ']' ? s.slice(1, -1) : s
+}
+function formatUrlHost(h) {
+  var s = String(h || '')
+  return s.indexOf(':') >= 0 && s.charAt(0) !== '[' ? '[' + s + ']' : s
+}
+function formatHostPort(host, port) {
+  return formatUrlHost(host) + ':' + port
+}
+const TARGET_HOST = unbracketHost(cfg('LAN_GATE_TARGET_HOST', 'targetHost', '127.0.0.1')) || '127.0.0.1'
 const TARGET_PORT = Number(cfg('LAN_GATE_TARGET_PORT', 'targetPort', 3080))
+var TARGET_AUTHORITY = formatHostPort(TARGET_HOST, TARGET_PORT)
 // 0.1.2 browser auth: the host half hands us a one-use token URL via env.
 // ABSENT env = 0.1.1 mode — every auth-exchange branch below short-circuits
 // and proxying behaves exactly as before. Only the token value is kept (and
 // never written to any response, log, or state file).
 var UPSTREAM_TOKEN = null
-var TARGET_PROTOCOL = String(process.env.LAN_GATE_TARGET_PROTOCOL || '').toLowerCase() === 'https:' ? 'https:' : 'http:'
+var TARGET_PROTOCOL = String(cfg('LAN_GATE_TARGET_PROTOCOL', 'targetProtocol', 'http:') || '').toLowerCase() === 'https:' ? 'https:' : 'http:'
 ;(function () {
   var url = process.env.LAN_GATE_UPSTREAM_TOKEN_URL
   if (!url) return
@@ -97,8 +129,12 @@ var TARGET_PROTOCOL = String(process.env.LAN_GATE_TARGET_PROTOCOL || '').toLower
     UPSTREAM_TOKEN = parsed.searchParams.get('token') || null
   } catch (e) { UPSTREAM_TOKEN = null }
 })()
+var TARGET_URL_BASE = (function () {
+  try { return new URL(TARGET_PROTOCOL + '//' + TARGET_AUTHORITY) } catch (e) { return null }
+})()
 function isLoopbackTrustedHost(h) {
-  return h === '127.0.0.1' || h === 'localhost' || h === '::1'
+  var host = unbracketHost(h).toLowerCase()
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1'
 }
 function upstreamRequest(opts, cb) {
   if (TARGET_PROTOCOL === 'https:') {
@@ -990,7 +1026,13 @@ function verifyHostedGrantCallback(grant, routeId, cb) {
     'x-zen-remote-hosted-secret': HOSTED_SECRET
   }
   if (RELAY_SECRET) headers['x-zen-remote-secret'] = RELAY_SECRET
-  var vReq = transport.request(parsed, { method: 'POST', headers: headers }, function (vRes) {
+  var reqOpts = { method: 'POST', headers: headers }
+  if (parsed.protocol === 'https:') {
+    var parsedHost = unbracketHost(parsed.hostname)
+    reqOpts.rejectUnauthorized = !isLoopbackTrustedHost(parsedHost)
+    if (!net.isIP(parsedHost)) reqOpts.servername = parsedHost
+  }
+  var vReq = transport.request(parsed, reqOpts, function (vRes) {
     var chunks = []
     vRes.on('data', function (c) { if (chunks.length < 16) chunks.push(c) })
     vRes.on('end', function () {
@@ -1551,7 +1593,7 @@ function statusHandler(req, res) {
     }
   })
   json(req, res, 200, {
-    state: 'running', host: LISTEN_HOST, port: PROXY_PORT, target: TARGET_HOST + ':' + TARGET_PORT, pwa: true,
+    state: 'running', host: LISTEN_HOST, port: PROXY_PORT, target: TARGET_AUTHORITY, pwa: true,
     // 0.1.2 浏览器鉴权模式：token 存在 = 自动交换；缺失 = 0.1.1 直连。只报有无。
     upstreamAuth: UPSTREAM_TOKEN === null ? 'none' : 'token',
     pairing: (pairing && pairing.expiresAt > Date.now()) ? pairing : null,
@@ -2471,9 +2513,16 @@ function deliverPush(subscription, payload, cb) {
 
 function stripGatewayCookie(rawCookie) {
   if (!rawCookie) return ''
-  return String(rawCookie).split(';').map(function (part) { return part.trim() }).filter(function (part) {
-    return part !== '' && part.indexOf('lg_device=') !== 0
-  }).join('; ')
+  var parts = String(rawCookie).split(';')
+  var kept = []
+  for (var i = 0; i < parts.length; i++) {
+    var part = parts[i].trim()
+    if (part === '') continue
+    var eq = part.indexOf('=')
+    if (eq >= 0 && part.slice(0, eq).trim() === COOKIE_NAME) continue
+    kept.push(part)
+  }
+  return kept.join('; ')
 }
 
 function normalizeUpstreamSetCookies(rawCookies, isHttps) {
@@ -2503,7 +2552,7 @@ function extractUpstreamAuthCookiePair(rawCookies) {
 
 function hasFreshUpstreamAuthCookie(rawCookie) {
   var auth = cachedUpstreamAuth
-  if (!rawCookie || !auth || auth.target !== TARGET_HOST + ':' + TARGET_PORT) return false
+  if (!rawCookie || !auth || auth.target !== TARGET_AUTHORITY) return false
   var parts = String(rawCookie).split(';')
   var found = false
   for (var i = 0; i < parts.length; i++) {
@@ -2548,7 +2597,7 @@ function appendSetCookies(outHeaders, extraSetCookies) {
 
 function resolveUpstreamAuth(client, rawCookie, forceFresh, cb) {
   if (UPSTREAM_TOKEN === null) { cb(null); return }
-  var targetKey = TARGET_HOST + ':' + TARGET_PORT
+  var targetKey = TARGET_AUTHORITY
   if (!forceFresh && cachedUpstreamAuth !== null && cachedUpstreamAuth.target === targetKey) {
     if (hasFreshUpstreamAuthCookie(rawCookie)) {
       cb(null)
@@ -2568,7 +2617,7 @@ function recordUpstreamAuthCookies(rawCookies) {
   var extracted = extractUpstreamAuthCookiePair(list)
   if (!extracted) return null
   cachedUpstreamAuth = {
-    target: TARGET_HOST + ':' + TARGET_PORT,
+    target: TARGET_AUTHORITY,
     cookieName: extracted.cookieName,
     cookiePair: extracted.cookiePair,
     setCookies: list.slice()
@@ -2744,9 +2793,15 @@ function cleanHeaders(req, clientIp, device) {
     // reach upstream, never one a client brought along.
     if (lk.indexOf('x-zen-remote-') === 0) continue
     if (wantsHtml && lk === 'accept-encoding') continue
+    if (lk === 'cookie') {
+      var strippedCookie = stripGatewayCookie(headers[k])
+      if (strippedCookie) out['cookie'] = strippedCookie
+      continue
+    }
     out[k] = headers[k]
   }
-  var targetOrigin = 'http://' + TARGET_HOST + ':' + TARGET_PORT
+  var targetOrigin = TARGET_URL_BASE ? TARGET_URL_BASE.origin : TARGET_PROTOCOL + '//' + TARGET_AUTHORITY
+  var targetHostHeader = TARGET_URL_BASE ? TARGET_URL_BASE.host : TARGET_AUTHORITY
   // DSH's /api trust fence validates browser Origin/Referer against its own
   // origin; dropping Origin (the old behavior) or leaking the public domain
   // breaks state-changing plugin calls (e.g. dshmarket installs). Requests
@@ -2757,7 +2812,7 @@ function cleanHeaders(req, clientIp, device) {
   if (typeof headers.referer === 'string') {
     try { var refUrl = new URL(headers.referer); out['referer'] = targetOrigin + refUrl.pathname + refUrl.search } catch (e) { delete out['referer'] }
   }
-  out['host'] = TARGET_HOST + ':' + TARGET_PORT
+  out['host'] = targetHostHeader
   out['x-forwarded-for'] = clientIp
   // Marking headers: only for requests that passed device auth. The local
   // user's requests stay unmarked — DSH sees them exactly as when it is
@@ -4653,7 +4708,7 @@ server.listen(PROXY_PORT, LISTEN_HOST, function () {
   var bound = server.address()
   if (bound && typeof bound.port === 'number') PROXY_PORT = bound.port
   writeRuntimePort(PROXY_PORT)
-  console.log('[lan-gate] listening on ' + LISTEN_HOST + ':' + PROXY_PORT + ' -> ' + TARGET_HOST + ':' + TARGET_PORT + ' (pwa=on, auth=pairing)')
+  console.log('[lan-gate] listening on ' + LISTEN_HOST + ':' + PROXY_PORT + ' -> ' + TARGET_AUTHORITY + ' (pwa=on, auth=pairing)')
 })
 
 var sweep = setInterval(function () {
@@ -4671,14 +4726,7 @@ var sweep = setInterval(function () {
   if (lastSeenDirty) { lastSeenDirty = false; saveState() }
 }, 3000)
 function shutdown() { clearInterval(sweep); if (lastSeenDirty) saveState(); removeRuntimePort(); try { server.close() } catch (e) {} try { if (hostedTcpServer) hostedTcpServer.close() } catch (e) {} try { if (hostedTlsServer) hostedTlsServer.close() } catch (e) {} process.exit(0) }
-// CP4: a parent that dies without a SIGTERM (crash, kill -9) would leave this
-// child holding the port forever as an orphan. Every 5s the parent must still
-// exist — reparented to pid 1, or un-signalable for any reason other than
-// EPERM (which means "exists, not ours"), means it is gone: shut down.
-function parentGone() {
-  if (process.ppid === 1) return true
-  try { process.kill(process.ppid, 0); return false } catch (e) { return !e || e.code !== 'EPERM' }
-}
+function parentGone() { return checkParentGone({}) }
 var parentCheck = setInterval(function () { if (parentGone()) { console.log('[lan-gate] parent process is gone, exiting'); shutdown() } }, Number(process.env.LAN_GATE_ORPHAN_CHECK_MS) || 5000)
 if (typeof parentCheck.unref === 'function') parentCheck.unref()
 process.on('SIGTERM', shutdown)

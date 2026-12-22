@@ -1659,6 +1659,254 @@ test('gateway + inject.js: one shell handles failed boot, blank root recovery an
   assert.deepStrictEqual(replacedUrls, ['/'])
 })
 
+test('gateway + inject.js: post-mount blank observer skips additive streaming, coalesces removals, and tears down on auth-lost', async () => {
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'zh-CN' } })
+  const injectSrc = page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)[1]
+  const docListeners = {}
+  const makeEl = (tag) => {
+    const el = {
+      tagName: String(tag || 'DIV').toUpperCase(),
+      id: '',
+      textContent: '',
+      innerHTML: '',
+      style: { cssText: '' },
+      children: [],
+      parentNode: null,
+      attributes: {},
+      listeners: {},
+      get childElementCount() { return this.children.length },
+      get firstElementChild() { return this.children[0] || null },
+      appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+      remove() {
+        if (!this.parentNode) return
+        this.parentNode.children = this.parentNode.children.filter((c) => c !== this)
+        this.parentNode = null
+      },
+      setAttribute(k, v) { this.attributes[k] = String(v) },
+      getAttribute(k) { return this.attributes[k] ?? null },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
+      querySelector(sel) {
+        if (sel === '[data-dsh-boot]') return this.children.find((c) => c.hasAttribute('data-dsh-boot')) || null
+        if (sel === '[data-act="retry"]') return this._findByAttr('data-act', 'retry')
+        if (sel === '[data-mobile-nav="home"]') return this._findByAttr('data-mobile-nav', 'home')
+        return null
+      },
+      _findByAttr(k, v) {
+        for (const c of this.children) {
+          if (c.getAttribute(k) === v) return c
+          const nested = c._findByAttr && c._findByAttr(k, v)
+          if (nested) return nested
+        }
+        return null
+      }
+    }
+    return el
+  }
+  const findById = (node, id) => {
+    if (node.id === id) return node
+    for (const c of node.children) {
+      const hit = findById(c, id)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  const body = makeEl('body')
+  const boot = makeEl('div')
+  boot.id = 'dsh-zen-boot'
+  const msg = boot.appendChild(makeEl('div'))
+  msg.id = 'dsh-zen-boot-msg'
+  const retry = boot.appendChild(makeEl('button'))
+  retry.setAttribute('data-act', 'retry')
+  retry.hidden = true
+  const root = makeEl('div')
+  root.id = 'root'
+  let rootText = 'Active chat reply'
+  let innerTextReads = 0
+  Object.defineProperty(root, 'innerText', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      innerTextReads += 1
+      return rootText
+    },
+    set(val) {
+      rootText = String(val)
+    }
+  })
+  body.appendChild(boot)
+  body.appendChild(root)
+
+  const observers = []
+  function FakeMutationObserver(cb) {
+    this.cb = cb
+    this.targets = []
+    this.disconnected = false
+    this.observe = (target) => { this.targets.push(target); this.disconnected = false }
+    this.disconnect = () => { this.disconnected = true }
+    observers.push(this)
+  }
+
+  const timers = []
+  const intervals = []
+  const swListeners = {}
+  const win = {
+    location: { origin: 'https://d.example', pathname: '/', search: '', reload: () => {}, replace: () => {} },
+    fetch: async () => new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    Response,
+    URL,
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    sessionStorage: { getItem: () => null, setItem: () => {} },
+    Notification: { permission: 'default' },
+    navigator: {
+      language: 'zh-CN',
+      serviceWorker: {
+        addEventListener: (t, fn) => { (swListeners[t] ||= []).push(fn) },
+        register: async () => ({}),
+        ready: Promise.resolve({})
+      }
+    },
+    document: {
+      readyState: 'interactive',
+      documentElement: { getAttribute: () => null },
+      head: makeEl('head'),
+      body,
+      createElement: (tag) => makeEl(tag),
+      addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) },
+      getElementById: (id) => findById(body, id),
+      querySelector: (sel) => {
+        if (sel === '[data-mobile-nav="home"]') return body._findByAttr('data-mobile-nav', 'home')
+        return null
+      }
+    },
+    addEventListener: () => {},
+    dispatchEvent: () => true,
+    __DSH_PWA__: { lang: 'zh', hosted: { routeId: 'r1' } }
+  }
+
+  const sandbox = {
+    window: win,
+    location: win.location,
+    document: win.document,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    MutationObserver: FakeMutationObserver,
+    CustomEvent: globalThis.CustomEvent,
+    Response,
+    URL,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    setTimeout: (fn, ms) => { const entry = { fn, ms, cleared: false }; timers.push(entry); return timers.length },
+    clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true },
+    setInterval: (fn, ms) => { const entry = { fn, ms, cleared: false }; intervals.push(entry); return intervals.length },
+    clearInterval: (id) => { if (intervals[id - 1]) intervals[id - 1].cleared = true },
+    console
+  }
+
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+  // Mount active mobile session view where home is hidden (aria-hidden="true").
+  const home = makeEl('div')
+  home.setAttribute('data-mobile-nav', 'home')
+  home.setAttribute('aria-hidden', 'true')
+  root.appendChild(home)
+  for (const obs of observers) { if (!obs.disconnected) obs.cb() }
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'mounted session UI dismisses boot overlay')
+  const postMountObs = observers.find((obs) => !obs.disconnected && obs.targets.includes(root))
+  assert.ok(postMountObs, 'onUiMounted attaches a post-mount MutationObserver on #root')
+  const armPostMountBlankWatchdog = () => {
+    rootText = '   '
+    postMountObs.cb([{ type: 'childList', addedNodes: [], removedNodes: [makeEl('span')] }])
+    const coalesce = timers.findLast((t) => !t.cleared && t.ms === 250)
+    assert.ok(coalesce, 'blank mutation arms a coalesce timer')
+    coalesce.cleared = true
+    coalesce.fn()
+    const blankWatchdog = timers.findLast((t) => !t.cleared && t.ms === 1500)
+    assert.ok(blankWatchdog, 'coalesced blank check arms the 1500ms blank watchdog timer')
+    return blankWatchdog
+  }
+
+  // 50 additive streaming mutations trigger zero root.innerText reads and no coalesce timer.
+  innerTextReads = 0
+  const timersBeforeStream = timers.length
+  for (let i = 0; i < 50; i += 1) {
+    const chunk = makeEl('span')
+    postMountObs.cb([{ type: 'childList', addedNodes: [chunk], removedNodes: [] }])
+  }
+  assert.strictEqual(innerTextReads, 0, 'additive streaming mutations must not read root.innerText')
+  assert.strictEqual(timers.length, timersBeforeStream, 'additive streaming mutations must not schedule blank-check timers')
+
+  // A burst of 20 removal mutations coalesces into a single trailing check and still arms the 1500ms watchdog.
+  rootText = '   '
+  const timersBeforeBurst = timers.length
+  for (let i = 0; i < 20; i += 1) {
+    const removed = makeEl('span')
+    postMountObs.cb([{ type: 'childList', addedNodes: [], removedNodes: [removed] }])
+  }
+  assert.strictEqual(innerTextReads, 0, 'removal burst defers root.innerText read until the coalesce timer fires')
+  const activeCoalesceTimers = timers.slice(timersBeforeBurst).filter((t) => !t.cleared && t.ms === 250)
+  assert.strictEqual(activeCoalesceTimers.length, 1, 'removal burst schedules exactly one coalesce timer')
+  activeCoalesceTimers[0].cleared = true
+  activeCoalesceTimers[0].fn()
+  assert.ok(innerTextReads > 0, 'firing the coalesce timer checks root.innerText')
+  const blankTimer = timers.findLast((t) => !t.cleared && t.ms === 1500)
+  assert.ok(blankTimer, 'coalesced blank check still arms the 1500ms blank watchdog timer')
+
+  // Scenario A: additive recovery while the first 1500ms blank timer hangs runs synchronously and cancels it.
+  rootText = 'Recovered during first blank tick'
+  innerTextReads = 0
+  const timersBeforeFirstRecovery = timers.length
+  postMountObs.cb([{ type: 'childList', addedNodes: [makeEl('p')], removedNodes: [] }])
+  assert.ok(innerTextReads > 0, 'additive recovery during the first blank tick reads root.innerText synchronously')
+  assert.strictEqual(blankTimer.cleared, true, 'additive recovery during the first blank tick clears postMountBlankTimer immediately')
+  assert.strictEqual(timers.slice(timersBeforeFirstRecovery).filter((t) => t.ms === 250).length, 0, 'additive recovery during the first blank tick creates no 250ms coalesce timer')
+
+  // Scenario B: additive recovery while the confirmation tick hangs runs synchronously and cancels it.
+  const firstBlankTick = armPostMountBlankWatchdog()
+  firstBlankTick.cleared = true
+  firstBlankTick.fn()
+  const confirmTimer = timers.findLast((t) => !t.cleared && t.ms === 1500)
+  assert.ok(confirmTimer, 'persistent blank state still arms the 1500ms confirmation tick')
+  rootText = 'Recovered during confirmation tick'
+  innerTextReads = 0
+  const timersBeforeConfirmRecovery = timers.length
+  postMountObs.cb([{ type: 'childList', addedNodes: [makeEl('p')], removedNodes: [] }])
+  assert.ok(innerTextReads > 0, 'additive recovery during the confirmation tick reads root.innerText synchronously')
+  assert.strictEqual(confirmTimer.cleared, true, 'additive recovery during the confirmation tick clears postMountBlankConfirmTimer immediately')
+  assert.strictEqual(timers.slice(timersBeforeConfirmRecovery).filter((t) => t.ms === 250).length, 0, 'additive recovery during the confirmation tick creates no 250ms coalesce timer')
+
+  // A persistent blank still restores #dsh-zen-boot after the coalesce check and both stability ticks.
+  const sustainedBlank = armPostMountBlankWatchdog()
+  sustainedBlank.cleared = true
+  sustainedBlank.fn()
+  const confirmSustained = timers.findLast((t) => !t.cleared && t.ms === 1500)
+  assert.ok(confirmSustained, 'sustained blank state still arms the confirmation tick')
+  confirmSustained.cleared = true
+  confirmSustained.fn()
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), boot, 'sustained blank state restores #dsh-zen-boot')
+
+  // While #dsh-zen-boot is attached, an additive mutation runs synchronously and clears the overlay immediately.
+  rootText = 'Recovered chat text'
+  postMountObs.cb([{ type: 'childList', addedNodes: [makeEl('p')], removedNodes: [] }])
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'attached boot overlay clears synchronously on recovery mutation')
+
+  // aria-hidden attribute mutation coalesces behind the trailing timer, and dsh-pwa-auth-lost tears down observer & timers.
+  innerTextReads = 0
+  const timersBeforeAttr = timers.length
+  postMountObs.cb([{ type: 'attributes', attributeName: 'aria-hidden' }])
+  assert.strictEqual(innerTextReads, 0, 'aria-hidden mutation while healthy defers check to coalesce timer')
+  const pendingCoalesce = timers.slice(timersBeforeAttr).find((t) => !t.cleared && t.ms === 250)
+  assert.ok(pendingCoalesce, 'aria-hidden mutation arms a coalesce timer')
+
+  for (const fn of swListeners.message || []) fn({ data: { type: 'dsh-pwa-auth-lost' } })
+  assert.strictEqual(postMountObs.disconnected, true, 'dsh-pwa-auth-lost disconnects the post-mount observer')
+  assert.strictEqual(pendingCoalesce.cleared, true, 'dsh-pwa-auth-lost clears pending coalesced blank-check timers')
+})
+
 test('gateway + inject.js: active session shows an update banner and reloads once on idle Home; idle Home reloads immediately', async () => {
   const injectFor = async (lang) => {
     const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': lang === 'zh' ? 'zh-CN' : 'en' } })
@@ -4199,7 +4447,7 @@ test('gateway: streaming plugin budget aborts early and oversized parts answer 4
         totalBytes: 6 * 1024 * 1024,
         chunkBytes: 64 * 1024,
         fill: 120,
-        pacingMs: 12,
+        pacingMs: 1,
         onAbort: () => { abortedStreams += 1 },
       })
       return
@@ -4211,7 +4459,7 @@ test('gateway: streaming plugin budget aborts early and oversized parts answer 4
         totalBytes: 16 * 1024 * 1024,
         chunkBytes: 64 * 1024,
         fill: 121,
-        pacingMs: 12,
+        pacingMs: 1,
         onAbort: () => { hugeAbortedStreams += 1 },
       })
       return
