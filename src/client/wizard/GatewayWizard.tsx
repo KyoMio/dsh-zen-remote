@@ -18,6 +18,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { Switch } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useFocusTrap } from '../a11y/useFocusTrap.ts'
 import { REMOTE_STATUS_ROUTE } from '../../client-data/remote-status.ts'
 import type {
   AdminStatusBody,
@@ -1095,36 +1096,48 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }
 
   const advancedModalBusy = allowRemoteEnvsBusy || hostedAutoApproveBusy || bridgeBusyPlugin !== null
-  useEffect(() => {
-    if ((!modalOpen && !devicesModalOpen && !serversModalOpen && !peerDevicesModalOpen && !advancedModalOpen) || card !== undefined || selfHostedAdvancedOpen) return
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && !savingConfig && !clientClaimBusy && !deviceBusy && peerBusyNode === null && !peerCloseLocked && !advancedModalBusy) {
-        if (renamingDevice !== null) {
-          setRenamingDevice(null)
-          return
-        }
-        if (devicesModalOpen) {
-          setDevicesModalOpen(false)
-          return
-        }
-        if (serversModalOpen) {
-          setServersModalOpen(false)
-          return
-        }
-        if (peerDevicesModalOpen) {
-          setPeerDevicesModalOpen(false)
-          return
-        }
-        if (advancedModalOpen) {
-          setAdvancedModalOpen(false)
-          return
-        }
-        setModalOpen(false)
+  const mainModalRef = useRef<HTMLDivElement>(null)
+  const devicesModalRef = useRef<HTMLDivElement>(null)
+  const serversModalRef = useRef<HTMLDivElement>(null)
+  const peerDevicesModalRef = useRef<HTMLDivElement>(null)
+  const hostedTicketModalRef = useRef<HTMLDivElement>(null)
+  const advancedModalRef = useRef<HTMLDivElement>(null)
+
+  useFocusTrap(mainModalRef, {
+    active: modalOpen,
+    onEscape: () => setModalOpen(false),
+    escapeDisabled: savingConfig || clientClaimBusy || peerCloseLocked,
+  })
+  useFocusTrap(devicesModalRef, {
+    active: devicesModalOpen,
+    onEscape: () => {
+      if (renamingDevice !== null) {
+        setRenamingDevice(null)
+        return
       }
-    }
-    document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
-  }, [modalOpen, devicesModalOpen, serversModalOpen, peerDevicesModalOpen, advancedModalOpen, card, selfHostedAdvancedOpen, savingConfig, clientClaimBusy, deviceBusy, peerBusyNode, peerCloseLocked, advancedModalBusy, renamingDevice])
+      setDevicesModalOpen(false)
+    },
+    escapeDisabled: deviceBusy,
+  })
+  useFocusTrap(serversModalRef, {
+    active: serversModalOpen,
+    onEscape: () => setServersModalOpen(false),
+    escapeDisabled: serverBusyEntry !== null,
+  })
+  useFocusTrap(peerDevicesModalRef, {
+    active: peerDevicesModalOpen,
+    onEscape: () => setPeerDevicesModalOpen(false),
+    escapeDisabled: peerBusyNode !== null,
+  })
+  useFocusTrap(hostedTicketModalRef, {
+    active: hostedTicketModal !== null,
+    onEscape: () => setHostedTicketModal(null),
+  })
+  useFocusTrap(advancedModalRef, {
+    active: advancedModalOpen,
+    onEscape: () => setAdvancedModalOpen(false),
+    escapeDisabled: advancedModalBusy,
+  })
 
   // Seed the entry step AND the configure forms from the FIRST ready
   // wizard status on a host deployment — and on a PEER deployment too
@@ -3401,11 +3414,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           }}
         >
           <div
+            ref={mainModalRef}
             className="zr-wizard-modalDialog"
             data-peer-flow={wizardRole === 'peer' || step === 'pick'}
             role="dialog"
             aria-modal="true"
             aria-label={t('wizard.modal.title')}
+            tabIndex={-1}
             onClick={(event) => event.stopPropagation()}
           >
             <div className="zr-wizard-modalHeader">
@@ -4546,10 +4561,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           }}
         >
           <div
+            ref={devicesModalRef}
             className="zr-wizard-modalDialog"
             role="dialog"
             aria-modal="true"
             aria-label={t('wizard.devicesModal.title')}
+            tabIndex={-1}
             onClick={(event) => event.stopPropagation()}
           >
             <div className="zr-wizard-modalHeader">
@@ -4760,10 +4777,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           }}
         >
           <div
+            ref={serversModalRef}
             className="zr-wizard-modalDialog"
             role="dialog"
             aria-modal="true"
             aria-label={t('wizard.serversModal.title')}
+            tabIndex={-1}
             onClick={(event) => event.stopPropagation()}
           >
             <div className="zr-wizard-modalHeader">
@@ -4931,10 +4950,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           }}
         >
           <div
+            ref={peerDevicesModalRef}
             className="zr-wizard-modalDialog"
             role="dialog"
             aria-modal="true"
             aria-label={t('wizard.peer.devicesModalTitle')}
+            tabIndex={-1}
             onClick={(event) => event.stopPropagation()}
           >
             <div className="zr-wizard-modalHeader">
@@ -5200,10 +5221,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           onClick={() => setHostedTicketModal(null)}
         >
           <div
+            ref={hostedTicketModalRef}
             className="zr-wizard-modalDialog"
             role="dialog"
             aria-modal="true"
             aria-label={t('wizard.peer.pwaTicketTitle')}
+            tabIndex={-1}
             onClick={(event) => event.stopPropagation()}
           >
             <div className="zr-wizard-modalHeader">
@@ -5267,10 +5290,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           }}
         >
           <div
+            ref={advancedModalRef}
             className="zr-wizard-modalDialog"
             role="dialog"
             aria-modal="true"
             aria-label={t('wizard.advancedModal.title')}
+            tabIndex={-1}
             onClick={(event) => event.stopPropagation()}
           >
             <div className="zr-wizard-modalHeader">

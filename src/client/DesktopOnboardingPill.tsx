@@ -21,6 +21,7 @@ import {
   type PeerStatusView,
 } from '../client-data/settings-form.ts'
 import { isPwaGatewayContext } from './pwa-install-guide.ts'
+import { getFocusableElements } from './a11y/useFocusTrap.ts'
 import { NS } from './locales.ts'
 
 export const DESKTOP_ONBOARDING_CSS = `
@@ -287,6 +288,8 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
   const [popoverAnchor, setPopoverAnchor] = useState<{ left: number; bottom: number }>({ left: 12, bottom: 56 })
   const rootRef = useRef<HTMLDivElement | null>(null)
   const pillRef = useRef<HTMLButtonElement | null>(null)
+  const popoverRef = useRef<HTMLDivElement | null>(null)
+  const popoverWasOpenRef = useRef(false)
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
   useEffect(() => {
@@ -428,6 +431,27 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
     }
   }, [popoverOpen, updatePopoverAnchor])
 
+  useEffect(() => {
+    if (popoverOpen) {
+      popoverWasOpenRef.current = true
+      const popover = popoverRef.current
+      if (popover !== null) {
+        const first = getFocusableElements(popover)[0]
+        if (first !== undefined) {
+          first.focus()
+        } else if (typeof popover.focus === 'function') {
+          popover.focus()
+        }
+      }
+    } else if (popoverWasOpenRef.current) {
+      popoverWasOpenRef.current = false
+      const pill = pillRef.current
+      if (pill !== null && pill.isConnected !== false && typeof pill.focus === 'function') {
+        pill.focus()
+      }
+    }
+  }, [popoverOpen])
+
   const openWizard = (focus: OpenWizardFocus): void => {
     setPopoverOpen(false)
     setPendingOpenWizardFocus(focus)
@@ -483,9 +507,11 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
 
       {popoverOpen ? (
         <div
+          ref={popoverRef}
           className="zr-onboarding-popover"
           role="dialog"
           aria-label={t(isMigration ? 'onboarding.popover.migrationTitle' : 'onboarding.popover.setupTitle')}
+          tabIndex={-1}
           style={{ left: `${popoverAnchor.left}px`, bottom: `${popoverAnchor.bottom}px` }}
         >
           <div className="zr-onboarding-popoverHead">

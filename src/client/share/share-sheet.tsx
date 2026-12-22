@@ -1,7 +1,8 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import { IconCheckOutlineRegular, IconCloseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useFocusTrap } from '../a11y/useFocusTrap.ts'
 import { NS } from '../locales.ts'
 import { SHARE_TURNS_PRESETS } from './fetch-share.ts'
 
@@ -115,6 +116,9 @@ const CONFIRM_STYLE: CSSProperties = {
 export function ShareRangeSheet({ busy, onConfirm, onClose, t }: ShareRangeSheetProps): ReactNode {
   const [preset, setPreset] = useState<SharePreset>('all')
   const [reduced] = useState(prefersReducedMotion)
+  const sheetRef = useRef<HTMLDivElement>(null)
+
+  useFocusTrap(sheetRef, { active: true, onEscape: onClose })
 
   const enter = reduced ? undefined : 'dsh-mobile-nav-sheet-up .22s var(--ds-ease-out, ease-in-out)'
   const fade = reduced ? undefined : 'dsh-mobile-nav-fade .18s var(--ds-ease-out, ease-in-out)'
@@ -135,10 +139,12 @@ export function ShareRangeSheet({ busy, onConfirm, onClose, t }: ShareRangeSheet
         style={fade === undefined ? MASK_STYLE : { ...MASK_STYLE, animation: fade }}
       />
       <div
+        ref={sheetRef}
         data-mobile-nav="share-range-sheet"
         role="dialog"
         aria-modal="true"
         aria-label={t('sharePickerTitle')}
+        tabIndex={-1}
         style={enter === undefined ? SHEET_STYLE : { ...SHEET_STYLE, animation: enter }}
       >
         <div style={HEAD_STYLE}>

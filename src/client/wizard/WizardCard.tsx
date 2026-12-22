@@ -13,8 +13,9 @@
  * establishes a containing block that could clip it.
  */
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
+import { ModalDialog } from '../a11y/ModalDialog.tsx'
 import { copyTextToClipboard } from '../clipboard.ts'
 
 export interface WizardCardProps {
@@ -31,17 +32,13 @@ export interface WizardCardProps {
 export function WizardCard({ title, children, copyText, copyLabel, copiedLabel, closeLabel, primaryAction, onClose }: WizardCardProps): ReactNode {
   const [copied, setCopied] = useState(false)
   const copiedTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const titleId = useId()
 
   useEffect(() => {
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') onClose()
-    }
-    document.addEventListener('keydown', onKey)
     return () => {
-      document.removeEventListener('keydown', onKey)
       if (copiedTimer.current !== undefined) clearTimeout(copiedTimer.current)
     }
-  }, [onClose])
+  }, [])
 
   const copy = async (): Promise<void> => {
     if (copyText === undefined || copyText === null || copyText === '') return
@@ -53,23 +50,26 @@ export function WizardCard({ title, children, copyText, copyLabel, copiedLabel, 
   }
 
   return (
-    <div data-zen-remote="wizard-card" onClick={onClose}>
-      <div className="zr-wizard-cardPanel" onClick={(event) => event.stopPropagation()}>
-        <div className="zr-wizard-cardHeader">
-          <p className="zr-wizard-cardTitle">{title}</p>
-          <button type="button" className="zr-wizard-cardCloseIcon" aria-label={closeLabel} onClick={onClose}>×</button>
-        </div>
-        <div className="zr-wizard-cardBody">
-          {children}
-        </div>
-        <div className="zr-wizard-cardActions">
-          <button type="button" className="zr-wizard-btn" onClick={onClose}>{closeLabel}</button>
-          {copyText !== undefined && copyText !== null && copyText !== '' ? (
-            <button type="button" className="zr-wizard-btn" onClick={() => { void copy() }}>{copied ? copiedLabel : copyLabel}</button>
-          ) : null}
-          {primaryAction}
-        </div>
+    <ModalDialog
+      aria-labelledby={titleId}
+      onClose={onClose}
+      backdropProps={{ 'data-zen-remote': 'wizard-card' }}
+      dialogClassName="zr-wizard-cardPanel"
+    >
+      <div className="zr-wizard-cardHeader">
+        <p id={titleId} className="zr-wizard-cardTitle">{title}</p>
+        <button type="button" className="zr-wizard-cardCloseIcon" aria-label={closeLabel} onClick={onClose}>×</button>
       </div>
-    </div>
+      <div className="zr-wizard-cardBody">
+        {children}
+      </div>
+      <div className="zr-wizard-cardActions">
+        <button type="button" className="zr-wizard-btn" onClick={onClose}>{closeLabel}</button>
+        {copyText !== undefined && copyText !== null && copyText !== '' ? (
+          <button type="button" className="zr-wizard-btn" onClick={() => { void copy() }}>{copied ? copiedLabel : copyLabel}</button>
+        ) : null}
+        {primaryAction}
+      </div>
+    </ModalDialog>
   )
 }

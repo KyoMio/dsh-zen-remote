@@ -39,6 +39,7 @@ import {
 } from './mobile-workspace-list.ts'
 import type { MobileWorkspaceGroups, MobileWorkspaceRow } from './mobile-workspace-list.ts'
 import { CLIENT_CONFIG_CHANGED_EVENT, clientConfig } from './client-config.ts'
+import { useFocusTrap } from './a11y/useFocusTrap.ts'
 import { MobileHomeChips, MobileHomeChipsSheetBody } from './MobileHomeChips.tsx'
 import {
   filterCachedSessionRows,
@@ -968,6 +969,47 @@ export function MobileHome({
     return () => clearTimeout(timer)
   }, [waitingForConnection])
 
+  const homeSheetRef = useRef<HTMLDivElement>(null)
+  const pwaInstallSheetRef = useRef<HTMLDivElement>(null)
+
+  const lanDeviceAttr = typeof document !== 'undefined' ? document.documentElement?.dataset?.lanDevice : undefined
+  const pwaContext = isPwaGatewayContext(
+    typeof window !== 'undefined' ? (window as DshPwaRuntime) : undefined,
+    typeof document !== 'undefined' ? document : undefined,
+  )
+  const installGuideEligible = isPwaInstallGuideEligible({
+    phone,
+    desktopShell: false,
+    lanDevice: lanDeviceAttr,
+    standalone: standalonePwa,
+    pwaContext,
+    view,
+  })
+  const showPwaInstallGuide = phone && sheet === null && shouldShowPwaInstallGuide({
+    phone,
+    desktopShell: false,
+    lanDevice: lanDeviceAttr,
+    standalone: standalonePwa,
+    pwaContext,
+    view,
+    snoozedUntil: installSnoozedUntil,
+    now: Date.now(),
+    manualOpen: installGuideOpen,
+  })
+  const dismissPwaInstall = (): void => {
+    setInstallGuideOpen(false)
+    setInstallSnoozedUntil(writePwaInstallSnooze(Date.now(), typeof localStorage !== 'undefined' ? localStorage : null))
+  }
+
+  useFocusTrap(homeSheetRef, {
+    active: phone && sheet !== null,
+    onEscape: () => setSheet(null),
+  })
+  useFocusTrap(pwaInstallSheetRef, {
+    active: showPwaInstallGuide,
+    onEscape: dismissPwaInstall,
+  })
+
   if (!phone) return null
 
   // Only the initial launch observes this flag. A cached catalog uses the
@@ -990,30 +1032,6 @@ export function MobileHome({
     ? buildMobileWorkspaceGroups({ items: workspaces.items, statusView: remoteStatusView, lang })
     : undefined
 
-  const lanDeviceAttr = typeof document !== 'undefined' ? document.documentElement?.dataset?.lanDevice : undefined
-  const pwaContext = isPwaGatewayContext(
-    typeof window !== 'undefined' ? (window as DshPwaRuntime) : undefined,
-    typeof document !== 'undefined' ? document : undefined,
-  )
-  const installGuideEligible = isPwaInstallGuideEligible({
-    phone,
-    desktopShell: false,
-    lanDevice: lanDeviceAttr,
-    standalone: standalonePwa,
-    pwaContext,
-    view,
-  })
-  const showPwaInstallGuide = sheet === null && shouldShowPwaInstallGuide({
-    phone,
-    desktopShell: false,
-    lanDevice: lanDeviceAttr,
-    standalone: standalonePwa,
-    pwaContext,
-    view,
-    snoozedUntil: installSnoozedUntil,
-    now: Date.now(),
-    manualOpen: installGuideOpen,
-  })
   const installPlatform = showPwaInstallGuide
     ? detectPwaInstallPlatform(
         typeof navigator !== 'undefined' ? navigator.userAgent : '',
@@ -1022,10 +1040,6 @@ export function MobileHome({
     : 'other-mobile'
   const offerCopyLink = showPwaInstallGuide && shouldOfferCopyLink(installPlatform)
   const currentUrl = typeof window !== 'undefined' ? window.location.href : ''
-  const dismissPwaInstall = (): void => {
-    setInstallGuideOpen(false)
-    setInstallSnoozedUntil(writePwaInstallSnooze(Date.now(), typeof localStorage !== 'undefined' ? localStorage : null))
-  }
   const copyCurrentLink = async (): Promise<void> => {
     const url = currentUrl
     if (!url) return
@@ -1272,7 +1286,14 @@ export function MobileHome({
             aria-label={t('close')}
             onClick={() => setSheet(null)}
           />
-          <div data-mobile-nav="home-sheet" role={sheet === 'chips' ? undefined : 'menu'}>
+          <div
+            ref={homeSheetRef}
+            data-mobile-nav="home-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label={sheet === 'filter' ? t('switchWorkspace') : sheet === 'new-session' ? t('pickWorkspaceNew') : t('chipCustomize')}
+            tabIndex={-1}
+          >
             {sheet === 'filter' && (
               <>
                 <div data-mobile-nav="home-sheet-title">{t('switchWorkspace')}</div>
@@ -1332,9 +1353,12 @@ export function MobileHome({
             onClick={dismissPwaInstall}
           />
           <div
+            ref={pwaInstallSheetRef}
             data-mobile-nav="pwa-install-sheet"
             role="dialog"
+            aria-modal="true"
             aria-labelledby="dsh-pwa-install-title"
+            tabIndex={-1}
           >
             <div data-mobile-nav="pwa-install-head">
               <div data-mobile-nav="pwa-install-badge" aria-hidden="true">

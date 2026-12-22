@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { Button, SettingsForm, SettingsValueField, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SettingsFormLabels } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useFocusTrap } from '../a11y/useFocusTrap.ts'
 import { notifyClientConfigChanged } from '../client-config.ts'
 import {
   ADMIN_ACTION_ROUTE,
@@ -387,6 +388,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [telemetryBusy, setTelemetryBusy] = useState(false)
   const [telemetrySaveError, setTelemetrySaveError] = useState<'saveFailed' | 'rowSyncFailed' | null>(null)
   const [telemetryModalOpen, setTelemetryModalOpen] = useState(false)
+  const telemetryDialogRef = useRef<HTMLDivElement>(null)
+  useFocusTrap(telemetryDialogRef, {
+    active: telemetryModalOpen,
+    onEscape: () => setTelemetryModalOpen(false),
+  })
   const [hostedUrlCopied, setHostedUrlCopied] = useState(false)
   const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
   const [hostedTicketCopied, setHostedTicketCopied] = useState(false)
@@ -2561,7 +2567,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
             if (e.target === e.currentTarget) setTelemetryModalOpen(false)
           }}
         >
-          <div className="zr-settings-modal">
+          <div ref={telemetryDialogRef} className="zr-settings-modal" tabIndex={-1}>
             <div className="zr-settings-modalHead">
               <span className="zr-settings-head-title">{t('settings.telemetry.previewTitle')}</span>
               <span style={{ flex: 1 }} />

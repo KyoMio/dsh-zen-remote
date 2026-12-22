@@ -10,6 +10,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { shareCardRemoteView, shareFailText, subscribeWhileOpen } from '../client-data/shares.ts'
 import type { SharesStore } from '../client-data/shares.ts'
+import { useFocusTrap } from './a11y/useFocusTrap.ts'
 import { workspaceTitleOf } from './compat/store.ts'
 import { agentPresetOf } from './compat/types.ts'
 import type { RenameResult, SessionId, UseJobs } from './compat/types.ts'
@@ -323,15 +324,22 @@ export function MobileSessionInfo({
       .catch(shareFailed)
   }, [shareData])
 
-  if (!open) return null
-
+  const sheetRef = useRef<HTMLDivElement>(null)
   // Rewind rather than flip the flag — see the one-direction rule in
   // history-nav.ts. Falls back to a plain close if the layer is gone (the
   // sheet was opened before this wiring existed, or pushState is unavailable).
-  const close = (): void => {
+  const close = useCallback((): void => {
     if (hasLayer(INFO_LAYER)) popLayer(INFO_LAYER)
     else setOpen(false)
-  }
+  }, [])
+
+  useFocusTrap(sheetRef, {
+    active: open,
+    onEscape: close,
+    escapeDisabled: busy,
+  })
+
+  if (!open) return null
 
   const run = async (action: () => Promise<void>): Promise<void> => {
     setBusy(true)
@@ -509,7 +517,14 @@ export function MobileSessionInfo({
         aria-label={t('infoClose')}
         onClick={close}
       />
-      <div data-mobile-nav="info-sheet" role="dialog" aria-modal="true">
+      <div
+        ref={sheetRef}
+        data-mobile-nav="info-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('sessionInfo')}
+        tabIndex={-1}
+      >
         <div data-mobile-nav="info-head">
           {tabs.length > 1 && (
             // Deliberately NOT role="tablist"/role="tab": readViewTabs()
