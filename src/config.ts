@@ -28,7 +28,7 @@
  * is specified to embed.
  */
 
-import { readFileSync, statSync, type BigIntStats } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { join } from 'node:path'
 import z from '@deepseek-ai/schemastery'
@@ -643,64 +643,21 @@ export function resolveConfig(
   return { values, sources }
 }
 
-interface CachedFileConfig {
-  mtimeNs: bigint
-  ctimeNs: bigint
-  size: bigint
-  ino: bigint
-  value: Record<string, unknown>
-}
-
-const FILE_CONFIG_CACHE_MAX = 16
-const fileConfigCache = new Map<string, CachedFileConfig>()
-
 /**
  * Read `<DSH_HOME>/lan-gate.config.json` (DSH_HOME defaulting to `~/.dsh`).
  * Missing file, unparsable JSON, or a non-object root (arrays included) all
  * yield `{}` — a broken file must degrade to defaults, never take the host
- * process down. Results are cached by file stat metadata so repeated ticks
- * skip re-reading and re-parsing an unchanged file. Never writes.
+ * process down. Never writes.
  * @param env - environment providing DSH_HOME; defaults to `process.env`.
  */
 export function readFileConfig(env: NodeJS.ProcessEnv = process.env): Record<string, unknown> {
-  const home = env.DSH_HOME ?? join(homedir(), '.dsh')
-  const filePath = join(home, 'lan-gate.config.json')
-  let stat: BigIntStats
   try {
-    stat = statSync(filePath, { bigint: true })
+    const home = env.DSH_HOME ?? join(homedir(), '.dsh')
+    const parsed: unknown = JSON.parse(readFileSync(join(home, 'lan-gate.config.json'), 'utf8'))
+    return asLayer(parsed)
   } catch {
-    fileConfigCache.delete(filePath)
     return {}
   }
-  const cached = fileConfigCache.get(filePath)
-  if (
-    cached !== undefined &&
-    cached.mtimeNs === stat.mtimeNs &&
-    cached.ctimeNs === stat.ctimeNs &&
-    cached.size === stat.size &&
-    cached.ino === stat.ino
-  ) {
-    return { ...cached.value }
-  }
-  let value: Record<string, unknown>
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(filePath, 'utf8'))
-    value = asLayer(parsed)
-  } catch {
-    value = {}
-  }
-  if (!fileConfigCache.has(filePath) && fileConfigCache.size >= FILE_CONFIG_CACHE_MAX) {
-    const oldest = fileConfigCache.keys().next().value
-    if (oldest !== undefined) fileConfigCache.delete(oldest)
-  }
-  fileConfigCache.set(filePath, {
-    mtimeNs: stat.mtimeNs,
-    ctimeNs: stat.ctimeNs,
-    size: stat.size,
-    ino: stat.ino,
-    value,
-  })
-  return { ...value }
 }
 
 /**

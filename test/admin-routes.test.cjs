@@ -19,6 +19,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { syncBuiltinESMExports } = require('node:module')
 const { request, startResetServer } = require('./util.cjs')
 
 const ADMIN_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'admin-routes.js')).href
@@ -825,6 +826,38 @@ test('POST unshare and unshare-all leave the table with reason manual', async ()
     assert.deepEqual(parts.store.list(), [])
     assert.deepEqual(reasons, [['s-1', 'manual'], ['s-2', 'manual']], 'both closes are manual server-side acts')
   } finally { await closeServer(server) }
+})
+
+test('POST unshare-all returns 500 persist-failed when the table cannot be persisted', async () => {
+  const parts = makeShareParts()
+  parts.store.share('s-1')
+  const { server, port } = await startShareServer(parts.options)
+  const realRenameSync = fs.renameSync
+  fs.renameSync = function failingRenameSync(src, dest) {
+    if (String(src).includes('shares.json.tmp.')) {
+      const error = new Error('simulated persistent rename failure')
+      error.code = 'EIO'
+      throw error
+    }
+    return realRenameSync(src, dest)
+  }
+  syncBuiltinESMExports()
+  try {
+    const res = await request(port, {
+      method: 'POST',
+      path: admin.ADMIN_SHARES_ROUTE,
+      headers: sameOrigin(port),
+      body: { action: 'unshare-all' },
+    })
+    assert.equal(res.status, 500, 'a persistently failed structural write must not report success')
+    assert.equal(JSON.parse(res.body).error.code, 'persist-failed')
+    assert.deepEqual(parts.store.list(), [], 'the in-memory table was still cleared')
+  } finally {
+    fs.renameSync = realRenameSync
+    syncBuiltinESMExports()
+    await closeServer(server)
+    parts.cleanup()
+  }
 })
 
 test('POST shares refuses unknown actions and missing session ids before touching the table', async () => {

@@ -43,6 +43,8 @@ export interface ShareStore {
   /** Remove every session from the table in a single persisted write,
    * emitting `unshared` events in deterministic order. Returns removed ids. */
   unshareAll(reason: UnshareReason): string[]
+  /** Last persistence failure, or undefined once a write succeeds. */
+  getLastWriteError?(): unknown
   /** Whether the session itself is in the table (inheritance NOT applied). */
   isShared(sessionId: string): boolean
   /** Whether the session is reachable for remote access: itself shared, or
@@ -114,6 +116,11 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
 
   let lastActivityFlushAt: number | undefined
   let activityDirty = false
+  let structuralDirty = false
+  let batchDepth = 0
+  let batchWriteNeeded = false
+  const pendingRemovals = new Set<string>()
+  const pendingAdds = new Set<string>()
 
   const listeners = new Set<(event: ShareEvent) => void>()
 
@@ -173,29 +180,93 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
     }
   }
 
-  function persist(fsync = true): void {
-    const fileSessions: Record<string, PersistedRow> = Object.create(null)
-    for (const [id, row] of sessions) {
-      fileSessions[id] = { sharedAt: row.sharedAt, lastActivityAt: row.lastActivityAt }
+  function persist(t?: number, structural = false, deferredStructural = false): void {
+    if (structural) structuralDirty = true
+    if (batchDepth > 0) {
+      batchWriteNeeded = true
+      return
     }
-    try {
-      writeStateFile(
-        file,
-        (current) => ({ ...current, version: FILE_VERSION, sessions: fileSessions }),
-        { fsync },
-      )
-      lastWriteError = undefined
-      activityDirty = false
-    } catch (error) {
-      lastWriteError = error
+    const write = (): boolean => {
+      try {
+        writeStateFile(file, (current) => {
+          if (!structural || deferredStructural) {
+            const nextSessions: Record<string, PersistedRow> = Object.create(null)
+            for (const [id, diskRow] of Object.entries(current.sessions ?? {})) {
+              if (!isPlainObject(diskRow)) continue
+              const { sharedAt, lastActivityAt } = diskRow
+              if (!isFiniteNumber(sharedAt) || !isFiniteNumber(lastActivityAt)) continue
+              if (deferredStructural && pendingRemovals.has(id)) continue
+              const memRow = sessions.get(id)
+              nextSessions[id] = {
+                sharedAt,
+                lastActivityAt: memRow === undefined ? lastActivityAt : Math.max(lastActivityAt, memRow.lastActivityAt),
+              }
+            }
+            if (deferredStructural) {
+              for (const id of pendingAdds) {
+                if (nextSessions[id] !== undefined) continue
+                const memRow = sessions.get(id)
+                if (memRow === undefined) continue
+                nextSessions[id] = { sharedAt: memRow.sharedAt, lastActivityAt: memRow.lastActivityAt }
+              }
+            }
+            return { ...current, version: FILE_VERSION, sessions: nextSessions }
+          }
+          const fileSessions: Record<string, PersistedRow> = Object.create(null)
+          for (const [id, row] of sessions) {
+            fileSessions[id] = { sharedAt: row.sharedAt, lastActivityAt: row.lastActivityAt }
+          }
+          return { ...current, version: FILE_VERSION, sessions: fileSessions }
+        })
+        lastWriteError = undefined
+        activityDirty = false
+        structuralDirty = false
+        if (structural) {
+          pendingRemovals.clear()
+          pendingAdds.clear()
+        }
+        lastActivityFlushAt = t ?? now()
+        return true
+      } catch (error) {
+        lastWriteError = error
+        return false
+      }
     }
+    if (write()) return
+    if (structural) write()
   }
 
   function flushActivity(t: number): void {
+    if (structuralDirty) {
+      persist(t, true, true)
+      return
+    }
     if (!activityDirty) return
     if (lastActivityFlushAt !== undefined && t - lastActivityFlushAt < ACTIVITY_FLUSH_INTERVAL_MS) return
-    lastActivityFlushAt = t
-    persist(false)
+    persist(t)
+  }
+
+  function removeBatch(targets: Array<[string, Row]>, reason: UnshareReason, t: number): string[] {
+    const removed: string[] = []
+    batchDepth += 1
+    try {
+      for (const [id, snapshotRow] of targets) {
+        if (sessions.get(id) !== snapshotRow) continue
+        sessions.delete(id)
+        pendingAdds.delete(id)
+        pendingRemovals.add(id)
+        batchWriteNeeded = true
+        removed.push(id)
+        emit({ type: 'unshared', sessionId: id, reason })
+      }
+    } finally {
+      batchDepth -= 1
+      if (batchDepth === 0 && batchWriteNeeded) {
+        batchWriteNeeded = false
+        persist(t, true)
+      }
+    }
+    return removed
   }
 
   const store: ShareStore = {
@@ -205,14 +276,14 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
       const t = now()
       const existing = sessions.get(sessionId)
       if (existing !== undefined) {
-        existing.lastActivityAt = t
-        lastActivityFlushAt = t
-        persist(true)
+        sessions.set(sessionId, { ...existing, lastActivityAt: t })
+        persist(t, true)
         return false
       }
       sessions.set(sessionId, { sharedAt: t, lastActivityAt: t, busy: false })
-      lastActivityFlushAt = t
-      persist(true)
+      pendingRemovals.delete(sessionId)
+      pendingAdds.add(sessionId)
+      persist(t, true)
       emit({ type: 'shared', sessionId })
       return true
     },
@@ -220,24 +291,21 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
     unshare(sessionId, reason) {
       if (!isValidId(sessionId) || !sessions.has(sessionId)) return false
       sessions.delete(sessionId)
-      lastActivityFlushAt = now()
-      persist(true)
+      pendingAdds.delete(sessionId)
+      pendingRemovals.add(sessionId)
+      persist(now(), true)
       emit({ type: 'unshared', sessionId, reason })
       return true
     },
 
     unshareAll(reason) {
-      if (sessions.size === 0) return []
-      const removed = [...sessions.entries()]
-        .sort((a, b) => a[1].sharedAt - b[1].sharedAt || (a[0] < b[0] ? -1 : 1))
-        .map(([id]) => id)
-      for (const id of removed) {
-        sessions.delete(id)
-        emit({ type: 'unshared', sessionId: id, reason })
+      if (sessions.size === 0) {
+        if (structuralDirty) persist(now(), true, true)
+        return []
       }
-      lastActivityFlushAt = now()
-      persist(true)
-      return removed
+      const targets = [...sessions.entries()]
+        .sort((a, b) => a[1].sharedAt - b[1].sharedAt || (a[0] < b[0] ? -1 : 1))
+      return removeBatch(targets, reason, now())
     },
 
     isShared(sessionId) {
@@ -289,22 +357,16 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
     sweep() {
       const t = now()
       const idleMs = idleHours * HOUR_MS
-      const expired: string[] = []
+      const targets: Array<[string, Row]> = []
       for (const [id, row] of sessions) {
-        if (!row.busy && t - row.lastActivityAt >= idleMs) expired.push(id)
+        if (!row.busy && t - row.lastActivityAt >= idleMs) targets.push([id, row])
       }
-      if (expired.length === 0) {
+      if (targets.length === 0) {
         flushActivity(t)
-        return expired
+        return []
       }
-      expired.sort()
-      for (const id of expired) {
-        sessions.delete(id)
-        emit({ type: 'unshared', sessionId: id, reason: 'idle' })
-      }
-      lastActivityFlushAt = t
-      persist(true)
-      return expired
+      targets.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+      return removeBatch(targets, 'idle', t)
     },
 
     remainingMs(sessionId) {
@@ -337,6 +399,10 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
       return () => {
         listeners.delete(listener)
       }
+    },
+
+    getLastWriteError() {
+      return lastWriteError
     },
   }
 

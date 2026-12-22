@@ -16,7 +16,6 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { syncBuiltinESMExports } = require('node:module')
 
 const CONFIG_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'config.js')).href
 const WRITER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'config-writer.js')).href
@@ -694,46 +693,4 @@ test('telemetryEnabled: default true, volatile, not a restart field, env only ha
   assert.equal(resolveConfig({ telemetryEnabled: 'bad' }, {}, {}).values.telemetryEnabled, true)
   assert.ok(!RESTART_FIELDS.includes('telemetryEnabled'))
   assert.equal(Config.dict.telemetryEnabled.meta?.volatile, true)
-})
-
-test('readFileConfig caches unchanged files by stat metadata and invalidates on change or removal', async () => {
-  const { readFileConfig } = await load()
-  await withTempHome(async (env) => {
-    const cfgPath = path.join(env.DSH_HOME, 'lan-gate.config.json')
-    fs.writeFileSync(cfgPath, JSON.stringify({ idleHours: 12, port: 4002 }))
-
-    const realReadFileSync = fs.readFileSync
-    let readCalls = 0
-    fs.readFileSync = function countedReadFileSync(p, options) {
-      if (p === cfgPath) readCalls += 1
-      return realReadFileSync(p, options)
-    }
-    syncBuiltinESMExports()
-    try {
-      const first = readFileConfig(env)
-      assert.deepEqual(first, { idleHours: 12, port: 4002 })
-      assert.equal(readCalls, 1, 'initial call reads the file')
-
-      // Mutating the returned object must not corrupt the cache.
-      first.idleHours = 999
-      const second = readFileConfig(env)
-      const third = readFileConfig(env)
-      assert.deepEqual(second, { idleHours: 12, port: 4002 })
-      assert.deepEqual(third, { idleHours: 12, port: 4002 })
-      assert.equal(readCalls, 1, 'repeated reads on an unchanged file hit the stat cache')
-
-      // Updating the file invalidates the cache.
-      fs.writeFileSync(cfgPath, JSON.stringify({ idleHours: 24, port: 4003, extra: true }))
-      assert.deepEqual(readFileConfig(env), { idleHours: 24, port: 4003, extra: true })
-      assert.equal(readCalls, 2, 'modified file triggers a fresh read')
-
-      // Removing the file evicts the cache and returns {}.
-      fs.unlinkSync(cfgPath)
-      assert.deepEqual(readFileConfig(env), {})
-      assert.equal(readCalls, 2, 'missing file returns {} without calling readFileSync')
-    } finally {
-      fs.readFileSync = realReadFileSync
-      syncBuiltinESMExports()
-    }
-  })
 })
