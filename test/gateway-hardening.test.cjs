@@ -34,7 +34,7 @@ const net = require('node:net')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { spawn } = require('node:child_process')
+const { spawn, spawnSync } = require('node:child_process')
 const { GATEWAY, REMOTE_HEADERS, startMockAuthTarget, startGateway, startGatewayAt, request, stopAll, pairDevice, pairDesktop } = require('./util.cjs')
 
 // The current gateway/target pair; tests run sequentially in this file, so
@@ -299,6 +299,146 @@ test('sequential: A finishes, B streams on the same socket — revoking B discon
   }
 })
 
+// Complete-line stdout parser for the orphan-guard harness: child_pid and the
+// listening port are accepted only from lines terminated by \n (or by end()),
+// so a chunk split inside a PID or port cannot capture a shorter stale value.
+function createGatewayOutputParser() {
+  let buffer = ''
+  let childPid = null
+  let listeningPort = null
+  const handleLine = (rawLine) => {
+    const line = rawLine.replace(/\r$/, '')
+    if (childPid === null) {
+      const m = /^\[spawner\] child_pid=(\d+)$/.exec(line)
+      if (m) {
+        const pid = Number(m[1])
+        if (Number.isInteger(pid) && pid > 0) childPid = pid
+      }
+    }
+    if (listeningPort === null) {
+      const m = /^\[lan-gate\] listening on \S+:(\d+)(?:\s|$)/.exec(line)
+      if (m) {
+        const port = Number(m[1])
+        if (Number.isInteger(port) && port > 0 && port <= 65535) listeningPort = port
+      }
+    }
+  }
+  const feed = (chunk) => {
+    buffer += String(chunk)
+    let newlineAt
+    while ((newlineAt = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, newlineAt)
+      buffer = buffer.slice(newlineAt + 1)
+      handleLine(line)
+    }
+  }
+  const end = () => {
+    if (buffer === '') return
+    const line = buffer
+    buffer = ''
+    handleLine(line)
+  }
+  return {
+    feed,
+    end,
+    childPid: () => childPid,
+    listeningPort: () => listeningPort,
+  }
+}
+
+function processExists(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (e) {
+    return !e || e.code !== 'ESRCH'
+  }
+}
+
+// A freed port means the gateway process is confirmed gone or the listening
+// socket actively refuses connections. Any other probe error is not release.
+function probePortRefused(port) {
+  return new Promise((resolve) => {
+    const probe = http.get({ host: '127.0.0.1', port, path: '/lan-gate/status', timeout: 500, agent: false }, (res) => {
+      res.resume()
+      resolve(false)
+    })
+    probe.on('error', (err) => resolve(Boolean(err && err.code === 'ECONNREFUSED')))
+    probe.on('timeout', () => { probe.destroy(); resolve(false) })
+  })
+}
+
+test('orphan guard: parentGone reacts to subreaper reparenting, EPERM, ESRCH, and invalid initial ppid', { timeout: 20000 }, () => {
+  const PROBE = [
+    "const { checkParentGone } = require(process.argv[1]);",
+    "const spy = () => { const calls = []; return { calls, kill: (pid, sig) => { calls.push([pid, sig]); } }; };",
+    "const subreaperSpy = spy();",
+    "const subreaper = checkParentGone({ initialPpid: 100, currentPpid: 200, kill: subreaperSpy.kill });",
+    "const ppidOneSpy = spy();",
+    "const ppidOne = checkParentGone({ initialPpid: 100, currentPpid: 1, kill: ppidOneSpy.kill });",
+    "const stableAliveSpy = spy();",
+    "const stableAlive = checkParentGone({ initialPpid: 100, currentPpid: 100, kill: stableAliveSpy.kill });",
+    "const stableEperm = checkParentGone({ initialPpid: 100, currentPpid: 100, kill: () => { throw Object.assign(new Error('denied'), { code: 'EPERM' }); } });",
+    "const stableEsrch = checkParentGone({ initialPpid: 100, currentPpid: 100, kill: () => { throw Object.assign(new Error('gone'), { code: 'ESRCH' }); } });",
+    "const invalidZeroSpy = spy();",
+    "const invalidZero = checkParentGone({ initialPpid: 0, currentPpid: 1, kill: invalidZeroSpy.kill });",
+    "const invalidNegativeSpy = spy();",
+    "const invalidNegative = checkParentGone({ initialPpid: -1, currentPpid: 1, kill: invalidNegativeSpy.kill });",
+    "const invalidNanSpy = spy();",
+    "const invalidNan = checkParentGone({ initialPpid: NaN, currentPpid: 100, kill: invalidNanSpy.kill });",
+    "process.stdout.write(JSON.stringify({",
+    "  subreaper, subreaperCalls: subreaperSpy.calls,",
+    "  ppidOne, ppidOneCalls: ppidOneSpy.calls,",
+    "  stableAlive, stableAliveCalls: stableAliveSpy.calls,",
+    "  stableEperm, stableEsrch,",
+    "  invalidZero, invalidZeroCalls: invalidZeroSpy.calls,",
+    "  invalidNegative, invalidNegativeCalls: invalidNegativeSpy.calls,",
+    "  invalidNan, invalidNanCalls: invalidNanSpy.calls,",
+    "}));",
+  ].join('\n')
+  const probe = spawnSync(process.execPath, ['-e', PROBE, GATEWAY], { encoding: 'utf8', timeout: 5000 })
+  assert.strictEqual(probe.status, 0, 'parentGone probe failed: ' + probe.stderr)
+  const r = JSON.parse(probe.stdout)
+  assert.strictEqual(r.subreaper, true, 'a new non-1 subreaper PPID means the original parent is gone')
+  assert.deepStrictEqual(r.subreaperCalls, [], 'the subreaper reparent case must return true without probing the initial pid')
+  assert.strictEqual(r.ppidOne, true, 'reparenting to pid 1 means the parent is gone')
+  assert.deepStrictEqual(r.ppidOneCalls, [], 'the pid-1 reparent case must return true without probing the initial pid')
+  assert.strictEqual(r.stableAlive, false, 'a stable PPID with a live parent is not orphaned')
+  assert.deepStrictEqual(r.stableAliveCalls, [[100, 0]], 'the live stable-parent case probes the parent pid exactly once')
+  assert.strictEqual(r.stableEperm, false, 'EPERM means the parent still exists, so not orphaned')
+  assert.strictEqual(r.stableEsrch, true, 'ESRCH means the parent is dead, so orphaned')
+  assert.strictEqual(r.invalidZero, false, 'a non-positive initial ppid is never treated as gone')
+  assert.deepStrictEqual(r.invalidZeroCalls, [], 'an initial ppid of 0 is never probed')
+  assert.strictEqual(r.invalidNegative, false, 'a negative initial ppid is never treated as gone')
+  assert.deepStrictEqual(r.invalidNegativeCalls, [], 'a negative initial ppid is never probed')
+  assert.strictEqual(r.invalidNan, false, 'a NaN initial ppid is never treated as gone')
+  assert.deepStrictEqual(r.invalidNanCalls, [], 'a NaN initial ppid is never probed')
+})
+
+test('orphan guard parser: split child_pid stdout chunks wait for a complete line', () => {
+  const parser = createGatewayOutputParser()
+  parser.feed('[spawner] child_pid=123')
+  assert.strictEqual(parser.childPid(), null, 'a chunk ending inside the digits must not capture 123')
+  parser.feed('45\n')
+  assert.strictEqual(parser.childPid(), 12345, 'the complete line resolves to 12345, not 123')
+
+  const trailing = createGatewayOutputParser()
+  trailing.feed('[spawner] child_pid=777')
+  assert.strictEqual(trailing.childPid(), null, 'an unterminated tail waits for stream close')
+  trailing.end()
+  assert.strictEqual(trailing.childPid(), 777, 'the trailing line is parsed when the stream ends')
+
+  const listening = createGatewayOutputParser()
+  listening.feed('[lan-gate] listening on 127.0.0.1:308')
+  assert.strictEqual(listening.listeningPort(), null, 'a split listening line must not yield a partial port')
+  listening.feed('8 -> 127.0.0.1:9 (pwa=on, auth=pairing)\n')
+  assert.strictEqual(listening.listeningPort(), 3088, 'the complete listening line yields the real port')
+
+  const invalid = createGatewayOutputParser()
+  invalid.feed('[lan-gate] listening on 127.0.0.1:0 -> 127.0.0.1:9 (pwa=on, auth=pairing)\n')
+  assert.strictEqual(invalid.listeningPort(), null, 'port 0 is not a valid listening port')
+})
+
 // The gateway must notice its parent died (crash / kill -9 — no SIGTERM
 // reaches the child) and exit on its own instead of squatting on the port.
 // A throwaway intermediary plays the parent: it spawns the gateway, the test
@@ -307,6 +447,7 @@ test('orphan guard: a gateway whose parent died exits within a few seconds', { t
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-orphan-'))
   const SPAWNER = 'const { spawn } = require("node:child_process");' +
     'const c = spawn(process.execPath, [process.env.GW], { env: process.env, stdio: ["ignore", "pipe", "pipe"] });' +
+    'if (c.pid) process.stdout.write("[spawner] child_pid=" + c.pid + "\\n");' +
     'c.stdout.on("data", (d) => process.stdout.write(d)); c.stderr.on("data", (d) => process.stderr.write(d));' +
     'c.on("exit", () => process.exit(0))'
   const dummyTarget = net.createServer(() => {})
@@ -318,20 +459,42 @@ test('orphan guard: a gateway whose parent died exits within a few seconds', { t
       GW: GATEWAY,
       DSH_HOME: home,
       LAN_GATE_PORT: '0',
+      LAN_GATE_HOST: '127.0.0.1',
       LAN_GATE_TARGET_PORT: String(dummyTarget.address().port),
       LAN_GATE_ORPHAN_CHECK_MS: '80',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
-  t.after(() => { try { parent.kill('SIGKILL') } catch (e) {} })
   let out = ''
-  parent.stdout.on('data', (d) => { out += d })
+  let grandchildPid = null
+  let freed = false
+  let parentCleaned = false
+  let grandchildCleaned = false
+  const parser = createGatewayOutputParser()
+  const syncParsed = () => {
+    if (grandchildPid === null) grandchildPid = parser.childPid()
+  }
+  const killParent = () => {
+    if (parentCleaned) return
+    parentCleaned = true
+    try { parent.kill('SIGKILL') } catch (e) {}
+  }
+  const cleanupGrandchild = () => {
+    if (freed || grandchildCleaned || !grandchildPid) return
+    grandchildCleaned = true
+    try { process.kill(grandchildPid, 'SIGKILL') } catch (e) {}
+  }
+  t.after(() => { killParent(); cleanupGrandchild() })
+  parent.stdout.on('data', (d) => { out += d; parser.feed(d); syncParsed() })
   parent.stderr.on('data', (d) => { out += d })
+  parent.stdout.on('end', () => { parser.end(); syncParsed() })
+  parent.on('close', () => { parser.end(); syncParsed() })
   try {
     let timer
     await new Promise((resolve, reject) => {
       const check = () => {
-        if (out.includes('[lan-gate] listening')) {
+        syncParsed()
+        if (parser.listeningPort() !== null) {
           clearTimeout(timer)
           parent.stdout.off('data', check)
           parent.stderr.off('data', check)
@@ -348,26 +511,20 @@ test('orphan guard: a gateway whose parent died exits within a few seconds', { t
       parent.stderr.on('data', check)
       check()
     })
-    const listened = out.match(/listening on \S+:(\d+)/)
-    assert.ok(listened, 'the listening line names the port: ' + out)
-    const livePort = Number(listened[1])
-    parent.kill('SIGKILL') // the crash: no SIGTERM reaches the gateway
+    syncParsed()
+    assert.ok(grandchildPid, 'spawner reported grandchild pid: ' + out)
+    const livePort = parser.listeningPort()
+    assert.ok(Number.isInteger(livePort) && livePort > 0 && livePort <= 65535, 'the listening line names a valid port: ' + out)
+    killParent() // the crash: no SIGTERM reaches the gateway
     const deadline = Date.now() + 5000
-    let freed = false
     while (Date.now() < deadline && !freed) {
       await new Promise((r) => setTimeout(r, 40))
-      freed = await new Promise((resolve) => {
-        const probe = http.get({ host: '127.0.0.1', port: livePort, path: '/lan-gate/status', timeout: 500 }, (res) => {
-          res.resume()
-          resolve(false)
-        })
-        probe.on('error', () => resolve(true))
-        probe.on('timeout', () => { probe.destroy(); resolve(false) })
-      })
+      freed = !processExists(grandchildPid) || await probePortRefused(livePort)
     }
-    assert.strictEqual(freed, true, 'the orphaned gateway gave the port back on its own\n--- gateway output ---\n' + out)
+    assert.strictEqual(freed, true, 'the orphaned gateway exited on its own or refused connections on port ' + livePort + '\n--- gateway output ---\n' + out)
   } finally {
-    try { parent.kill('SIGKILL') } catch (e) {}
+    killParent()
+    cleanupGrandchild()
     try { fs.rmSync(home, { recursive: true, force: true }) } catch (e) {}
   }
 })

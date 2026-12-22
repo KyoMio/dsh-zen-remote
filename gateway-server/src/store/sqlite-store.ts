@@ -147,6 +147,7 @@ CREATE TABLE IF NOT EXISTS network_members (
   name TEXT,
   note TEXT,
   pwa_subdomain TEXT,
+  hosted_route_id TEXT,
   status TEXT NOT NULL CHECK (status IN ('pending','authorized','paused','mismatch','revoked')),
   public_key_hex TEXT NOT NULL,
   candidate_public_key_hex TEXT,
@@ -292,7 +293,12 @@ export class SqliteStore implements GatewayStore {
     if (!memberColumns.some((column) => column.name === 'pwa_subdomain')) {
       this.db.exec('ALTER TABLE network_members ADD COLUMN pwa_subdomain TEXT');
     }
+    if (!memberColumns.some((column) => column.name === 'hosted_route_id')) {
+      this.db.exec('ALTER TABLE network_members ADD COLUMN hosted_route_id TEXT');
+    }
+    this.backfillHostedRouteIds();
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_members_pwa_subdomain ON network_members(pwa_subdomain) WHERE pwa_subdomain IS NOT NULL');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_members_hosted_route_id ON network_members(hosted_route_id)');
     // 无 seed 的重开也做缺键补齐 + 默认组兜底（INSERT OR IGNORE 不会覆盖已有值）
     this.seedSettings(options.seed ?? {});
   }
@@ -311,6 +317,23 @@ export class SqliteStore implements GatewayStore {
     if (!present.has('email_verified_at')) {
       this.db.exec('ALTER TABLE users ADD COLUMN email_verified_at TEXT');
     }
+  }
+
+  private backfillHostedRouteIds(): void {
+    const missing = this.db
+      .prepare('SELECT network_id, node_id FROM network_members WHERE hosted_route_id IS NULL')
+      .all() as Row[];
+    if (missing.length === 0) return;
+    this.tx(() => {
+      const update = this.db.prepare(
+        'UPDATE network_members SET hosted_route_id = ? WHERE network_id = ? AND node_id = ? AND hosted_route_id IS NULL',
+      );
+      for (const row of missing) {
+        const networkId = str(row.network_id);
+        const nodeId = str(row.node_id);
+        update.run(deriveHostedRouteId(networkId, nodeId), networkId, nodeId);
+      }
+    });
   }
 
   /** 旧库平滑迁移：networks 缺列即补（peer-network-switch T3 新增 RTT 上限） */
@@ -1236,15 +1259,17 @@ export class SqliteStore implements GatewayStore {
             )
             .run(nextStatus, input.publicKeyHex, nowIso(), deviceRole, input.networkId, input.nodeId);
         } else {
+          const hostedRouteId = deriveHostedRouteId(input.networkId, input.nodeId);
           this.db
             .prepare(
-              'INSERT INTO network_members (network_id, node_id, name, note, status, public_key_hex, candidate_public_key_hex, nat_type, created_at, device_role) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)',
+              'INSERT INTO network_members (network_id, node_id, name, note, hosted_route_id, status, public_key_hex, candidate_public_key_hex, nat_type, created_at, device_role) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)',
             )
             .run(
               input.networkId,
               input.nodeId,
               input.name ?? null,
               input.note ?? null,
+              hostedRouteId,
               nextStatus,
               input.publicKeyHex,
               'unknown',
@@ -1355,15 +1380,6 @@ export class SqliteStore implements GatewayStore {
     };
   }
 
-  private findPwaLookupByRouteId(rows: Row[], targetRouteId: string): PwaMemberLookup | null {
-    for (const row of rows) {
-      if (deriveHostedRouteId(str(row.network_id), str(row.node_id)) === targetRouteId) {
-        return this.mapPwaLookup(row);
-      }
-    }
-    return null;
-  }
-
   async findMemberByPwaLabel(label: string): Promise<PwaMemberLookup | null> {
     const normalized = label.trim().toLowerCase();
     if (normalized.length === 0) return null;
@@ -1377,19 +1393,23 @@ export class SqliteStore implements GatewayStore {
     }
     const autoMatch = /^d-([a-f0-9]{16})$/.exec(normalized);
     if (autoMatch === null) return null;
-    const candidates = this.db
-      .prepare("SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked' AND pwa_subdomain IS NULL")
-      .all() as Row[];
-    return this.findPwaLookupByRouteId(candidates, autoMatch[1] as string);
+    const row = this.db
+      .prepare(
+        "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = ? AND status <> 'revoked' AND pwa_subdomain IS NULL LIMIT 1",
+      )
+      .get(autoMatch[1] as string) as Row | undefined;
+    return row !== undefined ? this.mapPwaLookup(row) : null;
   }
 
   async findMemberByHostedRouteId(routeId: string): Promise<PwaMemberLookup | null> {
     const normalized = routeId.trim().toLowerCase();
     if (!/^[a-f0-9]{16}$/.test(normalized)) return null;
-    const rows = this.db
-      .prepare("SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked'")
-      .all() as Row[];
-    return this.findPwaLookupByRouteId(rows, normalized);
+    const row = this.db
+      .prepare(
+        "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = ? AND status <> 'revoked' LIMIT 1",
+      )
+      .get(normalized) as Row | undefined;
+    return row !== undefined ? this.mapPwaLookup(row) : null;
   }
 
   async removeMember(networkId: string, nodeId: string): Promise<void> {
