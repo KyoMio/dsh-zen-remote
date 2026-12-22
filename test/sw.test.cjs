@@ -27,11 +27,12 @@ const ORIGIN = 'https://x.test'
 function loadSw(fetchImpl, opts) {
   const o = opts || {}
   const listeners = {}
-  const cacheStores = new Map()
+  const cacheStores = o.cacheStores || new Map()
   const keyOf = (reqOrKey) => (typeof reqOrKey === 'string' ? reqOrKey : reqOrKey.url)
   const putCalls = []
   const caches = {
     open: async (name) => {
+      if (o.openHook) await o.openHook(name)
       if (!cacheStores.has(name)) cacheStores.set(name, new Map())
       const store = cacheStores.get(name)
       return {
@@ -46,6 +47,7 @@ function loadSw(fetchImpl, opts) {
         },
         put: async (reqOrKey, res) => {
           putCalls.push(keyOf(reqOrKey))
+          if (o.putHook) await o.putHook(name, keyOf(reqOrKey), res)
           if (o.failNavWrite && keyOf(reqOrKey) === '/__dsh_app_shell__') throw new Error('quota')
           if (o.beforeNavWrite && keyOf(reqOrKey) === '/__dsh_app_shell__') await o.beforeNavWrite()
           if (o.putHangs) return new Promise(() => {})
@@ -5540,6 +5542,996 @@ test('sw: content-hash cache reuses unchanged plugins and package chunks across 
   assert.strictEqual(revokedCombo.status, 401)
   assert.ok(swAuth.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'explicit 401 on /lan-gate/plugin-hashes broadcasts auth-lost')
   assert.strictEqual(swAuth.cacheStores.has('dsh-mobile-pwa-plugins-v1'), false, 'explicit 401 purges PLUGIN_CACHE')
+})
+
+test('pushsubscriptionchange re-subscribes with current applicationServerKey and posts to /pwa/push/subscribe', async () => {
+  const posted = []
+  const subscribeCalls = []
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') {
+      return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    return new Response('', { status: 404 })
+  })
+  const origFetch = sw.context.fetch
+  sw.context.fetch = async (url, init) => {
+    posted.push({ url, method: init && init.method, body: init && init.body ? JSON.parse(init.body) : null })
+    return origFetch(url, init)
+  }
+  sw.context.self.registration = {
+    pushManager: {
+      subscribe: async (opts) => {
+        subscribeCalls.push(opts)
+        return {
+          toJSON: () => ({ endpoint: 'https://push.example.test/renewed-1', keys: { p256dh: 'p1', auth: 'a1' } })
+        }
+      }
+    }
+  }
+
+  // Case 1: falls back to oldSubscription.options.applicationServerKey when no cached VAPID key exists
+  const oldKey = new Uint8Array([1, 2, 3, 4]).buffer
+  const waits1 = []
+  sw.listeners.pushsubscriptionchange({
+    oldSubscription: { options: { applicationServerKey: oldKey } },
+    waitUntil: (p) => waits1.push(p)
+  })
+  await Promise.all(waits1)
+  assert.strictEqual(subscribeCalls.length, 1)
+  assert.strictEqual(subscribeCalls[0].userVisibleOnly, true)
+  assert.strictEqual(subscribeCalls[0].applicationServerKey, oldKey)
+  assert.strictEqual(posted.length, 1)
+  assert.strictEqual(posted[0].url, '/pwa/push/subscribe')
+  assert.strictEqual(posted[0].method, 'POST')
+  assert.strictEqual(posted[0].body.subscription.endpoint, 'https://push.example.test/renewed-1')
+
+  // Case 2: uses current VAPID key pushed from client even when oldSubscription is absent
+  const msgWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA' },
+    waitUntil: (p) => msgWaits.push(p)
+  })
+  await Promise.all(msgWaits)
+  const waits2 = []
+  sw.listeners.pushsubscriptionchange({
+    oldSubscription: null,
+    waitUntil: (p) => waits2.push(p)
+  })
+  await Promise.all(waits2)
+  assert.strictEqual(subscribeCalls.length, 2)
+  assert.deepStrictEqual(Array.from(subscribeCalls[1].applicationServerKey), [1, 2, 3, 4])
+  assert.strictEqual(posted.length, 2)
+  assert.strictEqual(posted[1].url, '/pwa/push/subscribe')
+})
+
+test('push and notificationclick preserve sessionId/url, focus + postMessage without client.navigate, and sanitize open redirects', async () => {
+  const shown = []
+  const opened = []
+  let navigateCalls = 0
+  let focusCalls = 0
+  const postedToClient = []
+  let activeClients = [{
+    focus: async () => { focusCalls += 1 },
+    navigate: () => { navigateCalls += 1 },
+    postMessage: (m) => { postedToClient.push(m) }
+  }]
+
+  const sw = loadSw(async () => new Response('', { status: 200 }), {
+    matchAllHook: async () => activeClients
+  })
+  sw.context.self.registration = {
+    showNotification: async (title, options) => { shown.push({ title, options }) }
+  }
+  sw.context.self.clients.openWindow = async (url) => { opened.push(url); return {} }
+
+  // push event preserves tag, sessionId, and relative same-origin url
+  const pushWaits = []
+  sw.listeners.push({
+    data: {
+      json: () => ({
+        title: 'DSH needs approval',
+        body: 'bash needs approval',
+        tag: 'dsh-approval-sess-42',
+        data: { sessionId: 'sess-42', url: '/?session=sess-42' }
+      })
+    },
+    waitUntil: (p) => pushWaits.push(p)
+  })
+  await Promise.all(pushWaits)
+  assert.strictEqual(shown.length, 1)
+  assert.strictEqual(shown[0].options.tag, 'dsh-approval-sess-42')
+  assert.deepStrictEqual({ ...shown[0].options.data }, { url: '/?session=sess-42', sessionId: 'sess-42' })
+
+  // notificationclick with an open window focuses + postMessages without calling client.navigate
+  let closed = false
+  const clickWaits1 = []
+  sw.listeners.notificationclick({
+    notification: {
+      close: () => { closed = true },
+      data: shown[0].options.data
+    },
+    waitUntil: (p) => clickWaits1.push(p)
+  })
+  await Promise.all(clickWaits1)
+  assert.strictEqual(closed, true)
+  assert.strictEqual(focusCalls, 1)
+  assert.strictEqual(navigateCalls, 0, 'notificationclick must not call client.navigate on open windows')
+  assert.strictEqual(opened.length, 0, 'notificationclick must not call openWindow when a window is open')
+  assert.deepStrictEqual(postedToClient.map((m) => ({ ...m })), [{
+    type: 'dsh-pwa-notification-click',
+    sessionId: 'sess-42',
+    url: '/?session=sess-42'
+  }])
+
+  // notificationclick with no open window falls back to openWindow and blocks open redirects
+  activeClients = []
+  const clickWaits2 = []
+  sw.listeners.notificationclick({
+    notification: {
+      close: () => {},
+      data: { sessionId: 'sess-99', url: '/?session=sess-99' }
+    },
+    waitUntil: (p) => clickWaits2.push(p)
+  })
+  await Promise.all(clickWaits2)
+  assert.deepStrictEqual(opened, ['/?session=sess-99'])
+
+  const clickWaits3 = []
+  sw.listeners.notificationclick({
+    notification: {
+      close: () => {},
+      data: { url: 'https://evil.example/phish' }
+    },
+    waitUntil: (p) => clickWaits3.push(p)
+  })
+  await Promise.all(clickWaits3)
+  assert.deepStrictEqual(opened, ['/?session=sess-99', '/'])
+
+  const clickWaits4 = []
+  sw.listeners.notificationclick({
+    notification: {
+      close: () => {},
+      data: { url: '//evil.example/phish' }
+    },
+    waitUntil: (p) => clickWaits4.push(p)
+  })
+  await Promise.all(clickWaits4)
+  assert.deepStrictEqual(opened, ['/?session=sess-99', '/', '/'])
+})
+
+test('pushsubscriptionchange skips subscribe without a VAPID key, and 401/403 triggers auth-lost + unsubscribe', async () => {
+  const subscribeCalls = []
+  let unsubscribeCalls = 0
+  const posted = []
+  let status = 200
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') {
+      return new Response(JSON.stringify({ ok: false, reason: 'device-revoked' }), {
+        status,
+        headers: { 'Content-Type': 'application/json' }
+      })
+    }
+    return new Response('', { status: 404 })
+  })
+  const origFetch = sw.context.fetch
+  sw.context.fetch = async (url, init) => {
+    posted.push({ url, method: init && init.method })
+    return origFetch(url, init)
+  }
+  sw.context.self.registration = {
+    pushManager: {
+      subscribe: async (opts) => {
+        subscribeCalls.push(opts)
+        return {
+          toJSON: () => ({ endpoint: 'https://push.example.test/renewed-2', keys: { p256dh: 'p2', auth: 'a2' } }),
+          unsubscribe: async () => { unsubscribeCalls += 1; return true }
+        }
+      }
+    }
+  }
+
+  // No cached VAPID key and no oldSubscription key => no subscribe attempt
+  const waits1 = []
+  sw.listeners.pushsubscriptionchange({
+    oldSubscription: null,
+    waitUntil: (p) => waits1.push(p)
+  })
+  await Promise.all(waits1)
+  assert.strictEqual(subscribeCalls.length, 0, 'empty VAPID key must skip subscribe')
+  assert.strictEqual(posted.length, 0)
+
+  // Subscribe then 401 => notifyAuthLost + unsubscribe, cached VAPID cleared
+  const msgWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA' },
+    waitUntil: (p) => msgWaits.push(p)
+  })
+  await Promise.all(msgWaits)
+  status = 401
+  const waits2 = []
+  sw.listeners.pushsubscriptionchange({
+    oldSubscription: null,
+    waitUntil: (p) => waits2.push(p)
+  })
+  await Promise.all(waits2)
+  assert.strictEqual(subscribeCalls.length, 1)
+  assert.strictEqual(unsubscribeCalls, 1, 'revoked subscription unsubscribes')
+  assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), '401 broadcasts auth-lost')
+  assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-meta-v1') ? (await sw.cacheStores.get('dsh-mobile-pwa-meta-v1').has('/__dsh_pwa_vapid.json')) : false, false, 'VAPID key removed from META_CACHE')
+
+  // 403 device-revoked also triggers auth-lost
+  const authLostBefore = sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length
+  sw.context.self.registration.pushManager.subscribe = async (opts) => {
+    subscribeCalls.push(opts)
+    return {
+      toJSON: () => ({ endpoint: 'https://push.example.test/renewed-3', keys: { p256dh: 'p3', auth: 'a3' } }),
+      unsubscribe: async () => { unsubscribeCalls += 1; return true }
+    }
+  }
+  status = 403
+  const msgWaits2 = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA' },
+    waitUntil: (p) => msgWaits2.push(p)
+  })
+  await Promise.all(msgWaits2)
+  const waits3 = []
+  sw.listeners.pushsubscriptionchange({
+    oldSubscription: null,
+    waitUntil: (p) => waits3.push(p)
+  })
+  await Promise.all(waits3)
+  assert.ok(
+    sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length > authLostBefore,
+    '403 device-revoked broadcasts auth-lost'
+  )
+  assert.strictEqual(unsubscribeCalls, 2, '403 revoked subscription unsubscribes')
+})
+
+test('notifyAuthLost clears cached VAPID key and META_CACHE VAPID_KEY but keeps META_KEY', async () => {
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/?__dsh_pwa_retry=1') {
+      return new Response('unauthorized', { status: 401, headers: { 'Content-Type': 'text/plain' } })
+    }
+    return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
+  })
+  const meta = await sw.caches.open('dsh-mobile-pwa-meta-v1')
+  await meta.put('/__dsh_pwa_vapid.json', new Response(JSON.stringify({ vapid: 'AQIDBA' }), { headers: { 'Content-Type': 'application/json' } }))
+  await meta.put('/__dsh_pwa_meta.json', new Response(JSON.stringify({ statusUrl: 'https://s.example/x' }), { headers: { 'Content-Type': 'application/json' } }))
+  const msgWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA' },
+    waitUntil: (p) => msgWaits.push(p)
+  })
+  await Promise.all(msgWaits)
+  const metaStore = sw.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  assert.ok(metaStore.has('/__dsh_pwa_vapid.json'))
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/?__dsh_pwa_retry=1', mode: 'navigate' }).waitUntilDone()
+  assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'))
+  assert.strictEqual(metaStore.has('/__dsh_pwa_vapid.json'), false, 'VAPID_KEY deleted from META_CACHE')
+  assert.strictEqual(metaStore.has('/__dsh_pwa_meta.json'), true, 'META_KEY retained')
+})
+
+test('MF-3a: blocked old VAPID put, auth loss and new key B leave B persisted and in memory', async () => {
+  let releasePutA
+  let putAStartedResolve
+  const putAStarted = new Promise((resolve) => { putAStartedResolve = resolve })
+  const putAGate = new Promise((resolve) => { releasePutA = resolve })
+  const sw = loadSw(async () => new Response('', { status: 404 }), {
+    putHook: async (name, key, res) => {
+      if (name === 'dsh-mobile-pwa-meta-v1' && key === '/__dsh_pwa_vapid.json') {
+        const body = await res.clone().json().catch(() => ({}))
+        if (body.vapid === 'AQIDBA') {
+          putAStartedResolve()
+          await putAGate
+        }
+      }
+    }
+  })
+  const metaBefore = await sw.caches.open('dsh-mobile-pwa-meta-v1')
+  await metaBefore.put('/__dsh_pwa_meta.json', new Response(JSON.stringify({ statusUrl: 'https://old.example/x' }), { headers: { 'Content-Type': 'application/json' } }))
+  const waitsA = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA' },
+    waitUntil: (p) => waitsA.push(p)
+  })
+  await putAStarted
+  const authPromise = sw.context.notifyAuthLost()
+  await new Promise((resolve) => setImmediate(resolve))
+  const waitsB = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'BAUGBw' },
+    waitUntil: (p) => waitsB.push(p)
+  })
+  releasePutA()
+  await Promise.all([authPromise, ...waitsA, ...waitsB])
+  const metaStore = sw.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  const stored = metaStore.get('/__dsh_pwa_vapid.json')
+  assert.ok(stored, 'new key B is present after blocked old write A finishes')
+  assert.strictEqual((await stored.clone().json()).vapid, 'BAUGBw', 'persisted cache holds B, not A')
+  assert.strictEqual(metaStore.has('/__dsh_pwa_meta.json'), true, 'META_KEY survives')
+  assert.strictEqual(sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length, 0, 'stale auth-lost does not broadcast after B write')
+  const swRenew = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    return new Response('', { status: 404 })
+  })
+  const renewStore = await swRenew.caches.open('dsh-mobile-pwa-meta-v1')
+  await renewStore.put('/__dsh_pwa_vapid.json', new Response(JSON.stringify({ vapid: 'BAUGBw' }), { headers: { 'Content-Type': 'application/json' } }))
+  const subscribed = []
+  swRenew.context.self.registration = {
+    pushManager: {
+      subscribe: async (opts) => {
+        subscribed.push(Array.from(opts.applicationServerKey))
+        return { toJSON: () => ({ endpoint: 'https://push.example.test/renewed-b', keys: { p256dh: 'p', auth: 'a' } }) }
+      }
+    }
+  }
+  const origRenewFetch = swRenew.context.fetch
+  swRenew.context.fetch = async (url, init) => {
+    if (String(url).includes('/pwa/push/subscribe')) return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    return origRenewFetch(url, init)
+  }
+  const waitsRenew = []
+  swRenew.listeners.pushsubscriptionchange({ oldSubscription: null, until: (p) => waitsRenew.push(p), waitUntil: (p) => waitsRenew.push(p) })
+  await Promise.all(waitsRenew)
+  assert.deepStrictEqual(subscribed, [[4, 5, 6, 7]], 'renewal after race uses key B bytes')
+})
+
+test('MF-3b: openHook blocked delete and matchHook blocked old read cannot revive VAPID A', async () => {
+  let releaseDelete
+  let deleteStartedResolve
+  const deleteStarted = new Promise((resolve) => { deleteStartedResolve = resolve })
+  const deleteGate = new Promise((resolve) => { releaseDelete = resolve })
+  let blockOpen = false
+  const swOpen = loadSw(async () => new Response('', { status: 404 }), {
+    openHook: async (name) => {
+      if (name === 'dsh-mobile-pwa-meta-v1' && blockOpen) {
+        blockOpen = false
+        deleteStartedResolve()
+        await deleteGate
+      }
+    }
+  })
+  const seededA = await swOpen.caches.open('dsh-mobile-pwa-meta-v1')
+  await seededA.put('/__dsh_pwa_vapid.json', new Response(JSON.stringify({ vapid: 'AQIDBA' }), { headers: { 'Content-Type': 'application/json' } }))
+  blockOpen = true
+  const authLostWork = swOpen.context.notifyAuthLost()
+  await deleteStarted
+  let openSubCalls = 0
+  swOpen.context.self.registration = {
+    pushManager: { subscribe: async () => { openSubCalls += 1; return { toJSON: () => ({ endpoint: 'https://push.example.test/open-stale' }) } } }
+  }
+  const openWaits = []
+  swOpen.listeners.pushsubscriptionchange({ oldSubscription: null, waitUntil: (p) => openWaits.push(p) })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.strictEqual(openSubCalls, 0, 'openHook blocked destroy prevents subscribe from reading old key')
+  releaseDelete()
+  await authLostWork
+  await Promise.all(openWaits)
+  assert.strictEqual(openSubCalls, 0, 'old key remains unavailable after delete completes')
+  assert.strictEqual(swOpen.cacheStores.get('dsh-mobile-pwa-meta-v1').has('/__dsh_pwa_vapid.json'), false)
+
+  let releaseMatch
+  let matchStartedResolve
+  const matchStarted = new Promise((resolve) => { matchStartedResolve = resolve })
+  const matchGate = new Promise((resolve) => { releaseMatch = resolve })
+  const swRead = loadSw(async () => new Response('', { status: 404 }), {
+    matchHook: async (name, key, store) => {
+      if (name === 'dsh-mobile-pwa-meta-v1' && key === '/__dsh_pwa_vapid.json') {
+        const stored = store.get(key)
+        matchStartedResolve()
+        await matchGate
+        return stored instanceof Response ? stored.clone() : stored
+      }
+    }
+  })
+  const seededRead = await swRead.caches.open('dsh-mobile-pwa-meta-v1')
+  await seededRead.put('/__dsh_pwa_vapid.json', new Response(JSON.stringify({ vapid: 'AQIDBA' }), { headers: { 'Content-Type': 'application/json' } }))
+  let readSubCalls = 0
+  swRead.context.self.registration = {
+    pushManager: { subscribe: async () => { readSubCalls += 1; return { toJSON: () => ({ endpoint: 'https://push.example.test/read-stale' }) } } }
+  }
+  const readWaits = []
+  swRead.listeners.pushsubscriptionchange({ oldSubscription: null, waitUntil: (p) => readWaits.push(p) })
+  await matchStarted
+  const msgWaits = []
+  swRead.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'BAUGBw' },
+    waitUntil: (p) => msgWaits.push(p)
+  })
+  await new Promise((resolve) => setImmediate(resolve))
+  releaseMatch()
+  await Promise.all([...readWaits, ...msgWaits])
+  assert.strictEqual(readSubCalls, 0, 'blocked old read returns null after generation changes to B')
+  const readStore = swRead.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  assert.strictEqual((await readStore.get('/__dsh_pwa_vapid.json').clone().json()).vapid, 'BAUGBw', 'new key B stays in cache')
+})
+
+test('MF-3c: delayed 401 from old VAPID generation and blocked auth-loss cleanup never damage new key B', async () => {
+  let releaseFirstFetch
+  let firstFetchStartedResolve
+  const firstFetchStarted = new Promise((resolve) => { firstFetchStartedResolve = resolve })
+  const firstFetchGate = new Promise((resolve) => { releaseFirstFetch = resolve })
+  let postCalls = 0
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') {
+      postCalls += 1
+      if (postCalls === 1) {
+        firstFetchStartedResolve()
+        await firstFetchGate
+        return new Response('stale-unauthorized', { status: 401 })
+      }
+      return new Response('revoked', { status: 401 })
+    }
+    return new Response('', { status: 404 })
+  })
+  let firstUnsubscribed = 0
+  const subA = {
+    toJSON: () => ({ endpoint: 'https://push.example.test/old-gen', keys: { p256dh: 'old', auth: 'old' } }),
+    unsubscribe: async () => { firstUnsubscribed += 1; return true }
+  }
+  const waitsA = []
+  sw.listeners.pushsubscriptionchange({ newSubscription: subA, waitUntil: (p) => waitsA.push(p) })
+  await firstFetchStarted
+  const msgWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'BAUGBw' },
+    waitUntil: (p) => msgWaits.push(p)
+  })
+  await Promise.all(msgWaits)
+  const metaStore = sw.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  assert.strictEqual((await metaStore.get('/__dsh_pwa_vapid.json').clone().json()).vapid, 'BAUGBw')
+  const authBefore = sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length
+  releaseFirstFetch()
+  await Promise.all(waitsA)
+  assert.strictEqual(sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length, authBefore, 'new key write suppresses old 401 auth-lost')
+  assert.strictEqual(firstUnsubscribed, 0, 'old 401 does not unsubscribe after new key B')
+  assert.strictEqual((await metaStore.get('/__dsh_pwa_vapid.json').clone().json()).vapid, 'BAUGBw', 'key B is not deleted by old 401')
+
+  // Block notifyAuthLost's META_CACHE open while new key B is written.
+  let releaseCleanupOpen
+  let cleanupOpenStartedResolve
+  const cleanupOpenStarted = new Promise((resolve) => { cleanupOpenStartedResolve = resolve })
+  const cleanupOpenGate = new Promise((resolve) => { releaseCleanupOpen = resolve })
+  let blockCleanupOpen = false
+  const swCleanup = loadSw(async () => new Response('', { status: 404 }), {
+    openHook: async (name) => {
+      if (name === 'dsh-mobile-pwa-meta-v1' && blockCleanupOpen) {
+        blockCleanupOpen = false
+        cleanupOpenStartedResolve()
+        await cleanupOpenGate
+      }
+    }
+  })
+  const seedCleanup = await swCleanup.caches.open('dsh-mobile-pwa-meta-v1')
+  await seedCleanup.put('/__dsh_pwa_vapid.json', new Response(JSON.stringify({ vapid: 'AQIDBA' }), { headers: { 'Content-Type': 'application/json' } }))
+  blockCleanupOpen = true
+  const cleanupPromise = swCleanup.context.notifyAuthLost()
+  await cleanupOpenStarted
+  const cleanupMsg = []
+  swCleanup.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'BAUGBw' },
+    waitUntil: (p) => cleanupMsg.push(p)
+  })
+  releaseCleanupOpen()
+  await Promise.all([cleanupPromise, ...cleanupMsg])
+  const cleanStore = swCleanup.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  assert.strictEqual((await cleanStore.get('/__dsh_pwa_vapid.json').clone().json()).vapid, 'BAUGBw', 'new key B survives blocked old cleanup')
+  assert.strictEqual(swCleanup.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length, 0, 'stale cleanup does not broadcast auth-lost after new key B')
+})
+
+test('SW notificationclick: failed focus falls back to next window then openWindow', async () => {
+  const posted = []
+  let focus1 = 0
+  let focus2 = 0
+  const opened = []
+  const clients = [
+    {
+      focus: async () => { focus1 += 1; throw new Error('focus failed') },
+      postMessage: (m) => posted.push({ target: 1, m })
+    },
+    {
+      focus: async () => { focus2 += 1 },
+      postMessage: (m) => posted.push({ target: 2, m })
+    }
+  ]
+  let activeClients = clients
+  const sw = loadSw(async () => new Response('', { status: 200 }), {
+    matchAllHook: async () => activeClients
+  })
+  sw.context.self.registration = { showNotification: async () => {} }
+  sw.context.self.clients.openWindow = async (url) => { opened.push(url); return {} }
+  const waits = []
+  sw.listeners.notificationclick({
+    notification: { close: () => {}, data: { sessionId: 'sess-2', url: '/?session=sess-2' } },
+    waitUntil: (p) => waits.push(p)
+  })
+  await Promise.all(waits)
+  assert.strictEqual(focus1, 1, 'first window focus attempted')
+  assert.strictEqual(focus2, 1, 'second window focus attempted after first rejects')
+  assert.deepStrictEqual(posted.map((p) => ({ target: p.target, type: p.m.type, sessionId: p.m.sessionId })), [
+    { target: 2, type: 'dsh-pwa-notification-click', sessionId: 'sess-2' }
+  ])
+  assert.deepStrictEqual(opened, [], 'no openWindow when a later window focuses')
+
+  let failA = 0
+  let failB = 0
+  activeClients = [
+    { focus: async () => { failA += 1; throw new Error('a') }, postMessage: () => { throw new Error('must not post') } },
+    { focus: async () => { failB += 1; throw new Error('b') }, postMessage: () => { throw new Error('must not post') } }
+  ]
+  const waits2 = []
+  sw.listeners.notificationclick({
+    notification: { close: () => {}, data: { sessionId: 'sess-3', url: '/?session=sess-3' } },
+    waitUntil: (p) => waits2.push(p)
+  })
+  await Promise.all(waits2)
+  assert.strictEqual(failA, 1)
+  assert.strictEqual(failB, 1)
+  assert.deepStrictEqual(opened, ['/?session=sess-3'], 'all focus failures fall back to openWindow')
+})
+
+test('MF-3b-1: oldSubscription key fallback cannot revive A while auth-lost cleanup is blocked', async () => {
+  let releaseOpen
+  let openStartedResolve
+  const openStarted = new Promise((resolve) => { openStartedResolve = resolve })
+  const openGate = new Promise((resolve) => { releaseOpen = resolve })
+  let blockOpen = false
+  const sw = loadSw(async () => new Response('', { status: 404 }), {
+    openHook: async (name) => {
+      if (name === 'dsh-mobile-pwa-meta-v1' && blockOpen) {
+        blockOpen = false
+        openStartedResolve()
+        await openGate
+      }
+    }
+  })
+  const seeded = await sw.caches.open('dsh-mobile-pwa-meta-v1')
+  await seeded.put('/__dsh_pwa_vapid.json', new Response(JSON.stringify({ vapid: 'AQIDBA' }), { headers: { 'Content-Type': 'application/json' } }))
+  blockOpen = true
+  const authLost = sw.context.notifyAuthLost()
+  await openStarted
+  let subscribeCalls = 0
+  sw.context.self.registration = {
+    pushManager: { subscribe: async () => { subscribeCalls += 1; return { toJSON: () => ({ endpoint: 'https://push.example.test/stale-old-sub' }) } } }
+  }
+  const waits = []
+  sw.listeners.pushsubscriptionchange({
+    oldSubscription: { options: { applicationServerKey: new Uint8Array([1, 2, 3, 4]).buffer } },
+    waitUntil: (p) => waits.push(p)
+  })
+  await Promise.all(waits)
+  assert.strictEqual(subscribeCalls, 0, 'oldSubscription fallback is blocked after auth-loss clear')
+  releaseOpen()
+  await authLost
+  assert.strictEqual(subscribeCalls, 0)
+  assert.strictEqual(sw.cacheStores.get('dsh-mobile-pwa-meta-v1').has('/__dsh_pwa_vapid.json'), false)
+})
+
+test('MF-3b-2: same revoked page ready re-sending key A during blocked 401 cleanup does not cancel cleanup', async () => {
+  let releaseOpen
+  let openStartedResolve
+  const openStarted = new Promise((resolve) => { openStartedResolve = resolve })
+  const openGate = new Promise((resolve) => { releaseOpen = resolve })
+  let blockOpen = false
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') return new Response('revoked', { status: 401 })
+    return new Response('', { status: 404 })
+  }, {
+    openHook: async (name) => {
+      if (name === 'dsh-mobile-pwa-meta-v1' && blockOpen) {
+        blockOpen = false
+        openStartedResolve()
+        await openGate
+      }
+    }
+  })
+  const firstWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'page-same' },
+    waitUntil: (p) => firstWaits.push(p)
+  })
+  await Promise.all(firstWaits)
+  const metaStore = sw.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  assert.ok(metaStore.has('/__dsh_pwa_vapid.json'))
+  let unsubscribed = 0
+  const subA = {
+    toJSON: () => ({ endpoint: 'https://push.example.test/same-page', keys: { p256dh: 'p', auth: 'a' } }),
+    unsubscribe: async () => { unsubscribed += 1; return true }
+  }
+  blockOpen = true
+  const waits = []
+  sw.listeners.pushsubscriptionchange({ newSubscription: subA, waitUntil: (p) => waits.push(p) })
+  await openStarted
+  const resendWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'page-same' },
+    waitUntil: (p) => resendWaits.push(p)
+  })
+  assert.strictEqual(resendWaits.length, 0, 'revoked page resend skipped synchronously')
+  releaseOpen()
+  await Promise.all(waits)
+  assert.strictEqual(sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length, 1, 'auth-lost broadcasts once')
+  assert.strictEqual(unsubscribed, 1, '401 cleanup still unsubscribes')
+  assert.strictEqual(metaStore.has('/__dsh_pwa_vapid.json'), false, 'persistent VAPID key cleared')
+  assert.strictEqual(vm.runInContext('cachedVapidKey', sw.context), '', 'in-memory VAPID key cleared')
+})
+
+test('MF-3c: new key B written while blocked broadcast preserves B, suppresses auth-lost and unsubscribe', async () => {
+  let releaseMatchAll
+  let matchAllStartedResolve
+  const matchAllStarted = new Promise((resolve) => { matchAllStartedResolve = resolve })
+  const matchAllGate = new Promise((resolve) => { releaseMatchAll = resolve })
+  let blockMatchAll = false
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') return new Response('revoked', { status: 401 })
+    return new Response('', { status: 404 })
+  }, {
+    matchAllHook: async () => {
+      if (blockMatchAll) {
+        blockMatchAll = false
+        matchAllStartedResolve()
+        await matchAllGate
+      }
+      return [{ postMessage: (m) => sw.clientMessages.push(m) }]
+    }
+  })
+  let unsubscribed = 0
+  const subC = {
+    toJSON: () => ({ endpoint: 'https://push.example.test/broadcast-race', keys: { p256dh: 'p', auth: 'a' } }),
+    unsubscribe: async () => { unsubscribed += 1; return true }
+  }
+  blockMatchAll = true
+  const waits = []
+  sw.listeners.pushsubscriptionchange({ newSubscription: subC, waitUntil: (p) => waits.push(p) })
+  await matchAllStarted
+  const msgWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'BAUGBw', pageId: 'page-new' },
+    waitUntil: (p) => msgWaits.push(p)
+  })
+  await new Promise((resolve) => setImmediate(resolve))
+  releaseMatchAll()
+  await Promise.all([...waits, ...msgWaits])
+  assert.strictEqual(sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length, 0, 'stale auth-lost not broadcast after B')
+  assert.strictEqual(unsubscribed, 0, 'stale 401 cleanup does not unsubscribe after B')
+  const stored = sw.cacheStores.get('dsh-mobile-pwa-meta-v1').get('/__dsh_pwa_vapid.json')
+  assert.ok(stored, 'new key B remains persisted')
+  assert.strictEqual((await stored.clone().json()).vapid, 'BAUGBw')
+})
+
+test('MF-v4-a: undecodable VAPID message cannot clear auth-lost protection', async () => {
+  let releaseOpen
+  let openStartedResolve
+  const openStarted = new Promise((resolve) => { openStartedResolve = resolve })
+  const openGate = new Promise((resolve) => { releaseOpen = resolve })
+  let blockOpen = false
+  const sw = loadSw(async () => new Response('', { status: 404 }), {
+    openHook: async (name) => {
+      if (name === 'dsh-mobile-pwa-meta-v1' && blockOpen) {
+        blockOpen = false
+        openStartedResolve()
+        await openGate
+      }
+    }
+  })
+  const seeded = await sw.caches.open('dsh-mobile-pwa-meta-v1')
+  await seeded.put('/__dsh_pwa_vapid.json', new Response(JSON.stringify({ vapid: 'AQIDBA' }), { headers: { 'Content-Type': 'application/json' } }))
+  blockOpen = true
+  const authLost = sw.context.notifyAuthLost()
+  await openStarted
+  const generationBefore = vm.runInContext('vapidGeneration', sw.context)
+  const invalidWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'invalid!' },
+    waitUntil: (p) => invalidWaits.push(p)
+  })
+  assert.strictEqual(invalidWaits.length, 0, 'undecodable key is ignored before waitUntil')
+  assert.strictEqual(vm.runInContext('vapidGeneration', sw.context), generationBefore, 'invalid key does not bump generation')
+  assert.strictEqual(vm.runInContext('vapidClearedByAuthLost', sw.context), true, 'invalid key does not clear auth-lost protection')
+  let subscribeCalls = 0
+  sw.context.self.registration = {
+    pushManager: { subscribe: async () => { subscribeCalls += 1; return { toJSON: () => ({ endpoint: 'https://push.example.test/invalid-old' }) } } }
+  }
+  const waits = []
+  sw.listeners.pushsubscriptionchange({
+    oldSubscription: { options: { applicationServerKey: new Uint8Array([1, 2, 3, 4]).buffer } },
+    waitUntil: (p) => waits.push(p)
+  })
+  await Promise.all(waits)
+  assert.strictEqual(subscribeCalls, 0, 'oldSubscription A is not revived by invalid message')
+  releaseOpen()
+  await authLost
+  assert.strictEqual(sw.cacheStores.get('dsh-mobile-pwa-meta-v1').has('/__dsh_pwa_vapid.json'), false)
+})
+
+test('MF-v4-b: failed B put clears old A and a later page retry persists B for cold-start renewal', async () => {
+  let failBOnce = true
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') return new Response('revoked', { status: 401 })
+    return new Response('', { status: 404 })
+  }, {
+    putHook: async (name, key, res) => {
+      if (name !== 'dsh-mobile-pwa-meta-v1' || key !== '/__dsh_pwa_vapid.json') return
+      const body = await res.clone().json().catch(() => ({}))
+      if (body.vapid === 'BAUGBw' && failBOnce) {
+        failBOnce = false
+        throw new Error('QuotaExceededError')
+      }
+    }
+  })
+  const waitsA = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'page-a' },
+    waitUntil: (p) => waitsA.push(p)
+  })
+  await Promise.all(waitsA)
+  const metaStore = sw.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  assert.strictEqual((await metaStore.get('/__dsh_pwa_vapid.json').clone().json()).vapid, 'AQIDBA')
+  let releaseOpen
+  let openStartedResolve
+  const openStarted = new Promise((resolve) => { openStartedResolve = resolve })
+  const openGate = new Promise((resolve) => { releaseOpen = resolve })
+  let blockOpen = false
+  const swBlocked = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') return new Response('revoked', { status: 401 })
+    return new Response('', { status: 404 })
+  }, {
+    openHook: async (name) => {
+      if (name === 'dsh-mobile-pwa-meta-v1' && blockOpen) {
+        blockOpen = false
+        openStartedResolve()
+        await openGate
+      }
+    },
+    putHook: async (name, key, res) => {
+      if (name !== 'dsh-mobile-pwa-meta-v1' || key !== '/__dsh_pwa_vapid.json') return
+      const body = await res.clone().json().catch(() => ({}))
+      if (body.vapid === 'BAUGBw' && failBOnce) {
+        failBOnce = false
+        throw new Error('QuotaExceededError')
+      }
+    }
+  })
+  const blockedStore = await swBlocked.caches.open('dsh-mobile-pwa-meta-v1')
+  await blockedStore.put('/__dsh_pwa_vapid.json', new Response(JSON.stringify({ vapid: 'AQIDBA' }), { headers: { 'Content-Type': 'application/json' } }))
+  const blockedMetaStore = swBlocked.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  blockOpen = true
+  const subA = { toJSON: () => ({ endpoint: 'https://push.example.test/quota-old', keys: { p256dh: 'p', auth: 'a' } }) }
+  const waits401 = []
+  swBlocked.listeners.pushsubscriptionchange({ newSubscription: subA, waitUntil: (p) => waits401.push(p) })
+  await openStarted
+  const waitsB1 = []
+  swBlocked.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'BAUGBw', pageId: 'page-b1' },
+    waitUntil: (p) => waitsB1.push(p)
+  })
+  releaseOpen()
+  await Promise.all([...waits401, ...waitsB1])
+  assert.strictEqual(blockedMetaStore.has('/__dsh_pwa_vapid.json'), false, 'failed B put deletes residual old A')
+  const waitsB2 = []
+  swBlocked.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'BAUGBw', pageId: 'page-b2' },
+    waitUntil: (p) => waitsB2.push(p)
+  })
+  await Promise.all(waitsB2)
+  const persistedB = blockedMetaStore.get('/__dsh_pwa_vapid.json')
+  assert.ok(persistedB, 'later page retry persists B')
+  assert.strictEqual((await persistedB.clone().json()).vapid, 'BAUGBw')
+
+  const swRestart = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    return new Response('', { status: 404 })
+  }, {
+    cacheStores: swBlocked.cacheStores
+  })
+  const subscribed = []
+  swRestart.context.self.registration = {
+    pushManager: { subscribe: async (opts) => { subscribed.push(Array.from(opts.applicationServerKey)); return { toJSON: () => ({ endpoint: 'https://push.example.test/restart-b', keys: { p256dh: 'p', auth: 'a' } }) } } }
+  }
+  const restartWaits = []
+  swRestart.listeners.pushsubscriptionchange({ oldSubscription: null, waitUntil: (p) => restartWaits.push(p) })
+  await Promise.all(restartWaits)
+  assert.deepStrictEqual(subscribed, [[4, 5, 6, 7]], 'cold-start renewal uses B, never A')
+})
+
+test('MF-v4-c: new pairing page sending the same VAPID key invalidates an old page delayed 401', async () => {
+  let releaseFetch
+  let fetchStartedResolve
+  const fetchStarted = new Promise((resolve) => { fetchStartedResolve = resolve })
+  const fetchGate = new Promise((resolve) => { releaseFetch = resolve })
+  let postCalls = 0
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') {
+      postCalls += 1
+      if (postCalls === 1) {
+        fetchStartedResolve()
+        await fetchGate
+        return new Response('stale', { status: 401 })
+      }
+      return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    return new Response('', { status: 404 })
+  })
+  const waitsOld = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'old' },
+    source: { id: 'c1' },
+    waitUntil: (p) => waitsOld.push(p)
+  })
+  await Promise.all(waitsOld)
+  let unsubscribed = 0
+  const oldSub = {
+    toJSON: () => ({ endpoint: 'https://push.example.test/old-page', keys: { p256dh: 'p', auth: 'a' } }),
+    unsubscribe: async () => { unsubscribed += 1; return true }
+  }
+  const waits401 = []
+  sw.listeners.pushsubscriptionchange({ newSubscription: oldSub, waitUntil: (p) => waits401.push(p) })
+  await fetchStarted
+  const genBefore = vm.runInContext('vapidGeneration', sw.context)
+  const waitsNew = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'new' },
+    source: { id: 'c2' },
+    waitUntil: (p) => waitsNew.push(p)
+  })
+  assert.strictEqual(waitsNew.length, 1, 'same persisted key queues a no-op disk write')
+  assert.ok(vm.runInContext('vapidGeneration', sw.context) > genBefore, 'new pairing page bumps the VAPID generation')
+  releaseFetch()
+  await Promise.all([...waits401, ...waitsNew])
+  assert.strictEqual(sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length, 0, 'stale old-page 401 does not broadcast auth-lost')
+  assert.strictEqual(unsubscribed, 0, 'stale old-page 401 does not unsubscribe')
+  const stored = sw.cacheStores.get('dsh-mobile-pwa-meta-v1').get('/__dsh_pwa_vapid.json')
+  assert.ok(stored, 'same A key remains persisted')
+  assert.strictEqual((await stored.clone().json()).vapid, 'AQIDBA')
+})
+
+for (const failB of [false, true]) {
+  test(`MF-v5-b(${failB ? 'quota-failure' : 'success'}): blocked B write, two new pages send A, persisted key tracks disk then A recovers`, async () => {
+    let releaseB
+    let bStartedResolve
+    const bStarted = new Promise((resolve) => { bStartedResolve = resolve })
+    const bGate = new Promise((resolve) => { releaseB = resolve })
+    let blockB = false
+    const sw = loadSw(async () => new Response('', { status: 404 }), {
+      putHook: async (name, key, res) => {
+        if (name !== 'dsh-mobile-pwa-meta-v1' || key !== '/__dsh_pwa_vapid.json') return
+        if (!blockB) return
+        const body = await res.clone().json().catch(() => ({}))
+        if (body.vapid !== 'BAUGBw') return
+        blockB = false
+        bStartedResolve()
+        await bGate
+        if (failB) throw new Error('QuotaExceededError')
+      }
+    })
+    const waitsA0 = []
+    sw.listeners.message({
+      data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'page-a0' },
+      waitUntil: (p) => waitsA0.push(p)
+    })
+    await Promise.all(waitsA0)
+    const metaStore = sw.cacheStores.get('dsh-mobile-pwa-meta-v1')
+    assert.strictEqual((await metaStore.get('/__dsh_pwa_vapid.json').clone().json()).vapid, 'AQIDBA')
+    blockB = true
+    const waitsB = []
+    sw.listeners.message({
+      data: { type: 'dsh-pwa-vapid', vapid: 'BAUGBw', pageId: 'page-b' },
+      waitUntil: (p) => waitsB.push(p)
+    })
+    await bStarted
+    const waitsA2 = []
+    sw.listeners.message({
+      data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'page-a2' },
+      waitUntil: (p) => waitsA2.push(p)
+    })
+    const waitsA3 = []
+    sw.listeners.message({
+      data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'page-a3' },
+      waitUntil: (p) => waitsA3.push(p)
+    })
+    assert.strictEqual(waitsA3.length, 1, 'second new page queues the A write that follows B in FIFO')
+    releaseB()
+    await Promise.all([...waitsB, ...waitsA2, ...waitsA3])
+    const recovered = metaStore.get('/__dsh_pwa_vapid.json')
+    assert.ok(recovered, 'queued A write recovers disk after B success or failure')
+    assert.strictEqual((await recovered.clone().json()).vapid, 'AQIDBA')
+    assert.strictEqual(vm.runInContext('vapidPersistedKey', sw.context), 'AQIDBA', 'persisted key tracks recovered A')
+
+    const swRestart = loadSw(async (req) => {
+      const url = typeof req === 'string' ? req : req.url
+      if (url === '/pwa/push/subscribe') return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+      return new Response('', { status: 404 })
+    }, {
+      cacheStores: sw.cacheStores
+    })
+    const subscribed = []
+    swRestart.context.self.registration = {
+      pushManager: {
+        subscribe: async (opts) => {
+          subscribed.push(Array.from(opts.applicationServerKey))
+          return { toJSON: () => ({ endpoint: 'https://push.example.test/v5-restart-a', keys: { p256dh: 'p', auth: 'a' } }) }
+        }
+      }
+    }
+    const restartWaits = []
+    swRestart.listeners.pushsubscriptionchange({ oldSubscription: null, waitUntil: (p) => restartWaits.push(p) })
+    await Promise.all(restartWaits)
+    assert.deepStrictEqual(subscribed, [[1, 2, 3, 4]], 'cold-start renewal uses automatically recovered A')
+  })
+}
+
+test('MF-v5-c: known page resend after failed first write does not bump generation and valid 401 still cleans up', async () => {
+  let failFirstA = true
+  let releaseFetch
+  let fetchStartedResolve
+  const fetchStarted = new Promise((resolve) => { fetchStartedResolve = resolve })
+  const fetchGate = new Promise((resolve) => { releaseFetch = resolve })
+  let postCalls = 0
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') {
+      postCalls += 1
+      if (postCalls === 1) {
+        fetchStartedResolve()
+        await fetchGate
+        return new Response('stale', { status: 401 })
+      }
+      return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    return new Response('', { status: 404 })
+  }, {
+    putHook: async (name, key, res) => {
+      if (name !== 'dsh-mobile-pwa-meta-v1' || key !== '/__dsh_pwa_vapid.json') return
+      const body = await res.clone().json().catch(() => ({}))
+      if (body.vapid !== 'AQIDBA' || !failFirstA) return
+      failFirstA = false
+      throw new Error('QuotaExceededError')
+    }
+  })
+  const firstWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'same' },
+    source: { id: 'c1' },
+    waitUntil: (p) => firstWaits.push(p)
+  })
+  await Promise.all(firstWaits)
+  const metaStore = sw.cacheStores.get('dsh-mobile-pwa-meta-v1')
+  assert.strictEqual(metaStore.has('/__dsh_pwa_vapid.json'), false, 'failed first A write leaves no disk key')
+  const generationAfterFirst = vm.runInContext('vapidGeneration', sw.context)
+  let unsubscribed = 0
+  const oldSub = {
+    toJSON: () => ({ endpoint: 'https://push.example.test/same-page-resend', keys: { p256dh: 'p', auth: 'a' } }),
+    unsubscribe: async () => { unsubscribed += 1; return true }
+  }
+  const waits401 = []
+  sw.listeners.pushsubscriptionchange({ newSubscription: oldSub, waitUntil: (p) => waits401.push(p) })
+  await fetchStarted
+  const resendWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA', pageId: 'same' },
+    source: { id: 'c1' },
+    waitUntil: (p) => resendWaits.push(p)
+  })
+  await Promise.all(resendWaits)
+  assert.strictEqual(vm.runInContext('vapidGeneration', sw.context), generationAfterFirst, 'same known page resend never bumps generation')
+  assert.strictEqual((await metaStore.get('/__dsh_pwa_vapid.json').clone().json()).vapid, 'AQIDBA', 'same-page retry restores disk A')
+  releaseFetch()
+  await Promise.all(waits401)
+  assert.strictEqual(metaStore.has('/__dsh_pwa_vapid.json'), false, 'valid 401 clears the retried disk key')
+  assert.strictEqual(sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length, 1, 'valid 401 still broadcasts auth-lost once')
+  assert.strictEqual(unsubscribed, 1, 'valid 401 still unsubscribes once')
 })
 
 function makeDeferredGate() {
