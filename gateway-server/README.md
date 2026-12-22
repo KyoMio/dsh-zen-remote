@@ -61,7 +61,7 @@ docker run -d --name zr-gateway \
   docker logs zr-gateway
   # Zen Remote gateway ready
   #   console  http://127.0.0.1:19393/
-  #   tls      disabled (HTTP; enable in Gateway Admin -> TLS & Certificates or mount /certs)
+  #   tls      disabled (http/ws)
   #   udp      19393/udp + 19394/udp
   #   data     /data
   #   certs    /certs
@@ -158,7 +158,7 @@ If you must share port `443` behind an external Nginx/Caddy proxy, keep built-in
        header_up X-Real-IP {remote_host}
    }
    ```
-   Configure `ZR_GATEWAY_TRUSTED_PROXIES` with comma-separated bare IPs, IPv4/IPv6 CIDR ranges, or the `cloudflare` keyword (e.g. `127.0.0.1` or `10.0.0.0/8,cloudflare`). When a request arrives from a trusted proxy, HTTP routes resolve the client IP from `cf-connecting-ip`, then `x-real-ip`, then the first valid `x-forwarded-for` address; `/peer/v1/ws` pre-auth limits (`ZR_GATEWAY_MAX_PRE_AUTH_PER_IP`) accept only a single proxy-overwritten `X-Real-IP` header from a trusted proxy.
+   Configure `ZR_GATEWAY_TRUSTED_PROXIES` with comma-separated bare IPs, IPv4/IPv6 CIDR ranges, or the `cloudflare` keyword (e.g. `127.0.0.1` or `10.0.0.0/8,cloudflare`). When a request arrives from a trusted proxy, HTTP routes resolve the client IP from `cf-connecting-ip`, then `x-real-ip`, then the first hop of `x-forwarded-for` (if it is a valid IP; otherwise falling back to the socket peer IP); `/peer/v1/ws` pre-auth limits (`ZR_GATEWAY_MAX_PRE_AUTH_PER_IP`) accept only a single proxy-overwritten `X-Real-IP` header from a trusted proxy.
 2. **Disable proxy buffering on SSE**: live topology updates use `/api/v1/networks/<networkId>/events` (`text/event-stream`). In Nginx, add `proxy_buffering off;` on that location (Caddy streams SSE unbuffered by default).
 3. **Open UDP in the host firewall / cloud security group**: `19393/udp` and `19394/udp` must remain reachable directly (and mapped in Docker) regardless of whether TLS terminates on the gateway or an external proxy — TCP proxies cannot forward UDP STUN probes.
 4. **Set the public URL**: configure `ZR_GATEWAY_PUBLIC_URL` (or set it live under **Gateway Settings**) so generated `zr-net://` links and mobile PWA device URLs always carry the exact external HTTPS origin and port, even when users or peers also connect from LAN endpoints on a different port.

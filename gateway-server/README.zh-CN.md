@@ -62,7 +62,7 @@ docker run -d --name zr-gateway \
   docker logs zr-gateway
   # Zen Remote gateway ready
   #   console  http://127.0.0.1:19393/
-  #   tls      disabled (HTTP; enable in Gateway Admin -> TLS & Certificates or mount /certs)
+  #   tls      disabled (http/ws)
   #   udp      19393/udp + 19394/udp
   #   data     /data
   #   certs    /certs
@@ -163,7 +163,7 @@ node --experimental-sqlite dist/main.js
    }
    ```
 
-   在反向代理后部署时，可将 `ZR_GATEWAY_TRUSTED_PROXIES` 设为逗号分隔的裸 IP、IPv4/IPv6 CIDR 网段或 `cloudflare` 关键字（如 `127.0.0.1` 或 `10.0.0.0/8,cloudflare`）。对来自受信任反代的请求，HTTP 路由按 `cf-connecting-ip` → `x-real-ip` → 首个合法 `x-forwarded-for` IP 的顺序解析客户端地址；而 `/peer/v1/ws` 的单 IP 并发限制（`ZR_GATEWAY_MAX_PRE_AUTH_PER_IP`）仅接受受信任反代覆盖写入的单一 `X-Real-IP` 请求头（其余代理头一律忽略）。
+   在反向代理后部署时，可将 `ZR_GATEWAY_TRUSTED_PROXIES` 设为逗号分隔的裸 IP、IPv4/IPv6 CIDR 网段或 `cloudflare` 关键字（如 `127.0.0.1` 或 `10.0.0.0/8,cloudflare`）。对来自受信任反代的请求，HTTP 路由按 `cf-connecting-ip` → `x-real-ip` → `x-forwarded-for` 首跳的顺序解析客户端地址（若首跳非合法 IP 则直接回退 socket 对端地址）；而 `/peer/v1/ws` 的单 IP 并发限制（`ZR_GATEWAY_MAX_PRE_AUTH_PER_IP`）仅接受受信任反代覆盖写入的单一 `X-Real-IP` 请求头（其余代理头一律忽略）。
 
 2. **SSE 别开缓冲**：控制台的实时拓扑走 `/api/v1/networks/<网络id>/events`（`text/event-stream`）。Nginx 对这条路径要 `proxy_buffering off;`，否则状态刷新会卡住不动。Caddy 默认不缓冲，无需处理。
 
