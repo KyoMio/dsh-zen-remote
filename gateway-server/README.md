@@ -61,7 +61,10 @@ docker run -d --name zr-gateway \
   docker logs zr-gateway
   # Zen Remote gateway ready
   #   console  http://127.0.0.1:19393/
+  #   tls      disabled (http/ws)
   #   udp      19393/udp + 19394/udp
+  #   data     /data
+  #   certs    /certs
   #   admin    admin@local
   #   initial password (shown once, change it after login): <16-char password>
   ```
@@ -80,7 +83,7 @@ node --experimental-sqlite dist/main.js
 
 - Requires Node.js **22.5+** (uses built-in `node:sqlite`; older Node 22 releases require `--experimental-sqlite`).
 - `pnpm build` compiles the console frontend into `dist/public`, served directly by the gateway process with no external web server required.
-- Keeping `--experimental-sqlite` when passing `ZR_GATEWAY_DATABASE_URL` for PostgreSQL is harmless.
+- PostgreSQL mode (`ZR_GATEWAY_DATABASE_URL`) still requires `node:sqlite` (and `--experimental-sqlite` on older Node 22 builds) because the gateway unconditionally opens `primary-relay-usage.sqlite3` inside `ZR_GATEWAY_DATA_DIR` for relay usage metering.
 
 ---
 
@@ -103,15 +106,18 @@ All optional; defaults apply when omitted. Invalid configuration values fail fas
 | `ZR_GATEWAY_MAX_PEERS` | `8` (`2–64`) | Default max members per **newly created** virtual network |
 | `ZR_GATEWAY_MAX_NETWORKS_PER_USER` | `3` (`1–50`) | Initial max virtual networks per standard account |
 | `ZR_GATEWAY_RELAY_RATE_KBPS` | `4096` (`64–1048576`) | Per-member relay rate cap (KB/s, `1024 B/s`); direct peer traffic does not traverse the gateway |
-| `ZR_GATEWAY_TRUSTED_PROXIES` | *(empty)* | Comma-separated trusted reverse proxy IPs (empty = ignore proxy headers and rate-limit by socket peer IP) |
+| `ZR_GATEWAY_TRUSTED_PROXIES` | *(empty)* | Comma-separated trusted reverse proxy IPs, IPv4/IPv6 CIDR ranges, or the `cloudflare` keyword (empty = ignore proxy headers and rate-limit by socket peer IP) |
 | `ZR_GATEWAY_MAX_PRE_AUTH_PER_IP` | `16` (`1–65535`) | Max concurrent pre-auth / authenticating `/peer/v1/ws` connections per client IP |
 | `ZR_GATEWAY_PEER_RECONNECT_GRACE_MS` | `15000` | Delay before reporting an unexpected peer disconnect to compatible clients; `0` disables continuity. Routing stops immediately; a device may resume only with the same authenticated runtime. |
+| `ZR_GATEWAY_SECRET` | *(empty)* | Optional secret string used to derive the 32-byte master key in memory via HKDF-SHA256 instead of persisting `master.key` in `ZR_GATEWAY_DATA_DIR` |
+| `ZR_GATEWAY_AUTO_UPDATE` | `true` | Set `false` or `0` to disable idle in-container auto-updates on first initialization (also toggleable live in the console) |
+| `ZR_GATEWAY_RELAY_AUTHORITY_FILE` | *(empty)* | Optional path to a relay authority JSON configuration file for primary/edge relay federation |
 
 ---
 
 ## Initial Configuration, Capacity & Telemetry
 
-Environment defaults for signup, max networks per user, default max peers, and relay rate only populate database settings when those keys do not yet exist. Values saved in the Web console take precedence across restarts (`SQLite` and `PostgreSQL` behave identically).
+Environment defaults for signup (`ZR_GATEWAY_ALLOW_SIGNUP`), max networks per user (`ZR_GATEWAY_MAX_NETWORKS_PER_USER`), default max peers (`ZR_GATEWAY_MAX_PEERS`), relay rate (`ZR_GATEWAY_RELAY_RATE_KBPS`), idle auto-update (`ZR_GATEWAY_AUTO_UPDATE`), and wildcard PWA base domain (`ZR_GATEWAY_PWA_BASE_DOMAIN`, which seeds `pwa_base_domain` and enables `pwa_tunnel_enabled`) only populate database settings when those keys do not yet exist. Values saved in the Web console take precedence across restarts (`SQLite` and `PostgreSQL` behave identically).
 
 Network `maxPeers` counts the local machine itself: a peer mounts up to `maxPeers - 1` remote devices by default, further bounded by any local `maxServers` cap. Authorized, paused, and identity-blocked (`mismatch`) members occupy seats; pending and revoked entries do not. Lowering `maxPeers` keeps existing mounts intact while blocking new seats; changing the default max peers applies only to newly created networks.
 
@@ -152,7 +158,7 @@ If you must share port `443` behind an external Nginx/Caddy proxy, keep built-in
        header_up X-Real-IP {remote_host}
    }
    ```
-   Configure `ZR_GATEWAY_TRUSTED_PROXIES` (e.g. `127.0.0.1`) so `/peer/v1/ws` per-IP pre-auth limits (`ZR_GATEWAY_MAX_PRE_AUTH_PER_IP`) isolate clients behind the trusted proxy; only a single proxy-overwritten `X-Real-IP` header from a listed proxy IP is accepted.
+   Configure `ZR_GATEWAY_TRUSTED_PROXIES` with comma-separated bare IPs, IPv4/IPv6 CIDR ranges, or the `cloudflare` keyword (e.g. `127.0.0.1` or `10.0.0.0/8,cloudflare`). When a request arrives from a trusted proxy, HTTP routes resolve the client IP from `cf-connecting-ip`, then `x-real-ip`, then the first hop of `x-forwarded-for` (if it is a valid IP; otherwise falling back to the socket peer IP); `/peer/v1/ws` pre-auth limits (`ZR_GATEWAY_MAX_PRE_AUTH_PER_IP`) accept only a single proxy-overwritten `X-Real-IP` header from a trusted proxy.
 2. **Disable proxy buffering on SSE**: live topology updates use `/api/v1/networks/<networkId>/events` (`text/event-stream`). In Nginx, add `proxy_buffering off;` on that location (Caddy streams SSE unbuffered by default).
 3. **Open UDP in the host firewall / cloud security group**: `19393/udp` and `19394/udp` must remain reachable directly (and mapped in Docker) regardless of whether TLS terminates on the gateway or an external proxy — TCP proxies cannot forward UDP STUN probes.
 4. **Set the public URL**: configure `ZR_GATEWAY_PUBLIC_URL` (or set it live under **Gateway Settings**) so generated `zr-net://` links and mobile PWA device URLs always carry the exact external HTTPS origin and port, even when users or peers also connect from LAN endpoints on a different port.
@@ -199,12 +205,12 @@ A default admin account (`admin@local` or `ZR_GATEWAY_ADMIN_USER`) is created au
 
 - **Change password**: immediately revokes all other active sessions for your account while keeping your current browser signed in.
 
-New passwords (signup, reset, account change, and administrator-assigned passwords) must be **10–128 characters**, must not be common passwords, use fewer than four distinct characters, be entirely consecutive ascending/descending characters, or contain the email local part when it is at least four characters long. Existing passwords still work for login, and the bootstrap admin environment password is not subject to this policy. Signup code requests return the same success for registered and unregistered addresses without sending mail to registered addresses. With verification disabled, failed duplicate signups return a generic error. All signup attempts are counted per direct peer address (`X-Forwarded-For` is not trusted), with a limit of 20 per 15 minutes in both email-verification modes. Behind a single reverse proxy, all visitors share this limit. Trusted-proxy configuration is a follow-up.
+New passwords (signup, reset, account change, and administrator-assigned passwords) must be **10–128 characters**, must not be common passwords, use fewer than four distinct characters, be entirely consecutive ascending/descending characters, or contain the email local part when it is at least four characters long. Existing passwords still work for login, and the bootstrap admin environment password is not subject to this policy. Signup code requests return the same success for registered and unregistered addresses without sending mail to registered addresses. With verification disabled, failed duplicate signups return a generic error. Signup attempts are limited to 20 per 15 minutes per client IP in both email-verification modes: by default the gateway counts by the direct socket peer address, and when `ZR_GATEWAY_TRUSTED_PROXIES` is configured (bare IPs, IPv4/IPv6 CIDRs, or `cloudflare`), it resolves client IPs from trusted proxies via `cf-connecting-ip`, then `x-real-ip`, then the first valid `x-forwarded-for` entry.
 - **Change email**: changes directly with your current password when SMTP is unconfigured, or via a 6-digit verification code sent to the new address once SMTP is configured.
 
 ## Web Admin Console
 
-Admins access **Gateway Admin** from the top bar, organized into six functional tabs alongside a read-only runtime header and security banners:
+Admins access **Gateway Admin** from the top bar, organized into seven functional tabs alongside a read-only runtime header and security banners:
 
 - **Users**: create accounts (with optional auto-generated 16-char password shown once), reset passwords (shown once and clears all old sessions), enable/disable/delete accounts, and manage group assignment & expiration.
 - **User Groups**: create/edit user groups and switch the default signup group (default and in-use groups cannot be deleted).
@@ -212,6 +218,7 @@ Admins access **Gateway Admin** from the top bar, organized into six functional 
 - **TLS & Certificates**: inspect active certificate domain, issuer, remaining validity, and SHA-256 fingerprint; hot-toggle single-port native TLS; select files from `ZR_GATEWAY_CERT_DIR` or reload from disk; or upload/paste `fullchain.pem` and `privkey.pem` directly.
 - **Email Service**: live SMTP configuration and test-email delivery (`TLS` / `STARTTLS` / plaintext; SMTP credentials are encrypted at rest with AES-256-GCM and never echoed back).
 - **API Keys**: generate, rotate, or revoke the administrator API key for programmatic management.
+- **Advanced**: toggle `forceRelay` (force all traffic through gateway relay), tune gateway runtime parameters, peer window/ACK parameters, and peer switch/debounce parameters, or restore defaults with a two-click reset.
 
 ## Upgrades & Graceful Recovery
 
@@ -222,7 +229,7 @@ Back up both the database and `master.key` before upgrading the gateway, then up
 The container starts via `dist/bootstrap.js` (PID 1 supervisor) and supports in-container JS/Web hot-updates without exiting or recreating the container:
 
 - **One-click & idle auto-update**: In **Gateway Admin**, you can check for updates and click **Update now**, or enable **Auto-update gateway while idle** (enabled by default; checks every 12 hours and applies verified compatible releases after confirming zero live relay throughput twice at a 5-second interval).
-- **Release cache & retention (`/data/releases`)**: Hot-update bundles (`zen-remote-gateway-bundle.tar.gz`) are verified against the official GitHub Release SHA-256 digest (third-party mirror fallback is skipped whenever an official digest is absent), preflight-checked with `node --experimental-sqlite <staged>/dist/main.js --self-check`, and stored under `/data/releases/versions/<ver>` (retaining only the active and previous 2 generations). On startup, `bootstrap.js` always prefers whichever is newer between `/data/releases` and the container's base image (`baseVersion`).
+- **Release cache & retention (`/data/releases`)**: Hot-update bundles (`zen-remote-gateway-bundle.tar.gz`) are verified against the official GitHub Release SHA-256 digest (third-party mirror fallback is skipped whenever an official digest is absent), preflight-checked with `node --experimental-sqlite <staged>/dist/main.js --self-check`, and stored under `/data/releases/versions/<ver>` (retaining only the active and previous 1 generation, 2 generations total). On startup, `bootstrap.js` always prefers whichever is newer between `/data/releases` and the container's base image (`baseVersion`).
 - **15s startup health confirmation & automatic rollback**: After hot-swapping (`exit 75`), the new gateway must send `zr-gateway-ready` within 15 seconds; otherwise `bootstrap.js` kills it, rolls `state.json` back to the previous working version (or base image), restarts immediately, and surfaces a dismissible rollback banner in the admin console.
 - **When `docker compose pull` is still required**: If a release increments `baseCompatEpoch` or `minNodeMajor` (native SQLite/Node ABI or supervisor changes), or when running outside `bootstrap.js`, the console prompts you to run `docker compose pull && docker compose up -d`.
 
@@ -233,4 +240,4 @@ On `SIGTERM` / `SIGINT`, the gateway stops accepting new connections, flushes fi
 ## Data & Backups
 
 - By default, `/data` stores both the SQLite database (`WAL` mode) and `master.key` (`0600`). Back up by stopping the container and copying the entire directory; losing `master.key` invalidates stored credentials.
-- With PostgreSQL (`ZR_GATEWAY_DATABASE_URL`), back up PostgreSQL using standard DB tooling and preserve `master.key` from the data directory.
+- With PostgreSQL (`ZR_GATEWAY_DATABASE_URL`), back up PostgreSQL using standard DB tooling and keep `ZR_GATEWAY_DATA_DIR` writable and preserved: it still stores `primary-relay-usage.sqlite3` (relay usage metering via `node:sqlite`) alongside `master.key` (unless `ZR_GATEWAY_SECRET` derives the master key in memory).
