@@ -12,6 +12,13 @@ const BOOT_HASHES_KEY = '/__dsh_boot_hashes__'
 const OFFLINE_PATH = '/pwa/offline.html'
 const OFFLINE_TEMPLATE = ''
 const LAUNCH_RACE_MS = 800
+const NAV_FETCH_TIMEOUT_MS = 8000
+const REVALIDATE_FETCH_TIMEOUT_MS = 5000
+const ASSET_FETCH_TIMEOUT_MS = 10000
+const PLUGIN_FETCH_TIMEOUT_MS = 10000
+const STATUS_FETCH_TIMEOUT_MS = 2500
+const WORKER_POOL_CONCURRENCY = 4
+const RUNTIME_DYNAMIC_MAX_ENTRIES = 64
 const WARM_READY_FALLBACK_MS = 10000
 const PREWARM_MAX_URLS = 128
 const PLUGIN_PARTIAL_MAX_ENTRIES = 256
@@ -31,6 +38,62 @@ let navCacheWriteTail = Promise.resolve()
 const SW_INSTANCE_ID = Date.now().toString(36) + '-' + (Math.random().toString(36).slice(2, 10) || '0')
 function staleAuthResponse() {
   return new Response('', { status: 401, headers: { 'Cache-Control': 'no-store' } })
+}
+
+async function fetchWithTimeout(input, init, timeoutMs) {
+  const ms = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : ASSET_FETCH_TIMEOUT_MS
+  if (typeof AbortController !== 'function') {
+    return init !== undefined ? fetch(input, init) : fetch(input)
+  }
+  const ac = new AbortController()
+  const upstreamSignal = (init && init.signal) || (input && typeof input === 'object' ? input.signal : null)
+  let onUpstreamAbort = null
+  if (upstreamSignal) {
+    if (upstreamSignal.aborted) {
+      try { ac.abort(upstreamSignal.reason) } catch (e) { try { ac.abort() } catch (e2) {} }
+    } else if (typeof upstreamSignal.addEventListener === 'function') {
+      onUpstreamAbort = () => {
+        try { ac.abort(upstreamSignal.reason) } catch (e) { try { ac.abort() } catch (e2) {} }
+      }
+      upstreamSignal.addEventListener('abort', onUpstreamAbort, { once: true })
+    }
+  }
+  const timer = setTimeout(() => { try { ac.abort() } catch (e) {} }, ms)
+  const mergedInit = init ? Object.assign({}, init, { signal: ac.signal }) : { signal: ac.signal }
+  try {
+    return await fetch(input, mergedInit)
+  } finally {
+    clearTimeout(timer)
+    if (upstreamSignal && onUpstreamAbort && typeof upstreamSignal.removeEventListener === 'function') {
+      try { upstreamSignal.removeEventListener('abort', onUpstreamAbort) } catch (e) {}
+    }
+  }
+}
+
+async function runWithConcurrency(items, concurrency, shouldCancel, worker) {
+  if (!Array.isArray(items) || items.length === 0) return
+  const limit = Math.max(1, Math.min(Number(concurrency) || WORKER_POOL_CONCURRENCY, items.length))
+  let nextIndex = 0
+  let cancelled = false
+  const isCancelled = () => cancelled || (typeof shouldCancel === 'function' && Boolean(shouldCancel()))
+  const runWorker = async () => {
+    while (true) {
+      if (isCancelled()) return
+      const index = nextIndex
+      if (index >= items.length) return
+      nextIndex += 1
+      const res = await worker(items[index], index)
+      if (res === false || isCancelled()) {
+        cancelled = true
+        return
+      }
+    }
+  }
+  const workers = []
+  for (let i = 0; i < limit; i += 1) {
+    workers.push(runWorker())
+  }
+  await Promise.all(workers)
 }
 
 const SHELL_PATHS = new Set([
@@ -733,15 +796,15 @@ async function storePluginParts(meta, parts, epoch, hashes) {
   try { cache = await caches.open(PLUGIN_CACHE) } catch (e) { return }
   if (epoch !== pairingEpoch) return
   const writtenHashes = new Map()
-  for (let i = 0; i < meta.length; i += 1) {
-    if (epoch !== pairingEpoch) return
-    const item = meta[i]
+  await runWithConcurrency(meta, WORKER_POOL_CONCURRENCY, () => epoch !== pairingEpoch, async (item, i) => {
+    if (epoch !== pairingEpoch) return false
     const rawHash = hashes && isContentHash(hashes[i]) ? hashes[i].toLowerCase() : (isContentHash(item.hash) ? item.hash.toLowerCase() : '')
     const targetUrl = rawHash ? pluginHashCacheUrl(item.id, rawHash) : pluginCacheUrl(item.id, item.rev)
     try {
       await cache.put(targetUrl, new Response(parts[i], {
         headers: { 'Content-Type': 'text/javascript; charset=utf-8' }
       }))
+      if (epoch !== pairingEpoch) return false
       if (rawHash) {
         hasWrittenPluginHash = true
         writtenHashes.set(item.id, targetUrl)
@@ -752,8 +815,9 @@ async function storePluginParts(meta, parts, epoch, hashes) {
         }
       }
     } catch (e) {}
-    if (epoch !== pairingEpoch) return
-  }
+    if (epoch !== pairingEpoch) return false
+  })
+  if (epoch !== pairingEpoch) return
   if (writtenHashes.size > 0 && typeof cache.keys === 'function' && epoch === pairingEpoch) {
     try {
       const existingKeys = await cache.keys()
@@ -762,6 +826,7 @@ async function storePluginParts(meta, parts, epoch, hashes) {
       writtenHashes.forEach((keepUrl, id) => {
         encodedIds.set('/__dsh_plugin_hash__/' + encodeURIComponent(id), keepUrl)
       })
+      const toDelete = []
       for (const req of existingKeys) {
         if (epoch !== pairingEpoch) return
         const raw = typeof req === 'string' ? req : (req && req.url ? req.url : '')
@@ -770,20 +835,22 @@ async function storePluginParts(meta, parts, epoch, hashes) {
         try { parsed = new URL(raw, self.location.origin) } catch (e) { continue }
         const keepUrl = encodedIds.get(parsed.pathname)
         if (keepUrl) {
-          if (parsed.href !== keepUrl) {
-            try { await cache.delete(req) } catch (e) {}
-          }
+          if (parsed.href !== keepUrl) toDelete.push(req)
           continue
         }
         if (parsed.pathname === '/plugins/' && parsed.search.indexOf('??') === 0) {
           const suffixIdx = parsed.search.indexOf('/client.js&rev=')
           if (suffixIdx > 2) {
             const legacyId = parsed.search.slice(2, suffixIdx)
-            if (writtenHashes.has(legacyId)) {
-              try { await cache.delete(req) } catch (e) {}
-            }
+            if (writtenHashes.has(legacyId)) toDelete.push(req)
           }
         }
+      }
+      if (toDelete.length > 0 && epoch === pairingEpoch) {
+        await runWithConcurrency(toDelete, WORKER_POOL_CONCURRENCY, () => epoch !== pairingEpoch, async (req) => {
+          if (epoch !== pairingEpoch) return false
+          try { await cache.delete(req) } catch (e) {}
+        })
       }
     } catch (e) {}
   }
@@ -885,39 +952,69 @@ async function readPluginParts(cache, entries, epoch) {
   const parts = new Array(entries.length)
   const misses = []
   let bytes = 0
-  for (let i = 0; i < entries.length; i += 1) {
-    if (epoch !== pairingEpoch) return { stale: true }
-    const entry = entries[i]
+  let stale = false
+  let overflow = false
+  let aborted = false
+  await runWithConcurrency(entries, WORKER_POOL_CONCURRENCY, () => aborted || epoch !== pairingEpoch, async (entry, i) => {
+    if (epoch !== pairingEpoch) {
+      stale = true
+      aborted = true
+      return false
+    }
     let hit = null
     let matchedUrl = ''
     if (entry.hash && isContentHash(entry.hash)) {
       const hashUrl = pluginHashCacheUrl(entry.id, entry.hash)
       try { hit = await cache.match(hashUrl) } catch (e) {}
-      if (epoch !== pairingEpoch) return { stale: true }
+      if (epoch !== pairingEpoch) {
+        stale = true
+        aborted = true
+        return false
+      }
       if (hit) matchedUrl = hashUrl
     }
     if (!hit) {
       const partUrl = pluginCacheUrl(entry.id, entry.rev)
       try { hit = await cache.match(partUrl) } catch (e) {}
-      if (epoch !== pairingEpoch) return { stale: true }
+      if (epoch !== pairingEpoch) {
+        stale = true
+        aborted = true
+        return false
+      }
       if (hit) matchedUrl = partUrl
     }
     if (hit) {
       if (hit.ok && isCacheEntryEligible(requestUrlObject(matchedUrl), hit)) {
         try {
           const part = await readResponseBytes(hit, MAX_PART_BYTES)
-          if (epoch !== pairingEpoch) return { stale: true }
+          if (epoch !== pairingEpoch) {
+            stale = true
+            aborted = true
+            return false
+          }
+          if (aborted) return false
           bytes += part.length
-          if (bytes > MAX_PLUGIN_BATCH_BYTES) return { parts, misses, bytes, overflow: true }
+          if (bytes > MAX_PLUGIN_BATCH_BYTES) {
+            overflow = true
+            aborted = true
+            return false
+          }
           parts[i] = part
-          continue
+          return
         } catch (e) {}
       }
       try { await cache.delete(matchedUrl) } catch (e) {}
-      if (epoch !== pairingEpoch) return { stale: true }
+      if (epoch !== pairingEpoch) {
+        stale = true
+        aborted = true
+        return false
+      }
     }
-    misses.push({ index: i, entry })
-  }
+    if (!aborted) misses.push({ index: i, entry })
+  })
+  if (stale || epoch !== pairingEpoch) return { stale: true }
+  if (overflow) return { parts, misses, bytes, overflow: true }
+  misses.sort((a, b) => a.index - b.index)
   return { parts, misses, bytes }
 }
 const inFlightPartFetches = new Map()
@@ -957,7 +1054,7 @@ function fetchBootPluginHashesShared(boot, epoch) {
       const request = typeof Request === 'function'
         ? new Request(url, { method: 'GET', credentials: 'same-origin', cache: 'no-store' })
         : { url, method: 'GET' }
-      res = await fetch(request)
+      res = await fetchWithTimeout(request, undefined, PLUGIN_FETCH_TIMEOUT_MS)
     } catch (e) {
       return epoch !== pairingEpoch ? { kind: 'stale' } : { kind: 'unavailable' }
     }
@@ -996,7 +1093,7 @@ function fetchSinglePartShared(entry, epoch) {
     let res
     try {
       const request = typeof Request === 'function' ? new Request(url, { credentials: 'same-origin' }) : url
-      res = await fetch(request)
+      res = await fetchWithTimeout(request, undefined, PLUGIN_FETCH_TIMEOUT_MS)
     } catch (e) {
       return epoch !== pairingEpoch ? { kind: 'stale' } : { kind: 'unavailable' }
     }
@@ -1037,32 +1134,53 @@ async function fetchMissingDirect(misses, event, epoch, budget) {
   const fetched = new Map()
   const stores = []
   const bytesBudget = budget || createPluginByteBudget(0)
+  let stale = false
+  let mismatch = false
+  let tooLarge = false
+  let aborted = false
   async function flushStores() {
     if (stores.length > 0) {
       try { await Promise.all(stores) } catch (e) {}
       stores.length = 0
     }
   }
-  for (const miss of misses) {
-    if (epoch !== pairingEpoch) return { stale: true }
+  await runWithConcurrency(misses, WORKER_POOL_CONCURRENCY, () => aborted || epoch !== pairingEpoch, async (miss) => {
+    if (epoch !== pairingEpoch) {
+      stale = true
+      aborted = true
+      return false
+    }
     const result = await fetchSinglePartShared(miss.entry, epoch)
-    if (epoch !== pairingEpoch || result.kind === 'stale') return { stale: true }
-    if (result.kind === 'mismatch') return { mismatch: true }
-    if (result.kind !== 'ok') continue
+    if (epoch !== pairingEpoch || result.kind === 'stale') {
+      stale = true
+      aborted = true
+      return false
+    }
+    if (result.kind === 'mismatch') {
+      mismatch = true
+      aborted = true
+      return false
+    }
+    if (result.kind !== 'ok' || aborted) return
     if (!bytesBudget.add(result.part.length)) {
-      await flushStores()
-      return { tooLarge: true }
+      tooLarge = true
+      aborted = true
+      return false
     }
     fetched.set(miss.entry.id + '\u0000' + miss.entry.rev, result.part)
     if (result.storePromise) {
       if (event && typeof event.waitUntil === 'function') event.waitUntil(result.storePromise)
       else stores.push(result.storePromise)
     }
+  })
+  if (stale || epoch !== pairingEpoch) return { stale: true }
+  if (mismatch) return { mismatch: true }
+  if (tooLarge) {
+    await flushStores()
+    return { tooLarge: true }
   }
-  if (stores.length > 0) {
-    try { await Promise.all(stores) } catch (e) {}
-    if (epoch !== pairingEpoch) return { stale: true }
-  }
+  await flushStores()
+  if (epoch !== pairingEpoch) return { stale: true }
   return fetched.size === misses.length ? { map: fetched } : null
 }
 function fetchMissingDeltaShared(misses, epoch) {
@@ -1080,7 +1198,7 @@ function fetchMissingDeltaShared(misses, epoch) {
         body
       }
       const request = typeof Request === 'function' ? new Request(url, init) : { url, method: 'POST', headers: init.headers, body }
-      const res = await fetch(request)
+      const res = await fetchWithTimeout(request, undefined, PLUGIN_FETCH_TIMEOUT_MS)
       if (epoch !== pairingEpoch) return { kind: 'stale' }
       if (res && await isExplicitDeviceRevocation(res)) {
         await notifyAuthLost()
@@ -1145,27 +1263,45 @@ async function fetchMissingDelta(misses, event, epoch, budget) {
   const merged = new Map()
   const stores = []
   const bytesBudget = budget || createPluginByteBudget(0)
+  let stale = false
+  let mismatch = false
+  let tooLarge = false
+  let failed = false
+  let aborted = false
   async function flushStores() {
     if (stores.length > 0) {
       try { await Promise.all(stores) } catch (e) {}
       stores.length = 0
     }
   }
-  for (const chunk of chunks) {
-    if (epoch !== pairingEpoch) return { stale: true }
-    const result = await fetchMissingDeltaShared(chunk, epoch)
-    if (epoch !== pairingEpoch || result.kind === 'stale') return { stale: true }
-    if (result.kind === 'mismatch') return { mismatch: true }
-    if (result.kind !== 'ok') {
-      await flushStores()
-      if (epoch !== pairingEpoch) return { stale: true }
-      if (merged.size > 0) return { map: merged, incomplete: true }
-      return null
+  await runWithConcurrency(chunks, WORKER_POOL_CONCURRENCY, () => aborted || epoch !== pairingEpoch, async (chunk) => {
+    if (epoch !== pairingEpoch) {
+      stale = true
+      aborted = true
+      return false
     }
+    const result = await fetchMissingDeltaShared(chunk, epoch)
+    if (epoch !== pairingEpoch || result.kind === 'stale') {
+      stale = true
+      aborted = true
+      return false
+    }
+    if (result.kind === 'mismatch') {
+      mismatch = true
+      aborted = true
+      return false
+    }
+    if (result.kind !== 'ok') {
+      failed = true
+      aborted = true
+      return false
+    }
+    if (stale || mismatch || tooLarge || epoch !== pairingEpoch) return false
     for (const pair of result.map.entries()) {
       if (!bytesBudget.add(pair[1].length)) {
-        await flushStores()
-        return { tooLarge: true }
+        tooLarge = true
+        aborted = true
+        return false
       }
       merged.set(pair[0], pair[1])
     }
@@ -1173,9 +1309,19 @@ async function fetchMissingDelta(misses, event, epoch, budget) {
       if (event && typeof event.waitUntil === 'function') event.waitUntil(result.storePromise)
       else stores.push(result.storePromise)
     }
+  })
+  if (stale || epoch !== pairingEpoch) return { stale: true }
+  if (mismatch) return { mismatch: true }
+  if (tooLarge) {
+    await flushStores()
+    return { tooLarge: true }
   }
   await flushStores()
   if (epoch !== pairingEpoch) return { stale: true }
+  if (failed) {
+    if (merged.size > 0) return { map: merged, incomplete: true }
+    return null
+  }
   for (const miss of misses) {
     if (!merged.has(miss.entry.id + '\u0000' + miss.entry.rev)) return null
   }
@@ -1335,7 +1481,7 @@ function fetchWholeComboShared(url, epoch, expectedEntries) {
     const request = typeof Request === 'function' ? new Request(url.href, init) : url.href
     let res
     try {
-      res = await fetch(request)
+      res = await fetchWithTimeout(request, undefined, PLUGIN_FETCH_TIMEOUT_MS)
     } catch (e) {
       return epoch !== pairingEpoch ? { kind: 'stale' } : { kind: 'network-error', error: e }
     }
@@ -1465,12 +1611,12 @@ async function handleUnknownCombo(req, url, event, epoch, retry) {
   let res
   try {
     const request = retry ? reloadRequest(req) : req
-    res = await fetch(request)
+    res = await fetchWithTimeout(request, undefined, PLUGIN_FETCH_TIMEOUT_MS)
   } catch (err) {
     if (epoch !== pairingEpoch) return staleAuthResponse()
-    if (req.destination !== 'script') throw err
+    if ((err && err.name === 'AbortError') || req.destination !== 'script') throw err
     const request = retry ? reloadRequest(req) : req
-    res = await fetch(request)
+    res = await fetchWithTimeout(request, undefined, PLUGIN_FETCH_TIMEOUT_MS)
   }
   if (epoch !== pairingEpoch) return staleAuthResponse()
   if (res && await isExplicitDeviceRevocation(res)) {
@@ -1640,7 +1786,7 @@ async function precacheShellPath(cache, path) {
     return
   }
   let res
-  try { res = await fetch(url.href, { credentials: 'same-origin' }) } catch (e) { return }
+  try { res = await fetchWithTimeout(url.href, { credentials: 'same-origin' }, ASSET_FETCH_TIMEOUT_MS) } catch (e) { return }
   if (!res || !res.ok || !isCacheEntryEligible(url, res)) return
   try {
     await cache.put(path, typeof res.clone === 'function' ? res.clone() : res)
@@ -2003,11 +2149,11 @@ async function handlePluginChunkRequest(req, url, event, chunk) {
   const request = reload ? reloadRequest(req) : req
   let res
   try {
-    res = await fetch(request)
+    res = await fetchWithTimeout(request, undefined, ASSET_FETCH_TIMEOUT_MS)
   } catch (err) {
     if (epoch !== pairingEpoch) return staleAuthResponse()
-    if (req.destination !== 'script') throw err
-    res = await fetch(request)
+    if ((err && err.name === 'AbortError') || req.destination !== 'script') throw err
+    res = await fetchWithTimeout(request, undefined, ASSET_FETCH_TIMEOUT_MS)
   }
   if (epoch !== pairingEpoch) return staleAuthResponse()
   if (res && await isExplicitDeviceRevocation(res)) {
@@ -2088,7 +2234,7 @@ self.addEventListener('fetch', (event) => {
   }
 
   if (req.method === 'GET') {
-    event.respondWith(networkFirst(req, RUNTIME_CACHE))
+    event.respondWith(networkFirst(req, RUNTIME_CACHE, event))
     return
   }
 })
@@ -2127,7 +2273,7 @@ async function staleWhileRevalidate(req, cacheName, event, accept) {
     if (epoch !== pairingEpoch) return staleAuthResponse()
     cached = null
   }
-  const net = fetch(req).then(async (res) => {
+  const net = fetchWithTimeout(req, undefined, ASSET_FETCH_TIMEOUT_MS).then(async (res) => {
     if (epoch !== pairingEpoch) return staleAuthResponse()
     if (res && await isExplicitDeviceRevocation(res)) {
       await notifyAuthLost()
@@ -2174,13 +2320,13 @@ async function cacheFirst(req, cacheName, accept, reload) {
   const request = reload ? reloadRequest(req) : req
   let res
   try {
-    res = await fetch(request)
+    res = await fetchWithTimeout(request, undefined, ASSET_FETCH_TIMEOUT_MS)
   } catch (err) {
     if (epoch !== pairingEpoch) return staleAuthResponse()
     // A dropped TLS connection during an immutable script fetch can stop
     // the loader before the page has a chance to display a retry button.
-    if (!accept || req.destination !== 'script') throw err
-    res = await fetch(request)
+    if ((err && err.name === 'AbortError') || !accept || req.destination !== 'script') throw err
+    res = await fetchWithTimeout(request, undefined, ASSET_FETCH_TIMEOUT_MS)
   }
   if (epoch !== pairingEpoch) return staleAuthResponse()
   if (res && await isExplicitDeviceRevocation(res)) {
@@ -2195,18 +2341,105 @@ async function cacheFirst(req, cacheName, accept, reload) {
   return res
 }
 
-async function networkFirst(req, cacheName) {
+function isRuntimeDynamicUrl(url) {
+  if (!url) return false
+  if (isContentAddressedAsset(url.pathname)) return false
+  if (isPluginComboUrl(url)) return false
+  if (url.pathname.indexOf('/__dsh_chunk_hash__/') === 0) return false
+  if (parsePluginChunkUrl(url)) return false
+  return true
+}
+
+async function enforceRuntimeDynamicCap(cache, epoch) {
+  if (!cache || typeof cache.keys !== 'function' || epoch !== pairingEpoch) return
+  try {
+    const keys = await cache.keys()
+    if (epoch !== pairingEpoch) return
+    const dynamicKeys = []
+    for (const req of keys) {
+      const raw = typeof req === 'string' ? req : (req && req.url ? req.url : '')
+      if (!raw) continue
+      let parsed
+      try { parsed = new URL(raw, self.location.origin) } catch (e) { continue }
+      if (isRuntimeDynamicUrl(parsed)) dynamicKeys.push(req)
+    }
+    if (dynamicKeys.length <= RUNTIME_DYNAMIC_MAX_ENTRIES) return
+    const toDelete = dynamicKeys.slice(0, dynamicKeys.length - RUNTIME_DYNAMIC_MAX_ENTRIES)
+    await runWithConcurrency(toDelete, WORKER_POOL_CONCURRENCY, () => epoch !== pairingEpoch, async (req) => {
+      if (epoch !== pairingEpoch) return false
+      try { await cache.delete(req) } catch (e) {}
+    })
+  } catch (e) {}
+}
+
+async function pruneObsoleteRuntimeAssets(shell, epoch, docSeq, launchId, changed) {
+  if (!shell || !launchDocOrderOk(epoch, docSeq)) return
+  try {
+    if (typeof caches.keys === 'function') {
+      const names = await caches.keys()
+      if (!launchDocOrderOk(epoch, docSeq)) return
+      if (!Array.isArray(names) || names.indexOf(RUNTIME_CACHE) === -1) return
+    }
+    const cache = await caches.open(RUNTIME_CACHE)
+    if (!cache || typeof cache.keys !== 'function' || !launchDocOrderOk(epoch, docSeq)) return
+    const keepUrls = new Set()
+    const addKeep = (raw) => {
+      if (!raw) return
+      let parsed
+      try { parsed = new URL(String(raw), self.location.origin + '/') } catch (e) { return }
+      if (parsed.origin === self.location.origin && parsed.pathname.indexOf('/assets/') === 0) {
+        keepUrls.add(parsed.href)
+      }
+    }
+    if (Array.isArray(shell.urls)) {
+      for (const u of shell.urls) addKeep(u)
+    }
+    if (typeof shell.styles === 'string' && shell.styles) {
+      for (const s of shell.styles.split('|')) addKeep(s)
+    }
+    if (shell.boot && shell.boot.entries && typeof shell.boot.entries.forEach === 'function') {
+      shell.boot.entries.forEach((entry) => {
+        if (entry && entry.url) addKeep(entry.url)
+      })
+    }
+    if (!changed) {
+      for (const raw of observedAssetsForEpoch(epoch, launchId)) addKeep(raw)
+    }
+    const keys = await cache.keys()
+    if (!launchDocOrderOk(epoch, docSeq)) return
+    const toDelete = []
+    for (const req of keys) {
+      const raw = typeof req === 'string' ? req : (req && req.url ? req.url : '')
+      if (!raw) continue
+      let parsed
+      try { parsed = new URL(raw, self.location.origin) } catch (e) { continue }
+      if (parsed.origin !== self.location.origin) continue
+      if (parsed.pathname.indexOf('/assets/') !== 0 || !isContentAddressedAsset(parsed.pathname)) continue
+      if (!keepUrls.has(parsed.href)) toDelete.push(req)
+    }
+    if (toDelete.length === 0) return
+    await runWithConcurrency(toDelete, WORKER_POOL_CONCURRENCY, () => !launchDocOrderOk(epoch, docSeq), async (req) => {
+      if (!launchDocOrderOk(epoch, docSeq)) return false
+      try { await cache.delete(req) } catch (e) {}
+    })
+  } catch (e) {}
+}
+
+async function networkFirst(req, cacheName, event) {
   const epoch = pairingEpoch
   const cache = await caches.open(cacheName)
   if (epoch !== pairingEpoch) return staleAuthResponse()
   const url = requestUrlObject(req)
   try {
-    const res = await fetch(req)
+    const res = await fetchWithTimeout(req, undefined, ASSET_FETCH_TIMEOUT_MS)
     if (epoch !== pairingEpoch) return staleAuthResponse()
     if (res && res.ok && req.method === 'GET' && !isEndlessResponse(res) &&
         isCacheEntryEligible(url, res) && networkFirstPayloadOk(url, res)) {
       if (epoch !== pairingEpoch) return staleAuthResponse()
-      cache.put(req, res.clone()).catch(() => {})
+      const write = cache.put(req, res.clone())
+        .then(() => (cacheName === RUNTIME_CACHE ? enforceRuntimeDynamicCap(cache, epoch) : undefined))
+        .catch(() => {})
+      if (event && typeof event.waitUntil === 'function') event.waitUntil(write)
     }
     if (epoch !== pairingEpoch) return staleAuthResponse()
     return res
@@ -2304,19 +2537,11 @@ async function detectHostedOfflineMeta(preloadedMeta) {
     checkedAt: null,
     statusUrl
   }
-  let timer = null
   try {
-    let signal
-    if (typeof AbortController === 'function') {
-      const ac = new AbortController()
-      timer = setTimeout(() => { try { ac.abort() } catch (e) {} }, 2500)
-      signal = ac.signal
-    }
-    const res = await fetch(statusUrl, {
+    const res = await fetchWithTimeout(statusUrl, {
       mode: 'cors',
-      cache: 'no-store',
-      ...(signal ? { signal } : {})
-    })
+      cache: 'no-store'
+    }, STATUS_FETCH_TIMEOUT_MS)
     if (!res || !res.ok || typeof res.json !== 'function') return base
     const payload = await res.json()
     const data = payload && payload.data && typeof payload.data === 'object' ? payload.data : null
@@ -2330,8 +2555,6 @@ async function detectHostedOfflineMeta(preloadedMeta) {
     return { reason, state, deviceName, lastSeenAt, checkedAt, statusUrl }
   } catch (e) {
     return base
-  } finally {
-    if (timer !== null) clearTimeout(timer)
   }
 }
 
@@ -2577,49 +2800,49 @@ async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUr
     for (const raw of observedAssetsForEpoch(epoch, targetLaunchId)) pushRaw(raw)
     for (const path of PWA_SWR_PATHS) pushRaw(self.location.origin + path)
     const all = assetUrls.concat(swrUrls, comboUrls, otherUrls).slice(0, PREWARM_MAX_URLS)
-    for (let i = 0; i < all.length; i += 1) {
-      if (epoch !== pairingEpoch) return
-      if (typeof docSeq === 'number' && !launchDocOrderOk(epoch, docSeq)) return
-      const targetUrl = all[i]
+    const isCancelled = () => epoch !== pairingEpoch || (typeof docSeq === 'number' && !launchDocOrderOk(epoch, docSeq))
+    await runWithConcurrency(all, WORKER_POOL_CONCURRENCY, isCancelled, async (targetUrl) => {
+      if (isCancelled()) return false
       try {
         const p = new URL(targetUrl)
         if (isPluginComboUrl(p)) {
           await prewarmComboUrl(p, epoch, allowRecheck, conflicts, launchContext)
-          if (epoch !== pairingEpoch) return
-          continue
+          if (isCancelled()) return false
+          return
         }
         const swrPath = PWA_SWR_PATHS.has(p.pathname)
         const c = await caches.open(swrPath ? SHELL_CACHE : RUNTIME_CACHE)
-        if (epoch !== pairingEpoch) return
+        if (isCancelled()) return false
         const chunk = !swrPath ? parsePluginChunkUrl(p) : null
         const boot = chunk ? await getActiveBoot(epoch) : null
-        if (epoch !== pairingEpoch) return
+        if (isCancelled()) return false
         let chunkOwner = chunk && boot && boot.entries ? boot.entries.get(chunk.ownerId) : null
         if (chunkOwner && chunkOwner.rev !== chunk.rev) chunkOwner = null
         if (chunk && chunkOwner && !chunkOwner.hash && !boot.hashesLoaded && await hasCachedChunkHashes(c)) {
           await fetchBootPluginHashesShared(boot, epoch)
-          if (epoch !== pairingEpoch) return
+          if (isCancelled()) return false
         }
         const lookupUrl = (chunk && chunkOwner && isContentHash(chunkOwner.hash))
           ? pluginChunkHashCacheUrl(chunk.ownerId, chunk.fileName, chunkOwner.hash, boot.releaseKey || '')
           : targetUrl
         const hit = await c.match(lookupUrl)
-        if (epoch !== pairingEpoch) return
+        if (isCancelled()) return false
         if (hit) {
           const hitOk = hit.ok && isCacheEntryEligible(p, hit) && (swrPath ? swrPayloadOk(p, hit) : immutablePayloadOk(p, hit))
-          if (hitOk) continue
+          if (hitOk) return
           try { await c.delete(lookupUrl) } catch (e) {}
-          if (epoch !== pairingEpoch) return
+          if (isCancelled()) return false
         }
-        const res = await fetch(typeof Request === 'function' ? new Request(targetUrl, { credentials: 'same-origin' }) : { url: targetUrl, method: 'GET' })
-        if (epoch !== pairingEpoch) return
+        const req = typeof Request === 'function' ? new Request(targetUrl, { credentials: 'same-origin' }) : { url: targetUrl, method: 'GET' }
+        const res = await fetchWithTimeout(req, undefined, ASSET_FETCH_TIMEOUT_MS)
+        if (isCancelled()) return false
         if (res && await isExplicitDeviceRevocation(res)) {
           await notifyAuthLost()
-          return
+          return false
         }
         const ok = swrPath ? swrPayloadOk(p, res) : immutablePayloadOk(p, res)
         if (res && res.ok && !isEndlessResponse(res) && ok && isCacheEntryEligible(p, res)) {
-          if (epoch !== pairingEpoch) return
+          if (isCancelled()) return false
           const headerHash = chunk ? responseHeader(res, 'x-dsh-chunk-owner-hash') : null
           const ownerHash = chunk
             ? ((chunkOwner && isContentHash(chunkOwner.hash) ? chunkOwner.hash : '') ||
@@ -2632,7 +2855,7 @@ async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUr
           }
         }
       } catch (e) {}
-    }
+    })
   } catch (e) {}
 }
 
@@ -2799,6 +3022,8 @@ async function cacheAppShell(shell, notify, epoch, allowRecheck, conflictedBatch
     })
   } catch (e) {}
   if (!committed || !launchDocOrderOk(epoch, seq)) return false
+  await pruneObsoleteRuntimeAssets(shell, epoch, seq, targetLaunchId, committed.changed)
+  if (!launchDocOrderOk(epoch, seq)) return false
   await prewarmImmutableUrls(shell.urls, epoch, allowRecheck, conflictedBatchUrls, targetLaunchId, seq)
   if (!launchDocOrderOk(epoch, seq)) return false
   return true
@@ -3113,16 +3338,16 @@ async function revalidateAppShell(handoff, cachedEtag, state, docSeq) {
     if (cachedEtag) rootReq.headers['if-none-match'] = cachedEtag
   }
   try {
-    let res = await fetch(rootReq)
+    let res = await fetchWithTimeout(rootReq, undefined, REVALIDATE_FETCH_TIMEOUT_MS)
     if (epoch !== pairingEpoch) return null
     // The installed start_url keeps its one-use ticket. A paired phone
     // needs only the root check. Redeem only for a missing device cookie.
     if (handoff && res && res.status === 401) {
       if (state) setLaunchState(state, 'auth-recovering')
       try {
-        await fetch(handoff)
+        await fetchWithTimeout(handoff, undefined, REVALIDATE_FETCH_TIMEOUT_MS)
         if (epoch !== pairingEpoch) return null
-        res = await fetch(rootReq)
+        res = await fetchWithTimeout(rootReq, undefined, REVALIDATE_FETCH_TIMEOUT_MS)
       } catch (e) { /* The original 401 remains authoritative. */ }
     }
     if (epoch !== pairingEpoch) return null
@@ -3489,6 +3714,27 @@ async function serveCachedLaunch(cached, handoff, event, docSeq, launchId) {
     launchId: targetLaunchId,
     state: launchState
   })
+  const activeRevoking = Boolean(
+    activeRevalidation &&
+    activeRevalidation.epoch === epoch &&
+    activeRevalidation.state &&
+    (activeRevalidation.state.value === 'auth-recovering' || activeRevalidation.state.value === 'revoked')
+  )
+  const needsBlockingCheck = !hasValidStructure || Boolean(handoff) || activeRevoking ||
+    launchState.value === 'auth-recovering' || launchState.value === 'revoked'
+  if (!needsBlockingCheck) {
+    const immediateHtml = applyLaunchContextToHtml(cachedInfo.html, {
+      cache: 'cached',
+      serverTiming: cachedTiming,
+      etag: cachedEtag || '',
+      assets: cachedResourceSig,
+      bootSig: cachedBootSig,
+      launchId: targetLaunchId
+    })
+    return new Response(immediateHtml, {
+      headers: shellResponseHeaders({ etag: cachedEtag, assets: cachedResourceSig, bootSig: cachedBootSig }, { cache: 'cached', serverTiming: cachedTiming })
+    })
+  }
   const race = await raceLaunchCheck(checked, LAUNCH_RACE_MS)
   if (epoch !== pairingEpoch) return retryBody()
   let current = race.timedOut ? null : race.value
@@ -3605,7 +3851,7 @@ async function handleAppShellNavigation(req, url, event) {
 async function networkFirstNavigation(req) {
   const epoch = pairingEpoch
   try {
-    const res = await fetch(req)
+    const res = await fetchWithTimeout(req, undefined, NAV_FETCH_TIMEOUT_MS)
     if (epoch !== pairingEpoch) return staleAuthResponse()
     if (res && res.status >= 502 && res.status <= 504) {
       const meta = await readHostedMeta()
