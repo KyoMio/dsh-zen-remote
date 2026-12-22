@@ -2238,6 +2238,7 @@ const APPLE_TOUCH = '<link rel="apple-touch-icon" href="/pwa/icons/icon-maskable
 const BOOT_SHELL_CSS = [
   '#dsh-zen-boot{position:fixed;inset:0;z-index:2147483010;display:flex;flex-direction:column;align-items:center;gap:12px;padding:max(16px,env(safe-area-inset-top)) 24px max(16px,env(safe-area-inset-bottom));background:var(--dsh-boot-bg,var(--zb-bg));--zb-bg:#fff;color:#111318;font-family:-apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;text-align:center;overflow:auto;--zb-sub:#667085;--zb-track:rgba(15,17,21,.08);--zb-accent:#3D5CFF}',
   '@media (prefers-color-scheme:dark){#dsh-zen-boot{--zb-bg:#151517;color:#f4f5f7;--zb-sub:#9aa3b2;--zb-track:rgba(255,255,255,.12);--zb-accent:#8299ff}}',
+  'body[data-ds-dark-theme] #dsh-zen-boot{--zb-bg:#151517;color:#f4f5f7;--zb-sub:#9aa3b2;--zb-track:rgba(255,255,255,.12);--zb-accent:#8299ff}',
   'html[data-ds-theme-source="light"] #dsh-zen-boot{--zb-bg:#fff;color:#111318;--zb-sub:#667085;--zb-track:rgba(15,17,21,.08);--zb-accent:#3D5CFF}',
   'html[data-ds-theme-source="dark"] #dsh-zen-boot{--zb-bg:#151517;color:#f4f5f7;--zb-sub:#9aa3b2;--zb-track:rgba(255,255,255,.12);--zb-accent:#8299ff}',
   '#dsh-zen-boot>*{flex:none}',
