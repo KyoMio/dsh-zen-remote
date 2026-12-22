@@ -25,6 +25,26 @@ const CONFIG_ENV = {
   lang: 'LAN_GATE_LANG',
 }
 
+function resolveTargetProtocol(webServer) {
+  return (webServer && typeof webServer.protocol === 'string' && webServer.protocol)
+    ? webServer.protocol
+    : 'http:'
+}
+
+// Inline on purpose — dsh-host-webserver exports isWildcardHost() only from
+// 0.2.x, and the peer range still admits 0.1.7 hosts where importing that
+// named export would throw at load time.
+function resolveTargetHost(webServer) {
+  const raw = (webServer && typeof webServer.host === 'string') ? webServer.host.trim() : ''
+  const unbracketed = (raw.startsWith('[') && raw.endsWith(']')) ? raw.slice(1, -1) : raw
+  if (!unbracketed || unbracketed === '0.0.0.0' || unbracketed === '::') return '127.0.0.1'
+  return unbracketed
+}
+
+function formatHostForUrl(host) {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+}
+
 export function apply(ctx, config) {
   const timer = ctx.get('timer')
   let handle = null
@@ -92,15 +112,20 @@ export function apply(ctx, config) {
       const hostPort = ctx.webServer && typeof ctx.webServer.port === 'number' ? ctx.webServer.port : undefined
       if (hostPort !== undefined && hostPort > 0) env.LAN_GATE_TARGET_PORT = String(hostPort)
     }
+    const targetProto = resolveTargetProtocol(ctx.webServer)
+    const targetHost = resolveTargetHost(ctx.webServer)
+    const targetHostForUrl = formatHostForUrl(targetHost)
+    env.LAN_GATE_TARGET_HOST = targetHost
+    env.LAN_GATE_TARGET_PROTOCOL = targetProto
     if (typeof hostedSecret === 'string' && hostedSecret !== '') {
       const tp = Number(env.LAN_GATE_TARGET_PORT || 3080)
       if (env.LAN_GATE_HOSTED_GRANT_VERIFY_URL === undefined) {
-        env.LAN_GATE_HOSTED_GRANT_VERIFY_URL = `http://127.0.0.1:${tp}/_dsh/zen-remote/hosted/redeem-grant`
+        env.LAN_GATE_HOSTED_GRANT_VERIFY_URL = `${targetProto}//${targetHostForUrl}:${tp}/_dsh/zen-remote/hosted/redeem-grant`
       }
     } else {
       delete env.LAN_GATE_HOSTED_GRANT_VERIFY_URL
     }
-    return { env, values }
+    return { env, values, targetProto, targetHost, targetHostForUrl }
   }
 
   const scheduleCrashRestart = (spawnedAt, outcome, hostedFlag, spawnedHandle, myGen) => {
@@ -139,21 +164,9 @@ export function apply(ctx, config) {
       // authenticatedUrl 是 connection 服务的公开方法，0.1.1 没有它——用它是不是
       // 函数来判断跑在哪一版，比看版本号可靠。只把这个 URL 交给子进程，密钥一律
       // 不传。
-      const { env, values } = childEnv(hostedFlag)
+      const { env, values, targetProto, targetHost, targetHostForUrl } = childEnv(hostedFlag)
       const targetPort = Number(env.LAN_GATE_TARGET_PORT || 3080)
-      const proto = (ctx.webServer && typeof ctx.webServer.protocol === 'string')
-        ? ctx.webServer.protocol
-        : 'http:'
-      const rawHost = (ctx.webServer && typeof ctx.webServer.host === 'string' && ctx.webServer.host)
-        ? ctx.webServer.host
-        : '127.0.0.1'
-      // Inline on purpose — dsh-host-webserver exports isWildcardHost() only from
-      // 0.2.x, and the peer range still admits 0.1.7 hosts where importing that
-      // named export would throw at load time.
-      const hostForUrl = (!rawHost || rawHost === '0.0.0.0' || rawHost === '::' || rawHost === '[::]')
-        ? '127.0.0.1'
-        : (rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost)
-      const baseUrl = proto + '//' + hostForUrl + ':' + targetPort
+      const baseUrl = targetProto + '//' + targetHostForUrl + ':' + targetPort
       let tokenUrl = resolveUpstreamTokenUrl(ctx, ctx.webServer, baseUrl)
       if (tokenUrl === undefined && typeof ctx.connection?.authenticatedUrl !== 'function') {
         const loader = (typeof ctx.get === 'function' ? ctx.get('loader') : undefined) ?? ctx.reflect?.get?.('loader')
@@ -183,7 +196,8 @@ export function apply(ctx, config) {
       if (isBatchWrapper || nodePath === process.execPath) env['ELECTRON_RUN_AS_NODE'] = '1'
       if (tokenUrl !== undefined) env['LAN_GATE_UPSTREAM_TOKEN_URL'] = tokenUrl
       else delete env['LAN_GATE_UPSTREAM_TOKEN_URL']
-      env['LAN_GATE_TARGET_PROTOCOL'] = proto
+      env['LAN_GATE_TARGET_HOST'] = targetHost
+      env['LAN_GATE_TARGET_PROTOCOL'] = targetProto
       handle = ctx.subprocess.spawn({
         argv: [nodePath, serverFile],
         cwd: here,

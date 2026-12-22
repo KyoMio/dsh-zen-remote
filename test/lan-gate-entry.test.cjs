@@ -14,18 +14,24 @@ process.on('exit', () => { try { fs.rmSync(TEMP_HOME, { recursive: true, force: 
 const FLUSH = () => new Promise((resolve) => setImmediate(resolve))
 const loadEntry = () => import('../lan-gate.mjs')
 
-async function spawnWith({ env = {}, config, webServerPort }) {
+async function spawnWith({ env = {}, config, webServerPort, webServer }) {
   const saved = { ...process.env }
   for (const key of [
+    'LAN_GATE_TARGET_HOST',
     'LAN_GATE_TARGET_PORT',
+    'LAN_GATE_TARGET_PROTOCOL',
+    'LAN_GATE_HOSTED_GRANT_VERIFY_URL',
     'LAN_GATE_UPSTREAM_TOKEN_URL',
     'LAN_GATE_VAPID_SUBJECT',
     'LAN_GATE_VAPID_SUBJECT_EXPLICIT',
   ]) delete process.env[key]
   Object.assign(process.env, env)
   const spawned = []
+  const resolvedWebServer = webServer !== undefined
+    ? webServer
+    : (webServerPort === undefined ? undefined : { port: webServerPort })
   const ctx = {
-    webServer: webServerPort === undefined ? undefined : { port: webServerPort },
+    webServer: resolvedWebServer,
     get() { return undefined },
     connection: { authenticatedUrl: (url) => `${url}?token=t` },
     effect(fn) { fn(); return () => {} },
@@ -507,4 +513,79 @@ test('M23: stale handle exit and delayed stdout drain never emit events for a su
   const newDrains = timers.filter((t) => t.generation === 2)
   for (const t of newDrains) t.fn()
   assert.deepEqual(ports, [{ port: 5555, gen: 3 }])
+})
+
+test('lan-gate: exports LAN_GATE_TARGET_HOST and LAN_GATE_TARGET_PROTOCOL for IPv4, IPv6, wildcard, and HTTPS upstreams', async () => {
+  // Missing webServer (0.1.7 compatibility) defaults to 127.0.0.1 over http:
+  const absent = await spawnWith({ webServer: undefined })
+  assert.equal(absent.opts.env.LAN_GATE_TARGET_HOST, '127.0.0.1')
+  assert.equal(absent.opts.env.LAN_GATE_TARGET_PROTOCOL, 'http:')
+  assert.equal(absent.opts.env.LAN_GATE_UPSTREAM_TOKEN_URL, 'http://127.0.0.1:3080?token=t')
+
+  // Wildcard binds normalize to 127.0.0.1
+  for (const wildcard of ['0.0.0.0', '::', '[::]', '']) {
+    const res = await spawnWith({ webServer: { host: wildcard, port: 3999, protocol: 'http:' } })
+    assert.equal(res.opts.env.LAN_GATE_TARGET_HOST, '127.0.0.1', `wildcard ${JSON.stringify(wildcard)}`)
+    assert.equal(res.opts.env.LAN_GATE_TARGET_PROTOCOL, 'http:')
+    assert.equal(res.opts.env.LAN_GATE_UPSTREAM_TOKEN_URL, 'http://127.0.0.1:3999?token=t')
+  }
+
+  // Concrete non-loopback IPv4 over HTTPS
+  const ipv4Https = await spawnWith({
+    env: { LAN_GATE_TARGET_HOST: 'stale.example' },
+    webServer: { host: '192.168.1.50', port: 3443, protocol: 'https:' },
+  })
+  assert.equal(ipv4Https.opts.env.LAN_GATE_TARGET_HOST, '192.168.1.50')
+  assert.equal(ipv4Https.opts.env.LAN_GATE_TARGET_PROTOCOL, 'https:')
+  assert.equal(ipv4Https.opts.env.LAN_GATE_UPSTREAM_TOKEN_URL, 'https://192.168.1.50:3443?token=t')
+
+  // IPv6 loopback (both raw and bracketed) exports unbracketed host and brackets URLs
+  for (const ipv6Host of ['::1', '[::1]']) {
+    const res = await spawnWith({ webServer: { host: ipv6Host, port: 3443, protocol: 'https:' } })
+    assert.equal(res.opts.env.LAN_GATE_TARGET_HOST, '::1', `ipv6 ${ipv6Host}`)
+    assert.equal(res.opts.env.LAN_GATE_TARGET_PROTOCOL, 'https:')
+    assert.equal(res.opts.env.LAN_GATE_UPSTREAM_TOKEN_URL, 'https://[::1]:3443?token=t')
+  }
+})
+
+test('lan-gate: constructs LAN_GATE_HOSTED_GRANT_VERIFY_URL using resolved protocol, bracketed IPv6 host, and target port', async () => {
+  const hostedCfg = { hostedActive: true, hostedSecret: 's'.repeat(32) }
+
+  const httpsIpv6 = await spawnWith({
+    config: hostedCfg,
+    webServer: { host: '::1', port: 3443, protocol: 'https:' },
+  })
+  assert.equal(
+    httpsIpv6.opts.env.LAN_GATE_HOSTED_GRANT_VERIFY_URL,
+    'https://[::1]:3443/_dsh/zen-remote/hosted/redeem-grant',
+  )
+
+  const httpIpv4 = await spawnWith({
+    config: hostedCfg,
+    webServer: { host: '10.0.0.8', port: 3081, protocol: 'http:' },
+  })
+  assert.equal(
+    httpIpv4.opts.env.LAN_GATE_HOSTED_GRANT_VERIFY_URL,
+    'http://10.0.0.8:3081/_dsh/zen-remote/hosted/redeem-grant',
+  )
+
+  const wildcardHttps = await spawnWith({
+    config: hostedCfg,
+    webServer: { host: '0.0.0.0', port: 3443, protocol: 'https:' },
+  })
+  assert.equal(
+    wildcardHttps.opts.env.LAN_GATE_HOSTED_GRANT_VERIFY_URL,
+    'https://127.0.0.1:3443/_dsh/zen-remote/hosted/redeem-grant',
+  )
+
+  // Explicit override in env is preserved
+  const overridden = await spawnWith({
+    env: { LAN_GATE_HOSTED_GRANT_VERIFY_URL: 'https://custom.local:9443/verify' },
+    config: hostedCfg,
+    webServer: { host: '::1', port: 3443, protocol: 'https:' },
+  })
+  assert.equal(
+    overridden.opts.env.LAN_GATE_HOSTED_GRANT_VERIFY_URL,
+    'https://custom.local:9443/verify',
+  )
 })

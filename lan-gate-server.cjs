@@ -80,7 +80,15 @@ function cfg(envName, fileKey, fallback) {
 var PROXY_PORT = Number(cfg('LAN_GATE_PORT', 'port', 3088))
 const LISTEN_HOST = cfg('LAN_GATE_HOST', 'host', '127.0.0.1')
 const RATE_LIMIT_PER_MIN = Number(cfg('LAN_GATE_RATE_LIMIT', 'rateLimit', 120))
-const TARGET_HOST = '127.0.0.1'
+function unbracketHost(h) {
+  var s = String(h || '').trim()
+  return s.charAt(0) === '[' && s.charAt(s.length - 1) === ']' ? s.slice(1, -1) : s
+}
+function formatUrlHost(h) {
+  var s = String(h || '')
+  return s.indexOf(':') >= 0 && s.charAt(0) !== '[' ? '[' + s + ']' : s
+}
+const TARGET_HOST = unbracketHost(cfg('LAN_GATE_TARGET_HOST', 'targetHost', '127.0.0.1')) || '127.0.0.1'
 const TARGET_PORT = Number(cfg('LAN_GATE_TARGET_PORT', 'targetPort', 3080))
 // 0.1.2 browser auth: the host half hands us a one-use token URL via env.
 // ABSENT env = 0.1.1 mode — every auth-exchange branch below short-circuits
@@ -98,7 +106,8 @@ var TARGET_PROTOCOL = String(process.env.LAN_GATE_TARGET_PROTOCOL || '').toLower
   } catch (e) { UPSTREAM_TOKEN = null }
 })()
 function isLoopbackTrustedHost(h) {
-  return h === '127.0.0.1' || h === 'localhost' || h === '::1'
+  var host = unbracketHost(h).toLowerCase()
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1'
 }
 function upstreamRequest(opts, cb) {
   if (TARGET_PROTOCOL === 'https:') {
@@ -990,7 +999,13 @@ function verifyHostedGrantCallback(grant, routeId, cb) {
     'x-zen-remote-hosted-secret': HOSTED_SECRET
   }
   if (RELAY_SECRET) headers['x-zen-remote-secret'] = RELAY_SECRET
-  var vReq = transport.request(parsed, { method: 'POST', headers: headers }, function (vRes) {
+  var reqOpts = { method: 'POST', headers: headers }
+  if (parsed.protocol === 'https:') {
+    var parsedHost = unbracketHost(parsed.hostname)
+    reqOpts.rejectUnauthorized = !isLoopbackTrustedHost(parsedHost)
+    if (!net.isIP(parsedHost)) reqOpts.servername = parsedHost
+  }
+  var vReq = transport.request(parsed, reqOpts, function (vRes) {
     var chunks = []
     vRes.on('data', function (c) { if (chunks.length < 16) chunks.push(c) })
     vRes.on('end', function () {
@@ -1551,7 +1566,7 @@ function statusHandler(req, res) {
     }
   })
   json(req, res, 200, {
-    state: 'running', host: LISTEN_HOST, port: PROXY_PORT, target: TARGET_HOST + ':' + TARGET_PORT, pwa: true,
+    state: 'running', host: LISTEN_HOST, port: PROXY_PORT, target: formatUrlHost(TARGET_HOST) + ':' + TARGET_PORT, pwa: true,
     // 0.1.2 浏览器鉴权模式：token 存在 = 自动交换；缺失 = 0.1.1 直连。只报有无。
     upstreamAuth: UPSTREAM_TOKEN === null ? 'none' : 'token',
     pairing: (pairing && pairing.expiresAt > Date.now()) ? pairing : null,
@@ -2746,7 +2761,8 @@ function cleanHeaders(req, clientIp, device) {
     if (wantsHtml && lk === 'accept-encoding') continue
     out[k] = headers[k]
   }
-  var targetOrigin = 'http://' + TARGET_HOST + ':' + TARGET_PORT
+  var targetAuthority = formatUrlHost(TARGET_HOST) + ':' + TARGET_PORT
+  var targetOrigin = TARGET_PROTOCOL + '//' + targetAuthority
   // DSH's /api trust fence validates browser Origin/Referer against its own
   // origin; dropping Origin (the old behavior) or leaking the public domain
   // breaks state-changing plugin calls (e.g. dshmarket installs). Requests
@@ -2757,7 +2773,7 @@ function cleanHeaders(req, clientIp, device) {
   if (typeof headers.referer === 'string') {
     try { var refUrl = new URL(headers.referer); out['referer'] = targetOrigin + refUrl.pathname + refUrl.search } catch (e) { delete out['referer'] }
   }
-  out['host'] = TARGET_HOST + ':' + TARGET_PORT
+  out['host'] = targetAuthority
   out['x-forwarded-for'] = clientIp
   // Marking headers: only for requests that passed device auth. The local
   // user's requests stay unmarked — DSH sees them exactly as when it is
@@ -4653,7 +4669,7 @@ server.listen(PROXY_PORT, LISTEN_HOST, function () {
   var bound = server.address()
   if (bound && typeof bound.port === 'number') PROXY_PORT = bound.port
   writeRuntimePort(PROXY_PORT)
-  console.log('[lan-gate] listening on ' + LISTEN_HOST + ':' + PROXY_PORT + ' -> ' + TARGET_HOST + ':' + TARGET_PORT + ' (pwa=on, auth=pairing)')
+  console.log('[lan-gate] listening on ' + LISTEN_HOST + ':' + PROXY_PORT + ' -> ' + formatUrlHost(TARGET_HOST) + ':' + TARGET_PORT + ' (pwa=on, auth=pairing)')
 })
 
 var sweep = setInterval(function () {
