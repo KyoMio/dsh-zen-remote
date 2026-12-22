@@ -57,7 +57,7 @@
     reset.style.cssText =
       'position:fixed;right:max(10px,env(safe-area-inset-right));' +
       'bottom:max(110px,calc(env(safe-area-inset-bottom) + 110px));z-index:2147483002;' +
-      'background:rgba(76,141,255,.92);color:#fff;border:0;border-radius:999px;' +
+      'background:rgba(47, 85, 198, 0.96);color:#fff;border:0;border-radius:999px;' +
       'padding:8px 12px;font:600 12px/1 system-ui;box-shadow:0 6px 20px rgba(0,0,0,.4)'
     reset.addEventListener('click', () => {
       baseScale = 1
