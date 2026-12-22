@@ -1815,6 +1815,7 @@ function launchIdForMessageEvent(event) {
       }
       return state.launchId
     }
+    if (explicit.startsWith(SW_INSTANCE_ID + '-')) return ''
     if (sourceId !== '') {
       const byClient = findLaunchStateByClient(sourceId)
       if (byClient) return byClient.launchId
@@ -2305,13 +2306,15 @@ async function detectHostedOfflineMeta(preloadedMeta) {
   if (!meta) return null
   const statusUrl = sanitizeStatusUrl(meta.statusUrl)
   if (!statusUrl) return null
+  const lang = typeof meta.lang === 'string' ? meta.lang : ''
   const base = {
     reason: 'edge_outage',
     state: null,
     deviceName: null,
     lastSeenAt: null,
     checkedAt: null,
-    statusUrl
+    statusUrl,
+    lang
   }
   let timer = null
   try {
@@ -2336,7 +2339,7 @@ async function detectHostedOfflineMeta(preloadedMeta) {
     const deviceName = sanitizeDeviceName(data && data.deviceName !== undefined ? data.deviceName : root && root.deviceName)
     const lastSeenAt = sanitizeIsoDate(data && data.lastSeenAt !== undefined ? data.lastSeenAt : root && root.lastSeenAt)
     const checkedAt = sanitizeIsoDate(data && data.checkedAt !== undefined ? data.checkedAt : root && root.checkedAt)
-    return { reason, state, deviceName, lastSeenAt, checkedAt, statusUrl }
+    return { reason, state, deviceName, lastSeenAt, checkedAt, statusUrl, lang }
   } catch (e) {
     return base
   } finally {

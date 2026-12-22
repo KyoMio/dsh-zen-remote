@@ -494,6 +494,7 @@
 
     function fetchWithTimeout(url, baseInit, readBody) {
       clearPollTimeout()
+      var myGen = pollGeneration
       var ac = typeof AbortController === 'function' ? new AbortController() : null
       activePollController = ac
       var init = {}
@@ -502,16 +503,29 @@
       if (ac && ac.signal) init.signal = ac.signal
       return new Promise(function (resolve, reject) {
         var settled = false
-        pollTimeoutTimer = typeof setTimeout === 'function'
+        var myTimer = null
+        var timerCleared = false
+        function clearOwnTimeout() {
+          if (timerCleared || pollGeneration !== myGen || pollTimeoutTimer !== myTimer) return
+          timerCleared = true
+          pollTimeoutTimer = null
+          if (typeof clearTimeout === 'function') clearTimeout(myTimer)
+          myTimer = null
+        }
+        myTimer = typeof setTimeout === 'function'
           ? setTimeout(function () {
+              if (timerCleared || pollGeneration !== myGen || pollTimeoutTimer !== myTimer) return
+              timerCleared = true
+              pollTimeoutTimer = null
+              myTimer = null
               if (settled) return
               settled = true
-              pollTimeoutTimer = null
               if (activePollController === ac) activePollController = null
               try { if (ac) ac.abort() } catch (e) {}
               reject(new Error('poll_timeout'))
             }, POLL_TIMEOUT_MS)
           : null
+        pollTimeoutTimer = myTimer
         Promise.resolve(fetch(url, init))
           .then(function (res) {
             return typeof readBody === 'function' ? readBody(res) : res
@@ -520,14 +534,14 @@
             function (value) {
               if (settled) return
               settled = true
-              clearPollTimeout()
+              clearOwnTimeout()
               if (activePollController === ac) activePollController = null
               resolve(value)
             },
             function (err) {
               if (settled) return
               settled = true
-              clearPollTimeout()
+              clearOwnTimeout()
               if (activePollController === ac) activePollController = null
               reject(err)
             }
@@ -540,11 +554,13 @@
         cache: 'no-store',
         credentials: 'same-origin'
       }, function (res) {
-        if (!res || !res.ok) return false
+        if (!res) return false
         var offlineHeader = res.headers && typeof res.headers.get === 'function'
           ? res.headers.get('x-zen-remote-offline')
           : null
         if (offlineHeader === '1') return false
+        if (res.status === 401 || res.status === 403) return true
+        if (!res.ok) return false
         if (typeof res.text !== 'function') return true
         return res.text().then(function (html) {
           return typeof html === 'string' && (html.indexOf('id="root"') !== -1 || html.indexOf('id="dsh-zen-boot"') !== -1)
@@ -704,9 +720,10 @@
         clearOfflineBackoff()
         pollAttempt = 0
         if (document.hidden === true) return
+        abortInFlightPoll()
         if (statusEndpoint && typeof fetch === 'function') {
           clearPollTimer()
-          if (!pollInFlight) pollOnce()
+          pollOnce()
         } else {
           clearAutoRetryTimer()
           runLanReconnectTick()

@@ -377,7 +377,7 @@
               postToActiveSw(readyPayload)
             }
           }
-          sendWarmShell(ctrl)
+          if (!(window.__DSH_PWA__ && window.__DSH_PWA__.shellChecked)) sendWarmShell(ctrl)
         })
       }
       if (typeof document.addEventListener === 'function') {

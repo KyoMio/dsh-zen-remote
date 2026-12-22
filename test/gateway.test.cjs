@@ -5331,3 +5331,130 @@ test('gateway + inject.js: controllerchange re-syncs hosted meta and warm-shell,
   assert.strictEqual(updateCalls, 2, 'reg.update() is skipped while navigator.onLine is false')
 })
 
+test('gateway + inject.js: controllerchange skips duplicate dsh-warm-shell when shellChecked is already set', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+
+  async function runControllerChange(initialShellChecked) {
+    const swListeners = {}
+    const docListeners = {}
+    const postedV1 = []
+    const postedV2 = []
+    class FakeWebSocket {
+      constructor(url) {
+        this.url = url
+        this.readyState = 0
+        this.openListeners = []
+      }
+      addEventListener(type, fn) {
+        if (type === 'open') this.openListeners.push(fn)
+      }
+    }
+    const swV1 = { postMessage: (m) => postedV1.push(m) }
+    const swV2 = { postMessage: (m) => postedV2.push(m) }
+    const reg = { active: swV1, update: async () => {} }
+    const root = { childElementCount: 1, firstElementChild: { hasAttribute: () => false }, querySelector: () => null }
+    const document = {
+      readyState: 'loading',
+      visibilityState: 'visible',
+      hidden: false,
+      documentElement: { getAttribute: () => 'phone' },
+      head: { appendChild: () => {} },
+      body: { appendChild: () => {}, removeChild: () => {} },
+      createElement: () => ({ style: {}, setAttribute: () => {}, appendChild: () => {} }),
+      getElementById: (id) => (id === 'root' ? root : null),
+      querySelector: (sel) => {
+        if (sel === 'script[type="module"][src]') return { src: 'https://d.example/assets/index-HashOne1.js' }
+        if (sel === 'meta[name="dsh-pwa-launch-id"]') return { getAttribute: () => 'L-checked' }
+        return null
+      },
+      querySelectorAll: () => [],
+      addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) }
+    }
+    const serviceWorker = {
+      controller: swV1,
+      addEventListener: (t, fn) => { (swListeners[t] ||= []).push(fn) },
+      register: async () => reg,
+      ready: Promise.resolve(reg)
+    }
+    const navigatorObj = { language: 'zh-CN', onLine: true, serviceWorker }
+    const win = {
+      location: { origin: 'https://d.example', host: 'd.example', href: 'https://d.example/', pathname: '/', search: '', replace: () => {}, reload: () => {} },
+      matchMedia: () => ({ matches: false }),
+      WebSocket: FakeWebSocket,
+      Response,
+      URL,
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      Notification: { permission: 'default' },
+      navigator: navigatorObj,
+      document,
+      addEventListener: () => {},
+      dispatchEvent: () => true,
+      __DSH_PWA__: {
+        lang: 'zh',
+        hosted: { statusUrl: 'https://status.example.test/status?routeId=r2' },
+        ...(initialShellChecked ? { shellChecked: true } : {})
+      }
+    }
+    const sandbox = {
+      window: win,
+      location: win.location,
+      document,
+      navigator: navigatorObj,
+      localStorage: win.localStorage,
+      sessionStorage: win.sessionStorage,
+      CustomEvent: globalThis.CustomEvent,
+      Response,
+      URL,
+      Date,
+      Math,
+      Object,
+      JSON,
+      Promise,
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      setInterval: () => 0,
+      clearInterval: () => {},
+      console
+    }
+    vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+    document.readyState = 'interactive'
+    for (const fn of docListeners.readystatechange || []) fn()
+    for (let i = 0; i < 8; i += 1) await Promise.resolve()
+
+    const ws = new win.WebSocket('wss://d.example/api/ws')
+    ws.readyState = 1
+    for (const fn of ws.openListeners) fn()
+    for (let i = 0; i < 8; i += 1) await Promise.resolve()
+
+    serviceWorker.controller = swV2
+    reg.active = swV2
+    for (const fn of swListeners.controllerchange || []) fn()
+    for (let i = 0; i < 8; i += 1) await Promise.resolve()
+    return { postedV1, postedV2 }
+  }
+
+  const checked = await runControllerChange(true)
+  assert.ok(
+    checked.postedV2.some((m) => m.type === 'dsh-hosted-meta' && m.statusUrl === 'https://status.example.test/status?routeId=r2' && m.lang === 'zh'),
+    'shellChecked pages still re-send dsh-hosted-meta on controllerchange'
+  )
+  assert.ok(
+    checked.postedV2.some((m) => m.type === 'dsh-pwa-shell-ready' && m.launchId === 'L-checked'),
+    'shellChecked pages still re-send dsh-pwa-shell-ready on controllerchange'
+  )
+  assert.ok(
+    !checked.postedV1.some((m) => m.type === 'dsh-warm-shell'),
+    'shellChecked pages never queue a duplicate dsh-warm-shell on ready or controllerchange'
+  )
+  assert.ok(
+    !checked.postedV2.some((m) => m.type === 'dsh-warm-shell'),
+    'shellChecked pages do not re-send dsh-warm-shell on controllerchange'
+  )
+
+  const unchecked = await runControllerChange(false)
+  assert.ok(
+    unchecked.postedV2.some((m) => m.type === 'dsh-warm-shell' && m.launchId === 'L-checked'),
+    'pages without shellChecked still send dsh-warm-shell on controllerchange'
+  )
+})
