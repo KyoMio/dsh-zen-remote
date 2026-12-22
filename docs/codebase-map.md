@@ -64,7 +64,7 @@
 | `src/upstream-token.ts` | 上游浏览器认证 token URL 解析：兼容 DSH 移除 `authenticatedUrl` 后的 `webserver/entry-url` 事件 |
 | `src/restart-fields.ts` / `src/restart-watcher.ts` | 需重启字段的指纹监测，变化即重载插件行 |
 | `src/client/**` → `lib/client.js` | 浏览器半边（经 `dsh.client` 发现）：app 外壳、slot、样式、设置区块（`src/client/settings/`）、配对向导（`src/client/wizard/GatewayWizard.tsx` 与 `src/client/wizard/PeerOAuthPairing.tsx` 全入口 OAuth 水合门控及瞬态保盘重试）、远程部件（`remote-*` / `Remote*`）、`src/client/effects/legacy-gateway-prompt.ts`（桌面门前挂载的旧版 `0.1.0` 网关一次性引导弹窗） |
-| `src/client/DesktopOnboardingPill.tsx` | 桌面端首设 / 官方邀请迁移提示药丸入口（可关闭与暂缓，挂载到宿主顶栏槽位） |
+| `src/client/DesktopOnboardingPill.tsx` | 桌面端首设 / 官方邀请迁移提示药丸入口（可关闭与暂缓，挂载到宿主侧栏底部操作槽位 `sidebar.footer.action`） |
 | `src/client/dom-observer.ts` | 浏览器端共享过滤 `MutationObserver` 分发器：按根节点（`document.body` / `document.documentElement`）复用单个观察器、在微任务内同步按选择器与属性过滤批处理记录、对分离 `removedNodes` 提取末段主体选择器防漏检、并在重配/卸载 `disconnect()` 前通过 `takeRecords()` 排空挂起记录 |
 | `src/client/compat/conversation-header.ts` | 会话顶栏槽位选择器 `CONVERSATION_HEADER` 唯一来源，避免误选提问卡片（护栏 ③） |
 | `src/client/compat/host-contracts.ts` | 手机/PWA 依赖的宿主选择器与 DOM 契约单源（会话面板、旧触发器等），不含 React 与样式依赖 |
@@ -107,7 +107,7 @@
 | `gateway-server/src/mail/` | 邮件通知：`gateway-server/src/mail/smtp-client.ts`、`gateway-server/src/mail/templates.ts` |
 | `gateway-server/src/web/` | Web 控制台（`gateway-server/src/web/App.tsx`、`gateway-server/src/web/main.tsx` 及组件、i18n、store、样式）；与插件客户端 UI 不同层，仅随网关构建 |
 | `pwa/manifest.json`、`pwa/sw.js`、`pwa/inject.js`、`pwa/direct-client.js`、`pwa/offline.html`、`pwa/touch-gestures.js`、`pwa/app.css`、`pwa/icons/` | 壳级 PWA 资产：manifest / service worker / 注入脚本 / 直连客户端 / 离线页 / 手势 / 壳级 CSS / 图标（CSS 分工铁律见 AGENTS.md） |
-| `test/*.test.cjs` + `test/*.test.mjs` + `test/helpers/*.cjs` | 主仓统一 `node:test` 测试集（分层归属与铁律见 AGENTS.md 测试规范） |
+| `test/*.test.cjs` + `test/*.test.mjs` + `test/helpers/*.cjs` + `test/helpers/*.mjs` | 主仓统一 `node:test` 测试集（分层归属与测试规范见 `docs/testing.md`） |
 | `scripts/run-tests.mjs` | 自适应并发测试运行器：按 `ZR_TEST_CONCURRENCY`（默认 `CI` 下 `min(availableParallelism(), 4)`、本地 `min(availableParallelism(), 6)`）驱动 `node --test` |
 | `scripts/clean-build.mjs` | 跨平台清理 `lib/` 与 `.client-build/`（`pnpm build` 入口步骤，防止本地残留过期编译产物） |
 | `scripts/check-orphan-lib.mjs` | 本地死产物门禁：比对 `lib/` 与源码产物，拦截未清理的过期产物（挂 `pnpm verify`） |

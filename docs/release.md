@@ -23,8 +23,8 @@
    ```
 
 - CHANGELOG 只记用户可感知的变化，保持精简、去术语；自本版本起采用**中英文双语（英文在前、中文在后，同一 `## <ver>` 或 `## <ver>（YYYY-MM-DD）` 段内用 `### English` 与 `### 中文` 分隔）**，确保 `.github/workflows/publish.yml` 同一条 `awk` 自动把双语正文写入 GitHub Release。未发布段落攒待发内容；其下附与上一 tag 的 compare 链接（不用 `--generate-notes`：无法与 `--notes-file` 共存，正文来源要可预测）。
-- `.github/workflows/publish.yml` 链：装依赖 → `pnpm build`（现编 `lib/`，`package.json#prepack` 与 `files` 确保随 npm 包发布）→ `pnpm verify` → `pnpm test` → tag 与版本一致性 → `pnpm publish`（Trusted Publishing，OIDC 无令牌）→ 建 GitHub Release（刻意排 npm 后：宣告的是「已发出去」；可重入；`fetch-depth: 0`）。
-- 人工配置仅一处：npmjs 包设置登记可信发布者 `KyoMio/dsh-zen-remote` + 文件名 `.github/workflows/publish.yml`；Release 用自带 `GITHUB_TOKEN`，job `permissions` 的 `contents` 须 `write`。
+- `.github/workflows/publish.yml` 链：装依赖 → `pnpm build`（现编 `lib/`，`package.json#prepack` 与 `files` 确保随 npm 包发布）→ `pnpm verify` → `pnpm test` → tag 与版本一致性 → `gatewayVersion` tag 守卫（校验 `gateway-v<ver>` tag 已存在）→ `CHANGELOG` 版本段守卫（校验本次版本段非空）→ `pnpm publish`（Trusted Publishing，OIDC 无令牌）→ 建 GitHub Release（刻意排 npm 后：宣告的是「已发出去」；可重入；`fetch-depth: 0`）。
+- 人工配置仅一处：npmjs 包设置登记可信发布者 `KyoMio/dsh-zen-remote` + workflow 文件名「publish.yml」（对应仓库内的 `.github/workflows/publish.yml`，在 npmjs 表单中仅填文件名本身、不带目录前缀）；Release 用自带 `GITHUB_TOKEN`，job `permissions` 的 `contents` 须 `write`。
 - `scripts/sync-doc-version.mjs` 挂在 `build` 与 `version` 生命周期：改写根 `package.json#gatewayVersion` 与两份 README 的依赖示例版本（不负责重写版本徽章）；`pnpm test` 末尾的 `--check` 在漏同步时挂掉，`npm version` 期间网关 tag 缺失或 `gateway-server/src` 有新提交时打黄字告警；锚点变了改脚本（找不到标记直接非零退出，不默默通过）。
 - **CI 矩阵**：`.github/workflows/ci.yml` 在 `ubuntu-latest`、`macos-latest`、`windows-latest` 三系统矩阵、Node 24 下执行 `pnpm install --frozen-lockfile`、`pnpm build`、`pnpm verify`、`pnpm test`；`.github/workflows/gateway-ci.yml` 单独守护网关子包（含真实 PostgreSQL）。
 
