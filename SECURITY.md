@@ -21,9 +21,9 @@ Report it privately through GitHub's private vulnerability reporting:
 If that form is unavailable, open a minimal issue that only asks for a private
 contact channel — no details, no proof of concept — and we will reach out.
 
-Helpful to include: affected version, role (host / client / gateway), the
-component (e.g. `lan-gate-server.cjs`, relay, plugin bridge), reproduction
-steps and impact.
+Helpful to include: affected version, role (host / client / peer), the
+component (e.g. `lan-gate-server.cjs`, relay, plugin bridge, `gateway-server/`),
+reproduction steps and impact.
 
 We aim to acknowledge reports within 7 days and to ship a fix or mitigation
 for confirmed issues in the next patch release, crediting the reporter unless
@@ -31,8 +31,9 @@ you ask otherwise.
 
 ## Scope notes
 
-- The pairing-code gateway, device tokens, relay shared secret and the plugin
-  bridge's share checks are in scope.
+- The pairing-code gateway, device tokens, relay shared secret, plugin
+  bridge's share checks, peer end-to-end encryption & local TOFU identity
+  pinning, and the self-hosted `gateway-server/` are in scope.
 - Literal "secrets" under `test/` (e.g. `'a1b2c3d4'.repeat(8)`, `tok-gateway`)
   are synthetic fixtures for the test suite, not real credentials.
 
