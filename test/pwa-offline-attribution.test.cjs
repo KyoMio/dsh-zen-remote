@@ -214,14 +214,33 @@ function runOfflineScript(opts = {}) {
   let reloads = 0
   let nextTimerId = 1
   const timers = new Map()
+  const allocateTimerId = () => {
+    if (!opts.reuseTimerIds) return nextTimerId++
+    let id = 1
+    while (timers.has(id)) id += 1
+    return id
+  }
   const clearedIds = []
   const fetchCalls = []
+  const winListeners = new Map()
+  const store = opts.storage || {}
+  const nav = {
+    language: opts.lang || 'en-US',
+    ...(typeof opts.onLine === 'boolean' ? { onLine: opts.onLine } : {})
+  }
   const win = {
     ...(opts.reason !== undefined ? { __DSH_OFFLINE_REASON__: opts.reason } : {}),
-    ...(opts.meta !== undefined ? { __DSH_OFFLINE_META__: opts.meta } : {})
+    ...(opts.meta !== undefined ? { __DSH_OFFLINE_META__: opts.meta } : {}),
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, [])
+      winListeners.get(type).push(fn)
+    },
+    dispatch(type) {
+      for (const fn of winListeners.get(type) || []) fn({ type })
+    }
   }
   const ctx = vm.createContext({
-    navigator: { language: opts.lang || 'en-US' },
+    navigator: nav,
     location: { search: opts.search || '', reload: () => { reloads += 1 } },
     window: win,
     document: doc,
@@ -229,9 +248,14 @@ function runOfflineScript(opts = {}) {
     URL,
     Date: opts.Date || Date,
     ...(opts.AbortController ? { AbortController: opts.AbortController } : {}),
+    sessionStorage: {
+      getItem: (k) => Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null,
+      setItem: (k, v) => { store[k] = String(v) },
+      removeItem: (k) => { delete store[k] }
+    },
     fetch: opts.fetch,
     setTimeout: (fn, delay) => {
-      const id = nextTimerId++
+      const id = allocateTimerId()
       timers.set(id, { id, fn, delay })
       return id
     },
@@ -247,6 +271,8 @@ function runOfflineScript(opts = {}) {
     elements,
     doc,
     win,
+    nav,
+    store,
     fetchCalls,
     clearedIds,
     get reloads() { return reloads },
@@ -308,7 +334,8 @@ test('sw injects validated __DSH_OFFLINE_META__ alongside __DSH_OFFLINE_REASON__
     deviceName: xssName,
     lastSeenAt,
     checkedAt,
-    statusUrl
+    statusUrl,
+    lang: 'zh'
   })
   assert.equal(sim.elements['[data-shadow-device]'].textContent, xssName)
   assert.equal(sim.elements['[data-shadow-device]'].innerHTML, '')
@@ -702,4 +729,490 @@ test('B-P2-3: offline poll aborts stalled response body streams on status json a
   assert.equal(simStalledProbeBody.reloads, 0)
   await simStalledProbeBody.runNextTimer()
   assert.equal(simStalledProbeBody.reloads, 1)
+})
+
+test('offline.html: prefers meta.lang over navigator.language, recovers immediately on online, and probes before LAN reload', async () => {
+  // 1. meta.lang overrides navigator.language; empty meta.lang falls back to navigator.language.
+  const zhFromMeta = runOfflineScript({
+    lang: 'en-US',
+    meta: { lang: 'zh-CN' }
+  })
+  assert.equal(zhFromMeta.doc.documentElement.lang, 'zh-CN')
+  assert.equal(zhFromMeta.elements.h1.textContent, '离线')
+  assert.equal(zhFromMeta.elements.button.textContent, '重试')
+
+  const enFallback = runOfflineScript({
+    lang: 'en-US',
+    meta: { lang: '' }
+  })
+  assert.equal(enFallback.doc.documentElement.lang, 'en')
+  assert.equal(enFallback.elements.h1.textContent, 'Offline')
+  assert.equal(enFallback.elements.button.textContent, 'Retry')
+
+  // 2. Hosted mode: window online resets backoff and triggers immediate poll when visible (skips when hidden).
+  const statusUrl = 'https://status.example.test/status?routeId=online-1'
+  let hostedPolls = 0
+  let hostedReady = false
+  const hostedSim = runOfflineScript({
+    lang: 'en-US',
+    reason: 'desktop_offline',
+    storage: { dsh_offline_retry: '3' },
+    meta: { reason: 'desktop_offline', statusUrl },
+    fetch: async () => {
+      hostedPolls += 1
+      return new Response(JSON.stringify({ ok: true, data: { state: hostedReady ? 'ready' : 'desktop_offline' } }), { status: 200 })
+    }
+  })
+  assert.equal(hostedPolls, 0)
+  assert.equal(hostedSim.pendingTimers.length, 1)
+  assert.ok(hostedSim.pendingTimers[0].delay >= 24000, 'starts at 30s backoff')
+
+  // Online while hidden resets backoff without polling.
+  hostedSim.doc.hidden = true
+  hostedSim.win.dispatch('online')
+  await new Promise((r) => setImmediate(r))
+  assert.equal(hostedPolls, 0, 'online while hidden does not poll immediately')
+  assert.equal(Object.prototype.hasOwnProperty.call(hostedSim.store, 'dsh_offline_retry'), false, 'online resets stored backoff')
+
+  // Online while visible immediately polls without waiting for the 30s timer.
+  hostedSim.doc.hidden = false
+  hostedReady = true
+  hostedSim.win.dispatch('online')
+  await new Promise((r) => setImmediate(r))
+  assert.equal(hostedPolls, 1, 'online while visible polls immediately')
+  assert.equal(hostedSim.reloads, 1, 'immediate poll reloads when status is ready')
+
+  // 3. LAN mode (no statusEndpoint): pauses while hidden or offline, probes origin before reloading.
+  const lanProbes = []
+  let lanHostUp = false
+  const lanHidden = runOfflineScript({
+    lang: 'en-US',
+    hidden: true,
+    onLine: true,
+    fetch: async (url) => {
+      lanProbes.push(String(url))
+      return new Response('<html><div id="root"></div></html>', { status: 200 })
+    }
+  })
+  assert.equal(lanHidden.pendingTimers.length, 0, 'hidden LAN tab schedules zero reconnect timers')
+  assert.equal(lanHidden.reloads, 0, 'hidden LAN tab performs zero reloads')
+  assert.equal(lanProbes.length, 0, 'hidden LAN tab performs zero probes')
+
+  const lanOffline = runOfflineScript({
+    lang: 'en-US',
+    hidden: false,
+    onLine: false,
+    fetch: async (url) => {
+      lanProbes.push(String(url))
+      return new Response('<html><div id="root"></div></html>', { status: 200 })
+    }
+  })
+  assert.equal(lanOffline.pendingTimers.length, 0, 'offline LAN tab schedules zero reconnect timers')
+  assert.equal(lanOffline.reloads, 0, 'offline LAN tab performs zero reloads')
+  assert.equal(lanProbes.length, 0, 'offline LAN tab performs zero probes')
+
+  // Visible & online LAN tab probes origin and only reloads once probe confirms live shell.
+  const lanLive = runOfflineScript({
+    lang: 'en-US',
+    hidden: false,
+    onLine: true,
+    AbortController,
+    fetch: async (url) => {
+      lanProbes.push(String(url))
+      if (!lanHostUp) {
+        return new Response('<html>offline</html>', { status: 503, headers: { 'x-zen-remote-offline': '1' } })
+      }
+      return new Response('<html><div id="root"></div></html>', { status: 200 })
+    }
+  })
+  assert.equal(lanLive.pendingTimers.length, 1)
+  await lanLive.runNextTimer()
+  assert.equal(lanProbes.length, 1)
+  assert.ok(lanProbes[0].startsWith('/?zr_probe='), 'LAN reconnect probes origin shell before reload')
+  assert.equal(lanLive.reloads, 0, 'failed LAN probe does not call location.reload()')
+  assert.equal(lanLive.pendingTimers.length, 1, 'failed LAN probe reschedules with backoff')
+
+  // Going online while visible resets backoff and immediately probes; live response triggers reload.
+  lanHostUp = true
+  lanLive.win.dispatch('online')
+  await new Promise((r) => setImmediate(r))
+  assert.equal(lanProbes.length, 2, 'online event immediately triggers LAN probe')
+  assert.equal(lanLive.reloads, 1, 'successful LAN probe triggers location.reload()')
+
+  // If tab hides before LAN probe resolves, reload is deferred until visibility returns.
+  let resolveLanProbe
+  const lanDeferred = runOfflineScript({
+    lang: 'en-US',
+    hidden: false,
+    onLine: true,
+    fetch: () => new Promise((resolve) => { resolveLanProbe = resolve })
+  })
+  const tickPromise = lanDeferred.runNextTimer()
+  lanDeferred.doc.hidden = true
+  resolveLanProbe(new Response('<html><div id="root"></div></html>', { status: 200 }))
+  await tickPromise
+  assert.equal(lanDeferred.reloads, 0, 'LAN probe resolving while hidden defers reload')
+  lanDeferred.doc.hidden = false
+  lanDeferred.doc.dispatch('visibilitychange')
+  assert.equal(lanDeferred.reloads, 1, 'deferred LAN reload runs when tab becomes visible')
+})
+
+test('offline.html: LAN probe treats 401/403 as recovered and ignores responses carrying x-zen-remote-offline', async () => {
+  for (const status of [401, 403]) {
+    const sim = runOfflineScript({
+      lang: 'en-US',
+      hidden: false,
+      onLine: true,
+      fetch: async () => new Response('<html>unauthorized</html>', {
+        status,
+        headers: { 'Content-Type': 'text/html' }
+      })
+    })
+    assert.equal(sim.pendingTimers.length, 1)
+    await sim.runNextTimer()
+    assert.equal(sim.reloads, 1, 'LAN probe status ' + status + ' without offline header reloads for re-auth')
+  }
+
+  for (const status of [401, 503]) {
+    const sim = runOfflineScript({
+      lang: 'en-US',
+      hidden: false,
+      onLine: true,
+      fetch: async () => new Response('<html>offline</html>', {
+        status,
+        headers: { 'Content-Type': 'text/html', 'x-zen-remote-offline': '1' }
+      })
+    })
+    assert.equal(sim.pendingTimers.length, 1)
+    await sim.runNextTimer()
+    assert.equal(sim.reloads, 0, 'LAN probe status ' + status + ' with offline header must not reload')
+    assert.equal(sim.pendingTimers.length, 1, 'offline header status reschedules reconnect')
+  }
+
+  // Hosted mode: after 3 status errors, a 401 origin probe still triggers reload.
+  const statusUrl = 'https://status.example.test/status?routeId=probe-401'
+  const probeUrls = []
+  const hosted = runOfflineScript({
+    lang: 'en-US',
+    reason: 'edge_outage',
+    AbortController,
+    meta: { reason: 'edge_outage', state: 'edge_outage', statusUrl },
+    fetch: async (url) => {
+      const u = String(url)
+      if (u.startsWith('/?zr_probe=')) {
+        probeUrls.push(u)
+        return new Response('<html>unpaired</html>', { status: 401, headers: { 'Content-Type': 'text/html' } })
+      }
+      throw new Error('edge status unreachable')
+    }
+  })
+  await hosted.runNextTimer()
+  await hosted.runNextTimer()
+  await hosted.runNextTimer()
+  assert.equal(probeUrls.length, 1)
+  assert.equal(hosted.reloads, 1, 'hosted 401 origin probe reloads into pairing flow')
+})
+
+test('offline.html: online event aborts a hung in-flight probe and immediately retries in hosted and LAN modes', async () => {
+  // Hosted mode
+  const hostedStatusUrl = 'https://status.example.test/status?routeId=online-abort'
+  const hostedSignals = []
+  let hostedCalls = 0
+  const hosted = runOfflineScript({
+    lang: 'en-US',
+    reason: 'desktop_offline',
+    AbortController,
+    meta: { reason: 'desktop_offline', state: 'desktop_offline', statusUrl: hostedStatusUrl },
+    fetch: (_url, init) => {
+      hostedCalls += 1
+      hostedSignals.push(init.signal)
+      if (hostedCalls === 1) {
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => reject(new Error('aborted')))
+        })
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ok: true, data: { state: 'ready' } }), { status: 200 }))
+    }
+  })
+  hosted.pendingTimers[0] && await hosted.runNextTimer()
+  assert.equal(hostedSignals.length, 1)
+  assert.equal(hostedSignals[0].aborted, false)
+  assert.equal(hosted.reloads, 0)
+
+  hosted.win.dispatch('online')
+  assert.equal(hostedSignals[0].aborted, true, 'online aborts the hung hosted status poll')
+  await new Promise((r) => setImmediate(r))
+  assert.equal(hostedSignals.length, 2, 'online immediately starts a fresh hosted poll')
+  assert.equal(hosted.reloads, 1, 'fresh hosted poll reloads when status is ready')
+
+  // LAN mode
+  const lanSignals = []
+  let lanCalls = 0
+  const lan = runOfflineScript({
+    lang: 'en-US',
+    hidden: false,
+    onLine: true,
+    AbortController,
+    fetch: (_url, init) => {
+      lanCalls += 1
+      lanSignals.push(init.signal)
+      if (lanCalls === 1) {
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => reject(new Error('aborted')))
+        })
+      }
+      return Promise.resolve(new Response('<html><div id="root"></div></html>', { status: 200 }))
+    }
+  })
+  const hungLanTick = lan.runNextTimer()
+  assert.equal(lanSignals.length, 1)
+  assert.equal(lanSignals[0].aborted, false)
+  assert.equal(lan.reloads, 0)
+
+  lan.win.dispatch('online')
+  assert.equal(lanSignals[0].aborted, true, 'online aborts the hung LAN origin probe')
+  await hungLanTick
+  await new Promise((r) => setImmediate(r))
+  assert.equal(lanSignals.length, 2, 'online immediately starts a fresh LAN probe')
+  assert.equal(lan.reloads, 1, 'fresh LAN probe reloads when origin shell is live')
+})
+
+test('offline.html: a late abort rejection from poll 1 cannot clear poll 2 timeout in hosted or LAN mode', async () => {
+  // Hosted mode: poll 1 hangs, online starts poll 2, then poll 1's abort rejection runs.
+  const hostedStatusUrl = 'https://status.example.test/status?routeId=abort-timeout'
+  const hostedSignals = []
+  let hostedCalls = 0
+  let releaseHostedPoll1
+  const hosted = runOfflineScript({
+    lang: 'en-US',
+    reason: 'desktop_offline',
+    AbortController,
+    meta: { reason: 'desktop_offline', state: 'desktop_offline', statusUrl: hostedStatusUrl },
+    fetch: (_url, init) => {
+      hostedCalls += 1
+      hostedSignals.push(init.signal)
+      if (hostedCalls === 1) {
+        return new Promise((_resolve, reject) => {
+          releaseHostedPoll1 = () => reject(new Error('aborted'))
+        })
+      }
+      if (hostedCalls === 2) {
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => reject(new Error('poll_timeout')),
+            { once: true })
+        })
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ok: true, data: { state: 'ready' } }), { status: 200 }))
+    }
+  })
+  hosted.pendingTimers[0] && await hosted.runNextTimer()
+  assert.equal(hostedSignals.length, 1)
+  const hostedPoll2TimerCount = () => hosted.pendingTimers.filter((t) => t.delay === 6000).length
+  assert.equal(hostedPoll2TimerCount(), 1, 'poll 1 registers its own 6000ms timeout')
+
+  hosted.win.dispatch('online')
+  assert.equal(hostedSignals.length, 2, 'online starts replacement poll 2 immediately')
+  assert.equal(hostedSignals[1].aborted, false)
+  assert.equal(hostedPoll2TimerCount(), 1, 'poll 2 registers its own 6000ms timeout')
+  releaseHostedPoll1()
+  await new Promise((r) => setImmediate(r))
+  assert.equal(hostedPoll2TimerCount(), 1, 'poll 1 abort rejection must not clear poll 2 6000ms timeout')
+
+  await hosted.runNextTimer()
+  assert.equal(hostedSignals[1].aborted, true, 'poll 2 6000ms timeout aborts its own hung request')
+  assert.equal(hosted.reloads, 0)
+  assert.equal(hosted.pendingTimers.length, 1, 'poll 2 timeout schedules the backoff retry')
+  await hosted.runNextTimer()
+  assert.equal(hostedCalls, 3, 'backoff retry starts poll 3')
+  assert.equal(hosted.reloads, 1, 'poll 3 recovers and reloads')
+
+  // LAN mode: probe 1 hangs, online starts probe 2, then probe 1's abort rejection runs.
+  const lanSignals = []
+  let lanCalls = 0
+  let releaseLanPoll1
+  const lan = runOfflineScript({
+    lang: 'en-US',
+    hidden: false,
+    onLine: true,
+    AbortController,
+    fetch: (_url, init) => {
+      lanCalls += 1
+      lanSignals.push(init.signal)
+      if (lanCalls === 1) {
+        return new Promise((_resolve, reject) => {
+          releaseLanPoll1 = () => reject(new Error('aborted'))
+        })
+      }
+      if (lanCalls === 2) {
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => reject(new Error('poll_timeout')),
+            { once: true })
+        })
+      }
+      return Promise.resolve(new Response('<html><div id="root"></div></html>', { status: 200 }))
+    }
+  })
+  await lan.runNextTimer()
+  assert.equal(lanSignals.length, 1)
+  const lanPoll2TimerCount = () => lan.pendingTimers.filter((t) => t.delay === 6000).length
+  assert.equal(lanPoll2TimerCount(), 1, 'LAN probe 1 registers its own 6000ms timeout')
+
+  lan.win.dispatch('online')
+  assert.equal(lanSignals.length, 2, 'online starts replacement LAN probe 2 immediately')
+  assert.equal(lanPoll2TimerCount(), 1, 'LAN probe 2 registers its own 6000ms timeout')
+  releaseLanPoll1()
+  await new Promise((r) => setImmediate(r))
+  assert.equal(lanPoll2TimerCount(), 1, 'LAN probe 1 abort rejection must not clear probe 2 6000ms timeout')
+
+  await lan.runNextTimer()
+  assert.equal(lanSignals[1].aborted, true, 'LAN probe 2 6000ms timeout aborts its own hung request')
+  assert.equal(lan.reloads, 0)
+  assert.equal(lan.pendingTimers.length, 1, 'LAN probe 2 timeout reschedules reconnect')
+  await lan.runNextTimer()
+  assert.equal(lanCalls, 3, 'LAN reconnect tick starts probe 3')
+  assert.equal(lan.reloads, 1, 'LAN probe 3 recovers and reloads')
+})
+
+test('offline.html: reused timer IDs from an aborted poll cannot clear the replacement 6000ms timeout', async () => {
+  // Hosted mode with a smallest-available timer ID allocator; poll 1 timer is cleared
+  // before poll 2 starts, so poll 2 receives the same ID poll 1 held.
+  const hostedStatusUrl = 'https://status.example.test/status?routeId=reuse-id'
+  const hostedSignals = []
+  let hostedCalls = 0
+  let releaseHostedPoll1
+  const hosted = runOfflineScript({
+    lang: 'en-US',
+    reason: 'desktop_offline',
+    AbortController,
+    reuseTimerIds: true,
+    meta: { reason: 'desktop_offline', state: 'desktop_offline', statusUrl: hostedStatusUrl },
+    fetch: (_url, init) => {
+      hostedCalls += 1
+      hostedSignals.push(init.signal)
+      if (hostedCalls === 1) {
+        return new Promise((_resolve, reject) => {
+          releaseHostedPoll1 = () => reject(new Error('aborted'))
+        })
+      }
+      if (hostedCalls === 2) {
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => reject(new Error('poll_timeout')),
+            { once: true })
+        })
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ok: true, data: { state: 'ready' } }), { status: 200 }))
+    }
+  })
+  hosted.pendingTimers[0] && await hosted.runNextTimer()
+  assert.equal(hostedSignals.length, 1)
+  const hostedPoll1TimerId = hosted.pendingTimers[0].id
+  const hostedPoll2Timers = () => hosted.pendingTimers.filter((t) => t.delay === 6000)
+  assert.equal(hostedPoll2Timers().length, 1)
+
+  hosted.win.dispatch('online')
+  assert.equal(hostedSignals.length, 2, 'online starts replacement poll 2 immediately')
+  const hostedPoll2TimerId = hostedPoll2Timers()[0].id
+  assert.equal(hostedPoll2TimerId, hostedPoll1TimerId, 'replacement poll 2 reuses poll 1 timer ID')
+  releaseHostedPoll1()
+  await new Promise((r) => setImmediate(r))
+  assert.equal(hostedPoll2Timers().length, 1, 'poll 1 abort cannot clear reused-ID poll 2 timeout')
+  assert.equal(hostedPoll2Timers()[0].id, hostedPoll2TimerId)
+
+  await hosted.runNextTimer()
+  assert.equal(hostedSignals[1].aborted, true, 'reused-ID poll 2 timeout still fires and aborts poll 2')
+  assert.equal(hosted.reloads, 0)
+  assert.equal(hosted.pendingTimers.length, 1, 'poll 2 timeout still schedules backoff retry')
+  await hosted.runNextTimer()
+  assert.equal(hostedCalls, 3, 'backoff retry starts poll 3')
+  assert.equal(hosted.reloads, 1, 'poll 3 recovers and reloads')
+
+  // LAN mode with the same reused-ID allocator.
+  const lanSignals = []
+  let lanCalls = 0
+  let releaseLanPoll1
+  const lan = runOfflineScript({
+    lang: 'en-US',
+    hidden: false,
+    onLine: true,
+    AbortController,
+    reuseTimerIds: true,
+    fetch: (_url, init) => {
+      lanCalls += 1
+      lanSignals.push(init.signal)
+      if (lanCalls === 1) {
+        return new Promise((_resolve, reject) => {
+          releaseLanPoll1 = () => reject(new Error('aborted'))
+        })
+      }
+      if (lanCalls === 2) {
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => reject(new Error('poll_timeout')),
+            { once: true })
+        })
+      }
+      return Promise.resolve(new Response('<html><div id="root"></div></html>', { status: 200 }))
+    }
+  })
+  await lan.runNextTimer()
+  assert.equal(lanSignals.length, 1)
+  const lanPoll1TimerId = lan.pendingTimers[0].id
+  const lanPoll2Timers = () => lan.pendingTimers.filter((t) => t.delay === 6000)
+  assert.equal(lanPoll2Timers().length, 1)
+
+  lan.win.dispatch('online')
+  assert.equal(lanSignals.length, 2, 'online starts replacement LAN probe 2 immediately')
+  const lanPoll2TimerId = lanPoll2Timers()[0].id
+  assert.equal(lanPoll2TimerId, lanPoll1TimerId, 'replacement LAN probe 2 reuses probe 1 timer ID')
+  releaseLanPoll1()
+  await new Promise((r) => setImmediate(r))
+  assert.equal(lanPoll2Timers().length, 1, 'LAN probe 1 abort cannot clear reused-ID probe 2 timeout')
+  assert.equal(lanPoll2Timers()[0].id, lanPoll2TimerId)
+
+  await lan.runNextTimer()
+  assert.equal(lanSignals[1].aborted, true, 'reused-ID LAN probe 2 timeout still fires and aborts probe 2')
+  assert.equal(lan.reloads, 0)
+  assert.equal(lan.pendingTimers.length, 1, 'LAN probe 2 timeout still schedules reconnect')
+  await lan.runNextTimer()
+  assert.equal(lanCalls, 3, 'LAN reconnect tick starts probe 3')
+  assert.equal(lan.reloads, 1, 'LAN probe 3 recovers and reloads')
+})
+
+test('sw: offline navigation preserves stored hosted-meta lang in status success and failure fallback paths', async () => {
+  for (const mode of ['status-ok', 'status-fail']) {
+    const statusUrl = 'https://status.example.test/status?routeId=lang-' + mode
+    const sw = loadSwWithMeta(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === statusUrl) {
+        if (mode === 'status-fail') throw new Error('status unreachable')
+        return new Response(JSON.stringify({
+          ok: true,
+          data: { state: 'desktop_offline', deviceName: 'Lab-Mac' }
+        }), { status: 200 })
+      }
+      throw new Error('origin offline')
+    }, { statusUrl, lang: 'zh' })
+    await initWithMeta(sw)
+
+    let nav
+    sw.listeners.fetch({
+      request: { method: 'GET', url: ORIGIN + '/', mode: 'navigate' },
+      respondWith: (p) => { nav = Promise.resolve(p) }
+    })
+    const html = await (await nav).text()
+    assert.match(html, /window\.__DSH_OFFLINE_META__=/)
+    assert.match(html, /"lang":"zh"/, mode + ': generated offline HTML carries stored lang')
+
+    const sim = runOfflineScript({
+      html,
+      lang: 'en-US',
+      fetch: async () => new Response(JSON.stringify({ ok: true, data: { state: 'desktop_offline' } }), { status: 200 })
+    })
+    assert.equal(sim.doc.documentElement.lang, 'zh-CN', mode + ': stored meta.lang overrides navigator.language en-US')
+    assert.equal(
+      sim.elements.h1.textContent,
+      mode === 'status-ok' ? '电脑端未在线' : '接入节点暂不可达',
+      mode + ': Chinese offline title rendered'
+    )
+    assert.equal(sim.elements.button.textContent, '重试', mode + ': Chinese retry button rendered')
+  }
 })

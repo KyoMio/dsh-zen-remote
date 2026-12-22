@@ -56,6 +56,7 @@ export type ShareTextKey =
   | 'shareRemoteBusy'
   | 'shareRemoteRemainingHours'
   | 'shareRemoteRemainingMinutes'
+  | 'settings.shareViewers'
 
 export type ShareTextFormatter = (key: ShareTextKey, params?: Record<string, number>) => string
 
@@ -72,6 +73,7 @@ export function createZhShareFormatter(): ShareTextFormatter {
 export interface ShareDescription {
   state: 'off' | 'on' | 'watched'
   remainingText: string
+  viewerText?: string
 }
 
 export function describeShare(
@@ -81,15 +83,23 @@ export function describeShare(
 ): ShareDescription {
   if (entry === undefined || entry === null) return { state: 'off', remainingText: t('shareRemoteStateOff') }
   const remaining = entry.remainingMs
+  const viewers = entry.viewers
   if (entry.busy || remaining === null) {
-    return { state: entry.viewers > 0 ? 'watched' : 'on', remainingText: t('shareRemoteBusy') }
+    const remainingText = t('shareRemoteBusy')
+    if (viewers > 0) {
+      return { state: 'watched', remainingText, viewerText: t('settings.shareViewers', { count: viewers }) }
+    }
+    return { state: 'on', remainingText }
   }
   const left = Math.max(0, remaining - Math.max(0, now - entry.asOf))
   const minutes = Math.max(1, Math.ceil(left / 60_000))
   const remainingText = minutes >= 60
     ? t('shareRemoteRemainingHours', { count: Math.round(left / 3_600_000) })
     : t('shareRemoteRemainingMinutes', { count: minutes })
-  return { state: entry.viewers > 0 ? 'watched' : 'on', remainingText }
+  if (viewers > 0) {
+    return { state: 'watched', remainingText, viewerText: t('settings.shareViewers', { count: viewers }) }
+  }
+  return { state: 'on', remainingText }
 }
 
 export function parseSharesBody(body: unknown, now: number): ShareEntryView[] {

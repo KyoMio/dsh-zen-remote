@@ -28,6 +28,26 @@
  * (the one runtime dependency; everything else is Node stdlib).
  */
 
+const INITIAL_PPID = process.ppid
+// CP4: a parent that dies without a SIGTERM (crash, kill -9) would leave this
+// child holding the port forever as an orphan. Every 5s the parent must still
+// exist — reparented to pid 1 or a subreaper (ppid changed from INITIAL_PPID),
+// or un-signalable for any reason other than EPERM (which means "exists, not
+// ours"), means it is gone: shut down. An invalid initial ppid (0/negative/NaN)
+// is never probed and never reported as gone.
+function checkParentGone(opts) {
+  var o = opts || {}
+  var initialPpid = o.initialPpid === undefined ? INITIAL_PPID : o.initialPpid
+  var currentPpid = o.currentPpid === undefined ? process.ppid : o.currentPpid
+  var kill = typeof o.kill === 'function' ? o.kill : function (pid, sig) { return process.kill(pid, sig) }
+  if (!(initialPpid > 0)) return false
+  if (currentPpid === 1 || currentPpid !== initialPpid) return true
+  try { kill(initialPpid, 0); return false } catch (e) { return !e || e.code !== 'EPERM' }
+}
+if (require.main !== module) {
+  module.exports = { checkParentGone: checkParentGone }
+  return
+}
 const os = require('node:os')
 const crypto = require('node:crypto')
 const http = require('node:http')
@@ -80,14 +100,26 @@ function cfg(envName, fileKey, fallback) {
 var PROXY_PORT = Number(cfg('LAN_GATE_PORT', 'port', 3088))
 const LISTEN_HOST = cfg('LAN_GATE_HOST', 'host', '127.0.0.1')
 const RATE_LIMIT_PER_MIN = Number(cfg('LAN_GATE_RATE_LIMIT', 'rateLimit', 120))
-const TARGET_HOST = '127.0.0.1'
+function unbracketHost(h) {
+  var s = String(h || '').trim()
+  return s.charAt(0) === '[' && s.charAt(s.length - 1) === ']' ? s.slice(1, -1) : s
+}
+function formatUrlHost(h) {
+  var s = String(h || '')
+  return s.indexOf(':') >= 0 && s.charAt(0) !== '[' ? '[' + s + ']' : s
+}
+function formatHostPort(host, port) {
+  return formatUrlHost(host) + ':' + port
+}
+const TARGET_HOST = unbracketHost(cfg('LAN_GATE_TARGET_HOST', 'targetHost', '127.0.0.1')) || '127.0.0.1'
 const TARGET_PORT = Number(cfg('LAN_GATE_TARGET_PORT', 'targetPort', 3080))
+var TARGET_AUTHORITY = formatHostPort(TARGET_HOST, TARGET_PORT)
 // 0.1.2 browser auth: the host half hands us a one-use token URL via env.
 // ABSENT env = 0.1.1 mode — every auth-exchange branch below short-circuits
 // and proxying behaves exactly as before. Only the token value is kept (and
 // never written to any response, log, or state file).
 var UPSTREAM_TOKEN = null
-var TARGET_PROTOCOL = String(process.env.LAN_GATE_TARGET_PROTOCOL || '').toLowerCase() === 'https:' ? 'https:' : 'http:'
+var TARGET_PROTOCOL = String(cfg('LAN_GATE_TARGET_PROTOCOL', 'targetProtocol', 'http:') || '').toLowerCase() === 'https:' ? 'https:' : 'http:'
 ;(function () {
   var url = process.env.LAN_GATE_UPSTREAM_TOKEN_URL
   if (!url) return
@@ -97,8 +129,12 @@ var TARGET_PROTOCOL = String(process.env.LAN_GATE_TARGET_PROTOCOL || '').toLower
     UPSTREAM_TOKEN = parsed.searchParams.get('token') || null
   } catch (e) { UPSTREAM_TOKEN = null }
 })()
+var TARGET_URL_BASE = (function () {
+  try { return new URL(TARGET_PROTOCOL + '//' + TARGET_AUTHORITY) } catch (e) { return null }
+})()
 function isLoopbackTrustedHost(h) {
-  return h === '127.0.0.1' || h === 'localhost' || h === '::1'
+  var host = unbracketHost(h).toLowerCase()
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1'
 }
 function upstreamRequest(opts, cb) {
   if (TARGET_PROTOCOL === 'https:') {
@@ -990,7 +1026,13 @@ function verifyHostedGrantCallback(grant, routeId, cb) {
     'x-zen-remote-hosted-secret': HOSTED_SECRET
   }
   if (RELAY_SECRET) headers['x-zen-remote-secret'] = RELAY_SECRET
-  var vReq = transport.request(parsed, { method: 'POST', headers: headers }, function (vRes) {
+  var reqOpts = { method: 'POST', headers: headers }
+  if (parsed.protocol === 'https:') {
+    var parsedHost = unbracketHost(parsed.hostname)
+    reqOpts.rejectUnauthorized = !isLoopbackTrustedHost(parsedHost)
+    if (!net.isIP(parsedHost)) reqOpts.servername = parsedHost
+  }
+  var vReq = transport.request(parsed, reqOpts, function (vRes) {
     var chunks = []
     vRes.on('data', function (c) { if (chunks.length < 16) chunks.push(c) })
     vRes.on('end', function () {
@@ -1551,7 +1593,7 @@ function statusHandler(req, res) {
     }
   })
   json(req, res, 200, {
-    state: 'running', host: LISTEN_HOST, port: PROXY_PORT, target: TARGET_HOST + ':' + TARGET_PORT, pwa: true,
+    state: 'running', host: LISTEN_HOST, port: PROXY_PORT, target: TARGET_AUTHORITY, pwa: true,
     // 0.1.2 浏览器鉴权模式：token 存在 = 自动交换；缺失 = 0.1.1 直连。只报有无。
     upstreamAuth: UPSTREAM_TOKEN === null ? 'none' : 'token',
     pairing: (pairing && pairing.expiresAt > Date.now()) ? pairing : null,
@@ -1760,21 +1802,35 @@ function actionHandler(req, res) {
 
 // Compress textual gateway responses (>=1 KiB) when the client accepts gzip.
 const GZIPPABLE_PWA_EXTS = { '.js': 1, '.mjs': 1, '.css': 1, '.html': 1, '.svg': 1, '.json': 1 }
-function maybeGzip(req, buf, headers) {
+function acceptsGzip(req) {
   var ae = String((req && req.headers && req.headers['accept-encoding']) || '')
-  if (buf.length >= 1024 && /\bgzip\b/i.test(ae)) {
-    var gz = zlib.gzipSync(buf, { level: 4 })
-    headers['content-encoding'] = 'gzip'
-    var varyKey = headers.Vary !== undefined ? 'Vary' : 'vary'
-    var vary = headers[varyKey] ? String(headers[varyKey]) : ''
-    if (!/\baccept-encoding\b/i.test(vary)) {
-      headers[varyKey] = vary ? vary + ', Accept-Encoding' : 'Accept-Encoding'
-    }
-    headers['content-length'] = String(gz.length)
-    return gz
+  return /\bgzip\b/i.test(ae)
+}
+function appendVaryAcceptEncoding(headers) {
+  var varyKey = headers.Vary !== undefined ? 'Vary' : 'vary'
+  var vary = headers[varyKey] ? String(headers[varyKey]) : ''
+  if (!/\baccept-encoding\b/i.test(vary)) {
+    headers[varyKey] = vary ? vary + ', Accept-Encoding' : 'Accept-Encoding'
+  }
+}
+function maybeGzip(req, buf, headers, cb) {
+  var compressible = buf.length >= 1024
+  if (compressible) appendVaryAcceptEncoding(headers)
+  if (compressible && acceptsGzip(req)) {
+    zlib.gzip(buf, { level: 4 }, function (err, gz) {
+      if (err || !gz) {
+        headers['content-length'] = String(buf.length)
+        cb(buf)
+        return
+      }
+      headers['content-encoding'] = 'gzip'
+      headers['content-length'] = String(gz.length)
+      cb(gz)
+    })
+    return
   }
   headers['content-length'] = String(buf.length)
-  return buf
+  cb(buf)
 }
 
 // ---- PWA asset serving ------------------------------------------------------
@@ -1783,31 +1839,100 @@ const PWA_FILE_TYPES = {
   '.css': 'text/css; charset=utf-8', '.html': 'text/html; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png',
   '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf'
 }
+const pwaAssetCache = new Map()
+let pwaManifestBase = null
+function loadPwaAssetCache() {
+  pwaAssetCache.clear()
+  pwaManifestBase = null
+  let offlineText = ''
+  try { offlineText = fs.readFileSync(path.join(PWA_DIR, 'offline.html'), 'utf8') } catch (e) {}
+  const activeRealDirs = new Set()
+  try { activeRealDirs.add(fs.realpathSync(PWA_DIR)) } catch (e) {}
+  function walk(dir, prefix) {
+    let entries
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch (e) { return }
+    for (let i = 0; i < entries.length; i++) {
+      const ent = entries[i]
+      const abs = path.join(dir, ent.name)
+      const rel = prefix ? prefix + '/' + ent.name : ent.name
+      let isDir = ent.isDirectory()
+      let isFile = ent.isFile()
+      if (ent.isSymbolicLink()) {
+        let target
+        try { target = fs.statSync(abs) } catch (e) { continue }
+        isDir = target.isDirectory()
+        isFile = target.isFile()
+      }
+      if (isDir) {
+        let real
+        try { real = fs.realpathSync(abs) } catch (e) { continue }
+        if (activeRealDirs.has(real)) continue
+        activeRealDirs.add(real)
+        try { walk(abs, rel) } finally { activeRealDirs.delete(real) }
+        continue
+      }
+      if (!isFile) continue
+      let body
+      try { body = fs.readFileSync(abs) } catch (e) { continue }
+      if (rel === 'sw.js') {
+        // Keep the first offline navigation usable even if precaching failed.
+        body = Buffer.from(body.toString('utf8').replace("const OFFLINE_TEMPLATE = ''", () =>
+          'const OFFLINE_TEMPLATE = ' + JSON.stringify(offlineText)))
+      }
+      if (rel === 'manifest.json') {
+        try {
+          const parsed = JSON.parse(body.toString('utf8'))
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) pwaManifestBase = parsed
+        } catch (e) {}
+      }
+      const ext = path.extname(ent.name).toLowerCase()
+      const gzippable = Boolean(GZIPPABLE_PWA_EXTS[ext])
+      const gzip = (gzippable && body.length >= 1024) ? zlib.gzipSync(body, { level: 4 }) : null
+      pwaAssetCache.set(rel, {
+        body: body,
+        gzip: gzip,
+        etag: weakEtagForSignature(body),
+        contentType: PWA_FILE_TYPES[ext] || 'application/octet-stream',
+        serviceWorkerAllowed: rel === 'sw.js'
+      })
+    }
+  }
+  walk(PWA_DIR, '')
+}
+loadPwaAssetCache()
+
 function servePwaAsset(req, res) {
   const p = String(req.url || '').split('?')[0]
   if (p.indexOf('/pwa/') !== 0) return false
   const rel = p.slice('/pwa/'.length)
-  if (rel.indexOf('..') !== -1 || rel.indexOf('\0') !== -1) return false
-  const abs = path.normalize(path.join(PWA_DIR, rel))
-  if (abs.indexOf(path.normalize(PWA_DIR)) !== 0) return false
-  let body
-  try { body = fs.readFileSync(abs) } catch (e) { return false }
-  if (rel === 'sw.js') {
-    // Keep the first offline navigation usable even if precaching failed.
-    const offline = readPwaText('offline.html')
-    body = Buffer.from(body.toString('utf8').replace("const OFFLINE_TEMPLATE = ''", () =>
-      'const OFFLINE_TEMPLATE = ' + JSON.stringify(offline)))
+  if (!rel || rel.indexOf('..') !== -1 || rel.indexOf('\0') !== -1 || rel.indexOf('\\') !== -1) return false
+  const normalized = path.posix.normalize(rel).replace(/^\/+/, '')
+  if (!normalized || normalized.indexOf('..') === 0) return false
+  const entry = pwaAssetCache.get(normalized)
+  if (!entry) return false
+  if ((req.method === 'GET' || req.method === 'HEAD') && ifNoneMatchMatches(req.headers['if-none-match'], entry.etag)) {
+    const notModifiedHeaders = { 'Cache-Control': 'no-cache', 'ETag': entry.etag }
+    // sw.js is served from /pwa/ but must control the whole app (scope "/",
+    // matching start_url). This header is what lets a worker ask for a scope
+    // wider than its own script directory — paired with { scope: '/' } on the
+    // register() call in inject.js.
+    if (entry.serviceWorkerAllowed) notModifiedHeaders['Service-Worker-Allowed'] = '/'
+    if (entry.gzip) notModifiedHeaders['Vary'] = 'Accept-Encoding'
+    res.writeHead(304, sanitizeOutHeaders(req, notModifiedHeaders))
+    res.end()
+    return true
   }
-  const ext = path.extname(abs).toLowerCase()
-  const headers = { 'Content-Type': PWA_FILE_TYPES[ext] || 'application/octet-stream', 'Cache-Control': 'no-cache' }
-  // sw.js is served from /pwa/ but must control the whole app (scope "/",
-  // matching start_url). This header is what lets a worker ask for a scope
-  // wider than its own script directory — paired with { scope: '/' } on the
-  // register() call in inject.js.
-  if (rel === 'sw.js') headers['Service-Worker-Allowed'] = '/'
-  const out = GZIPPABLE_PWA_EXTS[ext] ? maybeGzip(req, body, headers) : body
+  const headers = { 'Content-Type': entry.contentType, 'Cache-Control': 'no-cache', 'ETag': entry.etag }
+  if (entry.serviceWorkerAllowed) headers['Service-Worker-Allowed'] = '/'
+  if (entry.gzip) appendVaryAcceptEncoding(headers)
+  let out = entry.body
+  if (entry.gzip && acceptsGzip(req)) {
+    out = entry.gzip
+    headers['content-encoding'] = 'gzip'
+  }
+  headers['content-length'] = String(out.length)
   res.writeHead(200, sanitizeOutHeaders(req, headers))
-  res.end(out)
+  res.end(req.method === 'HEAD' ? undefined : out)
   return true
 }
 
@@ -1819,24 +1944,20 @@ function serveManifest(req, res) {
   if (!handoff || !resolveInstallHandoff(handoff)) {
     return servePwaAsset(req, res)
   }
-  var body
-  try {
-    body = fs.readFileSync(path.join(PWA_DIR, 'manifest.json'), 'utf8')
-  } catch (e) {
-    return false
+  if (!pwaManifestBase) {
+    return pwaAssetCache.has('manifest.json') ? servePwaAsset(req, res) : false
   }
-  try {
-    var manifest = JSON.parse(body)
-    manifest.start_url = '/lan-gate/pwa-handoff?t=' + encodeURIComponent(handoff)
-    res.writeHead(200, sanitizeOutHeaders(req, {
-      'Content-Type': 'application/manifest+json; charset=utf-8',
-      'Cache-Control': 'no-store'
-    }))
-    res.end(req.method === 'HEAD' ? undefined : JSON.stringify(manifest))
-    return true
-  } catch (e) {
-    return servePwaAsset(req, res)
-  }
+  var manifest = Object.assign({}, pwaManifestBase, {
+    start_url: '/lan-gate/pwa-handoff?t=' + encodeURIComponent(handoff)
+  })
+  var payload = Buffer.from(JSON.stringify(manifest), 'utf8')
+  res.writeHead(200, sanitizeOutHeaders(req, {
+    'Content-Type': 'application/manifest+json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': String(payload.length)
+  }))
+  res.end(req.method === 'HEAD' ? undefined : payload)
+  return true
 }
 
 function pwaHandoffHandler(req, res, client, local, device) {
@@ -1879,7 +2000,11 @@ const UUID_POLYFILL = 'if(!window.crypto||!window.crypto.randomUUID){window.cryp
   'return h}}'
 
 function injectDeviceAttr(html, kind) { if (!kind) return html; var m = html.match(/<html[^>]*/i); if (!m) return html; return html.slice(0, m.index) + m[0] + ' data-lan-device="' + kind + '"' + html.slice(m.index + m[0].length) }
-function readPwaText(name) { try { return fs.readFileSync(path.join(PWA_DIR, name), 'utf8') } catch (e) { return '' } }
+function readPwaText(name) {
+  var cached = pwaAssetCache.get(name)
+  if (cached) return cached.body.toString('utf8')
+  try { return fs.readFileSync(path.join(PWA_DIR, name), 'utf8') } catch (e) { return '' }
+}
 const INJECT_JS = readPwaText('inject.js')
 
 // NOTE (2026-08-17): this used to be where an inline `DEVICE_CSS` <style>
@@ -2103,7 +2228,7 @@ const FAVICON_LINK = '<link rel="icon" href="/pwa/icons/icon.svg" type="image/sv
 // exactly that. Left empty on purpose.
 const THEME_META = ''
 const APPLE_META = '<meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Zen Remote">'
-const APPLE_TOUCH = '<link rel="apple-touch-icon" href="/pwa/icons/icon-192.png">'
+const APPLE_TOUCH = '<link rel="apple-touch-icon" href="/pwa/icons/icon-maskable-192.png">'
 
 // ---- first-paint launch splash ----------------------------------------------
 // Inlined into the first HTML response (and cached in NAV_CACHE for 0-RTT
@@ -2113,6 +2238,7 @@ const APPLE_TOUCH = '<link rel="apple-touch-icon" href="/pwa/icons/icon-192.png"
 const BOOT_SHELL_CSS = [
   '#dsh-zen-boot{position:fixed;inset:0;z-index:2147483010;display:flex;flex-direction:column;align-items:center;gap:12px;padding:max(16px,env(safe-area-inset-top)) 24px max(16px,env(safe-area-inset-bottom));background:var(--dsh-boot-bg,var(--zb-bg));--zb-bg:#fff;color:#111318;font-family:-apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;text-align:center;overflow:auto;--zb-sub:#667085;--zb-track:rgba(15,17,21,.08);--zb-accent:#3D5CFF}',
   '@media (prefers-color-scheme:dark){#dsh-zen-boot{--zb-bg:#151517;color:#f4f5f7;--zb-sub:#9aa3b2;--zb-track:rgba(255,255,255,.12);--zb-accent:#8299ff}}',
+  'body[data-ds-dark-theme] #dsh-zen-boot{--zb-bg:#151517;color:#f4f5f7;--zb-sub:#9aa3b2;--zb-track:rgba(255,255,255,.12);--zb-accent:#8299ff}',
   'html[data-ds-theme-source="light"] #dsh-zen-boot{--zb-bg:#fff;color:#111318;--zb-sub:#667085;--zb-track:rgba(15,17,21,.08);--zb-accent:#3D5CFF}',
   'html[data-ds-theme-source="dark"] #dsh-zen-boot{--zb-bg:#151517;color:#f4f5f7;--zb-sub:#9aa3b2;--zb-track:rgba(255,255,255,.12);--zb-accent:#8299ff}',
   '#dsh-zen-boot>*{flex:none}',
@@ -2471,9 +2597,16 @@ function deliverPush(subscription, payload, cb) {
 
 function stripGatewayCookie(rawCookie) {
   if (!rawCookie) return ''
-  return String(rawCookie).split(';').map(function (part) { return part.trim() }).filter(function (part) {
-    return part !== '' && part.indexOf('lg_device=') !== 0
-  }).join('; ')
+  var parts = String(rawCookie).split(';')
+  var kept = []
+  for (var i = 0; i < parts.length; i++) {
+    var part = parts[i].trim()
+    if (part === '') continue
+    var eq = part.indexOf('=')
+    if (eq >= 0 && part.slice(0, eq).trim() === COOKIE_NAME) continue
+    kept.push(part)
+  }
+  return kept.join('; ')
 }
 
 function normalizeUpstreamSetCookies(rawCookies, isHttps) {
@@ -2503,7 +2636,7 @@ function extractUpstreamAuthCookiePair(rawCookies) {
 
 function hasFreshUpstreamAuthCookie(rawCookie) {
   var auth = cachedUpstreamAuth
-  if (!rawCookie || !auth || auth.target !== TARGET_HOST + ':' + TARGET_PORT) return false
+  if (!rawCookie || !auth || auth.target !== TARGET_AUTHORITY) return false
   var parts = String(rawCookie).split(';')
   var found = false
   for (var i = 0; i < parts.length; i++) {
@@ -2548,7 +2681,7 @@ function appendSetCookies(outHeaders, extraSetCookies) {
 
 function resolveUpstreamAuth(client, rawCookie, forceFresh, cb) {
   if (UPSTREAM_TOKEN === null) { cb(null); return }
-  var targetKey = TARGET_HOST + ':' + TARGET_PORT
+  var targetKey = TARGET_AUTHORITY
   if (!forceFresh && cachedUpstreamAuth !== null && cachedUpstreamAuth.target === targetKey) {
     if (hasFreshUpstreamAuthCookie(rawCookie)) {
       cb(null)
@@ -2568,7 +2701,7 @@ function recordUpstreamAuthCookies(rawCookies) {
   var extracted = extractUpstreamAuthCookiePair(list)
   if (!extracted) return null
   cachedUpstreamAuth = {
-    target: TARGET_HOST + ':' + TARGET_PORT,
+    target: TARGET_AUTHORITY,
     cookieName: extracted.cookieName,
     cookiePair: extracted.cookiePair,
     setCookies: list.slice()
@@ -2744,9 +2877,15 @@ function cleanHeaders(req, clientIp, device) {
     // reach upstream, never one a client brought along.
     if (lk.indexOf('x-zen-remote-') === 0) continue
     if (wantsHtml && lk === 'accept-encoding') continue
+    if (lk === 'cookie') {
+      var strippedCookie = stripGatewayCookie(headers[k])
+      if (strippedCookie) out['cookie'] = strippedCookie
+      continue
+    }
     out[k] = headers[k]
   }
-  var targetOrigin = 'http://' + TARGET_HOST + ':' + TARGET_PORT
+  var targetOrigin = TARGET_URL_BASE ? TARGET_URL_BASE.origin : TARGET_PROTOCOL + '//' + TARGET_AUTHORITY
+  var targetHostHeader = TARGET_URL_BASE ? TARGET_URL_BASE.host : TARGET_AUTHORITY
   // DSH's /api trust fence validates browser Origin/Referer against its own
   // origin; dropping Origin (the old behavior) or leaking the public domain
   // breaks state-changing plugin calls (e.g. dshmarket installs). Requests
@@ -2757,7 +2896,7 @@ function cleanHeaders(req, clientIp, device) {
   if (typeof headers.referer === 'string') {
     try { var refUrl = new URL(headers.referer); out['referer'] = targetOrigin + refUrl.pathname + refUrl.search } catch (e) { delete out['referer'] }
   }
-  out['host'] = TARGET_HOST + ':' + TARGET_PORT
+  out['host'] = targetHostHeader
   out['x-forwarded-for'] = clientIp
   // Marking headers: only for requests that passed device auth. The local
   // user's requests stay unmarked — DSH sees them exactly as when it is
@@ -2901,8 +3040,10 @@ function isContentAddressedAsset(pathname) {
 
 // The launch signature binds the weak ETag to the full launch identity: the
 // ordered __DSH_BOOT__ graph, every script/stylesheet URL, inline script
-// hashes (UUID polyfill / pwaBoot / boot shell) and the pwaBoot config digest.
-// Unknown shell structures are never eligible for 304.
+// hashes (UUID polyfill / pwaBoot / boot shell), the pwaBoot config digest and
+// the injected shell head tags (icon, apple-touch-icon, manifest, PWA meta) so
+// an icon-link upgrade invalidates a stale 304. Unknown shell structures are
+// never eligible for 304.
 function hashText(value) {
   return crypto.createHash('sha256').update(String(value || '')).digest('base64')
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
@@ -3024,8 +3165,16 @@ function isLaunchStructureValid(html) {
 function launchSignatureFromHtml(html, bootSig, bootDigest) {
   var text = String(html || '')
   var identities = []
+  var shellHead = []
   var inline = []
   eachHtmlTag(text, function (tag, attrs, meta) {
+    if (tag === 'meta') {
+      var metaName = readHtmlAttr(attrs, 'name').toLowerCase()
+      if (metaName === 'mobile-web-app-capable' || metaName === 'apple-mobile-web-app-title') {
+        shellHead.push('meta:' + metaName + ':' + decodeHtmlAttr(readHtmlAttr(attrs, 'content')))
+      }
+      return
+    }
     if (tag === 'script') {
       if (meta.closeStart >= 0) inline.push(hashText(text.slice(meta.end, meta.closeStart)))
       var src = decodeHtmlAttr(readHtmlAttr(attrs, 'src'))
@@ -3039,18 +3188,29 @@ function launchSignatureFromHtml(html, bootSig, bootDigest) {
     if (!href) return
     var isPreload = rel.indexOf('preload') !== -1 || rel.indexOf('modulepreload') !== -1
     var isStyle = rel.indexOf('stylesheet') !== -1 || as === 'style'
-    if (!isPreload && !isStyle && as !== 'script') return
-    identities.push('link:' + rel + ':' + as + ':' + normalizeRouteKey(href))
+    if (isPreload || isStyle || as === 'script') {
+      identities.push('link:' + rel + ':' + as + ':' + normalizeRouteKey(href))
+      return
+    }
+    var relTokens = rel.split(/\s+/)
+    if (relTokens.indexOf('icon') !== -1 || relTokens.indexOf('apple-touch-icon') !== -1 || relTokens.indexOf('manifest') !== -1) {
+      var type = decodeHtmlAttr(readHtmlAttr(attrs, 'type'))
+      var sizes = decodeHtmlAttr(readHtmlAttr(attrs, 'sizes'))
+      var shellHref = normalizeRouteKey(href)
+      if (relTokens.indexOf('manifest') !== -1) shellHref = shellHref.split('?')[0]
+      shellHead.push('link:' + rel + ':' + type + ':' + sizes + ':' + shellHref)
+    }
   })
   return JSON.stringify({
     identities: identities,
+    shellHead: shellHead,
     inline: inline,
     boot: bootSig,
     pwaBoot: bootDigest
   })
 }
 function weakEtagForSignature(signature) {
-  var digest = crypto.createHash('sha256').update(String(signature)).digest('base64')
+  var digest = crypto.createHash('sha256').update(Buffer.isBuffer(signature) ? signature : String(signature)).digest('base64')
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '').slice(0, 32)
   return 'W/"' + digest + '"'
 }
@@ -3543,16 +3703,28 @@ function sendPluginPartsResponse(req, res, entries, parts, extraSetCookies, forc
   }
   appendSetCookies(headers, extraSetCookies)
   var body = payload.body
-  if (forceGzip) {
-    body = zlib.gzipSync(body, { level: 4 })
-    headers['Content-Encoding'] = 'gzip'
-    headers['Content-Length'] = String(body.length)
-    headers['Vary'] = 'Accept-Encoding'
-  } else {
-    body = maybeGzip(req, body, headers)
+  function finish(outBody) {
+    if (res.writableEnded || res.destroyed || res.headersSent) return
+    try {
+      res.writeHead(200, sanitizeOutHeaders(req, headers))
+      res.end(req.method === 'HEAD' ? undefined : outBody)
+    } catch (e) { try { res.end() } catch (e2) {} }
   }
-  res.writeHead(200, sanitizeOutHeaders(req, headers))
-  res.end(req.method === 'HEAD' ? undefined : body)
+  if (forceGzip) {
+    zlib.gzip(body, { level: 4 }, function (err, gz) {
+      if (res.writableEnded || res.destroyed || res.headersSent) return
+      if (err || !gz) {
+        json(req, res, 500, { ok: false, reason: 'compression-failed' })
+        return
+      }
+      headers['Content-Encoding'] = 'gzip'
+      headers['Content-Length'] = String(gz.length)
+      headers['Vary'] = 'Accept-Encoding'
+      finish(gz)
+    })
+  } else {
+    maybeGzip(req, body, headers, finish)
+  }
 }
 function handlePluginComboRequest(req, res, client, device, fallback, signal) {
   if (req.method !== 'GET' && req.method !== 'HEAD') { fallback(); return }
@@ -3678,9 +3850,13 @@ function pluginHashesHandler(req, res, client, device, signal) {
     var headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }
     appendSetCookies(headers, extraSetCookies)
     var payload = Buffer.from(JSON.stringify({ ok: true, rev: manifest.rev, hashes: hashes }), 'utf8')
-    var body = maybeGzip(req, payload, headers)
-    res.writeHead(200, sanitizeOutHeaders(req, headers))
-    res.end(body)
+    maybeGzip(req, payload, headers, function (body) {
+      if (res.writableEnded || res.destroyed || res.headersSent) return
+      try {
+        res.writeHead(200, sanitizeOutHeaders(req, headers))
+        res.end(body)
+      } catch (e) { try { res.end() } catch (e2) {} }
+    })
   }
   if (!missing.length) {
     sendHashes(null)
@@ -3797,21 +3973,30 @@ function sendUpstreamResponse(req, res, device, upRes, extraSetCookies) {
           ? weakEtagForSignature(launchSignatureFromHtml(html, bootSig, pwaBootDigest(lang, viaGateway)))
           : null
         if ((upRes.statusCode || 0) === 200 && etag) outHeaders['etag'] = etag
-        if (etag && (upRes.statusCode || 0) === 200 && String(req.headers['x-dsh-sw-revalidate'] || '') === '1' &&
+        if (etag && (upRes.statusCode || 0) === 200 && (req.method === 'GET' || req.method === 'HEAD') &&
+            String(req.headers['x-dsh-sw-revalidate'] || '') === '1' &&
             ifNoneMatchMatches(req.headers['if-none-match'], etag)) {
           delete outHeaders['content-length']
           delete outHeaders['content-encoding']
           var notModifiedHeaders = sanitizeOutHeaders(req, { 'Cache-Control': 'no-store', 'ETag': etag })
+          var upstreamVary = outHeaders.vary !== undefined ? outHeaders.vary : outHeaders.Vary
+          if (upstreamVary !== undefined) notModifiedHeaders['Vary'] = String(upstreamVary)
           appendSetCookies(notModifiedHeaders, extraSetCookies)
+          if (Buffer.byteLength(html, 'utf8') >= 1024) appendVaryAcceptEncoding(notModifiedHeaders)
           res.writeHead(304, notModifiedHeaders)
           res.end()
           return
         }
         delete outHeaders['content-length']
         var rawBuf = Buffer.from(html, 'utf8')
-        var payload = maybeGzip(req, rawBuf, outHeaders)
-        res.writeHead(upRes.statusCode || 502, outHeaders)
-        res.end(payload)
+        var statusCode = upRes.statusCode || 502
+        maybeGzip(req, rawBuf, outHeaders, function (payload) {
+          if (res.writableEnded || res.destroyed || res.headersSent) return
+          try {
+            res.writeHead(statusCode, outHeaders)
+            res.end(payload)
+          } catch (e) { try { res.end() } catch (e2) {} }
+        })
       } catch (e) { try { res.end() } catch (e2) {} }
     })
     upRes.on('error', function () { if (!done) { done = true; try { res.end() } catch (e) {} } })
@@ -4653,7 +4838,7 @@ server.listen(PROXY_PORT, LISTEN_HOST, function () {
   var bound = server.address()
   if (bound && typeof bound.port === 'number') PROXY_PORT = bound.port
   writeRuntimePort(PROXY_PORT)
-  console.log('[lan-gate] listening on ' + LISTEN_HOST + ':' + PROXY_PORT + ' -> ' + TARGET_HOST + ':' + TARGET_PORT + ' (pwa=on, auth=pairing)')
+  console.log('[lan-gate] listening on ' + LISTEN_HOST + ':' + PROXY_PORT + ' -> ' + TARGET_AUTHORITY + ' (pwa=on, auth=pairing)')
 })
 
 var sweep = setInterval(function () {
@@ -4671,14 +4856,7 @@ var sweep = setInterval(function () {
   if (lastSeenDirty) { lastSeenDirty = false; saveState() }
 }, 3000)
 function shutdown() { clearInterval(sweep); if (lastSeenDirty) saveState(); removeRuntimePort(); try { server.close() } catch (e) {} try { if (hostedTcpServer) hostedTcpServer.close() } catch (e) {} try { if (hostedTlsServer) hostedTlsServer.close() } catch (e) {} process.exit(0) }
-// CP4: a parent that dies without a SIGTERM (crash, kill -9) would leave this
-// child holding the port forever as an orphan. Every 5s the parent must still
-// exist — reparented to pid 1, or un-signalable for any reason other than
-// EPERM (which means "exists, not ours"), means it is gone: shut down.
-function parentGone() {
-  if (process.ppid === 1) return true
-  try { process.kill(process.ppid, 0); return false } catch (e) { return !e || e.code !== 'EPERM' }
-}
+function parentGone() { return checkParentGone({}) }
 var parentCheck = setInterval(function () { if (parentGone()) { console.log('[lan-gate] parent process is gone, exiting'); shutdown() } }, Number(process.env.LAN_GATE_ORPHAN_CHECK_MS) || 5000)
 if (typeof parentCheck.unref === 'function') parentCheck.unref()
 process.on('SIGTERM', shutdown)

@@ -16,7 +16,7 @@
 | `src/client-routes.ts` | 子客户端路由 `/_dsh/zen-remote/client/*`：remote-status（三角色都挂，host 只应答这一条、其余 404）、配对代理、设置页诊断、plain-HTTP 转发 `client/http/*`（改动摘要 / diff）、`debug-report`（脱敏诊断报告，via 墙先于分派，CU-3） |
 | `src/client-pairing.ts` | 子客户端配对纯逻辑：服务端地址归一化（http 仅限内网段）、claim/探针结果分类 |
 | `src/state-store.ts` | 主进程三合一状态存储（MS-1）：`~/.dsh/zen-remote-state.json`（0600、tmp+rename 原子写）承载 `serverId`、共享表、已配对服务端（上限 `maxServers` 默认 8）与一次性迁移；PG-2 起另承载 peer 四块：`peerIdentity`（自证明 Ed25519，读时校验 nodeId=hash(key)，坏块丢弃重建）、`peerNetwork`、`pinnedPeers`（TOFU 锚定，`verifyOrPinPeerKey` 绝不自动覆盖、`repinPeerKey` 仅显式调用换锚）与 `pairingOAuth`（`gateway` / `token` / `expiresAt` / `refreshToken` / `refreshExpiresAt` / `grantId` / `generation`） |
-| `src/share-store.ts` | 共享会话表（读写 state 文件 `sessions` 段，重启恢复），中继访问控制的事实来源 |
+| `src/share-store.ts` | 共享会话表（读写 state 文件 `sessions` 段，重启恢复；全局 60s 合并活动写盘、`sweep`/`unshareAll` 批量单次写盘），中继访问控制的事实来源 |
 | `src/activity.ts` | 会话活动统计 + 闲置休眠扫描（`idleHours`，运行中/等待中不计时） |
 | `src/share-ops.ts` | `agent/created` 的自动共享 / 分叉跟随 / busy 恢复 |
 | `src/share-export.ts` | 分享图路由 `GET /_dsh/mobile-nav/share-export`（完整日志折叠人类转写） |
@@ -28,7 +28,7 @@
 | `src/session-history-cache.ts` | 纯内存远程会话历史缓存（不落盘）：四级预算（全进程 `64 MiB` / 单设备 `24 MiB` & `32` 会话 / 单快照 `8 MiB` / `session/page` `16 MiB` & `128` 页）、双层 LRU（`prewarmed` 先于 `visited` 淘汰）、`600` 条整轮裁头、`peekSnapshotMeta` 只读轻量元信息查询、`30 min` 离线回收与 `2,000 ms` 一次性交接槽 |
 | `src/session-prewarm.ts` | 冷安全后台自动预热调度器：按 `updatedAt` 降序、每在线设备 `concurrency = 1` 预热 Top `16` 根会话（跳过 `subagent`），前沿请求即刻 `abort()`、空闲 `300 ms` 后恢复，联动 `workspace/follow` 移出、`session/control` 水印、`api-session/status` 及 `404`/`403` 降级 |
 | `src/relay-client.ts` | 子客户端中继客户端：握手、接口指纹比对、退避重连、吊销识别、`O(N)` `Uint8Array` 流式行切分（`64 MiB` 上限）、协商式 `gzip` 解压与 `64 MiB` 防炸弹、`/v1/session-snapshot` 与 `knownCursor` 流参数；全调用路径（含 `connect` / `postEventResult` / `unshare` / `http` / `pluginRequest` / `pluginTunnelOpen` / `pluginTunnelSend` / `streamLines` 上行等）统一叠加 `peerRecoveryMarginMs` 恢复裕量，仅 `probeHealth` 保持 `<= 8s` 封顶防阻塞连接池巡检 |
-| `src/relay-pool.ts` | 多服务端连接池（最多 8 台）：同 `serverId` 去重（保留最新配对）、重名显示名派生 `-1`/`-2`（`deriveDisplayServerNames`）、按 entryId/serverId 定位、单台/全部重连与改名广播 |
+| `src/relay-pool.ts` | 多服务端连接池（最多 8 台）：同 `serverId` 去重（保留最新配对）、重名显示名派生 `-1`/`-2`（`deriveDisplayServerNames`）、按 entryId/serverId 定位、单台/全部重连、有界并发离线探活（`probeAndRestoreAll`，上限 8）与改名广播 |
 | `src/peer/` | 节点端双路径组网引擎：`src/peer/wire.ts` 线协议（28B 明文路由头 + ≤1200B 密文帧）、`src/peer/crypto.ts` 自证明身份（`nodeId = sha256(pub)[0..8]`）、`zr-net://` 邀请链接与会话级 X25519+AES-256-GCM AEAD（兼容 OpenSSL 与 BoringSSL）、`src/peer/arq.ts` 滑动窗口可靠流（依托 `onRto` 的零额外定时器 `stallSuspectMs` 零 SACK 停滞检测，区分长流空闲与背压零推进 SACK，回调同步 `flushInflight()` 重入早退防泄漏）、`src/peer/punch.ts` 双 UDP STUN 打洞（60s 静默重探、`lan`/`p2p` 分类、2 槽 `pendingPings` 环区分跨周期清空与同周期 `preservePrevious` 保留、可选 `pingRetryDelayMs` ~3s 双 miss 降级且保持 15s `onDirectLost` 唯一拆会话判据、5s 冷却 `triggerFastProbe`）、`src/peer/mux.ts` 虚拟 HTTP 复用（首帧 UDP 后 `500ms` `WS_REORDER_GRACE_MS` 乱序排空、`setRelayPath(id, sendDemoteBeacon)` 显式 WS `PING(streamId=0)` 0ms 穿透降级信标、宽限期防重放 `HELLO` 不清 `ciphers` 与换钥序号重置、`relayHandlerWaitMs` 冷启动 50ms 轮询门控）、`src/peer/engine.ts` 网关信令（`/peer/v1/ws` 挑战应答、`promoteDirect` 0 字节 UDP `ACK(streamId=0)` 解锁帧与 `triggerFastProbe` 双边收敛、故障降级 vs 重锚信标区分、`punch-coordinate` 缺省保留 `pluginVersion`）与独立 TOFU 锚定 |
 | `src/peer/edge-relay.ts` | 中继边缘发现、探测与路径切换：边缘证据签名校验、直连/中转切换与 ARQ 遥测上报，供引擎与向导复用 |
 | `src/peer/invite.ts` | `zr-net://` 邀请链接解析与网络 ID 校验；内网/回环主机判定与 `gateway-server/src/http/hostname.ts` 由 `test/hostname-privacy-parity.test.mjs` 对齐 |
@@ -65,8 +65,10 @@
 | `src/restart-fields.ts` / `src/restart-watcher.ts` | 需重启字段的指纹监测，变化即重载插件行 |
 | `src/client/**` → `lib/client.js` | 浏览器半边（经 `dsh.client` 发现）：app 外壳、slot、样式、设置区块（`src/client/settings/`）、配对向导（`src/client/wizard/GatewayWizard.tsx` 与 `src/client/wizard/PeerOAuthPairing.tsx` 全入口 OAuth 水合门控及瞬态保盘重试）、远程部件（`remote-*` / `Remote*`）、`src/client/effects/legacy-gateway-prompt.ts`（桌面门前挂载的旧版 `0.1.0` 网关一次性引导弹窗） |
 | `src/client/DesktopOnboardingPill.tsx` | 桌面端首设 / 官方邀请迁移提示药丸入口（可关闭与暂缓，挂载到宿主侧栏底部操作槽位 `sidebar.footer.action`） |
+| `src/client/RemoteBadgeIcon.tsx` | 远程连接与共享状态共用的带角标地球图标（`dot` / `slash` / `warning` / `check` / `none` 五形，不单靠颜色区分状态，保持 `16x16` 避免挤压 `28x28` 顶栏槽位） |
 | `src/client/a11y/useFocusTrap.ts` | 模态对话框栈感知焦点陷阱 Hook 与可聚焦元素查询工具：仅栈顶陷阱接管 Tab/Shift+Tab 与 Escape，支持忙碌锁抑制与关闭后焦点恢复 |
 | `src/client/a11y/ModalDialog.tsx` | 原地渲染的无障碍模态对话框包装器（无 `react-dom` portal）：统一 `role="dialog"`、`aria-modal="true"`、必需可访问名称与 `useFocusTrap` |
+| `src/client/styles/a11y-tokens.css.ts` | 客户端无障碍亮/暗回退色板令牌（`--zr-*` 与纯色常量导出，供 `src/client/share/share-card.tsx` 等无样式表场景复用）与严格限定在自有选择器下的 `:focus-visible` 规则（不覆盖宿主桌面端焦点环） |
 | `src/client/compat/conversation-header.ts` | 会话顶栏槽位选择器 `CONVERSATION_HEADER` 唯一来源，避免误选提问卡片（护栏 ③） |
 | `src/client/compat/host-contracts.ts` | 手机/PWA 依赖的宿主选择器与 DOM 契约单源（会话面板、旧触发器等），不含 React 与样式依赖 |
 | `src/client/effects/remote-workspace-sidebar.ts` | 桌面侧栏远程工作区增强：状态徽标/标题槽、隐藏与折叠策略，仅在存在远程工作区行时注入样式 |
@@ -93,7 +95,7 @@
 | `src/wizard/` | 设置向导后端：`src/wizard/routes.ts`（经 via 网关拒止墙，护栏 ④ 行为测试）、`src/wizard/binary.ts`、`src/wizard/binary-io.ts`、`src/wizard/caddy.ts`、`src/wizard/caddy-process.ts`、`src/wizard/cloudflare.ts`、`src/wizard/cloudflared.ts`、`src/wizard/probe.ts`、`src/wizard/proxy-snippets.ts`、`src/wizard/source-detect.ts`、`src/wizard/status.ts`、`src/wizard/token-store.ts`、`src/wizard/tunnel-orchestrator.ts`、`src/wizard/verify.ts` |
 | `src/hosted-pwa/` | 托管 PWA 引擎：`src/hosted-pwa/csr.ts` 密钥材料与 CSR、`src/hosted-pwa/direct-bridge.ts` WebRTC 直连与 ICE 边界、`src/hosted-pwa/guidance.ts` ICE 规范化、`src/hosted-pwa/manager.ts` 分配与证书管理、`src/hosted-pwa/protocol.ts` 隧道帧协议、`src/hosted-pwa/splice-client.ts` 拼接客户端 |
 | `lan-gate.mjs` | 网关子插件入口（host 角色加载）：只 spawn + 生命周期，共享密钥与 `LAN_GATE_TARGET_PROTOCOL` 经它进子进程，并消费监听端口回调 |
-| `lan-gate-server.cjs` | 网关本体（独立 Node 子进程，stdlib + `web-push`）：设备角色、标记头与共享密钥、desktop-client 只放行中继前缀、`0o600` 原子写盘与 `.corrupt.*` 备份、900s 上传超时放宽、`https:` 上游与 `<DSH_HOME>/lan-gate-runtime.json` 实际端口探测 |
+| `lan-gate-server.cjs` | 网关本体（独立 Node 子进程，stdlib + `web-push`）：设备角色、标记头与共享密钥、desktop-client 只放行中继前缀、`0o600` 原子写盘与 `.corrupt.*` 备份、900s 上传超时放宽、`https:` 上游与 `<DSH_HOME>/lan-gate-runtime.json` 实际端口探测、请求路径异步 `zlib.gzip` 与启动预加载/预压缩 `pwa/` 静态资源缓存（弱 ETag + `304 Not Modified`） |
 | `dsh-push.mjs` | 推送子插件（与网关一起加载）：回合结束推送 + `push_notify` 工具；动态从 `<DSH_HOME>/lan-gate-runtime.json` 读实际端口并校验 `pid` 存活；`onTurnEnd` 前置短路资格/去抖，`resolveSessionName` 优先经 `ctx.reflect.get('sessionProjections')` 直读并支持 `''` 负缓存（仅非空 `session/title` 覆写），开摘要时与 `turnSummary` 复用单次 `evs` |
 | `bin/zen-remote.mjs` + `src/cli/**` → `lib/cli/` | CLI `dsh-zen-remote`：插件进程内 0600 IPC socket 服务端与客户端、防遮蔽配置写入（`src/cli/config-writer.ts`）、双语 i18n（`src/cli/args.ts` / `src/cli/i18n.ts`）、`src/cli/peer-oauth.ts`（经宿主 IPC 复用水合与静默续签并区分瞬态网络错）、`status`/`host *`/`client *`/`peer *` 子命令、`setup` 三步向导与角色切换联动（`src/cli/command-setup.ts`）、多 profile 安装与 DSH 自动拉起（`src/cli/bootstrap.ts`）；全部经 IPC 驱动插件进程，CLI 绝不 spawn caddy / cloudflared |
 | `gateway-server/` | 独立中继网关与 Web 控制台子包——不进发布包、独立三件套与流水线，细则见 AGENTS.md 硬约束与 `gateway-server/README.md`：虚拟网络管理、五态成员准入（`pending`/`authorized`/`paused`/`mismatch`/`revoked`）、双端口 UDP STUN 协调、零知识 E2EE 中转（网关无私钥只路由密文帧）、PID-1 热更新守护（`gateway-server/src/bootstrap.ts`）与版本检查/校验解包/空闲调度模块（`gateway-server/src/update/archive.ts`、`gateway-server/src/update/version.ts`、`gateway-server/src/update/update-manager.ts`）、Docker 交付 |
