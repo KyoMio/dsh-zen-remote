@@ -1,3 +1,4 @@
+import { useRef } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 
 import { assembleInviteUri, isOfficialGatewayHost, parseInviteUri, type AssembleInviteErrorCode } from '../../peer/invite.ts'
@@ -178,6 +179,12 @@ export function PeerAdvancedModal({
   const address = config.mode === 'advanced' ? config.gatewayAddress : ''
   const networkId = config.mode === 'advanced' ? config.networkId : ''
   const joinKey = config.mode === 'advanced' ? config.joinKey : ''
+  // Manual tab inputs live in the parent config, which drops them when the
+  // mode flips to gateway; keep the last draft so a tab round-trip restores it.
+  const manualDraftRef = useRef({ gatewayAddress: address, networkId, joinKey })
+  if (tab === 'advanced') {
+    manualDraftRef.current = { gatewayAddress: address, networkId, joinKey }
+  }
   const resolvedOfficialOrigin = resolveOfficialOrigin(officialOrigin)
   const officialHostBlocked = resolvedOfficialOrigin !== '' && isOfficialGatewayHost(
     tab === 'gateway' ? gatewayUrl : address,
@@ -222,13 +229,14 @@ export function PeerAdvancedModal({
       onChange={(nextTab) => {
         if (nextTab === tab) return
         if (nextTab === 'advanced') {
-          onChange({ mode: 'advanced', gatewayAddress: '', networkId: '', joinKey: '' })
+          const draft = manualDraftRef.current
+          onChange({ mode: 'advanced', gatewayAddress: draft.gatewayAddress, networkId: draft.networkId, joinKey: draft.joinKey })
         } else {
           onChange({ mode: 'gateway' })
         }
       }}
     />
-    <TabPanel idPrefix="zr-wizard-peer-advanced" value={tab} className="zr-wizard-formStack">
+    <TabPanel idPrefix="zr-wizard-peer-advanced" value={tab} className="zr-wizard-formStack" tabIndex={0}>
       {tab === 'advanced' ? (
         <>
           <label className="zr-wizard-field">

@@ -128,7 +128,7 @@ export function ShareRangeSheet({ busy, onConfirm, onClose, t }: ShareRangeSheet
     items: options.map((option) => ({ value: option.value, disabled: busy })),
     activeValue: preset,
     onSelect: setPreset,
-    orientation: 'vertical',
+    orientation: 'both',
   })
 
   return (

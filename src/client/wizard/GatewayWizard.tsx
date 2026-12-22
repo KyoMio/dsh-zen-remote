@@ -4339,7 +4339,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         ]}
                       />
 
-                      <TabPanel idPrefix="zr-wizard-pair-target" value={pairTarget}>
+                      <TabPanel idPrefix="zr-wizard-pair-target" value={pairTarget} className="zr-wizard-formStack">
                         {pairTarget === 'web' ? (
                         <>
                           {webPairRequested && visiblePairing !== null ? (
@@ -4489,6 +4489,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             <TabPanel
                               idPrefix="zr-wizard-client-server"
                               value={activeServer?.entryId ?? serverRows[0]?.entryId ?? ''}
+                              className="zr-wizard-formStack"
                             >
                               {serverBody}
                             </TabPanel>

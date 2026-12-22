@@ -97,6 +97,9 @@ export function useRovingList<T>({
 
   const handleKeyDown = useCallback(
     (index: number, event: KeyboardEvent<HTMLButtonElement>): void => {
+      // Alt/Ctrl/Meta chords belong to the browser and the OS (history back,
+      // line start), so they must reach the page untouched.
+      if (event.altKey || event.ctrlKey || event.metaKey) return
       const nextIndex = nextRovingIndex(items, index, event.key, orientation)
       if (nextIndex === -1) return
       const nextItem = items[nextIndex]
@@ -273,16 +276,18 @@ export interface TabPanelProps {
   readonly idPrefix: string
   readonly value: string
   readonly className?: string | undefined
+  readonly tabIndex?: number | undefined
   readonly children: ReactNode
 }
 
-export function TabPanel({ idPrefix, value, className, children }: TabPanelProps): ReactNode {
+export function TabPanel({ idPrefix, value, className, tabIndex = 0, children }: TabPanelProps): ReactNode {
   return (
     <div
       role="tabpanel"
       id={tabPanelId(idPrefix, value)}
       aria-labelledby={tabButtonId(idPrefix, value)}
       className={className}
+      tabIndex={tabIndex}
     >
       {children}
     </div>
