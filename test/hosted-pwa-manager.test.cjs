@@ -9,7 +9,6 @@ const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
 const { pathToFileURL } = require('node:url')
-const { freePort } = require('./util.cjs')
 
 const CSR_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'csr.js')).href
 const MANAGER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'manager.js')).href
@@ -106,8 +105,6 @@ test('HostedPwaManager + CSR: builds valid ECDSA PKCS#10 CSR, authenticates via 
     format: 'jwk'
   })
 
-  const gwPort = await freePort()
-  const lanGatePort = await freePort()
   const opsCalls = []
   const reloadCalls = []
   let leaseRenewed = false
@@ -198,7 +195,8 @@ test('HostedPwaManager + CSR: builds valid ECDSA PKCS#10 CSR, authenticates via 
       res.end(JSON.stringify({ ok: false }))
     })
   })
-  await new Promise((r) => mockControlGateway.listen(gwPort, '127.0.0.1', r))
+  await new Promise((r) => mockControlGateway.listen(0, '127.0.0.1', r))
+  const gwPort = mockControlGateway.address().port
 
   const mockLanGate = http.createServer((req, res) => {
     let raw = ''
@@ -209,7 +207,8 @@ test('HostedPwaManager + CSR: builds valid ECDSA PKCS#10 CSR, authenticates via 
       res.end(JSON.stringify({ ok: true, certLoaded: true }))
     })
   })
-  await new Promise((r) => mockLanGate.listen(lanGatePort, '127.0.0.1', r))
+  await new Promise((r) => mockLanGate.listen(0, '127.0.0.1', r))
+  const lanGatePort = mockLanGate.address().port
 
   try {
     const manager = new HostedPwaManager({
@@ -272,8 +271,6 @@ test('C-P1-2: HostedPwaManager clears local hosted route on network switch befor
   let generation = 1
   const reloadCalls = []
 
-  const gwPort = await freePort()
-  const lanGatePort = await freePort()
   const mockControlGateway = http.createServer((req, res) => {
     const netHdr = String(req.headers['x-zr-network-id'] || '')
     const route = routesByNet[netHdr]
@@ -329,9 +326,11 @@ test('C-P1-2: HostedPwaManager clears local hosted route on network switch befor
     })
   })
   await Promise.all([
-    new Promise((r) => mockControlGateway.listen(gwPort, '127.0.0.1', r)),
-    new Promise((r) => mockLanGate.listen(lanGatePort, '127.0.0.1', r)),
+    new Promise((r) => mockControlGateway.listen(0, '127.0.0.1', r)),
+    new Promise((r) => mockLanGate.listen(0, '127.0.0.1', r)),
   ])
+  const gwPort = mockControlGateway.address().port
+  const lanGatePort = mockLanGate.address().port
 
   const manager = new HostedPwaManager({
     dshHome: home,

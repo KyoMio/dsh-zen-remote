@@ -36,7 +36,7 @@ import {
   signGatewayLeave,
 } from './crypto.js'
 import type { PeerIdentityKeyPair } from './crypto.js'
-import { egressTagForEndpoint, probeStunNatType } from './punch.js'
+import { egressTagForEndpoint, MAX_PUNCH_START_AFTER_MS, probeStunNatType } from './punch.js'
 import type { PeerNatType, PunchFrameSender } from './punch.js'
 import { PeerPunchManager } from './punch.js'
 import type { DirectReadyInfo, PunchPeerInfo } from './punch.js'
@@ -260,6 +260,11 @@ const PEER_RELAY_HOLD_MS = 30_000
 const PEER_RELAY_HOLD_MAX_MS = 300_000
 const DIRECT_STABLE_RESET_MS = 120_000
 const EDGE_HEALTH_INTERVAL_MS = 1_500
+
+const parseStartAfterMs = (value: unknown): number => {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return 0
+  return Math.min(Math.round(value), MAX_PUNCH_START_AFTER_MS)
+}
 
 const canonicalEndpoints = (lan: string[], reflexive: string | null): string => {
   const set = new Set<string>()
@@ -502,6 +507,26 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let activePeerTuning: PeerTuningConfig = { ...DEFAULT_PEER_TUNING }
   const members = new Map<string, MemberRec>()
   const offlinePeerNames = new Map<string, string>()
+  const pendingPunchTimers = new Map<string, unknown>()
+
+  const clearPendingPunchTimer = (nodeId: string, releaseHold = true): void => {
+    const timer = pendingPunchTimers.get(nodeId)
+    if (timer !== undefined) {
+      clock.clearTimeout(timer)
+      pendingPunchTimers.delete(nodeId)
+      if (releaseHold) punch?.releaseDelayedCoordinateHold(nodeId)
+    }
+  }
+
+  const clearAllPendingPunchTimers = (): void => {
+    if (pendingPunchTimers.size === 0) return
+    const entries = [...pendingPunchTimers.entries()]
+    pendingPunchTimers.clear()
+    for (const [nodeId, timer] of entries) {
+      clock.clearTimeout(timer)
+      if (!stopped) punch?.releaseDelayedCoordinateHold(nodeId)
+    }
+  }
 
   const effectiveRelayFrameBytes = (): number => {
     if (!edgeRelayEnabled || edgeRelay.relayId === null) return gatewayMaxRelayFrameBytes
@@ -723,6 +748,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (stopped || networkId === null) return
     const nodeId = info.nodeId.toLowerCase()
     if (nodeId === identity.nodeId) return
+    clearPendingPunchTimer(nodeId)
     clearGoneGrace(nodeId)
     if (mux === null) return
     const nets = info.prefetchedNets !== undefined ? info.prefetchedNets : readNetworkInterfaces()
@@ -852,6 +878,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           (pState.state === 'direct' && pState.recentRxAgeMs !== null && pState.recentRxAgeMs <= keepAliveMs))
       const endpointReplacedOrRemoved = endpointsChanged
         && hasRemovedOrReplacedEndpoint(oldLan, oldReflexive, member.lastLanEndpoints, member.lastReflexive)
+      const reflexiveArrived = !isNewMember && oldReflexive === null && member.lastReflexive !== null
       const shouldReanchor = (selfWsEpochChanged && !liveDirectAcrossGatewayRestart)
         || selfLanEpochChanged
         || (connSeqChanged && !liveDirectAcrossGatewayRestart)
@@ -873,6 +900,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           peerPublicKeyHex: info.publicKeyHex,
           lanEndpoints: member.lastLanEndpoints,
           ...(member.lastReflexive !== null ? { reflexiveEndpoint: member.lastReflexive } : {}),
+          ...(reflexiveArrived ? { resetWindow: true } : {}),
         } satisfies PunchPeerInfo)
         log(`peer engine: beginPunch(${nodeId}) candidates=${member.lastLanEndpoints.length + (member.lastReflexive !== null ? 1 : 0)} ours=${punch.lanEndpoints(nets).length}`)
       } catch (err) {
@@ -897,8 +925,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   }
 
   const memberGone = (nodeId: string, transient = true): void => {
+    const normalizedId = nodeId.toLowerCase()
+    clearPendingPunchTimer(normalizedId)
     edgeRelay.removePeer(nodeId)
-    const member = members.get(nodeId.toLowerCase())
+    const member = members.get(normalizedId)
     if (member === undefined) return
     unmountPeer(member, transient)
     mux?.dropSession(member.nodeId)
@@ -981,6 +1011,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (ws !== client) return
       stopAddressWatch()
       clearAuthDeadline()
+      clearAllPendingPunchTimers()
       ws = null
       relayQuotaExhausted = false
       if (wsHadOpen) wsClosedAfterOpen = true
@@ -1056,6 +1087,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (type === 'welcome') {
       const status = message['status']
       if (status !== 'authorized' && status !== 'pending' && status !== 'mismatch' && status !== 'paused') return
+      clearAllPendingPunchTimers()
       pendingJoinPermit = undefined
       if (!edgeRelayEnabled || gatewayState !== 'authorized' || status !== 'authorized') {
         edgeRelay.reset()
@@ -1232,6 +1264,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
     if (type === 'denied') {
       clearAuthDeadline()
+      clearAllPendingPunchTimers()
       // 拒绝在握手前后都可能到达（挂起时被踢 / 入网后被暂停）——必须在
       // authorized 闸之前处理，否则挂在 connecting/pending 的连接会把拒绝
       // 静默吞掉，永远停在旧状态；同时卸载全部已挂载的远端工作区。
@@ -1313,6 +1346,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       return
     }
     if (type === 'paused') {
+      clearAllPendingPunchTimers()
       selfContinuityId = null
       stopAddressWatch()
       edgeRelay.reset()
@@ -1377,8 +1411,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (type === 'punch-coordinate') {
       if (forceRelayFromGateway) return
       if (typeof message['peerNodeId'] !== 'string' || typeof message['publicKeyHex'] !== 'string') return
+      const peerId = (message['peerNodeId'] as string).toLowerCase()
       const ver = parseSemver(message['pluginVersion'])?.normalized
-      announcePeer({
+      const delayMs = parseStartAfterMs(message['startAfterMs'])
+      const payload = {
         nodeId: message['peerNodeId'] as string,
         publicKeyHex: message['publicKeyHex'] as string,
         name: null,
@@ -1387,7 +1423,37 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         connSeq: parseConnSeq(message['connSeq']),
         ...(ver !== undefined ? { pluginVersion: ver } : {}),
         startPunch: true,
-      })
+      }
+      clearPendingPunchTimer(peerId, false)
+      if (delayMs === 0) {
+        punch?.releaseDelayedCoordinateHold(peerId)
+        announcePeer(payload)
+        return
+      }
+      const scheduledEpoch = connEpoch
+      const timer = clock.setTimeout(() => {
+        pendingPunchTimers.delete(peerId)
+        if (stopped || forceRelayFromGateway || gatewayState !== 'authorized' || scheduledEpoch !== connEpoch) {
+          if (!stopped) punch?.releaseDelayedCoordinateHold(peerId)
+          return
+        }
+        announcePeer(payload)
+      }, delayMs)
+      ;(timer as { unref?: () => void } | undefined)?.unref?.()
+      pendingPunchTimers.set(peerId, timer)
+      const member = members.get(peerId)
+      const reflexiveArrived = member !== undefined &&
+        member.lastReflexive === null &&
+        typeof payload.reflexiveEndpoint === 'string' &&
+        payload.reflexiveEndpoint !== ''
+      const held = punch?.holdPunchWindowForDelayedCoordinate(
+        peerId,
+        payload.publicKeyHex,
+        payload.reflexiveEndpoint,
+        delayMs,
+        reflexiveArrived,
+      ) === true
+      if (!held) punch?.releaseDelayedCoordinateHold(peerId)
       return
     }
     if (type === 'network-updated') {
@@ -1400,6 +1466,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (forceRelayChanged) {
         forceRelayFromGateway = announcedForceRelay
         if (forceRelayFromGateway) {
+          clearAllPendingPunchTimers()
           for (const member of members.values()) {
             if (member.state !== 'eligible') continue
             punch?.dropPeer(member.nodeId)
@@ -2030,6 +2097,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     pauseReason = null
     relayQuotaExhausted = false
     clearAuthDeadline()
+    clearAllPendingPunchTimers()
     for (const member of [...members.values()]) {
       unmountPeer(member, false)
       mux?.dropSession(member.nodeId)
@@ -2450,6 +2518,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       stopped = true
       stopAddressWatch()
       clearAuthDeadline()
+      clearAllPendingPunchTimers()
       deniedReason = null
       pauseReason = null
       relayQuotaExhausted = false

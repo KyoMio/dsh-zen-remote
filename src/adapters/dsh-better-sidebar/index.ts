@@ -2,7 +2,7 @@
  * The dsh-better-sidebar adapter (PB-12), written against EXACTLY
  * versions 0.25.0, 0.26.0, 0.26.1, 0.28.0-alpha.0, 0.28.0, 0.28.1, 0.28.2,
  * 0.30.0, 0.30.1, 0.33.0, 0.34.0-alpha.0, 0.34.0-alpha.4, 0.34.0, 0.34.1,
- * 0.35.0 and 0.35.1 (PB-15 widened the list; 0.26.1 is a
+ * 0.35.0, 0.35.1 and 0.36.0 (PB-15 widened the list; 0.26.1 is a
  * perf-only patch with the same wire surface as 0.26.0; 0.26.0 is a JSON-api
  * superset of 0.25.0 — it grows fs.readPage and the sidechat dequeue/model/
  * models methods, and moves fs.write's content onto the new raw-text
@@ -39,6 +39,7 @@ import type { BridgeAdapter } from '../types.js'
 import { isVirtual } from '../../virtual-id.js'
 import { MAX_UPLOAD_BYTES } from '../../upload-limits.js'
 import { SIDEBAR_METHODS, sidebarMethodNameOf } from './methods.js'
+import { betterSidebarSurfaceDigest, extractBetterSidebarSurface, surfaceLooksHealthy } from './surface.js'
 
 /** better-sidebar's own JSON body bound (lib/index.js:863
  * `MAX_BODY_BYTES = 1 << 20`) — the adapter forwards at most what the
@@ -55,7 +56,26 @@ const SIDEBAR_IMAGE_PROMPT_MAX_BODY_BYTES =
   SIDEBAR_MAX_BODY_BYTES + 4 * Math.ceil((20 * 1024 * 1024) / 3) + 4 * 8
 
 /** Surface generations that expose the four `/sidebar/clues/share/*` routes. */
-const CLUES_SHARE_SURFACES = ['4988812a1d408484', '3a32d16ca2975659', '7614a30a431915da'] as const
+const CLUES_SHARE_SURFACES = ['4988812a1d408484', '3a32d16ca2975659', '7614a30a431915da', '2a00a0507b8e4e25'] as const
+
+/** Per-method relay header-wait overrides for `/sidebar/api` forwards, in
+ * milliseconds. Each entry covers an upstream wait that outlives the relay's
+ * plain 15 s response-header budget; methods not listed keep that plain
+ * budget. A timeout is a per-call performance fact (a hook verdict field),
+ * never part of the route-table digest. */
+const SIDEBAR_HEADER_TIMEOUTS: Readonly<Record<string, number>> = {
+  // selection.translate / selection.rewrite answer only when the model
+  // finishes: the upstream budget is 90 s (TRANSLATION_TIMEOUT_MS /
+  // REWRITE_TIMEOUT_MS in 0.34.0-alpha.0 / 0.36.0).
+  'selection.translate': 120_000,
+  'selection.rewrite': 120_000,
+  // git.publish waits on `git remote` then `git push --set-upstream` under
+  // the plugin's 30 s default runGit command budget, and the running command
+  // is not cancelled by a client disconnect: a plain 15 s relay wait would
+  // answer 503 while the push may still succeed. 60 s covers the upstream
+  // budget with margin.
+  'git.publish': 60_000,
+}
 
 /** The method name out of a `/sidebar/api/*` pathname, or `''`. */
 const apiMethodOf = (pathname: string): string => sidebarMethodNameOf(pathname) ?? ''
@@ -63,6 +83,13 @@ const apiMethodOf = (pathname: string): string => sidebarMethodNameOf(pathname) 
 export const dshBetterSidebarAdapter: BridgeAdapter = {
   plugin: 'dsh-better-sidebar',
   defaultConsent: true,
+  viaGatewayRefusals: [
+    { path: '/sidebar/api/open.external', methods: ['POST'] },
+  ],
+  refusalTelemetry: {
+    'remote-open-unsupported': 'bridge_route_denied',
+    'remote-clues-unsupported': 'bridge_route_denied',
+  },
   // 0.26.1 (perf patch): JSON-api method set, routes and WebSocket paths
   // identical to 0.26.0's wire surface (verified against the npm build;
   // lib/index.js itself differs — a perf refactor, not byte-identical).
@@ -130,7 +157,7 @@ export const dshBetterSidebarAdapter: BridgeAdapter = {
   // and `SIDEBAR_METHODS` entries remain registered so `0.25.0`–`0.34.0-alpha.0`
   // keep their identical route tables and digests while `0.34.0-alpha.4` stops
   // hitting them; `/sidebar/clues/share/*` stays gated on both 0.34 digests.
-  versions: ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1'],
+  versions: ['0.25.0', '0.26.0', '0.26.1', '0.28.0-alpha.0', '0.28.0', '0.28.1', '0.28.2', '0.30.0', '0.30.1', '0.33.0', '0.34.0-alpha.0', '0.34.0-alpha.4', '0.34.0', '0.34.1', '0.35.0', '0.35.1', '0.36.0'],
   // PB-19 (ADR-0003): the wire-surface whitelist. Keys are digest16 over the
   // PB-18 extractor's reduction (`surface.ts` beside this file) of the npm
   // builds' lib/index.js, computed off /tmp/bs-versions/{version}/lib/index.js:
@@ -165,6 +192,21 @@ export const dshBetterSidebarAdapter: BridgeAdapter = {
     // host surface. Both additions are session-scoped git methods forwarded
     // through the same `/sidebar/api` route as every other git call.
     '7614a30a431915da': 'the 0.34.0-rc generation (0.34.0–0.35.1 identical, + git.init/git.commit-info)',
+    // 0.36.0: adds five session-scoped /sidebar/api/* methods (`media.list`,
+    // `fs.realpath`, `git.repositories`, `git.publish`, `selection.rewrite`)
+    // and the `media` namespace in surface.ts; no new HTTP routes or
+    // WebSocket upgrades. The four `/sidebar/clues/share/*` routes remain.
+    '2a00a0507b8e4e25': 'the 0.36.0 generation (+ media.list/fs.realpath/git.repositories/git.publish/selection.rewrite)',
+  },
+  surfaceExtractor: {
+    entryFile: 'lib/index.js',
+    extract: (source) => {
+      const surface = extractBetterSidebarSurface(source)
+      if (!surfaceLooksHealthy(surface)) {
+        return { ok: false, reason: `surface extractor lost the dispatch table (${surface.methods.length} methods)` }
+      }
+      return { ok: true, digest: betterSidebarSurfaceDigest(surface) }
+    },
   },
   routes: [
     {
@@ -334,15 +376,11 @@ export const dshBetterSidebarAdapter: BridgeAdapter = {
       }
       // Unknown method: refuse — never guess what a drifted version means.
       if (name !== '' && SIDEBAR_METHODS[name] === undefined) return { allow: false, reason: 'adapter-method-unknown' }
-      // 0.34.0-alpha.0: the selection translation answers ONLY when the
-      // model finishes — the upstream budget is 90 s
-      // (lib/index.js TRANSLATION_TIMEOUT_MS), four times the relay's
-      // plain 15 s header wait. Widen THIS call's header budget past the
-      // upstream budget (plus margin); cancellation keeps riding the
-      // request's own abort signal, and every other method keeps the
-      // plain budget. A timeout is a per-call performance fact — it is a
-      // hook verdict field precisely so it never enters the route digest.
-      if (name === 'selection.translate') return { allow: true, headerTimeoutMs: 120_000 }
+      // Per-method header-wait overrides (SIDEBAR_HEADER_TIMEOUTS above);
+      // cancellation keeps riding the request's own abort signal, and every
+      // other method keeps the relay's plain budget.
+      const headerTimeoutMs = SIDEBAR_HEADER_TIMEOUTS[name]
+      if (headerTimeoutMs !== undefined) return { allow: true, headerTimeoutMs }
       return { allow: true }
     },
     response: (ctx) => {
