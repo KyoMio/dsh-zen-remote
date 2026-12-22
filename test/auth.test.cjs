@@ -9,7 +9,7 @@ const os = require('node:os')
 const path = require('node:path')
 const net = require('node:net')
 const http = require('node:http')
-const { REMOTE_HEADERS, startMockTarget, startGateway, startGatewayAt, request, cookieFrom, pairDevice, stopAll, freePort } = require('./util.cjs')
+const { REMOTE_HEADERS, startMockTarget, startGateway, startGatewayAt, request, cookieFrom, pairDevice, stopAll } = require('./util.cjs')
 
 let SHARED_PORT = 0
 let sharedTarget
@@ -25,12 +25,19 @@ after(async () => {
   await stopAll(sharedTarget, sharedGw && sharedGw.child)
 })
 
-async function boot(extraEnv) {
+async function boot(t, extraEnv) {
   const target = await startMockTarget(0)
+  let gw = null
+  let stopPromise = null
+  const stop = () => {
+    if (stopPromise === null) stopPromise = stopAll(target, gw && gw.child)
+    return stopPromise
+  }
+  t.after(stop)
   const targetPort = target.address().port
-  const gw = startGateway(0, targetPort, extraEnv)
+  gw = startGateway(0, targetPort, extraEnv)
   const port = await gw.ready
-  return { port, targetPort, target, gw, stop: () => stopAll(target, gw.child) }
+  return { port, targetPort, target, gw, stop }
 }
 
 /** Register cleanups in creation order and run them in reverse at test end,
@@ -56,8 +63,8 @@ test('gate pages follow Accept-Language, and LAN_GATE_LANG pins them', async () 
   assert.ok(bare.body.includes('设备配对'), 'no Accept-Language falls back to zh')
 })
 
-test('LAN_GATE_LANG=en overrides what the browser asks for', async () => {
-  const { port, stop } = await boot({ LAN_GATE_LANG: 'en' })
+test('LAN_GATE_LANG=en overrides what the browser asks for', async (t) => {
+  const { port, stop } = await boot(t, { LAN_GATE_LANG: 'en' })
   try {
     const page = await request(port, { path: '/', headers: { ...REMOTE_HEADERS, 'accept-language': 'zh-CN,zh;q=0.9' } })
     assert.ok(page.body.includes('Device Pairing'), 'a pinned language ignores Accept-Language')
@@ -148,15 +155,17 @@ test('five wrong codes lock the client out', async () => {
   assert.strictEqual(JSON.parse(locked.body).reason, 'locked')
 })
 
-test('origin and referer are rewritten to the upstream origin', async () => {
+test('origin and referer are rewritten to the upstream origin', async (t) => {
   const captured = []
   const target = await new Promise((resolve, reject) => {
     const srv = http.createServer((req, res) => { captured.push(req.headers); res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('{}') })
     srv.on('error', reject)
     srv.listen(0, '127.0.0.1', () => resolve(srv))
   })
+  t.after(() => new Promise((resolve) => target.close(() => resolve())))
   const targetPort = target.address().port
   const gw = startGateway(0, targetPort)
+  t.after(() => stopAll(null, gw.child))
   const port = await gw.ready
   try {
     const { cookie } = await pairDevice(port, '市场机')
@@ -168,8 +177,8 @@ test('origin and referer are rewritten to the upstream origin', async () => {
   } finally { await stopAll(target, gw.child) }
 })
 
-test('rate limit hits unpaired clients only', async () => {
-  const { port, stop } = await boot({ LAN_GATE_RATE_LIMIT: '5' })
+test('rate limit hits unpaired clients only', async (t) => {
+  const { port, stop } = await boot(t, { LAN_GATE_RATE_LIMIT: '5' })
   try {
     const { cookie } = await pairDevice(port, '快手机')
     for (let i = 0; i < 12; i++) {
@@ -218,19 +227,22 @@ test('v1 state file is archived, not loaded', async (t) => {
   assert.ok(fs.existsSync(path.join(home, 'lan-gate-state.json.v1.bak')), 'v1 archived')
 })
 
-test('paired devices survive a gateway restart', async () => {
+test('paired devices survive a gateway restart', async (t) => {
   const target = await startMockTarget(0)
+  t.after(() => new Promise((resolve) => target.close(() => resolve())))
   const targetPort = target.address().port
   const gw1 = startGateway(0, targetPort)
+  t.after(() => stopAll(null, gw1.child, { keepHome: true }))
+  t.after(() => fs.rmSync(gw1.home, { recursive: true, force: true }))
   const port1 = await gw1.ready
   let cookie
   try {
     cookie = (await pairDevice(port1, '重启机')).cookie
   } finally { await stopAll(null, gw1.child, { keepHome: true }) }
-  const port2 = await freePort()
-  const gw2 = startGatewayAt(gw1.home, port2, targetPort)
+  const gw2 = startGatewayAt(gw1.home, 0, targetPort)
   gw2.child._zrHome = gw1.home
-  await gw2.ready
+  t.after(() => stopAll(null, gw2.child))
+  const port2 = await gw2.ready
   try {
     const page = await request(port2, { path: '/', headers: { ...REMOTE_HEADERS, cookie } })
     assert.strictEqual(page.status, 200)
@@ -239,9 +251,11 @@ test('paired devices survive a gateway restart', async () => {
 })
 
 for (const trustedProxies of ['', '127.0.0.1']) {
-  test(`same-host tunnel: forwarded headers decide, LAN_GATE_TRUSTED_PROXIES="${trustedProxies}" is not what holds the wall`, async () => {
+  test(`same-host tunnel: forwarded headers decide, LAN_GATE_TRUSTED_PROXIES="${trustedProxies}" is not what holds the wall`, async (t) => {
     const target = await startMockTarget(0)
+    t.after(() => new Promise((resolve) => target.close(() => resolve())))
     const gw = startGateway(0, target.address().port, trustedProxies ? { LAN_GATE_TRUSTED_PROXIES: trustedProxies } : undefined)
+    t.after(() => stopAll(null, gw.child))
     const port = await gw.ready
     try {
       const tunnel = { 'x-forwarded-for': '203.0.113.9', 'x-forwarded-proto': 'https' }

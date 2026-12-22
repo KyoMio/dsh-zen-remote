@@ -1,7 +1,6 @@
 'use strict'
 
 const assert = require('node:assert/strict')
-const { spawn } = require('node:child_process')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
 const http = require('node:http')
@@ -11,22 +10,8 @@ const path = require('node:path')
 const test = require('node:test')
 const { pathToFileURL } = require('node:url')
 
-const { freePort } = require('./util.cjs')
+const { startGatewayAt, stopAll } = require('./util.cjs')
 
-async function waitForPort(port, host = '127.0.0.1', timeoutMs = 5000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    const ok = await new Promise((resolve) => {
-      const s = net.connect(port, host, () => { s.destroy(); resolve(true) })
-      s.on('error', () => resolve(false))
-    })
-    if (ok) return
-    await new Promise((r) => setTimeout(r, 40))
-  }
-  throw new Error(`port ${host}:${port} not listening within ${timeoutMs}ms`)
-}
-
-const GATEWAY_SCRIPT = path.join(__dirname, '..', 'lan-gate-server.cjs')
 const PROTOCOL_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'protocol.js')).href
 const SPLICE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'splice-client.js')).href
 const MANAGER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'manager.js')).href
@@ -214,10 +199,6 @@ test('Plugin self-hosted gateway-tls pipeline: ZRH1P HTTP/WS proxy, security bou
   const { createAdminHandler, ADMIN_STATUS_ROUTE } = await import(ADMIN_ROUTES_URL)
 
   const tempDir = makeTempDir('zr-plugin-gw-tls-')
-  const upstreamPort = await freePort()
-  const lanPort = await freePort()
-  const hostedLoopPort = await freePort()
-  const gwPort = await freePort()
   const hostedSecret = crypto.randomBytes(24).toString('hex')
   const relaySecret = crypto.randomBytes(24).toString('hex')
   const identity = generatePeerIdentity()
@@ -270,23 +251,17 @@ test('Plugin self-hosted gateway-tls pipeline: ZRH1P HTTP/WS proxy, security bou
       socket.write(makeWsFrame(0x01, Buffer.from(`ws-echo:${body.toString('utf8')}`)))
     })
   })
-  await new Promise((resolve) => upstreamServer.listen(upstreamPort, '127.0.0.1', resolve))
+  await new Promise((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve))
+  const upstreamPort = upstreamServer.address().port
 
   // Spawn real lan-gate-server.cjs child
-  const lanChild = spawn(process.execPath, [GATEWAY_SCRIPT], {
-    env: {
-      ...process.env,
-      DSH_HOME: tempDir,
-      LAN_GATE_PORT: String(lanPort),
-      LAN_GATE_HOST: '127.0.0.1',
-      LAN_GATE_TARGET_PORT: String(upstreamPort),
-      LAN_GATE_RELAY_SECRET: relaySecret,
-      LAN_GATE_HOSTED_SECRET: hostedSecret,
-      LAN_GATE_HOSTED_PORT: String(hostedLoopPort),
-      LAN_GATE_HOSTED_ENABLED: '1',
-      LAN_GATE_NO_BROWSER: '1',
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
+  const lanGw = startGatewayAt(tempDir, 0, upstreamPort, {
+    LAN_GATE_HOST: '127.0.0.1',
+    LAN_GATE_RELAY_SECRET: relaySecret,
+    LAN_GATE_HOSTED_SECRET: hostedSecret,
+    LAN_GATE_HOSTED_PORT: '0',
+    LAN_GATE_HOSTED_ENABLED: '1',
+    LAN_GATE_NO_BROWSER: '1',
   })
 
   let tunnelReadyMode = false
@@ -392,7 +367,8 @@ test('Plugin self-hosted gateway-tls pipeline: ZRH1P HTTP/WS proxy, security bou
       }
     })
   })
-  await new Promise((resolve) => mockGateway.listen(gwPort, '127.0.0.1', resolve))
+  await new Promise((resolve) => mockGateway.listen(0, '127.0.0.1', resolve))
+  const gwPort = mockGateway.address().port
 
   let latestGuidance = null
   let engine = null
@@ -401,8 +377,14 @@ test('Plugin self-hosted gateway-tls pipeline: ZRH1P HTTP/WS proxy, security bou
   let relayPool = null
 
   try {
-    await waitForPort(lanPort, '127.0.0.1', 5000)
-    await waitForPort(hostedLoopPort, '127.0.0.1', 5000)
+    const lanPort = await lanGw.ready
+    let hostedLoopPort = 0
+    for (let i = 0; i < 40; i++) {
+      const st = await (await fetch(`http://127.0.0.1:${lanPort}/lan-gate/status`)).json()
+      if (st.hosted && st.hosted.port > 0) { hostedLoopPort = st.hosted.port; break }
+      await new Promise((r) => setTimeout(r, 40))
+    }
+    assert.ok(hostedLoopPort > 0, 'hosted loopback port should be bound')
 
     writePeerNetwork(path.join(tempDir, 'zen-remote-state.json'), {
       gatewayWsUrl: `ws://127.0.0.1:${gwPort}`,
@@ -491,8 +473,8 @@ test('Plugin self-hosted gateway-tls pipeline: ZRH1P HTTP/WS proxy, security bou
     })
 
     const adminServer = http.createServer(adminHandler)
-    const adminPort = await freePort()
-    await new Promise((resolve) => adminServer.listen(adminPort, '127.0.0.1', resolve))
+    await new Promise((resolve) => adminServer.listen(0, '127.0.0.1', resolve))
+    const adminPort = adminServer.address().port
     try {
       const statusRes = await fetch(`http://127.0.0.1:${adminPort}${ADMIN_STATUS_ROUTE}`)
       assert.equal(statusRes.status, 200)
@@ -715,13 +697,13 @@ test('Plugin self-hosted gateway-tls pipeline: ZRH1P HTTP/WS proxy, security bou
     engine?.stop()
     relayPool?.stop()
     splice?.reset()
-    try { lanChild.kill('SIGKILL') } catch { /* process may have already exited */ }
+    await stopAll(null, lanGw.child, { keepHome: true })
     if (peerWsSocket) peerWsSocket.destroy()
     mockGateway.closeAllConnections?.()
     upstreamServer.closeAllConnections?.()
     mockGateway.close()
     upstreamServer.close()
-    fs.rmSync(tempDir, { recursive: true, force: true })
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
 })
 

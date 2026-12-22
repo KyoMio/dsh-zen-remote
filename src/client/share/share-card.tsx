@@ -18,6 +18,7 @@ import type { ShareTextSegment } from './text-layout.ts'
 import { parseMarkdown } from './markdown.ts'
 import type { MdAlign, MdBlock, MdListItem, MdSpan } from './markdown.ts'
 import { BASE_CARD_WIDTH, USER_BUBBLE_MAX_RATIO, USER_BUBBLE_PAD_X } from './share-constants.ts'
+import { A11Y_LIGHT_COLORS } from '../styles/a11y-tokens.css.ts'
 
 /* ---- wire types ----------------------------------------------------------
  * Local mirror of the GET /_dsh/mobile-nav/share-export response contract
@@ -65,12 +66,12 @@ export interface ShareTheme {
 export const DEFAULT_SHARE_THEME: ShareTheme = {
   text: '#0f1115',
   textSecondary: '#61666b',
-  textTertiary: '#81858c',
+  textTertiary: A11Y_LIGHT_COLORS.labelTertiary,
   cardBg: '#ffffff',
   codeBg: '#f9fafb',
   bubbleBg: '#0f1115',
   bubbleText: '#ffffff',
-  accent: '#4176e6',
+  accent: A11Y_LIGHT_COLORS.accent,
   border: 'rgba(0, 0, 0, 0.1)',
   fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
   monoFamily: '"SF Mono", "JetBrains Mono", "Fira Code", Consolas, Menlo, Courier, monospace',
@@ -257,6 +258,7 @@ export function ShareCard({ title, subtitle, createdAt, turns, width, copy }: Sh
 }
 
 function ShareBlocks({ blocks, role, theme, copy }: { blocks: readonly ShareBlock[]; role: 'user' | 'assistant'; theme: ShareTheme; copy: ShareCardCopy }): ReactNode {
+  const toneColor = role === 'user' ? theme.bubbleText : theme.textTertiary
   return (
     <>
       {blocks.map((block, index) =>
@@ -266,27 +268,27 @@ function ShareBlocks({ blocks, role, theme, copy }: { blocks: readonly ShareBloc
               // Assistant prose is Markdown (ticket 09); user messages stay
               // plain text — the Chat view renders them the same way.
               ? <ShareMarkdown key={index} text={block.text} theme={theme} copy={copy} />
-              : <ShareText key={index} text={block.text} theme={theme} />
+              : <ShareText key={index} text={block.text} theme={theme} markerColor={toneColor} />
           )
-          : <ImageBadge key={index} theme={theme} label={copy.image} />,
+          : <ImageBadge key={index} theme={theme} label={copy.image} color={toneColor} />,
       )}
     </>
   )
 }
 
-function ShareText({ text, theme }: { text: string; theme: ShareTheme }): ReactNode {
+function ShareText({ text, theme, markerColor }: { text: string; theme: ShareTheme; markerColor: string }): ReactNode {
   const segments = segmentShareText(text)
   if (segments.length === 0) return null
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', overflow: 'visible' }}>
       {segments.map((segment, index) => (
-        <ShareSegment key={index} segment={segment} theme={theme} />
+        <ShareSegment key={index} segment={segment} theme={theme} markerColor={markerColor} />
       ))}
     </div>
   )
 }
 
-function ShareSegment({ segment, theme }: { segment: ShareTextSegment; theme: ShareTheme }): ReactNode {
+function ShareSegment({ segment, theme, markerColor }: { segment: ShareTextSegment; theme: ShareTheme; markerColor: string }): ReactNode {
   switch (segment.kind) {
     case 'code':
     case 'table':
@@ -315,7 +317,7 @@ function ShareSegment({ segment, theme }: { segment: ShareTextSegment; theme: Sh
         <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
           {segment.items.map((item, index) => (
             <div key={index} style={{ display: 'flex', gap: '8px' }}>
-              <span style={{ flexShrink: 0, color: theme.textTertiary }}>{item.marker}</span>
+              <span style={{ flexShrink: 0, color: markerColor }}>{item.marker}</span>
               <span style={{ flex: 1, minWidth: 0, whiteSpace: 'pre-wrap', overflow: 'visible' }}>{item.text}</span>
             </div>
           ))}
@@ -568,7 +570,7 @@ function MdSpanView({ span, theme }: { span: MdSpan; theme: ShareTheme }): React
   }
 }
 
-function ImageBadge({ theme, label }: { theme: ShareTheme; label: string }): ReactNode {
+function ImageBadge({ theme, label, color = theme.textTertiary }: { theme: ShareTheme; label: string; color?: string }): ReactNode {
   return (
     <div
       style={{
@@ -579,7 +581,7 @@ function ImageBadge({ theme, label }: { theme: ShareTheme; label: string }): Rea
         border: `1px dashed ${theme.border}`,
         borderRadius: '8px',
         fontSize: '12px',
-        color: theme.textTertiary,
+        color,
         overflow: 'visible',
       }}
     >

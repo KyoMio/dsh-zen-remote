@@ -21,6 +21,7 @@ import {
   type PeerStatusView,
 } from '../client-data/settings-form.ts'
 import { isPwaGatewayContext } from './pwa-install-guide.ts'
+import { getFocusableElements } from './a11y/useFocusTrap.ts'
 import { NS } from './locales.ts'
 
 export const DESKTOP_ONBOARDING_CSS = `
@@ -40,8 +41,8 @@ export const DESKTOP_ONBOARDING_CSS = `
   padding: 4px 10px;
   border-radius: 999px;
   border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
-  background: var(--dsw-alias-bg-layer-3, rgba(128, 128, 128, 0.08));
-  color: var(--dsw-alias-label-primary, inherit);
+  background: var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8));
+  color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
   font-size: 12px;
   line-height: 18px;
   font-weight: 500;
@@ -51,11 +52,11 @@ export const DESKTOP_ONBOARDING_CSS = `
   text-overflow: ellipsis;
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-pill:hover {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.14));
+  background: var(--dsw-alias-interactive-bg-hover, var(--zr-surface-bg, #f5f6f8));
 }
 [data-zen-remote="desktop-onboarding"][data-kind="official_invite_migration"] .zr-onboarding-pill {
-  border-color: var(--dsw-alias-state-warning-primary, #d97706);
-  background: rgba(217, 119, 6, 0.12);
+  border-color: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));
+  background: var(--dsw-alias-state-warn-bg, var(--zr-warn-bg, #fbf5e8));
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-pillText {
   overflow: hidden;
@@ -67,13 +68,13 @@ export const DESKTOP_ONBOARDING_CSS = `
   height: 7px;
   border-radius: 999px;
   flex-shrink: 0;
-  background: var(--dsw-alias-state-business-primary, #4f6ef7);
+  background: var(--dsw-alias-state-business-primary, var(--zr-accent, #2f55c6));
 }
 [data-zen-remote="desktop-onboarding"][data-kind="first_run_unconfigured"] .zr-onboarding-dot {
   animation: zrOnboardingPulse 2.2s ease-in-out infinite;
 }
 [data-zen-remote="desktop-onboarding"][data-kind="official_invite_migration"] .zr-onboarding-dot {
-  background: var(--dsw-alias-state-warning-primary, #d97706);
+  background: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));
 }
 @keyframes zrOnboardingPulse {
   0%, 100% { opacity: 1; transform: scale(1); }
@@ -91,8 +92,8 @@ export const DESKTOP_ONBOARDING_CSS = `
   box-sizing: border-box;
   border-radius: 12px;
   border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
-  background: var(--dsw-alias-bg-layer-2, #ffffff);
-  color: var(--dsw-alias-label-primary, #111827);
+  background: var(--dsw-alias-bg-layer-2, var(--zr-surface-card, #ffffff));
+  color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18);
   padding: 14px;
   display: flex;
@@ -112,20 +113,32 @@ export const DESKTOP_ONBOARDING_CSS = `
   font-weight: 600;
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-close {
+  position: relative;
   border: none;
   background: transparent;
-  color: var(--dsw-alias-label-tertiary, inherit);
+  color: var(--dsw-alias-label-tertiary, var(--zr-label-tertiary, #595f6b));
   cursor: pointer;
   padding: 2px 4px;
   border-radius: 6px;
   font-size: 14px;
   line-height: 1;
 }
+[data-zen-remote="desktop-onboarding"] .zr-onboarding-close::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 100%;
+  height: 100%;
+  min-width: var(--zr-target-min, 24px);
+  min-height: var(--zr-target-min, 24px);
+  transform: translate(-50%, -50%);
+}
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-popoverBody {
   margin: 0;
   font-size: 12px;
   line-height: 1.5;
-  color: var(--dsw-alias-label-secondary, #6b7280);
+  color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-popoverActions {
   display: flex;
@@ -140,7 +153,7 @@ export const DESKTOP_ONBOARDING_CSS = `
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  background: var(--dsw-alias-state-business-primary, #4f6ef7);
+  background: var(--dsw-alias-state-business-primary, var(--zr-accent-solid, #2f55c6));
   color: #ffffff;
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-btn {
@@ -151,7 +164,7 @@ export const DESKTOP_ONBOARDING_CSS = `
   font-weight: 500;
   cursor: pointer;
   background: transparent;
-  color: var(--dsw-alias-label-primary, inherit);
+  color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-btnSubtle {
   border: none;
@@ -159,7 +172,7 @@ export const DESKTOP_ONBOARDING_CSS = `
   font-size: 12px;
   cursor: pointer;
   background: transparent;
-  color: var(--dsw-alias-label-tertiary, #6b7280);
+  color: var(--dsw-alias-label-tertiary, var(--zr-label-tertiary, #595f6b));
 }
 @media (max-width: 1023px) {
   [data-zen-remote="desktop-onboarding"] {
@@ -287,6 +300,8 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
   const [popoverAnchor, setPopoverAnchor] = useState<{ left: number; bottom: number }>({ left: 12, bottom: 56 })
   const rootRef = useRef<HTMLDivElement | null>(null)
   const pillRef = useRef<HTMLButtonElement | null>(null)
+  const popoverRef = useRef<HTMLDivElement | null>(null)
+  const popoverWasOpenRef = useRef(false)
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
   useEffect(() => {
@@ -428,6 +443,27 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
     }
   }, [popoverOpen, updatePopoverAnchor])
 
+  useEffect(() => {
+    if (popoverOpen) {
+      popoverWasOpenRef.current = true
+      const popover = popoverRef.current
+      if (popover !== null) {
+        const first = getFocusableElements(popover)[0]
+        if (first !== undefined) {
+          first.focus()
+        } else if (typeof popover.focus === 'function') {
+          popover.focus()
+        }
+      }
+    } else if (popoverWasOpenRef.current) {
+      popoverWasOpenRef.current = false
+      const pill = pillRef.current
+      if (pill !== null && pill.isConnected !== false && typeof pill.focus === 'function') {
+        pill.focus()
+      }
+    }
+  }, [popoverOpen])
+
   const openWizard = (focus: OpenWizardFocus): void => {
     setPopoverOpen(false)
     setPendingOpenWizardFocus(focus)
@@ -483,9 +519,11 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
 
       {popoverOpen ? (
         <div
+          ref={popoverRef}
           className="zr-onboarding-popover"
           role="dialog"
           aria-label={t(isMigration ? 'onboarding.popover.migrationTitle' : 'onboarding.popover.setupTitle')}
+          tabIndex={-1}
           style={{ left: `${popoverAnchor.left}px`, bottom: `${popoverAnchor.bottom}px` }}
         >
           <div className="zr-onboarding-popoverHead">

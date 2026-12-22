@@ -79,7 +79,7 @@ test('T57/T60/MS-7: pairing area has no separate name box, runClaim sends claimD
   const buttonAt = source.indexOf("t('settings.client.pair')}")
   const hintAt = source.indexOf("t('settings.client.fixDeviceName')")
   assert.ok(buttonAt !== -1 && hintAt !== -1 && hintAt > buttonAt)
-  assert.ok(source.includes('form.serverName.invalid && <span'))
+  assert.ok(source.includes("form.serverName.invalid ? t('settings.client.fixDeviceName') : null"))
 })
 
 test('T59: backend volatile-update listener broadcasts committed serverName once', () => {
