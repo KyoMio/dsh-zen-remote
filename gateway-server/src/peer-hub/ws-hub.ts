@@ -49,6 +49,7 @@ import type {
   GatewayHooks,
   MemberChangedEvent,
   NetworkTopologySnapshot,
+  RuntimeStatsSnapshot,
   TopologyLink,
   TopologyMemberRow,
   TopologyPwaTunnelSummary,
@@ -2542,13 +2543,20 @@ export class PeerWsHub {
 
   /** 3s 速率跳动：每网总速率与上次推送值不同才推（恒零不推） */
   private tickRates(): void {
+    if (this.subscribers.size === 0) return;
+    const ratesByNetwork = this.limiter.snapshotAllNetworkRates();
     for (const networkId of this.subscribers.keys()) {
-      const total = this.limiter.liveRelayKbpsByNetwork(networkId);
+      const total = this.networkLiveRelayKbps(networkId, ratesByNetwork.get(networkId) ?? 0);
       const last = this.lastPublishedKbps.get(networkId);
       if (last !== undefined && Math.abs(total - last) < 1e-9) continue;
       this.lastPublishedKbps.set(networkId, total);
       void this.publishTopology(networkId);
     }
+  }
+
+  /** 单网实时中转速率唯一取数点：所有对外速率查询与快照都经此，扩展/替换只需改这里 */
+  private networkLiveRelayKbps(networkId: string, precomputedPrimaryKbps?: number): number {
+    return precomputedPrimaryKbps ?? this.limiter.liveRelayKbpsByNetwork(networkId);
   }
 
   /** Check if a peer currently holds an authorized active WS connection. */
@@ -2665,20 +2673,59 @@ export class PeerWsHub {
   }
 
   getRelayKbpsByUser(userId: string): number {
+    if (this.conns.size === 0) return 0;
+    const ratesByNetwork = this.limiter.snapshotAllNetworkRates();
     let total = 0;
     for (const [networkId, net] of this.conns) {
       const owned = [...net.values()].some((conn) => conn.ownerId === userId);
-      if (owned) total += this.limiter.liveRelayKbpsByNetwork(networkId);
+      if (owned) total += this.networkLiveRelayKbps(networkId, ratesByNetwork.get(networkId) ?? 0);
     }
     return total;
   }
 
   getTotalLiveRelayKbps(): number {
+    if (this.conns.size === 0) return 0;
+    const ratesByNetwork = this.limiter.snapshotAllNetworkRates();
     let total = 0;
     for (const networkId of this.conns.keys()) {
-      total += this.limiter.liveRelayKbpsByNetwork(networkId);
+      total += this.networkLiveRelayKbps(networkId, ratesByNetwork.get(networkId) ?? 0);
     }
     return total;
+  }
+
+  /** 单遍聚合在线设备总数、全网实时中转速率与按用户分项映射，复杂度 O(C + E) */
+  snapshotRuntimeStats(): RuntimeStatsSnapshot {
+    const ratesByNetwork = this.limiter.snapshotAllNetworkRates();
+    let totalOnlineDevices = 0;
+    let totalLiveRelayKbps = 0;
+    const onlineByUser = new Map<string, number>();
+    const relayKbpsByUser = new Map<string, number>();
+    for (const [networkId, net] of this.conns) {
+      const networkRate = this.networkLiveRelayKbps(networkId, ratesByNetwork.get(networkId) ?? 0);
+      totalLiveRelayKbps += networkRate;
+      let firstOwner: string | null = null;
+      let ownersForNet: Set<string> | null = null;
+      for (const conn of net.values()) {
+        totalOnlineDevices += 1;
+        onlineByUser.set(conn.ownerId, (onlineByUser.get(conn.ownerId) ?? 0) + 1);
+        if (firstOwner === null) {
+          firstOwner = conn.ownerId;
+        } else if (firstOwner !== conn.ownerId) {
+          if (ownersForNet === null) ownersForNet = new Set([firstOwner]);
+          ownersForNet.add(conn.ownerId);
+        }
+      }
+      if (networkRate > 0) {
+        if (ownersForNet !== null) {
+          for (const ownerId of ownersForNet) {
+            relayKbpsByUser.set(ownerId, (relayKbpsByUser.get(ownerId) ?? 0) + networkRate);
+          }
+        } else if (firstOwner !== null) {
+          relayKbpsByUser.set(firstOwner, (relayKbpsByUser.get(firstOwner) ?? 0) + networkRate);
+        }
+      }
+    }
+    return { totalOnlineDevices, totalLiveRelayKbps, onlineByUser, relayKbpsByUser };
   }
 
   /**
