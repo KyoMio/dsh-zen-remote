@@ -13,7 +13,7 @@ const test = require('node:test')
 const tls = require('node:tls')
 const { pathToFileURL } = require('node:url')
 const vm = require('node:vm')
-const { freePort, request, startGateway } = require('./util.cjs')
+const { request, startGateway } = require('./util.cjs')
 
 const DIRECT_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'direct-bridge.js')).href
 const GUIDANCE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'guidance.js')).href
@@ -34,7 +34,6 @@ test('HostedDirectBridge: real node-datachannel P2P HTTP (>600KB), WS frames, an
   const { HostedDirectBridge } = await import(DIRECT_URL)
   const ndc = await import('node-datachannel')
 
-  const upstreamPort = await freePort()
   const bigPayload = 'Z'.repeat(620 * 1024)
   const seenUpstream = []
   let relayBytes = 0
@@ -75,7 +74,8 @@ test('HostedDirectBridge: real node-datachannel P2P HTTP (>600KB), WS frames, an
       }
     })
   })
-  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
 
   const bridge = new HostedDirectBridge({ getTargetPort: () => upstreamPort })
   assert.equal(await bridge.isAvailable(), true)
@@ -249,7 +249,6 @@ test('HostedDirectBridge: wsOpen CRLF smuggling and malformed req/reqStart never
   const { HostedDirectBridge } = await import(DIRECT_URL)
   const ndc = await import('node-datachannel')
 
-  const rawPort = await freePort()
   let rawBytesReceived = 0
   let rawConnections = 0
   const rawServer = net.createServer((sock) => {
@@ -257,7 +256,8 @@ test('HostedDirectBridge: wsOpen CRLF smuggling and malformed req/reqStart never
     sock.on('data', (chunk) => { rawBytesReceived += chunk.length })
     sock.end('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
   })
-  await new Promise((r) => rawServer.listen(rawPort, '127.0.0.1', r))
+  await new Promise((r) => rawServer.listen(0, '127.0.0.1', r))
+  const rawPort = rawServer.address().port
 
   const bridge = new HostedDirectBridge({ getTargetPort: () => rawPort })
   const clientPc = new ndc.PeerConnection('smuggle-test', { iceServers: [] })
@@ -352,8 +352,6 @@ test('HostedDirectBridge: wsOpen CRLF smuggling and malformed req/reqStart never
 })
 
 test('/pwa/direct/signal over lan-gate-server enforces web role auth and passes hosted secret upstream', async () => {
-  const upstreamPort = await freePort()
-  const proxyPort = await freePort()
   const hostedSecret = crypto.randomBytes(32).toString('hex')
   const routeId = '1111222233334444'
   const fqdn = `d-${routeId}.example.test`
@@ -374,9 +372,10 @@ test('/pwa/direct/signal over lan-gate-server enforces web role auth and passes 
       res.end(JSON.stringify({ ok: true, sessionId: 'sess-1', answerSdp: 'v=0', answerType: 'answer', candidates: [] }))
     })
   })
-  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
 
-  const gw = startGateway(proxyPort, upstreamPort, {
+  const gw = startGateway(0, upstreamPort, {
     LAN_GATE_HOSTED_SECRET: hostedSecret,
     LAN_GATE_HOSTED_PORT: '0',
     LAN_GATE_HOSTED_ROUTE_ID: routeId
@@ -803,7 +802,6 @@ test('HostedDirectBridge + direct-client.js: chunking 1.4MB WS frames, RFC 6455 
   const { HostedDirectBridge } = await import(DIRECT_URL)
   const ndc = await import('node-datachannel')
 
-  const upstreamPort = await freePort()
   const hugeReply = JSON.stringify({ type: 'opened', cursor: 999, blob: 'H'.repeat(1_400_000) })
   const hugeClientWs = JSON.stringify({ type: 'uplink', pad: 'U'.repeat(90_000) })
   const hugeHttpBody = JSON.stringify({ upload: 'P'.repeat(90_000) })
@@ -845,7 +843,8 @@ test('HostedDirectBridge + direct-client.js: chunking 1.4MB WS frames, RFC 6455 
       }
     })
   })
-  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
 
   const bridge = new HostedDirectBridge({ getTargetPort: () => upstreamPort })
   const clientPc = new ndc.PeerConnection('mobile-chunk-test', { iceServers: [] })
@@ -1168,8 +1167,6 @@ test('direct-client.js: emits connection state, tolerates transient ICE disconne
 })
 
 test('/pwa/direct/signal refreshes stale dsh-auth-* cookie via UPSTREAM_TOKEN before signaling HostedDirectBridge', async () => {
-  const upstreamPort = await freePort()
-  const proxyPort = await freePort()
   const hostedSecret = crypto.randomBytes(32).toString('hex')
   const routeId = '5555666677778888'
   const fqdn = `d-${routeId}.example.test`
@@ -1201,9 +1198,10 @@ test('/pwa/direct/signal refreshes stale dsh-auth-* cookie via UPSTREAM_TOKEN be
       res.end()
     })
   })
-  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
 
-  const gw = startGateway(proxyPort, upstreamPort, {
+  const gw = startGateway(0, upstreamPort, {
     LAN_GATE_HOSTED_SECRET: hostedSecret,
     LAN_GATE_HOSTED_PORT: '0',
     LAN_GATE_HOSTED_ROUTE_ID: routeId,
@@ -2142,4 +2140,347 @@ test('pwa/inject.js diagnostics: sliding-window rate limit + ring buffer keep la
   const hist = fakeWindow.__DSH_PWA__.diagHistory()
   assert.equal(hist.length, 50, 'diagHistory() ring buffer bounded at 50 entries')
   assert.equal(hist[hist.length - 1].ev, 'ring-59')
+})
+
+test('HostedDirectBridge: debounces post-complete candidates up to the 150 ms cap', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.after(() => t.mock.timers.reset())
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i += 1) await Promise.resolve()
+  }
+
+  const createFakeNdc = () => {
+    const instances = []
+    class FakePeerConnection {
+      constructor() {
+        this.closed = false
+        this._onLocalDescription = null
+        this._onLocalCandidate = null
+        this._onGatheringStateChange = null
+        this._onStateChange = null
+        this._onDataChannel = null
+        instances.push(this)
+      }
+      onLocalDescription(cb) { this._onLocalDescription = cb }
+      onLocalCandidate(cb) { this._onLocalCandidate = cb }
+      onGatheringStateChange(cb) { this._onGatheringStateChange = cb }
+      onStateChange(cb) { this._onStateChange = cb }
+      onDataChannel(cb) { this._onDataChannel = cb }
+      setRemoteDescription() {}
+      addRemoteCandidate() {}
+      close() { this.closed = true }
+      emitLocalDescription(sdp, type = 'answer') { this._onLocalDescription?.(sdp, type) }
+      emitLocalCandidate(candidate, mid = '0') { this._onLocalCandidate?.(candidate, mid) }
+      emitGatheringState(state) { this._onGatheringStateChange?.(state) }
+    }
+    return { instances, module: { PeerConnection: FakePeerConnection } }
+  }
+
+  // 1. Staggered host, srflx, and relay candidates arriving after 'complete' are all returned.
+  {
+    const fake = createFakeNdc()
+    const bridge = new HostedDirectBridge({
+      getTargetPort: () => 3080,
+      gatherTimeoutMs: 500,
+      loadNdc: async () => fake.module,
+    })
+    t.after(() => bridge.close())
+
+    let resolved = null
+    const pending = bridge.handleSignal({ deviceId: 'win-staggered', offerSdp: 'v=0' }).then((res) => {
+      resolved = res
+      return res
+    })
+    await flushMicrotasks()
+    const pc = fake.instances[0]
+    assert.ok(pc)
+
+    pc.emitLocalDescription('v=0\r\na=answer', 'answer')
+    pc.emitGatheringState('complete')
+
+    t.mock.timers.tick(10)
+    pc.emitLocalCandidate('candidate:1 1 udp 2122260223 192.168.1.10 50000 typ host', '0')
+    await flushMicrotasks()
+    assert.equal(resolved, null, 'must not settle immediately on the first drained candidate')
+
+    t.mock.timers.tick(30)
+    pc.emitLocalCandidate('candidate:2 1 udp 1686052607 198.51.100.10 50001 typ srflx', '0')
+    await flushMicrotasks()
+    assert.equal(resolved, null, 'debounce window resets after srflx candidate')
+
+    t.mock.timers.tick(30)
+    pc.emitLocalCandidate('candidate:3 1 udp 41885439 203.0.113.10 50002 typ relay', '0')
+    await flushMicrotasks()
+    assert.equal(resolved, null, 'debounce window resets after relay candidate')
+
+    t.mock.timers.tick(39)
+    await flushMicrotasks()
+    assert.equal(resolved, null, 'must wait the full 40 ms trailing window after the last candidate')
+
+    t.mock.timers.tick(1)
+    const res = await pending
+    assert.equal(res.ok, true)
+    assert.deepEqual(
+      res.candidates.map((c) => c.candidate),
+      [
+        'candidate:1 1 udp 2122260223 192.168.1.10 50000 typ host',
+        'candidate:2 1 udp 1686052607 198.51.100.10 50001 typ srflx',
+        'candidate:3 1 udp 41885439 203.0.113.10 50002 typ relay',
+      ],
+    )
+  }
+
+  // 2. Continuous trickling after 'complete' is clamped to the 150 ms cap and does not stall until gatherTimeoutMs.
+  {
+    const fake = createFakeNdc()
+    const bridge = new HostedDirectBridge({
+      getTargetPort: () => 3080,
+      gatherTimeoutMs: 500,
+      loadNdc: async () => fake.module,
+    })
+    t.after(() => bridge.close())
+
+    let resolved = null
+    const pending = bridge.handleSignal({ deviceId: 'win-trickle', offerSdp: 'v=0' }).then((res) => {
+      resolved = res
+      return res
+    })
+    await flushMicrotasks()
+    const pc = fake.instances[0]
+
+    pc.emitLocalDescription('v=0\r\na=answer', 'answer')
+    pc.emitGatheringState('complete')
+
+    for (const elapsed of [25, 50, 75, 100, 125]) {
+      t.mock.timers.tick(25)
+      pc.emitLocalCandidate(`candidate:${elapsed} 1 udp 1 198.51.100.1 ${50000 + elapsed} typ srflx`, '0')
+      await flushMicrotasks()
+      assert.equal(resolved, null, `still draining at ${elapsed} ms`)
+    }
+
+    t.mock.timers.tick(24)
+    await flushMicrotasks()
+    assert.equal(resolved, null, 'must not settle before the 150 ms cap')
+
+    t.mock.timers.tick(1)
+    const res = await pending
+    assert.equal(res.ok, true)
+    assert.equal(res.candidates.length, 5)
+
+    // Late candidates arriving after settlement must not mutate the returned list.
+    pc.emitLocalCandidate('candidate:late 1 udp 1 203.0.113.9 59999 typ relay', '0')
+    assert.equal(res.candidates.length, 5)
+  }
+
+  // 3. Zero-candidate completion resolves at the 150 ms cap without waiting for gatherTimeoutMs.
+  {
+    const fake = createFakeNdc()
+    const bridge = new HostedDirectBridge({
+      getTargetPort: () => 3080,
+      gatherTimeoutMs: 500,
+      loadNdc: async () => fake.module,
+    })
+    t.after(() => bridge.close())
+
+    let resolved = null
+    const pending = bridge.handleSignal({ deviceId: 'win-zero', offerSdp: 'v=0' }).then((res) => {
+      resolved = res
+      return res
+    })
+    await flushMicrotasks()
+    const pc = fake.instances[0]
+
+    pc.emitLocalDescription('v=0\r\na=answer', 'answer')
+    pc.emitGatheringState('complete')
+
+    t.mock.timers.tick(149)
+    await flushMicrotasks()
+    assert.equal(resolved, null)
+
+    t.mock.timers.tick(1)
+    const res = await pending
+    assert.equal(res.ok, true)
+    assert.deepEqual(res.candidates, [])
+  }
+})
+
+function trackDirectMockTimers(t) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.after(() => t.mock.timers.reset())
+  const mockSetTimeout = globalThis.setTimeout
+  const mockClearTimeout = globalThis.clearTimeout
+  const active = new Set()
+  globalThis.setTimeout = (fn, ms, ...args) => {
+    let handle
+    handle = mockSetTimeout(() => {
+      active.delete(handle)
+      fn(...args)
+    }, ms)
+    active.add(handle)
+    return handle
+  }
+  globalThis.clearTimeout = (handle) => {
+    active.delete(handle)
+    mockClearTimeout(handle)
+  }
+  return active
+}
+
+function createDirectTestNdc(remoteDescriptionError = null) {
+  const instances = []
+  class FakePeerConnection {
+    constructor() {
+      this.closed = false
+      this.callbacks = {}
+      instances.push(this)
+    }
+    onLocalDescription(cb) { this.callbacks.localDescription = cb }
+    onLocalCandidate(cb) { this.callbacks.localCandidate = cb }
+    onGatheringStateChange(cb) { this.callbacks.gatheringState = cb }
+    onStateChange(cb) { this.callbacks.state = cb }
+    onDataChannel(cb) { this.callbacks.dataChannel = cb }
+    setRemoteDescription() {
+      if (remoteDescriptionError !== null) throw remoteDescriptionError
+    }
+    addRemoteCandidate() {}
+    close() { this.closed = true }
+    emitLocalDescription(sdp, type = 'answer') { this.callbacks.localDescription?.(sdp, type) }
+    emitLocalCandidate(candidate, mid = '0') { this.callbacks.localCandidate?.(candidate, mid) }
+    emitGatheringState(state) { this.callbacks.gatheringState?.(state) }
+    emitStateChange(state) { this.callbacks.state?.(state) }
+  }
+  return { instances, module: { PeerConnection: FakePeerConnection } }
+}
+
+const flushDirectMicrotasks = async () => {
+  for (let i = 0; i < 6; i += 1) await Promise.resolve()
+}
+
+test('HostedDirectBridge: complete drain clears gatherTimeoutMs so debounced candidates survive past 500 ms', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const activeTimers = trackDirectMockTimers(t)
+  const fake = createDirectTestNdc()
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => 3080,
+    gatherTimeoutMs: 500,
+    loadNdc: async () => fake.module,
+  })
+  t.after(() => bridge.close())
+
+  let resolved = null
+  const pending = bridge.handleSignal({ deviceId: 'dev-drain', offerSdp: 'v=0' }).then((res) => {
+    resolved = res
+    return res
+  })
+  await flushDirectMicrotasks()
+  const pc = fake.instances[0]
+  assert.ok(pc)
+
+  pc.emitLocalDescription('v=0\r\na=answer', 'answer')
+  t.mock.timers.tick(480)
+  await flushDirectMicrotasks()
+  pc.emitGatheringState('complete')
+  await flushDirectMicrotasks()
+  assert.equal(activeTimers.size, 1, 'complete drain owns the only pending timer')
+  assert.equal(resolved, null)
+
+  t.mock.timers.tick(10)
+  pc.emitLocalCandidate('candidate:1 1 udp 2122260223 192.168.1.10 50000 typ host', '0')
+  await flushDirectMicrotasks()
+  assert.equal(resolved, null)
+
+  t.mock.timers.tick(10)
+  await flushDirectMicrotasks()
+  assert.equal(resolved, null, 'gatherTimeoutMs must not cut the trailing debounce at 500 ms')
+
+  t.mock.timers.tick(10)
+  pc.emitLocalCandidate('candidate:2 1 udp 1686052607 198.51.100.10 50001 typ srflx', '0')
+  await flushDirectMicrotasks()
+  assert.equal(resolved, null)
+
+  t.mock.timers.tick(20)
+  pc.emitLocalCandidate('candidate:3 1 udp 41885439 203.0.113.10 50002 typ relay', '0')
+  await flushDirectMicrotasks()
+  assert.equal(resolved, null)
+
+  t.mock.timers.tick(39)
+  await flushDirectMicrotasks()
+  assert.equal(resolved, null, 'the 530 ms relay candidate extends the trailing window to 570 ms')
+
+  t.mock.timers.tick(1)
+  const res = await pending
+  assert.equal(res.ok, true)
+  assert.equal(res.answerSdp, 'v=0\r\na=answer')
+  assert.deepEqual(res.candidates.map((c) => c.candidate), [
+    'candidate:1 1 udp 2122260223 192.168.1.10 50000 typ host',
+    'candidate:2 1 udp 1686052607 198.51.100.10 50001 typ srflx',
+    'candidate:3 1 udp 41885439 203.0.113.10 50002 typ relay',
+  ])
+  assert.equal(activeTimers.size, 0)
+})
+
+test('HostedDirectBridge: session close during debounce or signal error clears timers and never returns ok', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const activeTimers = trackDirectMockTimers(t)
+
+  const expectClosed = async (bridge, pending, getResolved, reason) => {
+    await flushDirectMicrotasks()
+    assert.deepEqual(getResolved(), { ok: false, reason })
+    assert.equal(bridge.stats().activeSessions, 0)
+    assert.equal(activeTimers.size, 0, 'closing must clear every pending timer')
+    t.mock.timers.tick(600)
+    await flushDirectMicrotasks()
+    assert.deepEqual(getResolved(), { ok: false, reason })
+    assert.equal((await pending).ok, false)
+  }
+
+  for (const mode of ['failed', 'close', 'revoke']) {
+    const fake = createDirectTestNdc()
+    const bridge = new HostedDirectBridge({
+      getTargetPort: () => 3080,
+      gatherTimeoutMs: 500,
+      loadNdc: async () => fake.module,
+    })
+    t.after(() => bridge.close())
+    let resolved = null
+    const pending = bridge.handleSignal({ deviceId: 'dev-close', offerSdp: 'v=0' }).then((res) => {
+      resolved = res
+      return res
+    })
+    await flushDirectMicrotasks()
+    const pc = fake.instances[0]
+    assert.ok(pc)
+    pc.emitLocalDescription('v=0\r\na=answer', 'answer')
+    pc.emitGatheringState('complete')
+    pc.emitLocalCandidate('candidate:host 1 udp 1 192.168.1.10 50000 typ host', '0')
+    await flushDirectMicrotasks()
+    assert.equal(activeTimers.size, 1, `${mode}: debounce timer is pending`)
+    t.mock.timers.tick(10)
+    await flushDirectMicrotasks()
+    assert.equal(resolved, null, `${mode}: still inside the debounce window`)
+    if (mode === 'failed') {
+      pc.emitStateChange('failed')
+    } else if (mode === 'close') {
+      bridge.close()
+    } else {
+      assert.equal(bridge.revokeDevice('dev-close'), 1)
+    }
+    await expectClosed(bridge, pending, () => resolved, 'session-closed')
+  }
+
+  const fake = createDirectTestNdc(new Error('set-remote-failed'))
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => 3080,
+    gatherTimeoutMs: 500,
+    loadNdc: async () => fake.module,
+  })
+  t.after(() => bridge.close())
+  let resolved = null
+  const pending = bridge.handleSignal({ deviceId: 'dev-remote-fail', offerSdp: 'v=0' }).then((res) => {
+    resolved = res
+    return res
+  })
+  await expectClosed(bridge, pending, () => resolved, 'set-remote-failed')
 })

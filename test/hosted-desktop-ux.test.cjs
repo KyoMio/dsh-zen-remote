@@ -12,7 +12,7 @@ const net = require('node:net')
 const { execFileSync } = require('node:child_process')
 const test = require('node:test')
 const { pathToFileURL } = require('node:url')
-const { startGateway, startGatewayAt, stopAll, request, freePort } = require('./util.cjs')
+const { startGateway, startGatewayAt, stopAll, request } = require('./util.cjs')
 
 const QR_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'client-data', 'qr.js')).href
 const ADMIN_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'admin-routes.js')).href
@@ -96,15 +96,15 @@ test('Slice 3: DEFAULTS.hostedAutoApproveSameAccount is true and admin-routes gu
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ ok: true, ticket: 'tk1', expiresAt: 123456, fqdn: 'd-1.example.test', loginUrl: 'https://d-1.example.test/lan-gate/hosted/redeem?ticket=tk1' }))
   })
-  const gwPort = await freePort()
-  await new Promise((r) => gw.listen(gwPort, '127.0.0.1', r))
+  await new Promise((r) => gw.listen(0, '127.0.0.1', r))
+  const gwPort = gw.address().port
   const admin = http.createServer(createAdminHandler({
     admit: () => ({ peer: {} }),
     gatewayBase: `http://127.0.0.1:${gwPort}`,
     getConfig: () => ({ values: { ...DEFAULTS }, sources: Object.fromEntries(Object.keys(DEFAULTS).map((k) => [k, 'default'])) }),
   }))
-  const adminPort = await freePort()
-  await new Promise((r) => admin.listen(adminPort, '127.0.0.1', r))
+  await new Promise((r) => admin.listen(0, '127.0.0.1', r))
+  const adminPort = admin.address().port
   try {
     const remoteTicket = await request(adminPort, {
       method: 'POST', path: ADMIN_HOSTED_TICKET_ROUTE, headers: { 'x-zen-remote-via': 'gateway', origin: `http://127.0.0.1:${adminPort}` }, body: {},
@@ -133,9 +133,6 @@ test('Slice 3: DEFAULTS.hostedAutoApproveSameAccount is true and admin-routes gu
 })
 
 test('Slice 3: hosted ticket, set-hosted-auto-approve, and autoApprove:false pending approval end-to-end', async () => {
-  const upstreamPort = await freePort()
-  const proxyPort = await freePort()
-  const grantPort = await freePort()
   const hostedSecret = crypto.randomBytes(32).toString('hex')
   const routeId = 'fedcba9876543210'
   const fqdn = `d-${routeId}.example.test`
@@ -151,10 +148,12 @@ test('Slice 3: hosted ticket, set-hosted-auto-approve, and autoApprove:false pen
     // Explicitly autoApprove: false (user unchecked instant sign-in on console)
     res.end(JSON.stringify({ ok: true, sameAccount: true, autoApprove: false, deviceLabel: 'Phone Safari' }))
   })
-  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
-  await new Promise((r) => grantSrv.listen(grantPort, '127.0.0.1', r))
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
+  await new Promise((r) => grantSrv.listen(0, '127.0.0.1', r))
+  const grantPort = grantSrv.address().port
 
-  const gw = startGateway(proxyPort, upstreamPort, {
+  const gw = startGateway(0, upstreamPort, {
     LAN_GATE_HOSTED_SECRET: hostedSecret,
     LAN_GATE_HOSTED_PORT: '0',
     LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT: 'true',
@@ -218,7 +217,6 @@ test('Slice 3: hosted ticket, set-hosted-auto-approve, and autoApprove:false pen
 })
 
 test('iOS PWA handoff: 7-day persistence across restart, single-use disk deletion, and revoke/demote invalidation', async () => {
-  const upstreamPort = await freePort()
   const hostedSecret = crypto.randomBytes(32).toString('hex')
   const routeId = 'fedcba9876543219'
   const fqdn = `d-${routeId}.example.test`
@@ -232,13 +230,14 @@ test('iOS PWA handoff: 7-day persistence across restart, single-use disk deletio
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     res.end('<!doctype html><html><head><link rel="manifest" href="/manifest.webmanifest"></head><body><div id="root">ok</div></body></html>')
   })
-  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
 
   const gatewayEnv = {
     LAN_GATE_HOSTED_SECRET: hostedSecret,
     LAN_GATE_HOSTED_PORT: '0',
   }
-  const gw1 = startGatewayAt(dshHome, await freePort(), upstreamPort, gatewayEnv)
+  const gw1 = startGatewayAt(dshHome, 0, upstreamPort, gatewayEnv)
   let gw2 = null
   try {
     await gw1.ready
@@ -289,7 +288,7 @@ test('iOS PWA handoff: 7-day persistence across restart, single-use disk deletio
     disk1.installHandoffs['orphan-tok'] = { deviceId: 'ghost-device', expiresAt: Date.now() + 86_400_000 }
     fs.writeFileSync(statePath, JSON.stringify(disk1, null, 2), { mode: 0o600 })
 
-    gw2 = startGatewayAt(dshHome, await freePort(), upstreamPort, gatewayEnv)
+    gw2 = startGatewayAt(dshHome, 0, upstreamPort, gatewayEnv)
     await gw2.ready
     await request(gw2.port, {
       method: 'POST', path: '/lan-gate/hosted/reload-cert',
@@ -395,7 +394,6 @@ test('iOS PWA handoff: 7-day persistence across restart, single-use disk deletio
 })
 
 test('C-P1-2: reload-cert binds hosted.networkId, preapproved-ticket rejects mismatched networkId/routeId, and { clear: true } wipes stale state', async () => {
-  const upstreamPort = await freePort()
   const hostedSecret = crypto.randomBytes(32).toString('hex')
   const routeA = 'aaaa1111bbbb2222'
   const netA = 'net-alpha'
@@ -406,9 +404,10 @@ test('C-P1-2: reload-cert binds hosted.networkId, preapproved-ticket rejects mis
     res.writeHead(200, { 'Content-Type': 'text/html' })
     res.end('<html><body>ok</body></html>')
   })
-  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
 
-  const gw = startGateway(await freePort(), upstreamPort, {
+  const gw = startGateway(0, upstreamPort, {
     LAN_GATE_HOSTED_SECRET: hostedSecret,
     LAN_GATE_HOSTED_PORT: '0',
   })
@@ -480,8 +479,6 @@ test('C-P1-2: reload-cert binds hosted.networkId, preapproved-ticket rejects mis
 })
 
 test('D-P1-1: Hosted grant redeem keeps working in the same gateway subprocess across A -> clear -> B without re-sending grantVerifyUrl', async () => {
-  const upstreamPort = await freePort()
-  const grantPort = await freePort()
   const hostedSecret = crypto.randomBytes(32).toString('hex')
   const routeA = 'aaaa000011112222'
   const routeB = 'bbbb333344445555'
@@ -506,11 +503,13 @@ test('D-P1-1: Hosted grant redeem keeps working in the same gateway subprocess a
     })
   })
   await Promise.all([
-    new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r)),
-    new Promise((r) => grantSrv.listen(grantPort, '127.0.0.1', r)),
+    new Promise((r) => upstream.listen(0, '127.0.0.1', r)),
+    new Promise((r) => grantSrv.listen(0, '127.0.0.1', r)),
   ])
+  const upstreamPort = upstream.address().port
+  const grantPort = grantSrv.address().port
 
-  const gw = startGateway(await freePort(), upstreamPort, {
+  const gw = startGateway(0, upstreamPort, {
     LAN_GATE_HOSTED_SECRET: hostedSecret,
     LAN_GATE_HOSTED_PORT: '0',
     LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT: 'true',

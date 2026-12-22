@@ -899,50 +899,75 @@ test('fallback fires exactly once, at exactly 1000ms of virtual time', async () 
 test('silent reprobe after fallback upgrades to direct once the endpoint comes alive', async () => {
   const A = generatePeerIdentity()
   const B = generatePeerIdentity()
-  const blocker = await openSocket()
-  const deadPort = blocker.address().port
-  blocker.close()
-  await waitClose(blocker)
+  // B's socket stays bound for the whole test (no close/rebind TOCTOU). While
+  // the network is blocked a discard listener consumes A's entire initial
+  // HELLO burst, so none of it is still readable after B attaches; only the
+  // scheduleReprobe() HELLO may then bring the direct path up.
+  const sockB = await openSocket()
+  const endpoint = endpointOf(sockB)
+  const initialHellos = []
+  const initialHellosDrained = defer()
+  const onInitialHello = (buf) => {
+    let parsed
+    try { parsed = JSON.parse(buf.toString('utf8')) } catch { return }
+    if (parsed.kind === 'zr-hello') {
+      initialHellos.push(parsed)
+      if (initialHellos.length >= 10) initialHellosDrained.resolve()
+    }
+  }
+  sockB.on('message', onInitialHello)
 
   const clockA = manualClock()
   const events = { ready: [], fallback: 0 }
   const readyDefer = defer()
-  const { mgr: mgrA, socket: sockA } = await makeManager(A, clockA, {
-    onDirectReady: (id, info) => {
-      events.ready.push({ id, info })
-      readyDefer.resolve({ id, info })
-    },
-    onPunchFallback: () => { events.fallback += 1 },
-  })
-  await mgrA.ready()
-  mgrA.beginPunch({
-    peerNodeId: B.nodeId,
-    peerPublicKeyHex: B.publicKeyHex,
-    lanEndpoints: [`127.0.0.1:${deadPort}`],
-    reflexiveEndpoint: null,
-  })
-  clockA.advance(1000)
-  assert.equal(events.fallback, 1, 'fallback fired for the blocked network')
+  let mgrA = null
+  let sockA = null
+  let mgrB = null
+  try {
+    const made = await makeManager(A, clockA, {
+      onDirectReady: (id, info) => {
+        events.ready.push({ id, info })
+        readyDefer.resolve({ id, info })
+      },
+      onPunchFallback: () => { events.fallback += 1 },
+    })
+    mgrA = made.mgr
+    sockA = made.socket
+    await mgrA.ready()
+    mgrA.beginPunch({
+      peerNodeId: B.nodeId,
+      peerPublicKeyHex: B.publicKeyHex,
+      lanEndpoints: [endpoint],
+      reflexiveEndpoint: null,
+    })
+    clockA.advance(1000)
+    assert.equal(events.fallback, 1, 'fallback fired for the blocked network')
+    await withTimeout(initialHellosDrained.promise, 1000, 'all 10 initial HELLO rounds drained while the network was blocked')
+    sockB.off('message', onInitialHello)
 
-  // "The network unblocks": B's real UDP socket now lives on that exact port.
-  const bReady = defer()
-  const { mgr: mgrB, socket: sockB } = await makeManager(B, manualClock(), {
-    onDirectReady: (id, info) => bReady.resolve({ id, info }),
-  }, deadPort)
-  mgrB.beginPunch({ peerNodeId: A.nodeId, peerPublicKeyHex: A.publicKeyHex, lanEndpoints: [] })
-  assert.equal(sockB.address().port, deadPort)
+    // "The network unblocks": attach the manager to the already-bound socket.
+    const bReady = defer()
+    mgrB = new PeerPunchManager({ networkId: NET_ID, identity: B, socket: sockB, clock: manualClock(),
+      onDirectReady: (id, info) => bReady.resolve({ id, info }),
+    })
+    await mgrB.ready()
+    mgrB.beginPunch({ peerNodeId: A.nodeId, peerPublicKeyHex: A.publicKeyHex, lanEndpoints: [] })
+    assert.equal(sockB.address().port, Number(endpoint.slice(endpoint.lastIndexOf(':') + 1)))
 
-  // The first silent reprobe (5s tier) fires and the fresh HELLO reaches B.
-  clockA.advance(5_000)
-  const aInfo = await withTimeout(readyDefer.promise, 250, 'reprobe upgraded to direct')
-  const bInfo = await withTimeout(bReady.promise, 250, 'B saw the reprobe too')
-  assert.equal(events.fallback, 1, 'no extra fallback fired')
-  assert.deepEqual(events.ready.map((entry) => entry.id), [B.nodeId])
-  assert.equal(aInfo.info.endpoint, endpointOf(sockB))
-  assert.equal(bInfo.id, A.nodeId)
-  assert.equal(mgrA.sessionCiphers(B.nodeId).txKeyHex, mgrB.sessionCiphers(A.nodeId).rxKeyHex)
-  await closeManager({ mgr: mgrA, socket: sockA })
-  await closeManager({ mgr: mgrB, socket: sockB })
+    // The first silent reprobe (5s tier) fires and the fresh HELLO reaches B.
+    clockA.advance(5_000)
+    const aInfo = await withTimeout(readyDefer.promise, 250, 'reprobe upgraded to direct')
+    const bInfo = await withTimeout(bReady.promise, 250, 'B saw the reprobe too')
+    assert.equal(events.fallback, 1, 'no extra fallback fired')
+    assert.deepEqual(events.ready.map((entry) => entry.id), [B.nodeId])
+    assert.equal(aInfo.info.endpoint, endpointOf(sockB))
+    assert.equal(bInfo.id, A.nodeId)
+    assert.equal(mgrA.sessionCiphers(B.nodeId).txKeyHex, mgrB.sessionCiphers(A.nodeId).rxKeyHex)
+  } finally {
+    sockB.off('message', onInitialHello)
+    if (mgrA || sockA) await closeManager({ mgr: mgrA || undefined, socket: sockA || undefined })
+    await closeManager({ mgr: mgrB || undefined, socket: sockB })
+  }
 })
 
 test('keepalive: pings are answered; 3 unanswered cycles trigger onDirectLost; reprobe keeps flying', async () => {
@@ -960,10 +985,10 @@ test('keepalive: pings are answered; 3 unanswered cycles trigger onDirectLost; r
     }
     assert.equal(events.aFallback, 0)
 
-    // B goes silent (closed socket → no more PONGs). Exactly three
-    // keepalive periods of silence (15s) declare the path lost.
-    const bPort = sockB.address().port
-    await closeManager({ mgr: mgrB, socket: sockB })
+    // B goes silent while its socket stays bound: mute outbound sends so no
+    // PONG ever leaves, without releasing and re-binding the same UDP port.
+    // Exactly three keepalive periods of silence (15s) declare the path lost.
+    sockB.send = () => {}
     clockA.advance(5000)
     await sleep(2)
     assert.deepEqual(events.aLost, [], 'one silent period is not enough')
@@ -974,17 +999,22 @@ test('keepalive: pings are answered; 3 unanswered cycles trigger onDirectLost; r
     assert.deepEqual(events.aLost.map((entry) => entry.id), [B.nodeId], 'three silent periods (15s) declare the direct path lost')
     assert.equal(events.aFallback, 0, 'keepalive loss is not a punch fallback')
 
-    // The background reprobe survives the lost event and keeps flying HELLOs.
-    const raw = await openSocket('127.0.0.1', bPort)
+    // The background reprobe survives the lost event and keeps flying HELLOs
+    // to the same bound endpoint.
     const helloDefer = defer()
-    raw.once('message', (buf) => helloDefer.resolve(JSON.parse(buf.toString('utf8'))))
+    const onSockMessage = (buf) => {
+      let parsed
+      try { parsed = JSON.parse(buf.toString('utf8')) } catch { return }
+      if (parsed.kind === 'zr-hello' && parsed.nodeId === A.nodeId) helloDefer.resolve(parsed)
+    }
+    sockB.on('message', onSockMessage)
     clockA.advance(5_000)
     const hello = await withTimeout(helloDefer.promise, 250, 'reprobe HELLO after direct lost')
+    sockB.off('message', onSockMessage)
     assert.equal(hello.kind, 'zr-hello')
     assert.equal(hello.nodeId, A.nodeId)
-    raw.close()
-    await waitClose(raw)
   } finally {
+    await closeManager({ mgr: mgrB, socket: sockB })
     await closeManager({ mgr: mgrA, socket: pair.sockA })
   }
 })

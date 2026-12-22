@@ -1309,7 +1309,7 @@ function copyScript(lang) { return 'var C=' + JSON.stringify(copyOf(lang)).repla
 // cannot install the PWA and can burn a one-time login link before the user
 // reaches a real browser. Detect them on the server so the credential stays
 // untouched until a system browser opens the same URL.
-var IN_APP_WEBVIEW_UA_RE = /MicroMessenger|QQ\/|Qzone|Lark|Feishu|DingTalk|Xiaohongshu|XiaoHongShu|xhslink|discover\/|xhs|BytedanceWebview|aweme|Douyin|Weibo/i
+var IN_APP_WEBVIEW_UA_RE = /MicroMessenger|QQ\/|Qzone|Lark|Feishu|DingTalk|Xiaohongshu|XiaoHongShu|xhslink|discover\/|\bxhs\b|FBAN|FBAV|Instagram|Line\/|BytedanceWebview|aweme|Douyin|Weibo|\bwv\b/i
 function isInAppWebViewUA(ua) { return IN_APP_WEBVIEW_UA_RE.test(String(ua || '')) }
 
 // A browser document navigation (sec-fetch-mode: navigate, or an Accept that
@@ -2228,7 +2228,7 @@ const FAVICON_LINK = '<link rel="icon" href="/pwa/icons/icon.svg" type="image/sv
 // exactly that. Left empty on purpose.
 const THEME_META = ''
 const APPLE_META = '<meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Zen Remote">'
-const APPLE_TOUCH = '<link rel="apple-touch-icon" href="/pwa/icons/icon-192.png">'
+const APPLE_TOUCH = '<link rel="apple-touch-icon" href="/pwa/icons/icon-maskable-192.png">'
 
 // ---- first-paint launch splash ----------------------------------------------
 // Inlined into the first HTML response (and cached in NAV_CACHE for 0-RTT
@@ -2238,6 +2238,7 @@ const APPLE_TOUCH = '<link rel="apple-touch-icon" href="/pwa/icons/icon-192.png"
 const BOOT_SHELL_CSS = [
   '#dsh-zen-boot{position:fixed;inset:0;z-index:2147483010;display:flex;flex-direction:column;align-items:center;gap:12px;padding:max(16px,env(safe-area-inset-top)) 24px max(16px,env(safe-area-inset-bottom));background:var(--dsh-boot-bg,var(--zb-bg));--zb-bg:#fff;color:#111318;font-family:-apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;text-align:center;overflow:auto;--zb-sub:#667085;--zb-track:rgba(15,17,21,.08);--zb-accent:#3D5CFF}',
   '@media (prefers-color-scheme:dark){#dsh-zen-boot{--zb-bg:#151517;color:#f4f5f7;--zb-sub:#9aa3b2;--zb-track:rgba(255,255,255,.12);--zb-accent:#8299ff}}',
+  'body[data-ds-dark-theme] #dsh-zen-boot{--zb-bg:#151517;color:#f4f5f7;--zb-sub:#9aa3b2;--zb-track:rgba(255,255,255,.12);--zb-accent:#8299ff}',
   'html[data-ds-theme-source="light"] #dsh-zen-boot{--zb-bg:#fff;color:#111318;--zb-sub:#667085;--zb-track:rgba(15,17,21,.08);--zb-accent:#3D5CFF}',
   'html[data-ds-theme-source="dark"] #dsh-zen-boot{--zb-bg:#151517;color:#f4f5f7;--zb-sub:#9aa3b2;--zb-track:rgba(255,255,255,.12);--zb-accent:#8299ff}',
   '#dsh-zen-boot>*{flex:none}',
@@ -2826,13 +2827,38 @@ function pwaDiagHandler(req, res, device) {
   })
 }
 
+function sanitizePushTargetUrl(raw) {
+  if (typeof raw !== 'string') return '/'
+  var trimmed = raw.trim()
+  if (!trimmed || trimmed.charAt(0) !== '/' || trimmed.charAt(1) === '/' || trimmed.indexOf('\\') >= 0 || /[\r\n\0]/.test(trimmed)) {
+    return '/'
+  }
+  return trimmed.slice(0, 256)
+}
+
+function sanitizePushMetaString(raw, maxLen) {
+  if (typeof raw !== 'string') return ''
+  return raw.replace(/[\r\n\0]/g, '').trim().slice(0, maxLen)
+}
+
 function pushSendHandler(req, res) {
   if (req.method !== 'POST') { json(req, res, 405, { ok: false, reason: 'post-only' }); return }
   readJsonBody(req, 16384, function (body, bodyErr) {
     if (bodyErrorResponse(req, res, bodyErr)) return
     if (!body) { json(req, res, 400, { ok: false }); return }
-    // Deliberately no conversation content: title + optional session label only.
-    var payload = JSON.stringify({ title: String(body.title || copyOf(langOf(req)).turnEnd).slice(0, 80), body: String(body.body || '').slice(0, 120), tag: String(body.tag || 'dsh-agent-done'), data: { url: '/' } })
+    // Deliberately no conversation content: title + optional session label, tag, and routing metadata only.
+    var rawData = (body.data && typeof body.data === 'object' && !Array.isArray(body.data)) ? body.data : {}
+    var safeTag = sanitizePushMetaString(body.tag, 128) || 'dsh-agent-done'
+    var safeUrl = sanitizePushTargetUrl(typeof body.url === 'string' ? body.url : rawData.url)
+    var safeSessionId = sanitizePushMetaString(typeof body.sessionId === 'string' ? body.sessionId : rawData.sessionId, 128)
+    var pushData = { url: safeUrl }
+    if (safeSessionId) pushData.sessionId = safeSessionId
+    var payload = JSON.stringify({
+      title: String(body.title || copyOf(langOf(req)).turnEnd).slice(0, 80),
+      body: String(body.body || '').slice(0, 120),
+      tag: safeTag,
+      data: pushData
+    })
     var ids = Object.keys(state.pushSubscriptions).filter(function (id) {
       var dev = state.devices[id]
       return dev && dev.pushEnabled !== false
@@ -3039,8 +3065,10 @@ function isContentAddressedAsset(pathname) {
 
 // The launch signature binds the weak ETag to the full launch identity: the
 // ordered __DSH_BOOT__ graph, every script/stylesheet URL, inline script
-// hashes (UUID polyfill / pwaBoot / boot shell) and the pwaBoot config digest.
-// Unknown shell structures are never eligible for 304.
+// hashes (UUID polyfill / pwaBoot / boot shell), the pwaBoot config digest and
+// the injected shell head tags (icon, apple-touch-icon, manifest, PWA meta) so
+// an icon-link upgrade invalidates a stale 304. Unknown shell structures are
+// never eligible for 304.
 function hashText(value) {
   return crypto.createHash('sha256').update(String(value || '')).digest('base64')
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
@@ -3162,8 +3190,16 @@ function isLaunchStructureValid(html) {
 function launchSignatureFromHtml(html, bootSig, bootDigest) {
   var text = String(html || '')
   var identities = []
+  var shellHead = []
   var inline = []
   eachHtmlTag(text, function (tag, attrs, meta) {
+    if (tag === 'meta') {
+      var metaName = readHtmlAttr(attrs, 'name').toLowerCase()
+      if (metaName === 'mobile-web-app-capable' || metaName === 'apple-mobile-web-app-title') {
+        shellHead.push('meta:' + metaName + ':' + decodeHtmlAttr(readHtmlAttr(attrs, 'content')))
+      }
+      return
+    }
     if (tag === 'script') {
       if (meta.closeStart >= 0) inline.push(hashText(text.slice(meta.end, meta.closeStart)))
       var src = decodeHtmlAttr(readHtmlAttr(attrs, 'src'))
@@ -3177,11 +3213,22 @@ function launchSignatureFromHtml(html, bootSig, bootDigest) {
     if (!href) return
     var isPreload = rel.indexOf('preload') !== -1 || rel.indexOf('modulepreload') !== -1
     var isStyle = rel.indexOf('stylesheet') !== -1 || as === 'style'
-    if (!isPreload && !isStyle && as !== 'script') return
-    identities.push('link:' + rel + ':' + as + ':' + normalizeRouteKey(href))
+    if (isPreload || isStyle || as === 'script') {
+      identities.push('link:' + rel + ':' + as + ':' + normalizeRouteKey(href))
+      return
+    }
+    var relTokens = rel.split(/\s+/)
+    if (relTokens.indexOf('icon') !== -1 || relTokens.indexOf('apple-touch-icon') !== -1 || relTokens.indexOf('manifest') !== -1) {
+      var type = decodeHtmlAttr(readHtmlAttr(attrs, 'type'))
+      var sizes = decodeHtmlAttr(readHtmlAttr(attrs, 'sizes'))
+      var shellHref = normalizeRouteKey(href)
+      if (relTokens.indexOf('manifest') !== -1) shellHref = shellHref.split('?')[0]
+      shellHead.push('link:' + rel + ':' + type + ':' + sizes + ':' + shellHref)
+    }
   })
   return JSON.stringify({
     identities: identities,
+    shellHead: shellHead,
     inline: inline,
     boot: bootSig,
     pwaBoot: bootDigest

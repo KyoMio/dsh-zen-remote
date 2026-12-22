@@ -25,7 +25,7 @@
     "gateway-server/src/web/components/Icons.tsx": 1,
     "gateway-server/src/web/components/LoginView.tsx": 4,
     "gateway-server/src/web/components/Modal.tsx": 2,
-    "gateway-server/src/web/components/NetworkView.tsx": 19,
+    "gateway-server/src/web/components/NetworkView.tsx": 18,
     "gateway-server/src/web/components/TopBar.tsx": 9,
     "gateway-server/src/web/i18n/locales.ts": 2,
     "gateway-server/src/web/store/console-store.ts": 22,

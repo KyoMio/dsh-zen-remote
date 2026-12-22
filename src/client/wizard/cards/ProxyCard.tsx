@@ -8,6 +8,7 @@
 import { useState } from 'react'
 import type { ReactNode } from 'react'
 import { caddySnippetText, luckyStepTexts, nginxSnippetText, SNIPPET_KINDS, type SnippetKind } from '../../../client-data/wizard.ts'
+import { TabList, TabPanel } from '../../a11y/roving.tsx'
 import type { WizardT } from './TokenCard.tsx'
 import { WizardCard } from '../WizardCard.tsx'
 
@@ -40,16 +41,20 @@ export function ProxyCard({ t, domain, upstreamPort, onCheck, onClose }: ProxyCa
       )}
       onClose={onClose}
     >
-      <div className="zr-wizard-cardTabs">
-        {SNIPPET_KINDS.map((kind) => (
-          <button key={kind} type="button" className="zr-wizard-cardTab" data-selected={tab === kind} onClick={() => setTab(kind)}>
-            {kind}
-          </button>
-        ))}
-      </div>
-      {text === null
-        ? <p className="zr-wizard-cardStep">{t('wizard.badDomain')}</p>
-        : <pre className="zr-wizard-cardCode">{text}</pre>}
+      <TabList
+        idPrefix="zr-wizard-proxy-snippet"
+        ariaLabel={t('wizard.card.proxyTitle')}
+        className="zr-wizard-cardTabs"
+        tabClassName="zr-wizard-cardTab"
+        tabs={SNIPPET_KINDS.map((kind) => ({ value: kind, label: kind }))}
+        value={tab}
+        onChange={setTab}
+      />
+      <TabPanel idPrefix="zr-wizard-proxy-snippet" value={tab}>
+        {text === null
+          ? <p className="zr-wizard-cardStep">{t('wizard.badDomain')}</p>
+          : <pre className="zr-wizard-cardCode">{text}</pre>}
+      </TabPanel>
     </WizardCard>
   )
 }
