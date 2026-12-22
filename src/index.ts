@@ -46,7 +46,7 @@ import { createActivityTracker, createParentIndex, seedParentIndexFromSnapshots,
 import { ADMIN_ROUTE_PREFIX, admitRejectionCode, createAdminHandler } from './admin-routes.js'
 import type { AdminHandlerOptions, SessionQueryLike } from './admin-routes.js'
 import { CLIENT_ROUTE_PREFIX, createClientHandler } from './client-routes.js'
-import { guardRemoteConnection, responseJson, sameOriginPost } from './http.js'
+import { createRemoteConnectionGuard, responseJson, sameOriginPost } from './http.js'
 import { createFileDownloadBackend, FILE_DOWNLOAD_ROUTE, FILE_TICKET_ROUTE } from './file-download.js'
 import { createDeferredRewindTracker, isBlankSession, isFirstTurnStart, onSessionCreated, restoreBusy } from './share-ops.js'
 import type { AgentStatusLike, TurnBoundaryLike } from './share-ops.js'
@@ -77,7 +77,13 @@ import { checkFetchRouteShape, installFetchRouteIntercept, shouldFallbackInstall
 import type { FetchRouteInterceptDiagnostics, FetchRouteInterceptHandle, FetchRouteShapeCheck } from './fetch-route-intercept.js'
 import { checkWebServerShape, installPluginRouteIntercept } from './plugin-route-intercept.js'
 import type { PluginRouteInterceptDiagnostics, PluginRouteInterceptHandle, WebServerShapeCheck } from './plugin-route-intercept.js'
-import { normalizeAdapter, adapterOwnsRegistryEntry, validateSurfaceExtractor } from './plugin-adapter-core.js'
+import {
+  normalizeAdapter,
+  adapterOwnsRegistryEntry,
+  validateSurfaceExtractor,
+  collectViaGatewayRefusals,
+  collectRefusalTelemetry,
+} from './plugin-adapter-core.js'
 import type { NormalizedAdapter } from './plugin-adapter-core.js'
 import { ADAPTERS } from './adapters/index.js'
 import { createRelayHandler, loadServerId, RELAY_PREFIX, resolveDshVersion } from './relay-server.js'
@@ -1246,7 +1252,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   })
   if (servesRole(effective.values.role)) {
     // Run before DSH's own webserver/request listener for browser QR login.
-    ctx.on('webserver/request', guardRemoteConnection, { prepend: true })
+    const adapterViaGatewayRefusals = collectViaGatewayRefusals(ADAPTERS)
+    ctx.on('webserver/request', createRemoteConnectionGuard({ extraRefusals: adapterViaGatewayRefusals }), { prepend: true })
     // A row that switched from client to host must not leave a stale relay
     // client where getRelayClient() can find it — and no stale
     // pool either where getRelayPool() can (MS-5; a peer row rebuilds its
@@ -3337,6 +3344,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         telemetryClient.recordError({ subsystem: 'plugin_bridge', errorCode: 'shape_mismatch' })
         return
       }
+      const adapterRefusalTelemetry = collectRefusalTelemetry(ADAPTERS)
       const handle = installPluginRouteIntercept({
         webServer: raw,
         registry,
@@ -3371,7 +3379,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         onTelemetryRefusal: (reason) => {
           telemetryClient.recordError({
             subsystem: 'plugin_bridge',
-            errorCode: mapBridgeRefusalToTelemetryCode(reason),
+            errorCode: mapBridgeRefusalToTelemetryCode(reason, adapterRefusalTelemetry),
           })
         },
       })
