@@ -38,6 +38,17 @@ async function boot(extraEnv, targetOpts) {
   return { port, targetPort, target, gw, stop: () => stopAll({ close: (done) => target.close().then(done, done) }, gw.child) }
 }
 
+/** Register cleanups in creation order and run them in reverse at test end,
+ * so a rejected `gw.ready` still stops the gateway and target before the
+ * throwaway home directory is removed. */
+function trackCleanup(t) {
+  const steps = []
+  t.after(async () => {
+    while (steps.length > 0) await steps.pop()()
+  })
+  return (step) => { steps.push(step) }
+}
+
 function socketClosed(sock) {
   let timer
   return Promise.race([
@@ -63,9 +74,10 @@ function rawGet(port, urlPath, headers) {
 }
 
 test('T13-1: a v2 state file without roles backfills role=web and is written back, version stays 2', async (t) => {
+  const cleanup = trackCleanup(t)
   const webpush = require('web-push')
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-roles-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  cleanup(() => fs.rmSync(home, { recursive: true, force: true }))
   fs.writeFileSync(path.join(home, 'lan-gate-state.json'), JSON.stringify({
     version: 2,
     vapid: webpush.generateVAPIDKeys(),
@@ -76,20 +88,18 @@ test('T13-1: a v2 state file without roles backfills role=web and is written bac
     }
   }))
   const target = await startRecordingTarget(0)
-  const gw = startGatewayAt(home, 0, target.server.address().port)
+  let gw
+  cleanup(() => stopAll(target.server, gw && gw.child))
+  gw = startGatewayAt(home, 0, target.server.address().port)
   const port = await gw.ready
-  try {
-    const status = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
-    assert.strictEqual(status.devices.length, 2)
-    for (const d of status.devices) assert.strictEqual(d.role, 'web', 'missing AND invalid role both become web')
+  const status = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+  assert.strictEqual(status.devices.length, 2)
+  for (const d of status.devices) assert.strictEqual(d.role, 'web', 'missing AND invalid role both become web')
 
-    const onDisk = JSON.parse(fs.readFileSync(path.join(home, 'lan-gate-state.json'), 'utf8'))
-    assert.strictEqual(onDisk.version, 2, 'version stays 2')
-    assert.strictEqual(onDisk.devices.legacy1.role, 'web')
-    assert.strictEqual(onDisk.devices.legacy2.role, 'web')
-  } finally {
-    await stopAll(target.server, gw.child)
-  }
+  const onDisk = JSON.parse(fs.readFileSync(path.join(home, 'lan-gate-state.json'), 'utf8'))
+  assert.strictEqual(onDisk.version, 2, 'version stays 2')
+  assert.strictEqual(onDisk.devices.legacy1.role, 'web')
+  assert.strictEqual(onDisk.devices.legacy2.role, 'web')
 })
 
 test('T13-2: a desktop code refuses the browser claim with role-mismatch, then the desktop claim redeems it without a cookie', async () => {
@@ -519,8 +529,9 @@ test('T59-fix: a pairing name cut at 39 chars + an emoji keeps the WHOLE emoji; 
 })
 
 test('T59-fix: a poisoned name in the STATE FILE is scrubbed at boot and every request works', async (t) => {
+  const cleanup = trackCleanup(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 't59fix-state-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  cleanup(() => fs.rmSync(home, { recursive: true, force: true }))
   const poisonName = 'x'.repeat(10) + '\ud800'
   const token = 'f'.repeat(64)
   const state = {
@@ -533,26 +544,24 @@ test('T59-fix: a poisoned name in the STATE FILE is scrubbed at boot and every r
   }
   fs.writeFileSync(path.join(home, 'lan-gate-state.json'), JSON.stringify(state), 'utf8')
   const target = await startRecordingTarget(0)
-  const gw = startGatewayAt(home, 0, target.server.address().port)
+  let gw
+  cleanup(() => stopAll(target.server, gw && gw.child))
+  gw = startGatewayAt(home, 0, target.server.address().port)
   const port = await gw.ready
-  try {
-    const status = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
-    assert.strictEqual(status.devices.length, 1)
-    assert.strictEqual(status.devices[0].name, 'x'.repeat(10) + '\uFFFD', 'the lone surrogate became U+FFFD at load')
+  const status = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+  assert.strictEqual(status.devices.length, 1)
+  assert.strictEqual(status.devices[0].name, 'x'.repeat(10) + '\uFFFD', 'the lone surrogate became U+FFFD at load')
 
-    const forward = await request(port, {
-      method: 'POST',
-      path: '/_dsh/zen-remote/relay/v1/handshake',
-      headers: { ...REMOTE_HEADERS, authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-      body: {},
-    })
-    assert.strictEqual(forward.status, 200)
-    const seen = target.seen.filter((row) => String(row.path).split('?')[0] === '/_dsh/zen-remote/relay/v1/handshake').pop()
-    assert.strictEqual(seen.headers['x-zen-remote-device-name'], encodeURIComponent('x'.repeat(10) + '\uFFFD'))
+  const forward = await request(port, {
+    method: 'POST',
+    path: '/_dsh/zen-remote/relay/v1/handshake',
+    headers: { ...REMOTE_HEADERS, authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: {},
+  })
+  assert.strictEqual(forward.status, 200)
+  const seen = target.seen.filter((row) => String(row.path).split('?')[0] === '/_dsh/zen-remote/relay/v1/handshake').pop()
+  assert.strictEqual(seen.headers['x-zen-remote-device-name'], encodeURIComponent('x'.repeat(10) + '\uFFFD'))
 
-    const onDisk = JSON.parse(fs.readFileSync(path.join(home, 'lan-gate-state.json'), 'utf8'))
-    assert.strictEqual(onDisk.devices.deadbeef.name, 'x'.repeat(10) + '\uFFFD', 'the rewrite landed')
-  } finally {
-    await stopAll(target.server, gw.child)
-  }
+  const onDisk = JSON.parse(fs.readFileSync(path.join(home, 'lan-gate-state.json'), 'utf8'))
+  assert.strictEqual(onDisk.devices.deadbeef.name, 'x'.repeat(10) + '\uFFFD', 'the rewrite landed')
 })

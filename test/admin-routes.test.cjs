@@ -70,7 +70,19 @@ function startMockGateway() {
       sendJson(res, 404, { ok: false })
     })
   })
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, seen })))
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      server.off('listening', onListening)
+      reject(err)
+    }
+    const onListening = () => {
+      server.off('error', onError)
+      resolve({ server, seen })
+    }
+    server.once('error', onError)
+    server.once('listening', onListening)
+    server.listen(0, '127.0.0.1')
+  })
 }
 
 let admin
@@ -101,7 +113,19 @@ function makeOptions(gw, overrides = {}) {
 function startAdminServer(options) {
   const handler = admin.createAdminHandler(options)
   const server = http.createServer((req, res) => { void handler(req, res) })
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })))
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      server.off('listening', onListening)
+      reject(err)
+    }
+    const onListening = () => {
+      server.off('error', onError)
+      resolve({ server, port: server.address().port })
+    }
+    server.once('error', onError)
+    server.once('listening', onListening)
+    server.listen(0, '127.0.0.1')
+  })
 }
 
 function closeServer(server) {
@@ -114,24 +138,29 @@ function sameOrigin(port) {
   return { origin: `http://127.0.0.1:${port}` }
 }
 
-test.before(async () => {
+test.before(async (t) => {
   savedDshHome = process.env.DSH_HOME
   adminHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-admin-'))
   process.env.DSH_HOME = adminHome
+  t.after(async () => {
+    try {
+      for (const server of [gateway, adminServer]) {
+        server?.closeAllConnections?.()
+        if (server) await new Promise((resolve) => server.close(resolve))
+      }
+    } finally {
+      for (const dir of shareTempDirs) fs.rmSync(dir, { recursive: true, force: true })
+      shareTempDirs.clear()
+      if (adminHome) fs.rmSync(adminHome, { recursive: true, force: true })
+      if (savedDshHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = savedDshHome
+    }
+  })
   admin = await import(ADMIN_URL)
   ;({ server: gateway, seen } = await startMockGateway())
   gwPort = gateway.address().port
   ;({ server: adminServer } = await startAdminServer(makeOptions(gwPort)))
   adminPort = adminServer.address().port
-})
-
-test.after(async () => {
-  await new Promise((resolve) => gateway.close(() => adminServer.close(resolve)))
-  for (const dir of shareTempDirs) fs.rmSync(dir, { recursive: true, force: true })
-  shareTempDirs.clear()
-  if (adminHome) fs.rmSync(adminHome, { recursive: true, force: true })
-  if (savedDshHome === undefined) delete process.env.DSH_HOME
-  else process.env.DSH_HOME = savedDshHome
 })
 
 test('admit rejections relay verbatim and never reach the gateway', async () => {
