@@ -18,9 +18,9 @@ const PLUGIN_PARTIAL_MAX_ENTRIES = 256
 const LEGACY_WHOLE_BATCH_MAX_ENTRIES = 160
 const PLUGIN_DELTA_MAX_ENTRIES = 160
 const PLUGIN_DELTA_MAX_BYTES = 8000
-const PLUGIN_DIRECT_CONCURRENCY = 6
-const PLUGIN_DELTA_CONCURRENCY = 4
-const PREWARM_CONCURRENCY = 6
+const PLUGIN_DIRECT_CONCURRENCY = 3
+const PLUGIN_DELTA_CONCURRENCY = 2
+const PREWARM_CONCURRENCY = 2
 const MAX_PART_ENTRIES = 256
 const MAX_PART_BYTES = 16 * 1024 * 1024
 const MAX_PLUGIN_BATCH_BYTES = 48 * 1024 * 1024
@@ -948,18 +948,47 @@ async function runBoundedPool(items, concurrency, shouldStop, workerFn) {
   const stop = typeof shouldStop === 'function' ? shouldStop : () => false
   const limit = Math.max(1, Math.min(Math.floor(Number(concurrency) || 1), items.length))
   let nextIndex = 0
+  let halted = false
+  let failed = false
+  let firstError
+  const recordError = (error) => {
+    halted = true
+    if (!failed) {
+      failed = true
+      firstError = error
+    }
+  }
+  const shouldHalt = () => {
+    if (halted) return true
+    try {
+      if (stop()) {
+        halted = true
+        return true
+      }
+    } catch (error) {
+      recordError(error)
+      return true
+    }
+    return false
+  }
   async function runWorker() {
     while (true) {
-      if (stop()) return
+      if (shouldHalt()) return
       const index = nextIndex
       if (index >= items.length) return
       nextIndex += 1
-      await workerFn(items[index], index)
+      try {
+        await workerFn(items[index], index)
+      } catch (error) {
+        recordError(error)
+        return
+      }
     }
   }
   const workers = []
   for (let i = 0; i < limit; i += 1) workers.push(runWorker())
-  await Promise.all(workers)
+  await Promise.allSettled(workers)
+  if (failed) throw firstError
 }
 function fetchBootPluginHashesShared(boot, epoch) {
   if (!boot) return Promise.resolve({ kind: 'unavailable' })
@@ -1063,44 +1092,41 @@ async function fetchMissingDirect(misses, event, epoch, budget) {
   let tooLarge = false
   async function flushStores() {
     if (stores.length > 0) {
-      try { await Promise.all(stores) } catch (e) {}
+      const pending = stores.slice()
       stores.length = 0
+      await Promise.allSettled(pending)
     }
   }
   const shouldStop = () => stale || mismatch || tooLarge || epoch !== pairingEpoch
-  await runBoundedPool(misses, PLUGIN_DIRECT_CONCURRENCY, shouldStop, async (miss) => {
-    const result = await fetchSinglePartShared(miss.entry, epoch)
-    if (epoch !== pairingEpoch || result.kind === 'stale') {
-      stale = true
-      return
-    }
-    if (result.kind === 'mismatch') {
-      mismatch = true
-      return
-    }
-    if (result.kind !== 'ok') return
-    if (stale || mismatch || tooLarge) return
-    if (!bytesBudget.add(result.part.length)) {
-      tooLarge = true
-      return
-    }
-    fetched.set(miss.entry.id + '\u0000' + miss.entry.rev, result.part)
-    if (result.storePromise) {
-      if (event && typeof event.waitUntil === 'function') event.waitUntil(result.storePromise)
-      else stores.push(result.storePromise)
-    }
-  })
+  try {
+    await runBoundedPool(misses, PLUGIN_DIRECT_CONCURRENCY, shouldStop, async (miss) => {
+      const result = await fetchSinglePartShared(miss.entry, epoch)
+      if (result.kind === 'ok' && result.storePromise) {
+        if (event && typeof event.waitUntil === 'function') event.waitUntil(result.storePromise)
+        else stores.push(result.storePromise)
+      }
+      if (epoch !== pairingEpoch || result.kind === 'stale') {
+        stale = true
+        return
+      }
+      if (result.kind === 'mismatch') {
+        mismatch = true
+        return
+      }
+      if (result.kind !== 'ok') return
+      if (stale || mismatch || tooLarge) return
+      if (!bytesBudget.add(result.part.length)) {
+        tooLarge = true
+        return
+      }
+      fetched.set(miss.entry.id + '\u0000' + miss.entry.rev, result.part)
+    })
+  } finally {
+    await flushStores()
+  }
   if (epoch !== pairingEpoch || stale) return { stale: true }
   if (mismatch) return { mismatch: true }
-  if (tooLarge) {
-    await flushStores()
-    if (epoch !== pairingEpoch) return { stale: true }
-    return { tooLarge: true }
-  }
-  if (stores.length > 0) {
-    try { await Promise.all(stores) } catch (e) {}
-    if (epoch !== pairingEpoch) return { stale: true }
-  }
+  if (tooLarge) return { tooLarge: true }
   return fetched.size === misses.length ? { map: fetched } : null
 }
 function fetchMissingDeltaShared(misses, epoch) {
@@ -1189,47 +1215,46 @@ async function fetchMissingDelta(misses, event, epoch, budget) {
   let incomplete = false
   async function flushStores() {
     if (stores.length > 0) {
-      try { await Promise.all(stores) } catch (e) {}
+      const pending = stores.slice()
       stores.length = 0
+      await Promise.allSettled(pending)
     }
   }
   const shouldStop = () => stale || mismatch || tooLarge || incomplete || epoch !== pairingEpoch
-  await runBoundedPool(chunks, PLUGIN_DELTA_CONCURRENCY, shouldStop, async (chunk) => {
-    const result = await fetchMissingDeltaShared(chunk, epoch)
-    if (epoch !== pairingEpoch || result.kind === 'stale') {
-      stale = true
-      return
-    }
-    if (result.kind === 'mismatch') {
-      mismatch = true
-      return
-    }
-    if (result.kind !== 'ok') {
-      incomplete = true
-      return
-    }
-    if (stale || mismatch || tooLarge) return
-    for (const pair of result.map.entries()) {
-      if (!bytesBudget.add(pair[1].length)) {
-        tooLarge = true
+  try {
+    await runBoundedPool(chunks, PLUGIN_DELTA_CONCURRENCY, shouldStop, async (chunk) => {
+      const result = await fetchMissingDeltaShared(chunk, epoch)
+      if (result.kind === 'ok' && result.storePromise) {
+        if (event && typeof event.waitUntil === 'function') event.waitUntil(result.storePromise)
+        else stores.push(result.storePromise)
+      }
+      if (epoch !== pairingEpoch || result.kind === 'stale') {
+        stale = true
         return
       }
-      merged.set(pair[0], pair[1])
-    }
-    if (result.storePromise) {
-      if (event && typeof event.waitUntil === 'function') event.waitUntil(result.storePromise)
-      else stores.push(result.storePromise)
-    }
-  })
+      if (result.kind === 'mismatch') {
+        mismatch = true
+        return
+      }
+      if (result.kind !== 'ok') {
+        incomplete = true
+        return
+      }
+      if (stale || mismatch || tooLarge) return
+      for (const pair of result.map.entries()) {
+        if (!bytesBudget.add(pair[1].length)) {
+          tooLarge = true
+          return
+        }
+        merged.set(pair[0], pair[1])
+      }
+    })
+  } finally {
+    await flushStores()
+  }
   if (epoch !== pairingEpoch || stale) return { stale: true }
   if (mismatch) return { mismatch: true }
-  if (tooLarge) {
-    await flushStores()
-    if (epoch !== pairingEpoch) return { stale: true }
-    return { tooLarge: true }
-  }
-  await flushStores()
-  if (epoch !== pairingEpoch) return { stale: true }
+  if (tooLarge) return { tooLarge: true }
   if (incomplete) {
     if (merged.size > 0) return { map: merged, incomplete: true }
     return null
@@ -2683,11 +2708,12 @@ async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUr
           if (shouldStop()) return
         }
         const res = await fetch(typeof Request === 'function' ? new Request(targetUrl, { credentials: 'same-origin' }) : { url: targetUrl, method: 'GET' })
-        if (shouldStop()) return
+        if (epoch !== pairingEpoch) return
         if (res && await isExplicitDeviceRevocation(res)) {
           if (epoch === pairingEpoch) await notifyAuthLost()
           return
         }
+        if (shouldStop()) return
         const ok = swrPath ? swrPayloadOk(p, res) : immutablePayloadOk(p, res)
         if (res && res.ok && !isEndlessResponse(res) && ok && isCacheEntryEligible(p, res)) {
           if (shouldStop()) return
