@@ -527,18 +527,26 @@ export const WIZARD_CSS = `
   flex-wrap: wrap;
 }
 [data-zen-remote="wizard"] .zr-wizard-link {
-  display: inline-flex;
-  align-items: center;
-  min-height: var(--zr-target-min, 24px);
-  box-sizing: border-box;
+  position: relative;
   background: none;
   border: none;
-  padding: 2px 0;
+  padding: 0;
   font: inherit;
   font-size: 12px;
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
   text-decoration: underline;
+}
+[data-zen-remote="wizard"] .zr-wizard-link::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 100%;
+  height: 100%;
+  min-width: var(--zr-target-min, 24px);
+  min-height: var(--zr-target-min, 24px);
+  transform: translate(-50%, -50%);
 }
 [data-zen-remote="wizard"] .zr-wizard-link:hover:not(:disabled) {
   color: var(--dsw-alias-label-primary);

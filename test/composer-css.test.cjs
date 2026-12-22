@@ -145,6 +145,8 @@ test('KMN-12 phone attach chips: single-row nowrap scroll strip, compact image t
   assert.match(chipsRule[1], /overflow-y: hidden !important;/)
   assert.match(chipsRule[1], /scrollbar-width: none !important;/)
   assert.match(chipsRule[1], /-webkit-overflow-scrolling: touch;/)
+  assert.match(chipsRule[1], /margin-bottom: 0;/)
+  assert.doesNotMatch(chipsRule[1], /margin-bottom:\s*-/)
   assert.doesNotMatch(chipsRule[1], /flex-wrap: wrap/)
   assert.doesNotMatch(chipsRule[1], /overflow: visible/)
 
@@ -166,7 +168,15 @@ test('KMN-12 phone attach chips: single-row nowrap scroll strip, compact image t
   assert.match(imageChip[1], /width: 36px;/)
   assert.match(imageChip[1], /height: 36px;/)
   assert.match(imageChip[1], /border-radius: 8px;/)
-  assert.match(imageChip[1], /overflow: hidden;/)
+  assert.doesNotMatch(imageChip[1], /overflow: hidden;/)
+
+  const chipArt = /\n\s*\[data-mobile-nav="attach-chip-art"\] \{([^}]*)\}/.exec(phone)
+  assert.ok(chipArt)
+  assert.match(chipArt[1], /overflow: hidden;/)
+
+  const imageChipArt = /\n\s*\[data-kind="image"\] > \[data-mobile-nav="attach-chip-art"\] \{([^}]*)\}/.exec(phone)
+  assert.ok(imageChipArt)
+  assert.match(imageChipArt[1], /border-radius: 8px;/)
 
   const imageRemove = /\[data-kind="image"\] > \[data-mobile-nav="attach-chip-remove"\] \{([^}]*)\}/.exec(phone)
   assert.ok(imageRemove)
@@ -174,6 +184,11 @@ test('KMN-12 phone attach chips: single-row nowrap scroll strip, compact image t
   assert.match(imageRemove[1], /right: 1px;/)
   assert.match(imageRemove[1], /width: 16px;/)
   assert.match(imageRemove[1], /height: 16px;/)
+
+  const removeActive = /\[data-mobile-nav="attach-chip-remove"\]:active svg \{([^}]*)\}/.exec(phone)
+  assert.ok(removeActive, 'press feedback must scale the remove icon, not the hit area')
+  assert.match(removeActive[1], /transform: scale\(\.9\);/)
+  assert.doesNotMatch(phone, /\[data-mobile-nav="attach-chip-remove"\]:active\s*\{/)
 
   const chipName = /\[data-mobile-nav="attach-chip-name"\] \{([^}]*)\}/.exec(phone)
   assert.ok(chipName)

@@ -776,7 +776,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     overflow-y: hidden !important;
     scrollbar-width: none !important;
     -webkit-overflow-scrolling: touch;
-    margin-bottom: -2px;
+    margin-bottom: 0;
   }
   [data-mobile-nav="attach-chips"]::-webkit-scrollbar {
     display: none !important;
@@ -895,7 +895,6 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     height: 36px;
     padding: 0;
     border-radius: 8px;
-    overflow: hidden;
   }
   [data-mobile-nav="attach-chip-art"] {
     position: relative;
@@ -912,6 +911,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   [data-kind="image"] > [data-mobile-nav="attach-chip-art"] {
     width: 100%;
     height: 100%;
+    border-radius: 8px;
   }
   /* The <img> is stacked over the paperclip, not swapped for it: a format the
      engine cannot decode (HEIC outside WebKit) simply paints nothing and the
@@ -973,8 +973,9 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     left: auto;
     transform: none;
   }
-  [data-mobile-nav="attach-chip-remove"]:active {
+  [data-mobile-nav="attach-chip-remove"]:active svg {
     transform: scale(.9);
+    transform-origin: center;
   }
 
   /* --- 8. the official stats strip leaves the composer ---

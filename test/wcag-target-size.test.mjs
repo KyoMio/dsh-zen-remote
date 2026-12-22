@@ -123,6 +123,77 @@ test('WCAG 2.5.8 client compact controls expand hit areas without clipping and t
   assert.match(imageRemoveBefore, /left:\s*auto\s*;/)
   assert.match(imageRemoveBefore, /transform:\s*none\s*;/)
 
+  // The image tile's rounded corners live on the thumbnail art layer, so the
+  // remove button's 24px ::before is not clipped by the 36x36 chip.
+  const imageChip = ruleBody(COMPOSER_CSS, '[data-mobile-nav="attach-chip"][data-kind="image"]', 'image chip')
+  assert.match(imageChip, /width:\s*36px\s*;/)
+  assert.match(imageChip, /height:\s*36px\s*;/)
+  assert.match(imageChip, /border-radius:\s*8px\s*;/)
+  assert.doesNotMatch(imageChip, /overflow\s*:/)
+  const imageArt = ruleBody(
+    COMPOSER_CSS,
+    '[data-kind="image"] > [data-mobile-nav="attach-chip-art"]',
+    'image chip art',
+  )
+  assert.match(imageArt, /border-radius:\s*8px\s*;/)
+  const artBase = ruleBody(COMPOSER_CSS, '[data-mobile-nav="attach-chip-art"]', 'chip art base')
+  assert.match(artBase, /overflow:\s*hidden\s*;/)
+
+  // Geometry: 36x36 chip, 16x16 button at top/right 1px, ::before anchored
+  // top/right -1px at 24x24 => rect x [12, 36], y [0, 24], fully inside the
+  // unclipped chip.
+  const chipSize = Number(/width:\s*(\d+)px\s*;/.exec(imageChip)[1])
+  const removeRule = ruleBody(
+    COMPOSER_CSS,
+    '[data-kind="image"] > [data-mobile-nav="attach-chip-remove"]',
+    'image chip remove',
+  )
+  const removeTop = Number(/top:\s*(\d+)px\s*;/.exec(removeRule)[1])
+  const removeRight = Number(/right:\s*(\d+)px\s*;/.exec(removeRule)[1])
+  const removeSize = Number(/width:\s*(\d+)px\s*;/.exec(removeRule)[1])
+  const hitInset = Number(/top:\s*(-?\d+)px\s*;/.exec(imageRemoveBefore)[1])
+  const hitSize = Number(/min-width:\s*var\(--zr-target-min,\s*(\d+)px\)/.exec(attachRemoveBefore)[1])
+  assert.equal(chipSize, 36)
+  assert.equal(removeSize, 16)
+  assert.equal(hitSize, 24)
+  const hitTop = removeTop + hitInset
+  const hitRight = chipSize - removeRight - hitInset
+  const hitLeft = hitRight - hitSize
+  const hitBottom = hitTop + hitSize
+  assert.ok(hitLeft >= 0 && hitTop >= 0 && hitRight <= chipSize && hitBottom <= chipSize,
+    `remove ::before hit area must stay fully inside the chip, got x [${hitLeft}, ${hitRight}] y [${hitTop}, ${hitBottom}]`)
+
+  // Pure file chip row: 26px pill in the phone dock with a non-negative bottom
+  // margin, so the centered 24px remove hit area y [1, 25] is fully visible.
+  const fileChip = ruleBody(COMPOSER_CSS, '[data-mobile-nav="attach-chip"][data-kind="file"]', 'file chip')
+  const fileChipHeight = Number(/height:\s*(\d+)px\s*;/.exec(fileChip)[1])
+  const chipsRail = /\[data-slot="conversation\.input\.dock"\] > \[data-mobile-nav="attach-chips"\],\s*\[data-slot="conversation\.input\.dock"\] > \[data-slot-item\] > \[data-mobile-nav="attach-chips"\] \{([^}]*)\}/.exec(COMPOSER_CSS)
+  assert.ok(chipsRail, 'attach-chips rail rule missing')
+  assert.match(chipsRail[1], /overflow-y:\s*hidden\s*!important\s*;/)
+  const railMarginBottom = /margin-bottom:\s*(-?\d+(?:\.\d+)?)(px)?\s*;/.exec(chipsRail[1])
+  assert.ok(railMarginBottom, 'attach-chips rail must declare margin-bottom')
+  assert.ok(Number(railMarginBottom[1]) >= 0,
+    `attach-chips rail must not use a negative bottom margin, got ${railMarginBottom[1]}px`)
+  const visibleRowHeight = fileChipHeight + Number(railMarginBottom[1])
+  const fileHitTop = (fileChipHeight - hitSize) / 2
+  assert.ok(fileHitTop >= 0 && fileHitTop + hitSize <= visibleRowHeight,
+    `file remove ::before hit area must stay inside the dock row, got y [${fileHitTop}, ${fileHitTop + hitSize}] in 0..${visibleRowHeight}`)
+
+  // Press feedback scales the inner icon only; the button and its ::before hit
+  // area keep their full geometry while :active.
+  const composerClean = stripCssComments(COMPOSER_CSS)
+  for (const [, head, body] of composerClean.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const selectors = head.split(',').map((s) => s.trim())
+    const scalesRemoveHit = selectors.some((sel) =>
+      sel.includes('[data-mobile-nav="attach-chip-remove"]:active') && !sel.endsWith(' svg'))
+    if (scalesRemoveHit) {
+      assert.doesNotMatch(body, /transform\s*:/, `remove button :active must not transform its hit area: ${head.trim()}`)
+    }
+  }
+  const removeActiveIcon = /\[data-mobile-nav="attach-chip-remove"\]:active svg\s*\{([^}]*)\}/.exec(composerClean)
+  assert.ok(removeActiveIcon, 'remove button :active must scale its inner svg icon')
+  assert.match(removeActiveIcon[1], /transform:\s*scale\(\.9\)\s*;/)
+
   const previewToggle = ruleBody(COMPAT_CSS, '[data-mobile-nav="preview-full-toggle"]', 'compat preview-full-toggle')
   assert.match(previewToggle, /position:\s*absolute\s*!important\s*;/)
   const previewToggleBefore = ruleBody(
@@ -164,14 +235,28 @@ test('WCAG 2.5.8 client compact controls expand hit areas without clipping and t
   assertCenteredHitArea(wizardCloseBefore, 'var\\(--zr-target-min,\\s*24px\\)', 'wizard close::before')
 
   const wizardLink = ruleBody(WIZARD_CSS, '[data-zen-remote="wizard"] .zr-wizard-link', 'wizard link')
-  assert.match(wizardLink, /display:\s*inline-flex\s*;/)
-  assert.match(wizardLink, /align-items:\s*center\s*;/)
-  assert.match(wizardLink, /min-height:\s*var\(--zr-target-min,\s*24px\)\s*;/)
+  assert.match(wizardLink, /position:\s*relative\s*;/)
+  assert.match(wizardLink, /padding:\s*0\s*;/)
+  assert.doesNotMatch(wizardLink, /display:\s*inline-flex/)
+  assert.doesNotMatch(wizardLink, /min-height\s*:/)
+  assert.doesNotMatch(wizardLink, /box-sizing\s*:/)
+  assertCenteredHitArea(
+    ruleBody(WIZARD_CSS, '[data-zen-remote="wizard"] .zr-wizard-link::before', 'wizard link::before'),
+    'var\\(--zr-target-min,\\s*24px\\)',
+    'wizard link::before',
+  )
 
   const settingsReset = ruleBody(SETTINGS_CSS, '[data-zen-remote="settings"] .zr-settings-reset', 'settings reset')
-  assert.match(settingsReset, /display:\s*inline-flex\s*;/)
-  assert.match(settingsReset, /align-items:\s*center\s*;/)
-  assert.match(settingsReset, /min-height:\s*var\(--zr-target-min,\s*24px\)\s*;/)
+  assert.match(settingsReset, /position:\s*relative\s*;/)
+  assert.match(settingsReset, /padding:\s*0\s*;/)
+  assert.doesNotMatch(settingsReset, /display:\s*inline-flex/)
+  assert.doesNotMatch(settingsReset, /min-height\s*:/)
+  assert.doesNotMatch(settingsReset, /box-sizing\s*:/)
+  assertCenteredHitArea(
+    ruleBody(SETTINGS_CSS, '[data-zen-remote="settings"] .zr-settings-reset::before', 'settings reset::before'),
+    'var\\(--zr-target-min,\\s*24px\\)',
+    'settings reset::before',
+  )
 
   const sharePreview = fs.readFileSync(path.join(root, 'src/client/share/share-preview.tsx'), 'utf8')
   const closeStyle = /const CLOSE_STYLE:\s*CSSProperties\s*=\s*\{([^}]*)\}/.exec(sharePreview)
