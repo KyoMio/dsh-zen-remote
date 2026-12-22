@@ -146,6 +146,21 @@ button {
   text-decoration: none;
 }
 
+.sr-only {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* 数据等宽：设备数、速率、字节数 */
 .mono {
   font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace;
@@ -452,6 +467,7 @@ button {
 /* ---------- 账号按钮（顶栏右侧唯一控件） ---------- */
 
 .account-button {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -615,6 +631,7 @@ button {
 }
 
 .login-brand-title {
+  margin: 0;
   font-size: 15px;
   font-weight: 600;
   color: var(--ink);
@@ -1117,6 +1134,28 @@ tr.device-row.is-paused .device-note {
 
 tr.device-row {
   cursor: pointer;
+}
+
+.row-trigger-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.row-trigger-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.row-trigger-btn .device-note {
+  display: block;
 }
 
 @media (hover: hover) {
@@ -1966,8 +2005,23 @@ html[data-theme='dark'] dialog.modal::backdrop {
 
 /* 容器查询：表格自身宽度 ≤680px 时折成卡片（不依赖视口断点，侧栏/分栏同样成立） */
 @container (max-width: 680px) {
+  .table-wrapper table {
+    position: relative;
+  }
+
   .table-wrapper thead {
-    display: none;
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
   }
 
   .table-wrapper table,
@@ -1994,6 +2048,7 @@ html[data-theme='dark'] dialog.modal::backdrop {
 
   .table-wrapper td::before {
     content: attr(data-label);
+    content: attr(data-label) / "";
     display: block;
     margin-bottom: 1px;
     font-size: 12px;
@@ -2366,9 +2421,23 @@ html[data-theme='dark'] dialog.modal::backdrop {
   }
 
   .brand-title,
-  .topbar-divider,
-  .account-button .account-email {
+  .topbar-divider {
     display: none;
+  }
+
+  .account-button .account-email {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
   }
 
   .net-switcher {
@@ -2405,13 +2474,28 @@ html[data-theme='dark'] dialog.modal::backdrop {
   }
 
   /* 表格变全宽单列卡片：tbody 落回 block，每条 tr 自己成一张两列网格卡片 */
+  .device-table {
+    position: relative;
+  }
+
   .device-table,
   .device-table tbody {
     display: block;
   }
 
   .device-table thead {
-    display: none;
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
   }
 
   .device-table tr.device-row,
@@ -2426,6 +2510,20 @@ html[data-theme='dark'] dialog.modal::backdrop {
   .device-table td {
     padding: 0;
     border-bottom: none;
+  }
+
+  .device-table td[data-label]:not(.device-cell-name)::before {
+    content: attr(data-label);
+    content: attr(data-label) / "";
+    display: block;
+    margin-bottom: 2px;
+    font-size: 11px;
+    color: var(--ink-3);
+  }
+
+  .device-table td.device-cell-status[data-label]::before,
+  .conn-table td.device-cell-latency[data-label]::before {
+    text-align: right;
   }
 
   /* 设备表：行 1 设备名 | 状态；行 2 连接汇总跨整行；行 3 延迟跨整行 */

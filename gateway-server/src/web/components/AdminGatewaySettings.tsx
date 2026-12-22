@@ -647,9 +647,9 @@ export function ApiKeySection(props: {
 
   return (
     <div>
-      <p className="section-title" style={{ margin: '0 0 6px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 6px' }}>
         {t('admin.apiKeyTitle')}
-      </p>
+      </h3>
       <p className="field-hint" style={{ margin: '0 0 12px' }}>
         {t('admin.apiKeyHint')}
       </p>
@@ -773,9 +773,9 @@ export function TlsCertSection(props: {
   if (tls === null) {
     return (
       <div>
-        <p className="section-title" style={{ margin: '0 0 8px' }}>
+        <h3 className="section-title" style={{ margin: '0 0 8px' }}>
           {t('admin.tlsSectionTitle')}
-        </p>
+        </h3>
         <p className="field-hint">{t('app.loading')}</p>
       </div>
     );
@@ -892,9 +892,9 @@ export function TlsCertSection(props: {
   return (
     <div>
       <div className="tls-status-head">
-        <p className="section-title" style={{ margin: 0 }}>
+        <h3 className="section-title" style={{ margin: 0 }}>
           {t('admin.tlsSectionTitle')}
-        </p>
+        </h3>
         <span className="admin-status-pill">
           <span className={tls.tlsActive ? 'dot ok' : 'dot muted'} aria-hidden="true" />
           {t(tls.tlsActive ? 'admin.tlsStateOn' : 'admin.tlsStateOff')}
@@ -1182,9 +1182,9 @@ export function SmtpSettingsSection(props: {
   const { t, client, settings, onSettingsChanged } = props;
   return (
     <div>
-      <p className="section-title" style={{ margin: '0 0 10px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 10px' }}>
         {t('admin.smtpTitle')}
-      </p>
+      </h3>
       <SmtpForm t={t} client={client} settings={settings} onSettingsChanged={onSettingsChanged} />
       <div className="menu-sep" style={{ margin: '16px 0 14px' }} aria-hidden="true" />
       <SmtpTestForm t={t} client={client} settings={settings} />
@@ -1279,9 +1279,9 @@ export function UpdateSettingsSection(props: {
 
   return (
     <div>
-      <p className="section-title" style={{ margin: '0 0 10px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 10px' }}>
         {t('admin.updateSectionTitle')}
-      </p>
+      </h3>
       <div className="setting-form">
         <dl className="meta-grid update-meta-grid">
           <div className="meta-item">
@@ -1537,9 +1537,9 @@ export function PwaTunnelSection(props: {
 
   return (
     <div>
-      <p className="section-title" style={{ margin: '0 0 6px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 6px' }}>
         {t('admin.pwaSectionTitle')}
-      </p>
+      </h3>
       <p className="field-hint" style={{ margin: '0 0 12px' }}>
         {t('admin.pwaSectionDesc')}{' '}
         <a href={tutorialUrl} target="_blank" rel="noreferrer">

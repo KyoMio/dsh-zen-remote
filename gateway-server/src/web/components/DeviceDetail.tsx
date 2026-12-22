@@ -9,7 +9,6 @@
 // PATCH /api/v1/networks/:id/members/:nodeId（App 接线；未传时只读展示）；
 // 裸 Unicode 箭头（‹ ›）统一换成 Icons.tsx 的 1.5px 细线 ChevronIcon。
 import { useEffect, useId, useState } from 'react';
-import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 
 import type { Locale, LocaleKey, TranslateFn } from '../i18n/locales';
 import {
@@ -26,6 +25,15 @@ import {
 } from '../format';
 import { ChevronIcon, EditIcon } from './Icons';
 import { PwaMobileCard } from './PwaMobileCard';
+import {
+  AccessibleTable,
+  AccessibleTbody,
+  AccessibleTd,
+  AccessibleTh,
+  AccessibleThead,
+  AccessibleTr,
+  handleTableRowPointerClick,
+} from './AccessibleTable';
 import type {
   DevicePwaGrantResult,
   MemberAction,
@@ -165,13 +173,6 @@ export function DeviceDetail(props: DeviceDetailProps) {
     }
   };
 
-  const openByKey = (event: ReactKeyboardEvent<HTMLTableRowElement>, nodeId: string): void => {
-    if (event.key === 'Enter' || event.key === ' ') {
-      event.preventDefault();
-      onSelectDevice(nodeId);
-    }
-  };
-
   return (
     <section className="device-detail">
       <button type="button" className="back-link" onClick={onBack}>
@@ -218,7 +219,7 @@ export function DeviceDetail(props: DeviceDetailProps) {
               </button>
             </div>
           ) : (
-            <h2 className="detail-name">{displayName(member, t)}</h2>
+            <h1 className="detail-name">{displayName(member, t)}</h1>
           )}
           <span className="status-inline">
             <span className="dot-row">
@@ -382,60 +383,68 @@ export function DeviceDetail(props: DeviceDetailProps) {
         />
       )}
 
-      <h3 className="section-title">{t('devices.connectionsTitle')}</h3>
+      <h2 className="section-title">{t('devices.connectionsTitle')}</h2>
       {rows.length === 0 ? (
         <p className="empty-hint">{t('devices.emptyHint')}</p>
       ) : (
-        <table className="device-table conn-table">
-          <thead>
-            <tr>
-              <th scope="col">{t('network.devices')}</th>
-              <th scope="col">{t('devices.path')}</th>
-              <th scope="col">{t('devices.reason')}</th>
-              <th scope="col" className="mono-col">
+        <AccessibleTable className="device-table conn-table">
+          <AccessibleThead>
+            <AccessibleTr>
+              <AccessibleTh scope="col">{t('network.devices')}</AccessibleTh>
+              <AccessibleTh scope="col">{t('devices.path')}</AccessibleTh>
+              <AccessibleTh scope="col">{t('devices.reason')}</AccessibleTh>
+              <AccessibleTh scope="col" className="mono-col">
                 {t('devices.latency')}
-              </th>
-              <th scope="col" aria-hidden="true" />
-            </tr>
-          </thead>
-          <tbody>
+              </AccessibleTh>
+              <AccessibleTh scope="col" aria-hidden="true" />
+            </AccessibleTr>
+          </AccessibleThead>
+          <AccessibleTbody onClick={(event) => handleTableRowPointerClick(event, onSelectDevice)}>
             {rows.map((row) => {
               const peerStatus = memberStatusView(row.other.status, row.other.online, t);
               return (
-                <tr
+                <AccessibleTr
                   key={row.other.nodeId}
+                  data-device-id={row.other.nodeId}
                   className="device-row"
-                  tabIndex={0}
-                  aria-label={`${displayName(row.other, t)} (${peerStatus.word}) — ${row.kindWord}`}
-                  onClick={() => onSelectDevice(row.other.nodeId)}
-                  onKeyDown={(event) => openByKey(event, row.other.nodeId)}
                 >
-                  <td className="device-cell-name">
-                    <div className="device-name-row">
-                      <span className="device-name">{displayName(row.other, t)}</span>
-                      <span className="dot-row peer-live-status">
-                        <span className={`dot ${peerStatus.dot}`} aria-hidden="true" />
-                        {peerStatus.word}
+                  <AccessibleTd className="device-cell-name" data-label={t('network.devices')}>
+                    <button
+                      type="button"
+                      className="row-trigger-btn"
+                      aria-label={`${displayName(row.other, t)} (${peerStatus.word}) — ${row.kindWord}`}
+                      onClick={() => onSelectDevice(row.other.nodeId)}
+                    >
+                      <span className="device-name-row">
+                        <span className="device-name">{displayName(row.other, t)}</span>
+                        <span className="dot-row peer-live-status">
+                          <span className={`dot ${peerStatus.dot}`} aria-hidden="true" />
+                          {peerStatus.word}
+                        </span>
                       </span>
-                    </div>
-                    {row.other.note !== null && <div className="device-note">{row.other.note}</div>}
-                  </td>
-                  <td className="conn-kind-cell">
+                      {row.other.note !== null && <span className="device-note">{row.other.note}</span>}
+                    </button>
+                  </AccessibleTd>
+                  <AccessibleTd className="conn-kind-cell" data-label={t('devices.path')}>
                     <div className="conn-kind">
                       <span className={`dot ${row.dot}`} aria-hidden="true" />
                       {row.kindWord}
                     </div>
-                  </td>
-                  <td className="conn-reason">{row.reason}</td>
-                  <td className="device-cell-latency mono">{row.latency}</td>
-                  <td className="row-arrow" aria-hidden="true">
+                  </AccessibleTd>
+                  <AccessibleTd className="conn-reason" data-label={t('devices.reason')}>
+                    {row.reason}
+                  </AccessibleTd>
+                  <AccessibleTd className="device-cell-latency mono" data-label={t('devices.latency')}>
+                    {row.latency}
+                  </AccessibleTd>
+                  <AccessibleTd className="row-arrow" aria-hidden="true">
                     <ChevronIcon direction="right" size={14} />
-                  </td>
-                </tr>
+                  </AccessibleTd>
+                </AccessibleTr>
               );
             })}
-          </tbody>
-        </table>
+          </AccessibleTbody>
+        </AccessibleTable>
       )}
     </section>
   );
