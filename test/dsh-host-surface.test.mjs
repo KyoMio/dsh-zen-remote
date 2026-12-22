@@ -136,6 +136,29 @@ test('L1: snapshot fallback loads appAsarPath=null and cross-checks node_modules
   assert.equal(fallback.crossCheck.checks.find((check) => check.id === 'conversation-core-slots').ok, true);
 });
 
+test('L1: package.json @deepseek-ai/dsh-* devDependencies match snapshot dshVersion', () => {
+  const snapshot = JSON.parse(readFileSync(snapshotPath, 'utf8'));
+  const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
+  assert.equal(typeof snapshot.dshVersion, 'string', 'snapshot dshVersion must be a string');
+  assert.ok(snapshot.dshVersion.length > 0, 'snapshot dshVersion must be non-empty');
+
+  const dshDevDeps = Object.entries(pkg.devDependencies ?? {})
+    .filter(([name]) => name.startsWith('@deepseek-ai/dsh-'))
+    .sort(([a], [b]) => a.localeCompare(b));
+
+  assert.ok(dshDevDeps.length > 0, 'package.json devDependencies must include @deepseek-ai/dsh-* packages');
+
+  const mismatches = dshDevDeps
+    .filter(([, version]) => version !== snapshot.dshVersion)
+    .map(([name, version]) => `${name}: ${version} !== ${snapshot.dshVersion}`);
+
+  assert.deepEqual(
+    mismatches,
+    [],
+    `all @deepseek-ai/dsh-* devDependencies must match test/fixtures/dsh-host-surface.json dshVersion (${snapshot.dshVersion}):\n${mismatches.join('\n')}`,
+  );
+});
+
 test('L1: requireAppAsar refuses the snapshot+node_modules fallback', () => {
   assert.throws(
     () => extractDshHostSurface({ requireAppAsar: true, appAsarPath: null, repoRoot }),

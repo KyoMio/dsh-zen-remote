@@ -36,11 +36,16 @@ interface NavState { dshNav: number }
 
 let stack: HistoryLayer[] = []
 let wired = false
+let pendingTargetDepth: number | null = null
 
 function depthOf(state: unknown): number {
   if (typeof state !== 'object' || state === null) return 0
   const depth = (state as Partial<NavState>).dshNav
   return typeof depth === 'number' ? depth : 0
+}
+
+function effectiveDepth(): number {
+  return pendingTargetDepth === null ? stack.length : Math.min(stack.length, pendingTargetDepth)
 }
 
 /**
@@ -57,6 +62,9 @@ function onPopState(event: PopStateEvent): void {
     } catch {
     }
   }
+  if (pendingTargetDepth !== null && (target <= pendingTargetDepth || stack.length <= pendingTargetDepth)) {
+    pendingTargetDepth = null
+  }
 }
 
 function wire(): void {
@@ -67,22 +75,68 @@ function wire(): void {
 
 export function pushLayer(layer: HistoryLayer): void {
   wire()
-  if (stack.some((entry) => entry.id === layer.id)) return
+  const existing = stack.findIndex((entry) => entry.id === layer.id)
+  if (existing >= 0) {
+    stack[existing] = layer
+    return
+  }
   stack.push(layer)
+  pendingTargetDepth = null
   history.pushState({ dshNav: stack.length } satisfies NavState, '', location.href)
 }
 
 export function popLayer(id: string): void {
   const index = stack.findIndex((entry) => entry.id === id)
   if (index < 0) return
-  if (index === stack.length - 1) {
+  const currentEffective = effectiveDepth()
+  if (index >= currentEffective) return
+  const delta = currentEffective - index
+  pendingTargetDepth = index
+  if (delta === 1) {
     history.back()
     return
   }
+  if (typeof history.go === 'function') {
+    history.go(-delta)
+    return
+  }
+  pendingTargetDepth = null
   const [layer] = stack.splice(index, 1)
   try {
     layer?.close()
   } catch {
+  }
+}
+
+/**
+ * Atomically rewind the stack to just below `id` (closing `id` and every
+ * layer above it). A single `history.go(-delta)` lets the browser deliver
+ * one popstate landing below all of them, so no child layer can be stranded
+ * between a synchronous splice and a delayed popstate. Environments without
+ * `history.go` fall back to closing the layers top-down synchronously.
+ */
+export function unwindFromLayer(id: string): void {
+  const index = stack.findIndex((entry) => entry.id === id)
+  if (index < 0) return
+  const currentEffective = effectiveDepth()
+  if (index >= currentEffective) return
+  const delta = currentEffective - index
+  pendingTargetDepth = index
+  if (delta === 1) {
+    history.back()
+    return
+  }
+  if (typeof history.go === 'function') {
+    history.go(-delta)
+    return
+  }
+  pendingTargetDepth = null
+  while (stack.length > index) {
+    const layer = stack.pop()
+    try {
+      layer?.close()
+    } catch {
+    }
   }
 }
 
@@ -96,4 +150,5 @@ export function layerDepth(): number {
 
 export function resetLayers(): void {
   stack = []
+  pendingTargetDepth = null
 }

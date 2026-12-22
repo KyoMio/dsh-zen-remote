@@ -558,6 +558,10 @@ test('host and peer refuse DSH browser delegation before dispatch only for gatew
       await check(url, {}, false)
     }
     await check('/api/remoteConnection/create', { 'x-zen-remote-via': '' }, true)
+    // PR #146: adapter-declared viaGatewayRefusals reach the wired listener.
+    await check('/sidebar/api/open.external', via, true)
+    await check('/sidebar/api/open.external', {}, false)
+    await check('/sidebar/api/open.external', via, false, 'GET')
     for (const url of [
       '/api/remoteConnection/status', '/api/session/list', '/api/remoteConnectionOther/create', '/api/remoteAccess/follow',
       '/_dsh/zen-remote/admin/shares', '/?handoff=ok', '/plugins/??client.js&rev=123',

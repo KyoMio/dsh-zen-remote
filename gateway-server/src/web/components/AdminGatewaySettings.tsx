@@ -13,6 +13,7 @@ import { useEffect, useState } from 'react';
 import type { ChangeEvent, FormEvent } from 'react';
 
 import { copyTextToClipboard } from '../clipboard';
+import { FormError } from './LiveRegion';
 import { ConsoleApiError } from '../store/console-store';
 import type {
   AdminSettingsData,
@@ -30,6 +31,7 @@ import type {
 import { adminErrorToKey, readLocale } from './AdminView';
 import type { LocaleKey, TranslateFn } from '../i18n/locales';
 import { EyeIcon, EyeOffIcon } from './Icons';
+import { FormField } from './FormField';
 import { Modal } from './Modal';
 import { OneTimeSecret } from './AdminUsersGroups';
 
@@ -118,32 +120,40 @@ export function HotConfigForm(props: {
       }}
     >
       <div className="modal-body">
-        <div className="field">
-          <label className="field-label" htmlFor="admin-public-url" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            {t('admin.publicUrl')}
-            {/* env 覆盖只读提示：当前生效值来自环境变量，控制台留空即回退该值 */}
-            {settings.publicUrl === null && runtime?.publicUrlSource === 'env' && (
-              <span className="badge">{t('admin.masterKeyFromEnv')}</span>
-            )}
-          </label>
-          <input
-            id="admin-public-url"
-            className="input mono"
-            type="url"
-            spellCheck={false}
-            autoCapitalize="none"
-            placeholder="https://gw.example.com"
-            value={publicUrlDraft}
-            onChange={(e) => {
-              setPublicUrlDraft(e.target.value);
-              setSaved(false);
-            }}
-          />
-          <p className="field-hint">{t('admin.publicUrlHint')}</p>
-          {settings.publicUrl === null && runtime !== null && (
-            <p className="field-hint">{t('admin.publicUrlFallback', { url: runtime.publicUrlEffective === '' ? '—' : runtime.publicUrlEffective })}</p>
+        <FormField
+          id="admin-public-url"
+          label={
+            <>
+              {t('admin.publicUrl')}
+              {settings.publicUrl === null && runtime?.publicUrlSource === 'env' && (
+                <span className="badge">{t('admin.masterKeyFromEnv')}</span>
+              )}
+            </>
+          }
+          labelStyle={{ display: 'flex', alignItems: 'center', gap: 6 }}
+          hints={[
+            t('admin.publicUrlHint'),
+            settings.publicUrl === null && runtime !== null
+              ? t('admin.publicUrlFallback', { url: runtime.publicUrlEffective === '' ? '—' : runtime.publicUrlEffective })
+              : null,
+          ]}
+        >
+          {(fieldProps) => (
+            <input
+              {...fieldProps}
+              className="input mono"
+              type="url"
+              spellCheck={false}
+              autoCapitalize="none"
+              placeholder="https://gw.example.com"
+              value={publicUrlDraft}
+              onChange={(e) => {
+                setPublicUrlDraft(e.target.value);
+                setSaved(false);
+              }}
+            />
           )}
-        </div>
+        </FormField>
 
         <div className="setting-row">
           <span id="admin-allow-signup-label">{t('admin.allowSignup')}</span>
@@ -187,50 +197,48 @@ export function HotConfigForm(props: {
         )}
 
         {groups.length > 0 && (
-          <div className="field">
-            <label className="field-label" htmlFor="admin-default-group">
-              {t('admin.newUserDefaultGroup')}
-            </label>
-            <select
-              id="admin-default-group"
-              className="input"
-              value={defaultGroupId}
-              onChange={(e) => {
-                setDefaultGroupId(e.target.value);
-                setSaved(false);
-              }}
-            >
-              {groups.map((group) => (
-                <option key={group.id} value={group.id}>
-                  {group.name}
-                  {group.isDefault ? ` · ${t('admin.defaultGroupTag')}` : ''}
-                </option>
-              ))}
-            </select>
-          </div>
+          <FormField id="admin-default-group" label={t('admin.newUserDefaultGroup')}>
+            {(fieldProps) => (
+              <select
+                {...fieldProps}
+                className="input"
+                value={defaultGroupId}
+                onChange={(e) => {
+                  setDefaultGroupId(e.target.value);
+                  setSaved(false);
+                }}
+              >
+                {groups.map((group) => (
+                  <option key={group.id} value={group.id}>
+                    {group.name}
+                    {group.isDefault ? ` · ${t('admin.defaultGroupTag')}` : ''}
+                  </option>
+                ))}
+              </select>
+            )}
+          </FormField>
         )}
 
-        <div className="field">
-          <label className="field-label" htmlFor="admin-session-ttl">
-            {t('admin.sessionTtlDays')}
-          </label>
-          <input
-            id="admin-session-ttl"
-            className="input input-narrow mono"
-            type="number"
-            required
-            min={1}
-            max={90}
-            step={1}
-            value={ttlDraft}
-            onChange={(e) => {
-              setTtlDraft(e.target.value);
-              setSaved(false);
-            }}
-          />
-        </div>
+        <FormField id="admin-session-ttl" label={t('admin.sessionTtlDays')}>
+          {(fieldProps) => (
+            <input
+              {...fieldProps}
+              className="input input-narrow mono"
+              type="number"
+              required
+              min={1}
+              max={90}
+              step={1}
+              value={ttlDraft}
+              onChange={(e) => {
+                setTtlDraft(e.target.value);
+                setSaved(false);
+              }}
+            />
+          )}
+        </FormField>
 
-        {errorKey !== null && <p className="form-error">{t(errorKey)}</p>}
+        <FormError>{errorKey !== null ? t(errorKey) : null}</FormError>
         <div className="modal-foot">
           {saved && errorKey === null && (
             <p className="form-status-ok" role="status">
@@ -394,50 +402,52 @@ function SmtpForm(props: {
               }}
             />
           </div>
-          <div className="field">
-            <label className="field-label" htmlFor="admin-smtp-password">
-              {t('admin.smtpPassword')}
-            </label>
-            <div style={{ position: 'relative' }}>
-              <input
-                id="admin-smtp-password"
-                className="input"
-                type={passwordVisible ? 'text' : 'password'}
-                autoComplete="new-password"
-                placeholder={smtp.hasPassword ? t('admin.smtpPasswordKeep') : undefined}
-                value={password}
-                onChange={(e) => {
-                  setPassword(e.target.value);
-                  setSaved(false);
-                }}
-                style={{ paddingRight: 36 }}
-              />
-              <button
-                type="button"
-                aria-pressed={passwordVisible}
-                aria-label={passwordVisible ? t('auth.passwordHide') : t('auth.passwordShow')}
-                title={passwordVisible ? t('auth.passwordHide') : t('auth.passwordShow')}
-                onClick={() => setPasswordVisible((v) => !v)}
-                style={{
-                  position: 'absolute',
-                  right: 3,
-                  top: 3,
-                  width: 28,
-                  height: 28,
-                  padding: 0,
-                  border: 'none',
-                  background: 'none',
-                  color: 'var(--ink-3)',
-                  cursor: 'pointer',
-                  display: 'grid',
-                  placeItems: 'center',
-                }}
-              >
-                {passwordVisible ? <EyeOffIcon /> : <EyeIcon />}
-              </button>
-            </div>
-            {smtp.hasPassword && <p className="field-hint">{t('admin.smtpPasswordKeep')}</p>}
-          </div>
+          <FormField
+            id="admin-smtp-password"
+            label={t('admin.smtpPassword')}
+            hint={smtp.hasPassword ? t('admin.smtpPasswordKeep') : undefined}
+          >
+            {(fieldProps) => (
+              <div style={{ position: 'relative' }}>
+                <input
+                  {...fieldProps}
+                  className="input"
+                  type={passwordVisible ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  placeholder={smtp.hasPassword ? t('admin.smtpPasswordKeep') : undefined}
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    setSaved(false);
+                  }}
+                  style={{ paddingRight: 36 }}
+                />
+                <button
+                  type="button"
+                  aria-pressed={passwordVisible}
+                  aria-label={t('auth.passwordShow')}
+                  title={t('auth.passwordShow')}
+                  onClick={() => setPasswordVisible((v) => !v)}
+                  style={{
+                    position: 'absolute',
+                    right: 3,
+                    top: 3,
+                    width: 28,
+                    height: 28,
+                    padding: 0,
+                    border: 'none',
+                    background: 'none',
+                    color: 'var(--ink-3)',
+                    cursor: 'pointer',
+                    display: 'grid',
+                    placeItems: 'center',
+                  }}
+                >
+                  {passwordVisible ? <EyeOffIcon /> : <EyeIcon />}
+                </button>
+              </div>
+            )}
+          </FormField>
         </div>
 
         <div className="field-grid">
@@ -496,7 +506,7 @@ function SmtpForm(props: {
           </button>
         </div>
 
-        {errorKey !== null && <p className="form-error">{t(errorKey)}</p>}
+        <FormError>{errorKey !== null ? t(errorKey) : null}</FormError>
         <div className="modal-foot">
           {saved && errorKey === null && (
             <p className="form-status-ok" role="status">
@@ -647,9 +657,9 @@ export function ApiKeySection(props: {
 
   return (
     <div>
-      <p className="section-title" style={{ margin: '0 0 6px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 6px' }}>
         {t('admin.apiKeyTitle')}
-      </p>
+      </h3>
       <p className="field-hint" style={{ margin: '0 0 12px' }}>
         {t('admin.apiKeyHint')}
       </p>
@@ -773,9 +783,9 @@ export function TlsCertSection(props: {
   if (tls === null) {
     return (
       <div>
-        <p className="section-title" style={{ margin: '0 0 8px' }}>
+        <h3 className="section-title" style={{ margin: '0 0 8px' }}>
           {t('admin.tlsSectionTitle')}
-        </p>
+        </h3>
         <p className="field-hint">{t('app.loading')}</p>
       </div>
     );
@@ -892,9 +902,9 @@ export function TlsCertSection(props: {
   return (
     <div>
       <div className="tls-status-head">
-        <p className="section-title" style={{ margin: 0 }}>
+        <h3 className="section-title" style={{ margin: 0 }}>
           {t('admin.tlsSectionTitle')}
-        </p>
+        </h3>
         <span className="admin-status-pill">
           <span className={tls.tlsActive ? 'dot ok' : 'dot muted'} aria-hidden="true" />
           {t(tls.tlsActive ? 'admin.tlsStateOn' : 'admin.tlsStateOff')}
@@ -1039,7 +1049,7 @@ export function TlsCertSection(props: {
         </div>
 
         {tls.availableFiles.length === 0 && <p className="field-hint">{t('admin.tlsNoFilesHint')}</p>}
-        {selectErrorKey !== null && <p className="form-error">{t(selectErrorKey)}</p>}
+        <FormError>{selectErrorKey !== null ? t(selectErrorKey) : null}</FormError>
         <div className="tls-actions-row">
           {selectStatusText !== null && selectErrorKey === null && (
             <p className="form-status-ok" role="status">
@@ -1144,7 +1154,7 @@ export function TlsCertSection(props: {
           />
         </div>
 
-        {uploadErrorKey !== null && <p className="form-error">{t(uploadErrorKey)}</p>}
+        <FormError>{uploadErrorKey !== null ? t(uploadErrorKey) : null}</FormError>
         <div className="tls-actions-row">
           {uploadStatusText !== null && uploadErrorKey === null && (
             <p className="form-status-ok" role="status">
@@ -1182,9 +1192,9 @@ export function SmtpSettingsSection(props: {
   const { t, client, settings, onSettingsChanged } = props;
   return (
     <div>
-      <p className="section-title" style={{ margin: '0 0 10px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 10px' }}>
         {t('admin.smtpTitle')}
-      </p>
+      </h3>
       <SmtpForm t={t} client={client} settings={settings} onSettingsChanged={onSettingsChanged} />
       <div className="menu-sep" style={{ margin: '16px 0 14px' }} aria-hidden="true" />
       <SmtpTestForm t={t} client={client} settings={settings} />
@@ -1279,9 +1289,9 @@ export function UpdateSettingsSection(props: {
 
   return (
     <div>
-      <p className="section-title" style={{ margin: '0 0 10px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 10px' }}>
         {t('admin.updateSectionTitle')}
-      </p>
+      </h3>
       <div className="setting-form">
         <dl className="meta-grid update-meta-grid">
           <div className="meta-item">
@@ -1356,10 +1366,10 @@ export function UpdateSettingsSection(props: {
           </span>
         </div>
 
-        {updateView?.lastCheckError && (
-          <p className="form-error">{t('admin.updateCheckFailed', { reason: updateView.lastCheckError })}</p>
-        )}
-        {errorText !== null && <p className="form-error">{errorText}</p>}
+        <FormError>
+          {updateView?.lastCheckError ? t('admin.updateCheckFailed', { reason: updateView.lastCheckError }) : null}
+        </FormError>
+        <FormError>{errorText}</FormError>
 
         {summary !== null && !summary.updateAvailable && updateView?.lastCheckedAt && !updateView.lastCheckError && (
           <p className="form-status-ok" role="status">
@@ -1537,9 +1547,9 @@ export function PwaTunnelSection(props: {
 
   return (
     <div>
-      <p className="section-title" style={{ margin: '0 0 6px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 6px' }}>
         {t('admin.pwaSectionTitle')}
-      </p>
+      </h3>
       <p className="field-hint" style={{ margin: '0 0 12px' }}>
         {t('admin.pwaSectionDesc')}{' '}
         <a href={tutorialUrl} target="_blank" rel="noreferrer">
@@ -1691,7 +1701,7 @@ export function PwaTunnelSection(props: {
             </button>
           </div>
 
-          {saveErrorKey !== null && <p className="form-error">{t(saveErrorKey)}</p>}
+          <FormError>{saveErrorKey !== null ? t(saveErrorKey) : null}</FormError>
           {verifyFeedback !== null && (
             <p className={verifyFeedback.ok ? 'form-status-ok' : 'form-error'} role="status">
               {verifyFeedback.text}

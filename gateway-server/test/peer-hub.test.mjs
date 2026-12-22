@@ -9,6 +9,8 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import net from 'node:net';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { createGatewayApiServer } from '../dist/server.js';
 import { SqliteStore } from '../dist/store/sqlite-store.js';
@@ -22,6 +24,11 @@ import { UdpStunService } from '../dist/peer-hub/udp-stun.js';
 import { PeerWsHub } from '../dist/peer-hub/ws-hub.js';
 import WebSocket from 'ws';
 import { ADMIN_EMAIL, ADMIN_PASSWORD, TENANT_EMAIL, TENANT_HASH, TENANT_PASSWORD, seedSession, waitFor } from './helpers/fixtures.mjs';
+
+const pluginLib = process.env.ZR_TEST_PLUGIN_LIB === undefined
+  ? new URL('../../lib/', import.meta.url)
+  : pathToFileURL(path.resolve(process.env.ZR_TEST_PLUGIN_LIB) + path.sep);
+const { classifyPunchEndpoint } = await import(new URL('peer/punch.js', pluginLib).href);
 
 // ---------------------------------------------------------------- 节点身份（与 src/peer/crypto.ts 同一套自证明方案）
 
@@ -155,6 +162,22 @@ function wsSilence(ws, ms = 80) {
   });
 }
 
+/** 等待一次 WS ping/pong 往返：TCP 顺序保证此前发送的帧已先到达，返回后可检查队列是否为空。 */
+function wsPongBarrier(ws) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      ws.off('pong', onPong);
+      reject(new Error('ws pong timeout'));
+    }, 2000);
+    const onPong = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    ws.once('pong', onPong);
+    ws.ping();
+  });
+}
+
 function wsClosed(ws, { timeoutMs = 2000 } = {}) {
   return new Promise((resolve, reject) => {
     if (ws.__closed) { resolve(); return; } // close 可能已在上一拍同步触发过
@@ -222,7 +245,7 @@ async function udpSocket() {
   });
 }
 
-function udpProbe(sock, port, node, { networkId, nonce = 'aa01', timestamp = Date.now(), signIt = true } = {}) {
+function udpProbe(sock, port, node, { networkId, nonce = 'aa01', timestamp = Date.now(), signIt = true, host = '127.0.0.1' } = {}) {
   const msg = {
     type: 'stun-probe',
     networkId,
@@ -232,7 +255,7 @@ function udpProbe(sock, port, node, { networkId, nonce = 'aa01', timestamp = Dat
     timestamp,
     signatureHex: signIt ? edSign(node.privateKeyHex, node.publicKeyHex, stunMessage(networkId, node.nodeId, nonce, timestamp)) : 'ff'.repeat(64),
   };
-  sock.send(Buffer.from(JSON.stringify(msg)), port, '127.0.0.1');
+  sock.send(Buffer.from(JSON.stringify(msg)), port, host);
 }
 
 function udpRecv(sock, { timeoutMs = 800 } = {}) {
@@ -515,7 +538,7 @@ async function startGateway(opts = {}) {
     primaryPort: 0,
     // PC-02: stunAltDisabled=true 模拟配置层 udpAltPort=0（组合根映射成 null）
     altPort: opts.stunAltDisabled ? null : 0,
-    host: '127.0.0.1',
+    host: opts.stunHost ?? '127.0.0.1',
     // PC-02: 缩短主/辅配对窗口，测「分类保留」不必等默认 10s
     ...(opts.stunWindowMs !== undefined ? { windowMs: opts.stunWindowMs } : {}),
     // 与生产组合根（main.ts）同款：准入绑定当前连接 token，代次守卫可测
@@ -523,11 +546,26 @@ async function startGateway(opts = {}) {
     lanEndpointsLookup: (networkId, nodeId) => hub.getLanEndpoints(networkId, nodeId),
     onNatDetected: (rec) => { natRecords.push(rec); hub.applyNatObservation(rec); },
   });
-  const udp = await stun.bind();
-
+  let udp;
+  let admin;
+  let tenant;
+  try {
+    udp = await stun.bind();
+    admin = await seedSession(store, { email: ADMIN_EMAIL, role: 'admin' });
+    tenant = await seedSession(store, { email: TENANT_EMAIL, role: 'user' });
+  } catch (error) {
+    await hub.close().catch(() => {});
+    await stun.close().catch(() => {});
+    await new Promise((resolve) => {
+      server.closeIdleConnections?.();
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    });
+    await relayMeter?.close().catch(() => {});
+    await store.close().catch(() => {});
+    throw error;
+  }
   const base = `http://127.0.0.1:${server.address().port}`;
-  const admin = await seedSession(store, { email: ADMIN_EMAIL, role: 'admin' });
-  const tenant = await seedSession(store, { email: TENANT_EMAIL, role: 'user' });
   const adminCookie = admin.cookie;
   const tenantCookie = tenant.cookie;
 
@@ -1280,11 +1318,11 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
     const socks = [];
     const mkSock = async () => { const sock = await udpSocket(); socks.push(sock); return sock; };
     try {
-      const { net, a, b, wsB } = await setupPair(gw);
+      const { net, a, b, wsA, wsB } = await setupPair(gw);
       const { primaryPort, altPort } = gw.udp;
 
-      // PC-02 时序：主口先到 → 立即补发携带反射端点的坐标（natType unknown，
-      // 辅口尚未配对）；辅口随后到达完成 cone 分类 → natType 变化触发补发
+      // PC-02 时序：主口先到 → 立即向同伴与本端双向补发携带反射端点的坐标（natType unknown，
+      // 辅口尚未配对）；辅口随后到达完成 cone 分类 → natType 变化触发双向补发
       const s1 = await mkSock();
       const p1 = s1.address().port;
       udpProbe(s1, primaryPort, a, { networkId: net.id, nonce: 'aa01' });
@@ -1295,6 +1333,13 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       assert.equal(punchUnknown.publicKeyHex, a.publicKeyHex, '补发打洞坐标必须携带对端公钥');
       assert.equal(punchUnknown.reflexiveEndpoint, `127.0.0.1:${p1}`);
       assert.equal(punchUnknown.natType, 'unknown', '主口观察必须先行发布（辅口未配对 → unknown）');
+      assert.equal(punchUnknown.startAfterMs, 20);
+      const punchAtA = await wsJson(wsA);
+      assert.equal(punchAtA.type, 'punch-coordinate');
+      assert.equal(punchAtA.peerNodeId, b.nodeId);
+      assert.equal(punchAtA.publicKeyHex, b.publicKeyHex);
+      assert.equal(punchAtA.reflexiveEndpoint, null);
+      assert.equal(punchAtA.startAfterMs, punchUnknown.startAfterMs, '双向补发必须携带一致的 startAfterMs');
       udpProbe(s1, altPort, a, { networkId: net.id, nonce: 'aa02' });
       await udpRecv(s1);
       assert.equal(gw.natRecords.at(-1).natType, 'cone', '辅口配对完成 cone 分类');
@@ -1304,7 +1349,13 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       assert.equal(punchCone.reflexiveEndpoint, `127.0.0.1:${p1}`);
       assert.equal(punchCone.natType, 'cone');
       assert.equal(punchCone.portDelta, undefined);
-      await wsSilence(wsB, 150);
+      const punchAtACone = await wsJson(wsA);
+      assert.equal(punchAtACone.type, 'punch-coordinate');
+      assert.equal(punchAtACone.peerNodeId, b.nodeId);
+      assert.equal(punchAtACone.startAfterMs, punchCone.startAfterMs);
+      await Promise.all([wsPongBarrier(wsB), wsPongBarrier(wsA)]);
+      assert.equal(wsB.__textQueue.length + wsB.__binaryQueue.length, 0, '无后续变化 → 不重复补发');
+      assert.equal(wsA.__textQueue.length + wsA.__binaryQueue.length, 0, '本端同样不再重复补发');
 
       // 反射端点变化（主口换新源端口）→ 再补发一次携带新端点；路由端点以
       // 主口观察为准。round-1 的槽位还在 10s 窗口内：s2 的 primary 探测先与
@@ -1327,6 +1378,12 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       await udpRecv(s3);
       assert.equal(gw.natRecords.at(-1).reflexivePort, p2, '辅口配对发布的反射端点也以主口观察为准');
       assert.equal(gw.natRecords.at(-1).portDelta, p3 - p2);
+      const punchAtA2 = await wsJson(wsA);
+      assert.equal(punchAtA2.type, 'punch-coordinate');
+      assert.equal(punchAtA2.peerNodeId, b.nodeId);
+      assert.equal(punchAtA2.publicKeyHex, b.publicKeyHex);
+      assert.equal(punchAtA2.reflexiveEndpoint, null);
+      assert.equal(punchAtA2.startAfterMs, punchSym1.startAfterMs, '端点变化时双向补发携带一致 startAfterMs');
       if (p3 !== p1) {
         const punchSym2 = await wsJson(wsB);
         assert.equal(punchSym2.type, 'punch-coordinate');
@@ -1334,8 +1391,14 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
         assert.equal(punchSym2.reflexiveEndpoint, `127.0.0.1:${p2}`);
         assert.equal(punchSym2.natType, 'symmetric');
         assert.equal(punchSym2.portDelta, p3 - p2);
+        const punchAtA3 = await wsJson(wsA);
+        assert.equal(punchAtA3.type, 'punch-coordinate');
+        assert.equal(punchAtA3.peerNodeId, b.nodeId);
+        assert.equal(punchAtA3.startAfterMs, punchSym2.startAfterMs, '步长变化时双向补发携带一致 startAfterMs');
       }
-      await wsSilence(wsB, 150);
+      await Promise.all([wsPongBarrier(wsB), wsPongBarrier(wsA)]);
+      assert.equal(wsB.__textQueue.length + wsB.__binaryQueue.length, 0, '端点与步长不变时不重复补发');
+      assert.equal(wsA.__textQueue.length + wsA.__binaryQueue.length, 0, '本端同样不再重复补发');
     } finally {
       for (const sock of socks.splice(0)) sock.close();
       await gw.close();
@@ -1611,6 +1674,61 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       for (const sock of socks.splice(0)) sock.close();
       await gw.close();
     }
+  });
+
+  test('IPv6 JSON stun-probe → ws-hub brackets reflexiveEndpoint and the peer layer parses it', async (t) => {
+    const sock = dgram.createSocket({ type: 'udp6', ipv6Only: true });
+    t.after(() => {
+      try { sock.close(); } catch {}
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        sock.once('error', reject);
+        sock.bind(0, '::1', () => {
+          sock.removeListener('error', reject);
+          resolve();
+        });
+      });
+    } catch {
+      t.skip('IPv6 loopback unavailable in this environment');
+      return;
+    }
+    const gw = await startGateway({ stunHost: '::1' });
+    t.after(async () => {
+      await gw.close();
+    });
+    const { net, a, wsB } = await setupPair(gw);
+    const sourcePort = sock.address().port;
+    udpProbe(sock, gw.udp.primaryPort, a, { networkId: net.id, nonce: 'e601', host: '::1' });
+    const reply = await udpRecv(sock);
+    assert.equal(reply.reflexiveIp, '::1');
+    assert.equal(reply.reflexivePort, sourcePort);
+    const punchLoopback = await wsJson(wsB);
+    assert.equal(punchLoopback.type, 'punch-coordinate');
+    assert.equal(punchLoopback.peerNodeId, a.nodeId);
+    assert.equal(punchLoopback.reflexiveEndpoint, `[::1]:${sourcePort}`);
+
+    gw.hub.applyNatObservation({
+      networkId: net.id,
+      nodeId: a.nodeId,
+      natType: 'cone',
+      reflexiveIp: '2001:db8::1',
+      reflexivePort: 50000,
+      serverPortRole: 'primary',
+    });
+    const punch = await wsJson(wsB);
+    assert.equal(punch.type, 'punch-coordinate');
+    assert.equal(punch.reflexiveEndpoint, '[2001:db8::1]:50000');
+    assert.equal(
+      classifyPunchEndpoint(punch.reflexiveEndpoint, ['2001:db8::1']),
+      'lan',
+      'ws-hub formatted endpoint must parse as IPv6 in the peer punch layer',
+    );
+    assert.equal(
+      classifyPunchEndpoint('2001:db8::1:50000', ['2001:db8::1']),
+      'p2p',
+      'unbracketed endpoint is rejected by parseEndpoint',
+    );
   });
 });
 
@@ -3408,7 +3526,7 @@ describe('T1：WS 控制面双向保活与 connSeq 代次分发', () => {
       assert.equal(punchB2.peerNodeId, a.nodeId);
       assert.equal(punchB2.connSeq, wA2.connSeq);
 
-      // STUN 补发 punch-coordinate 也带 connSeq
+      // STUN 补发 punch-coordinate 双向均带 connSeq 与一致的 startAfterMs
       const udpA = await udpSocket();
       const stunPort = gw.udp.primaryPort;
       udpProbe(udpA, stunPort, a, { networkId: net.id });
@@ -3417,6 +3535,12 @@ describe('T1：WS 控制面双向保活与 connSeq 代次分发', () => {
       assert.equal(stunPunchAtB.type, 'punch-coordinate');
       assert.equal(stunPunchAtB.peerNodeId, a.nodeId);
       assert.equal(stunPunchAtB.connSeq, wA2.connSeq);
+      assert.equal(stunPunchAtB.startAfterMs, 20);
+      const stunPunchAtA = await wsJson(wsA2);
+      assert.equal(stunPunchAtA.type, 'punch-coordinate');
+      assert.equal(stunPunchAtA.peerNodeId, b.nodeId);
+      assert.equal(stunPunchAtA.connSeq, wB.connSeq);
+      assert.equal(stunPunchAtA.startAfterMs, stunPunchAtB.startAfterMs);
       udpA.close();
       await wsClosed(wsA1);
 
@@ -4812,6 +4936,10 @@ test('STUN portDelta propagates through welcome, peer-joined, punch-coordinate, 
   assert.equal(firstPunch.reflexiveEndpoint, '198.51.100.10:40000');
   assert.equal(firstPunch.natType, 'unknown');
   assert.equal(firstPunch.portDelta, undefined);
+  const firstPunchAtA = await wsJson(wsA);
+  assert.equal(firstPunchAtA.type, 'punch-coordinate');
+  assert.equal(firstPunchAtA.peerNodeId, b.nodeId);
+  assert.equal(firstPunchAtA.startAfterMs, firstPunch.startAfterMs);
 
   // Same reflexiveEndpoint, natType transitions to symmetric with portDelta=+2 -> triggers follow-up punch-coordinate
   gw.hub.applyNatObservation({
@@ -4829,6 +4957,10 @@ test('STUN portDelta propagates through welcome, peer-joined, punch-coordinate, 
   assert.equal(secondPunch.reflexiveEndpoint, '198.51.100.10:40000');
   assert.equal(secondPunch.natType, 'symmetric');
   assert.equal(secondPunch.portDelta, 2);
+  const secondPunchAtA = await wsJson(wsA);
+  assert.equal(secondPunchAtA.type, 'punch-coordinate');
+  assert.equal(secondPunchAtA.peerNodeId, b.nodeId);
+  assert.equal(secondPunchAtA.startAfterMs, secondPunch.startAfterMs);
 
   // Same reflexiveEndpoint and natType, portDelta changes to +4 -> triggers follow-up punch-coordinate
   gw.hub.applyNatObservation({
@@ -4844,6 +4976,10 @@ test('STUN portDelta propagates through welcome, peer-joined, punch-coordinate, 
   assert.equal(thirdPunch.type, 'punch-coordinate');
   assert.equal(thirdPunch.natType, 'symmetric');
   assert.equal(thirdPunch.portDelta, 4);
+  const thirdPunchAtA = await wsJson(wsA);
+  assert.equal(thirdPunchAtA.type, 'punch-coordinate');
+  assert.equal(thirdPunchAtA.peerNodeId, b.nodeId);
+  assert.equal(thirdPunchAtA.startAfterMs, thirdPunch.startAfterMs);
 
   // Identical repeat observation -> no redundant broadcast
   gw.hub.applyNatObservation({
@@ -4855,7 +4991,9 @@ test('STUN portDelta propagates through welcome, peer-joined, punch-coordinate, 
     serverPortRole: 'alt',
     portDelta: 4,
   });
-  await wsSilence(wsB, 150);
+  await Promise.all([wsPongBarrier(wsB), wsPongBarrier(wsA)]);
+  assert.equal(wsB.__textQueue.length + wsB.__binaryQueue.length, 0);
+  assert.equal(wsA.__textQueue.length + wsA.__binaryQueue.length, 0);
 
   // Third peer C joins -> welcome.peers and initial punch-coordinate carry A's natType and portDelta
   const c = identity();
