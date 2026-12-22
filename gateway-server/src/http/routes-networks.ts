@@ -39,6 +39,7 @@ import type {
   AdmissionMode,
   MemberProfilePatch,
   MemberRecord,
+  NetworkMemberStats,
   NetworkPatch,
   NetworkRecord,
   TransitionAction,
@@ -172,23 +173,17 @@ function parsePeerDirectMaxRttMs(value: unknown): number {
 }
 
 /** 归属者视角的网络视图：仅在存在有效邀请时解密 joinKey 拼完整 joinUri，附带设备统计 */
-async function networkView(ctx: RouteContext, network: NetworkRecord): Promise<Record<string, unknown>> {
+function buildNetworkView(
+  ctx: RouteContext,
+  network: NetworkRecord,
+  stats: NetworkMemberStats,
+): Record<string, unknown> {
   const hasInvite = network.joinKeyEnc !== '' && network.joinKeyExpiresAt !== null;
   const inviteExpired = hasInvite && (
     Date.now() >= Date.parse(network.joinKeyExpiresAt!) || network.joinKeyUses >= network.joinKeyMaxUses
   );
   const inviteActive = hasInvite && !inviteExpired;
   const joinKey = inviteActive ? decryptSecret(network.joinKeyEnc, ctx.masterKey) : null;
-  const members = await ctx.store.listMembers(network.id);
-  let totalDevices = 0; // 占席位成员：authorized + paused + mismatch
-  let pendingCount = 0;
-  for (const m of members) {
-    if (m.status === 'authorized' || m.status === 'paused' || m.status === 'mismatch') {
-      totalDevices += 1;
-    } else if (m.status === 'pending') {
-      pendingCount += 1;
-    }
-  }
   const endpoint = buildJoinEndpoint(ctx);
   // PAS-1b：manual（所有设备都需要批准）模式生成无 #joinKey 邀请链接；
   // key/both 模式仅在有未过期的有效邀请时才返回 joinKey 与 joinUri。
@@ -211,9 +206,14 @@ async function networkView(ctx: RouteContext, network: NetworkRecord): Promise<R
     joinUri,
     gatewayUrl: endpoint.gatewayUrl,
     onlineDevices: ctx.runtime.getOnlineCountByNetwork(network.id),
-    totalDevices,
-    pendingCount,
+    totalDevices: stats.totalDevices,
+    pendingCount: stats.pendingCount,
   };
+}
+
+async function networkView(ctx: RouteContext, network: NetworkRecord): Promise<Record<string, unknown>> {
+  const statsMap = await ctx.store.countNetworkMemberStats([network.id]);
+  return buildNetworkView(ctx, network, statsMap.get(network.id) ?? { totalDevices: 0, pendingCount: 0 });
 }
 
 /** 归属校验：不存在或他人网络一律 404（防枚举） */
@@ -228,10 +228,10 @@ export async function loadOwnedNetwork(ctx: RouteContext, userId: string, networ
 async function handleListNetworks(ctx: RouteContext): Promise<void> {
   const user = await requireUser(ctx);
   const networks = await ctx.store.listNetworksByOwner(user.id);
-  const views = [];
-  for (const network of networks) {
-    views.push(await networkView(ctx, network));
-  }
+  const statsMap = await ctx.store.countNetworkMemberStats(networks.map((n) => n.id));
+  const views = networks.map((network) =>
+    buildNetworkView(ctx, network, statsMap.get(network.id) ?? { totalDevices: 0, pendingCount: 0 }),
+  );
   sendOk(ctx.res, views);
 }
 

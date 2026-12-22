@@ -19,6 +19,8 @@ import type {
   AdapterRequestContext,
   AdapterResponseContext,
   AdapterVerdict,
+  AdapterSurfaceExtractor,
+  AdapterSurfaceExtractResult,
   TelemetryErrorCode,
   ViaGatewayRefusalRule,
 } from '../plugin-adapter-core.js'
@@ -29,6 +31,8 @@ export type {
   AdapterResponseContext,
   AdapterVerdict,
   ViaGatewayRefusalRule,
+  AdapterSurfaceExtractor,
+  AdapterSurfaceExtractResult,
 }
 
 /** One pluggable adapter. `versions` lists the EXACT plugin versions this
@@ -54,6 +58,11 @@ export interface BridgeAdapter {
    * part of the route-table digest — this is an admission credential, not a
    * wire contract. */
   surfaces?: Readonly<Record<string, string>>
+  /** Pure wire-surface extractor consulted when the installed version is
+   * unlisted or when any route declares `requiresSurface`. Host wiring reads
+   * `entryFile` relative to the target plugin's package directory and passes
+   * its source text to `extract`; never part of the route-table digest. */
+  surfaceExtractor?: AdapterSurfaceExtractor
   /** When true, server-scope whole-machine data consent defaults ON unless
    * `pluginBridgeConsent[plugin]` is explicitly set in config. Other plugins
    * default OFF. Never part of the route-table wire digest. */

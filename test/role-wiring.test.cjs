@@ -558,6 +558,10 @@ test('host and peer refuse DSH browser delegation before dispatch only for gatew
       await check(url, {}, false)
     }
     await check('/api/remoteConnection/create', { 'x-zen-remote-via': '' }, true)
+    // PR #146: adapter-declared viaGatewayRefusals reach the wired listener.
+    await check('/sidebar/api/open.external', via, true)
+    await check('/sidebar/api/open.external', {}, false)
+    await check('/sidebar/api/open.external', via, false, 'GET')
     for (const url of [
       '/api/remoteConnection/status', '/api/session/list', '/api/remoteConnectionOther/create', '/api/remoteAccess/follow',
       '/_dsh/zen-remote/admin/shares', '/?handoff=ok', '/plugins/??client.js&rev=123',
@@ -1198,7 +1202,13 @@ test('PB-26a: agent/created records a subagent child in the parent index AT ONCE
   // reached the index on its FIRST session/event at the earliest, so the
   // relay answered not-shared for it in between.)
   const sharesFile = path.join(TEMP_HOME, 'zen-remote-state.json')
-  const oldStamp = Date.now() - 3_600_000
+  // Control Date.now so the same apply() can cross the 60s activity-flush
+  // window between the startup and resume observations without opening a
+  // second store, and each parent's isolation is checked on disk.
+  const realDateNow = Date.now
+  let fakeNow = realDateNow.call(Date)
+  Date.now = () => fakeNow
+  const oldStamp = fakeNow - 3_600_000
   fs.writeFileSync(sharesFile, JSON.stringify({
     version: 1,
     sessions: {
@@ -1206,37 +1216,124 @@ test('PB-26a: agent/created records a subagent child in the parent index AT ONCE
       'parent-resume': { sharedAt: oldStamp, lastActivityAt: oldStamp },
     },
   }))
-  const { ctx, listeners } = makeCtx()
-  index.apply(ctx, {})
-  const created = listeners.find((l) => l.event === 'agent/created').listener
-  const onEvent = listeners.find((l) => l.event === 'session/event').listener
-  // The live Session shape: `session.id` is a getter over the header's
-  // single copy, and the header carries dsh-session's two subagent fields.
-  const child = (id, parentSession) => ({
-    id,
-    header: { version: 4, id, createdAt: oldStamp, isSeeded: false, origin: 'subagent', parentSession },
-  })
+  try {
+    const routes = []
+    const listeners = []
+    const services = {
+      logger: { warn() {} },
+      webServer: { register: (route) => { routes.push(route); return () => {} } },
+      sessions: { get: () => undefined },
+      sessionQuery: {},
+      connection: { admit: () => ({ peer: {} }) },
+    }
+    const ctx = {
+      plugin() {},
+      on(event, listener) { listeners.push({ event, listener }) },
+      effect: trackEffect,
+      reflect: { get: () => undefined },
+      inject: tightInject(services),
+    }
+    index.apply(ctx, {})
+    const adminRoute = routes.find((r) => r.path === '/_dsh/zen-remote/admin')
+    assert.ok(adminRoute, 'the host role registered the admin shares route')
+    const readLiveShares = async () => {
+      const res = {
+        status: 0,
+        body: '',
+        setHeader() {},
+        writeHead(code) { this.status = code },
+        end(bytes) { if (bytes !== undefined) this.body = bytes.toString() },
+      }
+      await adminRoute.handler({ method: 'GET', url: '/_dsh/zen-remote/admin/shares', headers: {} }, res)
+      assert.equal(res.status, 200)
+      return Object.fromEntries(JSON.parse(res.body).shares.map((entry) => [entry.sessionId, entry]))
+    }
+    const readLiveTable = async () => {
+      const live = await readLiveShares()
+      return Object.keys(live)
+        .sort()
+        .map((id) => ({
+          sessionId: id,
+          sharedAt: live[id].sharedAt,
+          lastActivityAt: live[id].lastActivityAt,
+          busy: live[id].busy,
+        }))
+    }
+    const created = listeners.find((l) => l.event === 'agent/created').listener
+    const onEvent = listeners.find((l) => l.event === 'session/event').listener
+    // The live Session shape: `session.id` is a getter over the header's
+    // single copy, and the header carries dsh-session's two subagent fields.
+    const child = (id, parentSession) => ({
+      id,
+      header: { version: 4, id, createdAt: oldStamp, isSeeded: false, origin: 'subagent', parentSession },
+    })
 
-  created({ agent: { id: 'side-startup', session: child('side-startup', 'parent-startup') }, source: 'startup' })
-  assert.equal(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['side-startup'], undefined, 'the child itself still never enters the table')
-  onEvent({ id: 'side-startup' }, { type: 'user/message' })
-  const afterStartup = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
-  assert.ok(afterStartup.sessions['parent-startup'].lastActivityAt > oldStamp, "the child's header-less event reached its parent — the link was recorded by agent/created")
-  assert.equal(afterStartup.sessions['parent-resume'].lastActivityAt, oldStamp, 'the other parent is untouched')
+    created({ agent: { id: 'side-startup', session: child('side-startup', 'parent-startup') }, source: 'startup' })
+    assert.equal(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['side-startup'], undefined, 'the child itself still never enters the table')
+    onEvent({ id: 'side-startup' }, { type: 'user/message' })
+    const afterStartup = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
+    assert.ok(afterStartup.sessions['parent-startup'].lastActivityAt > oldStamp, "the child's header-less event reached its parent — the link was recorded by agent/created")
+    assert.equal(afterStartup.sessions['parent-resume'].lastActivityAt, oldStamp, 'the other parent is untouched')
+    const liveAfterStartup = await readLiveShares()
+    assert.ok(liveAfterStartup['parent-startup'].lastActivityAt > oldStamp, 'live parent-startup clock moved')
+    assert.equal(liveAfterStartup['parent-resume'].lastActivityAt, oldStamp, 'live parent-resume clock did not move')
 
-  // A cold-restored child (source 'resume') is indexed the same way, before
-  // the early return that keeps resumes out of the share table.
-  created({ agent: { id: 'side-resume', session: child('side-resume', 'parent-resume') }, source: 'resume' })
-  assert.equal(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['side-resume'], undefined, "source 'resume' still never shares")
-  onEvent({ id: 'side-resume' }, { type: 'user/message' })
-  assert.ok(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['parent-resume'].lastActivityAt > oldStamp, 'a resumed child is linked too')
+    // Cross the global 60s activity-flush window so the resume observation
+    // below lands as its own disk write on the SAME apply() instance.
+    fakeNow += 61_000
+    // A cold-restored child (source 'resume') is indexed the same way, before
+    // the early return that keeps resumes out of the share table.
+    created({ agent: { id: 'side-resume', session: child('side-resume', 'parent-resume') }, source: 'resume' })
+    assert.equal(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['side-resume'], undefined, "source 'resume' still never shares")
+    onEvent({ id: 'side-resume' }, { type: 'user/message' })
+    const afterResume = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
+    assert.ok(afterResume.sessions['parent-resume'].lastActivityAt > oldStamp, 'a resumed child is linked too')
+    assert.equal(
+      afterResume.sessions['parent-startup'].lastActivityAt,
+      afterStartup.sessions['parent-startup'].lastActivityAt,
+      'the resume activity leaves the other parent untouched',
+    )
+    const liveAfterResume = await readLiveShares()
+    assert.ok(liveAfterResume['parent-resume'].lastActivityAt > oldStamp, 'live parent-resume clock moved')
+    assert.equal(
+      liveAfterResume['parent-startup'].lastActivityAt,
+      liveAfterStartup['parent-startup'].lastActivityAt,
+      'live parent-startup clock stayed untouched',
+    )
 
-  // The control: a top-level creation records nothing, and a stranger's
-  // header-less event moves no clock.
-  created({ agent: { id: 'top-1', session: { id: 'top-1', header: { version: 4, id: 'top-1', createdAt: oldStamp, isSeeded: false } } }, source: 'startup' })
-  const before = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
-  onEvent({ id: 'nobody' }, { type: 'user/message' })
-  assert.deepEqual(JSON.parse(fs.readFileSync(sharesFile, 'utf8')), before, 'an unlinked stranger moves nothing')
+    // The control: a top-level creation records nothing, and a stranger's
+    // header-less event moves no clock. Advance the clock before each step and
+    // compare the FULL live shares table against a pre-step baseline so a
+    // hidden in-memory touch or a spurious top-1 share cannot hide inside the
+    // 60s coalescing window.
+    fakeNow += 1
+    const diskBaseline = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
+    const liveBaseline = await readLiveTable()
+    assert.deepEqual(liveBaseline.map((row) => row.sessionId), ['parent-resume', 'parent-startup'])
+    assert.equal(
+      liveBaseline.find((row) => row.sessionId === 'parent-startup').lastActivityAt,
+      liveAfterStartup['parent-startup'].lastActivityAt,
+    )
+    assert.equal(
+      liveBaseline.find((row) => row.sessionId === 'parent-resume').lastActivityAt,
+      liveAfterResume['parent-resume'].lastActivityAt,
+    )
+    created({ agent: { id: 'top-1', session: { id: 'top-1', header: { version: 4, id: 'top-1', createdAt: oldStamp, isSeeded: false } } }, source: 'startup' })
+    assert.equal(
+      JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['top-1'],
+      undefined,
+      'a top-level creation does not share itself',
+    )
+    assert.deepEqual(JSON.parse(fs.readFileSync(sharesFile, 'utf8')), diskBaseline, 'a top-level creation moves nothing on disk')
+    assert.deepEqual(await readLiveTable(), liveBaseline, 'a top-level creation leaves the full live shares table unchanged')
+
+    fakeNow += 1
+    onEvent({ id: 'nobody' }, { type: 'user/message' })
+    assert.deepEqual(JSON.parse(fs.readFileSync(sharesFile, 'utf8')), diskBaseline, 'an unlinked stranger moves nothing on disk')
+    assert.deepEqual(await readLiveTable(), liveBaseline, 'an unlinked stranger leaves the full live shares table unchanged')
+  } finally {
+    Date.now = realDateNow
+  }
 })
 
 test('PB-1: BOTH roles provide a zenRemote service whose bridge() registers, validates and disposes', async () => {

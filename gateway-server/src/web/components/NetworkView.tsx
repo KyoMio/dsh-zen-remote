@@ -20,6 +20,7 @@
 import { useEffect, useRef, useState } from 'react';
 
 import { LOCALE_STORAGE_KEY, resolveLocale } from '../i18n/locales';
+import { FormField } from './FormField';
 import type { Locale, LocaleKey, TranslateFn } from '../i18n/locales';
 import {
   buildHeadlessJoinCommand,
@@ -48,6 +49,7 @@ import type { UsageLevel } from '../format';
 import { Modal } from './Modal';
 import { ChevronIcon, LockIcon, RefreshIcon, SettingsIcon } from './Icons';
 import { DeviceDetail } from './DeviceDetail';
+import { handleTableRowPointerClick } from './AccessibleTable';
 import type {
   AdmissionMode,
   DevicePwaGrantResult,
@@ -216,45 +218,49 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
           />
         </div>
 
-        <div className="field">
-          <label className="field-label" htmlFor="network-settings-max-peers">
-            {t('network.deviceLimit')}
-          </label>
-          <input
-            id="network-settings-max-peers"
-            className="input input-narrow mono"
-            type="number"
-            min={2}
-            max={Math.min(64, Math.max(groupPeerCap, network.maxPeers, baseline.maxPeers))}
-            step={1}
-            value={maxPeersDraft}
-            disabled={busy || saving}
-            onChange={(e) => setMaxPeersDraft(e.target.value)}
-          />
-          {quota !== null && !unlimitedPeers && (
-            <p className="field-hint">{t('network.groupPeerCap', { n: quota.maxPeersPerNetwork })}</p>
+        <FormField
+          id="network-settings-max-peers"
+          label={t('network.deviceLimit')}
+          hints={[
+            quota !== null && !unlimitedPeers ? t('network.groupPeerCap', { n: quota.maxPeersPerNetwork }) : null,
+            unlimitedPeers ? t('account.adminQuotaNote') : null,
+            grandfathered ? t('network.grandfatheredPeerCap') : null,
+          ]}
+        >
+          {(fieldProps) => (
+            <input
+              {...fieldProps}
+              className="input input-narrow mono"
+              type="number"
+              min={2}
+              max={Math.min(64, Math.max(groupPeerCap, network.maxPeers, baseline.maxPeers))}
+              step={1}
+              value={maxPeersDraft}
+              disabled={busy || saving}
+              onChange={(e) => setMaxPeersDraft(e.target.value)}
+            />
           )}
-          {unlimitedPeers && <p className="field-hint">{t('account.adminQuotaNote')}</p>}
-          {grandfathered && <p className="field-hint">{t('network.grandfatheredPeerCap')}</p>}
-        </div>
+        </FormField>
 
-        <div className="field">
-          <label className="field-label" htmlFor="network-settings-rtt-cap">
-            {t('network.directRttCap')}
-          </label>
-          <input
-            id="network-settings-rtt-cap"
-            className="input input-narrow mono"
-            type="number"
-            min={0}
-            max={10000}
-            step={1}
-            value={rttCapDraft}
-            disabled={busy || saving}
-            onChange={(e) => setRttCapDraft(e.target.value)}
-          />
-          <p className="field-hint">{t('network.directRttCapHint')}</p>
-        </div>
+        <FormField
+          id="network-settings-rtt-cap"
+          label={t('network.directRttCap')}
+          hint={t('network.directRttCapHint')}
+        >
+          {(fieldProps) => (
+            <input
+              {...fieldProps}
+              className="input input-narrow mono"
+              type="number"
+              min={0}
+              max={10000}
+              step={1}
+              value={rttCapDraft}
+              disabled={busy || saving}
+              onChange={(e) => setRttCapDraft(e.target.value)}
+            />
+          )}
+        </FormField>
 
         <fieldset className="field radio-group">
           <legend className="field-label">{t('network.admissionMode')}</legend>
@@ -417,25 +423,26 @@ export function NewNetworkModal({ t, ui, onUi, busy, onCreate, quota }: NewNetwo
             onChange={(e) => onUi({ draftNetworkName: e.target.value })}
           />
         </div>
-        <div className="field">
-          <label className="field-label" htmlFor="new-network-max-peers">
-            {t('network.deviceLimit')}
-          </label>
-          <input
-            id="new-network-max-peers"
-            className="input input-narrow mono"
-            type="number"
-            min={2}
-            max={peerCeiling}
-            step={1}
-            value={maxPeersDraft}
-            onChange={(e) => setMaxPeersDraft(e.target.value)}
-          />
-          {/* 组上限提示（GC-10b 门控）：管理员组上限不限，64 只是系统硬上限，
-              不能误标成「当前用户组最多 64 台」；App 未接线配额时同样不展示 */}
-          {!unlimited && quotaView !== null && <p className="field-hint">{t('network.groupPeerCap', { n: peerCeiling })}</p>}
-          {!maxPeersValid && <p className="form-error">{t('error.peerLimitByGroup')}</p>}
-        </div>
+        <FormField
+          id="new-network-max-peers"
+          label={t('network.deviceLimit')}
+          hint={!unlimited && quotaView !== null ? t('network.groupPeerCap', { n: peerCeiling }) : undefined}
+          error={!maxPeersValid ? t('error.peerLimitByGroup') : undefined}
+          invalid={!maxPeersValid}
+        >
+          {(fieldProps) => (
+            <input
+              {...fieldProps}
+              className="input input-narrow mono"
+              type="number"
+              min={2}
+              max={peerCeiling}
+              step={1}
+              value={maxPeersDraft}
+              onChange={(e) => setMaxPeersDraft(e.target.value)}
+            />
+          )}
+        </FormField>
         <fieldset className="field radio-group">
           <legend className="field-label">{t('network.admissionMode')}</legend>
           {(
@@ -730,6 +737,7 @@ export function NetworkView(props: NetworkViewProps) {
                     <button
                       type="button"
                       className="btn ghost"
+                      aria-label={`${t('common.copy')} ${t('network.partGatewayUrl')}`}
                       disabled={!network.gatewayUrl}
                       onClick={() => onCopyField?.(network.gatewayUrl, 'toast.gatewayUrlCopied')}
                     >
@@ -744,6 +752,7 @@ export function NetworkView(props: NetworkViewProps) {
                     <button
                       type="button"
                       className="btn ghost"
+                      aria-label={`${t('common.copy')} ${t('network.partNetworkId')}`}
                       onClick={() => onCopyField?.(network.id, 'toast.networkIdCopied')}
                     >
                       {t('common.copy')}
@@ -759,6 +768,7 @@ export function NetworkView(props: NetworkViewProps) {
                         <button
                           type="button"
                           className="btn ghost"
+                          aria-label={`${t('common.copy')} ${t('network.partJoinPassphrase')}`}
                           disabled={network.joinKey === null}
                           onClick={() => { if (canCopyInvite() && network.joinKey !== null) onCopyField?.(network.joinKey, 'toast.joinPassphraseCopied'); }}
                         >
@@ -781,6 +791,7 @@ export function NetworkView(props: NetworkViewProps) {
                     <button
                       type="button"
                       className="btn ghost"
+                      aria-label={`${t('common.copy')} ${t('network.partHeadlessCommand')}`}
                       disabled={network.joinUri === null}
                       onClick={() => { if (canCopyInvite() && network.joinUri !== null) onCopyField?.(headlessCommand, 'toast.headlessCommandCopied'); }}
                     >
@@ -955,19 +966,27 @@ export function NetworkView(props: NetworkViewProps) {
             <p>{t('devices.emptyBody')}</p>
           </div>
         ) : (
-          <table className="device-table">
-            <thead>
-              <tr>
-                <th scope="col">{t('network.devices')}</th>
-                <th scope="col">{t('devices.status')}</th>
-                <th scope="col">{t('devices.connections')}</th>
-                <th scope="col" className="mono-col">
+          <table role="table" className="device-table">
+            <thead role="rowgroup">
+              <tr role="row">
+                <th role="columnheader" scope="col">{t('network.devices')}</th>
+                <th role="columnheader" scope="col">{t('devices.status')}</th>
+                <th role="columnheader" scope="col">{t('devices.connections')}</th>
+                <th role="columnheader" scope="col" className="mono-col">
                   {t('devices.latency')}
                 </th>
-                <th scope="col" aria-hidden="true" />
+                <th role="columnheader" scope="col" aria-hidden="true" />
               </tr>
             </thead>
-            <tbody>
+            <tbody
+              role="rowgroup"
+              onClick={(event) =>
+                handleTableRowPointerClick(event, (nodeId) => {
+                  onUi({ confirmTarget: null });
+                  setDetailNodeId(nodeId);
+                })
+              }
+            >
               {joinedMembers.map((member) => {
                 const status = memberStatusView(member.status, member.online, t);
                 const { direct, relay, blocked, latency } = summarizeMemberConnections(member, joinedMembers, links);
@@ -976,35 +995,33 @@ export function NetworkView(props: NetworkViewProps) {
                 const lastSeenText = member.online ? null : relativeText(t, relativeTime(member.lastSeenAt, Date.now()));
                 return (
                   <tr
+                    role="row"
                     key={member.nodeId}
+                    data-device-id={member.nodeId}
                     className={`device-row${member.status === 'paused' ? ' is-paused' : ''}`}
-                    tabIndex={0}
-                    aria-label={displayName(member, t)}
-                    onClick={() => {
-                      onUi({ confirmTarget: null });
-                      setDetailNodeId(member.nodeId);
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault();
-                        onUi({ confirmTarget: null });
-                        setDetailNodeId(member.nodeId);
-                      }
-                    }}
                   >
-                    <td className="device-cell-name">
-                      <div className="device-name-line">
-                        <span className="device-name">{displayName(member, t)}</span>
-                        {member.pluginVersion && (
-                          <span className="device-version mono">v{member.pluginVersion}</span>
-                        )}
-                        {isMemberPluginOutdated(member.pluginVersion, maxPluginVer) && (
-                          <span className="badge badge-warn">{t('devices.pluginOutdatedBadge')}</span>
-                        )}
-                      </div>
-                      {member.note !== null && <div className="device-note">{member.note}</div>}
+                    <td role="cell" className="device-cell-name" data-label={t('network.devices')}>
+                      <button
+                        type="button"
+                        className="row-trigger-btn"
+                        onClick={() => {
+                          onUi({ confirmTarget: null });
+                          setDetailNodeId(member.nodeId);
+                        }}
+                      >
+                        <span className="device-name-line">
+                          <span className="device-name">{displayName(member, t)}</span>
+                          {member.pluginVersion && (
+                            <span className="device-version mono">v{member.pluginVersion}</span>
+                          )}
+                          {isMemberPluginOutdated(member.pluginVersion, maxPluginVer) && (
+                            <span className="badge badge-warn">{t('devices.pluginOutdatedBadge')}</span>
+                          )}
+                        </span>
+                        {member.note !== null && <span className="device-note">{member.note}</span>}
+                      </button>
                     </td>
-                    <td className="device-cell-status">
+                    <td role="cell" className="device-cell-status" data-label={t('devices.status')}>
                       <span className="status-inline">
                         <span className="dot-row">
                           <span className={`dot ${status.dot}`} aria-hidden="true" />
@@ -1017,7 +1034,7 @@ export function NetworkView(props: NetworkViewProps) {
                         )}
                       </span>
                     </td>
-                    <td className="device-cell-conn">
+                    <td role="cell" className="device-cell-conn" data-label={t('devices.connections')}>
                       <div className="conn-summary">
                         {showConn ? (
                           <>
@@ -1045,8 +1062,10 @@ export function NetworkView(props: NetworkViewProps) {
                         )}
                       </div>
                     </td>
-                    <td className="device-cell-latency mono">{latency}</td>
-                    <td className="row-arrow" aria-hidden="true">
+                    <td role="cell" className="device-cell-latency mono" data-label={t('devices.latency')}>
+                      {latency}
+                    </td>
+                    <td role="cell" className="row-arrow" aria-hidden="true">
                       <ChevronIcon direction="right" size={14} />
                     </td>
                   </tr>

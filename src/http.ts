@@ -206,18 +206,18 @@ export function createRemoteConnectionGuard(
       refuseViaGateway(res, 404)
       return
     }
-    for (const rule of extraRefusals) {
-      if (matchesViaGatewayRefusal(rule, path, req.method)) {
-        refuseViaGateway(res, rule.status ?? 403)
-        return
-      }
-    }
     const guardedRpc = Object.prototype.hasOwnProperty.call(GUARDED_RPCS, path)
       ? GUARDED_RPCS[path]
       : undefined
     if (guardedRpc !== undefined) {
       await guardedRpcResponse(req, res, guardedRpc)
       return
+    }
+    for (const rule of extraRefusals) {
+      if (matchesViaGatewayRefusal(rule, path, req.method)) {
+        refuseViaGateway(res, rule.status ?? 403)
+        return
+      }
     }
     return next()
   }

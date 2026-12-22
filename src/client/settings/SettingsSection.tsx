@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { Button, SettingsForm, SettingsValueField, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SettingsFormLabels } from '@deepseek-ai/dsh-client-ui-primitives'
+import { useFocusTrap } from '../a11y/useFocusTrap.ts'
+import { FormField } from '../FormField.tsx'
 import { notifyClientConfigChanged } from '../client-config.ts'
 import {
   ADMIN_ACTION_ROUTE,
@@ -70,6 +72,7 @@ import type {
 } from '../../client-data/settings-form.ts'
 import { NS } from '../locales.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
+import { FormError, useAnnouncer } from '../LiveRegion.tsx'
 import { qrPngDataUrl } from '../../client-data/qr.ts'
 import { remoteDropDiagnostics } from '../effects/remote-drop.ts'
 import { describeShare } from '../../client-data/shares.ts'
@@ -137,6 +140,31 @@ type ClientLoad =
 interface PairFail {
   code: string
   retryAfterMs?: number
+}
+
+/** Which peer-join fields carry a field-level error for a given failure code.
+ * Form-level failures (rate-limited, gateway-unreachable, unexpected, ...)
+ * stay in the role="alert" container and mark no input invalid. */
+function peerJoinInvalidFields(fail: string | null): {
+  input: boolean
+  email: boolean
+  password: boolean
+  net: boolean
+} {
+  switch (fail) {
+    case 'invalid-invite':
+    case 'invalid-gateway':
+      return { input: true, email: false, password: false, net: false }
+    case 'email-required':
+      return { input: false, email: true, password: false, net: false }
+    case 'password-required':
+      return { input: false, email: false, password: true, net: false }
+    case 'credentials-required':
+    case 'auth-failed':
+      return { input: false, email: true, password: true, net: false }
+    default:
+      return { input: false, email: false, password: false, net: false }
+  }
 }
 
 async function postJson(url: string, payload: Record<string, unknown>): Promise<{ ok: boolean, sent: number, failed: number }> {
@@ -219,6 +247,22 @@ function clientStatusText(view: ClientConnectionView, now: number, t: SectionT):
     case 'unexpected': return t('settings.client.statusUnexpected')
     case 'invalidUrl': return t('settings.client.statusInvalidUrl')
     default: return t('settings.client.statusUnpaired')
+  }
+}
+
+/**
+ * Copy for a discrete connection transition. The retry countdown is excluded:
+ * it changes every second, and announcing it would queue a new message each
+ * tick. The state string, not the clock, drives when this is spoken.
+ */
+function clientAnnouncementText(view: ClientConnectionView, t: SectionT): string {
+  const line = clientStatusLineOf(view, 0)
+  switch (line.kind) {
+    case 'offlineRetry':
+    case 'offlineRetrySoon':
+      return view.state === 'unexpected' ? t('settings.client.statusUnexpected') : t('settings.client.statusUnreachable')
+    default:
+      return clientStatusText(view, 0, t)
   }
 }
 
@@ -369,6 +413,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const clientGate = useMemo(createLatestGate, [])
 
   const [load, setLoad] = useState<Load>({ state: 'loading' })
+  const { announce, announcer } = useAnnouncer()
   const [clientLoad, setClientLoad] = useState<ClientLoad>({ state: 'loading' })
   const [now, setNow] = useState(() => Date.now())
   const [pairRole, setPairRole] = useState<PairRole>('web')
@@ -387,6 +432,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [telemetryBusy, setTelemetryBusy] = useState(false)
   const [telemetrySaveError, setTelemetrySaveError] = useState<'saveFailed' | 'rowSyncFailed' | null>(null)
   const [telemetryModalOpen, setTelemetryModalOpen] = useState(false)
+  const telemetryDialogRef = useRef<HTMLDivElement>(null)
+  useFocusTrap(telemetryDialogRef, {
+    active: telemetryModalOpen,
+    onEscape: () => setTelemetryModalOpen(false),
+  })
   const [hostedUrlCopied, setHostedUrlCopied] = useState(false)
   const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
   const [hostedTicketCopied, setHostedTicketCopied] = useState(false)
@@ -486,6 +536,20 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     || (legacyTopDiag && (clientView.lastError !== '' || clientView.compat !== undefined || (clientView.pluginBridge?.length ?? 0) > 0))
   )
 
+  // Announce only discrete connection transitions. The visible line below
+  // carries a per-second retry countdown, so giving it a live region would
+  // queue one announcement per second; the wire state is the stable key.
+  const announcedStateRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (clientView === undefined) {
+      announcedStateRef.current = null
+      return
+    }
+    if (announcedStateRef.current === clientView.state) return
+    announcedStateRef.current = clientView.state
+    announce(clientAnnouncementText(clientView, t))
+  }, [clientView, announce, t])
+
   useEffect(() => {
     if (!clientCountingDown) return
     let missed = false
@@ -548,6 +612,8 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [peerSelectedNetId, setPeerSelectedNetId] = useState('')
   const [peerJoinBusy, setPeerJoinBusy] = useState(false)
   const [peerJoinFail, setPeerJoinFail] = useState<string | null>(null)
+  const peerJoinErrorId = useId()
+  const peerJoinFields = peerJoinInvalidFields(peerJoinFail)
   const [peerLeaveNote, setPeerLeaveNote] = useState<string | undefined>()
   const [, setVersionDismissTick] = useState(0)
   const isVersionDismissed = (key: string): boolean => {
@@ -662,9 +728,15 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
       setPeerJoinFail(peerJoinMode === 'gateway' ? 'invalid-gateway' : 'invalid-invite')
       return
     }
-    if (peerJoinMode === 'gateway' && !usingSelectionStep && (peerGatewayEmail.trim() === '' || peerGatewayPassword === '')) {
-      setPeerJoinFail('credentials-required')
-      return
+    if (peerJoinMode === 'gateway' && !usingSelectionStep) {
+      if (peerGatewayEmail.trim() === '') {
+        setPeerJoinFail('email-required')
+        return
+      }
+      if (peerGatewayPassword === '') {
+        setPeerJoinFail('password-required')
+        return
+      }
     }
     setPeerJoinBusy(true)
     try {
@@ -1825,101 +1897,125 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                 </span>
               </label>
             </div>
-            <div className="zr-settings-head">
-              <label htmlFor="zr-settings-peer-input">
-                {peerJoinMode === 'gateway' ? t('wizard.peer.gatewayUrl') : t('wizard.peer.inviteUri')}
-              </label>
-            </div>
-            <input
+            <FormField
               id="zr-settings-peer-input"
-              className="zr-settings-input"
-              type="text"
-              autoComplete="off"
-              autoCorrect="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              placeholder={peerJoinMode === 'gateway' ? t('wizard.peer.gatewayUrlPlaceholder') : t('wizard.peer.inviteUriPlaceholder')}
-              value={peerJoinInput}
-              disabled={peerJoinBusy}
-              onChange={(e) => {
-                setPeerJoinInput(e.currentTarget.value)
-                setPeerSelectionToken('')
-                setPeerCandidateNetworks([])
-                setPeerSelectedNetId('')
-                if (peerJoinFail !== null) setPeerJoinFail(null)
-              }}
-            />
-            <p className="zr-settings-hint">
-              {peerJoinMode === 'gateway' ? t('wizard.peer.gatewayUrlHint') : t('wizard.peer.inviteUriHint')}
-            </p>
+              headClassName="zr-settings-head"
+              style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
+              label={peerJoinMode === 'gateway' ? t('wizard.peer.gatewayUrl') : t('wizard.peer.inviteUri')}
+              hint={peerJoinMode === 'gateway' ? t('wizard.peer.gatewayUrlHint') : t('wizard.peer.inviteUriHint')}
+              hintClassName="zr-settings-hint"
+              invalid={peerJoinFields.input}
+              describedBy={peerJoinFields.input ? peerJoinErrorId : undefined}
+            >
+              {(fieldProps) => (
+                <input
+                  {...fieldProps}
+                  className="zr-settings-input"
+                  type="text"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  placeholder={peerJoinMode === 'gateway' ? t('wizard.peer.gatewayUrlPlaceholder') : t('wizard.peer.inviteUriPlaceholder')}
+                  value={peerJoinInput}
+                  disabled={peerJoinBusy}
+                  onChange={(e) => {
+                    setPeerJoinInput(e.currentTarget.value)
+                    setPeerSelectionToken('')
+                    setPeerCandidateNetworks([])
+                    setPeerSelectedNetId('')
+                    if (peerJoinFail !== null) setPeerJoinFail(null)
+                  }}
+                />
+              )}
+            </FormField>
             {peerJoinMode === 'gateway' && (
               <>
-                <div style={{ paddingTop: 8 }}>
-                  <div className="zr-settings-head">
-                    <label htmlFor="zr-settings-peer-email">{t('wizard.peer.gatewayEmail')}</label>
-                  </div>
-                  <input
-                    id="zr-settings-peer-email"
-                    className="zr-settings-input"
-                    type="email"
-                    autoComplete="username"
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    placeholder={t('wizard.peer.gatewayEmailPlaceholder')}
-                    value={peerGatewayEmail}
-                    disabled={peerJoinBusy}
-                    onChange={(e) => {
-                      setPeerGatewayEmail(e.currentTarget.value)
-                      setPeerSelectionToken('')
-                      setPeerCandidateNetworks([])
-                      setPeerSelectedNetId('')
-                      if (peerJoinFail !== null) setPeerJoinFail(null)
-                    }}
-                  />
-                </div>
-                {peerSelectionToken === '' && (
-                  <div style={{ paddingTop: 8 }}>
-                    <div className="zr-settings-head">
-                      <label htmlFor="zr-settings-peer-password">{t('wizard.peer.gatewayPassword')}</label>
-                    </div>
+                <FormField
+                  id="zr-settings-peer-email"
+                  headClassName="zr-settings-head"
+                  style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 8 }}
+                  label={t('wizard.peer.gatewayEmail')}
+                  invalid={peerJoinFields.email}
+                  describedBy={peerJoinFields.email ? peerJoinErrorId : undefined}
+                >
+                  {(fieldProps) => (
                     <input
-                      id="zr-settings-peer-password"
+                      {...fieldProps}
                       className="zr-settings-input"
-                      type="password"
-                      autoComplete="current-password"
-                      placeholder={t('wizard.peer.gatewayPasswordPlaceholder')}
-                      value={peerGatewayPassword}
+                      type="email"
+                      autoComplete="username"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      placeholder={t('wizard.peer.gatewayEmailPlaceholder')}
+                      value={peerGatewayEmail}
                       disabled={peerJoinBusy}
                       onChange={(e) => {
-                        setPeerGatewayPassword(e.currentTarget.value)
+                        setPeerGatewayEmail(e.currentTarget.value)
+                        setPeerSelectionToken('')
+                        setPeerCandidateNetworks([])
+                        setPeerSelectedNetId('')
                         if (peerJoinFail !== null) setPeerJoinFail(null)
                       }}
                     />
-                  </div>
+                  )}
+                </FormField>
+                {peerSelectionToken === '' && (
+                  <FormField
+                    id="zr-settings-peer-password"
+                    headClassName="zr-settings-head"
+                    style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 8 }}
+                    label={t('wizard.peer.gatewayPassword')}
+                    invalid={peerJoinFields.password}
+                    describedBy={peerJoinFields.password ? peerJoinErrorId : undefined}
+                  >
+                    {(fieldProps) => (
+                      <input
+                        {...fieldProps}
+                        className="zr-settings-input"
+                        type="password"
+                        autoComplete="current-password"
+                        placeholder={t('wizard.peer.gatewayPasswordPlaceholder')}
+                        value={peerGatewayPassword}
+                        disabled={peerJoinBusy}
+                        onChange={(e) => {
+                          setPeerGatewayPassword(e.currentTarget.value)
+                          if (peerJoinFail !== null) setPeerJoinFail(null)
+                        }}
+                      />
+                    )}
+                  </FormField>
                 )}
               </>
             )}
             {peerJoinMode === 'gateway' && peerCandidateNetworks.length > 1 && (
-              <div style={{ paddingTop: 8 }}>
-                <div className="zr-settings-head">
-                  <label htmlFor="zr-settings-peer-net">{t('wizard.peer.selectNetwork')}</label>
-                </div>
-                <select
-                  id="zr-settings-peer-net"
-                  className="zr-settings-input"
-                  disabled={peerJoinBusy}
-                  value={peerSelectedNetId}
-                  onChange={(e) => setPeerSelectedNetId(e.currentTarget.value)}
-                >
-                  {peerCandidateNetworks.map((net) => (
-                    <option key={net.id} value={net.id}>
-                      {net.name} ({net.id})
-                    </option>
-                  ))}
-                </select>
-                <p className="zr-settings-hint">{t('wizard.peer.selectNetworkHint')}</p>
-              </div>
+              <FormField
+                id="zr-settings-peer-net"
+                headClassName="zr-settings-head"
+                style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 8 }}
+                label={t('wizard.peer.selectNetwork')}
+                hint={t('wizard.peer.selectNetworkHint')}
+                hintClassName="zr-settings-hint"
+                invalid={peerJoinFields.net}
+                describedBy={peerJoinFields.net ? peerJoinErrorId : undefined}
+              >
+                {(fieldProps) => (
+                  <select
+                    {...fieldProps}
+                    className="zr-settings-input"
+                    disabled={peerJoinBusy}
+                    value={peerSelectedNetId}
+                    onChange={(e) => setPeerSelectedNetId(e.currentTarget.value)}
+                  >
+                    {peerCandidateNetworks.map((net) => (
+                      <option key={net.id} value={net.id}>
+                        {net.name} ({net.id})
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </FormField>
             )}
             <div className="zr-settings-row" style={{ paddingTop: 8, paddingBottom: 8 }}>
               <Button
@@ -1943,9 +2039,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                       ? t('wizard.peer.rejoin')
                       : t('wizard.peer.join')}
               </Button>
-              {peerJoinFail !== null && (
-                <span className="zr-settings-hint" data-invalid="true">
-                  {peerJoinFail === 'invalid-invite'
+              <FormError as="span" id={peerJoinErrorId} className="zr-settings-hint" data-invalid="true">
+                {peerJoinFail !== null
+                  ? (peerJoinFail === 'invalid-invite'
                     ? t('wizard.peer.joinInvalid')
                     : peerJoinFail === 'invalid-gateway'
                       ? t('wizard.peer.joinGatewayInvalid')
@@ -1957,15 +2053,17 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                             ? t('wizard.peer.joinManualDisabled')
                             : peerJoinFail === 'credentials-required'
                               ? t('wizard.peer.joinCredentialsRequired')
-                              : peerJoinFail === 'auth-failed'
-                                ? t('wizard.peer.joinAuthFailed')
-                                : peerJoinFail === 'selection-expired'
-                                  ? t('wizard.peer.joinSelectionExpired')
-                                  : peerJoinFail === 'rate-limited'
-                                    ? t('wizard.peer.joinRateLimited')
-                                    : t('wizard.peer.joinFailed', { reason: peerJoinFail })}
-                </span>
-              )}
+                              : peerJoinFail === 'email-required' || peerJoinFail === 'password-required'
+                                ? t('wizard.peer.joinCredentialsRequired')
+                                : peerJoinFail === 'auth-failed'
+                                  ? t('wizard.peer.joinAuthFailed')
+                                  : peerJoinFail === 'selection-expired'
+                                    ? t('wizard.peer.joinSelectionExpired')
+                                    : peerJoinFail === 'rate-limited'
+                                      ? t('wizard.peer.joinRateLimited')
+                                      : t('wizard.peer.joinFailed', { reason: peerJoinFail }))
+                  : null}
+              </FormError>
             </div>
           </div>
         </div>
@@ -2040,6 +2138,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     void copyTextToClipboard(effectiveHostedReadyUrl).then((ok) => {
                       if (ok) {
                         setHostedUrlCopied(true)
+                        announce(t('wizard.card.copied'))
                         window.setTimeout(() => setHostedUrlCopied(false), 1800)
                       }
                     })
@@ -2067,6 +2166,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                       void copyTextToClipboard(activeHostedTicketBox.loginUrl).then((ok) => {
                         if (ok) {
                           setHostedTicketCopied(true)
+                          announce(t('wizard.card.copied'))
                           window.setTimeout(() => setHostedTicketCopied(false), 1800)
                         }
                       })
@@ -2175,7 +2275,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                 <Button variant="outline" size="sm" disabled={!localOps || pairBusy} onClick={() => { void runPair() }}>
                   {pairBusy ? t('settings.pairingGenerating') : t('settings.pairingGenerate')}
                 </Button>
-                {pairFailed && <span className="zr-settings-hint" data-invalid="true">{t('settings.pairingFail')}</span>}
+                <FormError as="span" className="zr-settings-hint" data-invalid="true">
+                  {pairFailed ? t('settings.pairingFail') : null}
+                </FormError>
               </div>
               {shownPairing !== null && (
                 <div className="zr-settings-field">
@@ -2193,7 +2295,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
           <h3 className="zr-settings-card-title">{t('settings.devicesTitle')}</h3>
           {(data?.devices.length ?? 0) === 0 && <p className="zr-settings-hint">{t('settings.devicesEmpty')}</p>}
           {data?.devices.map(deviceRow)}
-          {deviceFailed && <p className="zr-settings-hint" data-invalid="true">{t('settings.actionFail')}</p>}
+          <FormError className="zr-settings-hint" data-invalid="true">
+            {deviceFailed ? t('settings.actionFail') : null}
+          </FormError>
           {(data?.devices.length ?? 0) > 0 && (
             <div className="zr-settings-row" style={{ paddingBottom: 12 }}>
               <Button variant="ghost" size="sm" disabled={!localOps || localBusy} onClick={() => {
@@ -2213,11 +2317,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
             <span className="zr-settings-badge" data-invalid={clientView?.limitReached === true ? 'true' : undefined}>{t('settings.client.poolCount', { count: serverRows.length, max: maxServers })}</span>
           </h3>
           <p className="zr-settings-hint" style={{ paddingTop: 4 }}>{t('settings.client.poolCapNote', { max: maxServers })}</p>
-          {clientView?.limitReached === true && (
-            <p className="zr-settings-limit-alert" data-invalid="true">
-              {t('settings.client.limitReached', { count: serverRows.length, max: maxServers })}
-            </p>
-          )}
+          <FormError className="zr-settings-limit-alert" data-invalid="true">
+            {clientView?.limitReached === true
+              ? t('settings.client.limitReached', { count: serverRows.length, max: maxServers })
+              : null}
+          </FormError>
           <div className="zr-settings-field">
             <div className="zr-settings-head">
               <label htmlFor="zr-settings-client-server">{t('settings.client.serverUrl')}</label>
@@ -2257,8 +2361,12 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
             <Button variant="outline" size="sm" disabled={!claimAllowed} onClick={() => { void runClaim() }}>
               {claimBusy ? t('settings.client.pairing') : t('settings.client.pair')}
             </Button>
-            {form.serverName.invalid && <span className="zr-settings-hint" data-invalid="true">{t('settings.client.fixDeviceName')}</span>}
-            {claimFail !== null && <span className="zr-settings-hint" data-invalid="true">{pairFailText(claimFail, t)}</span>}
+            <FormError as="span" className="zr-settings-hint" data-invalid="true">
+              {form.serverName.invalid ? t('settings.client.fixDeviceName') : null}
+            </FormError>
+            <FormError as="span" className="zr-settings-hint" data-invalid="true">
+              {claimFail !== null ? pairFailText(claimFail, t) : null}
+            </FormError>
           </div>
 
           <h3 className="zr-settings-card-title">{t('settings.client.serversTitle')}</h3>
@@ -2300,7 +2408,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               </div>
             )
           })}
-          {entryActionFailed && <p className="zr-settings-hint" data-invalid="true">{t('settings.actionFail')}</p>}
+          <FormError className="zr-settings-hint" data-invalid="true">
+            {entryActionFailed ? t('settings.actionFail') : null}
+          </FormError>
           {serverRows.length > 0 && (
             <div className="zr-settings-row" style={{ paddingBottom: 12 }}>
               <Button variant="ghost" size="sm" disabled={entryBusy !== null} onClick={() => { void runUnpairAllServers() }}>
@@ -2311,7 +2421,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
 
           <h3 className="zr-settings-card-title">{t('settings.client.statusTitle')}</h3>
           <div className="zr-settings-row" style={{ paddingBottom: 4 }}>
-            <p className="zr-settings-status-line" style={{ flex: 1 }} data-down={clientView !== undefined && (clientView.state === 'unreachable' || clientView.state === 'unexpected' || clientView.state === 'revoked' || clientView.state === 'invalid-url' || clientView.state === 'incompatible') ? 'true' : undefined}>
+            <p
+              className="zr-settings-status-line"
+              style={{ flex: 1 }}
+              data-down={clientView !== undefined && (clientView.state === 'unreachable' || clientView.state === 'unexpected' || clientView.state === 'revoked' || clientView.state === 'invalid-url' || clientView.state === 'incompatible') ? 'true' : undefined}
+            >
               {clientView === undefined ? '' : clientStatusText(clientView, now, t)}
             </p>
             {/* T43 立即重连（#56 重订资格）：按钮看真实 offline 状态
@@ -2561,7 +2675,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
             if (e.target === e.currentTarget) setTelemetryModalOpen(false)
           }}
         >
-          <div className="zr-settings-modal">
+          <div ref={telemetryDialogRef} className="zr-settings-modal" tabIndex={-1}>
             <div className="zr-settings-modalHead">
               <span className="zr-settings-head-title">{t('settings.telemetry.previewTitle')}</span>
               <span style={{ flex: 1 }} />
@@ -2611,6 +2725,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
           <p className="zr-settings-hint">{t('settings.debug.hint')}</p>
         </div>
       </div>
+      {announcer}
     </div>
   )
 }
@@ -2674,7 +2789,9 @@ function SharesList({ shares, t }: { shares: SharesStore, t: SectionT }) {
       <h3 className="zr-settings-card-title">{t('settings.shareListTitle')}</h3>
       {entries.length === 0 && <p className="zr-settings-hint">{t('settings.shareListEmpty')}</p>}
       {entries.map(shareRow)}
-      {shareFailed && <p className="zr-settings-hint" data-invalid="true">{t('settings.shareActionFail')}</p>}
+      <FormError className="zr-settings-hint" data-invalid="true">
+        {shareFailed ? t('settings.shareActionFail') : null}
+      </FormError>
       {entries.length > 0 && (
         <div className="zr-settings-row" style={{ paddingBottom: 12 }}>
           <Button variant="ghost" size="sm" disabled={shareBusy} onClick={() => { void runUnshareAll() }}>

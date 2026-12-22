@@ -35,14 +35,15 @@ export interface BetterSidebarSurface {
   methods: string[]
 }
 
-/** The dispatcher namespaces the plugin has used across 0.25.0–0.34.0-alpha.0.
+/** The dispatcher namespaces the plugin has used across 0.25.0–0.36.0.
  * The same object-key regex also matches unrelated tables in the bundle, so
  * only these prefixes count (the PB-12 test's filter, verbatim, plus the
- * 0.34.0-alpha.0 additions `clues` and `selection`). Appending a namespace is
- * digest-stable for the OLD generations — the old builds dispatch nothing
- * under it — but it must be verified per generation (done for 0.33.0:
- * `394de9f588d37092` unchanged). */
-const NAMESPACE_PATTERN = /^(session|fs|git|changes|subagents|workflows|teams|settings|open|archive|sidechat|clues|selection)\./u
+ * 0.34.0-alpha.0 additions `clues` and `selection`, and 0.36.0's `media`).
+ * Appending a namespace is digest-stable for the OLD generations — the old
+ * builds dispatch nothing under it — but it must be verified per generation
+ * (done for 0.33.0: `394de9f588d37092` unchanged; 0.35.1: `7614a30a431915da`
+ * unchanged). */
+const NAMESPACE_PATTERN = /^(session|fs|git|changes|subagents|workflows|teams|settings|open|archive|sidechat|clues|selection|media)\./u
 
 /** A healthy build of any supported generation yields at least this many
  * dispatch keys (0.25.0 already serves 45+). Fewer means the extractor lost

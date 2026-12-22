@@ -13,6 +13,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 
 import { copyTextToClipboard } from '../clipboard';
+import { FormError } from './LiveRegion';
 import { formatBytes, formatRate } from '../format';
 import { LOCALE_STORAGE_KEY, resolveLocale } from '../i18n/locales';
 import type { Locale, LocaleKey, TranslateFn } from '../i18n/locales';
@@ -619,7 +620,7 @@ export function AdminView(props: AdminViewProps) {
         </div>
       )}
 
-      {updateActionError !== null && <p className="form-error">{updateActionError}</p>}
+      <FormError>{updateActionError}</FormError>
       {anySliceError && <p className="field-hint">{t('admin.sliceError')}</p>}
 
       <div className="admin-tabs" role="tablist" aria-label={t('view.admin')} onKeyDown={handleTablistKeyDown}>
