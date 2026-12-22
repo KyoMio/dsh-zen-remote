@@ -21,14 +21,17 @@ import {
   SETTINGS_KEYS,
   SEAT_OCCUPYING_STATUSES,
   StoreError,
+  buildSyntheticDefaultGroup,
   currentUtcYearMonth,
   decodeMemberStatus,
   decideJoinAttempt,
   decideOtpVerify,
   decideTransition,
   encodeSettingsValue,
+  isUserGroupExpired,
   parseExtendedSettingsRows,
   parseSettingsRows,
+  resolveEffectiveGroupFromMap,
   resolveInviteTtlMs,
   validateGroupInput,
   PEER_DIRECT_MAX_RTT_MS_DEFAULT,
@@ -54,6 +57,7 @@ import type {
   MemberRecord,
   MemberStatus,
   NatType,
+  NetworkMemberStats,
   NetworkPatch,
   NetworkRecord,
   PwaMemberLookup,
@@ -72,6 +76,11 @@ import type {
   UserRecord,
   VerifyEmailOtpInput,
 } from './types.js';
+
+/** 旧库 hosted_route_id 回填批量：每批独立短事务，避免大表长事务与锁竞争 */
+const HOSTED_ROUTE_BACKFILL_BATCH_SIZE = 500;
+/** hosted_route_id 索引创建的事务级咨询锁 key：双实例并发 initSchema 时串行 DDL，避免系统目录 23505 */
+const HOSTED_ROUTE_INDEX_LOCK_KEY = 1515279694;
 
 const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
   `CREATE TABLE IF NOT EXISTS system_settings (
@@ -120,6 +129,7 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
     name TEXT,
     note TEXT,
     pwa_subdomain TEXT,
+    hosted_route_id TEXT,
     status TEXT NOT NULL CHECK (status IN ('pending','authorized','paused','mismatch','revoked')),
     public_key_hex TEXT NOT NULL,
     candidate_public_key_hex TEXT,
@@ -133,6 +143,7 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
   )`,
   "ALTER TABLE network_members ADD COLUMN IF NOT EXISTS device_role TEXT CHECK (device_role IN ('owner', 'member'))",
   'ALTER TABLE network_members ADD COLUMN IF NOT EXISTS pwa_subdomain TEXT',
+  'ALTER TABLE network_members ADD COLUMN IF NOT EXISTS hosted_route_id TEXT',
   'CREATE UNIQUE INDEX IF NOT EXISTS idx_members_pwa_subdomain ON network_members(pwa_subdomain) WHERE pwa_subdomain IS NOT NULL',
   // GC-2：用户组 / 月度中转流量 / 邮箱 OTP
   `CREATE TABLE IF NOT EXISTS user_groups (
@@ -403,6 +414,54 @@ export class PgStore implements GatewayStore {
   async initSchema(): Promise<void> {
     for (const ddl of PG_SCHEMA_STATEMENTS) {
       await this.query(ddl, []);
+    }
+    await this.backfillHostedRouteIds();
+    await this.inTransaction(async (tx) => {
+      await tx('SELECT pg_advisory_xact_lock($1::bigint)', [HOSTED_ROUTE_INDEX_LOCK_KEY]);
+      await tx(
+        'CREATE INDEX IF NOT EXISTS idx_members_hosted_route_id ON network_members(hosted_route_id)',
+        [],
+      );
+    });
+  }
+
+  private async backfillHostedRouteIds(batchSize = HOSTED_ROUTE_BACKFILL_BATCH_SIZE): Promise<void> {
+    while (true) {
+      // 选批与 unnest 更新同处一个短事务：SELECT ... FOR UPDATE 按主键顺序真实锁定目标行，
+      // 并发实例持锁顺序一致，避免 UPDATE FROM 计划不保证加锁顺序导致 40P01 死锁。
+      const batchLength = await this.inTransaction(async (tx) => {
+        const { rows } = await tx(
+          `SELECT network_id, node_id
+           FROM network_members
+           WHERE hosted_route_id IS NULL
+           ORDER BY network_id, node_id
+           LIMIT $1
+           FOR UPDATE`,
+          [batchSize],
+        );
+        if (rows.length === 0) return 0;
+        const networkIds: string[] = [];
+        const nodeIds: string[] = [];
+        const routeIds: string[] = [];
+        for (const row of rows) {
+          const networkId = str(row.network_id);
+          const nodeId = str(row.node_id);
+          networkIds.push(networkId);
+          nodeIds.push(nodeId);
+          routeIds.push(deriveHostedRouteId(networkId, nodeId));
+        }
+        await tx(
+          `UPDATE network_members AS m
+           SET hosted_route_id = v.hosted_route_id
+           FROM unnest($1::text[], $2::text[], $3::text[]) AS v(network_id, node_id, hosted_route_id)
+           WHERE m.network_id = v.network_id
+             AND m.node_id = v.node_id
+             AND m.hosted_route_id IS NULL`,
+          [networkIds, nodeIds, routeIds],
+        );
+        return rows.length;
+      });
+      if (batchLength === 0 || batchLength < batchSize) break;
     }
   }
 
@@ -908,43 +967,37 @@ export class PgStore implements GatewayStore {
     groupExpiresAt: string | null,
     nowMs: number,
   ): Promise<{ group: UserGroupRecord; isExpiredFallback: boolean }> {
-    const expiresMs = groupExpiresAt !== null ? Date.parse(groupExpiresAt) : Number.NaN;
-    const isExpiredFallback = Number.isFinite(expiresMs) && expiresMs <= nowMs;
-    let row: Row | undefined;
-    if (!isExpiredFallback) {
+    const groupById = new Map<string, UserGroupRecord>();
+    if (!isUserGroupExpired(groupExpiresAt, nowMs)) {
       const found = await q('SELECT * FROM user_groups WHERE id = $1', [assignedGroupId]);
-      row = found.rows[0] as Row | undefined;
+      const assignedRow = found.rows[0] as Row | undefined;
+      if (assignedRow !== undefined) {
+        const assigned = mapGroupRow(assignedRow);
+        groupById.set(assigned.id, assigned);
+      }
     }
-    if (row === undefined) {
+    let fallbackDefaultGroup: UserGroupRecord | undefined;
+    if (groupById.size === 0) {
       const activeDefault = await q('SELECT * FROM user_groups WHERE is_default = TRUE LIMIT 1', []);
-      row = activeDefault.rows[0] as Row | undefined;
+      let fallbackRow = activeDefault.rows[0] as Row | undefined;
+      if (fallbackRow === undefined) {
+        const fallback = await q('SELECT * FROM user_groups WHERE id = $1', [DEFAULT_GROUP_ID]);
+        fallbackRow = fallback.rows[0] as Row | undefined;
+      }
+      if (fallbackRow !== undefined) {
+        fallbackDefaultGroup = mapGroupRow(fallbackRow);
+        groupById.set(fallbackDefaultGroup.id, fallbackDefaultGroup);
+      }
     }
-    if (row === undefined) {
-      const fallback = await q('SELECT * FROM user_groups WHERE id = $1', [DEFAULT_GROUP_ID]);
-      row = fallback.rows[0] as Row | undefined;
-    }
+    const { effectiveGroup, isExpiredFallback } = resolveEffectiveGroupFromMap(
+      { groupId: assignedGroupId, groupExpiresAt },
+      groupById,
+      fallbackDefaultGroup,
+      nowMs,
+    );
     return {
-      group: row !== undefined ? mapGroupRow(row) : await this.syntheticDefaultGroupOn(q),
+      group: effectiveGroup ?? buildSyntheticDefaultGroup(await this.querySettingsOn(q)),
       isExpiredFallback,
-    };
-  }
-
-  /** 默认组行缺失（损坏库）时的兜底：按当前 system_settings 合成 grp_default 记录 */
-  private async syntheticDefaultGroupOn(q: PgQueryFn): Promise<UserGroupRecord> {
-    const settings = await this.querySettingsOn(q);
-    const epoch = new Date(0).toISOString();
-    return {
-      id: DEFAULT_GROUP_ID,
-      code: DEFAULT_GROUP_CODE,
-      name: DEFAULT_GROUP_NAME,
-      description: '',
-      isDefault: true,
-      maxNetworks: settings.maxNetworksPerUser,
-      maxPeersPerNetwork: settings.defaultMaxPeers,
-      relayRateKbps: settings.relayRateKbps,
-      monthlyRelayQuotaBytes: null,
-      createdAt: epoch,
-      updatedAt: epoch,
     };
   }
 
@@ -985,6 +1038,59 @@ export class PgStore implements GatewayStore {
       yearMonth,
     ]);
     return rows.length > 0 ? toNum((rows[0] as Row).relay_bytes) : 0;
+  }
+
+  async listMonthlyRelayUsage(yearMonth: string): Promise<Map<string, number>> {
+    const { rows } = await this.query('SELECT user_id, relay_bytes FROM monthly_relay_usage WHERE year_month = $1', [
+      yearMonth,
+    ]);
+    const usage = new Map<string, number>();
+    for (const raw of rows) {
+      const row = raw as Row;
+      usage.set(str(row.user_id), toNum(row.relay_bytes));
+    }
+    return usage;
+  }
+
+  async countNetworksByOwner(): Promise<Map<string, number>> {
+    const { rows } = await this.query('SELECT owner_id, COUNT(*) AS count FROM networks GROUP BY owner_id', []);
+    const counts = new Map<string, number>();
+    for (const raw of rows) {
+      const row = raw as Row;
+      counts.set(str(row.owner_id), toNum(row.count));
+    }
+    return counts;
+  }
+
+  async sumCumulativeRelayBytes(): Promise<number> {
+    const { rows } = await this.query(
+      'SELECT COALESCE(SUM(cumulative_relay_bytes), 0) AS total FROM network_members',
+      [],
+    );
+    return rows.length > 0 ? toNum((rows[0] as Row).total) : 0;
+  }
+
+  async countNetworkMemberStats(networkIds: ReadonlyArray<string>): Promise<Map<string, NetworkMemberStats>> {
+    const stats = new Map<string, NetworkMemberStats>();
+    if (networkIds.length === 0) return stats;
+    const uniqueIds = [...new Set(networkIds)];
+    const { rows } = await this.query(
+      `SELECT network_id,
+         COALESCE(SUM(CASE WHEN status IN (${OCCUPYING_SQL}) THEN 1 ELSE 0 END), 0) AS total_devices,
+         COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count
+       FROM network_members
+       WHERE network_id = ANY($1::text[])
+       GROUP BY network_id`,
+      [uniqueIds],
+    );
+    for (const raw of rows) {
+      const row = raw as Row;
+      stats.set(str(row.network_id), {
+        totalDevices: toNum(row.total_devices),
+        pendingCount: toNum(row.pending_count),
+      });
+    }
+    return stats;
   }
 
   async reserveRelayLease(input: RelayLeaseRequest, nowMs = Date.now()): Promise<RelayLease | null> {
@@ -1167,24 +1273,8 @@ export class PgStore implements GatewayStore {
     groupExpiresAt: string | null,
     nowMs: number,
   ): Promise<number> {
-    const expiresMs = groupExpiresAt !== null ? Date.parse(groupExpiresAt) : Number.NaN;
-    const expired = Number.isFinite(expiresMs) && expiresMs <= nowMs;
-    let rows: Array<Record<string, unknown>> = [];
-    if (!expired) {
-      const found = await tx('SELECT max_networks FROM user_groups WHERE id = $1', [assignedGroupId]);
-      rows = found.rows;
-    }
-    if (rows.length === 0) {
-      const activeDefault = await tx('SELECT max_networks FROM user_groups WHERE is_default = TRUE LIMIT 1', []);
-      rows = activeDefault.rows;
-    }
-    if (rows.length === 0) {
-      const fallback = await tx('SELECT max_networks FROM user_groups WHERE id = $1', [DEFAULT_GROUP_ID]);
-      rows = fallback.rows;
-    }
-    if (rows.length > 0) return toNum((rows[0] as Row).max_networks);
-    const settings = await this.querySettingsOn(tx);
-    return settings.maxNetworksPerUser;
+    const { group } = await this.resolveEffectiveGroupOn(tx, assignedGroupId, groupExpiresAt, nowMs);
+    return group.maxNetworks;
   }
 
   async createNetwork(input: CreateNetworkInput): Promise<NetworkRecord> {
@@ -1381,9 +1471,10 @@ export class PgStore implements GatewayStore {
           );
           return mapMemberRow(updated.rows[0] as Row);
         }
+        const hostedRouteId = deriveHostedRouteId(input.networkId, input.nodeId);
         const inserted = await tx(
-          'INSERT INTO network_members (network_id, node_id, name, note, status, public_key_hex, candidate_public_key_hex, nat_type, created_at, device_role) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9) RETURNING *',
-          [input.networkId, input.nodeId, input.name ?? null, input.note ?? null, nextStatus, input.publicKeyHex, 'unknown', new Date(), deviceRole],
+          'INSERT INTO network_members (network_id, node_id, name, note, hosted_route_id, status, public_key_hex, candidate_public_key_hex, nat_type, created_at, device_role) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9, $10) RETURNING *',
+          [input.networkId, input.nodeId, input.name ?? null, input.note ?? null, hostedRouteId, nextStatus, input.publicKeyHex, 'unknown', new Date(), deviceRole],
         );
         return mapMemberRow(inserted.rows[0] as Row);
       }
@@ -1486,16 +1577,6 @@ export class PgStore implements GatewayStore {
     };
   }
 
-  private findPwaLookupByRouteId(rows: Row[], targetRouteId: string): PwaMemberLookup | null {
-    for (const raw of rows) {
-      const row = raw as Row;
-      if (deriveHostedRouteId(str(row.network_id), str(row.node_id)) === targetRouteId) {
-        return this.mapPwaLookup(row);
-      }
-    }
-    return null;
-  }
-
   async findMemberByPwaLabel(label: string): Promise<PwaMemberLookup | null> {
     const normalized = label.trim().toLowerCase();
     if (normalized.length === 0) return null;
@@ -1508,21 +1589,21 @@ export class PgStore implements GatewayStore {
     }
     const autoMatch = /^d-([a-f0-9]{16})$/.exec(normalized);
     if (autoMatch === null) return null;
-    const candidates = await this.query(
-      "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked' AND pwa_subdomain IS NULL",
-      [],
+    const fallback = await this.query(
+      "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = $1 AND status <> 'revoked' AND pwa_subdomain IS NULL LIMIT 1",
+      [autoMatch[1] as string],
     );
-    return this.findPwaLookupByRouteId(candidates.rows as Row[], autoMatch[1] as string);
+    return fallback.rows.length > 0 ? this.mapPwaLookup(fallback.rows[0] as Row) : null;
   }
 
   async findMemberByHostedRouteId(routeId: string): Promise<PwaMemberLookup | null> {
     const normalized = routeId.trim().toLowerCase();
     if (!/^[a-f0-9]{16}$/.test(normalized)) return null;
     const { rows } = await this.query(
-      "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked'",
-      [],
+      "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = $1 AND status <> 'revoked' LIMIT 1",
+      [normalized],
     );
-    return this.findPwaLookupByRouteId(rows as Row[], normalized);
+    return rows.length > 0 ? this.mapPwaLookup(rows[0] as Row) : null;
   }
 
   async removeMember(networkId: string, nodeId: string): Promise<void> {

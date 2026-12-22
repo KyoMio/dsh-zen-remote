@@ -3304,4 +3304,154 @@ describe('Slice 1 GET/PATCH /api/v1/admin/settings advancedTuning & inheritance'
       await stopServer(h);
     }
   });
+
+  test('constant store query counts on /admin/runtime, /admin/users, and /networks regardless of U, N, M', async () => {
+    const rawStore = new SqliteStore({
+      seed: seedSettings({ maxNetworksPerUser: 20, defaultMaxPeers: 16 }),
+    });
+    const counts = new Map();
+    const countedStore = new Proxy(rawStore, {
+      get(target, prop, receiver) {
+        const val = Reflect.get(target, prop, receiver);
+        if (typeof val !== 'function') return val;
+        return function (...args) {
+          if (prop !== 'getSessionUser' && prop !== 'close') {
+            counts.set(String(prop), (counts.get(String(prop)) ?? 0) + 1);
+          }
+          return val.apply(target, args);
+        };
+      },
+    });
+    const totalCalls = () => [...counts.values()].reduce((a, b) => a + b, 0);
+
+    const onlineByUser = new Map();
+    const relayKbpsByUser = new Map();
+    const runtime = {
+      getOnlineCountByNetwork: () => 1,
+      getOnlineCountByUser: (id) => onlineByUser.get(id) ?? 0,
+      getRelayKbpsByUser: (id) => relayKbpsByUser.get(id) ?? 0,
+      snapshotRuntimeStats: () => ({
+        totalOnlineDevices: [...onlineByUser.values()].reduce((a, b) => a + b, 0),
+        totalLiveRelayKbps: [...relayKbpsByUser.values()].reduce((a, b) => a + b, 0),
+        onlineByUser,
+        relayKbpsByUser,
+      }),
+    };
+
+    const h = await startServer({ store: countedStore, runtime });
+    try {
+      const admin = await seedSession(rawStore, { email: ADMIN_EMAIL, role: 'admin' });
+      const proGroup = await rawStore.createUserGroup({
+        code: 'pro',
+        name: 'Pro',
+        maxNetworks: 20,
+        maxPeersPerNetwork: 16,
+        relayRateKbps: 8192,
+        monthlyRelayQuotaBytes: 1024 * 1024,
+      });
+
+      const tenants = [];
+      for (let i = 0; i < 8; i++) {
+        const expired = i % 2 === 1;
+        const u = await rawStore.createUser({
+          email: `scale-u${i}@local`,
+          passwordHash: TENANT_HASH,
+          role: 'user',
+          groupId: proGroup.id,
+          groupExpiresAt: expired ? '2020-01-01T00:00:00.000Z' : '2099-01-01T00:00:00.000Z',
+        });
+        tenants.push(u);
+        onlineByUser.set(u.id, i + 1);
+        relayKbpsByUser.set(u.id, (i + 1) * 10);
+      }
+      const primaryTenant = tenants[0];
+      const primarySession = await rawStore.createSession(primaryTenant.id, 7 * 86_400_000);
+      const primaryCookie = `zr_gw_session=${primarySession.token}`;
+
+      const joinKeyEnc = encryptSecret('b'.repeat(64), MASTER_KEY);
+      const yearMonth = new Date().toISOString().slice(0, 7);
+      let expectedCumulative = 0;
+      const telemetry = [];
+
+      // Give primaryTenant 6 networks and each other tenant 2 networks (20 networks total, 40 members)
+      for (let i = 0; i < tenants.length; i++) {
+        const netCount = i === 0 ? 6 : 2;
+        for (let j = 0; j < netCount; j++) {
+          const net = await rawStore.createNetwork({
+            ownerId: tenants[i].id,
+            name: `u${i}-net${j}`,
+            admissionMode: 'both',
+            joinKeyEnc,
+            maxPeers: 8,
+          });
+          await rawStore.upsertMemberJoinAttempt({
+            networkId: net.id,
+            nodeId: `auth-${i}-${j}`,
+            publicKeyHex: `${String(i * 100 + j).padStart(64, '1')}`,
+            joinKeyMatched: true,
+            verifiedJoinKeyEnc: joinKeyEnc,
+          });
+          await rawStore.upsertMemberJoinAttempt({
+            networkId: net.id,
+            nodeId: `pend-${i}-${j}`,
+            publicKeyHex: `${String(i * 100 + j).padStart(64, '2')}`,
+            joinKeyMatched: false,
+          });
+          const bytes = 1000 * (i + 1);
+          expectedCumulative += bytes;
+          telemetry.push({
+            networkId: net.id,
+            nodeId: `auth-${i}-${j}`,
+            relayBytesDelta: bytes,
+            lastSeenAt: `${yearMonth}-10T00:00:00.000Z`,
+          });
+        }
+      }
+      await rawStore.flushMemberTelemetry(telemetry);
+
+      // 1. GET /api/v1/admin/runtime: <= 2 store queries
+      counts.clear();
+      const rt = await api(h.base, 'GET', '/api/v1/admin/runtime', { cookie: admin.cookie });
+      assert.equal(rt.status, 200);
+      assert.ok(totalCalls() <= 2, `expected <= 2 store calls for /admin/runtime, got ${totalCalls()}: ${JSON.stringify(Object.fromEntries(counts))}`);
+      assert.equal(rt.json.data.cumulativeRelayBytes, expectedCumulative);
+      assert.equal(rt.json.data.onlineDevices, 36);
+      assert.equal(rt.json.data.totalLiveRelayKbps, 360);
+
+      // 2. GET /api/v1/admin/users: <= 4 store queries, exact 19-key rows + expired-group fallback
+      counts.clear();
+      const usersRes = await api(h.base, 'GET', '/api/v1/admin/users', { cookie: admin.cookie });
+      assert.equal(usersRes.status, 200);
+      assert.ok(totalCalls() <= 4, `expected <= 4 store calls for /admin/users, got ${totalCalls()}: ${JSON.stringify(Object.fromEntries(counts))}`);
+      assert.equal(usersRes.json.data.length, 9);
+      const activeRow = usersRes.json.data.find((r) => r.id === primaryTenant.id);
+      const expiredRow = usersRes.json.data.find((r) => r.id === tenants[1].id);
+      assert.equal(Object.keys(activeRow).length, 19);
+      assert.equal(activeRow.isExpiredFallback, false);
+      assert.equal(activeRow.effectiveGroupId, proGroup.id);
+      assert.equal(activeRow.networkCount, 6);
+      assert.equal(activeRow.onlineDevices, 1);
+      assert.equal(activeRow.relayKbps, 10);
+      assert.equal(activeRow.monthlyRelayBytes, 6000);
+      assert.equal(expiredRow.isExpiredFallback, true);
+      assert.equal(expiredRow.groupId, proGroup.id);
+      assert.equal(expiredRow.groupCode, 'pro');
+      assert.equal(expiredRow.effectiveGroupId, 'grp_default');
+      assert.equal(expiredRow.networkCount, 2);
+
+      // 3. GET /api/v1/networks: exactly 2 store queries regardless of N=6
+      counts.clear();
+      const netsRes = await api(h.base, 'GET', '/api/v1/networks', { cookie: primaryCookie });
+      assert.equal(netsRes.status, 200);
+      assert.equal(totalCalls(), 2, `expected 2 store calls for /networks, got ${totalCalls()}: ${JSON.stringify(Object.fromEntries(counts))}`);
+      assert.equal(netsRes.json.data.length, 6);
+      for (const card of netsRes.json.data) {
+        assert.equal(card.totalDevices, 1);
+        assert.equal(card.pendingCount, 1);
+        assert.equal(card.onlineDevices, 1);
+      }
+    } finally {
+      await stopServer(h);
+    }
+  });
 });

@@ -23,14 +23,17 @@ import {
   SETTINGS_KEYS,
   SEAT_OCCUPYING_STATUSES,
   StoreError,
+  buildSyntheticDefaultGroup,
   currentUtcYearMonth,
   decodeMemberStatus,
   decideJoinAttempt,
   decideOtpVerify,
   decideTransition,
   encodeSettingsValue,
+  isUserGroupExpired,
   parseExtendedSettingsRows,
   parseSettingsRows,
+  resolveEffectiveGroupFromMap,
   resolveInviteTtlMs,
   validateGroupInput,
   PEER_DIRECT_MAX_RTT_MS_DEFAULT,
@@ -56,6 +59,7 @@ import type {
   MemberRecord,
   MemberStatus,
   NatType,
+  NetworkMemberStats,
   NetworkPatch,
   NetworkRecord,
   PwaMemberLookup,
@@ -147,6 +151,7 @@ CREATE TABLE IF NOT EXISTS network_members (
   name TEXT,
   note TEXT,
   pwa_subdomain TEXT,
+  hosted_route_id TEXT,
   status TEXT NOT NULL CHECK (status IN ('pending','authorized','paused','mismatch','revoked')),
   public_key_hex TEXT NOT NULL,
   candidate_public_key_hex TEXT,
@@ -292,7 +297,12 @@ export class SqliteStore implements GatewayStore {
     if (!memberColumns.some((column) => column.name === 'pwa_subdomain')) {
       this.db.exec('ALTER TABLE network_members ADD COLUMN pwa_subdomain TEXT');
     }
+    if (!memberColumns.some((column) => column.name === 'hosted_route_id')) {
+      this.db.exec('ALTER TABLE network_members ADD COLUMN hosted_route_id TEXT');
+    }
+    this.backfillHostedRouteIds();
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_members_pwa_subdomain ON network_members(pwa_subdomain) WHERE pwa_subdomain IS NOT NULL');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_members_hosted_route_id ON network_members(hosted_route_id)');
     // 无 seed 的重开也做缺键补齐 + 默认组兜底（INSERT OR IGNORE 不会覆盖已有值）
     this.seedSettings(options.seed ?? {});
   }
@@ -311,6 +321,23 @@ export class SqliteStore implements GatewayStore {
     if (!present.has('email_verified_at')) {
       this.db.exec('ALTER TABLE users ADD COLUMN email_verified_at TEXT');
     }
+  }
+
+  private backfillHostedRouteIds(): void {
+    const missing = this.db
+      .prepare('SELECT network_id, node_id FROM network_members WHERE hosted_route_id IS NULL')
+      .all() as Row[];
+    if (missing.length === 0) return;
+    this.tx(() => {
+      const update = this.db.prepare(
+        'UPDATE network_members SET hosted_route_id = ? WHERE network_id = ? AND node_id = ? AND hosted_route_id IS NULL',
+      );
+      for (const row of missing) {
+        const networkId = str(row.network_id);
+        const nodeId = str(row.node_id);
+        update.run(deriveHostedRouteId(networkId, nodeId), networkId, nodeId);
+      }
+    });
   }
 
   /** 旧库平滑迁移：networks 缺列即补（peer-network-switch T3 新增 RTT 上限） */
@@ -465,40 +492,34 @@ export class SqliteStore implements GatewayStore {
     groupExpiresAt: string | null,
     nowMs: number,
   ): { group: UserGroupRecord; isExpiredFallback: boolean } {
-    const expiresMs = groupExpiresAt !== null ? Date.parse(groupExpiresAt) : Number.NaN;
-    const isExpiredFallback = Number.isFinite(expiresMs) && expiresMs <= nowMs;
-    let row: Row | undefined;
-    if (!isExpiredFallback) {
-      row = this.getGroupRowById(assignedGroupId);
+    const groupById = new Map<string, UserGroupRecord>();
+    if (!isUserGroupExpired(groupExpiresAt, nowMs)) {
+      const assignedRow = this.getGroupRowById(assignedGroupId);
+      if (assignedRow !== undefined) {
+        const assigned = mapGroupRow(assignedRow);
+        groupById.set(assigned.id, assigned);
+      }
     }
-    if (row === undefined) {
-      row = this.db.prepare('SELECT * FROM user_groups WHERE is_default = 1 LIMIT 1').get() as Row | undefined;
+    let fallbackDefaultGroup: UserGroupRecord | undefined;
+    if (groupById.size === 0) {
+      let row = this.db.prepare('SELECT * FROM user_groups WHERE is_default = 1 LIMIT 1').get() as Row | undefined;
+      if (row === undefined) {
+        row = this.getGroupRowById(DEFAULT_GROUP_ID);
+      }
+      if (row !== undefined) {
+        fallbackDefaultGroup = mapGroupRow(row);
+        groupById.set(fallbackDefaultGroup.id, fallbackDefaultGroup);
+      }
     }
-    if (row === undefined) {
-      row = this.getGroupRowById(DEFAULT_GROUP_ID);
-    }
+    const { effectiveGroup, isExpiredFallback } = resolveEffectiveGroupFromMap(
+      { groupId: assignedGroupId, groupExpiresAt },
+      groupById,
+      fallbackDefaultGroup,
+      nowMs,
+    );
     return {
-      group: row !== undefined ? mapGroupRow(row) : this.syntheticDefaultGroup(),
+      group: effectiveGroup ?? buildSyntheticDefaultGroup(this.getSettingsSync()),
       isExpiredFallback,
-    };
-  }
-
-  /** 默认组行缺失（损坏库）时的兜底：按当前 system_settings 合成 grp_default 记录 */
-  private syntheticDefaultGroup(): UserGroupRecord {
-    const settings = this.getSettingsSync();
-    const epoch = new Date(0).toISOString();
-    return {
-      id: DEFAULT_GROUP_ID,
-      code: DEFAULT_GROUP_CODE,
-      name: DEFAULT_GROUP_NAME,
-      description: '',
-      isDefault: true,
-      maxNetworks: settings.maxNetworksPerUser,
-      maxPeersPerNetwork: settings.defaultMaxPeers,
-      relayRateKbps: settings.relayRateKbps,
-      monthlyRelayQuotaBytes: null,
-      createdAt: epoch,
-      updatedAt: epoch,
     };
   }
 
@@ -872,7 +893,7 @@ export class SqliteStore implements GatewayStore {
     const { group, isExpiredFallback } = this.resolveEffectiveGroupSync(user.groupId, user.groupExpiresAt, at);
     const yearMonth = currentUtcYearMonth(at);
     const usageRow = this.db
-      .prepare('SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = ? AND year_month = ?')
+      .prepare('SELECT CAST(relay_bytes AS TEXT) AS relay_bytes FROM monthly_relay_usage WHERE user_id = ? AND year_month = ?')
       .get(userId, yearMonth) as Row | undefined;
     return {
       group,
@@ -894,9 +915,66 @@ export class SqliteStore implements GatewayStore {
 
   async getMonthlyRelayUsage(userId: string, yearMonth: string): Promise<number> {
     const row = this.db
-      .prepare('SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = ? AND year_month = ?')
+      .prepare('SELECT CAST(relay_bytes AS TEXT) AS relay_bytes FROM monthly_relay_usage WHERE user_id = ? AND year_month = ?')
       .get(userId, yearMonth) as Row | undefined;
     return row === undefined ? 0 : toNum(row.relay_bytes);
+  }
+
+  async listMonthlyRelayUsage(yearMonth: string): Promise<Map<string, number>> {
+    const rows = this.db
+      .prepare('SELECT user_id, CAST(relay_bytes AS TEXT) AS relay_bytes FROM monthly_relay_usage WHERE year_month = ?')
+      .all(yearMonth) as Row[];
+    const usage = new Map<string, number>();
+    for (const row of rows) {
+      usage.set(str(row.user_id), toNum(row.relay_bytes));
+    }
+    return usage;
+  }
+
+  async countNetworksByOwner(): Promise<Map<string, number>> {
+    const rows = this.db
+      .prepare('SELECT owner_id, COUNT(*) AS count FROM networks GROUP BY owner_id')
+      .all() as Row[];
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+      counts.set(str(row.owner_id), toNum(row.count));
+    }
+    return counts;
+  }
+
+  async sumCumulativeRelayBytes(): Promise<number> {
+    const row = this.db
+      .prepare('SELECT CAST(COALESCE(SUM(cumulative_relay_bytes), 0) AS TEXT) AS total FROM network_members')
+      .get() as Row | undefined;
+    return row === undefined ? 0 : toNum(row.total);
+  }
+
+  async countNetworkMemberStats(networkIds: ReadonlyArray<string>): Promise<Map<string, NetworkMemberStats>> {
+    const stats = new Map<string, NetworkMemberStats>();
+    if (networkIds.length === 0) return stats;
+    const uniqueIds = [...new Set(networkIds)];
+    const chunkSize = 500;
+    for (let offset = 0; offset < uniqueIds.length; offset += chunkSize) {
+      const chunk = uniqueIds.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(
+          `SELECT network_id,
+            COALESCE(SUM(CASE WHEN status IN (${OCCUPYING_SQL}) THEN 1 ELSE 0 END), 0) AS total_devices,
+            COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count
+           FROM network_members
+           WHERE network_id IN (${placeholders})
+           GROUP BY network_id`,
+        )
+        .all(...chunk) as Row[];
+      for (const row of rows) {
+        stats.set(str(row.network_id), {
+          totalDevices: toNum(row.total_devices),
+          pendingCount: toNum(row.pending_count),
+        });
+      }
+    }
+    return stats;
   }
 
   async reserveRelayLease(input: RelayLeaseRequest, nowMs = Date.now()): Promise<RelayLease | null> {
@@ -919,12 +997,12 @@ export class SqliteStore implements GatewayStore {
       if (!user.active) return null;
       const { group, isExpiredFallback } = this.resolveEffectiveGroupSync(user.groupId, user.groupExpiresAt, nowMs);
       const { yearMonth, expiresAt } = relayLeaseWindow(nowMs, isExpiredFallback ? null : user.groupExpiresAt);
-      const usage = this.db.prepare('SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = ? AND year_month = ?')
+      const usage = this.db.prepare('SELECT CAST(relay_bytes AS TEXT) AS relay_bytes FROM monthly_relay_usage WHERE user_id = ? AND year_month = ?')
         .get(ownerId, yearMonth) as Row | undefined;
-      const reserved = this.db.prepare('SELECT COALESCE(SUM(outstanding_bytes), 0) AS bytes FROM relay_byte_leases WHERE owner_id = ? AND year_month = ?')
+      const reserved = this.db.prepare('SELECT CAST(COALESCE(SUM(outstanding_bytes), 0) AS TEXT) AS bytes FROM relay_byte_leases WHERE owner_id = ? AND year_month = ?')
         .get(ownerId, yearMonth) as Row;
       const granted = balanceForLease(input, user.role === 'admin' ? null : group.monthlyRelayQuotaBytes,
-        Number(usage?.relay_bytes ?? 0), Number(reserved.bytes));
+        Number(usage?.relay_bytes ?? 0), toNum(reserved.bytes));
       if (granted === null) return null;
       this.db.prepare(`INSERT INTO relay_byte_leases
         (lease_id, relay_id, network_id, owner_id, year_month, requested_bytes, granted_bytes, outstanding_bytes, expires_at_ms)
@@ -964,10 +1042,10 @@ export class SqliteStore implements GatewayStore {
 
   async getRelayLedgerTotals(ownerId: string, yearMonth: string): Promise<RelayLedgerTotals> {
     const row = this.db.prepare(`SELECT
-      COALESCE((SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = $owner AND year_month = $month), 0) AS data_bytes,
-      (SELECT COALESCE(SUM(outstanding_bytes), 0) FROM relay_byte_leases WHERE owner_id = $owner AND year_month = $month) AS reserved_bytes,
-      (SELECT COALESCE(SUM(b.control_bytes), 0) FROM relay_usage_batches b JOIN relay_byte_leases l ON l.lease_id = b.lease_id
-        WHERE l.owner_id = $owner AND l.year_month = $month) AS control_bytes`)
+      COALESCE((SELECT CAST(relay_bytes AS TEXT) FROM monthly_relay_usage WHERE user_id = $owner AND year_month = $month), '0') AS data_bytes,
+      CAST((SELECT COALESCE(SUM(outstanding_bytes), 0) FROM relay_byte_leases WHERE owner_id = $owner AND year_month = $month) AS TEXT) AS reserved_bytes,
+      CAST((SELECT COALESCE(SUM(b.control_bytes), 0) FROM relay_usage_batches b JOIN relay_byte_leases l ON l.lease_id = b.lease_id
+        WHERE l.owner_id = $owner AND l.year_month = $month) AS TEXT) AS control_bytes`)
       .get({ owner: ownerId, month: yearMonth }) as Row;
     return { dataBytes: Number(row.data_bytes), controlBytes: Number(row.control_bytes), reservedBytes: Number(row.reserved_bytes) };
   }
@@ -1236,15 +1314,17 @@ export class SqliteStore implements GatewayStore {
             )
             .run(nextStatus, input.publicKeyHex, nowIso(), deviceRole, input.networkId, input.nodeId);
         } else {
+          const hostedRouteId = deriveHostedRouteId(input.networkId, input.nodeId);
           this.db
             .prepare(
-              'INSERT INTO network_members (network_id, node_id, name, note, status, public_key_hex, candidate_public_key_hex, nat_type, created_at, device_role) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)',
+              'INSERT INTO network_members (network_id, node_id, name, note, hosted_route_id, status, public_key_hex, candidate_public_key_hex, nat_type, created_at, device_role) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)',
             )
             .run(
               input.networkId,
               input.nodeId,
               input.name ?? null,
               input.note ?? null,
+              hostedRouteId,
               nextStatus,
               input.publicKeyHex,
               'unknown',
@@ -1355,15 +1435,6 @@ export class SqliteStore implements GatewayStore {
     };
   }
 
-  private findPwaLookupByRouteId(rows: Row[], targetRouteId: string): PwaMemberLookup | null {
-    for (const row of rows) {
-      if (deriveHostedRouteId(str(row.network_id), str(row.node_id)) === targetRouteId) {
-        return this.mapPwaLookup(row);
-      }
-    }
-    return null;
-  }
-
   async findMemberByPwaLabel(label: string): Promise<PwaMemberLookup | null> {
     const normalized = label.trim().toLowerCase();
     if (normalized.length === 0) return null;
@@ -1377,19 +1448,23 @@ export class SqliteStore implements GatewayStore {
     }
     const autoMatch = /^d-([a-f0-9]{16})$/.exec(normalized);
     if (autoMatch === null) return null;
-    const candidates = this.db
-      .prepare("SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked' AND pwa_subdomain IS NULL")
-      .all() as Row[];
-    return this.findPwaLookupByRouteId(candidates, autoMatch[1] as string);
+    const row = this.db
+      .prepare(
+        "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = ? AND status <> 'revoked' AND pwa_subdomain IS NULL LIMIT 1",
+      )
+      .get(autoMatch[1] as string) as Row | undefined;
+    return row !== undefined ? this.mapPwaLookup(row) : null;
   }
 
   async findMemberByHostedRouteId(routeId: string): Promise<PwaMemberLookup | null> {
     const normalized = routeId.trim().toLowerCase();
     if (!/^[a-f0-9]{16}$/.test(normalized)) return null;
-    const rows = this.db
-      .prepare("SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked'")
-      .all() as Row[];
-    return this.findPwaLookupByRouteId(rows, normalized);
+    const row = this.db
+      .prepare(
+        "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = ? AND status <> 'revoked' LIMIT 1",
+      )
+      .get(normalized) as Row | undefined;
+    return row !== undefined ? this.mapPwaLookup(row) : null;
   }
 
   async removeMember(networkId: string, nodeId: string): Promise<void> {
