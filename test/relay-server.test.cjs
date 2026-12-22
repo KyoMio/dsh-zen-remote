@@ -77,6 +77,7 @@ function makeParts(name, overrides = {}) {
     ...(overrides.getAllowRemoteEnvironments ? { getAllowRemoteEnvironments: overrides.getAllowRemoteEnvironments } : {}),
     ...(overrides.getApiFetch ? { getApiFetch: overrides.getApiFetch } : {}),
     ...(overrides.uploadCapBytes !== undefined ? { uploadCapBytes: overrides.uploadCapBytes } : {}),
+    ...(overrides.maxInvokeBodyBytes !== undefined ? { maxInvokeBodyBytes: overrides.maxInvokeBodyBytes } : {}),
     ...(overrides.drainDeadlineMs !== undefined ? { drainDeadlineMs: overrides.drainDeadlineMs } : {}),
     ...(overrides.drainSlackBytes !== undefined ? { drainSlackBytes: overrides.drainSlackBytes } : {}),
     ...(overrides.compressFrame !== undefined ? { compressFrame: overrides.compressFrame } : {}),
@@ -734,24 +735,80 @@ test('invoke: a body over the generic 1 MiB cap now parses (T31 prompt headroom)
   } finally { await server.stop() }
 })
 
-test('invoke: accepts 50 MiB base64 payload (~68 MB) up to MAX_INVOKE_BODY_BYTES (72 MiB) and drains oversize with 413 payload-too-large', async () => {
-  const parts = makeParts('invoke-huge')
+test('invoke: accepts payload up to maxInvokeBodyBytes (production ceiling MAX_INVOKE_BODY_BYTES = 72 MiB) and drains oversize with 413 payload-too-large', async () => {
+  assert.equal(MAX_INVOKE_BODY_BYTES, 72 * 1024 * 1024, 'production invoke body ceiling stays at 72 MiB for 50 MiB base64 inline images')
+  const cap = 64 * 1024
+  const parts = makeParts('invoke-huge', { maxInvokeBodyBytes: cap })
   parts.store.share('session-a')
   const server = await startServer(parts.handler)
   try {
-    const allowedBody = JSON.stringify({ namespace: 'fileUploads', method: 'upload', args: { agentId: 'session-a', request: { data: 'A'.repeat(68_000_000) } } })
-    assert.ok(allowedBody.length <= MAX_INVOKE_BODY_BYTES, '68 MB payload must fit inside MAX_INVOKE_BODY_BYTES')
+    const allowedBody = JSON.stringify({ namespace: 'fileUploads', method: 'upload', args: { agentId: 'session-a', request: { data: 'A'.repeat(60 * 1024) } } })
+    assert.ok(allowedBody.length <= cap, 'allowed payload must fit inside maxInvokeBodyBytes')
     const okRes = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', { method: 'POST', headers: { ...AUTH, 'content-type': 'application/json' }, body: allowedBody })
     assert.equal(okRes.status, 200)
     assert.equal(parts.calls.length, 1)
 
-    const overBody = JSON.stringify({ namespace: 'fileUploads', method: 'upload', args: { agentId: 'session-a', request: { data: 'A'.repeat(MAX_INVOKE_BODY_BYTES + 1024) } } })
-    assert.ok(overBody.length > MAX_INVOKE_BODY_BYTES)
+    const overBody = JSON.stringify({ namespace: 'fileUploads', method: 'upload', args: { agentId: 'session-a', request: { data: 'A'.repeat(cap + 1024) } } })
+    assert.ok(overBody.length > cap)
     const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', { method: 'POST', headers: { ...AUTH, 'content-type': 'application/json' }, body: overBody })
     assert.equal(res.status, 413, 'oversize is 413 — a 400 would read as malformed JSON')
     assert.deepEqual(await res.json(), { ok: false, error: { code: 'payload-too-large', details: {} } })
     assert.equal(parts.calls.length, 1)
   } finally { await server.stop() }
+})
+
+test('invoke: the production default ceiling rejects a declared 72 MiB + 1 body with 413 and does not reject exactly 72 MiB', async () => {
+  const { EventEmitter } = require('node:events')
+  const parts = makeParts('invoke-default-ceiling')
+  parts.store.share('session-a')
+
+  const invokeWithDeclaredLength = async (contentLength) => {
+    const req = Object.assign(new EventEmitter(), {
+      method: 'POST',
+      url: '/_dsh/zen-remote/relay/v1/invoke',
+      headers: {
+        ...AUTH,
+        'content-type': 'application/json',
+        'content-length': String(contentLength),
+      },
+      socket: { remoteAddress: '127.0.0.1' },
+    })
+    const headers = new Map()
+    let statusCode = 0
+    const chunks = []
+    const res = Object.assign(new EventEmitter(), {
+      statusCode,
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false,
+      setHeader(name, value) { headers.set(name.toLowerCase(), value) },
+      getHeader(name) { return headers.get(name.toLowerCase()) },
+      writeHead(code) { this.statusCode = code; this.headersSent = true; return this },
+      end(chunk) {
+        if (chunk !== undefined) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)))
+        this.writableEnded = true
+        this.emit('finish')
+      },
+      destroy() { this.destroyed = true; this.emit('close') },
+    })
+    const pending = parts.handler(req, res)
+    req.emit('end')
+    await pending
+    return {
+      status: res.statusCode,
+      body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+    }
+  }
+
+  const overLimit = await invokeWithDeclaredLength(MAX_INVOKE_BODY_BYTES + 1)
+  assert.equal(overLimit.status, 413, 'declared 72 MiB + 1 is rejected by the production default Content-Length gate')
+  assert.deepEqual(overLimit.body, { ok: false, error: { code: 'payload-too-large', details: {} } })
+  assert.equal(parts.calls.length, 0)
+
+  const atLimit = await invokeWithDeclaredLength(MAX_INVOKE_BODY_BYTES)
+  assert.equal(atLimit.status, 400, 'declared exactly 72 MiB passes the Content-Length gate and reaches body validation')
+  assert.deepEqual(atLimit.body, { ok: false, error: { code: 'bad-request' } })
+  assert.equal(parts.calls.length, 0)
 })
 
 test('invoke: malformed JSON stays a 400, distinct from the 413 oversize answer', async () => {
