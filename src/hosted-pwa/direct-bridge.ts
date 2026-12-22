@@ -333,6 +333,7 @@ interface DirectSession {
   drainTimer: ReturnType<typeof setTimeout> | null
   pumping: boolean
   closed: boolean
+  cancelGather?: () => void
 }
 
 export class HostedDirectBridge {
@@ -429,18 +430,25 @@ export class HostedDirectBridge {
 
     const gatherPromise = new Promise<void>((resolve) => {
       let settled = false
+      let gatherTimer: ReturnType<typeof setTimeout> | null = null
       let completeDrainTimer: ReturnType<typeof setTimeout> | null = null
       let completeDrainDeadline: number | null = null
+      const clearGatherTimer = () => {
+        if (gatherTimer === null) return
+        clearTimeout(gatherTimer)
+        gatherTimer = null
+      }
       const done = () => {
         if (settled) return
         settled = true
-        clearTimeout(timer)
+        clearGatherTimer()
         if (completeDrainTimer !== null) {
           clearTimeout(completeDrainTimer)
           completeDrainTimer = null
         }
         resolve()
       }
+      session.cancelGather = done
       const scheduleCompleteDrain = (delayMs: number) => {
         if (settled) return
         if (completeDrainTimer !== null) {
@@ -456,6 +464,9 @@ export class HostedDirectBridge {
       }
       const finishWhenReady = () => {
         if (settled || answerSdp === null || !gathered) return
+        // Complete drain owns the deadline from here, so the gather timeout
+        // cannot cut off the trailing candidate debounce.
+        clearGatherTimer()
         const now = Date.now()
         if (completeDrainDeadline === null) {
           completeDrainDeadline = now + COMPLETE_DRAIN_CAP_MS
@@ -474,8 +485,8 @@ export class HostedDirectBridge {
           : Math.min(COMPLETE_DRAIN_DEBOUNCE_MS, remainingMs)
         scheduleCompleteDrain(delayMs)
       }
-      const timer = setTimeout(done, this.opts.gatherTimeoutMs ?? 500)
-      if (typeof timer.unref === 'function') timer.unref()
+      gatherTimer = setTimeout(done, this.opts.gatherTimeoutMs ?? 500)
+      if (typeof gatherTimer.unref === 'function') gatherTimer.unref()
 
       pc.onLocalDescription((sdp, type) => {
         try {
@@ -542,11 +553,15 @@ export class HostedDirectBridge {
         }
       }
     } catch (err) {
+      session.cancelGather?.()
       this.#closeSession(sessionId)
       return { ok: false, reason: err instanceof Error ? err.message : 'signal-failed' }
     }
 
     await gatherPromise
+    if (session.closed) {
+      return { ok: false, reason: 'session-closed' }
+    }
     if (answerSdp === null) {
       this.#closeSession(sessionId)
       return { ok: false, reason: 'answer-timeout' }
@@ -593,6 +608,7 @@ export class HostedDirectBridge {
     if (!s) return
     s.closed = true
     this.#sessions.delete(sessionId)
+    s.cancelGather?.()
     if (s.drainTimer !== null) {
       clearTimeout(s.drainTimer)
       s.drainTimer = null
