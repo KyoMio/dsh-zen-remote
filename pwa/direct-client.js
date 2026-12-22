@@ -490,9 +490,37 @@
       }
     }
 
+    var ICE_GATHER_SETTLE_MS = 400
+    var ICE_GATHER_MAX_MS = 2200
+
+    function classifyIceCandidateType(cand) {
+      if (!cand) return null
+      var raw = typeof cand === 'string' ? cand : (typeof cand.candidate === 'string' ? cand.candidate : '')
+      var explicitType = typeof cand === 'object' && typeof cand.type === 'string' ? cand.type.toLowerCase() : ''
+      if (explicitType === 'host' || explicitType === 'srflx' || explicitType === 'prflx' || explicitType === 'relay') {
+        return explicitType
+      }
+      var m = /\btyp\s+(host|srflx|prflx|relay)\b/i.exec(raw)
+      if (m) return m[1].toLowerCase()
+      if (/\.local\b/i.test(raw)) return 'host'
+      return null
+    }
+
+    function isRemoteIceCandidateType(type) {
+      return type === 'srflx' || type === 'relay' || type === 'prflx'
+    }
+
     var localCands = []
+    var hasRemoteCandidate = false
+    var onRemoteCandidateArrived = null
     peer.onicecandidate = function (ev) {
-      if (ev.candidate) localCands.push({ candidate: ev.candidate.candidate, sdpMid: ev.candidate.sdpMid })
+      if (!ev || !ev.candidate || !ev.candidate.candidate) return
+      localCands.push({ candidate: ev.candidate.candidate, sdpMid: ev.candidate.sdpMid })
+      var candType = classifyIceCandidateType(ev.candidate)
+      if (isRemoteIceCandidateType(candType)) {
+        hasRemoteCandidate = true
+        if (typeof onRemoteCandidateArrived === 'function') onRemoteCandidateArrived()
+      }
     }
 
     var offerPromise
@@ -510,9 +538,25 @@
       return peer.setLocalDescription(offer).then(function () {
         if (peer.iceGatheringState === 'complete') return
         return new Promise(function (resolve) {
-          var timer = setTimeout(resolve, 400)
+          var gatherDone = false
+          var settleTimer = null
+          var finishGather = function () {
+            if (gatherDone) return
+            gatherDone = true
+            onRemoteCandidateArrived = null
+            clearTimeout(maxTimer)
+            if (settleTimer) { clearTimeout(settleTimer); settleTimer = null }
+            resolve()
+          }
+          var armSettleTimer = function () {
+            if (gatherDone || settleTimer) return
+            settleTimer = setTimeout(finishGather, ICE_GATHER_SETTLE_MS)
+          }
+          var maxTimer = setTimeout(finishGather, ICE_GATHER_MAX_MS)
+          onRemoteCandidateArrived = armSettleTimer
+          if (hasRemoteCandidate) armSettleTimer()
           peer.onicegatheringstatechange = function () {
-            if (peer.iceGatheringState === 'complete') { clearTimeout(timer); resolve() }
+            if (peer.iceGatheringState === 'complete') finishGather()
           }
         })
       }).then(function () {

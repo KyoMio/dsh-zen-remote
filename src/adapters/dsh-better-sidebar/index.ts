@@ -83,6 +83,13 @@ const apiMethodOf = (pathname: string): string => sidebarMethodNameOf(pathname) 
 export const dshBetterSidebarAdapter: BridgeAdapter = {
   plugin: 'dsh-better-sidebar',
   defaultConsent: true,
+  viaGatewayRefusals: [
+    { path: '/sidebar/api/open.external', methods: ['POST'] },
+  ],
+  refusalTelemetry: {
+    'remote-open-unsupported': 'bridge_route_denied',
+    'remote-clues-unsupported': 'bridge_route_denied',
+  },
   // 0.26.1 (perf patch): JSON-api method set, routes and WebSocket paths
   // identical to 0.26.0's wire surface (verified against the npm build;
   // lib/index.js itself differs — a perf refactor, not byte-identical).

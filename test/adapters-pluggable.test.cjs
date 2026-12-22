@@ -623,6 +623,19 @@ test('client adapter-rules pluggable: scoped and unscoped plugins with colliding
   }
 })
 
+test('pluggable core: src/http.ts and src/telemetry/bridge-refusal.ts contain no sidebar literals', () => {
+  const httpText = fs.readFileSync(path.join(SRC, 'http.ts'), 'utf8')
+  const telemetryText = fs.readFileSync(path.join(SRC, 'telemetry', 'bridge-refusal.ts'), 'utf8')
+  for (const [label, text] of [
+    ['src/http.ts', httpText],
+    ['src/telemetry/bridge-refusal.ts', telemetryText],
+  ]) {
+    for (const forbidden of ['/sidebar/', 'better-sidebar', 'remote-open-unsupported', 'remote-clues-unsupported']) {
+      assert.ok(!text.includes(forbidden), `${label} must not contain ${JSON.stringify(forbidden)}`)
+    }
+  }
+})
+
 test('PB-11 pluggable: every registered adapter is well-formed', async () => {
   const adaptersMod = await importLib('adapters/index.js')
   const core = await importLib('plugin-adapter-core.js')
