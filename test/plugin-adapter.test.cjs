@@ -146,6 +146,40 @@ test('PB-11 core: validation — versions gate, typo guard, local routes stay ou
   assert.equal(mixed.routes.length, 2, 'both routes live on the adapter')
   assert.equal(mixed.declaration.routes.length, 1, 'the local route never reaches the registry')
   assert.equal(mixed.declaration.routes[0].path, '/p/data')
+
+  // surfaceExtractor validation and digest invariance
+  const baseAdapter = { plugin: 'p', versions: ['1'], routes: [{ path: '/p/d', match: 'exact', locator: { in: 'query', name: 'sid' } }] }
+  const withExtractor = core.normalizeAdapter(
+    { ...baseAdapter, surfaceExtractor: { entryFile: 'lib/index.js', extract: () => ({ ok: true, digest: '0123456789abcdef' }) } },
+    '1',
+  )
+  const withoutExtractor = core.normalizeAdapter(baseAdapter, '1')
+  assert.equal(withExtractor.digest, withoutExtractor.digest, 'surfaceExtractor must not change the route-table digest')
+
+  const invalidExtractors = [
+    null,
+    'lib/index.js',
+    42,
+    [],
+    { entryFile: 'lib/index.js', extract: () => ({ ok: false, reason: 'x' }), extra: true },
+    { entryFile: '', extract: () => ({ ok: false, reason: 'x' }) },
+    { entryFile: 123, extract: () => ({ ok: false, reason: 'x' }) },
+    { entryFile: '/lib/index.js', extract: () => ({ ok: false, reason: 'x' }) },
+    { entryFile: '\\lib\\index.js', extract: () => ({ ok: false, reason: 'x' }) },
+    { entryFile: 'C:/lib/index.js', extract: () => ({ ok: false, reason: 'x' }) },
+    { entryFile: '../lib/index.js', extract: () => ({ ok: false, reason: 'x' }) },
+    { entryFile: 'lib/../index.js', extract: () => ({ ok: false, reason: 'x' }) },
+    { entryFile: 'lib/index.js\0', extract: () => ({ ok: false, reason: 'x' }) },
+    { entryFile: 'lib/index.js' },
+    { entryFile: 'lib/index.js', extract: 'not-a-fn' },
+  ]
+  for (const bad of invalidExtractors) {
+    assert.throws(
+      () => core.normalizeAdapter({ ...baseAdapter, surfaceExtractor: bad }, '1'),
+      /surfaceExtractor/,
+      `invalid surfaceExtractor rejected: ${JSON.stringify(bad)}`,
+    )
+  }
 })
 
 test('PB-27 core: requiresSurface supports string and readonly string[], validates strictly, fails closed on non-whitelisted surface, and keeps digests byte-identical', async () => {

@@ -77,15 +77,9 @@ import { checkFetchRouteShape, installFetchRouteIntercept, shouldFallbackInstall
 import type { FetchRouteInterceptDiagnostics, FetchRouteInterceptHandle, FetchRouteShapeCheck } from './fetch-route-intercept.js'
 import { checkWebServerShape, installPluginRouteIntercept } from './plugin-route-intercept.js'
 import type { PluginRouteInterceptDiagnostics, PluginRouteInterceptHandle, WebServerShapeCheck } from './plugin-route-intercept.js'
-import { normalizeAdapter, adapterOwnsRegistryEntry } from './plugin-adapter-core.js'
+import { normalizeAdapter, adapterOwnsRegistryEntry, validateSurfaceExtractor } from './plugin-adapter-core.js'
 import type { NormalizedAdapter } from './plugin-adapter-core.js'
 import { ADAPTERS } from './adapters/index.js'
-// PB-19: the better-sidebar surface extractor, a PURE utility inside the
-// adapters directory — the one subdirectory import the wiring makes besides
-// the ADAPTERS array (test/adapters-pluggable.test.cjs pins both to this
-// file). The fs read that feeds it also lives HERE: nothing inside
-// src/adapters/ touches the disk.
-import { betterSidebarSurfaceDigest, extractBetterSidebarSurface, surfaceLooksHealthy } from './adapters/dsh-better-sidebar/surface.js'
 import { createRelayHandler, loadServerId, RELAY_PREFIX, resolveDshVersion } from './relay-server.js'
 import { compareSemver, parseSemver, sanitizeConsoleOrigin } from './peer/version-sync.js'
 import type { RelayGateway, RelayHandler } from './relay-server.js'
@@ -970,22 +964,34 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         const needsSurface = unlisted || adapter.routes.some((route) => route.requiresSurface !== undefined)
         let surfaceDigest: string | undefined
         if (needsSurface) {
-          if (adapter.plugin !== 'dsh-better-sidebar') {
+          const extractor = validateSurfaceExtractor(adapter.surfaceExtractor)
+          if (extractor === undefined) {
             adapterWarn(`${adapter.plugin}: version ${installedVersion} ${unlisted ? 'is unlisted' : 'declares requiresSurface routes'} and has no surface extractor`)
           } else {
             const dir = typeof found?.dir === 'string' && found.dir !== '' ? found.dir : undefined
             if (dir === undefined) {
               adapterWarn(`${adapter.plugin}: version ${installedVersion} is ${unlisted ? 'unlisted' : 'listed'} and packageOf gave no dir; no surface digest to offer`)
             } else {
+              const entryPath = join(dir, extractor.entryFile)
+              let source: string | undefined
               try {
-                const surface = extractBetterSidebarSurface(readFileSync(join(dir, 'lib/index.js'), 'utf8'))
-                if (!surfaceLooksHealthy(surface)) {
-                  adapterWarn(`${adapter.plugin}: surface extractor lost the dispatch table (${surface.methods.length} methods) — treating as unknown surface`)
-                } else {
-                  surfaceDigest = betterSidebarSurfaceDigest(surface)
-                }
+                source = readFileSync(entryPath, 'utf8')
               } catch (error) {
-                adapterWarn(`${adapter.plugin}: cannot read ${join(dir, 'lib/index.js')} for a surface digest: ${error instanceof Error ? error.message : String(error)}`)
+                adapterWarn(`${adapter.plugin}: cannot read ${entryPath} for a surface digest: ${error instanceof Error ? error.message : String(error)}`)
+              }
+              if (source !== undefined) {
+                try {
+                  const result = extractor.extract(source)
+                  if (!result.ok) {
+                    adapterWarn(`${adapter.plugin}: ${result.reason || 'unhealthy surface'} — treating as unknown surface`)
+                  } else if (!/^[0-9a-f]{16}$/u.test(result.digest)) {
+                    adapterWarn(`${adapter.plugin}: surface extractor returned invalid digest "${String(result.digest)}" — treating as unknown surface`)
+                  } else {
+                    surfaceDigest = result.digest
+                  }
+                } catch (error) {
+                  adapterWarn(`${adapter.plugin}: surface extractor threw on ${entryPath}: ${error instanceof Error ? error.message : String(error)}`)
+                }
               }
             }
           }

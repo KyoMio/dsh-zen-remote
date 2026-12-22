@@ -39,6 +39,7 @@ import type { BridgeAdapter } from '../types.js'
 import { isVirtual } from '../../virtual-id.js'
 import { MAX_UPLOAD_BYTES } from '../../upload-limits.js'
 import { SIDEBAR_METHODS, sidebarMethodNameOf } from './methods.js'
+import { betterSidebarSurfaceDigest, extractBetterSidebarSurface, surfaceLooksHealthy } from './surface.js'
 
 /** better-sidebar's own JSON body bound (lib/index.js:863
  * `MAX_BODY_BYTES = 1 << 20`) — the adapter forwards at most what the
@@ -165,6 +166,16 @@ export const dshBetterSidebarAdapter: BridgeAdapter = {
     // host surface. Both additions are session-scoped git methods forwarded
     // through the same `/sidebar/api` route as every other git call.
     '7614a30a431915da': 'the 0.34.0-rc generation (0.34.0–0.35.1 identical, + git.init/git.commit-info)',
+  },
+  surfaceExtractor: {
+    entryFile: 'lib/index.js',
+    extract: (source) => {
+      const surface = extractBetterSidebarSurface(source)
+      if (!surfaceLooksHealthy(surface)) {
+        return { ok: false, reason: `surface extractor lost the dispatch table (${surface.methods.length} methods)` }
+      }
+      return { ok: true, digest: betterSidebarSurfaceDigest(surface) }
+    },
   },
   routes: [
     {
