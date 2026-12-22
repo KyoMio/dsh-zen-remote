@@ -71,7 +71,19 @@ function startMockGateway() {
       sendJson(res, 404, { ok: false })
     })
   })
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, seen })))
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      server.off('listening', onListening)
+      reject(err)
+    }
+    const onListening = () => {
+      server.off('error', onError)
+      resolve({ server, seen })
+    }
+    server.once('error', onError)
+    server.once('listening', onListening)
+    server.listen(0, '127.0.0.1')
+  })
 }
 
 let admin
@@ -80,6 +92,9 @@ let seen
 let gwPort
 let adminServer
 let adminPort
+let adminHome
+let savedDshHome
+const shareTempDirs = new Set()
 
 /** Handler options for one admin server; `configLang` feeds the faked config,
  * other overrides splice options fields (admit / gatewayBase / timeoutMs). */
@@ -99,7 +114,19 @@ function makeOptions(gw, overrides = {}) {
 function startAdminServer(options) {
   const handler = admin.createAdminHandler(options)
   const server = http.createServer((req, res) => { void handler(req, res) })
-  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, port: server.address().port })))
+  return new Promise((resolve, reject) => {
+    const onError = (err) => {
+      server.off('listening', onListening)
+      reject(err)
+    }
+    const onListening = () => {
+      server.off('error', onError)
+      resolve({ server, port: server.address().port })
+    }
+    server.once('error', onError)
+    server.once('listening', onListening)
+    server.listen(0, '127.0.0.1')
+  })
 }
 
 function closeServer(server) {
@@ -112,16 +139,30 @@ function sameOrigin(port) {
   return { origin: `http://127.0.0.1:${port}` }
 }
 
-test.before(async () => {
-  process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-admin-'))
+test.before(async (t) => {
+  savedDshHome = process.env.DSH_HOME
+  adminHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-admin-'))
+  process.env.DSH_HOME = adminHome
+  t.after(async () => {
+    try {
+      for (const server of [gateway, adminServer]) {
+        server?.closeAllConnections?.()
+        if (server) await new Promise((resolve) => server.close(resolve))
+      }
+    } finally {
+      for (const dir of shareTempDirs) fs.rmSync(dir, { recursive: true, force: true })
+      shareTempDirs.clear()
+      if (adminHome) fs.rmSync(adminHome, { recursive: true, force: true })
+      if (savedDshHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = savedDshHome
+    }
+  })
   admin = await import(ADMIN_URL)
   ;({ server: gateway, seen } = await startMockGateway())
   gwPort = gateway.address().port
   ;({ server: adminServer } = await startAdminServer(makeOptions(gwPort)))
   adminPort = adminServer.address().port
 })
-
-test.after(() => new Promise((resolve) => gateway.close(() => adminServer.close(resolve))))
 
 test('admit rejections relay verbatim and never reach the gateway', async () => {
   for (const [status, code] of [[401, 'unauthorized'], [403, 'forbidden'], [503, 'service-unavailable']]) {
@@ -476,6 +517,7 @@ const { createShareStore } = require('../lib/share-store.js')
  * mirroring observeSession's throw), each lease recording its release. */
 function makeShareParts(overrides = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-admin-shares-'))
+  shareTempDirs.add(home)
   const store = createShareStore({ file: path.join(home, 'shares.json'), idleHours: 48 })
   const invokes = []
   const released = []
@@ -574,7 +616,10 @@ function makeShareParts(overrides = {}) {
     released,
     options,
     get maxInFlightProjections() { return maxInFlightProjections },
-    cleanup() { fs.rmSync(home, { recursive: true, force: true }) },
+    cleanup() {
+      shareTempDirs.delete(home)
+      fs.rmSync(home, { recursive: true, force: true })
+    },
   }
 }
 
@@ -582,8 +627,9 @@ async function startShareServer(options) {
   return startAdminServer(options)
 }
 
-test('GET shares lists every row with derived fields; busy Infinity serializes as null', async () => {
+test('GET shares lists every row with derived fields; busy Infinity serializes as null', async (t) => {
   const parts = makeShareParts()
+  t.after(() => parts.cleanup())
   parts.store.share('s-idle')
   parts.store.share('s-busy')
   parts.store.setBusy('s-busy', true)
@@ -617,12 +663,12 @@ test('GET shares lists every row with derived fields; busy Infinity serializes a
     )
   } finally {
     await closeServer(server)
-    parts.cleanup()
   }
 })
 
-test('GET shares: one failed title lookup is null and never fails the listing', async () => {
+test('GET shares: one failed title lookup is null and never fails the listing', async (t) => {
   const parts = makeShareParts({ failTitles: ['s-boom'] })
+  t.after(() => parts.cleanup())
   parts.store.share('s-ok')
   parts.store.share('s-boom')
   const { server, port } = await startShareServer(parts.options)
@@ -637,8 +683,9 @@ test('GET shares: one failed title lookup is null and never fails the listing', 
   }
 })
 
-test('GET shares: an injected viewerCount is consulted per session, a missing typert leaves titles null', async () => {
+test('GET shares: an injected viewerCount is consulted per session, a missing typert leaves titles null', async (t) => {
   const parts = makeShareParts({ noTypert: true, viewerCount: (id) => (id === 's-1' ? 2 : 0) })
+  t.after(() => parts.cleanup())
   parts.store.share('s-1')
   parts.store.share('s-2')
   const { server, port } = await startShareServer(parts.options)
@@ -655,8 +702,9 @@ test('GET shares: an injected viewerCount is consulted per session, a missing ty
   }
 })
 
-test('POST share: a live session joins the table; a null projection is 404 no-session', async () => {
+test('POST share: a live session joins the table; a null projection is 404 no-session', async (t) => {
   const ok = makeShareParts()
+  t.after(() => ok.cleanup())
   {
     const { server, port } = await startShareServer(ok.options)
     try {
@@ -668,6 +716,7 @@ test('POST share: a live session joins the table; a null projection is 404 no-se
     } finally { await closeServer(server) }
   }
   const gone = makeShareParts({ projection: null })
+  t.after(() => gone.cleanup())
   {
     const { server, port } = await startShareServer(gone.options)
     try {
@@ -679,8 +728,9 @@ test('POST share: a live session joins the table; a null projection is 404 no-se
   }
 })
 
-test('POST share: a failed lookup is 502, and a successful share restores busy from the roster', async () => {
+test('POST share: a failed lookup is 502, and a successful share restores busy from the roster', async (t) => {
   const broken = makeShareParts({ failTitles: ['s-1'] })
+  t.after(() => broken.cleanup())
   {
     const { server, port } = await startShareServer(broken.options)
     try {
@@ -691,6 +741,7 @@ test('POST share: a failed lookup is 502, and a successful share restores busy f
     } finally { await closeServer(server) }
   }
   const running = makeShareParts({ roster: [{ id: 's-new', status: 'running' }, { id: 's-other', status: 'idle' }] })
+  t.after(() => running.cleanup())
   {
     const { server, port } = await startShareServer(running.options)
     try {
@@ -703,8 +754,9 @@ test('POST share: a failed lookup is 502, and a successful share restores busy f
   }
 })
 
-test('POST share without a typert gateway still works, trusting the table alone', async () => {
+test('POST share without a typert gateway still works, trusting the table alone', async (t) => {
   const parts = makeShareParts({ noTypert: true })
+  t.after(() => parts.cleanup())
   const { server, port } = await startShareServer(parts.options)
   try {
     const res = await request(port, { method: 'POST', path: admin.ADMIN_SHARES_ROUTE, headers: sameOrigin(port), body: { action: 'share', sessionId: 's-blind' } })
@@ -714,12 +766,13 @@ test('POST share without a typert gateway still works, trusting the table alone'
   } finally { await closeServer(server) }
 })
 
-test('POST share refuses a subagent session: the projection identity object is 400 subagent-session, null is not', async () => {
+test('POST share refuses a subagent session: the projection identity object is 400 subagent-session, null is not', async (t) => {
   // No sessionQuery on this composition: the projection identity is the only
   // signal left. dsh-subagent's projection answers the identity OBJECT for a
   // child, and null when no valid descriptor exists — null is what an
   // ordinary session carries, so only the object shape may refuse.
   const child = makeShareParts({ subagentIdentity: { mode: 'continuable', label: 'explorer', seq: 12 } })
+  t.after(() => child.cleanup())
   {
     const { server, port } = await startShareServer(child.options)
     try {
@@ -730,6 +783,7 @@ test('POST share refuses a subagent session: the projection identity object is 4
     } finally { await closeServer(server) }
   }
   const plain = makeShareParts({ subagentIdentity: null })
+  t.after(() => plain.cleanup())
   {
     const { server, port } = await startShareServer(plain.options)
     try {
@@ -740,7 +794,7 @@ test('POST share refuses a subagent session: the projection identity object is 4
   }
 })
 
-test('POST share judges subagent sessions off the session HEADER first (T33a2)', async () => {
+test('POST share judges subagent sessions off the session HEADER first (T33a2)', async (t) => {
   // A FORK of a subagent session: its header has no origin (an ordinary
   // user-created session), but forking replayed the source's
   // subagent/descriptor events, so the projection still carries an identity.
@@ -749,6 +803,7 @@ test('POST share judges subagent sessions off the session HEADER first (T33a2)',
     subagentIdentity: { mode: 'continuable', label: 'inherited descriptor', seq: 99 },
     sessionHeaders: { 's-fork-of-child': { version: 4, id: 's-fork-of-child', isSeeded: true, parentSession: 'some-child' } },
   })
+  t.after(() => fork.cleanup())
   {
     const { server, port } = await startShareServer(fork.options)
     try {
@@ -764,6 +819,7 @@ test('POST share judges subagent sessions off the session HEADER first (T33a2)',
     subagentIdentity: null,
     sessionHeaders: { 's-child': { version: 4, id: 's-child', origin: 'subagent', parentSession: 'p' } },
   })
+  t.after(() => child.cleanup())
   {
     const { server, port } = await startShareServer(child.options)
     try {
@@ -779,6 +835,7 @@ test('POST share judges subagent sessions off the session HEADER first (T33a2)',
     subagentIdentity: { mode: 'one-shot', seq: 3 },
     sessionHeaders: { 's-vanished': null },
   })
+  t.after(() => degraded.cleanup())
   {
     const { server, port } = await startShareServer(degraded.options)
     try {
@@ -789,8 +846,9 @@ test('POST share judges subagent sessions off the session HEADER first (T33a2)',
   }
 })
 
-test('a hung projections call times out per call: titles go null on GET, share refuses with 502', async () => {
+test('a hung projections call times out per call: titles go null on GET, share refuses with 502', async (t) => {
   const parts = makeShareParts({ hang: true, projectionTimeoutMs: 30 })
+  t.after(() => parts.cleanup())
   parts.store.share('s-1')
   const { server, port } = await startShareServer(parts.options)
   try {
@@ -808,8 +866,9 @@ test('a hung projections call times out per call: titles go null on GET, share r
   } finally { await closeServer(server) }
 })
 
-test('POST unshare and unshare-all leave the table with reason manual', async () => {
+test('POST unshare and unshare-all leave the table with reason manual', async (t) => {
   const parts = makeShareParts()
+  t.after(() => parts.cleanup())
   parts.store.share('s-1')
   parts.store.share('s-2')
   const reasons = []
@@ -828,8 +887,9 @@ test('POST unshare and unshare-all leave the table with reason manual', async ()
   } finally { await closeServer(server) }
 })
 
-test('POST unshare-all returns 500 persist-failed when the table cannot be persisted', async () => {
+test('POST unshare-all returns 500 persist-failed when the table cannot be persisted', async (t) => {
   const parts = makeShareParts()
+  t.after(() => parts.cleanup())
   parts.store.share('s-1')
   const { server, port } = await startShareServer(parts.options)
   const realRenameSync = fs.renameSync
@@ -856,12 +916,12 @@ test('POST unshare-all returns 500 persist-failed when the table cannot be persi
     fs.renameSync = realRenameSync
     syncBuiltinESMExports()
     await closeServer(server)
-    parts.cleanup()
   }
 })
 
-test('POST shares refuses unknown actions and missing session ids before touching the table', async () => {
+test('POST shares refuses unknown actions and missing session ids before touching the table', async (t) => {
   const parts = makeShareParts()
+  t.after(() => parts.cleanup())
   const { server, port } = await startShareServer(parts.options)
   try {
     const bad = await request(port, { method: 'POST', path: admin.ADMIN_SHARES_ROUTE, headers: sameOrigin(port), body: { action: 'unshare-everything' } })
@@ -879,8 +939,9 @@ test('POST shares refuses unknown actions and missing session ids before touchin
   } finally { await closeServer(server) }
 })
 
-test('shares routes admit gateway-forwarded requests: a via-gateway device may list and toggle', async () => {
+test('shares routes admit gateway-forwarded requests: a via-gateway device may list and toggle', async (t) => {
   const parts = makeShareParts()
+  t.after(() => parts.cleanup())
   const { server, port } = await startShareServer(parts.options)
   try {
     // The shape the gateway forwards: its own via marker plus Origin/Host
@@ -896,8 +957,9 @@ test('shares routes admit gateway-forwarded requests: a via-gateway device may l
   } finally { await closeServer(server) }
 })
 
-test('shares routes still apply admit and same-origin', async () => {
+test('shares routes still apply admit and same-origin', async (t) => {
   const denied = makeShareParts({ admit: () => ({ rejection: 401 }) })
+  t.after(() => denied.cleanup())
   {
     const { server, port } = await startShareServer(denied.options)
     try {
@@ -908,6 +970,7 @@ test('shares routes still apply admit and same-origin', async () => {
     } finally { await closeServer(server) }
   }
   const parts = makeShareParts()
+  t.after(() => parts.cleanup())
   const { server, port } = await startShareServer(parts.options)
   try {
     const cross = await request(port, { method: 'POST', path: admin.ADMIN_SHARES_ROUTE, headers: { 'sec-fetch-site': 'cross-site' }, body: { action: 'unshare-all' } })
