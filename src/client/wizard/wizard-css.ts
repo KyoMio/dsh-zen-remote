@@ -517,8 +517,16 @@ export const WIZARD_CSS = `
   word-break: normal;
 }
 [data-zen-remote="wizard"] .zr-wizard-input:focus {
-  outline: none;
   border-color: var(--dsw-alias-label-primary);
+}
+[data-zen-remote="wizard"] .zr-wizard-input:focus-visible {
+  outline: 2px solid var(--zr-focus-ring, #2f55c6);
+  outline-offset: 2px;
+}
+@media (forced-colors: active) {
+  [data-zen-remote="wizard"] .zr-wizard-input:focus-visible {
+    outline: 2px solid Highlight;
+  }
 }
 [data-zen-remote="wizard"] .zr-wizard-row {
   display: flex;

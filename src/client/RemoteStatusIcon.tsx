@@ -26,12 +26,19 @@
  */
 
 import { useCallback, useSyncExternalStore } from 'react'
-import { IconGlobeOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { describeRemoteStatus, subscribeIfVirtual } from '../client-data/remote-status.ts'
 import type { RemoteStatusStore } from '../client-data/remote-status.ts'
 import { isVirtual } from '../virtual-id.js'
 import { NS } from './locales.ts'
+import { RemoteBadgeIcon } from './RemoteBadgeIcon.tsx'
+import type { RemoteBadgeShape } from './RemoteBadgeIcon.tsx'
+
+export function statusBadgeFor(state: string): RemoteBadgeShape {
+  if (state === 'online') return 'dot'
+  if (state === 'mismatch') return 'warning'
+  return 'slash'
+}
 
 export interface RemoteStatusIconProps extends PropsRuntime<'conversation.session.header.actions'>, PropsLocale<typeof NS> {
   status: RemoteStatusStore
@@ -76,7 +83,7 @@ export function RemoteStatusIcon({ sessionId, status, t }: RemoteStatusIconProps
       aria-label={description.hoverText}
       onClick={close}
     >
-      <IconGlobeOutlineRegular size={16} />
+      <RemoteBadgeIcon badge={statusBadgeFor(description.state)} size={16} />
     </button>
   )
 }
