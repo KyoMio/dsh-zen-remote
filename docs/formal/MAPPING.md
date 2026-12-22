@@ -1,8 +1,8 @@
-# ZR-7 形式化模型 ↔ 源码实现逐条对照（R3 修订版，Sync 基线 `dev@140d7c88` + KMN-22）
+# ZR-7 形式化模型 ↔ 源码实现逐条对照（R3 修订版，TLC 基线 `140d7c88` / `bd920bc7`，行号同步至 `6fceaecf`）
 
-本文记录 `docs/formal/` 下 3 份 TLA+ 规约与 `dsh-zen-remote` 源码的逐动作对照、反向变异（able-to-fail）结果、R2 发现与 R3 修复对照，以及模型边界与未建模假设。
+本文记录 `docs/formal/` 下 4 份 TLA+ 规约（`PairingWizardReconnect.tla`、`PluginBridgeRouting.tla`、`GatewayRateLimitAuth.tla`、`OAuthTokenRenewal.tla`）与 `dsh-zen-remote` 源码的逐动作对照、反向变异（able-to-fail）结果、R2 发现与 R3 修复对照，以及模型边界与未建模假设。
 
-- **分支 / 同步基线**：`dev@140d7c88`（KMN-22 开源网关鉴权与代理信任对齐改动后的工作树行号）
+- **分支 / 同步基线**：TLC 实测基线仍为 `dev@140d7c88`（子系统 1–3，KMN-22 开源网关鉴权与代理信任对齐）与 `dev@bd920bc7`（子系统 4，`OAuthTokenRenewal.tla`）；本文源码行号已按 `main@6fceaecf` 刷新（未重跑 TLC，故不推进 TLC 已确认基线 SHA）
 - **工具**：TLC `2.19`（`/opt/homebrew/bin/tlc` + OpenJDK 17）与 `$pstack-statechart`
 - **R2 修订说明**：消除 `CompleteProbe` 残留硬编码，并以 `ResolveHttpIsHttps` / `ResolveHttpClientIp` 算子把 Gap #3a/#3b 挂接到 cookie 签发与用户限流路径。
 - **R3 修订说明（KMN-22）**：`AuthorizeHttp` 对齐全路由 Bearer 优先且无效/空 Bearer 绝不回退 Cookie（受保护路由 `401`、`/auth/me` 匿名 `200`、`/auth/logout` 仅处理 Bearer 且不清理不匹配 Cookie）；`ResolveHttpIsHttps` / `ResolveHttpClientIp` 对齐 `trustedProxies`（支持 IPv4/IPv6 CIDR、IPv4-mapped IPv6 与 `cloudflare` 关键字展开，HTTP 侧按请求绑定 WeakMap 隔离多实例）；新增显式活跃管理员 `reset_password`（发信、吊销全部 Cookie/Bearer 会话、`otpMintedSession = FALSE`）与已存在管理员 `signup` 拒发（`otpDelivered = FALSE`、`otpSessionsRevoked = FALSE`、`otpMintedSession = FALSE`）两个 OTP 分支，HTTP 鉴权请求与 OTP 请求为互斥请求通道（`HttpAuthCase` 前置 `otpPurpose = "none"`，`OtpCase` 前置 `reqRouteKind = "none"`），`OtpRequest` 为两分支并集；`InvAdminOtpOnlyResetWithoutSession` 同时断言两个管理员分支，取代旧 `InvAdminRefusedAllOtpDelivery`。4 份 TLC 配置全部 exit 0、0 反例（`GatewayRateLimitAuth` 两个配置均为 273 distinct states）。
@@ -13,21 +13,21 @@
 
 | TLA+ 动作 | 实现位置 | 语义对照与抽象说明 |
 |---|---|---|
-| `WizardOpenWithoutRestart` | `src/client/wizard/GatewayWizard.tsx:1127-1146`、`src/client-data/wizard.ts:112-114` | 首个 ready 的 `wizardStatus` 直接决定初始步骤并回填配置表单（`initialStep`：mode 非 off 进入 `verify`，否则 `pick`）；重启字段未变化时不触发 reload。 |
-| `WizardEditRestartField` | `src/restart-watcher.ts:83-129` (`startRestartWatcher`)、`src/restart-fields.ts:19-35` (`RESTART_FIELDS`)、`src/wizard/verify.ts:42-51,162,189-191` (`verificationFingerprint` 漂移判 `stale`)、`src/index.ts:2925-2947` (`reload` 调 `fiber.restart()`) | 配对前或配对后改写重启字段均使 `VerificationSession` 作废（`fingerprint` 漂移 -> `stale`），关闭现有 WS 隧道并停止连接，等待 `fiber.restart()` 完成。 |
-| `CompleteRowReload` | `src/index.ts:2925-2942` (`reload` / `fiber.restart()` 于 `:2936`)、`src/client/wizard/GatewayWizard.tsx:1127-1146` | 插件行重启完成且新子网关/状态就绪后，首个 ready `wizardStatus` 回填步骤与配置表单并进入 `verify`/`pick`。 |
-| `MintPairingCode` | `src/wizard/verify.ts:130-172` (`createVerificationManager.start`，POST `/lan-gate/pair` 于 `:150`，session/fingerprint 于 `:157-163`)、`src/client/wizard/GatewayWizard.tsx:1518-1567` (`startVerification`)、`src/index.ts:1432-1444` (装配) | 仅在向导就绪且运行时就绪时向网关 `POST /lan-gate/pair` 铸造配对码并绑定配置指纹。 |
-| `ClaimPairing` | `src/client-pairing.ts:155-181` (`classifyClaimResponse`)、`lan-gate-server.cjs:778-811` (`pairClaim`)、`:803-806` (`lastWebClaim`/Cookie)、`:2511-2512` (路由分发) | 兑换当前代次配对码使 `relayState' = "online"`；`viewState` 不原子更新，保持滞后至下一次 `StatusPollSync`。 |
-| `RejectUnauthWsUpgrade` | `lan-gate-server.cjs:2599-2613` (`handleUpgradeRequest` 准入，未认证 403 于 `:2613`) | 远端未认证请求（`!local && device === undefined`）直接返回 `HTTP/1.1 403 Forbidden` 并关闭 socket。 |
-| `WsUpgradeStart` | `lan-gate-server.cjs:2609-2634` | 第一阶段准入仅校验 `local` 或 `device` 已认证（与子客户端 `relayState` 解耦），记录 `admittedRole` 并进入 `connectUpstream`。 |
-| `WsUpstreamReady` | `lan-gate-server.cjs:2643-2656` (`live !== device \|\| live.role !== admittedRole` 于 `:2649-2650`；注册 socket 于 `:2653`) | 上游连接回调阶段二次核验设备仍有效（防 `RevokeDevice`/set-role 在建连窗口并发落地造成 TOCTOU 漏杀）；通过才注册设备 socket 并桥接。 |
-| `RevokeDevice` | `lan-gate-server.cjs:1206-1216` (`revokeDevice`，`killDeviceSockets` 于 `:1213`)、`:985-990` (`killDeviceSockets`)、`src/relay-client.ts:842-869` (`setState`) | 吊销设备立即拆断已开 `open` WS socket 并重置设备记录；在飞 `upgrading` socket 留待 `WsUpstreamReady` 复检拒止。 |
-| `TransportDrop` | `src/relay-client.ts:842-869` (`setState`)、`:1322-1325,1340-1343,1402-1404,1451-1453` (offline 迁移)、`src/client-data/remote-status.ts:415-436` (仅 poll 刷新快照) | 传输断开使 `relayState` 降为 `"offline"`，浏览器 `snapshot.view?.state` 仍暂留旧 `"online"` 至下一次 `StatusPollSync`。 |
-| `StatusPollSync` | `src/client-data/remote-status.ts:415-436` (`refresh`/`applyBody`)、`:463-506` (轮询定时器与可见性同步) | `RemoteStatusStore` 轮询同步 `viewState` 至当前 `relayState`（可发生在在线态视图滞后或离线态视图滞后窗口）。 |
-| `HintSuppressedWhileOnline` | `src/client-data/remote-status.ts:520-525` (`if (snapshot.view?.state === 'online') return` 于 `:525`) | `viewState === "online"` 时健康链路门控吞掉 hint，不发 `POST /client/network-hint`。 |
-| `SendNetworkHint` | `src/client-data/remote-status.ts:520-542` → `src/client-routes.ts:1260-1291` → `src/relay-client.ts:1611-1658` | 仅受 `viewState /= "online"`、在飞槽位与 3s 间隔门控，记录 `lastHintAt` 并发起正交的 `probeHealth()`（可与 `ManualRetry` / `connecting` / `online` 并发交错）。 |
-| `CompleteProbe` (`ProbeSucceeds` / `ProbeFails`) | `src/client-routes.ts:1284-1290`、`src/relay-client.ts:1611-1646` (`probeHealth`)、`:1650-1658` (`networkRestored`) | `probeHealth()` 返回 `true` 才调用 `networkRestored()`（仅当 `relayState = "offline"` 且超过 3s 间隔才推进 `connecting`）；失败直接返回 `reachable: false`，绝不调用 `networkRestored()`。 |
-| `ManualRetry` / `ConnectSucceeds` / `ConnectFails` | `src/client-routes.ts:1214-1258`、`src/relay-client.ts:1322-1325,1402-1404,1455-1458,1598-1603` | 手动重连可与在飞 `hintInFlight` 交错；`reconnect()` 只对 `offline` 生效，成功路径 `setState('online')`（`viewState` 仍由 `StatusPollSync` 异步追平）。 |
+| `WizardOpenWithoutRestart` | `src/client/wizard/GatewayWizard.tsx:1127-1146`（`initialStep` 决策于 `:1137`）、`src/client-data/wizard.ts:112-114` | 首个 ready 的 `wizardStatus` 直接决定初始步骤并回填配置表单（`initialStep`：mode 非 off 进入 `verify`，否则 `pick`）；重启字段未变化时不触发 reload。 |
+| `WizardEditRestartField` | `src/restart-watcher.ts:83-129` (`startRestartWatcher`)、`src/restart-fields.ts:19-35` (`RESTART_FIELDS`)、`src/wizard/verify.ts:42-51,162,189-191` (`verificationFingerprint` 漂移判 `stale`)、`src/index.ts:3420-3437` (`reload` 调 `fiber.restart()`) | 配对前或配对后改写重启字段均使 `VerificationSession` 作废（`fingerprint` 漂移 -> `stale`），关闭现有 WS 隧道并停止连接，等待 `fiber.restart()` 完成。 |
+| `CompleteRowReload` | `src/index.ts:3420-3437` (`reload` / `fiber.restart()` 于 `:3431`)、`src/client/wizard/GatewayWizard.tsx:1127-1146` | 插件行重启完成且新子网关/状态就绪后，首个 ready `wizardStatus` 回填步骤与配置表单并进入 `verify`/`pick`。 |
+| `MintPairingCode` | `src/wizard/verify.ts:130-172` (`createVerificationManager.start`，POST `/lan-gate/pair` 于 `:150`，session/fingerprint 于 `:157-163`)、`src/client/wizard/GatewayWizard.tsx:1520-1570` (`startVerification`)、`src/index.ts:1920-1934` (装配) | 仅在向导就绪且运行时就绪时向网关 `POST /lan-gate/pair` 铸造配对码并绑定配置指纹。 |
+| `ClaimPairing` | `src/client-pairing.ts:155-181` (`classifyClaimResponse`)、`lan-gate-server.cjs:984-1020` (`pairClaim`，`lastWebClaim`/Cookie 于 `:1017-1018`) | 兑换当前代次配对码使 `relayState' = "online"`；`viewState` 不原子更新，保持滞后至下一次 `StatusPollSync`。 |
+| `RejectUnauthWsUpgrade` | `lan-gate-server.cjs:4227-4241` (`handleUpgradeRequest` 准入，未认证 403 于 `:4241`) | 远端未认证请求（`!local && device === undefined`）直接返回 `HTTP/1.1 403 Forbidden` 并关闭 socket。 |
+| `WsUpgradeStart` | `lan-gate-server.cjs:4237-4262` | 第一阶段准入仅校验 `local` 或 `device` 已认证（与子客户端 `relayState` 解耦），记录 `admittedRole` 并进入 `connectUpstream`。 |
+| `WsUpstreamReady` | `lan-gate-server.cjs:4271-4284` (`live !== device \|\| live.role !== admittedRole` 于 `:4278`；注册 socket 于 `:4281`) | 上游连接回调阶段二次核验设备仍有效（防 `RevokeDevice`/set-role 在建连窗口并发落地造成 TOCTOU 漏杀）；通过才注册设备 socket 并桥接。 |
+| `RevokeDevice` | `lan-gate-server.cjs:1531-1541` (`revokeDevice`，`killDeviceSockets` 于 `:1538`)、`:1309-1314` (`killDeviceSockets`)、`src/relay-client.ts:842-869` (`setState`) | 吊销设备立即拆断已开 `open` WS socket 并重置设备记录；在飞 `upgrading` socket 留待 `WsUpstreamReady` 复检拒止。 |
+| `TransportDrop` | `src/relay-client.ts:842-869` (`setState`)、`:1322-1325,1340-1343,1402-1404,1451-1453` (offline 迁移)、`src/client-data/remote-status.ts:428-449` (仅 poll 刷新快照) | 传输断开使 `relayState` 降为 `"offline"`，浏览器 `snapshot.view?.state` 仍暂留旧 `"online"` 至下一次 `StatusPollSync`。 |
+| `StatusPollSync` | `src/client-data/remote-status.ts:428-449` (`refresh`/`applyBody`)、`:472-519` (轮询定时器与可见性同步) | `RemoteStatusStore` 轮询同步 `viewState` 至当前 `relayState`（可发生在在线态视图滞后或离线态视图滞后窗口）。 |
+| `HintSuppressedWhileOnline` | `src/client-data/remote-status.ts:533-538` (`if (snapshot.view?.state === 'online') return` 于 `:538`) | `viewState === "online"` 时健康链路门控吞掉 hint，不发 `POST /client/network-hint`。 |
+| `SendNetworkHint` | `src/client-data/remote-status.ts:533-555` → `src/client-routes.ts:1267-1298` → `src/relay-client.ts:1611-1658` | 仅受 `viewState /= "online"`、在飞槽位与 3s 间隔门控，记录 `lastHintAt` 并发起正交的 `probeHealth()`（可与 `ManualRetry` / `connecting` / `online` 并发交错）。 |
+| `CompleteProbe` (`ProbeSucceeds` / `ProbeFails`) | `src/client-routes.ts:1291-1297`、`src/relay-client.ts:1611-1646` (`probeHealth`)、`:1650-1658` (`networkRestored`) | `probeHealth()` 返回 `true` 才调用 `networkRestored()`（仅当 `relayState = "offline"` 且超过 3s 间隔才推进 `connecting`）；失败直接返回 `reachable: false`，绝不调用 `networkRestored()`。 |
+| `ManualRetry` / `ConnectSucceeds` / `ConnectFails` | `src/client-routes.ts:1221-1265`、`src/relay-client.ts:1322-1325,1402-1404,1455-1458,1598-1603` | 手动重连可与在飞 `hintInFlight` 交错；`reconnect()` 只对 `offline` 生效，成功路径 `setState('online')`（`viewState` 仍由 `StatusPollSync` 异步追平）。 |
 
 - **模型验证结果**：251 distinct states，1265 states generated，深度 15，5 条不变量 + `NoDeadlock` 全通过（0 反例，exit 0）。
 - **状态图**：[pairing-wizard-reconnect.mmd](./pairing-wizard-reconnect.mmd)（13 态 / 41 边）。
@@ -38,16 +38,16 @@
 
 | TLA+ 动作 | 实现位置 | 语义对照与抽象说明 |
 |---|---|---|
-| `AdapterRegister` | `src/index.ts:820-875` (`ADAPTERS` 循环；`normalizeAdapter` 于 `:868`；`registerNormalized` 于 `:873`；`adapters.push` 于 `:874`)、`src/plugin-bridge.ts:466-476` (`registerNormalized`) | 仅当 `registry.get(plugin) === undefined` 时由内置适配器注册 `(v1, d1)`。注：`src/index.ts:873` 生产接线丢弃返回值，未在运行期保留 `dispose` 句柄；`adapterHandleAlive` 同时建模 `createBridgeRegistry().registerNormalized` 的带身份保护 disposer 语义。 |
-| `AdapterYieldsToPlugin` | `src/index.ts:791` (`zenRemote.bridge` -> `registry.register`)、`:869-872` (已存在则 warn 并 `continue`) | 若插件已先行通过 `zenRemote.bridge(...)` 登记，适配器主动让位并保留插件条目。 |
-| `PluginSelfRegister` | `src/plugin-bridge.ts:454-465` (`register`)、`src/index.ts:791` | 插件自身调用 `zenRemote.bridge(...)` 时无条件覆盖同名适配器条目并更新 `(v2, d2)` 摘要。 |
+| `AdapterRegister` | `src/index.ts:945-1000` (`ADAPTERS` 循环；`normalizeAdapter` 于 `:993`；`registerNormalized` 于 `:998`；`adapters.push` 于 `:999`)、`src/plugin-bridge.ts:466-476` (`registerNormalized`) | 仅当 `registry.get(plugin) === undefined` 时由内置适配器注册 `(v1, d1)`。注：`src/index.ts:998` 生产接线丢弃返回值，未在运行期保留 `dispose` 句柄；`adapterHandleAlive` 同时建模 `createBridgeRegistry().registerNormalized` 的带身份保护 disposer 语义。 |
+| `AdapterYieldsToPlugin` | `src/index.ts:916` (`zenRemote.bridge` -> `registry.register`)、`:994-997` (已存在则 warn 并 `continue`) | 若插件已先行通过 `zenRemote.bridge(...)` 登记，适配器主动让位并保留插件条目。 |
+| `PluginSelfRegister` | `src/plugin-bridge.ts:454-465` (`register`)、`src/index.ts:916` | 插件自身调用 `zenRemote.bridge(...)` 时无条件覆盖同名适配器条目并更新 `(v2, d2)` 摘要。 |
 | `StaleAdapterDispose` | `src/plugin-bridge.ts:460-464,471-475` (`byPlugin.get(...) !== normalized` 引用相等守卫) | 当槽位不再属于适配器（`regOwner /= "adapter"`，含被插件覆盖或插件注销后），旧 disposer 引用相等守卫使其成为安全 no-op。 |
 | `ActiveAdapterDispose` / `PluginDispose` | `src/plugin-bridge.ts:460-464,471-475` | 当前持有者注销时清空槽位并回到 `unregistered`。 |
-| `HandshakeSync` | `src/plugin-bridge.ts:534-555` (`compareBridges`)、`src/index.ts:2359` (调用点) | 按 `offline → server-too-old → not-on-server → version-mismatch → declaration-mismatch → consent-off → bridged` 裁决，仅名+精确版本+精确摘要+授权全一致才进入 `bridged`。 |
+| `HandshakeSync` | `src/plugin-bridge.ts:534-555` (`compareBridges`)、`src/index.ts:2853` (调用点) | 按 `offline → server-too-old → not-on-server → version-mismatch → declaration-mismatch → consent-off → bridged` 裁决，仅名+精确版本+精确摘要+授权全一致才进入 `bridged`。 |
 | `HandleVirtualRequest` | `src/plugin-route-intercept.ts:616-650` (`answerUnbridgedSocket`/`answerUnbridged`)、`:1016-1118` (`surrogateHandler` 虚拟 ID 门控与拒止墙)、`:1278-1440` (`surrogateV2Handler`)、`:1969-2010` (`wrappedMatch`)、`:2675-2692` (`wrappedUpgradesGet`) | 已注册路由遇到 `zr~` 虚拟 ID 时，若非 `bridged` 态一律返回统一 `503`（`x-zen-remote: unbridged`），绝不落入本机 `originalHandler`。 |
 | `ServerRefusesBridgedCall` | `src/plugin-tunnel.ts:51-112` (`validatePluginCall`)、`src/plugin-route-intercept.ts:1207-1212,1517-1522,1829-1834` (`x-zen-remote-error` 拒回) | 即使子客户端缓存为 `bridged`，服务端复核（如 `consent-off` / `plugin-mismatch`）仍以 `x-zen-remote-error` 拒回 `503`，不落本机。 |
 | `HandleUnregisteredRoute` | `src/plugin-route-intercept.ts:1969-2010` (`wrappedMatch` 未命中直接返回原 `route`)、`:2675-2692` (`wrappedUpgradesGet` 未命中直接返回原 `entry`) | **未注册边界如实声明**：当插件从未注册或已注销（`regOwner = "none"` / `bridgeState = "unregistered"`）时，拦截包装器原样返回宿主原路由，透传至 `originalHandler`（而非返回 503）。 |
-| `HandleLocalRequest` | `src/plugin-route-intercept.ts:1018-1029` (`surrogateHandler` passthrough)、`:1602-1620` (`adapterSurrogateHandler` passthrough) | 不含 `zr~` 虚拟 ID 的本机请求直接透传本机原处理器。 |
+| `HandleLocalRequest` | `src/plugin-route-intercept.ts:1018-1029` (`surrogateHandler` passthrough)、`:1591-1620` (`adapterSurrogateHandler` passthrough) | 不含 `zr~` 虚拟 ID 的本机请求直接透传本机原处理器。 |
 
 - **模型验证结果**：94 distinct states，925 states generated，深度 6，4 条不变量 + `NoDeadlock` 全通过（0 反例，exit 0）。
 - **状态图**：[plugin-bridge-routing.mmd](./plugin-bridge-routing.mmd)（9 态 / 30 边）。
@@ -66,6 +66,26 @@
 - **通过配置验证结果（`GatewayRateLimitAuth.cfg`）**：273 distinct states，1727 states generated，深度 5，13 条不变量 + `NoDeadlock` 全通过（0 反例，exit 0）。
 - **发现探针配置验证结果（`GatewayRateLimitAuth-finding.cfg`）**：273 distinct states，1727 states generated，深度 5，16 条不变量 + `NoDeadlock` 全通过（0 反例，exit 0）。
 - **状态图**：[gateway-rate-limit-auth.mmd](./gateway-rate-limit-auth.mmd)（17 态 / 35 边，3 个正交区域：WS 限流、HTTP 鉴权、Admin OTP；statechart 报告记录 TLC 273 states / 1583 steps，195 步留在同一图状态内未绘制；WS 单槽占用标签按剩余槽位 `preAuthDirect > 0` 判定，不依赖 `WsReleasePreAuth` 已重置的 `wsReqFromTrusted`）。
+
+---
+
+## 三之二、子系统 4：`OAuthTokenRenewal.tla` ↔ 实现
+
+| TLA+ 动作 | 实现位置 | 语义对照与抽象说明 |
+|---|---|---|
+| `AccessExpires` | `src/peer/pairing-oauth.ts:799-803` (`#needsRefresh`) | 访问令牌进入提前续签窗口（`earlyExpiry`）或已过期，或重启水合后即处于过期状态。 |
+| `UseAccessToken` | 网关业务接口校验与消费访问令牌（对应 `serverAccessConsumed` 标志） | 仅业务接口真实使用新代次访问令牌时置位 `serverAccessConsumed`；客户端本地落盘（`PersistSuccessReply`）不视为服务端消费。 |
+| `StartRefresh` / `JoinInFlight` | `src/peer/pairing-oauth.ts:163` (`#refreshInFlight`)、`:1123-1165` (`#refreshFlow`)、`src/index.ts:273-298,1055` (`acquireSharedPairingClient` 按 `stateFile` 引用计数共享单例) | 并发调用方共享同一在飞 `#refreshInFlight` Promise，最多发出 1 条刷新请求（`inFlightRequests <= 1`），后续调用方排队挂载而非并发轮转。 |
+| `ServerRotateRefresh` / `ServerRefreshSameGen` / `ServerGraceRetry` | 网关 OAuth 刷新接口契约（30s 未消费宽限窗） | 有效 refresh token 轮转至下一代并打开 30s 未消费宽限窗；响应丢失后在宽限窗内且新 access token 未被业务消费前，重放旧 refresh token 幂等返回当前代次。 |
+| `ServerReplayOldRefresh` / `ServerRejectExpiredOldRefresh` / `ServerRefuseRevokedFamily` / `LeewayExpire` / `AccountSecurityEvent` | 网关 OAuth 重放检测与授权族吊销契约 | 宽限窗关闭或新 access token 已被消费后重放历史 refresh token 触发整族复用吊销（`revoked`），安全事件触发 `revoked_security`，已吊销家族对后续刷新一律返回终态错误。 |
+| `ServerTransientFailure` / `GatewayOutage` / `GatewayRecover` / `LoseReply` / `RequestDropped` | `src/peer/pairing-oauth.ts:805-813` (`#isTerminalRefreshError`)、`:1027-1121` (`#doRefresh`) | `5xx`/`429`/网络超时或丢包视为瞬态故障：不清空已存凭据、不吊销授权族，进入退避等待。 |
+| `PersistSuccessReply` / `PersistFailure` / `SwapMemoryFromDisk` | `src/peer/pairing-oauth.ts:209-222` (`#safeSaveStorage`)、`:1027-1121` (`#doRefresh`)、`src/state-store.ts:844-846` (`writePairingOAuth` 原子写盘) | 严格先落盘再切内存（`InvPersistBeforeSwap`）：原子写盘成功后才切换内存令牌并唤醒等待方；磁盘写入失败（如 `EIO`/`EACCES`）则丢弃本次响应并保留旧盘/旧内存凭据退避重试。 |
+| `ClientReceivesTerminalReply` / `ClientReceivesStaleTerminalReply` | `src/peer/pairing-oauth.ts:302-320` (`#clearStorageIfMatchesSnapshot`)、`:815-890` (`#expireFlow`)、`src/state-store.ts:866-874` (`clearPairingOAuthIfMatches`) | 终态错误停止重试并清空内存凭据；磁盘仅在当前快照仍与发起刷新时的快照一致时条件清除，防止跨账号切换或外部写入后的新凭据被过期终态响应误删（`InvExternalWriteSurvivesStaleTerminal`）。 |
+| `ClientReceivesTransientReply` / `BackoffRetry` | `src/peer/pairing-oauth.ts:892-925` (`#scheduleBackoff`)、`src/client/wizard/PeerOAuthPairing.tsx`（瞬态保盘重试） | 瞬态错误保留凭据并按有界指数退避调度重试。 |
+| `ExplicitCancel` | `src/peer/pairing-oauth.ts:224-235` (`#safeClearStorage`)、`:1415-1445` (`cancel`) | 显式登出/取消立即清空内存与磁盘凭据并终止在飞刷新。 |
+| `ExternalWriteOrAccountSwitch` / `ClientRestart` | `src/peer/pairing-oauth.ts:512-560` (`#syncFromStorage`)、`src/state-store.ts:840-842` (`readPairingOAuth`)、`src/cli/peer-oauth.ts`（IPC 水合复用） | 外部写入/切号推进磁盘代次；进程重启丢弃易失在飞态并从磁盘精确水合内存快照（`InvRestartHydratesFromDisk`）。 |
+
+- **模型验证结果（`OAuthTokenRenewal.cfg`，基线 `dev@bd920bc7`）**：17,536 distinct states，138,847 states generated，深度 22，12 条不变量 + `TypeOK` 全通过（0 反例，exit 0，13 个关键动作覆盖数均 > 0）。
 
 ---
 
@@ -114,8 +134,9 @@ R2 的 `GatewayRateLimitAuth-finding.cfg` 曾捕获 3 处开源代码行为差�
 
 ## 六、未建模项与假设边界（如实声明）
 
-1. **有界模型参数**：子系统 1 重启代次限定为 `{0, 1}`；子系统 2 仅建模单个代表性插件及离散化服务端握手结果；子系统 3 取 `MaxPreAuthPerIp = 1, MaxPreAuthGlobal = 2`（控制全图 `< 500` 态以渲染完整状态图，当前 273 态）。
+1. **有界模型参数**：子系统 1 重启代次限定为 `{0, 1}`；子系统 2 仅建模单个代表性插件及离散化服务端握手结果；子系统 3 取 `MaxPreAuthPerIp = 1, MaxPreAuthGlobal = 2`（控制全图 `< 500` 态以渲染完整状态图，当前 273 态）；子系统 4（`OAuthTokenRenewal.cfg`）取 `MaxGen = 2, MaxCallers = 2, MaxBackoff = 2, MaxGeneration = 4`（`CHECK_DEADLOCK FALSE`，17,536 distinct states）。
 2. **HTTP 动作抽象**：`ResolveHttpIsHttps` / `ResolveHttpClientIp` 将 `cf-connecting-ip` → `x-real-ip` → `x-forwarded-for` 的优先级链折叠为 `httpHasForwardedIp` 布尔输入，并显式保留 `httpHasXfpHttps`；`InvHttpProxyTrustConsistent` 以 `(httpSurface /= "none") => (httpIsHttps = (httpFromTrusted /\ httpHasXfpHttps))` 与 `(httpSurface = "ratelimit_user") => (httpClientIp = IF (httpFromTrusted /\ httpHasForwardedIp) THEN "real_ip" ELSE "socket")` 同时约束信任与头有效性。`HttpAuthRequest` 精确枚举 `HttpAuthCase(routeKind, bearerKind, hasCookie, cookieMatchesBearer, surface, fromTrusted, hasXfp, hasRealIp)` 的 10 个组合（`GatewayRateLimitAuth.tla:261-271`）：`("admin", "valid_key", TRUE, FALSE, "bearer_api", TRUE, TRUE, FALSE)`、`("admin", "bad_key", TRUE, FALSE, "bearer_api", FALSE, TRUE, FALSE)`、`("user", "valid_key", TRUE, FALSE, "ratelimit_user", TRUE, TRUE, TRUE)`、`("user", "valid_key", TRUE, FALSE, "ratelimit_user", TRUE, FALSE, FALSE)`、`("user", "bad_key", TRUE, FALSE, "ratelimit_user", FALSE, TRUE, TRUE)`、`("user", "empty_bearer", TRUE, FALSE, "ratelimit_user", FALSE, TRUE, TRUE)`、`("me", "bad_key", TRUE, FALSE, "auth_me", FALSE, TRUE, FALSE)`、`("logout", "valid_key", TRUE, FALSE, "auth_logout", FALSE, FALSE, FALSE)`、`("logout", "empty_bearer", TRUE, FALSE, "auth_logout", FALSE, FALSE, FALSE)`、`("logout", "none", TRUE, FALSE, "auth_logout", FALSE, FALSE, FALSE)`。这 10 个样本全部 `hasCookie = TRUE` 且 `cookieMatchesBearer = FALSE`；模型未覆盖的组合（如 admin `empty_bearer`、`/auth/me` `empty_bearer`、logout `cookieMatchesBearer = TRUE`）由 `gateway-server/test/auth-proxy-trust.test.mjs` 回归测试覆盖（admin `empty_bearer` 于 `:594-601`、`/auth/me` `empty_bearer` 于 `:503-524`、logout 匹配 Bearer+Cookie 于 `:639-652`），而非由 TLC 覆盖。直连 TLS 标记（`TLSSocket` / `socket.encrypted` / `ZR_NATIVE_TLS_SYMBOL`）在模型外恒为真，模型只覆盖代理头信任门控；代表性回归用例（Bearer 优先/空 Bearer fail-closed、代理信任头、WeakMap/PWA upgrade 每实例隔离、IPv4-mapped CIDR 解析）由 `gateway-server/test/auth-proxy-trust.test.mjs` 覆盖，有效 admin API Key 与普通用户 Cookie 共存由 `gateway-server/test/rest-api.test.mjs:1832-1839` 覆盖；这些测试不是对全部参数组合的穷举验证。为把状态空间控制在 `< 500` 态并渲染完整状态图，模型将 HTTP 鉴权请求与 HTTP OTP 请求建模为互斥请求通道（`HttpAuthCase` 前置 `otpPurpose = "none"`，`OtpCase` 前置 `reqRouteKind = "none"`）；真实网关的并发请求交错未建模。
 3. **OTP 范围**：子系统 3 显式建模活跃管理员 `reset_password`（发信、吊销全部会话、不发会话 Cookie）与已存在管理员 `signup` 拒发（不发信、不吊销、不发会话 Cookie；OTP 区 3 态）；普通用户 `signup` 会话签发分支未纳入本模型以控制状态数，由 `gateway-server/test/auth-smtp.test.mjs:691-716` 覆盖；活跃 admin `reset_password` 由 `gateway-server/test/auth-proxy-trust.test.mjs:846-890` 覆盖；已存在用户 `signup` 不重发信分支由 `gateway-server/test/auth-smtp.test.mjs:718-765` 覆盖（夹具为普通用户，未单独以 admin 角色断言 `signup` 拒发）。
 4. **定时器与退避抖动**：`T43` 指数退避、`NETWORK_HINT_MIN_GAP_MS = 3000` 与 `SlidingWindowRateLimiter` 时间窗未展开为连续时钟。
 5. **多节点并发与 `PeerRateLimiter`**：`RelayPool` 多服务端实例折叠为单实例；`gateway-server/src/peer-hub/rate-limiter.ts` 为已建立会话后的 DATA/控制帧令牌桶与 5s 遥测滑窗限速器，正交于建连前预认证与 HTTP 鉴权状态机，未纳入本模型。
+6. **子系统 4 OAuth 抽象边界**：连续时钟（access token 提前续签阈值、30s 宽限窗计时、指数退避抖动）离散化为 `AccessExpires`、`LeewayExpire` 与 `BackoffRetry`；多进程并发写盘折叠为单调递增的 `diskGeneration` 与 `ExternalWriteOrAccountSwitch`；实际网关 HTTP 往返与多账号明细折叠为单授权族代次状态机。

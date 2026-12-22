@@ -442,7 +442,7 @@ DSH `0.3.0-rc.1` 移除了实验性消息回溯。只有仍提供 `rewind` 服�
 <details>
 <summary>展开查看全部配置字段参考表与环境变量</summary>
 
-每个字段按此顺序取第一个合法值：**环境变量 &gt; 插件行设置 &gt; `~/.dsh/lan-gate.config.json` &gt; 默认值**。修改需要重启网关/推送的字段后插件会自动重载，无需重启 App。
+每个字段按此顺序取第一个合法值：**环境变量 &gt; 插件行设置 &gt; `~/.dsh/lan-gate.config.json` &gt; 默认值**；两类例外：`targetPort` 不读取 `~/.dsh/lan-gate.config.json`（仅环境变量与插件行生效），前端界面字段（`turnFoldDesktop`、`keyboardLiftRatio`、`keyboardLiftMaxPx`、`keyboardSafetyPadPx`、`maxUploadBytes`）仅在插件行生效。修改需要重启网关/推送的字段后插件会自动重载，无需重启 App。
 
 | 字段 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -474,9 +474,9 @@ DSH `0.3.0-rc.1` 移除了实验性消息回溯。只有仍提供 `rewind` 服�
 | `serverUrl` / `deviceToken` | 空 | 旧版单服务端客户端字段，首次启动时自动迁入 `~/.dsh/zen-remote-state.json` |
 | `turnFoldDesktop` | 关 | 是否在桌面端宽度也默认折叠回合中间过程 |
 | `keyboardLiftRatio` / `keyboardLiftMaxPx` / `keyboardSafetyPadPx` | `0.42` / `400` / `15` | 软键盘高度不可见环境下的输入框抬升校准参数 |
-| `maxUploadBytes` | `20 MB` | 手机端单次附件上传大小上限 |
+| `maxUploadBytes` | `20 MiB` | 手机端输入框单次附件上传大小上限（与中继二进制上传上限 `500 MiB` 相互独立） |
 
-历史环境变量（优先级高于插件行）：`LAN_GATE_PORT`、`LAN_GATE_HOST`、`LAN_GATE_TARGET_PORT`、`LAN_GATE_RATE_LIMIT`、`LAN_GATE_TRUSTED_PROXIES`、`LAN_GATE_VAPID_SUBJECT`、`LAN_GATE_LANG`、`LAN_GATE_LOG_LEVEL`、`LAN_GATE_MAX_SERVERS`、`DSH_PUSH_ENABLED`、`DSH_PUSH_SESSION_NAME`、`DSH_PUSH_TURN_END`、`DSH_PUSH_EVENTS`、`DSH_PUSH_DEBOUNCE_MS`、`DSH_PUSH_SUMMARY`、`DSH_PUSH_TOOL`、`DSH_PUSH_LANG`、`DSH_PUSH_APPROVAL_GRACE_MS`，以及遥测硬关闭变量 `ZR_TELEMETRY`、`DO_NOT_TRACK`。
+历史环境变量（优先级高于插件行）：`LAN_GATE_PORT`、`LAN_GATE_HOST`、`LAN_GATE_TARGET_PORT`、`LAN_GATE_RATE_LIMIT`、`LAN_GATE_TRUSTED_PROXIES`、`LAN_GATE_VAPID_SUBJECT`、`LAN_GATE_LANG`、`LAN_GATE_LOG_LEVEL`、`LAN_GATE_MAX_SERVERS`、`LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT`、`DSH_PUSH_ENABLED`、`DSH_PUSH_SESSION_NAME`、`DSH_PUSH_TURN_END`、`DSH_PUSH_EVENTS`、`DSH_PUSH_DEBOUNCE_MS`、`DSH_PUSH_SUMMARY`、`DSH_PUSH_TOOL`、`DSH_PUSH_LANG`、`DSH_PUSH_APPROVAL_GRACE_MS`，以及遥测与官方配对源控制变量 `ZR_TELEMETRY`、`DO_NOT_TRACK`、`ZR_OFFICIAL_PAIRING_ORIGIN`。
 
 </details>
 
