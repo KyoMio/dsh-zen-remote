@@ -10,7 +10,7 @@
     html { overflow-x: clip; color-scheme: light dark; }
     body {
       --zb-bg: #fff; --zb-sub: #667085; --zb-track: rgba(15,17,21,.08); --zb-accent: #3D5CFF;
-      --zb-card: rgba(15,17,21,.035); --zb-border: rgba(15,17,21,.10); --zb-muted: #717b8c;
+      --zb-card: rgba(15,17,21,.035); --zb-border: rgba(15,17,21,.10); --zb-muted: #5b6474;
       --zb-warn: #f59e0b;
       box-sizing: border-box; min-height: 100vh; min-height: 100dvh; margin: 0;
       display: flex; flex-direction: column; align-items: center; gap: 12px;
@@ -97,10 +97,13 @@
   <button type="button" data-act="retry">Retry</button>
   <script>
     // This page is also served directly from the offline cache.
-    var zh = String((typeof navigator !== 'undefined' && navigator.language) || '').toLowerCase().indexOf('zh') === 0
-    document.documentElement.lang = zh ? 'zh-CN' : 'en'
     var params = new URLSearchParams(location.search || '')
     var meta = (window && window.__DSH_OFFLINE_META__) || {}
+    var rawLang = (typeof meta.lang === 'string' && meta.lang.trim())
+      ? meta.lang.trim()
+      : ((typeof navigator !== 'undefined' && navigator.language) || '')
+    var zh = String(rawLang).toLowerCase().indexOf('zh') === 0
+    document.documentElement.lang = zh ? 'zh-CN' : 'en'
     var reason = params.get('reason') || (window && window.__DSH_OFFLINE_REASON__) || meta.reason || ''
     var COPY = {
       desktop_offline: {
@@ -356,18 +359,49 @@
       writeOfflineBackoff(next)
       return next
     }
+    function isOfflineNow() {
+      return typeof navigator !== 'undefined' && navigator.onLine === false
+    }
+    function canAutoRecover() {
+      return !reloading && document.hidden !== true && !isOfflineNow()
+    }
+    function runLanReconnectTick() {
+      if (!canAutoRecover()) return
+      if (typeof fetch !== 'function') {
+        reconnect()
+        return
+      }
+      if (pollInFlight) return
+      pollInFlight = true
+      var gen = ++pollGeneration
+      probeOriginShell().then(function (recovered) {
+        if (gen !== pollGeneration) return
+        pollInFlight = false
+        if (reloading) return
+        if (recovered) {
+          if (document.hidden === true) {
+            pendingReloadOnVisible = true
+            return
+          }
+          reconnect()
+          return
+        }
+        if (canAutoRecover()) scheduleAutoReconnect()
+      })
+    }
     function scheduleAutoReconnect() {
       clearAutoRetryTimer()
+      if (!canAutoRecover()) return
       var attempt = readOfflineBackoff()
       writeOfflineBackoff(Math.min(3, attempt + 1))
       var delay = jitteredDelay(attempt)
       if (typeof setTimeout === 'function') {
         autoRetryTimer = setTimeout(function () {
           autoRetryTimer = null
-          reconnect()
+          runLanReconnectTick()
         }, delay)
       } else {
-        autoRetryInterval = setInterval(function () { reconnect() }, delay)
+        autoRetryInterval = setInterval(function () { runLanReconnectTick() }, delay)
       }
     }
     function clearAutoRetryTimer() {
@@ -460,6 +494,7 @@
 
     function fetchWithTimeout(url, baseInit, readBody) {
       clearPollTimeout()
+      var myGen = pollGeneration
       var ac = typeof AbortController === 'function' ? new AbortController() : null
       activePollController = ac
       var init = {}
@@ -468,16 +503,29 @@
       if (ac && ac.signal) init.signal = ac.signal
       return new Promise(function (resolve, reject) {
         var settled = false
-        pollTimeoutTimer = typeof setTimeout === 'function'
+        var myTimer = null
+        var timerCleared = false
+        function clearOwnTimeout() {
+          if (timerCleared || pollGeneration !== myGen || pollTimeoutTimer !== myTimer) return
+          timerCleared = true
+          pollTimeoutTimer = null
+          if (typeof clearTimeout === 'function') clearTimeout(myTimer)
+          myTimer = null
+        }
+        myTimer = typeof setTimeout === 'function'
           ? setTimeout(function () {
+              if (timerCleared || pollGeneration !== myGen || pollTimeoutTimer !== myTimer) return
+              timerCleared = true
+              pollTimeoutTimer = null
+              myTimer = null
               if (settled) return
               settled = true
-              pollTimeoutTimer = null
               if (activePollController === ac) activePollController = null
               try { if (ac) ac.abort() } catch (e) {}
               reject(new Error('poll_timeout'))
             }, POLL_TIMEOUT_MS)
           : null
+        pollTimeoutTimer = myTimer
         Promise.resolve(fetch(url, init))
           .then(function (res) {
             return typeof readBody === 'function' ? readBody(res) : res
@@ -486,14 +534,14 @@
             function (value) {
               if (settled) return
               settled = true
-              clearPollTimeout()
+              clearOwnTimeout()
               if (activePollController === ac) activePollController = null
               resolve(value)
             },
             function (err) {
               if (settled) return
               settled = true
-              clearPollTimeout()
+              clearOwnTimeout()
               if (activePollController === ac) activePollController = null
               reject(err)
             }
@@ -506,11 +554,13 @@
         cache: 'no-store',
         credentials: 'same-origin'
       }, function (res) {
-        if (!res || !res.ok) return false
+        if (!res) return false
         var offlineHeader = res.headers && typeof res.headers.get === 'function'
           ? res.headers.get('x-zen-remote-offline')
           : null
         if (offlineHeader === '1') return false
+        if (res.status === 401 || res.status === 403) return true
+        if (!res.ok) return false
         if (typeof res.text !== 'function') return true
         return res.text().then(function (html) {
           return typeof html === 'string' && (html.indexOf('id="root"') !== -1 || html.indexOf('id="dsh-zen-boot"') !== -1)
@@ -636,7 +686,49 @@
       }
       scheduleNextPoll()
     } else {
+      if (typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', function () {
+          if (reloading) return
+          if (document.hidden === true) {
+            clearAutoRetryTimer()
+            abortInFlightPoll()
+          } else if (pendingReloadOnVisible) {
+            reconnect()
+          } else if (!isOfflineNow()) {
+            if (typeof fetch === 'function') {
+              clearAutoRetryTimer()
+              runLanReconnectTick()
+            } else {
+              scheduleAutoReconnect()
+            }
+          }
+        })
+      }
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('offline', function () {
+          if (reloading) return
+          clearAutoRetryTimer()
+          abortInFlightPoll()
+        })
+      }
       scheduleAutoReconnect()
+    }
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('online', function () {
+        if (reloading) return
+        clearOfflineBackoff()
+        pollAttempt = 0
+        if (document.hidden === true) return
+        abortInFlightPoll()
+        if (statusEndpoint && typeof fetch === 'function') {
+          clearPollTimer()
+          pollOnce()
+        } else {
+          clearAutoRetryTimer()
+          runLanReconnectTick()
+        }
+      })
     }
   </script>
 </body>

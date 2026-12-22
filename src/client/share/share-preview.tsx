@@ -284,6 +284,12 @@ const CAPTION_STYLE: CSSProperties = {
 }
 
 const CLOSE_STYLE: CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  minWidth: 'var(--zr-target-min, 24px)',
+  minHeight: 'var(--zr-target-min, 24px)',
+  boxSizing: 'border-box',
   marginLeft: '8px',
   border: 'none',
   borderRadius: '6px',
@@ -296,6 +302,12 @@ const CLOSE_STYLE: CSSProperties = {
 }
 
 const EXPORT_STYLE: CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  minWidth: 'var(--zr-target-min, 24px)',
+  minHeight: 'var(--zr-target-min, 24px)',
+  boxSizing: 'border-box',
   marginLeft: 'auto',
   border: 'none',
   borderRadius: '6px',
