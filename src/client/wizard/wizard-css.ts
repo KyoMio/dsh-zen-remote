@@ -527,6 +527,7 @@ export const WIZARD_CSS = `
   flex-wrap: wrap;
 }
 [data-zen-remote="wizard"] .zr-wizard-link {
+  position: relative;
   background: none;
   border: none;
   padding: 0;
@@ -535,6 +536,17 @@ export const WIZARD_CSS = `
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
   text-decoration: underline;
+}
+[data-zen-remote="wizard"] .zr-wizard-link::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 100%;
+  height: 100%;
+  min-width: var(--zr-target-min, 24px);
+  min-height: var(--zr-target-min, 24px);
+  transform: translate(-50%, -50%);
 }
 [data-zen-remote="wizard"] .zr-wizard-link:hover:not(:disabled) {
   color: var(--dsw-alias-label-primary);
@@ -985,6 +997,7 @@ export const WIZARD_CSS = `
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-cardCloseIcon,
 [data-zen-remote="wizard-card"] .zr-wizard-cardCloseIcon {
+  position: relative;
   border: none;
   background: none;
   color: var(--dsw-alias-label-secondary);
@@ -993,6 +1006,18 @@ export const WIZARD_CSS = `
   padding: 2px 6px;
   border-radius: 6px;
   cursor: pointer;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-cardCloseIcon::before,
+[data-zen-remote="wizard-card"] .zr-wizard-cardCloseIcon::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 100%;
+  height: 100%;
+  min-width: var(--zr-target-min, 24px);
+  min-height: var(--zr-target-min, 24px);
+  transform: translate(-50%, -50%);
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-cardCloseIcon:hover,
 [data-zen-remote="wizard-card"] .zr-wizard-cardCloseIcon:hover {

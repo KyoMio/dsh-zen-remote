@@ -83,12 +83,24 @@ export const SETTINGS_CSS = `
   color: var(--dsw-alias-state-warning-primary, #b8860b);
 }
 [data-zen-remote="settings"] .zr-settings-reset {
+  position: relative;
   font-size: 12px;
   border: none;
   background: none;
   padding: 0;
   cursor: pointer;
   color: var(--dsw-alias-label-secondary);
+}
+[data-zen-remote="settings"] .zr-settings-reset::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 100%;
+  height: 100%;
+  min-width: var(--zr-target-min, 24px);
+  min-height: var(--zr-target-min, 24px);
+  transform: translate(-50%, -50%);
 }
 [data-zen-remote="settings"] .zr-settings-reset:hover {
   color: var(--dsw-alias-label-primary);
