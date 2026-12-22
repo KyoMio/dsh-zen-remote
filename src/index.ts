@@ -771,6 +771,79 @@ export function detectRemoteEnvironmentsSupported(
   }
 }
 
+/** Resolve the wire-surface digest an adapter must offer for the installed
+ * version: unlisted versions and adapters declaring generation-gated
+ * (`requiresSurface`) routes need one, while a listed adapter without gated
+ * routes needs none. The extractor is pure over the entry file's source;
+ * reading the file and validating the result stays here so every failure
+ * warns and yields no digest, which leaves normalizeAdapter to refuse closed
+ * rather than bridging a partial route table. A valid result is strictly
+ * `{ ok: true, digest: string }` with a 16-hex digest — no implicit
+ * conversion of array/String-object digests or truthy non-boolean `ok`. */
+export function resolveAdapterSurfaceDigest(
+  adapter: {
+    plugin: string
+    versions: readonly string[]
+    routes: readonly { requiresSurface?: unknown }[]
+    surfaceExtractor?: unknown
+  },
+  installedVersion: string,
+  found: { dir?: unknown } | undefined,
+  warn: (text: string) => void,
+): string | undefined {
+  const unlisted = !adapter.versions.includes(installedVersion)
+  const needsSurface = unlisted || adapter.routes.some((route) => route.requiresSurface !== undefined)
+  if (!needsSurface) return undefined
+  const extractor = validateSurfaceExtractor(adapter.surfaceExtractor)
+  if (extractor === undefined) {
+    warn(`${adapter.plugin}: version ${installedVersion} ${unlisted ? 'is unlisted' : 'declares requiresSurface routes'} and has no surface extractor`)
+    return undefined
+  }
+  const dir = typeof found?.dir === 'string' && found.dir !== '' ? found.dir : undefined
+  if (dir === undefined) {
+    warn(`${adapter.plugin}: version ${installedVersion} is ${unlisted ? 'unlisted' : 'listed'} and packageOf gave no dir; no surface digest to offer`)
+    return undefined
+  }
+  const entryPath = join(dir, extractor.entryFile)
+  let source: string
+  try {
+    source = readFileSync(entryPath, 'utf8')
+  } catch (error) {
+    warn(`${adapter.plugin}: cannot read ${entryPath} for a surface digest: ${error instanceof Error ? error.message : String(error)}`)
+    return undefined
+  }
+  let result: unknown
+  try {
+    result = extractor.extract(source)
+  } catch (error) {
+    warn(`${adapter.plugin}: surface extractor threw on ${entryPath}: ${error instanceof Error ? error.message : String(error)}`)
+    return undefined
+  }
+  if (result === null || typeof result !== 'object') {
+    warn(`${adapter.plugin}: surface extractor returned ${result === null ? 'null' : typeof result} instead of a result object — treating as unknown surface`)
+    return undefined
+  }
+  const record = result as { ok?: unknown; digest?: unknown; reason?: unknown }
+  const ok = record.ok
+  if (ok === false) {
+    const reason = typeof record.reason === 'string' && record.reason !== '' ? record.reason : 'unhealthy surface'
+    warn(`${adapter.plugin}: ${reason} — treating as unknown surface`)
+    return undefined
+  }
+  if (ok !== true) {
+    const shownOk = typeof ok === 'string' ? JSON.stringify(ok) : `(type ${typeof ok})`
+    warn(`${adapter.plugin}: surface extractor returned invalid ok ${shownOk} — treating as unknown surface`)
+    return undefined
+  }
+  const digest = record.digest
+  if (typeof digest !== 'string' || !/^[0-9a-f]{16}$/u.test(digest)) {
+    const shownDigest = typeof digest === 'string' ? JSON.stringify(digest) : `(type ${typeof digest})`
+    warn(`${adapter.plugin}: surface extractor returned invalid digest ${shownDigest} — treating as unknown surface`)
+    return undefined
+  }
+  return digest
+}
+
 /**
  * Host half: mount the upload route wherever a webServer and live sessions
  * exist. Both are injected INSIDE apply rather than declared as a top-level
@@ -952,50 +1025,16 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         // its wire surface. Extract it, hash it, and let normalizeAdapter
         // judge the digest against the adapter's `surfaces` table. Anything
         // that goes wrong here leaves the digest undefined — the core then
-        // refuses as a plain unlisted version, and the warns below name WHY
-        // no digest was offered (no dir, unreadable file, lost dispatch
-        // table), distinct from a digest that simply missed.
+        // refuses as a plain unlisted version, and resolveAdapterSurfaceDigest
+        // warns WHY no digest was offered (no dir, unreadable file, invalid
+        // result, lost dispatch table), distinct from a digest that simply missed.
         // PB-27: the digest is ALSO computed for LISTED versions when the
         // adapter declares generation-gated (`requiresSurface`) routes —
         // the gate needs the installed build's generation either way, and
         // a listed version whose surface can no longer be extracted refuses
         // closed inside normalizeAdapter rather than bridging half a table.
         const unlisted = !adapter.versions.includes(installedVersion)
-        const needsSurface = unlisted || adapter.routes.some((route) => route.requiresSurface !== undefined)
-        let surfaceDigest: string | undefined
-        if (needsSurface) {
-          const extractor = validateSurfaceExtractor(adapter.surfaceExtractor)
-          if (extractor === undefined) {
-            adapterWarn(`${adapter.plugin}: version ${installedVersion} ${unlisted ? 'is unlisted' : 'declares requiresSurface routes'} and has no surface extractor`)
-          } else {
-            const dir = typeof found?.dir === 'string' && found.dir !== '' ? found.dir : undefined
-            if (dir === undefined) {
-              adapterWarn(`${adapter.plugin}: version ${installedVersion} is ${unlisted ? 'unlisted' : 'listed'} and packageOf gave no dir; no surface digest to offer`)
-            } else {
-              const entryPath = join(dir, extractor.entryFile)
-              let source: string | undefined
-              try {
-                source = readFileSync(entryPath, 'utf8')
-              } catch (error) {
-                adapterWarn(`${adapter.plugin}: cannot read ${entryPath} for a surface digest: ${error instanceof Error ? error.message : String(error)}`)
-              }
-              if (source !== undefined) {
-                try {
-                  const result = extractor.extract(source)
-                  if (!result.ok) {
-                    adapterWarn(`${adapter.plugin}: ${result.reason || 'unhealthy surface'} — treating as unknown surface`)
-                  } else if (!/^[0-9a-f]{16}$/u.test(result.digest)) {
-                    adapterWarn(`${adapter.plugin}: surface extractor returned invalid digest "${String(result.digest)}" — treating as unknown surface`)
-                  } else {
-                    surfaceDigest = result.digest
-                  }
-                } catch (error) {
-                  adapterWarn(`${adapter.plugin}: surface extractor threw on ${entryPath}: ${error instanceof Error ? error.message : String(error)}`)
-                }
-              }
-            }
-          }
-        }
+        const surfaceDigest = resolveAdapterSurfaceDigest(adapter, installedVersion, found, adapterWarn)
         const normalized = normalizeAdapter(adapter, installedVersion, surfaceDigest === undefined ? undefined : { surfaceDigest })
         if (registry.get(normalized.plugin) !== undefined) {
           adapterWarn(`${normalized.plugin}: the plugin registers its own bridge declaration; the adapter yields`)

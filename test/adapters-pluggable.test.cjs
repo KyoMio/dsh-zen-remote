@@ -174,6 +174,45 @@ test('PB-11 pluggable: every registered adapter is well-formed', async () => {
   }
 })
 
+test('PB-11 pluggable: dsh-better-sidebar surfaceExtractor extracts a healthy source to a whitelisted digest', async () => {
+  const adaptersMod = await importLib('adapters/index.js')
+  const adapter = adaptersMod.ADAPTERS.find((entry) => entry.plugin === 'dsh-better-sidebar')
+  assert.ok(adapter !== undefined, 'the dsh-better-sidebar adapter is registered')
+  assert.ok(adapter.surfaceExtractor !== undefined, 'the adapter carries a surfaceExtractor')
+  assert.equal(typeof adapter.surfaceExtractor.extract, 'function')
+
+  // Reproduces the 0.28.1/0.28.2 wire surface (`65a0acaeb56f87d9`) from the
+  // extractor's two recognized shapes: namespaced dispatch entries and
+  // `/sidebar/*` route literals.
+  const methods = [
+    'archive.build', 'archive.status', 'fs.createFile', 'fs.mkdir', 'fs.read', 'fs.readPage',
+    'fs.remove', 'fs.rename', 'fs.search', 'fs.tree', 'fs.trees', 'git.blame', 'git.branch',
+    'git.checkout', 'git.cherry-pick', 'git.commit', 'git.commit-diff', 'git.commit-model',
+    'git.diff', 'git.diff-head', 'git.discard', 'git.graph', 'git.history', 'git.log',
+    'git.models', 'git.pull', 'git.push', 'git.revert', 'git.show', 'git.stage', 'git.status',
+    'git.suggest-message', 'git.unstage', 'git.worktrees', 'open.external', 'session.cwd',
+    'session.phase', 'settings.get', 'settings.update', 'sidechat.cancel', 'sidechat.dequeue',
+    'sidechat.dispose', 'sidechat.events', 'sidechat.info', 'sidechat.model', 'sidechat.models',
+    'sidechat.prompt', 'sidechat.start', 'subagents.live', 'teams.taskCreate', 'teams.taskUpdate',
+    'workflows.list',
+  ]
+  const routes = [
+    '/sidebar/api', '/sidebar/api/', '/sidebar/archive', '/sidebar/bundle', '/sidebar/bundle/',
+    '/sidebar/file', '/sidebar/html', '/sidebar/html/', '/sidebar/upload', '/sidebar/write',
+    '/sidebar/ws/agent-opens', '/sidebar/ws/agent-terminals', '/sidebar/ws/fs-watch',
+    '/sidebar/ws/sidechat',
+  ]
+  const methodEntries = methods.map((name) => `  ${JSON.stringify(name)}: async () => {},`).join('\n')
+  const routeLiterals = routes.map((route) => JSON.stringify(route)).join(', ')
+  const healthySource = `const api = {\n${methodEntries}\n}\nregister(${routeLiterals})\n`
+
+  const result = adapter.surfaceExtractor.extract(healthySource)
+  assert.equal(result.ok, true, 'healthy source extracts cleanly')
+  assert.match(result.digest, /^[0-9a-f]{16}$/u, 'digest is a 16-hex string')
+  assert.equal(result.digest, '65a0acaeb56f87d9')
+  assert.ok(Object.hasOwn(adapter.surfaces, result.digest), 'digest hits the adapter surfaces whitelist')
+})
+
 test('PB-11 pluggable: the cooperative bridge runs COMPLETELY with an empty adapter array', async () => {
   // The minimal cooperative round trip: a declared route, a virtual id, the
   // match wrap with adapters ABSENT (the default), a fake relay — the
