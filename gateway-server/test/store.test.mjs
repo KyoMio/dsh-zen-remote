@@ -413,6 +413,317 @@ describe('PgStore network partial patches', () => {
   });
 });
 
+describe('PgStore flushMemberTelemetry bulk batching', () => {
+  test('flushes 500 peers across 50 networks in at most 2 bulk SQL statements inside one transaction', async () => {
+    const queries = [];
+    const store = new PgStore(async (sql, params = []) => {
+      queries.push({ sql, params });
+      return { rows: [], rowCount: 0 };
+    });
+
+    const updates = [];
+    for (let n = 0; n < 50; n++) {
+      const networkId = `net-${String(n).padStart(2, '0')}`;
+      for (let p = 0; p < 10; p++) {
+        updates.push({
+          networkId,
+          nodeId: `node-${String(p).padStart(2, '0')}`,
+          relayBytesDelta: 100 + p,
+          lastIp: `10.0.${n}.${p + 1}`,
+          natType: p % 2 === 0 ? 'cone' : 'symmetric',
+          lastSeenAt: '2026-10-15T12:00:00.000Z',
+        });
+      }
+    }
+
+    await store.flushMemberTelemetry(updates);
+
+    assert.equal(queries[0].sql, 'BEGIN');
+    assert.equal(queries[queries.length - 1].sql, 'COMMIT');
+    const statements = queries.slice(1, -1);
+    assert.equal(statements.length, 2, 'must issue exactly 1 bulk UPDATE + 1 bulk INSERT ... ON CONFLICT');
+    assert.match(statements[0].sql, /WITH locked AS MATERIALIZED[\s\S]*ORDER BY m\.network_id, m\.node_id[\s\S]*FOR UPDATE[\s\S]*UPDATE network_members[\s\S]*unnest\(/i);
+    assert.equal(statements[0].params[0].length, 500);
+    assert.match(statements[1].sql, /INSERT INTO monthly_relay_usage[\s\S]*unnest\([\s\S]*JOIN networks[\s\S]*GROUP BY n\.owner_id, u\.year_month[\s\S]*ORDER BY n\.owner_id, u\.year_month[\s\S]*ON CONFLICT/i);
+    assert.equal(statements[1].params[0].length, 50);
+  });
+
+  test('skips monthly_relay_usage statement when no update has an unsettled positive relayBytesDelta', async () => {
+    const queries = [];
+    const store = new PgStore(async (sql, params = []) => {
+      queries.push({ sql, params });
+      return { rows: [], rowCount: 0 };
+    });
+
+    await store.flushMemberTelemetry([
+      { networkId: 'n1', nodeId: 'p1', relayBytesDelta: 0, lastIp: '10.0.0.1' },
+      { networkId: 'n1', nodeId: 'p2', relayBytesDelta: 0, natType: 'cone' },
+      { networkId: 'n1', nodeId: 'p3', relayBytesDelta: 500, relayBytesSettledSeparately: true },
+      { networkId: 'n2', nodeId: 'p4', lastSeenAt: '2026-10-15T00:00:00.000Z' },
+    ]);
+
+    assert.equal(queries[0].sql, 'BEGIN');
+    assert.equal(queries[queries.length - 1].sql, 'COMMIT');
+    const statements = queries.slice(1, -1);
+    assert.equal(statements.length, 1, 'must run only bulk UPDATE when no unsettled positive delta exists');
+    assert.match(statements[0].sql, /UPDATE network_members/i);
+  });
+
+  test('coalesces duplicates deterministically, sorts by PK, preserves invalid natType, and splits cross-month usage', async () => {
+    const queries = [];
+    const store = new PgStore(async (sql, params = []) => {
+      queries.push({ sql, params });
+      return { rows: [], rowCount: 0 };
+    });
+
+    await store.flushMemberTelemetry([
+      { networkId: 'net-b', nodeId: 'node-2', relayBytesDelta: 40, lastIp: '10.0.0.2', natType: 'bogus', lastSeenAt: '2026-10-05T00:00:00.000Z' },
+      { networkId: 'net-a', nodeId: 'node-1', relayBytesDelta: 100, lastIp: '10.0.0.1', natType: 'cone', lastSeenAt: '2026-10-05T00:00:00.000Z' },
+      { networkId: 'net-b', nodeId: 'node-2', relayBytesDelta: 60, lastIp: null, natType: 'symmetric', lastSeenAt: null },
+      { networkId: 'net-a', nodeId: 'node-1', relayBytesDelta: 200, lastIp: undefined, natType: null, lastSeenAt: '2026-11-01T12:00:00.000Z' },
+      { networkId: 'net-a', nodeId: 'node-1', relayBytesDelta: 50, relayBytesSettledSeparately: true },
+    ]);
+
+    const statements = queries.slice(1, -1);
+    assert.equal(statements.length, 2);
+
+    // Bulk UPDATE params: [networkIds, nodeIds, relayBytesDeltas, lastIps, natTypes, lastSeenAts]
+    assert.deepEqual(statements[0].params, [
+      ['net-a', 'net-b'],
+      ['node-1', 'node-2'],
+      ['350', '100'],
+      ['10.0.0.1', '10.0.0.2'],
+      ['cone', 'bogus'],
+      ['2026-11-01T12:00:00.000Z', '2026-10-05T00:00:00.000Z'],
+    ]);
+
+    // Bulk INSERT monthly_relay_usage params: [networkIds, yearMonths, relayBytes]
+    // net-a has 100 in 2026-10 and 200 in 2026-11 (50 settled separately is excluded); net-b has 40 in 2026-10 and 60 in current UTC month.
+    const currentMonth = new Date().toISOString().slice(0, 7);
+    const expectedUsage = new Map([
+      ['net-a|2026-10', 100],
+      ['net-a|2026-11', 200],
+      ['net-b|2026-10', 40],
+    ]);
+    expectedUsage.set(`net-b|${currentMonth}`, (expectedUsage.get(`net-b|${currentMonth}`) ?? 0) + 60);
+    const sortedExpected = [...expectedUsage.entries()]
+      .map(([k, v]) => {
+        const [networkId, yearMonth] = k.split('|');
+        return { networkId, yearMonth, relayBytes: v };
+      })
+      .sort((a, b) => (a.networkId < b.networkId ? -1 : a.networkId > b.networkId ? 1 : a.yearMonth < b.yearMonth ? -1 : a.yearMonth > b.yearMonth ? 1 : 0));
+
+    assert.deepEqual(statements[1].params, [
+      sortedExpected.map((r) => r.networkId),
+      sortedExpected.map((r) => r.yearMonth),
+      sortedExpected.map((r) => String(r.relayBytes)),
+    ]);
+  });
+
+  test('accumulates relay bytes with BigInt precision for safe integers beyond Number.MAX_SAFE_INTEGER', async () => {
+    const queries = [];
+    const store = new PgStore(async (sql, params = []) => {
+      queries.push({ sql, params });
+      return { rows: [], rowCount: 0 };
+    });
+
+    await store.flushMemberTelemetry([
+      { networkId: 'net-big', nodeId: 'node-big', relayBytesDelta: 9007199254740991, lastSeenAt: '2026-10-05T00:00:00.000Z' },
+      { networkId: 'net-big', nodeId: 'node-big', relayBytesDelta: 2, lastSeenAt: '2026-10-05T00:00:00.000Z' },
+    ]);
+
+    const statements = queries.slice(1, -1);
+    assert.equal(statements.length, 2);
+    assert.deepEqual(statements[0].params[2], ['9007199254740993']);
+    assert.deepEqual(statements[1].params[2], ['9007199254740993']);
+  });
+
+  test('rejects invalid lastSeenAt even when a duplicate entry later provides a valid timestamp', async () => {
+    const queries = [];
+    const store = new PgStore(async (sql, params = []) => {
+      queries.push({ sql, params });
+      return { rows: [], rowCount: 0 };
+    });
+
+    await assert.rejects(
+      store.flushMemberTelemetry([
+        { networkId: 'n1', nodeId: 'p1', relayBytesDelta: 10, lastSeenAt: 'bad-date' },
+        { networkId: 'n1', nodeId: 'p1', relayBytesDelta: 20, lastSeenAt: '2026-10-05T00:00:00.000Z' },
+      ]),
+    );
+    assert.equal(queries.length, 0, 'invalid timestamp must abort before opening a transaction or writing either table');
+  });
+
+  test('rejects non-integer, negative and unsafe relayBytesDelta instead of truncating or losing precision', async () => {
+    for (const delta of [1.9, 0.75, -1, -10, Number.MAX_SAFE_INTEGER + 1]) {
+      const queries = [];
+      const store = new PgStore(async (sql, params = []) => {
+        queries.push({ sql, params });
+        return { rows: [], rowCount: 0 };
+      });
+
+      await assert.rejects(
+        store.flushMemberTelemetry([{ networkId: 'n1', nodeId: 'p1', relayBytesDelta: delta, lastSeenAt: '2026-10-05T00:00:00.000Z' }]),
+        (error) => error instanceof RangeError,
+      );
+      assert.equal(queries.length, 0, `invalid delta ${delta} must abort before any SQL`);
+    }
+  });
+
+  test('rejects calendar dates that Date.parse silently rolls into the next month', async () => {
+    for (const rolledAt of ['2026-02-29T12:00:00.000Z', '2026-04-31T00:00:00.000Z']) {
+      const queries = [];
+      const store = new PgStore(async (sql, params = []) => {
+        queries.push({ sql, params });
+        return { rows: [], rowCount: 0 };
+      });
+
+      await assert.rejects(
+        store.flushMemberTelemetry([
+          { networkId: 'n1', nodeId: 'p1', relayBytesDelta: 10, lastSeenAt: rolledAt },
+          { networkId: 'n1', nodeId: 'p1', relayBytesDelta: 20, lastSeenAt: '2026-10-05T00:00:00.000Z' },
+        ]),
+        (error) => error instanceof RangeError,
+      );
+      assert.equal(queries.length, 0, `rolled-over date ${rolledAt} must abort the whole batch before any SQL`);
+    }
+  });
+
+  test('rejects malformed, out-of-range and bypassing lastSeenAt values before any SQL', async () => {
+    const invalidTimestamps = [
+      '+002026-02-29T12:00:00.000Z',
+      ' 2026-02-29 12:00:00+00:00',
+      '2026-02-28T12:00:00Z ',
+      '2026-02-28T24:00:00Z',
+      '2026-02-28T12:60:00Z',
+      '2026-03-01T00:30:00+16:00',
+      '2026-03-01T00:30:00+15:60',
+      '0000-05-10T12:00:00Z',
+    ];
+    for (const invalidAt of invalidTimestamps) {
+      const queries = [];
+      const store = new PgStore(async (sql, params = []) => {
+        queries.push({ sql, params });
+        return { rows: [], rowCount: 0 };
+      });
+
+      await assert.rejects(
+        store.flushMemberTelemetry([
+          { networkId: 'n1', nodeId: 'p1', relayBytesDelta: 10, lastSeenAt: invalidAt },
+          { networkId: 'n1', nodeId: 'p1', relayBytesDelta: 20, lastSeenAt: '2026-10-05T00:00:00.000Z' },
+        ]),
+        (error) => error instanceof RangeError,
+      );
+      assert.equal(queries.length, 0, `invalid timestamp ${JSON.stringify(invalidAt)} must abort before any SQL`);
+    }
+  });
+
+  test('assigns month by UTC after applying valid timezone offsets', async () => {
+    const queries = [];
+    const store = new PgStore(async (sql, params = []) => {
+      queries.push({ sql, params });
+      return { rows: [], rowCount: 0 };
+    });
+
+    await store.flushMemberTelemetry([
+      { networkId: 'net-a', nodeId: 'node-1', relayBytesDelta: 10, lastSeenAt: '2026-03-01T00:30:00+02:00' },
+      { networkId: 'net-a', nodeId: 'node-1', relayBytesDelta: 20, lastSeenAt: '2026-02-28T23:30:00-02:00' },
+    ]);
+
+    const statements = queries.slice(1, -1);
+    assert.equal(statements.length, 2);
+    assert.deepEqual(statements[1].params, [
+      ['net-a', 'net-a'],
+      ['2026-02', '2026-03'],
+      ['10', '20'],
+    ]);
+  });
+
+  test('uses one UTC batch snapshot month for omitted lastSeenAt even when the clock crosses mid-traversal', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-10-31T23:59:59.999Z') });
+    const queries = [];
+    const store = new PgStore(async (sql, params = []) => {
+      queries.push({ sql, params });
+      return { rows: [], rowCount: 0 };
+    });
+
+    const entries = [
+      { networkId: 'net-a', nodeId: 'node-1', relayBytesDelta: 11 },
+      { networkId: 'net-a', nodeId: 'node-1', relayBytesDelta: 13 },
+      { networkId: 'net-a', nodeId: 'node-1', relayBytesDelta: 17, lastSeenAt: '2026-09-30T23:59:59.000Z' },
+      { networkId: 'net-a', nodeId: 'node-1', relayBytesDelta: 19, lastSeenAt: '2026-11-01T00:00:00.000Z' },
+    ];
+    // 第二条省略 lastSeenAt 的记录入列前把时钟推进到 2026-11-01：若退化为逐条取时，
+    // 它的增量会落到 2026-11；批次单快照语义要求两条都归入 2026-10。
+    const updates = new Proxy(entries, {
+      get(target, prop, receiver) {
+        if (prop === Symbol.iterator) {
+          return function* () {
+            yield target[0];
+            t.mock.timers.tick(2);
+            yield target[1];
+            yield target[2];
+            yield target[3];
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    await store.flushMemberTelemetry(updates);
+
+    const statements = queries.slice(1, -1);
+    assert.equal(statements.length, 2);
+    assert.deepEqual(statements[1].params, [
+      ['net-a', 'net-a', 'net-a'],
+      ['2026-09', '2026-10', '2026-11'],
+      ['17', '24', '19'],
+    ]);
+  });
+
+  test('rolls back transaction when the second SQL (monthly UPSERT) fails after member UPDATE succeeds', async () => {
+    const queries = [];
+    const store = new PgStore(async (sql) => {
+      queries.push(sql);
+      if (sql.includes('INSERT INTO monthly_relay_usage')) {
+        throw new Error('monthly upsert failed');
+      }
+      return { rows: [], rowCount: 0 };
+    });
+
+    await assert.rejects(
+      store.flushMemberTelemetry([{ networkId: 'n1', nodeId: 'p1', relayBytesDelta: 10, lastSeenAt: '2026-10-05T00:00:00.000Z' }]),
+      /monthly upsert failed/,
+    );
+    assert.equal(queries[0], 'BEGIN');
+    assert.match(queries[1], /UPDATE network_members/);
+    assert.match(queries[2], /INSERT INTO monthly_relay_usage/);
+    assert.equal(queries[queries.length - 1], 'ROLLBACK');
+    assert.equal(queries.filter((sql) => sql === 'COMMIT').length, 0);
+  });
+
+  test('rolls back transaction when a bulk statement fails and returns immediately on empty batch', async () => {
+    const queries = [];
+    const store = new PgStore(async (sql) => {
+      queries.push(sql);
+      if (sql.includes('UPDATE network_members')) {
+        throw new Error('check constraint violation');
+      }
+      return { rows: [], rowCount: 0 };
+    });
+
+    await store.flushMemberTelemetry([]);
+    assert.equal(queries.length, 0);
+
+    await assert.rejects(
+      store.flushMemberTelemetry([{ networkId: 'n1', nodeId: 'p1', relayBytesDelta: 10, natType: 'bogus' }]),
+      /check constraint violation/,
+    );
+    assert.equal(queries[0], 'BEGIN');
+    assert.equal(queries[queries.length - 1], 'ROLLBACK');
+  });
+});
+
 describe('SqliteStore', () => {
   const dir = tmpDir('store');
   const dbPath = path.join(dir, 'gateway.db');
