@@ -16,7 +16,7 @@
 | `src/client-routes.ts` | 子客户端路由 `/_dsh/zen-remote/client/*`：remote-status（三角色都挂，host 只应答这一条、其余 404）、配对代理、设置页诊断、plain-HTTP 转发 `client/http/*`（改动摘要 / diff）、`debug-report`（脱敏诊断报告，via 墙先于分派，CU-3） |
 | `src/client-pairing.ts` | 子客户端配对纯逻辑：服务端地址归一化（http 仅限内网段）、claim/探针结果分类 |
 | `src/state-store.ts` | 主进程三合一状态存储（MS-1）：`~/.dsh/zen-remote-state.json`（0600、tmp+rename 原子写）承载 `serverId`、共享表、已配对服务端（上限 `maxServers` 默认 8）与一次性迁移；PG-2 起另承载 peer 四块：`peerIdentity`（自证明 Ed25519，读时校验 nodeId=hash(key)，坏块丢弃重建）、`peerNetwork`、`pinnedPeers`（TOFU 锚定，`verifyOrPinPeerKey` 绝不自动覆盖、`repinPeerKey` 仅显式调用换锚）与 `pairingOAuth`（`gateway` / `token` / `expiresAt` / `refreshToken` / `refreshExpiresAt` / `grantId` / `generation`） |
-| `src/share-store.ts` | 共享会话表（读写 state 文件 `sessions` 段，重启恢复），中继访问控制的事实来源 |
+| `src/share-store.ts` | 共享会话表（读写 state 文件 `sessions` 段，重启恢复；全局 60s 合并活动写盘、`sweep`/`unshareAll` 批量单次写盘），中继访问控制的事实来源 |
 | `src/activity.ts` | 会话活动统计 + 闲置休眠扫描（`idleHours`，运行中/等待中不计时） |
 | `src/share-ops.ts` | `agent/created` 的自动共享 / 分叉跟随 / busy 恢复 |
 | `src/share-export.ts` | 分享图路由 `GET /_dsh/mobile-nav/share-export`（完整日志折叠人类转写） |
