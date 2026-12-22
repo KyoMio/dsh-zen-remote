@@ -5484,3 +5484,160 @@ test('sw: content-hash cache reuses unchanged plugins and package chunks across 
   assert.ok(swAuth.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'explicit 401 on /lan-gate/plugin-hashes broadcasts auth-lost')
   assert.strictEqual(swAuth.cacheStores.has('dsh-mobile-pwa-plugins-v1'), false, 'explicit 401 purges PLUGIN_CACHE')
 })
+
+test('pushsubscriptionchange re-subscribes with current applicationServerKey and posts to /pwa/push/subscribe', async () => {
+  const posted = []
+  const subscribeCalls = []
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    if (url === '/pwa/push/subscribe') {
+      return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    return new Response('', { status: 404 })
+  })
+  const origFetch = sw.context.fetch
+  sw.context.fetch = async (url, init) => {
+    posted.push({ url, method: init && init.method, body: init && init.body ? JSON.parse(init.body) : null })
+    return origFetch(url, init)
+  }
+  sw.context.self.registration = {
+    pushManager: {
+      subscribe: async (opts) => {
+        subscribeCalls.push(opts)
+        return {
+          toJSON: () => ({ endpoint: 'https://push.example.test/renewed-1', keys: { p256dh: 'p1', auth: 'a1' } })
+        }
+      }
+    }
+  }
+
+  // Case 1: falls back to oldSubscription.options.applicationServerKey when no cached VAPID key exists
+  const oldKey = new Uint8Array([1, 2, 3, 4]).buffer
+  const waits1 = []
+  sw.listeners.pushsubscriptionchange({
+    oldSubscription: { options: { applicationServerKey: oldKey } },
+    waitUntil: (p) => waits1.push(p)
+  })
+  await Promise.all(waits1)
+  assert.strictEqual(subscribeCalls.length, 1)
+  assert.strictEqual(subscribeCalls[0].userVisibleOnly, true)
+  assert.strictEqual(subscribeCalls[0].applicationServerKey, oldKey)
+  assert.strictEqual(posted.length, 1)
+  assert.strictEqual(posted[0].url, '/pwa/push/subscribe')
+  assert.strictEqual(posted[0].method, 'POST')
+  assert.strictEqual(posted[0].body.subscription.endpoint, 'https://push.example.test/renewed-1')
+
+  // Case 2: uses current VAPID key pushed from client even when oldSubscription is absent
+  const msgWaits = []
+  sw.listeners.message({
+    data: { type: 'dsh-pwa-vapid', vapid: 'AQIDBA' },
+    waitUntil: (p) => msgWaits.push(p)
+  })
+  await Promise.all(msgWaits)
+  const waits2 = []
+  sw.listeners.pushsubscriptionchange({
+    oldSubscription: null,
+    waitUntil: (p) => waits2.push(p)
+  })
+  await Promise.all(waits2)
+  assert.strictEqual(subscribeCalls.length, 2)
+  assert.deepStrictEqual(Array.from(subscribeCalls[1].applicationServerKey), [1, 2, 3, 4])
+  assert.strictEqual(posted.length, 2)
+  assert.strictEqual(posted[1].url, '/pwa/push/subscribe')
+})
+
+test('push and notificationclick preserve sessionId/url, focus + postMessage without client.navigate, and sanitize open redirects', async () => {
+  const shown = []
+  const opened = []
+  let navigateCalls = 0
+  let focusCalls = 0
+  const postedToClient = []
+  let activeClients = [{
+    focus: async () => { focusCalls += 1 },
+    navigate: () => { navigateCalls += 1 },
+    postMessage: (m) => { postedToClient.push(m) }
+  }]
+
+  const sw = loadSw(async () => new Response('', { status: 200 }), {
+    matchAllHook: async () => activeClients
+  })
+  sw.context.self.registration = {
+    showNotification: async (title, options) => { shown.push({ title, options }) }
+  }
+  sw.context.self.clients.openWindow = async (url) => { opened.push(url); return {} }
+
+  // push event preserves tag, sessionId, and relative same-origin url
+  const pushWaits = []
+  sw.listeners.push({
+    data: {
+      json: () => ({
+        title: 'DSH needs approval',
+        body: 'bash needs approval',
+        tag: 'dsh-approval-sess-42',
+        data: { sessionId: 'sess-42', url: '/?session=sess-42' }
+      })
+    },
+    waitUntil: (p) => pushWaits.push(p)
+  })
+  await Promise.all(pushWaits)
+  assert.strictEqual(shown.length, 1)
+  assert.strictEqual(shown[0].options.tag, 'dsh-approval-sess-42')
+  assert.deepStrictEqual({ ...shown[0].options.data }, { url: '/?session=sess-42', sessionId: 'sess-42' })
+
+  // notificationclick with an open window focuses + postMessages without calling client.navigate
+  let closed = false
+  const clickWaits1 = []
+  sw.listeners.notificationclick({
+    notification: {
+      close: () => { closed = true },
+      data: shown[0].options.data
+    },
+    waitUntil: (p) => clickWaits1.push(p)
+  })
+  await Promise.all(clickWaits1)
+  assert.strictEqual(closed, true)
+  assert.strictEqual(focusCalls, 1)
+  assert.strictEqual(navigateCalls, 0, 'notificationclick must not call client.navigate on open windows')
+  assert.strictEqual(opened.length, 0, 'notificationclick must not call openWindow when a window is open')
+  assert.deepStrictEqual(postedToClient.map((m) => ({ ...m })), [{
+    type: 'dsh-pwa-notification-click',
+    sessionId: 'sess-42',
+    url: '/?session=sess-42'
+  }])
+
+  // notificationclick with no open window falls back to openWindow and blocks open redirects
+  activeClients = []
+  const clickWaits2 = []
+  sw.listeners.notificationclick({
+    notification: {
+      close: () => {},
+      data: { sessionId: 'sess-99', url: '/?session=sess-99' }
+    },
+    waitUntil: (p) => clickWaits2.push(p)
+  })
+  await Promise.all(clickWaits2)
+  assert.deepStrictEqual(opened, ['/?session=sess-99'])
+
+  const clickWaits3 = []
+  sw.listeners.notificationclick({
+    notification: {
+      close: () => {},
+      data: { url: 'https://evil.example/phish' }
+    },
+    waitUntil: (p) => clickWaits3.push(p)
+  })
+  await Promise.all(clickWaits3)
+  assert.deepStrictEqual(opened, ['/?session=sess-99', '/'])
+
+  const clickWaits4 = []
+  sw.listeners.notificationclick({
+    notification: {
+      close: () => {},
+      data: { url: '//evil.example/phish' }
+    },
+    waitUntil: (p) => clickWaits4.push(p)
+  })
+  await Promise.all(clickWaits4)
+  assert.deepStrictEqual(opened, ['/?session=sess-99', '/', '/'])
+})
+

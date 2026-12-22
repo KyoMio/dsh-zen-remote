@@ -7,6 +7,7 @@ const PLUGIN_CACHE = 'dsh-mobile-pwa-plugins-v1'
 // v3 pages can start a second session list from inline code before validation.
 const NAV_CACHE = 'dsh-mobile-pwa-nav-v6'
 const META_KEY = '/__dsh_pwa_meta.json'
+const VAPID_KEY = '/__dsh_pwa_vapid.json'
 const APP_SHELL_KEY = '/__dsh_app_shell__'
 const BOOT_HASHES_KEY = '/__dsh_boot_hashes__'
 const OFFLINE_PATH = '/pwa/offline.html'
@@ -1899,6 +1900,18 @@ self.addEventListener('message', (event) => {
     refreshAppShell(event)
     return
   }
+  if (msg.type === 'dsh-pwa-vapid') {
+    const rawVapid = typeof msg.vapid === 'string' ? msg.vapid.trim() : ''
+    if (!rawVapid) return
+    cachedVapidKey = rawVapid
+    const saveVapid = caches.open(META_CACHE).then((cache) =>
+      cache.put(VAPID_KEY, new Response(JSON.stringify({ vapid: rawVapid }), {
+        headers: { 'Content-Type': 'application/json' }
+      }))
+    ).catch(() => {})
+    if (typeof event.waitUntil === 'function') event.waitUntil(saveVapid)
+    return
+  }
   if (msg.type !== 'dsh-hosted-meta') return
   const statusUrl = sanitizeStatusUrl(msg.statusUrl)
   if (!statusUrl) return
@@ -3621,30 +3634,145 @@ async function networkFirstNavigation(req) {
   }
 }
 
+let cachedVapidKey = ''
+
+function decodeBase64Url(input) {
+  if (typeof input !== 'string') return null
+  const normalized = input.trim().replace(/-/g, '+').replace(/_/g, '/')
+  if (!normalized || /[^A-Za-z0-9+/=]/.test(normalized)) return null
+  const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4)
+  if (typeof atob === 'function') {
+    try {
+      const raw = atob(padded)
+      const out = new Uint8Array(raw.length)
+      for (let i = 0; i < raw.length; i += 1) out[i] = raw.charCodeAt(i)
+      return out
+    } catch (e) {
+      return null
+    }
+  }
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  const bytes = []
+  for (let i = 0; i < padded.length; i += 4) {
+    const c0 = alphabet.indexOf(padded[i])
+    const c1 = alphabet.indexOf(padded[i + 1])
+    const c2 = padded[i + 2] === '=' ? -1 : alphabet.indexOf(padded[i + 2])
+    const c3 = padded[i + 3] === '=' ? -1 : alphabet.indexOf(padded[i + 3])
+    if (c0 < 0 || c1 < 0 || (padded[i + 2] !== '=' && c2 < 0) || (padded[i + 3] !== '=' && c3 < 0)) return null
+    bytes.push((c0 << 2) | (c1 >> 4))
+    if (c2 >= 0) bytes.push(((c1 & 15) << 4) | (c2 >> 2))
+    if (c3 >= 0) bytes.push(((c2 & 3) << 6) | c3)
+  }
+  return new Uint8Array(bytes)
+}
+
+async function resolvePushApplicationServerKey(event) {
+  let vapid = cachedVapidKey
+  if (!vapid) {
+    try {
+      const cache = await caches.open(META_CACHE)
+      const res = await cache.match(VAPID_KEY)
+      if (res && typeof res.json === 'function') {
+        const parsed = await res.json()
+        if (parsed && typeof parsed.vapid === 'string' && parsed.vapid.trim()) {
+          vapid = parsed.vapid.trim()
+          cachedVapidKey = vapid
+        }
+      }
+    } catch (e) {}
+  }
+  if (vapid) {
+    const decoded = decodeBase64Url(vapid)
+    if (decoded && decoded.length > 0) return decoded
+  }
+  const oldKey = event && event.oldSubscription && event.oldSubscription.options
+    ? event.oldSubscription.options.applicationServerKey
+    : null
+  return oldKey || null
+}
+
+function sanitizeNotificationUrl(raw) {
+  if (typeof raw !== 'string') return '/'
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.charAt(0) !== '/' || trimmed.charAt(1) === '/' || trimmed.indexOf('\\') >= 0 || /[\r\n\0]/.test(trimmed)) {
+    return '/'
+  }
+  return trimmed
+}
+
 self.addEventListener('push', (event) => {
   let data = {}
   try { data = event.data ? event.data.json() : {} } catch (e) {}
   const title = data.title || T.pushTitle
+  const rawData = (data.data && typeof data.data === 'object') ? data.data : {}
+  const targetUrl = sanitizeNotificationUrl(rawData.url || data.url)
+  const rawSessionId = typeof rawData.sessionId === 'string' && rawData.sessionId.trim()
+    ? rawData.sessionId.trim()
+    : (typeof data.sessionId === 'string' && data.sessionId.trim() ? data.sessionId.trim() : '')
+  const notifData = { url: targetUrl }
+  if (rawSessionId) notifData.sessionId = rawSessionId
   const options = {
     body: data.body || T.pushBody,
     icon: '/pwa/icons/icon-192.png',
     badge: '/pwa/icons/badge-96.png',
     tag: data.tag || 'dsh-agent-done',
     renotify: true,
-    data: data.data || {}
+    data: notifData
   }
   event.waitUntil(self.registration.showNotification(title, options))
 })
 
+self.addEventListener('pushsubscriptionchange', (event) => {
+  const work = (async () => {
+    let sub = event && event.newSubscription ? event.newSubscription : null
+    if (!sub && self.registration && self.registration.pushManager && typeof self.registration.pushManager.subscribe === 'function') {
+      const key = await resolvePushApplicationServerKey(event)
+      const subscribeOpts = key
+        ? { userVisibleOnly: true, applicationServerKey: key }
+        : { userVisibleOnly: true }
+      sub = await self.registration.pushManager.subscribe(subscribeOpts)
+    }
+    if (!sub) return
+    const payload = typeof sub.toJSON === 'function' ? sub.toJSON() : sub
+    if (!payload || !payload.endpoint) return
+    await fetch('/pwa/push/subscribe', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ subscription: payload })
+    })
+  })().catch(() => {})
+  if (event && typeof event.waitUntil === 'function') event.waitUntil(work)
+})
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close()
-  const target = (event.notification.data && event.notification.data.url) || '/'
+  const notifData = (event.notification && event.notification.data && typeof event.notification.data === 'object')
+    ? event.notification.data
+    : {}
+  const target = sanitizeNotificationUrl(notifData.url)
+  const sessionId = typeof notifData.sessionId === 'string' ? notifData.sessionId.trim() : ''
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
       for (const client of list) {
-        if ('focus' in client) { client.navigate(target); return client.focus() }
+        if (client && typeof client.focus === 'function') {
+          return Promise.resolve(client.focus()).catch(() => client).then((focused) => {
+            const receiver = focused && typeof focused.postMessage === 'function' ? focused : client
+            if (receiver && typeof receiver.postMessage === 'function') {
+              receiver.postMessage({
+                type: 'dsh-pwa-notification-click',
+                sessionId: sessionId || null,
+                url: target
+              })
+            }
+            return focused || client
+          })
+        }
       }
-      return self.clients.openWindow(target)
+      if (self.clients && typeof self.clients.openWindow === 'function') {
+        return self.clients.openWindow(target)
+      }
+      return undefined
     })
   )
 })

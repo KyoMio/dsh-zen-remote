@@ -108,6 +108,12 @@ test('detectPwaInstallPlatform: seven mobile buckets, in-app WebView wins over d
   assert.equal(detectPwaInstallPlatform(androidQqBrowserUa, false), 'android-cn-vendor')
   assert.equal(detectPwaInstallPlatform(androidQqInAppUa, false), 'in-app-webview')
 
+  // iPadOS 13+ Safari reports a desktop Macintosh UA with maxTouchPoints > 1.
+  const ipadOsSafariUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15'
+  assert.equal(detectPwaInstallPlatform(ipadOsSafariUa, false, 5), 'ios-safari', 'iPadOS 13+ Safari with multi-touch maps to ios-safari')
+  assert.equal(detectPwaInstallPlatform(ipadOsSafariUa, false, 0), 'other-mobile', 'macOS desktop Safari without multi-touch is not treated as iOS')
+  assert.equal(detectPwaInstallPlatform(ipadOsSafariUa, false, 1), 'other-mobile', 'single touch point is not treated as iPadOS')
+
   for (const ua of [
     'Mozilla/5.0 (Linux; Android 14) Mobile MicroMessenger/8.0',
     'Mozilla/5.0 (Linux; Android 14) QQ/9.0 MQQBrowser/14.5',

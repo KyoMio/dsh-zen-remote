@@ -818,8 +818,22 @@ export function MobileHome({
       if (hasLayer(SESSION_LAYER)) popLayer(SESSION_LAYER)
       else actions.show('home')
     }
+    const onNotificationClick = (event: Event): void => {
+      const detail = (event as CustomEvent<{ sessionId?: string | null }>).detail
+      const sessionId = typeof detail?.sessionId === 'string' ? detail.sessionId.trim() : ''
+      if (!sessionId) return
+      setSheet(null)
+      actions.show('session')
+      if (!hasLayer(SESSION_LAYER)) {
+        pushLayer({ id: SESSION_LAYER, close: () => actions.show('home') })
+      }
+    }
     window.addEventListener(GO_HOME_EVENT, onGoHome)
-    return () => window.removeEventListener(GO_HOME_EVENT, onGoHome)
+    window.addEventListener('dsh-pwa:notification-click', onNotificationClick)
+    return () => {
+      window.removeEventListener(GO_HOME_EVENT, onGoHome)
+      window.removeEventListener('dsh-pwa:notification-click', onNotificationClick)
+    }
   }, [actions])
 
   // Mirror the current phone view onto the AppFrame element itself so CSS inside
@@ -1018,6 +1032,7 @@ export function MobileHome({
     ? detectPwaInstallPlatform(
         typeof navigator !== 'undefined' ? navigator.userAgent : '',
         hasDeferredInstallPrompt,
+        typeof navigator !== 'undefined' ? navigator.maxTouchPoints : 0,
       )
     : 'other-mobile'
   const offerCopyLink = showPwaInstallGuide && shouldOfferCopyLink(installPlatform)

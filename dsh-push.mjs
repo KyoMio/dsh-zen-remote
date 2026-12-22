@@ -90,12 +90,28 @@ function resolveGatewayPort(fallbackPort) {
   }
 }
 
-async function sendPush(title, body, gatewayPort) {
+function buildPushMeta(kind, sessionId) {
+  const cleanKind = typeof kind === 'string' && kind.trim() ? kind.trim() : 'turn-end'
+  const cleanSessionId = typeof sessionId === 'string' ? sessionId.trim() : ''
+  return {
+    tag: cleanSessionId ? `dsh-${cleanKind}-${cleanSessionId}` : `dsh-${cleanKind}`,
+    url: cleanSessionId ? `/?session=${encodeURIComponent(cleanSessionId)}` : '/',
+    sessionId: cleanSessionId || undefined
+  }
+}
+
+async function sendPush(title, body, gatewayPort, meta) {
   const livePort = resolveGatewayPort(gatewayPort)
+  const payload = { title, body: body || '' }
+  if (meta && typeof meta === 'object') {
+    if (typeof meta.tag === 'string' && meta.tag) payload.tag = meta.tag
+    if (typeof meta.url === 'string' && meta.url) payload.url = meta.url
+    if (typeof meta.sessionId === 'string' && meta.sessionId) payload.sessionId = meta.sessionId
+  }
   const res = await fetch(`http://127.0.0.1:${livePort}/pwa/push/send`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title, body: body || '' })
+    body: JSON.stringify(payload)
   })
   if (!res.ok) throw new Error(`push send failed: HTTP ${res.status}`)
   return res.json()
@@ -488,7 +504,7 @@ export function apply(ctx, config) {
   const fire = (input) => {
     const decision = gate.decide(input)
     if (decision.shouldNotify) {
-      sendPush(decision.title, decision.body, gatewayPort).then(
+      sendPush(decision.title, decision.body, gatewayPort, buildPushMeta(input.kind, input.sessionId)).then(
         (result) => {
           if (onPushTelemetry) {
             try { onPushTelemetry({ ok: true, sent: (result && typeof result.sent === 'number') ? result.sent : 0 }) } catch {}
@@ -520,6 +536,7 @@ export function apply(ctx, config) {
     const evs = cfg.includeSummary ? sessionEvents(session) : undefined
     fire({
       kind: 'turn-end',
+      sessionId: session && session.id,
       delegationDepth: header.delegationDepth,
       summary: cfg.includeSummary ? turnSummary(evs, payload && payload.turn, lang) : '',
       sessionName: resolveSessionName(session, evs)
@@ -557,7 +574,7 @@ export function apply(ctx, config) {
         const toolName = event.data.toolName
         const timer = setTimeout(() => {
           armed.delete(id)
-          fire({ kind: 'approval', toolName, sessionName: resolveSessionName(_session) })
+          fire({ kind: 'approval', sessionId: _session && _session.id, toolName, sessionName: resolveSessionName(_session) })
         }, graceMs)
         if (typeof timer.unref === 'function') timer.unref()
         armed.set(id, timer)
@@ -565,7 +582,7 @@ export function apply(ctx, config) {
         const timer = armed.get(event.data.id)
         if (timer !== undefined) { clearTimeout(timer); armed.delete(event.data.id) }
       } else if (event.type === 'tool/call' && event.data.name === ASK_USER_TOOL) {
-        fire({ kind: 'question', question: pendingQuestionText(event.data.arguments), sessionName: resolveSessionName(_session) })
+        fire({ kind: 'question', sessionId: _session && _session.id, question: pendingQuestionText(event.data.arguments), sessionName: resolveSessionName(_session) })
       }
     })
   } catch (e) {

@@ -110,16 +110,23 @@ export function isViaGatewayContext(
   return false
 }
 
+/** True when User-Agent and touch capability identify iOS or iPadOS 13+ Safari. */
+export function isIosUserAgent(ua: string, maxTouchPoints = 0): boolean {
+  if (/iPhone|iPad|iPod/i.test(ua)) return true
+  return /Macintosh/i.test(ua) && Number(maxTouchPoints) > 1
+}
+
 /** Classify mobile browser install flow from User-Agent and captured beforeinstallprompt state. */
 export function detectPwaInstallPlatform(
   ua: string,
   hasDeferredPrompt: boolean,
+  maxTouchPoints = 0,
 ): PwaInstallPlatform {
   // In-app WebViews never install cleanly and can burn one-time pairing links;
   // they always come first, even when a deferred prompt was captured.
   if (isInAppWebViewUserAgent(ua)) return 'in-app-webview'
   if (hasDeferredPrompt) return 'native-prompt'
-  if (/iPhone|iPad|iPod/i.test(ua)) {
+  if (isIosUserAgent(ua, maxTouchPoints)) {
     if (IOS_ALT_BROWSER_RE.test(ua)) return 'ios-alt-browser'
     return /Safari/i.test(ua) ? 'ios-safari' : 'other-mobile'
   }

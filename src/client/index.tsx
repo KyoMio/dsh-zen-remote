@@ -589,6 +589,21 @@ export function apply(ctx: ClientContext): void {
     }),
   }, MobileDrawerFooter))
 
+  ctx.effect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return () => {}
+    const onNotificationClick = (event: Event): void => {
+      const detail = (event as CustomEvent<{ sessionId?: string | null; url?: string }>).detail
+      const sessionId = typeof detail?.sessionId === 'string' ? detail.sessionId.trim() : ''
+      if (!sessionId) return
+      const ui = ctx.get('uiWorkspace') as UiWorkspaceLike | undefined
+      if (ui !== undefined) ui.openSession(sessionId as SessionId)
+    }
+    window.addEventListener('dsh-pwa:notification-click', onNotificationClick)
+    return () => {
+      window.removeEventListener('dsh-pwa:notification-click', onNotificationClick)
+    }
+  }, 'dsh-mobile-nav: notification click session routing')
+
   // Share-card debug preview (ticket 03): renders the share-card template at
   // the top of the page so its layout is inspectable before the rasterizer
   // (ticket 04) exists. Registered ONLY with the URL param, so the no-param

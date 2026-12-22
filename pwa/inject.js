@@ -301,6 +301,19 @@
           applyLaunchMetaToBootShell(nextMeta)
           return
         }
+        if (ev.data.type === 'dsh-pwa-notification-click') {
+          if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            try {
+              window.dispatchEvent(new CustomEvent('dsh-pwa:notification-click', {
+                detail: {
+                  sessionId: typeof ev.data.sessionId === 'string' && ev.data.sessionId ? ev.data.sessionId : null,
+                  url: typeof ev.data.url === 'string' && ev.data.url.charAt(0) === '/' && ev.data.url.charAt(1) !== '/' ? ev.data.url : '/'
+                }
+              }))
+            } catch (e) {}
+          }
+          return
+        }
         if (ev.data.type === 'dsh-pwa-shell-updated' || ev.data.type === 'dsh-pwa-entry-changed') {
           reportPwaDiag('sw-shell-updated', '')
           handleShellUpdatedReload(ev.data.type === 'dsh-pwa-entry-changed', ev.data)
@@ -308,10 +321,13 @@
       })
       navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).then(function (reg) {
         window.__DSH_PWA__.reg = reg
-        if (window.__DSH_PWA__ && window.__DSH_PWA__.hosted && window.__DSH_PWA__.hosted.statusUrl) {
-          var targetSw = reg.active || reg.waiting || reg.installing
-          if (targetSw && typeof targetSw.postMessage === 'function') {
+        var targetSw = reg.active || reg.waiting || reg.installing
+        if (targetSw && typeof targetSw.postMessage === 'function') {
+          if (window.__DSH_PWA__ && window.__DSH_PWA__.hosted && window.__DSH_PWA__.hosted.statusUrl) {
             targetSw.postMessage({ type: 'dsh-hosted-meta', statusUrl: window.__DSH_PWA__.hosted.statusUrl, lang: LANG })
+          }
+          if (window.__DSH_PWA__ && window.__DSH_PWA__.vapid) {
+            targetSw.postMessage({ type: 'dsh-pwa-vapid', vapid: window.__DSH_PWA__.vapid })
           }
         }
         return navigator.serviceWorker.ready
@@ -1315,8 +1331,9 @@
   var pushSupported = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window
   var SNOOZE_KEY = 'dsh-pwa-notif-snooze'
   var SNOOZE_MS = 7 * 24 * 3600 * 1000
-  // iOS grants Web Push only to home-screen installs, never to a Safari tab.
-  var isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
+  // iOS / iPadOS 13+ Safari grants Web Push only to home-screen installs, never to a Safari tab.
+  var isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (/Macintosh/.test(navigator.userAgent) && typeof navigator.maxTouchPoints === 'number' && navigator.maxTouchPoints > 1)
   var isStandalone = window.navigator.standalone === true ||
     (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
 
@@ -1353,7 +1370,7 @@
     if (c.permission === 'denied' || /notallowed|permission|denied/i.test(text)) return 'permission-denied'
     if (c.onLine === false || name === 'AbortError' || name === 'NetworkError' || name === 'TimeoutError' ||
         /network|timeout|abort|failed to fetch|load failed|offline|unreachable/i.test(text)) return 'channel-unreachable'
-    if (c.vapidMissing === true || /vapid|applicationserverkey|invalidaccesserror|badjwttoken|invalid.*(?:key|subject)/i.test(text)) return 'vapid-invalid'
+    if (c.vapidMissing === true || name === 'InvalidStateError' || /vapid|applicationserverkey|invalidaccesserror|invalidstateerror|badjwttoken|invalid.*(?:key|subject)/i.test(text)) return 'vapid-invalid'
     return 'channel-unreachable'
   }
 
@@ -1550,12 +1567,63 @@
     })
   }
 
+  function keyBytesFrom(raw) {
+    if (!raw) return null
+    if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView && ArrayBuffer.isView(raw)) {
+      return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+    }
+    if (typeof raw.byteLength === 'number') {
+      try { return new Uint8Array(raw) } catch (e) {}
+    }
+    return null
+  }
+
+  function bytesEqual(a, b) {
+    if (!a || !b || a.length !== b.length) return false
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] !== b[i]) return false
+    }
+    return true
+  }
+
+  function subscriptionKeyMatches(sub, expectedKey) {
+    if (!sub || !expectedKey) return false
+    var existing = keyBytesFrom(sub.options && sub.options.applicationServerKey)
+    if (!existing) return false
+    return bytesEqual(existing, expectedKey)
+  }
+
+  function hasSubscriptionServerKey(sub) {
+    return Boolean(sub && sub.options && 'applicationServerKey' in sub.options)
+  }
+
+  function resubscribeWithKey(reg, sub, key) {
+    var unsub = sub && typeof sub.unsubscribe === 'function'
+      ? Promise.resolve(sub.unsubscribe())
+      : Promise.resolve()
+    return unsub.then(function () {
+      return reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: key
+      })
+    })
+  }
+
   function doSubscribe(reg) {
     var key
     try { key = vapidKeyBytes() } catch (err) { return Promise.reject(err) }
-    return reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: key
+    var getSub = reg && reg.pushManager && typeof reg.pushManager.getSubscription === 'function'
+      ? reg.pushManager.getSubscription()
+      : Promise.resolve(null)
+    return getSub.then(function (existing) {
+      if (existing && hasSubscriptionServerKey(existing)) {
+        if (subscriptionKeyMatches(existing, key)) return existing
+        return resubscribeWithKey(reg, existing, key)
+      }
+      return reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: key
+      })
     }).then(function (sub) {
       return postSubscription(sub)
     })
@@ -1565,7 +1633,15 @@
     if (!pushSupported || window.Notification.permission !== 'granted') return Promise.resolve()
     return navigator.serviceWorker.ready.then(function (reg) {
       return reg.pushManager.getSubscription().then(function (sub) {
-        if (sub) return postSubscription(sub)
+        if (sub) {
+          if (window.__DSH_PWA__ && window.__DSH_PWA__.vapid && hasSubscriptionServerKey(sub)) {
+            var key = vapidKeyBytes()
+            if (!subscriptionKeyMatches(sub, key)) {
+              return resubscribeWithKey(reg, sub, key).then(postSubscription)
+            }
+          }
+          return postSubscription(sub)
+        }
         return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKeyBytes() }).then(postSubscription)
       })
     }).catch(function (err) {

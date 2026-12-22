@@ -2694,13 +2694,38 @@ function pwaDiagHandler(req, res, device) {
   })
 }
 
+function sanitizePushTargetUrl(raw) {
+  if (typeof raw !== 'string') return '/'
+  var trimmed = raw.trim()
+  if (!trimmed || trimmed.charAt(0) !== '/' || trimmed.charAt(1) === '/' || trimmed.indexOf('\\') >= 0 || /[\r\n\0]/.test(trimmed)) {
+    return '/'
+  }
+  return trimmed.slice(0, 256)
+}
+
+function sanitizePushMetaString(raw, maxLen) {
+  if (typeof raw !== 'string') return ''
+  return raw.replace(/[\r\n\0]/g, '').trim().slice(0, maxLen)
+}
+
 function pushSendHandler(req, res) {
   if (req.method !== 'POST') { json(req, res, 405, { ok: false, reason: 'post-only' }); return }
   readJsonBody(req, 16384, function (body, bodyErr) {
     if (bodyErrorResponse(req, res, bodyErr)) return
     if (!body) { json(req, res, 400, { ok: false }); return }
-    // Deliberately no conversation content: title + optional session label only.
-    var payload = JSON.stringify({ title: String(body.title || copyOf(langOf(req)).turnEnd).slice(0, 80), body: String(body.body || '').slice(0, 120), tag: String(body.tag || 'dsh-agent-done'), data: { url: '/' } })
+    // Deliberately no conversation content: title + optional session label, tag, and routing metadata only.
+    var rawData = (body.data && typeof body.data === 'object' && !Array.isArray(body.data)) ? body.data : {}
+    var safeTag = sanitizePushMetaString(body.tag, 128) || 'dsh-agent-done'
+    var safeUrl = sanitizePushTargetUrl(typeof body.url === 'string' ? body.url : rawData.url)
+    var safeSessionId = sanitizePushMetaString(typeof body.sessionId === 'string' ? body.sessionId : rawData.sessionId, 128)
+    var pushData = { url: safeUrl }
+    if (safeSessionId) pushData.sessionId = safeSessionId
+    var payload = JSON.stringify({
+      title: String(body.title || copyOf(langOf(req)).turnEnd).slice(0, 80),
+      body: String(body.body || '').slice(0, 120),
+      tag: safeTag,
+      data: pushData
+    })
     var ids = Object.keys(state.pushSubscriptions).filter(function (id) {
       var dev = state.devices[id]
       return dev && dev.pushEnabled !== false

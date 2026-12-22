@@ -5173,3 +5173,239 @@ test('gateway: pwaBoot viaGateway flag and ETag separate local direct pages from
   const remoteAgain = await request(SHARED_PORT, { path: '/', headers: remoteHeaders })
   assert.strictEqual(remoteAgain.headers.etag, remote.headers.etag, 'paired remote ETag stays stable')
 })
+
+test('inject.js: VAPID key mismatch unsubscribes in resyncPush & doSubscribe, InvalidStateError maps to vapid-invalid, and iPadOS 13+ is detected', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const runInject = ({ userAgent, maxTouchPoints = 0, standalone = true, vapid = 'AQIDBA', permission = 'granted' }) => {
+    const body = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+    const head = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+    const makeEl = (tag) => ({
+      tagName: tag,
+      id: '',
+      innerHTML: '',
+      textContent: '',
+      attributes: {},
+      setAttribute(k, v) { this.attributes[k] = v },
+      querySelector() { return { addEventListener() {} } },
+      remove() {
+        const list = this.parentNode && this.parentNode.children
+        if (list) { const i = list.indexOf(this); if (i >= 0) list.splice(i, 1) }
+      },
+    })
+    const doc = {
+      readyState: 'loading',
+      visibilityState: 'visible',
+      title: 'DSH',
+      documentElement: { dataset: {}, getAttribute: () => null },
+      head,
+      body,
+      createElement: makeEl,
+      getElementById: (id) => body.children.find((c) => c.id === id) || head.children.find((c) => c.id === id) || null,
+      querySelector: () => null,
+      addEventListener: () => {},
+    }
+    const dispatched = []
+    const swListeners = {}
+    const posted = []
+    const win = {
+      location: { origin: 'https://d.example', host: 'd.example', href: 'https://d.example/', pathname: '/', search: '' },
+      matchMedia: (q) => ({ matches: q.includes('standalone') ? standalone : false }),
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      PushManager: function () {},
+      Notification: { permission, requestPermission: async () => permission },
+      fetch: async (url, init) => {
+        posted.push({ url, body: init && init.body ? JSON.parse(init.body) : null })
+        return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+      },
+      navigator: {
+        userAgent,
+        maxTouchPoints,
+        standalone,
+        onLine: true,
+        serviceWorker: {
+          addEventListener: (ev, fn) => { swListeners[ev] = fn },
+          register: async () => ({ active: { postMessage: () => {} } }),
+          ready: Promise.resolve({}),
+        },
+      },
+      document: doc,
+      addEventListener: () => {},
+      dispatchEvent: (ev) => { dispatched.push(ev); return true },
+      __DSH_PWA__: { lang: 'en', vapid },
+    }
+    const sandbox = {
+      window: win,
+      location: win.location,
+      document: doc,
+      navigator: win.navigator,
+      localStorage: win.localStorage,
+      sessionStorage: win.sessionStorage,
+      CustomEvent: globalThis.CustomEvent,
+      Response,
+      URL,
+      Date,
+      Math,
+      Object,
+      JSON,
+      Promise,
+      Uint8Array,
+      ArrayBuffer,
+      fetch: (...args) => win.fetch(...args),
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => 1,
+      clearInterval: () => {},
+      atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
+      console,
+    }
+    vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+    return { win, pwa: win.__DSH_PWA__, doc, body, posted, dispatched, swListeners }
+  }
+
+  // 1. InvalidStateError maps to vapid-invalid
+  const base = runInject({ userAgent: 'Mozilla/5.0 (Linux; Android 14)', standalone: true, vapid: 'AQIDBA' })
+  assert.strictEqual(
+    base.pwa.classifyPushFailure(Object.assign(new Error('different applicationServerKey'), { name: 'InvalidStateError' }), { onLine: true, vapidMissing: false }),
+    'vapid-invalid',
+  )
+
+  // 2. resyncPush unsubscribes stale subscription on applicationServerKey mismatch before subscribing
+  const events = []
+  const staleKey = new Uint8Array([9, 9, 9, 9]).buffer
+  const staleSub = {
+    options: { applicationServerKey: staleKey },
+    unsubscribe: async () => { events.push('unsubscribe'); return true },
+    toJSON: () => ({ endpoint: 'https://push.example.test/stale', keys: { p256dh: 'old', auth: 'old' } }),
+  }
+  const freshSub = {
+    options: { applicationServerKey: new Uint8Array([1, 2, 3, 4]).buffer },
+    unsubscribe: async () => { events.push('unexpected-unsub'); return true },
+    toJSON: () => ({ endpoint: 'https://push.example.test/fresh', keys: { p256dh: 'new', auth: 'new' } }),
+  }
+  base.win.navigator.serviceWorker.ready = Promise.resolve({
+    pushManager: {
+      getSubscription: async () => staleSub,
+      subscribe: async (opts) => {
+        events.push('subscribe:' + Array.from(opts.applicationServerKey).join(','))
+        return freshSub
+      },
+    },
+  })
+  await base.pwa.resyncPush()
+  assert.deepStrictEqual(events, ['unsubscribe', 'subscribe:1,2,3,4'])
+  assert.strictEqual(base.posted[base.posted.length - 1].body.subscription.endpoint, 'https://push.example.test/fresh')
+
+  // 3. subscribe() / doSubscribe() also unsubscribes stale mismatched subscription before subscribing
+  events.length = 0
+  await base.pwa.subscribe()
+  assert.deepStrictEqual(events, ['unsubscribe', 'subscribe:1,2,3,4'])
+
+  // 4. iPadOS 13+ Safari (Macintosh UA + maxTouchPoints > 1) is detected as iOS when not standalone
+  const ipadUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15'
+  const ipadTab = runInject({ userAgent: ipadUa, maxTouchPoints: 5, standalone: false, permission: 'default' })
+  assert.deepStrictEqual({ ...ipadTab.pwa.pushFallback }, { active: true, reason: 'unsupported' })
+  await ipadTab.pwa.subscribe().then(
+    () => assert.fail('iPadOS Safari tab must reject push subscribe as unsupported'),
+    (err) => assert.strictEqual(err.pushReason, 'unsupported'),
+  )
+  ipadTab.pwa.askPush(true)
+  const ipadCard = ipadTab.body.children.find((c) => c.id === 'dsh-pwa-notif-hint')
+  assert.ok(ipadCard && /Home Screen/.test(ipadCard.innerHTML), 'iPadOS Safari tab receives iOS Home Screen push guidance')
+
+  // macOS desktop (Macintosh UA + maxTouchPoints === 0) is NOT treated as iOS
+  const macDesktop = runInject({ userAgent: ipadUa, maxTouchPoints: 0, standalone: false, permission: 'default' })
+  assert.strictEqual(macDesktop.pwa.pushFallback, null)
+})
+
+test('WebPush: pushSendHandler preserves sanitized tag, sessionId, and relative url while blocking open redirects', async () => {
+  const crypto = require('node:crypto')
+  const decryptAes128Gcm = (ciphertext, receiverPriv, receiverPubRaw, authSecret) => {
+    const salt = ciphertext.subarray(0, 16)
+    const idLen = ciphertext[20]
+    const senderPubRaw = ciphertext.subarray(21, 21 + idLen)
+    const encrypted = ciphertext.subarray(21 + idLen)
+    const ecdh = crypto.createECDH('prime256v1')
+    ecdh.setPrivateKey(receiverPriv)
+    const sharedSecret = ecdh.computeSecret(senderPubRaw)
+    const keyInfo = Buffer.concat([Buffer.from('WebPush: info\0'), receiverPubRaw, senderPubRaw])
+    const ikm = Buffer.from(crypto.hkdfSync('sha256', sharedSecret, authSecret, keyInfo, 32))
+    const cek = Buffer.from(crypto.hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0'), 16))
+    const nonce = Buffer.from(crypto.hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: nonce\0'), 12))
+    const decipher = crypto.createDecipheriv('aes-128-gcm', cek, nonce)
+    decipher.setAuthTag(encrypted.subarray(encrypted.length - 16))
+    const plain = Buffer.concat([decipher.update(encrypted.subarray(0, encrypted.length - 16)), decipher.final()])
+    let end = plain.length
+    while (end > 0 && plain[end - 1] === 0) end -= 1
+    assert.strictEqual(plain[end - 1], 2, 'RFC 8291 delimiter byte')
+    return JSON.parse(plain.subarray(0, end - 1).toString('utf8'))
+  }
+
+  const push201 = await startMockPushService(201)
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port, { LAN_GATE_ALLOW_HTTP_PUSH: '1' })
+  const port = await gw.ready
+  try {
+    const { cookie } = await pairDevice(port)
+    const ecdh = crypto.createECDH('prime256v1')
+    ecdh.generateKeys()
+    const auth = crypto.randomBytes(16)
+    const sub = {
+      endpoint: `http://127.0.0.1:${push201.port}/push/routing-test`,
+      keys: {
+        p256dh: ecdh.getPublicKey().toString('base64url'),
+        auth: auth.toString('base64url'),
+      },
+    }
+    const subRes = await request(port, { method: 'POST', path: '/pwa/push/subscribe', headers: { ...REMOTE_HEADERS, cookie }, body: { subscription: sub } })
+    assert.strictEqual(subRes.status, 200)
+
+    const sendOk = await request(port, {
+      method: 'POST',
+      path: '/pwa/push/send',
+      body: {
+        title: 'Approval needed',
+        body: 'bash needs approval',
+        tag: 'dsh-approval-sess-7',
+        sessionId: 'sess-7',
+        url: '/?session=sess-7',
+      },
+    })
+    assert.strictEqual(sendOk.status, 200)
+    const payload1 = decryptAes128Gcm(push201.captured[0].body, ecdh.getPrivateKey(), ecdh.getPublicKey(), auth)
+    assert.strictEqual(payload1.tag, 'dsh-approval-sess-7')
+    assert.deepStrictEqual(payload1.data, { url: '/?session=sess-7', sessionId: 'sess-7' })
+
+    const sendBadUrl = await request(port, {
+      method: 'POST',
+      path: '/pwa/push/send',
+      body: {
+        title: 'Redirect test',
+        body: 'bad url',
+        tag: 'dsh-question-sess-8',
+        sessionId: 'sess-8',
+        url: 'https://evil.example/steal',
+      },
+    })
+    assert.strictEqual(sendBadUrl.status, 200)
+    const payload2 = decryptAes128Gcm(push201.captured[1].body, ecdh.getPrivateKey(), ecdh.getPublicKey(), auth)
+    assert.strictEqual(payload2.tag, 'dsh-question-sess-8')
+    assert.deepStrictEqual(payload2.data, { url: '/', sessionId: 'sess-8' })
+
+    const sendProtoRel = await request(port, {
+      method: 'POST',
+      path: '/pwa/push/send',
+      body: {
+        title: 'Proto-rel test',
+        url: '//evil.example/steal',
+      },
+    })
+    assert.strictEqual(sendProtoRel.status, 200)
+    const payload3 = decryptAes128Gcm(push201.captured[2].body, ecdh.getPrivateKey(), ecdh.getPublicKey(), auth)
+    assert.deepStrictEqual(payload3.data, { url: '/' })
+  } finally {
+    await stopAll(target, gw.child)
+    await new Promise((resolve) => push201.server.close(resolve))
+  }
+})
+

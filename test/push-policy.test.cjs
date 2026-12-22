@@ -815,3 +815,59 @@ test('T3 push: pushSummary:true + pushSessionName:true with cache/projection mis
   assert.strictEqual(sent.length, 1)
   assert.strictEqual(sent[0].body, '来源会话：双开会话\n全部完成')
 })
+
+test('push routing: approval, question, and turn-end emit distinct per-session tags, sessionId, and relative url', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  process.env.DSH_PUSH_APPROVAL_GRACE_MS = '50'
+  t.after(() => { delete process.env.DSH_PUSH_APPROVAL_GRACE_MS })
+
+  const mod = await freshImport()
+  const { ctx, listeners, sent } = makePushTestCtx(t, { withReflect: false })
+  mod.apply(ctx, {
+    pushEnabled: true,
+    pushTurnEnd: true,
+    pushDebounceMs: 0,
+    pushSummary: false,
+    pushSessionName: false,
+    pushTool: false,
+    lang: 'en',
+  })
+
+  const onSessionEvent = listeners.get('session/event')
+  const onTurnEnd = listeners.get('agent/turn-stopping')
+  const sessA = { id: 'sess/a 1', header: {} }
+  const sessB = { id: 'sess-b', header: {} }
+
+  onSessionEvent(sessA, { type: 'approval/asked', data: { id: 'ap-1', toolName: 'bash' } })
+  onSessionEvent(sessA, { type: 'tool/call', data: { name: 'ask_user_question', arguments: '{"questions":[{"question":"Proceed?"}]}' } })
+  onTurnEnd({ turn: 1, agent: { session: sessA } })
+  onSessionEvent(sessB, { type: 'tool/call', data: { name: 'ask_user_question', arguments: '{"questions":[{"question":"Other?"}]}' } })
+
+  t.mock.timers.tick(50)
+  await Promise.resolve()
+
+  assert.strictEqual(sent.length, 4)
+  const byTag = new Map(sent.map((p) => [p.tag, p]))
+  assert.strictEqual(byTag.size, 4, 'approval, question, and turn-end across sessions must have distinct tags')
+
+  const qA = byTag.get('dsh-question-sess/a 1')
+  assert.ok(qA)
+  assert.strictEqual(qA.sessionId, 'sess/a 1')
+  assert.strictEqual(qA.url, '/?session=sess%2Fa%201')
+
+  const tA = byTag.get('dsh-turn-end-sess/a 1')
+  assert.ok(tA)
+  assert.strictEqual(tA.sessionId, 'sess/a 1')
+  assert.strictEqual(tA.url, '/?session=sess%2Fa%201')
+
+  const apA = byTag.get('dsh-approval-sess/a 1')
+  assert.ok(apA)
+  assert.strictEqual(apA.sessionId, 'sess/a 1')
+  assert.strictEqual(apA.url, '/?session=sess%2Fa%201')
+
+  const qB = byTag.get('dsh-question-sess-b')
+  assert.ok(qB)
+  assert.strictEqual(qB.sessionId, 'sess-b')
+  assert.strictEqual(qB.url, '/?session=sess-b')
+})
+
