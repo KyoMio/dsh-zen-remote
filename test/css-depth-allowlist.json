@@ -77,7 +77,7 @@
         "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):not(:has([class*=\"ZuhsRW\"])) [class$=\"_header\"] > *",
         "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):not(:has([class*=\"ZuhsRW\"])) [class$=\"_header\"] > :last-child",
         "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):not(:has([class*=\"ZuhsRW\"])):has([class$=\"_navList\"])",
-        "[aria-modal=\"true\"]:not(:has(> :first-child > :last-child > button)):not([data-mobile-nav=\"info-sheet\"]):not([data-mobile-nav=\"share-range-sheet\"]):not([data-shortcut-modal=\"settings\"])",
+        "[aria-modal=\"true\"]:not(:has(> :first-child > :last-child > button)):not([data-mobile-nav=\"info-sheet\"]):not([data-mobile-nav=\"share-range-sheet\"]):not([data-mobile-nav=\"home-sheet\"]):not([data-mobile-nav=\"pwa-install-sheet\"]):not([data-shortcut-modal=\"settings\"])",
         "[data-slot=\"conversation.header\"] header > :first-child > :last-child",
         "[data-slot=\"conversation.header\"] header [class$=\"_label\"]:has(> svg) > svg",
         "[data-slot=\"conversation.header\"] header [class$=\"_root\"]:has(> button[class$=\"_trigger\"]) > button",

@@ -1559,10 +1559,7 @@
     window.__DSH_PWA__.pushFailure = null
     window.__DSH_PWA__.pushFallback = null
     try {
-      if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
-        var hint = document.getElementById('dsh-pwa-notif-hint')
-        if (hint && typeof hint.remove === 'function') hint.remove()
-      }
+      clearNotifCard()
     } catch (e) {}
   }
 
@@ -1645,7 +1642,10 @@
         var el = card(T.pushUnavailableTitle, body, BTN_CLOSE)
         var close = el.querySelector('[data-act="off"]')
         if (close && typeof close.addEventListener === 'function') {
-          close.addEventListener('click', function () { if (el.parentNode) el.remove() })
+          close.addEventListener('click', function () {
+            if (typeof el.__dshDismiss === 'function') el.__dshDismiss(false)
+            else if (el.parentNode) el.remove()
+          })
         }
         return
       }
@@ -1840,8 +1840,23 @@
   }
   window.__DSH_PWA__.resyncPush = resyncPush
 
-  function card(title, bodyHtml, buttonsHtml) {
+  var notifCardCleanup = null
+  function clearNotifCard() {
+    if (typeof notifCardCleanup === 'function') {
+      var fn = notifCardCleanup
+      notifCardCleanup = null
+      fn()
+    }
+    var old = document.getElementById('dsh-pwa-notif-hint')
+    if (old && typeof old.remove === 'function') old.remove()
+  }
+
+  function card(title, bodyHtml, buttonsHtml, onDismiss) {
     ensureNotifStyle()
+    clearNotifCard()
+    var prevFocus = (typeof document !== 'undefined' && document.activeElement && typeof document.activeElement.focus === 'function')
+      ? document.activeElement
+      : null
     var el = document.createElement('div')
     el.id = 'dsh-pwa-notif-hint'
     el.setAttribute('role', 'dialog')
@@ -1854,6 +1869,45 @@
       '<div class="dsh-pwa-notif-body">' + bodyHtml + '</div>' +
       '<div class="dsh-pwa-notif-actions">' + buttonsHtml + '</div>'
     document.body.appendChild(el)
+
+    var cleaned = false
+    function cleanup() {
+      if (cleaned) return
+      cleaned = true
+      if (notifCardCleanup === cleanup) notifCardCleanup = null
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('keydown', onKeyDown)
+      }
+    }
+    function dismiss(runCallback) {
+      var hadFocus = typeof document !== 'undefined'
+        && document.activeElement
+        && typeof el.contains === 'function'
+        && el.contains(document.activeElement)
+      cleanup()
+      if (runCallback && typeof onDismiss === 'function') onDismiss()
+      if (typeof el.remove === 'function') el.remove()
+      if (hadFocus && prevFocus && prevFocus.isConnected !== false && typeof prevFocus.focus === 'function') {
+        prevFocus.focus()
+      }
+    }
+    function onKeyDown(event) {
+      if (!event || event.key !== 'Escape') return
+      // A modal dialog owns Escape while it is open; the non-modal hint below
+      // must not dismiss itself in the same keystroke.
+      if (typeof document.querySelector === 'function' && document.querySelector('[aria-modal="true"]')) return
+      if (!el.parentNode || (typeof document.getElementById === 'function' && document.getElementById('dsh-pwa-notif-hint') !== el)) {
+        cleanup()
+        return
+      }
+      if (typeof event.preventDefault === 'function') event.preventDefault()
+      dismiss(true)
+    }
+    notifCardCleanup = cleanup
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('keydown', onKeyDown)
+    }
+    el.__dshDismiss = dismiss
     return el
   }
   var BTN_ON = '<button type="button" class="dsh-pwa-notif-btn dsh-pwa-notif-primary" data-act="on">' + T.on + '</button>'
@@ -1861,8 +1915,7 @@
   var BTN_CLOSE = '<button type="button" class="dsh-pwa-notif-btn dsh-pwa-notif-secondary" data-act="off">' + T.close + '</button>'
 
   window.__DSH_PWA__.askPush = function askPush(manual) {
-    var old = document.getElementById('dsh-pwa-notif-hint')
-    if (old) old.remove()
+    clearNotifCard()
     if (manual && window.__DSH_PWA__.vapidSubjectStatus === 'missing') {
       showPushFailureCard('vapid-invalid', true)
       return
@@ -1870,11 +1923,14 @@
     if (!pushSupported || (isIOS && !isStandalone)) {
       if (isIOS && !isStandalone) {
         markPushFailure('unsupported')
-        card(T.cardTitle, T.iosBody + '<div style="margin-top:6px">' + T.pushBrowserGuidance + '</div>' + vapidMissingHintHtml(), BTN_CLOSE)
-          .querySelector('[data-act="off"]').addEventListener('click', function () {
-            var el = document.getElementById('dsh-pwa-notif-hint')
-            if (el) el.remove()
+        var iosCard = card(T.cardTitle, T.iosBody + '<div style="margin-top:6px">' + T.pushBrowserGuidance + '</div>' + vapidMissingHintHtml(), BTN_CLOSE)
+        var iosClose = iosCard.querySelector('[data-act="off"]')
+        if (iosClose && typeof iosClose.addEventListener === 'function') {
+          iosClose.addEventListener('click', function () {
+            if (typeof iosCard.__dshDismiss === 'function') iosCard.__dshDismiss(false)
+            else clearNotifCard()
           })
+        }
       } else if (manual) {
         showPushFailureCard('unsupported', true)
       } else {
@@ -1889,9 +1945,13 @@
     }
     if (window.Notification.permission === 'granted') { resyncPush(); return }
 
-    var el = card(T.cardTitle, T.cardBody + vapidMissingHintHtml(), BTN_ON + BTN_OFF)
+    function snoozePrompt() {
+      try { localStorage.setItem(SNOOZE_KEY, String(Date.now())) } catch (e) {}
+    }
+    var el = card(T.cardTitle, T.cardBody + vapidMissingHintHtml(), BTN_ON + BTN_OFF, snoozePrompt)
     el.querySelector('[data-act="on"]').addEventListener('click', function () {
-      el.remove()
+      if (typeof el.__dshDismiss === 'function') el.__dshDismiss(false)
+      else clearNotifCard()
       // Must run inside the click gesture: Safari rejects subscribe() otherwise.
       window.__DSH_PWA__.subscribe().catch(function (err) {
         var reason = (err && err.pushReason) || classifyPushFailure(err, pushContext())
@@ -1900,8 +1960,8 @@
       })
     })
     el.querySelector('[data-act="off"]').addEventListener('click', function () {
-      try { localStorage.setItem(SNOOZE_KEY, String(Date.now())) } catch (e) {}
-      el.remove()
+      if (typeof el.__dshDismiss === 'function') el.__dshDismiss(true)
+      else { snoozePrompt(); clearNotifCard() }
     })
   }
 

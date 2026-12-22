@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import { useFocusTrap } from '../a11y/useFocusTrap.ts'
 import { agentPresetOf, mainSessionIdOf } from '../compat/types.ts'
 import { NS } from '../locales.ts'
 import { StatusNotice } from '../LiveRegion.tsx'
@@ -141,6 +142,13 @@ export function SharePreview({ useSessions, t }: SharePreviewProps) {
   const [exportBusy, setExportBusy] = useState<string | null>(null)
   const [exportNote, setExportNote] = useState<string | null>(null)
   const cardHostRef = useRef<HTMLDivElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+
+  useFocusTrap(panelRef, {
+    active: !gone,
+    onEscape: () => setGone(true),
+    escapeDisabled: exportBusy !== null,
+  })
 
   const currentId = useSessions((s) => mainSessionIdOf(s.byId))
   const row = useSessions((s) => (currentId === undefined ? undefined : s.byId[currentId]))
@@ -219,7 +227,14 @@ export function SharePreview({ useSessions, t }: SharePreviewProps) {
   const preset = agentPresetOf(row)
 
   return (
-    <div style={PANEL_STYLE}>
+    <div
+      ref={panelRef}
+      role="dialog"
+      aria-modal="true"
+      aria-label="分享卡预览"
+      tabIndex={-1}
+      style={PANEL_STYLE}
+    >
       <div style={CAPTION_STYLE}>
         <span>
           分享卡预览（?mobile-nav-share-preview=1） · {state.source === 'live' ? '会话数据' : 'fixture 数据'}

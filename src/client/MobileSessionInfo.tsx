@@ -10,13 +10,14 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { shareCardRemoteView, shareFailText, subscribeWhileOpen } from '../client-data/shares.ts'
 import type { SharesStore } from '../client-data/shares.ts'
+import { useFocusTrap } from './a11y/useFocusTrap.ts'
 import { workspaceTitleOf } from './compat/store.ts'
 import { agentPresetOf } from './compat/types.ts'
 import type { RenameResult, SessionId, UseJobs } from './compat/types.ts'
 import { NS } from './locales.ts'
 import { FormError } from './LiveRegion.tsx'
 import { GO_HOME_EVENT, SESSION_INFO_EVENT } from './nav-store.ts'
-import { hasLayer, popLayer, pushLayer } from './history-nav.ts'
+import { hasLayer, popLayer, pushLayer, unwindFromLayer } from './history-nav.ts'
 import { fetchShareExport, ShareFetchError } from './share/fetch-share.ts'
 import type { ShareExportData, ShareRange } from './share/fetch-share.ts'
 import { deliverShareImage, deliverShareImages } from './share/share-flow.ts'
@@ -36,6 +37,28 @@ const INFO_LAYER = 'session-info'
  */
 const SHARE_LAYER = 'session-info-share'
 import { useViewTabs } from './MobileSessionHeader.tsx'
+
+const PHONE_QUERY = '(max-width: 767px)'
+
+function readIsPhone(): boolean {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia(PHONE_QUERY).matches
+    : true
+}
+
+/** Live phone-breakpoint flag; non-browser environments default to phone so existing tests stay phone-scoped. */
+function useIsPhone(): boolean {
+  const [isPhone, setIsPhone] = useState(() => readIsPhone())
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const query = window.matchMedia(PHONE_QUERY)
+    const onChange = (event: MediaQueryListEvent): void => setIsPhone(event.matches)
+    setIsPhone(query.matches)
+    query.addEventListener('change', onChange)
+    return () => query.removeEventListener('change', onChange)
+  }, [])
+  return isPhone
+}
 
 // Type-only: pulls the 'sessionStats' / 'tokenUsage' SessionProjectionMap
 // merges into the program so useProjection('sessionStats' | 'tokenUsage')
@@ -173,6 +196,10 @@ export function MobileSessionInfo({
   // T67: the remote-access row's own busy flag — distinct from the sheet's
   // global one, so a slow share/unshare POST greys only this switch.
   const [remoteBusy, setRemoteBusy] = useState(false)
+  const isPhone = useIsPhone()
+  const wasPhoneRef = useRef(isPhone)
+  const shareRunSeqRef = useRef(0)
+  const shareDataSeqRef = useRef(0)
   // T68: the description line's id, so the switch can name it for screen
   // readers (aria-describedby) — the line is the state explanation the
   // switch itself carries no visible text for.
@@ -196,14 +223,44 @@ export function MobileSessionInfo({
     void shares.refresh()
   }, [open, shares])
 
+  // Desktop / tablet breakpoints (>= 768px) are the official shell's own
+  // surface: the info sheet and its share-range picker belong to the phone
+  // shell only. Trigger on the true -> false edge only (deps = [isPhone]) so
+  // a re-render before the delayed popstate cannot rewind history twice.
+  useEffect(() => {
+    const wasPhone = wasPhoneRef.current
+    wasPhoneRef.current = isPhone
+    if (isPhone || !wasPhone) return
+    shareRunSeqRef.current += 1
+    if (hasLayer(INFO_LAYER)) unwindFromLayer(INFO_LAYER)
+    else if (hasLayer(SHARE_LAYER)) popLayer(SHARE_LAYER)
+    setShareOpen(false)
+    setShareData(null)
+    setBusy(false)
+    setOpen(false)
+  }, [isPhone])
+
+  useEffect(() => () => {
+    shareRunSeqRef.current += 1
+    shareDataSeqRef.current += 1
+  }, [])
+
   useEffect(() => {
     const onOpen = (): void => {
+      if (!readIsPhone()) return
       setError(null)
       setNotice(null)
       setOpen(true)
       // Stack a history entry on top of the session's: Android back now
       // closes this sheet first and only then leaves the session.
-      pushLayer({ id: INFO_LAYER, close: () => setOpen(false) })
+      pushLayer({
+        id: INFO_LAYER,
+        close: () => {
+          shareRunSeqRef.current += 1
+          shareDataSeqRef.current += 1
+          setOpen(false)
+        },
+      })
     }
     window.addEventListener(SESSION_INFO_EVENT, onOpen)
     return () => window.removeEventListener(SESSION_INFO_EVENT, onOpen)
@@ -238,6 +295,8 @@ export function MobileSessionInfo({
 
   // Rewind rather than flip the flag — same one-direction rule as `close`.
   const closeShare = (): void => {
+    shareRunSeqRef.current += 1
+    setBusy(false)
     if (hasLayer(SHARE_LAYER)) popLayer(SHARE_LAYER)
     else setShareOpen(false)
   }
@@ -281,7 +340,9 @@ export function MobileSessionInfo({
   // delivery, and either degraded form lands on the notice row below (never
   // the error row — the delivery itself succeeded, review 07+08).
   useEffect(() => {
-    if (shareData === null) return
+    if (shareData === null || !isPhone) return
+    const runSeq = shareDataSeqRef.current
+    if (shareRunSeqRef.current !== runSeq) return
     const card = shareCardHostRef.current?.querySelector<HTMLElement>('[data-share-card]') ?? null
     if (card === null) {
       shareFailed(new Error(t('shareErrRender')))
@@ -294,13 +355,18 @@ export function MobileSessionInfo({
       unified: stitch,
     })
       .then(async (result): Promise<string | null> => {
+        if (shareRunSeqRef.current !== runSeq) return null
         const title = row?.displayTitle ?? ''
         if (stitch && result.stitchWidth !== undefined) {
           try {
             const png = await stitchSliceBlobs(result.slices, result.stitchWidth)
-            await deliverShareImage(png, title)
+            if (shareRunSeqRef.current !== runSeq) return null
+            await deliverShareImage(png, title, {
+              isCancelled: () => shareRunSeqRef.current !== runSeq,
+            })
             return null
           } catch (err) {
+            if (shareRunSeqRef.current !== runSeq) return null
             // Runtime stitch failure (a slice decoded at the wrong size, a
             // compressor error, …) — the rasterized slices are finished PNGs
             // either way, so deliver them multi-file instead of failing the
@@ -308,31 +374,47 @@ export function MobileSessionInfo({
             // diagnosis; the notice row tells the user what they got (no
             // "操作失败" prefix — the delivery succeeded, review 07+08).
             console.error('[dsh-zen-remote] share-image: stitch failed — delivering the painted slices as multiple images instead', err)
-            await deliverShareImages(result.slices, title)
+            await deliverShareImages(result.slices, title, {
+              isCancelled: () => shareRunSeqRef.current !== runSeq,
+            })
             return t('shareStitchFailed')
           }
         }
-        await deliverShareImages(result.slices, title)
+        if (shareRunSeqRef.current !== runSeq) return null
+        await deliverShareImages(result.slices, title, {
+          isCancelled: () => shareRunSeqRef.current !== runSeq,
+        })
         return t('shareStitchUnsupported')
       })
       .then((degraded) => {
+        if (shareRunSeqRef.current !== runSeq) return
         setBusy(false)
         setShareData(null)
         closeShare()
         setNotice(degraded)
       })
-      .catch(shareFailed)
-  }, [shareData])
+      .catch((err) => {
+        if (shareRunSeqRef.current !== runSeq) return
+        shareFailed(err)
+      })
+  }, [shareData, isPhone])
 
-  if (!open) return null
-
+  const sheetRef = useRef<HTMLDivElement>(null)
   // Rewind rather than flip the flag — see the one-direction rule in
   // history-nav.ts. Falls back to a plain close if the layer is gone (the
   // sheet was opened before this wiring existed, or pushState is unavailable).
-  const close = (): void => {
+  const close = useCallback((): void => {
     if (hasLayer(INFO_LAYER)) popLayer(INFO_LAYER)
     else setOpen(false)
-  }
+  }, [])
+
+  useFocusTrap(sheetRef, {
+    active: open && isPhone,
+    onEscape: close,
+    escapeDisabled: busy,
+  })
+
+  if (!open || !isPhone) return null
 
   const run = async (action: () => Promise<void>): Promise<void> => {
     setBusy(true)
@@ -384,7 +466,16 @@ export function MobileSessionInfo({
     setNotice(null)
     setShareData(null)
     setShareOpen(true)
-    pushLayer({ id: SHARE_LAYER, close: () => setShareOpen(false) })
+    pushLayer({
+      id: SHARE_LAYER,
+      close: () => {
+        shareRunSeqRef.current += 1
+        shareDataSeqRef.current += 1
+        setBusy(false)
+        setShareData(null)
+        setShareOpen(false)
+      },
+    })
   }
 
   // Pipeline stage one: fetch the selected range. Stage two (rasterize +
@@ -392,16 +483,22 @@ export function MobileSessionInfo({
   // committed to the DOM before the rasterizer can clone it.
   const onShareConfirm = (choice: SharePreset): void => {
     const range: ShareRange = choice === 'all' ? { kind: 'all' } : { kind: 'last', turns: choice }
+    const runSeq = ++shareRunSeqRef.current
     setBusy(true)
     setError(null)
     // Session id straight off the useSessions row (its branded
     // session-<uuid> form — a bare uuid 404s, PLAN §2), slot prop as backup.
     fetchShareExport(row?.id ?? sessionId, range)
       .then((data) => {
+        if (shareRunSeqRef.current !== runSeq) return
         if (data.turns.length === 0) throw new Error(t('shareErrEmpty'))
+        shareDataSeqRef.current = runSeq
         setShareData(data)
       })
-      .catch(shareFailed)
+      .catch((err) => {
+        if (shareRunSeqRef.current !== runSeq) return
+        shareFailed(err)
+      })
   }
 
   const cacheHit = usage === undefined ? null : cacheHitPercent(usage)
@@ -510,7 +607,14 @@ export function MobileSessionInfo({
         aria-label={t('infoClose')}
         onClick={close}
       />
-      <div data-mobile-nav="info-sheet" role="dialog" aria-modal="true">
+      <div
+        ref={sheetRef}
+        data-mobile-nav="info-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t('sessionInfo')}
+        tabIndex={-1}
+      >
         <div data-mobile-nav="info-head">
           {tabs.length > 1 && (
             // Deliberately NOT role="tablist"/role="tab": readViewTabs()

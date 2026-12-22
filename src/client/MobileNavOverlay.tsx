@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { IconPanelLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { getFocusableElements } from './a11y/useFocusTrap.ts'
 import { NS } from './locales.ts'
 import { collapseInitialLandscapePanels, LANDSCAPE_PHONE_QUERY } from './sidebar-panels.ts'
 import { findComposerInput } from './compat/composer-input.ts'
@@ -41,6 +42,19 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   const landscapePhone = useMedia(LANDSCAPE_PHONE_QUERY)
   const [open, setOpen] = useState(false)
   const [fabVisible, setFabVisible] = useState(false)
+  const drawerPrevFocusRef = useRef<HTMLElement | null>(null)
+  const drawerWasOpenRef = useRef(false)
+  const drawerTabIndexRef = useRef<HTMLElement | null>(null)
+
+  // Focus fallback: a drawer with nothing tabbable gets a tabindex="-1" so it
+  // can take focus. Take that attribute back the moment the drawer closes, the
+  // tablet range ends, or this component unmounts — widening past 1023px must
+  // leave the host sidebar exactly as it was found.
+  const releaseDrawerTabIndex = (): void => {
+    const node = drawerTabIndexRef.current
+    drawerTabIndexRef.current = null
+    if (node !== null) node.removeAttribute('tabindex')
+  }
 
   useLayoutEffect(() => {
     if (!mobile) {
@@ -96,6 +110,50 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
     document.addEventListener('keydown', onKeyDown, true)
     return () => document.removeEventListener('keydown', onKeyDown, true)
   }, [tablet, open, toggleSidebar])
+
+  useEffect(() => {
+    if (!tablet) {
+      drawerWasOpenRef.current = false
+      drawerPrevFocusRef.current = null
+      releaseDrawerTabIndex()
+      return
+    }
+    if (open) {
+      if (!drawerWasOpenRef.current) {
+        drawerWasOpenRef.current = true
+        const active = document.activeElement
+        drawerPrevFocusRef.current =
+          active !== null && typeof (active as HTMLElement).focus === 'function'
+            ? (active as HTMLElement)
+            : null
+        const drawer = document.querySelector<HTMLElement>(
+          '[data-mobile-nav="frame"] > [class$="_sidebarCol"], [data-mobile-nav="frame"] > :first-child:not([data-sidebar-mask])',
+        )
+        if (drawer !== null && (active === null || !drawer.contains(active))) {
+          const first = getFocusableElements(drawer)[0]
+          if (first !== undefined) {
+            first.focus()
+          } else {
+            if (!drawer.hasAttribute('tabindex')) {
+              drawer.setAttribute('tabindex', '-1')
+              drawerTabIndexRef.current = drawer
+            }
+            drawer.focus()
+          }
+        }
+      }
+    } else if (drawerWasOpenRef.current) {
+      drawerWasOpenRef.current = false
+      const prev = drawerPrevFocusRef.current
+      drawerPrevFocusRef.current = null
+      if (prev !== null && prev.isConnected !== false && typeof prev.focus === 'function') {
+        prev.focus()
+      } else {
+        document.querySelector<HTMLElement>('[data-mobile-nav="fab"]')?.focus()
+      }
+    }
+    return releaseDrawerTabIndex
+  }, [tablet, open])
 
   useEffect(() => {
     if (!tablet || !open) return
@@ -253,8 +311,7 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
       {open && (
         <div
           data-mobile-nav="backdrop"
-          role="button"
-          aria-label={t('backdrop')}
+          aria-hidden="true"
           onClick={() => toggleSidebar()}
         />
       )}
