@@ -359,6 +359,7 @@ function fakeRelayClient({ failSends = false } = {}) {
       forwarded.push({
         plugin: request.plugin, version: request.version, digest: request.digest,
         path: request.path, query: request.query, method: request.method,
+        headerTimeoutMs: request.headerTimeoutMs,
         body: bodyChunks.length > 0 ? Buffer.concat(bodyChunks).toString('utf8') : undefined,
       })
       const answer = answers.get(request.path) ?? { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ok: true, value: {} }) }
@@ -1637,9 +1638,14 @@ test('0.34.0-rc generation: digest is whitelisted across all four rc releases, g
   }
 })
 
-// ---- 0.36.0 generation: digest whitelist, media namespace, five new methods, selection.rewrite timeout ----
+// ---- 0.36.0 generation: digest whitelist, media namespace, five new methods, per-method header timeouts ----
 
-test('0.36.0 generation: digest is whitelisted, gated share routes stay active, five new methods forward with cwd strip, selection.rewrite widens timeout, clues and unknown stay refused', async () => {
+// 0.36.0: git.publish waits on a 30 s upstream git command (runGit's default
+// budget), so the adapter widens its relay header wait to 60 s while the
+// other methods keep the plain default.
+const GIT_PUBLISH_HEADER_TIMEOUT_MS = 60_000
+
+test('0.36.0 generation: digest is whitelisted, gated share routes stay active, five new methods forward with real business shapes and isolated header timeouts, clues and unknown stay refused', async () => {
   const core = await importLib('plugin-adapter-core.js')
   const surfaceMod = await importLib('adapters/dsh-better-sidebar/surface.js')
   const adaptersMod = await importLib('adapters/index.js')
@@ -1685,35 +1691,139 @@ test('0.36.0 generation: digest is whitelisted, gated share routes stay active, 
   assert.deepEqual(methodsMod.SIDEBAR_METHODS['git.publish'], { kind: 'write', sessionField: 'sessionId' })
   assert.deepEqual(methodsMod.SIDEBAR_METHODS['selection.rewrite'], { kind: 'write', sessionField: 'sessionId' })
 
-  // selection.rewrite receives the widened 120s headerTimeoutMs budget, matching selection.translate.
-  const rewriteHookVerdict = raw.client.request({
-    method: 'POST',
-    pathname: '/sidebar/api/selection.rewrite',
-    route: raw.routes[0],
-    query: new URLSearchParams(),
-    body: { sessionId: 'session-a', text: 'hello', instruction: 'shorten' },
-  })
-  assert.deepEqual(rewriteHookVerdict, { allow: true, headerTimeoutMs: 120_000 })
+  // Real 0.36.0 business shapes: each request carries the fields the upstream
+  // client sends (scopePayload / gitPayload / the rewrite payload), and each
+  // answer uses the handler's real `{ ok, value }` envelope so pass-through is
+  // asserted, not just the session id.
+  const cases = [
+    {
+      method: 'media.list',
+      body: (sessionId, withCwd = true) => ({
+        sessionId,
+        ...(withCwd ? { cwd: '/client/leak' } : {}),
+      }),
+      answer: {
+        ok: true,
+        value: {
+          rows: [{
+            id: 'att-1', kind: 'image', mediaType: 'image/png',
+            name: 'shot.png', path: 'shots/shot.png', turn: 2,
+          }],
+        },
+      },
+      headerTimeoutMs: undefined,
+    },
+    {
+      method: 'fs.realpath',
+      body: (sessionId, withCwd = true) => ({
+        sessionId,
+        ...(withCwd ? { cwd: '/client/leak' } : {}),
+        repoRoot: '/srv/mono',
+        path: 'packages/app/../app/index.ts',
+      }),
+      answer: { ok: true, value: { path: '/srv/mono/packages/app/index.ts' } },
+      headerTimeoutMs: undefined,
+    },
+    {
+      method: 'git.repositories',
+      body: (sessionId, withCwd = true) => ({
+        sessionId,
+        ...(withCwd ? { cwd: '/client/leak' } : {}),
+        repoRoot: '/srv/mono',
+      }),
+      answer: {
+        ok: true,
+        value: [{
+          root: '/srv/mono', name: 'mono', kind: 'repository',
+          head: { type: 'branch', name: 'main', hash: 'abc123' },
+          upstream: 'origin/main', ahead: 1, behind: 0, hasRemotes: true,
+        }],
+      },
+      headerTimeoutMs: undefined,
+    },
+    {
+      method: 'git.publish',
+      body: (sessionId, withCwd = true) => ({
+        sessionId,
+        ...(withCwd ? { cwd: '/client/leak' } : {}),
+        repoRoot: '/srv/mono',
+        worktree: '/srv/mono-feature',
+      }),
+      answer: { ok: true, value: { ok: true } },
+      headerTimeoutMs: GIT_PUBLISH_HEADER_TIMEOUT_MS,
+    },
+    {
+      method: 'selection.rewrite',
+      body: (sessionId) => ({
+        sessionId,
+        text: 'selected text',
+        instruction: 'make it shorter',
+      }),
+      answer: {
+        ok: true,
+        value: { text: 'shorter text', provider: 'deepseek', model: 'deepseek-chat' },
+      },
+      headerTimeoutMs: 120_000,
+    },
+  ]
 
-  const newMethods = ['media.list', 'fs.realpath', 'git.repositories', 'git.publish', 'selection.rewrite']
+  // Per-method header-wait verdicts are strictly isolated: only
+  // selection.rewrite (120 s) and git.publish (60 s) widen the relay wait; the
+  // three read methods keep the plain default with no override field.
+  for (const entry of cases) {
+    const verdict = raw.client.request({
+      method: 'POST',
+      pathname: `/sidebar/api/${entry.method}`,
+      route: raw.routes[0],
+      query: new URLSearchParams(),
+      body: entry.body('session-a', false),
+    })
+    assert.deepEqual(
+      verdict,
+      entry.headerTimeoutMs === undefined
+        ? { allow: true }
+        : { allow: true, headerTimeoutMs: entry.headerTimeoutMs },
+      `${entry.method} carries only its own header-timeout verdict`,
+    )
+  }
 
-  // Client half: all five new methods forward with real sessionId; unknown and clues.* still refuse.
+  // Client half: all five new methods forward with real sessionId, their own
+  // business fields untouched, their own header budget, and the upstream
+  // response shape passed through; unknown and clues.* still refuse.
   const host = await startFakeHost()
   const relay = fakeRelayClient()
   const handle = await installedIntercept(host, relay, normalized, { currentSession: virtual('session-a') })
   try {
-    for (const method of newMethods) {
-      const res = await host.get(`/sidebar/api/${method}`, {
+    for (const entry of cases) {
+      relay.answer(`/sidebar/api/${entry.method}`, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(entry.answer),
+      })
+      const res = await host.get(`/sidebar/api/${entry.method}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ sessionId: virtual('session-a'), path: 'demo.txt' }),
+        body: JSON.stringify(entry.body(virtual('session-a'))),
       })
-      assert.equal(res.status, 200, `${method} forwards for a remote session`)
+      assert.equal(res.status, 200, `${entry.method} forwards for a remote session`)
+      assert.deepEqual(await res.json(), entry.answer, `${entry.method} response passes through untouched`)
     }
-    assert.equal(relay.forwarded.length, newMethods.length)
-    for (let i = 0; i < newMethods.length; i += 1) {
-      assert.equal(relay.forwarded[i].path, `/sidebar/api/${newMethods[i]}`)
-      assert.equal(JSON.parse(relay.forwarded[i].body).sessionId, 'session-a')
+    assert.equal(relay.forwarded.length, cases.length)
+    for (let i = 0; i < cases.length; i += 1) {
+      const entry = cases[i]
+      assert.equal(relay.forwarded[i].path, `/sidebar/api/${entry.method}`)
+      assert.deepEqual(
+        JSON.parse(relay.forwarded[i].body),
+        entry.body('session-a'),
+        `${entry.method} rewrites sessionId and keeps its business fields`,
+      )
+      assert.equal(
+        relay.forwarded[i].headerTimeoutMs,
+        entry.headerTimeoutMs,
+        entry.headerTimeoutMs === undefined
+          ? `${entry.method} keeps the plain relay header budget`
+          : `${entry.method} forwards its ${entry.headerTimeoutMs} ms header budget`,
+      )
     }
 
     const unknown = await host.get('/sidebar/api/media.invented-method', {
@@ -1740,13 +1850,17 @@ test('0.36.0 generation: digest is whitelisted, gated share routes stay active, 
   const loopbackHits = []
   const server = await startServerSide({ loopbackHits, adapterVersion: '0.36.0' })
   try {
-    for (let i = 0; i < newMethods.length; i += 1) {
-      const method = newMethods[i]
-      const res = await server.pluginPost(`/sidebar/api/${method}`, '', {
-        body: JSON.stringify({ sessionId: 'session-a', cwd: '/leaked', path: 'demo.txt' }),
+    for (let i = 0; i < cases.length; i += 1) {
+      const entry = cases[i]
+      const res = await server.pluginPost(`/sidebar/api/${entry.method}`, '', {
+        body: JSON.stringify({ ...entry.body('session-a'), cwd: '/leaked' }),
       })
-      assert.equal(res.status, 200, `${method} forwards on the server half`)
-      assert.equal(JSON.parse(loopbackHits[i].body).cwd, undefined, `${method} strips client cwd hint`)
+      assert.equal(res.status, 200, `${entry.method} forwards on the server half`)
+      assert.deepEqual(
+        JSON.parse(loopbackHits[i].body),
+        entry.body('session-a', false),
+        `${entry.method} strips the client cwd hint and keeps its business fields`,
+      )
     }
     const clueSrv = await server.pluginPost('/sidebar/api/clues.list', '', {
       body: JSON.stringify({ sessionId: 'session-a', workspaceId: 'ws-1' }),
@@ -1758,3 +1872,80 @@ test('0.36.0 generation: digest is whitelisted, gated share routes stay active, 
   }
 })
 
+test('0.36.0: git.publish header budget covers the 30s upstream git command — 20s and 29s answers still return 200 under a virtual clock', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.after(() => t.mock.timers.reset())
+
+  const adaptersMod = await importLib('adapters/index.js')
+  const relayMod = await importLib('relay-client.js')
+  const raw = adaptersMod.ADAPTERS.find((entry) => entry.plugin === 'dsh-better-sidebar')
+  const verdict = raw.client.request({
+    method: 'POST',
+    pathname: '/sidebar/api/git.publish',
+    route: raw.routes[0],
+    query: new URLSearchParams(),
+    body: { sessionId: 'session-a', repoRoot: '/srv/mono', worktree: '/srv/mono-feature' },
+  })
+  assert.deepEqual(verdict, { allow: true, headerTimeoutMs: GIT_PUBLISH_HEADER_TIMEOUT_MS })
+
+  let upstreamDelayMs = 20_000
+  const client = relayMod.createRelayClient({
+    getServerUrl: () => 'http://127.0.0.1:1',
+    getToken: () => 'tok-git-publish',
+    // requestTimeoutMs omitted: the relay's plain 15 s budget is under test.
+    infoRefreshMs: 0,
+    fetchImpl: async (url, init) => {
+      if (new URL(String(url)).pathname.endsWith('/v1/handshake')) {
+        return new Response(JSON.stringify({
+          ok: true, relayProtocol: 1, serverId: 'abcd1234', serverName: 'srv',
+          dshVersion: '0.3.0', fingerprints: { algo: 'sha256' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          resolve(new Response('{"ok":true,"value":{"ok":true}}', {
+            status: 200, headers: { 'content-type': 'application/json' },
+          }))
+        }, upstreamDelayMs)
+        init?.signal?.addEventListener('abort', () => {
+          clearTimeout(timer)
+          reject(new DOMException('Aborted', 'AbortError'))
+        }, { once: true })
+      })
+    },
+  })
+  t.after(() => client.stop())
+  await client.connect()
+  assert.equal(client.state, 'online')
+
+  const request = {
+    plugin: 'dsh-better-sidebar',
+    version: '0.36.0',
+    digest: 'd',
+    path: '/sidebar/api/git.publish',
+    query: '',
+    method: 'POST',
+    headerTimeoutMs: verdict.headerTimeoutMs,
+  }
+  for (const delay of [20_000, 29_000]) {
+    upstreamDelayMs = delay
+    const pending = client.pluginRequest(request)
+    await Promise.resolve()
+    t.mock.timers.tick(delay)
+    const response = await pending
+    assert.equal(response.status, 200, `${delay / 1000}s upstream git answer arrives inside the widened budget`)
+    assert.deepEqual(await response.json(), { ok: true, value: { ok: true } })
+  }
+
+  // The same upstream delay without the override still dies on the relay's
+  // plain 15 s budget: the success above comes from the adapter's override.
+  upstreamDelayMs = 20_000
+  const plain = client.pluginRequest({ ...request, headerTimeoutMs: undefined })
+  await Promise.resolve()
+  t.mock.timers.tick(15_000)
+  await assert.rejects(
+    () => plain,
+    (error) => error instanceof relayMod.RelayError && error.code === 'request-timeout',
+  )
+  assert.equal(client.state, 'online')
+})

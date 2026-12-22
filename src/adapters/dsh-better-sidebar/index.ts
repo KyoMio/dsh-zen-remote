@@ -57,6 +57,25 @@ const SIDEBAR_IMAGE_PROMPT_MAX_BODY_BYTES =
 /** Surface generations that expose the four `/sidebar/clues/share/*` routes. */
 const CLUES_SHARE_SURFACES = ['4988812a1d408484', '3a32d16ca2975659', '7614a30a431915da', '2a00a0507b8e4e25'] as const
 
+/** Per-method relay header-wait overrides for `/sidebar/api` forwards, in
+ * milliseconds. Each entry covers an upstream wait that outlives the relay's
+ * plain 15 s response-header budget; methods not listed keep that plain
+ * budget. A timeout is a per-call performance fact (a hook verdict field),
+ * never part of the route-table digest. */
+const SIDEBAR_HEADER_TIMEOUTS: Readonly<Record<string, number>> = {
+  // selection.translate / selection.rewrite answer only when the model
+  // finishes: the upstream budget is 90 s (TRANSLATION_TIMEOUT_MS /
+  // REWRITE_TIMEOUT_MS in 0.34.0-alpha.0 / 0.36.0).
+  'selection.translate': 120_000,
+  'selection.rewrite': 120_000,
+  // git.publish waits on `git remote` then `git push --set-upstream` under
+  // the plugin's 30 s default runGit command budget, and the running command
+  // is not cancelled by a client disconnect: a plain 15 s relay wait would
+  // answer 503 while the push may still succeed. 60 s covers the upstream
+  // budget with margin.
+  'git.publish': 60_000,
+}
+
 /** The method name out of a `/sidebar/api/*` pathname, or `''`. */
 const apiMethodOf = (pathname: string): string => sidebarMethodNameOf(pathname) ?? ''
 
@@ -339,15 +358,11 @@ export const dshBetterSidebarAdapter: BridgeAdapter = {
       }
       // Unknown method: refuse — never guess what a drifted version means.
       if (name !== '' && SIDEBAR_METHODS[name] === undefined) return { allow: false, reason: 'adapter-method-unknown' }
-      // 0.34.0-alpha.0 / 0.36.0: selection.translate and selection.rewrite
-      // answer ONLY when the model finishes — the upstream budget is 90 s
-      // (TRANSLATION_TIMEOUT_MS / REWRITE_TIMEOUT_MS), six times the relay's
-      // plain 15 s header wait. Widen THESE calls' header budget past the
-      // upstream budget (plus margin); cancellation keeps riding the
-      // request's own abort signal, and every other method keeps the
-      // plain budget. A timeout is a per-call performance fact — it is a
-      // hook verdict field precisely so it never enters the route digest.
-      if (name === 'selection.translate' || name === 'selection.rewrite') return { allow: true, headerTimeoutMs: 120_000 }
+      // Per-method header-wait overrides (SIDEBAR_HEADER_TIMEOUTS above);
+      // cancellation keeps riding the request's own abort signal, and every
+      // other method keeps the relay's plain budget.
+      const headerTimeoutMs = SIDEBAR_HEADER_TIMEOUTS[name]
+      if (headerTimeoutMs !== undefined) return { allow: true, headerTimeoutMs }
       return { allow: true }
     },
     response: (ctx) => {
