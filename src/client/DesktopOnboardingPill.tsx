@@ -22,6 +22,7 @@ import {
 } from '../client-data/settings-form.ts'
 import { isPwaGatewayContext } from './pwa-install-guide.ts'
 import { NS } from './locales.ts'
+import { useFocusTrap } from './a11y/useFocusTrap.ts'
 
 export const DESKTOP_ONBOARDING_CSS = `
 [data-zen-remote="desktop-onboarding"] {
@@ -112,6 +113,7 @@ export const DESKTOP_ONBOARDING_CSS = `
   font-weight: 600;
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-close {
+  position: relative;
   border: none;
   background: transparent;
   color: var(--dsw-alias-label-tertiary, inherit);
@@ -120,6 +122,15 @@ export const DESKTOP_ONBOARDING_CSS = `
   border-radius: 6px;
   font-size: 14px;
   line-height: 1;
+}
+[data-zen-remote="desktop-onboarding"] .zr-onboarding-close::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  min-width: var(--zr-target-min, 24px);
+  min-height: var(--zr-target-min, 24px);
+  transform: translate(-50%, -50%);
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-popoverBody {
   margin: 0;
@@ -140,7 +151,7 @@ export const DESKTOP_ONBOARDING_CSS = `
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  background: var(--dsw-alias-state-business-primary, #4f6ef7);
+  background: var(--dsw-alias-state-business-primary, var(--zr-accent-solid, #2f55c6));
   color: #ffffff;
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-btn {
@@ -287,6 +298,14 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
   const [popoverAnchor, setPopoverAnchor] = useState<{ left: number; bottom: number }>({ left: 12, bottom: 56 })
   const rootRef = useRef<HTMLDivElement | null>(null)
   const pillRef = useRef<HTMLButtonElement | null>(null)
+  const popoverRef = useRef<HTMLDivElement | null>(null)
+
+  useFocusTrap(popoverRef, {
+    active: popoverOpen,
+    onEscape: () => setPopoverOpen(false),
+    restoreFocusRef: pillRef,
+    trapTab: false,
+  })
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
 
   useEffect(() => {
@@ -483,8 +502,10 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
 
       {popoverOpen ? (
         <div
+          ref={popoverRef}
           className="zr-onboarding-popover"
           role="dialog"
+          tabIndex={-1}
           aria-label={t(isMigration ? 'onboarding.popover.migrationTitle' : 'onboarding.popover.setupTitle')}
           style={{ left: `${popoverAnchor.left}px`, bottom: `${popoverAnchor.bottom}px` }}
         >

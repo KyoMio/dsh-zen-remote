@@ -31,18 +31,18 @@ button.zr-remote-status[data-zen-remote="remote-status"]:hover {
   background: var(--dsw-alias-interactive-bg-hover);
 }
 button.zr-remote-status[data-zen-remote="remote-status"][data-state="online"] {
-  color: var(--dsw-alias-state-business-primary, #4f6ef7);
+  color: var(--dsw-alias-state-business-primary, var(--zr-accent, #2f55c6));
 }
 /* offline / revoked / unpaired: the default grey is the state, dimmed a
    little so a dead or unpaired link reads instantly */
 button.zr-remote-status[data-zen-remote="remote-status"][data-state="offline"],
 button.zr-remote-status[data-zen-remote="remote-status"][data-state="revoked"],
 button.zr-remote-status[data-zen-remote="remote-status"][data-state="unpaired"] {
-  color: var(--dsw-alias-label-tertiary);
+  color: var(--dsw-alias-label-tertiary, var(--zr-label-tertiary, #595f6b));
   opacity: 0.75;
 }
 button.zr-remote-status[data-zen-remote="remote-status"][data-state="mismatch"] {
-  color: var(--dsw-alias-state-warning-primary, #d97706);
+  color: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));
 }
 
 /* The composer banner: a dock entry, so on desktop it is one full-width row

@@ -10,6 +10,7 @@ import { MobileAttachButton } from './MobileAttachButton.tsx'
 import { MobileAttachChips } from './MobileAttachChips.tsx'
 import { createNavStore } from './nav-store.ts'
 import { MOBILE_CSS } from './styles/index.ts'
+import { A11Y_TOKENS_CSS } from './styles/a11y-tokens.css.ts'
 import { installDebugBadge } from './debug.ts'
 import { installPhoneChrome, installSunkInset, installViewportHeal } from './effects/phone-chrome.ts'
 import { installAionuiCompat } from './effects/aionui-compat.ts'
@@ -139,6 +140,16 @@ function connectionInject(ctx: ClientContext) {
  * @param ctx - client root context.
  */
 export function apply(ctx: ClientContext): void {
+  ctx.effect(() => {
+    const tag = document.createElement('style')
+    tag.dataset.plugin = 'dsh-zen-remote-a11y-tokens'
+    tag.textContent = A11Y_TOKENS_CSS
+    document.head.appendChild(tag)
+    return () => {
+      tag.remove()
+    }
+  }, 'dsh-zen-remote: a11y tokens css')
+
   // 2.0.0 设置页：必须在桌面门之前注册——桌面端 App 里手机外壳整体不生效，
   // 但设置页必须生效（主服务端就是桌面端）。字典、设置页样式与设置表单服务
   // 的按需注入都在 registerSettingsPage 里（那个服务名绝不进顶层的 inject

@@ -14,6 +14,7 @@ import type { CSSProperties, FormEvent, KeyboardEvent as ReactKeyboardEvent } fr
 import type { Locale, LocaleKey, TranslateFn } from '../i18n/locales';
 import type { PublicAuthMeta, SessionMeta, UiLocalState } from '../store/console-store';
 import { BrandMark, EyeIcon, EyeOffIcon, GlobeIcon, MoonIcon, SunIcon } from './Icons';
+import { FormError, StatusNotice } from './LiveRegion';
 
 export type LoginMode = 'login' | 'signup' | 'forgot';
 
@@ -131,7 +132,7 @@ export function PasswordField(props: {
         <button
           type="button"
           aria-pressed={visible}
-          aria-label={visible ? props.t('auth.passwordHide') : props.t('auth.passwordShow')}
+          aria-label={props.t('auth.passwordShow')}
           title={visible ? props.t('auth.passwordHide') : props.t('auth.passwordShow')}
           onClick={() => setVisible((v) => !v)}
           style={revealButtonStyle}
@@ -338,16 +339,16 @@ export function LoginView(props: LoginViewProps) {
           {cooldown.seconds > 0 ? t('auth.resendCooldown', { n: cooldown.seconds }) : t('auth.sendCode')}
         </button>
       </div>
-      {codeHint !== null && (
-        <p className="login-hint" style={{ margin: '6px 0 0' }}>
-          {t(codeHint)}
-        </p>
-      )}
+      <StatusNotice
+        message={codeHint !== null ? t(codeHint) : null}
+        className="login-hint"
+        style={{ margin: '6px 0 0' }}
+      />
     </div>
   ) : null;
 
   return (
-    <div className="login-view">
+    <main className="login-view">
       {/* 登录前右上角轻控件：语言 + 主题，与主界面共用同一份状态（GC-8） */}
       <div style={{ position: 'fixed', top: 16, right: 16, zIndex: 10, display: 'flex', gap: 8 }}>
         <button
@@ -377,15 +378,15 @@ export function LoginView(props: LoginViewProps) {
       <div className="login-card">
         <div className="login-brand">
           <BrandMark size={36} />
-          <span className="login-brand-title">{t('app.title')}</span>
+          <h1 className="login-brand-title" style={{ margin: 0 }}>{t('app.title')}</h1>
         </div>
 
         {forgot ? (
           <form onSubmit={(e) => void handleSubmit(e)}>
             <div style={{ marginBottom: 12 }}>
-              <p className="section-title" style={{ margin: 0 }}>
+              <h2 className="section-title" style={{ margin: 0 }}>
                 {t('auth.forgotTitle')}
-              </p>
+              </h2>
               <p className="login-hint" style={{ margin: '4px 0 0' }}>
                 {t('auth.forgotHint')}
               </p>
@@ -405,7 +406,7 @@ export function LoginView(props: LoginViewProps) {
             <button type="submit" className="btn primary block" disabled={busy}>
               {t('auth.resetPassword')}
             </button>
-            {errorKey !== null && <p className="form-error">{t(errorKey)}</p>}
+            <FormError message={errorKey !== null ? t(errorKey) : null} className="form-error" />
             <div style={{ marginTop: 12, textAlign: 'center' }}>
               <button type="button" className="back-link" onClick={exitForgot}>
                 {t('auth.backToLogin')}
@@ -414,7 +415,7 @@ export function LoginView(props: LoginViewProps) {
           </form>
         ) : (
           <form onSubmit={(e) => void handleSubmit(e)}>
-            {resetDone && <p className="login-hint">{t('auth.resetDone')}</p>}
+            <StatusNotice message={resetDone ? t('auth.resetDone') : null} className="login-hint" />
             {signupAllowed && (
               <div className="tabs" role="tablist" aria-label={t('a11y.authMode')} onKeyDown={handleTablistKeyDown}>
                 <button
@@ -422,7 +423,7 @@ export function LoginView(props: LoginViewProps) {
                   role="tab"
                   id="login-tab-login"
                   aria-selected={mode === 'login'}
-                  aria-controls="login-panel-login"
+                  aria-controls="login-panel"
                   tabIndex={mode === 'login' ? 0 : -1}
                   className="tab"
                   onClick={() => switchTab('login')}
@@ -434,7 +435,7 @@ export function LoginView(props: LoginViewProps) {
                   role="tab"
                   id="login-tab-signup"
                   aria-selected={mode === 'signup'}
-                  aria-controls="login-panel-signup"
+                  aria-controls="login-panel"
                   tabIndex={mode === 'signup' ? 0 : -1}
                   className="tab"
                   onClick={() => switchTab('signup')}
@@ -446,7 +447,7 @@ export function LoginView(props: LoginViewProps) {
 
             <div
               {...(signupAllowed
-                ? { role: 'tabpanel', id: `login-panel-${mode}`, 'aria-labelledby': `login-tab-${mode}` }
+                ? { role: 'tabpanel', id: 'login-panel', 'aria-labelledby': `login-tab-${mode}` }
                 : {})}
             >
               {mode === 'signup' && (
@@ -485,11 +486,11 @@ export function LoginView(props: LoginViewProps) {
                       {t('auth.forgotPassword')}
                     </button>
                   </div>
-                  {forgotNotice !== null && (
-                    <p className="form-error" role="alert" style={{ margin: '0 0 14px' }}>
-                      {t(forgotNotice)}
-                    </p>
-                  )}
+                  <FormError
+                    message={forgotNotice !== null ? t(forgotNotice) : null}
+                    className="form-error"
+                    style={{ margin: '0 0 14px' }}
+                  />
                 </>
               )}
 
@@ -511,11 +512,11 @@ export function LoginView(props: LoginViewProps) {
               <button type="submit" className="btn primary block" disabled={busy}>
                 {mode === 'signup' ? t('auth.signup') : t('auth.login')}
               </button>
-              {errorKey !== null && <p className="form-error" role="alert">{t(errorKey)}</p>}
+              <FormError message={errorKey !== null ? t(errorKey) : null} className="form-error" />
             </div>
           </form>
         )}
       </div>
-    </div>
+    </main>
   );
 }

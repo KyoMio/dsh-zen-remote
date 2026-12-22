@@ -1,9 +1,10 @@
-import { useEffect, useLayoutEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { IconPanelLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { NS } from './locales.ts'
 import { collapseInitialLandscapePanels, LANDSCAPE_PHONE_QUERY } from './sidebar-panels.ts'
 import { findComposerInput } from './compat/composer-input.ts'
+import { getFocusableElements } from './a11y/useFocusTrap.ts'
 
 export interface MobileNavOverlayProps extends PropsRuntime<'shell.overlay'>, PropsLocale<typeof NS> {
   toggleSidebar: () => void
@@ -41,6 +42,7 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   const landscapePhone = useMedia(LANDSCAPE_PHONE_QUERY)
   const [open, setOpen] = useState(false)
   const [fabVisible, setFabVisible] = useState(false)
+  const drawerRestoreFocusRef = useRef<HTMLElement | null>(null)
 
   useLayoutEffect(() => {
     if (!mobile) {
@@ -83,6 +85,32 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
     })
     return () => observer.disconnect()
   }, [tablet])
+
+  // Move focus into the tablet drawer when opened and restore it to the invoking
+  // control when closed.
+  useEffect(() => {
+    if (!tablet) return
+    if (open) {
+      drawerRestoreFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      const drawer = document.querySelector<HTMLElement>(
+        '[data-mobile-nav="frame"] > [class$="_sidebarCol"], [data-mobile-nav="frame"] > :first-child:not([data-sidebar-mask])',
+      )
+      if (drawer !== null && !drawer.contains(document.activeElement)) {
+        const first = getFocusableElements(drawer)[0]
+        if (first !== undefined) first.focus()
+        else {
+          if (!drawer.hasAttribute('tabindex')) drawer.setAttribute('tabindex', '-1')
+          drawer.focus()
+        }
+      }
+      return
+    }
+    const previous = drawerRestoreFocusRef.current
+    drawerRestoreFocusRef.current = null
+    if (previous !== null && previous.isConnected) {
+      previous.focus()
+    }
+  }, [tablet, open])
 
   // Escape closes the drawer — but yields to an open modal dialog (e.g. the
   // settings panel), which owns its own Escape handling.
@@ -136,16 +164,21 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
     let button: HTMLButtonElement | null = null
     let observer: MutationObserver | null = null
     const onClick = (): void => {
-      findFrame()?.toggleAttribute('data-mobile-preview-full')
+      const frame = findFrame()
+      if (frame === null) return
+      const nextFull = frame.toggleAttribute('data-mobile-preview-full')
+      button?.setAttribute('aria-expanded', String(nextFull))
     }
     const ensure = (): void => {
       const col = document.querySelector('[data-aionui-preview-col]')
       if (col === null) return
+      const isFull = findFrame()?.hasAttribute('data-mobile-preview-full') ?? false
       if (button === null) {
         button = document.createElement('button')
         button.type = 'button'
         button.dataset.mobileNav = 'preview-full-toggle'
         button.setAttribute('aria-label', t('previewFullscreen'))
+        button.setAttribute('aria-expanded', String(isFull))
         button.title = t('previewFullscreen')
         button.innerHTML = [
           '<svg class="dsh-mobile-nav-full-in" viewBox="0 0 16 16" fill="none" aria-hidden="true">',
@@ -240,8 +273,7 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
       {open && (
         <div
           data-mobile-nav="backdrop"
-          role="button"
-          aria-label={t('backdrop')}
+          aria-hidden="true"
           onClick={() => toggleSidebar()}
         />
       )}
@@ -250,6 +282,7 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
           type="button"
           data-mobile-nav="fab"
           aria-label={t('open')}
+          aria-expanded={open}
           title={t('open')}
           onClick={() => toggleSidebar()}
         >

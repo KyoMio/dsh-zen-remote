@@ -28,13 +28,14 @@
  */
 
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
-import { IconGlobeOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { describeShare, shareFailText, subscribeIfNotPhoneShell } from '../client-data/shares.ts'
 import type { SharesStore } from '../client-data/shares.ts'
 import { isVirtual } from '../virtual-id.ts'
 import { isDesktopShell } from './compat/desktop.ts'
 import { NS } from './locales.ts'
+import { RemoteBadgeIcon } from './RemoteBadgeIcon.tsx'
+import type { RemoteBadgeShape } from './RemoteBadgeIcon.tsx'
 
 export interface RemoteHeaderIconProps extends PropsRuntime<'conversation.session.header.actions'>, PropsLocale<typeof NS> {
   shares: SharesStore
@@ -89,17 +90,23 @@ export function RemoteHeaderIcon({ sessionId, shares, useSessions, t }: RemoteHe
       })
     }
   }
+  const badge: RemoteBadgeShape = description.state === 'watched'
+    ? 'dot'
+    : description.state === 'on'
+      ? 'check'
+      : 'none'
   return (
     <button
       type="button"
       className="zr-remote-toggle"
       data-zen-remote="remote-toggle"
       data-state={description.state}
+      aria-pressed={description.state !== 'off'}
       title={description.remainingText}
       aria-label={description.remainingText}
       onClick={toggle}
     >
-      <IconGlobeOutlineRegular size={16} />
+      <RemoteBadgeIcon badge={badge} size={16} />
     </button>
   )
 }

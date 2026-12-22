@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
+import { useFocusTrap } from '../a11y/useFocusTrap.ts'
+import { StatusNotice } from '../a11y/LiveRegion.tsx'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { agentPresetOf, mainSessionIdOf } from '../compat/types.ts'
 import { NS } from '../locales.ts'
@@ -140,6 +142,12 @@ export function SharePreview({ useSessions, t }: SharePreviewProps) {
   const [exportBusy, setExportBusy] = useState<string | null>(null)
   const [exportNote, setExportNote] = useState<string | null>(null)
   const cardHostRef = useRef<HTMLDivElement>(null)
+  const panelRef = useRef<HTMLDivElement>(null)
+
+  useFocusTrap(panelRef, {
+    active: !gone,
+    onEscape: () => setGone(true),
+  })
 
   const currentId = useSessions((s) => mainSessionIdOf(s.byId))
   const row = useSessions((s) => (currentId === undefined ? undefined : s.byId[currentId]))
@@ -218,7 +226,14 @@ export function SharePreview({ useSessions, t }: SharePreviewProps) {
   const preset = agentPresetOf(row)
 
   return (
-    <div style={PANEL_STYLE}>
+    <div
+      ref={panelRef}
+      role="dialog"
+      aria-modal="true"
+      aria-label={t('sharePreviewTitle')}
+      tabIndex={-1}
+      style={PANEL_STYLE}
+    >
       <div style={CAPTION_STYLE}>
         <span>
           分享卡预览（?mobile-nav-share-preview=1） · {state.source === 'live' ? '会话数据' : 'fixture 数据'}
@@ -232,11 +247,12 @@ export function SharePreview({ useSessions, t }: SharePreviewProps) {
         >
           {exportBusy !== null ? `导出中 ${exportBusy}` : '导出 PNG'}
         </button>
-        {exportNote !== null
-          ? <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{exportNote}</span>
-          : null}
-        <button type="button" style={CLOSE_STYLE} onClick={() => setGone(true)}>
-          ✕
+        <StatusNotice
+          message={exportNote}
+          style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+        />
+        <button type="button" style={CLOSE_STYLE} aria-label={t('sharePreviewClose')} onClick={() => setGone(true)}>
+          <span aria-hidden="true">✕</span>
         </button>
       </div>
       <div ref={cardHostRef} style={{ padding: '16px', display: 'flex', justifyContent: 'center', minHeight: '120px' }}>
@@ -278,6 +294,11 @@ const CAPTION_STYLE: CSSProperties = {
 }
 
 const CLOSE_STYLE: CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  minWidth: 24,
+  minHeight: 24,
   marginLeft: '8px',
   border: 'none',
   borderRadius: '6px',
@@ -290,6 +311,10 @@ const CLOSE_STYLE: CSSProperties = {
 }
 
 const EXPORT_STYLE: CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  minHeight: 24,
   marginLeft: 'auto',
   border: 'none',
   borderRadius: '6px',

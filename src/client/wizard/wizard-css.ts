@@ -517,8 +517,18 @@ export const WIZARD_CSS = `
   word-break: normal;
 }
 [data-zen-remote="wizard"] .zr-wizard-input:focus {
-  outline: none;
   border-color: var(--dsw-alias-label-primary);
+}
+[data-zen-remote="wizard"] .zr-wizard-input:focus-visible {
+  outline: 2px solid var(--zr-focus-ring, #2f55c6);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 1px var(--dsw-alias-bg-module-platform, #ffffff);
+}
+@media (forced-colors: active) {
+  [data-zen-remote="wizard"] .zr-wizard-input:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
 }
 [data-zen-remote="wizard"] .zr-wizard-row {
   display: flex;
@@ -527,9 +537,12 @@ export const WIZARD_CSS = `
   flex-wrap: wrap;
 }
 [data-zen-remote="wizard"] .zr-wizard-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--zr-target-min, 24px);
   background: none;
   border: none;
-  padding: 0;
+  padding: 2px 0;
   font: inherit;
   font-size: 12px;
   color: var(--dsw-alias-label-secondary);
@@ -985,6 +998,7 @@ export const WIZARD_CSS = `
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-cardCloseIcon,
 [data-zen-remote="wizard-card"] .zr-wizard-cardCloseIcon {
+  position: relative;
   border: none;
   background: none;
   color: var(--dsw-alias-label-secondary);
@@ -993,6 +1007,16 @@ export const WIZARD_CSS = `
   padding: 2px 6px;
   border-radius: 6px;
   cursor: pointer;
+}
+[data-zen-remote="wizard-modal"] .zr-wizard-cardCloseIcon::before,
+[data-zen-remote="wizard-card"] .zr-wizard-cardCloseIcon::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  min-width: var(--zr-target-min, 24px);
+  min-height: var(--zr-target-min, 24px);
+  transform: translate(-50%, -50%);
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-cardCloseIcon:hover,
 [data-zen-remote="wizard-card"] .zr-wizard-cardCloseIcon:hover {

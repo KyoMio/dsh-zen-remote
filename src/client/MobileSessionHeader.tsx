@@ -273,7 +273,7 @@ export function MobileHeaderActions({
         <button
           type="button"
           data-mobile-nav="header-viewrow"
-          aria-label={t('switchView')}
+          aria-label={`${active.label} - ${t('switchView')}`}
           onClick={() => tabs.find((tab) => !tab.active)?.el.click()}
         >
           <span data-mobile-nav="header-viewrow-label">{active.label}</span>
@@ -424,6 +424,22 @@ export function MobileHeaderUtilities({ t }: MobileHeaderUtilitiesProps) {
   // either. The close pill above keeps its own better-sidebar CSS :has()
   // gate, unchanged.
   const sidebar = useSidebarTarget()
+  const [infoExpanded, setInfoExpanded] = useState(false)
+  const [sidebarExpanded, setSidebarExpanded] = useState(false)
+
+  useEffect(() => {
+    const sync = (): void => {
+      setInfoExpanded(document.querySelector('[data-mobile-nav="info-sheet"]') !== null)
+      const rightbar = document.querySelector('[data-rightbar-col]')
+      const betterOpen = document.querySelector('[data-mobile-nav="frame"]')?.hasAttribute('data-better-sidebar-open') ?? false
+      const officialOpen = rightbar !== null && !rightbar.hasAttribute('data-collapsed') && rightbar.getAttribute('aria-hidden') !== 'true'
+      setSidebarExpanded(sidebar === 'better' ? betterOpen : officialOpen)
+    }
+    sync()
+    const observer = new MutationObserver(sync)
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-better-sidebar-open', 'data-collapsed', 'aria-hidden'] })
+    return () => observer.disconnect()
+  }, [sidebar])
 
   return (
     <>
@@ -431,6 +447,7 @@ export function MobileHeaderUtilities({ t }: MobileHeaderUtilitiesProps) {
         type="button"
         data-mobile-nav="header-info"
         aria-label={t('sessionInfo')}
+        aria-expanded={infoExpanded}
         title={t('sessionInfo')}
         onClick={() => window.dispatchEvent(new CustomEvent(SESSION_INFO_EVENT))}
       >
@@ -441,6 +458,7 @@ export function MobileHeaderUtilities({ t }: MobileHeaderUtilitiesProps) {
         data-mobile-nav="header-workbench"
         data-sidebar-target={sidebar}
         aria-label={t(sidebar === 'better' ? 'workbench' : 'sidebar')}
+        aria-expanded={sidebarExpanded}
         title={t(sidebar === 'better' ? 'workbench' : 'sidebar')}
         onClick={() => { toggleSidebarTarget(sidebar) }}
       >

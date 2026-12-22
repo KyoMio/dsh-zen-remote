@@ -967,6 +967,12 @@ export const zh = {
   'wizard.peer.officialBlockTitle': '检测到官方网关地址，请改用官方账号登录',
   'wizard.peer.officialBlockBody': '官方节点不支持通过邀请链接、网络 ID 或账号密码加入；请改用官方账号一键授权（OAuth）并支持边缘测速择优。',
   'wizard.peer.officialBlockCta': '一键改用官方账号登录（OAuth）',
+  'attachErrorDismiss': '关闭上传错误提示',
+  'sharePreviewTitle': '分享卡预览',
+  'sharePreviewClose': '关闭分享卡预览',
+  'wizard.proxyTabsAria': '反向代理配置示例',
+  'wizard.peer.advancedTabsAria': '高级加入方式',
+  'wizard.phoneConnectTabsAria': '手机连接方式',
 } as const
 
 /** English dictionary, key-identical to the Chinese source of truth. */
@@ -1933,6 +1939,12 @@ export const en: Record<MobileNavKey, string> = {
   'wizard.peer.officialBlockTitle': 'Official gateway detected — please use Official OAuth login',
   'wizard.peer.officialBlockBody': 'Official gateway hosts do not accept invite links, network IDs, or password logins here. Use Official OAuth for secure login and edge node selection.',
   'wizard.peer.officialBlockCta': 'Switch to Official OAuth Login',
+  'attachErrorDismiss': 'Dismiss upload error',
+  'sharePreviewTitle': 'Share card preview',
+  'sharePreviewClose': 'Close share card preview',
+  'wizard.proxyTabsAria': 'Reverse proxy snippets',
+  'wizard.peer.advancedTabsAria': 'Advanced join methods',
+  'wizard.phoneConnectTabsAria': 'Phone connection methods',
 }
 
 /** Key domain of the `mobileNav` namespace (zh is the source of truth). */

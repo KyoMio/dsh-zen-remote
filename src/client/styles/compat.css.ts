@@ -1232,4 +1232,13 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
       outline-offset: 2px;
     }
   }
+  [data-mobile-nav="preview-full-toggle"]::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    min-width: var(--zr-target-min, 24px);
+    min-height: var(--zr-target-min, 24px);
+    transform: translate(-50%, -50%);
+  }
 `

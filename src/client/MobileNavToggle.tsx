@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { IconFolderOpenOutlineRegular, IconPanelLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { NS } from './locales.ts'
@@ -16,6 +17,26 @@ export interface MobileNavToggleProps extends PropsRuntime<'conversation.session
  * Hidden entirely on wide screens (CSS media query).
  */
 export function MobileNavToggle({ toggleSidebar, t }: MobileNavToggleProps) {
+  const [drawerOpen, setDrawerOpen] = useState(false)
+  const [explorerOpen, setExplorerOpen] = useState(false)
+
+  useEffect(() => {
+    const sync = (): void => {
+      const frame = document.querySelector('[data-mobile-nav="frame"]')
+      if (frame === null) return
+      setDrawerOpen(!frame.hasAttribute('data-sidebar-collapsed'))
+      setExplorerOpen(frame.hasAttribute('data-aionui-explorer-open'))
+    }
+    sync()
+    const observer = new MutationObserver(sync)
+    observer.observe(document.body, {
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-sidebar-collapsed', 'data-aionui-explorer-open', 'data-mobile-nav'],
+    })
+    return () => observer.disconnect()
+  }, [])
+
   const toggleExplorer = (): void => {
     const frame = document.querySelector('[data-mobile-nav="frame"]')
     if (frame === null) return
@@ -31,6 +52,7 @@ export function MobileNavToggle({ toggleSidebar, t }: MobileNavToggleProps) {
         type="button"
         data-mobile-nav="toggle"
         aria-label={t('open')}
+        aria-expanded={drawerOpen}
         title={t('open')}
         onClick={() => toggleSidebar()}
       >
@@ -40,6 +62,7 @@ export function MobileNavToggle({ toggleSidebar, t }: MobileNavToggleProps) {
         type="button"
         data-mobile-nav="files"
         aria-label={t('files')}
+        aria-expanded={explorerOpen}
         title={t('files')}
         onClick={toggleExplorer}
       >

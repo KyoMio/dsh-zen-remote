@@ -931,6 +931,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     text-overflow: ellipsis;
   }
   [data-mobile-nav="attach-chip-remove"] {
+    position: relative;
     display: grid;
     place-items: center;
     flex: none;
@@ -943,6 +944,15 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     color: inherit;
     cursor: pointer;
     touch-action: manipulation;
+  }
+  [data-mobile-nav="attach-chip-remove"]::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    min-width: var(--zr-target-min, 24px);
+    min-height: var(--zr-target-min, 24px);
+    transform: translate(-50%, -50%);
   }
   /* On a tile the × floats in the corner over the picture, so it needs its own
      ground to stay legible against an arbitrary photo. */

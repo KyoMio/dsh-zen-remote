@@ -80,13 +80,16 @@ export const SETTINGS_CSS = `
   color: var(--dsw-alias-label-secondary);
 }
 [data-zen-remote="settings"] .zr-settings-badge[data-warn="true"] {
-  color: var(--dsw-alias-state-warning-primary, #b8860b);
+  color: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));
 }
 [data-zen-remote="settings"] .zr-settings-reset {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--zr-target-min, 24px);
   font-size: 12px;
   border: none;
   background: none;
-  padding: 0;
+  padding: 2px 0;
   cursor: pointer;
   color: var(--dsw-alias-label-secondary);
 }
@@ -237,7 +240,7 @@ export const SETTINGS_CSS = `
   min-width: 0;
 }
 [data-zen-remote="settings"] .zr-settings-badge[data-live="true"] {
-  color: var(--dsw-alias-state-success-primary, #16a34a);
+  color: var(--dsw-alias-state-success-primary, var(--zr-ok, #1e7346));
 }
 [data-zen-remote="settings"] .zr-settings-badge[data-invalid="true"] {
   color: var(--dsw-alias-state-error-primary, #d5304f);
@@ -413,7 +416,7 @@ body[data-ds-dark-theme] [data-zen-remote="settings"] .zr-settings-version-pill 
   color: var(--dsw-alias-label-primary);
 }
 [data-zen-remote="settings"] .zr-settings-push-status[data-tone="positive"] .zr-settings-push-status-title {
-  color: var(--dsw-alias-state-success-primary, #16a34a);
+  color: var(--dsw-alias-state-success-primary, var(--zr-ok, #1e7346));
 }
 [data-zen-remote="settings"] .zr-settings-push-status[data-tone="warn"] .zr-settings-push-status-title {
   color: var(--dsw-alias-state-warning-primary, #b45309);

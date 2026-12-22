@@ -185,12 +185,40 @@ export function MobileAttachButton({ t, sessionId, useInput, inputActions, useSe
         }}
       >
         <IconPaperclipOutlineRegular size={16} />
-        {error === null ? null : (
-          <span data-mobile-nav="attach-error" role="status" onClick={(e) => { e.stopPropagation(); setError(null) }}>
-            {error.label}
-          </span>
-        )}
       </button>
+      <div
+        data-mobile-nav={error === null ? undefined : 'attach-error'}
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+      >
+        {error === null ? null : (
+          <>
+            <span>{error.label}</span>
+            <button
+              type="button"
+              data-mobile-nav="attach-error-dismiss"
+              aria-label={t('attachErrorDismiss')}
+              onClick={() => setError(null)}
+              style={{
+                marginLeft: 6,
+                border: 'none',
+                background: 'transparent',
+                color: 'inherit',
+                cursor: 'pointer',
+                padding: '0 4px',
+                minWidth: 24,
+                minHeight: 24,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <span aria-hidden="true">×</span>
+            </button>
+          </>
+        )}
+      </div>
     </>
   )
 }

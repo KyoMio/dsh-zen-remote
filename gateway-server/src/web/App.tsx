@@ -838,9 +838,10 @@ export function App() {
 
   if (state.boot === 'loading') {
     return (
-      <div className="boot-splash">
+      <main className="boot-splash" role="status" aria-live="polite">
         <span className="dot warn" aria-hidden="true" />
-      </div>
+        <span className="sr-only">{t('a11y.loading')}</span>
+      </main>
     );
   }
 
@@ -948,7 +949,7 @@ export function App() {
           />
         ) : (
           <section className="empty-state">
-            <p className="empty-title">{t('network.emptyTitle')}</p>
+            <h1 className="empty-title">{t('network.emptyTitle')}</h1>
             <p className="empty-hint">{t('network.emptyHint')}</p>
             <button type="button" className="btn primary" disabled={quotaCreateBlocked} onClick={handleCreateNetworkOpen}>
               + {t('network.createNew')}

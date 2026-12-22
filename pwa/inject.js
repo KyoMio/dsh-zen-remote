@@ -1583,12 +1583,90 @@
   }
   window.__DSH_PWA__.resyncPush = resyncPush
 
+  var notifTrapCleanup = null
+  function installNotifFocusTrap(el) {
+    if (typeof notifTrapCleanup === 'function') {
+      notifTrapCleanup()
+      notifTrapCleanup = null
+    }
+    var previousActive = document.activeElement && typeof document.activeElement.focus === 'function'
+      ? document.activeElement
+      : null
+    var FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    function getFocusables() {
+      var list = Array.prototype.slice.call(el.querySelectorAll(FOCUSABLE))
+      return list.filter(function (node) {
+        if (node.hidden || node.getAttribute('aria-hidden') === 'true') return false
+        var style = window.getComputedStyle ? window.getComputedStyle(node) : null
+        return !style || (style.display !== 'none' && style.visibility !== 'hidden')
+      })
+    }
+    el.setAttribute('tabindex', '-1')
+    var initial = getFocusables()[0] || el
+    try { initial.focus() } catch (e) {}
+
+    var cleaned = false
+    function cleanup(restore) {
+      if (cleaned) return
+      cleaned = true
+      document.removeEventListener('keydown', onKeyDown, true)
+      if (observer) observer.disconnect()
+      if (notifTrapCleanup === cleanup) notifTrapCleanup = null
+      if (restore && previousActive && previousActive.isConnected) {
+        try { previousActive.focus() } catch (e) {}
+      }
+    }
+    function onKeyDown(event) {
+      if (!el.isConnected) {
+        cleanup(false)
+        return
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        el.remove()
+        cleanup(true)
+        return
+      }
+      if (event.key !== 'Tab') return
+      var focusables = getFocusables()
+      if (focusables.length === 0) {
+        event.preventDefault()
+        el.focus()
+        return
+      }
+      var first = focusables[0]
+      var last = focusables[focusables.length - 1]
+      var current = document.activeElement
+      if (event.shiftKey) {
+        if (!current || current === first || !el.contains(current)) {
+          event.preventDefault()
+          last.focus()
+        }
+      } else if (!current || current === last || !el.contains(current)) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
+    document.addEventListener('keydown', onKeyDown, true)
+    var observer = typeof MutationObserver === 'function' ? new MutationObserver(function () {
+      if (!el.isConnected) cleanup(true)
+    }) : null
+    if (observer && document.body) {
+      observer.observe(document.body, { childList: true })
+    }
+    notifTrapCleanup = cleanup
+  }
+
   function card(title, bodyHtml, buttonsHtml) {
     ensureNotifStyle()
     var el = document.createElement('div')
     el.id = 'dsh-pwa-notif-hint'
-    el.setAttribute('role', 'dialog')
-    el.setAttribute('aria-labelledby', 'dsh-pwa-notif-title')
+    if (typeof el.setAttribute === 'function') {
+      el.setAttribute('role', 'dialog')
+      el.setAttribute('aria-modal', 'true')
+      el.setAttribute('aria-labelledby', 'dsh-pwa-notif-title')
+    }
     el.innerHTML =
       '<div class="dsh-pwa-notif-head">' +
         '<span class="dsh-pwa-notif-badge" aria-hidden="true">' + NOTIF_BELL_SVG + '</span>' +
@@ -1597,6 +1675,7 @@
       '<div class="dsh-pwa-notif-body">' + bodyHtml + '</div>' +
       '<div class="dsh-pwa-notif-actions">' + buttonsHtml + '</div>'
     document.body.appendChild(el)
+    try { installNotifFocusTrap(el) } catch (e) {}
     return el
   }
   var BTN_ON = '<button type="button" class="dsh-pwa-notif-btn dsh-pwa-notif-primary" data-act="on">' + T.on + '</button>'

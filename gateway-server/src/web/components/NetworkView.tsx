@@ -22,6 +22,16 @@ import { useEffect, useRef, useState } from 'react';
 import { LOCALE_STORAGE_KEY, resolveLocale } from '../i18n/locales';
 import type { Locale, LocaleKey, TranslateFn } from '../i18n/locales';
 import {
+  AccessibleTable,
+  AccessibleTbody,
+  AccessibleTd,
+  AccessibleTh,
+  AccessibleThead,
+  AccessibleTr,
+} from './AccessibleTable';
+import { FormField } from './FormField';
+import { FormError } from './LiveRegion';
+import {
   buildHeadlessJoinCommand,
   buildNetworkSettingsPatch,
   computeUsagePercent,
@@ -417,25 +427,25 @@ export function NewNetworkModal({ t, ui, onUi, busy, onCreate, quota }: NewNetwo
             onChange={(e) => onUi({ draftNetworkName: e.target.value })}
           />
         </div>
-        <div className="field">
-          <label className="field-label" htmlFor="new-network-max-peers">
-            {t('network.deviceLimit')}
-          </label>
-          <input
-            id="new-network-max-peers"
-            className="input input-narrow mono"
-            type="number"
-            min={2}
-            max={peerCeiling}
-            step={1}
-            value={maxPeersDraft}
-            onChange={(e) => setMaxPeersDraft(e.target.value)}
-          />
-          {/* 组上限提示（GC-10b 门控）：管理员组上限不限，64 只是系统硬上限，
-              不能误标成「当前用户组最多 64 台」；App 未接线配额时同样不展示 */}
-          {!unlimited && quotaView !== null && <p className="field-hint">{t('network.groupPeerCap', { n: peerCeiling })}</p>}
-          {!maxPeersValid && <p className="form-error">{t('error.peerLimitByGroup')}</p>}
-        </div>
+        <FormField
+          id="new-network-max-peers"
+          label={t('network.deviceLimit')}
+          hint={!unlimited && quotaView !== null ? t('network.groupPeerCap', { n: peerCeiling }) : undefined}
+          error={!maxPeersValid ? t('error.peerLimitByGroup') : null}
+        >
+          {(controlProps) => (
+            <input
+              {...controlProps}
+              className="input input-narrow mono"
+              type="number"
+              min={2}
+              max={peerCeiling}
+              step={1}
+              value={maxPeersDraft}
+              onChange={(e) => setMaxPeersDraft(e.target.value)}
+            />
+          )}
+        </FormField>
         <fieldset className="field radio-group">
           <legend className="field-label">{t('network.admissionMode')}</legend>
           {(
@@ -455,14 +465,12 @@ export function NewNetworkModal({ t, ui, onUi, busy, onCreate, quota }: NewNetwo
             </label>
           ))}
         </fieldset>
+        <FormError message={quotaReached ? t('account.quotaReached') : null} />
         {quotaReached && (
-          <>
-            <p className="form-error">{t('account.quotaReached')}</p>
-            <p className="field-hint">
-              {t('network.groupNetworkCap', { n: networkLimit ?? 0 })}
-              {quotaView.isExpiredFallback ? ` · ${t('account.groupExpired')}` : ''}
-            </p>
-          </>
+          <p className="field-hint">
+            {t('network.groupNetworkCap', { n: networkLimit ?? 0 })}
+            {quotaView.isExpiredFallback ? ` · ${t('account.groupExpired')}` : ''}
+          </p>
         )}
         <div className="modal-foot">
           <button type="button" className="btn" onClick={close}>
@@ -730,6 +738,7 @@ export function NetworkView(props: NetworkViewProps) {
                     <button
                       type="button"
                       className="btn ghost"
+                      aria-label={`${t('common.copy')} ${t('network.partGatewayUrl')}`}
                       disabled={!network.gatewayUrl}
                       onClick={() => onCopyField?.(network.gatewayUrl, 'toast.gatewayUrlCopied')}
                     >
@@ -744,6 +753,7 @@ export function NetworkView(props: NetworkViewProps) {
                     <button
                       type="button"
                       className="btn ghost"
+                      aria-label={`${t('common.copy')} ${t('network.partNetworkId')}`}
                       onClick={() => onCopyField?.(network.id, 'toast.networkIdCopied')}
                     >
                       {t('common.copy')}
@@ -759,6 +769,7 @@ export function NetworkView(props: NetworkViewProps) {
                         <button
                           type="button"
                           className="btn ghost"
+                          aria-label={`${t('common.copy')} ${t('network.partJoinPassphrase')}`}
                           disabled={network.joinKey === null}
                           onClick={() => { if (canCopyInvite() && network.joinKey !== null) onCopyField?.(network.joinKey, 'toast.joinPassphraseCopied'); }}
                         >
@@ -781,6 +792,7 @@ export function NetworkView(props: NetworkViewProps) {
                     <button
                       type="button"
                       className="btn ghost"
+                      aria-label={`${t('common.copy')} ${t('network.partHeadlessCommand')}`}
                       disabled={network.joinUri === null}
                       onClick={() => { if (canCopyInvite() && network.joinUri !== null) onCopyField?.(headlessCommand, 'toast.headlessCommandCopied'); }}
                     >
@@ -955,46 +967,44 @@ export function NetworkView(props: NetworkViewProps) {
             <p>{t('devices.emptyBody')}</p>
           </div>
         ) : (
-          <table className="device-table">
-            <thead>
-              <tr>
-                <th scope="col">{t('network.devices')}</th>
-                <th scope="col">{t('devices.status')}</th>
-                <th scope="col">{t('devices.connections')}</th>
-                <th scope="col" className="mono-col">
+          <AccessibleTable className="device-table">
+            <AccessibleThead>
+              <AccessibleTr>
+                <AccessibleTh scope="col">{t('network.devices')}</AccessibleTh>
+                <AccessibleTh scope="col">{t('devices.status')}</AccessibleTh>
+                <AccessibleTh scope="col">{t('devices.connections')}</AccessibleTh>
+                <AccessibleTh scope="col" className="mono-col">
                   {t('devices.latency')}
-                </th>
-                <th scope="col" aria-hidden="true" />
-              </tr>
-            </thead>
-            <tbody>
+                </AccessibleTh>
+                <AccessibleTh scope="col" aria-hidden="true" />
+              </AccessibleTr>
+            </AccessibleThead>
+            <AccessibleTbody>
               {joinedMembers.map((member) => {
                 const status = memberStatusView(member.status, member.online, t);
                 const { direct, relay, blocked, latency } = summarizeMemberConnections(member, joinedMembers, links);
                 const showConn = member.status === 'authorized' && member.online && (direct + relay + blocked > 0);
                 // 离线设备补最后在线相对时间（GC-9）
                 const lastSeenText = member.online ? null : relativeText(t, relativeTime(member.lastSeenAt, Date.now()));
+                const name = displayName(member, t);
                 return (
-                  <tr
+                  <AccessibleTr
                     key={member.nodeId}
                     className={`device-row${member.status === 'paused' ? ' is-paused' : ''}`}
-                    tabIndex={0}
-                    aria-label={displayName(member, t)}
-                    onClick={() => {
-                      onUi({ confirmTarget: null });
-                      setDetailNodeId(member.nodeId);
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter' || event.key === ' ') {
-                        event.preventDefault();
-                        onUi({ confirmTarget: null });
-                        setDetailNodeId(member.nodeId);
-                      }
-                    }}
                   >
-                    <td className="device-cell-name">
+                    <AccessibleTd className="device-cell-name" data-label={t('network.devices')}>
                       <div className="device-name-line">
-                        <span className="device-name">{displayName(member, t)}</span>
+                        <button
+                          type="button"
+                          className="row-trigger-btn device-name"
+                          aria-label={t('a11y.openDevice', { name })}
+                          onClick={() => {
+                            onUi({ confirmTarget: null });
+                            setDetailNodeId(member.nodeId);
+                          }}
+                        >
+                          {name}
+                        </button>
                         {member.pluginVersion && (
                           <span className="device-version mono">v{member.pluginVersion}</span>
                         )}
@@ -1003,8 +1013,8 @@ export function NetworkView(props: NetworkViewProps) {
                         )}
                       </div>
                       {member.note !== null && <div className="device-note">{member.note}</div>}
-                    </td>
-                    <td className="device-cell-status">
+                    </AccessibleTd>
+                    <AccessibleTd className="device-cell-status" data-label={t('devices.status')}>
                       <span className="status-inline">
                         <span className="dot-row">
                           <span className={`dot ${status.dot}`} aria-hidden="true" />
@@ -1016,8 +1026,8 @@ export function NetworkView(props: NetworkViewProps) {
                           </span>
                         )}
                       </span>
-                    </td>
-                    <td className="device-cell-conn">
+                    </AccessibleTd>
+                    <AccessibleTd className="device-cell-conn" data-label={t('devices.connections')}>
                       <div className="conn-summary">
                         {showConn ? (
                           <>
@@ -1044,16 +1054,16 @@ export function NetworkView(props: NetworkViewProps) {
                           <span className="muted">—</span>
                         )}
                       </div>
-                    </td>
-                    <td className="device-cell-latency mono">{latency}</td>
-                    <td className="row-arrow" aria-hidden="true">
+                    </AccessibleTd>
+                    <AccessibleTd className="device-cell-latency mono" data-label={t('devices.latency')}>{latency}</AccessibleTd>
+                    <AccessibleTd className="row-arrow" aria-hidden="true">
                       <ChevronIcon direction="right" size={14} />
-                    </td>
-                  </tr>
+                    </AccessibleTd>
+                  </AccessibleTr>
                 );
               })}
-            </tbody>
-          </table>
+            </AccessibleTbody>
+          </AccessibleTable>
         )}
       </div>
 

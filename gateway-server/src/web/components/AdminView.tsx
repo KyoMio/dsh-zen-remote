@@ -31,6 +31,7 @@ import type {
   UserGroup,
 } from '../store/console-store';
 import { AdminAdvancedSettings } from './AdminAdvancedSettings';
+import { FormError } from './LiveRegion';
 import {
   ApiKeySection,
   HotConfigForm,
@@ -619,7 +620,7 @@ export function AdminView(props: AdminViewProps) {
         </div>
       )}
 
-      {updateActionError !== null && <p className="form-error">{updateActionError}</p>}
+      <FormError message={updateActionError} className="form-error" />
       {anySliceError && <p className="field-hint">{t('admin.sliceError')}</p>}
 
       <div className="admin-tabs" role="tablist" aria-label={t('view.admin')} onKeyDown={handleTablistKeyDown}>

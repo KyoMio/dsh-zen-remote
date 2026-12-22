@@ -73,6 +73,7 @@ export function Modal({ title, subtitle, onClose, children }: ModalProps) {
       ref={dialogRef}
       closedby="any"
       className="modal"
+      tabIndex={-1}
       aria-labelledby={titleId}
       onPointerDown={(event) => {
         pointerDownOnDialogRef.current = event.target === dialogRef.current;

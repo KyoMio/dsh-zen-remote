@@ -21,6 +21,16 @@ import { adminErrorToKey, readLocale } from './AdminView';
 import { CheckIcon, CopyIcon, EditIcon, PlusIcon, TrashIcon, UsersIcon } from './Icons';
 import { Modal } from './Modal';
 import { PasswordField } from './LoginView';
+import {
+  AccessibleTable,
+  AccessibleTbody,
+  AccessibleTd,
+  AccessibleTh,
+  AccessibleThead,
+  AccessibleTr,
+} from './AccessibleTable';
+import { FormField } from './FormField';
+import { FormError } from './LiveRegion';
 
 export type AdminPanelMode = 'users' | 'groups';
 
@@ -316,27 +326,29 @@ function CreateUserModal(props: {
             </div>
           )}
 
-          <div className="field">
-            <label className="field-label" htmlFor="admin-user-expiry">
-              {t('admin.expiryDate')}
-            </label>
-            <input
-              id="admin-user-expiry"
-              className="input"
-              type="date"
-              value={expiryDate}
-              onChange={(e) => setExpiryDate(e.target.value)}
-            />
-            <p className="field-hint">
-              {expiryDate === ''
+          <FormField
+            id="admin-user-expiry"
+            label={t('admin.expiryDate')}
+            hint={
+              expiryDate === ''
                 ? t('accountSettings.noExpiry')
                 : t('account.groupExpiryAt', {
                     date: expiryDate,
-                  })}
-            </p>
-          </div>
+                  })
+            }
+          >
+            {(controlProps) => (
+              <input
+                {...controlProps}
+                className="input"
+                type="date"
+                value={expiryDate}
+                onChange={(e) => setExpiryDate(e.target.value)}
+              />
+            )}
+          </FormField>
 
-          {errorKey !== null && <p className="form-error">{t(errorKey)}</p>}
+          <FormError message={errorKey !== null ? t(errorKey) : null} className="form-error" />
           <div className="modal-foot">
             <button type="button" className="btn" onClick={onClose}>
               {t('common.cancel')}
@@ -492,7 +504,7 @@ function EditUserModal(props: {
             </p>
           </div>
 
-          {errorKey !== null && <p className="form-error">{t(errorKey)}</p>}
+          <FormError message={errorKey !== null ? t(errorKey) : null} className="form-error" />
           <div className="modal-foot">
             <button type="button" className="btn" onClick={onClose}>
               {t('common.cancel')}
@@ -540,7 +552,7 @@ function ResetPasswordModal(props: {
           <p className="field-hint" style={{ margin: '0 0 12px' }}>
             {t('admin.tempPasswordOnce')}
           </p>
-          {errorKey !== null && <p className="form-error">{t(errorKey)}</p>}
+          <FormError message={errorKey !== null ? t(errorKey) : null} className="form-error" />
           <div className="modal-foot">
             <button type="button" className="btn primary" disabled={busy} onClick={() => void reset()}>
               {t('admin.resetPassword')}
@@ -595,48 +607,44 @@ function UsersPanel(props: AdminUsersGroupsProps) {
   return (
     <div>
       <div className="panel-toolbar">
-        <p className="section-title" style={{ margin: 0 }}>
+        <h2 className="section-title" style={{ margin: 0 }}>
           {t('admin.tabUsers')}{' '}
           <span className="muted-count mono">{users.length}</span>
-        </p>
+        </h2>
         <button type="button" className="btn primary" onClick={() => setDialog({ kind: 'create' })}>
           <PlusIcon /> {t('admin.newUser')}
         </button>
       </div>
 
-      {rowError !== null && (
-        <p className="form-error" role="alert">
-          {t(rowError)}
-        </p>
-      )}
+      <FormError message={rowError !== null ? t(rowError) : null} className="form-error" />
 
       <div className="table-wrapper">
-        <table className="data-table">
-          <thead>
-            <tr>
-              <th scope="col">{t('admin.columnUser')}</th>
-              <th scope="col">{t('admin.columnRole')}</th>
-              <th scope="col">{t('admin.columnGroup')}</th>
-              <th scope="col">{t('admin.columnNetworks')}</th>
-              <th scope="col">{t('admin.columnMonthlyTraffic')}</th>
-              <th scope="col">{t('admin.columnOnline')}</th>
-              <th scope="col">{t('admin.columnRelay')}</th>
-              <th scope="col">{t('devices.status')}</th>
-              <th scope="col">{t('admin.columnActions')}</th>
-            </tr>
-          </thead>
-          <tbody>
+        <AccessibleTable className="data-table">
+          <AccessibleThead>
+            <AccessibleTr>
+              <AccessibleTh scope="col">{t('admin.columnUser')}</AccessibleTh>
+              <AccessibleTh scope="col">{t('admin.columnRole')}</AccessibleTh>
+              <AccessibleTh scope="col">{t('admin.columnGroup')}</AccessibleTh>
+              <AccessibleTh scope="col">{t('admin.columnNetworks')}</AccessibleTh>
+              <AccessibleTh scope="col">{t('admin.columnMonthlyTraffic')}</AccessibleTh>
+              <AccessibleTh scope="col">{t('admin.columnOnline')}</AccessibleTh>
+              <AccessibleTh scope="col">{t('admin.columnRelay')}</AccessibleTh>
+              <AccessibleTh scope="col">{t('devices.status')}</AccessibleTh>
+              <AccessibleTh scope="col">{t('admin.columnActions')}</AccessibleTh>
+            </AccessibleTr>
+          </AccessibleThead>
+          <AccessibleTbody>
             {users.map((user) => {
               const isSelf = user.id === currentUserId;
               const disableTarget = `disable-user:${user.id}`;
               const deleteTarget = `delete-user:${user.id}`;
               return (
-                <tr key={user.id} className={user.active ? undefined : 'user-disabled'}>
-                  <td data-label={t('admin.columnUser')}>
+                <AccessibleTr key={user.id} className={user.active ? undefined : 'user-disabled'}>
+                  <AccessibleTd data-label={t('admin.columnUser')}>
                     <div className="user-email mono">{user.email}</div>
-                  </td>
-                  <td data-label={t('admin.columnRole')}>{user.role === 'admin' ? t('account.role.admin') : t('account.role.user')}</td>
-                  <td data-label={t('admin.columnGroup')}>
+                  </AccessibleTd>
+                  <AccessibleTd data-label={t('admin.columnRole')}>{user.role === 'admin' ? t('account.role.admin') : t('account.role.user')}</AccessibleTd>
+                  <AccessibleTd data-label={t('admin.columnGroup')}>
                     {user.effectiveGroupName}
                     {user.groupExpiresAt !== null && (
                       <div className="device-note">
@@ -644,11 +652,11 @@ function UsersPanel(props: AdminUsersGroupsProps) {
                       </div>
                     )}
                     {user.isExpiredFallback && <div className="device-note">{t('account.groupExpired')}</div>}
-                  </td>
-                  <td data-label={t('admin.columnNetworks')} className="mono">
+                  </AccessibleTd>
+                  <AccessibleTd data-label={t('admin.columnNetworks')} className="mono">
                     {user.networkCount} / {user.maxNetworks === null ? '∞' : user.maxNetworks}
-                  </td>
-                  <td data-label={t('admin.columnMonthlyTraffic')} className="mono">
+                  </AccessibleTd>
+                  <AccessibleTd data-label={t('admin.columnMonthlyTraffic')} className="mono">
                     {formatBytesQuota(user.monthlyRelayBytes, locale)}
                     {user.monthlyRelayQuotaBytes !== null && (
                       <>
@@ -661,14 +669,14 @@ function UsersPanel(props: AdminUsersGroupsProps) {
                       limit={user.monthlyRelayQuotaBytes}
                       label={t('admin.columnMonthlyTraffic')}
                     />
-                  </td>
-                  <td data-label={t('admin.columnOnline')} className="mono">
+                  </AccessibleTd>
+                  <AccessibleTd data-label={t('admin.columnOnline')} className="mono">
                     {user.onlineDevices}
-                  </td>
-                  <td data-label={t('admin.columnRelay')} className="mono">
+                  </AccessibleTd>
+                  <AccessibleTd data-label={t('admin.columnRelay')} className="mono">
                     {formatRate(user.relayKbps)}
-                  </td>
-                  <td data-label={t('devices.status')}>
+                  </AccessibleTd>
+                  <AccessibleTd data-label={t('devices.status')}>
                     {!user.active ? (
                       <span className="dot-row">
                         <span className="dot muted" aria-hidden="true" />
@@ -685,8 +693,8 @@ function UsersPanel(props: AdminUsersGroupsProps) {
                         {t('admin.emailVerified')}
                       </span>
                     )}
-                  </td>
-                  <td data-label={t('admin.columnActions')} className="admin-actions-cell">
+                  </AccessibleTd>
+                  <AccessibleTd data-label={t('admin.columnActions')} className="admin-actions-cell">
                     <button type="button" className="btn" onClick={() => setDialog({ kind: 'edit', user })}>
                       {t('admin.editUser')}
                     </button>
@@ -734,12 +742,12 @@ function UsersPanel(props: AdminUsersGroupsProps) {
                         {ui.confirmTarget === deleteTarget ? t('common.confirmDelete') : t('common.delete')}
                       </button>
                     )}
-                  </td>
-                </tr>
+                  </AccessibleTd>
+                </AccessibleTr>
               );
             })}
-          </tbody>
-        </table>
+          </AccessibleTbody>
+        </AccessibleTable>
       </div>
 
       {dialog?.kind === 'create' && (
@@ -978,7 +986,7 @@ function GroupFormModal(props: {
               {t('admin.monthlyQuotaGb')}
             </label>
             <div className="setting-row" style={{ justifyContent: 'flex-start', gap: 12 }}>
-              <label className="radio-row" style={{ padding: 0 }}>
+              <label className="radio-row">
                 <input
                   type="checkbox"
                   checked={!quotaLimited}
@@ -999,7 +1007,7 @@ function GroupFormModal(props: {
               />
               <select
                 className="input input-narrow"
-                aria-label={t('admin.monthlyQuotaGb')}
+                aria-label={t('a11y.quotaUnit')}
                 disabled={!quotaLimited}
                 value={quotaUnit}
                 onChange={(e) => setQuotaUnit(e.target.value === 'MB' ? 'MB' : 'GB')}
@@ -1011,7 +1019,7 @@ function GroupFormModal(props: {
             <p className="field-hint">{t('admin.quotaThrottleNote')}</p>
           </div>
 
-          {errorKey !== null && <p className="form-error">{t(errorKey)}</p>}
+          <FormError message={errorKey !== null ? t(errorKey) : null} className="form-error" />
           <div className="modal-foot">
             <button type="button" className="btn" onClick={onClose}>
               {t('common.cancel')}
@@ -1058,10 +1066,10 @@ function GroupsPanel(props: AdminUsersGroupsProps) {
   return (
     <div>
       <div className="panel-toolbar">
-        <p className="section-title" style={{ margin: 0 }}>
+        <h2 className="section-title" style={{ margin: 0 }}>
           {t('admin.tabGroups')}{' '}
           <span className="muted-count mono">{groups.length}</span>
-        </p>
+        </h2>
         <button type="button" className="btn primary" onClick={() => setDialog({ kind: 'create' })}>
           <PlusIcon /> {t('admin.newGroup')}
         </button>
@@ -1108,6 +1116,7 @@ function GroupsPanel(props: AdminUsersGroupsProps) {
                 <div className="group-card-foot">
                   <span className="dot-row" title={String(group.userCount)}>
                     <UsersIcon size={12} />
+                    <span className="sr-only">{t('a11y.groupUsers')}</span>
                     <span className="mono">{group.userCount}</span>
                   </span>
                   <div className="group-actions">

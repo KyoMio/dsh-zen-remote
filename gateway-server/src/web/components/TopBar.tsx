@@ -57,10 +57,18 @@ export interface TopBarProps {
 
 /** 菜单项焦点循环：↑/↓ 移动，越过首尾回绕；被禁用的菜单项（GC-10b 建网达上限）
  * 不参与循环——`:not([disabled])` 过滤，↑/↓ 不会把焦点卡死在禁用按钮上 */
-function cycleMenuFocus(menu: HTMLElement | null, offset: 1 | -1): void {
+function cycleMenuFocus(menu: HTMLElement | null, offset: 1 | -1 | 'first' | 'last'): void {
   if (menu === null) return;
   const items = Array.from(menu.querySelectorAll<HTMLElement>('[data-menu-item]:not([disabled])'));
   if (items.length === 0) return;
+  if (offset === 'first') {
+    items[0]?.focus();
+    return;
+  }
+  if (offset === 'last') {
+    items[items.length - 1]?.focus();
+    return;
+  }
   const current = document.activeElement instanceof HTMLElement ? items.indexOf(document.activeElement) : -1;
   let next: number;
   if (current === -1) {
@@ -136,12 +144,20 @@ function useMenuBehavior(open: boolean, close: () => void, openMenu: () => void)
         event.preventDefault();
         close();
         triggerRef.current?.focus();
+      } else if (event.key === 'Tab') {
+        close();
       } else if (event.key === 'ArrowDown') {
         event.preventDefault();
         cycleMenuFocus(menuRef.current, 1);
       } else if (event.key === 'ArrowUp') {
         event.preventDefault();
         cycleMenuFocus(menuRef.current, -1);
+      } else if (event.key === 'Home') {
+        event.preventDefault();
+        cycleMenuFocus(menuRef.current, 'first');
+      } else if (event.key === 'End') {
+        event.preventDefault();
+        cycleMenuFocus(menuRef.current, 'last');
       }
     },
     [close],
@@ -235,6 +251,7 @@ export function TopBar(props: TopBarProps) {
             className="net-switcher"
             aria-haspopup="menu"
             aria-expanded={ui.networkSwitcherOpen}
+            aria-controls={ui.networkSwitcherOpen ? 'network-switcher-menu' : undefined}
             onPointerDown={switcher.onTriggerPointerDown}
             onClick={(e) => switcher.onTriggerClick(e, toggleSwitcher)}
             onKeyDown={switcher.onTriggerKeyDown}
@@ -251,7 +268,14 @@ export function TopBar(props: TopBarProps) {
           </button>
 
           {ui.networkSwitcherOpen && (
-            <div className="menu menu-switcher" role="menu" ref={switcher.menuRef} onKeyDown={switcher.onKeyDown}>
+            <div
+              id="network-switcher-menu"
+              className="menu menu-switcher"
+              role="menu"
+              aria-label={t('a11y.networkMenu')}
+              ref={switcher.menuRef}
+              onKeyDown={switcher.onKeyDown}
+            >
               {networks.map((network) => {
                 const isCurrent = network.id === selectedNetworkId;
                 const counts = rowCounts(network);
@@ -261,6 +285,7 @@ export function TopBar(props: TopBarProps) {
                     type="button"
                     role="menuitemradio"
                     aria-checked={isCurrent}
+                    tabIndex={-1}
                     data-menu-item
                     className="menu-item"
                     onClick={() => {
@@ -281,7 +306,7 @@ export function TopBar(props: TopBarProps) {
                   </button>
                 );
               })}
-              <div className="menu-sep" aria-hidden="true" />
+              <div className="menu-sep" role="separator" />
               {/* 建网额度摘要（GC-10b / ui-ux-spec §3.1）：额度行不是菜单项，
                   不参与 ↑/↓ 焦点循环；管理员上限不限时显示「不限」 */}
               {quota !== null && (
@@ -303,6 +328,7 @@ export function TopBar(props: TopBarProps) {
               <button
                 type="button"
                 role="menuitem"
+                tabIndex={-1}
                 data-menu-item
                 className="menu-item"
                 disabled={quotaCreateBlocked}
@@ -330,6 +356,7 @@ export function TopBar(props: TopBarProps) {
           className="account-button"
           aria-haspopup="menu"
           aria-expanded={ui.accountMenuOpen}
+          aria-controls={ui.accountMenuOpen ? 'account-menu' : undefined}
           onPointerDown={account.onTriggerPointerDown}
           onClick={(e) => account.onTriggerClick(e, toggleAccount)}
           onKeyDown={account.onTriggerKeyDown}
@@ -344,17 +371,25 @@ export function TopBar(props: TopBarProps) {
         </button>
 
         {ui.accountMenuOpen && (
-          <div className="menu menu-account" role="menu" ref={account.menuRef} onKeyDown={account.onKeyDown}>
-            <div className="account-identity">
+          <div
+            id="account-menu"
+            className="menu menu-account"
+            role="menu"
+            aria-label={t('a11y.accountMenu')}
+            ref={account.menuRef}
+            onKeyDown={account.onKeyDown}
+          >
+            <div className="account-identity" role="presentation">
               <div className="account-email">{user.email}</div>
               <div className="account-role">
                 {user.role === 'admin' ? t('account.role.admin') : t('account.role.user')}
               </div>
             </div>
-            <div className="menu-sep" aria-hidden="true" />
+            <div className="menu-sep" role="separator" />
             <button
               type="button"
               role="menuitem"
+              tabIndex={-1}
               data-menu-item
               className="menu-item"
               onClick={() => {
@@ -367,11 +402,12 @@ export function TopBar(props: TopBarProps) {
               </span>
               <span className="menu-item-label">{t('account.settings')}</span>
             </button>
-            <div className="menu-sep" aria-hidden="true" />
+            <div className="menu-sep" role="separator" />
             <button
               type="button"
               role="menuitemradio"
               aria-checked={view === 'networks'}
+              tabIndex={-1}
               data-menu-item
               className="menu-item"
               onClick={() => {
@@ -395,6 +431,7 @@ export function TopBar(props: TopBarProps) {
                 type="button"
                 role="menuitemradio"
                 aria-checked={view === 'admin'}
+                tabIndex={-1}
                 data-menu-item
                 className="menu-item"
                 onClick={() => {
@@ -413,22 +450,30 @@ export function TopBar(props: TopBarProps) {
                 )}
               </button>
             )}
-            <div className="menu-sep" aria-hidden="true" />
-            <button type="button" role="menuitem" data-menu-item className="menu-item" onClick={onToggleTheme}>
+            <div className="menu-sep" role="separator" />
+            <button
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={theme === 'dark'}
+              tabIndex={-1}
+              data-menu-item
+              className="menu-item"
+              onClick={onToggleTheme}
+            >
               <span className="menu-icon" aria-hidden="true">
                 <MoonIcon size={15} />
               </span>
               <span className="menu-item-label">{t('account.darkMode')}</span>
               <span className="menu-item-state">{theme === 'dark' ? t('account.on') : t('account.off')}</span>
             </button>
-            <button type="button" role="menuitem" data-menu-item className="menu-item" onClick={onToggleLocale}>
+            <button type="button" role="menuitem" tabIndex={-1} data-menu-item className="menu-item" onClick={onToggleLocale}>
               <span className="menu-icon" aria-hidden="true">
                 <GlobeIcon size={15} />
               </span>
               <span className="menu-item-label">{t('account.language')}</span>
             </button>
-            <div className="menu-sep" aria-hidden="true" />
-            <button type="button" role="menuitem" data-menu-item className="menu-item" onClick={onLogout}>
+            <div className="menu-sep" role="separator" />
+            <button type="button" role="menuitem" tabIndex={-1} data-menu-item className="menu-item" onClick={onLogout}>
               <span className="menu-icon" aria-hidden="true">
                 <LogoutIcon size={15} />
               </span>

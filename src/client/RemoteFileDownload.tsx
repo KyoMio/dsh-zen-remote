@@ -19,6 +19,7 @@
  */
 import { useEffect, useRef, useState } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import { useAnnouncer } from './a11y/LiveRegion.tsx'
 import type { SessionId } from './compat/types.ts'
 import { isVirtual } from '../virtual-id.ts'
 import { isPwaGatewayContext, isViaGatewayContext } from './pwa-install-guide.ts'
@@ -248,22 +249,39 @@ function FileActionButton({
       : phase === 'error'
         ? `${t('fileActionFailed')}${failure === undefined ? '' : ` (${failure})`}`
         : idleLabel
+  const { announce, AnnouncerRegion } = useAnnouncer()
+  const prevPhaseRef = useRef(phase)
+  useEffect(() => {
+    if (prevPhaseRef.current !== phase) {
+      prevPhaseRef.current = phase
+      if (phase === 'ready') {
+        announce(t('fileActionShareReady'))
+      } else if (phase === 'error') {
+        announce(`${t('fileActionFailed')}${failure === undefined ? '' : ` (${failure})`}`)
+      }
+    }
+  }, [phase, failure, announce, t])
+
   const className = `zr-download-action zr-file-action${compact === true ? ' zr-file-action-compact' : ''}`
   return (
-    <button
-      ref={buttonRef}
-      type="button"
-      className={className}
-      data-phase={phase}
-      data-zr-file-action={mode}
-      aria-label={label}
-      title={failure === undefined ? label : `${label} — ${failure}`}
-      onClick={() => {
-        void onClick()
-      }}
-    >
-      {label}
-    </button>
+    <>
+      <button
+        ref={buttonRef}
+        type="button"
+        className={className}
+        data-phase={phase}
+        data-zr-file-action={mode}
+        aria-label={label}
+        aria-busy={phase === 'busy'}
+        title={failure === undefined ? label : `${label} — ${failure}`}
+        onClick={() => {
+          void onClick()
+        }}
+      >
+        {label}
+      </button>
+      <AnnouncerRegion />
+    </>
   )
 }
 

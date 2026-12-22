@@ -37,7 +37,7 @@ button.zr-remote-toggle[data-zen-remote="remote-toggle"]:hover {
 }
 button.zr-remote-toggle[data-zen-remote="remote-toggle"][data-state="on"],
 button.zr-remote-toggle[data-zen-remote="remote-toggle"][data-state="watched"] {
-  color: var(--dsw-alias-state-business-primary, #4f6ef7);
+  color: var(--dsw-alias-state-business-primary, var(--zr-accent, #2f55c6));
 }
 /* The "a desktop client is watching" dot: a live signal outside the glyph's
    box so it never collides with the 16px artwork. */
@@ -49,6 +49,6 @@ button.zr-remote-toggle[data-zen-remote="remote-toggle"][data-state="watched"]::
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: var(--dsw-alias-state-success-primary, #16a34a);
+  background: var(--dsw-alias-state-success-primary, var(--zr-ok, #1e7346));
 }
 `

@@ -18,6 +18,7 @@ import {
   reportContractDegraded,
 } from './compat/host-contracts.ts'
 import { NS } from './locales.ts'
+import { useFocusTrap } from './a11y/useFocusTrap.ts'
 import { GO_HOME_EVENT, readSavedWorkspaceTitle, writeSavedWorkspaceTitle } from './nav-store.ts'
 import { hasLayer, popLayer, pushLayer } from './history-nav.ts'
 import { isVirtual } from '../virtual-id.ts'
@@ -469,6 +470,36 @@ function statusLine(row: MobileSessionRow, dot: StateDotState | undefined, t: (k
  * all navigation from the injected official actions; nothing here reads the
  * official DOM.
  */
+function MobileSheetDialog({
+  dataMobileNav,
+  ariaLabel,
+  ariaLabelledBy,
+  onClose,
+  children,
+}: {
+  dataMobileNav: string
+  ariaLabel?: string | undefined
+  ariaLabelledBy?: string | undefined
+  onClose: () => void
+  children: ReactNode
+}): ReactNode {
+  const ref = useRef<HTMLDivElement>(null)
+  useFocusTrap(ref, { active: true, onEscape: onClose })
+  return (
+    <div
+      ref={ref}
+      data-mobile-nav={dataMobileNav}
+      role="dialog"
+      aria-modal="true"
+      aria-label={ariaLabel}
+      aria-labelledby={ariaLabelledBy}
+      tabIndex={-1}
+    >
+      {children}
+    </div>
+  )
+}
+
 export function MobileHome({
   useSessions,
   useWorkspaces,
@@ -1267,18 +1298,19 @@ export function MobileHome({
         <div data-mobile-nav="home-sheet-layer">
           <div
             data-mobile-nav="home-sheet-mask"
-            role="button"
-            tabIndex={-1}
-            aria-label={t('close')}
+            aria-hidden="true"
             onClick={() => setSheet(null)}
           />
-          <div data-mobile-nav="home-sheet" role={sheet === 'chips' ? undefined : 'menu'}>
+          <MobileSheetDialog
+            dataMobileNav="home-sheet"
+            ariaLabel={sheet === 'filter' ? t('switchWorkspace') : sheet === 'new-session' ? t('pickWorkspaceNew') : t('allWorkspaces')}
+            onClose={() => setSheet(null)}
+          >
             {sheet === 'filter' && (
               <>
                 <div data-mobile-nav="home-sheet-title">{t('switchWorkspace')}</div>
                 <button
                   type="button"
-                  role="menuitem"
                   data-mobile-nav="home-sheet-item"
                   data-selected={selected === 'all' ? '' : undefined}
                   onClick={() => {
@@ -1318,7 +1350,7 @@ export function MobileHome({
               </>
             )}
             {sheet === 'chips' && <MobileHomeChipsSheetBody t={t} />}
-          </div>
+          </MobileSheetDialog>
         </div>
       )}
 
@@ -1326,15 +1358,13 @@ export function MobileHome({
         <div data-mobile-nav="pwa-install-layer">
           <div
             data-mobile-nav="pwa-install-mask"
-            role="button"
-            tabIndex={-1}
-            aria-label={t('pwaInstallDismissAria')}
+            aria-hidden="true"
             onClick={dismissPwaInstall}
           />
-          <div
-            data-mobile-nav="pwa-install-sheet"
-            role="dialog"
-            aria-labelledby="dsh-pwa-install-title"
+          <MobileSheetDialog
+            dataMobileNav="pwa-install-sheet"
+            ariaLabelledBy="dsh-pwa-install-title"
+            onClose={dismissPwaInstall}
           >
             <div data-mobile-nav="pwa-install-head">
               <div data-mobile-nav="pwa-install-badge" aria-hidden="true">
@@ -1488,7 +1518,7 @@ export function MobileHome({
                 {t('pwaInstallContinue')}
               </button>
             </div>
-          </div>
+          </MobileSheetDialog>
         </div>
       )}
     </div>

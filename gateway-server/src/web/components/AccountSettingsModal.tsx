@@ -16,6 +16,7 @@ import { ConsoleApiError } from '../store/console-store';
 import type { PublicUser } from '../store/console-store';
 import { OtpInput, PasswordField, useResendCooldown } from './LoginView';
 import { Modal } from './Modal';
+import { FormError, StatusNotice } from './LiveRegion';
 
 export interface AccountSettingsModalProps {
   t: TranslateFn;
@@ -97,9 +98,9 @@ function ChangePasswordSection(props: {
 
   return (
     <form onSubmit={(e) => void submit(e)} noValidate>
-      <p className="section-title" style={{ margin: '0 0 10px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 10px' }}>
         {t('accountSettings.changePasswordTitle')}
-      </p>
+      </h3>
       <PasswordField
         key={`pw-cur-${formKey}`}
         id="account-current-password"
@@ -129,7 +130,7 @@ function ChangePasswordSection(props: {
         }}
         t={t}
       />
-      {errorKey !== null && <p className="form-error" role="alert">{t(errorKey)}</p>}
+      <FormError message={errorKey !== null ? t(errorKey) : null} className="form-error" />
       <div className="modal-foot">
         <p className="form-status-ok" role="status">
           {saved && errorKey === null ? t('toast.saved') : ''}
@@ -253,9 +254,9 @@ function ChangeEmailSection(props: {
 
   return (
     <form onSubmit={(e) => void submit(e)} noValidate>
-      <p className="section-title" style={{ margin: '0 0 10px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 10px' }}>
         {t('accountSettings.changeEmailTitle')}
-      </p>
+      </h3>
       <p className="field-hint" style={{ margin: '0 0 10px' }}>
         {smtpConfigured ? t('accountSettings.emailCodeHint') : t('accountSettings.emailNoSmtpHint')}
       </p>
@@ -321,15 +322,15 @@ function ChangeEmailSection(props: {
               {cooldown.seconds > 0 ? t('auth.resendCooldown', { n: cooldown.seconds }) : t('auth.sendCode')}
             </button>
           </div>
-          {codeHint !== null && (
-            <p className="login-hint" style={{ margin: '6px 0 0' }}>
-              {t(codeHint)}
-            </p>
-          )}
+          <StatusNotice
+            message={codeHint !== null ? t(codeHint) : null}
+            className="login-hint"
+            style={{ margin: '6px 0 0' }}
+          />
         </div>
       )}
 
-      {errorKey !== null && <p className="form-error" role="alert">{t(errorKey)}</p>}
+      <FormError message={errorKey !== null ? t(errorKey) : null} className="form-error" />
       <div className="modal-foot">
         <p className="form-status-ok" role="status">
           {saved && errorKey === null ? t('toast.saved') : ''}

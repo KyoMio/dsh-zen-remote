@@ -12,6 +12,7 @@ import {
 } from '../../client-data/settings-form.ts'
 import { WIZARD_RELAY_PROBE_ROUTE } from '../../client-data/wizard.ts'
 import type { NS } from '../locales.ts'
+import { useAnnouncer } from '../a11y/LiveRegion.tsx'
 import { PeerSuccess, RelayProbeChips, type HostedSuccessTicket } from './PeerSuccess.tsx'
 
 declare const __zrOfficialPairingOrigin: string
@@ -258,6 +259,7 @@ export function PeerOAuthPairing({
   const [authorizationUrl, setAuthorizationUrl] = useState('')
   const [userCode, setUserCode] = useState('')
   const [copiedCode, setCopiedCode] = useState(false)
+  const { announce, AnnouncerRegion } = useAnnouncer()
   const [account, setAccount] = useState('')
   const [networks, setNetworks] = useState<Network[]>([])
   const [selected, setSelected] = useState('')
@@ -782,6 +784,7 @@ export function PeerOAuthPairing({
                 onClick={() => {
                   void navigator.clipboard?.writeText(userCode).then(() => {
                     setCopiedCode(true)
+                    announce(t('wizard.peer.pairing.copiedCode'))
                     setTimeout(() => setCopiedCode(false), 1500)
                   }).catch(() => {})
                 }}
@@ -1047,6 +1050,7 @@ export function PeerOAuthPairing({
         onMintHostedTicket={onMintHostedTicket}
         disabled={disabled}
       />}
+      <AnnouncerRegion />
     </div>
   )
 }

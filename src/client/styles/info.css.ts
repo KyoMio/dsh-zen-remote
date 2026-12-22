@@ -203,12 +203,12 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     line-height: 1.2;
   }
   [data-mobile-nav="info-stat-label"] {
-    color: var(--dsw-alias-label-tertiary, rgba(0, 0, 0, .4));
+    color: var(--dsw-alias-label-tertiary, var(--zr-label-tertiary, #595f6b));
     font-size: 11px;
     line-height: 1.3;
   }
   [data-mobile-nav="info-stat-sub"] {
-    color: var(--dsw-alias-label-tertiary, rgba(0, 0, 0, .4));
+    color: var(--dsw-alias-label-tertiary, var(--zr-label-tertiary, #595f6b));
     font-size: 10px;
     line-height: 1.2;
   }
@@ -236,7 +236,7 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     line-height: 1.3;
   }
   [data-mobile-nav="info-remote-desc"] {
-    color: var(--dsw-alias-label-tertiary, rgba(0, 0, 0, .4));
+    color: var(--dsw-alias-label-tertiary, var(--zr-label-tertiary, #595f6b));
     font-size: 11px;
     line-height: 1.3;
   }
@@ -292,7 +292,7 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     padding: 8px 10px;
     border-radius: 10px;
     background: var(--dsw-alias-state-warn-bg, rgba(217, 119, 6, .12));
-    color: var(--dsw-alias-state-warn-primary, #d97706);
+    color: var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508));
     font-size: 12px;
     line-height: 1.4;
   }
@@ -328,8 +328,8 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     cursor: default;
   }
   [data-mobile-nav="info-action"][data-mobile-nav-danger] {
-    border-color: var(--dsw-alias-state-warn-primary, #d97706);
-    color: var(--dsw-alias-state-warn-primary, #d97706);
+    border-color: var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508));
+    color: var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508));
   }
 }
 `

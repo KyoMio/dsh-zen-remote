@@ -1,9 +1,11 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 import { IconCheckOutlineRegular, IconCloseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { NS } from '../locales.ts'
 import { SHARE_TURNS_PRESETS } from './fetch-share.ts'
+import { useFocusTrap } from '../a11y/useFocusTrap.ts'
+import { RadioGroup } from '../a11y/roving.tsx'
 
 /** Which range the user picked: everything, or the last N turns. */
 export type SharePreset = 'all' | number
@@ -115,6 +117,13 @@ const CONFIRM_STYLE: CSSProperties = {
 export function ShareRangeSheet({ busy, onConfirm, onClose, t }: ShareRangeSheetProps): ReactNode {
   const [preset, setPreset] = useState<SharePreset>('all')
   const [reduced] = useState(prefersReducedMotion)
+  const sheetRef = useRef<HTMLDivElement>(null)
+
+  useFocusTrap(sheetRef, {
+    active: true,
+    onEscape: onClose,
+    canEscape: !busy,
+  })
 
   const enter = reduced ? undefined : 'dsh-mobile-nav-sheet-up .22s var(--ds-ease-out, ease-in-out)'
   const fade = reduced ? undefined : 'dsh-mobile-nav-fade .18s var(--ds-ease-out, ease-in-out)'
@@ -123,22 +132,23 @@ export function ShareRangeSheet({ busy, onConfirm, onClose, t }: ShareRangeSheet
     { key: 'all', label: t('sharePickerAll'), value: 'all' },
     ...SHARE_TURNS_PRESETS.map((count) => ({ key: `last-${count}`, label: t('sharePickerLast', { count }), value: count })),
   ]
+  const valueToKey = (value: SharePreset): string => (value === 'all' ? 'all' : `last-${value}`)
 
   return (
     <div data-mobile-nav="share-range-layer" style={{ position: 'absolute', inset: 0, zIndex: 2 }}>
       <div
         data-mobile-nav="share-range-mask"
-        role="button"
-        tabIndex={-1}
-        aria-label={t('infoClose')}
-        onClick={onClose}
+        aria-hidden="true"
+        onClick={() => { if (!busy) onClose() }}
         style={fade === undefined ? MASK_STYLE : { ...MASK_STYLE, animation: fade }}
       />
       <div
+        ref={sheetRef}
         data-mobile-nav="share-range-sheet"
         role="dialog"
         aria-modal="true"
         aria-label={t('sharePickerTitle')}
+        tabIndex={-1}
         style={enter === undefined ? SHEET_STYLE : { ...SHEET_STYLE, animation: enter }}
       >
         <div style={HEAD_STYLE}>
@@ -148,34 +158,35 @@ export function ShareRangeSheet({ busy, onConfirm, onClose, t }: ShareRangeSheet
           </button>
         </div>
 
-        <div role="radiogroup" aria-label={t('sharePickerTitle')} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-          {options.map((option) => {
-            const selected = preset === option.value
-            return (
-              <button
-                key={option.key}
-                type="button"
-                role="radio"
-                aria-checked={selected}
-                disabled={busy}
-                data-selected={selected ? '' : undefined}
-                onClick={() => { setPreset(option.value) }}
-                style={{
-                  ...OPTION_BASE,
-                  background: selected ? 'var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06))' : 'transparent',
-                  fontWeight: selected ? 600 : 400,
-                }}
-              >
+        <RadioGroup
+          ariaLabel={t('sharePickerTitle')}
+          value={valueToKey(preset)}
+          orientation="vertical"
+          style={{ display: 'flex', flexDirection: 'column', gap: 2 }}
+          options={options.map((option) => ({
+            value: option.key,
+            disabled: busy,
+            style: {
+              ...OPTION_BASE,
+              background: preset === option.value ? 'var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06))' : 'transparent',
+              fontWeight: preset === option.value ? 600 : 400,
+            },
+            render: (selected: boolean) => (
+              <>
                 <span>{option.label}</span>
                 {selected && (
                   <span style={{ marginLeft: 'auto', display: 'inline-flex', color: 'var(--dsw-alias-label-primary, inherit)' }}>
                     <IconCheckOutlineRegular size={16} />
                   </span>
                 )}
-              </button>
-            )
-          })}
-        </div>
+              </>
+            ),
+          }))}
+          onChange={(nextKey) => {
+            const found = options.find((opt) => opt.key === nextKey)
+            if (found !== undefined) setPreset(found.value)
+          }}
+        />
 
         <button
           type="button"

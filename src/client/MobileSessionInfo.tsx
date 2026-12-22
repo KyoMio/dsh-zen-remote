@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useSafeId } from './a11y/useFocusTrap.ts'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import {
   IconArchiveOutlineRegular,
@@ -25,6 +26,8 @@ import { ShareCard } from './share/share-card.tsx'
 import type { ShareCardCopy } from './share/share-card.tsx'
 import { ShareRangeSheet } from './share/share-sheet.tsx'
 import type { SharePreset } from './share/share-sheet.tsx'
+import { useFocusTrap } from './a11y/useFocusTrap.ts'
+import { FormError } from './a11y/LiveRegion.tsx'
 
 /** Layer id for the info sheet, so Android back closes it before leaving the session. */
 const INFO_LAYER = 'session-info'
@@ -175,7 +178,7 @@ export function MobileSessionInfo({
   // T68: the description line's id, so the switch can name it for screen
   // readers (aria-describedby) — the line is the state explanation the
   // switch itself carries no visible text for.
-  const remoteDescId = useId()
+  const remoteDescId = useSafeId('zr-remote-desc')
 
   // T67: the shares table is subscribed ONLY while the sheet is open — a
   // subscription is what keeps the store's 30 s admin/shares poll running,
@@ -323,15 +326,18 @@ export function MobileSessionInfo({
       .catch(shareFailed)
   }, [shareData])
 
-  if (!open) return null
-
-  // Rewind rather than flip the flag — see the one-direction rule in
-  // history-nav.ts. Falls back to a plain close if the layer is gone (the
-  // sheet was opened before this wiring existed, or pushState is unavailable).
+  const infoSheetRef = useRef<HTMLDivElement>(null)
   const close = (): void => {
     if (hasLayer(INFO_LAYER)) popLayer(INFO_LAYER)
     else setOpen(false)
   }
+
+  useFocusTrap(infoSheetRef, {
+    active: open && !shareOpen,
+    onEscape: close,
+  })
+
+  if (!open) return null
 
   const run = async (action: () => Promise<void>): Promise<void> => {
     setBusy(true)
@@ -504,12 +510,10 @@ export function MobileSessionInfo({
     <div data-mobile-nav="info-layer">
       <div
         data-mobile-nav="info-mask"
-        role="button"
-        tabIndex={-1}
-        aria-label={t('infoClose')}
+        aria-hidden="true"
         onClick={close}
       />
-      <div data-mobile-nav="info-sheet" role="dialog" aria-modal="true">
+      <div ref={infoSheetRef} data-mobile-nav="info-sheet" role="dialog" aria-modal="true" aria-label={t('sessionInfo')} tabIndex={-1}>
         <div data-mobile-nav="info-head">
           {tabs.length > 1 && (
             // Deliberately NOT role="tablist"/role="tab": readViewTabs()
@@ -591,7 +595,10 @@ export function MobileSessionInfo({
           </div>
         )}
 
-        {error !== null && <div data-mobile-nav="info-error">{t('infoActionError', { message: error })}</div>}
+        <FormError
+          message={error !== null ? t('infoActionError', { message: error }) : null}
+          dataAttr={{ 'data-mobile-nav': 'info-error' }}
+        />
         {/* Degraded-outcome notice (review 07+08): same container metrics as
             the error row, but informational colors and no prefix template —
             the export itself succeeded, only the single-long-image form did

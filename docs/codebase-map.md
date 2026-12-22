@@ -64,6 +64,8 @@
 | `src/upstream-token.ts` | 上游浏览器认证 token URL 解析：兼容 DSH 移除 `authenticatedUrl` 后的 `webserver/entry-url` 事件 |
 | `src/restart-fields.ts` / `src/restart-watcher.ts` | 需重启字段的指纹监测，变化即重载插件行 |
 | `src/client/**` → `lib/client.js` | 浏览器半边（经 `dsh.client` 发现）：app 外壳、slot、样式、设置区块（`src/client/settings/`）、配对向导（`src/client/wizard/GatewayWizard.tsx` 与 `src/client/wizard/PeerOAuthPairing.tsx` 全入口 OAuth 水合门控及瞬态保盘重试）、远程部件（`remote-*` / `Remote*`）、`src/client/effects/legacy-gateway-prompt.ts`（桌面门前挂载的旧版 `0.1.0` 网关一次性引导弹窗） |
+| `src/client/a11y/useFocusTrap.ts`、`src/client/a11y/ModalDialog.tsx`、`src/client/a11y/LiveRegion.tsx`、`src/client/a11y/roving.tsx` | 浏览器端 WCAG 2.2 无障碍原语：对话框焦点捕获/Escape 关闭/焦点恢复（`useFocusTrap` / `ModalDialog`）、屏幕阅读器动态播报区（`LiveRegion` / `FormError` / `StatusNotice` / `useAnnouncer`）、以及自定义标签页/单选组键盘漫游焦点（`useRovingList` / `TabList` / `RadioGroup`） |
+| `src/client/FormField.tsx`、`src/client/RemoteBadgeIcon.tsx`、`src/client/styles/a11y-tokens.css.ts` | 浏览器端无障碍表单字段包装（自动关联 `label` / `aria-describedby` / `aria-invalid`）、非纯色状态形状徽标（圆点/三角/菱形）、以及统一焦点环/高对比度/最小 24px 触控目标 CSS token |
 | `src/client/DesktopOnboardingPill.tsx` | 桌面端首设 / 官方邀请迁移提示药丸入口（可关闭与暂缓，挂载到宿主顶栏槽位） |
 | `src/client/compat/conversation-header.ts` | 会话顶栏槽位选择器 `CONVERSATION_HEADER` 唯一来源，避免误选提问卡片（护栏 ③） |
 | `src/client/compat/host-contracts.ts` | 手机/PWA 依赖的宿主选择器与 DOM 契约单源（会话面板、旧触发器等），不含 React 与样式依赖 |

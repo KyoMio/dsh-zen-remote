@@ -23,6 +23,7 @@ import type {
   UiLocalState,
 } from '../store/console-store';
 import { adminErrorToKey } from './AdminView';
+import { FormField } from './FormField';
 
 export {
   buildAdvancedTuningPatch,
@@ -50,26 +51,30 @@ function TuningFieldInput<K extends string>(props: {
   const { t, spec, value, onChange } = props;
   const inputId = `admin-adv-${spec.key}`;
   return (
-    <div className="field">
-      <label className="field-label" htmlFor={inputId}>
-        {t(spec.labelKey)}
-      </label>
-      <input
-        id={inputId}
-        className="input input-narrow mono"
-        type="number"
-        required
-        min={spec.min}
-        max={spec.max}
-        step={spec.step}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-      />
-      <p className="field-hint">
-        {t(spec.hintKey)} · {t('admin.advRecommended', { v: spec.defaultValue })} ·{' '}
-        {t('admin.advRange', { min: spec.min, max: spec.max })}
-      </p>
-    </div>
+    <FormField
+      id={inputId}
+      label={t(spec.labelKey)}
+      hint={
+        <>
+          {t(spec.hintKey)} · {t('admin.advRecommended', { v: spec.defaultValue })} ·{' '}
+          {t('admin.advRange', { min: spec.min, max: spec.max })}
+        </>
+      }
+    >
+      {(controlProps) => (
+        <input
+          {...controlProps}
+          className="input input-narrow mono"
+          type="number"
+          required
+          min={spec.min}
+          max={spec.max}
+          step={spec.step}
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      )}
+    </FormField>
   );
 }
 
