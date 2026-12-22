@@ -68,6 +68,8 @@ export interface HostedDirectBridgeOptions {
   getStunServers?: () => string[]
   getIceServers?: () => HostedIceServer[]
   gatherTimeoutMs?: number
+  gatherSettleMs?: number
+  answerTimeoutMs?: number
   handshakeTimeoutMs?: number
   idleTimeoutMs?: number
   disconnectGraceMs?: number
@@ -82,6 +84,29 @@ const DEFAULT_IDLE_TIMEOUT_MS = 120_000
 const DEFAULT_DISCONNECT_GRACE_MS = 5_000
 const DEFAULT_MAX_SESSIONS = 16
 const DEFAULT_MAX_SESSIONS_PER_DEVICE = 2
+
+export type IceCandidateType = 'host' | 'srflx' | 'prflx' | 'relay'
+
+export const DEFAULT_ICE_GATHER_SETTLE_MS = 400
+export const DEFAULT_ICE_GATHER_MAX_MS = 2200
+export const DEFAULT_ICE_ANSWER_TIMEOUT_MS = 3500
+
+const ICE_CANDIDATE_TYPE_RE = /\btyp\s+(host|srflx|prflx|relay)\b/i
+const ICE_MDNS_HOST_RE = /\.local\b/i
+
+export function classifyIceCandidateType(candidate: string): IceCandidateType | null {
+  if (typeof candidate !== 'string' || candidate.length === 0) return null
+  const match = ICE_CANDIDATE_TYPE_RE.exec(candidate)
+  if (match && match[1]) {
+    return match[1].toLowerCase() as IceCandidateType
+  }
+  if (ICE_MDNS_HOST_RE.test(candidate)) return 'host'
+  return null
+}
+
+export function isRemoteIceCandidateType(type: IceCandidateType | null): boolean {
+  return type === 'srflx' || type === 'relay' || type === 'prflx'
+}
 
 function formatIceHost(host: string): string {
   return host.includes(':') ? `[${host}]` : host
@@ -151,8 +176,8 @@ export function resolveHostedIceServers(
 
 export const MAX_CHUNK_BYTES = 16 * 1024
 export const MAX_DC_MESSAGE_BYTES = 128 * 1024
-const COMPLETE_DRAIN_CAP_MS = 150
-const COMPLETE_DRAIN_DEBOUNCE_MS = 40
+export const COMPLETE_DRAIN_CAP_MS = 150
+export const COMPLETE_DRAIN_DEBOUNCE_MS = 40
 const MAX_WS_INBOUND_BYTES = 32 * 1024 * 1024
 const MAX_WS_OUTBOUND_BYTES = 64 * 1024 * 1024
 
@@ -551,21 +576,28 @@ export class HostedDirectBridge {
     let answerSdp: string | null = null
     let answerType = 'answer'
     let gathered = false
+    let candidateBudgetExpired = false
+
+    const maxGatherMs = this.opts.gatherTimeoutMs ?? DEFAULT_ICE_GATHER_MAX_MS
+    const settleMs = Math.min(this.opts.gatherSettleMs ?? DEFAULT_ICE_GATHER_SETTLE_MS, maxGatherMs)
+    const answerTimeoutMs = this.opts.answerTimeoutMs ?? Math.max(DEFAULT_ICE_ANSWER_TIMEOUT_MS, maxGatherMs)
 
     const gatherPromise = new Promise<void>((resolve) => {
       let settled = false
-      let gatherTimer: ReturnType<typeof setTimeout> | null = null
       let completeDrainTimer: ReturnType<typeof setTimeout> | null = null
       let completeDrainDeadline: number | null = null
-      const clearGatherTimer = () => {
-        if (gatherTimer === null) return
-        clearTimeout(gatherTimer)
-        gatherTimer = null
+      let settleTimer: ReturnType<typeof setTimeout> | null = null
+      const clearSettleTimer = () => {
+        if (settleTimer === null) return
+        clearTimeout(settleTimer)
+        settleTimer = null
       }
       const done = () => {
         if (settled) return
         settled = true
-        clearGatherTimer()
+        clearTimeout(maxGatherTimer)
+        clearTimeout(answerTimer)
+        clearSettleTimer()
         if (completeDrainTimer !== null) {
           clearTimeout(completeDrainTimer)
           completeDrainTimer = null
@@ -586,11 +618,29 @@ export class HostedDirectBridge {
         completeDrainTimer = setTimeout(done, delayMs)
         if (typeof completeDrainTimer.unref === 'function') completeDrainTimer.unref()
       }
+      const onCandidateBudgetExpired = () => {
+        if (settled || candidateBudgetExpired) return
+        candidateBudgetExpired = true
+        clearTimeout(maxGatherTimer)
+        clearSettleTimer()
+        if (answerSdp !== null) done()
+      }
+      const armSettleTimer = () => {
+        if (settled || gathered || candidateBudgetExpired || settleTimer !== null) return
+        settleTimer = setTimeout(onCandidateBudgetExpired, settleMs)
+        if (typeof settleTimer.unref === 'function') settleTimer.unref()
+      }
       const finishWhenReady = () => {
-        if (settled || answerSdp === null || !gathered) return
-        // Complete drain owns the deadline from here, so the gather timeout
-        // cannot cut off the trailing candidate debounce.
-        clearGatherTimer()
+        if (settled || answerSdp === null) return
+        if (!gathered) {
+          if (candidateBudgetExpired) done()
+          return
+        }
+        // The complete drain owns settlement from here: clear the adaptive,
+        // max-gather, and answer timers so they cannot cut it short.
+        clearTimeout(maxGatherTimer)
+        clearTimeout(answerTimer)
+        clearSettleTimer()
         const now = Date.now()
         if (completeDrainDeadline === null) {
           completeDrainDeadline = now + COMPLETE_DRAIN_CAP_MS
@@ -609,8 +659,12 @@ export class HostedDirectBridge {
           : Math.min(COMPLETE_DRAIN_DEBOUNCE_MS, remainingMs)
         scheduleCompleteDrain(delayMs)
       }
-      gatherTimer = setTimeout(done, this.opts.gatherTimeoutMs ?? 500)
-      if (typeof gatherTimer.unref === 'function') gatherTimer.unref()
+
+      const maxGatherTimer = setTimeout(onCandidateBudgetExpired, maxGatherMs)
+      if (typeof maxGatherTimer.unref === 'function') maxGatherTimer.unref()
+
+      const answerTimer = setTimeout(done, answerTimeoutMs)
+      if (typeof answerTimer.unref === 'function') answerTimer.unref()
 
       pc.onLocalDescription((sdp, type) => {
         try {
@@ -623,6 +677,9 @@ export class HostedDirectBridge {
         try {
           if (settled) return
           localCandidates.push({ candidate, mid })
+          if (isRemoteIceCandidateType(classifyIceCandidateType(candidate))) {
+            armSettleTimer()
+          }
           if (completeDrainDeadline !== null) finishWhenReady()
         } catch { /* ignore */ }
       })
@@ -682,12 +739,16 @@ export class HostedDirectBridge {
         })
         dc.onError((err) => {
           queueMicrotask(() => {
+            if (session.closed || session.dc !== dc) return
             this.opts.onLog?.(`datachannel error on session ${sessionId}: ${err}`)
             this.#closeSession(sessionId)
           })
         })
         dc.onClosed(() => {
-          queueMicrotask(() => this.#closeSession(sessionId))
+          queueMicrotask(() => {
+            if (session.closed || session.dc !== dc) return
+            this.#closeSession(sessionId)
+          })
         })
       } catch { /* ignore */ }
     })

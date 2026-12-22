@@ -298,6 +298,8 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
       relayAuthority,
       onRelayNat: (record) => hub.applyNatObservation(record),
       publicUrl: config.publicUrl,
+      ...(config.publicStunHost !== undefined ? { publicStunHost: config.publicStunHost } : {}),
+      ...(config.iceServers !== undefined ? { iceServers: config.iceServers } : {}),
       // GC-6a：只读运行态元信息（/admin/runtime 展示与安全告警）。UDP 两口取实际
       // 绑定值（bind 已完成）；HTTP listenPort 用配置值（port=0 内核分配时实际
       // 端口以 GatewayInstance.port 为准）；主密钥来源与 loadOrCreateMasterKey 的
