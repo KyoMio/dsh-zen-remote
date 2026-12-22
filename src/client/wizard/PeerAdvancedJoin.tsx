@@ -1,6 +1,7 @@
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 
 import { assembleInviteUri, isOfficialGatewayHost, parseInviteUri, type AssembleInviteErrorCode } from '../../peer/invite.ts'
+import { TabList, TabPanel } from '../a11y/roving.tsx'
 import type { NS } from '../locales.ts'
 import { WizardCard } from './WizardCard.tsx'
 
@@ -207,37 +208,27 @@ export function PeerAdvancedModal({
       </button>
     )}
   >
-    <div className="zr-wizard-cardTabs" role="tablist">
-      <button
-        type="button"
-        role="tab"
-        aria-selected={tab === 'advanced'}
-        className="zr-wizard-cardTab"
-        data-selected={tab === 'advanced'}
-        disabled={busy}
-        onClick={() => {
-          if (tab === 'advanced') return
+    <TabList
+      idPrefix="zr-wizard-peer-advanced"
+      ariaLabel={t('wizard.peer.advancedModalTitle')}
+      className="zr-wizard-cardTabs"
+      tabClassName="zr-wizard-cardTab"
+      disabled={busy}
+      value={tab}
+      tabs={[
+        { value: 'advanced', label: t('wizard.peer.advancedTabManual') },
+        { value: 'gateway', label: t('wizard.peer.advancedTabGateway') },
+      ]}
+      onChange={(nextTab) => {
+        if (nextTab === tab) return
+        if (nextTab === 'advanced') {
           onChange({ mode: 'advanced', gatewayAddress: '', networkId: '', joinKey: '' })
-        }}
-      >
-        {t('wizard.peer.advancedTabManual')}
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={tab === 'gateway'}
-        className="zr-wizard-cardTab"
-        data-selected={tab === 'gateway'}
-        disabled={busy}
-        onClick={() => {
-          if (tab === 'gateway') return
+        } else {
           onChange({ mode: 'gateway' })
-        }}
-      >
-        {t('wizard.peer.advancedTabGateway')}
-      </button>
-    </div>
-    <div className="zr-wizard-formStack">
+        }
+      }}
+    />
+    <TabPanel idPrefix="zr-wizard-peer-advanced" value={tab} className="zr-wizard-formStack">
       {tab === 'advanced' ? (
         <>
           <label className="zr-wizard-field">
@@ -371,6 +362,6 @@ export function PeerAdvancedModal({
       </label>
       {officialHostBlocked && renderOfficialGatewayBlock({ t, onSwitchToOfficialOAuth })}
       {error !== null && <p role="alert" className="zr-wizard-notice" data-tone="error">{errorCopy(error)}</p>}
-    </div>
+    </TabPanel>
   </WizardCard>
 }

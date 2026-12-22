@@ -29,6 +29,8 @@ export const ZH = {
   'app.loading': '加载中…',
   'a11y.skipToContent': '跳到主要内容',
   'a11y.authMode': '登录或注册',
+  'a11y.networkMenu': '切换网络',
+  'a11y.accountMenu': '账号菜单',
   'view.networks': '网络管理',
   'view.admin': '网关管理',
 
@@ -700,6 +702,8 @@ export const EN: Record<LocaleKey, string> = {
   'error.network': 'Cannot reach the gateway, please retry',
   'a11y.skipToContent': 'Skip to main content',
   'a11y.authMode': 'Sign in or sign up',
+  'a11y.networkMenu': 'Switch network',
+  'a11y.accountMenu': 'Account menu',
 
   'common.cancel': 'Cancel',
   'common.done': 'Done',
