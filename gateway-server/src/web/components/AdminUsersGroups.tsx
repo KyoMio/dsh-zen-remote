@@ -19,6 +19,7 @@ import type { LocaleKey, TranslateFn } from '../i18n/locales';
 import type { AdminUserRow, ConsoleClient, UiLocalState, UserGroup, UserRole } from '../store/console-store';
 import { adminErrorToKey, readLocale } from './AdminView';
 import { CheckIcon, CopyIcon, EditIcon, PlusIcon, TrashIcon, UsersIcon } from './Icons';
+import { FormField } from './FormField';
 import { FormError } from './LiveRegion';
 import { Modal } from './Modal';
 import { PasswordField } from './LoginView';
@@ -317,25 +318,27 @@ function CreateUserModal(props: {
             </div>
           )}
 
-          <div className="field">
-            <label className="field-label" htmlFor="admin-user-expiry">
-              {t('admin.expiryDate')}
-            </label>
-            <input
-              id="admin-user-expiry"
-              className="input"
-              type="date"
-              value={expiryDate}
-              onChange={(e) => setExpiryDate(e.target.value)}
-            />
-            <p className="field-hint">
-              {expiryDate === ''
+          <FormField
+            id="admin-user-expiry"
+            label={t('admin.expiryDate')}
+            hint={
+              expiryDate === ''
                 ? t('accountSettings.noExpiry')
                 : t('account.groupExpiryAt', {
                     date: expiryDate,
-                  })}
-            </p>
-          </div>
+                  })
+            }
+          >
+            {(fieldProps) => (
+              <input
+                {...fieldProps}
+                className="input"
+                type="date"
+                value={expiryDate}
+                onChange={(e) => setExpiryDate(e.target.value)}
+              />
+            )}
+          </FormField>
 
           <FormError>{errorKey !== null ? t(errorKey) : null}</FormError>
           <div className="modal-foot">
@@ -473,25 +476,27 @@ function EditUserModal(props: {
             </div>
           )}
 
-          <div className="field">
-            <label className="field-label" htmlFor="admin-edit-expiry">
-              {t('admin.expiryDate')}
-            </label>
-            <input
-              id="admin-edit-expiry"
-              className="input"
-              type="date"
-              value={expiryDate}
-              onChange={(e) => setExpiryDate(e.target.value)}
-            />
-            <p className="field-hint">
-              {expiryDate === ''
+          <FormField
+            id="admin-edit-expiry"
+            label={t('admin.expiryDate')}
+            hint={
+              expiryDate === ''
                 ? t('accountSettings.noExpiry')
                 : t('account.groupExpiryAt', {
                     date: expiryDate,
-                  })}
-            </p>
-          </div>
+                  })
+            }
+          >
+            {(fieldProps) => (
+              <input
+                {...fieldProps}
+                className="input"
+                type="date"
+                value={expiryDate}
+                onChange={(e) => setExpiryDate(e.target.value)}
+              />
+            )}
+          </FormField>
 
           <FormError>{errorKey !== null ? t(errorKey) : null}</FormError>
           <div className="modal-foot">
@@ -875,22 +880,24 @@ function GroupFormModal(props: {
             />
           </div>
 
-          <div className="field">
-            <label className="field-label" htmlFor="admin-group-code">
-              {t('admin.groupCode')}
-            </label>
-            <input
-              id="admin-group-code"
-              className="input mono"
-              type="text"
-              required
-              pattern="[a-z0-9][a-z0-9_-]{0,31}"
-              value={code}
-              disabled={editing}
-              onChange={(e) => setCode(e.target.value.toLowerCase())}
-            />
-            {editing && <p className="field-hint">{t('admin.groupCodeImmutable')}</p>}
-          </div>
+          <FormField
+            id="admin-group-code"
+            label={t('admin.groupCode')}
+            hint={editing ? t('admin.groupCodeImmutable') : undefined}
+          >
+            {(fieldProps) => (
+              <input
+                {...fieldProps}
+                className="input mono"
+                type="text"
+                required
+                pattern="[a-z0-9][a-z0-9_-]{0,31}"
+                value={code}
+                disabled={editing}
+                onChange={(e) => setCode(e.target.value.toLowerCase())}
+              />
+            )}
+          </FormField>
 
           <div className="setting-row">
             <span id="admin-group-default-label">{t('admin.isDefaultGroup')}</span>
@@ -974,43 +981,45 @@ function GroupFormModal(props: {
             <p className="field-hint">{t('admin.relayDirectHint')}</p>
           </div>
 
-          <div className="field">
-            <label className="field-label" htmlFor="admin-group-quota">
-              {t('admin.monthlyQuotaGb')}
-            </label>
-            <div className="setting-row" style={{ justifyContent: 'flex-start', gap: 12 }}>
-              <label className="radio-row">
+          <FormField
+            id="admin-group-quota"
+            label={t('admin.monthlyQuotaGb')}
+            hint={t('admin.quotaThrottleNote')}
+          >
+            {(fieldProps) => (
+              <div className="setting-row" style={{ justifyContent: 'flex-start', gap: 12 }}>
+                <label className="radio-row">
+                  <input
+                    type="checkbox"
+                    checked={!quotaLimited}
+                    onChange={(e) => setQuotaLimited(!e.target.checked)}
+                  />
+                  {t('common.unlimited')}
+                </label>
                 <input
-                  type="checkbox"
-                  checked={!quotaLimited}
-                  onChange={(e) => setQuotaLimited(!e.target.checked)}
+                  {...fieldProps}
+                  className="input input-narrow mono"
+                  type="number"
+                  required={quotaLimited}
+                  min={1}
+                  step={1}
+                  disabled={!quotaLimited}
+                  value={quotaLimited ? quotaValue : ''}
+                  onChange={(e) => setQuotaValue(e.target.value)}
                 />
-                {t('common.unlimited')}
-              </label>
-              <input
-                id="admin-group-quota"
-                className="input input-narrow mono"
-                type="number"
-                required={quotaLimited}
-                min={1}
-                step={1}
-                disabled={!quotaLimited}
-                value={quotaLimited ? quotaValue : ''}
-                onChange={(e) => setQuotaValue(e.target.value)}
-              />
-              <select
-                className="input input-narrow"
-                aria-label={t('admin.monthlyQuotaGb')}
-                disabled={!quotaLimited}
-                value={quotaUnit}
-                onChange={(e) => setQuotaUnit(e.target.value === 'MB' ? 'MB' : 'GB')}
-              >
-                <option value="MB">MB</option>
-                <option value="GB">GB</option>
-              </select>
-            </div>
-            <p className="field-hint">{t('admin.quotaThrottleNote')}</p>
-          </div>
+                <select
+                  className="input input-narrow"
+                  aria-label={t('admin.monthlyQuotaUnit')}
+                  disabled={!quotaLimited}
+                  value={quotaUnit}
+                  onChange={(e) => setQuotaUnit(e.target.value === 'MB' ? 'MB' : 'GB')}
+                >
+                  <option value="MB">MB</option>
+                  <option value="GB">GB</option>
+                </select>
+              </div>
+            )}
+          </FormField>
 
           <FormError>{errorKey !== null ? t(errorKey) : null}</FormError>
           <div className="modal-foot">
@@ -1107,9 +1116,10 @@ function GroupsPanel(props: AdminUsersGroupsProps) {
                   </div>
                 </dl>
                 <div className="group-card-foot">
-                  <span className="dot-row" title={String(group.userCount)}>
+                  <span className="dot-row" title={`${group.userCount} ${t('admin.groupUsersUnit')}`}>
                     <UsersIcon size={12} />
                     <span className="mono">{group.userCount}</span>
+                    <span className="sr-only"> {t('admin.groupUsersUnit')}</span>
                   </span>
                   <div className="group-actions">
                     <button type="button" className="btn" onClick={() => setDialog({ kind: 'edit', group })}>

@@ -1274,6 +1274,9 @@ test('wizard consolidates secondary switches into Advanced Options modal and avo
       useSyncExternalStore(_sub, getSnapshot) {
         return getSnapshot()
       },
+      useId() {
+        return `:r${hookIdx++}:`
+      },
     },
     'react/jsx-runtime': {
       jsx: (type, props) => ({ type, props }),
@@ -1522,6 +1525,9 @@ function createComponentHarness(t, opts) {
       useSyncExternalStore(_sub, getSnapshot) {
         return getSnapshot()
       },
+      useId() {
+        return `:r${idSeq++}:`
+      },
     },
     'react/jsx-runtime': {
       jsx: (type, props) => ({ type, props }),
@@ -1559,6 +1565,9 @@ function createComponentHarness(t, opts) {
       for (const child of node) collectNodes(child, predicate, out)
       return out
     }
+    if (typeof node.type === 'function' && node.type.name === 'FormField') {
+      return collectNodes(node.type(node.props), predicate, out)
+    }
     if (predicate(node)) out.push(node)
     if (node.props?.children !== undefined) collectNodes(node.props.children, predicate, out)
     return out
@@ -1566,13 +1575,18 @@ function createComponentHarness(t, opts) {
   const textOf = (node) => {
     if (typeof node === 'string' || typeof node === 'number') return String(node)
     if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object' && typeof node.type === 'function' && node.type.name === 'FormField') {
+      return textOf(node.type(node.props))
+    }
     if (node && typeof node === 'object' && node.props?.children !== undefined) return textOf(node.props.children)
     return ''
   }
 
+  let idSeq = 0
   let tree = null
   const renderCycle = () => {
     hookIdx = 0
+    idSeq = 0
     dirty = false
     tree = opts.render(mod)
     for (let i = 0; i < effects.length; i++) {

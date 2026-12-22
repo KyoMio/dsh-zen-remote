@@ -15,7 +15,7 @@ import { IconChevronLeftOutlineRegular, IconInfoOutlineRegular, IconPanelLeftOut
 import type { SessionId, UseJobs } from './compat/types.ts'
 import { NS } from './locales.ts'
 import { GO_HOME_EVENT, SESSION_INFO_EVENT } from './nav-store.ts'
-import { BETTER_TOGGLE, readSidebarTarget, toggleSidebarTarget } from './sidebar-panels.ts'
+import { BETTER_TOGGLE, betterSidebarOpen, officialSidebarOpen, readSidebarTarget, toggleSidebarTarget } from './sidebar-panels.ts'
 import type { SidebarTarget } from './sidebar-panels.ts'
 
 /*
@@ -273,7 +273,7 @@ export function MobileHeaderActions({
         <button
           type="button"
           data-mobile-nav="header-viewrow"
-          aria-label={t('switchView')}
+          aria-label={`${active.label} - ${t('switchView')}`}
           onClick={() => tabs.find((tab) => !tab.active)?.el.click()}
         >
           <span data-mobile-nav="header-viewrow-label">{active.label}</span>
@@ -424,6 +424,69 @@ export function MobileHeaderUtilities({ t }: MobileHeaderUtilitiesProps) {
   // either. The close pill above keeps its own better-sidebar CSS :has()
   // gate, unchanged.
   const sidebar = useSidebarTarget()
+  const [infoOpen, setInfoOpen] = useState(() =>
+    typeof document !== 'undefined' && typeof document.querySelector === 'function'
+      ? document.querySelector('[data-mobile-nav="info-sheet"]') !== null
+      : false,
+  )
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    sidebar === 'official' ? officialSidebarOpen() : sidebar === 'better' ? betterSidebarOpen() : false,
+  )
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return
+    const narrow = window.matchMedia('(max-width: 1023px)')
+    let observer: MutationObserver | null = null
+    let rafId: number | null = null
+    const sync = (): void => {
+      setInfoOpen(document.querySelector('[data-mobile-nav="info-sheet"]') !== null)
+      setSidebarOpen(
+        sidebar === 'official' ? officialSidebarOpen() : sidebar === 'better' ? betterSidebarOpen() : false,
+      )
+    }
+    const cancelScheduled = (): void => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+      }
+      rafId = null
+    }
+    const scheduleSync = (): void => {
+      if (typeof requestAnimationFrame !== 'function') {
+        sync()
+        return
+      }
+      if (rafId !== null) return
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        sync()
+      })
+    }
+    const disconnect = (): void => {
+      observer?.disconnect()
+      observer = null
+      cancelScheduled()
+    }
+    const apply = (): void => {
+      disconnect()
+      if (!narrow.matches) return
+      sync()
+      if (typeof MutationObserver !== 'function' || document.body === null || document.body === undefined) return
+      observer = new MutationObserver(scheduleSync)
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-sidebar-right-open', 'class'],
+      })
+    }
+    apply()
+    narrow.addEventListener('change', apply)
+    return () => {
+      narrow.removeEventListener('change', apply)
+      disconnect()
+    }
+  }, [sidebar])
 
   return (
     <>
@@ -431,6 +494,7 @@ export function MobileHeaderUtilities({ t }: MobileHeaderUtilitiesProps) {
         type="button"
         data-mobile-nav="header-info"
         aria-label={t('sessionInfo')}
+        aria-expanded={infoOpen}
         title={t('sessionInfo')}
         onClick={() => window.dispatchEvent(new CustomEvent(SESSION_INFO_EVENT))}
       >
@@ -441,6 +505,7 @@ export function MobileHeaderUtilities({ t }: MobileHeaderUtilitiesProps) {
         data-mobile-nav="header-workbench"
         data-sidebar-target={sidebar}
         aria-label={t(sidebar === 'better' ? 'workbench' : 'sidebar')}
+        aria-expanded={sidebarOpen}
         title={t(sidebar === 'better' ? 'workbench' : 'sidebar')}
         onClick={() => { toggleSidebarTarget(sidebar) }}
       >

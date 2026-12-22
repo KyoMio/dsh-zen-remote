@@ -18,6 +18,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { Switch } from '@deepseek-ai/dsh-client-ui-primitives'
+import { FormField } from '../FormField.tsx'
 import { RadioGroup, TabList, TabPanel, useRovingList } from '../a11y/roving.tsx'
 import { REMOTE_STATUS_ROUTE } from '../../client-data/remote-status.ts'
 import type {
@@ -5407,48 +5408,56 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                     </div>
                     <div className="zr-wizard-advGroupCard">
                       <div className="zr-wizard-advItem" data-disabled={idleHoursState.locked ? 'true' : undefined}>
-                        <div className="zr-wizard-bridgeMeta">
-                          <label className="zr-wizard-lightName" htmlFor="zr-wizard-idleHours">{t('settings.fieldIdleHours')}</label>
-                          <div className="zr-wizard-advControlRow">
-                            <input
-                              id="zr-wizard-idleHours"
-                              type="text"
-                              inputMode="decimal"
-                              className="zr-wizard-input zr-wizard-advInput"
-                              aria-label={t('settings.fieldIdleHours')}
-                              data-invalid={idleHoursInvalid ? 'true' : undefined}
-                              disabled={disabled || idleHoursState.locked || advBusyField === 'idleHours'}
-                              value={idleHoursDraft}
-                              onChange={(event) => {
-                                const nextText = event.currentTarget.value
-                                setIdleHoursDraft(nextText)
-                                setIdleHoursInvalid(IDLE_HOURS_FIELD_SPEC.parse(nextText) === undefined)
-                              }}
-                              onKeyDown={(event) => {
-                                if (event.key === 'Enter') {
-                                  event.preventDefault()
-                                  void commitNumericField('idleHours', idleHoursDraft)
-                                }
-                              }}
-                              onBlur={() => { void commitNumericField('idleHours', idleHoursDraft) }}
-                            />
-                            {idleHoursDirty ? (
-                              <button
-                                type="button"
-                                className="zr-wizard-btn"
-                                disabled={disabled || idleHoursState.locked || advBusyField !== null}
-                                onMouseDown={(event) => event.preventDefault()}
-                                onClick={() => { void commitNumericField('idleHours', idleHoursDraft) }}
-                              >
-                                {advBusyField === 'idleHours' ? t('settings.saving') : t('settings.save')}
-                              </button>
-                            ) : null}
-                          </div>
-                          {idleHoursInvalid ? (
-                            <p className="zr-wizard-advError" data-invalid="true">{t('settings.invalidHours')}</p>
-                          ) : null}
-                          <span className="zr-wizard-hint">{t('settings.fieldIdleHoursHint')}</span>
-                        </div>
+                        <FormField
+                          id="zr-wizard-idleHours"
+                          className="zr-wizard-bridgeMeta"
+                          label={t('settings.fieldIdleHours')}
+                          labelClassName="zr-wizard-lightName"
+                          hint={t('settings.fieldIdleHoursHint')}
+                          hintClassName="zr-wizard-hint"
+                          hintAs="span"
+                          error={idleHoursInvalid ? t('settings.invalidHours') : undefined}
+                          errorClassName="zr-wizard-advError"
+                          invalid={idleHoursInvalid}
+                        >
+                          {(fieldProps) => (
+                            <div className="zr-wizard-advControlRow">
+                              <input
+                                {...fieldProps}
+                                type="text"
+                                inputMode="decimal"
+                                className="zr-wizard-input zr-wizard-advInput"
+                                aria-label={t('settings.fieldIdleHours')}
+                                data-invalid={idleHoursInvalid ? 'true' : undefined}
+                                disabled={disabled || idleHoursState.locked || advBusyField === 'idleHours'}
+                                value={idleHoursDraft}
+                                onChange={(event) => {
+                                  const nextText = event.currentTarget.value
+                                  setIdleHoursDraft(nextText)
+                                  setIdleHoursInvalid(IDLE_HOURS_FIELD_SPEC.parse(nextText) === undefined)
+                                }}
+                                onKeyDown={(event) => {
+                                  if (event.key === 'Enter') {
+                                    event.preventDefault()
+                                    void commitNumericField('idleHours', idleHoursDraft)
+                                  }
+                                }}
+                                onBlur={() => { void commitNumericField('idleHours', idleHoursDraft) }}
+                              />
+                              {idleHoursDirty ? (
+                                <button
+                                  type="button"
+                                  className="zr-wizard-btn"
+                                  disabled={disabled || idleHoursState.locked || advBusyField !== null}
+                                  onMouseDown={(event) => event.preventDefault()}
+                                  onClick={() => { void commitNumericField('idleHours', idleHoursDraft) }}
+                                >
+                                  {advBusyField === 'idleHours' ? t('settings.saving') : t('settings.save')}
+                                </button>
+                              ) : null}
+                            </div>
+                          )}
+                        </FormField>
                         {modalFieldMeta('idleHours')}
                       </div>
 
@@ -5554,72 +5563,88 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       ))}
 
                       <div className="zr-wizard-advItem" data-disabled={pushDebounceState.locked ? 'true' : undefined}>
-                        <div className="zr-wizard-bridgeMeta">
-                          <label className="zr-wizard-lightName" htmlFor="zr-wizard-pushDebounceMs">{t('settings.fieldPushDebounceMs')}</label>
-                          <div className="zr-wizard-advControlRow">
-                            <input
-                              id="zr-wizard-pushDebounceMs"
-                              type="text"
-                              inputMode="numeric"
-                              className="zr-wizard-input zr-wizard-advInput"
-                              aria-label={t('settings.fieldPushDebounceMs')}
-                              data-invalid={pushDebounceInvalid ? 'true' : undefined}
-                              disabled={disabled || pushDebounceState.locked || advBusyField === 'pushDebounceMs'}
-                              value={pushDebounceDraft}
-                              onChange={(event) => {
-                                const nextText = event.currentTarget.value
-                                setPushDebounceDraft(nextText)
-                                setPushDebounceInvalid(PUSH_DEBOUNCE_FIELD_SPEC.parse(nextText) === undefined)
-                              }}
-                              onKeyDown={(event) => {
-                                if (event.key === 'Enter') {
-                                  event.preventDefault()
-                                  void commitNumericField('pushDebounceMs', pushDebounceDraft)
-                                }
-                              }}
-                              onBlur={() => { void commitNumericField('pushDebounceMs', pushDebounceDraft) }}
-                            />
-                            {pushDebounceDirty ? (
-                              <button
-                                type="button"
-                                className="zr-wizard-btn"
-                                disabled={disabled || pushDebounceState.locked || advBusyField !== null}
-                                onMouseDown={(event) => event.preventDefault()}
-                                onClick={() => { void commitNumericField('pushDebounceMs', pushDebounceDraft) }}
-                              >
-                                {advBusyField === 'pushDebounceMs' ? t('settings.saving') : t('settings.save')}
-                              </button>
-                            ) : null}
-                          </div>
-                          {pushDebounceInvalid ? (
-                            <p className="zr-wizard-advError" data-invalid="true">{t('settings.invalidNonNegativeInt')}</p>
-                          ) : null}
-                          <span className="zr-wizard-hint">{t('settings.fieldPushDebounceMsHint')}</span>
-                        </div>
+                        <FormField
+                          id="zr-wizard-pushDebounceMs"
+                          className="zr-wizard-bridgeMeta"
+                          label={t('settings.fieldPushDebounceMs')}
+                          labelClassName="zr-wizard-lightName"
+                          hint={t('settings.fieldPushDebounceMsHint')}
+                          hintClassName="zr-wizard-hint"
+                          hintAs="span"
+                          error={pushDebounceInvalid ? t('settings.invalidNonNegativeInt') : undefined}
+                          errorClassName="zr-wizard-advError"
+                          invalid={pushDebounceInvalid}
+                        >
+                          {(fieldProps) => (
+                            <div className="zr-wizard-advControlRow">
+                              <input
+                                {...fieldProps}
+                                type="text"
+                                inputMode="numeric"
+                                className="zr-wizard-input zr-wizard-advInput"
+                                aria-label={t('settings.fieldPushDebounceMs')}
+                                data-invalid={pushDebounceInvalid ? 'true' : undefined}
+                                disabled={disabled || pushDebounceState.locked || advBusyField === 'pushDebounceMs'}
+                                value={pushDebounceDraft}
+                                onChange={(event) => {
+                                  const nextText = event.currentTarget.value
+                                  setPushDebounceDraft(nextText)
+                                  setPushDebounceInvalid(PUSH_DEBOUNCE_FIELD_SPEC.parse(nextText) === undefined)
+                                }}
+                                onKeyDown={(event) => {
+                                  if (event.key === 'Enter') {
+                                    event.preventDefault()
+                                    void commitNumericField('pushDebounceMs', pushDebounceDraft)
+                                  }
+                                }}
+                                onBlur={() => { void commitNumericField('pushDebounceMs', pushDebounceDraft) }}
+                              />
+                              {pushDebounceDirty ? (
+                                <button
+                                  type="button"
+                                  className="zr-wizard-btn"
+                                  disabled={disabled || pushDebounceState.locked || advBusyField !== null}
+                                  onMouseDown={(event) => event.preventDefault()}
+                                  onClick={() => { void commitNumericField('pushDebounceMs', pushDebounceDraft) }}
+                                >
+                                  {advBusyField === 'pushDebounceMs' ? t('settings.saving') : t('settings.save')}
+                                </button>
+                              ) : null}
+                            </div>
+                          )}
+                        </FormField>
                         {modalFieldMeta('pushDebounceMs')}
                       </div>
 
                       <div className="zr-wizard-advItem" data-disabled={langState.locked ? 'true' : undefined}>
-                        <div className="zr-wizard-bridgeMeta">
-                          <label className="zr-wizard-lightName" htmlFor="zr-wizard-lang">{t('settings.fieldLang')}</label>
-                          <div className="zr-wizard-advControlRow">
-                            <select
-                              id="zr-wizard-lang"
-                              className="zr-wizard-advSelect"
-                              aria-label={t('settings.fieldLang')}
-                              disabled={disabled || langState.locked || advBusyField !== null}
-                              value={langState.value}
-                              onChange={(event) => { void saveModalSelect('lang', event.currentTarget.value) }}
-                            >
-                              {PUSH_LANG_OPTIONS.map((option) => (
-                                <option key={option} value={option}>
-                                  {option === 'auto' ? t('settings.langAuto') : option === 'zh' ? t('settings.langZh') : t('settings.langEn')}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                          <span className="zr-wizard-hint">{t('settings.fieldLangHint')}</span>
-                        </div>
+                        <FormField
+                          id="zr-wizard-lang"
+                          className="zr-wizard-bridgeMeta"
+                          label={t('settings.fieldLang')}
+                          labelClassName="zr-wizard-lightName"
+                          hint={t('settings.fieldLangHint')}
+                          hintClassName="zr-wizard-hint"
+                          hintAs="span"
+                        >
+                          {(fieldProps) => (
+                            <div className="zr-wizard-advControlRow">
+                              <select
+                                {...fieldProps}
+                                className="zr-wizard-advSelect"
+                                aria-label={t('settings.fieldLang')}
+                                disabled={disabled || langState.locked || advBusyField !== null}
+                                value={langState.value}
+                                onChange={(event) => { void saveModalSelect('lang', event.currentTarget.value) }}
+                              >
+                                {PUSH_LANG_OPTIONS.map((option) => (
+                                  <option key={option} value={option}>
+                                    {option === 'auto' ? t('settings.langAuto') : option === 'zh' ? t('settings.langZh') : t('settings.langEn')}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                        </FormField>
                         {modalFieldMeta('lang')}
                       </div>
                     </div>

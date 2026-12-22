@@ -31,6 +31,7 @@ import type {
 import { adminErrorToKey, readLocale } from './AdminView';
 import type { LocaleKey, TranslateFn } from '../i18n/locales';
 import { EyeIcon, EyeOffIcon } from './Icons';
+import { FormField } from './FormField';
 import { Modal } from './Modal';
 import { OneTimeSecret } from './AdminUsersGroups';
 
@@ -119,32 +120,40 @@ export function HotConfigForm(props: {
       }}
     >
       <div className="modal-body">
-        <div className="field">
-          <label className="field-label" htmlFor="admin-public-url" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            {t('admin.publicUrl')}
-            {/* env 覆盖只读提示：当前生效值来自环境变量，控制台留空即回退该值 */}
-            {settings.publicUrl === null && runtime?.publicUrlSource === 'env' && (
-              <span className="badge">{t('admin.masterKeyFromEnv')}</span>
-            )}
-          </label>
-          <input
-            id="admin-public-url"
-            className="input mono"
-            type="url"
-            spellCheck={false}
-            autoCapitalize="none"
-            placeholder="https://gw.example.com"
-            value={publicUrlDraft}
-            onChange={(e) => {
-              setPublicUrlDraft(e.target.value);
-              setSaved(false);
-            }}
-          />
-          <p className="field-hint">{t('admin.publicUrlHint')}</p>
-          {settings.publicUrl === null && runtime !== null && (
-            <p className="field-hint">{t('admin.publicUrlFallback', { url: runtime.publicUrlEffective === '' ? '—' : runtime.publicUrlEffective })}</p>
+        <FormField
+          id="admin-public-url"
+          label={
+            <>
+              {t('admin.publicUrl')}
+              {settings.publicUrl === null && runtime?.publicUrlSource === 'env' && (
+                <span className="badge">{t('admin.masterKeyFromEnv')}</span>
+              )}
+            </>
+          }
+          labelStyle={{ display: 'flex', alignItems: 'center', gap: 6 }}
+          hints={[
+            t('admin.publicUrlHint'),
+            settings.publicUrl === null && runtime !== null
+              ? t('admin.publicUrlFallback', { url: runtime.publicUrlEffective === '' ? '—' : runtime.publicUrlEffective })
+              : null,
+          ]}
+        >
+          {(fieldProps) => (
+            <input
+              {...fieldProps}
+              className="input mono"
+              type="url"
+              spellCheck={false}
+              autoCapitalize="none"
+              placeholder="https://gw.example.com"
+              value={publicUrlDraft}
+              onChange={(e) => {
+                setPublicUrlDraft(e.target.value);
+                setSaved(false);
+              }}
+            />
           )}
-        </div>
+        </FormField>
 
         <div className="setting-row">
           <span id="admin-allow-signup-label">{t('admin.allowSignup')}</span>
@@ -188,48 +197,46 @@ export function HotConfigForm(props: {
         )}
 
         {groups.length > 0 && (
-          <div className="field">
-            <label className="field-label" htmlFor="admin-default-group">
-              {t('admin.newUserDefaultGroup')}
-            </label>
-            <select
-              id="admin-default-group"
-              className="input"
-              value={defaultGroupId}
-              onChange={(e) => {
-                setDefaultGroupId(e.target.value);
-                setSaved(false);
-              }}
-            >
-              {groups.map((group) => (
-                <option key={group.id} value={group.id}>
-                  {group.name}
-                  {group.isDefault ? ` · ${t('admin.defaultGroupTag')}` : ''}
-                </option>
-              ))}
-            </select>
-          </div>
+          <FormField id="admin-default-group" label={t('admin.newUserDefaultGroup')}>
+            {(fieldProps) => (
+              <select
+                {...fieldProps}
+                className="input"
+                value={defaultGroupId}
+                onChange={(e) => {
+                  setDefaultGroupId(e.target.value);
+                  setSaved(false);
+                }}
+              >
+                {groups.map((group) => (
+                  <option key={group.id} value={group.id}>
+                    {group.name}
+                    {group.isDefault ? ` · ${t('admin.defaultGroupTag')}` : ''}
+                  </option>
+                ))}
+              </select>
+            )}
+          </FormField>
         )}
 
-        <div className="field">
-          <label className="field-label" htmlFor="admin-session-ttl">
-            {t('admin.sessionTtlDays')}
-          </label>
-          <input
-            id="admin-session-ttl"
-            className="input input-narrow mono"
-            type="number"
-            required
-            min={1}
-            max={90}
-            step={1}
-            value={ttlDraft}
-            onChange={(e) => {
-              setTtlDraft(e.target.value);
-              setSaved(false);
-            }}
-          />
-        </div>
+        <FormField id="admin-session-ttl" label={t('admin.sessionTtlDays')}>
+          {(fieldProps) => (
+            <input
+              {...fieldProps}
+              className="input input-narrow mono"
+              type="number"
+              required
+              min={1}
+              max={90}
+              step={1}
+              value={ttlDraft}
+              onChange={(e) => {
+                setTtlDraft(e.target.value);
+                setSaved(false);
+              }}
+            />
+          )}
+        </FormField>
 
         <FormError>{errorKey !== null ? t(errorKey) : null}</FormError>
         <div className="modal-foot">
@@ -395,50 +402,52 @@ function SmtpForm(props: {
               }}
             />
           </div>
-          <div className="field">
-            <label className="field-label" htmlFor="admin-smtp-password">
-              {t('admin.smtpPassword')}
-            </label>
-            <div style={{ position: 'relative' }}>
-              <input
-                id="admin-smtp-password"
-                className="input"
-                type={passwordVisible ? 'text' : 'password'}
-                autoComplete="new-password"
-                placeholder={smtp.hasPassword ? t('admin.smtpPasswordKeep') : undefined}
-                value={password}
-                onChange={(e) => {
-                  setPassword(e.target.value);
-                  setSaved(false);
-                }}
-                style={{ paddingRight: 36 }}
-              />
-              <button
-                type="button"
-                aria-pressed={passwordVisible}
-                aria-label={passwordVisible ? t('auth.passwordHide') : t('auth.passwordShow')}
-                title={passwordVisible ? t('auth.passwordHide') : t('auth.passwordShow')}
-                onClick={() => setPasswordVisible((v) => !v)}
-                style={{
-                  position: 'absolute',
-                  right: 3,
-                  top: 3,
-                  width: 28,
-                  height: 28,
-                  padding: 0,
-                  border: 'none',
-                  background: 'none',
-                  color: 'var(--ink-3)',
-                  cursor: 'pointer',
-                  display: 'grid',
-                  placeItems: 'center',
-                }}
-              >
-                {passwordVisible ? <EyeOffIcon /> : <EyeIcon />}
-              </button>
-            </div>
-            {smtp.hasPassword && <p className="field-hint">{t('admin.smtpPasswordKeep')}</p>}
-          </div>
+          <FormField
+            id="admin-smtp-password"
+            label={t('admin.smtpPassword')}
+            hint={smtp.hasPassword ? t('admin.smtpPasswordKeep') : undefined}
+          >
+            {(fieldProps) => (
+              <div style={{ position: 'relative' }}>
+                <input
+                  {...fieldProps}
+                  className="input"
+                  type={passwordVisible ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  placeholder={smtp.hasPassword ? t('admin.smtpPasswordKeep') : undefined}
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    setSaved(false);
+                  }}
+                  style={{ paddingRight: 36 }}
+                />
+                <button
+                  type="button"
+                  aria-pressed={passwordVisible}
+                  aria-label={t('auth.passwordShow')}
+                  title={t('auth.passwordShow')}
+                  onClick={() => setPasswordVisible((v) => !v)}
+                  style={{
+                    position: 'absolute',
+                    right: 3,
+                    top: 3,
+                    width: 28,
+                    height: 28,
+                    padding: 0,
+                    border: 'none',
+                    background: 'none',
+                    color: 'var(--ink-3)',
+                    cursor: 'pointer',
+                    display: 'grid',
+                    placeItems: 'center',
+                  }}
+                >
+                  {passwordVisible ? <EyeOffIcon /> : <EyeIcon />}
+                </button>
+              </div>
+            )}
+          </FormField>
         </div>
 
         <div className="field-grid">

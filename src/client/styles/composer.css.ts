@@ -99,6 +99,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      every host and the phone composer was left with no attach affordance at
      all. The official "+" command menu keeps its seat right next to it, where
      the two "insert something" affordances read as one cluster. */
+  ${ROW} [data-mobile-nav="attach-wrap"],
   ${ROW} [data-mobile-nav="attach"] {
     order: 1 !important;
   }
@@ -990,6 +991,12 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
 
   /* --- 9. the attachment button (S7; its file input is hidden at the top of
      this file, at every width) --- */
+  [data-mobile-nav="attach-wrap"] {
+    position: relative;
+    flex: none !important;
+    display: inline-flex !important;
+    align-items: center !important;
+  }
   [data-mobile-nav="attach"] {
     position: relative;
     width: 28px !important;
@@ -1041,16 +1048,37 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     left: 0;
     z-index: 2;
     max-width: 62vw;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     padding: 5px 8px;
     border-radius: 8px;
     font-size: 12px;
     line-height: 1.3;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
     background: var(--dsw-alias-bg-layer-2, rgba(0, 0, 0, .82));
     color: var(--dsw-alias-label-primary, #fff);
     box-shadow: 0 2px 8px rgba(0, 0, 0, .24);
+  }
+  [data-mobile-nav="attach-error-text"] {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  [data-mobile-nav="attach-error-dismiss"] {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    min-height: 24px;
+    border: none;
+    background: transparent;
+    color: inherit;
+    padding: 0;
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    touch-action: manipulation;
   }
 
   /* --- 9. home-indicator clearance (S4.1, 2026-08-17) ---
@@ -1094,6 +1122,9 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
 @media (min-width: 768px) {
   [data-mobile-nav="attach"],
   [data-mobile-nav="attach-chips"] {
+    display: none !important;
+  }
+  [data-mobile-nav="attach-wrap"] {
     display: none !important;
   }
 }

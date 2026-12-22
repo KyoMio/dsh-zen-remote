@@ -236,8 +236,14 @@ export function SharePreview({ useSessions, t }: SharePreviewProps) {
         <StatusNotice as="span" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
           {exportNote}
         </StatusNotice>
-        <button type="button" style={CLOSE_STYLE} onClick={() => setGone(true)}>
-          ✕
+        <button
+          type="button"
+          style={CLOSE_STYLE}
+          aria-label={t('sharePreviewClose')}
+          title={t('sharePreviewClose')}
+          onClick={() => setGone(true)}
+        >
+          <span aria-hidden="true">✕</span>
         </button>
       </div>
       <div ref={cardHostRef} style={{ padding: '16px', display: 'flex', justifyContent: 'center', minHeight: '120px' }}>

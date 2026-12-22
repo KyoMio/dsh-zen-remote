@@ -20,6 +20,7 @@
 import { useEffect, useRef, useState } from 'react';
 
 import { LOCALE_STORAGE_KEY, resolveLocale } from '../i18n/locales';
+import { FormField } from './FormField';
 import type { Locale, LocaleKey, TranslateFn } from '../i18n/locales';
 import {
   buildHeadlessJoinCommand,
@@ -217,45 +218,49 @@ function NetworkSettingsModal({ t, network, busy, ui, onUi, quota, onClose, onPa
           />
         </div>
 
-        <div className="field">
-          <label className="field-label" htmlFor="network-settings-max-peers">
-            {t('network.deviceLimit')}
-          </label>
-          <input
-            id="network-settings-max-peers"
-            className="input input-narrow mono"
-            type="number"
-            min={2}
-            max={Math.min(64, Math.max(groupPeerCap, network.maxPeers, baseline.maxPeers))}
-            step={1}
-            value={maxPeersDraft}
-            disabled={busy || saving}
-            onChange={(e) => setMaxPeersDraft(e.target.value)}
-          />
-          {quota !== null && !unlimitedPeers && (
-            <p className="field-hint">{t('network.groupPeerCap', { n: quota.maxPeersPerNetwork })}</p>
+        <FormField
+          id="network-settings-max-peers"
+          label={t('network.deviceLimit')}
+          hints={[
+            quota !== null && !unlimitedPeers ? t('network.groupPeerCap', { n: quota.maxPeersPerNetwork }) : null,
+            unlimitedPeers ? t('account.adminQuotaNote') : null,
+            grandfathered ? t('network.grandfatheredPeerCap') : null,
+          ]}
+        >
+          {(fieldProps) => (
+            <input
+              {...fieldProps}
+              className="input input-narrow mono"
+              type="number"
+              min={2}
+              max={Math.min(64, Math.max(groupPeerCap, network.maxPeers, baseline.maxPeers))}
+              step={1}
+              value={maxPeersDraft}
+              disabled={busy || saving}
+              onChange={(e) => setMaxPeersDraft(e.target.value)}
+            />
           )}
-          {unlimitedPeers && <p className="field-hint">{t('account.adminQuotaNote')}</p>}
-          {grandfathered && <p className="field-hint">{t('network.grandfatheredPeerCap')}</p>}
-        </div>
+        </FormField>
 
-        <div className="field">
-          <label className="field-label" htmlFor="network-settings-rtt-cap">
-            {t('network.directRttCap')}
-          </label>
-          <input
-            id="network-settings-rtt-cap"
-            className="input input-narrow mono"
-            type="number"
-            min={0}
-            max={10000}
-            step={1}
-            value={rttCapDraft}
-            disabled={busy || saving}
-            onChange={(e) => setRttCapDraft(e.target.value)}
-          />
-          <p className="field-hint">{t('network.directRttCapHint')}</p>
-        </div>
+        <FormField
+          id="network-settings-rtt-cap"
+          label={t('network.directRttCap')}
+          hint={t('network.directRttCapHint')}
+        >
+          {(fieldProps) => (
+            <input
+              {...fieldProps}
+              className="input input-narrow mono"
+              type="number"
+              min={0}
+              max={10000}
+              step={1}
+              value={rttCapDraft}
+              disabled={busy || saving}
+              onChange={(e) => setRttCapDraft(e.target.value)}
+            />
+          )}
+        </FormField>
 
         <fieldset className="field radio-group">
           <legend className="field-label">{t('network.admissionMode')}</legend>
@@ -418,25 +423,26 @@ export function NewNetworkModal({ t, ui, onUi, busy, onCreate, quota }: NewNetwo
             onChange={(e) => onUi({ draftNetworkName: e.target.value })}
           />
         </div>
-        <div className="field">
-          <label className="field-label" htmlFor="new-network-max-peers">
-            {t('network.deviceLimit')}
-          </label>
-          <input
-            id="new-network-max-peers"
-            className="input input-narrow mono"
-            type="number"
-            min={2}
-            max={peerCeiling}
-            step={1}
-            value={maxPeersDraft}
-            onChange={(e) => setMaxPeersDraft(e.target.value)}
-          />
-          {/* 组上限提示（GC-10b 门控）：管理员组上限不限，64 只是系统硬上限，
-              不能误标成「当前用户组最多 64 台」；App 未接线配额时同样不展示 */}
-          {!unlimited && quotaView !== null && <p className="field-hint">{t('network.groupPeerCap', { n: peerCeiling })}</p>}
-          {!maxPeersValid && <p className="form-error">{t('error.peerLimitByGroup')}</p>}
-        </div>
+        <FormField
+          id="new-network-max-peers"
+          label={t('network.deviceLimit')}
+          hint={!unlimited && quotaView !== null ? t('network.groupPeerCap', { n: peerCeiling }) : undefined}
+          error={!maxPeersValid ? t('error.peerLimitByGroup') : undefined}
+          invalid={!maxPeersValid}
+        >
+          {(fieldProps) => (
+            <input
+              {...fieldProps}
+              className="input input-narrow mono"
+              type="number"
+              min={2}
+              max={peerCeiling}
+              step={1}
+              value={maxPeersDraft}
+              onChange={(e) => setMaxPeersDraft(e.target.value)}
+            />
+          )}
+        </FormField>
         <fieldset className="field radio-group">
           <legend className="field-label">{t('network.admissionMode')}</legend>
           {(
@@ -731,6 +737,7 @@ export function NetworkView(props: NetworkViewProps) {
                     <button
                       type="button"
                       className="btn ghost"
+                      aria-label={`${t('common.copy')} ${t('network.partGatewayUrl')}`}
                       disabled={!network.gatewayUrl}
                       onClick={() => onCopyField?.(network.gatewayUrl, 'toast.gatewayUrlCopied')}
                     >
@@ -745,6 +752,7 @@ export function NetworkView(props: NetworkViewProps) {
                     <button
                       type="button"
                       className="btn ghost"
+                      aria-label={`${t('common.copy')} ${t('network.partNetworkId')}`}
                       onClick={() => onCopyField?.(network.id, 'toast.networkIdCopied')}
                     >
                       {t('common.copy')}
@@ -760,6 +768,7 @@ export function NetworkView(props: NetworkViewProps) {
                         <button
                           type="button"
                           className="btn ghost"
+                          aria-label={`${t('common.copy')} ${t('network.partJoinPassphrase')}`}
                           disabled={network.joinKey === null}
                           onClick={() => { if (canCopyInvite() && network.joinKey !== null) onCopyField?.(network.joinKey, 'toast.joinPassphraseCopied'); }}
                         >
@@ -782,6 +791,7 @@ export function NetworkView(props: NetworkViewProps) {
                     <button
                       type="button"
                       className="btn ghost"
+                      aria-label={`${t('common.copy')} ${t('network.partHeadlessCommand')}`}
                       disabled={network.joinUri === null}
                       onClick={() => { if (canCopyInvite() && network.joinUri !== null) onCopyField?.(headlessCommand, 'toast.headlessCommandCopied'); }}
                     >
