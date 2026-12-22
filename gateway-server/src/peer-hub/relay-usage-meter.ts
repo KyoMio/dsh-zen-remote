@@ -18,12 +18,21 @@ interface LocalLease {
   closing: number;
 }
 
+interface UsageDelta {
+  consumed: number;
+  data_bytes: number;
+  control_bytes: number;
+  outbound_bytes: number;
+  inbound_bytes: number;
+}
+
 const REQUEST_BYTES = 256 * 1024;
 const EARLY_RENEW_BYTES = 16 * 1024;
 const MAX_BUFFERED_NETWORKS = 2048;
 const MAX_DEFERRED_BYTES = 1024 * 1024;
 const MAX_DEFERRED_SLOT_BYTES = 64 * 1024;
 const DEFER_TIMEOUT_MS = 2000;
+const DEFAULT_DELTA_FLUSH_MS = 250;
 const MAX_CONSECUTIVE_WRITE_FAILURES = 5;
 const slot = (networkId: string, isData: boolean) => `${networkId}:${Number(isData)}`;
 
@@ -31,9 +40,12 @@ export class RelayUsageMeter {
   readonly #db: DatabaseSync;
   readonly #bootId = randomUUID();
   readonly #leases = new Map<string, LocalLease>();
+  readonly #pendingDeltas = new Map<string, UsageDelta>();
   readonly #loading = new Map<string, Promise<void>>();
   readonly #deferred = new Map<string, { bytes: number; retry: (() => void)[]; timer: ReturnType<typeof setTimeout> }>();
   readonly #retryAfter = new Map<string, number>();
+  readonly #updateLeaseStmt: ReturnType<DatabaseSync['prepare']>;
+  readonly #deltaTimer: ReturnType<typeof setInterval>;
   readonly #timer: ReturnType<typeof setInterval>;
   readonly #now: () => number;
   #flush: Promise<void> | undefined;
@@ -47,7 +59,7 @@ export class RelayUsageMeter {
     path: string,
     private readonly relayId: string,
     private readonly backend: MeterBackend,
-    options: { now?: () => number; reportEveryMs?: number; onError?: (message: string) => void } = {},
+    options: { now?: () => number; reportEveryMs?: number; deltaFlushMs?: number; onError?: (message: string) => void } = {},
   ) {
     this.#now = options.now ?? Date.now;
     this.#db = new DatabaseSync(path);
@@ -76,6 +88,18 @@ export class RelayUsageMeter {
         }
       }
     }
+    this.#updateLeaseStmt = this.#db.prepare(`UPDATE pending_leases SET consumed = consumed + ?, data_bytes = data_bytes + ?,
+      control_bytes = control_bytes + ?, outbound_bytes = outbound_bytes + ?,
+      inbound_bytes = inbound_bytes + ? WHERE id = ?`);
+    this.#deltaTimer = setInterval(() => {
+      if (this.#stop) return;
+      try {
+        this.flushDeltas();
+      } catch {
+        options.onError?.('relay usage delta flush failed');
+      }
+    }, options.deltaFlushMs ?? DEFAULT_DELTA_FLUSH_MS);
+    this.#deltaTimer.unref();
     this.#timer = setInterval(() => void this.flush().catch(() => options.onError?.('relay usage report is pending')),
       options.reportEveryMs ?? 2000);
     this.#timer.unref();
@@ -98,24 +122,66 @@ export class RelayUsageMeter {
     const selected = lease;
     return () => {
       if (isData) selected.granted = (selected.granted ?? 0) - bytes;
-      try {
-        this.#db.prepare(`UPDATE pending_leases SET consumed = consumed + ?, data_bytes = data_bytes + ?,
-          control_bytes = control_bytes + ?, outbound_bytes = outbound_bytes + ?,
-          inbound_bytes = inbound_bytes + ? WHERE id = ?`).run(
-          isData ? bytes : 0, isData ? bytes : 0, isData ? 0 : bytes,
-          direction === 'out' ? bytes : 0, direction === 'in' ? bytes : 0, selected.id,
-        );
-        this.#consecutiveFailures = 0;
-        this.#lastError = null;
-      } catch (error) {
-        this.#consecutiveFailures += 1;
-        this.#lastError = error instanceof Error ? error.message : String(error);
-        if (this.#consecutiveFailures >= MAX_CONSECUTIVE_WRITE_FAILURES) {
-          this.#broken = true;
-        }
-        throw error;
+      const dataBytes = isData ? bytes : 0;
+      const controlBytes = isData ? 0 : bytes;
+      const outboundBytes = direction === 'out' ? bytes : 0;
+      const inboundBytes = direction === 'in' ? bytes : 0;
+      const existing = this.#pendingDeltas.get(selected.id);
+      if (existing !== undefined) {
+        existing.consumed += dataBytes;
+        existing.data_bytes += dataBytes;
+        existing.control_bytes += controlBytes;
+        existing.outbound_bytes += outboundBytes;
+        existing.inbound_bytes += inboundBytes;
+      } else {
+        this.#pendingDeltas.set(selected.id, {
+          consumed: dataBytes,
+          data_bytes: dataBytes,
+          control_bytes: controlBytes,
+          outbound_bytes: outboundBytes,
+          inbound_bytes: inboundBytes,
+        });
       }
     };
+  }
+
+  /** Persist all buffered per-lease usage deltas in a single SQLite transaction. */
+  flushDeltas(): void {
+    if (this.#pendingDeltas.size === 0) return;
+    let inTransaction = false;
+    try {
+      this.#db.exec('BEGIN IMMEDIATE');
+      inTransaction = true;
+      for (const [leaseId, delta] of this.#pendingDeltas) {
+        this.#updateLeaseStmt.run(
+          delta.consumed,
+          delta.data_bytes,
+          delta.control_bytes,
+          delta.outbound_bytes,
+          delta.inbound_bytes,
+          leaseId,
+        );
+      }
+      this.#db.exec('COMMIT');
+      inTransaction = false;
+      this.#pendingDeltas.clear();
+      this.#consecutiveFailures = 0;
+      this.#lastError = null;
+    } catch (error) {
+      if (inTransaction) {
+        try {
+          this.#db.exec('ROLLBACK');
+        } catch {
+          // Keep original write failure if rollback also errors.
+        }
+      }
+      this.#consecutiveFailures += 1;
+      this.#lastError = error instanceof Error ? error.message : String(error);
+      if (this.#consecutiveFailures >= MAX_CONSECUTIVE_WRITE_FAILURES) {
+        this.#broken = true;
+      }
+      throw error;
+    }
   }
 
   /** Report whether the local SQLite lease ledger is healthy. */
@@ -189,6 +255,7 @@ export class RelayUsageMeter {
   }
 
   #expire(key: string, lease: LocalLease): void {
+    this.flushDeltas();
     this.#db.prepare('UPDATE pending_leases SET closing = 1 WHERE id = ?').run(lease.id);
     if (this.#leases.get(key) === lease) this.#leases.delete(key);
   }
@@ -247,6 +314,7 @@ export class RelayUsageMeter {
   }
 
   async #report(): Promise<void> {
+    this.flushDeltas();
     const now = this.#now();
     for (const [key, lease] of this.#leases) if (this.#stop || (lease.expires_at ?? 0) <= now) this.#expire(key, lease);
     for (const [key, retry] of this.#retryAfter) if (retry <= now) this.#retryAfter.delete(key);
@@ -255,6 +323,7 @@ export class RelayUsageMeter {
     for (const row of abandoned) {
       try { await this.#acquire(row, false); } catch (error) { errors.push(error); }
     }
+    this.flushDeltas();
     this.#db.exec('BEGIN IMMEDIATE');
     try {
       this.#db.prepare(`INSERT INTO pending_batches
@@ -307,11 +376,17 @@ export class RelayUsageMeter {
     if (this.#stop) return;
     this.#stop = true;
     clearInterval(this.#timer);
+    clearInterval(this.#deltaTimer);
     try {
       await Promise.all(this.#loading.values());
       await this.#flush;
       await this.flush();
     } finally {
+      try {
+        this.flushDeltas();
+      } catch {
+        // Ensure SQLite handle closes even if final delta flush fails.
+      }
       this.#db.close();
     }
   }
