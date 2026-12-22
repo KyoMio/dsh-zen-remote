@@ -82,17 +82,32 @@ export interface ApiServerConfig {
   runtimeMeta?: GatewayRuntimeMeta;
 }
 
+/** 单遍运行时快照：全网在线设备总数、总实时中转速率以及按用户聚合表 */
+export interface RuntimeStatsSnapshot {
+  totalOnlineDevices: number;
+  totalLiveRelayKbps: number;
+  onlineByUser: Map<string, number>;
+  relayKbpsByUser: Map<string, number>;
+}
+
 /** PG-5 运行时注入：WS 在线表与实时中继速率的查询口；缺省全 0 */
 export interface GatewayRuntimeStats {
   getOnlineCountByNetwork(networkId: string): number;
   getOnlineCountByUser(userId: string): number;
   getRelayKbpsByUser(userId: string): number;
+  snapshotRuntimeStats?(): RuntimeStatsSnapshot;
 }
 
 export const NOOP_RUNTIME_STATS: GatewayRuntimeStats = {
   getOnlineCountByNetwork: () => 0,
   getOnlineCountByUser: () => 0,
   getRelayKbpsByUser: () => 0,
+  snapshotRuntimeStats: () => ({
+    totalOnlineDevices: 0,
+    totalLiveRelayKbps: 0,
+    onlineByUser: new Map(),
+    relayKbpsByUser: new Map(),
+  }),
 };
 
 /** 成员五态操作（含 DELETE 彻底移除与 PATCH 改名）后的事件，供 PG-5 实时通知 WS 与 SSE */

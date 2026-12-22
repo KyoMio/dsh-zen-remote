@@ -62,7 +62,10 @@ docker run -d --name zr-gateway \
   docker logs zr-gateway
   # Zen Remote gateway ready
   #   console  http://127.0.0.1:19393/
+  #   tls      disabled (http/ws)
   #   udp      19393/udp + 19394/udp
+  #   data     /data
+  #   certs    /certs
   #   admin    admin@local
   #   initial password (shown once, change it after login): <16 位随机密码>
   ```
@@ -81,7 +84,7 @@ node --experimental-sqlite dist/main.js
 
 - 需要 Node.js **22.5 或更高**（内置 `node:sqlite` 模块）；较早的 Node 22 版本需要 `--experimental-sqlite`，较新的 Node 22 可直接运行。
 - 控制台前端已随 `pnpm build` 一并编译进 `dist/public`，由网关进程自己托管，不需要额外的静态服务器。
-- 若配置了 `ZR_GATEWAY_DATABASE_URL` 走 PostgreSQL，`--experimental-sqlite` 标志留着也无害。
+- 即使配置了 `ZR_GATEWAY_DATABASE_URL` 走 PostgreSQL，网关仍依赖 `node:sqlite`（较早的 Node 22 版本仍需 `--experimental-sqlite`），因为启动时会无条件在 `ZR_GATEWAY_DATA_DIR` 中创建 `primary-relay-usage.sqlite3` 用于中转用量计量。
 
 ---
 
@@ -104,15 +107,18 @@ node --experimental-sqlite dist/main.js
 | `ZR_GATEWAY_MAX_PEERS` | `8`（范围 2–64） | **新建**虚拟网络的默认成员上限（建网时可在控制台单独调整） |
 | `ZR_GATEWAY_MAX_NETWORKS_PER_USER` | `3`（范围 1–50） | 普通账号可创建的虚拟网络数上限 |
 | `ZR_GATEWAY_RELAY_RATE_KBPS` | `4096`（范围 64–1048576） | 单成员的中转限速（KB/s），只限制经网关中转的流量，直连流量不经过网关 |
-| `ZR_GATEWAY_TRUSTED_PROXIES` | （空） | 逗号分隔的受信任反代 IP 列表（留空则忽略代理头，直接按 socket 对端地址限流） |
+| `ZR_GATEWAY_TRUSTED_PROXIES` | （空） | 逗号分隔的受信任反代 IP、IPv4/IPv6 CIDR 网段或 `cloudflare` 关键字（留空则忽略代理头，直接按 socket 对端地址限流） |
 | `ZR_GATEWAY_MAX_PRE_AUTH_PER_IP` | `16`（范围 1–65535） | 单客户端 IP 允许的最大并发未认证 / 认证中 `/peer/v1/ws` 连接数 |
 | `ZR_GATEWAY_PEER_RECONNECT_GRACE_MS` | `15000` | 向兼容客户端广播意外离线前的宽限期（毫秒）；`0` 禁用。转发路由立即摘除，仅同一已认证运行实例可续接。 |
+| `ZR_GATEWAY_SECRET` | （空） | 可选密钥字符串；设置后通过 HKDF-SHA256 在内存中派生 32 字节主密钥，无需在 `ZR_GATEWAY_DATA_DIR` 落盘 `master.key` |
+| `ZR_GATEWAY_AUTO_UPDATE` | `true` | 设 `false` 或 `0` 在首次初始化时关闭容器空闲自动更新（也可在控制台实时开关） |
+| `ZR_GATEWAY_RELAY_AUTHORITY_FILE` | （空） | 可选的中转权威配置文件（JSON）路径，用于主站 / 边缘中转联合配置 |
 
 ---
 
 ## 初始配置、容量与遥测
 
-注册开关、每账号网络数、新网络默认席位与中转限速的环境值只在数据库缺少对应设置键时写入。控制台已经保存的值优先；改环境变量并重启不会覆盖它们，运行时调整请使用控制台。SQLite 与 PostgreSQL 使用同一规则。
+注册开关（`ZR_GATEWAY_ALLOW_SIGNUP`）、每账号网络数（`ZR_GATEWAY_MAX_NETWORKS_PER_USER`）、新网络默认席位（`ZR_GATEWAY_MAX_PEERS`）、中转限速（`ZR_GATEWAY_RELAY_RATE_KBPS`）、空闲自动更新（`ZR_GATEWAY_AUTO_UPDATE`）以及手机 PWA 泛域名（`ZR_GATEWAY_PWA_BASE_DOMAIN`，首次写入 `pwa_base_domain` 并启用 `pwa_tunnel_enabled`）的环境值只在数据库缺少对应设置键时写入。控制台已经保存的值优先；改环境变量并重启不会覆盖它们，运行时调整请使用控制台。SQLite 与 PostgreSQL 使用同一规则。
 
 网络 `maxPeers` 包含本机。节点默认最多挂载 `maxPeers - 1` 个远端，本机显式 `maxServers` 还能进一步限制挂载。已授权、暂停、身份异常成员占席位；待审批、已吊销不占。缩容不踢已有挂载，但限制新加入或新增挂载；扩容后补位。修改“新网络默认席位”不批量改动已有网络。
 
@@ -157,7 +163,7 @@ node --experimental-sqlite dist/main.js
    }
    ```
 
-   在反向代理后部署时需配置 `ZR_GATEWAY_TRUSTED_PROXIES`（如 `127.0.0.1`），`/peer/v1/ws` 的单 IP 并发限制（`ZR_GATEWAY_MAX_PRE_AUTH_PER_IP`）才会按受信任反代写入的单一 `X-Real-IP` 隔离各客户端（其余代理头一律忽略）。
+   在反向代理后部署时，可将 `ZR_GATEWAY_TRUSTED_PROXIES` 设为逗号分隔的裸 IP、IPv4/IPv6 CIDR 网段或 `cloudflare` 关键字（如 `127.0.0.1` 或 `10.0.0.0/8,cloudflare`）。对来自受信任反代的请求，HTTP 路由按 `cf-connecting-ip` → `x-real-ip` → `x-forwarded-for` 首跳的顺序解析客户端地址（若首跳非合法 IP 则直接回退 socket 对端地址）；而 `/peer/v1/ws` 的单 IP 并发限制（`ZR_GATEWAY_MAX_PRE_AUTH_PER_IP`）仅接受受信任反代覆盖写入的单一 `X-Real-IP` 请求头（其余代理头一律忽略）。
 
 2. **SSE 别开缓冲**：控制台的实时拓扑走 `/api/v1/networks/<网络id>/events`（`text/event-stream`）。Nginx 对这条路径要 `proxy_buffering off;`，否则状态刷新会卡住不动。Caddy 默认不缓冲，无需处理。
 
@@ -209,12 +215,12 @@ zr-net://<主机>[:<端口>]/<网络ID>[?tls=0|1][#<入网口令>]
 
 - **修改密码**：保存后其他已登录设备全部自动退出，当前浏览器保持登录；
 
-- **密码与注册规则**：注册、找回密码、账号设置改密和管理员设置密码时，新密码须为 **10–128 个字符**，且不能是常见密码、不同字符少于 4 种、整串为升序或降序连续字符，也不能包含长度至少 4 位的邮箱用户名部分。登录和初始管理员环境变量密码不受影响。注册发码不会透露邮箱是否已注册，也不会向已注册邮箱发信；未开启邮箱验证时，重复注册只返回通用错误。所有注册请求按直连对端地址计数（不信任 `X-Forwarded-For`），无论是否开启邮箱验证，每 15 分钟限 20 次；部署在同一个反向代理后面时，所有访客共用这一额度。可信代理配置留作后续。
+- **密码与注册规则**：注册、找回密码、账号设置改密和管理员设置密码时，新密码须为 **10–128 个字符**，且不能是常见密码、不同字符少于 4 种、整串为升序或降序连续字符，也不能包含长度至少 4 位的邮箱用户名部分。登录和初始管理员环境变量密码不受影响。注册发码不会透露邮箱是否已注册，也不会向已注册邮箱发信；未开启邮箱验证时，重复注册只返回通用错误。无论是否开启邮箱验证，注册请求均按客户端 IP 每 15 分钟限 20 次：默认按直连 socket 对端地址计数；配置 `ZR_GATEWAY_TRUSTED_PROXIES`（支持裸 IP、IPv4/IPv6 CIDR 网段或 `cloudflare` 关键字）后，对来自受信任反代的请求按 `cf-connecting-ip` → `x-real-ip` → 首个合法 `x-forwarded-for` IP 解析客户端地址。
 - **更换邮箱**：网关未配置发信服务（SMTP）时，输入当前密码即可直接换绑；已配置发信服务后，需要输入发到新邮箱的 6 位验证码确认。
 
 ## 网关管理面板
 
-管理员登录后从顶栏进入「**网关管理**」，按功能划分为六个标签页（页头附只读运行态与安全提示条）：
+管理员登录后从顶栏进入「**网关管理**」，按功能划分为七个标签页（页头附只读运行态与安全提示条）：
 
 - **用户管理**：新建账号（可指定用户组与组到期时间；不填密码时生成 16 位随机初始密码，仅显示一次）、重置密码（同样只显示一次，并立即清除该账号所有旧会话）、停用 / 删除账号、调整所属用户组与到期时间；
 - **用户组**：新建 / 编辑用户组与配额、切换新用户默认组；默认组和仍有账号绑定的组不可删除；
@@ -224,6 +230,7 @@ zr-net://<主机>[:<端口>]/<网络ID>[?tls=0|1][#<入网口令>]
 - **TLS 与证书**：查看当前激活证书域名、颁发者、剩余有效期与 SHA-256 指纹；在线切换单端口原生 TLS 开关、下拉选用 `ZR_GATEWAY_CERT_DIR` 目录中已有文件或立即从磁盘重载，并可直接选择文件/粘贴 PEM 文本写入 `fullchain.pem` 与 `privkey.pem`；
 - **发信服务**：在线配置 SMTP 并发送测试邮件，无需重启；支持 TLS（465）/ STARTTLS（587）/ 明文三种加密方式，发信账号口令以 AES-256-GCM 加密后落库，界面不回显；
 - **接口密钥**：生成 / 重置 / 吊销供外部系统调用的管理员 API Key；
+- **高级设置**：开关强制走网关中转（`forceRelay`）、调节网关运行参数、节点窗口 / ACK 参数与切路防抖参数，并支持二次确认一键恢复默认；
 
 此外，页头持续展示以下状态：
 - **只读运行态**：TCP 端口、原生 TLS 启停状态、UDP 探测端口、存储引擎（SQLite / PostgreSQL）、主密钥来源、实时中转速率与累计流量等；
@@ -249,4 +256,4 @@ Docker 镜像以 `dist/bootstrap.js` 作为 PID 1 守护引导器，支持在不
 ## 数据与备份
 
 - 默认数据都在数据目录（Docker 里是 `/data`）：SQLite 库 + `master.key`（`0600`，首次启动自动生成）。备份 = 停服后整目录拷走；`master.key` 丢失会导致已有凭据失效，务必随库一起备份。
-- 走 PostgreSQL 时，备份交给你的 PostgreSQL 例程即可，数据目录里只剩 `master.key`（仍需保留）。
+- 走 PostgreSQL 时，主库备份交给你的 PostgreSQL 例程即可，但 `ZR_GATEWAY_DATA_DIR` 仍须保持可写并保留：目录中除了 `master.key`（除非设置了 `ZR_GATEWAY_SECRET` 在内存中派生主密钥）外，还会由 `node:sqlite` 创建并写入 `primary-relay-usage.sqlite3`（中转用量计量）。

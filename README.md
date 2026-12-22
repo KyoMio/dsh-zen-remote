@@ -442,7 +442,7 @@ Day-to-day setup, device management, and permission switches (`allowRemoteEnviro
 <details>
 <summary>Expand full configuration field reference table &amp; environment variables</summary>
 
-Each field resolves in order: **environment variable &gt; plugin row settings &gt; `~/.dsh/lan-gate.config.json` &gt; default**. Saving a field that requires a gateway/push restart reloads the plugin row automatically without restarting DSH.
+Each field resolves in order: **environment variable &gt; plugin row settings &gt; `~/.dsh/lan-gate.config.json` &gt; default**, with two exceptions: `targetPort` skips `~/.dsh/lan-gate.config.json` (env/row only), and client-UI fields (`turnFoldDesktop`, `keyboardLiftRatio`, `keyboardLiftMaxPx`, `keyboardSafetyPadPx`, `maxUploadBytes`) are plugin-row-only. Saving a field that requires a gateway/push restart reloads the plugin row automatically without restarting DSH.
 
 | Field | Default | What it does |
 | --- | --- | --- |
@@ -474,9 +474,9 @@ Each field resolves in order: **environment variable &gt; plugin row settings &g
 | `serverUrl` / `deviceToken` | empty | Legacy single-server client fields, auto-migrated into `~/.dsh/zen-remote-state.json` on first start |
 | `turnFoldDesktop` | off | Enable turn-process folding on desktop widths as well as mobile |
 | `keyboardLiftRatio` / `keyboardLiftMaxPx` / `keyboardSafetyPadPx` | `0.42` / `400` / `15` | Soft-keyboard lift calibration fallback |
-| `maxUploadBytes` | `20 MB` | Mobile attachment upload cap |
+| `maxUploadBytes` | `20 MiB` | Mobile composer attachment upload cap (separate from the `500 MiB` relay attachment upload cap) |
 
-Legacy environment variables (outrank row settings): `LAN_GATE_PORT`, `LAN_GATE_HOST`, `LAN_GATE_TARGET_PORT`, `LAN_GATE_RATE_LIMIT`, `LAN_GATE_TRUSTED_PROXIES`, `LAN_GATE_VAPID_SUBJECT`, `LAN_GATE_LANG`, `LAN_GATE_LOG_LEVEL`, `LAN_GATE_MAX_SERVERS`, `DSH_PUSH_ENABLED`, `DSH_PUSH_SESSION_NAME`, `DSH_PUSH_TURN_END`, `DSH_PUSH_EVENTS`, `DSH_PUSH_DEBOUNCE_MS`, `DSH_PUSH_SUMMARY`, `DSH_PUSH_TOOL`, `DSH_PUSH_LANG`, `DSH_PUSH_APPROVAL_GRACE_MS`, plus telemetry hard-disable controls `ZR_TELEMETRY`, `DO_NOT_TRACK`.
+Legacy environment variables (outrank row settings): `LAN_GATE_PORT`, `LAN_GATE_HOST`, `LAN_GATE_TARGET_PORT`, `LAN_GATE_RATE_LIMIT`, `LAN_GATE_TRUSTED_PROXIES`, `LAN_GATE_VAPID_SUBJECT`, `LAN_GATE_LANG`, `LAN_GATE_LOG_LEVEL`, `LAN_GATE_MAX_SERVERS`, `LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT`, `DSH_PUSH_ENABLED`, `DSH_PUSH_SESSION_NAME`, `DSH_PUSH_TURN_END`, `DSH_PUSH_EVENTS`, `DSH_PUSH_DEBOUNCE_MS`, `DSH_PUSH_SUMMARY`, `DSH_PUSH_TOOL`, `DSH_PUSH_LANG`, `DSH_PUSH_APPROVAL_GRACE_MS`, plus telemetry / official pairing origin controls `ZR_TELEMETRY`, `DO_NOT_TRACK`, `ZR_OFFICIAL_PAIRING_ORIGIN`.
 
 </details>
 
