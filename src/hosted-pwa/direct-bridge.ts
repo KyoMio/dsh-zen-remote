@@ -4,7 +4,7 @@ import type net from 'node:net'
 import { safeNetworkInterfaces } from '../network-interfaces.js'
 import { normalizeIceServerList, normalizeStunServerList, parseIceUrl, type HostedIceServer } from './guidance.js'
 
-interface NdcDataChannel {
+export interface NdcDataChannel {
   getLabel(): string
   isOpen(): boolean
   onOpen(cb: () => void): void
@@ -18,7 +18,7 @@ interface NdcDataChannel {
   close(): void
 }
 
-interface NdcPeerConnection {
+export interface NdcPeerConnection {
   onLocalDescription(cb: (sdp: string, type: string) => void): void
   onLocalCandidate(cb: (candidate: string, mid: string) => void): void
   onGatheringStateChange(cb: (state: string) => void): void
@@ -37,7 +37,7 @@ interface NdcIceServerObject {
   relayType?: 'TurnUdp' | 'TurnTcp' | 'TurnTls'
 }
 
-interface NdcModule {
+export interface NdcModule {
   PeerConnection: new (peerName: string, config: { iceServers: (string | NdcIceServerObject)[]; portRangeBegin?: number; portRangeEnd?: number }) => NdcPeerConnection
   cleanup?: () => void
 }
@@ -68,8 +68,20 @@ export interface HostedDirectBridgeOptions {
   getStunServers?: () => string[]
   getIceServers?: () => HostedIceServer[]
   gatherTimeoutMs?: number
+  handshakeTimeoutMs?: number
+  idleTimeoutMs?: number
+  disconnectGraceMs?: number
+  maxSessions?: number
+  maxSessionsPerDevice?: number
+  loadNdc?: () => Promise<NdcModule | null>
   onLog?: (msg: string) => void
 }
+
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000
+const DEFAULT_IDLE_TIMEOUT_MS = 120_000
+const DEFAULT_DISCONNECT_GRACE_MS = 5_000
+const DEFAULT_MAX_SESSIONS = 16
+const DEFAULT_MAX_SESSIONS_PER_DEVICE = 2
 
 function formatIceHost(host: string): string {
   return host.includes(':') ? `[${host}]` : host
@@ -328,6 +340,9 @@ interface DirectSession {
   pauseTargets: Set<{ pause(): void; resume(): void }>
   outQueue: string[]
   drainTimer: ReturnType<typeof setTimeout> | null
+  handshakeTimer: ReturnType<typeof setTimeout> | null
+  idleTimer: ReturnType<typeof setTimeout> | null
+  disconnectGraceTimer: ReturnType<typeof setTimeout> | null
   pumping: boolean
   closed: boolean
 }
@@ -367,6 +382,15 @@ export class HostedDirectBridge {
     if (this.#ndcPromise !== null) return this.#ndcPromise
     this.#ndcPromise = (async () => {
       try {
+        if (typeof this.opts.loadNdc === 'function') {
+          const injected = await this.opts.loadNdc()
+          if (injected && typeof injected.PeerConnection === 'function') {
+            this.#available = true
+            return injected
+          }
+          this.#available = false
+          return null
+        }
         const mod = (await import('node-datachannel')) as unknown as NdcModule & { default?: NdcModule }
         const resolved = typeof mod.PeerConnection === 'function' ? mod : mod.default
         if (resolved && typeof resolved.PeerConnection === 'function') {
@@ -382,6 +406,109 @@ export class HostedDirectBridge {
     return this.#ndcPromise
   }
 
+  #handshakeTimeoutMs(): number {
+    const v = this.opts.handshakeTimeoutMs
+    return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : DEFAULT_HANDSHAKE_TIMEOUT_MS
+  }
+
+  #idleTimeoutMs(): number {
+    const v = this.opts.idleTimeoutMs
+    return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : DEFAULT_IDLE_TIMEOUT_MS
+  }
+
+  #disconnectGraceMs(): number {
+    const v = this.opts.disconnectGraceMs
+    return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : DEFAULT_DISCONNECT_GRACE_MS
+  }
+
+  #maxSessions(): number {
+    const v = this.opts.maxSessions
+    return typeof v === 'number' && Number.isFinite(v) && v >= 1 ? Math.floor(v) : DEFAULT_MAX_SESSIONS
+  }
+
+  #maxSessionsPerDevice(): number {
+    const v = this.opts.maxSessionsPerDevice
+    return typeof v === 'number' && Number.isFinite(v) && v >= 1 ? Math.floor(v) : DEFAULT_MAX_SESSIONS_PER_DEVICE
+  }
+
+  #clearHandshakeTimer(session: DirectSession): void {
+    if (session.handshakeTimer !== null) {
+      clearTimeout(session.handshakeTimer)
+      session.handshakeTimer = null
+    }
+  }
+
+  #armHandshakeTimer(session: DirectSession): void {
+    if (session.closed || session.handshakeTimer !== null) return
+    const timer = setTimeout(() => {
+      session.handshakeTimer = null
+      if (!session.closed) {
+        this.#closeSession(session.sessionId)
+      }
+    }, this.#handshakeTimeoutMs())
+    if (typeof timer.unref === 'function') timer.unref()
+    session.handshakeTimer = timer
+  }
+
+  #refreshIdleTimer(session: DirectSession): void {
+    if (session.closed) return
+    if (session.idleTimer !== null) {
+      clearTimeout(session.idleTimer)
+      session.idleTimer = null
+    }
+    const timer = setTimeout(() => {
+      session.idleTimer = null
+      if (!session.closed) {
+        this.#closeSession(session.sessionId)
+      }
+    }, this.#idleTimeoutMs())
+    if (typeof timer.unref === 'function') timer.unref()
+    session.idleTimer = timer
+  }
+
+  #clearDisconnectGraceTimer(session: DirectSession): void {
+    if (session.disconnectGraceTimer !== null) {
+      clearTimeout(session.disconnectGraceTimer)
+      session.disconnectGraceTimer = null
+    }
+  }
+
+  #armDisconnectGraceTimer(session: DirectSession): void {
+    if (session.closed || session.disconnectGraceTimer !== null) return
+    const timer = setTimeout(() => {
+      session.disconnectGraceTimer = null
+      if (!session.closed) {
+        this.#closeSession(session.sessionId)
+      }
+    }, this.#disconnectGraceMs())
+    if (typeof timer.unref === 'function') timer.unref()
+    session.disconnectGraceTimer = timer
+  }
+
+  #onDataChannelOpen(session: DirectSession, dc: NdcDataChannel): void {
+    if (session.closed || session.dc !== dc) return
+    this.#clearHandshakeTimer(session)
+    this.#refreshIdleTimer(session)
+  }
+
+  #evictForNewSession(deviceId: string): void {
+    const maxPerDevice = this.#maxSessionsPerDevice()
+    const deviceSessions: DirectSession[] = []
+    for (const s of this.#sessions.values()) {
+      if (s.deviceId === deviceId) deviceSessions.push(s)
+    }
+    while (deviceSessions.length >= maxPerDevice) {
+      const oldest = deviceSessions.shift()!
+      this.#closeSession(oldest.sessionId)
+    }
+    const maxGlobal = this.#maxSessions()
+    while (this.#sessions.size >= maxGlobal) {
+      const oldestId = this.#sessions.keys().next().value
+      if (oldestId === undefined) break
+      this.#closeSession(oldestId)
+    }
+  }
+
   async handleSignal(input: HostedDirectSignalRequest): Promise<HostedDirectSignalResponse> {
     const ndc = await this.#loadNdc()
     if (ndc === null) return { ok: false, reason: 'datachannel-unavailable' }
@@ -393,6 +520,9 @@ export class HostedDirectBridge {
       this.#closeSession(input.sessionId)
     }
 
+    const deviceId = input.deviceId || 'direct'
+    this.#evictForNewSession(deviceId)
+
     const sessionId = randomBytes(12).toString('hex')
     const iceServers = resolveHostedIceServers(
       this.opts.getIceServers?.(),
@@ -403,7 +533,7 @@ export class HostedDirectBridge {
     const pc = new ndc.PeerConnection(`zr-direct-${sessionId.slice(0, 8)}`, { iceServers })
     const session: DirectSession = {
       sessionId,
-      deviceId: input.deviceId || 'direct',
+      deviceId,
       ...(typeof input.authCookie === 'string' && input.authCookie !== '' ? { authCookie: input.authCookie } : {}),
       pc,
       dc: null,
@@ -414,6 +544,9 @@ export class HostedDirectBridge {
       pauseTargets: new Set(),
       outQueue: [],
       drainTimer: null,
+      handshakeTimer: null,
+      idleTimer: null,
+      disconnectGraceTimer: null,
       pumping: false,
       closed: false,
     }
@@ -477,12 +610,20 @@ export class HostedDirectBridge {
       try {
         if (state === 'closed' || state === 'failed') {
           queueMicrotask(() => this.#closeSession(sessionId))
+        } else if (state === 'disconnected') {
+          queueMicrotask(() => this.#armDisconnectGraceTimer(session))
+        } else if (state === 'connected') {
+          queueMicrotask(() => this.#clearDisconnectGraceTimer(session))
         }
       } catch { /* ignore */ }
     })
 
     pc.onDataChannel((dc) => {
       try {
+        if (session.closed) {
+          try { dc.close() } catch { /* ignore */ }
+          return
+        }
         session.dc = dc
         try {
           dc.setBufferedAmountLowThreshold?.(64 * 1024)
@@ -490,13 +631,30 @@ export class HostedDirectBridge {
             queueMicrotask(() => this.#pumpOutQueue(session))
           })
         } catch { /* ignore */ }
+        dc.onOpen(() => {
+          queueMicrotask(() => this.#onDataChannelOpen(session, dc))
+        })
+        if (dc.isOpen()) {
+          this.#onDataChannelOpen(session, dc)
+        }
         dc.onMessage((raw) => {
           const text = typeof raw === 'string'
             ? raw
             : Buffer.isBuffer(raw)
               ? raw.toString('utf8')
               : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('utf8')
-          queueMicrotask(() => void this.#handleDcMessage(session, dc, text))
+          queueMicrotask(() => {
+            if (session.closed || session.dc !== dc) return
+            this.#clearHandshakeTimer(session)
+            this.#refreshIdleTimer(session)
+            void this.#handleDcMessage(session, dc, text)
+          })
+        })
+        dc.onError((err) => {
+          queueMicrotask(() => {
+            this.opts.onLog?.(`datachannel error on session ${sessionId}: ${err}`)
+            this.#closeSession(sessionId)
+          })
         })
         dc.onClosed(() => {
           queueMicrotask(() => this.#closeSession(sessionId))
@@ -519,9 +677,13 @@ export class HostedDirectBridge {
     }
 
     await gatherPromise
-    if (answerSdp === null) {
+    if (session.closed || answerSdp === null) {
       this.#closeSession(sessionId)
       return { ok: false, reason: 'answer-timeout' }
+    }
+
+    if (!session.dc || !session.dc.isOpen()) {
+      this.#armHandshakeTimer(session)
     }
 
     return {
@@ -569,6 +731,12 @@ export class HostedDirectBridge {
       clearTimeout(s.drainTimer)
       s.drainTimer = null
     }
+    this.#clearHandshakeTimer(s)
+    if (s.idleTimer !== null) {
+      clearTimeout(s.idleTimer)
+      s.idleTimer = null
+    }
+    this.#clearDisconnectGraceTimer(s)
     s.outQueue.length = 0
     s.pauseTargets.clear()
     for (const sock of s.wsSockets.values()) {

@@ -2188,7 +2188,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                       ...(typeof body.authCookie === 'string' && body.authCookie !== '' ? { authCookie: body.authCookie } : {}),
                     }
                     const out = await servingHostedDirectSignal(reqPayload)
-                    if (!out.ok) {
+                    if (!out.ok && out.reason !== 'datachannel-unavailable') {
                       telemetryClient.recordError({ subsystem: 'hosted_webrtc', errorCode: 'webrtc_failed', httpStatus: 400 })
                     }
                     responseJson(res, out.ok ? 200 : 400, out)

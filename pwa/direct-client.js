@@ -29,6 +29,7 @@
   var restartAttempt = 0
   var connecting = false
   var connectToken = 0
+  var directDisabled = false
   var HEARTBEAT_INTERVAL_MS = 500
   var HEARTBEAT_TIMEOUT_MS = 4500
   var HIDDEN_RELEASE_MS = 5000
@@ -117,9 +118,9 @@
   }
 
   function scheduleIceRestart(immediate) {
-    if (restartTimer || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return
+    if (directDisabled || restartTimer || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return
     var delay = immediate === true ? 0 : Math.min(30000, 1000 * Math.pow(2, Math.min(4, restartAttempt)))
-    restartAttempt += 1
+    if (immediate !== true) restartAttempt += 1
     stats.iceRestarts += 1
     restartTimer = setTimeout(function () {
       restartTimer = null
@@ -434,7 +435,7 @@
   }
 
   function connectDirect() {
-    if (connecting) return
+    if (directDisabled || connecting) return
     connecting = true
     var token = ++connectToken
     clearIceTimers()
@@ -472,6 +473,13 @@
     channel.onclose = function () { if (dc === channel) fallbackToRoadB('dc-closed', true) }
     channel.onerror = function () { if (dc === channel) fallbackToRoadB('dc-error', true) }
     channel.onmessage = function (ev) { if (dc === channel) onDcMessage(ev) }
+    peer.onconnectionstatechange = function () {
+      if (pc !== peer) return
+      var st = peer.connectionState
+      if (st === 'failed' || st === 'closed') {
+        fallbackToRoadB('pc-' + st, true)
+      }
+    }
     peer.oniceconnectionstatechange = function () {
       if (pc !== peer) return
       var st = peer.iceConnectionState
@@ -535,14 +543,28 @@
         })
       })
     }).then(function (res) {
-      if (pc !== peer) return
-      if (!res.ok) throw new Error('signal-' + res.status)
-      return res.json()
-    }).then(function (ans) {
-      if (pc !== peer) return
+      if (pc !== peer) return null
+      var status = res ? res.status : 0
+      return Promise.resolve(res && typeof res.json === 'function' ? res.json() : null)
+        .catch(function () { return null })
+        .then(function (body) { return { ok: Boolean(res && res.ok), status: status, body: body } })
+    }).then(function (result) {
+      if (pc !== peer || !result) return null
       connecting = false
+      var ans = result.body
+      var reason = ans && typeof ans.reason === 'string' ? ans.reason : ''
+      if (result.status === 503 || reason === 'datachannel-unavailable' || reason === 'direct-unavailable') {
+        directDisabled = true
+        if (restartTimer) { clearTimeout(restartTimer); restartTimer = null }
+        fallbackToRoadB(reason || 'direct-unavailable', false)
+        return null
+      }
+      if (!result.ok) {
+        fallbackToRoadB(reason || ('signal-' + result.status), true)
+        return null
+      }
       if (!ans || !ans.ok || !ans.answerSdp) {
-        fallbackToRoadB('no-answer', true)
+        fallbackToRoadB(reason || 'no-answer', true)
         return null
       }
       sessionId = ans.sessionId || sessionId
@@ -790,6 +812,14 @@
     return true
   }
 
+  function triggerForegroundRecovery(reason) {
+    if (directDisabled) return
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    restartAttempt = 0
+    if (restartTimer) { clearTimeout(restartTimer); restartTimer = null }
+    fallbackToRoadB(reason, true, true)
+  }
+
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', function () {
       if (document.visibilityState === 'hidden') {
@@ -813,16 +843,34 @@
         var hiddenDuration = hiddenAt > 0 ? Date.now() - hiddenAt : 0
         hiddenAt = 0
         if (hiddenReleaseTimer) { clearTimeout(hiddenReleaseTimer); hiddenReleaseTimer = null }
+        if (directDisabled) return
         if (mode === 'direct' && dc && dc.readyState === 'open' && hiddenDuration < HIDDEN_RELEASE_MS) {
+          if (pc && (pc.connectionState === 'failed' || pc.connectionState === 'closed')) {
+            triggerForegroundRecovery('pc-' + pc.connectionState)
+            return
+          }
           if (pc && (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed')) {
-            fallbackToRoadB('ice-' + pc.iceConnectionState, true, true)
+            triggerForegroundRecovery('ice-' + pc.iceConnectionState)
             return
           }
           probeDirectOnResume()
           return
         }
-        fallbackToRoadB('visibility-resume', true, true)
+        triggerForegroundRecovery('visibility-resume')
       }
+    })
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('online', function () {
+      triggerForegroundRecovery('network-online')
+    })
+  }
+
+  var navConn = typeof navigator !== 'undefined' ? navigator.connection : null
+  if (navConn && typeof navConn.addEventListener === 'function') {
+    navConn.addEventListener('change', function () {
+      triggerForegroundRecovery('network-change')
     })
   }
 
