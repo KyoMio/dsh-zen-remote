@@ -483,7 +483,26 @@ body[data-ds-dark-theme] [data-zen-remote="settings"] .zr-settings-push-status[d
 body[data-ds-dark-theme] [data-zen-remote="settings"] .zr-settings-push-status[data-tone="warn"] .zr-settings-push-status-title {
   color: var(--dsw-alias-state-warning-primary, #fbbf24);
 }
+@media (max-width: 1023px) {
+  [data-zen-remote="settings"] select.zr-settings-input {
+    font-size: max(16px, calc(1em * var(--dsh-pwa-font-scale, 1)));
+    height: auto;
+    min-height: 36px;
+  }
+  [data-zen-remote="settings"] .zr-settings-device-actions select.zr-settings-input {
+    height: auto;
+    min-height: 36px;
+  }
+}
 @media (max-width: 767px) {
+  [data-zen-remote="settings"] .zr-settings-modalBackdrop {
+    box-sizing: border-box;
+    padding-bottom: calc(16px + max(0px, calc(100dvh - var(--mnav-vvh, 100dvh))));
+  }
+  [data-zen-remote="settings"] .zr-settings-modal {
+    box-sizing: border-box;
+    max-height: calc(var(--mnav-vvh, 100dvh) - 32px);
+  }
   [data-zen-remote="settings"] .zr-settings-push-card {
     margin: 10px 0 4px;
     padding: 2px 12px 6px;

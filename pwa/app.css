@@ -115,6 +115,7 @@ html:not([data-lan-device="desktop"]) [data-slot="conversation"] [data-phase] {
 @media (max-width: 1023px) {
   html:not([data-lan-device="desktop"]) input:not([type="file"]):not([type="checkbox"]):not([type="radio"]),
   html:not([data-lan-device="desktop"]) textarea,
+  html:not([data-lan-device="desktop"]) select,
   html:not([data-lan-device="desktop"]) [contenteditable]:not([contenteditable="false"]) {
     font-size: max(16px, calc(1em * var(--dsh-pwa-font-scale, 1)));
   }

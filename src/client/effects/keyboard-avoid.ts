@@ -5,6 +5,7 @@ import { clientConfig, KEYBOARD_DEFAULTS, type KeyboardTuning } from '../client-
 const PHONE_QUERY = '(max-width: 767px)'
 
 const LIFT_VAR = '--mnav-kb-lift'
+export const VISUAL_VIEWPORT_HEIGHT_VAR = '--mnav-vvh'
 
 /** Root attribute gating the transform rule. Present only while lifting:
  * a transform — even translateY(0) — makes the bar the containing block for
@@ -171,6 +172,7 @@ export function installKeyboardAvoid(ctx: ClientContext): void {
     const root = document.documentElement
     let frame = 0
     let applied = 0
+    let appliedVvh = 0
     let attached = false
     let estimate = 0
     let probeTimer = 0
@@ -199,6 +201,17 @@ export function installKeyboardAvoid(ctx: ClientContext): void {
     const composerField = (node: unknown): boolean => findComposerField(node, COMPOSER) !== null
 
     const sync = (): void => {
+      const nextVvh = viewport.scale <= MAX_SCALE && Number.isFinite(viewport.height) && viewport.height > 0
+        ? Math.round(viewport.height)
+        : 0
+      if (nextVvh !== appliedVvh) {
+        appliedVvh = nextVvh
+        if (nextVvh === 0) {
+          root.style.removeProperty(VISUAL_VIEWPORT_HEIGHT_VAR)
+        } else {
+          root.style.setProperty(VISUAL_VIEWPORT_HEIGHT_VAR, `${nextVvh}px`)
+        }
+      }
       const focused = composerField(document.activeElement)
       if (!focused) baseline = viewport.height
       const geometric = keyboardLift({
@@ -336,9 +349,11 @@ export function installKeyboardAvoid(ctx: ClientContext): void {
       if (frame !== 0) cancelAnimationFrame(frame)
       frame = 0
       applied = 0
+      appliedVvh = 0
       estimate = 0
       baseline = 0
       root.style.removeProperty(LIFT_VAR)
+      root.style.removeProperty(VISUAL_VIEWPORT_HEIGHT_VAR)
       root.removeAttribute(LIFT_ATTR)
     }
 

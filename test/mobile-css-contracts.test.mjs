@@ -12,6 +12,8 @@ import { INFO_CSS } from '../src/client/styles/info.css.ts'
 import { LAYOUT_CSS } from '../src/client/styles/layout.css.ts'
 import { MISC_CSS } from '../src/client/styles/misc.css.ts'
 import { MOBILE_CSS } from '../src/client/styles/index.ts'
+import { SETTINGS_CSS } from '../src/client/settings/settings-css.ts'
+import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
 import { en, zh } from '../src/client/locales.ts'
 import {
   AUTO_RESUME_CARD_SELECTOR,
@@ -267,6 +269,7 @@ test('T9: pwa/app.css gates input 16px floor and pre code scroll under max-width
   assert.ok(mediaBlocks.length >= 2, 'pwa/app.css must wrap mobile input and pre rules in @media (max-width: 1023px)')
   const combinedMedia = mediaBlocks.join('\n')
   assert.match(combinedMedia, /html:not\(\[data-lan-device="desktop"\]\)\s+input:not\(\[type="file"\]\)/)
+  assert.match(combinedMedia, /html:not\(\[data-lan-device="desktop"\]\)\s+select,/)
   assert.match(combinedMedia, /html:not\(\[data-lan-device="desktop"\]\)\s+pre,/)
 
   const touchJs = fs.readFileSync(path.join(import.meta.dirname, '..', 'pwa', 'touch-gestures.js'), 'utf8')
@@ -1000,4 +1003,88 @@ test('PWA boot shell and overlay CSS support legacy body[data-ds-dark-theme]; ma
   const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'pwa', 'manifest.json'), 'utf8'))
   assert.equal(manifest.background_color, '#ffffff', 'manifest background_color must stay #ffffff for iOS light launch')
   assert.equal(manifest.theme_color, '#ffffff', 'manifest theme_color must stay #ffffff for iOS light launch')
+})
+
+test('mobile select 16px iOS auto-zoom floor and --mnav-vvh modal sizing in Settings and Wizard CSS', () => {
+  const floorRe = /font-size:\s*max\(16px,\s*calc\(1em\s*\*\s*var\(--dsh-pwa-font-scale,\s*1\)\)\);/
+
+  // 1. Settings CSS: <=1023px select floor + >=36px min-height on compact rows
+  const settingsTabletBlocks = mediaBlocks(SETTINGS_CSS, 'max-width:\\s*1023px')
+  assert.ok(settingsTabletBlocks.length >= 1, 'SETTINGS_CSS must have a @media (max-width: 1023px) block')
+  const settingsTabletBody = settingsTabletBlocks.map((b) => b.body).join('\n')
+  const settingsSelectRule = ruleBody(
+    settingsTabletBody,
+    '[data-zen-remote="settings"] select.zr-settings-input',
+    'SETTINGS_CSS <=1023px select floor',
+  )
+  assert.match(settingsSelectRule, floorRe)
+  assert.match(settingsSelectRule, /min-height:\s*36px;/)
+
+  const settingsCompactSelect = ruleBody(
+    settingsTabletBody,
+    '[data-zen-remote="settings"] .zr-settings-device-actions select.zr-settings-input',
+    'SETTINGS_CSS <=1023px compact device-actions select',
+  )
+  assert.match(settingsCompactSelect, /min-height:\s*36px;/)
+  assert.match(settingsCompactSelect, /height:\s*auto;/)
+
+  // 2. Settings CSS: <=767px --mnav-vvh modal height and backdrop bottom padding
+  const settingsPhoneBlocks = mediaBlocks(SETTINGS_CSS, 'max-width:\\s*767px')
+  assert.ok(settingsPhoneBlocks.length >= 1, 'SETTINGS_CSS must have a @media (max-width: 767px) block')
+  const settingsPhoneBody = settingsPhoneBlocks.map((b) => b.body).join('\n')
+  const settingsBackdrop = ruleBody(
+    settingsPhoneBody,
+    '[data-zen-remote="settings"] .zr-settings-modalBackdrop',
+    'SETTINGS_CSS <=767px modalBackdrop',
+  )
+  assert.match(settingsBackdrop, /padding-bottom:[^;]*calc\(100dvh\s*-\s*var\(--mnav-vvh,\s*100dvh\)\)/)
+  const settingsModal = ruleBody(
+    settingsPhoneBody,
+    '[data-zen-remote="settings"] .zr-settings-modal',
+    'SETTINGS_CSS <=767px modal',
+  )
+  assert.match(settingsModal, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*32px\);/)
+  assert.ok(!outsideMediaBlocks(SETTINGS_CSS, settingsPhoneBlocks).includes('--mnav-vvh'),
+    'SETTINGS_CSS --mnav-vvh rules must stay inside @media (max-width: 767px)')
+
+  // 3. Wizard CSS: <=1023px select floor placed AFTER base select rules
+  const wizardTabletBlocks = mediaBlocks(WIZARD_CSS, 'max-width:\\s*1023px')
+  assert.ok(wizardTabletBlocks.length >= 1, 'WIZARD_CSS must have a @media (max-width: 1023px) block')
+  const wizardSelectFloorBlock = wizardTabletBlocks.find((b) => b.body.includes('.zr-wizard-advSelect'))
+  assert.ok(wizardSelectFloorBlock, 'WIZARD_CSS must override select font-size inside @media (max-width: 1023px)')
+  const advSelectBaseIdx = WIZARD_CSS.indexOf('[data-zen-remote="wizard-modal"] .zr-wizard-advSelect {')
+  assert.ok(advSelectBaseIdx > 0 && wizardSelectFloorBlock.start > advSelectBaseIdx,
+    'WIZARD_CSS mobile select override must come after base .zr-wizard-advSelect rule')
+  const wizardSelectRule = ruleBody(
+    wizardSelectFloorBlock.body,
+    '[data-zen-remote="wizard"] .zr-wizard-select,\n  [data-zen-remote="wizard-card"] .zr-wizard-select,\n  [data-zen-remote="wizard-modal"] .zr-wizard-advSelect',
+    'WIZARD_CSS <=1023px select floor',
+  )
+  assert.match(wizardSelectRule, floorRe)
+  assert.match(wizardSelectRule, /min-height:\s*36px;/)
+
+  // 4. Wizard CSS: <=767px --mnav-vvh modal height and backdrop bottom padding
+  const wizardPhoneBlocks = mediaBlocks(WIZARD_CSS, 'max-width:\\s*767px')
+  assert.ok(wizardPhoneBlocks.length >= 1, 'WIZARD_CSS must have a @media (max-width: 767px) block')
+  const wizardPhoneBody = wizardPhoneBlocks.map((b) => b.body).join('\n')
+  const wizardBackdrops = ruleBody(
+    wizardPhoneBody,
+    '[data-zen-remote="wizard-modal"],\n  [data-zen-remote="wizard-card"]',
+    'WIZARD_CSS <=767px modal/card backdrops',
+  )
+  assert.match(wizardBackdrops, /padding-bottom:[^;]*calc\(100dvh\s*-\s*var\(--mnav-vvh,\s*100dvh\)\)/)
+  const wizardDialogs = ruleBody(
+    wizardPhoneBody,
+    '[data-zen-remote="wizard-modal"] .zr-wizard-modalDialog,\n  [data-zen-remote="wizard-card"] .zr-wizard-cardPanel',
+    'WIZARD_CSS <=767px modalDialog/cardPanel',
+  )
+  assert.match(wizardDialogs, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*32px\);/)
+  const wizardPeerFlow = ruleBody(
+    wizardPhoneBody,
+    '[data-zen-remote="wizard-modal"] .zr-wizard-modalDialog[data-peer-flow="true"]',
+    'WIZARD_CSS <=767px peer-flow modalDialog',
+  )
+  assert.match(wizardPeerFlow, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*24px\);/)
+  assert.ok(!outsideMediaBlocks(WIZARD_CSS, wizardPhoneBlocks).includes('--mnav-vvh'),
+    'WIZARD_CSS --mnav-vvh rules must stay inside @media (max-width: 767px)')
 })

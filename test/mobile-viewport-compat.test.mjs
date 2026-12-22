@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { installPhoneChrome, installViewportHeal, isEditableFocusTarget, isIosDevice, isViewportSunkBelowStatusBar as sunk } from '../src/client/effects/phone-chrome.ts'
-import { composerLift, estimatedLift, keyboardLift as lift, safetyPad } from '../src/client/effects/keyboard-avoid.ts'
+import {
+  composerLift,
+  estimatedLift,
+  installKeyboardAvoid,
+  keyboardLift as lift,
+  safetyPad,
+  VISUAL_VIEWPORT_HEIGHT_VAR,
+} from '../src/client/effects/keyboard-avoid.ts'
 import { KEYBOARD_DEFAULTS, parseClientConfig } from '../src/client/client-config.ts'
 import { COMPOSER_CSS } from '../src/client/styles/composer.css.ts'
 import { HOME_CSS } from '../src/client/styles/home.css.ts'
@@ -508,4 +515,125 @@ test('iPadOS 13+ Safari detection enables standalone viewport heal while skippin
 
   const macRes = runHealWith(ipadUa, 0)
   assert.deepEqual(macRes, { timers: 0, winListeners: 0, docListeners: 0 }, 'macOS desktop skips viewport heal')
+})
+
+test('installKeyboardAvoid publishes --mnav-vvh on visualViewport changes, suppresses on pinch-zoom, and cleans up on detach/dispose', (t) => {
+  const props = new Map()
+  const attrs = new Map()
+  const root = {
+    style: {
+      setProperty(name, value) { props.set(name, String(value)) },
+      removeProperty(name) { props.delete(name) },
+    },
+    setAttribute(name, value) { attrs.set(name, String(value)) },
+    removeAttribute(name) { attrs.delete(name) },
+  }
+  const viewport = Object.assign(new EventTarget(), {
+    height: 844,
+    offsetTop: 0,
+    scale: 1,
+  })
+  const narrow = Object.assign(new EventTarget(), { matches: true })
+  const doc = Object.assign(new EventTarget(), {
+    documentElement: root,
+    activeElement: null,
+  })
+  const rafQueue = []
+  let nextRafId = 1
+  const flushRaf = () => {
+    while (rafQueue.length > 0) {
+      const { fn } = rafQueue.shift()
+      fn(0)
+    }
+  }
+  const globals = {
+    window: {
+      visualViewport: viewport,
+      matchMedia: () => narrow,
+      innerHeight: 844,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+    },
+    document: doc,
+    HTMLElement: class {},
+    navigator: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile' },
+    requestAnimationFrame: (fn) => {
+      const id = nextRafId++
+      rafQueue.push({ id, fn })
+      return id
+    },
+    cancelAnimationFrame: (id) => {
+      const idx = rafQueue.findIndex((entry) => entry.id === id)
+      if (idx !== -1) rafQueue.splice(idx, 1)
+    },
+    fetch: () => Promise.resolve({ ok: false }),
+  }
+  for (const [key, value] of Object.entries(globals)) {
+    const before = Object.getOwnPropertyDescriptor(globalThis, key)
+    t.after(() => {
+      if (before) Object.defineProperty(globalThis, key, before)
+      else delete globalThis[key]
+    })
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true })
+  }
+
+  let dispose
+  installKeyboardAvoid({ effect: (start) => { dispose = start() } })
+
+  // Initial attach publishes --mnav-vvh even when composer is not focused
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '844px')
+
+  // Soft keyboard shrinks visualViewport (fractional height rounds cleanly)
+  viewport.height = 492.6
+  viewport.dispatchEvent(new Event('resize'))
+  flushRaf()
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '493px')
+
+  // Pinch-zoom (scale > 1.01) suppresses --mnav-vvh so CSS falls back to 100dvh
+  viewport.scale = 1.5
+  viewport.height = 380
+  viewport.dispatchEvent(new Event('resize'))
+  flushRaf()
+  assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+
+  // Returning to scale <= 1.01 restores --mnav-vvh
+  viewport.scale = 1.01
+  viewport.height = 510.2
+  viewport.dispatchEvent(new Event('resize'))
+  flushRaf()
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '510px')
+
+  // Non-positive height removes --mnav-vvh
+  viewport.height = 0
+  viewport.dispatchEvent(new Event('resize'))
+  flushRaf()
+  assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+
+  // Restore height, then transition to desktop viewport -> detach cleans up --mnav-vvh
+  viewport.height = 700
+  viewport.dispatchEvent(new Event('resize'))
+  flushRaf()
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '700px')
+
+  narrow.matches = false
+  narrow.dispatchEvent(Object.assign(new Event('change'), { matches: false }))
+  assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+
+  // Viewport events while detached do not re-set --mnav-vvh
+  viewport.height = 600
+  viewport.dispatchEvent(new Event('resize'))
+  flushRaf()
+  assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+
+  // Returning to phone re-attaches and publishes current height, then dispose cleans up
+  narrow.matches = true
+  narrow.dispatchEvent(Object.assign(new Event('change'), { matches: true }))
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '600px')
+
+  dispose()
+  assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+  viewport.height = 500
+  viewport.dispatchEvent(new Event('resize'))
+  flushRaf()
+  assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
 })
