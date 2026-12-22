@@ -1818,6 +1818,17 @@ test('gateway + inject.js: post-mount blank observer skips additive streaming, c
   assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'mounted session UI dismisses boot overlay')
   const postMountObs = observers.find((obs) => !obs.disconnected && obs.targets.includes(root))
   assert.ok(postMountObs, 'onUiMounted attaches a post-mount MutationObserver on #root')
+  const armPostMountBlankWatchdog = () => {
+    rootText = '   '
+    postMountObs.cb([{ type: 'childList', addedNodes: [], removedNodes: [makeEl('span')] }])
+    const coalesce = timers.findLast((t) => !t.cleared && t.ms === 250)
+    assert.ok(coalesce, 'blank mutation arms a coalesce timer')
+    coalesce.cleared = true
+    coalesce.fn()
+    const blankWatchdog = timers.findLast((t) => !t.cleared && t.ms === 1500)
+    assert.ok(blankWatchdog, 'coalesced blank check arms the 1500ms blank watchdog timer')
+    return blankWatchdog
+  }
 
   // 50 additive streaming mutations trigger zero root.innerText reads and no coalesce timer.
   innerTextReads = 0
@@ -1844,12 +1855,38 @@ test('gateway + inject.js: post-mount blank observer skips additive streaming, c
   assert.ok(innerTextReads > 0, 'firing the coalesce timer checks root.innerText')
   const blankTimer = timers.findLast((t) => !t.cleared && t.ms === 1500)
   assert.ok(blankTimer, 'coalesced blank check still arms the 1500ms blank watchdog timer')
-  blankTimer.cleared = true
-  blankTimer.fn()
+
+  // Scenario A: additive recovery while the first 1500ms blank timer hangs runs synchronously and cancels it.
+  rootText = 'Recovered during first blank tick'
+  innerTextReads = 0
+  const timersBeforeFirstRecovery = timers.length
+  postMountObs.cb([{ type: 'childList', addedNodes: [makeEl('p')], removedNodes: [] }])
+  assert.ok(innerTextReads > 0, 'additive recovery during the first blank tick reads root.innerText synchronously')
+  assert.strictEqual(blankTimer.cleared, true, 'additive recovery during the first blank tick clears postMountBlankTimer immediately')
+  assert.strictEqual(timers.slice(timersBeforeFirstRecovery).filter((t) => t.ms === 250).length, 0, 'additive recovery during the first blank tick creates no 250ms coalesce timer')
+
+  // Scenario B: additive recovery while the confirmation tick hangs runs synchronously and cancels it.
+  const firstBlankTick = armPostMountBlankWatchdog()
+  firstBlankTick.cleared = true
+  firstBlankTick.fn()
   const confirmTimer = timers.findLast((t) => !t.cleared && t.ms === 1500)
   assert.ok(confirmTimer, 'persistent blank state still arms the 1500ms confirmation tick')
-  confirmTimer.cleared = true
-  confirmTimer.fn()
+  rootText = 'Recovered during confirmation tick'
+  innerTextReads = 0
+  const timersBeforeConfirmRecovery = timers.length
+  postMountObs.cb([{ type: 'childList', addedNodes: [makeEl('p')], removedNodes: [] }])
+  assert.ok(innerTextReads > 0, 'additive recovery during the confirmation tick reads root.innerText synchronously')
+  assert.strictEqual(confirmTimer.cleared, true, 'additive recovery during the confirmation tick clears postMountBlankConfirmTimer immediately')
+  assert.strictEqual(timers.slice(timersBeforeConfirmRecovery).filter((t) => t.ms === 250).length, 0, 'additive recovery during the confirmation tick creates no 250ms coalesce timer')
+
+  // A persistent blank still restores #dsh-zen-boot after the coalesce check and both stability ticks.
+  const sustainedBlank = armPostMountBlankWatchdog()
+  sustainedBlank.cleared = true
+  sustainedBlank.fn()
+  const confirmSustained = timers.findLast((t) => !t.cleared && t.ms === 1500)
+  assert.ok(confirmSustained, 'sustained blank state still arms the confirmation tick')
+  confirmSustained.cleared = true
+  confirmSustained.fn()
   assert.strictEqual(findById(body, 'dsh-zen-boot'), boot, 'sustained blank state restores #dsh-zen-boot')
 
   // While #dsh-zen-boot is attached, an additive mutation runs synchronously and clears the overlay immediately.
