@@ -155,22 +155,6 @@ export interface AdapterResponseContext {
   isVirtual(value: unknown): boolean
 }
 
-/** Result of a pure adapter wire-surface extraction: either a 16-hex digest
- * over the installed plugin build's wire surface, or an unhealthy reason
- * string when the extractor could not recognize the expected surface. */
-export type AdapterSurfaceExtractResult =
-  | { ok: true; digest: string }
-  | { ok: false; reason: string }
-
-/** Declarative, pure wire-surface extractor attached to a BridgeAdapter.
- * Host wiring reads `entryFile` relative to the target plugin's package
- * directory and passes its UTF-8 text to `extract`; adapter modules stay
- * pure and never touch the filesystem. */
-export interface AdapterSurfaceExtractor {
-  entryFile: string
-  extract(source: string): AdapterSurfaceExtractResult
-}
-
 /** The hook members the framework calls, structurally. `src/adapters/
  * types.ts`'s `BridgeAdapter` conforms to this shape by construction. */
 export interface AdapterHooks {
@@ -221,38 +205,6 @@ function fail(field: string, detail: string): never {
   throw new Error(`invalid adapter, ${field}: ${detail}`)
 }
 
-/** Validate an adapter's optional `surfaceExtractor` descriptor. Exported so
- * host wiring can verify `entryFile` before reading from disk, using the same
- * rules as `normalizeAdapter`. */
-export function validateSurfaceExtractor(value: unknown): AdapterSurfaceExtractor | undefined {
-  if (value === undefined) return undefined
-  if (!isRecord(value)) fail('surfaceExtractor', 'expected an object')
-  for (const key of Object.keys(value)) {
-    if (key !== 'entryFile' && key !== 'extract') {
-      fail(`surfaceExtractor.${key}`, 'unknown field (typo guard)')
-    }
-  }
-  const { entryFile, extract } = value
-  if (
-    typeof entryFile !== 'string'
-    || entryFile === ''
-    || entryFile.startsWith('/')
-    || entryFile.startsWith('\\')
-    || /^[A-Za-z]:/u.test(entryFile)
-    || entryFile.includes('..')
-    || entryFile.includes('\0')
-  ) {
-    fail('surfaceExtractor.entryFile', 'must be a non-empty relative path without ".." or leading "/"')
-  }
-  if (typeof extract !== 'function') {
-    fail('surfaceExtractor.extract', 'must be a function')
-  }
-  return {
-    entryFile,
-    extract: extract as AdapterSurfaceExtractor['extract'],
-  }
-}
-
 function validateRequiresSurface(value: unknown, index: number): string | readonly string[] | undefined {
   if (value === undefined) return undefined
   if (typeof value === 'string') {
@@ -301,7 +253,7 @@ function validateRequiresSurface(value: unknown, index: number): string | readon
 export function normalizeAdapter(input: unknown, installedVersion: string, options?: { surfaceDigest?: string }): NormalizedAdapter {
   if (!isRecord(input)) fail('adapter', 'expected an object')
   for (const key of Object.keys(input)) {
-    if (key !== 'plugin' && key !== 'versions' && key !== 'routes' && key !== 'client' && key !== 'server' && key !== 'surfaces' && key !== 'defaultConsent' && key !== 'surfaceExtractor') {
+    if (key !== 'plugin' && key !== 'versions' && key !== 'routes' && key !== 'client' && key !== 'server' && key !== 'surfaces' && key !== 'defaultConsent') {
       fail(key, 'unknown field (typo guard)')
     }
   }
@@ -309,7 +261,6 @@ export function normalizeAdapter(input: unknown, installedVersion: string, optio
   if (defaultConsent !== undefined && typeof defaultConsent !== 'boolean') {
     fail('defaultConsent', 'must be a boolean')
   }
-  validateSurfaceExtractor(input.surfaceExtractor)
   if (typeof plugin !== 'string' || plugin === '' || plugin.length > 214 || !PLUGIN_PATTERN.test(plugin)) {
     fail('plugin', `"${String(plugin)}" is not an npm package name`)
   }
