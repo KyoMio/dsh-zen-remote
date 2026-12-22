@@ -1,4 +1,5 @@
 import type { ClientContext } from '../compat/types.ts'
+import { subscribeDomMutations } from '../dom-observer.ts'
 
 const PHONE_QUERY = '(max-width: 767px)'
 
@@ -283,18 +284,45 @@ export function installModelSheetExtras(ctx: ClientContext): void {
     // Synchronous in the observer callback, never behind rAF: the callback is
     // a microtask and runs before this frame paints, so the strip and the
     // parked nodes are in place the first time their frame is drawn. A rAF
-    // would land a frame late (AGENTS.md's "晚一帧" rule). Body-level
-    // childList is the same shape modal-back.ts uses. The observer also sees
-    // this effect's own moves; sync is idempotent, so the extra pass is a
-    // no-op.
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, { childList: true, subtree: true })
-    phone.addEventListener('change', sync)
-    sync()
+    // would land a frame late (AGENTS.md's "晚一帧" rule). Subscribing only
+    // while `phone.matches` holds keeps desktop browsers completely free of
+    // observer callbacks.
+    let unsubscribe: (() => void) | null = null
+
+    const updateSubscription = (): void => {
+      if (phone.matches) {
+        if (unsubscribe === null) {
+          unsubscribe = subscribeDomMutations({
+            selectors: [
+              BAR_SELECTOR,
+              '[data-slot="conversation.input.dock"]',
+              '[data-mobile-nav="composer-chips"]',
+            ],
+            targetSelectors: [
+              BAR_SELECTOR,
+              '[data-slot="conversation.input.dock"]',
+              '[data-mobile-nav="composer-chips"]',
+            ],
+            onMutation: sync,
+          })
+        }
+        sync()
+      } else {
+        if (unsubscribe !== null) {
+          unsubscribe()
+          unsubscribe = null
+        }
+        releaseAll()
+      }
+    }
+
+    phone.addEventListener('change', updateSubscription)
+    updateSubscription()
 
     return () => {
-      observer.disconnect()
-      phone.removeEventListener('change', sync)
+      unsubscribe?.()
+      unsubscribe = null
+      phone.removeEventListener('change', updateSubscription)
       releaseAll()
     }
   }, 'dsh-mobile-nav: composer chips extras')

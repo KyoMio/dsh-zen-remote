@@ -15,8 +15,9 @@ import { IconChevronLeftOutlineRegular, IconInfoOutlineRegular, IconPanelLeftOut
 import type { SessionId, UseJobs } from './compat/types.ts'
 import { NS } from './locales.ts'
 import { GO_HOME_EVENT, SESSION_INFO_EVENT } from './nav-store.ts'
-import { BETTER_TOGGLE, readSidebarTarget, toggleSidebarTarget } from './sidebar-panels.ts'
+import { BETTER_ROOT, BETTER_TOGGLE, OFFICIAL_PANEL, readSidebarTarget, toggleSidebarTarget } from './sidebar-panels.ts'
 import type { SidebarTarget } from './sidebar-panels.ts'
+import { subscribeDomMutations } from './dom-observer.ts'
 
 /*
  * The ⓘ button used to render a hand-built info glyph because the
@@ -105,10 +106,12 @@ function useSessionPanelExpanded(): boolean | null {
         attributeObserver?.disconnect()
       }
     }
-    const bodyObserver = new MutationObserver(bind)
-    bodyObserver.observe(document.body, { childList: true, subtree: true })
+    const unsubscribe = subscribeDomMutations({
+      selectors: [SESSION_PANEL_TOGGLE],
+      onMutation: bind,
+    })
     return () => {
-      bodyObserver.disconnect()
+      unsubscribe()
       attributeObserver?.disconnect()
     }
   }, [])
@@ -179,19 +182,32 @@ export function readViewTabs(): ViewTabInfo[] {
   }))
 }
 
+export function areViewTabsEqual(prev: readonly ViewTabInfo[], next: readonly ViewTabInfo[]): boolean {
+  if (prev.length !== next.length) return false
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i]
+    const b = next[i]
+    if (a === undefined || b === undefined) return false
+    if (a.label !== b.label || a.active !== b.active || a.el !== b.el) return false
+  }
+  return true
+}
+
 export function useViewTabs(): ViewTabInfo[] {
   const [tabs, setTabs] = useState<ViewTabInfo[]>(() => [])
   useEffect(() => {
-    const sync = (): void => setTabs(readViewTabs())
+    const sync = (): void => {
+      const next = readViewTabs()
+      setTabs((prev) => (areViewTabsEqual(prev, next) ? prev : next))
+    }
     sync()
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, {
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['aria-selected'],
-      childList: true,
+    return subscribeDomMutations({
+      selectors: [VIEW_TABLIST_SELECTOR, '[role="tab"]'],
+      targetSelectors: [VIEW_TABLIST_SELECTOR],
+      attributes: ['aria-selected'],
+      attributeTargetSelectors: ['[role="tab"]'],
+      onMutation: sync,
     })
-    return () => observer.disconnect()
   }, [])
   return tabs
 }
@@ -343,10 +359,12 @@ function useSidebarTarget(): SidebarTarget {
   const [target, setTarget] = useState<SidebarTarget>(readSidebarTarget)
   useEffect(() => {
     const check = (): void => setTarget(readSidebarTarget())
-    const observer = new MutationObserver(check)
-    observer.observe(document.body, { childList: true, subtree: true })
+    const unsubscribe = subscribeDomMutations({
+      selectors: [OFFICIAL_PANEL, BETTER_ROOT],
+      onMutation: check,
+    })
     check()
-    return () => observer.disconnect()
+    return unsubscribe
   }, [])
   return target
 }

@@ -19,6 +19,7 @@
  */
 
 import type { ClientContext } from '../compat/types.ts'
+import { subscribeDomMutations } from '../dom-observer.ts'
 import { hasLayer, popLayer, pushLayer } from '../history-nav.ts'
 
 const PHONE = '(max-width: 767px)'
@@ -65,14 +66,31 @@ export function installModalBack(ctx: ClientContext): void {
       }
     }
 
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-modal'] })
-    phone.addEventListener('change', sync)
-    sync()
+    let unsubscribe: (() => void) | null = null
+
+    const updateSubscription = (): void => {
+      if (phone.matches) {
+        if (unsubscribe === null) {
+          unsubscribe = subscribeDomMutations({
+            selectors: [MODAL],
+            attributes: ['aria-modal'],
+            onMutation: sync,
+          })
+        }
+      } else if (unsubscribe !== null) {
+        unsubscribe()
+        unsubscribe = null
+      }
+      sync()
+    }
+
+    phone.addEventListener('change', updateSubscription)
+    updateSubscription()
 
     return () => {
-      observer.disconnect()
-      phone.removeEventListener('change', sync)
+      unsubscribe?.()
+      unsubscribe = null
+      phone.removeEventListener('change', updateSubscription)
       for (const id of tracked.values()) if (hasLayer(id)) popLayer(id)
       tracked.clear()
     }
