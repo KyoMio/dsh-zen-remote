@@ -1,6 +1,7 @@
 import { TELEMETRY_ERROR_CODES, type TelemetryErrorCode } from './schema.js'
 
 const VALID_TELEMETRY_ERROR_CODES: ReadonlySet<string> = new Set<string>(TELEMETRY_ERROR_CODES)
+const FORBIDDEN_EXTRA_REASON_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
 
 const BRIDGE_REFUSAL_TELEMETRY_MAP: ReadonlyMap<string, TelemetryErrorCode> = new Map<string, TelemetryErrorCode>([
   ['not-consented', 'bridge_not_consented'],
@@ -43,7 +44,7 @@ export function mapBridgeRefusalToTelemetryCode(
 ): TelemetryErrorCode {
   const core = BRIDGE_REFUSAL_TELEMETRY_MAP.get(reason)
   if (core !== undefined) return core
-  if (extraMappings !== undefined) {
+  if (extraMappings !== undefined && !FORBIDDEN_EXTRA_REASON_KEYS.has(reason)) {
     let candidate: TelemetryErrorCode | undefined
     if (extraMappings instanceof Map) {
       candidate = extraMappings.get(reason)

@@ -216,6 +216,8 @@ test('adapter core: viaGatewayRefusals and refusalTelemetry validate strictly an
     ['invalid method', [{ path: '/p/x', methods: ['CONNECT'] }], /viaGatewayRefusals\[0\]\.methods/],
     ['status out of range', [{ path: '/p/x', status: 200 }], /viaGatewayRefusals\[0\]\.status/],
     ['non-integer status', [{ path: '/p/x', status: 403.5 }], /viaGatewayRefusals\[0\]\.status/],
+    ['rule is a Map', [new Map([['path', '/p/x']])], /viaGatewayRefusals\[0\]/],
+    ['rule is a Date', [new Date()], /viaGatewayRefusals\[0\]/],
   ]) {
     assert.throws(
       () => core.normalizeAdapter({ ...base, viaGatewayRefusals }, '1.0.0'),
@@ -230,12 +232,59 @@ test('adapter core: viaGatewayRefusals and refusalTelemetry validate strictly an
     ['empty reason key', { '': 'bridge_route_denied' }, /refusalTelemetry/],
     ['unknown telemetry code', { 'my-reason': 'unbounded_label' }, /refusalTelemetry\.my-reason/],
     ['non-string code', { 'my-reason': 42 }, /refusalTelemetry\.my-reason/],
+    ['Map instance', new Map([['my-reason', 'bridge_route_denied']]), /refusalTelemetry/],
+    ['Date instance', new Date(), /refusalTelemetry/],
   ]) {
     assert.throws(
       () => core.normalizeAdapter({ ...base, refusalTelemetry }, '1.0.0'),
       pattern,
       `invalid refusalTelemetry (${label}) must throw`,
     )
+  }
+})
+
+test('adapter core: refusal collectors skip malformed entries while keeping valid rules', async () => {
+  const core = await importLib('plugin-adapter-core.js')
+  const refusals = core.collectViaGatewayRefusals([
+    {
+      viaGatewayRefusals: [
+        { path: '/p/open', methods: ['POST'], status: 404 },
+        { path: '/p/bad-status', status: 200 },
+        new Map([['path', '/p/map']]),
+        { path: '/p/extra', status: 403, extra: true },
+      ],
+    },
+    { viaGatewayRefusals: new Map([['path', '/p/not-an-array']]) },
+    { viaGatewayRefusals: [{ path: '/p/admin', match: 'prefix', methods: ['GET', 'POST'] }] },
+    { refusalTelemetry: { unrelated: 'bridge_route_denied' } },
+  ])
+  assert.deepEqual(refusals, [
+    { path: '/p/open', methods: ['POST'], status: 404 },
+    { path: '/p/admin', match: 'prefix', methods: ['GET', 'POST'] },
+  ])
+
+  const ownForbidden = Object.assign(Object.create(null), {
+    'remote-open-unsupported': 'bridge_route_denied',
+    constructor: 'bridge_offline',
+    prototype: 'bridge_offline',
+    ['__proto__']: 'bridge_offline',
+  })
+  const telemetry = core.collectRefusalTelemetry([
+    { refusalTelemetry: ownForbidden },
+    { refusalTelemetry: { 'bad-code': 'unbounded_label', '': 'bridge_offline' } },
+    { refusalTelemetry: new Map([['mapped-reason', 'bridge_route_denied']]) },
+    { refusalTelemetry: new Date() },
+    { refusalTelemetry: { 'remote-clues-unsupported': 'bridge_route_denied' } },
+  ])
+  assert.equal(Object.getPrototypeOf(telemetry), null, 'collector returns a null-prototype map')
+  assert.deepEqual(
+    Object.keys(telemetry).sort(),
+    ['remote-clues-unsupported', 'remote-open-unsupported'],
+  )
+  assert.equal(telemetry['remote-open-unsupported'], 'bridge_route_denied')
+  assert.equal(telemetry['remote-clues-unsupported'], 'bridge_route_denied')
+  for (const key of ['constructor', 'prototype', '__proto__', 'bad-code', '']) {
+    assert.equal(Object.hasOwn(telemetry, key), false, `invalid/reserved key ${JSON.stringify(key)} was skipped`)
   }
 })
 

@@ -77,7 +77,13 @@ import { checkFetchRouteShape, installFetchRouteIntercept, shouldFallbackInstall
 import type { FetchRouteInterceptDiagnostics, FetchRouteInterceptHandle, FetchRouteShapeCheck } from './fetch-route-intercept.js'
 import { checkWebServerShape, installPluginRouteIntercept } from './plugin-route-intercept.js'
 import type { PluginRouteInterceptDiagnostics, PluginRouteInterceptHandle, WebServerShapeCheck } from './plugin-route-intercept.js'
-import { normalizeAdapter, adapterOwnsRegistryEntry, validateSurfaceExtractor } from './plugin-adapter-core.js'
+import {
+  normalizeAdapter,
+  adapterOwnsRegistryEntry,
+  validateSurfaceExtractor,
+  collectViaGatewayRefusals,
+  collectRefusalTelemetry,
+} from './plugin-adapter-core.js'
 import type { NormalizedAdapter } from './plugin-adapter-core.js'
 import { ADAPTERS } from './adapters/index.js'
 import { createRelayHandler, loadServerId, RELAY_PREFIX, resolveDshVersion } from './relay-server.js'
@@ -1246,7 +1252,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   })
   if (servesRole(effective.values.role)) {
     // Run before DSH's own webserver/request listener for browser QR login.
-    const adapterViaGatewayRefusals = ADAPTERS.flatMap((adapter) => adapter.viaGatewayRefusals ?? [])
+    const adapterViaGatewayRefusals = collectViaGatewayRefusals(ADAPTERS)
     ctx.on('webserver/request', createRemoteConnectionGuard({ extraRefusals: adapterViaGatewayRefusals }), { prepend: true })
     // A row that switched from client to host must not leave a stale relay
     // client where getRelayClient() can find it — and no stale
@@ -3337,13 +3343,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         telemetryClient.recordError({ subsystem: 'plugin_bridge', errorCode: 'shape_mismatch' })
         return
       }
-      const adapterRefusalTelemetry: Record<string, TelemetryErrorCode> = Object.create(null)
-      for (const adapter of ADAPTERS) {
-        if (adapter.refusalTelemetry === undefined) continue
-        for (const [key, code] of Object.entries(adapter.refusalTelemetry)) {
-          adapterRefusalTelemetry[key] = code
-        }
-      }
+      const adapterRefusalTelemetry = collectRefusalTelemetry(ADAPTERS)
       const handle = installPluginRouteIntercept({
         webServer: raw,
         registry,

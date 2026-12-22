@@ -789,6 +789,19 @@ test('Unit 1B: mapBridgeRefusalToTelemetryCode maps refusal strings to bounded t
   assert.equal(mapBridgeRefusalToTelemetryCode('constructor', { custom: 'bridge_route_denied' }), 'bridge_refused')
   assert.equal(mapBridgeRefusalToTelemetryCode('offline', { offline: 'bridge_route_denied' }), 'bridge_offline', 'core rules win over extraMappings')
   assert.equal(mapBridgeRefusalToTelemetryCode('custom', { custom: 'not_a_real_code' }), 'bridge_refused', 'invalid extra code falls back to bridge_refused')
+  const ownReserved = {
+    ['__proto__']: 'bridge_route_denied',
+    constructor: 'bridge_route_denied',
+    prototype: 'bridge_route_denied',
+  }
+  for (const reason of ['__proto__', 'constructor', 'prototype']) {
+    assert.equal(mapBridgeRefusalToTelemetryCode(reason, ownReserved), 'bridge_refused', `own ${reason} falls back`)
+    assert.equal(
+      mapBridgeRefusalToTelemetryCode(reason, new Map([[reason, 'bridge_route_denied']])),
+      'bridge_refused',
+      `Map ${reason} falls back`,
+    )
+  }
 })
 
 test('Unit 1B: WS upgrade refusals throttle telemetry per (plugin, reason) while keeping 503 and diagnostics accurate', async (t) => {
