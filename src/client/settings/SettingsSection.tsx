@@ -70,7 +70,7 @@ import type {
 } from '../../client-data/settings-form.ts'
 import { NS } from '../locales.ts'
 import { copyTextToClipboard } from '../clipboard.ts'
-import { FormError, StatusNotice, useAnnouncer } from '../LiveRegion.tsx'
+import { FormError, useAnnouncer } from '../LiveRegion.tsx'
 import { qrPngDataUrl } from '../../client-data/qr.ts'
 import { remoteDropDiagnostics } from '../effects/remote-drop.ts'
 import { describeShare } from '../../client-data/shares.ts'
@@ -220,6 +220,22 @@ function clientStatusText(view: ClientConnectionView, now: number, t: SectionT):
     case 'unexpected': return t('settings.client.statusUnexpected')
     case 'invalidUrl': return t('settings.client.statusInvalidUrl')
     default: return t('settings.client.statusUnpaired')
+  }
+}
+
+/**
+ * Copy for a discrete connection transition. The retry countdown is excluded:
+ * it changes every second, and announcing it would queue a new message each
+ * tick. The state string, not the clock, drives when this is spoken.
+ */
+function clientAnnouncementText(view: ClientConnectionView, t: SectionT): string {
+  const line = clientStatusLineOf(view, 0)
+  switch (line.kind) {
+    case 'offlineRetry':
+    case 'offlineRetrySoon':
+      return view.state === 'unexpected' ? t('settings.client.statusUnexpected') : t('settings.client.statusUnreachable')
+    default:
+      return clientStatusText(view, 0, t)
   }
 }
 
@@ -487,6 +503,20 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     || hasServerDiag
     || (legacyTopDiag && (clientView.lastError !== '' || clientView.compat !== undefined || (clientView.pluginBridge?.length ?? 0) > 0))
   )
+
+  // Announce only discrete connection transitions. The visible line below
+  // carries a per-second retry countdown, so giving it a live region would
+  // queue one announcement per second; the wire state is the stable key.
+  const announcedStateRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (clientView === undefined) {
+      announcedStateRef.current = null
+      return
+    }
+    if (announcedStateRef.current === clientView.state) return
+    announcedStateRef.current = clientView.state
+    announce(clientAnnouncementText(clientView, t))
+  }, [clientView, announce, t])
 
   useEffect(() => {
     if (!clientCountingDown) return
@@ -2325,13 +2355,13 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
 
           <h3 className="zr-settings-card-title">{t('settings.client.statusTitle')}</h3>
           <div className="zr-settings-row" style={{ paddingBottom: 4 }}>
-            <StatusNotice
+            <p
               className="zr-settings-status-line"
               style={{ flex: 1 }}
               data-down={clientView !== undefined && (clientView.state === 'unreachable' || clientView.state === 'unexpected' || clientView.state === 'revoked' || clientView.state === 'invalid-url' || clientView.state === 'incompatible') ? 'true' : undefined}
             >
               {clientView === undefined ? '' : clientStatusText(clientView, now, t)}
-            </StatusNotice>
+            </p>
             {/* T43 立即重连（#56 重订资格）：按钮看真实 offline 状态
                 （'unreachable' = wire 'offline'），不再要求 nextRetryAt ——
                 梯子可能恰好没有计时器在排（刚加入的握手死掉），那正是

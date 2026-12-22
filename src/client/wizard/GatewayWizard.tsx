@@ -375,6 +375,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [allowRemoteEnvsBusy, setAllowRemoteEnvsBusy] = useState(false)
   const [showRemoteEnvironments, setShowRemoteEnvironments] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
+  const [formErrorSeq, setFormErrorSeq] = useState(0)
   const [savingConfig, setSavingConfig] = useState(false)
   const [hostSavedInSession, setHostSavedInSession] = useState(false)
   const [wizardStatus, setWizardStatus] = useState<WizardStatusBody | undefined>()
@@ -1416,6 +1417,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const advanceFromConfigure = async (): Promise<void> => {
     setFormError(null)
     if (!readiness.ok) {
+      setFormErrorSeq((seq) => seq + 1)
       setFormError(readiness.error)
       return
     }
@@ -1634,10 +1636,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     const trimmedUrl = clientServerUrl.trim()
     const normalizedCode = normalizePairingCode(clientPairCode)
     if (trimmedUrl === '' || !/^https?:\/\//i.test(trimmedUrl)) {
+      setFormErrorSeq((seq) => seq + 1)
       setFormError('bad-client-url')
       return
     }
     if (normalizedCode === '') {
+      setFormErrorSeq((seq) => seq + 1)
       setFormError('bad-client-code')
       return
     }
@@ -3981,7 +3985,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       <FormError className="zr-wizard-notice" data-tone="error">
                         {tokenNotice === 'failed' ? t('wizard.token.saveFailed') : null}
                       </FormError>
-                      <FormError className="zr-wizard-notice" data-tone="error">
+                      <FormError className="zr-wizard-notice" data-tone="error" announceSeq={formErrorSeq}>
                         {formError !== null
                           ? t(formError === 'bad-domain' ? 'wizard.badDomain' : formError === 'bad-port' ? 'wizard.badPort' : formError === 'missing-token' ? 'wizard.missingToken' : 'wizard.badServerUrl')
                           : null}
@@ -4043,10 +4047,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         </div>
                       </div>
 
-                      <FormError className="zr-wizard-notice" data-tone="error">
+                      <FormError className="zr-wizard-notice" data-tone="error" announceSeq={formErrorSeq}>
                         {formError === 'bad-client-url' ? t('settings.client.failInvalid') : null}
                       </FormError>
-                      <FormError className="zr-wizard-notice" data-tone="error">
+                      <FormError className="zr-wizard-notice" data-tone="error" announceSeq={formErrorSeq}>
                         {formError === 'bad-client-code' ? t('settings.client.failBadCode') : null}
                       </FormError>
                       <FormError className="zr-wizard-notice" data-tone="error">
@@ -5056,9 +5060,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           <span className="zr-wizard-hint">{device.nodeId}</span>
                         </div>
 
+                        <FormError className="zr-wizard-notice" data-tone="error">
+                          {device.path === 'mismatch' ? t('wizard.peer.mismatchNote') : null}
+                        </FormError>
                         {device.path === 'mismatch' ? (
                           <>
-                            <FormError className="zr-wizard-notice" data-tone="error">{t('wizard.peer.mismatchNote')}</FormError>
                             <div className="zr-wizard-deviceActions">
                               <button
                                 type="button"

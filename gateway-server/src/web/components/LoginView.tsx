@@ -204,6 +204,7 @@ export function LoginView(props: LoginViewProps) {
 
   const [otpCode, setOtpCode] = useState('');
   const [codeHint, setCodeHint] = useState<LocaleKey | null>(null);
+  const [codeSeq, setCodeSeq] = useState(0);
   const sendCodeSeq = useRef(0);
   const cooldown = useResendCooldown();
   const [newPassword, setNewPassword] = useState('');
@@ -277,6 +278,7 @@ export function LoginView(props: LoginViewProps) {
     const result = await onSendOtp(mode === 'forgot' ? 'reset_password' : 'signup', email, isCurrent);
     if (!isCurrent()) return;
     if (result !== null) {
+      setCodeSeq((count) => count + 1);
       setCodeHint('auth.codeSent');
       cooldown.start(result.cooldownSec);
     }
@@ -339,7 +341,7 @@ export function LoginView(props: LoginViewProps) {
           {cooldown.seconds > 0 ? t('auth.resendCooldown', { n: cooldown.seconds }) : t('auth.sendCode')}
         </button>
       </div>
-      <StatusNotice className="login-hint" style={{ margin: '6px 0 0' }}>
+      <StatusNotice className="login-hint" style={{ margin: '6px 0 0' }} announceSeq={codeSeq}>
         {codeHint !== null ? t(codeHint) : null}
       </StatusNotice>
     </div>
@@ -379,6 +381,8 @@ export function LoginView(props: LoginViewProps) {
           <span className="login-brand-title">{t('app.title')}</span>
         </div>
 
+        <StatusNotice className="login-hint">{resetDone ? t('auth.resetDone') : null}</StatusNotice>
+
         {forgot ? (
           <form onSubmit={(e) => void handleSubmit(e)}>
             <div style={{ marginBottom: 12 }}>
@@ -413,7 +417,6 @@ export function LoginView(props: LoginViewProps) {
           </form>
         ) : (
           <form onSubmit={(e) => void handleSubmit(e)}>
-            <StatusNotice className="login-hint">{resetDone ? t('auth.resetDone') : null}</StatusNotice>
             {signupAllowed && (
               <div className="tabs" role="tablist" aria-label={t('a11y.authMode')} onKeyDown={handleTablistKeyDown}>
                 <button

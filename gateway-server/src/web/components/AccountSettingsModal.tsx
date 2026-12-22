@@ -160,6 +160,7 @@ function ChangeEmailSection(props: {
   const [formKey, setFormKey] = useState(0);
   const [errorKey, setErrorKey] = useState<LocaleKey | null>(null);
   const cooldown = useResendCooldown();
+  const [codeSeq, setCodeSeq] = useState(0);
 
   const emailTrimmed = newEmail.trim();
   const emailReady = /^[^\s@]+@[^\s@]+$/.test(emailTrimmed);
@@ -217,6 +218,7 @@ function ChangeEmailSection(props: {
         const result = await onRequestEmailChange(currentPassword, emailTrimmed);
         if (result.otpRequired) {
           setOtpStep(true);
+          setCodeSeq((seq) => seq + 1);
           setCodeHint('auth.codeSent');
           cooldown.start(result.cooldownSec);
           setOtpCode('');
@@ -243,6 +245,7 @@ function ChangeEmailSection(props: {
     setErrorKey(null);
     try {
       const result = await onRequestEmailChange(currentPassword, emailTrimmed);
+      setCodeSeq((seq) => seq + 1);
       setCodeHint('auth.codeSent');
       cooldown.start(result.cooldownSec);
     } catch (err) {
@@ -322,11 +325,12 @@ function ChangeEmailSection(props: {
               {cooldown.seconds > 0 ? t('auth.resendCooldown', { n: cooldown.seconds }) : t('auth.sendCode')}
             </button>
           </div>
-          <StatusNotice className="login-hint" style={{ margin: '6px 0 0' }}>
-            {codeHint !== null ? t(codeHint) : null}
-          </StatusNotice>
         </div>
       )}
+
+      <StatusNotice className="login-hint" style={{ margin: '6px 0 0' }} announceSeq={codeSeq}>
+        {smtpConfigured && otpStep && codeHint !== null ? t(codeHint) : null}
+      </StatusNotice>
 
       {errorKey !== null && <p className="form-error" role="alert">{t(errorKey)}</p>}
       <div className="modal-foot">

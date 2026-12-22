@@ -6,11 +6,15 @@ type LiveRegionElement = 'p' | 'div' | 'span';
 export interface FormErrorProps extends Omit<HTMLAttributes<HTMLElement>, 'children' | 'role'> {
   children?: ReactNode;
   as?: LiveRegionElement;
+  /** Monotonic counter: advancing it replays unchanged text for screen readers. */
+  announceSeq?: number;
 }
 
 export interface StatusNoticeProps extends Omit<HTMLAttributes<HTMLElement>, 'children' | 'role'> {
   children?: ReactNode;
   as?: LiveRegionElement;
+  /** Monotonic counter: advancing it replays unchanged text for screen readers. */
+  announceSeq?: number;
 }
 
 export interface UseAnnouncerOptions {
@@ -30,6 +34,78 @@ function hasVisibleContent(children: ReactNode): boolean {
 }
 
 /**
+ * The exact text a live region would commit for these children, or null when
+ * the content has no textual signature (empty, or an opaque element tree).
+ * Two consecutive commits with the same non-null signature are indistinguishable
+ * to a screen reader, so replaying them needs the explicit clear + restore.
+ */
+export function extractTextSignature(children: ReactNode): string | null {
+  if (typeof children === 'string') {
+    const trimmed = children.trim();
+    return trimmed === '' ? null : trimmed;
+  }
+  if (typeof children === 'number') return String(children);
+  if (Array.isArray(children)) {
+    let signature = '';
+    for (const child of children) {
+      const part = extractTextSignature(child);
+      if (part !== null) signature += part;
+    }
+    return signature === '' ? null : signature;
+  }
+  return null;
+}
+
+function scheduleNextFrame(cb: () => void): () => void {
+  if (typeof requestAnimationFrame === 'function' && typeof cancelAnimationFrame === 'function') {
+    const id = requestAnimationFrame(cb);
+    return () => cancelAnimationFrame(id);
+  }
+  const id = setTimeout(cb, 0);
+  return () => clearTimeout(id);
+}
+
+/**
+ * Keeps a live region empty for exactly one commit when `announceSeq` advances
+ * over otherwise unchanged text, then restores the text on the next frame. The
+ * empty text must commit before the restore is scheduled: scheduling both from
+ * one event lets React merge them into zero DOM text changes, which screen
+ * readers never announce.
+ */
+function useReplayedClear(announceSeq: number | undefined, textKey: string | null): boolean {
+  const [cleared, setCleared] = useState(false);
+  // Bumped on every replay so a repeat that arrives while the restore frame is
+  // still pending cancels the stale frame and schedules a fresh one.
+  const [replayEpoch, setReplayEpoch] = useState(0);
+  const lastSeqRef = useRef<number | undefined>(announceSeq);
+  const lastTextRef = useRef<string | null>(textKey);
+
+  useEffect(() => {
+    const previousSeq = lastSeqRef.current;
+    const previousText = lastTextRef.current;
+    lastSeqRef.current = announceSeq;
+    lastTextRef.current = textKey;
+    if (textKey !== previousText) {
+      // New copy must never get hidden by a clear requested for the old one.
+      setCleared(false);
+      return;
+    }
+    if (announceSeq === undefined || previousSeq === undefined || announceSeq <= previousSeq) return;
+    if (textKey === null || previousText === null) return;
+    setCleared(true);
+    setReplayEpoch((epoch) => epoch + 1);
+  }, [announceSeq, textKey]);
+
+  useEffect(() => {
+    if (!cleared) return;
+    const cancel = scheduleNextFrame(() => { setCleared(false); });
+    return cancel;
+  }, [cleared, replayEpoch]);
+
+  return cleared;
+}
+
+/**
  * Persistent ARIA alert container for dynamic form and action errors.
  * Keeps the `role="alert"` node mounted in the accessibility tree before text
  * insertion so assistive technologies reliably announce new errors.
@@ -40,20 +116,23 @@ export function FormError({
   id,
   style,
   as = 'p',
+  announceSeq,
   ...rest
 }: FormErrorProps): ReactElement {
   const Tag = as;
   const visible = hasVisibleContent(children);
+  const replaying = useReplayedClear(announceSeq, extractTextSignature(children));
+  const shown = visible && !replaying;
   return (
     <Tag
-      {...(visible ? rest : {})}
+      {...(shown ? rest : {})}
       id={id}
       role="alert"
       aria-atomic="true"
-      className={visible ? className : 'sr-only'}
-      style={visible ? style : undefined}
+      className={shown ? className : 'sr-only'}
+      style={shown ? style : undefined}
     >
-      {visible ? children : null}
+      {shown ? children : null}
     </Tag>
   );
 }
@@ -68,45 +147,45 @@ export function StatusNotice({
   id,
   style,
   as = 'p',
+  announceSeq,
   ...rest
 }: StatusNoticeProps): ReactElement {
   const Tag = as;
   const visible = hasVisibleContent(children);
+  const replaying = useReplayedClear(announceSeq, extractTextSignature(children));
+  const shown = visible && !replaying;
   return (
     <Tag
-      {...(visible ? rest : {})}
+      {...(shown ? rest : {})}
       id={id}
       role="status"
       aria-live="polite"
       aria-atomic="true"
-      className={visible ? className : 'sr-only'}
-      style={visible ? style : undefined}
+      className={shown ? className : 'sr-only'}
+      style={shown ? style : undefined}
     >
-      {visible ? children : null}
+      {shown ? children : null}
     </Tag>
   );
-}
-
-function scheduleNextFrame(cb: () => void): () => void {
-  if (typeof requestAnimationFrame === 'function' && typeof cancelAnimationFrame === 'function') {
-    const id = requestAnimationFrame(cb);
-    return () => cancelAnimationFrame(id);
-  }
-  const id = setTimeout(cb, 0);
-  return () => clearTimeout(id);
 }
 
 /**
  * Visually hidden polite live-region announcer hook.
  * Returns a stable intrinsic `<span>` element (`announcer`) whose DOM node
- * identity stays fixed across `announce()` calls; repeated identical messages
- * clear text content first and re-insert on the next frame so screen readers
- * re-announce them reliably.
+ * identity stays fixed across `announce()` calls. Repeating the same message
+ * commits empty text first and restores it only after that commit lands, so a
+ * batched clear plus restore cannot collapse into a zero-change render and a
+ * frame that runs before the commit cannot swallow the replay.
  */
 export function useAnnouncer(options?: UseAnnouncerOptions): AnnouncerHandle {
   const politeness = options?.politeness ?? 'polite';
   const [message, setMessage] = useState('');
-  const currentRef = useRef('');
+  // Advances on every replay so the empty commit lands even when the rendered
+  // text is already empty; the restore effect keys off both values.
+  const [clearEpoch, setClearEpoch] = useState(0);
+  // Only ever mirrors the text actually committed to the DOM.
+  const committedRef = useRef('');
+  const pendingRestoreRef = useRef<string | null>(null);
   const cancelPendingRef = useRef<(() => void) | null>(null);
 
   const cancelPending = useCallback((): void => {
@@ -118,36 +197,52 @@ export function useAnnouncer(options?: UseAnnouncerOptions): AnnouncerHandle {
 
   useEffect(() => {
     return () => {
+      pendingRestoreRef.current = null;
       cancelPending();
     };
   }, [cancelPending]);
 
+  // Runs after a commit: only an already-committed empty text may schedule the
+  // restore, so the replay always produces a real text change.
+  useEffect(() => {
+    committedRef.current = message;
+    if (message !== '' || pendingRestoreRef.current === null) return;
+    const restore = pendingRestoreRef.current;
+    cancelPendingRef.current = scheduleNextFrame(() => {
+      cancelPendingRef.current = null;
+      pendingRestoreRef.current = null;
+      setMessage(restore);
+    });
+    return () => { cancelPending(); };
+  }, [message, clearEpoch, cancelPending]);
+
   const clear = useCallback((): void => {
     cancelPending();
-    currentRef.current = '';
+    pendingRestoreRef.current = null;
     setMessage('');
   }, [cancelPending]);
 
   const announce = useCallback(
     (raw: string): void => {
-      cancelPending();
       const next = raw.trim();
       if (next === '') {
-        currentRef.current = '';
+        cancelPending();
+        pendingRestoreRef.current = null;
         setMessage('');
         return;
       }
-      if (currentRef.current === next) {
-        currentRef.current = '';
+      // Same text as the visible region or as a restore already in flight:
+      // commit empty text now and replay only after that commit lands, so two
+      // identical calls inside one batch still produce a real text change.
+      if (committedRef.current === next || pendingRestoreRef.current === next) {
+        cancelPending();
+        pendingRestoreRef.current = next;
         setMessage('');
-        cancelPendingRef.current = scheduleNextFrame(() => {
-          cancelPendingRef.current = null;
-          currentRef.current = next;
-          setMessage(next);
-        });
+        setClearEpoch((epoch) => epoch + 1);
         return;
       }
-      currentRef.current = next;
+      cancelPending();
+      pendingRestoreRef.current = null;
       setMessage(next);
     },
     [cancelPending],
