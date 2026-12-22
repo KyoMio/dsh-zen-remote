@@ -4199,3 +4199,110 @@ test('welcome with two peers reads networkInterfaces once when the first read fa
   }
   assert.deepEqual(uncaught, [])
 })
+
+test('PeerEngine parses peer natType and portDelta from welcome, peer-joined, and punch-coordinate and forwards them to punch', async (t) => {
+  const gateway = await startFakeWsGateway({ challenge: true })
+  const peerWelcome = generatePeerIdentity()
+  const peerJoined = generatePeerIdentity()
+  const sentPorts = []
+
+  const spySocket = dgram.createSocket('udp4')
+  await new Promise((resolve) => spySocket.bind(0, '127.0.0.1', resolve))
+  const origSend = spySocket.send.bind(spySocket)
+  spySocket.send = (buf, port, host, ...rest) => {
+    sentPorts.push({ host, port })
+    return origSend(buf, port, host, ...rest)
+  }
+
+  gateway.welcome = authorizedWelcome({
+    peers: [
+      {
+        nodeId: peerWelcome.nodeId,
+        publicKeyHex: peerWelcome.publicKeyHex,
+        name: 'sym-welcome',
+        lanEndpoints: [],
+        reflexiveEndpoint: '127.0.0.1:41000',
+        natType: 'symmetric',
+        portDelta: 3,
+        connSeq: 1,
+      },
+    ],
+  })
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-nat-stride-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const stateFile = path.join(home, 'zen-remote-state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  writePeerNetwork(stateFile, {
+    gatewayWsUrl: `ws://127.0.0.1:${gateway.port}`,
+    gatewayHttpOrigin: `http://127.0.0.1:${gateway.port}`,
+    networkId: randomHex(8),
+    joinedAt: 1,
+  })
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'test',
+    serverName: () => 'nat-stride-node',
+    udpSocket: spySocket,
+    udpProbe: null,
+    log: () => {},
+  })
+  t.after(async () => {
+    engine.stop()
+    try { spySocket.close() } catch {}
+    await gateway.close()
+  })
+  engine.resumeFromState()
+
+  await waitFor(
+    () => engine.status().gatewayState === 'authorized' && engine.status().peers.length === 1,
+    'authorized with welcome symmetric peer',
+  )
+
+  // Local NAT transitions to cone via nat-updated -> triggers predicted spray for welcome peer (stride +3)
+  sentPorts.length = 0
+  gateway.send({ type: 'nat-updated', natType: 'cone' })
+  await waitFor(
+    () => sentPorts.some((p) => p.host === '127.0.0.1' && p.port === 41006),
+    'welcome symmetric peer receives stride-predicted HELLO after local natType becomes cone',
+  )
+
+  // peer-joined with symmetric + portDelta=4 -> immediately sprays stride +4
+  sentPorts.length = 0
+  gateway.send({
+    type: 'peer-joined',
+    nodeId: peerJoined.nodeId,
+    publicKeyHex: peerJoined.publicKeyHex,
+    name: 'sym-joined',
+    lanEndpoints: [],
+    reflexiveEndpoint: '127.0.0.1:42000',
+    natType: 'symmetric',
+    portDelta: 4,
+    connSeq: 2,
+  })
+  await waitFor(
+    () => sentPorts.some((p) => p.host === '127.0.0.1' && p.port === 42008),
+    'peer-joined symmetric peer receives stride-predicted HELLO',
+  )
+
+  // punch-coordinate updates portDelta to +5 on same reflexiveEndpoint -> sprays stride +5
+  sentPorts.length = 0
+  gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peerJoined.nodeId,
+    publicKeyHex: peerJoined.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: '127.0.0.1:42000',
+    natType: 'symmetric',
+    portDelta: 5,
+    connSeq: 2,
+  })
+  await waitFor(
+    () => sentPorts.some((p) => p.host === '127.0.0.1' && p.port === 42010),
+    'punch-coordinate updated portDelta triggers new stride-predicted HELLO',
+  )
+})
+

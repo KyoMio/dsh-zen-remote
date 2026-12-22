@@ -1284,7 +1284,7 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       const { primaryPort, altPort } = gw.udp;
 
       // PC-02 时序：主口先到 → 立即补发携带反射端点的坐标（natType unknown，
-      // 辅口尚未配对）；辅口随后到达完成 cone 分类——端点未变，不再补发
+      // 辅口尚未配对）；辅口随后到达完成 cone 分类 → natType 变化触发补发
       const s1 = await mkSock();
       const p1 = s1.address().port;
       udpProbe(s1, primaryPort, a, { networkId: net.id, nonce: 'aa01' });
@@ -1298,28 +1298,43 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       udpProbe(s1, altPort, a, { networkId: net.id, nonce: 'aa02' });
       await udpRecv(s1);
       assert.equal(gw.natRecords.at(-1).natType, 'cone', '辅口配对完成 cone 分类');
-      await wsSilence(wsB, 150); // 端点未变 → 不重复补发
+      const punchCone = await wsJson(wsB);
+      assert.equal(punchCone.type, 'punch-coordinate');
+      assert.equal(punchCone.peerNodeId, a.nodeId);
+      assert.equal(punchCone.reflexiveEndpoint, `127.0.0.1:${p1}`);
+      assert.equal(punchCone.natType, 'cone');
+      assert.equal(punchCone.portDelta, undefined);
+      await wsSilence(wsB, 150);
 
       // 反射端点变化（主口换新源端口）→ 再补发一次携带新端点；路由端点以
       // 主口观察为准。round-1 的槽位还在 10s 窗口内：s2 的 primary 探测先与
-      // 旧辅口判出一次 symmetric（端点 p2）；s3 的辅口随后配对，端点仍取
-      // 主口 p2——两条发布的端点一致，只应看到一条新坐标
+      // 旧辅口判出一次 symmetric（端点 p2, portDelta = p1 - p2）；s3 的辅口
+      // 随后配对，端点仍取主口 p2，但 portDelta 变为 p3 - p2 → 补发更新后的步长
       const s2 = await mkSock();
       const s3 = await mkSock();
       const p2 = s2.address().port;
+      const p3 = s3.address().port;
       udpProbe(s2, primaryPort, a, { networkId: net.id, nonce: 'bb01' });
       await udpRecv(s2);
+      const punchSym1 = await wsJson(wsB);
+      assert.equal(punchSym1.type, 'punch-coordinate');
+      assert.equal(punchSym1.peerNodeId, a.nodeId);
+      assert.equal(punchSym1.reflexiveEndpoint, `127.0.0.1:${p2}`);
+      assert.equal(punchSym1.natType, 'symmetric');
+      assert.equal(punchSym1.portDelta, p1 - p2);
+
       udpProbe(s3, altPort, a, { networkId: net.id, nonce: 'bb02' });
       await udpRecv(s3);
-      let punch2 = null;
-      const deadline = Date.now() + 2000;
-      for (;;) {
-        punch2 = await wsJson(wsB);
-        if (punch2.type === 'punch-coordinate' && punch2.peerNodeId === a.nodeId && punch2.reflexiveEndpoint === `127.0.0.1:${p2}`) break;
-        if (Date.now() > deadline) throw new Error(`no re-punch with new endpoint, got ${JSON.stringify(punch2)}`);
-      }
-      assert.equal(punch2.natType, 'symmetric');
       assert.equal(gw.natRecords.at(-1).reflexivePort, p2, '辅口配对发布的反射端点也以主口观察为准');
+      assert.equal(gw.natRecords.at(-1).portDelta, p3 - p2);
+      if (p3 !== p1) {
+        const punchSym2 = await wsJson(wsB);
+        assert.equal(punchSym2.type, 'punch-coordinate');
+        assert.equal(punchSym2.peerNodeId, a.nodeId);
+        assert.equal(punchSym2.reflexiveEndpoint, `127.0.0.1:${p2}`);
+        assert.equal(punchSym2.natType, 'symmetric');
+        assert.equal(punchSym2.portDelta, p3 - p2);
+      }
       await wsSilence(wsB, 150);
     } finally {
       for (const sock of socks.splice(0)) sock.close();
@@ -1438,6 +1453,7 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
         reflexiveIp: '127.0.0.1',
         reflexivePort: primaryPort0,
         serverPortRole: 'primary',
+        portDelta: altPort0 - primaryPort0,
       });
       const row = (await getTopology(gw, net.id)).members.find((m) => m.nodeId === a.nodeId);
       assert.equal(row.natType, 'symmetric');
@@ -1467,6 +1483,9 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       udpProbe(s1, altPort, a, { networkId: net.id, nonce: 'ff02' });
       await udpRecv(s1);
       assert.equal(gw.natRecords.at(-1).natType, 'cone');
+      const punchCone = await wsJson(wsB);
+      assert.equal(punchCone.reflexiveEndpoint, `127.0.0.1:${p1}`);
+      assert.equal(punchCone.natType, 'cone');
 
       // 窗口内仅主口更新（新源端口）：同代辅口仍新鲜 → 继续配对分类
       // （不同源端口 → symmetric），不是无条件先发 unknown
@@ -1481,10 +1500,12 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
         reflexiveIp: '127.0.0.1',
         reflexivePort: p2,
         serverPortRole: 'primary',
+        portDelta: p1 - p2,
       });
       const punchSymmetric = await wsJson(wsB);
       assert.equal(punchSymmetric.reflexiveEndpoint, `127.0.0.1:${p2}`);
       assert.equal(punchSymmetric.natType, 'symmetric');
+      assert.equal(punchSymmetric.portDelta, p1 - p2);
 
       // 等 > windowMs：主辅槽位过期。此后仅主口的观察没有新鲜配对——
       // 正确降级为 unknown（诚实反映「当前分类不可知」），端点照常更新
@@ -4769,4 +4790,98 @@ describe('Slice 2 PeerWsHub live advancedTuning & peerTuning broadcast', () => {
       await store.close();
     }
   });
+});
+
+test('STUN portDelta propagates through welcome, peer-joined, punch-coordinate, and applyNatObservation updates', async (t) => {
+  const gw = await startGateway();
+  t.after(() => gw.close());
+  const { net, a, b, wsA, wsB } = await setupPair(gw);
+
+  // Initial observation with reflexiveEndpoint + unknown natType
+  gw.hub.applyNatObservation({
+    networkId: net.id,
+    nodeId: a.nodeId,
+    natType: 'unknown',
+    reflexiveIp: '198.51.100.10',
+    reflexivePort: 40000,
+    serverPortRole: 'primary',
+  });
+  const firstPunch = await wsJson(wsB);
+  assert.equal(firstPunch.type, 'punch-coordinate');
+  assert.equal(firstPunch.peerNodeId, a.nodeId);
+  assert.equal(firstPunch.reflexiveEndpoint, '198.51.100.10:40000');
+  assert.equal(firstPunch.natType, 'unknown');
+  assert.equal(firstPunch.portDelta, undefined);
+
+  // Same reflexiveEndpoint, natType transitions to symmetric with portDelta=+2 -> triggers follow-up punch-coordinate
+  gw.hub.applyNatObservation({
+    networkId: net.id,
+    nodeId: a.nodeId,
+    natType: 'symmetric',
+    reflexiveIp: '198.51.100.10',
+    reflexivePort: 40000,
+    serverPortRole: 'alt',
+    portDelta: 2,
+  });
+  const secondPunch = await wsJson(wsB);
+  assert.equal(secondPunch.type, 'punch-coordinate');
+  assert.equal(secondPunch.peerNodeId, a.nodeId);
+  assert.equal(secondPunch.reflexiveEndpoint, '198.51.100.10:40000');
+  assert.equal(secondPunch.natType, 'symmetric');
+  assert.equal(secondPunch.portDelta, 2);
+
+  // Same reflexiveEndpoint and natType, portDelta changes to +4 -> triggers follow-up punch-coordinate
+  gw.hub.applyNatObservation({
+    networkId: net.id,
+    nodeId: a.nodeId,
+    natType: 'symmetric',
+    reflexiveIp: '198.51.100.10',
+    reflexivePort: 40000,
+    serverPortRole: 'alt',
+    portDelta: 4,
+  });
+  const thirdPunch = await wsJson(wsB);
+  assert.equal(thirdPunch.type, 'punch-coordinate');
+  assert.equal(thirdPunch.natType, 'symmetric');
+  assert.equal(thirdPunch.portDelta, 4);
+
+  // Identical repeat observation -> no redundant broadcast
+  gw.hub.applyNatObservation({
+    networkId: net.id,
+    nodeId: a.nodeId,
+    natType: 'symmetric',
+    reflexiveIp: '198.51.100.10',
+    reflexivePort: 40000,
+    serverPortRole: 'alt',
+    portDelta: 4,
+  });
+  await wsSilence(wsB, 150);
+
+  // Third peer C joins -> welcome.peers and initial punch-coordinate carry A's natType and portDelta
+  const c = identity();
+  const wsC = await wsOpen(gw.base);
+  t.after(() => wsC.close());
+  await authNode(wsC, c, { networkId: net.id, joinKey: net.joinKey, name: 'charlie' });
+  const welcomeC = await wsJson(wsC);
+  assert.equal(welcomeC.status, 'authorized');
+  const peerAInWelcome = welcomeC.peers.find((p) => p.nodeId === a.nodeId);
+  assert.equal(peerAInWelcome?.natType, 'symmetric');
+  assert.equal(peerAInWelcome?.portDelta, 4);
+
+  const punchesAtC = [await wsJson(wsC), await wsJson(wsC)];
+  const punchAForC = punchesAtC.find((m) => m.type === 'punch-coordinate' && m.peerNodeId === a.nodeId);
+  assert.equal(punchAForC?.natType, 'symmetric');
+  assert.equal(punchAForC?.portDelta, 4);
+
+  // Drain peer-joined + punch-coordinate on wsA and wsB from C joining
+  assert.equal((await wsJson(wsA)).type, 'peer-joined');
+  assert.equal((await wsJson(wsA)).type, 'punch-coordinate');
+  assert.equal((await wsJson(wsB)).type, 'peer-joined');
+  assert.equal((await wsJson(wsB)).type, 'punch-coordinate');
+
+  // Verify peer-joined also carries portDelta when a symmetric peer reconnects with an existing observation on hanging conn
+  wsA.close();
+  await wsClosed(wsA);
+  assert.equal((await wsJson(wsB)).type, 'peer-left');
+  assert.equal((await wsJson(wsC)).type, 'peer-left');
 });

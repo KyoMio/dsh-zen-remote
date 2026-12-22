@@ -225,6 +225,7 @@ interface ConnState {
   name: string | null;
   lanEndpoints: string[];
   natType: NatType;
+  portDelta: number | null;
   reflexive: { ip: string; port: number } | null;
   remoteIp: string | null;
   connectedAt: number;
@@ -240,6 +241,7 @@ interface PeerView {
   name: string | null;
   lanEndpoints: string[];
   natType: NatType;
+  portDelta?: number;
   reflexiveEndpoint: string | null;
   connSeq: number;
   continuityId?: string;
@@ -259,6 +261,7 @@ function peerView(conn: ConnState, stripDirectEndpoints = false): PeerView {
     name: conn.name,
     lanEndpoints: stripDirectEndpoints ? [] : conn.lanEndpoints,
     natType: conn.natType,
+    ...(!stripDirectEndpoints && conn.portDelta !== null ? { portDelta: conn.portDelta } : {}),
     reflexiveEndpoint: stripDirectEndpoints ? null : endpointString(conn.reflexive),
     connSeq: conn.connSeq,
     ...(conn.continuityId !== undefined ? { continuityId: conn.continuityId } : {}),
@@ -998,6 +1001,7 @@ export class PeerWsHub {
       name: conn.name,
       lanEndpoints: this.forceRelay ? [] : conn.lanEndpoints,
       natType: conn.natType,
+      ...(!this.forceRelay && conn.portDelta !== null ? { portDelta: conn.portDelta } : {}),
       reflexiveEndpoint: this.forceRelay ? null : endpointString(conn.reflexive),
       connSeq: conn.connSeq,
       ...(conn.continuityId !== undefined ? { continuityId: conn.continuityId } : {}),
@@ -1014,6 +1018,7 @@ export class PeerWsHub {
           lanEndpoints: other.lanEndpoints,
           reflexiveEndpoint: endpointString(other.reflexive),
           natType: other.natType,
+          ...(other.portDelta !== null ? { portDelta: other.portDelta } : {}),
           connSeq: other.connSeq,
           startAfterMs: 20,
         });
@@ -1024,6 +1029,7 @@ export class PeerWsHub {
           lanEndpoints: conn.lanEndpoints,
           reflexiveEndpoint: endpointString(conn.reflexive),
           natType: conn.natType,
+          ...(conn.portDelta !== null ? { portDelta: conn.portDelta } : {}),
           connSeq: conn.connSeq,
           startAfterMs: 20,
         });
@@ -1342,6 +1348,7 @@ export class PeerWsHub {
       name: member.name ?? name,
       lanEndpoints: parseLanEndpoints(message['lanEndpoints']),
       natType: member.natType,
+      portDelta: null,
       reflexive: null,
       remoteIp,
       connectedAt: this.now(),
@@ -1808,13 +1815,17 @@ export class PeerWsHub {
     const conn = this.conns.get(record.networkId)?.get(record.nodeId) ?? this.hanging.get(key) ?? null;
     if (conn !== null) {
       const prevEndpoint = endpointString(conn.reflexive);
+      const prevNatType = conn.natType;
+      const prevPortDelta = conn.portDelta;
       conn.natType = record.natType;
       conn.reflexive = { ip: record.reflexiveIp, port: record.reflexivePort };
+      conn.portDelta = typeof record.portDelta === 'number' && Number.isSafeInteger(record.portDelta) && record.portDelta !== 0
+        ? record.portDelta
+        : null;
       const nextEndpoint = endpointString(conn.reflexive);
-      // FIX-3：在线节点反射端点首次确定或发生变化时向同网在线同伴补发打洞
-      // 坐标——节点通常先连 WS 再做 UDP STUN 探测，入网时下发的首条
-      // punch-coordinate 里 reflexiveEndpoint 还是 null
-      if (conn.state === 'authorized' && nextEndpoint !== prevEndpoint) {
+      const natChanged = conn.natType !== prevNatType || conn.portDelta !== prevPortDelta;
+      // 在线节点反射端点、NAT 类型或端口步长确定/变更时向同网在线同伴补发打洞坐标
+      if (conn.state === 'authorized' && (nextEndpoint !== prevEndpoint || natChanged)) {
         for (const other of this.conns.get(record.networkId)?.values() ?? []) {
           if (other === conn) continue;
           sendJson(other.ws, {
@@ -1824,6 +1835,7 @@ export class PeerWsHub {
             lanEndpoints: conn.lanEndpoints,
             reflexiveEndpoint: nextEndpoint,
             natType: conn.natType,
+            ...(conn.portDelta !== null ? { portDelta: conn.portDelta } : {}),
             connSeq: conn.connSeq,
             startAfterMs: 20,
           });
@@ -2275,6 +2287,7 @@ export class PeerWsHub {
               lanEndpoints: b.lanEndpoints,
               reflexiveEndpoint: endpointString(b.reflexive),
               natType: b.natType,
+              ...(b.portDelta !== null ? { portDelta: b.portDelta } : {}),
               connSeq: b.connSeq,
               startAfterMs: 20,
             });
@@ -2285,6 +2298,7 @@ export class PeerWsHub {
               lanEndpoints: a.lanEndpoints,
               reflexiveEndpoint: endpointString(a.reflexive),
               natType: a.natType,
+              ...(a.portDelta !== null ? { portDelta: a.portDelta } : {}),
               connSeq: a.connSeq,
               startAfterMs: 20,
             });

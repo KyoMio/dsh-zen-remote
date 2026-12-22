@@ -60,6 +60,11 @@ const NODE_ID_PATTERN = /^[0-9a-f]{8}$/
 const NETWORK_ID_PATTERN = /^[0-9a-fA-F]{16}$/
 const HEX64 = /^[0-9a-fA-F]{64}$/
 const MAX_PUNCH_CANDIDATES = 16
+const MAX_PREDICTED_PORTS = 24
+const PREDICTED_FORWARD_STEPS = 20
+const PREDICTED_REVERSE_STEPS = 4
+const DEFAULT_SEQUENTIAL_FORWARD_STEPS = 12
+const DEFAULT_SEQUENTIAL_REVERSE_STEPS = 4
 const FAST_PROBE_COOLDOWN_MS = 5_000
 
 export const STUN_PROBE_DOMAIN = 'zr-stun-probe-v1'
@@ -350,6 +355,8 @@ export interface StunProbeResult {
   /** `ip:port` the gateway's PRIMARY port saw, or null when it never answered. */
   reflexiveEndpoint: string | null
   natType: PeerNatType
+  /** Observed `alt.port - primary.port` when primary and alt IPs match and ports differ. */
+  portDelta?: number
 }
 
 function isReflexiveIpLocal(ip: string, interfacesReader?: () => NetworkInterfacesDict): boolean {
@@ -555,7 +562,10 @@ export async function probeStunNatType(options: {
     const reflexiveEndpoint = `${primary.ip}:${primary.port}`
     const alt = replies.get('alt')
     if (!alt) return { reflexiveEndpoint, natType: 'unknown' }
-    if (primary.port !== alt.port) return { reflexiveEndpoint, natType: 'symmetric' }
+    if (primary.ip !== alt.ip) return { reflexiveEndpoint, natType: 'symmetric' }
+    if (primary.port !== alt.port) {
+      return { reflexiveEndpoint, natType: 'symmetric', portDelta: alt.port - primary.port }
+    }
     return { reflexiveEndpoint, natType: isReflexiveIpLocal(primary.ip, options.interfaces) ? 'public' : 'cone' }
   } finally {
     clearTimeout(timer)
@@ -622,6 +632,43 @@ export interface PunchPeerInfo {
   peerPublicKeyHex: string
   lanEndpoints: string[]
   reflexiveEndpoint?: string | null
+  localNatType?: PeerNatType | null
+  peerNatType?: PeerNatType | null
+  peerPortDelta?: number | null
+}
+
+function buildPredictedEndpoints(peer: PunchPeerInfo, exclude: readonly string[]): string[] {
+  const localNat = peer.localNatType
+  if ((localNat !== 'cone' && localNat !== 'public') || peer.peerNatType !== 'symmetric') {
+    return []
+  }
+  if (typeof peer.reflexiveEndpoint !== 'string' || peer.reflexiveEndpoint.length === 0) {
+    return []
+  }
+  const base = parseEndpoint(peer.reflexiveEndpoint)
+  if (!base) return []
+  const rawDelta = peer.peerPortDelta
+  const hasDelta = typeof rawDelta === 'number' && Number.isSafeInteger(rawDelta) && rawDelta !== 0 && Math.abs(rawDelta) <= 65534
+  const step = hasDelta ? rawDelta : 1
+  const forwardSteps = hasDelta ? PREDICTED_FORWARD_STEPS : DEFAULT_SEQUENTIAL_FORWARD_STEPS
+  const reverseSteps = hasDelta ? PREDICTED_REVERSE_STEPS : DEFAULT_SEQUENTIAL_REVERSE_STEPS
+  const seen = new Set<string>(exclude)
+  const predicted: string[] = []
+  const addPort = (port: number): void => {
+    if (predicted.length >= MAX_PREDICTED_PORTS) return
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return
+    const ep = formatEndpoint(base.host, port)
+    if (seen.has(ep)) return
+    seen.add(ep)
+    predicted.push(ep)
+  }
+  for (let i = 1; i <= forwardSteps; i += 1) {
+    addPort(base.port + i * step)
+  }
+  for (let i = 1; i <= reverseSteps; i += 1) {
+    addPort(base.port - i * step)
+  }
+  return predicted
 }
 
 export interface PunchRemoteInfo {
@@ -692,6 +739,7 @@ interface PunchSession {
   peerEphPubHex: string | null
   derivedPair: string | null
   candidates: string[]
+  predictedTargets: string[]
   endpoint: string | null
   ciphers: PeerSessionCiphers | null
   rttMs: number | null
@@ -960,6 +1008,7 @@ export class PeerPunchManager {
         for (const ep of candidates) {
           if (!existing.candidates.includes(ep)) existing.candidates.push(ep)
         }
+        existing.predictedTargets = buildPredictedEndpoints(peer, existing.candidates)
         return
       }
       if (existing.state === 'punching' && existing.peerPublicKeyHex === peer.peerPublicKeyHex) {
@@ -970,13 +1019,20 @@ export class PeerPunchManager {
             added.push(ep)
           }
         }
+        const prevPredicted = new Set(existing.predictedTargets)
+        const nextPredicted = buildPredictedEndpoints(peer, existing.candidates)
+        existing.predictedTargets = nextPredicted
+        for (const ep of nextPredicted) {
+          if (!prevPredicted.has(ep) && !added.includes(ep)) added.push(ep)
+        }
         if (added.length > 0) this.sendHellos(existing, added)
         return
       }
       this.clearSessionTimers(existing)
       this.sessions.delete(nodeId)
     }
-    const session = this.createSession(nodeId, peer.peerPublicKeyHex, candidates)
+    const predictedTargets = buildPredictedEndpoints(peer, candidates)
+    const session = this.createSession(nodeId, peer.peerPublicKeyHex, candidates, predictedTargets)
     this.startPunchRounds(session)
   }
 
@@ -1096,7 +1152,12 @@ export class PeerPunchManager {
     }
   }
 
-  private createSession(nodeId: string, publicKeyHex: string, candidates: string[]): PunchSession {
+  private createSession(
+    nodeId: string,
+    publicKeyHex: string,
+    candidates: string[],
+    predictedTargets: string[],
+  ): PunchSession {
     const session: PunchSession = {
       peerNodeId: nodeId,
       peerPublicKeyHex: publicKeyHex,
@@ -1107,6 +1168,7 @@ export class PeerPunchManager {
       peerEphPubHex: null,
       derivedPair: null,
       candidates,
+      predictedTargets,
       endpoint: null,
       ciphers: null,
       rttMs: null,
@@ -1187,6 +1249,8 @@ export class PeerPunchManager {
 
   private addCandidate(session: PunchSession, target: string): void {
     if (!parseEndpoint(target) || session.candidates.includes(target)) return
+    const predIdx = session.predictedTargets.indexOf(target)
+    if (predIdx >= 0) session.predictedTargets.splice(predIdx, 1)
     if (session.candidates.length >= MAX_PUNCH_CANDIDATES) {
       const evictIdx = session.candidates.findIndex((ep) => ep !== session.endpoint)
       session.candidates.splice(evictIdx >= 0 ? evictIdx : 0, 1)
@@ -1378,7 +1442,12 @@ export class PeerPunchManager {
     }
   }
 
-  private sendHellos(session: PunchSession, endpoints = session.candidates): void {
+  private sendHellos(session: PunchSession, endpoints?: readonly string[]): void {
+    const targets = endpoints !== undefined
+      ? endpoints
+      : session.state === 'punching' && session.predictedTargets.length > 0
+        ? [...session.candidates, ...session.predictedTargets]
+        : session.candidates
     const timestamp = this.clock.now()
     session.lastHelloSentAt = timestamp
     const packet = buildPeerHandshakeEnvelope({
@@ -1391,7 +1460,7 @@ export class PeerPunchManager {
       nonce: session.nonce,
       timestamp,
     })
-    for (const endpoint of endpoints) {
+    for (const endpoint of targets) {
       const parsed = parseEndpoint(endpoint)
       if (!parsed) continue
       const targetSocket = this.socketForFamily(parsed.family)
