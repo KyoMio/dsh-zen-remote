@@ -1829,3 +1829,189 @@ test('setChunkSize scales up to 16 KiB on WS and re-splits queued jumbo fragment
   assert.equal(clock.pendingCount(), 0)
   session.closeAll()
 })
+
+test('Perf: tx.queue cursor drains with lazy compaction, handles setChunkSize with non-zero head, and tears down cleanly', async () => {
+  const { session, sent, clock } = makeSession({ windowSize: 8, chunkSize: 100 })
+  const writeDone = session.write(1, Buffer.alloc(600 * 100, 0x2a))
+  const finDone = session.finish(1)
+  const tx = session.txStreams.get(1)
+  assert.equal(sent.length, 8)
+  assert.equal(session.queuedTotal(), 592)
+  assert.equal(tx.queueHead, 8)
+  assert.equal(tx.queue.length, 600)
+
+  // Dequeue 192 more fragments (queueHead=200 < 256): cursor advances without compacting, consumed slots cleared.
+  for (let ack = 8; ack <= 192; ack += 8) {
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), ack)
+  }
+  assert.equal(tx.queueHead, 200)
+  assert.equal(tx.queue.length, 600)
+  assert.equal(tx.queue[0], undefined)
+  assert.equal(session.queuedTotal(), 400)
+
+  // Dequeue 100 more fragments to hit queueHead=300 (>= 256 and 300 * 2 >= 600): lazy compaction runs.
+  for (let ack = 200; ack <= 288; ack += 8) {
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), ack)
+  }
+  assert.equal(tx.queueHead, 296, 'not compacted before half of queue length is consumed')
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 292)
+  assert.equal(tx.queueHead, 0, 'queue compacted once queueHead >= 256 and >= half length')
+  assert.equal(tx.queue.length, 300)
+  assert.equal(session.queuedTotal(), 300)
+
+  // Advance cursor to 48 then shrink chunkSize to 50B while queueHead > 0.
+  for (let ack = 300; ack <= 340; ack += 8) {
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), ack)
+  }
+  assert.equal(tx.queueHead, 48)
+  assert.equal(session.queuedTotal(), 252)
+  session.setChunkSize(50)
+  assert.equal(tx.queueHead, 0, 'setChunkSize resets queueHead after splitting queued fragments')
+  assert.equal(session.queuedTotal(), 504)
+
+  // Drain remaining fragments and FIN to completion.
+  let ack = 340
+  while (session.inflightTotal() > 0 || session.queuedTotal() > 0) {
+    ack += session.inflightTotal()
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), ack)
+  }
+  await Promise.all([writeDone, finDone])
+  assert.equal(session.queuedTotal(), 0)
+  assert.equal(tx.queueHead, 0)
+  assert.equal(tx.queue.length, 0)
+
+  // Reset while queueHead > 0 rejects remaining queued writes and clears queue cursor.
+  const resetWrite = session.write(3, Buffer.alloc(20 * 100, 0x3b)) // chunkSize=50 -> 40 fragments (8 inflight, 32 queued)
+  session.handleFrame(PeerFrameType.ACK, 3, Buffer.alloc(0), 8)
+  const tx3 = session.txStreams.get(3)
+  assert.equal(tx3.queueHead, 16)
+  session.reset(3)
+  await assert.rejects(resetWrite, /reset/)
+  assert.equal(session.queuedTotal(), 0)
+  session.handleFrame(PeerFrameType.RST, 3, Buffer.from([2]), 0)
+  assert.equal(clock.pendingCount(), 0)
+  session.closeAll()
+})
+
+test('Perf: txTelemetry circular ring wraps past 4096 entries, preserves retransmit refs, and supports forgetTelemetry(line)', async () => {
+  const clock = manualClock()
+  let frameIndex = 0
+  const session = new PeerArqSession({
+    clock,
+    windowSize: 64,
+    chunkSize: 100,
+    rtoMs: 120,
+    telemetryWindowMs: 4000,
+    sendFrame: () => {
+      const line = frameIndex % 2 === 0 ? 'udp' : 'ws'
+      frameIndex += 1
+      return line
+    },
+  })
+
+  // Send 4,500 frames across alternating lines within telemetryWindowMs to force ring wrap-around.
+  let nextAck = 0
+  for (let batch = 0; batch < 75; batch++) {
+    const p = session.write(1, Buffer.alloc(60 * 100, 0x4c))
+    clock.advance(10)
+    nextAck += 60
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), nextAck)
+    await p
+  }
+  assert.equal(session.telemetry().sentFrames, 4096, 'ring caps at TELEMETRY_MAX_ENTRIES=4096 after wrap-around')
+  assert.equal(session.telemetry('udp').sentFrames, 2048)
+  assert.equal(session.telemetry('ws').sentFrames, 2048)
+
+  // Trigger an RTO on an unacked frame (frameIndex=4500 is even -> 'udp') and confirm noteRetransmit mutates ring entry.
+  const rtoWrite = session.write(1, Buffer.alloc(100, 0x5d))
+  clock.advance(120)
+  const udpStats = session.telemetry('udp')
+  const wsStats = session.telemetry('ws')
+  assert.equal(udpStats.lostFrames, 1, 'RTO marks frag.telemetry.lost on active ring entry')
+  assert.equal(udpStats.retransmits, 1)
+  assert.equal(wsStats.lostFrames, 0)
+
+  // Selective forgetTelemetry('ws') drops only 'ws' entries while preserving wrapped 'udp' entries and loss counts.
+  session.forgetTelemetry('ws')
+  assert.equal(session.telemetry('ws').sentFrames, 0)
+  assert.equal(session.telemetry('udp').sentFrames, udpStats.sentFrames)
+  assert.equal(session.telemetry('udp').lostFrames, 1)
+  assert.equal(session.telemetry().sentFrames, udpStats.sentFrames)
+
+  // Time-window pruning evicts expired entries from the wrapped ring.
+  nextAck += 1
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), nextAck)
+  await rtoWrite
+  clock.advance(5000)
+  assert.equal(session.telemetry().sentFrames, 0)
+
+  // Full forgetTelemetry() and closeAll() clear active telemetry cleanly.
+  const p2 = session.write(1, Buffer.alloc(200, 0x6e))
+  assert.equal(session.telemetry().sentFrames, 2)
+  session.forgetTelemetry()
+  assert.equal(session.telemetry().sentFrames, 0)
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), nextAck + 2)
+  await p2
+
+  const p3 = session.write(1, Buffer.alloc(100, 0x7f))
+  p3.catch(() => {})
+  assert.equal(session.telemetry().sentFrames, 1)
+  session.closeAll()
+  assert.equal(session.telemetry().sentFrames, 0)
+})
+
+test('Perf: batched onSack invokes pump() once per multi-bit SACK frame, applyCumulative exits early, and RTO expiry is unchanged', async () => {
+  const { session, sent, clock } = makeSession({ chunkSize: 100, rtoMs: 120, rtoMaxMs: 1000 })
+  session.setTransportProfile({ windowSize: 512, initialWindowSize: 256, minWindowSize: 32, rtoMs: 120 })
+
+  const p = session.write(1, Buffer.alloc(400 * 100, 0x8a))
+  p.catch(() => {})
+  assert.equal(session.inflightTotal(), 256)
+  assert.equal(session.queuedTotal(), 144)
+
+  // Instrument pump() to verify batched SACK calls it once rather than once per set bit.
+  let pumpCalls = 0
+  const origPump = session.pump.bind(session)
+  session.pump = (...args) => {
+    pumpCalls += 1
+    return origPump(...args)
+  }
+
+  // SACK bits 1..200 with ack=0 (200 fragments selectively acknowledged in one frame).
+  const bitmap = Buffer.alloc(32)
+  for (let bit = 1; bit <= 200; bit++) {
+    bitmap[bit >> 3] |= 1 << (bit & 7)
+  }
+  clock.advance(20)
+  sent.length = 0
+  session.handleFrame(PeerFrameType.SACK, 1, bitmap, 0)
+  assert.equal(pumpCalls, 1, 'onSack() invokes pump() once per multi-bit SACK frame')
+  assert.equal(session.queuedTotal(), 0, 'single pump() drains all 144 queued fragments after cwnd growth')
+  const tx = session.txStreams.get(1)
+  assert.equal(tx.inflight.has(0), true, 'missing seq 0 remains inflight')
+  assert.equal(tx.inflight.has(1), false, 'SACKed seq 1 settled')
+  assert.equal(tx.inflight.has(200), false, 'SACKed seq 200 settled')
+  assert.equal(tx.inflight.has(201), true, 'unsacked seq 201 remains inflight')
+
+  // Early-exit applyCumulative(ack=205) settles seqs < 205 and leaves >= 205 untouched.
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 205)
+  assert.equal(tx.inflight.has(0), false)
+  assert.equal(tx.inflight.has(204), false)
+  assert.equal(tx.inflight.has(205), true)
+  assert.equal(session.inflightTotal(), 400 - 205)
+
+  // Verify RTO expiry fires at the original deadline (t=120ms for seqs 205..255 sent at t=0, not delayed by t=20ms pushes).
+  sent.length = 0
+  clock.advance(99) // t=119
+  assert.equal(sent.length, 0, 'no premature RTO before t=120ms')
+  clock.advance(1) // t=120
+  const rtoSeqs = sent.filter((f) => f.frameType === PeerFrameType.DATA).map((f) => subheaderOf(f.payload).seq)
+  assert.equal(rtoSeqs[0], 205, 'earliest remaining inflight seq 205 retransmits at t=120ms')
+  assert.equal(rtoSeqs[rtoSeqs.length - 1], 255, 'all t=0 inflight seqs 205..255 expire at t=120ms')
+  assert.equal(rtoSeqs.length, 51)
+
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 400)
+  await p
+  assert.equal(clock.pendingCount(), 0)
+  session.closeAll()
+})
