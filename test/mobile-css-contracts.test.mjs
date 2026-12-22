@@ -957,7 +957,7 @@ test('mobile conversation root clips overflow and hides desktop width handles in
   }
 })
 
-test('PWA boot shell, overlay CSS, and manifest support legacy body[data-ds-dark-theme] and dark launch defaults', () => {
+test('PWA boot shell and overlay CSS support legacy body[data-ds-dark-theme]; manifest keeps light launch colors', () => {
   const repoRoot = path.join(import.meta.dirname, '..')
 
   // 1. BOOT_SHELL_CSS in lan-gate-server.cjs
@@ -988,16 +988,16 @@ test('PWA boot shell, overlay CSS, and manifest support legacy body[data-ds-dark
   assert.ok(updateDarkIdx > updateLightIdx, 'UPDATE_BANNER_CSS missing html[data-ds-theme-source="dark"] rule')
 
   const notifMediaIdx = injectSrc.indexOf('@media (prefers-color-scheme:dark){#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{')
-  const notifLegacyIdx = injectSrc.indexOf('body[data-ds-dark-theme] #dsh-pwa-notif-hint,body[data-ds-dark-theme] #dsh-pwa-foreground-reminder{')
+  const notifLegacyIdx = injectSrc.indexOf('@media (max-width:1023px){body[data-ds-dark-theme] #dsh-pwa-notif-hint,body[data-ds-dark-theme] #dsh-pwa-foreground-reminder{')
   const notifLightIdx = injectSrc.indexOf('html[data-ds-theme-source="light"] #dsh-pwa-notif-hint,html[data-ds-theme-source="light"] #dsh-pwa-foreground-reminder{')
   const notifDarkIdx = injectSrc.indexOf('html[data-ds-theme-source="dark"] #dsh-pwa-notif-hint,html[data-ds-theme-source="dark"] #dsh-pwa-foreground-reminder{')
   assert.ok(notifMediaIdx >= 0, 'NOTIF_HINT_CSS missing prefers-color-scheme:dark rule')
-  assert.ok(notifLegacyIdx > notifMediaIdx, 'NOTIF_HINT_CSS missing body[data-ds-dark-theme] rule after prefers-color-scheme')
+  assert.ok(notifLegacyIdx > notifMediaIdx, 'NOTIF_HINT_CSS legacy body[data-ds-dark-theme] rule must sit inside @media (max-width:1023px) after prefers-color-scheme')
   assert.ok(notifLightIdx > notifLegacyIdx, 'NOTIF_HINT_CSS html[data-ds-theme-source="light"] must follow body[data-ds-dark-theme]')
   assert.ok(notifDarkIdx > notifLightIdx, 'NOTIF_HINT_CSS missing html[data-ds-theme-source="dark"] rule')
 
-  // 3. pwa/manifest.json dark launch colors
+  // 3. pwa/manifest.json keeps light launch colors so iOS does not flash black on launch
   const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'pwa', 'manifest.json'), 'utf8'))
-  assert.equal(manifest.background_color, '#151517')
-  assert.equal(manifest.theme_color, '#151517')
+  assert.equal(manifest.background_color, '#ffffff', 'manifest background_color must stay #ffffff for iOS light launch')
+  assert.equal(manifest.theme_color, '#ffffff', 'manifest theme_color must stay #ffffff for iOS light launch')
 })

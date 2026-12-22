@@ -16,6 +16,23 @@ import type { ClientContext } from '../compat/types.ts'
  *   zoom; modern browsers are covered by the stylesheet's
  *   touch-action: manipulation (which keeps pan and pinch zoom).
  */
+function subscribeMediaQuery(
+  mql: MediaQueryList,
+  listener: (event: MediaQueryListEvent) => void,
+): () => void {
+  if (typeof mql?.addEventListener === 'function') {
+    mql.addEventListener('change', listener)
+    return () => mql.removeEventListener('change', listener)
+  }
+  if (typeof mql?.addListener === 'function') {
+    mql.addListener(listener)
+    return () => {
+      if (typeof mql.removeListener === 'function') mql.removeListener(listener)
+    }
+  }
+  return () => {}
+}
+
 export function installPhoneChrome(ctx: ClientContext): void {
   ctx.effect(() => {
     const narrow = window.matchMedia('(max-width: 1023px)')
@@ -56,14 +73,10 @@ export function installPhoneChrome(ctx: ClientContext): void {
     const onGestureStart = (event: Event) => event.preventDefault()
     if (narrow.matches) sync()
     const onChange = (event: MediaQueryListEvent) => (event.matches ? sync() : restore())
-    narrow.addEventListener('change', onChange)
+    const unsubscribeNarrow = subscribeMediaQuery(narrow, onChange)
     const colorScheme = window.matchMedia('(prefers-color-scheme: dark)')
     const onColorSchemeChange = (): void => syncThemeColor()
-    if (typeof colorScheme?.addEventListener === 'function') {
-      colorScheme.addEventListener('change', onColorSchemeChange)
-    } else if (typeof colorScheme?.addListener === 'function') {
-      colorScheme.addListener(onColorSchemeChange)
-    }
+    const unsubscribeColorScheme = subscribeMediaQuery(colorScheme, onColorSchemeChange)
     const observer = new MutationObserver(syncThemeColor)
     if (document.body !== null) {
       observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
@@ -73,12 +86,8 @@ export function installPhoneChrome(ctx: ClientContext): void {
     }
     document.addEventListener('gesturestart', onGestureStart)
     return () => {
-      narrow.removeEventListener('change', onChange)
-      if (typeof colorScheme?.removeEventListener === 'function') {
-        colorScheme.removeEventListener('change', onColorSchemeChange)
-      } else if (typeof colorScheme?.removeListener === 'function') {
-        colorScheme.removeListener(onColorSchemeChange)
-      }
+      unsubscribeNarrow()
+      unsubscribeColorScheme()
       observer.disconnect()
       document.removeEventListener('gesturestart', onGestureStart)
       restore()

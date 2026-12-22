@@ -68,9 +68,9 @@ test('phone chrome attaches one solid status-bar backing, restores the host and 
 })
 
 test('phone chrome syncs theme-color on data-ds-theme-source, data-ds-dark-theme, and prefers-color-scheme changes with safe fallback', (t) => {
-  const setup = ({ colorSchemeFactory, existingHostThemeMeta = null } = {}) => {
+  const setup = ({ colorSchemeFactory, narrowFactory, existingHostThemeMeta = null } = {}) => {
     const viewport = { content: 'width=device-width, initial-scale=1' }
-    const narrow = Object.assign(new EventTarget(), { matches: true })
+    const narrow = narrowFactory ? narrowFactory() : Object.assign(new EventTarget(), { matches: true })
     const colorScheme = colorSchemeFactory ? colorSchemeFactory() : Object.assign(new EventTarget(), { matches: false })
     const body = {
       children: new Set(),
@@ -194,26 +194,47 @@ test('phone chrome syncs theme-color on data-ds-theme-source, data-ds-dark-theme
   env.colorScheme.dispatchEvent(Object.assign(new Event('change'), { matches: true }))
   assert.equal(themeMeta.content, 'rgb(10, 10, 12)')
 
-  // 2. Fallback when MediaQueryList lacks addEventListener (legacy addListener/removeListener)
-  const legacyListeners = new Set()
+  // 2. Fallback when MediaQueryList lacks addEventListener on BOTH narrow and prefers-color-scheme (legacy addListener/removeListener)
+  const narrowListeners = new Set()
+  const legacyColorListeners = new Set()
   const legacyEnv = setup({
+    narrowFactory: () => ({
+      matches: true,
+      addListener(fn) { narrowListeners.add(fn) },
+      removeListener(fn) { narrowListeners.delete(fn) },
+    }),
     colorSchemeFactory: () => ({
       matches: false,
-      addListener(fn) { legacyListeners.add(fn) },
-      removeListener(fn) { legacyListeners.delete(fn) },
+      addListener(fn) { legacyColorListeners.add(fn) },
+      removeListener(fn) { legacyColorListeners.delete(fn) },
     }),
   })
-  assert.equal(legacyListeners.size, 1)
+  assert.equal(narrowListeners.size, 1)
+  assert.equal(legacyColorListeners.size, 1)
   const legacyMeta = [...legacyEnv.headChildren].find((el) => el.name === 'theme-color')
   legacyEnv.setBg('rgb(21, 21, 23)')
-  for (const fn of legacyListeners) fn({ matches: true })
+  for (const fn of legacyColorListeners) fn({ matches: true })
   assert.equal(legacyMeta.content, 'rgb(21, 21, 23)')
+  legacyEnv.narrow.matches = false
+  for (const fn of narrowListeners) fn({ matches: false })
+  assert.equal(legacyEnv.headChildren.size, 0)
+  legacyEnv.narrow.matches = true
+  for (const fn of narrowListeners) fn({ matches: true })
+  assert.equal(legacyEnv.headChildren.size, 1)
   assert.doesNotThrow(() => legacyEnv.dispose())
-  assert.equal(legacyListeners.size, 0)
+  assert.equal(narrowListeners.size, 0)
+  assert.equal(legacyColorListeners.size, 0)
+  assert.equal(legacyEnv.body.children.size, 0)
 
-  // 3. Fallback when MediaQueryList has neither addEventListener nor addListener
-  const bareEnv = setup({ colorSchemeFactory: () => ({ matches: false }) })
+  // 3. Fallback when MediaQueryList on BOTH queries has neither addEventListener nor addListener
+  const bareEnv = setup({
+    narrowFactory: () => ({ matches: true }),
+    colorSchemeFactory: () => ({ matches: false }),
+  })
+  assert.equal(bareEnv.headChildren.size, 1, 'install still syncs theme-color without any listener interface')
   assert.doesNotThrow(() => bareEnv.dispose())
+  assert.equal(bareEnv.body.children.size, 0)
+  assert.equal(bareEnv.headChildren.size, 0)
 
   // 4. Existing host-owned meta[name="theme-color"] is left untouched
   const hostMeta = { name: 'theme-color', content: '#123456', remove() { throw new Error('must not remove host meta') } }

@@ -1011,7 +1011,7 @@
     '#dsh-pwa-foreground-reminder .dsh-pwa-notif-badge svg{width:15px;height:15px;display:block}' +
     '#dsh-pwa-foreground-reminder .dsh-pwa-notif-reminder-text{flex:1 1 auto;min-width:0;color:var(--n-fg)}' +
     '@media (prefers-color-scheme:dark){#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{' + NOTIF_THEME_DARK + '}}' +
-    'body[data-ds-dark-theme] #dsh-pwa-notif-hint,body[data-ds-dark-theme] #dsh-pwa-foreground-reminder{' + NOTIF_THEME_DARK + '}' +
+    '@media (max-width:1023px){body[data-ds-dark-theme] #dsh-pwa-notif-hint,body[data-ds-dark-theme] #dsh-pwa-foreground-reminder{' + NOTIF_THEME_DARK + '}}' +
     'html[data-ds-theme-source="light"] #dsh-pwa-notif-hint,html[data-ds-theme-source="light"] #dsh-pwa-foreground-reminder{' + NOTIF_THEME_LIGHT + '}' +
     'html[data-ds-theme-source="dark"] #dsh-pwa-notif-hint,html[data-ds-theme-source="dark"] #dsh-pwa-foreground-reminder{' + NOTIF_THEME_DARK + '}'
   function ensureNotifStyle() {

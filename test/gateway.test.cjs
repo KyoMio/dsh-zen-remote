@@ -150,8 +150,8 @@ test('gateway: serves PWA assets (/pwa/manifest.json, /pwa/sw.js)', async () => 
   assert.strictEqual(manifest.status, 200)
   const manifestJson = JSON.parse(manifest.body)
   assert.strictEqual(manifestJson.display, 'standalone')
-  assert.strictEqual(manifestJson.background_color, '#151517')
-  assert.strictEqual(manifestJson.theme_color, '#151517')
+  assert.strictEqual(manifestJson.background_color, '#ffffff')
+  assert.strictEqual(manifestJson.theme_color, '#ffffff')
 
   const sw = await request(SHARED_PORT, { path: '/pwa/sw.js' })
   assert.strictEqual(sw.status, 200)
