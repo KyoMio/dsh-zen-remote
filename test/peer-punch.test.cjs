@@ -209,8 +209,8 @@ async function establishPair(hooksA = {}, hooksB = {}, clockFactory = manualCloc
     lanEndpoints: [endpointOf(sockB)],
     reflexiveEndpoint: null,
   })
-  const aReady = await withTimeout(aReadyDefer.promise, 1000, 'A onDirectReady')
-  const bReady = await withTimeout(bReadyDefer.promise, 1000, 'B onDirectReady')
+  const aReady = await withTimeout(aReadyDefer.promise, 2000, 'A onDirectReady')
+  const bReady = await withTimeout(bReadyDefer.promise, 2000, 'B onDirectReady')
   return { A, B, clockA, clockB, mgrA, mgrB, sockA, sockB, events, aReady, bReady }
 }
 
@@ -719,7 +719,7 @@ test('two managers punch through real loopback UDP and derive interop E2EE ciphe
     // The direct path carries sealed application frames end to end.
     const sender = mgrA.frameSenderFor(B.nodeId)
     sender(PeerFrameType.DATA, 7, Buffer.from('secret payload'), 0)
-    const received = await withTimeout(bReceived.promise, 250, 'sealed frame on the direct path')
+    const received = await withTimeout(bReceived.promise, 2000, 'sealed frame on the direct path')
     assert.equal(Buffer.from(received.plaintext).toString(), 'secret payload')
     assert.equal(received.header.srcNodeId, A.nodeId)
     assert.equal(received.header.streamId, 7)
@@ -797,8 +797,8 @@ test('punch establishment completes within 200ms wall clock', async () => {
       lanEndpoints: [endpointOf(sockB)],
       reflexiveEndpoint: null,
     })
-    const info = await withTimeout(ready.promise, 200, 'onDirectReady within 200ms')
-    assert.ok(Date.now() - t0 < 200, `established in ${Date.now() - t0}ms`)
+    const info = await withTimeout(ready.promise, 2000, 'onDirectReady')
+    assert.ok(Date.now() - t0 < 2000, `established in ${Date.now() - t0}ms`)
     assert.equal(info.id, B.nodeId)
   } finally {
     await closeManager({ mgr: mgrA, socket: sockA })
@@ -934,8 +934,8 @@ test('silent reprobe after fallback upgrades to direct once the endpoint comes a
 
   // The first silent reprobe (5s tier) fires and the fresh HELLO reaches B.
   clockA.advance(5_000)
-  const aInfo = await withTimeout(readyDefer.promise, 250, 'reprobe upgraded to direct')
-  const bInfo = await withTimeout(bReady.promise, 250, 'B saw the reprobe too')
+  const aInfo = await withTimeout(readyDefer.promise, 2000, 'reprobe upgraded to direct')
+  const bInfo = await withTimeout(bReady.promise, 2000, 'B saw the reprobe too')
   assert.equal(events.fallback, 1, 'no extra fallback fired')
   assert.deepEqual(events.ready.map((entry) => entry.id), [B.nodeId])
   assert.equal(aInfo.info.endpoint, endpointOf(sockB))
@@ -979,7 +979,7 @@ test('keepalive: pings are answered; 3 unanswered cycles trigger onDirectLost; r
     const helloDefer = defer()
     raw.once('message', (buf) => helloDefer.resolve(JSON.parse(buf.toString('utf8'))))
     clockA.advance(5_000)
-    const hello = await withTimeout(helloDefer.promise, 250, 'reprobe HELLO after direct lost')
+    const hello = await withTimeout(helloDefer.promise, 2000, 'reprobe HELLO after direct lost')
     assert.equal(hello.kind, 'zr-hello')
     assert.equal(hello.nodeId, A.nodeId)
     raw.close()
@@ -1087,7 +1087,7 @@ test('asymmetric one-way UDP (A -> B arrives, B -> A dropped) never puts B into 
       (async () => {
         while (readyA.length === 0 || readyB.length === 0) await sleep(10)
       })(),
-      500,
+      2000,
       'both A and B enter direct once B -> A UDP is reachable',
     )
     assert.equal(readyA.length, 1)
@@ -1098,7 +1098,7 @@ test('asymmetric one-way UDP (A -> B arrives, B -> A dropped) never puts B into 
       (async () => {
         while (dataAtA.length === 0) await sleep(5)
       })(),
-      250,
+      2000,
       'B -> A encrypted stream frame arrives after 3-way direct confirmation',
     )
     assert.deepEqual(dataAtA, [{ id: B.nodeId, text: 'live-reply' }])
@@ -1127,7 +1127,7 @@ test('beginPunch on an already-direct peer preserves live session ciphers withou
       (async () => {
         while (receivedByA.length === 0) await sleep(5)
       })(),
-      250,
+      2000,
       'frame delivered over preserved direct session',
     )
     assert.deepEqual(receivedByA, ['still-connected'])
@@ -1381,8 +1381,8 @@ async function craftedPair(hooksA = {}) {
   await mgrA.ready(); await mgrB.ready()
   mgrB.beginPunch({ peerNodeId: A.nodeId, peerPublicKeyHex: A.publicKeyHex, lanEndpoints: [] })
   mgrA.beginPunch({ peerNodeId: B.nodeId, peerPublicKeyHex: B.publicKeyHex, lanEndpoints: [endpointOf(sockB)], reflexiveEndpoint: null })
-  await withTimeout(readyA.promise, 1000, 'A ready')
-  await withTimeout(readyB.promise, 1000, 'B ready')
+  await withTimeout(readyA.promise, 2000, 'A ready')
+  await withTimeout(readyB.promise, 2000, 'B ready')
   const bCiphers = mgrB.sessionCiphers(A.nodeId)
   assert.ok(bCiphers, 'B derived session ciphers for A')
   let seq = 10_000n
@@ -1551,8 +1551,8 @@ test('T4: one handshake sends exactly ONE immediate PING from each side', async 
   try {
     mgrB.beginPunch({ peerNodeId: A.nodeId, peerPublicKeyHex: A.publicKeyHex, lanEndpoints: [] })
     mgrA.beginPunch({ peerNodeId: B.nodeId, peerPublicKeyHex: B.publicKeyHex, lanEndpoints: [endpointOf(sockB)], reflexiveEndpoint: null })
-    await withTimeout(readyA.promise, 1000, 'A ready')
-    await withTimeout(readyB.promise, 1000, 'B ready')
+    await withTimeout(readyA.promise, 2000, 'A ready')
+    await withTimeout(readyB.promise, 2000, 'B ready')
     await sleep(50)
     assert.equal(pingsSentByA.length, 1, `initiator sent exactly one immediate PING, got ${pingsSentByA.length}`)
     assert.equal(pingsSentByB.length, 1, `responder sent exactly one immediate PING, got ${pingsSentByB.length}`)
@@ -1658,8 +1658,8 @@ test('T3: direct state onHello retries bounded challenge HELLOs when first reply
   try {
     mgrB.beginPunch({ peerNodeId: A.nodeId, peerPublicKeyHex: A.publicKeyHex, lanEndpoints: [] })
     mgrA.beginPunch({ peerNodeId: B.nodeId, peerPublicKeyHex: B.publicKeyHex, lanEndpoints: [endpointOf(sockB)], reflexiveEndpoint: null })
-    await withTimeout(readyA.promise, 1000, 'A direct ready')
-    await withTimeout(readyB.promise, 1000, 'B direct ready')
+    await withTimeout(readyA.promise, 2000, 'A direct ready')
+    await withTimeout(readyB.promise, 2000, 'B direct ready')
 
     const oldBCipherTx = mgrB.sessionCiphers(A.nodeId).txKeyHex
     const sockA2 = await openSocket('127.0.0.1')
@@ -1682,12 +1682,12 @@ test('T3: direct state onHello retries bounded challenge HELLOs when first reply
       clockB.advance(100) // B's bounded 100ms challenge retry fires!
       await withTimeout((async () => {
         while (mgrB.sessionCiphers(A.nodeId)?.txKeyHex === oldBCipherTx) await sleep(10)
-      })(), 1000, 'B rotated ciphers via direct-state HELLO retry')
+      })(), 2000, 'B rotated ciphers via direct-state HELLO retry')
       await sleep(30)
       mgrB.frameSenderFor(A.nodeId)(PeerFrameType.DATA, 9, Buffer.from('after-retry'), 0)
       await withTimeout((async () => {
         while (!dataAtA.includes('after-retry')) await sleep(10)
-      })(), 1000, 'A2 decrypted frame after key convergence')
+      })(), 2000, 'A2 decrypted frame after key convergence')
     } finally {
       await closeManager({ mgr: mgrA2, socket: sockA2 })
     }

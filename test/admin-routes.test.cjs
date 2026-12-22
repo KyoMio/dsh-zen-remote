@@ -19,6 +19,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { waitFor, waitUntil } = require('./helpers/wait.cjs')
 const { request, startResetServer } = require('./util.cjs')
 
 const ADMIN_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'admin-routes.js')).href
@@ -111,8 +112,12 @@ function sameOrigin(port) {
   return { origin: `http://127.0.0.1:${port}` }
 }
 
+let adminHome
+const shareHomes = new Set()
+
 test.before(async () => {
-  process.env.DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-admin-'))
+  adminHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-admin-'))
+  process.env.DSH_HOME = adminHome
   admin = await import(ADMIN_URL)
   ;({ server: gateway, seen } = await startMockGateway())
   gwPort = gateway.address().port
@@ -120,7 +125,12 @@ test.before(async () => {
   adminPort = adminServer.address().port
 })
 
-test.after(() => new Promise((resolve) => gateway.close(() => adminServer.close(resolve))))
+test.after(async () => {
+  await new Promise((resolve) => gateway.close(() => adminServer.close(resolve)))
+  if (adminHome) fs.rmSync(adminHome, { recursive: true, force: true })
+  for (const dir of shareHomes) fs.rmSync(dir, { recursive: true, force: true })
+  shareHomes.clear()
+})
 
 test('admit rejections relay verbatim and never reach the gateway', async () => {
   for (const [status, code] of [[401, 'unauthorized'], [403, 'forbidden'], [503, 'service-unavailable']]) {
@@ -475,6 +485,7 @@ const { createShareStore } = require('../lib/share-store.js')
  * mirroring observeSession's throw), each lease recording its release. */
 function makeShareParts(overrides = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-admin-shares-'))
+  shareHomes.add(home)
   const store = createShareStore({ file: path.join(home, 'shares.json'), idleHours: 48 })
   const invokes = []
   const released = []
@@ -573,7 +584,10 @@ function makeShareParts(overrides = {}) {
     released,
     options,
     get maxInFlightProjections() { return maxInFlightProjections },
-    cleanup() { fs.rmSync(home, { recursive: true, force: true }) },
+    cleanup() {
+      shareHomes.delete(home)
+      fs.rmSync(home, { recursive: true, force: true })
+    },
   }
 }
 
@@ -899,14 +913,6 @@ function defer() {
   let reject
   const promise = new Promise((res, rej) => { resolve = res; reject = rej })
   return { promise, resolve, reject }
-}
-
-async function waitFor(predicate, timeoutMs = 1500) {
-  const deadline = Date.now() + timeoutMs
-  while (!predicate()) {
-    if (Date.now() >= deadline) throw new Error('waitFor timed out')
-    await new Promise((r) => setTimeout(r, 5))
-  }
 }
 
 test('GET shares (Issue #61 case 1): 10+ shared sessions use single session/list and zero session/projections', async (t) => {
@@ -1907,15 +1913,6 @@ function createIndexTestCtx(services) {
     logger: { warn() {}, info() {}, debug() {} },
   }
   return { ctx, record }
-}
-
-async function waitUntil(predicate, timeoutMs = 2500) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return true
-    await new Promise((resolve) => setTimeout(resolve, 20))
-  }
-  return predicate()
 }
 
 function writeOAuthRecord(home, port, token) {

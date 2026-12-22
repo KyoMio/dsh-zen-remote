@@ -1802,8 +1802,7 @@ test('T2: onPeerRelayDemoted syncs member state, restores relay ARQ profile, and
   holdBDataFrames = true
   const reanchorUpload = mountedFetch('http://peer/burst-1', { method: 'POST', body: Buffer.alloc(25 * 1100, 0x41) })
   reanchorUpload.catch(() => {})
-  await waitFor(() => engineRelayFrames.length >= 16, 'burst frames sent over WS')
-  await sleep(30)
+  await waitFor(() => engineRelayFrames.length >= 25, 'resetPeerForReanchor(false) must restore relay window=64')
   assert.ok(engineRelayFrames.length >= 25, `resetPeerForReanchor(false) must restore relay window=64, sent ${engineRelayFrames.length}`)
   holdBDataFrames = false
   for (const f of heldDataFrames.splice(0)) muxB.handleGatewayFrame(f)
@@ -1864,7 +1863,7 @@ test('T2: onPeerRelayDemoted syncs member state, restores relay ARQ profile, and
   // UDP keepalive & ciphers on A must stay alive (never wiping ciphers into a blackhole)
   const pingsBefore = natSocketA.pingSends.length
   clock.advance(KEEPALIVE_MS)
-  await sleep(10)
+  await waitFor(() => natSocketA.pingSends.length > pingsBefore, 'onPeerRelayDemoted must preserve UDP session & keepalive')
   assert.ok(natSocketA.pingSends.length > pingsBefore, 'onPeerRelayDemoted must preserve UDP session & keepalive')
 
   // ARQ window must also be restored to 64 (not stuck at p2p's 16)
@@ -1872,8 +1871,7 @@ test('T2: onPeerRelayDemoted syncs member state, restores relay ARQ profile, and
   holdBDataFrames = true
   const afterDemoteUpload = mountedFetch('http://peer/burst-2', { method: 'POST', body: Buffer.alloc(25 * 1100, 0x42) })
   afterDemoteUpload.catch(() => {})
-  await waitFor(() => engineRelayFrames.length >= 16, 'burst-2 frames sent over WS')
-  await sleep(30)
+  await waitFor(() => engineRelayFrames.length >= 25, 'onPeerRelayDemoted must restore relay window=64')
   assert.ok(engineRelayFrames.length >= 25, `onPeerRelayDemoted must restore relay window=64, sent ${engineRelayFrames.length}`)
   holdBDataFrames = false
   for (const f of heldDataFrames.splice(0)) muxB.handleGatewayFrame(f)
@@ -2749,7 +2747,7 @@ test('Task 4: relay ARQ profile uses window=160 (p2p stays 16) and onPunchFallba
   wsDataFrames = 0
   const burstPromise = mountedFetch('http://peer/burst-160', { method: 'POST', body: Buffer.alloc(100 * 1151, 0x55) })
   burstPromise.catch(() => {})
-  await sleep(60)
+  await waitFor(() => wsDataFrames >= 100, 'expected >=100 inflight DATA frames under relay window=256')
   assert.ok(wsDataFrames >= 100, `expected >=100 inflight DATA frames under relay window=256, got ${wsDataFrames}`)
 })
 

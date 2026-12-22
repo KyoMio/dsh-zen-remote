@@ -236,6 +236,10 @@ export interface RelayHandlerOptions {
    * {@link MAX_UPLOAD_BYTES} (500 MiB). Tests inject a small value so the
    * Content-Length and streaming-count refusals stay cheap to drive. */
   uploadCapBytes?: number
+  /** Maximum JSON body size for `/v1/invoke`; defaults to
+   * {@link MAX_INVOKE_BODY_BYTES} (72 MiB). Tests may inject a smaller cap to
+   * exercise the 413 payload-too-large path without allocating 72 MiB. */
+  maxInvokeBodyBytes?: number
   /** How long an upload refusal's tail drain may run before the socket is
    * destroyed (the {@link DRAIN_DEADLINE_MS} bound); defaults to 10000.
    * Tests inject a small value so the deadline path stays cheap to drive. */
@@ -1397,7 +1401,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
     }
 
     if (req.method === 'POST' && pathname === `${RELAY_PREFIX}/v1/invoke`) {
-      const body = await readBodyOrRespond(req, res, MAX_INVOKE_BODY_BYTES)
+      const body = await readBodyOrRespond(req, res, options.maxInvokeBodyBytes ?? MAX_INVOKE_BODY_BYTES)
       if (body === undefined) return
       const namespace = body.namespace
       const method = body.method

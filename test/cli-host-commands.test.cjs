@@ -18,6 +18,14 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const {
+  makeHome: makeCliHome,
+  cleanup,
+  captureStdout,
+  loadModules: loadCliModules,
+  cannedDelegate: baseCannedDelegate,
+  fakePrompter,
+} = require('./helpers/cli-harness.cjs')
 
 const ARGS_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'args.js')).href
 const I18N_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'i18n.js')).href
@@ -27,92 +35,11 @@ const IPC_CLIENT_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'i
 const STATUS_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'commands-status.js')).href
 const HOST_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'commands-host.js')).href
 
-function makeHome(tag) {
-  return fs.mkdtempSync(path.join(process.platform === 'win32' ? os.tmpdir() : '/tmp', `dshzr4-${tag}-`))
-}
-
-function cleanup(home) {
-  try { fs.rmSync(home, { recursive: true, force: true }) } catch { /* best effort */ }
-}
-
-function captureStdout() {
-  const lines = []
-  return { lines, write: (text) => lines.push(text), text: () => lines.join('') }
-}
-
-async function loadModules() {
-  const [args, i18n, bootstrap, ipcServer, ipcClient, statusMod, hostMod] = await Promise.all([
-    import(ARGS_URL), import(I18N_URL), import(BOOTSTRAP_URL),
-    import(IPC_SERVER_URL), import(IPC_CLIENT_URL), import(STATUS_URL), import(HOST_URL),
-  ])
-  return { ...args, ...i18n, ...bootstrap, ...ipcServer, ...ipcClient, ...statusMod, ...hostMod }
-}
-
-/** 罐装 delegate：admin/wizard 两张路由表，表项是 `{ status, body }` 或
- * `(res, seen) => void`；所有请求（含 POST 体）都记进 requests 供断言。 */
-function cannedDelegate(overrides = {}) {
-  const requests = []
-  const json = (res, status, body) => {
-    const bytes = Buffer.from(JSON.stringify(body))
-    res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': String(bytes.length) })
-    res.end(bytes)
-  }
-  const makeHandler = (routes) => async (req, res) => {
-    const routePath = String(req.url).split('?')[0]
-    const chunks = []
-    for await (const chunk of req) chunks.push(chunk)
-    const bodyText = Buffer.concat(chunks).toString('utf8')
-    const seen = { method: req.method, path: routePath, body: bodyText === '' ? undefined : JSON.parse(bodyText) }
-    requests.push(seen)
-    const entry = routes?.[routePath]
-    if (entry === undefined) { json(res, 404, { ok: false, error: { code: 'not-found' } }); return }
-    if (typeof entry === 'function') { entry(res, seen); return }
-    json(res, entry.status ?? 200, typeof entry.body === 'function' ? entry.body(seen) : entry.body)
-  }
-  return {
-    requests,
-    delegate: {
-      role: () => overrides.role ?? 'host',
-      serverName: () => overrides.serverName ?? '茶壶机',
-      profileName: () => overrides.profileName,
-      pluginVersion: () => '9.9.9-test',
-      writeConfig: overrides.writeConfig ?? (() => ({ ok: true, values: {} })),
-      wizardHandler: makeHandler(overrides.wizard),
-      adminHandler: makeHandler(overrides.admin),
-      clientHandler: makeHandler(overrides.client),
-    },
-  }
-}
-
-/** fake prompter：按序吐出预置答案，并把每次提问记录下来供断言。 */
-function fakePrompter({ inputs = [], confirms = [], selects = [] } = {}) {
-  const calls = []
-  let inputIndex = 0
-  let confirmIndex = 0
-  let selectIndex = 0
-  return {
-    calls,
-    async inputText(question) {
-      calls.push({ kind: 'input', question })
-      const value = inputs[inputIndex++]
-      assert.notEqual(value, undefined, `unexpected extra inputText prompt: ${question}`)
-      return value
-    },
-    async confirm(question) {
-      calls.push({ kind: 'confirm', question })
-      const value = confirms[confirmIndex++]
-      assert.notEqual(value, undefined, 'unexpected extra confirm prompt')
-      return value
-    },
-    async selectOne(question, choices) {
-      calls.push({ kind: 'select', question, choices })
-      const value = selects[selectIndex++]
-      assert.notEqual(value, undefined, 'unexpected extra selectOne prompt')
-      return value
-    },
-    close() {},
-  }
-}
+const makeHome = (tag) => makeCliHome(tag, 'dshzr4')
+const loadModules = () => loadCliModules(
+  ARGS_URL, I18N_URL, BOOTSTRAP_URL, IPC_SERVER_URL, IPC_CLIENT_URL, STATUS_URL, HOST_URL,
+)
+const cannedDelegate = (overrides = {}) => baseCannedDelegate({ role: 'host', serverName: '茶壶机', ...overrides })
 
 function makeCtx(mods, { argv, ipc, lang = 'zh', interactive = false, prompter, stdout = captureStdout(), pollIntervalMs, abortSignal }) {
   return {

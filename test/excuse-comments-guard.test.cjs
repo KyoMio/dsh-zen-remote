@@ -21,6 +21,8 @@ const FIXTURE_BIN_MJS = ['bin', 'x.mjs'].join('/')
 const FIXTURE_TEST_FOO = ['test', 'foo.test.cjs'].join('/')
 const FIXTURE_SRC_LEGACY = ['src', 'legacy.ts'].join('/')
 const FIXTURE_SRC_MISSING = ['src', 'missing.ts'].join('/')
+const FIXTURE_SRC_BAD = ['src', 'bad.ts'].join('/')
+const FIXTURE_SRC_CLEAN = ['src', 'clean.ts'].join('/')
 
 async function loadScanner() {
   return import(pathToFileURL(guardPath).href)
@@ -208,20 +210,18 @@ test('嵌套花括号回归：模板插值内对象字面量不提前弹出 code
   assert.equal(hits[0].line, 1)
 })
 
-test('CLI 集成：当前仓库治理范围内零违规（含手写 lib 服务端）', () => {
-  const result = spawnSync(process.execPath, [guardPath], {
-    cwd: join(__dirname, '..'),
-    encoding: 'utf8',
-  })
+test('CLI 集成：当前仓库治理范围内零违规（含手写 lib 服务端）', async () => {
+  const { runCheck } = await loadScanner()
+  const result = runCheck({ root: join(__dirname, '..') })
   assert.equal(
-    result.status,
-    0,
-    `guard CLI 应全绿。stderr:\n${result.stderr}\nstdout:\n${result.stdout}`,
+    result.ok,
+    true,
+    `guard 应全绿。violations:\n${result.violations.map((v) => `${v.file}:${v.line} [${v.rule}] ${v.message}`).join('\n')}`,
   )
 })
 
-test('CLI 集成：子进程扫描临时违规目录必须非零退出并报告违规位置（mutation 自检）', (t) => {
-  const tmpDir = mkdtempSync(join(tmpdir(), 'zr-guard-mutation-'))
+test('CLI 集成：子进程冒烟测试（干净目录退出 0，违规目录退出 1 并报告位置）', (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), 'zr-guard-cli-smoke-'))
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
   mkdirSync(join(tmpDir, 'src'), { recursive: true })
   writeFileSync(join(tmpDir, 'src', 'clean.ts'), '// 正常说明\nexport const ok = true\n')
@@ -239,6 +239,23 @@ test('CLI 集成：子进程扫描临时违规目录必须非零退出并报告�
   assert.match(dirtyRun.stderr, /src\/bad\.ts:2 \[excuse-comment\]/)
 })
 
+test('全目录扫描：临时违规目录必须报告违规位置（mutation 自检）', async (t) => {
+  const { runCheck } = await loadScanner()
+  const tmpDir = mkdtempSync(join(tmpdir(), 'zr-guard-mutation-'))
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
+  mkdirSync(join(tmpDir, 'src'), { recursive: true })
+  writeFileSync(join(tmpDir, 'src', 'clean.ts'), '// 正常说明\nexport const ok = true\n')
+
+  const cleanRes = runCheck({ root: tmpDir })
+  assert.equal(cleanRes.ok, true)
+  assert.equal(cleanRes.filesScanned, 1)
+
+  writeFileSync(join(tmpDir, 'src', 'bad.ts'), 'export const x = 1\n// hack: bypass\n')
+  const dirtyRes = runCheck({ root: tmpDir })
+  assert.equal(dirtyRes.ok, false)
+  assert.ok(dirtyRes.violations.some((v) => v.file === FIXTURE_SRC_BAD && v.line === 2 && v.rule === 'excuse-comment'))
+})
+
 
 test('CSS：.css 文件的 /* */ 注释同样受借口注释门禁约束，字符串与 url() 里的内容不算注释', async () => {
   const { scanSource } = await loadScanner()
@@ -251,18 +268,19 @@ test('CSS：.css 文件的 /* */ 注释同样受借口注释门禁约束，字�
   assert.equal(notComment.length, 0)
 })
 
-test('CLI 集成：.css 文件进入扫描范围', (t) => {
+test('全目录扫描：.css 文件进入扫描范围', async (t) => {
+  const { runCheck } = await loadScanner()
   const tmpDir = mkdtempSync(join(tmpdir(), 'zr-guard-css-'))
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
   mkdirSync(join(tmpDir, 'pwa'), { recursive: true })
   writeFileSync(join(tmpDir, 'pwa', 'app.css'), '/* shell rules */\n.a { color: red; }\n')
-  const cleanRun = spawnSync(process.execPath, [guardPath, '--root', tmpDir], { encoding: 'utf8' })
-  assert.equal(cleanRun.status, 0, 'clean css should pass: ' + cleanRun.stderr)
-  assert.match(cleanRun.stdout, /1 files scanned/)
+  const cleanRes = runCheck({ root: tmpDir })
+  assert.equal(cleanRes.ok, true)
+  assert.equal(cleanRes.filesScanned, 1)
   writeFileSync(join(tmpDir, 'pwa', 'app.css'), '/* TODO workaround hack */\n.a { color: red; }\n')
-  const dirtyRun = spawnSync(process.execPath, [guardPath, '--root', tmpDir], { encoding: 'utf8' })
-  assert.equal(dirtyRun.status, 1, 'css with an excuse comment should fail')
-  assert.match(dirtyRun.stderr, /pwa\/app\.css:1 \[excuse-comment\]/)
+  const dirtyRes = runCheck({ root: tmpDir })
+  assert.equal(dirtyRes.ok, false)
+  assert.ok(dirtyRes.violations.some((v) => v.file === 'pwa/app.css' && v.line === 1 && v.rule === 'excuse-comment'))
 })
 
 test('仓库没有 ESLint：源码里不应再出现不起作用的 eslint-disable 注释', () => {
@@ -375,50 +393,51 @@ test('评审过程噪音：生产文件的 Codex / Must-Fix / KMN 轮次标注�
   assert.equal(scanSource(FIXTURE_SRC_FOO, '// upstream Codex CLI 兼容说明\n').length, 0)
 })
 
-test('CLI 棘轮：未登记新文件/超基线净增红灯，只降不升且清理归 0 移出基线', (t) => {
+test('CLI 棘轮：未登记新文件/超基线净增红灯，只降不升且清理归 0 移出基线', async (t) => {
+  const { runCheck } = await loadScanner()
   const tmpDir = mkdtempSync(join(tmpdir(), 'zr-guard-baseline-'))
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
   mkdirSync(join(tmpDir, 'src'), { recursive: true })
   mkdirSync(join(tmpDir, 'scripts'), { recursive: true })
   const baselinePath = join(tmpDir, 'scripts', 'comment-noise-baseline.json')
   const writeBaseline = (files) => writeFileSync(baselinePath, JSON.stringify({ version: 1, files }, null, 2))
-  const run = () => spawnSync(process.execPath, [guardPath, '--root', tmpDir], { encoding: 'utf8' })
+  const run = () => runCheck({ root: tmpDir })
 
   writeBaseline({ [FIXTURE_SRC_LEGACY]: 1 })
   writeFileSync(join(tmpDir, 'src', 'legacy.ts'), '// PC-01: legacy note\nexport const a = 1\n')
   writeFileSync(join(tmpDir, 'src', 'clean.ts'), '// Why: keeps the parser bounded.\nexport const b = 2\n')
   let result = run()
-  assert.equal(result.status, 0, `baseline-matched legacy should pass: ${result.stderr}`)
+  assert.equal(result.ok, true, `baseline-matched legacy should pass: ${JSON.stringify(result.violations)}`)
 
   // 未登记的新文件出现工单噪音 → 红灯
   writeFileSync(join(tmpDir, 'src', 'clean.ts'), '// KMN-40: new ticket\nexport const b = 2\n')
   result = run()
-  assert.equal(result.status, 1, 'unregistered production file must flag noise')
-  assert.match(result.stderr, /src\/clean\.ts:1 \[review-process-noise\]/)
+  assert.equal(result.ok, false, 'unregistered production file must flag noise')
+  assert.ok(result.violations.some((v) => v.file === FIXTURE_SRC_CLEAN && v.line === 1 && v.rule === 'review-process-noise'))
 
   // 既有文件超过基线存量 → 红灯
   writeFileSync(join(tmpDir, 'src', 'clean.ts'), '// Why: keeps the parser bounded.\nexport const b = 2\n')
   writeFileSync(join(tmpDir, 'src', 'legacy.ts'), '// PC-01: legacy note\n// PC-02: added one\nexport const a = 1\n')
   result = run()
-  assert.equal(result.status, 1, 'exceeding baseline cap must fail')
-  assert.match(result.stderr, /src\/legacy\.ts:2 \[review-process-noise\]/)
+  assert.equal(result.ok, false, 'exceeding baseline cap must fail')
+  assert.ok(result.violations.some((v) => v.file === FIXTURE_SRC_LEGACY && v.line === 2 && v.rule === 'review-process-noise'))
 
   // 存量下降但基线未同步下调 → 红灯（棘轮只降不升）
   writeFileSync(join(tmpDir, 'src', 'legacy.ts'), '// Clean explanation of an invariant.\nexport const a = 1\n')
   result = run()
-  assert.equal(result.status, 1, 'stale baseline must be retired')
-  assert.match(result.stderr, /存量基线高于当前实际/)
+  assert.equal(result.ok, false, 'stale baseline must be retired')
+  assert.ok(result.violations.some((v) => /存量基线高于当前实际/.test(v.message)))
 
   // 清理归 0 后移出基线 → 绿灯
   writeBaseline({})
   result = run()
-  assert.equal(result.status, 0, `cleaned file should pass after removing baseline entry: ${result.stderr}`)
+  assert.equal(result.ok, true, `cleaned file should pass after removing baseline entry: ${JSON.stringify(result.violations)}`)
 
   // 基线登记不存在路径 → 红灯
   writeBaseline({ [FIXTURE_SRC_MISSING]: 1 })
   result = run()
-  assert.equal(result.status, 1, 'missing baseline path must fail')
-  assert.match(result.stderr, /基线登记的路径不在扫描范围或文件不存在/)
+  assert.equal(result.ok, false, 'missing baseline path must fail')
+  assert.ok(result.violations.some((v) => /基线登记的路径不在扫描范围或文件不存在/.test(v.message)))
 })
 
 test('TSX 泛型箭头不遮蔽后续注释：真实 MobileHome / GatewayWizard 形态精确命中', async () => {

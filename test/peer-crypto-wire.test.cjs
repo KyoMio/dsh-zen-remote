@@ -1,6 +1,8 @@
 'use strict'
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
+const path = require('node:path')
+const { pathToFileURL } = require('node:url')
 const { createHash, createHmac } = require('node:crypto')
 
 const {
@@ -1257,4 +1259,12 @@ test('packEncryptedFrame / unpackEncryptedFrame: explicit WS 16 KiB frame cap le
   const opened = unpackEncryptedFrame(jumboFrame, SESSION.ciphersB, PEER_WS_MAX_FRAME_BYTES)
   assert.ok(opened)
   assert.deepEqual(Buffer.from(opened.plaintext), jumboPayload)
+})
+
+test('parseInviteUri normalizes default :443 port to https and wss origins', async () => {
+  const inviteUrl = pathToFileURL(path.join(__dirname, '..', 'lib', 'peer', 'invite.js')).href
+  const { parseInviteUri } = await import(inviteUrl)
+  const parsed = parseInviteUri('zr-net://gw.example.test:443/0123456789abcdef')
+  assert.equal(parsed?.httpOrigin, 'https://gw.example.test')
+  assert.equal(parsed?.wsUrl, 'wss://gw.example.test')
 })

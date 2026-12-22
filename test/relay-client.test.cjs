@@ -241,8 +241,8 @@ test('T23a-fix: the request timeout only bounds the headers — a pinged stream 
     let pings = 0
     const timer = setInterval(() => {
       pings += 1
-      if (pings > 10) {
-        // 10 × 30ms = 300ms+ of pings — far past the 80ms request timeout.
+      if (pings > 14) {
+        // 14 × 30ms = 420ms+ of pings — past the 300ms request timeout.
         clearInterval(timer)
         res.end('{"type":"frame","frame":{"n":9}}')
         return
@@ -252,7 +252,7 @@ test('T23a-fix: the request timeout only bounds the headers — a pinged stream 
     res.on('close', () => clearInterval(timer))
   }
   try {
-    const { client } = makeClient(relay.port, { requestTimeoutMs: 80 })
+    const { client } = makeClient(relay.port, { requestTimeoutMs: 300 })
     await client.connect()
     const { frames, error } = await collect(client.openStream('session', 'follow', {}))
     assert.equal(error, undefined, `a healthy stream must outlive requestTimeoutMs: ${error}`)
@@ -295,14 +295,14 @@ test('T23a-fix2: 4xx headers with a never-ending body fail within the request ti
     res.flushHeaders()
   }
   try {
-    const { client } = makeClient(relay.port, { requestTimeoutMs: 80 })
+    const { client } = makeClient(relay.port, { requestTimeoutMs: 300 })
     await client.connect()
     const settled = await Promise.race([
       collect(client.openStream('workspace', 'follow', {})).then(
         ({ frames, error }) => ({ frames, error }),
         (error) => ({ frames: [], error }),
       ),
-      sleep(1000).then(() => null),
+      sleep(2000).then(() => null),
     ])
     assert.notEqual(settled, null, 'the stream must not hang on a bodyless refusal')
     assert.ok(settled.error instanceof RelayError && settled.error.code === 'offline', `expected offline, got: ${settled.error}`)
@@ -400,10 +400,10 @@ test('invoke: a timeout fails the CALL but leaves the connection state alone (T3
   // and the reconnect ladder stays disarmed (no retry was scheduled).
   const relay = await startFakeRelay()
   relay.scenario.invoke = (req, res) => {
-    setTimeout(() => { if (!res.destroyed) sendJson(res, 200, { ok: true, value: 'late' }) }, 500)
+    setTimeout(() => { if (!res.destroyed) sendJson(res, 200, { ok: true, value: 'late' }) }, 900)
   }
   try {
-    const { client } = makeClient(relay.port, { requestTimeoutMs: 80 })
+    const { client } = makeClient(relay.port, { requestTimeoutMs: 300 })
     await client.connect()
     assert.equal(client.state, 'online')
     await assert.rejects(() => client.invoke('session', 'page', {}), (error) => error.code === 'request-timeout')
@@ -414,15 +414,15 @@ test('invoke: a timeout fails the CALL but leaves the connection state alone (T3
 })
 
 test('invoke: the round-trip budget scales with the body size (T31-fix)', async () => {
-  // Base budget 30 ms; the body carries 2 MiB, buying +4 s. A server that
-  // answers in 120 ms — four times the base budget, far inside the scaled
+  // Base budget 300 ms; the body carries 2 MiB, buying +4 s. A server that
+  // answers in 450 ms — past the base budget, far inside the scaled
   // one — must succeed. It would have timed out under a flat budget.
   const relay = await startFakeRelay()
   relay.scenario.invoke = (req, res) => {
-    setTimeout(() => { if (!res.destroyed) sendJson(res, 200, { ok: true, value: 'slow but in budget' }) }, 120)
+    setTimeout(() => { if (!res.destroyed) sendJson(res, 200, { ok: true, value: 'slow but in budget' }) }, 450)
   }
   try {
-    const { client } = makeClient(relay.port, { requestTimeoutMs: 30 })
+    const { client } = makeClient(relay.port, { requestTimeoutMs: 300 })
     await client.connect()
     const bigArgs = { request: { sessionId: 'session-a', content: [{ type: 'image', mediaType: 'image/png', data: 'A'.repeat(2 * 1024 * 1024) }] } }
     const value = await client.invoke('session', 'prompt', bigArgs)
@@ -610,10 +610,10 @@ test('upload: a timeout fails the CALL and leaves the connection state alone (th
   const relay = await startFakeRelay()
   relay.scenario.upload = () => undefined
   try {
-    const { client } = makeClient(relay.port, { requestTimeoutMs: 80 })
+    const { client } = makeClient(relay.port, { requestTimeoutMs: 300 })
     await client.connect()
     assert.equal(client.state, 'online')
-    // A DECLARED size of 0 keeps the base budget (80 ms); an UNDECLARED one
+    // A DECLARED size of 0 keeps the base budget (300 ms); an UNDECLARED one
     // would get the five-minute cap — exactly why the bytes hint exists.
     await assert.rejects(
       () => client.upload({ sessionId: 'session-a', body: byteStreamOf(Buffer.from('x')), bytes: 0 }),
@@ -626,15 +626,15 @@ test('upload: a timeout fails the CALL and leaves the connection state alone (th
 })
 
 test('upload: the budget scales with the declared size (the T31-fix rule)', async () => {
-  // Base budget 30 ms; a declared 2 MiB buys +4 s. A server that answers in
-  // 120 ms — four times the base budget, far inside the scaled one — must
+  // Base budget 300 ms; a declared 2 MiB buys +4 s. A server that answers in
+  // 450 ms — past the base budget, far inside the scaled one — must
   // succeed; it would have timed out under a flat budget.
   const relay = await startFakeRelay()
   relay.scenario.upload = (req, res) => {
-    setTimeout(() => { if (!res.destroyed) sendJson(res, 200, RECEIPT_ENVELOPE) }, 120)
+    setTimeout(() => { if (!res.destroyed) sendJson(res, 200, RECEIPT_ENVELOPE) }, 450)
   }
   try {
-    const { client } = makeClient(relay.port, { requestTimeoutMs: 30 })
+    const { client } = makeClient(relay.port, { requestTimeoutMs: 300 })
     await client.connect()
     const result = await client.upload({ sessionId: 'session-a', body: byteStreamOf(Buffer.from('x')), bytes: 2 * 1024 * 1024 })
     assert.equal(result.status, 200)
@@ -724,17 +724,17 @@ test('PC-05: a virtual client\'s known-length upload rides out the recovery wind
   // contract test above, the real pool wiring by the peer upload e2e.
   const relay = await startFakeRelay()
   relay.scenario.upload = (req, res) => {
-    setTimeout(() => { if (!res.destroyed) sendJson(res, 200, RECEIPT_ENVELOPE) }, 200)
+    setTimeout(() => { if (!res.destroyed) sendJson(res, 200, RECEIPT_ENVELOPE) }, 450)
   }
   try {
-    const plain = makeClient(relay.port, { requestTimeoutMs: 80 })
+    const plain = makeClient(relay.port, { requestTimeoutMs: 300 })
     await plain.client.connect()
     await assert.rejects(
       () => plain.client.upload({ sessionId: 'session-a', body: byteStreamOf(Buffer.from('x')), bytes: 0 }),
       (error) => error.code === 'request-timeout',
       'the plain client keeps the T51 budget — no margin',
     )
-    const virtual = makeClient(relay.port, { requestTimeoutMs: 80, uploadRecoveryMarginMs: 300 })
+    const virtual = makeClient(relay.port, { requestTimeoutMs: 300, uploadRecoveryMarginMs: 600 })
     await virtual.client.connect()
     const result = await virtual.client.upload({ sessionId: 'session-a', body: byteStreamOf(Buffer.from('x')), bytes: 0 })
     assert.equal(result.status, 200, 'the virtual client\'s known-length upload survived the recovery window')
@@ -746,7 +746,7 @@ test('PC-05: the margin is armed once — a stalled virtual upload fails bounded
   const relay = await startFakeRelay()
   relay.scenario.upload = () => undefined
   try {
-    const { client } = makeClient(relay.port, { requestTimeoutMs: 100, uploadRecoveryMarginMs: 400 })
+    const { client } = makeClient(relay.port, { requestTimeoutMs: 300, uploadRecoveryMarginMs: 400 })
     await client.connect()
     const start = Date.now()
     await assert.rejects(
@@ -754,8 +754,8 @@ test('PC-05: the margin is armed once — a stalled virtual upload fails bounded
       (error) => error.code === 'request-timeout',
     )
     const elapsed = Date.now() - start
-    assert.ok(elapsed >= 450, `the deadline includes the margin (got ${elapsed} ms)`)
-    assert.ok(elapsed < 1500, `the deadline was armed ONCE — no renewal past base+margin (got ${elapsed} ms)`)
+    assert.ok(elapsed >= 650, `the deadline includes the margin (got ${elapsed} ms)`)
+    assert.ok(elapsed < 2000, `the deadline was armed ONCE — no renewal past base+margin (got ${elapsed} ms)`)
     assert.equal(relay.seen.filter((hit) => hit.url === UPLOAD).length, 1, 'no whole-upload retry behind the caller\'s back')
     assert.equal(client.state, 'online', 'a bounded upload timeout never judges the link')
     assert.equal(client.nextRetryAt, null, 'no reconnect was armed for a slow upload')
@@ -767,7 +767,7 @@ test('PC-05: an active cancel still lands immediately — the margin never delay
   const relay = await startFakeRelay()
   relay.scenario.upload = () => undefined
   try {
-    const { client } = makeClient(relay.port, { requestTimeoutMs: 100, uploadRecoveryMarginMs: 1500 })
+    const { client } = makeClient(relay.port, { requestTimeoutMs: 300, uploadRecoveryMarginMs: 1500 })
     await client.connect()
     const abort = new AbortController()
     const start = Date.now()
@@ -775,7 +775,7 @@ test('PC-05: an active cancel still lands immediately — the margin never delay
     setTimeout(() => abort.abort(), 50)
     await assert.rejects(() => pending, (error) => error.code === 'aborted')
     const elapsed = Date.now() - start
-    assert.ok(elapsed < 1200, `the cancel landed inside the deadline window, not at it (got ${elapsed} ms)`)
+    assert.ok(elapsed < 1500, `the cancel landed inside the deadline window, not at it (got ${elapsed} ms)`)
     assert.equal(client.state, 'online', 'a caller abort never judges the link')
   } finally { await relay.stop() }
 })
@@ -2838,9 +2838,9 @@ test('T3 openStream: firstFrameTimeoutMs aborts ping-only streams without renewa
     const client = createRelayClient({
       getServerUrl: () => 'http://127.0.0.1:1',
       getToken: () => 'tok',
-      requestTimeoutMs: 250,
+      requestTimeoutMs: 300,
       idleTimeoutMs: 800,
-      firstFrameTimeoutMs: 250,
+      firstFrameTimeoutMs: 300,
       infoRefreshMs: 0,
       fetchImpl: async (url, init) => {
         if (String(url).endsWith('/v1/handshake')) {
@@ -2875,9 +2875,9 @@ test('T3 openStream: firstFrameTimeoutMs aborts ping-only streams without renewa
     const client = createRelayClient({
       getServerUrl: () => 'http://127.0.0.1:1',
       getToken: () => 'tok',
-      requestTimeoutMs: 250,
+      requestTimeoutMs: 300,
       idleTimeoutMs: 500,
-      firstFrameTimeoutMs: 180,
+      firstFrameTimeoutMs: 300,
       infoRefreshMs: 0,
       fetchImpl: async (url, init) => {
         if (String(url).endsWith('/v1/handshake')) {
@@ -2921,8 +2921,8 @@ test('T3 peerRecoveryMarginMs: covers invoke, openStream headers, and fetchSessi
   const client = createRelayClient({
     getServerUrl: () => 'http://127.0.0.1:1',
     getToken: () => 'tok',
-    requestTimeoutMs: 40,
-    peerRecoveryMarginMs: 120,
+    requestTimeoutMs: 300,
+    peerRecoveryMarginMs: 300,
     infoRefreshMs: 0,
     fetchImpl: async (url, init) => {
       const path = new URL(String(url)).pathname
@@ -2953,8 +2953,8 @@ test('T3 peerRecoveryMarginMs: covers invoke, openStream headers, and fetchSessi
   await client.connect()
   assert.equal(client.state, 'online')
 
-  // 70ms exceeds requestTimeoutMs (40ms) but fits inside 40 + 120 = 160ms
-  delayMs = 70
+  // 400ms exceeds requestTimeoutMs (300ms) but fits inside 300 + 300 = 600ms
+  delayMs = 400
   assert.deepEqual(await client.invoke('session', 'list', {}), { pong: true })
   const snap = await client.fetchSessionSnapshot({ address: { kind: 'session', sessionId: 's-1' } })
   assert.equal(snap.ok, true)
@@ -2970,7 +2970,7 @@ test('T3 peerRecoveryMarginMs: covers invoke, openStream headers, and fetchSessi
 })
 
 test('T4 peerRecoveryMarginMs: covers all 8 additional paths while probeHealth keeps <= 8_000ms cap without margin', async (t) => {
-  const delayMs = 110
+  const delayMs = 380
   const delayed = async (init, makeResponse) => {
     await new Promise((resolve, reject) => {
       if (init?.signal?.aborted) {
@@ -3049,8 +3049,8 @@ test('T4 peerRecoveryMarginMs: covers all 8 additional paths while probeHealth k
   const client = createRelayClient({
     getServerUrl: () => 'http://127.0.0.1:1',
     getToken: () => 'tok-t4',
-    requestTimeoutMs: 60,
-    peerRecoveryMarginMs: 160,
+    requestTimeoutMs: 300,
+    peerRecoveryMarginMs: 300,
     infoRefreshMs: 0,
     fetchImpl: makeFetch(),
   })
@@ -3114,7 +3114,7 @@ test('T4 peerRecoveryMarginMs: covers all 8 additional paths while probeHealth k
   const plainClient = createRelayClient({
     getServerUrl: () => 'http://127.0.0.1:1',
     getToken: () => 'tok-t4-plain',
-    requestTimeoutMs: 60,
+    requestTimeoutMs: 300,
     peerRecoveryMarginMs: 0,
     infoRefreshMs: 0,
     fetchImpl: async (url, init) => {

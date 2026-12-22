@@ -9,7 +9,7 @@ const os = require('node:os')
 const path = require('node:path')
 const net = require('node:net')
 const http = require('node:http')
-const { REMOTE_HEADERS, startMockTarget, startGateway, startGatewayAt, request, cookieFrom, pairDevice, stopAll, freePort } = require('./util.cjs')
+const { REMOTE_HEADERS, startMockTarget, startGateway, startGatewayAt, request, cookieFrom, pairDevice, stopAll } = require('./util.cjs')
 
 let SHARED_PORT = 0
 let sharedTarget
@@ -174,8 +174,9 @@ test('rate limit hits unpaired clients only', async () => {
   } finally { await stop() }
 })
 
-test('lan-gate.config.json configures the gateway (env absent)', async () => {
+test('lan-gate.config.json configures the gateway (env absent)', async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mobile-pwa-test-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   fs.writeFileSync(path.join(home, 'lan-gate.config.json'), JSON.stringify({ rateLimit: 5 }))
   const target = await startMockTarget(0)
   const gw = startGatewayAt(home, 0, target.address().port)
@@ -193,8 +194,9 @@ test('lan-gate.config.json configures the gateway (env absent)', async () => {
   }
 })
 
-test('v1 state file is archived, not loaded', async () => {
+test('v1 state file is archived, not loaded', async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mobile-pwa-test-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   fs.writeFileSync(path.join(home, 'lan-gate-state.json'), JSON.stringify({ decisions: { '192.168.1.5': { allow: true, token: 'x' } } }))
   const target = await startMockTarget(0)
   const gw = startGatewayAt(home, 0, target.address().port)
@@ -218,10 +220,9 @@ test('paired devices survive a gateway restart', async () => {
   try {
     cookie = (await pairDevice(port1, '重启机')).cookie
   } finally { await stopAll(null, gw1.child, { keepHome: true }) }
-  const port2 = await freePort()
-  const gw2 = startGatewayAt(gw1.home, port2, targetPort)
+  const gw2 = startGatewayAt(gw1.home, 0, targetPort)
   gw2.child._zrHome = gw1.home
-  await gw2.ready
+  const port2 = await gw2.ready
   try {
     const page = await request(port2, { path: '/', headers: { ...REMOTE_HEADERS, cookie } })
     assert.strictEqual(page.status, 200)

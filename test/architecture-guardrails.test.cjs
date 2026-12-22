@@ -36,6 +36,15 @@ function scriptKindFor(filePath) {
   return ts.ScriptKind.JS
 }
 
+const sourceFileCache = new Map()
+function parseSourceFile(filePath, text) {
+  const cached = sourceFileCache.get(filePath)
+  if (cached !== undefined && cached.text === text) return cached.sf
+  const sf = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true, scriptKindFor(filePath))
+  sourceFileCache.set(filePath, { text, sf })
+  return sf
+}
+
 function lineOf(sourceFile, node) {
   return sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1
 }
@@ -50,7 +59,24 @@ function programClosure(configPath) {
   const configFile = ts.readConfigFile(configPath, ts.sys.readFile)
   assert.ok(!configFile.error, `无法读取 ${configPath}`)
   const parsed = ts.parseJsonConfigFileContent(configFile.config, ts.sys, path.dirname(configPath))
-  const prog = ts.createProgram(parsed.fileNames, parsed.options)
+  const options = { ...parsed.options, skipLibCheck: true, types: [] }
+  const host = ts.createCompilerHost(options)
+  const origGetSourceFile = host.getSourceFile.bind(host)
+  host.getSourceFile = (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
+    const rel = path.relative(root, fileName).split('\\').join('/')
+    if (!rel.startsWith('..') && !rel.startsWith('node_modules/')) {
+      const cached = sourceFileCache.get(rel)
+      if (cached !== undefined) return cached.sf
+      const text = ts.sys.readFile(fileName)
+      if (text !== undefined) {
+        const sf = ts.createSourceFile(fileName, text, languageVersion, true, scriptKindFor(rel))
+        sourceFileCache.set(rel, { text, sf })
+        return sf
+      }
+    }
+    return origGetSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile)
+  }
+  const prog = ts.createProgram(parsed.fileNames, options, host)
   const out = new Set()
   for (const sf of prog.getSourceFiles()) {
     if (prog.isSourceFileFromExternalLibrary(sf) || prog.isSourceFileDefaultLibrary(sf)) continue
@@ -63,7 +89,7 @@ function programClosure(configPath) {
 
 function collectModuleSpecifiers(filePath) {
   const text = read(filePath)
-  const sf = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true, scriptKindFor(filePath))
+  const sf = parseSourceFile(filePath, text)
   const specifiers = []
   const visit = (node) => {
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
@@ -130,7 +156,9 @@ test('② only lan-gate.mjs may reference the lan-gate-server module', () => {
     .filter((f) => f !== 'lan-gate.mjs' && f !== 'scripts/lan-gate.mjs')
 
   for (const f of scanFiles) {
-    const sf = ts.createSourceFile(f, read(f), ts.ScriptTarget.Latest, true, scriptKindFor(f))
+    const raw = read(f)
+    if (!raw.includes('lan-gate-server')) continue
+    const sf = parseSourceFile(f, raw)
     const isCssFile = f.endsWith('.css.ts')
     const visit = (node) => {
       if (
@@ -1879,10 +1907,13 @@ const SHARED_HELPER_HOMES = {
 // 观察结束后把它也改为从 src/plain-object.ts 导入，并删掉这条豁免。
 const SHARED_HELPER_PENDING = new Set(['src/intercept.ts#isPlainObject'])
 
+const SHARED_HELPER_NAMES = Object.keys(SHARED_HELPER_HOMES)
+
 function scanSharedHelperDefinitions(files) {
   const offenders = []
   for (const { file, text } of files) {
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    if (!SHARED_HELPER_NAMES.some((name) => text.includes(name))) continue
+    const sf = parseSourceFile(file, text)
     const visit = (node) => {
       let name = null
       if (ts.isFunctionDeclaration(node) && node.name) name = node.name.text
@@ -2127,7 +2158,7 @@ function isMicroDeadlineContext(node) {
 }
 
 function parseTestHygieneSource(file, text) {
-  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+  const sf = parseSourceFile(file, text)
   return { file, text, lines: text.split('\n'), sf }
 }
 
@@ -2408,7 +2439,7 @@ function isTimersResetCall(call) {
   return isTimersMethodCall(call, 'reset')
 }
 
-function timersEnableCallMocksDate(call) {
+function timersEnableCallMocksApi(call, apiName) {
   if (!isTimersEnableCall(call)) return false
   if (call.arguments.length === 0) return true
   const options = unwrapParens(call.arguments[0])
@@ -2432,7 +2463,11 @@ function timersEnableCallMocksDate(call) {
     if (decl && decl.initializer !== undefined) apisNode = unwrapParens(decl.initializer)
   }
   if (apisNode === undefined || !ts.isArrayLiteralExpression(apisNode)) return false
-  return apisNode.elements.some((el) => ts.isStringLiteral(el) && el.text === 'Date')
+  return apisNode.elements.some((el) => ts.isStringLiteral(el) && el.text === apiName)
+}
+
+function timersEnableCallMocksDate(call) {
+  return timersEnableCallMocksApi(call, 'Date')
 }
 
 function testCallbackFor(testCall) {
@@ -2443,18 +2478,18 @@ function testCallbackFor(testCall) {
   return null
 }
 
-function dateNowMockedAt(node, dateNowNode = node) {
+function timerApiMockedAt(node, apiName, posNode = node) {
   const testCall = enclosingTestCall(node)
   if (testCall === null) return false
   const callback = testCallbackFor(testCall)
   const sf = node.getSourceFile()
-  const dateNowPosition = dateNowNode.getStart(sf)
+  const pos = posNode.getStart(sf)
   const events = []
   const visit = (child) => {
     if (child !== callback && functionParameterList(child) !== null) return
     if (ts.isCallExpression(child)) {
       if (isTimersEnableCall(child) || isTimersResetCall(child)) {
-        if (child.getEnd() <= dateNowPosition) events.push(child)
+        if (child.getEnd() <= pos) events.push(child)
       }
     }
     ts.forEachChild(child, visit)
@@ -2467,10 +2502,14 @@ function dateNowMockedAt(node, dateNowNode = node) {
   events.sort((a, b) => a.getStart(sf) - b.getStart(sf))
   let mocked = false
   for (const event of events) {
-    if (isTimersEnableCall(event)) mocked = timersEnableCallMocksDate(event)
+    if (isTimersEnableCall(event)) mocked = timersEnableCallMocksApi(event, apiName)
     else if (isTimersResetCall(event)) mocked = false
   }
   return mocked
+}
+
+function dateNowMockedAt(node, dateNowNode = node) {
+  return timerApiMockedAt(node, 'Date', dateNowNode)
 }
 
 function findDateNowSource(node, seen = new Set()) {
@@ -2491,6 +2530,7 @@ function findDateNowSource(node, seen = new Set()) {
 function scanShortRealDeadlines(files) {
   const offenders = []
   for (const { file, text } of files) {
+    if (!text.includes('Date.now')) continue
     const { sf, lines } = parseTestHygieneSource(file, text)
     const reported = new Set()
     const visit = (node) => {
@@ -2531,6 +2571,7 @@ function scanShortRealDeadlines(files) {
 function scanNarrowCloseBudgets(files) {
   const offenders = []
   for (const { file, text } of files) {
+    if (!text.includes('closeBudgetMs')) continue
     const { sf } = parseTestHygieneSource(file, text)
     const visit = (node) => {
       if (ts.isPropertyAssignment(node)) {
@@ -2609,6 +2650,7 @@ function isAssertCallExpression(call) {
 function scanBarePosixModeAssertions(files) {
   const offenders = []
   for (const { file, text } of files) {
+    if (!text.includes('0o') && !text.includes('0O')) continue
     const { sf } = parseTestHygieneSource(file, text)
     const modeVars = new Set()
     const collectModeVars = (node) => {
@@ -2661,6 +2703,190 @@ function scanBarePosixModeAssertions(files) {
     ts.forEachChild(sf, visit)
   }
   return offenders
+}
+
+function hasGuardrailExempt(lines, line) {
+  return SHORT_REAL_DEADLINE_GUARD_MARKER_RE.test(lines[line - 1] ?? '')
+    || (line >= 2 && SHORT_REAL_DEADLINE_GUARD_MARKER_RE.test(lines[line - 2] ?? ''))
+}
+
+function isInsideLoop(node) {
+  let cur = node.parent
+  while (cur !== undefined) {
+    if (ts.isForStatement(cur) || ts.isForOfStatement(cur) || ts.isForInStatement(cur) || ts.isWhileStatement(cur) || ts.isDoStatement(cur)) return true
+    if (ts.isFunctionDeclaration(cur) || ts.isFunctionExpression(cur) || ts.isArrowFunction(cur) || ts.isMethodDeclaration(cur)) return false
+    cur = cur.parent
+  }
+  return false
+}
+
+function isInsideWaitHelper(node) {
+  let cur = node.parent
+  while (cur !== undefined) {
+    if (ts.isFunctionDeclaration(cur) && cur.name && /^(?:sleep|waitFor|waitUntil|withTimeout|delay)$/i.test(cur.name.text)) return true
+    if (ts.isVariableDeclaration(cur) && ts.isIdentifier(cur.name) && /^(?:sleep|waitFor|waitUntil|withTimeout|delay)$/i.test(cur.name.text)) return true
+    cur = cur.parent
+  }
+  return false
+}
+
+function extractBareSleepMs(awaitExpr) {
+  const expr = unwrapParens(awaitExpr.expression)
+  if (expr === undefined) return null
+  if (ts.isCallExpression(expr) && ts.isIdentifier(expr.expression) && expr.expression.text === 'sleep' && expr.arguments.length >= 1) {
+    return numericLiteralValue(expr.arguments[0])
+  }
+  if (ts.isNewExpression(expr) && ts.isIdentifier(expr.expression) && expr.expression.text === 'Promise' && expr.arguments && expr.arguments.length >= 1) {
+    const cb = unwrapParens(expr.arguments[0])
+    if (cb && (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb))) {
+      let foundMs = null
+      const findTimeout = (child) => {
+        if (foundMs !== null) return
+        if (ts.isCallExpression(child) && ts.isIdentifier(child.expression) && child.expression.text === 'setTimeout' && child.arguments.length >= 2) {
+          foundMs = numericLiteralValue(child.arguments[1])
+          return
+        }
+        ts.forEachChild(child, findTimeout)
+      }
+      findTimeout(cb.body)
+      return foundMs
+    }
+  }
+  return null
+}
+
+function scanBareFixedSleeps(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (!text.includes('sleep(') && !text.includes('setTimeout')) continue
+    const { sf, lines } = parseTestHygieneSource(file, text)
+    const visit = (node) => {
+      if (ts.isAwaitExpression(node)) {
+        const ms = extractBareSleepMs(node)
+        if (ms !== null && ms > 0 && !isInsideLoop(node) && !isInsideWaitHelper(node) && !timerApiMockedAt(node, 'setTimeout')) {
+          const line = lineOf(sf, node)
+          if (!hasGuardrailExempt(lines, line)) {
+            offenders.push({ file, line, ms, message: `${file}:${line} 裸固定等待 (${ms}ms)：请改用 test/helpers/wait.cjs 的 waitFor/waitUntil 轮询真实条件，或用 t.mock.timers 推进时间，或加 guardrail-exempt: 说明。` })
+          }
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+function scanSub500msPollCaps(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (!text.includes('waitFor(') && !text.includes('waitUntil(') && !text.includes('withTimeout(')) continue
+    const { sf, lines } = parseTestHygieneSource(file, text)
+    const visit = (node) => {
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+        const name = node.expression.text
+        if ((name === 'waitFor' || name === 'waitUntil' || name === 'withTimeout') && node.arguments.length >= 2) {
+          const ms = numericLiteralValue(node.arguments[1])
+          if (ms !== null && ms > 0 && ms < 500 && !timerApiMockedAt(node, 'setTimeout')) {
+            const line = lineOf(sf, node)
+            if (!hasGuardrailExempt(lines, line)) {
+              offenders.push({ file, line, ms, message: `${file}:${line} ${name}(..., ${ms}) 轮询/等待上限小于 500ms：CI 抖动下极易超时误报，请至少设为 1500ms（或加 guardrail-exempt: 说明）。` })
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+function scanMicroRequestTimeouts(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (!text.includes('requestTimeoutMs')) continue
+    const { sf, lines } = parseTestHygieneSource(file, text)
+    const visit = (node) => {
+      if (ts.isPropertyAssignment(node) && getPropertyNameText(node.name) === 'requestTimeoutMs') {
+        const ms = numericLiteralValue(node.initializer)
+        if (ms !== null && ms > 0 && ms < 300 && !timerApiMockedAt(node, 'setTimeout')) {
+          const line = lineOf(sf, node)
+          if (!hasGuardrailExempt(lines, line)) {
+            offenders.push(`${file}:${line} requestTimeoutMs: ${ms} 小于 300ms：请提升至 >= 300ms 或使用 t.mock.timers.enable({ apis: ['setTimeout'] })（或加 guardrail-exempt: 说明）。`)
+          }
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
+// Per-file ratchet baselines for legacy bare sleeps and sub-500ms poll caps.
+// New test files default to 0; existing files may only decrease, never increase.
+const GUARDRAIL_17_BARE_SLEEP_RATCHET = {
+  'gateway-server/test/auth-smtp.test.mjs': 1,
+  'gateway-server/test/full-server.test.mjs': 1,
+  'gateway-server/test/peer-client-e2e.test.mjs': 2,
+  'gateway-server/test/peer-hub.test.mjs': 5,
+  'gateway-server/test/pg-integration.test.mjs': 1,
+  'gateway-server/test/resilience-p0.test.mjs': 2,
+  'gateway-server/test/store.test.mjs': 1,
+  'gateway-server/test/udp-stun-rfc5389.test.mjs': 2,
+  'gateway-server/test/update.test.mjs': 1,
+  'test/adapter-better-sidebar.test.cjs': 6,
+  'test/admin-routes.test.cjs': 27,
+  'test/auth.test.cjs': 1,
+  'test/cli-bootstrap.test.cjs': 11,
+  'test/cli-peer-commands.test.cjs': 1,
+  'test/cli-setup.test.cjs': 1,
+  'test/client-peer-routes.test.cjs': 1,
+  'test/desktop-onboarding.test.mjs': 3,
+  'test/fetch-route-intercept.test.cjs': 2,
+  'test/file-download.test.mjs': 1,
+  'test/gateway-hardening.test.cjs': 2,
+  'test/gateway.test.cjs': 2,
+  'test/hosted-gateway-gating.test.cjs': 1,
+  'test/hosted-pwa-direct.test.cjs': 1,
+  'test/hosted-tls-security.test.cjs': 1,
+  'test/intercept-core.test.cjs': 3,
+  'test/oauth-renewal.test.cjs': 7,
+  'test/oauth-vapid-shared.test.cjs': 21,
+  'test/peer-arq.test.cjs': 5,
+  'test/peer-edge-relay.test.mjs': 31,
+  'test/peer-engine.test.cjs': 29,
+  'test/peer-mux.test.cjs': 1,
+  'test/peer-punch.test.cjs': 19,
+  'test/plugin-bridge-e2e.test.cjs': 8,
+  'test/plugin-route-intercept-v2.test.cjs': 2,
+  'test/plugin-route-intercept.test.cjs': 1,
+  'test/push-policy.test.cjs': 2,
+  'test/relay-client.test.cjs': 20,
+  'test/relay-e2e.test.cjs': 1,
+  'test/relay-server.test.cjs': 13,
+  'test/relay-stream.test.cjs': 14,
+  'test/remote-workspace-sidebar.test.mjs': 1,
+  'test/role-wiring.test.cjs': 1,
+  'test/self-hosted-pwa-plugin.test.cjs': 1,
+  'test/wizard-ui.test.mjs': 1,
+}
+const GUARDRAIL_17_POLL_CAP_RATCHET = {}
+
+function checkRatchet(findings, baseline, label) {
+  const counts = new Map()
+  for (const item of findings) {
+    counts.set(item.file, (counts.get(item.file) ?? 0) + 1)
+  }
+  const violations = []
+  for (const [file, count] of [...counts.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const allowed = baseline[file] ?? 0
+    if (count > allowed) {
+      violations.push(`${file}: ${label} 数量 ${count} 超过棘轮基线 ${allowed}`)
+    }
+  }
+  return violations
 }
 
 function testHygieneScanInputs() {
@@ -2837,6 +3063,31 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
     'valid compound win32 guards must pass',
   )
 
+  // Unit self-tests for Guardrail 17 anti-flakiness scanners (bare sleeps, sub-500ms poll caps, micro requestTimeoutMs)
+  const SAMPLE_SLEEP_FILE = ['test', 'sample-sleep.test.cjs'].join('/')
+  const SAMPLE_SLEEP_MOCK_FILE = ['test', 'sample-sleep-mock.test.cjs'].join('/')
+  const SAMPLE_POLL_FILE = ['test', 'sample-poll.test.cjs'].join('/')
+  const SAMPLE_REQ_FILE = ['test', 'sample-req.test.cjs'].join('/')
+  const sampleBareSleep = scanBareFixedSleeps([
+    { file: SAMPLE_SLEEP_FILE, text: "test('s', async () => {\n  await sleep(50)\n  await new Promise((r) => setTimeout(r, 80))\n  // guardrail-exempt: intentional cooldown\n  await sleep(60)\n  for (let i = 0; i < 3; i++) await sleep(10)\n})\n" },
+  ])
+  assert.equal(sampleBareSleep.length, 2, 'bare sleep scanner must catch standalone sleep and setTimeout Promise while allowing loops and guardrail-exempt')
+  assert.deepEqual(
+    scanBareFixedSleeps([
+      { file: SAMPLE_SLEEP_MOCK_FILE, text: "test('s', async (t) => {\n  t.mock.timers.enable({ apis: ['setTimeout'] })\n  await sleep(50)\n})\n" },
+    ]),
+    [],
+    'bare sleep inside active setTimeout mock must pass',
+  )
+  const samplePollCap = scanSub500msPollCaps([
+    { file: SAMPLE_POLL_FILE, text: "test('p', async () => {\n  await waitFor(() => true, 250)\n  await withTimeout(p, 200, 'fast')\n  // guardrail-exempt: intentional short poll\n  await waitUntil(() => true, 100)\n  await waitFor(() => true, 1500)\n})\n" },
+  ])
+  assert.equal(samplePollCap.length, 2, 'sub-500ms poll cap scanner must catch <500ms caps while honoring guardrail-exempt and >=500ms')
+  const sampleMicroReq = scanMicroRequestTimeouts([
+    { file: SAMPLE_REQ_FILE, text: "test('r', async () => {\n  makeClient({ requestTimeoutMs: 80 })\n  // guardrail-exempt: testing micro timeout\n  makeClient({ requestTimeoutMs: 40 })\n  makeClient({ requestTimeoutMs: 300 })\n})\ntest('mocked', async (t) => {\n  t.mock.timers.enable({ apis: ['setTimeout'] })\n  makeClient({ requestTimeoutMs: 80 })\n})\n" },
+  ])
+  assert.equal(sampleMicroReq.length, 1, 'micro requestTimeoutMs scanner must catch real-clock <300ms while allowing >=300ms, mock timers, and guardrail-exempt')
+
   const inputs = testHygieneScanInputs()
   const shortOffenders = scanShortRealDeadlines(inputs)
   assert.deepEqual(shortOffenders, [], '发现小于 100ms 的真实墙钟微期限：\n  ' + shortOffenders.join('\n  '))
@@ -2844,6 +3095,12 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
   assert.deepEqual(budgetOffenders, [], '发现小于 300ms 的关停预算：\n  ' + budgetOffenders.join('\n  '))
   const modeOffenders = scanBarePosixModeAssertions(inputs)
   assert.deepEqual(modeOffenders, [], '发现缺少 win32 平台守卫的 POSIX 权限位断言：\n  ' + modeOffenders.join('\n  '))
+  const microReqOffenders = scanMicroRequestTimeouts(inputs)
+  assert.deepEqual(microReqOffenders, [], '发现小于 300ms 的真实墙钟 requestTimeoutMs：\n  ' + microReqOffenders.join('\n  '))
+  const bareSleepViolations = checkRatchet(scanBareFixedSleeps(inputs), GUARDRAIL_17_BARE_SLEEP_RATCHET, 'bare-fixed-sleep')
+  assert.deepEqual(bareSleepViolations, [], '发现新增裸固定等待（超出棘轮基线）：\n  ' + bareSleepViolations.join('\n  '))
+  const pollCapViolations = checkRatchet(scanSub500msPollCaps(inputs), GUARDRAIL_17_POLL_CAP_RATCHET, 'sub-500ms-poll-cap')
+  assert.deepEqual(pollCapViolations, [], '发现新增小于 500ms 的轮询上限（超出棘轮基线）：\n  ' + pollCapViolations.join('\n  '))
 })
 
 // ---------------------------------------------------------------------------
@@ -2974,7 +3231,8 @@ function scanBareRenameSyncViolations(files) {
   const offenders = []
   for (const { file, text } of files) {
     if (file === 'src/fs-atomic.ts') continue
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    if (!text.includes('renameSync')) continue
+    const sf = parseSourceFile(file, text)
     const { renameAliases } = collectFsRenameBindings(sf)
     const visit = (node) => {
       if (ts.isCallExpression(node)) {
@@ -3929,7 +4187,8 @@ function scanBareNetworkInterfacesViolations(files) {
   const offenders = []
   for (const { file, text } of files) {
     if (file === 'src/network-interfaces.ts') continue
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
+    if (!text.includes('networkInterfaces')) continue
+    const sf = parseSourceFile(file, text)
     const rootScope = createNetworkScope(null)
     const ctx = {
       offenders,

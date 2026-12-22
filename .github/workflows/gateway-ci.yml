@@ -11,8 +11,13 @@ on:
       - '.github/workflows/gateway-ci.yml'
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   gateway-test:
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     permissions:
       contents: read

@@ -61,6 +61,25 @@ import { derivePeerStatusView } from '../src/client-data/settings-form.ts'
 import { registerGatewayWizard, WIZARD_BUNDLE_KEY } from '../src/client/wizard/register-wizard.ts'
 import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
 
+const CLIENT_BUNDLE_SOURCE = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+const compiledClientRunners = new Map()
+function getCompiledClientRunner(entry) {
+  let runner = compiledClientRunners.get(entry)
+  if (!runner) {
+    const patched = CLIENT_BUNDLE_SOURCE.replace(
+      '__modules["client/index.js"](__localRequire, module, module.exports);',
+      `return __localRequire(${JSON.stringify(entry)});`,
+    )
+    runner = new Function('window', patched)
+    compiledClientRunners.set(entry, runner)
+  }
+  return runner
+}
+async function flushAsync() {
+  await Promise.resolve()
+  await new Promise((resolve) => setImmediate(resolve))
+}
+
 test('official Step 1 renders dynamic OFFICIAL_GATEWAY OAuth links without hardcoded host literals', () => {
   const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
   assert.match(pairing, /OFFICIAL_GATEWAY \+ '\/signin\?mode=signup'/)
@@ -139,11 +158,6 @@ test('the rejoin and self-hosted result back actions return to peer configuratio
 
 test('PeerOAuthPairing does not kick joining or online back to select when initial props update during GatewayWizard polling', async (t) => {
   const savedFetch = globalThis.fetch
-  const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    'return __localRequire("./client/wizard/PeerOAuthPairing.js");',
-  )
 
   let peerStatusPollCount = 0
   let finishJoinStatus = false
@@ -240,7 +254,7 @@ test('PeerOAuthPairing does not kick joining or online back to select when initi
   }
 
   let mod
-  new Function('window', patched)({
+  getCompiledClientRunner('./client/wizard/PeerOAuthPairing.js')({
     __ModuleLoader__: {
       load(reg) {
         mod = reg.factory((id) => stubs[id] ?? {})
@@ -279,7 +293,7 @@ test('PeerOAuthPairing does not kick joining or online back to select when initi
   const settle = async (nextProps = currentProps) => {
     for (let tick = 0; tick < 12; tick++) {
       renderCycle(nextProps)
-      await new Promise((resolve) => setTimeout(resolve, 15))
+      await flushAsync()
       if (!dirty) break
     }
     renderCycle(nextProps)
@@ -1269,13 +1283,8 @@ test('wizard consolidates secondary switches into Advanced Options modal and avo
     },
   }
 
-  const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    'return __localRequire("./client/wizard/GatewayWizard.js");',
-  )
   let mod
-  new Function('window', patched)({
+  getCompiledClientRunner('./client/wizard/GatewayWizard.js')({
     __ModuleLoader__: {
       load(reg) {
         mod = reg.factory((id) => stubs[id] ?? {})
@@ -1337,7 +1346,7 @@ test('wizard consolidates secondary switches into Advanced Options modal and avo
   const settle = async () => {
     for (let tick = 0; tick < 12; tick++) {
       renderCycle()
-      await new Promise((resolve) => setTimeout(resolve, 15))
+      await flushAsync()
       if (!dirty) break
     }
     renderCycle()
@@ -1525,13 +1534,8 @@ function createComponentHarness(t, opts) {
     },
   }
 
-  const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    `return __localRequire(${JSON.stringify(opts.entry)});`,
-  )
   let mod
-  new Function('window', patched)({
+  getCompiledClientRunner(opts.entry)({
     __ModuleLoader__: {
       load(reg) {
         mod = reg.factory((id) => stubs[id] ?? {})
@@ -1580,7 +1584,7 @@ function createComponentHarness(t, opts) {
   const settle = async () => {
     for (let tick = 0; tick < 14; tick++) {
       renderCycle()
-      await new Promise((resolve) => setTimeout(resolve, 15))
+      await flushAsync()
       if (!dirty) break
     }
     renderCycle()
@@ -3118,8 +3122,11 @@ test('registerGatewayWizard saveRowFields rejects on mutate=false; GatewayWizard
 
       await sw.props.onChange(true)
       await hw.settle()
+      await t.waitFor(() => {
+        hw.renderCycle()
+        assert.equal(stateStoreMod.readTelemetryState(stateFile).telemetryPrompted, true)
+      }, { interval: 15 })
       await fake.advanceBy(1_000)
-      assert.equal(stateStoreMod.readTelemetryState(stateFile).telemetryPrompted, true)
       assert.equal(stateStoreMod.readTelemetryState(stateFile).telemetryOptOut, false)
       assert.ok(outbound.length >= 1, 'enabling from UI after CLI off must mark disclosed/prompted and resume sending')
       hw.dispose()

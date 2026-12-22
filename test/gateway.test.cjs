@@ -4094,7 +4094,7 @@ test('gateway: streaming plugin budget aborts early and oversized parts answer 4
         totalBytes: 6 * 1024 * 1024,
         chunkBytes: 64 * 1024,
         fill: 120,
-        pacingMs: 12,
+        pacingMs: 1,
         onAbort: () => { abortedStreams += 1 },
       })
       return
@@ -4106,7 +4106,7 @@ test('gateway: streaming plugin budget aborts early and oversized parts answer 4
         totalBytes: 16 * 1024 * 1024,
         chunkBytes: 64 * 1024,
         fill: 121,
-        pacingMs: 12,
+        pacingMs: 1,
         onAbort: () => { hugeAbortedStreams += 1 },
       })
       return

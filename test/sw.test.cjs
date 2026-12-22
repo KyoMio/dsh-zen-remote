@@ -30,6 +30,7 @@ function loadSw(fetchImpl, opts) {
   const cacheStores = new Map()
   const keyOf = (reqOrKey) => (typeof reqOrKey === 'string' ? reqOrKey : reqOrKey.url)
   const putCalls = []
+  const deletedCaches = []
   const caches = {
     open: async (name) => {
       if (!cacheStores.has(name)) cacheStores.set(name, new Map())
@@ -60,7 +61,7 @@ function loadSw(fetchImpl, opts) {
       }
     },
     keys: async () => Array.from(cacheStores.keys()),
-    delete: async (name) => cacheStores.delete(name)
+    delete: async (name) => { deletedCaches.push(name); return cacheStores.delete(name) }
   }
   const fetchCalls = []
   const clientMessages = []
@@ -104,7 +105,7 @@ function loadSw(fetchImpl, opts) {
     if (o.autoWarmReady !== false) signalWarmReady()
     return result
   }
-  return { listeners, caches, fetchCalls, putCalls, clientMessages, cacheStores, context, autoWarmReady: o.autoWarmReady !== false, signalWarmReady }
+  return { listeners, caches, fetchCalls, putCalls, deletedCaches, clientMessages, cacheStores, context, autoWarmReady: o.autoWarmReady !== false, signalWarmReady }
 }
 
 // Drives the captured 'fetch' listener the way the real dispatcher would:
@@ -5483,4 +5484,213 @@ test('sw: content-hash cache reuses unchanged plugins and package chunks across 
   assert.strictEqual(revokedCombo.status, 401)
   assert.ok(swAuth.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'explicit 401 on /lan-gate/plugin-hashes broadcasts auth-lost')
   assert.strictEqual(swAuth.cacheStores.has('dsh-mobile-pwa-plugins-v1'), false, 'explicit 401 purges PLUGIN_CACHE')
+})
+
+test('sw: a rejected icon handoff cannot launch the cached app, and HTML cannot poison the SWR cache', async () => {
+  const fetchCalls = []
+  let cssCalls = 0
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const url = typeof req === 'string' ? req : req.url
+    fetchCalls.push(url)
+    if (url.endsWith('/pwa/app.css')) {
+      cssCalls += 1
+      if (cssCalls === 1) return new Response('body{}', { status: 200, headers: { 'Content-Type': 'text/css; charset=utf-8' } })
+      return new Response('<html>login</html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    }
+    if (url.includes('/assets/') || url.endsWith('/pwa/touch-gestures.js') || url.endsWith('/pwa/direct-client.js')) {
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    }
+    if (url.includes('/lan-gate/pwa-handoff')) {
+      return new Response('', { status: 303 })
+    }
+    rootCalls += 1
+    if (rootCalls === 1) {
+      return new Response('<html><head><base href="./"><script type="module" src="./assets/index-OldHash1.js"></script></head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>', { status: 200, headers: { 'Content-Type': 'text/html' } })
+    }
+    return new Response('unauthorized', { status: 401, headers: { 'Content-Type': 'text/html' } })
+  })
+
+  const dispatch = async (req) => {
+    const pending = dispatchFetchEvent(sw, req)
+    if (typeof sw.listeners.message === 'function') {
+      sw.listeners.message({ data: { type: 'dsh-pwa-shell-ready' }, waitUntil: () => {} })
+    }
+    return pending.waitUntilDone()
+  }
+
+  await dispatch({ method: 'GET', url: ORIGIN + '/', mode: 'navigate' })
+  const pluginStore = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  await pluginStore.put(ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111', new Response('/*part*/', { headers: { 'Content-Type': 'text/javascript' } }))
+  const handoffRes = await dispatch({ method: 'GET', url: ORIGIN + '/lan-gate/pwa-handoff?t=tokabc', mode: 'navigate' })
+  const body = await handoffRes.text()
+  assert.match(body, /id="dsh-zen-boot"/)
+  assert.doesNotMatch(body, /index-OldHash1/, 'a second 401 must keep the previous entry out of the document')
+  assert.match(body, /__dsh_pwa_retry=1/)
+  assert.ok(fetchCalls.includes(ORIGIN + '/lan-gate/pwa-handoff?t=tokabc'), 'background handoff request still reaches gateway')
+  assert.ok(sw.deletedCaches.includes('dsh-mobile-pwa-runtime-v4'), 'auth loss drops RUNTIME_CACHE')
+  assert.ok(sw.deletedCaches.includes('dsh-mobile-pwa-plugins-v1'), 'auth loss drops PLUGIN_CACHE')
+  assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-plugins-v1'), false, 'PLUGIN_CACHE entries are removed on revocation')
+
+  await dispatch({ method: 'GET', url: ORIGIN + '/pwa/app.css', mode: 'cors' })
+  await dispatch({ method: 'GET', url: ORIGIN + '/pwa/app.css', mode: 'cors' })
+  const cssPuts = sw.putCalls.filter((p) => String(p).endsWith('/pwa/app.css'))
+  assert.strictEqual(cssPuts.length, 1, 'HTML login fallback must not overwrite cached CSS on SWR path')
+})
+
+test('sw: auth loss races reject in-flight plugin fetches/reads/401s without delivering scripts or rebuilding caches', async () => {
+  const manifest = {
+    rev: 'g-race',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const html = [
+    '<!doctype html><html><head><base href="/">',
+    '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(manifest) + '</script>',
+    '</head><body><div id="dsh-zen-boot"></div><div id="root"></div>',
+    '<script type="module" src="./assets/index-HashOne1.js"></script>',
+    '</body></html>'
+  ].join('')
+  const comboUrl = ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111'
+  const partMeta = JSON.stringify([{ id: 'pkg-a', rev: 'aaaa1111' }])
+
+  function makeHarness(fetchImpl) {
+    let matchHook = null
+    const sw = loadSw(fetchImpl)
+    const origOpen = sw.caches.open.bind(sw.caches)
+    sw.caches.open = async (name) => {
+      const store = await origOpen(name)
+      const origMatch = store.match.bind(store)
+      return {
+        ...store,
+        match: async (k) => {
+          if (matchHook) {
+            const key = typeof k === 'string' ? k : k.url
+            const hooked = await matchHook(name, key)
+            if (hooked !== undefined) return hooked
+          }
+          const value = await origMatch(k)
+          return value instanceof Response ? value.clone() : value
+        },
+      }
+    }
+    return { ...sw, setMatchHook: (fn) => { matchHook = fn } }
+  }
+  function dispatch(harness, req) {
+    const res = dispatchFetchEvent(harness, req)
+    if (typeof harness.listeners.message === 'function') {
+      harness.listeners.message({ data: { type: 'dsh-pwa-shell-ready' }, waitUntil: () => {} })
+    }
+    return res
+  }
+  function partsResponse(body) {
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/javascript; charset=utf-8',
+        'X-DSH-Part-Meta': partMeta,
+        'X-DSH-Part-Lengths': String(Buffer.byteLength(body)),
+      },
+    })
+  }
+  async function triggerAuthLoss(harness, setRootMode) {
+    setRootMode('401')
+    let done
+    harness.listeners.message({ data: { type: 'dsh-warm-shell' }, waitUntil: (p) => { done = p } })
+    await done
+  }
+
+  // 1. Hung whole-batch fetch: revocation during the fetch rejects the stale script and never writes caches.
+  {
+    let rootMode = 'html'
+    let releaseCombo
+    let comboStartedResolve
+    const comboStarted = new Promise((resolve) => { comboStartedResolve = resolve })
+    const harness = makeHarness(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') {
+        if (rootMode === '401') return new Response('unauthorized', { status: 401, headers: { 'Content-Type': 'text/plain' } })
+        return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"race"' } })
+      }
+      if (u === comboUrl) {
+        comboStartedResolve()
+        return new Promise((resolve) => { releaseCombo = () => resolve(partsResponse('/*late-script*/')) })
+      }
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    })
+    await dispatch(harness, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const pending = dispatch(harness, { method: 'GET', url: comboUrl, mode: 'cors' })
+    await comboStarted
+    await triggerAuthLoss(harness, (mode) => { rootMode = mode })
+    const putsBefore = harness.putCalls.length
+    releaseCombo()
+    const res = await pending.waitUntilDone()
+    assert.notStrictEqual(res.status, 200, 'late batch response is rejected after revocation')
+    assert.ok(!(await res.text()).includes('late-script'), 'revoked request never delivers script bytes')
+    assert.strictEqual(harness.putCalls.length, putsBefore, 'revoked fetch never writes caches')
+    assert.ok(harness.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'revocation broadcasts auth-lost')
+    assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-plugins-v1'))
+    assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-shell-v7'))
+  }
+
+  // 2. Hung cache read: revocation during PLUGIN_CACHE.match rejects the cached script.
+  {
+    let rootMode = 'html'
+    let releaseMatch
+    let matchStartedResolve
+    const matchStarted = new Promise((resolve) => { matchStartedResolve = resolve })
+    const harness = makeHarness(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') {
+        if (rootMode === '401') return new Response('unauthorized', { status: 401, headers: { 'Content-Type': 'text/plain' } })
+        return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"race"' } })
+      }
+      if (u === comboUrl) throw new Error('cache read should have been used')
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    })
+    await dispatch(harness, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const pluginStore = await harness.caches.open('dsh-mobile-pwa-plugins-v1')
+    await pluginStore.put(ORIGIN + '/plugins/??pkg-a/client.js&rev=aaaa1111', new Response('/*cached-script*/', { headers: { 'Content-Type': 'text/javascript; charset=utf-8' } }))
+    harness.setMatchHook(async (name, key) => {
+      if (name === 'dsh-mobile-pwa-plugins-v1' && key.includes('pkg-a')) {
+        matchStartedResolve()
+        return new Promise((resolve) => { releaseMatch = () => resolve(new Response('/*cached-script*/', { headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })) })
+      }
+      return undefined
+    })
+    const pending = dispatch(harness, { method: 'GET', url: comboUrl, mode: 'cors' })
+    await matchStarted
+    await triggerAuthLoss(harness, (mode) => { rootMode = mode })
+    const putsBefore = harness.putCalls.length
+    releaseMatch()
+    const res = await pending.waitUntilDone()
+    assert.notStrictEqual(res.status, 200, 'stale cache read cannot deliver a script after revocation')
+    assert.ok(!(await res.text()).includes('cached-script'))
+    assert.strictEqual(harness.putCalls.length, putsBefore)
+  }
+
+  // 3. Standalone plugin 401: triggers auth-lost cleanup and never falls back to a whole-batch request.
+  {
+    let pluginFetches = 0
+    const harness = makeHarness(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"race"' } })
+      if (u === comboUrl || u.includes('/plugins/')) {
+        pluginFetches += 1
+        return new Response('unauthorized', { status: 401, headers: { 'Content-Type': 'text/plain' } })
+      }
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    })
+    await dispatch(harness, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const putsBefore = harness.putCalls.length
+    const res = await dispatch(harness, { method: 'GET', url: comboUrl, mode: 'cors' }).waitUntilDone()
+    assert.strictEqual(res.status, 401, 'plugin 401 is rejected')
+    assert.strictEqual(pluginFetches, 1, 'plugin 401 never falls back to a second whole-batch fetch')
+    assert.strictEqual(harness.putCalls.length, putsBefore, 'plugin 401 writes no cache entries')
+    assert.ok(harness.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'plugin 401 broadcasts auth-lost')
+    assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-nav-v6'))
+    assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-runtime-v4'))
+    assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-plugins-v1'))
+    assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-shell-v7'))
+  }
 })

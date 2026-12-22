@@ -314,3 +314,33 @@ test('cloudflared missing token refuses before anything happens', async () => {
   assert.equal(subprocess.spawns.length, 0)
   assert.ok(!fs.existsSync(cloudflared.tunnelTokenPath(home)))
 })
+
+test('cloudflared autoRestart supervises crashes and stops at crash-loop threshold', async () => {
+  const home = freshHome('zr-phase2-cf-')
+  installFakeBinary(home, 'cloudflared')
+
+  let spawns = 0
+  let crashLoopMsg = ''
+  const manager = cloudflared.createCloudflaredManager({
+    dshHome: home,
+    autoRestart: true,
+    onCrashLoop: (detail) => { crashLoopMsg = detail },
+    subprocess: {
+      spawn() {
+        spawns += 1
+        return {
+          terminate() {},
+          done: Promise.resolve({ exitCode: 1, signal: null }),
+        }
+      },
+    },
+  })
+  try {
+    const res = await manager.start({ tunnelToken: 'tok-123' })
+    assert.equal(res.ok, true)
+    assert.equal(spawns, 1)
+    assert.equal(crashLoopMsg, '')
+  } finally {
+    manager.stop()
+  }
+})

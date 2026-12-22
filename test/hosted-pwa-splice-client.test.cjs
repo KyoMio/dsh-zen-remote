@@ -12,31 +12,16 @@ const path = require('node:path')
 const test = require('node:test')
 const tls = require('node:tls')
 const { pathToFileURL } = require('node:url')
-const { freePort, pairDevice, request, startGateway } = require('./util.cjs')
+const { pairDevice, request, startGateway } = require('./util.cjs')
+const { makeTestCert } = require('./helpers/tls-cert.cjs')
 
 const PROTO_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'protocol.js')).href
 const SPLICE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'splice-client.js')).href
-
-function makeTestCert(dir, cn) {
-  const keyPath = path.join(dir, 'leaf.key.pem')
-  const certPath = path.join(dir, 'leaf.cert.pem')
-  execFileSync('openssl', [
-    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-    '-keyout', keyPath, '-out', certPath, '-days', '2', '-nodes',
-    '-subj', `/CN=${cn}`, '-addext', `subjectAltName=DNS:${cn}`
-  ], { stdio: 'ignore' })
-  return {
-    keyPem: fs.readFileSync(keyPath, 'utf8'),
-    certPem: fs.readFileSync(certPath, 'utf8')
-  }
-}
 
 test('HostedSpliceClient: 0x5A48 sliding window, 1.2 MiB H2 payload with <=32 KiB frames, and 32-stream RST cap', async () => {
   const proto = await import(PROTO_URL)
   const { HostedSpliceClient } = await import(SPLICE_URL)
 
-  const upstreamPort = await freePort()
-  const proxyPort = await freePort()
   const hostedSecret = crypto.randomBytes(32).toString('hex')
   const routeId = 'fedcba9876543210'
   const fqdn = `d-${routeId}.example.test`
@@ -62,9 +47,10 @@ test('HostedSpliceClient: 0x5A48 sliding window, 1.2 MiB H2 payload with <=32 Ki
     res.writeHead(200, { 'Content-Type': 'text/html' })
     res.end('<!doctype html><html><body>ok</body></html>')
   })
-  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
 
-  const gw = startGateway(proxyPort, upstreamPort, {
+  const gw = startGateway(0, upstreamPort, {
     LAN_GATE_HOSTED_SECRET: hostedSecret,
     LAN_GATE_HOSTED_PORT: '0',
     LAN_GATE_HOSTED_ROUTE_ID: routeId
@@ -365,8 +351,6 @@ test('HostedSpliceClient: relay path uses the signed 7-segment preface and rejec
 })
 
 test('hosted relay meta: 7-segment ZRH1 preface attaches relay path on H1/H2, keeps 5-segment compat, and emits Server-Timing + boot debug context', async () => {
-  const upstreamPort = await freePort()
-  const proxyPort = await freePort()
   const hostedSecret = crypto.randomBytes(32).toString('hex')
   const routeId = 'fedcba9876543210'
   const fqdn = `d-${routeId}.example.test`
@@ -382,8 +366,9 @@ test('hosted relay meta: 7-segment ZRH1 preface attaches relay path on H1/H2, ke
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     res.end(page)
   })
-  await new Promise((resolve) => upstream.listen(upstreamPort, '127.0.0.1', resolve))
-  const gw = startGateway(proxyPort, upstreamPort, {
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  const upstreamPort = upstream.address().port
+  const gw = startGateway(0, upstreamPort, {
     LAN_GATE_HOSTED_SECRET: hostedSecret,
     LAN_GATE_HOSTED_PORT: '0',
     LAN_GATE_HOSTED_ROUTE_ID: routeId

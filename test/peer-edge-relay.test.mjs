@@ -2320,3 +2320,40 @@ test('KMN-41: PeerMux.collectRelayArqTelemetry is public and the engine never pe
   assert.ok(engineSrc.includes('mux?.forgetRelayArqTelemetry(lineKey)'))
   assert.ok(!/mux as unknown as[^\n]*sessions/.test(engineSrc), 'engine must not peek at PeerMux private sessions')
 })
+
+test('edge-relay: progressive offline probe backoff caps around 60s instead of 5m cliff', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 })
+  const catalog = {
+    type: 'relay-catalog',
+    relays: [{ relayId: 'r1', origin: 'http://127.0.0.1:39991' }],
+    residences: [],
+  }
+  let probeCalls = 0
+  const relay = new PeerEdgeRelay({
+    identity: generatePeerIdentity(),
+    probeImpl: async () => {
+      probeCalls += 1
+      return null
+    },
+    control(msg) {
+      if (msg.type === 'relay-catalog') relay.handle(catalog)
+    },
+    receive() {},
+    routeChanged() {},
+    receiveRouteChanged() {},
+  })
+  t.after(() => relay.reset())
+
+  relay.handle(catalog)
+  for (let m = 0; m < 6; m += 1) await Promise.resolve()
+  assert.equal(probeCalls, 1)
+
+  let probesAfterRecovery = 0
+  for (let elapsed = 0; elapsed < 220_000; elapsed += 1_000) {
+    const before = probeCalls
+    t.mock.timers.tick(1_000)
+    for (let m = 0; m < 6; m += 1) await Promise.resolve()
+    if (elapsed >= 35_000 && probeCalls > before) probesAfterRecovery += probeCalls - before
+  }
+  assert.ok(probesAfterRecovery >= 4, `expected >= 4 probes between 35s and 220s under 60s backoff cap (got ${probesAfterRecovery})`)
+})

@@ -13,28 +13,17 @@ const test = require('node:test')
 const tls = require('node:tls')
 const { pathToFileURL } = require('node:url')
 const vm = require('node:vm')
-const { freePort, request, startGateway } = require('./util.cjs')
+const { request, startGateway } = require('./util.cjs')
+const { makeTestCert } = require('./helpers/tls-cert.cjs')
 
 const DIRECT_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'direct-bridge.js')).href
 const GUIDANCE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'guidance.js')).href
 const DIRECT_CLIENT_JS = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'direct-client.js'), 'utf8')
 
-function makeTestCert(dir, cn) {
-  const keyPath = path.join(dir, 'leaf.key.pem')
-  const certPath = path.join(dir, 'leaf.cert.pem')
-  execFileSync('openssl', [
-    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-    '-keyout', keyPath, '-out', certPath, '-days', '2', '-nodes',
-    '-subj', `/CN=${cn}`, '-addext', `subjectAltName=DNS:${cn}`
-  ], { stdio: 'ignore' })
-  return { keyPem: fs.readFileSync(keyPath, 'utf8'), certPem: fs.readFileSync(certPath, 'utf8') }
-}
-
 test('HostedDirectBridge: real node-datachannel P2P HTTP (>600KB), WS frames, and 403 security redlines with 0 relay bytes', async () => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
   const ndc = await import('node-datachannel')
 
-  const upstreamPort = await freePort()
   const bigPayload = 'Z'.repeat(620 * 1024)
   const seenUpstream = []
   let relayBytes = 0
@@ -75,7 +64,8 @@ test('HostedDirectBridge: real node-datachannel P2P HTTP (>600KB), WS frames, an
       }
     })
   })
-  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
 
   const bridge = new HostedDirectBridge({ getTargetPort: () => upstreamPort })
   assert.equal(await bridge.isAvailable(), true)
@@ -249,7 +239,6 @@ test('HostedDirectBridge: wsOpen CRLF smuggling and malformed req/reqStart never
   const { HostedDirectBridge } = await import(DIRECT_URL)
   const ndc = await import('node-datachannel')
 
-  const rawPort = await freePort()
   let rawBytesReceived = 0
   let rawConnections = 0
   const rawServer = net.createServer((sock) => {
@@ -257,7 +246,8 @@ test('HostedDirectBridge: wsOpen CRLF smuggling and malformed req/reqStart never
     sock.on('data', (chunk) => { rawBytesReceived += chunk.length })
     sock.end('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
   })
-  await new Promise((r) => rawServer.listen(rawPort, '127.0.0.1', r))
+  await new Promise((r) => rawServer.listen(0, '127.0.0.1', r))
+  const rawPort = rawServer.address().port
 
   const bridge = new HostedDirectBridge({ getTargetPort: () => rawPort })
   const clientPc = new ndc.PeerConnection('smuggle-test', { iceServers: [] })
@@ -352,8 +342,6 @@ test('HostedDirectBridge: wsOpen CRLF smuggling and malformed req/reqStart never
 })
 
 test('/pwa/direct/signal over lan-gate-server enforces web role auth and passes hosted secret upstream', async () => {
-  const upstreamPort = await freePort()
-  const proxyPort = await freePort()
   const hostedSecret = crypto.randomBytes(32).toString('hex')
   const routeId = '1111222233334444'
   const fqdn = `d-${routeId}.example.test`
@@ -374,9 +362,10 @@ test('/pwa/direct/signal over lan-gate-server enforces web role auth and passes 
       res.end(JSON.stringify({ ok: true, sessionId: 'sess-1', answerSdp: 'v=0', answerType: 'answer', candidates: [] }))
     })
   })
-  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
 
-  const gw = startGateway(proxyPort, upstreamPort, {
+  const gw = startGateway(0, upstreamPort, {
     LAN_GATE_HOSTED_SECRET: hostedSecret,
     LAN_GATE_HOSTED_PORT: '0',
     LAN_GATE_HOSTED_ROUTE_ID: routeId
@@ -803,7 +792,6 @@ test('HostedDirectBridge + direct-client.js: chunking 1.4MB WS frames, RFC 6455 
   const { HostedDirectBridge } = await import(DIRECT_URL)
   const ndc = await import('node-datachannel')
 
-  const upstreamPort = await freePort()
   const hugeReply = JSON.stringify({ type: 'opened', cursor: 999, blob: 'H'.repeat(1_400_000) })
   const hugeClientWs = JSON.stringify({ type: 'uplink', pad: 'U'.repeat(90_000) })
   const hugeHttpBody = JSON.stringify({ upload: 'P'.repeat(90_000) })
@@ -845,7 +833,8 @@ test('HostedDirectBridge + direct-client.js: chunking 1.4MB WS frames, RFC 6455 
       }
     })
   })
-  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
 
   const bridge = new HostedDirectBridge({ getTargetPort: () => upstreamPort })
   const clientPc = new ndc.PeerConnection('mobile-chunk-test', { iceServers: [] })
@@ -1168,8 +1157,6 @@ test('direct-client.js: emits connection state, tolerates transient ICE disconne
 })
 
 test('/pwa/direct/signal refreshes stale dsh-auth-* cookie via UPSTREAM_TOKEN before signaling HostedDirectBridge', async () => {
-  const upstreamPort = await freePort()
-  const proxyPort = await freePort()
   const hostedSecret = crypto.randomBytes(32).toString('hex')
   const routeId = '5555666677778888'
   const fqdn = `d-${routeId}.example.test`
@@ -1201,9 +1188,10 @@ test('/pwa/direct/signal refreshes stale dsh-auth-* cookie via UPSTREAM_TOKEN be
       res.end()
     })
   })
-  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
 
-  const gw = startGateway(proxyPort, upstreamPort, {
+  const gw = startGateway(0, upstreamPort, {
     LAN_GATE_HOSTED_SECRET: hostedSecret,
     LAN_GATE_HOSTED_PORT: '0',
     LAN_GATE_HOSTED_ROUTE_ID: routeId,
@@ -1778,4 +1766,31 @@ test('KMN-41/M16 index wiring: HostedDirectBridge gets getIceServers and /pwa/di
   } finally {
     await new Promise((resolve) => server.close(resolve))
   }
+})
+
+test('HostedDirectBridge: revokeDevice closes only the revoked device sessions', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => null,
+    getStunServers: () => [],
+  })
+  t.after(() => bridge.close())
+
+  const s1 = await bridge.handleSignal({
+    deviceId: 'dev-a',
+    offerSdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 127.0.0.1\r\na=ice-ufrag:aaaa\r\na=ice-pwd:aaaaaaaaaaaaaaaaaaaaaaaa\r\na=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\n',
+  })
+  const s2 = await bridge.handleSignal({
+    deviceId: 'dev-b',
+    offerSdp: 'v=0\r\no=- 2 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 127.0.0.1\r\na=ice-ufrag:bbbb\r\na=ice-pwd:bbbbbbbbbbbbbbbbbbbbbbbb\r\na=fingerprint:sha-256 11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\n',
+  })
+  if (!s1.ok && s1.reason === 'datachannel-unavailable') return
+  assert.equal(s1.ok, true)
+  assert.equal(s2.ok, true)
+  assert.equal(bridge.stats().activeSessions, 2)
+
+  assert.equal(bridge.revokeDevice('dev-a'), 1)
+  assert.equal(bridge.stats().activeSessions, 1)
+  assert.equal(bridge.revokeAllDevices(), 1)
+  assert.equal(bridge.stats().activeSessions, 0)
 })

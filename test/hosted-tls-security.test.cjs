@@ -11,23 +11,8 @@ const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
 const tls = require('node:tls')
-const { freePort, request, startGateway } = require('./util.cjs')
-
-function makeTestCert(dir, cn) {
-  const keyPath = path.join(dir, 'leaf.key.pem')
-  const certPath = path.join(dir, 'leaf.cert.pem')
-  execFileSync('openssl', [
-    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-    '-keyout', keyPath, '-out', certPath, '-days', '2', '-nodes',
-    '-subj', `/CN=${cn}`, '-addext', `subjectAltName=DNS:${cn}`
-  ], { stdio: 'ignore' })
-  return {
-    keyPath,
-    certPath,
-    keyPem: fs.readFileSync(keyPath, 'utf8'),
-    certPem: fs.readFileSync(certPath, 'utf8')
-  }
-}
+const { request, startGateway } = require('./util.cjs')
+const { makeTestCert } = require('./helpers/tls-cert.cjs')
 
 function hmacPreface(secret, routeId, generation, clientIp) {
   const sig = crypto.createHmac('sha256', secret).update(`${routeId}|${generation}|${clientIp}`).digest('hex')
@@ -93,9 +78,6 @@ async function hostedH2Request(port, secret, routeId, clientIp, sni, ca, reqHead
 }
 
 test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotion, and 403 security redlines', async () => {
-  const upstreamPort = await freePort()
-  const proxyPort = await freePort()
-  const grantPort = await freePort()
   const hostedSecret = crypto.randomBytes(32).toString('hex')
   const routeId = '0123456789abcdef'
   const fqdn = `d-${routeId}.example.test`
@@ -125,7 +107,8 @@ test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotio
     socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
     socket.on('data', (d) => socket.write(d))
   })
-  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
 
   const verifyCalls = []
   const grantServer = http.createServer((req, res) => {
@@ -143,9 +126,10 @@ test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotio
       }
     })
   })
-  await new Promise((r) => grantServer.listen(grantPort, '127.0.0.1', r))
+  await new Promise((r) => grantServer.listen(0, '127.0.0.1', r))
+  const grantPort = grantServer.address().port
 
-  const gw = startGateway(proxyPort, upstreamPort, {
+  const gw = startGateway(0, upstreamPort, {
     LAN_GATE_HOSTED_SECRET: hostedSecret,
     LAN_GATE_HOSTED_PORT: '0',
     LAN_GATE_HOSTED_ROUTE_ID: routeId,
@@ -322,7 +306,7 @@ test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotio
       const fRes = await hostedH2Request(hostedPort, hostedSecret, routeId, '127.0.0.1', fqdn, certInfo.certPem, {
         ':method': 'POST',
         ':path': p,
-        ':authority': '127.0.0.1:' + proxyPort,
+        ':authority': '127.0.0.1:' + gw.port,
         'x-forwarded-for': '127.0.0.1',
         origin: 'http://127.0.0.1',
         cookie: cookieVal,

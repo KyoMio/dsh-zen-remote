@@ -17,6 +17,8 @@ const os = require('node:os')
 const path = require('node:path')
 const { PassThrough } = require('node:stream')
 const { pathToFileURL } = require('node:url')
+const { makeHome: makeCliHome, cleanup, captureStdout } = require('./helpers/cli-harness.cjs')
+const { sleep } = require('./helpers/wait.cjs')
 
 const ARGS_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'args.js')).href
 const I18N_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'i18n.js')).href
@@ -29,14 +31,7 @@ const RELAY_POOL_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'relay-po
 const WRITER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'config-writer.js')).href
 
 const IS_WIN = process.platform === 'win32'
-
-function makeHome(tag) {
-  return fs.mkdtempSync(path.join(IS_WIN ? os.tmpdir() : '/tmp', `dshzr2-${tag}-`))
-}
-
-function cleanup(home) {
-  try { fs.rmSync(home, { recursive: true, force: true }) } catch {}
-}
+const makeHome = (tag) => makeCliHome(tag, 'dshzr2')
 
 function mkdirIn(home, ...parts) {
   const dir = path.join(home, ...parts)
@@ -78,8 +73,6 @@ async function startFakePingServer(socketPath, pingBody) {
   return server
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
 /** execProbe 录妆替身：key 是 `command arg1 arg2`，缺 map 时回 127。 */
 function execProbeRecorder(map = {}, hooks = {}) {
   const calls = []
@@ -92,11 +85,6 @@ function execProbeRecorder(map = {}, hooks = {}) {
     return { code: 127, stdout: '' }
   }
   return { calls, probe }
-}
-
-function captureStdout() {
-  const lines = []
-  return { lines, write: (text) => lines.push(text), text: () => lines.join('') }
 }
 
 test('args: 命令路由全表——help/version/未知命令/host·client 子命令族与 target', async () => {
