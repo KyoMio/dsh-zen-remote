@@ -26,6 +26,8 @@ import {
   extractWildcardBasesFromSan,
   getHostedPwaTutorialUrl,
   normalizeBaseDomain,
+  normalizeBasePath,
+  parseEffectivePublicUrl,
   resolveActiveDeviceSubdomain,
   resolveDevicePwaAddress,
   sanCoversHost,
@@ -2715,3 +2717,138 @@ describe('Review R2-R4 Regressions: Authoritative Public URL, Dual-Port Isolatio
     }
   });
 });
+
+describe('Gateway Console Base Path Propagation', () => {
+  test('normalizeBasePath and parseEffectivePublicUrl retain normalized non-root pathnames and reject unsafe prefixes', () => {
+    assert.equal(normalizeBasePath(null), '');
+    assert.equal(normalizeBasePath(''), '');
+    assert.equal(normalizeBasePath('/'), '');
+    assert.equal(normalizeBasePath('/gateway/'), '/gateway');
+    assert.equal(normalizeBasePath('gateway/'), '/gateway');
+    assert.equal(normalizeBasePath('/a/b/c/'), '/a/b/c');
+    assert.equal(normalizeBasePath('//evil.com'), '');
+    assert.equal(normalizeBasePath('/gateway/../secret'), '');
+    assert.equal(normalizeBasePath('https://evil.com/path'), '');
+    assert.equal(normalizeBasePath('/gateway?x=1'), '');
+    assert.equal(normalizeBasePath('/gateway#frag'), '');
+    assert.equal(normalizeBasePath('/gateway\\bad'), '');
+
+    const rootParsed = parseEffectivePublicUrl('https://console.example.test/');
+    assert.deepEqual(rootParsed, { isHttps: true, host: 'console.example.test', port: 443, basePath: '' });
+
+    const subParsed = parseEffectivePublicUrl('https://console.example.test:8443/gateway/sub/');
+    assert.deepEqual(subParsed, { isHttps: true, host: 'console.example.test', port: 8443, basePath: '/gateway/sub' });
+
+    const invalidParsed = parseEffectivePublicUrl('not-a-url');
+    assert.deepEqual(invalidParsed, { isHttps: false, host: null, port: null, basePath: '' });
+
+    const stateSub = evaluatePwaTunnelState({
+      pwaTunnelEnabled: true,
+      pwaBaseDomain: 'zr.example.test',
+      pwaAllowUserSubdomain: true,
+      pwaExternalProxyVerifiedBase: null,
+      pwaExternalProxyVerifiedAt: null,
+      effectivePublicUrl: 'https://console.example.test/gateway/',
+      tlsEnabled: false,
+      certSan: [],
+    });
+    assert.equal(stateSub.status, 'ready');
+    assert.equal(stateSub.consoleBasePath, '/gateway');
+
+    const stateRoot = evaluatePwaTunnelState({
+      pwaTunnelEnabled: true,
+      pwaBaseDomain: 'zr.example.test',
+      pwaAllowUserSubdomain: true,
+      pwaExternalProxyVerifiedBase: null,
+      pwaExternalProxyVerifiedAt: null,
+      effectivePublicUrl: 'https://console.example.test/',
+      tlsEnabled: false,
+      certSan: [],
+    });
+    assert.equal(stateRoot.status, 'ready');
+    assert.equal(stateRoot.consoleBasePath, '');
+  });
+
+  test('/api/v1/hosted-pwa/assignment preserves console path prefix in statusUrl and defaults to origin root', async () => {
+    const dir = fs.mkdtempSync(path.join(TMP_ROOT, 'base-path-assign-'));
+    const cfg = resolveGatewayConfig({
+      ZR_GATEWAY_PUBLIC_URL: 'https://console.example.test/gateway/',
+      ZR_GATEWAY_PWA_BASE_DOMAIN: 'zr.example.test',
+    });
+    const gw = await startGateway({
+      ...cfg,
+      host: '127.0.0.1',
+      port: 0,
+      udpAltPort: 0,
+      dataDir: dir,
+      adminUser: 'bp-admin@local',
+      adminPassword: 'StrongAdminPassword#2026',
+    });
+    try {
+      const loginRes = await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'bp-admin@local', password: 'StrongAdminPassword#2026' },
+      });
+      assert.equal(loginRes.status, 200);
+      const adminCookie = loginRes.cookie;
+      assert.ok(adminCookie);
+      const net = (
+        await apiJson(gw.base, 'POST', '/api/v1/networks', {
+          cookie: adminCookie,
+          body: { name: 'BP Net', admissionMode: 'both' },
+        })
+      ).json.data;
+      const peer = generatePeerIdentity();
+      const member = await gw.store.upsertMemberJoinAttempt({
+        networkId: net.id,
+        nodeId: peer.nodeId,
+        publicKeyHex: peer.publicKeyHex,
+        name: 'BP Peer',
+        joinKeyMatched: true,
+        isReconnect: false,
+      });
+      assert.ok(member, 'member created');
+      if (member.status !== 'authorized') {
+        await gw.store.transitionMemberStatus(net.id, peer.nodeId, 'approve');
+      }
+
+      const fetchAssignment = async () => {
+        const ts = String(Date.now());
+        const pathname = '/api/v1/hosted-pwa/assignment';
+        return apiJson(gw.base, 'GET', pathname, {
+          headers: {
+            'x-zr-network-id': net.id,
+            'x-zr-node-id': peer.nodeId,
+            'x-zr-timestamp': ts,
+            'x-zr-signature': peer.signHostedAuth(net.id, 'GET', pathname, ts),
+          },
+        });
+      };
+
+      const withPrefix = await fetchAssignment();
+      assert.equal(withPrefix.status, 200);
+      assert.equal(withPrefix.json.data.enabled, true);
+      const routeId = withPrefix.json.data.routeId;
+      assert.equal(
+        withPrefix.json.data.statusUrl,
+        `https://console.example.test/gateway/api/v1/hosted-pwa/status?routeId=${encodeURIComponent(routeId)}`,
+      );
+      // Wildcard subdomain publicUrl remains origin-rooted for the device
+      assert.equal(withPrefix.json.data.publicUrl, `https://d-${routeId}.zr.example.test`);
+
+      // Switching console publicUrl back to root omits the prefix
+      await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { publicUrl: 'https://console.example.test/' },
+      });
+      const atRoot = await fetchAssignment();
+      assert.equal(atRoot.status, 200);
+      assert.equal(
+        atRoot.json.data.statusUrl,
+        `https://console.example.test/api/v1/hosted-pwa/status?routeId=${encodeURIComponent(routeId)}`,
+      );
+    } finally {
+      await gw.close();
+    }
+  });
+});
+

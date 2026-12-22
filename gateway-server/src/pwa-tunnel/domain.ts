@@ -48,6 +48,7 @@ interface PwaTunnelStateCommon {
   suggestedBaseDomain: string | null;
   detectedWildcardBases: string[];
   consoleHost: string | null;
+  consoleBasePath: string;
   publicPort: number | null;
   consoleCoveredByCert: boolean | null;
   externalVerified: boolean;
@@ -270,13 +271,33 @@ export function resolveDevicePwaAddress(input: {
   };
 }
 
-function parseEffectivePublicUrl(raw: string | null): {
+export function normalizeBasePath(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return '';
+  let s = raw.trim();
+  if (s.length === 0 || s === '/') return '';
+  if (/[\u0000-\u001f\u007f\\?#\s]/.test(s)) return '';
+  if (s.includes('//')) return '';
+  if (!s.startsWith('/')) {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return '';
+    s = `/${s}`;
+  }
+  s = s.replace(/\/+$/, '');
+  if (s.length === 0) return '';
+  const segments = s.slice(1).split('/');
+  for (const seg of segments) {
+    if (seg.length === 0 || seg === '.' || seg === '..') return '';
+  }
+  return s;
+}
+
+export function parseEffectivePublicUrl(raw: string | null): {
   isHttps: boolean;
   host: string | null;
   port: number | null;
+  basePath: string;
 } {
   if (typeof raw !== 'string' || raw.trim().length === 0) {
-    return { isHttps: false, host: null, port: null };
+    return { isHttps: false, host: null, port: null, basePath: '' };
   }
   try {
     const parsed = new URL(raw);
@@ -293,9 +314,10 @@ function parseEffectivePublicUrl(raw: string | null): {
     } else if (parsed.protocol === 'http:') {
       port = 80;
     }
-    return { isHttps, host: host.length > 0 ? host : null, port };
+    const basePath = normalizeBasePath(parsed.pathname);
+    return { isHttps, host: host.length > 0 ? host : null, port, basePath };
   } catch {
-    return { isHttps: false, host: null, port: null };
+    return { isHttps: false, host: null, port: null, basePath: '' };
   }
 }
 
@@ -356,6 +378,7 @@ export function evaluatePwaTunnelState(input: EvaluatePwaTunnelInput): PwaTunnel
     suggestedBaseDomain,
     detectedWildcardBases,
     consoleHost,
+    consoleBasePath: parsed.basePath,
     publicPort,
     consoleCoveredByCert,
     externalVerified,

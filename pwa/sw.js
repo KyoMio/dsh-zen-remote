@@ -11,6 +11,18 @@ const APP_SHELL_KEY = '/__dsh_app_shell__'
 const BOOT_HASHES_KEY = '/__dsh_boot_hashes__'
 const OFFLINE_PATH = '/pwa/offline.html'
 const OFFLINE_TEMPLATE = ''
+const BASE_PATH = ''
+function withBase(p) {
+  if (!BASE_PATH) return p
+  return p === '/' ? (BASE_PATH + '/') : (BASE_PATH + p)
+}
+function stripBase(pathname) {
+  const p = String(pathname || '')
+  if (!BASE_PATH) return p
+  if (p === BASE_PATH) return '/'
+  if (p.indexOf(BASE_PATH + '/') === 0) return p.slice(BASE_PATH.length)
+  return null
+}
 const LAUNCH_RACE_MS = 800
 const WARM_READY_FALLBACK_MS = 10000
 const PREWARM_MAX_URLS = 128
@@ -64,28 +76,35 @@ const IMMUTABLE_ASSET_RE = /^\/assets\/(?:[^/]+\/)*[^/]+-([A-Za-z0-9_-]{8,})\.(?
 const IMMUTABLE_PLUGIN_RE = /^\/plugins\//
 const IMMUTABLE_REV_RE = /[?&]rev=([0-9a-f]{8,})(?:&|$)/i
 function isContentAddressedAsset(pathname) {
-  const m = IMMUTABLE_ASSET_RE.exec(pathname)
+  const appPath = stripBase(pathname)
+  if (appPath === null) return false
+  const m = IMMUTABLE_ASSET_RE.exec(appPath)
   if (m === null) return false
   const hash = m[1]
   return /[0-9]/.test(hash) || (/[a-z]/.test(hash) && /[A-Z]/.test(hash))
 }
 function isImmutableUrl(url) {
+  const appPath = stripBase(url.pathname)
+  if (appPath === null) return false
   return isContentAddressedAsset(url.pathname) ||
-    (IMMUTABLE_PLUGIN_RE.test(url.pathname) && IMMUTABLE_REV_RE.test(url.search))
+    (IMMUTABLE_PLUGIN_RE.test(appPath) && IMMUTABLE_REV_RE.test(url.search))
 }
 function isPluginComboUrl(url) {
-  return url.pathname === '/plugins/' && url.search.indexOf('??') === 0 && IMMUTABLE_REV_RE.test(url.search)
+  const appPath = stripBase(url.pathname)
+  return appPath === '/plugins/' && url.search.indexOf('??') === 0 && IMMUTABLE_REV_RE.test(url.search)
 }
 function retryModeOf(req) {
   try {
-    if (!req || !req.referrer || !String(req.referrer).startsWith(self.location.origin + '/?')) return ''
+    if (!req || !req.referrer || !String(req.referrer).startsWith(self.location.origin + withBase('/') + '?')) return ''
     return new URL(req.referrer).searchParams.get('__dsh_pwa_retry') || ''
   } catch (e) { return '' }
 }
 function shouldReloadImmutableRequest(req, url) {
   const mode = retryModeOf(req)
   if (mode === '') return false
-  const indexEntry = /^\/assets\/index-[\w-]+\.js$/.test(url.pathname)
+  const appPath = stripBase(url.pathname)
+  if (appPath === null) return false
+  const indexEntry = /^\/assets\/index-[\w-]+\.js$/.test(appPath)
   if (indexEntry) return mode === '2'
   return false
 }
@@ -131,27 +150,29 @@ function isCacheEntryEligible(url, res) {
   if (!url || !res || !res.ok) return false
   if (!responseIsCacheable(res)) return false
   if (hasPartFramingHeaders(res)) return false
-  const pathname = String(url.pathname || '')
-  if (pathname === '/pwa/direct/ice' ||
-      pathname === '/_dsh/zen-remote/file-download' || pathname.indexOf('/_dsh/zen-remote/file-download/') === 0 ||
-      pathname === '/_dsh/zen-remote/file-ticket' || pathname.indexOf('/_dsh/zen-remote/file-ticket/') === 0) return false
+  const rawPathname = String(url.pathname || '')
+  const pathname = stripBase(rawPathname)
+  const checkPath = pathname !== null ? pathname : rawPathname
+  if (checkPath === '/pwa/direct/ice' ||
+      checkPath === '/_dsh/zen-remote/file-download' || checkPath.indexOf('/_dsh/zen-remote/file-download/') === 0 ||
+      checkPath === '/_dsh/zen-remote/file-ticket' || checkPath.indexOf('/_dsh/zen-remote/file-ticket/') === 0) return false
   const media = mediaTypeOf(responseContentType(res))
   if (media === '') return false
-  if (pathname === OFFLINE_PATH) return media === 'text/html'
-  if (/\.html?$/i.test(pathname)) return false
-  if (/\.css$/i.test(pathname)) return isCssMimeType(media)
-  if (/\.(?:m?js)$/i.test(pathname)) return isJsMimeType(media)
-  if (pathname === '/pwa/manifest.json') return media === 'application/manifest+json' || media === 'application/json'
-  if (/\.png$/i.test(pathname)) return media === 'image/png'
-  if (/\.svg$/i.test(pathname)) return media === 'image/svg+xml'
-  if (/\.ico$/i.test(pathname)) return media === 'image/x-icon' || media === 'image/vnd.microsoft.icon'
-  if (/\.webp$/i.test(pathname)) return media === 'image/webp'
-  if (/\.jpe?g$/i.test(pathname)) return media === 'image/jpeg'
-  if (/\.gif$/i.test(pathname)) return media === 'image/gif'
-  if (/\.avif$/i.test(pathname)) return media === 'image/avif'
-  if (/\.(?:woff2?|ttf|otf|eot)$/i.test(pathname)) return media.indexOf('font/') === 0 || media === 'application/octet-stream'
-  if (pathname.indexOf('/__dsh_plugin_hash__/') === 0 || pathname.indexOf('/__dsh_chunk_hash__/') === 0) return isJsMimeType(media)
-  if (pathname.indexOf('/plugins/') === 0) return isJsMimeType(media)
+  if (checkPath === OFFLINE_PATH) return media === 'text/html'
+  if (/\.html?$/i.test(checkPath)) return false
+  if (/\.css$/i.test(checkPath)) return isCssMimeType(media)
+  if (/\.(?:m?js)$/i.test(checkPath)) return isJsMimeType(media)
+  if (checkPath === '/pwa/manifest.json') return media === 'application/manifest+json' || media === 'application/json'
+  if (/\.png$/i.test(checkPath)) return media === 'image/png'
+  if (/\.svg$/i.test(checkPath)) return media === 'image/svg+xml'
+  if (/\.ico$/i.test(checkPath)) return media === 'image/x-icon' || media === 'image/vnd.microsoft.icon'
+  if (/\.webp$/i.test(checkPath)) return media === 'image/webp'
+  if (/\.jpe?g$/i.test(checkPath)) return media === 'image/jpeg'
+  if (/\.gif$/i.test(checkPath)) return media === 'image/gif'
+  if (/\.avif$/i.test(checkPath)) return media === 'image/avif'
+  if (/\.(?:woff2?|ttf|otf|eot)$/i.test(checkPath)) return media.indexOf('font/') === 0 || media === 'application/octet-stream'
+  if (rawPathname.indexOf('/__dsh_plugin_hash__/') === 0 || rawPathname.indexOf('/__dsh_chunk_hash__/') === 0) return isJsMimeType(media)
+  if (checkPath.indexOf('/plugins/') === 0) return isJsMimeType(media)
   return isJsMimeType(media) || isCssMimeType(media) ||
     media === 'application/json' || media === 'text/plain' || media === 'application/octet-stream' ||
     media.indexOf('font/') === 0 || media.indexOf('image/') === 0
@@ -331,7 +352,8 @@ function immutablePayloadOk(url, res) {
   if (ct === '') return false
   if (/\.css$/i.test(url.pathname)) return isCssMimeType(ct)
   if (/\.(?:m?js)$/i.test(url.pathname)) return isJsMimeType(ct)
-  if (url.pathname.indexOf('/plugins/') === 0) return isJsMimeType(ct)
+  const appPath = stripBase(url.pathname)
+  if (appPath !== null && appPath.indexOf('/plugins/') === 0) return isJsMimeType(ct)
   // DSH's static server treats fonts (and some images) as octet-stream — the
   // extension is still the payload's identity, and an HTML page never carries
   // that type.
@@ -623,7 +645,7 @@ function parsePartHashes(header, expectedLen) {
   return out
 }
 function pluginCacheUrl(id, rev) {
-  return self.location.origin + '/plugins/??' + id + '/client.js&rev=' + rev
+  return self.location.origin + withBase('/plugins/??' + id + '/client.js&rev=' + rev)
 }
 function pluginHashCacheUrl(id, hash) {
   return self.location.origin + '/__dsh_plugin_hash__/' + encodeURIComponent(id) + '?h=' + String(hash).toLowerCase()
@@ -631,7 +653,9 @@ function pluginHashCacheUrl(id, hash) {
 const PLUGIN_CHUNK_PATH_RE = /^\/plugins\/(@[^/]+\/[^/]+|[^@/][^/]*)\/(client\.[A-Za-z0-9][A-Za-z0-9._-]*\.js)$/
 function parsePluginChunkUrl(url) {
   if (!url || typeof url.pathname !== 'string') return null
-  const m = PLUGIN_CHUNK_PATH_RE.exec(url.pathname)
+  const appPath = stripBase(url.pathname)
+  if (appPath === null) return null
+  const m = PLUGIN_CHUNK_PATH_RE.exec(appPath)
   if (!m || !isSafePluginId(m[1])) return null
   const revMatch = IMMUTABLE_REV_RE.exec(url.search || '')
   if (!revMatch || !isHexRev(revMatch[1])) return null
@@ -775,7 +799,7 @@ async function storePluginParts(meta, parts, epoch, hashes) {
           }
           continue
         }
-        if (parsed.pathname === '/plugins/' && parsed.search.indexOf('??') === 0) {
+        if (stripBase(parsed.pathname) === '/plugins/' && parsed.search.indexOf('??') === 0) {
           const suffixIdx = parsed.search.indexOf('/client.js&rev=')
           if (suffixIdx > 2) {
             const legacyId = parsed.search.slice(2, suffixIdx)
@@ -950,7 +974,7 @@ function fetchBootPluginHashesShared(boot, epoch) {
     const cachedLoaded = await loadCachedBootHashes(boot, epoch)
     if (epoch !== pairingEpoch) return { kind: 'stale' }
     if (cachedLoaded) return { kind: 'ok' }
-    const url = self.location.origin + '/lan-gate/plugin-hashes' +
+    const url = self.location.origin + withBase('/lan-gate/plugin-hashes') +
       (boot.rev ? '?rev=' + encodeURIComponent(boot.rev) : '')
     let res
     try {
@@ -1071,7 +1095,7 @@ function fetchMissingDeltaShared(misses, epoch) {
   return shareInFlight(inFlightDeltaFetches, key, epoch, async () => {
     try {
       if (epoch !== pairingEpoch) return { kind: 'stale' }
-      const url = self.location.origin + '/lan-gate/plugin-delta'
+      const url = self.location.origin + withBase('/lan-gate/plugin-delta')
       const body = JSON.stringify(entries.map((entry) => ({ id: entry.id, rev: entry.rev })))
       const init = {
         method: 'POST',
@@ -1632,7 +1656,7 @@ async function precacheShellPath(cache, path) {
     if (isCacheEntryEligible(url, existing)) return
     try { await cache.delete(path) } catch (e) {}
   }
-  if (path === OFFLINE_PATH && OFFLINE_TEMPLATE) {
+  if (path === withBase(OFFLINE_PATH) && OFFLINE_TEMPLATE) {
     const template = new Response(OFFLINE_TEMPLATE, { headers: { 'Content-Type': 'text/html; charset=utf-8' } })
     if (isCacheEntryEligible(url, template)) {
       try { await cache.put(path, template) } catch (e) {}
@@ -1651,7 +1675,7 @@ self.addEventListener('install', (event) => {
   // A failed icon request must not keep a broken worker active. Existing assets
   // in this shell version are reusable, and a missed path fills on first use.
   event.waitUntil(caches.open(SHELL_CACHE).then((cache) =>
-    Promise.allSettled([...SHELL_PATHS].map((path) => precacheShellPath(cache, path)))
+    Promise.allSettled([...SHELL_PATHS].map((path) => precacheShellPath(cache, withBase(path))))
   ))
   // Safe to activate immediately: this worker only decides how *future*
   // fetches are served (cache-first for the static shell and content-addressed
@@ -1696,7 +1720,7 @@ async function purgeDirectIceCacheEntries() {
           const raw = typeof req === 'string' ? req : (req && req.url ? req.url : '')
           let pathname = ''
           try { pathname = new URL(raw, self.location.origin).pathname } catch (e) {}
-          if (pathname === '/pwa/direct/ice') {
+          if (pathname === '/pwa/direct/ice' || stripBase(pathname) === '/pwa/direct/ice') {
             await cache.delete(req)
             removed = true
           }
@@ -1704,8 +1728,9 @@ async function purgeDirectIceCacheEntries() {
       } catch (e) {}
     }
     if (!removed) {
-      try { await cache.delete('/pwa/direct/ice') } catch (e) {}
-      try { await cache.delete(self.location.origin + '/pwa/direct/ice') } catch (e) {}
+      const icePath = withBase('/pwa/direct/ice')
+      try { await cache.delete(icePath) } catch (e) {}
+      try { await cache.delete(self.location.origin + icePath) } catch (e) {}
     }
   }
 }
@@ -1919,7 +1944,7 @@ async function storePluginChunkHashed(cache, chunk, ownerHash, releaseKey, res, 
   } catch (e) { return }
   if (epoch !== pairingEpoch || typeof cache.keys !== 'function') return
   const targetPath = '/__dsh_chunk_hash__/' + encodeURIComponent(chunk.ownerId) + '/' + encodeURIComponent(chunk.fileName)
-  const legacyPath = '/plugins/' + chunk.ownerId + '/' + chunk.fileName
+  const legacyPath = withBase('/plugins/' + chunk.ownerId + '/' + chunk.fileName)
   try {
     const keys = await cache.keys()
     if (epoch !== pairingEpoch) return
@@ -2038,16 +2063,18 @@ self.addEventListener('fetch', (event) => {
 
   if (url.origin !== self.location.origin) return
   if (url.searchParams.has('zr_probe')) return
-  if (url.pathname === '/pwa/manifest.json' && url.search !== '') return
+  const appPath = stripBase(url.pathname)
+  if (appPath === null) return
+  if (appPath === '/pwa/manifest.json' && url.search !== '') return
   // TURN credentials are no-store/private and must never touch CacheStorage.
-  if (url.pathname === '/pwa/direct/ice') return
+  if (appPath === '/pwa/direct/ice') return
   // Streaming downloads and ticket issuance bypass the cache for the same reason.
-  if (url.pathname === '/_dsh/zen-remote/file-download' || url.pathname.indexOf('/_dsh/zen-remote/file-download/') === 0 ||
-      url.pathname === '/_dsh/zen-remote/file-ticket' || url.pathname.indexOf('/_dsh/zen-remote/file-ticket/') === 0) return
+  if (appPath === '/_dsh/zen-remote/file-download' || appPath.indexOf('/_dsh/zen-remote/file-download/') === 0 ||
+      appPath === '/_dsh/zen-remote/file-ticket' || appPath.indexOf('/_dsh/zen-remote/file-ticket/') === 0) return
 
   if (req.mode === 'navigate') {
-    if (url.pathname === '/lan-gate/pwa-handoff' ||
-        (url.pathname === '/' && (url.search === '' || url.searchParams.has('__dsh_pwa_retry')))) {
+    if (appPath === '/lan-gate/pwa-handoff' ||
+        (appPath === '/' && (url.search === '' || url.searchParams.has('__dsh_pwa_retry')))) {
       event.respondWith(handleAppShellNavigation(req, url, event))
       return
     }
@@ -2055,12 +2082,12 @@ self.addEventListener('fetch', (event) => {
     return
   }
 
-  if (req.method === 'GET' && SHELL_PATHS.has(url.pathname)) {
+  if (req.method === 'GET' && SHELL_PATHS.has(appPath)) {
     event.respondWith(cacheFirst(req, SHELL_CACHE))
     return
   }
 
-  if (req.method === 'GET' && PWA_SWR_PATHS.has(url.pathname)) {
+  if (req.method === 'GET' && PWA_SWR_PATHS.has(appPath)) {
     event.respondWith(staleWhileRevalidate(req, SHELL_CACHE, event, (res) => swrPayloadOk(url, res)))
     return
   }
@@ -2227,10 +2254,11 @@ function requestUrlObject(req) {
 }
 function networkFirstPayloadOk(url, res) {
   if (!url) return true
-  if (url.pathname.indexOf('/assets/') === 0) return immutablePayloadOk(url, res)
-  if (/\.css$/i.test(url.pathname)) return isCssMimeType(responseContentType(res))
-  if (url.pathname.indexOf('/plugins/') === 0) return isJsPayload(res)
-  if (/\.(?:m?js)$/i.test(url.pathname)) return isJsPayload(res)
+  const appPath = stripBase(url.pathname) || url.pathname
+  if (appPath.indexOf('/assets/') === 0) return immutablePayloadOk(url, res)
+  if (/\.css$/i.test(appPath)) return isCssMimeType(responseContentType(res))
+  if (appPath.indexOf('/plugins/') === 0) return isJsPayload(res)
+  if (/\.(?:m?js)$/i.test(appPath)) return isJsPayload(res)
   return true
 }
 
@@ -2352,12 +2380,13 @@ async function buildOfflineFallbackResponse(preloadedMeta) {
   } else {
     try {
       const cache = await caches.open(SHELL_CACHE)
-      const hit = await cache.match(OFFLINE_PATH)
+      const offlineUrlPath = withBase(OFFLINE_PATH)
+      const hit = await cache.match(offlineUrlPath)
       if (hit) {
-        if (isCacheEntryEligible(new URL(OFFLINE_PATH, self.location.origin), hit)) {
+        if (isCacheEntryEligible(new URL(offlineUrlPath, self.location.origin), hit)) {
           cached = hit
         } else {
-          try { await cache.delete(OFFLINE_PATH) } catch (e) {}
+          try { await cache.delete(offlineUrlPath) } catch (e) {}
         }
       }
     } catch (e) {}
@@ -2408,12 +2437,14 @@ function sanitizeShellHtml(text) {
   let manifestReplaced = false
   let hasBase = false
   let headTag = null
+  const manifestTag = '<link rel="manifest" href="' + withBase('/pwa/manifest.json') + '">'
+  const baseTag = BASE_PATH ? '<base href="' + BASE_PATH + '/">' : '<base href="/">'
   eachHtmlTag(html, (tagName, attrs, tag) => {
     if (tagName === 'link') {
       const rel = readHtmlAttr(attrs, 'rel').toLowerCase()
       if (rel.split(/\s+/).indexOf('manifest') === -1) return
       if (!manifestReplaced) {
-        edits.push({ start: tag.start, end: tag.end, text: '<link rel="manifest" href="/pwa/manifest.json">' })
+        edits.push({ start: tag.start, end: tag.end, text: manifestTag })
         manifestReplaced = true
       } else {
         edits.push({ start: tag.start, end: tag.end, text: '' })
@@ -2422,14 +2453,14 @@ function sanitizeShellHtml(text) {
       hasBase = true
       const href = readHtmlAttr(attrs, 'href')
       if (href === './' || href === '.') {
-        edits.push({ start: tag.start, end: tag.end, text: '<base href="/">' })
+        edits.push({ start: tag.start, end: tag.end, text: baseTag })
       }
     } else if (tagName === 'head' && headTag === null) {
       headTag = tag
     }
   })
   if (headTag && !hasBase) {
-    edits.push({ start: headTag.end, end: headTag.end, text: '<base href="/">' })
+    edits.push({ start: headTag.end, end: headTag.end, text: baseTag })
   }
   html = applyHtmlEdits(html, edits)
   return html
@@ -2443,8 +2474,9 @@ function extractImmutableUrlsFromHtml(html) {
     const unescaped = raw.replace(/&amp;/g, '&')
     if (/^(?:https?:|data:|blob:|mailto:|#)/i.test(unescaped)) return
     let parsed
-    try { parsed = new URL(unescaped, self.location.origin + '/') } catch (e) { return }
-    if (parsed.origin !== self.location.origin || (!isImmutableUrl(parsed) && !PWA_SWR_PATHS.has(parsed.pathname))) return
+    try { parsed = new URL(unescaped, self.location.origin + withBase('/')) } catch (e) { return }
+    const appPath = stripBase(parsed.pathname)
+    if (parsed.origin !== self.location.origin || appPath === null || (!isImmutableUrl(parsed) && !PWA_SWR_PATHS.has(appPath))) return
     const full = parsed.href
     if (!seen.has(full)) {
       seen.add(full)
@@ -2566,16 +2598,17 @@ async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUr
       try { p = new URL(raw, self.location.origin) } catch (e) { return }
       if (p.origin !== self.location.origin || seen.has(p.href)) return
       seen.add(p.href)
+      const appPath = stripBase(p.pathname)
       if (isPluginComboUrl(p)) comboUrls.push(p.href)
-      else if (PWA_SWR_PATHS.has(p.pathname)) swrUrls.push(p.href)
-      else if (p.pathname.indexOf('/assets/') === 0) assetUrls.push(p.href)
+      else if (appPath !== null && PWA_SWR_PATHS.has(appPath)) swrUrls.push(p.href)
+      else if (appPath !== null && appPath.indexOf('/assets/') === 0) assetUrls.push(p.href)
       else otherUrls.push(p.href)
     }
     if (Array.isArray(urls)) {
       for (const raw of urls) pushRaw(raw)
     }
     for (const raw of observedAssetsForEpoch(epoch, targetLaunchId)) pushRaw(raw)
-    for (const path of PWA_SWR_PATHS) pushRaw(self.location.origin + path)
+    for (const path of PWA_SWR_PATHS) pushRaw(self.location.origin + withBase(path))
     const all = assetUrls.concat(swrUrls, comboUrls, otherUrls).slice(0, PREWARM_MAX_URLS)
     for (let i = 0; i < all.length; i += 1) {
       if (epoch !== pairingEpoch) return
@@ -2588,7 +2621,8 @@ async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUr
           if (epoch !== pairingEpoch) return
           continue
         }
-        const swrPath = PWA_SWR_PATHS.has(p.pathname)
+        const swrAppPath = stripBase(p.pathname)
+        const swrPath = swrAppPath !== null && PWA_SWR_PATHS.has(swrAppPath)
         const c = await caches.open(swrPath ? SHELL_CACHE : RUNTIME_CACHE)
         if (epoch !== pairingEpoch) return
         const chunk = !swrPath ? parsePluginChunkUrl(p) : null
@@ -3101,7 +3135,7 @@ async function loadCachedLaunchContext(epoch) {
 async function revalidateAppShell(handoff, cachedEtag, state, docSeq) {
   const epoch = pairingEpoch
   if (state) setLaunchState(state, 'checking')
-  const rootUrl = self.location.origin + '/'
+  const rootUrl = self.location.origin + withBase('/')
   const rootReq = typeof Request === 'function'
     ? new Request(rootUrl, { credentials: 'same-origin', cache: 'no-store', headers: { accept: 'text/html' } })
     : { url: rootUrl, method: 'GET', mode: 'navigate', headers: { accept: 'text/html' } }
@@ -3458,7 +3492,7 @@ async function serveCachedLaunch(cached, handoff, event, docSeq, launchId) {
   const epoch = pairingEpoch
   const seq = typeof docSeq === 'number' ? docSeq : ++launchDocSeq
   const targetLaunchId = typeof launchId === 'string' && launchId !== '' ? launchId : currentLaunchId
-  const retry = '<script>location.replace("/?__dsh_pwa_retry=1")</script>'
+  const retry = '<script>location.replace(' + JSON.stringify(withBase('/') + '?__dsh_pwa_retry=1') + ')</script>'
   const verified = '<script>if(window.__DSH_PWA__)window.__DSH_PWA__.shellChecked=true</script>'
   const cachedEtag = responseHeader(cached, 'etag')
   const cachedAssets = responseHeader(cached, 'x-dsh-sw-assets')
@@ -3573,12 +3607,12 @@ async function handleAppShellNavigation(req, url, event) {
       const cached = await cache.match(APP_SHELL_KEY)
       if (epoch !== pairingEpoch) return staleAuthResponse()
       if (cached) {
-        const hasHandoffToken = url.pathname === '/lan-gate/pwa-handoff' && url.searchParams && url.searchParams.has('t')
+        const hasHandoffToken = stripBase(url.pathname) === '/lan-gate/pwa-handoff' && url.searchParams && url.searchParams.has('t')
         return await serveCachedLaunch(cached, hasHandoffToken ? req : null, event, docSeq, launchId)
       }
     } catch (e) {}
   }
-  if (url.pathname === '/lan-gate/pwa-handoff') {
+  if (stripBase(url.pathname) === '/lan-gate/pwa-handoff') {
     const handoffRes = await networkFirstNavigation(req)
     if (retryNavigation && handoffRes && (handoffRes.status === 401 || handoffRes.status === 403)) {
       if (epoch === pairingEpoch) await notifyAuthLost()
@@ -3627,8 +3661,8 @@ self.addEventListener('push', (event) => {
   const title = data.title || T.pushTitle
   const options = {
     body: data.body || T.pushBody,
-    icon: '/pwa/icons/icon-192.png',
-    badge: '/pwa/icons/badge-96.png',
+    icon: withBase('/pwa/icons/icon-192.png'),
+    badge: withBase('/pwa/icons/badge-96.png'),
     tag: data.tag || 'dsh-agent-done',
     renotify: true,
     data: data.data || {}
@@ -3638,7 +3672,7 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close()
-  const target = (event.notification.data && event.notification.data.url) || '/'
+  const target = (event.notification.data && event.notification.data.url) || withBase('/')
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
       for (const client of list) {

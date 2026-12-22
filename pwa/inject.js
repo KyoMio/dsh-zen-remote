@@ -1,6 +1,26 @@
 (function () {
   'use strict'
   if (!window.__DSH_PWA__) window.__DSH_PWA__ = {}
+  var BASE_PATH = (function (raw) {
+    var s = String(raw || '').trim()
+    if (!s || s === '/' || /[\u0000-\u001f\u007f\\?#\s]/.test(s) || s.indexOf('//') !== -1) return ''
+    if (s.charAt(0) !== '/') {
+      if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return ''
+      s = '/' + s
+    }
+    s = s.replace(/\/+$/, '')
+    if (!s) return ''
+    var segs = s.slice(1).split('/')
+    for (var i = 0; i < segs.length; i++) {
+      if (!segs[i] || segs[i] === '.' || segs[i] === '..') return ''
+    }
+    return s
+  })(window.__DSH_PWA__.basePath)
+  var ROOT_PATH = BASE_PATH ? (BASE_PATH + '/') : '/'
+  function withBase(p) {
+    if (!BASE_PATH) return p
+    return p === '/' ? (BASE_PATH + '/') : (BASE_PATH + p)
+  }
 
   window.addEventListener('beforeinstallprompt', function (e) {
     if (e && typeof e.preventDefault === 'function') e.preventDefault()
@@ -275,7 +295,8 @@
             localStorage.removeItem('dsh-mobile-nav.workspace')
             localStorage.removeItem('dsh-mobile-nav.workspace-title')
           } catch (e) {}
-          location.replace('/')
+          if (BASE_PATH) location.replace(ROOT_PATH)
+          else location.replace('/')
           return
         }
         if (ev.data.type === 'dsh-pwa-revalidation-status') {
@@ -306,7 +327,10 @@
           handleShellUpdatedReload(ev.data.type === 'dsh-pwa-entry-changed', ev.data)
         }
       })
-      navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' }).then(function (reg) {
+      var swRegPromise = BASE_PATH
+        ? navigator.serviceWorker.register(withBase('/pwa/sw.js'), { scope: ROOT_PATH })
+        : navigator.serviceWorker.register('/pwa/sw.js', { scope: '/' })
+      swRegPromise.then(function (reg) {
         window.__DSH_PWA__.reg = reg
         if (window.__DSH_PWA__ && window.__DSH_PWA__.hosted && window.__DSH_PWA__.hosted.statusUrl) {
           var targetSw = reg.active || reg.waiting || reg.installing
@@ -429,7 +453,7 @@
       var pwaObj = window.__DSH_PWA__
       var st = pwaObj && typeof pwaObj.directStats === 'function' ? pwaObj.directStats() : null
       var modeVal = st && st.mode ? String(st.mode) : (pwaObj && pwaObj.connectionState && pwaObj.connectionState.mode ? String(pwaObj.connectionState.mode) : '')
-      fetchFn('/pwa/diag', {
+      fetchFn(withBase('/pwa/diag'), {
         method: 'POST',
         credentials: 'same-origin',
         keepalive: true,
@@ -610,7 +634,7 @@
 
   function retryFromNetwork(search) {
     if (!window.location || typeof window.location.replace !== 'function') return
-    var target = '/' + (search || retrySearch)
+    var target = ROOT_PATH + (search || retrySearch)
     if (bootShell && bootShell.action && !authLost) {
       if (retryPending) {
         if (!isRetryNavigation()) return
@@ -825,7 +849,7 @@
     bootShell = { el: el, msg: msg, action: action, initial: msg.textContent }
     action.addEventListener('click', function () {
       clearOfflineRetryBackoff()
-      if (authLost) location.replace('/')
+      if (authLost) location.replace(ROOT_PATH)
       else retryFromNetwork()
     })
     preparingTimer = setTimeout(function () {
@@ -1228,20 +1252,21 @@
 
   if (isNonDesktop) {
     var g = document.createElement('script')
-    g.src = '/pwa/touch-gestures.js'
+    g.src = withBase('/pwa/touch-gestures.js')
     g.async = true
     document.head.appendChild(g)
   }
   if (window.__DSH_PWA__ && window.__DSH_PWA__.hosted) {
     var d = document.createElement('script')
-    d.src = '/pwa/direct-client.js'
+    d.src = withBase('/pwa/direct-client.js')
     d.async = true
     document.head.appendChild(d)
   }
 
   if (isNonDesktop && typeof window.fetch === 'function' && typeof window.Response === 'function') {
     var origFetch = window.fetch.bind(window)
-    var prefetchPromise = origFetch('/api/session/list', {
+    var sessionListPath = withBase('/api/session/list')
+    var prefetchInit = {
       method: 'POST',
       priority: 'high',
       credentials: 'same-origin',
@@ -1252,7 +1277,8 @@
         method: 'session/list',
         payload: { args: { _request: {} } }
       })
-    }).then(function (res) {
+    }
+    var prefetchPromise = (BASE_PATH ? origFetch(sessionListPath, prefetchInit) : origFetch('/api/session/list', prefetchInit)).then(function (res) {
       if (!res || !res.ok) return null
       var ct = res.headers ? String(res.headers.get('content-type') || '').toLowerCase() : ''
       if (ct.indexOf('application/json') === -1) return null
@@ -1273,7 +1299,7 @@
       var u = typeof input === 'string' ? input : (input && input.url ? input.url : '')
       var parsed
       try { parsed = new URL(u, window.location.origin) } catch (e) { return null }
-      if (parsed.origin !== window.location.origin || parsed.pathname !== '/api/session/list') return null
+      if (parsed.origin !== window.location.origin || parsed.pathname !== sessionListPath) return null
       var method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase()
       if (method !== 'POST') return null
       var rawBody = init && typeof init.body === 'string' ? init.body : ''
@@ -1533,7 +1559,7 @@
   }
 
   function postSubscription(sub) {
-    return fetch('/pwa/push/subscribe', {
+    return fetch(withBase('/pwa/push/subscribe'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ subscription: sub.toJSON() })

@@ -118,6 +118,67 @@ function upstreamConnect(port, host, cb) {
   return net.connect(port, host, cb)
 }
 const TRUSTED_PROXIES = String(cfg('LAN_GATE_TRUSTED_PROXIES', 'trustedProxies', '')).split(',').map(function (s) { return s.trim() }).filter(Boolean)
+function normalizeBasePath(raw) {
+  if (typeof raw !== 'string') return ''
+  var s = raw.trim()
+  if (s === '' || s === '/') return ''
+  if (/[\u0000-\u001f\u007f\\?#\s]/.test(s)) return ''
+  if (s.indexOf('//') !== -1) return ''
+  if (s.charAt(0) !== '/') {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return ''
+    s = '/' + s
+  }
+  s = s.replace(/\/+$/, '')
+  if (s === '') return ''
+  var segments = s.slice(1).split('/')
+  for (var i = 0; i < segments.length; i++) {
+    var seg = segments[i]
+    if (seg === '' || seg === '.' || seg === '..') return ''
+  }
+  return s
+}
+function joinBasePath(basePath, subPath) {
+  var bp = basePath || ''
+  var sp = subPath || '/'
+  if (!bp) return sp
+  if (sp === '/') return bp + '/'
+  return bp + sp
+}
+function stripBasePath(pathname, basePath) {
+  var p = String(pathname || '/')
+  var bp = basePath || ''
+  if (!bp) return p
+  if (p === bp) return '/'
+  if (p.indexOf(bp + '/') === 0) return p.slice(bp.length)
+  return p
+}
+function stripBasePathFromUrl(rawUrl, basePath) {
+  var u = String(rawUrl || '/')
+  var bp = basePath || ''
+  if (!bp) return u
+  var q = u.indexOf('?')
+  var p = q >= 0 ? u.slice(0, q) : u
+  var qs = q >= 0 ? u.slice(q) : ''
+  var stripped = stripBasePath(p, bp)
+  if (stripped === p) return u
+  return stripped + qs
+}
+const CONFIGURED_BASE_PATH = normalizeBasePath(cfg('LAN_GATE_BASE_PATH', 'basePath', ''))
+const TRUST_FORWARDED_PREFIX = (function () {
+  var raw = String(cfg('LAN_GATE_TRUST_FORWARDED_PREFIX', 'trustForwardedPrefix', '')).trim().toLowerCase()
+  return raw === 'true' || raw === '1'
+})()
+function resolveBasePath(req, client) {
+  if (CONFIGURED_BASE_PATH) return CONFIGURED_BASE_PATH
+  if (TRUST_FORWARDED_PREFIX && client && client.trusted === true && !client.hosted && req && req.headers) {
+    var raw = req.headers['x-forwarded-prefix']
+    var first = Array.isArray(raw) ? raw[0] : raw
+    if (typeof first === 'string' && first.trim() !== '') {
+      return normalizeBasePath(first.split(',')[0])
+    }
+  }
+  return ''
+}
 // UI language for the pages this file serves. "auto" (default) follows the
 // requesting browser's Accept-Language, which is the only language signal a
 // pairing visitor ever gives us; "zh"/"en" pin it. dsh-push.mjs reads the same
@@ -1006,13 +1067,16 @@ function verifyHostedGrantCallback(grant, routeId, cb) {
   vReq.end(payload)
 }
 
-function hostedWaitingPage(lang, pendingId) {
+function hostedWaitingPage(lang, pendingId, basePath) {
   var C = copyOf(lang)
+  var bp = basePath || ''
+  var pollUrl = joinBasePath(bp, '/lan-gate/hosted/redeem/poll?pendingId=')
+  var rootUrl = joinBasePath(bp, '/')
   return gatePage(lang, C.hostedWaitH1 + ' · Zen Remote', logoHtml() + '<h1>' + C.hostedWaitH1 + '</h1><p class="sub" id="msg">' + C.hostedWaitBody + '</p>' +
-    '<script>' + copyScript(lang) + 'var pid=' + JSON.stringify(pendingId) + ';function poll(){fetch("/lan-gate/hosted/redeem/poll?pendingId="+encodeURIComponent(pid)).then(function(r){return r.json().then(function(j){return{s:r.status,j:j}})}).then(function(r){if(r.j&&r.j.status==="approved"){location.replace("/");return}if(r.j&&(r.j.status==="rejected"||r.j.status==="expired")){document.getElementById("msg").textContent=r.j.status==="rejected"?C.hostedRejectedBody:C.hostedBadBody;return}setTimeout(poll,1500)}).catch(function(){setTimeout(poll,2500)})}setTimeout(poll,800);</script>')
+    '<script>' + copyScript(lang) + 'var pid=' + JSON.stringify(pendingId) + ';function poll(){fetch(' + JSON.stringify(pollUrl) + '+encodeURIComponent(pid)).then(function(r){return r.json().then(function(j){return{s:r.status,j:j}})}).then(function(r){if(r.j&&r.j.status==="approved"){location.replace(' + JSON.stringify(rootUrl) + ');return}if(r.j&&(r.j.status==="rejected"||r.j.status==="expired")){document.getElementById("msg").textContent=r.j.status==="rejected"?C.hostedRejectedBody:C.hostedBadBody;return}setTimeout(poll,1500)}).catch(function(){setTimeout(poll,2500)})}setTimeout(poll,800);</script>', bp)
 }
 
-function respondHostedRedeemResult(req, res, isGet, code, htmlTitle, htmlBody, jsonObj, redirectTarget) {
+function respondHostedRedeemResult(req, res, isGet, code, htmlTitle, htmlBody, jsonObj, redirectTarget, basePath) {
   var wantsJson = !isGet || prefersJsonResponse(req)
   if (redirectTarget && isGet && !wantsJson) {
     drainThen(req, res, function () {
@@ -1024,10 +1088,12 @@ function respondHostedRedeemResult(req, res, isGet, code, htmlTitle, htmlBody, j
   if (wantsJson) { json(req, res, code, jsonObj); return }
   var lang = langOf(req)
   var C = copyOf(lang)
-  sendHtml(req, res, code, gatePage(lang, C[htmlTitle] + ' · DSH', logoHtml() + '<h1>' + C[htmlTitle] + '</h1><p class="sub">' + C[htmlBody] + '</p>'))
+  sendHtml(req, res, code, gatePage(lang, C[htmlTitle] + ' · DSH', logoHtml() + '<h1>' + C[htmlTitle] + '</h1><p class="sub">' + C[htmlBody] + '</p>', basePath))
 }
 
-function hostedRedeemHandler(req, res, client) {
+function hostedRedeemHandler(req, res, client, basePath) {
+  var bp = basePath || ''
+  var rootTarget = joinBasePath(bp, '/')
   var isGet = req.method === 'GET'
   if (!isGet && req.method !== 'POST') { json(req, res, 405, { ok: false, reason: 'method-not-allowed' }); return }
   var q = {}
@@ -1050,27 +1116,27 @@ function hostedRedeemHandler(req, res, client) {
       var rec = hostedTickets.get(ticket)
       hostedTickets.delete(ticket)
       if (!rec || rec.expiresAt <= now) {
-        respondHostedRedeemResult(req, res, isGet, 403, 'hostedBadH1', 'hostedBadBody', { ok: false, reason: 'bad-ticket' })
+        respondHostedRedeemResult(req, res, isGet, 403, 'hostedBadH1', 'hostedBadBody', { ok: false, reason: 'bad-ticket' }, null, bp)
         return
       }
       var dev = issueDeviceRecord('web', name || rec.name, req.headers['user-agent'], lang)
       lastWebClaim = { id: dev.id, secure: client.https === true, at: now }
       setDeviceCookieHeader(res, dev, client.https === true)
-      respondHostedRedeemResult(req, res, isGet, 200, 'pairH1', 'pairSub', { ok: true, id: dev.id, name: dev.name }, '/')
+      respondHostedRedeemResult(req, res, isGet, 200, 'pairH1', 'pairSub', { ok: true, id: dev.id, name: dev.name }, rootTarget, bp)
       return
     }
     if (grant) {
       var routeId = (client.hosted && client.hosted.routeId) || HOSTED_ROUTE_ID
       verifyHostedGrantCallback(grant, routeId, function (err, vRes) {
         if (err || !vRes || !vRes.ok) {
-          respondHostedRedeemResult(req, res, isGet, 403, 'hostedBadH1', 'hostedBadBody', { ok: false, reason: (vRes && vRes.reason) || 'bad-grant' })
+          respondHostedRedeemResult(req, res, isGet, 403, 'hostedBadH1', 'hostedBadBody', { ok: false, reason: (vRes && vRes.reason) || 'bad-grant' }, null, bp)
           return
         }
         if (HOSTED_AUTO_APPROVE_SAME_ACCOUNT && vRes.sameAccount === true && vRes.autoApprove !== false) {
           var dev2 = issueDeviceRecord('web', name, req.headers['user-agent'], lang)
           lastWebClaim = { id: dev2.id, secure: client.https === true, at: Date.now() }
           setDeviceCookieHeader(res, dev2, client.https === true)
-          respondHostedRedeemResult(req, res, isGet, 200, 'pairH1', 'pairSub', { ok: true, id: dev2.id, name: dev2.name, autoApproved: true }, '/')
+          respondHostedRedeemResult(req, res, isGet, 200, 'pairH1', 'pairSub', { ok: true, id: dev2.id, name: dev2.name, autoApproved: true }, rootTarget, bp)
           return
         }
         if (hostedPendingApprovals.size >= 50) {
@@ -1376,7 +1442,7 @@ var ZEN_LOGO_SVG_DARK = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 25
 function logoHtml() {
   return '<picture class="logo"><source media="(prefers-color-scheme: dark)" srcset="' + LOGO_ROUTE_DARK + '"><img src="' + LOGO_ROUTE_LIGHT + '" alt="Zen Remote" width="52" height="52" onerror="this.parentNode.classList.add(\'logo-text\');this.remove()"></picture>'
 }
-function gatePage(lang, title, body) {
+function gatePage(lang, title, body, basePath) {
   var themeColors = '<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f7f8fa"><meta name="theme-color" media="(prefers-color-scheme: dark)" content="#151517">'
   var css = '*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}'
     + 'html,body{margin:0;padding:0}'
@@ -1399,19 +1465,22 @@ function gatePage(lang, title, body) {
     + '.btn:disabled{background:var(--btn-d);color:var(--t3);cursor:default}'
     + '.hint{font-size:12px;line-height:1.55;color:var(--t3);margin:8px 0 0}'
     + '.bad{color:var(--err);min-height:1.5em}'
-  return '<!doctype html><html lang="' + (lang === 'zh' ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/pwa/icons/icon.svg" type="image/svg+xml">' + themeColors + '<title>' + title + '</title><style>' + css + '</style></head><body><div class="card">' + body + '</div></body></html>'
+  return '<!doctype html><html lang="' + (lang === 'zh' ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="' + esc(joinBasePath(basePath, '/pwa/icons/icon.svg')) + '" type="image/svg+xml">' + themeColors + '<title>' + title + '</title><style>' + css + '</style></head><body><div class="card">' + body + '</div></body></html>'
 }
-function pairingPage(lang) {
+function pairingPage(lang, basePath) {
   var C = copyOf(lang)
+  var bp = basePath || ''
+  var claimUrl = joinBasePath(bp, '/lan-gate/pair/claim')
+  var rootUrl = joinBasePath(bp, '/')
   return gatePage(lang, C.pairH1 + ' · Zen Remote', logoHtml() + '<h1>' + C.pairH1 + '</h1><p class="sub">' + C.pairSub + '</p>' +
     '<input id="code" maxlength="8" autocomplete="one-time-code" inputmode="text" autocapitalize="characters" spellcheck="false" placeholder="' + C.pairCode + '">' +
     '<input id="name" maxlength="40" placeholder="' + C.pairName + '">' +
     '<button class="btn" id="go">' + C.pairGo + '</button><p class="bad" id="err"></p><p class="hint" data-pwa-load-hint="1">' + C.pairLoadHint + '</p>' +
-    '<script>' + copyScript(lang) + 'var ci=document.getElementById("code");ci.addEventListener("input",function(){var v=this.value.toUpperCase().replace(/[^ABCDEFGHJKMNPQRSTUVWXYZ23456789]/g,"").slice(0,8);if(this.value!==v)this.value=v;});document.getElementById("go").addEventListener("click",function(){var b=this;b.disabled=true;fetch("/lan-gate/pair/claim",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({code:document.getElementById("code").value,name:document.getElementById("name").value})}).then(function(r){return r.json().then(function(j){return{s:r.status,j:j}})}).then(function(r){if(r.j&&r.j.ok){location.replace("/");return}b.disabled=false;var e=document.getElementById("err");e.textContent=r.s===429?C.errRate:((r.j&&r.j.reason==="role-mismatch"&&r.j.message)?r.j.message:C.errCode)}).catch(function(){b.disabled=false;document.getElementById("err").textContent=C.errNet})});</script>')
+    '<script>' + copyScript(lang) + 'var ci=document.getElementById("code");ci.addEventListener("input",function(){var v=this.value.toUpperCase().replace(/[^ABCDEFGHJKMNPQRSTUVWXYZ23456789]/g,"").slice(0,8);if(this.value!==v)this.value=v;});document.getElementById("go").addEventListener("click",function(){var b=this;b.disabled=true;fetch(' + JSON.stringify(claimUrl) + ',{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({code:document.getElementById("code").value,name:document.getElementById("name").value})}).then(function(r){return r.json().then(function(j){return{s:r.status,j:j}})}).then(function(r){if(r.j&&r.j.ok){location.replace(' + JSON.stringify(rootUrl) + ');return}b.disabled=false;var e=document.getElementById("err");e.textContent=r.s===429?C.errRate:((r.j&&r.j.reason==="role-mismatch"&&r.j.message)?r.j.message:C.errCode)}).catch(function(){b.disabled=false;document.getElementById("err").textContent=C.errNet})});</script>', bp)
 }
-function rateLimitPage(lang) {
+function rateLimitPage(lang, basePath) {
   var C = copyOf(lang)
-  return gatePage(lang, C.rateH1 + ' · Zen Remote', logoHtml() + '<h1>' + C.rateH1 + '</h1><p class="bad">' + C.rateBody.replace('{n}', RATE_LIMIT_PER_MIN) + '</p>')
+  return gatePage(lang, C.rateH1 + ' · Zen Remote', logoHtml() + '<h1>' + C.rateH1 + '</h1><p class="bad">' + C.rateBody.replace('{n}', RATE_LIMIT_PER_MIN) + '</p>', basePath)
 }
 
 // Strict-cookie guard: a cross-app top-level navigation never carries the
@@ -1783,8 +1852,16 @@ const PWA_FILE_TYPES = {
   '.css': 'text/css; charset=utf-8', '.html': 'text/html; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png',
   '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf'
 }
-function servePwaAsset(req, res) {
-  const p = String(req.url || '').split('?')[0]
+function injectOfflineBasePath(html, basePath) {
+  var bp = basePath || ''
+  if (!bp) return html
+  return String(html).replace("var BASE_PATH = ''", function () {
+    return 'var BASE_PATH = ' + JSON.stringify(bp)
+  })
+}
+function servePwaAsset(req, res, basePath) {
+  var bp = basePath || ''
+  const p = stripBasePath(String(req.url || '').split('?')[0], bp)
   if (p.indexOf('/pwa/') !== 0) return false
   const rel = p.slice('/pwa/'.length)
   if (rel.indexOf('..') !== -1 || rel.indexOf('\0') !== -1) return false
@@ -1792,54 +1869,99 @@ function servePwaAsset(req, res) {
   if (abs.indexOf(path.normalize(PWA_DIR)) !== 0) return false
   let body
   try { body = fs.readFileSync(abs) } catch (e) { return false }
-  if (rel === 'sw.js') {
+  if (rel === 'offline.html') {
+    body = Buffer.from(injectOfflineBasePath(body.toString('utf8'), bp), 'utf8')
+  } else if (rel === 'sw.js') {
     // Keep the first offline navigation usable even if precaching failed.
-    const offline = readPwaText('offline.html')
-    body = Buffer.from(body.toString('utf8').replace("const OFFLINE_TEMPLATE = ''", () =>
-      'const OFFLINE_TEMPLATE = ' + JSON.stringify(offline)))
+    const offline = injectOfflineBasePath(readPwaText('offline.html'), bp)
+    let swSource = body.toString('utf8').replace("const OFFLINE_TEMPLATE = ''", () =>
+      'const OFFLINE_TEMPLATE = ' + JSON.stringify(offline))
+    if (bp) {
+      swSource = swSource.replace("const BASE_PATH = ''", () =>
+        'const BASE_PATH = ' + JSON.stringify(bp))
+    }
+    body = Buffer.from(swSource, 'utf8')
   }
   const ext = path.extname(abs).toLowerCase()
   const headers = { 'Content-Type': PWA_FILE_TYPES[ext] || 'application/octet-stream', 'Cache-Control': 'no-cache' }
-  // sw.js is served from /pwa/ but must control the whole app (scope "/",
-  // matching start_url). This header is what lets a worker ask for a scope
-  // wider than its own script directory — paired with { scope: '/' } on the
-  // register() call in inject.js.
-  if (rel === 'sw.js') headers['Service-Worker-Allowed'] = '/'
+  // sw.js is served from /pwa/ but must control the whole app (scope matching
+  // start_url). This header is what lets a worker ask for a scope wider than
+  // its own script directory — paired with { scope } on register() in inject.js.
+  if (rel === 'sw.js') headers['Service-Worker-Allowed'] = joinBasePath(bp, '/')
   const out = GZIPPABLE_PWA_EXTS[ext] ? maybeGzip(req, body, headers) : body
   res.writeHead(200, sanitizeOutHeaders(req, headers))
   res.end(out)
   return true
 }
 
-function serveManifest(req, res) {
+function buildManifestPayload(basePath, handoff) {
+  var bp = basePath || ''
+  var raw = fs.readFileSync(path.join(PWA_DIR, 'manifest.json'), 'utf8')
+  var manifest = JSON.parse(raw)
+  if (typeof manifest.id === 'string') manifest.id = joinBasePath(bp, manifest.id)
+  if (typeof manifest.scope === 'string') manifest.scope = joinBasePath(bp, manifest.scope)
+  if (handoff) {
+    manifest.start_url = joinBasePath(bp, '/lan-gate/pwa-handoff?t=' + encodeURIComponent(handoff))
+  } else if (typeof manifest.start_url === 'string') {
+    manifest.start_url = joinBasePath(bp, manifest.start_url)
+  }
+  if (Array.isArray(manifest.shortcuts)) {
+    for (var i = 0; i < manifest.shortcuts.length; i++) {
+      var sc = manifest.shortcuts[i]
+      if (!sc || typeof sc !== 'object') continue
+      if (typeof sc.url === 'string') sc.url = joinBasePath(bp, sc.url)
+      if (Array.isArray(sc.icons)) {
+        for (var j = 0; j < sc.icons.length; j++) {
+          if (sc.icons[j] && typeof sc.icons[j].src === 'string') {
+            sc.icons[j].src = joinBasePath(bp, sc.icons[j].src)
+          }
+        }
+      }
+    }
+  }
+  if (Array.isArray(manifest.icons)) {
+    for (var k = 0; k < manifest.icons.length; k++) {
+      if (manifest.icons[k] && typeof manifest.icons[k].src === 'string') {
+        manifest.icons[k].src = joinBasePath(bp, manifest.icons[k].src)
+      }
+    }
+  }
+  return JSON.stringify(manifest)
+}
+
+function serveManifest(req, res, basePath) {
+  var bp = basePath || ''
   var handoff = ''
   try {
     handoff = new URL(req.url || '/pwa/manifest.json', 'http://x').searchParams.get('handoff') || ''
   } catch (e) {}
-  if (!handoff || !resolveInstallHandoff(handoff)) {
-    return servePwaAsset(req, res)
-  }
-  var body
+  var validHandoff = handoff && resolveInstallHandoff(handoff) ? handoff : ''
   try {
-    body = fs.readFileSync(path.join(PWA_DIR, 'manifest.json'), 'utf8')
-  } catch (e) {
-    return false
-  }
-  try {
-    var manifest = JSON.parse(body)
-    manifest.start_url = '/lan-gate/pwa-handoff?t=' + encodeURIComponent(handoff)
-    res.writeHead(200, sanitizeOutHeaders(req, {
+    var payload = buildManifestPayload(bp, validHandoff)
+    if (validHandoff) {
+      res.writeHead(200, sanitizeOutHeaders(req, {
+        'Content-Type': 'application/manifest+json; charset=utf-8',
+        'Cache-Control': 'no-store'
+      }))
+      res.end(req.method === 'HEAD' ? undefined : payload)
+      return true
+    }
+    var buf = Buffer.from(payload, 'utf8')
+    var headers = {
       'Content-Type': 'application/manifest+json; charset=utf-8',
-      'Cache-Control': 'no-store'
-    }))
-    res.end(req.method === 'HEAD' ? undefined : JSON.stringify(manifest))
+      'Cache-Control': 'no-cache'
+    }
+    var out = maybeGzip(req, buf, headers)
+    res.writeHead(200, sanitizeOutHeaders(req, headers))
+    res.end(req.method === 'HEAD' ? undefined : out)
     return true
   } catch (e) {
-    return servePwaAsset(req, res)
+    return servePwaAsset(req, res, bp)
   }
 }
 
-function pwaHandoffHandler(req, res, client, local, device) {
+function pwaHandoffHandler(req, res, client, local, device, basePath) {
+  var bp = basePath || ''
   if (req.method !== 'GET') {
     json(req, res, 405, { ok: false, reason: 'method-not-allowed' })
     return
@@ -1867,7 +1989,7 @@ function pwaHandoffHandler(req, res, client, local, device) {
     }
   }
   drainThen(req, res, function () {
-    res.writeHead(303, sanitizeOutHeaders(req, { Location: '/', 'Cache-Control': 'no-store' }))
+    res.writeHead(303, sanitizeOutHeaders(req, { Location: joinBasePath(bp, '/'), 'Cache-Control': 'no-store' }))
     res.end()
   })
 }
@@ -2158,7 +2280,10 @@ function bootShellMarkup(lang, pathContext) {
     '<div class="zb-actions"><button type="button" data-act="retry" hidden>' + (lang === 'en' ? 'Retry' : '重试') + '</button></div>' +
     '</div>'
 }
-function bootShellScript(lang) {
+function bootShellScript(lang, basePath) {
+  var bp = basePath || ''
+  var handoffPath = joinBasePath(bp, '/lan-gate/pwa-handoff')
+  var rootPath = joinBasePath(bp, '/')
   // Start the clock as soon as the shell is parsed, even during a streamed
   // navigation. If the head script failed, still dismiss on a real render.
   var copy = lang === 'en' ? {
@@ -2177,7 +2302,7 @@ function bootShellScript(lang) {
   var copyJson = JSON.stringify(copy).replace(/</g, '\\u003c')
   return '<script>(function(){' +
     'var el=document.getElementById("dsh-zen-boot");if(!el)return;' +
-    'try{if(typeof location!=="undefined"&&location.pathname==="/lan-gate/pwa-handoff"&&typeof history!=="undefined"&&typeof history.replaceState==="function"){history.replaceState(null,"","/")}}catch(e){}' +
+    'try{if(typeof location!=="undefined"&&location.pathname===' + JSON.stringify(handoffPath) + '&&typeof history!=="undefined"&&typeof history.replaceState==="function"){history.replaceState(null,"",' + JSON.stringify(rootPath) + ')}}catch(e){}' +
     'var pwa=typeof window!=="undefined"&&window.__DSH_PWA__;if(pwa&&pwa.startBootShell&&pwa.startBootShell(el))return;' +
     'var CO=' + copyJson + ';' +
     'var msg=document.getElementById("dsh-zen-boot-msg");' +
@@ -2187,7 +2312,7 @@ function bootShellScript(lang) {
     'function setAttr(n,v){try{if(typeof el.setAttribute==="function")el.setAttribute(n,v)}catch(e){}}' +
     'function apply(next){state=next;var def=STATES[next]||STATES.starting;var text=def.text;if(text&&msg&&typeof msg.textContent==="string"&&msg.textContent!==text)msg.textContent=text;if(typeof el.setAttribute==="function")el.setAttribute("data-state",next);if(btn){btn.hidden=!def.action;btn.disabled=Boolean(def.disabled);if(def.action&&typeof btn.textContent==="string"){var label=next==="retrying"?CO.retrying:CO.retry;if(btn.textContent!==label)btn.textContent=label}}}' +
     'function scheduleReset(){if(typeof setTimeout!=="function")return;resetTimer=setTimeout(function(){resetTimer=null;retrying=false;if(btn)btn.disabled=false;apply("slow");if(msg)msg.textContent=CO.stillUnreachable},6000)}' +
-    'function retry(){if(retrying)return;retrying=true;apply("retrying");try{if(typeof location!=="undefined"&&typeof location.replace==="function")location.replace("/?__dsh_pwa_retry=1")}catch(e){}scheduleReset()}' +
+    'function retry(){if(retrying)return;retrying=true;apply("retrying");try{if(typeof location!=="undefined"&&typeof location.replace==="function")location.replace(' + JSON.stringify(rootPath + '?__dsh_pwa_retry=1') + ')}catch(e){}scheduleReset()}' +
     'if(btn&&typeof btn.addEventListener==="function")btn.addEventListener("click",retry);' +
     'if(typeof setTimeout==="function"){setTimeout(function(){if(state==="starting")apply("slow")},12000)}' +
     'function applyLaunchMeta(m){if(!m)return;if(m.cache)setAttr("data-zr-cache",String(m.cache));var t=m.serverTiming||m.server_timing||"";if(t)setAttr("data-zr-timing",String(t));if(m.edge!==undefined)setAttr("data-zr-edge",String(m.edge||""));if(m.home!==undefined)setAttr("data-zr-home",String(m.home||""));if(m.path)setAttr("data-zr-path",String(m.path))}' +
@@ -2203,7 +2328,7 @@ function bootShellScript(lang) {
 // The SPA root is the gate: DSH's index always carries <div id="root">, while
 // plugin HTML previews/iframes and fragments do not and must stay untouched.
 const SPA_ROOT_RE = /<div\b[^>]*\bid\s*=\s*["']root["'][^>]*>/i
-function injectBootShell(html, lang, pathContext) {
+function injectBootShell(html, lang, pathContext, basePath) {
   if (html.indexOf('id="dsh-zen-boot"') !== -1) return html
   if (!SPA_ROOT_RE.test(html)) return html
   const bodyOpen = html.search(/<body[^>]*>/i)
@@ -2211,7 +2336,7 @@ function injectBootShell(html, lang, pathContext) {
   const at = html.indexOf('>', bodyOpen) + 1
   // Style + markup + remover travel together so a page that misses the body
   // never receives the CSS on its own.
-  return html.slice(0, at) + BOOT_SHELL_STYLE + bootShellMarkup(lang, pathContext) + bootShellScript(lang) + html.slice(at)
+  return html.slice(0, at) + BOOT_SHELL_STYLE + bootShellMarkup(lang, pathContext) + bootShellScript(lang, basePath) + html.slice(at)
 }
 
 function parseHostedIceUrl(raw) {
@@ -2322,7 +2447,8 @@ function sanitizeHostedStunServers(raw) {
   return out
 }
 
-function pwaBoot(lang, viaGateway) {
+function pwaBoot(lang, viaGateway, basePath) {
+  var bp = basePath || ''
   var hostedPart = ''
   if (HOSTED_ENABLED || HOSTED_ROUTE_ID || HOSTED_STATUS_URL || HOSTED_STUN_SERVERS.length || HOSTED_ICE_SERVERS.length) {
     var hostedObj = {}
@@ -2333,12 +2459,14 @@ function pwaBoot(lang, viaGateway) {
     hostedPart = ',hosted:' + JSON.stringify(hostedObj).replace(/</g, '\\u003c')
   }
   var vapidPub = state.vapid && state.vapid.publicKey ? state.vapid.publicKey : ''
-  return '<script>window.__DSH_PWA__={vapid:"' + esc(vapidPub) + '",lang:"' + lang + '"' + hostedPart +
+  var basePart = bp ? (',basePath:' + JSON.stringify(bp).replace(/</g, '\\u003c')) : ''
+  return '<script>window.__DSH_PWA__={vapid:"' + esc(vapidPub) + '",lang:"' + lang + '"' + basePart + hostedPart +
     '};window.__DSH_PWA__.vapidSubjectStatus="' + vapidSubjectStatus() + '"' +
     ';window.__DSH_PWA__.viaGateway=' + (viaGateway === true ? 'true' : 'false') + ';' + INJECT_JS + '</script>'
 }
 
-function injectHtml(html, kind, lang, manifestHref, pathContext, viaGateway) {
+function injectHtml(html, kind, lang, manifestHref, pathContext, viaGateway, basePath) {
+  var bp = basePath || ''
   try { rememberBootManifestFromHtml(html) } catch (e) {}
   html = injectDeviceAttr(html, kind)
   if (kind !== 'desktop') html = coverViewport(html)
@@ -2357,19 +2485,23 @@ function injectHtml(html, kind, lang, manifestHref, pathContext, viaGateway) {
   }, true)
   if (headInsert < 0) return html
   const headTail = headClose > headInsert ? headClose : html.length
-  const manifestTag = manifestHref ? ('<link rel="manifest" href="' + esc(manifestHref) + '">') : MANIFEST_LINK
+  const manifestTag = manifestHref
+    ? ('<link rel="manifest" href="' + esc(manifestHref) + '">')
+    : (bp ? ('<link rel="manifest" href="' + esc(joinBasePath(bp, '/pwa/manifest.json')) + '">') : MANIFEST_LINK)
+  const faviconTag = bp ? ('<link rel="icon" href="' + esc(joinBasePath(bp, '/pwa/icons/icon.svg')) + '" type="image/svg+xml">') : FAVICON_LINK
+  const appleTouchTag = bp ? ('<link rel="apple-touch-icon" href="' + esc(joinBasePath(bp, '/pwa/icons/icon-192.png')) + '">') : APPLE_TOUCH
   const head = html.slice(headInsert, headTail)
   // Start the authenticated catalog read before the large DSH batches can
   // occupy the tunnel. Leave the host's metadata and stylesheet order intact.
   const firstAsset = kind === 'desktop' || !SPA_ROOT_RE.test(html) ? -1 :
     firstLaunchAssetIndex(head)
-  const boot = '<script>' + UUID_POLYFILL + '</script>' + pwaBoot(lang, viaGateway)
-  const links = FAVICON_LINK + manifestTag + THEME_META + APPLE_META + APPLE_TOUCH +
-    '<link rel="stylesheet" href="/pwa/app.css">'
+  const boot = '<script>' + UUID_POLYFILL + '</script>' + pwaBoot(lang, viaGateway, bp)
+  const links = faviconTag + manifestTag + THEME_META + APPLE_META + appleTouchTag +
+    '<link rel="stylesheet" href="' + esc(joinBasePath(bp, '/pwa/app.css')) + '">'
   const content = firstAsset < 0 ? head + links + boot :
     head.slice(0, firstAsset) + boot + head.slice(firstAsset) + links
   html = html.slice(0, headInsert) + content + html.slice(headTail)
-  return kind === 'desktop' ? html : injectBootShell(html, lang, pathContext)
+  return kind === 'desktop' ? html : injectBootShell(html, lang, pathContext, bp)
 }
 function firstLaunchAssetIndex(head) {
   var first = -1
@@ -2951,8 +3083,8 @@ function bootGraphSignatureFromHtml(html) {
     batches: batches
   })
 }
-function pwaBootDigest(lang, viaGateway) {
-  return hashText(pwaBoot(lang, viaGateway))
+function pwaBootDigest(lang, viaGateway, basePath) {
+  return hashText(pwaBoot(lang, viaGateway, basePath))
 }
 function readHtmlAttr(attrs, name) {
   var text = String(attrs || '')
@@ -3728,7 +3860,8 @@ function pluginHashesHandler(req, res, client, device, signal) {
   })
 }
 
-function sendUpstreamResponse(req, res, device, upRes, extraSetCookies) {
+function sendUpstreamResponse(req, res, device, upRes, extraSetCookies, basePath) {
+  var bp = basePath || ''
   var outHeaders = {}; for (var k in upRes.headers) outHeaders[k] = upRes.headers[k]
   // upRes is already de-chunked by the http client; forwarding hop-by-hop
   // framing headers would produce an invalid (or double-framed) response.
@@ -3787,14 +3920,14 @@ function sendUpstreamResponse(req, res, device, upRes, extraSetCookies) {
       done = true
       try {
         var manifestHref = (device && device.role !== 'desktop-client' && kind !== 'desktop')
-          ? ('/pwa/manifest.json?handoff=' + encodeURIComponent(issueInstallHandoff(device)))
+          ? joinBasePath(bp, '/pwa/manifest.json?handoff=' + encodeURIComponent(issueInstallHandoff(device)))
           : ''
         var lang = langOf(req)
-        var html = injectHtml(Buffer.concat(chunks).toString('utf8'), kind, lang, manifestHref, bootPathContextFromReq(req), viaGateway)
+        var html = injectHtml(Buffer.concat(chunks).toString('utf8'), kind, lang, manifestHref, bootPathContextFromReq(req), viaGateway, bp)
         var bootSig = bootGraphSignatureFromHtml(html)
         var structureValid = isLaunchStructureValid(html) && Boolean(bootSig) && Boolean(parseBootManifestFromHtml(html))
         var etag = structureValid
-          ? weakEtagForSignature(launchSignatureFromHtml(html, bootSig, pwaBootDigest(lang, viaGateway)))
+          ? weakEtagForSignature(launchSignatureFromHtml(html, bootSig, pwaBootDigest(lang, viaGateway, bp)))
           : null
         if ((upRes.statusCode || 0) === 200 && etag) outHeaders['etag'] = etag
         if (etag && (upRes.statusCode || 0) === 200 && String(req.headers['x-dsh-sw-revalidate'] || '') === '1' &&
@@ -3902,25 +4035,29 @@ function checkBootstrapRevision(client, device, cookie, revision, done) {
   probe.end()
 }
 
-function forwardRequest(req, res, client, device) {
+function forwardRequest(req, res, client, device, basePath) {
+  var bp = basePath || ''
   // CP4: while this response is being served, the client socket counts as the
   // device's — a revoke / revoke-all / set-role mid-stream destroys it here.
   // Both end events carry the unregister; the flag keeps the second no-op.
   var tracked = trackDeviceRequest(req, res, device)
-  var reqPathname = String(req.url || '/').split('?')[0]
+  var upstreamUrl = stripBasePathFromUrl(req.url || '/', bp)
+  var reqPathname = upstreamUrl.split('?')[0]
   if ((req.method === 'GET' || req.method === 'HEAD') && reqPathname === '/plugins/' &&
-      String(req.url || '').indexOf('/plugins/??') === 0) {
+      upstreamUrl.indexOf('/plugins/??') === 0) {
     handlePluginComboRequest(req, res, client, device, function () {
-      forwardRequestUpstream(req, res, client, device)
+      forwardRequestUpstream(req, res, client, device, bp)
     }, tracked.signal)
     return
   }
-  forwardRequestUpstream(req, res, client, device)
+  forwardRequestUpstream(req, res, client, device, bp)
 }
 
-function forwardRequestUpstream(req, res, client, device) {
+function forwardRequestUpstream(req, res, client, device, basePath) {
+  var bp = basePath || ''
+  var upstreamUrl = stripBasePathFromUrl(req.url || '/', bp)
   var headers = cleanHeaders(req, client.ip, device)
-  var pathname = String(req.url || '/').split('?')[0]
+  var pathname = upstreamUrl.split('?')[0]
   if (pathname === RELAY_PREFIX + 'v1/upload') {
     try { if (req.socket && typeof req.socket.setTimeout === 'function') req.socket.setTimeout(900000) } catch (e) {}
     try { if (typeof req.setTimeout === 'function') req.setTimeout(900000) } catch (e) {}
@@ -3955,7 +4092,7 @@ function forwardRequestUpstream(req, res, client, device) {
       var retryHeaders = cleanHeaders(req, client.ip, device)
       retryHeaders['cookie'] = mergeFreshAuthCookie(req.headers.cookie, fresh.cookiePair)
       var retrySetCookies = normalizeUpstreamSetCookies(fresh.setCookies, client.https === true)
-      var retryReq = upstreamRequest({ host: TARGET_HOST, port: TARGET_PORT, method: req.method, path: req.url, headers: retryHeaders }, function (upRes2) {
+      var retryReq = upstreamRequest({ host: TARGET_HOST, port: TARGET_PORT, method: req.method, path: upstreamUrl, headers: retryHeaders }, function (upRes2) {
         var sc2 = upRes2.statusCode || 0
         if (sc2 < 200 || sc2 >= 300) {
           try { upRes2.resume() } catch (e) {}
@@ -3967,21 +4104,21 @@ function forwardRequestUpstream(req, res, client, device) {
           } catch (e) {}
           return
         }
-        sendUpstreamResponse(req, res, device, upRes2, retrySetCookies)
+        sendUpstreamResponse(req, res, device, upRes2, retrySetCookies, bp)
       })
       attachUpstreamErrorAndClose(retryReq)
       retryReq.end()
     })
   }
   function openUpstream(activeHeaders, extraSetCookies) {
-    var upstream = upstreamRequest({ host: TARGET_HOST, port: TARGET_PORT, method: req.method, path: req.url, headers: activeHeaders }, function (upRes) {
+    var upstream = upstreamRequest({ host: TARGET_HOST, port: TARGET_PORT, method: req.method, path: upstreamUrl, headers: activeHeaders }, function (upRes) {
       var stale = upRes.statusCode === 404 && req.method === 'GET' && device && device.role === 'web' &&
-        device.kind !== 'desktop' && BOOTSTRAP_PATH.exec(req.url)
+        device.kind !== 'desktop' && BOOTSTRAP_PATH.exec(upstreamUrl)
       if (stale) {
         upRes.on('error', function () { if (!res.writableEnded) res.destroy() })
         checkBootstrapRevision(client, device, activeHeaders.cookie, stale[1], function (changed) {
           if (res.destroyed || res.writableEnded) { upRes.resume(); return }
-          if (!changed) { sendUpstreamResponse(req, res, device, upRes, extraSetCookies); return }
+          if (!changed) { sendUpstreamResponse(req, res, device, upRes, extraSetCookies, bp); return }
           upRes.resume()
           pushPwaDiag('server', 'bootstrap-retired', '404')
           // Never serve a newer bundle under an older content URL. Vary: *
@@ -3989,10 +4126,12 @@ function forwardRequestUpstream(req, res, client, device) {
           var out = { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store', 'Vary': '*' }
           appendSetCookies(out, extraSetCookies)
           res.writeHead(200, sanitizeOutHeaders(req, out))
+          var rootPath = joinBasePath(bp, '/')
+          var handoffPath = joinBasePath(bp, '/lan-gate/pwa-handoff')
           res.end('(function(){var s=document.currentScript;if(!s||window.top!==window||new URL(s.src).origin!==location.origin)return;' +
-            'if(location.pathname!=="/"&&location.pathname!=="/lan-gate/pwa-handoff")return;' +
+            'if(location.pathname!==' + JSON.stringify(rootPath) + '&&location.pathname!==' + JSON.stringify(handoffPath) + ')return;' +
             'if(new URLSearchParams(location.search).has("__dsh_pwa_retry")||matchMedia("(min-width: 1024px)").matches)return;' +
-            'window.stop();location.replace("/?__dsh_pwa_retry=1")})()')
+            'window.stop();location.replace(' + JSON.stringify(rootPath + '?__dsh_pwa_retry=1') + ')})()')
         })
         return
       }
@@ -4012,7 +4151,7 @@ function forwardRequestUpstream(req, res, client, device) {
         attemptAuthExchange(req, res, client, upRes)
         return
       }
-      sendUpstreamResponse(req, res, device, upRes, extraSetCookies)
+      sendUpstreamResponse(req, res, device, upRes, extraSetCookies, bp)
     })
     attachUpstreamErrorAndClose(upstream)
     req.pipe(upstream)
@@ -4020,7 +4159,7 @@ function forwardRequestUpstream(req, res, client, device) {
   var rawCookie = req.headers.cookie
   // A paired icon launch can carry the desktop cookie in the first HTML
   // response. Keep the normal redirect handshake for external links.
-  var pairedHome = req.url === '/' && isHtmlNavigation(req) && device && device.kind !== 'desktop' &&
+  var pairedHome = upstreamUrl === '/' && isHtmlNavigation(req) && device && device.kind !== 'desktop' &&
     !req.headers['x-dsh-sw-revalidate'] && !req.headers.origin &&
     (!req.headers['sec-fetch-site'] || req.headers['sec-fetch-site'] === 'none' || req.headers['sec-fetch-site'] === 'same-origin')
   var shouldPreRefresh = UPSTREAM_TOKEN !== null && device && device.role === 'web' && !hasFreshUpstreamAuthCookie(rawCookie) &&
@@ -4092,7 +4231,8 @@ function handleHttpRequest(req, res) {
     json(req, res, 403, { ok: false, reason: 'public-direct-forbidden' })
     return
   }
-  var pathname = String(req.url || '/').split('?')[0]
+  var basePath = resolveBasePath(req, client)
+  var pathname = stripBasePath(String(req.url || '/').split('?')[0], basePath)
   if (isHostedIngress && isHostedForbiddenPath(req.url)) {
     json(req, res, 403, { ok: false, reason: 'hosted-forbidden' })
     return
@@ -4103,7 +4243,7 @@ function handleHttpRequest(req, res) {
   // Rate limiting protects the unauthenticated surface (pairing page/claim).
   // Local users and paired devices are exempt — the DSH SPA fires dozens of
   // requests per page load; their guardrail is the token + revocation.
-  if (!local && !device && overRate(client.ip)) { sendHtml(req, res, 429, rateLimitPage(langOf(req)), { 'Retry-After': '60' }); return }
+  if (!local && !device && overRate(client.ip)) { sendHtml(req, res, 429, rateLimitPage(langOf(req), basePath), { 'Retry-After': '60' }); return }
 
   // Local-only surface: admin UI, admin API, pairing-code generation, push trigger.
   // The localOnlyBlocked refusals answer themselves (403 Origin / 415 body).
@@ -4291,9 +4431,9 @@ function handleHttpRequest(req, res) {
     return
   }
 
-  if (pathname === '/lan-gate/hosted/redeem') { hostedRedeemHandler(req, res, client); return }
+  if (pathname === '/lan-gate/hosted/redeem') { hostedRedeemHandler(req, res, client, basePath); return }
   if (pathname === '/lan-gate/hosted/redeem/poll') { hostedRedeemPollHandler(req, res, client); return }
-  if (pathname === '/lan-gate/pwa-handoff') { pwaHandoffHandler(req, res, client, local, device); return }
+  if (pathname === '/lan-gate/pwa-handoff') { pwaHandoffHandler(req, res, client, local, device, basePath); return }
   if (pathname === '/lan-gate/pair/claim') { pairClaim(req, res, client, 'web'); return } // browser pairing page, reachable by anyone, guarded by code + lockout
   if (pathname === '/lan-gate/pair/claim-desktop') { pairClaim(req, res, client, 'desktop-client'); return } // desktop client pairing, same guards, token in the body
   if (pathname === '/pwa/push/send') { if (!local) { json(req, res, 403, { ok: false }); return } if (localOnlyBlocked(req, res)) return; pushSendHandler(req, res); return }
@@ -4318,8 +4458,8 @@ function handleHttpRequest(req, res) {
     })
     return
   }
-  if (pathname === '/pwa/manifest.json') { if (serveManifest(req, res)) return }
-  if (pathname.indexOf('/pwa/icons/') === 0) { if (servePwaAsset(req, res)) return }
+  if (pathname === '/pwa/manifest.json') { if (serveManifest(req, res, basePath)) return }
+  if (pathname.indexOf('/pwa/icons/') === 0) { if (servePwaAsset(req, res, basePath)) return }
 
   // T71: the gate pages' DSH logo, proxied from the upstream's own favicon
   // files — open to any visitor, BEFORE the pairing wall (the pairing page
@@ -4388,8 +4528,8 @@ function handleHttpRequest(req, res) {
       json(req, res, 401, { ok: false, reason: 'device-required' })
       return
     }
-    if (pathname.indexOf('/pwa/') === 0 && pathname.indexOf('/pwa/push/') !== 0) { if (servePwaAsset(req, res)) return }
-    forwardRequest(req, res, client, device)
+    if (pathname.indexOf('/pwa/') === 0 && pathname.indexOf('/pwa/push/') !== 0) { if (servePwaAsset(req, res, basePath)) return }
+    forwardRequest(req, res, client, device, basePath)
     return
   }
 
@@ -4399,11 +4539,13 @@ function handleHttpRequest(req, res) {
     sendWebViewEscapePage(req, res, client)
     return
   }
-  sendHtml(req, res, 401, pairingPage(langOf(req)))
+  sendHtml(req, res, 401, pairingPage(langOf(req), basePath))
 }
 
 function handleUpgradeRequest(req, socket, head) {
   var client = resolveClient(req)
+  var basePath = resolveBasePath(req, client)
+  var upstreamUpgradeUrl = stripBasePathFromUrl(req.url || '/', basePath)
   if (!client.viaProxy && !isPrivateOrLoopbackIp(client.ip)) {
     try { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n') } catch (e) {}
     return
@@ -4441,7 +4583,7 @@ function handleUpgradeRequest(req, socket, head) {
       if (socketBroken) { try { upstream.destroy() } catch (e) {} return }
       socket.off('error', onEarlySocketErr)
       req.off('error', onEarlySocketErr)
-      var raw = req.method + ' ' + req.url + ' HTTP/1.1\r\n'
+      var raw = req.method + ' ' + upstreamUpgradeUrl + ' HTTP/1.1\r\n'
       for (var k in headers) { var v = headers[k]; if (Array.isArray(v)) { for (var i = 0; i < v.length; i++) raw += k + ': ' + v[i] + '\r\n' } else { raw += k + ': ' + v + '\r\n' } }
       raw += '\r\n'
       var kill = function () { try { socket.destroy() } catch (e) {} try { upstream.destroy() } catch (e) {} }

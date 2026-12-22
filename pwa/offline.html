@@ -101,6 +101,23 @@
     document.documentElement.lang = zh ? 'zh-CN' : 'en'
     var params = new URLSearchParams(location.search || '')
     var meta = (window && window.__DSH_OFFLINE_META__) || {}
+    var BASE_PATH = ''
+    var ACTIVE_BASE_PATH = (function (raw) {
+      var s = String(raw || '').trim()
+      if (!s || s === '/' || /[\u0000-\u001f\u007f\\?#\s]/.test(s) || s.indexOf('//') !== -1) return ''
+      if (s.charAt(0) !== '/') {
+        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return ''
+        s = '/' + s
+      }
+      s = s.replace(/\/+$/, '')
+      if (!s) return ''
+      var segs = s.slice(1).split('/')
+      for (var i = 0; i < segs.length; i++) {
+        if (!segs[i] || segs[i] === '.' || segs[i] === '..') return ''
+      }
+      return s
+    })(BASE_PATH || (window && window.__DSH_BASE_PATH__) || meta.basePath || '')
+    var ROOT_PATH = ACTIVE_BASE_PATH ? (ACTIVE_BASE_PATH + '/') : '/'
     var reason = params.get('reason') || (window && window.__DSH_OFFLINE_REASON__) || meta.reason || ''
     var COPY = {
       desktop_offline: {
@@ -502,7 +519,7 @@
     }
 
     function probeOriginShell() {
-      return fetchWithTimeout('/?zr_probe=' + Date.now(), {
+      return fetchWithTimeout(ROOT_PATH + '?zr_probe=' + Date.now(), {
         cache: 'no-store',
         credentials: 'same-origin'
       }, function (res) {

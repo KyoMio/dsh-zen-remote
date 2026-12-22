@@ -6,6 +6,32 @@
 
   var NativeFetch = window.fetch.bind(window)
   var NativeWebSocket = window.WebSocket
+  var BASE_PATH = (function (raw) {
+    var s = String(raw || '').trim()
+    if (!s || s === '/' || /[\u0000-\u001f\u007f\\?#\s]/.test(s) || s.indexOf('//') !== -1) return ''
+    if (s.charAt(0) !== '/') {
+      if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) return ''
+      s = '/' + s
+    }
+    s = s.replace(/\/+$/, '')
+    if (!s) return ''
+    var segs = s.slice(1).split('/')
+    for (var i = 0; i < segs.length; i++) {
+      if (!segs[i] || segs[i] === '.' || segs[i] === '..') return ''
+    }
+    return s
+  })(pwa.basePath)
+  function withBase(p) {
+    if (!BASE_PATH) return p
+    return p === '/' ? (BASE_PATH + '/') : (BASE_PATH + p)
+  }
+  function stripBase(pathname) {
+    var p = String(pathname || '')
+    if (!BASE_PATH) return p
+    if (p === BASE_PATH) return '/'
+    if (p.indexOf(BASE_PATH + '/') === 0) return p.slice(BASE_PATH.length)
+    return p
+  }
   var MAX_CHUNK_BYTES = 16384
   var WS_CONNECTING = 0
   var WS_OPEN = 1
@@ -196,9 +222,10 @@
       if (!h) return
       h.started = true
       var status = msg.status || 200
-      if (status === 401 && h.path && (h.path.indexOf('/api/') === 0 ||
-          h.path === '/_dsh/zen-remote/file-download' || h.path.indexOf('/_dsh/zen-remote/file-download/') === 0 ||
-          h.path === '/_dsh/zen-remote/file-ticket' || h.path.indexOf('/_dsh/zen-remote/file-ticket/') === 0)) {
+      var appPath = h.path ? stripBase(h.path) : ''
+      if (status === 401 && appPath && (appPath.indexOf('/api/') === 0 ||
+          appPath === '/_dsh/zen-remote/file-download' || appPath.indexOf('/_dsh/zen-remote/file-download/') === 0 ||
+          appPath === '/_dsh/zen-remote/file-ticket' || appPath.indexOf('/_dsh/zen-remote/file-ticket/') === 0)) {
         h.authRejected = true
       }
       var headers = new Headers(msg.headers || {})
@@ -414,7 +441,7 @@
     var init = { method: 'GET', headers: { 'Accept': 'application/json' } }
     if (ctrl) init.signal = ctrl.signal
     var request
-    try { request = NativeFetch('/pwa/direct/ice', init) } catch (e) {
+    try { request = BASE_PATH ? NativeFetch(withBase('/pwa/direct/ice'), init) : NativeFetch('/pwa/direct/ice', init) } catch (e) {
       fallback()
       return
     }
@@ -526,7 +553,7 @@
           stunServers: stuns,
           sessionId: sessionId
         }
-        return NativeFetch('/pwa/direct/signal', Object.assign({
+        return NativeFetch(withBase('/pwa/direct/signal'), Object.assign({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(signalBody)
@@ -569,7 +596,8 @@
   }
 
   function isRoadBOnlyPath(pathname) {
-    return pathname.indexOf('/pwa/') === 0 || pathname.indexOf('/lan-gate/') === 0
+    var appPath = stripBase(pathname)
+    return appPath.indexOf('/pwa/') === 0 || appPath.indexOf('/lan-gate/') === 0
   }
 
   window.fetch = function (input, init) {
