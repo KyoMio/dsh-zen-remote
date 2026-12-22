@@ -26,7 +26,7 @@ const net = require('node:net')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { startGateway, startGatewayAt, request, stopAll, freePort } = require('./util.cjs')
+const { startGateway, startGatewayAt, request, stopAll } = require('./util.cjs')
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -40,15 +40,17 @@ async function waitFor(fn, timeoutMs, message) {
 }
 
 test('T17b: a port freed inside the retry window is rebound on the ORIGINAL port', async () => {
-  // T31-fix: system-assigned so parallel test-run copies cannot collide. The
-  // blocker grabs a genuinely free port (the one the gateway must end up on);
-  // the upstream port is never dialled by this test, it just needs a number.
-  const PORT = await freePort()
-  const TARGET_PORT = await freePort()
+  // System-assigned so parallel test-run copies cannot collide. The blocker
+  // binds port 0 directly (the port the gateway must end up on); the upstream
+  // port is never dialled by this test, it just needs a bound port number.
+  const dummyTarget = net.createServer(() => {})
+  await new Promise((resolve, reject) => { dummyTarget.on('error', reject); dummyTarget.listen(0, '127.0.0.1', resolve) })
+  const TARGET_PORT = dummyTarget.address().port
   // Hold the configured port, start the gateway behind it: the first listen
   // attempt must hit EADDRINUSE and enter the same-port retry loop.
   const blocker = net.createServer(() => {})
-  await new Promise((resolve, reject) => { blocker.on('error', reject); blocker.listen(PORT, '127.0.0.1', resolve) })
+  await new Promise((resolve, reject) => { blocker.on('error', reject); blocker.listen(0, '127.0.0.1', resolve) })
+  const PORT = blocker.address().port
   const gw = startGateway(PORT, TARGET_PORT)
   try {
     // Free the port only after the retry is OBSERVED: this line is the
@@ -82,6 +84,7 @@ test('T17b: a port freed inside the retry window is rebound on the ORIGINAL port
     assert.strictEqual(JSON.parse(res.body).port, PORT)
   } finally {
     try { blocker.close(() => {}) } catch (e) {}
+    try { dummyTarget.close(() => {}) } catch (e) {}
     await stopAll(null, gw.child)
   }
 })

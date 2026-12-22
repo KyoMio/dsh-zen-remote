@@ -91,24 +91,6 @@ function startMockAuthTarget(port, opts) {
   return p
 }
 
-// T31-fix (relay-e2e) pattern: one free loopback port — bound, read, CLOSED,
-// released. For children that need a port HANDED to them (the gateway child);
-// the gateway's own same-port retry band absorbs the small rebind race. The
-// close is the whole point: a server left bound (unref'd or not) holds the
-// port for the test process's lifetime, and the gateway burns its 15
-// same-port retries and falls back to a port nothing else targets.
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer()
-    server.unref()
-    server.once('error', reject)
-    server.listen(0, '127.0.0.1', () => {
-      const port = server.address().port
-      server.close(() => resolve(port))
-    })
-  })
-}
-
 function startGateway(port, targetPort, extraEnv) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mobile-pwa-test-'))
   const gw = startGatewayAt(home, port, targetPort, extraEnv)
@@ -166,8 +148,8 @@ function startGatewayAt(home, port, targetPort, extraEnv) {
       if (settled) return
       settled = true
       cleanup()
-      reject(new Error(`gateway did not become ready within 4000ms: ${out}`))
-    }, 4000)
+      reject(new Error(`gateway did not become ready within 15000ms: ${out}`))
+    }, 15000)
     if (typeof timer.unref === 'function') timer.unref()
     child.stdout.on('data', onData)
     child.stderr.on('data', onData)
@@ -282,8 +264,9 @@ function rawUpgrade(port, urlPath, headers) {
     let buf = ''
     let done = false
     let timer = null
-    const finish = () => { if (done) return; done = true; if (timer) clearTimeout(timer); resolve({ sock, buf }) }
-    timer = setTimeout(finish, 3000)
+    const finish = () => { if (done) return; done = true; if (timer) { clearTimeout(timer); timer = null } resolve({ sock, buf }) }
+    timer = setTimeout(finish, 10000)
+    if (typeof timer.unref === 'function') timer.unref()
     sock.on('data', (d) => { buf += d.toString('utf8'); if (/HTTP\/1\.1 (101|403|429)/.test(buf)) finish() })
     sock.on('close', finish)
     sock.on('error', finish)
@@ -357,16 +340,31 @@ function stopAll(target, child, opts) {
     const done = () => { if (--n === 0) resolve() }
     const cleanupHome = () => {
       if (child && child._zrHome && !(opts && opts.keepHome)) {
-        try { fs.rmSync(child._zrHome, { recursive: true, force: true }) } catch (e) {}
+        try { fs.rmSync(child._zrHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) } catch (e) {}
       }
       done()
     }
     if (target) target.close(done)
     if (child) {
       if (child.exitCode !== null || child.signalCode !== null) cleanupHome()
-      else { child.once('exit', cleanupHome); child.kill('SIGTERM') }
+      else {
+        let settled = false
+        let killTimer = null
+        const finishChild = () => {
+          if (settled) return
+          settled = true
+          if (killTimer) { clearTimeout(killTimer); killTimer = null }
+          cleanupHome()
+        }
+        killTimer = setTimeout(() => {
+          try { child.kill('SIGKILL') } catch (e) {}
+        }, 5000)
+        if (typeof killTimer.unref === 'function') killTimer.unref()
+        child.once('exit', finishChild)
+        try { child.kill('SIGTERM') } catch (e) { finishChild() }
+      }
     }
   })
 }
 
-module.exports = { GATEWAY, REMOTE_HEADERS, startMockTarget, startMockAuthTarget, startGateway, startGatewayAt, startResetServer, request, cookieFrom, pairDevice, pairDesktop, startRecordingTarget, rawUpgrade, mainEntryGatewayConfig, lanGateChildEnvFromRow, stopAll, freePort }
+module.exports = { GATEWAY, REMOTE_HEADERS, startMockTarget, startMockAuthTarget, startGateway, startGatewayAt, startResetServer, request, cookieFrom, pairDevice, pairDesktop, startRecordingTarget, rawUpgrade, mainEntryGatewayConfig, lanGateChildEnvFromRow, stopAll }

@@ -9,7 +9,7 @@ const os = require('node:os')
 const path = require('node:path')
 const net = require('node:net')
 const http = require('node:http')
-const { REMOTE_HEADERS, startMockTarget, startGateway, startGatewayAt, request, cookieFrom, pairDevice, stopAll, freePort } = require('./util.cjs')
+const { REMOTE_HEADERS, startMockTarget, startGateway, startGatewayAt, request, cookieFrom, pairDevice, stopAll } = require('./util.cjs')
 
 let SHARED_PORT = 0
 let sharedTarget
@@ -218,10 +218,9 @@ test('paired devices survive a gateway restart', async () => {
   try {
     cookie = (await pairDevice(port1, '重启机')).cookie
   } finally { await stopAll(null, gw1.child, { keepHome: true }) }
-  const port2 = await freePort()
-  const gw2 = startGatewayAt(gw1.home, port2, targetPort)
+  const gw2 = startGatewayAt(gw1.home, 0, targetPort)
   gw2.child._zrHome = gw1.home
-  await gw2.ready
+  const port2 = await gw2.ready
   try {
     const page = await request(port2, { path: '/', headers: { ...REMOTE_HEADERS, cookie } })
     assert.strictEqual(page.status, 200)
