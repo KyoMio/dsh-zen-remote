@@ -836,7 +836,7 @@ async function startRttGateway({ peers, rttCap }) {
   }
 }
 
-async function buildRttPair(t, { cap, rttCap }) {
+async function buildRttPair(t, { cap, rttCap, engineOptions }) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-rtt-cap-'))
   const clock = manualClock()
   const logs = []
@@ -892,6 +892,7 @@ async function buildRttPair(t, { cap, rttCap }) {
       reprobeIntervalMs: 800,
       fastConfirmDelayMs: 0,
     },
+    ...(engineOptions ?? {}),
   })
   const mgrB = new PeerPunchManager({
     networkId: NET_ID,
@@ -1104,6 +1105,7 @@ test('RTT cap: two unanswered PINGs demote; loss wipes flag and re-gates re-esta
   await env.sample(50)
   assert.equal(env.peerOf().path, 'lan')
 
+  const dropStart = env.clock.now()
   env.gateB.pongDelayMs = 0
   env.gateB.dropPongs = true
   await env.drain(11000)
@@ -1118,7 +1120,6 @@ test('RTT cap: two unanswered PINGs demote; loss wipes flag and re-gates re-esta
   env.gateB.dropAll = true
   await env.drain(14000)
   await env.waitLost()
-  const lostAt = env.clock.now()
   assert.equal(env.peerOf().path, 'relay')
   assert.equal(env.peerOf().directDemoted, false)
   assert.equal(env.peerOf().directDemoteReason, null)
@@ -1130,11 +1131,12 @@ test('RTT cap: two unanswered PINGs demote; loss wipes flag and re-gates re-esta
   env.clock.advance(5000)
   await env.waitReady()
   assert.equal(env.peerOf().path, 'relay')
-  while (env.clock.now() + KEEPALIVE_MS + 100 < lostAt + 55_000) {
+  // Single outage deduplicates armRelayHold: 30s hold starts at demoteDirect (~dropStart + 2 * KEEPALIVE_MS).
+  while (env.clock.now() + KEEPALIVE_MS + 100 < dropStart + 2 * KEEPALIVE_MS + 29_000) {
     await env.sample(150)
     assert.equal(env.peerOf().path, 'relay')
   }
-  while (env.clock.now() < lostAt + 65_000) {
+  while (env.clock.now() < dropStart + 2 * KEEPALIVE_MS + 32_000) {
     await env.sample(150)
   }
   if (env.peerOf().path !== 'lan') await env.sample(150)
@@ -1405,7 +1407,7 @@ async function startProbeListener() {
   return { port: sock.address().port, packets, replyNonce, close: () => new Promise((resolve) => sock.close(resolve)) }
 }
 
-async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, networkInterfaces, relayPool } = {}) {
+async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, networkInterfaces, relayPool, clock, pathReportMs, stunKeepFreshMs, punch } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-bare-node-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const stateFile = path.join(home, 'zen-remote-state.json')
@@ -1430,6 +1432,10 @@ async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, networkInt
     ...(udpProbe === undefined ? {} : { udpProbe }),
     ...(edgeRelayOrigin === undefined ? {} : { edgeRelayOrigin }),
     ...(networkInterfaces === undefined ? {} : { networkInterfaces }),
+    ...(clock === undefined ? {} : { clock }),
+    ...(pathReportMs === undefined ? {} : { pathReportMs }),
+    ...(stunKeepFreshMs === undefined ? {} : { stunKeepFreshMs }),
+    ...(punch === undefined ? {} : { punch }),
     log: (line) => logs.push(line),
   })
   t.after(() => engine.stop())
@@ -2841,34 +2847,34 @@ test('Slice 1: onDirectLost arms relay hold and onDirectReady preserves cooldown
   await env.sample(50)
   assert.equal(env.peerOf().path, 'lan')
 
-  // Drop all UDP traffic so keepalive times out -> demoteDirect (30s) then onDirectLost (60s)
+  // Drop all UDP traffic so keepalive times out -> demoteDirect (30s) then onDirectLost (deduplicated, stays at 30s)
+  const dropStart = env.clock.now()
   env.gateB.dropAll = true
   await env.drain(14_000)
   await env.waitLost()
-  const lostAt = env.clock.now()
   assert.equal(env.peerOf().path, 'relay')
 
-  // Restore UDP; onDirectReady fires while hold from onDirectLost is active
+  // Restore UDP; onDirectReady fires while hold from this outage is active
   env.gateB.dropAll = false
   env.gateB.dropFirstPing = true
   env.logs.length = 0
   env.clock.advance(5_000)
   await env.waitReady()
-  assert.equal(env.peerOf().path, 'relay', 'onDirectReady during onDirectLost hold must stay relay')
+  assert.equal(env.peerOf().path, 'relay', 'onDirectReady during active hold must stay relay')
 
   // Good RTT samples before hold expires must NOT promote (onDirectReady must not wipe peerRelayHoldUntil)
-  while (env.clock.now() + KEEPALIVE_MS + 100 < lostAt + 55_000) {
+  while (env.clock.now() + KEEPALIVE_MS + 100 < dropStart + 2 * KEEPALIVE_MS + 29_000) {
     await env.sample(40)
     assert.equal(env.peerOf().path, 'relay', 'must stay relay until hold expires')
   }
 
-  // Advance past hold expiry, then 2 good samples promote back to lan
-  while (env.clock.now() < lostAt + 65_000) {
+  // Advance past 30s hold expiry, then 2 good samples promote back to lan
+  while (env.clock.now() < dropStart + 2 * KEEPALIVE_MS + 32_000) {
     await env.sample(40)
   }
   if (env.peerOf().path !== 'lan') await env.sample(40)
   if (env.peerOf().path !== 'lan') await env.sample(40)
-  assert.equal(env.peerOf().path, 'lan', 'must promote once hold from onDirectLost expires')
+  assert.equal(env.peerOf().path, 'lan', 'must promote once 30s hold expires')
 })
 
 test('Slice 1: directCap() === 0 honors active peerRelayHoldUntil in onDirectReady and onRttSample', async (t) => {
@@ -2881,6 +2887,7 @@ test('Slice 1: directCap() === 0 honors active peerRelayHoldUntil in onDirectRea
   // Induce demoteDirect -> 30s hold, then switch cap to 0 (unlimited)
   await env.sample(2000)
   await env.sample(2000)
+  const demotedAt = env.clock.now()
   assert.equal(env.peerOf().path, 'relay')
   env.capRef.value = 0
 
@@ -2888,11 +2895,10 @@ test('Slice 1: directCap() === 0 honors active peerRelayHoldUntil in onDirectRea
   await env.sample(40)
   assert.equal(env.peerOf().path, 'relay', 'cap=0 must still honor active peerRelayHoldUntil in onRttSample')
 
-  // Trigger onDirectLost + onDirectReady while hold active and cap=0 -> must remain relay
+  // Trigger onDirectLost + onDirectReady while hold active and cap=0 -> must remain relay without double-escalating
   env.gateB.dropAll = true
   await env.drain(14_000)
   await env.waitLost()
-  const lostAt = env.clock.now()
   env.gateB.dropAll = false
   env.gateB.dropFirstPing = true
   env.logs.length = 0
@@ -2900,16 +2906,16 @@ test('Slice 1: directCap() === 0 honors active peerRelayHoldUntil in onDirectRea
   await env.waitReady()
   assert.equal(env.peerOf().path, 'relay', 'onDirectReady with cap=0 during hold must stay relay')
 
-  // Samples while inside 60s hold stay relay; once 60s hold expires, cap=0 promotes immediately on next sample
-  while (env.clock.now() + KEEPALIVE_MS + 100 < lostAt + 55_000) {
+  // Samples while inside 30s hold stay relay; once 30s hold expires, cap=0 promotes immediately on next sample
+  while (env.clock.now() + KEEPALIVE_MS + 100 < demotedAt + 29_000) {
     await env.sample(40)
-    assert.equal(env.peerOf().path, 'relay', 'cap=0 must stay relay during onDirectLost hold')
+    assert.equal(env.peerOf().path, 'relay', 'cap=0 must stay relay during active hold')
   }
-  while (env.clock.now() < lostAt + 65_000) {
+  while (env.clock.now() < demotedAt + 31_000) {
     await env.sample(40)
   }
   if (env.peerOf().path !== 'lan') await env.sample(40)
-  assert.equal(env.peerOf().path, 'lan', 'cap=0 promotes once hold expires')
+  assert.equal(env.peerOf().path, 'lan', 'cap=0 promotes once 30s hold expires')
 })
 
 test('Slice 1: onEncryptedFrame triggers fast-probe when cap <= 0 after cooldown expires', async (t) => {
@@ -4198,4 +4204,260 @@ test('welcome with two peers reads networkInterfaces once when the first read fa
     }
   }
   assert.deepEqual(uncaught, [])
+})
+
+test('syncSelfLanKey: interface change triggers forced STUN probe and re-punches eligible peers while respecting forceRelay', async (t) => {
+  const gateway = await startFakeWsGateway()
+  const listener = await startProbeListener()
+  const peerSock = await openUdp()
+  t.after(async () => {
+    const closing = waitClose(peerSock)
+    peerSock.close()
+    await closing
+    await listener.close()
+    await gateway.close()
+  })
+
+  const peerHellos = []
+  peerSock.on('message', (msg) => {
+    if (msg.length > 0) peerHellos.push(msg)
+  })
+
+  const peer = generatePeerIdentity()
+  const peerEndpoint = endpointOf(peerSock)
+  let currentLanIp = '192.0.2.10'
+  const readNets = () => ({
+    lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    en0: [{ address: currentLanIp, netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: `${currentLanIp}/24` }],
+  })
+
+  const clock = manualClock()
+  gateway.welcome = authorizedWelcome({
+    continuityId: CONTINUITY_ID,
+    stun: { primaryPort: listener.port, altPort: null },
+    peers: [{
+      nodeId: peer.nodeId,
+      publicKeyHex: peer.publicKeyHex,
+      name: 'remote-peer',
+      lanEndpoints: [peerEndpoint],
+      reflexiveEndpoint: null,
+      connSeq: 1,
+    }],
+  })
+  const node = await startBareNode(t, gateway, {
+    clock,
+    networkInterfaces: readNets,
+    relayPool: fakePool(),
+    punch: { punchRounds: 1, punchWindowMs: 400, reprobeInitialDelaysMs: [60_000, 120_000], reprobeIntervalMs: 60_000 },
+  })
+  await waitFor(() => node.engine.status().gatewayState === 'authorized', 'authorized')
+  await waitFor(() => listener.packets.length >= 1, 'initial STUN probe sent')
+  await waitFor(() => peerHellos.length >= 1, 'initial punch HELLO sent')
+
+  // Expire initial punch window so peer transitions to fallback state
+  clock.advance(500)
+  await waitFor(() => node.engine.status().peers[0]?.path === 'relay', 'peer fell back to relay')
+
+  const stunBefore = listener.packets.length
+  const hellosBefore = peerHellos.length
+  currentLanIp = '192.0.2.20'
+  // addressWatch polls every 500ms and calls syncSelfLanKey(nets)
+  await waitFor(() => listener.packets.length > stunBefore, 'forced STUN probe sent on interface change')
+  await waitFor(() => peerHellos.length > hellosBefore, 'beginPunch re-sent HELLO on interface change')
+
+  // Under forceRelay, interface changes must not send STUN probes or punch HELLOs
+  gateway.send({ type: 'network-updated', networkId: node.networkId, forceRelay: true })
+  await waitFor(() => node.engine.status().forceRelay === true, 'forceRelay enabled')
+  const stunUnderForceRelay = listener.packets.length
+  const hellosUnderForceRelay = peerHellos.length
+  currentLanIp = '192.0.2.30'
+  await sleep(700)
+  assert.equal(listener.packets.length, stunUnderForceRelay, 'forceRelay skips STUN probe on interface change')
+  assert.equal(peerHellos.length, hellosUnderForceRelay, 'forceRelay skips beginPunch on interface change')
+})
+
+test('armPathReport: refreshes STUN on stunKeepFreshMs for idle and LAN-only nodes and skips under forceRelay', async (t) => {
+  // Part 1: idle node (0 eligible peers) with verified natType='cone'
+  {
+    const gateway = await startFakeWsGateway()
+    const listener = await startProbeListener()
+    t.after(async () => { await listener.close(); await gateway.close() })
+
+    const clock = manualClock()
+    gateway.welcome = authorizedWelcome({ stun: { primaryPort: listener.port, altPort: null } })
+    const node = await startBareNode(t, gateway, {
+      clock,
+      pathReportMs: 15_000,
+      stunKeepFreshMs: 60_000,
+    })
+    await waitFor(() => node.engine.status().gatewayState === 'authorized', 'idle authorized')
+    await waitFor(() => listener.packets.length >= 1, 'initial STUN probe')
+    gateway.send({ type: 'nat-updated', natType: 'cone', reflexiveEndpoint: '203.0.113.10:40000' })
+    await waitFor(() => node.engine.status().natType === 'cone', 'natType verified cone')
+
+    // 15s, 30s, 45s ticks must not send keep-fresh yet
+    clock.advance(45_000)
+    await sleep(30)
+    assert.equal(listener.packets.length, 1, 'idle node waits until stunKeepFreshMs before refreshing')
+
+    // 60s tick triggers periodic WAN STUN keep-fresh
+    clock.advance(15_000)
+    await waitFor(() => listener.packets.length === 2, 'idle node sends keep-fresh STUN at 60s')
+
+    // Another 60s triggers the next keep-fresh probe
+    clock.advance(60_000)
+    await waitFor(() => listener.packets.length === 3, 'idle node sends second keep-fresh STUN at 120s')
+
+    // forceRelay suppresses keep-fresh probes
+    gateway.send({ type: 'network-updated', networkId: node.networkId, forceRelay: true })
+    await waitFor(() => node.engine.status().forceRelay === true, 'forceRelay enabled')
+    clock.advance(120_000)
+    await sleep(30)
+    assert.equal(listener.packets.length, 3, 'forceRelay suppresses keep-fresh STUN')
+  }
+
+  // Part 2: LAN-only node (single eligible peer on direct LAN)
+  {
+    const listener = await startProbeListener()
+    t.after(() => listener.close())
+    const env = await buildRttPair(t, {
+      cap: 300,
+      engineOptions: {
+        udpProbe: { primaryPort: listener.port },
+        pathReportMs: 15_000,
+        stunKeepFreshMs: 60_000,
+        stunProbeTimeoutMs: 120,
+      },
+    })
+    await env.waitReady()
+    await env.sample(40)
+    await env.sample(40)
+    assert.equal(env.peerOf().path, 'lan', 'peer is direct LAN')
+    await waitFor(() => listener.packets.length >= 1, 'initial STUN probe')
+    env.gateway.send({ type: 'nat-updated', natType: 'cone', reflexiveEndpoint: '203.0.113.11:40001' })
+    await waitFor(() => env.engine.status().natType === 'cone', 'natType verified cone')
+
+    const countBefore = listener.packets.length
+    // Advance past 60s keep-fresh boundary while keeping LAN keepalives healthy
+    const start = env.clock.now()
+    while (env.clock.now() - start < 65_000) {
+      await env.sample(40)
+    }
+    assert.equal(env.peerOf().path, 'lan', 'peer remained direct LAN')
+    await waitFor(() => listener.packets.length > countBefore, 'LAN-only node sends periodic STUN keep-fresh')
+  }
+})
+
+test('onDirectLost: triggers immediate forced STUN probe without waiting for pathReportMs', async (t) => {
+  const listener = await startProbeListener()
+  t.after(() => listener.close())
+  const env = await buildRttPair(t, {
+    cap: 300,
+    engineOptions: {
+      udpProbe: { primaryPort: listener.port },
+      pathReportMs: 120_000,
+      stunKeepFreshMs: 120_000,
+      stunProbeTimeoutMs: 120,
+    },
+  })
+  await env.waitReady()
+  await env.sample(40)
+  await env.sample(40)
+  assert.equal(env.peerOf().path, 'lan')
+  await waitFor(() => listener.packets.length >= 1, 'initial STUN probe')
+
+  const beforeLost = listener.packets.length
+  env.gateB.dropAll = true
+  await env.drain(14_000)
+  await env.waitLost()
+  assert.equal(env.peerOf().path, 'relay')
+  // Clock has only moved ~21s total, well before pathReportMs (120s), yet STUN probe fires immediately
+  await waitFor(() => listener.packets.length > beforeLost, 'onDirectLost immediately triggers forced STUN probe')
+})
+
+test('single 15s outage escalates relayHoldStep once (30s) instead of twice (60s); second outage escalates to 60s', async (t) => {
+  const env = await buildRttPair(t, { cap: 300 })
+  await env.waitReady()
+  await env.sample(40)
+  await env.sample(40)
+  assert.equal(env.peerOf().path, 'lan')
+
+  // First 15s outage: 2 missed pings -> demoteDirect (step 0 -> 1, 30s hold), then onDirectLost (must NOT escalate to 60s)
+  const outage1Start = env.clock.now()
+  env.gateB.dropAll = true
+  await env.drain(14_000)
+  await env.waitLost()
+  assert.equal(env.peerOf().path, 'relay')
+
+  // Restore UDP; peer must stay relay during the 30s hold, then recover well before 60s
+  env.gateB.dropAll = false
+  env.gateB.dropFirstPing = true
+  env.logs.length = 0
+  env.clock.advance(5_000)
+  await env.waitReady()
+  assert.equal(env.peerOf().path, 'relay')
+
+  while (env.clock.now() + KEEPALIVE_MS + 100 < outage1Start + 2 * KEEPALIVE_MS + 29_000) {
+    await env.sample(40)
+    assert.equal(env.peerOf().path, 'relay', 'must stay relay during 30s base hold')
+  }
+  while (env.clock.now() < outage1Start + 2 * KEEPALIVE_MS + 32_000) {
+    await env.sample(40)
+  }
+  if (env.peerOf().path !== 'lan') await env.sample(40)
+  if (env.peerOf().path !== 'lan') await env.sample(40)
+  assert.equal(env.peerOf().path, 'lan', 'must recover after single 30s hold, not 60s')
+
+  // Second distinct outage before 120s stable reset -> step 1 -> 2, 60s hold
+  await env.sample(2000)
+  await env.sample(2000)
+  const outage2DemoteAt = env.clock.now()
+  assert.equal(env.peerOf().path, 'relay')
+  while (env.clock.now() + KEEPALIVE_MS + 100 < outage2DemoteAt + 59_000) {
+    await env.sample(40)
+    assert.equal(env.peerOf().path, 'relay', 'second outage must hold for 60s (step 1)')
+  }
+  while (env.clock.now() < outage2DemoteAt + 61_000) {
+    await env.sample(40)
+  }
+  if (env.peerOf().path !== 'lan') await env.sample(40)
+  if (env.peerOf().path !== 'lan') await env.sample(40)
+  assert.equal(env.peerOf().path, 'lan', 'second outage recovers after 60s hold')
+})
+
+test('reprobePunch clears active peerRelayHoldUntil and relayHoldStep so healthy RTT samples promote immediately', async (t) => {
+  const env = await buildRttPair(t, { cap: 300 })
+  await env.waitReady()
+  await env.sample(40)
+  await env.sample(40)
+  assert.equal(env.peerOf().path, 'lan')
+
+  // Demote to relay (30s hold active, relayHoldStep = 1)
+  await env.sample(2000)
+  await env.sample(2000)
+  const demotedAt = env.clock.now()
+  assert.equal(env.peerOf().path, 'relay')
+
+  // Healthy sample while hold is active stays on relay
+  await env.sample(40)
+  assert.equal(env.peerOf().path, 'relay', 'healthy sample stays relay while hold is active')
+
+  // Manual reprobePunch resets peerRelayHoldUntil, relayHoldStep, and directGoodStreak
+  env.engine.reprobePunch()
+  await env.sample(40)
+  await env.sample(40)
+  assert.ok(env.clock.now() < demotedAt + 25_000, 'promoted well before original 30s hold would expire')
+  assert.equal(env.peerOf().path, 'lan', 'reprobePunch allows immediate promotion on healthy RTT samples')
+
+  // Because relayHoldStep was reset to 0, a subsequent demotion starts back at 30s base hold (not 60s)
+  await env.sample(2000)
+  await env.sample(2000)
+  const redemotedAt = env.clock.now()
+  assert.equal(env.peerOf().path, 'relay')
+  while (env.clock.now() < redemotedAt + 31_000) {
+    await env.sample(40)
+  }
+  if (env.peerOf().path !== 'lan') await env.sample(40)
+  if (env.peerOf().path !== 'lan') await env.sample(40)
+  assert.equal(env.peerOf().path, 'lan', 'relayHoldStep reset to 0 after reprobePunch')
 })

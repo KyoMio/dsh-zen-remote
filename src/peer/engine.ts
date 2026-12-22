@@ -145,6 +145,7 @@ export interface PeerEngineOptions {
   udpProbe?: { primaryPort: number; altPort?: number } | null
   punch?: PeerEnginePunchTimings
   pathReportMs?: number
+  stunKeepFreshMs?: number
   stunProbeTimeoutMs?: number
   leaveTimeoutMs?: number
   wsReconnectBaseMs?: number
@@ -261,6 +262,7 @@ const PEER_RELAY_HOLD_MS = 30_000
 const PEER_RELAY_HOLD_MAX_MS = 300_000
 const DIRECT_STABLE_RESET_MS = 120_000
 const EDGE_HEALTH_INTERVAL_MS = 1_500
+const STUN_KEEP_FRESH_MS = 60_000
 
 const canonicalEndpoints = (lan: string[], reflexive: string | null): string => {
   const set = new Set<string>()
@@ -439,6 +441,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   }
   const stateFile = options.stateFile
   const pathReportMs = options.pathReportMs ?? 15_000
+  const stunKeepFreshMs = options.stunKeepFreshMs ?? STUN_KEEP_FRESH_MS
   const wsBase = options.wsReconnectBaseMs ?? 1_000
   const wsMax = options.wsReconnectMaxMs ?? 30_000
   const wsAuthTimeoutMs = options.wsAuthTimeoutMs ?? 10_000
@@ -459,6 +462,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let connEpoch = 0
   let stunProbedAtEpoch = -1
   let nextStunRefreshAt = 0
+  let nextStunKeepFreshAt = 0
   let ws: WsClient | null = null
   let wsAttempt = 0
   let wsReconnectTimer: unknown = null
@@ -671,7 +675,20 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       selfLanReanchorEpoch += 1
       if (edgeRelayEnabled && gatewayState === 'authorized') edgeRelay.refresh()
       if (gatewayState === 'authorized' && !forceRelayFromGateway && cur !== '') {
-        runStunProbeOnce(lastWelcomeStun)
+        const edge = edgeRelayEnabled ? edgeRelay.stunRoute : null
+        runStunProbeOnce(edge === null ? lastWelcomeStun : edge.stun, edge ?? undefined, true)
+        for (const member of members.values()) {
+          if (member.state !== 'eligible') continue
+          if (member.lastLanEndpoints.length === 0 && member.lastReflexive === null) continue
+          try {
+            punch.beginPunch({
+              peerNodeId: member.nodeId,
+              peerPublicKeyHex: member.publicKeyHex,
+              lanEndpoints: member.lastLanEndpoints,
+              ...(member.lastReflexive !== null ? { reflexiveEndpoint: member.lastReflexive } : {}),
+            } satisfies PunchPeerInfo)
+          } catch {}
+        }
       }
       return true
     }
@@ -1498,6 +1515,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     const net = readPeerNetwork(stateFile)
     if (net === undefined) return
     nextStunRefreshAt = clock.now() + Math.max(15_000, options.stunProbeTimeoutMs ?? 2000)
+    nextStunKeepFreshAt = clock.now() + Math.max(stunKeepFreshMs, options.stunProbeTimeoutMs ?? 2000)
     let hostname = '127.0.0.1'
     try {
       hostname = new URL(edge?.origin ?? net.gatewayHttpOrigin).hostname
@@ -1586,10 +1604,16 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       pathReportTimer = null
       sendPathReport()
       if (!stopped && gatewayState === 'authorized') {
-        if (!forceRelayFromGateway && clock.now() >= nextStunRefreshAt &&
-            (natType === null || natType === 'unknown' || [...members.values()].some(member => member.state === 'eligible' && !member.directActive))) {
-          const edge = edgeRelayEnabled ? edgeRelay.stunRoute : null
-          runStunProbeOnce(edge === null ? lastWelcomeStun : edge.stun, edge ?? undefined, true)
+        if (!forceRelayFromGateway) {
+          const now = clock.now()
+          const needsUrgentRefresh =
+            natType === null ||
+            natType === 'unknown' ||
+            [...members.values()].some((member) => member.state === 'eligible' && !member.directActive)
+          if (needsUrgentRefresh ? now >= nextStunRefreshAt : now >= nextStunKeepFreshAt) {
+            const edge = edgeRelayEnabled ? edgeRelay.stunRoute : null
+            runStunProbeOnce(edge === null ? lastWelcomeStun : edge.stun, edge ?? undefined, true)
+          }
         }
         pathReportTimer = clock.setTimeout(tick, pathReportMs)
       }
@@ -1724,6 +1748,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
   const armRelayHold = (member: MemberRec): void => {
     const now = clock.now()
+    if (!member.directActive && now < member.peerRelayHoldUntil) return
     if (member.directActive && member.directPromotedAt > 0 && now - member.directPromotedAt >= DIRECT_STABLE_RESET_MS) {
       member.relayHoldStep = 0
     }
@@ -1849,6 +1874,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     member.directActive = false
     member.directMissedPings = 0
     schedulePathReport()
+    if (!stopped && gatewayState === 'authorized' && !forceRelayFromGateway) {
+      const edge = edgeRelayEnabled ? edgeRelay.stunRoute : null
+      runStunProbeOnce(edge === null ? lastWelcomeStun : edge.stun, edge ?? undefined, true)
+    }
   }
 
   const buildPunch = (): PeerPunchManager | null => {
@@ -2057,6 +2086,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     // 走到 close 回调里的换代（ws !== client 早退）——这里必须自己换代，
     // 换网/leave 之后在途探测的迟到结果才不会写进新会话。
     connEpoch += 1
+    nextStunRefreshAt = 0
+    nextStunKeepFreshAt = 0
     natType = null
     maxPeers = null
     deniedReason = null
@@ -2276,6 +2307,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (punch === null) return
       for (const member of members.values()) {
         if (member.state !== 'eligible') continue
+        member.peerRelayHoldUntil = 0
+        member.relayHoldStep = 0
+        member.directGoodStreak = 0
         try {
           punch.beginPunch({
             peerNodeId: member.nodeId,
