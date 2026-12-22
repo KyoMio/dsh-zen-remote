@@ -756,8 +756,15 @@ export function createAdminHandler(options: AdminHandlerOptions): AdminHandler {
           }
           const store: ShareStore = options.store
           if (action === 'unshare-all') {
-            for (const entry of store.list()) store.unshare(entry.sessionId, 'manual')
+            store.unshareAll('manual')
             sharesCoordinator.invalidateSummaryList()
+            if (store.getLastWriteError?.() !== undefined) {
+              responseJson(res, 500, {
+                ok: false,
+                error: { code: 'persist-failed', message: 'The shares table could not be persisted' },
+              })
+              return
+            }
             responseJson(res, 200, { ok: true })
             return
           }

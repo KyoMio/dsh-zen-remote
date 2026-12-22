@@ -669,8 +669,15 @@ test('mergeSessionList: parentSessionId is virtualized with the row (CP4) — th
  */
 const workspaceClient = (() => {
   let mod
+  const hadWindow = Object.prototype.hasOwnProperty.call(global, 'window')
+  const prevWindow = global.window
   global.window = { __ModuleLoader__: { load: ({ factory }) => { mod = factory(() => ({ isRemoteFailure: () => true, Service: class {}, RemoteSnapshotStream: class {} })) } } }
-  require(require.resolve('@deepseek-ai/dsh-api-workspace-controller/client'))
+  try {
+    require(require.resolve('@deepseek-ai/dsh-api-workspace-controller/client'))
+  } finally {
+    if (hadWindow) global.window = prevWindow
+    else delete global.window
+  }
   if (typeof mod?.ClientWorkspaceModel !== 'function') {
     throw new Error('dsh-api-workspace-controller/client did not export ClientWorkspaceModel')
   }
