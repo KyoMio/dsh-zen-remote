@@ -207,7 +207,7 @@ test('gateway: strips upstream apple/mobile PWA meta and touch-icon links and av
   assert.ok(!/href="\/apple-touch-icon\.png"/i.test(page.body), 'strips duplicate upstream apple-touch-icon')
   assert.ok(page.body.includes('<meta name="mobile-web-app-capable" content="yes">'))
   assert.ok(page.body.includes('<meta name="apple-mobile-web-app-title" content="Zen Remote">'))
-  assert.ok(page.body.includes('<link rel="apple-touch-icon" href="/pwa/icons/icon-192.png">'))
+  assert.ok(page.body.includes('<link rel="apple-touch-icon" href="/pwa/icons/icon-maskable-192.png">'))
 })
 
 test('gateway: injects manifest link, PWA bootstrap & app.css into HTML (local)', async () => {

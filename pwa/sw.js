@@ -41,6 +41,7 @@ const SHELL_PATHS = new Set([
   '/pwa/icons/icon-192.png',
   '/pwa/icons/icon-512.png',
   '/pwa/icons/icon-maskable.svg',
+  '/pwa/icons/icon-maskable-192.png',
   '/pwa/icons/icon-maskable-512.png',
   OFFLINE_PATH
 ])

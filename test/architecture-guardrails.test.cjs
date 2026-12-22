@@ -8,6 +8,7 @@ const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
 const { pathToFileURL } = require('node:url')
+const zlib = require('node:zlib')
 const ts = require('typescript')
 const { request } = require('./util.cjs')
 
@@ -4371,5 +4372,199 @@ test('⑳ network interface enumeration goes through src/network-interfaces.ts (
     offenders,
     [],
     '发现绕过 src/network-interfaces.ts 的裸 networkInterfaces 调用：\n  ' + offenders.join('\n  '),
+  )
+})
+
+// ---------------------------------------------------------------------------
+// ㉑ PWA 192px 图标与快捷方式护栏：manifest 拆分 192px any/maskable 图标、
+//    快捷方式使用 PNG 图标、icon-maskable-192.png 为无透明像素的 #3D5CFF 实底 PNG、
+//    且 lan-gate-server.cjs 的 APPLE_TOUCH 指向 icon-maskable-192.png。
+// ---------------------------------------------------------------------------
+function paethPredictor(a, b, c) {
+  const p = a + b - c
+  const pa = Math.abs(p - a)
+  const pb = Math.abs(p - b)
+  const pc = Math.abs(p - c)
+  if (pa <= pb && pa <= pc) return a
+  if (pb <= pc) return b
+  return c
+}
+
+function inspectPngOpacity(buf) {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+  if (!Buffer.isBuffer(buf) || buf.length < 33 || !buf.subarray(0, 8).equals(sig)) {
+    return { error: 'invalid PNG signature' }
+  }
+  let offset = 8
+  let width = 0
+  let height = 0
+  let bitDepth = 0
+  let colorType = -1
+  let interlace = 0
+  let hasTrns = false
+  const idatChunks = []
+  while (offset + 12 <= buf.length) {
+    const length = buf.readUInt32BE(offset)
+    const type = buf.subarray(offset + 4, offset + 8).toString('ascii')
+    const dataStart = offset + 8
+    const dataEnd = dataStart + length
+    if (dataEnd + 4 > buf.length) return { error: `truncated PNG chunk ${type}` }
+    const data = buf.subarray(dataStart, dataEnd)
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0)
+      height = data.readUInt32BE(4)
+      bitDepth = data[8]
+      colorType = data[9]
+      interlace = data[12]
+    } else if (type === 'tRNS') {
+      hasTrns = true
+    } else if (type === 'IDAT') {
+      idatChunks.push(data)
+    } else if (type === 'IEND') {
+      break
+    }
+    offset = dataEnd + 4
+  }
+  if (width <= 0 || height <= 0 || bitDepth !== 8 || interlace !== 0 || (colorType !== 2 && colorType !== 6)) {
+    return { error: `unsupported PNG format (${width}x${height} depth=${bitDepth} colorType=${colorType} interlace=${interlace})` }
+  }
+  const bpp = colorType === 6 ? 4 : 3
+  const stride = width * bpp
+  const raw = zlib.inflateSync(Buffer.concat(idatChunks))
+  if (raw.length < height * (stride + 1)) {
+    return { error: 'truncated PNG image data' }
+  }
+  const pixels = Buffer.alloc(height * stride)
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * (stride + 1)
+    const filter = raw[rowStart]
+    const dstStart = y * stride
+    for (let x = 0; x < stride; x++) {
+      const filt = raw[rowStart + 1 + x]
+      const a = x >= bpp ? pixels[dstStart + x - bpp] : 0
+      const b = y > 0 ? pixels[dstStart - stride + x] : 0
+      const c = x >= bpp && y > 0 ? pixels[dstStart - stride + x - bpp] : 0
+      let val = filt
+      if (filter === 1) val = (filt + a) & 0xff
+      else if (filter === 2) val = (filt + b) & 0xff
+      else if (filter === 3) val = (filt + ((a + b) >> 1)) & 0xff
+      else if (filter === 4) val = (filt + paethPredictor(a, b, c)) & 0xff
+      else if (filter !== 0) return { error: `unknown PNG filter ${filter}` }
+      pixels[dstStart + x] = val
+    }
+  }
+  let transparentPixels = hasTrns ? width * height : 0
+  if (colorType === 6) {
+    transparentPixels = 0
+    for (let i = 3; i < pixels.length; i += 4) {
+      if (pixels[i] < 255) transparentPixels++
+    }
+  }
+  const pixelAt = (px, py) => {
+    const i = (py * width + px) * bpp
+    return [pixels[i], pixels[i + 1], pixels[i + 2], bpp === 4 ? pixels[i + 3] : 255]
+  }
+  return {
+    width,
+    height,
+    transparentPixels,
+    corners: [
+      pixelAt(0, 0),
+      pixelAt(width - 1, 0),
+      pixelAt(0, height - 1),
+      pixelAt(width - 1, height - 1),
+    ],
+  }
+}
+
+function scanPwaIconManifestInvariants({ manifest, lanGateText, maskable192Png }) {
+  const offenders = []
+  const icons = Array.isArray(manifest?.icons) ? manifest.icons : []
+  const any192 = icons.find((i) => i.src === '/pwa/icons/icon-192.png' && i.sizes === '192x192')
+  if (!any192 || any192.purpose !== 'any') {
+    offenders.push(`pwa/manifest.json icon-192.png 必须声明 purpose="any"（当前：${JSON.stringify(any192?.purpose ?? null)}）`)
+  }
+  const maskable192 = icons.find((i) => i.src === '/pwa/icons/icon-maskable-192.png' && i.sizes === '192x192')
+  if (!maskable192 || maskable192.purpose !== 'maskable' || maskable192.type !== 'image/png') {
+    offenders.push('pwa/manifest.json 缺少独立的 192x192 maskable PNG 图标 (/pwa/icons/icon-maskable-192.png)')
+  }
+  const combined192 = icons.find((i) => i.sizes === '192x192' && typeof i.purpose === 'string' && /\bany\b/.test(i.purpose) && /\bmaskable\b/.test(i.purpose))
+  if (combined192) {
+    offenders.push(`pwa/manifest.json 禁止将 192x192 图标合并声明为 "${combined192.purpose}"`)
+  }
+
+  const shortcuts = Array.isArray(manifest?.shortcuts) ? manifest.shortcuts : []
+  if (shortcuts.length === 0) {
+    offenders.push('pwa/manifest.json 缺少 shortcuts 定义')
+  }
+  for (const sc of shortcuts) {
+    const scIcons = Array.isArray(sc?.icons) ? sc.icons : []
+    const hasPng192 = scIcons.some((i) => i.src === '/pwa/icons/icon-192.png' && i.sizes === '192x192' && i.type === 'image/png')
+    const hasSvg = scIcons.some((i) => i.type === 'image/svg+xml' || String(i.src || '').endsWith('.svg'))
+    if (!hasPng192 || hasSvg) {
+      offenders.push(`pwa/manifest.json shortcut "${sc?.name ?? ''}" 必须使用 192x192 PNG 图标而非 SVG`)
+    }
+  }
+
+  const appleTouchMatch = /const APPLE_TOUCH\s*=\s*'([^']+)'/.exec(lanGateText)
+  if (!appleTouchMatch || !appleTouchMatch[1].includes('href="/pwa/icons/icon-maskable-192.png"')) {
+    offenders.push('lan-gate-server.cjs APPLE_TOUCH 必须指向 /pwa/icons/icon-maskable-192.png')
+  }
+
+  const pngInfo = inspectPngOpacity(maskable192Png)
+  if (pngInfo.error) {
+    offenders.push(`pwa/icons/icon-maskable-192.png 解析失败：${pngInfo.error}`)
+  } else {
+    if (pngInfo.width !== 192 || pngInfo.height !== 192) {
+      offenders.push(`pwa/icons/icon-maskable-192.png 尺寸必须为 192x192（实际：${pngInfo.width}x${pngInfo.height}）`)
+    }
+    if (pngInfo.transparentPixels !== 0) {
+      offenders.push(`pwa/icons/icon-maskable-192.png 不得包含透明像素（实际：${pngInfo.transparentPixels}）`)
+    }
+    const allBrandBlue = pngInfo.corners.every(([r, g, b, a]) => r === 61 && g === 92 && b === 255 && a === 255)
+    if (!allBrandBlue) {
+      offenders.push(`pwa/icons/icon-maskable-192.png 四角必须为不透明 #3D5CFF（实际：${JSON.stringify(pngInfo.corners)}）`)
+    }
+  }
+
+  return offenders
+}
+
+test('㉑ PWA 192px any/maskable icons, PNG shortcut icon, opaque maskable asset, and APPLE_TOUCH invariants', () => {
+  const realManifest = JSON.parse(read('pwa/manifest.json'))
+  const realLanGate = read('lan-gate-server.cjs')
+  const realMaskable192 = fs.readFileSync(path.join(root, 'pwa', 'icons', 'icon-maskable-192.png'))
+  const realAny192 = fs.readFileSync(path.join(root, 'pwa', 'icons', 'icon-192.png'))
+
+  // Negative proofs: combined "any maskable", SVG shortcut, old APPLE_TOUCH, and transparent icon-192.png
+  const badManifest = structuredClone(realManifest)
+  badManifest.shortcuts[0].icons = [{ src: '/pwa/icons/icon.svg', sizes: 'any', type: 'image/svg+xml' }]
+  badManifest.icons = badManifest.icons
+    .filter((i) => i.src !== '/pwa/icons/icon-maskable-192.png')
+    .map((i) => (i.src === '/pwa/icons/icon-192.png' ? { ...i, purpose: 'any maskable' } : i))
+  const badLanGate = realLanGate.replace(
+    "const APPLE_TOUCH = '<link rel=\"apple-touch-icon\" href=\"/pwa/icons/icon-maskable-192.png\">'",
+    "const APPLE_TOUCH = '<link rel=\"apple-touch-icon\" href=\"/pwa/icons/icon-192.png\">'",
+  )
+  const negOffenders = scanPwaIconManifestInvariants({
+    manifest: badManifest,
+    lanGateText: badLanGate,
+    maskable192Png: realAny192,
+  })
+  assert.ok(negOffenders.some((m) => m.includes('purpose="any"')), `missed any purpose regression: ${JSON.stringify(negOffenders)}`)
+  assert.ok(negOffenders.some((m) => m.includes('icon-maskable-192.png') && m.includes('manifest.json')), `missed missing maskable 192: ${JSON.stringify(negOffenders)}`)
+  assert.ok(negOffenders.some((m) => m.includes('shortcut')), `missed SVG shortcut regression: ${JSON.stringify(negOffenders)}`)
+  assert.ok(negOffenders.some((m) => m.includes('APPLE_TOUCH')), `missed APPLE_TOUCH regression: ${JSON.stringify(negOffenders)}`)
+  assert.ok(negOffenders.some((m) => m.includes('透明像素')), `missed transparent pixel regression: ${JSON.stringify(negOffenders)}`)
+
+  const offenders = scanPwaIconManifestInvariants({
+    manifest: realManifest,
+    lanGateText: realLanGate,
+    maskable192Png: realMaskable192,
+  })
+  assert.deepEqual(
+    offenders,
+    [],
+    `PWA 图标与 manifest 护栏失败（命中：${offenders[0] ?? ''}）。`,
   )
 })
