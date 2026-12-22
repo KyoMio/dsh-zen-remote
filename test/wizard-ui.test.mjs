@@ -61,6 +61,22 @@ import { derivePeerStatusView } from '../src/client-data/settings-form.ts'
 import { registerGatewayWizard, WIZARD_BUNDLE_KEY } from '../src/client/wizard/register-wizard.ts'
 import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
 
+const CLIENT_BUNDLE = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+const COMPONENT_FACTORY_CACHE = new Map()
+
+function getComponentBundleFactory(entry) {
+  let factory = COMPONENT_FACTORY_CACHE.get(entry)
+  if (!factory) {
+    const patched = CLIENT_BUNDLE.replace(
+      '__modules["client/index.js"](__localRequire, module, module.exports);',
+      `return __localRequire(${JSON.stringify(entry)});`,
+    )
+    factory = new Function('window', patched)
+    COMPONENT_FACTORY_CACHE.set(entry, factory)
+  }
+  return factory
+}
+
 test('official Step 1 renders dynamic OFFICIAL_GATEWAY OAuth links without hardcoded host literals', () => {
   const pairing = readFileSync(new URL('../src/client/wizard/PeerOAuthPairing.tsx', import.meta.url), 'utf8')
   assert.match(pairing, /OFFICIAL_GATEWAY \+ '\/signin\?mode=signup'/)
@@ -139,7 +155,7 @@ test('the rejoin and self-hosted result back actions return to peer configuratio
 
 test('PeerOAuthPairing does not kick joining or online back to select when initial props update during GatewayWizard polling', async (t) => {
   const savedFetch = globalThis.fetch
-  const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
+  const bundle = CLIENT_BUNDLE
   const patched = bundle.replace(
     '__modules["client/index.js"](__localRequire, module, module.exports);',
     'return __localRequire("./client/wizard/PeerOAuthPairing.js");',
@@ -1269,13 +1285,8 @@ test('wizard consolidates secondary switches into Advanced Options modal and avo
     },
   }
 
-  const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    'return __localRequire("./client/wizard/GatewayWizard.js");',
-  )
   let mod
-  new Function('window', patched)({
+  getComponentBundleFactory('./client/wizard/GatewayWizard.js')({
     __ModuleLoader__: {
       load(reg) {
         mod = reg.factory((id) => stubs[id] ?? {})
@@ -1525,13 +1536,8 @@ function createComponentHarness(t, opts) {
     },
   }
 
-  const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    `return __localRequire(${JSON.stringify(opts.entry)});`,
-  )
   let mod
-  new Function('window', patched)({
+  getComponentBundleFactory(opts.entry)({
     __ModuleLoader__: {
       load(reg) {
         mod = reg.factory((id) => stubs[id] ?? {})
@@ -1577,10 +1583,15 @@ function createComponentHarness(t, opts) {
       }
     }
   }
+  const flushAsync = async () => {
+    await Promise.resolve()
+    await new Promise((resolve) => setImmediate(resolve))
+    await Promise.resolve()
+  }
   const settle = async () => {
     for (let tick = 0; tick < 14; tick++) {
       renderCycle()
-      await new Promise((resolve) => setTimeout(resolve, 15))
+      await flushAsync()
       if (!dirty) break
     }
     renderCycle()
@@ -3117,6 +3128,11 @@ test('registerGatewayWizard saveRowFields rejects on mutate=false; GatewayWizard
       }, { interval: 15 })
 
       await sw.props.onChange(true)
+      await t.waitFor(() => {
+        hw.renderCycle()
+        const currentSw = hw.collectNodes(hw.getTree(), (n) => n.type === hw.SwitchStub && n.props.label === 'settings.telemetry.toggle')[0]
+        assert.equal(currentSw.props.disabled, false)
+      }, { interval: 15 })
       await hw.settle()
       await fake.advanceBy(1_000)
       assert.equal(stateStoreMod.readTelemetryState(stateFile).telemetryPrompted, true)

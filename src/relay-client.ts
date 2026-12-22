@@ -1605,12 +1605,19 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   /**
    * Send one authenticated `GET /ping` — the independent
    * health confirmation a restored link needs when no business traffic is
-   * flowing. Never throws, never moves `state`, de-duplicated in flight.
+   * flowing. Never throws, never moves `state`, de-duplicated in flight
+   * within one credential epoch; a credentials change or stop voids the slot.
    */
   let healthProbeInFlight: Promise<boolean> | undefined
+  let healthProbeEpoch = 0
+  const invalidateHealthProbe = (): void => {
+    healthProbeEpoch += 1
+    healthProbeInFlight = undefined
+  }
   async function probeHealth(): Promise<boolean> {
     if (healthProbeInFlight !== undefined) return healthProbeInFlight
-    const attempt = (async (): Promise<boolean> => {
+    const epoch = healthProbeEpoch
+    const pending = (async (): Promise<boolean> => {
       let creds: { url: string, token: string }
       try {
         creds = requireCredentials()
@@ -1630,18 +1637,18 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
           redirect: 'manual',
           signal: ac.signal,
         })
-        return response.ok
+        return healthProbeEpoch === epoch && response.ok
       } catch {
         return false
       } finally {
         clearTimeout(timer)
       }
     })()
-    healthProbeInFlight = attempt
+    healthProbeInFlight = pending
     try {
-      return await attempt
+      return await pending
     } finally {
-      if (healthProbeInFlight === attempt) healthProbeInFlight = undefined
+      if (healthProbeInFlight === pending) healthProbeInFlight = undefined
     }
   }
 
@@ -1673,6 +1680,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     const digest = creds === undefined ? undefined : relayCredentialsDigest(creds.url, creds.token)
     if (digest === credentialsDigest) return
     credentialsDigest = digest
+    invalidateHealthProbe()
     snapshotUnsupported = false
     previewCache.clear()
     // Same invalidation rule as setState's unpaired/revoked branch: a
@@ -1701,6 +1709,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
 
   function stop(): void {
     stopped = true
+    invalidateHealthProbe()
     previewCache.clear()
     cancelRetry()
     if (infoTimer !== undefined) {

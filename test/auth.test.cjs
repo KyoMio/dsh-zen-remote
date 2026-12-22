@@ -33,6 +33,17 @@ async function boot(extraEnv) {
   return { port, targetPort, target, gw, stop: () => stopAll(target, gw.child) }
 }
 
+/** Register cleanups in creation order and run them in reverse at test end,
+ * so a rejected `gw.ready` still stops the gateway and target before the
+ * throwaway home directory is removed. */
+function trackCleanup(t) {
+  const steps = []
+  t.after(async () => {
+    while (steps.length > 0) await steps.pop()()
+  })
+  return (step) => { steps.push(step) }
+}
+
 test('gate pages follow Accept-Language, and LAN_GATE_LANG pins them', async () => {
   const zh = await request(SHARED_PORT, { path: '/', headers: { ...REMOTE_HEADERS, 'accept-language': 'zh-CN,zh;q=0.9' } })
   assert.ok(zh.body.includes('设备配对') && zh.body.includes('lang="zh-CN"'), 'a Chinese browser gets the Chinese pairing page')
@@ -174,39 +185,37 @@ test('rate limit hits unpaired clients only', async () => {
   } finally { await stop() }
 })
 
-test('lan-gate.config.json configures the gateway (env absent)', async () => {
+test('lan-gate.config.json configures the gateway (env absent)', async (t) => {
+  const cleanup = trackCleanup(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mobile-pwa-test-'))
+  cleanup(() => fs.rmSync(home, { recursive: true, force: true }))
   fs.writeFileSync(path.join(home, 'lan-gate.config.json'), JSON.stringify({ rateLimit: 5 }))
   const target = await startMockTarget(0)
-  const gw = startGatewayAt(home, 0, target.address().port)
+  let gw
+  cleanup(() => stopAll(target, gw && gw.child))
+  gw = startGatewayAt(home, 0, target.address().port)
   const port = await gw.ready
-  try {
-    let saw429 = false
-    for (let i = 0; i < 8; i++) {
-      const r = await request(port, { path: '/', headers: { 'x-forwarded-for': '203.0.113.88' } })
-      if (r.status === 429) { saw429 = true; break }
-    }
-    assert.ok(saw429, 'file-configured rateLimit=5 enforced on unpaired client')
-  } finally {
-    await stopAll(target, gw.child)
-    fs.rmSync(home, { recursive: true, force: true })
+  let saw429 = false
+  for (let i = 0; i < 8; i++) {
+    const r = await request(port, { path: '/', headers: { 'x-forwarded-for': '203.0.113.88' } })
+    if (r.status === 429) { saw429 = true; break }
   }
+  assert.ok(saw429, 'file-configured rateLimit=5 enforced on unpaired client')
 })
 
-test('v1 state file is archived, not loaded', async () => {
+test('v1 state file is archived, not loaded', async (t) => {
+  const cleanup = trackCleanup(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mobile-pwa-test-'))
+  cleanup(() => fs.rmSync(home, { recursive: true, force: true }))
   fs.writeFileSync(path.join(home, 'lan-gate-state.json'), JSON.stringify({ decisions: { '192.168.1.5': { allow: true, token: 'x' } } }))
   const target = await startMockTarget(0)
-  const gw = startGatewayAt(home, 0, target.address().port)
+  let gw
+  cleanup(() => stopAll(target, gw && gw.child))
+  gw = startGatewayAt(home, 0, target.address().port)
   const port = await gw.ready
-  try {
-    const status = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
-    assert.strictEqual(status.devices.length, 0)
-    assert.ok(fs.existsSync(path.join(home, 'lan-gate-state.json.v1.bak')), 'v1 archived')
-  } finally {
-    await stopAll(target, gw.child)
-    fs.rmSync(home, { recursive: true, force: true })
-  }
+  const status = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
+  assert.strictEqual(status.devices.length, 0)
+  assert.ok(fs.existsSync(path.join(home, 'lan-gate-state.json.v1.bak')), 'v1 archived')
 })
 
 test('paired devices survive a gateway restart', async () => {

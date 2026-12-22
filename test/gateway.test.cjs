@@ -2,7 +2,7 @@
 'use strict'
 const { test, before, after, beforeEach } = require('node:test')
 const assert = require('node:assert')
-const { execFileSync } = require('node:child_process')
+const { execFileSync, spawn } = require('node:child_process')
 const net = require('node:net')
 const http = require('node:http')
 const http2 = require('node:http2')
@@ -483,6 +483,70 @@ test('gateway: plugin-delta is authenticated, allowlisted against the boot manif
   assert.strictEqual(getOnly.status, 405)
 })
 
+test('gateway: forced gzip failure on plugin-delta returns an error while optional gzip still falls back to raw body', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-gzip-fail-'))
+  const hookFile = path.join(tmpDir, 'gzip-fail-hook.cjs')
+  fs.writeFileSync(hookFile, [
+    "'use strict'",
+    "const zlib = require('node:zlib')",
+    'zlib.gzip = function (buf, opts, cb) {',
+    "  if (typeof opts === 'function') cb = opts",
+    "  setImmediate(function () { cb(new Error('forced-gzip-failure')) })",
+    '}',
+  ].join('\n'))
+
+  const graph = {
+    rev: 'gzip-fail-rev',
+    entries: [{ id: 'pkg-fail', rev: 'aaaa1111', url: 'plugins/??pkg-fail/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-fail/client.js&rev=bbbb2222', rev: 'bbbb2222', entries: ['pkg-fail'] }],
+  }
+  const page = '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-abc12345.css"><script>globalThis["__DSH_BOOT__"] = '
+    + JSON.stringify(graph)
+    + '</script><script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div><!-- '
+    + 'z'.repeat(2048) + ' --></body></html>'
+  const pluginBody = 'export const gzipFailPart = 1;\n'
+  sharedHandler = (req, res) => {
+    if (String(req.url || '').startsWith('/plugins/??')) {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end(pluginBody)
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(page)
+  }
+
+  const gw = startGateway(0, sharedUpstream.address().port, {
+    NODE_OPTIONS: (process.env.NODE_OPTIONS ? process.env.NODE_OPTIONS + ' ' : '') + '--require="' + hookFile.replace(/\\/g, '/') + '"',
+  })
+  t.after(async () => {
+    await stopAll(null, gw.child)
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
+  })
+  const port = await gw.ready
+  const paired = await pairDevice(port, 'gzip-fail-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie }
+
+  const boot = await request(port, { path: '/', headers: { ...headers, accept: 'text/html' } })
+  assert.strictEqual(boot.status, 200)
+
+  const fallback = await request(port, { path: '/', headers: { ...headers, accept: 'text/html', 'accept-encoding': 'gzip' } })
+  assert.strictEqual(fallback.status, 200, 'optional gzip failure keeps the 200 raw fallback')
+  assert.strictEqual(fallback.headers['content-encoding'], undefined)
+  assert.match(fallback.headers.vary || '', /\bAccept-Encoding\b/i)
+  assert.strictEqual(fallback.headers['content-length'], String(fallback.raw.length))
+  assert.ok(fallback.body.includes('id="root"'))
+
+  const deltaFail = await request(port, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers: { ...headers, 'accept-encoding': 'gzip' },
+    body: JSON.stringify([{ id: 'pkg-fail', rev: 'aaaa1111' }]),
+  })
+  assert.strictEqual(deltaFail.status, 500, 'forced gzip failure must not return 200 uncompressed payload')
+  assert.strictEqual(deltaFail.headers['content-encoding'], undefined)
+  assert.deepStrictEqual(JSON.parse(deltaFail.body), { ok: false, reason: 'compression-failed' })
+})
+
 test('gateway: revalidate GET / carries a weak ETag, answers 304 on match, and never precedes 401/403', async () => {
   const graph1 = {
     rev: 'etag-1',
@@ -501,7 +565,7 @@ test('gateway: revalidate GET / carries a weak ETag, answers 304 on match, and n
       { phase: 'application', url: 'plugins/??pkg-b/client.js,pkg-a/client.js&rev=f0f0a0a0', rev: 'f0f0a0a0', entries: ['pkg-b', 'pkg-a'] }
     ]
   }
-  const pageFor = (graph) => '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-abc12345.css"><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script><script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div></body></html>'
+  const pageFor = (graph) => '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-abc12345.css"><script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script><script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div><!-- ' + 'p'.repeat(2048) + ' --></body></html>'
   let currentHtml = pageFor(graph1)
   let upstreamStatus = 200
   sharedHandler = (_req, res) => {
@@ -525,6 +589,15 @@ test('gateway: revalidate GET / carries a weak ETag, answers 304 on match, and n
   assert.strictEqual(notModified.body, '')
   assert.strictEqual(notModified.headers['cache-control'], 'no-store')
   assert.strictEqual(notModified.headers.etag, first.headers.etag)
+  assert.match(notModified.headers.vary || '', /\bAccept-Encoding\b/i, 'compressible HTML 304 varies on Accept-Encoding')
+
+  const postRevalidate = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/',
+    headers: { ...headers, 'if-none-match': first.headers.etag, 'accept-encoding': 'gzip' },
+  })
+  assert.strictEqual(postRevalidate.status, 200, 'POST revalidation never answers 304')
+  assert.strictEqual(postRevalidate.headers['content-encoding'], 'gzip')
 
   const mismatch = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': 'W/"other"' } })
   assert.strictEqual(mismatch.status, 200)
@@ -551,6 +624,46 @@ test('gateway: revalidate GET / carries a weak ETag, answers 304 on match, and n
   upstreamStatus = 403
   const forbidden = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
   assert.strictEqual(forbidden.status, 403, 'upstream 403 is checked before If-None-Match can return 304')
+})
+
+test('gateway: HTML 304 preserves upstream Vary dimensions alongside Accept-Encoding for identity and gzip requests', async () => {
+  const graph = {
+    rev: 'vary-rev',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=e0e0f0f0', rev: 'e0e0f0f0', entries: ['pkg-a'] }],
+  }
+  const page = '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-abc12345.css"><script>globalThis["__DSH_BOOT__"] = '
+    + JSON.stringify(graph)
+    + '</script><script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div><!-- '
+    + 'v'.repeat(2048) + ' --></body></html>'
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'Vary': 'Accept-Language, Origin' })
+    res.end(page)
+  }
+  const paired = await pairDevice(SHARED_PORT, 'vary-phone')
+  const base = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+
+  for (const acceptEncoding of ['identity', 'gzip']) {
+    const headers = { ...base, 'accept-encoding': acceptEncoding }
+    const first = await request(SHARED_PORT, { path: '/', headers })
+    assert.strictEqual(first.status, 200)
+    assert.strictEqual(first.headers['content-encoding'], acceptEncoding === 'gzip' ? 'gzip' : undefined)
+    const firstVary = String(first.headers.vary || '')
+    assert.match(firstVary, /\bAccept-Language\b/i)
+    assert.match(firstVary, /\bOrigin\b/i)
+    assert.match(firstVary, /\bAccept-Encoding\b/i)
+    assert.strictEqual((firstVary.match(/\bAccept-Encoding\b/gi) || []).length, 1, 'Accept-Encoding appears once in 200 Vary')
+
+    const notModified = await request(SHARED_PORT, { path: '/', headers: { ...headers, 'if-none-match': first.headers.etag } })
+    assert.strictEqual(notModified.status, 304, acceptEncoding)
+    assert.strictEqual(notModified.raw.length, 0)
+    const notModifiedVary = String(notModified.headers.vary || '')
+    assert.match(notModifiedVary, /\bAccept-Language\b/i, '304 keeps upstream Accept-Language dimension')
+    assert.match(notModifiedVary, /\bOrigin\b/i, '304 keeps upstream Origin dimension')
+    assert.match(notModifiedVary, /\bAccept-Encoding\b/i, '304 keeps Accept-Encoding dimension')
+    assert.strictEqual((notModifiedVary.match(/\bAccept-Encoding\b/gi) || []).length, 1, 'Accept-Encoding appears once in 304 Vary')
+    assert.strictEqual(notModifiedVary, firstVary, '304 Vary matches 200 Vary')
+  }
 })
 
 function extractBootShellScript(html) {
@@ -1657,6 +1770,254 @@ test('gateway + inject.js: one shell handles failed boot, blank root recovery an
     'dsh-mobile-nav.workspace-title'
   ])
   assert.deepStrictEqual(replacedUrls, ['/'])
+})
+
+test('gateway + inject.js: post-mount blank observer skips additive streaming, coalesces removals, and tears down on auth-lost', async () => {
+  const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'zh-CN' } })
+  const injectSrc = page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)[1]
+  const docListeners = {}
+  const makeEl = (tag) => {
+    const el = {
+      tagName: String(tag || 'DIV').toUpperCase(),
+      id: '',
+      textContent: '',
+      innerHTML: '',
+      style: { cssText: '' },
+      children: [],
+      parentNode: null,
+      attributes: {},
+      listeners: {},
+      get childElementCount() { return this.children.length },
+      get firstElementChild() { return this.children[0] || null },
+      appendChild(child) { child.parentNode = this; this.children.push(child); return child },
+      remove() {
+        if (!this.parentNode) return
+        this.parentNode.children = this.parentNode.children.filter((c) => c !== this)
+        this.parentNode = null
+      },
+      setAttribute(k, v) { this.attributes[k] = String(v) },
+      getAttribute(k) { return this.attributes[k] ?? null },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
+      querySelector(sel) {
+        if (sel === '[data-dsh-boot]') return this.children.find((c) => c.hasAttribute('data-dsh-boot')) || null
+        if (sel === '[data-act="retry"]') return this._findByAttr('data-act', 'retry')
+        if (sel === '[data-mobile-nav="home"]') return this._findByAttr('data-mobile-nav', 'home')
+        return null
+      },
+      _findByAttr(k, v) {
+        for (const c of this.children) {
+          if (c.getAttribute(k) === v) return c
+          const nested = c._findByAttr && c._findByAttr(k, v)
+          if (nested) return nested
+        }
+        return null
+      }
+    }
+    return el
+  }
+  const findById = (node, id) => {
+    if (node.id === id) return node
+    for (const c of node.children) {
+      const hit = findById(c, id)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  const body = makeEl('body')
+  const boot = makeEl('div')
+  boot.id = 'dsh-zen-boot'
+  const msg = boot.appendChild(makeEl('div'))
+  msg.id = 'dsh-zen-boot-msg'
+  const retry = boot.appendChild(makeEl('button'))
+  retry.setAttribute('data-act', 'retry')
+  retry.hidden = true
+  const root = makeEl('div')
+  root.id = 'root'
+  let rootText = 'Active chat reply'
+  let innerTextReads = 0
+  Object.defineProperty(root, 'innerText', {
+    configurable: true,
+    enumerable: true,
+    get() {
+      innerTextReads += 1
+      return rootText
+    },
+    set(val) {
+      rootText = String(val)
+    }
+  })
+  body.appendChild(boot)
+  body.appendChild(root)
+
+  const observers = []
+  function FakeMutationObserver(cb) {
+    this.cb = cb
+    this.targets = []
+    this.disconnected = false
+    this.observe = (target) => { this.targets.push(target); this.disconnected = false }
+    this.disconnect = () => { this.disconnected = true }
+    observers.push(this)
+  }
+
+  const timers = []
+  const intervals = []
+  const swListeners = {}
+  const win = {
+    location: { origin: 'https://d.example', pathname: '/', search: '', reload: () => {}, replace: () => {} },
+    fetch: async () => new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    Response,
+    URL,
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    sessionStorage: { getItem: () => null, setItem: () => {} },
+    Notification: { permission: 'default' },
+    navigator: {
+      language: 'zh-CN',
+      serviceWorker: {
+        addEventListener: (t, fn) => { (swListeners[t] ||= []).push(fn) },
+        register: async () => ({}),
+        ready: Promise.resolve({})
+      }
+    },
+    document: {
+      readyState: 'interactive',
+      documentElement: { getAttribute: () => null },
+      head: makeEl('head'),
+      body,
+      createElement: (tag) => makeEl(tag),
+      addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) },
+      getElementById: (id) => findById(body, id),
+      querySelector: (sel) => {
+        if (sel === '[data-mobile-nav="home"]') return body._findByAttr('data-mobile-nav', 'home')
+        return null
+      }
+    },
+    addEventListener: () => {},
+    dispatchEvent: () => true,
+    __DSH_PWA__: { lang: 'zh', hosted: { routeId: 'r1' } }
+  }
+
+  const sandbox = {
+    window: win,
+    location: win.location,
+    document: win.document,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    MutationObserver: FakeMutationObserver,
+    CustomEvent: globalThis.CustomEvent,
+    Response,
+    URL,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    setTimeout: (fn, ms) => { const entry = { fn, ms, cleared: false }; timers.push(entry); return timers.length },
+    clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true },
+    setInterval: (fn, ms) => { const entry = { fn, ms, cleared: false }; intervals.push(entry); return intervals.length },
+    clearInterval: (id) => { if (intervals[id - 1]) intervals[id - 1].cleared = true },
+    console
+  }
+
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+  // Mount active mobile session view where home is hidden (aria-hidden="true").
+  const home = makeEl('div')
+  home.setAttribute('data-mobile-nav', 'home')
+  home.setAttribute('aria-hidden', 'true')
+  root.appendChild(home)
+  for (const obs of observers) { if (!obs.disconnected) obs.cb() }
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'mounted session UI dismisses boot overlay')
+  const postMountObs = observers.find((obs) => !obs.disconnected && obs.targets.includes(root))
+  assert.ok(postMountObs, 'onUiMounted attaches a post-mount MutationObserver on #root')
+  const armPostMountBlankWatchdog = () => {
+    rootText = '   '
+    postMountObs.cb([{ type: 'childList', addedNodes: [], removedNodes: [makeEl('span')] }])
+    const coalesce = timers.findLast((t) => !t.cleared && t.ms === 250)
+    assert.ok(coalesce, 'blank mutation arms a coalesce timer')
+    coalesce.cleared = true
+    coalesce.fn()
+    const blankWatchdog = timers.findLast((t) => !t.cleared && t.ms === 1500)
+    assert.ok(blankWatchdog, 'coalesced blank check arms the 1500ms blank watchdog timer')
+    return blankWatchdog
+  }
+
+  // 50 additive streaming mutations trigger zero root.innerText reads and no coalesce timer.
+  innerTextReads = 0
+  const timersBeforeStream = timers.length
+  for (let i = 0; i < 50; i += 1) {
+    const chunk = makeEl('span')
+    postMountObs.cb([{ type: 'childList', addedNodes: [chunk], removedNodes: [] }])
+  }
+  assert.strictEqual(innerTextReads, 0, 'additive streaming mutations must not read root.innerText')
+  assert.strictEqual(timers.length, timersBeforeStream, 'additive streaming mutations must not schedule blank-check timers')
+
+  // A burst of 20 removal mutations coalesces into a single trailing check and still arms the 1500ms watchdog.
+  rootText = '   '
+  const timersBeforeBurst = timers.length
+  for (let i = 0; i < 20; i += 1) {
+    const removed = makeEl('span')
+    postMountObs.cb([{ type: 'childList', addedNodes: [], removedNodes: [removed] }])
+  }
+  assert.strictEqual(innerTextReads, 0, 'removal burst defers root.innerText read until the coalesce timer fires')
+  const activeCoalesceTimers = timers.slice(timersBeforeBurst).filter((t) => !t.cleared && t.ms === 250)
+  assert.strictEqual(activeCoalesceTimers.length, 1, 'removal burst schedules exactly one coalesce timer')
+  activeCoalesceTimers[0].cleared = true
+  activeCoalesceTimers[0].fn()
+  assert.ok(innerTextReads > 0, 'firing the coalesce timer checks root.innerText')
+  const blankTimer = timers.findLast((t) => !t.cleared && t.ms === 1500)
+  assert.ok(blankTimer, 'coalesced blank check still arms the 1500ms blank watchdog timer')
+
+  // Scenario A: additive recovery while the first 1500ms blank timer hangs runs synchronously and cancels it.
+  rootText = 'Recovered during first blank tick'
+  innerTextReads = 0
+  const timersBeforeFirstRecovery = timers.length
+  postMountObs.cb([{ type: 'childList', addedNodes: [makeEl('p')], removedNodes: [] }])
+  assert.ok(innerTextReads > 0, 'additive recovery during the first blank tick reads root.innerText synchronously')
+  assert.strictEqual(blankTimer.cleared, true, 'additive recovery during the first blank tick clears postMountBlankTimer immediately')
+  assert.strictEqual(timers.slice(timersBeforeFirstRecovery).filter((t) => t.ms === 250).length, 0, 'additive recovery during the first blank tick creates no 250ms coalesce timer')
+
+  // Scenario B: additive recovery while the confirmation tick hangs runs synchronously and cancels it.
+  const firstBlankTick = armPostMountBlankWatchdog()
+  firstBlankTick.cleared = true
+  firstBlankTick.fn()
+  const confirmTimer = timers.findLast((t) => !t.cleared && t.ms === 1500)
+  assert.ok(confirmTimer, 'persistent blank state still arms the 1500ms confirmation tick')
+  rootText = 'Recovered during confirmation tick'
+  innerTextReads = 0
+  const timersBeforeConfirmRecovery = timers.length
+  postMountObs.cb([{ type: 'childList', addedNodes: [makeEl('p')], removedNodes: [] }])
+  assert.ok(innerTextReads > 0, 'additive recovery during the confirmation tick reads root.innerText synchronously')
+  assert.strictEqual(confirmTimer.cleared, true, 'additive recovery during the confirmation tick clears postMountBlankConfirmTimer immediately')
+  assert.strictEqual(timers.slice(timersBeforeConfirmRecovery).filter((t) => t.ms === 250).length, 0, 'additive recovery during the confirmation tick creates no 250ms coalesce timer')
+
+  // A persistent blank still restores #dsh-zen-boot after the coalesce check and both stability ticks.
+  const sustainedBlank = armPostMountBlankWatchdog()
+  sustainedBlank.cleared = true
+  sustainedBlank.fn()
+  const confirmSustained = timers.findLast((t) => !t.cleared && t.ms === 1500)
+  assert.ok(confirmSustained, 'sustained blank state still arms the confirmation tick')
+  confirmSustained.cleared = true
+  confirmSustained.fn()
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), boot, 'sustained blank state restores #dsh-zen-boot')
+
+  // While #dsh-zen-boot is attached, an additive mutation runs synchronously and clears the overlay immediately.
+  rootText = 'Recovered chat text'
+  postMountObs.cb([{ type: 'childList', addedNodes: [makeEl('p')], removedNodes: [] }])
+  assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'attached boot overlay clears synchronously on recovery mutation')
+
+  // aria-hidden attribute mutation coalesces behind the trailing timer, and dsh-pwa-auth-lost tears down observer & timers.
+  innerTextReads = 0
+  const timersBeforeAttr = timers.length
+  postMountObs.cb([{ type: 'attributes', attributeName: 'aria-hidden' }])
+  assert.strictEqual(innerTextReads, 0, 'aria-hidden mutation while healthy defers check to coalesce timer')
+  const pendingCoalesce = timers.slice(timersBeforeAttr).find((t) => !t.cleared && t.ms === 250)
+  assert.ok(pendingCoalesce, 'aria-hidden mutation arms a coalesce timer')
+
+  for (const fn of swListeners.message || []) fn({ data: { type: 'dsh-pwa-auth-lost' } })
+  assert.strictEqual(postMountObs.disconnected, true, 'dsh-pwa-auth-lost disconnects the post-mount observer')
+  assert.strictEqual(pendingCoalesce.cleared, true, 'dsh-pwa-auth-lost clears pending coalesced blank-check timers')
 })
 
 test('gateway + inject.js: active session shows an update banner and reloads once on idle Home; idle Home reloads immediately', async () => {
@@ -3255,7 +3616,7 @@ test('KMN-25: setVapidDetails failure keeps the previous VAPID slots and status 
     '}',
   ].join('\n'))
   const target = await startMockTarget(0)
-  const gw = startGateway(0, target.address().port, { NODE_OPTIONS: `--require ${preloadPath}` })
+  const gw = startGateway(0, target.address().port, { NODE_OPTIONS: '--require="' + preloadPath.replace(/\\/g, '/') + '"' })
   const port = await gw.ready
   try {
     const statusOf = async () => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
@@ -4069,7 +4430,7 @@ test('KMN-26: reload-cert VAPID clear/update failure returns 500 and rolls back 
     '}',
   ].join('\n'))
   const target = await startMockTarget(0)
-  const gw = startGateway(0, target.address().port, { NODE_OPTIONS: `--require ${preloadPath}` })
+  const gw = startGateway(0, target.address().port, { NODE_OPTIONS: '--require="' + preloadPath.replace(/\\/g, '/') + '"' })
   const port = await gw.ready
   try {
     const statusOf = async () => JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
@@ -4199,7 +4560,7 @@ test('gateway: streaming plugin budget aborts early and oversized parts answer 4
         totalBytes: 6 * 1024 * 1024,
         chunkBytes: 64 * 1024,
         fill: 120,
-        pacingMs: 12,
+        pacingMs: 1,
         onAbort: () => { abortedStreams += 1 },
       })
       return
@@ -4211,7 +4572,7 @@ test('gateway: streaming plugin budget aborts early and oversized parts answer 4
         totalBytes: 16 * 1024 * 1024,
         chunkBytes: 64 * 1024,
         fill: 121,
-        pacingMs: 12,
+        pacingMs: 1,
         onAbort: () => { hugeAbortedStreams += 1 },
       })
       return
@@ -5172,4 +5533,712 @@ test('gateway: pwaBoot viaGateway flag and ETag separate local direct pages from
 
   const remoteAgain = await request(SHARED_PORT, { path: '/', headers: remoteHeaders })
   assert.strictEqual(remoteAgain.headers.etag, remote.headers.etag, 'paired remote ETag stays stable')
+})
+
+test('gateway + inject.js: controllerchange re-syncs hosted meta and warm-shell, and visibilitychange/online throttle reg.update()', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const docListeners = {}
+  const winListeners = {}
+  const swListeners = {}
+  const postedV1 = []
+  const postedV2 = []
+  let updateCalls = 0
+  let fakeNow = 1_700_000_000_000
+
+  class FakeDate extends Date {
+    static now() { return fakeNow }
+  }
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = url
+      this.readyState = 0
+      this.openListeners = []
+    }
+    addEventListener(type, fn) {
+      if (type === 'open') this.openListeners.push(fn)
+    }
+  }
+
+  const swV1 = { postMessage: (m) => postedV1.push(m) }
+  const swV2 = { postMessage: (m) => postedV2.push(m) }
+  const reg = {
+    active: swV1,
+    update: async () => { updateCalls += 1 }
+  }
+  const root = { childElementCount: 1, firstElementChild: { hasAttribute: () => false }, querySelector: () => null }
+  const document = {
+    readyState: 'loading',
+    visibilityState: 'visible',
+    hidden: false,
+    documentElement: { getAttribute: () => 'phone' },
+    head: { appendChild: () => {} },
+    body: { appendChild: () => {}, removeChild: () => {} },
+    createElement: () => ({ style: {}, setAttribute: () => {}, appendChild: () => {} }),
+    getElementById: (id) => (id === 'root' ? root : null),
+    querySelector: (sel) => {
+      if (sel === 'script[type="module"][src]') return { src: 'https://d.example/assets/index-HashOne1.js' }
+      if (sel === 'meta[name="dsh-pwa-launch-id"]') return { getAttribute: () => 'L-old-worker' }
+      return null
+    },
+    querySelectorAll: () => [],
+    addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) }
+  }
+  const serviceWorker = {
+    controller: swV1,
+    addEventListener: (t, fn) => { (swListeners[t] ||= []).push(fn) },
+    register: async () => reg,
+    ready: Promise.resolve(reg)
+  }
+  const navigatorObj = {
+    language: 'zh-CN',
+    onLine: true,
+    serviceWorker
+  }
+  const win = {
+    location: { origin: 'https://d.example', host: 'd.example', href: 'https://d.example/', pathname: '/', search: '', replace: () => {}, reload: () => {} },
+    matchMedia: () => ({ matches: false }),
+    WebSocket: FakeWebSocket,
+    Response,
+    URL,
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    Notification: { permission: 'default' },
+    navigator: navigatorObj,
+    document,
+    addEventListener: (t, fn) => { (winListeners[t] ||= []).push(fn) },
+    dispatchEvent: () => true,
+    __DSH_PWA__: {
+      lang: 'zh',
+      hosted: { statusUrl: 'https://status.example.test/status?routeId=r1' }
+    }
+  }
+  const sandbox = {
+    window: win,
+    location: win.location,
+    document,
+    navigator: navigatorObj,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    CustomEvent: globalThis.CustomEvent,
+    Response,
+    URL,
+    Date: FakeDate,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    console
+  }
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+  document.readyState = 'interactive'
+  for (const fn of docListeners.readystatechange || []) fn()
+  for (let i = 0; i < 6; i += 1) await Promise.resolve()
+
+  // Initial registration sends hosted meta to swV1.
+  assert.ok(postedV1.some((m) => m.type === 'dsh-hosted-meta' && m.statusUrl === 'https://status.example.test/status?routeId=r1' && m.lang === 'zh'))
+
+  // Open WS so shellWarmReady becomes true.
+  const ws = new win.WebSocket('wss://d.example/api/ws')
+  ws.readyState = 1
+  for (const fn of ws.openListeners) fn()
+  for (let i = 0; i < 6; i += 1) await Promise.resolve()
+  assert.ok(postedV1.some((m) => m.type === 'dsh-warm-shell'))
+
+  // Simulate worker takeover: controller switches to swV2 and fires controllerchange.
+  serviceWorker.controller = swV2
+  reg.active = swV2
+  for (const fn of swListeners.controllerchange || []) fn()
+  for (let i = 0; i < 6; i += 1) await Promise.resolve()
+
+  assert.ok(
+    postedV2.some((m) => m.type === 'dsh-hosted-meta' && m.statusUrl === 'https://status.example.test/status?routeId=r1' && m.lang === 'zh'),
+    'controllerchange re-sends dsh-hosted-meta to the new controller'
+  )
+  assert.ok(
+    postedV2.some((m) => m.type === 'dsh-pwa-shell-ready' && m.launchId === 'L-old-worker'),
+    'controllerchange re-sends dsh-pwa-shell-ready when shell is already warm-ready'
+  )
+  assert.ok(
+    postedV2.some((m) => m.type === 'dsh-warm-shell' && m.launchId === 'L-old-worker'),
+    'controllerchange triggers a warm-shell sync on the new controller'
+  )
+
+  // visibilitychange (visible) and online call reg.update() with throttling.
+  assert.strictEqual(updateCalls, 0)
+  document.visibilityState = 'hidden'
+  document.hidden = true
+  for (const fn of docListeners.visibilitychange || []) fn()
+  assert.strictEqual(updateCalls, 0, 'hidden visibilitychange does not call reg.update()')
+
+  document.visibilityState = 'visible'
+  document.hidden = false
+  for (const fn of docListeners.visibilitychange || []) fn()
+  assert.strictEqual(updateCalls, 1, 'visible visibilitychange calls reg.update()')
+
+  for (const fn of winListeners.online || []) fn()
+  assert.strictEqual(updateCalls, 1, 'immediate online event is throttled after visibilitychange')
+
+  fakeNow += 61_000
+  for (const fn of winListeners.online || []) fn()
+  assert.strictEqual(updateCalls, 2, 'online calls reg.update() once throttle window expires')
+
+  fakeNow += 61_000
+  navigatorObj.onLine = false
+  for (const fn of docListeners.visibilitychange || []) fn()
+  assert.strictEqual(updateCalls, 2, 'reg.update() is skipped while navigator.onLine is false')
+})
+
+test('gateway + inject.js: controllerchange skips duplicate dsh-warm-shell when shellChecked is already set', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+
+  async function runControllerChange(initialShellChecked) {
+    const swListeners = {}
+    const docListeners = {}
+    const postedV1 = []
+    const postedV2 = []
+    class FakeWebSocket {
+      constructor(url) {
+        this.url = url
+        this.readyState = 0
+        this.openListeners = []
+      }
+      addEventListener(type, fn) {
+        if (type === 'open') this.openListeners.push(fn)
+      }
+    }
+    const swV1 = { postMessage: (m) => postedV1.push(m) }
+    const swV2 = { postMessage: (m) => postedV2.push(m) }
+    const reg = { active: swV1, update: async () => {} }
+    const root = { childElementCount: 1, firstElementChild: { hasAttribute: () => false }, querySelector: () => null }
+    const document = {
+      readyState: 'loading',
+      visibilityState: 'visible',
+      hidden: false,
+      documentElement: { getAttribute: () => 'phone' },
+      head: { appendChild: () => {} },
+      body: { appendChild: () => {}, removeChild: () => {} },
+      createElement: () => ({ style: {}, setAttribute: () => {}, appendChild: () => {} }),
+      getElementById: (id) => (id === 'root' ? root : null),
+      querySelector: (sel) => {
+        if (sel === 'script[type="module"][src]') return { src: 'https://d.example/assets/index-HashOne1.js' }
+        if (sel === 'meta[name="dsh-pwa-launch-id"]') return { getAttribute: () => 'L-checked' }
+        return null
+      },
+      querySelectorAll: () => [],
+      addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) }
+    }
+    const serviceWorker = {
+      controller: swV1,
+      addEventListener: (t, fn) => { (swListeners[t] ||= []).push(fn) },
+      register: async () => reg,
+      ready: Promise.resolve(reg)
+    }
+    const navigatorObj = { language: 'zh-CN', onLine: true, serviceWorker }
+    const win = {
+      location: { origin: 'https://d.example', host: 'd.example', href: 'https://d.example/', pathname: '/', search: '', replace: () => {}, reload: () => {} },
+      matchMedia: () => ({ matches: false }),
+      WebSocket: FakeWebSocket,
+      Response,
+      URL,
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      Notification: { permission: 'default' },
+      navigator: navigatorObj,
+      document,
+      addEventListener: () => {},
+      dispatchEvent: () => true,
+      __DSH_PWA__: {
+        lang: 'zh',
+        hosted: { statusUrl: 'https://status.example.test/status?routeId=r2' },
+        ...(initialShellChecked ? { shellChecked: true } : {})
+      }
+    }
+    const sandbox = {
+      window: win,
+      location: win.location,
+      document,
+      navigator: navigatorObj,
+      localStorage: win.localStorage,
+      sessionStorage: win.sessionStorage,
+      CustomEvent: globalThis.CustomEvent,
+      Response,
+      URL,
+      Date,
+      Math,
+      Object,
+      JSON,
+      Promise,
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      setInterval: () => 0,
+      clearInterval: () => {},
+      console
+    }
+    vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+    document.readyState = 'interactive'
+    for (const fn of docListeners.readystatechange || []) fn()
+    for (let i = 0; i < 8; i += 1) await Promise.resolve()
+
+    const ws = new win.WebSocket('wss://d.example/api/ws')
+    ws.readyState = 1
+    for (const fn of ws.openListeners) fn()
+    for (let i = 0; i < 8; i += 1) await Promise.resolve()
+
+    serviceWorker.controller = swV2
+    reg.active = swV2
+    for (const fn of swListeners.controllerchange || []) fn()
+    for (let i = 0; i < 8; i += 1) await Promise.resolve()
+    return { postedV1, postedV2 }
+  }
+
+  const checked = await runControllerChange(true)
+  assert.ok(
+    checked.postedV2.some((m) => m.type === 'dsh-hosted-meta' && m.statusUrl === 'https://status.example.test/status?routeId=r2' && m.lang === 'zh'),
+    'shellChecked pages still re-send dsh-hosted-meta on controllerchange'
+  )
+  assert.ok(
+    checked.postedV2.some((m) => m.type === 'dsh-pwa-shell-ready' && m.launchId === 'L-checked'),
+    'shellChecked pages still re-send dsh-pwa-shell-ready on controllerchange'
+  )
+  assert.ok(
+    !checked.postedV1.some((m) => m.type === 'dsh-warm-shell'),
+    'shellChecked pages never queue a duplicate dsh-warm-shell on ready or controllerchange'
+  )
+  assert.ok(
+    !checked.postedV2.some((m) => m.type === 'dsh-warm-shell'),
+    'shellChecked pages do not re-send dsh-warm-shell on controllerchange'
+  )
+
+  const unchecked = await runControllerChange(false)
+  assert.ok(
+    unchecked.postedV2.some((m) => m.type === 'dsh-warm-shell' && m.launchId === 'L-checked'),
+    'pages without shellChecked still send dsh-warm-shell on controllerchange'
+  )
+})
+
+test('gateway: PWA assets serve pre-compressed buffers with weak ETag, 304 Not Modified, HEAD, and handoff manifest no-store', async () => {
+  const swPlain = await request(SHARED_PORT, { path: '/pwa/sw.js', headers: { 'accept-encoding': 'identity' } })
+  assert.strictEqual(swPlain.status, 200)
+  assert.strictEqual(swPlain.headers['content-encoding'], undefined)
+  assert.strictEqual(swPlain.headers['cache-control'], 'no-cache')
+  assert.strictEqual(swPlain.headers['service-worker-allowed'], '/')
+  assert.strictEqual(swPlain.headers['content-length'], String(swPlain.raw.length))
+  assert.match(swPlain.headers.etag || '', /^W\/"[A-Za-z0-9_-]+"$/)
+  assert.match(swPlain.headers.vary || '', /\bAccept-Encoding\b/i, 'uncompressed compressible asset still varies on Accept-Encoding')
+
+  const swGz = await request(SHARED_PORT, { path: '/pwa/sw.js', headers: { 'accept-encoding': 'gzip' } })
+  assert.strictEqual(swGz.status, 200)
+  assert.strictEqual(swGz.headers['content-encoding'], 'gzip')
+  assert.match(swGz.headers.vary || '', /\bAccept-Encoding\b/i)
+  assert.strictEqual(swGz.headers['service-worker-allowed'], '/')
+  assert.strictEqual(swGz.headers['content-length'], String(swGz.raw.length))
+  assert.strictEqual(swGz.headers.etag, swPlain.headers.etag)
+  assert.deepStrictEqual(zlib.gunzipSync(swGz.raw), swPlain.raw)
+
+  const sw304 = await request(SHARED_PORT, { path: '/pwa/sw.js', headers: { 'if-none-match': swPlain.headers.etag, 'accept-encoding': 'gzip' } })
+  assert.strictEqual(sw304.status, 304)
+  assert.strictEqual(sw304.raw.length, 0)
+  assert.strictEqual(sw304.headers.etag, swPlain.headers.etag)
+  assert.strictEqual(sw304.headers['cache-control'], 'no-cache')
+  assert.strictEqual(sw304.headers['service-worker-allowed'], '/')
+
+  const swMismatch = await request(SHARED_PORT, { path: '/pwa/sw.js', headers: { 'if-none-match': 'W/"stale-etag"' } })
+  assert.strictEqual(swMismatch.status, 200)
+  assert.deepStrictEqual(swMismatch.raw, swPlain.raw)
+
+  const swHead = await request(SHARED_PORT, { method: 'HEAD', path: '/pwa/sw.js', headers: { 'accept-encoding': 'gzip' } })
+  assert.strictEqual(swHead.status, 200)
+  assert.strictEqual(swHead.raw.length, 0)
+  assert.strictEqual(swHead.headers['content-encoding'], 'gzip')
+  assert.strictEqual(swHead.headers['content-length'], String(swGz.raw.length))
+  assert.strictEqual(swHead.headers['service-worker-allowed'], '/')
+  assert.match(swHead.headers.vary || '', /\bAccept-Encoding\b/i)
+
+  const swPost = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/pwa/sw.js',
+    headers: { 'if-none-match': swPlain.headers.etag, 'accept-encoding': 'gzip' },
+  })
+  assert.strictEqual(swPost.status, 200, 'POST with a matching If-None-Match must not answer 304')
+  assert.strictEqual(swPost.headers['content-encoding'], 'gzip')
+  assert.deepStrictEqual(zlib.gunzipSync(swPost.raw), swPlain.raw)
+
+  const injectPlain = await request(SHARED_PORT, { path: '/pwa/inject.js', headers: { 'accept-encoding': 'identity' } })
+  assert.strictEqual(injectPlain.status, 200)
+  assert.strictEqual(injectPlain.headers['service-worker-allowed'], undefined)
+  assert.match(injectPlain.headers.etag || '', /^W\/"[A-Za-z0-9_-]+"$/)
+
+  const injectGz = await request(SHARED_PORT, { path: '/pwa/inject.js', headers: { 'accept-encoding': 'gzip' } })
+  assert.strictEqual(injectGz.status, 200)
+  assert.strictEqual(injectGz.headers['content-encoding'], 'gzip')
+  assert.deepStrictEqual(zlib.gunzipSync(injectGz.raw), injectPlain.raw)
+
+  const inject304 = await request(SHARED_PORT, { path: '/pwa/inject.js', headers: { 'if-none-match': injectPlain.headers.etag } })
+  assert.strictEqual(inject304.status, 304)
+  assert.strictEqual(inject304.raw.length, 0)
+  assert.strictEqual(inject304.headers.etag, injectPlain.headers.etag)
+  assert.strictEqual(inject304.headers['cache-control'], 'no-cache')
+
+  // Unknown /pwa/* path must still fall through synchronously to forwardRequest.
+  sharedHandler = (_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' })
+    res.end('upstream-fallback')
+  }
+  const fallback = await request(SHARED_PORT, { path: '/pwa/does-not-exist-asset.txt' })
+  assert.strictEqual(fallback.status, 200)
+  assert.strictEqual(fallback.body, 'upstream-fallback')
+
+  // Handoff manifest preserves Cache-Control: no-store, HEAD behavior, and does not mutate cached base manifest.
+  sharedHandler = null
+  const paired = await pairDevice(SHARED_PORT, 'manifest-handoff-phone')
+  const page = await request(SHARED_PORT, { path: '/', headers: { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html' } })
+  const handoffMatch = /href="(\/pwa\/manifest\.json\?handoff=[^"]+)"/.exec(page.body)
+  assert.ok(handoffMatch, 'paired mobile page injects handoff manifest link')
+  const handoffPath = handoffMatch[1]
+  const handoffTok = new URL(handoffPath, 'http://x').searchParams.get('handoff')
+
+  const handoffRes = await request(SHARED_PORT, { path: handoffPath, headers: REMOTE_HEADERS })
+  assert.strictEqual(handoffRes.status, 200)
+  assert.strictEqual(handoffRes.headers['content-type'], 'application/manifest+json; charset=utf-8')
+  assert.strictEqual(handoffRes.headers['cache-control'], 'no-store')
+  assert.strictEqual(handoffRes.headers['content-length'], String(handoffRes.raw.length))
+  const handoffJson = JSON.parse(handoffRes.body)
+  assert.strictEqual(handoffJson.start_url, '/lan-gate/pwa-handoff?t=' + encodeURIComponent(handoffTok))
+
+  const handoffHead = await request(SHARED_PORT, { method: 'HEAD', path: handoffPath, headers: REMOTE_HEADERS })
+  assert.strictEqual(handoffHead.status, 200)
+  assert.strictEqual(handoffHead.raw.length, 0)
+  assert.strictEqual(handoffHead.headers['cache-control'], 'no-store')
+  assert.strictEqual(handoffHead.headers['content-length'], String(handoffRes.raw.length))
+
+  const baseManifest = await request(SHARED_PORT, { path: '/pwa/manifest.json' })
+  assert.strictEqual(baseManifest.status, 200)
+  assert.strictEqual(JSON.parse(baseManifest.body).start_url, '/', 'cached base manifest start_url is not mutated')
+})
+
+test('gateway: live hooked child performs zero post-startup pwa disk reads and gzipSync, and survives disconnect before async gzip callback', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-pwa-runtime-'))
+  const readLog = path.join(tmpDir, 'pwa-reads.log')
+  const zlibLog = path.join(tmpDir, 'zlib-calls.log')
+  const releaseFile = path.join(tmpDir, 'release-gzip')
+  const hookFile = path.join(tmpDir, 'runtime-hook.cjs')
+  const pwaDirAbs = path.resolve(path.join(__dirname, '..', 'pwa'))
+  const delayMarker = 'ZR-DELAY-GZIP-CALLBACK-MARKER'
+  fs.writeFileSync(readLog, '')
+  fs.writeFileSync(zlibLog, '')
+  fs.writeFileSync(hookFile, [
+    "'use strict'",
+    "const fs = require('node:fs')",
+    "const path = require('node:path')",
+    "const zlib = require('node:zlib')",
+    'const readLog = ' + JSON.stringify(readLog),
+    'const zlibLog = ' + JSON.stringify(zlibLog),
+    'const releaseFile = ' + JSON.stringify(releaseFile),
+    'const pwaDir = ' + JSON.stringify(pwaDirAbs),
+    'const delayMarker = Buffer.from(' + JSON.stringify(delayMarker) + ')',
+    'const origReadFileSync = fs.readFileSync',
+    'fs.readFileSync = function (filePath) {',
+    '  try {',
+    "    if (typeof filePath === 'string' && path.resolve(filePath).indexOf(pwaDir) === 0) {",
+    "      fs.appendFileSync(readLog, path.resolve(filePath) + '\\n')",
+    '    }',
+    '  } catch (e) {}',
+    '  return origReadFileSync.apply(this, arguments)',
+    '}',
+    'function note(line) { try { fs.appendFileSync(zlibLog, line + \'\\n\') } catch (e) {} }',
+    'const origGzipSync = zlib.gzipSync',
+    'zlib.gzipSync = function () { note(\'gzipSync\'); return origGzipSync.apply(this, arguments) }',
+    'const origGzip = zlib.gzip',
+    'zlib.gzip = function (buf, opts, cb) {',
+    '  note(\'gzip\')',
+    '  const delayed = Buffer.isBuffer(buf) && buf.indexOf(delayMarker) !== -1',
+    '  if (!delayed) return origGzip.apply(this, arguments)',
+    '  return origGzip.call(this, buf, opts, function (err, gz) {',
+    '    note(\'delayed-wait\')',
+    '    const timer = setInterval(function () {',
+    '      let ready = false',
+    '      try { ready = fs.existsSync(releaseFile) } catch (e) {}',
+    '      if (!ready) return',
+    '      clearInterval(timer)',
+    '      note(\'delayed-cb\')',
+    '      cb(err, gz)',
+    '    }, 10)',
+    '  })',
+    '}',
+  ].join('\n'))
+
+  const entries = []
+  for (let i = 0; i < 40; i++) {
+    const rev = 'aaaa' + String(i).padStart(4, '0')
+    entries.push({ id: 'pkg-hooked-' + String(i).padStart(2, '0'), rev, url: 'plugins/??pkg-hooked-' + String(i).padStart(2, '0') + '/client.js&rev=' + rev })
+  }
+  const graph = {
+    rev: 'zero-disk-rev',
+    entries,
+    batches: [{ phase: 'application', url: 'plugins/??' + entries[0].id + '/client.js&rev=bbbb1111', rev: 'bbbb1111', entries: [entries[0].id] }],
+  }
+  const bootHtml = '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-abc12345.css"><script>globalThis["__DSH_BOOT__"] = '
+    + JSON.stringify(graph)
+    + '</script><script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div><main>boot</main></body></html>'
+  const delayedHtml = '<!doctype html><html><head></head><body><div id="root"></div><main>' + delayMarker + ' ' + 'd'.repeat(2048) + '</main></body></html>'
+  const pluginBody = 'export const v = ' + JSON.stringify('p'.repeat(4096)) + ';\n'
+  const target = http.createServer((req, res) => {
+    if (req.url && req.url.startsWith('/plugins/??')) {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end(pluginBody)
+      return
+    }
+    if (req.url === '/delayed') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(delayedHtml)
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(bootHtml)
+  })
+  await new Promise((resolve, reject) => {
+    target.on('error', reject)
+    target.listen(0, '127.0.0.1', resolve)
+  })
+  const targetPort = target.address().port
+  const gw = startGateway(0, targetPort, {
+    NODE_OPTIONS: (process.env.NODE_OPTIONS ? process.env.NODE_OPTIONS + ' ' : '') + '--require="' + hookFile.replace(/\\/g, '/') + '"',
+  })
+  t.after(async () => {
+    await stopAll(target, gw.child)
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
+  })
+  const port = await gw.ready
+
+  // Startup preloads pwa/ assets and pre-compresses them with gzipSync; clear both logs so only post-startup calls appear.
+  const startupReads = fs.readFileSync(readLog, 'utf8').trim()
+  assert.ok(startupReads.length > 0, 'startup preloads pwa/ assets into memory')
+  assert.ok(fs.readFileSync(zlibLog, 'utf8').split('\n').includes('gzipSync'), 'startup pre-compresses pwa assets')
+  fs.writeFileSync(readLog, '')
+  fs.writeFileSync(zlibLog, '')
+
+  const paired = await pairDevice(port, 'zero-disk-phone')
+  const page = await request(port, { path: '/', headers: { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html' } })
+  const handoffMatch = /href="(\/pwa\/manifest\.json\?handoff=[^"]+)"/.exec(page.body)
+  assert.ok(handoffMatch)
+
+  const swFirst = await request(port, { path: '/pwa/sw.js', headers: { 'accept-encoding': 'gzip' } })
+  assert.strictEqual(swFirst.status, 200)
+  for (let i = 0; i < 5; i++) {
+    const sw304 = await request(port, { path: '/pwa/sw.js', headers: { 'if-none-match': swFirst.headers.etag, 'accept-encoding': 'gzip' } })
+    assert.strictEqual(sw304.status, 304)
+    const inj = await request(port, { path: '/pwa/inject.js', headers: { 'accept-encoding': 'gzip' } })
+    assert.strictEqual(inj.status, 200)
+    const man = await request(port, { path: handoffMatch[1], headers: REMOTE_HEADERS })
+    assert.strictEqual(man.status, 200)
+  }
+
+  const htmlGz = await request(port, {
+    path: '/',
+    headers: { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'accept-encoding': 'gzip' },
+  })
+  assert.strictEqual(htmlGz.status, 200)
+  assert.strictEqual(htmlGz.headers['content-encoding'], 'gzip')
+
+  const hashesGz = await request(port, {
+    path: '/lan-gate/plugin-hashes?rev=zero-disk-rev',
+    headers: { ...REMOTE_HEADERS, cookie: paired.cookie, 'accept-encoding': 'gzip' },
+  })
+  assert.strictEqual(hashesGz.status, 200)
+  assert.strictEqual(hashesGz.headers['content-encoding'], 'gzip')
+
+  const deltaGz = await request(port, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers: { ...REMOTE_HEADERS, cookie: paired.cookie, 'accept-encoding': 'gzip', 'content-type': 'application/json' },
+    body: JSON.stringify([{ id: entries[0].id, rev: entries[0].rev }]),
+  })
+  assert.strictEqual(deltaGz.status, 200)
+  assert.strictEqual(deltaGz.headers['content-encoding'], 'gzip')
+
+  const perRequestReads = fs.readFileSync(readLog, 'utf8').trim()
+  assert.strictEqual(perRequestReads, '', 'zero fs.readFileSync calls under pwa/ during request handling')
+  const zlibLines = fs.readFileSync(zlibLog, 'utf8').split('\n').filter(Boolean)
+  assert.strictEqual(zlibLines.filter((line) => line === 'gzipSync').length, 0, 'zero zlib.gzipSync calls after startup')
+  assert.ok(zlibLines.filter((line) => line === 'gzip').length >= 3, 'async zlib.gzip used for HTML, plugin-hashes, and plugin-delta responses')
+
+  // Client disconnects while the async gzip callback is still pending: hook delays the callback
+  // until told to release, so the client is gone before the gateway's write callback runs.
+  async function waitForZlib(predicate, label) {
+    for (let i = 0; i < 250; i++) {
+      if (predicate(fs.readFileSync(zlibLog, 'utf8'))) return
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    throw new Error('timed out waiting for ' + label)
+  }
+  let delayedReq
+  const closed = new Promise((resolve) => {
+    delayedReq = http.request({
+      host: '127.0.0.1',
+      port,
+      path: '/delayed',
+      headers: { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'accept-encoding': 'gzip' },
+    })
+    delayedReq.on('error', () => {})
+    delayedReq.on('close', resolve)
+    delayedReq.end()
+  })
+  await waitForZlib((text) => text.includes('delayed-wait'), 'gzip callback wait')
+  delayedReq.destroy()
+  await closed
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  fs.writeFileSync(releaseFile, 'release')
+  await waitForZlib((text) => text.includes('delayed-cb'), 'gzip callback release')
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  const health = await request(port, { path: '/lan-gate/status' })
+  assert.strictEqual(health.status, 200)
+})
+
+test('gateway: PWA asset cache loads real directory and symlink alias and terminates on ancestor symlink loop', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-pwa-symlink-'))
+  let gw = null
+  t.after(async () => {
+    if (gw) await stopAll(null, gw)
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
+  })
+  const pkgDir = path.join(tmpDir, 'pkg')
+  const pwaDir = path.join(pkgDir, 'pwa')
+  const realDir = path.join(pwaDir, 'real')
+  const home = path.join(tmpDir, 'home')
+  fs.mkdirSync(realDir, { recursive: true })
+  fs.mkdirSync(home, { recursive: true })
+  const cssBody = '.symlink-alias-check { color: red; }\n'
+  fs.writeFileSync(path.join(realDir, 'alias-check.css'), cssBody)
+  try {
+    fs.symlinkSync('real', path.join(pwaDir, 'alias'), 'dir')
+    fs.symlinkSync('..', path.join(realDir, 'loop'), 'dir')
+  } catch (err) {
+    if (process.platform !== 'win32') throw err
+    t.skip('directory symlinks are not permitted on this Windows host')
+    return
+  }
+  fs.copyFileSync(path.join(__dirname, '..', 'lan-gate-server.cjs'), path.join(pkgDir, 'lan-gate-server.cjs'))
+
+  gw = spawn(process.execPath, [path.join(pkgDir, 'lan-gate-server.cjs')], {
+    env: {
+      ...process.env,
+      DSH_HOME: home,
+      LAN_GATE_HOST: '127.0.0.1',
+      LAN_GATE_PORT: '0',
+      LAN_GATE_TARGET_PORT: '1',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let logs = ''
+  gw.stdout.on('data', (d) => { logs += d })
+  gw.stderr.on('data', (d) => { logs += d })
+  const port = await new Promise((resolve, reject) => {
+    let settled = false
+    const finish = (err, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (err) reject(err)
+      else resolve(value)
+    }
+    const onData = () => {
+      const m = /\[lan-gate\] listening on \S+:(\d+)/.exec(logs)
+      if (m) finish(null, Number(m[1]))
+    }
+    const timer = setTimeout(() => finish(new Error('copied gateway did not listen: ' + logs)), 4000)
+    if (typeof timer.unref === 'function') timer.unref()
+    gw.stdout.on('data', onData)
+    gw.stderr.on('data', onData)
+    gw.once('error', (err) => finish(err))
+    gw.once('exit', (code, signal) => finish(new Error('copied gateway exited before listening (code=' + code + ', signal=' + signal + '): ' + logs)))
+    onData()
+  })
+
+  for (const p of ['/pwa/real/alias-check.css', '/pwa/alias/alias-check.css']) {
+    const res = await request(port, { path: p })
+    assert.strictEqual(res.status, 200, p + ' is cached and served')
+    assert.strictEqual(res.body, cssBody, p + ' body matches')
+  }
+})
+
+test('gateway: async gzip compresses buffered HTML, plugin-hashes, and plugin-delta and survives mid-flight disconnect', async () => {
+  const entries = []
+  for (let i = 0; i < 40; i++) {
+    entries.push({ id: 'pkg-gzip-' + i, url: 'plugins/??pkg-gzip-' + i + '/client.js&rev=aaaa' + String(i).padStart(4, '0'), rev: 'aaaa' + String(i).padStart(4, '0') })
+  }
+  const graph = {
+    rev: 'async-gzip-rev',
+    entries,
+    batches: [{ phase: 'application', url: 'plugins/??pkg-gzip-0/client.js&rev=bbbb1111', rev: 'bbbb1111', entries: ['pkg-gzip-0'] }],
+  }
+  const largePadding = '<!-- ' + 'x'.repeat(2048) + ' -->'
+  const htmlPage = '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-abc12345.css"><script>globalThis["__DSH_BOOT__"] = '
+    + JSON.stringify(graph)
+    + '</script><script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div>' + largePadding + '</body></html>'
+  const pluginBody = 'export const v = ' + JSON.stringify('p'.repeat(4096)) + ';\n'
+
+  sharedHandler = (req, res) => {
+    if (req.url && req.url.startsWith('/plugins/??')) {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end(pluginBody)
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(htmlPage)
+  }
+
+  const paired = await pairDevice(SHARED_PORT, 'async-gzip-phone')
+  const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, 'accept-encoding': 'gzip' }
+
+  const htmlRes = await request(SHARED_PORT, { path: '/', headers: { ...headers, accept: 'text/html' } })
+  assert.strictEqual(htmlRes.status, 200)
+  assert.strictEqual(htmlRes.headers['content-encoding'], 'gzip')
+  assert.match(htmlRes.headers.vary || '', /\bAccept-Encoding\b/i)
+  const htmlText = zlib.gunzipSync(htmlRes.raw).toString('utf8')
+  assert.ok(htmlText.includes('window.__DSH_PWA__'))
+
+  const hashesRes = await request(SHARED_PORT, { path: '/lan-gate/plugin-hashes?rev=async-gzip-rev', headers })
+  assert.strictEqual(hashesRes.status, 200)
+  assert.strictEqual(hashesRes.headers['content-encoding'], 'gzip')
+  assert.match(hashesRes.headers.vary || '', /\bAccept-Encoding\b/i)
+  const hashesJson = JSON.parse(zlib.gunzipSync(hashesRes.raw).toString('utf8'))
+  assert.strictEqual(hashesJson.ok, true)
+  assert.strictEqual(Object.keys(hashesJson.hashes).length, 40)
+
+  const hashesPlain = await request(SHARED_PORT, {
+    path: '/lan-gate/plugin-hashes?rev=async-gzip-rev',
+    headers: { ...headers, 'accept-encoding': 'identity' },
+  })
+  assert.strictEqual(hashesPlain.status, 200)
+  assert.strictEqual(hashesPlain.headers['content-encoding'], undefined)
+  assert.match(hashesPlain.headers.vary || '', /\bAccept-Encoding\b/i, 'uncompressed >=1024B response still varies on Accept-Encoding')
+  assert.strictEqual(hashesPlain.headers['content-length'], String(hashesPlain.raw.length))
+
+  const deltaRes = await request(SHARED_PORT, {
+    method: 'POST',
+    path: '/lan-gate/plugin-delta',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify([{ id: entries[0].id, rev: entries[0].rev }]),
+  })
+  assert.strictEqual(deltaRes.status, 200)
+  assert.strictEqual(deltaRes.headers['content-encoding'], 'gzip')
+  assert.strictEqual(deltaRes.headers.vary, 'Accept-Encoding')
+  assert.ok(deltaRes.headers['x-dsh-part-meta'])
+  assert.ok(deltaRes.headers['x-dsh-part-lengths'])
+  assert.strictEqual(zlib.gunzipSync(deltaRes.raw).toString('utf8'), pluginBody)
+
+  // Client disconnects mid-request while response is being compressed: gateway must stay healthy.
+  await new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port: SHARED_PORT, path: '/', headers: { ...headers, accept: 'text/html' } })
+    req.on('error', () => resolve())
+    req.on('close', () => resolve())
+    req.end()
+    setImmediate(() => req.destroy())
+  })
+  const health = await request(SHARED_PORT, { path: '/lan-gate/status' })
+  assert.strictEqual(health.status, 200)
 })
