@@ -745,7 +745,8 @@ test('PB-25a: the fields form cannot ride a stream route either', () => {
 
 test('Unit 1B: mapBridgeRefusalToTelemetryCode maps refusal strings to bounded telemetry error codes', () => {
   const { mapBridgeRefusalToTelemetryCode } = require('../lib/telemetry/bridge-refusal.js')
-  const cases = [
+  const { ADAPTERS } = require('../lib/adapters/index.js')
+  const coreCases = [
     ['not-consented', 'bridge_not_consented'],
     ['consent-denied', 'bridge_not_consented'],
     ['consent-off', 'bridge_not_consented'],
@@ -762,8 +763,6 @@ test('Unit 1B: mapBridgeRefusalToTelemetryCode maps refusal strings to bounded t
     ['plugin-absent', 'bridge_not_on_server'],
     ['plugin-unknown', 'bridge_not_on_server'],
     ['route-denied', 'bridge_route_denied'],
-    ['remote-open-unsupported', 'bridge_route_denied'],
-    ['remote-clues-unsupported', 'bridge_route_denied'],
     ['method-not-bridged', 'bridge_route_denied'],
     ['route-undeclared', 'bridge_route_denied'],
     ['method-undeclared', 'bridge_route_denied'],
@@ -771,12 +770,25 @@ test('Unit 1B: mapBridgeRefusalToTelemetryCode maps refusal strings to bounded t
     ['offline', 'bridge_offline'],
     ['disconnected', 'bridge_offline'],
     ['aborted', 'bridge_offline'],
+    ['remote-open-unsupported', 'bridge_refused'],
+    ['remote-clues-unsupported', 'bridge_refused'],
     ['some-unknown-reason', 'bridge_refused'],
     ['toString', 'bridge_refused'],
   ]
-  for (const [reason, expected] of cases) {
-    assert.equal(mapBridgeRefusalToTelemetryCode(reason), expected, `reason ${reason}`)
+  for (const [reason, expected] of coreCases) {
+    assert.equal(mapBridgeRefusalToTelemetryCode(reason), expected, `core reason ${reason}`)
   }
+
+  // Adapter-supplied refusalTelemetry mappings resolve adapter-specific reasons
+  // while preserving core precedence, prototype-key safety, and unknown fallback.
+  const adapterMappings = Object.assign(Object.create(null), ...ADAPTERS.map((a) => a.refusalTelemetry ?? {}))
+  assert.equal(mapBridgeRefusalToTelemetryCode('remote-open-unsupported', adapterMappings), 'bridge_route_denied')
+  assert.equal(mapBridgeRefusalToTelemetryCode('remote-clues-unsupported', adapterMappings), 'bridge_route_denied')
+  assert.equal(mapBridgeRefusalToTelemetryCode('some-unknown-reason', adapterMappings), 'bridge_refused')
+  assert.equal(mapBridgeRefusalToTelemetryCode('toString', { custom: 'bridge_route_denied' }), 'bridge_refused')
+  assert.equal(mapBridgeRefusalToTelemetryCode('constructor', { custom: 'bridge_route_denied' }), 'bridge_refused')
+  assert.equal(mapBridgeRefusalToTelemetryCode('offline', { offline: 'bridge_route_denied' }), 'bridge_offline', 'core rules win over extraMappings')
+  assert.equal(mapBridgeRefusalToTelemetryCode('custom', { custom: 'not_a_real_code' }), 'bridge_refused', 'invalid extra code falls back to bridge_refused')
 })
 
 test('Unit 1B: WS upgrade refusals throttle telemetry per (plugin, reason) while keeping 503 and diagnostics accurate', async (t) => {

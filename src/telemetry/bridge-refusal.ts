@@ -1,4 +1,6 @@
-import type { TelemetryErrorCode } from './schema.js'
+import { TELEMETRY_ERROR_CODES, type TelemetryErrorCode } from './schema.js'
+
+const VALID_TELEMETRY_ERROR_CODES: ReadonlySet<string> = new Set<string>(TELEMETRY_ERROR_CODES)
 
 const BRIDGE_REFUSAL_TELEMETRY_MAP: ReadonlyMap<string, TelemetryErrorCode> = new Map<string, TelemetryErrorCode>([
   ['not-consented', 'bridge_not_consented'],
@@ -20,8 +22,6 @@ const BRIDGE_REFUSAL_TELEMETRY_MAP: ReadonlyMap<string, TelemetryErrorCode> = ne
   ['plugin-unknown', 'bridge_not_on_server'],
 
   ['route-denied', 'bridge_route_denied'],
-  ['remote-open-unsupported', 'bridge_route_denied'],
-  ['remote-clues-unsupported', 'bridge_route_denied'],
   ['method-not-bridged', 'bridge_route_denied'],
   ['route-undeclared', 'bridge_route_denied'],
   ['method-undeclared', 'bridge_route_denied'],
@@ -35,7 +35,24 @@ const BRIDGE_REFUSAL_TELEMETRY_MAP: ReadonlyMap<string, TelemetryErrorCode> = ne
 /**
  * Map a plugin-bridge refusal reason string into the bounded telemetry error
  * code enum, preserving coarse root-cause buckets for aggregate health charts.
+ * Core rules take precedence over caller-supplied `extraMappings`.
  */
-export function mapBridgeRefusalToTelemetryCode(reason: string): TelemetryErrorCode {
-  return BRIDGE_REFUSAL_TELEMETRY_MAP.get(reason) ?? 'bridge_refused'
+export function mapBridgeRefusalToTelemetryCode(
+  reason: string,
+  extraMappings?: Readonly<Record<string, TelemetryErrorCode>> | ReadonlyMap<string, TelemetryErrorCode>,
+): TelemetryErrorCode {
+  const core = BRIDGE_REFUSAL_TELEMETRY_MAP.get(reason)
+  if (core !== undefined) return core
+  if (extraMappings !== undefined) {
+    let candidate: TelemetryErrorCode | undefined
+    if (extraMappings instanceof Map) {
+      candidate = extraMappings.get(reason)
+    } else if (Object.prototype.hasOwnProperty.call(extraMappings, reason)) {
+      candidate = (extraMappings as Readonly<Record<string, TelemetryErrorCode | undefined>>)[reason]
+    }
+    if (typeof candidate === 'string' && VALID_TELEMETRY_ERROR_CODES.has(candidate)) {
+      return candidate
+    }
+  }
+  return 'bridge_refused'
 }

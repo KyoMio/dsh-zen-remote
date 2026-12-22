@@ -14,9 +14,22 @@
  * as `../virtual-id.js` — nothing else.
  */
 
-import type { AdapterRoute, AdapterRequestContext, AdapterResponseContext, AdapterVerdict } from '../plugin-adapter-core.js'
+import type {
+  AdapterRoute,
+  AdapterRequestContext,
+  AdapterResponseContext,
+  AdapterVerdict,
+  TelemetryErrorCode,
+  ViaGatewayRefusalRule,
+} from '../plugin-adapter-core.js'
 
-export type { AdapterRoute, AdapterRequestContext, AdapterResponseContext, AdapterVerdict }
+export type {
+  AdapterRoute,
+  AdapterRequestContext,
+  AdapterResponseContext,
+  AdapterVerdict,
+  ViaGatewayRefusalRule,
+}
 
 /** One pluggable adapter. `versions` lists the EXACT plugin versions this
  * adapter was written against — the installed version must be among them
@@ -45,6 +58,13 @@ export interface BridgeAdapter {
    * `pluginBridgeConsent[plugin]` is explicitly set in config. Other plugins
    * default OFF. Never part of the route-table wire digest. */
   defaultConsent?: boolean
+  /** Via-gateway HTTP refusal rules for host-side endpoints belonging to this
+   * plugin that must never execute over remote gateway access. Never part of
+   * the route-table wire digest. */
+  viaGatewayRefusals?: readonly ViaGatewayRefusalRule[]
+  /** Mapping from adapter-specific bridge refusal reason strings to bounded
+   * telemetry error codes. Never part of the route-table wire digest. */
+  refusalTelemetry?: Readonly<Record<string, TelemetryErrorCode>>
   /** The sub-client half: rewrite or refuse on the way OUT to the relay,
    * and map the answer's real session ids back to virtual form. */
   client?: {

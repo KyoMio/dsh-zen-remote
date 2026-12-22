@@ -28,8 +28,20 @@ import { MAX_UPLOAD_BYTES } from './upload-limits.js'
 import type { BridgeLocator, NormalizedBridgeRoute, NormalizedDeclaration } from './plugin-bridge.js'
 import { BRIDGE_METHODS, DEFAULT_ROUTE_BODY_BYTES } from './plugin-bridge.js'
 import { isPlainObject as isRecord } from './plain-object.js'
+import { TELEMETRY_ERROR_CODES, type TelemetryErrorCode } from './telemetry/schema.js'
 
 export { fromVirtual }
+export type { TelemetryErrorCode }
+
+/** One via-gateway HTTP refusal rule declared by an adapter. Evaluated by
+ * `createRemoteConnectionGuard` on requests arriving with `x-zen-remote-via`.
+ * Never enters the adapter route-table digest. */
+export interface ViaGatewayRefusalRule {
+  path: string
+  match?: 'exact' | 'prefix'
+  methods?: readonly string[]
+  status?: number
+}
 
 /** Where a route's session id lives in a request (`AdapterRoute.locator`).
  * `query` names the search parameter; `path-segment` counts segments AFTER
@@ -193,6 +205,8 @@ export interface NormalizedAdapter {
 const PLUGIN_PATTERN = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/u
 const HEX16_PATTERN = /^[0-9a-f]{16}$/u
 const MAX_ROUTES = 64
+const TELEMETRY_ERROR_CODE_SET: ReadonlySet<string> = new Set<string>(TELEMETRY_ERROR_CODES)
+const FORBIDDEN_TELEMETRY_REASON_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype'])
 
 /** The body cap an ADAPTER route may declare: the relay's own upload
  * budget (`MAX_UPLOAD_BYTES` in upload-limits.ts), which the better-sidebar
@@ -253,13 +267,74 @@ function validateRequiresSurface(value: unknown, index: number): string | readon
 export function normalizeAdapter(input: unknown, installedVersion: string, options?: { surfaceDigest?: string }): NormalizedAdapter {
   if (!isRecord(input)) fail('adapter', 'expected an object')
   for (const key of Object.keys(input)) {
-    if (key !== 'plugin' && key !== 'versions' && key !== 'routes' && key !== 'client' && key !== 'server' && key !== 'surfaces' && key !== 'defaultConsent') {
+    if (
+      key !== 'plugin'
+      && key !== 'versions'
+      && key !== 'routes'
+      && key !== 'client'
+      && key !== 'server'
+      && key !== 'surfaces'
+      && key !== 'defaultConsent'
+      && key !== 'viaGatewayRefusals'
+      && key !== 'refusalTelemetry'
+    ) {
       fail(key, 'unknown field (typo guard)')
     }
   }
-  const { plugin, versions, routes, defaultConsent } = input
+  const { plugin, versions, routes, defaultConsent, viaGatewayRefusals, refusalTelemetry } = input
   if (defaultConsent !== undefined && typeof defaultConsent !== 'boolean') {
     fail('defaultConsent', 'must be a boolean')
+  }
+  if (viaGatewayRefusals !== undefined) {
+    if (!Array.isArray(viaGatewayRefusals)) {
+      fail('viaGatewayRefusals', 'must be an array of refusal rules')
+    }
+    for (const [ruleIndex, rule] of viaGatewayRefusals.entries()) {
+      if (!isRecord(rule)) fail(`viaGatewayRefusals[${ruleIndex}]`, 'expected an object')
+      for (const key of Object.keys(rule)) {
+        if (key !== 'path' && key !== 'match' && key !== 'methods' && key !== 'status') {
+          fail(`viaGatewayRefusals[${ruleIndex}].${key}`, 'unknown field (typo guard)')
+        }
+      }
+      const { path: rulePath, match: ruleMatch, methods: ruleMethods, status: ruleStatus } = rule
+      if (typeof rulePath !== 'string' || rulePath === '' || !rulePath.startsWith('/') || rulePath.includes('?') || rulePath.includes('#') || rulePath.includes('..') || /\s/u.test(rulePath)) {
+        fail(`viaGatewayRefusals[${ruleIndex}].path`, `"${String(rulePath)}" must be a plain absolute path`)
+      }
+      if (rulePath.startsWith('/_dsh/') || rulePath.startsWith('/api')) {
+        fail(`viaGatewayRefusals[${ruleIndex}].path`, `"${rulePath}" starts with a host-owned prefix (/_dsh/ or /api)`)
+      }
+      if (ruleMatch !== undefined && ruleMatch !== 'exact' && ruleMatch !== 'prefix') {
+        fail(`viaGatewayRefusals[${ruleIndex}].match`, 'must be "exact" or "prefix"')
+      }
+      if (ruleMethods !== undefined) {
+        if (!Array.isArray(ruleMethods) || ruleMethods.length === 0) {
+          fail(`viaGatewayRefusals[${ruleIndex}].methods`, 'must be a non-empty array of HTTP methods')
+        }
+        for (const entry of ruleMethods) {
+          if (typeof entry !== 'string' || !(BRIDGE_METHODS as readonly string[]).includes(entry)) {
+            fail(`viaGatewayRefusals[${ruleIndex}].methods`, `${JSON.stringify(entry ?? null)} is not one of ${BRIDGE_METHODS.join(', ')}`)
+          }
+        }
+      }
+      if (ruleStatus !== undefined) {
+        if (typeof ruleStatus !== 'number' || !Number.isInteger(ruleStatus) || ruleStatus < 400 || ruleStatus > 599) {
+          fail(`viaGatewayRefusals[${ruleIndex}].status`, 'must be an integer HTTP error status between 400 and 599')
+        }
+      }
+    }
+  }
+  if (refusalTelemetry !== undefined) {
+    if (!isRecord(refusalTelemetry)) {
+      fail('refusalTelemetry', 'expected an object (refusal reason → TelemetryErrorCode)')
+    }
+    for (const [reason, code] of Object.entries(refusalTelemetry)) {
+      if (reason === '' || FORBIDDEN_TELEMETRY_REASON_KEYS.has(reason)) {
+        fail(`refusalTelemetry.${reason}`, 'reason key must be a non-empty plain string')
+      }
+      if (typeof code !== 'string' || !TELEMETRY_ERROR_CODE_SET.has(code)) {
+        fail(`refusalTelemetry.${reason}`, `"${String(code)}" is not a valid TelemetryErrorCode`)
+      }
+    }
   }
   if (typeof plugin !== 'string' || plugin === '' || plugin.length > 214 || !PLUGIN_PATTERN.test(plugin)) {
     fail('plugin', `"${String(plugin)}" is not an npm package name`)
