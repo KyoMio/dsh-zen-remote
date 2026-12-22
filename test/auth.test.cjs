@@ -174,8 +174,9 @@ test('rate limit hits unpaired clients only', async () => {
   } finally { await stop() }
 })
 
-test('lan-gate.config.json configures the gateway (env absent)', async () => {
+test('lan-gate.config.json configures the gateway (env absent)', async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mobile-pwa-test-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   fs.writeFileSync(path.join(home, 'lan-gate.config.json'), JSON.stringify({ rateLimit: 5 }))
   const target = await startMockTarget(0)
   const gw = startGatewayAt(home, 0, target.address().port)
@@ -189,12 +190,12 @@ test('lan-gate.config.json configures the gateway (env absent)', async () => {
     assert.ok(saw429, 'file-configured rateLimit=5 enforced on unpaired client')
   } finally {
     await stopAll(target, gw.child)
-    fs.rmSync(home, { recursive: true, force: true })
   }
 })
 
-test('v1 state file is archived, not loaded', async () => {
+test('v1 state file is archived, not loaded', async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mobile-pwa-test-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   fs.writeFileSync(path.join(home, 'lan-gate-state.json'), JSON.stringify({ decisions: { '192.168.1.5': { allow: true, token: 'x' } } }))
   const target = await startMockTarget(0)
   const gw = startGatewayAt(home, 0, target.address().port)
@@ -205,7 +206,6 @@ test('v1 state file is archived, not loaded', async () => {
     assert.ok(fs.existsSync(path.join(home, 'lan-gate-state.json.v1.bak')), 'v1 archived')
   } finally {
     await stopAll(target, gw.child)
-    fs.rmSync(home, { recursive: true, force: true })
   }
 })
 

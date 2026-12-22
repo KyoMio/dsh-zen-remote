@@ -62,9 +62,10 @@ function rawGet(port, urlPath, headers) {
   })
 }
 
-test('T13-1: a v2 state file without roles backfills role=web and is written back, version stays 2', async () => {
+test('T13-1: a v2 state file without roles backfills role=web and is written back, version stays 2', async (t) => {
   const webpush = require('web-push')
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-roles-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   fs.writeFileSync(path.join(home, 'lan-gate-state.json'), JSON.stringify({
     version: 2,
     vapid: webpush.generateVAPIDKeys(),
@@ -88,7 +89,6 @@ test('T13-1: a v2 state file without roles backfills role=web and is written bac
     assert.strictEqual(onDisk.devices.legacy2.role, 'web')
   } finally {
     await stopAll(target.server, gw.child)
-    fs.rmSync(home, { recursive: true, force: true })
   }
 })
 
@@ -518,8 +518,9 @@ test('T59-fix: a pairing name cut at 39 chars + an emoji keeps the WHOLE emoji; 
   assert.strictEqual(new Map(status.devices.map((d) => [d.id, d.name])).get(j.id), 'ab\uFFFD')
 })
 
-test('T59-fix: a poisoned name in the STATE FILE is scrubbed at boot and every request works', async () => {
+test('T59-fix: a poisoned name in the STATE FILE is scrubbed at boot and every request works', async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 't59fix-state-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const poisonName = 'x'.repeat(10) + '\ud800'
   const token = 'f'.repeat(64)
   const state = {
@@ -553,6 +554,5 @@ test('T59-fix: a poisoned name in the STATE FILE is scrubbed at boot and every r
     assert.strictEqual(onDisk.devices.deadbeef.name, 'x'.repeat(10) + '\uFFFD', 'the rewrite landed')
   } finally {
     await stopAll(target.server, gw.child)
-    fs.rmSync(home, { recursive: true, force: true })
   }
 })
