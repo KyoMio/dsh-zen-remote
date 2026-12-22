@@ -2860,3 +2860,86 @@ test('probeStunNatType resolves to cone when interfaces throws ERR_SYSTEM_ERROR'
   }
   assert.deepEqual(uncaught, [])
 })
+
+test('beginPunch resets punchWindowMs and punchRounds on first reflexiveEndpoint while preserving active probing and bounding duplicates', async () => {
+  const A = generatePeerIdentity()
+  const B = generatePeerIdentity()
+  const clock = manualClock()
+  let fallbacks = 0
+  const { mgr, socket } = await makeManager(A, clock, {
+    punchIntervalMs: 100,
+    punchRounds: 10,
+    punchWindowMs: 1000,
+    onPunchFallback: () => { fallbacks += 1 },
+  })
+  const lanSink = await openSocket('127.0.0.1')
+  const reflexiveSink = await openSocket('127.0.0.1')
+  const lanHellos = []
+  const reflexiveHellos = []
+  lanSink.on('message', (buf) => {
+    try { lanHellos.push(JSON.parse(buf.toString('utf8'))) } catch {}
+  })
+  reflexiveSink.on('message', (buf) => {
+    try { reflexiveHellos.push(JSON.parse(buf.toString('utf8'))) } catch {}
+  })
+  const waitPacketCount = async (arr, expected, label) => {
+    const deadline = Date.now() + 2000
+    while (arr.length < expected && Date.now() < deadline) await sleep(5)
+    assert.equal(arr.length, expected, label)
+  }
+
+  try {
+    const lanEp = endpointOf(lanSink)
+    const refEp = endpointOf(reflexiveSink)
+
+    // Round 0 fires immediately at t=0; advance 600ms -> rounds 0..6 (7 rounds), 400ms remaining.
+    mgr.beginPunch({
+      peerNodeId: B.nodeId,
+      peerPublicKeyHex: B.publicKeyHex,
+      lanEndpoints: [lanEp],
+      reflexiveEndpoint: null,
+    })
+    clock.advance(600)
+    await waitPacketCount(lanHellos, 7, '7 initial LAN HELLO rounds before reflexive arrival')
+    const initialNonce = lanHellos[0].nonce
+    const initialEph = lanHellos[0].ephPubHex
+
+    // First reflexiveEndpoint arrives at t=600ms -> resets 1000ms window and 10 rounds without rotating key/nonce.
+    mgr.beginPunch({
+      peerNodeId: B.nodeId,
+      peerPublicKeyHex: B.publicKeyHex,
+      lanEndpoints: [lanEp],
+      reflexiveEndpoint: refEp,
+    })
+    await waitPacketCount(reflexiveHellos, 1, 'immediate round-0 HELLO to new reflexive endpoint')
+    await waitPacketCount(lanHellos, 8, 'active LAN candidate continues receiving HELLOs')
+    assert.equal(reflexiveHellos[0].nonce, initialNonce, 'reset preserves active handshake nonce')
+    assert.equal(reflexiveHellos[0].ephPubHex, initialEph, 'reset preserves active ephemeral X25519 key')
+
+    // Advancing past the original 1000ms deadline (t=1100ms) must NOT trigger fallback.
+    clock.advance(500)
+    assert.equal(fallbacks, 0, 'original 1000ms window was replaced by fresh 1000ms window')
+
+    // Duplicate notification at t=1100ms must NOT extend the window again.
+    mgr.beginPunch({
+      peerNodeId: B.nodeId,
+      peerPublicKeyHex: B.publicKeyHex,
+      lanEndpoints: [lanEp],
+      reflexiveEndpoint: refEp,
+    })
+    clock.advance(499)
+    assert.equal(fallbacks, 0, 'fallback has not fired before fresh 1000ms window ends (t=1599ms)')
+    clock.advance(1)
+    assert.equal(fallbacks, 1, 'fallback fires at exactly t=1600ms (1000ms after first reflexive arrival)')
+    await waitPacketCount(reflexiveHellos, 10, 'fresh 10 punchRounds delivered to reflexive endpoint')
+    await waitPacketCount(lanHellos, 17, 'LAN candidate received all 7 initial + 10 reset rounds')
+  } finally {
+    await closeManager({ mgr, socket })
+    const c1 = waitClose(lanSink)
+    const c2 = waitClose(reflexiveSink)
+    lanSink.close()
+    reflexiveSink.close()
+    await Promise.all([c1, c2])
+  }
+})
+

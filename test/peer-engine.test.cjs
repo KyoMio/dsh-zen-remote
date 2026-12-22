@@ -4199,3 +4199,298 @@ test('welcome with two peers reads networkInterfaces once when the first read fa
   }
   assert.deepEqual(uncaught, [])
 })
+
+test('punch-coordinate honors startAfterMs via injected clock, clamps upper bound, and cancels superseded/dropped timers', async (t) => {
+  const clock = manualClock()
+  const gateway = await startFakeWsGateway({ challenge: true })
+  gateway.welcome = authorizedWelcome()
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-punch-start-after-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const stateFile = path.join(home, 'zen-remote-state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  writePeerNetwork(stateFile, {
+    gatewayWsUrl: `ws://127.0.0.1:${gateway.port}`,
+    gatewayHttpOrigin: `http://127.0.0.1:${gateway.port}`,
+    networkId: NET_ID,
+    joinedAt: 1,
+  })
+  const sock = await openUdp()
+  const logs = []
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'test',
+    serverName: () => 'start-after-node',
+    udpSocket: sock,
+    udpProbe: null,
+    clock,
+    log: (line) => logs.push(line),
+  })
+  t.after(async () => {
+    engine.stop()
+    await gateway.close()
+    try { sock.close() } catch {}
+  })
+  engine.resumeFromState()
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'node authorized')
+
+  const peer1 = generatePeerIdentity()
+  const peer2 = generatePeerIdentity()
+  const peer3 = generatePeerIdentity()
+  const peer4 = generatePeerIdentity()
+
+  // 1. Delays announcePeer/beginPunch by startAfterMs via injected clock.
+  const beforePeer1 = clock.pendingCount()
+  gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer1.nodeId,
+    publicKeyHex: peer1.publicKeyHex,
+    lanEndpoints: ['198.51.100.11:5000'],
+    reflexiveEndpoint: null,
+    startAfterMs: 120,
+  })
+  await waitFor(() => clock.pendingCount() > beforePeer1, 'startAfterMs timer armed')
+  clock.advance(119)
+  assert.equal(engine.status().peers.some((p) => p.nodeId === peer1.nodeId), false, 'does not fire before startAfterMs')
+  clock.advance(1)
+  assert.equal(engine.status().peers.some((p) => p.nodeId === peer1.nodeId), true, 'fires at startAfterMs')
+
+  // 2. Clamps excessively large startAfterMs to the safe upper bound (2000ms).
+  gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer2.nodeId,
+    publicKeyHex: peer2.publicKeyHex,
+    lanEndpoints: ['198.51.100.12:5000'],
+    reflexiveEndpoint: null,
+    startAfterMs: 999_999,
+  })
+  await sleep(20)
+  clock.advance(1999)
+  assert.equal(engine.status().peers.some((p) => p.nodeId === peer2.nodeId), false, 'clamped timer has not fired at 1999ms')
+  clock.advance(1)
+  assert.equal(engine.status().peers.some((p) => p.nodeId === peer2.nodeId), true, 'clamped timer fires at 2000ms')
+
+  // 3. Superseding punch-coordinate replaces the earlier pending timer.
+  logs.length = 0
+  gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer1.nodeId,
+    publicKeyHex: peer1.publicKeyHex,
+    lanEndpoints: ['198.51.100.11:5000'],
+    reflexiveEndpoint: '203.0.113.10:4001',
+    startAfterMs: 150,
+  })
+  await sleep(20)
+  clock.advance(50)
+  gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer1.nodeId,
+    publicKeyHex: peer1.publicKeyHex,
+    lanEndpoints: ['198.51.100.11:5000'],
+    reflexiveEndpoint: '203.0.113.10:4002',
+    startAfterMs: 150,
+  })
+  await sleep(20)
+  clock.advance(100)
+  assert.equal(
+    logs.some((l) => l.includes(`beginPunch(${peer1.nodeId})`)),
+    false,
+    'superseded timer must not fire at old deadline',
+  )
+  clock.advance(50)
+  assert.equal(
+    logs.filter((l) => l.includes(`beginPunch(${peer1.nodeId})`)).length,
+    1,
+    'only the latest punch-coordinate fires at its deadline',
+  )
+
+  // 4. peer-left cancels a pending delayed punch-coordinate timer.
+  gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer3.nodeId,
+    publicKeyHex: peer3.publicKeyHex,
+    lanEndpoints: ['198.51.100.13:5000'],
+    reflexiveEndpoint: null,
+    startAfterMs: 150,
+  })
+  await sleep(20)
+  gateway.send({ type: 'peer-left', nodeId: peer3.nodeId })
+  await sleep(20)
+  clock.advance(200)
+  assert.equal(engine.status().peers.some((p) => p.nodeId === peer3.nodeId), false, 'peer-left cancelled pending timer')
+
+  // 5. forceRelay=true cancels pending delayed punch-coordinate timers.
+  gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer4.nodeId,
+    publicKeyHex: peer4.publicKeyHex,
+    lanEndpoints: ['198.51.100.14:5000'],
+    reflexiveEndpoint: null,
+    startAfterMs: 150,
+  })
+  await sleep(20)
+  gateway.send({ type: 'network-updated', networkId: NET_ID, forceRelay: true })
+  await waitFor(() => engine.status().forceRelay === true, 'forceRelay enabled')
+  clock.advance(200)
+  assert.equal(engine.status().peers.some((p) => p.nodeId === peer4.nodeId), false, 'forceRelay cancelled pending timer')
+
+  // 6. stop() cancels pending delayed punch-coordinate timers cleanly.
+  gateway.send({ type: 'network-updated', networkId: NET_ID, forceRelay: false })
+  await waitFor(() => engine.status().forceRelay === false, 'forceRelay disabled')
+  gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer4.nodeId,
+    publicKeyHex: peer4.publicKeyHex,
+    lanEndpoints: ['198.51.100.14:5000'],
+    reflexiveEndpoint: null,
+    startAfterMs: 150,
+  })
+  await sleep(20)
+  engine.stop()
+  clock.advance(500)
+  assert.equal(engine.status().peers.length, 0, 'stop() cleared all pending punch timers')
+})
+
+test('delayed STUN (>500ms) WAN simulation: symmetric punch-coordinate with startAfterMs completes direct UDP without fallback', async (t) => {
+  const clockA = manualClock()
+  const clockB = manualClock()
+  const gwA = await startFakeWsGateway({ challenge: true })
+  const gwB = await startFakeWsGateway({ challenge: true })
+  gwA.welcome = authorizedWelcome({ peerDirectMaxRttMs: 0 })
+  gwB.welcome = authorizedWelcome({ peerDirectMaxRttMs: 0 })
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-delayed-stun-wan-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const stateA = path.join(home, 'a-state.json')
+  const stateB = path.join(home, 'b-state.json')
+  const idA = ensurePeerIdentity(stateA)
+  const idB = ensurePeerIdentity(stateB)
+  writePeerNetwork(stateA, {
+    gatewayWsUrl: `ws://127.0.0.1:${gwA.port}`,
+    gatewayHttpOrigin: `http://127.0.0.1:${gwA.port}`,
+    networkId: NET_ID,
+    joinedAt: 1,
+  })
+  writePeerNetwork(stateB, {
+    gatewayWsUrl: `ws://127.0.0.1:${gwB.port}`,
+    gatewayHttpOrigin: `http://127.0.0.1:${gwB.port}`,
+    networkId: NET_ID,
+    joinedAt: 1,
+  })
+
+  const sockA = await openUdp()
+  const sockB = await openUdp()
+  const logsA = []
+  const logsB = []
+  const engineA = createPeerEngine({
+    stateFile: stateA,
+    identity: idA,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'test',
+    serverName: () => 'wan-a',
+    udpSocket: sockA,
+    udpProbe: null,
+    clock: clockA,
+    punch: { punchIntervalMs: 100, punchRounds: 10, punchWindowMs: 1000 },
+    log: (line) => logsA.push(line),
+  })
+  const engineB = createPeerEngine({
+    stateFile: stateB,
+    identity: idB,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'test',
+    serverName: () => 'wan-b',
+    udpSocket: sockB,
+    udpProbe: null,
+    clock: clockB,
+    punch: { punchIntervalMs: 100, punchRounds: 10, punchWindowMs: 1000 },
+    log: (line) => logsB.push(line),
+  })
+  t.after(async () => {
+    engineA.stop()
+    engineB.stop()
+    await Promise.all([gwA.close(), gwB.close()])
+    try { sockA.close() } catch {}
+    try { sockB.close() } catch {}
+  })
+  engineA.resumeFromState()
+  engineB.resumeFromState()
+
+  await waitFor(
+    () => engineA.status().gatewayState === 'authorized' && engineB.status().gatewayState === 'authorized',
+    'both WAN peers authorized',
+  )
+
+  // Initial join: both WAN peers receive unreachable LAN endpoints and null reflexiveEndpoint.
+  gwA.send({
+    type: 'peer-joined',
+    nodeId: idB.nodeId,
+    publicKeyHex: idB.publicKeyHex,
+    name: 'wan-b',
+    lanEndpoints: ['198.51.100.2:5500'],
+    reflexiveEndpoint: null,
+    connSeq: 1,
+  })
+  gwB.send({
+    type: 'peer-joined',
+    nodeId: idA.nodeId,
+    publicKeyHex: idA.publicKeyHex,
+    name: 'wan-a',
+    lanEndpoints: ['198.51.100.1:5500'],
+    reflexiveEndpoint: null,
+    connSeq: 1,
+  })
+  await waitFor(
+    () => logsA.some((l) => l.includes(`beginPunch(${idB.nodeId})`))
+      && logsB.some((l) => l.includes(`beginPunch(${idA.nodeId})`)),
+    'both peers started initial LAN punch',
+  )
+
+  // Simulate delayed STUN taking 650ms (>500ms) while initial LAN probes exhaust 6 rounds.
+  clockA.advance(650)
+  clockB.advance(650)
+  assert.equal(logsA.some((l) => l.includes('punch fallback')), false, 'A has not fallen back at 650ms')
+  assert.equal(logsB.some((l) => l.includes('punch fallback')), false, 'B has not fallen back at 650ms')
+
+  // Gateway sends symmetric punch-coordinate with real reflexive endpoints and matching startAfterMs: 20.
+  gwA.send({
+    type: 'punch-coordinate',
+    peerNodeId: idB.nodeId,
+    publicKeyHex: idB.publicKeyHex,
+    lanEndpoints: ['198.51.100.2:5500'],
+    reflexiveEndpoint: endpointOf(sockB),
+    connSeq: 1,
+    startAfterMs: 20,
+  })
+  gwB.send({
+    type: 'punch-coordinate',
+    peerNodeId: idA.nodeId,
+    publicKeyHex: idA.publicKeyHex,
+    lanEndpoints: ['198.51.100.1:5500'],
+    reflexiveEndpoint: endpointOf(sockA),
+    connSeq: 1,
+    startAfterMs: 20,
+  })
+  await sleep(20)
+
+  // Both wait for startAfterMs (20ms) and launch synchronized punch windows.
+  clockA.advance(20)
+  clockB.advance(20)
+
+  await waitFor(() => {
+    const pA = engineA.status().peers.find((p) => p.nodeId === idB.nodeId)
+    const pB = engineB.status().peers.find((p) => p.nodeId === idA.nodeId)
+    return (pA?.path === 'lan' || pA?.path === 'p2p') && (pB?.path === 'lan' || pB?.path === 'p2p')
+  }, 'both WAN peers established direct UDP path')
+
+  // Advance past the original 1000ms punch window and verify neither peer ever hit onPunchFallback.
+  clockA.advance(500)
+  clockB.advance(500)
+  assert.equal(logsA.some((l) => l.includes('punch fallback')), false, 'A completed direct UDP without fallback')
+  assert.equal(logsB.some((l) => l.includes('punch fallback')), false, 'B completed direct UDP without fallback')
+})
+

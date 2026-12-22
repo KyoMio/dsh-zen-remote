@@ -60,6 +60,7 @@ const NODE_ID_PATTERN = /^[0-9a-f]{8}$/
 const NETWORK_ID_PATTERN = /^[0-9a-fA-F]{16}$/
 const HEX64 = /^[0-9a-fA-F]{64}$/
 const MAX_PUNCH_CANDIDATES = 16
+const MAX_REFLEXIVE_WINDOW_RESETS = 1
 const FAST_PROBE_COOLDOWN_MS = 5_000
 
 export const STUN_PROBE_DOMAIN = 'zr-stun-probe-v1'
@@ -622,6 +623,7 @@ export interface PunchPeerInfo {
   peerPublicKeyHex: string
   lanEndpoints: string[]
   reflexiveEndpoint?: string | null
+  resetWindow?: boolean
 }
 
 export interface PunchRemoteInfo {
@@ -692,6 +694,8 @@ interface PunchSession {
   peerEphPubHex: string | null
   derivedPair: string | null
   candidates: string[]
+  reflexiveEndpoint: string | null
+  reflexiveWindowResets: number
   endpoint: string | null
   ciphers: PeerSessionCiphers | null
   rttMs: number | null
@@ -947,8 +951,11 @@ export class PeerPunchManager {
     }
     if (nodeId === this.identity.nodeId) throw new TypeError('cannot punch ourselves')
     const candidates: string[] = []
+    const nextReflexive = typeof peer.reflexiveEndpoint === 'string' && parseEndpoint(peer.reflexiveEndpoint)
+      ? peer.reflexiveEndpoint
+      : null
     const raw = [...(Array.isArray(peer.lanEndpoints) ? peer.lanEndpoints : [])]
-    if (peer.reflexiveEndpoint) raw.push(peer.reflexiveEndpoint)
+    if (nextReflexive) raw.push(nextReflexive)
     for (const endpoint of raw) {
       if (typeof endpoint === 'string' && parseEndpoint(endpoint) && !candidates.includes(endpoint)) {
         candidates.push(endpoint)
@@ -960,6 +967,7 @@ export class PeerPunchManager {
         for (const ep of candidates) {
           if (!existing.candidates.includes(ep)) existing.candidates.push(ep)
         }
+        if (nextReflexive !== null) existing.reflexiveEndpoint = nextReflexive
         return
       }
       if (existing.state === 'punching' && existing.peerPublicKeyHex === peer.peerPublicKeyHex) {
@@ -970,13 +978,23 @@ export class PeerPunchManager {
             added.push(ep)
           }
         }
-        if (added.length > 0) this.sendHellos(existing, added)
+        const reflexiveAdded = nextReflexive !== null && added.includes(nextReflexive)
+        const shouldResetWindow =
+          existing.reflexiveWindowResets < MAX_REFLEXIVE_WINDOW_RESETS &&
+          (reflexiveAdded || (peer.resetWindow === true && nextReflexive !== null && existing.reflexiveEndpoint !== nextReflexive))
+        if (nextReflexive !== null) existing.reflexiveEndpoint = nextReflexive
+        if (shouldResetWindow) {
+          existing.reflexiveWindowResets += 1
+          this.schedulePunchRounds(existing)
+        } else if (added.length > 0) {
+          this.sendHellos(existing, added)
+        }
         return
       }
       this.clearSessionTimers(existing)
       this.sessions.delete(nodeId)
     }
-    const session = this.createSession(nodeId, peer.peerPublicKeyHex, candidates)
+    const session = this.createSession(nodeId, peer.peerPublicKeyHex, candidates, nextReflexive)
     this.startPunchRounds(session)
   }
 
@@ -1096,7 +1114,12 @@ export class PeerPunchManager {
     }
   }
 
-  private createSession(nodeId: string, publicKeyHex: string, candidates: string[]): PunchSession {
+  private createSession(
+    nodeId: string,
+    publicKeyHex: string,
+    candidates: string[],
+    reflexiveEndpoint: string | null = null,
+  ): PunchSession {
     const session: PunchSession = {
       peerNodeId: nodeId,
       peerPublicKeyHex: publicKeyHex,
@@ -1107,6 +1130,8 @@ export class PeerPunchManager {
       peerEphPubHex: null,
       derivedPair: null,
       candidates,
+      reflexiveEndpoint,
+      reflexiveWindowResets: 0,
       endpoint: null,
       ciphers: null,
       rttMs: null,
@@ -1223,6 +1248,12 @@ export class PeerPunchManager {
     session.derivedPair = null
     session.ciphers = null
     session.rttMs = null
+    session.reflexiveWindowResets = 0
+    this.schedulePunchRounds(session)
+  }
+
+  private schedulePunchRounds(session: PunchSession): void {
+    this.clearSessionTimers(session)
     let round = 0
     const fire = (): void => {
       if (this.closed || session.state !== 'punching') return
