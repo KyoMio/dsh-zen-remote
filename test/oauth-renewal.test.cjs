@@ -61,6 +61,48 @@ function sendGatewayJson(res, status, body) {
   res.end(bytes)
 }
 
+function createManualTimers(clock) {
+  let nextId = 1
+  const pending = new Map()
+  const waiters = []
+  const notify = () => {
+    while (waiters.length > 0) waiters.shift()()
+  }
+  return {
+    pending,
+    setTimeout(fn, ms = 0) {
+      const id = nextId++
+      pending.set(id, { fn, dueAt: clock.now + ms, ms })
+      notify()
+      return id
+    },
+    clearTimeout(id) {
+      pending.delete(id)
+    },
+    waitForTimer(predicate = () => pending.size > 0) {
+      if (predicate()) return Promise.resolve()
+      return new Promise((resolve) => {
+        const check = () => {
+          if (predicate()) resolve()
+          else waiters.push(check)
+        }
+        waiters.push(check)
+      })
+    },
+    advance(ms) {
+      clock.now += ms
+      const due = [...pending.entries()]
+        .filter(([, entry]) => entry.dueAt <= clock.now)
+        .sort((a, b) => a[1].dueAt - b[1].dueAt)
+      for (const [id, entry] of due) {
+        if (!pending.has(id)) continue
+        pending.delete(id)
+        entry.fn()
+      }
+    },
+  }
+}
+
 async function waitFor(predicate, timeoutMs = 2500, stepMs = 10) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -99,6 +141,7 @@ async function startMockGateway(options = {}) {
   const initialAccessToken = state.accessToken
   const initialRefreshToken = state.refreshToken
   const acceptedAccess = new Set(state.acceptAccess ? [state.accessToken] : [])
+  const refreshWaiters = []
   let server
 
   const rotate = () => {
@@ -147,6 +190,12 @@ async function startMockGateway(options = {}) {
       if (pathname === '/api/v1/oauth/token' && req.method === 'POST') {
         const token = body?.refresh_token
         state.refreshRequests.push({ body, headers: req.headers, at: state.now() })
+        for (let i = refreshWaiters.length - 1; i >= 0; i -= 1) {
+          if (state.refreshRequests.length >= refreshWaiters[i].count) {
+            const waiter = refreshWaiters.splice(i, 1)[0]
+            waiter.resolve()
+          }
+        }
         if (state.mode === '503') {
           sendGatewayJson(res, 503, { ok: false, error: { code: 'gateway-unavailable' } })
           return
@@ -267,6 +316,10 @@ async function startMockGateway(options = {}) {
     url,
     origin: url,
     setMode(mode) { state.mode = mode },
+    waitForRefresh(count = 1) {
+      if (state.refreshRequests.length >= count) return Promise.resolve()
+      return new Promise((resolve) => { refreshWaiters.push({ count, resolve }) })
+    },
     async close() {
       server.closeAllConnections?.()
       await new Promise((resolve) => server.close(() => resolve()))
@@ -416,27 +469,50 @@ test('503, 429 and network drop never clear persisted credentials; background ba
     ...(await import(STATE_STORE_URL)),
   }
   for (const fault of ['503', '429', 'drop']) {
-    const gateway = await startMockGateway({ acceptInitialAccess: false, mode: fault })
+    const clock = { now: Date.now() }
+    const timers = createManualTimers(clock)
+    const gateway = await startMockGateway({ acceptInitialAccess: false, mode: fault, now: () => clock.now })
     t.after(() => gateway.close())
     const file = makeTempState(t)
-    const seeded = seedRecord(mods, file, gateway, { expiresAt: Date.now() - 30 * 60_000 })
-    const client = new mods.PairingOAuthClient(fetch, storageFor(mods, file), {
+    const seeded = seedRecord(mods, file, gateway, {
+      expiresAt: clock.now - 30 * 60_000,
+      refreshExpiresAt: clock.now + 30 * 24 * 60 * 60_000,
+    })
+    const baseStorage = storageFor(mods, file)
+    let resolveRecovered
+    const recoveredPromise = new Promise((resolve) => { resolveRecovered = resolve })
+    const storage = {
+      load: () => baseStorage.load(),
+      save: (record) => {
+        baseStorage.save(record)
+        if (record.token !== seeded.token) resolveRecovered(record)
+      },
+      clear: () => baseStorage.clear(),
+    }
+    const client = new mods.PairingOAuthClient(fetch, storage, {
+      now: () => clock.now,
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
       backoffMs: [40, 80, 160],
       heartbeatMs: 60_000,
       random: () => 0.5,
     })
     t.after(() => client.dispose())
+    const firstAttempt = gateway.waitForRefresh(1)
     client.startBackgroundRenewal()
-    assert.equal(await waitFor(() => gateway.state.refreshRequests.length >= 1), true, `${fault}: first background attempt reached the gateway`)
+    await firstAttempt
     await assert.rejects(() => client.networks(), (error) => error && error.name !== 'AssertionError', `${fault}: foreground call fails while the gateway is unhealthy`)
     const preserved = mods.readPairingOAuth(file)
     assert.equal(preserved?.refreshToken, seeded.refreshToken, `${fault}: 503/429/drop must never clear the refresh token`)
     assert.equal(preserved?.generation, 1, `${fault}: failed refresh never bumps the persisted generation`)
     assert.equal(client.status().state, 'ready', `${fault}: transient outage is not reported as terminal expiry`)
 
+    await timers.waitForTimer(() => [...timers.pending.values()].some((entry) => entry.ms >= 1_000 && entry.ms <= 60_000))
     gateway.setMode('ok')
-    assert.equal(await waitFor(() => mods.readPairingOAuth(file)?.token !== seeded.token, 3000), true, `${fault}: backoff retries and renews once the gateway recovers`)
+    timers.advance(2_000)
+    await recoveredPromise
     const recovered = mods.readPairingOAuth(file)
+    assert.notEqual(recovered.token, seeded.token, `${fault}: backoff retries and renews once the gateway recovers`)
     assert.equal(recovered.refreshToken, gateway.state.refreshToken)
     assert.equal(recovered.generation, 2)
     assert.equal(gateway.state.refreshRequests.length >= 2, true)
@@ -936,33 +1012,49 @@ test('MF-05: forced 401 refresh failure does not spin a 0ms background timer and
     ...(await import(PAIRING_OAUTH_URL)),
     ...(await import(STATE_STORE_URL)),
   }
-  const gateway = await startMockGateway({ acceptInitialAccess: false, mode: '503' })
+  const clock = { now: Date.now() }
+  const timers = createManualTimers(clock)
+  const gateway = await startMockGateway({ acceptInitialAccess: false, mode: '503', now: () => clock.now })
   t.after(() => gateway.close())
   const file = makeTempState(t)
-  const seeded = seedRecord(mods, file, gateway, { expiresAt: Date.now() + 10 * 60_000 })
+  const seeded = seedRecord(mods, file, gateway, {
+    expiresAt: clock.now + 10 * 60_000,
+    refreshExpiresAt: clock.now + 30 * 24 * 60 * 60_000,
+  })
   let loadCount = 0
+  let resolveRecovered
+  const recoveredPromise = new Promise((resolve) => { resolveRecovered = resolve })
   const baseStorage = storageFor(mods, file)
   const storage = {
     load: () => { loadCount += 1; return baseStorage.load() },
-    save: (record) => baseStorage.save(record),
+    save: (record) => {
+      baseStorage.save(record)
+      if (record.token !== seeded.token) resolveRecovered(record)
+    },
     clear: () => baseStorage.clear(),
   }
   const client = new mods.PairingOAuthClient(fetch, storage, {
+    now: () => clock.now,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
     backoffMs: [20, 40],
     heartbeatMs: 60_000,
     random: () => 0.5,
   })
   t.after(() => client.dispose())
   client.startBackgroundRenewal()
-  await sleep(30)
   await assert.rejects(() => client.networks(), (error) => error?.code === 'gateway-unavailable' || error?.code === 'temporarily_unavailable')
   assert.equal(gateway.state.refreshRequests.length, 1)
   assert.equal(mods.readPairingOAuth(file).refreshToken, seeded.refreshToken, 'transient forced failure preserves credentials')
+  await timers.waitForTimer(() => [...timers.pending.values()].some((entry) => entry.ms >= 1_000 && entry.ms <= 60_000))
+  const backoffTimer = [...timers.pending.values()].find((entry) => entry.ms <= 60_000)
+  assert.ok(backoffTimer && backoffTimer.ms >= 1_000, 'forced refresh failure arms a bounded backoff timer instead of a 0ms spin')
   const readsAfterFailure = loadCount
   gateway.setMode('ok')
-  assert.equal(await waitFor(() => mods.readPairingOAuth(file).token !== seeded.token, 2500, 10), true, 'force-pending refresh retries after backoff even before earlyExpiry')
+  timers.advance(backoffTimer.ms)
+  await recoveredPromise
   const readsAfterRecovery = loadCount
-  await sleep(150)
+  timers.advance(150)
   assert.ok(loadCount - readsAfterRecovery <= 8, `no 0ms timer spin after backoff (reads delta ${loadCount - readsAfterRecovery})`)
   assert.ok(loadCount - readsAfterFailure < 80, 'background retry stayed bounded')
   assert.equal(gateway.state.refreshRequests.length, 2)
