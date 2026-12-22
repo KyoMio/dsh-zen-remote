@@ -85,7 +85,7 @@ function manualClock() {
   }
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const { sleep } = require('./helpers/wait.cjs')
 
 function defer() {
   let resolve

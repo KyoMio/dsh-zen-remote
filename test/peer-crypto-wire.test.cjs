@@ -1258,3 +1258,9 @@ test('packEncryptedFrame / unpackEncryptedFrame: explicit WS 16 KiB frame cap le
   assert.ok(opened)
   assert.deepEqual(Buffer.from(opened.plaintext), jumboPayload)
 })
+
+test('parseInviteUri: normalizes default :443 port on zr-net invite origins', () => {
+  const parsed = parseInviteUri('zr-net://gw.example.test:443/0123456789abcdef')
+  assert.equal(parsed?.httpOrigin, 'https://gw.example.test')
+  assert.equal(parsed?.wsUrl, 'wss://gw.example.test')
+})

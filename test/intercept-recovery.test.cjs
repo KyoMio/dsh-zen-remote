@@ -132,14 +132,8 @@ function createLocalGate(signal) {
   }
 }
 
-/** Poll until the predicate holds, failing loudly. */
-async function waitFor(predicate, ms = 4000) {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > ms) throw new Error('waitFor timeout')
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-}
+const { waitFor: waitForShared } = require('./helpers/wait.cjs')
+const waitFor = (predicate, ms = 4000) => waitForShared(predicate, ms)
 
 /** One wired scenario: real relay client + real intercept + fake server +
  * manual clock, the merged workspace/follow consumer collecting frames, the

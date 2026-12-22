@@ -20,16 +20,15 @@ const PAIRING_OAUTH_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'peer'
 const STATE_STORE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'state-store.js')).href
 const CLIENT_ROUTES_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'client-routes.js')).href
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-const GRACE_WINDOW_MS = 30_000
+const { sleep, waitUntil } = require('./helpers/wait.cjs')
+const {
+  GRACE_WINDOW_MS,
+  randomToken,
+  hashRefreshToken,
+  startMockOAuthGateway: startMockGateway,
+} = require('./helpers/oauth-gateway.cjs')
 
-function randomToken() {
-  return randomBytes(32).toString('base64url')
-}
-
-function hashRefreshToken(token) {
-  return createHash('sha256').update(String(token)).digest('hex')
-}
+const waitFor = (predicate, timeoutMs = 2500, stepMs = 20) => waitUntil(predicate, timeoutMs, stepMs)
 
 function makeTempState(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-oauth-renewal-'))
@@ -43,234 +42,6 @@ function storageFor(mods, file) {
     load: () => mods.readPairingOAuth(file),
     save: (record) => mods.writePairingOAuth(file, record),
     clear: () => mods.writePairingOAuth(file, undefined),
-  }
-}
-
-function readJsonBody(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = []
-    req.on('data', (chunk) => chunks.push(chunk))
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-    req.on('error', reject)
-  })
-}
-
-function sendGatewayJson(res, status, body) {
-  const bytes = Buffer.from(JSON.stringify(body))
-  res.writeHead(status, { 'content-type': 'application/json', 'content-length': String(bytes.length) })
-  res.end(bytes)
-}
-
-async function waitFor(predicate, timeoutMs = 2500, stepMs = 10) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return true
-    await sleep(stepMs)
-  }
-  return predicate()
-}
-
-/** Real local HTTP gateway with fault injection and refresh-token rotation
- * grace-window semantics. Independent of the plugin implementation. */
-async function startMockGateway(options = {}) {
-  const state = {
-    mode: options.mode ?? 'ok',
-    refreshDelayMs: options.refreshDelayMs ?? 0,
-    businessDelayMs: options.businessDelayMs ?? 0,
-    now: options.now ?? (() => Date.now()),
-    grantId: options.grantId ?? randomBytes(8).toString('hex'),
-    responseGrantId: options.responseGrantId,
-    expiresIn: options.expiresIn ?? 1800,
-    refreshExpiresIn: options.refreshExpiresIn ?? 30 * 24 * 60 * 60,
-    accessToken: options.accessToken ?? randomToken(),
-    refreshToken: options.refreshToken ?? randomToken(),
-    acceptAccess: options.acceptInitialAccess ?? true,
-    grace: undefined,
-    seenRefreshHashes: new Set(),
-    familyRevoked: false,
-    reuseDetected: false,
-    refreshRequests: [],
-    revokeRequests: [],
-    networksRequests: [],
-    profileRequests: [],
-    permitRequests: [],
-    rotations: 0,
-  }
-  const initialAccessToken = state.accessToken
-  const initialRefreshToken = state.refreshToken
-  const acceptedAccess = new Set(state.acceptAccess ? [state.accessToken] : [])
-  let server
-
-  const rotate = () => {
-    const previousRefresh = state.refreshToken
-    const nextAccess = randomToken()
-    const nextRefresh = randomToken()
-    state.accessToken = nextAccess
-    state.refreshToken = nextRefresh
-    const previousHash = hashRefreshToken(previousRefresh)
-    state.seenRefreshHashes.add(previousHash)
-    state.grace = {
-      hash: previousHash,
-      pair: { access: nextAccess, refresh: nextRefresh },
-      graceExpiresAt: state.now() + GRACE_WINDOW_MS,
-      consumed: false,
-    }
-    acceptedAccess.clear()
-    acceptedAccess.add(nextAccess)
-    state.rotations += 1
-    return state.grace.pair
-  }
-
-  const authorize = (req) => {
-    if (state.familyRevoked) return false
-    const auth = String(req.headers.authorization ?? '')
-    const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
-    if (token === '' || !acceptedAccess.has(token)) return false
-    if (state.grace !== undefined && state.grace.pair.access === token) state.grace.consumed = true
-    return true
-  }
-
-  const respondBusiness = async (res, status, payload) => {
-    if (state.businessDelayMs > 0) await sleep(state.businessDelayMs)
-    sendGatewayJson(res, status, payload)
-  }
-
-  server = http.createServer((req, res) => {
-    void (async () => {
-      const url = new URL(String(req.url), 'http://127.0.0.1')
-      const pathname = url.pathname
-      const raw = await readJsonBody(req)
-      let body = null
-      if (raw !== '') {
-        try { body = JSON.parse(raw) } catch { body = null }
-      }
-      if (pathname === '/api/v1/oauth/token' && req.method === 'POST') {
-        const token = body?.refresh_token
-        state.refreshRequests.push({ body, headers: req.headers, at: state.now() })
-        if (state.mode === '503') {
-          sendGatewayJson(res, 503, { ok: false, error: { code: 'gateway-unavailable' } })
-          return
-        }
-        if (state.mode === '429') {
-          sendGatewayJson(res, 429, { ok: false, error: { code: 'temporarily_unavailable' } })
-          return
-        }
-        if (state.mode === 'invalid_grant' || state.mode === 'unauthorized_client' || state.mode === 'invalid_token') {
-          const status = state.mode === 'invalid_grant' ? 400 : 401
-          sendGatewayJson(res, status, { ok: false, error: { code: state.mode } })
-          return
-        }
-        if (state.mode === 'drop') {
-          req.socket.destroy()
-          return
-        }
-        if (state.familyRevoked) {
-          sendGatewayJson(res, 401, { ok: false, error: { code: 'invalid_grant' } })
-          return
-        }
-        let pair
-        if (token === state.refreshToken) {
-          pair = rotate()
-        } else if (typeof token === 'string' && state.seenRefreshHashes.has(hashRefreshToken(token))) {
-          if (
-            state.grace !== undefined
-            && state.grace.hash === hashRefreshToken(token)
-            && !state.grace.consumed
-            && state.now() <= state.grace.graceExpiresAt
-          ) {
-            pair = state.grace.pair
-          } else {
-            state.reuseDetected = true
-            state.familyRevoked = true
-            sendGatewayJson(res, 401, { ok: false, error: { code: 'invalid_grant' } })
-            return
-          }
-        } else {
-          sendGatewayJson(res, 400, { ok: false, error: { code: 'invalid_grant' } })
-          return
-        }
-        if (state.mode === 'rotate_drop') {
-          req.socket.destroy()
-          return
-        }
-        if (state.refreshDelayMs > 0) await sleep(state.refreshDelayMs)
-        sendGatewayJson(res, 200, {
-          ok: true,
-          data: {
-            access_token: pair.access,
-            token_type: 'Bearer',
-            expires_in: state.expiresIn,
-            refresh_token: pair.refresh,
-            refresh_expires_in: state.refreshExpiresIn,
-            grant_id: state.responseGrantId ?? state.grantId,
-          },
-        })
-        return
-      }
-      if (pathname === '/api/v1/oauth/revoke' && req.method === 'POST') {
-        state.revokeRequests.push({ body, headers: req.headers })
-        sendGatewayJson(res, 200, { ok: true, data: null })
-        return
-      }
-      if (pathname === '/api/v1/oauth/cancel' && req.method === 'POST') {
-        sendGatewayJson(res, 200, { ok: true, data: null })
-        return
-      }
-      if (pathname === '/api/v1/oauth/networks' && req.method === 'GET') {
-        const authorized = authorize(req)
-        state.networksRequests.push({ headers: req.headers, authorized })
-        if (!authorized) {
-          await respondBusiness(res, 401, { ok: false, error: { code: 'invalid_token' } })
-          return
-        }
-        await respondBusiness(res, 200, { ok: true, data: [{ id: '0123456789abcdef', name: 'main', admissionMode: 'both' }] })
-        return
-      }
-      if (pathname === '/api/v1/oauth/profile' && req.method === 'GET') {
-        const authorized = authorize(req)
-        state.profileRequests.push({ headers: req.headers, authorized })
-        if (!authorized) {
-          await respondBusiness(res, 401, { ok: false, error: { code: 'invalid_token' } })
-          return
-        }
-        await respondBusiness(res, 200, { ok: true, data: { email: 'user@example.com' } })
-        return
-      }
-      if (pathname === '/api/v1/oauth/networks/0123456789abcdef/permit' && req.method === 'POST') {
-        const authorized = authorize(req)
-        state.permitRequests.push({ headers: req.headers, body, authorized })
-        if (!authorized) {
-          await respondBusiness(res, 401, { ok: false, error: { code: 'invalid_token' } })
-          return
-        }
-        await respondBusiness(res, 200, { ok: true, data: { permit: randomToken() } })
-        return
-      }
-      if (pathname === '/api/v1/oauth/networks/0123456789abcdef/relays' && req.method === 'GET') {
-        if (!authorize(req)) {
-          sendGatewayJson(res, 401, { ok: false, error: { code: 'invalid_token' } })
-          return
-        }
-        sendGatewayJson(res, 200, { ok: true, data: [] })
-        return
-      }
-      sendGatewayJson(res, 404, { ok: false, error: { code: 'not_found' } })
-    })().catch(() => { try { res.destroy() } catch {} })
-  })
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const port = server.address().port
-  const url = `http://127.0.0.1:${port}`
-  return {
-    state,
-    initialAccessToken,
-    initialRefreshToken,
-    url,
-    origin: url,
-    setMode(mode) { state.mode = mode },
-    async close() {
-      server.closeAllConnections?.()
-      await new Promise((resolve) => server.close(() => resolve()))
-    },
   }
 }
 
@@ -1591,4 +1362,66 @@ test('R3-01: read+clear failures in idle/pending/expired/canceled states hold ca
     client.reset()
     assert.equal(client.status().state, 'ready')
   }
+})
+
+test('shared singleton + atomic state writes + generation check eliminate self-reuse across 5 concurrent entries and 5 repeated rotations', async (t) => {
+  const mods = {
+    ...(await import(PAIRING_OAUTH_URL)),
+    ...(await import(STATE_STORE_URL)),
+  }
+  const MINUTE = 60_000
+  const DAY = 24 * 60 * MINUTE
+  const clock = { now: Date.now() }
+  const gateway = await startMockGateway({
+    refreshDelayMs: 8,
+    now: () => clock.now,
+    profileEmail: 'experiment@example.com',
+  })
+  t.after(() => gateway.close())
+  const file = makeTempState(t)
+  const dir = path.dirname(file)
+  seedRecord(mods, file, gateway, {
+    expiresAt: clock.now + 30 * MINUTE,
+    refreshExpiresAt: clock.now + 30 * DAY,
+  })
+  const shared = new mods.PairingOAuthClient(fetch, storageFor(mods, file), {
+    now: () => clock.now,
+    random: () => 0.5,
+  })
+  t.after(() => shared.dispose())
+
+  const rounds = 5
+  const entryCount = 5
+  let successfulEntryCalls = 0
+  for (let round = 0; round < rounds; round += 1) {
+    clock.now += 31 * MINUTE
+    const beforeRefresh = gateway.state.refreshRequests.length
+    const beforeGeneration = mods.readPairingOAuth(file).generation
+    const results = await Promise.all([
+      shared.profile(),
+      shared.networks(),
+      shared.status({ refresh: true }),
+      shared.permit('0123456789abcdef', 'd'.repeat(64)),
+      shared.relays('0123456789abcdef'),
+    ])
+    successfulEntryCalls += results.length
+    assert.equal(gateway.state.refreshRequests.length - beforeRefresh, 1, `round ${round}: one single-flight refresh for 5 concurrent entries`)
+    assert.equal(gateway.state.grace?.consumed, true, `round ${round}: business use of the new access token marks consumed`)
+    const persisted = mods.readPairingOAuth(file)
+    assert.equal(persisted.generation, beforeGeneration + 1, `round ${round}: generation advances by exactly one`)
+    assert.equal(persisted.token, gateway.state.accessToken)
+    assert.equal(persisted.refreshToken, gateway.state.refreshToken)
+    if (process.platform !== 'win32') {
+      assert.equal(fs.statSync(file).mode & 0o777, 0o600, `round ${round}: atomic write keeps 0600`)
+    }
+    assert.deepEqual(
+      fs.readdirSync(dir).filter((name) => name.includes('.tmp.') || name.includes('.lock')),
+      [],
+      `round ${round}: atomic writer leaves no tmp or lock file behind`,
+    )
+  }
+  assert.equal(gateway.state.reuseDetected, false, 'no stale refresh token was ever replayed after consumption')
+  assert.equal(gateway.state.refreshRequests.length, rounds)
+  assert.equal(successfulEntryCalls, rounds * entryCount)
+  assert.equal(mods.readPairingOAuth(file).generation, 1 + rounds)
 })

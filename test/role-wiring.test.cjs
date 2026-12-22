@@ -1305,16 +1305,7 @@ test('PB-1: a row reload swaps in a NEW registry; the old row disposal cannot cl
   assert.equal(index.getBridgeRegistry(), undefined, 'and its own disposal still clears it')
 })
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-async function waitFor(fn, timeoutMs, message) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (fn()) return
-    await sleep(50)
-  }
-  assert.ok(fn(), message)
-}
+const { sleep, waitFor } = require('./helpers/wait.cjs')
 
 /** Fake ctx with an EXECUTING inject over exactly the given services, for
  * grabbing the routes apply() registers (same shape as the admin test's

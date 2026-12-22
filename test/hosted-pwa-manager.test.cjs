@@ -10,22 +10,19 @@ const path = require('node:path')
 const test = require('node:test')
 const { pathToFileURL } = require('node:url')
 const { freePort } = require('./util.cjs')
+const { makeTestCert: makeSharedTestCert } = require('./helpers/tls-cert.cjs')
 
 const CSR_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'csr.js')).href
 const MANAGER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'manager.js')).href
 const CRYPTO_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'peer', 'crypto.js')).href
 const GUIDANCE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'guidance.js')).href
 
-function makeTestCert(dir, cn) {
-  const keyPath = path.join(dir, 'signed.key.pem')
-  const certPath = path.join(dir, 'signed.cert.pem')
-  execFileSync('openssl', [
-    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-    '-keyout', keyPath, '-out', certPath, '-days', '60', '-nodes',
-    '-subj', `/CN=${cn}`, '-addext', `subjectAltName=DNS:${cn}`
-  ], { stdio: 'ignore' })
-  return fs.readFileSync(certPath, 'utf8')
-}
+const makeTestCert = (dir, cn) => makeSharedTestCert(dir, cn, {
+  days: 60,
+  keyFile: 'signed.key.pem',
+  certFile: 'signed.cert.pem',
+  pemOnly: true,
+})
 
 test('HostedPwaManager: a newer receiver supersedes in-flight discovery and rejected lease updates are retried', async (t) => {
   const { HostedPwaManager } = await import(MANAGER_URL)
@@ -491,4 +488,89 @@ test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-
   assert.deepEqual(reloadCalls[1].iceServers, [])
   assert.equal(reloadCalls[1].vapidSubject, '', 'empty assignment vapidSubject clears any stale hosted fallback')
   assert.deepEqual(reloadCalls[1].stunServers, validStunServers)
+})
+
+test('HostedPwaManager: stop->start resumes, seeds ARI metadata from disk, renews expiring lease, and forwards vapidSubject', async (t) => {
+  const { ensureHostedKeyMaterial } = await import(CSR_URL)
+  const { HostedPwaManager } = await import(MANAGER_URL)
+  const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-phase2-mgr-'))
+  const certDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-phase2-cert-'))
+  t.after(() => {
+    fs.rmSync(home, { recursive: true, force: true })
+    fs.rmSync(certDir, { recursive: true, force: true })
+  })
+
+  const fqdn = 'd-phase2.example.test'
+  const certPem = makeTestCert(certDir, fqdn)
+  const mat = ensureHostedKeyMaterial(home)
+  fs.writeFileSync(mat.certPath, certPem, { mode: 0o600 })
+  fs.writeFileSync(mat.metaPath, JSON.stringify({
+    fqdn,
+    certId: 'cert-saved-1',
+    ariId: 'ari-saved-1',
+    expiresAt: Date.now() + 60 * 24 * 3600_000,
+  }), { mode: 0o600 })
+
+  const seeded = ensureHostedKeyMaterial(home)
+  assert.equal(seeded.certId, 'cert-saved-1')
+  assert.equal(seeded.ariId, 'ari-saved-1')
+
+  const calls = []
+  let curGen = 1
+  const manager = new HostedPwaManager({
+    dshHome: home,
+    identity: generatePeerIdentity(),
+    allowedGatewayOrigin: 'https://gw.example.test',
+    getContext: () => ({
+      gatewayOrigin: 'https://gw.example.test',
+      networkId: '1122334455667788aabbccddeeff0011',
+      relayId: 'edge-1',
+      generation: curGen,
+    }),
+    getLocalGatewayPort: () => 4088,
+    getHostedSecret: () => 'secret',
+    syncIntervalMs: 60_000,
+    fetchImpl: async (url, init) => {
+      const target = String(url)
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+      calls.push({ url: target, method: init?.method, body })
+      if (target.endsWith('/api/v1/hosted-pwa/assignment')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          data: {
+            enabled: true,
+            routeId: 'route-1',
+            fqdn,
+            homeRelayId: 'edge-1',
+            leaseUntil: Date.now() + 60_000,
+            vapidSubject: 'mailto:alerts@example.test',
+            stunServers: ['stun:stun.example.test:3478'],
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (target.includes('/renewal-info')) {
+        return new Response(JSON.stringify({ ok: true, data: { renewalInfo: { suggestedWindow: { start: new Date(Date.now() + 86_400_000).toISOString(), end: new Date(Date.now() + 172_800_000).toISOString() } } } }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
+    },
+  })
+
+  manager.stop()
+  assert.equal(await manager.syncOnce(), null, 'stopped manager skips sync')
+  manager.start()
+  const a1 = await manager.syncOnce()
+  assert.equal(a1?.enabled, true)
+
+  assert.ok(calls.some((c) => c.url.includes('/certificates/cert-saved-1/renewal-info')), 'ARI check uses seeded certId from disk')
+  assert.ok(calls.some((c) => c.url.endsWith('/routes/route-1/leases')), 'near-expiry lease triggers proactive lease refresh')
+  const reload = calls.find((c) => c.url.endsWith('/lan-gate/hosted/reload-cert'))
+  assert.equal(reload?.body?.vapidSubject, 'mailto:alerts@example.test')
+
+  curGen = 2
+  const beforeLeases = calls.filter((c) => c.url.endsWith('/routes/route-1/leases')).length
+  await manager.syncOnce()
+  const afterLeases = calls.filter((c) => c.url.endsWith('/routes/route-1/leases')).length
+  assert.ok(afterLeases > beforeLeases, 'edge generation increment triggers lease update')
+  manager.stop()
 })

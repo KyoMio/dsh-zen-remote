@@ -400,3 +400,17 @@ test('D23-4: debug.ts detects both <style data-plugin> (0.2.2-rc.2+) and legacy 
   assert.match(absent, /\bcss false\b/)
   assert.match(absent, /\bcssLen 0\b/)
 })
+
+test('assembleDebugReport preserves peer and hosted diagnostics sections', () => {
+  const report = assembleDebugReport({
+    meta: { generatedAt: '2026-12-02T00:00:00Z', pluginVersion: '0.3.2', dshVersion: '0.2.3', platform: 'darwin arm64', role: 'peer' },
+    configSummary: { host: '127.0.0.1', serverUrl: '' },
+    statusBody: { servers: [] },
+    peerDiagnostics: { gatewayState: 'authorized', peerCount: 2, relayRoute: 'sj-1' },
+    hostedDiagnostics: { enabled: true, ready: true, spliceStreams: 1 },
+    logs: [],
+    home: HOME_UNIX,
+  })
+  assert.equal(report.peer.gatewayState, 'authorized')
+  assert.equal(report.hosted.spliceStreams, 1)
+})

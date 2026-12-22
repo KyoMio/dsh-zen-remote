@@ -22,7 +22,7 @@ const PAIRING_OAUTH_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'peer'
 const STATE_STORE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'state-store.js')).href
 const CLIENT_ROUTES_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'client-routes.js')).href
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const { sleep } = require('./helpers/wait.cjs')
 const token = () => randomBytes(32).toString('base64url')
 
 test('CLI resumes an expired persisted session with silent renewal, then signs out through cancel without touching state files directly', async (t) => {

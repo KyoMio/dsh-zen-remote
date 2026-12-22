@@ -447,13 +447,8 @@ function createE2eHarness(prefix = 'dsh-zen-remote-e2e-') {
   return { ROOT, start, stop, boot, bootIsolated, getProxyPort: () => sharedProxyPort }
 }
 
-async function waitFor(predicate, ms = 3000) {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > ms) throw new Error('waitFor timeout')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-}
+const { sleep, waitFor: waitForShared } = require('./wait.cjs')
+const waitFor = (predicate, ms = 3000) => waitForShared(predicate, ms)
 
 async function collect(iterable) {
   const frames = []
@@ -481,8 +476,6 @@ async function collectFrames(iterator, count, ms = 5000) {
   }
   return frames
 }
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 module.exports = {
   SECRET,

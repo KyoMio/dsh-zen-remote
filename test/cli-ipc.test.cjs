@@ -23,15 +23,10 @@ const IPC_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'ipc-serv
 const CLIENT_ROUTES_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'client-routes.js')).href
 const RELAY_POOL_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'relay-pool.js')).href
 
+const { makeHome, cleanup } = require('./helpers/cli-harness.cjs')
+const { sleep, waitFor } = require('./helpers/wait.cjs')
+
 const IS_WIN = process.platform === 'win32'
-
-function makeHome(tag) {
-  return fs.mkdtempSync(path.join(IS_WIN ? os.tmpdir() : '/tmp', `dshzr-${tag}-`))
-}
-
-function cleanup(home) {
-  try { fs.rmSync(home, { recursive: true, force: true }) } catch { /* best effort */ }
-}
 
 /** 向 IPC socket 发一个 HTTP 请求并收完整响应。
  * 不带 Origin / Sec-Fetch-Site —— 与真实 CLI 客户端一致，也正好走
@@ -67,22 +62,6 @@ async function sockRequestError(socketPath, method, reqPath) {
   } catch (error) {
     return { error, status: null }
   }
-}
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-async function waitFor(fn, timeoutMs, message) {
-  const deadline = Date.now() + timeoutMs
-  let lastError
-  while (Date.now() < deadline) {
-    try {
-      if (await fn()) return
-    } catch (error) {
-      lastError = error
-    }
-    await sleep(15)
-  }
-  assert.ok(await fn().catch(() => false), `${message}${lastError === undefined ? '' : ` (last error: ${lastError})`}`)
 }
 
 function baseDelegate(overrides = {}) {

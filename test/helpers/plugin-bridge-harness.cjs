@@ -2,14 +2,10 @@
 const http = require('node:http')
 const { startResetServer } = require('../util.cjs')
 
-async function waitFor(predicate, timeoutMs = 2000, stepMs = 15) {
-  const deadline = Date.now() + timeoutMs
-  while (true) {
-    if (await predicate()) return
-    if (Date.now() >= deadline) throw new Error(`waitFor timed out after ${timeoutMs} ms`)
-    await new Promise((resolve) => setTimeout(resolve, stepMs))
-  }
-}
+const { waitFor: waitForShared } = require('./wait.cjs')
+
+const waitFor = (predicate, timeoutMs = 2000, stepMs = 20) =>
+  waitForShared(predicate, timeoutMs, { stepMs, message: `waitFor timed out after ${timeoutMs} ms` })
 
 /**
  * Fake host webServer matching the host's shape (exact/prefixes/upgrades

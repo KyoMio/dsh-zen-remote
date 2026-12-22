@@ -444,13 +444,8 @@ async function openMergedEvents(relay, overrides = {}) {
   return { controller, gateway, localGate, handle, log, merged, iterator: merged[Symbol.asyncIterator]() }
 }
 
-async function waitUntil(predicate, ms = 2000) {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > ms) throw new Error('waitUntil timeout')
-    await new Promise((resolve) => setTimeout(resolve, 5))
-  }
-}
+const { waitFor: waitForShared } = require('./wait.cjs')
+const waitUntil = (predicate, ms = 2000) => waitForShared(predicate, ms, 'waitUntil timeout')
 
 module.exports = {
   SERVER_ID,

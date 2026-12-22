@@ -30,13 +30,17 @@ const BOOTSTRAP_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'bo
 const ROOT = path.join(__dirname, '..')
 const BIN_PATH = path.join(ROOT, 'bin', 'zen-remote.mjs')
 
-function makeHome(tag) {
-  return fs.mkdtempSync(path.join(process.platform === 'win32' ? os.tmpdir() : '/tmp', `dshzr5-${tag}-`))
-}
+const {
+  makeHome: makeCliHome,
+  cleanup,
+  captureStdout,
+  loadModules: loadCliModules,
+  cannedDelegate: createCannedDelegate,
+  fakePrompter,
+} = require('./helpers/cli-harness.cjs')
+const { sleep } = require('./helpers/wait.cjs')
 
-function cleanup(home) {
-  try { fs.rmSync(home, { recursive: true, force: true }) } catch {}
-}
+const makeHome = (tag) => makeCliHome(tag, 'dshzr5')
 
 function mkdirIn(home, ...parts) {
   const dir = path.join(home, ...parts)
@@ -44,105 +48,16 @@ function mkdirIn(home, ...parts) {
   return dir
 }
 
-function captureStdout() {
-  const lines = []
-  return { lines, write: (text) => lines.push(text), text: () => lines.join('') }
-}
-
-async function loadModules() {
-  const [main, args, i18n, ipcServer, ipcClient, bootstrap] = await Promise.all([
-    import(MAIN_URL), import(ARGS_URL), import(I18N_URL),
-    import(IPC_SERVER_URL), import(IPC_CLIENT_URL), import(BOOTSTRAP_URL),
-  ])
-  return { ...main, ...args, ...i18n, ...ipcServer, ...ipcClient, ...bootstrap }
-}
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-/** 罐装 delegate：admin/wizard/client 三张路由表，表项是 `{ status, body }` 或
- * `(res, seen) => void`；所有请求（含 POST 体）都记进 requests 供断言。
- * `getRole` 可给动态角色（角色切换联动测试用）。 */
-function cannedDelegate(overrides = {}) {
-  const requests = []
-  const json = (res, status, body) => {
-    const bytes = Buffer.from(JSON.stringify(body))
-    res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': String(bytes.length) })
-    res.end(bytes)
-  }
-  const makeHandler = (routes) => async (req, res) => {
-    const routePath = String(req.url).split('?')[0]
-    const chunks = []
-    for await (const chunk of req) chunks.push(chunk)
-    const bodyText = Buffer.concat(chunks).toString('utf8')
-    const seen = { method: req.method, path: routePath, body: bodyText === '' ? undefined : JSON.parse(bodyText) }
-    requests.push(seen)
-    const entry = routes?.[routePath]
-    if (entry === undefined) { json(res, 404, { ok: false, error: { code: 'not-found' } }); return }
-    if (typeof entry === 'function') { entry(res, seen); return }
-    json(res, entry.status ?? 200, typeof entry.body === 'function' ? entry.body(seen) : entry.body)
-  }
-  /** 写配置记录：seq 取当时 requests 长度，用来断言"停进程先于写配置"。 */
-  const writes = []
-  const writeConfig = (input) => {
-    writes.push({ seq: requests.length, set: input.set })
-    if (overrides.flipRole !== undefined && input.set?.role !== undefined) overrides.flipRole(input.set.role)
-    return { ok: true, values: {} }
-  }
-  return {
-    requests,
-    writes,
-    delegate: {
-      role: () => (overrides.getRole !== undefined ? overrides.getRole() : overrides.role ?? 'host'),
-      serverName: () => overrides.serverName ?? '茶壶机',
-      profileName: () => overrides.profileName,
-      pluginVersion: () => '9.9.9-test',
-      writeConfig: overrides.writeConfig ?? writeConfig,
-      wizardHandler: makeHandler(overrides.wizard),
-      adminHandler: makeHandler(overrides.admin),
-      clientHandler: makeHandler(overrides.client),
-    },
-  }
-}
+const loadModules = () => loadCliModules(
+  MAIN_URL, ARGS_URL, I18N_URL, IPC_SERVER_URL, IPC_CLIENT_URL, BOOTSTRAP_URL,
+)
+const cannedDelegate = (overrides = {}) => createCannedDelegate({ role: 'host', serverName: '茶壶机', ...overrides })
 
 async function startIpcServer(home, overrides = {}) {
   const ipc = await import(IPC_SERVER_URL)
   const canned = cannedDelegate(overrides)
   const handle = await ipc.createCliIpcServer({ dshHome: home, delegate: canned.delegate })
   return { handle, canned }
-}
-
-/** fake prompter：按序吐出预置答案，并把每次提问记录下来供断言。 */
-function fakePrompter({ inputs = [], confirms = [], selects = [], multi = { indices: [0], customNames: [] } } = {}) {
-  const calls = []
-  let inputIndex = 0
-  let confirmIndex = 0
-  let selectIndex = 0
-  return {
-    calls,
-    async inputText(question) {
-      calls.push({ kind: 'input', question })
-      const value = inputs[inputIndex++]
-      assert.notEqual(value, undefined, `unexpected extra inputText prompt: ${question}`)
-      return value
-    },
-    async confirm(question) {
-      calls.push({ kind: 'confirm', question })
-      const value = confirms[confirmIndex++]
-      assert.notEqual(value, undefined, 'unexpected extra confirm prompt')
-      return value
-    },
-    async selectOne(question, choices, defaultIndex) {
-      calls.push({ kind: 'select', question, choices, defaultIndex })
-      const value = selects[selectIndex++]
-      assert.notEqual(value, undefined, 'unexpected extra selectOne prompt')
-      return value
-    },
-    async selectMulti(question, choices, defaultIndices, allowCustomInput) {
-      calls.push({ kind: 'multi', question, choices, defaultIndices, allowCustomInput })
-      return multi
-    },
-    close() {},
-  }
 }
 
 const WIZARD_STOPS = {

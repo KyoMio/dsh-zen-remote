@@ -1650,13 +1650,6 @@ test('T51-fix upload: the 9th concurrent upload of one device answers 429, a rel
   const parts = makeUploadParts('t51-fix-budget', { getApiFetch: () => api.dispatch })
   parts.store.share('session-1')
   const server = await startServer(parts.handler)
-  const waitFor = async (predicate, ms = 3000) => {
-    const start = Date.now()
-    while (!predicate()) {
-      if (Date.now() - start > ms) throw new Error('waitFor timeout')
-      await new Promise((resolve) => setTimeout(resolve, 10))
-    }
-  }
   const uploadPath = '/_dsh/zen-remote/relay/v1/upload?sessionId=session-1'
   /** One request whose body STAYS OPEN (1 byte, never ended): it holds a slot. */
   const stalled = []
@@ -1804,13 +1797,6 @@ test('T5x upload slot: a synthetic-request build failure leaves the device budge
   const parts = makeUploadParts('t5x-slot-build-fail', { getApiFetch: () => api.dispatch })
   parts.store.share('session-1')
   const server = await startServer(parts.handler)
-  const waitFor = async (predicate, ms = 3000) => {
-    const start = Date.now()
-    while (!predicate()) {
-      if (Date.now() - start > ms) throw new Error('waitFor timeout')
-      await new Promise((resolve) => setTimeout(resolve, 10))
-    }
-  }
   const stalled = []
   const stallOnce = () => new Promise((resolve) => {
     const req = http.request({ host: '127.0.0.1', port: server.port, method: 'POST', path: '/_dsh/zen-remote/relay/v1/upload?sessionId=session-1', headers: { ...AUTH, 'content-type': 'application/octet-stream' }, agent: false }, (res) => { res.resume(); resolve(res.statusCode) })
@@ -1856,13 +1842,9 @@ test('T5x upload slot: a synthetic-request build failure leaves the device budge
   }
 })
 
-async function waitFor(predicate, ms = 2000, label = '') {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > ms) throw new Error(`waitFor timeout${label === '' ? '' : `: ${label}`}`)
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-}
+const { waitFor: waitForShared } = require('./helpers/wait.cjs')
+const waitFor = (predicate, ms = 3000, label = '') =>
+  waitForShared(predicate, ms, label === '' ? 'waitFor timeout' : `waitFor timeout: ${label}`)
 
 /** Open one stream with a RAW node:http request and collect its NDJSON lines
  * (the same harness relay-stream.test.cjs drives; a plain fetch would pool

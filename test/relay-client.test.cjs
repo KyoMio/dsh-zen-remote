@@ -141,13 +141,7 @@ function makeClient(port, overrides = {}) {
   return { client, setUrl: (v) => { url = v }, setToken: (v) => { token = v } }
 }
 
-async function waitFor(predicate, ms = 2000) {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > ms) throw new Error('waitFor timeout')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-}
+const { sleep, waitFor } = require('./helpers/wait.cjs')
 
 /** Collect a whole stream, capturing the thrown error if any. */
 async function collect(iterable) {
@@ -160,8 +154,6 @@ async function collect(iterable) {
   }
   return { frames, error }
 }
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 test('unpaired: no token, no address — every entry point throws without touching the network', async () => {
   const relay = await startFakeRelay()

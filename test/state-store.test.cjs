@@ -977,3 +977,15 @@ test('clearPairingOAuthIfMatches clears only on the complete snapshot inside the
     assert.equal(fs.statSync(file).mode & 0o777, 0o600)
   }
 })
+
+test('writeStateFile preserves 0600 permissions and leaves no temp artifacts in directory', async (t) => {
+  const { writeStateFile } = await import(MODULE_URL)
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-state-inv-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'state.json')
+  writeStateFile(file, () => ({ version: 1, serverId: 'abcd1234' }))
+  if (process.platform !== 'win32') {
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600)
+  }
+  assert.deepEqual(fs.readdirSync(dir), ['state.json'])
+})

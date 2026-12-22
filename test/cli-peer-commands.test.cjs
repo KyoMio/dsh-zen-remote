@@ -49,43 +49,22 @@ const ROUTES = {
   clientStatus: '/_dsh/zen-remote/client/status',
 }
 
-const SCRATCH_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'zp-'))
-process.on('exit', () => {
-  try {
-    fs.rmSync(SCRATCH_ROOT, { recursive: true, force: true })
-  } catch { /* best effort */ }
-})
+const {
+  makeHome: makeCliHome,
+  cleanup,
+  captureStdout,
+  loadModules,
+  cannedDelegate: createCannedDelegate,
+  fakePrompter,
+} = require('./helpers/cli-harness.cjs')
+const { sleep, waitFor } = require('./helpers/wait.cjs')
 
-let homeSeq = 0
-
-/** os.tmpdir() 下的短 home 目录（macOS 104B sun_path 安全长度内）。 */
-function makeHome(_tag) {
-  const dir = path.join(SCRATCH_ROOT, `h${++homeSeq}`)
-  fs.mkdirSync(dir, { recursive: true })
-  return dir
-}
-
-function cleanup(home) {
-  try { fs.rmSync(home, { recursive: true, force: true }) } catch { /* best effort */ }
-}
-
-function captureStdout() {
-  const lines = []
-  return { lines, write: (text) => lines.push(text), text: () => lines.join('') }
-}
+const makeHome = (tag) => makeCliHome(tag, 'zp')
 
 function sendJsonResponse(res, status, body) {
   const bytes = Buffer.from(JSON.stringify(body))
   res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': String(bytes.length) })
   res.end(bytes)
-}
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-/** 按需加载 BUILT 模块（跑红阶段允许部分模块尚不存在——只加载该用例需要的）。 */
-async function loadModules(...urls) {
-  const mods = await Promise.all(urls.map((url) => import(url)))
-  return Object.assign({}, ...mods)
 }
 
 /** 节点端状态快照：覆盖 lan / p2p / relay / mismatch / offline 五种路径。
@@ -145,93 +124,13 @@ const CLIENT_SERVERS = [
   { entryId: 'e2', serverId: 'efef5678', serverUrl: 'http://100.64.0.9:3080', serverName: 'srv2', displayName: 'srv-2', state: 'offline', nextRetryAt: null, compat: { different: [] }, pluginBridge: [] },
 ]
 
-/** 罐装 delegate：admin/wizard/client 三张路由表，表项是 `{ status, body }` 或
- * `(res, seen) => void`，`body` 可以是 `(seen) => body`（状态轮询用）；所有
- * 请求（含 POST 体）都记进 requests 供断言。`getRole` + `flipRole` 支撑角色
- * 切换联动；写配置记录 writes（seq = 写入时刻的 requests 长度）。 */
-function cannedDelegate(overrides = {}) {
-  const requests = []
-  const json = (res, status, body) => {
-    const bytes = Buffer.from(JSON.stringify(body))
-    res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': String(bytes.length) })
-    res.end(bytes)
-  }
-  const makeHandler = (routes) => async (req, res) => {
-    const routePath = String(req.url).split('?')[0]
-    const chunks = []
-    for await (const chunk of req) chunks.push(chunk)
-    const bodyText = Buffer.concat(chunks).toString('utf8')
-    const seen = { method: req.method, path: routePath, at: Date.now(), body: bodyText === '' ? undefined : JSON.parse(bodyText) }
-    requests.push(seen)
-    const entry = routes?.[routePath]
-    if (entry === undefined) { json(res, 404, { ok: false, error: { code: 'not-found' } }); return }
-    if (typeof entry === 'function') { entry(res, seen); return }
-    json(res, entry.status ?? 200, typeof entry.body === 'function' ? entry.body(seen) : entry.body)
-  }
-  const writes = []
-  const writeConfig = (input) => {
-    writes.push({ seq: requests.length, set: input.set })
-    if (overrides.flipRole !== undefined && input.set?.role !== undefined) overrides.flipRole(input.set.role)
-    return { ok: true, values: {} }
-  }
-  return {
-    requests,
-    writes,
-    delegate: {
-      role: () => (overrides.getRole !== undefined ? overrides.getRole() : overrides.role ?? 'peer'),
-      serverName: () => overrides.serverName ?? '节点机',
-      profileName: () => overrides.profileName,
-      pluginVersion: () => '9.9.9-test',
-      writeConfig: overrides.writeConfig ?? writeConfig,
-      wizardHandler: makeHandler(overrides.wizard),
-      adminHandler: makeHandler(overrides.admin),
-      clientHandler: makeHandler(overrides.client),
-    },
-  }
-}
+const cannedDelegate = (overrides = {}) => createCannedDelegate({ role: 'peer', serverName: '节点机', ...overrides })
 
 async function startIpcServer(home, overrides = {}) {
   const ipc = await import(IPC_SERVER_URL)
   const canned = cannedDelegate(overrides)
   const handle = await ipc.createCliIpcServer({ dshHome: home, delegate: canned.delegate })
   return { handle, canned }
-}
-
-/** fake prompter：按序吐出预置答案，并把每次提问记录下来供断言。 */
-function fakePrompter({ inputs = [], secrets = [], confirms = [], selects = [] } = {}) {
-  const calls = []
-  let inputIndex = 0
-  let secretIndex = 0
-  let confirmIndex = 0
-  let selectIndex = 0
-  return {
-    calls,
-    async inputText(question) {
-      calls.push({ kind: 'input', question })
-      const value = inputs[inputIndex++]
-      assert.notEqual(value, undefined, `unexpected extra inputText prompt: ${question}`)
-      return value
-    },
-    async inputSecret(question) {
-      calls.push({ kind: 'secret', question })
-      const value = secrets[secretIndex++]
-      assert.notEqual(value, undefined, `unexpected extra inputSecret prompt: ${question}`)
-      return value
-    },
-    async confirm(question) {
-      calls.push({ kind: 'confirm', question })
-      const value = confirms[confirmIndex++]
-      assert.notEqual(value, undefined, 'unexpected extra confirm prompt')
-      return value
-    },
-    async selectOne(question, choices, defaultIndex) {
-      calls.push({ kind: 'select', question, choices, defaultIndex })
-      const value = selects[selectIndex++]
-      assert.notEqual(value, undefined, 'unexpected extra selectOne prompt')
-      return value
-    },
-    close() {},
-  }
 }
 
 /** runCli 公共注入项。 */
@@ -260,15 +159,6 @@ function makeCtx(mods, { argv, ipc, lang = 'zh', interactive = false, prompter, 
     ...(pollIntervalMs === undefined ? {} : { pollIntervalMs }),
     ...(abortSignal === undefined ? {} : { abortSignal }),
   }
-}
-
-async function waitFor(fn, timeoutMs, message) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (await fn()) return
-    await sleep(30)
-  }
-  assert.ok(await fn(), message)
 }
 
 test('args: peer join|status|trust|leave 路由与 --invite 取值，多余位置参数走 unknown', async () => {

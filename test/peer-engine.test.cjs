@@ -38,17 +38,11 @@ const NET_ID = '0123456789abcdef'
 const KEEPALIVE_MS = 3500
 const PONG_DELAY_MS = 10
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const { sleep, waitFor: waitForShared } = require('./helpers/wait.cjs')
 const randomHex = (bytes) => crypto.randomBytes(bytes).toString('hex')
 
-async function waitFor(predicate, label = 'condition', ms = 3000) {
-  const deadline = Date.now() + ms
-  while (Date.now() < deadline) {
-    if (await predicate()) return
-    await sleep(5)
-  }
-  assert.ok(await predicate(), `${label} within ${ms}ms`)
-}
+const waitFor = (predicate, label = 'condition', ms = 3000) =>
+  waitForShared(predicate, ms, { stepMs: 5, message: `${label} within ${ms}ms` })
 
 function manualClock(initialMs = 0) {
   let now = initialMs

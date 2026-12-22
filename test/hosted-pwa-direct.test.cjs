@@ -14,21 +14,11 @@ const tls = require('node:tls')
 const { pathToFileURL } = require('node:url')
 const vm = require('node:vm')
 const { freePort, request, startGateway } = require('./util.cjs')
+const { makeTestCert } = require('./helpers/tls-cert.cjs')
 
 const DIRECT_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'direct-bridge.js')).href
 const GUIDANCE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'guidance.js')).href
 const DIRECT_CLIENT_JS = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'direct-client.js'), 'utf8')
-
-function makeTestCert(dir, cn) {
-  const keyPath = path.join(dir, 'leaf.key.pem')
-  const certPath = path.join(dir, 'leaf.cert.pem')
-  execFileSync('openssl', [
-    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-    '-keyout', keyPath, '-out', certPath, '-days', '2', '-nodes',
-    '-subj', `/CN=${cn}`, '-addext', `subjectAltName=DNS:${cn}`
-  ], { stdio: 'ignore' })
-  return { keyPem: fs.readFileSync(keyPath, 'utf8'), certPem: fs.readFileSync(certPath, 'utf8') }
-}
 
 test('HostedDirectBridge: real node-datachannel P2P HTTP (>600KB), WS frames, and 403 security redlines with 0 relay bytes', async () => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
@@ -1778,4 +1768,31 @@ test('KMN-41/M16 index wiring: HostedDirectBridge gets getIceServers and /pwa/di
   } finally {
     await new Promise((resolve) => server.close(resolve))
   }
+})
+
+test('HostedDirectBridge: revokeDevice closes only the revoked device sessions', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => null,
+    getStunServers: () => [],
+  })
+  t.after(() => bridge.close())
+
+  const s1 = await bridge.handleSignal({
+    deviceId: 'dev-a',
+    offerSdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 127.0.0.1\r\na=ice-ufrag:aaaa\r\na=ice-pwd:aaaaaaaaaaaaaaaaaaaaaaaa\r\na=fingerprint:sha-256 00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\n',
+  })
+  const s2 = await bridge.handleSignal({
+    deviceId: 'dev-b',
+    offerSdp: 'v=0\r\no=- 2 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 127.0.0.1\r\na=ice-ufrag:bbbb\r\na=ice-pwd:bbbbbbbbbbbbbbbbbbbbbbbb\r\na=fingerprint:sha-256 11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11:11\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\n',
+  })
+  if (!s1.ok && s1.reason === 'datachannel-unavailable') return
+  assert.equal(s1.ok, true)
+  assert.equal(s2.ok, true)
+  assert.equal(bridge.stats().activeSessions, 2)
+
+  assert.equal(bridge.revokeDevice('dev-a'), 1)
+  assert.equal(bridge.stats().activeSessions, 1)
+  assert.equal(bridge.revokeAllDevices(), 1)
+  assert.equal(bridge.stats().activeSessions, 0)
 })

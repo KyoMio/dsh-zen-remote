@@ -14,22 +14,10 @@ const { pathToFileURL } = require('node:url')
 
 const INDEX_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href
 const STATE_STORE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'state-store.js')).href
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const { sleep, waitUntil } = require('./helpers/wait.cjs')
+const { sendGatewayJson: sendJson, startMockOAuthGateway } = require('./helpers/oauth-gateway.cjs')
 
-function sendJson(res, status, body) {
-  const bytes = Buffer.from(JSON.stringify(body))
-  res.writeHead(status, { 'content-type': 'application/json', 'content-length': String(bytes.length) })
-  res.end(bytes)
-}
-
-async function waitFor(predicate, timeoutMs = 3000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return true
-    await sleep(10)
-  }
-  return predicate()
-}
+const waitFor = (predicate, timeoutMs = 3000) => waitUntil(predicate, timeoutMs)
 
 function makeIndexCtx(services) {
   const record = { plugins: [], listeners: [], effects: [], provides: [], routes: [] }
@@ -218,114 +206,62 @@ test('index and client-routes construct exactly one shared renewable PairingOAut
 })
 
 async function startCompactRefreshGateway(options = {}) {
-  const state = {
+  const gateway = await startMockOAuthGateway({
     mode: options.mode ?? 'ok',
     refreshDelayMs: options.refreshDelayMs ?? 0,
-    hotDelayMs: options.hotDelayMs ?? 0,
-    access: 'A'.repeat(43),
-    refresh: 'R'.repeat(43),
-    initialAccess: 'A'.repeat(43),
-    initialRefresh: 'R'.repeat(43),
+    accessToken: 'A'.repeat(43),
+    refreshToken: 'R'.repeat(43),
     grantId: '0123456789abcdef',
-    rotations: 0,
-    tokenRequests: [],
-    profileRequests: [],
-    hotRequests: [],
-    hotSubject: 'mailto:admin@localhost',
-    hotStatus: 'missing',
     profileEmail: options.profileEmail ?? 'oauth-user@example.com',
-    rejectHotSubjects: new Set(options.rejectHotSubjects ?? []),
-  }
-  const server = http.createServer((req, res) => {
-    const chunks = []
-    req.on('data', (chunk) => chunks.push(chunk))
-    req.on('end', () => {
-      void (async () => {
-        const raw = Buffer.concat(chunks).toString('utf8')
-        const body = raw === '' ? null : JSON.parse(raw)
-        const url = String(req.url).split('?')[0]
-        if (url === '/api/v1/oauth/token' && req.method === 'POST') {
-          state.tokenRequests.push(body)
-          if (state.mode === '503') {
-            sendJson(res, 503, { ok: false, error: { code: 'gateway-unavailable' } })
-            return
-          }
-          if (body?.refresh_token !== state.refresh) {
-            sendJson(res, 400, { ok: false, error: { code: 'invalid_grant' } })
-            return
-          }
-          const previous = state.refresh
-          const nextAccess = (state.rotations % 2 === 0 ? 'B' : 'C') + 'x'.repeat(42)
-          const nextRefresh = (state.rotations % 2 === 0 ? 'S' : 'T') + 'x'.repeat(42)
-          state.access = nextAccess
-          state.refresh = nextRefresh
-          state.rotations += 1
-          state.grace = { previous, consumed: false }
-          if (state.refreshDelayMs > 0) await sleep(state.refreshDelayMs)
-          sendJson(res, 200, {
-            ok: true,
-            data: {
-              access_token: nextAccess,
-              token_type: 'Bearer',
-              expires_in: 1800,
-              refresh_token: nextRefresh,
-              refresh_expires_in: 30 * 24 * 60 * 60,
-              grant_id: state.grantId,
-            },
-          })
-          return
-        }
-        if (url === '/api/v1/oauth/profile' && req.method === 'GET') {
-          state.profileRequests.push(String(req.headers.authorization || ''))
-          sendJson(res, 200, { ok: true, data: { email: state.profileEmail } })
-          return
-        }
-        if (url === '/lan-gate/vapid-subject' && req.method === 'POST') {
-          state.hotRequests.push(body)
-          if (body?.clearOAuth === true) {
-            const hadOAuth = state.hotStatus === 'oauth-auto'
-            state.hotSubject = 'mailto:admin@localhost'
-            state.hotStatus = 'missing'
-            sendJson(res, 200, {
-              ok: true,
-              changed: hadOAuth,
-              vapidSubject: state.hotSubject,
-              vapidSubjectStatus: state.hotStatus,
-            })
-            return
-          }
-          if (typeof body?.vapidSubject === 'string') {
-            if (state.rejectHotSubjects.has(body.vapidSubject)) {
-              sendJson(res, 500, { ok: false })
-              return
-            }
-            state.hotSubject = body.vapidSubject
-            state.hotStatus = 'oauth-auto'
-            if (state.hotDelayMs > 0) await sleep(state.hotDelayMs)
-          }
-          sendJson(res, 200, {
-            ok: true,
-            changed: true,
-            vapidSubject: state.hotSubject,
-            vapidSubjectStatus: state.hotStatus,
-          })
-          return
-        }
-        sendJson(res, 404, { ok: false })
-      })().catch(() => { try { res.destroy() } catch {} })
-    })
-  })
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  const port = server.address().port
-  return {
-    state,
-    port,
-    url: `http://127.0.0.1:${port}`,
-    async close() {
-      server.closeAllConnections?.()
-      await new Promise((resolve) => server.close(() => resolve()))
+    requireAuthOnProfile: false,
+    extraState: {
+      hotDelayMs: options.hotDelayMs ?? 0,
+      hotRequests: [],
+      hotSubject: 'mailto:admin@localhost',
+      hotStatus: 'missing',
+      rejectHotSubjects: new Set(options.rejectHotSubjects ?? []),
     },
-  }
+    onRequest: async (req, res, { pathname, body, state, sendJson: send }) => {
+      if (pathname !== '/lan-gate/vapid-subject' || req.method !== 'POST') return false
+      state.hotRequests.push(body)
+      if (body?.clearOAuth === true) {
+        const hadOAuth = state.hotStatus === 'oauth-auto'
+        state.hotSubject = 'mailto:admin@localhost'
+        state.hotStatus = 'missing'
+        send(res, 200, {
+          ok: true,
+          changed: hadOAuth,
+          vapidSubject: state.hotSubject,
+          vapidSubjectStatus: state.hotStatus,
+        })
+        return true
+      }
+      if (typeof body?.vapidSubject === 'string') {
+        if (state.rejectHotSubjects.has(body.vapidSubject)) {
+          send(res, 500, { ok: false })
+          return true
+        }
+        state.hotSubject = body.vapidSubject
+        state.hotStatus = 'oauth-auto'
+        if (state.hotDelayMs > 0) await sleep(state.hotDelayMs)
+      }
+      send(res, 200, {
+        ok: true,
+        changed: true,
+        vapidSubject: state.hotSubject,
+        vapidSubjectStatus: state.hotStatus,
+      })
+      return true
+    },
+  })
+  gateway.state.initialAccess = gateway.initialAccessToken
+  gateway.state.initialRefresh = gateway.initialRefreshToken
+  gateway.state.tokenRequests = gateway.state.refreshRequests
+  Object.defineProperties(gateway.state, {
+    access: { get: () => gateway.state.accessToken },
+    refresh: { get: () => gateway.state.refreshToken },
+  })
+  return gateway
 }
 
 function makeMinimalApplyCtx() {

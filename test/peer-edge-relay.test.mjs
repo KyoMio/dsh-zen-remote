@@ -13,6 +13,9 @@ import { PeerEdgeRelay, RelayLineReporter, probeEdgePing, probeEdgeSample, probe
 import { PeerMux } from '../lib/peer/mux.js'
 import { egressTagForEndpoint, egressTagForIp } from '../lib/peer/punch.js'
 import { encodeFrameHeader, PEER_FRAME_MAGIC, PEER_FRAME_VERSION, PeerFrameType } from '../lib/peer/wire.js'
+import waitHelpers from './helpers/wait.cjs'
+
+const { sleep } = waitHelpers
 
 function encodeWsText(text) {
   const payload = Buffer.from(text, 'utf8')
@@ -469,7 +472,6 @@ test('short-lived preferred receive sockets yield to a stable backup without cha
   assert.equal(relay.relayId, 'pinned')
 })
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 test('probeEdgeSample bursts keep-alive samples, scores jitter and loss, and reads edge headers', async (t) => {
   let hits = 0
@@ -2319,4 +2321,41 @@ test('KMN-41: PeerMux.collectRelayArqTelemetry is public and the engine never pe
   assert.ok(engineSrc.includes('mux?.collectRelayArqTelemetry(lineKey)'))
   assert.ok(engineSrc.includes('mux?.forgetRelayArqTelemetry(lineKey)'))
   assert.ok(!/mux as unknown as[^\n]*sessions/.test(engineSrc), 'engine must not peek at PeerMux private sessions')
+})
+
+test('edge-relay: progressive offline probe backoff caps around 60s instead of 5m cliff', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000 })
+  const catalog = {
+    type: 'relay-catalog',
+    relays: [{ relayId: 'r1', origin: 'http://127.0.0.1:39991' }],
+    residences: [],
+  }
+  let probeCalls = 0
+  const relay = new PeerEdgeRelay({
+    identity: testIdentity(),
+    probeImpl: async () => {
+      probeCalls += 1
+      return null
+    },
+    control(msg) {
+      if (msg.type === 'relay-catalog') relay.handle(catalog)
+    },
+    receive() {},
+    routeChanged() {},
+    receiveRouteChanged() {},
+  })
+  t.after(() => relay.reset())
+
+  relay.handle(catalog)
+  for (let m = 0; m < 6; m += 1) await Promise.resolve()
+  assert.equal(probeCalls, 1)
+
+  let probesAfterRecovery = 0
+  for (let elapsed = 0; elapsed < 220_000; elapsed += 1_000) {
+    const before = probeCalls
+    t.mock.timers.tick(1_000)
+    for (let m = 0; m < 6; m += 1) await Promise.resolve()
+    if (elapsed >= 35_000 && probeCalls > before) probesAfterRecovery += probeCalls - before
+  }
+  assert.ok(probesAfterRecovery >= 4, `expected >= 4 probes between 35s and 220s under 60s backoff cap (got ${probesAfterRecovery})`)
 })

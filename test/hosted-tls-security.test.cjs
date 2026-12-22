@@ -12,22 +12,7 @@ const path = require('node:path')
 const test = require('node:test')
 const tls = require('node:tls')
 const { freePort, request, startGateway } = require('./util.cjs')
-
-function makeTestCert(dir, cn) {
-  const keyPath = path.join(dir, 'leaf.key.pem')
-  const certPath = path.join(dir, 'leaf.cert.pem')
-  execFileSync('openssl', [
-    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-    '-keyout', keyPath, '-out', certPath, '-days', '2', '-nodes',
-    '-subj', `/CN=${cn}`, '-addext', `subjectAltName=DNS:${cn}`
-  ], { stdio: 'ignore' })
-  return {
-    keyPath,
-    certPath,
-    keyPem: fs.readFileSync(keyPath, 'utf8'),
-    certPem: fs.readFileSync(certPath, 'utf8')
-  }
-}
+const { makeTestCert } = require('./helpers/tls-cert.cjs')
 
 function hmacPreface(secret, routeId, generation, clientIp) {
   const sig = crypto.createHmac('sha256', secret).update(`${routeId}|${generation}|${clientIp}`).digest('hex')

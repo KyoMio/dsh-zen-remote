@@ -260,14 +260,7 @@ function openStream(server, body, headers = AUTH) {
   })
 }
 
-/** Poll until the predicate holds; times out loud, never silently. */
-async function waitFor(predicate, ms = 2000) {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > ms) throw new Error('waitFor timeout')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-}
+const { waitFor } = require('./helpers/wait.cjs')
 
 test('stream: a shared session/follow flows as NDJSON frames and ends', async () => {
   const parts = makeParts('follow-ok', { shared: ['session-a'] })

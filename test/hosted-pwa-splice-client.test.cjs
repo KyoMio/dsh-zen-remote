@@ -13,23 +13,10 @@ const test = require('node:test')
 const tls = require('node:tls')
 const { pathToFileURL } = require('node:url')
 const { freePort, pairDevice, request, startGateway } = require('./util.cjs')
+const { makeTestCert } = require('./helpers/tls-cert.cjs')
 
 const PROTO_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'protocol.js')).href
 const SPLICE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'splice-client.js')).href
-
-function makeTestCert(dir, cn) {
-  const keyPath = path.join(dir, 'leaf.key.pem')
-  const certPath = path.join(dir, 'leaf.cert.pem')
-  execFileSync('openssl', [
-    'req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-    '-keyout', keyPath, '-out', certPath, '-days', '2', '-nodes',
-    '-subj', `/CN=${cn}`, '-addext', `subjectAltName=DNS:${cn}`
-  ], { stdio: 'ignore' })
-  return {
-    keyPem: fs.readFileSync(keyPath, 'utf8'),
-    certPem: fs.readFileSync(certPath, 'utf8')
-  }
-}
 
 test('HostedSpliceClient: 0x5A48 sliding window, 1.2 MiB H2 payload with <=32 KiB frames, and 32-stream RST cap', async () => {
   const proto = await import(PROTO_URL)

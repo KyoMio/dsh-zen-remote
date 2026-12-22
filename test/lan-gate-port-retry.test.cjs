@@ -28,16 +28,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { startGateway, startGatewayAt, request, stopAll, freePort } = require('./util.cjs')
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-async function waitFor(fn, timeoutMs, message) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (fn()) return
-    await sleep(50)
-  }
-  assert.ok(fn(), message)
-}
+const { sleep, waitFor } = require('./helpers/wait.cjs')
 
 test('T17b: a port freed inside the retry window is rebound on the ORIGINAL port', async () => {
   // T31-fix: system-assigned so parallel test-run copies cannot collide. The
