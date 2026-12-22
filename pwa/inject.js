@@ -451,6 +451,9 @@
   var slowTimer = null
   var guardPollTimer = null
   var guardObserver = null
+  var postMountBlankObserver = null
+  var postMountBlankCheckTimer = null
+  var POST_MOUNT_BLANK_COALESCE_MS = 250
   var postMountBlankTimer = null
   var postMountBlankConfirmTimer = null
   var postMountBlankSignature = ''
@@ -941,7 +944,14 @@
     if (!root) return '0'
     return String(root.childElementCount || 0) + ':' + String(typeof root.innerText === 'string' ? root.innerText.trim().length : 0)
   }
+  function clearPostMountBlankCheckTimer() {
+    if (postMountBlankCheckTimer) {
+      clearTimeout(postMountBlankCheckTimer)
+      postMountBlankCheckTimer = null
+    }
+  }
   function clearPostMountBlankTimers() {
+    clearPostMountBlankCheckTimer()
     if (postMountBlankTimer) {
       clearTimeout(postMountBlankTimer)
       postMountBlankTimer = null
@@ -953,6 +963,7 @@
     postMountBlankSignature = ''
   }
   function syncPostMountBlankState() {
+    clearPostMountBlankCheckTimer()
     if (authLost || !bootShell) return
     var route = currentRouteKey()
     if (route !== postMountRouteKey) {
@@ -993,6 +1004,37 @@
     }, 1500)
   }
 
+  function shouldCheckPostMountBlank(records) {
+    for (var i = 0; i < records.length; i += 1) {
+      var rec = records[i]
+      if (!rec) return true
+      if (rec.type === 'attributes') {
+        if (!rec.attributeName || rec.attributeName === 'aria-hidden') return true
+        continue
+      }
+      if (rec.type === 'childList') {
+        if (rec.removedNodes && rec.removedNodes.length > 0) return true
+        continue
+      }
+      return true
+    }
+    return false
+  }
+
+  function schedulePostMountBlankCheck(records) {
+    if (authLost || !bootShell) return
+    if (bootShell.el.parentNode || postMountBlankTimer || postMountBlankConfirmTimer || !records || !records.length) {
+      syncPostMountBlankState()
+      return
+    }
+    if (!shouldCheckPostMountBlank(records)) return
+    if (postMountBlankCheckTimer) return
+    postMountBlankCheckTimer = setTimeout(function () {
+      postMountBlankCheckTimer = null
+      syncPostMountBlankState()
+    }, POST_MOUNT_BLANK_COALESCE_MS)
+  }
+
   function stopBootGuard() {
     bootGuardStopped = true
     clearTimeout(preparingTimer)
@@ -1000,6 +1042,11 @@
     clearRetryState()
     if (guardPollTimer) clearInterval(guardPollTimer)
     if (guardObserver) guardObserver.disconnect()
+    if (postMountBlankObserver) {
+      postMountBlankObserver.disconnect()
+      postMountBlankObserver = null
+    }
+    clearPostMountBlankTimers()
   }
 
   function onUiMounted() {
@@ -1011,8 +1058,8 @@
     reportPwaDiag('ui-mounted', '')
     var root = document.getElementById('root')
     if (!root || !bootShell || typeof MutationObserver !== 'function') return
-    var observer = new MutationObserver(syncPostMountBlankState)
-    observer.observe(root, { childList: true, subtree: true, attributeFilter: ['aria-hidden'] })
+    postMountBlankObserver = new MutationObserver(schedulePostMountBlankCheck)
+    postMountBlankObserver.observe(root, { childList: true, subtree: true, attributeFilter: ['aria-hidden'] })
     syncPostMountBlankState()
   }
 
