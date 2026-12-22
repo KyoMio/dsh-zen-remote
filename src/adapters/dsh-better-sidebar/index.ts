@@ -39,6 +39,7 @@ import type { BridgeAdapter } from '../types.js'
 import { isVirtual } from '../../virtual-id.js'
 import { MAX_UPLOAD_BYTES } from '../../upload-limits.js'
 import { SIDEBAR_METHODS, sidebarMethodNameOf } from './methods.js'
+import { betterSidebarSurfaceDigest, extractBetterSidebarSurface, surfaceLooksHealthy } from './surface.js'
 
 /** better-sidebar's own JSON body bound (lib/index.js:863
  * `MAX_BODY_BYTES = 1 << 20`) — the adapter forwards at most what the
@@ -189,6 +190,16 @@ export const dshBetterSidebarAdapter: BridgeAdapter = {
     // and the `media` namespace in surface.ts; no new HTTP routes or
     // WebSocket upgrades. The four `/sidebar/clues/share/*` routes remain.
     '2a00a0507b8e4e25': 'the 0.36.0 generation (+ media.list/fs.realpath/git.repositories/git.publish/selection.rewrite)',
+  },
+  surfaceExtractor: {
+    entryFile: 'lib/index.js',
+    extract: (source) => {
+      const surface = extractBetterSidebarSurface(source)
+      if (!surfaceLooksHealthy(surface)) {
+        return { ok: false, reason: `surface extractor lost the dispatch table (${surface.methods.length} methods)` }
+      }
+      return { ok: true, digest: betterSidebarSurfaceDigest(surface) }
+    },
   },
   routes: [
     {
