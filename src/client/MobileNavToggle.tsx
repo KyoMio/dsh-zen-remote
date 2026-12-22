@@ -32,17 +32,58 @@ export function MobileNavToggle({ toggleSidebar, t }: MobileNavToggleProps) {
   const [frameState, setFrameState] = useState(readFrameState)
 
   useEffect(() => {
-    const sync = (): void => setFrameState(readFrameState())
-    sync()
-    if (typeof MutationObserver !== 'function' || typeof document === 'undefined' || document.body === null) return
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['data-mobile-nav', 'data-sidebar-collapsed', 'data-aionui-explorer-open'],
-    })
-    return () => observer.disconnect()
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return
+    const narrow = window.matchMedia('(max-width: 1023px)')
+    let observer: MutationObserver | null = null
+    let rafId: number | null = null
+    const sync = (): void => {
+      const next = readFrameState()
+      setFrameState((prev) =>
+        prev.drawerOpen === next.drawerOpen && prev.explorerOpen === next.explorerOpen ? prev : next,
+      )
+    }
+    const cancelScheduled = (): void => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+      }
+      rafId = null
+    }
+    const scheduleSync = (): void => {
+      if (typeof requestAnimationFrame !== 'function') {
+        sync()
+        return
+      }
+      if (rafId !== null) return
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        sync()
+      })
+    }
+    const disconnect = (): void => {
+      observer?.disconnect()
+      observer = null
+      cancelScheduled()
+    }
+    const apply = (): void => {
+      disconnect()
+      if (!narrow.matches) return
+      sync()
+      if (typeof MutationObserver !== 'function' || document.body === null || document.body === undefined) return
+      observer = new MutationObserver(scheduleSync)
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-mobile-nav', 'data-sidebar-collapsed', 'data-aionui-explorer-open'],
+      })
+    }
+    apply()
+    narrow.addEventListener('change', apply)
+    return () => {
+      narrow.removeEventListener('change', apply)
+      disconnect()
+    }
   }, [])
 
   const toggleExplorer = (): void => {

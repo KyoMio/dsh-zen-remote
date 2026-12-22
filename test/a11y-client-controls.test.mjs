@@ -310,3 +310,292 @@ test('MobileSessionHeader, MobileNavToggle, MobileNavOverlay, and SharePreview e
   assert.match(settingsSrc, /id="zr-settings-peer-net"[\s\S]*?headClassName="zr-settings-head"/)
   assert.match(settingsSrc, /id=\{peerJoinErrorId\}[\s\S]*?role="alert"/)
 })
+
+test('MobileNavToggle and MobileHeaderUtilities attach no document.body MutationObserver on desktop (>=1024px) and gate/coalesce on mobile (<1024px)', (t) => {
+  const savedWindow = globalThis.window
+  const savedDocument = globalThis.document
+  const savedMutationObserver = globalThis.MutationObserver
+  const savedRAF = globalThis.requestAnimationFrame
+  const savedCAF = globalThis.cancelAnimationFrame
+  t.after(() => {
+    if (savedWindow === undefined) delete globalThis.window
+    else globalThis.window = savedWindow
+    if (savedDocument === undefined) delete globalThis.document
+    else globalThis.document = savedDocument
+    if (savedMutationObserver === undefined) delete globalThis.MutationObserver
+    else globalThis.MutationObserver = savedMutationObserver
+    if (savedRAF === undefined) delete globalThis.requestAnimationFrame
+    else globalThis.requestAnimationFrame = savedRAF
+    if (savedCAF === undefined) delete globalThis.cancelAnimationFrame
+    else globalThis.cancelAnimationFrame = savedCAF
+  })
+
+  function createMediaQueryHarness(initialMatches) {
+    const listeners = new Set()
+    const mql = {
+      matches: initialMatches,
+      addEventListener(type, fn) {
+        if (type === 'change') listeners.add(fn)
+      },
+      removeEventListener(type, fn) {
+        if (type === 'change') listeners.delete(fn)
+      },
+    }
+    return {
+      mql,
+      listeners,
+      setMatches(next) {
+        mql.matches = next
+        for (const fn of [...listeners]) fn({ matches: next })
+      },
+    }
+  }
+
+  function createRafHarness() {
+    let nextId = 1
+    const queue = new Map()
+    const cancelled = []
+    globalThis.requestAnimationFrame = (cb) => {
+      const id = nextId++
+      queue.set(id, cb)
+      return id
+    }
+    globalThis.cancelAnimationFrame = (id) => {
+      cancelled.push(id)
+      queue.delete(id)
+    }
+    return {
+      queue,
+      cancelled,
+      flush() {
+        const entries = [...queue.entries()]
+        queue.clear()
+        for (const [, cb] of entries) cb(0)
+      },
+    }
+  }
+
+  // 1. MobileNavToggle: desktop (>=1024px) attaches zero observers; resize to <1024px connects, coalesces via rAF, and resize back disconnects
+  {
+    const mq = createMediaQueryHarness(false)
+    const raf = createRafHarness()
+    const observers = []
+    const frameAttrs = new Set(['data-sidebar-collapsed'])
+    const mockFrame = { hasAttribute: (name) => frameAttrs.has(name) }
+    const mockBody = { tagName: 'BODY' }
+
+    globalThis.window = {
+      matchMedia: (q) => {
+        assert.equal(q, '(max-width: 1023px)')
+        return mq.mql
+      },
+    }
+    globalThis.document = {
+      body: mockBody,
+      querySelector: (sel) => (sel === '[data-mobile-nav="frame"]' ? mockFrame : null),
+    }
+    globalThis.MutationObserver = class {
+      constructor(cb) {
+        this.cb = cb
+        this.observed = []
+        this.disconnected = 0
+        observers.push(this)
+      }
+      observe(target, opts) {
+        this.observed.push({ target, opts })
+      }
+      disconnect() {
+        this.disconnected++
+      }
+    }
+
+    const effects = []
+    let state = { drawerOpen: false, explorerOpen: false }
+    let updates = 0
+    const toggleMod = loadClientModule(
+      './client/MobileNavToggle.js',
+      {
+        react: {
+          useState: (init) => {
+            state = typeof init === 'function' ? init() : init
+            return [
+              state,
+              (next) => {
+                const resolved = typeof next === 'function' ? next(state) : next
+                if (resolved !== state) {
+                  state = resolved
+                  updates++
+                }
+              },
+            ]
+          },
+          useEffect: (fn) => {
+            effects.push(fn)
+          },
+        },
+        'react/jsx-runtime': makeJsxRuntime(),
+        '@deepseek-ai/dsh-client-ui-primitives': {
+          IconFolderOpenOutlineRegular: () => null,
+          IconPanelLeftOutlineRegular: () => null,
+        },
+      },
+      {
+        matchMedia: (q) => {
+          assert.equal(q, '(max-width: 1023px)')
+          return mq.mql
+        },
+      },
+    )
+
+    toggleMod.MobileNavToggle({ toggleSidebar: () => {}, t: (k) => k })
+    assert.equal(effects.length, 1)
+    const cleanup = effects[0]()
+    assert.equal(observers.length, 0, 'MobileNavToggle must not attach any document.body MutationObserver on desktop (>=1024px)')
+    assert.equal(mq.listeners.size, 1, 'MobileNavToggle should listen for matchMedia change events')
+
+    // Transition to mobile (<1024px) -> observer attaches
+    mq.setMatches(true)
+    assert.equal(observers.length, 1)
+    assert.equal(observers[0].observed.length, 1)
+    assert.equal(observers[0].observed[0].target, mockBody)
+
+    // Multiple mutations coalesce into a single rAF callback
+    frameAttrs.delete('data-sidebar-collapsed')
+    observers[0].cb([])
+    observers[0].cb([])
+    observers[0].cb([])
+    assert.equal(raf.queue.size, 1, 'burst mutations must coalesce into one requestAnimationFrame')
+    raf.flush()
+    assert.equal(state.drawerOpen, true)
+    assert.equal(updates, 1)
+
+    // Schedule another frame, then resize back to desktop -> disconnects and cancels pending rAF
+    observers[0].cb([])
+    assert.equal(raf.queue.size, 1)
+    mq.setMatches(false)
+    assert.equal(observers[0].disconnected, 1)
+    assert.equal(raf.queue.size, 0, 'pending rAF must be cancelled when leaving mobile viewport')
+    assert.equal(raf.cancelled.length, 1)
+
+    cleanup()
+    assert.equal(mq.listeners.size, 0, 'unmount must remove matchMedia change listener')
+  }
+
+  // 2. MobileHeaderUtilities: desktop (>=1024px) attaches zero aria-expanded observers; resize to <1024px connects, coalesces via rAF, and resize back disconnects
+  {
+    const mq = createMediaQueryHarness(false)
+    const raf = createRafHarness()
+    const observers = []
+    let infoSheetPresent = false
+    const mockBody = {
+      tagName: 'BODY',
+      appendChild() {},
+    }
+
+    globalThis.window = {
+      matchMedia: (q) => {
+        assert.equal(q, '(max-width: 1023px)')
+        return mq.mql
+      },
+    }
+    globalThis.document = {
+      body: mockBody,
+      querySelector: (sel) => (sel === '[data-mobile-nav="info-sheet"]' && infoSheetPresent ? {} : null),
+      createElement: () => ({
+        type: '',
+        dataset: {},
+        innerHTML: '',
+        textContent: '',
+        title: '',
+        setAttribute() {},
+        appendChild() {},
+        addEventListener() {},
+        removeEventListener() {},
+        remove() {},
+      }),
+    }
+    globalThis.MutationObserver = class {
+      constructor(cb) {
+        this.cb = cb
+        this.observed = []
+        this.disconnected = 0
+        observers.push(this)
+      }
+      observe(target, opts) {
+        this.observed.push({ target, opts })
+      }
+      disconnect() {
+        this.disconnected++
+      }
+    }
+
+    const effects = []
+    const states = []
+    let stateIdx = 0
+    const headerMod = loadClientModule(
+      './client/MobileSessionHeader.js',
+      {
+        react: {
+          useState: (init) => {
+            const idx = stateIdx++
+            states[idx] = typeof init === 'function' ? init() : init
+            return [
+              states[idx],
+              (next) => {
+                states[idx] = typeof next === 'function' ? next(states[idx]) : next
+              },
+            ]
+          },
+          useEffect: (fn) => {
+            effects.push(fn)
+          },
+          useRef: (init) => ({ current: init }),
+        },
+        'react/jsx-runtime': makeJsxRuntime(),
+        '@deepseek-ai/dsh-client-ui-primitives': {
+          IconChevronLeftOutlineRegular: () => null,
+          IconInfoOutlineRegular: () => null,
+          IconPanelLeftOutlineRegular: () => null,
+        },
+      },
+      {
+        matchMedia: (q) => {
+          assert.equal(q, '(max-width: 1023px)')
+          return mq.mql
+        },
+      },
+    )
+
+    headerMod.MobileHeaderUtilities({ t: (k) => k })
+    // Effect order in MobileHeaderUtilities: [0]=useSidebarTarget, [1]=legacy better-sidebar-close, [2]=aria-expanded sync
+    assert.equal(effects.length, 3)
+    const cleanup = effects[2]()
+    assert.equal(observers.length, 0, 'MobileHeaderUtilities must not attach any document.body MutationObserver on desktop (>=1024px)')
+    assert.equal(mq.listeners.size, 1)
+
+    // Transition to mobile (<1024px) -> observer attaches
+    mq.setMatches(true)
+    assert.equal(observers.length, 1)
+    assert.equal(observers[0].observed.length, 1)
+    assert.equal(observers[0].observed[0].target, mockBody)
+
+    // Coalesce burst mutations into one rAF
+    infoSheetPresent = true
+    observers[0].cb([])
+    observers[0].cb([])
+    assert.equal(raf.queue.size, 1, 'burst mutations must coalesce into one requestAnimationFrame')
+    raf.flush()
+    assert.equal(states[1], true, 'infoOpen state should update after rAF flushes')
+
+    // Resize back to desktop (>=1024px) -> observer disconnects and pending rAF cancels
+    observers[0].cb([])
+    assert.equal(raf.queue.size, 1)
+    mq.setMatches(false)
+    assert.equal(observers[0].disconnected, 1)
+    assert.equal(raf.queue.size, 0)
+    assert.equal(raf.cancelled.length, 1)
+
+    cleanup()
+    assert.equal(mq.listeners.size, 0)
+  }
+})
