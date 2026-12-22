@@ -1,4 +1,5 @@
 import type { ClientContext } from '../compat/types.ts'
+import { isIosOrIpadOsUserAgent } from '../pwa-install-guide.ts'
 
 /**
  * Phone chrome: KEEP the system status bar (no fullscreen) and make it
@@ -54,13 +55,26 @@ export function installPhoneChrome(ctx: ClientContext): void {
     if (narrow.matches) sync()
     const onChange = (event: MediaQueryListEvent) => (event.matches ? sync() : restore())
     narrow.addEventListener('change', onChange)
-    const observer = new MutationObserver(() => {
+    const syncThemeColor = (): void => {
       if (narrow.matches && ownsThemeMeta) themeMeta.content = bodyBg()
-    })
+    }
+    const observer = new MutationObserver(syncThemeColor)
     observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-ds-theme-source'] })
+    const colorScheme = window.matchMedia('(prefers-color-scheme: dark)')
+    if (typeof colorScheme.addEventListener === 'function') {
+      colorScheme.addEventListener('change', syncThemeColor)
+    } else if (typeof colorScheme.addListener === 'function') {
+      colorScheme.addListener(syncThemeColor)
+    }
     document.addEventListener('gesturestart', onGestureStart)
     return () => {
       narrow.removeEventListener('change', onChange)
+      if (typeof colorScheme.removeEventListener === 'function') {
+        colorScheme.removeEventListener('change', syncThemeColor)
+      } else if (typeof colorScheme.removeListener === 'function') {
+        colorScheme.removeListener(syncThemeColor)
+      }
       observer.disconnect()
       document.removeEventListener('gesturestart', onGestureStart)
       restore()
@@ -154,7 +168,7 @@ export function installViewportHeal(ctx: ClientContext): void {
        app under viewport-fit=cover and does not hold on Android, where the
        navigation bar makes screen.height permanently larger than any viewport
        and every keyboard dismiss would trigger a pointless reflow. */
-    if (!standalone || !/iPad|iPhone|iPod/.test(navigator.userAgent)) return () => {}
+    if (!standalone || !isIosOrIpadOsUserAgent(navigator.userAgent, navigator.maxTouchPoints)) return () => {}
 
     /* Ceiling = the tallest this session has seen, floored at the screen —
        the screen half matters because the shrink outlives a page reload, so a

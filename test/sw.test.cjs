@@ -507,7 +507,7 @@ test('sw: bypasses dynamic install-handoff manifest, passes through cold pwa-han
     if (u.endsWith('/pwa/app.css')) {
       return new Response('body{}', { status: 200, headers: { 'Content-Type': 'text/css; charset=utf-8' } })
     }
-    if (u.includes('/pwa/touch-gestures.js') || u.includes('/pwa/direct-client.js')) {
+    if (u.includes('/pwa/touch-gestures.js') || u.includes('/pwa/direct-client.js') || u.includes('/pwa/inject.js')) {
       return new Response('//js', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
     }
     if (u.includes('/plugins/') || u.includes('/assets/')) {

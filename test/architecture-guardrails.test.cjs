@@ -463,7 +463,7 @@ function checkMessageEdges(css, source) {
       const where = `${source}: ${sel}`
       if (sel === FADE_OWNER) {
         owners++
-        if (!gradient || !parents.some(p => /^@media\s*\(\s*max-width\s*:\s*767px\s*\)$/i.test(p))) {
+        if (!gradient || !parents.some(p => /^@media\s*\(\s*max-width\s*:\s*767px\s*\)(?:\s*,\s*\(min-width\s*:\s*768px\)\s+and\s+\(max-width\s*:\s*1023px\)\s+and\s+\(max-height\s*:\s*500px\)\s+and\s+\(orientation\s*:\s*landscape\)\s+and\s+\(pointer\s*:\s*coarse\))?$/i.test(p))) {
           errors.push(`${where} 必须在手机断点内绘制渐隐`)
         }
         continue
@@ -1992,7 +1992,7 @@ test('⑮ KMN-39/41 VAPID hot IPC, hosted ICE isolation, and public mux telemetr
   assert.ok(bridgeSrc.includes('normalizeStunServerList(desktopStunRaw)'), 'desktop STUN fallback must reuse strict STUN parsing')
   const clientSrc = read('pwa', 'direct-client.js')
   for (const needle of [
-    "NativeFetch('/pwa/direct/ice'",
+    "NativeFetch(withBasePath('/pwa/direct/ice')",
     "fallbackToRoadB('pc-init-error', true)",
     'function sanitizeIceServers',
     'function parseIceUrl',
@@ -4373,3 +4373,37 @@ test('⑳ network interface enumeration goes through src/network-interfaces.ts (
     '发现绕过 src/network-interfaces.ts 的裸 networkInterfaces 调用：\n  ' + offenders.join('\n  '),
   )
 })
+
+test('PWA icon assets: opaque 192px maskable icon, manifest entries, SW precache, and PNG shortcut icon', () => {
+  const iconPath = path.join(__dirname, '..', 'pwa', 'icons', 'icon-maskable-192.png')
+  assert.ok(fs.existsSync(iconPath), 'pwa/icons/icon-maskable-192.png must exist')
+  const png = fs.readFileSync(iconPath)
+  assert.deepEqual([...png.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10], 'valid PNG signature')
+  const width = png.readUInt32BE(16)
+  const height = png.readUInt32BE(20)
+  const colorType = png.readUInt8(25)
+  assert.equal(width, 192, 'icon-maskable-192.png width must be 192')
+  assert.equal(height, 192, 'icon-maskable-192.png height must be 192')
+  assert.ok(colorType === 2 || colorType === 6, 'icon-maskable-192.png must be RGB or RGBA PNG')
+
+  const manifest = JSON.parse(read('pwa', 'manifest.json'))
+  assert.equal(manifest.background_color, '#151517', 'manifest background_color matches dark shell')
+  assert.equal(manifest.theme_color, '#151517', 'manifest theme_color matches dark shell')
+  const maskable192 = manifest.icons.find((i) => i.src === '/pwa/icons/icon-maskable-192.png')
+  assert.ok(maskable192, 'manifest lists /pwa/icons/icon-maskable-192.png')
+  assert.equal(maskable192.sizes, '192x192')
+  assert.equal(maskable192.purpose, 'maskable')
+  const any192 = manifest.icons.find((i) => i.src === '/pwa/icons/icon-192.png')
+  assert.ok(any192 && any192.purpose === 'any', 'icon-192.png is purpose=any (no combined any maskable)')
+  for (const shortcut of manifest.shortcuts || []) {
+    for (const ic of shortcut.icons || []) {
+      assert.equal(ic.type, 'image/png', `shortcut icon ${ic.src} must be image/png`)
+      assert.match(ic.src, /\.png$/, `shortcut icon ${ic.src} must be a PNG`)
+    }
+  }
+  const swSrc = read('pwa', 'sw.js')
+  assert.ok(swSrc.includes("'/pwa/icons/icon-maskable-192.png'"), 'sw.js SHELL_PATHS includes icon-maskable-192.png')
+  const gwSrc = read('lan-gate-server.cjs')
+  assert.ok(gwSrc.includes('/pwa/icons/icon-maskable-192.png'), 'lan-gate-server.cjs APPLE_TOUCH uses opaque maskable 192px icon')
+})
+

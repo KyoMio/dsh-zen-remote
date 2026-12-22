@@ -384,7 +384,8 @@ async function handleGetHostedAssignment(ctx: RouteContext): Promise<void> {
   const consoleHost = resolveAssignmentConsoleHost(state, certSan);
   const portSuffix = state.publicPort !== null && state.publicPort !== 443 ? `:${state.publicPort}` : '';
   const statusOrigin = consoleHost !== null ? `https://${consoleHost}${portSuffix}` : '';
-  const statusUrl = `${statusOrigin}/api/v1/hosted-pwa/status?routeId=${encodeURIComponent(addr.routeId)}`;
+  const statusBasePath = state.consoleBasePath || '';
+  const statusUrl = `${statusOrigin}${statusBasePath}/api/v1/hosted-pwa/status?routeId=${encodeURIComponent(addr.routeId)}`;
   const vapidHost = consoleHost ?? state.baseDomain;
   const generation = ctx.pwaTunnel?.tunnel?.getRouteGeneration(addr.routeId) ?? 1;
 

@@ -99,8 +99,12 @@ test('pairing flow: code -> cookie -> proxied access; kind & revoke via admin', 
   assert.ok(phonePage.body.includes('data-lan-device="phone"'), 'phone kind injected')
   assert.ok(!phonePage.body.includes('href="/lan-gate/admin"'), 'no admin entry chip for anyone (removed in T13)')
 
-  assert.ok(page.body.includes('askPush'), 'auto-kind device still gets the push opt-in entry')
-  assert.ok(page.body.includes('PushManager'), 'push support probe present for auto-kind device')
+  const injectTag = page.body.match(/<script defer src="(\/pwa\/inject\.js\?v=[^"]+)"><\/script>/)
+  assert.ok(injectTag, 'auto-kind device gets deferred /pwa/inject.js script')
+  const injectRes = await request(SHARED_PORT, { path: injectTag[1], headers: { ...REMOTE_HEADERS, cookie } })
+  assert.strictEqual(injectRes.status, 200)
+  assert.ok(injectRes.body.includes('askPush'), 'auto-kind device still gets the push opt-in entry')
+  assert.ok(injectRes.body.includes('PushManager'), 'push support probe present for auto-kind device')
 
   await request(SHARED_PORT, { method: 'POST', path: '/lan-gate/action', body: { action: 'revoke', id } })
   const after = await request(SHARED_PORT, { path: '/', headers: { ...REMOTE_HEADERS, cookie } })

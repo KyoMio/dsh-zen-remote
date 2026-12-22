@@ -39,6 +39,8 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
     box-sizing: border-box !important;
     grid-template-columns: minmax(0, 1fr) 0 0 !important;
     padding-top: var(--mnav-sat) !important;
+    padding-left: var(--mnav-sal) !important;
+    padding-right: var(--mnav-sar) !important;
   }
 
   /* DSH 0.2.2-rc.1+: AppFrame pins centerCol to grid-area: 1/2 (column 2,
@@ -105,6 +107,8 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
   [data-sidebar-right-panel="fullscreen"] {
     padding-top: var(--mnav-sat) !important;
     padding-bottom: var(--mnav-sab) !important;
+    padding-left: var(--mnav-sal) !important;
+    padding-right: var(--mnav-sar) !important;
   }
   /* Right sidebar start/guide page (dsh-client-ui-sidebar-right GuideBody):
      the host sets .Dv5QdW_tabBody { height: 100%; overflow: hidden } and

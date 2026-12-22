@@ -92,10 +92,27 @@ export function apply(ctx, config) {
       const hostPort = ctx.webServer && typeof ctx.webServer.port === 'number' ? ctx.webServer.port : undefined
       if (hostPort !== undefined && hostPort > 0) env.LAN_GATE_TARGET_PORT = String(hostPort)
     }
+    const resolvedProto = (ctx.webServer && typeof ctx.webServer.protocol === 'string' && ctx.webServer.protocol)
+      ? ctx.webServer.protocol
+      : 'http:'
+    const rawWebHost = (ctx.webServer && typeof ctx.webServer.host === 'string' && ctx.webServer.host)
+      ? ctx.webServer.host
+      : '127.0.0.1'
+    // Inline on purpose — dsh-host-webserver exports isWildcardHost() only from
+    // 0.2.x, and the peer range still admits 0.1.7 hosts where importing that
+    // named export would throw at load time.
+    const unbracketedTargetHost = (!rawWebHost || rawWebHost === '0.0.0.0' || rawWebHost === '::' || rawWebHost === '[::]')
+      ? '127.0.0.1'
+      : (rawWebHost.startsWith('[') && rawWebHost.endsWith(']') ? rawWebHost.slice(1, -1) : rawWebHost)
+    const targetHostForUrl = unbracketedTargetHost.includes(':')
+      ? `[${unbracketedTargetHost}]`
+      : unbracketedTargetHost
+    env.LAN_GATE_TARGET_HOST = unbracketedTargetHost
+    env.LAN_GATE_TARGET_PROTOCOL = resolvedProto
     if (typeof hostedSecret === 'string' && hostedSecret !== '') {
       const tp = Number(env.LAN_GATE_TARGET_PORT || 3080)
       if (env.LAN_GATE_HOSTED_GRANT_VERIFY_URL === undefined) {
-        env.LAN_GATE_HOSTED_GRANT_VERIFY_URL = `http://127.0.0.1:${tp}/_dsh/zen-remote/hosted/redeem-grant`
+        env.LAN_GATE_HOSTED_GRANT_VERIFY_URL = `${resolvedProto}//${targetHostForUrl}:${tp}/_dsh/zen-remote/hosted/redeem-grant`
       }
     } else {
       delete env.LAN_GATE_HOSTED_GRANT_VERIFY_URL
@@ -141,18 +158,11 @@ export function apply(ctx, config) {
       // 不传。
       const { env, values } = childEnv(hostedFlag)
       const targetPort = Number(env.LAN_GATE_TARGET_PORT || 3080)
-      const proto = (ctx.webServer && typeof ctx.webServer.protocol === 'string')
-        ? ctx.webServer.protocol
-        : 'http:'
-      const rawHost = (ctx.webServer && typeof ctx.webServer.host === 'string' && ctx.webServer.host)
-        ? ctx.webServer.host
-        : '127.0.0.1'
-      // Inline on purpose — dsh-host-webserver exports isWildcardHost() only from
-      // 0.2.x, and the peer range still admits 0.1.7 hosts where importing that
-      // named export would throw at load time.
-      const hostForUrl = (!rawHost || rawHost === '0.0.0.0' || rawHost === '::' || rawHost === '[::]')
-        ? '127.0.0.1'
-        : (rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost)
+      const proto = env.LAN_GATE_TARGET_PROTOCOL || 'http:'
+      const targetHost = env.LAN_GATE_TARGET_HOST || '127.0.0.1'
+      const hostForUrl = targetHost.includes(':') && !targetHost.startsWith('[')
+        ? `[${targetHost}]`
+        : targetHost
       const baseUrl = proto + '//' + hostForUrl + ':' + targetPort
       let tokenUrl = resolveUpstreamTokenUrl(ctx, ctx.webServer, baseUrl)
       if (tokenUrl === undefined && typeof ctx.connection?.authenticatedUrl !== 'function') {

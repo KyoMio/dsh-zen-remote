@@ -2,6 +2,7 @@ import type { ClientContext } from '../compat/types.ts'
 import { CHAT_FLOW_SLOT_SELECTOR, CHAT_RUNNING_SELECTOR } from '../compat/host-contracts.ts'
 import { clientConfig } from '../client-config.ts'
 import { NS } from '../locales.ts'
+import { recordTouchesSelector, subscribeBodyMutations } from './dom-observer-hub.ts'
 
 const PHONE_QUERY = '(max-width: 767px)'
 
@@ -200,7 +201,7 @@ export function installTurnFold(ctx: ClientContext): void {
     const narrow = window.matchMedia(PHONE_QUERY)
     const t = ctx.locale.bind(NS)
     const expanded = new Set<string>()
-    let observer: MutationObserver | null = null
+    let unsubscribe: (() => void) | null = null
     let frame = 0
     let suppressed = false
 
@@ -302,12 +303,11 @@ export function installTurnFold(ctx: ClientContext): void {
     }
 
     const schedule = (): void => {
-      if (observer === null) return
+      if (unsubscribe === null) return
       if (frame !== 0) return
       frame = requestAnimationFrame(() => {
         frame = 0
         scan()
-        observer?.takeRecords()
       })
     }
 
@@ -332,20 +332,27 @@ export function installTurnFold(ctx: ClientContext): void {
     }
 
     const attach = (): void => {
-      if (observer !== null) return
+      if (unsubscribe !== null) return
       document.documentElement.setAttribute(ACTIVE_ATTR, '')
-      observer = new MutationObserver((records) => {
-        markWholeRows(records)
-        schedule()
+      unsubscribe = subscribeBodyMutations({
+        match: (record) =>
+          recordTouchesSelector(record, FLOW)
+          || recordTouchesSelector(record, OFFICIAL_GROUP)
+          || recordTouchesSelector(record, STEP_SELECTOR),
+        onImmediate: (records) => {
+          markWholeRows(records)
+        },
+        onMutations: () => {
+          schedule()
+        },
       })
-      observer.observe(document.body, { childList: true, subtree: true })
       document.addEventListener('click', onClick)
       scan()
     }
     const detach = (): void => {
       document.documentElement.removeAttribute(ACTIVE_ATTR)
-      observer?.disconnect()
-      observer = null
+      unsubscribe?.()
+      unsubscribe = null
       document.removeEventListener('click', onClick)
       if (frame !== 0) cancelAnimationFrame(frame)
       frame = 0

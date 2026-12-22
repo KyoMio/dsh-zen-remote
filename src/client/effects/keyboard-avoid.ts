@@ -1,8 +1,9 @@
 import type { ClientContext } from '../compat/types.ts'
 import { findComposerField } from '../compat/composer-input.ts'
 import { clientConfig, KEYBOARD_DEFAULTS, type KeyboardTuning } from '../client-config.ts'
+import { PHONE_OR_LANDSCAPE_QUERY } from '../sidebar-panels.ts'
 
-const PHONE_QUERY = '(max-width: 767px)'
+const PHONE_QUERY = PHONE_OR_LANDSCAPE_QUERY
 
 const LIFT_VAR = '--mnav-kb-lift'
 

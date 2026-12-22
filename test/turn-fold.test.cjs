@@ -110,9 +110,9 @@ test('synchronous MutationObserver markWholeRows, root ACTIVE_ATTR lifecycle, an
   assert.match(attach[1], /setAttribute\(ACTIVE_ATTR, ''\)/)
   assert.match(detach[1], /removeAttribute\(ACTIVE_ATTR\)/)
 
-  const wiring = effectSrc.match(/observer = new MutationObserver\(([\s\S]*?)\n {6}\}\)/)
+  const wiring = effectSrc.match(/unsubscribe = subscribeBodyMutations\(\{([\s\S]*?)\n {6}\}\)/)
   assert.ok(wiring)
-  assert.match(wiring[1], /markWholeRows\(records\)/)
+  assert.match(wiring[1], /onImmediate:\s*\(records\)\s*=>\s*\{[\s\S]*?markWholeRows\(records\)/)
   assert.match(wiring[1], /schedule\(\)/)
   const mark = effectSrc.match(/const markWholeRows = [\s\S]*?\n {4}\}/)
   assert.ok(mark)

@@ -20,8 +20,9 @@
 
 import type { ClientContext } from '../compat/types.ts'
 import { hasLayer, popLayer, pushLayer } from '../history-nav.ts'
+import { PHONE_OR_LANDSCAPE_QUERY } from '../sidebar-panels.ts'
+import { recordTouchesSelector, subscribeBodyMutations } from './dom-observer-hub.ts'
 
-const PHONE = '(max-width: 767px)'
 const MODAL = '[aria-modal="true"]:not([data-mobile-nav])'
 let seq = 0
 
@@ -33,7 +34,7 @@ function escapeTo(el: Element): void {
 
 export function installModalBack(ctx: ClientContext): void {
   ctx.effect(() => {
-    const phone = window.matchMedia(PHONE)
+    const phone = window.matchMedia(PHONE_OR_LANDSCAPE_QUERY)
     const tracked = new Map<Element, string>()
 
     const sync = (): void => {
@@ -65,13 +66,23 @@ export function installModalBack(ctx: ClientContext): void {
       }
     }
 
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-modal'] })
+    const unsubscribe = subscribeBodyMutations({
+      attributeFilter: ['aria-modal'],
+      match: (record) => {
+        if (record.type === 'attributes') {
+          return record.attributeName === 'aria-modal'
+            && record.target instanceof Element
+            && !record.target.hasAttribute('data-mobile-nav')
+        }
+        return recordTouchesSelector(record, MODAL)
+      },
+      onMutations: () => sync(),
+    })
     phone.addEventListener('change', sync)
     sync()
 
     return () => {
-      observer.disconnect()
+      unsubscribe()
       phone.removeEventListener('change', sync)
       for (const id of tracked.values()) if (hasLayer(id)) popLayer(id)
       tracked.clear()

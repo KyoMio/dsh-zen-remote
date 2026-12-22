@@ -90,12 +90,32 @@ function resolveGatewayPort(fallbackPort) {
   }
 }
 
-async function sendPush(title, body, gatewayPort) {
+function pushTargetUrl(sessionId) {
+  return typeof sessionId === 'string' && sessionId !== ''
+    ? '/?session=' + encodeURIComponent(sessionId)
+    : '/'
+}
+
+function pushEventTag(kind, sessionId) {
+  const safeKind = String(kind || 'turn-end').replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 24) || 'turn-end'
+  const safeSession = typeof sessionId === 'string' && sessionId !== ''
+    ? sessionId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 48)
+    : ''
+  return safeSession ? `dsh-${safeKind}-${safeSession}` : `dsh-${safeKind}`
+}
+
+async function sendPush(title, body, gatewayPort, meta) {
   const livePort = resolveGatewayPort(gatewayPort)
+  const payload = { title, body: body || '' }
+  if (meta && typeof meta === 'object') {
+    if (typeof meta.sessionId === 'string' && meta.sessionId !== '') payload.sessionId = meta.sessionId
+    if (typeof meta.url === 'string' && meta.url.startsWith('/')) payload.url = meta.url
+    if (typeof meta.tag === 'string' && meta.tag !== '') payload.tag = meta.tag
+  }
   const res = await fetch(`http://127.0.0.1:${livePort}/pwa/push/send`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ title, body: body || '' })
+    body: JSON.stringify(payload)
   })
   if (!res.ok) throw new Error(`push send failed: HTTP ${res.status}`)
   return res.json()
@@ -410,7 +430,11 @@ function registerPushToolWith(ctx, tools, gate, gatewayPort, onPushTelemetry) {
       reserve(sessionId, now)
       gate.arm(now)
       try {
-        const result = await sendPush(args.title, args.body, gatewayPort)
+        const result = await sendPush(args.title, args.body, gatewayPort, {
+          sessionId,
+          url: pushTargetUrl(sessionId),
+          tag: pushEventTag('tool', sessionId)
+        })
         const delivered = (result && typeof result.sent === 'number') ? result.sent : 0
         if (onPushTelemetry) {
           try { onPushTelemetry({ ok: true, sent: delivered }) } catch {}
@@ -488,7 +512,13 @@ export function apply(ctx, config) {
   const fire = (input) => {
     const decision = gate.decide(input)
     if (decision.shouldNotify) {
-      sendPush(decision.title, decision.body, gatewayPort).then(
+      const sessionId = typeof input.sessionId === 'string' ? input.sessionId : ''
+      const meta = {
+        sessionId,
+        url: pushTargetUrl(sessionId),
+        tag: pushEventTag(input.kind, sessionId)
+      }
+      sendPush(decision.title, decision.body, gatewayPort, meta).then(
         (result) => {
           if (onPushTelemetry) {
             try { onPushTelemetry({ ok: true, sent: (result && typeof result.sent === 'number') ? result.sent : 0 }) } catch {}
@@ -520,6 +550,7 @@ export function apply(ctx, config) {
     const evs = cfg.includeSummary ? sessionEvents(session) : undefined
     fire({
       kind: 'turn-end',
+      sessionId: typeof session.id === 'string' ? session.id : '',
       delegationDepth: header.delegationDepth,
       summary: cfg.includeSummary ? turnSummary(evs, payload && payload.turn, lang) : '',
       sessionName: resolveSessionName(session, evs)
@@ -557,7 +588,12 @@ export function apply(ctx, config) {
         const toolName = event.data.toolName
         const timer = setTimeout(() => {
           armed.delete(id)
-          fire({ kind: 'approval', toolName, sessionName: resolveSessionName(_session) })
+          fire({
+            kind: 'approval',
+            sessionId: _session && typeof _session.id === 'string' ? _session.id : '',
+            toolName,
+            sessionName: resolveSessionName(_session)
+          })
         }, graceMs)
         if (typeof timer.unref === 'function') timer.unref()
         armed.set(id, timer)
@@ -565,7 +601,12 @@ export function apply(ctx, config) {
         const timer = armed.get(event.data.id)
         if (timer !== undefined) { clearTimeout(timer); armed.delete(event.data.id) }
       } else if (event.type === 'tool/call' && event.data.name === ASK_USER_TOOL) {
-        fire({ kind: 'question', question: pendingQuestionText(event.data.arguments), sessionName: resolveSessionName(_session) })
+        fire({
+          kind: 'question',
+          sessionId: _session && typeof _session.id === 'string' ? _session.id : '',
+          question: pendingQuestionText(event.data.arguments),
+          sessionName: resolveSessionName(_session)
+        })
       }
     })
   } catch (e) {

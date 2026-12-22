@@ -27,16 +27,22 @@ export function installDebugBadge(ctx: ClientContext): void {
   ctx.effect(() => {
     const raw = new URLSearchParams(location.search).get('mobile-nav-inset')
     if (raw === null) return () => {}
-    const [topRaw, bottomRaw] = raw.split(',')
+    const [topRaw, bottomRaw, leftRaw, rightRaw] = raw.split(',')
     const top = Number(topRaw)
     if (!Number.isFinite(top)) return () => {}
     const root = document.documentElement
     root.style.setProperty('--mnav-sat', `${top}px`)
     const bottom = bottomRaw === undefined ? Number.NaN : Number(bottomRaw)
     if (Number.isFinite(bottom)) root.style.setProperty('--mnav-sab', `${bottom}px`)
+    const left = leftRaw === undefined ? Number.NaN : Number(leftRaw)
+    if (Number.isFinite(left)) root.style.setProperty('--mnav-sal', `${left}px`)
+    const right = rightRaw === undefined ? Number.NaN : Number(rightRaw)
+    if (Number.isFinite(right)) root.style.setProperty('--mnav-sar', `${right}px`)
     return () => {
       root.style.removeProperty('--mnav-sat')
       root.style.removeProperty('--mnav-sab')
+      root.style.removeProperty('--mnav-sal')
+      root.style.removeProperty('--mnav-sar')
     }
   }, 'dsh-mobile-nav: fake safe-area inset')
 

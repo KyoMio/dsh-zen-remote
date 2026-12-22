@@ -1,4 +1,5 @@
 import type { ClientContext } from '../compat/types.ts'
+import { subscribeBodyMutations } from './dom-observer-hub.ts'
 
 /** dsh-web-ui 兼容：explorer / preview 列的显隐标记与升起动画（同域同机制，合并一处）。 */
 export function installAionuiCompat(ctx: ClientContext): void {
@@ -108,13 +109,20 @@ export function installAionuiCompat(ctx: ClientContext): void {
       }
       document.addEventListener('click', onTap, true)
       document.addEventListener('click', onCollapse, true)
-      const observer = new MutationObserver(sync)
-      observer.observe(document.body, { attributes: true, subtree: true, attributeFilter: ['style'] })
+      const unsubscribe = subscribeBodyMutations({
+        attributeFilter: ['style'],
+        match: (record) =>
+          record.type === 'attributes'
+          && record.attributeName === 'style'
+          && record.target instanceof Element
+          && record.target.matches('[data-aionui-preview-col]'),
+        onMutations: () => sync(),
+      })
       sync()
       cleanup = () => {
         document.removeEventListener('click', onTap, true)
         document.removeEventListener('click', onCollapse, true)
-        observer.disconnect()
+        unsubscribe()
       }
     }
     install()
@@ -160,13 +168,20 @@ export function installAionuiCompat(ctx: ClientContext): void {
           seen.set(sel, visible)
         }
       }
-      const observer = new MutationObserver(check)
-      // Visibility flips come through inline style mutations (suite) or the
-      // explorer-open marker on the frame; class changes are watched too.
-      observer.observe(document.body, { attributes: true, subtree: true, attributeFilter: ['style', 'class', 'data-aionui-explorer-open'] })
+      const unsubscribe = subscribeBodyMutations({
+        attributeFilter: ['style', 'class', 'data-aionui-explorer-open', 'data-aionui-preview-open'],
+        match: (record) => {
+          if (record.type !== 'attributes' || !(record.target instanceof Element)) return false
+          if (record.attributeName === 'data-aionui-explorer-open' || record.attributeName === 'data-aionui-preview-open') {
+            return record.target.matches('[data-mobile-nav="frame"]')
+          }
+          return record.target.matches('[data-aionui-explorer-col], [data-aionui-preview-col]')
+        },
+        onMutations: () => check(),
+      })
       check()
       cleanup = () => {
-        observer.disconnect()
+        unsubscribe()
       }
     }
     install()

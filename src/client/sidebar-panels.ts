@@ -36,6 +36,7 @@ export const OFFICIAL_PANEL_OPEN = '[data-sidebar-right-panel][data-sidebar-righ
 export const OFFICIAL_EXPAND = '[data-sidebar-right-expand]'
 export const OFFICIAL_COLLAPSE = '[data-sidebar-right-toggle]'
 export const LANDSCAPE_PHONE_QUERY = '(min-width: 768px) and (max-width: 1023px) and (max-height: 500px) and (orientation: landscape) and (pointer: coarse)'
+export const PHONE_OR_LANDSCAPE_QUERY = `(max-width: 767px), ${LANDSCAPE_PHONE_QUERY}`
 
 export const BETTER_ROOT = '[data-dsh-better-sidebar]'
 export const BETTER_TOGGLE = '[data-dsh-better-sidebar] button[class$="_toggleButton"]'

@@ -67,6 +67,7 @@
 | `src/client/DesktopOnboardingPill.tsx` | 桌面端首设 / 官方邀请迁移提示药丸入口（可关闭与暂缓，挂载到宿主顶栏槽位） |
 | `src/client/compat/conversation-header.ts` | 会话顶栏槽位选择器 `CONVERSATION_HEADER` 唯一来源，避免误选提问卡片（护栏 ③） |
 | `src/client/compat/host-contracts.ts` | 手机/PWA 依赖的宿主选择器与 DOM 契约单源（会话面板、旧触发器等），不含 React 与样式依赖 |
+| `src/client/effects/dom-observer-hub.ts` | 客户端共享帧合批 `document.body` `MutationObserver` 枢纽：五个效果模块共用单观察器并按记录预过滤，避免流式输出时重复全量扫描 |
 | `src/client/effects/remote-workspace-sidebar.ts` | 桌面侧栏远程工作区增强：状态徽标/标题槽、隐藏与折叠策略，仅在存在远程工作区行时注入样式 |
 | `src/client/effects/session-panel-bridge.ts` | 手机活动药丸与会话面板的桥接状态机（0.2.x 无面板时交回旧触发 overlay） |
 | `src/client/mobile-workspace-list.ts` | 手机 PWA 工作区列表整形纯函数（本地/远程分组、标题与状态摘要、目录订阅判定） |

@@ -150,8 +150,8 @@ test('gateway: serves PWA assets (/pwa/manifest.json, /pwa/sw.js)', async () => 
   assert.strictEqual(manifest.status, 200)
   const manifestJson = JSON.parse(manifest.body)
   assert.strictEqual(manifestJson.display, 'standalone')
-  assert.strictEqual(manifestJson.background_color, '#ffffff')
-  assert.strictEqual(manifestJson.theme_color, '#ffffff')
+  assert.strictEqual(manifestJson.background_color, '#151517')
+  assert.strictEqual(manifestJson.theme_color, '#151517')
 
   const sw = await request(SHARED_PORT, { path: '/pwa/sw.js' })
   assert.strictEqual(sw.status, 200)
@@ -171,7 +171,11 @@ test('gateway: /pwa/sw.js response carries Service-Worker-Allowed: / so it can c
 
 test('gateway: injected bootstrap registers the service worker with scope "/"', async () => {
   const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html' } })
-  assert.match(page.body, /navigator\.serviceWorker\.register\(['"]\/pwa\/sw\.js['"],\s*\{\s*scope:\s*['"]\/['"]\s*\}\)/, 'register() call passes an explicit scope of "/"')
+  const tag = page.body.match(/<script defer src="(\/pwa\/inject\.js\?v=[^"]+)"><\/script>/)
+  assert.ok(tag, 'deferred /pwa/inject.js script tag injected')
+  const injectRes = await request(SHARED_PORT, { path: tag[1] })
+  assert.strictEqual(injectRes.status, 200)
+  assert.match(injectRes.body, /navigator\.serviceWorker\.register\((?:['"]\/pwa\/sw\.js['"]|withBasePath\(['"]\/pwa\/sw\.js['"]\)),\s*\{\s*scope:\s*(?:['"]\/['"]|withBasePath\(['"]\/['"]\))\s*\}\)/, 'register() call passes an explicit scope')
 })
 
 test('gateway: strips an upstream-supplied manifest link so the gateway\'s own /pwa/manifest.json is the only one and actually governs', async () => {
@@ -207,7 +211,7 @@ test('gateway: strips upstream apple/mobile PWA meta and touch-icon links and av
   assert.ok(!/href="\/apple-touch-icon\.png"/i.test(page.body), 'strips duplicate upstream apple-touch-icon')
   assert.ok(page.body.includes('<meta name="mobile-web-app-capable" content="yes">'))
   assert.ok(page.body.includes('<meta name="apple-mobile-web-app-title" content="Zen Remote">'))
-  assert.ok(page.body.includes('<link rel="apple-touch-icon" href="/pwa/icons/icon-192.png">'))
+  assert.ok(page.body.includes('<link rel="apple-touch-icon" href="/pwa/icons/icon-maskable-192.png">'))
 })
 
 test('gateway: injects manifest link, PWA bootstrap & app.css into HTML (local)', async () => {
@@ -723,8 +727,11 @@ test('gateway: injected inline scripts have balanced braces (quoting bug guard)'
     assert.doesNotThrow(() => new vm.Script(s), 'inline script compiles: ' + s.slice(0, 40))
   }
   assert.ok(page.body.includes('randomUUID'), 'uuid polyfill present')
-  assert.ok(page.body.includes('consumeSessionListPrefetch'), 'session list prefetch wired into inject.js')
-  assert.ok(page.body.includes('dsh-mobile-nav.session-list'), 'auth-lost handler clears cached session list')
+  const injectTag = page.body.match(/<script defer src="(\/pwa\/inject\.js\?v=[^"]+)"><\/script>/)
+  assert.ok(injectTag, 'deferred /pwa/inject.js present')
+  const injectBody = (await request(SHARED_PORT, { path: injectTag[1] })).body
+  assert.ok(injectBody.includes('consumeSessionListPrefetch'), 'session list prefetch wired into inject.js')
+  assert.ok(injectBody.includes('dsh-mobile-nav.session-list'), 'auth-lost handler clears cached session list')
 })
 
 function deviceAttr(html) {
@@ -744,8 +751,11 @@ test('app.css no longer gates on the literal "phone" value; it gates on non-desk
 
 test('inject.js loads touch-gestures.js for non-desktop, not only literal "phone"', async () => {
   const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html' } })
-  assert.ok(page.body.includes("!== 'desktop'"), 'load gate checks non-desktop')
-  assert.ok(!page.body.includes("=== 'phone'"), 'no lingering literal-phone gate')
+  const injectTag = page.body.match(/<script defer src="(\/pwa\/inject\.js\?v=[^"]+)"><\/script>/)
+  assert.ok(injectTag, 'deferred /pwa/inject.js present')
+  const injectBody = (await request(SHARED_PORT, { path: injectTag[1] })).body
+  assert.ok(injectBody.includes("!== 'desktop'"), 'load gate checks non-desktop')
+  assert.ok(!injectBody.includes("=== 'phone'"), 'no lingering literal-phone gate')
 })
 
 test('device gating: an auto-kind paired device (a real phone\'s default) gets the shell CSS + touch gestures', async () => {
@@ -1301,7 +1311,10 @@ test('WebPush: subscribe requires a paired device; send delivers VAPID-signed en
 
 test('gateway + inject.js: one shell handles failed boot, blank root recovery and lost pairing', async () => {
   const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': 'zh-CN' } })
-  const injectSrc = page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)[1]
+  const inlineBoot = page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)[1]
+  const injectTag = page.body.match(/<script defer src="(\/pwa\/inject\.js\?v=[^"]+)"><\/script>/)
+  const injectBody = (await request(SHARED_PORT, { path: injectTag[1] })).body
+  const injectSrc = inlineBoot + '\n' + injectBody
   let textWrites = 0
   const docListeners = {}
   const makeEl = (tag) => {
@@ -1516,13 +1529,18 @@ test('gateway + inject.js: one shell handles failed boot, blank root recovery an
   const emptyShell = makeEl('div')
   root.appendChild(emptyShell)
   root.getBoundingClientRect = () => ({ height: 0, width: 393 })
-  root.innerText = '   '
+  root.textContent = '   '
   for (const obs of observers) { if (!obs.disconnected && obs.targets.includes(root)) obs.cb() }
   const hiddenHome = makeEl('div')
   hiddenHome.setAttribute('data-mobile-nav', 'home')
   hiddenHome.setAttribute('aria-hidden', 'true')
   root.appendChild(hiddenHome)
   notify()
+  const blankDebounce = timers.findLast((t) => !t.cleared && t.ms === 300)
+  if (blankDebounce) {
+    blankDebounce.cleared = true
+    blankDebounce.fn()
+  }
   const collapsedTimer = timers.findLast((t) => !t.cleared && t.ms === 1500)
   assert.ok(collapsedTimer, 'collapsed empty post-mount UI arms 1500ms blank watchdog timer')
   collapsedTimer.cleared = true
@@ -1534,7 +1552,7 @@ test('gateway + inject.js: one shell handles failed boot, blank root recovery an
   assert.ok(findById(body, 'dsh-zen-boot'), 'collapsed empty post-mount UI displays #dsh-zen-boot')
 
   // A fixed workspace can paint text with a collapsed parent.
-  root.innerText = 'Sessions loaded'
+  root.textContent = 'Sessions loaded'
   for (const obs of observers) { if (!obs.disconnected && obs.targets.includes(root)) obs.cb() }
   assert.strictEqual(findById(body, 'dsh-zen-boot'), null, 'guard clears once visible UI text recovers')
 
@@ -1557,7 +1575,10 @@ test('gateway + inject.js: one shell handles failed boot, blank root recovery an
 test('gateway + inject.js: active session shows an update banner and reloads once on idle Home; idle Home reloads immediately', async () => {
   const injectFor = async (lang) => {
     const page = await request(SHARED_PORT, { path: '/', headers: { accept: 'text/html', 'accept-language': lang === 'zh' ? 'zh-CN' : 'en' } })
-    return page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)[1]
+    const inlineBoot = page.body.match(/<script>(window\.__DSH_PWA__=[\s\S]*?)<\/script>/)[1]
+    const injectTag = page.body.match(/<script defer src="(\/pwa\/inject\.js\?v=[^"]+)"><\/script>/)
+    const injectBody = (await request(SHARED_PORT, { path: injectTag[1] })).body
+    return inlineBoot + '\n' + injectBody
   }
   const buildFixture = async (lang, homeVisible) => {
     const injectSrc = await injectFor(lang)

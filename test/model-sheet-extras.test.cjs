@@ -51,8 +51,8 @@ test('4a/4b CSS contracts: opt-in hide, 26px scroller strip, fixed menu z-index 
   assert.ok(z > 60 && z < 70)
   assert.match(decls, /\[class\$="_composerSeat"\]:has\(\[data-zen-sheet-extras\] \[role="menu"\]\)/)
 
-  const phone = composer.indexOf('@media (max-width: 767px) {')
-  const tablet = composer.indexOf('@media (min-width: 768px) {')
+  const phone = composer.indexOf('@media (max-width: 767px)')
+  const tablet = composer.indexOf('@media (min-width: 768px)')
   const start = composer.indexOf('--- 4a. third-party composer entries')
   assert.ok(phone !== -1 && tablet !== -1 && start > phone && start < tablet)
 

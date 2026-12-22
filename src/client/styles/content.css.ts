@@ -1,3 +1,5 @@
+import { PHONE_OR_LANDSCAPE_QUERY } from '../sidebar-panels.ts'
+
 const cssMod = (local: string): string =>
   `:is([class*="_${local}_"], [class$="_${local}"], [class*="_${local} "])`
 
@@ -6,7 +8,7 @@ const TABLE_SCROLL = cssMod('tableScroll')
 
 export const CONTENT_CSS = `/* ---------- chat markdown content (< 768px) ---------- */
 
-@media (max-width: 767px) {
+@media ${PHONE_OR_LANDSCAPE_QUERY} {
   /* Inline code: upstream renders it display:inline-flex — an atomic inline
      box that can never wrap across lines, so one long code span walks off
      the right edge of the screen. Plain inline keeps the background pill

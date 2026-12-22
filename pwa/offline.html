@@ -14,7 +14,7 @@
       --zb-warn: #f59e0b;
       box-sizing: border-box; min-height: 100vh; min-height: 100dvh; margin: 0;
       display: flex; flex-direction: column; align-items: center; gap: 12px;
-      padding: max(16px, env(safe-area-inset-top)) 24px max(16px, env(safe-area-inset-bottom));
+      padding: max(16px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) max(16px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left));
       background: var(--zb-bg); color: #111318; text-align: center;
       font-family: -apple-system, system-ui, "Segoe UI", "PingFang SC", sans-serif;
       -webkit-text-size-adjust: 100%; overflow-x: clip;
@@ -97,10 +97,12 @@
   <button type="button" data-act="retry">Retry</button>
   <script>
     // This page is also served directly from the offline cache.
-    var zh = String((typeof navigator !== 'undefined' && navigator.language) || '').toLowerCase().indexOf('zh') === 0
-    document.documentElement.lang = zh ? 'zh-CN' : 'en'
     var params = new URLSearchParams(location.search || '')
     var meta = (window && window.__DSH_OFFLINE_META__) || {}
+    var langRaw = (typeof meta.lang === 'string' && meta.lang) ? meta.lang : String((typeof navigator !== 'undefined' && navigator.language) || '')
+    var zh = langRaw.toLowerCase().indexOf('zh') === 0
+    document.documentElement.lang = zh ? 'zh-CN' : 'en'
+    var basePath = String((window && window.__DSH_BASE_PATH__) || meta.basePath || '').replace(/\/+$/, '')
     var reason = params.get('reason') || (window && window.__DSH_OFFLINE_REASON__) || meta.reason || ''
     var COPY = {
       desktop_offline: {
@@ -356,18 +358,36 @@
       writeOfflineBackoff(next)
       return next
     }
+    function runLanProbeReconnect() {
+      if (reloading || document.hidden === true) return
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return
+      if (typeof fetch !== 'function') {
+        reconnect()
+        return
+      }
+      probeOriginShell().then(function (recovered) {
+        if (reloading) return
+        if (recovered) {
+          reconnect()
+          return
+        }
+        scheduleAutoReconnect()
+      })
+    }
     function scheduleAutoReconnect() {
       clearAutoRetryTimer()
+      if (reloading || document.hidden === true) return
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return
       var attempt = readOfflineBackoff()
       writeOfflineBackoff(Math.min(3, attempt + 1))
       var delay = jitteredDelay(attempt)
       if (typeof setTimeout === 'function') {
         autoRetryTimer = setTimeout(function () {
           autoRetryTimer = null
-          reconnect()
+          runLanProbeReconnect()
         }, delay)
       } else {
-        autoRetryInterval = setInterval(function () { reconnect() }, delay)
+        autoRetryInterval = setInterval(function () { runLanProbeReconnect() }, delay)
       }
     }
     function clearAutoRetryTimer() {
@@ -502,7 +522,8 @@
     }
 
     function probeOriginShell() {
-      return fetchWithTimeout('/?zr_probe=' + Date.now(), {
+      var probeBase = basePath ? (basePath + '/') : '/'
+      return fetchWithTimeout(probeBase + '?zr_probe=' + Date.now(), {
         cache: 'no-store',
         credentials: 'same-origin'
       }, function (res) {
@@ -634,8 +655,32 @@
           }
         })
       }
+      if (typeof window.addEventListener === 'function') {
+        window.addEventListener('online', function () {
+          if (reloading || document.hidden === true) return
+          clearPollTimer()
+          if (!pollInFlight) pollOnce()
+        })
+      }
       scheduleNextPoll()
     } else {
+      if (typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', function () {
+          if (reloading) return
+          if (document.hidden === true) {
+            clearAutoRetryTimer()
+          } else {
+            runLanProbeReconnect()
+          }
+        })
+      }
+      if (typeof window.addEventListener === 'function') {
+        window.addEventListener('online', function () {
+          if (reloading || document.hidden === true) return
+          clearAutoRetryTimer()
+          runLanProbeReconnect()
+        })
+      }
       scheduleAutoReconnect()
     }
   </script>

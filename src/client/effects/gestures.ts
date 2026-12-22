@@ -1,8 +1,8 @@
 import type { ClientContext } from '../compat/types.ts'
 import { GO_HOME_EVENT } from '../nav-store.ts'
-import { closeOpenSidebar } from '../sidebar-panels.ts'
+import { closeOpenSidebar, PHONE_OR_LANDSCAPE_QUERY } from '../sidebar-panels.ts'
 
-const PHONE_QUERY = '(max-width: 767px)'
+const PHONE_QUERY = PHONE_OR_LANDSCAPE_QUERY
 
 const SHEET_SELECTOR = '[data-mobile-nav="info-sheet"], [data-mobile-nav="home-sheet"]'
 

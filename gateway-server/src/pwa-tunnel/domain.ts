@@ -48,6 +48,7 @@ interface PwaTunnelStateCommon {
   suggestedBaseDomain: string | null;
   detectedWildcardBases: string[];
   consoleHost: string | null;
+  consoleBasePath: string;
   publicPort: number | null;
   consoleCoveredByCert: boolean | null;
   externalVerified: boolean;
@@ -270,13 +271,24 @@ export function resolveDevicePwaAddress(input: {
   };
 }
 
-function parseEffectivePublicUrl(raw: string | null): {
+export function normalizePublicBasePath(raw: string | null | undefined): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed === '/') return '';
+  if (/[\s\\?#\u0000-\u001f\u007f]/.test(trimmed) || /(?:^|\/)\.\.(?:\/|$)/.test(trimmed)) return '';
+  let normalized = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  normalized = normalized.replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+  return normalized === '/' ? '' : normalized;
+}
+
+export function parseEffectivePublicUrl(raw: string | null): {
   isHttps: boolean;
   host: string | null;
   port: number | null;
+  basePath: string;
 } {
   if (typeof raw !== 'string' || raw.trim().length === 0) {
-    return { isHttps: false, host: null, port: null };
+    return { isHttps: false, host: null, port: null, basePath: '' };
   }
   try {
     const parsed = new URL(raw);
@@ -293,9 +305,10 @@ function parseEffectivePublicUrl(raw: string | null): {
     } else if (parsed.protocol === 'http:') {
       port = 80;
     }
-    return { isHttps, host: host.length > 0 ? host : null, port };
+    const basePath = normalizePublicBasePath(parsed.pathname);
+    return { isHttps, host: host.length > 0 ? host : null, port, basePath };
   } catch {
-    return { isHttps: false, host: null, port: null };
+    return { isHttps: false, host: null, port: null, basePath: '' };
   }
 }
 
@@ -356,6 +369,7 @@ export function evaluatePwaTunnelState(input: EvaluatePwaTunnelInput): PwaTunnel
     suggestedBaseDomain,
     detectedWildcardBases,
     consoleHost,
+    consoleBasePath: parsed.basePath,
     publicPort,
     consoleCoveredByCert,
     externalVerified,

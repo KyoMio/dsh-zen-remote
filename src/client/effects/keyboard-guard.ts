@@ -2,8 +2,9 @@ import type { ClientContext } from '../compat/types.ts'
 import { findComposerField } from '../compat/composer-input.ts'
 import { MODEL_MENU_SELECTORS } from '../compat/host-contracts.ts'
 import { KEYBOARD_MIN_SHRINK_PX } from './keyboard-avoid.ts'
+import { PHONE_OR_LANDSCAPE_QUERY } from '../sidebar-panels.ts'
 
-const PHONE_QUERY = '(max-width: 767px)'
+const PHONE_QUERY = PHONE_OR_LANDSCAPE_QUERY
 
 const COMPOSER = '[data-slot="conversation.composer.bar"]'
 

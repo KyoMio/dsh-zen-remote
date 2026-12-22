@@ -97,7 +97,13 @@ test('push_notify: handler sends the correct title/body payload to the gateway a
     assert.deepStrictEqual(result, { delivered: 3 })
     assert.strictEqual(calls.length, 1)
     assert.match(calls[0].url, /\/pwa\/push\/send$/)
-    assert.deepStrictEqual(calls[0].body, { title: 'Need a decision', body: 'pick A or B' })
+    assert.deepStrictEqual(calls[0].body, {
+      title: 'Need a decision',
+      body: 'pick A or B',
+      sessionId: 's1',
+      url: '/?session=s1',
+      tag: 'dsh-tool-s1',
+    })
   })
 })
 

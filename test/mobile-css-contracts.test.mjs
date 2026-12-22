@@ -105,7 +105,7 @@ test('the message fade belongs to the active session header', () => {
 })
 
 test('composer bar bottom clearance in phone browser and standalone PWA', () => {
-  const phoneStart = COMPOSER_CSS.indexOf('@media (max-width: 767px) {')
+  const phoneStart = COMPOSER_CSS.indexOf('@media (max-width: 767px)')
   const standaloneStart = COMPOSER_CSS.indexOf('@media (max-width: 767px) and (display-mode: standalone)')
   assert.ok(phoneStart !== -1 && standaloneStart > phoneStart)
   const phoneBlock = COMPOSER_CSS.slice(phoneStart, standaloneStart)
@@ -119,7 +119,7 @@ test('composer bar bottom clearance in phone browser and standalone PWA', () => 
 })
 
 test('KMN-12 mobile attachment optimization stays strictly inside @media (max-width: 767px)', () => {
-  const phoneStart = COMPOSER_CSS.indexOf('@media (max-width: 767px) {')
+  const phoneStart = COMPOSER_CSS.indexOf('@media (max-width: 767px)')
   const desktopStart = COMPOSER_CSS.indexOf('@media (min-width: 768px)')
   assert.ok(phoneStart > 0 && desktopStart > phoneStart)
   const phoneBlock = COMPOSER_CSS.slice(phoneStart, desktopStart)
@@ -168,7 +168,7 @@ test('KMN-12 mobile attachment optimization stays strictly inside @media (max-wi
     assert.ok(!outsideBlock.includes(needle), `KMN-12 rule leaked outside phone block: ${needle}`)
   }
   const desktop = COMPOSER_CSS.slice(desktopStart)
-  assert.match(desktop, /@media \(min-width: 768px\) \{\s*\[data-mobile-nav="attach"\],\s*\[data-mobile-nav="attach-chips"\] \{\s*display: none !important;/)
+  assert.match(desktop, /@media \(min-width: 768px\)(?: and \(min-height: 501px\), \(min-width: 1024px\))? \{\s*\[data-mobile-nav="attach"\],\s*\[data-mobile-nav="attach-chips"\] \{\s*display: none !important;/)
   assert.doesNotMatch(desktop, /@media \(min-width: 1024px\)/)
 })
 
@@ -182,7 +182,7 @@ test('info-sheet stacking promotion and UI-1 turn-tail clock + info-card stat ke
   assert.ok(Number.isFinite(z) && z > HOST_SCROLL_TO_BOTTOM && z > HOST_COMPOSER_SEAT)
   assert.ok(!/header:has\(>\s*\[data-mobile-nav="info-layer"\]\)/.test(INFO_CSS))
 
-  const phone = /@media \(max-width: 767px\) \{/.exec(INFO_CSS)
+  const phone = /@media \(max-width: 767px\)(?:, \(min-width: 768px\) and \(max-width: 1023px\) and \(max-height: 500px\) and \(orientation: landscape\) and \(pointer: coarse\))? \{/.exec(INFO_CSS)
   assert.ok(phone && promotion.index > phone.index)
 
   const tailTime = ruleBody(CONTENT_CSS, '[data-chat-flow-kind="turn-tail"] [class$="_actions"]:not([data-presented-file] *) [class$="_timeEnd"]', 'CONTENT_CSS')
@@ -202,7 +202,7 @@ test('info-sheet stacking promotion and UI-1 turn-tail clock + info-card stat ke
   assert.ok(tailRow)
   assert.ok(/height:\s*auto\s*!important/.test(tailRow) && /overflow:\s*visible\s*!important/.test(tailRow))
 
-  const contentPhone = /@media \(max-width: 767px\) \{/.exec(CONTENT_CSS)
+  const contentPhone = /@media \(max-width: 767px\)(?:, \(min-width: 768px\) and \(max-width: 1023px\) and \(max-height: 500px\) and \(orientation: landscape\) and \(pointer: coarse\))? \{/.exec(CONTENT_CSS)
   assert.ok(contentPhone && CONTENT_CSS.indexOf('[data-chat-flow-kind="turn-tail"]') > contentPhone.index)
 
   for (const [name, dict] of [['zh', zh], ['en', en]]) {
@@ -902,7 +902,7 @@ test('KMN-59 turn-tail and phase _actions/_root rules exclude presented file car
   // >=1024px stays a pixel no-op, and no plugin stylesheet fights the host
   // card internals. Parse the full block by brace depth: an `indexOf` check
   // would also accept a rule that landed after the block closed.
-  const contentPhoneBlocks = mediaBlocks(CONTENT_CSS, 'max-width:\\s*767px')
+  const contentPhoneBlocks = mediaBlocks(CONTENT_CSS, 'max-width:\\s*767px[^\\{]*')
   assert.ok(contentPhoneBlocks.length > 0, 'CONTENT_CSS has no complete @media (max-width: 767px) block')
   const turnTailSelector = '[data-chat-flow-kind="turn-tail"] [class$="_actions"]:not([data-presented-file] *)'
   assert.ok(contentPhoneBlocks.some((block) => block.body.includes(turnTailSelector)),

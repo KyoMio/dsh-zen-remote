@@ -1,4 +1,5 @@
 import { MODEL_MENU_PORTAL_SELECTOR } from '../compat/host-contracts.ts'
+import { PHONE_OR_LANDSCAPE_QUERY } from '../sidebar-panels.ts'
 
 //
 
@@ -70,7 +71,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   display: none !important;
 }
 
-@media (max-width: 767px) {
+@media ${PHONE_OR_LANDSCAPE_QUERY} {
   /* --- 1. flatten the two official groups ---
      \`_tools\` and \`_trailing\` only exist to cluster controls left/right.
      display:contents dissolves them into \`_row\`, so the six leaf controls
@@ -1061,7 +1062,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   }
 }
 
-@media (max-width: 767px) and (display-mode: standalone) {
+@media (max-width: 767px) and (display-mode: standalone), (max-width: 1023px) and (max-height: 500px) and (orientation: landscape) and (display-mode: standalone) {
   [data-slot="conversation.composer.bar"] > [class$="_root"] {
     padding-bottom: clamp(22px, var(--mnav-sab), 28px) !important;
   }
@@ -1070,9 +1071,9 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
 /* The attachment button and its preview row only exist for the phone shell.
    Both render at every width (the slots are not breakpoint-aware), so both
    need hiding here — the dock-row rules that shape the chips live in the
-   < 768px block and would otherwise leave a bare, unstyled chip line in the
+   phone block and would otherwise leave a bare, unstyled chip line in the
    desktop composer. */
-@media (min-width: 768px) {
+@media (min-width: 768px) and (min-height: 501px), (min-width: 1024px) {
   [data-mobile-nav="attach"],
   [data-mobile-nav="attach-chips"] {
     display: none !important;

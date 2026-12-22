@@ -26,6 +26,8 @@ import {
   extractWildcardBasesFromSan,
   getHostedPwaTutorialUrl,
   normalizeBaseDomain,
+  normalizePublicBasePath,
+  parseEffectivePublicUrl,
   resolveActiveDeviceSubdomain,
   resolveDevicePwaAddress,
   sanCoversHost,
@@ -2713,5 +2715,33 @@ describe('Review R2-R4 Regressions: Authoritative Public URL, Dual-Port Isolatio
       await upA.close();
       await upB.close();
     }
+  });
+
+  test('normalizePublicBasePath and parseEffectivePublicUrl preserve reverse-proxy subpath in statusUrl', () => {
+    assert.equal(normalizePublicBasePath(''), '');
+    assert.equal(normalizePublicBasePath('/'), '');
+    assert.equal(normalizePublicBasePath('/zen/'), '/zen');
+    assert.equal(normalizePublicBasePath('zen/remote/'), '/zen/remote');
+    assert.equal(normalizePublicBasePath('/a/../b'), '');
+    assert.equal(normalizePublicBasePath('/bad?query'), '');
+
+    const parsed = parseEffectivePublicUrl('https://gw.example.com/zen/remote/');
+    assert.equal(parsed.isHttps, true);
+    assert.equal(parsed.host, 'gw.example.com');
+    assert.equal(parsed.basePath, '/zen/remote');
+
+    const rootParsed = parseEffectivePublicUrl('https://gw.example.com/');
+    assert.equal(rootParsed.basePath, '');
+
+    const state = evaluatePwaTunnelState({
+      tlsEnabled: false,
+      certSan: [],
+      effectivePublicUrl: 'https://gw.example.com/zen/',
+      pwaBaseDomain: 'pwa.example.com',
+      pwaExternalProxyVerifiedBase: null,
+      pwaExternalProxyVerifiedAt: null,
+      pwaAllowUserSubdomain: true,
+    });
+    assert.equal(state.consoleBasePath, '/zen');
   });
 });

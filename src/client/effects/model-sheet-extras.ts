@@ -1,4 +1,5 @@
 import type { ClientContext } from '../compat/types.ts'
+import { recordTouchesSelector, subscribeBodyMutations } from './dom-observer-hub.ts'
 
 const PHONE_QUERY = '(max-width: 767px)'
 
@@ -280,20 +281,17 @@ export function installModelSheetExtras(ctx: ClientContext): void {
       }
     }
 
-    // Synchronous in the observer callback, never behind rAF: the callback is
-    // a microtask and runs before this frame paints, so the strip and the
-    // parked nodes are in place the first time their frame is drawn. A rAF
-    // would land a frame late (AGENTS.md's "晚一帧" rule). Body-level
-    // childList is the same shape modal-back.ts uses. The observer also sees
-    // this effect's own moves; sync is idempotent, so the extra pass is a
-    // no-op.
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, { childList: true, subtree: true })
+    const unsubscribe = subscribeBodyMutations({
+      match: (record) =>
+        recordTouchesSelector(record, BAR_SELECTOR)
+        || recordTouchesSelector(record, '[data-slot="conversation.input.dock"]'),
+      onMutations: () => sync(),
+    })
     phone.addEventListener('change', sync)
     sync()
 
     return () => {
-      observer.disconnect()
+      unsubscribe()
       phone.removeEventListener('change', sync)
       releaseAll()
     }

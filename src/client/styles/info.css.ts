@@ -1,4 +1,5 @@
 import { CONVERSATION_HEADER } from '../compat/conversation-header.ts'
+import { PHONE_OR_LANDSCAPE_QUERY } from '../sidebar-panels.ts'
 
 // info — session-info bottom sheet (S4, 2026-08-17). Scoped entirely to
 // (max-width: 767px) and appended LAST (after composer.css.ts) so its rules
@@ -24,7 +25,7 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
   display: none;
 }
 
-@media (max-width: 767px) {
+@media ${PHONE_OR_LANDSCAPE_QUERY} {
   /* header.css.ts hides every [data-slot="conversation.session.header.utilities"]
      direct child by default (its own ⓘ/workbench buttons are the two named
      exceptions) — this is a second, sibling entry on that same slot, so it

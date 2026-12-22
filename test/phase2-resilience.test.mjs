@@ -224,7 +224,7 @@ test('sw: a rejected icon handoff cannot launch the cached app, and HTML cannot 
         if (cssCalls === 1) return new Response('body{}', { status: 200, headers: { 'Content-Type': 'text/css; charset=utf-8' } })
         return new Response('<html>login</html>', { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
       }
-      if (url.includes('/assets/') || url.endsWith('/pwa/touch-gestures.js') || url.endsWith('/pwa/direct-client.js')) {
+      if (url.includes('/assets/') || url.endsWith('/pwa/touch-gestures.js') || url.endsWith('/pwa/direct-client.js') || url.endsWith('/pwa/inject.js')) {
         return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
       }
       if (url.includes('/lan-gate/pwa-handoff')) {
