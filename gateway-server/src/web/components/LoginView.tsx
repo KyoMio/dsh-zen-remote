@@ -422,7 +422,7 @@ export function LoginView(props: LoginViewProps) {
                   role="tab"
                   id="login-tab-login"
                   aria-selected={mode === 'login'}
-                  aria-controls="login-panel-login"
+                  aria-controls={mode === 'login' ? 'login-panel-login' : undefined}
                   tabIndex={mode === 'login' ? 0 : -1}
                   className="tab"
                   onClick={() => switchTab('login')}
@@ -434,7 +434,7 @@ export function LoginView(props: LoginViewProps) {
                   role="tab"
                   id="login-tab-signup"
                   aria-selected={mode === 'signup'}
-                  aria-controls="login-panel-signup"
+                  aria-controls={mode === 'signup' ? 'login-panel-signup' : undefined}
                   tabIndex={mode === 'signup' ? 0 : -1}
                   className="tab"
                   onClick={() => switchTab('signup')}
