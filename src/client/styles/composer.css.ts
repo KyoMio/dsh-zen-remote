@@ -99,6 +99,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      every host and the phone composer was left with no attach affordance at
      all. The official "+" command menu keeps its seat right next to it, where
      the two "insert something" affordances read as one cluster. */
+  ${ROW} [data-mobile-nav="attach-wrap"],
   ${ROW} [data-mobile-nav="attach"] {
     order: 1 !important;
   }
@@ -776,7 +777,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     overflow-y: hidden !important;
     scrollbar-width: none !important;
     -webkit-overflow-scrolling: touch;
-    margin-bottom: -2px;
+    margin-bottom: 0;
   }
   [data-mobile-nav="attach-chips"]::-webkit-scrollbar {
     display: none !important;
@@ -895,7 +896,6 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     height: 36px;
     padding: 0;
     border-radius: 8px;
-    overflow: hidden;
   }
   [data-mobile-nav="attach-chip-art"] {
     position: relative;
@@ -912,6 +912,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   [data-kind="image"] > [data-mobile-nav="attach-chip-art"] {
     width: 100%;
     height: 100%;
+    border-radius: 8px;
   }
   /* The <img> is stacked over the paperclip, not swapped for it: a format the
      engine cannot decode (HEIC outside WebKit) simply paints nothing and the
@@ -931,6 +932,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     text-overflow: ellipsis;
   }
   [data-mobile-nav="attach-chip-remove"] {
+    position: relative;
     display: grid;
     place-items: center;
     flex: none;
@@ -944,6 +946,17 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     cursor: pointer;
     touch-action: manipulation;
   }
+  [data-mobile-nav="attach-chip-remove"]::before {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 100%;
+    height: 100%;
+    min-width: var(--zr-target-min, 24px);
+    min-height: var(--zr-target-min, 24px);
+    transform: translate(-50%, -50%);
+  }
   /* On a tile the × floats in the corner over the picture, so it needs its own
      ground to stay legible against an arbitrary photo. */
   [data-kind="image"] > [data-mobile-nav="attach-chip-remove"] {
@@ -955,8 +968,15 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     background: rgba(0, 0, 0, .55);
     color: #fff;
   }
-  [data-mobile-nav="attach-chip-remove"]:active {
+  [data-kind="image"] > [data-mobile-nav="attach-chip-remove"]::before {
+    top: -1px;
+    right: -1px;
+    left: auto;
+    transform: none;
+  }
+  [data-mobile-nav="attach-chip-remove"]:active svg {
     transform: scale(.9);
+    transform-origin: center;
   }
 
   /* --- 8. the official stats strip leaves the composer ---
@@ -971,6 +991,12 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
 
   /* --- 9. the attachment button (S7; its file input is hidden at the top of
      this file, at every width) --- */
+  [data-mobile-nav="attach-wrap"] {
+    position: relative;
+    flex: none !important;
+    display: inline-flex !important;
+    align-items: center !important;
+  }
   [data-mobile-nav="attach"] {
     position: relative;
     width: 28px !important;
@@ -1022,16 +1048,37 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     left: 0;
     z-index: 2;
     max-width: 62vw;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     padding: 5px 8px;
     border-radius: 8px;
     font-size: 12px;
     line-height: 1.3;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
     background: var(--dsw-alias-bg-layer-2, rgba(0, 0, 0, .82));
     color: var(--dsw-alias-label-primary, #fff);
     box-shadow: 0 2px 8px rgba(0, 0, 0, .24);
+  }
+  [data-mobile-nav="attach-error-text"] {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  [data-mobile-nav="attach-error-dismiss"] {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    min-height: 24px;
+    border: none;
+    background: transparent;
+    color: inherit;
+    padding: 0;
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    touch-action: manipulation;
   }
 
   /* --- 9. home-indicator clearance (S4.1, 2026-08-17) ---
@@ -1075,6 +1122,9 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
 @media (min-width: 768px) {
   [data-mobile-nav="attach"],
   [data-mobile-nav="attach-chips"] {
+    display: none !important;
+  }
+  [data-mobile-nav="attach-wrap"] {
     display: none !important;
   }
 }

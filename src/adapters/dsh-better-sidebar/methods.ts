@@ -98,6 +98,8 @@ export const SIDEBAR_METHODS: Readonly<Record<string, SidebarMethodSpec>> = {
   // 分页读（0.26.0 lib/index.js:7332-7338）：payload 形状同 fs.read 加
   // 顶层 `offset` 数字；响应是文件文本，不带会话 id —— 不改写。
   'fs.readPage': forward('read'),
+  // 0.36.0 新增：解析会话工作区内的真实路径，sessionId 定位，响应无会话 id。
+  'fs.realpath': forward('read'),
   // 0.26.0 起从 JSON api 移除（写内容改走 /sidebar/write 路由，见
   // index.ts）；保留给 0.25.0 的宿主——0.26.0 的客户端不再派发它。
   'fs.write': forward('write'),
@@ -136,6 +138,9 @@ export const SIDEBAR_METHODS: Readonly<Record<string, SidebarMethodSpec>> = {
   // 0.34.0-rc 代新增（0.34.0 lib/index.js:7537）：单提交的详情只读查询
   // （hash 进 / 提交信息出），commit-diff 的同族伴读，响应无会话 id。
   'git.commit-info': forward('read'),
+  // 0.36.0 新增：列出工作区 git 仓库（只读）与发布分支（写），均按 sessionId 定位，响应无会话 id。
+  'git.repositories': forward('read'),
+  'git.publish': forward('write'),
   // 提交信息生成：消耗主服务端的模型额度（产品决定：跟随会话，接）。
   'git.suggest-message': forward('write'),
   // 模型目录：sessionId 可选（lib/index.js:6573-6602、6614-6626）。
@@ -179,11 +184,15 @@ export const SIDEBAR_METHODS: Readonly<Record<string, SidebarMethodSpec>> = {
   // 字段（client.js:9383-9392 只发 action/path/url）。
   'open.external': { kind: 'write', sessionField: 'sessionId' },
 
-  // ---- 选区翻译（0.34.0-alpha.0 lib/index.js:31447）----
-  // 会话级写：payload 必带 sessionId + text + language，按会话解析模型路由
-  // 消耗主服务端模型额度（git.suggest-message 同档先例，接）；响应是
-  // { text } 译文，不带会话 id —— 不改写。
+  // ---- 媒体（0.36.0）----
+  // 会话级只读：列出工作区媒体文件，按 sessionId 定位，响应无会话 id。
+  'media.list': forward('read'),
+
+  // ---- 选区翻译与改写（0.34.0-alpha.0 / 0.36.0）----
+  // 会话级写：payload 必带 sessionId，按会话解析模型路由消耗主服务端模型额度
+  // （git.suggest-message 同档先例，接）；响应不带会话 id —— 不改写。
   'selection.translate': forward('write'),
+  'selection.rewrite': forward('write'),
 
   // ---- 线索库（0.34.0-alpha.0，clues.* 全族 48 个）----
   // 全部按 workspaceId 寻址、不带会话字段：zen-remote 的桥接定位、授权

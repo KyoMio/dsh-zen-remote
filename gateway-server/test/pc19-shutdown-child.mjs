@@ -1,22 +1,25 @@
-// PC-19 第二片受控子进程：经真实 main() 入口（安装 SIGINT/SIGTERM 处理器）验证
-// SQLite 形态下 SIGTERM → close 补末批 → exit(0)，父进程重开 SQLite 读回最终累计。
-// 就绪标记：stdout 打印 `PC19_CHILD_READY bytes=<N> net=... sender=...`。
+// PC-19 第二片受控子进程：经生产组装（startGateway）启动真实网关，并装上与 main()
+// 同一条 SIGINT/SIGTERM 关停链，验证 SQLite 形态下 SIGTERM → close 补末批 → exit(0)，
+// 父进程重开 SQLite 读回最终累计。
+// 部署解析的端口范围是 1–65535，端口 0 表示内核分配，所以这里直接复用 main() 内部的
+// startGateway 组装；实际监听端口随 READY 行回传父进程。
+// 就绪标记：stdout 打印 `PC19_CHILD_READY bytes=<N> net=... sender=... port=<P>`。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 import WebSocket from 'ws';
 
-import { main } from '../dist/main.js';
+import { resolveGatewayConfig } from '../dist/config.js';
+import { startGateway } from '../dist/main.js';
 import { loadOrCreateMasterKey, encryptSecret } from '../dist/master-key.js';
 import { SqliteStore } from '../dist/store/sqlite-store.js';
 
 const port = Number(process.env.ZR_GATEWAY_PORT);
-if (!Number.isInteger(port) || port < 1) {
+if (!Number.isInteger(port) || port < 0) {
   console.error('PC19_CHILD_FAIL: ZR_GATEWAY_PORT missing');
   process.exit(2);
 }
-const base = `http://127.0.0.1:${port}`;
 const dataDir = process.env.ZR_GATEWAY_DATA_DIR;
 const joinKey = 'pc19-child-join-key';
 const adminEmail = process.env.ZR_GATEWAY_ADMIN_USER;
@@ -126,7 +129,27 @@ try {
   await seeder.close();
 }
 
-await main(process.env);
+// ---- 3. 生产组装 + 与 main() 相同的信号处理 ----
+// 空串让部署解析取默认端口，再把内核分配值（0）落到 config.port；
+// 其余部署键仍走 resolveGatewayConfig 的同一条 env 解析。
+const config = { ...resolveGatewayConfig({ ...process.env, ZR_GATEWAY_PORT: '' }), port };
+const gateway = await startGateway(config);
+const base = gateway.base;
+let shuttingDown = false;
+const shutdown = (signal) => {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[gateway] received ${signal}, shutting down`);
+  gateway.close().then(
+    () => process.exit(0),
+    (err) => {
+      console.error('[gateway] shutdown failed:', err);
+      process.exit(1);
+    },
+  );
+};
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 const [a, b] = nodes;
 const wsA = await wsOpen(base.replace(/^http/, 'ws') + '/peer/v1/ws');
@@ -153,4 +176,4 @@ wsA.send(frameBuf);
 const received = await wsJson(wsB);
 if (received.__raw !== true) throw new Error('child: B did not receive the relay frame');
 
-console.log(`PC19_CHILD_READY bytes=${frameBuf.length} net=${networkId} sender=${a.nodeId}`);
+console.log(`PC19_CHILD_READY bytes=${frameBuf.length} net=${networkId} sender=${a.nodeId} port=${gateway.port}`);

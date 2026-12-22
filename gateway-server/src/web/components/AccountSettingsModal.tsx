@@ -15,6 +15,7 @@ import type { LocaleKey, TranslateFn } from '../i18n/locales';
 import { ConsoleApiError } from '../store/console-store';
 import type { PublicUser } from '../store/console-store';
 import { OtpInput, PasswordField, useResendCooldown } from './LoginView';
+import { StatusNotice } from './LiveRegion';
 import { Modal } from './Modal';
 
 export interface AccountSettingsModalProps {
@@ -97,9 +98,9 @@ function ChangePasswordSection(props: {
 
   return (
     <form onSubmit={(e) => void submit(e)} noValidate>
-      <p className="section-title" style={{ margin: '0 0 10px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 10px' }}>
         {t('accountSettings.changePasswordTitle')}
-      </p>
+      </h3>
       <PasswordField
         key={`pw-cur-${formKey}`}
         id="account-current-password"
@@ -159,6 +160,7 @@ function ChangeEmailSection(props: {
   const [formKey, setFormKey] = useState(0);
   const [errorKey, setErrorKey] = useState<LocaleKey | null>(null);
   const cooldown = useResendCooldown();
+  const [codeSeq, setCodeSeq] = useState(0);
 
   const emailTrimmed = newEmail.trim();
   const emailReady = /^[^\s@]+@[^\s@]+$/.test(emailTrimmed);
@@ -216,6 +218,7 @@ function ChangeEmailSection(props: {
         const result = await onRequestEmailChange(currentPassword, emailTrimmed);
         if (result.otpRequired) {
           setOtpStep(true);
+          setCodeSeq((seq) => seq + 1);
           setCodeHint('auth.codeSent');
           cooldown.start(result.cooldownSec);
           setOtpCode('');
@@ -242,6 +245,7 @@ function ChangeEmailSection(props: {
     setErrorKey(null);
     try {
       const result = await onRequestEmailChange(currentPassword, emailTrimmed);
+      setCodeSeq((seq) => seq + 1);
       setCodeHint('auth.codeSent');
       cooldown.start(result.cooldownSec);
     } catch (err) {
@@ -253,9 +257,9 @@ function ChangeEmailSection(props: {
 
   return (
     <form onSubmit={(e) => void submit(e)} noValidate>
-      <p className="section-title" style={{ margin: '0 0 10px' }}>
+      <h3 className="section-title" style={{ margin: '0 0 10px' }}>
         {t('accountSettings.changeEmailTitle')}
-      </p>
+      </h3>
       <p className="field-hint" style={{ margin: '0 0 10px' }}>
         {smtpConfigured ? t('accountSettings.emailCodeHint') : t('accountSettings.emailNoSmtpHint')}
       </p>
@@ -321,13 +325,12 @@ function ChangeEmailSection(props: {
               {cooldown.seconds > 0 ? t('auth.resendCooldown', { n: cooldown.seconds }) : t('auth.sendCode')}
             </button>
           </div>
-          {codeHint !== null && (
-            <p className="login-hint" style={{ margin: '6px 0 0' }}>
-              {t(codeHint)}
-            </p>
-          )}
         </div>
       )}
+
+      <StatusNotice className="login-hint" style={{ margin: '6px 0 0' }} announceSeq={codeSeq}>
+        {smtpConfigured && otpStep && codeHint !== null ? t(codeHint) : null}
+      </StatusNotice>
 
       {errorKey !== null && <p className="form-error" role="alert">{t(errorKey)}</p>}
       <div className="modal-foot">

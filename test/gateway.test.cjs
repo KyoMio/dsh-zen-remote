@@ -207,7 +207,7 @@ test('gateway: strips upstream apple/mobile PWA meta and touch-icon links and av
   assert.ok(!/href="\/apple-touch-icon\.png"/i.test(page.body), 'strips duplicate upstream apple-touch-icon')
   assert.ok(page.body.includes('<meta name="mobile-web-app-capable" content="yes">'))
   assert.ok(page.body.includes('<meta name="apple-mobile-web-app-title" content="Zen Remote">'))
-  assert.ok(page.body.includes('<link rel="apple-touch-icon" href="/pwa/icons/icon-192.png">'))
+  assert.ok(page.body.includes('<link rel="apple-touch-icon" href="/pwa/icons/icon-maskable-192.png">'))
 })
 
 test('gateway: injects manifest link, PWA bootstrap & app.css into HTML (local)', async () => {
@@ -5535,6 +5535,107 @@ test('gateway: pwaBoot viaGateway flag and ETag separate local direct pages from
   assert.strictEqual(remoteAgain.headers.etag, remote.headers.etag, 'paired remote ETag stays stable')
 })
 
+test('gateway: launch ETag changes when only the injected apple-touch-icon link changes (same upstream HTML and boot graph)', async () => {
+  const graph = {
+    rev: 'apple-touch-etag',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=e0e0f0f0', rev: 'e0e0f0f0', entries: ['pkg-a'] }],
+  }
+  const page = '<!doctype html><html><head><base href="/"><link rel="stylesheet" href="/assets/index-abc12345.css">'
+    + '<script>globalThis["__DSH_BOOT__"] = ' + JSON.stringify(graph) + '</script>'
+    + '<script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div></body></html>'
+  const target = await startMockTarget(0, page)
+  const gw = startGateway(0, target.address().port)
+  const oldDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-apple-touch-etag-'))
+  let oldGw = null
+  try {
+    const port = await gw.ready
+    const paired = await pairDevice(port, 'apple-touch-etag-phone')
+    const headers = { ...REMOTE_HEADERS, cookie: paired.cookie, accept: 'text/html', 'x-dsh-sw-revalidate': '1' }
+    const current = await request(port, { path: '/', headers })
+    assert.strictEqual(current.status, 200)
+    assert.match(current.headers.etag || '', /^W\/"[A-Za-z0-9_-]+"$/)
+    assert.ok(current.body.includes('<link rel="apple-touch-icon" href="/pwa/icons/icon-maskable-192.png">'))
+    const sameEtag = await request(port, { path: '/', headers: { ...headers, 'if-none-match': current.headers.etag } })
+    assert.strictEqual(sameEtag.status, 304, 'unchanged launch answers 304')
+
+    const oldHome = path.join(oldDir, 'home')
+    fs.mkdirSync(oldHome, { recursive: true })
+    fs.cpSync(path.join(__dirname, '..', 'pwa'), path.join(oldDir, 'pwa'), { recursive: true })
+    const serverSource = fs.readFileSync(path.join(__dirname, '..', 'lan-gate-server.cjs'), 'utf8')
+    const oldAppleTouch = "const APPLE_TOUCH = '<link rel=\"apple-touch-icon\" href=\"/pwa/icons/icon-192.png\">'"
+    const newAppleTouch = "const APPLE_TOUCH = '<link rel=\"apple-touch-icon\" href=\"/pwa/icons/icon-maskable-192.png\">'"
+    assert.ok(serverSource.includes(newAppleTouch), 'current gateway injects the maskable 192 apple-touch-icon')
+    const oldScript = path.join(oldDir, 'lan-gate-server.cjs')
+    fs.writeFileSync(oldScript, serverSource.replace(newAppleTouch, oldAppleTouch))
+    fs.copyFileSync(path.join(gw.home, 'lan-gate-state.json'), path.join(oldHome, 'lan-gate-state.json'))
+    oldGw = startGatewayFromScript(oldScript, oldHome, target.address().port)
+    const oldPort = await oldGw.ready
+    const legacy = await request(oldPort, { path: '/', headers })
+    assert.strictEqual(legacy.status, 200)
+    assert.match(legacy.headers.etag || '', /^W\/"[A-Za-z0-9_-]+"$/)
+    assert.ok(legacy.body.includes('<link rel="apple-touch-icon" href="/pwa/icons/icon-192.png">'))
+    assert.notStrictEqual(
+      current.headers.etag,
+      legacy.headers.etag,
+      'the same upstream HTML/boot graph with a different apple-touch-icon must produce a different launch ETag',
+    )
+
+    const revalidated = await request(port, { path: '/', headers: { ...headers, 'if-none-match': legacy.headers.etag } })
+    assert.strictEqual(revalidated.status, 200, 'a cached launch with the old apple-touch-icon ETag is not answered 304')
+    assert.ok(revalidated.body.includes('<link rel="apple-touch-icon" href="/pwa/icons/icon-maskable-192.png">'))
+    assert.strictEqual(revalidated.headers.etag, current.headers.etag)
+  } finally {
+    if (oldGw) await stopAll(null, oldGw.child)
+    await stopAll(target, gw.child)
+    fs.rmSync(oldDir, { recursive: true, force: true })
+  }
+})
+
+function startGatewayFromScript(scriptPath, home, targetPort) {
+  const child = spawn(process.execPath, [scriptPath], {
+    cwd: path.join(__dirname, '..'),
+    env: {
+      ...process.env,
+      DSH_HOME: home,
+      LAN_GATE_PORT: '0',
+      LAN_GATE_TARGET_PORT: String(targetPort),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let out = ''
+  const result = { child, logs: () => out }
+  child.stdout.on('data', (chunk) => { out += chunk })
+  child.stderr.on('data', (chunk) => { out += chunk })
+  result.ready = new Promise((resolve, reject) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      reject(new Error('legacy gateway did not become ready within 4000ms: ' + out))
+    }, 4000)
+    if (typeof timer.unref === 'function') timer.unref()
+    const onData = () => {
+      if (settled) return
+      const m = out.match(/\[lan-gate\] listening on \S+:(\d+)/)
+      if (!m) return
+      settled = true
+      clearTimeout(timer)
+      resolve(Number(m[1]))
+    }
+    child.stdout.on('data', onData)
+    child.stderr.on('data', onData)
+    child.once('exit', (code, signal) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(new Error(`legacy gateway exited before listening (code=${code}, signal=${signal}): ${out}`))
+    })
+    onData()
+  })
+  return result
+}
+
 test('gateway + inject.js: controllerchange re-syncs hosted meta and warm-shell, and visibilitychange/online throttle reg.update()', async () => {
   const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
   const docListeners = {}
@@ -5818,6 +5919,477 @@ test('gateway + inject.js: controllerchange skips duplicate dsh-warm-shell when 
     unchecked.postedV2.some((m) => m.type === 'dsh-warm-shell' && m.launchId === 'L-checked'),
     'pages without shellChecked still send dsh-warm-shell on controllerchange'
   )
+})
+
+test('inject.js: VAPID key mismatch unsubscribes in resyncPush & doSubscribe, InvalidStateError maps to vapid-invalid, and iPadOS 13+ is detected', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const runInject = ({ userAgent, maxTouchPoints = 0, standalone = true, vapid = 'AQIDBA', permission = 'granted' }) => {
+    const body = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+    const head = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+    const makeEl = (tag) => ({
+      tagName: tag,
+      id: '',
+      innerHTML: '',
+      textContent: '',
+      attributes: {},
+      setAttribute(k, v) { this.attributes[k] = v },
+      querySelector() { return { addEventListener() {} } },
+      remove() {
+        const list = this.parentNode && this.parentNode.children
+        if (list) { const i = list.indexOf(this); if (i >= 0) list.splice(i, 1) }
+      },
+    })
+    const doc = {
+      readyState: 'loading',
+      visibilityState: 'visible',
+      title: 'DSH',
+      documentElement: { dataset: {}, getAttribute: () => null },
+      head,
+      body,
+      createElement: makeEl,
+      getElementById: (id) => body.children.find((c) => c.id === id) || head.children.find((c) => c.id === id) || null,
+      querySelector: () => null,
+      addEventListener: () => {},
+    }
+    const dispatched = []
+    const swListeners = {}
+    const posted = []
+    const win = {
+      location: { origin: 'https://d.example', host: 'd.example', href: 'https://d.example/', pathname: '/', search: '' },
+      matchMedia: (q) => ({ matches: q.includes('standalone') ? standalone : false }),
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      PushManager: function () {},
+      Notification: { permission, requestPermission: async () => permission },
+      fetch: async (url, init) => {
+        posted.push({ url, body: init && init.body ? JSON.parse(init.body) : null })
+        return new Response('{"ok":true}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+      },
+      navigator: {
+        userAgent,
+        maxTouchPoints,
+        standalone,
+        onLine: true,
+        serviceWorker: {
+          addEventListener: (ev, fn) => { swListeners[ev] = fn },
+          register: async () => ({ active: { postMessage: () => {} } }),
+          ready: Promise.resolve({}),
+        },
+      },
+      document: doc,
+      addEventListener: () => {},
+      dispatchEvent: (ev) => { dispatched.push(ev); return true },
+      __DSH_PWA__: { lang: 'en', vapid },
+    }
+    const sandbox = {
+      window: win,
+      location: win.location,
+      document: doc,
+      navigator: win.navigator,
+      localStorage: win.localStorage,
+      sessionStorage: win.sessionStorage,
+      CustomEvent: globalThis.CustomEvent,
+      Response,
+      URL,
+      Date,
+      Math,
+      Object,
+      JSON,
+      Promise,
+      Uint8Array,
+      ArrayBuffer,
+      fetch: (...args) => win.fetch(...args),
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => 1,
+      clearInterval: () => {},
+      atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
+      console,
+    }
+    vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+    return { win, pwa: win.__DSH_PWA__, doc, body, posted, dispatched, swListeners }
+  }
+
+  // 1. InvalidStateError maps to vapid-invalid
+  const base = runInject({ userAgent: 'Mozilla/5.0 (Linux; Android 14)', standalone: true, vapid: 'AQIDBA' })
+  assert.strictEqual(
+    base.pwa.classifyPushFailure(Object.assign(new Error('different applicationServerKey'), { name: 'InvalidStateError' }), { onLine: true, vapidMissing: false }),
+    'vapid-invalid',
+  )
+
+  // 2. resyncPush unsubscribes stale subscription on applicationServerKey mismatch before subscribing
+  const events = []
+  const staleKey = new Uint8Array([9, 9, 9, 9]).buffer
+  const staleSub = {
+    options: { applicationServerKey: staleKey },
+    unsubscribe: async () => { events.push('unsubscribe'); return true },
+    toJSON: () => ({ endpoint: 'https://push.example.test/stale', keys: { p256dh: 'old', auth: 'old' } }),
+  }
+  const freshSub = {
+    options: { applicationServerKey: new Uint8Array([1, 2, 3, 4]).buffer },
+    unsubscribe: async () => { events.push('unexpected-unsub'); return true },
+    toJSON: () => ({ endpoint: 'https://push.example.test/fresh', keys: { p256dh: 'new', auth: 'new' } }),
+  }
+  base.win.navigator.serviceWorker.ready = Promise.resolve({
+    pushManager: {
+      getSubscription: async () => staleSub,
+      subscribe: async (opts) => {
+        events.push('subscribe:' + Array.from(opts.applicationServerKey).join(','))
+        return freshSub
+      },
+    },
+  })
+  await base.pwa.resyncPush()
+  assert.deepStrictEqual(events, ['unsubscribe', 'subscribe:1,2,3,4'])
+  assert.strictEqual(base.posted[base.posted.length - 1].body.subscription.endpoint, 'https://push.example.test/fresh')
+
+  // 3. subscribe() / doSubscribe() also unsubscribes stale mismatched subscription before subscribing
+  events.length = 0
+  await base.pwa.subscribe()
+  assert.deepStrictEqual(events, ['unsubscribe', 'subscribe:1,2,3,4'])
+
+  // 4. iPadOS 13+ Safari (Macintosh UA + maxTouchPoints > 1) is detected as iOS when not standalone
+  const ipadUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15'
+  const ipadTab = runInject({ userAgent: ipadUa, maxTouchPoints: 5, standalone: false, permission: 'default' })
+  assert.deepStrictEqual({ ...ipadTab.pwa.pushFallback }, { active: true, reason: 'unsupported' })
+  await ipadTab.pwa.subscribe().then(
+    () => assert.fail('iPadOS Safari tab must reject push subscribe as unsupported'),
+    (err) => assert.strictEqual(err.pushReason, 'unsupported'),
+  )
+  ipadTab.pwa.askPush(true)
+  const ipadCard = ipadTab.body.children.find((c) => c.id === 'dsh-pwa-notif-hint')
+  assert.ok(ipadCard && /Home Screen/.test(ipadCard.innerHTML), 'iPadOS Safari tab receives iOS Home Screen push guidance')
+
+  // macOS desktop (Macintosh UA + maxTouchPoints === 0) is NOT treated as iOS
+  const macDesktop = runInject({ userAgent: ipadUa, maxTouchPoints: 0, standalone: false, permission: 'default' })
+  assert.strictEqual(macDesktop.pwa.pushFallback, null)
+})
+
+test('WebPush: pushSendHandler preserves sanitized tag, sessionId, and relative url while blocking open redirects', async () => {
+  const crypto = require('node:crypto')
+  const decryptAes128Gcm = (ciphertext, receiverPriv, receiverPubRaw, authSecret) => {
+    const salt = ciphertext.subarray(0, 16)
+    const idLen = ciphertext[20]
+    const senderPubRaw = ciphertext.subarray(21, 21 + idLen)
+    const encrypted = ciphertext.subarray(21 + idLen)
+    const ecdh = crypto.createECDH('prime256v1')
+    ecdh.setPrivateKey(receiverPriv)
+    const sharedSecret = ecdh.computeSecret(senderPubRaw)
+    const keyInfo = Buffer.concat([Buffer.from('WebPush: info\0'), receiverPubRaw, senderPubRaw])
+    const ikm = Buffer.from(crypto.hkdfSync('sha256', sharedSecret, authSecret, keyInfo, 32))
+    const cek = Buffer.from(crypto.hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: aes128gcm\0'), 16))
+    const nonce = Buffer.from(crypto.hkdfSync('sha256', ikm, salt, Buffer.from('Content-Encoding: nonce\0'), 12))
+    const decipher = crypto.createDecipheriv('aes-128-gcm', cek, nonce)
+    decipher.setAuthTag(encrypted.subarray(encrypted.length - 16))
+    const plain = Buffer.concat([decipher.update(encrypted.subarray(0, encrypted.length - 16)), decipher.final()])
+    let end = plain.length
+    while (end > 0 && plain[end - 1] === 0) end -= 1
+    assert.strictEqual(plain[end - 1], 2, 'RFC 8291 delimiter byte')
+    return JSON.parse(plain.subarray(0, end - 1).toString('utf8'))
+  }
+
+  const push201 = await startMockPushService(201)
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port, { LAN_GATE_ALLOW_HTTP_PUSH: '1' })
+  const port = await gw.ready
+  try {
+    const { cookie } = await pairDevice(port)
+    const ecdh = crypto.createECDH('prime256v1')
+    ecdh.generateKeys()
+    const auth = crypto.randomBytes(16)
+    const sub = {
+      endpoint: `http://127.0.0.1:${push201.port}/push/routing-test`,
+      keys: {
+        p256dh: ecdh.getPublicKey().toString('base64url'),
+        auth: auth.toString('base64url'),
+      },
+    }
+    const subRes = await request(port, { method: 'POST', path: '/pwa/push/subscribe', headers: { ...REMOTE_HEADERS, cookie }, body: { subscription: sub } })
+    assert.strictEqual(subRes.status, 200)
+
+    const sendOk = await request(port, {
+      method: 'POST',
+      path: '/pwa/push/send',
+      body: {
+        title: 'Approval needed',
+        body: 'bash needs approval',
+        tag: 'dsh-approval-sess-7',
+        sessionId: 'sess-7',
+        url: '/?session=sess-7',
+      },
+    })
+    assert.strictEqual(sendOk.status, 200)
+    const payload1 = decryptAes128Gcm(push201.captured[0].body, ecdh.getPrivateKey(), ecdh.getPublicKey(), auth)
+    assert.strictEqual(payload1.tag, 'dsh-approval-sess-7')
+    assert.deepStrictEqual(payload1.data, { url: '/?session=sess-7', sessionId: 'sess-7' })
+
+    const sendBadUrl = await request(port, {
+      method: 'POST',
+      path: '/pwa/push/send',
+      body: {
+        title: 'Redirect test',
+        body: 'bad url',
+        tag: 'dsh-question-sess-8',
+        sessionId: 'sess-8',
+        url: 'https://evil.example/steal',
+      },
+    })
+    assert.strictEqual(sendBadUrl.status, 200)
+    const payload2 = decryptAes128Gcm(push201.captured[1].body, ecdh.getPrivateKey(), ecdh.getPublicKey(), auth)
+    assert.strictEqual(payload2.tag, 'dsh-question-sess-8')
+    assert.deepStrictEqual(payload2.data, { url: '/', sessionId: 'sess-8' })
+
+    const sendProtoRel = await request(port, {
+      method: 'POST',
+      path: '/pwa/push/send',
+      body: {
+        title: 'Proto-rel test',
+        url: '//evil.example/steal',
+      },
+    })
+    assert.strictEqual(sendProtoRel.status, 200)
+    const payload3 = decryptAes128Gcm(push201.captured[2].body, ecdh.getPrivateKey(), ecdh.getPublicKey(), auth)
+    assert.deepStrictEqual(payload3.data, { url: '/' })
+  } finally {
+    await stopAll(target, gw.child)
+    await new Promise((resolve) => push201.server.close(resolve))
+  }
+})
+
+test('inject.js re-sends dsh-pwa-vapid to readyReg.active after service worker ready', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const body = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+  const head = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+  const makeEl = (tag) => ({
+    tagName: tag,
+    id: '',
+    innerHTML: '',
+    textContent: '',
+    style: {},
+    attributes: {},
+    setAttribute(k, v) { this.attributes[k] = v },
+    querySelector() { return null },
+    addEventListener() {},
+    remove() {},
+  })
+  const doc = {
+    readyState: 'complete',
+    visibilityState: 'visible',
+    title: 'DSH',
+    documentElement: { dataset: {}, getAttribute: () => null },
+    head,
+    body,
+    createElement: makeEl,
+    getElementById: (id) => body.children.find((c) => c.id === id) || head.children.find((c) => c.id === id) || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  }
+  const registeredPosts = []
+  const readyPosts = []
+  const registeringWorker = { postMessage: (m) => registeredPosts.push(m) }
+  const activeWorker = { postMessage: (m) => readyPosts.push(m) }
+  const swListeners = {}
+  const win = {
+    location: { origin: 'https://d.example', host: 'd.example', href: 'https://d.example/', pathname: '/', search: '' },
+    matchMedia: () => ({ matches: false }),
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    fetch: async () => new Response('{}', { status: 200 }),
+    navigator: {
+      userAgent: 'Mozilla/5.0 (Linux; Android 14)',
+      maxTouchPoints: 0,
+      onLine: true,
+      serviceWorker: {
+        addEventListener: (ev, fn) => { swListeners[ev] = fn },
+        register: async () => ({ active: null, waiting: null, installing: registeringWorker }),
+        ready: Promise.resolve({ active: activeWorker }),
+      },
+    },
+    document: doc,
+    addEventListener: () => {},
+    dispatchEvent: () => true,
+    __DSH_PWA__: { lang: 'en', vapid: 'AQIDBA' },
+  }
+  const sandbox = {
+    window: win,
+    location: win.location,
+    document: doc,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    CustomEvent: globalThis.CustomEvent,
+    Response,
+    URL,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    Uint8Array,
+    ArrayBuffer,
+    fetch: (...args) => win.fetch(...args),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
+    console,
+  }
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+  await new Promise((resolve) => setImmediate(resolve))
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.ok(registeredPosts.some((m) => m.type === 'dsh-pwa-vapid' && m.vapid === 'AQIDBA'), 'register path posts vapid to installing worker')
+  assert.ok(readyPosts.some((m) => m.type === 'dsh-pwa-vapid' && m.vapid === 'AQIDBA'), 'ready path re-posts vapid to active worker')
+})
+
+test('MF-2 gateway WebView detection covers overseas WebViews, wv and xhs word boundary without iOS PWA false positives', async () => {
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port)
+  const port = await gw.ready
+  const webviews = [
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 [FBAN/FBIOS]',
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 FBAV/450.0.0.0',
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Instagram 350.0.0.0',
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Line/15.0.0',
+    'Mozilla/5.0 (Linux; Android 14; Pixel 7 Build/AP2A; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36',
+  ]
+  try {
+    for (const ua of webviews) {
+      const r = await request(port, {
+        path: '/',
+        headers: { ...REMOTE_HEADERS, 'user-agent': ua, accept: 'text/html', 'accept-language': 'zh-CN,zh;q=0.9' },
+      })
+      assert.equal(r.status, 200, `WebView ${ua} gets escape page`)
+      assert.match(r.body, /<h1>请改用系统浏览器打开<\/h1>/)
+    }
+    for (const ua of [
+      'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Mobile Safari/537.36 ExampleXhsClient/1.0',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+    ]) {
+      const r = await request(port, {
+        path: '/',
+        headers: { ...REMOTE_HEADERS, 'user-agent': ua, accept: 'text/html' },
+      })
+      assert.equal(r.status, 401, `${ua} is not blocked as a WebView`)
+      assert.doesNotMatch(r.body, /<h1>请改用系统浏览器打开<\/h1>/)
+    }
+  } finally {
+    await stopAll(target, gw.child)
+  }
+})
+
+test('MF-4 inject.js stops automatic push resync after auth-lost received before serviceWorker.ready resolves', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const body = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+  const head = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+  const makeEl = (tag) => ({
+    tagName: String(tag || 'DIV').toUpperCase(),
+    id: '',
+    innerHTML: '',
+    textContent: '',
+    style: {},
+    attributes: {},
+    setAttribute(k, v) { this.attributes[k] = String(v) },
+    getAttribute() { return null },
+    querySelector() { return null },
+    addEventListener() {},
+    remove() {},
+  })
+  const docListeners = {}
+  const doc = {
+    readyState: 'complete',
+    visibilityState: 'visible',
+    title: 'DSH',
+    documentElement: { dataset: {}, getAttribute: () => null },
+    head,
+    body,
+    createElement: makeEl,
+    getElementById: (id) => body.children.find((c) => c.id === id) || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) },
+  }
+  const swListeners = {}
+  const pushFetches = []
+  const replaced = []
+  let resolveReady
+  const readyPromise = new Promise((resolve) => { resolveReady = resolve })
+  const win = {
+    location: { origin: 'https://d.example', host: 'd.example', href: 'https://d.example/', pathname: '/', search: '', replace: (u) => replaced.push(u) },
+    matchMedia: () => ({ matches: false }),
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    PushManager: function PushManager() {},
+    Notification: { permission: 'granted', requestPermission: async () => 'granted' },
+    fetch: async (url) => {
+      if (String(url).includes('/pwa/push/subscribe')) pushFetches.push(String(url))
+      return { ok: true, status: 200, json: async () => ({ ok: true }), text: async () => '{}' }
+    },
+    navigator: {
+      userAgent: 'Mozilla/5.0 (Linux; Android 14)',
+      maxTouchPoints: 0,
+      onLine: true,
+      language: 'en',
+      standalone: false,
+      serviceWorker: {
+        addEventListener: (ev, fn) => { swListeners[ev] = fn },
+        register: async () => ({}),
+        ready: readyPromise,
+      },
+    },
+    document: doc,
+    addEventListener: () => {},
+    dispatchEvent: () => true,
+    __DSH_PWA__: { lang: 'en', vapid: 'AQIDBA' },
+  }
+  const sandbox = {
+    window: win,
+    location: win.location,
+    document: doc,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    CustomEvent: globalThis.CustomEvent,
+    URL,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    Uint8Array,
+    ArrayBuffer,
+    fetch: (...args) => win.fetch(...args),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
+    console,
+  }
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+  assert.equal(typeof swListeners.message, 'function', 'inject.js registers its SW message listener')
+  const calls = { getSubscription: 0, unsubscribe: 0, subscribe: 0 }
+  swListeners.message({ data: { type: 'dsh-pwa-auth-lost' } })
+  resolveReady({
+    pushManager: {
+      getSubscription: async () => {
+        calls.getSubscription += 1
+        return {
+          options: { applicationServerKey: new Uint8Array([9, 9, 9, 9]).buffer },
+          unsubscribe: async () => { calls.unsubscribe += 1; return true },
+          toJSON: () => ({ endpoint: 'https://push.example.test/stale', keys: { p256dh: 'p', auth: 'a' } }),
+        }
+      },
+      subscribe: async () => {
+        calls.subscribe += 1
+        return { toJSON: () => ({ endpoint: 'https://push.example.test/new', keys: { p256dh: 'p', auth: 'a' } }) }
+      },
+    },
+  })
+  for (let i = 0; i < 6; i++) await new Promise((resolve) => setImmediate(resolve))
+  assert.deepStrictEqual(calls, { getSubscription: 0, unsubscribe: 0, subscribe: 0 }, 'auth-lost halts resync at ready callback')
+  assert.deepStrictEqual(pushFetches, [], 'no /pwa/push/subscribe POST after auth-lost')
 })
 
 test('gateway: PWA assets serve pre-compressed buffers with weak ETag, 304 Not Modified, HEAD, and handoff manifest no-store', async () => {

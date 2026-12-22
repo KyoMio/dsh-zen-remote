@@ -1,6 +1,8 @@
+import { useRef } from 'react'
 import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
 
 import { assembleInviteUri, isOfficialGatewayHost, parseInviteUri, type AssembleInviteErrorCode } from '../../peer/invite.ts'
+import { TabList, TabPanel } from '../a11y/roving.tsx'
 import type { NS } from '../locales.ts'
 import { WizardCard } from './WizardCard.tsx'
 
@@ -177,6 +179,12 @@ export function PeerAdvancedModal({
   const address = config.mode === 'advanced' ? config.gatewayAddress : ''
   const networkId = config.mode === 'advanced' ? config.networkId : ''
   const joinKey = config.mode === 'advanced' ? config.joinKey : ''
+  // Manual tab inputs live in the parent config, which drops them when the
+  // mode flips to gateway; keep the last draft so a tab round-trip restores it.
+  const manualDraftRef = useRef({ gatewayAddress: address, networkId, joinKey })
+  if (tab === 'advanced') {
+    manualDraftRef.current = { gatewayAddress: address, networkId, joinKey }
+  }
   const resolvedOfficialOrigin = resolveOfficialOrigin(officialOrigin)
   const officialHostBlocked = resolvedOfficialOrigin !== '' && isOfficialGatewayHost(
     tab === 'gateway' ? gatewayUrl : address,
@@ -207,37 +215,28 @@ export function PeerAdvancedModal({
       </button>
     )}
   >
-    <div className="zr-wizard-cardTabs" role="tablist">
-      <button
-        type="button"
-        role="tab"
-        aria-selected={tab === 'advanced'}
-        className="zr-wizard-cardTab"
-        data-selected={tab === 'advanced'}
-        disabled={busy}
-        onClick={() => {
-          if (tab === 'advanced') return
-          onChange({ mode: 'advanced', gatewayAddress: '', networkId: '', joinKey: '' })
-        }}
-      >
-        {t('wizard.peer.advancedTabManual')}
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={tab === 'gateway'}
-        className="zr-wizard-cardTab"
-        data-selected={tab === 'gateway'}
-        disabled={busy}
-        onClick={() => {
-          if (tab === 'gateway') return
+    <TabList
+      idPrefix="zr-wizard-peer-advanced"
+      ariaLabel={t('wizard.peer.advancedModalTitle')}
+      className="zr-wizard-cardTabs"
+      tabClassName="zr-wizard-cardTab"
+      disabled={busy}
+      value={tab}
+      tabs={[
+        { value: 'advanced', label: t('wizard.peer.advancedTabManual') },
+        { value: 'gateway', label: t('wizard.peer.advancedTabGateway') },
+      ]}
+      onChange={(nextTab) => {
+        if (nextTab === tab) return
+        if (nextTab === 'advanced') {
+          const draft = manualDraftRef.current
+          onChange({ mode: 'advanced', gatewayAddress: draft.gatewayAddress, networkId: draft.networkId, joinKey: draft.joinKey })
+        } else {
           onChange({ mode: 'gateway' })
-        }}
-      >
-        {t('wizard.peer.advancedTabGateway')}
-      </button>
-    </div>
-    <div className="zr-wizard-formStack">
+        }
+      }}
+    />
+    <TabPanel idPrefix="zr-wizard-peer-advanced" value={tab} className="zr-wizard-formStack" tabIndex={0}>
       {tab === 'advanced' ? (
         <>
           <label className="zr-wizard-field">
@@ -371,6 +370,6 @@ export function PeerAdvancedModal({
       </label>
       {officialHostBlocked && renderOfficialGatewayBlock({ t, onSwitchToOfficialOAuth })}
       {error !== null && <p role="alert" className="zr-wizard-notice" data-tone="error">{errorCopy(error)}</p>}
-    </div>
+    </TabPanel>
   </WizardCard>
 }

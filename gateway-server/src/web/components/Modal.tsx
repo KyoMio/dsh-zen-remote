@@ -5,8 +5,9 @@
 //   - effect 只在挂载时安装一次（依赖 []）；onClose 经 ref 取最新值——父组件
 //     每次渲染传进新的内联回调不再触发 effect 重装，输入框打字 / SSE 拓扑
 //     推送重渲染都不会把焦点抢回容器，也不会覆盖子内容的 autoFocus；
-//   - 只有挂载那一刻焦点还落在弹窗之外时才兜底聚焦弹窗（键盘用户立即
-//     Esc 可用）；子内容带 autoFocus 输入框时不抢它的焦点；
+//   - 只有挂载那一刻焦点还落在弹窗之外时才兜底聚焦弹窗标题（键盘用户立即
+//     Esc 可用）；原生 <dialog> 不挂 tabindex，子内容带 autoFocus 输入框时
+//     不抢它的焦点；
 //   - 卸载时把焦点归还给打开前的元素。
 // 关闭路径统一走 onClose 让 React 卸载弹窗（而不是浏览器自己 close 后组件
 // 还挂着）：Esc 触发原生 cancel 事件（拦截默认关闭）；不支持 closedby 的
@@ -37,6 +38,7 @@ function resolveCloseLabel(): string {
 
 export function Modal({ title, subtitle, onClose, children }: ModalProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const titleRef = useRef<HTMLHeadingElement | null>(null);
   const pointerDownOnDialogRef = useRef(false);
   const titleId = useId();
 
@@ -52,7 +54,7 @@ export function Modal({ title, subtitle, onClose, children }: ModalProps) {
     dialog.showModal();
     // 子内容带 autoFocus 时 React 已在 commit 阶段聚焦它——contains 为真就不动
     if (!dialog.contains(document.activeElement)) {
-      dialog.focus();
+      titleRef.current?.focus();
     }
     // Esc：拦截浏览器默认关闭，统一改走 onClose（由 React 卸载并归还焦点）
     const onCancel = (event: Event): void => {
@@ -87,7 +89,7 @@ export function Modal({ title, subtitle, onClose, children }: ModalProps) {
     >
       <header className="modal-header">
         <div className="modal-heading">
-          <h2 id={titleId} className="modal-title">
+          <h2 ref={titleRef} id={titleId} className="modal-title" tabIndex={-1}>
             {title}
           </h2>
           {subtitle !== undefined && <p className="modal-subtitle">{subtitle}</p>}

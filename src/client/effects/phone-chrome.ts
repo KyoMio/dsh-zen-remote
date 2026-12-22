@@ -16,6 +16,23 @@ import type { ClientContext } from '../compat/types.ts'
  *   zoom; modern browsers are covered by the stylesheet's
  *   touch-action: manipulation (which keeps pan and pinch zoom).
  */
+function subscribeMediaQuery(
+  mql: MediaQueryList,
+  listener: (event: MediaQueryListEvent) => void,
+): () => void {
+  if (typeof mql?.addEventListener === 'function') {
+    mql.addEventListener('change', listener)
+    return () => mql.removeEventListener('change', listener)
+  }
+  if (typeof mql?.addListener === 'function') {
+    mql.addListener(listener)
+    return () => {
+      if (typeof mql.removeListener === 'function') mql.removeListener(listener)
+    }
+  }
+  return () => {}
+}
+
 export function installPhoneChrome(ctx: ClientContext): void {
   ctx.effect(() => {
     const narrow = window.matchMedia('(max-width: 1023px)')
@@ -50,17 +67,27 @@ export function installPhoneChrome(ctx: ClientContext): void {
       }
       statusBarCap.remove()
     }
+    const syncThemeColor = (): void => {
+      if (narrow.matches && ownsThemeMeta) themeMeta.content = bodyBg()
+    }
     const onGestureStart = (event: Event) => event.preventDefault()
     if (narrow.matches) sync()
     const onChange = (event: MediaQueryListEvent) => (event.matches ? sync() : restore())
-    narrow.addEventListener('change', onChange)
-    const observer = new MutationObserver(() => {
-      if (narrow.matches && ownsThemeMeta) themeMeta.content = bodyBg()
-    })
-    observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
+    const unsubscribeNarrow = subscribeMediaQuery(narrow, onChange)
+    const colorScheme = window.matchMedia('(prefers-color-scheme: dark)')
+    const onColorSchemeChange = (): void => syncThemeColor()
+    const unsubscribeColorScheme = subscribeMediaQuery(colorScheme, onColorSchemeChange)
+    const observer = new MutationObserver(syncThemeColor)
+    if (document.body !== null) {
+      observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
+    }
+    if (document.documentElement !== null && document.documentElement !== undefined) {
+      observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-ds-theme-source'] })
+    }
     document.addEventListener('gesturestart', onGestureStart)
     return () => {
-      narrow.removeEventListener('change', onChange)
+      unsubscribeNarrow()
+      unsubscribeColorScheme()
       observer.disconnect()
       document.removeEventListener('gesturestart', onGestureStart)
       restore()
@@ -145,6 +172,16 @@ export function isViewportSunkBelowStatusBar(input: {
  * strict no-op — which is also why the fix cannot be regression-tested here
  * and has to be confirmed on the device.
  */
+/** True on iOS devices, including iPadOS 13+ Safari (Macintosh UA with multi-touch). */
+export function isIosDevice(
+  nav: Pick<Navigator, 'userAgent' | 'maxTouchPoints'> | undefined = typeof navigator !== 'undefined' ? navigator : undefined,
+): boolean {
+  if (nav === undefined) return false
+  const ua = nav.userAgent ?? ''
+  if (/iPad|iPhone|iPod/.test(ua)) return true
+  return /Macintosh/.test(ua) && typeof nav.maxTouchPoints === 'number' && nav.maxTouchPoints > 1
+}
+
 export function installViewportHeal(ctx: ClientContext): void {
   ctx.effect(() => {
     const standalone = window.matchMedia('(display-mode: standalone)').matches
@@ -154,7 +191,7 @@ export function installViewportHeal(ctx: ClientContext): void {
        app under viewport-fit=cover and does not hold on Android, where the
        navigation bar makes screen.height permanently larger than any viewport
        and every keyboard dismiss would trigger a pointless reflow. */
-    if (!standalone || !/iPad|iPhone|iPod/.test(navigator.userAgent)) return () => {}
+    if (!standalone || !isIosDevice(navigator)) return () => {}
 
     /* Ceiling = the tallest this session has seen, floored at the screen —
        the screen half matters because the shrink outlives a page reload, so a
