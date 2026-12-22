@@ -2512,20 +2512,6 @@ html[data-theme='dark'] dialog.modal::backdrop {
     border-bottom: none;
   }
 
-  .device-table td[data-label]:not(.device-cell-name)::before {
-    content: attr(data-label);
-    content: attr(data-label) / "";
-    display: block;
-    margin-bottom: 2px;
-    font-size: 11px;
-    color: var(--ink-3);
-  }
-
-  .device-table td.device-cell-status[data-label]::before,
-  .conn-table td.device-cell-latency[data-label]::before {
-    text-align: right;
-  }
-
   /* 设备表：行 1 设备名 | 状态；行 2 连接汇总跨整行；行 3 延迟跨整行 */
   .device-table td.device-cell-name {
     grid-column: 1;

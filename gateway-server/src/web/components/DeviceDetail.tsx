@@ -25,15 +25,7 @@ import {
 } from '../format';
 import { ChevronIcon, EditIcon } from './Icons';
 import { PwaMobileCard } from './PwaMobileCard';
-import {
-  AccessibleTable,
-  AccessibleTbody,
-  AccessibleTd,
-  AccessibleTh,
-  AccessibleThead,
-  AccessibleTr,
-  handleTableRowPointerClick,
-} from './AccessibleTable';
+import { handleTableRowPointerClick } from './AccessibleTable';
 import type {
   DevicePwaGrantResult,
   MemberAction,
@@ -183,41 +175,44 @@ export function DeviceDetail(props: DeviceDetailProps) {
         {/* Dot Rule：圆点旁必须带状态词 */}
         <div className="detail-title">
           {editingName ? (
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-              <input
-                className="input"
-                type="text"
-                maxLength={64}
-                autoFocus
-                aria-label={t('devices.rename')}
-                value={draftName}
-                onChange={(e) => setDraftName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    commitRename();
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
+            <>
+              <h1 className="sr-only">{displayName(member, t)}</h1>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                <input
+                  className="input"
+                  type="text"
+                  maxLength={64}
+                  autoFocus
+                  aria-label={t('devices.rename')}
+                  value={draftName}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      commitRename();
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setEditingName(false);
+                      setDraftName(member.name ?? '');
+                    }
+                  }}
+                />
+                <button type="button" className="btn primary" disabled={busy || draftName.trim() === ''} onClick={commitRename}>
+                  {t('common.save')}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy}
+                  onClick={() => {
                     setEditingName(false);
                     setDraftName(member.name ?? '');
-                  }
-                }}
-              />
-              <button type="button" className="btn primary" disabled={busy || draftName.trim() === ''} onClick={commitRename}>
-                {t('common.save')}
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={busy}
-                onClick={() => {
-                  setEditingName(false);
-                  setDraftName(member.name ?? '');
-                }}
-              >
-                {t('common.cancel')}
-              </button>
-            </div>
+                  }}
+                >
+                  {t('common.cancel')}
+                </button>
+              </div>
+            </>
           ) : (
             <h1 className="detail-name">{displayName(member, t)}</h1>
           )}
@@ -387,32 +382,32 @@ export function DeviceDetail(props: DeviceDetailProps) {
       {rows.length === 0 ? (
         <p className="empty-hint">{t('devices.emptyHint')}</p>
       ) : (
-        <AccessibleTable className="device-table conn-table">
-          <AccessibleThead>
-            <AccessibleTr>
-              <AccessibleTh scope="col">{t('network.devices')}</AccessibleTh>
-              <AccessibleTh scope="col">{t('devices.path')}</AccessibleTh>
-              <AccessibleTh scope="col">{t('devices.reason')}</AccessibleTh>
-              <AccessibleTh scope="col" className="mono-col">
+        <table role="table" className="device-table conn-table">
+          <thead role="rowgroup">
+            <tr role="row">
+              <th role="columnheader" scope="col">{t('network.devices')}</th>
+              <th role="columnheader" scope="col">{t('devices.path')}</th>
+              <th role="columnheader" scope="col">{t('devices.reason')}</th>
+              <th role="columnheader" scope="col" className="mono-col">
                 {t('devices.latency')}
-              </AccessibleTh>
-              <AccessibleTh scope="col" aria-hidden="true" />
-            </AccessibleTr>
-          </AccessibleThead>
-          <AccessibleTbody onClick={(event) => handleTableRowPointerClick(event, onSelectDevice)}>
+              </th>
+              <th role="columnheader" scope="col" aria-hidden="true" />
+            </tr>
+          </thead>
+          <tbody role="rowgroup" onClick={(event) => handleTableRowPointerClick(event, onSelectDevice)}>
             {rows.map((row) => {
               const peerStatus = memberStatusView(row.other.status, row.other.online, t);
               return (
-                <AccessibleTr
+                <tr
+                  role="row"
                   key={row.other.nodeId}
                   data-device-id={row.other.nodeId}
                   className="device-row"
                 >
-                  <AccessibleTd className="device-cell-name" data-label={t('network.devices')}>
+                  <td role="cell" className="device-cell-name" data-label={t('network.devices')}>
                     <button
                       type="button"
                       className="row-trigger-btn"
-                      aria-label={`${displayName(row.other, t)} (${peerStatus.word}) — ${row.kindWord}`}
                       onClick={() => onSelectDevice(row.other.nodeId)}
                     >
                       <span className="device-name-row">
@@ -424,27 +419,27 @@ export function DeviceDetail(props: DeviceDetailProps) {
                       </span>
                       {row.other.note !== null && <span className="device-note">{row.other.note}</span>}
                     </button>
-                  </AccessibleTd>
-                  <AccessibleTd className="conn-kind-cell" data-label={t('devices.path')}>
+                  </td>
+                  <td role="cell" className="conn-kind-cell" data-label={t('devices.path')}>
                     <div className="conn-kind">
                       <span className={`dot ${row.dot}`} aria-hidden="true" />
                       {row.kindWord}
                     </div>
-                  </AccessibleTd>
-                  <AccessibleTd className="conn-reason" data-label={t('devices.reason')}>
+                  </td>
+                  <td role="cell" className="conn-reason" data-label={t('devices.reason')}>
                     {row.reason}
-                  </AccessibleTd>
-                  <AccessibleTd className="device-cell-latency mono" data-label={t('devices.latency')}>
+                  </td>
+                  <td role="cell" className="device-cell-latency mono" data-label={t('devices.latency')}>
                     {row.latency}
-                  </AccessibleTd>
-                  <AccessibleTd className="row-arrow" aria-hidden="true">
+                  </td>
+                  <td role="cell" className="row-arrow" aria-hidden="true">
                     <ChevronIcon direction="right" size={14} />
-                  </AccessibleTd>
-                </AccessibleTr>
+                  </td>
+                </tr>
               );
             })}
-          </AccessibleTbody>
-        </AccessibleTable>
+          </tbody>
+        </table>
       )}
     </section>
   );

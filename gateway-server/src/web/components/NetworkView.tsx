@@ -48,15 +48,7 @@ import type { UsageLevel } from '../format';
 import { Modal } from './Modal';
 import { ChevronIcon, LockIcon, RefreshIcon, SettingsIcon } from './Icons';
 import { DeviceDetail } from './DeviceDetail';
-import {
-  AccessibleTable,
-  AccessibleTbody,
-  AccessibleTd,
-  AccessibleTh,
-  AccessibleThead,
-  AccessibleTr,
-  handleTableRowPointerClick,
-} from './AccessibleTable';
+import { handleTableRowPointerClick } from './AccessibleTable';
 import type {
   AdmissionMode,
   DevicePwaGrantResult,
@@ -964,19 +956,20 @@ export function NetworkView(props: NetworkViewProps) {
             <p>{t('devices.emptyBody')}</p>
           </div>
         ) : (
-          <AccessibleTable className="device-table">
-            <AccessibleThead>
-              <AccessibleTr>
-                <AccessibleTh scope="col">{t('network.devices')}</AccessibleTh>
-                <AccessibleTh scope="col">{t('devices.status')}</AccessibleTh>
-                <AccessibleTh scope="col">{t('devices.connections')}</AccessibleTh>
-                <AccessibleTh scope="col" className="mono-col">
+          <table role="table" className="device-table">
+            <thead role="rowgroup">
+              <tr role="row">
+                <th role="columnheader" scope="col">{t('network.devices')}</th>
+                <th role="columnheader" scope="col">{t('devices.status')}</th>
+                <th role="columnheader" scope="col">{t('devices.connections')}</th>
+                <th role="columnheader" scope="col" className="mono-col">
                   {t('devices.latency')}
-                </AccessibleTh>
-                <AccessibleTh scope="col" aria-hidden="true" />
-              </AccessibleTr>
-            </AccessibleThead>
-            <AccessibleTbody
+                </th>
+                <th role="columnheader" scope="col" aria-hidden="true" />
+              </tr>
+            </thead>
+            <tbody
+              role="rowgroup"
               onClick={(event) =>
                 handleTableRowPointerClick(event, (nodeId) => {
                   onUi({ confirmTarget: null });
@@ -991,16 +984,16 @@ export function NetworkView(props: NetworkViewProps) {
                 // 离线设备补最后在线相对时间（GC-9）
                 const lastSeenText = member.online ? null : relativeText(t, relativeTime(member.lastSeenAt, Date.now()));
                 return (
-                  <AccessibleTr
+                  <tr
+                    role="row"
                     key={member.nodeId}
                     data-device-id={member.nodeId}
                     className={`device-row${member.status === 'paused' ? ' is-paused' : ''}`}
                   >
-                    <AccessibleTd className="device-cell-name" data-label={t('network.devices')}>
+                    <td role="cell" className="device-cell-name" data-label={t('network.devices')}>
                       <button
                         type="button"
                         className="row-trigger-btn"
-                        aria-label={displayName(member, t)}
                         onClick={() => {
                           onUi({ confirmTarget: null });
                           setDetailNodeId(member.nodeId);
@@ -1017,8 +1010,8 @@ export function NetworkView(props: NetworkViewProps) {
                         </span>
                         {member.note !== null && <span className="device-note">{member.note}</span>}
                       </button>
-                    </AccessibleTd>
-                    <AccessibleTd className="device-cell-status" data-label={t('devices.status')}>
+                    </td>
+                    <td role="cell" className="device-cell-status" data-label={t('devices.status')}>
                       <span className="status-inline">
                         <span className="dot-row">
                           <span className={`dot ${status.dot}`} aria-hidden="true" />
@@ -1030,8 +1023,8 @@ export function NetworkView(props: NetworkViewProps) {
                           </span>
                         )}
                       </span>
-                    </AccessibleTd>
-                    <AccessibleTd className="device-cell-conn" data-label={t('devices.connections')}>
+                    </td>
+                    <td role="cell" className="device-cell-conn" data-label={t('devices.connections')}>
                       <div className="conn-summary">
                         {showConn ? (
                           <>
@@ -1058,18 +1051,18 @@ export function NetworkView(props: NetworkViewProps) {
                           <span className="muted">—</span>
                         )}
                       </div>
-                    </AccessibleTd>
-                    <AccessibleTd className="device-cell-latency mono" data-label={t('devices.latency')}>
+                    </td>
+                    <td role="cell" className="device-cell-latency mono" data-label={t('devices.latency')}>
                       {latency}
-                    </AccessibleTd>
-                    <AccessibleTd className="row-arrow" aria-hidden="true">
+                    </td>
+                    <td role="cell" className="row-arrow" aria-hidden="true">
                       <ChevronIcon direction="right" size={14} />
-                    </AccessibleTd>
-                  </AccessibleTr>
+                    </td>
+                  </tr>
                 );
               })}
-            </AccessibleTbody>
-          </AccessibleTable>
+            </tbody>
+          </table>
         )}
       </div>
 

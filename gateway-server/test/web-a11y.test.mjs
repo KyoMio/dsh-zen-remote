@@ -4,10 +4,12 @@
 import { after, before, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createRequire, Module } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import ts from 'typescript';
 import { createServer } from 'vite';
 
 import { translate } from '../dist/web/i18n/locales.js';
@@ -19,6 +21,147 @@ const WEB_ROOT = path.join(GATEWAY_ROOT, 'src', 'web');
 const GLOBAL_CSS_PATH = path.join(WEB_ROOT, 'styles', 'global.css');
 
 const t = (key, vars) => translate('en', key, vars);
+
+/** Opening tags of `name` as attribute strings, so assertions ignore attribute order. */
+function openingTags(html, name) {
+  return [...html.matchAll(new RegExp(`<${name}(\\s[^>]*)?>`, 'g'))].map(([, attrs = '']) => attrs);
+}
+
+function attrsMap(attrs) {
+  const map = new Map();
+  for (const match of attrs.matchAll(/([^\s=]+)="([^"]*)"/g)) map.set(match[1], match[2]);
+  return map;
+}
+
+function attrValue(attrs, name) {
+  return attrsMap(attrs).get(name);
+}
+
+function classTokens(attrs) {
+  const raw = attrValue(attrs, 'class') ?? '';
+  return raw.split(/\s+/).filter(Boolean);
+}
+
+/** Opening tags whose class list contains every token; asserts at least one exists. */
+function tagsWithClass(html, name, ...tokens) {
+  return openingTags(html, name).filter((attrs) => {
+    const classes = classTokens(attrs);
+    return tokens.every((token) => classes.includes(token));
+  });
+}
+
+/** Full `<name>…</name>` matches whose class list contains every token. */
+function elementsWithClass(html, name, ...tokens) {
+  const pattern = new RegExp(`<${name}\\b([^>]*)>([\\s\\S]*?)<\\/${name}>`, 'g');
+  return [...html.matchAll(pattern)].filter(([, attrs]) => {
+    const classes = classTokens(attrs);
+    return tokens.every((token) => classes.includes(token));
+  });
+}
+
+function requireTag(html, name, { classes = [], role } = {}) {
+  const found = openingTags(html, name).filter((attrs) => {
+    if (role !== undefined && attrValue(attrs, 'role') !== role) return false;
+    const tokens = classTokens(attrs);
+    return classes.every((token) => tokens.includes(token));
+  });
+  assert.ok(
+    found.length > 0,
+    `expected <${name}${role === undefined ? '' : ` role="${role}"`}${classes.length === 0 ? '' : ` class="${classes.join(' ')}"`}>`,
+  );
+  return found;
+}
+
+/** Find `<name>…</name>` text contents regardless of attribute order. */
+function elementBodies(html, name, ...tokens) {
+  return elementsWithClass(html, name, ...tokens).map(([, , body]) => body);
+}
+
+/** Only decorative `.dot` spans may be hidden from assistive tech inside the given markup. */
+function assertOnlyDecorativeHidden(html, context) {
+  for (const match of html.matchAll(/<([a-zA-Z][a-zA-Z0-9-]*)\b([^>]*)>/g)) {
+    const [, tagName, attrs] = match;
+    if (attrValue(attrs, 'aria-hidden') !== 'true') continue;
+    assert.ok(
+      tagName === 'span' && classTokens(attrs).includes('dot'),
+      `${context}: only decorative dots may carry aria-hidden="true" (found ${match[0]})`,
+    );
+  }
+}
+
+function renderDeviceDetailInRenamingState(props) {
+  const localReq = createRequire(path.join(GATEWAY_ROOT, 'package.json'));
+  const cache = new Map();
+  let hookIndex = 0;
+  const hookStates = [true]; // first useState in DeviceDetail: editingName
+  const fakeReact = {
+    createElement: (type, elementProps, ...children) => ({
+      type,
+      props: { ...(elementProps ?? {}), children: children.length <= 1 ? children[0] : children },
+      key: elementProps?.key ?? null,
+    }),
+    Fragment: ({ children }) => children,
+    useId: () => `id-${hookIndex++}`,
+    useRef: (init) => {
+      const idx = hookIndex++;
+      if (hookStates[idx] === undefined) hookStates[idx] = { current: init };
+      return hookStates[idx];
+    },
+    useState: (init) => {
+      const idx = hookIndex++;
+      if (hookStates[idx] === undefined) hookStates[idx] = typeof init === 'function' ? init() : init;
+      return [hookStates[idx], () => {}];
+    },
+    useEffect: () => {
+      hookIndex++;
+    },
+  };
+  const loadTsx = (absPath) => {
+    if (cache.has(absPath)) return cache.get(absPath).exports;
+    const mod = new Module(absPath);
+    cache.set(absPath, mod);
+    mod.require = (id) => {
+      if (id === 'react') return fakeReact;
+      if (id === 'react/jsx-runtime') {
+        const jsx = (type, elementProps, key) => ({ type, props: elementProps ?? {}, key: key ?? null });
+        return { Fragment: fakeReact.Fragment, jsx, jsxs: jsx };
+      }
+      if (id.startsWith('.')) {
+        const resolved = path.resolve(path.dirname(absPath), id);
+        for (const ext of ['.tsx', '.ts', '.js']) {
+          if (fs.existsSync(resolved + ext)) return loadTsx(resolved + ext);
+        }
+      }
+      return localReq(id);
+    };
+    const source = fs.readFileSync(absPath, 'utf8');
+    const transpiled = ts.transpileModule(source, {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.ReactJSX,
+        esModuleInterop: true,
+      },
+      fileName: absPath,
+    }).outputText;
+    mod._compile(transpiled, absPath);
+    return mod.exports;
+  };
+  const { DeviceDetail } = loadTsx(path.join(WEB_ROOT, 'components', 'DeviceDetail.tsx'));
+  hookIndex = 0;
+  return DeviceDetail(props);
+}
+
+function collectTreeNodes(node, predicate, acc = []) {
+  if (node === null || node === undefined || typeof node !== 'object') return acc;
+  if (Array.isArray(node)) {
+    for (const item of node) collectTreeNodes(item, predicate, acc);
+    return acc;
+  }
+  if (predicate(node)) acc.push(node);
+  if (node.props?.children !== undefined) collectTreeNodes(node.props.children, predicate, acc);
+  return acc;
+}
 
 function makeMember(nodeId, name, overrides = {}) {
   return {
@@ -144,36 +287,60 @@ describe('gateway web console accessibility semantics', () => {
   test('App boot-splash renders a <main> landmark, visually hidden <h1>, and status text', async () => {
     const { App } = await viteServer.ssrLoadModule('/src/web/App.tsx');
     const html = renderToStaticMarkup(React.createElement(App));
-    assert.match(html, /<main[^>]*class="boot-splash"[^>]*aria-busy="true"/);
-    assert.match(html, /<h1 class="sr-only">[^<]+<\/h1>/);
-    assert.match(html, /<span class="sr-only" role="status" aria-live="polite">[^<]+<\/span>/);
+    assert.ok(
+      openingTags(html, 'main').some(
+        (attrs) => classTokens(attrs).includes('boot-splash') && attrValue(attrs, 'aria-busy') === 'true',
+      ),
+      'boot-splash is a <main> landmark with aria-busy="true"',
+    );
+    assert.equal(
+      elementsWithClass(html, 'h1', 'sr-only').filter(([, , body]) => body.trim().length > 0).length,
+      1,
+      'boot-splash renders a non-empty visually hidden <h1>',
+    );
+    assert.equal(
+      elementsWithClass(html, 'span', 'sr-only').filter(
+        ([, attrs, body]) =>
+          body.trim().length > 0 &&
+          attrValue(attrs, 'role') === 'status' &&
+          attrValue(attrs, 'aria-live') === 'polite',
+      ).length,
+      1,
+      'boot-splash renders a polite status span',
+    );
   });
 
   test('LoginView renders a <main> landmark, single <h1>, and no p.section-title', async () => {
     const { LoginView } = await viteServer.ssrLoadModule('/src/web/components/LoginView.tsx');
     const state = createInitialState();
-    const html = renderToStaticMarkup(
-      React.createElement(LoginView, {
-        t,
-        meta: state.meta,
-        policy: state.publicPolicy,
-        ui: state.ui,
-        onUi: () => {},
-        busy: false,
-        errorKey: null,
-        onDismissError: () => {},
-        onSubmit: async () => {},
-        onSendOtp: async () => ({ cooldownSec: 60 }),
-        theme: 'light',
-        locale: 'en',
-        onToggleTheme: () => {},
-        onToggleLocale: () => {},
-      }),
-    );
-    assert.match(html, /^<main class="login-view">/);
+    const loginProps = {
+      t,
+      meta: state.meta,
+      policy: state.publicPolicy,
+      ui: state.ui,
+      onUi: () => {},
+      busy: false,
+      errorKey: null,
+      onDismissError: () => {},
+      onSubmit: async () => {},
+      onSendOtp: async () => ({ cooldownSec: 60 }),
+      theme: 'light',
+      locale: 'en',
+      onToggleTheme: () => {},
+      onToggleLocale: () => {},
+    };
+    const html = renderToStaticMarkup(React.createElement(LoginView, loginProps));
+    assert.match(html, /^<main\b/);
+    requireTag(html, 'main', { classes: ['login-view'] });
     assert.equal((html.match(/<h1\b/g) ?? []).length, 1);
-    assert.match(html, /<h1 class="login-brand-title">[^<]+<\/h1>/);
+    assert.ok(tagsWithClass(html, 'h1', 'login-brand-title').length === 1);
     assert.doesNotMatch(html, /<p[^>]*class="[^"]*section-title/);
+
+    // Hosted/embedded shells already own a <main>; asMain={false} must not nest one.
+    const embedded = renderToStaticMarkup(React.createElement(LoginView, { ...loginProps, asMain: false }));
+    assert.match(embedded, /^<div\b/);
+    assert.doesNotMatch(embedded, /<main\b/);
+    requireTag(embedded, 'div', { classes: ['login-view'] });
   });
 
   test('TopBar keeps user email inside .account-button for screen readers on mobile', async () => {
@@ -201,10 +368,16 @@ describe('gateway web console accessibility semantics', () => {
         onUi: () => {},
       }),
     );
-    assert.match(
-      html,
-      /<button[^>]*class="account-button"[^>]*>[\s\S]*?<span class="avatar" aria-hidden="true">A<\/span><span class="account-email">alice@example\.com<\/span>/,
+    const accountButtons = elementsWithClass(html, 'button', 'account-button');
+    assert.equal(accountButtons.length, 1, 'expected one .account-button');
+    const accountBody = accountButtons[0][2];
+    assert.ok(
+      elementsWithClass(accountBody, 'span', 'avatar').some(
+        ([, attrs, body]) => attrValue(attrs, 'aria-hidden') === 'true' && body === 'A',
+      ),
+      'avatar stays decorative and renders its initial',
     );
+    assert.ok(elementBodies(accountBody, 'span', 'account-email').includes('alice@example.com'));
   });
 
   test('NetworkView renders ARIA table roles, native row buttons, data-labels, and no clickable <tr>', async () => {
@@ -215,6 +388,7 @@ describe('gateway web console accessibility semantics', () => {
         t,
         network: makeNetwork(),
         topology: makeTopology(),
+        latestPluginVersion: '3.2.0',
         ui: state.ui,
         onUi: () => {},
         busy: false,
@@ -228,16 +402,46 @@ describe('gateway web console accessibility semantics', () => {
       }),
     );
     assert.equal((html.match(/<h1\b/g) ?? []).length, 1);
-    assert.match(html, /<table role="table" class="device-table">/);
-    assert.match(html, /<thead role="rowgroup">/);
-    assert.match(html, /<tbody role="rowgroup">/);
-    assert.match(html, /<th role="columnheader" scope="col">/);
-    assert.match(html, /<tr role="row" data-device-id="node-alpha" class="device-row">/);
-    assert.doesNotMatch(html, /<tr[^>]*tabindex=/i);
-    assert.match(html, /<td role="cell" class="device-cell-name" data-label="[^"]+"><button type="button" class="row-trigger-btn"/);
-    assert.match(html, /<td role="cell" class="device-cell-status" data-label="[^"]+">/);
-    assert.match(html, /<td role="cell" class="device-cell-conn" data-label="[^"]+">/);
-    assert.match(html, /<td role="cell" class="device-cell-latency mono" data-label="[^"]+">/);
+    requireTag(html, 'table', { classes: ['device-table'], role: 'table' });
+    requireTag(html, 'thead', { role: 'rowgroup' });
+    requireTag(html, 'tbody', { role: 'rowgroup' });
+    requireTag(html, 'th', { role: 'columnheader' });
+
+    const deviceRows = openingTags(html, 'tr').filter((attrs) => attrs.includes('data-device-id="node-alpha"'));
+    assert.equal(deviceRows.length, 1, 'expected one row for node-alpha');
+    assert.match(deviceRows[0], /role="row"/);
+    assert.ok(classTokens(deviceRows[0]).includes('device-row'));
+    assert.doesNotMatch(deviceRows[0], /\btabindex=/i);
+
+    for (const cell of ['device-cell-name', 'device-cell-status', 'device-cell-conn', 'device-cell-latency']) {
+      for (const attrs of requireTag(html, 'td', { classes: [cell], role: 'cell' })) {
+        assert.match(attrs, /data-label="[^"]+"/, `${cell} keeps its card label`);
+      }
+    }
+
+    // The row button must expose its visible text (name, version, note), never replace it.
+    const rowButtons = elementsWithClass(html, 'button', 'row-trigger-btn');
+    assert.equal(rowButtons.length, 2, 'one row button per joined device');
+    for (const [, attrs] of rowButtons) {
+      assert.doesNotMatch(attrs, /aria-label=/, 'row-trigger-btn must not override its visible content');
+    }
+    const alphaButton = rowButtons.find(([, , body]) => body.includes('Alpha Mac'));
+    assert.ok(alphaButton !== undefined, 'expected a row button for Alpha Mac');
+    const alphaBody = alphaButton[2];
+    assert.equal(tagsWithClass(alphaBody, 'span', 'device-name-line').length, 1, 'name container stays inside the button');
+    assert.equal(tagsWithClass(alphaBody, 'span', 'device-name').length, 1, 'device name stays inside the button');
+    for (const token of ['device-name-line', 'device-name', 'badge-warn']) {
+      for (const attrs of tagsWithClass(alphaBody, 'span', token)) {
+        assert.notEqual(attrValue(attrs, 'aria-hidden'), 'true', `.${token} must stay exposed to assistive technology`);
+      }
+    }
+    const badgeTags = tagsWithClass(alphaBody, 'span', 'badge-warn');
+    assert.equal(badgeTags.length, 1, 'outdated plugin badge renders inside the row button');
+    assert.ok(alphaBody.includes(t('devices.pluginOutdatedBadge')), 'badge text stays inside the row button');
+    assert.ok(alphaBody.includes('Alpha Mac'), 'name text stays inside the row button');
+    assert.ok(elementBodies(alphaBody, 'span', 'device-version').includes('v3.1.6'), 'version stays readable inside the button');
+    assert.ok(elementBodies(alphaBody, 'span', 'device-note').includes('Workstation'), 'note stays readable inside the button');
+    assertOnlyDecorativeHidden(alphaBody, 'NetworkView row button');
   });
 
   test('DeviceDetail renders <h1>, <h2> sections, ARIA conn-table roles, native row buttons, and data-labels', async () => {
@@ -261,15 +465,77 @@ describe('gateway web console accessibility semantics', () => {
       }),
     );
     assert.equal((html.match(/<h1\b/g) ?? []).length, 1);
-    assert.match(html, /<h1 class="detail-name">Alpha Mac<\/h1>/);
-    assert.equal((html.match(/<h2 class="section-title"/g) ?? []).length, 2);
-    assert.match(html, /<table role="table" class="device-table conn-table">/);
-    assert.match(html, /<tr role="row" data-device-id="node-beta" class="device-row">/);
-    assert.doesNotMatch(html, /<tr[^>]*tabindex=/i);
-    assert.match(html, /<td role="cell" class="device-cell-name" data-label="[^"]+"><button type="button" class="row-trigger-btn"/);
-    assert.match(html, /<td role="cell" class="conn-kind-cell" data-label="[^"]+">/);
-    assert.match(html, /<td role="cell" class="conn-reason" data-label="[^"]+">/);
-    assert.match(html, /<td role="cell" class="device-cell-latency mono" data-label="[^"]+">/);
+    assert.equal(tagsWithClass(html, 'h1', 'detail-name').length, 1);
+    assert.ok(html.includes('Alpha Mac'));
+    assert.equal(tagsWithClass(html, 'h2', 'section-title').length, 2);
+    requireTag(html, 'table', { classes: ['device-table', 'conn-table'], role: 'table' });
+
+    const peerRows = openingTags(html, 'tr').filter((attrs) => attrs.includes('data-device-id="node-beta"'));
+    assert.equal(peerRows.length, 1, 'expected one connection row for node-beta');
+    assert.match(peerRows[0], /role="row"/);
+    assert.ok(classTokens(peerRows[0]).includes('device-row'));
+    assert.doesNotMatch(peerRows[0], /\btabindex=/i);
+
+    for (const cell of ['device-cell-name', 'conn-kind-cell', 'conn-reason', 'device-cell-latency']) {
+      for (const attrs of requireTag(html, 'td', { classes: [cell], role: 'cell' })) {
+        assert.match(attrs, /data-label="[^"]+"/, `${cell} keeps its card label`);
+      }
+    }
+
+    const rowButtons = elementsWithClass(html, 'button', 'row-trigger-btn');
+    assert.equal(rowButtons.length, 1, 'one row button per connected peer');
+    const [, peerButtonAttrs, peerBody] = rowButtons[0];
+    assert.doesNotMatch(peerButtonAttrs, /aria-label=/, 'row-trigger-btn must not override its visible content');
+    assert.equal(tagsWithClass(peerBody, 'span', 'device-name-row').length, 1, 'name container stays inside the button');
+    assert.equal(tagsWithClass(peerBody, 'span', 'device-name').length, 1, 'peer name stays inside the button');
+    for (const token of ['device-name-row', 'device-name', 'peer-live-status']) {
+      for (const attrs of tagsWithClass(peerBody, 'span', token)) {
+        assert.notEqual(attrValue(attrs, 'aria-hidden'), 'true', `.${token} must stay exposed to assistive technology`);
+      }
+    }
+    assert.ok(peerBody.includes('Beta Linux'), 'peer name stays readable inside the button');
+    assert.ok(peerBody.includes(t('status.online')), 'peer status text stays readable inside the button');
+    const peerStatusTags = tagsWithClass(peerBody, 'span', 'peer-live-status');
+    assert.equal(peerStatusTags.length, 1, 'peer status container renders inside the button');
+    assert.notEqual(attrValue(peerStatusTags[0], 'aria-hidden'), 'true', 'peer status stays exposed');
+    assert.ok(
+      tagsWithClass(peerBody, 'span', 'dot').some((attrs) => attrValue(attrs, 'aria-hidden') === 'true'),
+      'decorative peer dot stays aria-hidden',
+    );
+    assertOnlyDecorativeHidden(peerBody, 'DeviceDetail row button');
+  });
+
+  test('DeviceDetail keeps a single <h1> while renaming', () => {
+    const state = createInitialState();
+    const topology = makeTopology();
+    const tree = renderDeviceDetailInRenamingState({
+      t,
+      locale: 'en',
+      topology,
+      member: topology.members[0],
+      isAdmin: true,
+      ui: state.ui,
+      onUi: () => {},
+      busy: false,
+      onBack: () => {},
+      onSelectDevice: () => {},
+      onMemberAction: () => {},
+      onRenameMember: () => {},
+      onRemoveMember: () => {},
+    });
+    const h1s = collectTreeNodes(tree, (node) => node.type === 'h1');
+    assert.equal(h1s.length, 1, 'renaming state keeps exactly one <h1>');
+    assert.ok(String(h1s[0].props.className).split(/\s+/).includes('sr-only'), 'the heading is visually hidden while renaming');
+    const headingText = String(h1s[0].props.children);
+    assert.ok(
+      headingText.includes('Alpha Mac') || headingText.includes(t('devices.rename')),
+      'the hidden heading names the device or the rename action',
+    );
+    const renameInputs = collectTreeNodes(
+      tree,
+      (node) => node.type === 'input' && node.props['aria-label'] === t('devices.rename'),
+    );
+    assert.ok(renameInputs.length >= 1, 'device detail is in the renaming state');
   });
 
   test('AdminUsersGroups renders <h3> headings and ARIA data-table roles', async () => {
@@ -291,13 +557,15 @@ describe('gateway web console accessibility semantics', () => {
         onRefreshGroups: async () => {},
       }),
     );
-    assert.match(usersHtml, /<h3 class="section-title"/);
+    assert.equal(tagsWithClass(usersHtml, 'h3', 'section-title').length, 1);
     assert.doesNotMatch(usersHtml, /<p[^>]*class="[^"]*section-title/);
-    assert.match(usersHtml, /<table role="table" class="data-table">/);
-    assert.match(usersHtml, /<thead role="rowgroup">/);
-    assert.match(usersHtml, /<tbody role="rowgroup">/);
-    assert.match(usersHtml, /<th role="columnheader" scope="col">/);
-    assert.match(usersHtml, /<td role="cell" data-label="[^"]+">/);
+    requireTag(usersHtml, 'table', { classes: ['data-table'], role: 'table' });
+    requireTag(usersHtml, 'thead', { role: 'rowgroup' });
+    requireTag(usersHtml, 'tbody', { role: 'rowgroup' });
+    requireTag(usersHtml, 'th', { role: 'columnheader' });
+    for (const attrs of requireTag(usersHtml, 'td', { role: 'cell' })) {
+      assert.match(attrs, /data-label="[^"]+"/);
+    }
   });
 
   test('handleTableRowPointerClick delegates non-interactive cell clicks and ignores buttons and text selection', async () => {
@@ -323,6 +591,17 @@ describe('gateway web console accessibility semantics', () => {
     const outsideTarget = { closest: () => null };
     handleTableRowPointerClick({ target: outsideTarget }, (id) => calls.push(id), () => '');
     assert.deepEqual(calls, ['node-42']);
+
+    for (const modifier of ['ctrlKey', 'metaKey', 'shiftKey', 'altKey']) {
+      const modifierCalls = [];
+      handleTableRowPointerClick({ target: cellTarget, [modifier]: true }, (id) => modifierCalls.push(id), () => '');
+      assert.deepEqual(modifierCalls, [], `${modifier} click must not activate the row`);
+    }
+    for (const event of [{ defaultPrevented: true }, { button: 1 }, { button: 2 }]) {
+      const blockedCalls = [];
+      handleTableRowPointerClick({ target: cellTarget, ...event }, (id) => blockedCalls.push(id), () => '');
+      assert.deepEqual(blockedCalls, [], 'default-prevented and non-primary clicks must not activate the row');
+    }
   });
 
   test('global.css enforces .sr-only top/left guardrails, visually hidden thead, and no Safari-unsafe tr::after', () => {
@@ -335,6 +614,7 @@ describe('gateway web console accessibility semantics', () => {
     for (const [, selector, body] of clipBlocks) {
       assert.match(body, /top:\s*0\s*;/, `${selector.trim()} must set top: 0;`);
       assert.match(body, /left:\s*0\s*;/, `${selector.trim()} must set left: 0;`);
+      assert.match(body, /clip-path:\s*inset\(50%\)\s*;/, `${selector.trim()} must set clip-path: inset(50%);`);
     }
 
     // No display: none on mobile account email or table headers.
@@ -346,23 +626,41 @@ describe('gateway web console accessibility semantics', () => {
     assert.doesNotMatch(css, /tr\.device-row\s*::?after/);
     assert.doesNotMatch(css, /\.row-trigger-btn\s*::?after/);
 
+    // Mobile device cards are a two-column grid: no injected pseudo labels may
+    // push the status/latency cell off the first-row baseline.
+    assert.doesNotMatch(css, /\.device-table\s+td\[data-label\][^{]*::before/);
+    assert.doesNotMatch(css, /\.conn-table\s+td\.device-cell-latency\[data-label\]\s*::before/);
+
+    // Admin cards keep the card label plus the empty alternative text for screen readers.
+    assert.match(css, /\.table-wrapper\s+td::before\s*\{[^}]*content:\s*attr\(data-label\)\s*\/[^}]*""/);
+
     // Promoted h1 resets default margins.
     assert.match(css, /\.login-brand-title\s*\{[^}]*margin:\s*0\s*;/);
   });
 
   test('source components contain zero p.section-title and zero interactive attributes on <tr> in device tables', () => {
     const compDir = path.join(WEB_ROOT, 'components');
-    for (const file of fs.readdirSync(compDir)) {
+    const componentFiles = fs.readdirSync(compDir);
+    const helperSrc = fs.readFileSync(path.join(compDir, 'AccessibleTable.tsx'), 'utf8');
+    assert.match(helperSrc, /export function handleTableRowPointerClick/, 'row click delegation stays in its own export');
+    assert.doesNotMatch(helperSrc, /ACCESSIBLE_TABLE_ROLES/, 'the shared role table is gone; roles are literal on native tags');
+    assert.doesNotMatch(helperSrc, /export function Accessible/, 'the six thin JSX table wrappers are removed');
+    for (const file of componentFiles) {
       if (!file.endsWith('.tsx')) continue;
       const src = fs.readFileSync(path.join(compDir, file), 'utf8');
       assert.doesNotMatch(src, /<p[^>]*className="[^"]*section-title/, `${file} must not use <p className="section-title">`);
+      assert.doesNotMatch(src, /<Accessible(?:Table|Thead|Tbody|Tr|Th|Td)\b/, `${file} must use native table tags`);
     }
-    for (const file of ['NetworkView.tsx', 'DeviceDetail.tsx']) {
+    for (const file of ['NetworkView.tsx', 'DeviceDetail.tsx', 'AdminUsersGroups.tsx']) {
       const src = fs.readFileSync(path.join(compDir, file), 'utf8');
-      const trTags = [...src.matchAll(/<(?:tr|AccessibleTr)\b([^>]*)>/gs)];
+      const trTags = [...src.matchAll(/<tr\b([^>]*)>/gs)];
       assert.ok(trTags.length > 0, `${file} should render table rows`);
       for (const [, attrs] of trTags) {
         assert.doesNotMatch(attrs, /\b(tabIndex|onClick|onKeyDown)\s*=/, `${file} row must not attach interactive handlers directly to <tr>`);
+        assert.match(attrs, /role="row"/, `${file} rows must declare role="row"`);
+      }
+      for (const [, attrs] of [...src.matchAll(/<table\b([^>]*)>/gs)]) {
+        assert.match(attrs, /role="table"/, `${file} must mark native <table> with role="table"`);
       }
     }
   });

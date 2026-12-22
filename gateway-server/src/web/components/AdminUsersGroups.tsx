@@ -21,14 +21,6 @@ import { adminErrorToKey, readLocale } from './AdminView';
 import { CheckIcon, CopyIcon, EditIcon, PlusIcon, TrashIcon, UsersIcon } from './Icons';
 import { Modal } from './Modal';
 import { PasswordField } from './LoginView';
-import {
-  AccessibleTable,
-  AccessibleTbody,
-  AccessibleTd,
-  AccessibleTh,
-  AccessibleThead,
-  AccessibleTr,
-} from './AccessibleTable';
 
 export type AdminPanelMode = 'users' | 'groups';
 
@@ -619,32 +611,32 @@ function UsersPanel(props: AdminUsersGroupsProps) {
       )}
 
       <div className="table-wrapper">
-        <AccessibleTable className="data-table">
-          <AccessibleThead>
-            <AccessibleTr>
-              <AccessibleTh scope="col">{t('admin.columnUser')}</AccessibleTh>
-              <AccessibleTh scope="col">{t('admin.columnRole')}</AccessibleTh>
-              <AccessibleTh scope="col">{t('admin.columnGroup')}</AccessibleTh>
-              <AccessibleTh scope="col">{t('admin.columnNetworks')}</AccessibleTh>
-              <AccessibleTh scope="col">{t('admin.columnMonthlyTraffic')}</AccessibleTh>
-              <AccessibleTh scope="col">{t('admin.columnOnline')}</AccessibleTh>
-              <AccessibleTh scope="col">{t('admin.columnRelay')}</AccessibleTh>
-              <AccessibleTh scope="col">{t('devices.status')}</AccessibleTh>
-              <AccessibleTh scope="col">{t('admin.columnActions')}</AccessibleTh>
-            </AccessibleTr>
-          </AccessibleThead>
-          <AccessibleTbody>
+        <table role="table" className="data-table">
+          <thead role="rowgroup">
+            <tr role="row">
+              <th role="columnheader" scope="col">{t('admin.columnUser')}</th>
+              <th role="columnheader" scope="col">{t('admin.columnRole')}</th>
+              <th role="columnheader" scope="col">{t('admin.columnGroup')}</th>
+              <th role="columnheader" scope="col">{t('admin.columnNetworks')}</th>
+              <th role="columnheader" scope="col">{t('admin.columnMonthlyTraffic')}</th>
+              <th role="columnheader" scope="col">{t('admin.columnOnline')}</th>
+              <th role="columnheader" scope="col">{t('admin.columnRelay')}</th>
+              <th role="columnheader" scope="col">{t('devices.status')}</th>
+              <th role="columnheader" scope="col">{t('admin.columnActions')}</th>
+            </tr>
+          </thead>
+          <tbody role="rowgroup">
             {users.map((user) => {
               const isSelf = user.id === currentUserId;
               const disableTarget = `disable-user:${user.id}`;
               const deleteTarget = `delete-user:${user.id}`;
               return (
-                <AccessibleTr key={user.id} className={user.active ? undefined : 'user-disabled'}>
-                  <AccessibleTd data-label={t('admin.columnUser')}>
+                <tr role="row" key={user.id} className={user.active ? undefined : 'user-disabled'}>
+                  <td role="cell" data-label={t('admin.columnUser')}>
                     <div className="user-email mono">{user.email}</div>
-                  </AccessibleTd>
-                  <AccessibleTd data-label={t('admin.columnRole')}>{user.role === 'admin' ? t('account.role.admin') : t('account.role.user')}</AccessibleTd>
-                  <AccessibleTd data-label={t('admin.columnGroup')}>
+                  </td>
+                  <td role="cell" data-label={t('admin.columnRole')}>{user.role === 'admin' ? t('account.role.admin') : t('account.role.user')}</td>
+                  <td role="cell" data-label={t('admin.columnGroup')}>
                     {user.effectiveGroupName}
                     {user.groupExpiresAt !== null && (
                       <div className="device-note">
@@ -652,11 +644,11 @@ function UsersPanel(props: AdminUsersGroupsProps) {
                       </div>
                     )}
                     {user.isExpiredFallback && <div className="device-note">{t('account.groupExpired')}</div>}
-                  </AccessibleTd>
-                  <AccessibleTd data-label={t('admin.columnNetworks')} className="mono">
+                  </td>
+                  <td role="cell" data-label={t('admin.columnNetworks')} className="mono">
                     {user.networkCount} / {user.maxNetworks === null ? '∞' : user.maxNetworks}
-                  </AccessibleTd>
-                  <AccessibleTd data-label={t('admin.columnMonthlyTraffic')} className="mono">
+                  </td>
+                  <td role="cell" data-label={t('admin.columnMonthlyTraffic')} className="mono">
                     {formatBytesQuota(user.monthlyRelayBytes, locale)}
                     {user.monthlyRelayQuotaBytes !== null && (
                       <>
@@ -669,14 +661,14 @@ function UsersPanel(props: AdminUsersGroupsProps) {
                       limit={user.monthlyRelayQuotaBytes}
                       label={t('admin.columnMonthlyTraffic')}
                     />
-                  </AccessibleTd>
-                  <AccessibleTd data-label={t('admin.columnOnline')} className="mono">
+                  </td>
+                  <td role="cell" data-label={t('admin.columnOnline')} className="mono">
                     {user.onlineDevices}
-                  </AccessibleTd>
-                  <AccessibleTd data-label={t('admin.columnRelay')} className="mono">
+                  </td>
+                  <td role="cell" data-label={t('admin.columnRelay')} className="mono">
                     {formatRate(user.relayKbps)}
-                  </AccessibleTd>
-                  <AccessibleTd data-label={t('devices.status')}>
+                  </td>
+                  <td role="cell" data-label={t('devices.status')}>
                     {!user.active ? (
                       <span className="dot-row">
                         <span className="dot muted" aria-hidden="true" />
@@ -693,8 +685,8 @@ function UsersPanel(props: AdminUsersGroupsProps) {
                         {t('admin.emailVerified')}
                       </span>
                     )}
-                  </AccessibleTd>
-                  <AccessibleTd data-label={t('admin.columnActions')} className="admin-actions-cell">
+                  </td>
+                  <td role="cell" data-label={t('admin.columnActions')} className="admin-actions-cell">
                     <button type="button" className="btn" onClick={() => setDialog({ kind: 'edit', user })}>
                       {t('admin.editUser')}
                     </button>
@@ -742,12 +734,12 @@ function UsersPanel(props: AdminUsersGroupsProps) {
                         {ui.confirmTarget === deleteTarget ? t('common.confirmDelete') : t('common.delete')}
                       </button>
                     )}
-                  </AccessibleTd>
-                </AccessibleTr>
+                  </td>
+                </tr>
               );
             })}
-          </AccessibleTbody>
-        </AccessibleTable>
+          </tbody>
+        </table>
       </div>
 
       {dialog?.kind === 'create' && (
