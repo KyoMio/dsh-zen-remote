@@ -547,3 +547,175 @@ test('unmountVirtual separates transient virtual-offline from permanent virtual 
   assert.deepEqual(removed.at(-1), { entryId: 'node-c', serverId: 'ccc33333', reason: 'unpair' })
   pool.stop()
 })
+
+test('probeAndRestoreAll probes offline clients in parallel and calls networkRestored before slow probes finish', async (t) => {
+  const stateFile = tempStateFile(t)
+  const env = new Map([
+    ['http://10.5.0.1:3088|t1', { serverId: 'aaa11111', serverName: 'online-host' }],
+  ])
+  const { created, factory } = makeFakeClientFactory(env)
+  const pool = mod.createRelayPool(
+    baseOptions(stateFile, {
+      legacySource: () => ({ serverUrl: 'http://10.5.0.1:3088', deviceToken: 't1' }),
+      createClient: factory,
+    }),
+  )
+  await settle()
+  await pool.pair({ serverUrl: 'http://10.5.0.2:3088', token: 't2' })
+  await pool.pair({ serverUrl: 'http://10.5.0.3:3088', token: 't3' })
+  await settle()
+
+  const [onlineClient, slowClient, fastClient] = created
+  assert.equal(onlineClient.state, 'online')
+  assert.equal(slowClient.state, 'offline')
+  assert.equal(fastClient.state, 'offline')
+
+  let onlineProbeCalls = 0
+  onlineClient.probeHealth = async () => {
+    onlineProbeCalls += 1
+    return true
+  }
+
+  let slowProbeStarted = false
+  let resolveSlowProbe
+  let slowRestoredCalls = 0
+  slowClient.probeHealth = () => {
+    slowProbeStarted = true
+    return new Promise((resolve) => {
+      resolveSlowProbe = resolve
+    })
+  }
+  slowClient.networkRestored = () => {
+    slowRestoredCalls += 1
+    return true
+  }
+
+  let fastProbeStarted = false
+  let resolveFastProbe
+  let fastRestoredCalls = 0
+  fastClient.probeHealth = () => {
+    fastProbeStarted = true
+    return new Promise((resolve) => {
+      resolveFastProbe = resolve
+    })
+  }
+  fastClient.networkRestored = () => {
+    fastRestoredCalls += 1
+    return true
+  }
+
+  let sweepSettled = false
+  const sweep = pool.probeAndRestoreAll().then((result) => {
+    sweepSettled = true
+    return result
+  })
+  await settle()
+
+  assert.equal(onlineProbeCalls, 0, 'online entries are skipped at snapshot time')
+  assert.equal(slowProbeStarted, true, 'first offline entry probe started')
+  assert.equal(fastProbeStarted, true, 'second offline entry probe started concurrently before first resolved')
+
+  resolveFastProbe(true)
+  await settle()
+
+  assert.equal(fastRestoredCalls, 1, 'healthy entry calls networkRestored immediately without waiting for slow probe')
+  assert.equal(slowRestoredCalls, 0, 'slow unreachable entry has not called networkRestored')
+  assert.equal(sweepSettled, false, 'probeAndRestoreAll waits for all in-flight probes to finish')
+
+  resolveSlowProbe(false)
+  const outcome = await sweep
+  assert.deepEqual(outcome, { reachable: true, reconnected: true })
+  assert.equal(slowRestoredCalls, 0)
+  assert.equal(fastRestoredCalls, 1)
+  pool.stop()
+})
+
+test('probeAndRestoreAll caps concurrent probes at 8 and tolerates concurrent unmount mid-probe', async (t) => {
+  const stateFile = tempStateFile(t)
+  const { created, factory } = makeFakeClientFactory(new Map())
+  const pool = mod.createRelayPool(
+    baseOptions(stateFile, {
+      skipPersistedServers: true,
+      createClient: factory,
+    }),
+  )
+
+  const totalEntries = 12
+  for (let i = 0; i < totalEntries; i += 1) {
+    pool.mountVirtual({
+      entryId: `peer-${i}`,
+      serverId: String(i).padStart(8, '0'),
+      serverName: `peer-${i}`,
+      fetchImpl: globalThis.fetch,
+    })
+  }
+  await settle()
+  assert.equal(created.length, totalEntries)
+  assert.equal(created.every((client) => client.state === 'offline'), true)
+
+  let inFlight = 0
+  let maxInFlight = 0
+  const started = []
+  const resolvers = new Map()
+  const restored = []
+
+  created.forEach((client, index) => {
+    const id = `peer-${index}`
+    client.probeHealth = () => {
+      inFlight += 1
+      if (inFlight > maxInFlight) maxInFlight = inFlight
+      started.push(id)
+      return new Promise((resolve) => {
+        resolvers.set(id, (ok) => {
+          inFlight -= 1
+          resolve(ok)
+        })
+      })
+    }
+    const baseRestore = client.networkRestored.bind(client)
+    client.networkRestored = () => {
+      const ok = baseRestore()
+      if (ok) restored.push(id)
+      return ok
+    }
+  })
+
+  const sweep = pool.probeAndRestoreAll()
+  await settle()
+
+  assert.equal(inFlight, 8, 'initial wave fills the 8-worker concurrency limit')
+  assert.equal(maxInFlight, 8, 'in-flight probes never exceed 8')
+  assert.equal(started.length, 8)
+
+  // Unmount one in-flight entry mid-probe; stop() marks it stopped so networkRestored() returns false.
+  assert.equal(pool.unmountVirtual('peer-2'), true)
+
+  // Resolve the first wave of 8 probes: even indices reachable, odd indices unreachable.
+  for (let i = 0; i < 8; i += 1) {
+    resolvers.get(`peer-${i}`)(i % 2 === 0)
+  }
+  await settle()
+
+  assert.equal(maxInFlight, 8, 'second wave stays within the 8-worker concurrency limit')
+  assert.equal(inFlight, 4, 'remaining 4 entries are now in flight')
+  assert.equal(started.length, totalEntries, 'all 12 offline entries have been dispatched')
+  assert.deepEqual(
+    restored.slice().sort(),
+    ['peer-0', 'peer-4', 'peer-6'],
+    'reachable wave-1 entries restored immediately while stopped peer-2 was ignored',
+  )
+
+  for (let i = 8; i < totalEntries; i += 1) {
+    resolvers.get(`peer-${i}`)(i % 2 === 0)
+  }
+  const outcome = await sweep
+  assert.equal(inFlight, 0)
+  assert.equal(maxInFlight, 8)
+  assert.deepEqual(outcome, { reachable: true, reconnected: true })
+  assert.deepEqual(
+    restored.slice().sort(),
+    ['peer-0', 'peer-10', 'peer-4', 'peer-6', 'peer-8'],
+    'every non-stopped reachable entry called networkRestored',
+  )
+  pool.stop()
+})

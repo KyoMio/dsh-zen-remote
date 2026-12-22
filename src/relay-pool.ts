@@ -41,6 +41,8 @@ import {
   upsertPairedServer,
 } from './state-store.js'
 
+const PROBE_CONCURRENCY = MAX_PAIRED_SERVERS
+
 export interface ServerNameEntry {
   entryId: string
   serverName: string
@@ -478,14 +480,23 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
     },
 
     async probeAndRestoreAll() {
+      const offlineEntries = [...pool.values()].filter((entry) => entry.client.state === 'offline')
+      if (offlineEntries.length === 0) return { reachable: false, reconnected: false }
       let reachable = false
       let reconnected = false
-      for (const entry of pool.values()) {
-        if (entry.client.state !== 'offline') continue
-        if (!(await entry.client.probeHealth())) continue
-        reachable = true
-        reconnected = entry.client.networkRestored() || reconnected
+      let nextIndex = 0
+      const workerCount = Math.min(PROBE_CONCURRENCY, offlineEntries.length)
+      const runWorker = async (): Promise<void> => {
+        while (nextIndex < offlineEntries.length) {
+          const entry = offlineEntries[nextIndex]
+          nextIndex += 1
+          if (entry === undefined) return
+          if (!(await entry.client.probeHealth())) continue
+          reachable = true
+          reconnected = entry.client.networkRestored() || reconnected
+        }
       }
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
       return { reachable, reconnected }
     },
 
