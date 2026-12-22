@@ -1267,7 +1267,7 @@ function copyScript(lang) { return 'var C=' + JSON.stringify(copyOf(lang)).repla
 // cannot install the PWA and can burn a one-time login link before the user
 // reaches a real browser. Detect them on the server so the credential stays
 // untouched until a system browser opens the same URL.
-var IN_APP_WEBVIEW_UA_RE = /MicroMessenger|QQ\/|Qzone|Lark|Feishu|DingTalk|Xiaohongshu|XiaoHongShu|xhslink|discover\/|xhs|BytedanceWebview|aweme|Douyin|Weibo/i
+var IN_APP_WEBVIEW_UA_RE = /MicroMessenger|QQ\/|Qzone|Lark|Feishu|DingTalk|Xiaohongshu|XiaoHongShu|xhslink|discover\/|\bxhs\b|FBAN|FBAV|Instagram|Line\/|BytedanceWebview|aweme|Douyin|Weibo|\bwv\b/i
 function isInAppWebViewUA(ua) { return IN_APP_WEBVIEW_UA_RE.test(String(ua || '')) }
 
 // A browser document navigation (sec-fetch-mode: navigate, or an Accept that

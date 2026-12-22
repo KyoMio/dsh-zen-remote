@@ -5409,3 +5409,239 @@ test('WebPush: pushSendHandler preserves sanitized tag, sessionId, and relative 
   }
 })
 
+
+test('inject.js re-sends dsh-pwa-vapid to readyReg.active after service worker ready', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const body = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+  const head = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+  const makeEl = (tag) => ({
+    tagName: tag,
+    id: '',
+    innerHTML: '',
+    textContent: '',
+    style: {},
+    attributes: {},
+    setAttribute(k, v) { this.attributes[k] = v },
+    querySelector() { return null },
+    addEventListener() {},
+    remove() {},
+  })
+  const doc = {
+    readyState: 'complete',
+    visibilityState: 'visible',
+    title: 'DSH',
+    documentElement: { dataset: {}, getAttribute: () => null },
+    head,
+    body,
+    createElement: makeEl,
+    getElementById: (id) => body.children.find((c) => c.id === id) || head.children.find((c) => c.id === id) || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  }
+  const registeredPosts = []
+  const readyPosts = []
+  const registeringWorker = { postMessage: (m) => registeredPosts.push(m) }
+  const activeWorker = { postMessage: (m) => readyPosts.push(m) }
+  const swListeners = {}
+  const win = {
+    location: { origin: 'https://d.example', host: 'd.example', href: 'https://d.example/', pathname: '/', search: '' },
+    matchMedia: () => ({ matches: false }),
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    fetch: async () => new Response('{}', { status: 200 }),
+    navigator: {
+      userAgent: 'Mozilla/5.0 (Linux; Android 14)',
+      maxTouchPoints: 0,
+      onLine: true,
+      serviceWorker: {
+        addEventListener: (ev, fn) => { swListeners[ev] = fn },
+        register: async () => ({ active: null, waiting: null, installing: registeringWorker }),
+        ready: Promise.resolve({ active: activeWorker }),
+      },
+    },
+    document: doc,
+    addEventListener: () => {},
+    dispatchEvent: () => true,
+    __DSH_PWA__: { lang: 'en', vapid: 'AQIDBA' },
+  }
+  const sandbox = {
+    window: win,
+    location: win.location,
+    document: doc,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    CustomEvent: globalThis.CustomEvent,
+    Response,
+    URL,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    Uint8Array,
+    ArrayBuffer,
+    fetch: (...args) => win.fetch(...args),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
+    console,
+  }
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+  await new Promise((resolve) => setImmediate(resolve))
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.ok(registeredPosts.some((m) => m.type === 'dsh-pwa-vapid' && m.vapid === 'AQIDBA'), 'register path posts vapid to installing worker')
+  assert.ok(readyPosts.some((m) => m.type === 'dsh-pwa-vapid' && m.vapid === 'AQIDBA'), 'ready path re-posts vapid to active worker')
+})
+
+test('MF-2 gateway WebView detection covers overseas WebViews, wv and xhs word boundary without iOS PWA false positives', async () => {
+  const target = await startMockTarget(0)
+  const gw = startGateway(0, target.address().port)
+  const port = await gw.ready
+  const webviews = [
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 [FBAN/FBIOS]',
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 FBAV/450.0.0.0',
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Instagram 350.0.0.0',
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Line/15.0.0',
+    'Mozilla/5.0 (Linux; Android 14; Pixel 7 Build/AP2A; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36',
+  ]
+  try {
+    for (const ua of webviews) {
+      const r = await request(port, {
+        path: '/',
+        headers: { ...REMOTE_HEADERS, 'user-agent': ua, accept: 'text/html', 'accept-language': 'zh-CN,zh;q=0.9' },
+      })
+      assert.equal(r.status, 200, `WebView ${ua} gets escape page`)
+      assert.match(r.body, /<h1>请改用系统浏览器打开<\/h1>/)
+    }
+    for (const ua of [
+      'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Mobile Safari/537.36 ExampleXhsClient/1.0',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+    ]) {
+      const r = await request(port, {
+        path: '/',
+        headers: { ...REMOTE_HEADERS, 'user-agent': ua, accept: 'text/html' },
+      })
+      assert.equal(r.status, 401, `${ua} is not blocked as a WebView`)
+      assert.doesNotMatch(r.body, /<h1>请改用系统浏览器打开<\/h1>/)
+    }
+  } finally {
+    await stopAll(target, gw.child)
+  }
+})
+
+test('MF-4 inject.js stops automatic push resync after auth-lost received before serviceWorker.ready resolves', async () => {
+  const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const body = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+  const head = { children: [], appendChild(el) { this.children.push(el); el.parentNode = this; return el } }
+  const makeEl = (tag) => ({
+    tagName: String(tag || 'DIV').toUpperCase(),
+    id: '',
+    innerHTML: '',
+    textContent: '',
+    style: {},
+    attributes: {},
+    setAttribute(k, v) { this.attributes[k] = String(v) },
+    getAttribute() { return null },
+    querySelector() { return null },
+    addEventListener() {},
+    remove() {},
+  })
+  const docListeners = {}
+  const doc = {
+    readyState: 'complete',
+    visibilityState: 'visible',
+    title: 'DSH',
+    documentElement: { dataset: {}, getAttribute: () => null },
+    head,
+    body,
+    createElement: makeEl,
+    getElementById: (id) => body.children.find((c) => c.id === id) || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) },
+  }
+  const swListeners = {}
+  const pushFetches = []
+  const replaced = []
+  let resolveReady
+  const readyPromise = new Promise((resolve) => { resolveReady = resolve })
+  const win = {
+    location: { origin: 'https://d.example', host: 'd.example', href: 'https://d.example/', pathname: '/', search: '', replace: (u) => replaced.push(u) },
+    matchMedia: () => ({ matches: false }),
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    PushManager: function PushManager() {},
+    Notification: { permission: 'granted', requestPermission: async () => 'granted' },
+    fetch: async (url) => {
+      if (String(url).includes('/pwa/push/subscribe')) pushFetches.push(String(url))
+      return { ok: true, status: 200, json: async () => ({ ok: true }), text: async () => '{}' }
+    },
+    navigator: {
+      userAgent: 'Mozilla/5.0 (Linux; Android 14)',
+      maxTouchPoints: 0,
+      onLine: true,
+      language: 'en',
+      standalone: false,
+      serviceWorker: {
+        addEventListener: (ev, fn) => { swListeners[ev] = fn },
+        register: async () => ({}),
+        ready: readyPromise,
+      },
+    },
+    document: doc,
+    addEventListener: () => {},
+    dispatchEvent: () => true,
+    __DSH_PWA__: { lang: 'en', vapid: 'AQIDBA' },
+  }
+  const sandbox = {
+    window: win,
+    location: win.location,
+    document: doc,
+    navigator: win.navigator,
+    localStorage: win.localStorage,
+    sessionStorage: win.sessionStorage,
+    CustomEvent: globalThis.CustomEvent,
+    URL,
+    Date,
+    Math,
+    Object,
+    JSON,
+    Promise,
+    Uint8Array,
+    ArrayBuffer,
+    fetch: (...args) => win.fetch(...args),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
+    console,
+  }
+  vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
+  assert.equal(typeof swListeners.message, 'function', 'inject.js registers its SW message listener')
+  const calls = { getSubscription: 0, unsubscribe: 0, subscribe: 0 }
+  swListeners.message({ data: { type: 'dsh-pwa-auth-lost' } })
+  resolveReady({
+    pushManager: {
+      getSubscription: async () => {
+        calls.getSubscription += 1
+        return {
+          options: { applicationServerKey: new Uint8Array([9, 9, 9, 9]).buffer },
+          unsubscribe: async () => { calls.unsubscribe += 1; return true },
+          toJSON: () => ({ endpoint: 'https://push.example.test/stale', keys: { p256dh: 'p', auth: 'a' } }),
+        }
+      },
+      subscribe: async () => {
+        calls.subscribe += 1
+        return { toJSON: () => ({ endpoint: 'https://push.example.test/new', keys: { p256dh: 'p', auth: 'a' } }) }
+      },
+    },
+  })
+  for (let i = 0; i < 6; i++) await new Promise((resolve) => setImmediate(resolve))
+  assert.deepStrictEqual(calls, { getSubscription: 0, unsubscribe: 0, subscribe: 0 }, 'auth-lost halts resync at ready callback')
+  assert.deepStrictEqual(pushFetches, [], 'no /pwa/push/subscribe POST after auth-lost')
+})

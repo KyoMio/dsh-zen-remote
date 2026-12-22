@@ -11,7 +11,7 @@ export type PwaInstallPlatform =
   | 'android-cn-vendor'
   | 'other-mobile'
 
-const IN_APP_WEBVIEW_RE = /MicroMessenger|QQ\/|Qzone|Lark|Feishu|DingTalk|Xiaohongshu|XiaoHongShu|xhslink|discover\/|xhs|BytedanceWebview|aweme|Douyin|Weibo/i
+const IN_APP_WEBVIEW_RE = /MicroMessenger|QQ\/|Qzone|Lark|Feishu|DingTalk|Xiaohongshu|XiaoHongShu|xhslink|discover\/|\bxhs\b|FBAN|FBAV|Instagram|Line\/|BytedanceWebview|aweme|Douyin|Weibo|\bwv\b/i
 const IOS_ALT_BROWSER_RE = /CriOS|EdgiOS|FxiOS|OPiOS/i
 const ANDROID_CN_VENDOR_RE = /HuaweiBrowser|MiuiBrowser|XiaoMi|HeyTapBrowser|OPPO|VivoBrowser|Quark|UCBrowser|baidubrowser|MQQBrowser/i
 

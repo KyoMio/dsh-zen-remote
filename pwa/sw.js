@@ -1903,12 +1903,31 @@ self.addEventListener('message', (event) => {
   if (msg.type === 'dsh-pwa-vapid') {
     const rawVapid = typeof msg.vapid === 'string' ? msg.vapid.trim() : ''
     if (!rawVapid) return
+    const decodedVapid = decodeBase64Url(rawVapid)
+    if (!decodedVapid || decodedVapid.length === 0) return
+    const pageKeys = vapidPageKeys(msg, event)
+    if (isRevokedVapidPage(pageKeys)) return
+    if (pageKeys.length === 0 && authLostCleanupInFlight && rawVapid === lastRevokedVapidKey) return
+    const isKnownPage = pageKeys.length === 0 || pageKeys.some((pageKey) => activeVapidPageIds.has(pageKey))
+    if (!vapidClearedByAuthLost && rawVapid === cachedVapidKey) {
+      for (const pageKey of pageKeys) activeVapidPageIds.add(pageKey)
+      if (isKnownPage) {
+        const saveVapid = persistVapidKey(rawVapid, vapidGeneration, pairingEpoch)
+        if (typeof event.waitUntil === 'function') event.waitUntil(saveVapid)
+        return
+      }
+      vapidGeneration += 1
+      const saveVapid = persistVapidKey(rawVapid, vapidGeneration, pairingEpoch)
+      if (typeof event.waitUntil === 'function') event.waitUntil(saveVapid)
+      return
+    }
+    vapidGeneration += 1
+    const gen = vapidGeneration
+    const ep = pairingEpoch
     cachedVapidKey = rawVapid
-    const saveVapid = caches.open(META_CACHE).then((cache) =>
-      cache.put(VAPID_KEY, new Response(JSON.stringify({ vapid: rawVapid }), {
-        headers: { 'Content-Type': 'application/json' }
-      }))
-    ).catch(() => {})
+    vapidClearedByAuthLost = false
+    for (const pageKey of pageKeys) activeVapidPageIds.add(pageKey)
+    const saveVapid = persistVapidKey(rawVapid, gen, ep)
     if (typeof event.waitUntil === 'function') event.waitUntil(saveVapid)
     return
   }
@@ -2865,8 +2884,37 @@ async function notifyAuthLost() {
   activeBootInvalidated = false
   activeBootInvalidatedEpoch = -1
   bootInvalidationSeq += 1
-  await Promise.allSettled([caches.delete(NAV_CACHE), caches.delete(RUNTIME_CACHE), caches.delete(PLUGIN_CACHE), caches.delete(SHELL_CACHE)])
-  await broadcastToClients({ type: 'dsh-pwa-auth-lost' })
+  vapidGeneration += 1
+  const gen = vapidGeneration
+  const ep = pairingEpoch
+  lastRevokedVapidKey = cachedVapidKey
+  vapidClearedByAuthLost = true
+  authLostCleanupInFlight = true
+  for (const pageKey of activeVapidPageIds) revokedVapidPageIds.add(pageKey)
+  activeVapidPageIds.clear()
+  cachedVapidKey = ''
+  try {
+    const vapidCleanup = serializeVapidCacheOp(async () => {
+      if (vapidGeneration !== gen || pairingEpoch !== ep) return false
+      const cache = await caches.open(META_CACHE)
+      if (vapidGeneration !== gen || pairingEpoch !== ep) return false
+      await cache.delete(VAPID_KEY)
+      vapidPersistedKey = ''
+      return true
+    })
+    await Promise.allSettled([
+      caches.delete(NAV_CACHE),
+      caches.delete(RUNTIME_CACHE),
+      caches.delete(PLUGIN_CACHE),
+      caches.delete(SHELL_CACHE),
+      vapidCleanup
+    ])
+    if (vapidGeneration !== gen || pairingEpoch !== ep) return false
+    await broadcastToClients({ type: 'dsh-pwa-auth-lost' }, () => vapidGeneration === gen && pairingEpoch === ep)
+    return vapidGeneration === gen && pairingEpoch === ep
+  } finally {
+    authLostCleanupInFlight = false
+  }
 }
 
 let activeRevalidation = null
@@ -3635,6 +3683,53 @@ async function networkFirstNavigation(req) {
 }
 
 let cachedVapidKey = ''
+let vapidGeneration = 0
+let vapidCacheQueue = Promise.resolve()
+let vapidClearedByAuthLost = false
+let activeVapidPageIds = new Set()
+let revokedVapidPageIds = new Set()
+let lastRevokedVapidKey = ''
+let authLostCleanupInFlight = false
+let vapidPersistedKey = ''
+
+function vapidPageKeys(msg, event) {
+  const keys = []
+  if (msg && typeof msg.pageId === 'string' && msg.pageId.trim()) keys.push('page:' + msg.pageId.trim())
+  const source = event && event.source
+  if (source && typeof source.id === 'string' && source.id) keys.push('source:' + source.id)
+  return keys
+}
+
+function isRevokedVapidPage(keys) {
+  for (const key of keys) {
+    if (revokedVapidPageIds.has(key)) return true
+  }
+  return false
+}
+
+function persistVapidKey(rawVapid, gen, ep) {
+  return serializeVapidCacheOp(async () => {
+    if (vapidGeneration !== gen || pairingEpoch !== ep) return
+    if (vapidPersistedKey === rawVapid) return
+    const cache = await caches.open(META_CACHE)
+    if (vapidGeneration !== gen || pairingEpoch !== ep) return
+    try {
+      await cache.put(VAPID_KEY, new Response(JSON.stringify({ vapid: rawVapid }), {
+        headers: { 'Content-Type': 'application/json' }
+      }))
+      vapidPersistedKey = rawVapid
+    } catch (e) {
+      vapidPersistedKey = ''
+      try { await cache.delete(VAPID_KEY) } catch (_) {}
+    }
+  })
+}
+
+function serializeVapidCacheOp(fn) {
+  const run = vapidCacheQueue.then(fn, fn).catch(() => {})
+  vapidCacheQueue = run.then(() => {}, () => {})
+  return run
+}
 
 function decodeBase64Url(input) {
   if (typeof input !== 'string') return null
@@ -3667,24 +3762,39 @@ function decodeBase64Url(input) {
 }
 
 async function resolvePushApplicationServerKey(event) {
+  const gen = vapidGeneration
+  const ep = pairingEpoch
   let vapid = cachedVapidKey
   if (!vapid) {
     try {
-      const cache = await caches.open(META_CACHE)
-      const res = await cache.match(VAPID_KEY)
-      if (res && typeof res.json === 'function') {
-        const parsed = await res.json()
-        if (parsed && typeof parsed.vapid === 'string' && parsed.vapid.trim()) {
-          vapid = parsed.vapid.trim()
-          cachedVapidKey = vapid
+      const loaded = await serializeVapidCacheOp(async () => {
+        if (vapidGeneration !== gen || pairingEpoch !== ep) return null
+        const cache = await caches.open(META_CACHE)
+        if (vapidGeneration !== gen || pairingEpoch !== ep) return null
+        const res = await cache.match(VAPID_KEY)
+        if (vapidGeneration !== gen || pairingEpoch !== ep) return null
+        if (res && typeof res.json === 'function') {
+          const parsed = await res.json()
+          if (vapidGeneration !== gen || pairingEpoch !== ep) return null
+          if (parsed && typeof parsed.vapid === 'string' && parsed.vapid.trim()) {
+            return parsed.vapid.trim()
+          }
         }
+        return null
+      })
+      if (vapidGeneration !== gen || pairingEpoch !== ep) return null
+      if (loaded) {
+        vapid = loaded
+        cachedVapidKey = vapid
       }
     } catch (e) {}
   }
+  if (vapidGeneration !== gen || pairingEpoch !== ep) return null
   if (vapid) {
     const decoded = decodeBase64Url(vapid)
     if (decoded && decoded.length > 0) return decoded
   }
+  if (vapidClearedByAuthLost) return null
   const oldKey = event && event.oldSubscription && event.oldSubscription.options
     ? event.oldSubscription.options.applicationServerKey
     : null
@@ -3724,23 +3834,39 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('pushsubscriptionchange', (event) => {
   const work = (async () => {
+    const gen = vapidGeneration
+    const ep = pairingEpoch
     let sub = event && event.newSubscription ? event.newSubscription : null
+    if (!sub && vapidClearedByAuthLost) return
     if (!sub && self.registration && self.registration.pushManager && typeof self.registration.pushManager.subscribe === 'function') {
       const key = await resolvePushApplicationServerKey(event)
-      const subscribeOpts = key
-        ? { userVisibleOnly: true, applicationServerKey: key }
-        : { userVisibleOnly: true }
-      sub = await self.registration.pushManager.subscribe(subscribeOpts)
+      if (vapidGeneration !== gen || pairingEpoch !== ep) return
+      if (!key) return
+      sub = await self.registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: key
+      })
+      if (vapidGeneration !== gen || pairingEpoch !== ep) return
     }
+    if (vapidGeneration !== gen || pairingEpoch !== ep) return
     if (!sub) return
     const payload = typeof sub.toJSON === 'function' ? sub.toJSON() : sub
     if (!payload || !payload.endpoint) return
-    await fetch('/pwa/push/subscribe', {
+    const res = await fetch('/pwa/push/subscribe', {
       method: 'POST',
       credentials: 'same-origin',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ subscription: payload })
     })
+    if (vapidGeneration !== gen || pairingEpoch !== ep) return
+    if (res && (await isExplicitDeviceRevocation(res) || res.status === 401 || res.status === 403)) {
+      if (vapidGeneration !== gen || pairingEpoch !== ep) return
+      const applied = await notifyAuthLost()
+      if (applied === false) return
+      try {
+        if (typeof sub.unsubscribe === 'function') await sub.unsubscribe()
+      } catch (e) {}
+    }
   })().catch(() => {})
   if (event && typeof event.waitUntil === 'function') event.waitUntil(work)
 })
@@ -3753,21 +3879,24 @@ self.addEventListener('notificationclick', (event) => {
   const target = sanitizeNotificationUrl(notifData.url)
   const sessionId = typeof notifData.sessionId === 'string' ? notifData.sessionId.trim() : ''
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (list) => {
       for (const client of list) {
-        if (client && typeof client.focus === 'function') {
-          return Promise.resolve(client.focus()).catch(() => client).then((focused) => {
-            const receiver = focused && typeof focused.postMessage === 'function' ? focused : client
-            if (receiver && typeof receiver.postMessage === 'function') {
-              receiver.postMessage({
-                type: 'dsh-pwa-notification-click',
-                sessionId: sessionId || null,
-                url: target
-              })
-            }
-            return focused || client
+        if (!client || typeof client.focus !== 'function') continue
+        let focused
+        try {
+          focused = await client.focus()
+        } catch (e) {
+          continue
+        }
+        const receiver = focused && typeof focused.postMessage === 'function' ? focused : client
+        if (receiver && typeof receiver.postMessage === 'function') {
+          receiver.postMessage({
+            type: 'dsh-pwa-notification-click',
+            sessionId: sessionId || null,
+            url: target
           })
         }
+        return focused || client
       }
       if (self.clients && typeof self.clients.openWindow === 'function') {
         return self.clients.openWindow(target)

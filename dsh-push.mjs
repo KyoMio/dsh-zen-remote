@@ -426,7 +426,7 @@ function registerPushToolWith(ctx, tools, gate, gatewayPort, onPushTelemetry) {
       reserve(sessionId, now)
       gate.arm(now)
       try {
-        const result = await sendPush(args.title, args.body, gatewayPort)
+        const result = await sendPush(args.title, args.body, gatewayPort, buildPushMeta('tool', sessionId))
         const delivered = (result && typeof result.sent === 'number') ? result.sent : 0
         if (onPushTelemetry) {
           try { onPushTelemetry({ ok: true, sent: delivered }) } catch {}

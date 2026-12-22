@@ -3,7 +3,14 @@ import { isDesktopShell } from './compat/desktop.ts'
 import { MobileNavToggle } from './MobileNavToggle.tsx'
 import { MobileNavOverlay } from './MobileNavOverlay.tsx'
 import { MobileDrawerFooter } from './MobileDrawerFooter.tsx'
-import { MobileHome } from './MobileHome.tsx'
+import {
+  MobileHome,
+  NOTIFICATION_CLICK_EVENT,
+  PHONE_QUERY,
+  isMobileHomeMounted,
+  isPhoneViewport,
+  setPendingNotificationSession,
+} from './MobileHome.tsx'
 import { MobileHeaderActions, MobileHeaderUtilities } from './MobileSessionHeader.tsx'
 import { MobileSessionInfo } from './MobileSessionInfo.tsx'
 import { MobileAttachButton } from './MobileAttachButton.tsx'
@@ -130,6 +137,127 @@ function connectionInject(ctx: ClientContext) {
       else if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') window.location.reload()
     },
   }
+}
+
+function readColdStartSessionId(): string {
+  try {
+    if (typeof window === 'undefined') return ''
+    const raw = new URLSearchParams(window.location.search).get('session')
+    return typeof raw === 'string' ? raw.trim() : ''
+  } catch {
+    return ''
+  }
+}
+
+function takeInjectedPendingNotificationSession(): string {
+  try {
+    if (typeof window === 'undefined') return ''
+    const pwa = (window as { __DSH_PWA__?: { pendingNotificationSession?: unknown } }).__DSH_PWA__
+    if (pwa === null || typeof pwa !== 'object') return ''
+    const raw = pwa.pendingNotificationSession
+    pwa.pendingNotificationSession = null
+    if (raw === null || typeof raw !== 'object') return ''
+    const sessionId = (raw as { sessionId?: unknown }).sessionId
+    const direct = typeof sessionId === 'string' ? sessionId.trim() : ''
+    if (direct !== '') return direct
+    const url = (raw as { url?: unknown }).url
+    if (typeof url !== 'string') return ''
+    try {
+      const query = url.indexOf('?') >= 0 ? url.slice(url.indexOf('?') + 1).split('#')[0] : ''
+      return (new URLSearchParams(query).get('session') ?? '').trim()
+    } catch {
+      return ''
+    }
+  } catch {
+    return ''
+  }
+}
+
+function isPwaAuthLost(): boolean {
+  try {
+    if (typeof window === 'undefined') return false
+    return (window as { __DSH_PWA__?: { authLost?: unknown } }).__DSH_PWA__?.authLost === true
+  } catch {
+    return false
+  }
+}
+
+function removeSessionQueryParam(): void {
+  try {
+    if (typeof window === 'undefined' || !window.location || !window.history || typeof window.history.replaceState !== 'function') return
+    const rawSearch = typeof window.location.search === 'string' ? window.location.search : ''
+    if (!new URLSearchParams(rawSearch).has('session')) return
+    const kept = rawSearch
+      .replace(/^\?/, '')
+      .split('&')
+      .filter((part) => {
+        if (part === '') return false
+        const eq = part.indexOf('=')
+        const rawKey = eq >= 0 ? part.slice(0, eq) : part
+        let key = rawKey
+        try { key = decodeURIComponent(rawKey.replace(/\+/g, ' ')) } catch {}
+        return key !== 'session'
+      })
+    const search = kept.length > 0 ? `?${kept.join('&')}` : ''
+    const pathname = typeof window.location.pathname === 'string' && window.location.pathname !== ''
+      ? window.location.pathname
+      : '/'
+    const hash = typeof window.location.hash === 'string' ? window.location.hash : ''
+    window.history.replaceState(window.history.state ?? null, '', `${pathname}${search}${hash}`)
+  } catch {
+    // Leave the URL untouched when the History API or location is unavailable.
+  }
+}
+
+function openSessionFromRoute(ctx: ClientContext, sessionId: SessionId): () => void {
+  let consumed = false
+  let cancelled = false
+  let fiber: { dispose?: () => unknown } | undefined
+  let disposeRequested = false
+  let fiberDisposed = false
+  const disposeFiber = (): void => {
+    if (fiber === undefined) {
+      disposeRequested = true
+      return
+    }
+    if (fiberDisposed) return
+    fiberDisposed = true
+    const handle = fiber
+    fiber = undefined
+    try { handle?.dispose?.() } catch {}
+  }
+  const cancel = (): void => {
+    cancelled = true
+    disposeFiber()
+  }
+  const tryOpen = (live: UiWorkspaceLike | undefined): boolean => {
+    if (consumed || cancelled || live === undefined) return false
+    if (isPwaAuthLost()) {
+      cancelled = true
+      disposeFiber()
+      return false
+    }
+    if (!isPhoneViewport()) return false
+    consumed = true
+    live.openSession(sessionId)
+    return true
+  }
+  if (tryOpen(ctx.get('uiWorkspace') as UiWorkspaceLike | undefined)) return cancel
+  try {
+    if (typeof ctx.inject === 'function') {
+      fiber = ctx.inject(['uiWorkspace'], (scoped) => {
+        if (consumed || cancelled) { disposeFiber(); return }
+        if (isPwaAuthLost()) { cancelled = true; disposeFiber(); return }
+        if (!isPhoneViewport()) { disposeFiber(); return }
+        if (!tryOpen(scoped.get('uiWorkspace') as UiWorkspaceLike | undefined)) return
+        disposeFiber()
+      }) as unknown as { dispose?: () => unknown } | undefined
+      if (fiber !== undefined && (consumed || cancelled || disposeRequested)) disposeFiber()
+    }
+  } catch {
+    // A host without uiWorkspace cannot route to a session.
+  }
+  return cancel
 }
 
 /**
@@ -590,17 +718,88 @@ export function apply(ctx: ClientContext): void {
   }, MobileDrawerFooter))
 
   ctx.effect(() => {
-    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return () => {}
-    const onNotificationClick = (event: Event): void => {
-      const detail = (event as CustomEvent<{ sessionId?: string | null; url?: string }>).detail
-      const sessionId = typeof detail?.sessionId === 'string' ? detail.sessionId.trim() : ''
-      if (!sessionId) return
-      const ui = ctx.get('uiWorkspace') as UiWorkspaceLike | undefined
-      if (ui !== undefined) ui.openSession(sessionId as SessionId)
+    const hasWindow = typeof window !== 'undefined'
+    if (!hasWindow || typeof window.matchMedia !== 'function') return () => {}
+    const query = window.matchMedia(PHONE_QUERY)
+    if (!query || typeof query.addEventListener !== 'function') return () => {}
+    let attached = false
+    let coldStartHandled = false
+    let authLostReached = false
+    const pendingCancels = new Set<() => void>()
+    const cancelPending = (): void => {
+      for (const cancel of pendingCancels) {
+        try { cancel() } catch {}
+      }
+      pendingCancels.clear()
     }
-    window.addEventListener('dsh-pwa:notification-click', onNotificationClick)
+    const routeSession = (sessionId: string): void => {
+      if (authLostReached || isPwaAuthLost()) return
+      const cancel = openSessionFromRoute(ctx, sessionId as SessionId)
+      const wrapped = (): void => {
+        pendingCancels.delete(wrapped)
+        cancel()
+      }
+      pendingCancels.add(wrapped)
+    }
+    const onNotificationClick = (event: Event): void => {
+      if (!isPhoneViewport() || authLostReached || isPwaAuthLost()) return
+      const bufferedSessionId = takeInjectedPendingNotificationSession()
+      const detail = (event as CustomEvent<{ sessionId?: string | null; url?: string }>).detail
+      const eventSessionId = typeof detail?.sessionId === 'string' ? detail.sessionId.trim() : ''
+      const sessionId = eventSessionId || bufferedSessionId
+      if (!sessionId) return
+      if (!isMobileHomeMounted()) setPendingNotificationSession(sessionId)
+      routeSession(sessionId)
+    }
+    const enable = (): void => {
+      if (attached) return
+      if (authLostReached || isPwaAuthLost()) return
+      attached = true
+      if (typeof window.addEventListener === 'function') {
+        window.addEventListener(NOTIFICATION_CLICK_EVENT, onNotificationClick)
+      }
+      const bufferedSessionId = takeInjectedPendingNotificationSession()
+      let coldStartSessionId = ''
+      if (!coldStartHandled) {
+        coldStartHandled = true
+        coldStartSessionId = readColdStartSessionId()
+      }
+      const sessionId = bufferedSessionId || coldStartSessionId
+      if (sessionId !== '') {
+        if (!isMobileHomeMounted()) setPendingNotificationSession(sessionId)
+        routeSession(sessionId)
+      }
+      if (coldStartSessionId !== '') removeSessionQueryParam()
+    }
+    const disable = (): void => {
+      if (!attached) return
+      attached = false
+      if (typeof window.removeEventListener === 'function') {
+        window.removeEventListener(NOTIFICATION_CLICK_EVENT, onNotificationClick)
+      }
+      cancelPending()
+      setPendingNotificationSession(null)
+    }
+    const onAuthLost = (): void => {
+      authLostReached = true
+      cancelPending()
+      setPendingNotificationSession(null)
+    }
+    const onChange = (event: MediaQueryListEvent): void => {
+      if (event.matches) enable()
+      else disable()
+    }
+    if (query.matches) enable()
+    query.addEventListener('change', onChange)
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('dsh-pwa:auth-lost', onAuthLost)
+    }
     return () => {
-      window.removeEventListener('dsh-pwa:notification-click', onNotificationClick)
+      try { query.removeEventListener('change', onChange) } catch {}
+      if (typeof window.removeEventListener === 'function') {
+        window.removeEventListener('dsh-pwa:auth-lost', onAuthLost)
+      }
+      disable()
     }
   }, 'dsh-mobile-nav: notification click session routing')
 

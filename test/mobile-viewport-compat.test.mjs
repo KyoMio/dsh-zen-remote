@@ -330,4 +330,3 @@ test('iPadOS 13+ Safari detection enables standalone viewport heal while skippin
   const macRes = runHealWith(ipadUa, 0)
   assert.deepEqual(macRes, { timers: 0, winListeners: 0, docListeners: 0 }, 'macOS desktop skips viewport heal')
 })
-
