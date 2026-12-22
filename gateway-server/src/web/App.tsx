@@ -140,7 +140,7 @@ function authErrorToKey(err: unknown): LocaleKey {
 const TOAST_TTL_MS = 2600;
 
 export function App() {
-  const state = useSyncExternalStore(store.subscribe, store.getState);
+  const state = useSyncExternalStore(store.subscribe, store.getState, store.getState);
 
   const [locale, setLocale] = useState<Locale>(readStoredLocale);
   const [theme, setTheme] = useState<Theme>(readStoredTheme);
@@ -838,10 +838,13 @@ export function App() {
 
   if (state.boot === 'loading') {
     return (
-      <div className="boot-splash" role="status" aria-live="polite">
+      <main className="boot-splash" aria-busy="true">
+        <h1 className="sr-only">{t('app.title')}</h1>
         <span className="dot warn" aria-hidden="true" />
-        <span className="sr-only">{t('app.loading')}</span>
-      </div>
+        <span className="sr-only" role="status" aria-live="polite">
+          {t('app.loading')}
+        </span>
+      </main>
     );
   }
 
@@ -949,7 +952,7 @@ export function App() {
           />
         ) : (
           <section className="empty-state">
-            <p className="empty-title">{t('network.emptyTitle')}</p>
+            <h1 className="empty-title">{t('network.emptyTitle')}</h1>
             <p className="empty-hint">{t('network.emptyHint')}</p>
             <button type="button" className="btn primary" disabled={quotaCreateBlocked} onClick={handleCreateNetworkOpen}>
               + {t('network.createNew')}

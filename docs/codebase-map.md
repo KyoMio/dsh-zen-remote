@@ -64,6 +64,7 @@
 | `src/upstream-token.ts` | 上游浏览器认证 token URL 解析：兼容 DSH 移除 `authenticatedUrl` 后的 `webserver/entry-url` 事件 |
 | `src/restart-fields.ts` / `src/restart-watcher.ts` | 需重启字段的指纹监测，变化即重载插件行 |
 | `src/client/**` → `lib/client.js` | 浏览器半边（经 `dsh.client` 发现）：app 外壳、slot、样式、设置区块（`src/client/settings/`）、配对向导（`src/client/wizard/GatewayWizard.tsx` 与 `src/client/wizard/PeerOAuthPairing.tsx` 全入口 OAuth 水合门控及瞬态保盘重试）、远程部件（`remote-*` / `Remote*`）、`src/client/effects/legacy-gateway-prompt.ts`（桌面门前挂载的旧版 `0.1.0` 网关一次性引导弹窗） |
+| `src/client/a11y/roving.tsx` | 客户端自定义复合控件共享键盘导航原语：`useRovingList`、`RadioGroup`、`RadioOption`、`TabList`、`TabPanel`（roving `tabIndex`、Arrow/Home/End 键与禁用项跳过） |
 | `src/client/DesktopOnboardingPill.tsx` | 桌面端首设 / 官方邀请迁移提示药丸入口（可关闭与暂缓，挂载到宿主侧栏底部操作槽位 `sidebar.footer.action`） |
 | `src/client/LiveRegion.tsx` | 共享 ARIA 实时区域原语（`FormError` / `StatusNotice` / `useAnnouncer`）：持久挂载 `role="alert"` 与 `role="status"` 容器、内联 `.sr-only` 样式保桌面 `>=1024px` 零全局样式副作用、重复同文案先清空后下一帧回填 |
 | `src/client/RemoteBadgeIcon.tsx` | 远程连接与共享状态共用的带角标地球图标（`dot` / `slash` / `warning` / `check` / `none` 五形，不单靠颜色区分状态，保持 `16x16` 避免挤压 `28x28` 顶栏槽位） |

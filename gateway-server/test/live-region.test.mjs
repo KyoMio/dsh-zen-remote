@@ -957,6 +957,6 @@ test('gateway global.css .sr-only rule includes top: 0 and left: 0, and App.tsx 
   assert.match(srOnlyMatch[1], /clip-path:\s*inset\(50%\);/);
 
   const appTsx = fs.readFileSync(path.join(WEB_DIR, 'App.tsx'), 'utf8');
-  assert.match(appTsx, /className="boot-splash"\s+role="status"\s+aria-live="polite"/);
-  assert.match(appTsx, /className="sr-only"\{?[^<]*t\('app\.loading'\)/);
+  assert.match(appTsx, /<main\s+className="boot-splash"\s+aria-busy="true">/);
+  assert.match(appTsx, /<span\s+className="sr-only"\s+role="status"\s+aria-live="polite">\s*\{t\('app\.loading'\)\}\s*<\/span>/);
 });

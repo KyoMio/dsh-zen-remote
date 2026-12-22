@@ -172,6 +172,16 @@ export function isViewportSunkBelowStatusBar(input: {
  * strict no-op — which is also why the fix cannot be regression-tested here
  * and has to be confirmed on the device.
  */
+/** True on iOS devices, including iPadOS 13+ Safari (Macintosh UA with multi-touch). */
+export function isIosDevice(
+  nav: Pick<Navigator, 'userAgent' | 'maxTouchPoints'> | undefined = typeof navigator !== 'undefined' ? navigator : undefined,
+): boolean {
+  if (nav === undefined) return false
+  const ua = nav.userAgent ?? ''
+  if (/iPad|iPhone|iPod/.test(ua)) return true
+  return /Macintosh/.test(ua) && typeof nav.maxTouchPoints === 'number' && nav.maxTouchPoints > 1
+}
+
 export function installViewportHeal(ctx: ClientContext): void {
   ctx.effect(() => {
     const standalone = window.matchMedia('(display-mode: standalone)').matches
@@ -181,7 +191,7 @@ export function installViewportHeal(ctx: ClientContext): void {
        app under viewport-fit=cover and does not hold on Android, where the
        navigation bar makes screen.height permanently larger than any viewport
        and every keyboard dismiss would trigger a pointless reflow. */
-    if (!standalone || !/iPad|iPhone|iPod/.test(navigator.userAgent)) return () => {}
+    if (!standalone || !isIosDevice(navigator)) return () => {}
 
     /* Ceiling = the tallest this session has seen, floored at the screen —
        the screen half matters because the shrink outlives a page reload, so a

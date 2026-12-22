@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { installPhoneChrome, isEditableFocusTarget, isViewportSunkBelowStatusBar as sunk } from '../src/client/effects/phone-chrome.ts'
+import { installPhoneChrome, installViewportHeal, isEditableFocusTarget, isIosDevice, isViewportSunkBelowStatusBar as sunk } from '../src/client/effects/phone-chrome.ts'
 import { composerLift, estimatedLift, keyboardLift as lift, safetyPad } from '../src/client/effects/keyboard-avoid.ts'
 import { KEYBOARD_DEFAULTS, parseClientConfig } from '../src/client/client-config.ts'
 import { COMPOSER_CSS } from '../src/client/styles/composer.css.ts'
@@ -452,4 +452,60 @@ test('KMN-35 non-standalone mobile viewport uses dynamic height and clips horizo
   assert.match(phoneBlock, /html:not\(\[data-lan-device="desktop"\]\)[\s\S]*?overflow-x:\s*hidden;/)
   assert.match(COMPOSER_CSS, /--dsh-composer-text-max-height:\s*clamp\(112px,\s*28dvh,\s*156px\)\s*!important;/)
   assert.match(COMPOSER_CSS, /padding-bottom:\s*clamp\(12px,\s*var\(--mnav-sab\),\s*20px\)\s*!important;/)
+})
+
+test('iPadOS 13+ Safari detection enables standalone viewport heal while skipping macOS desktop', (t) => {
+  const ipadUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15'
+  const iphoneUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1'
+
+  assert.equal(isIosDevice({ userAgent: iphoneUa, maxTouchPoints: 5 }), true)
+  assert.equal(isIosDevice({ userAgent: ipadUa, maxTouchPoints: 5 }), true)
+  assert.equal(isIosDevice({ userAgent: ipadUa, maxTouchPoints: 0 }), false)
+  assert.equal(isIosDevice({ userAgent: ipadUa, maxTouchPoints: 1 }), false)
+  assert.equal(isIosDevice({ userAgent: 'Mozilla/5.0 (Linux; Android 14)', maxTouchPoints: 5 }), false)
+
+  const runHealWith = (userAgent, maxTouchPoints) => {
+    const timers = []
+    const winListeners = []
+    const docListeners = []
+    const globals = {
+      window: {
+        matchMedia: () => ({ matches: true }),
+        innerHeight: 800,
+        screen: { height: 852 },
+        setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length },
+        clearTimeout: () => {},
+        addEventListener: (ev, fn) => winListeners.push({ ev, fn }),
+        removeEventListener: () => {},
+      },
+      navigator: { userAgent, maxTouchPoints, standalone: true },
+      document: {
+        visibilityState: 'visible',
+        querySelector: () => null,
+        addEventListener: (ev, fn) => docListeners.push({ ev, fn }),
+        removeEventListener: () => {},
+      },
+    }
+    const backups = Object.entries(globals).map(([k]) => [k, Object.getOwnPropertyDescriptor(globalThis, k)])
+    for (const [k, v] of Object.entries(globals)) {
+      Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true })
+    }
+    try {
+      let dispose
+      installViewportHeal({ effect: (start) => { dispose = start() } })
+      dispose()
+      return { timers: timers.length, winListeners: winListeners.length, docListeners: docListeners.length }
+    } finally {
+      for (const [k, desc] of backups) {
+        if (desc) Object.defineProperty(globalThis, k, desc)
+        else delete globalThis[k]
+      }
+    }
+  }
+
+  const ipadRes = runHealWith(ipadUa, 5)
+  assert.ok(ipadRes.timers > 0 && ipadRes.winListeners > 0 && ipadRes.docListeners > 0, 'iPadOS 13+ standalone installs viewport heal')
+
+  const macRes = runHealWith(ipadUa, 0)
+  assert.deepEqual(macRes, { timers: 0, winListeners: 0, docListeners: 0 }, 'macOS desktop skips viewport heal')
 })

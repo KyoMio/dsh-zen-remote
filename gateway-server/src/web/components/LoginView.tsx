@@ -37,6 +37,8 @@ export interface LoginViewProps {
   locale: Locale;
   onToggleTheme: () => void;
   onToggleLocale: () => void;
+  /** 独立渲染时输出 <main> 地标；外层已有 <main> 的嵌入模式传 false 输出 <div> */
+  asMain?: boolean;
 }
 
 /**
@@ -193,6 +195,7 @@ export function LoginView(props: LoginViewProps) {
     locale,
     onToggleTheme,
     onToggleLocale,
+    asMain = true,
   } = props;
 
   const signupAllowed = meta.allowSignup === true;
@@ -347,8 +350,10 @@ export function LoginView(props: LoginViewProps) {
     </div>
   ) : null;
 
+  const ContentRoot = asMain ? 'main' : 'div';
+
   return (
-    <div className="login-view">
+    <ContentRoot className="login-view">
       {/* 登录前右上角轻控件：语言 + 主题，与主界面共用同一份状态（GC-8） */}
       <div style={{ position: 'fixed', top: 16, right: 16, zIndex: 10, display: 'flex', gap: 8 }}>
         <button
@@ -378,7 +383,7 @@ export function LoginView(props: LoginViewProps) {
       <div className="login-card">
         <div className="login-brand">
           <BrandMark size={36} />
-          <span className="login-brand-title">{t('app.title')}</span>
+          <h1 className="login-brand-title">{t('app.title')}</h1>
         </div>
 
         <StatusNotice className="login-hint">{resetDone ? t('auth.resetDone') : null}</StatusNotice>
@@ -386,9 +391,9 @@ export function LoginView(props: LoginViewProps) {
         {forgot ? (
           <form onSubmit={(e) => void handleSubmit(e)}>
             <div style={{ marginBottom: 12 }}>
-              <p className="section-title" style={{ margin: 0 }}>
+              <h2 className="section-title" style={{ margin: 0 }}>
                 {t('auth.forgotTitle')}
-              </p>
+              </h2>
               <p className="login-hint" style={{ margin: '4px 0 0' }}>
                 {t('auth.forgotHint')}
               </p>
@@ -424,7 +429,7 @@ export function LoginView(props: LoginViewProps) {
                   role="tab"
                   id="login-tab-login"
                   aria-selected={mode === 'login'}
-                  aria-controls="login-panel-login"
+                  aria-controls={mode === 'login' ? 'login-panel-login' : undefined}
                   tabIndex={mode === 'login' ? 0 : -1}
                   className="tab"
                   onClick={() => switchTab('login')}
@@ -436,7 +441,7 @@ export function LoginView(props: LoginViewProps) {
                   role="tab"
                   id="login-tab-signup"
                   aria-selected={mode === 'signup'}
-                  aria-controls="login-panel-signup"
+                  aria-controls={mode === 'signup' ? 'login-panel-signup' : undefined}
                   tabIndex={mode === 'signup' ? 0 : -1}
                   className="tab"
                   onClick={() => switchTab('signup')}
@@ -518,6 +523,6 @@ export function LoginView(props: LoginViewProps) {
           </form>
         )}
       </div>
-    </div>
+    </ContentRoot>
   );
 }

@@ -112,7 +112,54 @@ export type MobileHomeProps =
     reconnectHost?: () => void
   }
 
-const PHONE_QUERY = '(max-width: 767px)'
+export const PHONE_QUERY = '(max-width: 767px)'
+export const NOTIFICATION_CLICK_EVENT = 'dsh-pwa:notification-click'
+
+let pendingNotificationSession: string | null = null
+let mountedMobileHomes = 0
+let authLostObserved = false
+
+export function setPendingNotificationSession(sessionId: string | null): void {
+  pendingNotificationSession = typeof sessionId === 'string' && sessionId.trim() !== ''
+    ? sessionId.trim()
+    : null
+}
+
+export function consumePendingNotificationSession(): string | null {
+  const sessionId = pendingNotificationSession
+  pendingNotificationSession = null
+  return sessionId
+}
+
+export function markMobileHomeMounted(): () => void {
+  mountedMobileHomes += 1
+  return () => {
+    mountedMobileHomes = Math.max(0, mountedMobileHomes - 1)
+  }
+}
+
+export function isMobileHomeMounted(): boolean {
+  return mountedMobileHomes > 0
+}
+
+export function isPhoneViewport(): boolean {
+  try {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+    return window.matchMedia(PHONE_QUERY).matches
+  } catch {
+    return false
+  }
+}
+
+function isPwaAuthLost(): boolean {
+  if (authLostObserved) return true
+  try {
+    if (typeof window === 'undefined') return false
+    return (window as { __DSH_PWA__?: { authLost?: unknown } }).__DSH_PWA__?.authLost === true
+  } catch {
+    return false
+  }
+}
 
 /**
  * Peer cold start can deliver the local workspace baseline before the remote
@@ -637,7 +684,10 @@ export function MobileHome({
   const remoteStatusView = useRemoteWorkspaceStatusView(phone && needsRemoteWorkspaceStatus)
 
   useEffect(() => {
-    if (!phone) return
+    if (!phone) {
+      consumePendingNotificationSession()
+      return
+    }
     if (!selectedWorkspaceMissing) {
       if (remoteGraceExpiredFor !== null) setRemoteGraceExpiredFor(null)
       return
@@ -814,13 +864,53 @@ export function MobileHome({
   // `show('home')` fallback covers a session view that was somehow entered
   // without a layer (a restored session, a host that blocks pushState).
   useEffect(() => {
+    if (!phone) return
+    const showSessionView = (): void => {
+      if (!phone || !isPhoneViewport() || isPwaAuthLost()) return
+      setSheet(null)
+      actions.show('session')
+      if (!hasLayer(SESSION_LAYER)) {
+        pushLayer({ id: SESSION_LAYER, close: () => actions.show('home') })
+      }
+    }
+    const pendingSessionId = isPhoneViewport() && !isPwaAuthLost() ? consumePendingNotificationSession() : null
+    if (pendingSessionId !== null) showSessionView()
     const onGoHome = (): void => {
       if (hasLayer(SESSION_LAYER)) popLayer(SESSION_LAYER)
       else actions.show('home')
     }
+    const onNotificationClick = (event: Event): void => {
+      if (!phone || !isPhoneViewport() || isPwaAuthLost()) return
+      const detail = (event as CustomEvent<{ sessionId?: string | null }>).detail
+      const sessionId = typeof detail?.sessionId === 'string' ? detail.sessionId.trim() : ''
+      if (!sessionId) return
+      consumePendingNotificationSession()
+      showSessionView()
+    }
     window.addEventListener(GO_HOME_EVENT, onGoHome)
-    return () => window.removeEventListener(GO_HOME_EVENT, onGoHome)
-  }, [actions])
+    window.addEventListener(NOTIFICATION_CLICK_EVENT, onNotificationClick)
+    const releaseMounted = markMobileHomeMounted()
+    return () => {
+      releaseMounted()
+      window.removeEventListener(GO_HOME_EVENT, onGoHome)
+      window.removeEventListener(NOTIFICATION_CLICK_EVENT, onNotificationClick)
+    }
+  }, [actions, phone])
+
+  useEffect(() => {
+    const onAuthLost = (): void => {
+      authLostObserved = true
+      consumePendingNotificationSession()
+    }
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('dsh-pwa:auth-lost', onAuthLost)
+    }
+    return () => {
+      if (typeof window.removeEventListener === 'function') {
+        window.removeEventListener('dsh-pwa:auth-lost', onAuthLost)
+      }
+    }
+  }, [])
 
   // Mirror the current phone view onto the AppFrame element itself so CSS inside
   // the main column (session header hide + fade strip gate) can key off a direct
@@ -1018,6 +1108,7 @@ export function MobileHome({
     ? detectPwaInstallPlatform(
         typeof navigator !== 'undefined' ? navigator.userAgent : '',
         hasDeferredInstallPrompt,
+        typeof navigator !== 'undefined' ? navigator.maxTouchPoints : 0,
       )
     : 'other-mobile'
   const offerCopyLink = showPwaInstallGuide && shouldOfferCopyLink(installPlatform)

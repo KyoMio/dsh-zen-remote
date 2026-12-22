@@ -29,6 +29,7 @@ export function RelayProbeChips({ t, values, recommended, selected, onSelect, bu
         <button
           type="button"
           className="zr-wizard-relayChipBtn"
+          aria-pressed={selected == null}
           data-selected={selected == null ? 'true' : undefined}
           disabled={busy}
           onClick={() => onSelect(null)}
@@ -41,6 +42,7 @@ export function RelayProbeChips({ t, values, recommended, selected, onSelect, bu
           <button
             type="button"
             className="zr-wizard-relayChipBtn"
+            aria-pressed={selected === relayId}
             data-selected={selected === relayId ? 'true' : undefined}
             data-recommended={recommended === relayId ? 'true' : undefined}
             title={name ? `${name} (${relayId})` : relayId}
