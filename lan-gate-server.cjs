@@ -29,6 +29,25 @@
  */
 
 const INITIAL_PPID = process.ppid
+// CP4: a parent that dies without a SIGTERM (crash, kill -9) would leave this
+// child holding the port forever as an orphan. Every 5s the parent must still
+// exist — reparented to pid 1 or a subreaper (ppid changed from INITIAL_PPID),
+// or un-signalable for any reason other than EPERM (which means "exists, not
+// ours"), means it is gone: shut down. An invalid initial ppid (0/negative/NaN)
+// is never probed and never reported as gone.
+function checkParentGone(opts) {
+  var o = opts || {}
+  var initialPpid = o.initialPpid === undefined ? INITIAL_PPID : o.initialPpid
+  var currentPpid = o.currentPpid === undefined ? process.ppid : o.currentPpid
+  var kill = typeof o.kill === 'function' ? o.kill : function (pid, sig) { return process.kill(pid, sig) }
+  if (!(initialPpid > 0)) return false
+  if (currentPpid === 1 || currentPpid !== initialPpid) return true
+  try { kill(initialPpid, 0); return false } catch (e) { return !e || e.code !== 'EPERM' }
+}
+if (require.main !== module) {
+  module.exports = { checkParentGone: checkParentGone }
+  return
+}
 const os = require('node:os')
 const crypto = require('node:crypto')
 const http = require('node:http')
@@ -4672,15 +4691,7 @@ var sweep = setInterval(function () {
   if (lastSeenDirty) { lastSeenDirty = false; saveState() }
 }, 3000)
 function shutdown() { clearInterval(sweep); if (lastSeenDirty) saveState(); removeRuntimePort(); try { server.close() } catch (e) {} try { if (hostedTcpServer) hostedTcpServer.close() } catch (e) {} try { if (hostedTlsServer) hostedTlsServer.close() } catch (e) {} process.exit(0) }
-// CP4: a parent that dies without a SIGTERM (crash, kill -9) would leave this
-// child holding the port forever as an orphan. Every 5s the parent must still
-// exist — reparented to pid 1 or a subreaper (ppid changed from INITIAL_PPID),
-// or un-signalable for any reason other than EPERM (which means "exists, not
-// ours"), means it is gone: shut down.
-function parentGone() {
-  if (process.ppid === 1 || process.ppid !== INITIAL_PPID) return true
-  try { process.kill(INITIAL_PPID, 0); return false } catch (e) { return !e || e.code !== 'EPERM' }
-}
+function parentGone() { return checkParentGone({}) }
 var parentCheck = setInterval(function () { if (parentGone()) { console.log('[lan-gate] parent process is gone, exiting'); shutdown() } }, Number(process.env.LAN_GATE_ORPHAN_CHECK_MS) || 5000)
 if (typeof parentCheck.unref === 'function') parentCheck.unref()
 process.on('SIGTERM', shutdown)
