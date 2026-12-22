@@ -736,7 +736,15 @@ function isNonPublicIp(rawIp) {
     if (!g) return true
     var zeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0
     if (zeroPrefix && g[5] === 0) return true // ::, ::1, and ::/96
-    if (zeroPrefix && g[5] === 0xffff) return true // ::ffff:0:0/96 IPv4-mapped
+    if (zeroPrefix && g[5] === 0xffff) {
+      var mappedV4 = ((g[6] >> 8) & 0xff) + '.' + (g[6] & 0xff) + '.' + ((g[7] >> 8) & 0xff) + '.' + (g[7] & 0xff)
+      return isNonPublicIpv4(mappedV4) // ::ffff:0:0/96 IPv4-mapped
+    }
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+      var nat64V4 = ((g[6] >> 8) & 0xff) + '.' + (g[6] & 0xff) + '.' + ((g[7] >> 8) & 0xff) + '.' + (g[7] & 0xff)
+      return isNonPublicIpv4(nat64V4) // 64:ff9b::/96 NAT64 well-known prefix
+    }
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) return true // 64:ff9b:1::/48 local-use NAT64
     if ((g[0] & 0xfe00) === 0xfc00) return true // fc00::/7
     if ((g[0] & 0xffc0) === 0xfe80) return true // fe80::/10
     if ((g[0] & 0xff00) === 0xff00) return true // ff00::/8
@@ -2391,17 +2399,20 @@ function pushSubscribeHandler(req, res, device) {
     var isNew = !state.pushSubscriptions[device.id]
     if (isNew && Object.keys(state.pushSubscriptions).length >= MAX_PUSH_SUBSCRIPTIONS) { json(req, res, 429, { ok: false, reason: 'too-many-subscriptions' }); return }
     function commitSubscription() {
+      if (res.writableEnded || res.destroyed) return
+      if (!state.devices[device.id] || state.devices[device.id] !== device) { json(req, res, 401, { ok: false, reason: 'unpaired' }); return }
       var stillNew = !state.pushSubscriptions[device.id]
       if (stillNew && Object.keys(state.pushSubscriptions).length >= MAX_PUSH_SUBSCRIPTIONS) { json(req, res, 429, { ok: false, reason: 'too-many-subscriptions' }); return }
       state.pushSubscriptions[device.id] = { endpoint: sub.endpoint, keys: sub.keys || {}, at: Date.now(), ua: String(req.headers['user-agent'] || '').slice(0, 160) }
       saveState()
       json(req, res, 200, { ok: true })
     }
-    if (check.allowHttpLoopback) {
+    if (check.allowHttpLoopback || net.isIP(check.host)) {
       commitSubscription()
       return
     }
     resolvePublicPushHost(check.host, function (dnsErr) {
+      if (res.writableEnded || res.destroyed) return
       if (dnsErr) { json(req, res, 400, { ok: false, reason: 'bad-subscription' }); return }
       commitSubscription()
     })

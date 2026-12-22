@@ -1321,6 +1321,11 @@ test('WebPush SSRF: rejects non-public endpoints at subscribe time and fails clo
       'https://127.0.0.1:' + probePort + '/internal-health-check',
       'https://[::1]/push',
       'https://[::ffff:127.0.0.1]/push',
+      'https://[::ffff:10.0.0.1]/push',
+      'https://[::ffff:169.254.169.254]/push',
+      'https://[64:ff9b::127.0.0.1]/push',
+      'https://[64:ff9b::169.254.169.254]/push',
+      'https://[64:ff9b:1::93.184.216.34]/push',
       'https://[::]/push',
       'https://[fc00::1]/push',
       'https://[fe80::1]/push',
@@ -1354,6 +1359,21 @@ test('WebPush SSRF: rejects non-public endpoints at subscribe time and fails clo
     assert.strictEqual(sendAfterBlocked.status, 200)
     assert.deepStrictEqual(JSON.parse(sendAfterBlocked.body), { ok: true, sent: 0, failed: 0 })
     assert.strictEqual(probeConnections, 0, 'blocked subscriptions must initiate zero outbound connections')
+
+    // Public IPv4-mapped IPv6 and public NAT64 endpoints remain allowed at subscribe time.
+    for (const allowedEndpoint of [
+      'https://[::ffff:93.184.216.34]/push',
+      'https://[64:ff9b::93.184.216.34]/push',
+    ]) {
+      const okRes = await request(port, {
+        method: 'POST',
+        path: '/pwa/push/subscribe',
+        headers: { ...REMOTE_HEADERS, cookie },
+        body: { subscription: { endpoint: allowedEndpoint, keys } },
+      })
+      assert.strictEqual(okRes.status, 200, 'must allow public ' + allowedEndpoint)
+      assert.deepStrictEqual(JSON.parse(okRes.body), { ok: true }, allowedEndpoint)
+    }
 
     // Pre-existing non-public subscription persisted before this fix must also fail closed inside deliverPush.
     const statusBefore = JSON.parse((await request(port, { path: '/lan-gate/status' })).body)
