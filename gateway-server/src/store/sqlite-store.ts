@@ -56,6 +56,7 @@ import type {
   MemberRecord,
   MemberStatus,
   NatType,
+  NetworkMemberStats,
   NetworkPatch,
   NetworkRecord,
   PwaMemberLookup,
@@ -897,6 +898,63 @@ export class SqliteStore implements GatewayStore {
       .prepare('SELECT relay_bytes FROM monthly_relay_usage WHERE user_id = ? AND year_month = ?')
       .get(userId, yearMonth) as Row | undefined;
     return row === undefined ? 0 : toNum(row.relay_bytes);
+  }
+
+  async listMonthlyRelayUsage(yearMonth: string): Promise<Map<string, number>> {
+    const rows = this.db
+      .prepare('SELECT user_id, relay_bytes FROM monthly_relay_usage WHERE year_month = ?')
+      .all(yearMonth) as Row[];
+    const usage = new Map<string, number>();
+    for (const row of rows) {
+      usage.set(str(row.user_id), toNum(row.relay_bytes));
+    }
+    return usage;
+  }
+
+  async countNetworksByOwner(): Promise<Map<string, number>> {
+    const rows = this.db
+      .prepare('SELECT owner_id, COUNT(*) AS count FROM networks GROUP BY owner_id')
+      .all() as Row[];
+    const counts = new Map<string, number>();
+    for (const row of rows) {
+      counts.set(str(row.owner_id), toNum(row.count));
+    }
+    return counts;
+  }
+
+  async sumCumulativeRelayBytes(): Promise<number> {
+    const row = this.db
+      .prepare('SELECT COALESCE(SUM(cumulative_relay_bytes), 0) AS total FROM network_members')
+      .get() as Row | undefined;
+    return row === undefined ? 0 : toNum(row.total);
+  }
+
+  async countNetworkMemberStats(networkIds: ReadonlyArray<string>): Promise<Map<string, NetworkMemberStats>> {
+    const stats = new Map<string, NetworkMemberStats>();
+    if (networkIds.length === 0) return stats;
+    const uniqueIds = [...new Set(networkIds)];
+    const chunkSize = 500;
+    for (let offset = 0; offset < uniqueIds.length; offset += chunkSize) {
+      const chunk = uniqueIds.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(
+          `SELECT network_id,
+            COALESCE(SUM(CASE WHEN status IN (${OCCUPYING_SQL}) THEN 1 ELSE 0 END), 0) AS total_devices,
+            COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count
+           FROM network_members
+           WHERE network_id IN (${placeholders})
+           GROUP BY network_id`,
+        )
+        .all(...chunk) as Row[];
+      for (const row of rows) {
+        stats.set(str(row.network_id), {
+          totalDevices: toNum(row.total_devices),
+          pendingCount: toNum(row.pending_count),
+        });
+      }
+    }
+    return stats;
   }
 
   async reserveRelayLease(input: RelayLeaseRequest, nowMs = Date.now()): Promise<RelayLease | null> {

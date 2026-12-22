@@ -4628,4 +4628,70 @@ describe('Slice 2 PeerWsHub live advancedTuning & peerTuning broadcast', () => {
       await store.close();
     }
   });
+
+  test('PeerRateLimiter.snapshotAllNetworkRates matches liveRelayKbpsByNetwork across networks and window pruning', () => {
+    let now = 10_000;
+    const limiter = new PeerRateLimiter({ windowMs: 5000, now: () => now });
+    assert.equal(limiter.snapshotAllNetworkRates().size, 0);
+
+    assert.equal(limiter.tryRelay({ networkId: 'net-a', nodeId: 'n1', peerNodeId: 'n2' }, 2048, 1024), true);
+    now += 1000;
+    assert.equal(limiter.tryRelay({ networkId: 'net-a', nodeId: 'n2', peerNodeId: 'n1' }, 3072, 1024), true);
+    assert.equal(limiter.tryRelay({ networkId: 'net-b', nodeId: 'n3', peerNodeId: 'n4' }, 5120, 1024), true);
+
+    const snap1 = limiter.snapshotAllNetworkRates();
+    assert.equal(snap1.size, 2);
+    assert.equal(snap1.get('net-a'), limiter.liveRelayKbpsByNetwork('net-a'));
+    assert.equal(snap1.get('net-b'), limiter.liveRelayKbpsByNetwork('net-b'));
+
+    // Advance past the first event (at 10_000) so only the 11_000 events remain
+    now = 15_000;
+    const snap2 = limiter.snapshotAllNetworkRates();
+    assert.equal(snap2.get('net-a'), limiter.liveRelayKbpsByNetwork('net-a'));
+    assert.equal(snap2.get('net-b'), limiter.liveRelayKbpsByNetwork('net-b'));
+
+    // Advance past all events
+    now = 20_000;
+    assert.equal(limiter.snapshotAllNetworkRates().size, 0);
+  });
+
+  test('PeerWsHub.snapshotRuntimeStats matches getOnlineCountByUser, getRelayKbpsByUser, and getTotalLiveRelayKbps', async () => {
+    const store = new SqliteStore();
+    const masterKey = deriveMasterKeyFromSecret('runtime-snapshot-test');
+    let now = 50_000;
+    const hub = new PeerWsHub({ store, masterKey, now: () => now, rateTickMs: null, flushMs: null });
+    try {
+      const stubWs = { terminate() {} };
+      hub.conns.set('net-1', new Map([
+        ['node-a', { ownerId: 'user-1', state: 'authorized', ws: stubWs }],
+        ['node-b', { ownerId: 'user-1', state: 'authorized', ws: stubWs }],
+      ]));
+      hub.conns.set('net-2', new Map([
+        ['node-c', { ownerId: 'user-1', state: 'authorized', ws: stubWs }],
+      ]));
+      hub.conns.set('net-3', new Map([
+        ['node-d', { ownerId: 'user-2', state: 'authorized', ws: stubWs }],
+      ]));
+
+      hub.limiter.tryRelay({ networkId: 'net-1', nodeId: 'node-a', peerNodeId: 'node-b' }, 10_240, 10_000);
+      hub.limiter.tryRelay({ networkId: 'net-2', nodeId: 'node-c', peerNodeId: 'node-x' }, 5_120, 10_000);
+      hub.limiter.tryRelay({ networkId: 'net-3', nodeId: 'node-d', peerNodeId: 'node-y' }, 20_480, 10_000);
+      // Traffic for a network with no active connections should not be attributed to any connected user or totalLiveRelayKbps
+      hub.limiter.tryRelay({ networkId: 'net-offline', nodeId: 'node-z', peerNodeId: 'node-w' }, 4_096, 10_000);
+
+      const snapshot = hub.snapshotRuntimeStats();
+      assert.equal(snapshot.totalOnlineDevices, 4);
+      assert.equal(snapshot.totalLiveRelayKbps, hub.getTotalLiveRelayKbps());
+      for (const userId of ['user-1', 'user-2', 'user-3']) {
+        assert.equal(snapshot.onlineByUser.get(userId) ?? 0, hub.getOnlineCountByUser(userId));
+        assert.equal(snapshot.relayKbpsByUser.get(userId) ?? 0, hub.getRelayKbpsByUser(userId));
+      }
+      assert.equal(snapshot.onlineByUser.get('user-1'), 3);
+      assert.equal(snapshot.onlineByUser.get('user-2'), 1);
+      assert.ok(snapshot.totalLiveRelayKbps > 0);
+    } finally {
+      await hub.close();
+      await store.close();
+    }
+  });
 });

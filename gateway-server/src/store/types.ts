@@ -754,6 +754,12 @@ export interface PublicNetworkSummary {
   admissionMode: AdmissionMode;
 }
 
+/** 单个虚拟网络的成员计数摘要（占席数 + 待审批数） */
+export interface NetworkMemberStats {
+  totalDevices: number;
+  pendingCount: number;
+}
+
 export interface GatewayStore {
   // 系统动态设置（基础 4 键：HTTP 响应只见这 4 个键，修改配额键时同事务双向同步当前默认组）
   getSettings(): Promise<SystemSettings>;
@@ -806,6 +812,8 @@ export interface GatewayStore {
 
   /** 用户在指定 UTC 年月（YYYY-MM）已累计的中转字节；无行返回 0 */
   getMonthlyRelayUsage(userId: string, yearMonth: string): Promise<number>;
+  /** 批量读取指定 UTC 年月（YYYY-MM）全部用户的中转字节映射（无行者不在 Map 中） */
+  listMonthlyRelayUsage(yearMonth: string): Promise<Map<string, number>>;
 
   reserveRelayLease(input: RelayLeaseRequest, nowMs?: number): Promise<RelayLease | null>;
   settleRelayBatch(input: RelayUsageBatch): Promise<RelayUsageBatch>;
@@ -839,6 +847,8 @@ export interface GatewayStore {
    */
   createNetwork(input: CreateNetworkInput): Promise<NetworkRecord>;
   listNetworksByOwner(ownerId: string): Promise<NetworkRecord[]>;
+  /** 按属主聚合统计每个用户拥有的网络数（无网络者不在 Map 中） */
+  countNetworksByOwner(): Promise<Map<string, number>>;
   /** 活跃账号名下的网络公开摘要（供节点端按网关地址发现并申请人工审批入网） */
   listPublicNetworks(): Promise<PublicNetworkSummary[]>;
   getNetwork(id: string): Promise<NetworkRecord | null>;
@@ -859,6 +869,10 @@ export interface GatewayStore {
   updateMemberProfile(networkId: string, nodeId: string, patch: MemberProfilePatch): Promise<MemberRecord>;
   removeMember(networkId: string, nodeId: string): Promise<void>;
   listMembers(networkId: string): Promise<MemberRecord[]>;
+  /** 汇总全库 network_members 的累计中转字节总数 */
+  sumCumulativeRelayBytes(): Promise<number>;
+  /** 批量按 networkId 统计占席成员数（SEAT_OCCUPYING_STATUSES）与待审批数（pending）；空列表直接返回空 Map */
+  countNetworkMemberStats(networkIds: ReadonlyArray<string>): Promise<Map<string, NetworkMemberStats>>;
   findMemberByPwaLabel(label: string): Promise<PwaMemberLookup | null>;
   findMemberByHostedRouteId(routeId: string): Promise<PwaMemberLookup | null>;
   /** 批量累加中继字节并更新 lastIp / natType / lastSeenAt */

@@ -1217,4 +1217,23 @@ function runTestChild(mode, schema, deadlineMs) {
     await store.updateExtendedSettings({ autoUpdateEnabled: true });
     assert.equal((await store.getExtendedSettings()).autoUpdateEnabled, true);
   });
+
+  test('PgStore batch aggregates: sumCumulativeRelayBytes, countNetworkMemberStats, countNetworksByOwner, listMonthlyRelayUsage', { timeout: 30_000 }, async () => {
+    const emptyStats = await store.countNetworkMemberStats([]);
+    assert.equal(emptyStats.size, 0);
+
+    const sumBefore = await store.sumCumulativeRelayBytes();
+    assert.ok(sumBefore >= 357, `expected cumulative relay bytes >= 357, got ${sumBefore}`);
+
+    const ownerCounts = await store.countNetworksByOwner();
+    assert.ok((ownerCounts.get(net.ownerId) ?? 0) >= 1);
+
+    const memberStats = await store.countNetworkMemberStats([net.id, 'non-existent-net']);
+    assert.deepEqual(memberStats.get(net.id), { totalDevices: 2, pendingCount: 0 });
+    assert.equal(memberStats.get('non-existent-net'), undefined);
+
+    const ym = new Date().toISOString().slice(0, 7);
+    const usage = await store.listMonthlyRelayUsage(ym);
+    assert.ok((usage.get(net.ownerId) ?? 0) >= 357);
+  });
 });

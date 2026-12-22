@@ -2008,3 +2008,107 @@ describe('Slice 1 advancedTuning store persistence & validation', () => {
     }
   });
 });
+
+describe('GatewayStore batch aggregate methods', () => {
+  test('SqliteStore sumCumulativeRelayBytes, countNetworkMemberStats, countNetworksByOwner, listMonthlyRelayUsage', async () => {
+    const store = new SqliteStore({ seed: { allowSignup: false, maxNetworksPerUser: 10, defaultMaxPeers: 16, relayRateKbps: 4096 } });
+    try {
+      assert.equal(await store.sumCumulativeRelayBytes(), 0);
+      assert.equal((await store.countNetworksByOwner()).size, 0);
+      assert.equal((await store.countNetworkMemberStats([])).size, 0);
+      assert.equal((await store.listMonthlyRelayUsage('2026-12')).size, 0);
+
+      const u1 = await store.createUser({ email: 'agg-u1@local', passwordHash: TENANT_HASH, role: 'user' });
+      const u2 = await store.createUser({ email: 'agg-u2@local', passwordHash: TENANT_HASH, role: 'user' });
+      const u3 = await store.createUser({ email: 'agg-u3@local', passwordHash: TENANT_HASH, role: 'user' });
+
+      const n1 = await store.createNetwork({ ownerId: u1.id, name: 'n1', admissionMode: 'both', joinKeyEnc: 'k1', maxPeers: 8 });
+      const n2 = await store.createNetwork({ ownerId: u1.id, name: 'n2', admissionMode: 'both', joinKeyEnc: 'k2', maxPeers: 8 });
+      const n3 = await store.createNetwork({ ownerId: u2.id, name: 'n3', admissionMode: 'both', joinKeyEnc: 'k3', maxPeers: 8 });
+
+      // n1: 1 authorized, 1 paused, 1 mismatch, 2 pending, 1 revoked -> totalDevices=3, pendingCount=2
+      await store.upsertMemberJoinAttempt({ networkId: n1.id, nodeId: 'auth1', publicKeyHex: 'aa'.repeat(32), joinKeyMatched: true, verifiedJoinKeyEnc: 'k1' });
+      await store.upsertMemberJoinAttempt({ networkId: n1.id, nodeId: 'paus1', publicKeyHex: 'bb'.repeat(32), joinKeyMatched: true, verifiedJoinKeyEnc: 'k1' });
+      await store.transitionMemberStatus(n1.id, 'paus1', 'pause');
+      await store.upsertMemberJoinAttempt({ networkId: n1.id, nodeId: 'mism1', publicKeyHex: 'cc'.repeat(32), joinKeyMatched: true, verifiedJoinKeyEnc: 'k1' });
+      await store.upsertMemberJoinAttempt({ networkId: n1.id, nodeId: 'mism1', publicKeyHex: 'cd'.repeat(32), joinKeyMatched: true, verifiedJoinKeyEnc: 'k1' });
+      await store.upsertMemberJoinAttempt({ networkId: n1.id, nodeId: 'pend1', publicKeyHex: 'dd'.repeat(32), joinKeyMatched: false });
+      await store.upsertMemberJoinAttempt({ networkId: n1.id, nodeId: 'pend2', publicKeyHex: 'de'.repeat(32), joinKeyMatched: false });
+      await store.upsertMemberJoinAttempt({ networkId: n1.id, nodeId: 'revk1', publicKeyHex: 'ee'.repeat(32), joinKeyMatched: false });
+      await store.transitionMemberStatus(n1.id, 'revk1', 'reject');
+
+      // n2: 0 members
+      // n3: 1 authorized
+      await store.upsertMemberJoinAttempt({ networkId: n3.id, nodeId: 'auth3', publicKeyHex: 'ff'.repeat(32), joinKeyMatched: true, verifiedJoinKeyEnc: 'k3' });
+
+      await store.flushMemberTelemetry([
+        { networkId: n1.id, nodeId: 'auth1', relayBytesDelta: 1500, lastSeenAt: '2026-12-10T00:00:00.000Z' },
+        { networkId: n1.id, nodeId: 'paus1', relayBytesDelta: 500, lastSeenAt: '2026-12-11T00:00:00.000Z' },
+        { networkId: n3.id, nodeId: 'auth3', relayBytesDelta: 3000, lastSeenAt: '2026-12-12T00:00:00.000Z' },
+        { networkId: n3.id, nodeId: 'auth3', relayBytesDelta: 700, lastSeenAt: '2026-11-12T00:00:00.000Z' },
+      ]);
+
+      assert.equal(await store.sumCumulativeRelayBytes(), 5700);
+
+      const ownerCounts = await store.countNetworksByOwner();
+      assert.equal(ownerCounts.get(u1.id), 2);
+      assert.equal(ownerCounts.get(u2.id), 1);
+      assert.equal(ownerCounts.get(u3.id), undefined);
+
+      const memberStats = await store.countNetworkMemberStats([n1.id, n2.id, n3.id, n1.id]);
+      assert.deepEqual(memberStats.get(n1.id), { totalDevices: 3, pendingCount: 2 });
+      assert.equal(memberStats.get(n2.id), undefined);
+      assert.deepEqual(memberStats.get(n3.id), { totalDevices: 1, pendingCount: 0 });
+
+      const decUsage = await store.listMonthlyRelayUsage('2026-12');
+      assert.equal(decUsage.get(u1.id), 2000);
+      assert.equal(decUsage.get(u2.id), 3000);
+      assert.equal(decUsage.get(u3.id), undefined);
+
+      const novUsage = await store.listMonthlyRelayUsage('2026-11');
+      assert.equal(novUsage.get(u1.id), undefined);
+      assert.equal(novUsage.get(u2.id), 700);
+    } finally {
+      await store.close();
+    }
+  });
+
+  test('PgStore batch aggregate SQL contracts, empty-list short-circuit, and numeric parsing', async () => {
+    const calls = [];
+    const store = new PgStore(async (sql, params = []) => {
+      calls.push({ sql, params });
+      if (sql.includes('SUM(cumulative_relay_bytes)')) {
+        return { rows: [{ total: '9876543210' }] };
+      }
+      if (sql.includes('FROM networks GROUP BY owner_id')) {
+        return { rows: [{ owner_id: 'u1', count: '3' }, { owner_id: 'u2', count: '1' }] };
+      }
+      if (sql.includes('FROM monthly_relay_usage WHERE year_month = $1')) {
+        return { rows: [{ user_id: 'u1', relay_bytes: '4096' }] };
+      }
+      if (sql.includes('WHERE network_id = ANY($1::text[])')) {
+        return { rows: [{ network_id: 'n1', total_devices: '4', pending_count: '2' }] };
+      }
+      return { rows: [] };
+    });
+
+    assert.equal(await store.sumCumulativeRelayBytes(), 9876543210);
+    const ownerCounts = await store.countNetworksByOwner();
+    assert.equal(ownerCounts.get('u1'), 3);
+    assert.equal(ownerCounts.get('u2'), 1);
+
+    const usage = await store.listMonthlyRelayUsage('2026-12');
+    assert.equal(usage.get('u1'), 4096);
+
+    const callsBeforeEmpty = calls.length;
+    const emptyStats = await store.countNetworkMemberStats([]);
+    assert.equal(emptyStats.size, 0);
+    assert.equal(calls.length, callsBeforeEmpty, 'empty networkIds must not execute SQL');
+
+    const stats = await store.countNetworkMemberStats(['n1', 'n2', 'n1']);
+    assert.deepEqual(stats.get('n1'), { totalDevices: 4, pendingCount: 2 });
+    assert.equal(stats.get('n2'), undefined);
+    const lastCall = calls.at(-1);
+    assert.deepEqual(lastCall.params, [['n1', 'n2']], 'duplicate networkIds are deduplicated');
+  });
+});
