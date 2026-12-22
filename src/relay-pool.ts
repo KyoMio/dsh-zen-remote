@@ -478,14 +478,23 @@ export function createRelayPool(options: RelayPoolOptions): RelayPool {
     },
 
     async probeAndRestoreAll() {
+      const offline = [...pool.values()].filter((entry) => entry.client.state === 'offline')
+      if (offline.length === 0) return { reachable: false, reconnected: false }
       let reachable = false
       let reconnected = false
-      for (const entry of pool.values()) {
-        if (entry.client.state !== 'offline') continue
-        if (!(await entry.client.probeHealth())) continue
-        reachable = true
-        reconnected = entry.client.networkRestored() || reconnected
+      let cursor = 0
+      const cap = Math.min(8, offline.length)
+      async function worker(): Promise<void> {
+        while (cursor < offline.length) {
+          const entry = offline[cursor]
+          cursor += 1
+          if (await entry.client.probeHealth()) {
+            reachable = true
+            reconnected = entry.client.networkRestored() || reconnected
+          }
+        }
       }
+      await Promise.all(Array.from({ length: cap }, () => worker()))
       return { reachable, reconnected }
     },
 

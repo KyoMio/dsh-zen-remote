@@ -13,7 +13,13 @@ import type { SmtpSecurityMode } from '../mail/smtp-client.js';
 import { renderSmtpTestEmail } from '../mail/templates.js';
 import type { MailLocale } from '../mail/templates.js';
 import { generatePassword, hashPassword } from '../master-key.js';
-import { DEFAULT_GROUP_ID, validateGroupInput } from '../store/types.js';
+import {
+  currentUtcYearMonth,
+  DEFAULT_GROUP_CODE,
+  DEFAULT_GROUP_ID,
+  DEFAULT_GROUP_NAME,
+  validateGroupInput,
+} from '../store/types.js';
 import { normalizeBaseDomain } from '../pwa-tunnel/domain.js';
 import { computePwaTunnelState } from '../pwa-tunnel/routes.js';
 import {
@@ -453,19 +459,18 @@ async function handleGetRuntime(ctx: RouteContext): Promise<void> {
 
   // 聚合在线设备 / 实时中转速率 / 累计中转字节（store 库值 + 注入的运行时统计）
   const ext = await ctx.store.getExtendedSettings();
-  const users = await ctx.store.listUsers();
+  const cumulativeRelayBytes = await ctx.store.sumCumulativeRelayBytes();
   let onlineDevices = 0;
   let totalLiveRelayKbps = 0;
-  let cumulativeRelayBytes = 0;
-  for (const user of users) {
-    onlineDevices += ctx.runtime.getOnlineCountByUser(user.id);
-    totalLiveRelayKbps += ctx.runtime.getRelayKbpsByUser(user.id);
-    const networks = await ctx.store.listNetworksByOwner(user.id);
-    for (const network of networks) {
-      const members = await ctx.store.listMembers(network.id);
-      for (const member of members) {
-        cumulativeRelayBytes += member.cumulativeRelayBytes;
-      }
+  if (ctx.runtime.snapshotRuntimeStats !== undefined) {
+    const snapshot = ctx.runtime.snapshotRuntimeStats();
+    onlineDevices = snapshot.totalOnlineDevices;
+    totalLiveRelayKbps = snapshot.totalLiveRelayKbps;
+  } else {
+    const users = await ctx.store.listUsers();
+    for (const user of users) {
+      onlineDevices += ctx.runtime.getOnlineCountByUser(user.id);
+      totalLiveRelayKbps += ctx.runtime.getRelayKbpsByUser(user.id);
     }
   }
 
@@ -799,11 +804,73 @@ async function adminUserRow(ctx: RouteContext, user: UserRecord): Promise<Record
 
 async function handleListUsers(ctx: RouteContext): Promise<void> {
   await requireAdmin(ctx);
-  const users = await ctx.store.listUsers();
-  const rows = [];
-  for (const user of users) {
-    rows.push(await adminUserRow(ctx, user));
+  const nowMs = Date.now();
+  const yearMonth = currentUtcYearMonth(nowMs);
+  const [users, groups, networkCounts, monthlyUsage] = await Promise.all([
+    ctx.store.listUsers(),
+    ctx.store.listUserGroups(),
+    ctx.store.countNetworksByOwner(),
+    ctx.store.listMonthlyRelayUsage(yearMonth),
+  ]);
+  const groupById = new Map<string, UserGroupRecord>();
+  let activeDefault: UserGroupRecord | undefined;
+  let idDefault: UserGroupRecord | undefined;
+  for (const g of groups) {
+    groupById.set(g.id, g);
+    if (g.isDefault && activeDefault === undefined) activeDefault = g;
+    if (g.id === DEFAULT_GROUP_ID) idDefault = g;
   }
+  let fallbackDefault = activeDefault ?? idDefault;
+  if (fallbackDefault === undefined) {
+    const settings = await ctx.store.getSettings();
+    const epoch = new Date(0).toISOString();
+    fallbackDefault = {
+      id: DEFAULT_GROUP_ID,
+      code: DEFAULT_GROUP_CODE,
+      name: DEFAULT_GROUP_NAME,
+      description: '',
+      isDefault: true,
+      maxNetworks: settings.maxNetworksPerUser,
+      maxPeersPerNetwork: settings.defaultMaxPeers,
+      relayRateKbps: settings.relayRateKbps,
+      monthlyRelayQuotaBytes: null,
+      createdAt: epoch,
+      updatedAt: epoch,
+    };
+  }
+  const snapshot = ctx.runtime.snapshotRuntimeStats?.();
+  const rows = users.map((user) => {
+    const assigned = groupById.get(user.groupId) ?? null;
+    const expiresMs = user.groupExpiresAt !== null ? Date.parse(user.groupExpiresAt) : Number.NaN;
+    const isExpiredFallback = Number.isFinite(expiresMs) && expiresMs <= nowMs;
+    const effectiveGroup = !isExpiredFallback && assigned !== null ? assigned : fallbackDefault;
+    const isAdmin = user.role === 'admin';
+    return {
+      id: user.id,
+      email: user.email,
+      role: user.role,
+      active: user.active,
+      createdAt: user.createdAt,
+      emailVerifiedAt: user.emailVerifiedAt,
+      groupId: user.groupId,
+      groupCode: assigned?.code ?? null,
+      groupName: assigned?.name ?? null,
+      effectiveGroupId: effectiveGroup.id,
+      effectiveGroupName: effectiveGroup.name,
+      groupExpiresAt: user.groupExpiresAt,
+      isExpiredFallback,
+      maxNetworks: isAdmin ? null : effectiveGroup.maxNetworks,
+      networkCount: networkCounts.get(user.id) ?? 0,
+      onlineDevices: snapshot !== undefined
+        ? (snapshot.onlineByUser.get(user.id) ?? 0)
+        : ctx.runtime.getOnlineCountByUser(user.id),
+      relayKbps: snapshot !== undefined
+        ? (snapshot.relayKbpsByUser.get(user.id) ?? 0)
+        : ctx.runtime.getRelayKbpsByUser(user.id),
+      monthlyRelayBytes: monthlyUsage.get(user.id) ?? 0,
+      monthlyRelayQuotaBytes: isAdmin ? null : effectiveGroup.monthlyRelayQuotaBytes,
+    };
+  });
   sendOk(ctx.res, rows);
 }
 

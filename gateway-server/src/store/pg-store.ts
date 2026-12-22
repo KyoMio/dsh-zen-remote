@@ -120,6 +120,7 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
     name TEXT,
     note TEXT,
     pwa_subdomain TEXT,
+    hosted_route_id TEXT,
     status TEXT NOT NULL CHECK (status IN ('pending','authorized','paused','mismatch','revoked')),
     public_key_hex TEXT NOT NULL,
     candidate_public_key_hex TEXT,
@@ -133,7 +134,9 @@ const PG_SCHEMA_STATEMENTS: ReadonlyArray<string> = [
   )`,
   "ALTER TABLE network_members ADD COLUMN IF NOT EXISTS device_role TEXT CHECK (device_role IN ('owner', 'member'))",
   'ALTER TABLE network_members ADD COLUMN IF NOT EXISTS pwa_subdomain TEXT',
+  'ALTER TABLE network_members ADD COLUMN IF NOT EXISTS hosted_route_id TEXT',
   'CREATE UNIQUE INDEX IF NOT EXISTS idx_members_pwa_subdomain ON network_members(pwa_subdomain) WHERE pwa_subdomain IS NOT NULL',
+  'CREATE INDEX IF NOT EXISTS idx_members_hosted_route_id ON network_members(hosted_route_id)',
   // GC-2：用户组 / 月度中转流量 / 邮箱 OTP
   `CREATE TABLE IF NOT EXISTS user_groups (
     id TEXT PRIMARY KEY,
@@ -404,6 +407,35 @@ export class PgStore implements GatewayStore {
     for (const ddl of PG_SCHEMA_STATEMENTS) {
       await this.query(ddl, []);
     }
+    await this.backfillHostedRouteIds();
+  }
+
+  private async backfillHostedRouteIds(): Promise<void> {
+    const missing = await this.query(
+      'SELECT network_id, node_id FROM network_members WHERE hosted_route_id IS NULL',
+      [],
+    );
+    if (missing.rows.length === 0) return;
+    const networkIds: string[] = [];
+    const nodeIds: string[] = [];
+    const routeIds: string[] = [];
+    for (const raw of missing.rows) {
+      const row = raw as Row;
+      const networkId = str(row.network_id);
+      const nodeId = str(row.node_id);
+      networkIds.push(networkId);
+      nodeIds.push(nodeId);
+      routeIds.push(deriveHostedRouteId(networkId, nodeId));
+    }
+    await this.inTransaction(async (tx) => {
+      await tx(
+        `UPDATE network_members AS m
+         SET hosted_route_id = v.hosted_route_id
+         FROM unnest($1::text[], $2::text[], $3::text[]) AS v(network_id, node_id, hosted_route_id)
+         WHERE m.network_id = v.network_id AND m.node_id = v.node_id AND m.hosted_route_id IS NULL`,
+        [networkIds, nodeIds, routeIds],
+      );
+    });
   }
 
   /**
@@ -1382,8 +1414,19 @@ export class PgStore implements GatewayStore {
           return mapMemberRow(updated.rows[0] as Row);
         }
         const inserted = await tx(
-          'INSERT INTO network_members (network_id, node_id, name, note, status, public_key_hex, candidate_public_key_hex, nat_type, created_at, device_role) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, $9) RETURNING *',
-          [input.networkId, input.nodeId, input.name ?? null, input.note ?? null, nextStatus, input.publicKeyHex, 'unknown', new Date(), deviceRole],
+          'INSERT INTO network_members (network_id, node_id, name, note, hosted_route_id, status, public_key_hex, candidate_public_key_hex, nat_type, created_at, device_role) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9, $10) RETURNING *',
+          [
+            input.networkId,
+            input.nodeId,
+            input.name ?? null,
+            input.note ?? null,
+            deriveHostedRouteId(input.networkId, input.nodeId),
+            nextStatus,
+            input.publicKeyHex,
+            'unknown',
+            new Date(),
+            deviceRole,
+          ],
         );
         return mapMemberRow(inserted.rows[0] as Row);
       }
@@ -1486,16 +1529,6 @@ export class PgStore implements GatewayStore {
     };
   }
 
-  private findPwaLookupByRouteId(rows: Row[], targetRouteId: string): PwaMemberLookup | null {
-    for (const raw of rows) {
-      const row = raw as Row;
-      if (deriveHostedRouteId(str(row.network_id), str(row.node_id)) === targetRouteId) {
-        return this.mapPwaLookup(row);
-      }
-    }
-    return null;
-  }
-
   async findMemberByPwaLabel(label: string): Promise<PwaMemberLookup | null> {
     const normalized = label.trim().toLowerCase();
     if (normalized.length === 0) return null;
@@ -1508,21 +1541,21 @@ export class PgStore implements GatewayStore {
     }
     const autoMatch = /^d-([a-f0-9]{16})$/.exec(normalized);
     if (autoMatch === null) return null;
-    const candidates = await this.query(
-      "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked' AND pwa_subdomain IS NULL",
-      [],
+    const matched = await this.query(
+      "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = $1 AND status <> 'revoked' AND pwa_subdomain IS NULL LIMIT 1",
+      [autoMatch[1] as string],
     );
-    return this.findPwaLookupByRouteId(candidates.rows as Row[], autoMatch[1] as string);
+    return matched.rows.length > 0 ? this.mapPwaLookup(matched.rows[0] as Row) : null;
   }
 
   async findMemberByHostedRouteId(routeId: string): Promise<PwaMemberLookup | null> {
     const normalized = routeId.trim().toLowerCase();
     if (!/^[a-f0-9]{16}$/.test(normalized)) return null;
     const { rows } = await this.query(
-      "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked'",
-      [],
+      "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = $1 AND status <> 'revoked' LIMIT 1",
+      [normalized],
     );
-    return this.findPwaLookupByRouteId(rows as Row[], normalized);
+    return rows.length > 0 ? this.mapPwaLookup(rows[0] as Row) : null;
   }
 
   async removeMember(networkId: string, nodeId: string): Promise<void> {
@@ -1545,43 +1578,171 @@ export class PgStore implements GatewayStore {
    */
   async flushMemberTelemetry(updates: TelemetryUpdate[]): Promise<void> {
     if (updates.length === 0) return;
-    await this.inTransaction(async (tx) => {
-      // 同批内按 networkId 缓存属主查询，避免重复 SELECT
-      const ownerCache = new Map<string, string | null>();
-      for (const update of updates) {
-        await tx(
-          `UPDATE network_members SET
-             cumulative_relay_bytes = cumulative_relay_bytes + $1,
-             last_ip = COALESCE($2, last_ip),
-             nat_type = COALESCE($3, nat_type),
-             last_seen_at = COALESCE($4, last_seen_at)
-           WHERE network_id = $5 AND node_id = $6`,
-          [
-            update.relayBytesDelta ?? 0,
-            update.lastIp ?? null,
-            update.natType ?? null,
-            update.lastSeenAt ?? null,
-            update.networkId,
-            update.nodeId,
-          ],
-        );
-        // 月度流量只对正向字节做原子累计（与成员更新同批事务，全成/全败）
-        const delta = update.relayBytesDelta ?? 0;
-        if (delta <= 0 || update.relayBytesSettledSeparately === true) continue;
-        let ownerId = ownerCache.get(update.networkId);
-        if (ownerId === undefined) {
-          const owner = await tx('SELECT owner_id FROM networks WHERE id = $1', [update.networkId]);
-          ownerId = owner.rows.length > 0 ? str((owner.rows[0] as Row).owner_id) : null;
-          ownerCache.set(update.networkId, ownerId);
+    const validNatTypes = new Set<string>(['cone', 'symmetric', 'public', 'unknown']);
+    const fallbackIso = new Date().toISOString();
+    const byMember = new Map<
+      string,
+      {
+        networkId: string;
+        nodeId: string;
+        relayBytesDelta: number;
+        lastIp: string | null;
+        natType: string | null;
+        natTypeInvalid: boolean;
+        lastSeenAt: string | null;
+      }
+    >();
+    const monthlyBuckets = new Map<string, { networkId: string; yearMonth: string; relayBytes: number }>();
+
+    for (const update of updates) {
+      const key = `${update.networkId}\0${update.nodeId}`;
+      const delta = update.relayBytesDelta ?? 0;
+      const incomingIp = update.lastIp ?? null;
+      const incomingNat = update.natType ?? null;
+      const incomingSeen = update.lastSeenAt ?? null;
+      const existing = byMember.get(key);
+      if (existing === undefined) {
+        byMember.set(key, {
+          networkId: update.networkId,
+          nodeId: update.nodeId,
+          relayBytesDelta: delta,
+          lastIp: incomingIp,
+          natType: incomingNat,
+          natTypeInvalid: incomingNat !== null && !validNatTypes.has(incomingNat),
+          lastSeenAt: incomingSeen,
+        });
+      } else {
+        existing.relayBytesDelta += delta;
+        if (incomingIp !== null) existing.lastIp = incomingIp;
+        if (incomingNat !== null && !existing.natTypeInvalid) {
+          existing.natType = incomingNat;
+          if (!validNatTypes.has(incomingNat)) existing.natTypeInvalid = true;
         }
-        if (ownerId === null) continue; // 网络行缺失：与成员 UPDATE 一样静默跳过
-        const yearMonth = (update.lastSeenAt ?? new Date().toISOString()).slice(0, 7);
+        if (incomingSeen !== null) existing.lastSeenAt = incomingSeen;
+      }
+
+      if (delta > 0 && update.relayBytesSettledSeparately !== true) {
+        const yearMonth = (incomingSeen ?? fallbackIso).slice(0, 7);
+        const bucketKey = `${update.networkId}\0${yearMonth}`;
+        const bucket = monthlyBuckets.get(bucketKey);
+        if (bucket === undefined) {
+          monthlyBuckets.set(bucketKey, { networkId: update.networkId, yearMonth, relayBytes: delta });
+        } else {
+          bucket.relayBytes += delta;
+        }
+      }
+    }
+
+    const sortedMembers = [...byMember.values()].sort((a, b) =>
+      a.networkId < b.networkId ? -1 : a.networkId > b.networkId ? 1 : a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0,
+    );
+    const networkIds: string[] = [];
+    const nodeIds: string[] = [];
+    const relayDeltas: number[] = [];
+    const lastIps: Array<string | null> = [];
+    const natTypes: Array<string | null> = [];
+    const lastSeenAts: Array<string | null> = [];
+    for (const entry of sortedMembers) {
+      networkIds.push(entry.networkId);
+      nodeIds.push(entry.nodeId);
+      relayDeltas.push(entry.relayBytesDelta);
+      lastIps.push(entry.lastIp);
+      natTypes.push(entry.natType);
+      lastSeenAts.push(entry.lastSeenAt);
+    }
+
+    await this.inTransaction(async (tx) => {
+      await tx(
+        `UPDATE network_members AS m SET
+           cumulative_relay_bytes = m.cumulative_relay_bytes + v.relay_bytes_delta,
+           last_ip = COALESCE(v.last_ip, m.last_ip),
+           nat_type = COALESCE(v.nat_type, m.nat_type),
+           last_seen_at = COALESCE(v.last_seen_at, m.last_seen_at)
+         FROM unnest($1::text[], $2::text[], $3::bigint[], $4::text[], $5::text[], $6::timestamptz[])
+           AS v(network_id, node_id, relay_bytes_delta, last_ip, nat_type, last_seen_at)
+         WHERE m.network_id = v.network_id AND m.node_id = v.node_id`,
+        [networkIds, nodeIds, relayDeltas, lastIps, natTypes, lastSeenAts],
+      );
+
+      if (monthlyBuckets.size > 0) {
+        const mNetworkIds: string[] = [];
+        const mYearMonths: string[] = [];
+        const mRelayBytes: number[] = [];
+        for (const bucket of monthlyBuckets.values()) {
+          mNetworkIds.push(bucket.networkId);
+          mYearMonths.push(bucket.yearMonth);
+          mRelayBytes.push(bucket.relayBytes);
+        }
         await tx(
-          'INSERT INTO monthly_relay_usage (user_id, year_month, relay_bytes) VALUES ($1, $2, $3) ON CONFLICT(user_id, year_month) DO UPDATE SET relay_bytes = monthly_relay_usage.relay_bytes + EXCLUDED.relay_bytes',
-          [ownerId, yearMonth, delta],
+          `INSERT INTO monthly_relay_usage (user_id, year_month, relay_bytes)
+           SELECT n.owner_id, v.year_month, SUM(v.relay_bytes)::bigint
+           FROM unnest($1::text[], $2::text[], $3::bigint[])
+             AS v(network_id, year_month, relay_bytes)
+           JOIN networks n ON n.id = v.network_id
+           GROUP BY n.owner_id, v.year_month
+           ORDER BY n.owner_id, v.year_month
+           ON CONFLICT (user_id, year_month)
+           DO UPDATE SET relay_bytes = monthly_relay_usage.relay_bytes + EXCLUDED.relay_bytes`,
+          [mNetworkIds, mYearMonths, mRelayBytes],
         );
       }
     });
+  }
+
+  async sumCumulativeRelayBytes(): Promise<number> {
+    const { rows } = await this.query(
+      'SELECT COALESCE(SUM(cumulative_relay_bytes), 0) AS total FROM network_members',
+      [],
+    );
+    return rows.length > 0 ? toNum((rows[0] as Row).total) : 0;
+  }
+
+  async countNetworkMemberStats(networkIds: string[]): Promise<Map<string, { totalDevices: number; pendingCount: number }>> {
+    const result = new Map<string, { totalDevices: number; pendingCount: number }>();
+    if (networkIds.length === 0) return result;
+    const { rows } = await this.query(
+      `SELECT network_id,
+              SUM(CASE WHEN status IN (${OCCUPYING_SQL}) THEN 1 ELSE 0 END) AS total_devices,
+              SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count
+       FROM network_members
+       WHERE network_id = ANY($1::text[])
+       GROUP BY network_id`,
+      [networkIds],
+    );
+    for (const raw of rows) {
+      const row = raw as Row;
+      result.set(str(row.network_id), {
+        totalDevices: toNum(row.total_devices),
+        pendingCount: toNum(row.pending_count),
+      });
+    }
+    return result;
+  }
+
+  async countNetworksByOwner(): Promise<Map<string, number>> {
+    const { rows } = await this.query(
+      'SELECT owner_id, COUNT(*) AS count FROM networks GROUP BY owner_id',
+      [],
+    );
+    const result = new Map<string, number>();
+    for (const raw of rows) {
+      const row = raw as Row;
+      result.set(str(row.owner_id), toNum(row.count));
+    }
+    return result;
+  }
+
+  async listMonthlyRelayUsage(yearMonth: string): Promise<Map<string, number>> {
+    const { rows } = await this.query(
+      'SELECT user_id, relay_bytes FROM monthly_relay_usage WHERE year_month = $1',
+      [yearMonth],
+    );
+    const result = new Map<string, number>();
+    for (const raw of rows) {
+      const row = raw as Row;
+      result.set(str(row.user_id), toNum(row.relay_bytes));
+    }
+    return result;
   }
 
   async close(): Promise<void> {

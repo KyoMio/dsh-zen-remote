@@ -147,6 +147,7 @@ CREATE TABLE IF NOT EXISTS network_members (
   name TEXT,
   note TEXT,
   pwa_subdomain TEXT,
+  hosted_route_id TEXT,
   status TEXT NOT NULL CHECK (status IN ('pending','authorized','paused','mismatch','revoked')),
   public_key_hex TEXT NOT NULL,
   candidate_public_key_hex TEXT,
@@ -292,9 +293,31 @@ export class SqliteStore implements GatewayStore {
     if (!memberColumns.some((column) => column.name === 'pwa_subdomain')) {
       this.db.exec('ALTER TABLE network_members ADD COLUMN pwa_subdomain TEXT');
     }
+    if (!memberColumns.some((column) => column.name === 'hosted_route_id')) {
+      this.db.exec('ALTER TABLE network_members ADD COLUMN hosted_route_id TEXT');
+    }
+    this.backfillHostedRouteIds();
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_members_pwa_subdomain ON network_members(pwa_subdomain) WHERE pwa_subdomain IS NOT NULL');
+    this.db.exec('CREATE INDEX IF NOT EXISTS idx_members_hosted_route_id ON network_members(hosted_route_id)');
     // 无 seed 的重开也做缺键补齐 + 默认组兜底（INSERT OR IGNORE 不会覆盖已有值）
     this.seedSettings(options.seed ?? {});
+  }
+
+  private backfillHostedRouteIds(): void {
+    const missing = this.db
+      .prepare('SELECT network_id, node_id FROM network_members WHERE hosted_route_id IS NULL')
+      .all() as Row[];
+    if (missing.length === 0) return;
+    const update = this.db.prepare(
+      'UPDATE network_members SET hosted_route_id = ? WHERE network_id = ? AND node_id = ?',
+    );
+    this.tx(() => {
+      for (const row of missing) {
+        const networkId = str(row.network_id);
+        const nodeId = str(row.node_id);
+        update.run(deriveHostedRouteId(networkId, nodeId), networkId, nodeId);
+      }
+    });
   }
 
   /** 旧库平滑迁移：users 缺哪个新列就补哪个（SQLite 无 ADD COLUMN IF NOT EXISTS） */
@@ -1238,13 +1261,14 @@ export class SqliteStore implements GatewayStore {
         } else {
           this.db
             .prepare(
-              'INSERT INTO network_members (network_id, node_id, name, note, status, public_key_hex, candidate_public_key_hex, nat_type, created_at, device_role) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)',
+              'INSERT INTO network_members (network_id, node_id, name, note, hosted_route_id, status, public_key_hex, candidate_public_key_hex, nat_type, created_at, device_role) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)',
             )
             .run(
               input.networkId,
               input.nodeId,
               input.name ?? null,
               input.note ?? null,
+              deriveHostedRouteId(input.networkId, input.nodeId),
               nextStatus,
               input.publicKeyHex,
               'unknown',
@@ -1355,15 +1379,6 @@ export class SqliteStore implements GatewayStore {
     };
   }
 
-  private findPwaLookupByRouteId(rows: Row[], targetRouteId: string): PwaMemberLookup | null {
-    for (const row of rows) {
-      if (deriveHostedRouteId(str(row.network_id), str(row.node_id)) === targetRouteId) {
-        return this.mapPwaLookup(row);
-      }
-    }
-    return null;
-  }
-
   async findMemberByPwaLabel(label: string): Promise<PwaMemberLookup | null> {
     const normalized = label.trim().toLowerCase();
     if (normalized.length === 0) return null;
@@ -1377,19 +1392,23 @@ export class SqliteStore implements GatewayStore {
     }
     const autoMatch = /^d-([a-f0-9]{16})$/.exec(normalized);
     if (autoMatch === null) return null;
-    const candidates = this.db
-      .prepare("SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked' AND pwa_subdomain IS NULL")
-      .all() as Row[];
-    return this.findPwaLookupByRouteId(candidates, autoMatch[1] as string);
+    const matched = this.db
+      .prepare(
+        "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = ? AND status <> 'revoked' AND pwa_subdomain IS NULL LIMIT 1",
+      )
+      .get(autoMatch[1] as string) as Row | undefined;
+    return matched !== undefined ? this.mapPwaLookup(matched) : null;
   }
 
   async findMemberByHostedRouteId(routeId: string): Promise<PwaMemberLookup | null> {
     const normalized = routeId.trim().toLowerCase();
     if (!/^[a-f0-9]{16}$/.test(normalized)) return null;
-    const rows = this.db
-      .prepare("SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE status <> 'revoked'")
-      .all() as Row[];
-    return this.findPwaLookupByRouteId(rows, normalized);
+    const row = this.db
+      .prepare(
+        "SELECT network_id, node_id, status, name, pwa_subdomain FROM network_members WHERE hosted_route_id = ? AND status <> 'revoked' LIMIT 1",
+      )
+      .get(normalized) as Row | undefined;
+    return row !== undefined ? this.mapPwaLookup(row) : null;
   }
 
   async removeMember(networkId: string, nodeId: string): Promise<void> {
@@ -1443,6 +1462,58 @@ export class SqliteStore implements GatewayStore {
         usageStatement.run(ownerId, yearMonth, delta);
       }
     });
+  }
+
+  async sumCumulativeRelayBytes(): Promise<number> {
+    const row = this.db
+      .prepare('SELECT COALESCE(SUM(cumulative_relay_bytes), 0) AS total FROM network_members')
+      .get() as Row | undefined;
+    return row !== undefined ? toNum(row.total) : 0;
+  }
+
+  async countNetworkMemberStats(networkIds: string[]): Promise<Map<string, { totalDevices: number; pendingCount: number }>> {
+    const result = new Map<string, { totalDevices: number; pendingCount: number }>();
+    if (networkIds.length === 0) return result;
+    const placeholders = networkIds.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(
+        `SELECT network_id,
+                SUM(CASE WHEN status IN (${OCCUPYING_SQL}) THEN 1 ELSE 0 END) AS total_devices,
+                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count
+         FROM network_members
+         WHERE network_id IN (${placeholders})
+         GROUP BY network_id`,
+      )
+      .all(...networkIds) as Row[];
+    for (const row of rows) {
+      result.set(str(row.network_id), {
+        totalDevices: toNum(row.total_devices),
+        pendingCount: toNum(row.pending_count),
+      });
+    }
+    return result;
+  }
+
+  async countNetworksByOwner(): Promise<Map<string, number>> {
+    const rows = this.db
+      .prepare('SELECT owner_id, COUNT(*) AS count FROM networks GROUP BY owner_id')
+      .all() as Row[];
+    const result = new Map<string, number>();
+    for (const row of rows) {
+      result.set(str(row.owner_id), toNum(row.count));
+    }
+    return result;
+  }
+
+  async listMonthlyRelayUsage(yearMonth: string): Promise<Map<string, number>> {
+    const rows = this.db
+      .prepare('SELECT user_id, relay_bytes FROM monthly_relay_usage WHERE year_month = ?')
+      .all(yearMonth) as Row[];
+    const result = new Map<string, number>();
+    for (const row of rows) {
+      result.set(str(row.user_id), toNum(row.relay_bytes));
+    }
+    return result;
   }
 
   async close(): Promise<void> {

@@ -723,15 +723,15 @@ function splitPartsBuffer(buffer, lengths) {
   }
   return parts
 }
-async function storePluginParts(meta, parts, epoch, hashes) {
+async function storePluginParts(meta, parts, epoch, hashes, getCache) {
   if (epoch !== pairingEpoch) return
   if (!meta || !parts || meta.length !== parts.length) return
   for (let i = 0; i < meta.length; i += 1) {
     if (!isSafePluginId(meta[i].id) || !isHexRev(meta[i].rev)) return
   }
   let cache
-  try { cache = await caches.open(PLUGIN_CACHE) } catch (e) { return }
-  if (epoch !== pairingEpoch) return
+  try { cache = typeof getCache === 'function' ? await getCache() : await caches.open(PLUGIN_CACHE) } catch (e) { return }
+  if (!cache || epoch !== pairingEpoch) return
   const writtenHashes = new Map()
   for (let i = 0; i < meta.length; i += 1) {
     if (epoch !== pairingEpoch) return
@@ -988,7 +988,7 @@ function fetchBootPluginHashesShared(boot, epoch) {
     return { kind: 'ok' }
   })
 }
-function fetchSinglePartShared(entry, epoch) {
+function fetchSinglePartShared(entry, epoch, getCache) {
   const key = 'part:' + entry.id + '\u0000' + entry.rev
   return shareInFlight(inFlightPartFetches, key, epoch, async () => {
     if (epoch !== pairingEpoch) return { kind: 'stale' }
@@ -1029,35 +1029,77 @@ function fetchSinglePartShared(entry, epoch) {
     if (epoch !== pairingEpoch) return { kind: 'stale' }
     if (lengths && part.length !== lengths[0]) return { kind: 'mismatch' }
     let storePromise = null
-    if (responseIsCacheable(res)) storePromise = storePluginParts([entry], [part], epoch, hashes)
+    if (responseIsCacheable(res)) storePromise = storePluginParts([entry], [part], epoch, hashes, getCache)
     return { kind: 'ok', part, storePromise }
   })
 }
+const DIRECT_FETCH_CONCURRENCY = 6
+const DELTA_FETCH_CONCURRENCY = 3
+const PREWARM_FETCH_CONCURRENCY = 6
+
+async function runBoundedPool(items, concurrency, shouldStop, worker) {
+  if (!items || items.length === 0) return
+  const cap = Math.max(1, Math.min(concurrency, items.length))
+  let cursor = 0
+  async function runWorker() {
+    while (cursor < items.length) {
+      if (shouldStop && shouldStop()) return
+      const idx = cursor
+      cursor += 1
+      await worker(items[idx], idx)
+    }
+  }
+  const workers = []
+  for (let i = 0; i < cap; i += 1) workers.push(runWorker())
+  await Promise.all(workers)
+}
+
 async function fetchMissingDirect(misses, event, epoch, budget) {
   const fetched = new Map()
   const stores = []
   const bytesBudget = budget || createPluginByteBudget(0)
+  let stale = false
+  let mismatch = false
+  let tooLarge = false
+  const shouldStop = () => stale || mismatch || tooLarge || epoch !== pairingEpoch
+  let pluginCachePromise = null
+  const getPluginCache = () => {
+    if (!pluginCachePromise) pluginCachePromise = caches.open(PLUGIN_CACHE)
+    return pluginCachePromise
+  }
   async function flushStores() {
     if (stores.length > 0) {
       try { await Promise.all(stores) } catch (e) {}
       stores.length = 0
     }
   }
-  for (const miss of misses) {
-    if (epoch !== pairingEpoch) return { stale: true }
-    const result = await fetchSinglePartShared(miss.entry, epoch)
-    if (epoch !== pairingEpoch || result.kind === 'stale') return { stale: true }
-    if (result.kind === 'mismatch') return { mismatch: true }
-    if (result.kind !== 'ok') continue
+  await runBoundedPool(misses, DIRECT_FETCH_CONCURRENCY, shouldStop, async (miss) => {
+    if (shouldStop()) return
+    const result = await fetchSinglePartShared(miss.entry, epoch, getPluginCache)
+    if (epoch !== pairingEpoch || result.kind === 'stale') {
+      stale = true
+      return
+    }
+    if (result.kind === 'mismatch') {
+      mismatch = true
+      return
+    }
+    if (result.kind !== 'ok' || shouldStop()) return
     if (!bytesBudget.add(result.part.length)) {
-      await flushStores()
-      return { tooLarge: true }
+      tooLarge = true
+      return
     }
     fetched.set(miss.entry.id + '\u0000' + miss.entry.rev, result.part)
     if (result.storePromise) {
       if (event && typeof event.waitUntil === 'function') event.waitUntil(result.storePromise)
       else stores.push(result.storePromise)
     }
+  })
+  if (stale || epoch !== pairingEpoch) return { stale: true }
+  if (mismatch) return { mismatch: true }
+  if (tooLarge) {
+    await flushStores()
+    return { tooLarge: true }
   }
   if (stores.length > 0) {
     try { await Promise.all(stores) } catch (e) {}
@@ -1145,27 +1187,37 @@ async function fetchMissingDelta(misses, event, epoch, budget) {
   const merged = new Map()
   const stores = []
   const bytesBudget = budget || createPluginByteBudget(0)
+  let stale = false
+  let mismatch = false
+  let tooLarge = false
+  let unavailable = false
+  const shouldStop = () => stale || mismatch || tooLarge || unavailable || epoch !== pairingEpoch
   async function flushStores() {
     if (stores.length > 0) {
       try { await Promise.all(stores) } catch (e) {}
       stores.length = 0
     }
   }
-  for (const chunk of chunks) {
-    if (epoch !== pairingEpoch) return { stale: true }
+  await runBoundedPool(chunks, DELTA_FETCH_CONCURRENCY, shouldStop, async (chunk) => {
+    if (shouldStop()) return
     const result = await fetchMissingDeltaShared(chunk, epoch)
-    if (epoch !== pairingEpoch || result.kind === 'stale') return { stale: true }
-    if (result.kind === 'mismatch') return { mismatch: true }
-    if (result.kind !== 'ok') {
-      await flushStores()
-      if (epoch !== pairingEpoch) return { stale: true }
-      if (merged.size > 0) return { map: merged, incomplete: true }
-      return null
+    if (epoch !== pairingEpoch || result.kind === 'stale') {
+      stale = true
+      return
     }
+    if (result.kind === 'mismatch') {
+      mismatch = true
+      return
+    }
+    if (result.kind !== 'ok') {
+      unavailable = true
+      return
+    }
+    if (stale || mismatch || tooLarge || epoch !== pairingEpoch) return
     for (const pair of result.map.entries()) {
       if (!bytesBudget.add(pair[1].length)) {
-        await flushStores()
-        return { tooLarge: true }
+        tooLarge = true
+        return
       }
       merged.set(pair[0], pair[1])
     }
@@ -1173,9 +1225,19 @@ async function fetchMissingDelta(misses, event, epoch, budget) {
       if (event && typeof event.waitUntil === 'function') event.waitUntil(result.storePromise)
       else stores.push(result.storePromise)
     }
+  })
+  if (stale || epoch !== pairingEpoch) return { stale: true }
+  if (mismatch) return { mismatch: true }
+  if (tooLarge) {
+    await flushStores()
+    return { tooLarge: true }
   }
   await flushStores()
   if (epoch !== pairingEpoch) return { stale: true }
+  if (unavailable) {
+    if (merged.size > 0) return { map: merged, incomplete: true }
+    return null
+  }
   for (const miss of misses) {
     if (!merged.has(miss.entry.id + '\u0000' + miss.entry.rev)) return null
   }
@@ -2577,49 +2639,71 @@ async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUr
     for (const raw of observedAssetsForEpoch(epoch, targetLaunchId)) pushRaw(raw)
     for (const path of PWA_SWR_PATHS) pushRaw(self.location.origin + path)
     const all = assetUrls.concat(swrUrls, comboUrls, otherUrls).slice(0, PREWARM_MAX_URLS)
+    const nonComboTargets = []
+    const comboTargets = []
     for (let i = 0; i < all.length; i += 1) {
-      if (epoch !== pairingEpoch) return
-      if (typeof docSeq === 'number' && !launchDocOrderOk(epoch, docSeq)) return
-      const targetUrl = all[i]
       try {
-        const p = new URL(targetUrl)
-        if (isPluginComboUrl(p)) {
-          await prewarmComboUrl(p, epoch, allowRecheck, conflicts, launchContext)
-          if (epoch !== pairingEpoch) return
-          continue
-        }
+        const p = new URL(all[i])
+        if (isPluginComboUrl(p)) comboTargets.push({ url: all[i], parsed: p })
+        else nonComboTargets.push({ url: all[i], parsed: p })
+      } catch (e) {}
+    }
+    let shellCachePromise = null
+    let runtimeCachePromise = null
+    const openPrewarmCache = (swrPath) => {
+      if (swrPath) {
+        if (!shellCachePromise) shellCachePromise = caches.open(SHELL_CACHE)
+        return shellCachePromise
+      }
+      if (!runtimeCachePromise) runtimeCachePromise = caches.open(RUNTIME_CACHE)
+      return runtimeCachePromise
+    }
+    let authLostTriggered = false
+    const shouldStop = () =>
+      authLostTriggered ||
+      epoch !== pairingEpoch ||
+      (typeof docSeq === 'number' && !launchDocOrderOk(epoch, docSeq))
+
+    await runBoundedPool(nonComboTargets, PREWARM_FETCH_CONCURRENCY, shouldStop, async (item) => {
+      if (shouldStop()) return
+      const targetUrl = item.url
+      const p = item.parsed
+      try {
         const swrPath = PWA_SWR_PATHS.has(p.pathname)
-        const c = await caches.open(swrPath ? SHELL_CACHE : RUNTIME_CACHE)
-        if (epoch !== pairingEpoch) return
+        const c = await openPrewarmCache(swrPath)
+        if (shouldStop()) return
         const chunk = !swrPath ? parsePluginChunkUrl(p) : null
         const boot = chunk ? await getActiveBoot(epoch) : null
-        if (epoch !== pairingEpoch) return
+        if (shouldStop()) return
         let chunkOwner = chunk && boot && boot.entries ? boot.entries.get(chunk.ownerId) : null
         if (chunkOwner && chunkOwner.rev !== chunk.rev) chunkOwner = null
         if (chunk && chunkOwner && !chunkOwner.hash && !boot.hashesLoaded && await hasCachedChunkHashes(c)) {
           await fetchBootPluginHashesShared(boot, epoch)
-          if (epoch !== pairingEpoch) return
+          if (shouldStop()) return
         }
         const lookupUrl = (chunk && chunkOwner && isContentHash(chunkOwner.hash))
           ? pluginChunkHashCacheUrl(chunk.ownerId, chunk.fileName, chunkOwner.hash, boot.releaseKey || '')
           : targetUrl
         const hit = await c.match(lookupUrl)
-        if (epoch !== pairingEpoch) return
+        if (shouldStop()) return
         if (hit) {
           const hitOk = hit.ok && isCacheEntryEligible(p, hit) && (swrPath ? swrPayloadOk(p, hit) : immutablePayloadOk(p, hit))
-          if (hitOk) continue
+          if (hitOk) return
           try { await c.delete(lookupUrl) } catch (e) {}
-          if (epoch !== pairingEpoch) return
+          if (shouldStop()) return
         }
         const res = await fetch(typeof Request === 'function' ? new Request(targetUrl, { credentials: 'same-origin' }) : { url: targetUrl, method: 'GET' })
-        if (epoch !== pairingEpoch) return
+        if (shouldStop()) return
         if (res && await isExplicitDeviceRevocation(res)) {
-          await notifyAuthLost()
+          if (!authLostTriggered) {
+            authLostTriggered = true
+            await notifyAuthLost()
+          }
           return
         }
         const ok = swrPath ? swrPayloadOk(p, res) : immutablePayloadOk(p, res)
         if (res && res.ok && !isEndlessResponse(res) && ok && isCacheEntryEligible(p, res)) {
-          if (epoch !== pairingEpoch) return
+          if (shouldStop()) return
           const headerHash = chunk ? responseHeader(res, 'x-dsh-chunk-owner-hash') : null
           const ownerHash = chunk
             ? ((chunkOwner && isContentHash(chunkOwner.hash) ? chunkOwner.hash : '') ||
@@ -2631,6 +2715,14 @@ async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUr
             await c.put(targetUrl, typeof res.clone === 'function' ? res.clone() : res)
           }
         }
+      } catch (e) {}
+    })
+
+    for (let i = 0; i < comboTargets.length; i += 1) {
+      if (shouldStop()) return
+      try {
+        await prewarmComboUrl(comboTargets[i].parsed, epoch, allowRecheck, conflicts, launchContext)
+        if (shouldStop()) return
       } catch (e) {}
     }
   } catch (e) {}

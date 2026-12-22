@@ -384,6 +384,8 @@
   var guardObserver = null
   var postMountBlankTimer = null
   var postMountBlankConfirmTimer = null
+  var postMountBlankScheduleTimer = null
+  var postMountObserver = null
   var postMountBlankSignature = ''
   var postMountRouteKey = ''
   var retryPending = false
@@ -873,6 +875,10 @@
     return String(root.childElementCount || 0) + ':' + String(typeof root.innerText === 'string' ? root.innerText.trim().length : 0)
   }
   function clearPostMountBlankTimers() {
+    if (postMountBlankScheduleTimer) {
+      clearTimeout(postMountBlankScheduleTimer)
+      postMountBlankScheduleTimer = null
+    }
     if (postMountBlankTimer) {
       clearTimeout(postMountBlankTimer)
       postMountBlankTimer = null
@@ -929,8 +935,50 @@
     clearTimeout(preparingTimer)
     clearTimeout(slowTimer)
     clearRetryState()
+    clearPostMountBlankTimers()
     if (guardPollTimer) clearInterval(guardPollTimer)
     if (guardObserver) guardObserver.disconnect()
+    if (postMountObserver) {
+      postMountObserver.disconnect()
+      postMountObserver = null
+    }
+  }
+
+  function isPostMountStructuralMutation(records) {
+    for (var i = 0; i < records.length; i += 1) {
+      var rec = records[i]
+      if (!rec) return true
+      if (rec.type === 'attributes') {
+        if (rec.attributeName === 'aria-hidden') return true
+        continue
+      }
+      if (rec.removedNodes && rec.removedNodes.length > 0) return true
+    }
+    return false
+  }
+
+  function onPostMountMutation(records) {
+    if (authLost || !bootShell) return
+    if (
+      bootShell.el.parentNode ||
+      postMountBlankTimer ||
+      postMountBlankConfirmTimer ||
+      !records ||
+      !records.length
+    ) {
+      if (postMountBlankScheduleTimer) {
+        clearTimeout(postMountBlankScheduleTimer)
+        postMountBlankScheduleTimer = null
+      }
+      syncPostMountBlankState()
+      return
+    }
+    if (!isPostMountStructuralMutation(records)) return
+    if (postMountBlankScheduleTimer) return
+    postMountBlankScheduleTimer = setTimeout(function () {
+      postMountBlankScheduleTimer = null
+      syncPostMountBlankState()
+    }, 250)
   }
 
   function onUiMounted() {
@@ -942,8 +990,8 @@
     reportPwaDiag('ui-mounted', '')
     var root = document.getElementById('root')
     if (!root || !bootShell || typeof MutationObserver !== 'function') return
-    var observer = new MutationObserver(syncPostMountBlankState)
-    observer.observe(root, { childList: true, subtree: true, attributeFilter: ['aria-hidden'] })
+    postMountObserver = new MutationObserver(onPostMountMutation)
+    postMountObserver.observe(root, { childList: true, subtree: true, attributeFilter: ['aria-hidden'] })
     syncPostMountBlankState()
   }
 

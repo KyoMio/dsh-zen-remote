@@ -28,14 +28,18 @@ function makeStunBindingRequest(txId) {
 test('RelayUsageMeter survives transient write errors and trips broken only at threshold 5', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-meter-p0-'));
   const dbPath = path.join(dir, 'usage.sqlite3');
+  const settled = [];
   const meter = new RelayUsageMeter(
     dbPath,
     'edge-1',
     {
-      reserve: async (req) => ({ ...req, bytes: req.bytes || 256 * 1024, expiresAt: Date.now() + 30_000 }),
-      settle: async (batch) => batch,
+      reserve: async (req) => ({ ...req, bytes: req.bytes, expiresAt: Date.now() + 30_000 }),
+      settle: async (batch) => {
+        settled.push(batch);
+        return batch;
+      },
     },
-    { reportEveryMs: 60_000 },
+    { reportEveryMs: 60_000, checkpointEveryMs: 60_000 },
   );
   const observer = new DatabaseSync(dbPath);
   try {
@@ -47,7 +51,9 @@ test('RelayUsageMeter survives transient write errors and trips broken only at t
     for (let i = 0; i < 4; i += 1) {
       const forward = meter.reserveFrame('net-1', 1024, true, 'out');
       assert.ok(forward !== null);
-      assert.throws(() => forward(), /no such table/);
+      // Hot-path commit must not write to SQLite synchronously (otherwise this would throw).
+      forward();
+      assert.throws(() => meter.flushDeltas(), /no such table/);
     }
     const midHealth = meter.getHealth();
     assert.equal(midHealth.healthy, true);
@@ -59,22 +65,76 @@ test('RelayUsageMeter survives transient write errors and trips broken only at t
     const recovered = meter.reserveFrame('net-1', 1024, true, 'out');
     assert.ok(recovered !== null);
     recovered();
+    // Unflushed deltas from the 4 failed flushes plus the 5th frame are all persisted on recovery.
+    meter.flushDeltas();
     const okHealth = meter.getHealth();
     assert.equal(okHealth.healthy, true);
     assert.equal(okHealth.consecutiveFailures, 0);
     assert.equal(okHealth.lastError, null);
 
+    await meter.flush();
+    assert.equal(settled.reduce((sum, b) => sum + b.dataBytes, 0), 5 * 1024);
+    assert.equal(settled.reduce((sum, b) => sum + (b.outboundBytes ?? 0), 0), 5 * 1024);
+
     observer.exec('ALTER TABLE pending_leases RENAME TO pending_leases_tmp');
     for (let i = 0; i < 5; i += 1) {
       const forward = meter.reserveFrame('net-1', 1024, true, 'out');
       assert.ok(forward !== null);
-      assert.throws(() => forward(), /no such table/);
+      forward();
+      assert.throws(() => meter.flushDeltas(), /no such table/);
     }
     assert.equal(meter.isHealthy(), false);
     assert.equal(meter.getHealth().broken, true);
     assert.equal(meter.reserveFrame('net-1', 1024, true, 'out'), null);
 
     observer.exec('ALTER TABLE pending_leases_tmp RENAME TO pending_leases');
+  } finally {
+    observer.close();
+    await meter.close().catch(() => {});
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('RelayUsageMeter buffers per-frame commits in memory with zero per-frame SQLite writes', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-meter-batch-'));
+  const dbPath = path.join(dir, 'usage.sqlite3');
+  const settled = [];
+  const meter = new RelayUsageMeter(
+    dbPath,
+    'edge-batch',
+    {
+      reserve: async (req) => ({ ...req, bytes: req.bytes, expiresAt: Date.now() + 30_000 }),
+      settle: async (batch) => {
+        settled.push(batch);
+        return batch;
+      },
+    },
+    { reportEveryMs: 60_000, checkpointEveryMs: 60_000 },
+  );
+  const observer = new DatabaseSync(dbPath);
+  try {
+    meter.prepareNetwork('net-batch');
+    await new Promise(setImmediate);
+
+    const t0 = performance.now();
+    for (let i = 0; i < 150; i += 1) {
+      const charge = meter.reserveFrame('net-batch', 1200, true, i % 2 === 0 ? 'out' : 'in');
+      assert.ok(charge !== null);
+      charge();
+    }
+    const elapsedMs = performance.now() - t0;
+    // Before flushDeltas/flush, SQLite pending_leases should still have 0 consumed bytes.
+    const rowBefore = observer.prepare('SELECT data_bytes, outbound_bytes, inbound_bytes FROM pending_leases WHERE network_id = ? AND requested > 0').get('net-batch');
+    assert.equal(Number(rowBefore.data_bytes), 0);
+    assert.ok(elapsedMs < 50, `150 buffered frames should complete well under 50ms (got ${elapsedMs.toFixed(2)}ms)`);
+
+    await meter.flush();
+    const totalData = settled.reduce((s, b) => s + b.dataBytes, 0);
+    const totalOut = settled.reduce((s, b) => s + (b.outboundBytes ?? 0), 0);
+    const totalIn = settled.reduce((s, b) => s + (b.inboundBytes ?? 0), 0);
+    assert.equal(totalData, 150 * 1200);
+    assert.equal(totalOut, 75 * 1200);
+    assert.equal(totalIn, 75 * 1200);
   } finally {
     observer.close();
     await meter.close().catch(() => {});

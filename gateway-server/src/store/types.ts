@@ -754,6 +754,11 @@ export interface PublicNetworkSummary {
   admissionMode: AdmissionMode;
 }
 
+export interface NetworkMemberStats {
+  totalDevices: number;
+  pendingCount: number;
+}
+
 export interface GatewayStore {
   // 系统动态设置（基础 4 键：HTTP 响应只见这 4 个键，修改配额键时同事务双向同步当前默认组）
   getSettings(): Promise<SystemSettings>;
@@ -863,6 +868,10 @@ export interface GatewayStore {
   findMemberByHostedRouteId(routeId: string): Promise<PwaMemberLookup | null>;
   /** 批量累加中继字节并更新 lastIp / natType / lastSeenAt */
   flushMemberTelemetry(updates: TelemetryUpdate[]): Promise<void>;
+  sumCumulativeRelayBytes(): Promise<number>;
+  countNetworkMemberStats(networkIds: string[]): Promise<Map<string, NetworkMemberStats>>;
+  countNetworksByOwner(): Promise<Map<string, number>>;
+  listMonthlyRelayUsage(yearMonth: string): Promise<Map<string, number>>;
 
   close(): Promise<void>;
 }

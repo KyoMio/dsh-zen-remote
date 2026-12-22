@@ -165,6 +165,7 @@ interface QueuedFragment {
 interface TxStream {
   nextSeq: number
   queue: QueuedFragment[]
+  queueHead: number
   inflight: Map<number, TxFragment>
   finQueued: boolean
   finPromise: Promise<void> | null
@@ -272,7 +273,9 @@ export class PeerArqSession {
   private pacing: boolean
   private reliableTransport: boolean
   private readonly telemetryWindowMs: number
-  private readonly txTelemetry: ArqTelemetryEntry[] = []
+  private readonly txTelemetry: (ArqTelemetryEntry | undefined)[] = new Array(TELEMETRY_MAX_ENTRIES)
+  private telemetryHead = 0
+  private telemetryCount = 0
   private readonly onStreamClosed: PeerArqOptions['onStreamClosed']
   private readonly onAdmissionClosed: PeerArqOptions['onAdmissionClosed']
   private readonly onStallSuspected: PeerArqOptions['onStallSuspected']
@@ -387,7 +390,7 @@ export class PeerArqSession {
     waiter.remaining = 0
     for (let offset = 0; offset < data.byteLength; offset += this.chunkSize) {
       const slice = data.subarray(offset, Math.min(offset + this.chunkSize, data.byteLength))
-      const tail = tx.queue.length > 0 ? tx.queue[tx.queue.length - 1] : null
+      const tail = tx.queue.length > tx.queueHead ? tx.queue[tx.queue.length - 1] : null
       if (tail && !tail.fin && tail.data.byteLength + slice.byteLength <= this.chunkSize) {
         tail.data = Buffer.concat([tail.data, slice])
         tail.waiters.push(waiter)
@@ -416,7 +419,7 @@ export class PeerArqSession {
     const finWaiter = makeWaiter()
     tx.finPromise = finWaiter.promise
     finWaiter.remaining = 1
-    const last = tx.queue.length > 0 ? tx.queue[tx.queue.length - 1] : null
+    const last = tx.queue.length > tx.queueHead ? tx.queue[tx.queue.length - 1] : null
     if (last && !last.fin) {
       last.fin = true
       last.finWaiter = finWaiter
@@ -491,7 +494,7 @@ export class PeerArqSession {
     this.terminal.clear()
     this.retired[0].length = this.retired[1].length = 0
     this.txStreams.clear()
-    this.txTelemetry.length = 0
+    this.forgetTelemetry()
     for (const rx of this.rxStreams.values()) this.clearSackTimer(rx)
     this.rxStreams.clear()
   }
@@ -504,7 +507,7 @@ export class PeerArqSession {
 
   queuedTotal(): number {
     let total = 0
-    for (const tx of this.txStreams.values()) total += tx.queue.length
+    for (const tx of this.txStreams.values()) total += tx.queue.length - tx.queueHead
     return total
   }
 
@@ -687,10 +690,11 @@ export class PeerArqSession {
     this.applyChunkScaledWindows(false)
     if (!shrunk) return
     for (const tx of this.txStreams.values()) {
-      if (tx.queue.length === 0) continue
+      if (tx.queue.length <= tx.queueHead) continue
       let modified = false
       const rebuilt: QueuedFragment[] = []
-      for (const entry of tx.queue) {
+      for (let i = tx.queueHead; i < tx.queue.length; i += 1) {
+        const entry = tx.queue[i]!
         if (entry.data.byteLength <= nextChunkSize) {
           rebuilt.push(entry)
           continue
@@ -709,7 +713,10 @@ export class PeerArqSession {
           }
         }
       }
-      if (modified) tx.queue = rebuilt
+      if (modified) {
+        tx.queue = rebuilt
+        tx.queueHead = 0
+      }
     }
   }
 
@@ -777,7 +784,8 @@ export class PeerArqSession {
     let lostFrames = 0
     let retransmits = 0
     let sentFrames = 0
-    for (const entry of this.txTelemetry) {
+    for (let i = 0; i < this.telemetryCount; i += 1) {
+      const entry = this.txTelemetry[(this.telemetryHead + i) % TELEMETRY_MAX_ENTRIES]!
       if (line !== undefined && entry.line !== line) continue
       sentFrames += 1
       if (entry.lost) lostFrames += 1
@@ -795,19 +803,49 @@ export class PeerArqSession {
   /** Drop rolling-window entries for one line (or all lines when omitted). */
   forgetTelemetry(line?: string): void {
     if (line === undefined) {
-      this.txTelemetry.length = 0
+      for (let i = 0; i < this.telemetryCount; i += 1) {
+        this.txTelemetry[(this.telemetryHead + i) % TELEMETRY_MAX_ENTRIES] = undefined
+      }
+      this.telemetryHead = 0
+      this.telemetryCount = 0
       return
     }
-    for (let i = this.txTelemetry.length - 1; i >= 0; i -= 1) {
-      if (this.txTelemetry[i]!.line === line) this.txTelemetry.splice(i, 1)
+    const retained: ArqTelemetryEntry[] = []
+    for (let i = 0; i < this.telemetryCount; i += 1) {
+      const idx = (this.telemetryHead + i) % TELEMETRY_MAX_ENTRIES
+      const entry = this.txTelemetry[idx]!
+      this.txTelemetry[idx] = undefined
+      if (entry.line !== line) retained.push(entry)
     }
+    for (let i = 0; i < retained.length; i += 1) {
+      this.txTelemetry[i] = retained[i]
+    }
+    this.telemetryHead = 0
+    this.telemetryCount = retained.length
+  }
+
+  private pushTelemetry(entry: ArqTelemetryEntry, now: number): void {
+    if (this.telemetryCount === TELEMETRY_MAX_ENTRIES) {
+      this.txTelemetry[this.telemetryHead] = entry
+      this.telemetryHead = (this.telemetryHead + 1) % TELEMETRY_MAX_ENTRIES
+    } else {
+      const writeIdx = (this.telemetryHead + this.telemetryCount) % TELEMETRY_MAX_ENTRIES
+      this.txTelemetry[writeIdx] = entry
+      this.telemetryCount += 1
+    }
+    this.pruneTelemetry(now)
   }
 
   private pruneTelemetry(now: number): void {
     const cutoff = now - this.telemetryWindowMs
-    while (this.txTelemetry.length > 0 && (this.txTelemetry[0]!.at < cutoff || this.txTelemetry.length > TELEMETRY_MAX_ENTRIES)) {
-      this.txTelemetry.shift()
+    while (this.telemetryCount > 0) {
+      const oldest = this.txTelemetry[this.telemetryHead]
+      if (!oldest || oldest.at >= cutoff) break
+      this.txTelemetry[this.telemetryHead] = undefined
+      this.telemetryHead = (this.telemetryHead + 1) % TELEMETRY_MAX_ENTRIES
+      this.telemetryCount -= 1
     }
+    if (this.telemetryCount === 0) this.telemetryHead = 0
   }
 
   private noteRetransmit(frag: TxFragment, now: number, loss: boolean): void {
@@ -898,7 +936,7 @@ export class PeerArqSession {
 
   private maybeClose(id: number): void {
     const tx = this.txStreams.get(id)
-    if (tx?.finAcked && !tx.queue.length && !tx.inflight.size && this.rxStreams.get(id)?.gotFin) this.retire(id)
+    if (tx?.finAcked && tx.queue.length === tx.queueHead && !tx.inflight.size && this.rxStreams.get(id)?.gotFin) this.retire(id)
   }
 
   private armProgress(id: number, tx: TxStream, timeoutMs = this.retryTimeoutMs): void {
@@ -939,6 +977,7 @@ export class PeerArqSession {
       tx = {
         nextSeq: 0,
         queue: [],
+        queueHead: 0,
         inflight: new Map(),
         finQueued: false,
         finPromise: null,
@@ -1027,7 +1066,7 @@ export class PeerArqSession {
     }
   }
 
-  private armRto(streamId: number, tx: TxStream): void {
+  private armRto(streamId: number, tx: TxStream, candidateDeadline?: number, knownExact = false): void {
     if (this.closed || this.txStreams.get(streamId) !== tx) return
     if (tx.inflight.size === 0) {
       if (tx.rtoTimer !== null) {
@@ -1037,9 +1076,17 @@ export class PeerArqSession {
       }
       return
     }
-    let earliest = Infinity
-    for (const frag of tx.inflight.values()) {
-      if (frag.deadline < earliest) earliest = frag.deadline
+    if (candidateDeadline !== undefined && tx.rtoTimer !== null && tx.rtoTimerAt <= candidateDeadline) {
+      return
+    }
+    let earliest: number
+    if (candidateDeadline !== undefined && knownExact) {
+      earliest = candidateDeadline
+    } else {
+      earliest = Infinity
+      for (const frag of tx.inflight.values()) {
+        if (frag.deadline < earliest) earliest = frag.deadline
+      }
     }
     if (tx.rtoTimer !== null && tx.rtoTimerAt <= earliest) return
     if (tx.rtoTimer !== null) this.clock.clearTimeout(tx.rtoTimer)
@@ -1077,13 +1124,15 @@ export class PeerArqSession {
     const framesPerMs = shouldPace ? (effectiveWindow * pacingGain) / Math.max(5, pacingRtt as number) : Infinity
     const sliceMs = 2
     const maxCatchupMs = 4
-    let pushed = false
-    while (tx.inflight.size < effectiveWindow && tx.nextSeq - tx.cumulative < effectiveWindow && tx.queue.length > 0) {
+    let pushedCount = 0
+    let earliestPushed = Infinity
+    const startedEmpty = tx.inflight.size === 0
+    while (tx.inflight.size < effectiveWindow && tx.nextSeq - tx.cumulative < effectiveWindow && tx.queue.length > tx.queueHead) {
       const now = this.clock.now()
       if (shouldPace) {
         if (tx.nextPaceAt < now - maxCatchupMs) tx.nextPaceAt = now
         if (tx.nextPaceAt > now + sliceMs) {
-          if (pushed) this.armRto(streamId, tx)
+          if (pushedCount > 0) this.armRto(streamId, tx, earliestPushed, startedEmpty && tx.inflight.size === pushedCount)
           const delayMs = Math.max(1, Math.min(20, Math.ceil(tx.nextPaceAt - now)))
           tx.pacingTimer = this.clock.setTimeout(() => {
             if (this.closed || this.txStreams.get(streamId) !== tx) return
@@ -1093,7 +1142,16 @@ export class PeerArqSession {
           return
         }
       }
-      const queued = tx.queue.shift() as QueuedFragment
+      const queued = tx.queue[tx.queueHead] as QueuedFragment
+      tx.queue[tx.queueHead] = undefined as unknown as QueuedFragment
+      tx.queueHead += 1
+      if (tx.queueHead >= tx.queue.length) {
+        tx.queue.length = 0
+        tx.queueHead = 0
+      } else if (tx.queueHead >= 256 && tx.queueHead * 2 >= tx.queue.length) {
+        tx.queue = tx.queue.slice(tx.queueHead)
+        tx.queueHead = 0
+      }
       const seq = tx.nextSeq++
       const payload = Buffer.allocUnsafe(STREAM_HEADER_BYTES + queued.data.byteLength)
       payload[0] = queued.fin ? STREAM_FLAG_FIN : 0
@@ -1113,9 +1171,9 @@ export class PeerArqSession {
         deadline: now + rto,
         telemetry: { at: now, lost: false, retransmits: 0, line: null },
       }
-      this.txTelemetry.push(frag.telemetry)
-      this.pruneTelemetry(now)
-      pushed = true
+      this.pushTelemetry(frag.telemetry, now)
+      pushedCount += 1
+      if (frag.deadline < earliestPushed) earliestPushed = frag.deadline
       const wasEmpty = tx.inflight.size === 0
       tx.inflight.set(seq, frag)
       if (wasEmpty) {
@@ -1132,7 +1190,7 @@ export class PeerArqSession {
         tx.nextPaceAt += 1 / framesPerMs
       }
     }
-    if (pushed) this.armRto(streamId, tx)
+    if (pushedCount > 0) this.armRto(streamId, tx, earliestPushed, startedEmpty && tx.inflight.size === pushedCount)
   }
 
   private onRto(streamId: number, seq: number): void {
@@ -1317,6 +1375,8 @@ export class PeerArqSession {
     if (!ArrayBuffer.isView(payload) || ack < 0) return
     const view = asBufferView(payload)
     const maxBytes = Math.min(view.byteLength, SACK_BITMAP_MAX_BYTES)
+    let sackedSettled = false
+    const sackNow = tx ? this.clock.now() : 0
     for (let byteIdx = 0; byteIdx < maxBytes; byteIdx++) {
       const byte = view[byteIdx]
       if (byte === 0) continue
@@ -1325,8 +1385,28 @@ export class PeerArqSession {
         if ((byte & (1 << subBit)) !== 0) {
           const sackedSeq = baseSeq + subBit
           if (tx && sackedSeq > tx.highestSacked) tx.highestSacked = sackedSeq
-          this.settleFragment(streamId, sackedSeq)
+          if (tx) {
+            const frag = tx.inflight.get(sackedSeq)
+            if (frag && !frag.finWaiter) {
+              this.onFragmentAcked(frag, sackNow)
+              tx.inflight.delete(sackedSeq)
+              this.settle(tx, frag)
+              sackedSettled = true
+            }
+          }
         }
+      }
+    }
+    if (sackedSettled && tx && this.txStreams.get(streamId) === tx) {
+      this.pump(streamId, tx)
+      if (tx.inflight.size === 0) {
+        if (tx.rtoTimer !== null) {
+          this.clock.clearTimeout(tx.rtoTimer)
+          tx.rtoTimer = null
+          tx.rtoTimerAt = Infinity
+        }
+        tx.inflightSince = null
+        tx.stallReported = false
       }
     }
     const dupThresh = this.reliableTransport ? 1 : 3
@@ -1379,7 +1459,7 @@ export class PeerArqSession {
       ack === beforeCumulative &&
       ack === tx.cumulative &&
       ack <= tx.nextSeq &&
-      (tx.inflight.size > 0 || tx.queue.length > 0)
+      (tx.inflight.size > 0 || tx.queue.length > tx.queueHead)
     ) {
       tx.lastAckOrSackAt = this.clock.now()
       tx.stallReported = false
@@ -1404,14 +1484,13 @@ export class PeerArqSession {
       this.armProgress(streamId, tx)
     }
     for (const [seq, frag] of tx.inflight) {
-      if (seq < ack) {
-        this.onFragmentAcked(frag, now)
-        tx.inflight.delete(seq)
-        this.settle(tx, frag)
-      }
+      if (seq >= ack) break
+      this.onFragmentAcked(frag, now)
+      tx.inflight.delete(seq)
+      this.settle(tx, frag)
     }
     this.pump(streamId, tx)
-    if (tx.inflight.size === 0 && tx.queue.length === 0) {
+    if (tx.inflight.size === 0 && tx.queue.length === tx.queueHead) {
       this.clock.clearTimeout(tx.progressTimer)
       tx.progressTimer = null
     }
@@ -1425,25 +1504,6 @@ export class PeerArqSession {
       tx.stallReported = false
     }
     this.maybeClose(streamId)
-  }
-
-  private settleFragment(streamId: number, seq: number): void {
-    const tx = this.txStreams.get(streamId)
-    const frag = tx?.inflight.get(seq)
-    if (!tx || !frag || frag.finWaiter) return
-    this.onFragmentAcked(frag, this.clock.now())
-    tx.inflight.delete(seq)
-    this.settle(tx, frag)
-    this.pump(streamId, tx)
-    if (tx.inflight.size === 0) {
-      if (tx.rtoTimer !== null) {
-        this.clock.clearTimeout(tx.rtoTimer)
-        tx.rtoTimer = null
-        tx.rtoTimerAt = Infinity
-      }
-      tx.inflightSince = null
-      tx.stallReported = false
-    }
   }
 
   private settle(tx: TxStream, frag: TxFragment): void {
@@ -1472,12 +1532,14 @@ export class PeerArqSession {
       for (const waiter of frag.waiters) waiter.reject(error)
       frag.finWaiter?.reject(error)
     }
-    for (const queued of tx.queue) {
+    for (let i = tx.queueHead; i < tx.queue.length; i += 1) {
+      const queued = tx.queue[i]!
       for (const waiter of queued.waiters) waiter.reject(error)
       queued.finWaiter?.reject(error)
     }
     tx.inflight.clear()
     tx.queue.length = 0
+    tx.queueHead = 0
     this.txStreams.delete(streamId)
   }
 }

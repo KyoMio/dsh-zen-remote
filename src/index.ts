@@ -39,7 +39,7 @@ declare module '@deepseek-ai/cordis' {
     'loader/volatile-update'(paths: string[][]): void
   }
 }
-import { readFileConfig, resolveConfig, unwrapVolatile, servesRole, connectsRole, classifyVapidSubject, isRoutableVapidSubject, vapidSubjectFromEmail } from './config.js'
+import { readFileConfig, readFileConfigAsync, resolveConfig, unwrapVolatile, servesRole, connectsRole, classifyVapidSubject, isRoutableVapidSubject, vapidSubjectFromEmail } from './config.js'
 import type { VapidSubjectStatus } from './config.js'
 import { safeNetworkInterfaces } from './network-interfaces.js'
 import { createActivityTracker, createParentIndex, seedParentIndexFromSnapshots, startSweeper, type PersistedSessionSnapshot } from './activity.js'
@@ -2281,7 +2281,16 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     // discipline as serverName in the relay route above); an illegal value
     // falls back inside resolveConfig, and share-store ignores the rest.
     ctx.effect(
-      () => startSweeper({ store, getIdleHours: () => resolveConfig(config, readFileConfig(), process.env).values.idleHours }),
+      () => {
+        const stop = startSweeper({
+          store,
+          getIdleHours: async () => resolveConfig(config, await readFileConfigAsync(), process.env).values.idleHours,
+        })
+        return () => {
+          stop()
+          void store.flush()
+        }
+      },
       'dsh-zen-remote: idle sweeper',
     )
     // The relay routes live where the typertGateway service does (0.2.0

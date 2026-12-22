@@ -165,7 +165,7 @@ type ClearInterval = (handle: unknown) => void
 
 export interface SweeperOptions {
   store: ShareStore
-  getIdleHours: () => number
+  getIdleHours: () => number | Promise<number>
   intervalMs?: number
   setIntervalImpl?: StartInterval
   clearIntervalImpl?: ClearInterval
@@ -190,9 +190,25 @@ export function startSweeper(options: SweeperOptions): () => void {
   const setIntervalImpl: StartInterval = options.setIntervalImpl ?? ((callback, ms) => setInterval(callback, ms))
   const clearIntervalImpl: ClearInterval =
     options.clearIntervalImpl ?? ((handle) => clearInterval(handle as ReturnType<typeof setInterval>))
+  let inFlight = false
   const tick = () => {
+    if (inFlight) return
     try {
-      store.setIdleHours(getIdleHours())
+      const next = getIdleHours()
+      if (next !== null && typeof next === 'object' && typeof (next as PromiseLike<number>).then === 'function') {
+        inFlight = true
+        void Promise.resolve(next)
+          .then((hours) => {
+            store.setIdleHours(hours)
+            store.sweep()
+          })
+          .catch(() => {})
+          .finally(() => {
+            inFlight = false
+          })
+        return
+      }
+      store.setIdleHours(next as number)
       store.sweep()
     } catch {
     }

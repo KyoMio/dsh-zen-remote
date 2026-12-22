@@ -1,8 +1,18 @@
 import type { ClientContext } from '../compat/types.ts'
+import { recordTouchesSelector, subscribeBodyMutations } from '../dom-observer.ts'
 
 const PHONE_QUERY = '(max-width: 767px)'
 
 const BAR_SELECTOR = '[data-slot="conversation.composer.bar"]'
+const COMPOSER_WATCH_SELECTOR = [
+  BAR_SELECTOR,
+  '[data-slot="conversation.input.dock"]',
+  '[data-slot="conversation.input.right"]',
+  '[data-slot="conversation.input.left"]',
+  '[data-mobile-nav="composer-chips"]',
+  '[data-zen-composer-extra]',
+].join(', ')
+const COMPOSER_TARGET_SELECTOR = `${BAR_SELECTOR}, [data-slot="conversation.input.dock"]`
 
 /**
  * Where a secondary control can legally sit in the composer, as ONE selector
@@ -282,19 +292,31 @@ export function installModelSheetExtras(ctx: ClientContext): void {
 
     // Synchronous in the observer callback, never behind rAF: the callback is
     // a microtask and runs before this frame paints, so the strip and the
-    // parked nodes are in place the first time their frame is drawn. A rAF
-    // would land a frame late (AGENTS.md's "晚一帧" rule). Body-level
-    // childList is the same shape modal-back.ts uses. The observer also sees
-    // this effect's own moves; sync is idempotent, so the extra pass is a
-    // no-op.
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, { childList: true, subtree: true })
-    phone.addEventListener('change', sync)
-    sync()
+    // parked nodes are in place the first time their frame is drawn.
+    let offObserver: (() => void) | undefined
+    const syncSubscription = (): void => {
+      if (phone.matches) {
+        if (offObserver === undefined) {
+          offObserver = subscribeBodyMutations({
+            match: (record) => recordTouchesSelector(record, COMPOSER_WATCH_SELECTOR, COMPOSER_TARGET_SELECTOR),
+            onMutation: sync,
+          })
+        }
+        sync()
+      } else {
+        offObserver?.()
+        offObserver = undefined
+        releaseAll()
+      }
+    }
+
+    phone.addEventListener('change', syncSubscription)
+    syncSubscription()
 
     return () => {
-      observer.disconnect()
-      phone.removeEventListener('change', sync)
+      offObserver?.()
+      offObserver = undefined
+      phone.removeEventListener('change', syncSubscription)
       releaseAll()
     }
   }, 'dsh-mobile-nav: composer chips extras')

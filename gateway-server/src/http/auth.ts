@@ -82,11 +82,19 @@ export interface ApiServerConfig {
   runtimeMeta?: GatewayRuntimeMeta;
 }
 
+export interface RuntimeStatsSnapshot {
+  totalOnlineDevices: number;
+  totalLiveRelayKbps: number;
+  onlineByUser: Map<string, number>;
+  relayKbpsByUser: Map<string, number>;
+}
+
 /** PG-5 运行时注入：WS 在线表与实时中继速率的查询口；缺省全 0 */
 export interface GatewayRuntimeStats {
   getOnlineCountByNetwork(networkId: string): number;
   getOnlineCountByUser(userId: string): number;
   getRelayKbpsByUser(userId: string): number;
+  snapshotRuntimeStats?(): RuntimeStatsSnapshot;
 }
 
 export const NOOP_RUNTIME_STATS: GatewayRuntimeStats = {

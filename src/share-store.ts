@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { basename } from 'node:path'
 import { isVirtual } from './virtual-id.js'
-import { ensureSharesMigrated, readStateFile, STATE_FILE_NAME, writeStateFile } from './state-store.js'
+import { ensureSharesMigrated, readStateFile, STATE_FILE_NAME, writeStateFileAsync } from './state-store.js'
 import { isPlainObject } from './plain-object.js'
 import { renameWithRetrySync } from './fs-atomic.js'
 
@@ -40,6 +40,9 @@ export interface ShareStore {
   share(sessionId: string): boolean
   /** Remove a session from the table. True when it was actually removed. */
   unshare(sessionId: string, reason: UnshareReason): boolean
+  /** Remove multiple sessions in one batched state write. Returns the removed
+   * ids in input order (duplicates ignored). */
+  unshareMany(sessionIds: Iterable<string>, reason: UnshareReason): string[]
   /** Whether the session itself is in the table (inheritance NOT applied). */
   isShared(sessionId: string): boolean
   /** Whether the session is reachable for remote access: itself shared, or
@@ -63,6 +66,8 @@ export interface ShareStore {
   /** Observe share/unshare events. Listener errors are swallowed. Returns
    * an unsubscribe function. */
   subscribe(listener: (event: ShareEvent) => void): () => void
+  /** Wait for all queued async persistence writes to finish. */
+  flush(): Promise<void>
 }
 
 const FILE_VERSION = 1
@@ -109,11 +114,13 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
 
   const sessions = new Map<string, Row>()
 
-  const activityFlushedAt = new Map<string, number>()
+  let lastActivityFlushAt: number | undefined
 
   const listeners = new Set<(event: ShareEvent) => void>()
 
   let lastWriteError: unknown
+  let persistDirty = false
+  let persistLoop: Promise<void> | undefined
 
   const isStateFile = basename(file) === STATE_FILE_NAME
   if (isStateFile) {
@@ -169,24 +176,41 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
     }
   }
 
-  function persist(): void {
-    const fileSessions: Record<string, PersistedRow> = Object.create(null)
-    for (const [id, row] of sessions) {
-      fileSessions[id] = { sharedAt: row.sharedAt, lastActivityAt: row.lastActivityAt }
-    }
-    try {
-      writeStateFile(file, (current) => ({ ...current, version: FILE_VERSION, sessions: fileSessions }))
-      lastWriteError = undefined
-    } catch (error) {
-      lastWriteError = error
+  async function drainPersist(): Promise<void> {
+    await Promise.resolve()
+    while (persistDirty) {
+      persistDirty = false
+      const fileSessions: Record<string, PersistedRow> = Object.create(null)
+      for (const [id, row] of sessions) {
+        fileSessions[id] = { sharedAt: row.sharedAt, lastActivityAt: row.lastActivityAt }
+      }
+      try {
+        await writeStateFileAsync(file, (current) => ({ ...current, version: FILE_VERSION, sessions: fileSessions }))
+        lastWriteError = undefined
+      } catch (error) {
+        lastWriteError = error
+      }
     }
   }
 
-  function flushActivity(id: string, t: number): void {
-    const flushedAt = activityFlushedAt.get(id)
-    if (flushedAt !== undefined && t - flushedAt < ACTIVITY_FLUSH_INTERVAL_MS) return
-    activityFlushedAt.set(id, t)
-    persist()
+  function schedulePersist(): void {
+    persistDirty = true
+    if (persistLoop !== undefined) return
+    const loop = drainPersist().finally(() => {
+      if (persistLoop === loop) {
+        persistLoop = undefined
+      }
+      if (persistDirty) {
+        schedulePersist()
+      }
+    })
+    persistLoop = loop
+  }
+
+  function flushActivity(t: number): void {
+    if (lastActivityFlushAt !== undefined && t - lastActivityFlushAt < ACTIVITY_FLUSH_INTERVAL_MS) return
+    lastActivityFlushAt = t
+    schedulePersist()
   }
 
   const store: ShareStore = {
@@ -197,13 +221,13 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
       const existing = sessions.get(sessionId)
       if (existing !== undefined) {
         existing.lastActivityAt = t
-        activityFlushedAt.set(sessionId, t)
-        persist()
+        lastActivityFlushAt = t
+        schedulePersist()
         return false
       }
       sessions.set(sessionId, { sharedAt: t, lastActivityAt: t, busy: false })
-      activityFlushedAt.set(sessionId, t)
-      persist()
+      lastActivityFlushAt = t
+      schedulePersist()
       emit({ type: 'shared', sessionId })
       return true
     },
@@ -211,10 +235,21 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
     unshare(sessionId, reason) {
       if (!isValidId(sessionId) || !sessions.has(sessionId)) return false
       sessions.delete(sessionId)
-      activityFlushedAt.delete(sessionId)
-      persist()
+      schedulePersist()
       emit({ type: 'unshared', sessionId, reason })
       return true
+    },
+
+    unshareMany(sessionIds, reason) {
+      const removed: string[] = []
+      for (const sessionId of sessionIds) {
+        if (!isValidId(sessionId) || !sessions.has(sessionId)) continue
+        sessions.delete(sessionId)
+        removed.push(sessionId)
+        emit({ type: 'unshared', sessionId, reason })
+      }
+      if (removed.length > 0) schedulePersist()
+      return removed
     },
 
     isShared(sessionId) {
@@ -247,7 +282,7 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
       if (row === undefined) return
       const t = now()
       row.lastActivityAt = t
-      flushActivity(sessionId, t)
+      flushActivity(t)
     },
 
     setBusy(sessionId, busy) {
@@ -257,7 +292,7 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
       if (!busy) {
         const t = now()
         row.lastActivityAt = t
-        flushActivity(sessionId, t)
+        flushActivity(t)
       }
     },
 
@@ -269,8 +304,7 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
         if (!row.busy && t - row.lastActivityAt >= idleMs) expired.push(id)
       }
       expired.sort()
-      for (const id of expired) store.unshare(id, 'idle')
-      return expired
+      return store.unshareMany(expired, 'idle')
     },
 
     remainingMs(sessionId) {
@@ -302,6 +336,15 @@ export function createShareStore(options: ShareStoreOptions): ShareStore {
       listeners.add(listener)
       return () => {
         listeners.delete(listener)
+      }
+    },
+
+    async flush() {
+      while (persistLoop !== undefined || persistDirty) {
+        if (persistLoop === undefined) {
+          schedulePersist()
+        }
+        await persistLoop
       }
     },
   }

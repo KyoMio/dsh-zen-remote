@@ -246,6 +246,21 @@ export class PeerRateLimiter {
     return { totalKbps: this.kbPerSec(totalBytes), byNodeKbps, byPairKbps };
   }
 
+  /** Single-pass aggregation of live relay KB/s across all networks in the sliding window. */
+  snapshotAllNetworkRates(): Map<string, number> {
+    this.pruneWindow();
+    const byNetworkBytes = new Map<string, number>();
+    for (let i = this.head; i < this.events.length; i++) {
+      const e = this.events[i] as WindowEvent;
+      byNetworkBytes.set(e.networkId, (byNetworkBytes.get(e.networkId) ?? 0) + e.bytes);
+    }
+    const byNetworkKbps = new Map<string, number>();
+    for (const [networkId, bytes] of byNetworkBytes) {
+      byNetworkKbps.set(networkId, this.kbPerSec(bytes));
+    }
+    return byNetworkKbps;
+  }
+
   /** 窗口字节 → KB/s（1024 字节/秒）。绝不乘 8：那是把单位变成 kilobits 的老错 */
   private kbPerSec(windowBytes: number): number {
     return windowBytes / (this.windowMs / 1000) / 1024;

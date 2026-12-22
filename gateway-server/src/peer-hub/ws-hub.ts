@@ -2681,6 +2681,52 @@ export class PeerWsHub {
     return total;
   }
 
+  /** Single-pass runtime snapshot of online devices and live relay KB/s across all active connections. */
+  snapshotRuntimeStats(): {
+    totalOnlineDevices: number;
+    totalLiveRelayKbps: number;
+    onlineByUser: Map<string, number>;
+    relayKbpsByUser: Map<string, number>;
+  } {
+    const networkRates = this.limiter.snapshotAllNetworkRates();
+    const onlineByUser = new Map<string, number>();
+    const relayKbpsByUser = new Map<string, number>();
+    let totalOnlineDevices = 0;
+    let totalLiveRelayKbps = 0;
+
+    for (const [networkId, net] of this.conns) {
+      const networkKbps = networkRates.get(networkId) ?? 0;
+      totalLiveRelayKbps += networkKbps;
+      totalOnlineDevices += net.size;
+
+      let singleOwner: string | undefined;
+      let ownersInNet: Set<string> | undefined;
+      for (const conn of net.values()) {
+        const ownerId = conn.ownerId;
+        onlineByUser.set(ownerId, (onlineByUser.get(ownerId) ?? 0) + 1);
+        if (singleOwner === undefined) {
+          singleOwner = ownerId;
+        } else if (singleOwner !== ownerId) {
+          if (ownersInNet === undefined) {
+            ownersInNet = new Set<string>([singleOwner]);
+          }
+          ownersInNet.add(ownerId);
+        }
+      }
+      if (networkKbps > 0) {
+        if (ownersInNet !== undefined) {
+          for (const ownerId of ownersInNet) {
+            relayKbpsByUser.set(ownerId, (relayKbpsByUser.get(ownerId) ?? 0) + networkKbps);
+          }
+        } else if (singleOwner !== undefined) {
+          relayKbpsByUser.set(singleOwner, (relayKbpsByUser.get(singleOwner) ?? 0) + networkKbps);
+        }
+      }
+    }
+
+    return { totalOnlineDevices, totalLiveRelayKbps, onlineByUser, relayKbpsByUser };
+  }
+
   /**
    * 触发一次刷盘（内部定时器、手动调用与未来关停补刷共用同一入口）。
    * PC-19 fix1 意图合并：空闲即开一轮；已有在途轮时全部重叠意图合并为至多

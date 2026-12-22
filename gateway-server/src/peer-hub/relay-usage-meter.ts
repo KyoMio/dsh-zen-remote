@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type { RelayLease, RelayLeaseRequest, RelayUsageBatch } from '../store/types.js';
 
 interface MeterBackend {
@@ -18,23 +18,35 @@ interface LocalLease {
   closing: number;
 }
 
+interface LeaseDelta {
+  consumed: number;
+  dataBytes: number;
+  controlBytes: number;
+  outboundBytes: number;
+  inboundBytes: number;
+}
+
 const REQUEST_BYTES = 256 * 1024;
 const EARLY_RENEW_BYTES = 16 * 1024;
 const MAX_BUFFERED_NETWORKS = 2048;
 const MAX_DEFERRED_BYTES = 1024 * 1024;
 const MAX_DEFERRED_SLOT_BYTES = 64 * 1024;
 const DEFER_TIMEOUT_MS = 2000;
+const DEFAULT_CHECKPOINT_EVERY_MS = 250;
 const MAX_CONSECUTIVE_WRITE_FAILURES = 5;
 const slot = (networkId: string, isData: boolean) => `${networkId}:${Number(isData)}`;
 
 export class RelayUsageMeter {
   readonly #db: DatabaseSync;
+  readonly #updateLeaseStmt: StatementSync;
   readonly #bootId = randomUUID();
   readonly #leases = new Map<string, LocalLease>();
+  readonly #deltas = new Map<string, LeaseDelta>();
   readonly #loading = new Map<string, Promise<void>>();
   readonly #deferred = new Map<string, { bytes: number; retry: (() => void)[]; timer: ReturnType<typeof setTimeout> }>();
   readonly #retryAfter = new Map<string, number>();
   readonly #timer: ReturnType<typeof setInterval>;
+  readonly #checkpointTimer: ReturnType<typeof setInterval>;
   readonly #now: () => number;
   #flush: Promise<void> | undefined;
   #stop = false;
@@ -47,7 +59,7 @@ export class RelayUsageMeter {
     path: string,
     private readonly relayId: string,
     private readonly backend: MeterBackend,
-    options: { now?: () => number; reportEveryMs?: number; onError?: (message: string) => void } = {},
+    options: { now?: () => number; reportEveryMs?: number; checkpointEveryMs?: number; onError?: (message: string) => void } = {},
   ) {
     this.#now = options.now ?? Date.now;
     this.#db = new DatabaseSync(path);
@@ -76,6 +88,17 @@ export class RelayUsageMeter {
         }
       }
     }
+    this.#updateLeaseStmt = this.#db.prepare(`UPDATE pending_leases SET consumed = consumed + ?, data_bytes = data_bytes + ?,
+      control_bytes = control_bytes + ?, outbound_bytes = outbound_bytes + ?,
+      inbound_bytes = inbound_bytes + ? WHERE id = ?`);
+    this.#checkpointTimer = setInterval(() => {
+      try {
+        this.flushDeltas();
+      } catch {
+        options.onError?.('relay usage checkpoint is pending');
+      }
+    }, options.checkpointEveryMs ?? DEFAULT_CHECKPOINT_EVERY_MS);
+    this.#checkpointTimer.unref();
     this.#timer = setInterval(() => void this.flush().catch(() => options.onError?.('relay usage report is pending')),
       options.reportEveryMs ?? 2000);
     this.#timer.unref();
@@ -98,24 +121,54 @@ export class RelayUsageMeter {
     const selected = lease;
     return () => {
       if (isData) selected.granted = (selected.granted ?? 0) - bytes;
-      try {
-        this.#db.prepare(`UPDATE pending_leases SET consumed = consumed + ?, data_bytes = data_bytes + ?,
-          control_bytes = control_bytes + ?, outbound_bytes = outbound_bytes + ?,
-          inbound_bytes = inbound_bytes + ? WHERE id = ?`).run(
-          isData ? bytes : 0, isData ? bytes : 0, isData ? 0 : bytes,
-          direction === 'out' ? bytes : 0, direction === 'in' ? bytes : 0, selected.id,
-        );
-        this.#consecutiveFailures = 0;
-        this.#lastError = null;
-      } catch (error) {
-        this.#consecutiveFailures += 1;
-        this.#lastError = error instanceof Error ? error.message : String(error);
-        if (this.#consecutiveFailures >= MAX_CONSECUTIVE_WRITE_FAILURES) {
-          this.#broken = true;
-        }
-        throw error;
+      let delta = this.#deltas.get(selected.id);
+      if (delta === undefined) {
+        delta = { consumed: 0, dataBytes: 0, controlBytes: 0, outboundBytes: 0, inboundBytes: 0 };
+        this.#deltas.set(selected.id, delta);
       }
+      if (isData) {
+        delta.consumed += bytes;
+        delta.dataBytes += bytes;
+      } else {
+        delta.controlBytes += bytes;
+      }
+      if (direction === 'out') delta.outboundBytes += bytes;
+      else if (direction === 'in') delta.inboundBytes += bytes;
     };
+  }
+
+  /** Flush all buffered in-memory lease byte deltas into SQLite in one transaction. */
+  flushDeltas(): void {
+    if (this.#deltas.size === 0) return;
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const [leaseId, delta] of this.#deltas) {
+        this.#updateLeaseStmt.run(
+          delta.consumed,
+          delta.dataBytes,
+          delta.controlBytes,
+          delta.outboundBytes,
+          delta.inboundBytes,
+          leaseId,
+        );
+      }
+      this.#db.exec('COMMIT');
+      this.#deltas.clear();
+      this.#consecutiveFailures = 0;
+      this.#lastError = null;
+    } catch (error) {
+      try {
+        this.#db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback errors if the transaction was already aborted by SQLite.
+      }
+      this.#consecutiveFailures += 1;
+      this.#lastError = error instanceof Error ? error.message : String(error);
+      if (this.#consecutiveFailures >= MAX_CONSECUTIVE_WRITE_FAILURES) {
+        this.#broken = true;
+      }
+      throw error;
+    }
   }
 
   /** Report whether the local SQLite lease ledger is healthy. */
@@ -189,6 +242,7 @@ export class RelayUsageMeter {
   }
 
   #expire(key: string, lease: LocalLease): void {
+    this.flushDeltas();
     this.#db.prepare('UPDATE pending_leases SET closing = 1 WHERE id = ?').run(lease.id);
     if (this.#leases.get(key) === lease) this.#leases.delete(key);
   }
@@ -247,8 +301,10 @@ export class RelayUsageMeter {
   }
 
   async #report(): Promise<void> {
+    this.flushDeltas();
     const now = this.#now();
     for (const [key, lease] of this.#leases) if (this.#stop || (lease.expires_at ?? 0) <= now) this.#expire(key, lease);
+    this.flushDeltas();
     for (const [key, retry] of this.#retryAfter) if (retry <= now) this.#retryAfter.delete(key);
     const errors: unknown[] = [];
     const abandoned = this.#db.prepare('SELECT * FROM pending_leases WHERE closing = 1 AND granted IS NULL LIMIT 32').all() as unknown as LocalLease[];
@@ -306,6 +362,7 @@ export class RelayUsageMeter {
   async close(): Promise<void> {
     if (this.#stop) return;
     this.#stop = true;
+    clearInterval(this.#checkpointTimer);
     clearInterval(this.#timer);
     try {
       await Promise.all(this.#loading.values());

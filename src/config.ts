@@ -29,6 +29,7 @@
  */
 
 import { readFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { homedir, hostname } from 'node:os'
 import { join } from 'node:path'
 import z from '@deepseek-ai/schemastery'
@@ -654,6 +655,20 @@ export function readFileConfig(env: NodeJS.ProcessEnv = process.env): Record<str
   try {
     const home = env.DSH_HOME ?? join(homedir(), '.dsh')
     const parsed: unknown = JSON.parse(readFileSync(join(home, 'lan-gate.config.json'), 'utf8'))
+    return asLayer(parsed)
+  } catch {
+    return {}
+  }
+}
+
+/**
+ * Async variant of {@link readFileConfig} for background timers and hot paths
+ * so the event loop never blocks on reading `lan-gate.config.json`.
+ */
+export async function readFileConfigAsync(env: NodeJS.ProcessEnv = process.env): Promise<Record<string, unknown>> {
+  try {
+    const home = env.DSH_HOME ?? join(homedir(), '.dsh')
+    const parsed: unknown = JSON.parse(await readFile(join(home, 'lan-gate.config.json'), 'utf8'))
     return asLayer(parsed)
   } catch {
     return {}

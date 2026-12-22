@@ -4,6 +4,7 @@ import { IconPanelLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitiv
 import { NS } from './locales.ts'
 import { collapseInitialLandscapePanels, LANDSCAPE_PHONE_QUERY } from './sidebar-panels.ts'
 import { findComposerInput } from './compat/composer-input.ts'
+import { recordTouchesSelector, subscribeBodyMutations, subscribeDocumentMutations } from './dom-observer.ts'
 
 export interface MobileNavOverlayProps extends PropsRuntime<'shell.overlay'>, PropsLocale<typeof NS> {
   toggleSidebar: () => void
@@ -74,14 +75,11 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
     }
     const sync = () => setFabVisible(document.querySelector('[data-phase="active"]') === null)
     sync()
-    const observer = new MutationObserver(sync)
-    observer.observe(document.documentElement, {
-      subtree: true,
-      childList: true,
-      attributes: true,
-      attributeFilter: ['data-phase'],
+    return subscribeDocumentMutations({
+      attributes: ['data-phase'],
+      match: (record) => record.type === 'attributes' || recordTouchesSelector(record, '[data-phase]'),
+      onMutation: sync,
     })
-    return () => observer.disconnect()
   }, [tablet])
 
   // Escape closes the drawer — but yields to an open modal dialog (e.g. the
@@ -134,7 +132,6 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   useEffect(() => {
     if (!mobile) return
     let button: HTMLButtonElement | null = null
-    let observer: MutationObserver | null = null
     const onClick = (): void => {
       findFrame()?.toggleAttribute('data-mobile-preview-full')
     }
@@ -160,10 +157,16 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
       if (button.parentElement !== col) col.appendChild(button)
     }
     ensure()
-    observer = new MutationObserver(ensure)
-    observer.observe(document.body, { childList: true, subtree: true })
+    const offObserver = subscribeBodyMutations({
+      match: (record) => recordTouchesSelector(
+        record,
+        '[data-aionui-preview-col], [data-mobile-nav="preview-full-toggle"]',
+        '[data-aionui-preview-col]',
+      ),
+      onMutation: ensure,
+    })
     return () => {
-      observer.disconnect()
+      offObserver()
       button?.remove()
     }
   }, [mobile, t])
@@ -179,7 +182,6 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   // is untouched.
   useEffect(() => {
     if (!mobile) return
-    let observer: MutationObserver | null = null
     const ensure = (): void => {
       const chip = document.querySelector(
         '[data-slot="conversation.input.dock"] [data-gitgraph-chip-anchor]',
@@ -190,10 +192,16 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
       if (chip.parentElement !== card) card.insertBefore(chip, card.firstChild)
     }
     ensure()
-    observer = new MutationObserver(ensure)
-    observer.observe(document.body, { childList: true, subtree: true })
+    const offObserver = subscribeBodyMutations({
+      match: (record) => recordTouchesSelector(
+        record,
+        '[data-gitgraph-chip-anchor], [data-slot="conversation.input.dock"], [class$="_card"]',
+        '[data-slot="conversation.input.dock"], [class$="_card"]',
+      ),
+      onMutation: ensure,
+    })
     return () => {
-      observer?.disconnect()
+      offObserver()
       const chip = document.querySelector(
         '[data-slot="conversation.input.dock"] [data-gitgraph-chip-anchor]',
       )
@@ -214,7 +222,6 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   // querying the nav first makes the move a no-op there.
   useEffect(() => {
     if (!mobile) return
-    let observer: MutationObserver | null = null
     const ensure = (): void => {
       const dialog = document.querySelector('[aria-modal="true"]')
       if (dialog === null) return
@@ -229,9 +236,14 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
       if (header.parentElement !== nav) nav.appendChild(header)
     }
     ensure()
-    observer = new MutationObserver(ensure)
-    observer.observe(document.body, { childList: true, subtree: true })
-    return () => observer?.disconnect()
+    return subscribeBodyMutations({
+      match: (record) => recordTouchesSelector(
+        record,
+        '[aria-modal="true"], [class$="_nav"], [class$="_header"]',
+        '[aria-modal="true"]',
+      ),
+      onMutation: ensure,
+    })
   }, [mobile])
 
   if (!tablet) return null

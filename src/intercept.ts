@@ -5227,6 +5227,34 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
   }
 
+  async function runLocalAndRemote<T>(
+    endpoint: string,
+    payload: unknown,
+    signal: AbortSignal | undefined,
+    peer: unknown,
+    startRemote: () => Promise<T> | undefined,
+    merge: (localValue: unknown, remote: T) => unknown,
+  ): Promise<unknown> {
+    const localPromise = Promise.resolve(
+      (chainTarget.dispatchRpc as (this: unknown, ...callArgs: unknown[]) => unknown).call(
+        raw,
+        endpoint,
+        payload,
+        signal,
+        peer,
+      ),
+    )
+    const remotePromise = startRemote()
+    if (remotePromise !== undefined) {
+      remotePromise.catch(() => {})
+    }
+    const localEnvelope = (await localPromise) as unknown
+    if (!isPlainObject(localEnvelope) || localEnvelope.ok !== true) return localEnvelope
+    if (remotePromise === undefined) return localEnvelope
+    const remote = await remotePromise
+    return { ok: true, value: merge(localEnvelope.value, remote) }
+  }
+
   async function mergedSessionListCall(
     endpoint: string,
     payload: unknown,
@@ -5234,50 +5262,67 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     signal: AbortSignal | undefined,
     peer: unknown,
   ): Promise<unknown> {
-    const localEnvelope = (await (chainTarget.dispatchRpc as (this: unknown, ...callArgs: unknown[]) => unknown).call(
-      raw,
+    const request = isPlainObject(args) ? args._request : undefined
+    const hasCursor = isPlainObject(request) && request.cursor !== undefined
+    const invokeArgs = isPlainObject(args) ? args : {}
+    if (pool !== undefined) {
+      return runLocalAndRemote(
+        endpoint,
+        payload,
+        signal,
+        peer,
+        () => {
+          if (hasCursor) return undefined
+          const online = pool.entries().filter((entry) => entry.serverId !== undefined && entry.client.state === 'online')
+          if (online.length === 0) return undefined
+          return Promise.all(
+            online.map((entry) =>
+              entry.client.invoke('session', 'list', invokeArgs, signal).then(
+                (value) => ({ ok: true as const, value, serverId: entry.serverId as string }),
+                (error: unknown) => ({ ok: false as const, error, serverId: entry.serverId as string }),
+              ),
+            ),
+          )
+        },
+        (localValue, settled) => {
+          let value = localValue
+          for (const result of settled) {
+            if (!result.ok) {
+              recordFailure(endpoint, result.error instanceof RelayError ? result.error.code : 'internal')
+              continue
+            }
+            noteRemoteSessionListCwds(result.value, result.serverId)
+            prewarmScheduler?.noteSessionList(result.serverId, result.value)
+            value = mergeSessionList(value, result.value, result.serverId, remoteDefaultOf(result.serverId))
+          }
+          return value
+        },
+      )
+    }
+    const identity = relayIdentityOf(singleRelay)
+    return runLocalAndRemote(
       endpoint,
       payload,
       signal,
       peer,
-    )) as unknown
-    if (!isPlainObject(localEnvelope) || localEnvelope.ok !== true) return localEnvelope
-    const request = isPlainObject(args) ? args._request : undefined
-    if (isPlainObject(request) && request.cursor !== undefined) return localEnvelope
-    if (pool !== undefined) {
-      const online = pool.entries().filter((entry) => entry.serverId !== undefined && entry.client.state === 'online')
-      if (online.length === 0) return localEnvelope
-      const settled = await Promise.all(
-        online.map((entry) =>
-          entry.client.invoke('session', 'list', isPlainObject(args) ? args : {}, signal).then(
-            (value) => ({ ok: true as const, value, serverId: entry.serverId as string }),
-            (error: unknown) => ({ ok: false as const, error, serverId: entry.serverId as string }),
-          ),
-        ),
-      )
-      let value = localEnvelope.value
-      for (const result of settled) {
+      () => {
+        if (hasCursor || identity === undefined || singleRelay.state !== 'online') return undefined
+        return singleRelay.invoke('session', 'list', invokeArgs, signal).then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        )
+      },
+      (localValue, result) => {
         if (!result.ok) {
           recordFailure(endpoint, result.error instanceof RelayError ? result.error.code : 'internal')
-          continue
+          return localValue
         }
-        noteRemoteSessionListCwds(result.value, result.serverId)
-        prewarmScheduler?.noteSessionList(result.serverId, result.value)
-        value = mergeSessionList(value, result.value, result.serverId, remoteDefaultOf(result.serverId))
-      }
-      return { ok: true, value }
-    }
-    const identity = relayIdentityOf(singleRelay)
-    if (identity === undefined || singleRelay.state !== 'online') return localEnvelope
-    try {
-      const remote = await singleRelay.invoke('session', 'list', isPlainObject(args) ? args : {}, signal)
-      noteRemoteSessionListCwds(remote, identity.serverId)
-      prewarmScheduler?.noteSessionList(identity.serverId, remote)
-      return { ok: true, value: mergeSessionList(localEnvelope.value, remote, identity.serverId, remoteDefaultOf(identity.serverId)) }
-    } catch (error) {
-      recordFailure(endpoint, error instanceof RelayError ? error.code : 'internal')
-      return localEnvelope
-    }
+        const serverId = identity!.serverId
+        noteRemoteSessionListCwds(result.value, serverId)
+        prewarmScheduler?.noteSessionList(serverId, result.value)
+        return mergeSessionList(localValue, result.value, serverId, remoteDefaultOf(serverId))
+      },
+    )
   }
 
   async function mergedModelCatalogCall(
@@ -5286,85 +5331,109 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     signal: AbortSignal | undefined,
     peer: unknown,
   ): Promise<unknown> {
-    const localEnvelope = (await (chainTarget.dispatchRpc as (this: unknown, ...callArgs: unknown[]) => unknown).call(
-      raw,
+    if (pool !== undefined) {
+      const entries = pool.entries().filter((entry) => entry.serverId !== undefined)
+      return runLocalAndRemote(
+        endpoint,
+        payload,
+        signal,
+        peer,
+        () => {
+          if (entries.length === 0) return undefined
+          const online = entries.filter((entry) => entry.client.state === 'online')
+          if (online.length === 0) return Promise.resolve([])
+          return Promise.all(
+            online.map((entry) =>
+              Promise.resolve()
+                .then(() =>
+                  invokeCatalogCompat(
+                    (ns, m, a, s) => entry.client.invoke(ns, m, a, s),
+                    {},
+                    signal,
+                    entry.client.handshakeInfo?.capabilities,
+                  ),
+                )
+                .then(
+                  ({ value }) => ({ ok: true as const, value, serverId: entry.serverId as string }),
+                  (error: unknown) => ({ ok: false as const, error, serverId: entry.serverId as string }),
+                ),
+            ),
+          )
+        },
+        (localValue, settled) => {
+          const resultsByServer = new Map(settled.map((result) => [result.serverId, result]))
+          let acc = localValue
+          for (const entry of entries) {
+            const serverId = entry.serverId as string
+            const identity: MergerIdentity = { serverId, serverName: entry.displayName }
+            const result = resultsByServer.get(serverId)
+            if (result === undefined) {
+              const cached = serverCatalogCaches.get(serverId)
+              if (cached !== undefined) acc = mergeModelCatalogs(acc, cached.value, cached.identity)
+              continue
+            }
+            if (!result.ok) {
+              recordFailure(endpoint, result.error instanceof RelayError ? result.error.code : 'internal')
+              const cached = serverCatalogCaches.get(serverId)
+              if (cached !== undefined) acc = mergeModelCatalogs(acc, cached.value, cached.identity)
+              continue
+            }
+            serverCatalogCaches.set(serverId, { identity, value: result.value })
+            acc = mergeModelCatalogs(acc, result.value, identity)
+          }
+          for (const serverId of [...serverCatalogCaches.keys()]) {
+            if (!entries.some((entry) => entry.serverId === serverId)) serverCatalogCaches.delete(serverId)
+          }
+          return acc
+        },
+      )
+    }
+    const snap = relaySnapshotOf(singleRelay)
+    const identity = snap?.identity
+    const onlineAtStart = identity !== undefined && singleRelay.state === 'online'
+    const generation = catalogGeneration
+    type SingleCatalogOutcome =
+      | { mode: 'offline' }
+      | { mode: 'online'; ok: true; value: unknown }
+      | { mode: 'online'; ok: false; error: unknown }
+    return runLocalAndRemote<SingleCatalogOutcome>(
       endpoint,
       payload,
       signal,
       peer,
-    )) as unknown
-    if (!isPlainObject(localEnvelope) || localEnvelope.ok !== true) return localEnvelope
-    if (pool !== undefined) {
-      const entries = pool.entries().filter((entry) => entry.serverId !== undefined)
-      if (entries.length === 0) return localEnvelope
-      const online = entries.filter((entry) => entry.client.state === 'online')
-      const settled =
-        online.length === 0
-          ? []
-          : await Promise.all(
-              online.map((entry) =>
-                Promise.resolve()
-                  .then(() =>
-                    invokeCatalogCompat(
-                      (ns, m, a, s) => entry.client.invoke(ns, m, a, s),
-                      {},
-                      signal,
-                      entry.client.handshakeInfo?.capabilities,
-                    ),
-                  )
-                  .then(
-                    ({ value }) => ({ ok: true as const, value, serverId: entry.serverId as string }),
-                    (error: unknown) => ({ ok: false as const, error, serverId: entry.serverId as string }),
-                  ),
-              ),
-            )
-      const resultsByServer = new Map(settled.map((result) => [result.serverId, result]))
-      let acc = localEnvelope.value
-      for (const entry of entries) {
-        const serverId = entry.serverId as string
-        const identity: MergerIdentity = { serverId, serverName: entry.displayName }
-        const result = resultsByServer.get(serverId)
-        if (result === undefined) {
-          const cached = serverCatalogCaches.get(serverId)
-          if (cached !== undefined) acc = mergeModelCatalogs(acc, cached.value, cached.identity)
-          continue
+      () => {
+        if (!onlineAtStart) {
+          return Promise.resolve<SingleCatalogOutcome>({ mode: 'offline' })
         }
-        if (!result.ok) {
-          recordFailure(endpoint, result.error instanceof RelayError ? result.error.code : 'internal')
-          const cached = serverCatalogCaches.get(serverId)
-          if (cached !== undefined) acc = mergeModelCatalogs(acc, cached.value, cached.identity)
-          continue
+        return Promise.resolve()
+          .then(() =>
+            invokeCatalogCompat((ns, m, a, s) => singleRelay.invoke(ns, m, a, s), {}, signal, snap?.capabilities),
+          )
+          .then(
+            ({ value }): SingleCatalogOutcome => ({ mode: 'online', ok: true, value }),
+            (error: unknown): SingleCatalogOutcome => ({ mode: 'online', ok: false, error }),
+          )
+      },
+      (localValue, outcome) => {
+        if (outcome.mode === 'online') {
+          if (!outcome.ok) {
+            recordFailure(endpoint, outcome.error instanceof RelayError ? outcome.error.code : 'internal')
+            return localValue
+          }
+          rememberServerCatalog(identity!, outcome.value, generation)
+          return mergeModelCatalogs(localValue, outcome.value, identity!)
         }
-        serverCatalogCaches.set(serverId, { identity, value: result.value })
-        acc = mergeModelCatalogs(acc, result.value, identity)
-      }
-      for (const serverId of [...serverCatalogCaches.keys()]) {
-        if (!entries.some((entry) => entry.serverId === serverId)) serverCatalogCaches.delete(serverId)
-      }
-      return { ok: true, value: acc }
-    }
-    const snap = relaySnapshotOf(singleRelay)
-    const identity = snap?.identity
-    if (identity !== undefined && singleRelay.state === 'online') {
-      try {
-        const generation = catalogGeneration
-        const { value: remote } = await invokeCatalogCompat((ns, m, a, s) => singleRelay.invoke(ns, m, a, s), {}, signal, snap?.capabilities)
-        rememberServerCatalog(identity, remote, generation)
-        return { ok: true, value: mergeModelCatalogs(localEnvelope.value, remote, identity) }
-      } catch (error) {
-        recordFailure(endpoint, error instanceof RelayError ? error.code : 'internal')
-        return localEnvelope
-      }
-    }
-    if (singleRelay.state === 'unpaired' || singleRelay.state === 'revoked') {
-      serverCatalogCache = undefined
-      return localEnvelope
-    }
-    const cached = serverCatalogCache
-    if (cached !== undefined && (identity === undefined || identity.serverId === cached.identity.serverId)) {
-      return { ok: true, value: mergeModelCatalogs(localEnvelope.value, cached.value, cached.identity) }
-    }
-    return localEnvelope
+        if (singleRelay.state === 'unpaired' || singleRelay.state === 'revoked') {
+          serverCatalogCache = undefined
+          return localValue
+        }
+        const cached = serverCatalogCache
+        if (cached !== undefined && (identity === undefined || identity.serverId === cached.identity.serverId)) {
+          return mergeModelCatalogs(localValue, cached.value, cached.identity)
+        }
+        return localValue
+      },
+    )
   }
 
   /**
@@ -5479,44 +5548,59 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     signal: AbortSignal | undefined,
     peer: unknown,
   ): Promise<unknown> {
-    const localEnvelope = (await (chainTarget.dispatchRpc as (this: unknown, ...callArgs: unknown[]) => unknown).call(
-      raw,
+    const invokeArgs = isPlainObject(args) ? args : {}
+    if (pool !== undefined) {
+      return runLocalAndRemote(
+        endpoint,
+        payload,
+        signal,
+        peer,
+        () => {
+          const online = pool.entries().filter((entry) => entry.serverId !== undefined && entry.client.state === 'online')
+          if (online.length === 0) return undefined
+          return Promise.all(
+            online.map((entry) =>
+              entry.client.invoke('session', 'search', invokeArgs, signal).then(
+                (value) => ({ ok: true as const, value, serverId: entry.serverId as string }),
+                (error: unknown) => ({ ok: false as const, error, serverId: entry.serverId as string }),
+              ),
+            ),
+          )
+        },
+        (localValue, settled) => {
+          let acc = localValue
+          for (const result of settled) {
+            if (!result.ok) {
+              recordFailure(endpoint, result.error instanceof RelayError ? result.error.code : 'internal')
+              continue
+            }
+            acc = mergeSessionSearch(acc, result.value, result.serverId)
+          }
+          return acc
+        },
+      )
+    }
+    const identity = relayIdentityOf(singleRelay)
+    return runLocalAndRemote(
       endpoint,
       payload,
       signal,
       peer,
-    )) as unknown
-    if (!isPlainObject(localEnvelope) || localEnvelope.ok !== true) return localEnvelope
-    if (pool !== undefined) {
-      const online = pool.entries().filter((entry) => entry.serverId !== undefined && entry.client.state === 'online')
-      if (online.length === 0) return localEnvelope
-      const settled = await Promise.all(
-        online.map((entry) =>
-          entry.client.invoke('session', 'search', isPlainObject(args) ? args : {}, signal).then(
-            (value) => ({ ok: true as const, value, serverId: entry.serverId as string }),
-            (error: unknown) => ({ ok: false as const, error, serverId: entry.serverId as string }),
-          ),
-        ),
-      )
-      let acc = localEnvelope.value
-      for (const result of settled) {
+      () => {
+        if (identity === undefined || singleRelay.state !== 'online') return undefined
+        return singleRelay.invoke('session', 'search', invokeArgs, signal).then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        )
+      },
+      (localValue, result) => {
         if (!result.ok) {
           recordFailure(endpoint, result.error instanceof RelayError ? result.error.code : 'internal')
-          continue
+          return localValue
         }
-        acc = mergeSessionSearch(acc, result.value, result.serverId)
-      }
-      return { ok: true, value: acc }
-    }
-    const identity = relayIdentityOf(singleRelay)
-    if (identity === undefined || singleRelay.state !== 'online') return localEnvelope
-    try {
-      const remote = await singleRelay.invoke('session', 'search', isPlainObject(args) ? args : {}, signal)
-      return { ok: true, value: mergeSessionSearch(localEnvelope.value, remote, identity.serverId) }
-    } catch (error) {
-      recordFailure(endpoint, error instanceof RelayError ? error.code : 'internal')
-      return localEnvelope
-    }
+        return mergeSessionSearch(localValue, result.value, identity!.serverId)
+      },
+    )
   }
 
   async function mergedAgentPresetsListCall(
@@ -5525,49 +5609,63 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     signal: AbortSignal | undefined,
     peer: unknown,
   ): Promise<unknown> {
-    const localEnvelope = (await (chainTarget.dispatchRpc as (this: unknown, ...callArgs: unknown[]) => unknown).call(
-      raw,
+    const lang = resolveInterceptLang(options.lang)
+    if (pool !== undefined) {
+      return runLocalAndRemote(
+        endpoint,
+        payload,
+        signal,
+        peer,
+        () => {
+          const online = pool.entries().filter((entry) => entry.serverId !== undefined && entry.client.state === 'online')
+          if (online.length === 0) return undefined
+          return Promise.all(
+            online.map((entry) =>
+              entry.client.invoke('agentPresets', 'list', {}, signal).then(
+                (value) => ({
+                  ok: true as const,
+                  value,
+                  identity: { serverId: entry.serverId as string, serverName: entry.displayName },
+                }),
+                (error: unknown) => ({ ok: false as const, error }),
+              ),
+            ),
+          )
+        },
+        (localValue, settled) => {
+          let acc = localValue
+          for (const result of settled) {
+            if (!result.ok) {
+              recordFailure(endpoint, result.error instanceof RelayError ? result.error.code : 'internal')
+              continue
+            }
+            acc = mergeAgentPresetRosters(acc, result.value, result.identity, lang)
+          }
+          return acc
+        },
+      )
+    }
+    const identity = relayIdentityOf(singleRelay)
+    return runLocalAndRemote(
       endpoint,
       payload,
       signal,
       peer,
-    )) as unknown
-    if (!isPlainObject(localEnvelope) || localEnvelope.ok !== true) return localEnvelope
-    const lang = resolveInterceptLang(options.lang)
-    if (pool !== undefined) {
-      const online = pool.entries().filter((entry) => entry.serverId !== undefined && entry.client.state === 'online')
-      if (online.length === 0) return localEnvelope
-      const settled = await Promise.all(
-        online.map((entry) =>
-          entry.client.invoke('agentPresets', 'list', {}, signal).then(
-            (value) => ({
-              ok: true as const,
-              value,
-              identity: { serverId: entry.serverId as string, serverName: entry.displayName },
-            }),
-            (error: unknown) => ({ ok: false as const, error }),
-          ),
-        ),
-      )
-      let acc = localEnvelope.value
-      for (const result of settled) {
+      () => {
+        if (identity === undefined || singleRelay.state !== 'online') return undefined
+        return singleRelay.invoke('agentPresets', 'list', {}, signal).then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        )
+      },
+      (localValue, result) => {
         if (!result.ok) {
           recordFailure(endpoint, result.error instanceof RelayError ? result.error.code : 'internal')
-          continue
+          return localValue
         }
-        acc = mergeAgentPresetRosters(acc, result.value, result.identity, lang)
-      }
-      return { ok: true, value: acc }
-    }
-    const identity = relayIdentityOf(singleRelay)
-    if (identity === undefined || singleRelay.state !== 'online') return localEnvelope
-    try {
-      const remote = await singleRelay.invoke('agentPresets', 'list', {}, signal)
-      return { ok: true, value: mergeAgentPresetRosters(localEnvelope.value, remote, identity, lang) }
-    } catch (error) {
-      recordFailure(endpoint, error instanceof RelayError ? error.code : 'internal')
-      return localEnvelope
-    }
+        return mergeAgentPresetRosters(localValue, result.value, identity!, lang)
+      },
+    )
   }
 
   async function forwardAgentPresetRead(

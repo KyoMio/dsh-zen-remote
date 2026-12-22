@@ -15,8 +15,9 @@ import { IconChevronLeftOutlineRegular, IconInfoOutlineRegular, IconPanelLeftOut
 import type { SessionId, UseJobs } from './compat/types.ts'
 import { NS } from './locales.ts'
 import { GO_HOME_EVENT, SESSION_INFO_EVENT } from './nav-store.ts'
-import { BETTER_TOGGLE, readSidebarTarget, toggleSidebarTarget } from './sidebar-panels.ts'
+import { BETTER_ROOT, BETTER_TOGGLE, OFFICIAL_PANEL, readSidebarTarget, toggleSidebarTarget } from './sidebar-panels.ts'
 import type { SidebarTarget } from './sidebar-panels.ts'
+import { recordTargetInside, recordTouchesSelector, subscribeBodyMutations } from './dom-observer.ts'
 
 /*
  * The ⓘ button used to render a hand-built info glyph because the
@@ -79,38 +80,19 @@ function useSessionPanelExpanded(): boolean | null {
     return toggle === null ? null : toggle.getAttribute('aria-expanded') === 'true'
   })
   useEffect(() => {
-    let toggle: Element | null = null
-    let attributeObserver: MutationObserver | null = null
-    const read = (): void => {
+    const sync = (): void => {
+      const toggle = document.querySelector(SESSION_PANEL_TOGGLE)
       setExpanded(toggle === null ? null : toggle.getAttribute('aria-expanded') === 'true')
     }
-    const bind = (): void => {
-      const next = document.querySelector(SESSION_PANEL_TOGGLE)
-      if (next === toggle) {
-        read()
-        return
-      }
-      attributeObserver?.disconnect()
-      attributeObserver = null
-      toggle = next
-      if (toggle !== null && typeof MutationObserver === 'function') {
-        attributeObserver = new MutationObserver(read)
-        attributeObserver.observe(toggle, { attributes: true, attributeFilter: ['aria-expanded'] })
-      }
-      read()
-    }
-    bind()
-    if (typeof MutationObserver !== 'function' || document.body === undefined || document.body === null) {
-      return () => {
-        attributeObserver?.disconnect()
-      }
-    }
-    const bodyObserver = new MutationObserver(bind)
-    bodyObserver.observe(document.body, { childList: true, subtree: true })
-    return () => {
-      bodyObserver.disconnect()
-      attributeObserver?.disconnect()
-    }
+    sync()
+    return subscribeBodyMutations({
+      attributes: ['aria-expanded'],
+      match: (record) => {
+        if (record.type === 'attributes') return recordTargetInside(record, SESSION_PANEL_TOGGLE)
+        return recordTouchesSelector(record, SESSION_PANEL_TOGGLE)
+      },
+      onMutation: sync,
+    })
   }, [])
   return expanded
 }
@@ -179,19 +161,35 @@ export function readViewTabs(): ViewTabInfo[] {
   }))
 }
 
+function sameViewTabs(prev: readonly ViewTabInfo[], next: readonly ViewTabInfo[]): boolean {
+  if (prev.length !== next.length) return false
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i]
+    const b = next[i]
+    if (a === undefined || b === undefined) return false
+    if (a.label !== b.label || a.active !== b.active || a.el !== b.el) return false
+  }
+  return true
+}
+
 export function useViewTabs(): ViewTabInfo[] {
   const [tabs, setTabs] = useState<ViewTabInfo[]>(() => [])
   useEffect(() => {
-    const sync = (): void => setTabs(readViewTabs())
+    const sync = (): void => {
+      const next = readViewTabs()
+      setTabs((prev) => (sameViewTabs(prev, next) ? prev : next))
+    }
     sync()
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, {
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['aria-selected'],
-      childList: true,
+    return subscribeBodyMutations({
+      attributes: ['aria-selected'],
+      match: (record) => {
+        if (record.type === 'attributes') {
+          return recordTargetInside(record, `${VIEW_TABLIST_SELECTOR}, [role="tab"]`)
+        }
+        return recordTouchesSelector(record, `${VIEW_TABLIST_SELECTOR}, [role="tab"]`, VIEW_TABLIST_SELECTOR)
+      },
+      onMutation: sync,
     })
-    return () => observer.disconnect()
   }, [])
   return tabs
 }
@@ -339,14 +337,17 @@ export type MobileHeaderUtilitiesProps =
 /** Live mirror of {@link readSidebarTarget} — same observer pattern as the
  * old workbench presence gate it replaces (plugins load after us; the right
  * panel mounts with the frame). */
+const SIDEBAR_TARGET_SELECTOR = `${OFFICIAL_PANEL}, ${BETTER_ROOT}`
+
 function useSidebarTarget(): SidebarTarget {
   const [target, setTarget] = useState<SidebarTarget>(readSidebarTarget)
   useEffect(() => {
     const check = (): void => setTarget(readSidebarTarget())
-    const observer = new MutationObserver(check)
-    observer.observe(document.body, { childList: true, subtree: true })
     check()
-    return () => observer.disconnect()
+    return subscribeBodyMutations({
+      match: (record) => recordTouchesSelector(record, SIDEBAR_TARGET_SELECTOR),
+      onMutation: check,
+    })
   }, [])
   return target
 }

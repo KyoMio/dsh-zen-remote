@@ -247,7 +247,7 @@ test('isAccessible: cycles, depth cap, and throwing parentOf all return false', 
   )
 })
 
-test('state and timing survive a restart; busy does not', (t) => {
+test('state and timing survive a restart; busy does not', async (t) => {
   const clock = makeClock(T0)
   const file = tempFile(t)
   const first = createShareStore({ file, idleHours: 48, now: clock.now })
@@ -256,6 +256,7 @@ test('state and timing survive a restart; busy does not', (t) => {
   first.share('b')
   first.setBusy('a', true)
   clock.advance(2_000)
+  await first.flush()
 
   const second = createShareStore({ file, idleHours: 48, now: clock.now })
   assert.deepEqual(second.list(), [
@@ -328,7 +329,7 @@ test('a single bad record is skipped, good records load', (t) => {
   ])
 })
 
-test('a write failure does not throw', (t) => {
+test('a write failure does not throw', async (t) => {
   const clock = makeClock(T0)
   // `file` IS an existing directory: rename(file.tmp → file) cannot succeed.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-share-store-dir-'))
@@ -342,14 +343,16 @@ test('a write failure does not throw', (t) => {
 
   assert.equal(store.share('a'), true, 'the in-memory share still happens')
   assert.equal(store.list().length, 1)
+  await store.flush()
   assert.notEqual(store.lastWriteError, undefined, 'the failure was recorded, not thrown')
 })
 
-test('an id of "__proto__" survives the persist round-trip', (t) => {
+test('an id of "__proto__" survives the persist round-trip', async (t) => {
   const clock = makeClock(T0)
   const file = tempFile(t)
   const first = createShareStore({ file, idleHours: 48, now: clock.now })
   assert.equal(first.share('__proto__'), true, '__proto__ is a valid id (non-empty string, ≤200)')
+  await first.flush()
 
   // It must exist in the file as an OWN key (a plain-object spread/assign
   // would route it into the prototype and it would never be serialized).
@@ -360,27 +363,65 @@ test('an id of "__proto__" survives the persist round-trip', (t) => {
   assert.equal(second.isShared('__proto__'), true, 'reloaded from the same file')
 })
 
-test('touch flushes to disk at most once per 60 seconds', (t) => {
+test('touch flushes to disk at most once per 60 seconds', async (t) => {
   const clock = makeClock(T0)
   const file = tempFile(t)
   const store = createShareStore({ file, idleHours: 48, now: clock.now })
   const flushedAt = () => JSON.parse(fs.readFileSync(file, 'utf8')).sessions.a.lastActivityAt
 
   store.share('a')
+  await store.flush()
   assert.equal(flushedAt(), T0)
 
   clock.advance(30_000)
   store.touch('a')
   store.touch('a')
+  await store.flush()
   assert.equal(flushedAt(), T0, 'inside the 60s window: memory updated, disk untouched')
 
   clock.advance(31_000)
   store.touch('a')
+  await store.flush()
   assert.equal(flushedAt(), T0 + 61_000, 'past the window: the next touch writes')
 
   clock.advance(10_000)
   store.touch('a')
+  await store.flush()
   assert.equal(flushedAt(), T0 + 61_000, 'throttled again')
+})
+
+test('global activity throttle and unshareMany batch disk writes', async (t) => {
+  const clock = makeClock(T0)
+  const file = tempFile(t)
+  const store = createShareStore({ file, idleHours: 1, now: clock.now })
+  for (let i = 0; i < 10; i += 1) {
+    store.share(`s${i}`)
+  }
+  await store.flush()
+
+  const beforeStat = fs.statSync(file).mtimeMs
+  // Touching 10 sessions inside the global 60s window should not write to disk.
+  clock.advance(20_000)
+  for (let i = 0; i < 10; i += 1) {
+    store.touch(`s${i}`)
+  }
+  await store.flush()
+  const afterTouch = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.equal(afterTouch.sessions.s0.lastActivityAt, T0)
+  assert.equal(afterTouch.sessions.s9.lastActivityAt, T0)
+  assert.equal(fs.statSync(file).mtimeMs, beforeStat)
+
+  // unshareMany removes all 10 sessions in one batched write and emits events.
+  const events = recorder(store)
+  const removed = store.unshareMany(
+    store.list().map((row) => row.sessionId),
+    'manual',
+  )
+  assert.equal(removed.length, 10)
+  assert.equal(events.length, 10)
+  await store.flush()
+  const afterClear = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.deepEqual(afterClear.sessions, {})
 })
 
 test('a throwing listener does not hurt the others or the operation', (t) => {

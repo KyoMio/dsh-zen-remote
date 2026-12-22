@@ -19,6 +19,7 @@
  */
 
 import type { ClientContext } from '../compat/types.ts'
+import { recordTouchesSelector, subscribeBodyMutations } from '../dom-observer.ts'
 import { hasLayer, popLayer, pushLayer } from '../history-nav.ts'
 
 const PHONE = '(max-width: 767px)'
@@ -35,11 +36,16 @@ export function installModalBack(ctx: ClientContext): void {
   ctx.effect(() => {
     const phone = window.matchMedia(PHONE)
     const tracked = new Map<Element, string>()
+    let offObserver: (() => void) | undefined
+
+    const clearTracked = (): void => {
+      for (const id of tracked.values()) if (hasLayer(id)) popLayer(id)
+      tracked.clear()
+    }
 
     const sync = (): void => {
       if (!phone.matches) {
-        for (const id of tracked.values()) if (hasLayer(id)) popLayer(id)
-        tracked.clear()
+        clearTracked()
         return
       }
       const open = new Set(document.querySelectorAll(MODAL))
@@ -65,16 +71,31 @@ export function installModalBack(ctx: ClientContext): void {
       }
     }
 
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-modal'] })
-    phone.addEventListener('change', sync)
-    sync()
+    const syncSubscription = (): void => {
+      if (phone.matches) {
+        if (offObserver === undefined) {
+          offObserver = subscribeBodyMutations({
+            attributes: ['aria-modal'],
+            match: (record) => record.type === 'attributes' || recordTouchesSelector(record, MODAL),
+            onMutation: sync,
+          })
+        }
+        sync()
+      } else {
+        offObserver?.()
+        offObserver = undefined
+        clearTracked()
+      }
+    }
+
+    phone.addEventListener('change', syncSubscription)
+    syncSubscription()
 
     return () => {
-      observer.disconnect()
-      phone.removeEventListener('change', sync)
-      for (const id of tracked.values()) if (hasLayer(id)) popLayer(id)
-      tracked.clear()
+      offObserver?.()
+      offObserver = undefined
+      phone.removeEventListener('change', syncSubscription)
+      clearTracked()
     }
   }, 'dsh-zen-remote: modal back gesture')
 }

@@ -1,8 +1,9 @@
 import { randomBytes } from 'node:crypto'
 import { chmodSync, readFileSync, statSync, unlinkSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { normalizeServerUrl } from './client-pairing.js'
-import { atomicWriteFileSync, renameWithRetrySync } from './fs-atomic.js'
+import { atomicWriteFile, atomicWriteFileSync, renameWithRetry, renameWithRetrySync } from './fs-atomic.js'
 import { generatePeerIdentity, verifySelfCertifyingNodeId } from './peer/crypto.js'
 import type { TelemetryDailyCounters } from './telemetry/schema.js'
 import { isPlainObject } from './plain-object.js'
@@ -303,14 +304,7 @@ function normalizeTelemetryDailyCounters(value: unknown): TelemetryDailyCounters
  * error read as "no state" makes writers mint identities and rename them
  * over data they never saw.
  */
-function readStateFileStrict(filePath: string): ZenRemoteStateFile {
-  let raw: string
-  try {
-    raw = readFileSync(filePath, 'utf8')
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { version: 1 }
-    throw error
-  }
+function parseStateFileRaw(raw: string): { state: ZenRemoteStateFile; corrupt: boolean } {
   let parsed: unknown
   try {
     parsed = JSON.parse(raw)
@@ -360,19 +354,51 @@ function readStateFileStrict(filePath: string): ZenRemoteStateFile {
     if (typeof parsed.telemetryTransitionFlushes === 'number' && Number.isInteger(parsed.telemetryTransitionFlushes) && parsed.telemetryTransitionFlushes >= 0) {
       state.telemetryTransitionFlushes = parsed.telemetryTransitionFlushes
     }
-    return state
+    return { state, corrupt: false }
   }
   // Not a legal version:1 container. Salvage a bare legal serverId (the
   // identity is the one thing a shape-less state file can still be carrying);
   // anything else gets quarantined with its content preserved.
   if (isPlainObject(parsed) && isLegalServerId(parsed.serverId)) {
-    return { version: 1, serverId: parsed.serverId }
+    return { state: { version: 1, serverId: parsed.serverId }, corrupt: false }
   }
+  return { state: { version: 1 }, corrupt: true }
+}
+
+function readStateFileStrict(filePath: string): ZenRemoteStateFile {
+  let raw: string
   try {
-    renameWithRetrySync(filePath, `${filePath}.corrupt-${Date.now()}`)
-  } catch {
+    raw = readFileSync(filePath, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { version: 1 }
+    throw error
   }
-  return { version: 1 }
+  const { state, corrupt } = parseStateFileRaw(raw)
+  if (corrupt) {
+    try {
+      renameWithRetrySync(filePath, `${filePath}.corrupt-${Date.now()}`)
+    } catch {
+    }
+  }
+  return state
+}
+
+async function readStateFileStrictAsync(filePath: string): Promise<ZenRemoteStateFile> {
+  let raw: string
+  try {
+    raw = await readFile(filePath, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { version: 1 }
+    throw error
+  }
+  const { state, corrupt } = parseStateFileRaw(raw)
+  if (corrupt) {
+    try {
+      await renameWithRetry(filePath, `${filePath}.corrupt-${Date.now()}`)
+    } catch {
+    }
+  }
+  return state
 }
 
 /**
@@ -432,8 +458,10 @@ function repairStateFilePermissions(filePath: string): void {
  * decide what that means (share-store records it, loadServerId degrades, the
  * migration helpers swallow it).
  */
-export function writeStateFile(filePath: string, updater: (current: ZenRemoteStateFile) => ZenRemoteStateFile): void {
-  const current = readStateFileStrict(filePath)
+function buildStateFilePayload(
+  current: ZenRemoteStateFile,
+  updater: (current: ZenRemoteStateFile) => ZenRemoteStateFile,
+): string {
   const next = updater(current)
   const safe: ZenRemoteStateFile = isPlainObject(next) ? (next as ZenRemoteStateFile) : { version: 1 }
   const merged = { ...current, ...safe, version: 1 as const }
@@ -473,12 +501,67 @@ export function writeStateFile(filePath: string, updater: (current: ZenRemoteSta
   if (typeof merged.telemetryTransitionFlushes === 'number' && Number.isInteger(merged.telemetryTransitionFlushes) && merged.telemetryTransitionFlushes >= 0) {
     out.telemetryTransitionFlushes = merged.telemetryTransitionFlushes
   }
-  atomicWriteFileSync(filePath, JSON.stringify(out), {
+  return JSON.stringify(out)
+}
+
+export function writeStateFile(filePath: string, updater: (current: ZenRemoteStateFile) => ZenRemoteStateFile): void {
+  const current = readStateFileStrict(filePath)
+  const payload = buildStateFilePayload(current, updater)
+  atomicWriteFileSync(filePath, payload, {
     mode: 0o600,
     fsync: true,
     strictChmod: true,
     fallbackDirectWrite: false,
   })
+}
+
+const stateWriteQueues = new Map<string, Promise<void>>()
+
+/**
+ * Async variant of {@link writeStateFile} serialized per target path so
+ * concurrent state updates never interleave read-modify-write cycles while
+ * keeping the Node.js event loop non-blocking.
+ */
+export function writeStateFileAsync(
+  filePath: string,
+  updater: (current: ZenRemoteStateFile) => ZenRemoteStateFile,
+): Promise<void> {
+  const prev = stateWriteQueues.get(filePath) ?? Promise.resolve()
+  const run = prev
+    .catch(() => {})
+    .then(async () => {
+      const current = await readStateFileStrictAsync(filePath)
+      const payload = buildStateFilePayload(current, updater)
+      await atomicWriteFile(filePath, payload, {
+        mode: 0o600,
+        fsync: true,
+        strictChmod: true,
+        fallbackDirectWrite: false,
+      })
+    })
+  const tail = run.catch(() => {})
+  stateWriteQueues.set(filePath, tail)
+  void tail.finally(() => {
+    if (stateWriteQueues.get(filePath) === tail) {
+      stateWriteQueues.delete(filePath)
+    }
+  })
+  return run
+}
+
+/**
+ * Wait for all queued async state file writes (for one file or all files) to
+ * settle.
+ */
+export async function flushStateFileWrites(filePath?: string): Promise<void> {
+  if (filePath !== undefined) {
+    const pending = stateWriteQueues.get(filePath)
+    if (pending !== undefined) await pending
+    return
+  }
+  while (stateWriteQueues.size > 0) {
+    await Promise.all([...stateWriteQueues.values()])
+  }
 }
 
 /**

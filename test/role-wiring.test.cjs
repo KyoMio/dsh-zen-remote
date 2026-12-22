@@ -883,6 +883,20 @@ test('PC-09: peer→client→peer keeps the pairing and network records; the pee
   }
 })
 
+async function readStateEventually(file, predicate, timeoutMs = 1000) {
+  const deadline = Date.now() + timeoutMs
+  let last
+  while (Date.now() < deadline) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'))
+      last = parsed
+      if (!predicate || predicate(parsed)) return parsed
+    } catch {}
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  return last ?? JSON.parse(fs.readFileSync(file, 'utf8'))
+}
+
 test('T22c-fix: the captured session/event listener refreshes the shared table and ignores id-less sessions', async () => {
   const index = await import(INDEX_URL)
   // MS-1 automatic migration, still verified end to end through apply(): the
@@ -910,10 +924,11 @@ test('T22c-fix: the captured session/event listener refreshes the shared table a
   // reads (validateSessionHeader: origin only ever 'subagent', parentSession
   // a string). The event must reach the table's clock for 'x'.
   listener({ id: 'x', header: { origin: 'subagent', parentSession: 'p' } }, { type: 'user/message' })
-  const after = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
+  const after = await readStateEventually(sharesFile, (s) => s.sessions?.x?.lastActivityAt > oldStamp)
   assert.ok(after.sessions.x.lastActivityAt > oldStamp, 'the event refreshed the shared session clock')
 
   listener({}, { type: 'user/message' })
+  await new Promise((resolve) => setTimeout(resolve, 25))
   assert.deepEqual(
     JSON.parse(fs.readFileSync(sharesFile, 'utf8')),
     after,
@@ -1009,7 +1024,8 @@ test('T33a: the host role restores busy on startup, auto-shares fresh top-level 
   )
   assert.equal(postRes.status, 200, 'POST share survives the tight context (reflect.get lookup)')
   assert.equal(JSON.parse(postRes.body).ok, true)
-  assert.ok(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['posted-1'], 'the posted session entered the table')
+  const afterPost = await readStateEventually(sharesFile, (s) => Boolean(s.sessions?.['posted-1']))
+  assert.ok(afterPost.sessions['posted-1'], 'the posted session entered the table')
   const postListed = { status: 0, body: '', setHeader() {}, writeHead(code) { this.status = code }, end(bytes) { if (bytes !== undefined) this.body = bytes.toString() } }
   await adminRoute.handler({ method: 'GET', url: '/_dsh/zen-remote/admin/shares', headers: {} }, postListed)
   assert.equal(JSON.parse(postListed.body).shares.some((s) => s.sessionId === 'posted-1'), true, 'GET shares (non-empty table) works end to end')
@@ -1049,24 +1065,27 @@ test('T33a: the host role restores busy on startup, auto-shares fresh top-level 
   const created = listeners.find((l) => l.event === 'agent/created').listener
   const startup = (id, header) => created({ agent: { id, session: { header: { version: 4, id, createdAt: stamp, isSeeded: false, ...header } } }, source: 'startup' })
   startup('auto-1')
-  const after = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
+  const after = await readStateEventually(sharesFile, (s) => Boolean(s.sessions?.['auto-1']))
   assert.ok(after.sessions['auto-1'], 'a fresh top-level session entered the table (autoShare on)')
 
   created({ agent: { id: 'resumed-1', session: { header: { version: 4, id: 'resumed-1', createdAt: stamp, isSeeded: false } } }, source: 'resume' })
+  await new Promise((resolve) => setTimeout(resolve, 25))
   const afterResume = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
   assert.equal(afterResume.sessions['resumed-1'], undefined, "source 'resume' never shares")
 
   startup('child-1', { origin: 'subagent', parentSession: 'auto-1' })
+  await new Promise((resolve) => setTimeout(resolve, 25))
   assert.equal(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['child-1'], undefined)
 
   // A fork of a shared source follows it into the table; a fork of an
   // unknown source follows the autoShare knob instead (T33a-fix: a fork is
   // an ordinary new session) — and this row has the knob ON.
   startup('fork-1', { parentSession: 'auto-1', isSeeded: true })
-  assert.ok(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['fork-1'], 'the fork of a shared source is shared')
+  assert.ok((await readStateEventually(sharesFile, (s) => Boolean(s.sessions?.['fork-1']))).sessions['fork-1'], 'the fork of a shared source is shared')
   startup('fork-2', { parentSession: 'never-heard-of', isSeeded: true })
-  assert.ok(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['fork-2'], 'an unreachable fork still follows autoShare (knob on here)')
+  assert.ok((await readStateEventually(sharesFile, (s) => Boolean(s.sessions?.['fork-2']))).sessions['fork-2'], 'an unreachable fork still follows autoShare (knob on here)')
   created({ agent: { id: 'resumed-2', session: { header: { version: 4, id: 'resumed-2', createdAt: stamp, isSeeded: true, parentSession: 'also-unknown' } } }, source: 'resume' })
+  await new Promise((resolve) => setTimeout(resolve, 25))
   assert.equal(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['resumed-2'], undefined, "source 'resume' never shares, fork header or not")
 
   // Reused persisted blank session (DSH 0.2.2+ session/create → agents.resume):
@@ -1083,7 +1102,7 @@ test('T33a: the host role restores busy on startup, auto-shares fresh top-level 
     source: 'resume',
   })
   assert.ok(
-    JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['reused-blank-1'],
+    (await readStateEventually(sharesFile, (s) => Boolean(s.sessions?.['reused-blank-1']))).sessions['reused-blank-1'],
     'a persisted blank session reclaimed via agents.resume is auto-shared',
   )
 
@@ -1097,6 +1116,7 @@ test('T33a: the host role restores busy on startup, auto-shares fresh top-level 
     },
     source: 'resume',
   })
+  await new Promise((resolve) => setTimeout(resolve, 25))
   assert.equal(
     JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['resumed-established-1'],
     undefined,
@@ -1112,7 +1132,7 @@ test('T33a: the host role restores busy on startup, auto-shares fresh top-level 
     { type: 'turn/start', data: { turn: 1 } },
   )
   assert.ok(
-    JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['live-blank-1'],
+    (await readStateEventually(sharesFile, (s) => Boolean(s.sessions?.['live-blank-1']))).sessions['live-blank-1'],
     'turn 1 on an unshared live blank session auto-shares it',
   )
 
@@ -1124,10 +1144,12 @@ test('T33a: the host role restores busy on startup, auto-shares fresh top-level 
     unshareRes,
   )
   assert.equal(unshareRes.status, 200)
+  await readStateEventually(sharesFile, (s) => s.sessions?.['reused-blank-1'] === undefined)
   onEvent(
     { id: 'reused-blank-1', header: { version: 4, id: 'reused-blank-1', createdAt: stamp, isSeeded: false } },
     { type: 'turn/start', data: { turn: 1 } },
   )
+  await new Promise((resolve) => setTimeout(resolve, 25))
   assert.equal(
     JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['reused-blank-1'],
     undefined,
@@ -1145,7 +1167,7 @@ test('T33a: the host role restores busy on startup, auto-shares fresh top-level 
     source: 'resume',
   })
   assert.ok(
-    JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['reused-blank-1'],
+    (await readStateEventually(sharesFile, (s) => Boolean(s.sessions?.['reused-blank-1']))).sessions['reused-blank-1'],
     're-claiming a blank session via agent/created clears manuallyUnshared and shares it',
   )
 
@@ -1182,8 +1204,12 @@ test('T33a-fix: a throwing agent/created listener is swallowed and warned, never
     agent: { id: 'after-boom', session: { header: { version: 4, id: 'after-boom', createdAt: 1, isSeeded: false } } },
     source: 'startup',
   })
+  const afterBoom = await readStateEventually(
+    path.join(TEMP_HOME, 'zen-remote-state.json'),
+    (s) => Boolean(s.sessions?.['after-boom']),
+  )
   assert.ok(
-    JSON.parse(fs.readFileSync(path.join(TEMP_HOME, 'zen-remote-state.json'), 'utf8')).sessions['after-boom'],
+    afterBoom.sessions['after-boom'],
     'the listener keeps working after a swallowed failure',
   )
 })
@@ -1220,16 +1246,23 @@ test('PB-26a: agent/created records a subagent child in the parent index AT ONCE
   created({ agent: { id: 'side-startup', session: child('side-startup', 'parent-startup') }, source: 'startup' })
   assert.equal(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['side-startup'], undefined, 'the child itself still never enters the table')
   onEvent({ id: 'side-startup' }, { type: 'user/message' })
-  const afterStartup = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
+  const afterStartup = await readStateEventually(sharesFile, (s) => s.sessions?.['parent-startup']?.lastActivityAt > oldStamp)
   assert.ok(afterStartup.sessions['parent-startup'].lastActivityAt > oldStamp, "the child's header-less event reached its parent — the link was recorded by agent/created")
   assert.equal(afterStartup.sessions['parent-resume'].lastActivityAt, oldStamp, 'the other parent is untouched')
 
   // A cold-restored child (source 'resume') is indexed the same way, before
-  // the early return that keeps resumes out of the share table.
-  created({ agent: { id: 'side-resume', session: child('side-resume', 'parent-resume') }, source: 'resume' })
+  // the early return that keeps resumes out of the share table. Start a fresh
+  // apply() so the global 60s activity flush throttle does not coalesce this
+  // second touch's disk write with parent-startup's flush.
+  const { ctx: ctxResume, listeners: listenersResume } = makeCtx()
+  index.apply(ctxResume, {})
+  const createdResume = listenersResume.find((l) => l.event === 'agent/created').listener
+  const onEventResume = listenersResume.find((l) => l.event === 'session/event').listener
+  createdResume({ agent: { id: 'side-resume', session: child('side-resume', 'parent-resume') }, source: 'resume' })
   assert.equal(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['side-resume'], undefined, "source 'resume' still never shares")
-  onEvent({ id: 'side-resume' }, { type: 'user/message' })
-  assert.ok(JSON.parse(fs.readFileSync(sharesFile, 'utf8')).sessions['parent-resume'].lastActivityAt > oldStamp, 'a resumed child is linked too')
+  onEventResume({ id: 'side-resume' }, { type: 'user/message' })
+  const afterResumeChild = await readStateEventually(sharesFile, (s) => s.sessions?.['parent-resume']?.lastActivityAt > oldStamp)
+  assert.ok(afterResumeChild.sessions['parent-resume'].lastActivityAt > oldStamp, 'a resumed child is linked too')
 
   // The control: a top-level creation records nothing, and a stranger's
   // header-less event moves no clock.

@@ -551,6 +551,7 @@ describe('Config, SqliteStore & PgStore PWA Tunnel Parity', () => {
         name TEXT,
         note TEXT,
         pwa_subdomain TEXT,
+        hosted_route_id TEXT,
         status TEXT NOT NULL,
         public_key_hex TEXT NOT NULL,
         candidate_public_key_hex TEXT,
@@ -563,9 +564,10 @@ describe('Config, SqliteStore & PgStore PWA Tunnel Parity', () => {
         PRIMARY KEY (network_id, node_id)
       );
       CREATE UNIQUE INDEX idx_members_pwa_subdomain ON network_members(pwa_subdomain) WHERE pwa_subdomain IS NOT NULL;
+      CREATE INDEX idx_members_hosted_route_id ON network_members(hosted_route_id);
     `);
-    db.prepare(`INSERT INTO network_members VALUES ('net1', 'aa001122', 'A', NULL, NULL, 'authorized', 'pk1', NULL, 'owner', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')`).run();
-    db.prepare(`INSERT INTO network_members VALUES ('net1', 'bb001122', 'B', NULL, NULL, 'authorized', 'pk2', NULL, 'member', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')`).run();
+    db.prepare(`INSERT INTO network_members VALUES ('net1', 'aa001122', 'A', NULL, NULL, ?, 'authorized', 'pk1', NULL, 'owner', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')`).run(deriveHostedRouteId('net1', 'aa001122'));
+    db.prepare(`INSERT INTO network_members VALUES ('net1', 'bb001122', 'B', NULL, NULL, ?, 'authorized', 'pk2', NULL, 'member', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')`).run(deriveHostedRouteId('net1', 'bb001122'));
 
     const pg = new PgStore(async (sql, params = []) => {
       if (/^(BEGIN|COMMIT|ROLLBACK)$/i.test(sql.trim())) {
