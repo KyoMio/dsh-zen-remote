@@ -5484,3 +5484,333 @@ test('sw: content-hash cache reuses unchanged plugins and package chunks across 
   assert.ok(swAuth.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'explicit 401 on /lan-gate/plugin-hashes broadcasts auth-lost')
   assert.strictEqual(swAuth.cacheStores.has('dsh-mobile-pwa-plugins-v1'), false, 'explicit 401 purges PLUGIN_CACHE')
 })
+
+test('sw: bounded fetch pools parallelize fetchMissingDirect, fetchMissingDelta, and prewarmImmutableUrls within caps and achieve >=3x speedup', async () => {
+  const LATENCY_MS = 40
+  const DELTA_LATENCY_MS = 50
+  const delay = (ms = LATENCY_MS) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  // 1. fetchMissingDirect: 12 missing parts (30 total, 18 cached, delta unavailable -> direct fallback)
+  {
+    const ids = Array.from({ length: 30 }, (_, i) => 'direct-pkg-' + String(i).padStart(2, '0'))
+    const entries = ids.map((id, i) => {
+      const rev = (i + 1).toString(16).padStart(8, '0')
+      return { id, rev, url: 'plugins/??' + id + '/client.js&rev=' + rev }
+    })
+    const comboPath = '/plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=d1d1e2e2'
+    const comboUrl = ORIGIN + comboPath
+    const manifest = {
+      rev: 'g-bench-direct',
+      entries,
+      batches: [{ phase: 'application', url: comboPath, rev: 'd1d1e2e2', entries: ids }]
+    }
+    const parts = Object.fromEntries(ids.map((id) => [id, '/*' + id + '*/']))
+    let inFlight = 0
+    let maxInFlight = 0
+    let directCalls = 0
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      if (u === ORIGIN + '/lan-gate/plugin-delta') return new Response('unavailable', { status: 503 })
+      const m = u.match(/\/plugins\/\?\?([^/]+)\/client\.js&rev=([0-9a-f]{8})$/)
+      if (m) {
+        directCalls += 1
+        inFlight += 1
+        if (inFlight > maxInFlight) maxInFlight = inFlight
+        try {
+          await delay()
+          return new Response(parts[m[1]], { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+        } finally {
+          inFlight -= 1
+        }
+      }
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    })
+    await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+    for (const entry of entries.slice(0, 18)) {
+      await pluginCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev, new Response(parts[entry.id], { headers: { 'Content-Type': 'text/javascript' } }))
+    }
+    const t0 = performance.now()
+    const res = await dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' }).waitUntilDone()
+    const elapsedMs = performance.now() - t0
+    assert.strictEqual(await res.text(), ids.map((id) => parts[id]).join('\n;\n'))
+    assert.strictEqual(directCalls, 12, 'all 12 missing parts fetched directly')
+    assert.ok(maxInFlight > 1, 'fetchMissingDirect must not revert to serial execution (maxInFlight=' + maxInFlight + ')')
+    assert.ok(maxInFlight <= 6, 'fetchMissingDirect peak concurrency stays within cap 6 (maxInFlight=' + maxInFlight + ')')
+    const serialBaselineMs = directCalls * LATENCY_MS
+    assert.ok(serialBaselineMs / elapsedMs >= 3, `fetchMissingDirect speedup ${(serialBaselineMs / elapsedMs).toFixed(2)}x should be >= 3x (${elapsedMs.toFixed(1)}ms vs ${serialBaselineMs}ms serial)`)
+  }
+
+  // 2. fetchMissingDelta: 16 delta chunks (256 entries with <=200-char IDs and long hex revs exceeding 8KB per chunk)
+  {
+    const pad = 'x'.repeat(184)
+    const revPad = 'a'.repeat(248)
+    const ids = Array.from({ length: 256 }, (_, i) => '@scope/' + pad + '-' + String(i).padStart(3, '0'))
+    const entries = ids.map((id, i) => {
+      const rev = revPad + (i + 1).toString(16).padStart(8, '0')
+      return { id, rev, url: 'plugins/??' + id + '/client.js&rev=' + rev }
+    })
+    const comboPath = '/plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=f1f2f3f4'
+    const comboUrl = ORIGIN + comboPath
+    const manifest = {
+      rev: 'g-bench-delta',
+      entries,
+      batches: [{ phase: 'application', url: comboPath, rev: 'f1f2f3f4', entries: ids }]
+    }
+    const parts = Object.fromEntries(ids.map((id, i) => [id, '/*d' + i + '*/']))
+    let inFlight = 0
+    let maxInFlight = 0
+    let deltaCalls = 0
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      if (u === ORIGIN + '/lan-gate/plugin-delta') {
+        deltaCalls += 1
+        inFlight += 1
+        if (inFlight > maxInFlight) maxInFlight = inFlight
+        try {
+          const requested = JSON.parse(await req.text())
+          await delay(DELTA_LATENCY_MS)
+          return partsResponse(requested, requested.map((e) => parts[e.id]))
+        } finally {
+          inFlight -= 1
+        }
+      }
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    })
+    await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const t0 = performance.now()
+    const res = await dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' }).waitUntilDone()
+    const elapsedMs = performance.now() - t0
+    assert.strictEqual(await res.text(), ids.map((id) => parts[id]).join('\n;\n'))
+    assert.ok(deltaCalls >= 12, 'expected >= 12 delta chunks, got ' + deltaCalls)
+    assert.ok(maxInFlight > 1, 'fetchMissingDelta must not revert to serial execution (maxInFlight=' + maxInFlight + ')')
+    assert.ok(maxInFlight <= 4, 'fetchMissingDelta peak concurrency stays within cap 4 (maxInFlight=' + maxInFlight + ')')
+    const serialBaselineMs = deltaCalls * DELTA_LATENCY_MS
+    assert.ok(serialBaselineMs / elapsedMs >= 3, `fetchMissingDelta speedup ${(serialBaselineMs / elapsedMs).toFixed(2)}x should be >= 3x (${elapsedMs.toFixed(1)}ms vs ${serialBaselineMs}ms serial)`)
+  }
+
+  // 3. prewarmImmutableUrls: 18 non-combo assets + 3 SWR paths
+  {
+    const assetPaths = Array.from({ length: 18 }, (_, i) => `/assets/chunk-${String(i).padStart(2, '0')}-Abc12345.js`)
+    const links = assetPaths.map((p) => `<link rel="preload" as="script" href="${p}">`).join('')
+    const manifest = {
+      rev: 'g-bench-prewarm',
+      entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+      batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+    }
+    const html = manifestHtml(manifest, links)
+    let inFlight = 0
+    let maxInFlight = 0
+    let prewarmCalls = 0
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      prewarmCalls += 1
+      inFlight += 1
+      if (inFlight > maxInFlight) maxInFlight = inFlight
+      try {
+        await delay()
+        const ct = u.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8'
+        return new Response('/*ok*/', { status: 200, headers: { 'Content-Type': ct } })
+      } finally {
+        inFlight -= 1
+      }
+    })
+    const t0 = performance.now()
+    await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const elapsedMs = performance.now() - t0
+    assert.ok(prewarmCalls >= 18, 'expected >= 18 prewarm asset fetches, got ' + prewarmCalls)
+    assert.ok(maxInFlight > 1, 'prewarmImmutableUrls must not revert to serial execution (maxInFlight=' + maxInFlight + ')')
+    assert.ok(maxInFlight <= 6, 'prewarmImmutableUrls peak concurrency stays within cap 6 (maxInFlight=' + maxInFlight + ')')
+    const serialBaselineMs = prewarmCalls * LATENCY_MS
+    assert.ok(serialBaselineMs / elapsedMs >= 3, `prewarmImmutableUrls speedup ${(serialBaselineMs / elapsedMs).toFixed(2)}x should be >= 3x (${elapsedMs.toFixed(1)}ms vs ${serialBaselineMs}ms serial)`)
+    const runtimeCache = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+    for (const p of assetPaths) {
+      assert.ok(await runtimeCache.match(ORIGIN + p), p + ' cached by prewarm')
+    }
+  }
+})
+
+test('sw: prewarmImmutableUrls opens SHELL_CACHE and RUNTIME_CACHE at most once per run', async () => {
+  const assetPaths = Array.from({ length: 12 }, (_, i) => `/assets/mod-${String(i).padStart(2, '0')}-Abc12345.js`)
+  const links = assetPaths.map((p) => `<link rel="preload" as="script" href="${p}">`).join('')
+  const manifest = {
+    rev: 'g-hoist-open',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const html = manifestHtml(manifest, links)
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === ORIGIN + '/') return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+    const ct = u.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8'
+    return new Response('/*asset*/', { status: 200, headers: { 'Content-Type': ct } })
+  })
+  const openCounts = {}
+  const origOpen = sw.caches.open
+  sw.caches.open = async (name) => {
+    openCounts[name] = (openCounts[name] || 0) + 1
+    return origOpen(name)
+  }
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  assert.strictEqual(openCounts['dsh-mobile-pwa-runtime-v4'], 1, 'RUNTIME_CACHE opened exactly once across 12 assets')
+  assert.strictEqual(openCounts['dsh-mobile-pwa-shell-v7'], 1, 'SHELL_CACHE opened exactly once across 3 SWR assets')
+})
+
+test('sw: bounded pools halt remaining queued items on pairingEpoch change, 409 mismatch, 401 revocation, and MAX_PLUGIN_BATCH_BYTES overflow', async () => {
+  // 1. pairingEpoch change mid-batch in fetchMissingDirect halts remaining items and avoids partial cache leaks
+  {
+    const ids = Array.from({ length: 18 }, (_, i) => 'epoch-pkg-' + String(i).padStart(2, '0'))
+    const entries = ids.map((id, i) => {
+      const rev = (i + 1).toString(16).padStart(8, '0')
+      return { id, rev, url: 'plugins/??' + id + '/client.js&rev=' + rev }
+    })
+    const comboPath = '/plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=e1e2e3e4'
+    const comboUrl = ORIGIN + comboPath
+    const manifest = {
+      rev: 'g-edge-epoch',
+      entries,
+      batches: [{ phase: 'application', url: comboPath, rev: 'e1e2e3e4', entries: ids }]
+    }
+    let partCalls = 0
+    let sw
+    sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      if (u === ORIGIN + '/lan-gate/plugin-delta') return new Response('unavailable', { status: 503 })
+      if (u.includes('/plugins/??epoch-pkg-')) {
+        partCalls += 1
+        if (partCalls === 1) {
+          await new Promise((r) => setTimeout(r, 10))
+          await sw.context.notifyAuthLost()
+        } else {
+          await new Promise((r) => setTimeout(r, 25))
+        }
+        return new Response('/*part*/', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+      }
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    })
+    await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+    for (const entry of entries.slice(0, 10)) {
+      await pluginCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev, new Response('/*cached*/', { headers: { 'Content-Type': 'text/javascript' } }))
+    }
+    // 8 missing > 40% of 18? Use 11 cached so 7 missing (7/18 = 38.8% <= 40%) -> partial direct fallback
+    await pluginCache.put(ORIGIN + '/plugins/??' + entries[10].id + '/client.js&rev=' + entries[10].rev, new Response('/*cached*/', { headers: { 'Content-Type': 'text/javascript' } }))
+    const res = await dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' }).waitUntilDone()
+    assert.strictEqual(res.status, 401, 'stale pairingEpoch returns 401 staleAuthResponse')
+    assert.ok(partCalls <= 6, 'remaining queued parts halted after pairingEpoch change (partCalls=' + partCalls + ')')
+    assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-plugins-v1'), false, 'no partial cache writes leaked after epoch change')
+  }
+
+  // 2. Concurrent 409 mismatches in fetchMissingDelta halt queued chunks and trigger shell recheck once
+  {
+    const pad = 'm'.repeat(184)
+    const revPad = 'b'.repeat(248)
+    const ids = Array.from({ length: 180 }, (_, i) => '@scope/' + pad + '-' + String(i).padStart(3, '0'))
+    const entries = ids.map((id, i) => {
+      const rev = revPad + (i + 1).toString(16).padStart(8, '0')
+      return { id, rev, url: 'plugins/??' + id + '/client.js&rev=' + rev }
+    })
+    const comboPath = '/plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=40904090'
+    const comboUrl = ORIGIN + comboPath
+    const manifest = {
+      rev: 'g-edge-409',
+      entries,
+      batches: [{ phase: 'application', url: comboPath, rev: '40904090', entries: ids }]
+    }
+    let deltaCalls = 0
+    let revalCalls = 0
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') {
+        if (req && req.headers && typeof req.headers.get === 'function' && req.headers.get('x-dsh-sw-revalidate') === '1') {
+          revalCalls += 1
+          return new Response(null, { status: 304, headers: { ETag: 'W/"409"' } })
+        }
+        return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"409"' } })
+      }
+      if (u === ORIGIN + '/lan-gate/plugin-delta') {
+        deltaCalls += 1
+        await new Promise((r) => setTimeout(r, 15))
+        return new Response(JSON.stringify({ ok: false, reason: 'not-in-manifest' }), { status: 409, headers: { 'Content-Type': 'application/json' } })
+      }
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    })
+    await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    revalCalls = 0
+    const res = await dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' }).waitUntilDone()
+    assert.strictEqual(res.status, 409, '409 mismatch returns 409')
+    assert.ok(deltaCalls <= 4, 'queued delta chunks halted on 409 (deltaCalls=' + deltaCalls + ')')
+    assert.strictEqual(revalCalls, 1, 'concurrent 409s trigger triggerShellRecheck at most once')
+    assert.strictEqual(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), false, '409 never triggers auth loss')
+  }
+
+  // 3. Concurrent 401 revocations in prewarmImmutableUrls halt queued URLs and broadcast auth-lost once
+  {
+    const assetPaths = Array.from({ length: 18 }, (_, i) => `/assets/revoked-${String(i).padStart(2, '0')}-Abc12345.js`)
+    const links = assetPaths.map((p) => `<link rel="preload" as="script" href="${p}">`).join('')
+    const manifest = {
+      rev: 'g-edge-401',
+      entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+      batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+    }
+    const html = manifestHtml(manifest, links)
+    let assetCalls = 0
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      assetCalls += 1
+      await new Promise((r) => setTimeout(r, 15))
+      return new Response('revoked', { status: 401, headers: { 'X-DSH-Auth-Lost': '1' } })
+    })
+    await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const authLostMsgs = sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost')
+    assert.strictEqual(authLostMsgs.length, 1, 'concurrent 401s trigger notifyAuthLost exactly once')
+    assert.ok(assetCalls <= 6, 'remaining queued prewarm assets halted on 401 (assetCalls=' + assetCalls + ')')
+    assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-runtime-v4'), false, 'RUNTIME_CACHE cleared on auth loss')
+  }
+
+  // 4. MAX_PLUGIN_BATCH_BYTES overflow in fetchMissingDirect halts remaining queued items and returns 502
+  {
+    const ids = Array.from({ length: 30 }, (_, i) => 'big-pkg-' + String(i).padStart(2, '0'))
+    const entries = ids.map((id, i) => {
+      const rev = (i + 1).toString(16).padStart(8, '0')
+      return { id, rev, url: 'plugins/??' + id + '/client.js&rev=' + rev }
+    })
+    const comboPath = '/plugins/??' + ids.map((id) => id + '/client.js').join(',') + '&rev=b1b2b3b4'
+    const comboUrl = ORIGIN + comboPath
+    const manifest = {
+      rev: 'g-edge-big',
+      entries,
+      batches: [{ phase: 'application', url: comboPath, rev: 'b1b2b3b4', entries: ids }]
+    }
+    const bigPayload = new Uint8Array(10 * 1024 * 1024)
+    bigPayload.fill(32)
+    let partCalls = 0
+    const sw = loadSw(async (req) => {
+      const u = typeof req === 'string' ? req : req.url
+      if (u === ORIGIN + '/') return new Response(manifestHtml(manifest), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } })
+      if (u === ORIGIN + '/lan-gate/plugin-delta') return new Response('unavailable', { status: 503 })
+      if (u.includes('/plugins/??big-pkg-')) {
+        partCalls += 1
+        await new Promise((r) => setTimeout(r, 15))
+        return new Response(bigPayload, { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store' } })
+      }
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    })
+    await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+    const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+    for (const entry of entries.slice(0, 18)) {
+      await pluginCache.put(ORIGIN + '/plugins/??' + entry.id + '/client.js&rev=' + entry.rev, new Response('/*ok*/', { headers: { 'Content-Type': 'text/javascript' } }))
+    }
+    const res = await dispatchFetch(sw, { method: 'GET', url: comboUrl, mode: 'cors' }).waitUntilDone()
+    assert.strictEqual(res.status, 502, 'MAX_PLUGIN_BATCH_BYTES overflow returns 502')
+    assert.ok(partCalls < 12, 'remaining queued parts halted on byte budget overflow (partCalls=' + partCalls + ')')
+    const runtimeCache = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+    assert.strictEqual(await runtimeCache.match(comboUrl), undefined, 'oversized combo is not cached')
+  }
+})
+
