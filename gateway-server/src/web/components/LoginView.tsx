@@ -131,8 +131,8 @@ export function PasswordField(props: {
         <button
           type="button"
           aria-pressed={visible}
-          aria-label={visible ? props.t('auth.passwordHide') : props.t('auth.passwordShow')}
-          title={visible ? props.t('auth.passwordHide') : props.t('auth.passwordShow')}
+          aria-label={props.t('auth.passwordShow')}
+          title={props.t('auth.passwordShow')}
           onClick={() => setVisible((v) => !v)}
           style={revealButtonStyle}
         >

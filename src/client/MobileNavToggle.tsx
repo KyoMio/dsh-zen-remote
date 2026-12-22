@@ -1,9 +1,22 @@
+import { useEffect, useState } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { IconFolderOpenOutlineRegular, IconPanelLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { NS } from './locales.ts'
 
 export interface MobileNavToggleProps extends PropsRuntime<'conversation.session.header.actions'>, PropsLocale<typeof NS> {
   toggleSidebar: () => void
+}
+
+function readFrameState(): { drawerOpen: boolean; explorerOpen: boolean } {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') {
+    return { drawerOpen: false, explorerOpen: false }
+  }
+  const frame = document.querySelector('[data-mobile-nav="frame"]')
+  if (frame === null) return { drawerOpen: false, explorerOpen: false }
+  return {
+    drawerOpen: !frame.hasAttribute('data-sidebar-collapsed'),
+    explorerOpen: frame.hasAttribute('data-aionui-explorer-open'),
+  }
 }
 
 /**
@@ -16,6 +29,22 @@ export interface MobileNavToggleProps extends PropsRuntime<'conversation.session
  * Hidden entirely on wide screens (CSS media query).
  */
 export function MobileNavToggle({ toggleSidebar, t }: MobileNavToggleProps) {
+  const [frameState, setFrameState] = useState(readFrameState)
+
+  useEffect(() => {
+    const sync = (): void => setFrameState(readFrameState())
+    sync()
+    if (typeof MutationObserver !== 'function' || typeof document === 'undefined' || document.body === null) return
+    const observer = new MutationObserver(sync)
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-mobile-nav', 'data-sidebar-collapsed', 'data-aionui-explorer-open'],
+    })
+    return () => observer.disconnect()
+  }, [])
+
   const toggleExplorer = (): void => {
     const frame = document.querySelector('[data-mobile-nav="frame"]')
     if (frame === null) return
@@ -24,6 +53,7 @@ export function MobileNavToggle({ toggleSidebar, t }: MobileNavToggleProps) {
     } else {
       frame.setAttribute('data-aionui-explorer-open', '')
     }
+    setFrameState(readFrameState())
   }
   return (
     <>
@@ -31,6 +61,7 @@ export function MobileNavToggle({ toggleSidebar, t }: MobileNavToggleProps) {
         type="button"
         data-mobile-nav="toggle"
         aria-label={t('open')}
+        aria-expanded={frameState.drawerOpen}
         title={t('open')}
         onClick={() => toggleSidebar()}
       >
@@ -40,6 +71,7 @@ export function MobileNavToggle({ toggleSidebar, t }: MobileNavToggleProps) {
         type="button"
         data-mobile-nav="files"
         aria-label={t('files')}
+        aria-expanded={frameState.explorerOpen}
         title={t('files')}
         onClick={toggleExplorer}
       >

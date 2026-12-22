@@ -135,8 +135,14 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
     if (!mobile) return
     let button: HTMLButtonElement | null = null
     let observer: MutationObserver | null = null
+    const syncFullscreenExpanded = (): void => {
+      if (button === null) return
+      const full = findFrame()?.hasAttribute('data-mobile-preview-full') ?? false
+      button.setAttribute('aria-expanded', String(full))
+    }
     const onClick = (): void => {
       findFrame()?.toggleAttribute('data-mobile-preview-full')
+      syncFullscreenExpanded()
     }
     const ensure = (): void => {
       const col = document.querySelector('[data-aionui-preview-col]')
@@ -157,6 +163,7 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
         ].join('')
         button.addEventListener('click', onClick)
       }
+      syncFullscreenExpanded()
       if (button.parentElement !== col) col.appendChild(button)
     }
     ensure()
@@ -250,6 +257,7 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
           type="button"
           data-mobile-nav="fab"
           aria-label={t('open')}
+          aria-expanded={open}
           title={t('open')}
           onClick={() => toggleSidebar()}
         >

@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { Button, SettingsForm, SettingsValueField, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SettingsFormLabels } from '@deepseek-ai/dsh-client-ui-primitives'
+import { FormField } from '../FormField.tsx'
 import { notifyClientConfigChanged } from '../client-config.ts'
 import {
   ADMIN_ACTION_ROUTE,
@@ -548,6 +549,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [peerSelectedNetId, setPeerSelectedNetId] = useState('')
   const [peerJoinBusy, setPeerJoinBusy] = useState(false)
   const [peerJoinFail, setPeerJoinFail] = useState<string | null>(null)
+  const peerJoinErrorId = useId()
   const [peerLeaveNote, setPeerLeaveNote] = useState<string | undefined>()
   const [, setVersionDismissTick] = useState(0)
   const isVersionDismissed = (key: string): boolean => {
@@ -1825,101 +1827,125 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                 </span>
               </label>
             </div>
-            <div className="zr-settings-head">
-              <label htmlFor="zr-settings-peer-input">
-                {peerJoinMode === 'gateway' ? t('wizard.peer.gatewayUrl') : t('wizard.peer.inviteUri')}
-              </label>
-            </div>
-            <input
+            <FormField
               id="zr-settings-peer-input"
-              className="zr-settings-input"
-              type="text"
-              autoComplete="off"
-              autoCorrect="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              placeholder={peerJoinMode === 'gateway' ? t('wizard.peer.gatewayUrlPlaceholder') : t('wizard.peer.inviteUriPlaceholder')}
-              value={peerJoinInput}
-              disabled={peerJoinBusy}
-              onChange={(e) => {
-                setPeerJoinInput(e.currentTarget.value)
-                setPeerSelectionToken('')
-                setPeerCandidateNetworks([])
-                setPeerSelectedNetId('')
-                if (peerJoinFail !== null) setPeerJoinFail(null)
-              }}
-            />
-            <p className="zr-settings-hint">
-              {peerJoinMode === 'gateway' ? t('wizard.peer.gatewayUrlHint') : t('wizard.peer.inviteUriHint')}
-            </p>
+              headClassName="zr-settings-head"
+              style={{ display: 'flex', flexDirection: 'column', gap: 6 }}
+              label={peerJoinMode === 'gateway' ? t('wizard.peer.gatewayUrl') : t('wizard.peer.inviteUri')}
+              hint={peerJoinMode === 'gateway' ? t('wizard.peer.gatewayUrlHint') : t('wizard.peer.inviteUriHint')}
+              hintClassName="zr-settings-hint"
+              invalid={peerJoinFail !== null}
+              describedBy={peerJoinFail !== null ? peerJoinErrorId : undefined}
+            >
+              {(fieldProps) => (
+                <input
+                  {...fieldProps}
+                  className="zr-settings-input"
+                  type="text"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  placeholder={peerJoinMode === 'gateway' ? t('wizard.peer.gatewayUrlPlaceholder') : t('wizard.peer.inviteUriPlaceholder')}
+                  value={peerJoinInput}
+                  disabled={peerJoinBusy}
+                  onChange={(e) => {
+                    setPeerJoinInput(e.currentTarget.value)
+                    setPeerSelectionToken('')
+                    setPeerCandidateNetworks([])
+                    setPeerSelectedNetId('')
+                    if (peerJoinFail !== null) setPeerJoinFail(null)
+                  }}
+                />
+              )}
+            </FormField>
             {peerJoinMode === 'gateway' && (
               <>
-                <div style={{ paddingTop: 8 }}>
-                  <div className="zr-settings-head">
-                    <label htmlFor="zr-settings-peer-email">{t('wizard.peer.gatewayEmail')}</label>
-                  </div>
-                  <input
-                    id="zr-settings-peer-email"
-                    className="zr-settings-input"
-                    type="email"
-                    autoComplete="username"
-                    autoCorrect="off"
-                    autoCapitalize="none"
-                    spellCheck={false}
-                    placeholder={t('wizard.peer.gatewayEmailPlaceholder')}
-                    value={peerGatewayEmail}
-                    disabled={peerJoinBusy}
-                    onChange={(e) => {
-                      setPeerGatewayEmail(e.currentTarget.value)
-                      setPeerSelectionToken('')
-                      setPeerCandidateNetworks([])
-                      setPeerSelectedNetId('')
-                      if (peerJoinFail !== null) setPeerJoinFail(null)
-                    }}
-                  />
-                </div>
-                {peerSelectionToken === '' && (
-                  <div style={{ paddingTop: 8 }}>
-                    <div className="zr-settings-head">
-                      <label htmlFor="zr-settings-peer-password">{t('wizard.peer.gatewayPassword')}</label>
-                    </div>
+                <FormField
+                  id="zr-settings-peer-email"
+                  headClassName="zr-settings-head"
+                  style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 8 }}
+                  label={t('wizard.peer.gatewayEmail')}
+                  invalid={peerJoinFail !== null}
+                  describedBy={peerJoinFail !== null ? peerJoinErrorId : undefined}
+                >
+                  {(fieldProps) => (
                     <input
-                      id="zr-settings-peer-password"
+                      {...fieldProps}
                       className="zr-settings-input"
-                      type="password"
-                      autoComplete="current-password"
-                      placeholder={t('wizard.peer.gatewayPasswordPlaceholder')}
-                      value={peerGatewayPassword}
+                      type="email"
+                      autoComplete="username"
+                      autoCorrect="off"
+                      autoCapitalize="none"
+                      spellCheck={false}
+                      placeholder={t('wizard.peer.gatewayEmailPlaceholder')}
+                      value={peerGatewayEmail}
                       disabled={peerJoinBusy}
                       onChange={(e) => {
-                        setPeerGatewayPassword(e.currentTarget.value)
+                        setPeerGatewayEmail(e.currentTarget.value)
+                        setPeerSelectionToken('')
+                        setPeerCandidateNetworks([])
+                        setPeerSelectedNetId('')
                         if (peerJoinFail !== null) setPeerJoinFail(null)
                       }}
                     />
-                  </div>
+                  )}
+                </FormField>
+                {peerSelectionToken === '' && (
+                  <FormField
+                    id="zr-settings-peer-password"
+                    headClassName="zr-settings-head"
+                    style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 8 }}
+                    label={t('wizard.peer.gatewayPassword')}
+                    invalid={peerJoinFail !== null}
+                    describedBy={peerJoinFail !== null ? peerJoinErrorId : undefined}
+                  >
+                    {(fieldProps) => (
+                      <input
+                        {...fieldProps}
+                        className="zr-settings-input"
+                        type="password"
+                        autoComplete="current-password"
+                        placeholder={t('wizard.peer.gatewayPasswordPlaceholder')}
+                        value={peerGatewayPassword}
+                        disabled={peerJoinBusy}
+                        onChange={(e) => {
+                          setPeerGatewayPassword(e.currentTarget.value)
+                          if (peerJoinFail !== null) setPeerJoinFail(null)
+                        }}
+                      />
+                    )}
+                  </FormField>
                 )}
               </>
             )}
             {peerJoinMode === 'gateway' && peerCandidateNetworks.length > 1 && (
-              <div style={{ paddingTop: 8 }}>
-                <div className="zr-settings-head">
-                  <label htmlFor="zr-settings-peer-net">{t('wizard.peer.selectNetwork')}</label>
-                </div>
-                <select
-                  id="zr-settings-peer-net"
-                  className="zr-settings-input"
-                  disabled={peerJoinBusy}
-                  value={peerSelectedNetId}
-                  onChange={(e) => setPeerSelectedNetId(e.currentTarget.value)}
-                >
-                  {peerCandidateNetworks.map((net) => (
-                    <option key={net.id} value={net.id}>
-                      {net.name} ({net.id})
-                    </option>
-                  ))}
-                </select>
-                <p className="zr-settings-hint">{t('wizard.peer.selectNetworkHint')}</p>
-              </div>
+              <FormField
+                id="zr-settings-peer-net"
+                headClassName="zr-settings-head"
+                style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 8 }}
+                label={t('wizard.peer.selectNetwork')}
+                hint={t('wizard.peer.selectNetworkHint')}
+                hintClassName="zr-settings-hint"
+                invalid={peerJoinFail !== null}
+                describedBy={peerJoinFail !== null ? peerJoinErrorId : undefined}
+              >
+                {(fieldProps) => (
+                  <select
+                    {...fieldProps}
+                    className="zr-settings-input"
+                    disabled={peerJoinBusy}
+                    value={peerSelectedNetId}
+                    onChange={(e) => setPeerSelectedNetId(e.currentTarget.value)}
+                  >
+                    {peerCandidateNetworks.map((net) => (
+                      <option key={net.id} value={net.id}>
+                        {net.name} ({net.id})
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </FormField>
             )}
             <div className="zr-settings-row" style={{ paddingTop: 8, paddingBottom: 8 }}>
               <Button
@@ -1944,7 +1970,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                       : t('wizard.peer.join')}
               </Button>
               {peerJoinFail !== null && (
-                <span className="zr-settings-hint" data-invalid="true">
+                <span id={peerJoinErrorId} className="zr-settings-hint" data-invalid="true" role="alert">
                   {peerJoinFail === 'invalid-invite'
                     ? t('wizard.peer.joinInvalid')
                     : peerJoinFail === 'invalid-gateway'
