@@ -345,6 +345,7 @@ export function classifyPunchEndpoint(endpoint: string, localIps: string[]): 'la
 }
 
 export type PeerNatType = 'public' | 'cone' | 'symmetric' | 'unknown'
+export type StunProbeStatus = 'ok' | 'partial' | 'timeout'
 
 export interface StunProbeResult {
   /** `ip:port` the gateway's PRIMARY port saw, or null when it never answered. */
@@ -629,6 +630,8 @@ export interface PunchRemoteInfo {
   port: number
 }
 
+export type PunchFallbackReason = 'zero-candidates' | 'hello-timeout' | 'ack-timeout'
+
 export interface PeerPunchOptions {
   networkId: string
   identity: PeerIdentityKeyPair
@@ -661,7 +664,7 @@ export interface PeerPunchOptions {
    *  2-slot `pendingPings` ring. Disabled when omitted/0. */
   pingRetryDelayMs?: number
   onDirectReady?: (peerNodeId: string, info: DirectReadyInfo) => void
-  onPunchFallback?: (peerNodeId: string) => void
+  onPunchFallback?: (peerNodeId: string, reason: PunchFallbackReason) => void
   onDirectLost?: (peerNodeId: string) => void
   /** Each measured PING→PONG round trip, including the immediate handshake
    *  PING sent from `completeDirect` (T4/T5: engine RTT policy samples). */
@@ -689,6 +692,7 @@ interface PunchSession {
   myEph: PeerEphemeralKeyPair
   nonce: string
   awaitingAck: boolean
+  receivedHello: boolean
   peerEphPubHex: string | null
   derivedPair: string | null
   candidates: string[]
@@ -1104,6 +1108,7 @@ export class PeerPunchManager {
       myEph: generateEphemeralX25519(),
       nonce: randomBytes(8).toString('hex'),
       awaitingAck: true,
+      receivedHello: false,
       peerEphPubHex: null,
       derivedPair: null,
       candidates,
@@ -1219,6 +1224,7 @@ export class PeerPunchManager {
     session.myEph = generateEphemeralX25519()
     session.nonce = randomBytes(8).toString('hex')
     session.awaitingAck = true
+    session.receivedHello = false
     session.peerEphPubHex = null
     session.derivedPair = null
     session.ciphers = null
@@ -1262,7 +1268,12 @@ export class PeerPunchManager {
     if (this.closed || session.state !== 'punching') return
     session.state = 'idle'
     this.clearSessionTimers(session)
-    this.options.onPunchFallback?.(session.peerNodeId)
+    const reason: PunchFallbackReason = session.candidates.length === 0
+      ? 'zero-candidates'
+      : session.receivedHello
+        ? 'ack-timeout'
+        : 'hello-timeout'
+    this.options.onPunchFallback?.(session.peerNodeId, reason)
     this.scheduleReprobe(session)
   }
 
@@ -1445,6 +1456,7 @@ export class PeerPunchManager {
     // Admission comes exclusively from beginPunch (gateway announcement + TOFU).
     const session = this.sessions.get(parsed.nodeId)
     if (!session || session.peerPublicKeyHex !== parsed.publicKeyHex) return
+    session.receivedHello = true
     // A peer can recover just before our scheduled reprobe. Give this exchange
     // its own window now, so the old timer cannot rotate our key/nonce before
     // the reply arrives. Admission still requires the ACK to our fresh nonce.

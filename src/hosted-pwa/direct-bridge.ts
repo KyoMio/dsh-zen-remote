@@ -68,7 +68,52 @@ export interface HostedDirectBridgeOptions {
   getStunServers?: () => string[]
   getIceServers?: () => HostedIceServer[]
   gatherTimeoutMs?: number
+  ndcModule?: NdcModule
   onLog?: (msg: string) => void
+  onTelemetryError?: (ev: {
+    subsystem: 'hosted_webrtc'
+    errorCode:
+      | 'webrtc_failed'
+      | 'webrtc_signal_failed'
+      | 'webrtc_ice_timeout'
+      | 'webrtc_ice_failed'
+      | 'webrtc_dc_error'
+      | 'webrtc_dc_closed'
+  }) => void
+}
+
+export interface HostedDirectCandidateCounts {
+  host: number
+  srflx: number
+  relay: number
+  prflx: number
+  other: number
+}
+
+export interface HostedDirectBridgeStats {
+  available: boolean
+  activeSessions: number
+  directRequests: number
+  blockedRequests: number
+  wsOpened: number
+  signalAttempts: number
+  signalSucceeded: number
+  signalFailures: Record<string, number>
+  gatherTimeouts: number
+  candidatesByType: HostedDirectCandidateCounts
+  pcFailed: number
+  pcClosed: number
+  dcErrors: number
+  dcClosed: number
+  callbackErrors: number
+}
+
+function classifyIceCandidateType(candidate: string): keyof HostedDirectCandidateCounts {
+  const match = /\btyp\s+(host|srflx|relay|prflx)\b/i.exec(candidate)
+  if (!match) return 'other'
+  const typ = match[1]!.toLowerCase()
+  if (typ === 'host' || typ === 'srflx' || typ === 'relay' || typ === 'prflx') return typ
+  return 'other'
 }
 
 function formatIceHost(host: string): string {
@@ -339,6 +384,22 @@ export class HostedDirectBridge {
   #directRequests = 0
   #blockedRequests = 0
   #wsOpened = 0
+  #signalAttempts = 0
+  #signalSucceeded = 0
+  readonly #signalFailures = new Map<string, number>()
+  #gatherTimeouts = 0
+  readonly #candidatesByType: HostedDirectCandidateCounts = {
+    host: 0,
+    srflx: 0,
+    relay: 0,
+    prflx: 0,
+    other: 0,
+  }
+  #pcFailed = 0
+  #pcClosed = 0
+  #dcErrors = 0
+  #dcClosed = 0
+  #callbackErrors = 0
 
   constructor(private readonly opts: HostedDirectBridgeOptions) {}
 
@@ -347,23 +408,52 @@ export class HostedDirectBridge {
     return ndc !== null
   }
 
-  stats(): {
-    available: boolean
-    activeSessions: number
-    directRequests: number
-    blockedRequests: number
-    wsOpened: number
-  } {
+  stats(): HostedDirectBridgeStats {
+    const signalFailures: Record<string, number> = {}
+    for (const [reason, count] of this.#signalFailures) {
+      signalFailures[reason] = count
+    }
     return {
       available: this.#available,
       activeSessions: this.#sessions.size,
       directRequests: this.#directRequests,
       blockedRequests: this.#blockedRequests,
       wsOpened: this.#wsOpened,
+      signalAttempts: this.#signalAttempts,
+      signalSucceeded: this.#signalSucceeded,
+      signalFailures,
+      gatherTimeouts: this.#gatherTimeouts,
+      candidatesByType: { ...this.#candidatesByType },
+      pcFailed: this.#pcFailed,
+      pcClosed: this.#pcClosed,
+      dcErrors: this.#dcErrors,
+      dcClosed: this.#dcClosed,
+      callbackErrors: this.#callbackErrors,
     }
   }
 
+  #recordSignalFailure(reason: string): void {
+    const key = reason || 'signal-failed'
+    this.#signalFailures.set(key, (this.#signalFailures.get(key) ?? 0) + 1)
+    this.opts.onLog?.(`signal failed: ${key}`)
+    try {
+      this.opts.onTelemetryError?.({
+        subsystem: 'hosted_webrtc',
+        errorCode: key === 'answer-timeout' ? 'webrtc_ice_timeout' : 'webrtc_signal_failed',
+      })
+    } catch {}
+  }
+
+  #recordCallbackError(stage: string, err: unknown): void {
+    this.#callbackErrors += 1
+    this.opts.onLog?.(`callback error (${stage}): ${err instanceof Error ? err.message : String(err)}`)
+  }
+
   async #loadNdc(): Promise<NdcModule | null> {
+    if (this.opts.ndcModule) {
+      this.#available = true
+      return this.opts.ndcModule
+    }
     if (this.#ndcPromise !== null) return this.#ndcPromise
     this.#ndcPromise = (async () => {
       try {
@@ -383,9 +473,14 @@ export class HostedDirectBridge {
   }
 
   async handleSignal(input: HostedDirectSignalRequest): Promise<HostedDirectSignalResponse> {
+    this.#signalAttempts += 1
     const ndc = await this.#loadNdc()
-    if (ndc === null) return { ok: false, reason: 'datachannel-unavailable' }
+    if (ndc === null) {
+      this.#recordSignalFailure('datachannel-unavailable')
+      return { ok: false, reason: 'datachannel-unavailable' }
+    }
     if (!input.offerSdp || typeof input.offerSdp !== 'string') {
+      this.#recordSignalFailure('missing-offer')
       return { ok: false, reason: 'missing-offer' }
     }
 
@@ -423,6 +518,7 @@ export class HostedDirectBridge {
     let answerSdp: string | null = null
     let answerType = 'answer'
     let gathered = false
+    let gatherTimedOut = false
 
     const gatherPromise = new Promise<void>((resolve) => {
       let settled = false
@@ -447,7 +543,10 @@ export class HostedDirectBridge {
           if (typeof completeDrainTimer.unref === 'function') completeDrainTimer.unref()
         }
       }
-      const timer = setTimeout(done, this.opts.gatherTimeoutMs ?? 500)
+      const timer = setTimeout(() => {
+        gatherTimedOut = true
+        done()
+      }, this.opts.gatherTimeoutMs ?? 500)
       if (typeof timer.unref === 'function') timer.unref()
 
       pc.onLocalDescription((sdp, type) => {
@@ -455,13 +554,19 @@ export class HostedDirectBridge {
           answerSdp = sdp
           answerType = type || 'answer'
           finishWhenReady()
-        } catch { /* ignore */ }
+        } catch (err) {
+          this.#recordCallbackError('onLocalDescription', err)
+        }
       })
       pc.onLocalCandidate((candidate, mid) => {
         try {
+          const candType = classifyIceCandidateType(candidate)
+          this.#candidatesByType[candType] += 1
           localCandidates.push({ candidate, mid })
           if (completeDrainTimer !== null) finishWhenReady()
-        } catch { /* ignore */ }
+        } catch (err) {
+          this.#recordCallbackError('onLocalCandidate', err)
+        }
       })
       pc.onGatheringStateChange((state) => {
         try {
@@ -469,16 +574,27 @@ export class HostedDirectBridge {
             gathered = true
             finishWhenReady()
           }
-        } catch { /* ignore */ }
+        } catch (err) {
+          this.#recordCallbackError('onGatheringStateChange', err)
+        }
       })
     })
 
     pc.onStateChange((state) => {
       try {
-        if (state === 'closed' || state === 'failed') {
+        if (state === 'failed') {
+          this.#pcFailed += 1
+          this.opts.onLog?.(`pc state failed session=${sessionId.slice(0, 8)}`)
+          try { this.opts.onTelemetryError?.({ subsystem: 'hosted_webrtc', errorCode: 'webrtc_ice_failed' }) } catch {}
+          queueMicrotask(() => this.#closeSession(sessionId))
+        } else if (state === 'closed') {
+          this.#pcClosed += 1
+          this.opts.onLog?.(`pc state closed session=${sessionId.slice(0, 8)}`)
           queueMicrotask(() => this.#closeSession(sessionId))
         }
-      } catch { /* ignore */ }
+      } catch (err) {
+        this.#recordCallbackError('onStateChange', err)
+      }
     })
 
     pc.onDataChannel((dc) => {
@@ -489,7 +605,9 @@ export class HostedDirectBridge {
           dc.onBufferedAmountLow?.(() => {
             queueMicrotask(() => this.#pumpOutQueue(session))
           })
-        } catch { /* ignore */ }
+        } catch (err) {
+          this.#recordCallbackError('onBufferedAmountLow', err)
+        }
         dc.onMessage((raw) => {
           const text = typeof raw === 'string'
             ? raw
@@ -498,10 +616,21 @@ export class HostedDirectBridge {
               : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('utf8')
           queueMicrotask(() => void this.#handleDcMessage(session, dc, text))
         })
-        dc.onClosed(() => {
+        dc.onError((err) => {
+          this.#dcErrors += 1
+          this.opts.onLog?.(`dc error session=${sessionId.slice(0, 8)}: ${String(err || 'unknown')}`)
+          try { this.opts.onTelemetryError?.({ subsystem: 'hosted_webrtc', errorCode: 'webrtc_dc_error' }) } catch {}
           queueMicrotask(() => this.#closeSession(sessionId))
         })
-      } catch { /* ignore */ }
+        dc.onClosed(() => {
+          this.#dcClosed += 1
+          this.opts.onLog?.(`dc closed session=${sessionId.slice(0, 8)}`)
+          try { this.opts.onTelemetryError?.({ subsystem: 'hosted_webrtc', errorCode: 'webrtc_dc_closed' }) } catch {}
+          queueMicrotask(() => this.#closeSession(sessionId))
+        })
+      } catch (err) {
+        this.#recordCallbackError('onDataChannel', err)
+      }
     })
 
     try {
@@ -514,16 +643,27 @@ export class HostedDirectBridge {
         }
       }
     } catch (err) {
+      const reason = err instanceof Error ? err.message : 'signal-failed'
+      this.#recordSignalFailure(reason)
       this.#closeSession(sessionId)
-      return { ok: false, reason: err instanceof Error ? err.message : 'signal-failed' }
+      return { ok: false, reason }
     }
 
     await gatherPromise
+    if (gatherTimedOut && !gathered) {
+      this.#gatherTimeouts += 1
+      this.opts.onLog?.(`ice gather timeout session=${sessionId.slice(0, 8)} candidates=${localCandidates.length}`)
+      if (answerSdp !== null) {
+        try { this.opts.onTelemetryError?.({ subsystem: 'hosted_webrtc', errorCode: 'webrtc_ice_timeout' }) } catch {}
+      }
+    }
     if (answerSdp === null) {
+      this.#recordSignalFailure('answer-timeout')
       this.#closeSession(sessionId)
       return { ok: false, reason: 'answer-timeout' }
     }
 
+    this.#signalSucceeded += 1
     return {
       ok: true,
       sessionId,

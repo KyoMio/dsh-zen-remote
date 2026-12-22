@@ -13,6 +13,7 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { createPeerEngine } from '../../lib/peer/engine.js';
 import { createRelayPool } from '../../lib/relay-pool.js';
 import { HostedPwaManager } from '../../lib/hosted-pwa/manager.js';
+import { HostedDirectBridge } from '../../lib/hosted-pwa/direct-bridge.js';
 import { HostedSpliceClient } from '../../lib/hosted-pwa/splice-client.js';
 import { ensurePeerIdentity } from '../../lib/state-store.js';
 
@@ -416,8 +417,303 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
         headers: { host: 'macbook.zr.local' },
       });
       assert.equal(grantReplay.status, 403);
+
+      // Admin runtime endpoint exposes structured UdpStunService drop/reply counters
+      const runtimeRes = await httpRequest(gw.base, 'GET', '/api/v1/admin/runtime', {
+        cookie: adminCookie,
+      });
+      assert.equal(runtimeRes.status, 200, runtimeRes.text);
+      assert.ok(runtimeRes.json?.data?.udpStunStats, 'admin runtime exposes udpStunStats');
+      assert.equal(typeof runtimeRes.json.data.udpStunStats.drops?.malformedJson, 'number');
     } finally {
       if (wsClient) wsClient.terminate();
+      manager?.stop();
+      splice?.reset();
+      peerEngine?.stop();
+      relayPool.stop();
+    }
+  });
+
+  test('WebRTC direct upgrade via /pwa/direct/ice + /pwa/direct/signal and Road B fallback on DataChannel close', { timeout: 25_000 }, async (t) => {
+    const ndc = await import('node-datachannel');
+    const tmpRoot = makeTmpDir('zr-cross-pwa-webrtc-');
+    const gwDataDir = path.join(tmpRoot, 'gw-data');
+    const pluginHome = path.join(tmpRoot, 'plugin-home');
+    fs.mkdirSync(gwDataDir, { recursive: true });
+    fs.mkdirSync(pluginHome, { recursive: true });
+
+    const hostedSecret = crypto.randomBytes(24).toString('hex');
+    const relaySecret = crypto.randomBytes(24).toString('hex');
+
+    let manager = null;
+    let directBridge = null;
+    const upstreamServer = http.createServer((req, res) => {
+      if (req.url === '/_dsh/zen-remote/hosted/direct-signal' && req.method === 'POST') {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          if (req.headers['x-zen-remote-hosted-secret'] !== hostedSecret) {
+            res.writeHead(403, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, reason: 'forbidden' }));
+            return;
+          }
+          let body = {};
+          try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch {}
+          Promise.resolve(directBridge.handleSignal({
+            deviceId: typeof body.deviceId === 'string' ? body.deviceId : 'web',
+            offerSdp: typeof body.offerSdp === 'string' ? body.offerSdp : '',
+            offerType: typeof body.offerType === 'string' ? body.offerType : 'offer',
+            stunServers: Array.isArray(body.stunServers) ? body.stunServers : [],
+          }))
+            .then((out) => {
+              res.writeHead(out.ok ? 200 : 503, { 'content-type': 'application/json' });
+              res.end(JSON.stringify(out));
+            })
+            .catch(() => {
+              res.writeHead(500, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, reason: 'signal-error' }));
+            });
+        });
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        url: req.url,
+        via: req.headers['x-zen-remote-via'] ?? null,
+      }));
+    });
+    t.after(() => {
+      upstreamServer.closeAllConnections?.();
+      upstreamServer.close();
+    });
+    upstreamServer.listen(0, '127.0.0.1');
+    await once(upstreamServer, 'listening');
+    const upstreamPort = upstreamServer.address().port;
+
+    directBridge = new HostedDirectBridge({
+      getTargetPort: () => upstreamPort,
+      getIceServers: () => [],
+      gatherTimeoutMs: 1500,
+    });
+    assert.equal(await directBridge.isAvailable(), true);
+    t.after(() => directBridge.close());
+
+    const gw = await startGateway({
+      port: 0,
+      udpAltPort: 0,
+      dataDir: gwDataDir,
+      certDir: path.join(gwDataDir, 'certs'),
+      adminUser: ADMIN_EMAIL,
+      adminPassword: ADMIN_PASSWORD,
+      allowSignup: false,
+      maxNetworksPerUser: 5,
+      defaultMaxPeers: 8,
+      relayRateKbps: 10240,
+      publicUrl: 'https://zr.local',
+    });
+    t.after(() => gw.close());
+
+    const lanChild = spawn(process.execPath, [LAN_GATE_SCRIPT], {
+      env: {
+        ...process.env,
+        DSH_HOME: pluginHome,
+        LAN_GATE_PORT: '0',
+        LAN_GATE_HOST: '127.0.0.1',
+        LAN_GATE_TARGET_PORT: String(upstreamPort),
+        LAN_GATE_RELAY_SECRET: relaySecret,
+        LAN_GATE_HOSTED_SECRET: hostedSecret,
+        LAN_GATE_HOSTED_PORT: '0',
+        LAN_GATE_HOSTED_ENABLED: '1',
+        LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT: 'true',
+        LAN_GATE_NO_BROWSER: '1',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    t.after(async () => {
+      if (lanChild.exitCode !== null || lanChild.signalCode !== null) return;
+      const exited = once(lanChild, 'exit');
+      const timer = setTimeout(() => lanChild.kill('SIGKILL'), 2000);
+      lanChild.kill('SIGTERM');
+      try { await exited; } finally { clearTimeout(timer); }
+    });
+    t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+    let peerEngine = null;
+    let splice = null;
+    let clientPc = null;
+    const relayPool = createRelayPool({
+      stateFile: path.join(pluginHome, 'zen-remote-state.json'),
+      skipPersistedServers: true,
+    });
+
+    try {
+      const runtimePath = path.join(pluginHome, 'lan-gate-runtime.json');
+      await waitFor(() => {
+        if (!fs.existsSync(runtimePath)) return false;
+        const ports = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
+        return ports.pid === lanChild.pid && ports.port > 0 && ports.hostedPort > 0;
+      }, 'both gateway listeners');
+      const { port: lanPort, hostedPort: hostedLoopPort } = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
+
+      const login = await httpRequest(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD },
+      });
+      assert.equal(login.status, 200);
+      const adminCookie = login.setCookies[0].split(';', 1)[0];
+
+      const netRes = await httpRequest(gw.base, 'POST', '/api/v1/networks', {
+        cookie: adminCookie,
+        body: { name: 'WebRTC E2E Net', admissionMode: 'both', maxPeers: 8 },
+      });
+      assert.equal(netRes.status, 200);
+      const rotRes = await httpRequest(gw.base, 'POST', `/api/v1/networks/${netRes.json.data.id}/rotate-key`, {
+        cookie: adminCookie,
+        body: { inviteMaxUses: 8, inviteTtlHours: 1 },
+      });
+      const network = rotRes.json.data;
+      const identity = ensurePeerIdentity(path.join(pluginHome, 'zen-remote-state.json'));
+      const routeId = deriveHostedRouteId(network.id, identity.nodeId);
+
+      let guidance = null;
+      splice = new HostedSpliceClient({
+        getHostedPort: () => hostedLoopPort,
+        getHostedSecret: () => hostedSecret,
+        sendFrame: (buf) => peerEngine.sendHostedFrame(buf),
+      });
+      peerEngine = createPeerEngine({
+        stateFile: path.join(pluginHome, 'zen-remote-state.json'),
+        identity,
+        relayPool,
+        relayHandler: () => undefined,
+        relaySecret: () => relaySecret,
+        serverName: () => 'WebRTC-E2E-Desktop',
+        onHostedFrame: (buf) => splice.handleFrame(buf),
+        onHostedGuidance: (g) => { guidance = g; },
+        onHostedUpdated: () => { void manager.syncNow(); },
+      });
+      manager = new HostedPwaManager({
+        dshHome: pluginHome,
+        identity,
+        getContext: () => peerEngine.hostedContext(),
+        getLocalGatewayPort: () => lanPort,
+        getHostedSecret: () => hostedSecret,
+        allowedModes: ['gateway-tls'],
+        onGuidance: (g) => { guidance = g; },
+      });
+
+      const joinRes = await peerEngine.joinNetwork(`zr-net+insecure://127.0.0.1:${gw.port}/${network.id}#${network.joinKey}`);
+      assert.equal(joinRes.ok, true);
+      await waitFor(() => peerEngine.status().gatewayState === 'authorized', 5000);
+
+      const patchRes = await httpRequest(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaTunnelEnabled: true, pwaBaseDomain: 'zr.local', pwaAllowUserSubdomain: true },
+      });
+      assert.equal(patchRes.status, 200);
+      await waitFor(() => guidance?.status === 'ready', 5000);
+
+      const autoHost = `d-${routeId}.zr.local`;
+      const ticketRes = await httpRequest(`http://127.0.0.1:${lanPort}`, 'POST', '/lan-gate/hosted/preapproved-ticket', {
+        body: { name: 'WebRTC Phone' },
+        sendOrigin: false,
+      });
+      assert.equal(ticketRes.status, 200);
+      const redeemPath = new URL(ticketRes.json.loginUrl).pathname + new URL(ticketRes.json.loginUrl).search;
+      const redeemRes = await httpRequest(gw.base, 'GET', redeemPath, {
+        headers: { host: autoHost, accept: 'application/json' },
+      });
+      assert.equal(redeemRes.status, 200, redeemRes.text);
+      const deviceCookie = redeemRes.setCookies.find((c) => c.startsWith('lg_device=')).split(';', 1)[0];
+
+      // 1. Fetch /pwa/direct/ice through the live gateway tunnel
+      const iceRes = await httpRequest(gw.base, 'GET', '/pwa/direct/ice', {
+        headers: { host: autoHost },
+        cookie: deviceCookie,
+      });
+      assert.equal(iceRes.status, 200, iceRes.text);
+      assert.equal(iceRes.json?.ok, true);
+      assert.ok(Array.isArray(iceRes.json?.iceServers));
+
+      // 2. Create real node-datachannel PeerConnection + DataChannel and signal via /pwa/direct/signal
+      clientPc = new ndc.PeerConnection('e2e-mobile', { iceServers: [] });
+      let offerSdp = '';
+      const offerReady = new Promise((resolve) => {
+        clientPc.onLocalDescription((sdp) => { offerSdp = sdp; });
+        clientPc.onGatheringStateChange((state) => {
+          if (state === 'complete' && offerSdp) resolve(offerSdp);
+        });
+      });
+      const dc = clientPc.createDataChannel('zr-direct-v1');
+      const dcOpen = new Promise((resolve) => { dc.onOpen(() => resolve()); });
+      const dcMessages = [];
+      const waiters = [];
+      dc.onMessage((raw) => {
+        const msg = JSON.parse(typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8'));
+        const idx = waiters.findIndex((w) => w.pred(msg));
+        if (idx >= 0) waiters.splice(idx, 1)[0].resolve(msg);
+        else dcMessages.push(msg);
+      });
+      const waitDcMsg = (pred, ms = 4000) => new Promise((resolve, reject) => {
+        const idx = dcMessages.findIndex(pred);
+        if (idx >= 0) { resolve(dcMessages.splice(idx, 1)[0]); return; }
+        const timer = setTimeout(() => reject(new Error('dc msg timeout')), ms);
+        waiters.push({ pred, resolve: (m) => { clearTimeout(timer); resolve(m); } });
+      });
+
+      const sdp = await Promise.race([
+        offerReady,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('offer timeout')), 4000)),
+      ]);
+      const sigRes = await httpRequest(gw.base, 'POST', '/pwa/direct/signal', {
+        headers: { host: autoHost, origin: `https://${autoHost}` },
+        cookie: deviceCookie,
+        body: { offerSdp: sdp, offerType: 'offer' },
+      });
+      assert.equal(sigRes.status, 200, sigRes.text);
+      assert.equal(sigRes.json?.ok, true);
+      assert.ok(sigRes.json?.answerSdp);
+
+      clientPc.setRemoteDescription(sigRes.json.answerSdp, sigRes.json.answerType || 'answer');
+      for (const c of sigRes.json.candidates ?? []) {
+        try { clientPc.addRemoteCandidate(c.candidate, c.mid || '0'); } catch {}
+      }
+      await Promise.race([
+        dcOpen,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('dc open timeout')), 5000)),
+      ]);
+
+      // 3. Direct HTTP request over WebRTC DataChannel
+      dc.sendMessage(JSON.stringify({ t: 'req', id: 'req-e2e-1', method: 'GET', path: '/direct-e2e-check' }));
+      const resMeta = await waitDcMsg((m) => m.t === 'res' && m.id === 'req-e2e-1');
+      assert.equal(resMeta.status, 200);
+      const chunks = [];
+      for (;;) {
+        const frame = await waitDcMsg((m) => (m.t === 'resChunk' || m.t === 'resEnd') && m.id === 'req-e2e-1');
+        if (frame.t === 'resChunk' && frame.dataB64) chunks.push(Buffer.from(frame.dataB64, 'base64'));
+        if (frame.t === 'resEnd') break;
+      }
+      const directBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      assert.equal(directBody.url, '/direct-e2e-check');
+      assert.ok(directBridge.stats().directRequests >= 1);
+
+      // 4. Close DataChannel -> bridge records dcClosed and Road B tunnel continues serving HTTP
+      dc.close();
+      clientPc.close();
+      clientPc = null;
+      await waitFor(() => directBridge.stats().dcClosed >= 1 || directBridge.stats().pcClosed >= 1, 5000);
+
+      const roadBRes = await httpRequest(gw.base, 'GET', '/road-b-fallback-check', {
+        headers: { host: autoHost },
+        cookie: deviceCookie,
+      });
+      assert.equal(roadBRes.status, 200, roadBRes.text);
+      assert.equal(roadBRes.json?.url, '/road-b-fallback-check');
+      assert.equal(roadBRes.json?.via, 'gateway');
+    } finally {
+      try { clientPc?.close(); } catch {}
+      try { directBridge?.close(); } catch {}
+      try { ndc.cleanup?.(); } catch {}
       manager?.stop();
       splice?.reset();
       peerEngine?.stop();

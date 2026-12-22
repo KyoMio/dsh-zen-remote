@@ -38,7 +38,7 @@ import {
 } from './crypto.js'
 import type { PeerIdentityKeyPair } from './crypto.js'
 import { egressTagForEndpoint, probeStunNatType } from './punch.js'
-import type { PeerNatType, PunchFrameSender } from './punch.js'
+import type { PeerNatType, PunchFallbackReason, PunchFrameSender, StunProbeStatus } from './punch.js'
 import { PeerPunchManager } from './punch.js'
 import type { DirectReadyInfo, PunchPeerInfo } from './punch.js'
 import { PeerMux } from './mux.js'
@@ -86,17 +86,41 @@ export type PeerGatewayState =
 export type PeerMemberState = 'eligible' | 'identity-mismatch' | 'disabled'
 export type PeerMemberPath = 'lan' | 'p2p' | 'relay' | 'blocked' | 'none'
 export type PeerDirectDemoteReason = 'rtt-cap' | 'path-lost' | 'peer-relay'
+export type PeerDirectDemoteDetailReason = PeerDirectDemoteReason | 'arq-stalled'
+export type PeerStunProbeStatus = 'idle' | StunProbeStatus | 'error' | 'unavailable'
+
+export interface PeerPunchCounters {
+  stunProbes: number
+  stunFailures: number
+  punchAttempts: number
+  punchSuccesses: number
+  punchFallbacks: number
+  zeroCandidatePunches: number
+  symmetricMismatches: number
+  helloTimeouts: number
+  ackTimeouts: number
+  udpKeepaliveTimeouts: number
+  directDemotions: {
+    rttCap: number
+    pathLost: number
+    arqStalled: number
+    peerRelay: number
+  }
+  directLost: number
+}
 
 export interface PeerEnginePeerStatus {
   nodeId: string
   name: string
   state: PeerMemberState
   path: PeerMemberPath
+  natType: PeerNatType | null
   rttMs: number | null
   mounted: boolean
   directRttMs: number | null
   directDemoted: boolean
   directDemoteReason: PeerDirectDemoteReason | null
+  lastDirectDemoteReason: PeerDirectDemoteDetailReason | null
   pluginVersion: string | null
 }
 
@@ -110,6 +134,9 @@ export interface PeerEngineStatus {
   networkId: string | null
   maxPeers: number | null
   natType: PeerNatType | null
+  stunProbeStatus: PeerStunProbeStatus
+  stunProbeLatencyMs: number | null
+  punchCounters: PeerPunchCounters
   peers: PeerEnginePeerStatus[]
   directCapMs: number
   directCapSource: 'gateway' | 'default'
@@ -183,6 +210,16 @@ export interface PeerEngineOptions {
       | 'ws_denied'
       | 'version_incompatible'
       | 'punch_timeout'
+      | 'stun_probe_failed'
+      | 'punch_zero_candidates'
+      | 'punch_symmetric_mismatch'
+      | 'punch_hello_timeout'
+      | 'punch_ack_timeout'
+      | 'udp_keepalive_timeout'
+      | 'direct_demoted_rtt'
+      | 'direct_demoted_path_lost'
+      | 'direct_demoted_arq_stalled'
+      | 'direct_lost'
       | 'quota_exceeded'
   }) => void
 }
@@ -222,6 +259,7 @@ interface MemberRec {
   name: string
   state: PeerMemberState
   path: PeerMemberPath
+  natType: PeerNatType | null
   mounted: boolean
   lastLanEndpoints: string[]
   lastReflexive: string | null
@@ -230,6 +268,7 @@ interface MemberRec {
   directGoodStreak: number
   directDemoted: boolean
   directDemoteReason: PeerDirectDemoteReason | null
+  lastDirectDemoteReason: PeerDirectDemoteDetailReason | null
   directActive: boolean
   directMissedPings: number
   lastConnSeq: number | null
@@ -455,6 +494,30 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let relayQuotaExhausted = false
   let maxPeers: number | null = null
   let natType: PeerNatType | null = null
+  let stunProbeStatus: PeerStunProbeStatus = 'idle'
+  let stunProbeLatencyMs: number | null = null
+  const createEmptyPunchCounters = (): PeerPunchCounters => ({
+    stunProbes: 0,
+    stunFailures: 0,
+    punchAttempts: 0,
+    punchSuccesses: 0,
+    punchFallbacks: 0,
+    zeroCandidatePunches: 0,
+    symmetricMismatches: 0,
+    helloTimeouts: 0,
+    ackTimeouts: 0,
+    udpKeepaliveTimeouts: 0,
+    directDemotions: {
+      rttCap: 0,
+      pathLost: 0,
+      arqStalled: 0,
+      peerRelay: 0,
+    },
+    directLost: 0,
+  })
+  const punchCounters: PeerPunchCounters = createEmptyPunchCounters()
+  const parsePeerNatType = (raw: unknown): PeerNatType | null =>
+    raw === 'public' || raw === 'cone' || raw === 'symmetric' || raw === 'unknown' ? raw : null
   let capFromGateway: number | null = null
   let connEpoch = 0
   let stunProbedAtEpoch = -1
@@ -718,6 +781,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     connSeq?: number | null
     continuityId?: string | null
     pluginVersion?: string | null
+    natType?: PeerNatType | null
     startPunch: boolean
     deferMount?: boolean
     prefetchedNets?: NetworkInterfacesDict | null
@@ -745,6 +809,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         name: typeof info.name === 'string' && info.name.trim() !== '' ? info.name.trim() : `peer-${nodeId}`,
         state: 'eligible',
         path: 'none',
+        natType: null,
         mounted: false,
         lastLanEndpoints: [],
         lastReflexive: null,
@@ -753,6 +818,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         directGoodStreak: 0,
         directDemoted: false,
         directDemoteReason: null,
+        lastDirectDemoteReason: null,
         directActive: false,
         directMissedPings: 0,
         lastConnSeq: null,
@@ -775,6 +841,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (typeof info.name === 'string' && info.name.trim() !== '') member.name = info.name.trim()
     if ('pluginVersion' in info && info.pluginVersion !== undefined) {
       member.pluginVersion = parseSemver(info.pluginVersion)?.normalized ?? null
+    }
+    if ('natType' in info && info.natType !== undefined && info.natType !== null) {
+      member.natType = info.natType
     }
     member.lastLanEndpoints = Array.isArray(info.lanEndpoints) ? info.lanEndpoints.filter((e) => typeof e === 'string') : member.lastLanEndpoints
     if ('reflexiveEndpoint' in info && info.reflexiveEndpoint !== undefined) {
@@ -870,6 +939,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         if (!resetMux) mux.relayRouteChanged(nodeId)
       }
       try {
+        punchCounters.punchAttempts += 1
         punch.beginPunch({
           peerNodeId: nodeId,
           peerPublicKeyHex: info.publicKeyHex,
@@ -1165,6 +1235,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
             connSeq: parseConnSeq(peer.connSeq),
             continuityId: parseContinuityId(peer.continuityId),
             pluginVersion: parseSemver(peer.pluginVersion)?.normalized ?? null,
+            natType: parsePeerNatType(peer.natType),
             startPunch: !forceRelayFromGateway,
             deferMount: true,
             prefetchedNets: initialNets,
@@ -1349,6 +1420,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         connSeq: parseConnSeq(message['connSeq']),
         continuityId: parseContinuityId(message['continuityId']),
         pluginVersion: parseSemver(message['pluginVersion'])?.normalized ?? null,
+        natType: parsePeerNatType(message['natType']),
         startPunch: !forceRelayFromGateway,
       })
       return
@@ -1380,6 +1452,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (forceRelayFromGateway) return
       if (typeof message['peerNodeId'] !== 'string' || typeof message['publicKeyHex'] !== 'string') return
       const ver = parseSemver(message['pluginVersion'])?.normalized
+      const peerNat = parsePeerNatType(message['natType'])
       announcePeer({
         nodeId: message['peerNodeId'] as string,
         publicKeyHex: message['publicKeyHex'] as string,
@@ -1388,6 +1461,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         reflexiveEndpoint: typeof message['reflexiveEndpoint'] === 'string' ? message['reflexiveEndpoint'] : null,
         connSeq: parseConnSeq(message['connSeq']),
         ...(ver !== undefined ? { pluginVersion: ver } : {}),
+        ...(peerNat !== null ? { natType: peerNat } : {}),
         startPunch: true,
       })
       return
@@ -1491,6 +1565,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (probe === null || probe.primaryPort < 1) {
       if (explicit === undefined) {
         if (natType === null) natType = 'unknown'
+        stunProbeStatus = 'unavailable'
+        stunProbeLatencyMs = null
+        punchCounters.stunFailures += 1
+        try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode: 'stun_probe_failed' }) } catch {}
         log('peer engine: STUN probe degraded to unknown — authorized welcome carries no usable stun ports')
       }
       return
@@ -1502,10 +1580,13 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     try {
       hostname = new URL(edge?.origin ?? net.gatewayHttpOrigin).hostname
     } catch {}
+    punchCounters.stunProbes += 1
+    const probeStartedAt = Date.now()
+    const hasAltPort = probe.altPort !== null && probe.altPort > 0
     void probeStunNatType({
       primaryHost: hostname,
       primaryPort: probe.primaryPort,
-      ...(probe.altPort !== null && probe.altPort > 0 ? { altPort: probe.altPort } : {}),
+      ...(hasAltPort ? { altPort: probe.altPort! } : {}),
       networkId: networkId ?? net.networkId,
       identity,
       ...(generation === undefined ? {} : { generation }),
@@ -1518,12 +1599,28 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     })
       .then((result) => {
         if (stopped || epoch !== connEpoch || edgeRelay.generation !== generation) return
+        const latencyMs = Math.max(0, Date.now() - probeStartedAt)
+        const status: StunProbeStatus = result.reflexiveEndpoint === null
+          ? 'timeout'
+          : (hasAltPort && result.natType === 'unknown')
+            ? 'partial'
+            : 'ok'
+        stunProbeStatus = status
+        stunProbeLatencyMs = latencyMs
+        if (status === 'timeout') {
+          punchCounters.stunFailures += 1
+          try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode: 'stun_probe_failed' }) } catch {}
+        }
         if (result.natType !== 'unknown' || natType === null) natType = result.natType
         edgeRelay.setLocalEgressTag(egressTagForEndpoint(result.reflexiveEndpoint))
-        log(`peer engine: STUN probe → ${result.natType} (${result.reflexiveEndpoint ?? 'no reflexive answer'})`)
+        log(`peer engine: STUN probe → ${result.natType} (${result.reflexiveEndpoint ?? 'no reflexive answer'}, status=${status}, ${latencyMs}ms)`)
       })
       .catch(() => {
         if (stopped || epoch !== connEpoch || edgeRelay.generation !== generation) return
+        stunProbeStatus = 'error'
+        stunProbeLatencyMs = null
+        punchCounters.stunFailures += 1
+        try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode: 'stun_probe_failed' }) } catch {}
         if (natType === null) natType = 'unknown'
       })
   }
@@ -1645,6 +1742,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     log(`peer engine: direct ready ${nodeId} via ${info.mode} ${info.endpoint} rtt=${info.rttMs}`)
     const member = members.get(nodeId)
     if (member === undefined) return
+    punchCounters.punchSuccesses += 1
     if (forceRelayFromGateway) {
       punch?.dropPeer(nodeId)
       member.path = 'relay'
@@ -1685,10 +1783,29 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     schedulePathReport()
   }
 
-  const onPunchFallback = (nodeId: string): void => {
-    log(`peer engine: punch fallback ${nodeId} (window expired)`)
-    try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode: 'punch_timeout' }) } catch {}
+  const onPunchFallback = (nodeId: string, reason: PunchFallbackReason = 'hello-timeout'): void => {
     const member = members.get(nodeId)
+    punchCounters.punchFallbacks += 1
+    let errorCode:
+      | 'punch_zero_candidates'
+      | 'punch_symmetric_mismatch'
+      | 'punch_hello_timeout'
+      | 'punch_ack_timeout'
+    if (natType === 'symmetric' && member?.natType === 'symmetric') {
+      punchCounters.symmetricMismatches += 1
+      errorCode = 'punch_symmetric_mismatch'
+    } else if (reason === 'zero-candidates') {
+      punchCounters.zeroCandidatePunches += 1
+      errorCode = 'punch_zero_candidates'
+    } else if (reason === 'ack-timeout') {
+      punchCounters.ackTimeouts += 1
+      errorCode = 'punch_ack_timeout'
+    } else {
+      punchCounters.helloTimeouts += 1
+      errorCode = 'punch_hello_timeout'
+    }
+    log(`peer engine: punch fallback ${nodeId} (window expired) reason=${errorCode}`)
+    try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode }) } catch {}
     if (member === undefined) return
     member.path = 'relay'
     applyArqProfile(member, 'relay', true)
@@ -1753,7 +1870,13 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     schedulePathReport()
   }
 
-  const demoteDirect = (member: MemberRec, reason: PeerDirectDemoteReason, why: string): void => {
+  const demoteDirect = (
+    member: MemberRec,
+    reason: PeerDirectDemoteReason,
+    why: string,
+    detailReason?: PeerDirectDemoteDetailReason,
+  ): void => {
+    const effectiveDetail: PeerDirectDemoteDetailReason = detailReason ?? reason
     armRelayHold(member)
     applyArqProfile(member, 'relay', true)
     mux?.setRelayPath(member.nodeId, true)
@@ -1761,7 +1884,20 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     member.directActive = false
     member.directDemoted = true
     member.directDemoteReason = reason
+    member.lastDirectDemoteReason = effectiveDetail
     member.directGoodStreak = 0
+    if (effectiveDetail === 'rtt-cap') {
+      punchCounters.directDemotions.rttCap += 1
+      try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode: 'direct_demoted_rtt' }) } catch {}
+    } else if (effectiveDetail === 'arq-stalled') {
+      punchCounters.directDemotions.arqStalled += 1
+      try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode: 'direct_demoted_arq_stalled' }) } catch {}
+    } else if (effectiveDetail === 'path-lost') {
+      punchCounters.directDemotions.pathLost += 1
+      try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode: 'direct_demoted_path_lost' }) } catch {}
+    } else {
+      punchCounters.directDemotions.peerRelay += 1
+    }
     log(`peer engine: direct ${member.nodeId} ${why} — relaying`)
     schedulePathReport()
   }
@@ -1772,8 +1908,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     member.directMissedPings += 1
     if (member.directMissedPings < 2) return
     if (member.directActive) {
+      punchCounters.udpKeepaliveTimeouts += 1
       demoteDirect(member, 'path-lost', 'keepalive unanswered ×2')
-      try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode: 'ws_keepalive_timeout' }) } catch {}
+      try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode: 'udp_keepalive_timeout' }) } catch {}
     } else {
       member.directGoodStreak = 0
     }
@@ -1827,7 +1964,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (!member.directDemoted && rtt > cap) {
       member.directDemoted = true
       member.directDemoteReason = 'rtt-cap'
+      member.lastDirectDemoteReason = 'rtt-cap'
       member.path = 'relay'
+      punchCounters.directDemotions.rttCap += 1
+      try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode: 'direct_demoted_rtt' }) } catch {}
       log(`peer engine: direct ${member.nodeId} rtt ${rtt}ms over cap ${cap}ms — relaying`)
       schedulePathReport()
     }
@@ -1837,10 +1977,13 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     const member = members.get(nodeId)
     if (member === undefined) return
     log(`peer engine: direct lost ${nodeId} — relaying`)
+    punchCounters.directLost += 1
+    try { options.onTelemetryError?.({ subsystem: 'peer_punch', errorCode: 'direct_lost' }) } catch {}
     armRelayHold(member)
     member.path = 'relay'
     applyArqProfile(member, 'relay', true)
     mux?.setRelayPath(nodeId, true)
+    member.lastDirectDemoteReason = member.directDemoteReason ?? member.lastDirectDemoteReason ?? 'path-lost'
     member.directMode = null
     member.directSmoothedRtt = null
     member.directGoodStreak = 0
@@ -1957,7 +2100,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         if (stopped) return
         const m = members.get(peerNodeId.toLowerCase())
         if (m !== undefined && m.state === 'eligible' && m.directActive) {
-          demoteDirect(m, 'path-lost', 'direct arq stalled')
+          demoteDirect(m, 'path-lost', 'direct arq stalled', 'arq-stalled')
         }
       },
       onPathChanged: (peerNodeId, path) => {
@@ -1975,7 +2118,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         member.directActive = false
         member.directDemoted = true
         member.directDemoteReason = 'peer-relay'
+        member.lastDirectDemoteReason = 'peer-relay'
         member.directGoodStreak = 0
+        punchCounters.directDemotions.peerRelay += 1
         applyArqProfile(member, 'relay', true)
         schedulePathReport()
         log(`peer engine: peer ${member.nodeId} demoted to relay — syncing local path`)
@@ -2058,6 +2203,8 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     // 换网/leave 之后在途探测的迟到结果才不会写进新会话。
     connEpoch += 1
     natType = null
+    stunProbeStatus = 'idle'
+    stunProbeLatencyMs = null
     maxPeers = null
     deniedReason = null
     hasReceivedWelcome = false
@@ -2320,12 +2467,14 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           name: member.name,
           state: member.state,
           path: member.path,
+          natType: member.natType,
           rttMs: currentPathRttMs(member),
           mounted: member.mounted,
           directRttMs:
             member.directSmoothedRtt === null ? null : Math.round(member.directSmoothedRtt),
           directDemoted: member.directDemoted,
           directDemoteReason: member.directDemoted ? member.directDemoteReason : null,
+          lastDirectDemoteReason: member.lastDirectDemoteReason,
           pluginVersion: member.pluginVersion,
         })
       }
@@ -2383,6 +2532,12 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         networkId,
         maxPeers,
         natType,
+        stunProbeStatus,
+        stunProbeLatencyMs,
+        punchCounters: {
+          ...punchCounters,
+          directDemotions: { ...punchCounters.directDemotions },
+        },
         peers,
         directCapMs: directCap(),
         directCapSource: capFromGateway === null ? 'default' : 'gateway',

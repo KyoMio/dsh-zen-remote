@@ -17,6 +17,26 @@ import { normalizeNetworkId, normalizeNodeId, normalizePublicKeyHex, verifyStunP
 
 export type ServerPortRole = 'primary' | 'alt';
 
+export interface UdpStunDropCounters {
+  oversized: number;
+  empty: number;
+  malformedJson: number;
+  invalidProbeFields: number;
+  binaryRateLimited: number;
+  invalidBinaryStun: number;
+  expiredTimestamp: number;
+  unadmittedNode: number;
+  invalidSignature: number;
+  staleAdmission: number;
+}
+
+export interface UdpStunStats {
+  receivedPackets: number;
+  binaryStunReplied: number;
+  jsonProbesReplied: number;
+  drops: UdpStunDropCounters;
+}
+
 export interface NatObservation {
   networkId: string;
   nodeId: string;
@@ -157,12 +177,36 @@ export class UdpStunService {
   private readonly slots = new Map<string, SlotEntry>();
   /** Per-IP window counters for binary RFC 5389 STUN packets. */
   private readonly binaryStunRates = new Map<string, { windowStart: number; count: number }>();
+  private receivedPackets = 0;
+  private binaryStunReplied = 0;
+  private jsonProbesReplied = 0;
+  private readonly drops: UdpStunDropCounters = {
+    oversized: 0,
+    empty: 0,
+    malformedJson: 0,
+    invalidProbeFields: 0,
+    binaryRateLimited: 0,
+    invalidBinaryStun: 0,
+    expiredTimestamp: 0,
+    unadmittedNode: 0,
+    invalidSignature: 0,
+    staleAdmission: 0,
+  };
 
   constructor(options: UdpStunOptions) {
     this.options = options;
     this.windowMs = options.windowMs ?? 10_000;
     this.timestampWindowMs = options.timestampWindowMs ?? 5 * 60_000;
     this.now = options.now ?? Date.now;
+  }
+
+  getStats(): UdpStunStats {
+    return {
+      receivedPackets: this.receivedPackets,
+      binaryStunReplied: this.binaryStunReplied,
+      jsonProbesReplied: this.jsonProbesReplied,
+      drops: { ...this.drops },
+    };
   }
 
   /** 绑定两个（或单个）UDP 端口，返回实际端口（port=0 时为内核分配值） */
@@ -222,25 +266,45 @@ export class UdpStunService {
   }
 
   private async handlePacket(socket: Socket, role: ServerPortRole, buf: Buffer, rinfo: RemoteInfo): Promise<void> {
-    if (buf.length > MAX_PACKET_BYTES) return;
-    if (buf.length === 0) return;
+    this.receivedPackets += 1;
+    if (buf.length > MAX_PACKET_BYTES) {
+      this.drops.oversized += 1;
+      return;
+    }
+    if (buf.length === 0) {
+      this.drops.empty += 1;
+      return;
+    }
     if (buf[0] !== 0x7b) {
-      if (!this.allowBinaryStun(rinfo.address, this.now())) return;
+      if (!this.allowBinaryStun(rinfo.address, this.now())) {
+        this.drops.binaryRateLimited += 1;
+        return;
+      }
       const stunReply = buildRfc5389BindingResponse(buf, rinfo);
       if (stunReply !== null) {
+        this.binaryStunReplied += 1;
         await new Promise<void>((resolve) => socket.send(stunReply, rinfo.port, rinfo.address, () => resolve()));
+      } else {
+        this.drops.invalidBinaryStun += 1;
       }
       return;
     }
     let parsed: Record<string, unknown>;
     try {
       const value: unknown = JSON.parse(buf.toString('utf8'));
-      if (typeof value !== 'object' || value === null) return;
+      if (typeof value !== 'object' || value === null) {
+        this.drops.malformedJson += 1;
+        return;
+      }
       parsed = value as Record<string, unknown>;
     } catch {
+      this.drops.malformedJson += 1;
       return;
     }
-    if (parsed['type'] !== 'stun-probe') return;
+    if (parsed['type'] !== 'stun-probe') {
+      this.drops.invalidProbeFields += 1;
+      return;
+    }
     const networkId = normalizeNetworkId(parsed['networkId']);
     const nodeId = normalizeNodeId(parsed['nodeId']);
     const publicKeyHex = normalizePublicKeyHex(parsed['publicKeyHex']);
@@ -248,15 +312,30 @@ export class UdpStunService {
     const timestamp = typeof parsed['timestamp'] === 'number' ? parsed['timestamp'] : null;
     const signatureHex = typeof parsed['signatureHex'] === 'string' ? parsed['signatureHex'] : null;
     const generation = parsed['generation'];
-    if (generation !== undefined && (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation <= 0)) return;
-    if (networkId === null || nodeId === null || publicKeyHex === null) return;
-    if (nonce === null || timestamp === null || signatureHex === null) return;
-    if (!Number.isFinite(timestamp) || Math.abs(this.now() - timestamp) > this.timestampWindowMs) return;
+    if (generation !== undefined && (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation <= 0)) {
+      this.drops.invalidProbeFields += 1;
+      return;
+    }
+    if (networkId === null || nodeId === null || publicKeyHex === null) {
+      this.drops.invalidProbeFields += 1;
+      return;
+    }
+    if (nonce === null || timestamp === null || signatureHex === null) {
+      this.drops.invalidProbeFields += 1;
+      return;
+    }
+    if (!Number.isFinite(timestamp) || Math.abs(this.now() - timestamp) > this.timestampWindowMs) {
+      this.drops.expiredTimestamp += 1;
+      return;
+    }
 
     const admitted = () => this.options.admitProbe === undefined
       ? this.standaloneAdmission : this.options.admitProbe(networkId, nodeId, publicKeyHex, generation);
     const admission = admitted();
-    if (admission === null) return;
+    if (admission === null) {
+      this.drops.unadmittedNode += 1;
+      return;
+    }
 
     if (!verifyStunProbeSignature({
       networkId,
@@ -266,7 +345,10 @@ export class UdpStunService {
       timestamp,
       signatureHex,
       generation,
-    })) return;
+    })) {
+      this.drops.invalidSignature += 1;
+      return;
+    }
 
     // 先原路回包再分类——反射应答不依赖对方是否探测过另一个端口
     const reply = Buffer.from(JSON.stringify({
@@ -276,10 +358,14 @@ export class UdpStunService {
       reflexivePort: rinfo.port,
       serverPortRole: role,
     }));
+    this.jsonProbesReplied += 1;
     await new Promise<void>((resolve) => socket.send(reply, rinfo.port, rinfo.address, () => resolve()));
 
     // A disable/re-enable or same-identity reconnect invalidates this pending reply.
-    if (admitted() !== admission) return;
+    if (admitted() !== admission) {
+      this.drops.staleAdmission += 1;
+      return;
+    }
     this.classify(networkId, nodeId, role, rinfo.address, rinfo.port, admission, generation);
   }
 

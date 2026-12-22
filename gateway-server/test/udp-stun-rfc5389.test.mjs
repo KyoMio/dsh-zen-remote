@@ -115,6 +115,102 @@ test('UdpStunService multiplexes RFC 5389 STUN and 0x7b JSON stun-probe on the s
     assert.equal(jsonReply.reflexivePort, localPort);
     assert.equal(observed.length, 1);
     assert.equal(observed[0].nodeId, nodeId);
+
+    const stats = svc.getStats();
+    assert.equal(stats.binaryStunReplied, 1);
+    assert.equal(stats.jsonProbesReplied, 1);
+  } finally {
+    sock.close();
+    await svc.close();
+  }
+});
+
+test('UdpStunService records structured drop/rejection counters for every malformed and unauthorized packet class', async () => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const pubHex = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex');
+  const nodeId = crypto.createHash('sha256').update(Buffer.from(pubHex, 'hex')).digest('hex').slice(0, 8);
+  const networkId = '0123456789abcdef';
+  const stableToken = Symbol('admitted');
+  let admitMode = 'allow';
+
+  const svc = new UdpStunService({
+    primaryPort: 0,
+    altPort: null,
+    host: '127.0.0.1',
+    admitProbe: (_net, nid) => {
+      if (nid !== nodeId) return null;
+      if (admitMode === 'deny') return null;
+      if (admitMode === 'rotate') return Symbol('rotated');
+      return stableToken;
+    },
+    onNatDetected: () => {},
+  });
+  const { primaryPort } = await svc.bind();
+  const sock = dgram.createSocket('udp4');
+  await new Promise((r) => sock.bind(0, '127.0.0.1', r));
+
+  const sendRaw = (buf) => new Promise((resolve, reject) => {
+    sock.send(buf, primaryPort, '127.0.0.1', (err) => (err ? reject(err) : resolve()));
+  });
+
+  const makeSignedProbe = ({ ts = Date.now(), sigOverride = null, nid = nodeId, pk = pubHex } = {}) => {
+    const nonce = crypto.randomBytes(8).toString('hex');
+    const msg = Buffer.from(`zr-stun-probe-v1|${networkId}|${nid}|${nonce}|${ts}`, 'utf8');
+    const signatureHex = sigOverride ?? sign(null, msg, privateKey).toString('hex');
+    return Buffer.from(JSON.stringify({
+      type: 'stun-probe',
+      networkId,
+      nodeId: nid,
+      publicKeyHex: pk,
+      nonce,
+      timestamp: ts,
+      signatureHex,
+    }));
+  };
+
+  try {
+    // 1. empty
+    await sendRaw(Buffer.alloc(0));
+    // 2. oversized (> 1024 bytes)
+    await sendRaw(Buffer.alloc(1100, 0x41));
+    // 3. invalidBinaryStun (1st binary packet in 30/min window)
+    await sendRaw(Buffer.from([0x00, 0x01, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef]));
+    // 4. binaryRateLimited (29 valid binary STUN fill the remaining budget; 30th valid is rate-limited)
+    for (let i = 0; i < 30; i += 1) {
+      await sendRaw(makeStunBindingRequest(crypto.randomBytes(12)));
+    }
+    // 5. malformedJson (starts with 0x7b '{')
+    await sendRaw(Buffer.from('{not valid json'));
+    // 6. invalidProbeFields (valid JSON but missing required fields)
+    await sendRaw(Buffer.from(JSON.stringify({ type: 'stun-probe', networkId: 'bad' })));
+    // 7. expiredTimestamp (timestamp > 5 min old)
+    await sendRaw(makeSignedProbe({ ts: Date.now() - 400_000 }));
+    // 8. invalidSignature (corrupted signature)
+    await sendRaw(makeSignedProbe({ sigOverride: '00'.repeat(64) }));
+    await new Promise((r) => setTimeout(r, 30));
+    // 9. unadmittedNode (admitProbe returns null)
+    admitMode = 'deny';
+    await sendRaw(makeSignedProbe());
+    await new Promise((r) => setTimeout(r, 30));
+    // 10. staleAdmission (admitProbe returns a fresh symbol on re-check after signature verification)
+    admitMode = 'rotate';
+    await sendRaw(makeSignedProbe());
+
+    // Wait briefly for UDP loopback delivery
+    await new Promise((r) => setTimeout(r, 100));
+
+    const stats = svc.getStats();
+    assert.equal(stats.binaryStunReplied, 29);
+    assert.equal(stats.drops.empty, 1);
+    assert.equal(stats.drops.oversized, 1);
+    assert.equal(stats.drops.invalidBinaryStun, 1);
+    assert.equal(stats.drops.binaryRateLimited, 1);
+    assert.equal(stats.drops.malformedJson, 1);
+    assert.equal(stats.drops.invalidProbeFields, 1);
+    assert.equal(stats.drops.expiredTimestamp, 1);
+    assert.equal(stats.drops.invalidSignature, 1);
+    assert.equal(stats.drops.unadmittedNode, 1);
+    assert.equal(stats.drops.staleAdmission, 1);
   } finally {
     sock.close();
     await svc.close();

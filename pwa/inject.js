@@ -461,7 +461,13 @@
   var retryPending = false
   var retryResetTimer = null
   var RETRY_RESET_MS = 6000
-  var diagSent = 0
+  var DIAG_WINDOW_MS = 60000
+  var DIAG_MAX_PER_WINDOW = 25
+  var DIAG_RTC_MAX_PER_WINDOW = 25
+  var DIAG_RING_LIMIT = 50
+  var diagGeneralTimestamps = []
+  var diagRtcTimestamps = []
+  var diagRing = []
   var BOOT_FSM = {
     starting: { action: false },
     preparing: { action: false },
@@ -488,27 +494,42 @@
 
   function reportPwaDiag(ev, detail) {
     try {
+      var evStr = String(ev || '').slice(0, 40)
+      var detailStr = String(detail || '').slice(0, 80)
+      var now = Date.now()
+      var pwaObj = window.__DSH_PWA__
+      var st = pwaObj && typeof pwaObj.directStats === 'function' ? pwaObj.directStats() : null
+      var modeVal = st && st.mode ? String(st.mode) : (pwaObj && pwaObj.connectionState && pwaObj.connectionState.mode ? String(pwaObj.connectionState.mode) : '')
+      if (diagRing.length >= DIAG_RING_LIMIT) diagRing.shift()
+      diagRing.push({ t: now, ev: evStr, detail: detailStr, mode: modeVal.slice(0, 16) })
+
       var fetchFn = window && typeof window.fetch === 'function'
         ? window.fetch.bind(window)
         : (typeof fetch === 'function' ? fetch : null)
-      if (diagSent >= 25 || !fetchFn) return
-      diagSent += 1
+      if (!fetchFn) return
+
+      var isRtc = evStr.indexOf('rtc-') === 0
+      var bucket = isRtc ? diagRtcTimestamps : diagGeneralTimestamps
+      var limit = isRtc ? DIAG_RTC_MAX_PER_WINDOW : DIAG_MAX_PER_WINDOW
+      while (bucket.length > 0 && now - bucket[0] >= DIAG_WINDOW_MS) {
+        bucket.shift()
+      }
+      if (bucket.length >= limit) return
+      bucket.push(now)
+
       var root = typeof document.getElementById === 'function' ? document.getElementById('root') : null
       var home = typeof document.querySelector === 'function' ? document.querySelector('[data-mobile-nav="home"]') : null
       var txtRaw = root && typeof root.innerText === 'string'
         ? root.innerText
         : (document.body && typeof document.body.innerText === 'string' ? document.body.innerText : '')
-      var pwaObj = window.__DSH_PWA__
-      var st = pwaObj && typeof pwaObj.directStats === 'function' ? pwaObj.directStats() : null
-      var modeVal = st && st.mode ? String(st.mode) : (pwaObj && pwaObj.connectionState && pwaObj.connectionState.mode ? String(pwaObj.connectionState.mode) : '')
       fetchFn('/pwa/diag', {
         method: 'POST',
         credentials: 'same-origin',
         keepalive: true,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          ev: String(ev || '').slice(0, 40),
-          detail: String(detail || '').slice(0, 80),
+          ev: evStr,
+          detail: detailStr,
           mode: modeVal.slice(0, 16),
           rootCount: root ? root.childElementCount : -1,
           hasHome: Boolean(home),
@@ -518,6 +539,9 @@
     } catch (e) {}
   }
   window.__DSH_PWA__.diag = reportPwaDiag
+  window.__DSH_PWA__.diagHistory = function () {
+    return diagRing.slice()
+  }
 
   function isPostMountUiVisuallyBlank() {
     var home = typeof document.querySelector === 'function' ? document.querySelector('[data-mobile-nav="home"]') : null

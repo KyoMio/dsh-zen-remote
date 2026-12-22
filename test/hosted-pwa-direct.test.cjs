@@ -1779,3 +1779,367 @@ test('KMN-41/M16 index wiring: HostedDirectBridge gets getIceServers and /pwa/di
     await new Promise((resolve) => server.close(resolve))
   }
 })
+
+test('HostedDirectBridge diagnostics: late srflx/relay candidates after gatherTimeoutMs, dc.onError, pc failed/closed, and signalFailures', async () => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const telemetry = []
+  const logs = []
+  const createdPcs = []
+
+  class MockDataChannel {
+    constructor(label) {
+      this.label = label
+      this.handlers = {}
+    }
+    getLabel() { return this.label }
+    isOpen() { return true }
+    sendMessage() {}
+    sendMessageBinary() {}
+    close() {}
+    onOpen(fn) { this.handlers.open = fn }
+    onClosed(fn) { this.handlers.closed = fn }
+    onError(fn) { this.handlers.error = fn }
+    onMessage(fn) { this.handlers.message = fn }
+    onBufferedAmountLow(fn) { this.handlers.low = fn }
+  }
+
+  class MockPeerConnection {
+    constructor(name, config) {
+      this.name = name
+      this.config = config
+      this.handlers = {}
+      this.closed = false
+      createdPcs.push(this)
+    }
+    onLocalDescription(fn) { this.handlers.localDesc = fn }
+    onLocalCandidate(fn) { this.handlers.localCand = fn }
+    onGatheringStateChange(fn) { this.handlers.gatherState = fn }
+    onStateChange(fn) { this.handlers.stateChange = fn }
+    onDataChannel(fn) { this.handlers.dataChannel = fn }
+    setRemoteDescription(sdp) {
+      if (sdp === 'BAD_SDP') throw new Error('invalid sdp')
+      queueMicrotask(() => {
+        this.handlers.localDesc?.('v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n', 'answer')
+        this.handlers.localCand?.('candidate:1 1 udp 2122260223 192.168.1.5 50000 typ host', '0')
+        // Delay srflx & relay candidates past gatherTimeoutMs so gathering hits timeout first.
+        setTimeout(() => {
+          this.handlers.localCand?.('candidate:2 1 udp 1686052607 203.0.113.10 50001 typ srflx raddr 192.168.1.5 rport 50000', '0')
+          this.handlers.localCand?.('candidate:3 1 udp 41885439 198.51.100.20 50002 typ relay raddr 203.0.113.10 rport 50001', '0')
+          this.handlers.gatherState?.('complete')
+        }, 45)
+      })
+    }
+    addRemoteCandidate() {}
+    close() { this.closed = true }
+  }
+
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => 8080,
+    gatherTimeoutMs: 20,
+    ndcModule: { PeerConnection: MockPeerConnection },
+    onLog: (m) => logs.push(m),
+    onTelemetryError: (ev) => telemetry.push(ev.errorCode),
+  })
+
+  // 1. Missing offerSdp -> missing-offer signal failure
+  const badOffer = await bridge.handleSignal({ deviceId: 'dev-1', offerSdp: '' })
+  assert.equal(badOffer.ok, false)
+  assert.equal(badOffer.reason, 'missing-offer')
+
+  // 2. Bad SDP throws inside setRemoteDescription -> records failure + webrtc_signal_failed
+  const badSdp = await bridge.handleSignal({ deviceId: 'dev-1', offerSdp: 'BAD_SDP' })
+  assert.equal(badSdp.ok, false)
+  assert.equal(badSdp.reason, 'invalid sdp')
+  assert.ok(telemetry.includes('webrtc_signal_failed'))
+
+  // 3. Valid offer hits gatherTimeoutMs (20ms), late srflx & relay candidates arrive at 45ms
+  const res = await bridge.handleSignal({ deviceId: 'dev-2', offerSdp: 'v=0\r\n' })
+  assert.equal(res.ok, true)
+  assert.equal(res.candidates.length, 1, 'only host candidate gathered before 20ms cutoff')
+  assert.ok(telemetry.includes('webrtc_ice_timeout'))
+
+  // Wait for late srflx and relay candidates to arrive and be counted
+  await new Promise((r) => setTimeout(r, 70))
+
+  // Trigger dc.onError, dc.onClosed, and pc.onStateChange('failed' & 'closed')
+  const pc = createdPcs[createdPcs.length - 1]
+  const dc = new MockDataChannel('zr-direct-v1')
+  pc.handlers.dataChannel(dc)
+  dc.handlers.error('sctp-reset')
+  dc.handlers.closed()
+  pc.handlers.stateChange('failed')
+  pc.handlers.stateChange('closed')
+
+  const st = bridge.stats()
+  assert.equal(st.signalAttempts, 3)
+  assert.equal(st.signalSucceeded, 1)
+  assert.equal(st.signalFailures['missing-offer'], 1)
+  assert.equal(st.signalFailures['set-remote-description-failed'] ?? st.signalFailures['invalid sdp'] ?? st.signalFailures['signal-error'], 1)
+  assert.equal(st.gatherTimeouts, 1)
+  assert.equal(st.candidatesByType.host, 1)
+  assert.equal(st.candidatesByType.srflx, 1)
+  assert.equal(st.candidatesByType.relay, 1)
+  assert.equal(st.dcErrors, 1)
+  assert.equal(st.dcClosed, 1)
+  assert.equal(st.pcFailed, 1)
+  assert.equal(st.pcClosed, 1)
+  assert.ok(telemetry.includes('webrtc_dc_error'))
+  assert.ok(telemetry.includes('webrtc_dc_closed'))
+  assert.ok(telemetry.includes('webrtc_ice_failed'))
+  assert.ok(logs.some((l) => l.includes('dc error')))
+  bridge.close()
+})
+
+test('pwa/direct-client.js diagnostics: failure reasons, ice-config-fallback, addIceCandidate error count, and getStats() selected candidate pair type', async () => {
+  const diags = []
+  let iceShouldFail = true
+  let signalMode = 'http-502'
+
+  class DiagFakePC {
+    constructor(cfg) {
+      this.cfg = cfg
+      this.connectionState = 'new'
+      this.iceConnectionState = 'new'
+      this.iceGatheringState = 'new'
+      this._dc = null
+    }
+    createDataChannel(label) {
+      const dc = {
+        label,
+        readyState: 'connecting',
+        bufferedAmount: 0,
+        send: () => {},
+        close: () => { dc.readyState = 'closed' },
+      }
+      this._dc = dc
+      return dc
+    }
+    async createOffer() { return { type: 'offer', sdp: 'v=0\r\n' } }
+    async setLocalDescription(desc) {
+      this.localDescription = desc
+      this.iceGatheringState = 'complete'
+      queueMicrotask(() => { this.onicegatheringstatechange?.() })
+    }
+    async setRemoteDescription(desc) { this.remoteDescription = desc }
+    async addIceCandidate() {
+      throw new Error('bad candidate')
+    }
+    async getStats() {
+      return new Map([
+        ['cp-1', {
+          id: 'cp-1',
+          type: 'candidate-pair',
+          state: 'succeeded',
+          nominated: true,
+          localCandidateId: 'lc-1',
+          remoteCandidateId: 'rc-1',
+        }],
+        ['lc-1', { id: 'lc-1', type: 'local-candidate', candidateType: 'srflx' }],
+        ['rc-1', { id: 'rc-1', type: 'remote-candidate', candidateType: 'relay' }],
+      ])
+    }
+    close() { this.connectionState = 'closed' }
+  }
+
+  let latestPc = null
+  const TrackedPC = class extends DiagFakePC {
+    constructor(cfg) {
+      super(cfg)
+      latestPc = this
+    }
+  }
+
+  let timerSeq = 0
+  const timeouts = new Map()
+  const intervals = new Map()
+  const fakeWindow = {
+    location: { origin: 'https://demo.zr.local', protocol: 'https:', host: 'demo.zr.local', hostname: 'demo.zr.local' },
+    RTCPeerConnection: TrackedPC,
+    __DSH_PWA_BOOT__: { hosted: true, direct: true },
+    __DSH_PWA__: {
+      hosted: true,
+      diag: (ev, detail) => diags.push({ ev, detail }),
+      connectionState: { mode: 'road-b' },
+    },
+    WebSocket: class FakeWS { constructor() {} },
+    fetch: async (url) => {
+      const u = String(url)
+      if (u.includes('/pwa/direct/ice')) {
+        if (iceShouldFail) return { ok: false, status: 503, json: async () => ({}) }
+        return { ok: true, status: 200, json: async () => ({ ok: true, iceServers: [{ urls: 'stun:stun.example.test:3478' }] }) }
+      }
+      if (u.includes('/pwa/direct/signal')) {
+        if (signalMode === 'http-502') {
+          return { ok: false, status: 502, json: async () => ({ ok: false, reason: 'bad-gateway' }) }
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            sessionId: 'sess-1',
+            answerSdp: 'v=0\r\n',
+            answerType: 'answer',
+            candidates: [{ candidate: 'candidate:1 1 udp 1 127.0.0.1 9 typ host', mid: '0' }],
+          }),
+        }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) }
+    },
+    addEventListener: () => {},
+  }
+  const ctx = vm.createContext({
+    window: fakeWindow,
+    document: { visibilityState: 'visible', addEventListener: () => {} },
+    RTCPeerConnection: TrackedPC,
+    Headers: globalThis.Headers,
+    ReadableStream: globalThis.ReadableStream,
+    Response: globalThis.Response,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    Map,
+    Date,
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    setInterval: (fn, ms) => { const id = ++timerSeq; intervals.set(id, { fn, ms }); return id },
+    clearInterval: (id) => intervals.delete(id),
+    setTimeout: (fn, ms) => { const id = ++timerSeq; timeouts.set(id, { fn, ms }); return id },
+    clearTimeout: (id) => timeouts.delete(id),
+  })
+  vm.runInContext(DIRECT_CLIENT_JS, ctx)
+  const flush = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r)) }
+  await flush()
+
+  const st1 = fakeWindow.__DSH_PWA__.directStats()
+  assert.ok(st1.iceConfigFallbacks >= 1, 'records ice-config-fallback when /pwa/direct/ice fails')
+  assert.equal(st1.lastFailureReason, 'signal-http-502', 'records distinct signal-http-502 failure reason')
+  assert.ok(st1.failureCounts['signal-http-502'] >= 1)
+  assert.ok(diags.some((d) => d.ev === 'rtc-ice-config-fallback'))
+
+  // Now allow /pwa/direct/ice and /pwa/direct/signal to succeed, trigger dc.onopen -> inspect getStats()
+  iceShouldFail = false
+  signalMode = 'ok'
+  for (const [id, t] of [...timeouts.entries()]) { timeouts.delete(id); t.fn() }
+  await flush()
+  assert.ok(latestPc && latestPc._dc, 'second RTCPeerConnection created')
+  latestPc._dc.readyState = 'open'
+  latestPc._dc.onopen?.()
+  await flush()
+
+  const st2 = fakeWindow.__DSH_PWA__.directStats()
+  assert.equal(st2.mode, 'direct')
+  assert.ok(st2.addIceCandidateErrors >= 1, 'counts addIceCandidate errors')
+  assert.equal(st2.selectedCandidatePairType, 'srflx/relay')
+  assert.equal(st2.localCandidateType, 'srflx')
+  assert.equal(st2.remoteCandidateType, 'relay')
+})
+
+test('pwa/inject.js diagnostics: sliding-window rate limit + ring buffer keep late rtc-* events visible after 30 general events', async () => {
+  const INJECT_JS = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const posted = []
+  let fakeNow = 1_700_000_000_000
+  const FakeDate = class extends Date {
+    constructor(...args) { super(...(args.length ? args : [fakeNow])) }
+    static now() { return fakeNow }
+  }
+
+  const fakeEl = () => ({
+    style: {},
+    dataset: {},
+    classList: { add() {}, remove() {}, contains() { return false } },
+    setAttribute() {},
+    getAttribute() { return null },
+    appendChild() {},
+    remove() {},
+    addEventListener() {},
+    querySelector() { return null },
+    querySelectorAll() { return [] },
+    getBoundingClientRect() { return { width: 390, height: 844 } },
+    childElementCount: 1,
+    innerText: 'Home',
+  })
+
+  const fakeWindow = {
+    location: { origin: 'https://demo.zr.local', pathname: '/', search: '', hash: '', href: 'https://demo.zr.local/' },
+    navigator: { userAgent: 'TestAgent', standalone: false },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    localStorage: { getItem() { return null }, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem() { return null }, setItem() {}, removeItem() {} },
+    __DSH_PWA_BOOT__: { build: 'test', hosted: true },
+    fetch: async (url, init) => {
+      if (String(url) === '/pwa/diag' && init?.body) {
+        posted.push(JSON.parse(init.body))
+      }
+      return { ok: true, status: 200, json: async () => ({}) }
+    },
+  }
+  const fakeDoc = {
+    readyState: 'complete',
+    visibilityState: 'visible',
+    head: fakeEl(),
+    body: fakeEl(),
+    documentElement: fakeEl(),
+    createElement: () => fakeEl(),
+    getElementById: () => fakeEl(),
+    querySelector: () => fakeEl(),
+    querySelectorAll: () => [],
+    addEventListener() {},
+  }
+  const ctx = vm.createContext({
+    window: fakeWindow,
+    document: fakeDoc,
+    navigator: fakeWindow.navigator,
+    localStorage: fakeWindow.localStorage,
+    sessionStorage: fakeWindow.sessionStorage,
+    URL,
+    Date: FakeDate,
+    MutationObserver: class { observe() {} disconnect() {} },
+    fetch: fakeWindow.fetch,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: () => 1,
+  })
+  vm.runInContext(INJECT_JS, ctx)
+
+  assert.equal(typeof fakeWindow.__DSH_PWA__.diag, 'function')
+  assert.equal(typeof fakeWindow.__DSH_PWA__.diagHistory, 'function')
+
+  // Clear any boot diag posted during script init
+  posted.length = 0
+
+  // Emit 30 general events in the same window -> capped at 25 network posts
+  for (let i = 0; i < 30; i++) {
+    fakeWindow.__DSH_PWA__.diag(`boot-ev-${i}`, `d=${i}`)
+  }
+  const generalPosted = posted.filter((p) => p.ev.startsWith('boot-ev-'))
+  assert.ok(generalPosted.length <= 25, 'general events rate-limited to <=25 per 60s window')
+
+  // Late rtc-* transitions MUST still be sent to /pwa/diag despite general bucket saturation
+  const rtcEvents = ['rtc-attempt', 'rtc-signal-fail', 'rtc-ice-failed', 'rtc-open', 'rtc-fallback']
+  for (const ev of rtcEvents) {
+    fakeWindow.__DSH_PWA__.diag(ev, 'late-transition')
+  }
+  const rtcPosted = posted.filter((p) => p.ev.startsWith('rtc-')).map((p) => p.ev)
+  assert.deepEqual(rtcPosted, rtcEvents, 'all late rtc-* events remain visible after 30 general events')
+
+  // Advance sliding window by 61s -> general events resume sending
+  fakeNow += 61_000
+  fakeWindow.__DSH_PWA__.diag('post-window-ev', 'ok')
+  assert.ok(posted.some((p) => p.ev === 'post-window-ev'), 'sliding window allows new general events after 60s')
+
+  // Emit 60 more events -> diagHistory() stays bounded at 50 entries
+  for (let i = 0; i < 60; i++) {
+    fakeWindow.__DSH_PWA__.diag(`ring-${i}`, '')
+  }
+  const hist = fakeWindow.__DSH_PWA__.diagHistory()
+  assert.equal(hist.length, 50, 'diagHistory() ring buffer bounded at 50 entries')
+  assert.equal(hist[hist.length - 1].ev, 'ring-59')
+})

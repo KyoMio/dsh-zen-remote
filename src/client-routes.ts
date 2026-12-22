@@ -1174,11 +1174,24 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           gatewayState: peerStatus.gatewayState,
           configured: peerStatus.gatewayState !== 'unconfigured',
           networkIdPresent: Boolean(peerStatus.networkId),
+          natType: peerStatus.natType,
+          stunProbeStatus: peerStatus.stunProbeStatus,
+          stunProbeLatencyMs: peerStatus.stunProbeLatencyMs,
           peerCount: peerStatus.peers.length,
           directCount: peerStatus.peers.filter((p) => p.path === 'p2p' || p.path === 'lan').length,
           relayRoute: peerStatus.relayRoute ?? null,
           preferredRelayId: peerStatus.preferredRelayId ?? null,
           edgeProbesCount: Array.isArray(peerStatus.relayEdgeProbes) ? peerStatus.relayEdgeProbes.length : 0,
+          punchCounters: peerStatus.punchCounters,
+          peers: peerStatus.peers.map((p) => ({
+            nodeId: p.nodeId,
+            path: p.path,
+            natType: p.natType,
+            rttMs: p.rttMs,
+            directDemoted: p.directDemoted,
+            directDemoteReason: p.directDemoteReason ?? p.lastDirectDemoteReason,
+            lastDirectDemoteReason: p.lastDirectDemoteReason,
+          })),
         }
         const hostedDiagnostics = options.getHostedDiagnostics?.()
         const report = assembleDebugReport({

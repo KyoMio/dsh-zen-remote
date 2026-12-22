@@ -400,3 +400,96 @@ test('D23-4: debug.ts detects both <style data-plugin> (0.2.2-rc.2+) and legacy 
   assert.match(absent, /\bcss false\b/)
   assert.match(absent, /\bcssLen 0\b/)
 })
+
+test('assembleDebugReport: exports redacted peerDiagnostics (natType, STUN, peers, punchCounters) and hostedDiagnostics', () => {
+  const report = assembleDebugReport({
+    meta: {
+      generatedAt: '2026-12-22T00:00:00.000Z',
+      pluginVersion: '3.1.6',
+      dshVersion: '0.3.0',
+      platform: 'linux x64',
+      role: 'peer',
+    },
+    configSummary: {
+      role: 'peer',
+      host: '127.0.0.1',
+      port: 3080,
+      serverUrl: '',
+    },
+    statusBody: { ok: true, mode: 'peer' },
+    peerDiagnostics: {
+      gatewayState: 'authorized',
+      configured: true,
+      networkIdPresent: true,
+      natType: 'cone',
+      stunProbeStatus: 'ok',
+      stunProbeLatencyMs: 24,
+      peerCount: 1,
+      directCount: 0,
+      relayRoute: 'edge-us-1',
+      preferredRelayId: null,
+      edgeProbesCount: 2,
+      punchCounters: {
+        stunProbes: 1,
+        stunFailures: 0,
+        punchAttempts: 2,
+        punchSuccesses: 1,
+        punchFallbacks: 1,
+        zeroCandidatePunches: 0,
+        symmetricMismatches: 0,
+        helloTimeouts: 1,
+        ackTimeouts: 0,
+        udpKeepaliveTimeouts: 1,
+        directDemotions: { rttCap: 0, pathLost: 1, arqStalled: 0, peerRelay: 0 },
+        directLost: 1,
+      },
+      peers: [
+        {
+          nodeId: 'a1b2c3d4',
+          path: 'relay',
+          natType: 'symmetric',
+          rttMs: null,
+          directDemoted: false,
+          directDemoteReason: 'path-lost',
+          lastDirectDemoteReason: 'path-lost',
+          secretNote: `leaked token=${TOKEN_64} at https://192.168.1.99:8443/x`,
+        },
+      ],
+    },
+    hostedDiagnostics: {
+      enabled: true,
+      ready: true,
+      directBridge: {
+        available: true,
+        activeSessions: 0,
+        signalAttempts: 3,
+        signalSucceeded: 2,
+        signalFailures: { 'answer-timeout': 1 },
+        gatherTimeouts: 1,
+        candidatesByType: { host: 2, srflx: 1, relay: 0, prflx: 0, other: 0 },
+        pcFailed: 1,
+        pcClosed: 1,
+        dcErrors: 1,
+        dcClosed: 1,
+      },
+    },
+    logs: [],
+    home: HOME_UNIX,
+  })
+
+  assert.equal(report.peer.natType, 'cone')
+  assert.equal(report.peer.stunProbeStatus, 'ok')
+  assert.equal(report.peer.stunProbeLatencyMs, 24)
+  assert.equal(report.peer.punchCounters.udpKeepaliveTimeouts, 1)
+  assert.equal(report.peer.punchCounters.directLost, 1)
+  assert.equal(report.peer.peers.length, 1)
+  assert.equal(report.peer.peers[0].nodeId, 'a1b2c3d4')
+  assert.equal(report.peer.peers[0].natType, 'symmetric')
+  assert.equal(report.peer.peers[0].directDemoteReason, 'path-lost')
+  assert.ok(!JSON.stringify(report.peer).includes(TOKEN_64), 'tokens in peerDiagnostics must be redacted')
+  assert.ok(!JSON.stringify(report.peer).includes('192.168.1.99'), 'IPs in peerDiagnostics must be redacted')
+  assert.equal(report.hosted.directBridge.gatherTimeouts, 1)
+  assert.equal(report.hosted.directBridge.candidatesByType.srflx, 1)
+  assert.equal(report.hosted.directBridge.dcErrors, 1)
+})
+
