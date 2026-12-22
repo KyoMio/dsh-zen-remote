@@ -26,6 +26,7 @@
   var hiddenReleaseTimer = null
   var resumeProbeTimer = null
   var networkChangeTimer = null
+  var stableDirectTimer = null
   var hiddenAt = 0
   var restartAttempt = 0
   var connecting = false
@@ -36,6 +37,7 @@
   var HIDDEN_RELEASE_MS = 5000
   var RESUME_PROBE_TIMEOUT_MS = 2500
   var NETWORK_CHANGE_DEBOUNCE_MS = 300
+  var STABLE_DIRECT_MS = 15000
 
   var stats = {
     state: 'idle',
@@ -91,6 +93,7 @@
     connectToken += 1
     clearIceTimers()
     if (resumeProbeTimer) { clearTimeout(resumeProbeTimer); resumeProbeTimer = null }
+    if (stableDirectTimer) { clearTimeout(stableDirectTimer); stableDirectTimer = null }
     if (hiddenReleaseTimer) { clearTimeout(hiddenReleaseTimer); hiddenReleaseTimer = null }
     connecting = false
     if (mode === 'direct') stats.fallbacks += 1
@@ -468,7 +471,13 @@
       clearIceTimers()
       mode = 'direct'
       stats.mode = 'direct'
-      restartAttempt = 0
+      if (stableDirectTimer) { clearTimeout(stableDirectTimer); stableDirectTimer = null }
+      stableDirectTimer = setTimeout(function () {
+        stableDirectTimer = null
+        if (mode === 'direct' && dc === channel && channel.readyState === 'open') {
+          restartAttempt = 0
+        }
+      }, STABLE_DIRECT_MS)
       emitConnectionState('direct', 'channel-open')
       startWatchdog()
     }
@@ -570,7 +579,7 @@
           }
         })
       }).then(function () {
-        if (pc !== peer) return
+        if (pc !== peer) return null
         var signalCtrl = typeof AbortController === 'function' ? new AbortController() : null
         var signalTimer = signalCtrl ? setTimeout(function () { try { signalCtrl.abort() } catch (e) {} }, 8000) : null
         var signalBody = {
@@ -584,16 +593,16 @@
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(signalBody)
-        }, signalCtrl ? { signal: signalCtrl.signal } : {})).finally(function () {
-          if (signalTimer) clearTimeout(signalTimer)
+        }, signalCtrl ? { signal: signalCtrl.signal } : {})).then(function (res) {
+          if (pc !== peer) return null
+          var status = res ? res.status : 0
+          return Promise.resolve(res && typeof res.json === 'function' ? res.json() : null)
+            .catch(function () { return null })
+            .then(function (body) { return { ok: Boolean(res && res.ok), status: status, body: body } })
+        }).finally(function () {
+          if (signalTimer) { clearTimeout(signalTimer); signalTimer = null }
         })
       })
-    }).then(function (res) {
-      if (pc !== peer) return null
-      var status = res ? res.status : 0
-      return Promise.resolve(res && typeof res.json === 'function' ? res.json() : null)
-        .catch(function () { return null })
-        .then(function (body) { return { ok: Boolean(res && res.ok), status: status, body: body } })
     }).then(function (result) {
       if (pc !== peer || !result) return null
       connecting = false
@@ -841,10 +850,9 @@
 
   function probeDirectOnResume() {
     if (mode !== 'direct' || !dc || dc.readyState !== 'open') return false
-    if (resumeProbeTimer) { clearTimeout(resumeProbeTimer); resumeProbeTimer = null }
+    if (resumeProbeTimer) return true
     if (iceDisconnectTimer) { clearTimeout(iceDisconnectTimer); iceDisconnectTimer = null }
     var channel = dc
-    lastPongAt = Date.now()
     resumeProbeTimer = setTimeout(function () {
       resumeProbeTimer = null
       if (mode !== 'direct' || dc !== channel) return

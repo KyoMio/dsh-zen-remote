@@ -364,6 +364,8 @@ interface DirectSession {
   wsPendingReqs: Map<string, http.ClientRequest>
   wsInChunks: Map<string, WsInboundAssembly>
   reqInStreams: Map<string, http.ClientRequest>
+  upstreamReqs: Set<http.ClientRequest>
+  upstreamResponses: Set<http.IncomingMessage>
   pauseTargets: Set<{ pause(): void; resume(): void }>
   outQueue: string[]
   drainTimer: ReturnType<typeof setTimeout> | null
@@ -372,12 +374,16 @@ interface DirectSession {
   disconnectGraceTimer: ReturnType<typeof setTimeout> | null
   pumping: boolean
   closed: boolean
+  pcDisconnected: boolean
   cancelGather?: () => void
 }
 
 export class HostedDirectBridge {
   #ndcPromise: Promise<NdcModule | null> | null = null
   readonly #sessions = new Map<string, DirectSession>()
+  readonly #deviceRevokeEpochs = new Map<string, number>()
+  #revokeEpoch = 0
+  #closed = false
   #available = false
   #directRequests = 0
   #blockedRequests = 0
@@ -511,37 +517,61 @@ export class HostedDirectBridge {
     this.#refreshIdleTimer(session)
   }
 
-  #evictForNewSession(deviceId: string): void {
-    const maxPerDevice = this.#maxSessionsPerDevice()
-    const deviceSessions: DirectSession[] = []
-    for (const s of this.#sessions.values()) {
-      if (s.deviceId === deviceId) deviceSessions.push(s)
+  #isHealthyOpenSession(session: DirectSession): boolean {
+    if (session.closed || session.pcDisconnected) return false
+    return session.dc !== null && session.dc.isOpen()
+  }
+
+  #planAdmission(
+    deviceId: string,
+    ignoreSessionId?: string,
+  ): { ok: true; victims: DirectSession[] } | { ok: false } {
+    const active = new Map<string, DirectSession>()
+    for (const [id, s] of this.#sessions) {
+      if (ignoreSessionId !== undefined && id === ignoreSessionId) continue
+      active.set(id, s)
     }
-    while (deviceSessions.length >= maxPerDevice) {
-      const oldest = deviceSessions.shift()!
-      this.#closeSession(oldest.sessionId)
+    const victims: DirectSession[] = []
+    const pickVictim = (candidates: DirectSession[]): DirectSession | null => {
+      for (const s of candidates) {
+        if (!this.#isHealthyOpenSession(s)) return s
+      }
+      return null
+    }
+    const maxPerDevice = this.#maxSessionsPerDevice()
+    const deviceSessions = (): DirectSession[] => [...active.values()].filter((s) => s.deviceId === deviceId)
+    while (deviceSessions().length >= maxPerDevice) {
+      const victim = pickVictim(deviceSessions())
+      if (victim === null) return { ok: false }
+      victims.push(victim)
+      active.delete(victim.sessionId)
     }
     const maxGlobal = this.#maxSessions()
-    while (this.#sessions.size >= maxGlobal) {
-      const oldestId = this.#sessions.keys().next().value
-      if (oldestId === undefined) break
-      this.#closeSession(oldestId)
+    while (active.size >= maxGlobal) {
+      const victim = pickVictim([...active.values()])
+      if (victim === null) return { ok: false }
+      victims.push(victim)
+      active.delete(victim.sessionId)
     }
+    return { ok: true, victims }
   }
 
   async handleSignal(input: HostedDirectSignalRequest): Promise<HostedDirectSignalResponse> {
+    const deviceId = input.deviceId || 'direct'
+    const bridgeClosedAtStart = this.#closed
+    const globalRevokeEpochAtStart = this.#revokeEpoch
+    const deviceRevokeEpochAtStart = this.#deviceRevokeEpochs.get(deviceId) ?? 0
+
     const ndc = await this.#loadNdc()
+    if (this.#closed || bridgeClosedAtStart) return { ok: false, reason: 'bridge-closed' }
+    if (this.#revokeEpoch !== globalRevokeEpochAtStart) return { ok: false, reason: 'revoked' }
+    if ((this.#deviceRevokeEpochs.get(deviceId) ?? 0) !== deviceRevokeEpochAtStart) {
+      return { ok: false, reason: 'device-revoked' }
+    }
     if (ndc === null) return { ok: false, reason: 'datachannel-unavailable' }
     if (!input.offerSdp || typeof input.offerSdp !== 'string') {
       return { ok: false, reason: 'missing-offer' }
     }
-
-    if (input.sessionId && this.#sessions.has(input.sessionId)) {
-      this.#closeSession(input.sessionId)
-    }
-
-    const deviceId = input.deviceId || 'direct'
-    this.#evictForNewSession(deviceId)
 
     const sessionId = randomBytes(12).toString('hex')
     const iceServers = resolveHostedIceServers(
@@ -561,6 +591,8 @@ export class HostedDirectBridge {
       wsPendingReqs: new Map(),
       wsInChunks: new Map(),
       reqInStreams: new Map(),
+      upstreamReqs: new Set(),
+      upstreamResponses: new Set(),
       pauseTargets: new Set(),
       outQueue: [],
       drainTimer: null,
@@ -569,8 +601,8 @@ export class HostedDirectBridge {
       disconnectGraceTimer: null,
       pumping: false,
       closed: false,
+      pcDisconnected: false,
     }
-    this.#sessions.set(sessionId, session)
 
     const localCandidates: Array<{ candidate: string; mid: string }> = []
     let answerSdp: string | null = null
@@ -695,6 +727,8 @@ export class HostedDirectBridge {
 
     pc.onStateChange((state) => {
       try {
+        if (state === 'connected') session.pcDisconnected = false
+        else if (state === 'disconnected' || state === 'failed' || state === 'closed') session.pcDisconnected = true
         if (state === 'closed' || state === 'failed') {
           queueMicrotask(() => this.#closeSession(sessionId))
         } else if (state === 'disconnected') {
@@ -710,6 +744,17 @@ export class HostedDirectBridge {
         if (session.closed) {
           try { dc.close() } catch { /* ignore */ }
           return
+        }
+        if (session.dc !== null && session.dc !== dc) {
+          if (session.drainTimer !== null) {
+            clearTimeout(session.drainTimer)
+            session.drainTimer = null
+          }
+          session.outQueue.length = 0
+          session.pumping = false
+          for (const target of session.pauseTargets) {
+            try { target.resume() } catch { /* ignore */ }
+          }
         }
         session.dc = dc
         try {
@@ -763,10 +808,22 @@ export class HostedDirectBridge {
         }
       }
     } catch (err) {
-      session.cancelGather?.()
-      this.#closeSession(sessionId)
+      this.#discardUnregisteredSession(session)
       return { ok: false, reason: err instanceof Error ? err.message : 'signal-failed' }
     }
+
+    const admission = this.#planAdmission(deviceId, input.sessionId)
+    if (!admission.ok) {
+      this.#discardUnregisteredSession(session)
+      return { ok: false, reason: 'session-cap-reached' }
+    }
+    if (input.sessionId && this.#sessions.has(input.sessionId)) {
+      this.#closeSession(input.sessionId)
+    }
+    for (const victim of admission.victims) {
+      this.#closeSession(victim.sessionId)
+    }
+    this.#sessions.set(sessionId, session)
 
     await gatherPromise
     if (session.closed) {
@@ -792,12 +849,15 @@ export class HostedDirectBridge {
   }
 
   close(): void {
+    this.#closed = true
+    this.#revokeEpoch += 1
     for (const id of [...this.#sessions.keys()]) {
       this.#closeSession(id)
     }
   }
 
   revokeDevice(deviceId: string): number {
+    this.#deviceRevokeEpochs.set(deviceId, (this.#deviceRevokeEpochs.get(deviceId) ?? 0) + 1)
     let closed = 0
     for (const s of [...this.#sessions.values()]) {
       if (s.deviceId === deviceId) {
@@ -809,6 +869,7 @@ export class HostedDirectBridge {
   }
 
   revokeAllDevices(): number {
+    this.#revokeEpoch += 1
     let closed = 0
     for (const id of [...this.#sessions.keys()]) {
       this.#closeSession(id)
@@ -822,6 +883,15 @@ export class HostedDirectBridge {
     if (!s) return
     s.closed = true
     this.#sessions.delete(sessionId)
+    this.#disposeSession(s)
+  }
+
+  #discardUnregisteredSession(session: DirectSession): void {
+    session.closed = true
+    this.#disposeSession(session)
+  }
+
+  #disposeSession(s: DirectSession): void {
     s.cancelGather?.()
     if (s.drainTimer !== null) {
       clearTimeout(s.drainTimer)
@@ -834,17 +904,25 @@ export class HostedDirectBridge {
     }
     this.#clearDisconnectGraceTimer(s)
     s.outQueue.length = 0
+    for (const res of [...s.upstreamResponses]) {
+      try { res.destroy() } catch { /* ignore */ }
+    }
+    s.upstreamResponses.clear()
+    for (const req of [...s.upstreamReqs]) {
+      try { req.destroy() } catch { /* ignore */ }
+    }
+    s.upstreamReqs.clear()
     s.pauseTargets.clear()
-    for (const sock of s.wsSockets.values()) {
+    for (const sock of [...s.wsSockets.values()]) {
       try { sock.destroy() } catch { /* ignore */ }
     }
     s.wsSockets.clear()
-    for (const req of s.wsPendingReqs.values()) {
+    for (const req of [...s.wsPendingReqs.values()]) {
       try { req.destroy() } catch { /* ignore */ }
     }
     s.wsPendingReqs.clear()
     s.wsInChunks.clear()
-    for (const req of s.reqInStreams.values()) {
+    for (const req of [...s.reqInStreams.values()]) {
       try { req.destroy() } catch { /* ignore */ }
     }
     s.reqInStreams.clear()
@@ -1013,12 +1091,27 @@ export class HostedDirectBridge {
         path: safePath,
         headers: cleanHeaders,
       }, (proxyRes) => {
+        if (session.closed || session.dc !== dc) {
+          try { proxyRes.destroy() } catch { /* ignore */ }
+          return
+        }
+        session.upstreamResponses.add(proxyRes)
+        const releaseResponse = (): void => {
+          session.upstreamResponses.delete(proxyRes)
+          session.pauseTargets.delete(proxyRes)
+          session.upstreamReqs.delete(proxyReq)
+        }
         const outHeaders: Record<string, string> = {}
         for (const [hk, hv] of Object.entries(proxyRes.headers)) {
           if (typeof hv === 'string') outHeaders[hk] = hv
           else if (Array.isArray(hv)) outHeaders[hk] = hv.join(', ')
         }
-        this.#sendJson(session, dc, { t: 'res', id, status: proxyRes.statusCode ?? 502, headers: outHeaders })
+        if (!this.#sendJson(session, dc, { t: 'res', id, status: proxyRes.statusCode ?? 502, headers: outHeaders })) {
+          try { proxyRes.destroy() } catch { /* ignore */ }
+          session.upstreamResponses.delete(proxyRes)
+          session.upstreamReqs.delete(proxyReq)
+          return
+        }
         session.pauseTargets.add(proxyRes)
         proxyRes.on('data', (chunk) => {
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
@@ -1030,19 +1123,24 @@ export class HostedDirectBridge {
             }
           }
         })
-        proxyRes.on('end', () => { session.pauseTargets.delete(proxyRes); this.#sendJson(session, dc, { t: 'resEnd', id }) })
-        proxyRes.on('close', () => session.pauseTargets.delete(proxyRes))
-        proxyRes.on('error', () => { session.pauseTargets.delete(proxyRes); this.#sendJson(session, dc, { t: 'resEnd', id, error: 'upstream-error' }) })
+        proxyRes.on('end', () => { releaseResponse(); this.#sendJson(session, dc, { t: 'resEnd', id }) })
+        proxyRes.on('close', releaseResponse)
+        proxyRes.on('error', () => { releaseResponse(); this.#sendJson(session, dc, { t: 'resEnd', id, error: 'upstream-error' }) })
       })
     } catch {
       this.#sendJson(session, dc, { t: 'res', id, status: 400, headers: { 'content-type': 'text/plain' } })
       this.#sendJson(session, dc, { t: 'resEnd', id })
       return null
     }
+    session.upstreamReqs.add(proxyReq)
     proxyReq.on('error', () => {
+      session.upstreamReqs.delete(proxyReq)
       session.reqInStreams.delete(id)
       this.#sendJson(session, dc, { t: 'res', id, status: 502, headers: { 'content-type': 'text/plain' } })
       this.#sendJson(session, dc, { t: 'resEnd', id })
+    })
+    proxyReq.on('close', () => {
+      session.upstreamReqs.delete(proxyReq)
     })
     return proxyReq
   }
