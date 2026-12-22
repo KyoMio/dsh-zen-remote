@@ -41,7 +41,7 @@
 | `src/plugin-route-intercept.ts` | 子客户端改道（PB-4）：包装宿主 webServer 的 `match`，声明命中的虚拟 id 走 `relay.pluginRequest`；未桥接统一 503（`x-zen-remote: unbridged`），绝不落本机插件；拒绝日志按 `${kind}:${plugin}:${reason}` 5 分钟窗口节流（首条写 `log` 并附前窗抑制数、窗口内重复走 `debug`，`recordRefusal` 计数保持逐次精确累加防洗空 `logRing`） |
 | `src/plugin-adapter-core.ts` | 适配器框架核心（PB-11 / PB-27）：路由/定位器校验、三种定位（query/路径段/JSON 体）的「远程/本地/混合」判定与双向改写、`requiresSurface` 代次门（`string \| readonly string[]`、入表前严格校验 + 有 `surfaces` 时的 fail-closed 白名单闭包，不入路由表摘要）、`AdapterVerdict.headerTimeoutMs` 逐次响应头超时覆写、摘要与让位判定；纯逻辑，框架两半只 import 这里 |
 | `src/adapters/` | 适配器目录（`src/adapters/index.ts` 只导出 `ADAPTERS`，`src/adapters/types.ts` 放作者接口）——可插拔铁律见 AGENTS.md 硬约束 |
-| `src/adapters/dsh-better-sidebar/index.ts` | `dsh-better-sidebar` 适配器定义与版本白名单（0.25.0–0.35.1 等），将 `/sidebar/api` 与 `/sidebar/write` 转发到远程会话 |
+| `src/adapters/dsh-better-sidebar/index.ts` | `dsh-better-sidebar` 适配器定义与版本白名单（0.25.0–0.36.0 等），将 `/sidebar/api` 与 `/sidebar/write` 转发到远程会话 |
 | `src/adapters/dsh-better-sidebar/methods.ts` | better-sidebar `/sidebar/api` 方法表（两版并集核对），未登记方法在远程会话一律拒绝 |
 | `src/adapters/dsh-better-sidebar/surface.ts` | better-sidebar 线面提取器：从已安装插件构建产物提取路由与方法集合并计算摘要，用于版本线面白名单 |
 | `src/client-data/plugin-bridge.ts` | 设置页纯函数（PB-5）：桥接状态 → 文案键、整机数据同意表切换；浏览器半边，不 import 主包 |
