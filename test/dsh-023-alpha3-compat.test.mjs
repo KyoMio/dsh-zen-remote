@@ -581,7 +581,7 @@ test('Mobile Settings (DSH 0.2.2+): applies safe-area insets without squeezing w
 
   assert.match(
     styles.LAYOUT_CSS,
-    /\[aria-modal="true"\]:not\(:has\(> :first-child > :last-child > button\)\):not\(\[data-mobile-nav="info-sheet"\]\):not\(\[data-mobile-nav="share-range-sheet"\]\):not\(\[data-shortcut-modal="settings"\]\)/,
+    /\[aria-modal="true"\]:not\(:has\(> :first-child > :last-child > button\)\):not\(\[data-mobile-nav="info-sheet"\]\):not\(\[data-mobile-nav="share-range-sheet"\]\):not\(\[data-mobile-nav="home-sheet"\]\):not\(\[data-mobile-nav="pwa-install-sheet"\]\):not\(\[data-shortcut-modal="settings"\]\)/,
   )
   assert.match(
     styles.MISC_CSS,
@@ -1134,5 +1134,4 @@ test('inject.js: one startup status and action follow elapsed time and explicit 
   revalidate('unreachable', 'edge_outage')
   assert.equal(body.children.length, 1, 'a connection event never covers mounted UI')
 })
-
 

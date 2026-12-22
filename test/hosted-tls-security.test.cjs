@@ -11,7 +11,7 @@ const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
 const tls = require('node:tls')
-const { freePort, request, startGateway } = require('./util.cjs')
+const { request, startGateway } = require('./util.cjs')
 
 function makeTestCert(dir, cn) {
   const keyPath = path.join(dir, 'leaf.key.pem')
@@ -93,9 +93,6 @@ async function hostedH2Request(port, secret, routeId, clientIp, sni, ca, reqHead
 }
 
 test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotion, and 403 security redlines', async () => {
-  const upstreamPort = await freePort()
-  const proxyPort = await freePort()
-  const grantPort = await freePort()
   const hostedSecret = crypto.randomBytes(32).toString('hex')
   const routeId = '0123456789abcdef'
   const fqdn = `d-${routeId}.example.test`
@@ -125,7 +122,8 @@ test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotio
     socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
     socket.on('data', (d) => socket.write(d))
   })
-  await new Promise((r) => upstream.listen(upstreamPort, '127.0.0.1', r))
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
 
   const verifyCalls = []
   const grantServer = http.createServer((req, res) => {
@@ -143,9 +141,10 @@ test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotio
       }
     })
   })
-  await new Promise((r) => grantServer.listen(grantPort, '127.0.0.1', r))
+  await new Promise((r) => grantServer.listen(0, '127.0.0.1', r))
+  const grantPort = grantServer.address().port
 
-  const gw = startGateway(proxyPort, upstreamPort, {
+  const gw = startGateway(0, upstreamPort, {
     LAN_GATE_HOSTED_SECRET: hostedSecret,
     LAN_GATE_HOSTED_PORT: '0',
     LAN_GATE_HOSTED_ROUTE_ID: routeId,
@@ -154,7 +153,7 @@ test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotio
   })
 
   try {
-    await gw.ready
+    const proxyPort = await gw.ready
     let statusRes = null
     for (let i = 0; i < 20; i++) {
       const s = await request(gw.port, { method: 'GET', path: '/lan-gate/status' })

@@ -12,6 +12,7 @@ export const BASE_CSS = `
 :root {
   --mnav-sat: env(safe-area-inset-top, 0px);
   --mnav-sab: env(safe-area-inset-bottom, 0px);
+  --zr-target-min: 24px;
 }
 
 /* ---------- base control styles (rendered at any width, hidden where unused) ---------- */
