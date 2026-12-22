@@ -61,9 +61,8 @@ html:not([data-lan-device="desktop"]) body {
   overscroll-behavior: none;
 }
 
-/* Apply the pinch-to-resize font scale. touch-gestures.js sets
- * --dsh-pwa-font-scale via root.style.setProperty() on pinch; this is this
- * plugin's own gesture feature, not a dsh-mobile-nav concern. */
+/* Apply any saved font scale (--dsh-pwa-font-scale, 1..2) from
+ * touch-gestures.js without intercepting native browser pinch-zoom. */
 html:not([data-lan-device="desktop"]) {
   --dsh-pwa-font-scale: 1;
 }

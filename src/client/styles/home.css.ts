@@ -465,7 +465,22 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   [data-mobile-nav="home-swipe-card"] {
     position: relative;
     z-index: 1;
+    display: flex;
+    align-items: center;
+    border-radius: 22px;
+    /* The page's old colour (see the swap note on [data-mobile-nav="home"]):
+       differs from bg-base in BOTH themes, and is the token
+       dsh-better-sidebar's panel already uses for a secondary surface. */
+    background: var(--dsw-specific-sidebar-fill, #f5f5f5);
+    /* Card edge definition (2026-08-17). Light theme only — see the dark
+       override below. Two stacked shadows in the iOS idiom: a tight 1px
+       contact shadow that draws the edge itself, plus a wide soft one that
+       lifts the card off the page. */
+    box-shadow: 0 1px 3px rgba(0, 0, 0, .06), 0 4px 12px rgba(0, 0, 0, .05);
     transition: transform .22s var(--ds-ease-out, ease-out);
+  }
+  body[data-ds-dark-theme] [data-mobile-nav="home-swipe-card"] {
+    box-shadow: inset 0 0 0 1px var(--dsw-alias-border-l2, rgba(255, 255, 255, .12));
   }
   /* Inset pill, not a full-bleed slab (real-device feedback: hard edges).
      5px breathing room on three sides inside the 88px reveal; its own
@@ -502,62 +517,63 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   }
 
   [data-mobile-nav="home-row"] {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
     display: flex;
     align-items: center;
     gap: 12px;
     box-sizing: border-box;
-    width: 100%;
     min-height: 60px;
-    padding: 14px 16px;
+    padding: 14px 8px 14px 16px;
     border: none;
-    border-radius: 22px;
-    /* The page's old colour (see the swap note on [data-mobile-nav="home"]):
-       differs from bg-base in BOTH themes, and is the token
-       dsh-better-sidebar's panel already uses for a secondary surface. */
-    background: var(--dsw-specific-sidebar-fill, #f5f5f5);
+    border-radius: 22px 0 0 22px;
+    background: transparent;
     color: inherit;
     font-family: inherit;
     text-align: left;
     cursor: pointer;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
-    /* Card edge definition (2026-08-17). Light theme only — see the dark
-       override below. Two stacked shadows in the iOS idiom: a tight 1px
-       contact shadow that draws the edge itself, plus a wide soft one that
-       lifts the card off the page. Both are deliberately weak (.06/.05):
-       the page sits on --dsw-specific-sidebar-fill and the card on
-       --dsw-alias-bg-base, so there is already a slight tonal step here and
-       the shadow only has to sharpen it, not carry it alone. */
-    box-shadow: 0 1px 3px rgba(0, 0, 0, .06), 0 4px 12px rgba(0, 0, 0, .05);
   }
   [data-mobile-nav="home-row"]:active {
     background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06));
-    /* Press = settle toward the page. Dropping the wide shadow and keeping a
-       tighter contact one reads as the card pushing in, which is what the
-       darkening background already implies; leaving the lifted shadow under
-       a pressed card is the combination that looks wrong. */
-    box-shadow: 0 1px 2px rgba(0, 0, 0, .05);
   }
-  /* Dark theme: a black shadow on a near-black page is invisible, so the
-     edge is drawn instead of cast. A 1px hairline at --dsw-alias-border-l2
-     weight, delivered as an INSET box-shadow rather than a real border so
-     the card's geometry is untouched (a real 1px border would grow every
-     row by 2px unless box-sizing cooperated) and so it overrides the light
-     shadow through the same property instead of fighting it.
-
-     Chosen over "brighten the card face" because in dark theme the card
-     (--dsw-alias-bg-base, bluish-950) is already DARKER than the page
-     (--dsw-specific-sidebar-fill, bluish-900); lightening the card past the
-     page would invert the layering that the light theme establishes, while
-     a hairline keeps both themes reading as "page behind, card in front".
-
-     Theme is read from body[data-ds-dark-theme], never prefers-color-scheme:
-     the app hardcodes color-scheme: light on <html> and switches themes with
-     this attribute, so a media query would never fire (AGENTS.md). This
-     selector also outranks the :active rule above (0,2,1 vs 0,2,0), so one
-     declaration covers the pressed state too. */
-  body[data-ds-dark-theme] [data-mobile-nav="home-row"] {
-    box-shadow: inset 0 0 0 1px var(--dsw-alias-border-l2, rgba(255, 255, 255, .12));
+  [data-mobile-nav="home-row"]:focus-visible {
+    outline: 2px solid var(--dsw-alias-brand-primary, #3D5CFF);
+    outline-offset: -2px;
+  }
+  [data-mobile-nav="home-row-archive"] {
+    flex: 0 0 auto;
+    display: grid;
+    place-items: center;
+    box-sizing: border-box;
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+    margin-right: 6px;
+    padding: 0;
+    border: none;
+    border-radius: 14px;
+    background: transparent;
+    color: var(--dsw-alias-label-tertiary, rgba(0, 0, 0, .45));
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+  [data-mobile-nav="home-row-archive"]:hover,
+  [data-mobile-nav="home-row-archive"]:focus-visible {
+    color: var(--dsw-alias-label-primary, inherit);
+    background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06));
+  }
+  [data-mobile-nav="home-row-archive"]:focus-visible {
+    outline: 2px solid var(--dsw-alias-brand-primary, #3D5CFF);
+    outline-offset: -2px;
+  }
+  [data-mobile-nav="home-row-archive"]:active {
+    color: var(--dsw-alias-label-primary, inherit);
+    background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .08));
   }
   [data-mobile-nav="home-row"][data-current] [data-mobile-nav="home-row-title"] {
     font-weight: 600;
@@ -612,6 +628,23 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     color: var(--dsw-alias-label-tertiary, rgba(0, 0, 0, .4));
     font-size: 12.5px;
     line-height: 18px;
+  }
+  @media (max-width: 280px) {
+    [data-mobile-nav="home-list"] {
+      padding-left: 8px;
+      padding-right: 8px;
+    }
+    [data-mobile-nav="home-row"] {
+      gap: 8px;
+      padding: 10px 4px 10px 12px;
+    }
+    [data-mobile-nav="home-row-avatar"],
+    [data-mobile-nav="home-row-time"] {
+      display: none;
+    }
+    [data-mobile-nav="home-row-archive"] {
+      margin-right: 2px;
+    }
   }
   [data-mobile-nav="home-empty"] {
     box-sizing: border-box;

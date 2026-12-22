@@ -697,6 +697,12 @@ function renderHarness(input) {
     writable: true,
   })
 
+  const archived = []
+  const confirmCalls = []
+  windowStub.confirm = (msg) => {
+    confirmCalls.push(msg)
+    return input.confirmArchive ?? true
+  }
   const runtime = createHookRuntime()
   const home = loadMobileHomeModule(runtime, makeJsxRuntime(), windowStub)
   const storeState = { view: 'home', workspace: input.selected ?? 'all' }
@@ -729,8 +735,16 @@ function renderHarness(input) {
     openSession() {},
     startSession(id) { started.push(id) },
     downloadSessionLog() {},
-    archiveSession: async () => {},
-    t: (key) => locale[key] ?? key,
+    archiveSession: async (id) => { archived.push(id) },
+    t: (key, params) => {
+      let text = locale[key] ?? key
+      if (params && typeof params === 'object') {
+        for (const [k, v] of Object.entries(params)) {
+          text = text.replaceAll(`{${k}}`, String(v))
+        }
+      }
+      return text
+    },
   }
   const render = () => runtime.render(home.MobileHome, props)
   const advanceTime = (ms) => {
@@ -763,7 +777,7 @@ function renderHarness(input) {
     if (prevLocation === undefined) delete globalThis.location
     else Object.defineProperty(globalThis, 'location', { value: prevLocation, configurable: true, writable: true })
   }
-  return { render, cleanup, fetched, actions, data, started, windowStub, home, workspacesSnapshot, sessionsSnapshot, advanceTime }
+  return { render, cleanup, fetched, actions, data, started, archived, confirmCalls, windowStub, home, workspacesSnapshot, sessionsSnapshot, advanceTime }
 }
 
 const WS_ITEM = (workspaceId, title, sessionIds = []) => ({
@@ -1286,3 +1300,47 @@ test('MobileHome desktop browser (phone=false) never resets workspace selection 
     existingWorkspace.cleanup()
   }
 })
+
+test('MobileHome renders a sibling keyboard-accessible archive button beside home-row without nesting inside it', () => {
+  const local = WS_ITEM('local-1', 'Local App', ['s-1'])
+  const sessions = {
+    ids: ['s-1'],
+    byId: {
+      's-1': {
+        id: 's-1',
+        displayTitle: 'Release checklist',
+        updatedAt: Date.now(),
+        blank: false,
+      },
+    },
+    phase: 'ready',
+  }
+  const harness = renderHarness({
+    lang: 'en',
+    selected: 'all',
+    workspaces: [local],
+    sessions,
+    confirmArchive: true,
+  })
+  try {
+    const tree = harness.render()
+    const swipeRows = findAll(tree, (node) => typeof node.type === 'function' && node.type.name === 'SwipeRow')
+    assert.equal(swipeRows.length, 1)
+    const cardContent = swipeRows[0].props.children(() => {})
+    const rowButton = findOne(cardContent, byMobileNav('home-row'))
+    const archiveButton = findOne(cardContent, byMobileNav('home-row-archive'))
+
+    assert.equal(rowButton.type, 'button')
+    assert.equal(archiveButton.type, 'button')
+    assert.equal(archiveButton.props.type, 'button')
+    assert.equal(findAll(rowButton, byMobileNav('home-row-archive')).length, 0, 'archive button must be a sibling of home-row, never nested inside it')
+    assert.equal(archiveButton.props['aria-label'], 'Archive Release checklist')
+
+    archiveButton.props.onClick()
+    assert.equal(harness.confirmCalls.length, 1)
+    assert.deepEqual(harness.archived, ['s-1'])
+  } finally {
+    harness.cleanup()
+  }
+})
+

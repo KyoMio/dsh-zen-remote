@@ -1213,25 +1213,40 @@ export function MobileHome({
               archiveLabel={t('infoArchive')}
             >
               {(guardClick) => (
-                <button
-                  type="button"
-                  data-mobile-nav="home-row"
-                  data-current={row.id === current ? '' : undefined}
-                  onClick={() => guardClick(() => enter(() => openSession(row.id)))}
-                >
-                  <span data-mobile-nav="home-row-avatar" aria-hidden="true">
-                    {row.dot !== undefined ? <StateDot state={row.dot} size={10} /> : initial}
-                  </span>
-                  <span data-mobile-nav="home-row-body">
-                    <span data-mobile-nav="home-row-title">{row.displayTitle}</span>
-                    {row.status !== undefined && (
-                      <span data-mobile-nav="home-row-status">{row.status}</span>
-                    )}
-                  </span>
-                  <time data-mobile-nav="home-row-time" dateTime={new Date(row.updatedAt).toISOString()}>
-                    {relativeTime(row.updatedAt)}
-                  </time>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    data-mobile-nav="home-row"
+                    data-current={row.id === current ? '' : undefined}
+                    onClick={() => guardClick(() => enter(() => openSession(row.id)))}
+                  >
+                    <span data-mobile-nav="home-row-avatar" aria-hidden="true">
+                      {row.dot !== undefined ? <StateDot state={row.dot} size={10} /> : initial}
+                    </span>
+                    <span data-mobile-nav="home-row-body">
+                      <span data-mobile-nav="home-row-title">{row.displayTitle}</span>
+                      {row.status !== undefined && (
+                        <span data-mobile-nav="home-row-status">{row.status}</span>
+                      )}
+                    </span>
+                    <time data-mobile-nav="home-row-time" dateTime={new Date(row.updatedAt).toISOString()}>
+                      {relativeTime(row.updatedAt)}
+                    </time>
+                  </button>
+                  <button
+                    type="button"
+                    data-mobile-nav="home-row-archive"
+                    aria-label={t('archiveSessionAria', { title: row.displayTitle })}
+                    title={t('archiveSessionAria', { title: row.displayTitle })}
+                    onClick={() => onArchiveRow(row.id)}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <rect x="2.5" y="3.5" width="15" height="3.5" rx="1" />
+                      <path d="M4 7v8.5A1.5 1.5 0 0 0 5.5 17h9a1.5 1.5 0 0 0 1.5-1.5V7" />
+                      <path d="M8 10.5h4" />
+                    </svg>
+                  </button>
+                </>
               )}
             </SwipeRow>
           )

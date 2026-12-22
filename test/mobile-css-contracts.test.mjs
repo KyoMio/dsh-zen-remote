@@ -956,3 +956,36 @@ test('mobile conversation root clips overflow and hides desktop width handles in
     )
   }
 })
+
+test('touch-gestures.js restores native pinch-zoom (no touchmove preventDefault or 1.8 cap) while preserving saved font-scale reset', () => {
+  const touchJs = fs.readFileSync(path.join(import.meta.dirname, '..', 'pwa', 'touch-gestures.js'), 'utf8')
+  assert.doesNotMatch(touchJs, /preventDefault/, 'touch-gestures.js must not call preventDefault() on pinch gestures')
+  assert.doesNotMatch(touchJs, /passive:\s*false/, 'touch-gestures.js must not register non-passive touch listeners')
+  assert.doesNotMatch(touchJs, /touchmove/, 'touch-gestures.js must not intercept touchmove')
+  assert.doesNotMatch(touchJs, /1\.8/, 'touch-gestures.js must not cap font scale at 1.8')
+  assert.match(touchJs, /MAX_SCALE\s*=\s*2/, 'saved font scale clamp must allow up to 200%')
+  assert.match(touchJs, /DOMContentLoaded/, 'reset button mount must keep the null-body DOMContentLoaded guard')
+})
+
+test('home-row-archive button meets 44x44 target size and stays strictly inside phone breakpoint', () => {
+  const homePhoneBlocks = mediaBlocks(HOME_CSS, 'max-width:\\s*767px')
+  assert.equal(homePhoneBlocks.length, 1, 'HOME_CSS must live inside @media (max-width: 767px)')
+  const phoneBody = homePhoneBlocks[0].body
+  const outside = outsideMediaBlocks(HOME_CSS, homePhoneBlocks)
+  assert.ok(!outside.includes('home-row-archive'), 'home-row-archive rules must not leak outside @media (max-width: 767px)')
+
+  const desktopBlocks = mediaBlocks(MOBILE_CSS, 'min-width:\\s*1024px')
+  for (const block of desktopBlocks) {
+    assert.ok(!block.body.includes('home-row-archive'), 'home-row-archive must not appear in desktop media blocks')
+  }
+
+  const cardRule = ruleBody(phoneBody, '[data-mobile-nav="home-swipe-card"]', 'HOME_CSS home-swipe-card')
+  assert.match(cardRule, /display:\s*flex;/)
+  assert.match(cardRule, /align-items:\s*center;/)
+
+  const actionRule = ruleBody(phoneBody, '[data-mobile-nav="home-row-archive"]', 'HOME_CSS home-row-archive')
+  assert.match(actionRule, /min-width:\s*44px;/)
+  assert.match(actionRule, /min-height:\s*44px;/)
+  assert.match(actionRule, /flex:\s*0\s+0\s+auto;/)
+})
+
