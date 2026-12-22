@@ -26,16 +26,25 @@ const SECRET = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 let PORT = 0
 let TARGET_PORT = 0
 
-async function boot(extraEnv) {
+async function boot(t, extraEnv) {
   const target = await startRecordingTarget(0)
+  let gw
+  let stopPromise = null
+  const stop = () => {
+    if (stopPromise === null) {
+      stopPromise = stopAll({ close: (done) => target.close().then(done, done) }, gw ? gw.child : null)
+    }
+    return stopPromise
+  }
+  t.after(stop)
   TARGET_PORT = target.server.address().port
-  const gw = startGateway(0, TARGET_PORT, extraEnv)
+  gw = startGateway(0, TARGET_PORT, extraEnv)
   PORT = await gw.ready
-  return { target, gw, stop: () => stopAll({ close: (done) => target.close().then(done, done) }, gw.child) }
+  return { target, gw, stop }
 }
 
-test('T22a-1: device forwards carry the secret, forged ones are replaced, local direct stays unmarked', async () => {
-  const { target, stop } = await boot({ LAN_GATE_RELAY_SECRET: SECRET })
+test('T22a-1: device forwards carry the secret, forged ones are replaced, local direct stays unmarked', async (t) => {
+  const { target, stop } = await boot(t, { LAN_GATE_RELAY_SECRET: SECRET })
   try {
     const { token, id } = await pairDesktop(PORT)
     const auth = { ...REMOTE_HEADERS, authorization: 'Bearer ' + token }
@@ -63,8 +72,8 @@ test('T22a-1: device forwards carry the secret, forged ones are replaced, local 
   } finally { await stop() }
 })
 
-test('T22a-2: the WebSocket upgrade path stamps the secret the same way', async () => {
-  const { target, stop } = await boot({ LAN_GATE_RELAY_SECRET: SECRET })
+test('T22a-2: the WebSocket upgrade path stamps the secret the same way', async (t) => {
+  const { target, stop } = await boot(t, { LAN_GATE_RELAY_SECRET: SECRET })
   try {
     const { token } = await pairDesktop(PORT)
     const up = await rawUpgrade(PORT, '/_dsh/zen-remote/relay/ws', { ...REMOTE_HEADERS, authorization: 'Bearer ' + token })
@@ -75,8 +84,8 @@ test('T22a-2: the WebSocket upgrade path stamps the secret the same way', async 
   } finally { await stop() }
 })
 
-test('T22a-fix: web device forwards carry the marking headers but NEVER the secret', async () => {
-  const { target, stop } = await boot({ LAN_GATE_RELAY_SECRET: SECRET })
+test('T22a-fix: web device forwards carry the marking headers but NEVER the secret', async (t) => {
+  const { target, stop } = await boot(t, { LAN_GATE_RELAY_SECRET: SECRET })
   try {
     const { cookie, id } = await pairDevice(PORT, '网页机')
     const page = await request(PORT, { path: '/', headers: { ...REMOTE_HEADERS, cookie } })
@@ -98,10 +107,10 @@ test('T22a-fix: web device forwards carry the marking headers but NEVER the secr
   } finally { await stop() }
 })
 
-test('T22a-3: no secret in the environment means no header anywhere', async () => {
+test('T22a-3: no secret in the environment means no header anywhere', async (t) => {
   // Explicit empty value, not a missing one: the contract must not depend on
   // the developer's shell being clean.
-  const { target, stop } = await boot({ LAN_GATE_RELAY_SECRET: '' })
+  const { target, stop } = await boot(t, { LAN_GATE_RELAY_SECRET: '' })
   try {
     const { token } = await pairDesktop(PORT)
     const relay = await request(PORT, { path: '/_dsh/zen-remote/relay/ping', headers: { ...REMOTE_HEADERS, authorization: 'Bearer ' + token } })

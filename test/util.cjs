@@ -15,6 +15,44 @@ const GATEWAY = path.join(__dirname, '..', 'lan-gate-server.cjs')
 // Simulates the reverse proxy: loopback socket + forwarded headers = remote client.
 const REMOTE_HEADERS = { 'x-forwarded-for': '203.0.113.9', 'x-forwarded-proto': 'https' }
 
+// The gateway announces its port in ONE console.log line, but the pipe can
+// split that line anywhere: with the port cut between chunks ('...:532' then
+// '97 (pwa=on...)\n') a whole-buffer regex resolves the truncated 532. Only
+// newline-terminated lines are parsed, and the digits must end at a delimiter,
+// so a partial port is never mistaken for the real one.
+const LISTENING_LINE_RE = /\[lan-gate\] listening on \S+:(\d+)(?=\s|$)/
+function parseListeningPort(text) {
+  const lastComplete = text.lastIndexOf('\n')
+  if (lastComplete < 0) return null
+  const match = LISTENING_LINE_RE.exec(text.slice(0, lastComplete))
+  return match === null ? null : Number(match[1])
+}
+
+// stdout and stderr are two independent byte streams. A stderr line landing
+// between two stdout chunks must not close (or corrupt) the stdout port line,
+// so each stream keeps its own buffer and is parsed on its own; logs() still
+// returns the merged record for failure diagnostics.
+function createStdioCapture(child) {
+  let merged = ''
+  let stdout = ''
+  let stderr = ''
+  const textOf = (chunk) => (typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+  child.stdout.on('data', (chunk) => {
+    const text = textOf(chunk)
+    merged += text
+    stdout += text
+  })
+  child.stderr.on('data', (chunk) => {
+    const text = textOf(chunk)
+    merged += text
+    stderr += text
+  })
+  return {
+    logs: () => merged,
+    port: () => parseListeningPort(stdout) ?? parseListeningPort(stderr),
+  }
+}
+
 // Mock DSH homepage in the 0.1.2 shape (mirrors the real index.html's
 // structure, rev hashes made deterministic): the body carries the SPA
 // <div id="root"> and ends with the __DSH_BOOT_READY__ settlement script;
@@ -108,10 +146,8 @@ function startGatewayAt(home, port, targetPort, extraEnv) {
     },
     stdio: ['ignore', 'pipe', 'pipe']
   })
-  let out = ''
-  const result = { child, ready: null, logs: () => out, home, port: Number(port) || 0 }
-  child.stdout.on('data', (d) => { out += d })
-  child.stderr.on('data', (d) => { out += d })
+  const capture = createStdioCapture(child)
+  const result = { child, ready: null, logs: capture.logs, home, port: Number(port) || 0 }
   result.ready = new Promise((resolve, reject) => {
     let settled = false
     let timer = null
@@ -124,11 +160,10 @@ function startGatewayAt(home, port, targetPort, extraEnv) {
     }
     const onData = () => {
       if (settled) return
-      const m = out.match(/\[lan-gate\] listening on \S+:(\d+)/)
-      if (!m) return
+      const boundPort = capture.port()
+      if (boundPort === null) return
       settled = true
       cleanup()
-      const boundPort = Number(m[1])
       result.port = boundPort
       resolve(boundPort)
     }
@@ -136,7 +171,7 @@ function startGatewayAt(home, port, targetPort, extraEnv) {
       if (settled) return
       settled = true
       cleanup()
-      reject(new Error(`gateway exited before listening (code=${code}, signal=${signal}): ${out}`))
+      reject(new Error(`gateway exited before listening (code=${code}, signal=${signal}): ${capture.logs()}`))
     }
     const onError = (err) => {
       if (settled) return
@@ -148,7 +183,7 @@ function startGatewayAt(home, port, targetPort, extraEnv) {
       if (settled) return
       settled = true
       cleanup()
-      reject(new Error(`gateway did not become ready within 15000ms: ${out}`))
+      reject(new Error(`gateway did not become ready within 15000ms: ${capture.logs()}`))
     }, 15000)
     if (typeof timer.unref === 'function') timer.unref()
     child.stdout.on('data', onData)
@@ -367,4 +402,4 @@ function stopAll(target, child, opts) {
   })
 }
 
-module.exports = { GATEWAY, REMOTE_HEADERS, startMockTarget, startMockAuthTarget, startGateway, startGatewayAt, startResetServer, request, cookieFrom, pairDevice, pairDesktop, startRecordingTarget, rawUpgrade, mainEntryGatewayConfig, lanGateChildEnvFromRow, stopAll }
+module.exports = { GATEWAY, REMOTE_HEADERS, parseListeningPort, createStdioCapture, startMockTarget, startMockAuthTarget, startGateway, startGatewayAt, startResetServer, request, cookieFrom, pairDevice, pairDesktop, startRecordingTarget, rawUpgrade, mainEntryGatewayConfig, lanGateChildEnvFromRow, stopAll }

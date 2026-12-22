@@ -1741,18 +1741,21 @@ describe('GC-6a POST /admin/settings/smtp-test：真实发信 / 未配置 / 失�
     assert.ok(!JSON.stringify(res.json).includes(SMTP_PASSWORD));
   });
 
-  test('连接失败 → 502 SMTP_SEND_FAILED，错误响应不含密码', async () => {
-    // 起一个临时端口随即关闭 → 连接必被拒绝（ECONNREFUSED）
-    const dead = net.createServer(() => {});
-    await new Promise((resolve) => dead.listen(0, '127.0.0.1', resolve));
-    const deadPort = dead.address().port;
-    await new Promise((resolve) => dead.close(resolve));
+  test('连接失败 → 502 SMTP_SEND_FAILED，错误响应不含密码', async (t) => {
+    // 监听并在连接建立后立即销毁 → 会话必在应答前失败（不关闭端口再复用，避免 TOCTOU）
+    const reset = net.createServer((sock) => {
+      sock.on('error', () => {});
+      sock.destroy();
+    });
+    await new Promise((resolve) => reset.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise((resolve) => reset.close(resolve)));
+    const resetPort = reset.address().port;
 
     const res = await api(handle.base, 'POST', '/api/v1/admin/settings/smtp-test', {
       cookie: adminCookie,
       body: {
         toEmail: 'boss@example.com',
-        smtp: { host: '127.0.0.1', port: deadPort, ...SMTP_DRAFT_BASE, password: SMTP_PASSWORD },
+        smtp: { host: '127.0.0.1', port: resetPort, ...SMTP_DRAFT_BASE, password: SMTP_PASSWORD },
       },
     });
     assert.equal(res.status, 502);

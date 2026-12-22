@@ -26,7 +26,8 @@ const net = require('node:net')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { startGateway, startGatewayAt, request, stopAll } = require('./util.cjs')
+const { EventEmitter } = require('node:events')
+const { startGateway, startGatewayAt, request, stopAll, parseListeningPort, createStdioCapture } = require('./util.cjs')
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -39,19 +40,22 @@ async function waitFor(fn, timeoutMs, message) {
   assert.ok(fn(), message)
 }
 
-test('T17b: a port freed inside the retry window is rebound on the ORIGINAL port', async () => {
+test('T17b: a port freed inside the retry window is rebound on the ORIGINAL port', async (t) => {
   // System-assigned so parallel test-run copies cannot collide. The blocker
   // binds port 0 directly (the port the gateway must end up on); the upstream
   // port is never dialled by this test, it just needs a bound port number.
   const dummyTarget = net.createServer(() => {})
   await new Promise((resolve, reject) => { dummyTarget.on('error', reject); dummyTarget.listen(0, '127.0.0.1', resolve) })
+  t.after(() => new Promise((resolve) => dummyTarget.close(() => resolve())))
   const TARGET_PORT = dummyTarget.address().port
   // Hold the configured port, start the gateway behind it: the first listen
   // attempt must hit EADDRINUSE and enter the same-port retry loop.
   const blocker = net.createServer(() => {})
   await new Promise((resolve, reject) => { blocker.on('error', reject); blocker.listen(0, '127.0.0.1', resolve) })
+  t.after(() => new Promise((resolve) => blocker.close(() => resolve())))
   const PORT = blocker.address().port
   const gw = startGateway(PORT, TARGET_PORT)
+  t.after(() => stopAll(null, gw.child))
   try {
     // Free the port only after the retry is OBSERVED: this line is the
     // gateway's own announcement that it is inside the retry loop (one line
@@ -111,4 +115,28 @@ test('T9: gateway writes bound listening port to lan-gate-runtime.json and remov
   } finally {
     await stopAll(null, gw.child)
   }
+})
+
+test('parseListeningPort waits for the full line: a port split across chunks is never truncated', () => {
+  const first = '[lan-gate] listening on 127.0.0.1:532'
+  assert.strictEqual(parseListeningPort(first), null, 'a chunk that stops mid-port yields no port yet')
+  assert.strictEqual(
+    parseListeningPort(first + '97 (pwa=on, auth=pairing)\n'),
+    53297,
+    'the completed line parses the full 53297 port, not the truncated 532',
+  )
+  assert.strictEqual(parseListeningPort('[lan-gate] gateway starting on port 53297\n'), null, 'other lines never match')
+})
+
+test('createStdioCapture parses stdout and stderr independently: an interleaved stderr line cannot truncate or hide the port', () => {
+  const child = { stdout: new EventEmitter(), stderr: new EventEmitter() }
+  const capture = createStdioCapture(child)
+  child.stdout.emit('data', '[lan-gate] listening on 127.0.0.1:532')
+  child.stderr.emit('data', 'at startup (fixture.js:1:2)\n')
+  assert.strictEqual(capture.port(), null, 'the stderr line must not complete or truncate the split stdout line')
+  child.stdout.emit('data', '97 (pwa=on, auth=pairing)\n')
+  assert.strictEqual(capture.port(), 53297, 'the port is parsed from the completed stdout line')
+  assert.ok(capture.logs().includes('at startup (fixture.js:1:2)'), 'logs() keeps the merged diagnostic stream')
+  assert.ok(capture.logs().includes('listening on 127.0.0.1:532'), 'and the stdout prefix before the stderr interleave')
+  assert.ok(capture.logs().includes('97 (pwa=on, auth=pairing)'), 'and the stdout remainder after it')
 })
