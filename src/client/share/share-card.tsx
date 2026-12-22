@@ -18,6 +18,7 @@ import type { ShareTextSegment } from './text-layout.ts'
 import { parseMarkdown } from './markdown.ts'
 import type { MdAlign, MdBlock, MdListItem, MdSpan } from './markdown.ts'
 import { BASE_CARD_WIDTH, USER_BUBBLE_MAX_RATIO, USER_BUBBLE_PAD_X } from './share-constants.ts'
+import { A11Y_LIGHT_COLORS } from '../styles/a11y-tokens.css.ts'
 
 /* ---- wire types ----------------------------------------------------------
  * Local mirror of the GET /_dsh/mobile-nav/share-export response contract
@@ -65,12 +66,12 @@ export interface ShareTheme {
 export const DEFAULT_SHARE_THEME: ShareTheme = {
   text: '#0f1115',
   textSecondary: '#61666b',
-  textTertiary: '#81858c',
+  textTertiary: A11Y_LIGHT_COLORS.labelTertiary,
   cardBg: '#ffffff',
   codeBg: '#f9fafb',
   bubbleBg: '#0f1115',
   bubbleText: '#ffffff',
-  accent: '#4176e6',
+  accent: A11Y_LIGHT_COLORS.accent,
   border: 'rgba(0, 0, 0, 0.1)',
   fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif',
   monoFamily: '"SF Mono", "JetBrains Mono", "Fira Code", Consolas, Menlo, Courier, monospace',

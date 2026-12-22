@@ -71,6 +71,7 @@ export function Modal({ title, subtitle, onClose, children }: ModalProps) {
   return (
     <dialog
       ref={dialogRef}
+      tabIndex={-1}
       closedby="any"
       className="modal"
       aria-labelledby={titleId}

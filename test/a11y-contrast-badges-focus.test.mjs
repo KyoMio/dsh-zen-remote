@@ -1,0 +1,333 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
+
+import {
+  A11Y_DARK_COLORS,
+  A11Y_LIGHT_COLORS,
+  A11Y_TOKENS_CSS,
+} from '../src/client/styles/a11y-tokens.css.ts'
+import { HOME_CSS } from '../src/client/styles/home.css.ts'
+import { INFO_CSS } from '../src/client/styles/info.css.ts'
+import { SETTINGS_CSS } from '../src/client/settings/settings-css.ts'
+import { REMOTE_STATUS_CSS } from '../src/client/remote-status-css.ts'
+import { REMOTE_SHARE_CSS } from '../src/client/remote-share-css.ts'
+import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..')
+
+function parseHex(hex) {
+  const clean = hex.replace('#', '').trim()
+  const full = clean.length === 3
+    ? clean.split('').map((c) => c + c).join('')
+    : clean
+  assert.equal(full.length, 6, `invalid hex color: ${hex}`)
+  return [
+    parseInt(full.slice(0, 2), 16),
+    parseInt(full.slice(2, 4), 16),
+    parseInt(full.slice(4, 6), 16),
+  ]
+}
+
+function compositeOver(rgba, bgHex) {
+  const [bgR, bgG, bgB] = parseHex(bgHex)
+  const a = rgba[3]
+  return [
+    rgba[0] * a + bgR * (1 - a),
+    rgba[1] * a + bgG * (1 - a),
+    rgba[2] * a + bgB * (1 - a),
+  ]
+}
+
+function relativeLuminance([r, g, b]) {
+  const toLinear = (c) => {
+    const s = c / 255
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+  }
+  return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b)
+}
+
+function contrastRatio(rgbA, rgbB) {
+  const l1 = relativeLuminance(rgbA)
+  const l2 = relativeLuminance(rgbB)
+  const lighter = Math.max(l1, l2)
+  const darker = Math.min(l1, l2)
+  return (lighter + 0.05) / (darker + 0.05)
+}
+
+function loadClientBundleModules() {
+  const clientJs = readFileSync(join(root, 'lib', 'client.js'), 'utf8')
+  const jsx = (type, props) => ({ type, props: props ?? {} })
+  const Fragment = Symbol('Fragment')
+  const captured = { loader: null }
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(entry) {
+          captured.loader = entry
+        },
+      },
+      matchMedia: () => ({
+        matches: false,
+        addEventListener() {},
+        removeEventListener() {},
+      }),
+    },
+    console,
+    URLSearchParams,
+    location: { search: '' },
+  }
+  // Expose internal __modules map from the bundle so we can test individual client components directly.
+  const instrumented = clientJs.replace(
+    'return module.exports; } });',
+    'return { exports: module.exports, localRequire: __localRequire }; } });',
+  )
+  vm.runInNewContext(instrumented, sandbox)
+  assert.ok(captured.loader, 'client bundle must register with __ModuleLoader__')
+  const mockRequire = (id) => {
+    if (id === 'react') {
+      return {
+        useCallback: (fn) => fn,
+        useEffect: () => {},
+        useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+        useSyncExternalStore: (_sub, getSnap) => getSnap(),
+      }
+    }
+    if (id === 'react/jsx-runtime') {
+      return { jsx, jsxs: jsx, Fragment }
+    }
+    if (id === '@deepseek-ai/dsh-client-ui-primitives') {
+      return {
+        IconGlobeOutlineRegular: (props) => jsx('svg', { 'data-icon': 'globe', ...props }),
+      }
+    }
+    return {}
+  }
+  return captured.loader.factory(mockRequire)
+}
+
+function renderTree(node) {
+  if (node == null || typeof node === 'boolean') return null
+  if (Array.isArray(node)) return node.map(renderTree).filter((x) => x != null)
+  if (typeof node !== 'object') return node
+  if (typeof node.type === 'function') {
+    return renderTree(node.type(node.props))
+  }
+  const { children, ...rest } = node.props ?? {}
+  return {
+    type: node.type,
+    props: rest,
+    children: children === undefined ? [] : (Array.isArray(children) ? children : [children]).flatMap((c) => {
+      const r = renderTree(c)
+      return r == null ? [] : (Array.isArray(r) ? r : [r])
+    }),
+  }
+}
+
+function findAll(tree, predicate, out = []) {
+  if (!tree || typeof tree !== 'object') return out
+  if (predicate(tree)) out.push(tree)
+  for (const child of tree.children ?? []) findAll(child, predicate, out)
+  return out
+}
+
+test('WCAG 2.2 AA contrast ratios pass for all light/dark accessibility tokens and static fallbacks', () => {
+  const white = parseHex('#ffffff')
+  const darkSurface = parseHex('#181b20')
+  const codeBg = parseHex('#f9fafb')
+  const lightTintAmber = compositeOver([217, 119, 6, 0.12], '#ffffff')
+  const lightLayer3 = compositeOver([0, 0, 0, 0.03], '#ffffff')
+  const lightOkTint = compositeOver([30, 115, 70, 0.1], '#ffffff')
+
+  // Light tokens
+  assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.accent), white) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.accent), codeBg) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.accentSolid), white) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.ok), white) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.ok), lightOkTint) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.warn), white) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.warn), lightTintAmber) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.danger), white) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.dangerSolid), white) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.labelTertiary), white) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.labelTertiary), lightLayer3) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.labelTertiary), codeBg) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.focusRing), white) >= 3.0)
+
+  // Dark tokens
+  assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.accent), darkSurface) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.accentSolid), white) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.ok), darkSurface) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.warn), darkSurface) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.danger), darkSurface) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.dangerSolid), white) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.labelTertiary), darkSurface) >= 4.5)
+  assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.focusRing), darkSurface) >= 3.0)
+
+  // PWA touch-gestures reset button: rgba(47, 85, 198, 0.96) with #fff text on light and dark pages
+  const touchGestures = readFileSync(join(root, 'pwa', 'touch-gestures.js'), 'utf8')
+  const bgMatch = touchGestures.match(/background:\s*rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)/)
+  assert.ok(bgMatch, 'pwa/touch-gestures.js must declare rgba background on reset button')
+  const rgba = [Number(bgMatch[1]), Number(bgMatch[2]), Number(bgMatch[3]), Number(bgMatch[4])]
+  assert.ok(contrastRatio(compositeOver(rgba, '#ffffff'), white) >= 4.5)
+  assert.ok(contrastRatio(compositeOver(rgba, '#151517'), white) >= 4.5)
+  // Guardrail: native two-finger pinch-zoom must remain intercepted
+  assert.match(touchGestures, /if \(e\.touches\.length !== 2 \|\| pinchStartDist == null\) return\s+e\.preventDefault\(\)/)
+
+  // PWA offline.html light and dark --zb-muted
+  const offlineHtml = readFileSync(join(root, 'pwa', 'offline.html'), 'utf8')
+  const mutedMatches = [...offlineHtml.matchAll(/--zb-muted:\s*(#[0-9a-fA-F]{3,6})/g)].map((m) => m[1])
+  assert.equal(mutedMatches.length, 2, 'offline.html should define light and dark --zb-muted')
+  assert.ok(contrastRatio(parseHex(mutedMatches[0]), white) >= 4.5)
+  assert.ok(contrastRatio(parseHex(mutedMatches[1]), parseHex('#151517')) >= 4.5)
+
+  // Gateway --control-border on --surface (light and dark >= 3.0:1 non-text contrast)
+  const gatewayCss = readFileSync(join(root, 'gateway-server', 'src', 'web', 'styles', 'global.css'), 'utf8')
+  const controlBorders = [...gatewayCss.matchAll(/--control-border:\s*(#[0-9a-fA-F]{6})/g)].map((m) => m[1])
+  assert.equal(controlBorders.length, 2)
+  assert.ok(contrastRatio(parseHex(controlBorders[0]), white) >= 3.0)
+  assert.ok(contrastRatio(parseHex(controlBorders[1]), darkSurface) >= 3.0)
+  assert.match(gatewayCss, /\.preset-chip\s*\{[^}]*border:\s*1px solid var\(--control-border\)/)
+  assert.match(gatewayCss, /\.tls-file-input::file-selector-button\s*\{[^}]*border:\s*1px solid var\(--control-border\)/)
+
+  // Client stylesheets route fallbacks through --zr-* tokens
+  const onboardingSrc = readFileSync(join(root, 'src', 'client', 'DesktopOnboardingPill.tsx'), 'utf8')
+  assert.match(onboardingSrc, /var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent-solid,\s*#2f55c6\)\)/)
+  assert.match(HOME_CSS, /var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger-solid,\s*#c23b3b\)\)/)
+  assert.match(INFO_CSS, /var\(--dsw-alias-label-tertiary,\s*var\(--zr-label-tertiary,\s*#595f6b\)\)/)
+  assert.match(INFO_CSS, /var\(--dsw-alias-state-warn-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(SETTINGS_CSS, /var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(SETTINGS_CSS, /var\(--dsw-alias-state-success-primary,\s*var\(--zr-ok,\s*#1e7346\)\)/)
+  assert.match(REMOTE_STATUS_CSS, /var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)/)
+  assert.match(REMOTE_STATUS_CSS, /var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(REMOTE_SHARE_CSS, /var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)/)
+})
+
+test('compiled client bundle: RemoteStatusIcon, RemoteHeaderIcon, and DEFAULT_SHARE_THEME render distinct badge shapes, aria-pressed, and accessible colors', () => {
+  const { localRequire } = loadClientBundleModules()
+  const { RemoteStatusIcon } = localRequire('./client/RemoteStatusIcon.js')
+  const { RemoteHeaderIcon } = localRequire('./client/RemoteHeaderIcon.js')
+  const { DEFAULT_SHARE_THEME } = localRequire('./client/share/share-card.js')
+
+  // share-card DEFAULT_SHARE_THEME uses verified light tokens without duplicating hex literals
+  assert.equal(DEFAULT_SHARE_THEME.textTertiary, A11Y_LIGHT_COLORS.labelTertiary)
+  assert.equal(DEFAULT_SHARE_THEME.accent, A11Y_LIGHT_COLORS.accent)
+
+  const t = (key) => key
+  const virtualId = 'zr~abcd1234~sess1'
+  const statusCases = [
+    { state: 'online', versionMismatch: false, expectedState: 'online', expectedShape: 'dot', expectedTag: 'circle' },
+    { state: 'offline', versionMismatch: false, expectedState: 'offline', expectedShape: 'slash', expectedTag: 'line' },
+    { state: 'revoked', versionMismatch: false, expectedState: 'revoked', expectedShape: 'slash', expectedTag: 'line' },
+    { state: 'unpaired', versionMismatch: false, expectedState: 'unpaired', expectedShape: 'slash', expectedTag: 'line' },
+    { state: 'online', versionMismatch: true, expectedState: 'mismatch', expectedShape: 'warning', expectedTag: 'path' },
+  ]
+  for (const { state, versionMismatch, expectedState, expectedShape, expectedTag } of statusCases) {
+    const serverEntry = { state, versionMismatch, serverName: 'srv1', bridgedPlugins: [] }
+    const store = {
+      subscribe: () => () => {},
+      getSnapshot: () => ({
+        ready: true,
+        view: {
+          state,
+          versionMismatch,
+          serverName: 'srv1',
+          closed: {},
+          bridgedPlugins: [],
+          servers: { abcd1234: serverEntry },
+          hasServersMap: true,
+          asOf: Date.now(),
+        },
+      }),
+      unshare: async () => ({ ok: true }),
+    }
+    const tree = renderTree(RemoteStatusIcon({ sessionId: virtualId, status: store, t }))
+    assert.equal(tree.type, 'button')
+    assert.equal(tree.props['data-state'], expectedState)
+    const badgeSvgs = findAll(tree, (n) => n.type === 'svg' && n.props['data-badge-shape'] !== undefined)
+    assert.equal(badgeSvgs.length, 1, `status ${expectedState} must render one badge SVG`)
+    assert.equal(badgeSvgs[0].props['data-badge-shape'], expectedShape)
+    assert.equal(badgeSvgs[0].props['aria-hidden'], 'true')
+    const primitives = findAll(badgeSvgs[0], (n) => n.type === expectedTag && n.props.className !== 'zr-badge-knockout')
+    assert.ok(primitives.length >= 1, `status ${expectedState} badge must include <${expectedTag}>`)
+  }
+
+  const shareCases = [
+    { entry: undefined, expectedState: 'off', expectedPressed: false, expectedShape: null },
+    { entry: { sessionId: 'local-1', viewers: 0, busy: false, idleRemainingMs: 60_000 }, expectedState: 'on', expectedPressed: true, expectedShape: 'check' },
+    { entry: { sessionId: 'local-1', viewers: 2, busy: false, idleRemainingMs: 60_000 }, expectedState: 'watched', expectedPressed: true, expectedShape: 'dot' },
+  ]
+  for (const { entry, expectedState, expectedPressed, expectedShape } of shareCases) {
+    const shares = {
+      subscribe: () => () => {},
+      getSnapshot: () => ({
+        ready: true,
+        role: 'host',
+        entries: entry ? [entry] : [],
+      }),
+      share: async () => ({ ok: true }),
+      unshare: async () => ({ ok: true }),
+    }
+    const tree = renderTree(
+      RemoteHeaderIcon({
+        sessionId: 'local-1',
+        shares,
+        useSessions: (selector) => selector({ byId: { 'local-1': { origin: 'user' } } }),
+        t,
+      }),
+    )
+    assert.equal(tree.type, 'button')
+    assert.equal(tree.props['data-state'], expectedState)
+    assert.equal(tree.props['aria-pressed'], expectedPressed)
+    const badgeSvgs = findAll(tree, (n) => n.type === 'svg' && n.props['data-badge-shape'] !== undefined)
+    if (expectedShape === null) {
+      assert.equal(badgeSvgs.length, 0, 'off state must render unbadged globe')
+    } else {
+      assert.equal(badgeSvgs.length, 1, `share state ${expectedState} must render one badge SVG`)
+      assert.equal(badgeSvgs[0].props['data-badge-shape'], expectedShape)
+      assert.equal(badgeSvgs[0].props['aria-hidden'], 'true')
+      if (expectedState === 'watched') {
+        assert.equal(badgeSvgs[0].props['data-tone'], 'ok')
+      }
+    }
+  }
+})
+
+test('focus-visible rules are strictly scoped to Zen Remote selectors and forced-colors + modal tabIndex invariants hold', () => {
+  // A11Y_TOKENS_CSS must NEVER define a global :focus-visible selector that overrides host desktop focus rings
+  const focusSelectors = [...A11Y_TOKENS_CSS.matchAll(/([^{}@]+:focus-visible[^{}]*)\{/g)]
+    .flatMap((m) => m[1].split(','))
+    .map((s) => s.trim())
+    .filter(Boolean)
+  assert.ok(focusSelectors.length > 0, 'A11Y_TOKENS_CSS must include scoped :focus-visible rules')
+  for (const sel of focusSelectors) {
+    assert.ok(
+      sel.includes('.zr-') || sel.includes('[data-zen-remote'),
+      `A11Y_TOKENS_CSS focus-visible selector must be scoped to Zen Remote elements, got: ${sel}`,
+    )
+  }
+  assert.match(A11Y_TOKENS_CSS, /@media\s*\(forced-colors:\s*active\)[\s\S]*outline:\s*2px solid Highlight/)
+
+  // wizard-css.ts must not suppress focus with bare outline: none on .zr-wizard-input:focus
+  const wizardFocusBlock = WIZARD_CSS.match(/\[data-zen-remote="wizard"\]\s*\.zr-wizard-input:focus\s*\{([^}]*)\}/)
+  assert.ok(wizardFocusBlock)
+  assert.doesNotMatch(wizardFocusBlock[1], /outline:\s*none/)
+  assert.match(WIZARD_CSS, /\[data-zen-remote="wizard"\]\s*\.zr-wizard-input:focus-visible\s*\{[^}]*outline:\s*2px solid/)
+  assert.match(WIZARD_CSS, /@media\s*\(forced-colors:\s*active\)[\s\S]*\.zr-wizard-input:focus-visible[\s\S]*outline:\s*2px solid Highlight/)
+
+  // gateway global.css .modal must not have outline: none and must provide :focus-visible + forced-colors
+  const gatewayCss = readFileSync(join(root, 'gateway-server', 'src', 'web', 'styles', 'global.css'), 'utf8')
+  const modalBlock = gatewayCss.match(/\.modal\s*\{([^}]*)\}/)
+  assert.ok(modalBlock)
+  assert.doesNotMatch(modalBlock[1], /outline:\s*none/)
+  assert.match(gatewayCss, /\.modal:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--accent\)/)
+  assert.match(gatewayCss, /@media\s*\(forced-colors:\s*active\)[\s\S]*\.modal:focus-visible[\s\S]*outline:\s*2px solid Highlight/)
+
+  // gateway Modal.tsx <dialog> must carry tabIndex={-1}
+  const modalTsx = readFileSync(join(root, 'gateway-server', 'src', 'web', 'components', 'Modal.tsx'), 'utf8')
+  assert.match(modalTsx, /<dialog[\s\S]*tabIndex=\{-1\}/)
+  assert.match(modalTsx, /if \(!dialog\.contains\(document\.activeElement\)\)\s*\{\s*dialog\.focus\(\)/)
+})

@@ -140,7 +140,7 @@ export const DESKTOP_ONBOARDING_CSS = `
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  background: var(--dsw-alias-state-business-primary, #4f6ef7);
+  background: var(--dsw-alias-state-business-primary, var(--zr-accent-solid, #2f55c6));
   color: #ffffff;
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-btn {
