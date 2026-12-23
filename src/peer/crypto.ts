@@ -15,9 +15,23 @@ import {
 import type { KeyObject } from 'node:crypto'
 
 import { requireNetworkId } from './invite.js'
+import {
+  buildGatewayAuthMessage,
+  buildGatewayLeaveMessage,
+  buildJoinKeyProofMessage,
+  deriveNodeIdFromPublicKey,
+  ed25519PublicFromRaw,
+  LOWER_HEX_PATTERN,
+  NODE_ID_PATTERN,
+  verifySelfCertifyingNodeId,
+} from '../shared/peer-crypto-core.js'
+import type {
+  GatewayAuthMessageParams,
+  GatewayLeaveMessageParams,
+  JoinKeyProofMessageParams,
+} from '../shared/peer-crypto-core.js'
 
-const LOWER_HEX = /^[0-9a-f]+$/
-const NODE_ID_PATTERN = /^[0-9a-f]{8}$/
+const LOWER_HEX = LOWER_HEX_PATTERN
 
 function requireHex(value: unknown, bytes: number, name: string): string {
   if (typeof value !== 'string' || value.length !== bytes * 2 || !LOWER_HEX.test(value.toLowerCase())) {
@@ -28,13 +42,6 @@ function requireHex(value: unknown, bytes: number, name: string): string {
 
 function requireNodeId(value: unknown, name: string): string {
   return requireHex(value, 4, name)
-}
-
-function requireChallengeHex(value: unknown, name: string): string {
-  if (typeof value !== 'string' || value.length === 0 || value.length % 2 !== 0 || !LOWER_HEX.test(value.toLowerCase())) {
-    throw new TypeError(`${name} must be a non-empty even-length hex string`)
-  }
-  return value.toLowerCase()
 }
 
 function requireTimestamp(value: unknown, name: string): number {
@@ -56,15 +63,6 @@ export interface PeerIdentityKeyPair {
   publicKeyHex: string
   privateKeyHex: string
   nodeId: string
-}
-
-function ed25519PublicFromRaw(publicKeyHex: string): KeyObject {
-  // JWK round-trip is the only raw↔KeyObject path node:crypto offers for
-  // OKP keys; `x` is the 32-byte raw public key in base64url.
-  return createPublicKey({
-    key: { kty: 'OKP', crv: 'Ed25519', x: rawKeyBytes(publicKeyHex).toString('base64url') },
-    format: 'jwk',
-  })
 }
 
 function ed25519PrivateFromRaw(publicKeyHex: string, privateKeyHex: string): KeyObject {
@@ -113,28 +111,7 @@ export function generatePeerIdentity(): PeerIdentityKeyPair {
   return { publicKeyHex, privateKeyHex, nodeId: deriveNodeIdFromPublicKey(publicKeyHex) }
 }
 
-/**
- * The self-certifying nodeId for one raw 32-byte public key:
- * `sha256(key bytes)` truncated to 8 lowercase hex chars (32 bits).
- */
-export function deriveNodeIdFromPublicKey(publicKeyHex: string): string {
-  const raw = requireHex(publicKeyHex, 32, 'publicKeyHex')
-  return createHash('sha256').update(Buffer.from(raw, 'hex')).digest('hex').slice(0, 8)
-}
-
-/**
- * True iff `nodeId` is a well-formed 8-hex id AND is exactly the hash of
- * `publicKeyHex` — the whole PKI of the peer network in one line.
- */
-export function verifySelfCertifyingNodeId(nodeId: string, publicKeyHex: string): boolean {
-  if (typeof nodeId !== 'string' || !NODE_ID_PATTERN.test(nodeId)) return false
-  if (typeof publicKeyHex !== 'string') return false
-  try {
-    return deriveNodeIdFromPublicKey(publicKeyHex) === nodeId
-  } catch {
-    return false
-  }
-}
+export { deriveNodeIdFromPublicKey, verifySelfCertifyingNodeId }
 
 export {
   assembleInviteUri,
@@ -148,25 +125,8 @@ export {
 } from './invite.js'
 export type { AssembleInviteErrorCode, ParsedGatewayJoinInput, ParsedInviteUri } from './invite.js'
 
-const GATEWAY_AUTH_DOMAIN = 'zr-gw-auth-v1'
-const GATEWAY_LEAVE_DOMAIN = 'zr-gw-leave-v1'
-const JOIN_PROOF_DOMAIN = 'zr-join-v1'
-
-interface GatewayChallengeMessageParams {
-  networkId: string
-  nodeId: string
-  challengeHex: string
-  timestamp: number
-  runtimeId?: string
-}
-
-function gatewayAuthMessage(params: GatewayChallengeMessageParams): Buffer {
-  const networkId = requireNetworkId(params.networkId, 'networkId')
-  const nodeId = requireHex(params.nodeId, 4, 'nodeId')
-  const challengeHex = requireChallengeHex(params.challengeHex, 'challengeHex')
-  const timestamp = requireTimestamp(params.timestamp, 'timestamp')
-  const runtime = params.runtimeId === undefined ? '' : `|${requireHex(params.runtimeId, 16, 'runtimeId')}`
-  return Buffer.from(`${GATEWAY_AUTH_DOMAIN}|${networkId}|${nodeId}|${challengeHex}|${timestamp}${runtime}`, 'utf8')
+export function gatewayAuthMessage(params: GatewayAuthMessageParams): Buffer {
+  return buildGatewayAuthMessage(params)
 }
 
 export function signGatewayChallenge(params: {
@@ -214,11 +174,8 @@ export function verifyGatewayChallenge(params: {
   }
 }
 
-export function gatewayLeaveMessage(params: { networkId: string; nodeId: string; timestamp: number }): Buffer {
-  const networkId = requireNetworkId(params.networkId, 'networkId')
-  const nodeId = requireHex(params.nodeId, 4, 'nodeId')
-  const timestamp = requireTimestamp(params.timestamp, 'timestamp')
-  return Buffer.from(`${GATEWAY_LEAVE_DOMAIN}|${networkId}|${nodeId}|${timestamp}`, 'utf8')
+export function gatewayLeaveMessage(params: GatewayLeaveMessageParams): Buffer {
+  return buildGatewayLeaveMessage(params)
 }
 
 export function signGatewayLeave(params: {
@@ -236,11 +193,8 @@ export function signGatewayLeave(params: {
   return sign(null, message, privateKey).toString('hex')
 }
 
-function joinKeyProofMessage(params: { networkId: string; nodeId: string; challengeHex: string }): Buffer {
-  const networkId = requireNetworkId(params.networkId, 'networkId')
-  const nodeId = requireHex(params.nodeId, 4, 'nodeId')
-  const challengeHex = requireChallengeHex(params.challengeHex, 'challengeHex')
-  return Buffer.from(`${JOIN_PROOF_DOMAIN}|${networkId}|${nodeId}|${challengeHex}`, 'utf8')
+export function joinKeyProofMessage(params: JoinKeyProofMessageParams): Buffer {
+  return buildJoinKeyProofMessage(params)
 }
 
 export function computeJoinKeyProof(params: {

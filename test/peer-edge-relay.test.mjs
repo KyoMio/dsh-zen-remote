@@ -926,8 +926,14 @@ async function loadRealRelayAuthority(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-relay-authority-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }))
-  for (const name of ['peer-crypto', 'relay-ticket', 'relay-authority']) {
-    const source = fs.readFileSync(path.join(root, 'gateway-server', 'src', 'peer-hub', `${name}.ts`), 'utf8')
+  const files = [
+    'shared/peer-crypto-core',
+    'peer-hub/peer-crypto',
+    'peer-hub/relay-ticket',
+    'peer-hub/relay-authority',
+  ]
+  for (const rel of files) {
+    const source = fs.readFileSync(path.join(root, 'gateway-server', 'src', `${rel}.ts`), 'utf8')
     const output = ts.transpileModule(source, {
       compilerOptions: {
         target: ts.ScriptTarget.ES2022,
@@ -935,10 +941,12 @@ async function loadRealRelayAuthority(t) {
         verbatimModuleSyntax: true,
       },
     }).outputText
-    fs.writeFileSync(path.join(dir, `${name}.js`), output)
+    const outPath = path.join(dir, `${rel}.js`)
+    fs.mkdirSync(path.dirname(outPath), { recursive: true })
+    fs.writeFileSync(outPath, output)
   }
-  const authorityModule = await import(pathToFileURL(path.join(dir, 'relay-authority.js')).href)
-  const ticketModule = await import(pathToFileURL(path.join(dir, 'relay-ticket.js')).href)
+  const authorityModule = await import(pathToFileURL(path.join(dir, 'peer-hub', 'relay-authority.js')).href)
+  const ticketModule = await import(pathToFileURL(path.join(dir, 'peer-hub', 'relay-ticket.js')).href)
   return { RelayAuthority: authorityModule.RelayAuthority, RelayTicketSigner: ticketModule.RelayTicketSigner }
 }
 

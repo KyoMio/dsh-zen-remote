@@ -2247,8 +2247,9 @@ describe('Review R2-R4 Regressions: Authoritative Public URL, Dual-Port Isolatio
         }
         if (id.startsWith('.')) {
           const resolved = path.resolve(path.dirname(absPath), id);
-          for (const ext of ['.tsx', '.ts', '.js']) {
-            if (fs.existsSync(resolved + ext)) return loadTsx(resolved + ext);
+          const base = resolved.replace(/\.js$/, '');
+          for (const candidate of [resolved, `${base}.tsx`, `${base}.ts`, `${base}.js`]) {
+            if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return loadTsx(candidate);
           }
         }
         return localReq(id);
