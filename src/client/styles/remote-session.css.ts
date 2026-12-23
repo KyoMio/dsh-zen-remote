@@ -231,7 +231,7 @@ html[data-zr-remote-session="1"] .zr-download-action[data-phase="error"],
 html[data-zr-via-gateway="1"] .zr-download-action[data-phase="error"] {
   color: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
   border-color: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
-  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 8%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 3%, transparent);
 }
 html[data-zr-remote-session="1"] .zr-download-action[data-phase="ready"],
 html[data-zr-via-gateway="1"] .zr-download-action[data-phase="ready"] {

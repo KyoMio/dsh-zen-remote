@@ -3,7 +3,12 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import vm from 'node:vm'
+import {
+  findAll,
+  loadClientBundleInContext,
+  makeJsxRuntime,
+  renderTree,
+} from './helpers/client-bundle-harness.mjs'
 
 import {
   A11Y_DARK_COLORS,
@@ -63,79 +68,31 @@ function contrastRatio(rgbA, rgbB) {
 }
 
 function loadClientBundleModules() {
-  const clientJs = readFileSync(join(root, 'lib', 'client.js'), 'utf8')
-  const jsx = (type, props) => ({ type, props: props ?? {} })
-  const Fragment = Symbol('Fragment')
-  const captured = { loader: null }
-  const sandbox = {
-    window: {
-      __ModuleLoader__: {
-        load(entry) {
-          captured.loader = entry
-        },
+  const jsxRuntime = makeJsxRuntime({ defaultProps: {} })
+  return loadClientBundleInContext({
+    sandbox: {
+      window: {
+        matchMedia: () => ({
+          matches: false,
+          addEventListener() {},
+          removeEventListener() {},
+        }),
       },
-      matchMedia: () => ({
-        matches: false,
-        addEventListener() {},
-        removeEventListener() {},
-      }),
+      location: { search: '' },
     },
-    console,
-    URLSearchParams,
-    location: { search: '' },
-  }
-  // Expose internal __modules map from the bundle so we can test individual client components directly.
-  const instrumented = clientJs.replace(
-    'return module.exports; } });',
-    'return { exports: module.exports, localRequire: __localRequire }; } });',
-  )
-  vm.runInNewContext(instrumented, sandbox)
-  assert.ok(captured.loader, 'client bundle must register with __ModuleLoader__')
-  const mockRequire = (id) => {
-    if (id === 'react') {
-      return {
+    stubs: {
+      react: {
         useCallback: (fn) => fn,
         useEffect: () => {},
         useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
         useSyncExternalStore: (_sub, getSnap) => getSnap(),
-      }
-    }
-    if (id === 'react/jsx-runtime') {
-      return { jsx, jsxs: jsx, Fragment }
-    }
-    if (id === '@deepseek-ai/dsh-client-ui-primitives') {
-      return {
-        IconGlobeOutlineRegular: (props) => jsx('svg', { 'data-icon': 'globe', ...props }),
-      }
-    }
-    return {}
-  }
-  return captured.loader.factory(mockRequire)
-}
-
-function renderTree(node) {
-  if (node == null || typeof node === 'boolean') return null
-  if (Array.isArray(node)) return node.map(renderTree).filter((x) => x != null)
-  if (typeof node !== 'object') return node
-  if (typeof node.type === 'function') {
-    return renderTree(node.type(node.props))
-  }
-  const { children, ...rest } = node.props ?? {}
-  return {
-    type: node.type,
-    props: rest,
-    children: children === undefined ? [] : (Array.isArray(children) ? children : [children]).flatMap((c) => {
-      const r = renderTree(c)
-      return r == null ? [] : (Array.isArray(r) ? r : [r])
-    }),
-  }
-}
-
-function findAll(tree, predicate, out = []) {
-  if (!tree || typeof tree !== 'object') return out
-  if (predicate(tree)) out.push(tree)
-  for (const child of tree.children ?? []) findAll(child, predicate, out)
-  return out
+      },
+      'react/jsx-runtime': jsxRuntime,
+      '@deepseek-ai/dsh-client-ui-primitives': {
+        IconGlobeOutlineRegular: (props) => jsxRuntime.jsx('svg', { 'data-icon': 'globe', ...props }),
+      },
+    },
+  })
 }
 
 test('WCAG 2.2 AA contrast ratios pass for all light/dark accessibility tokens and static fallbacks', () => {
@@ -476,7 +433,9 @@ test('all six client CSS modules route fallbacks through --zr-* tokens and meet 
   assert.match(downloadSection, /color:\s*var\(--dsw-alias-label-secondary,\s*var\(--zr-label-secondary,\s*#4d5664\)\)/)
   assert.match(downloadSection, /outline:\s*2px solid var\(--dsw-focus-ring-color,\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-focus-ring,\s*#2f55c6\)\)\)/)
   assert.match(downloadSection, /color:\s*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
-  assert.match(downloadSection, /background:\s*color-mix\(in srgb,\s*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)\s*8%,\s*transparent\)/)
+  const errorTint = downloadSection.match(/background:\s*color-mix\(in srgb,\s*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)\s*(\d+)%,\s*transparent\)/)
+  assert.ok(errorTint, 'download error background must use the error color token')
+  const errorAlpha = Number(errorTint[1]) / 100
   assert.match(downloadSection, /color:\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)/)
   assert.match(downloadSection, /background:\s*color-mix\(in srgb,\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)\s*10%,\s*transparent\)/)
   assert.match(downloadSection, /background:\s*color-mix\(in srgb,\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)\s*16%,\s*transparent\)/)
@@ -551,6 +510,10 @@ test('all six client CSS modules route fallbacks through --zr-* tokens and meet 
     assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.labelSecondary), bg) >= 4.5, `light labelSecondary on ${surface}`)
     assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.labelTertiary), bg) >= 4.5, `light labelTertiary on ${surface}`)
     assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.danger), bg) >= 4.5, `light danger on ${surface}`)
+    assert.ok(
+      contrastRatio(parseHex(A11Y_LIGHT_COLORS.danger), mixHexOverSurface(A11Y_LIGHT_COLORS.danger, errorAlpha, surface)) >= 4.5,
+      `light download error on tinted ${surface}`,
+    )
     assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.warn), bg) >= 4.5, `light warn on ${surface}`)
     assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.ok), bg) >= 4.5, `light ok on ${surface}`)
     assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.accent), bg) >= 4.5, `light accent on ${surface}`)
@@ -567,10 +530,6 @@ test('all six client CSS modules route fallbacks through --zr-* tokens and meet 
       `light offline dot at 0.72 opacity on ${surface} must be >= 3.0:1`,
     )
   }
-  assert.ok(
-    contrastRatio(parseHex(A11Y_LIGHT_COLORS.danger), mixHexOverSurface(A11Y_LIGHT_COLORS.danger, 0.08, A11Y_LIGHT_COLORS.surfaceCard)) >= 4.5,
-    'light danger 8% mix on card surface',
-  )
   for (const surface of [A11Y_LIGHT_COLORS.surfaceCard, A11Y_LIGHT_COLORS.surfaceBg]) {
     assert.ok(
       contrastRatio(parseHex(A11Y_LIGHT_COLORS.focusRing), parseHex(surface)) >= 6.0,
@@ -583,6 +542,10 @@ test('all six client CSS modules route fallbacks through --zr-* tokens and meet 
     assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.labelSecondary), bg) >= 4.5, `dark labelSecondary on ${surface}`)
     assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.labelTertiary), bg) >= 4.5, `dark labelTertiary on ${surface}`)
     assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.danger), bg) >= 4.5, `dark danger on ${surface}`)
+    assert.ok(
+      contrastRatio(parseHex(A11Y_DARK_COLORS.danger), mixHexOverSurface(A11Y_DARK_COLORS.danger, errorAlpha, surface)) >= 4.5,
+      `dark download error on tinted ${surface}`,
+    )
     assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.warn), bg) >= 4.5, `dark warn on ${surface}`)
     assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.ok), bg) >= 4.5, `dark ok on ${surface}`)
     assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.accent), bg) >= 4.5, `dark accent on ${surface}`)
@@ -604,8 +567,4 @@ test('all six client CSS modules route fallbacks through --zr-* tokens and meet 
       `dark focusRing on ${surface} must be >= 6.0:1`,
     )
   }
-  assert.ok(
-    contrastRatio(parseHex(A11Y_DARK_COLORS.danger), mixHexOverSurface(A11Y_DARK_COLORS.danger, 0.08, A11Y_DARK_COLORS.surfaceCard)) >= 4.5,
-    'dark danger 8% mix on card surface',
-  )
 })
