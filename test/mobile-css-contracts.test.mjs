@@ -1333,3 +1333,108 @@ test('aionui explorer, preview drawer, and fullscreen preview reserve --mnav-sab
   assert.match(fullscreen, /padding-top:\s*var\(--mnav-sat\)\s*!important;/)
   assert.match(fullscreen, /padding-bottom:\s*var\(--mnav-sab\)\s*!important;/)
 })
+
+test('mobile session header wraps viewrow and activity pills in a shared flex header-subrow without overlap', () => {
+  const headerSrc = fs.readFileSync(
+    path.join(import.meta.dirname, '..', 'src', 'client', 'MobileSessionHeader.tsx'),
+    'utf8',
+  )
+  assert.match(
+    headerSrc,
+    /<div\s+data-mobile-nav="header-subrow">[\s\S]*?data-mobile-nav="header-viewrow"[\s\S]*?data-mobile-nav="header-activity"[\s\S]*?<\/div>/,
+    'MobileSessionHeader must wrap header-viewrow and header-activity in header-subrow',
+  )
+
+  const phoneStart = HEADER_CSS.indexOf('@media (max-width: 767px)')
+  assert.ok(phoneStart > 0)
+  const globalPrefix = HEADER_CSS.slice(0, phoneStart)
+  const phoneBlock = HEADER_CSS.slice(phoneStart)
+
+  assert.match(
+    globalPrefix,
+    /\[data-mobile-nav="header-subrow"\][\s\S]*?\{\s*display:\s*none;\s*\}/,
+    'header-subrow must stay hidden on desktop/tablet',
+  )
+
+  const slotReshow = ruleBody(
+    phoneBlock,
+    '[data-slot="conversation.header"] header [data-slot="conversation.session.header.actions"] [data-mobile-nav="header-subrow"]',
+    'HEADER_CSS <=767px header-subrow slot re-show',
+  )
+  assert.match(slotReshow, /display:\s*flex\s*!important;/)
+
+  const subrow = ruleBody(phoneBlock, '[data-mobile-nav="header-subrow"]', 'HEADER_CSS <=767px header-subrow')
+  assert.match(subrow, /position:\s*absolute;/)
+  assert.match(subrow, /left:\s*0;/)
+  assert.match(subrow, /right:\s*0;/)
+  assert.match(subrow, /top:\s*100%;/)
+  assert.match(subrow, /display:\s*flex;/)
+  assert.match(subrow, /align-items:\s*center;/)
+  assert.match(subrow, /gap:\s*6px;/)
+  assert.match(subrow, /height:\s*28px;/)
+  assert.match(subrow, /min-width:\s*0;/)
+  assert.doesNotMatch(subrow, /z-index:/)
+
+  const viewrow = ruleBody(phoneBlock, '[data-mobile-nav="header-viewrow"]', 'HEADER_CSS <=767px header-viewrow')
+  assert.doesNotMatch(viewrow, /position:\s*absolute/)
+  assert.match(viewrow, /flex:\s*1 1 auto;/)
+  assert.match(viewrow, /min-width:\s*0;/)
+  assert.match(viewrow, /justify-content:\s*center;/)
+  assert.match(viewrow, /height:\s*28px;/)
+
+  const viewrowLabel = ruleBody(
+    phoneBlock,
+    '[data-mobile-nav="header-viewrow-label"]',
+    'HEADER_CSS <=767px header-viewrow-label',
+  )
+  assert.match(viewrowLabel, /min-width:\s*0;/)
+  assert.match(viewrowLabel, /overflow:\s*hidden;/)
+  assert.match(viewrowLabel, /text-overflow:\s*ellipsis;/)
+  assert.match(viewrowLabel, /white-space:\s*nowrap;/)
+
+  const viewrowDots = ruleBody(
+    phoneBlock,
+    '[data-mobile-nav="header-viewrow-dots"]',
+    'HEADER_CSS <=767px header-viewrow-dots',
+  )
+  assert.match(viewrowDots, /flex-shrink:\s*0;/)
+
+  const activity = ruleBody(phoneBlock, '[data-mobile-nav="header-activity"]', 'HEADER_CSS <=767px header-activity')
+  assert.match(activity, /position:\s*relative;/)
+  assert.match(activity, /flex:\s*0 0 auto;/)
+  assert.match(activity, /margin-left:\s*auto;/)
+  assert.match(activity, /z-index:\s*1;/)
+  assert.doesNotMatch(activity, /position:\s*absolute/)
+})
+
+test('info-sheet stats and actions grids use minmax(0, 1fr), min-width: 0, and wrapping constraints', () => {
+  const infoPhoneBlocks = mediaBlocks(INFO_CSS, 'max-width:\\s*767px')
+  assert.ok(infoPhoneBlocks.length >= 1, 'INFO_CSS must have a @media (max-width: 767px) block')
+  const infoPhoneBody = infoPhoneBlocks.map((b) => b.body).join('\n')
+
+  const stats = ruleBody(infoPhoneBody, '[data-mobile-nav="info-stats"]', 'INFO_CSS <=767px info-stats')
+  assert.match(stats, /grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\);/)
+
+  const stat = ruleBody(infoPhoneBody, '[data-mobile-nav="info-stat"]', 'INFO_CSS <=767px info-stat')
+  assert.match(stat, /min-width:\s*0;/)
+
+  for (const name of ['info-stat-value', 'info-stat-label', 'info-stat-sub']) {
+    const rule = ruleBody(infoPhoneBody, `[data-mobile-nav="${name}"]`, `INFO_CSS <=767px ${name}`)
+    assert.match(rule, /max-width:\s*100%;/)
+    assert.match(rule, /overflow-wrap:\s*anywhere;/)
+  }
+
+  const actions = ruleBody(infoPhoneBody, '[data-mobile-nav="info-actions"]', 'INFO_CSS <=767px info-actions')
+  assert.match(actions, /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/)
+
+  const action = ruleBody(infoPhoneBody, '[data-mobile-nav="info-action"]', 'INFO_CSS <=767px info-action')
+  assert.match(action, /min-width:\s*0;/)
+  assert.match(action, /text-align:\s*center;/)
+  assert.match(action, /overflow-wrap:\s*anywhere;/)
+
+  const actionSvg = ruleBody(infoPhoneBody, '[data-mobile-nav="info-action"] svg', 'INFO_CSS <=767px info-action svg')
+  assert.match(actionSvg, /flex-shrink:\s*0;/)
+
+  const actionSpan = ruleBody(infoPhoneBody, '[data-mobile-nav="info-action"] span', 'INFO_CSS <=767px info-action span')
+  assert.match(actionSpan, /min-width:\s*0;/)
+})
