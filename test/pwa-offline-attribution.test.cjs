@@ -1216,3 +1216,184 @@ test('sw: offline navigation preserves stored hosted-meta lang in status success
     assert.equal(sim.elements.button.textContent, '重试', mode + ': Chinese retry button rendered')
   }
 })
+
+test('offline.html: hosted mode pauses polling when offline, aborts on offline event, guards visibilitychange, and resumes on online', async () => {
+  const statusUrl = 'https://status.example.test/status?routeId=hosted-offline-guard'
+
+  // 1. Starting offline in hosted mode schedules zero timers and performs zero fetches.
+  let coldCalls = 0
+  const coldOffline = runOfflineScript({
+    lang: 'en-US',
+    reason: 'desktop_offline',
+    hidden: false,
+    onLine: false,
+    AbortController,
+    meta: { reason: 'desktop_offline', state: 'desktop_offline', statusUrl },
+    fetch: async () => {
+      coldCalls += 1
+      return new Response(JSON.stringify({ ok: true, data: { state: 'ready' } }), { status: 200 })
+    }
+  })
+  assert.equal(coldOffline.pendingTimers.length, 0, 'offline hosted startup schedules zero poll timers')
+  assert.equal(coldCalls, 0, 'offline hosted startup performs zero fetch calls')
+
+  // Visibility toggle while offline must not start pollOnce() or probeOriginShell().
+  coldOffline.doc.hidden = true
+  coldOffline.doc.dispatch('visibilitychange')
+  coldOffline.doc.hidden = false
+  coldOffline.doc.dispatch('visibilitychange')
+  await new Promise((r) => setImmediate(r))
+  assert.equal(coldCalls, 0, 'visibilitychange while offline does not trigger hosted poll')
+  assert.equal(coldOffline.pendingTimers.length, 0, 'visibilitychange while offline schedules zero timers')
+
+  // 2. Dispatching offline while a hosted poll is in flight aborts it and clears timers;
+  //    late rejection from the aborted poll must not advance backoff or reschedule.
+  const signals = []
+  const urls = []
+  let releaseAbortedPoll
+  let readyOnNext = false
+  const live = runOfflineScript({
+    lang: 'en-US',
+    reason: 'desktop_offline',
+    hidden: false,
+    onLine: true,
+    storage: { dsh_offline_retry: '2' },
+    AbortController,
+    meta: { reason: 'desktop_offline', state: 'desktop_offline', statusUrl },
+    fetch: (url, init) => {
+      urls.push(String(url))
+      signals.push(init.signal)
+      if (urls.length === 1) {
+        return new Promise((_resolve, reject) => {
+          releaseAbortedPoll = () => reject(new Error('aborted'))
+        })
+      }
+      return Promise.resolve(new Response(JSON.stringify({
+        ok: true,
+        data: { state: readyOnNext ? 'ready' : 'desktop_offline' }
+      }), { status: 200 }))
+    }
+  })
+  assert.equal(live.pendingTimers.length, 1, 'online hosted startup schedules initial poll')
+  await live.runNextTimer()
+  assert.equal(urls.length, 1)
+  assert.equal(signals[0].aborted, false)
+
+  live.nav.onLine = false
+  live.win.dispatch('offline')
+  assert.equal(signals[0].aborted, true, 'offline event aborts in-flight hosted poll')
+  assert.equal(live.pendingTimers.length, 0, 'offline event clears pending poll timers')
+
+  // Late rejection after offline abort must not mutate backoff or reschedule.
+  releaseAbortedPoll()
+  await new Promise((r) => setImmediate(r))
+  assert.equal(live.store.dsh_offline_retry, '2', 'late rejection after offline abort does not advance backoff')
+  assert.equal(live.pendingTimers.length, 0, 'late rejection after offline abort does not reschedule')
+
+  // Visibility return while still offline does not poll or probe.
+  live.doc.hidden = true
+  live.doc.dispatch('visibilitychange')
+  live.doc.hidden = false
+  live.doc.dispatch('visibilitychange')
+  await new Promise((r) => setImmediate(r))
+  assert.equal(urls.length, 1, 'returning to foreground while offline does not poll')
+  assert.equal(live.pendingTimers.length, 0)
+
+  // Online while hidden resets backoff without polling immediately; returning to foreground polls.
+  live.doc.hidden = true
+  live.nav.onLine = true
+  live.win.dispatch('online')
+  await new Promise((r) => setImmediate(r))
+  assert.equal(Object.prototype.hasOwnProperty.call(live.store, 'dsh_offline_retry'), false, 'online resets stored backoff')
+  assert.equal(urls.length, 1, 'online while hidden defers polling until visible')
+
+  readyOnNext = true
+  live.doc.hidden = false
+  live.doc.dispatch('visibilitychange')
+  await new Promise((r) => setImmediate(r))
+  assert.equal(urls.length, 2, 'returning to foreground after online immediately polls')
+  assert.equal(live.reloads, 1, 'recovered hosted poll triggers reload')
+
+  // 3. Error callback and finalizeError do not trigger probeOriginShell or advance backoff when offline.
+  const errorUrls = []
+  let failCallCount = 0
+  let rejectThirdPoll
+  const errSim = runOfflineScript({
+    lang: 'en-US',
+    reason: 'edge_outage',
+    hidden: false,
+    onLine: true,
+    AbortController,
+    meta: { reason: 'edge_outage', state: 'edge_outage', statusUrl },
+    fetch: (url) => {
+      const u = String(url)
+      errorUrls.push(u)
+      failCallCount += 1
+      if (failCallCount <= 2) {
+        return Promise.reject(new Error('edge unreachable'))
+      }
+      if (failCallCount === 3) {
+        return new Promise((_resolve, reject) => {
+          rejectThirdPoll = () => reject(new Error('network lost'))
+        })
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ok: true, data: { state: 'ready' } }), { status: 200 }))
+    }
+  })
+  // First 2 failures happen while online -> consecutiveStatusErrors becomes 2, backoff becomes 2.
+  await errSim.runNextTimer()
+  await errSim.runNextTimer()
+  assert.equal(errorUrls.length, 2)
+  assert.equal(errSim.store.dsh_offline_retry, '2')
+
+  // 3rd poll starts online, then device goes offline before rejection settles.
+  await errSim.runNextTimer()
+  assert.equal(errorUrls.length, 3)
+  errSim.nav.onLine = false
+  rejectThirdPoll()
+  await new Promise((r) => setImmediate(r))
+  assert.equal(errorUrls.filter((u) => u.startsWith('/?zr_probe=')).length, 0, 'offline failure must not invoke probeOriginShell')
+  assert.equal(errSim.store.dsh_offline_retry, '2', 'offline failure must not advance backoff')
+  assert.equal(errSim.pendingTimers.length, 0, 'offline failure must not reschedule next poll')
+
+  // Online while visible immediately resets backoff and polls to recovery.
+  errSim.nav.onLine = true
+  errSim.win.dispatch('online')
+  await new Promise((r) => setImmediate(r))
+  assert.equal(errorUrls.length, 4, 'online event resumes hosted polling immediately')
+  assert.equal(errSim.reloads, 1, 'resumed hosted poll reloads when ready')
+
+  // 4. Going offline while probeOriginShell() is in flight prevents finalizeError from advancing backoff or rescheduling.
+  const probeGuardUrls = []
+  let rejectProbe
+  const probeGuardSim = runOfflineScript({
+    lang: 'en-US',
+    reason: 'edge_outage',
+    hidden: false,
+    onLine: true,
+    AbortController,
+    meta: { reason: 'edge_outage', state: 'edge_outage', statusUrl },
+    fetch: (url) => {
+      const u = String(url)
+      probeGuardUrls.push(u)
+      if (u.startsWith('/?zr_probe=')) {
+        return new Promise((_resolve, reject) => {
+          rejectProbe = () => reject(new Error('probe lost'))
+        })
+      }
+      return Promise.reject(new Error('edge unreachable'))
+    }
+  })
+  await probeGuardSim.runNextTimer()
+  await probeGuardSim.runNextTimer()
+  assert.equal(probeGuardSim.store.dsh_offline_retry, '2')
+  // 3rd status error triggers probeOriginShell() while online.
+  await probeGuardSim.runNextTimer()
+  assert.equal(probeGuardUrls.filter((u) => u.startsWith('/?zr_probe=')).length, 1)
+  // Device goes offline before probeOriginShell() resolves false into finalizeError().
+  probeGuardSim.nav.onLine = false
+  rejectProbe()
+  await new Promise((r) => setImmediate(r))
+  assert.equal(probeGuardSim.store.dsh_offline_retry, '2', 'finalizeError while offline must not advance backoff')
+  assert.equal(probeGuardSim.pendingTimers.length, 0, 'finalizeError while offline must not reschedule next poll')
+})
