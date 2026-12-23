@@ -3,15 +3,23 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import vm from 'node:vm'
+import {
+  findAll,
+  loadClientBundleInContext,
+  makeJsxRuntime,
+  renderTree,
+} from './helpers/client-bundle-harness.mjs'
 
 import {
   A11Y_DARK_COLORS,
   A11Y_LIGHT_COLORS,
   A11Y_TOKENS_CSS,
 } from '../src/client/styles/a11y-tokens.css.ts'
+import { HEADER_CSS } from '../src/client/styles/header.css.ts'
 import { HOME_CSS } from '../src/client/styles/home.css.ts'
 import { INFO_CSS } from '../src/client/styles/info.css.ts'
+import { REMOTE_SESSION_CSS } from '../src/client/styles/remote-session.css.ts'
+import { REMOTE_WORKSPACE_SIDEBAR_CSS } from '../src/client/styles/remote-workspace-sidebar.css.ts'
 import { SETTINGS_CSS } from '../src/client/settings/settings-css.ts'
 import { REMOTE_STATUS_CSS } from '../src/client/remote-status-css.ts'
 import { REMOTE_SHARE_CSS } from '../src/client/remote-share-css.ts'
@@ -60,79 +68,31 @@ function contrastRatio(rgbA, rgbB) {
 }
 
 function loadClientBundleModules() {
-  const clientJs = readFileSync(join(root, 'lib', 'client.js'), 'utf8')
-  const jsx = (type, props) => ({ type, props: props ?? {} })
-  const Fragment = Symbol('Fragment')
-  const captured = { loader: null }
-  const sandbox = {
-    window: {
-      __ModuleLoader__: {
-        load(entry) {
-          captured.loader = entry
-        },
+  const jsxRuntime = makeJsxRuntime({ defaultProps: {} })
+  return loadClientBundleInContext({
+    sandbox: {
+      window: {
+        matchMedia: () => ({
+          matches: false,
+          addEventListener() {},
+          removeEventListener() {},
+        }),
       },
-      matchMedia: () => ({
-        matches: false,
-        addEventListener() {},
-        removeEventListener() {},
-      }),
+      location: { search: '' },
     },
-    console,
-    URLSearchParams,
-    location: { search: '' },
-  }
-  // Expose internal __modules map from the bundle so we can test individual client components directly.
-  const instrumented = clientJs.replace(
-    'return module.exports; } });',
-    'return { exports: module.exports, localRequire: __localRequire }; } });',
-  )
-  vm.runInNewContext(instrumented, sandbox)
-  assert.ok(captured.loader, 'client bundle must register with __ModuleLoader__')
-  const mockRequire = (id) => {
-    if (id === 'react') {
-      return {
+    stubs: {
+      react: {
         useCallback: (fn) => fn,
         useEffect: () => {},
         useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
         useSyncExternalStore: (_sub, getSnap) => getSnap(),
-      }
-    }
-    if (id === 'react/jsx-runtime') {
-      return { jsx, jsxs: jsx, Fragment }
-    }
-    if (id === '@deepseek-ai/dsh-client-ui-primitives') {
-      return {
-        IconGlobeOutlineRegular: (props) => jsx('svg', { 'data-icon': 'globe', ...props }),
-      }
-    }
-    return {}
-  }
-  return captured.loader.factory(mockRequire)
-}
-
-function renderTree(node) {
-  if (node == null || typeof node === 'boolean') return null
-  if (Array.isArray(node)) return node.map(renderTree).filter((x) => x != null)
-  if (typeof node !== 'object') return node
-  if (typeof node.type === 'function') {
-    return renderTree(node.type(node.props))
-  }
-  const { children, ...rest } = node.props ?? {}
-  return {
-    type: node.type,
-    props: rest,
-    children: children === undefined ? [] : (Array.isArray(children) ? children : [children]).flatMap((c) => {
-      const r = renderTree(c)
-      return r == null ? [] : (Array.isArray(r) ? r : [r])
-    }),
-  }
-}
-
-function findAll(tree, predicate, out = []) {
-  if (!tree || typeof tree !== 'object') return out
-  if (predicate(tree)) out.push(tree)
-  for (const child of tree.children ?? []) findAll(child, predicate, out)
-  return out
+      },
+      'react/jsx-runtime': jsxRuntime,
+      '@deepseek-ai/dsh-client-ui-primitives': {
+        IconGlobeOutlineRegular: (props) => jsxRuntime.jsx('svg', { 'data-icon': 'globe', ...props }),
+      },
+    },
+  })
 }
 
 test('WCAG 2.2 AA contrast ratios pass for all light/dark accessibility tokens and static fallbacks', () => {
@@ -460,4 +420,182 @@ test('M7: forced-colors keeps badge glyph shapes distinguishable with system col
   const forcedBlock = A11Y_TOKENS_CSS.slice(A11Y_TOKENS_CSS.indexOf('@media (forced-colors: active)'))
   assert.match(forcedBlock, /\.zr-badge-icon-glyph,\s*\n\s*\.zr-badge-icon-glyph\[data-tone="ok"\]\s*\{[^}]*forced-color-adjust:\s*none;[^}]*color:\s*ButtonText/)
   assert.match(forcedBlock, /\.zr-badge-icon-glyph \.zr-badge-knockout\s*\{[^}]*fill:\s*ButtonFace;[^}]*stroke:\s*ButtonFace/)
+})
+
+test('six client stylesheets use the tested fallback palette and focus indicators', () => {
+  const mixHexOverSurface = (fgHex, alpha, surfaceHex) => {
+    const [r, g, b] = parseHex(fgHex)
+    return compositeOver([r, g, b, alpha], surfaceHex)
+  }
+
+  // 1. remote-session.css.ts: .zr-download-action default, focus-visible, error, ready, hover
+  const downloadSection = REMOTE_SESSION_CSS.slice(REMOTE_SESSION_CSS.indexOf('.zr-download-action'))
+  assert.match(downloadSection, /color:\s*var\(--dsw-alias-label-secondary,\s*var\(--zr-label-secondary,\s*#4d5664\)\)/)
+  assert.match(downloadSection, /outline:\s*2px solid var\(--dsw-focus-ring-color,\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-focus-ring,\s*#2f55c6\)\)\)/)
+  assert.match(downloadSection, /color:\s*color-mix\(in srgb, var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\) 68%, var\(--dsw-alias-label-primary,/)
+  const errorTint = downloadSection.match(/background:\s*color-mix\(in srgb,\s*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)\s*(\d+)%,\s*transparent\)/)
+  assert.ok(errorTint, 'download error background must use the error color token')
+  const errorAlpha = Number(errorTint[1]) / 100
+  assert.match(downloadSection, /color:\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)/)
+  assert.match(downloadSection, /background:\s*color-mix\(in srgb,\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)\s*10%,\s*transparent\)/)
+  assert.match(downloadSection, /background:\s*color-mix\(in srgb,\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)\s*16%,\s*transparent\)/)
+  assert.match(downloadSection, /color:\s*var\(--dsw-alias-label-primary,\s*var\(--zr-label-primary,\s*#111827\)\)/)
+  assert.doesNotMatch(downloadSection, /#6b7280|#dc2626|#4f6ef7/i)
+
+  // 2. wizard-css.ts: deviceBadge (warn/invalid) and goalBadge[data-tone="primary"]
+  assert.match(WIZARD_CSS, /\.zr-wizard-deviceBadge\[data-tone="warn"\]\s*\{[^}]*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(WIZARD_CSS, /\.zr-wizard-deviceBadge\[data-tone="invalid"\]\s*\{[^}]*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
+  const goalBadgeMatch = WIZARD_CSS.match(/\.zr-wizard-goalBadge\[data-tone="primary"\]\s*\{([^}]*)\}/)
+  assert.ok(goalBadgeMatch, 'goalBadge[data-tone="primary"] rule must exist')
+  assert.match(goalBadgeMatch[1], /background:\s*color-mix\(in srgb,\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)\s*14%,\s*transparent\)/)
+  const goalMix = goalBadgeMatch[1].match(/color:\s*color-mix\(in srgb, var\(--dsw-alias-state-business-primary, var\(--zr-accent, #2f55c6\)\) (\d+)%, var\(--dsw-alias-label-primary,/)
+  assert.ok(goalMix)
+  for (const [accent, label, card] of [
+    ['#4176e6', '#0f1115', '#ffffff'],
+    ['#7aaaff', '#f9fafb', '#353638'],
+  ]) {
+    const fg = mixHexOverSurface(accent, Number(goalMix[1]) / 100, label)
+    assert.ok(contrastRatio(fg, mixHexOverSurface(accent, 0.14, card)) >= 4.5, `goal badge on ${card}`)
+  }
+  assert.doesNotMatch(goalBadgeMatch[1], /#4f6ef7|rgba\(79,\s*110,\s*247/i)
+
+  // 3. settings-css.ts: error/warn/ok fallbacks use --zr-* and no body[data-ds-dark-theme]-only overrides remain
+  assert.match(SETTINGS_CSS, /\.zr-settings-hint\[data-invalid="true"\]\s*\{[^}]*color:\s*var\(--zr-settings-error-text\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-status-line\[data-down="true"\]\s*\{[^}]*color:\s*var\(--zr-settings-error-text\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-badge\[data-invalid="true"\]\s*\{[^}]*color:\s*var\(--zr-settings-error-text\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-limit-alert\[data-invalid="true"\]\s*\{[^}]*color:\s*var\(--zr-settings-error-text\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-version-pill\s*\{[^}]*color:\s*var\(--zr-settings-warning-text\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-push-badge\[data-live="true"\]\s*\{[^}]*var\(--dsw-alias-state-success-primary,\s*var\(--zr-ok,\s*#1e7346\)\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-push-badge\[data-warn="true"\]\s*\{[^}]*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-push-status\[data-tone="positive"\]\s*\{[^}]*var\(--dsw-alias-state-success-primary,\s*var\(--zr-ok,\s*#1e7346\)\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-push-status\[data-tone="warn"\]\s*\{[^}]*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-push-status\[data-tone="warn"\] \.zr-settings-push-status-title\s*\{[^}]*color:\s*var\(--zr-settings-warning-text\)/)
+  assert.doesNotMatch(SETTINGS_CSS, /#d5304f|#b45309|#16a34a|#4ade80|#fbbf24/i)
+  assert.doesNotMatch(SETTINGS_CSS, /body\[data-ds-dark-theme\]\s+\[data-zen-remote="settings"\]/)
+
+  // 4. home.css.ts & header.css.ts: no low-contrast rgba(0, 0, 0, .5/.4) label fallbacks
+  for (const attr of ['home-row-status', 'home-empty', 'home-sheet-title', 'pwa-install-close']) {
+    assert.match(
+      HOME_CSS,
+      new RegExp(`\\[data-mobile-nav="${attr}"\\]\\s*\\{[^}]*var\\(--dsw-alias-label-secondary,\\s*var\\(--zr-label-secondary,\\s*#4d5664\\)\\)`),
+      `HOME_CSS ${attr} must route through --zr-label-secondary`,
+    )
+  }
+  assert.match(HOME_CSS, /\[data-mobile-nav="home-row-time"\]\s*\{[^}]*var\(--dsw-alias-label-tertiary,\s*var\(--zr-label-tertiary,\s*#595f6b\)\)/)
+  assert.doesNotMatch(HOME_CSS, /rgba\(0,\s*0,\s*0,\s*\.?[45]\)/)
+
+  for (const attr of ['header-activity', 'header-viewrow']) {
+    assert.match(
+      HEADER_CSS,
+      new RegExp(`\\[data-mobile-nav="${attr}"\\]\\s*\\{[^}]*var\\(--dsw-alias-label-secondary,\\s*var\\(--zr-label-secondary,\\s*#4d5664\\)\\)`),
+      `HEADER_CSS ${attr} must route through --zr-label-secondary`,
+    )
+  }
+  assert.doesNotMatch(HEADER_CSS, /rgba\(0,\s*0,\s*0,\s*\.?[45]\)/)
+
+  // 5. remote-workspace-sidebar.css.ts: dot tokens + focus-visible + forced-colors
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /--zr-ws-online-dot:\s*var\(--dsw-alias-state-success-primary,\s*var\(--zr-ok,\s*#1e7346\)\)/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /--zr-ws-offline-dot:\s*var\(--dsw-alias-label-tertiary,\s*var\(--zr-label-tertiary,\s*#595f6b\)\)/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /--zr-ws-unknown-dot:\s*var\(--dsw-alias-state-warn-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /--zr-ws-error-dot:\s*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
+  assert.match(
+    REMOTE_WORKSPACE_SIDEBAR_CSS,
+    /\[data-zr-ws-header-toggle="1"\]:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--zr-focus-ring,\s*#2f55c6\);[^}]*outline-offset:\s*2px;/,
+  )
+  assert.match(
+    REMOTE_WORKSPACE_SIDEBAR_CSS,
+    /@media\s*\(forced-colors:\s*active\)\s*\{[^}]*\[data-zr-ws-header-toggle="1"\]:focus-visible\s*\{[^}]*outline:\s*2px solid Highlight;/,
+  )
+  assert.doesNotMatch(REMOTE_WORKSPACE_SIDEBAR_CSS, /rgba\(0,\s*0,\s*0,\s*0\.28\)|rgba\(255,\s*255,\s*255,\s*0\.32\)/)
+  assert.doesNotMatch(REMOTE_WORKSPACE_SIDEBAR_CSS, /--zr-ws-offline-dot:[^;]*#9ca3af/i)
+
+  // 6. Contrast verification across light (#ffffff, #f5f5f5, #f5f6f8) and dark (#181b20, #1f232a) surfaces
+  const lightSurfaces = ['#ffffff', '#f5f5f5', '#f5f6f8']
+  const darkSurfaces = ['#181b20', '#1f232a']
+
+  for (const surface of lightSurfaces) {
+    const bg = parseHex(surface)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.labelSecondary), bg) >= 4.5, `light labelSecondary on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.labelTertiary), bg) >= 4.5, `light labelTertiary on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.danger), bg) >= 4.5, `light danger on ${surface}`)
+    assert.ok(
+      contrastRatio(parseHex(A11Y_LIGHT_COLORS.danger), mixHexOverSurface(A11Y_LIGHT_COLORS.danger, errorAlpha, surface)) >= 4.5,
+      `light download error on tinted ${surface}`,
+    )
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.warn), bg) >= 4.5, `light warn on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.ok), bg) >= 4.5, `light ok on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.accent), bg) >= 4.5, `light accent on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.accent), mixHexOverSurface(A11Y_LIGHT_COLORS.accent, 0.1, surface)) >= 4.5, `light accent 10% mix on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.accent), mixHexOverSurface(A11Y_LIGHT_COLORS.accent, 0.14, surface)) >= 4.5, `light accent 14% mix on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.accent), mixHexOverSurface(A11Y_LIGHT_COLORS.accent, 0.16, surface)) >= 4.5, `light accent 16% mix on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.warn), mixHexOverSurface(A11Y_LIGHT_COLORS.warn, 0.12, surface)) >= 4.5, `light warn 12% mix on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.warn), compositeOver([245, 158, 11, 0.1], surface)) >= 4.5, `light version-pill warn on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.ok), mixHexOverSurface(A11Y_LIGHT_COLORS.ok, 0.1, surface)) >= 4.5, `light ok 10% mix on ${surface}`)
+
+    // Offline dot composited at opacity: 0.72 must meet SC 1.4.11 (>= 3.0:1)
+    assert.ok(
+      contrastRatio(mixHexOverSurface(A11Y_LIGHT_COLORS.labelTertiary, 0.72, surface), bg) >= 3.0,
+      `light offline dot at 0.72 opacity on ${surface} must be >= 3.0:1`,
+    )
+  }
+  for (const surface of [A11Y_LIGHT_COLORS.surfaceCard, A11Y_LIGHT_COLORS.surfaceBg]) {
+    assert.ok(
+      contrastRatio(parseHex(A11Y_LIGHT_COLORS.focusRing), parseHex(surface)) >= 6.0,
+      `light focusRing on ${surface} must be >= 6.0:1`,
+    )
+  }
+
+  for (const surface of darkSurfaces) {
+    const bg = parseHex(surface)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.labelSecondary), bg) >= 4.5, `dark labelSecondary on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.labelTertiary), bg) >= 4.5, `dark labelTertiary on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.danger), bg) >= 4.5, `dark danger on ${surface}`)
+    assert.ok(
+      contrastRatio(parseHex(A11Y_DARK_COLORS.danger), mixHexOverSurface(A11Y_DARK_COLORS.danger, errorAlpha, surface)) >= 4.5,
+      `dark download error on tinted ${surface}`,
+    )
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.warn), bg) >= 4.5, `dark warn on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.ok), bg) >= 4.5, `dark ok on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.accent), bg) >= 4.5, `dark accent on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.accent), mixHexOverSurface(A11Y_DARK_COLORS.accent, 0.1, surface)) >= 4.5, `dark accent 10% mix on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.accent), mixHexOverSurface(A11Y_DARK_COLORS.accent, 0.14, surface)) >= 4.5, `dark accent 14% mix on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.accent), mixHexOverSurface(A11Y_DARK_COLORS.accent, 0.16, surface)) >= 4.5, `dark accent 16% mix on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.warn), mixHexOverSurface(A11Y_DARK_COLORS.warn, 0.12, surface)) >= 4.5, `dark warn 12% mix on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.warn), compositeOver([245, 158, 11, 0.1], surface)) >= 4.5, `dark version-pill warn on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.ok), mixHexOverSurface(A11Y_DARK_COLORS.ok, 0.1, surface)) >= 4.5, `dark ok 10% mix on ${surface}`)
+
+    // Offline dot composited at opacity: 0.72 must meet SC 1.4.11 (>= 3.0:1)
+    assert.ok(
+      contrastRatio(mixHexOverSurface(A11Y_DARK_COLORS.labelTertiary, 0.72, surface), bg) >= 3.0,
+      `dark offline dot at 0.72 opacity on ${surface} must be >= 3.0:1`,
+    )
+    // Sidebar focus-visible ring must exceed 6.0:1 in dark mode
+    assert.ok(
+      contrastRatio(parseHex(A11Y_DARK_COLORS.focusRing), bg) >= 6.0,
+      `dark focusRing on ${surface} must be >= 6.0:1`,
+    )
+  }
+})
+
+test('settings status text remains legible on the light and dark DSH push cards', () => {
+  const weight = (name) => {
+    const declaration = SETTINGS_CSS.split(`--zr-settings-${name}-text:`)[1].split(';')[0]
+    assert.ok(declaration.includes(`color-mix(in srgb, var(--dsw-alias-state-${name}-primary,`))
+    assert.ok(declaration.includes('var(--dsw-alias-label-primary,'))
+    return Number(declaration.match(/(\d+)%/)[1]) / 100
+  }
+  const tint = SETTINGS_CSS.split('.zr-settings-push-badge[data-live="true"]')[1].split('}')[0]
+  const alpha = Number(tint.match(/background:[^;]*?([0-9]+)%,/)[1]) / 100
+  assert.match(SETTINGS_CSS, /\.zr-settings-badge\[data-live="true"\]\s*\{[^}]*color:\s*var\(--zr-settings-success-text\)/)
+  for (const [card, label, error] of [
+    ['#f5f6f7', '#0f1115', '#ec1313'],
+    ['#353638', '#f9fafb', '#f25a5a'],
+  ]) {
+    const success = parseHex('#22c55e')
+    const badge = compositeOver([...success, alpha], card)
+    const foreground = compositeOver([...success, weight('success')], label)
+    const hint = compositeOver([...parseHex(error), weight('error')], label)
+    assert.ok(contrastRatio(foreground, badge) >= 4.5, `configured badge on ${card}`)
+    assert.ok(contrastRatio(hint, parseHex(card)) >= 4.5, `invalid hint on ${card}`)
+  }
 })

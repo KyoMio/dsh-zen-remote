@@ -70,6 +70,16 @@ export function Modal({ title, subtitle, onClose, children }: ModalProps) {
     };
   }, []);
 
+  // 弹窗内原地切换步骤导致原聚焦控件卸载时，若焦点回落至 body 或弹窗外，兜底聚焦弹窗标题
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (dialog === null || !dialog.open) return;
+    const active = document.activeElement;
+    if (active === null || active === document.body || !dialog.contains(active)) {
+      titleRef.current?.focus();
+    }
+  }, [children]);
+
   return (
     <dialog
       ref={dialogRef}

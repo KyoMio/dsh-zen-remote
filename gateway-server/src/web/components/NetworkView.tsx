@@ -17,7 +17,7 @@
 // 回落 readUiLocale()），祖父存量提示词条上移 locales.ts 双语词典；新建网络
 // 弹窗只在组上限真的有限（非管理员）时展示组提示，管理员不再把系统硬上限
 // 64 误标成「当前用户组最多 64 台」。
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { LOCALE_STORAGE_KEY, resolveLocale } from '../i18n/locales';
 import { FormField } from './FormField';
@@ -25,6 +25,7 @@ import type { Locale, LocaleKey, TranslateFn } from '../i18n/locales';
 import {
   buildHeadlessJoinCommand,
   buildNetworkSettingsPatch,
+  buildTopologyLinkIndex,
   computeUsagePercent,
   displayName,
   effectiveNetworkMaxPeers,
@@ -55,10 +56,15 @@ import type {
   DevicePwaGrantResult,
   MemberAction,
   NetworkView as NetworkSummary,
+  TopologyLink,
+  TopologyMemberRow,
   TopologySnapshot,
   UiLocalState,
   UserQuotaSummary,
 } from '../store/console-store';
+
+const EMPTY_MEMBERS: readonly TopologyMemberRow[] = [];
+const EMPTY_LINKS: readonly TopologyLink[] = [];
 
 export interface NetworkPatchInput {
   name?: string;
@@ -599,12 +605,13 @@ export function NetworkView(props: NetworkViewProps) {
     };
   }, []);
 
-  const members = topology?.members ?? [];
-  const links = topology?.links ?? [];
+  const members = topology?.members ?? EMPTY_MEMBERS;
+  const links = topology?.links ?? EMPTY_LINKS;
   const summary = topology?.summary ?? null;
 
   // 设备表只看占席位成员；pending 留在加入申请格，revoked 已移除
-  const joinedMembers = filterJoinedMembers(members);
+  const joinedMembers = useMemo(() => filterJoinedMembers(members), [members]);
+  const linkIndex = useMemo(() => buildTopologyLinkIndex(links), [links]);
   const mismatched = members.filter((m) => m.status === 'mismatch');
   const pending = members.filter((m) => m.status === 'pending');
   // 组限额派生（GC-9）：quota 缺省（App 未接线）时全部增强段不渲染
@@ -621,7 +628,17 @@ export function NetworkView(props: NetworkViewProps) {
   const headlessCommand = network.joinUri !== null ? buildHeadlessJoinCommand(network.joinUri) : '';
 
   // 连接对统计（cell 3）：严格按双向直连归并口径
-  const pairSummary = summarizeNetworkPairs(joinedMembers, links);
+  const pairSummary = useMemo(
+    () => summarizeNetworkPairs(joinedMembers, links, linkIndex),
+    [joinedMembers, links, linkIndex],
+  );
+  const memberRows = useMemo(
+    () => joinedMembers.map((member) => ({
+      member,
+      connections: summarizeMemberConnections(member, joinedMembers, links, linkIndex),
+    })),
+    [joinedMembers, links, linkIndex],
+  );
   const maxPluginVer = highestPluginVersion(joinedMembers, latestPluginVersion);
 
   const detailMember = detailNodeId !== null ? (members.find((m) => m.nodeId === detailNodeId) ?? null) : null;
@@ -987,9 +1004,9 @@ export function NetworkView(props: NetworkViewProps) {
                 })
               }
             >
-              {joinedMembers.map((member) => {
+              {memberRows.map(({ member, connections }) => {
                 const status = memberStatusView(member.status, member.online, t);
-                const { direct, relay, blocked, latency } = summarizeMemberConnections(member, joinedMembers, links);
+                const { direct, relay, blocked, latency } = connections;
                 const showConn = member.status === 'authorized' && member.online && (direct + relay + blocked > 0);
                 // 离线设备补最后在线相对时间（GC-9）
                 const lastSeenText = member.online ? null : relativeText(t, relativeTime(member.lastSeenAt, Date.now()));

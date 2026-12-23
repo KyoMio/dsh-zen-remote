@@ -169,7 +169,7 @@ test('origin and referer are rewritten to the upstream origin', async (t) => {
   const port = await gw.ready
   try {
     const { cookie } = await pairDevice(port, '市场机')
-    await request(port, { method: 'POST', path: '/api/market/install', headers: { ...REMOTE_HEADERS, cookie, origin: 'https://dsh.example.com', referer: 'https://dsh.example.com/market?page=2' }, body: {} })
+    await request(port, { method: 'POST', path: '/api/market/install', headers: { ...REMOTE_HEADERS, host: 'dsh.example.com', cookie, origin: 'https://dsh.example.com', referer: 'https://dsh.example.com/market?page=2' }, body: {} })
     assert.strictEqual(captured.length, 1)
     assert.strictEqual(captured[0].origin, 'http://127.0.0.1:' + targetPort, 'Origin rewritten to upstream origin')
     assert.strictEqual(captured[0].referer, 'http://127.0.0.1:' + targetPort + '/market?page=2', 'Referer rewritten, path preserved')

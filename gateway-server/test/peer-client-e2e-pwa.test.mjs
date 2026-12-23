@@ -307,7 +307,7 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       assert.equal(adminBlocked.json?.reason, 'hosted-forbidden');
 
       const adminPairBlocked = await httpRequest(gw.base, 'POST', '/_dsh/zen-remote/admin/pair', {
-        headers: { host: autoHost },
+        headers: { host: autoHost, origin: `https://${autoHost}` },
         cookie: deviceCookie,
         body: {},
       });
@@ -701,9 +701,10 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
 
       // 4. Close DataChannel -> bridge records dcClosed and Road B tunnel continues serving HTTP
       dc.close();
+      // Keep the transport alive until the remote data-channel close is observable.
+      await waitFor(() => directBridge.stats().dcClosed >= 1, 5000);
       clientPc.close();
       clientPc = null;
-      await waitFor(() => directBridge.stats().dcClosed >= 1, 5000);
 
       const roadBRes = await httpRequest(gw.base, 'GET', '/road-b-fallback-check', {
         headers: { host: autoHost },

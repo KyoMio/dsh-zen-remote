@@ -839,17 +839,21 @@ describe('T5 IdleAutoUpdateScheduler', () => {
       initialDelayMs: 25,
       checkIntervalMs: 60_000,
     });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     t.after(() => scheduler1.stop());
+    const firstCheck = t.mock.method(scheduler1, 'runOnce');
     scheduler1.start();
-
-    const deadline = Date.now() + 1500;
-    while (releaseCalls === 0 && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 15));
-    }
-    assert.equal(releaseCalls >= 1, true, 'initialTimer fires initial check after initialDelayMs');
+    t.mock.timers.tick(24);
+    assert.equal(firstCheck.mock.callCount(), 0);
+    t.mock.timers.tick(1);
+    assert.equal(firstCheck.mock.callCount(), 1);
+    t.mock.timers.reset();
+    // The release server can see a request before the manager processes its response.
+    assert.equal(await firstCheck.mock.calls[0].result, 'up-to-date');
+    assert.equal(releaseCalls, 1);
     assert.notEqual(mgr1.getLastCheckedAt(), null);
+    scheduler1.stop();
 
-    const beforeCalls = releaseCalls;
     const scheduler2 = new IdleAutoUpdateScheduler({
       updateManager: mgr1,
       supervisorManaged: true,
@@ -859,10 +863,13 @@ describe('T5 IdleAutoUpdateScheduler', () => {
       initialDelayMs: 50,
       checkIntervalMs: 60_000,
     });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const cancelledCheck = t.mock.method(scheduler2, 'runOnce');
     scheduler2.start();
     scheduler2.stop();
-    await new Promise((r) => setTimeout(r, 90));
-    assert.equal(releaseCalls, beforeCalls, 'stop() cancels pending initialTimer');
+    t.mock.timers.tick(50);
+    assert.equal(cancelledCheck.mock.callCount(), 0, 'stop() cancels pending initialTimer');
+    assert.equal(releaseCalls, 1);
   });
 
   test('Task 6: createGatewayUpdateBridge#getRuntimeSummary filters offlinePeerRecommendedVersion against currentVersion and latestRelease', () => {

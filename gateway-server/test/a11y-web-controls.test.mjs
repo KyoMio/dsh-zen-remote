@@ -141,4 +141,46 @@ describe('Gateway Web A11y: FormField, accessible names, toggle states, and .sr-
     assert.match(body, /left:\s*0;/);
     assert.match(body, /overflow:\s*hidden;/);
   });
+
+  test('global.css keeps .switch at fixed 36x20px without shrinking and allows .setting-row text to wrap cleanly', () => {
+    const css = fs.readFileSync(path.join(WEB_DIR, 'styles/global.css'), 'utf8');
+
+    const switchMatch = css.match(/\.switch\s*\{([^}]+)\}/);
+    assert.ok(switchMatch, 'expected .switch rule in global.css');
+    assert.match(switchMatch[1], /flex-shrink:\s*0;/);
+    assert.match(switchMatch[1], /width:\s*36px;/);
+    assert.match(switchMatch[1], /height:\s*20px;/);
+
+    const rowMatch = css.match(/\.setting-row\s*\{([^}]+)\}/);
+    assert.ok(rowMatch, 'expected .setting-row rule in global.css');
+    assert.match(rowMatch[1], /gap:\s*\d+px;/);
+
+    const firstChildMatch = css.match(/\.setting-row\s*>\s*:first-child\s*\{([^}]+)\}/);
+    assert.ok(firstChildMatch, 'expected .setting-row > :first-child rule in global.css');
+    assert.match(firstChildMatch[1], /min-width:\s*0;/);
+    assert.match(firstChildMatch[1], /overflow-wrap:\s*anywhere;/);
+  });
+
+  test('OneTimeSecret focuses its step heading on mount and Modal recovers focus on in-place step transitions', () => {
+    const usersSrc = fs.readFileSync(path.join(WEB_DIR, 'components/AdminUsersGroups.tsx'), 'utf8');
+    const oneTimeStart = usersSrc.indexOf('export function OneTimeSecret(');
+    assert.ok(oneTimeStart >= 0, 'expected OneTimeSecret in AdminUsersGroups.tsx');
+    const oneTimeEnd = usersSrc.indexOf('function CreateUserModal(', oneTimeStart);
+    assert.ok(oneTimeEnd > oneTimeStart, 'expected CreateUserModal after OneTimeSecret');
+    const oneTimeSrc = usersSrc.slice(oneTimeStart, oneTimeEnd);
+
+    assert.match(oneTimeSrc, /const headingRef = useRef<HTMLHeadingElement \| null>\(null\);/);
+    assert.match(oneTimeSrc, /headingRef\.current\?\.focus\(\);/);
+    assert.match(oneTimeSrc, /<h3[^>]*ref=\{headingRef\}[^>]*tabIndex=\{-1\}[^>]*className="section-title"/);
+
+    const modalSrc = fs.readFileSync(path.join(WEB_DIR, 'components/Modal.tsx'), 'utf8');
+    const dialogOpenTag = modalSrc.match(/<dialog\b[\s\S]*?>/);
+    assert.ok(dialogOpenTag, 'expected <dialog> tag in Modal.tsx');
+    assert.doesNotMatch(dialogOpenTag[0], /tabIndex=/);
+    assert.match(modalSrc, /<h2[\s\S]*tabIndex=\{-1\}/);
+    assert.match(
+      modalSrc,
+      /useEffect\(\(\)\s*=>\s*\{[\s\S]*?if\s*\(dialog === null \|\| !dialog\.open\)\s*return;[\s\S]*?!dialog\.contains\(active\)[\s\S]*?titleRef\.current\?\.focus\(\);[\s\S]*?\},\s*\[children\]\);/,
+    );
+  });
 });

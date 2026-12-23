@@ -160,8 +160,9 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
   }
   [data-mobile-nav="info-badge"],
   [data-mobile-nav="info-badge-cwd"] {
-    display: inline-flex;
-    align-items: center;
+    display: block;
+    box-sizing: border-box;
+    min-width: 0;
     max-width: 100%;
     padding: 4px 10px;
     border-radius: 999px;

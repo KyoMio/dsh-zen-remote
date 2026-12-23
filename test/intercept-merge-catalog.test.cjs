@@ -137,14 +137,14 @@ test('PB-25b wiring: the merged stream reports its real-session inventory throug
   localGate.push(LOCAL_BASELINE)
   await readSome(iterator, 1)
   assert.equal(relay.streams.length, 1)
-  // The remote baseline learns per workspace record — one full-set report
-  // each (original ids, tombstones included).
+  // The remote baseline batches all learned workspaces into one full-set
+  // report (original ids, tombstones included).
   relay.streams[0].gate.push(REMOTE_BASELINE)
   await readSome(iterator, 5)
-  // The reconnecting baseline diffs w-2 away: the learn of w-1 reports the
-  // still-complete set, the same refresh's forget of w-2 reports it WITHOUT
-  // session-c — a session that left the sub-client's view stops being known
-  // with the refresh that removed it.
+  // The reconnecting baseline diffs w-2 away: learning w-1 and forgetting
+  // w-2 batch into one full-set report WITHOUT session-c — a session that
+  // left the sub-client's view stops being known with the refresh that
+  // removed it.
   relay.streams[0].gate.push({ type: 'baseline', value: { items: [remoteWorkspace('w-1', '远端一', ['session-a'])], archivedSessionIds: [], pinnedSessionIds: [] } })
   await readSome(iterator, 5)
   // Stream end → the share is dropped with the stream (the ids may no
@@ -153,8 +153,6 @@ test('PB-25b wiring: the merged stream reports its real-session inventory throug
   const done = await iterator.next()
   assert.equal(done.done, true)
   assert.deepEqual(events, [
-    { replace: ['session-a', 'session-b'] },
-    { replace: ['session-a', 'session-b', 'session-c'] },
     { replace: ['session-a', 'session-b', 'session-c'] },
     { replace: ['session-a', 'session-b'] },
     'disposed',

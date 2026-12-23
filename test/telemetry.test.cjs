@@ -2230,7 +2230,7 @@ test('R2 P1 #8c: interactive host setup emits role_picked immediately before ing
   }
 })
 
-test('R2 P1 #6: heartbeat persists telemetryLastHeartbeatDay BEFORE enqueuing/sending; read-only dir prevents outbound spam', { skip: process.platform === 'win32' }, async () => {
+test('R2 P1 #6: heartbeat persists telemetryLastHeartbeatDay BEFORE enqueuing/sending; read-only dir prevents outbound spam', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
   const { client, stateStore } = await loadTelemetry()
   const { dir, stateFile } = makeTempState('zr-tele-ro-')
   const fake = makeFakeClock(Date.parse('2026-12-10T10:00:00Z'))

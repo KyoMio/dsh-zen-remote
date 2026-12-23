@@ -1123,8 +1123,8 @@ test('wizard consolidates secondary switches into Advanced Options modal and avo
   assert.equal(advModalPart.includes("t('wizard.peer.pwaAutoApprove')"), true)
   assert.equal(advModalPart.includes("t('settings.bridge.title')"), true)
   assert.equal(wizard.match(/t\('wizard\.advancedOptions'\)/g)?.length, 3)
-  assert.match(wizard, /setInterval\(\(\) => \{ void loadPeerStatus\(\) \}, 5000\)/)
-  assert.match(wizard, /setInterval\(\(\) => \{ void loadClientStatus\(\) \}, 5000\)/)
+  assert.match(wizard, /useVisibilityPolling\(loadPeerStatus,\s*peerStatusIntervalMs,/)
+  assert.match(wizard, /useVisibilityPolling\(loadClientStatus,\s*5000,/)
   assert.match(WIZARD_CSS, /\[data-zen-remote="wizard"\] \.zr-wizard-lightName\s*\{[^}]*font-size:\s*13px;/)
 
   const savedFetch = globalThis.fetch

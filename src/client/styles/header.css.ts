@@ -579,7 +579,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
     padding: 0 2px 0 10px;
     border: none;
     background: transparent;
-    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .5));
+    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
     font-family: inherit;
     cursor: pointer;
     touch-action: manipulation;
@@ -655,7 +655,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
     padding: 0;
     border: none;
     background: transparent;
-    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .5));
+    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
     font-family: inherit;
     font-size: 13px;
     line-height: 18px;

@@ -350,27 +350,26 @@ function recordingMerger() {
 test('PB-25b: the inventory report carries the full sessionHome set per change — tombstones included', () => {
   const { m, reports } = recordingMerger()
   m.onLocal(LOCAL_BASELINE)
-  // The baseline learns per workspace record — w-1:{s1,s2} then w-2:{s3} —
-  // each report the FULL set as of that record.
+  // A baseline batches all learned workspaces into a single full-set report.
   m.onRemote(REMOTE_BASELINE)
-  assert.deepEqual(reports, [['s1', 's2'], ['s1', 's2', 's3']])
+  assert.deepEqual(reports, [['s1', 's2', 's3']])
   // An upsert dropping s2 from w-1 tombstones it — the UI keeps the id (its
   // group still lists it as a zr~ row), so the inventory keeps it too.
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s1']) })
-  assert.deepEqual(reports[2], ['s1', 's2', 's3'])
+  assert.deepEqual(reports[1], ['s1', 's2', 's3'])
   // A frame that touches no session registry reports nothing.
   m.onRemote({ type: 'order', workspaceIds: ['w-2', 'w-1'] })
-  assert.equal(reports.length, 3, 'an order frame reports nothing')
+  assert.equal(reports.length, 2, 'an order frame reports nothing')
   // An upsert adding a session reports exactly the full new set.
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-2', '远端二', ['s3', 's4']) })
-  assert.deepEqual(reports[3], ['s1', 's2', 's3', 's4'])
+  assert.deepEqual(reports[2], ['s1', 's2', 's3', 's4'])
 })
 
 test('PB-25b: a session that leaves the inventory (its workspace diffed away) drops out of the report — the replace seam', () => {
   const { m, reports } = recordingMerger()
   m.onLocal(LOCAL_BASELINE)
   m.onRemote(REMOTE_BASELINE)
-  // The reconnecting baseline diffs w-2 away: forgetWorkspace takes s3 out
+  // The reconnecting baseline diffs w-2 away: forgetting it takes s3 out
   // and the SAME refresh reports the set without it — the consumer never
   // holds a gone id (the wiring's scan stops rewriting it immediately).
   m.onRemote({ type: 'baseline', value: { items: [W1], archivedSessionIds: [], pinnedSessionIds: [] } })
@@ -2037,4 +2036,187 @@ test('local replace frame merges active remote workspaces, archived, and pinned 
   assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`)
   assert.deepEqual(ui.model.archivedSessionIds, ['l-arch', V('s2')])
   assert.deepEqual(ui.model.pinnedSessionIds, ['l-pin', V('s3')])
+})
+
+test('workspace merger: cross-workspace migration in upsert and baseline drops old tombstones regardless of order', () => {
+  const { m, advance } = clockedMerger()
+  m.onLocal(LOCAL_BASELINE)
+  m.onRemote({
+    type: 'baseline',
+    value: {
+      items: [
+        remoteWorkspace('w-1', '远端一', ['s1', 's2', 's3']),
+        remoteWorkspace('w-2', '远端二', ['s4']),
+      ],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  m.setCurrentSession('session-l1')
+
+  // Close s3 then s1 (reverse order): tombstones must still follow sessionHome insertion order [s1, s3].
+  m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s1', 's2']) })
+  const afterSecondClose = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) })
+  assert.deepEqual(afterSecondClose[0].workspace.sessionIds, [V('s2'), V('s1'), V('s3')])
+  assert.equal(m.hasPendingHide, true)
+
+  // Hide both tombstones after grace, then revive s1 into w-2 (cross-workspace tombstone revival).
+  advance(2_001)
+  assert.deepEqual(m.setCurrentSession('session-l1'), [
+    { type: 'archived', archivedSessionIds: [V('s1'), V('s3')] },
+  ])
+  assert.equal(m.hasPendingHide, false)
+
+  const migrated = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-2', '远端二', ['s4', 's1']) })
+  assert.deepEqual(migrated, [
+    { type: 'upsert', workspace: { ...remoteWorkspace('w-2', '远端二', ['s4', 's1']), workspaceId: V('w-2'), title: `${NAME} · 远端二`, sessionIds: [V('s4'), V('s1')] } },
+    { type: 'archived', archivedSessionIds: [V('s3')] },
+  ])
+  // Refreshing w-1 no longer carries s1 as a tombstone, only s3.
+  const w1Refresh = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) })
+  assert.deepEqual(w1Refresh[0].workspace.sessionIds, [V('s2'), V('s3')])
+
+  // Single-baseline live migration where destination w-2 appears BEFORE source w-1:
+  // s2 moves from w-1 to w-2 and must not become a tombstone of w-1.
+  const baselineMigrated = m.onRemote({
+    type: 'baseline',
+    value: {
+      items: [
+        remoteWorkspace('w-2', '远端二', ['s4', 's1', 's2']),
+        remoteWorkspace('w-1', '远端一', []),
+      ],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  const w2Out = baselineMigrated.find((f) => f.type === 'upsert' && f.workspace.workspaceId === V('w-2'))
+  const w1Out = baselineMigrated.find((f) => f.type === 'upsert' && f.workspace.workspaceId === V('w-1'))
+  assert.deepEqual(w2Out.workspace.sessionIds, [V('s4'), V('s1'), V('s2')])
+  assert.deepEqual(w1Out.workspace.sessionIds, [V('s3')])
+  assert.equal(m.hasPendingHide, false)
+})
+
+test('workspace merger: disconnect hiding and reconnect recovery track hasPendingHide accurately with sticky hidden sessions', () => {
+  const { m, advance } = clockedMerger()
+  m.onLocal(LOCAL_BASELINE)
+  m.onRemote({
+    type: 'baseline',
+    value: {
+      items: [
+        remoteWorkspace('w-1', '远端一', ['s1', 's2']),
+        remoteWorkspace('w-2', '远端二', ['s3']),
+      ],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  m.setCurrentSession(V('s3'))
+
+  // Tombstone and hide s1, then remove w-1 so s1 remains sticky-hidden.
+  m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) })
+  advance(2_001)
+  m.setCurrentSession(V('s3'))
+  m.onRemote({ type: 'remove', workspaceId: 'w-1' })
+  assert.equal(m.hasPendingHide, false)
+
+  // Unpair while viewing s3: s3 is kept visible so hasPendingHide must be true even though hiddenSessions.size (1) === active session count (1).
+  m.setStatus('unpaired')
+  m.onStatusChanged()
+  assert.equal(m.hasPendingHide, true, 'active remote session s3 is still unhidden while unpaired')
+
+  // Navigating away hides s3 as well, clearing hasPendingHide.
+  const hidS3 = m.setCurrentSession('session-l1')
+  assert.deepEqual(hidS3, [{ type: 'archived', archivedSessionIds: [V('s1'), V('s3')] }])
+  assert.equal(m.hasPendingHide, false)
+
+  // Reconnecting reveals live s3 while keeping sticky-hidden s1 archived.
+  m.setStatus('none')
+  const restored = m.onStatusChanged()
+  const archivedFrame = restored.find((f) => f.type === 'archived')
+  assert.deepEqual(archivedFrame, { type: 'archived', archivedSessionIds: [V('s1')] })
+  assert.equal(m.hasPendingHide, false)
+})
+
+test('workspace merger: onRemote baseline batches multi-workspace removal into one onKnownSessions report', () => {
+  const { m, reports } = recordingMerger()
+  m.onLocal(LOCAL_BASELINE)
+  m.onRemote({
+    type: 'baseline',
+    value: {
+      items: [
+        remoteWorkspace('w-1', '远端一', ['s1', 's2']),
+        remoteWorkspace('w-2', '远端二', ['s3']),
+        remoteWorkspace('w-3', '远端三', ['s4', 's5']),
+      ],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  assert.deepEqual(reports, [['s1', 's2', 's3', 's4', 's5']])
+
+  // Tombstone s2 under w-1, then drop both w-1 and w-3 in one baseline while adding w-4.
+  m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s1']) })
+  const countBefore = reports.length
+  const out = m.onRemote({
+    type: 'baseline',
+    value: {
+      items: [
+        remoteWorkspace('w-2', '远端二', ['s3']),
+        remoteWorkspace('w-4', '远端四', ['s6']),
+      ],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  assert.equal(reports.length, countBefore + 1, 'baseline learning + multi-workspace forgetting emit a single inventory report')
+  assert.deepEqual(reports[reports.length - 1], ['s3', 's6'])
+  assert.deepEqual(
+    out.filter((f) => f.type === 'remove').map((f) => f.workspaceId),
+    [V('w-1'), V('w-3')],
+  )
+})
+
+test('workspace merger: onRemoteGone clears workspaces and tombstones', () => {
+  const { m, advance } = clockedMerger()
+  m.onLocal(LOCAL_BASELINE)
+  m.onRemote(REMOTE_BASELINE)
+  m.setCurrentSession('session-l1')
+  m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) }) // s1 tombstoned
+  assert.equal(m.hasPendingHide, true)
+
+  m.onRemoteGone()
+  assert.equal(m.hasPendingHide, false, 'no pending tombstones after remote gone')
+
+  // Re-attach under a new server id with the same raw workspace/session ids: no leftover tombstones or grace stamps.
+  m.retarget({ serverId: 'bbbb2222', serverName: '新机' })
+  const reborn = m.onRemote({
+    type: 'baseline',
+    value: {
+      items: [remoteWorkspace('w-1', '远端一', ['s2'])],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  assert.deepEqual(reborn[0].workspace.sessionIds, [toVirtual('bbbb2222', 's2')])
+  assert.equal(m.hasPendingHide, false)
+
+  // Closing s2 now triggers fresh tombstone tracking and grace hide.
+  m.setCurrentSession('session-l1')
+  const closed = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', []) })
+  assert.deepEqual(closed[0].workspace.sessionIds, [toVirtual('bbbb2222', 's2')])
+  assert.equal(m.hasPendingHide, true)
+  advance(2_001)
+  assert.deepEqual(m.setCurrentSession('session-l1'), [
+    { type: 'archived', archivedSessionIds: [toVirtual('bbbb2222', 's2')] },
+  ])
+  assert.equal(m.hasPendingHide, false)
+})
+
+
+test('workspace merger: successive remote baselines before local startup drop removed homes in one report', () => {
+  const { m, reports } = recordingMerger()
+  assert.deepEqual(m.onRemote(REMOTE_BASELINE), [])
+  assert.deepEqual(m.onRemote({ type: 'baseline', value: { items: [W1] } }), [])
+  assert.deepEqual(m.onRemote({ type: 'baseline', value: { items: [] } }), [])
+  assert.deepEqual(reports, [['s1', 's2', 's3'], ['s1', 's2'], []])
 })

@@ -27,6 +27,6 @@
         trustedProxies: ""        # 反代不在本机时填它的出口 IP，逗号分隔
         idleHours: 48             # 远程会话闲置休眠时长（小时）
         autoShareNewSessions: false  # 新建会话自动开启远程
-        # 子客户端角色要填的两项：
+        # 旧版单服务端客户端字段（首次启动时会自动迁入 ~/.dsh/zen-remote-state.json）：
         # serverUrl: https://dsh.example.com
         # deviceToken: <配对拿到的设备令牌>
