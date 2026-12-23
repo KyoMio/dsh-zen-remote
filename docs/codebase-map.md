@@ -38,7 +38,8 @@
 | `src/intercept-shape.ts` | 被包装方法形态检测，不符即拒绝安装远程拦截（本地行为不受影响） |
 | `src/plugin-bridge.ts` | 插件桥纯逻辑（PB-1）：桥接声明校验/规范化与 16 位摘要、`zenRemote` 注册表、两端 `compareBridges`；不 import DSH、不碰 I/O |
 | `src/plugin-loopback.ts` | 插件桥回环执行器（PB-3）：本机回环 GET 插件路由，token 换 cookie（401 重换一次），cookie 只存内存；https 仅对字面 127.0.0.1 放宽证书校验 |
-| `src/plugin-route-intercept.ts` | 子客户端改道（PB-4）：包装宿主 webServer 的 `match`，声明命中的虚拟 id 走 `relay.pluginRequest`；未桥接统一 503（`x-zen-remote: unbridged`），绝不落本机插件；拒绝日志按 `${kind}:${plugin}:${reason}` 5 分钟窗口节流（首条写 `log` 并附前窗抑制数、窗口内重复走 `debug`，`recordRefusal` 计数保持逐次精确累加防洗空 `logRing`） |
+| `src/plugin-route-intercept.ts` | 子客户端改道薄门面（PB-4）：校验宿主 webServer 形态（`checkWebServerShape`）并组合 `src/plugin-route-intercept/` 统一 HTTP/WS 代理流水线与拦截句柄生命周期 |
+| `src/plugin-route-intercept/` | 插件路由拦截器内部模块：`src/plugin-route-intercept/types.ts`（共享类型、诊断快照与选项契约）、`src/plugin-route-intercept/http-pipeline.ts`（单点拒绝计数/5 分钟窗口日志节流、回环旁路、统一 413/503 错误处理与深度 id 改写）、`src/plugin-route-intercept/ws-pipeline.ts`（WebSocket 升级匹配、隧道握手与帧转发流水线）、`src/plugin-route-intercept/surrogate-v1.ts`（HTTP 声明式代理路由 v1）、`src/plugin-route-intercept/surrogate-v2.ts`（HTTP 流式代理路由 v2）、`src/plugin-route-intercept/surrogate-adapter.ts`（适配器 HTTP 代理路由）、`src/plugin-route-intercept/ws-json-body.ts`（WS JSON 帧体 id 定位与改写）、`src/plugin-route-intercept/ws-surrogate.ts`（WS 声明/适配器替身连接） |
 | `src/plugin-adapter-core.ts` | 适配器框架核心（PB-11 / PB-27）：路由/定位器校验、三种定位（query/路径段/JSON 体）的「远程/本地/混合」判定与双向改写、`requiresSurface` 代次门（`string \| readonly string[]`、入表前严格校验 + 有 `surfaces` 时的 fail-closed 白名单闭包，不入路由表摘要）、`AdapterVerdict.headerTimeoutMs` 逐次响应头超时覆写、摘要与让位判定；纯逻辑，框架两半只 import 这里 |
 | `src/adapters/` | 适配器目录（`src/adapters/index.ts` 只导出 `ADAPTERS`，`src/adapters/types.ts` 放作者接口）——可插拔铁律见 AGENTS.md 硬约束 |
 | `src/adapters/dsh-better-sidebar/index.ts` | `dsh-better-sidebar` 适配器定义与版本白名单（0.25.0–0.36.0 等），将 `/sidebar/api` 与 `/sidebar/write` 转发到远程会话 |

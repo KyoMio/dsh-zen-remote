@@ -61,7 +61,8 @@
     "src/wizard/proxy-snippets.ts",
     "src/wizard/probe.ts",
     "src/wizard/verify.ts",
-    "src/hosted-pwa/*.ts"
+    "src/hosted-pwa/*.ts",
+    "src/plugin-route-intercept/*.ts"
   ],
   "exclude": [
     "src/client",
