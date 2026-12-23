@@ -778,6 +778,55 @@ test('SettingsSection pauses loadPeerStatus, loadStatus, and setNow while hidden
   runner.unmount()
 })
 
+test('useVisibilityPolling and useVisibilityClock route intervals through window.setInterval and window.clearInterval when present', (t) => {
+  const savedWindow = globalThis.window
+  const savedDocument = globalThis.document
+  const fakeDoc = createFakeVisibilityDocument('visible')
+  const scheduled = new Map()
+  let nextId = 1
+  const clearedIds = []
+
+  globalThis.document = fakeDoc
+  globalThis.window = {
+    setInterval(fn, ms) {
+      const id = nextId++
+      scheduled.set(id, { fn, ms })
+      return id
+    },
+    clearInterval(id) {
+      clearedIds.push(id)
+      scheduled.delete(id)
+    },
+  }
+  t.after(() => {
+    if (savedWindow === undefined) delete globalThis.window
+    else globalThis.window = savedWindow
+    if (savedDocument === undefined) delete globalThis.document
+    else globalThis.document = savedDocument
+  })
+
+  const runner = createHookRunner()
+  const { useVisibilityPolling, useVisibilityClock } = loadBundledModule('./client/visibility-polling.js', {
+    react: runner.react,
+  })
+
+  let pollRuns = 0
+  let clockTicks = 0
+  runner.render(() => {
+    useVisibilityPolling(() => { pollRuns += 1 }, 5000, { immediate: false })
+    useVisibilityClock(() => { clockTicks += 1 }, 1000)
+  })
+
+  assert.equal(scheduled.size, 2, 'both hooks register intervals on window.setInterval')
+  for (const { fn } of [...scheduled.values()]) fn()
+  assert.equal(pollRuns, 1)
+  assert.equal(clockTicks, 1)
+
+  runner.unmount()
+  assert.equal(scheduled.size, 0, 'unmount clears both intervals via window.clearInterval')
+  assert.equal(clearedIds.length, 2)
+})
+
 test('all 11 target setInterval timers in DesktopOnboardingPill, GatewayWizard, and SettingsSection are migrated to shared visibility hooks', () => {
   const pill = readFileSync(new URL('../src/client/DesktopOnboardingPill.tsx', import.meta.url), 'utf8')
   const wizard = readFileSync(new URL('../src/client/wizard/GatewayWizard.tsx', import.meta.url), 'utf8')

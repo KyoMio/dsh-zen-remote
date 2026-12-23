@@ -16,6 +16,24 @@ export function isDocumentVisible(): boolean {
   return state !== 'hidden'
 }
 
+function startInterval(callback: () => void, intervalMs: number): () => void {
+  if (typeof window !== 'undefined' && typeof window.setInterval === 'function') {
+    const win = window
+    const id = win.setInterval(callback, intervalMs)
+    return () => {
+      if (typeof win.clearInterval === 'function') {
+        win.clearInterval(id)
+      } else {
+        clearInterval(id)
+      }
+    }
+  }
+  const id = setInterval(callback, intervalMs)
+  return () => {
+    clearInterval(id)
+  }
+}
+
 export function useSingleFlight<TArgs extends unknown[]>(
   fn: (...args: TArgs) => Promise<void> | void,
 ): (...args: TArgs) => Promise<void> {
@@ -62,7 +80,7 @@ export function useVisibilityPolling(
     if (!enabled || intervalMs <= 0) return
 
     let disposed = false
-    let timer: ReturnType<typeof setInterval> | undefined
+    let clearActiveTimer: (() => void) | undefined
     let wasHidden = !isDocumentVisible()
 
     const runOnce = (): void => {
@@ -89,15 +107,16 @@ export function useVisibilityPolling(
     }
 
     const stopTimer = (): void => {
-      if (timer !== undefined) {
-        clearInterval(timer)
-        timer = undefined
+      if (clearActiveTimer !== undefined) {
+        const stop = clearActiveTimer
+        clearActiveTimer = undefined
+        stop()
       }
     }
 
     const startTimer = (): void => {
-      if (disposed || timer !== undefined || !isDocumentVisible()) return
-      timer = setInterval(() => {
+      if (disposed || clearActiveTimer !== undefined || !isDocumentVisible()) return
+      clearActiveTimer = startInterval(() => {
         runOnce()
       }, intervalMs)
     }
@@ -114,7 +133,7 @@ export function useVisibilityPolling(
         stopTimer()
         return
       }
-      const shouldCatchUp = wasHidden || timer === undefined
+      const shouldCatchUp = wasHidden || clearActiveTimer === undefined
       wasHidden = false
       if (shouldCatchUp) runOnce()
       startTimer()
@@ -147,19 +166,20 @@ export function useVisibilityClock(
     if (!enabled || intervalMs <= 0) return
 
     let disposed = false
-    let timer: ReturnType<typeof setInterval> | undefined
+    let clearActiveTimer: (() => void) | undefined
     let wasHidden = !isDocumentVisible()
 
     const stopTimer = (): void => {
-      if (timer !== undefined) {
-        clearInterval(timer)
-        timer = undefined
+      if (clearActiveTimer !== undefined) {
+        const stop = clearActiveTimer
+        clearActiveTimer = undefined
+        stop()
       }
     }
 
     const startTimer = (): void => {
-      if (disposed || timer !== undefined || !isDocumentVisible()) return
-      timer = setInterval(() => {
+      if (disposed || clearActiveTimer !== undefined || !isDocumentVisible()) return
+      clearActiveTimer = startInterval(() => {
         if (disposed || !isDocumentVisible()) return
         onTickRef.current(Date.now())
       }, intervalMs)
@@ -176,7 +196,7 @@ export function useVisibilityClock(
         stopTimer()
         return
       }
-      const shouldSync = wasHidden || timer === undefined
+      const shouldSync = wasHidden || clearActiveTimer === undefined
       wasHidden = false
       if (shouldSync) onTickRef.current(Date.now())
       startTimer()
