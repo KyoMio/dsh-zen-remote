@@ -146,42 +146,10 @@ export const MAX_GATE_FRAME_BYTES = 1024 * 1024
  * DECLARED length exceeds {@link MAX_GATE_FRAME_BYTES} (the caller refuses,
  * never waits for bytes that must not arrive). */
 export function parseRfc6455Frames(buffer: Buffer): { frames: Rfc6455Frame[]; consumed: number; violated: boolean } {
-  const frames: Rfc6455Frame[] = []
-  let offset = 0
-  while (true) {
-    const remain = buffer.length - offset
-    if (remain < 2) break
-    const fin = (buffer[offset] & 0x80) !== 0
-    const opcode = buffer[offset] & 0x0f
-    const masked = (buffer[offset + 1] & 0x80) !== 0
-    let length = buffer[offset + 1] & 0x7f
-    let headerLength = 2
-    if (length === 126) {
-      if (remain < 4) break
-      length = buffer.readUInt16BE(offset + 2)
-      headerLength = 4
-    } else if (length === 127) {
-      if (remain < 10) break
-      const declared = buffer.readBigUInt64BE(offset + 2)
-      if (declared > BigInt(MAX_GATE_FRAME_BYTES)) return { frames, consumed: offset, violated: true }
-      length = Number(declared)
-      headerLength = 10
-    }
-    if (length > MAX_GATE_FRAME_BYTES) return { frames, consumed: offset, violated: true }
-    const maskLength = masked ? 4 : 0
-    if (remain < headerLength + maskLength + length) break
-    const maskAt = offset + headerLength
-    const payloadAt = maskAt + maskLength
-    const end = payloadAt + length
-    const payload = Buffer.from(buffer.subarray(payloadAt, end))
-    if (masked) {
-      const mask = buffer.subarray(maskAt, payloadAt)
-      for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4]
-    }
-    frames.push({ opcode, fin, payload, raw: Buffer.from(buffer.subarray(offset, end)) })
-    offset = end
-  }
-  return { frames, consumed: offset, violated: false }
+  const queue = new ChunkedByteQueue()
+  queue.push(buffer)
+  const { frames, violated } = parseQueuedFrames(queue, true)
+  return { frames, consumed: buffer.length - queue.length, violated }
 }
 
 /**
@@ -191,6 +159,12 @@ export function parseRfc6455Frames(buffer: Buffer): { frames: Rfc6455Frame[]; co
  * length exceeds {@link MAX_GATE_FRAME_BYTES}.
  */
 export function parseRfc6455FramesFromQueue(queue: ChunkedByteQueue): { frames: Rfc6455Frame[]; violated: boolean } {
+  return parseQueuedFrames(queue, false)
+}
+
+// The Buffer API returns raw and payload snapshots independent of the caller's
+// input and each other. The streaming path owns its chunks and can use views.
+function parseQueuedFrames(queue: ChunkedByteQueue, copyFrames: boolean): { frames: Rfc6455Frame[]; violated: boolean } {
   const frames: Rfc6455Frame[] = []
   while (true) {
     const remain = queue.length
@@ -218,16 +192,13 @@ export function parseRfc6455FramesFromQueue(queue: ChunkedByteQueue): { frames: 
     const maskLength = masked ? 4 : 0
     const frameLength = headerLength + maskLength + length
     if (remain < frameLength) break
-    const raw = queue.shift(frameLength)
-    const maskAt = headerLength
-    const payloadAt = maskAt + maskLength
-    let payload: Buffer
+    const bytes = queue.shift(frameLength)
+    const raw = copyFrames ? Buffer.from(bytes) : bytes
+    const body = raw.subarray(headerLength + maskLength)
+    const payload = masked || copyFrames ? Buffer.from(body) : body
     if (masked) {
-      payload = Buffer.from(raw.subarray(payloadAt, frameLength))
-      const mask = raw.subarray(maskAt, payloadAt)
+      const mask = raw.subarray(headerLength, headerLength + maskLength)
       for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4]
-    } else {
-      payload = raw.subarray(payloadAt, frameLength)
     }
     frames.push({ opcode, fin, payload, raw })
   }

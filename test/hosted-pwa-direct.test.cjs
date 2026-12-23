@@ -4805,3 +4805,256 @@ test('HostedDirectBridge: replacing the DataChannel discards queued outbound fra
     bridge.close()
   }
 })
+
+test('HostedDirectBridge: outQueue backpressure pauses upstream at >= 64 frames and resumes at <= 16 frames', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const { EventEmitter } = require('node:events')
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.after(() => t.mock.timers.reset())
+  const harness = createMockNdcHarness()
+  const originalRequest = http.request
+  let resPaused = 0
+  let resResumed = 0
+  let capturedRes = null
+  class FakeUpstreamRes extends EventEmitter {
+    constructor() {
+      super()
+      this.statusCode = 200
+      this.headers = { 'content-type': 'application/octet-stream' }
+    }
+    pause() { resPaused += 1 }
+    resume() { resResumed += 1 }
+    destroy() {}
+  }
+  class FakeUpstreamReq extends EventEmitter {
+    constructor(onResponse) {
+      super()
+      this.onResponse = onResponse
+    }
+    end() {
+      capturedRes = new FakeUpstreamRes()
+      this.onResponse(capturedRes)
+    }
+    write() { return true }
+    destroy() {}
+  }
+  http.request = (_options, onResponse) => new FakeUpstreamReq(onResponse)
+  t.after(() => { http.request = originalRequest })
+
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => 3080,
+    gatherTimeoutMs: 150,
+    handshakeTimeoutMs: 5000,
+    idleTimeoutMs: 5000,
+    loadNdc: async () => harness.ndc,
+  })
+  t.after(() => bridge.close())
+
+  await signalAndDrain(bridge, { deviceId: 'dev-watermarks', offerSdp: 'v=0' }, t)
+  const pc = harness.peers[0]
+  const dc = new harness.MockDc('dsh-direct', true)
+  let allowSends = 0
+  dc.bufferedAmount = () => (allowSends > 0 ? 0 : 512 * 1024)
+  const origSend = dc.sendMessage.bind(dc)
+  dc.sendMessage = (msg) => {
+    allowSends -= 1
+    return origSend(msg)
+  }
+  pc.emitDataChannel(dc)
+  dc.emitMessage({ t: 'req', id: 'wm1', method: 'GET', path: '/api/stream', headers: {} })
+  await flushMicrotasks()
+  assert.ok(capturedRes, 'upstream response received')
+  assert.equal(dc.sent.length, 0, 'response header stays queued under backpressure')
+
+  // 1 (res) + 62 (resChunk) = 63 frames -> below 64 high watermark.
+  capturedRes.emit('data', Buffer.alloc(62 * 16 * 1024, 2))
+  assert.equal(resPaused, 0, '63 queued frames must not pause upstream')
+
+  // 64th frame reaches high watermark -> triggers pause().
+  capturedRes.emit('data', Buffer.alloc(16 * 1024, 3))
+  assert.ok(resPaused > 0, '64 queued frames must pause upstream')
+
+  // Drain 47 frames -> 17 remaining (> 16 low watermark), must not resume yet.
+  resResumed = 0
+  allowSends = 47
+  t.mock.timers.tick(15)
+  await flushMicrotasks()
+  assert.equal(dc.sent.length, 47)
+  assert.equal(resResumed, 0, '17 queued frames must not resume upstream')
+
+  // Drain 1 more frame -> 16 remaining (<= 16 low watermark), must resume.
+  allowSends = 1
+  t.mock.timers.tick(15)
+  await flushMicrotasks()
+  assert.equal(dc.sent.length, 48)
+  assert.ok(resResumed > 0, '16 queued frames must resume upstream')
+
+  // Drain remaining 16 frames cleanly.
+  allowSends = 100
+  t.mock.timers.tick(15)
+  await flushMicrotasks()
+  assert.equal(dc.sent.length, 64)
+  assert.equal(JSON.parse(dc.sent[0]).t, 'res')
+  assert.equal(JSON.parse(dc.sent[63]).t, 'resChunk')
+})
+
+test('HostedDirectBridge: outQueue prefix compaction preserves strict FIFO order across repeated partial drains', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.after(() => t.mock.timers.reset())
+  const harness = createMockNdcHarness()
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => 3080,
+    gatherTimeoutMs: 150,
+    handshakeTimeoutMs: 5000,
+    idleTimeoutMs: 5000,
+    loadNdc: async () => harness.ndc,
+  })
+  t.after(() => bridge.close())
+
+  await signalAndDrain(bridge, { deviceId: 'dev-compact', offerSdp: 'v=0' }, t)
+  const pc = harness.peers[0]
+  const dc = new harness.MockDc('dsh-direct', true)
+  let allowSends = 0
+  dc.bufferedAmount = () => (allowSends > 0 ? 0 : 512 * 1024)
+  const origSend = dc.sendMessage.bind(dc)
+  dc.sendMessage = (msg) => {
+    allowSends -= 1
+    return origSend(msg)
+  }
+  pc.emitDataChannel(dc)
+
+  let nextSeq = 0
+  const enqueueBatch = async (count) => {
+    for (let i = 0; i < count; i += 1) {
+      dc.emitMessage({ t: 'ping', ts: nextSeq++ })
+    }
+    await flushMicrotasks()
+  }
+
+  // Round 1: enqueue 300, drain 260 (head=260 >= 256 && 260*2 >= 300 -> compacts with 40 remaining).
+  await enqueueBatch(300)
+  assert.equal(dc.sent.length, 0)
+  allowSends = 260
+  t.mock.timers.tick(15)
+  await flushMicrotasks()
+  assert.equal(dc.sent.length, 260)
+
+  // Round 2: enqueue 300 more (logical 340), drain 260 again (head=260 >= 256 && 260*2 >= 340 -> compacts with 80 remaining).
+  await enqueueBatch(300)
+  allowSends = 260
+  t.mock.timers.tick(15)
+  await flushMicrotasks()
+  assert.equal(dc.sent.length, 520)
+
+  // Round 3: enqueue 300 more (logical 380), then drain all remaining frames.
+  await enqueueBatch(300)
+  allowSends = 1000
+  t.mock.timers.tick(15)
+  await flushMicrotasks()
+  assert.equal(dc.sent.length, 900)
+  for (let i = 0; i < 900; i += 1) {
+    assert.equal(JSON.parse(dc.sent[i]).ts, i, `frame ${i} out of FIFO order`)
+  }
+})
+
+test('HostedDirectBridge: outQueue 4096 hard cap tracks logical queued count after partial drains and logs exact count', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.after(() => t.mock.timers.reset())
+  const harness = createMockNdcHarness()
+  const logs = []
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => 3080,
+    gatherTimeoutMs: 150,
+    handshakeTimeoutMs: 5000,
+    idleTimeoutMs: 5000,
+    onLog: (line) => logs.push(line),
+    loadNdc: async () => harness.ndc,
+  })
+  t.after(() => bridge.close())
+
+  await signalAndDrain(bridge, { deviceId: 'dev-cap', offerSdp: 'v=0' }, t)
+  const pc = harness.peers[0]
+  const dc = new harness.MockDc('dsh-direct', true)
+  let allowSends = 0
+  dc.bufferedAmount = () => (allowSends > 0 ? 0 : 512 * 1024)
+  const origSend = dc.sendMessage.bind(dc)
+  dc.sendMessage = (msg) => {
+    allowSends -= 1
+    return origSend(msg)
+  }
+  pc.emitDataChannel(dc)
+
+  // Enqueue 300, partially drain 200 -> head=200 (< 256 compaction threshold), logical queued = 100.
+  for (let i = 0; i < 300; i += 1) {
+    dc.emitMessage({ t: 'ping', ts: i })
+  }
+  await flushMicrotasks()
+  allowSends = 200
+  t.mock.timers.tick(15)
+  await flushMicrotasks()
+  assert.equal(dc.sent.length, 200)
+
+  // Enqueue 3996 more -> logical queued reaches exactly 4096 (raw backing length 4296); must stay open.
+  for (let i = 0; i < 3996; i += 1) {
+    dc.emitMessage({ t: 'ping', ts: 300 + i })
+  }
+  await flushMicrotasks()
+  assert.equal(bridge.stats().activeSessions, 1, 'session must stay open at exactly 4096 logical queued frames')
+  assert.equal(pc.closed, false)
+
+  // One more frame exceeds 4096 -> must close session and log exact logical count 4096.
+  dc.emitMessage({ t: 'ping', ts: 9999 })
+  await flushMicrotasks()
+  assert.equal(bridge.stats().activeSessions, 0, '4097th logical queued frame must close session')
+  assert.equal(pc.closed, true)
+  assert.ok(
+    logs.some((line) => line.includes('datachannel outbound queue full (4096)')),
+    `expected queue full log with count 4096, got: ${JSON.stringify(logs)}`,
+  )
+})
+
+test('HostedDirectBridge: replacing DataChannel after partial drain resets outQueueHead to zero', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.after(() => t.mock.timers.reset())
+  const harness = createMockNdcHarness()
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => 3080,
+    gatherTimeoutMs: 150,
+    handshakeTimeoutMs: 5000,
+    idleTimeoutMs: 5000,
+    loadNdc: async () => harness.ndc,
+  })
+  t.after(() => bridge.close())
+
+  await signalAndDrain(bridge, { deviceId: 'dev-reset-head', offerSdp: 'v=0' }, t)
+  const pc = harness.peers[0]
+  const dcOld = new harness.MockDc('dsh-direct', true)
+  let allowSends = 0
+  dcOld.bufferedAmount = () => (allowSends > 0 ? 0 : 512 * 1024)
+  const origSend = dcOld.sendMessage.bind(dcOld)
+  dcOld.sendMessage = (msg) => {
+    allowSends -= 1
+    return origSend(msg)
+  }
+  pc.emitDataChannel(dcOld)
+
+  for (let i = 0; i < 20; i += 1) {
+    dcOld.emitMessage({ t: 'ping', ts: i })
+  }
+  await flushMicrotasks()
+  allowSends = 10
+  t.mock.timers.tick(15)
+  await flushMicrotasks()
+  assert.equal(dcOld.sent.length, 10, 'old channel partially drained so outQueueHead > 0')
+
+  const dcNew = new harness.MockDc('dsh-direct', true)
+  pc.emitDataChannel(dcNew)
+  assert.equal(dcNew.sent.length, 0)
+  dcNew.emitMessage({ t: 'ping', ts: 777 })
+  await flushMicrotasks()
+  assert.equal(dcNew.sent.length, 1, 'reset outQueueHead must allow immediate delivery on replacement channel')
+  assert.equal(JSON.parse(dcNew.sent[0]).ts, 777)
+})

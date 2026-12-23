@@ -112,40 +112,9 @@ export class ChunkedByteQueue {
    */
   shift(byteLength: number): Buffer {
     if (byteLength <= 0 || this.totalLength === 0) return EMPTY_BUFFER
-    const count = Math.min(byteLength, this.totalLength)
-    const headChunk = this.chunks[this.headIndex]
-    const headAvail = headChunk.length - this.headOffset
-    if (headAvail >= count) {
-      const slice = headChunk.subarray(this.headOffset, this.headOffset + count)
-      this.headOffset += count
-      this.totalLength -= count
-      if (this.headOffset === headChunk.length) {
-        this.chunks[this.headIndex] = EMPTY_BUFFER
-        this.headIndex += 1
-        this.headOffset = 0
-        this.maybeCompact()
-      }
-      return slice
-    }
-
-    const out = Buffer.allocUnsafe(count)
-    let written = 0
-    while (written < count) {
-      const chunk = this.chunks[this.headIndex]
-      const avail = chunk.length - this.headOffset
-      const take = Math.min(avail, count - written)
-      chunk.copy(out, written, this.headOffset, this.headOffset + take)
-      written += take
-      this.headOffset += take
-      this.totalLength -= take
-      if (this.headOffset === chunk.length) {
-        this.chunks[this.headIndex] = EMPTY_BUFFER
-        this.headIndex += 1
-        this.headOffset = 0
-      }
-    }
-    this.maybeCompact()
-    return out
+    const bytes = this.peekHeader(byteLength)
+    this.discard(bytes.length)
+    return bytes
   }
 
   /**
@@ -162,7 +131,7 @@ export class ChunkedByteQueue {
       if (avail > remaining) {
         this.headOffset += remaining
         this.totalLength -= remaining
-        return count
+        break
       }
       remaining -= avail
       this.totalLength -= avail

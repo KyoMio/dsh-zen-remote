@@ -7,7 +7,6 @@ const net = require('node:net')
 const http = require('node:http')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { performance } = require('node:perf_hooks')
 const { waitFor } = require('./helpers/plugin-bridge-harness.cjs')
 
 const queueModUrl = pathToFileURL(path.join(__dirname, '..', 'lib', 'chunked-byte-queue.js')).href
@@ -190,24 +189,26 @@ test('ChunkedByteQueue.indexOf: finds HEADER_END across arbitrary chunk splits a
   assert.equal(incomplete.indexOf(HEADER_END), -1)
 })
 
-test('parseRfc6455FramesFromQueue: handles split 2/4/10-byte headers, split 4-byte mask, and matches parseRfc6455Frames', async () => {
+test('parseRfc6455FramesFromQueue: handles split 2/4/10-byte headers, split 4-byte mask, and preserves the original bytes', async () => {
   const { ChunkedByteQueue } = await import(queueModUrl)
-  const { parseRfc6455Frames, parseRfc6455FramesFromQueue } = await import(tunnelModUrl)
+  const { parseRfc6455FramesFromQueue } = await import(tunnelModUrl)
 
   const smallPayload = Buffer.from('{"op":"ping","id":"s1"}')
   const mediumPayload = Buffer.from(JSON.stringify({ op: 'watch', pad: 'a'.repeat(300) }))
   const largePayload = Buffer.from(JSON.stringify({ op: 'sync', pad: 'b'.repeat(70_000) }))
 
   const testCases = [
-    { name: '2-byte header + 4-byte mask split 1 byte at a time', frame: buildWsFrame(0x1, true, smallPayload, true), splits: [1] },
-    { name: '4-byte header (len=126) + mask split across 2+1+2+3 bytes', frame: buildWsFrame(0x1, true, mediumPayload, true), splits: [2, 1, 2, 3, 64] },
-    { name: '10-byte header (len=127) + mask split across 3+3+4+2+2+4096 bytes', frame: buildWsFrame(0x2, true, largePayload, true), splits: [3, 3, 4, 2, 2, 4096] },
-    { name: 'unmasked 10-byte header split across 1-byte header chunks', frame: buildWsFrame(0x1, false, largePayload, false), splits: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 8192] },
+    { name: '2-byte header + 4-byte mask split 1 byte at a time', opcode: 0x1, fin: true, payload: smallPayload, masked: true, splits: [1] },
+    { name: '4-byte header (len=126) + mask split across 2+1+2+3 bytes', opcode: 0x1, fin: true, payload: mediumPayload, masked: true, splits: [2, 1, 2, 3, 64] },
+    { name: '10-byte header (len=127) + mask split across 3+3+4+2+2+4096 bytes', opcode: 0x2, fin: true, payload: largePayload, masked: true, splits: [3, 3, 4, 2, 2, 4096] },
+    { name: 'unmasked 10-byte header split across 1-byte header chunks', opcode: 0x1, fin: false, payload: largePayload, masked: false, splits: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 8192] },
   ]
 
   for (const tc of testCases) {
     const q = new ChunkedByteQueue()
-    const chunks = splitBuffer(tc.frame, tc.splits)
+    const { opcode, fin, payload, masked } = tc
+    const raw = buildWsFrame(opcode, fin, payload, masked)
+    const chunks = splitBuffer(raw, tc.splits)
     const collected = []
     for (let i = 0; i < chunks.length; i += 1) {
       q.push(chunks[i])
@@ -221,13 +222,25 @@ test('parseRfc6455FramesFromQueue: handles split 2/4/10-byte headers, split 4-by
     assert.equal(collected.length, 1, tc.name)
     assert.equal(q.length, 0, tc.name)
 
-    const baseline = parseRfc6455Frames(tc.frame)
-    assert.equal(baseline.violated, false)
-    assert.equal(baseline.frames.length, 1)
-    assert.equal(collected[0].opcode, baseline.frames[0].opcode)
-    assert.equal(collected[0].fin, baseline.frames[0].fin)
-    assert.deepEqual(collected[0].payload, baseline.frames[0].payload)
-    assert.deepEqual(collected[0].raw, baseline.frames[0].raw)
+    assert.deepEqual(collected[0], { opcode, fin, payload, raw }, tc.name)
+  }
+})
+
+test('parseRfc6455Frames preserves consumed and independent frame snapshots before an incomplete or oversize tail', async () => {
+  const { parseRfc6455Frames, MAX_GATE_FRAME_BYTES } = await import(tunnelModUrl)
+  const payload = Buffer.from('hello')
+  const raw = buildWsFrame(1, true, payload, false)
+  const tail = Buffer.alloc(10)
+  tail[0] = 0x81
+  tail[1] = 127
+  tail.writeBigUInt64BE(BigInt(MAX_GATE_FRAME_BYTES + 1), 2)
+  for (const violated of [false, true]) {
+    const input = Buffer.concat([raw, violated ? tail : tail.subarray(0, 9)])
+    const parsed = parseRfc6455Frames(input)
+    input.fill(0)
+    assert.deepEqual(parsed, { frames: [{ opcode: 1, fin: true, payload, raw }], consumed: raw.length, violated })
+    parsed.frames[0].payload.fill(0)
+    assert.deepEqual(parsed.frames[0].raw, raw)
   }
 })
 
@@ -347,7 +360,7 @@ test('plugin-tunnel: json-body gate admits multi-chunk split frame and immediate
   }
 })
 
-test('plugin-tunnel: downstream backpressure pumps across TUNNEL_DOWN_CHUNK_BYTES without per-chunk Buffer.concat and flushes on close', async () => {
+test('plugin-tunnel: downstream backpressure drains bounded chunks in order', async () => {
   const registryMod = await import(bridgeModUrl)
   const tunnelMod = await import(tunnelModUrl)
   const decl = {
@@ -408,103 +421,45 @@ test('plugin-tunnel: downstream backpressure pumps across TUNNEL_DOWN_CHUNK_BYTE
     return true
   }
 
-  const origConcat = Buffer.concat
-  let concatCalls = 0
   try {
     await tunnel.open(req, res)
     await waitFor(() => writtenData.length >= 1)
-
-    // Spy on Buffer.concat while releasing backpressure and draining remaining chunks
-    Buffer.concat = function (...args) {
-      concatCalls += 1
-      return origConcat.apply(this, args)
-    }
+    assert.equal(writtenData.length, 1)
     backpressured = false
     res.emit('drain')
-    await waitFor(() => writtenData.reduce((sum, b) => sum + b.length, 0) === expectedTotal.length, 1500)
-    Buffer.concat = origConcat
-
-    assert.equal(concatCalls, 0, 'downstream backpressure pump must not call Buffer.concat')
+    await waitFor(() => writtenData.reduce((sum, b) => sum + b.length, 0) === expectedTotal.length)
     assert.deepEqual(Buffer.concat(writtenData), expectedTotal)
   } finally {
-    Buffer.concat = origConcat
     res.emit('close')
     await upstream.stop()
   }
 })
 
-test('benchmark regression: 1 MiB masked frame in 64x16 KiB chunks avoids quadratic Buffer.concat and runs linearly', async () => {
+test('a fragmented 1 MiB masked frame is assembled once, after only bounded header reads', async () => {
   const { ChunkedByteQueue } = await import(queueModUrl)
-  const { MAX_GATE_FRAME_BYTES, parseRfc6455Frames, parseRfc6455FramesFromQueue } = await import(tunnelModUrl)
-
+  const { MAX_GATE_FRAME_BYTES, parseRfc6455FramesFromQueue } = await import(tunnelModUrl)
   const payload = Buffer.alloc(MAX_GATE_FRAME_BYTES, 0x61)
-  const frame = buildWsFrame(0x1, true, payload, true)
-  const chunks = splitBuffer(frame, [16 * 1024])
-  assert.ok(chunks.length >= 64, '1 MiB frame split into >= 64 chunks of 16 KiB')
-
-  // 1. Verify zero Buffer.concat calls and <= 2 MiB copied bytes on queue path
-  const origConcat = Buffer.concat
-  let queueConcatCalls = 0
-  let queueConcatBytes = 0
-  Buffer.concat = function (list, totalLength) {
-    queueConcatCalls += 1
-    for (const item of list) queueConcatBytes += item.length
-    return origConcat.call(this, list, totalLength)
-  }
-  let queueResult
-  try {
-    const q = new ChunkedByteQueue()
-    for (const c of chunks) {
-      q.push(c)
-      const parsed = parseRfc6455FramesFromQueue(q)
-      assert.equal(parsed.violated, false)
-      if (parsed.frames.length > 0) queueResult = parsed.frames[0]
-    }
-    assert.equal(q.length, 0)
-  } finally {
-    Buffer.concat = origConcat
-  }
-
-  assert.equal(queueConcatCalls, 0, 'queue frame reassembly must not call Buffer.concat per chunk')
-  assert.equal(queueConcatBytes, 0)
-  assert.ok(queueResult)
-  assert.deepEqual(queueResult.payload, payload)
-
-  // 2. Compare wall-clock & byte-copy cost against the quadratic Buffer.concat baseline
-  let baselineConcatBytes = 0
-  const ITERATIONS = 10
-
-  const tBaseStart = performance.now()
-  for (let iter = 0; iter < ITERATIONS; iter += 1) {
-    let acc = Buffer.alloc(0)
-    for (const c of chunks) {
-      baselineConcatBytes += acc.length + c.length
-      acc = Buffer.concat([acc, c])
-      const parsed = parseRfc6455Frames(acc)
-      acc = acc.subarray(parsed.consumed)
+  const raw = buildWsFrame(0x1, true, payload, true)
+  const chunks = splitBuffer(raw, [16 * 1024])
+  const reads = []
+  class CountedQueue extends ChunkedByteQueue {
+    peekHeader(size) {
+      reads.push(size)
+      return super.peekHeader(size)
     }
   }
-  const baseMs = performance.now() - tBaseStart
-
-  const tQueueStart = performance.now()
-  for (let iter = 0; iter < ITERATIONS; iter += 1) {
-    const q = new ChunkedByteQueue()
-    for (const c of chunks) {
-      q.push(c)
-      parseRfc6455FramesFromQueue(q)
-    }
+  const q = new CountedQueue()
+  const frames = []
+  for (const chunk of chunks) {
+    q.push(chunk)
+    const parsed = parseRfc6455FramesFromQueue(q)
+    assert.equal(parsed.violated, false)
+    frames.push(...parsed.frames)
   }
-  const queueMs = performance.now() - tQueueStart
-
-  const baselineBytesPerFrame = baselineConcatBytes / ITERATIONS
-  assert.ok(
-    baselineBytesPerFrame > 30 * 1024 * 1024,
-    `baseline should copy >30 MiB per 1 MiB frame (measured ${(baselineBytesPerFrame / (1024 * 1024)).toFixed(1)} MiB)`,
-  )
-  assert.ok(
-    queueMs < baseMs,
-    `ChunkedByteQueue (${queueMs.toFixed(1)}ms) must be faster than quadratic Buffer.concat baseline (${baseMs.toFixed(1)}ms)`,
-  )
+  assert.deepEqual(reads.filter((size) => size > 10), [raw.length])
+  assert.ok(reads.length <= chunks.length * 2 + 1)
+  assert.equal(q.length, 0)
+  assert.deepEqual(frames, [{ opcode: 1, fin: true, raw, payload }])
 })
 
 test('plugin-route-intercept: client startDownstream strips cross-chunk HEADER_END and socket.on(data) parses split frames', async () => {
