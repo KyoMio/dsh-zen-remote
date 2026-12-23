@@ -6381,3 +6381,571 @@ test('HostedDirectBridge telemetry dedup: onIceStateChange(failed) before answer
   assert.equal(bridge.stats().signalFailures['answer-timeout'], 2)
   assert.deepEqual(telemetry, ['webrtc_ice_timeout'], 'standalone answer-timeout must still emit webrtc_ice_timeout')
 })
+
+test('hasTurnIceServer detects TURN objects and desktop ICE budgets stay strictly below 8000ms client abort', async () => {
+  const {
+    hasTurnIceServer,
+    resolveHostedIceServers,
+    DEFAULT_ICE_GATHER_MAX_MS,
+    DEFAULT_ICE_ANSWER_TIMEOUT_MS,
+  } = await import(DIRECT_URL)
+
+  assert.equal(hasTurnIceServer([]), false)
+  assert.equal(hasTurnIceServer(['stun:stun.example.test:3478']), false)
+  assert.equal(hasTurnIceServer([{ hostname: 'stun.example.test', port: 3478 }]), false)
+  assert.equal(
+    hasTurnIceServer(resolveHostedIceServers([{ urls: 'stun:stun.example.test:3478' }], undefined)),
+    false,
+  )
+  assert.equal(
+    hasTurnIceServer(
+      resolveHostedIceServers(
+        [
+          { urls: 'stun:stun.example.test:3478' },
+          { urls: 'turns:turn.example.test:5349?transport=tcp', username: 'u', credential: 'p' },
+        ],
+        undefined,
+      ),
+    ),
+    true,
+  )
+  assert.ok(
+    DEFAULT_ICE_GATHER_MAX_MS + DEFAULT_ICE_ANSWER_TIMEOUT_MS < 8000,
+    `desktop gather (${DEFAULT_ICE_GATHER_MAX_MS}) + answer (${DEFAULT_ICE_ANSWER_TIMEOUT_MS}) must stay strictly below 8000ms client signal abort`,
+  )
+})
+
+test('HostedDirectBridge.handleSignal: TURN-aware ICE gathering preserves late relay candidates and caps unreachable TURN at maxGatherMs', async (t) => {
+  const {
+    HostedDirectBridge,
+    DEFAULT_ICE_GATHER_SETTLE_MS,
+    DEFAULT_ICE_GATHER_MAX_MS,
+  } = await import(DIRECT_URL)
+
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.after(() => t.mock.timers.reset())
+
+  const turnIce = [
+    { urls: 'stun:stun.example.test:3478' },
+    { urls: 'turns:turn.example.test:5349?transport=tcp', username: 'u', credential: 'p' },
+  ]
+
+  // 1. STUN-only keeps fast 400ms settle after first srflx.
+  {
+    const { peers, module } = createMockNdcModule()
+    const bridge = new HostedDirectBridge({
+      getTargetPort: () => 3080,
+      getIceServers: () => [{ urls: 'stun:stun.example.test:3478' }],
+      loadNdc: async () => module,
+    })
+    t.after(() => bridge.close())
+    let resolved = null
+    const p = bridge.handleSignal({ deviceId: 'dev-stun-only', offerSdp: 'v=0' }).then((r) => { resolved = r; return r })
+    await flushMicrotasks()
+    peers[0].emitDescription('v=0\r\nstun-answer', 'answer')
+    peers[0].emitCandidate('candidate:1 1 UDP 2122252543 192.168.1.20 50000 typ host', '0')
+    t.mock.timers.tick(50)
+    peers[0].emitCandidate('candidate:2 1 UDP 1686052607 203.0.113.9 50001 typ srflx raddr 192.168.1.20 rport 50000', '0')
+    t.mock.timers.tick(DEFAULT_ICE_GATHER_SETTLE_MS - 1)
+    await flushMicrotasks()
+    assert.equal(resolved, null)
+    t.mock.timers.tick(1)
+    await flushMicrotasks()
+    assert.ok(resolved, 'STUN-only must settle 400ms after first srflx')
+    assert.equal(resolved.ok, true)
+    assert.equal(bridge.stats().lastGatherTurnConfigured, false)
+    assert.equal(bridge.stats().lastGatherHasRelay, false)
+    await p
+  }
+
+  // 2. TURN configured: srflx at 50ms must NOT cut off at 450ms; relay at 900ms is captured and settles after trailing window.
+  {
+    const { peers, module } = createMockNdcModule()
+    const bridge = new HostedDirectBridge({
+      getTargetPort: () => 3080,
+      getIceServers: () => turnIce,
+      loadNdc: async () => module,
+    })
+    t.after(() => bridge.close())
+    let resolved = null
+    const p = bridge.handleSignal({ deviceId: 'dev-turn-late-relay', offerSdp: 'v=0' }).then((r) => { resolved = r; return r })
+    await flushMicrotasks()
+    peers[0].emitDescription('v=0\r\nturn-answer', 'answer')
+    peers[0].emitCandidate('candidate:1 1 UDP 2122252543 192.168.1.20 50000 typ host', '0')
+    t.mock.timers.tick(50)
+    peers[0].emitCandidate('candidate:2 1 UDP 1686052607 203.0.113.9 50001 typ srflx raddr 192.168.1.20 rport 50000', '0')
+    t.mock.timers.tick(DEFAULT_ICE_GATHER_SETTLE_MS)
+    await flushMicrotasks()
+    assert.equal(resolved, null, 'TURN-configured gather must not cut off at 450ms after srflx')
+    t.mock.timers.tick(450)
+    assert.equal(resolved, null, 'must still be waiting for relay at 900ms')
+    peers[0].emitCandidate('candidate:3 1 TCP 41885439 198.51.100.7 50002 typ relay raddr 203.0.113.9 rport 50001', '0')
+    t.mock.timers.tick(150)
+    peers[0].emitCandidate('candidate:4 1 UDP 41885438 198.51.100.8 50003 typ relay raddr 203.0.113.9 rport 50001', '0')
+    await flushMicrotasks()
+    assert.equal(resolved, null, 'must keep trailing window open for additional relay candidates')
+    t.mock.timers.tick(DEFAULT_ICE_GATHER_SETTLE_MS - 150)
+    await flushMicrotasks()
+    assert.ok(resolved, 'must settle once trailing window after first relay elapses')
+    assert.equal(resolved.ok, true)
+    assert.equal(resolved.candidates.filter((c) => /\btyp relay\b/.test(c.candidate)).length, 2)
+    assert.equal(bridge.stats().lastGatherTurnConfigured, true)
+    assert.equal(bridge.stats().lastGatherHasRelay, true)
+    await p
+  }
+
+  // 3. TURN configured but unreachable: gracefully falls back at maxGatherMs without hanging.
+  {
+    const { peers, module } = createMockNdcModule()
+    const logs = []
+    const bridge = new HostedDirectBridge({
+      getTargetPort: () => 3080,
+      getIceServers: () => turnIce,
+      loadNdc: async () => module,
+      onLog: (msg) => logs.push(msg),
+    })
+    t.after(() => bridge.close())
+    let resolved = null
+    const p = bridge.handleSignal({ deviceId: 'dev-turn-unreachable', offerSdp: 'v=0' }).then((r) => { resolved = r; return r })
+    await flushMicrotasks()
+    peers[0].emitDescription('v=0\r\nturn-timeout-answer', 'answer')
+    peers[0].emitCandidate('candidate:1 1 UDP 2122252543 192.168.1.20 50000 typ host', '0')
+    t.mock.timers.tick(50)
+    peers[0].emitCandidate('candidate:2 1 UDP 1686052607 203.0.113.9 50001 typ srflx raddr 192.168.1.20 rport 50000', '0')
+    t.mock.timers.tick(DEFAULT_ICE_GATHER_MAX_MS - 51)
+    await flushMicrotasks()
+    assert.equal(resolved, null, 'must wait until maxGatherMs when TURN is configured and no relay arrives')
+    t.mock.timers.tick(1)
+    await flushMicrotasks()
+    assert.ok(resolved, 'must return existing candidates at maxGatherMs when TURN is unreachable')
+    assert.equal(resolved.ok, true)
+    assert.equal(resolved.candidates.length, 2)
+    assert.equal(bridge.stats().lastGatherTurnConfigured, true)
+    assert.equal(bridge.stats().lastGatherHasRelay, false)
+    assert.ok(logs.some((line) => line.includes('turn=true') && line.includes('relay=false')))
+    await p
+  }
+})
+
+test('direct-client.js: TURN-aware ICE gathering preserves late relay candidates and caps unreachable TURN at 2200ms', async () => {
+  async function bootTurnGatherClient(iceServers) {
+    let now = 0
+    let nextTimerId = 0
+    const timeouts = new Map()
+    const intervals = new Map()
+    const signalBodies = []
+    const pcConfigs = []
+    let latestPc = null
+    let latestDc = null
+
+    class FakeDc {
+      constructor(label) { this.label = label; this.readyState = 'connecting' }
+      send() {}
+      close() { this.readyState = 'closed' }
+    }
+    class FakePeerConnection {
+      constructor(config) {
+        latestPc = this
+        pcConfigs.push(config)
+        this.iceConnectionState = 'new'
+        this.iceGatheringState = 'gathering'
+        this.localDescription = { sdp: 'v=0\r\noffer', type: 'offer' }
+      }
+      createDataChannel(label) { latestDc = new FakeDc(label); return latestDc }
+      createOffer() { return Promise.resolve({ sdp: 'v=0\r\noffer', type: 'offer' }) }
+      setLocalDescription() { return Promise.resolve() }
+      setRemoteDescription() {
+        this.iceConnectionState = 'connected'
+        latestDc.readyState = 'open'
+        latestDc.onopen?.()
+        return Promise.resolve()
+      }
+      addIceCandidate() { return Promise.resolve() }
+      close() { this.iceConnectionState = 'closed' }
+    }
+
+    const fakeWindow = {
+      location: { origin: 'https://pwa.test', host: 'pwa.test', protocol: 'https:' },
+      __DSH_PWA__: { hosted: { routeId: 'abcd', stunServers: ['stun:s.test:19393'] } },
+      RTCPeerConnection: FakePeerConnection,
+      WebSocket: function FakeNativeWs(url) { this.url = url; this.native = true },
+      fetch: async (url, init) => {
+        if (String(url).includes('/pwa/direct/ice')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, iceServers, stunServers: ['stun:s.test:19393'] }) }
+        }
+        if (String(url).includes('/pwa/direct/signal')) {
+          signalBodies.push(JSON.parse(init.body))
+          return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's1', answerSdp: 'v=0\r\nans', answerType: 'answer', candidates: [] }) }
+        }
+        return { ok: true, status: 200, json: async () => ({}) }
+      },
+    }
+
+    const ctx = vm.createContext({
+      window: fakeWindow,
+      document: { visibilityState: 'visible', addEventListener: () => {} },
+      RTCPeerConnection: FakePeerConnection,
+      AbortController: globalThis.AbortController,
+      Headers: globalThis.Headers,
+      ReadableStream: globalThis.ReadableStream,
+      Response: globalThis.Response,
+      URL, TextEncoder, TextDecoder, Uint8Array, ArrayBuffer, Map, Date,
+      atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+      btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+      setInterval: (fn, ms) => { const id = ++nextTimerId; intervals.set(id, { fn, ms }); return id },
+      clearInterval: (id) => intervals.delete(id),
+      setTimeout: (fn, ms) => { const id = ++nextTimerId; timeouts.set(id, { fn, due: now + ms, ms }); return id },
+      clearTimeout: (id) => timeouts.delete(id),
+    })
+
+    const flush = async () => {
+      for (let i = 0; i < 12; i += 1) await new Promise((r) => setImmediate(r))
+    }
+    const advance = async (ms) => {
+      const target = now + ms
+      while (true) {
+        let nextEntry = null
+        for (const [id, timer] of timeouts.entries()) {
+          if (timer.due <= target && (nextEntry === null || timer.due < nextEntry[1].due)) {
+            nextEntry = [id, timer]
+          }
+        }
+        if (nextEntry === null) break
+        timeouts.delete(nextEntry[0])
+        now = nextEntry[1].due
+        nextEntry[1].fn()
+        await flush()
+      }
+      now = target
+      await flush()
+    }
+
+    vm.runInContext(DIRECT_CLIENT_JS, ctx)
+    await flush()
+    return {
+      get pc() { return latestPc },
+      stats: () => fakeWindow.__DSH_PWA__.directStats(),
+      pcConfigs,
+      signalBodies,
+      advance,
+    }
+  }
+
+  const turnIce = [
+    { urls: 'stun:s.test:19393' },
+    { urls: 'turns:turn.example.test:5349?transport=tcp', username: 'u', credential: 'secret-turn-cred' },
+  ]
+
+  // 1. STUN-only still posts at 50 + 400 = 450ms.
+  {
+    const client = await bootTurnGatherClient([{ urls: 'stun:s.test:19393' }])
+    await client.advance(50)
+    client.pc.onicecandidate({ candidate: { candidate: 'candidate:2 1 UDP 1686052607 203.0.113.5 50002 typ srflx', sdpMid: '0' } })
+    await client.advance(400)
+    assert.equal(client.signalBodies.length, 1)
+    assert.equal(client.stats().turnConfigured, false)
+    assert.equal(client.stats().lastGatherHasRelay, false)
+    assert.equal(client.pcConfigs[0].iceTransportPolicy, 'all')
+  }
+
+  // 2. TURN configured: srflx at 50ms does NOT cut off at 450ms; relay at 900ms is sent in /pwa/direct/signal.
+  {
+    const client = await bootTurnGatherClient(turnIce)
+    await client.advance(50)
+    client.pc.onicecandidate({ candidate: { candidate: 'candidate:2 1 UDP 1686052607 203.0.113.5 50002 typ srflx', sdpMid: '0' } })
+    await client.advance(400)
+    assert.equal(client.signalBodies.length, 0, 'TURN-configured client must not cut off at 450ms after srflx')
+    await client.advance(450)
+    assert.equal(client.signalBodies.length, 0, 'must still be gathering at 900ms waiting for relay')
+    client.pc.onicecandidate({ candidate: { candidate: 'candidate:3 1 TCP 41885439 198.51.100.2 50000 typ relay', sdpMid: '0' } })
+    await client.advance(399)
+    assert.equal(client.signalBodies.length, 0, 'must wait trailing window after relay')
+    await client.advance(1)
+    assert.equal(client.signalBodies.length, 1)
+    assert.ok(client.signalBodies[0].candidates.some((c) => /\btyp relay\b/.test(c.candidate)))
+    assert.ok(!JSON.stringify(client.signalBodies[0]).includes('secret-turn-cred'), 'TURN credential must never enter signal body')
+    assert.equal(client.stats().turnConfigured, true)
+    assert.equal(client.stats().lastGatherHasRelay, true)
+    assert.equal(client.stats().iceTransportPolicy, 'all')
+  }
+
+  // 3. TURN configured but unreachable: posts at 2200ms maxGatherMs with existing candidates.
+  {
+    const client = await bootTurnGatherClient(turnIce)
+    await client.advance(50)
+    client.pc.onicecandidate({ candidate: { candidate: 'candidate:2 1 UDP 1686052607 203.0.113.5 50002 typ srflx', sdpMid: '0' } })
+    await client.advance(2149)
+    assert.equal(client.signalBodies.length, 0)
+    await client.advance(1)
+    assert.equal(client.signalBodies.length, 1)
+    assert.equal(client.signalBodies[0].candidates.length, 1)
+    assert.equal(client.stats().turnConfigured, true)
+    assert.equal(client.stats().lastGatherHasRelay, false)
+  }
+})
+
+test('direct-client.js: switches to iceTransportPolicy relay after ICE failure when TURN is configured and resets after STABLE_DIRECT_MS or network change', async () => {
+  async function bootReconnectClient(iceServers) {
+    let now = 0
+    let nextTimerId = 0
+    const timeouts = new Map()
+    const intervals = new Map()
+    const winListeners = new Map()
+    const connListeners = new Map()
+    const peers = []
+    const pcConfigs = []
+
+    class FakeDc {
+      constructor(label) { this.label = label; this.readyState = 'connecting' }
+      send() {}
+      close() { this.readyState = 'closed' }
+    }
+    class FakePeerConnection {
+      constructor(config) {
+        pcConfigs.push(config)
+        this.connectionState = 'new'
+        this.iceConnectionState = 'new'
+        this.iceGatheringState = 'complete'
+        this.localDescription = { sdp: 'v=0\r\noffer', type: 'offer' }
+        this.dc = null
+        peers.push(this)
+      }
+      createDataChannel(label) { this.dc = new FakeDc(label); return this.dc }
+      createOffer() { return Promise.resolve({ sdp: 'v=0\r\noffer', type: 'offer' }) }
+      setLocalDescription() { return Promise.resolve() }
+      setRemoteDescription() { return Promise.resolve() }
+      addIceCandidate() { return Promise.resolve() }
+      close() { this.connectionState = 'closed'; this.iceConnectionState = 'closed' }
+    }
+
+    const fakeWindow = {
+      location: { origin: 'https://pwa.test', host: 'pwa.test', protocol: 'https:' },
+      __DSH_PWA__: { hosted: { routeId: 'abcd', stunServers: ['stun:s.test:19393'] } },
+      RTCPeerConnection: FakePeerConnection,
+      WebSocket: function FakeNativeWs(url) { this.url = url; this.native = true },
+      addEventListener: (ev, fn) => winListeners.set(ev, fn),
+      fetch: async (url) => {
+        if (String(url).includes('/pwa/direct/ice')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, iceServers, stunServers: ['stun:s.test:19393'] }) }
+        }
+        if (String(url).includes('/pwa/direct/signal')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's' + peers.length, answerSdp: 'v=0\r\nans', answerType: 'answer', candidates: [] }) }
+        }
+        return { ok: true, status: 200, json: async () => ({}) }
+      },
+    }
+
+    const ctx = vm.createContext({
+      window: fakeWindow,
+      document: { visibilityState: 'visible', addEventListener: () => {} },
+      navigator: { connection: { addEventListener: (ev, fn) => connListeners.set(ev, fn) } },
+      RTCPeerConnection: FakePeerConnection,
+      AbortController: globalThis.AbortController,
+      Headers: globalThis.Headers,
+      ReadableStream: globalThis.ReadableStream,
+      Response: globalThis.Response,
+      URL, TextEncoder, TextDecoder, Uint8Array, ArrayBuffer, Map, Date,
+      atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+      btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+      setInterval: (fn, ms) => { const id = ++nextTimerId; intervals.set(id, { fn, ms }); return id },
+      clearInterval: (id) => intervals.delete(id),
+      setTimeout: (fn, ms) => { const id = ++nextTimerId; timeouts.set(id, { fn, due: now + ms, ms }); return id },
+      clearTimeout: (id) => timeouts.delete(id),
+    })
+
+    const flush = async () => {
+      for (let i = 0; i < 12; i += 1) await new Promise((r) => setImmediate(r))
+    }
+    const advance = async (ms) => {
+      const target = now + ms
+      while (true) {
+        let nextEntry = null
+        for (const [id, timer] of timeouts.entries()) {
+          if (timer.due <= target && (nextEntry === null || timer.due < nextEntry[1].due)) {
+            nextEntry = [id, timer]
+          }
+        }
+        if (nextEntry === null) break
+        timeouts.delete(nextEntry[0])
+        now = nextEntry[1].due
+        nextEntry[1].fn()
+        await flush()
+      }
+      now = target
+      await flush()
+    }
+
+    vm.runInContext(DIRECT_CLIENT_JS, ctx)
+    await flush()
+    return {
+      peers,
+      pcConfigs,
+      winListeners,
+      connListeners,
+      stats: () => fakeWindow.__DSH_PWA__.directStats(),
+      advance,
+      flush,
+    }
+  }
+
+  const turnIce = [
+    { urls: 'stun:s.test:19393' },
+    { urls: 'turns:turn.example.test:5349?transport=tcp', username: 'u', credential: 'p' },
+  ]
+
+  // 1. TURN configured + ice-failed -> 2nd attempt uses relay; after STABLE_DIRECT_MS -> restores 'all'.
+  {
+    const client = await bootReconnectClient(turnIce)
+    assert.equal(client.pcConfigs.length, 1)
+    assert.equal(client.pcConfigs[0].iceTransportPolicy, 'all')
+    assert.equal(client.stats().iceTransportPolicy, 'all')
+
+    client.peers[0].iceConnectionState = 'failed'
+    client.peers[0].oniceconnectionstatechange()
+    await client.advance(1000)
+    assert.equal(client.pcConfigs.length, 2)
+    assert.equal(client.pcConfigs[1].iceTransportPolicy, 'relay', '2nd attempt after ice-failed must use relay policy')
+    assert.equal(client.stats().iceTransportPolicy, 'relay')
+
+    // Open DataChannel on attempt 2 and verify stability reset at 15000ms.
+    client.peers[1].dc.readyState = 'open'
+    client.peers[1].dc.onopen()
+    await client.advance(14999)
+    assert.equal(client.stats().iceTransportPolicy, 'relay', 'policy stays relay before STABLE_DIRECT_MS')
+    await client.advance(1)
+    assert.equal(client.stats().iceTransportPolicy, 'all', 'policy resets to all after STABLE_DIRECT_MS')
+
+    // Subsequent normal dc-closed reconnect uses default 'all' policy.
+    client.peers[1].dc.onclose()
+    await client.advance(1000)
+    assert.equal(client.pcConfigs.length, 3)
+    assert.equal(client.pcConfigs[2].iceTransportPolicy, 'all')
+  }
+
+  // 2. TURN configured + pc-failed -> relay fallback; network change resets policy back to 'all'.
+  {
+    const client = await bootReconnectClient(turnIce)
+    client.peers[0].connectionState = 'failed'
+    client.peers[0].onconnectionstatechange()
+    await client.advance(1000)
+    assert.equal(client.pcConfigs.length, 2)
+    assert.equal(client.pcConfigs[1].iceTransportPolicy, 'relay', '2nd attempt after pc-failed must use relay policy')
+
+    // Fail attempt 2 so handshake is no longer in flight (waiting on backoff), then trigger online network recovery.
+    client.peers[1].connectionState = 'failed'
+    client.peers[1].onconnectionstatechange()
+    client.winListeners.get('online')()
+    await client.advance(0)
+    assert.equal(client.pcConfigs.length, 3)
+    assert.equal(client.pcConfigs[2].iceTransportPolicy, 'all', 'network recovery must reset policy to all')
+  }
+
+  // 3. STUN-only never switches to relay even after ice-failed.
+  {
+    const client = await bootReconnectClient([{ urls: 'stun:s.test:19393' }])
+    assert.equal(client.pcConfigs[0].iceTransportPolicy, 'all')
+    client.peers[0].iceConnectionState = 'failed'
+    client.peers[0].oniceconnectionstatechange()
+    await client.advance(1000)
+    assert.equal(client.pcConfigs.length, 2)
+    assert.equal(client.pcConfigs[1].iceTransportPolicy, 'all', 'STUN-only must never switch to relay policy')
+  }
+
+  // 4. Repeated ICE failures bound consecutive relay-only attempts and periodically restore 'all'
+  //    (all -> relay -> relay -> all -> relay -> relay -> all) so unreachable TURN cannot lock out direct/STUN recovery.
+  {
+    const client = await bootReconnectClient(turnIce)
+    const expectedPolicies = ['all', 'relay', 'relay', 'all', 'relay', 'relay', 'all']
+    const backoffDelays = [1000, 2000, 4000, 8000, 16000, 16000]
+
+    for (let i = 0; i < expectedPolicies.length; i += 1) {
+      assert.equal(client.pcConfigs.length, i + 1)
+      assert.equal(
+        client.pcConfigs[i].iceTransportPolicy,
+        expectedPolicies[i],
+        `attempt ${i + 1} must use iceTransportPolicy=${expectedPolicies[i]}`,
+      )
+      assert.equal(client.stats().iceTransportPolicy, expectedPolicies[i])
+
+      if (i === expectedPolicies.length - 1) break
+      if (i === 1) {
+        // Trigger ice-connect-timeout (8000ms) on the first relay attempt.
+        await client.advance(8000)
+      } else if (i === 2) {
+        client.peers[i].connectionState = 'failed'
+        client.peers[i].onconnectionstatechange()
+      } else {
+        client.peers[i].iceConnectionState = 'failed'
+        client.peers[i].oniceconnectionstatechange()
+      }
+      await client.advance(backoffDelays[i])
+    }
+
+    assert.deepEqual(
+      client.pcConfigs.map((cfg) => cfg.iceTransportPolicy),
+      expectedPolicies,
+    )
+  }
+
+  // 5. Mixed failures: one ice-failed followed by repeated short-lived (< STABLE_DIRECT_MS)
+  //    relay DataChannel disconnects must still consume the relay budget and restore 'all'
+  //    after ICE_RELAY_MAX_CONSECUTIVE_ATTEMPTS (2), rather than staying pinned on 'relay'.
+  {
+    const client = await bootReconnectClient(turnIce)
+    assert.equal(client.pcConfigs[0].iceTransportPolicy, 'all')
+    assert.equal(client.stats().iceTransportPolicy, 'all')
+
+    // Attempt 1 ('all') fails with ice-failed -> arms relay budget (2 attempts).
+    client.peers[0].iceConnectionState = 'failed'
+    client.peers[0].oniceconnectionstatechange()
+    await client.advance(1000)
+
+    // Attempt 2 ('relay') opens DataChannel, stays open 1s (< 15s), then closes with dc-closed.
+    assert.equal(client.pcConfigs.length, 2)
+    assert.equal(client.pcConfigs[1].iceTransportPolicy, 'relay')
+    assert.equal(client.stats().iceTransportPolicy, 'relay')
+    client.peers[1].dc.readyState = 'open'
+    client.peers[1].dc.onopen()
+    await client.advance(1000)
+    client.peers[1].dc.onclose()
+    await client.advance(2000)
+
+    // Attempt 3 ('relay') opens DataChannel, stays open 1s (< 15s), then closes with dc-closed.
+    assert.equal(client.pcConfigs.length, 3)
+    assert.equal(client.pcConfigs[2].iceTransportPolicy, 'relay')
+    assert.equal(client.stats().iceTransportPolicy, 'relay')
+    client.peers[2].dc.readyState = 'open'
+    client.peers[2].dc.onopen()
+    await client.advance(1000)
+    client.peers[2].dc.onclose()
+    await client.advance(4000)
+
+    // Attempt 4 must restore 'all' because the 2-attempt relay budget is exhausted.
+    assert.equal(client.pcConfigs.length, 4)
+    assert.equal(client.pcConfigs[3].iceTransportPolicy, 'all', '4th attempt must restore all after 2 short-lived relay disconnects')
+    assert.equal(client.stats().iceTransportPolicy, 'all')
+
+    // Another short-lived non-ICE disconnect on Attempt 4 ('all') must remain 'all'.
+    client.peers[3].dc.readyState = 'open'
+    client.peers[3].dc.onopen()
+    await client.advance(1000)
+    client.peers[3].dc.onclose()
+    await client.advance(8000)
+    assert.equal(client.pcConfigs.length, 5)
+    assert.equal(client.pcConfigs[4].iceTransportPolicy, 'all', 'non-ICE disconnect on all must keep policy all')
+    assert.equal(client.stats().iceTransportPolicy, 'all')
+
+    // A subsequent ice-failed on Attempt 5 ('all') re-arms relay fallback for Attempt 6.
+    client.peers[4].iceConnectionState = 'failed'
+    client.peers[4].oniceconnectionstatechange()
+    await client.advance(16000)
+    assert.equal(client.pcConfigs.length, 6)
+    assert.equal(client.pcConfigs[5].iceTransportPolicy, 'relay', 'new ice-failed on all must re-arm relay fallback')
+    assert.equal(client.stats().iceTransportPolicy, 'relay')
+
+    assert.deepEqual(
+      client.pcConfigs.map((cfg) => cfg.iceTransportPolicy),
+      ['all', 'relay', 'relay', 'all', 'all', 'relay'],
+    )
+  }
+})
