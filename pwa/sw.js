@@ -649,6 +649,7 @@ function pluginChunkHashCacheUrl(ownerId, fileName, ownerHash, releaseKey) {
 }
 let hasWrittenPluginHash = false
 let hasWrittenChunkHash = false
+const inFlightCacheProbes = new Map()
 async function cacheHasPathPrefix(cache, prefix) {
   if (!cache || typeof cache.keys !== 'function') return false
   try {
@@ -662,17 +663,29 @@ async function cacheHasPathPrefix(cache, prefix) {
   } catch (e) {}
   return false
 }
-async function hasCachedPluginHashes(cache) {
-  if (hasWrittenPluginHash) return true
-  const found = await cacheHasPathPrefix(cache, '/__dsh_plugin_hash__/')
-  if (found) hasWrittenPluginHash = true
-  return found
+function hasCachedPluginHashes(cache, probeEpoch = pairingEpoch) {
+  if (probeEpoch !== pairingEpoch) return Promise.resolve(false)
+  if (hasWrittenPluginHash) return Promise.resolve(true)
+  return shareInFlight(inFlightCacheProbes, 'plugin-hashes', probeEpoch, async () => {
+    if (probeEpoch !== pairingEpoch) return false
+    if (hasWrittenPluginHash) return true
+    const found = await cacheHasPathPrefix(cache, '/__dsh_plugin_hash__/')
+    if (probeEpoch !== pairingEpoch) return false
+    if (found) hasWrittenPluginHash = true
+    return found
+  })
 }
-async function hasCachedChunkHashes(cache) {
-  if (hasWrittenChunkHash) return true
-  const found = await cacheHasPathPrefix(cache, '/__dsh_chunk_hash__/')
-  if (found) hasWrittenChunkHash = true
-  return found
+function hasCachedChunkHashes(cache, probeEpoch = pairingEpoch) {
+  if (probeEpoch !== pairingEpoch) return Promise.resolve(false)
+  if (hasWrittenChunkHash) return Promise.resolve(true)
+  return shareInFlight(inFlightCacheProbes, 'chunk-hashes', probeEpoch, async () => {
+    if (probeEpoch !== pairingEpoch) return false
+    if (hasWrittenChunkHash) return true
+    const found = await cacheHasPathPrefix(cache, '/__dsh_chunk_hash__/')
+    if (probeEpoch !== pairingEpoch) return false
+    if (found) hasWrittenChunkHash = true
+    return found
+  })
 }
 function isJsPayload(res) {
   return isJsMimeType(responseContentType(res))
@@ -886,10 +899,10 @@ function assembleComboResponse(parts) {
     headers: { 'Content-Type': 'text/javascript; charset=utf-8' }
   })
 }
-async function readPluginParts(cache, entries, epoch) {
+async function readPluginParts(cache, entries, epoch, initialBytes = 0) {
   const parts = new Array(entries.length)
   const misses = []
-  let bytes = 0
+  let bytes = initialBytes
   for (let i = 0; i < entries.length; i += 1) {
     if (epoch !== pairingEpoch) return { stale: true }
     const entry = entries[i]
@@ -925,6 +938,27 @@ async function readPluginParts(cache, entries, epoch) {
   }
   return { parts, misses, bytes }
 }
+async function readMissingPluginParts(cache, entries, hits, epoch) {
+  const prevMisses = hits.misses
+  const missEntries = prevMisses.map((miss) => entries[miss.index] || miss.entry)
+  const retryHits = await readPluginParts(cache, missEntries, epoch, hits.bytes)
+  if (epoch !== pairingEpoch || retryHits.stale) return { stale: true }
+  if (retryHits.overflow) return { parts: hits.parts, misses: prevMisses, bytes: retryHits.bytes, overflow: true }
+  const parts = hits.parts
+  const remainingMisses = []
+  let retryMissPos = 0
+  for (let j = 0; j < prevMisses.length; j += 1) {
+    const origIndex = prevMisses[j].index
+    const updatedEntry = missEntries[j]
+    if (retryMissPos < retryHits.misses.length && retryHits.misses[retryMissPos].index === j) {
+      remainingMisses.push({ index: origIndex, entry: updatedEntry })
+      retryMissPos += 1
+    } else {
+      parts[origIndex] = retryHits.parts[j]
+    }
+  }
+  return { parts, misses: remainingMisses, bytes: retryHits.bytes }
+}
 const inFlightPartFetches = new Map()
 const inFlightDeltaFetches = new Map()
 const inFlightComboFetches = new Map()
@@ -944,6 +978,7 @@ function clearInFlightFetches() {
   inFlightDeltaFetches.clear()
   inFlightComboFetches.clear()
   inFlightHashFetches.clear()
+  inFlightCacheProbes.clear()
 }
 async function runBoundedPool(items, concurrency, shouldStop, workerFn) {
   if (!Array.isArray(items) || items.length === 0) return
@@ -1614,7 +1649,7 @@ async function handlePluginComboRequest(req, url, event) {
   if (epoch !== pairingEpoch || hits.stale) return staleAuthResponse()
   if (hits.overflow) return pluginBatchTooLargeResponse()
   if (hits.misses.length > 0 && !boot.hashesLoaded && entries.some((e) => !e.hash)) {
-    const hasHashed = await hasCachedPluginHashes(cache)
+    const hasHashed = await hasCachedPluginHashes(cache, epoch)
     if (epoch !== pairingEpoch) return staleAuthResponse()
     if (hasHashed) {
       const hashRes = await fetchBootPluginHashesShared(boot, epoch)
@@ -1625,7 +1660,9 @@ async function handlePluginComboRequest(req, url, event) {
       }
       if (hashRes.kind === 'ok') {
         entries = resolveBootEntriesForCombo(boot, url) || entries
-        hits = await readPluginParts(cache, entries, epoch)
+        hits = entries.length === hits.parts.length
+          ? await readMissingPluginParts(cache, entries, hits, epoch)
+          : await readPluginParts(cache, entries, epoch)
         if (epoch !== pairingEpoch || hits.stale) return staleAuthResponse()
         if (hits.overflow) return pluginBatchTooLargeResponse()
       }
@@ -2080,7 +2117,7 @@ async function handlePluginChunkRequest(req, url, event, chunk) {
     let resolvedRelease = boot ? (boot.releaseKey || '') : ''
     if (owner) {
       if (!owner.hash && !boot.hashesLoaded) {
-        const hasHashed = await hasCachedChunkHashes(cache)
+        const hasHashed = await hasCachedChunkHashes(cache, epoch)
         if (epoch !== pairingEpoch) return staleAuthResponse()
         if (hasHashed) {
           const hashRes = await fetchBootPluginHashesShared(boot, epoch)
@@ -2611,7 +2648,7 @@ async function prewarmComboUrl(url, epoch, allowRecheck, conflictedBatchUrls, la
   if (epoch !== pairingEpoch || hits.stale) return true
   if (hits.overflow) return true
   if (hits.misses.length > 0 && !boot.hashesLoaded && entries.some((e) => !e.hash)) {
-    const hasHashed = await hasCachedPluginHashes(cache)
+    const hasHashed = await hasCachedPluginHashes(cache, epoch)
     if (epoch !== pairingEpoch) return true
     if (hasHashed) {
       const hashRes = await fetchBootPluginHashesShared(boot, epoch)
@@ -2623,7 +2660,9 @@ async function prewarmComboUrl(url, epoch, allowRecheck, conflictedBatchUrls, la
       }
       if (hashRes.kind === 'ok') {
         entries = resolveBootEntriesForCombo(boot, url) || entries
-        hits = await readPluginParts(cache, entries, epoch)
+        hits = entries.length === hits.parts.length
+          ? await readMissingPluginParts(cache, entries, hits, epoch)
+          : await readPluginParts(cache, entries, epoch)
         if (epoch !== pairingEpoch || hits.stale) return true
         if (hits.overflow) return true
       }
@@ -2748,7 +2787,7 @@ async function prewarmImmutableUrls(urls, epoch, allowRecheck, conflictedBatchUr
         if (shouldStop()) return
         let chunkOwner = chunk && boot && boot.entries ? boot.entries.get(chunk.ownerId) : null
         if (chunkOwner && chunkOwner.rev !== chunk.rev) chunkOwner = null
-        if (chunk && chunkOwner && !chunkOwner.hash && !boot.hashesLoaded && await hasCachedChunkHashes(c)) {
+        if (chunk && chunkOwner && !chunkOwner.hash && !boot.hashesLoaded && await hasCachedChunkHashes(c, epoch)) {
           await fetchBootPluginHashesShared(boot, epoch)
           if (shouldStop()) return
         }

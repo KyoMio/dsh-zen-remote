@@ -870,6 +870,7 @@ test('HostedDirectBridge + direct-client.js: chunking 1.4MB WS frames, RFC 6455 
   }
   assert.ok(offerSdp)
 
+  const activeTimeouts = new Set()
   try {
     const sigRes = await bridge.handleSignal({ deviceId: 'dev-chunk-1', offerSdp, candidates: clientCands, stunServers: [] })
     assert.equal(sigRes.ok, true)
@@ -947,8 +948,19 @@ test('HostedDirectBridge + direct-client.js: chunking 1.4MB WS frames, RFC 6455 
       btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
       setInterval: (fn, ms) => { const id = ++intervalId; intervals.set(id, { fn, ms }); return id },
       clearInterval: (id) => intervals.delete(id),
-      setTimeout: globalThis.setTimeout,
-      clearTimeout: globalThis.clearTimeout
+      setTimeout: (fn, ms, ...args) => {
+        const handle = globalThis.setTimeout((...cbArgs) => {
+          activeTimeouts.delete(handle)
+          return fn(...cbArgs)
+        }, ms, ...args)
+        activeTimeouts.add(handle)
+        handle?.unref?.()
+        return handle
+      },
+      clearTimeout: (handle) => {
+        activeTimeouts.delete(handle)
+        globalThis.clearTimeout(handle)
+      }
     })
     vm.runInContext(DIRECT_CLIENT_JS, ctx)
     for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r))
@@ -990,6 +1002,8 @@ test('HostedDirectBridge + direct-client.js: chunking 1.4MB WS frames, RFC 6455 
     assert.equal(bigHttpPostSeen, hugeHttpBody)
     ws.close()
   } finally {
+    for (const handle of activeTimeouts) globalThis.clearTimeout(handle)
+    activeTimeouts.clear()
     try { realDc.close() } catch {}
     try { clientPc.close() } catch {}
     bridge.close()

@@ -27,13 +27,10 @@ import { WebSocketServer } from 'ws';
 import type { RawData, WebSocket } from 'ws';
 
 import {
-  DEFAULT_SETTINGS,
   PEER_DIRECT_MAX_RTT_MS_MAX,
   PEER_DIRECT_MAX_RTT_MS_MIN,
-  currentUtcYearMonth,
 } from '../store/types.js';
 import {
-  DEFAULT_ADVANCED_TUNING,
   DEFAULT_PEER_TUNING,
   parseStoredAdvancedTuning,
 } from '../store/advanced-tuning.js';
@@ -66,14 +63,11 @@ import {
   verifyGatewayChallengeSignature,
   verifyJoinKeyProofHex,
 } from './peer-crypto.js';
-import {
-  RELAY_FRAME_TYPE_HELLO,
-  RELAY_MAX_NON_HELLO_CONTROL_FRAME_BYTES,
-  readRelayHeader,
-} from './relay-frame.js';
 import { PeerRateLimiter } from './rate-limiter.js';
 import type { RelayAdmission, RelayAuthority, RelayResidence } from './relay-authority.js';
 import type { RelayUsageMeter } from './relay-usage-meter.js';
+import { HubRelayQuotaManager } from './hub-relay-quota.js';
+import type { OwnerQuotaSnapshot } from './hub-relay-quota.js';
 import type { NatObservation } from './udp-stun.js';
 import {
   GATEWAY_WIRE_COMPAT_LEVEL,
@@ -92,46 +86,11 @@ const MAX_PATH_REPORTS_PER_NODE = 64;
 const MAX_LAN_ENDPOINTS = 16;
 /** PC-19 第二片：关停末批的收尾轮数上界（追平在途/尾轮 + 写库在途期间的少量新增） */
 const MAX_CLOSE_FLUSH_ROUNDS = 8;
-/** GC-3：中转数据帧类型（relay-frame.ts 的 PeerFrameType.DATA），月度配额门禁只拦这一种 */
-const RELAY_FRAME_TYPE_DATA = 0x03;
 /** T8：目标 WS 发送缓冲上限（默认 4 MiB），超限丢弃 DATA 帧以防慢接收端拖垮网关内存 */
 const DEFAULT_MAX_TARGET_BUFFERED_BYTES = 4 * 1024 * 1024;
 const DEFAULT_PRE_AUTH_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_PRE_AUTH_SOCKETS = 256;
 const DEFAULT_MAX_PRE_AUTH_PER_IP = 16;
-
-/**
- * GC-3：网络属主的有效配额快照（内存缓存）。relayBinary 是同步热路径，月度
- * 门禁与按组限速都只读这里的内存值；缓存由首帧/入网注册惰性加载，UTC 月份
- * 切换、组配额到期（expiresAtMs，GC-fix-batch1 R2）、refreshQuota、
- * onSettingsChanged（默认组配额随 settings 双向同步）时失效重拉。store 才是
- * 事实来源——快照只为避免每帧三次 store 查询。
- */
-interface OwnerQuotaSnapshot {
-  ownerId: string;
-  isAdmin: boolean;
-  /** 有效组的实时中继速率（admin 同样按所在组速率） */
-  relayRateKbps: number;
-  /** null = 不限月度中转流量；admin 恒不受月度门禁拦截 */
-  monthlyRelayQuotaBytes: number | null;
-  /** 快照时刻该属主当月（UTC）已落库的中转字节 */
-  dbUsedBytes: number;
-  /** 快照对应的 UTC 年月（YYYY-MM），跨月即失效重拉 */
-  yearMonth: string;
-  /**
-   * 组配额到期时刻的毫秒值（GC-fix-batch1 R2）；null = 不跟踪（未设到期，或
-   * 已是到期回退态——回退后 groupExpiresAt 仍是过去时间，设 null 防止每帧
-   * 都触发过期重查）。
-   */
-  expiresAtMs: number | null;
-  /**
-   * 读取 DB 使用量之前捕获的 flush 提交序号（GC-fix-batch1 R5）：快照的
-   * dbUsedBytes 只包含该序号之前的落库字节；flush 推进时仅当
-   * seqBeforeRead < flushSeq 才叠加本批字节，防止「flush 前查到的旧值 +
-   * flush 后增量」重复叠加。
-   */
-  seqBeforeRead: number;
-}
 
 /**
  * path-report 行的合法路径枚举（PC-16a）：节点自报的既有 lan/p2p/relay 三值
@@ -380,11 +339,10 @@ export class PeerWsHub {
   private readonly timestampWindowMs: number;
   private pingIntervalMs: number;
   private pongTimeoutMs: number;
-  private maxTargetBufferedBytes: number;
   private preAuthTimeoutMs: number;
   private maxPreAuthSockets: number;
   private maxPreAuthPerIp: number;
-  private controlRateMaxBytesPerSec: number = DEFAULT_ADVANCED_TUNING.gateway.controlRateMaxKbps * 1024;
+  private readonly relayQuota: HubRelayQuotaManager;
   private readonly hasPingIntervalOverride: boolean;
   private readonly hasPongTimeoutOverride: boolean;
   private readonly hasMaxTargetBufferedOverride: boolean;
@@ -429,8 +387,6 @@ export class PeerWsHub {
   private readonly lastPublishedKbps = new Map<string, number>();
   /** 待刷盘的 natType/lastIp 变更（flush 时与限速字节合并落库） */
   private readonly pendingNat = new Map<string, { networkId: string; nodeId: string; natType?: NatType; lastIp?: string }>();
-  /** 系统实时 relayRateKbps；构造时异步拉一次，onSettingsChanged 钩子热更新 */
-  private rateKbps: number = DEFAULT_SETTINGS.relayRateKbps;
   /** 网关全局强制中转开关；构造时异步加载、handleAuth 惰性等待、onForceRelayChanged 热更新 */
   private forceRelay = false;
   private forceRelayLoaded = false;
@@ -460,22 +416,27 @@ export class PeerWsHub {
   private readonly memberEpochs = new Map<string, number>();
   // PS-5：各网络已同步的 (maxPeers, peerDirectMaxRttMs) 缓存（seq 抗 A->B->A 并发 PATCH 乱序），网络删除时清理。
   private readonly networkMaxPeers = new Map<string, { maxPeers: number; peerDirectMaxRttMs: number; seq: number }>();
-  // GC-3：networkId → 属主配额快照（OwnerQuotaSnapshot；惰性加载，跨月/refreshQuota/settings 变更失效）
-  private readonly ownerQuotaByNetwork = new Map<string, OwnerQuotaSnapshot>();
-  // GC-3：在途快照加载去重——并发帧与 refreshQuota 共享同一次 store 读，不重复查询
-  private readonly ownerQuotaLoading = new Map<string, Promise<OwnerQuotaSnapshot | null>>();
-  // GC-3：受月度配额约束的属主尚未刷盘的中转字节（relayBinary 放行时累计、flush 落库成功后扣减）
-  private readonly pendingRelayBytesByOwner = new Map<string, number>();
-  // GC-3：月度配额耗尽被静默丢弃的 DATA 帧计数（按网络；单测与排障观测量）
-  private readonly monthlyQuotaDroppedByNetwork = new Map<string, number>();
-  // GC-fix-batch1 R5：networkId → 属主 id 的最近观测（handleAuth/入网注册/中继/快照加载
-  // 任意路径拿到 ownerId 都回写）。快照缺失（冷缓存/被停用清掉）时 flush 仍能按它找到
-  // 属主扣减 pending；属主被停用后刻意保留，让在途尾批 flush 也能正确对账清零。
-  private readonly networkOwnerById = new Map<string, string>();
   private readonly topologyPublish = new Map<string, { promise: Promise<void>; dirty: boolean }>();
-  // GC-fix-batch1 R5：flush 提交序号（每次成功落库 +1）。快照记录读取时的序号，
-  // flush 推进 dbUsedBytes 前比对，防止异步读取与 flush 交错时重复叠加/漏加。
-  private committedFlushSeq = 0;
+
+  private get ownerQuotaByNetwork(): Map<string, OwnerQuotaSnapshot> {
+    return this.relayQuota.ownerQuotaByNetwork;
+  }
+
+  private get pendingRelayBytesByOwner(): Map<string, number> {
+    return this.relayQuota.pendingRelayBytesByOwner;
+  }
+
+  private get monthlyQuotaDroppedByNetwork(): Map<string, number> {
+    return this.relayQuota.monthlyQuotaDroppedByNetwork;
+  }
+
+  private get maxTargetBufferedBytes(): number {
+    return this.relayQuota.maxTargetBufferedBytes;
+  }
+
+  private set maxTargetBufferedBytes(value: number) {
+    this.relayQuota.maxTargetBufferedBytes = value;
+  }
 
   constructor(options: PeerWsHubOptions) {
     this.store = options.store;
@@ -505,7 +466,6 @@ export class PeerWsHub {
       throw new TypeError('PeerWsHub: invalid maxTargetBufferedBytes');
     }
     this.hasMaxTargetBufferedOverride = options.maxTargetBufferedBytes !== undefined;
-    this.maxTargetBufferedBytes = maxBuf;
     const preAuthTimeoutMs = options.preAuthTimeoutMs ?? DEFAULT_PRE_AUTH_TIMEOUT_MS;
     if (!Number.isInteger(preAuthTimeoutMs) || preAuthTimeoutMs < 1 || preAuthTimeoutMs > 2_147_483_647) {
       throw new TypeError('PeerWsHub: invalid preAuthTimeoutMs');
@@ -544,10 +504,23 @@ export class PeerWsHub {
     this.onUnhandledUpgrade = options.onUnhandledUpgrade;
     this.refreshHostedPwaWelcome();
     this.limiter = new PeerRateLimiter({ now: this.now });
+    this.relayQuota = new HubRelayQuotaManager({
+      store: this.store,
+      limiter: this.limiter,
+      relayAuthority: this.relayAuthority,
+      relayMeter: this.relayMeter,
+      now: this.now,
+      maxTargetBufferedBytes: maxBuf,
+      isClosed: () => this.closed,
+      getAuthorizedConn: (networkId, nodeId) => this.conns.get(networkId)?.get(nodeId),
+      getNetworkConns: (networkId) => this.conns.get(networkId),
+      getAllNetworks: () => this.conns,
+      getOwnerDisabledEpoch: (ownerId) => this.ownerDisabledEpoch.get(ownerId) ?? 0,
+    });
     void this.store
       .getSettings()
       .then((settings) => {
-        if (!this.closed) this.rateKbps = settings.relayRateKbps;
+        if (!this.closed) this.relayQuota.setRateKbps(settings.relayRateKbps);
       })
       .catch(() => {/* 库暂不可用时用默认速率，settings 变更钩子会再喂 */});
     this.startupSettingsLoadPromise = this.store
@@ -804,7 +777,7 @@ export class PeerWsHub {
           }
           return;
         }
-        this.relayBinary(conn, buf);
+        this.relayQuota.relayBinary(conn, buf);
         return;
       }
       const message = parseJsonObject(data);
@@ -833,7 +806,7 @@ export class PeerWsHub {
       if (phase !== 'authed') return;
       if (conn !== null && conn.state === 'authorized' && conn.relayAdmission !== undefined &&
           (message['type'] === 'relay-catalog' || message['type'] === 'relay-ticket')) {
-        this.handleRelayControl(conn, conn.relayAdmission, message);
+        this.relayQuota.handleRelayControl(conn, conn.relayAdmission, message);
         return;
       }
       if (conn !== null && conn.state === 'authorized' && message['type'] === 'path-report') {
@@ -986,8 +959,7 @@ export class PeerWsHub {
     try { this.relayMeter?.prepareNetwork(conn.networkId, !this.relayAuthority?.metersNetwork(conn.networkId)); }
     catch { /* The data path fails closed. */ }
     conn.state = 'authorized';
-    // GC-fix-batch1 R5：属主表随入网注册回写（对账兜底）
-    this.networkOwnerById.set(conn.networkId, conn.ownerId);
+    this.relayQuota.recordNetworkOwner(conn.networkId, conn.ownerId);
     let net = this.conns.get(conn.networkId);
     if (net === undefined) {
       net = new Map();
@@ -1000,7 +972,7 @@ export class PeerWsHub {
       });
       if (admission !== null) {
         conn.relayAdmission = admission;
-        this.handleRelayControl(conn, admission, { type: 'relay-catalog' });
+        this.relayQuota.handleRelayControl(conn, admission, { type: 'relay-catalog' });
       }
     }
     const others = [...net.values()].filter((c) => c !== conn);
@@ -1045,8 +1017,7 @@ export class PeerWsHub {
         });
       }
     }
-    // GC-3：入网注册即预热属主配额快照——首条业务帧大概率已可按组速率/月度门禁判定
-    void this.loadOwnerQuota(conn.networkId).then((snapshot) => this.storeOwnerQuota(conn.networkId, snapshot));
+    this.relayQuota.prewarmOwnerQuota(conn.networkId);
     void this.publishTopology(conn.networkId);
   }
 
@@ -1136,7 +1107,7 @@ export class PeerWsHub {
     if (!this.hasMaxPreAuthPerIpOverride) {
       this.maxPreAuthPerIp = gw.maxPreAuthPerIp;
     }
-    this.controlRateMaxBytesPerSec = gw.controlRateMaxKbps * 1024;
+    this.relayQuota.controlRateMaxBytesPerSec = gw.controlRateMaxKbps * 1024;
     this.peerTuning = { ...tuning.peer };
   }
 
@@ -1238,8 +1209,7 @@ export class PeerWsHub {
       deny(ws, 'network not found');
       return null;
     }
-    // GC-fix-batch1 R5：拿到属主即登记（flush 对账与冷缓存扣减依赖这张表）
-    this.networkOwnerById.set(networkId, network.ownerId);
+    this.relayQuota.recordNetworkOwner(networkId, network.ownerId);
     // GC-fix-batch1 R1：非管理员属主的用户组每网设备上限原子压进入网事务——
     // 网络 maxPeers 高于组上限时，超出组额的新席位在这里（同一事务内）被拒。
     // 管理员属主不传 cap（豁免组上限）。
@@ -1495,241 +1465,8 @@ export class PeerWsHub {
     }
   }
 
-  /**
-   * 零明文转发：只读 28B 明文头做路由判定（magic/version/长度/帧类型 +
-   * srcNodeId 严格等于本连接身份——源地址欺骗在这一步被丢弃），载荷
-   * 原样转交，网关永远没有明文。经令牌桶限速（速率取属主有效组的
-   * relayRateKbps，快照缺失时回退全局 rateKbps），超限丢弃（背压由发送端
-   * 的可靠层负责），转发字节计入滑窗与待刷盘计数。
-   *
-   * GC-3 月度中转门禁：属主非 admin 且组设了 monthlyRelayQuotaBytes 时，
-   * 已落库字节 + 本机未刷盘字节达到上限后**静默丢弃 DATA (0x03) 帧**——
-   * 不转发、不计限速桶、不断开连接（信令与控制帧照常，配额恢复或跨月后
-   * 自行恢复转发）。HELLO/ACK/SACK/PING/PONG/RST 控制帧、WS 文本信令与
-   * UDP STUN 探测完全不受门禁影响。
-   */
-  private relayBinary(conn: ConnState | null, buf: Buffer, allowDefer = true): void {
-    if (conn === null || conn.state !== 'authorized') return;
-    if (conn.ws.readyState !== conn.ws.OPEN) return;
-    const header = readRelayHeader(buf);
-    if (header === null) return;
-    if (header.srcNodeId !== conn.nodeId) return; // 严禁源地址欺骗
-    if (header.dstNodeId === conn.nodeId) return; // 自环不发
-    const target = this.conns.get(conn.networkId)?.get(header.dstNodeId);
-    if (target === undefined || target.ws.readyState !== target.ws.OPEN) return;
-    const quota = this.currentOwnerQuota(conn.networkId);
-    const isDataFrame = header.frameType === RELAY_FRAME_TYPE_DATA;
-    const isHelloFrame = header.frameType === RELAY_FRAME_TYPE_HELLO;
-    if (!isDataFrame && !isHelloFrame && buf.length > RELAY_MAX_NON_HELLO_CONTROL_FRAME_BYTES) {
-      return;
-    }
-    if (isDataFrame && target.ws.bufferedAmount > this.maxTargetBufferedBytes) {
-      return;
-    }
-    if (!isDataFrame) {
-      const maxControlBufferedBytes = Math.max(this.maxTargetBufferedBytes * 2, 1024 * 1024);
-      if (target.ws.bufferedAmount > maxControlBufferedBytes) {
-        return;
-      }
-    }
-    const traffic = this.authorizeRelayTraffic({
-      conn,
-      networkId: conn.networkId,
-      bytes: buf.length,
-      isDataFrame,
-      scope: { networkId: conn.networkId, nodeId: conn.nodeId, peerNodeId: header.dstNodeId },
-    });
-    if (traffic.kind === 'defer_or_quota') {
-      if (allowDefer) {
-        const sourceAdmission = conn.stunAdmission;
-        const targetAdmission = target.stunAdmission;
-        if (this.relayMeter?.deferFrame(conn.networkId, buf.length, isDataFrame, () => {
-          if (conn.stunAdmission !== sourceAdmission || target.stunAdmission !== targetAdmission ||
-              this.conns.get(conn.networkId)?.get(conn.nodeId) !== conn ||
-              this.conns.get(conn.networkId)?.get(target.nodeId) !== target) return;
-          this.relayBinary(conn, buf, false);
-        })) return;
-      }
-      this.recordMonthlyQuotaDrop(conn.networkId);
-      return;
-    }
-    if (traffic.kind !== 'ok') {
-      return;
-    }
-    target.ws.send(buf, { binary: true }, () => {/* 写失败由 close 事件兜底 */});
-    if (traffic.usedMeter) {
-      return;
-    }
-    this.recordPendingRelayBytes(conn.networkId, conn.ownerId, buf.length);
-  }
-
-  private recordMonthlyQuotaDrop(networkId: string): void {
-    this.monthlyQuotaDroppedByNetwork.set(
-      networkId,
-      (this.monthlyQuotaDroppedByNetwork.get(networkId) ?? 0) + 1,
-    );
-  }
-
-  private recordPendingRelayBytes(networkId: string, ownerId: string, bytes: number): void {
-    // GC-fix-batch1 R5：放行的帧无条件记账——不限于 DATA、不要求快照已加载，保证与 flushMemberTelemetry 同口径。
-    this.networkOwnerById.set(networkId, ownerId);
-    this.pendingRelayBytesByOwner.set(
-      ownerId,
-      (this.pendingRelayBytesByOwner.get(ownerId) ?? 0) + bytes,
-    );
-  }
-
-  private authorizeRelayTraffic(opts: {
-    conn: ConnState;
-    networkId: string;
-    bytes: number;
-    isDataFrame: boolean;
-    scope: { networkId: string; nodeId: string; peerNodeId: string };
-  }):
-    | { kind: 'ok'; usedMeter: boolean }
-    | { kind: 'defer_or_quota' }
-    | { kind: 'quota' }
-    | { kind: 'rate' }
-    | { kind: 'unavailable' } {
-    const quota = this.currentOwnerQuota(opts.networkId);
-    const meteredQuota =
-      quota !== null && !quota.isAdmin && quota.monthlyRelayQuotaBytes !== null ? quota : null;
-    let charge: (() => void) | null | undefined;
-    try {
-      charge = this.relayMeter?.reserveFrame(opts.networkId, opts.bytes, opts.isDataFrame, this.relayDirection(opts.conn));
-    } catch (err) {
-      console.warn('[gateway] relay usage reserve failed:', err instanceof Error ? err.message : String(err));
-      return { kind: 'unavailable' };
-    }
-    if (charge === null) {
-      return { kind: 'defer_or_quota' };
-    }
-    if (
-      this.relayMeter === undefined &&
-      opts.isDataFrame &&
-      meteredQuota !== null &&
-      meteredQuota.monthlyRelayQuotaBytes !== null &&
-      meteredQuota.dbUsedBytes + (this.pendingRelayBytesByOwner.get(meteredQuota.ownerId) ?? 0) >=
-        meteredQuota.monthlyRelayQuotaBytes
-    ) {
-      this.recordMonthlyQuotaDrop(opts.networkId);
-      return { kind: 'quota' };
-    }
-    const configuredRateKbps = quota === null ? this.rateKbps : quota.relayRateKbps;
-    const distributed = this.relayAuthority?.metersNetwork(opts.networkId) ?? false;
-    const effectiveRateKbps =
-      distributed && this.relayAuthority !== undefined
-        ? this.relayAuthority.rateShare(configuredRateKbps)
-        : configuredRateKbps;
-    const controlRateBytesPerSec = Math.min(
-      this.controlRateMaxBytesPerSec,
-      Math.max(64 * 1024, Math.ceil(effectiveRateKbps * 1024 * 0.12)),
-    );
-    const allowed = opts.isDataFrame
-      ? this.limiter.tryRelay(opts.scope, opts.bytes, effectiveRateKbps, distributed)
-      : this.limiter.tryRelayControl(opts.scope, opts.bytes, controlRateBytesPerSec);
-    if (!allowed) {
-      return { kind: 'rate' };
-    }
-    if (charge !== undefined) {
-      try {
-        charge();
-      } catch (err) {
-        console.warn('[gateway] primary relay usage journal failed:', err instanceof Error ? err.message : String(err));
-        return { kind: 'unavailable' };
-      }
-      return { kind: 'ok', usedMeter: true };
-    }
-    return { kind: 'ok', usedMeter: false };
-  }
-
-  /** 拉取并返回一个网络的属主配额快照；网络/属主不存在或 store 暂不可用返回 null（不缓存） */
-  private async loadOwnerQuota(networkId: string): Promise<OwnerQuotaSnapshot | null> {
-    const inFlight = this.ownerQuotaLoading.get(networkId);
-    if (inFlight !== undefined) return inFlight;
-    const load = (async (): Promise<OwnerQuotaSnapshot | null> => {
-      try {
-        const network = await this.store.getNetwork(networkId);
-        if (network === null) return null;
-        this.networkOwnerById.set(networkId, network.ownerId);
-        const owner = await this.store.findUserById(network.ownerId);
-        if (owner === null) return null;
-        // GC-fix-batch1 R5：DB 使用量读取之前捕获 flush 序号与属主停用代次——
-        // 读取在途期间若 flush 提交 / 属主被停用，据此判定快照是否仍然有效
-        const seqBeforeRead = this.committedFlushSeq;
-        const disabledEpochAtRead = this.ownerDisabledEpoch.get(network.ownerId) ?? 0;
-        const quota = await this.store.resolveEffectiveUserQuota(network.ownerId, this.now());
-        // 异步读取期间属主被停用/重触发：快照已失效，绝不把过期值写回缓存
-        if ((this.ownerDisabledEpoch.get(network.ownerId) ?? 0) !== disabledEpochAtRead) return null;
-        // GC-fix-batch1 R2：仅「未回退且确实设了到期时刻」时跟踪到期；已回退的
-        // groupExpiresAt 仍是过去时间，设 null 防止每帧都触发过期重查
-        const parsedExpiresAt = quota.groupExpiresAt !== null ? Date.parse(quota.groupExpiresAt) : Number.NaN;
-        const expiresAtMs =
-          !quota.isExpiredFallback && quota.groupExpiresAt !== null && Number.isFinite(parsedExpiresAt)
-            ? parsedExpiresAt
-            : null;
-        return {
-          ownerId: network.ownerId,
-          isAdmin: owner.role === 'admin',
-          relayRateKbps: quota.group.relayRateKbps,
-          monthlyRelayQuotaBytes: quota.group.monthlyRelayQuotaBytes,
-          dbUsedBytes: quota.monthlyRelayUsedBytes,
-          yearMonth: quota.yearMonth,
-          expiresAtMs,
-          seqBeforeRead,
-        };
-      } catch {
-        return null; // store 暂不可用：本帧按无快照放行，下一帧重试
-      } finally {
-        this.ownerQuotaLoading.delete(networkId);
-      }
-    })();
-    this.ownerQuotaLoading.set(networkId, load);
-    return load;
-  }
-
-  /** 写回快照；hub 已关停或快照为 null（网络/属主已消失）时不缓存 */
-  private storeOwnerQuota(networkId: string, snapshot: OwnerQuotaSnapshot | null): void {
-    if (snapshot === null || this.closed) return;
-    this.ownerQuotaByNetwork.set(networkId, snapshot);
-  }
-
-  /**
-   * 同步取当前有效快照（relayBinary 热路径用）；缓存缺失、UTC 月份已切换
-   * （旧月用量对新月无意义）或组配额已到到期时刻（GC-fix-batch1 R2：回落默认组
-   * 配额必须准时生效）时视作未命中——本帧按无快照放行，同时触发后台加载，
-   * 下一帧起按新值生效。并发帧共享同一在途加载。
-   */
-  private currentOwnerQuota(networkId: string): OwnerQuotaSnapshot | null {
-    const cached = this.ownerQuotaByNetwork.get(networkId);
-    if (cached !== undefined) {
-      const expired =
-        currentUtcYearMonth(this.now()) !== cached.yearMonth ||
-        (cached.expiresAtMs !== null && this.now() >= cached.expiresAtMs);
-      if (!expired) return cached;
-      this.ownerQuotaByNetwork.delete(networkId); // 跨月 / 组配额已到期：作废重拉
-    }
-    void this.loadOwnerQuota(networkId).then((snapshot) => this.storeOwnerQuota(networkId, snapshot));
-    return null;
-  }
-
-  /**
-   * GC-3：管理动作（改组 / 续期 / 改组配额 / 月度限额调整）后的失效入口，供
-   * GC-6a 接线。传 userId 时重拉该属主名下全部已缓存网络的快照，不传时全量
-   * 重拉；await 返回后下一帧即按新速率 / 新月度上限生效。从未加载过的网络
-   * 没有旧值可失效，首帧本就走惰性加载。
-   */
   async refreshQuota(userId?: string): Promise<void> {
-    const targets: string[] = [];
-    for (const [networkId, entry] of this.ownerQuotaByNetwork) {
-      if (userId === undefined || entry.ownerId === userId) targets.push(networkId);
-    }
-    for (const networkId of targets) this.ownerQuotaByNetwork.delete(networkId);
-    await Promise.all(
-      targets.map((networkId) =>
-        this.loadOwnerQuota(networkId).then((snapshot) => this.storeOwnerQuota(networkId, snapshot)),
-      ),
-    );
+    return this.relayQuota.refreshQuota(userId);
   }
 
   /**
@@ -1742,12 +1479,7 @@ export class PeerWsHub {
 
   /** GC-3：月度配额耗尽被静默丢弃的 DATA 帧计数；不传 networkId 返回全网关总数 */
   getMonthlyQuotaDroppedCount(networkId?: string): number {
-    if (networkId === undefined) {
-      let total = 0;
-      for (const count of this.monthlyQuotaDroppedByNetwork.values()) total += count;
-      return total;
-    }
-    return this.monthlyQuotaDroppedByNetwork.get(networkId) ?? 0;
+    return this.relayQuota.getMonthlyQuotaDroppedCount(networkId);
   }
 
   private async handleRename(conn: ConnState, message: Record<string, unknown>): Promise<void> {
@@ -1902,10 +1634,7 @@ export class PeerWsHub {
     onNetworkUpdated: (networkId: string, maxPeers: number, peerDirectMaxRttMs: number) =>
       this.onNetworkUpdated(networkId, maxPeers, peerDirectMaxRttMs),
     onSettingsChanged: (settings) => {
-      this.rateKbps = settings.relayRateKbps;
-      // GC-3：三项配额键在 settings ↔ 默认组间双向同步——settings 变更意味着
-      // 默认组配额可能已变，属主快照一律作废（下一帧惰性重拉新值）
-      this.ownerQuotaByNetwork.clear();
+      this.relayQuota.onSettingsChanged(settings.relayRateKbps);
     },
     onForceRelayChanged: (forceRelay: boolean) => this.onForceRelayChanged(forceRelay),
     onHostedPwaUpdated: (networkId?: string, nodeId?: string) => this.notifyHostedPwaUpdated(networkId, nodeId),
@@ -2146,34 +1875,8 @@ export class PeerWsHub {
     }
   }
 
-  private relayDirection(conn: ConnState): 'out' | 'in' {
-    if (conn.deviceRole === 'owner') return 'out';
-    if (conn.deviceRole === 'member') return 'in';
-    const netOwnerId = this.networkOwnerById.get(conn.networkId) ?? this.ownerQuotaByNetwork.get(conn.networkId)?.ownerId;
-    return netOwnerId !== undefined && conn.ownerId === netOwnerId ? 'out' : 'in';
-  }
-
-  private handleRelayControl(conn: ConnState, admission: RelayAdmission, message: Record<string, unknown>): void {
-    const authority = this.relayAuthority;
-    if (authority === undefined) return;
-    if (message['type'] === 'relay-catalog') {
-      sendJson(conn.ws, { type: 'relay-catalog', relays: authority.catalog(admission), residences: authority.residences(admission) });
-      return;
-    }
-    const relayId = message['relayId'];
-    const purpose = message['purpose'];
-    const requestId = message['requestId'];
-    if (typeof relayId !== 'string' || (purpose !== 'send' && purpose !== 'receive') ||
-        typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,48}$/.test(requestId)) return;
-    const ticket = authority.issue(admission, relayId, purpose, this.relayDirection(conn));
-    sendJson(conn.ws, { type: 'relay-ticket', requestId, ticket });
-  }
-
   announceRelayResidence(residence: RelayResidence | null, admission: RelayAdmission): void {
-    const message = { type: 'relay-residence', nodeId: admission.nodeId, residence };
-    for (const conn of this.conns.get(admission.networkId)?.values() ?? []) {
-      if (conn.relayAdmission !== undefined) sendJson(conn.ws, message);
-    }
+    this.relayQuota.announceRelayResidence(residence, admission);
   }
 
   /**
@@ -2221,10 +1924,7 @@ export class PeerWsHub {
     this.lastPublishedKbps.delete(networkId);
     this.networkMaxPeers.delete(networkId);
     this.limiter.removeNetwork(networkId);
-    // GC-3：网络的属主配额快照与丢弃计数随网络消失（loadOwnerQuota 在途完成时
-    // 若网络已删会返回 null，不会把孤儿条目写回）
-    this.ownerQuotaByNetwork.delete(networkId);
-    this.monthlyQuotaDroppedByNetwork.delete(networkId);
+    this.relayQuota.onNetworkDeleted(networkId);
   }
 
   private resolveNetworkLimits(
@@ -2344,7 +2044,7 @@ export class PeerWsHub {
     this.maxTargetBufferedBytes = gw.wsMaxTargetBufferedKib * 1024;
     this.pingIntervalMs = gw.wsPingIntervalMs;
     this.pongTimeoutMs = gw.wsPongTimeoutMs;
-    this.controlRateMaxBytesPerSec = gw.controlRateMaxKbps * 1024;
+    this.relayQuota.controlRateMaxBytesPerSec = gw.controlRateMaxKbps * 1024;
     this.maxPreAuthPerIp = gw.maxPreAuthPerIp;
     this.maxPreAuthSockets = gw.maxPreAuthSockets;
     this.preAuthTimeoutMs = gw.preAuthTimeoutMs;
@@ -2416,16 +2116,7 @@ export class PeerWsHub {
       this.killConn(conn, 'account disabled');
       affected.add(conn.networkId);
     }
-    // GC-fix-batch1 R5：停用即清该属主的配额快照、月度丢弃计数与待刷字节——
-    // 快照留着会在重新启用后用旧值判定，pending 留着会污染后续月度门禁；
-    // networkOwnerById 刻意保留：停用瞬间 rateLimiter 里可能还有未刷完的在途帧，
-    // 保留让最终 flush 仍能按属主找到账目、把 pending 正确清零。
-    for (const [networkId, entry] of [...this.ownerQuotaByNetwork]) {
-      if (entry.ownerId !== userId) continue;
-      this.ownerQuotaByNetwork.delete(networkId);
-      this.monthlyQuotaDroppedByNetwork.delete(networkId);
-    }
-    this.pendingRelayBytesByOwner.delete(userId);
+    this.relayQuota.onUserDisabled(userId);
     for (const networkId of affected) void this.publishTopology(networkId);
   }
 
@@ -2596,9 +2287,8 @@ export class PeerWsHub {
     }
   }
 
-  /** 单网实时中转速率唯一取数点：所有对外速率查询与快照都经此，扩展/替换只需改这里 */
   private networkLiveRelayKbps(networkId: string, precomputedPrimaryKbps?: number): number {
-    return precomputedPrimaryKbps ?? this.limiter.liveRelayKbpsByNetwork(networkId);
+    return this.relayQuota.networkLiveRelayKbps(networkId, precomputedPrimaryKbps);
   }
 
   /** Check if a peer currently holds an authorized active WS connection. */
@@ -2642,32 +2332,7 @@ export class PeerWsHub {
     bytes: number,
     onLeaseSettled?: (ready: boolean) => void,
   ): { allowed: boolean; retryAfterMs: number; deferred?: boolean; reason?: 'quota' | 'rate' | 'unavailable' } {
-    if (this.closed || bytes <= 0) return { allowed: false, retryAfterMs: 0, reason: 'unavailable' };
-    const conn = this.conns.get(networkId)?.get(nodeId);
-    if (conn === undefined || conn.state !== 'authorized') {
-      return { allowed: false, retryAfterMs: 0, reason: 'unavailable' };
-    }
-    const result = this.authorizeRelayTraffic({
-      conn,
-      networkId,
-      bytes,
-      isDataFrame: true,
-      scope: { networkId, nodeId, peerNodeId: '__pwa__' },
-    });
-    if (result.kind === 'defer_or_quota') {
-      if (onLeaseSettled !== undefined && this.relayMeter?.onLeaseSettled(networkId, true, onLeaseSettled)) {
-        return { allowed: false, retryAfterMs: 0, deferred: true };
-      }
-      this.recordMonthlyQuotaDrop(networkId);
-      return { allowed: false, retryAfterMs: 0, reason: 'quota' };
-    }
-    if (result.kind === 'quota') return { allowed: false, retryAfterMs: 0, reason: 'quota' };
-    if (result.kind === 'rate') return { allowed: false, retryAfterMs: 50, reason: 'rate' };
-    if (result.kind === 'unavailable') return { allowed: false, retryAfterMs: 0, reason: 'unavailable' };
-    if (!result.usedMeter) {
-      this.recordPendingRelayBytes(networkId, conn.ownerId, bytes);
-    }
-    return { allowed: true, retryAfterMs: 0 };
+    return this.relayQuota.consumeTunnelTraffic(networkId, nodeId, bytes, onLeaseSettled);
   }
 
   /** Push `{ type: 'hosted-pwa-updated' }` to peers and refresh open SSE topology streams. */
@@ -2715,59 +2380,16 @@ export class PeerWsHub {
   }
 
   getRelayKbpsByUser(userId: string): number {
-    if (this.conns.size === 0) return 0;
-    const ratesByNetwork = this.limiter.snapshotAllNetworkRates();
-    let total = 0;
-    for (const [networkId, net] of this.conns) {
-      const owned = [...net.values()].some((conn) => conn.ownerId === userId);
-      if (owned) total += this.networkLiveRelayKbps(networkId, ratesByNetwork.get(networkId) ?? 0);
-    }
-    return total;
+    return this.relayQuota.getRelayKbpsByUser(userId);
   }
 
   getTotalLiveRelayKbps(): number {
-    if (this.conns.size === 0) return 0;
-    const ratesByNetwork = this.limiter.snapshotAllNetworkRates();
-    let total = 0;
-    for (const networkId of this.conns.keys()) {
-      total += this.networkLiveRelayKbps(networkId, ratesByNetwork.get(networkId) ?? 0);
-    }
-    return total;
+    return this.relayQuota.getTotalLiveRelayKbps();
   }
 
   /** 单遍聚合在线设备总数、全网实时中转速率与按用户分项映射，复杂度 O(C + E) */
   snapshotRuntimeStats(): RuntimeStatsSnapshot {
-    const ratesByNetwork = this.limiter.snapshotAllNetworkRates();
-    let totalOnlineDevices = 0;
-    let totalLiveRelayKbps = 0;
-    const onlineByUser = new Map<string, number>();
-    const relayKbpsByUser = new Map<string, number>();
-    for (const [networkId, net] of this.conns) {
-      const networkRate = this.networkLiveRelayKbps(networkId, ratesByNetwork.get(networkId) ?? 0);
-      totalLiveRelayKbps += networkRate;
-      let firstOwner: string | null = null;
-      let ownersForNet: Set<string> | null = null;
-      for (const conn of net.values()) {
-        totalOnlineDevices += 1;
-        onlineByUser.set(conn.ownerId, (onlineByUser.get(conn.ownerId) ?? 0) + 1);
-        if (firstOwner === null) {
-          firstOwner = conn.ownerId;
-        } else if (firstOwner !== conn.ownerId) {
-          if (ownersForNet === null) ownersForNet = new Set([firstOwner]);
-          ownersForNet.add(conn.ownerId);
-        }
-      }
-      if (networkRate > 0) {
-        if (ownersForNet !== null) {
-          for (const ownerId of ownersForNet) {
-            relayKbpsByUser.set(ownerId, (relayKbpsByUser.get(ownerId) ?? 0) + networkRate);
-          }
-        } else if (firstOwner !== null) {
-          relayKbpsByUser.set(firstOwner, (relayKbpsByUser.get(firstOwner) ?? 0) + networkRate);
-        }
-      }
-    }
-    return { totalOnlineDevices, totalLiveRelayKbps, onlineByUser, relayKbpsByUser };
+    return this.relayQuota.snapshotRuntimeStats();
   }
 
   /**
@@ -2835,38 +2457,6 @@ export class PeerWsHub {
     for (const [key, record] of natBatch) {
       if (this.pendingNat.get(key) === record) this.pendingNat.delete(key);
     }
-    // GC-3 / GC-fix-batch1 R5：落库成功后（提交序号 +1）按属主对账——
-    // 1) 无条件扣减未刷盘计数：属主经 networkOwnerById 找（快照缺失的冷缓存网络
-    //    也必须扣），减到 <=0 删键，防 Map 泄漏与负值漂移；
-    // 2) 推进配额快照 dbUsedBytes：同属主全部已缓存网络共享月度配额，一起推进；
-    //    仅 entry.seqBeforeRead < flushSeq 时叠加（快照读取早于本批提交才算「旧值
-    //    + 本批增量」，防止与异步加载交错时重复叠加），推进后序号同步前移。
-    const flushSeq = ++this.committedFlushSeq;
-    const confirmedByNetwork = new Map<string, number>();
-    for (const item of byteBatch) {
-      confirmedByNetwork.set(item.networkId, (confirmedByNetwork.get(item.networkId) ?? 0) + item.bytes);
-    }
-    const confirmedByOwner = new Map<string, number>();
-    for (const [networkId, bytes] of confirmedByNetwork) {
-      const ownerId = this.networkOwnerById.get(networkId) ?? this.ownerQuotaByNetwork.get(networkId)?.ownerId;
-      if (ownerId === undefined) continue; // 网络/属主均已消失：字节已落库，无内存状态可对账
-      confirmedByOwner.set(ownerId, (confirmedByOwner.get(ownerId) ?? 0) + bytes);
-    }
-    for (const [ownerId, delta] of confirmedByOwner) {
-      const pending = this.pendingRelayBytesByOwner.get(ownerId);
-      if (pending === undefined) continue; // 已被清掉（如属主停用）：不得减成负值
-      const next = pending - delta;
-      if (next > 0) this.pendingRelayBytesByOwner.set(ownerId, next);
-      else this.pendingRelayBytesByOwner.delete(ownerId);
-    }
-    const yearMonth = seenAt.slice(0, 7);
-    for (const entry of this.ownerQuotaByNetwork.values()) {
-      const delta = confirmedByOwner.get(entry.ownerId);
-      if (delta === undefined) continue;
-      if (entry.yearMonth !== yearMonth) continue; // 跨月旧快照：作废重拉时不叠加
-      if (entry.seqBeforeRead >= flushSeq) continue; // 读取晚于本批提交：db 值已含本批
-      entry.dbUsedBytes += delta;
-      entry.seqBeforeRead = flushSeq;
-    }
+    this.relayQuota.reconcileFlushedBytes(byteBatch, seenAt);
   }
 }

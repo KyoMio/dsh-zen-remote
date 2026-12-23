@@ -49,14 +49,17 @@ jobs:
           node-version: 24
           cache: pnpm
 
+      - name: Check document versions before build can rewrite them
+        run: node scripts/sync-doc-version.mjs --check
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build lib artifacts
+      - name: Typecheck host and client and build lib artifacts
         run: pnpm build
 
-      - name: Typecheck
-        run: pnpm verify
+      - name: Check build artifacts and source comments
+        run: pnpm run verify:guards
 
       - name: Run main test suite
         run: pnpm test

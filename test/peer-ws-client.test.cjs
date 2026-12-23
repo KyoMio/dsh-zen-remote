@@ -79,9 +79,10 @@ test('handshake timeout rejects invalid bounds before dialing', () => {
 test('successful upgrade clears handshake deadline', async t => {
   const server = await serverFor(t);
   server.on('upgrade', upgrade);
-  const client = dial(t, server, 'ws', 'localhost', { handshakeTimeoutMs: 40 });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const client = dial(t, server, 'ws', 'localhost', { handshakeTimeoutMs: 1000 });
   await once(client, 'open');
-  await delay(100);
+  t.mock.timers.tick(1001);
   assert.equal(client.state, 'open');
 });
 
@@ -146,13 +147,16 @@ test('close cancels pending request, emits close once, and never accepts a late 
 test('upgrade wait expires and closes a silent HTTP connection', async t => {
   const server = await serverFor(t);
   const pending = once(server, 'upgrade');
-  const client = dial(t, server, 'ws', 'localhost', { handshakeTimeoutMs: 40 });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const client = dial(t, server, 'ws', 'localhost', { handshakeTimeoutMs: 1000 });
   const errors = [], closes = [];
   client.on('error', error => errors.push(error.message));
   client.on('close', code => closes.push(code));
   const [, socket] = await pending;
   socket.on('end', () => socket.end());
-  await delay(120);
+  const closed = once(socket, 'close');
+  t.mock.timers.tick(1001);
+  await closed;
   assert.equal(client.state, 'closed');
   assert.deepEqual(closes, [1006]);
   assert.match(errors[0], /handshake timeout/);

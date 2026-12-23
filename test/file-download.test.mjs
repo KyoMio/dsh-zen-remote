@@ -23,6 +23,7 @@ const { mimeTypeForFileName, sanitizeFileName, buildAttachmentDisposition } =
   await import(pathToFileURL(join(root, 'src', 'mime-types.ts')).href)
 
 const scratch = await mkdtemp(join(tmpdir(), 'zr-file-download-'))
+test.after(() => rm(scratch, { recursive: true, force: true }))
 const workspace = join(scratch, 'workspace')
 const outside = join(scratch, 'outside')
 await mkdir(workspace, { recursive: true })
@@ -35,12 +36,21 @@ await writeFile(join(workspace, 'sub', 'keep.txt'), Buffer.from('keep-inside'))
 await mkdir(join(workspace, 'dir'), { recursive: true })
 await writeFile(join(outside, 'secret.txt'), Buffer.from('outside-secret'))
 await writeFile(join(scratch, 'outside.txt'), Buffer.from('outside-root-secret'))
-await symlink(join(outside, 'secret.txt'), join(workspace, 'escape-link.txt'))
-await symlink(join(workspace, 'sub', 'keep.txt'), join(workspace, 'inside-link.txt'))
+const symlinkSkipReason = 'file symlinks are not permitted on this Windows host'
+async function trySymlink(target, linkPath) {
+  try {
+    await symlink(target, linkPath)
+    return true
+  } catch (err) {
+    if (process.platform === 'win32' && err?.code === 'EPERM') return false
+    throw err
+  }
+}
+const symlinksSupported = await trySymlink(join(outside, 'secret.txt'), join(workspace, 'escape-link.txt'))
+const symlinkOptions = { skip: !symlinksSupported && symlinkSkipReason }
 const big = Buffer.alloc(2 * 1024 * 1024)
 for (let i = 0; i < big.length; i += 1) big[i] = i % 251
 await writeFile(join(workspace, 'large.bin'), big)
-test.after(() => rm(scratch, { recursive: true, force: true }))
 
 const now = () => Date.now()
 
@@ -282,18 +292,24 @@ test('ticket + download: bytes, safe headers, HEAD, ranges, zero-byte, and reuse
   }
 })
 
-test('ticket refuses virtual Sessions, escapes, symlinks, directories, missing files, bad requests and non-POST/cross-site', async () => {
+test('ticket refuses virtual Sessions, escapes, symlinks, directories, missing files, bad requests and non-POST/cross-site', async (t) => {
   const { port, close } = await serveBackend(makeServices())
   try {
     const virtual = await ticket(port, 'zr~aaaa1111~s1', 'report.docx')
     assert.equal(virtual.status, 400)
     assert.equal(virtual.json.error.code, 'virtual-session')
 
-    for (const path of ['../outside/secret.txt', join(scratch, 'outside.txt'), 'escape-link.txt', join(outside, 'secret.txt')]) {
+    const escapePaths = ['../outside/secret.txt', join(scratch, 'outside.txt'), join(outside, 'secret.txt')]
+    for (const path of escapePaths) {
       const res = await ticket(port, 'sess-a', path)
       assert.equal(res.status, 400, path)
       assert.equal(res.json.error.code, 'path-escape', path)
     }
+    await t.test('rejects a symlink outside the workspace', symlinkOptions, async () => {
+      const res = await ticket(port, 'sess-a', 'escape-link.txt')
+      assert.equal(res.status, 400)
+      assert.equal(res.json.error.code, 'path-escape')
+    })
     const directory = await ticket(port, 'sess-a', 'dir')
     assert.equal(directory.status, 400)
     assert.equal(directory.json.error.code, 'not-regular-file')
@@ -410,7 +426,7 @@ test('persisted Sessions resolve through sessionPersistence stat/list and sessio
   }
 })
 
-test('ctx.fs.contains is enforced when present; TOCTOU swaps and workspace changes are rejected', async () => {
+test('ctx.fs.contains is enforced when present; TOCTOU swaps and workspace changes are rejected', async (t) => {
   // A ctx.fs whose contains always answers false proves containment is
   // required rather than decorative.
   const rejectingFs = {
@@ -454,40 +470,43 @@ test('ctx.fs.contains is enforced when present; TOCTOU swaps and workspace chang
     assert.equal(actualTicket.status, 200)
     const actual = await httpRequest(fsBacked.port, { path: `${FILE_DOWNLOAD_ROUTE}?ticket=${actualTicket.json.ticket}` })
     assert.equal(actual.status, 200)
-    const escape = await ticket(fsBacked.port, 'sess-a', 'escape-link.txt')
-    assert.equal(escape.status, 400)
-    assert.equal(escape.json.error.code, 'path-escape')
+    await t.test('realpath-backed ctx.fs rejects a symlink escape', symlinkOptions, async () => {
+      const escape = await ticket(fsBacked.port, 'sess-a', 'escape-link.txt')
+      assert.equal(escape.status, 400)
+      assert.equal(escape.json.error.code, 'path-escape')
+    })
   } finally {
     await fsBacked.close()
   }
 
-  // TOCTOU: swap the file for a symlink pointing outside after the ticket was issued.
-  const swapDir = join(scratch, 'workspace-swap')
-  await mkdir(swapDir, { recursive: true })
-  const swapFile = join(swapDir, 'victim.txt')
-  await writeFile(swapFile, 'original')
-  const live = new Map([['sess-swap', { header: { id: 'sess-swap', cwd: swapDir } }]])
-  const swap = await serveBackend(makeServices({ live }))
-  try {
-    const issued = await ticket(swap.port, 'sess-swap', 'victim.txt')
-    assert.equal(issued.status, 200)
-    await rm(swapFile)
-    await symlink(join(outside, 'secret.txt'), swapFile)
-    const rejected = await httpRequest(swap.port, { path: `${FILE_DOWNLOAD_ROUTE}?ticket=${issued.json.ticket}` })
-    assert.ok(rejected.status === 400 || rejected.status === 409, `TOCTOU escape must be refused, got ${rejected.status}`)
-    assert.ok(!rejected.text.includes('outside-secret'), 'outside bytes must not be served')
+  await t.test('rejects symlink substitutions after ticket issuance', symlinkOptions, async (t) => {
+    const swapDir = join(scratch, 'workspace-swap')
+    await mkdir(swapDir, { recursive: true })
+    const swapFile = join(swapDir, 'victim.txt')
+    await writeFile(swapFile, 'original')
+    const live = new Map([['sess-swap', { header: { id: 'sess-swap', cwd: swapDir } }]])
+    const swap = await serveBackend(makeServices({ live }))
+    try {
+      const issued = await ticket(swap.port, 'sess-swap', 'victim.txt')
+      assert.equal(issued.status, 200)
+      await rm(swapFile)
+      if (!(await trySymlink(join(outside, 'secret.txt'), swapFile))) return t.skip(symlinkSkipReason)
+      const rejected = await httpRequest(swap.port, { path: `${FILE_DOWNLOAD_ROUTE}?ticket=${issued.json.ticket}` })
+      assert.ok(rejected.status === 400 || rejected.status === 409, `TOCTOU escape must be refused, got ${rejected.status}`)
+      assert.ok(!rejected.text.includes('outside-secret'), 'outside bytes must not be served')
 
-    // Swapping for a symlink to another regular file inside the workspace
-    // changes the canonical path, so the stale ticket is refused too.
-    await rm(swapFile)
-    await writeFile(join(swapDir, 'other.txt'), 'other-inside')
-    await symlink(join(swapDir, 'other.txt'), swapFile)
-    const rebound = await httpRequest(swap.port, { path: `${FILE_DOWNLOAD_ROUTE}?ticket=${issued.json.ticket}` })
-    assert.equal(rebound.status, 409)
-    assert.equal(rebound.json.error.code, 'path-changed')
-  } finally {
-    await swap.close()
-  }
+      // Swapping for a symlink to another regular file inside the workspace
+      // changes the canonical path, so the stale ticket is refused too.
+      await rm(swapFile)
+      await writeFile(join(swapDir, 'other.txt'), 'other-inside')
+      if (!(await trySymlink(join(swapDir, 'other.txt'), swapFile))) return t.skip(symlinkSkipReason)
+      const rebound = await httpRequest(swap.port, { path: `${FILE_DOWNLOAD_ROUTE}?ticket=${issued.json.ticket}` })
+      assert.equal(rebound.status, 409)
+      assert.equal(rebound.json.error.code, 'path-changed')
+    } finally {
+      await swap.close()
+    }
+  })
 
   // The Session workspace root moving after ticket issue invalidates the ticket.
   const movedRoot = join(scratch, 'workspace-moved')
@@ -507,7 +526,7 @@ test('ctx.fs.contains is enforced when present; TOCTOU swaps and workspace chang
   }
 })
 
-test('TOCTOU open identity and canonical checks refuse substituted files with 409 path-changed', async () => {
+test('TOCTOU open identity and canonical checks refuse substituted files with 409 path-changed', async (t) => {
   const dir = join(scratch, 'hook-replace')
   await mkdir(dir, { recursive: true })
   const victim = join(dir, 'victim.txt')
@@ -543,32 +562,38 @@ test('TOCTOU open identity and canonical checks refuse substituted files with 40
     await hardLinkSwap.close()
   }
 
-  const symlinkDir = join(scratch, 'hook-symlink')
-  await mkdir(symlinkDir, { recursive: true })
-  const symlinkVictim = join(symlinkDir, 'victim.txt')
-  await writeFile(symlinkVictim, 'original-symlink-content')
-  const symlinkLive = new Map([['sess-hook-symlink', { header: { id: 'sess-hook-symlink', cwd: symlinkDir } }]])
-  const symlinkHandles = []
-  const symlinkSwap = await serveBackend(makeServices({ live: symlinkLive }), undefined, {
-    beforeOpen: async () => {
-      await rm(symlinkVictim)
-      await symlink(join(outside, 'secret.txt'), symlinkVictim)
-    },
-    onHandleOpened: (handle) => { symlinkHandles.push(handle) },
+  await t.test('refuses a symlink substituted just before open', symlinkOptions, async (t) => {
+    const symlinkDir = join(scratch, 'hook-symlink')
+    await mkdir(symlinkDir, { recursive: true })
+    const symlinkVictim = join(symlinkDir, 'victim.txt')
+    await writeFile(symlinkVictim, 'original-symlink-content')
+    const symlinkLive = new Map([['sess-hook-symlink', { header: { id: 'sess-hook-symlink', cwd: symlinkDir } }]])
+    const symlinkHandles = []
+    let symlinkSkipped = false
+    const symlinkSwap = await serveBackend(makeServices({ live: symlinkLive }), undefined, {
+      beforeOpen: async () => {
+        await rm(symlinkVictim)
+        if (!(await trySymlink(join(outside, 'secret.txt'), symlinkVictim))) {
+          symlinkSkipped = true
+        }
+      },
+      onHandleOpened: (handle) => { symlinkHandles.push(handle) },
+    })
+    try {
+      const issued = await ticket(symlinkSwap.port, 'sess-hook-symlink', 'victim.txt')
+      assert.equal(issued.status, 200)
+      const rejected = await httpRequest(symlinkSwap.port, { path: `${FILE_DOWNLOAD_ROUTE}?ticket=${issued.json.ticket}` })
+      if (symlinkSkipped) return t.skip(symlinkSkipReason)
+      assert.equal(rejected.status, 409)
+      assert.equal(rejected.json.error.code, 'path-changed')
+      assert.ok(!rejected.text.includes('outside-secret'), 'symlink target bytes must not be served')
+      for (const handle of symlinkHandles) assert.equal(handle.fd, -1, 'symlink-rejected handle must be closed')
+      const retry = await httpRequest(symlinkSwap.port, { path: `${FILE_DOWNLOAD_ROUTE}?ticket=${issued.json.ticket}` })
+      assert.equal(retry.status, 404, 'symlink-changed ticket is deleted')
+    } finally {
+      await symlinkSwap.close()
+    }
   })
-  try {
-    const issued = await ticket(symlinkSwap.port, 'sess-hook-symlink', 'victim.txt')
-    assert.equal(issued.status, 200)
-    const rejected = await httpRequest(symlinkSwap.port, { path: `${FILE_DOWNLOAD_ROUTE}?ticket=${issued.json.ticket}` })
-    assert.equal(rejected.status, 409)
-    assert.equal(rejected.json.error.code, 'path-changed')
-    assert.ok(!rejected.text.includes('outside-secret'), 'symlink target bytes must not be served')
-    for (const handle of symlinkHandles) assert.equal(handle.fd, -1, 'symlink-rejected handle must be closed')
-    const retry = await httpRequest(symlinkSwap.port, { path: `${FILE_DOWNLOAD_ROUTE}?ticket=${issued.json.ticket}` })
-    assert.equal(retry.status, 404, 'symlink-changed ticket is deleted')
-  } finally {
-    await symlinkSwap.close()
-  }
 })
 
 test('workspace root follows sandbox policy and projection cache authority', async () => {
@@ -793,6 +818,7 @@ test('ctx.fs downloads fail closed when supplemental Node identity inspection fa
   await writeFile(file, 'identity-content')
   const canonicalDir = await realpath(dir)
   let targetOverride
+  let metadata = {}
   const identityFs = {
     resolve: async (path, opts) => {
       if (path === 'identity.txt' && targetOverride !== undefined) return { targetKey: targetOverride }
@@ -804,7 +830,7 @@ test('ctx.fs downloads fail closed when supplemental Node identity inspection fa
       const rel = relative(parent.targetKey, child.targetKey)
       return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
     },
-    stat: async () => ({ type: 'file', size: Buffer.byteLength('identity-content') }),
+    stat: async () => ({ type: 'file', size: Buffer.byteLength('identity-content'), ...metadata }),
   }
   const live = new Map([['sess-identity-fs', { header: { id: 'sess-identity-fs', cwd: dir } }]])
   const server = await serveBackend(makeServices({ live, fs: identityFs }))
@@ -814,6 +840,18 @@ test('ctx.fs downloads fail closed when supplemental Node identity inspection fa
     const good = await httpRequest(server.port, { path: `${FILE_DOWNLOAD_ROUTE}?ticket=${issued.json.ticket}` })
     assert.equal(good.status, 200)
     assert.equal(good.text, 'identity-content')
+
+    // The host file service may supply either integer representation.
+    const { dev, ino, size } = await stat(file, { bigint: true })
+    for (metadata of [{ dev, ino, size }, { dev: Number(dev), ino: Number(ino) }]) {
+      const refreshed = await ticket(server.port, 'sess-identity-fs', 'identity.txt')
+      assert.equal(refreshed.status, 200)
+      assert.equal(refreshed.json.size, Number(size))
+      const download = await httpRequest(server.port, { path: `${FILE_DOWNLOAD_ROUTE}?ticket=${refreshed.json.ticket}` })
+      assert.equal(download.status, 200)
+      assert.equal(download.text, 'identity-content')
+    }
+    metadata = {}
 
     targetOverride = join(canonicalDir, 'missing-identity.txt')
     const rejected = await httpRequest(server.port, { path: `${FILE_DOWNLOAD_ROUTE}?ticket=${issued.json.ticket}` })

@@ -38,6 +38,7 @@ import {
 import { gatewayLeaveMessage, verifyGatewayLeaveSignature } from '../dist/peer-hub/peer-crypto.js';
 import { TENANT_HASH } from './helpers/fixtures.mjs';
 import { exerciseRelayLedger } from './helpers/relay-ledger.mjs';
+import { registerStoreContractSuite } from './helpers/store-contract.mjs';
 
 const HEX16 = /^[0-9a-f]{16}$/;
 const HEX8 = /^[0-9a-f]{8}$/;
@@ -3087,5 +3088,156 @@ describe('buildSyntheticDefaultGroup and resolveEffectiveGroupFromMap', () => {
     } finally {
       await store.close();
     }
+  });
+});
+
+const ALLOWED_MEMBER_RAW_COLUMNS = new Set([
+  'name',
+  'note',
+  'pwa_subdomain',
+  'candidate_public_key_hex',
+  'device_role',
+  'last_ip',
+  'last_seen_at',
+]);
+
+registerStoreContractSuite(
+  'SqliteStore',
+  async (seed) => {
+    const store = new SqliteStore({ seed });
+    return {
+      store,
+      cleanup: () => store.close(),
+      setRawMemberFields: async (networkId, nodeId, fields) => {
+        const entries = Object.entries(fields);
+        for (const [col] of entries) {
+          assert.ok(ALLOWED_MEMBER_RAW_COLUMNS.has(col), `unexpected member column: ${col}`);
+        }
+        const assignments = entries.map(([col]) => `${col} = ?`).join(', ');
+        const params = entries.map(([, val]) => val);
+        store.db
+          .prepare(`UPDATE network_members SET ${assignments} WHERE network_id = ? AND node_id = ?`)
+          .run(...params, networkId, nodeId);
+      },
+      assertTransactionCleanedUp: async () => {
+        if (typeof store.db.isTransaction === 'boolean') {
+          assert.equal(store.db.isTransaction, false, 'SQLite handle must not remain inside a transaction');
+        }
+        store.db.exec('BEGIN IMMEDIATE');
+        store.db.exec('ROLLBACK');
+      },
+    };
+  },
+  { emptyMemberTextAsNull: false },
+);
+
+describe('SqliteStore flushMemberTelemetry statement preparation bounds', () => {
+  test('reuses prepared statements with O(1) prepare count across multi-row batches and preserves accounting totals', async (t) => {
+    const store = new SqliteStore({ seed: { maxNetworksPerUser: 5, defaultMaxPeers: 8 } });
+    t.after(() => store.close());
+
+    const owner1 = await store.createUser({ email: 'prep-1@local', passwordHash: 'h', role: 'user' });
+    const owner2 = await store.createUser({ email: 'prep-2@local', passwordHash: 'h', role: 'user' });
+    const net1 = await store.createNetwork({
+      ownerId: owner1.id,
+      name: 'Prep Net 1',
+      admissionMode: 'key',
+      joinKeyEnc: 'prep-k1',
+      maxPeers: 4,
+    });
+    const net2 = await store.createNetwork({
+      ownerId: owner2.id,
+      name: 'Prep Net 2',
+      admissionMode: 'key',
+      joinKeyEnc: 'prep-k2',
+      maxPeers: 4,
+    });
+
+    for (const [net, nodeId, byte] of [
+      [net1, '11000001', '11'],
+      [net1, '11000002', '22'],
+      [net2, '22000001', '33'],
+      [net2, '22000002', '44'],
+    ]) {
+      await store.upsertMemberJoinAttempt({
+        networkId: net.id,
+        nodeId,
+        publicKeyHex: byte.repeat(32),
+        joinKeyMatched: true,
+        verifiedJoinKeyEnc: net.joinKeyEnc,
+      });
+    }
+
+    const origPrepare = store.db.prepare.bind(store.db);
+    let prepareCalls = 0;
+    store.db.prepare = (sql) => {
+      prepareCalls += 1;
+      return origPrepare(sql);
+    };
+    t.after(() => {
+      store.db.prepare = origPrepare;
+    });
+
+    // Small 2-row batch
+    prepareCalls = 0;
+    await store.flushMemberTelemetry([
+      {
+        networkId: net1.id,
+        nodeId: '11000001',
+        relayBytesDelta: 100,
+        lastIp: '198.51.100.1',
+        natType: 'cone',
+        lastSeenAt: '2026-11-01T00:00:00.000Z',
+      },
+      {
+        networkId: net2.id,
+        nodeId: '22000001',
+        relayBytesDelta: 200,
+        lastIp: '203.0.113.1',
+        natType: 'symmetric',
+        lastSeenAt: '2026-11-01T00:00:00.000Z',
+      },
+    ]);
+    const smallBatchPrepares = prepareCalls;
+
+    // Larger 12-row batch spanning 2 networks, 4 members, 2 months, zero-delta, and separately-settled rows
+    prepareCalls = 0;
+    await store.flushMemberTelemetry([
+      { networkId: net1.id, nodeId: '11000001', relayBytesDelta: 50, lastSeenAt: '2026-11-02T00:00:00.000Z' },
+      { networkId: net1.id, nodeId: '11000001', relayBytesDelta: 75, lastIp: '198.51.100.10', lastSeenAt: '2026-11-03T00:00:00.000Z' },
+      { networkId: net1.id, nodeId: '11000002', relayBytesDelta: 125, natType: 'cone', lastSeenAt: '2026-11-04T00:00:00.000Z' },
+      { networkId: net1.id, nodeId: '11000002', relayBytesDelta: 250, lastSeenAt: '2026-12-01T00:00:00.000Z' },
+      { networkId: net1.id, nodeId: '11000002', relayBytesDelta: 0, lastIp: '198.51.100.20', lastSeenAt: '2026-12-02T00:00:00.000Z' },
+      { networkId: net1.id, nodeId: '11000001', relayBytesDelta: 300, relayBytesSettledSeparately: true, lastSeenAt: '2026-11-05T00:00:00.000Z' },
+      { networkId: net2.id, nodeId: '22000001', relayBytesDelta: 40, lastSeenAt: '2026-11-05T00:00:00.000Z' },
+      { networkId: net2.id, nodeId: '22000001', relayBytesDelta: 60, lastSeenAt: '2026-11-06T00:00:00.000Z' },
+      { networkId: net2.id, nodeId: '22000002', relayBytesDelta: 80, natType: 'cone', lastSeenAt: '2026-11-07T00:00:00.000Z' },
+      { networkId: net2.id, nodeId: '22000002', relayBytesDelta: 90, lastSeenAt: '2026-12-03T00:00:00.000Z' },
+      { networkId: net2.id, nodeId: '22000002', relayBytesDelta: 500, relayBytesSettledSeparately: true, lastSeenAt: '2026-12-04T00:00:00.000Z' },
+      { networkId: net2.id, nodeId: '22000001', relayBytesDelta: 10, lastIp: '203.0.113.10', lastSeenAt: '2026-11-08T00:00:00.000Z' },
+    ]);
+    const largeBatchPrepares = prepareCalls;
+
+    assert.ok(smallBatchPrepares <= 3, `expected <= 3 prepares for 2-row batch, got ${smallBatchPrepares}`);
+    assert.ok(largeBatchPrepares <= 3, `expected <= 3 prepares for 12-row batch, got ${largeBatchPrepares}`);
+    assert.equal(largeBatchPrepares, smallBatchPrepares, 'prepare count must stay constant regardless of batch size');
+
+    // Verify accounting totals
+    store.db.prepare = origPrepare;
+    const n1Members = await store.listMembers(net1.id);
+    const n2Members = await store.listMembers(net2.id);
+    assert.equal(n1Members.find((m) => m.nodeId === '11000001')?.cumulativeRelayBytes, 525);
+    assert.equal(n1Members.find((m) => m.nodeId === '11000001')?.lastIp, '198.51.100.10');
+    assert.equal(n1Members.find((m) => m.nodeId === '11000002')?.cumulativeRelayBytes, 375);
+    assert.equal(n1Members.find((m) => m.nodeId === '11000002')?.lastIp, '198.51.100.20');
+    assert.equal(n2Members.find((m) => m.nodeId === '22000001')?.cumulativeRelayBytes, 310);
+    assert.equal(n2Members.find((m) => m.nodeId === '22000001')?.lastIp, '203.0.113.10');
+    assert.equal(n2Members.find((m) => m.nodeId === '22000002')?.cumulativeRelayBytes, 670);
+
+    assert.equal(await store.getMonthlyRelayUsage(owner1.id, '2026-11'), 350);
+    assert.equal(await store.getMonthlyRelayUsage(owner1.id, '2026-12'), 250);
+    assert.equal(await store.getMonthlyRelayUsage(owner2.id, '2026-11'), 390);
+    assert.equal(await store.getMonthlyRelayUsage(owner2.id, '2026-12'), 90);
+    assert.equal(await store.sumCumulativeRelayBytes(), 1880);
   });
 });

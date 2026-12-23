@@ -28,6 +28,7 @@
     "src/peer/arq.ts",
     "src/peer/punch.ts",
     "src/peer/mux.ts",
+    "src/peer/engine-mounts.ts",
     "src/peer/engine.ts",
     "src/peer/ws-client.ts",
     "src/cli/config-writer.ts",
@@ -60,7 +61,8 @@
     "src/wizard/proxy-snippets.ts",
     "src/wizard/probe.ts",
     "src/wizard/verify.ts",
-    "src/hosted-pwa/*.ts"
+    "src/hosted-pwa/*.ts",
+    "src/plugin-route-intercept/*.ts"
   ],
   "exclude": [
     "src/client",

@@ -2635,6 +2635,130 @@ test('T1 streamLines: line exceeding 64 MiB aborts stream with RelayError(line-t
   assert.equal(client.state, 'online', 'oversized line must not flip client offline')
 })
 
+test('T1 streamLines: incremental delivery preserves valid data and end frames before oversized tails (one chunk and split reads)', async () => {
+  const MAX_LINE = 64 * 1024 * 1024
+  const validFrame = { type: 'event', seq: 1 }
+  const validLine = Buffer.from(JSON.stringify({ type: 'frame', frame: validFrame }) + '\n', 'utf8')
+  const endLine = Buffer.from(JSON.stringify({ type: 'end' }) + '\n', 'utf8')
+  const oversizedTail = Buffer.alloc(MAX_LINE + 1, 0x61)
+  const nlByte = Buffer.from('\n', 'utf8')
+
+  const runControlled = async (chunks) => {
+    let readIndex = 0
+    let reads = 0
+    let cancelled = false
+    const fetchImpl = async (url) => {
+      const pathname = new URL(String(url)).pathname
+      if (pathname.endsWith('/v1/handshake')) {
+        return new Response(JSON.stringify(HANDSHAKE_OK()[1]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/x-ndjson; charset=utf-8' }),
+        body: {
+          getReader() {
+            return {
+              async read() {
+                reads += 1
+                if (readIndex >= chunks.length) return { done: true, value: undefined }
+                const value = chunks[readIndex++]
+                return { done: false, value }
+              },
+              async cancel() {
+                cancelled = true
+              },
+            }
+          },
+        },
+      }
+    }
+
+    const client = createRelayClient({
+      getServerUrl: () => 'http://127.0.0.1:1',
+      getToken: () => 'tok-t1-inc',
+      fetchImpl,
+    })
+    await client.connect()
+    assert.equal(client.state, 'online')
+    const result = await collect(client.openStream('session', 'follow', {}))
+    return { ...result, state: client.state, reads, cancelled }
+  }
+
+  // 1a. Valid data followed by an oversized line in ONE chunk
+  const oneChunkDataThenOversized = await runControlled([Buffer.concat([validLine, oversizedTail])])
+  assert.deepEqual(oneChunkDataThenOversized.frames, [validFrame])
+  assert.ok(oneChunkDataThenOversized.error instanceof RelayError)
+  assert.equal(oneChunkDataThenOversized.error.code, 'line-too-large')
+  assert.equal(oneChunkDataThenOversized.state, 'online')
+  assert.equal(oneChunkDataThenOversized.reads, 1)
+
+  // 1b. Valid data followed by an oversized line SPLIT across reads
+  const half = MAX_LINE / 2
+  const splitDataThenOversized = await runControlled([
+    validLine.subarray(0, 12),
+    Buffer.concat([validLine.subarray(12), oversizedTail.subarray(0, 1024)]),
+    oversizedTail.subarray(1024, half),
+    oversizedTail.subarray(half),
+  ])
+  assert.deepEqual(splitDataThenOversized.frames, [validFrame])
+  assert.ok(splitDataThenOversized.error instanceof RelayError)
+  assert.equal(splitDataThenOversized.error.code, 'line-too-large')
+  assert.equal(splitDataThenOversized.state, 'online')
+
+  // 2a. Valid data followed by an end frame and an oversized tail in ONE chunk
+  const oneChunkDataEndOversized = await runControlled([Buffer.concat([validLine, endLine, oversizedTail])])
+  assert.deepEqual(oneChunkDataEndOversized.frames, [validFrame])
+  assert.equal(oneChunkDataEndOversized.error, undefined)
+  assert.equal(oneChunkDataEndOversized.state, 'online')
+  assert.equal(oneChunkDataEndOversized.reads, 1)
+  assert.equal(oneChunkDataEndOversized.cancelled, true)
+
+  // 2b. Valid data followed by an end frame and an oversized tail SPLIT across reads
+  const splitDataEndOversized = await runControlled([
+    validLine.subarray(0, 10),
+    Buffer.concat([validLine.subarray(10), endLine.subarray(0, 8)]),
+    Buffer.concat([endLine.subarray(8), oversizedTail.subarray(0, 1024)]),
+    oversizedTail.subarray(1024),
+  ])
+  assert.deepEqual(splitDataEndOversized.frames, [validFrame])
+  assert.equal(splitDataEndOversized.error, undefined)
+  assert.equal(splitDataEndOversized.state, 'online')
+  assert.equal(splitDataEndOversized.reads, 3)
+  assert.equal(splitDataEndOversized.cancelled, true)
+
+  // 3a. Oversized line in ONE chunk (newline-terminated) enforces byte limit
+  const oneChunkOversizedLine = await runControlled([Buffer.concat([oversizedTail, nlByte])])
+  assert.deepEqual(oneChunkOversizedLine.frames, [])
+  assert.ok(oneChunkOversizedLine.error instanceof RelayError)
+  assert.equal(oneChunkOversizedLine.error.code, 'line-too-large')
+  assert.equal(oneChunkOversizedLine.state, 'online')
+
+  // 3b. Line crossing chunk boundaries enforces cumulative byte limit (both unterminated and newline-terminated)
+  const splitOversizedUnterminated = await runControlled([
+    oversizedTail.subarray(0, half),
+    oversizedTail.subarray(half, MAX_LINE),
+    oversizedTail.subarray(MAX_LINE),
+  ])
+  assert.deepEqual(splitOversizedUnterminated.frames, [])
+  assert.ok(splitOversizedUnterminated.error instanceof RelayError)
+  assert.equal(splitOversizedUnterminated.error.code, 'line-too-large')
+  assert.equal(splitOversizedUnterminated.state, 'online')
+
+  const splitOversizedTerminated = await runControlled([
+    oversizedTail.subarray(0, half),
+    oversizedTail.subarray(half, MAX_LINE),
+    Buffer.concat([oversizedTail.subarray(MAX_LINE), nlByte]),
+  ])
+  assert.deepEqual(splitOversizedTerminated.frames, [])
+  assert.ok(splitOversizedTerminated.error instanceof RelayError)
+  assert.equal(splitOversizedTerminated.error.code, 'line-too-large')
+  assert.equal(splitOversizedTerminated.state, 'online')
+})
+
 test('T1 invoke: sends x-zr-accept-encoding: gzip, gunzips response, and rejects gzip bomb without going offline', async () => {
   const largeValue = { items: Array.from({ length: 200 }, (_, i) => ({ id: i, text: 'payload-'.repeat(8) })) }
   const plainJson = JSON.stringify({ ok: true, value: largeValue })

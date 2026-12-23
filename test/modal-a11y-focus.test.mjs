@@ -185,6 +185,26 @@ class FakeDocument {
 
 // ── Lightweight React hook runner for .client-build modules ──
 
+const transpiledFactoryCache = new Map()
+
+function getTranspiledFactory(full) {
+  let factory = transpiledFactoryCache.get(full)
+  if (factory) return factory
+  const tsSrc = readFileSync(full, 'utf8')
+  const { outputText } = ts.transpileModule(tsSrc, {
+    fileName: full,
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.ReactJSX,
+      esModuleInterop: true,
+    },
+  })
+  factory = new Function('require', 'module', 'exports', outputText)
+  transpiledFactoryCache.set(full, factory)
+  return factory
+}
+
 function loadClientA11yModules() {
   const hookState = {
     instances: new Map(),
@@ -281,16 +301,7 @@ function loadClientA11yModules() {
     if (moduleCache.has(full)) return moduleCache.get(full).exports
     const mod = { exports: {} }
     moduleCache.set(full, mod)
-    const tsSrc = readFileSync(full, 'utf8')
-    const { outputText } = ts.transpileModule(tsSrc, {
-      fileName: full,
-      compilerOptions: {
-        target: ts.ScriptTarget.ES2022,
-        module: ts.ModuleKind.CommonJS,
-        jsx: ts.JsxEmit.ReactJSX,
-        esModuleInterop: true,
-      },
-    })
+    const fn = getTranspiledFactory(full)
     const localRequire = (spec) => {
       if (spec === 'react') return fakeReact
       if (spec === 'react/jsx-runtime') return fakeJsxRuntime
@@ -303,7 +314,6 @@ function loadClientA11yModules() {
       }
       return require(spec)
     }
-    const fn = new Function('require', 'module', 'exports', outputText)
     fn(localRequire, mod, mod.exports)
     return mod.exports
   }

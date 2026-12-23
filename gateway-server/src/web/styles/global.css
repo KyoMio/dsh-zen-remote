@@ -1370,14 +1370,21 @@ tr.device-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   margin-bottom: 14px;
   font-size: 13px;
+}
+
+.setting-row > :first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* 拨动开关（开放注册） */
 
 .switch {
   position: relative;
+  flex-shrink: 0;
   width: 36px;
   height: 20px;
   padding: 0;

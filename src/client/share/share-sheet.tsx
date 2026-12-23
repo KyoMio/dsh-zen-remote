@@ -144,7 +144,8 @@ export function ShareRangeSheet({ busy, onConfirm, onClose, t }: ShareRangeSheet
         role="button"
         tabIndex={-1}
         aria-label={t('infoClose')}
-        onClick={onClose}
+        aria-disabled={busy}
+        onClick={busy ? undefined : onClose}
         style={fade === undefined ? MASK_STYLE : { ...MASK_STYLE, animation: fade }}
       />
       <div
@@ -152,13 +153,14 @@ export function ShareRangeSheet({ busy, onConfirm, onClose, t }: ShareRangeSheet
         data-mobile-nav="share-range-sheet"
         role="dialog"
         aria-modal="true"
+        aria-busy={busy}
         aria-label={t('sharePickerTitle')}
         tabIndex={-1}
         style={enter === undefined ? SHEET_STYLE : { ...SHEET_STYLE, animation: enter }}
       >
         <div style={HEAD_STYLE}>
           <span style={TITLE_STYLE}>{t('sharePickerTitle')}</span>
-          <button type="button" aria-label={t('infoClose')} onClick={onClose} style={CLOSE_STYLE}>
+          <button type="button" aria-label={t('infoClose')} disabled={busy} onClick={onClose} style={CLOSE_STYLE}>
             <IconCloseOutlineRegular size={16} />
           </button>
         </div>
