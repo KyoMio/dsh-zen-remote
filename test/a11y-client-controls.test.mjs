@@ -4,125 +4,29 @@ import { readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ZenRemoteSettingsForm } from '../src/client-data/settings-form.ts'
+import {
+  createHookRuntime,
+  findAll,
+  loadClientModule,
+  makeJsxRuntime,
+  textOf,
+} from './helpers/client-bundle-harness.mjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
-const BUNDLE_PATH = join(ROOT, 'lib', 'client.js')
 
-function loadClientModule(entry, stubs = {}, winExtras = {}) {
-  const bundle = readFileSync(BUNDLE_PATH, 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    `return __localRequire(${JSON.stringify(entry)});`,
-  )
-  let mod
-  new Function('window', patched)({
-    __ModuleLoader__: {
-      load(reg) {
-        mod = reg.factory((id) => stubs[id] ?? {})
-      },
-    },
-    ...winExtras,
-  })
-  return mod
-}
-
-function collectNodes(node, predicate, out = []) {
-  if (node === null || node === undefined || typeof node !== 'object') return out
-  if (Array.isArray(node)) {
-    for (const child of node) collectNodes(child, predicate, out)
-    return out
-  }
-  if (typeof node.type === 'function' && node.type.name === 'FormField') {
-    return collectNodes(node.type(node.props), predicate, out)
-  }
-  if (predicate(node)) out.push(node)
-  if (node.props?.children !== undefined) collectNodes(node.props.children, predicate, out)
-  return out
-}
-
-function makeJsxRuntime() {
-  return {
-    jsx: (type, props) => ({ type, props }),
-    jsxs: (type, props) => ({ type, props }),
-    Fragment: Symbol('Fragment'),
-  }
-}
+const FORM_FIELD_EXPAND = { expand: ['FormField'] }
+const collectNodes = (node, predicate) => findAll(node, predicate, FORM_FIELD_EXPAND)
+const textOfNode = (node) => textOf(node, FORM_FIELD_EXPAND)
 
 function createHookHarness(t, entry, opts = {}) {
-  const states = []
-  const refs = []
-  const effects = []
-  const callbacks = []
-  const memos = []
-  const cleanups = []
-  let hookIdx = 0
-  let idSeq = 0
-  let dirty = false
+  const runtime = createHookRuntime()
   let tree = null
-  let mod
-  const depsChanged = (prev, next) =>
-    prev === undefined || next === undefined || prev.length !== next.length ||
-    next.some((value, i) => !Object.is(value, prev[i]))
-  function resetHooks() {
-    hookIdx = 0
-    idSeq = 0
-    dirty = false
-  }
-  function runEffects() {
-    for (let i = 0; i < effects.length; i++) {
-      if (effects[i]?.shouldRun) {
-        effects[i].shouldRun = false
-        cleanups[i]?.()
-        cleanups[i] = effects[i].fn()
-      }
-    }
-  }
   const ButtonStub = (props) => ({ type: 'ButtonStub', props })
   const SwitchStub = (props) => ({ type: 'SwitchStub', props })
   const SettingsValueFieldStub = (props) => ({ type: 'SettingsValueFieldStub', props })
   const SettingsFormStub = (props) => ({ type: 'SettingsFormStub', props })
   const stubs = {
-    react: {
-      useId: () => `:r${idSeq++}:`,
-      useState(init) {
-        const i = hookIdx++
-        if (!(i in states)) states[i] = typeof init === 'function' ? init() : init
-        const setState = (next) => {
-          const value = typeof next === 'function' ? next(states[i]) : next
-          if (!Object.is(value, states[i])) {
-            states[i] = value
-            dirty = true
-          }
-        }
-        return [states[i], setState]
-      },
-      useRef(init) {
-        const i = hookIdx++
-        if (!(i in refs)) refs[i] = { current: init }
-        return refs[i]
-      },
-      useCallback(fn, deps) {
-        const i = hookIdx++
-        const prev = callbacks[i]
-        if (prev === undefined || depsChanged(prev.deps, deps)) callbacks[i] = { fn, deps }
-        return callbacks[i].fn
-      },
-      useMemo(fn, deps) {
-        const i = hookIdx++
-        const prev = memos[i]
-        if (prev === undefined || depsChanged(prev.deps, deps)) memos[i] = { value: fn(), deps }
-        return memos[i].value
-      },
-      useEffect(fn, deps) {
-        const i = hookIdx++
-        const prev = effects[i]
-        const shouldRun = prev === undefined || depsChanged(prev.deps, deps)
-        effects[i] = { fn, deps, shouldRun }
-      },
-      useSyncExternalStore(_sub, getSnapshot) {
-        return getSnapshot()
-      },
-    },
+    react: runtime.react,
     ...opts.extraStubs,
     'react/jsx-runtime': makeJsxRuntime(),
     '@deepseek-ai/dsh-client-ui-primitives': {
@@ -133,11 +37,6 @@ function createHookHarness(t, entry, opts = {}) {
       ...opts.primitives,
     },
   }
-  const bundle = readFileSync(BUNDLE_PATH, 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    `return __localRequire(${JSON.stringify(entry)});`,
-  )
   const win = {
     setInterval: (...args) => globalThis.setInterval(...args),
     clearInterval: (id) => globalThis.clearInterval(id),
@@ -150,52 +49,24 @@ function createHookHarness(t, entry, opts = {}) {
     removeEventListener() {},
     ...opts.window,
   }
-  new Function('window', patched)({
-    __ModuleLoader__: {
-      load(reg) {
-        mod = reg.factory((id) => stubs[id] ?? {})
-      },
-    },
-    ...win,
-  })
+  const mod = loadClientModule(entry, stubs, win)
   const api = {
     ButtonStub,
     SwitchStub,
     render() {
-      resetHooks()
-      tree = opts.render(mod)
-      runEffects()
+      tree = runtime.render(() => opts.render(mod))
       return tree
     },
-    async settle(checks = 8) {
-      for (let i = 0; i < checks; i++) {
-        api.render()
-        await new Promise((resolve) => setTimeout(resolve, 10))
-        if (!dirty) break
-      }
-      api.render()
+    settle(checks = 8) {
+      return runtime.settle(() => api.render(), checks)
     },
     getTree: () => tree,
-    isDirty: () => dirty,
-    resetDirty: () => { dirty = false },
-    dispose() {
-      for (const cleanup of cleanups) cleanup?.()
-    },
+    isDirty: () => runtime.isDirty(),
+    resetDirty: () => runtime.resetDirty(),
+    dispose: () => runtime.dispose(),
   }
   t.after(() => api.dispose())
   return api
-}
-
-function textOfNode(node) {
-  if (typeof node === 'string' || typeof node === 'number') return String(node)
-  if (Array.isArray(node)) return node.map(textOfNode).join('')
-  if (node !== null && typeof node === 'object' && typeof node.type === 'function' && node.type.name === 'FormField') {
-    return textOfNode(node.type(node.props))
-  }
-  if (node !== null && typeof node === 'object' && node.props?.children !== undefined) {
-    return textOfNode(node.props.children)
-  }
-  return ''
 }
 
 test('client FormField links label, hint, error, external describedBy, and headClassName', () => {
