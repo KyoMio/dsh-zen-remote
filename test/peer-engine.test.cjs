@@ -4304,8 +4304,8 @@ test('PeerEngine parses peer natType and portDelta from welcome, peer-joined, an
   sentPorts.length = 0
   gateway.send({ type: 'nat-updated', natType: 'cone' })
   await waitFor(
-    () => sentPorts.some((p) => p.host === '127.0.0.1' && p.port === 41006),
-    'welcome symmetric peer receives stride-predicted HELLO after local natType becomes cone',
+    () => sentPorts.some((p) => p.host === '127.0.0.1' && p.port === 41015),
+    'welcome symmetric peer receives a stride-exclusive (+15) HELLO outside the legacy +1 range',
   )
 
   // peer-joined with symmetric + portDelta=4 -> immediately sprays stride +4
@@ -4322,8 +4322,8 @@ test('PeerEngine parses peer natType and portDelta from welcome, peer-joined, an
     connSeq: 2,
   })
   await waitFor(
-    () => sentPorts.some((p) => p.host === '127.0.0.1' && p.port === 42008),
-    'peer-joined symmetric peer receives stride-predicted HELLO',
+    () => sentPorts.some((p) => p.host === '127.0.0.1' && p.port === 42016),
+    'peer-joined symmetric peer receives a stride-exclusive (+16) HELLO outside the legacy +1 range',
   )
 
   // punch-coordinate updates portDelta to +5 on same reflexiveEndpoint -> sprays stride +5
@@ -4339,9 +4339,181 @@ test('PeerEngine parses peer natType and portDelta from welcome, peer-joined, an
     connSeq: 2,
   })
   await waitFor(
-    () => sentPorts.some((p) => p.host === '127.0.0.1' && p.port === 42010),
-    'punch-coordinate updated portDelta triggers new stride-predicted HELLO',
+    () => sentPorts.some((p) => p.host === '127.0.0.1' && p.port === 42025),
+    'punch-coordinate updated portDelta triggers the new stride-exclusive (+25) HELLO',
   )
+})
+
+test('r-156 MF-1: same-connection welcome forceRelay=true tears down active prediction spray', async (t) => {
+  const peer = generatePeerIdentity()
+  const peerEntry = {
+    nodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    name: 'sym',
+    lanEndpoints: [],
+    reflexiveEndpoint: '127.0.0.1:41000',
+    natType: 'symmetric',
+    portDelta: 3,
+    connSeq: 1,
+  }
+  const env = await startStrideSpyEngine(t, authorizedWelcome({ peers: [peerEntry] }))
+  env.gateway.send({ type: 'nat-updated', natType: 'cone' })
+  await waitFor(() => env.sentPorts.some((entry) => entry.port === 41015), 'prediction spray active before forceRelay')
+
+  env.gateway.send({
+    type: 'welcome',
+    status: 'authorized',
+    maxPeers: 8,
+    forceRelay: true,
+    peers: [{ ...peerEntry, reflexiveEndpoint: null, portDelta: null }],
+  })
+  await waitFor(() => env.engine.status().forceRelay === true, 'same-connection welcome applied forceRelay')
+  const quietFrom = env.sentPorts.length
+  env.clock.advance(20_000)
+  assert.equal(env.sentPorts.length, quietFrom, 'no UDP HELLOs fire across the punch window or reprobe interval')
+  assert.equal(env.engine.status().peers[0]?.path, 'relay')
+})
+
+test('r-156 MF-2: symmetric portDelta:null disables prediction while an omitted legacy stride keeps the +1 fallback', async (t) => {
+  for (const explicitNull of [true, false]) {
+    const peer = generatePeerIdentity()
+    const peerEntry = {
+      nodeId: peer.nodeId,
+      publicKeyHex: peer.publicKeyHex,
+      name: 'sym',
+      lanEndpoints: [],
+      reflexiveEndpoint: '127.0.0.1:41000',
+      natType: 'symmetric',
+      connSeq: 1,
+      ...(explicitNull ? { portDelta: null } : {}),
+    }
+    const env = await startStrideSpyEngine(t, authorizedWelcome({ peers: [peerEntry] }))
+    const beforeCone = env.sentPorts.length
+    env.gateway.send({ type: 'nat-updated', natType: 'cone' })
+    await waitFor(() => env.engine.status().natType === 'cone', `local cone applied (explicit null: ${String(explicitNull)})`)
+
+    if (explicitNull) {
+      assert.equal(env.sentPorts.length, beforeCone, 'explicit null adds no predicted HELLOs immediately')
+      env.clock.advance(100)
+      const ports = [...new Set(env.sentPorts.slice(beforeCone).map((entry) => entry.port))]
+      assert.deepEqual(ports, [41000], 'explicit null probes only the exact reflexive endpoint')
+    } else {
+      const ports = new Set(env.sentPorts.slice(beforeCone).map((entry) => entry.port))
+      for (let step = 1; step <= 12; step += 1) {
+        assert.ok(ports.has(41000 + step), `legacy omission keeps sequential +${step} prediction`)
+      }
+      for (const port of [40999, 40998, 40997, 40996]) {
+        assert.ok(ports.has(port), `legacy omission keeps reverse prediction ${port}`)
+      }
+      assert.equal(ports.has(41013), false, 'legacy fallback stops at the 12-forward-port bound')
+    }
+  }
+})
+
+test('r-156 MF-5: stride updates stop probing obsolete targets and explicit null suppresses prediction', async (t) => {
+  const peer = generatePeerIdentity()
+  const env = await startStrideSpyEngine(t, authorizedWelcome({
+    peers: [{
+      nodeId: peer.nodeId,
+      publicKeyHex: peer.publicKeyHex,
+      name: 'sym',
+      lanEndpoints: [],
+      reflexiveEndpoint: '127.0.0.1:42000',
+      natType: 'symmetric',
+      portDelta: 4,
+      connSeq: 1,
+    }],
+  }))
+  env.gateway.send({ type: 'nat-updated', natType: 'cone' })
+  await waitFor(() => env.sentPorts.some((entry) => entry.port === 42016), 'initial +4 spray')
+
+  const beforeUpdate = env.sentPorts.length
+  const beforeUpdateLogs = env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: '127.0.0.1:42000',
+    natType: 'symmetric',
+    portDelta: 5,
+    connSeq: 1,
+  })
+  await waitFor(
+    () => env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length > beforeUpdateLogs,
+    'updated +5 stride applied',
+  )
+  env.clock.advance(100)
+  await waitFor(
+    () => env.sentPorts.slice(beforeUpdate).some((entry) => entry.port === 42025),
+    'updated +5 spray',
+  )
+  const beforeNextRound = env.sentPorts.length
+  env.clock.advance(100)
+  const roundPorts = env.sentPorts.slice(beforeNextRound).map((entry) => entry.port)
+  assert.equal(roundPorts.includes(42016), false, 'the obsolete +4 target is never probed after the stride update')
+  assert.ok(roundPorts.includes(42025), 'the next round sends the current +5 target list')
+
+  const beforeNull = env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: '127.0.0.1:42000',
+    natType: 'symmetric',
+    portDelta: null,
+    connSeq: 1,
+  })
+  await waitFor(
+    () => env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length > beforeNull,
+    'explicit null stride applied',
+  )
+  const beforeNullRound = env.sentPorts.length
+  env.clock.advance(100)
+  const nullPorts = [...new Set(env.sentPorts.slice(beforeNullRound).map((entry) => entry.port))]
+  assert.deepEqual(nullPorts, [42000], 'explicit null suppresses every predicted port')
+
+  const beforeRearmLogs = env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: '127.0.0.1:42000',
+    natType: 'symmetric',
+    portDelta: 5,
+    connSeq: 1,
+  })
+  await waitFor(
+    () => env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length > beforeRearmLogs,
+    'symmetric +5 stride re-applied',
+  )
+  env.clock.advance(100)
+  await waitFor(
+    () => env.sentPorts.some((entry) => entry.port === 42025),
+    're-applied +5 spray',
+  )
+
+  const beforeConeLogs = env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: '127.0.0.1:42000',
+    natType: 'cone',
+    portDelta: 5,
+    connSeq: 1,
+  })
+  await waitFor(
+    () => env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length > beforeConeLogs,
+    'non-symmetric reclassification applied',
+  )
+  const beforeConeRound = env.sentPorts.length
+  env.clock.advance(100)
+  const conePorts = [...new Set(env.sentPorts.slice(beforeConeRound).map((entry) => entry.port))]
+  assert.deepEqual(conePorts, [42000], 'non-symmetric natType clears a stale stride')
 })
 
 test('PeerEngine delegates UDP socket ownership to PeerPunchManager, recovers on fatal error, re-runs STUN on new socket, and re-punches eligible peers', async (t) => {
@@ -5520,6 +5692,56 @@ test('delayed STUN (>500ms) WAN simulation: symmetric punch-coordinate with star
   assert.equal(logsA.some((l) => l.includes('punch fallback')), false, 'A completed direct UDP without fallback')
   assert.equal(logsB.some((l) => l.includes('punch fallback')), false, 'B completed direct UDP without fallback')
 })
+
+async function startStrideSpyEngine(t, welcome) {
+  const gateway = await startFakeWsGateway({ challenge: true })
+  gateway.welcome = welcome
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-stride-spy-'))
+  const stateFile = path.join(home, 'zen-remote-state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  writePeerNetwork(stateFile, {
+    gatewayWsUrl: `ws://127.0.0.1:${gateway.port}`,
+    gatewayHttpOrigin: `http://127.0.0.1:${gateway.port}`,
+    networkId: randomHex(8),
+    joinedAt: 1,
+  })
+  const clock = manualClock()
+  const logs = []
+  const sentPorts = []
+  const spySocket = dgram.createSocket('udp4')
+  await new Promise((resolve, reject) => {
+    spySocket.once('error', reject)
+    spySocket.bind(0, '127.0.0.1', resolve)
+  })
+  const origSend = spySocket.send.bind(spySocket)
+  spySocket.send = (buf, port, host, ...rest) => {
+    sentPorts.push({ at: clock.now(), host, port })
+    return origSend(buf, port, host, ...rest)
+  }
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'test',
+    serverName: () => 'stride-spy-node',
+    udpSocket: spySocket,
+    udpProbe: null,
+    clock,
+    wsReconnectBaseMs: 60_000,
+    punch: { punchIntervalMs: 100, punchRounds: 10, punchWindowMs: 1_000 },
+    log: (line) => logs.push(line),
+  })
+  t.after(async () => {
+    engine.stop()
+    try { spySocket.close() } catch {}
+    await gateway.close()
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+  engine.resumeFromState()
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'stride spy engine authorized')
+  return { gateway, engine, clock, logs, sentPorts }
+}
 
 async function startManualClockEngine(t, options = {}) {
   const clock = manualClock()

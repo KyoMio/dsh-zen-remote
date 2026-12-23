@@ -241,7 +241,7 @@ interface PeerView {
   name: string | null;
   lanEndpoints: string[];
   natType: NatType;
-  portDelta?: number;
+  portDelta?: number | null;
   reflexiveEndpoint: string | null;
   connSeq: number;
   continuityId?: string;
@@ -249,6 +249,12 @@ interface PeerView {
 }
 
 const connKey = (networkId: string, nodeId: string): string => `${networkId}|${nodeId}`;
+
+/** A port stride is the difference between two 16-bit UDP ports, so it can
+ *  never exceed ±65534. Anything else is corrupt input, not an observation. */
+function isValidPortDelta(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value !== 0 && Math.abs(value) <= 65534;
+}
 
 function endpointString(reflexive: { ip: string; port: number } | null): string | null {
   if (reflexive === null) return null;
@@ -265,7 +271,7 @@ function peerView(conn: ConnState, stripDirectEndpoints = false): PeerView {
     name: conn.name,
     lanEndpoints: stripDirectEndpoints ? [] : conn.lanEndpoints,
     natType: conn.natType,
-    ...(!stripDirectEndpoints && conn.portDelta !== null ? { portDelta: conn.portDelta } : {}),
+    ...(conn.natType === 'symmetric' ? { portDelta: stripDirectEndpoints ? null : conn.portDelta } : {}),
     reflexiveEndpoint: stripDirectEndpoints ? null : endpointString(conn.reflexive),
     connSeq: conn.connSeq,
     ...(conn.continuityId !== undefined ? { continuityId: conn.continuityId } : {}),
@@ -1005,7 +1011,7 @@ export class PeerWsHub {
       name: conn.name,
       lanEndpoints: this.forceRelay ? [] : conn.lanEndpoints,
       natType: conn.natType,
-      ...(!this.forceRelay && conn.portDelta !== null ? { portDelta: conn.portDelta } : {}),
+      ...(conn.natType === 'symmetric' ? { portDelta: this.forceRelay ? null : conn.portDelta } : {}),
       reflexiveEndpoint: this.forceRelay ? null : endpointString(conn.reflexive),
       connSeq: conn.connSeq,
       ...(conn.continuityId !== undefined ? { continuityId: conn.continuityId } : {}),
@@ -1022,7 +1028,7 @@ export class PeerWsHub {
           lanEndpoints: other.lanEndpoints,
           reflexiveEndpoint: endpointString(other.reflexive),
           natType: other.natType,
-          ...(other.portDelta !== null ? { portDelta: other.portDelta } : {}),
+          ...(other.natType === 'symmetric' ? { portDelta: other.portDelta } : {}),
           connSeq: other.connSeq,
           startAfterMs: 20,
         });
@@ -1033,7 +1039,7 @@ export class PeerWsHub {
           lanEndpoints: conn.lanEndpoints,
           reflexiveEndpoint: endpointString(conn.reflexive),
           natType: conn.natType,
-          ...(conn.portDelta !== null ? { portDelta: conn.portDelta } : {}),
+          ...(conn.natType === 'symmetric' ? { portDelta: conn.portDelta } : {}),
           connSeq: conn.connSeq,
           startAfterMs: 20,
         });
@@ -1819,14 +1825,21 @@ export class PeerWsHub {
     const conn = this.conns.get(record.networkId)?.get(record.nodeId) ?? this.hanging.get(key) ?? null;
     if (conn !== null) {
       const prevEndpoint = endpointString(conn.reflexive);
+      const nextReflexive = { ip: record.reflexiveIp, port: record.reflexivePort };
+      const nextEndpoint = endpointString(nextReflexive);
+      // An unpaired primary-only STUN refresh (or an out-of-order edge report)
+      // for the same reflexive endpoint must not downgrade a paired NAT/stride
+      // back to unknown or rebroadcast punch coordinates and reset idle backoff.
+      if (record.natType === 'unknown' && nextEndpoint === prevEndpoint && conn.natType !== 'unknown') {
+        return;
+      }
       const prevNatType = conn.natType;
       const prevPortDelta = conn.portDelta;
       conn.natType = record.natType;
-      conn.reflexive = { ip: record.reflexiveIp, port: record.reflexivePort };
-      conn.portDelta = typeof record.portDelta === 'number' && Number.isSafeInteger(record.portDelta) && record.portDelta !== 0
+      conn.reflexive = nextReflexive;
+      conn.portDelta = record.natType === 'symmetric' && isValidPortDelta(record.portDelta)
         ? record.portDelta
         : null;
-      const nextEndpoint = endpointString(conn.reflexive);
       const natChanged = conn.natType !== prevNatType || conn.portDelta !== prevPortDelta;
       // 在线节点反射端点、NAT 类型或端口步长确定/变更时向同网在线同伴补发打洞坐标
       if (conn.state === 'authorized' && (nextEndpoint !== prevEndpoint || natChanged)) {
@@ -1839,7 +1852,7 @@ export class PeerWsHub {
             lanEndpoints: conn.lanEndpoints,
             reflexiveEndpoint: nextEndpoint,
             natType: conn.natType,
-            ...(conn.portDelta !== null ? { portDelta: conn.portDelta } : {}),
+            ...(conn.natType === 'symmetric' ? { portDelta: conn.portDelta } : {}),
             connSeq: conn.connSeq,
             startAfterMs: 20,
           });
@@ -1850,7 +1863,7 @@ export class PeerWsHub {
             lanEndpoints: other.lanEndpoints,
             reflexiveEndpoint: endpointString(other.reflexive),
             natType: other.natType,
-            ...(other.portDelta !== null ? { portDelta: other.portDelta } : {}),
+            ...(other.natType === 'symmetric' ? { portDelta: other.portDelta } : {}),
             connSeq: other.connSeq,
             startAfterMs: 20,
           });
@@ -2302,7 +2315,7 @@ export class PeerWsHub {
               lanEndpoints: b.lanEndpoints,
               reflexiveEndpoint: endpointString(b.reflexive),
               natType: b.natType,
-              ...(b.portDelta !== null ? { portDelta: b.portDelta } : {}),
+              ...(b.natType === 'symmetric' ? { portDelta: b.portDelta } : {}),
               connSeq: b.connSeq,
               startAfterMs: 20,
             });
@@ -2313,7 +2326,7 @@ export class PeerWsHub {
               lanEndpoints: a.lanEndpoints,
               reflexiveEndpoint: endpointString(a.reflexive),
               natType: a.natType,
-              ...(a.portDelta !== null ? { portDelta: a.portDelta } : {}),
+              ...(a.natType === 'symmetric' ? { portDelta: a.portDelta } : {}),
               connSeq: a.connSeq,
               startAfterMs: 20,
             });

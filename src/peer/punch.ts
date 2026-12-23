@@ -65,6 +65,7 @@ const PREDICTED_FORWARD_STEPS = 20
 const PREDICTED_REVERSE_STEPS = 4
 const DEFAULT_SEQUENTIAL_FORWARD_STEPS = 12
 const DEFAULT_SEQUENTIAL_REVERSE_STEPS = 4
+export const MAX_PREDICTABLE_PORT_STRIDE = 256
 const MAX_REFLEXIVE_WINDOW_RESETS = 1
 export const MAX_PUNCH_START_AFTER_MS = 2_000
 const FAST_PROBE_COOLDOWN_MS = 5_000
@@ -614,7 +615,7 @@ export async function probeStunNatType(options: {
     const ip = parsed.reflexiveIp ?? parsed.ip
     const port = parsed.reflexivePort ?? parsed.port
     if (typeof ip !== 'string' || ip.length === 0) return
-    if (typeof port !== 'number' || !Number.isInteger(port) || port < 0 || port > 65535) return
+    if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535) return
     const slot = slots.get(rinfo.port)
       ?? (parsed.serverPortRole === 'alt' ? 'alt' : parsed.serverPortRole === 'primary' ? 'primary' : undefined)
     if (!slot || replies.has(slot)) return
@@ -773,10 +774,31 @@ function buildPredictedEndpoints(peer: PunchPeerInfo, exclude: readonly string[]
   const base = parseEndpoint(peer.reflexiveEndpoint)
   if (!base) return []
   const rawDelta = peer.peerPortDelta
-  const hasDelta = typeof rawDelta === 'number' && Number.isSafeInteger(rawDelta) && rawDelta !== 0 && Math.abs(rawDelta) <= 65534
-  const step = hasDelta ? rawDelta : 1
-  const forwardSteps = hasDelta ? PREDICTED_FORWARD_STEPS : DEFAULT_SEQUENTIAL_FORWARD_STEPS
-  const reverseSteps = hasDelta ? PREDICTED_REVERSE_STEPS : DEFAULT_SEQUENTIAL_REVERSE_STEPS
+  let step: number
+  let forwardSteps: number
+  let reverseSteps: number
+  if (rawDelta === undefined) {
+    // A gateway that predates port-stride observation still gets the sequential
+    // fallback that symmetric NATs usually follow.
+    step = 1
+    forwardSteps = DEFAULT_SEQUENTIAL_FORWARD_STEPS
+    reverseSteps = DEFAULT_SEQUENTIAL_REVERSE_STEPS
+  } else if (rawDelta === null) {
+    // An explicit "no stride observed" clears prediction instead of guessing.
+    return []
+  } else if (
+    typeof rawDelta === 'number' &&
+    Number.isSafeInteger(rawDelta) &&
+    rawDelta !== 0 &&
+    Math.abs(rawDelta) <= MAX_PREDICTABLE_PORT_STRIDE
+  ) {
+    step = rawDelta
+    forwardSteps = PREDICTED_FORWARD_STEPS
+    reverseSteps = PREDICTED_REVERSE_STEPS
+  } else {
+    // Random or implausible port allocation makes stride prediction noise.
+    return []
+  }
   const seen = new Set<string>(exclude)
   const predicted: string[] = []
   const addPort = (port: number): void => {
@@ -866,6 +888,8 @@ interface PunchSession {
   derivedPair: string | null
   candidates: string[]
   predictedTargets: string[]
+  /** Predicted HELLOs already sent inside the current punch round. */
+  predictedSentInRound: number
   reflexiveEndpoint: string | null
   reflexiveWindowResets: number
   endpoint: string | null
@@ -1441,7 +1465,8 @@ export class PeerPunchManager {
         for (const ep of candidates) {
           if (!existing.candidates.includes(ep)) existing.candidates.push(ep)
         }
-        existing.predictedTargets = buildPredictedEndpoints(peer, existing.candidates)
+        existing.predictedTargets = []
+        existing.predictedSentInRound = 0
         if (nextReflexive !== null) existing.reflexiveEndpoint = nextReflexive
         return
       }
@@ -1450,19 +1475,17 @@ export class PeerPunchManager {
           this.onPunchWindowExpired(existing)
           return
         }
-        const added: string[] = []
+        const addedCandidates: string[] = []
         for (const ep of candidates) {
           if (!existing.candidates.includes(ep)) {
             existing.candidates.push(ep)
-            added.push(ep)
+            addedCandidates.push(ep)
           }
         }
         const prevPredicted = new Set(existing.predictedTargets)
         const nextPredicted = buildPredictedEndpoints(peer, existing.candidates)
         existing.predictedTargets = nextPredicted
-        for (const ep of nextPredicted) {
-          if (!prevPredicted.has(ep) && !added.includes(ep)) added.push(ep)
-        }
+        const addedPredicted = nextPredicted.filter((ep) => !prevPredicted.has(ep))
         const shouldResetWindow =
           peer.resetWindow === true &&
           nextReflexive !== null &&
@@ -1471,8 +1494,9 @@ export class PeerPunchManager {
         if (shouldResetWindow) {
           existing.reflexiveWindowResets += 1
           this.schedulePunchRounds(existing)
-        } else if (added.length > 0) {
-          this.sendHellos(existing, added)
+        } else {
+          if (addedCandidates.length > 0) this.sendHellos(existing, addedCandidates)
+          this.sendPredictedHellos(existing, addedPredicted)
         }
         return
       }
@@ -1640,7 +1664,11 @@ export class PeerPunchManager {
   dropPeer(peerNodeId: string): void {
     const nodeId = peerNodeId.toLowerCase()
     const session = this.sessions.get(nodeId)
-    if (session) this.clearSessionTimers(session)
+    if (session) {
+      this.clearSessionTimers(session)
+      session.predictedTargets = []
+      session.predictedSentInRound = 0
+    }
     this.sessions.delete(nodeId)
   }
 
@@ -1718,6 +1746,7 @@ export class PeerPunchManager {
       derivedPair: null,
       candidates,
       predictedTargets,
+      predictedSentInRound: 0,
       reflexiveEndpoint,
       reflexiveWindowResets: 0,
       endpoint: null,
@@ -1881,6 +1910,7 @@ export class PeerPunchManager {
     let round = 0
     const fire = (): void => {
       if (this.closed || session.state !== 'punching') return
+      session.predictedSentInRound = 0
       this.sendHellos(session)
       round += 1
       if (round < this.punchRoundsOrDefault()) this.armTimer(session, fire, this.punchIntervalMsOrDefault())
@@ -1938,6 +1968,8 @@ export class PeerPunchManager {
   private onPunchWindowExpired(session: PunchSession): void {
     if (this.closed || session.state !== 'punching') return
     session.state = 'idle'
+    session.predictedTargets = []
+    session.predictedSentInRound = 0
     this.clearSessionTimers(session)
     this.options.onPunchFallback?.(session.peerNodeId)
     this.scheduleReprobe(session)
@@ -1975,6 +2007,8 @@ export class PeerPunchManager {
         return
       }
       session.state = 'idle'
+      session.predictedTargets = []
+      session.predictedSentInRound = 0
       this.clearPingRetryTimer(session)
       session.pendingPings.length = 0
       this.options.onDirectLost?.(session.peerNodeId)
@@ -2056,11 +2090,29 @@ export class PeerPunchManager {
   }
 
   private sendHellos(session: PunchSession, endpoints?: readonly string[]): void {
-    const targets = endpoints !== undefined
-      ? endpoints
-      : session.state === 'punching' && session.predictedTargets.length > 0
-        ? [...session.candidates, ...session.predictedTargets]
-        : session.candidates
+    if (endpoints !== undefined) {
+      this.sendHelloPackets(session, endpoints)
+      return
+    }
+    const predicted = session.state === 'punching' ? session.predictedTargets : []
+    const targets = predicted.length > 0 ? [...session.candidates, ...predicted] : session.candidates
+    session.predictedSentInRound += this.sendHelloPackets(session, targets, predicted)
+  }
+
+  private sendPredictedHellos(session: PunchSession, targets: readonly string[]): void {
+    if (targets.length === 0) return
+    const remaining = Math.max(0, MAX_PREDICTED_PORTS - session.predictedSentInRound)
+    if (remaining === 0) return
+    const batch = targets.slice(0, remaining)
+    session.predictedSentInRound += this.sendHelloPackets(session, batch, batch)
+  }
+
+  private sendHelloPackets(
+    session: PunchSession,
+    endpoints: readonly string[],
+    predictedTargets: readonly string[] = [],
+  ): number {
+    const predicted = predictedTargets.length > 0 ? new Set(predictedTargets) : null
     const timestamp = this.clock.now()
     session.lastHelloSentAt = timestamp
     const packet = buildPeerHandshakeEnvelope({
@@ -2073,17 +2125,20 @@ export class PeerPunchManager {
       nonce: session.nonce,
       timestamp,
     })
-    for (const endpoint of targets) {
+    let predictedSent = 0
+    for (const endpoint of endpoints) {
       const parsed = parseEndpoint(endpoint)
       if (!parsed) continue
       const targetSocket = this.socketForFamily(parsed.family)
       if (!targetSocket) continue
       try {
         targetSocket.send(packet, parsed.port, parsed.host)
+        if (predicted?.has(endpoint)) predictedSent += 1
       } catch (err) {
         this.handleSocketSendFailure(targetSocket, err)
       }
     }
+    return predictedSent
   }
 
   private sendHelloAck(
@@ -2223,6 +2278,8 @@ export class PeerPunchManager {
 
   private completeDirect(session: PunchSession, ciphers: PeerSessionCiphers): void {
     session.state = 'direct'
+    session.predictedTargets = []
+    session.predictedSentInRound = 0
     session.lastSeen = this.clock.now()
     // New direct epoch: the silent-reprobe backoff restarts at 5s and a
     // stale outstanding PING from a previous epoch is forgotten (otherwise

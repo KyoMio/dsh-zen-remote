@@ -58,7 +58,13 @@ export function buildRelayControlRoutes(authority: RelayAuthority, onNat?: (reco
           typeof reflexiveIp !== 'string' || isIP(reflexiveIp) === 0 ||
           typeof reflexivePort !== 'number' || !Number.isSafeInteger(reflexivePort) || reflexivePort < 1 || reflexivePort > 65535 ||
           (serverPortRole !== 'primary' && serverPortRole !== 'alt') ||
-          (portDelta !== undefined && (typeof portDelta !== 'number' || !Number.isSafeInteger(portDelta) || portDelta === 0 || portDelta < -65534 || portDelta > 65534))) {
+          (portDelta !== undefined && (
+            natType !== 'symmetric' ||
+            typeof portDelta !== 'number' ||
+            !Number.isSafeInteger(portDelta) ||
+            portDelta === 0 ||
+            Math.abs(portDelta) > 65534
+          ))) {
         throw new ApiError(400, 'INVALID_RELAY_STUN', 'invalid relay STUN observation');
       }
       const live = authority.currentResidence(networkId, nodeId);

@@ -226,7 +226,7 @@ interface MemberRec {
   lastLanEndpoints: string[]
   lastReflexive: string | null
   natType: PeerNatType | null
-  portDelta: number | null
+  portDelta: number | null | undefined
   directMode: 'lan' | 'p2p' | null
   directSmoothedRtt: number | null
   directGoodStreak: number
@@ -733,6 +733,49 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     return [...ips].sort().join(' ')
   }
 
+  const parsePeerNatType = (raw: unknown): PeerNatType | null | undefined => {
+    if (raw === undefined) return undefined
+    if (raw === null) return null
+    return raw === 'public' || raw === 'cone' || raw === 'symmetric' || raw === 'unknown' ? raw : null
+  }
+
+  const parsePortDelta = (raw: unknown): number | null | undefined => {
+    if (raw === undefined) return undefined
+    if (raw === null) return null
+    if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw !== 0 && Math.abs(raw) <= 65534) {
+      return raw
+    }
+    return null
+  }
+
+  const buildPunchPeerInfo = (member: MemberRec, resetWindow = false): PunchPeerInfo => ({
+    peerNodeId: member.nodeId,
+    peerPublicKeyHex: member.publicKeyHex,
+    lanEndpoints: member.lastLanEndpoints,
+    ...(member.lastReflexive !== null ? { reflexiveEndpoint: member.lastReflexive } : {}),
+    ...(natType !== null ? { localNatType: natType } : {}),
+    ...(member.natType !== null ? { peerNatType: member.natType } : {}),
+    ...(member.portDelta !== undefined ? { peerPortDelta: member.portDelta } : {}),
+    ...(resetWindow ? { resetWindow: true } : {}),
+  })
+
+  const refreshSymmetricPeersForLocalNat = (): void => {
+    if (stopped || forceRelayFromGateway || punch === null) return
+    const predictsPorts = natType === 'cone' || natType === 'public'
+    for (const member of members.values()) {
+      if (member.state !== 'eligible' || member.directActive) continue
+      if (member.natType !== 'symmetric' || member.lastReflexive === null) continue
+      // A local NAT that can no longer predict ports still has to refresh an
+      // active window so it drops stale stride targets; an idle session only
+      // re-opens when prediction is possible again.
+      if (!predictsPorts && punch.peerState(member.nodeId)?.state !== 'punching') continue
+      try {
+        punch.beginPunch(buildPunchPeerInfo(member))
+      } catch {
+      }
+    }
+  }
+
   const repunchEligiblePeers = (opts: { resetHold?: boolean; logPunch?: boolean; excludeNodeId?: string } = {}): void => {
     if (stopped || forceRelayFromGateway || gatewayState !== 'authorized' || punch === null) return
     for (const member of members.values()) {
@@ -822,41 +865,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     schedulePathReport()
   }
 
-  const parsePeerNatType = (raw: unknown): PeerNatType | undefined =>
-    raw === 'public' || raw === 'cone' || raw === 'symmetric' || raw === 'unknown' ? raw : undefined
-
-  const parsePortDelta = (raw: unknown): number | null | undefined => {
-    if (raw === null) return null
-    if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw !== 0 && raw >= -65534 && raw <= 65534) {
-      return raw
-    }
-    return undefined
-  }
-
-  const buildPunchPeerInfo = (member: MemberRec, resetWindow = false): PunchPeerInfo => ({
-    peerNodeId: member.nodeId,
-    peerPublicKeyHex: member.publicKeyHex,
-    lanEndpoints: member.lastLanEndpoints,
-    ...(member.lastReflexive !== null ? { reflexiveEndpoint: member.lastReflexive } : {}),
-    ...(natType !== null ? { localNatType: natType } : {}),
-    ...(member.natType !== null ? { peerNatType: member.natType } : {}),
-    ...(member.portDelta !== null ? { peerPortDelta: member.portDelta } : {}),
-    ...(resetWindow ? { resetWindow: true } : {}),
-  })
-
-  const refreshSymmetricPeersForLocalNat = (): void => {
-    if (stopped || forceRelayFromGateway || punch === null) return
-    if (natType !== 'cone' && natType !== 'public') return
-    for (const member of members.values()) {
-      if (member.state !== 'eligible' || member.directActive) continue
-      if (member.natType !== 'symmetric' || member.lastReflexive === null) continue
-      try {
-        punch.beginPunch(buildPunchPeerInfo(member))
-      } catch {
-      }
-    }
-  }
-
   const announcePeer = (info: {
     nodeId: string
     publicKeyHex: string
@@ -905,7 +913,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         lastLanEndpoints: [],
         lastReflexive: null,
         natType: null,
-        portDelta: null,
+        portDelta: undefined,
         directMode: null,
         directSmoothedRtt: null,
         directGoodStreak: 0,
@@ -943,11 +951,14 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
     if ('natType' in info && info.natType !== undefined) {
       member.natType = info.natType
-      if (!('portDelta' in info) || info.portDelta === undefined) {
-        member.portDelta = null
+      if (info.natType !== 'symmetric') {
+        member.portDelta = undefined
+      } else if ('portDelta' in info && info.portDelta !== undefined) {
+        member.portDelta = info.portDelta
+      } else {
+        member.portDelta = undefined
       }
-    }
-    if ('portDelta' in info && info.portDelta !== undefined) {
+    } else if ('portDelta' in info && info.portDelta !== undefined) {
       member.portDelta = info.portDelta
     }
     const incomingConnSeq = parseConnSeq(info.connSeq)
@@ -1323,6 +1334,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         pauseReason = null
         relayQuotaExhausted = message['relayQuotaExhausted'] === true
         forceRelayFromGateway = message['forceRelay'] === true
+        if (forceRelayFromGateway) switchAllPeersToRelay()
         const rawFrameLimit = message['maxRelayFrameBytes']
         gatewayMaxRelayFrameBytes =
           typeof rawFrameLimit === 'number' && Number.isInteger(rawFrameLimit) && rawFrameLimit >= 1200
@@ -1417,7 +1429,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (nextNat === 'public' || nextNat === 'cone' || nextNat === 'symmetric') {
         const prevNat = natType
         natType = nextNat
-        if (natType !== prevNat) refreshSymmetricPeersForLocalNat()
+        const prevCanPredict = prevNat === 'cone' || prevNat === 'public'
+        const nextCanPredict = natType === 'cone' || natType === 'public'
+        if (prevCanPredict !== nextCanPredict) refreshSymmetricPeersForLocalNat()
       }
       return
     }
@@ -1638,28 +1652,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (forceRelayChanged) {
         forceRelayFromGateway = announcedForceRelay
         if (forceRelayFromGateway) {
-          clearAllPendingPunchTimers()
-          lastLossStunProbeAt = null
-          for (const member of members.values()) {
-            if (member.state !== 'eligible') continue
-            punch?.dropPeer(member.nodeId)
-            applyArqProfile(member, 'relay', true)
-            mux?.setRelayPath(member.nodeId, false)
-            member.path = 'relay'
-            member.directActive = false
-            member.directMode = null
-            member.directSmoothedRtt = null
-            member.directGoodStreak = 0
-            member.directMissedPings = 0
-            member.directDemoted = false
-            member.directDemoteReason = null
-            member.peerRelayHoldUntil = 0
-            member.relayHoldStep = 0
-            member.relayHoldCharged = false
-            member.directPromotedAt = 0
-          }
-          log('peer engine: gateway enabled forceRelay — switching all peers to relay')
-          schedulePathReport()
+          switchAllPeersToRelay()
         } else {
           log('peer engine: gateway disabled forceRelay — restoring direct punch')
           stunProbedAtEpoch = -1
@@ -1781,7 +1774,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         if (result.natType !== 'unknown' || natType === null) natType = result.natType
         edgeRelay.setLocalEgressTag(egressTagForEndpoint(result.reflexiveEndpoint))
         log(`peer engine: STUN probe → ${result.natType} (${result.reflexiveEndpoint ?? 'no reflexive answer'})`)
-        if (natType !== prevNat) refreshSymmetricPeersForLocalNat()
+        const prevCanPredict = prevNat === 'cone' || prevNat === 'public'
+        const nextCanPredict = natType === 'cone' || natType === 'public'
+        if (prevCanPredict !== nextCanPredict) refreshSymmetricPeersForLocalNat()
       })
       .catch(() => {
         if (
@@ -1920,6 +1915,32 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     member.lastArqRtoMs = profile.rtoMs
     member.lastArqReliable = reliable
     mux.setPeerTransportProfile(member.nodeId, profile)
+  }
+
+  const switchAllPeersToRelay = (): void => {
+    clearAllPendingPunchTimers()
+    cancelStunProbeFlight()
+    lastLossStunProbeAt = null
+    for (const member of members.values()) {
+      if (member.state !== 'eligible') continue
+      punch?.dropPeer(member.nodeId)
+      applyArqProfile(member, 'relay', true)
+      mux?.setRelayPath(member.nodeId, false)
+      member.path = 'relay'
+      member.directActive = false
+      member.directMode = null
+      member.directSmoothedRtt = null
+      member.directGoodStreak = 0
+      member.directMissedPings = 0
+      member.directDemoted = false
+      member.directDemoteReason = null
+      member.peerRelayHoldUntil = 0
+      member.relayHoldStep = 0
+      member.relayHoldCharged = false
+      member.directPromotedAt = 0
+    }
+    log('peer engine: gateway enabled forceRelay — switching all peers to relay')
+    schedulePathReport()
   }
 
   const onDirectReady = (nodeId: string, info: DirectReadyInfo): void => {
