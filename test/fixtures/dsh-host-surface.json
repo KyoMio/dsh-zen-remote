@@ -1,9 +1,9 @@
 {
   "source": "app.asar",
-  "dshVersion": "0.3.0-rc.4",
+  "dshVersion": "0.3.0-rc.5",
   "packages": {
     "dsh-client-ui-chat": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "conversation.approval.detail",
         "conversation.chat.flow",
@@ -347,7 +347,7 @@
       }
     },
     "dsh-client-ui-context-menu": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "shell.overlay"
       ],
@@ -374,7 +374,7 @@
       }
     },
     "dsh-client-ui-conversation": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "conversation.input.dock",
         "settings.general.group.interaction.item"
@@ -646,7 +646,7 @@
       }
     },
     "dsh-client-ui-deliverables": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "sidebar.right.pane.tab",
         "tool.call.toolview"
@@ -768,7 +768,7 @@
       }
     },
     "dsh-client-ui-exec-host": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "conversation.hero.options",
         "conversation.session.panel.environment.row"
@@ -825,7 +825,7 @@
       }
     },
     "dsh-client-ui-goal": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "conversation.chat.node",
         "conversation.input.dock",
@@ -864,7 +864,7 @@
       }
     },
     "dsh-client-ui-jobs": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "conversation.session.panel.activity.icon",
         "conversation.session.panel.activity.item.content",
@@ -892,7 +892,7 @@
       }
     },
     "dsh-client-ui-layout": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "root"
       ],
@@ -946,7 +946,7 @@
       "dataAttrValues": {}
     },
     "dsh-client-ui-model-selection": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "conversation.input.model"
       ],
@@ -1017,7 +1017,7 @@
       }
     },
     "dsh-client-ui-open-in-app": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "deliverables.file.actions",
         "deliverables.review.file.actions",
@@ -1057,7 +1057,7 @@
       "dataAttrValues": {}
     },
     "dsh-client-ui-permission-presets": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "conversation.input.permission",
         "settings.general.group.display.item"
@@ -1093,7 +1093,7 @@
       "dataAttrValues": {}
     },
     "dsh-client-ui-plugin-manager": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "conversation.user.text.node",
         "main",
@@ -1409,7 +1409,7 @@
       }
     },
     "dsh-client-ui-primitives": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [],
       "slotsRendered": [],
       "dataAttrs": [
@@ -1892,7 +1892,7 @@
       }
     },
     "dsh-client-ui-renderer": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [],
       "slotsRendered": [
         "root"
@@ -1934,7 +1934,7 @@
       }
     },
     "dsh-client-ui-schedule": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "conversation.session.header.utilities",
         "main",
@@ -2177,7 +2177,7 @@
       }
     },
     "dsh-client-ui-session-panel": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "conversation.chat.aside",
         "conversation.session.header.utilities",
@@ -2388,7 +2388,7 @@
       }
     },
     "dsh-client-ui-session-status": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [],
       "slotsRendered": [],
       "dataAttrs": [],
@@ -2399,7 +2399,7 @@
       "dataAttrValues": {}
     },
     "dsh-client-ui-settings": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [],
       "slotsRendered": [],
       "dataAttrs": [
@@ -2412,7 +2412,7 @@
       "dataAttrValues": {}
     },
     "dsh-client-ui-settings-account": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "settings.launcher",
         "settings.models.sign-in",
@@ -2561,7 +2561,7 @@
       }
     },
     "dsh-client-ui-settings-general": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "settings.action",
         "settings.close",
@@ -2681,7 +2681,7 @@
       }
     },
     "dsh-client-ui-settings-models": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "settings.onboarding",
         "settings.section"
@@ -2833,7 +2833,7 @@
       "dataAttrValues": {}
     },
     "dsh-client-ui-sidebar": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "shell.leading",
         "sidebar",
@@ -2946,7 +2946,7 @@
       }
     },
     "dsh-client-ui-sidebar-documentpreview": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "settings.general.group.display.item",
         "sidebar.right.pane.tab",
@@ -3158,7 +3158,7 @@
       }
     },
     "dsh-client-ui-sidebar-files": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "sidebar.files.navigator",
         "sidebar.files.navigator.toggle",
@@ -3311,7 +3311,7 @@
       }
     },
     "dsh-client-ui-sidebar-right": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "conversation.session.header.corner",
         "rightbar",
@@ -3409,7 +3409,7 @@
       }
     },
     "dsh-client-ui-subagent": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "conversation.composer",
         "conversation.session.header.lineage",
@@ -3489,7 +3489,7 @@
       }
     },
     "dsh-client-ui-theme": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "settings.general.item"
       ],
@@ -3536,7 +3536,7 @@
       "dataAttrValues": {}
     },
     "dsh-client-ui-user-questions": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "conversation.chat.node",
         "conversation.composer"
@@ -3634,7 +3634,7 @@
       "dataAttrValues": {}
     },
     "dsh-client-ui-workspace": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "conversation.hero.workspace",
         "shell.overlay",
@@ -3778,7 +3778,7 @@
       }
     },
     "dsh-session-auto-resume": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "shell.overlay"
       ],
@@ -3817,7 +3817,7 @@
       "dataAttrValues": {}
     },
     "dsh-session-log-export": {
-      "version": "0.3.0-rc.4",
+      "version": "0.3.0-rc.5",
       "slotsRegistered": [
         "shell.overlay"
       ],

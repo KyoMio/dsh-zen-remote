@@ -126,3 +126,97 @@ test('the same id is never stacked twice', async (t) => {
   pushLayer({ id: 'info', close: () => {} })
   assert.equal(layerDepth(), 1)
 })
+
+test('popTopLayer closes layers in LIFO order via popstate and returns empty when exhausted', async (t) => {
+  const h = harness(t)
+  const { pushLayer, popTopLayer, topLayerId, layerDepth } = await load()
+  const closed = []
+  pushLayer({ id: 'pwa-install-sheet', close: () => closed.push('pwa-install-sheet') })
+  pushLayer({ id: 'modal-1', close: () => closed.push('modal-1') })
+
+  assert.equal(topLayerId(), 'modal-1')
+  assert.equal(popTopLayer(), 'popped')
+  assert.deepEqual(closed, ['modal-1'])
+  assert.equal(topLayerId(), 'pwa-install-sheet')
+  assert.equal(h.depth(), 1)
+
+  assert.equal(popTopLayer(), 'popped')
+  assert.deepEqual(closed, ['modal-1', 'pwa-install-sheet'])
+  assert.equal(topLayerId(), null)
+  assert.equal(layerDepth(), 0)
+  assert.equal(h.depth(), 0)
+
+  assert.equal(popTopLayer(), 'empty')
+})
+
+test('popTopLayer blocks when top layer is busy and resumes once unblocked', async (t) => {
+  const h = harness(t)
+  const { pushLayer, popTopLayer, isTopLayerBusy, layerDepth } = await load()
+  const closed = []
+  let busy = true
+  pushLayer({ id: 'session-info', close: () => closed.push('session-info') })
+  pushLayer({
+    id: 'session-info-share',
+    close: () => closed.push('session-info-share'),
+    isBusy: () => busy,
+  })
+
+  assert.equal(isTopLayerBusy(), true)
+  assert.equal(popTopLayer(), 'blocked')
+  assert.deepEqual(closed, [])
+  assert.equal(layerDepth(), 2)
+  assert.equal(h.depth(), 2)
+
+  busy = false
+  assert.equal(isTopLayerBusy(), false)
+  assert.equal(popTopLayer(), 'popped')
+  assert.deepEqual(closed, ['session-info-share'])
+  assert.equal(layerDepth(), 1)
+  assert.equal(h.depth(), 1)
+})
+
+test('browser/system back (popstate) still pops a busy layer directly even though popTopLayer blocks', async (t) => {
+  const h = harness(t)
+  const { pushLayer, popTopLayer, isTopLayerBusy, layerDepth } = await load()
+  const closed = []
+  pushLayer({ id: 'session', close: () => closed.push('session') })
+  pushLayer({
+    id: 'session-info',
+    close: () => closed.push('session-info'),
+    isBusy: () => true,
+  })
+
+  assert.equal(isTopLayerBusy(), true)
+  assert.equal(popTopLayer(), 'blocked', 'custom dismissal respects isBusy')
+  assert.deepEqual(closed, [])
+  assert.equal(layerDepth(), 2)
+  assert.equal(h.depth(), 2)
+
+  // Browser/system back fires popstate directly and always unwinds to match history.
+  global.history.back()
+  assert.deepEqual(closed, ['session-info'], 'popstate closes the busy layer directly')
+  assert.equal(layerDepth(), 1)
+  assert.equal(h.depth(), 1)
+})
+
+test('popTopLayer honors excludeIds so SESSION_LAYER can defer to unstacked overlays', async (t) => {
+  const h = harness(t)
+  const { SESSION_LAYER, pushLayer, popTopLayer, layerDepth } = await load()
+  const closed = []
+  pushLayer({ id: SESSION_LAYER, close: () => closed.push(SESSION_LAYER) })
+  pushLayer({ id: 'modal-1', close: () => closed.push('modal-1') })
+
+  assert.equal(popTopLayer({ excludeIds: [SESSION_LAYER] }), 'popped')
+  assert.deepEqual(closed, ['modal-1'])
+  assert.equal(layerDepth(), 1)
+
+  assert.equal(popTopLayer({ excludeIds: [SESSION_LAYER] }), 'empty')
+  assert.deepEqual(closed, ['modal-1'])
+  assert.equal(layerDepth(), 1)
+  assert.equal(h.depth(), 1)
+
+  assert.equal(popTopLayer(), 'popped')
+  assert.deepEqual(closed, ['modal-1', SESSION_LAYER])
+  assert.equal(layerDepth(), 0)
+  assert.equal(h.depth(), 0)
+})

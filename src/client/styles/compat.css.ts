@@ -45,19 +45,17 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
     background: var(--aion-bg-base, #ffffff) !important;
     border-left: none !important;
   }
-  /* Explorer (file tree) bottom sheet: bottom edge aligned exactly with
-     the composer card's bottom line — the card sits 36px above the
-     viewport bottom (8px composer padding + the 28px stats strip below
-     the card), so the sheet uses the same 36px bottom offset. */
+  /* Explorer (file tree) bottom sheet: bottom edge clears the bottom safe
+     area plus the 36px composer strip (8px padding + 28px stats strip). */
   [data-aionui-explorer-col] {
     visibility: hidden !important;
     left: 8px !important;
     right: 8px !important;
     top: auto !important;
-    bottom: 36px !important;
+    bottom: calc(var(--mnav-sab) + 36px) !important;
     width: auto !important;
     height: min(55dvh, 460px) !important;
-    max-height: calc(100dvh - 44px) !important;
+    max-height: calc(100dvh - var(--mnav-sat) - var(--mnav-sab) - 44px) !important;
     border-radius: 14px !important;
     overflow: hidden !important;
     box-shadow: 0 -4px 28px rgba(0, 0, 0, .18) !important;
@@ -74,10 +72,10 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
     left: 8px !important;
     right: 8px !important;
     top: auto !important;
-    bottom: 40px !important;
+    bottom: calc(var(--mnav-sab) + 40px) !important;
     width: auto !important;
     height: min(50dvh, 420px) !important;
-    max-height: calc(100dvh - 48px) !important;
+    max-height: calc(100dvh - var(--mnav-sat) - var(--mnav-sab) - 48px) !important;
     border-radius: 14px !important;
     overflow: hidden !important;
     box-shadow: 0 -4px 28px rgba(0, 0, 0, .18) !important;
@@ -95,7 +93,8 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
       height .24s var(--ds-ease-out, ease-in-out),
       border-radius .24s var(--ds-ease-out, ease-in-out),
       box-shadow .24s var(--ds-ease-out, ease-in-out),
-      padding-top .24s var(--ds-ease-out, ease-in-out) !important;
+      padding-top .24s var(--ds-ease-out, ease-in-out),
+      padding-bottom .24s var(--ds-ease-out, ease-in-out) !important;
   }
   /* User-opened preview sheet (frame marker, set on file-row tap). */
   [data-mobile-nav="frame"][data-aionui-preview-open] [data-aionui-preview-col] {
@@ -193,8 +192,8 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
     display: inline !important;
   }
   /* Fullscreen preview: the sheet fills the whole viewport (notch included);
-     the safe-area padding drops the titlebar row below the status bar, and
-     the toggle follows the titlebar into the top corner. */
+     top/bottom safe-area padding clears the status bar and home indicator,
+     and the toggle follows the titlebar into the top corner. */
   [data-mobile-nav="frame"][data-aionui-preview-open][data-mobile-preview-full] [data-aionui-preview-col] {
     inset: 0 !important;
     left: 0 !important;
@@ -206,6 +205,7 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
     max-height: none !important;
     box-sizing: border-box !important;
     padding-top: var(--mnav-sat) !important;
+    padding-bottom: var(--mnav-sab) !important;
     border-radius: 0 !important;
     box-shadow: none !important;
     z-index: 57 !important;
@@ -962,7 +962,7 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
   @media (max-width: 767px) {
     [data-agent-teams-host] [class$="_badge"],
     [data-agent-teams-host] [class$="_panel"] {
-      top: calc(var(--mnav-sat) + 84px) !important;
+      top: var(--mnav-overlay-top) !important;
       right: 10px !important;
       z-index: 30 !important;
     }
@@ -975,7 +975,7 @@ export const COMPAT_CSS = `  /* ---------- dsh-web-ui family compatibility -----
          a hard cap replaces it. 76px bottom clearance keeps the collapsed
          composer's top edge visible under the panel. */
       min-height: 0 !important;
-      max-height: calc(100dvh - var(--mnav-sat) - 84px - var(--mnav-sab) - 76px) !important;
+      max-height: calc(100dvh - var(--mnav-overlay-top) - var(--mnav-sab) - 76px) !important;
     }
     /* The floater belongs to the SESSION page: on the home list it hovered
        over the session rows (user feedback, 2026-08-18). The phone page

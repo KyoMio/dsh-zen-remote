@@ -3541,3 +3541,76 @@ test('0.3.0-alpha.1 rewind/rewind: rechecks authorization on rejection (source/c
     }
   }
 })
+
+test('0.4.0-alpha.1 relay-server: workspace/updateEnvironment and workspace/checkResources stay local-only and are rejected by relay', async () => {
+  const env1 = {
+    environmentId: 'env-1',
+    resources: [{ kind: 'dir', path: '/srv/w-1' }],
+    createdAt: '2026-12-23T00:00:00.000Z',
+    updatedAt: '2026-12-23T00:00:00.000Z',
+  }
+  const parts = makeParts('dsh-040-server', {
+    stream: async function* (call) {
+      if (call.namespace === 'workspace' && call.method === 'follow') {
+        yield {
+          type: 'baseline',
+          value: {
+            items: [{ ...WORKSPACE('w-1', '/srv/w-1'), defaultEnvironmentId: 'env-1' }],
+            environments: [env1],
+            archivedSessionIds: [],
+            pinnedSessionIds: [],
+          },
+        }
+      }
+    },
+  })
+  parts.gateway.invoke = async (call) => {
+    parts.calls.push(call)
+    return { ok: true }
+  }
+  const server = await startServer(parts.handler)
+  try {
+    // workspace/updateEnvironment is rejected even for an owned environmentId
+    const updateDenied = await server.fetch(
+      '/_dsh/zen-remote/relay/v1/invoke',
+      post(
+        '/i',
+        {
+          namespace: 'workspace',
+          method: 'updateEnvironment',
+          args: {
+            request: {
+              environmentId: 'env-1',
+              resources: [
+                { kind: 'dir', path: '/srv/w-1' },
+                { kind: 'dir', path: '/srv/shared' },
+              ],
+            },
+          },
+        },
+        AUTH,
+      ),
+    )
+    assert.equal(updateDenied.status, 403)
+    assert.deepEqual(await updateDenied.json(), { ok: false, error: { code: 'forbidden-method' } })
+
+    // workspace/checkResources is not relayed (local-only)
+    const checkDenied = await server.fetch(
+      '/_dsh/zen-remote/relay/v1/invoke',
+      post(
+        '/i',
+        {
+          namespace: 'workspace',
+          method: 'checkResources',
+          args: { request: { resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
+        },
+        AUTH,
+      ),
+    )
+    assert.equal(checkDenied.status, 403)
+    assert.deepEqual(await checkDenied.json(), { ok: false, error: { code: 'forbidden-method' } })
+    assert.equal(parts.calls.length, 0, 'workspace/updateEnvironment and workspace/checkResources never reach gateway.invoke')
+  } finally {
+    await server.stop()
+  }
+})

@@ -2446,3 +2446,205 @@ test('mergedGlobalStreamMulti merges remote workspaces into local replace frames
   assert.equal(replaced.type, 'replace')
   assert.deepEqual(replaced.value.items.map((w) => w.workspaceId), [VA('w-rep'), 'ws-local'])
 })
+
+test('0.4.0-alpha.1 mergedGlobalStreamMulti: 0.3.x local consumer never receives environment increments across local-first, remote-first, and slot removal', async (t) => {
+  const envView = (environmentId, pathStr) => ({
+    environmentId,
+    resources: [{ kind: 'dir', path: pathStr }],
+    createdAt: '2026-12-23T00:00:00.000Z',
+    updatedAt: '2026-12-23T00:00:00.000Z',
+  })
+  const remote04Baseline = (wsId, title, envId) => ({
+    type: 'baseline',
+    value: {
+      items: [{ workspaceId: wsId, path: `/${wsId}`, title, defaultEnvironmentId: envId, sessionIds: [], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }],
+      environments: [envView(envId, `/${wsId}`)],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  const local03Baseline = {
+    type: 'baseline',
+    value: {
+      items: [{ workspaceId: 'ws-local', path: '/l', title: 'L', sessionIds: [], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  }
+  const assertNoEnvIncrements = (frames, label) => {
+    const bad = frames.filter((f) => f && (f.type === 'environment' || f.type === 'environmentRemoved'))
+    assert.deepEqual(bad, [], `${label}: 0.3.x consumer must not receive environment increments`)
+  }
+
+  // (1) Local-first with two 0.4.0 remotes + incremental env/remove + slot removal
+  {
+    const relayA = createMultiRelay(SID_A)
+    const relayB = createMultiRelay(SID_B)
+    const pool = createFakePool([makeEntry(SID_A, 'A', relayA), makeEntry(SID_B, 'B', relayB)])
+    const wsLocalGate = createGate(undefined)
+    const gateway = new FakeTypertGateway({ rpc: { 'session/list': { ok: true, value: { items: [], hasMore: false } } } })
+    gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+      gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+      return wsLocalGate.iterable
+    }
+    const { handle } = installPool(gateway, pool)
+    const ac = new AbortController()
+    const wsIter = (await gateway.wireTap('workspace/follow', { args: {} }, undefined, undefined, ac.signal, { signal: ac.signal }))[Symbol.asyncIterator]()
+    t.after(async () => {
+      ac.abort()
+      await wsIter.return?.()
+      handle.uninstall()
+    })
+
+    wsLocalGate.push(local03Baseline)
+    const [first] = await readSome(wsIter, 1)
+    assert.equal(first.type, 'baseline')
+    assert.equal('environments' in first.value, false)
+
+    const legA = relayA.streams.find((leg) => leg.namespace === 'workspace')
+    const legB = relayB.streams.find((leg) => leg.namespace === 'workspace')
+    legA.gate.push(remote04Baseline('w-a', 'A', 'env'))
+    const outA = await readSome(wsIter, 4)
+    assertNoEnvIncrements(outA, 'multi local-first A baseline')
+    assert.deepEqual(outA.map((f) => f.type), ['upsert', 'order', 'archived', 'pinned'])
+
+    legB.gate.push(remote04Baseline('w-b', 'B', 'env'))
+    const outB = await readSome(wsIter, 4)
+    assertNoEnvIncrements(outB, 'multi local-first B baseline')
+    assert.deepEqual(outB.map((f) => f.type), ['upsert', 'order', 'archived', 'pinned'])
+
+    // Incremental environment & environmentRemoved from A are suppressed
+    legA.gate.push({ type: 'environment', environment: envView('env', '/w-a-v2') })
+    legA.gate.push({ type: 'environmentRemoved', environmentId: 'env' })
+    await new Promise((r) => setImmediate(r))
+    wsLocalGate.push({ type: 'order', workspaceIds: ['ws-local'] })
+    const [orderProbe] = await readSome(wsIter, 1)
+    assert.equal(orderProbe.type, 'order')
+
+    // Removing slot A emits remove + trio, never environmentRemoved
+    pool.remove(`entry-${SID_A}`)
+    handle.notePoolEvent()
+    const afterRemove = await readSome(wsIter, 4)
+    assertNoEnvIncrements(afterRemove, 'multi local-first removeSlot')
+    assert.deepEqual(afterRemove.map((f) => f.type), ['remove', 'order', 'archived', 'pinned'])
+  }
+
+  // (2) Remote-first with 0.4.0 remote and 0.3.x local
+  {
+    const relayA = createMultiRelay(SID_A)
+    const pool = createFakePool([makeEntry(SID_A, 'A', relayA)])
+    const wsLocalGate = createGate(undefined)
+    const gateway = new FakeTypertGateway({ rpc: { 'session/list': { ok: true, value: { items: [], hasMore: false } } } })
+    gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+      gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+      return wsLocalGate.iterable
+    }
+    const { handle } = installPool(gateway, pool)
+    const ac = new AbortController()
+    const wsIter = (await gateway.wireTap('workspace/follow', { args: {} }, undefined, undefined, ac.signal, { signal: ac.signal }))[Symbol.asyncIterator]()
+    t.after(async () => {
+      ac.abort()
+      await wsIter.return?.()
+      handle.uninstall()
+    })
+
+    // Start the async generator so the remote slot opens and delivers baseline before local baseline
+    const firstPromise = wsIter.next()
+    await new Promise((r) => setImmediate(r))
+    const legA = relayA.streams.find((leg) => leg.namespace === 'workspace')
+    assert.ok(legA)
+    legA.gate.push(remote04Baseline('w-a', 'A', 'env'))
+    await new Promise((r) => setImmediate(r))
+
+    wsLocalGate.push(local03Baseline)
+    const firstResult = await firstPromise
+    assert.equal(firstResult.done, false)
+    const [secondFrame] = await readSome(wsIter, 1)
+    const afterLocal = [firstResult.value, secondFrame]
+    assert.deepEqual(afterLocal.map((f) => f.type), ['baseline', 'upsert'])
+    assert.equal('environments' in afterLocal[0].value, false)
+
+    legA.gate.push({ type: 'environmentRemoved', environmentId: 'env' })
+    await new Promise((r) => setImmediate(r))
+    wsLocalGate.push({ type: 'order', workspaceIds: ['ws-local'] })
+    const [orderProbe] = await readSome(wsIter, 1)
+    assert.equal(orderProbe.type, 'order')
+  }
+})
+
+test('0.4.0-alpha.1 mergedGlobalStreamMulti: recreated default environment upserts only the affected peer workspace', async (t) => {
+  const envView = (environmentId, pathStr) => ({
+    environmentId,
+    resources: [{ kind: 'dir', path: pathStr }],
+    createdAt: '2026-12-23T00:00:00.000Z',
+    updatedAt: '2026-12-23T00:00:00.000Z',
+  })
+  const remote04Baseline = (wsId, title, envId) => ({
+    type: 'baseline',
+    value: {
+      items: [{ workspaceId: wsId, path: `/${wsId}`, title, defaultEnvironmentId: envId, sessionIds: [], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }],
+      environments: [envView(envId, `/${wsId}`)],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+
+  const relayA = createMultiRelay(SID_A)
+  const relayB = createMultiRelay(SID_B)
+  const pool = createFakePool([makeEntry(SID_A, 'A', relayA), makeEntry(SID_B, 'B', relayB)])
+  const wsLocalGate = createGate(undefined)
+  const gateway = new FakeTypertGateway({ rpc: { 'session/list': { ok: true, value: { items: [], hasMore: false } } } })
+  gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+    gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+    return wsLocalGate.iterable
+  }
+  const { handle } = installPool(gateway, pool)
+  const ac = new AbortController()
+  const wsIter = (await gateway.wireTap('workspace/follow', { args: {} }, undefined, undefined, ac.signal, { signal: ac.signal }))[Symbol.asyncIterator]()
+  t.after(async () => {
+    ac.abort()
+    await wsIter.return?.()
+    handle.uninstall()
+  })
+
+  wsLocalGate.push({
+    type: 'baseline',
+    value: {
+      items: [{ workspaceId: 'ws-local', path: '/l', title: 'L', sessionIds: [], createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }],
+      environments: [],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  await readSome(wsIter, 1)
+
+  const legA = relayA.streams.find((leg) => leg.namespace === 'workspace')
+  const legB = relayB.streams.find((leg) => leg.namespace === 'workspace')
+  legA.gate.push(remote04Baseline('w-a', 'A', 'env'))
+  const initA = await readSome(wsIter, 5)
+  assert.equal(initA.find((f) => f.type === 'upsert').workspace.defaultEnvironmentId, VA('env'))
+
+  legB.gate.push(remote04Baseline('w-b', 'B', 'env'))
+  const initB = await readSome(wsIter, 5)
+  assert.equal(initB.find((f) => f.type === 'upsert').workspace.defaultEnvironmentId, VB('env'))
+
+  // Peer A removes and recreates 'env' -> only Peer A's workspace is upserted to #1~env
+  legA.gate.push({ type: 'environmentRemoved', environmentId: 'env' })
+  const [removedA] = await readSome(wsIter, 1)
+  assert.deepEqual(removedA, { type: 'environmentRemoved', environmentId: VA('env') })
+
+  legA.gate.push({ type: 'environment', environment: envView('env', '/w-a-recreated') })
+  const recreatedA = await readSome(wsIter, 5)
+  assert.equal(recreatedA[0].type, 'environment')
+  assert.equal(recreatedA[0].environment.environmentId, VA('#1~env'))
+  assert.equal(recreatedA[1].type, 'upsert')
+  assert.equal(recreatedA[1].workspace.workspaceId, VA('w-a'))
+  assert.equal(recreatedA[1].workspace.defaultEnvironmentId, VA('#1~env'))
+  assert.deepEqual(recreatedA.slice(2).map((f) => f.type), ['order', 'archived', 'pinned'])
+
+  // Peer B's same-name 'env' remains at epoch 0 (updating it emits only Peer B's environment frame)
+  legB.gate.push({ type: 'environment', environment: envView('env', '/w-b-v2') })
+  const updatedB = await readSome(wsIter, 1)
+  assert.equal(updatedB[0].type, 'environment')
+  assert.equal(updatedB[0].environment.environmentId, VB('env'))
+})

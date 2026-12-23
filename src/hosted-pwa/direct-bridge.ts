@@ -23,6 +23,7 @@ export interface NdcPeerConnection {
   onLocalCandidate(cb: (candidate: string, mid: string) => void): void
   onGatheringStateChange(cb: (state: string) => void): void
   onStateChange(cb: (state: string) => void): void
+  onIceStateChange?(cb: (state: string) => void): void
   onDataChannel(cb: (dc: NdcDataChannel) => void): void
   setRemoteDescription(sdp: string, type: string): void
   addRemoteCandidate(candidate: string, mid: string): void
@@ -137,12 +138,16 @@ export interface HostedDirectBridgeStats {
   signalSucceeded: number
   signalFailures: Record<string, number>
   gatherTimeouts: number
+  handshakeTimeouts: number
+  disconnectGraceTimeouts: number
   candidatesByType: HostedDirectCandidateCounts
+  iceFailed: number
   pcFailed: number
   pcClosed: number
   dcErrors: number
   dcClosed: number
   callbackErrors: number
+  remoteCandidateErrors: number
 }
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000
@@ -159,6 +164,15 @@ export const DEFAULT_ICE_ANSWER_TIMEOUT_MS = 3500
 
 const ICE_CANDIDATE_TYPE_RE = /\btyp\s+(host|srflx|prflx|relay)\b/i
 const ICE_MDNS_HOST_RE = /\.local\b/i
+const KNOWN_ICE_STATES: ReadonlySet<string> = new Set([
+  'new',
+  'checking',
+  'connected',
+  'completed',
+  'failed',
+  'disconnected',
+  'closed',
+])
 
 export function classifyIceCandidateType(candidate: string): IceCandidateType | null {
   if (typeof candidate !== 'string' || candidate.length === 0) return null
@@ -174,24 +188,26 @@ export function isRemoteIceCandidateType(type: IceCandidateType | null): boolean
   return type === 'srflx' || type === 'relay' || type === 'prflx'
 }
 
-function formatIceHost(host: string): string {
-  return host.includes(':') ? `[${host}]` : host
-}
-
 /**
- * Convert WebRTC-shaped iceServers into node-datachannel's config shape:
- * STUN stays a URL string, TURN becomes a native object so credentials are
- * never re-encoded into the URL and TLS/TCP/UDP relay type is explicit.
+ * Convert WebRTC-shaped iceServers into node-datachannel's native object
+ * shape: STUN becomes `{ hostname, port }` (with IPv6 brackets stripped by
+ * `parseIceUrl`), unsupported `stuns:` entries are skipped, and TURN becomes
+ * a native object so credentials are never re-encoded into the URL and
+ * TLS/TCP/UDP relay type is explicit.
  */
-export function toNdcIceServers(servers: HostedIceServer[]): (string | NdcIceServerObject)[] {
-  const out: (string | NdcIceServerObject)[] = []
+export function toNdcIceServers(servers: HostedIceServer[]): NdcIceServerObject[] {
+  const out: NdcIceServerObject[] = []
   for (const server of servers) {
     const urls = Array.isArray(server.urls) ? server.urls : [server.urls]
     for (const raw of urls) {
       const parsed = parseIceUrl(raw)
       if (parsed === null) continue
-      if (parsed.scheme === 'stun' || parsed.scheme === 'stuns') {
-        out.push(`${parsed.scheme}:${formatIceHost(parsed.host)}:${parsed.port}`)
+      if (parsed.scheme === 'stuns') continue
+      if (parsed.scheme === 'stun') {
+        out.push({
+          hostname: parsed.host,
+          port: parsed.port,
+        })
         continue
       }
       const relayType = parsed.scheme === 'turns' ? 'TurnTls' : parsed.transport === 'tcp' ? 'TurnTcp' : 'TurnUdp'
@@ -209,17 +225,27 @@ export function toNdcIceServers(servers: HostedIceServer[]): (string | NdcIceSer
 
 const MAX_LEGACY_CLIENT_STUN_SERVERS = 8
 
-function sanitizeLegacyClientStunServers(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return []
-  const out: string[] = []
+function toNdcStunServers(raw: readonly unknown[], maxServers?: number): NdcIceServerObject[] {
+  const out: NdcIceServerObject[] = []
+  const seen = new Set<string>()
   for (const item of raw) {
-    if (out.length >= MAX_LEGACY_CLIENT_STUN_SERVERS) break
+    if (maxServers !== undefined && out.length >= maxServers) break
     const parsed = parseIceUrl(item)
-    if (parsed === null || (parsed.scheme !== 'stun' && parsed.scheme !== 'stuns')) continue
-    const value = (item as string).trim()
-    if (!out.includes(value)) out.push(value)
+    if (parsed === null || parsed.scheme !== 'stun') continue
+    const key = `${parsed.host.toLowerCase()}:${parsed.port}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      hostname: parsed.host,
+      port: parsed.port,
+    })
   }
   return out
+}
+
+function sanitizeLegacyClientStunServers(raw: unknown): NdcIceServerObject[] {
+  if (!Array.isArray(raw)) return []
+  return toNdcStunServers(raw, MAX_LEGACY_CLIENT_STUN_SERVERS)
 }
 
 /**
@@ -231,11 +257,11 @@ export function resolveHostedIceServers(
   desktopIceRaw: unknown,
   desktopStunRaw: unknown,
   clientStunRaw?: unknown,
-): (string | NdcIceServerObject)[] {
+): NdcIceServerObject[] {
   const desktopIce = normalizeIceServerList(desktopIceRaw)
   if (desktopIce.length > 0) return toNdcIceServers(desktopIce)
   if (Array.isArray(desktopStunRaw) && desktopStunRaw.length > 0) {
-    return normalizeStunServerList(desktopStunRaw)
+    return toNdcStunServers(normalizeStunServerList(desktopStunRaw))
   }
   return sanitizeLegacyClientStunServers(clientStunRaw)
 }
@@ -463,6 +489,8 @@ export class HostedDirectBridge {
   #signalSucceeded = 0
   readonly #signalFailures = new Map<string, number>()
   #gatherTimeouts = 0
+  #handshakeTimeouts = 0
+  #disconnectGraceTimeouts = 0
   readonly #candidatesByType: HostedDirectCandidateCounts = {
     host: 0,
     srflx: 0,
@@ -470,11 +498,13 @@ export class HostedDirectBridge {
     prflx: 0,
     other: 0,
   }
+  #iceFailed = 0
   #pcFailed = 0
   #pcClosed = 0
   #dcErrors = 0
   #dcClosed = 0
   #callbackErrors = 0
+  #remoteCandidateErrors = 0
 
   constructor(private readonly opts: HostedDirectBridgeOptions) {}
 
@@ -498,12 +528,16 @@ export class HostedDirectBridge {
       signalSucceeded: this.#signalSucceeded,
       signalFailures,
       gatherTimeouts: this.#gatherTimeouts,
+      handshakeTimeouts: this.#handshakeTimeouts,
+      disconnectGraceTimeouts: this.#disconnectGraceTimeouts,
       candidatesByType: { ...this.#candidatesByType },
+      iceFailed: this.#iceFailed,
       pcFailed: this.#pcFailed,
       pcClosed: this.#pcClosed,
       dcErrors: this.#dcErrors,
       dcClosed: this.#dcClosed,
       callbackErrors: this.#callbackErrors,
+      remoteCandidateErrors: this.#remoteCandidateErrors,
     }
   }
 
@@ -531,7 +565,7 @@ export class HostedDirectBridge {
    */
   #emitSessionTelemetry(
     session: DirectSession,
-    errorCode: 'webrtc_ice_failed' | 'webrtc_dc_error',
+    errorCode: 'webrtc_ice_timeout' | 'webrtc_ice_failed' | 'webrtc_dc_error',
   ): void {
     if (session.closed || session.closedCleanly || session.telemetryEmitted) return
     session.telemetryEmitted = true
@@ -604,6 +638,9 @@ export class HostedDirectBridge {
     const timer = setTimeout(() => {
       session.handshakeTimer = null
       if (!session.closed) {
+        this.#handshakeTimeouts += 1
+        this.opts.onLog?.(`handshake timeout session=${session.sessionId.slice(0, 8)}`)
+        this.#emitSessionTelemetry(session, 'webrtc_ice_timeout')
         this.#closeSession(session.sessionId)
       }
     }, this.#handshakeTimeoutMs())
@@ -639,6 +676,9 @@ export class HostedDirectBridge {
     const timer = setTimeout(() => {
       session.disconnectGraceTimer = null
       if (!session.closed) {
+        this.#disconnectGraceTimeouts += 1
+        this.opts.onLog?.(`disconnect grace timeout session=${session.sessionId.slice(0, 8)}`)
+        this.#emitSessionTelemetry(session, 'webrtc_ice_timeout')
         this.#closeSession(session.sessionId)
       }
     }, this.#disconnectGraceMs())
@@ -922,6 +962,21 @@ export class HostedDirectBridge {
       }
     })
 
+    pc.onIceStateChange?.((state) => {
+      try {
+        if (session.closed) return
+        const normalized = typeof state === 'string' ? state.toLowerCase() : ''
+        const safeState = KNOWN_ICE_STATES.has(normalized) ? normalized : 'unknown'
+        this.opts.onLog?.(`ice state ${safeState} session=${sessionId.slice(0, 8)}`)
+        if (safeState === 'failed') {
+          this.#iceFailed += 1
+          this.#emitSessionTelemetry(session, 'webrtc_ice_failed')
+        }
+      } catch {
+        this.#recordCallbackError('onIceStateChange')
+      }
+    })
+
     pc.onDataChannel((dc) => {
       try {
         if (session.closed) {
@@ -1001,17 +1056,23 @@ export class HostedDirectBridge {
 
     try {
       pc.setRemoteDescription(input.offerSdp, input.offerType || 'offer')
-      if (Array.isArray(input.candidates)) {
-        for (const c of input.candidates) {
-          if (c && typeof c.candidate === 'string' && c.candidate.length > 0) {
-            pc.addRemoteCandidate(c.candidate, c.sdpMid || '0')
-          }
-        }
-      }
     } catch {
       this.#recordSignalFailure('invalid-offer', !session.telemetryEmitted && !session.closedCleanly)
       this.#discardUnregisteredSession(session)
       return { ok: false, reason: 'invalid-offer' }
+    }
+
+    if (Array.isArray(input.candidates)) {
+      for (const c of input.candidates) {
+        if (c && typeof c.candidate === 'string' && c.candidate.length > 0) {
+          try {
+            pc.addRemoteCandidate(c.candidate, c.sdpMid || '0')
+          } catch {
+            this.#remoteCandidateErrors += 1
+            this.opts.onLog?.(`remote candidate error session=${sessionId.slice(0, 8)} count=${this.#remoteCandidateErrors}`)
+          }
+        }
+      }
     }
 
     const admission = this.#planAdmission(deviceId, input.sessionId)
@@ -1043,7 +1104,7 @@ export class HostedDirectBridge {
       }
     }
     if (answerSdp === null) {
-      this.#recordSignalFailure('answer-timeout')
+      this.#recordSignalFailure('answer-timeout', !session.telemetryEmitted && !session.closedCleanly)
       this.#closeSession(sessionId)
       return { ok: false, reason: 'answer-timeout' }
     }

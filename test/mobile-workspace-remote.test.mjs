@@ -1642,6 +1642,7 @@ test('MF-1 dynamic viewport: phone to desktop switch removes listener before Rea
   try {
     h.applyIndex()
     h.renderMobileHome()
+    const pushedBeforeSwitch = h.historyStub.pushed.length
     const beforeSwitch = h.windowStub.map.get('dsh-pwa:notification-click')?.size ?? 0
     assert.ok(beforeSwitch >= 1, 'router listener attached on phone')
     h.windowStub.phoneQuery.dispatch(false)
@@ -1650,7 +1651,7 @@ test('MF-1 dynamic viewport: phone to desktop switch removes listener before Rea
     h.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:notification-click', { detail: { sessionId: 'sess-late-switch' } }))
     assert.deepEqual(h.opened, [], 'notification after switch does not open session')
     assert.deepEqual(h.actions.shows, [], 'MobileHome does not switch view after switching to desktop')
-    assert.equal(h.historyStub.pushed.length, 0, 'no history layer pushed after switching to desktop')
+    assert.equal(h.historyStub.pushed.length, pushedBeforeSwitch, 'no history layer pushed after switching to desktop')
   } finally {
     h.cleanup()
   }

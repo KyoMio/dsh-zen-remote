@@ -36,6 +36,7 @@ const {
   PeerPunchManager,
   collectLanEndpoints,
   classifyPunchEndpoint,
+  DELAYED_COORDINATE_HOLD_GRACE_MS,
 } = require('../lib/peer/punch.js')
 const { generatePeerIdentity, buildPeerHandshakeEnvelope, generateEphemeralX25519, derivePeerSessionCiphers } = require('../lib/peer/crypto.js')
 const { PeerFrameType, decodeFrameHeader, packEncryptedFrame, unpackEncryptedFrame } = require('../lib/peer/wire.js')
@@ -778,6 +779,79 @@ for (const trigger of ['close', 'error']) {
     assert.equal(trigger === 'close' ? socket.closed : true, true)
   })
 }
+
+test('probeStunNatType ignores non-fatal socket errors on the reused socket and still completes NAT classification', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.after(() => t.mock.timers.reset())
+  const socket = new FakeStunSocket()
+  const probe = probeStunNatType({
+    primaryHost: '127.0.0.1',
+    primaryPort: 40000,
+    altPort: 40001,
+    networkId: NET_ID,
+    identity: PROBE_IDENTITY,
+    socket,
+    timeoutMs: 1500,
+  })
+  assert.equal(socket.sent.length, 2)
+  const nonce = JSON.parse(socket.sent[0].bytes.toString('utf8')).nonce
+
+  // Routine ICMP errors from concurrent hole-punch probes on the shared socket
+  // (plus errors without a code) must not abort the STUN probe.
+  socket.emit('error', Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }))
+  socket.emit('error', Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' }))
+  socket.emit('error', new Error('transient error without code'))
+
+  socket.emit(
+    'message',
+    Buffer.from(JSON.stringify({
+      type: 'stun-reply',
+      nonce,
+      reflexiveIp: '203.0.113.10',
+      reflexivePort: 51234,
+    })),
+    { address: '127.0.0.1', port: 40000 },
+  )
+  socket.emit(
+    'message',
+    Buffer.from(JSON.stringify({
+      type: 'stun-reply',
+      nonce,
+      reflexiveIp: '203.0.113.10',
+      reflexivePort: 51234,
+    })),
+    { address: '127.0.0.1', port: 40001 },
+  )
+
+  const result = await probe
+  assert.deepEqual(result, { reflexiveEndpoint: '203.0.113.10:51234', natType: 'cone' })
+  assert.equal(socket.listenerCount('error'), 0, 'error listener detached after probe settles')
+})
+
+test('probeStunNatType aborts immediately on fatal ENETUNREACH socket error after ignoring non-fatal errors', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.after(() => t.mock.timers.reset())
+  const socket = new FakeStunSocket()
+  const probe = probeStunNatType({
+    primaryHost: '127.0.0.1',
+    primaryPort: 40000,
+    altPort: 40001,
+    networkId: NET_ID,
+    identity: PROBE_IDENTITY,
+    socket,
+    timeoutMs: 1500,
+  })
+  assert.equal(socket.sent.length, 2)
+  socket.emit('error', Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }))
+  socket.emit('error', Object.assign(new Error('network unreachable'), { code: 'ENETUNREACH' }))
+
+  const result = await probe
+  assert.deepEqual(result, { reflexiveEndpoint: null, natType: 'unknown', transportError: true })
+  t.mock.timers.tick(5_000)
+  await Promise.resolve()
+  assert.equal(socket.sent.length, 2, 'fatal error clears retry timer and never resends')
+  assert.equal(socket.listenerCount('error'), 0, 'error listener detached after fatal abort')
+})
 
 test('probeStunNatType catches a dead-socket retry send instead of throwing from the timer', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
@@ -5009,6 +5083,118 @@ test('delayed-coordinate hold survives the original deadline for one reset; an o
   }
 })
 
+test('delayed-coordinate hold absorbs timer jitter and preserves candidates on extreme lag expiry for silent reprobe', async (t) => {
+  const A = generatePeerIdentity()
+  const B = generatePeerIdentity()
+  const clock = manualClock()
+  let fallbacks = 0
+  const { mgr, socket } = await makeManager(A, clock, {
+    punchIntervalMs: 100,
+    punchRounds: 10,
+    punchWindowMs: 1000,
+    onPunchFallback: () => { fallbacks += 1 },
+  })
+  t.after(async () => { await closeManager({ mgr, socket }) })
+  const lanSink = await openSocket('127.0.0.1')
+  const refSink = await openSocket('127.0.0.1')
+  closeUdpOnAfter(t, lanSink)
+  closeUdpOnAfter(t, refSink)
+  const lanHellos = collectJsonPackets(lanSink)
+  const refHellos = collectJsonPackets(refSink)
+  const lanEp = endpointOf(lanSink)
+  const refEp = endpointOf(refSink)
+
+  mgr.beginPunch({
+    peerNodeId: B.nodeId,
+    peerPublicKeyHex: B.publicKeyHex,
+    lanEndpoints: [lanEp],
+    reflexiveEndpoint: null,
+  })
+  await waitPacketCount(lanHellos, 1, 'initial LAN HELLO')
+  const initial = lanHellos[0]
+
+  clock.advance(990)
+  assert.equal(mgr.holdPunchWindowForDelayedCoordinate(B.nodeId, B.publicKeyHex, refEp, 20, true), true)
+  // Simulate 20ms timer jitter (callback due at 1010 fires at 1030, still within hold grace).
+  clock.setNow(1030)
+  mgr.beginPunch({
+    peerNodeId: B.nodeId,
+    peerPublicKeyHex: B.publicKeyHex,
+    lanEndpoints: [lanEp],
+    reflexiveEndpoint: refEp,
+    resetWindow: true,
+  })
+  await waitPacketCount(refHellos, 1, 'jittered callback still reuses held session and resets window')
+  assert.equal(refHellos[0].nonce, initial.nonce, 'jittered reset preserves the session nonce')
+  assert.equal(refHellos[0].ephPubHex, initial.ephPubHex, 'jittered reset preserves the ephemeral key')
+  assert.equal(fallbacks, 0, 'no fallback when callback lands within jitter grace')
+  clock.advance(999)
+  assert.equal(fallbacks, 0, 'renewed window stays live for full 1000ms after jittered reset')
+  clock.advance(1)
+  assert.equal(fallbacks, 1, 'renewed window falls back at its own deadline')
+  assert.equal(mgr.peerState(B.nodeId)?.state, 'idle')
+
+  // Extreme lag past holdUntil triggers fallback with no immediate HELLO,
+  // but preserves new candidates and reflexiveEndpoint for silent reprobe.
+  const A2 = generatePeerIdentity()
+  const B2 = generatePeerIdentity()
+  const clock2 = manualClock()
+  let fallbacks2 = 0
+  const { mgr: mgr2, socket: socket2 } = await makeManager(A2, clock2, {
+    punchIntervalMs: 100,
+    punchRounds: 10,
+    punchWindowMs: 1000,
+    reprobeInitialDelaysMs: [5000, 15000],
+    onPunchFallback: () => { fallbacks2 += 1 },
+  })
+  t.after(async () => { await closeManager({ mgr: mgr2, socket: socket2 }) })
+  const lanSink2 = await openSocket('127.0.0.1')
+  const extraLanSink2 = await openSocket('127.0.0.1')
+  const refSink2 = await openSocket('127.0.0.1')
+  closeUdpOnAfter(t, lanSink2)
+  closeUdpOnAfter(t, extraLanSink2)
+  closeUdpOnAfter(t, refSink2)
+  const lanHellos2 = collectJsonPackets(lanSink2)
+  const extraLanHellos2 = collectJsonPackets(extraLanSink2)
+  const refHellos2 = collectJsonPackets(refSink2)
+  const lanEp2 = endpointOf(lanSink2)
+  const extraLanEp2 = endpointOf(extraLanSink2)
+  const refEp2 = endpointOf(refSink2)
+
+  mgr2.beginPunch({
+    peerNodeId: B2.nodeId,
+    peerPublicKeyHex: B2.publicKeyHex,
+    lanEndpoints: [lanEp2],
+    reflexiveEndpoint: null,
+  })
+  await waitPacketCount(lanHellos2, 1, 'extreme lag: initial LAN HELLO')
+  const initial2 = lanHellos2[0]
+  clock2.advance(990)
+  assert.equal(mgr2.holdPunchWindowForDelayedCoordinate(B2.nodeId, B2.publicKeyHex, refEp2, 20, true), true)
+  const holdUntil = 1010 + DELAYED_COORDINATE_HOLD_GRACE_MS
+  clock2.setNow(holdUntil + 10)
+  const beforeLanCount = lanHellos2.length
+  mgr2.beginPunch({
+    peerNodeId: B2.nodeId,
+    peerPublicKeyHex: B2.publicKeyHex,
+    lanEndpoints: [lanEp2, extraLanEp2],
+    reflexiveEndpoint: refEp2,
+    resetWindow: true,
+  })
+  assert.equal(fallbacks2, 1, 'extreme lag past hold triggers fallback once')
+  assert.equal(mgr2.peerState(B2.nodeId)?.state, 'idle', 'expired session enters idle')
+  assert.equal(lanHellos2.length, beforeLanCount, 'expired branch sends no immediate LAN HELLO')
+  assert.equal(extraLanHellos2.length, 0, 'expired branch sends no immediate extra LAN HELLO')
+  assert.equal(refHellos2.length, 0, 'expired branch sends no immediate reflexive HELLO')
+
+  clock2.advance(5000)
+  await waitPacketCount(refHellos2, 1, 'silent reprobe probes preserved reflexive endpoint')
+  await waitPacketCount(extraLanHellos2, 1, 'silent reprobe probes preserved extra LAN candidate')
+  assert.notEqual(refHellos2[0].nonce, initial2.nonce, 'silent reprobe starts a fresh nonce')
+  assert.notEqual(refHellos2[0].ephPubHex, initial2.ephPubHex, 'silent reprobe starts a fresh ephemeral key')
+  assert.equal(fallbacks2, 1, 'fallback count remains unchanged when reprobe starts')
+})
+
 test('probeStunNatType detaches listeners synchronously on same-tick abort and cleans up pending bind on abort', async () => {
   const { EventEmitter } = require('node:events')
   const identity = generatePeerIdentity()
@@ -5725,3 +5911,402 @@ test('SimulatedNat: mid-session NAT mapping expiry with external port rebind tri
     await stun.close()
   }
 })
+
+test('peerState exposes activeEndpoint only in direct state and beginPunch syncs direct candidates and reflexiveEndpoint losslessly', async () => {
+  const clockA = manualClock(10_000)
+  const clockB = manualClock(10_000)
+  const idA = generatePeerIdentity()
+  const idB = generatePeerIdentity()
+  const sockA = await openSocket()
+  const sockB = await openSocket()
+  let readyA = defer()
+  let readyB = defer()
+  const mgrA = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idA,
+    socket: sockA,
+    clock: clockA,
+    keepAliveMs: 5000,
+    keepAliveLostFrames: 3,
+    reprobeIntervalMs: 800,
+    onDirectReady: () => readyA.resolve(true),
+  })
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idB,
+    socket: sockB,
+    clock: clockB,
+    keepAliveMs: 5000,
+    keepAliveLostFrames: 3,
+    reprobeIntervalMs: 800,
+    onDirectReady: () => readyB.resolve(true),
+  })
+  try {
+    await mgrA.ready()
+    await mgrB.ready()
+
+    assert.equal(mgrA.peerState(idB.nodeId), null)
+
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: ['198.51.100.99:55555'],
+      reflexiveEndpoint: '203.0.113.5:4000',
+    })
+    assert.deepEqual(mgrA.peerState(idB.nodeId), {
+      state: 'punching',
+      recentRxAgeMs: null,
+      activeEndpoint: null,
+    })
+
+    clockA.advance(1200)
+    assert.deepEqual(mgrA.peerState(idB.nodeId), {
+      state: 'idle',
+      recentRxAgeMs: null,
+      activeEndpoint: null,
+    })
+
+    const epB = endpointOf(sockB)
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: [epB],
+      reflexiveEndpoint: '203.0.113.5:4000',
+    })
+    mgrB.beginPunch({
+      peerNodeId: idA.nodeId,
+      peerPublicKeyHex: idA.publicKeyHex,
+      lanEndpoints: [endpointOf(sockA)],
+      reflexiveEndpoint: null,
+    })
+    await Promise.all([
+      withTimeout(readyA.promise, 1500, 'A direct ready'),
+      withTimeout(readyB.promise, 1500, 'B direct ready'),
+    ])
+
+    const directState = mgrA.peerState(idB.nodeId)
+    assert.equal(directState?.state, 'direct')
+    assert.equal(directState?.activeEndpoint, epB)
+    assert.equal(typeof directState?.recentRxAgeMs, 'number')
+
+    const ciphersBefore = mgrA.sessionCiphers(idB.nodeId)
+    assert.ok(ciphersBefore)
+    clockA.advance(5000)
+    await sleep(30)
+    const rttBefore = mgrA.sessionRttMs(idB.nodeId)
+    assert.equal(typeof rttBefore, 'number')
+
+    // Rotate reflexiveEndpoint while direct: replaces stale reflexive without dropping session/keys/RTT.
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: [epB],
+      reflexiveEndpoint: '203.0.113.5:4001',
+    })
+    assert.equal(mgrA.sessionCiphers(idB.nodeId), ciphersBefore)
+    assert.equal(mgrA.sessionRttMs(idB.nodeId), rttBefore)
+    assert.equal(mgrA.peerState(idB.nodeId)?.activeEndpoint, epB)
+    const sessionAfterRotate = mgrA.sessions.get(idB.nodeId)
+    assert.equal(sessionAfterRotate.reflexiveEndpoint, '203.0.113.5:4001')
+    assert.deepEqual(sessionAfterRotate.candidates, [epB, '203.0.113.5:4001'])
+
+    // Explicit null clears reflexiveEndpoint while preserving active endpoint even when omitted from lanEndpoints.
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: null,
+    })
+    assert.equal(mgrA.sessionCiphers(idB.nodeId), ciphersBefore)
+    assert.equal(mgrA.sessionRttMs(idB.nodeId), rttBefore)
+    assert.equal(mgrA.peerState(idB.nodeId)?.activeEndpoint, epB)
+    assert.equal(sessionAfterRotate.reflexiveEndpoint, null)
+    assert.deepEqual(sessionAfterRotate.candidates, [epB])
+  } finally {
+    mgrA.close()
+    mgrB.close()
+    try { sockA.close() } catch {}
+    try { sockB.close() } catch {}
+  }
+})
+
+test('beginPunch reserves candidate-cap slots for active endpoint and valid reflexiveEndpoint across punching and direct states', async () => {
+  const clockA = manualClock(10_000)
+  const clockB = manualClock(10_000)
+  const idA = generatePeerIdentity()
+  const idB = generatePeerIdentity()
+  const sockA = await openSocket()
+  const sockB = await openSocket()
+  const readyA = defer()
+  const readyB = defer()
+  const mgrA = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idA,
+    socket: sockA,
+    clock: clockA,
+    keepAliveMs: 5000,
+    keepAliveLostFrames: 3,
+    onDirectReady: () => readyA.resolve(true),
+  })
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idB,
+    socket: sockB,
+    clock: clockB,
+    keepAliveMs: 5000,
+    keepAliveLostFrames: 3,
+    onDirectReady: () => readyB.resolve(true),
+  })
+  try {
+    await mgrA.ready()
+    await mgrB.ready()
+
+    const lan16 = Array.from({ length: 16 }, (_, idx) => `198.51.100.${idx + 1}:41000`)
+    const epB = endpointOf(sockB)
+
+    // Initial punching session with 16 LAN endpoints + reflexiveEndpoint keeps reflexive inside the 16-slot cap.
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: lan16,
+      reflexiveEndpoint: '203.0.113.10:5000',
+    })
+    const punchingSession = mgrA.sessions.get(idB.nodeId)
+    assert.equal(punchingSession.state, 'punching')
+    assert.equal(punchingSession.candidates.length, 16)
+    assert.equal(punchingSession.reflexiveEndpoint, '203.0.113.10:5000')
+    assert.ok(
+      punchingSession.candidates.includes('203.0.113.10:5000'),
+      'initial punching candidate cap must reserve space for reflexiveEndpoint',
+    )
+
+    // Establish direct session over epB (not in lan16).
+    mgrA.dropPeer(idB.nodeId)
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: [epB],
+      reflexiveEndpoint: '203.0.113.10:5000',
+    })
+    mgrB.beginPunch({
+      peerNodeId: idA.nodeId,
+      peerPublicKeyHex: idA.publicKeyHex,
+      lanEndpoints: [endpointOf(sockA)],
+      reflexiveEndpoint: null,
+    })
+    await Promise.all([
+      withTimeout(readyA.promise, 1500, 'A direct ready'),
+      withTimeout(readyB.promise, 1500, 'B direct ready'),
+    ])
+
+    // Direct sync with 16 unrelated LAN endpoints + new reflexiveEndpoint must keep BOTH active endpoint and new reflexiveEndpoint.
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: lan16,
+      reflexiveEndpoint: '203.0.113.10:5001',
+    })
+    const directSession = mgrA.sessions.get(idB.nodeId)
+    assert.equal(directSession.state, 'direct')
+    assert.equal(directSession.candidates.length, 16)
+    assert.equal(directSession.reflexiveEndpoint, '203.0.113.10:5001')
+    assert.ok(directSession.candidates.includes(epB), 'active direct endpoint must be reserved in candidates')
+    assert.ok(directSession.candidates.includes('203.0.113.10:5001'), 'new reflexiveEndpoint must be reserved in candidates')
+
+    // Direct sync omitting reflexiveEndpoint (undefined) with 16 LAN endpoints still reserves existing reflexiveEndpoint + active endpoint.
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: lan16,
+    })
+    assert.equal(directSession.candidates.length, 16)
+    assert.equal(directSession.reflexiveEndpoint, '203.0.113.10:5001')
+    assert.ok(directSession.candidates.includes(epB), 'active direct endpoint stays reserved when reflexiveEndpoint omitted')
+    assert.ok(directSession.candidates.includes('203.0.113.10:5001'), 'preserved reflexiveEndpoint stays reserved when omitted')
+
+    // Direct sync when active endpoint is among the 16 LAN endpoints still reserves reflexiveEndpoint without duplicating active endpoint.
+    const lan16WithActive = [epB, ...lan16.slice(0, 15)]
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: lan16WithActive,
+      reflexiveEndpoint: '203.0.113.10:5002',
+    })
+    assert.equal(directSession.candidates.length, 16)
+    assert.equal(directSession.reflexiveEndpoint, '203.0.113.10:5002')
+    assert.ok(directSession.candidates.includes(epB), 'active endpoint in LAN list stays present')
+    assert.ok(directSession.candidates.includes('203.0.113.10:5002'), 'new reflexiveEndpoint stays present with 16 LAN endpoints')
+    assert.equal(new Set(directSession.candidates).size, 16, 'candidates remain deduplicated')
+  } finally {
+    mgrA.close()
+    mgrB.close()
+    try { sockA.close() } catch {}
+    try { sockB.close() } catch {}
+  }
+})
+
+test('beginPunch aligns explicit null reflexive clearing and replace vs merge candidateSyncMode across punching and direct states', async () => {
+  const clockA = manualClock(10_000)
+  const clockB = manualClock(10_000)
+  const idA = generatePeerIdentity()
+  const idB = generatePeerIdentity()
+  const sockA = await openSocket()
+  const sockB = await openSocket()
+  const readyA = defer()
+  const readyB = defer()
+  const mgrA = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idA,
+    socket: sockA,
+    clock: clockA,
+    keepAliveMs: 5000,
+    keepAliveLostFrames: 3,
+    onDirectReady: () => readyA.resolve(true),
+  })
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idB,
+    socket: sockB,
+    clock: clockB,
+    keepAliveMs: 5000,
+    keepAliveLostFrames: 3,
+    onDirectReady: () => readyB.resolve(true),
+  })
+  try {
+    await mgrA.ready()
+    await mgrB.ready()
+
+    // 1. Punching (live window): merge vs replace & explicit null clearing without rotating nonce/key.
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: ['198.51.100.1:41001'],
+      reflexiveEndpoint: '203.0.113.20:6001',
+      localNatType: 'cone',
+      peerNatType: 'symmetric',
+      peerPortDelta: 2,
+    })
+    const punching = mgrA.sessions.get(idB.nodeId)
+    const initialNonce = punching.nonce
+    const initialEph = punching.myEph.publicKeyHex
+    assert.equal(punching.state, 'punching')
+    assert.equal(punching.reflexiveEndpoint, '203.0.113.20:6001')
+    assert.deepEqual(punching.candidates, ['198.51.100.1:41001', '203.0.113.20:6001'])
+    assert.ok(punching.predictedTargets.length > 0)
+
+    // Incremental merge with omitted reflexiveEndpoint preserves existing LAN + reflexiveEndpoint and adds new LAN.
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: ['198.51.100.2:41002'],
+      candidateSyncMode: 'merge',
+      localNatType: 'cone',
+      peerNatType: 'symmetric',
+      peerPortDelta: 2,
+    })
+    assert.equal(punching.nonce, initialNonce)
+    assert.equal(punching.myEph.publicKeyHex, initialEph)
+    assert.equal(punching.reflexiveEndpoint, '203.0.113.20:6001')
+    assert.deepEqual(punching.candidates, [
+      '198.51.100.1:41001',
+      '203.0.113.20:6001',
+      '198.51.100.2:41002',
+    ])
+    assert.ok(punching.predictedTargets.length > 0, 'omitted reflexiveEndpoint keeps predicted targets active')
+
+    // Incremental merge with explicit reflexiveEndpoint: null clears stale reflexiveEndpoint & drops it from candidates while keeping LANs.
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: ['198.51.100.3:41003'],
+      reflexiveEndpoint: null,
+      candidateSyncMode: 'merge',
+      localNatType: 'cone',
+      peerNatType: 'symmetric',
+      peerPortDelta: 2,
+    })
+    assert.equal(punching.nonce, initialNonce)
+    assert.equal(punching.reflexiveEndpoint, null, 'explicit null clears stale reflexiveEndpoint while punching')
+    assert.deepEqual(punching.candidates, [
+      '198.51.100.1:41001',
+      '198.51.100.2:41002',
+      '198.51.100.3:41003',
+    ])
+    assert.deepEqual(punching.predictedTargets, [], 'explicit null clears predictedTargets while punching')
+
+    // Full-snapshot replace while punching replaces candidates with the new snapshot.
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: ['198.51.100.9:41009'],
+      reflexiveEndpoint: '203.0.113.20:6002',
+      candidateSyncMode: 'replace',
+    })
+    assert.equal(punching.nonce, initialNonce)
+    assert.equal(punching.reflexiveEndpoint, '203.0.113.20:6002')
+    assert.deepEqual(punching.candidates, ['198.51.100.9:41009', '203.0.113.20:6002'])
+
+    // 2. Punching (expired window): explicit null clear and snapshot replace apply before silent reprobe.
+    clockA.setNow(clockA.now() + 1500)
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: ['198.51.100.10:41010'],
+      reflexiveEndpoint: null,
+      candidateSyncMode: 'replace',
+    })
+    assert.equal(punching.state, 'idle')
+    assert.equal(punching.reflexiveEndpoint, null, 'expired punching branch clears stale reflexiveEndpoint on explicit null')
+    assert.deepEqual(punching.candidates, ['198.51.100.10:41010'])
+
+    // 3. Direct state: merge vs replace & explicit null clearing while preserving active endpoint.
+    const epB = endpointOf(sockB)
+    mgrA.dropPeer(idB.nodeId)
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: [epB, '198.51.100.20:42020'],
+      reflexiveEndpoint: '203.0.113.30:7001',
+    })
+    mgrB.beginPunch({
+      peerNodeId: idA.nodeId,
+      peerPublicKeyHex: idA.publicKeyHex,
+      lanEndpoints: [endpointOf(sockA)],
+      reflexiveEndpoint: null,
+    })
+    await Promise.all([
+      withTimeout(readyA.promise, 1500, 'A direct ready'),
+      withTimeout(readyB.promise, 1500, 'B direct ready'),
+    ])
+    const direct = mgrA.sessions.get(idB.nodeId)
+    assert.equal(direct.state, 'direct')
+
+    // Merge mode while direct appends new LAN and clears explicit null reflexiveEndpoint without dropping existing LANs.
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: ['198.51.100.21:42021'],
+      reflexiveEndpoint: null,
+      candidateSyncMode: 'merge',
+    })
+    assert.equal(direct.reflexiveEndpoint, null)
+    assert.deepEqual(direct.candidates, [epB, '198.51.100.20:42020', '198.51.100.21:42021'])
+
+    // Replace mode while direct replaces LAN snapshot while still preserving active epB.
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: ['198.51.100.22:42022'],
+      reflexiveEndpoint: '203.0.113.30:7002',
+      candidateSyncMode: 'replace',
+    })
+    assert.equal(direct.reflexiveEndpoint, '203.0.113.30:7002')
+    assert.deepEqual(direct.candidates, ['198.51.100.22:42022', '203.0.113.30:7002', epB])
+  } finally {
+    mgrA.close()
+    mgrB.close()
+    try { sockA.close() } catch {}
+    try { sockB.close() } catch {}
+  }
+})
+

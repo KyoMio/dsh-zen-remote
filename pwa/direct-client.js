@@ -51,6 +51,10 @@
   var dcDrainWaiters = []
   var dcPumping = false
 
+  function emptyCandidateCounts() {
+    return { host: 0, srflx: 0, prflx: 0, relay: 0, other: 0 }
+  }
+
   var stats = {
     state: 'idle',
     mode: 'road-b',
@@ -62,6 +66,8 @@
     selectedCandidatePairType: null,
     localCandidateType: null,
     remoteCandidateType: null,
+    localCandidatesByType: emptyCandidateCounts(),
+    remoteCandidatesByType: emptyCandidateCounts(),
     addIceCandidateErrors: 0,
     iceConfigFallbacks: 0,
     lastFailureReason: null,
@@ -106,7 +112,9 @@
     'revoked': true,
     'device-revoked': true,
     'session-closed': true,
-    'answer-timeout': true
+    'answer-timeout': true,
+    'upstream-invalid': true,
+    'upstream-unreachable': true
   }
 
   // Expected lifecycle transitions: they move the connection but are not
@@ -135,10 +143,14 @@
     return hasOwn(CANDIDATE_TYPES, value) ? value : 'unknown'
   }
 
+  function isAllowedFailureReason(raw) {
+    return hasOwn(FAILURE_REASONS, raw) || /^signal-\d{3}$/.test(raw)
+  }
+
   function sanitizeDiagReason(reason) {
     var raw = String(reason || '')
     if (raw === '') return ''
-    if (hasOwn(FAILURE_REASONS, raw) || hasOwn(LIFECYCLE_REASONS, raw) || hasOwn(PHASE_HINTS, raw)) return raw
+    if (isAllowedFailureReason(raw) || hasOwn(LIFECYCLE_REASONS, raw) || hasOwn(PHASE_HINTS, raw)) return raw
     return 'other'
   }
 
@@ -153,7 +165,7 @@
   function recordFailure(reason) {
     var raw = String(reason || '')
     if (raw === '' || hasOwn(LIFECYCLE_REASONS, raw)) return
-    var key = hasOwn(FAILURE_REASONS, raw) ? raw : 'other'
+    var key = isAllowedFailureReason(raw) ? raw : 'other'
     if (key.length > MAX_FAILURE_REASON_CHARS) key = 'other'
     if (!Object.prototype.hasOwnProperty.call(stats.failureCounts, key)) {
       // One slot is always reserved for 'other'.
@@ -245,6 +257,8 @@
   pwa.directStats = function () {
     return Object.assign({}, stats, {
       failureCounts: Object.assign({}, stats.failureCounts),
+      localCandidatesByType: Object.assign({}, stats.localCandidatesByType),
+      remoteCandidatesByType: Object.assign({}, stats.remoteCandidatesByType),
       state: dc ? dc.readyState : (pc ? pc.iceConnectionState : 'idle'),
       mode: mode
     })
@@ -891,6 +905,8 @@
     stats.localCandidateType = null
     stats.remoteCandidateType = null
     stats.selectedCandidatePairType = null
+    stats.localCandidatesByType = emptyCandidateCounts()
+    stats.remoteCandidatesByType = emptyCandidateCounts()
     clearIceTimers()
     emitConnectionState(restartAttempt > 0 ? 'reconnecting' : 'connecting', restartAttempt > 0 ? 'ice-restart' : 'boot')
     loadIceConfig(token, function (iceServers, stuns) {
@@ -990,9 +1006,11 @@
     var hasRemoteCandidate = false
     var onRemoteCandidateArrived = null
     peer.onicecandidate = function (ev) {
+      if (pc !== peer) return
       if (!ev || !ev.candidate || !ev.candidate.candidate) return
       localCands.push({ candidate: ev.candidate.candidate, sdpMid: ev.candidate.sdpMid })
       var candType = classifyIceCandidateType(ev.candidate)
+      stats.localCandidatesByType[candType || 'other'] += 1
       if (isRemoteIceCandidateType(candType)) {
         hasRemoteCandidate = true
         if (typeof onRemoteCandidateArrived === 'function') onRemoteCandidateArrived()
@@ -1112,6 +1130,8 @@
         if (Array.isArray(ans.candidates)) {
           ans.candidates.forEach(function (c) {
             if (c && c.candidate) {
+              var remoteType = classifyIceCandidateType(c)
+              stats.remoteCandidatesByType[remoteType || 'other'] += 1
               Promise.resolve(peer.addIceCandidate({ candidate: c.candidate, sdpMid: c.mid || '0' })).catch(function () {
                 stats.addIceCandidateErrors += 1
                 recordFailure('add-ice-candidate-error')
