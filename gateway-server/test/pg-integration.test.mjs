@@ -1813,49 +1813,109 @@ function runTestChild(mode, schema, deadlineMs) {
     'last_seen_at',
   ]);
 
+  async function schemaExists(url, schema) {
+    return withRootClient(url, async (c) => {
+      const { rows } = await c.query(
+        'SELECT 1 FROM information_schema.schemata WHERE schema_name = $1',
+        [schema],
+      );
+      return rows.length > 0;
+    });
+  }
+
+  async function createPgContractFixture(
+    seed,
+    { connectStore = (url, seedArg) => PgStore.connect(url, seedArg), onSchemaCreated } = {},
+  ) {
+    const schema = await createOwnedSchema(rawUrl);
+    const appName = `zr_contract_${randomBytes(4).toString('hex')}`;
+    let contractStore;
+    try {
+      onSchemaCreated?.(schema);
+      contractStore = await connectStore(databaseUrlFor(schema, appName), seed);
+    } catch (setupError) {
+      try {
+        await bounded('drop contract schema on setup failure', TEARDOWN_STEP_MS, dropOwnedSchema(rawUrl, schema));
+      } catch (cleanupError) {
+        throw new AggregateError(
+          [setupError, cleanupError],
+          `PG contract fixture setup failed (${setupError instanceof Error ? setupError.message : String(setupError)}) and schema ${schema} cleanup failed`,
+        );
+      }
+      throw setupError;
+    }
+    return {
+      store: contractStore,
+      cleanup: async () => {
+        try {
+          await bounded('contractStore.close', TEARDOWN_STEP_MS, contractStore.close());
+          const remaining = await countConnections(rawUrl, appName);
+          assert.equal(remaining, 0, `expected all PG connections for ${appName} to close cleanly`);
+        } finally {
+          await bounded('drop contract schema', TEARDOWN_STEP_MS, dropOwnedSchema(rawUrl, schema));
+        }
+      },
+      setRawMemberFields: async (networkId, nodeId, fields) => {
+        const entries = Object.entries(fields);
+        for (const [col] of entries) {
+          assert.ok(ALLOWED_PG_MEMBER_RAW_COLUMNS.has(col), `unexpected member column: ${col}`);
+        }
+        const assignments = entries.map(([col], idx) => `${col} = $${idx + 1}`).join(', ');
+        const params = entries.map(([, val]) => val);
+        await withRootClient(rawUrl, async (c) => {
+          await c.query(
+            `UPDATE ${schema}.network_members SET ${assignments} WHERE network_id = $${params.length + 1} AND node_id = $${params.length + 2}`,
+            [...params, networkId, nodeId],
+          );
+        });
+      },
+      assertTransactionCleanedUp: async () => {
+        const stuck = await withRootClient(rawUrl, async (c) => {
+          const { rows } = await c.query(
+            "SELECT COUNT(*)::int AS n FROM pg_stat_activity WHERE application_name = $1 AND state LIKE 'idle in transaction%'",
+            [appName],
+          );
+          return rows[0].n;
+        });
+        assert.equal(stuck, 0, `expected zero idle-in-transaction sessions for ${appName}, got ${stuck}`);
+      },
+    };
+  }
+
+  test('PgStore contract fixture drops owned schema and propagates original error when connect fails', async () => {
+    const expectedError = new Error('simulated PgStore.connect failure');
+    let createdSchema = null;
+    await assert.rejects(
+      createPgContractFixture(
+        { maxNetworksPerUser: 5, defaultMaxPeers: 8 },
+        {
+          onSchemaCreated: (schema) => {
+            createdSchema = schema;
+          },
+          connectStore: async () => {
+            assert.ok(createdSchema && createdSchema.startsWith(SCHEMA_PREFIX));
+            assert.equal(
+              await schemaExists(rawUrl, createdSchema),
+              true,
+              `expected schema ${createdSchema} to exist before connect fails`,
+            );
+            throw expectedError;
+          },
+        },
+      ),
+      (err) => err === expectedError,
+    );
+    assert.ok(createdSchema && createdSchema.startsWith(SCHEMA_PREFIX));
+    assert.equal(
+      await schemaExists(rawUrl, createdSchema),
+      false,
+      `expected failed-setup schema ${createdSchema} to be dropped`,
+    );
+  });
+
   registerStoreContractSuite(
     'PgStore',
-    async (seed) => {
-      const schema = await createOwnedSchema(rawUrl);
-      const appName = `zr_contract_${randomBytes(4).toString('hex')}`;
-      const contractStore = await PgStore.connect(databaseUrlFor(schema, appName), seed);
-      return {
-        store: contractStore,
-        cleanup: async () => {
-          try {
-            await bounded('contractStore.close', TEARDOWN_STEP_MS, contractStore.close());
-            const remaining = await countConnections(rawUrl, appName);
-            assert.equal(remaining, 0, `expected all PG connections for ${appName} to close cleanly`);
-          } finally {
-            await dropOwnedSchema(rawUrl, schema);
-          }
-        },
-        setRawMemberFields: async (networkId, nodeId, fields) => {
-          const entries = Object.entries(fields);
-          for (const [col] of entries) {
-            assert.ok(ALLOWED_PG_MEMBER_RAW_COLUMNS.has(col), `unexpected member column: ${col}`);
-          }
-          const assignments = entries.map(([col], idx) => `${col} = $${idx + 1}`).join(', ');
-          const params = entries.map(([, val]) => val);
-          await withRootClient(rawUrl, async (c) => {
-            await c.query(
-              `UPDATE ${schema}.network_members SET ${assignments} WHERE network_id = $${params.length + 1} AND node_id = $${params.length + 2}`,
-              [...params, networkId, nodeId],
-            );
-          });
-        },
-        assertTransactionCleanedUp: async () => {
-          const stuck = await withRootClient(rawUrl, async (c) => {
-            const { rows } = await c.query(
-              "SELECT COUNT(*)::int AS n FROM pg_stat_activity WHERE application_name = $1 AND state LIKE 'idle in transaction%'",
-              [appName],
-            );
-            return rows[0].n;
-          });
-          assert.equal(stuck, 0, `expected zero idle-in-transaction sessions for ${appName}, got ${stuck}`);
-        },
-      };
-    },
+    (seed) => createPgContractFixture(seed),
     { emptyMemberTextAsNull: true },
   );
 });
