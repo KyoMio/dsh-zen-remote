@@ -7690,3 +7690,164 @@ test('deterministic stop: cancels pending STUN refresh and punch scheduling so n
   assert.equal(remotePackets, packetsAfterStop, 'no further scheduled punch sends after stop()')
   assert.equal(clock.pendingCount(), 0, 'no timers re-armed after advancing clock post-stop')
 })
+
+test('lan-endpoints-update: UDP socket recovery reports new port before STUN probe without WS reconnect or duplicates', async (t) => {
+  const gateway = await startFakeWsGateway({ challenge: true })
+  t.after(() => gateway.close())
+  const stunSock = dgram.createSocket('udp4')
+  await new Promise((resolve) => stunSock.bind(0, '127.0.0.1', resolve))
+  t.after(() => { try { stunSock.close() } catch {} })
+
+  const stunPortsSeen = []
+  stunSock.on('message', (msg, rinfo) => {
+    let parsed
+    try { parsed = JSON.parse(msg.toString('utf8')) } catch { return }
+    if (parsed.type !== 'stun-probe') return
+    stunPortsSeen.push(rinfo.port)
+    stunSock.send(Buffer.from(JSON.stringify({
+      type: 'stun-reply',
+      nonce: parsed.nonce,
+      reflexiveIp: '192.0.2.10',
+      reflexivePort: rinfo.port,
+      natType: 'public',
+    })), rinfo.port, rinfo.address)
+  })
+
+  gateway.welcome = authorizedWelcome({ continuityId: CONTINUITY_ID })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-lan-update-recover-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const stateFile = path.join(dir, 'state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  const createdUdp4 = []
+  const origCreateSocket = dgram.createSocket.bind(dgram)
+  t.mock.method(dgram, 'createSocket', (opts) => {
+    const sock = origCreateSocket(opts)
+    const type = typeof opts === 'string' ? opts : opts?.type
+    if (type === 'udp4') createdUdp4.push(sock)
+    return sock
+  })
+  const clock = manualClock(1000)
+  const readNets = () => ({
+    lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    en0: [{ address: '192.0.2.10', netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: '192.0.2.10/24' }],
+  })
+
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'lan-update-recover-node',
+    networkInterfaces: readNets,
+    clock,
+    pathReportMs: 60_000,
+    stunProbeTimeoutMs: 500,
+    udpProbe: { primaryPort: stunSock.address().port },
+    punch: { enableIpv6: false },
+  })
+  t.after(() => engine.stop())
+
+  const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  assert.equal(joined.ok, true)
+  await waitFor(() => engine.status().gatewayState === 'authorized' && stunPortsSeen.length >= 1, 'initial auth + STUN')
+
+  assert.equal(createdUdp4.length, 1)
+  const firstSock = createdUdp4[0]
+  const oldPort = firstSock.address().port
+
+  const authMsg = gateway.clientMessages.find((m) => m.type === 'auth')
+  assert.ok(authMsg !== undefined)
+  assert.deepEqual(authMsg.lanEndpoints, [`192.0.2.10:${oldPort}`])
+  assert.equal(gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update').length, 0, 'no redundant update after auth')
+
+  // Trigger fatal UDP error to force PeerPunchManager to bind a replacement socket on a new port.
+  const probesBefore = stunPortsSeen.length
+  firstSock.emit('error', Object.assign(new Error('simulated socket failure'), { code: 'EBADF' }))
+
+  await waitFor(
+    () => gateway.clientMessages.some((m) => m.type === 'lan-endpoints-update') && stunPortsSeen.length > probesBefore,
+    'lan-endpoints-update and recovery STUN probe observed',
+  )
+
+  const updates = gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update')
+  assert.equal(updates.length, 1, 'exactly one lan-endpoints-update sent on recovery')
+  assert.equal(gateway.upgradeCount(), 1, 'WS remained connected without reconnecting')
+  const recoveredPort = stunPortsSeen.at(-1)
+  assert.notEqual(recoveredPort, oldPort, 'recovery bound a new UDP port')
+  assert.deepEqual(updates[0].lanEndpoints, [`192.0.2.10:${recoveredPort}`])
+
+  // Advancing addressWatch without interface changes must not resend lan-endpoints-update.
+  clock.advance(500)
+  await sleep(20)
+  assert.equal(gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update').length, 1)
+})
+
+test('lan-endpoints-update: adding a local interface while WS stays online syncs new candidates without duplicates', async (t) => {
+  const gateway = await startFakeWsGateway({ challenge: true })
+  t.after(() => gateway.close())
+
+  gateway.welcome = authorizedWelcome({ continuityId: CONTINUITY_ID })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-lan-update-nic-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const stateFile = path.join(dir, 'state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  const injectedSock = await openUdp()
+  const port = injectedSock.address().port
+  const clock = manualClock(1000)
+
+  let includeEthernet = false
+  const readNets = () => ({
+    lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    en0: [{ address: '192.0.2.10', netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: '192.0.2.10/24' }],
+    ...(includeEthernet
+      ? {
+          en1: [{ address: '198.51.100.20', netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:66', internal: false, cidr: '198.51.100.20/24' }],
+        }
+      : {}),
+  })
+
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'lan-update-nic-node',
+    udpSocket: injectedSock,
+    networkInterfaces: readNets,
+    clock,
+    pathReportMs: 60_000,
+    udpProbe: null,
+    punch: { enableIpv6: false },
+  })
+  t.after(() => engine.stop())
+
+  const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  assert.equal(joined.ok, true)
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'authorized')
+
+  // Unchanged tick must not send lan-endpoints-update.
+  clock.advance(500)
+  await sleep(20)
+  assert.equal(gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update').length, 0)
+
+  // Add Ethernet/VPN interface while keeping WS local address (127.0.0.1) intact.
+  includeEthernet = true
+  clock.advance(500)
+  await waitFor(
+    () => gateway.clientMessages.some((m) => m.type === 'lan-endpoints-update'),
+    'lan-endpoints-update sent after NIC addition',
+  )
+
+  const updates = gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update')
+  assert.equal(updates.length, 1)
+  assert.equal(gateway.upgradeCount(), 1, 'WS remained online across NIC addition')
+  assert.deepEqual(updates[0].lanEndpoints, [`192.0.2.10:${port}`, `198.51.100.20:${port}`])
+
+  // Subsequent poll with unchanged interfaces must not resend.
+  clock.advance(500)
+  await sleep(20)
+  assert.equal(gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update').length, 1)
+})
+
