@@ -122,12 +122,17 @@ content-type: application/json; charset=utf-8
 
 协作声明是插件作者对自己的接口登记；**适配器**是 zen-remote 为**不配合的第三方插件**写的内部转发模块，按目标插件的**确切版本**编写，负责把该插件请求与响应里的会话 id 在两端改写。它不是对外接口：插件作者不需要、也无法登记适配器；适配器随 zen-remote 本体分发，整块可移除（`src/adapters/` 目录删掉后，其余功能一字不改照常工作）。
 
-一个适配器声明三类信息：
+一个适配器可声明以下信息：
 
 - **路由与定位**：每条路由给 `path`（exact 或前缀匹配）、可转发的方法与体上限，以及 `locator`——会话 id 在请求里的位置（query 参数 / 前缀后的路径段 / JSON 体顶层字段）。`local: true` 的前缀（如静态资源）永远留本机，不参与改道。可选字段 `requiresSurface`（16 位十六进制表面摘要，或非空且无重复的摘要数组）标记仅存在于特定插件代次的路由：规范化前先按当前已装构建的表面摘要过滤，不匹配的路由在生成路由表与摘要之前直接丢弃，且 `requiresSurface` 本身不入路由表摘要，保证旧代次摘要与新增路由前逐位一致。
 - **远程判定**：定位到的会话 id 全是 `zr~` 虚拟 id → 远程转发；全不是（或一个都没定位到）→ 本地放行；**混合 → 503 `bad-query`**，绝不落本机。
 - **两个钩子与 `deny`（可选）**：路由级 `deny` 在定位前按当前打开会话（与仅由明确 opt-in 的钩子消费、从请求头剥离并传入的请求级 `panelHint`）做拒绝判定（如在远程会话拒绝 `open.external` 或未定位到会话的线索调用）；子客户端侧 `client.request`（拒绝或改写 JSON 体/查询，或通过 `AdapterVerdict.headerTimeoutMs` 为单次转发覆写中继等待响应头超时——该超时不进路由表摘要，取消信号仍沿请求自身中止链路）与 `client.response`（把响应里的真实会话 id 换回虚拟 id，JSON 响应缓冲上限 8 MB，超限原样直通）；主服务端侧 `server.request`（回环前拒绝或剥字段，如剥掉 `cwd`、或无条件拒绝不可桥接的线索路径）。
+- **通用线面抽取器 `surfaceExtractor`（可选）**：在 `BridgeAdapter`（`src/adapters/types.ts`）上声明 `{ entryFile, extract }`，由 `src/plugin-adapter-core.ts` 校验 `entryFile`（须为不含 `..` 或前导 `/` 的相对路径）与 `extract` 函数。宿主接线层（`src/index.ts` 的 `resolveAdapterSurfaceDigest`）按适配器声明的 `entryFile` 通用读取目标插件包目录下的入口文件源码，交给纯函数 `extract(source)` 计算 16 位十六进制线面摘要（返回 `{ ok: true, digest }` 或 `{ ok: false, reason }`）；适配器模块本身保持纯逻辑、不触碰文件系统。该字段不进入路由表线面摘要。
+- **经网关访问拒止规则 `viaGatewayRefusals` 与拒绝遥测映射 `refusalTelemetry`（可选）**：
+  - `viaGatewayRefusals`（`ViaGatewayRefusalRule[]`，含 `path` 及可选 `match` / `methods` / `status`）声明目标插件中严禁经远程网关（带 `x-zen-remote-via` 头）执行的宿主侧端点。由 `src/plugin-adapter-core.ts` 的 `collectViaGatewayRefusals` 在不依赖已装版本匹配与桥接登记的前提下静态聚合，并作为 `extraRefusals` 交给 `src/http.ts` 的 `createRemoteConnectionGuard` 统一拦截。
+  - `refusalTelemetry`（`Record<string, TelemetryErrorCode>`）把适配器专属的桥接拒绝 reason 映射到闭集遥测错误码。由 `src/plugin-adapter-core.ts` 的 `collectRefusalTelemetry` 静态收集，并在 `src/telemetry/bridge-refusal.ts` 的 `mapBridgeRefusalToTelemetryCode` 中作为 `extraMappings` 合并消费（核心规则优先于适配器附加映射）。
+  - 以上两项均为静态安全/观测声明，**均不进入路由表线面摘要**。
 
-登记规则：适配器按宿主 `pluginPackages` 服务探测目标插件的**已装版本**，版本不在适配器声明的版本清单里就不登记——唯一例外：接线层会读已装插件的 `lib/index.js`，用该插件对应的纯函数 surface 抽取器（如 `dsh-better-sidebar`）把 wire 面还原成摘要（16 位十六进制），摘要命中适配器 `surfaces` 表里的某一代，就按已装版本登记（注册摘要仍是路由表哈希，含版本号）。若适配器任意路由声明了 `requiresSurface`，则**即使已装版本在 `versions` 清单内**也必须提取并传入表面摘要：抽取缺失、失败、或（当适配器声明了 `surfaces` 白名单时）摘要不在 `surfaces` 中均**失败关闭**（直接拒绝登记，避免只留半张路由表）。上游发了 wire 不变的补丁版时 zen-remote 不用发版即可桥接；抽取失败、表不命中都按未登记版本拒绝，只会更严不会更松。登记进与协作声明同一张注册表（版本 = 已装版本，摘要 = 适配器路由表的规范化哈希），握手同一个 `plugins` 字段，整机数据的同意开关逐插件生效（默认关；适配器可显式声明 `defaultConsent?: boolean`——当前仅内置 `dsh-better-sidebar` 适配器设为 `defaultConsent: true`，未显式配置时默认开启，仍可在设置页随时关闭；设置页条目标注「由 zen-remote 适配」）。若某插件既有适配器、自己又登记了协作声明，**以插件自己的声明为准**（适配器让位，记一条日志）。
+登记规则：适配器按宿主 `pluginPackages` 服务探测目标插件的**已装版本**，版本不在适配器声明的版本清单里就不登记——唯一例外：当已装版本未列入 `versions` 时，宿主接线层通过适配器声明的通用 `surfaceExtractor`（按其 `entryFile` 读取已装插件源码并调用纯函数 `extract`）将 wire 面还原成 16 位十六进制摘要，摘要命中适配器 `surfaces` 表里的某一代，就按已装版本登记（注册摘要仍是路由表哈希，含版本号）。若适配器任意路由声明了 `requiresSurface`，则**即使已装版本在 `versions` 清单内**也必须经 `surfaceExtractor` 提取并传入表面摘要：未声明抽取器、读取/抽取失败、返回非健康结果、或（当适配器声明了 `surfaces` 白名单时）摘要不在 `surfaces` 中均**失败关闭**（直接拒绝登记，避免只留半张路由表）。上游发了 wire 不变的补丁版时 zen-remote 不用发版即可桥接；抽取失败、表不命中都按未登记版本拒绝，只会更严不会更松。登记进与协作声明同一张注册表（版本 = 已装版本，摘要 = 适配器路由表的规范化哈希），握手同一个 `plugins` 字段，整机数据的同意开关逐插件生效（默认关；适配器可显式声明 `defaultConsent?: boolean`——当前仅内置 `dsh-better-sidebar` 适配器设为 `defaultConsent: true`，未显式配置时默认开启，仍可在设置页随时关闭；设置页条目标注「由 zen-remote 适配」）。若某插件既有适配器、自己又登记了协作声明，**以插件自己的声明为准**（适配器让位，记一条日志）。
 
-2.4 起协作声明与适配器同规则——exact 与 `prefix: true` 前缀都支持，query / 路径段 / JSON 体三种定位两半共用同一套定位规则；适配器侧另外提供 `local: true` 的纯本机路由、按请求判定的 `deny` 钩子、请求/响应重写钩子以及多版本 `versions` 清单与 `surfaces` 表（协作声明一次只登记当前版本）。
+2.4 起协作声明与适配器同规则——exact 与 `prefix: true` 前缀都支持，query / 路径段 / JSON 体三种定位两半共用同一套定位规则；适配器侧另外提供 `local: true` 的纯本机路由、按请求判定的 `deny` 钩子、请求/响应重写钩子、多版本 `versions` 清单与 `surfaces`/`surfaceExtractor` 线面抽取机制，以及静态的 `viaGatewayRefusals`/`refusalTelemetry` 声明（协作声明一次只登记当前版本）。

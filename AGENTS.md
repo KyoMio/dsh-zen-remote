@@ -23,6 +23,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 | 改通道半边（反代 / 配对 / 中继协议 / 推送 / 安全边界） | `docs/remote-access.md` |
 | 改界面半边（断点 / 设置区块 / 远程部件 / 调试徽章 / 安全区） | `docs/interface.md` |
 | 查某个文件的职责与非显然注记 | `docs/codebase-map.md` |
+| 接入或维护插件桥 / 第三方插件适配器 | `docs/plugin-bridge.md` |
 | 适配第三方插件 | `docs/interface.md`「兼容插件」清单 + `src/client/styles/compat.css.ts` 现有段落 |
 | 写测试或改测试夹具 | `docs/testing.md` |
 | 改版本号、热更新纪元或发版 | `docs/release.md` |
@@ -34,7 +35,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 
 真机事故攒出来的，改相关代码前逐条对照。
 
-> 架构与产物边界由 `test/architecture-guardrails.test.cjs` 与 `scripts/check-orphan-lib.mjs` 机器强制（挂入 `pnpm verify`/`pnpm test`）：lib 死产物、tsconfig 漏网、lan-gate-server 进程边界、宿主层数猜想选择器、via 拒止墙完整性、volatile config 快照、生产站点脱敏、测试健壮性、跨平台原子写盘、活跃文档断链与源码地图覆盖——报错即含修复方案，下列散文只留机器判不了的取舍与经验。
+> 架构与产物边界由 `test/architecture-guardrails.test.cjs` 与 `scripts/check-orphan-lib.mjs` 机器强制（挂入 `pnpm verify`/`pnpm test`）：lib 死产物、tsconfig 漏网、lan-gate-server 进程边界、宿主层数猜想选择器、via 拒止墙完整性、volatile config 快照、生产站点脱敏、测试健壮性、跨平台原子写盘、活跃文档断链与源码地图覆盖、安全网卡枚举、PWA 图标与 manifest 不变量——报错即含修复方案，下列散文只留机器判不了的取舍与经验。
 
 ### 产物与构建
 
@@ -94,10 +95,11 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 | `isPlainObject` / `isRecord` / `isLoopbackOrPrivateHostname` 共享单源（`src/plain-object.ts`、`gateway-server/src/plain-object.ts`、`gateway-server/src/http/hostname.ts`），各模块不得重复定义 | `test/architecture-guardrails.test.cjs` ⑭（`pnpm test`） |
 | VAPID 热 IPC 保留本机/via 墙、托管 ICE 配置不进 `pwaBoot` 且只经 `/pwa/direct/ice` 下发、透传线路遥测走公开 API | `test/architecture-guardrails.test.cjs` ⑮（`pnpm test`） |
 | 内置默认 VAPID 接线与 PWA 提醒/WebView/iOS 文案不变量 | `test/architecture-guardrails.test.cjs` ⑯（`pnpm test`） |
-| CI 测试健壮性：禁真实 `<100ms` 微期限、禁 `closeBudgetMs < 300`、POSIX 权限位断言须守卫 `win32`、CI 默认并发 ≤4 / 本地 ≤6 | `test/architecture-guardrails.test.cjs` ⑰ + `scripts/run-tests.mjs` + `docs/testing.md`（`pnpm test`） |
+| CI 测试健壮性：禁真实 `<100ms` 微期限、禁 `closeBudgetMs < 300`、POSIX 权限位断言须守卫 `win32`、Windows CI 默认并发 ≤2 / 非 Windows CI ≤4 / 本地 ≤6 | `test/architecture-guardrails.test.cjs` ⑰ + `scripts/run-tests.mjs` + `docs/testing.md`（`pnpm test`） |
 | 跨平台原子写盘统一走 `src/fs-atomic.ts`，禁止在 `src/` 其他文件裸调 `renameSync` | `test/architecture-guardrails.test.cjs` ⑱（`pnpm test`） |
 | 活跃文档本地文件引用真实存在且未被 `.gitignore` 忽略，`docs/codebase-map.md` 覆盖全部非测试 `src/` 源码 | `test/architecture-guardrails.test.cjs` ⑲（`pnpm test`） |
 | 网卡枚举统一走 `src/network-interfaces.ts` 的 `safeNetworkInterfaces()`，禁止在 `src/` 其他文件直接或经别名调用 `node:os` 的 `networkInterfaces()`（Windows 瞬态 `ERR_SYSTEM_ERROR` 会从定时器逃逸终止宿主进程） | `test/architecture-guardrails.test.cjs` ⑳（`pnpm test`） |
+| PWA 192px `any` 与 `maskable` 图标分离、PNG 快捷方式图标、不透明 `maskable` 资产与 `lan-gate-server.cjs` 的 `APPLE_TOUCH` 常量不变量 | `test/architecture-guardrails.test.cjs` ㉑（`pnpm test`） |
 | 远程访问方法双表同步、插件适配器可插拔 | `test/intercept-core.test.cjs`、`test/adapters-pluggable.test.cjs`（`pnpm test`） |
 | 会话顶栏排版、标签和按钮查找共用 `src/client/compat/conversation-header.ts` 的 `CONVERSATION_HEADER`，提问卡片的 `header` 保留宿主样式 | `test/architecture-guardrails.test.cjs` ③、`test/native-trigger-overlay.test.cjs`（`pnpm test`） |
 | 消息顶部渐隐只由手机前台非空会话顶栏 `::after` 绘制，滚动区禁用遮罩，首页与 PWA 外壳不重复绘制 | `test/architecture-guardrails.test.cjs` ③ 扫描完整样式与 `pwa/app.css`，`test/mobile-css-contracts.test.mjs` 检查位置（`pnpm test`） |
@@ -111,5 +113,6 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 | `docs/remote-access.md` | 通道半边：反代配置、设备角色与配对、环境变量表、管理 API、中继协议、推送、安全边界 |
 | `docs/interface.md` | 界面半边：断点策略、设置区块与远程部件、调试徽章、安全区体系、兼容插件清单（含更新日志） |
 | `docs/codebase-map.md` | 逐文件职责与非显然注记 |
+| `docs/plugin-bridge.md` | 插件桥与适配器：协作声明字段表、WebSocket 路由、未桥接 503 形状与内部适配器声明/登记规则 |
 | `docs/testing.md` | 测试分层、防膨胀约定与时钟/子进程/网络测试铁律（`test/*.test.{cjs,mjs}`、`gateway-server/test/*.mjs`） |
 | `docs/release.md` | 双轨版本管理、`scripts/sync-doc-version.mjs`、`CURRENT_BASE_COMPAT_EPOCH`、发版流水线与历史踩坑 |

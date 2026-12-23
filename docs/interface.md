@@ -31,14 +31,14 @@ v1.0.0（fork 自 [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-
 
 ### 主服务端：共享部件
 
-- **标题行远程图标**（`conversation.session.header.actions`，order 25，排在官方任务入口之后）：灰色为未开启，亮色为已开启，亮色带小圆点表示此刻有桌面应用端正在查看；悬停显示剩余闲置时间；点击开关当前会话的远程，带二次确认。
+- **标题行远程图标**（`conversation.session.header.actions`，order 25，排在官方任务入口之后）：通过 `RemoteBadgeIcon`（`src/client/RemoteBadgeIcon.tsx`）叠加非颜色形状角标，避免仅靠颜色区分状态——灰色无角标（`none`）为未开启，亮色带对勾角标（`check`）为已开启，亮色带实心圆点角标（`dot`）表示此刻有桌面应用端正在查看；悬停显示剩余闲置时间；点击开关当前会话的远程，带二次确认。
 - **会话「…」菜单项**（`sidebar.workspaces.session.menu.item`，order 500，官方归档行之下、分组细线之后）：侧边栏会话行的「…」菜单里直接开启 / 关闭该会话的远程。
 - 这两组部件只在 host 角色渲染与轮询，角色判定与设置页同一套两级决策，角色切换回来时自动恢复。
 
 ### 子客户端：远程部件
 
 - **远程分组**：侧边栏在本地工作区后面按「服务端名 · 工作区名」多出几组，默认收起，里面是服务端已开启远程的会话；服务端的工作区只有其中至少一个会话开启了远程才会成组——没动过的工作区不显示成空分组，已显示过的分组里会话全部关闭后空分组留到刷新页面（DSH 界面对移除过的工作区 id 不再接受，见根 README 已知限制）；服务端离线时分组标注「（离线）」、输入禁用、后台退避重连；解配 / 吊销保留分组只换标注，这两种状态同样禁用输入、也不等自动重连（只能从设置页重新配对才恢复）；仅当换到另一台服务端才整组移除；**多服务端（2.4）**：子客户端最多同时配对 8 台主服务端，各台的分组按**配对顺序**在本地工作区后依次拼接——哪台先连上不打乱顺序；多台服务端重名时显示名按配对顺序自动编号「名称-1」「名称-2」，改名不再重名后编号自动消失；在设置页移除某台服务端时，仅该台的分组与会话从侧边栏撤下，其余服务端的分组与正在运行的流不受任何中断；
-- **标题行连接图标**（同一槽位，order 26）：每个远程会话的连接状态——在线 / 离线 / 版本有差异；点击可关闭该会话的远程（二次确认，文案写明「关闭后需要在服务端重新开启」）；
+- **标题行连接图标**（同一槽位，order 26）：每个远程会话的连接状态——同样通过 `RemoteBadgeIcon` 叠加非颜色形状角标区分在线（`dot`）、版本有差异（`warning`）与离线/已吊销/未配对（`slash`）（与共享图标共用 `dot`/`check`/`warning`/`slash`/`none` 五形）；点击可关闭该会话的远程（二次确认，文案写明「关闭后需要在服务端重新开启」）；
 - **产物下载**：产出台的卡片（`deliverables.file.actions`，order 40）、交付评审文件操作栏（`deliverables.review.file.actions`，order 40）、文档预览头（`sidebar.right.tab.document.actions`，order 40）与不可预览文档占位区（`sidebar.right.tab.document.unpreviewable`，order 40）各多一个「下载到本机」。远程会话里官方只有「预览」和「在服务端机器上打开」，产物此前无法落到子客户端磁盘——这个按钮用中继已放行的 `workspaceFiles/readBytes` 按窗口（默认 2 MiB，宿主的 `maxBytes` 更小时按 `details.limit` 自动缩小）读回字节，再由浏览器落盘；卡片上的入口从卡片自己的预览按钮 `title`（宿主 `resolveWorkspacePath` 的绝对路径）取路径，预览头与不可预览占位区直接用 owner 给的 `absolutePath`。这些入口只在虚拟 id 远端会话或手机 PWA 网关上下文（`isPwaGatewayContext` / `isViaGatewayContext`）渲染（支持系统分享与下载），本机直连会话逐像素 no-op。同一版起 Word/Excel/PPT 预览改由**服务端** LibreOffice 出 PDF（`officeToPdf/render` 登记进中继白名单，PDF 字节走 `INVOKE_BINARY_RESULT_METHODS` 标记），不再报「此功能暂不支持远程会话」。
 - **composer 横幅**（`conversation.input.dock`，order 15）：四种状态——会话被休眠或服务端关闭时显示「远程已关闭」及原因；服务端离线显示「暂时只读，恢复连接后自动可用」；令牌被吊销、解除配对也显示横幅（这两者不会自己恢复，文案指向设置页重新配对）。横幅出现的同时**输入一律禁用**，禁用走宿主自己的 composer-block 契约（`ctx.conversation.blocks.set(sessionId, { reason })`，输入框、发送钮与模型控件一起禁掉，`reason` 成为占位文案），链接恢复或组件卸载时清除，不碰宿主 DOM；
 - 面板长尾：远程会话里带会话 id 的调用自动走中继；改动摘要 / diff 是例外路径——它们不走 typert 网关而是 plain-HTTP GET，浏览器侧的 fetch 包装把带虚拟 id 的 `/api/changes.*` 请求改写到子客户端路由 `/_dsh/zen-remote/client/http/<route>` 再经中继；离线时写一律本地拒绝，`terminal/follow` 与 DSH 0.2.2+ 的 `terminal/attach` 也按写处理（附带会接管终端的输入控制权，离线放行等于悄悄抢走一条不在线连接的控制权，所以离线即拒绝）；`terminal/attach` 是双工流：拦截器不半关闭宿主的上行收件箱，把它和 mux 上行窗口一起交给中继客户端的泵（`/v1/stream-uplink`，单飞行合批、严格保序），键盘输入与 resize 在远程终端上照常生效；认不准数据来源的面板直接隐藏，而不是显示本机错误数据（清单见根 README「已知限制」）。
@@ -52,6 +52,7 @@ v1.0.0（fork 自 [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-
 
 | 部件 | 槽位 | 出现在哪些角色 |
 | --- | --- | --- |
+| 无障碍色板令牌与焦点环样式（`A11Y_TOKENS_CSS`，`src/client/styles/a11y-tokens.css.ts`） | 桌面门前 `ctx.effect` 注入 `<style>`（`--zr-*` 令牌与限定在自有选择器下的 `:focus-visible`） | 所有角色（供门外设置页、向导与远程部件复用） |
 | 插件设置区块 | `plugins.row.config` | 所有角色（内容按角色不同） |
 | 网关与配对向导（`GatewayWizard`） | 设置区块/引导触发弹窗 | 所有角色 |
 | 桌面端首设 / 官方邀请迁移药丸（`DesktopOnboardingPill`） | `sidebar.footer.action` | 桌面端（按引导/迁移条件显示） |
@@ -63,7 +64,7 @@ v1.0.0（fork 自 [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-
 | 远程工作区侧栏增强（`installRemoteWorkspaceSidebar`）与显隐同步（`installRemoteWorkspaceVisibility`） | 侧栏 DOM 增强效果（仅远程工作区行生效） | client / peer |
 | 模型分组归属标注（`installModelGroupSide`） | 模型菜单分组 DOM 效果 | client / peer |
 
-门外留下的只有这些；手机外壳本体（两级页面栈、composer 重排、手势、调试徽章）仍受门与 `<768px` 断点的双重约束，桌面 ≥1024px 逐像素 no-op 的硬约束不变。
+上述门外设置页、配对向导与远程部件统一复用客户端共享无障碍原语：`ModalDialog`（`src/client/a11y/ModalDialog.tsx`）、`useFocusTrap`（`src/client/a11y/useFocusTrap.ts`）、`FormField`（`src/client/FormField.tsx`）、`LiveRegion`（`src/client/LiveRegion.tsx`）以及复合控件键盘导航原语 `src/client/a11y/roving.tsx`，其样式与焦点环均限定在插件自有选择器下，不干扰宿主桌面端。门外留下的只有这些；手机外壳本体（两级页面栈、composer 重排、手势、调试徽章）仍受门与 `<768px` 断点的双重约束，桌面 ≥1024px 逐像素 no-op 的硬约束不变。
 
 ## 效果
 
@@ -180,7 +181,7 @@ PWA，再进来就是冷启动。插件自己的边缘手势也触发不了—�
 
 这套补偿原本止步于 1023px 断点，若上游页面在非 desktop 设备带了 `viewport-fit=cover`，**宽幅平板的独立 PWA（≥1024px：iPad 横屏、12.9/13 吋 iPad 竖屏恰好 1024、安卓平板）**会画进状态栏下方而无人买单——顶部控件被系统区压住、难以点按。现由 `misc.css.ts` 一条 `(min-width: 1024px) and (display-mode: standalone)` 双门控的规则补偿：锚点是官方 AppFrame（`[data-shell-overlay]` 的直接父层，与 `findFrame()` 同源），`border-box` + 上下两个变量。桌面浏览器（display-mode 不匹配）、桌面 App（整个样式表被 `dshDesktop` 门挡掉）与一切 `env()` 为 0 的环境构造性 no-op，≥1024px 桌面逐像素不变的硬约束不受影响；规则由 `test/mobile-css-contracts.test.mjs` 钉住。
 
-在从主屏打开的 iOS PWA 中，旧版 `black-translucent` 和 `viewport-fit=cover` 组合曾出现状态栏渐隐、底部可用高度减少约 59px 的问题。网关与客户端 `installPhoneChrome` 统一使用 `width=device-width, initial-scale=1`，并移除上述设置及冗余的 Apple 和 theme-color 元标签。
+在从主屏打开的 iOS PWA 中，旧版 `black-translucent` 和 `viewport-fit=cover` 组合曾出现状态栏渐隐、底部可用高度减少约 59px 的问题。网关与客户端 `installPhoneChrome`（`src/client/effects/phone-chrome.ts`）统一将 viewport 设为 `width=device-width, initial-scale=1`，仅移除 `black-translucent`、`viewport-fit=cover` 等旧设置（同时保留 `gesturestart` 守卫与 PWA 禁用原生双指缩放的既有行为）。在窄屏移动端（`max-width: 1023px`）若文档头缺少 `theme-color` 元标签，`installPhoneChrome` 会动态创建并挂载一枚 `meta[name="theme-color"]`，随后通过 `MutationObserver`（监听 `document.body` 的 `data-ds-dark-theme` 与 `document.documentElement` 的 `data-ds-theme-source`）及 `prefers-color-scheme` 的 `matchMedia` 实时同步 `document.body` 背景色；离开窄屏或卸载时仅清理自身创建的该标签（不移除宿主或网关已有的 `theme-color` 标签）。
 
 手机主屏与会话顶栏均使用实色背景和 `position: sticky`。主屏顶栏相对视口留出 `var(--mnav-sat)`，会话容器已由 AppFrame 留出安全区，故会话顶栏用 `top: 0`。独立 PWA 的固定背衬 `[data-mobile-nav="status-bar-cap"]` 至少高 6px，在安全区为零时也能覆盖 WebKit 距顶边 [4px](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/page/PageColorSampler.h#L42) 的 [2px 采样带](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/page/PageColorSampler.cpp#L275-L280)，不增加布局高度。
 

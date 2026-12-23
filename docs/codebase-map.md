@@ -9,7 +9,7 @@
 | `cordis.patch.yml` | 组合层，**一行** insert（`dsh-zen-remote`）；网关与推送由主入口按角色加载，不各占一行 |
 | `src/index.ts` → `lib/index.js` | 主入口（插件行 `dsh-zen-remote`）：读 `role`，host 就 `ctx.plugin()` 加载网关与推送子插件，并挂 host 路由（附件上传 / 客户端配置 / 分享导出 / 管理 / 子客户端 / 中继）；按规范化 `stateFile` 路径维护进程级引用计数共享 `PairingOAuthClient` 单例（覆盖重叠热重载）；也是 `src/adapters/` 的唯一接线点 |
 | `src/config.ts` | 配置模型：四层回退（env > 插件行 > `<DSH_HOME>/lan-gate.config.json` > 默认值）、loader 的 `Config` schema（全 volatile）、`resolveRole`（`host` / `client` / `peer`，非精确串降级 host）、`servesRole`（host+peer）/ `connectsRole`（client+peer）两个角色闸 |
-| `src/http.ts` | host 路由共用 JSON 响应封装与同源 POST 门（桌面端无 Origin 头的放行语义见 AGENTS.md 硬约束） |
+| `src/http.ts` | host 路由共用 JSON 响应封装、同源 POST 门（桌面端无 Origin 头的放行语义见 AGENTS.md 硬约束）与 `createRemoteConnectionGuard` 经网关拒止墙（消费适配器声明的 `viaGatewayRefusals` / `extraRefusals`） |
 | `src/mime-types.ts` | 纯模块零 Node 依赖：文件名 MIME 精确登记表（`mimeTypeForFileName`）、剥离 Bidi/控制符/路径分隔符与首尾点空白的 `sanitizeFileName`、RFC 6266 `buildAttachmentDisposition`（ASCII fallback + RFC 5987 `filename*`）；host 下载路由与浏览器保存/分享共用 |
 | `src/file-download.ts` | host 流式文件交接路由：`POST /_dsh/zen-remote/file-ticket`（admit + sameOriginPost + 拒虚拟会话 + 活跃/持久化会话工作区解析 + `ctx.fs.contains`/realpath 边界校验 + 仅普通文件 + 2 分钟同会话可复用有界 ticket Map）与 `GET/HEAD /_dsh/zen-remote/file-download`（ticket 校验 + TOCTOU 二次边界/规范路径核验 + 安全响应头 + Range 206/416 + 背压流式输出） |
 | `src/admin-routes.ts` | 设置页管理后端 `/_dsh/zen-remote/admin/*`：代调网关本机 API（配对 / 设备 / 测试推送）+ 共享开关；`GET /admin/shares` 走单次冷安全 `session/list`（`{ _request: {} }`）摘要优先（保留显式 `null`）与处理器实例级两级单飞 + 上限 3 FIFO 回退池，`POST` 变更即时失效在飞列表 |
@@ -39,17 +39,17 @@
 | `src/plugin-bridge.ts` | 插件桥纯逻辑（PB-1）：桥接声明校验/规范化与 16 位摘要、`zenRemote` 注册表、两端 `compareBridges`；不 import DSH、不碰 I/O |
 | `src/plugin-loopback.ts` | 插件桥回环执行器（PB-3）：本机回环 GET 插件路由，token 换 cookie（401 重换一次），cookie 只存内存；https 仅对字面 127.0.0.1 放宽证书校验 |
 | `src/plugin-route-intercept.ts` | 子客户端改道（PB-4）：包装宿主 webServer 的 `match`，声明命中的虚拟 id 走 `relay.pluginRequest`；未桥接统一 503（`x-zen-remote: unbridged`），绝不落本机插件；拒绝日志按 `${kind}:${plugin}:${reason}` 5 分钟窗口节流（首条写 `log` 并附前窗抑制数、窗口内重复走 `debug`，`recordRefusal` 计数保持逐次精确累加防洗空 `logRing`） |
-| `src/plugin-adapter-core.ts` | 适配器框架核心（PB-11 / PB-27）：路由/定位器校验、三种定位（query/路径段/JSON 体）的「远程/本地/混合」判定与双向改写、`requiresSurface` 代次门（`string \| readonly string[]`、入表前严格校验 + 有 `surfaces` 时的 fail-closed 白名单闭包，不入路由表摘要）、`AdapterVerdict.headerTimeoutMs` 逐次响应头超时覆写、摘要与让位判定；纯逻辑，框架两半只 import 这里 |
+| `src/plugin-adapter-core.ts` | 适配器框架核心（PB-11 / PB-27）：路由/定位器校验、三种定位（query/路径段/JSON 体）的「远程/本地/混合」判定与双向改写、`requiresSurface` 代次门（`string \| readonly string[]`、入表前严格校验 + 有 `surfaces` 时的 fail-closed 白名单闭包，不入路由表摘要）、通用 `surfaceExtractor` 校验（`validateSurfaceExtractor`）、静态 `viaGatewayRefusals` 与 `refusalTelemetry` 校验/聚合（`collectViaGatewayRefusals` / `collectRefusalTelemetry`）、`AdapterVerdict.headerTimeoutMs` 逐次响应头超时覆写、摘要与让位判定；纯逻辑，框架两半只 import 这里 |
 | `src/adapters/` | 适配器目录（`src/adapters/index.ts` 只导出 `ADAPTERS`，`src/adapters/types.ts` 放作者接口）——可插拔铁律见 AGENTS.md 硬约束 |
-| `src/adapters/dsh-better-sidebar/index.ts` | `dsh-better-sidebar` 适配器定义与版本白名单（0.25.0–0.36.0 等），将 `/sidebar/api` 与 `/sidebar/write` 转发到远程会话 |
-| `src/adapters/dsh-better-sidebar/methods.ts` | better-sidebar `/sidebar/api` 方法表（两版并集核对），未登记方法在远程会话一律拒绝 |
+| `src/adapters/dsh-better-sidebar/index.ts` | `dsh-better-sidebar` 适配器定义，覆盖 `0.25.0–0.36.0` 共 17 个版本，声明 `surfaceExtractor` / `viaGatewayRefusals` / `refusalTelemetry`，将 `/sidebar/api` 与 `/sidebar/write` 等路由转发到远程会话 |
+| `src/adapters/dsh-better-sidebar/methods.ts` | better-sidebar `/sidebar/api` 多版本方法表（覆盖已适配版本集合），未登记方法在远程会话一律拒绝 |
 | `src/adapters/dsh-better-sidebar/surface.ts` | better-sidebar 线面提取器：从已安装插件构建产物提取路由与方法集合并计算摘要，用于版本线面白名单 |
 | `src/client-data/plugin-bridge.ts` | 设置页纯函数（PB-5）：桥接状态 → 文案键、整机数据同意表切换；浏览器半边，不 import 主包 |
 | `src/fetch-route-intercept.ts` | 拦截第二半：包装宿主 `fetchRoutes` 的上传与导出——非图片附件经 `relay/v1/upload` 流式转服务端（超限本地拒、失败回宿主 200 失败信封）、虚拟 id 导出后台 403（形态检测、懒装重试、卸载守卫） |
 | `src/virtual-id.ts` | `zr~<serverId>~<id>` 虚拟 id 算术（纯函数零依赖；client-data 半边许可 import，先例 remote-drop / remote-status） |
 | `src/log-ring.ts` | 诊断导出内存日志环（CU-1）：上限 300 条不落盘；两分支 logWarn/logInfo 收口双写（logger + 环），生命周期事件 push 进环 |
 | `src/debug-report.ts` + `src/debug-redact.ts` | 诊断报告装配与脱敏（CU-2，纯逻辑零 DSH import）：五板块、配置按字段名挑选（秘密构造性缺席）；脱敏 URL 走哨兵摘出-还原（userinfo→`<token>@`、host→地址类型、端口 path 保留、query 长值 token 化）、家目录折叠先于 token 趟；`test/debug-report.test.mjs` 真值表钉住 |
-| `src/telemetry/schema.ts`、`src/telemetry/env.ts`、`src/telemetry/client.ts`、`src/telemetry/bridge-refusal.ts` | 默认开启、可随时关闭的闭集匿名遥测与诊断：`src/telemetry/schema.ts` 定义全部闭集枚举、按月 UTC 轮换 `installHash` 与严格 `parseTelemetryBatch`；`src/telemetry/env.ts` 解析 `ZR_TELEMETRY` / `DO_NOT_TRACK` 与固定官方源 `OFFICIAL_PAIRING_ORIGIN`；`src/telemetry/client.ts` 实现先门控再建盐、内存退订锁存 + 持久化确认再清提示状态、跨午夜保留持久化计数器仅按日重置错误预算、热开关清队列与退避定时器、15min 同键去重 + 50/day 错误上限、1 次/UTC 日心跳、最近 20 条全部出站尝试预览环（含结果态与 HTTP 状态）及离线静默丢弃 `60s..6h` 指数退避；`src/telemetry/bridge-refusal.ts` 把插件桥拒绝码映射为闭集遥测错误码 |
+| `src/telemetry/schema.ts`、`src/telemetry/env.ts`、`src/telemetry/client.ts`、`src/telemetry/bridge-refusal.ts` | 默认开启、可随时关闭的闭集匿名遥测与诊断：`src/telemetry/schema.ts` 定义全部闭集枚举、按月 UTC 轮换 `installHash` 与严格 `parseTelemetryBatch`；`src/telemetry/env.ts` 解析 `ZR_TELEMETRY` / `DO_NOT_TRACK` 与固定官方源 `OFFICIAL_PAIRING_ORIGIN`；`src/telemetry/client.ts` 实现先门控再建盐、内存退订锁存 + 持久化确认再清提示状态、跨午夜保留持久化计数器仅按日重置错误预算、热开关清队列与退避定时器、15min 同键去重 + 50/day 错误上限、1 次/UTC 日心跳、最近 20 条全部出站尝试预览环（含结果态与 HTTP 状态）及离线静默丢弃 `60s..6h` 指数退避；`src/telemetry/bridge-refusal.ts` 把插件桥拒绝码映射为闭集遥测错误码（`mapBridgeRefusalToTelemetryCode` 支持合并适配器 `extraMappings` 映射，核心规则优先） |
 | `src/merge-streams.ts` | 三条全局流/列表的本地 + 远程合并状态机（侧边栏远程分组） |
 | `src/fingerprint.ts` | DSH 接口指纹：规范化描述符 → 分组 JSON Schema 哈希，供握手比对 |
 | `src/catalog-compat.ts` | 模型目录 RPC 双端点兼容：按握手 `capabilities` 选择 `models/catalog` 或回退旧 `session/modelCatalog`，仅对明确缺端点错误回退 |
@@ -114,7 +114,7 @@
 | `gateway-server/src/web/` | Web 控制台（`gateway-server/src/web/App.tsx`、`gateway-server/src/web/main.tsx` 及组件、i18n、store、样式）；与插件客户端 UI 不同层，仅随网关构建 |
 | `pwa/manifest.json`、`pwa/sw.js`、`pwa/inject.js`、`pwa/direct-client.js`、`pwa/offline.html`、`pwa/touch-gestures.js`、`pwa/app.css`、`pwa/icons/` | 壳级 PWA 资产：manifest / service worker / 注入脚本 / 直连客户端 / 离线页 / 手势 / 壳级 CSS / 图标（CSS 分工铁律见 AGENTS.md） |
 | `test/*.test.cjs` + `test/*.test.mjs` + `test/helpers/*.cjs` + `test/helpers/*.mjs` | 主仓统一 `node:test` 测试集（分层归属与测试规范见 `docs/testing.md`） |
-| `scripts/run-tests.mjs` | 自适应并发测试运行器：按 `ZR_TEST_CONCURRENCY`（默认 `CI` 下 `min(availableParallelism(), 4)`、本地 `min(availableParallelism(), 6)`）驱动 `node --test` |
+| `scripts/run-tests.mjs` | 自适应并发测试运行器：按 `ZR_TEST_CONCURRENCY`（默认 Windows `CI` 下 `min(availableParallelism(), 2)`、非 Windows `CI` 下 `min(availableParallelism(), 4)`、本地 `min(availableParallelism(), 6)`）、`LPT_PRIORITY_FILES` 长耗时优先调度与 `DEFAULT_TEST_TIMEOUT_MS`（300 秒）单文件超时驱动 `node --test` |
 | `scripts/clean-build.mjs` | 跨平台清理 `lib/` 与 `.client-build/`（`pnpm build` 入口步骤，防止本地残留过期编译产物） |
 | `scripts/check-orphan-lib.mjs` | 本地死产物门禁：比对 `lib/` 与源码产物，拦截未清理的过期产物（挂 `pnpm verify`） |
 | `scripts/check-excuse-comments.mjs` | 注释治理门禁：借口注释、生产站点词（支持仓外词表注入）、死 `eslint-disable`、TS 抑制注释与评审过程噪音棘轮（挂 `pnpm verify`） |
