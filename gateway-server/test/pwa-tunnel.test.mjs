@@ -44,11 +44,15 @@ import {
   computePwaTunnelState,
   mergeHostedIceServers,
 } from '../dist/pwa-tunnel/routes.js';
+import {
+  isCrossOriginTunnelRequest,
+  sanitizeTunnelRequestHeaders,
+} from '../dist/pwa-tunnel/tunnel-proxy.js';
 import { PROBE_HEADER, PROBE_PATH, WildcardProbeRegistry, verifyWildcardDomain } from '../dist/pwa-tunnel/probe.js';
 import { PwaGrantStore } from '../dist/pwa-tunnel/grants.js';
 import { qrMatrix, qrPngDataUrl } from '../dist/web/qr-svg.js';
 import { LOCALES } from '../dist/web/i18n/locales.js';
-import { makeTmpDir, reserveUdpPort, waitFor } from './helpers/fixtures.mjs';
+import { makeTmpDir, waitFor } from './helpers/fixtures.mjs';
 
 const TMP_ROOT = makeTmpDir('zr-pwa-tunnel-test-');
 after(() => {
@@ -960,14 +964,15 @@ describe('Full Gateway Wildcard PWA Tunnel End-to-End', () => {
       assert.equal(notFoundRes.status, 404);
       assert.ok(notFoundRes.text.includes('Device Not Found'));
 
-      // Verify auto-assigned subdomain HTTP POST + cookie & x-zen-remote-* sanitization
+      // Verify auto-assigned subdomain same-origin HTTP POST + cookie & x-zen-remote-* sanitization
       const pwaHost = `d-${routeId}.zr.example.com`;
       const tunnelPost = await apiJson(gw.base, 'POST', '/hello?x=1', {
         headers: {
           host: pwaHost,
           cookie: 'zr_gw_session=secret-gw-cookie; lg_device=dev-token-123; theme=dark',
           'x-zen-remote-user': 'attacker-spoof',
-          origin: 'https://evil.example.org',
+          origin: `https://${pwaHost}`,
+          'sec-fetch-site': 'same-origin',
         },
         body: { ok: 'yes' },
       });
@@ -977,6 +982,42 @@ describe('Full Gateway Wildcard PWA Tunnel End-to-End', () => {
       assert.equal(tunnelPost.json.xfp, 'https');
       assert.equal(tunnelPost.json.xfh, pwaHost);
       assert.equal(tunnelPost.json.body, JSON.stringify({ ok: 'yes' }));
+
+      // Verify cross-origin & sibling-subdomain HTTP POST are blocked at the edge with 403 (never forwarded)
+      const upstreamCountBeforeBlocked = upstreamRequests.length;
+      for (const badHeaders of [
+        { host: pwaHost, origin: 'https://evil.example.org', cookie: 'lg_device=dev-token-123' },
+        {
+          host: pwaHost,
+          origin: 'https://attacker.zr.example.com',
+          'sec-fetch-site': 'same-site',
+          cookie: 'lg_device=dev-token-123',
+        },
+        { host: pwaHost, origin: 'null', cookie: 'lg_device=dev-token-123' },
+      ]) {
+        const blockedPost = await apiJson(gw.base, 'POST', '/pwa/push/toggle', {
+          headers: badHeaders,
+          body: { enabled: false },
+        });
+        assert.equal(blockedPost.status, 403, `expected 403 for origin=${badHeaders.origin}`);
+      }
+      assert.equal(upstreamRequests.length, upstreamCountBeforeBlocked, 'blocked cross-origin POSTs must not reach peer');
+
+      // Verify sibling-subdomain WebSocket Upgrade is blocked at the edge with 403 (never forwarded)
+      await assert.rejects(
+        () =>
+          connectWs(`ws://127.0.0.1:${gw.port}/ws`, {
+            rawMessages: true,
+            headers: {
+              host: pwaHost,
+              origin: 'https://attacker.zr.example.com',
+              'sec-fetch-site': 'same-site',
+              cookie: 'lg_device=ws-dev-456',
+            },
+          }),
+        /403/,
+      );
+      assert.equal(upstreamRequests.length, upstreamCountBeforeBlocked, 'blocked cross-origin WS must not reach peer');
 
       // Verify >256KiB streaming response & CREDIT backpressure
       const largeRes = await apiJson(gw.base, 'GET', '/large', {
@@ -1140,7 +1181,7 @@ describe('Full Gateway Wildcard PWA Tunnel End-to-End', () => {
         () => apiJson(gw.base, 'GET', '/large', { headers: { host: 'studio.zr.example.com' } }),
       );
       const quotaBlocked = await apiJson(gw.base, 'POST', '/check', {
-        headers: { host: 'studio.zr.example.com' },
+        headers: { host: 'studio.zr.example.com', origin: 'https://studio.zr.example.com' },
         body: { pad: 'x'.repeat(40_000) },
       });
       assert.equal(quotaBlocked.status, 503);
@@ -2225,6 +2266,18 @@ describe('Review R2-R4 Regressions: Authoritative Public URL, Dual-Port Isolatio
         };
         return [hookStates[idx], set];
       },
+      useMemo: (fn, deps) => {
+        const idx = hookIndex++;
+        const prev = hookStates[idx];
+        const changed =
+          prev === undefined || deps === undefined || !deps.every((d, i) => Object.is(d, prev.deps[i]));
+        if (changed) {
+          const value = fn();
+          hookStates[idx] = { value, deps };
+          return value;
+        }
+        return prev.value;
+      },
       useEffect: (fn, deps) => {
         const idx = hookIndex++;
         const prev = mountedEffects[idx];
@@ -2908,10 +2961,9 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
         credential: 'turn-secret',
       },
     ];
-    const altPort = await reserveUdpPort();
     const gw = await startGateway({
       port: 0,
-      udpAltPort: altPort,
+      udpAltPort: 0,
       publicUrl: undefined,
       dataDir,
       certDir,
@@ -2924,7 +2976,7 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
       relayRateKbps: 4096,
       publicStunHost: 'stun-fallback.example.com',
       iceServers,
-    });
+    }, { ephemeralUdpAltPort: true });
     try {
       const login = await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
         body: { email: 'admin@local', password: 'TestAdminPassword!2026' },
@@ -3065,5 +3117,53 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
     const capped = mergeHostedIceServers(sixteen, ['stun:edge.example.com:19393']);
     assert.equal(capped.length, 16);
     assert.deepEqual(capped[0], { urls: ['stun:edge.example.com:19393'] });
+  });
+
+  test('isCrossOriginTunnelRequest & sanitizeTunnelRequestHeaders enforce same-origin host matching', () => {
+    const host = 'victim.zr.example.com';
+    assert.equal(isCrossOriginTunnelRequest({ origin: `https://${host}`, 'sec-fetch-site': 'same-origin' }, host), false);
+    assert.equal(isCrossOriginTunnelRequest({ origin: `https://${host}:443` }, host), false);
+    assert.equal(isCrossOriginTunnelRequest({}, host), false);
+    assert.equal(isCrossOriginTunnelRequest({ origin: `https://${host}:8443` }, `${host}:8443`), false);
+    assert.equal(isCrossOriginTunnelRequest({ origin: `https://${host}` }, `${host}:8443`), true);
+    assert.equal(isCrossOriginTunnelRequest({ origin: `http://${host}` }, host), true);
+    const forwarded = sanitizeTunnelRequestHeaders(
+      { origin: `https://${host}:8443`, referer: `http://${host}:8443/chat` },
+      { clientIp: '203.0.113.5', hostHeader: `${host}:8443`, preserveUpgrade: false },
+    );
+    assert.equal(forwarded.origin, `https://${host}:8443`);
+    assert.equal(forwarded.referer, undefined);
+    assert.equal(isCrossOriginTunnelRequest({ 'sec-fetch-site': 'none' }, host), false);
+
+    assert.equal(isCrossOriginTunnelRequest({ origin: 'https://attacker.zr.example.com', 'sec-fetch-site': 'same-site' }, host), true);
+    assert.equal(isCrossOriginTunnelRequest({ origin: 'https://evil.example.org' }, host), true);
+    assert.equal(isCrossOriginTunnelRequest({ origin: 'null' }, host), true);
+    assert.equal(isCrossOriginTunnelRequest({ origin: `https://${host}/path` }, host), true);
+    assert.equal(isCrossOriginTunnelRequest({ 'sec-fetch-site': 'cross-site' }, host), true);
+    assert.equal(isCrossOriginTunnelRequest({ 'sec-fetch-site': 'same-site' }, host), true);
+
+    const crossSanitized = sanitizeTunnelRequestHeaders(
+      {
+        host,
+        origin: 'https://attacker.zr.example.com',
+        referer: 'https://attacker.zr.example.com/steal',
+        cookie: 'zr_gw_session=s1; lg_device=tok1',
+      },
+      { clientIp: '203.0.113.5', hostHeader: host, preserveUpgrade: false },
+    );
+    assert.equal(crossSanitized.origin, undefined);
+    assert.equal(crossSanitized.referer, undefined);
+    assert.equal(crossSanitized.cookie, 'lg_device=tok1');
+
+    const sameSanitized = sanitizeTunnelRequestHeaders(
+      {
+        host,
+        origin: `https://${host}`,
+        referer: `https://${host}/chat/1`,
+      },
+      { clientIp: '203.0.113.5', hostHeader: host, preserveUpgrade: false },
+    );
+    assert.equal(sameSanitized.origin, `https://${host}`);
+    assert.equal(sameSanitized.referer, `https://${host}/chat/1`);
   });
 });

@@ -8,10 +8,11 @@
 // 字数计数与超长校验提示，支持取消还原），保存经 onEditNote 回调走既有
 // PATCH /api/v1/networks/:id/members/:nodeId（App 接线；未传时只读展示）；
 // 裸 Unicode 箭头（‹ ›）统一换成 Icons.tsx 的 1.5px 细线 ChevronIcon。
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 
 import type { Locale, LocaleKey, TranslateFn } from '../i18n/locales';
 import {
+  buildTopologyLinkIndex,
   derivePeerConnRow,
   displayName,
   filterJoinedMembers,
@@ -152,9 +153,14 @@ export function DeviceDetail(props: DeviceDetailProps) {
   const confirmingRemove = ui.confirmTarget === confirmTarget;
   const noteTooLong = draftNote.length > NOTE_MAX_LENGTH;
   const noteErrorId = useId();
-  const rows = filterJoinedMembers(topology.members)
-    .filter((m) => m.nodeId !== member.nodeId)
-    .map((other) => ({ other, ...derivePeerConnRow(t, member, other, topology.links) }));
+  const linkIndex = useMemo(() => buildTopologyLinkIndex(topology.links), [topology.links]);
+  const rows = useMemo(
+    () =>
+      filterJoinedMembers(topology.members)
+        .filter((m) => m.nodeId !== member.nodeId)
+        .map((other) => ({ other, ...derivePeerConnRow(t, member, other, topology.links, linkIndex) })),
+    [t, member, topology.members, topology.links, linkIndex],
+  );
 
   const toggleConfirmRemove = (): void => {
     if (confirmingRemove) {

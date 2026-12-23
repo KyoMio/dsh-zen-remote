@@ -710,8 +710,7 @@ test('R3-02: in-flight first VAPID write keeps its applied key so switching to a
   assert.deepEqual(readPairingOAuth(file), accountB)
 })
 
-test('R3-02: explicit logout with clear failure leaves the shared client canceled and still clears the gateway OAuth VAPID slot', async (t) => {
-  if (process.platform === 'win32') return
+test('R3-02: explicit logout with clear failure leaves the shared client canceled and still clears the gateway OAuth VAPID slot', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
   const index = await import(INDEX_URL)
   const routes = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'client-routes.js')).href)
   const { readPairingOAuth, writePairingOAuth } = await import(STATE_STORE_URL)

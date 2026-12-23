@@ -104,8 +104,8 @@ interface ResolvedWorkspaceFile {
 }
 
 interface FileIdentity {
-  readonly dev: number | bigint
-  readonly ino: number | bigint
+  readonly dev: bigint
+  readonly ino: bigint
 }
 
 interface FileTicketRecord extends ResolvedWorkspaceFile {
@@ -178,15 +178,22 @@ function absoluteDirectory(value: unknown): string | undefined {
   return resolve(value)
 }
 
-function identityFromInfo(info: unknown): FileIdentity | undefined {
-  if (typeof info !== 'object' || info === null) return undefined
-  const dev = (info as { dev?: unknown }).dev
-  const ino = (info as { ino?: unknown }).ino
-  if ((typeof dev === 'number' || typeof dev === 'bigint')
-    && (typeof ino === 'number' || typeof ino === 'bigint')) {
-    return { dev, ino }
-  }
-  return undefined
+// File IDs may occupy all 64 bits on Windows. Re-read lossy service values
+// from the host and compare both sides using the same exact representation.
+function exactFileId(value: unknown): bigint | undefined {
+  if (typeof value === 'bigint') return value
+  return typeof value === 'number' && Number.isSafeInteger(value) ? BigInt(value) : undefined
+}
+
+function identityFromInfo(info: FsInfoLike): FileIdentity | undefined {
+  const dev = exactFileId(info.dev)
+  const ino = exactFileId(info.ino)
+  return dev !== undefined && ino !== undefined ? { dev, ino } : undefined
+}
+
+function fileSize(value: unknown): number | undefined {
+  const size = typeof value === 'bigint' ? Number(value) : value
+  return typeof size === 'number' && Number.isSafeInteger(size) && size >= 0 ? size : undefined
 }
 
 async function liveWorkspaceRoot(ctx: Context, live: SessionLike): Promise<string | undefined> {
@@ -309,15 +316,15 @@ async function resolveWithFs(
       if (info === undefined) throw new FileDownloadError(404, 'file-not-found', 'Workspace file does not exist')
       if (info.type !== 'file') throw new FileDownloadError(400, 'not-regular-file', 'Workspace path is not a regular file')
     } else {
-      const fallbackInfo = await stat(canonicalPath)
+      const fallbackInfo = await stat(canonicalPath, { bigint: true })
       if (!fallbackInfo.isFile()) throw new FileDownloadError(400, 'not-regular-file', 'Workspace path is not a regular file')
-      info = { type: 'file', size: fallbackInfo.size }
+      info = fallbackInfo
     }
     let identity = identityFromInfo(info)
     if (identity === undefined) {
-      let hostInfo: unknown
+      let hostInfo
       try {
-        hostInfo = await stat(canonicalPath)
+        hostInfo = await stat(canonicalPath, { bigint: true })
       } catch {
         throw new FileDownloadError(400, 'file-unavailable', 'Workspace file identity could not be inspected')
       }
@@ -329,7 +336,7 @@ async function resolveWithFs(
     return {
       canonicalRoot: resolve(canonicalRoot),
       canonicalPath: resolve(canonicalPath),
-      size: typeof info.size === 'number' && Number.isSafeInteger(info.size) && info.size >= 0 ? info.size : undefined,
+      size: fileSize(info.size),
       fileName: requestedFileName(requestedPath, canonicalPath),
       identity,
     }
@@ -357,7 +364,7 @@ async function resolveWithNodeFs(workspaceRoot: string, requestedPath: string): 
   ensureInside(canonicalRoot, canonicalPath)
   let info
   try {
-    info = await stat(canonicalPath)
+    info = await stat(canonicalPath, { bigint: true })
   } catch (error) {
     if (isMissingError(error)) throw new FileDownloadError(404, 'file-not-found', 'Workspace file does not exist')
     throw new FileDownloadError(400, 'file-unavailable', 'Workspace file could not be inspected')
@@ -370,7 +377,7 @@ async function resolveWithNodeFs(workspaceRoot: string, requestedPath: string): 
   return {
     canonicalRoot,
     canonicalPath,
-    size: info.size,
+    size: fileSize(info.size),
     fileName: requestedFileName(requestedPath, canonicalPath),
     identity,
   }
@@ -728,7 +735,7 @@ export function createFileDownloadBackend(
         await closeHandle()
         return
       }
-      const info = await handle.stat()
+      const info = await handle.stat({ bigint: true })
       if (closed) {
         await closeHandle()
         return
@@ -751,7 +758,8 @@ export function createFileDownloadBackend(
       } catch {
         throw refusePathChanged(ticket)
       }
-      const size = info.size
+      const size = fileSize(info.size)
+      if (size === undefined) throw new FileDownloadError(400, 'file-unavailable', 'Workspace file size is out of range')
       if (closed) {
         await closeHandle()
         return

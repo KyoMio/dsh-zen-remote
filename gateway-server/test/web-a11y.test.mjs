@@ -112,6 +112,10 @@ function renderDeviceDetailInRenamingState(props) {
       if (hookStates[idx] === undefined) hookStates[idx] = typeof init === 'function' ? init() : init;
       return [hookStates[idx], () => {}];
     },
+    useMemo: (fn) => {
+      hookIndex++;
+      return fn();
+    },
     useEffect: () => {
       hookIndex++;
     },
