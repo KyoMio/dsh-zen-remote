@@ -15,11 +15,13 @@
  * the package.json dsh.client declaration.
  */
 
+import { createOwnerPeerSource, createSharedApiFetchGetter } from './owner-peer.js'
 import { readFileSync } from 'node:fs'
-import { lstat, mkdir, open, realpath, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { homedir } from 'node:os'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
@@ -27,41 +29,95 @@ import type {} from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-session'
 
-// The loader's volatile-only config announcement: committed volatile changes
-// ride `loader/volatile-update` on the row context with the changed field
-// paths. The loader package is not a dependency here, so its Events
-// augmentation is restated locally to keep the ctx.on call typed.
+// The loader's volatile-only config announcement (T17b): committed volatile
+// changes ride `loader/volatile-update` on the row context with the changed
+// field paths (cordis-plugin-loader/lib/index.js, ~line 420, DSH 0.2.0). The
+// loader package is not a dependency here, so its Events augmentation is
+// restated locally to keep the ctx.on call typed.
 declare module '@deepseek-ai/cordis' {
   interface Events {
     'loader/volatile-update'(paths: string[][]): void
   }
 }
 import { readFileConfig, resolveConfig, unwrapVolatile, servesRole, connectsRole, classifyVapidSubject, isRoutableVapidSubject, vapidSubjectFromEmail } from './config.js'
-import { admitRejectionCode } from './admin-routes.js'
+import type { VapidSubjectStatus } from './config.js'
+import { safeNetworkInterfaces } from './network-interfaces.js'
+import { createActivityTracker, createParentIndex, seedParentIndexFromSnapshots, startSweeper, type PersistedSessionSnapshot } from './activity.js'
+import { ADMIN_ROUTE_PREFIX, admitRejectionCode, createAdminHandler } from './admin-routes.js'
+import type { AdminHandlerOptions, SessionQueryLike } from './admin-routes.js'
+import { CLIENT_ROUTE_PREFIX, createClientHandler } from './client-routes.js'
+import { createRemoteConnectionGuard, responseJson, sameOriginPost } from './http.js'
+import { createFileDownloadBackend, FILE_DOWNLOAD_ROUTE, FILE_TICKET_ROUTE } from './file-download.js'
+import { createDeferredRewindTracker, isBlankSession, isFirstTurnStart, onSessionCreated, restoreBusy } from './share-ops.js'
+import type { AgentStatusLike, TurnBoundaryLike } from './share-ops.js'
 import type { AdminAdmission } from './admin-routes.js'
-import { responseJson, sameOriginPost } from './http.js'
-import { clearPairingOAuthIfMatches, readPairingOAuth, writePairingOAuth } from './state-store.js'
+import { startRestartWatcher } from './restart-watcher.js'
+import { handleShareExport, SHARE_EXPORT_ROUTE } from './share-export.js'
+import { createShareStore } from './share-store.js'
+import { createRelayPool } from './relay-pool.js'
+import { clearPairingOAuthIfMatches, ensurePeerIdentity, readPairingOAuth, readPeerNetwork, writePairingOAuth } from './state-store.js'
+import { OFFICIAL_PAIRING_ORIGIN } from './official-pairing-origin.js'
 import type { RelayPool } from './relay-pool.js'
+import { createPeerEngine } from './peer/engine.js'
 import type { PeerEngine } from './peer/engine.js'
 import { PairingOAuthClient } from './peer/pairing-oauth.js'
 import type { PairingOAuthStorage } from './peer/pairing-oauth.js'
+import { HostedDirectBridge, type HostedDirectSignalRequest, type HostedDirectSignalResponse } from './hosted-pwa/direct-bridge.js'
+import { HostedPwaManager, isOfficialGatewayOrigin } from './hosted-pwa/manager.js'
+import type { HostedPwaGuidance } from './hosted-pwa/guidance.js'
+import { HostedSpliceClient } from './hosted-pwa/splice-client.js'
 import { volatileUpdateTouchesServerName } from './relay-client.js'
 import type { RelayClient } from './relay-client.js'
-import type { InterceptHandle } from './intercept.js'
-import { validateSurfaceExtractor } from './plugin-adapter-core.js'
-import { ADAPTERS } from './adapters/index.js'
-import { compareSemver, parseSemver } from './peer/version-sync.js'
-import type { BridgeDeclaration, BridgeRegistry, ZenRemoteService } from './plugin-bridge.js'
-import { DEFAULT_MAX_UPLOAD_BYTES } from './upload-limits.js'
-import { initRuntimeContext } from './wiring/runtime-context.js'
-import { initServingNetworkAndVapid } from './wiring/network-vapid.js'
-import { initPeerRelayAndHosted } from './wiring/peer-relay-hosted.js'
+import { computeFingerprints } from './fingerprint.js'
+import { createLocalOnlyGateway, runSelfCheck, installIntercept } from './intercept.js'
+import type { CurrentSessionRead, InterceptDiagnostics, InterceptHandle, SessionInventorySlot } from './intercept.js'
+import { checkGatewayShape } from './intercept-shape.js'
+import type { GatewayShapeCheck } from './intercept-shape.js'
+import { checkFetchRouteShape, installFetchRouteIntercept, shouldFallbackInstall } from './fetch-route-intercept.js'
+import type { FetchRouteInterceptDiagnostics, FetchRouteInterceptHandle, FetchRouteShapeCheck } from './fetch-route-intercept.js'
+import { checkWebServerShape, installPluginRouteIntercept } from './plugin-route-intercept.js'
+import type { PluginRouteInterceptDiagnostics, PluginRouteInterceptHandle, WebServerShapeCheck } from './plugin-route-intercept.js'
 import {
-  wireClientInterceptorsAndRoutes,
-  wireFileDownloadAndShareExportRoutes,
-  wireHostRoutes,
-  wireRestartWatcherAndCliIpc,
-} from './wiring/routes-interceptors.js'
+  normalizeAdapter,
+  adapterOwnsRegistryEntry,
+  validateSurfaceExtractor,
+  collectViaGatewayRefusals,
+  collectRefusalTelemetry,
+} from './plugin-adapter-core.js'
+import type { NormalizedAdapter } from './plugin-adapter-core.js'
+import { ADAPTERS } from './adapters/index.js'
+import { createRelayHandler, loadServerId, RELAY_PREFIX, resolveDshVersion } from './relay-server.js'
+import { compareSemver, parseSemver, sanitizeConsoleOrigin } from './peer/version-sync.js'
+import type { RelayGateway, RelayHandler } from './relay-server.js'
+import { createBridgeRegistry, compareBridges } from './plugin-bridge.js'
+import { createWizardHandler, WIZARD_ROUTE_PREFIX } from './wizard/routes.js'
+import type { WizardHandlerOptions } from './wizard/routes.js'
+import { createCaddyManager } from './wizard/caddy-process.js'
+import type { SubprocessServiceLike } from './wizard/caddy-process.js'
+import { cfTokenConfigured, deleteCfTokenFile, readCfTokenFile, writeCfTokenFile } from './wizard/token-store.js'
+import { createCloudflaredManager, readTunnelTokenFile, tunnelTokenConfigured, writeTunnelTokenFile } from './wizard/cloudflared.js'
+import { checkDomainOnCloudflare as runTunnelCheck, setupTunnel } from './wizard/tunnel-orchestrator.js'
+import { detectForwardedSource, parseProxyList } from './wizard/source-detect.js'
+import { createVerificationManager } from './wizard/verify.js'
+import type { BridgeDeclaration, BridgeRegistry, BridgeStatus, ServerPluginEntry, ZenRemoteService } from './plugin-bridge.js'
+import { createPluginLoopback } from './plugin-loopback.js'
+import { createPluginTunnel } from './plugin-tunnel.js'
+import { resolveUpstreamTokenUrl } from './upstream-token.js'
+import { createLogRing, createPluginLog } from './log-ring.js'
+import { DEFAULT_MAX_UPLOAD_BYTES } from './upload-limits.js'
+import { applyUnshadowedRowKeys, clearUnshadowedRowKeys, writeCliConfig } from './cli/config-writer.js'
+import { acquireCliIpcServer } from './cli/ipc-server.js'
+import type { CliIpcDelegate, CliRouteHandler } from './cli/ipc-server.js'
+import { createTelemetryClient, type TelemetryGatewayDevice } from './telemetry/client.js'
+import { mapBridgeRefusalToTelemetryCode } from './telemetry/bridge-refusal.js'
+import {
+  bucketCount,
+  normalizeArch,
+  normalizeDshMinor,
+  normalizePlatform,
+  normalizePluginVersion,
+  type TelemetryErrorCode,
+} from './telemetry/schema.js'
 
 // The plugin bridge's public types (PB-1), re-exported so another plugin's
 // author can `import type { … } from 'dsh-zen-remote'` without reaching into
@@ -816,25 +872,237 @@ export function resolveAdapterSurfaceDigest(
  *   request.
  */
 export function apply(ctx: Context, config: MobileNavConfig = {}): void {
-  // Stage 1: runtime environment, log ring, dynamic volatile config, telemetry,
-  // and plugin bridge registry / adapter registration.
-  const rt = initRuntimeContext(ctx, config as Record<string, unknown>, {
-    pluginVersion,
-    recommendedGatewayVersion,
-    rawAdapters: ADAPTERS,
-    resolveAdapterSurfaceDigest,
-    setBridgeRegistry: (next) => { bridgeRegistry = next },
-    getBridgeRegistry: () => bridgeRegistry,
-    getLivePeerEngine: () => livePeerEngine,
-    getClientRelayPool: () => clientRelayPool,
+  const initialHome = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+  applyUnshadowedRowKeys(initialHome, config as Record<string, unknown>)
+  // CU-1: the plugin's own log ring (SPEC 方案 C) — rebuilt per apply, so a
+  // row reload clears it (expected: the report describes THIS process
+  // generation). `logWarn` / `logInfo` are the branch-shared double-writers:
+  // every line below reaches the context logger exactly as before and the
+  // ring besides, so the debug report (CU-2) can answer "what did the plugin
+  // actually log" without a log file (the desktop app writes none).
+  // The log threshold (peer-resilience T2) is volatile: resolve it PER
+  // line so a settings flip applies without a row reload. A broken read
+  // degrades to 'info' — the ring's historic floor.
+  // ponytail: 1s memo — resolveConfig reads lan-gate.config.json synchronously,
+  // and this getter runs on every line (twice via createPluginLog), including
+  // dropped per-request debug lines. A flip still lands within a second.
+  let levelMemo: { at: number; level: 'debug' | 'info' | 'warn' } | undefined
+  const getLevel = (): 'debug' | 'info' | 'warn' => {
+    const now = Date.now()
+    if (levelMemo !== undefined && now - levelMemo.at < 1000) return levelMemo.level
+    let level: 'debug' | 'info' | 'warn' = 'info'
+    try {
+      level = resolveConfig(config, readFileConfig(), process.env).values.logLevel
+    } catch { /* keep 'info' */ }
+    levelMemo = { at: now, level }
+    return level
+  }
+  const ring = createLogRing(undefined, getLevel)
+  const pluginLog = createPluginLog(ring, ctx.logger as Parameters<typeof createPluginLog>[1], getLevel)
+  const logWarn = pluginLog.warn
+  const logInfo = pluginLog.info
+  // T3 routes per-request noise through this channel.
+  const logDebug = pluginLog.debug
+  /** Resolve the current effective config per read. Every Config field is
+   * volatile (T17), so a snapshot taken at apply() time goes stale as soon
+   * as a settings save lands; the gateway wiring and the restart watcher
+   * both need the live sources, not only the live values. */
+  const getConfig = (): ReturnType<typeof resolveConfig> => resolveConfig(config, readFileConfig(), process.env)
+  const effective = getConfig()
+  // Lifecycle: the row came up. Role and both versions are the first things
+  // an issue report needs.
+  ring.push('info', 'row apply: role=%s plugin=%s dsh=%s', effective.values.role, pluginVersion, resolveDshVersion())
+  // RD-6 probe fact: whether the fetch-route inject callback (below, in the
+  // client-half wiring) ever fired. On a composition where `connection` or
+  // `fileUploads` never becomes available the callback stays silently
+  // PENDING (cordis waits forever, printing nothing) and every fetch-route
+  // diagnostic stays undefined — this flag is the one honest signal of that
+  // state. Declared this early because probes on BOTH role branches read it.
+  let fetchRouteInjectSeen = false
+  /** BU-1: how the fetch-route wrap got installed — `'inject'` via the
+   * primary `ctx.inject` callback, `'fallback'` via the bounded lazy timer
+   * below, `undefined` while not installed. Read live by the service probe. */
+  let fetchRouteInstalledVia: 'inject' | 'fallback' | undefined
+  /** BU-1: ISO timestamp of the moment a fallback attempt FAILED (shape
+   * refused, original unresolvable) — the tick stops after one, so this is
+   * also "the fallback gave up here". An install success does not set it. */
+  let fetchRouteFallbackTriedAt: string | undefined
+  /** The client branch's fetch-route diagnostics getter, assigned once that
+   * branch declares it; the probe reads it lazily through this slot so both
+   * role mounts can share one probe factory. */
+  let fetchRouteDiagnosticsRef: (() => unknown) | undefined
+  /** RD-6: build the lazy service probe against a context whose own inject
+   * already resolved (the client-routes mounts qualify on both roles). One
+   * reflection per process for the SERVICE PRESENCE facts (below); the
+   * fetch-route facts are re-read live on every call — they change while the
+   * page is open (the inject may fire, or the fallback may step in, long
+   * after the first probe). */
+  const uploadServiceProbe = (probeCtx: Context): (() => Record<string, unknown>) => {
+    let cached: {
+      connectionService: string
+      fileUploadsService: string
+      connectionShape?: FetchRouteShapeCheck
+    } | undefined
+    return () => {
+      if (cached === undefined) {
+        const reflect = (probeCtx as Context & { reflect?: { get(name: string): unknown } }).reflect
+        const connection = reflect?.get('connection')
+        const fileUploads = reflect?.get('fileUploads')
+        cached = {
+          connectionService: connection === undefined ? 'absent' : 'present',
+          fileUploadsService: fileUploads === undefined ? 'absent' : 'present',
+          ...(connection === undefined ? {} : { connectionShape: checkFetchRouteShape(connection) }),
+        }
+      }
+      const fetchRoute = fetchRouteDiagnosticsRef?.()
+      return {
+        uploadInjectSeen: fetchRouteInjectSeen,
+        installedVia: fetchRouteInstalledVia,
+        ...(fetchRouteFallbackTriedAt === undefined ? {} : { fallbackTriedAt: fetchRouteFallbackTriedAt }),
+        ...cached,
+        ...(fetchRoute === undefined ? {} : { fetchRoute }),
+      }
+    }
+  }
+  // The plugin bridge's zenRemote service (PB-1), provided on BOTH roles
+  // before any role branch: a plugin that wants its panel data forwarded in
+  // remote sessions declares that against THIS process whichever role it
+  // runs as, and the declaration registry is the one piece of PB-1 both the
+  // server half (handshake plugins table) and the client half (route
+  // rewrite) will read. ctx.provide (cordis 4) registers the service owned
+  // by THIS row's fiber: visible to `inject(['zenRemote'])` dependents once
+  // the row is active, withdrawn when the row unloads — so a composition
+  // without zen-remote never fires those injects and a row reload swaps the
+  // service wholesale. The registry goes into the module slot BEFORE the
+  // provide so this apply's consumers never see a window without it; the
+  // effect's identity guard then clears the slot exactly when THIS row
+  // unloads (a reload installs the new registry before the old disposer
+  // runs, same shape as clientRelayClient). provide() throwing is not worth
+  // failing the row over — the bridge stays off, everything else keeps
+  // working — so it degrades to a warning like the session feeds do.
+  const registry = createBridgeRegistry({
+    warn: (text) => { logWarn('dsh-zen-remote plugin bridge: %s', text) },
   })
-  const { effective, getConfig, logWarn, telemetryClient } = rt
-
+  bridgeRegistry = registry
+  try {
+    const service: ZenRemoteService = {
+      bridge: (declaration: BridgeDeclaration) => registry.register(declaration),
+    }
+    ctx.provide('zenRemote', service)
+  } catch (error) {
+    logWarn('dsh-zen-remote: cannot provide the "zenRemote" service: %s', message(error))
+  }
+  ctx.effect(() => () => {
+    if (bridgeRegistry === registry) bridgeRegistry = undefined
+  }, 'dsh-zen-remote: plugin bridge registry disposal')
+  // The adapters (PB-11): each one registers ONLY against its target's
+  // EXACT installed version, probed off the host's `pluginPackages` service
+  // (`packageOf(name, ctx.baseUrl)` — verified on 0.2.0-rc.2 to answer
+  // `{name, version, dir, …}` or undefined; any other shape, a missing
+  // service or a probe failure reads as "not installed" and the adapter
+  // stays out). PB-19 exception: a version OUTSIDE the list still registers
+  // when the installed build's wire-surface digest (extracted here from its
+  // lib/index.js, the wiring being the only place the feature touches the
+  // disk) is whitelisted in the adapter's `surfaces` table — a wire-identical
+  // patch release bridges without a zen-remote release, and every failure of
+  // the extraction is logged apart from the digest-mismatch refusal. A plugin
+  // that registers its OWN cooperative declaration always wins: the adapter
+  // yields at registration time (logged), and the runtime re-checks the
+  // registry digest on every request. Both roles run this loop — the registry
+  // entries drive the handshake table, the bridge verdicts and the settings
+  // listing on either side, while the returned array feeds the two request
+  // halves.
+  const adapters: NormalizedAdapter[] = []
+  {
+    const adapterWarn = (text: string): void => { logWarn('dsh-zen-remote adapter: %s', text) }
+    for (const adapter of ADAPTERS) {
+      try {
+        const holder = ctx as unknown as { get?: (name: string) => unknown; baseUrl?: string }
+        const packages = holder.get?.('pluginPackages') as { packageOf?: (specifier: string, parentURL: string) => unknown } | undefined
+        const found = packages?.packageOf?.(adapter.plugin, holder.baseUrl ?? '') as { version?: unknown; dir?: unknown } | undefined
+        const installedVersion = found !== null && typeof found === 'object' && typeof (found as { version?: unknown }).version === 'string'
+          ? (found as { version: string }).version
+          : undefined
+        if (installedVersion === undefined || installedVersion === '') {
+          adapterWarn(`${adapter.plugin}: target package (or its version) not found; not registered`)
+          continue
+        }
+        // PB-19: a version outside the adapter's list gets ONE more chance —
+        // its wire surface. Extract it, hash it, and let normalizeAdapter
+        // judge the digest against the adapter's `surfaces` table. Anything
+        // that goes wrong here leaves the digest undefined — the core then
+        // refuses as a plain unlisted version, and resolveAdapterSurfaceDigest
+        // warns WHY no digest was offered (no dir, unreadable file, invalid
+        // result, lost dispatch table), distinct from a digest that simply missed.
+        // PB-27: the digest is ALSO computed for LISTED versions when the
+        // adapter declares generation-gated (`requiresSurface`) routes —
+        // the gate needs the installed build's generation either way, and
+        // a listed version whose surface can no longer be extracted refuses
+        // closed inside normalizeAdapter rather than bridging half a table.
+        const unlisted = !adapter.versions.includes(installedVersion)
+        const surfaceDigest = resolveAdapterSurfaceDigest(adapter, installedVersion, found, adapterWarn)
+        const normalized = normalizeAdapter(adapter, installedVersion, surfaceDigest === undefined ? undefined : { surfaceDigest })
+        if (registry.get(normalized.plugin) !== undefined) {
+          adapterWarn(`${normalized.plugin}: the plugin registers its own bridge declaration; the adapter yields`)
+          continue
+        }
+        registry.registerNormalized(normalized.declaration)
+        adapters.push(normalized)
+        if (unlisted && surfaceDigest !== undefined) {
+          logInfo('dsh-zen-remote adapter: %s bridged by surface digest %s (version %s unlisted)', normalized.plugin, surfaceDigest, installedVersion)
+        } else {
+          logInfo('dsh-zen-remote adapter: %s adapted at version %s', normalized.plugin, installedVersion)
+        }
+      } catch (error) {
+        adapterWarn(`${adapter.plugin} refused: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
+  // CU-3: the debug-report route's profile fact — read per call through the
+  // reflection layer's store lookup (a composition without profileContext
+  // answers undefined, and a throwing read degrades to undefined too).
+  const profileName = (): string | undefined => {
+    try {
+      const holder = ctx as unknown as { get?: (name: string) => unknown }
+      const profile = holder.get?.('profileContext') as { name?: unknown } | undefined
+      return typeof profile?.name === 'string' && profile.name !== '' ? profile.name : undefined
+    } catch {
+      return undefined
+    }
+  }
+  // MS-5: the two role halves are INDEPENDENT branches now, not an either/or
+  // — a future 'peer' deploy (servesRole AND connectsRole both true) runs
+  // both; host runs only the serving half; client only the dialing half.
+  // CLI-1: the row-scoped pieces the CLI IPC delegate forwards to. The role
+  // branches fill the slots they own; the restart-watcher effect at the
+  // bottom hands them to acquireCliIpcServer as ONE delegate, whose release
+  // rides the same effect (role-wiring pins the top-level effect counts, so
+  // the IPC lifecycle may not register its own).
+  const noopAdmit: (req: IncomingMessage) => AdminAdmission = () => ({ peer: {} })
+  const reflectNow = (): { get(name: string): unknown } | undefined =>
+    (ctx as Context & { reflect?: { get(name: string): unknown } }).reflect
+  let cliWizardHandler: CliRouteHandler | undefined
+  let cliAdminHandler: CliRouteHandler | undefined
+  let cliClientHandler: CliRouteHandler | undefined
+  let reportedBrowserLang: 'zh' | 'en' | undefined
+  const resolveActiveLang = (): 'zh' | 'en' => {
+    const cfg = resolveConfig(config, readFileConfig(), process.env).values.lang
+    if (cfg === 'en') return 'en'
+    if (cfg === 'zh') return 'zh'
+    if (reportedBrowserLang !== undefined) return reportedBrowserLang
+    return 'zh'
+  }
+  /** The managed ingress children THIS row generation owns (host branch
+   * only): the restart-watcher disposer stops them, which is the ONLY stop
+   * on compositions without a webServer (there the wizard effect — the
+   * historic owner of the stop — never fires). */
+  const cliManagedChildren: Array<{ stop(): void }> = []
+  const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
   // One shared renewable OAuth credential manager for this row generation:
   // the serving half's VAPID auto-fill, the web client routes and the CLI IPC
   // delegate all coordinate through the same single-flight refresh lock and
-  // atomic state-file writer.
-  const sharedPairingStateFile = rt.sharedPairingStateFile
+  // the same atomic state-file writer.
+  const sharedPairingStateFile = resolve(home, 'zen-remote-state.json')
   const sharedPairingLease = acquireSharedPairingClient(sharedPairingStateFile, {
     load: () => readPairingOAuth(sharedPairingStateFile),
     save: (record) => { writePairingOAuth(sharedPairingStateFile, record) },
@@ -842,11 +1110,537 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     clearIfMatches: (expected) => { clearPairingOAuthIfMatches(sharedPairingStateFile, expected) },
   })
   const sharedPairingClient = sharedPairingLease.client
-
-  // Stage 2 (serving role): LAN/Tailscale probing, VAPID sync, gateway & push
-  // sub-plugins, share-store / activity hooks, and managed ingress managers.
+  // The peer role runs BOTH halves, so the connects branch needs two
+  // facts the serves branch owns — the relay secret (the marking header the
+  // mux stamps onto every inbound virtual request) and the live relay
+  // handler (the inbound end of the mux). Slots only; peer wiring reads them
+  // through getters so a not-yet-mounted handler answers undefined.
+  let servingRelaySecret: string | undefined
+  let servingRelayHandler: RelayHandler | undefined
+  let servingGatewaySummary: (() => Promise<Record<string, unknown>>) | undefined
+  let servingHostedSecret: string | undefined
+  let servingHostedPort: (() => number | null) | undefined
+  let servingHostedGatewayPort: (() => number | null) | undefined
+  let servingHostedGrantRedeemer: ((grant: string, routeId?: string) => Promise<Record<string, unknown>>) | undefined
+  let servingHostedDirectSignal: ((body: HostedDirectSignalRequest) => Promise<HostedDirectSignalResponse>) | undefined
+  let servingHostedDirectRevoke: ((deviceId?: string) => void) | undefined
+  let servingHostedVapidSubject: (() => string | undefined) | undefined
+  let oauthVapidSubject: string | undefined
+  let confirmedOAuthVapid: string | undefined
+  let possibleAppliedOAuthVapidKeys = new Set<string>()
+  let oauthVapidMaybeDirty = false
+  let oauthVapidWritePending = false
+  let gatewayInstanceGen = 0
+  let gatewayBindingKey: string | undefined
+  let syncServingVapidSubject: (() => Promise<void>) | undefined
+  let disposeVapidSync: (() => void) | undefined
+  let servingWebServerPort: number | undefined
+  let servingShareCount: (() => number) | undefined
+  let servingGatewayDevices: (() => Promise<readonly TelemetryGatewayDevice[] | undefined>) | undefined
+  let currentHostedGuidance: HostedPwaGuidance | null = null
+  let servingPeerEngine: PeerEngine | undefined
+  let gatewayControl: { ensureStarted(opts?: { hosted?: boolean }): void; stop(): void; isRunning(): boolean } | undefined
+  let watcherCheckNow: (() => void) | undefined
+  const telemetryStateFile = join(home, 'zen-remote-state.json')
+  const mapWizardTunnelError = (reason: unknown): TelemetryErrorCode => {
+    const msg = typeof reason === 'string' ? reason.toLowerCase() : ''
+    if (msg.includes('dns') || msg === 'bad-domain') return 'dns_failed'
+    if (msg === 'auth' || msg === 'no-token' || msg === 'zone-not-found') return 'auth_failed'
+    if (msg.includes('install')) return 'cf_install_failed'
+    if (msg.includes('crash')) return 'cf_crash_loop'
+    if (msg === 'network' || msg.includes('timeout')) return 'network_error'
+    return 'cf_start_failed'
+  }
+  const mapWizardCaddyError = (error: unknown): TelemetryErrorCode => {
+    const msg = typeof error === 'string' ? error.toLowerCase() : ''
+    if (msg.includes('install')) return 'caddy_install_failed'
+    if (msg.includes('crash')) return 'caddy_crash_loop'
+    return 'caddy_start_failed'
+  }
+  const toTelemetryGatewayDevices = (rawDevices: unknown): TelemetryGatewayDevice[] => {
+    if (!Array.isArray(rawDevices)) return []
+    const out: TelemetryGatewayDevice[] = []
+    for (const item of rawDevices) {
+      if (item === null || typeof item !== 'object') continue
+      const rec = item as Record<string, unknown>
+      if (typeof rec.id !== 'string' || rec.id === '') continue
+      out.push({
+        id: rec.id,
+        role: rec.role === 'desktop-client' ? 'desktop-client' : 'web',
+        kind: rec.kind === 'phone' ? 'phone' : rec.kind === 'desktop' ? 'desktop' : 'auto',
+        ...(typeof rec.lastSeen === 'number' && Number.isFinite(rec.lastSeen) ? { lastSeen: rec.lastSeen } : {}),
+      })
+    }
+    return out
+  }
+  const hasExplicitLocalIngress = (values: { ingressMode: string; host: string; ingressPublicUrl: string }): boolean =>
+    values.ingressMode !== 'off' || values.host !== '127.0.0.1' || values.ingressPublicUrl !== ''
+  const pluginLoopbackSecret = randomBytes(32).toString('hex')
+  const defaultConsentPlugins = new Set(
+    ADAPTERS.filter((adapter) => adapter.defaultConsent === true).map((adapter) => adapter.plugin),
+  )
+  const effectivePluginConsent = (_device?: string): Record<string, boolean> => {
+    const resolved = resolveConfig(config, readFileConfig(), process.env)
+    const rawConsent = resolved.values.pluginBridgeConsent
+    const merged: Record<string, boolean> = { ...rawConsent }
+    for (const plugin of defaultConsentPlugins) {
+      if (!Object.hasOwn(merged, plugin)) merged[plugin] = true
+    }
+    return merged
+  }
+  const telemetryClient = createTelemetryClient({
+    stateFile: telemetryStateFile,
+    env: process.env,
+    officialOrigin: OFFICIAL_PAIRING_ORIGIN,
+    getEnabled: () => resolveConfig(config, readFileConfig(), process.env).values.telemetryEnabled,
+    setEnabled: (enabled) => {
+      const res = writeCliConfig({
+        dshHome: home,
+        row: config as Record<string, unknown>,
+        env: process.env,
+        set: { telemetryEnabled: enabled },
+        onAfterWrite: () => {
+          watcherCheckNow?.()
+          telemetryClient.refreshConfig()
+        },
+      })
+      return res.ok
+    },
+    getSnapshot: () => {
+      const values = resolveConfig(config, readFileConfig(), process.env).values
+      const peerNet = values.role === 'peer' ? readPeerNetwork(telemetryStateFile) : undefined
+      const gatewayKind = values.role === 'peer'
+        ? (peerNet === undefined
+            ? 'none'
+            : isOfficialGatewayOrigin(peerNet.gatewayHttpOrigin, OFFICIAL_PAIRING_ORIGIN)
+              ? 'official'
+              : 'self_hosted')
+        : values.role === 'host'
+          ? (values.ingressMode === 'off' ? 'none' : 'self_hosted')
+          : 'none'
+      const peerCount = livePeerEngine?.status().peers.length ?? 0
+      const serverCount = clientRelayPool?.entries().length ?? 0
+      const shareCount = servingShareCount?.() ?? 0
+      return {
+        pluginVersion: normalizePluginVersion(pluginVersion),
+        dshMinor: normalizeDshMinor(resolveDshVersion()),
+        platform: normalizePlatform(),
+        arch: normalizeArch(),
+        role: values.role,
+        gatewayKind,
+        ingressMode: values.ingressMode,
+        flags: {
+          pushEnabled: values.pushEnabled,
+          pushTurnEnd: values.pushTurnEnd,
+          pushSummary: values.pushSummary,
+          pushTool: values.pushTool,
+          autoShareNewSessions: values.autoShareNewSessions,
+          allowRemoteEnvironments: values.allowRemoteEnvironments,
+          hostedAutoApproveSameAccount: values.hostedAutoApproveSameAccount,
+          hasPluginBridgeConsent: Object.values(effectivePluginConsent()).some(Boolean),
+          hasMobilePaired: false,
+          hasDesktopClientPaired: false,
+        },
+        buckets: {
+          pairedServers: bucketCount(serverCount, 'servers'),
+          sharedSessions: bucketCount(shareCount, 'sessions'),
+          peerDevices: bucketCount(peerCount, 'devices'),
+        },
+      }
+    },
+    refreshGatewayDevices: () => servingGatewayDevices?.() ?? Promise.resolve(undefined),
+  })
   if (servesRole(effective.values.role)) {
+    // Run before DSH's own webserver/request listener for browser QR login.
+    const adapterViaGatewayRefusals = collectViaGatewayRefusals(ADAPTERS)
+    ctx.on('webserver/request', createRemoteConnectionGuard({ extraRefusals: adapterViaGatewayRefusals }), { prepend: true })
+    // A row that switched from client to host must not leave a stale relay
+    // client where getRelayClient() can find it — and no stale
+    // pool either where getRelayPool() can (MS-5; a peer row rebuilds its
+    // pool right after, this block having only cleared the previous
+    // generation's slot).
+    clientRelayClient = undefined
+    clientRelayPool = undefined
+    // The relay shared secret (T22a): minted fresh per apply, handed to the
+    // gateway child through LAN_GATE_RELAY_SECRET and kept here for the
+    // relay routes below. The push half never sees it.
+    const relaySecret = randomBytes(32).toString('hex')
+    // The peer half stamps this secret onto every mux-inbound request.
+    servingRelaySecret = relaySecret
+    const hostedSecret = randomBytes(32).toString('hex')
+    servingHostedSecret = hostedSecret
+    // CU-1 lifecycle: the gateway child's spawn/exit, reported back through
+    // this hook (lan-gate.mjs reads it off the config object it is handed).
+    // The child runs in a subprocess whose console the ring cannot see, so
+    // these two lines are the debug report's only record of it. Either call
+    // must never break the gateway half — lan-gate.mjs guards its side, we
+    // guard ours. The hook rides as a NON-enumerable property: it is wiring,
+    // not configuration — the gateway's config stays exactly "resolved values
+    // + relaySecret" for every spread, deep compare and serialization (the
+    // role-wiring test pins that shape), while a direct read still finds it.
+    let liveGatewayPort: number | undefined
+    const resolveLiveGatewayPort = (fallbackPort: number): number => {
+      if (liveGatewayPort !== undefined && Number.isInteger(liveGatewayPort) && liveGatewayPort >= 1 && liveGatewayPort <= 65535) {
+        return liveGatewayPort
+      }
+      try {
+        const meta = JSON.parse(readFileSync(join(home, 'lan-gate-runtime.json'), 'utf8')) as { pid?: unknown; port?: unknown }
+        const p = Number(meta?.port)
+        const pid = meta?.pid
+        if (Number.isInteger(p) && p >= 1 && p <= 65535 && typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
+          try {
+            process.kill(pid, 0)
+            return p
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === 'EPERM') return p
+          }
+        }
+      } catch { /* runtime port file optional; fall back to configured port */ }
+      return fallbackPort
+    }
+    const gatewayEvent = (event: 'spawn' | 'exit' | 'crash-loop', detail: Record<string, unknown>): void => {
+      try {
+        const reportedGen = typeof detail.generation === 'number' && Number.isInteger(detail.generation) && detail.generation > 0
+          ? detail.generation
+          : undefined
+        if (event === 'spawn') {
+          if (reportedGen !== undefined && reportedGen <= gatewayInstanceGen) return
+          gatewayInstanceGen = reportedGen ?? gatewayInstanceGen + 1
+          liveGatewayPort = undefined
+          gatewayBindingKey = undefined
+          confirmedOAuthVapid = undefined
+          oauthVapidMaybeDirty = false
+          oauthVapidWritePending = false
+          ring.push('info', 'gateway spawned (port=%s)', String(detail.port ?? '?'))
+        }
+        else {
+          if (reportedGen !== undefined && reportedGen !== gatewayInstanceGen) return
+          liveGatewayPort = undefined
+          gatewayBindingKey = undefined
+          confirmedOAuthVapid = undefined
+          oauthVapidMaybeDirty = false
+          oauthVapidWritePending = false
+          if (event === 'crash-loop') {
+            ring.push('warn', 'gateway crash loop circuit open (crashes=%s)', String(detail.crashes ?? '?'))
+          } else {
+            ring.push('warn', 'gateway exited (code=%s signal=%s error=%s)', String(detail.code ?? '—'), String(detail.signal ?? '—'), String(detail.error ?? '—'))
+          }
+        }
+      } catch { /* the ring must never break the wiring */ }
+    }
+    const isPeerRole = effective.values.role === 'peer'
+    const initialPeerNet = isPeerRole ? readPeerNetwork(join(home, 'zen-remote-state.json')) : undefined
+    const officialAtBoot = isPeerRole && isOfficialGatewayOrigin(initialPeerNet?.gatewayHttpOrigin, OFFICIAL_PAIRING_ORIGIN)
+    const deferStart = isPeerRole && !officialAtBoot && !hasExplicitLocalIngress(effective.values)
+    const hostedActive = officialAtBoot
+    const gatewayConfig: Record<string, unknown> = { ...effective.values, relaySecret }
+    // lan-gate.mjs re-resolves this object as its ROW layer, so the
+    // spread alone would freeze vapidSubject at apply() time and report its
+    // source as 'row' even when the value is the built-in default. Keep the
+    // value live and expose the real source through a non-enumerable getter;
+    // the child turns the latter into LAN_GATE_VAPID_SUBJECT_EXPLICIT.
+    Object.defineProperty(gatewayConfig, 'vapidSubject', {
+      get: () => getConfig().values.vapidSubject,
+      enumerable: true,
+    })
+    Object.defineProperty(gatewayConfig, 'getVapidSubjectExplicit', {
+      value: () => getConfig().sources.vapidSubject !== 'default',
+      enumerable: false,
+    })
+    Object.defineProperty(gatewayConfig, 'hostedSecret', { value: hostedSecret, enumerable: false })
+    Object.defineProperty(gatewayConfig, 'deferStart', { value: deferStart, enumerable: false })
+    Object.defineProperty(gatewayConfig, 'hostedActive', { value: hostedActive, enumerable: false })
+    Object.defineProperty(gatewayConfig, 'onGatewayControl', {
+      value: (ctrl: { ensureStarted(opts?: { hosted?: boolean }): void; stop(): void; isRunning(): boolean }) => {
+        gatewayControl = ctrl
+      },
+      enumerable: false,
+    })
+    Object.defineProperty(gatewayConfig, 'gatewayEvent', { value: gatewayEvent, enumerable: false })
+    Object.defineProperty(gatewayConfig, 'supervise', { value: true, enumerable: false })
+    Object.defineProperty(gatewayConfig, 'getHostedVapidSubject', {
+      value: () => servingHostedVapidSubject?.(),
+      enumerable: false,
+    })
+    Object.defineProperty(gatewayConfig, 'onGatewayPort', {
+      value: (p: unknown, gen?: unknown) => {
+        if (typeof p !== 'number' || !Number.isInteger(p) || p < 1 || p > 65535) return
+        if (typeof gen === 'number' && Number.isInteger(gen) && gen !== gatewayInstanceGen) return
+        liveGatewayPort = p
+        const key = `${gatewayInstanceGen}:${p}`
+        if (gatewayBindingKey !== key) {
+          gatewayBindingKey = key
+          confirmedOAuthVapid = undefined
+          oauthVapidMaybeDirty = false
+          oauthVapidWritePending = false
+        }
+        void syncServingVapidSubject?.()
+      },
+      enumerable: false,
+    })
+    servingHostedGatewayPort = () => resolveLiveGatewayPort(getConfig().values.port)
+    servingHostedPort = (): number | null => {
+      try {
+        const meta = JSON.parse(readFileSync(join(home, 'lan-gate-runtime.json'), 'utf8')) as { pid?: unknown; hostedPort?: unknown }
+        const hp = Number(meta?.hostedPort)
+        const pid = meta?.pid
+        if (Number.isInteger(hp) && hp >= 1 && hp <= 65535 && typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
+          try {
+            process.kill(pid, 0)
+            return hp
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === 'EPERM') return hp
+          }
+        }
+      } catch { /* runtime port file optional */ }
+      return null
+    }
+    ctx.plugin(gateway, gatewayConfig)
+    const pushConfig: Record<string, unknown> = { ...effective.values }
+    Object.defineProperty(pushConfig, 'onPushTelemetry', {
+      value: (ev: { ok: boolean; sent?: number }) => {
+        if (ev.ok) {
+          if ((ev.sent ?? 0) > 0) telemetryClient.incrementCounter('pushesSent')
+        } else {
+          telemetryClient.recordError({ subsystem: 'push', errorCode: 'push_failed' })
+        }
+      },
+      enumerable: false,
+    })
+    ctx.plugin(push, pushConfig)
+    // The shared-session table backing the relay's access control. The relay
+    // route consumes it below; the activity tracker and idle sweeper (T22c)
+    // keep its "quiet for idleHours → close" promise. The settings surface is
+    // a later task. (`home` is hoisted to apply() level — the CLI IPC
+    // delegate binds its socket under the same directory.)
+    // MS-1: the table now lives INSIDE the three-in-one state file (alongside
+    // the server identity and the paired-servers list); share-store's loader
+    // migrates a legacy zen-remote-shares.json in and every write preserves
+    // the other two top-level fields.
+    const store = createShareStore({
+      file: join(home, 'zen-remote-state.json'),
+      idleHours: effective.values.idleHours,
+    })
+    servingShareCount = () => store.list().length
+    // The live relay handler, kept so the admin shares route can read viewer
+    // counts through it (T33a2): the handler is the only piece that knows
+    // who is connected. Assigned when the relay route mounts, cleared in its
+    // teardown (identity-checked: a row reload builds a NEW handler before
+    // the old one's disposer runs) — the admin route reads whatever is live
+    // at request time and answers 0 viewers when none is mounted.
+    let relayHandler: RelayHandler | undefined
+    // Keep the table's clocks honest (T22c). The subscription mirrors
+    // dsh-push.mjs's session/event listener — post-commit append feed for
+    // EVERY session, subagent children included. The session id is read off
+    // the Session object itself: `session.id` (a getter over the durable
+    // header's single copy, per @deepseek-ai/dsh-session's Session type),
+    // same field the push half reads through exec.agent.session.id. An event
+    // that somehow arrives without a usable id is ignored, and listener
+    // registration failure degrades to a warning like the push half's.
+    // The parent index records subagent→parent links off the same
+    // events' headers — DSH 0.2.0 dsh-session's validateSessionHeader pins
+    // the two fields (`origin` is only ever 'subagent', `parentSession` a
+    // string) — so a background child's motion refreshes its ancestors'
+    // clocks and the relay can walk the same chain for reachability.
+    const parentIndex = createParentIndex()
+    const deferredRewinds = createDeferredRewindTracker()
+    const tracker = createActivityTracker(store, parentIndex.parentOf)
+    // Track sessions explicitly unshared by a user or client during this row's
+    // lifetime so the `turn/start` (turn 1) fallback for `reuseLive` blank
+    // sessions never overrides an intentional manual unshare before Turn 1.
+    const manuallyUnshared = new Set<string>()
+    store.subscribe((ev) => {
+      if (ev.type === 'shared') manuallyUnshared.delete(ev.sessionId)
+      else if (ev.type === 'unshared' && (ev.reason === 'manual' || ev.reason === 'client')) {
+        manuallyUnshared.add(ev.sessionId)
+      }
+    })
+    try {
+      ctx.on('session/event', (session, event) => {
+        // Record the parent link BEFORE tracking, so a child's very first
+        // event already reaches its ancestors.
+        parentIndex.observe(session)
+        const sessionId: unknown = session?.id
+        if (typeof sessionId !== 'string' || sessionId === '') return
+        // When `session/create` reuses a blank session that was ALREADY live
+        // in memory (`reuseLive`), DSH emits no `agent/created`. If that blank
+        // session was not shared (e.g. `autoShareNewSessions` was turned on
+        // after it was pre-created, or its idle window expired in memory) and
+        // was not manually unshared while blank, share it as Turn 1 starts so
+        // `tracker.onEvent` right below marks it busy too.
+        if (isFirstTurnStart(session, event) && !manuallyUnshared.has(sessionId) && !store.isShared(sessionId)) {
+          try {
+            onSessionCreated(session.header, {
+              store,
+              autoShare: resolveConfig(config, readFileConfig(), process.env).values.autoShareNewSessions,
+              parentOf: parentIndex.parentOf,
+              isDeferredRewindParent: deferredRewinds.has,
+            })
+          } catch (error) {
+            logWarn('dsh-zen-remote cannot share new session "%s": %s', sessionId, message(error))
+          }
+        }
+        tracker.onEvent(sessionId, event.type)
+      })
+    } catch (error) {
+      logWarn('dsh-zen-remote cannot listen on "session/event": %s', message(error))
+    }
+    // Auto-share and fork-following (T33a), off `agent/created`. Its `source`
+    // is 'startup' for fresh creation (top-level, fork and subagent all go
+    // through the same factory call) and 'resume' when a persisted session
+    // re-enters the live store. DSH's "New Session" (`createInWorkspace` →
+    // `session/create`) reuses persisted blank sessions (zero turns ever
+    // started) via `agents.resume`, which arrives with `source === 'resume'`;
+    // `isBlankSession` lets those reclaimed placeholders auto-share while
+    // keeping established conversations closed across reopens.
+    // autoShareNewSessions is a volatile row setting: resolved at EVENT time,
+    // never snapshotted here.
+    try {
+      ctx.on('agent/created', ({ agent, source }) => {
+        // The feed dispatches SERIALLY: a throwing listener rolls the whole
+        // session creation back (dsh-agent's announce awaits every listener
+        // and fails the creation on the first rejection). Sharing is
+        // best-effort bookkeeping — it must never be able to fail the
+        // creation that triggered it.
+        try {
+          // PB-26a: record the subagent→parent link the moment the child
+          // exists — for EVERY source. A sidechat child (better-sidebar's
+          // sidechat.start → agents.create) rides no workspace and writes
+          // no catalog; until its first session/event the index knew
+          // nothing of it, so the relay answered not-shared for a session
+          // whose share it inherits through its parent, and the forwarded
+          // status frames the client needs to announce the row never left.
+          parentIndex.observe(agent.session)
+          const turnBoundaryOf = (s: unknown): TurnBoundaryLike | undefined => {
+            const ag = reflectNow()?.get('agents') as { turnBoundaryOf?: (sess: unknown) => TurnBoundaryLike } | undefined
+            return typeof ag?.turnBoundaryOf === 'function' ? ag.turnBoundaryOf(s) : undefined
+          }
+          if (source !== 'startup' && !(source === 'resume' && isBlankSession(agent.session, turnBoundaryOf))) return
+          if (typeof agent.id === 'string') manuallyUnshared.delete(agent.id)
+          onSessionCreated(agent.session.header, {
+            store,
+            autoShare: resolveConfig(config, readFileConfig(), process.env).values.autoShareNewSessions,
+            parentOf: parentIndex.parentOf,
+            isDeferredRewindParent: deferredRewinds.has,
+          })
+        } catch (error) {
+          logWarn('dsh-zen-remote cannot share new session "%s": %s', agent.id, message(error))
+        }
+      })
+    } catch (error) {
+      logWarn('dsh-zen-remote cannot listen on "agent/created": %s', message(error))
+    }
+    // Busy restore (T33a): `busy` is never persisted, so right after a row
+    // restart every shared session believes itself idle — including one whose
+    // agent is mid-turn, which would then idle out from under the turn. Once
+    // the agents service exists, re-mark whatever is actually running (the
+    // flags clear again through the tracker's turn/end above).
+    ctx.inject(['agents'], (agentsCtx) => {
+      const agents = (agentsCtx as Context & { agents: { list(): readonly AgentStatusLike[] } }).agents
+      restoreBusy(store, () => agents.list())
+    })
+    // Restart repair (2026-10-13): the parent index rebuilds only from LIVE
+    // session/event traffic, so after a host restart every already-stored
+    // sidechat / subagent child lost its parent link and the relay answered
+    // `not-shared` for a session whose share it used to inherit through the
+    // ancestor chain. Seed the index once from the persistence service's
+    // snapshot list — headers only, event logs are never read.
+    try {
+      ctx.inject(['sessionPersistence'], (persistenceCtx) => {
+        const persistence = (persistenceCtx as Context & {
+          sessionPersistence?: { list(): Promise<readonly PersistedSessionSnapshot[]> } | undefined
+        }).sessionPersistence
+        if (persistence === undefined) {
+          logWarn('dsh-zen-remote: no sessionPersistence service — pre-restart subagent sessions stay not-shared until they emit an event')
+          return
+        }
+        void persistence
+          .list()
+          .then((snapshots) => {
+            const recorded = seedParentIndexFromSnapshots(parentIndex, snapshots)
+            if (recorded > 0) logInfo('dsh-zen-remote: restored %d persisted parent links', recorded)
+          })
+          .catch((error: unknown) => logWarn('dsh-zen-remote cannot seed parent links from persisted sessions: %s', message(error)))
+      })
+    } catch (error) {
+      logWarn('dsh-zen-remote cannot listen on "sessionPersistence": %s', message(error))
+    }
+    // CLI-1: the managed-ingress machinery MOVED OUT of the wizard route's
+    // inject so the CLI IPC delegate shares ONE set of managers / handler
+    // options with the browser routes (same caddyManager, same
+    // cloudflaredManager, same verification session, same relay store). The
+    // subprocess service is read the lazy way — off the reflection layer,
+    // which answers undefined on compositions without it — so the wizard
+    // options simply degrade to their 501 placeholders there.
+    const subprocessService = reflectNow()?.get('subprocess') as SubprocessServiceLike | undefined
+    const caddyManager = subprocessService === undefined
+      ? undefined
+      : createCaddyManager({
+          subprocess: subprocessService,
+          dshHome: home,
+          autoRestart: true,
+          onCrashLoop: (detail) => ring.push('warn', 'caddy crash loop: %s', detail),
+        })
+    const cloudflaredManager = subprocessService === undefined
+      ? undefined
+      : createCloudflaredManager({
+          subprocess: subprocessService,
+          dshHome: home,
+          autoRestart: true,
+          onCrashLoop: (detail) => ring.push('warn', 'cloudflared crash loop: %s', detail),
+        })
+    for (const child of [caddyManager, cloudflaredManager]) {
+      if (child !== undefined) cliManagedChildren.push(child)
+    }
+    // The verification session lives in THIS manager set's closure (GW-9):
+    // memory-only by design, and a row reload rebuilds it — the same
+    // "stale" verdict the config fingerprint produces, arriving via the
+    // process generation instead.
+    const currentMode = (): string => getConfig().values.ingressMode
+    const detectLanCandidates = (): { ip: string; kind: 'tailscale' | 'lan'; iface: string }[] => {
+      try {
+        const nets = safeNetworkInterfaces()
+        if (nets === null) return []
+        const tailscale: { ip: string; kind: 'tailscale' | 'lan'; iface: string }[] = []
+        const primaryLan: { ip: string; kind: 'tailscale' | 'lan'; iface: string }[] = []
+        const bridgeLan: { ip: string; kind: 'tailscale' | 'lan'; iface: string }[] = []
+        for (const [iface, entries] of Object.entries(nets)) {
+          if (!Array.isArray(entries)) continue
+          const isContainerBridge = /^(?:docker\d*|br-|veth|cni\d*|flannel|virbr\d*|cali)/i.test(iface)
+          for (const entry of entries) {
+            if (!entry || entry.internal || entry.family !== 'IPv4') continue
+            const addr = entry.address
+            if (/^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(addr)) {
+              tailscale.push({ ip: addr, kind: 'tailscale', iface })
+            } else if (
+              /^192\.168\./.test(addr)
+              || /^10\./.test(addr)
+              || /^172\.(?:1[6-9]|2\d|3[01])\./.test(addr)
+            ) {
+              if (isContainerBridge) bridgeLan.push({ ip: addr, kind: 'lan', iface })
+              else primaryLan.push({ ip: addr, kind: 'lan', iface })
+            }
+          }
+        }
+        return [...tailscale, ...primaryLan, ...bridgeLan]
+      } catch {
+        return []
+      }
+    }
+    // One runtime probe per request: the gateway's own status (source-IP
+    // detection + the ACTUAL port for snippets/QR), plus our processes'
+    // liveness for the projection.
+    const liveGatewayBase = (): string => `http://127.0.0.1:${resolveLiveGatewayPort(getConfig().values.port)}`
+    // When the user has no explicit routable vapidSubject, derive one
+    // from the active official OAuth account email (overriding the built-in
+    // default) and hand it to the running gateway through the local hot IPC
+    // route. Nothing writes back to the row or config file, so the restart
+    // watcher's fingerprint stays put and the gateway (plus any live hosted
+    // TLS stream) is never restarted.
+    const oauthVapidStateFile = sharedPairingStateFile
     const oauthVapidClient = sharedPairingClient
+    const oauthRecordKey = (record: { gateway: string; token: string; grantId?: string }): string =>
+      `${record.gateway}|${record.grantId ?? record.token}`
     const vapidConfigBlocksOAuth = (): boolean => {
       const resolved = resolveConfig(config, readFileConfig(), process.env)
       return resolved.sources.vapidSubject !== 'default' && isRoutableVapidSubject(resolved.values.vapidSubject)
@@ -858,58 +1652,1275 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         configuredSource: resolved.sources.vapidSubject,
       }
     }
-    const getVapidSubjectExplicit = () => getConfig().sources.vapidSubject !== 'default'
-    const serving = initServingNetworkAndVapid(rt, {
-      gatewayPlugin: gateway,
-      pushPlugin: push,
-      oauthClient: oauthVapidClient,
-      getVapidSubjectExplicit,
-      vapidConfigBlocksOAuth,
-      buildOAuthVapidPayload: (vapidSubject) => ({ vapidSubject, source: 'oauth-auto' }),
-      detectRemoteEnvironmentsSupported,
-      clearStaleClientSlots: () => {
-        clientRelayClient = undefined
-        clientRelayPool = undefined
+    const isVapidStatusValue = (value: unknown): value is VapidSubjectStatus =>
+      value === 'configured' || value === 'oauth-auto' || value === 'hosted-fallback' || value === 'missing'
+    let servingVapidAlive = true
+    let oauthProfileCache: {
+      key: string
+      gateway: string
+      token: string
+      email: string | undefined
+      attemptedAt: number
+    } | undefined
+    let oauthProfileInFlight: { key: string; requestId: number } | undefined
+    let oauthProfileRequestSeq = 0
+    let oauthVapidSyncRunning = false
+    let oauthVapidSyncQueued = false
+    let oauthVapidSyncPromise: Promise<void> | undefined
+    disposeVapidSync = () => {
+      servingVapidAlive = false
+      oauthProfileRequestSeq += 1
+      oauthProfileInFlight = undefined
+      oauthVapidSyncQueued = false
+      oauthVapidWritePending = false
+    }
+    const confirmedGatewayBinding = (): { key: string; port: number } | undefined => {
+      if (gatewayBindingKey === undefined) return undefined
+      const sep = gatewayBindingKey.indexOf(':')
+      if (sep <= 0) return undefined
+      const gen = Number(gatewayBindingKey.slice(0, sep))
+      const port = Number(gatewayBindingKey.slice(sep + 1))
+      if (!Number.isInteger(gen) || !Number.isInteger(port) || gen !== gatewayInstanceGen || port < 1 || port > 65535) return undefined
+      return { key: gatewayBindingKey, port }
+    }
+    const postVapidSubject = async (
+      binding: { key: string; port: number },
+      payload: Record<string, unknown>,
+    ): Promise<{ ok: boolean; vapidSubjectStatus?: VapidSubjectStatus; vapidSubject?: string }> => {
+      try {
+        const response = await fetch(`http://127.0.0.1:${binding.port}/lan-gate/vapid-subject`, {
+          method: 'POST',
+          redirect: 'manual',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(relaySecret !== '' ? { 'X-Lan-Gate-Relay-Secret': relaySecret } : {}),
+          },
+          body: JSON.stringify(payload),
+          signal: AbortSignal.timeout(3000),
+        })
+        if (response.status < 200 || response.status >= 300) return { ok: false }
+        const body = await response.json().catch(() => null) as Record<string, unknown> | null
+        if (body === null || typeof body !== 'object' || body.ok !== true) return { ok: false }
+        const status = body.vapidSubjectStatus
+        const subject = body.vapidSubject
+        if (!isVapidStatusValue(status) || typeof subject !== 'string') return { ok: false }
+        return { ok: true, vapidSubjectStatus: status, vapidSubject: subject }
+      } catch {
+        return { ok: false }
+      }
+    }
+    const runVapidSyncOnce = async (): Promise<boolean> => {
+      if (!servingVapidAlive) return true
+      try {
+        const configBlocksOAuthAtStart = vapidConfigBlocksOAuth()
+        let desired: string | undefined
+        let desiredKey: string | undefined
+        if (!configBlocksOAuthAtStart) {
+          const readiness = await oauthVapidClient.ensureReady({ respectBackoff: true })
+          if (!servingVapidAlive) return true
+          const record = readPairingOAuth(oauthVapidStateFile)
+          const nowMs = Date.now()
+          if (readiness.state === 'ready' && record !== undefined && record.expiresAt > nowMs) {
+            const key = oauthRecordKey(record)
+            desiredKey = key
+            if (oauthProfileCache !== undefined && oauthProfileCache.key !== key) {
+              oauthProfileCache = undefined
+              oauthVapidSubject = undefined
+            }
+            if (oauthProfileInFlight !== undefined && oauthProfileInFlight.key !== key) {
+              oauthProfileInFlight = undefined
+            }
+            if (oauthProfileCache !== undefined && oauthProfileCache.key === key && oauthProfileCache.email !== undefined) {
+              desired = vapidSubjectFromEmail(oauthProfileCache.email)
+            } else if (oauthProfileCache !== undefined && oauthProfileCache.key === key && nowMs - oauthProfileCache.attemptedAt < 60_000) {
+              desired = undefined
+            } else if (oauthProfileInFlight !== undefined && oauthProfileInFlight.key === key) {
+              return true
+            } else {
+              const requestId = ++oauthProfileRequestSeq
+              oauthProfileInFlight = { key, requestId }
+              try {
+                const profile = await oauthVapidClient.profile({ respectBackoff: true })
+                if (
+                  servingVapidAlive
+                  && oauthProfileRequestSeq === requestId
+                  && oauthProfileInFlight?.requestId === requestId
+                ) {
+                  const currentRecord = readPairingOAuth(oauthVapidStateFile)
+                  if (
+                    currentRecord !== undefined
+                    && currentRecord.expiresAt > Date.now()
+                    && oauthRecordKey(currentRecord) === key
+                    && !vapidConfigBlocksOAuth()
+                  ) {
+                    const rawEmail = typeof profile.email === 'string' ? profile.email.trim() : ''
+                    const valid = vapidSubjectFromEmail(rawEmail) !== undefined
+                    oauthProfileCache = { key, gateway: record.gateway, token: record.token, email: valid ? rawEmail : undefined, attemptedAt: Date.now() }
+                  }
+                }
+              } catch {
+                if (
+                  servingVapidAlive
+                  && oauthProfileRequestSeq === requestId
+                  && oauthProfileInFlight?.requestId === requestId
+                ) {
+                  const currentRecord = readPairingOAuth(oauthVapidStateFile)
+                  if (
+                    currentRecord !== undefined
+                    && currentRecord.expiresAt > Date.now()
+                    && oauthRecordKey(currentRecord) === key
+                    && !vapidConfigBlocksOAuth()
+                  ) {
+                    oauthProfileCache = { key, gateway: record.gateway, token: record.token, email: undefined, attemptedAt: Date.now() }
+                  }
+                }
+              } finally {
+                if (oauthProfileInFlight?.requestId === requestId) oauthProfileInFlight = undefined
+              }
+              if (oauthProfileCache !== undefined && oauthProfileCache.key === key) {
+                desired = oauthProfileCache.email === undefined ? undefined : vapidSubjectFromEmail(oauthProfileCache.email)
+              }
+            }
+          } else if (readiness.state === 'ready' && record !== undefined) {
+            const currentKey = oauthRecordKey(record)
+            if (possibleAppliedOAuthVapidKeys.size === 1 && possibleAppliedOAuthVapidKeys.has(currentKey)) {
+              // Access token expired for the same applied identity while the
+              // refresh path is in backoff: keep the last applied VAPID
+              // subject, never hammer /token or /profile on the 5s poll.
+              if (oauthProfileInFlight !== undefined) {
+                oauthProfileRequestSeq += 1
+                oauthProfileInFlight = undefined
+              }
+              return true
+            }
+            // The persisted account switched (A -> B), or an older identity
+            // may still be applied while B is in refresh backoff: clear any
+            // possibly applied VAPID contact immediately, without bypassing
+            // B's backoff or fetching /profile.
+            oauthProfileCache = undefined
+            oauthVapidSubject = undefined
+            if (oauthProfileInFlight !== undefined) {
+              oauthProfileRequestSeq += 1
+              oauthProfileInFlight = undefined
+            }
+          } else {
+            oauthProfileCache = undefined
+            if (oauthProfileInFlight !== undefined) {
+              oauthProfileRequestSeq += 1
+              oauthProfileInFlight = undefined
+            }
+          }
+        } else {
+          oauthProfileCache = undefined
+          desired = undefined
+        }
+
+        if (!servingVapidAlive) return true
+        const configBlocksOAuthNow = vapidConfigBlocksOAuth()
+        if (configBlocksOAuthNow) desired = undefined
+        const currentRecordNow = readPairingOAuth(oauthVapidStateFile)
+        const currentStatusNow = oauthVapidClient.status()
+        const currentKeyNow = currentStatusNow.state === 'ready'
+          && currentRecordNow !== undefined
+          && currentRecordNow.expiresAt > Date.now()
+          ? oauthRecordKey(currentRecordNow)
+          : undefined
+        // The account or config moved while this run was awaiting the profile;
+        // discard the stale result and let the next trigger recompute.
+        const expectedKey = configBlocksOAuthNow ? currentKeyNow : desiredKey
+        if (expectedKey !== currentKeyNow) return true
+        if (oauthProfileInFlight !== undefined) return true
+        oauthVapidSubject = desired
+
+        const binding = confirmedGatewayBinding()
+        if (binding === undefined) return true
+
+        if (desired !== undefined) {
+          if (desiredKey === undefined) return false
+          if (
+            confirmedOAuthVapid === desired
+            && !oauthVapidMaybeDirty
+            && possibleAppliedOAuthVapidKeys.size === 1
+            && possibleAppliedOAuthVapidKeys.has(desiredKey)
+          ) {
+            return true
+          }
+          oauthVapidMaybeDirty = true
+          oauthVapidWritePending = true
+          possibleAppliedOAuthVapidKeys.add(desiredKey)
+          let result: Awaited<ReturnType<typeof postVapidSubject>>
+          try {
+            result = await postVapidSubject(binding, { vapidSubject: desired, source: 'oauth-auto' })
+          } finally {
+            if (gatewayBindingKey === binding.key) oauthVapidWritePending = false
+          }
+          if (!servingVapidAlive) return true
+          if (gatewayBindingKey !== binding.key) return true
+          const latestRecord = readPairingOAuth(oauthVapidStateFile)
+          const latestKey = latestRecord !== undefined && latestRecord.expiresAt > Date.now()
+            ? oauthRecordKey(latestRecord)
+            : undefined
+          const stateChanged = vapidConfigBlocksOAuth() || latestKey !== desiredKey
+          const applied = result.ok
+            && result.vapidSubjectStatus === 'oauth-auto'
+            && result.vapidSubject === desired
+          if (!applied) return false
+          if (stateChanged) {
+            oauthVapidSyncQueued = true
+            return true
+          }
+          if (oauthVapidSubject !== desired) return false
+          confirmedOAuthVapid = desired
+          possibleAppliedOAuthVapidKeys = new Set([desiredKey])
+          oauthVapidMaybeDirty = false
+          ring.push('info', 'vapid subject auto-filled from the official account email')
+          return true
+        }
+
+        if (confirmedOAuthVapid === undefined && possibleAppliedOAuthVapidKeys.size === 0 && !oauthVapidMaybeDirty) return true
+        oauthVapidMaybeDirty = true
+        oauthVapidWritePending = true
+        let clearResult: Awaited<ReturnType<typeof postVapidSubject>>
+        try {
+          clearResult = await postVapidSubject(binding, { clearOAuth: true })
+        } finally {
+          if (gatewayBindingKey === binding.key) oauthVapidWritePending = false
+        }
+        if (!servingVapidAlive) return true
+        if (gatewayBindingKey !== binding.key) return true
+        if (!clearResult.ok || clearResult.vapidSubjectStatus === 'oauth-auto') return false
+        confirmedOAuthVapid = undefined
+        possibleAppliedOAuthVapidKeys.clear()
+        oauthVapidMaybeDirty = false
+        const afterClearRecord = readPairingOAuth(oauthVapidStateFile)
+        const afterClearStatus = oauthVapidClient.status()
+        const afterClearKey = afterClearStatus.state === 'ready'
+          && afterClearRecord !== undefined
+          && afterClearRecord.expiresAt > Date.now()
+          ? oauthRecordKey(afterClearRecord)
+          : undefined
+        if (vapidConfigBlocksOAuth() !== configBlocksOAuthNow || afterClearKey !== currentKeyNow) {
+          oauthVapidSyncQueued = true
+        }
+        return true
+      } catch {
+        // The optional auto-fill must never break the row, and an unexpected
+        // throw must not turn into an unthrottled retry chain either.
+        return false
+      }
+    }
+    syncServingVapidSubject = (): Promise<void> => {
+      if (oauthVapidSyncRunning) {
+        oauthVapidSyncQueued = true
+        return oauthVapidSyncPromise ?? Promise.resolve()
+      }
+      oauthVapidSyncRunning = true
+      const run = (async () => {
+        try {
+          do {
+            oauthVapidSyncQueued = false
+            if (!(await runVapidSyncOnce())) {
+              oauthVapidSyncQueued = false
+              break
+            }
+          } while (oauthVapidSyncQueued && servingVapidAlive)
+        } finally {
+          oauthVapidSyncRunning = false
+          oauthVapidSyncPromise = undefined
+        }
+      })()
+      oauthVapidSyncPromise = run
+      return run
+    }
+    const buildRuntime = async () => {
+      const lanAddresses = detectLanCandidates()
+      const lanAddress = (lanAddresses.find((c) => c.kind === 'lan') ?? lanAddresses[0])?.ip
+      try {
+        const response = await fetch(`${liveGatewayBase()}/lan-gate/status`, { signal: AbortSignal.timeout(3000) })
+        if (!response.ok) return { caddyRunning: caddyManager?.isRunning() === true, lanAddress, lanAddresses }
+        const body = (await response.json()) as { host?: unknown; port?: unknown; lastForwardedSource?: unknown; devices?: unknown }
+        if (Array.isArray(body?.devices)) {
+          telemetryClient.observeGatewayDevices(toTelemetryGatewayDevices(body.devices))
+        }
+        return {
+          lastForwardedSource: detectForwardedSource(body),
+          // The wizard's snippets and QR target the
+          // gateway's ACTUAL port (it may have retried past the
+          // configured one).
+          gatewayActualPort: typeof body?.port === 'number' ? body.port : undefined,
+          gatewayActualHost: typeof body?.host === 'string' ? body.host : undefined,
+          lanAddress,
+          lanAddresses,
+          caddyRunning: caddyManager?.isRunning() === true,
+          cloudflaredRunning: cloudflaredManager?.isRunning() === true,
+          tunnelTokenConfigured: cloudflaredManager !== undefined,
+          cfTokenConfigured: cfTokenConfigured(home),
+        }
+      } catch {
+        // No answer is no detection — the status projection renders
+        // its null shape and the UI offers nothing.
+        return {
+          lanAddress,
+          lanAddresses,
+          caddyRunning: caddyManager?.isRunning() === true,
+          cloudflaredRunning: cloudflaredManager?.isRunning() === true,
+          tunnelTokenConfigured: tunnelTokenConfigured(home),
+          cfTokenConfigured: cfTokenConfigured(home),
+        }
+      }
+    }
+    const verification = createVerificationManager({
+      gatewayBase: liveGatewayBase,
+      getValues: () => getConfig().values,
+      // runtimeReady now covers the managed paths: Caddy must actually be
+      // alive; cloudflared arrives with GW-13b; the external path has no
+      // process of ours to wait for.
+      runtimeReady: () => {
+        const mode = currentMode()
+        if (mode === 'caddy') return caddyManager?.isRunning() === true
+        if (mode === 'cloudflared') return cloudflaredManager?.isRunning() === true
+        return true
       },
     })
-    const { verification, vapidSync } = serving
-    const { getVapidSubjectStatus } = {
+    const wizardOptionsFor = (admit: (req: IncomingMessage) => AdminAdmission): WizardHandlerOptions => ({
+      admit,
+      getConfig,
+      tokenStore: {
+        writeCfToken: (token) => { writeCfTokenFile(home, token) },
+        deleteCfToken: () => {
+          // Stop the consumers first (the mode-switch rule): whichever
+          // process might hold the token in its environment dies before
+          // the file disappears.
+          caddyManager?.stop()
+          cloudflaredManager?.stop()
+          deleteCfTokenFile(home)
+        },
+        cfTokenConfigured: () => cfTokenConfigured(home),
+        writeTunnelToken: (token) => { writeTunnelTokenFile(home, token) },
+      },
+      ...(caddyManager === undefined ? {} : {
+        caddy: {
+          start: async (input: { domain: string; httpsPort: number; gatewayPort: number }) => {
+            // 模式切换：starting managed Caddy stops any running cloudflared tunnel first,
+            // and restarts Caddy if it was already running with an older config.
+            cloudflaredManager?.stop()
+            if (caddyManager.isRunning()) caddyManager.stop()
+            // The token rides the child env only — read from the store
+            // inside the wiring, never through a route payload.
+            const token = readCfTokenFile(home)
+            if (token === undefined) {
+              telemetryClient.recordError({ subsystem: 'wizard_caddy', errorCode: 'caddy_start_failed' })
+              return { ok: false as const, error: 'missing-token' as const }
+            }
+            const started = await caddyManager.start({ ...input, cfToken: token })
+            if (!started.ok) {
+              telemetryClient.recordError({ subsystem: 'wizard_caddy', errorCode: mapWizardCaddyError(started.error) })
+            }
+            return started
+          },
+          stop: () => caddyManager.stop(),
+          status: () => (caddyManager.isRunning() ? 'running' as const : caddyManager.hasStarted() ? 'stopped' as const : 'never-started' as const),
+        },
+      }),
+      ...(cloudflaredManager === undefined ? {} : {
+        tunnel: {
+          checkDomain: async (domain: string) => {
+            const out = await runTunnelCheck(
+              { readToken: () => readCfTokenFile(home) },
+              domain,
+            )
+            if (!out.ok) {
+              telemetryClient.recordError({ subsystem: 'wizard_cf', errorCode: mapWizardTunnelError(out.reason) })
+            }
+            return out
+          },
+          setup: async (input: { domain: string; tunnelId?: string }) => {
+            const out = await setupTunnel(
+              {
+                dshHome: home,
+                readToken: () => readCfTokenFile(home),
+                gatewayPort: async () => {
+                  // The ingress service target is the gateway's ACTUAL
+                  // port — same fallback as the caddy start route: probe
+                  // /lan-gate/status first, fall back to the configured
+                  // port when it does not answer.
+                  const fallbackPort = resolveLiveGatewayPort(getConfig().values.port)
+                  try {
+                    const response = await fetch(`http://127.0.0.1:${fallbackPort}/lan-gate/status`, { signal: AbortSignal.timeout(3000) })
+                    if (response.ok) {
+                      const body = (await response.json()) as { port?: unknown }
+                      if (typeof body?.port === 'number') return body.port
+                    }
+                  } catch { /* fall through to the resolved/configured port */ }
+                  return fallbackPort
+                },
+                cloudflared: {
+                  start: async (startInput: { tunnelToken: string }) => {
+                    if (cloudflaredManager.isRunning()) cloudflaredManager.stop()
+                    const started = await cloudflaredManager.start({ tunnelToken: startInput.tunnelToken })
+                    return started.ok ? ({ ok: true } as const) : ({ ok: false, error: started.error ?? 'spawn-failed' } as const)
+                  },
+                  // 模式切换：starting the tunnel stops the managed Caddy.
+                  stopCaddy: () => caddyManager?.stop(),
+                },
+              },
+              input,
+            )
+            if (!out.ok) {
+              telemetryClient.recordError({ subsystem: 'wizard_cf', errorCode: mapWizardTunnelError(out.reason) })
+            }
+            return out
+          },
+          stop: () => cloudflaredManager.stop(),
+          status: () => (cloudflaredManager.isRunning() ? 'running' as const : cloudflaredManager.hasStarted() ? 'stopped' as const : 'never-started' as const),
+        },
+      }),
+      verify: {
+        start: async (input) => {
+          const out = await verification.start(input)
+          if (!out.ok) {
+            telemetryClient.recordError({ subsystem: 'wizard_verify', errorCode: 'probe_failed' })
+          }
+          return out
+        },
+        check: (options) => verification.check(options),
+      },
+      getRuntime: () => buildRuntime(),
+      trustProxy: {
+        resolved: () => {
+          const snapshot = resolveConfig(config, readFileConfig(), process.env)
+          return { value: snapshot.values.trustedProxies, source: snapshot.sources.trustedProxies }
+        },
+        write: async (expected, list) => {
+          const file = join(home, 'lan-gate.config.json')
+          const current = readFileConfig()
+    // Concurrent-write guard: the route resolved
+          // the list moments ago; if the file layer moved since (a
+          // parallel trust click, a hand edit), refuse instead of
+          // clobbering the other writer's entry. Both sides compare
+          // normalized so an illegal file value reads as "empty", the
+          // same thing resolveConfig saw.
+          const now = typeof current.trustedProxies === 'string' ? current.trustedProxies : ''
+          if (parseProxyList(now).join(',') !== parseProxyList(expected).join(',')) return false
+          const tmp = `${file}.tmp-${process.pid}-${Date.now()}`
+          await writeFile(tmp, `${JSON.stringify({ ...current, trustedProxies: list }, null, 2)}\n`, { mode: 0o600 })
+          await rename(tmp, file)
+          return true
+        },
+      },
+    })
+    const adminOptionsFor = (admit: (req: IncomingMessage) => AdminAdmission): AdminHandlerOptions => ({
+      admit,
+      gatewayBase: liveGatewayBase,
+      getConfig,
+      // Shares routes (T33a): the table above is the truth they serve and
+      // mutate. typertGateway and agents are deliberately NOT declared in
+      // any inject — adding them would keep the WHOLE admin prefix off
+      // 0.1.7 / Electron compositions that lack them — so they are read PER
+      // REQUEST through the reflection layer's store lookup (runtime
+      // `ctx.get`, declared `ctx.reflect.get`), which answers undefined
+      // when the service is absent. Property access is not an option:
+      // cordis refuses reads of services the context did not declare
+      // (`cannot get property … without inject`), which would turn every
+      // shares request into a 500.
+      store,
+      typert: () => {
+        const g = reflectNow()?.get('typertGateway') as RelayGateway | undefined
+        return g !== undefined ? createLocalOnlyGateway(g) : undefined
+      },
+      getPeer: createOwnerPeerSource(() => reflectNow()?.get('connection')),
+      listAgents: () => (reflectNow()?.get('agents') as { list(): readonly AgentStatusLike[] } | undefined)?.list() ?? [],
+      // The "who is looking" badge (T33a2): read through whichever relay
+      // handler is live right now. sessionQuery likewise — the share
+      // action reads the durable session header through it to judge
+      // subagent sessions, degrading to the projection identity when the
+      // composition lacks the service.
+      viewerCount: (id: string) => relayHandler?.viewerCount(id) ?? 0,
+      sessionQuery: () => reflectNow()?.get('sessionQuery') as SessionQueryLike | undefined,
+      // The plugin bridge listing (PB-5): the SAME registry this apply
+      // built and the SAME live consent reader the relay's plugins table
+      // uses — one source of truth per question. PB-11: the listing
+      // marks the plugins an adapter stands in for (live — a plugin
+      // that registered its own declaration stops being marked).
+      pluginBridge: {
+        registry,
+        getConsent: effectivePluginConsent,
+        adaptedPlugins: () => new Set(adapters.filter((adapter) => adapterOwnsRegistryEntry(adapter, registry.get(adapter.plugin))).map((adapter) => adapter.plugin)),
+      },
+      getDshVersion: () => resolveDshVersion(),
+      getRemoteEnvironmentsSupported: () => detectRemoteEnvironmentsSupported(resolveDshVersion(), reflectNow),
+      getHostedGuidance: () => currentHostedGuidance,
+      getPeerStatus: () => servingPeerEngine?.status(),
       getVapidSubjectStatus: () => classifyVapidSubject({
         ...vapidStatusConfig(),
-        oauthAuto: vapidSync.getOAuthVapidSubject(),
-        hostedFallback: rt.servingHostedVapidSubject?.(),
+        oauthAuto: oauthVapidSubject,
+        hostedFallback: servingHostedVapidSubject?.(),
       }),
-    }
-    const { check: verifyCheck }: { check: typeof verification.check } = {
-      check: (options) => verification.check(options),
-    }
-
-    // Stage 4a (serving role): admin, hosted-internal, wizard, idle sweeper,
-    // relay, and host-only client routes.
-    wireHostRoutes(rt, serving, {
-      createAdmitFn,
-      getVapidSubjectStatus,
-      verifyCheck,
     })
+    // The CLI IPC delegate's OWN handler instances (CLI-1): same options,
+    // same managers, same verification session as the browser routes below
+    // — only the admit differs, because the request arrived over the 0600
+    // socket (same user, same machine) instead of DSH's cookie wall.
+    cliAdminHandler = createAdminHandler(adminOptionsFor(noopAdmit))
+    cliWizardHandler = createWizardHandler(wizardOptionsFor(noopAdmit))
+
+    // Settings-surface admin routes (T14). The browser cannot call the
+    // gateway's loopback-only admin API from DSH's origin, so the host
+    // process re-exposes it same-origin and the handler calls the gateway AS
+    // the local machine. `connection` supplies admit() — webServer routes
+    // skip DSH's /api authentication — so a composition without one (Electron
+    // carries no webServer either) simply never mounts the routes. Everything
+    // config-shaped is resolved PER REQUEST inside the handler (volatile row
+    // fields change without a restart, and the test-push copy follows the
+    // live `lang`); only the non-volatile gateway port is captured here,
+    // which a row restart re-reads anyway. Registered AFTER the store exists
+    // above: an inject callback whose services are already present runs
+    // synchronously during apply, and the shares options close over `store`.
+    ctx.inject(['webServer', 'connection'], (webCtx) => {
+      const admit = createAdmitFn(webCtx)
+      const wsPort = (webCtx.webServer as unknown as { port?: number } | undefined)?.port
+      if (typeof wsPort === 'number' && Number.isInteger(wsPort) && wsPort > 0) servingWebServerPort = wsPort
+      webCtx.effect(() => {
+        const stopAdmin = webCtx.webServer.register({
+          kind: 'prefix',
+          path: ADMIN_ROUTE_PREFIX,
+          handler: createAdminHandler(adminOptionsFor(admit)),
+        })
+        const stopHosted = effective.values.role === 'peer'
+          ? webCtx.webServer.register({
+              kind: 'prefix',
+              path: '/_dsh/zen-remote/hosted',
+              // The gateway authenticates these internal calls with its per-process secret.
+              auth: 'anonymous',
+              handler: async (req, res) => {
+                const supplied = Buffer.from(String(req.headers['x-zen-remote-hosted-secret'] || ''))
+                const expected = Buffer.from(servingHostedSecret ?? '')
+                if (!expected.length || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+                  responseJson(res, 403, { ok: false, reason: 'forbidden' })
+                  return
+                }
+                const subPath = String(req.url || '').split('?')[0]
+                if (
+                  subPath === '/_dsh/zen-remote/hosted/redeem-grant'
+                  || subPath === '/_dsh/zen-remote/hosted/direct-signal'
+                  || subPath === '/_dsh/zen-remote/hosted/direct-revoke'
+                ) {
+                  if (req.method !== 'POST') {
+                    responseJson(res, 405, { ok: false, reason: 'post-only' })
+                    return
+                  }
+                  const chunks: Buffer[] = []
+                  let size = 0
+                  for await (const c of req) {
+                    const b = Buffer.isBuffer(c) ? c : Buffer.from(c)
+                    size += b.length
+                    if (size > 32768) { responseJson(res, 413, { ok: false }); return }
+                    chunks.push(b)
+                  }
+                  let body: Record<string, unknown> = {}
+                  try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown> } catch {}
+                  if (subPath === '/_dsh/zen-remote/hosted/direct-revoke') {
+                    const deviceId = typeof body.deviceId === 'string' && body.deviceId !== '' ? body.deviceId : undefined
+                    servingHostedDirectRevoke?.(deviceId)
+                    responseJson(res, 200, { ok: true })
+                    return
+                  }
+                  if (subPath === '/_dsh/zen-remote/hosted/direct-signal') {
+                    if (servingHostedDirectSignal === undefined || webCtx.webServer.protocol === 'https:') {
+                      responseJson(res, 503, { ok: false, reason: 'direct-unavailable' })
+                      return
+                    }
+                    const reqPayload: HostedDirectSignalRequest = {
+                      deviceId: typeof body.deviceId === 'string' ? body.deviceId : 'web',
+                      offerSdp: typeof body.offerSdp === 'string' ? body.offerSdp : '',
+                      ...(typeof body.offerType === 'string' ? { offerType: body.offerType } : {}),
+                      ...(Array.isArray(body.candidates) ? { candidates: body.candidates as HostedDirectSignalRequest['candidates'] } : {}),
+                      ...(Array.isArray(body.stunServers) ? { stunServers: body.stunServers as string[] } : {}),
+                      ...(typeof body.sessionId === 'string' ? { sessionId: body.sessionId } : {}),
+                      ...(typeof body.authCookie === 'string' && body.authCookie !== '' ? { authCookie: body.authCookie } : {}),
+                    }
+                    const out = await servingHostedDirectSignal(reqPayload)
+                    // Telemetry lives in HostedDirectBridge, which owns the
+                    // failure vocabulary and suppresses expected rejections.
+                    // Reporting again here double-counted every failure.
+                    const capReached = !out.ok && out.reason === 'session-cap-reached'
+                    responseJson(res, out.ok ? 200 : (capReached ? 503 : 400), out)
+                    return
+                  }
+                  const grant = typeof body.grant === 'string' ? body.grant : ''
+                  const routeId = typeof body.routeId === 'string' ? body.routeId : undefined
+                  if (!grant || servingHostedGrantRedeemer === undefined) {
+                    telemetryClient.recordError({ subsystem: 'hosted_pwa', errorCode: 'hosted_grant_failed', httpStatus: 403 })
+                    responseJson(res, 403, { ok: false, reason: 'grant-unavailable' })
+                    return
+                  }
+                  const out = await servingHostedGrantRedeemer(grant, routeId)
+                  if (!out.ok) {
+                    telemetryClient.recordError({ subsystem: 'hosted_pwa', errorCode: 'hosted_grant_failed', httpStatus: 403 })
+                  }
+                  responseJson(res, out.ok ? 200 : 403, out)
+                  return
+                }
+                responseJson(res, 404, { ok: false, reason: 'not-found' })
+              },
+            })
+          : () => {}
+        return () => { stopHosted(); stopAdmin() }
+      }, 'dsh-zen-remote: admin routes')
+    })
+    // Gateway-wizard routes (GW-4, extended by GW-5): a separate LONGEST-
+    // prefix registration under the admin prefix — the host web server
+    // matches the longest prefix first, so /admin/wizard/* lands here and
+    // everything else stays with the admin handler above. Same host-only
+    // gate and admit wall; the wizard handler applies its own via-marker
+    // and same-origin walls to every route. The runtime probe reads the
+    // gateway's own /lan-gate/status for the untrusted-proxy detection
+    // (read-only, best-effort); the trust-proxy persister merges into the
+    // FILE layer of lan-gate.config.json — the only writable config surface
+    // the plugin owns — which the restart watcher's poll picks up and
+    // reloads the row from (trustedProxies is a restart field), restarting
+    // the gateway with the new trust list. When the resolved value comes
+    // from env or the row the route refuses instead: a file-layer write
+    // would be shadowed there. (CLI-1: the managers and the handler options
+    // moved OUT of this inject to apply() level — see wizardOptionsFor —
+    // so the CLI IPC delegate drives the SAME manager set; this effect only
+    // registers the route and stops the children with the row.)
+    ctx.inject(['webServer', 'connection'], (wizardCtx) => {
+      const admit = createAdmitFn(wizardCtx)
+      wizardCtx.effect(() => {
+        const unregister = wizardCtx.webServer.register({
+          kind: 'prefix',
+          path: WIZARD_ROUTE_PREFIX,
+          handler: createWizardHandler(wizardOptionsFor(admit)),
+        })
+        let cancelled = false
+        const restoreTimer = setTimeout(() => {
+          if (cancelled) return
+          const snap = getConfig().values
+          if (snap.ingressMode === 'cloudflared' && cloudflaredManager !== undefined && !cloudflaredManager.isRunning() && tunnelTokenConfigured(home)) {
+            const token = readTunnelTokenFile(home)
+            if (token !== undefined) void cloudflaredManager.start({ tunnelToken: token }).catch(() => {})
+          } else if (snap.ingressMode === 'caddy' && caddyManager !== undefined && !caddyManager.isRunning() && cfTokenConfigured(home)) {
+            const token = readCfTokenFile(home)
+            if (token !== undefined && snap.ingressPublicUrl !== '') {
+              try {
+                const parsed = new URL(snap.ingressPublicUrl)
+                if (parsed.protocol === 'https:' && parsed.hostname) {
+                  const httpsPort = parsed.port ? Number(parsed.port) : 443
+                  const gatewayPort = resolveLiveGatewayPort(snap.port)
+                  void caddyManager.start({ domain: parsed.hostname, httpsPort, gatewayPort, cfToken: token }).catch(() => {})
+                }
+              } catch { /* ignore malformed public url */ }
+            }
+          }
+        }, 500)
+        restoreTimer.unref?.()
+        // H1: the row's disposal must not orphan the managed children — the
+        // Caddy/cloudflared processes die WITH the row that spawned them,
+        // before the route registration unregisters.
+        return () => {
+          cancelled = true
+          clearTimeout(restoreTimer)
+          caddyManager?.stop()
+          cloudflaredManager?.stop()
+          unregister()
+        }
+      }, 'dsh-zen-remote: wizard routes')
+    })
+    // The idle sweeper (T22c): every minute, hand the table the CURRENT
+    // idleHours and let it close sessions quiet past that. idleHours is a
+    // volatile row field, so getIdleHours re-resolves from the SAME row
+    // object apply() received at every tick — never snapshotted (the same
+    // discipline as serverName in the relay route above); an illegal value
+    // falls back inside resolveConfig, and share-store ignores the rest.
+    ctx.effect(
+      () => startSweeper({ store, getIdleHours: () => resolveConfig(config, readFileConfig(), process.env).values.idleHours }),
+      'dsh-zen-remote: idle sweeper',
+    )
+    // The relay routes live where the typertGateway service does (0.2.0
+    // compositions): a composition without it — 0.1.7, Electron — simply
+    // never mounts them, and the relay prefix stays unrouted.
+    ctx.inject(['webServer', 'typertGateway'], (relayCtx) => {
+      // Structurally typed instead of a Context augmentation: the providing
+      // package is not a devDependency here (see RelayGateway's comment).
+      const gatewayService = (relayCtx as Context & { typertGateway: RelayGateway }).typertGateway
+      // T41b: the `/api` shared-fetch dispatcher, probed PER REQUEST through
+      // the reflection layer (the same discipline as the admin routes'
+      // typertGateway: adding `connection` to the inject list would keep the
+      // whole relay prefix off compositions that lack the service). The
+      // connection service's `createSharedFetchHandler('/api').fetch` is the
+      // in-process entry to the same exact-fetch route table the browser
+      // `/api` transport dispatches through (RT dsh-client-connection
+      // lib/index.js ~608-637 — pathname + method lookup over `fetchRoutes`,
+      // the registry dsh-client-ui-deliverables' changes routes register
+      // into), so a synthetic Request reaches the serving functions directly:
+      // no loopback HTTP, no login state. A composition without the service
+      // answers the relay route 501 instead. DSH 0.2.1-rc.3: the handler's
+      // fetch takes the requesting Peer as a second argument and refuses
+      // everything but the owner (a missing peer there throws TypeError,
+      // surfacing as a 502 on every relayed /api call) — the dispatcher
+      // forwards the cached owner Peer below; pre-rc.3 hosts ignore it.
+      const relayPeer = createOwnerPeerSource(() => relayCtx.reflect.get('connection'))
+      const getApiFetch = createSharedApiFetchGetter(() => relayCtx.reflect.get('connection'), relayPeer)
+      relayCtx.effect(() => {
+        // The plugin bridge's loopback facts (PB-3), both read PER REQUEST
+        // through the reflection layer: the web server may have restarted on
+        // another port or protocol, and the connection service's
+        // authenticatedUrl — the token-exchange entry the lan-gate wiring
+        // also reads (0.1.1 hosts lack the method entirely) — lives on a
+        // service deliberately NOT in this inject's declaration list (same
+        // reason as getApiFetch above: adding it would keep the whole relay
+        // prefix off compositions that lack it).
+        const getLoopbackTarget = () => {
+          const webServer = relayCtx.reflect.get('webServer') as { protocol?: unknown; port?: unknown } | undefined
+          const port = typeof webServer?.port === 'number' && webServer.port > 0 ? webServer.port : undefined
+          if (port === undefined) throw new Error('the web server exposes no loopback port')
+          return { protocol: webServer?.protocol === 'https:' ? ('https:' as const) : ('http:' as const), port }
+        }
+        const getTokenUrl = () => {
+          const webServerObj = relayCtx.reflect.get('webServer')
+          const { protocol, port } = getLoopbackTarget()
+          return resolveUpstreamTokenUrl(relayCtx, webServerObj, `${protocol}//127.0.0.1:${port}`)
+        }
+        // One loopback executor for BOTH plugin halves (the HTTP forward and
+        // the PB-10 tunnel): a single cookie cache behind two consumers.
+        const pluginLoopback = createPluginLoopback({ getTarget: getLoopbackTarget, getTokenUrl, loopbackSecret: pluginLoopbackSecret })
+        const pluginConsent = effectivePluginConsent
+        const handler = createRelayHandler({
+          secret: relaySecret,
+          store,
+          gateway: createLocalOnlyGateway(gatewayService),
+          getApiFetch,
+          // DSH 0.2.1-alpha.3: one cached owner/answer Peer for every relay
+          // gateway call — `$events/result` must come from the Peer that
+          // opened `$events`.
+          getPeer: relayPeer,
+          // Subagent reachability: isAccessible walks the same
+          // child→parent chain the activity tracker keeps fresh.
+          parentOf: parentIndex.parentOf,
+          deferredRewinds,
+          hasRewind: () => typeof (reflectNow()?.get('rewind') as { rewind?: unknown } | undefined)?.rewind === 'function',
+          // Live volatile read per request (default false).
+          getAllowRemoteEnvironments: () => resolveConfig(config, readFileConfig(), process.env).values.allowRemoteEnvironments,
+          serverInfo: {
+            serverId: loadServerId(home),
+            // serverName is a volatile row setting ({ get() } wrapped) that
+            // can change without a row restart, so it is recomputed from the
+            // SAME row object apply() received at every handshake — never
+            // snapshotted from the resolveConfig call above.
+            serverName: () => resolveConfig(config, readFileConfig(), process.env).values.serverName,
+            dshVersion: resolveDshVersion(),
+            // The server's interface fingerprints (T42): recomputed at EVERY
+            // handshake, deliberately uncached — the typert loader registers
+            // package by package asynchronously, so a client that
+            // auto-reconnects right after a server restart would otherwise
+            // handshake a half-empty registry and pin those throwaway values
+            // for the row's lifetime. ~7 ms per computation against a full
+            // registry; a failed compute lands as the empty map inside the
+            // relay handler's own guard.
+            fingerprints: () => computeFingerprints(relayCtx),
+            // PB-2: the plugin bridge table, rebuilt FRESH at every handshake
+            // from the PB-1 registry and the row's consent map — both live:
+            // the registry through this apply's own closure, the consent
+            // through resolveConfig on the SAME row object (a volatile field,
+            // read at use time per the hard constraint, never snapshotted).
+            plugins: (device?: string) => {
+              const consent = pluginConsent(device)
+              const table: Record<string, ServerPluginEntry> = {}
+              for (const declaration of registry.list()) {
+                table[declaration.plugin] = {
+                  version: declaration.version,
+                  digest: declaration.digest,
+                  serverScopeConsent: consent[declaration.plugin] === true,
+                }
+              }
+              return table
+            },
+          },
+          // PB-3: the forwarding half of the plugin bridge — the registry
+          // this apply built (the zenRemote service's table), the consent
+          // map read LIVE per request (a volatile row field), and the
+          // loopback executor over the wiring's two reflection getters.
+          // PB-10: the WebSocket byte tunnel's server half shares the SAME
+          // loopback (one cookie cache) and the same live consent; its
+          // reachability judgment rides the store directly (the handler's
+          // own isAccessible closure is not visible out here).
+          pluginBridge: {
+            registry,
+            getConsent: pluginConsent,
+            loopback: pluginLoopback,
+            adapters,
+            tunnel: createPluginTunnel({
+              bridge: { registry, getConsent: pluginConsent, loopback: pluginLoopback },
+              getTarget: getLoopbackTarget,
+              isAccessible: (sessionId) => store.isAccessible(sessionId, parentIndex.parentOf),
+              heartbeatMs: 15_000,
+              loopbackSecret: pluginLoopbackSecret,
+            }),
+          },
+        })
+        const relayRoute: WebRouteWithAuth = {
+          kind: 'prefix',
+          path: RELAY_PREFIX,
+          // Gateway and peer-tunnel relay requests carry `x-zen-remote-secret`
+          // rather than DSH browser cookies; `WebServer`'s `anonymous` policy
+          // still enforces Host/Origin checks while older hosts ignore `auth`.
+          auth: 'anonymous',
+          handler,
+        }
+        const unregister = relayCtx.webServer.register(relayRoute)
+        // Publish the handler for the admin shares route's viewer counts
+        // (T33a2) BEFORE the route is reachable, so no request can hit a
+        // mounted route with an unpublished handler.
+        relayHandler = handler
+        // The mux's inbound end — same handler, same lifetime.
+        servingRelayHandler = handler
+        // A row reload builds a NEW handler over a NEW share table; the open
+        // streams of this one would push forever, unreachable by any unshare
+        // — so the teardown ends them with a server-restart error
+        // line before the route itself is unregistered, and the pointer
+        // follows (identity-checked: the new handler is already live by the
+        // time this old disposer runs).
+        return () => {
+          handler.closeAll('plugin row reloaded')
+          unregister()
+          if (relayHandler === handler) relayHandler = undefined
+          if (servingRelayHandler === handler) servingRelayHandler = undefined
+        }
+      }, 'dsh-zen-remote: relay route')
+    })
+    // CU-3 (host mount): the gateway child's summary plate for the debug
+    // report — one best-effort probe of the gateway's own status endpoint
+    // (the same seam the wizard's runtime probe reads) reduced to liveness,
+    // port and COUNTS. The endpoint's device rows carry no tokens and we
+    // keep none of their fields anyway; the share table's size is read off
+    // the store this apply owns. The gateway being down IS the summary.
+    const gatewaySummary = async (): Promise<Record<string, unknown>> => {
+      let reachable = false
+      let port: number | undefined
+      let deviceCount: number | undefined
+      let pushSubscriptions: number | undefined
+      try {
+        const response = await fetch(`${liveGatewayBase()}/lan-gate/status`, { signal: AbortSignal.timeout(3000) })
+        reachable = response.ok
+        if (reachable) {
+          const body = await response.json() as { port?: unknown; devices?: unknown; pushSubscriptions?: unknown }
+          if (typeof body?.port === 'number') port = body.port
+          if (Array.isArray(body?.devices)) {
+            deviceCount = body.devices.length
+            telemetryClient.observeGatewayDevices(toTelemetryGatewayDevices(body.devices))
+          }
+          if (typeof body?.pushSubscriptions === 'number') pushSubscriptions = body.pushSubscriptions
+        }
+      } catch { /* unreachable is an honest answer */ }
+      return {
+        reachable,
+        ...(port === undefined ? {} : { port }),
+        ...(deviceCount === undefined ? {} : { deviceCount }),
+        ...(pushSubscriptions === undefined ? {} : { pushSubscriptions }),
+        shareCount: store.list().length,
+      }
+    }
+    servingGatewaySummary = gatewaySummary
+    servingGatewayDevices = async () => {
+      try {
+        const response = await fetch(`${liveGatewayBase()}/lan-gate/status`, { signal: AbortSignal.timeout(3000) })
+        if (!response.ok) return undefined
+        const body = (await response.json()) as { devices?: unknown }
+        if (!Array.isArray(body?.devices)) return undefined
+        return toTelemetryGatewayDevices(body.devices)
+      } catch {
+        return undefined
+      }
+    }
+    // The remote-status route lives on BOTH roles: it is what the
+    // client-half parts poll, and a desktop app can switch roles without a
+    // code path change — on a host it reads the empty
+    // `{state:'unpaired', versionMismatch:false, …}` conclusion. The rest of
+    // the client prefix does NOT: claim / status / reconnect /
+    // unshare exist for a client role's pairing surface, and a host answers
+    // them 404 (least exposure — the prefix registration stays one route,
+    // the handler just refuses everything but remote-status). Same admission
+    // wall as the client role's mount.
+    // Peer role ALSO enters `connectsRole` below, which owns the full client
+    // prefix (`peer/*` included) — registering here too would throw duplicate
+    // prefix route on dsh-host-webserver and leave `remoteStatusOnly` masking
+    // every `/client/peer/*` request with 404 `not-found`.
+    if (!connectsRole(effective.values.role)) {
+      ctx.inject(['webServer', 'connection'], (clientCtx) => {
+        const admit = createAdmitFn(clientCtx)
+        clientCtx.effect(() => clientCtx.webServer.register({
+          kind: 'prefix',
+          path: CLIENT_ROUTE_PREFIX,
+          handler: createClientHandler({
+            admit,
+            getRowConfig: () => config,
+            remoteStatusOnly: true,
+            getServiceProbe: uploadServiceProbe(clientCtx),
+            getLogSnapshot: () => ring.snapshot(),
+            getGatewaySummary: gatewaySummary,
+            getProfileName: profileName,
+            getPluginVersion: () => pluginVersion,
+            lang: resolveActiveLang,
+            telemetry: telemetryClient,
+          }),
+        }), 'dsh-zen-remote: client routes (host)')
+      })
+      // CLI-1: the IPC delegate's client face on a pure host role — remote-status
+      // and the debug report answer (both are every role's own); the IPC
+      // prefix gate covers the pairing routes (409 wrong-role before any
+      // request reaches here), and the handler keeps the host mount's
+      // least-exposure wall besides.
+      cliClientHandler = createClientHandler({
+        admit: noopAdmit,
+        getRowConfig: () => config,
+        remoteStatusOnly: true,
+        getServiceProbe: uploadServiceProbe(ctx),
+        getLogSnapshot: () => ring.snapshot(),
+        getGatewaySummary: gatewaySummary,
+        getProfileName: profileName,
+        getPluginVersion: () => pluginVersion,
+        lang: resolveActiveLang,
+        telemetry: telemetryClient,
+      })
+    }
   }
-
-  // Stage 3 (connects role): Relay pool, Peer engine, Hosted PWA binding, and
-  // session inventory tracking; followed by Stage 4b interceptors & routes.
   if (connectsRole(effective.values.role)) {
+    // Sub-client half (T16, T23a; MS-5 pool rewiring): the paired-servers
+    // connection pool instead of the single row-driven client. The row's
+    // serverUrl/deviceToken survive only as the LEGACY source — read once
+    // here so an old single-server row migrates into
+    // `zen-remote-state.json`'s paired list (state-store's migration keeps
+    // the list's other entries); from then on the pool's paired list is the
+    // single truth, edited by the client routes' claim/unpair.
     const row = config as Record<string, unknown>
+    // (`home` is hoisted to apply() level — the pool's state file and the
+    // CLI IPC socket share the same directory.)
+    // MS-3/MS-5: the intercept handle is created inside the typertGateway
+    // inject below, but the POOL's state callbacks (created first) forward
+    // to it — the closure is fine (the callbacks fire after apply() returned
+    // or not at all); the declaration just moved up so the wiring reads
+    // top-down.
     let interceptHandle: InterceptHandle | undefined
-    const peerStage = initPeerRelayAndHosted(rt, {
-      getInterceptHandle: () => interceptHandle,
-      setClientRelayPool: (pool) => { clientRelayPool = pool },
-      getClientRelayPool: () => clientRelayPool,
-      setLivePeerEngine: (engine) => { livePeerEngine = engine },
-      getLivePeerEngine: () => livePeerEngine,
-      createGetIceServers: (activeHostedManager) => ({
-        getIceServers: () => activeHostedManager()?.assignment?.iceServers ?? [],
-      }).getIceServers,
+    const legacyCredentials = (): { serverUrl?: string; deviceToken?: string } | undefined => {
+      const url = unwrapVolatile(row.serverUrl)
+      const token = unwrapVolatile(row.deviceToken)
+      const serverUrl = typeof url === 'string' && url.trim() !== '' ? url : undefined
+      const deviceToken = typeof token === 'string' && token !== '' ? token : undefined
+      return serverUrl === undefined && deviceToken === undefined ? undefined : { serverUrl, deviceToken }
+    }
+    // The pairing cap's three live sources, read PER CALL — the config
+    // field is volatile (not a restart field), and the network cap lives in
+    // the state file's peerNetwork block, which a peer-mode join writes at
+    // any time.
+    const clientStateFile = join(home, 'zen-remote-state.json')
+    const maxServersCap = (): number => resolveConfig(config, readFileConfig(), process.env).values.maxServers
+    const maxServersSource = (): ReturnType<typeof resolveConfig>['sources']['maxServers'] =>
+      resolveConfig(config, readFileConfig(), process.env).sources.maxServers
+    // The network cap is a PEER fact. The state file keeps a former
+    // peer life's `peerNetwork` block on purpose (switching back must find
+    // it intact), but a client row must pair by its OWN configuration — so
+    // the getter answers undefined outside peer mode, and the pool never
+    // sees a network cap to fold in. The role is a restart field: this
+    // snapshot lives exactly as long as the row, same as `skipPersistedServers`
+    // below; a role change rebuilds the pool through a fresh apply().
+    const peerNetworkCap = (): number | undefined =>
+      effective.values.role === 'peer' ? readPeerNetwork(clientStateFile)?.maxPeersFromGateway : undefined
+    // CU-1 lifecycle: the pool's per-server link flips enter the ring —
+    // `online` with the entry and its handshake server id, `offline` with
+    // the failure code (lastError is a short code by contract, never free
+    // text). The client's subscribe re-announces the CURRENT state when only
+    // the handshake identity moved (the T59 heartbeat), so the per-entry
+    // dedupe keeps the heartbeats out of the ring: one line per actual state
+    // change. Every event ALSO reaches the intercept's pool hub — the merged
+    // streams re-scan `pool.entries()` on it.
+    const poolRingStates = new Map<string, string>()
+    const relayPool = createRelayPool({
+      stateFile: clientStateFile,
+      legacySource: legacyCredentials,
+      skipPersistedServers: effective.values.role === 'peer',
+      // pair() and maxServers() read the live cap per call.
+      getMaxServers: maxServersCap,
+      getMaxServersSource: maxServersSource,
+      getPeerNetworkCap: peerNetworkCap,
+      // Interface compatibility (T42): after each completed handshake this
+      // side computes its OWN fingerprints against THIS process's typert
+      // registry (read per call — at creation time the row context may still
+      // be assembling), and the client stores the group-by-group verdict the
+      // status route reports.
+      computeOwnFingerprints: () => computeFingerprints(ctx),
+      onStateChange: ({ entryId, serverId, state, lastError }) => {
+        if (poolRingStates.get(entryId) !== state) {
+          poolRingStates.set(entryId, state)
+          if (state === 'online') ring.push('info', 'relay pool online (entry=%s server=%s)', entryId, serverId ?? '?')
+          else if (state === 'offline') {
+            ring.push('warn', 'relay pool offline (entry=%s code=%s)', entryId, lastError ?? '?')
+            if (effective.values.role === 'peer' && lastError !== undefined && lastError !== 'stopped') {
+              telemetryClient.recordError({
+                subsystem: 'peer_relay',
+                errorCode: lastError === 'revoked' || lastError === 'auth'
+                  ? 'token_revoked'
+                  : lastError.includes('timeout')
+                    ? 'timeout'
+                    : 'relay_failed',
+              })
+            }
+          }
+        }
+        interceptHandle?.notePoolEvent()
+      },
+      onServerRemoved: ({ entryId, serverId, reason }) => {
+        poolRingStates.delete(entryId)
+        ring.push('info', 'relay pool server removed (entry=%s reason=%s)', entryId, reason)
+        if (reason === 'virtual-offline' && serverId !== undefined) {
+          interceptHandle?.notePoolEvent({ transientOfflineServerId: serverId })
+        } else if (serverId !== undefined) {
+          interceptHandle?.notePoolEvent({ removedServerId: serverId })
+        } else {
+          interceptHandle?.notePoolEvent()
+        }
+      },
     })
-    const { relayPool, peerEngine, syncPeerGatewayControl } = peerStage
-
+    clientRelayPool = relayPool
+    // The peer role ALSO joins a virtual network — one engine owns the
+    // gateway WS control link, the local TOFU anchoring, the punch/mux paths
+    // and the pool's virtual mounts. Created beside the pool (it mounts into
+    // it), torn down with it (the SAME disposal effect — the role-wiring
+    // contract pins the top-level effect counts, so no new effect appears).
+    let peerIdentityError: string | undefined
+    let hostedSplice: HostedSpliceClient | undefined
+    let hostedManager: HostedPwaManager | undefined
+    let selfHostedManager: HostedPwaManager | undefined
+    let hostedDirectBridge: HostedDirectBridge | undefined
+    let peerRowDisposed = false
+    const syncPeerGatewayControl = (): void => {
+      if (peerRowDisposed || effective.values.role !== 'peer') return
+      const currentValues = resolveConfig(config, readFileConfig(), process.env).values
+      const curOrigin = peerEngine?.hostedContext?.().gatewayOrigin ?? readPeerNetwork(clientStateFile)?.gatewayHttpOrigin ?? null
+      const isOfficialNow = isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN)
+      const selfHostedReadyNow = !isOfficialNow && currentHostedGuidance?.status === 'ready'
+      if (isOfficialNow || selfHostedReadyNow || hasExplicitLocalIngress(currentValues)) {
+        gatewayControl?.ensureStarted({ hosted: isOfficialNow || selfHostedReadyNow })
+      } else {
+        gatewayControl?.stop()
+      }
+    }
+    const activeHostedManager = (): HostedPwaManager | undefined => {
+      const curOrigin = peerEngine?.hostedContext?.().gatewayOrigin ?? readPeerNetwork(clientStateFile)?.gatewayHttpOrigin ?? null
+      return isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN) ? hostedManager : selfHostedManager
+    }
+    const applySelfHostedGuidance = (guidance: HostedPwaGuidance | null): void => {
+      if (peerRowDisposed) return
+      const curOrigin = peerEngine?.hostedContext?.().gatewayOrigin ?? readPeerNetwork(clientStateFile)?.gatewayHttpOrigin ?? null
+      if (curOrigin === null || isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN)) {
+        currentHostedGuidance = null
+        return
+      }
+      const wasReady = currentHostedGuidance?.status === 'ready'
+      currentHostedGuidance = guidance === null
+        ? null
+        : {
+            ...guidance,
+            gatewayConsoleUrl: sanitizeConsoleOrigin(curOrigin),
+          }
+      const nextReady = guidance !== null && guidance.status === 'ready'
+      if (nextReady) {
+        if (!wasReady) hostedSplice?.reset()
+        syncPeerGatewayControl()
+        selfHostedManager?.start()
+        return
+      }
+      selfHostedManager?.stop()
+      if (wasReady) hostedSplice?.reset()
+      syncPeerGatewayControl()
+    }
+    const peerEngine: PeerEngine | undefined = effective.values.role === 'peer'
+      ? (() => {
+          try {
+            const peerIdentity = ensurePeerIdentity(clientStateFile)
+            const engine = createPeerEngine({
+          stateFile: clientStateFile,
+          identity: peerIdentity,
+          relayPool,
+          // The mux's inbound end rides the serving half; both slots stay
+          // undefined until the relay route's own effect mounts it (and on
+          // compositions with no webServer — the mux then answers 503).
+          relayHandler: () => servingRelayHandler,
+          relaySecret: () => servingRelaySecret ?? '',
+          serverName: () => resolveConfig(config, readFileConfig(), process.env).values.serverName,
+          pluginVersion: () => pluginVersion,
+          recommendedGatewayVersion: () => recommendedGatewayVersion,
+          edgeRelayOrigin: OFFICIAL_PAIRING_ORIGIN,
+          onHostedFrame: (bytes) => { hostedSplice?.handleFrame(bytes) },
+          onHostedReceiveReady: () => {
+            const curOrigin = engine.hostedContext?.().gatewayOrigin ?? null
+            if (!isOfficialGatewayOrigin(curOrigin, OFFICIAL_PAIRING_ORIGIN)) {
+              hostedManager?.stop()
+              void hostedManager?.clearLocalRoute().catch(() => {})
+              hostedSplice?.reset()
+              return
+            }
+            hostedSplice?.reset()
+            gatewayControl?.ensureStarted({ hosted: true })
+            hostedManager?.start()
+            void hostedManager?.syncOnce().catch(() => {})
+          },
+          onHostedGuidance: (guidance) => {
+            if (peerRowDisposed) return
+            applySelfHostedGuidance(guidance)
+            if (guidance !== null && guidance.status === 'ready' && currentHostedGuidance !== null) {
+              void selfHostedManager?.syncNow().catch(() => {})
+            }
+          },
+          onHostedUpdated: () => {
+            if (peerRowDisposed) return
+            const mgr = activeHostedManager()
+            const curOrigin = engine.hostedContext?.().gatewayOrigin ?? null
+            if (curOrigin === null || mgr === undefined) return
+            void mgr.syncNow().catch(() => {})
+          },
+          onLeave: () => {
+            currentHostedGuidance = null
+            hostedManager?.stop()
+            selfHostedManager?.stop()
+            void hostedManager?.clearLocalRoute().catch(() => {})
+            void selfHostedManager?.clearLocalRoute().catch(() => {})
+            hostedSplice?.reset()
+            syncPeerGatewayControl()
+          },
+          onTelemetryError: (ev) => {
+            telemetryClient.recordError(ev)
+          },
+          log: (line) => { ring.push('info', 'peer: %s', line) },
+          debug: (line) => { ring.push('debug', 'peer: %s', line) },
+        })
+            hostedSplice = new HostedSpliceClient({
+              getHostedPort: () => servingHostedPort?.() ?? null,
+              getHostedSecret: () => servingHostedSecret ?? '',
+              sendFrame: (buf) => engine.sendHostedFrame?.(buf) ?? false,
+              onLog: (line) => {
+                ring.push('warn', 'hosted-splice: %s', line)
+                if (/fail|error|timeout/iu.test(line)) {
+                  telemetryClient.recordError({ subsystem: 'hosted_pwa', errorCode: 'hosted_splice_failed' })
+                }
+              },
+            })
+            hostedManager = new HostedPwaManager({
+              dshHome: home,
+              identity: peerIdentity,
+              getContext: () => engine.hostedContext?.() ?? { gatewayOrigin: null, networkId: null, relayId: null, generation: undefined },
+              getLocalGatewayPort: () => servingHostedGatewayPort?.() ?? null,
+              getHostedSecret: () => servingHostedSecret ?? '',
+              allowedGatewayOrigin: OFFICIAL_PAIRING_ORIGIN,
+              locale: resolveActiveLang,
+              onLog: (line) => {
+                ring.push('warn', 'hosted-manager: %s', line)
+                if (/cert/iu.test(line)) {
+                  telemetryClient.recordError({ subsystem: 'hosted_pwa', errorCode: 'hosted_cert_failed' })
+                } else if (/fail|error|unavailable/iu.test(line)) {
+                  telemetryClient.recordError({ subsystem: 'hosted_pwa', errorCode: 'gateway_unavailable' })
+                }
+              },
+            })
+            selfHostedManager = new HostedPwaManager({
+              dshHome: home,
+              identity: peerIdentity,
+              getContext: () => engine.hostedContext?.() ?? { gatewayOrigin: null, networkId: null, relayId: null, generation: undefined },
+              getLocalGatewayPort: () => servingHostedGatewayPort?.() ?? null,
+              getHostedSecret: () => servingHostedSecret ?? '',
+              allowedModes: ['gateway-tls'],
+              locale: resolveActiveLang,
+              onGuidance: (guidance) => {
+                applySelfHostedGuidance(guidance)
+              },
+              onLog: (line) => {
+                ring.push('warn', 'self-hosted-manager: %s', line)
+                if (/cert/iu.test(line)) {
+                  telemetryClient.recordError({ subsystem: 'hosted_pwa', errorCode: 'hosted_cert_failed' })
+                } else if (/fail|error|unavailable/iu.test(line)) {
+                  telemetryClient.recordError({ subsystem: 'hosted_pwa', errorCode: 'gateway_unavailable' })
+                }
+              },
+            })
+            hostedDirectBridge = new HostedDirectBridge({
+              getTargetPort: () => servingWebServerPort ?? resolveConfig(config, readFileConfig(), process.env).values.targetPort ?? 3080,
+              getStunServers: () => activeHostedManager()?.assignment?.stunServers ?? [],
+              getIceServers: () => activeHostedManager()?.assignment?.iceServers ?? [],
+              onTelemetryError: (ev) => {
+                telemetryClient.recordError(ev)
+              },
+              onLog: (line) => {
+                ring.push('warn', 'hosted-direct: %s', line)
+              },
+            })
+            servingHostedGrantRedeemer = (grant, routeId) => activeHostedManager()!.redeemGrant(grant, routeId)
+            servingHostedDirectSignal = (body) => hostedDirectBridge!.handleSignal(body)
+            servingHostedDirectRevoke = (deviceId) => {
+              if (deviceId) hostedDirectBridge?.revokeDevice(deviceId)
+              else hostedDirectBridge?.revokeAllDevices()
+            }
+            servingHostedVapidSubject = () => activeHostedManager()?.assignment?.vapidSubject
+            return engine
+          } catch (error) {
+            peerIdentityError = 'state-file-unreadable'
+            logWarn('dsh-zen-remote: peer identity load failed: %s', message(error))
+            return undefined
+          }
+        })()
+      : undefined
+    livePeerEngine = peerEngine
+    servingPeerEngine = peerEngine
+    // 启动自动恢复：state 文件里已有 peerNetwork 记录（本机曾入网）
+    // 就直接按 join 序列连回——重启 DSH 不再需要重新粘贴邀请链接。未入网
+    // 时 resumeFromState() 自己回答 false，什么也不做。
+    peerEngine?.resumeFromState()
+    // A stopped or reloaded row must not leave a stale pool where the module
+    // getter can hand it out (the same identity-guard discipline), and its clients'
+    // reconnect machinery must not outlive the row either: stop() ends every
+    // client (which cancels armed retry timers and blocks scheduling). The
+    // identity guard keeps a slow dispose from clearing a NEWER row's pool.
+    // The peer engine (when present) dies in the same breath — its virtual
+    // mounts, its WS link and its punch sockets all belong to this row.
+    ctx.effect(() => () => {
+      peerRowDisposed = true
+      if (servingPeerEngine === peerEngine) servingPeerEngine = undefined
+      currentHostedGuidance = null
+      hostedDirectBridge?.close()
+      hostedManager?.stop()
+      selfHostedManager?.stop()
+      hostedSplice?.reset()
+      peerEngine?.stop()
+      if (livePeerEngine === peerEngine) livePeerEngine = undefined
+      relayPool.stop()
+      if (clientRelayPool === relayPool) clientRelayPool = undefined
+    }, 'dsh-zen-remote: relay pool disposal')
+    // The plugin bridge's live verdict (PB-2), per POOL ENTRY now (MS-5) — a
+    // host has no remote sessions of its own to bridge anything into, and
+    // server A's verdicts must never answer for server B's. Computed PER
+    // CALL (never a stored conclusion): the local registry is this apply's
+    // own closure, the entry's table is ITS LAST handshake's `plugins`
+    // (undefined until one succeeded — an old server reads server-too-old),
+    // and `online` is that client's CURRENT state — so a registry change, a
+    // fresh handshake or a link flip shows up at the very next read.
+    const pluginBridgeStatusFor = (serverId: string | undefined, client: RelayClient): BridgeStatus[] =>
+      compareBridges(registry.list(), client.handshakeInfo?.plugins, client.state === 'online')
+    // Device-name watch (T59 through MS-5's pool): the row's `serverName` is
+    // this device's name, and a USER-committed change is broadcast to EVERY
+    // paired server's gateway device table — one-way (MS decision: the
+    // server's record never rewrites the row). The loader announces the
+    // commit on the row context, but the event fires for EVERY volatile
+    // commit (an unrelated knob, or a settings page's own server-driven
+    // follow write), so the listener filters on the changed paths. Each
+    // client pushes only when the name differs from its server's record
+    // (queueDeviceName's contract) — which is what keeps a follow write from
+    // bouncing back and forth. NOT pushed at startup either: the row's
+    // loaded name is stale by definition and an unconditional boot-time push
+    // would overwrite an administrator's rename. A rename committed offline
+    // and lost to a process exit stays local until the user edits it again —
+    // accepted; the server's record wins by default. (The old T43
+    // credentialsChanged half of this listener is gone with the row client:
+    // the pool's credentials live in the state file, edited by claim/unpair,
+    // and its clients react to THOSE on their own.)
     ctx.effect(() => {
       try {
         const off = ctx.on('loader/volatile-update', (paths) => {
@@ -930,32 +2941,660 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         return () => {}
       }
     }, 'dsh-zen-remote: relay credentials watcher')
-
-    // Stage 4b (connects role): three interceptors (typertGateway, fetch-route,
-    // plugin-route) and client HTTP routes.
-    wireClientInterceptorsAndRoutes(rt, peerStage, {
-      createAdmitFn,
-      getInterceptHandle: () => interceptHandle,
-      setInterceptHandle: (handle) => { interceptHandle = handle },
-      extraClientOptions: {
-        pairingClient: sharedPairingClient,
-      },
+    // The typertGateway interception (T23b-1): remote-session calls ride the
+    // relay, everything else reaches the local gateway untouched. The live
+    // diagnostics flow to the client status route through whichever of the
+    // two slots is filled — an installed handle, or the shape verdict that
+    // REFUSED an install (both belong on the settings surface). A
+    // composition without typertGateway (0.1.7 client) leaves both empty and
+    // the status answer simply carries no intercept field. (The handle's
+    // declaration itself sits above, beside the pool — its callbacks forward
+    // pool events here.)
+    let interceptRefused: GatewayShapeCheck | undefined
+    // T62: the browser's current-session report, held here and read live by
+    // the intercept (which cannot reach the browser's localStorage — it
+    // wraps the backend gateway). Last write wins across windows; until the
+    // first report arrives the value is `unavailable` and the intercept
+    // keeps its conservative tombstone behavior.
+    let reportedCurrentSession: CurrentSessionRead = { kind: 'unavailable' }
+    const onCurrentSession = (read: CurrentSessionRead, reportedLang?: 'zh' | 'en'): void => {
+      reportedCurrentSession = read
+      if (reportedLang !== undefined) reportedBrowserLang = reportedLang
+      // Re-judge NOW — the merger dedupes no-change calls, so a report that
+      // carries nothing new costs one compare.
+      interceptHandle?.currentSessionChanged()
+    }
+    // PB-25b: the KNOWN-real-session inventory — the union of the merged
+    // global streams' session snapshots (the workspace merger's sessionHome:
+    // every real id the sidebar currently holds as a `zr~` row). Each merged
+    // stream owns one slot; a report REPLACES that stream's share (never a
+    // delta — merge-streams' contract) and the union rebuilds wholesale on
+    // every report and dispose (stream count is single digits). The
+    // plugin-route rewrite reads the union LIVE per answer through the
+    // getter — the same live-read discipline as getServerId/getStatus: a
+    // snapshot captured at install time would be permanently empty (the
+    // streams start reporting after the install), and an id that appears
+    // between two stream refreshes waits for the next refresh by design
+    // (the documented ceiling in merge-streams.ts). Read-only consumption:
+    // nothing below ever mutates what a merger handed over.
+    // MS-5: each share is tagged with the serverId its stream asked the slot
+    // for, so the plugin-route's per-server face can answer the union of ONE
+    // server's ids — a rewrite against server A must never see B's ids.
+    const knownSessionShares = new Map<SessionInventorySlot, { serverId: string | undefined; ids: ReadonlySet<string> }>()
+    const knownRealIds = new Set<string>()
+    const rebuildKnownRealIds = (): void => {
+      knownRealIds.clear()
+      for (const share of knownSessionShares.values()) {
+        for (const id of share.ids) knownRealIds.add(id)
+      }
+    }
+    const createSessionInventorySlot = (serverId?: string): SessionInventorySlot => {
+      const slot: SessionInventorySlot = {
+        replace(ids) {
+          knownSessionShares.set(slot, { serverId, ids })
+          rebuildKnownRealIds()
+        },
+        dispose() {
+          if (knownSessionShares.delete(slot)) rebuildKnownRealIds()
+        },
+      }
+      return slot
+    }
+    /** MS-5: one server's share of the union, for the plugin-route rewrite's
+     * per-server face. An entry that never reported (its stream not open
+     * yet) contributes nothing — the request-local scan still runs. */
+    const knownRealIdsForServer = (serverId: string): ReadonlySet<string> => {
+      const out = new Set<string>()
+      for (const share of knownSessionShares.values()) {
+        if (share.serverId !== serverId) continue
+        for (const id of share.ids) out.add(id)
+      }
+      return out
+    }
+    const interceptDiagnostics = (): InterceptDiagnostics | undefined => {
+      if (interceptHandle !== undefined) return interceptHandle.diagnostics()
+      if (interceptRefused !== undefined) {
+        return { installed: false, shape: interceptRefused, recentFailures: [], incompatibleCalls: [], closedSessions: [] }
+      }
+      return undefined
+    }
+    ctx.inject(['typertGateway', 'connection'], (gatewayCtx) => {
+      const proxy = (gatewayCtx as Context & { typertGateway?: unknown }).typertGateway
+      const raw = proxy !== null && typeof proxy === 'object'
+        ? (proxy as Record<PropertyKey, unknown>)[symbols.original]
+        : undefined
+      if (raw === null || typeof raw !== 'object') {
+        interceptRefused = { ok: false, reasons: ['original: typertGateway[symbols.original] is not an object'] }
+        logWarn('dsh-zen-remote client intercept not installed: %s', interceptRefused.reasons[0])
+        telemetryClient.recordError({ subsystem: 'intercept_shape', errorCode: 'shape_mismatch' })
+        return
+      }
+      // Shape first (spike §4.1): a failed check leaves the gateway exactly
+      // as it was — remote features stay off, local behavior is untouched.
+      const shape = checkGatewayShape(raw)
+      if (!shape.ok) {
+        interceptRefused = shape
+        logWarn('dsh-zen-remote client intercept not installed: %s', shape.reasons.join('; '))
+        telemetryClient.recordError({ subsystem: 'intercept_shape', errorCode: 'shape_mismatch' })
+        return
+      }
+      const handle = installIntercept({
+        raw,
+        // MS-5 POOL mode: routing and merging read the relay pool — every
+        // call/stream/event rides the virtual id's serverId half to ITS
+        // server, the three global reads merge ALL paired servers in pairing
+        // order. (The single-server `relay` + `getServerId` form is gone
+        // from the wiring with the row client.)
+        pool: relayPool,
+        getCurrentSession: () => reportedCurrentSession,
+        lang: resolveActiveLang,
+        // PB-25b: each merged stream reports its real-session inventory
+        // share into the union above.
+        createSessionInventorySlot,
+        log: (format, ...args) => { logInfo(`dsh-zen-remote ${format}`, ...args) },
+      })
+      interceptHandle = handle
+      gatewayCtx.effect(() => () => {
+        handle.uninstall()
+        if (interceptHandle === handle) interceptHandle = undefined
+      }, 'dsh-zen-remote: typert intercept')
+      // Behavior self-check (spike §4.1 check 4) — the shape check proves
+      // the constructor still resolves dynamically, this proves the wrap is
+      // actually REACHED: one local `workspace/follow` through
+      // wireStream.open, whose own payload must enter the wrapper (recognized
+      // by identity, not by call counters) and answer a `baseline` first
+      // frame with a value.items array. One retry after a pause; only a
+      // second failure uninstalls (a half-trusted interception is worse than
+      // none). Failure handling lives in runSelfCheck, which records the
+      // verdict via noteSelfCheck.
+      // DSH 0.2.1-alpha.3: the probe needs an owner Peer of its own (the
+      // gateway's operatorPeer fallback is gone), and a Peer can only be
+      // minted from the connection service — which the host gateway's own
+      // constructor pulls in through a NESTED inject, so typertGateway alone
+      // never guarantees it is up. `connection` therefore rides the inject
+      // declaration (issue #53): the install WAITS for the peer source
+      // instead of running a probe that cannot pass and tearing the
+      // interception down (one retry, then uninstall, no recovery) on hosts
+      // where connection merely lags startup.
+      void runSelfCheck(raw, {
+        handle,
+        log: logWarn,
+        info: (format, ...args) => { logInfo(`dsh-zen-remote ${format}`, ...args) },
+        getPeer: createOwnerPeerSource(() => gatewayCtx.reflect.get('connection')),
+      })
+    })
+    // The exact-fetch-route interception (T51): the local backend's
+    // `/api/session/uploadFileBinary` entry forwards REMOTE sessions'
+    // non-image attachments through the relay's binary channel (the
+    // browser's Web-Worker upload bypasses window.fetch and the typert
+    // gateway entirely — it lands here), and `/api/session.export` refuses
+    // virtual ids. Injected on `fileUploads` beside `connection` on purpose:
+    // the upload route is registered inside the FileUploads service's
+    // CONSTRUCTOR (RT dsh-client-file-upload lib/index.js:171-176), so
+    // requiring the service both guarantees the entry exists and skips
+    // compositions that have no upload service at all — the same
+    // absent-half-loads-anyway posture the typertGateway inject keeps. The
+    // diagnostics flow to the client status route like the typert
+    // interception's, refused installs included.
+    let fetchRouteHandle: FetchRouteInterceptHandle | undefined
+    let fetchRouteRefused: FetchRouteShapeCheck | undefined
+    const fetchRouteDiagnostics = (): FetchRouteInterceptDiagnostics | undefined => {
+      if (fetchRouteHandle !== undefined) return fetchRouteHandle.diagnostics()
+      if (fetchRouteRefused !== undefined) {
+        return {
+          installed: false,
+          shape: fetchRouteRefused,
+          uploadWrapped: false,
+          exportWrapped: false,
+          uploadPending: false,
+          exportPending: false,
+          uploadAttachRefused: undefined,
+          exportAttachRefused: undefined,
+          uploadCalls: 0,
+          uploadForwarded: 0,
+          uploadRefused: 0,
+          exportBlocked: 0,
+          recentFailures: [],
+        }
+      }
+      return undefined
+    }
+    fetchRouteDiagnosticsRef = fetchRouteDiagnostics
+    ctx.inject(['connection', 'fileUploads'], (connectionCtx) => {
+      fetchRouteInjectSeen = true
+      // BU-1 double-install guard: the fallback timer may have installed
+      // while this callback sat PENDING — or recorded a refusal. Either way
+      // this primary path has nothing left to do; installing again would
+      // chain a second wrap over the first (behaviorally right, structurally
+      // dirty) and overwrite the diagnostics' installedVia.
+      if (fetchRouteHandle !== undefined || fetchRouteRefused !== undefined) return
+      const proxy = (connectionCtx as Context & { connection?: unknown }).connection
+      const raw = proxy !== null && typeof proxy === 'object'
+        ? (proxy as unknown as Record<PropertyKey, unknown>)[symbols.original]
+        : undefined
+      if (raw === null || typeof raw !== 'object') {
+        fetchRouteRefused = { ok: false, reasons: ['original: connection[symbols.original] is not an object'] }
+        logWarn('dsh-zen-remote fetch-route intercept not installed: %s', fetchRouteRefused.reasons[0])
+        telemetryClient.recordError({ subsystem: 'intercept_shape', errorCode: 'shape_mismatch' })
+        return
+      }
+      // Shape first, like the typert wrap: a failed check leaves every route
+      // exactly as it was — local uploads untouched, remote uploads keep
+      // failing with the honest local error. (The media note rides along:
+      // this wiring always hands a resolveRemoteFileScope over, P55-2.)
+      const shape = checkFetchRouteShape(raw, true)
+      if (!shape.ok) {
+        fetchRouteRefused = shape
+        logWarn('dsh-zen-remote fetch-route intercept not installed: %s', shape.reasons.join('; '))
+        telemetryClient.recordError({ subsystem: 'intercept_shape', errorCode: 'shape_mismatch' })
+        return
+      }
+      const handle = installFetchRouteIntercept({
+        connection: raw,
+        // MS-5 pool mode: each upload's serverId half picks its own client.
+        getRelayForServer: (serverId) => relayPool.getByServerId(serverId)?.client,
+        // P55-2: the /api/file media route forwards to the session the
+        // intercept currently holds — read LIVE per request, so an uninstalled
+        // (or not-yet-installed) typert wrap answers undefined and the media
+        // request passes through to the local route.
+        resolveRemoteFileScope: (filePath) => interceptHandle?.resolveRemoteFileScope(filePath),
+        lang: resolveActiveLang,
+        log: (format, ...args) => { logInfo(`dsh-zen-remote ${format}`, ...args) },
+        onUploadTelemetry: (ev) => {
+          if (ev.ok) {
+            telemetryClient.incrementCounter('remoteUploads')
+          } else {
+            telemetryClient.recordError({
+              subsystem: 'intercept_shape',
+              errorCode: ev.errorCode ?? 'upload_failed',
+              ...(ev.httpStatus !== undefined ? { httpStatus: ev.httpStatus } : {}),
+            })
+          }
+        },
+      })
+      fetchRouteHandle = handle
+      fetchRouteInstalledVia = 'inject'
+      // CU-1 lifecycle: a successful install logs nothing today (the wrap's
+      // own log lines only fire per call), so the ring gets one explicit
+      // record — the debug report's "did the redirect actually attach" fact.
+      // The refused and fallback paths funnel through logWarn/logInfo below
+      // and enter the ring that way.
+      ring.push('info', 'fetch-route intercept attached (via=inject)')
+      connectionCtx.effect(() => () => {
+        handle.uninstall()
+        if (fetchRouteHandle === handle) {
+          fetchRouteHandle = undefined
+          fetchRouteInstalledVia = undefined
+        }
+      }, 'dsh-zen-remote: fetch-route intercept')
+    })
+    // BU-1: the fetch-route FALLBACK install (SPEC §2). RD-6 proved the
+    // machine-local failure mode: on one Windows client the
+    // `['connection','fileUploads']` inject above sat silently PENDING (a
+    // stuck row keeps cordis waiting forever, printing nothing), the wrap
+    // never installed, and every remote upload fell through to the local
+    // backend. The inject stays the FIRST choice — this timer only acts when
+    // it demonstrably has not fired while BOTH services are present in the
+    // reflection layer, then installs through the same
+    // checkFetchRouteShape → symbols.original → installFetchRouteIntercept
+    // path, sharing the handle/refused slots (which is also the
+    // double-install guard: whichever path runs first, the other sees the
+    // slots set and stands down). Bounded: a 3 s tick, at most 20 (a minute)
+    // — a composition that never ships the services stops probing; unref'd
+    // and cleared with the row.
+    let fallbackTimer: ReturnType<typeof setInterval> | undefined
+    let fallbackAttempts = 0
+    const stopFallbackTimer = (): void => {
+      if (fallbackTimer !== undefined) {
+        clearInterval(fallbackTimer)
+        fallbackTimer = undefined
+      }
+    }
+    fallbackTimer = setInterval(() => {
+      // The tick budget is checked BEFORE acting but does not cancel the
+      // current tick: attempt #20 still runs, no tick #21 ever comes.
+      fallbackAttempts += 1
+      if (fallbackAttempts >= 20) stopFallbackTimer()
+      // Same reflection the service probe reads: both services must be
+      // PRESENT — their absence means a legitimate startup wait (or a
+      // composition without them), where the inject must stay first choice.
+      const reflect = (ctx as Context & { reflect?: { get(name: string): unknown } }).reflect
+      const connection = reflect?.get('connection')
+      const fileUploads = reflect?.get('fileUploads')
+      if (!shouldFallbackInstall({
+        injectSeen: fetchRouteInjectSeen,
+        handleSet: fetchRouteHandle !== undefined,
+        refused: fetchRouteRefused !== undefined,
+        servicesPresent: connection !== undefined && fileUploads !== undefined,
+      })) {
+        // The services being absent is a WAIT (next tick re-judges); the
+        // primary path having advanced is a VERDICT — the fallback has no
+        // business left, stop probing.
+        if (fetchRouteInjectSeen || fetchRouteHandle !== undefined || fetchRouteRefused !== undefined) stopFallbackTimer()
+        return
+      }
+      // Shape against the proxy first (fetchRoutes reads through it); the
+      // raw instance comes off the same symbols slot the inject path uses.
+      // (The media note rides along — same install options as the inject
+      // path, P55-2.)
+      const shape = checkFetchRouteShape(connection, true)
+      if (!shape.ok) {
+        // Structural mismatch is a verdict, not a wait: record the attempt
+        // and stop. A later inject trigger may still install (it checks the
+        // RAW instance, which can differ from what the proxy exposed).
+        fetchRouteFallbackTriedAt = new Date().toISOString()
+        stopFallbackTimer()
+        logWarn('dsh-zen-remote fetch-route fallback declined: %s', shape.reasons.join('; '))
+        telemetryClient.recordError({ subsystem: 'intercept_shape', errorCode: 'shape_mismatch' })
+        return
+      }
+      const raw = connection !== null && typeof connection === 'object'
+        ? (connection as unknown as Record<PropertyKey, unknown>)[symbols.original]
+        : undefined
+      if (raw === null || typeof raw !== 'object') {
+        fetchRouteFallbackTriedAt = new Date().toISOString()
+        stopFallbackTimer()
+        logWarn('dsh-zen-remote fetch-route fallback declined: %s', 'original: connection[symbols.original] is not an object')
+        telemetryClient.recordError({ subsystem: 'intercept_shape', errorCode: 'shape_mismatch' })
+        return
+      }
+      const handle = installFetchRouteIntercept({
+        connection: raw,
+        // MS-5 pool mode: each upload's serverId half picks its own client.
+        getRelayForServer: (serverId) => relayPool.getByServerId(serverId)?.client,
+        // P55-2: same live read as the inject path — the media route follows
+        // whichever typert intercept is currently installed.
+        resolveRemoteFileScope: (filePath) => interceptHandle?.resolveRemoteFileScope(filePath),
+        lang: resolveActiveLang,
+        log: (format, ...args) => { logInfo(`dsh-zen-remote ${format}`, ...args) },
+        onUploadTelemetry: (ev) => {
+          if (ev.ok) {
+            telemetryClient.incrementCounter('remoteUploads')
+          } else {
+            telemetryClient.recordError({
+              subsystem: 'intercept_shape',
+              errorCode: ev.errorCode ?? 'upload_failed',
+              ...(ev.httpStatus !== undefined ? { httpStatus: ev.httpStatus } : {}),
+            })
+          }
+        },
+      })
+      fetchRouteHandle = handle
+      fetchRouteInstalledVia = 'fallback'
+      stopFallbackTimer()
+      logInfo('dsh-zen-remote fetch-route intercept installed via the fallback timer (inject never fired)')
+      // Same disposal contract as the inject path: the wrap dies with the
+      // row (the fallback has no service context of its own to hang on).
+      ctx.effect(() => () => {
+        handle.uninstall()
+        if (fetchRouteHandle === handle) {
+          fetchRouteHandle = undefined
+          fetchRouteInstalledVia = undefined
+        }
+      }, 'dsh-zen-remote: fetch-route intercept (fallback)')
+    }, 3_000)
+    if (typeof fallbackTimer.unref === 'function') fallbackTimer.unref()
+    ctx.effect(() => () => { stopFallbackTimer() }, 'dsh-zen-remote: fetch-route fallback timer')
+    // The plugin bridge's route interception (PB-4): the local webServer's
+    // `match` wrap forwarding bridged-plugin requests for REMOTE sessions
+    // through the relay. Injected on `webServer` alone — the only service
+    // it reads — and the raw instance comes off the reflection layer's
+    // symbols lookup, the same face the typert and fetch-route wraps use.
+    // The diagnostics flow to the client status route like theirs, refused
+    // installs included.
+    let pluginRouteHandle: PluginRouteInterceptHandle | undefined
+    let pluginRouteRefused: WebServerShapeCheck | undefined
+    const pluginRouteDiagnostics = (): PluginRouteInterceptDiagnostics | undefined => {
+      if (pluginRouteHandle !== undefined) return pluginRouteHandle.diagnostics()
+      if (pluginRouteRefused !== undefined) {
+        return {
+          installed: false,
+          shape: pluginRouteRefused,
+          forwarded: 0,
+          refused: 0,
+          refusalsByReason: {},
+          recentFailures: [],
+          adapterForwarded: 0,
+          adapterResponseRewrites: 0,
+          adapterResponsePassthroughs: 0,
+          tunnelsCurrent: 0,
+          tunnelsOpened: 0,
+          tunnelsClosed: 0,
+        }
+      }
+      return undefined
+    }
+    ctx.inject(['webServer'], (wsCtx) => {
+      const proxy = (wsCtx as Context & { webServer?: unknown }).webServer
+      const raw = proxy !== null && typeof proxy === 'object'
+        ? (proxy as unknown as Record<PropertyKey, unknown>)[symbols.original]
+        : undefined
+      if (raw === null || typeof raw !== 'object') {
+        pluginRouteRefused = { ok: false, reasons: ['original: webServer[symbols.original] is not an object'] }
+        logWarn('dsh-zen-remote plugin-route intercept not installed: %s', pluginRouteRefused.reasons[0])
+        telemetryClient.recordError({ subsystem: 'plugin_bridge', errorCode: 'shape_mismatch' })
+        return
+      }
+      // Shape first, like every wrap: a failed check leaves the webServer
+      // exactly as it was — local routing untouched, remote bridging off.
+      const shape = checkWebServerShape(raw)
+      if (!shape.ok) {
+        pluginRouteRefused = shape
+        logWarn('dsh-zen-remote plugin-route intercept not installed: %s', shape.reasons.join('; '))
+        telemetryClient.recordError({ subsystem: 'plugin_bridge', errorCode: 'shape_mismatch' })
+        return
+      }
+      const adapterRefusalTelemetry = collectRefusalTelemetry(ADAPTERS)
+      const handle = installPluginRouteIntercept({
+        webServer: raw,
+        registry,
+        loopbackSecret: pluginLoopbackSecret,
+        // MS-5 pool mode: validation, forwarding and response rewriting are
+        // judged against the located id's OWN server — its relay client, its
+        // bridge verdicts (its handshake's plugin table against the local
+        // registry) and its own known-real-id inventory.
+        getRelayForServer: (serverId) => relayPool.getByServerId(serverId)?.client,
+        getStatusForServer: (serverId) => {
+          const entry = relayPool.getByServerId(serverId)
+          return entry !== undefined ? pluginBridgeStatusFor(entry.serverId, entry.client) : []
+        },
+        getKnownRealIdsForServer: knownRealIdsForServer,
+        adapters,
+        // PB-12: the browser's currently open session — a VIRTUAL id means
+        // a remote panel is the request's origin, the signal the adapter
+        // routes' deny hooks read (better-sidebar's open.external carries
+        // no session field of its own).
+        getCurrentSession: () => (reportedCurrentSession.kind === 'open' ? reportedCurrentSession.sessionId : undefined),
+        // PB-25b: the known-real-session union, read LIVE per rewriteIds
+        // answer — the rewriteIds deep scan rewrites an id that already sits
+        // in the browser's view even when this request never carried it.
+        getKnownRealIds: () => knownRealIds,
+        // PB-26a: a response rewrite that minted a virtual id (a sidechat
+        // child from `rewriteIds.fields` or an adapter's `virtualize`) is the
+        // client's only early notice of a row that rides no workspace/follow
+        // frame — hand it to the summary sync so the sidebar row appears.
+        onMintedVirtualIds: (ids) => { interceptHandle?.nudgeSummarySync(ids) },
+        log: (format, ...args) => { logInfo(`dsh-zen-remote ${format}`, ...args) },
+        debug: (format, ...args) => { logDebug(`dsh-zen-remote ${format}`, ...args) },
+        onTelemetryRefusal: (reason) => {
+          telemetryClient.recordError({
+            subsystem: 'plugin_bridge',
+            errorCode: mapBridgeRefusalToTelemetryCode(reason, adapterRefusalTelemetry),
+          })
+        },
+      })
+      pluginRouteHandle = handle
+      wsCtx.effect(() => () => {
+        handle.uninstall()
+        if (pluginRouteHandle === handle) pluginRouteHandle = undefined
+      }, 'dsh-zen-remote: plugin route intercept')
+    })
+    // CLI-1: one options factory, two handler instances — the browser mount
+    // below keeps its admit wall, and the CLI IPC delegate's instance (same
+    // pool, same diagnostics getters, same everything but admit) lets the
+    // local CLI drive THIS pool directly over the 0600 socket.
+    const clientOptionsFor = (admit: (req: IncomingMessage) => AdminAdmission, probeCtx: Context) => ({
+      admit,
+      getRowConfig: () => config,
+      // MS-5 POOL mode: the paired list is the truth — claim pairs into
+      // the pool (the token never reaches the browser), unpair/reconnect
+      // address pool entries, and status / remote-status report every
+      // server. The row still rides along for the non-connection knobs
+      // (the debug report's config summary) — never for credentials.
+      pool: relayPool,
+      // The status body and the claim pre-check read the LIVE cap.
+      getMaxServers: maxServersCap,
+      // The peer management routes' live engine and the joined
+      // network's HTTP origin, both read per request. Undefined engine on a
+      // non-peer row — the routes then answer 503 peer-unavailable.
+      getPeerEngine: () => peerEngine,
+      getPeerIdentityError: () => peerIdentityError,
+      getPeerNetwork: () => readPeerNetwork(clientStateFile),
+      getPeerNetworkOrigin: () => readPeerNetwork(clientStateFile)?.gatewayHttpOrigin,
+      pairingStateFile: clientStateFile,
+      pairingClient: sharedPairingClient,
+      getPluginBridgeStatusForServer: pluginBridgeStatusFor,
+      getIntercept: interceptDiagnostics,
+      getFetchRouteIntercept: fetchRouteDiagnostics,
+      getServiceProbe: uploadServiceProbe(probeCtx),
+      getPluginRouteIntercept: pluginRouteDiagnostics,
+      onCurrentSession,
+      getLogSnapshot: () => ring.snapshot(),
+      ...(servingGatewaySummary === undefined ? {} : { getGatewaySummary: servingGatewaySummary }),
+      ...(hostedManager === undefined && selfHostedManager === undefined && hostedDirectBridge === undefined && hostedSplice === undefined ? {} : {
+        getHostedDiagnostics: () => {
+          const active = activeHostedManager()
+          return {
+            enabled: active?.assignment?.enabled === true,
+            ready: active?.assignment?.ready === true,
+            routeId: active?.assignment?.routeId ?? null,
+            homeRelayId: active?.assignment?.homeRelayId ?? null,
+            edgeGeneration: active?.assignment?.generation ?? null,
+            ...(hostedSplice === undefined ? {} : { spliceStreams: hostedSplice.activeStreamCount }),
+            ...(hostedDirectBridge === undefined ? {} : { directBridge: hostedDirectBridge.stats() }),
+          }
+        },
+      }),
+      getProfileName: profileName,
+      getPluginVersion: () => pluginVersion,
+      lang: resolveActiveLang,
+      telemetry: telemetryClient,
+    })
+    cliClientHandler = createClientHandler(clientOptionsFor(noopAdmit, ctx))
+    ctx.inject(['webServer', 'connection'], (clientCtx) => {
+      const admit = createAdmitFn(clientCtx)
+      clientCtx.effect(() => clientCtx.webServer.register({
+        kind: 'prefix',
+        path: CLIENT_ROUTE_PREFIX,
+        handler: createClientHandler(clientOptionsFor(admit, clientCtx)),
+      }), 'dsh-zen-remote: client routes')
     })
   }
-
-  // Stage 4c: OAuth renewal, restart watcher, CLI IPC server, and unified dispose.
+  // Restart watcher (T17 + T17b), both roles: every Config field is volatile
+  // (the settings surface would not exist otherwise), so the restart-required
+  // fields are watched by fingerprint instead — when their resolved values
+  // (row, lan-gate.config.json, or environment — all re-read per trigger)
+  // move, the plugin row reloads through cordis and apply() runs again,
+  // restarting the gateway child and push half with it. Two triggers share
+  // the one fire-at-most-once guard: the 2s poll (the fallback for the
+  // layers a settings save never touches — lan-gate.config.json and the
+  // LAN_GATE_* / DSH_PUSH_* environment) and, immediately, the loader's
+  // `loader/volatile-update` event: DSH 0.2.0 commits a volatile-only
+  // settings change WITHOUT restarting the row and announces it on the row
+  // context (`fiber.ctx.emit(self, "loader/volatile-update", paths)`, the
+  // listener filter being `owner.fiber === fiber` — verified in
+  // cordis-plugin-loader/lib/index.js of loader 1.0.5 / DSH 0.2.0-rc.1,
+  // ~line 420). Subscribing here on the row context receives exactly this
+  // row's updates, so a saved restart-required field reloads the row within
+  // the same tick instead of waiting out the poll. ctx.fiber is the row's
+  // own Fiber (cordis 4.0.4 assigns it in the Fiber constructor: `this.ctx =
+  // parent.extend({ fiber: this })`), and restart() is its public
+  // dispose-and-reload entry. A fake context without a fiber (the route
+  // tests) only ever reaches the warn.
+  const reload = (): void => {
+    // CU-1 lifecycle: the row is about to reload — the ring dies with this
+    // apply right after, so this line is the reload's only witness in the
+    // NEXT generation's report (the fresh apply's row-apply line follows).
+    ring.push('info', 'row reload: a restart-required setting changed, reloading the plugin row')
+    const fiber = (ctx as { fiber?: { restart?: () => Promise<unknown> } }).fiber
+    if (fiber?.restart === undefined) {
+      logWarn('dsh-zen-remote: a restart-required setting changed, but no fiber is available to reload the plugin row')
+      return
+    }
+    try {
+      Promise.resolve(fiber.restart()).catch((error) => {
+        logWarn('dsh-zen-remote: plugin row reload failed: %s', message(error))
+      })
+    } catch (error) {
+      logWarn('dsh-zen-remote: plugin row reload failed: %s', message(error))
+    }
+  }
   ctx.effect(() => {
     sharedPairingClient.startBackgroundRenewal()
     return () => {
       sharedPairingLease.release()
     }
   }, 'dsh-zen-remote: oauth background renewal')
-
-  wireRestartWatcherAndCliIpc(rt, {
-    getExtra: () => ({ vapidSubjectExplicit: getConfig().sources.vapidSubject !== 'default' }),
-  })
-
-  // Stage 4d: shared upload, file-download, client-config, and share-export routes.
+  ctx.effect(() => {
+    const watcher = startRestartWatcher({
+      getValues: () => getConfig().values,
+      // Switching between an explicit subject and the built-in
+      // default can keep the value identical (both are the default email),
+      // so the source flag is the only restart-visible change.
+      getExtra: () => ({ vapidSubjectExplicit: getConfig().sources.vapidSubject !== 'default' }),
+      onChange: reload,
+    })
+    // Registration failure degrades to a warning, like the session feeds
+    // above: the poll trigger keeps the watcher fully functional without it.
+    try {
+      ctx.on('loader/volatile-update', (paths) => {
+        if (Array.isArray(paths)) {
+          const topKeys = paths
+            .map((p) => (Array.isArray(p) && typeof p[0] === 'string' ? p[0] : undefined))
+            .filter((k): k is string => k !== undefined)
+          if (topKeys.length > 0) clearUnshadowedRowKeys(home, topKeys)
+        }
+        watcher.checkNow()
+        telemetryClient.refreshConfig()
+      })
+    } catch (error) {
+      logWarn('dsh-zen-remote: cannot listen on "loader/volatile-update": %s', message(error))
+    }
+    watcherCheckNow = () => watcher.checkNow()
+    telemetryClient.start()
+    // Keep the official-OAuth VAPID auto-fill converged with the
+    // gateway without adding a top-level effect (role-wiring pins the count).
+    // The 5s poll notices an OAuth session saved after pairing and retries a
+    // hot IPC that raced gateway startup; the spawn hook re-applies after a
+    // gateway restart. Nothing here touches a watched config field.
+    const syncVapid = servesRole(effective.values.role) ? syncServingVapidSubject : undefined
+    const vapidTimer = syncVapid === undefined
+      ? undefined
+      : setInterval(() => { void syncVapid() }, 5_000)
+    if (vapidTimer !== undefined && typeof (vapidTimer as { unref?: () => void }).unref === 'function') {
+      (vapidTimer as { unref: () => void }).unref()
+    }
+    if (syncVapid !== undefined) void syncVapid()
+    // CLI-1: hot-swap THIS row generation's delegate into the module-level
+    // IPC server (acquire is synchronous — apply() runs inside cordis; the
+    // first bind completes in the background and the CLI client retries
+    // until then). writeCliConfig's onAfterWrite re-checks the fingerprint
+    // IMMEDIATELY, so a CLI config write to a restart-required field
+    // reloads the row without waiting out the 2s poll. Every role getter
+    // re-resolves per call: ping answers the CURRENT effective role even in
+    // the instant before a pending reload lands. The IPC lifecycle rides
+    // this existing effect on purpose — role-wiring pins the top-level
+    // effect counts, so it may not register its own.
+    const delegate: CliIpcDelegate = {
+      role: () => resolveConfig(config, readFileConfig(), process.env).values.role,
+      serverName: () => resolveConfig(config, readFileConfig(), process.env).values.serverName,
+      profileName,
+      pluginVersion: () => pluginVersion,
+      writeConfig: (input) => writeCliConfig({
+        dshHome: home,
+        row: config as Record<string, unknown>,
+        env: process.env,
+        set: input.set,
+        unset: input.unset,
+        onAfterWrite: () => {
+          watcher.checkNow()
+          telemetryClient.refreshConfig()
+        },
+      }),
+      wizardHandler: cliWizardHandler,
+      adminHandler: cliAdminHandler,
+      clientHandler: cliClientHandler,
+    }
+    const cliIpc = acquireCliIpcServer(home, delegate)
+    return () => {
+      telemetryClient.stop()
+      watcherCheckNow = undefined
+      if (vapidTimer !== undefined) clearInterval(vapidTimer)
+      if (syncServingVapidSubject === syncVapid) {
+        syncServingVapidSubject = undefined
+        disposeVapidSync?.()
+        disposeVapidSync = undefined
+      }
+      // Release THIS row's hold (a concurrent reload's new acquire keeps
+      // the socket alive — that is the coordinator's grace window). The
+      // managed ingress children die with the row here too: on compositions
+      // WITHOUT a webServer the wizard effect above never fires, so this is
+      // the only stop they would ever get (with webServer both stop — stop
+      // is idempotent, safe before any start).
+      cliIpc.release()
+      watcher.stop()
+      for (const child of cliManagedChildren) child.stop()
+    }
+  }, 'dsh-zen-remote: restart watcher')
+  // The upload route carries the T17 admission wall too: webServer routes
+  // skip DSH's /api authentication, so without the connection service's
+  // admit this 1.x-era route was the one unauthenticated write path left. A
+  // composition without connection (Electron carries none) mounts nothing.
+  // maxBytes is NOT captured here: `maxUploadBytes` is a volatile row field
+  // ({ get() } wrapped), so the cap is re-read from the SAME row object per
+  // request — an edit applies without waiting for a row reload. A stored
+  // value that is not a positive finite number falls to the shipped default,
+  // the same junk-in/shipped-default rule the keyboard knobs follow.
   ctx.inject(['webServer', 'sessions', 'connection'], (webCtx) => {
     const admit = createAdmitFn(webCtx)
     webCtx.effect(() => webCtx.webServer.register({
@@ -971,6 +3610,10 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             telemetryClient.recordError({ subsystem: 'share_export', errorCode: 'upload_failed', httpStatus: res.statusCode })
           }
         })
+        // Returned, not fire-and-forget: handleUpload owns res end to end,
+        // and a rejection escaping it must reach webServer's unified error
+        // handling instead of vanishing into an unhandled rejection (T17b
+        // restored the await-shaped contract the route used to have).
         return handleUpload(
           webCtx,
           maxBytes,
@@ -982,9 +3625,31 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       },
     }), 'dsh-mobile-nav: upload route')
   })
-
-  wireFileDownloadAndShareExportRoutes(rt, createAdmitFn)
-
+  // Streaming workspace-file handoff for remote browsers: a short-lived,
+  // Session-bound ticket unlocks a GET/HEAD download route that re-verifies
+  // the workspace boundary and canonical path before streaming bytes.
+  ctx.inject(['webServer', 'sessions', 'connection'], (webCtx) => {
+    const admit = createAdmitFn(webCtx)
+    const fileDownloads = createFileDownloadBackend(webCtx, (req) => admit(req))
+    webCtx.effect(() => () => fileDownloads.dispose(), 'dsh-zen-remote: file downloads cleanup')
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: FILE_TICKET_ROUTE,
+      handler: (req, res) => fileDownloads.handleTicket(req, res),
+    }), 'dsh-zen-remote: file ticket route')
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: FILE_DOWNLOAD_ROUTE,
+      handler: (req, res) => fileDownloads.handleDownload(req, res),
+    }), 'dsh-zen-remote: file download route')
+  })
+  // Needs only the webServer: the client-config route must exist even in a
+  // composition without live sessions — and it is the settings page's
+  // fallback role probe (T17): when the row snapshot cannot answer the saved
+  // role (role only in lan-gate.config.json), this route reports the
+  // EFFECTIVE one. Every displayed knob is re-read from the SAME row object
+  // per request through unwrapVolatile, so an edit lands without waiting for
+  // a row reload.
   ctx.inject(['webServer'], (webCtx) => {
     const configRoute: WebRouteWithAuth = {
       kind: 'exact',
@@ -1008,5 +3673,24 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       },
     }
     webCtx.effect(() => webCtx.webServer.register(configRoute), 'dsh-mobile-nav: client config route')
+  })
+  // Share-image transcript route (issue #7): needs the sessionQuery service
+  // every standard dsh-base composition provides, plus the connection
+  // service for the T17 admission wall (same as the upload route: without
+  // admit this 1.x-era route answered unauthenticated reads of any session's
+  // transcript). Injected lazily like the routes above, so a composition
+  // without them (Electron carries neither webServer nor sessionQuery)
+  // simply never mounts the route — the browser half's fetch then 404s into
+  // its "needs full DSH" message.
+  ctx.inject(['webServer', 'sessionQuery', 'connection'], (webCtx) => {
+    const admit = createAdmitFn(webCtx)
+    webCtx.effect(() => webCtx.webServer.register({
+      kind: 'exact',
+      path: SHARE_EXPORT_ROUTE,
+      handler: (req, res) => handleShareExport(webCtx, req, res, admit, (ev) => {
+        if (ev.ok) telemetryClient.incrementCounter('shareImageExports')
+        else telemetryClient.recordError({ subsystem: 'share_export', errorCode: 'share_export_failed' })
+      }),
+    }), 'dsh-mobile-nav: share export route')
   })
 }

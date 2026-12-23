@@ -7,8 +7,7 @@
 | --- | --- |
 | `package.json` | 单包声明：`dsh.bundle.patch` → `cordis.patch.yml`，`dsh.client` → `exports["./client"]` |
 | `cordis.patch.yml` | 组合层，**一行** insert（`dsh-zen-remote`）；网关与推送由主入口按角色加载，不各占一行 |
-| `src/index.ts` → `lib/index.js` | 主入口（插件行 `dsh-zen-remote`）：按四阶段编排 `src/wiring/`（运行时上下文、网络/VAPID、中继/Peer/托管 PWA、路由与三拦截器），按规范化 `stateFile` 路径维护进程级引用计数共享 `PairingOAuthClient` 单例（覆盖重叠热重载），并保留 `src/adapters/` 的唯一接线点 |
-| `src/wiring/` | `apply(ctx, config)` 四阶段接线模块：`src/wiring/runtime-context.ts`（Stage 1 运行时上下文、日志环、配置解析、遥测与适配器注册表）、`src/wiring/network-vapid.ts`（Stage 2 LAN/Tailscale 探测、VAPID 同步、网关与推送子插件加载、共享/闲置与向导管理）、`src/wiring/peer-relay-hosted.ts`（Stage 3 中继连接池、`PeerEngine`、托管 PWA 隧道与直连桥接）、`src/wiring/routes-interceptors.ts`（Stage 4 宿主机/子客户端路由、三拦截器安装、重启监测与 CLI IPC） |
+| `src/index.ts` → `lib/index.js` | 主入口（插件行 `dsh-zen-remote`）：读 `role`，host 就 `ctx.plugin()` 加载网关与推送子插件，并挂 host 路由（附件上传 / 客户端配置 / 分享导出 / 管理 / 子客户端 / 中继）；按规范化 `stateFile` 路径维护进程级引用计数共享 `PairingOAuthClient` 单例（覆盖重叠热重载）；也是 `src/adapters/` 的唯一接线点 |
 | `src/config.ts` | 配置模型：四层回退（env > 插件行 > `<DSH_HOME>/lan-gate.config.json` > 默认值）、loader 的 `Config` schema（全 volatile）、`resolveRole`（`host` / `client` / `peer`，非精确串降级 host）、`servesRole`（host+peer）/ `connectsRole`（client+peer）两个角色闸 |
 | `src/http.ts` | host 路由共用 JSON 响应封装与同源 POST 门（桌面端无 Origin 头的放行语义见 AGENTS.md 硬约束） |
 | `src/mime-types.ts` | 纯模块零 Node 依赖：文件名 MIME 精确登记表（`mimeTypeForFileName`）、剥离 Bidi/控制符/路径分隔符与首尾点空白的 `sanitizeFileName`、RFC 6266 `buildAttachmentDisposition`（ASCII fallback + RFC 5987 `filename*`）；host 下载路由与浏览器保存/分享共用 |
@@ -35,8 +34,7 @@
 | `src/peer/invite.ts` | `zr-net://` 邀请链接解析与网络 ID 校验；内网/回环主机判定与 `gateway-server/src/http/hostname.ts` 由 `test/hostname-privacy-parity.test.mjs` 对齐 |
 | `src/peer/ws-client.ts` | 零依赖 RFC6455 WebSocket 客户端（基于 Node http/https upgrade，避开 Node 全局代理对局域网/自建中继的劫持） |
 | `src/peer/pairing-oauth.ts` → `lib/peer/pairing-oauth.js` | 官方配对 OAuth 凭证客户端（浏览器 PKCE + 设备码）：Single-Flight 单飞刷新锁、先原子落盘再切内存态、主动预续签 + 休眠跳变检测 + `401` 按需刷新重试、严格区分终态（`invalid_grant` 清盘）与瞬态（`5xx`/`429`/网络错保盘退避）、跨账号/外部写盘代次隔离与旧单 token 网关平滑降级；并发状态机由 `docs/formal/OAuthTokenRenewal.tla` 形式化检验 |
-| `src/intercept.ts` | 子客户端本机拦截薄门面：装配 `src/intercept/` 子模块、包装 `typertGateway`、SWR 0ms 秒开三路追平、`session/page` 缓存、前台忙碌追踪与自动预热调度接线 |
-| `src/intercept/` | 拦截器内部模块：`src/intercept/protocol.ts`（纯协议层：远程写判定、请求/响应/事件帧虚拟 id 改写、`dsh-session:` 引用还原、工作区 cwd 匹配与全局读端点表）、`src/intercept/local-gateway.ts`（本机直连包装、共享中继回落、方法过滤与 `createLocalOnlyGateway`）、`src/intercept/merged-streams.ts`（三条全局流本地+远程合并订阅与事件泵）、`src/intercept/self-check.ts`（远程中继健康与接口自检 `runSelfCheck`） |
+| `src/intercept.ts` | 子客户端本机拦截：包装 `typertGateway`、远程调用走中继、虚拟 id 改写、面板判定（客户端字段表在这里），以及 `session/follow` SWR 0ms 秒开三路追平、`session/page` 缓存、前台忙碌追踪与自动预热调度接线 |
 | `src/intercept-shape.ts` | 被包装方法形态检测，不符即拒绝安装远程拦截（本地行为不受影响） |
 | `src/plugin-bridge.ts` | 插件桥纯逻辑（PB-1）：桥接声明校验/规范化与 16 位摘要、`zenRemote` 注册表、两端 `compareBridges`；不 import DSH、不碰 I/O |
 | `src/plugin-loopback.ts` | 插件桥回环执行器（PB-3）：本机回环 GET 插件路由，token 换 cookie（401 重换一次），cookie 只存内存；https 仅对字面 127.0.0.1 放宽证书校验 |
