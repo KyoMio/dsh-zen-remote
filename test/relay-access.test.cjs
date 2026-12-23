@@ -1010,3 +1010,44 @@ test('0.3.0-alpha.1: execHostOption/*, rewind/rewind, sidechat/archiveUnused, ag
     assert.deepEqual(decideStream(namespace, method, args, yes), { allow: false, reason: 'forbidden-method' }, `${namespace}/${method} stream`)
   }
 })
+
+test('0.4.0-alpha.1: workspace/updateEnvironment and workspace/checkResources stay local-only, and session/page stays retained', () => {
+  // workspace/updateEnvironment stays local-only (consistent with workspace/rename, create, delete)
+  assert.deepEqual(
+    decideInvoke(
+      'workspace',
+      'updateEnvironment',
+      { request: { environmentId: 'env-1', resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
+      yes,
+    ),
+    { allow: false, reason: 'forbidden-method' },
+    'workspace/updateEnvironment is not relayed',
+  )
+  assert.deepEqual(
+    decideStream('workspace', 'updateEnvironment', { request: { environmentId: 'env-1' } }, yes),
+    { allow: false, reason: 'forbidden-method' },
+    'workspace/updateEnvironment stream refused',
+  )
+
+  // workspace/checkResources carries only { resources } and stays local-only
+  assert.deepEqual(
+    decideInvoke(
+      'workspace',
+      'checkResources',
+      { request: { resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
+      yes,
+    ),
+    { allow: false, reason: 'forbidden-method' },
+    'workspace/checkResources is not relayed',
+  )
+  assert.deepEqual(
+    decideStream('workspace', 'checkResources', { request: { resources: [] } }, yes),
+    { allow: false, reason: 'forbidden-method' },
+  )
+
+  // Retain 0.3.x session/page compatibility
+  assert.deepEqual(
+    decideInvoke('session', 'page', { request: { address: { kind: 'session', sessionId: 'S-shared' } } }, only(['S-shared'])),
+    { allow: true },
+  )
+})

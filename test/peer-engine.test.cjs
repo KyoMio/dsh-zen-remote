@@ -12,7 +12,7 @@ const { pathToFileURL } = require('node:url')
 const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
 const { createPeerEngine, arqProfileForPath, parsePeerTuning, DEFAULT_PEER_TUNING } = require('../lib/peer/engine.js')
-const { PeerPunchManager } = require('../lib/peer/punch.js')
+const { PeerPunchManager, DELAYED_COORDINATE_HOLD_GRACE_MS } = require('../lib/peer/punch.js')
 const { generatePeerIdentity } = require('../lib/peer/crypto.js')
 const { PeerFrameType, decodeFrameHeader } = require('../lib/peer/wire.js')
 const { PeerMux } = require('../lib/peer/mux.js')
@@ -2543,7 +2543,7 @@ test('T5: punch-coordinate preserves pluginVersion, re-anchor suppresses demote 
     type: 'punch-coordinate',
     peerNodeId: env.identityB.nodeId,
     publicKeyHex: env.identityB.publicKeyHex,
-    lanEndpoints: [endpointOf(env.rawSocketB)],
+    lanEndpoints: ['127.0.0.1:19999'],
     reflexiveEndpoint: null,
     connSeq: 1,
   })
@@ -2551,6 +2551,14 @@ test('T5: punch-coordinate preserves pluginVersion, re-anchor suppresses demote 
   await sleep(30)
   assert.equal(env.engineB.status().peers[0].directDemoted, false, 're-anchor on A must not send WS demote beacon that marks B demoted')
   assert.equal(env.logsB.some((l) => l.includes('demoted to relay')), false, 'B must not receive peer relay demotion from A re-anchor')
+  env.sendControlTo(env.identityA.nodeId, {
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: [endpointOf(env.rawSocketB)],
+    reflexiveEndpoint: null,
+    connSeq: 1,
+  })
   // Both sides immediately re-promote within <500ms without a 30s peerRelayHoldUntil cooldown
   await waitFor(
     () => env.logsA.filter((l) => l.includes('direct ready')).length >= 2,
@@ -6276,6 +6284,7 @@ test('replacing a pending delayed punch-coordinate during its hold preserves the
 
   env.clock.advance(990)
   const firstDue = 1010
+  const firstHoldUntil = firstDue + DELAYED_COORDINATE_HOLD_GRACE_MS
   env.gateway.send({
     type: 'punch-coordinate',
     peerNodeId: peer.nodeId,
@@ -6286,7 +6295,7 @@ test('replacing a pending delayed punch-coordinate during its hold preserves the
     startAfterMs: 20,
   })
   await waitFor(
-    () => env.clock.pendingTimes().includes(firstDue) && env.clock.pendingTimes().includes(1011),
+    () => env.clock.pendingTimes().includes(firstDue) && env.clock.pendingTimes().includes(firstHoldUntil),
     'first delayed coordinate and hold expiry armed',
   )
   assert.equal(fallbackCount(), 0)
@@ -6294,6 +6303,7 @@ test('replacing a pending delayed punch-coordinate during its hold preserves the
   env.clock.advance(5)
   assert.equal(env.clock.now(), 995)
   const replacementDue = env.clock.now() + 20
+  const replacementHoldUntil = replacementDue + DELAYED_COORDINATE_HOLD_GRACE_MS
   env.gateway.send({
     type: 'punch-coordinate',
     peerNodeId: peer.nodeId,
@@ -6306,8 +6316,8 @@ test('replacing a pending delayed punch-coordinate during its hold preserves the
   await waitFor(
     () => !env.clock.pendingTimes().includes(firstDue)
       && env.clock.pendingTimes().includes(replacementDue)
-      && env.clock.pendingTimes().includes(1016)
-      && !env.clock.pendingTimes().includes(1011),
+      && env.clock.pendingTimes().includes(replacementHoldUntil)
+      && !env.clock.pendingTimes().includes(firstHoldUntil),
     'replacement transferred the hold to the new delayed timer',
   )
 
@@ -6326,7 +6336,7 @@ test('replacing a pending delayed punch-coordinate during its hold preserves the
   assert.equal(delayedHello.timestamp, 1015)
   assert.equal(delayedHello.nonce, initial.nonce, 'delayed reset preserves the session nonce')
   assert.equal(delayedHello.ephPubHex, initial.ephPubHex, 'delayed reset preserves the ephemeral key')
-  assert.equal(env.clock.pendingTimes().includes(1016), false, 'hold timer cleared by the reset window')
+  assert.equal(env.clock.pendingTimes().includes(replacementHoldUntil), false, 'hold timer cleared by the reset window')
 
   // The single reset budget is consumed: a later delayed coordinate cannot hold
   // or extend the renewed window past its 2015ms deadline.
@@ -6343,7 +6353,7 @@ test('replacing a pending delayed punch-coordinate during its hold preserves the
     startAfterMs: 50,
   })
   await waitFor(() => env.clock.pendingTimes().includes(lateDue), 'post-reset delayed coordinate armed')
-  assert.equal(env.clock.pendingTimes().includes(2041), false, 'no new hold after the single reset')
+  assert.equal(env.clock.pendingTimes().includes(lateDue + DELAYED_COORDINATE_HOLD_GRACE_MS), false, 'no new hold after the single reset')
   env.clock.advance(25)
   assert.equal(env.clock.now(), 2015)
   assert.equal(fallbackCount(), 1, 'renewed window still falls back at its 2015ms deadline')
@@ -6370,8 +6380,9 @@ test('replacing an active hold with a shorter delay never shortens the original 
   const initial = lan.packets[0]
   assert.equal(initial.kind, 'zr-hello')
 
-  // Acquire a 200ms hold at t=900 (deadline=1000, holdUntil=1101).
+  // Acquire a 200ms hold at t=900 (deadline=1000, holdUntil=1100+grace).
   env.clock.advance(900)
+  const initialHoldUntil = 1100 + DELAYED_COORDINATE_HOLD_GRACE_MS
   env.gateway.send({
     type: 'punch-coordinate',
     peerNodeId: peer.nodeId,
@@ -6381,12 +6392,13 @@ test('replacing an active hold with a shorter delay never shortens the original 
     connSeq: 1,
     startAfterMs: 200,
   })
-  await waitFor(() => env.clock.pendingTimes().includes(1101), '200ms hold armed at t=1101')
+  await waitFor(() => env.clock.pendingTimes().includes(initialHoldUntil), `200ms hold armed at t=${initialHoldUntil}`)
 
-  // Replace with a 20ms delay at t=910 (callback at t=930, holdUntil=931 < 1000).
-  // The transferred hold expiry must floor at the original 1000ms deadline, not 931ms.
+  // Replace with a 20ms delay at t=910 (callback at t=930, holdUntil=930+grace < 1000).
+  // The transferred hold expiry must floor at the original 1000ms deadline, not 930+grace.
   env.clock.advance(10)
   assert.equal(env.clock.now(), 910)
+  const shorterHoldUntil = 930 + DELAYED_COORDINATE_HOLD_GRACE_MS
   env.gateway.send({
     type: 'punch-coordinate',
     peerNodeId: peer.nodeId,
@@ -6399,7 +6411,7 @@ test('replacing an active hold with a shorter delay never shortens the original 
   await waitFor(
     () => env.clock.pendingTimes().includes(930)
       && env.clock.pendingTimes().includes(1000)
-      && !env.clock.pendingTimes().includes(931),
+      && !env.clock.pendingTimes().includes(shorterHoldUntil),
     'shorter replacement floors expiry at original 1000ms deadline',
   )
 
@@ -6450,7 +6462,7 @@ test('an overdue unheld punch window at deadline+1ms refuses hold and reset with
     await waitFor(() => fallbackCount() === 1, `${scenario.label}: overdue window falls back`)
     assert.equal(lan.packets.length, beforePackets, `${scenario.label}: expired window sends no HELLO`)
     assert.equal(reflexive.packets.length, 0, `${scenario.label}: expired window sends no reflexive HELLO`)
-    assert.equal(env.clock.pendingTimes().includes(1022), false, `${scenario.label}: no hold expiry armed past the deadline`)
+    assert.equal(env.clock.pendingTimes().includes(1021 + DELAYED_COORDINATE_HOLD_GRACE_MS), false, `${scenario.label}: no hold expiry armed past the deadline`)
 
     env.clock.advance(25)
     assert.equal(fallbackCount(), 1, `${scenario.label}: fallback fires once`)
@@ -6510,6 +6522,7 @@ test('cancelling a replaced delayed coordinate releases the transferred hold and
     await waitFor(() => env.logs.some((line) => line.includes(`beginPunch(${peer.nodeId})`)), `${scenario.label}: initial punch started`)
     env.clock.advance(990)
     const firstDue = 1010
+    const firstHoldUntil = firstDue + DELAYED_COORDINATE_HOLD_GRACE_MS
     env.gateway.send({
       type: 'punch-coordinate',
       peerNodeId: peer.nodeId,
@@ -6520,11 +6533,12 @@ test('cancelling a replaced delayed coordinate releases the transferred hold and
       startAfterMs: 20,
     })
     await waitFor(
-      () => env.clock.pendingTimes().includes(firstDue) && env.clock.pendingTimes().includes(1011),
+      () => env.clock.pendingTimes().includes(firstDue) && env.clock.pendingTimes().includes(firstHoldUntil),
       `${scenario.label}: initial hold armed`,
     )
     env.clock.advance(5)
     const replacementDue = env.clock.now() + 20
+    const replacementHoldUntil = replacementDue + DELAYED_COORDINATE_HOLD_GRACE_MS
     env.gateway.send({
       type: 'punch-coordinate',
       peerNodeId: peer.nodeId,
@@ -6537,12 +6551,12 @@ test('cancelling a replaced delayed coordinate releases the transferred hold and
     await waitFor(
       () => !env.clock.pendingTimes().includes(firstDue)
         && env.clock.pendingTimes().includes(replacementDue)
-        && env.clock.pendingTimes().includes(1016),
+        && env.clock.pendingTimes().includes(replacementHoldUntil),
       `${scenario.label}: replacement hold armed`,
     )
     scenario.cancel(env, peer, lan)
     await waitFor(
-      () => !env.clock.pendingTimes().includes(replacementDue) && !env.clock.pendingTimes().includes(1016),
+      () => !env.clock.pendingTimes().includes(replacementDue) && !env.clock.pendingTimes().includes(replacementHoldUntil),
       `${scenario.label}: cancelled timer and hold released`,
     )
     assert.equal(fallbackCount(), 0, `${scenario.label}: no premature fallback before the base deadline`)
@@ -6551,6 +6565,107 @@ test('cancelling a replaced delayed coordinate releases the transferred hold and
     assert.equal(fallbackCount(), 1, `${scenario.label}: fallback fires at the original 1000ms deadline`)
     assert.equal(ref1.packets.length + ref2.packets.length, 0, `${scenario.label}: no reflexive HELLO after cancellation`)
   }
+})
+
+test('delayed punch-coordinate absorbs 20ms timer jitter and preserves reflexive endpoint for silent reprobe after extreme lag', async (t) => {
+  // Part 1: 20ms timer jitter still lands inside the hold grace window and reuses the session.
+  const env = await startManualClockEngine(t)
+  const lan = await openPacketSink(t)
+  const reflexive = await openPacketSink(t)
+  const peer = generatePeerIdentity()
+  const fallbackCount = () => env.logs.filter((line) => line.includes('punch fallback')).length
+  env.gateway.send({
+    type: 'peer-joined',
+    nodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    name: 'jitter-delayed',
+    lanEndpoints: [lan.endpoint],
+    reflexiveEndpoint: null,
+    connSeq: 1,
+  })
+  await waitFor(() => env.logs.some((line) => line.includes(`beginPunch(${peer.nodeId})`)), 'initial punch started')
+  await waitFor(() => lan.packets.length >= 1, 'initial LAN HELLO')
+  const initial = lan.packets[0]
+  assert.equal(initial.kind, 'zr-hello')
+
+  env.clock.advance(990)
+  const due = 1010
+  const holdUntil = due + DELAYED_COORDINATE_HOLD_GRACE_MS
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [lan.endpoint],
+    reflexiveEndpoint: reflexive.endpoint,
+    connSeq: 1,
+    startAfterMs: 20,
+  })
+  await waitFor(
+    () => env.clock.pendingTimes().includes(due) && env.clock.pendingTimes().includes(holdUntil),
+    'delayed coordinate and jitter-graced hold armed',
+  )
+
+  // Simulate 20ms event-loop / Windows timer jitter past due=1010.
+  env.clock.setNow(due + 20)
+  env.clock.advance(0)
+  await waitFor(() => reflexive.packets.length >= 1, 'jittered delayed coordinate fires reflexive HELLO')
+  assert.equal(fallbackCount(), 0, 'no fallback when callback fires 20ms late within hold grace')
+  assert.equal(reflexive.packets[0].timestamp, due + 20)
+  assert.equal(reflexive.packets[0].nonce, initial.nonce, 'jittered reset preserves the session nonce')
+  assert.equal(reflexive.packets[0].ephPubHex, initial.ephPubHex, 'jittered reset preserves the ephemeral key')
+  assert.equal(env.clock.pendingTimes().includes(holdUntil), false, 'hold timer cleared by the reset window')
+
+  // Part 2: extreme lag past holdUntil triggers fallback with no immediate HELLO,
+  // then silent reprobe probes the new reflexive endpoint with a fresh handshake.
+  const env2 = await startManualClockEngine(t)
+  const lan2 = await openPacketSink(t)
+  const reflexive2 = await openPacketSink(t)
+  const peer2 = generatePeerIdentity()
+  const fallbackCount2 = () => env2.logs.filter((line) => line.includes('punch fallback')).length
+  env2.gateway.send({
+    type: 'peer-joined',
+    nodeId: peer2.nodeId,
+    publicKeyHex: peer2.publicKeyHex,
+    name: 'extreme-lag-delayed',
+    lanEndpoints: [lan2.endpoint],
+    reflexiveEndpoint: null,
+    connSeq: 1,
+  })
+  await waitFor(() => env2.logs.some((line) => line.includes(`beginPunch(${peer2.nodeId})`)), 'extreme lag: initial punch started')
+  await waitFor(() => lan2.packets.length >= 1, 'extreme lag: initial LAN HELLO')
+  const initial2 = lan2.packets[0]
+  assert.equal(initial2.kind, 'zr-hello')
+
+  env2.clock.advance(990)
+  const due2 = 1010
+  const holdUntil2 = due2 + DELAYED_COORDINATE_HOLD_GRACE_MS
+  env2.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer2.nodeId,
+    publicKeyHex: peer2.publicKeyHex,
+    lanEndpoints: [lan2.endpoint],
+    reflexiveEndpoint: reflexive2.endpoint,
+    connSeq: 1,
+    startAfterMs: 20,
+  })
+  await waitFor(
+    () => env2.clock.pendingTimes().includes(due2) && env2.clock.pendingTimes().includes(holdUntil2),
+    'extreme lag: delayed coordinate and hold armed',
+  )
+
+  const beforeLanCount2 = lan2.packets.length
+  env2.clock.setNow(holdUntil2 + 10)
+  env2.clock.advance(0)
+  await waitFor(() => fallbackCount2() === 1, 'extreme lag past hold triggers fallback once')
+  assert.equal(lan2.packets.length, beforeLanCount2, 'extreme lag expired window sends no immediate LAN HELLO')
+  assert.equal(reflexive2.packets.length, 0, 'extreme lag expired window sends no immediate reflexive HELLO')
+
+  // First silent reprobe fires after 3000ms (engine default) and must probe the preserved reflexive endpoint.
+  env2.clock.advance(3000)
+  await waitFor(() => reflexive2.packets.length >= 1, 'silent reprobe probes preserved reflexive endpoint')
+  assert.notEqual(reflexive2.packets[0].nonce, initial2.nonce, 'silent reprobe uses a fresh nonce')
+  assert.notEqual(reflexive2.packets[0].ephPubHex, initial2.ephPubHex, 'silent reprobe uses a fresh ephemeral key')
+  assert.equal(fallbackCount2(), 1, 'fallback fires only once before silent reprobe')
 })
 
 test('MF-1: 13 rapid forceRelay toggles keep STUN probe listeners bounded, emit no MaxListenersExceededWarning, and send no STUN after forceRelay=true', async (t) => {
@@ -7690,3 +7805,341 @@ test('deterministic stop: cancels pending STUN refresh and punch scheduling so n
   assert.equal(remotePackets, packetsAfterStop, 'no further scheduled punch sends after stop()')
   assert.equal(clock.pendingCount(), 0, 'no timers re-armed after advancing clock post-stop')
 })
+
+test('active-endpoint-aware re-anchoring: LAN direct preserves session and RTT across reflexive rotation and explicit null clear', async (t) => {
+  const env = await buildRttPair(t, { cap: 300 })
+  await env.waitReady()
+  await env.sample(50)
+  await env.sample(50)
+  assert.equal(env.peerOf().path, 'lan')
+  assert.equal(env.peerOf().directRttMs, 50)
+
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: [endpointOf(env.socketB)],
+    reflexiveEndpoint: '203.0.113.5:4000',
+  })
+  await waitFor(() => env.logs.some((l) => l.includes(`beginPunch(${env.identityB.nodeId}) candidates=2 `)), 'initial reflexive synced')
+
+  // Rotate reflexiveEndpoint from old -> new: active LAN endpoint is unaffected, so no re-anchor.
+  env.logs.length = 0
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: [endpointOf(env.socketB)],
+    reflexiveEndpoint: '203.0.113.5:4001',
+  })
+  await waitFor(() => env.logs.some((l) => l.includes(`beginPunch(${env.identityB.nodeId}) candidates=2 `)), 'rotated reflexive synced')
+  await sleep(30)
+  assert.equal(env.logs.some((l) => l.includes('re-anchored')), false, 'reflexive rotation must not re-anchor healthy LAN direct')
+  assert.equal(env.peerOf().path, 'lan')
+  assert.equal(env.peerOf().directRttMs, 50)
+
+  // Explicit reflexiveEndpoint: null clears stale reflexive without re-anchoring healthy LAN direct.
+  env.logs.length = 0
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: [endpointOf(env.socketB)],
+    reflexiveEndpoint: null,
+  })
+  await waitFor(() => env.logs.some((l) => l.includes(`beginPunch(${env.identityB.nodeId}) candidates=1 `)), 'explicit null cleared reflexive')
+  await sleep(30)
+  assert.equal(env.logs.some((l) => l.includes('re-anchored')), false, 'clearing unused reflexiveEndpoint must not re-anchor healthy LAN direct')
+  assert.equal(env.peerOf().path, 'lan')
+  assert.equal(env.peerOf().directRttMs, 50)
+
+  // Replacing the active LAN endpoint still triggers immediate re-anchoring.
+  env.logs.length = 0
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: ['127.0.0.1:1'],
+    reflexiveEndpoint: null,
+  })
+  await waitFor(() => env.logs.some((l) => l.includes('re-anchored') && l.includes('endpoints changed')), 'active endpoint removal re-anchors')
+  assert.equal(env.peerOf().path, 'relay')
+  assert.equal(env.peerOf().directRttMs, null)
+})
+
+test('active-endpoint-aware re-anchoring: symmetric NAT direct on non-reflexive active endpoint survives reflexive rotation', async (t) => {
+  const env = await startManualClockEngine(t, { welcome: authorizedWelcome({ peerDirectMaxRttMs: 0 }) })
+  const sockB = await openUdp()
+  const idB = generatePeerIdentity()
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idB,
+    socket: sockB,
+    clock: env.clock,
+    keepAliveMs: KEEPALIVE_MS,
+    keepAliveLostFrames: 3,
+    reprobeIntervalMs: 800,
+  })
+  await mgrB.ready()
+  t.after(async () => {
+    const closed = waitClose(sockB)
+    mgrB.close()
+    await closed
+  })
+
+  // Peer advertises no LAN endpoints and a symmetric NAT reflexiveEndpoint that differs from the
+  // actual predicted/roamed active UDP endpoint (`endpointOf(sockB)`).
+  env.gateway.send({
+    type: 'peer-joined',
+    nodeId: idB.nodeId,
+    publicKeyHex: idB.publicKeyHex,
+    name: 'sym-peer',
+    lanEndpoints: [],
+    reflexiveEndpoint: '198.51.100.10:41000',
+    natType: 'symmetric',
+    portDelta: 1,
+    connSeq: 1,
+  })
+  await waitFor(() => env.logs.some((l) => l.includes(`beginPunch(${idB.nodeId})`)), 'initial punch started')
+
+  // Simulate inbound/predicted-port handshake completing from sockB (activeEndpoint !== reflexiveEndpoint).
+  mgrB.beginPunch({
+    peerNodeId: env.identity.nodeId,
+    peerPublicKeyHex: env.identity.publicKeyHex,
+    lanEndpoints: [endpointOf(env.sock)],
+    reflexiveEndpoint: null,
+  })
+  await waitFor(() => env.engine.status().peers.find((p) => p.nodeId === idB.nodeId)?.path === 'lan', 'symmetric direct established')
+
+  // Rotate reflexiveEndpoint from 41000 -> 41050: activeEndpoint (sockB) is unaffected, so stay direct!
+  env.logs.length = 0
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: idB.nodeId,
+    publicKeyHex: idB.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: '198.51.100.10:41050',
+    natType: 'symmetric',
+    portDelta: 1,
+    connSeq: 1,
+  })
+  await waitFor(() => env.logs.some((l) => l.includes(`beginPunch(${idB.nodeId}) candidates=1 `)), 'rotated symmetric reflexive synced')
+  await sleep(30)
+  assert.equal(env.logs.some((l) => l.includes('re-anchored')), false, 'reflexive rotation must not re-anchor symmetric direct on non-reflexive active endpoint')
+  assert.equal(env.engine.status().peers.find((p) => p.nodeId === idB.nodeId)?.path, 'lan')
+})
+
+test('active-endpoint-aware re-anchoring: reflexive rotation while punching merges new candidate without re-anchoring or rotating handshake nonce', async (t) => {
+  const env = await startManualClockEngine(t)
+  const peer = generatePeerIdentity()
+  const refSock1 = await openUdp()
+  const refSock2 = await openUdp()
+  t.after(async () => {
+    for (const s of [refSock1, refSock2]) {
+      const closed = new Promise((resolve) => s.once('close', resolve))
+      try { s.close() } catch { continue }
+      await closed
+    }
+  })
+
+  const nonces1 = []
+  const nonces2 = []
+  refSock1.on('message', (buf) => {
+    try {
+      const msg = JSON.parse(buf.toString('utf8'))
+      if (msg?.kind === 'zr-hello' && typeof msg.nonce === 'string') nonces1.push(msg.nonce)
+    } catch {}
+  })
+  refSock2.on('message', (buf) => {
+    try {
+      const msg = JSON.parse(buf.toString('utf8'))
+      if (msg?.kind === 'zr-hello' && typeof msg.nonce === 'string') nonces2.push(msg.nonce)
+    } catch {}
+  })
+
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: ['198.51.100.10:5000'],
+    reflexiveEndpoint: endpointOf(refSock1),
+    natType: 'symmetric',
+    portDelta: 1,
+  })
+  await waitFor(() => nonces1.length >= 1, 'initial hello sent to old reflexive')
+
+  env.logs.length = 0
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: ['198.51.100.10:5000'],
+    reflexiveEndpoint: endpointOf(refSock2),
+    natType: 'symmetric',
+    portDelta: 1,
+  })
+  await waitFor(() => nonces2.length >= 1, 'merged hello sent to rotated reflexive')
+  assert.equal(env.logs.some((l) => l.includes('re-anchored')), false, 'reflexive rotation while punching must not re-anchor')
+  assert.equal(nonces2[0], nonces1[0], 'handshake nonce preserved across reflexive rotation while punching')
+})
+
+test('lan-endpoints-update: UDP socket recovery reports new port before STUN probe without WS reconnect or duplicates', async (t) => {
+  const gateway = await startFakeWsGateway({ challenge: true })
+  t.after(() => gateway.close())
+  const stunSock = dgram.createSocket('udp4')
+  await new Promise((resolve) => stunSock.bind(0, '127.0.0.1', resolve))
+  t.after(() => { try { stunSock.close() } catch {} })
+
+  const stunPortsSeen = []
+  stunSock.on('message', (msg, rinfo) => {
+    let parsed
+    try { parsed = JSON.parse(msg.toString('utf8')) } catch { return }
+    if (parsed.type !== 'stun-probe') return
+    stunPortsSeen.push(rinfo.port)
+    stunSock.send(Buffer.from(JSON.stringify({
+      type: 'stun-reply',
+      nonce: parsed.nonce,
+      reflexiveIp: '192.0.2.10',
+      reflexivePort: rinfo.port,
+      natType: 'public',
+    })), rinfo.port, rinfo.address)
+  })
+
+  gateway.welcome = authorizedWelcome({ continuityId: CONTINUITY_ID })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-lan-update-recover-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const stateFile = path.join(dir, 'state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  const createdUdp4 = []
+  const origCreateSocket = dgram.createSocket.bind(dgram)
+  t.mock.method(dgram, 'createSocket', (opts) => {
+    const sock = origCreateSocket(opts)
+    const type = typeof opts === 'string' ? opts : opts?.type
+    if (type === 'udp4') createdUdp4.push(sock)
+    return sock
+  })
+  const clock = manualClock(1000)
+  const readNets = () => ({
+    lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    en0: [{ address: '192.0.2.10', netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: '192.0.2.10/24' }],
+  })
+
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'lan-update-recover-node',
+    networkInterfaces: readNets,
+    clock,
+    pathReportMs: 60_000,
+    stunProbeTimeoutMs: 500,
+    udpProbe: { primaryPort: stunSock.address().port },
+    punch: { enableIpv6: false },
+  })
+  t.after(() => engine.stop())
+
+  const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  assert.equal(joined.ok, true)
+  await waitFor(() => engine.status().gatewayState === 'authorized' && stunPortsSeen.length >= 1, 'initial auth + STUN')
+
+  assert.equal(createdUdp4.length, 1)
+  const firstSock = createdUdp4[0]
+  const oldPort = firstSock.address().port
+
+  const authMsg = gateway.clientMessages.find((m) => m.type === 'auth')
+  assert.ok(authMsg !== undefined)
+  assert.deepEqual(authMsg.lanEndpoints, [`192.0.2.10:${oldPort}`])
+  assert.equal(gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update').length, 0, 'no redundant update after auth')
+
+  // Trigger fatal UDP error to force PeerPunchManager to bind a replacement socket on a new port.
+  const probesBefore = stunPortsSeen.length
+  firstSock.emit('error', Object.assign(new Error('simulated socket failure'), { code: 'EBADF' }))
+
+  await waitFor(
+    () => gateway.clientMessages.some((m) => m.type === 'lan-endpoints-update') && stunPortsSeen.length > probesBefore,
+    'lan-endpoints-update and recovery STUN probe observed',
+  )
+
+  const updates = gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update')
+  assert.equal(updates.length, 1, 'exactly one lan-endpoints-update sent on recovery')
+  assert.equal(gateway.upgradeCount(), 1, 'WS remained connected without reconnecting')
+  const recoveredPort = stunPortsSeen.at(-1)
+  assert.notEqual(recoveredPort, oldPort, 'recovery bound a new UDP port')
+  assert.deepEqual(updates[0].lanEndpoints, [`192.0.2.10:${recoveredPort}`])
+
+  // Advancing addressWatch without interface changes must not resend lan-endpoints-update.
+  clock.advance(500)
+  await sleep(20)
+  assert.equal(gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update').length, 1)
+})
+
+test('lan-endpoints-update: adding a local interface while WS stays online syncs new candidates without duplicates', async (t) => {
+  const gateway = await startFakeWsGateway({ challenge: true })
+  t.after(() => gateway.close())
+
+  gateway.welcome = authorizedWelcome({ continuityId: CONTINUITY_ID })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-lan-update-nic-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const stateFile = path.join(dir, 'state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  const injectedSock = await openUdp()
+  const port = injectedSock.address().port
+  const clock = manualClock(1000)
+
+  let includeEthernet = false
+  const readNets = () => ({
+    lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    en0: [{ address: '192.0.2.10', netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: '192.0.2.10/24' }],
+    ...(includeEthernet
+      ? {
+          en1: [{ address: '198.51.100.20', netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:66', internal: false, cidr: '198.51.100.20/24' }],
+        }
+      : {}),
+  })
+
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'lan-update-nic-node',
+    udpSocket: injectedSock,
+    networkInterfaces: readNets,
+    clock,
+    pathReportMs: 60_000,
+    udpProbe: null,
+    punch: { enableIpv6: false },
+  })
+  t.after(() => engine.stop())
+
+  const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  assert.equal(joined.ok, true)
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'authorized')
+
+  // Unchanged tick must not send lan-endpoints-update.
+  clock.advance(500)
+  await sleep(20)
+  assert.equal(gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update').length, 0)
+
+  // Add Ethernet/VPN interface while keeping WS local address (127.0.0.1) intact.
+  includeEthernet = true
+  clock.advance(500)
+  await waitFor(
+    () => gateway.clientMessages.some((m) => m.type === 'lan-endpoints-update'),
+    'lan-endpoints-update sent after NIC addition',
+  )
+
+  const updates = gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update')
+  assert.equal(updates.length, 1)
+  assert.equal(gateway.upgradeCount(), 1, 'WS remained online across NIC addition')
+  assert.deepEqual(updates[0].lanEndpoints, [`192.0.2.10:${port}`, `198.51.100.20:${port}`])
+
+  // Subsequent poll with unchanged interfaces must not resend.
+  clock.advance(500)
+  await sleep(20)
+  assert.equal(gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update').length, 1)
+})
+

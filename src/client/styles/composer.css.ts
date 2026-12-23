@@ -26,6 +26,8 @@ const STD = `${ROW} > ${TRAILING} > [class$="_standardControls"]`
  * reading as the model seat, should one ever be mounted there.
  */
 const MODEL = `${STD} > [data-slot="conversation.input.model"] > *:not([data-mobile-nav])`
+/** Model selector trigger button; Agent Team mode appends `_teamMode`, so match with or without a trailing token. */
+const MODEL_TRIGGER = ':is([class$="_trigger"], [class*="_trigger "])'
 const PERM = `${ROW} > [class$="_tools"] > [class$="_modes"]`
 /**
  * ModelSelect's popup, wherever the host renders it: inline under the pill
@@ -293,7 +295,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      caps the pill so the row's elastic gap survives extreme model ids;
      the label rules below override the <=1023px grow rules in
      layout.css.ts (flex 1 1 auto) that would otherwise pad the pill. */
-  ${MODEL} > [class$="_trigger"],
+  ${MODEL} > ${MODEL_TRIGGER},
   ${MODEL} > button {
     background: var(--dsw-specific-selector, rgba(127, 127, 127, .12)) !important;
     height: 30px !important;
@@ -307,7 +309,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     touch-action: manipulation !important;
     font-size: 12px !important;
   }
-  ${MODEL} > [class$="_trigger"] > [class$="_triggerLabel"] {
+  ${MODEL} > ${MODEL_TRIGGER} > [class$="_triggerLabel"] {
     display: block !important;
     flex: 0 1 auto !important;
     min-width: 0 !important;
@@ -315,7 +317,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     text-overflow: ellipsis !important;
     white-space: nowrap !important;
   }
-  ${MODEL} > [class$="_trigger"] > [class$="_triggerEffort"] {
+  ${MODEL} > ${MODEL_TRIGGER} > :is([class$="_triggerEffort"], [class$="_triggerCaption"]) {
     display: block !important;
     flex: none !important;
     white-space: nowrap !important;

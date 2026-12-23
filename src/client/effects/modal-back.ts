@@ -19,8 +19,7 @@
  */
 
 import type { ClientContext } from '../compat/types.ts'
-import { hasLayer, layerIndex, popLayer, pushLayer } from '../history-nav.ts'
-import { mutationTouchesSelector } from './dom-observer-bus.ts'
+import { hasLayer, popLayer, pushLayer } from '../history-nav.ts'
 
 const PHONE = '(max-width: 767px)'
 const MODAL = '[aria-modal="true"]:not([data-mobile-nav])'
@@ -36,111 +35,47 @@ export function installModalBack(ctx: ClientContext): void {
   ctx.effect(() => {
     const phone = window.matchMedia(PHONE)
     const tracked = new Map<Element, string>()
-    let observer: MutationObserver | null = null
-
-    const clearTracked = (): void => {
-      for (const id of tracked.values()) if (hasLayer(id)) popLayer(id)
-      tracked.clear()
-    }
-
-    const bindModalLayer = (el: Element, id: string): void => {
-      tracked.set(el, id)
-      pushLayer({
-        id,
-        close: () => {
-          tracked.delete(el)
-          if (el.isConnected) escapeTo(el)
-        },
-        isBusy: () => el.getAttribute('aria-busy') === 'true',
-      })
-    }
 
     const sync = (): void => {
       if (!phone.matches) {
-        clearTracked()
+        for (const id of tracked.values()) if (hasLayer(id)) popLayer(id)
+        tracked.clear()
         return
       }
       const open = new Set(document.querySelectorAll(MODAL))
-      const added: Element[] = []
+
       for (const el of open) {
-        if (!tracked.has(el)) added.push(el)
-      }
-      const gone: Array<[Element, string, number]> = []
-      for (const [el, id] of tracked) {
-        if (!open.has(el)) gone.push([el, id, layerIndex(id)])
+        if (tracked.has(el)) continue
+        seq += 1
+        const id = `modal-${seq}`
+        tracked.set(el, id)
+        pushLayer({
+          id,
+          close: () => {
+            tracked.delete(el)
+            if (el.isConnected) escapeTo(el)
+          },
+          isBusy: () => el.getAttribute('aria-busy') === 'true',
+        })
       }
 
-      // Sort gone modals by stack order ascending so multi-layer collapse
-      // reuses the lowest stack-index layer IDs in place and pops only higher
-      // entries (avoiding unwinding below the replacement modal).
-      gone.sort((a, b) => a[2] - b[2])
-
-      const reusableIds: string[] = []
-      const remainingGone: string[] = []
-      for (const [el, id, stackIdx] of gone) {
+      for (const [el, id] of [...tracked]) {
+        if (open.has(el)) continue
         tracked.delete(el)
-        if (stackIdx < 0) continue
-        if (reusableIds.length < added.length) {
-          reusableIds.push(id)
-        } else {
-          remainingGone.push(id)
-        }
-      }
-
-      for (let i = 0; i < added.length; i += 1) {
-        const el = added[i]!
-        const reused = reusableIds[i]
-        if (reused !== undefined) {
-          bindModalLayer(el, reused)
-        } else {
-          seq += 1
-          bindModalLayer(el, `modal-${seq}`)
-        }
-      }
-
-      for (const id of remainingGone) {
         if (hasLayer(id)) popLayer(id)
       }
     }
 
-    const apply = (): void => {
-      observer?.disconnect()
-      observer = null
-      if (!phone.matches) {
-        clearTracked()
-        return
-      }
-      sync()
-      observer = new MutationObserver((records) => {
-        if (
-          Array.isArray(records)
-          && records.length > 0
-          && !records.some((record) =>
-            record.type === 'attributes'
-            || mutationTouchesSelector([record], '[aria-modal="true"]', { checkAncestors: true }),
-          )
-          && ![...tracked.keys()].some((el) => el.isConnected === false)
-        ) {
-          return
-        }
-        sync()
-      })
-      observer.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['aria-modal'],
-      })
-    }
-
-    phone.addEventListener('change', apply)
-    apply()
+    const observer = new MutationObserver(sync)
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-modal'] })
+    phone.addEventListener('change', sync)
+    sync()
 
     return () => {
-      observer?.disconnect()
-      observer = null
-      phone.removeEventListener('change', apply)
-      clearTracked()
+      observer.disconnect()
+      phone.removeEventListener('change', sync)
+      for (const id of tracked.values()) if (hasLayer(id)) popLayer(id)
+      tracked.clear()
     }
   }, 'dsh-zen-remote: modal back gesture')
 }

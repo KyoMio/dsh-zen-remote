@@ -1,4 +1,5 @@
 import type { ClientContext } from '../compat/types.ts'
+import { SESSION_LAYER, popTopLayer } from '../history-nav.ts'
 import { GO_HOME_EVENT } from '../nav-store.ts'
 import { closeOpenSidebar } from '../sidebar-panels.ts'
 
@@ -7,6 +8,7 @@ const PHONE_QUERY = '(max-width: 767px)'
 const SHEET_SELECTORS = [
   '[data-mobile-nav="share-range-sheet"]',
   '[data-mobile-nav="info-sheet"]',
+  '[data-mobile-nav="pwa-install-sheet"]',
   '[data-mobile-nav="home-sheet"]',
 ] as const
 
@@ -156,16 +158,39 @@ const EDGE_SWIPE_RATIO = 1.6
  *      `data-view` attribute (no store handle needed here — effects/*.ts is
  *      already all DOM reads, matching every sibling effect in this file).
  */
+function startElementOf(target: EventTarget | null): Element | null {
+  if (target === null) return null
+  if (target instanceof Element) return target
+  const parent = (target as { parentElement?: unknown }).parentElement
+  return parent instanceof Element ? parent : null
+}
+
+function isInsideHorizontallyScrolledContainer(target: EventTarget | null): boolean {
+  let el = startElementOf(target)
+  while (el !== null) {
+    if (el.scrollWidth > el.clientWidth && el.scrollLeft > 0) return true
+    el = el.parentElement
+  }
+  return false
+}
+
 function handleEdgeSwipeBack(): void {
+  const topResult = popTopLayer({ excludeIds: [SESSION_LAYER] })
+  if (topResult !== 'empty') return
   const sheet = findTopmostSheet()
   if (sheet !== null) {
     closeSheet(sheet)
     return
   }
   if (closeOpenSidebar()) return
-  if (document.querySelector('[data-mobile-nav="home"]')?.getAttribute('data-view') === 'session') {
-    window.dispatchEvent(new CustomEvent(GO_HOME_EVENT))
+  const home = document.querySelector('[data-mobile-nav="home"]')
+  if (home !== null) {
+    if (home.getAttribute('data-view') === 'session') {
+      window.dispatchEvent(new CustomEvent(GO_HOME_EVENT))
+    }
+    return
   }
+  popTopLayer()
 }
 
 function installEdgeSwipeBack(ctx: ClientContext): void {
@@ -183,7 +208,9 @@ function installEdgeSwipeBack(ctx: ClientContext): void {
         start = null
         return
       }
-      start = { x: touch.clientX, y: touch.clientY, eligible: touch.clientX <= EDGE_ZONE_PX }
+      const target = event.target ?? touch.target ?? null
+      const eligible = touch.clientX <= EDGE_ZONE_PX && !isInsideHorizontallyScrolledContainer(target)
+      start = { x: touch.clientX, y: touch.clientY, eligible }
     }
 
     const onTouchEnd = (event: TouchEvent): void => {
@@ -198,13 +225,19 @@ function installEdgeSwipeBack(ctx: ClientContext): void {
       handleEdgeSwipeBack()
     }
 
+    const onTouchCancel = (): void => {
+      start = null
+    }
+
     const attach = (): void => {
       document.addEventListener('touchstart', onTouchStart, { passive: true })
       document.addEventListener('touchend', onTouchEnd, { passive: true })
+      document.addEventListener('touchcancel', onTouchCancel, { passive: true })
     }
     const detach = (): void => {
       document.removeEventListener('touchstart', onTouchStart)
       document.removeEventListener('touchend', onTouchEnd)
+      document.removeEventListener('touchcancel', onTouchCancel)
       start = null
     }
     if (narrow.matches) attach()

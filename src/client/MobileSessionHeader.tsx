@@ -274,6 +274,8 @@ export function MobileHeaderActions({
     openInfoCard()
   }
 
+  const hasViewRow = tabs.length > 1 && active !== undefined
+
   return (
     <>
       <button
@@ -285,41 +287,45 @@ export function MobileHeaderActions({
       >
         <IconChevronLeftOutlineRegular size={20} />
       </button>
-      {tabs.length > 1 && active !== undefined && (
-        <button
-          type="button"
-          data-mobile-nav="header-viewrow"
-          aria-label={`${active.label} - ${t('switchView')}`}
-          onClick={() => tabs.find((tab) => !tab.active)?.el.click()}
-        >
-          <span data-mobile-nav="header-viewrow-label">{active.label}</span>
-          <span data-mobile-nav="header-viewrow-dots" aria-hidden="true">
-            {tabs.map((tab, index) => (
-              <i key={index} data-active={tab.active ? '' : undefined} />
-            ))}
-          </span>
-        </button>
-      )}
-      {hasActivity && (
-        <div data-mobile-nav="header-activity">
-          <ActivityPill
-            kind="subagent"
-            count={subagents.length}
-            state={subagentState}
-            label={t('infoSubagents', { count: subagents.length })}
-            expanded={panelExpanded}
-            onActivate={() => activatePill('subagent')}
-            Icon={IconSubagentGlyph}
-          />
-          <ActivityPill
-            kind="job"
-            count={jobs.length}
-            state={jobState}
-            label={t('infoJobs', { count: jobs.length })}
-            expanded={panelExpanded}
-            onActivate={() => activatePill('job')}
-            Icon={IconTaskGlyph}
-          />
+      {(hasViewRow || hasActivity) && (
+        <div data-mobile-nav="header-subrow">
+          {tabs.length > 1 && active !== undefined && (
+            <button
+              type="button"
+              data-mobile-nav="header-viewrow"
+              aria-label={`${active.label} - ${t('switchView')}`}
+              onClick={() => tabs.find((tab) => !tab.active)?.el.click()}
+            >
+              <span data-mobile-nav="header-viewrow-label">{active.label}</span>
+              <span data-mobile-nav="header-viewrow-dots" aria-hidden="true">
+                {tabs.map((tab, index) => (
+                  <i key={index} data-active={tab.active ? '' : undefined} />
+                ))}
+              </span>
+            </button>
+          )}
+          {hasActivity && (
+            <div data-mobile-nav="header-activity">
+              <ActivityPill
+                kind="subagent"
+                count={subagents.length}
+                state={subagentState}
+                label={t('infoSubagents', { count: subagents.length })}
+                expanded={panelExpanded}
+                onActivate={() => activatePill('subagent')}
+                Icon={IconSubagentGlyph}
+              />
+              <ActivityPill
+                kind="job"
+                count={jobs.length}
+                state={jobState}
+                label={t('infoJobs', { count: jobs.length })}
+                expanded={panelExpanded}
+                onActivate={() => activatePill('job')}
+                Icon={IconTaskGlyph}
+              />
+            </div>
+          )}
         </div>
       )}
     </>

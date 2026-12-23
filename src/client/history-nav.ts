@@ -27,31 +27,27 @@
  * uncontested ground.
  */
 
+export const SESSION_LAYER = 'session'
+
 export interface HistoryLayer {
   id: string
   close: () => void
+  /**
+   * Optional guard consulted by custom gesture dismissal (`popTopLayer()` /
+   * `isTopLayerBusy()`, e.g. iOS left-edge swipe-back). Browser/system back
+   * (`popstate`) cannot be intercepted on the web, so `onPopState` always
+   * unwinds to the browser's history depth and calls `close()`.
+   */
   isBusy?: () => boolean
 }
+
+export type PopTopLayerResult = 'popped' | 'blocked' | 'empty'
 
 interface NavState { dshNav: number }
 
 let stack: HistoryLayer[] = []
-let pendingPushes: HistoryLayer[] = []
 let wired = false
 let pendingTargetDepth: number | null = null
-
-function closeLayer(layer: HistoryLayer | undefined): void {
-  try {
-    layer?.close()
-  } catch {
-  }
-}
-
-function unwindPendingPushes(toIndex: number): void {
-  while (pendingPushes.length > toIndex) {
-    closeLayer(pendingPushes.pop())
-  }
-}
 
 function depthOf(state: unknown): number {
   if (typeof state !== 'object' || state === null) return 0
@@ -71,26 +67,14 @@ function effectiveDepth(): number {
 function onPopState(event: PopStateEvent): void {
   const target = depthOf(event.state)
   while (stack.length > target) {
-    closeLayer(stack.pop())
+    const layer = stack.pop()
+    try {
+      layer?.close()
+    } catch {
+    }
   }
   if (pendingTargetDepth !== null && (target <= pendingTargetDepth || stack.length <= pendingTargetDepth)) {
-    const reachedTarget = pendingTargetDepth
     pendingTargetDepth = null
-    if (pendingPushes.length > 0) {
-      const toFlush = pendingPushes
-      pendingPushes = []
-      if (target < reachedTarget) {
-        // Real browser/system back crossed past the programmatic target:
-        // unwind queued layers top-down instead of re-pushing them.
-        while (toFlush.length > 0) {
-          closeLayer(toFlush.pop())
-        }
-      } else {
-        for (const layer of toFlush) {
-          pushLayer(layer)
-        }
-      }
-    }
   }
 }
 
@@ -102,36 +86,21 @@ function wire(): void {
 
 export function pushLayer(layer: HistoryLayer): void {
   wire()
-  const effective = effectiveDepth()
   const existing = stack.findIndex((entry) => entry.id === layer.id)
-  if (existing >= 0 && existing < effective) {
+  if (existing >= 0) {
     stack[existing] = layer
     return
   }
-  if (pendingTargetDepth !== null) {
-    const pendingIndex = pendingPushes.findIndex((entry) => entry.id === layer.id)
-    if (pendingIndex >= 0) {
-      pendingPushes[pendingIndex] = layer
-      return
-    }
-    pendingPushes.push(layer)
-    return
-  }
   stack.push(layer)
+  pendingTargetDepth = null
   history.pushState({ dshNav: stack.length } satisfies NavState, '', location.href)
 }
 
 export function popLayer(id: string): void {
-  const pendingIndex = pendingPushes.findIndex((entry) => entry.id === id)
-  if (pendingIndex >= 0) {
-    unwindPendingPushes(pendingIndex)
-    return
-  }
   const index = stack.findIndex((entry) => entry.id === id)
   if (index < 0) return
   const currentEffective = effectiveDepth()
   if (index >= currentEffective) return
-  unwindPendingPushes(0)
   const delta = currentEffective - index
   pendingTargetDepth = index
   if (delta === 1) {
@@ -144,7 +113,10 @@ export function popLayer(id: string): void {
   }
   pendingTargetDepth = null
   const [layer] = stack.splice(index, 1)
-  closeLayer(layer)
+  try {
+    layer?.close()
+  } catch {
+  }
 }
 
 /**
@@ -155,16 +127,10 @@ export function popLayer(id: string): void {
  * `history.go` fall back to closing the layers top-down synchronously.
  */
 export function unwindFromLayer(id: string): void {
-  const pendingIndex = pendingPushes.findIndex((entry) => entry.id === id)
-  if (pendingIndex >= 0) {
-    unwindPendingPushes(pendingIndex)
-    return
-  }
   const index = stack.findIndex((entry) => entry.id === id)
   if (index < 0) return
   const currentEffective = effectiveDepth()
   if (index >= currentEffective) return
-  unwindPendingPushes(0)
   const delta = currentEffective - index
   pendingTargetDepth = index
   if (delta === 1) {
@@ -177,25 +143,48 @@ export function unwindFromLayer(id: string): void {
   }
   pendingTargetDepth = null
   while (stack.length > index) {
-    closeLayer(stack.pop())
+    const layer = stack.pop()
+    try {
+      layer?.close()
+    } catch {
+    }
   }
 }
 
 export function hasLayer(id: string): boolean {
-  return stack.some((entry) => entry.id === id) || pendingPushes.some((entry) => entry.id === id)
+  return stack.some((entry) => entry.id === id)
 }
 
-export function layerIndex(id: string): number {
+export function topLayerId(): string | null {
   const effective = effectiveDepth()
-  const index = stack.findIndex((entry) => entry.id === id)
-  if (index >= 0 && index < effective) return index
-  const pendingIndex = pendingPushes.findIndex((entry) => entry.id === id)
-  if (pendingIndex >= 0) return effective + pendingIndex
-  return -1
+  if (effective <= 0) return null
+  return stack[effective - 1]?.id ?? null
+}
+
+export function isTopLayerBusy(): boolean {
+  const effective = effectiveDepth()
+  if (effective <= 0) return false
+  const top = stack[effective - 1]
+  if (top === undefined) return false
+  try {
+    return top.isBusy?.() === true
+  } catch {
+    return false
+  }
+}
+
+export function popTopLayer(options?: { excludeIds?: readonly string[] }): PopTopLayerResult {
+  const effective = effectiveDepth()
+  if (effective <= 0) return 'empty'
+  const top = stack[effective - 1]
+  if (top === undefined) return 'empty'
+  if (options?.excludeIds?.includes(top.id)) return 'empty'
+  if (isTopLayerBusy()) return 'blocked'
+  popLayer(top.id)
+  return 'popped'
 }
 
 export function layerDepth(): number {
-  if (pendingPushes.length > 0) return effectiveDepth() + pendingPushes.length
   return stack.length
 }
 
@@ -204,7 +193,6 @@ export function resetLayers(): void {
     window.removeEventListener('popstate', onPopState)
   }
   stack = []
-  pendingPushes = []
   wired = false
   pendingTargetDepth = null
 }

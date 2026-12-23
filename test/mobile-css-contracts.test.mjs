@@ -1080,9 +1080,91 @@ test('mobile --mnav-vvh/--mnav-vvt visual-viewport modal sizing in Settings and 
     'SETTINGS_CSS <=767px modal',
   )
   assert.match(settingsModal, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*32px\);/)
-  const settingsOutside = outsideMediaBlocks(SETTINGS_CSS, settingsPhoneBlocks)
+
+  // 1b. Settings CSS: <=1023px short landscape keeps settings modals scrollable inside the viewport
+  const settingsShortLandscapeBlocks = mediaBlocks(
+    SETTINGS_CSS,
+    'max-width:\\s*1023px\\s*\\)\\s*and\\s*\\(max-height:\\s*480px\\s*\\)\\s*and\\s*\\(orientation:\\s*landscape',
+  )
+  assert.equal(
+    settingsShortLandscapeBlocks.length,
+    1,
+    'SETTINGS_CSS must gate short-landscape modal scroll to <=1023px',
+  )
+  const settingsShortLandscape = settingsShortLandscapeBlocks[0]
+  assert.ok(
+    settingsShortLandscape.start > settingsPhoneBlocks[0].end,
+    'SETTINGS_CSS short-landscape block must come after @media (max-width: 767px)',
+  )
+  const settingsShortBackdrop = ruleBody(
+    settingsShortLandscape.body,
+    '[data-zen-remote="settings"] .zr-settings-modalBackdrop',
+    'SETTINGS_CSS short-landscape modalBackdrop',
+  )
+  assert.match(settingsShortBackdrop, /box-sizing:\s*border-box;/)
+  assert.match(settingsShortBackdrop, /padding:\s*6px;/)
+  assert.match(settingsShortBackdrop, /padding-top:\s*calc\(6px\s*\+\s*var\(--mnav-vvt,\s*0px\)\);/)
+  assert.match(
+    settingsShortBackdrop,
+    /padding-bottom:\s*calc\(6px\s*\+\s*max\(0px,\s*calc\(100dvh\s*-\s*var\(--mnav-vvt,\s*0px\)\s*-\s*var\(--mnav-vvh,\s*100dvh\)\)\)\);/,
+  )
+  const settingsShortModal = ruleBody(
+    settingsShortLandscape.body,
+    '[data-zen-remote="settings"] .zr-settings-modal',
+    'SETTINGS_CSS short-landscape modal',
+  )
+  assert.match(settingsShortModal, /box-sizing:\s*border-box;/)
+  assert.match(settingsShortModal, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*12px\);/)
+  assert.match(settingsShortModal, /overflow-y:\s*auto;/)
+
+  const settingsOutside = outsideMediaBlocks(SETTINGS_CSS, [...settingsPhoneBlocks, settingsShortLandscape])
   assert.ok(!settingsOutside.includes('--mnav-vvh') && !settingsOutside.includes('--mnav-vvt'),
-    'SETTINGS_CSS --mnav-vvh/--mnav-vvt rules must stay inside @media (max-width: 767px)')
+    'SETTINGS_CSS --mnav-vvh/--mnav-vvt rules must stay inside the phone and short-landscape blocks')
+
+  // 1c. Layout CSS: <=1023px host settings modal consumes --mnav-vvt and --mnav-vvh with 100vh/100dvh fallbacks
+  const layoutMobileBlocks = mediaBlocks(MOBILE_CSS, 'max-width:\\s*1023px')
+  assert.ok(layoutMobileBlocks.length >= 1, 'MOBILE_CSS must have a @media (max-width: 1023px) block')
+  const layoutMobileBody = layoutMobileBlocks.map((b) => b.body).join('\n')
+  const hostSettingsSelector = '[aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"])):has([class$="_navList"])'
+  assert.ok(
+    LAYOUT_CSS.indexOf('@media (max-width: 1023px)') >= 0
+      && LAYOUT_CSS.indexOf(hostSettingsSelector) > LAYOUT_CSS.indexOf('@media (max-width: 1023px)'),
+    'LAYOUT_CSS host settings modal rule must live inside @media (max-width: 1023px)',
+  )
+  const hostSettingsRule = ruleBody(layoutMobileBody, hostSettingsSelector, 'LAYOUT_CSS <=1023px host settings modal')
+  assert.match(
+    hostSettingsRule,
+    /top:\s*calc\(var\(--mnav-sat\)\s*\+\s*var\(--mnav-vvt,\s*0px\)\s*\+\s*12px\)\s*!important;/,
+  )
+  assert.match(
+    hostSettingsRule,
+    /max-height:\s*min\(800px,\s*calc\(100vh\s*-\s*24px\s*-\s*var\(--mnav-sat\)\s*-\s*var\(--mnav-sab\)\)\)\s*!important;/,
+  )
+  assert.match(
+    hostSettingsRule,
+    /max-height:\s*min\(800px,\s*calc\(100dvh\s*-\s*24px\s*-\s*var\(--mnav-sat\)\s*-\s*var\(--mnav-sab\)\)\)\s*!important;/,
+  )
+  assert.match(
+    hostSettingsRule,
+    /max-height:\s*min\(800px,\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*24px\s*-\s*var\(--mnav-sat\)\s*-\s*var\(--mnav-sab\)\)\)\s*!important;/,
+  )
+  const layoutBeforeMedia = LAYOUT_CSS.slice(0, LAYOUT_CSS.indexOf('@media (max-width: 1023px)'))
+  assert.ok(
+    !layoutBeforeMedia.includes('--mnav-vvh') && !layoutBeforeMedia.includes('--mnav-vvt'),
+    'LAYOUT_CSS --mnav-vvh/--mnav-vvt rules must stay inside @media (max-width: 1023px)',
+  )
+
+  // 1d. ShareRangeSheet: constrains height to visual viewport + safe areas and enables vertical scroll
+  const shareSheetSource = fs.readFileSync(new URL('../src/client/share/share-sheet.tsx', import.meta.url), 'utf8')
+  const sheetStyleMatch = /const SHEET_STYLE:\s*CSSProperties\s*=\s*\{([\s\S]*?)\n\}/.exec(shareSheetSource)
+  assert.ok(sheetStyleMatch, 'share-sheet.tsx must define SHEET_STYLE')
+  const sheetStyleBody = sheetStyleMatch[1]
+  assert.match(
+    sheetStyleBody,
+    /maxHeight:\s*['"]calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*var\(--mnav-sat,\s*0px\)\s*-\s*var\(--mnav-sab,\s*0px\)\s*-\s*16px\)['"]/,
+  )
+  assert.match(sheetStyleBody, /overflowY:\s*['"]auto['"]/)
+  assert.match(sheetStyleBody, /overscrollBehavior:\s*['"]contain['"]/)
 
   // 2. Wizard CSS: <=767px --mnav-vvh modal height and backdrop bottom padding
   const wizardPhoneBlocks = mediaBlocks(WIZARD_CSS, 'max-width:\\s*767px')
@@ -1198,4 +1280,161 @@ test('info-sheet badges use block display and border-box for narrow-screen ellip
   assert.match(badgeRule, /overflow:\s*hidden;/)
   assert.match(badgeRule, /text-overflow:\s*ellipsis;/)
   assert.match(badgeRule, /white-space:\s*nowrap;/)
+})
+
+test('unified header-height and overlay-top clearance tokens align session-conn-banner and agent-teams', () => {
+  const rootVars = /:root\s*\{([^}]*)\}/.exec(stripCssComments(BASE_CSS))
+  assert.ok(rootVars, 'BASE_CSS must define :root custom properties')
+  assert.match(rootVars[1], /--mnav-sat:\s*env\(safe-area-inset-top,\s*0px\);/)
+  assert.match(rootVars[1], /--mnav-sab:\s*env\(safe-area-inset-bottom,\s*0px\);/)
+  assert.match(rootVars[1], /--mnav-header-height:\s*48px;/)
+  assert.match(rootVars[1], /--mnav-overlay-top:\s*calc\(var\(--mnav-sat\)\s*\+\s*var\(--mnav-header-height\)\s*\+\s*8px\);/)
+
+  const headerPhone = HEADER_CSS.slice(HEADER_CSS.indexOf('@media (max-width: 767px)'))
+  const headerRoot = ruleBody(headerPhone, ':root', 'HEADER_CSS phone :root')
+  assert.match(headerRoot, /--mnav-header-height:\s*76px;/)
+
+  const phoneStart = HOME_CSS.indexOf('@media (max-width: 767px)')
+  const tabletStart = HOME_CSS.indexOf('@media (min-width: 768px) and (max-width: 1023px)')
+  const phoneBanner = ruleBody(HOME_CSS.slice(phoneStart, tabletStart), '[data-mobile-nav="session-conn-banner"]', 'HOME_CSS phone session-conn-banner')
+  const tabletBanner = ruleBody(HOME_CSS.slice(tabletStart), '[data-mobile-nav="session-conn-banner"]', 'HOME_CSS tablet session-conn-banner')
+  for (const [label, rule] of [['phone', phoneBanner], ['tablet', tabletBanner]]) {
+    assert.match(rule, /top:\s*var\(--mnav-overlay-top\);/, `${label} session-conn-banner must use --mnav-overlay-top`)
+    assert.match(rule, /box-sizing:\s*border-box;/, `${label} session-conn-banner must declare box-sizing: border-box`)
+  }
+
+  const agentTeamsFloater = ruleBody(
+    COMPAT_CSS,
+    '[data-agent-teams-host] [class$="_badge"],\n    [data-agent-teams-host] [class$="_panel"]',
+    'COMPAT_CSS agent-teams floater',
+  )
+  assert.match(agentTeamsFloater, /top:\s*var\(--mnav-overlay-top\)\s*!important;/)
+  const afterFloater = COMPAT_CSS.slice(COMPAT_CSS.indexOf(agentTeamsFloater) + agentTeamsFloater.length)
+  const agentTeamsPanel = ruleBody(afterFloater, '[data-agent-teams-host] [class$="_panel"]', 'COMPAT_CSS agent-teams panel')
+  assert.match(agentTeamsPanel, /max-height:\s*calc\(100dvh\s*-\s*var\(--mnav-overlay-top\)\s*-\s*var\(--mnav-sab\)\s*-\s*76px\)\s*!important;/)
+})
+
+test('aionui explorer, preview drawer, and fullscreen preview reserve --mnav-sab bottom safe area', () => {
+  const explorer = ruleBody(COMPAT_CSS, '[data-aionui-explorer-col]', 'COMPAT_CSS explorer col')
+  assert.match(explorer, /bottom:\s*calc\(var\(--mnav-sab\)\s*\+\s*36px\)\s*!important;/)
+  assert.match(explorer, /max-height:\s*calc\(100dvh\s*-\s*var\(--mnav-sat\)\s*-\s*var\(--mnav-sab\)\s*-\s*44px\)\s*!important;/)
+
+  const afterExplorer = COMPAT_CSS.slice(COMPAT_CSS.indexOf(explorer) + explorer.length)
+  const preview = ruleBody(afterExplorer, '[data-aionui-preview-col]', 'COMPAT_CSS preview col')
+  assert.match(preview, /bottom:\s*calc\(var\(--mnav-sab\)\s*\+\s*40px\)\s*!important;/)
+  assert.match(preview, /max-height:\s*calc\(100dvh\s*-\s*var\(--mnav-sat\)\s*-\s*var\(--mnav-sab\)\s*-\s*48px\)\s*!important;/)
+  assert.match(preview, /padding-top\s+\.24s\s+var\(--ds-ease-out,\s*ease-in-out\),\s*padding-bottom\s+\.24s\s+var\(--ds-ease-out,\s*ease-in-out\)\s*!important;/)
+
+  const fullscreen = ruleBody(
+    COMPAT_CSS,
+    '[data-mobile-nav="frame"][data-aionui-preview-open][data-mobile-preview-full] [data-aionui-preview-col]',
+    'COMPAT_CSS fullscreen preview',
+  )
+  assert.match(fullscreen, /padding-top:\s*var\(--mnav-sat\)\s*!important;/)
+  assert.match(fullscreen, /padding-bottom:\s*var\(--mnav-sab\)\s*!important;/)
+})
+
+test('mobile session header wraps viewrow and activity pills in a shared flex header-subrow without overlap', () => {
+  const headerSrc = fs.readFileSync(
+    path.join(import.meta.dirname, '..', 'src', 'client', 'MobileSessionHeader.tsx'),
+    'utf8',
+  )
+  assert.match(
+    headerSrc,
+    /<div\s+data-mobile-nav="header-subrow">[\s\S]*?data-mobile-nav="header-viewrow"[\s\S]*?data-mobile-nav="header-activity"[\s\S]*?<\/div>/,
+    'MobileSessionHeader must wrap header-viewrow and header-activity in header-subrow',
+  )
+
+  const phoneStart = HEADER_CSS.indexOf('@media (max-width: 767px)')
+  assert.ok(phoneStart > 0)
+  const globalPrefix = HEADER_CSS.slice(0, phoneStart)
+  const phoneBlock = HEADER_CSS.slice(phoneStart)
+
+  assert.match(
+    globalPrefix,
+    /\[data-mobile-nav="header-subrow"\][\s\S]*?\{\s*display:\s*none;\s*\}/,
+    'header-subrow must stay hidden on desktop/tablet',
+  )
+
+  const slotReshow = ruleBody(
+    phoneBlock,
+    '[data-slot="conversation.header"] header [data-slot="conversation.session.header.actions"] [data-mobile-nav="header-subrow"]',
+    'HEADER_CSS <=767px header-subrow slot re-show',
+  )
+  assert.match(slotReshow, /display:\s*flex\s*!important;/)
+
+  const subrow = ruleBody(phoneBlock, '[data-mobile-nav="header-subrow"]', 'HEADER_CSS <=767px header-subrow')
+  assert.match(subrow, /position:\s*absolute;/)
+  assert.match(subrow, /left:\s*0;/)
+  assert.match(subrow, /right:\s*0;/)
+  assert.match(subrow, /top:\s*100%;/)
+  assert.match(subrow, /display:\s*flex;/)
+  assert.match(subrow, /align-items:\s*center;/)
+  assert.match(subrow, /gap:\s*6px;/)
+  assert.match(subrow, /height:\s*28px;/)
+  assert.match(subrow, /min-width:\s*0;/)
+  assert.doesNotMatch(subrow, /z-index:/)
+
+  const viewrow = ruleBody(phoneBlock, '[data-mobile-nav="header-viewrow"]', 'HEADER_CSS <=767px header-viewrow')
+  assert.doesNotMatch(viewrow, /position:\s*absolute/)
+  assert.match(viewrow, /flex:\s*1 1 auto;/)
+  assert.match(viewrow, /min-width:\s*0;/)
+  assert.match(viewrow, /justify-content:\s*center;/)
+  assert.match(viewrow, /height:\s*28px;/)
+
+  const viewrowLabel = ruleBody(
+    phoneBlock,
+    '[data-mobile-nav="header-viewrow-label"]',
+    'HEADER_CSS <=767px header-viewrow-label',
+  )
+  assert.match(viewrowLabel, /min-width:\s*0;/)
+  assert.match(viewrowLabel, /overflow:\s*hidden;/)
+  assert.match(viewrowLabel, /text-overflow:\s*ellipsis;/)
+  assert.match(viewrowLabel, /white-space:\s*nowrap;/)
+
+  const viewrowDots = ruleBody(
+    phoneBlock,
+    '[data-mobile-nav="header-viewrow-dots"]',
+    'HEADER_CSS <=767px header-viewrow-dots',
+  )
+  assert.match(viewrowDots, /flex-shrink:\s*0;/)
+
+  const activity = ruleBody(phoneBlock, '[data-mobile-nav="header-activity"]', 'HEADER_CSS <=767px header-activity')
+  assert.match(activity, /position:\s*relative;/)
+  assert.match(activity, /flex:\s*0 0 auto;/)
+  assert.match(activity, /margin-left:\s*auto;/)
+  assert.match(activity, /z-index:\s*1;/)
+  assert.doesNotMatch(activity, /position:\s*absolute/)
+})
+
+test('info-sheet stats and actions grids use minmax(0, 1fr), min-width: 0, and wrapping constraints', () => {
+  const infoPhoneBlocks = mediaBlocks(INFO_CSS, 'max-width:\\s*767px')
+  assert.ok(infoPhoneBlocks.length >= 1, 'INFO_CSS must have a @media (max-width: 767px) block')
+  const infoPhoneBody = infoPhoneBlocks.map((b) => b.body).join('\n')
+
+  const stats = ruleBody(infoPhoneBody, '[data-mobile-nav="info-stats"]', 'INFO_CSS <=767px info-stats')
+  assert.match(stats, /grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\);/)
+
+  const stat = ruleBody(infoPhoneBody, '[data-mobile-nav="info-stat"]', 'INFO_CSS <=767px info-stat')
+  assert.match(stat, /min-width:\s*0;/)
+
+  for (const name of ['info-stat-value', 'info-stat-label', 'info-stat-sub']) {
+    const rule = ruleBody(infoPhoneBody, `[data-mobile-nav="${name}"]`, `INFO_CSS <=767px ${name}`)
+    assert.match(rule, /max-width:\s*100%;/)
+    assert.match(rule, /overflow-wrap:\s*anywhere;/)
+  }
+
+  const actions = ruleBody(infoPhoneBody, '[data-mobile-nav="info-actions"]', 'INFO_CSS <=767px info-actions')
+  assert.match(actions, /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/)
+
+  const action = ruleBody(infoPhoneBody, '[data-mobile-nav="info-action"]', 'INFO_CSS <=767px info-action')
+  assert.match(action, /min-width:\s*0;/)
+  assert.match(action, /text-align:\s*center;/)
+  assert.match(action, /overflow-wrap:\s*anywhere;/)
+
+  const actionSvg = ruleBody(infoPhoneBody, '[data-mobile-nav="info-action"] svg', 'INFO_CSS <=767px info-action svg')
+  assert.match(actionSvg, /flex-shrink:\s*0;/)
+
+  const actionSpan = ruleBody(infoPhoneBody, '[data-mobile-nav="info-action"] span', 'INFO_CSS <=767px info-action span')
+  assert.match(actionSpan, /min-width:\s*0;/)
 })

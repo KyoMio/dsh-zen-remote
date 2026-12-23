@@ -566,7 +566,7 @@ describe('完整实例：API + WS + UDP 同进程协同', () => {
         assert.equal(reply1.reflexiveIp, '127.0.0.1');
         assert.equal(reply1.reflexivePort, localPort);
 
-        udpProbe(sock, gw.udpPorts.altPort, node, { networkId: net.id, nonce: 'aa02' });
+        udpProbe(sock, gw.udpPorts.altPort, node, { networkId: net.id, nonce: 'aa01' });
         const reply2 = await udpRecv(sock);
         assert.equal(reply2.serverPortRole, 'alt');
         assert.equal(reply2.reflexivePort, localPort);

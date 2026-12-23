@@ -2639,3 +2639,166 @@ test('T52: the merged $events leg emits the catalog-refresh frame on serving tra
   assert.deepEqual(deferred.value, REFRESH, 'the pre-ready refresh left after the ready frame')
   await coldOpen.iterator.return?.(undefined)
 })
+
+test('0.4.0-alpha.1 single-remote workspace/follow: 0.3.x local consumer never receives environment increments across local-first, remote-first, reconnect, and server switch', async (t) => {
+  const envView = (environmentId, pathStr) => ({
+    environmentId,
+    resources: [{ kind: 'dir', path: pathStr }],
+    createdAt: '2026-12-23T00:00:00.000Z',
+    updatedAt: '2026-12-23T00:00:00.000Z',
+  })
+  const remote04Baseline = {
+    type: 'baseline',
+    value: {
+      items: [{ ...remoteWorkspace('w-1', '远端一', ['session-a']), defaultEnvironmentId: 'env-1' }],
+      environments: [envView('env-1', '/srv/w1')],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  }
+  const assertNoEnvIncrements = (frames, label) => {
+    const bad = frames.filter((f) => f && (f.type === 'environment' || f.type === 'environmentRemoved'))
+    assert.deepEqual(bad, [], `${label}: 0.3.x consumer must not receive environment increments`)
+  }
+
+  // (1) Local-first startup order + incremental env/remove + reconnect + serverId switch
+  {
+    const controller = new AbortController()
+    const { gateway, localGate } = createMergeGateway(controller.signal)
+    const relay = createControllableRelay()
+    const { handle } = install(gateway, relay)
+    t.after(() => {
+      controller.abort()
+      localGate.finish()
+      handle.uninstall()
+    })
+    const merged = await gateway.wireTap('workspace/follow', { args: {} }, undefined, gateway.operatorPeer(), controller.signal, { signal: controller.signal })
+    const iterator = merged[Symbol.asyncIterator]()
+
+    localGate.push(LOCAL_BASELINE)
+    const [first] = await readSome(iterator, 1)
+    assert.equal(first.type, 'baseline')
+    assert.equal('environments' in first.value, false)
+
+    relay.streams[0].gate.push(remote04Baseline)
+    const afterRemote = await readSome(iterator, 4)
+    assertNoEnvIncrements(afterRemote, 'local-first remote baseline')
+    assert.deepEqual(afterRemote.map((f) => f.type), ['upsert', 'order', 'archived', 'pinned'])
+
+    // Remote environment update and removal are suppressed (probe with a local order frame)
+    relay.streams[0].gate.push({ type: 'environment', environment: envView('env-1', '/srv/w1-v2') })
+    relay.streams[0].gate.push({ type: 'environmentRemoved', environmentId: 'env-1' })
+    await flushAsync()
+    localGate.push({ type: 'order', workspaceIds: ['ws-local'] })
+    const [orderProbe] = await readSome(iterator, 1)
+    assert.equal(orderProbe.type, 'order')
+
+    // Reconnect under same serverId
+    relay.transition('offline')
+    relay.streams[0].gate.throwNow(new RelayError('offline', 'offline'))
+    const [offlineUpsert] = await readSome(iterator, 1)
+    assert.equal(offlineUpsert.type, 'upsert')
+    relay.transition('online')
+    const [onlineUpsert] = await readSome(iterator, 1)
+    assert.equal(onlineUpsert.type, 'upsert')
+    await waitForStream(relay, 2)
+    relay.streams[1].gate.push(remote04Baseline)
+    const afterReconnect = await readSome(iterator, 4)
+    assertNoEnvIncrements(afterReconnect, 'local-first reconnect')
+    assert.deepEqual(afterReconnect.map((f) => f.type), ['upsert', 'order', 'archived', 'pinned'])
+
+    // ServerId switch triggers onRemoteGone -> only remove + trio, no environmentRemoved
+    relay.handshakeInfo = { ...relay.handshakeInfo, serverId: 'ccc33333', serverName: '新主机' }
+    relay.transition('offline')
+    const [off2] = await readSome(iterator, 1)
+    assert.equal(off2.type, 'upsert')
+    relay.transition('online')
+    const afterSwitch = await readSome(iterator, 4)
+    assertNoEnvIncrements(afterSwitch, 'local-first serverId switch')
+    assert.deepEqual(afterSwitch.map((f) => f.type), ['remove', 'order', 'archived', 'pinned'])
+  }
+
+  // (2) Remote-first startup order
+  {
+    const controller = new AbortController()
+    const { gateway, localGate } = createMergeGateway(controller.signal)
+    const relay = createControllableRelay()
+    const { handle } = install(gateway, relay)
+    t.after(() => {
+      controller.abort()
+      localGate.finish()
+      handle.uninstall()
+    })
+    const merged = await gateway.wireTap('workspace/follow', { args: {} }, undefined, gateway.operatorPeer(), controller.signal, { signal: controller.signal })
+    const iterator = merged[Symbol.asyncIterator]()
+    const firstPromise = iterator.next()
+
+    await waitForStream(relay, 1)
+    relay.streams[0].gate.push(remote04Baseline)
+    await flushAsync()
+
+    localGate.push(LOCAL_BASELINE)
+    const firstResult = await firstPromise
+    assert.equal(firstResult.done, false)
+    const [secondFrame] = await readSome(iterator, 1)
+    const afterLocal = [firstResult.value, secondFrame]
+    assert.deepEqual(afterLocal.map((f) => f.type), ['baseline', 'upsert'])
+    assert.equal('environments' in afterLocal[0].value, false)
+
+    relay.streams[0].gate.push({ type: 'environmentRemoved', environmentId: 'env-1' })
+    await flushAsync()
+    localGate.push({ type: 'order', workspaceIds: ['ws-local'] })
+    const [orderProbe] = await readSome(iterator, 1)
+    assert.equal(orderProbe.type, 'order')
+  }
+})
+
+test('0.4.0-alpha.1 single-remote workspace/follow: recreated default environment synchronously upserts already-shown workspace', async (t) => {
+  const envView = (environmentId, pathStr) => ({
+    environmentId,
+    resources: [{ kind: 'dir', path: pathStr }],
+    createdAt: '2026-12-23T00:00:00.000Z',
+    updatedAt: '2026-12-23T00:00:00.000Z',
+  })
+  const controller = new AbortController()
+  const { gateway, localGate } = createMergeGateway(controller.signal)
+  const relay = createControllableRelay()
+  const { handle } = install(gateway, relay)
+  t.after(() => {
+    controller.abort()
+    localGate.finish()
+    handle.uninstall()
+  })
+  const merged = await gateway.wireTap('workspace/follow', { args: {} }, undefined, gateway.operatorPeer(), controller.signal, { signal: controller.signal })
+  const iterator = merged[Symbol.asyncIterator]()
+
+  localGate.push({
+    type: 'baseline',
+    value: { items: [LOCAL_WS], environments: [], archivedSessionIds: [], pinnedSessionIds: [] },
+  })
+  await readSome(iterator, 1)
+
+  relay.streams[0].gate.push({
+    type: 'baseline',
+    value: {
+      items: [{ ...remoteWorkspace('w-1', '远端一', ['session-a']), defaultEnvironmentId: 'env' }],
+      environments: [envView('env', '/srv/w1')],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  const initial = await readSome(iterator, 5)
+  assert.equal(initial.find((f) => f.type === 'upsert').workspace.defaultEnvironmentId, toVirtual(SERVER_ID, 'env'))
+  assert.equal(initial.find((f) => f.type === 'environment').environment.environmentId, toVirtual(SERVER_ID, 'env'))
+
+  relay.streams[0].gate.push({ type: 'environmentRemoved', environmentId: 'env' })
+  const [envRemoved] = await readSome(iterator, 1)
+  assert.deepEqual(envRemoved, { type: 'environmentRemoved', environmentId: toVirtual(SERVER_ID, 'env') })
+
+  relay.streams[0].gate.push({ type: 'environment', environment: envView('env', '/srv/w1-recreated') })
+  const recreated = await readSome(iterator, 2)
+  assert.deepEqual(recreated.map((f) => f.type), ['environment', 'upsert'])
+  assert.equal(recreated[0].environment.environmentId, toVirtual(SERVER_ID, '#1~env'))
+  assert.equal(recreated[1].workspace.workspaceId, toVirtual(SERVER_ID, 'w-1'))
+  assert.equal(recreated[1].workspace.defaultEnvironmentId, toVirtual(SERVER_ID, '#1~env'))
+})

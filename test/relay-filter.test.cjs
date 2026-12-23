@@ -470,3 +470,61 @@ test('D23-5 filterSessionStatusFrame: filters baseline/changed by accessibility 
   assert.equal(filterSessionStatusFrame({ type: 'changed', state: { sessionId: '' } }, yes, cache), undefined)
   assert.deepEqual([...cache.keys()], ['s-other'])
 })
+
+test('0.4.0-alpha.1 filterWorkspaceFrame: preserves baseline/replace environments, passes environment/environmentRemoved, omits environments on 0.3.x, drops unknown types', () => {
+  const env1 = {
+    environmentId: 'env-1',
+    resources: [{ kind: 'dir', path: '/srv/w1' }],
+    createdAt: '2026-12-23T00:00:00.000Z',
+    updatedAt: '2026-12-23T00:00:00.000Z',
+  }
+  const baseline = {
+    type: 'baseline',
+    value: {
+      items: [{ ...WORKSPACE('w1', ['S-shared', 'S-secret']), defaultEnvironmentId: 'env-1' }],
+      environments: [env1],
+      archivedSessionIds: ['S-secret'],
+      pinnedSessionIds: ['S-shared'],
+    },
+  }
+  const input = snapshot(baseline)
+  const out = filterWorkspaceFrame(baseline, only(['S-shared']))
+  assert.deepEqual(out, {
+    type: 'baseline',
+    value: {
+      items: [{ ...WORKSPACE('w1', ['S-shared']), defaultEnvironmentId: 'env-1' }],
+      environments: [env1],
+      archivedSessionIds: [],
+      pinnedSessionIds: ['S-shared'],
+    },
+  })
+  assert.deepEqual(baseline, input, 'input baseline untouched')
+  assert.notEqual(out.value.environments, baseline.value.environments, 'environments array is copied')
+  assert.notEqual(out.value.environments[0], baseline.value.environments[0], 'environment objects are copied')
+
+  const replace = { ...baseline, type: 'replace' }
+  const replaceOut = filterWorkspaceFrame(replace, only(['S-shared']))
+  assert.deepEqual(replaceOut.value.environments, [env1])
+
+  // 0.3.x baseline without environments must not inject an environments property
+  const legacyBaseline = {
+    type: 'baseline',
+    value: {
+      items: [WORKSPACE('w1', ['S-shared'])],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  }
+  const legacyOut = filterWorkspaceFrame(legacyBaseline, only(['S-shared']))
+  assert.equal('environments' in legacyOut.value, false)
+
+  const envFrame = { type: 'environment', environment: env1 }
+  assert.deepEqual(filterWorkspaceFrame(envFrame, no), envFrame)
+
+  const envRemovedId = { type: 'environmentRemoved', environmentId: 'env-1' }
+  assert.deepEqual(filterWorkspaceFrame(envRemovedId, no), envRemovedId)
+
+  // Unknown frame types remain fail-closed
+  assert.equal(filterWorkspaceFrame({ type: 'environmentUnknown', environmentId: 'env-1' }, yes), null)
+  assert.equal(filterWorkspaceFrame({ type: 'futureFrame' }, yes), null)
+})

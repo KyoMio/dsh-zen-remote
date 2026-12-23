@@ -2554,15 +2554,29 @@ html[data-theme='dark'] dialog.modal::backdrop {
     border-bottom: 1px solid var(--line);
   }
 
+  .device-table tr.device-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
   .device-table td {
+    min-width: 0;
     padding: 0;
     border-bottom: none;
+    overflow-wrap: anywhere;
   }
 
   /* 设备表：行 1 设备名 | 状态；行 2 连接汇总跨整行；行 3 延迟跨整行 */
   .device-table td.device-cell-name {
     grid-column: 1;
     grid-row: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .device-table .device-name {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
   }
 
   .device-table td.device-cell-status {
