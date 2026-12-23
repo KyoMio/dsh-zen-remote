@@ -335,6 +335,37 @@ export interface ResolvedPairLink {
   relayKbps: number;
 }
 
+/** 有向链路只读索引：srcNodeId → peerNodeId → 首条命中 TopologyLink（保持 links.find 语义） */
+export type TopologyLinkIndex = ReadonlyMap<string, ReadonlyMap<string, TopologyLink>>;
+
+/** 单次 O(L) 构建有向链路索引；遇到重复边时保留首条记录以严格保持 Array.prototype.find 语义 */
+export function buildTopologyLinkIndex(links: readonly TopologyLink[]): TopologyLinkIndex {
+  const index = new Map<string, Map<string, TopologyLink>>();
+  for (const link of links) {
+    let peers = index.get(link.srcNodeId);
+    if (peers === undefined) {
+      peers = new Map<string, TopologyLink>();
+      index.set(link.srcNodeId, peers);
+    }
+    if (!peers.has(link.peerNodeId)) {
+      peers.set(link.peerNodeId, link);
+    }
+  }
+  return index;
+}
+
+function lookupDirectedLink(
+  links: readonly TopologyLink[],
+  srcNodeId: string,
+  peerNodeId: string,
+  linkIndex?: TopologyLinkIndex,
+): TopologyLink | undefined {
+  if (linkIndex !== undefined) {
+    return linkIndex.get(srcNodeId)?.get(peerNodeId);
+  }
+  return links.find((l) => l.srcNodeId === srcNodeId && l.peerNodeId === peerNodeId);
+}
+
 /**
  * 双向连接归并唯一真值（SPEC §5.8）：
  * 1. mismatch / paused / !online 成员门禁优先于链路观测；
@@ -348,6 +379,7 @@ export function resolvePairLink(
   self: TopologyMemberRow,
   other: TopologyMemberRow,
   links: readonly TopologyLink[],
+  linkIndex?: TopologyLinkIndex,
 ): ResolvedPairLink {
   if (self.status === 'mismatch' || other.status === 'mismatch') {
     return { state: 'blocked', blockedBy: 'mismatch', rttMsValues: [], relayKbps: 0 };
@@ -371,8 +403,8 @@ export function resolvePairLink(
     return { state: 'not-connected', notConnectedReason: 'idle', rttMsValues: [], relayKbps: 0 };
   }
 
-  const ab = links.find((l) => l.srcNodeId === self.nodeId && l.peerNodeId === other.nodeId);
-  const ba = links.find((l) => l.srcNodeId === other.nodeId && l.peerNodeId === self.nodeId);
+  const ab = lookupDirectedLink(links, self.nodeId, other.nodeId, linkIndex);
+  const ba = lookupDirectedLink(links, other.nodeId, self.nodeId, linkIndex);
   if (ab === undefined && ba === undefined) {
     return { state: 'not-connected', notConnectedReason: 'idle', rttMsValues: [], relayKbps: 0 };
   }
@@ -406,7 +438,15 @@ export function resolvePairLink(
   return { state: 'unknown', rttMsValues: [], relayKbps: 0 };
 }
 
-function hasAnyLinkBetween(links: readonly TopologyLink[], a: string, b: string): boolean {
+function hasAnyLinkBetween(
+  links: readonly TopologyLink[],
+  a: string,
+  b: string,
+  linkIndex?: TopologyLinkIndex,
+): boolean {
+  if (linkIndex !== undefined) {
+    return (linkIndex.get(a)?.has(b) ?? false) || (linkIndex.get(b)?.has(a) ?? false);
+  }
   return links.some(
     (l) => (l.srcNodeId === a && l.peerNodeId === b) || (l.srcNodeId === b && l.peerNodeId === a),
   );
@@ -416,7 +456,12 @@ function hasAnyLinkBetween(links: readonly TopologyLink[], a: string, b: string)
 export function summarizeNetworkPairs(
   members: readonly TopologyMemberRow[],
   links: readonly TopologyLink[],
+  linkIndex?: TopologyLinkIndex,
 ): { total: number; direct: number } {
+  if (members.length < 2) {
+    return { total: 0, direct: 0 };
+  }
+  const index = linkIndex ?? buildTopologyLinkIndex(links);
   let total = 0;
   let direct = 0;
   for (let i = 0; i < members.length; i += 1) {
@@ -424,8 +469,8 @@ export function summarizeNetworkPairs(
       const a = members[i]!;
       const b = members[j]!;
       if (a.nodeId === b.nodeId) continue;
-      if (!hasAnyLinkBetween(links, a.nodeId, b.nodeId)) continue;
-      const resolved = resolvePairLink(a, b, links);
+      if (!hasAnyLinkBetween(links, a.nodeId, b.nodeId, index)) continue;
+      const resolved = resolvePairLink(a, b, links, index);
       if (resolved.state === 'not-connected') continue;
       total += 1;
       if (resolved.state === 'lan' || resolved.state === 'direct') {
@@ -441,18 +486,20 @@ export function summarizeMemberConnections(
   member: TopologyMemberRow,
   allMembers: readonly TopologyMemberRow[],
   links: readonly TopologyLink[],
+  linkIndex?: TopologyLinkIndex,
 ): { direct: number; relay: number; blocked: number; latency: string } {
   if (member.status !== 'authorized' || !member.online) {
     return { direct: 0, relay: 0, blocked: 0, latency: '—' };
   }
+  const index = linkIndex ?? buildTopologyLinkIndex(links);
   let direct = 0;
   let relay = 0;
   let blocked = 0;
   const directRttValues: (number | null)[] = [];
   for (const other of allMembers) {
     if (other.nodeId === member.nodeId) continue;
-    if (!hasAnyLinkBetween(links, member.nodeId, other.nodeId)) continue;
-    const resolved = resolvePairLink(member, other, links);
+    if (!hasAnyLinkBetween(links, member.nodeId, other.nodeId, index)) continue;
+    const resolved = resolvePairLink(member, other, links, index);
     if (resolved.state === 'lan' || resolved.state === 'direct') {
       direct += 1;
       directRttValues.push(...resolved.rttMsValues);
@@ -480,6 +527,7 @@ export function derivePeerConnRow(
   self: TopologyMemberRow,
   other: TopologyMemberRow,
   links: readonly TopologyLink[],
+  linkIndex?: TopologyLinkIndex,
 ): PeerConnRow {
   const notConnected = (reason: string): PeerConnRow => ({
     dot: 'muted',
@@ -488,7 +536,7 @@ export function derivePeerConnRow(
     latency: '—',
   });
 
-  const resolved = resolvePairLink(self, other, links);
+  const resolved = resolvePairLink(self, other, links, linkIndex);
   switch (resolved.state) {
     case 'blocked':
       return {

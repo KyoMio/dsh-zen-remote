@@ -2225,6 +2225,18 @@ describe('Review R2-R4 Regressions: Authoritative Public URL, Dual-Port Isolatio
         };
         return [hookStates[idx], set];
       },
+      useMemo: (fn, deps) => {
+        const idx = hookIndex++;
+        const prev = hookStates[idx];
+        const changed =
+          prev === undefined || deps === undefined || !deps.every((d, i) => Object.is(d, prev.deps[i]));
+        if (changed) {
+          const value = fn();
+          hookStates[idx] = { value, deps };
+          return value;
+        }
+        return prev.value;
+      },
       useEffect: (fn, deps) => {
         const idx = hookIndex++;
         const prev = mountedEffects[idx];
