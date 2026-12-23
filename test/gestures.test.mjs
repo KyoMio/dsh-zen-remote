@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { installGestures } from '../src/client/effects/gestures.ts'
+import { SESSION_LAYER, layerDepth, pushLayer, resetLayers } from '../src/client/history-nav.ts'
 import { GO_HOME_EVENT } from '../src/client/nav-store.ts'
 
 function matchesSimpleSelector(el, raw) {
@@ -34,6 +35,9 @@ class StubElement {
     this.children = []
     this.style = { transform: '', transition: '' }
     this.scrollTop = 0
+    this.scrollLeft = 0
+    this.scrollWidth = 0
+    this.clientWidth = 0
     this.clicks = 0
     this._onClick = onClick
     this._listeners = new Map()
@@ -108,15 +112,22 @@ function createHarness(t, { reducedMotion = false } = {}) {
   const prevDocument = Object.getOwnPropertyDescriptor(globalThis, 'document')
   const prevElement = Object.getOwnPropertyDescriptor(globalThis, 'Element')
   const prevCustomEvent = Object.getOwnPropertyDescriptor(globalThis, 'CustomEvent')
+  const prevHistory = Object.getOwnPropertyDescriptor(globalThis, 'history')
+  const prevLocation = Object.getOwnPropertyDescriptor(globalThis, 'location')
   const prevDateNow = Date.now
 
   let now = 1000
   Date.now = () => now
 
+  resetLayers()
+
   const root = new StubElement({ 'data-root': '' })
   const docListeners = new Map()
+  const winListeners = new Map()
   const dispatchedWindowEvents = []
   const cleanups = []
+  const historyEntries = [{ state: null }]
+  let historyIndex = 0
 
   const phoneMql = {
     matches: true,
@@ -129,6 +140,10 @@ function createHarness(t, { reducedMotion = false } = {}) {
     removeEventListener() {},
   }
 
+  const emitWindow = (type, event = {}) => {
+    for (const fn of [...(winListeners.get(type) ?? [])]) fn(event)
+  }
+
   globalThis.Element = StubElement
   globalThis.CustomEvent = class StubCustomEvent {
     constructor(type, init = {}) {
@@ -136,8 +151,38 @@ function createHarness(t, { reducedMotion = false } = {}) {
       this.detail = init.detail
     }
   }
+  globalThis.location = { href: 'https://example.test/' }
+  globalThis.history = {
+    pushState(state) {
+      historyEntries.length = historyIndex + 1
+      historyEntries.push({ state })
+      historyIndex += 1
+    },
+    back() {
+      if (historyIndex === 0) return
+      historyIndex -= 1
+      emitWindow('popstate', { state: historyEntries[historyIndex].state })
+    },
+    go(delta) {
+      const next = Math.max(0, Math.min(historyEntries.length - 1, historyIndex + delta))
+      if (next === historyIndex) return
+      historyIndex = next
+      emitWindow('popstate', { state: historyEntries[historyIndex].state })
+    },
+  }
   globalThis.window = {
     matchMedia: (query) => (query.includes('prefers-reduced-motion') ? reducedMql : phoneMql),
+    addEventListener: (type, fn) => {
+      let set = winListeners.get(type)
+      if (set === undefined) {
+        set = new Set()
+        winListeners.set(type, set)
+      }
+      set.add(fn)
+    },
+    removeEventListener: (type, fn) => {
+      winListeners.get(type)?.delete(fn)
+    },
     dispatchEvent: (event) => {
       dispatchedWindowEvents.push(event)
       return true
@@ -168,6 +213,7 @@ function createHarness(t, { reducedMotion = false } = {}) {
 
   t.after(() => {
     for (const dispose of cleanups) dispose()
+    resetLayers()
     Date.now = prevDateNow
     if (prevWindow === undefined) delete globalThis.window
     else Object.defineProperty(globalThis, 'window', prevWindow)
@@ -177,6 +223,10 @@ function createHarness(t, { reducedMotion = false } = {}) {
     else Object.defineProperty(globalThis, 'Element', prevElement)
     if (prevCustomEvent === undefined) delete globalThis.CustomEvent
     else Object.defineProperty(globalThis, 'CustomEvent', prevCustomEvent)
+    if (prevHistory === undefined) delete globalThis.history
+    else Object.defineProperty(globalThis, 'history', prevHistory)
+    if (prevLocation === undefined) delete globalThis.location
+    else Object.defineProperty(globalThis, 'location', prevLocation)
   })
 
   const emitDoc = (type, event) => {
@@ -186,9 +236,11 @@ function createHarness(t, { reducedMotion = false } = {}) {
   return {
     root,
     dispatchedWindowEvents,
+    historyDepth: () => historyIndex,
+    emitDoc,
     advanceTime: (ms) => { now += ms },
-    edgeSwipeBack: ({ startX = 10, startY = 200, endX = 160, endY = 205 } = {}) => {
-      emitDoc('touchstart', { touches: [{ clientX: startX, clientY: startY }], target: root })
+    edgeSwipeBack: ({ startX = 10, startY = 200, endX = 160, endY = 205, target = root } = {}) => {
+      emitDoc('touchstart', { touches: [{ clientX: startX, clientY: startY, target }], target })
       emitDoc('touchend', { changedTouches: [{ clientX: endX, clientY: endY }] })
     },
     dragSheet: (target, { startY = 300, moves = [], durationMs = 200 } = {}) => {
@@ -370,4 +422,134 @@ test('dragging inside a scrolled share-range-sheet does not trigger drag-to-clos
   assert.equal(prevented, 0)
   assert.equal(shareMask.clicks, 0)
   assert.equal(shareSheet.style.transform, '')
+})
+
+test('left-edge swipe closes history-nav layers (pwa-install-sheet and [aria-modal="true"]) in LIFO order without going home', (t) => {
+  const h = createHarness(t)
+  const home = new StubElement({ 'data-mobile-nav': 'home', 'data-view': 'session' })
+  h.root.append(home)
+
+  const closed = []
+  pushLayer({ id: SESSION_LAYER, close: () => closed.push(SESSION_LAYER) })
+  pushLayer({ id: 'pwa-install-sheet', close: () => closed.push('pwa-install-sheet') })
+  pushLayer({ id: 'modal-1', close: () => closed.push('modal-1') })
+
+  assert.equal(layerDepth(), 3)
+  assert.equal(h.historyDepth(), 3)
+
+  h.edgeSwipeBack()
+  assert.deepEqual(closed, ['modal-1'], 'first swipe pops top modal layer')
+  assert.equal(layerDepth(), 2)
+  assert.equal(h.historyDepth(), 2)
+  assert.equal(h.dispatchedWindowEvents.length, 0)
+
+  h.edgeSwipeBack()
+  assert.deepEqual(closed, ['modal-1', 'pwa-install-sheet'], 'second swipe pops pwa-install-sheet')
+  assert.equal(layerDepth(), 1)
+  assert.equal(h.historyDepth(), 1)
+  assert.equal(h.dispatchedWindowEvents.length, 0)
+
+  h.edgeSwipeBack()
+  assert.equal(h.dispatchedWindowEvents.length, 1, 'third swipe dispatches GO_HOME_EVENT once overlays are gone')
+  assert.equal(h.dispatchedWindowEvents[0].type, GO_HOME_EVENT)
+})
+
+test('left-edge swipe in session closes modal -> sidebar -> GO_HOME_EVENT in order', (t) => {
+  const h = createHarness(t)
+  const home = new StubElement({ 'data-mobile-nav': 'home', 'data-view': 'session' })
+  const sidebarPanel = new StubElement({
+    'data-sidebar-right-panel': '',
+    'data-sidebar-right-open': '',
+  })
+  const sidebarCollapse = new StubElement({ 'data-sidebar-right-toggle': '' }, {
+    onClick: () => sidebarPanel.attrs.delete('data-sidebar-right-open'),
+  })
+  sidebarPanel.append(sidebarCollapse)
+  h.root.append(home, sidebarPanel)
+
+  const closed = []
+  pushLayer({ id: SESSION_LAYER, close: () => closed.push(SESSION_LAYER) })
+  pushLayer({ id: 'modal-settings', close: () => closed.push('modal-settings') })
+
+  h.edgeSwipeBack()
+  assert.deepEqual(closed, ['modal-settings'], 'first swipe closes top modal')
+  assert.equal(sidebarCollapse.clicks, 0)
+  assert.equal(h.dispatchedWindowEvents.length, 0)
+
+  h.edgeSwipeBack()
+  assert.equal(sidebarCollapse.clicks, 1, 'second swipe closes open sidebar before leaving session')
+  assert.equal(h.dispatchedWindowEvents.length, 0)
+
+  h.edgeSwipeBack()
+  assert.equal(h.dispatchedWindowEvents.length, 1, 'third swipe leaves session')
+  assert.equal(h.dispatchedWindowEvents[0].type, GO_HOME_EVENT)
+})
+
+test('aria-busy="true" on top history-nav layer blocks edge swipe without falling through', (t) => {
+  const h = createHarness(t)
+  const home = new StubElement({ 'data-mobile-nav': 'home', 'data-view': 'session' })
+  const modal = new StubElement({ 'aria-modal': 'true', 'aria-busy': 'true' })
+  h.root.append(home, modal)
+
+  const closed = []
+  pushLayer({ id: SESSION_LAYER, close: () => closed.push(SESSION_LAYER) })
+  pushLayer({ id: 'session-info', close: () => closed.push('session-info') })
+  pushLayer({
+    id: 'modal-busy',
+    close: () => closed.push('modal-busy'),
+    isBusy: () => modal.getAttribute('aria-busy') === 'true',
+  })
+
+  h.edgeSwipeBack()
+  assert.deepEqual(closed, [], 'busy top layer blocks dismissal')
+  assert.equal(layerDepth(), 3)
+  assert.equal(h.historyDepth(), 3)
+  assert.equal(h.dispatchedWindowEvents.length, 0)
+
+  modal.attrs.set('aria-busy', 'false')
+  h.edgeSwipeBack()
+  assert.deepEqual(closed, ['modal-busy'], 'unblocked layer closes on next swipe')
+  assert.equal(layerDepth(), 2)
+  assert.equal(h.historyDepth(), 2)
+})
+
+test('touchcancel clears left-edge swipe start state so subsequent touchend does not navigate', (t) => {
+  const h = createHarness(t)
+  const home = new StubElement({ 'data-mobile-nav': 'home', 'data-view': 'session' })
+  h.root.append(home)
+
+  h.emitDoc('touchstart', { touches: [{ clientX: 8, clientY: 200, target: h.root }], target: h.root })
+  h.emitDoc('touchcancel', {})
+  h.emitDoc('touchend', { changedTouches: [{ clientX: 180, clientY: 202 }] })
+
+  assert.equal(h.dispatchedWindowEvents.length, 0, 'cancelled gesture must not trigger GO_HOME_EVENT')
+})
+
+test('left-edge swipe inside a horizontally scrolled container is ignored, while scrollLeft === 0 remains eligible', (t) => {
+  const h = createHarness(t)
+  const home = new StubElement({ 'data-mobile-nav': 'home', 'data-view': 'session' })
+  const codeBlock = new StubElement({ 'data-code-block': '' })
+  codeBlock.scrollWidth = 640
+  codeBlock.clientWidth = 320
+  codeBlock.scrollLeft = 48
+  const codeLine = new StubElement({ 'data-code-line': '' })
+  codeBlock.append(codeLine)
+  h.root.append(home, codeBlock)
+
+  const closed = []
+  pushLayer({ id: 'modal-1', close: () => closed.push('modal-1') })
+
+  h.edgeSwipeBack({ target: codeLine })
+  assert.deepEqual(closed, [], 'swipe on scrolled code block does not pop layer')
+  assert.equal(h.dispatchedWindowEvents.length, 0)
+
+  // Also test a text-node-like target whose parentElement is inside the scrolled container.
+  h.edgeSwipeBack({ target: { parentElement: codeLine } })
+  assert.deepEqual(closed, [], 'swipe on text node inside scrolled code block does not pop layer')
+  assert.equal(h.dispatchedWindowEvents.length, 0)
+
+  // Once scrolled back to the left edge (scrollLeft === 0), swipe-back works again.
+  codeBlock.scrollLeft = 0
+  h.edgeSwipeBack({ target: codeLine })
+  assert.deepEqual(closed, ['modal-1'], 'swipe works when container is at scrollLeft === 0')
 })

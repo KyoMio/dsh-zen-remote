@@ -343,3 +343,11 @@ test('MobileHome: home-settings opens Settings directly without a drawer sheet a
   assert.match(chipsCssSrc, /\[data-mobile-nav="home-install"\],\s*\[data-mobile-nav="home-settings"\]/)
   assert.match(chipsCssSrc, /\[data-mobile-nav="home-install"\] \+ \[data-mobile-nav="home-settings"\]/)
 })
+
+test('MobileHome: pwa-install-sheet joins history-nav with one-direction dismiss and no extra popstate on session entry', () => {
+  const mobileHomeSrc = readFileSync(new URL('../src/client/MobileHome.tsx', import.meta.url), 'utf8')
+  assert.match(mobileHomeSrc, /const PWA_INSTALL_LAYER = 'pwa-install-sheet'/)
+  assert.match(mobileHomeSrc, /if \(hasLayer\(PWA_INSTALL_LAYER\)\) \{\s*popLayer\(PWA_INSTALL_LAYER\)/)
+  assert.match(mobileHomeSrc, /if \(showPwaInstallGuide && !hasLayer\(SESSION_LAYER\) && !isPwaAuthLost\(\)\) \{\s*pushLayer\(\{\s*id: PWA_INSTALL_LAYER/)
+  assert.match(mobileHomeSrc, /if \(view === 'home' && hasLayer\(PWA_INSTALL_LAYER\) && !hasLayer\(SESSION_LAYER\)\) \{\s*popLayer\(PWA_INSTALL_LAYER\)/)
+})

@@ -184,6 +184,8 @@ export function MobileSessionInfo({
 }: MobileSessionInfoProps) {
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
+  const busyRef = useRef(busy)
+  busyRef.current = busy
   const [error, setError] = useState<string | null>(null)
   // Degraded-outcome notice (review 07+08): the multi-file delivery SUCCEEDED,
   // so "操作失败：…" would lie — this row says what the user actually got,
@@ -260,6 +262,7 @@ export function MobileSessionInfo({
           shareDataSeqRef.current += 1
           setOpen(false)
         },
+        isBusy: () => document.querySelector('[data-mobile-nav="info-sheet"]')?.getAttribute('aria-busy') === 'true',
       })
     }
     window.addEventListener(SESSION_INFO_EVENT, onOpen)
@@ -475,6 +478,8 @@ export function MobileSessionInfo({
         setShareData(null)
         setShareOpen(false)
       },
+      isBusy: () => busyRef.current
+        || document.querySelector('[data-mobile-nav="share-range-sheet"]')?.getAttribute('aria-busy') === 'true',
     })
   }
 

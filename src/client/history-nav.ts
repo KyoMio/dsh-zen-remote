@@ -27,10 +27,15 @@
  * uncontested ground.
  */
 
+export const SESSION_LAYER = 'session'
+
 export interface HistoryLayer {
   id: string
   close: () => void
+  isBusy?: () => boolean
 }
+
+export type PopTopLayerResult = 'popped' | 'blocked' | 'empty'
 
 interface NavState { dshNav: number }
 
@@ -144,11 +149,44 @@ export function hasLayer(id: string): boolean {
   return stack.some((entry) => entry.id === id)
 }
 
+export function topLayerId(): string | null {
+  const effective = effectiveDepth()
+  if (effective <= 0) return null
+  return stack[effective - 1]?.id ?? null
+}
+
+export function isTopLayerBusy(): boolean {
+  const effective = effectiveDepth()
+  if (effective <= 0) return false
+  const top = stack[effective - 1]
+  if (top === undefined) return false
+  try {
+    return top.isBusy?.() === true
+  } catch {
+    return false
+  }
+}
+
+export function popTopLayer(options?: { excludeIds?: readonly string[] }): PopTopLayerResult {
+  const effective = effectiveDepth()
+  if (effective <= 0) return 'empty'
+  const top = stack[effective - 1]
+  if (top === undefined) return 'empty'
+  if (options?.excludeIds?.includes(top.id)) return 'empty'
+  if (isTopLayerBusy()) return 'blocked'
+  popLayer(top.id)
+  return 'popped'
+}
+
 export function layerDepth(): number {
   return stack.length
 }
 
 export function resetLayers(): void {
+  if (wired && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    window.removeEventListener('popstate', onPopState)
+  }
   stack = []
+  wired = false
   pendingTargetDepth = null
 }
