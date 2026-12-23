@@ -567,24 +567,24 @@ function loadMobileHomeModule(runtime, jsxRuntime, windowStub) {
   const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
   const patched = bundle.replace(
     '__modules["client/index.js"](__localRequire, module, module.exports);',
-    'return { home: __localRequire("./client/MobileHome.js") };',
+    'return { home: __localRequire("./client/MobileHome.js"), chips: __localRequire("./client/MobileHomeChips.js"), nav: __localRequire("./client/nav-store.js"), cache: __localRequire("./client/session-list-cache.js") };',
   )
   const stubs = {
     react: runtime.react,
     'react/jsx-runtime': jsxRuntime,
     '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
   }
-  let home
+  let mods
   new Function('window', patched)({
     ...windowStub,
     __ModuleLoader__: {
       load(reg) {
-        home = reg.factory((id) => stubs[id] ?? {}).home
+        mods = reg.factory((id) => stubs[id] ?? {})
       },
     },
   })
-  assert.equal(typeof home.MobileHome, 'function')
-  return home
+  assert.equal(typeof mods.home.MobileHome, 'function')
+  return mods
 }
 
 function makeJsxRuntime() {
@@ -595,7 +595,7 @@ function makeJsxRuntime() {
   }
 }
 
-function makeBrowserGlobals({ phone = true } = {}) {
+function makeBrowserGlobals({ phone = true, tablet = false } = {}) {
   const listeners = () => {
     const map = new Map()
     return {
@@ -625,11 +625,23 @@ function makeBrowserGlobals({ phone = true } = {}) {
       for (const fn of this.listeners) fn({ matches, media: this.media })
     },
   }
+  const tabletQuery = {
+    media: '(min-width: 768px) and (max-width: 1023px)',
+    matches: tablet,
+    listeners: new Set(),
+    addEventListener(type, fn) { if (type === 'change') this.listeners.add(fn) },
+    removeEventListener(type, fn) { if (type === 'change') this.listeners.delete(fn) },
+    dispatch(matches) {
+      this.matches = matches
+      for (const fn of this.listeners) fn({ matches, media: this.media })
+    },
+  }
   const windowStub = {
     ...listeners(),
     location: { origin: 'https://example.test', href: 'https://example.test/' },
     matchMedia(query) {
       if (query === '(max-width: 767px)') return phoneQuery
+      if (query === '(min-width: 768px) and (max-width: 1023px)') return tabletQuery
       return {
         matches: phone && query === '(max-width: 767px)',
         addEventListener() {},
@@ -637,6 +649,7 @@ function makeBrowserGlobals({ phone = true } = {}) {
       }
     },
     phoneQuery,
+    tabletQuery,
     confirm: () => true,
     alert: () => {},
   }
@@ -666,7 +679,10 @@ function makeStorage(initial = {}) {
 }
 
 function renderHarness(input) {
-  const { windowStub, documentStub } = makeBrowserGlobals({ phone: input.phone ?? true })
+  const { windowStub, documentStub } = makeBrowserGlobals({
+    phone: input.phone ?? true,
+    tablet: input.tablet ?? false,
+  })
   const initialStorage = {}
   if (input.savedTitle !== undefined) initialStorage[WORKSPACE_TITLE_STORAGE_KEY] = input.savedTitle
   if (input.cachedSessions !== undefined) initialStorage[SESSION_LIST_CACHE_KEY] = JSON.stringify(input.cachedSessions)
@@ -719,7 +735,8 @@ function renderHarness(input) {
   })
 
   const runtime = createHookRuntime()
-  const home = loadMobileHomeModule(runtime, makeJsxRuntime(), windowStub)
+  const mods = loadMobileHomeModule(runtime, makeJsxRuntime(), windowStub)
+  const home = mods.home
   const storeState = { view: 'home', workspace: input.selected ?? 'all' }
   const actions = {
     filters: [],
@@ -744,12 +761,14 @@ function renderHarness(input) {
     error: null,
   }
   const locale = input.lang === 'en' ? en : zh
+  const connRef = { state: input.connectionState ?? 'connected' }
   const props = {
     useStore: (sel) => sel(storeState),
     useSessions: (sel) => sel(sessionsSnapshot),
     useWorkspaces: (sel) => sel(workspacesSnapshot),
     useSessionPendingInteraction: (sel) => sel(new Map()),
-    useConnectionState: (sel) => sel('connected'),
+    useConnectionState: (sel) => sel(connRef.state),
+    ...(input.reconnectHost !== undefined ? { reconnectHost: input.reconnectHost } : {}),
     actions,
     openSession() {},
     startSession(id) { started.push(id) },
@@ -758,6 +777,13 @@ function renderHarness(input) {
     t: (key) => locale[key] ?? key,
   }
   const render = () => runtime.render(home.MobileHome, props)
+  const renderChips = (chipProps = {}) => runtime.render(mods.chips.MobileHomeChips, {
+    t: (key) => key,
+    sessionId: undefined,
+    downloadSessionLog() {},
+    onCustomize() {},
+    ...chipProps,
+  })
   const advanceTime = (ms) => {
     const target = timerClock + ms
     for (;;) {
@@ -788,7 +814,11 @@ function renderHarness(input) {
     if (prevLocation === undefined) delete globalThis.location
     else Object.defineProperty(globalThis, 'location', { value: prevLocation, configurable: true, writable: true })
   }
-  return { render, cleanup, fetched, actions, data, started, windowStub, home, workspacesSnapshot, sessionsSnapshot, advanceTime, storeState }
+  return {
+    render, renderChips, cleanup, fetched, actions, data, started, windowStub, home,
+    workspacesSnapshot, sessionsSnapshot, advanceTime, storeState, connRef,
+    storage, chips: mods.chips, nav: mods.nav, cache: mods.cache,
+  }
 }
 
 const WS_ITEM = (workspaceId, title, sessionIds = []) => ({
@@ -1558,6 +1588,7 @@ function createRoutingHarness(options = {}) {
   const opened = []
   const effects = []
   const injects = []
+  const slotConfigs = []
   let uiState = options.uiWorkspace
   if (uiState === undefined) {
     uiState = { openSession(id) { opened.push(id) }, startSession() {}, archiveSession: async () => {} }
@@ -1571,9 +1602,19 @@ function createRoutingHarness(options = {}) {
       return handle ?? (() => {})
     },
     locale: { register() { return () => {} } },
-    slots: { inject() { return () => {} }, register() { return () => {} } },
+    slots: {
+      inject(name, factory) {
+        if (name === 'shell.overlay' && typeof factory === 'function') factory()
+        return () => {}
+      },
+      register(config) {
+        slotConfigs.push(config)
+        return () => {}
+      },
+    },
     get(name) {
       if (name === 'uiWorkspace') return getUi()
+      if (name === 'connection') return options.connection
       return undefined
     },
     sessions: { binding: () => undefined, fork: async () => {} },
@@ -1589,7 +1630,7 @@ function createRoutingHarness(options = {}) {
   }
   const workspaceSnapshot = { items: [WS_ITEM('local-1', '本地项目')], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null }
   const sessionsSnapshot = { ids: [], byId: {}, phase: 'ready' }
-  const renderMobileHome = () => runtime.render(mods.home.MobileHome, {
+  const baseHomeProps = {
     useStore: (sel) => sel(storeState),
     useSessions: (sel) => sel(sessionsSnapshot),
     useWorkspaces: (sel) => sel(workspaceSnapshot),
@@ -1601,7 +1642,8 @@ function createRoutingHarness(options = {}) {
     downloadSessionLog() {},
     archiveSession: async () => {},
     t: (key) => en[key] ?? key,
-  })
+  }
+  const renderMobileHome = (overrides = {}) => runtime.render(mods.home.MobileHome, { ...baseHomeProps, ...overrides })
   const applyIndex = () => {
     mods.index.apply(ctx)
     const routing = effects.find((e) => e.label === 'dsh-mobile-nav: notification click session routing')
@@ -1622,7 +1664,7 @@ function createRoutingHarness(options = {}) {
     if (prevLocation === undefined) delete globalThis.location
     else Object.defineProperty(globalThis, 'location', { value: prevLocation, configurable: true, writable: true })
   }
-  return { windowStub, historyStub, runtime, mods, opened, effects, injects, ctx, actions, storeState, renderMobileHome, applyIndex, cleanup }
+  return { windowStub, historyStub, runtime, mods, opened, effects, injects, slotConfigs, ctx, actions, storeState, renderMobileHome, applyIndex, cleanup }
 }
 
 test('MF-1 non-phone viewport: routing effect adds no listener, opens no session and leaves URL untouched', () => {
@@ -1917,5 +1959,355 @@ test('MF-6 auth-lost cancels buffered notification open and blocks later MobileH
     assert.equal(h.historyStub.pushed.length, 0)
   } finally {
     h.cleanup()
+  }
+})
+
+test('MobileHome online event triggers reconnectHost with cooldown on phone/tablet and stays no-op on desktop', (t) => {
+  const realDateNow = Date.now
+  let fakeNow = 10_000
+  Date.now = () => fakeNow
+  t.after(() => { Date.now = realDateNow })
+
+  let reconnectCalls = 0
+  const harness = renderHarness({
+    phone: true,
+    connectionState: 'disconnected',
+    reconnectHost: () => { reconnectCalls += 1 },
+  })
+  try {
+    harness.render()
+    // First online event while disconnected calls reconnectHost once.
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(reconnectCalls, 1, 'online while disconnected triggers reconnectHost once')
+
+    // Rapid repeat online events within cooldown do not trigger duplicate reconnects.
+    fakeNow += 500
+    harness.windowStub.dispatchEvent(new Event('online'))
+    fakeNow += 500
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(reconnectCalls, 1, 'rapid repeat online events within cooldown are suppressed')
+
+    // After cooldown expires, another online event while still disconnected triggers reconnectHost again.
+    fakeNow += harness.home.ONLINE_RECONNECT_COOLDOWN_MS
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(reconnectCalls, 2, 'online after cooldown triggers reconnectHost again')
+
+    // When connected and reachable, online does not call reconnectHost.
+    harness.connRef.state = 'connected'
+    harness.render()
+    fakeNow += harness.home.ONLINE_RECONNECT_COOLDOWN_MS + 100
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(reconnectCalls, 2, 'online while connected and reachable does not call reconnectHost')
+
+    // When connected but revalidationUnreachable is true, online triggers reconnectHost.
+    harness.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:revalidation-status', { detail: { status: 'unreachable' } }))
+    harness.render()
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(reconnectCalls, 3, 'online while revalidationUnreachable triggers reconnectHost')
+  } finally {
+    harness.cleanup()
+  }
+
+  // Desktop (>= 1024px: phone=false, tablet=false) stays a strict no-op.
+  let desktopReconnects = 0
+  const desktop = renderHarness({
+    phone: false,
+    tablet: false,
+    connectionState: 'disconnected',
+    reconnectHost: () => { desktopReconnects += 1 },
+  })
+  try {
+    assert.equal(desktop.render(), null)
+    desktop.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(desktopReconnects, 0, 'desktop viewport never triggers reconnectHost on online')
+  } finally {
+    desktop.cleanup()
+  }
+})
+
+test('MobileHome online reads live media queries when breakpoint flips before React rerenders', () => {
+  const assertOnlineAfterFlip = (start, flip, expectedCalls, message) => {
+    let reconnects = 0
+    const harness = renderHarness({
+      phone: start.phone,
+      tablet: start.tablet,
+      connectionState: 'disconnected',
+      reconnectHost: () => { reconnects += 1 },
+    })
+    try {
+      harness.render()
+      flip(harness.windowStub)
+      harness.windowStub.dispatchEvent(new Event('online'))
+      assert.equal(reconnects, expectedCalls, message)
+    } finally {
+      harness.cleanup()
+    }
+  }
+
+  assertOnlineAfterFlip(
+    { phone: true, tablet: false },
+    (ws) => { ws.phoneQuery.dispatch(false) },
+    0,
+    'phone -> desktop flip before rerender does not reconnect at >=1024px',
+  )
+  assertOnlineAfterFlip(
+    { phone: false, tablet: true },
+    (ws) => { ws.tabletQuery.dispatch(false) },
+    0,
+    'tablet -> desktop flip before rerender does not reconnect at >=1024px',
+  )
+  assertOnlineAfterFlip(
+    { phone: false, tablet: false },
+    (ws) => { ws.phoneQuery.dispatch(true) },
+    1,
+    'desktop -> phone flip before rerender triggers reconnectHost',
+  )
+  assertOnlineAfterFlip(
+    { phone: false, tablet: false },
+    (ws) => { ws.tabletQuery.dispatch(true) },
+    1,
+    'desktop -> tablet flip before rerender triggers reconnectHost',
+  )
+})
+
+test('MobileHome online reconnect ignores undefined/connecting states and auth-lost, and asks for allowReload:false', (t) => {
+  const realDateNow = Date.now
+  let fakeNow = 100_000
+  Date.now = () => fakeNow
+  t.after(() => { Date.now = realDateNow })
+
+  const calls = []
+  const harness = renderHarness({
+    phone: true,
+    reconnectHost: (opts) => { calls.push(opts) },
+  })
+  try {
+    harness.render()
+
+    harness.connRef.state = undefined
+    harness.render()
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(calls.length, 0, 'undefined connectionState must not trigger reconnect or a page reload')
+
+    harness.connRef.state = 'connecting'
+    harness.render()
+    fakeNow += 5_000
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(calls.length, 0, 'a connecting handshake must not be interrupted by online')
+
+    harness.connRef.state = 'disconnected'
+    harness.render()
+    fakeNow += 5_000
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.deepEqual(calls, [{ allowReload: false }], 'disconnected online reconnect asks for no full-page reload')
+
+    harness.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:auth-lost'))
+    fakeNow += 5_000
+    harness.connRef.state = 'disconnected'
+    harness.render()
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(calls.length, 1, 'auth-lost suppresses online reconnect')
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('connectionInject reconnectHost reloads only for manual Retry and uses live.reconnect without reload', () => {
+  const noConnReloads = []
+  const noConn = createRoutingHarness({ phone: true, connection: undefined })
+  try {
+    noConn.windowStub.location.reload = () => { noConnReloads.push('reload') }
+    noConn.applyIndex()
+    const config = noConn.slotConfigs.find((entry) => entry.id === 'mobile-home')
+    assert.ok(config, 'mobile-home slot registered')
+    const injected = config.inject()
+    assert.equal(typeof injected.reconnectHost, 'function')
+
+    let state = undefined
+    noConn.renderMobileHome({
+      useConnectionState: (sel) => sel(state),
+      reconnectHost: injected.reconnectHost,
+    })
+    noConn.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(noConnReloads.length, 0, 'online with undefined connectionState must not reload the page')
+
+    state = 'disconnected'
+    noConn.renderMobileHome({
+      useConnectionState: (sel) => sel(state),
+      reconnectHost: injected.reconnectHost,
+    })
+    noConn.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(noConnReloads.length, 0, 'automatic online reconnect must not reload without a live connection service')
+
+    injected.reconnectHost()
+    assert.equal(noConnReloads.length, 1, 'manual Retry keeps the default reload fallback')
+  } finally {
+    noConn.cleanup()
+  }
+
+  const liveReconnects = []
+  const liveReloads = []
+  const live = {
+    state: { getSnapshot: () => 'disconnected', subscribe: () => () => {} },
+    reconnect: () => { liveReconnects.push('reconnect') },
+  }
+  const withLive = createRoutingHarness({ phone: true, connection: live })
+  try {
+    withLive.windowStub.location.reload = () => { liveReloads.push('reload') }
+    withLive.applyIndex()
+    const config = withLive.slotConfigs.find((entry) => entry.id === 'mobile-home')
+    assert.ok(config, 'mobile-home slot registered with live connection')
+    const injected = config.inject()
+    withLive.renderMobileHome({
+      useConnectionState: (sel) => sel('disconnected'),
+      reconnectHost: injected.reconnectHost,
+    })
+    withLive.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(liveReconnects.length, 1, 'online while disconnected calls live.reconnect')
+    assert.equal(liveReloads.length, 0, 'online reconnect with a live connection never reloads the page')
+  } finally {
+    withLive.cleanup()
+  }
+})
+
+test('MobileHome tablet viewport (768px–1023px) renders only floating session-conn-banner with Retry while >=1024px renders null', () => {
+  let retryClicks = 0
+  const tablet = renderHarness({
+    phone: false,
+    tablet: true,
+    connectionState: 'disconnected',
+    reconnectHost: () => { retryClicks += 1 },
+  })
+  try {
+    // Before the 3s grace period expires, tablet renders null.
+    assert.equal(tablet.render(), null, 'tablet renders null during 3s disconnect grace period')
+
+    tablet.advanceTime(3000)
+    const tree = tablet.render()
+    assert.ok(tree, 'tablet renders floating banner after 3s disconnect grace period')
+    assert.equal(tree.props?.['data-mobile-nav'], 'session-conn-banner', 'tablet root element is session-conn-banner')
+    assert.equal(tree.props?.['data-state'], 'disconnected')
+    assert.equal(findAll(tree, byMobileNav('home')).length, 0, 'tablet does not render phone home shell')
+    const retryBtn = findOne(tree, byMobileNav('conn-banner-retry'))
+    retryBtn.props.onClick()
+    assert.equal(retryClicks, 1, 'tablet Retry button calls reconnectHost')
+
+    // Once reconnected, tablet returns to null.
+    tablet.connRef.state = 'connected'
+    assert.equal(tablet.render(), null, 'tablet returns to null once reconnected')
+  } finally {
+    tablet.cleanup()
+  }
+
+  // Desktop (>= 1024px) renders null even after 3s disconnected.
+  const desktop = renderHarness({
+    phone: false,
+    tablet: false,
+    connectionState: 'disconnected',
+  })
+  try {
+    assert.equal(desktop.render(), null)
+    desktop.advanceTime(3000)
+    assert.equal(desktop.render(), null, 'desktop (>=1024px) renders nothing even when disconnected')
+  } finally {
+    desktop.cleanup()
+  }
+})
+
+test('MF-2 auth-lost keeps cleared persistent caches from being rewritten by catalog ready or workspace title effects', () => {
+  const WORKSPACE_KEY = 'dsh-mobile-nav.workspace'
+  const TITLE_KEY = WORKSPACE_TITLE_STORAGE_KEY
+  const HARVESTED_KEY = 'dsh-mobile-nav.harvested-chips'
+  const harness = renderHarness({
+    phone: true,
+    selected: 'all',
+    sessions: { ids: [], byId: {}, phase: 'pending' },
+    workspaces: [WS_ITEM('local-1', '本地项目', [])],
+    workspacesPhase: 'pending',
+  })
+  try {
+    harness.render()
+    harness.nav.writeSavedWorkspace('ws-before')
+    assert.equal(harness.storage.getItem(WORKSPACE_KEY), 'ws-before', 'workspace filter persists before auth-lost')
+    harness.storage.removeItem(WORKSPACE_KEY)
+
+    harness.windowStub.dispatchEvent(new Event('dsh-pwa:auth-lost'))
+
+    harness.nav.writeSavedWorkspace('ws-after')
+    harness.nav.writeSavedWorkspaceTitle('Title after')
+    harness.cache.writeCachedSessionRows([
+      { id: 's-after', displayTitle: 'After', updatedAt: 1, workspaceIds: ['local-1'] },
+    ])
+    harness.chips.writeCachedHarvestedChips([
+      { id: 'harvest:Plugins', kind: 'footer', name: 'Plugins', iconHtml: '', el: null },
+    ])
+    assert.equal(harness.storage.getItem(WORKSPACE_KEY), null, 'auth-lost blocks workspace filter writes')
+    assert.equal(harness.storage.getItem(TITLE_KEY), null, 'auth-lost blocks workspace title writes')
+    assert.equal(harness.storage.getItem(SESSION_LIST_CACHE_KEY), null, 'auth-lost blocks session cache writes')
+    assert.equal(harness.storage.getItem(HARVESTED_KEY), null, 'auth-lost blocks harvested chips writes')
+
+    harness.sessionsSnapshot.phase = 'ready'
+    harness.sessionsSnapshot.ids = ['s-after']
+    harness.sessionsSnapshot.byId = { 's-after': SESSION_ROW('s-after', 'After') }
+    harness.workspacesSnapshot.phase = 'ready'
+    harness.workspacesSnapshot.items = [WS_ITEM('local-1', '本地项目', ['s-after'])]
+    harness.render()
+    assert.equal(harness.storage.getItem(SESSION_LIST_CACHE_KEY), null, 'catalog ready after auth-lost does not rewrite session-list')
+    harness.storeState.workspace = 'local-1'
+    harness.render()
+    assert.equal(harness.storage.getItem(TITLE_KEY), null, 'workspace title effect after auth-lost does not rewrite workspace-title')
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MF-2 auth-lost cancels the harvested-chip settle timer and DOM mutation after revocation does not write localStorage', (t) => {
+  const HARVESTED_KEY = 'dsh-mobile-nav.harvested-chips'
+  const prevMutationObserver = Object.getOwnPropertyDescriptor(globalThis, 'MutationObserver')
+  const prevGetComputedStyle = Object.getOwnPropertyDescriptor(globalThis, 'getComputedStyle')
+  t.after(() => {
+    if (prevMutationObserver === undefined) delete globalThis.MutationObserver
+    else Object.defineProperty(globalThis, 'MutationObserver', prevMutationObserver)
+    if (prevGetComputedStyle === undefined) delete globalThis.getComputedStyle
+    else Object.defineProperty(globalThis, 'getComputedStyle', prevGetComputedStyle)
+  })
+  const observers = []
+  class FakeMutationObserver {
+    constructor(cb) {
+      this.cb = cb
+      this.disconnected = false
+      observers.push(this)
+    }
+    observe() {}
+    disconnect() { this.disconnected = true }
+  }
+  globalThis.MutationObserver = FakeMutationObserver
+  globalThis.getComputedStyle = () => ({ position: 'static' })
+
+  const harness = renderHarness({ phone: true })
+  try {
+    harness.storage.setItem(HARVESTED_KEY, JSON.stringify([
+      { id: 'harvest:Plugins', kind: 'footer', name: 'Plugins', iconHtml: '' },
+    ]))
+    harness.renderChips()
+    assert.ok(observers.length >= 1, 'chips mounted a MutationObserver')
+
+    harness.storage.removeItem(HARVESTED_KEY)
+    harness.windowStub.dispatchEvent(new Event('dsh-pwa:auth-lost'))
+
+    const liveButton = {
+      textContent: 'Plugins',
+      hasAttribute: () => false,
+      querySelector: () => null,
+      matches: (sel) => sel === 'button, a[href]',
+      getAttribute: () => null,
+    }
+    const footer = { children: [liveButton] }
+    globalThis.document.querySelector = (sel) => (sel === '[data-slot="sidebar.footer.action"]' ? footer : null)
+    for (const observer of observers) observer.cb()
+    harness.advanceTime(4000)
+    assert.equal(harness.storage.getItem(HARVESTED_KEY), null, 'auth-lost leaves harvested-chips empty after DOM mutations and timer expiry')
+  } finally {
+    harness.cleanup()
   }
 })

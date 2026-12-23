@@ -1005,6 +1005,61 @@ test('PWA boot shell and overlay CSS support legacy body[data-ds-dark-theme]; ma
   assert.equal(manifest.theme_color, '#ffffff', 'manifest theme_color must stay #ffffff for iOS light launch')
 })
 
+test('HOME_CSS adds tablet-scoped (768px–1023px) session-conn-banner styles without relaxing 767px phone shell', () => {
+  const phoneStart = HOME_CSS.indexOf('@media (max-width: 767px)')
+  const tabletStart = HOME_CSS.indexOf('@media (min-width: 768px) and (max-width: 1023px)')
+  assert.ok(phoneStart >= 0, 'HOME_CSS keeps @media (max-width: 767px) phone block')
+  assert.ok(tabletStart > phoneStart, 'HOME_CSS adds tablet-scoped @media (min-width: 768px) and (max-width: 1023px) block')
+
+  const tabletBlock = HOME_CSS.slice(tabletStart)
+  assert.doesNotMatch(tabletBlock, /@media\s*\(min-width:\s*1024px\)/, 'tablet block must not target >=1024px')
+  assert.doesNotMatch(tabletBlock, /\[data-mobile-nav="home"\]/, 'tablet block must not include phone home shell rules')
+  assert.doesNotMatch(tabletBlock, /\[data-mobile-nav="home-top"\]/, 'tablet block must not include phone home-top rules')
+
+  const bannerRule = ruleBody(tabletBlock, '[data-mobile-nav="session-conn-banner"]', 'HOME_CSS tablet session-conn-banner')
+  assert.match(bannerRule, /position:\s*fixed;/)
+  assert.match(bannerRule, /z-index:\s*25;/)
+  assert.match(bannerRule, /pointer-events:\s*auto;/)
+
+  const dotRule = ruleBody(tabletBlock, '[data-mobile-nav="conn-banner-dot"]', 'HOME_CSS tablet conn-banner-dot')
+  assert.match(dotRule, /border-radius:\s*999px;/)
+
+  const textRule = ruleBody(tabletBlock, '[data-mobile-nav="conn-banner-text"]', 'HOME_CSS tablet conn-banner-text')
+  assert.match(textRule, /text-overflow:\s*ellipsis;/)
+
+  const retryRule = ruleBody(tabletBlock, '[data-mobile-nav="conn-banner-retry"]', 'HOME_CSS tablet conn-banner-retry')
+  assert.match(retryRule, /cursor:\s*pointer;/)
+
+  const phoneBlock = HOME_CSS.slice(phoneStart, tabletStart)
+  for (const [label, block] of [['phone', phoneBlock], ['tablet', tabletBlock]]) {
+    const session = ruleBody(block, '[data-mobile-nav="session-conn-banner"]', `HOME_CSS ${label} session-conn-banner`)
+    assert.match(session, /background:\s*#eef2ff;/, `${label} floating banner keeps an opaque light fallback`)
+    assert.match(session, /background:\s*color-mix\(in srgb, var\(--dsw-alias-bg-base, #ffffff\) 88%, #3D5CFF\);/, `${label} floating banner mixes an opaque base for the connecting state`)
+    assert.doesNotMatch(session, /background:\s*rgba\(/, `${label} floating banner must not use a translucent background`)
+
+    const sessionState = /\[data-mobile-nav="session-conn-banner"\]\[data-state="disconnected"\],\s*\[data-mobile-nav="session-conn-banner"\]\[data-state="offline"\]\s*\{([^}]*)\}/.exec(block)
+    assert.ok(sessionState, `HOME_CSS ${label} session-conn-banner disconnected/offline rule is present`)
+    assert.match(sessionState[1], /background:\s*#fef3c7;/)
+    assert.match(sessionState[1], /background:\s*color-mix\(in srgb, var\(--dsw-alias-bg-base, #ffffff\) 86%, #d97706\);/)
+    assert.doesNotMatch(sessionState[1], /background:\s*rgba\(/)
+
+    const sessionDark = /body\[data-ds-dark-theme\] \[data-mobile-nav="session-conn-banner"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="session-conn-banner"\]\s*\{([^}]*)\}/.exec(block)
+    assert.ok(sessionDark, `HOME_CSS ${label} session-conn-banner dark rule is present`)
+    assert.match(sessionDark[1], /background:\s*#1c1f26;/)
+    assert.match(sessionDark[1], /background:\s*color-mix\(in srgb, var\(--dsw-alias-bg-base, #151517\) 88%, #8299ff\);/)
+
+    const sessionDarkState = /body\[data-ds-dark-theme\] \[data-mobile-nav="session-conn-banner"\]\[data-state="disconnected"\],\s*body\[data-ds-dark-theme\] \[data-mobile-nav="session-conn-banner"\]\[data-state="offline"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="session-conn-banner"\]\[data-state="disconnected"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="session-conn-banner"\]\[data-state="offline"\]\s*\{([^}]*)\}/.exec(block)
+    assert.ok(sessionDarkState, `HOME_CSS ${label} session-conn-banner dark disconnected/offline rule is present`)
+    assert.match(sessionDarkState[1], /background:\s*#3b2a12;/)
+    assert.match(sessionDarkState[1], /background:\s*color-mix\(in srgb, var\(--dsw-alias-bg-base, #151517\) 86%, #f59e0b\);/)
+    assert.doesNotMatch(sessionDarkState[1], /background:\s*rgba\(/)
+
+    const retry = ruleBody(block, '[data-mobile-nav="conn-banner-retry"]', `HOME_CSS ${label} conn-banner-retry`)
+    assert.match(retry, /min-height:\s*var\(--zr-target-min, 24px\);/)
+    assert.match(retry, /min-width:\s*var\(--zr-target-min, 24px\);/)
+  }
+})
+
 test('mobile select 16px iOS auto-zoom floor and --mnav-vvh/--mnav-vvt modal sizing in Settings and Wizard CSS', () => {
   const floorRe = /font-size:\s*max\(16px,\s*calc\(1em\s*\*\s*var\(--dsh-pwa-font-scale,\s*1\)\)\);/
 

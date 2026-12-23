@@ -18,6 +18,7 @@ import {
   reportContractDegraded,
 } from './compat/host-contracts.ts'
 import { NS } from './locales.ts'
+import { markPwaAuthLost } from './pwa-auth-lost.ts'
 import { GO_HOME_EVENT, readSavedWorkspaceTitle, writeSavedWorkspaceTitle } from './nav-store.ts'
 import { hasLayer, popLayer, pushLayer } from './history-nav.ts'
 import { isVirtual } from '../virtual-id.ts'
@@ -78,6 +79,11 @@ interface DshPwaRuntime extends StandaloneCheckWindow {
 
 export type MobileConnectionBannerState = 'offline' | 'disconnected' | 'connecting'
 
+export interface ReconnectHostOptions {
+  /** When false, a host without a live connection service must not reload the page. Default true. */
+  allowReload?: boolean
+}
+
 export function resolveMobileConnectionBanner(input: {
   connectionState: ConnectionStateLike | undefined
   browserOffline: boolean
@@ -110,10 +116,12 @@ export type MobileHomeProps =
      */
     useSessionPendingInteraction?: UsePendingInteractions
     useConnectionState?: UseConnectionState
-    reconnectHost?: () => void
+    reconnectHost?: (opts?: ReconnectHostOptions) => void
   }
 
 export const PHONE_QUERY = '(max-width: 767px)'
+export const TABLET_QUERY = '(min-width: 768px) and (max-width: 1023px)'
+export const ONLINE_RECONNECT_COOLDOWN_MS = 2000
 export const NOTIFICATION_CLICK_EVENT = 'dsh-pwa:notification-click'
 
 let pendingNotificationSession: string | null = null
@@ -149,6 +157,15 @@ export function isPhoneViewport(): boolean {
     return window.matchMedia(PHONE_QUERY).matches
   } catch {
     return false
+  }
+}
+
+function matchLiveMobileShell(): boolean | undefined {
+  try {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
+    return window.matchMedia(PHONE_QUERY).matches || window.matchMedia(TABLET_QUERY).matches
+  } catch {
+    return undefined
   }
 }
 
@@ -435,6 +452,23 @@ function usePhone(): boolean {
   return phone
 }
 
+/** Live matchMedia hook for the tablet breakpoint (768px–1023px). */
+function useTablet(): boolean {
+  const [tablet, setTablet] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia(TABLET_QUERY).matches
+      : false,
+  )
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const query = window.matchMedia(TABLET_QUERY)
+    const onChange = (event: MediaQueryListEvent) => setTablet(event.matches)
+    query.addEventListener?.('change', onChange)
+    return () => query.removeEventListener?.('change', onChange)
+  }, [])
+  return tablet
+}
+
 /**
  * The site's own favicon, read at runtime from `document.head` (real-device
  * round 2 feedback: a home-screen logo, without shipping any trademarked
@@ -532,6 +566,7 @@ export function MobileHome({
   t,
 }: MobileHomeProps) {
   const phone = usePhone()
+  const tablet = useTablet()
   const siteIcon = useSiteIcon()
   const [iconBroken, setIconBroken] = useState(false)
   const view = useStore((s) => s.view)
@@ -593,9 +628,40 @@ export function MobileHome({
       window.removeEventListener(PWA_APP_INSTALLED_EVENT, onInstalled)
     }
   }, [])
+  const onlineReconnectStateRef = useRef({
+    active: phone || tablet,
+    connectionState,
+    revalidationUnreachable,
+    reconnectHost,
+  })
+  onlineReconnectStateRef.current = {
+    active: phone || tablet,
+    connectionState,
+    revalidationUnreachable,
+    reconnectHost,
+  }
+  const lastOnlineReconnectAtRef = useRef<number | null>(null)
   useEffect(() => {
     if (typeof window === 'undefined') return
-    const onOnline = (): void => setBrowserOffline(false)
+    const onOnline = (): void => {
+      setBrowserOffline(false)
+      if (isPwaAuthLost()) return
+      const current = onlineReconnectStateRef.current
+      const active = matchLiveMobileShell() ?? current.active
+      if (!active) return
+      if (current.connectionState === 'disconnected' || current.revalidationUnreachable) {
+        if (typeof current.reconnectHost !== 'function') return
+        const now = Date.now()
+        if (
+          lastOnlineReconnectAtRef.current !== null
+          && now - lastOnlineReconnectAtRef.current < ONLINE_RECONNECT_COOLDOWN_MS
+        ) {
+          return
+        }
+        lastOnlineReconnectAtRef.current = now
+        current.reconnectHost({ allowReload: false })
+      }
+    }
     const onOffline = (): void => setBrowserOffline(true)
     const onRevalidation = (ev: Event): void => {
       const detail = (ev as CustomEvent<{ status?: string }>).detail
@@ -901,6 +967,7 @@ export function MobileHome({
   useEffect(() => {
     const onAuthLost = (): void => {
       authLostObserved = true
+      markPwaAuthLost()
       consumePendingNotificationSession()
     }
     if (typeof window.addEventListener === 'function') {
@@ -1047,7 +1114,7 @@ export function MobileHome({
     revalidationUnreachable,
     liveCatalogReady: liveCatalogReady || cacheExpired,
   })
-  const waitingForConnection = phone && connectionBanner !== null
+  const waitingForConnection = (phone || tablet) && connectionBanner !== null
   const [showConnection, setShowConnection] = useState(false)
   useEffect(() => {
     if (!waitingForConnection) {
@@ -1100,7 +1167,31 @@ export function MobileHome({
     onEscape: dismissPwaInstall,
   })
 
-  if (!phone) return null
+  const bannerState = showConnection ? connectionBanner : null
+  const bannerText = bannerState === 'offline'
+    ? t('connOffline')
+    : bannerState === 'disconnected'
+      ? t('connReconnecting')
+      : bannerState === 'connecting'
+        ? t('connConnecting')
+        : null
+
+  if (!phone) {
+    if (tablet && bannerState !== null && bannerText !== null) {
+      return (
+        <div data-mobile-nav="session-conn-banner" data-state={bannerState} role="status" aria-live="polite">
+          <span data-mobile-nav="conn-banner-dot" aria-hidden="true" />
+          <span data-mobile-nav="conn-banner-text">{bannerText}</span>
+          {(bannerState === 'disconnected' || bannerState === 'offline') && (
+            <button type="button" data-mobile-nav="conn-banner-retry" onClick={() => reconnectHost?.()}>
+              {t('connRetry')}
+            </button>
+          )}
+        </div>
+      )
+    }
+    return null
+  }
 
   // Only the initial launch observes this flag. A cached catalog uses the
   // same interactive rows as a live one, including the workspace filter.
@@ -1186,15 +1277,6 @@ export function MobileHome({
       setHasDeferredInstallPrompt(false)
     }
   }
-
-  const bannerState = showConnection ? connectionBanner : null
-  const bannerText = bannerState === 'offline'
-    ? t('connOffline')
-    : bannerState === 'disconnected'
-      ? t('connReconnecting')
-      : bannerState === 'connecting'
-        ? t('connConnecting')
-        : null
 
   return (
     <>

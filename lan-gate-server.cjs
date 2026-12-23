@@ -2305,23 +2305,39 @@ function bootShellScript(lang) {
     'var el=document.getElementById("dsh-zen-boot");if(!el)return;' +
     'try{if(typeof location!=="undefined"&&location.pathname==="/lan-gate/pwa-handoff"&&typeof history!=="undefined"&&typeof history.replaceState==="function"){history.replaceState(null,"","/")}}catch(e){}' +
     'var pwa=typeof window!=="undefined"&&window.__DSH_PWA__;if(pwa&&pwa.startBootShell&&pwa.startBootShell(el))return;' +
+    'var startedAt=typeof Date!=="undefined"&&typeof Date.now==="function"?Date.now():0;' +
+    'try{el.__dshBootStartedAt=startedAt;var pws=typeof window!=="undefined"&&window.__DSH_PWA__;if(pws)pws.__bootShellStartedAt=startedAt}catch(e){}' +
     'var CO=' + copyJson + ';' +
     'var msg=document.getElementById("dsh-zen-boot-msg");' +
     'var btn=null;try{if(typeof el.querySelector==="function")btn=el.querySelector("[data-act=retry]")}catch(e){}' +
-    'var state="starting",retrying=false,resetTimer=null;' +
+    'try{el.__dshBootMsg=msg;el.__dshBootAction=btn}catch(e){}' +
+    'var state="starting",retrying=false,resetTimer=null,slowTimer=null,bootObserver=null,cleaned=false;' +
     'var STATES={starting:{text:null,action:false,disabled:false},slow:{text:CO.slow,action:true,disabled:false},retrying:{text:CO.retrying,action:true,disabled:true},issue:{text:null,action:true,disabled:false}};' +
     'function setAttr(n,v){try{if(typeof el.setAttribute==="function")el.setAttribute(n,v)}catch(e){}}' +
     'function apply(next){state=next;var def=STATES[next]||STATES.starting;var text=def.text;if(text&&msg&&typeof msg.textContent==="string"&&msg.textContent!==text)msg.textContent=text;if(typeof el.setAttribute==="function")el.setAttribute("data-state",next);if(btn){btn.hidden=!def.action;btn.disabled=Boolean(def.disabled);if(def.action&&typeof btn.textContent==="string"){var label=next==="retrying"?CO.retrying:CO.retry;if(btn.textContent!==label)btn.textContent=label}}}' +
     'function scheduleReset(){if(typeof setTimeout!=="function")return;resetTimer=setTimeout(function(){resetTimer=null;retrying=false;if(btn)btn.disabled=false;apply("slow");if(msg)msg.textContent=CO.stillUnreachable},6000)}' +
     'function retry(){if(retrying)return;retrying=true;apply("retrying");try{if(typeof location!=="undefined"&&typeof location.replace==="function")location.replace("/?__dsh_pwa_retry=1")}catch(e){}scheduleReset()}' +
+    'function onSwMessage(ev){var d=ev&&ev.data;if(d&&d.type==="dsh-pwa-launch-meta")applyLaunchMeta(d)}' +
+    'function cleanup(){if(cleaned)return;cleaned=true;' +
+    'if(slowTimer!==null&&typeof clearTimeout==="function"){clearTimeout(slowTimer);slowTimer=null}' +
+    'if(resetTimer!==null&&typeof clearTimeout==="function"){clearTimeout(resetTimer);resetTimer=null}' +
+    'if(bootObserver){try{bootObserver.disconnect()}catch(e){}bootObserver=null}' +
+    'if(typeof document.removeEventListener==="function"){try{document.removeEventListener("DOMContentLoaded",start)}catch(e){}}' +
+    'if(btn&&typeof btn.removeEventListener==="function"){try{btn.removeEventListener("click",retry)}catch(e){}}' +
+    'if(typeof navigator!=="undefined"&&navigator.serviceWorker&&typeof navigator.serviceWorker.removeEventListener==="function"){try{navigator.serviceWorker.removeEventListener("message",onSwMessage)}catch(e){}}' +
+    'try{delete el.__dshBootCleanup}catch(e){el.__dshBootCleanup=null}' +
+    'try{var pw=typeof window!=="undefined"&&window.__DSH_PWA__;if(pw&&pw.__bootShellFallbackCleanup===cleanup)pw.__bootShellFallbackCleanup=null}catch(e){}' +
+    '}' +
+    'el.__dshBootCleanup=cleanup;' +
+    'try{var pw2=typeof window!=="undefined"&&window.__DSH_PWA__;if(pw2)pw2.__bootShellFallbackCleanup=cleanup}catch(e){}' +
     'if(btn&&typeof btn.addEventListener==="function")btn.addEventListener("click",retry);' +
-    'if(typeof setTimeout==="function"){setTimeout(function(){if(state==="starting")apply("slow")},12000)}' +
+    'if(typeof setTimeout==="function"){slowTimer=setTimeout(function(){if(state==="starting")apply("slow")},12000)}' +
     'function applyLaunchMeta(m){if(!m)return;if(m.cache)setAttr("data-zr-cache",String(m.cache));var t=m.serverTiming||m.server_timing||"";if(t)setAttr("data-zr-timing",String(t));if(m.edge!==undefined)setAttr("data-zr-edge",String(m.edge||""));if(m.home!==undefined)setAttr("data-zr-home",String(m.home||""));if(m.path)setAttr("data-zr-path",String(m.path))}' +
-    'if(typeof navigator!=="undefined"&&navigator.serviceWorker&&typeof navigator.serviceWorker.addEventListener==="function"){navigator.serviceWorker.addEventListener("message",function(ev){var d=ev&&ev.data;if(d&&d.type==="dsh-pwa-launch-meta")applyLaunchMeta(d)})}' +
-    'function start(){var root=document.getElementById("root"),obs;' +
+    'if(typeof navigator!=="undefined"&&navigator.serviceWorker&&typeof navigator.serviceWorker.addEventListener==="function"){navigator.serviceWorker.addEventListener("message",onSwMessage)}' +
+    'function start(){var root=document.getElementById("root");' +
     'function check(){if(root&&(!root.childElementCount||(root.childElementCount===1&&root.firstElementChild&&root.firstElementChild.hasAttribute&&root.firstElementChild.hasAttribute("data-dsh-boot"))))return;' +
-    'if(resetTimer!==null&&typeof clearTimeout==="function")clearTimeout(resetTimer);if(obs)obs.disconnect();if(el.parentNode)el.parentNode.removeChild(el)}' +
-    'if(root&&typeof MutationObserver==="function"){obs=new MutationObserver(check);obs.observe(root,{childList:true,subtree:true,attributes:true})}check()}' +
+    'cleanup();if(el.parentNode)el.parentNode.removeChild(el)}' +
+    'if(root&&typeof MutationObserver==="function"){bootObserver=new MutationObserver(check);bootObserver.observe(root,{childList:true,subtree:true,attributes:true})}check()}' +
     'if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",start);else start()' +
     '})()</script>'
 }

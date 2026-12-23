@@ -262,6 +262,23 @@
     }
   } catch (e) {}
 
+  var AUTH_LOST_REDIRECT_KEY = 'dsh_auth_lost_redirect_at'
+  var AUTH_LOST_REDIRECT_WINDOW_MS = 15000
+  function canRedirectAuthLost() {
+    try {
+      if (typeof sessionStorage !== 'undefined' && typeof sessionStorage.getItem === 'function') {
+        var rawPrev = sessionStorage.getItem(AUTH_LOST_REDIRECT_KEY)
+        var prevAt = rawPrev === null || rawPrev === '' ? NaN : Number(rawPrev)
+        var now = Date.now()
+        if (!isNaN(prevAt) && now >= prevAt && now - prevAt < AUTH_LOST_REDIRECT_WINDOW_MS) return false
+        if (typeof sessionStorage.setItem === 'function') {
+          sessionStorage.setItem(AUTH_LOST_REDIRECT_KEY, String(now))
+        }
+      }
+    } catch (e) {}
+    return true
+  }
+
   if ('serviceWorker' in navigator) {
     var bootSw = function () {
       armShellWarmFallback()
@@ -297,7 +314,8 @@
               window.dispatchEvent(new CustomEvent('dsh-pwa:auth-lost'))
             } catch (e) {}
           }
-          location.replace('/')
+          if (canRedirectAuthLost()) location.replace('/')
+          else if (isNonDesktop && isDesktopWidth()) installBootViewportWatcher()
           return
         }
         if (ev.data.type === 'dsh-pwa-revalidation-status') {
@@ -1067,34 +1085,80 @@
       }
     } catch (e) {}
   }
+  var bootShellCandidate = null
+  function bootShellElement() {
+    var el = typeof document.getElementById === 'function' ? document.getElementById(BOOT_ID) : null
+    return el || bootShellCandidate
+  }
+  function releaseInlineBootShell(el) {
+    var cleanup = el && typeof el.__dshBootCleanup === 'function' ? el.__dshBootCleanup : null
+    if (!cleanup && window.__DSH_PWA__ && typeof window.__DSH_PWA__.__bootShellFallbackCleanup === 'function') {
+      cleanup = window.__DSH_PWA__.__bootShellFallbackCleanup
+    }
+    if (!cleanup) return
+    try { cleanup() } catch (e) {}
+    try { delete el.__dshBootCleanup } catch (e) { el.__dshBootCleanup = null }
+    try {
+      if (window.__DSH_PWA__ && window.__DSH_PWA__.__bootShellFallbackCleanup === cleanup) {
+        window.__DSH_PWA__.__bootShellFallbackCleanup = null
+      }
+    } catch (e) {}
+  }
   function startBootShell(el) {
-    if (!el || !isNonDesktop || isDesktopWidth() || bootShell) return false
-    var msg = document.getElementById(BOOT_ID + '-msg')
-    var action = el.querySelector('[data-act="retry"]')
+    if (!el || !isNonDesktop) return false
+    if (!bootShellCandidate) bootShellCandidate = el
+    if (isDesktopWidth() || bootShell) return false
+    var msg = (typeof el.querySelector === 'function' ? el.querySelector('.zb-msg') : null) ||
+      el.__dshBootMsg || document.getElementById(BOOT_ID + '-msg')
+    var action = (typeof el.querySelector === 'function' ? el.querySelector('[data-act="retry"]') : null) ||
+      el.__dshBootAction
     if (!msg || !action) return false
-    bootShell = { el: el, msg: msg, action: action, initial: msg.textContent }
+    var inlineState = typeof el.getAttribute === 'function' ? el.getAttribute('data-state') : null
+    var recordedStart = typeof el.__dshBootStartedAt === 'number' && isFinite(el.__dshBootStartedAt)
+      ? el.__dshBootStartedAt
+      : (window.__DSH_PWA__ && typeof window.__DSH_PWA__.__bootShellStartedAt === 'number' && isFinite(window.__DSH_PWA__.__bootShellStartedAt)
+        ? window.__DSH_PWA__.__bootShellStartedAt
+        : null)
+    var startedAt = recordedStart === null ? Date.now() : recordedStart
+    var elapsed = recordedStart === null ? 0 : Math.max(0, Date.now() - recordedStart)
+    var alreadySlow = inlineState === 'slow' || elapsed >= 12000
+    releaseInlineBootShell(el)
+    try { el.__dshBootStartedAt = startedAt } catch (e) {}
+    bootShell = { el: el, msg: msg, action: action, initial: msg.textContent, startedAt: startedAt }
     action.addEventListener('click', function () {
       clearOfflineRetryBackoff()
       if (authLost) location.replace('/')
       else retryFromNetwork()
     })
-    preparingTimer = setTimeout(function () {
-      waitPhase = 'preparing'
-      syncBootGuardState()
-    }, 8000)
-    slowTimer = setTimeout(function () {
+    if (alreadySlow) {
       waitPhase = 'slow'
-      syncBootGuardState()
-    }, 12000)
+    } else {
+      waitPhase = elapsed >= 8000 ? 'preparing' : 'starting'
+      preparingTimer = setTimeout(function () {
+        if (waitPhase === 'slow') return
+        waitPhase = 'preparing'
+        syncBootGuardState()
+      }, Math.max(0, 8000 - elapsed))
+      slowTimer = setTimeout(function () {
+        waitPhase = 'slow'
+        syncBootGuardState()
+      }, Math.max(0, 12000 - elapsed))
+    }
     if (window.__DSH_PWA__.launchMeta) applyLaunchMetaToBootShell(window.__DSH_PWA__.launchMeta)
     syncBootPathAttrs()
     if (navigator.onLine === false) showBoot('issue', T.offline)
+    else if (alreadySlow) showBoot('slow', T.slow)
     return true
   }
   if (isNonDesktop) window.__DSH_PWA__.startBootShell = startBootShell
 
   function showBoot(state, text) {
-    if (!bootShell || isDesktopWidth()) return
+    if (isDesktopWidth()) return
+    if (!bootShell) {
+      var fallbackEl = bootShellElement()
+      if (fallbackEl) startBootShell(fallbackEl)
+    }
+    if (!bootShell) return
     var el = bootShell.el
     var def = BOOT_FSM[state] || BOOT_FSM.starting
     if (bootShell.msg.textContent !== text) bootShell.msg.textContent = text
@@ -1227,8 +1291,18 @@
     clearPostMountBlankTimers()
   }
 
+  function refreshBootWaitPhaseByElapsed() {
+    if (!bootShell || authLost || retryPending) return
+    var startedAt = bootShell.startedAt
+    if (typeof startedAt !== 'number' || !isFinite(startedAt)) return
+    var elapsed = Date.now() - startedAt
+    if (elapsed >= 12000) waitPhase = 'slow'
+    else if (elapsed >= 8000 && waitPhase === 'starting') waitPhase = 'preparing'
+  }
+
   function onUiMounted() {
     stopBootGuard()
+    stopBootViewportWatcher()
     clearPostMountBlankTimers()
     clearOfflineRetryBackoff()
     if (!wsObserved || wsReady) markShellWarmReady('ui')
@@ -1258,6 +1332,7 @@
     }
     if (!bootShell) return
     if (retryPending) return
+    refreshBootWaitPhaseByElapsed()
     var issue = connectionIssue()
     if (issue && shouldSurfaceConnectionIssue()) showBoot('issue', issue)
     else showBoot(waitPhase, waitPhase === 'starting' ? bootShell.initial : T[waitPhase])
@@ -1447,15 +1522,83 @@
     startPendingShellWatcher()
   }
 
+  var bootGuardInstalled = false
+  var bootViewportWatched = false
+  var bootViewportMedia = null
+  var bootViewportListener = null
+  function stopBootViewportWatcher() {
+    if (!bootViewportWatched) return
+    bootViewportWatched = false
+    var mq = bootViewportMedia
+    var listener = bootViewportListener
+    bootViewportMedia = null
+    bootViewportListener = null
+    if (!mq || !listener) return
+    try {
+      if (typeof mq.removeEventListener === 'function') mq.removeEventListener('change', listener)
+      else if (typeof mq.removeListener === 'function') mq.removeListener(listener)
+    } catch (e) {}
+  }
+  function recoverAuthLostBootShell() {
+    if (!authLost) return
+    var el = bootShellElement()
+    if (el) {
+      releaseInlineBootShell(el)
+      if (!bootShell) startBootShell(el)
+    }
+    if (!bootShell) return
+    stopBootGuard()
+    showBoot('issue', T.authLost)
+  }
+  function handleBootViewportPortrait() {
+    if (!isNonDesktop || isDesktopWidth()) return
+    if (authLost) {
+      recoverAuthLostBootShell()
+      return
+    }
+    if (bootGuardStopped) return
+    if (!bootGuardInstalled) {
+      installBootConnectionGuard()
+      return
+    }
+    refreshBootWaitPhaseByElapsed()
+    syncBootGuardState()
+  }
+  function installBootViewportWatcher() {
+    if (!isNonDesktop || bootViewportWatched || typeof window.matchMedia !== 'function') return
+    var mq = window.matchMedia('(min-width: 1024px)')
+    if (!mq) return
+    bootViewportWatched = true
+    bootViewportMedia = mq
+    bootViewportListener = function (ev) {
+      var desktopNow = ev && typeof ev.matches === 'boolean' ? ev.matches : Boolean(mq.matches)
+      if (desktopNow) return
+      handleBootViewportPortrait()
+    }
+    try {
+      if (typeof mq.addEventListener === 'function') mq.addEventListener('change', bootViewportListener)
+      else if (typeof mq.addListener === 'function') mq.addListener(bootViewportListener)
+    } catch (e) {}
+  }
   function installBootConnectionGuard() {
-    if (!isNonDesktop || !document.body || isDesktopWidth()) return
+    if (!isNonDesktop || !document.body) return
+    installBootViewportWatcher()
+    if (bootGuardInstalled) return
+    if (isDesktopWidth()) {
+      if (!bootShellCandidate && typeof document.getElementById === 'function') {
+        bootShellCandidate = document.getElementById(BOOT_ID)
+      }
+      return
+    }
     if (typeof document.getElementById !== 'function' || bootGuardStopped) return
     if (!document.getElementById('root')) {
       stopBootGuard()
+      stopBootViewportWatcher()
       if (bootShell) bootShell.el.remove()
       return
     }
-    if (!bootShell) startBootShell(document.getElementById(BOOT_ID))
+    bootGuardInstalled = true
+    if (!bootShell) startBootShell(bootShellElement())
     reportPwaDiag('boot', isRetryNavigation() ? 'retry' : 'interactive')
     if (typeof window.addEventListener === 'function') {
       var noteInteraction = function () { userInteracted = true }
