@@ -183,6 +183,8 @@ export interface PeerEngineOptions {
   debug?: (line: string) => void
   /** 测试注入的网卡读取器——生产不传，默认走 safeNetworkInterfaces()。 */
   networkInterfaces?: () => NetworkInterfacesDict
+  /** 本地网卡地址监听周期（毫秒），生产默认 500。 */
+  addressWatchIntervalMs?: number
   /** 直连 RTT 上限（ms）的测试注入通道——生产不接：上限的唯一来源是网关
    *  下发（welcome / network-updated 落 `peerNetwork.peerDirectMaxRttMsFromGateway`）。
    *  解析序 `capFromGateway ?? options.directMaxRttMs?.() ?? 300`；每次样本
@@ -1370,6 +1372,12 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         if (initialNets === null) log('peer engine: networkInterfaces() failed transiently; keeping gateway ws alive until readable')
         if (continuity !== null && activeWs !== null && address !== undefined && (initialNets === null || addressPresent(initialNets))) {
           let readFailed = initialNets === null
+          const addressWatchIntervalMs =
+            typeof options.addressWatchIntervalMs === 'number'
+            && Number.isFinite(options.addressWatchIntervalMs)
+            && options.addressWatchIntervalMs > 0
+              ? options.addressWatchIntervalMs
+              : 500
           const scheduleAddressWatch = (): void => {
             const timer = clock.setTimeout(function tick() {
               addressWatch = undefined
@@ -1386,7 +1394,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
                 else if (gatewayState === 'authorized') syncSelfLanKey(nets)
               }
               if (ws === activeWs) scheduleAddressWatch()
-            }, 500)
+            }, addressWatchIntervalMs)
             ;(timer as { unref?: () => void } | undefined)?.unref?.()
             addressWatch = timer
           }

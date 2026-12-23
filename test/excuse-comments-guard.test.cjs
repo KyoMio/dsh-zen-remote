@@ -194,6 +194,11 @@ test('正则字面量紧跟块注释或行注释不被词法吞没（/foo//*\\nT
   assert.equal(blockAfterRegex[0].rule, 'excuse-comment')
   assert.equal(blockAfterRegex[0].line, 1)
 
+  const singleLineBlockAfterRegex = scanSource('foo.ts', 'const re = /foo//* TODO */\n')
+  assert.equal(singleLineBlockAfterRegex.length, 1)
+  assert.equal(singleLineBlockAfterRegex[0].rule, 'excuse-comment')
+  assert.equal(singleLineBlockAfterRegex[0].line, 1)
+
   const lineAfterRegex = scanSource('foo.ts', 'const re = /foo///TODO\n')
   assert.equal(lineAfterRegex.length, 1)
   assert.equal(lineAfterRegex[0].rule, 'excuse-comment')
@@ -203,6 +208,58 @@ test('正则字面量紧跟块注释或行注释不被词法吞没（/foo//*\\nT
   assert.equal(blockAfterRegexFlags.length, 1)
   assert.equal(blockAfterRegexFlags[0].rule, 'excuse-comment')
   assert.equal(blockAfterRegexFlags[0].line, 1)
+})
+
+test('词法边界回归：正则内部 /* TODO */ 不误报、除法后行注释命中、嵌套模板插值内外注释精确命中', async () => {
+  const { scanSource, extractComments } = await loadScanner()
+
+  // 正则内部包含 // 或 /* TODO */ 不得误报
+  for (const rel of ['foo.ts', 'foo.mts', 'foo.js', 'foo.cjs', 'foo.mjs']) {
+    assert.equal(scanSource(rel, 'const re1 = /a\\/\\/TODO/\nconst re2 = /\\/* TODO *\\//\nconst re3 = /[/]//* TODO */\n').length, 1)
+    assert.equal(scanSource(rel, 'const re1 = /foo\\/\\/TODO/\nconst re2 = /[/* TODO */]/\nconst re3 = /=bar\\/\\/TODO/\n').length, 0)
+
+    // 除法表达式后接行注释必须命中
+    const divHits = scanSource(rel, 'const ratio = a / b // TODO\nconst chained = (a + b) / c / d // FIXME\n')
+    assert.equal(divHits.length, 2, `${rel} 应命中除法后的两处注释：${JSON.stringify(divHits)}`)
+    assert.equal(divHits[0].line, 1)
+    assert.equal(divHits[1].line, 2)
+
+    // 嵌套模板字面量插值内外注释精确命中，模板文本内的 // TODO 不误报
+    const nestedTmpl = [
+      'const msg = `outer // TODO not comment ${',
+      '  /* TODO: inside outer interpolation */',
+      '  `inner /* hack not comment */ ${',
+      '    // FIXME: inside nested interpolation',
+      '    value',
+      '  } inner tail // XXX not comment`',
+      '} outer tail` // TODO: after template',
+    ].join('\n')
+    const tmplHits = scanSource(rel, nestedTmpl)
+    assert.deepEqual(
+      tmplHits.map((h) => ({ line: h.line, rule: h.rule })),
+      [
+        { line: 2, rule: 'excuse-comment' },
+        { line: 4, rule: 'excuse-comment' },
+        { line: 7, rule: 'excuse-comment' },
+      ],
+      `${rel} 嵌套模板插值内外注释行号应精确对齐`,
+    )
+  }
+
+  // 非 JSX 快速扫描路径与 JSX AST 路径在复杂词法样本上逐条等价
+  const complexSrc = [
+    'const re1 = /foo//*\nTODO\n*/',
+    'const re2 = /foo//* TODO */',
+    'const re3 = /=foo/g // after slash-equals regex',
+    'if (cond) /bar/.test(x) /* after condition paren */',
+    'const d = obj.default / 2 // division after keyword property',
+    'const t = `a ${ /* c1 */ `b ${ /* c2 */ 1 } c` } d` // c3',
+  ].join('\n')
+  assert.deepEqual(
+    extractComments(complexSrc, { jsx: false }),
+    extractComments(complexSrc, { jsx: true }),
+    'scanner 快速路径与 AST 路径提取结果应逐条一致',
+  )
 })
 
 test('比较运算符紧跟行注释（`1 <// TODO`）在 JS/TS 各扩展名下都命中', async () => {

@@ -67,7 +67,7 @@ function scriptKindForPath(fileName, jsxFallback) {
 }
 
 function parseSourceFile(fileName, src, jsxFallback = false) {
-  return ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, true, scriptKindForPath(fileName, jsxFallback));
+  return ts.createSourceFile(fileName, src, ts.ScriptTarget.Latest, false, scriptKindForPath(fileName, jsxFallback));
 }
 
 function isCssTemplateModule(rel) {
@@ -83,61 +83,317 @@ function templateChunkBounds(node, sf, src) {
   return [start, end];
 }
 
-function extractJsCommentsFromSourceFile(sf, src) {
-  const ranges = new Map();
-  const protectedRanges = [];
-  const addRanges = (list) => {
-    if (!list) return;
-    for (const range of list) ranges.set(range.pos, range);
+// 前一个有效 token 为以下类型时，紧随其后的 `/` 或 `/=` 处于表达式起始位置，按正则字面量重扫；
+// 否则按除法运算符处理，防止 `/foo//*\nTODO\n*/` 词法绕过或把 `a / b // TODO` 误判为正则。
+const REGEX_ALLOWED_PREV_TOKENS = new Set([
+  ts.SyntaxKind.OpenParenToken,
+  ts.SyntaxKind.OpenBracketToken,
+  ts.SyntaxKind.OpenBraceToken,
+  ts.SyntaxKind.CloseBraceToken,
+  ts.SyntaxKind.SemicolonToken,
+  ts.SyntaxKind.CommaToken,
+  ts.SyntaxKind.ColonToken,
+  ts.SyntaxKind.QuestionToken,
+  ts.SyntaxKind.QuestionQuestionToken,
+  ts.SyntaxKind.EqualsGreaterThanToken,
+  ts.SyntaxKind.DotDotDotToken,
+  ts.SyntaxKind.PlusToken,
+  ts.SyntaxKind.MinusToken,
+  ts.SyntaxKind.AsteriskToken,
+  ts.SyntaxKind.AsteriskAsteriskToken,
+  ts.SyntaxKind.SlashToken,
+  ts.SyntaxKind.PercentToken,
+  ts.SyntaxKind.AmpersandToken,
+  ts.SyntaxKind.BarToken,
+  ts.SyntaxKind.CaretToken,
+  ts.SyntaxKind.TildeToken,
+  ts.SyntaxKind.ExclamationToken,
+  ts.SyntaxKind.AmpersandAmpersandToken,
+  ts.SyntaxKind.BarBarToken,
+  ts.SyntaxKind.LessThanToken,
+  ts.SyntaxKind.GreaterThanToken,
+  ts.SyntaxKind.LessThanEqualsToken,
+  ts.SyntaxKind.GreaterThanEqualsToken,
+  ts.SyntaxKind.EqualsEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsToken,
+  ts.SyntaxKind.EqualsEqualsEqualsToken,
+  ts.SyntaxKind.ExclamationEqualsEqualsToken,
+  ts.SyntaxKind.LessThanLessThanToken,
+  ts.SyntaxKind.GreaterThanGreaterThanToken,
+  ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken,
+  ts.SyntaxKind.EqualsToken,
+  ts.SyntaxKind.PlusEqualsToken,
+  ts.SyntaxKind.MinusEqualsToken,
+  ts.SyntaxKind.AsteriskEqualsToken,
+  ts.SyntaxKind.AsteriskAsteriskEqualsToken,
+  ts.SyntaxKind.SlashEqualsToken,
+  ts.SyntaxKind.PercentEqualsToken,
+  ts.SyntaxKind.LessThanLessThanEqualsToken,
+  ts.SyntaxKind.GreaterThanGreaterThanEqualsToken,
+  ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken,
+  ts.SyntaxKind.AmpersandEqualsToken,
+  ts.SyntaxKind.BarEqualsToken,
+  ts.SyntaxKind.CaretEqualsToken,
+  ts.SyntaxKind.BarBarEqualsToken,
+  ts.SyntaxKind.AmpersandAmpersandEqualsToken,
+  ts.SyntaxKind.QuestionQuestionEqualsToken,
+  ts.SyntaxKind.TemplateHead,
+  ts.SyntaxKind.TemplateMiddle,
+  ts.SyntaxKind.ReturnKeyword,
+  ts.SyntaxKind.CaseKeyword,
+  ts.SyntaxKind.ThrowKeyword,
+  ts.SyntaxKind.InKeyword,
+  ts.SyntaxKind.InstanceOfKeyword,
+  ts.SyntaxKind.TypeOfKeyword,
+  ts.SyntaxKind.VoidKeyword,
+  ts.SyntaxKind.DeleteKeyword,
+  ts.SyntaxKind.NewKeyword,
+  ts.SyntaxKind.YieldKeyword,
+  ts.SyntaxKind.AwaitKeyword,
+  ts.SyntaxKind.OfKeyword,
+  ts.SyntaxKind.ElseKeyword,
+  ts.SyntaxKind.DoKeyword,
+  ts.SyntaxKind.ExportKeyword,
+  ts.SyntaxKind.DefaultKeyword,
+  ts.SyntaxKind.ExtendsKeyword,
+  ts.SyntaxKind.KeyOfKeyword,
+  ts.SyntaxKind.InferKeyword,
+  ts.SyntaxKind.AssertKeyword,
+  ts.SyntaxKind.AssertsKeyword,
+  ts.SyntaxKind.SatisfiesKeyword,
+]);
+
+const CONDITION_PAREN_KEYWORDS = new Set([
+  ts.SyntaxKind.IfKeyword,
+  ts.SyntaxKind.WhileKeyword,
+  ts.SyntaxKind.ForKeyword,
+  ts.SyntaxKind.WithKeyword,
+]);
+
+function createLineTracker(src) {
+  let pos = 0;
+  let line = 1;
+  return (targetPos) => {
+    while (pos < targetPos) {
+      const code = src.charCodeAt(pos);
+      if (code === 10 || code === 0x2028 || code === 0x2029) {
+        line += 1;
+      } else if (code === 13) {
+        if (pos + 1 < src.length && src.charCodeAt(pos + 1) === 10) pos += 1;
+        line += 1;
+      }
+      pos += 1;
+    }
+    return line;
   };
+}
+
+const sharedScanner = ts.createScanner(ts.ScriptTarget.Latest, true, ts.LanguageVariant.Standard);
+
+function extractTriviaComments(src, start, end, lineAt, out) {
+  let i = start;
+  if (i === 0 && src.charCodeAt(0) === 35 && src.charCodeAt(1) === 33) {
+    const nl = src.indexOf('\n', 2);
+    if (nl === -1 || nl >= end) return;
+    i = nl + 1;
+  }
+  while (i < end) {
+    const slash = src.indexOf('/', i);
+    if (slash === -1 || slash >= end) break;
+    const next = src.charCodeAt(slash + 1);
+    if (next === 47) {
+      let cEnd = slash + 2;
+      while (cEnd < end) {
+        const c = src.charCodeAt(cEnd);
+        if (c === 10 || c === 13 || c === 0x2028 || c === 0x2029) break;
+        cEnd += 1;
+      }
+      const startLine = lineAt(slash);
+      const endLine = lineAt(Math.max(slash, cEnd - 1));
+      out.push({ kind: 'line', startLine, endLine, text: src.slice(slash + 2, cEnd) });
+      i = cEnd;
+    } else if (next === 42) {
+      const closeIdx = src.indexOf('*/', slash + 2);
+      const cEnd = closeIdx === -1 || closeIdx + 2 > end ? end : closeIdx + 2;
+      const textEnd = closeIdx === -1 || closeIdx + 2 > end ? end : closeIdx;
+      const startLine = lineAt(slash);
+      const endLine = lineAt(Math.max(slash, cEnd - 1));
+      out.push({ kind: 'block', startLine, endLine, text: src.slice(slash + 2, textEnd) });
+      i = cEnd;
+    } else {
+      i = slash + 1;
+    }
+  }
+}
+
+function extractJsCommentsWithScanner(src) {
+  const out = [];
+  const lineAt = createLineTracker(src);
+  const templateBraceDepthStack = [];
+  const parenAllowsRegexAfterClose = [];
+  let prevToken = undefined;
+  let prevTokenWasPropertyName = false;
+  let prevCloseParenAllowsRegex = false;
+
+  let nextSlash = src.indexOf('/');
+  sharedScanner.setText(src);
+  try {
+    while (true) {
+      let token = sharedScanner.scan();
+      if (nextSlash !== -1) {
+        const triviaStart = sharedScanner.getTokenFullStart();
+        const tokenStart = sharedScanner.getTokenStart();
+        if (triviaStart < tokenStart && nextSlash < tokenStart) {
+          if (nextSlash < triviaStart) nextSlash = src.indexOf('/', triviaStart);
+          if (nextSlash !== -1 && nextSlash < tokenStart) {
+            extractTriviaComments(src, triviaStart, tokenStart, lineAt, out);
+            nextSlash = src.indexOf('/', tokenStart);
+          }
+        }
+      }
+      if (token === ts.SyntaxKind.EndOfFileToken) break;
+
+      if (token === ts.SyntaxKind.SlashToken || token === ts.SyntaxKind.SlashEqualsToken) {
+        const regexAllowed = prevToken === undefined
+          || (!prevTokenWasPropertyName && REGEX_ALLOWED_PREV_TOKENS.has(prevToken))
+          || (prevToken === ts.SyntaxKind.CloseParenToken && prevCloseParenAllowsRegex);
+        if (regexAllowed) {
+          token = sharedScanner.reScanSlashToken();
+        }
+      } else if (token === ts.SyntaxKind.TemplateHead) {
+        templateBraceDepthStack.push(0);
+      } else if (token === ts.SyntaxKind.OpenBraceToken) {
+        if (templateBraceDepthStack.length > 0) {
+          templateBraceDepthStack[templateBraceDepthStack.length - 1] += 1;
+        }
+      } else if (token === ts.SyntaxKind.CloseBraceToken) {
+        if (templateBraceDepthStack.length > 0) {
+          const depth = templateBraceDepthStack[templateBraceDepthStack.length - 1];
+          if (depth === 0) {
+            token = sharedScanner.reScanTemplateToken(false);
+            if (token === ts.SyntaxKind.TemplateTail) {
+              templateBraceDepthStack.pop();
+            }
+          } else {
+            templateBraceDepthStack[templateBraceDepthStack.length - 1] = depth - 1;
+          }
+        }
+      }
+
+      if (token === ts.SyntaxKind.OpenParenToken) {
+        parenAllowsRegexAfterClose.push(!prevTokenWasPropertyName && CONDITION_PAREN_KEYWORDS.has(prevToken));
+      } else if (token === ts.SyntaxKind.CloseParenToken) {
+        prevCloseParenAllowsRegex = parenAllowsRegexAfterClose.length > 0 ? parenAllowsRegexAfterClose.pop() : false;
+      } else {
+        prevCloseParenAllowsRegex = false;
+      }
+
+      prevTokenWasPropertyName = prevToken === ts.SyntaxKind.DotToken || prevToken === ts.SyntaxKind.QuestionDotToken;
+      prevToken = token;
+    }
+  } finally {
+    sharedScanner.setText('');
+  }
+
+  return out;
+}
+
+function isPosInProtectedRanges(ranges, pos) {
+  let lo = 0;
+  let hi = ranges.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const [start, end] = ranges[mid];
+    if (pos < start) hi = mid - 1;
+    else if (pos >= end) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
+function extractJsCommentsFromSourceFile(sf, src) {
+  const protectedRanges = [];
   const protect = (start, end) => {
     if (start < end) protectedRanges.push([start, end]);
   };
   const visit = (node) => {
     if (ts.isJsxText(node)) {
       protect(node.getStart(sf), node.end);
-    } else if (ts.isStringLiteral(node)) {
-      protect(node.getStart(sf) + 1, node.end - 1);
+    } else if (ts.isStringLiteral(node) || node.kind === ts.SyntaxKind.RegularExpressionLiteral) {
+      protect(node.getStart(sf), node.end);
     } else if (
       ts.isNoSubstitutionTemplateLiteral(node)
       || ts.isTemplateHead(node)
       || ts.isTemplateMiddle(node)
       || ts.isTemplateTail(node)
     ) {
-      const bounds = templateChunkBounds(node, sf, src);
-      if (bounds) protect(bounds[0], bounds[1]);
-    } else if (node.kind === ts.SyntaxKind.RegularExpressionLiteral) {
-      protect(node.getStart(sf) + 1, node.end - 1);
+      protect(node.getStart(sf), node.end);
     }
-    addRanges(ts.getLeadingCommentRanges(src, node.pos));
-    addRanges(ts.getTrailingCommentRanges(src, node.end));
-    for (const child of node.getChildren(sf)) visit(child);
+    ts.forEachChild(node, visit);
   };
-  visit(sf);
-  const isProtected = (pos) => protectedRanges.some(([start, end]) => pos >= start && pos < end);
+  ts.forEachChild(sf, visit);
+  protectedRanges.sort((a, b) => a[0] - b[0]);
+
   const out = [];
-  for (const range of [...ranges.values()].sort((a, b) => a.pos - b.pos)) {
-    if (isProtected(range.pos)) continue;
-    const isBlock = range.kind === ts.SyntaxKind.MultiLineCommentTrivia;
-    const text = src.slice(range.pos + 2, isBlock ? range.end - 2 : range.end);
-    const startLine = sf.getLineAndCharacterOfPosition(range.pos).line + 1;
-    const endLine = sf.getLineAndCharacterOfPosition(Math.max(range.pos, range.end - 1)).line + 1;
-    out.push({ kind: isBlock ? 'block' : 'line', startLine, endLine, text });
+  const lineAt = createLineTracker(src);
+  const len = src.length;
+  let i = src.startsWith('#!') ? src.indexOf('\n') : 0;
+  if (i < 0) return out;
+  let rangeIdx = 0;
+
+  while (i < len) {
+    while (rangeIdx < protectedRanges.length && protectedRanges[rangeIdx][1] <= i) {
+      rangeIdx += 1;
+    }
+    if (rangeIdx < protectedRanges.length && i >= protectedRanges[rangeIdx][0]) {
+      i = protectedRanges[rangeIdx][1];
+      continue;
+    }
+    if (src.charCodeAt(i) === 47) {
+      const next = src.charCodeAt(i + 1);
+      if (next === 47) {
+        let end = i + 2;
+        while (end < len) {
+          const c = src.charCodeAt(end);
+          if (c === 10 || c === 13 || c === 0x2028 || c === 0x2029) break;
+          end += 1;
+        }
+        if (!isPosInProtectedRanges(protectedRanges, i)) {
+          const startLine = lineAt(i);
+          const endLine = lineAt(Math.max(i, end - 1));
+          out.push({ kind: 'line', startLine, endLine, text: src.slice(i + 2, end) });
+        }
+        i = end;
+        continue;
+      }
+      if (next === 42) {
+        const closeIdx = src.indexOf('*/', i + 2);
+        const end = closeIdx === -1 ? len : closeIdx + 2;
+        if (!isPosInProtectedRanges(protectedRanges, i)) {
+          const startLine = lineAt(i);
+          const endLine = lineAt(Math.max(i, end - 1));
+          out.push({ kind: 'block', startLine, endLine, text: src.slice(i + 2, closeIdx === -1 ? len : closeIdx) });
+        }
+        i = end;
+        continue;
+      }
+    }
+    i += 1;
   }
   return out;
 }
 
 /**
- * 提取源码中的所有 JS/TS 注释。使用 TypeScript 解析器保证 TSX 泛型、JSX 文本、
- * 字符串、模板字面量与正则词法边界和编译器完全一致。
+ * 提取源码中的所有 JS/TS 注释。非 JSX 文件走上下文感知的 TypeScript 词法扫描器，
+ * JSX/TSX 走 TypeScript AST 受保护区间过滤，保证词法边界和编译器完全一致。
  * @param {string} src
  * @param {{ jsx?: boolean }} opts
  * @returns {Array<{ kind: 'line'|'block', startLine: number, endLine: number, text: string }>}
  */
 export function extractComments(src, { jsx = true } = {}) {
   if (!src.includes('//') && !src.includes('/*')) return [];
-  const fileName = jsx ? 'inline.tsx' : 'inline.ts';
-  return extractJsCommentsFromSourceFile(parseSourceFile(fileName, src, jsx), src);
+  if (!jsx) return extractJsCommentsWithScanner(src);
+  return extractJsCommentsFromSourceFile(parseSourceFile('inline.tsx', src, true), src);
 }
 
 function extractTemplateCssComments(sf, src) {
@@ -182,9 +438,11 @@ function extractFileComments(rel, src) {
   if (rel.endsWith('.css')) return extractCssComments(src);
   if (!src.includes('//') && !src.includes('/*')) return [];
   const jsx = rel.endsWith('.tsx') || rel.endsWith('.jsx');
+  const cssTemplate = isCssTemplateModule(rel);
+  if (!jsx && !cssTemplate) return extractJsCommentsWithScanner(src);
   const sf = parseSourceFile(rel, src, jsx);
   const jsComments = extractJsCommentsFromSourceFile(sf, src);
-  if (!isCssTemplateModule(rel)) return jsComments;
+  if (!cssTemplate) return jsComments;
   const cssComments = extractTemplateCssComments(sf, src);
   return [...jsComments, ...cssComments].sort((a, b) => a.startLine - b.startLine);
 }
