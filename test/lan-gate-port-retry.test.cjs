@@ -28,6 +28,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { EventEmitter } = require('node:events')
 const { startGateway, startGatewayAt, request, stopAll, parseListeningPort, createStdioCapture } = require('./util.cjs')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -94,11 +95,12 @@ test('T17b: a port freed inside the retry window is rebound on the ORIGINAL port
 })
 
 test('T9: gateway writes bound listening port to lan-gate-runtime.json and removes it on clean shutdown', async (t) => {
+  const cleanup = createCleanupStack(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-runtime-port-'))
-  t.after(() => { try { fs.rmSync(home, { recursive: true, force: true }) } catch (e) {} })
+  cleanup.rmTempDir(home)
   const dummyTarget = net.createServer(() => {})
   await new Promise((resolve) => dummyTarget.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => dummyTarget.close(resolve)))
+  cleanup.add(() => new Promise((resolve) => dummyTarget.close(resolve)))
   const targetPort = dummyTarget.address().port
   const gw = startGatewayAt(home, 0, targetPort)
   try {

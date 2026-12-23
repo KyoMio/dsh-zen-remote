@@ -13,6 +13,7 @@ const { execFileSync } = require('node:child_process')
 const test = require('node:test')
 const { pathToFileURL } = require('node:url')
 const { startGateway, startGatewayAt, stopAll, request } = require('./util.cjs')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const QR_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'client-data', 'qr.js')).href
 const ADMIN_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'admin-routes.js')).href
@@ -212,7 +213,7 @@ test('Slice 3: hosted ticket, set-hosted-auto-approve, and autoApprove:false pen
     upstream.closeAllConnections?.()
     grantSrv.closeAllConnections?.()
     await Promise.all([stopAll(upstream, gw.child), stopAll(grantSrv, null)])
-    fs.rmSync(tempDir, { recursive: true, force: true })
+    rmTempDirSync(tempDir)
   }
 })
 
@@ -389,7 +390,7 @@ test('iOS PWA handoff: 7-day persistence across restart, single-use disk deletio
     if (gw2 && gw1.child.exitCode === null && gw1.child.signalCode === null) {
       await stopAll(null, gw1.child, { keepHome: true })
     }
-    fs.rmSync(tempDir, { recursive: true, force: true })
+    rmTempDirSync(tempDir)
   }
 })
 
@@ -474,7 +475,7 @@ test('C-P1-2: reload-cert binds hosted.networkId, preapproved-ticket rejects mis
   } finally {
     upstream.closeAllConnections?.()
     await stopAll(upstream, gw.child)
-    fs.rmSync(tempDir, { recursive: true, force: true })
+    rmTempDirSync(tempDir)
   }
 })
 
@@ -560,6 +561,6 @@ test('D-P1-1: Hosted grant redeem keeps working in the same gateway subprocess a
     upstream.closeAllConnections?.()
     grantSrv.closeAllConnections?.()
     await Promise.all([stopAll(upstream, gw.child), stopAll(grantSrv, null)])
-    fs.rmSync(tempDir, { recursive: true, force: true })
+    rmTempDirSync(tempDir)
   }
 })

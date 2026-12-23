@@ -25,6 +25,7 @@ import {
   seedSession,
   waitFor,
 } from './helpers/fixtures.mjs';
+import { rmTempDirSync } from './helpers/cleanup.mjs';
 
 const SECRET = 'peer-client-e2e-relay-secret-0123456789abcdef'.slice(0, 48);
 const SESSION_TITLE = '秘密会话标题-Secret-Title';
@@ -381,7 +382,7 @@ async function startNode(t, gw, {
   };
   t.after(() => {
     node.stop();
-    fs.rmSync(home, { recursive: true, force: true });
+    rmTempDirSync(home);
   });
   return node;
 }
@@ -421,7 +422,7 @@ test('PeerEngine routes through its peer’s edge and falls back without remount
     try { await edge?.close(); }
     finally {
       await gw.close();
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTempDirSync(dir);
     }
   });
   gw.adminCookie = (await seedSession(gw.store, { email: ADMIN_EMAIL, role: 'admin' })).cookie;
@@ -548,7 +549,7 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
 
   after(async () => {
     if (gw !== undefined) await gw.close();
-    if (gwDataDir !== undefined) fs.rmSync(gwDataDir, { recursive: true, force: true });
+    if (gwDataDir !== undefined) rmTempDirSync(gwDataDir);
   });
 
   test('an unexpected control disconnect keeps the same active mux stream after authentication', async (t) => {
@@ -980,7 +981,7 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     );
     t.after(async () => {
       await inst.close();
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTempDirSync(dir);
     });
     assert.equal(inst.udpPorts.altPort, null);
     inst.adminCookie = (await seedSession(inst.store, { email: ADMIN_EMAIL, role: 'admin' })).cookie;

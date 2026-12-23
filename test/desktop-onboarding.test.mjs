@@ -13,6 +13,7 @@ import {
   deriveDesktopOnboardingState,
 } from '../src/client-data/desktop-onboarding.ts'
 import { en, zh } from '../src/client/locales.ts'
+import { patchGlobals } from './helpers/cleanup.cjs'
 
 test('isOfficialGatewayHost matches console/app/gateway apex and relay hosts across URI schemes and rejects non-official domains', () => {
   const consoleOrigin = 'https://console.example.com'
@@ -135,11 +136,6 @@ function mountPillHarness(opts) {
     return next.some((v, i) => !Object.is(v, prev[i]))
   }
 
-  const savedWindow = globalThis.window
-  const savedDocument = globalThis.document
-  const savedFetch = globalThis.fetch
-  const savedCustomEvent = globalThis.CustomEvent
-
   const dispatched = []
   const localMap = opts.localStorageMap ?? new Map()
   const sessionMap = opts.sessionStorageMap ?? new Map()
@@ -148,39 +144,39 @@ function mountPillHarness(opts) {
     setItem: (k, v) => { m.set(k, v) },
   })
 
-  globalThis.fetch = opts.fetchFn
-  globalThis.CustomEvent = class FakeCustomEvent {
-    constructor(type, init) {
-      this.type = type
-      this.detail = init?.detail
-    }
-  }
-
-  globalThis.document = opts.documentMock ?? {
-    querySelector: () => null,
-    querySelectorAll: () => [],
-    addEventListener: () => {},
-    removeEventListener: () => {},
-  }
-
-  globalThis.window = {
-    location: opts.viaGateway ? { origin: 'https://pwa.example.com', href: 'https://pwa.example.com/', search: '' } : { origin: 'http://127.0.0.1:3080', href: 'http://127.0.0.1:3080/', search: '' },
-    innerWidth: opts.isDesktop === false ? 375 : 1440,
-    innerHeight: 900,
-    matchMedia: () => ({
-      matches: opts.isDesktop !== false,
+  const restoreGlobals = patchGlobals({
+    fetch: opts.fetchFn,
+    CustomEvent: class FakeCustomEvent {
+      constructor(type, init) {
+        this.type = type
+        this.detail = init?.detail
+      }
+    },
+    document: opts.documentMock ?? {
+      querySelector: () => null,
+      querySelectorAll: () => [],
       addEventListener: () => {},
       removeEventListener: () => {},
-    }),
-    localStorage: storageOf(localMap),
-    sessionStorage: storageOf(sessionMap),
-    addEventListener: () => {},
-    removeEventListener: () => {},
-    dispatchEvent: (ev) => {
-      dispatched.push(ev)
-      return true
     },
-  }
+    window: {
+      location: opts.viaGateway ? { origin: 'https://pwa.example.com', href: 'https://pwa.example.com/', search: '' } : { origin: 'http://127.0.0.1:3080', href: 'http://127.0.0.1:3080/', search: '' },
+      innerWidth: opts.isDesktop === false ? 375 : 1440,
+      innerHeight: 900,
+      matchMedia: () => ({
+        matches: opts.isDesktop !== false,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
+      localStorage: storageOf(localMap),
+      sessionStorage: storageOf(sessionMap),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: (ev) => {
+        dispatched.push(ev)
+        return true
+      },
+    },
+  })
 
   const stubs = {
     react: {
@@ -296,10 +292,7 @@ function mountPillHarness(opts) {
     for (const c of cleanups) {
       if (typeof c === 'function') c()
     }
-    globalThis.window = savedWindow
-    globalThis.document = savedDocument
-    globalThis.fetch = savedFetch
-    globalThis.CustomEvent = savedCustomEvent
+    restoreGlobals()
   }
 
   return {

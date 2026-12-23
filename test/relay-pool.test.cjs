@@ -15,6 +15,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const MODULE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'relay-pool.js')).href
 
@@ -25,7 +26,7 @@ test.before(async () => {
 
 function tempStateFile(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-relay-pool-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  t.after(() => rmTempDirSync(dir))
   return path.join(dir, 'zen-remote-state.json')
 }
 

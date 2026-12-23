@@ -10,6 +10,7 @@ import { installRemoteWorkspaceVisibility } from '../src/client/effects/remote-w
 import { CLIENT_CONFIG_CHANGED_EVENT } from '../src/client/client-config.ts'
 import { REMOTE_SESSION_CSS } from '../src/client/styles/remote-session.css.ts'
 import { en, zh } from '../src/client/locales.ts'
+import { patchGlobals } from './helpers/cleanup.cjs'
 
 test('hasActiveRemoteSession and hiddenRemoteWorkspaceIds distinguish active vs empty/archived remote workspaces', () => {
   const srv = 'a1b2c3d4'
@@ -136,21 +137,18 @@ test('installRemoteWorkspaceVisibility stamps inactive sidebar treeitems and upd
   const pickerMenu = body.appendChild(makeElement('div', { role: 'menu' }))
   const pickerRow = pickerMenu.appendChild(makeElement('div', { role: 'menuitem', 'data-row-key': `workspace:zr~${srv}~empty` }))
 
-  const originalDoc = globalThis.document
-  const originalWin = globalThis.window
   const winListeners = new Map()
-  globalThis.document = {
-    body,
-    querySelectorAll: (sel) => body.querySelectorAll(sel),
-  }
-  globalThis.window = {
-    addEventListener: (ev, fn) => { winListeners.set(ev, fn) },
-    removeEventListener: (ev) => { winListeners.delete(ev) },
-  }
-  t.after(() => {
-    globalThis.document = originalDoc
-    globalThis.window = originalWin
+  const restoreGlobals = patchGlobals({
+    document: {
+      body,
+      querySelectorAll: (sel) => body.querySelectorAll(sel),
+    },
+    window: {
+      addEventListener: (ev, fn) => { winListeners.set(ev, fn) },
+      removeEventListener: (ev) => { winListeners.delete(ev) },
+    },
   })
+  t.after(restoreGlobals)
 
   let wsSnap = {
     items: [
@@ -244,47 +242,37 @@ test('REMOTE_SESSION_CSS hides stamped sidebar workspace rows and locales define
 })
 
 test('T9: MutationObserver coalesces burst DOM mutations into a single syncDom per animation frame', async (t) => {
-  const origDoc = globalThis.document
-  const origWin = globalThis.window
-  const origMo = globalThis.MutationObserver
-  const origRaf = globalThis.requestAnimationFrame
-  const origCaf = globalThis.cancelAnimationFrame
-
   let queryCount = 0
   let moCallback = null
   const rafQueue = []
   let rafId = 0
 
-  globalThis.document = {
-    body: {},
-    querySelectorAll: () => { queryCount += 1; return [] },
-  }
-  globalThis.window = {
-    addEventListener: () => {},
-    removeEventListener: () => {},
-  }
-  globalThis.MutationObserver = class {
-    constructor(cb) { moCallback = cb }
-    observe() {}
-    disconnect() { moCallback = null }
-  }
-  globalThis.requestAnimationFrame = (cb) => {
-    const id = ++rafId
-    rafQueue.push({ id, cb })
-    return id
-  }
-  globalThis.cancelAnimationFrame = (id) => {
-    const idx = rafQueue.findIndex((item) => item.id === id)
-    if (idx >= 0) rafQueue.splice(idx, 1)
-  }
-
-  t.after(() => {
-    globalThis.document = origDoc
-    globalThis.window = origWin
-    globalThis.MutationObserver = origMo
-    globalThis.requestAnimationFrame = origRaf
-    globalThis.cancelAnimationFrame = origCaf
+  const restoreGlobals = patchGlobals({
+    document: {
+      body: {},
+      querySelectorAll: () => { queryCount += 1; return [] },
+    },
+    window: {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
+    MutationObserver: class {
+      constructor(cb) { moCallback = cb }
+      observe() {}
+      disconnect() { moCallback = null }
+    },
+    requestAnimationFrame: (cb) => {
+      const id = ++rafId
+      rafQueue.push({ id, cb })
+      return id
+    },
+    cancelAnimationFrame: (id) => {
+      const idx = rafQueue.findIndex((item) => item.id === id)
+      if (idx >= 0) rafQueue.splice(idx, 1)
+    },
   })
+
+  t.after(restoreGlobals)
 
   const cleanups = []
   const ctx = {

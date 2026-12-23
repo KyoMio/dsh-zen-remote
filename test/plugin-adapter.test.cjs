@@ -23,9 +23,10 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { Readable, Transform } = require('node:stream')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-adapter-'))
-process.on('exit', () => { try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch {} })
+process.on('exit', () => { try { rmTempDirSync(ROOT) } catch {} })
 
 const importLib = async (name) => import(pathToFileURL(path.join(__dirname, '..', 'lib', name)).href)
 
@@ -464,7 +465,7 @@ test('surface extraction wiring: strict extractor validation and file-read failu
       }
     }
   } finally {
-    fs.rmSync(workDir, { recursive: true, force: true })
+    rmTempDirSync(workDir)
   }
 })
 

@@ -12,6 +12,7 @@ const path = require('node:path');
 const { WsClient } = require('../lib/peer/ws-client.js');
 const { createPeerEngine } = require('../lib/peer/engine.js');
 const { ensurePeerIdentity, writePeerNetwork } = require('../lib/state-store.js');
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 let certDir, credentials;
 before(() => {
@@ -23,7 +24,7 @@ before(() => {
 });
 after(() => {
   if (certDir && path.dirname(certDir) === path.resolve(tmpdir()) && path.basename(certDir).startsWith('zr-ws-test-')) {
-    rmSync(certDir, { recursive: true });
+    rmTempDirSync(certDir);
   }
 });
 
@@ -372,7 +373,7 @@ async function setupAuth(t, { head, timeout = 1234, replyClose = true } = {}) {
     await new Promise(resolve => server.close(resolve));
     assert.equal(path.dirname(home), path.resolve(tmpdir()));
     assert.ok(path.basename(home).startsWith('zr-auth-test-'));
-    rmSync(home, { recursive: true, force: true });
+    rmTempDirSync(home);
   });
   engine.resumeFromState();
   await authEventually(() => events.includes('open'));

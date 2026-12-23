@@ -15,6 +15,7 @@ const http = require('node:http')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
 const { installIntercept } = require('../lib/intercept.js')
 const { createRelayClient, RelayError } = require('../lib/relay-client.js')
@@ -1217,8 +1218,9 @@ test('peer-resilience: an aborted held wait releases BOTH subscriptions and neve
 })
 
 test('T5 e2e: real relay server + client auto-prewarms cold-safely, upgrades to visited on open, and preempts on foreground RPC', async (t) => {
+  const cleanup = createCleanupStack(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-t5-e2e-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  cleanup.rmTempDir(home)
   const secret = 'a1b2c3d4'.repeat(8)
   const store = createShareStore({ file: path.join(home, 'shares.json'), idleHours: 48 })
   store.share('s-pre')
@@ -1309,7 +1311,7 @@ test('T5 e2e: real relay server + client auto-prewarms cold-safely, upgrades to 
     handler(req, res).catch(() => { try { res.destroy() } catch { /* ignore */ } })
   })
   await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => { srv.closeAllConnections(); srv.close(resolve) }))
+  cleanup.add(() => new Promise((resolve) => { srv.closeAllConnections(); srv.close(resolve) }))
   const port = srv.address().port
 
   const client = createRelayClient({
@@ -1317,7 +1319,7 @@ test('T5 e2e: real relay server + client auto-prewarms cold-safely, upgrades to 
     getToken: () => 'tok',
     infoRefreshMs: 0,
   })
-  t.after(() => client.stop())
+  cleanup.add(() => client.stop())
   await client.connect()
 
   let releaseTwo

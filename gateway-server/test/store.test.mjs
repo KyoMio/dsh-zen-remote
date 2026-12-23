@@ -38,6 +38,7 @@ import {
 import { gatewayLeaveMessage, verifyGatewayLeaveSignature } from '../dist/peer-hub/peer-crypto.js';
 import { TENANT_HASH } from './helpers/fixtures.mjs';
 import { exerciseRelayLedger } from './helpers/relay-ledger.mjs';
+import { rmTempDirSync } from './helpers/cleanup.mjs';
 
 const HEX16 = /^[0-9a-f]{16}$/;
 const HEX8 = /^[0-9a-f]{8}$/;
@@ -49,7 +50,7 @@ test('SQLite relay ledger shares an owner budget, settles once, and isolates UTC
   const store = new SqliteStore({ path: file });
   t.after(async () => {
     await store.close();
-    fs.rmSync(directory, { recursive: true, force: true });
+    rmTempDirSync(directory);
   });
   await exerciseRelayLedger(store, (bootId) => store.db.prepare(`SELECT owner_id, network_id, day, year_month,
     outbound_bytes, inbound_bytes FROM relay_batch_directions WHERE boot_id = ?`).all(bootId), async (bootId, owner, network) => {
@@ -295,7 +296,7 @@ describe('master-key', () => {
       const empty = loadOrCreateMasterKey(dir, { ZR_GATEWAY_SECRET: '' });
       assert.deepEqual(empty, k1);
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTempDirSync(dir);
     }
   });
 
@@ -305,7 +306,7 @@ describe('master-key', () => {
       fs.writeFileSync(path.join(dir, 'master.key'), Buffer.alloc(8));
       assert.throws(() => loadOrCreateMasterKey(dir, {}), /master\.key/);
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTempDirSync(dir);
     }
   });
 
@@ -735,7 +736,7 @@ describe('SqliteStore', () => {
 
   after(async () => {
     await store.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    rmTempDirSync(dir);
   });
 
   const adminEmail = 'admin@local';
@@ -856,7 +857,7 @@ describe('SqliteStore', () => {
     t.after(async () => {
       raw?.close();
       await store?.close();
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTempDirSync(dir);
     });
     const dbPath = path.join(dir, 'gateway.db');
     store = new SqliteStore({ path: dbPath });
@@ -1356,7 +1357,7 @@ describe('SqliteStore GC-2 扩展', () => {
       }
     } finally {
       await store.close();
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTempDirSync(dir);
     }
   });
 
@@ -1401,7 +1402,7 @@ describe('SqliteStore GC-2 扩展', () => {
       }
     } finally {
       await store.close();
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTempDirSync(dir);
     }
   });
 
@@ -1568,7 +1569,7 @@ describe('SqliteStore GC-2 扩展', () => {
       assert.equal(after.groupId, vipId);
     } finally {
       await store.close();
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTempDirSync(dir);
     }
   });
 
@@ -1598,7 +1599,7 @@ describe('SqliteStore GC-2 扩展', () => {
       assert.equal((await store.getUserGroupByCode('default')).relayRateKbps, 512);
     } finally {
       await store.close();
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTempDirSync(dir);
     }
   });
 
@@ -2111,7 +2112,7 @@ describe('PAS-1a：decideJoinAttempt 重连防复活、manual 强审批与 verif
       );
     } finally {
       await s.close();
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTempDirSync(dir);
     }
   });
 
@@ -2193,7 +2194,7 @@ describe('T3 autoUpdateEnabled config & store persistence', () => {
       assert.equal((await s2.getExtendedSettings()).autoUpdateEnabled, false);
     } finally {
       await s2.close();
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTempDirSync(dir);
     }
   });
 });
@@ -2220,7 +2221,7 @@ describe('Slice 2 forceRelay store persistence', () => {
       assert.equal((await s2.getExtendedSettings()).forceRelay, false);
     } finally {
       await s2.close();
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTempDirSync(dir);
     }
   });
 });
@@ -2324,7 +2325,7 @@ describe('Slice 1 advancedTuning store persistence & validation', () => {
       assert.equal(parsed.peer.directPromoteStreak, 4);
     } finally {
       await s2.close();
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTempDirSync(dir);
     }
   });
 });
@@ -2507,7 +2508,7 @@ describe('hosted_route_id persistence, backfill, and index query plan', () => {
       assert.equal((await s2.findMemberByHostedRouteId(authRoute))?.nodeId, '10000002');
     } finally {
       await s2.close();
-      fs.rmSync(dir, { recursive: true, force: true });
+      rmTempDirSync(dir);
     }
   });
 

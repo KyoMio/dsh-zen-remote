@@ -11,6 +11,7 @@ const net = require('node:net')
 const os = require('node:os')
 const path = require('node:path')
 const { startGateway, startGatewayAt, request, stopAll, pairDevice, REMOTE_HEADERS } = require('./util.cjs')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 function makeSelfSignedCert(dir, san) {
   const keyPath = path.join(dir, 'key.pem')
@@ -342,7 +343,7 @@ test('gateway proxies HTTP, WebSocket upgrades, and auth exchange to HTTPS loopb
       await verifyTargetProxy({ host: '::1', protocol: 'https:', cert })
     }
   } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true })
+    rmTempDirSync(tempDir)
   }
 })
 
@@ -400,7 +401,7 @@ test('gateway normalizes default HTTPS port 443 in Host/Origin for IPv4 and IPv6
       await verifyDefaultPortAuthority({ host: '::1', cert })
     }
   } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true })
+    rmTempDirSync(tempDir)
   }
 })
 
@@ -443,8 +444,8 @@ test('gateway child reads targetHost and targetProtocol from lan-gate.config.jso
   } finally {
     if (gw) await stopAll(up, gw.child)
     else if (up) await new Promise((resolve) => up.close(resolve))
-    fs.rmSync(home, { recursive: true, force: true })
-    fs.rmSync(certDir, { recursive: true, force: true })
+    rmTempDirSync(home)
+    rmTempDirSync(certDir)
   }
 })
 
@@ -485,7 +486,7 @@ test('gateway rejects non-loopback self-signed HTTPS upstreams on proxy and WebS
     const cert = makeSelfSignedCert(tempDir, `DNS:localhost,IP:127.0.0.1,IP:::1,IP:${host}`)
     await verifyNonLoopbackSelfSignedRejected({ host, cert })
   } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true })
+    rmTempDirSync(tempDir)
   }
 })
 
@@ -569,6 +570,6 @@ test('verifyHostedGrantCallback trusts self-signed HTTPS on loopback (127.0.0.1 
       await runHostedGrantHttpsCheck({ grantHost: nonLoopbackHost, cert, expectOk: false })
     }
   } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true })
+    rmTempDirSync(tempDir)
   }
 })

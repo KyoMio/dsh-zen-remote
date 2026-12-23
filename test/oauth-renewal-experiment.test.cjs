@@ -18,6 +18,7 @@ const assert = require('node:assert')
 const { createHash, randomBytes } = require('node:crypto')
 const fs = require('node:fs')
 const http = require('node:http')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
@@ -333,11 +334,12 @@ async function startRotationGateway() {
 test('experiment B: shared singleton + atomic state writes + generation check eliminate self-reuse across 5 concurrent entries and repeated rotations', async (t) => {
   const { PairingOAuthClient } = await import(PAIRING_OAUTH_URL)
   const { readPairingOAuth, writePairingOAuth } = await import(STATE_STORE_URL)
+  const cleanup = createCleanupStack(t)
   const gateway = await startRotationGateway()
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-oauth-exp-'))
   const file = path.join(dir, 'zen-remote-state.json')
-  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }) } catch {} })
+  cleanup.rmTempDir(dir)
   const clock = { now: Date.now() }
   writePairingOAuth(file, {
     gateway: gateway.url,
@@ -356,7 +358,7 @@ test('experiment B: shared singleton + atomic state writes + generation check el
     now: () => clock.now,
     random: () => 0.5,
   })
-  t.after(() => shared.dispose())
+  cleanup.add(() => shared.dispose())
 
   const rounds = 5
   const entryCount = 5

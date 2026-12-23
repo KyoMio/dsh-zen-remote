@@ -35,6 +35,7 @@ import { hashOtpCode } from '../dist/http/auth.js';
 import { resolveGatewayConfig } from '../dist/config.js';
 import { startGateway } from '../dist/main.js';
 import { exerciseRelayLedger } from './helpers/relay-ledger.mjs';
+import { rmTempDirSync } from './helpers/cleanup.mjs';
 
 const urlDirectEnv = process.env.ZR_TEST_PG_URL;
 const urlFileEnv = process.env.ZR_TEST_PG_URL_FILE;
@@ -885,7 +886,7 @@ function runTestChild(mode, schema, deadlineMs) {
     if (!resolved.startsWith(tmpRoot + path.sep)) {
       throw new Error(`refusing to remove data dir outside tmpdir: ${resolved}`);
     }
-    fs.rmSync(resolved, { recursive: true, force: true });
+    rmTempDirSync(resolved);
   }
 
   let rawUrl;

@@ -36,6 +36,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
 const { GATEWAY, REMOTE_HEADERS, startMockAuthTarget, startGateway, startGatewayAt, request, stopAll, pairDevice, pairDesktop } = require('./util.cjs')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 // The current gateway/target pair; tests run sequentially in this file, so
 // each test's boot overwrites them freely (module scope mirrors relay-e2e's
@@ -525,13 +526,13 @@ test('orphan guard: a gateway whose parent died exits within a few seconds', { t
   } finally {
     killParent()
     cleanupGrandchild()
-    try { fs.rmSync(home, { recursive: true, force: true }) } catch (e) {}
+    try { rmTempDirSync(home) } catch (e) {}
   }
 })
 
 test('T9: saveState writes 0o600, corrupt JSON backs up to .corrupt.*, auth exchange blocks // open redirect & tapThrough escapes quotes, stream errors keep gateway alive', { timeout: 20000 }, async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-t9-gw-'))
-  t.after(() => { try { fs.rmSync(home, { recursive: true, force: true }) } catch (e) {} })
+  t.after(() => { try { rmTempDirSync(home) } catch (e) {} })
 
   // Target that returns 401 on normal GETs (for auth exchange / tap-through) and resets on /abort-stream
   const target = http.createServer((req, res) => {

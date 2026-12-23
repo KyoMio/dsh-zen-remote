@@ -9,6 +9,7 @@ const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
 const { pathToFileURL } = require('node:url')
+const { createCleanupStack, rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const CSR_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'csr.js')).href
 const MANAGER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'manager.js')).href
@@ -29,8 +30,9 @@ function makeTestCert(dir, cn) {
 test('HostedPwaManager: a newer receiver supersedes in-flight discovery and rejected lease updates are retried', async (t) => {
   const { HostedPwaManager } = await import(MANAGER_URL)
   const { generatePeerIdentity } = await import(CRYPTO_URL)
+  const cleanup = createCleanupStack(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-lease-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  cleanup.rmTempDir(home)
   const first = Promise.withResolvers()
   const leases = []
   let lookups = 0
@@ -54,7 +56,7 @@ test('HostedPwaManager: a newer receiver supersedes in-flight discovery and reje
       return Response.json({ ok: true })
     },
   })
-  t.after(() => manager.stop())
+  cleanup.add(() => manager.stop())
   const syncing = manager.syncOnce()
   edge = { relayId: 'backup', generation: 2 }
   await manager.syncOnce()
@@ -78,9 +80,9 @@ test('HostedPwaManager + CSR: builds valid ECDSA PKCS#10 CSR, authenticates via 
   const { generatePeerIdentity } = await import(CRYPTO_URL)
 
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-mgr-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  t.after(() => rmTempDirSync(home))
   const certTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-cert-'))
-  t.after(() => fs.rmSync(certTemp, { recursive: true, force: true }))
+  t.after(() => rmTempDirSync(certTemp))
   const identity = generatePeerIdentity()
   const networkId = '1122334455667788aabbccddeeff0011'
   const routeId = 'abcdef0123456789'
@@ -259,9 +261,9 @@ test('C-P1-2: HostedPwaManager clears local hosted route on network switch befor
   const { generatePeerIdentity } = await import(CRYPTO_URL)
 
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-switch-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  t.after(() => rmTempDirSync(home))
   const certTemp = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-switch-cert-'))
-  t.after(() => fs.rmSync(certTemp, { recursive: true, force: true }))
+  t.after(() => rmTempDirSync(certTemp))
   const identity = generatePeerIdentity()
   const routesByNet = {
     'net-1': { routeId: 'route-1111', fqdn: 'd-route-1111.example.test', certPem: makeTestCert(certTemp, 'd-route-1111.example.test') },
@@ -418,8 +420,9 @@ test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-
     ...Array.from({ length: 15 }, (_, i) => `stun:cap${i}.example.test:3478`),
   ]
 
+  const cleanup = createCleanupStack(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-hosted-ice-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  cleanup.rmTempDir(home)
   const reloadCalls = []
   let withIce = true
   const fetchImpl = async (url, init) => {
@@ -471,7 +474,7 @@ test('HostedPwaManager validates multi-edge iceServers, forwards them in reload-
     getHostedSecret: () => 'sec',
     fetchImpl,
   })
-  t.after(() => manager.stop())
+  cleanup.add(() => manager.stop())
   const first = await manager.syncOnce()
   assert.deepEqual(first.stunServers, validStunServers)
   assert.deepEqual(first.iceServers, [

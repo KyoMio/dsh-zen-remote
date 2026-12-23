@@ -21,10 +21,11 @@ import {
   writeReleaseState,
 } from '../dist/update/update-manager.js';
 import { UPDATE_RESTART_EXIT_CODE, runBootstrapSupervisor } from '../dist/bootstrap.js';
+import { rmTempDirSync } from './helpers/cleanup.mjs';
 
 const TMP_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-update-test-'));
 after(() => {
-  fs.rmSync(TMP_ROOT, { recursive: true, force: true });
+  rmTempDirSync(TMP_ROOT);
 });
 
 let dirSeq = 0;

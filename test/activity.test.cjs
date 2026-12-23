@@ -14,6 +14,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const ACTIVITY_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'activity.js')).href
 const STORE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'share-store.js')).href
@@ -46,7 +47,7 @@ function makeClock(start) {
 /** Fresh persistence file in its own temp dir, removed when the test ends. */
 function tempFile(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-activity-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  t.after(() => rmTempDirSync(dir))
   return path.join(dir, 'shared-sessions.json')
 }
 

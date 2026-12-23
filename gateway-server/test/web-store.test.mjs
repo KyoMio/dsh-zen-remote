@@ -11,6 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import { patchGlobals, withGlobalProps } from './helpers/cleanup.mjs';
 
 import {
   LOCALES,
@@ -3372,16 +3373,12 @@ describe('UX invariants: on-demand short-lived invite & hidden user-group/speed-
       onDismissError: () => {},
     });
 
-    const prevWindow = globalThis.window;
-    globalThis.window = { location: { search: '' } };
     let loginHtml;
     let signupHtml;
-    try {
+    withGlobalProps({ window: { location: { search: '' } } }, () => {
       loginHtml = renderToStaticMarkup(React.createElement(LoginView, makeLoginProps('login')));
       signupHtml = renderToStaticMarkup(React.createElement(LoginView, makeLoginProps('signup')));
-    } finally {
-      globalThis.window = prevWindow;
-    }
+    });
     const loginCheck = assertNoDanglingAriaControlsHtml(loginHtml, 'LoginView login mode');
     assert.deepEqual(loginCheck.controls, ['login-panel-login']);
     assert.ok(loginHtml.includes('id="login-panel-login"'));
@@ -3464,8 +3461,6 @@ describe('UX invariants: on-demand short-lived invite & hidden user-group/speed-
     // 3. TopBar runtime keyboard behavior: ArrowDown/ArrowUp/Home/End (skipping disabled), Escape, Tab/Shift+Tab.
     // The hook stub executes effect callbacks so the open-menu initial focus effect (and every
     // close path) is exercised for real instead of being swallowed.
-    const prevDocument = globalThis.document;
-    const prevHTMLElement = globalThis.HTMLElement;
     class FakeHTMLElement {
       constructor(name, disabled = false) {
         this.name = name;
@@ -3615,7 +3610,10 @@ describe('UX invariants: on-demand short-lived invite & hidden user-group/speed-
       return view;
     };
 
-    globalThis.HTMLElement = FakeHTMLElement;
+    const restoreGlobals = patchGlobals({
+      document: undefined,
+      HTMLElement: FakeHTMLElement,
+    });
     try {
       // 3a. Keyboard open runs the real initial focus effect: focus lands on the first enabled item.
       {
@@ -3697,8 +3695,7 @@ describe('UX invariants: on-demand short-lived invite & hidden user-group/speed-
         assert.equal(globalThis.document.activeElement, triggerEl, 'Escape restores focus to trigger');
       }
     } finally {
-      globalThis.document = prevDocument;
-      globalThis.HTMLElement = prevHTMLElement;
+      restoreGlobals();
     }
   });
 });

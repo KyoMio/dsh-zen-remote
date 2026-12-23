@@ -18,6 +18,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const ARGS_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'args.js')).href
 const I18N_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'i18n.js')).href
@@ -32,7 +33,7 @@ function makeHome(tag) {
 }
 
 function cleanup(home) {
-  try { fs.rmSync(home, { recursive: true, force: true }) } catch { /* best effort */ }
+  try { rmTempDirSync(home) } catch { /* best effort */ }
 }
 
 function captureStdout() {

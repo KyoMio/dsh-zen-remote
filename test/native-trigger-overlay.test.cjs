@@ -37,6 +37,7 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
+const { patchGlobals } = require('./helpers/cleanup.cjs')
 
 const ROOT = join(__dirname, '..')
 const TAKEN = 'data-zen-overlay'
@@ -648,29 +649,9 @@ test('legacy trigger helper excludes utilities-slot and context-menu triggers', 
 })
 
 function bootSessionPanelBridge() {
-  const saved = {
-    setTimeout: globalThis.setTimeout,
-    clearTimeout: globalThis.clearTimeout,
-    MutationObserver: globalThis.MutationObserver,
-    document: globalThis.document,
-  }
   const timers = []
   let nextTimer = 1
-  globalThis.setTimeout = (cb, ms) => {
-    const id = nextTimer++
-    timers.push({ id, cb, ms, cleared: false })
-    return id
-  }
-  globalThis.clearTimeout = (id) => {
-    const timer = timers.find((entry) => entry.id === id)
-    if (timer) timer.cleared = true
-  }
   const observers = []
-  globalThis.MutationObserver = class {
-    constructor(cb) { this.cb = cb; this.observed = false; this.disconnected = false; observers.push(this) }
-    observe() { this.observed = true }
-    disconnect() { this.disconnected = true; this.observed = false }
-  }
   const body = makeEl('body')
   const phase = makeEl('div', { 'data-phase': 'active' }, body)
   const slot = makeEl('div', { 'data-slot': 'conversation.header' }, phase)
@@ -719,7 +700,23 @@ function bootSessionPanelBridge() {
       return [...walk(body)].filter((node) => matches(selector, node))
     },
   }
-  globalThis.document = doc
+  const restoreGlobals = patchGlobals({
+    setTimeout: (cb, ms) => {
+      const id = nextTimer++
+      timers.push({ id, cb, ms, cleared: false })
+      return id
+    },
+    clearTimeout: (id) => {
+      const timer = timers.find((entry) => entry.id === id)
+      if (timer) timer.cleared = true
+    },
+    MutationObserver: class {
+      constructor(cb) { this.cb = cb; this.observed = false; this.disconnected = false; observers.push(this) }
+      observe() { this.observed = true }
+      disconnect() { this.disconnected = true; this.observed = false }
+    },
+    document: doc,
+  })
   const notify = () => {
     for (const observer of observers) {
       if (observer.observed && !observer.disconnected) observer.cb([])
@@ -743,11 +740,7 @@ function bootSessionPanelBridge() {
     runTimer,
     sections: () => sections,
     cleanup() {
-      globalThis.setTimeout = saved.setTimeout
-      globalThis.clearTimeout = saved.clearTimeout
-      globalThis.MutationObserver = saved.MutationObserver
-      if (saved.document === undefined) delete globalThis.document
-      else globalThis.document = saved.document
+      restoreGlobals()
     },
   }
 }

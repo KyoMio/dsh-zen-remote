@@ -15,6 +15,7 @@ import {
 import { RelayUsageMeter } from '../dist/peer-hub/relay-usage-meter.js';
 import { UdpStunService } from '../dist/peer-hub/udp-stun.js';
 import { SqliteStore } from '../dist/store/sqlite-store.js';
+import { rmTempDirSync } from './helpers/cleanup.mjs';
 
 function makeStunBindingRequest(txId) {
   const buf = Buffer.alloc(20);
@@ -78,7 +79,7 @@ test('RelayUsageMeter survives transient write errors and trips broken only at t
   } finally {
     observer.close();
     await meter.close().catch(() => {});
-    fs.rmSync(dir, { recursive: true, force: true });
+    rmTempDirSync(dir);
   }
 });
 
@@ -133,7 +134,7 @@ test('SqliteStore.clearEmailOtp clears unconsumed rows so delivery failures do n
     assert.equal(reissued.email, email);
   } finally {
     await store.close();
-    fs.rmSync(dir, { recursive: true, force: true });
+    rmTempDirSync(dir);
   }
 });
 

@@ -14,6 +14,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { rmTempDirSync } from './helpers/cleanup.mjs';
 
 import { createApiRequestHandler, createGatewayApiServer } from '../dist/server.js';
 import { TlsManager } from '../dist/tls/tls-manager.js';
@@ -2682,33 +2683,36 @@ describe('GC-6b GET/PATCH /admin/settings：扩展设置、SMTP 保存与热更�
 
 function generateTlsTestCert({ cn = 'tls-api.test.local', san = 'DNS:tls-api.test.local,IP:127.0.0.1', days = 30, passphrase } = {}) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-rest-tls-cert-'));
-  const confPath = path.join(work, 'ext.cnf');
-  const keyPath = path.join(work, 'key.pem');
-  const certPath = path.join(work, 'cert.pem');
-  fs.writeFileSync(
-    confPath,
-    `[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n[dn]\nCN=${cn}\n[v3]\nsubjectAltName=${san}\n`,
-  );
-  if (passphrase !== undefined) {
-    execFileSync('openssl', ['genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048', '-aes-256-cbc', '-pass', `pass:${passphrase}`, '-out', keyPath], {
-      stdio: 'ignore',
-    });
-    execFileSync(
-      'openssl',
-      ['req', '-x509', '-new', '-key', keyPath, '-passin', `pass:${passphrase}`, '-days', String(days), '-sha256', '-config', confPath, '-out', certPath],
-      { stdio: 'ignore' },
+  try {
+    const confPath = path.join(work, 'ext.cnf');
+    const keyPath = path.join(work, 'key.pem');
+    const certPath = path.join(work, 'cert.pem');
+    fs.writeFileSync(
+      confPath,
+      `[req]\ndistinguished_name=dn\nx509_extensions=v3\nprompt=no\n[dn]\nCN=${cn}\n[v3]\nsubjectAltName=${san}\n`,
     );
-  } else {
-    execFileSync(
-      'openssl',
-      ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', String(days), '-sha256', '-config', confPath, '-keyout', keyPath, '-out', certPath],
-      { stdio: 'ignore' },
-    );
+    if (passphrase !== undefined) {
+      execFileSync('openssl', ['genpkey', '-algorithm', 'RSA', '-pkeyopt', 'rsa_keygen_bits:2048', '-aes-256-cbc', '-pass', `pass:${passphrase}`, '-out', keyPath], {
+        stdio: 'ignore',
+      });
+      execFileSync(
+        'openssl',
+        ['req', '-x509', '-new', '-key', keyPath, '-passin', `pass:${passphrase}`, '-days', String(days), '-sha256', '-config', confPath, '-out', certPath],
+        { stdio: 'ignore' },
+      );
+    } else {
+      execFileSync(
+        'openssl',
+        ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', String(days), '-sha256', '-config', confPath, '-keyout', keyPath, '-out', certPath],
+        { stdio: 'ignore' },
+      );
+    }
+    const certPem = fs.readFileSync(certPath, 'utf8');
+    const keyPem = fs.readFileSync(keyPath, 'utf8');
+    return { certPem, keyPem };
+  } finally {
+    rmTempDirSync(work);
   }
-  const certPem = fs.readFileSync(certPath, 'utf8');
-  const keyPem = fs.readFileSync(keyPath, 'utf8');
-  fs.rmSync(work, { recursive: true, force: true });
-  return { certPem, keyPem };
 }
 
 function invokeSyntheticNativeTlsRequest(handler, { method, urlPath, host = 'direct-tls.example:19393', cookie, bodyObj } = {}) {
@@ -2966,7 +2970,7 @@ describe('GT-3: 原生 TLS 管理接口（/api/v1/admin/tls*）与 HTTPS 请求�
       });
       manager.close();
       store.close();
-      fs.rmSync(certDir, { recursive: true, force: true });
+      rmTempDirSync(certDir);
     }
   });
 });

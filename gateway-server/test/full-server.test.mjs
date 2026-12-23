@@ -31,11 +31,12 @@ import {
   makeTmpDir,
   reserveUdpPort,
 } from './helpers/fixtures.mjs';
+import { rmTempDirSync } from './helpers/cleanup.mjs';
 
 const DATA_ROOT = makeTmpDir('zr-full-server-data-');
 
 after(() => {
-  fs.rmSync(DATA_ROOT, { recursive: true, force: true });
+  rmTempDirSync(DATA_ROOT);
 });
 const CSP_EXPECTED =
   "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
@@ -47,7 +48,7 @@ let dataDirSeq = 0;
 function makeDataDir() {
   dataDirSeq += 1;
   const dataDir = path.join(DATA_ROOT, `run-${process.pid}-${dataDirSeq}`);
-  fs.rmSync(dataDir, { recursive: true, force: true });
+  rmTempDirSync(dataDir);
   return dataDir;
 }
 

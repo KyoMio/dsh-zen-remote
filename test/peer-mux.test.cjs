@@ -13,6 +13,7 @@ const { generatePeerIdentity, generateEphemeralX25519, buildPeerHandshakeEnvelop
 const { encodeFrameHeader, packEncryptedFrame, PeerFrameType, PEER_FRAME_MAGIC, PEER_FRAME_VERSION } = require('../lib/peer/wire.js')
 const { createRelayHandler } = require('../lib/relay-server.js')
 const { createShareStore } = require('../lib/share-store.js')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const NETWORK_ID = '0123456789abcdef'
 const immediate = () => new Promise((resolve) => setImmediate(resolve))
@@ -80,7 +81,7 @@ async function responseWithin(promise) {
 for (const method of ['follow', 'control']) {
   test(`peer ${method}: large opening frame does not block later events`, { timeout: 5000 }, async (t) => {
     const home = mkdtempSync(join(tmpdir(), 'zr-backpressure-'))
-    t.after(() => rmSync(home, { recursive: true, force: true }))
+    t.after(() => rmTempDirSync(home))
     const store = createShareStore({ file: join(home, 'shares.json'), idleHours: 48 })
     store.share('session-test')
     const padding = 'x'.repeat(200000)

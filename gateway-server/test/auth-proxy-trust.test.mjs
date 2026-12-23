@@ -55,6 +55,7 @@ import {
   TENANT_PASSWORD,
   waitFor,
 } from './helpers/fixtures.mjs';
+import { rmTempDirSync } from './helpers/cleanup.mjs';
 
 const MASTER_KEY = deriveMasterKeyFromSecret('auth-proxy-trust-test');
 const HOST = '127.0.0.1';
@@ -1037,8 +1038,8 @@ describe('PWA/upgrade per-instance trusted proxy isolation', () => {
       if (gwB !== null) await gwB.close().catch(() => {});
       if (peer !== null) await peer.close().catch(() => {});
       await gwA.close().catch(() => {});
-      fs.rmSync(dirA, { recursive: true, force: true });
-      fs.rmSync(dirB, { recursive: true, force: true });
+      rmTempDirSync(dirA);
+      rmTempDirSync(dirB);
     }
   });
 });

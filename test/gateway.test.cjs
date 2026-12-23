@@ -14,6 +14,7 @@ const os = require('node:os')
 const fs = require('node:fs')
 const path = require('node:path')
 const { startMockTarget, startMockAuthTarget, startGateway, startGatewayAt, request, stopAll, pairDevice, lanGateChildEnvFromRow, REMOTE_HEADERS } = require('./util.cjs')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const VIEWPORT_RE = /<meta[^>]*name=["']?viewport["']?[^>]*>/gi
 const DSH_VIEWPORT = '<meta name="viewport" content="width=device-width, initial-scale=1" />'
@@ -520,7 +521,7 @@ test('gateway: forced gzip failure on plugin-delta returns an error while option
   })
   t.after(async () => {
     await stopAll(null, gw.child)
-    try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
+    try { rmTempDirSync(tmpDir) } catch {}
   })
   const port = await gw.ready
   const paired = await pairDevice(port, 'gzip-fail-phone')
@@ -1254,7 +1255,7 @@ test('GW-5: a proxy signature from an untrusted socket is recorded as lastForwar
     assert.strictEqual(final.lastForwardedSource.ip, lan, 'the last detection survives headerless traffic')
   } finally {
     await stopAll(target, gw.child)
-    try { fs.rmSync(home, { recursive: true, force: true }) } catch {}
+    try { rmTempDirSync(home) } catch {}
   }
 })
 
@@ -1513,7 +1514,7 @@ test('WebPush SSRF: rejects non-public endpoints at subscribe time and fails clo
   } finally {
     await stopAll(target, gw && gw.child)
     if (probeServer.listening) await new Promise((r) => probeServer.close(r))
-    fs.rmSync(home, { recursive: true, force: true })
+    rmTempDirSync(home)
   }
 })
 
@@ -2819,7 +2820,7 @@ test('webview escape page over HTTP/2 uses :authority and strict security header
   })
   t.after(async () => {
     await stopAll(null, gw.child)
-    fs.rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
   })
   const port = await gw.ready
   let hostedPort = null
@@ -3659,7 +3660,7 @@ test('KMN-25: setVapidDetails failure keeps the previous VAPID slots and status 
     assert.equal((await statusOf()).vapidSubject, 'mailto:recovered@example.test')
   } finally {
     await stopAll(target, gw.child)
-    fs.rmSync(preloadDir, { recursive: true, force: true })
+    rmTempDirSync(preloadDir)
   }
 })
 
@@ -4464,7 +4465,7 @@ test('KMN-26: reload-cert VAPID clear/update failure returns 500 and rolls back 
     assert.equal(status.vapidSubject, 'mailto:ok-hosted@example.test')
   } finally {
     await stopAll(target, gw.child)
-    fs.rmSync(preloadDir, { recursive: true, force: true })
+    rmTempDirSync(preloadDir)
   }
 })
 
@@ -5588,7 +5589,7 @@ test('gateway: launch ETag changes when only the injected apple-touch-icon link 
   } finally {
     if (oldGw) await stopAll(null, oldGw.child)
     await stopAll(target, gw.child)
-    fs.rmSync(oldDir, { recursive: true, force: true })
+    rmTempDirSync(oldDir)
   }
 })
 
@@ -6582,7 +6583,7 @@ test('gateway: live hooked child performs zero post-startup pwa disk reads and g
   })
   t.after(async () => {
     await stopAll(target, gw.child)
-    try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
+    try { rmTempDirSync(tmpDir) } catch {}
   })
   const port = await gw.ready
 
@@ -6675,7 +6676,7 @@ test('gateway: PWA asset cache loads real directory and symlink alias and termin
   let gw = null
   t.after(async () => {
     if (gw) await stopAll(null, gw)
-    try { fs.rmSync(tmpDir, { recursive: true, force: true }) } catch {}
+    try { rmTempDirSync(tmpDir) } catch {}
   })
   const pkgDir = path.join(tmpDir, 'pkg')
   const pwaDir = path.join(pkgDir, 'pwa')

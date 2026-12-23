@@ -21,6 +21,7 @@ const { pathToFileURL } = require('node:url')
 const { request } = require('./util.cjs')
 const fs = require('node:fs')
 const os = require('node:os')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const WIZARD_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'wizard', 'routes.js')).href
 const ADMIN_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'admin-routes.js')).href
@@ -533,7 +534,7 @@ function tokenStoreFixture() {
       cfTokenConfigured: () => { try { return fs.readFileSync(file, 'utf8').trim() !== '' } catch { return false } },
       writeTunnelToken: (token) => { tunnelWritten = token },
     },
-    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+    cleanup: () => rmTempDirSync(dir),
   }
 }
 
@@ -884,6 +885,6 @@ test('the wizard effect disposal stops the managed Caddy before unregistering', 
       else process.env.DSH_HOME = savedHome
     }
   } finally {
-    fs.rmSync(home, { recursive: true, force: true })
+    rmTempDirSync(home)
   }
 })

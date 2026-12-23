@@ -18,6 +18,7 @@ const os = require('node:os')
 const http = require('node:http')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const ARGS_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'args.js')).href
 const I18N_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'i18n.js')).href
@@ -52,7 +53,7 @@ const ROUTES = {
 const SCRATCH_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'zp-'))
 process.on('exit', () => {
   try {
-    fs.rmSync(SCRATCH_ROOT, { recursive: true, force: true })
+    rmTempDirSync(SCRATCH_ROOT)
   } catch { /* best effort */ }
 })
 
@@ -66,7 +67,7 @@ function makeHome(_tag) {
 }
 
 function cleanup(home) {
-  try { fs.rmSync(home, { recursive: true, force: true }) } catch { /* best effort */ }
+  try { rmTempDirSync(home) } catch { /* best effort */ }
 }
 
 function captureStdout() {

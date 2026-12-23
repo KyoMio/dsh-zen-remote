@@ -18,6 +18,7 @@ const zlib = require('node:zlib')
 const { createHash } = require('node:crypto')
 const { pathToFileURL } = require('node:url')
 const { startResetServer } = require('./util.cjs')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const load = (rel) => import(pathToFileURL(path.join(__dirname, '..', 'lib', 'wizard', rel)).href)
 
@@ -50,7 +51,7 @@ before(async () => {
 })
 
 after(() => new Promise((resolve) => {
-  fs.rmSync(home, { recursive: true, force: true })
+  rmTempDirSync(home)
   server.close(resolve)
 }))
 

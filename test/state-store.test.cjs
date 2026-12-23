@@ -16,6 +16,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { syncBuiltinESMExports } = require('node:module')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const MODULE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'state-store.js')).href
 
@@ -80,7 +81,7 @@ test.before(async () => {
 /** Fresh temp dir, removed when the test ends; the state file path inside. */
 function tempStateFile(t, name = 'zen-remote-state.json') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-state-store-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  t.after(() => rmTempDirSync(dir))
   return path.join(dir, name)
 }
 
@@ -156,7 +157,7 @@ test('readStateFile salvages a legal serverId out of an odd-shaped file instead 
 test('ensureStateMigrated moves serverId and sessions in and deletes the legacy files', (t) => {
   const { ensureStateMigrated, readStateFile } = mod
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-state-migrate-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  t.after(() => rmTempDirSync(dir))
   const stateFile = path.join(dir, 'zen-remote-state.json')
   fs.writeFileSync(path.join(dir, 'zen-remote-server.json'), JSON.stringify({ serverId: '1234abcd' }))
   fs.writeFileSync(
@@ -194,7 +195,7 @@ test('ensureStateMigrated moves serverId and sessions in and deletes the legacy 
 test('ensureStateMigrated seeds servers[0] from the legacy row client; non-empty servers are never re-migrated', (t) => {
   const { ensureStateMigrated, listPairedServers } = mod
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-state-legacy-client-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  t.after(() => rmTempDirSync(dir))
 
   ensureStateMigrated(dir, { serverUrl: 'http://192.168.1.10:3088/', deviceToken: 'tok-1' })
   const servers = listPairedServers(path.join(dir, 'zen-remote-state.json'))
@@ -210,7 +211,7 @@ test('ensureStateMigrated seeds servers[0] from the legacy row client; non-empty
   assert.equal(after[0].token, 'tok-1')
 
   const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-state-legacy-empty-'))
-  t.after(() => fs.rmSync(empty, { recursive: true, force: true }))
+  t.after(() => rmTempDirSync(empty))
   ensureStateMigrated(empty, { serverUrl: 'not a url', deviceToken: 'tok' })
   ensureStateMigrated(empty, { serverUrl: 'http://10.0.0.5:3088', deviceToken: '' })
   assert.deepEqual(listPairedServers(path.join(empty, 'zen-remote-state.json')), [])

@@ -24,9 +24,10 @@ const { Readable } = require('node:stream')
 const { pathToFileURL } = require('node:url')
 const { request } = require('./util.cjs')
 const { waitFor } = require('./helpers/plugin-bridge-harness.cjs')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-tunnel-'))
-process.on('exit', () => { try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch { /* best effort */ } })
+process.on('exit', () => { try { rmTempDirSync(ROOT) } catch { /* best effort */ } })
 
 const DECL = {
   plugin: 'ws-panel',

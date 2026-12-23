@@ -19,6 +19,7 @@ import {
   runTestFiles,
   selectRunnerFiles,
 } from '../scripts/run-tests.mjs'
+import { rmTempDirSync } from './helpers/cleanup.cjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const runnerPath = join(repoRoot, 'scripts', 'run-tests.mjs')
@@ -26,7 +27,7 @@ const runnerPath = join(repoRoot, 'scripts', 'run-tests.mjs')
 function makeTempDir(t) {
   const dir = mkdtempSync(join(os.tmpdir(), 'zr-run-tests-'))
   t.after(() => {
-    rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
   })
   return dir
 }

@@ -9,6 +9,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { spawn } = require('node:child_process')
 const { pathToFileURL } = require('node:url')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const GATEWAY = path.join(__dirname, '..', 'lan-gate-server.cjs')
 
@@ -375,7 +376,7 @@ function stopAll(target, child, opts) {
     const done = () => { if (--n === 0) resolve() }
     const cleanupHome = () => {
       if (child && child._zrHome && !(opts && opts.keepHome)) {
-        try { fs.rmSync(child._zrHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) } catch (e) {}
+        try { rmTempDirSync(child._zrHome) } catch (e) {}
       }
       done()
     }

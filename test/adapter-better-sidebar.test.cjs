@@ -23,12 +23,13 @@ const http = require('node:http')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { waitFor } = require('./helpers/plugin-bridge-harness.cjs')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 /** Scratch space for the server-side share store — OUTSIDE the repository
  * (a store file in the repo root once landed in the commit staging by
  * accident; PB-13 fix). */
 const TMP_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-bs-'))
-process.on('exit', () => { try { fs.rmSync(TMP_ROOT, { recursive: true, force: true }) } catch { /* best effort */ } })
+process.on('exit', () => { try { rmTempDirSync(TMP_ROOT) } catch { /* best effort */ } })
 
 const importLib = async (name) => import(pathToFileURL(path.join(__dirname, '..', 'lib', name)).href)
 

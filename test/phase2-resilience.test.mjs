@@ -16,6 +16,7 @@ import { parseInviteUri } from '../lib/peer/invite.js'
 import { writeStateFile } from '../lib/state-store.js'
 import { createCloudflaredManager } from '../lib/wizard/cloudflared.js'
 import { binaryInstallPath } from '../lib/wizard/binary.js'
+import { rmTempDirSync } from './helpers/cleanup.cjs'
 
 const SW_SOURCE = fs.readFileSync(new URL('../pwa/sw.js', import.meta.url), 'utf8')
 const ORIGIN = 'https://remote.example.test'
@@ -80,8 +81,8 @@ test('HostedPwaManager: stop->start resumes, seeds ARI metadata from disk, renew
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-phase2-mgr-'))
   const certDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-phase2-cert-'))
   t.after(() => {
-    fs.rmSync(home, { recursive: true, force: true })
-    fs.rmSync(certDir, { recursive: true, force: true })
+    rmTempDirSync(home)
+    rmTempDirSync(certDir)
   })
 
   const fqdn = 'd-phase2.example.test'
@@ -516,7 +517,7 @@ test('debug-report, state-store, and invite :443 normalization preserve security
     assert.equal(parsed?.httpOrigin, 'https://gw.example.test')
     assert.equal(parsed?.wsUrl, 'wss://gw.example.test')
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
   }
 })
 
@@ -549,6 +550,6 @@ test('cloudflared autoRestart supervises crashes and stops at crash-loop thresho
     assert.equal(crashLoopMsg, '')
   } finally {
     manager.stop()
-    fs.rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
   }
 })

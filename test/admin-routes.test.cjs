@@ -21,6 +21,7 @@ const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { syncBuiltinESMExports } = require('node:module')
 const { request, startResetServer } = require('./util.cjs')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const ADMIN_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'admin-routes.js')).href
 const INDEX_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href
@@ -150,9 +151,9 @@ test.before(async (t) => {
         if (server) await new Promise((resolve) => server.close(resolve))
       }
     } finally {
-      for (const dir of shareTempDirs) fs.rmSync(dir, { recursive: true, force: true })
+      for (const dir of shareTempDirs) rmTempDirSync(dir)
       shareTempDirs.clear()
-      if (adminHome) fs.rmSync(adminHome, { recursive: true, force: true })
+      if (adminHome) rmTempDirSync(adminHome)
       if (savedDshHome === undefined) delete process.env.DSH_HOME
       else process.env.DSH_HOME = savedDshHome
     }
@@ -618,7 +619,7 @@ function makeShareParts(overrides = {}) {
     get maxInFlightProjections() { return maxInFlightProjections },
     cleanup() {
       shareTempDirs.delete(home)
-      fs.rmSync(home, { recursive: true, force: true })
+      rmTempDirSync(home)
     },
   }
 }
@@ -1809,7 +1810,7 @@ test('KMN-39: index auto-fills the OAuth account email via hot IPC, never overwr
     else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
     if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
     else process.env.ZR_TELEMETRY = previousTelemetryEnv
-    fs.rmSync(home, { recursive: true, force: true })
+    rmTempDirSync(home)
   })
 
   fs.writeFileSync(path.join(home, 'zen-remote-state.json'), JSON.stringify({
@@ -2072,7 +2073,7 @@ test('KMN-39 M22: stale profile responses are discarded after manual config or p
     else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
     if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
     else process.env.ZR_TELEMETRY = previousTelemetryEnv
-    fs.rmSync(home, { recursive: true, force: true })
+    rmTempDirSync(home)
   })
   writeOAuthRecord(home, mockPort, 'A'.repeat(43))
   const row = { role: 'host', port: mockPort, vapidSubject: 'mailto:admin@localhost' }
@@ -2166,7 +2167,7 @@ test('KMN-39 M23: hot IPC does not follow redirects or trust invalid response bo
     else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
     if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
     else process.env.ZR_TELEMETRY = previousTelemetryEnv
-    fs.rmSync(home, { recursive: true, force: true })
+    rmTempDirSync(home)
   })
   writeOAuthRecord(home, mockPort, 'A'.repeat(43))
   index.apply(first.ctx, { role: 'host', port: mockPort })
@@ -2271,7 +2272,7 @@ test('KMN-39 M26: clearOAuth retries until confirmed and clears old contacts on 
     else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
     if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
     else process.env.ZR_TELEMETRY = previousTelemetryEnv
-    fs.rmSync(home, { recursive: true, force: true })
+    rmTempDirSync(home)
   })
   writeOAuthRecord(home, mockPort, 'A'.repeat(43))
   const row = { role: 'host', port: mockPort, vapidSubject: 'mailto:admin@localhost' }
@@ -2388,7 +2389,7 @@ test('KMN-39 M26: logout during an in-flight OAuth write still converges with cl
     else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
     if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
     else process.env.ZR_TELEMETRY = previousTelemetryEnv
-    fs.rmSync(home, { recursive: true, force: true })
+    rmTempDirSync(home)
   })
   writeOAuthRecord(home, mockPort, 'A'.repeat(43))
   index.apply(first.ctx, { role: 'host', port: mockPort })
@@ -2486,7 +2487,7 @@ test('KMN-39 M26: a failed clearOAuth stops the serial retry chain until the nex
     else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
     if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
     else process.env.ZR_TELEMETRY = previousTelemetryEnv
-    fs.rmSync(home, { recursive: true, force: true })
+    rmTempDirSync(home)
   })
   writeOAuthRecord(home, mockPort, 'A'.repeat(43))
   index.apply(first.ctx, { role: 'host', port: mockPort, vapidSubject: 'mailto:admin@localhost' })

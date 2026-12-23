@@ -7,6 +7,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { startResetServer } = require('./util.cjs')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const load = (rel) => import(pathToFileURL(path.join(__dirname, '..', 'lib', 'wizard', rel)).href)
 
@@ -66,7 +67,7 @@ before(async () => {
 
 after(async () => {
   await new Promise((resolve) => server.close(resolve))
-  fs.rmSync(home, { recursive: true, force: true })
+  rmTempDirSync(home)
 })
 
 const api = (overrides = {}) => cloudflare.createCloudflareApi({

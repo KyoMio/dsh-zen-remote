@@ -5,12 +5,13 @@ const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { rmTempDirSync } = require('./cleanup.cjs')
 
 const createdTmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-intercept-'))
 const prevDshHome = process.env.DSH_HOME
 process.env.DSH_HOME = createdTmpHome
 process.on('exit', () => {
-  try { fs.rmSync(createdTmpHome, { recursive: true, force: true }) } catch {}
+  try { rmTempDirSync(createdTmpHome) } catch {}
   if (process.env.DSH_HOME === createdTmpHome) {
     if (prevDshHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prevDshHome

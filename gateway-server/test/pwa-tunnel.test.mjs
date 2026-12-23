@@ -49,10 +49,11 @@ import { PwaGrantStore } from '../dist/pwa-tunnel/grants.js';
 import { qrMatrix, qrPngDataUrl } from '../dist/web/qr-svg.js';
 import { LOCALES } from '../dist/web/i18n/locales.js';
 import { makeTmpDir, reserveUdpPort, waitFor } from './helpers/fixtures.mjs';
+import { rmTempDirSync } from './helpers/cleanup.mjs';
 
 const TMP_ROOT = makeTmpDir('zr-pwa-tunnel-test-');
 after(() => {
-  fs.rmSync(TMP_ROOT, { recursive: true, force: true });
+  rmTempDirSync(TMP_ROOT);
 });
 
 function generateSanCert({ cn, san }) {
@@ -2998,7 +2999,7 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
       assert.deepEqual(assign2.json.data.iceServers, expectedIceServers);
     } finally {
       await gw.close();
-      fs.rmSync(dataDir, { recursive: true, force: true });
+      rmTempDirSync(dataDir);
     }
   });
 

@@ -14,6 +14,7 @@ const tls = require('node:tls')
 const { pathToFileURL } = require('node:url')
 const vm = require('node:vm')
 const { request, startGateway } = require('./util.cjs')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const DIRECT_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'direct-bridge.js')).href
 const GUIDANCE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'guidance.js')).href
@@ -483,8 +484,8 @@ test('/pwa/direct/signal over lan-gate-server enforces web role auth and passes 
     try { gw.child.kill('SIGTERM') } catch {}
     await new Promise((r) => gw.child.exitCode !== null ? r() : gw.child.once('exit', r))
     upstream.close()
-    fs.rmSync(dir, { recursive: true, force: true })
-    fs.rmSync(gw.home, { recursive: true, force: true })
+    rmTempDirSync(dir)
+    rmTempDirSync(gw.home)
   }
 })
 
@@ -1274,8 +1275,8 @@ test('/pwa/direct/signal refreshes stale dsh-auth-* cookie via UPSTREAM_TOKEN be
     try { gw.child.kill('SIGTERM') } catch {}
     await new Promise((r) => gw.child.exitCode !== null ? r() : gw.child.once('exit', r))
     upstream.close()
-    fs.rmSync(dir, { recursive: true, force: true })
-    fs.rmSync(gw.home, { recursive: true, force: true })
+    rmTempDirSync(dir)
+    rmTempDirSync(gw.home)
   }
 })
 
@@ -1748,7 +1749,7 @@ test('KMN-41/M16 index wiring: HostedDirectBridge gets getIceServers and /pwa/di
     for (const stop of effects) stop()
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
-    fs.rmSync(home, { recursive: true, force: true })
+    rmTempDirSync(home)
   })
   index.apply(ctx, { role: 'peer' })
   const route = routes.find((r) => r.path === '/_dsh/zen-remote/hosted')

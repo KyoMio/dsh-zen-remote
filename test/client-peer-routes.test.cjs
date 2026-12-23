@@ -7,6 +7,7 @@ const http = require('node:http')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { request } = require('./util.cjs')
+const { createCleanupStack, rmTempDirSync } = require('./helpers/cleanup.cjs')
 const { RelayError, relayCredentialsDigest } = require('../lib/relay-client.js')
 const { toVirtual } = require('../lib/virtual-id.js')
 const {
@@ -381,10 +382,9 @@ async function settlePool(rounds = 6) {
 }
 
 test('PC-11a-fix1 status: a real pool drives both routes to the same capacity facts', async (t) => {
+  const cleanup = createCleanupStack(t)
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zr-pc11a-'))
-  t.after(() => {
-    try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* already gone */ }
-  })
+  cleanup.rmTempDir(dir)
 
   const poolMod = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'relay-pool.js')).href)
   const env = new Map([['http://10.7.0.1:3088|tok-real', { serverId: 'real0001', serverName: '书房' }]])
@@ -399,7 +399,7 @@ test('PC-11a-fix1 status: a real pool drives both routes to the same capacity fa
     getMaxServersSource: () => source,
     getPeerNetworkCap: () => gatewayCap,
   })
-  t.after(() => pool.stop())
+  cleanup.add(() => pool.stop())
   const paired = await pool.pair({ serverUrl: 'http://10.7.0.1:3088', token: 'tok-real' })
   assert.equal(paired.ok, true, 'the real pool paired the one server')
   await settlePool()
@@ -470,10 +470,9 @@ test('PC-11a-fix1 status: a real pool drives both routes to the same capacity fa
 // there is deliberately no `synced` field.
 
 test('PC-14a status: a real pool drives the sync facts live over the HTTP route (online ↔ offline/connecting)', async (t) => {
+  const cleanup = createCleanupStack(t)
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zr-pc14a-sync-'))
-  t.after(() => {
-    try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* already gone */ }
-  })
+  cleanup.rmTempDir(dir)
 
   const poolMod = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'relay-pool.js')).href)
   // Handshake answers keyed `url|token` — the virtual mounts' placeholder
@@ -486,7 +485,7 @@ test('PC-14a status: a real pool drives the sync facts live over the HTTP route 
     createClient: makeRealPoolClientFactory(env),
     skipPersistedServers: true,
   })
-  t.after(() => pool.stop())
+  cleanup.add(() => pool.stop())
 
   const { engine } = makePeerEngine({
     status: {
@@ -651,10 +650,9 @@ test('PS-3a status: the 5-count sync object over the engine snapshot and pool cl
 })
 
 test('PC-14a status: only real virtual mounts count — an old client pairing never impersonates a peer', async (t) => {
+  const cleanup = createCleanupStack(t)
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zr-pc14a-imp-'))
-  t.after(() => {
-    try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* already gone */ }
-  })
+  cleanup.rmTempDir(dir)
 
   const poolMod = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'relay-pool.js')).href)
   // A persisted DSH pairing whose handshake reports serverId 'aaaa1111' —
@@ -669,7 +667,7 @@ test('PC-14a status: only real virtual mounts count — an old client pairing ne
     computeOwnFingerprints: () => ({}),
     createClient: makeRealPoolClientFactory(env),
   })
-  t.after(() => pool.stop())
+  cleanup.add(() => pool.stop())
   const paired = await pool.pair({ serverUrl: 'http://10.7.0.9:3088', token: 'tok-old' })
   assert.equal(paired.ok, true)
   const mounted = pool.mountVirtual({ entryId: 'aaaa1111', serverId: 'aaaa1111', serverName: '书房电脑', fetchImpl: async () => { throw new Error('unused') } })
@@ -1361,7 +1359,7 @@ test('PairingOAuthClient persists long-lived tokens across restarts, survives >2
   const { readPairingOAuth, writePairingOAuth } = require('../lib/state-store.js')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-oauth-client-'))
   const file = path.join(dir, 'zen-remote-state.json')
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  t.after(() => rmTempDirSync(dir))
 
   const revoked = []
   const token = 'b'.repeat(43)
@@ -1490,7 +1488,7 @@ test('MF-08: pairing cancel route forwards onlyIfPending and keeps explicit revo
   const { writePairingOAuth, readPairingOAuth } = require('../lib/state-store.js')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-oauth-route-atomic-'))
   const file = path.join(dir, 'zen-remote-state.json')
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  t.after(() => rmTempDirSync(dir))
   const token = 'c'.repeat(43)
   writePairingOAuth(file, { gateway: 'https://gateway.example.net', token, expiresAt: Date.now() + 3_600_000 })
   const revoked = []

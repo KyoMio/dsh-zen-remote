@@ -15,6 +15,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { syncBuiltinESMExports } = require('node:module')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const MODULE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'share-store.js')).href
 
@@ -42,7 +43,7 @@ function makeClock(start) {
 /** Fresh persistence file in its own temp dir, removed when the test ends. */
 function tempFile(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-share-store-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  t.after(() => rmTempDirSync(dir))
   return path.join(dir, 'shared-sessions.json')
 }
 
@@ -334,7 +335,7 @@ test('a write failure does not throw', (t) => {
   // `file` IS an existing directory: rename(file.tmp → file) cannot succeed.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-share-store-dir-'))
   t.after(() => {
-    fs.rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
     // The failed persist leaves its <file>.tmp staging file NEXT to the
     // directory (i.e. here in os.tmpdir()) — sweep it too.
     fs.rmSync(`${dir}.tmp`, { force: true })

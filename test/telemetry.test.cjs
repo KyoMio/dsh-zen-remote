@@ -8,6 +8,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { syncBuiltinESMExports } = require('node:module')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const ROOT = path.join(__dirname, '..')
 const libUrl = (rel) => pathToFileURL(path.join(ROOT, 'lib', rel)).href
@@ -312,7 +313,7 @@ test('default diagnostics run on a fresh install without opening the wizard or m
   })
   t.after(() => {
     tc.stop()
-    fs.rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
   })
   tc.start()
   assert.equal(tc.preview().effectiveEnabled, true)
@@ -411,7 +412,7 @@ test('0-outbound proof: disabled config, dynamic off, restart off, ZR_TELEMETRY=
       restarted.stop()
       assert.equal(restartFetchCount, 0, '0 outbound fetches after restart when disabled')
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true })
+      rmTempDirSync(dir)
     }
   }
 
@@ -455,7 +456,7 @@ test('0-outbound proof: disabled config, dynamic off, restart off, ZR_TELEMETRY=
       assert.equal(preview.effectiveEnabled, false)
       tc.stop()
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true })
+      rmTempDirSync(dir)
     }
   }
 })
@@ -524,7 +525,7 @@ test('monthly UTC installHash rotation, in-memory flowId non-persistence, self-h
 
     tc.stop()
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
   }
 })
 
@@ -630,7 +631,7 @@ test('silent offline drop + 60s..6h exponential backoff without backfill or logR
 
     tc.stop()
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
   }
 })
 
@@ -909,7 +910,7 @@ test('client-routes: x-zen-remote-via 403 wall, remoteStatusOnly reachability, v
   } finally {
     await ipcHandle.close()
     await new Promise((resolve) => server.close(resolve))
-    fs.rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
   }
 })
 
@@ -992,7 +993,7 @@ test('P0 #1: ZR_TELEMETRY_ENDPOINT ignored, 307 cross-origin redirect rejected, 
   } finally {
     await new Promise((resolve) => officialServer.close(resolve))
     await new Promise((resolve) => sinkServer.close(resolve))
-    fs.rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
   }
 })
 
@@ -1117,7 +1118,7 @@ test('P0 #2: opt-out persistence failure leaves prompted=false, returns HTTP 500
     } finally {
       await ipcHandle.close()
       await new Promise((resolve) => server.close(resolve))
-      fs.rmSync(dir, { recursive: true, force: true })
+      rmTempDirSync(dir)
     }
   }
 })
@@ -1238,7 +1239,7 @@ test('P1 #6 & #7: multi-day restart counter attribution, 503 zero-backfill, and 
 
     tc2.stop()
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
   }
 })
 
@@ -1372,7 +1373,7 @@ test('CLI setup counts a fresh run by default, records Caddy and OAuth paths, an
       tc.stop()
     } finally {
       await ipcHandle.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      rmTempDirSync(dir)
     }
   }
 
@@ -1451,7 +1452,7 @@ test('CLI setup counts a fresh run by default, records Caddy and OAuth paths, an
       tc.stop()
     } finally {
       await ipcHandle.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      rmTempDirSync(dir)
     }
   }
 })
@@ -1551,7 +1552,7 @@ test('R2 P0 #2: persistent telemetryOptOut survives config-write failure on alre
       restarted.stop()
     } finally {
       await new Promise((resolve) => server.close(resolve))
-      fs.rmSync(dir, { recursive: true, force: true })
+      rmTempDirSync(dir)
     }
   }
 })
@@ -1667,7 +1668,7 @@ test('CLI setup never displays a diagnostics notice or saves an implicit choice 
         tc.stop()
       } finally {
         await ipcHandle.close()
-        fs.rmSync(dir, { recursive: true, force: true })
+        rmTempDirSync(dir)
       }
     }
   }
@@ -1760,7 +1761,7 @@ test('CLI setup never displays a diagnostics notice or saves an implicit choice 
       tc.stop()
     } finally {
       await ipcHandle.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      rmTempDirSync(dir)
     }
   }
 })
@@ -1853,7 +1854,7 @@ test('R2 P0 #8b: setup --telemetry off works when preview returns 500 and persis
       tc.stop()
     } finally {
       await ipcHandle.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      rmTempDirSync(dir)
     }
   }
 
@@ -1909,7 +1910,7 @@ test('R2 P0 #8b: setup --telemetry off works when preview returns 500 and persis
       tc.stop()
     } finally {
       await ipcHandle.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      rmTempDirSync(dir)
     }
   }
 })
@@ -2036,7 +2037,7 @@ test('R2 P1 #8c: interactive host setup emits role_picked immediately before ing
     tc.stop()
   } finally {
     await ipcHandle.close()
-    fs.rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
   }
 
   // Also verify interactive peer setup emits role_picked(official_oauth) BEFORE pairing network call
@@ -2136,7 +2137,7 @@ test('R2 P1 #8c: interactive host setup emits role_picked immediately before ing
       tc.stop()
     } finally {
       await ipcHandle.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      rmTempDirSync(dir)
     }
   }
 
@@ -2225,7 +2226,7 @@ test('R2 P1 #8c: interactive host setup emits role_picked immediately before ing
       tc.stop()
     } finally {
       await ipcHandle.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      rmTempDirSync(dir)
     }
   }
 })
@@ -2295,7 +2296,7 @@ test('R2 P1 #6: heartbeat persists telemetryLastHeartbeatDay BEFORE enqueuing/se
     assert.equal(outboundCalls, 1, 'same-UTC-day restart must emit at most 1 total heartbeat after write succeeds')
   } finally {
     try { fs.chmodSync(dir, 0o755) } catch {}
-    fs.rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
   }
 })
 
@@ -2375,7 +2376,7 @@ test('R2 P1 #12 & counter coalescing: rapid increments coalesce to 1 write, stop
   } finally {
     fs.renameSync = realRenameSync
     syncBuiltinESMExports()
-    fs.rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
   }
 
   // Host receiver UPLOAD_ROUTE upload must NOT increment remoteUploads
@@ -2463,8 +2464,8 @@ test('R2 P1 #12 & counter coalescing: rapid increments coalesce to 1 write, stop
     }
     if (prevHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prevHome
-    fs.rmSync(hostDir, { recursive: true, force: true })
-    fs.rmSync(workspaceDir, { recursive: true, force: true })
+    rmTempDirSync(hostDir)
+    rmTempDirSync(workspaceDir)
   }
 })
 
@@ -2497,7 +2498,7 @@ test('CLI setup preserves opt-out until explicitly re-enabled in zh/en', async (
       assert.equal(outbound, 1, 'prompt history must not pause an enabled client')
       tc.stop()
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true })
+      rmTempDirSync(dir)
     }
   }
 
@@ -2667,7 +2668,7 @@ test('CLI setup preserves opt-out until explicitly re-enabled in zh/en', async (
         tc.stop()
       } finally {
         await ipcHandle.close()
-        fs.rmSync(dir, { recursive: true, force: true })
+        rmTempDirSync(dir)
       }
     }
 
@@ -2839,7 +2840,7 @@ test('R3 P0 #1: real host-wired opt-out survives row revision conflict across re
     globalThis.fetch = savedFetch
     if (prevHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prevHome
-    fs.rmSync(hostDir, { recursive: true, force: true })
+    rmTempDirSync(hostDir)
   }
 })
 
@@ -2977,7 +2978,7 @@ test('Unit 1B state-transition flush: same-day role/device/visit/setup transitio
     tc.stop()
     assert.equal(fake.activeTimerCount(), 0)
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
   }
 })
 
@@ -3035,7 +3036,7 @@ test('Unit 1B observeGatewayDevices: pre-midnight seed followed by 0->1 mobileVi
     assert.equal(sentHeartbeats.length, 2)
     tc.stop()
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
   }
 })
 
@@ -3127,7 +3128,7 @@ test('A-P1-3 + A-P2-6 + A-P2-7: reload preserves role transition, daily cap, see
     assert.equal(sentHeartbeats.length, 7, 'daily transition cap persists across plugin reload')
     tc3.stop()
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
   }
 })
 
@@ -3210,7 +3211,7 @@ test('B-P1-3: same-day restarts preserve persisted pairing flags until delayed d
     assert.equal(sentHeartbeats[2].flags.hasMobilePaired, false)
     tc5.stop()
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true })
+    rmTempDirSync(dir)
   }
 })
 

@@ -12,6 +12,7 @@ const path = require('node:path')
 const test = require('node:test')
 const tls = require('node:tls')
 const { request, startGateway } = require('./util.cjs')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 function makeTestCert(dir, cn) {
   const keyPath = path.join(dir, 'leaf.key.pem')
@@ -426,7 +427,7 @@ test('hosted TLS/H2 loopback listener, 32-conn cap, HMAC preface, VAPID promotio
     })
     upstream.close()
     grantServer.close()
-    fs.rmSync(tempDir, { recursive: true, force: true })
-    fs.rmSync(gw.home, { recursive: true, force: true })
+    rmTempDirSync(tempDir)
+    rmTempDirSync(gw.home)
   }
 })

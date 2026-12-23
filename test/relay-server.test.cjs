@@ -21,9 +21,10 @@ const { decodeBinaryEnvelope, BINARY_ENVELOPE_ENCODING } = require('../lib/invok
 const { createShareStore } = require('../lib/share-store.js')
 const { createDeferredRewindTracker, onSessionCreated } = require('../lib/share-ops.js')
 const { MAX_INVOKE_BODY_BYTES } = require('../lib/upload-limits.js')
+const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-relay-'))
-process.on('exit', () => { try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch {} })
+process.on('exit', () => { try { rmTempDirSync(ROOT) } catch {} })
 
 const SECRET = 'e5f6g7h8'.repeat(8)
 const AUTH = {
