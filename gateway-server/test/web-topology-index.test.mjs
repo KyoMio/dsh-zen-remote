@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import Module, { createRequire } from 'node:module';
 import path from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
@@ -11,6 +10,7 @@ import { translate } from '../dist/web/i18n/locales.js';
 import {
   buildTopologyLinkIndex,
   derivePeerConnRow,
+  formatLatencyRange,
   resolvePairLink,
   summarizeMemberConnections,
   summarizeNetworkPairs,
@@ -70,6 +70,35 @@ function makeFullMesh(n) {
     }
   }
   return { members, links };
+}
+
+// Reference summaries deliberately scan the raw directed links. Both production
+// summary helpers build an index even when the caller omits one.
+function scanPairs(member, others, links) {
+  return others
+    .filter((other) => other.nodeId !== member.nodeId && links.some((link) =>
+      (link.srcNodeId === member.nodeId && link.peerNodeId === other.nodeId) ||
+      (link.srcNodeId === other.nodeId && link.peerNodeId === member.nodeId)))
+    .map((other) => resolvePairLink(member, other, links))
+    .filter((pair) => pair.state !== 'not-connected');
+}
+
+const isDirect = (pair) => pair.state === 'lan' || pair.state === 'direct';
+
+function referenceNetwork(members, links) {
+  const pairs = members.flatMap((member, i) => scanPairs(member, members.slice(i + 1), links));
+  return { total: pairs.length, direct: pairs.filter(isDirect).length };
+}
+
+function referenceMember(member, members, links) {
+  const pairs = member.online && member.status === 'authorized' ? scanPairs(member, members, links) : [];
+  const direct = pairs.filter(isDirect);
+  return {
+    direct: direct.length,
+    relay: pairs.filter((pair) => pair.state === 'relay').length,
+    blocked: pairs.filter((pair) => pair.state === 'blocked').length,
+    latency: formatLatencyRange(direct.flatMap((pair) => pair.rttMsValues)),
+  };
 }
 
 function createHookHarness(formatOverrides = {}) {
@@ -194,10 +223,10 @@ describe('TopologyLinkIndex functional equivalence', () => {
       relayKbps: 0,
     });
     assert.deepEqual(derivePeerConnRow(tZh, a, b, links, index), derivePeerConnRow(tZh, a, b, links));
-    assert.deepEqual(summarizeNetworkPairs([a, b], links, index), summarizeNetworkPairs([a, b], links));
+    assert.deepEqual(summarizeNetworkPairs([a, b], links, index), referenceNetwork([a, b], links));
     assert.deepEqual(
       summarizeMemberConnections(a, [a, b], links, index),
-      summarizeMemberConnections(a, [a, b], links),
+      referenceMember(a, [a, b], links),
     );
   });
 
@@ -227,10 +256,10 @@ describe('TopologyLinkIndex functional equivalence', () => {
       }
       assert.deepEqual(
         summarizeMemberConnections(a, members, links, index),
-        summarizeMemberConnections(a, members, links),
+        referenceMember(a, members, links),
       );
     }
-    assert.deepEqual(summarizeNetworkPairs(members, links, index), summarizeNetworkPairs(members, links));
+    assert.deepEqual(summarizeNetworkPairs(members, links, index), referenceNetwork(members, links));
   });
 
   test('unidirectional and bidirectional lan/direct/relay/blocked/unknown merges match exactly', () => {
@@ -275,10 +304,10 @@ describe('TopologyLinkIndex functional equivalence', () => {
       }
       assert.deepEqual(
         summarizeMemberConnections(a, members, links, index),
-        summarizeMemberConnections(a, members, links),
+        referenceMember(a, members, links),
       );
     }
-    assert.deepEqual(summarizeNetworkPairs(members, links, index), summarizeNetworkPairs(members, links));
+    assert.deepEqual(summarizeNetworkPairs(members, links, index), referenceNetwork(members, links));
   });
 
   test('empty inputs, self-loops, duplicate member nodeIds, and delimiter characters in nodeId', () => {
@@ -317,24 +346,29 @@ describe('TopologyLinkIndex functional equivalence', () => {
       rttMsValues: [2, 3],
       relayKbps: 0,
     });
-    assert.deepEqual(summarizeNetworkPairs(members, links, index), summarizeNetworkPairs(members, links));
+    assert.deepEqual(summarizeNetworkPairs(members, links, index), referenceNetwork(members, links));
     for (const m of members) {
       assert.deepEqual(
         summarizeMemberConnections(m, members, links, index),
-        summarizeMemberConnections(m, members, links),
+        referenceMember(m, members, links),
       );
     }
   });
 });
 
 describe('TopologyLinkIndex performance regression (N=64 full mesh)', () => {
-  test('N=64 (L=4032) full-mesh render workload completes quickly with exact counts', () => {
-    const { members, links } = makeFullMesh(64);
-    // Warmup JIT
-    const warmIdx = buildTopologyLinkIndex(links);
-    summarizeNetworkPairs(members, links, warmIdx);
-
-    const start = performance.now();
+  test('N=64 (L=4032) summaries reuse a single pass over the raw links', () => {
+    const mesh = makeFullMesh(64);
+    const members = mesh.members;
+    let reads = 0;
+    const links = new Proxy(mesh.links, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+          assert.ok(++reads <= target.length, 'summaries must reuse the prebuilt index');
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
     const index = buildTopologyLinkIndex(links);
     const pairSummary = summarizeNetworkPairs(members, links, index);
     let directSum = 0;
@@ -345,11 +379,10 @@ describe('TopologyLinkIndex performance regression (N=64 full mesh)', () => {
       assert.equal(summary.blocked, 0);
       directSum += summary.direct;
     }
-    const elapsedMs = performance.now() - start;
+    assert.equal(reads, mesh.links.length);
 
     assert.deepEqual(pairSummary, { total: 2016, direct: 2016 });
     assert.equal(directSum, 4032);
-    assert.ok(elapsedMs < 100, `expected N=64 indexed topology summary under 100ms, got ${elapsedMs.toFixed(2)}ms`);
   });
 });
 
@@ -424,7 +457,7 @@ describe('Component useMemo isolation', () => {
     });
     assert.equal(indexCalls, 1, 'linkIndex should stay memoized on UI-only updates');
     assert.equal(pairCalls, 1, 'pairSummary should stay memoized on UI-only updates');
-    assert.equal(memberConnCalls, 3, 'memberConnectionsByNodeId should stay memoized on UI-only updates');
+    assert.equal(memberConnCalls, 3, 'member summaries should stay memoized on UI-only updates');
   });
 
   test('DeviceDetail does not recompute link index or peer rows on unrelated UI state changes', () => {

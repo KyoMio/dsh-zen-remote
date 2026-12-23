@@ -438,18 +438,8 @@ export function resolvePairLink(
   return { state: 'unknown', rttMsValues: [], relayKbps: 0 };
 }
 
-function hasAnyLinkBetween(
-  links: readonly TopologyLink[],
-  a: string,
-  b: string,
-  linkIndex?: TopologyLinkIndex,
-): boolean {
-  if (linkIndex !== undefined) {
-    return (linkIndex.get(a)?.has(b) ?? false) || (linkIndex.get(b)?.has(a) ?? false);
-  }
-  return links.some(
-    (l) => (l.srcNodeId === a && l.peerNodeId === b) || (l.srcNodeId === b && l.peerNodeId === a),
-  );
+function hasAnyLinkBetween(index: TopologyLinkIndex, a: string, b: string): boolean {
+  return index.get(a)?.has(b) === true || index.get(b)?.has(a) === true;
 }
 
 /** 概览第 3 格统计：对占席位在线/观测到的无序设备对按双向口径统计 total 与 direct */
@@ -469,7 +459,7 @@ export function summarizeNetworkPairs(
       const a = members[i]!;
       const b = members[j]!;
       if (a.nodeId === b.nodeId) continue;
-      if (!hasAnyLinkBetween(links, a.nodeId, b.nodeId, index)) continue;
+      if (!hasAnyLinkBetween(index, a.nodeId, b.nodeId)) continue;
       const resolved = resolvePairLink(a, b, links, index);
       if (resolved.state === 'not-connected') continue;
       total += 1;
@@ -498,7 +488,7 @@ export function summarizeMemberConnections(
   const directRttValues: (number | null)[] = [];
   for (const other of allMembers) {
     if (other.nodeId === member.nodeId) continue;
-    if (!hasAnyLinkBetween(links, member.nodeId, other.nodeId, index)) continue;
+    if (!hasAnyLinkBetween(index, member.nodeId, other.nodeId)) continue;
     const resolved = resolvePairLink(member, other, links, index);
     if (resolved.state === 'lan' || resolved.state === 'direct') {
       direct += 1;

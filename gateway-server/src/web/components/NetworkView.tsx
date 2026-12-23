@@ -65,7 +65,6 @@ import type {
 
 const EMPTY_MEMBERS: readonly TopologyMemberRow[] = [];
 const EMPTY_LINKS: readonly TopologyLink[] = [];
-const EMPTY_MEMBER_CONNECTIONS = { direct: 0, relay: 0, blocked: 0, latency: '—' } as const;
 
 export interface NetworkPatchInput {
   name?: string;
@@ -633,13 +632,13 @@ export function NetworkView(props: NetworkViewProps) {
     () => summarizeNetworkPairs(joinedMembers, links, linkIndex),
     [joinedMembers, links, linkIndex],
   );
-  const memberConnectionsByNodeId = useMemo(() => {
-    const map = new Map<string, ReturnType<typeof summarizeMemberConnections>>();
-    for (const member of joinedMembers) {
-      map.set(member.nodeId, summarizeMemberConnections(member, joinedMembers, links, linkIndex));
-    }
-    return map;
-  }, [joinedMembers, links, linkIndex]);
+  const memberRows = useMemo(
+    () => joinedMembers.map((member) => ({
+      member,
+      connections: summarizeMemberConnections(member, joinedMembers, links, linkIndex),
+    })),
+    [joinedMembers, links, linkIndex],
+  );
   const maxPluginVer = highestPluginVersion(joinedMembers, latestPluginVersion);
 
   const detailMember = detailNodeId !== null ? (members.find((m) => m.nodeId === detailNodeId) ?? null) : null;
@@ -1005,10 +1004,9 @@ export function NetworkView(props: NetworkViewProps) {
                 })
               }
             >
-              {joinedMembers.map((member) => {
+              {memberRows.map(({ member, connections }) => {
                 const status = memberStatusView(member.status, member.online, t);
-                const { direct, relay, blocked, latency } =
-                  memberConnectionsByNodeId.get(member.nodeId) ?? EMPTY_MEMBER_CONNECTIONS;
+                const { direct, relay, blocked, latency } = connections;
                 const showConn = member.status === 'authorized' && member.online && (direct + relay + blocked > 0);
                 // 离线设备补最后在线相对时间（GC-9）
                 const lastSeenText = member.online ? null : relativeText(t, relativeTime(member.lastSeenAt, Date.now()));
