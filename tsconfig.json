@@ -28,6 +28,7 @@
     "src/peer/arq.ts",
     "src/peer/punch.ts",
     "src/peer/mux.ts",
+    "src/peer/engine-mounts.ts",
     "src/peer/engine.ts",
     "src/peer/ws-client.ts",
     "src/cli/config-writer.ts",

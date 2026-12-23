@@ -53,7 +53,6 @@ import type { PeerVersionSyncEvaluation } from './version-sync.js'
 import {
   readPeerNetwork,
   readPeerRevokedNotice,
-  readPinnedPeers,
   repinPeerKey,
   setPeerNodeDisabled,
   setPeerPreferredRelay,
@@ -62,7 +61,9 @@ import {
   writePeerRevokedNotice,
 } from '../state-store.js'
 import type { PeerRevokedNotice } from '../state-store.js'
-import type { RelayPool, RelayPoolEntryView } from '../relay-pool.js'
+import type { RelayPool } from '../relay-pool.js'
+import { createPeerMountLifecycle } from './engine-mounts.js'
+import type { PeerOfflineRecord } from './engine-mounts.js'
 import { WsClient } from './ws-client.js'
 import { PeerEdgeRelay, RelayLineReporter, relayLineKey } from './edge-relay.js'
 import type { RelayEdgeProbe } from './edge-relay.js'
@@ -229,10 +230,7 @@ export interface PeerEngineLeaveResult {
   gatewaySynced: boolean
 }
 
-export interface PeerOfflineRecord {
-  nodeId: string
-  name: string
-}
+export type { PeerOfflineRecord } from './engine-mounts.js'
 
 export interface PeerEngine {
   joinNetwork(inviteUri: string, joinPermit?: string, options?: { preferredRelayId?: string | null }): Promise<{ ok: true } | { ok: false; code: string }>
@@ -619,7 +617,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let relayLineReporter: RelayLineReporter | null = null
   let activePeerTuning: PeerTuningConfig = { ...DEFAULT_PEER_TUNING }
   const members = new Map<string, MemberRec>()
-  const offlinePeerNames = new Map<string, string>()
   const pendingPunchTimers = new Map<string, unknown>()
 
   const clearPendingPunchTimer = (nodeId: string, releaseHold = true): void => {
@@ -726,52 +723,18 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     reportDataPlaneSample: (sample) => edgeRelay.reportDataPlaneSample(sample),
   }, (lineKey) => mux?.collectRelayArqTelemetry(lineKey) ?? null, (lineKey) => mux?.forgetRelayArqTelemetry(lineKey))
 
-  const mountCount = (): number => {
-    let count = 0
-    for (const member of members.values()) if (member.mounted) count += 1
-    return count
-  }
-
-  const mountPeer = (member: MemberRec): void => {
-    if (member.mounted || mux === null) return
-    const cap = options.relayPool.maxServers()
-    if (mountCount() >= cap) {
-      log(`peer engine: mount cap ${cap} reached, ${member.nodeId} stays unmounted`)
-      return
-    }
-    const entry: RelayPoolEntryView = options.relayPool.mountVirtual({
-      entryId: member.nodeId,
-      serverId: member.nodeId,
-      serverName: member.name,
-      fetchImpl: (mux.createFetchForPeer(member.nodeId) as unknown) as typeof fetch,
-    })
-    member.mounted = true
-    log(`peer engine: mounted virtual server for ${member.nodeId} (${entry.displayName})`)
-  }
-
-  const refreshMounts = (): void => {
-    if (stopped || gatewayState !== 'authorized') return
-    for (const member of members.values()) {
-      if (mountCount() >= options.relayPool.maxServers()) break
-      if (member.state === 'eligible') mountPeer(member)
-    }
-  }
-
-  const unmountPeer = (member: MemberRec, transient = false): void => {
-    const hadOffline = !transient && offlinePeerNames.delete(member.nodeId)
-    if (member.mounted || hadOffline) {
-      member.mounted = false
-      options.relayPool.unmountVirtual(member.nodeId, transient ? { transient: true } : undefined)
-    }
-    if (transient) {
-      offlinePeerNames.delete(member.nodeId)
-      offlinePeerNames.set(member.nodeId, member.name)
-      if (offlinePeerNames.size > 64) {
-        const oldest = offlinePeerNames.keys().next()
-        if (oldest.done !== true) offlinePeerNames.delete(oldest.value)
-      }
-    }
-  }
+  const mounts = createPeerMountLifecycle({
+    stateFile,
+    selfNodeId: identity.nodeId,
+    relayPool: options.relayPool,
+    getMembers: () => members,
+    createFetchForPeer: (nodeId) => (mux === null ? null : (mux.createFetchForPeer(nodeId) as unknown) as typeof fetch),
+    isStopped: () => stopped,
+    getGatewayState: () => gatewayState,
+    log,
+  })
+  const refreshMounts = (): void => mounts.refreshMounts()
+  const unmountPeer = (member: MemberRec, transient = false): void => mounts.unmountPeer(member, transient)
 
   const markMismatch = (member: MemberRec): void => {
     member.state = 'identity-mismatch'
@@ -1070,12 +1033,12 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (!info.deferMount) refreshMounts()
       return
     }
-    offlinePeerNames.delete(nodeId)
+    mounts.deleteOfflinePeer(nodeId)
     member.publicKeyHex = info.publicKeyHex
     member.state = 'eligible'
     mux.ensureSession(nodeId, info.publicKeyHex, member.name)
     mux.setPeerName(nodeId, member.name)
-    if (member.mounted) options.relayPool.updateVirtualName(nodeId, member.name)
+    if (member.mounted) mounts.updateMountedName(nodeId, member.name)
     if (!info.deferMount) refreshMounts()
     if (forceRelayFromGateway) {
       if (connSeqChanged || selfWsEpochChanged || continuityChanged) {
@@ -1514,10 +1477,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         const gwVer = parseSemver(message['gatewayVersion'])?.normalized ?? null
         if (gwVer !== null) gatewayVersionFromGateway = gwVer
         for (const existingId of [...members.keys()]) memberGone(existingId, false)
-        for (const id of [...offlinePeerNames.keys()]) {
-          offlinePeerNames.delete(id)
-          options.relayPool.unmountVirtual(id)
-        }
+        mounts.clearOfflinePeers(true)
         log(`peer engine: gateway version incompatible (${reason}) — retrying in 5m`)
         try { options.onTelemetryError?.({ subsystem: 'peer_ws', errorCode: 'version_incompatible' }) } catch {}
         if (incompatibleRetryTimer !== null) clock.clearTimeout(incompatibleRetryTimer)
@@ -2511,10 +2471,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       punch?.dropPeer(member.nodeId)
     }
     members.clear()
-    for (const id of [...offlinePeerNames.keys()]) {
-      options.relayPool.unmountVirtual(id)
-    }
-    offlinePeerNames.clear()
+    mounts.clearOfflinePeers(true)
     if (wsReconnectTimer !== null) {
       clock.clearTimeout(wsReconnectTimer)
       wsReconnectTimer = null
@@ -2722,7 +2679,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           punch?.dropPeer(id)
           refreshMounts()
           schedulePathReport()
-        } else if (offlinePeerNames.delete(id)) {
+        } else if (mounts.deleteOfflinePeer(id)) {
           options.relayPool.unmountVirtual(id)
         }
       } else if (member !== undefined && gatewayState === 'authorized') {
@@ -2784,25 +2741,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
     refreshMounts,
 
-    offlinePeers() {
-      if (stopped || gatewayState === 'unconfigured' || gatewayState === 'revoked') return []
-      const result: PeerOfflineRecord[] = []
-      const seen = new Set<string>()
-      for (const [nodeId, name] of offlinePeerNames) {
-        if (members.has(nodeId)) continue
-        seen.add(nodeId)
-        result.push({ nodeId, name })
-      }
-      const net = readPeerNetwork(stateFile)
-      const disabled = new Set(net?.disabledNodes ?? [])
-      const pinned = readPinnedPeers(stateFile)
-      for (const nodeId of Object.keys(pinned)) {
-        if (nodeId === identity.nodeId || members.has(nodeId) || disabled.has(nodeId) || seen.has(nodeId)) continue
-        seen.add(nodeId)
-        result.push({ nodeId, name: '' })
-      }
-      return result
-    },
+    offlinePeers: () => mounts.offlinePeers(),
 
     status() {
       const peers: PeerEnginePeerStatus[] = []
@@ -2935,7 +2874,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       relayLineReporter?.reset()
       for (const member of [...members.values()]) unmountPeer(member, false)
       members.clear()
-      offlinePeerNames.clear()
+      mounts.clearOfflinePeers(false)
       if (wsReconnectTimer !== null) {
         clock.clearTimeout(wsReconnectTimer)
         wsReconnectTimer = null
