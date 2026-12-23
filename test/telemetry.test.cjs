@@ -3213,3 +3213,27 @@ test('B-P1-3: same-day restarts preserve persisted pairing flags until delayed d
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('schema: TELEMETRY_ERROR_CODES includes stage-specific UDP punch and WebRTC error codes', async () => {
+  const schema = await import(libUrl('telemetry/schema.js'))
+  const expectedCodes = [
+    'stun_probe_failed',
+    'punch_zero_candidates',
+    'punch_symmetric_mismatch',
+    'punch_hello_timeout',
+    'punch_ack_timeout',
+    'udp_keepalive_timeout',
+    'direct_demoted_rtt',
+    'direct_demoted_path_lost',
+    'direct_demoted_arq_stalled',
+    'direct_lost',
+    'webrtc_signal_failed',
+    'webrtc_ice_timeout',
+    'webrtc_ice_failed',
+    'webrtc_dc_error',
+    'webrtc_dc_closed',
+  ]
+  for (const code of expectedCodes) {
+    assert.ok(schema.TELEMETRY_ERROR_CODES.includes(code), `missing TELEMETRY_ERROR_CODES entry: ${code}`)
+  }
+})

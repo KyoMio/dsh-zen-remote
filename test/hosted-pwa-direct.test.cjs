@@ -1790,6 +1790,708 @@ test('KMN-41/M16 index wiring: HostedDirectBridge gets getIceServers and /pwa/di
   }
 })
 
+test('HostedDirectBridge diagnostics: one telemetry error per signaling failure, closed-enum signalFailures, late candidates, and dc/pc counters', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const { HOSTED_DIRECT_SIGNAL_FAILURE_REASONS } = await import(DIRECT_URL)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.after(() => t.mock.timers.reset())
+  const telemetry = []
+  const logs = []
+  const harness = createMockNdcHarness()
+  const BasePeerConnection = harness.ndc.PeerConnection
+  harness.ndc.PeerConnection = class extends BasePeerConnection {
+    setRemoteDescription(sdp) {
+      if (sdp === 'BAD_SDP') throw new Error('invalid sdp: v=0 o=- 4611731400430051336 2 IN IP4 127.0.0.1')
+      // Answer plus the host candidate only: gathering never reaches
+      // 'complete', so the budget expiry is decided by the mocked clock and
+      // never by a race between two real timers.
+      queueMicrotask(() => {
+        if (this.closed) return
+        this._onLocalDescription?.('v=0\r\na=answer', 'answer')
+        this._onLocalCandidate?.('candidate:1 1 udp 1 192.168.1.5 50000 typ host', '0')
+      })
+    }
+  }
+
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => 8080,
+    gatherTimeoutMs: 20,
+    loadNdc: async () => harness.ndc,
+    onLog: (m) => logs.push(m),
+    onTelemetryError: (ev) => telemetry.push(ev.errorCode),
+  })
+  try {
+    // 1. Missing offerSdp -> one failure event.
+    const badOffer = await signalAndDrain(bridge, { deviceId: 'dev-1', offerSdp: '' }, t)
+    assert.equal(badOffer.ok, false)
+    assert.equal(badOffer.reason, 'missing-offer')
+    assert.deepEqual(telemetry, ['webrtc_signal_failed'], 'a missing offer reports exactly one event')
+    telemetry.length = 0
+
+    // 2. An unparsable offer reports invalid-offer; the thrown message becomes
+    //    neither the response reason nor a diagnostics key.
+    const badSdp = await signalAndDrain(bridge, { deviceId: 'dev-1', offerSdp: 'BAD_SDP' }, t)
+    assert.equal(badSdp.ok, false)
+    assert.equal(badSdp.reason, 'invalid-offer')
+    assert.deepEqual(telemetry, ['webrtc_signal_failed'], 'an unparsable offer reports exactly one event')
+    telemetry.length = 0
+
+    // 3. Gathering never completes inside the budget: the answer ships with
+    //    the host candidate and one ICE timeout event.
+    const res = await signalAndDrain(bridge, { deviceId: 'dev-2', offerSdp: 'v=0' }, t)
+    assert.equal(res.ok, true)
+    assert.equal(res.candidates.length, 1, 'the response carries only the candidate gathered before the cutoff')
+    assert.deepEqual(telemetry, ['webrtc_ice_timeout'], 'gathering timeout reports exactly one event')
+    telemetry.length = 0
+
+    // Late srflx/relay candidates are counted after settlement without
+    // reopening the response or emitting anything.
+    const pc = harness.peers[harness.peers.length - 1]
+    pc._onLocalCandidate?.('candidate:2 1 udp 1686052607 203.0.113.10 50001 typ srflx raddr 192.168.1.5 rport 50000', '0')
+    pc._onLocalCandidate?.('candidate:3 1 udp 41885439 198.51.100.20 50002 typ relay raddr 203.0.113.10 rport 50001', '0')
+    pc._onGatheringStateChange?.('complete')
+    assert.deepEqual(telemetry, [], 'late candidates emit nothing')
+
+    // dc.onError reports once; dc.onClosed is a normal teardown (screen lock,
+    // tab close, idle) and must only move the diagnostic counter.
+    const dc = new harness.MockDc('zr-direct-v1', true)
+    pc.emitDataChannel(dc)
+    dc.emitError('sctp-reset')
+    assert.deepEqual(telemetry, ['webrtc_dc_error'], 'a datachannel error reports exactly one event')
+    telemetry.length = 0
+    dc.emitClosed()
+    assert.deepEqual(telemetry, [], 'a normal datachannel close reports nothing')
+    pc.emitState('failed')
+    assert.deepEqual(
+      telemetry,
+      [],
+      'the session already reported its terminal datachannel error, so a following PC failure stays silent',
+    )
+    pc.emitState('closed')
+    assert.deepEqual(telemetry, [], 'a closed peer connection reports nothing')
+
+    const st = bridge.stats()
+    assert.equal(st.signalAttempts, 3)
+    assert.equal(st.signalSucceeded, 1)
+    assert.deepEqual(st.signalFailures, { 'missing-offer': 1, 'invalid-offer': 1 })
+    for (const key of Object.keys(st.signalFailures)) {
+      assert.ok(HOSTED_DIRECT_SIGNAL_FAILURE_REASONS.includes(key), `signalFailures key ${key} must be in the closed enum`)
+    }
+    assert.ok(!JSON.stringify(st.signalFailures).includes('invalid sdp'), 'raw err.message never reaches diagnostics')
+    assert.equal(st.gatherTimeouts, 1)
+    assert.equal(st.candidatesByType.host, 1)
+    assert.equal(st.candidatesByType.srflx, 1)
+    assert.equal(st.candidatesByType.relay, 1)
+    assert.equal(st.dcErrors, 1)
+    assert.equal(st.dcClosed, 1)
+    assert.equal(st.pcFailed, 1)
+    assert.equal(st.pcClosed, 1)
+    assert.ok(logs.some((l) => l.includes('dc error')))
+    assert.ok(logs.some((l) => l.includes('dc closed')))
+  } finally {
+    bridge.close()
+  }
+})
+
+test('HostedDirectBridge telemetry guards: gathering-phase failures emit once, clean DC close and late capacity callbacks emit nothing, constructor failure is normalized', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.after(() => t.mock.timers.reset())
+  const telemetry = []
+  const harness = createMockNdcHarness()
+  const BasePeerConnection = harness.ndc.PeerConnection
+  let onRemote = null
+  harness.ndc.PeerConnection = class extends BasePeerConnection {
+    setRemoteDescription(sdp, type) {
+      onRemote?.(this)
+      return super.setRemoteDescription(sdp, type)
+    }
+  }
+
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => 8080,
+    gatherTimeoutMs: 150,
+    loadNdc: async () => harness.ndc,
+    onTelemetryError: (ev) => telemetry.push(ev.errorCode),
+  })
+  t.after(() => bridge.close())
+
+  const runSignal = async (input) => {
+    const pending = bridge.handleSignal(input)
+    await flushMicrotasks()
+    t.mock.timers.tick(50)
+    return await pending
+  }
+
+  try {
+    // (a) PC fails while ICE gathering is still pending: the terminal PC error
+    // owns the session's single event; no trailing webrtc_signal_failed.
+    onRemote = (pc) => pc.emitState('failed')
+    const resA = await runSignal({ deviceId: 'dev-pc-fail', offerSdp: 'v=0' })
+    assert.equal(resA.ok, false)
+    assert.equal(resA.reason, 'session-closed')
+    assert.deepEqual(telemetry, ['webrtc_ice_failed'], 'PC failure during gathering reports exactly one event')
+    telemetry.length = 0
+
+    // (b) DC errors while gathering: likewise strictly one event.
+    onRemote = (pc) => {
+      const dc = new harness.MockDc('zr-direct-v1', true)
+      pc.emitDataChannel(dc)
+      dc.emitError('sctp-reset')
+    }
+    const resB = await runSignal({ deviceId: 'dev-dc-error', offerSdp: 'v=0' })
+    assert.equal(resB.ok, false)
+    assert.equal(resB.reason, 'session-closed')
+    assert.deepEqual(telemetry, ['webrtc_dc_error'], 'DC error during gathering reports exactly one event')
+    telemetry.length = 0
+
+    // (c) DC closes cleanly while gathering (screen lock, tab close, idle): no
+    // error event at all.
+    onRemote = (pc) => {
+      const dc = new harness.MockDc('zr-direct-v1', true)
+      pc.emitDataChannel(dc)
+      dc.emitClosed()
+    }
+    const resC = await runSignal({ deviceId: 'dev-dc-close', offerSdp: 'v=0' })
+    assert.equal(resC.ok, false)
+    assert.equal(resC.reason, 'session-closed')
+    assert.deepEqual(telemetry, [], 'a clean DC close during gathering reports nothing')
+    assert.equal(bridge.stats().signalFailures['session-closed'], 3)
+
+    // (d) Capacity-rejected session: later PC/DC callbacks on the discarded
+    // session must not emit telemetry or move counters.
+    onRemote = null
+    const capHarness = createMockNdcHarness()
+    const CapBase = capHarness.ndc.PeerConnection
+    let latePc = null
+    let capHook = null
+    capHarness.ndc.PeerConnection = class extends CapBase {
+      setRemoteDescription(sdp, type) {
+        capHook?.(this)
+        return super.setRemoteDescription(sdp, type)
+      }
+    }
+    const capTelemetry = []
+    const capBridge = new HostedDirectBridge({
+      getTargetPort: () => 8080,
+      gatherTimeoutMs: 150,
+      maxSessions: 1,
+      maxSessionsPerDevice: 2,
+      loadNdc: async () => capHarness.ndc,
+      onTelemetryError: (ev) => capTelemetry.push(ev.errorCode),
+    })
+    t.after(() => capBridge.close())
+    const firstPending = capBridge.handleSignal({ deviceId: 'dev-holder', offerSdp: 'v=0' })
+    await flushMicrotasks()
+    t.mock.timers.tick(50)
+    const firstResult = await firstPending
+    assert.equal(firstResult.ok, true)
+    const holderPc = capHarness.peers[capHarness.peers.length - 1]
+    const holderDc = new capHarness.MockDc('zr-direct-v1', true)
+    holderPc.emitDataChannel(holderDc)
+
+    capHook = (pc) => { latePc = pc }
+    const capped = await capBridge.handleSignal({ deviceId: 'dev-over-cap', offerSdp: 'v=0' })
+    assert.equal(capped.ok, false)
+    assert.equal(capped.reason, 'session-cap-reached')
+    assert.deepEqual(capTelemetry, [], 'no telemetry before the late callbacks')
+    const before = capBridge.stats()
+    // Discarded session: its registered pc callback must stay silent.
+    latePc.emitDataChannel(new capHarness.MockDc('zr-direct-v1', true))
+    latePc.emitState('failed')
+    // Closed live session: its registered dc callbacks must stay silent too.
+    assert.equal(capBridge.revokeDevice('dev-holder'), 1)
+    holderDc.emitError('late-sctp-reset')
+    holderDc.emitClosed()
+    await flushMicrotasks()
+    assert.deepEqual(capTelemetry, [], 'late callbacks on discarded or closed sessions emit nothing')
+    assert.equal(capBridge.stats().pcFailed, before.pcFailed, 'late PC failure does not move counters')
+    assert.equal(capBridge.stats().dcErrors, before.dcErrors, 'late DC error does not move counters')
+    assert.equal(capBridge.stats().dcClosed, before.dcClosed, 'late DC close does not move counters')
+
+    // (e) PeerConnection constructor throws: normalized closed-enum response,
+    // recorded failure, exactly one telemetry error.
+    const throwTelemetry = []
+    const throwBridge = new HostedDirectBridge({
+      getTargetPort: () => 8080,
+      gatherTimeoutMs: 150,
+      loadNdc: async () => ({
+        PeerConnection: class {
+          constructor() {
+            throw new Error('ndc init exploded: 192.0.2.4:3300')
+          }
+        },
+      }),
+      onTelemetryError: (ev) => throwTelemetry.push(ev.errorCode),
+    })
+    t.after(() => throwBridge.close())
+    const resE = await throwBridge.handleSignal({ deviceId: 'dev-ctor', offerSdp: 'v=0' })
+    assert.deepEqual(resE, { ok: false, reason: 'pc-init-failed' })
+    assert.equal(throwBridge.stats().signalFailures['pc-init-failed'], 1)
+    assert.deepEqual(throwTelemetry, ['webrtc_signal_failed'], 'constructor failure reports exactly one event')
+    assert.ok(!JSON.stringify(throwBridge.stats()).includes('192.0.2.4'), 'raw constructor message never reaches diagnostics')
+  } finally {
+    bridge.close()
+  }
+})
+
+test('HostedDirectBridge: arbitrary signaling errors collapse into bounded closed-enum keys, and session-cap rejection emits no telemetry', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const { HOSTED_DIRECT_SIGNAL_FAILURE_REASONS } = await import(DIRECT_URL)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.after(() => t.mock.timers.reset())
+  const telemetry = []
+  const harness = createMockNdcHarness()
+  const BasePeerConnection = harness.ndc.PeerConnection
+  let throwSeq = 0
+  harness.ndc.PeerConnection = class extends BasePeerConnection {
+    setRemoteDescription(sdp) {
+      if (sdp.startsWith('THROW')) {
+        throwSeq += 1
+        // Every rejected offer carries a unique, unbounded message.
+        throw new Error(`peer rejected sdp ${throwSeq} ${'x'.repeat(256)}`)
+      }
+      return super.setRemoteDescription(sdp)
+    }
+  }
+
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => 8080,
+    gatherTimeoutMs: 20,
+    maxSessions: 1,
+    maxSessionsPerDevice: 2,
+    loadNdc: async () => harness.ndc,
+    onTelemetryError: (ev) => telemetry.push(ev.errorCode),
+  })
+  try {
+    for (let i = 0; i < 40; i += 1) {
+      const out = await bridge.handleSignal({ deviceId: 'dev-many', offerSdp: `THROW-${i}` })
+      assert.equal(out.reason, 'invalid-offer')
+    }
+    const st = bridge.stats()
+    assert.deepEqual(Object.keys(st.signalFailures), ['invalid-offer'], 'unique external messages cannot grow the map')
+    for (const key of Object.keys(st.signalFailures)) {
+      assert.ok(HOSTED_DIRECT_SIGNAL_FAILURE_REASONS.includes(key), `signalFailures key ${key} must be in the closed enum`)
+    }
+    assert.ok(telemetry.length > 0 && telemetry.every((code) => code === 'webrtc_signal_failed'))
+    telemetry.length = 0
+
+    // A healthy session fills the global cap; the next signal for another
+    // device is an expected capacity rejection, not an error.
+    const first = await signalAndDrain(bridge, { deviceId: 'dev-a', offerSdp: 'v=0' }, t)
+    assert.equal(first.ok, true)
+    const firstPc = harness.peers[harness.peers.length - 1]
+    firstPc.emitDataChannel(new harness.MockDc('zr-direct-v1', true))
+    telemetry.length = 0
+
+    const capped = await signalAndDrain(bridge, { deviceId: 'dev-b', offerSdp: 'v=0' }, t)
+    assert.equal(capped.ok, false)
+    assert.equal(capped.reason, 'session-cap-reached')
+    assert.deepEqual(telemetry, [], 'session-cap-reached is an expected rejection and emits nothing')
+    assert.equal(bridge.stats().signalFailures['session-cap-reached'], undefined)
+  } finally {
+    bridge.close()
+  }
+})
+
+test('pwa/direct-client.js diagnostics: failure reasons, ice-config-fallback, addIceCandidate error count, and getStats() selected candidate pair type', async () => {
+  const diags = []
+  let iceShouldFail = true
+  let signalMode = 'http-502'
+
+  class DiagFakePC {
+    constructor(cfg) {
+      this.cfg = cfg
+      this.connectionState = 'new'
+      this.iceConnectionState = 'new'
+      this.iceGatheringState = 'new'
+      this._dc = null
+    }
+    createDataChannel(label) {
+      const dc = {
+        label,
+        readyState: 'connecting',
+        bufferedAmount: 0,
+        send: () => {},
+        close: () => { dc.readyState = 'closed' },
+      }
+      this._dc = dc
+      return dc
+    }
+    async createOffer() { return { type: 'offer', sdp: 'v=0\r\n' } }
+    async setLocalDescription(desc) {
+      this.localDescription = desc
+      this.iceGatheringState = 'complete'
+      queueMicrotask(() => { this.onicegatheringstatechange?.() })
+    }
+    async setRemoteDescription(desc) { this.remoteDescription = desc }
+    async addIceCandidate() {
+      throw new Error('bad candidate')
+    }
+    async getStats() {
+      return new Map([
+        ['cp-1', {
+          id: 'cp-1',
+          type: 'candidate-pair',
+          state: 'succeeded',
+          nominated: true,
+          localCandidateId: 'lc-1',
+          remoteCandidateId: 'rc-1',
+        }],
+        ['lc-1', { id: 'lc-1', type: 'local-candidate', candidateType: 'srflx' }],
+        ['rc-1', { id: 'rc-1', type: 'remote-candidate', candidateType: 'relay' }],
+      ])
+    }
+    close() { this.connectionState = 'closed' }
+  }
+
+  let latestPc = null
+  const TrackedPC = class extends DiagFakePC {
+    constructor(cfg) {
+      super(cfg)
+      latestPc = this
+    }
+  }
+
+  let timerSeq = 0
+  const timeouts = new Map()
+  const intervals = new Map()
+  const fakeWindow = {
+    location: { origin: 'https://demo.zr.local', protocol: 'https:', host: 'demo.zr.local', hostname: 'demo.zr.local' },
+    RTCPeerConnection: TrackedPC,
+    __DSH_PWA_BOOT__: { hosted: true, direct: true },
+    __DSH_PWA__: {
+      hosted: true,
+      diag: (ev, detail) => diags.push({ ev, detail }),
+      connectionState: { mode: 'road-b' },
+    },
+    WebSocket: class FakeWS { constructor() {} },
+    fetch: async (url) => {
+      const u = String(url)
+      if (u.includes('/pwa/direct/ice')) {
+        if (iceShouldFail) return { ok: false, status: 503, json: async () => ({}) }
+        return { ok: true, status: 200, json: async () => ({ ok: true, iceServers: [{ urls: 'stun:stun.example.test:3478' }] }) }
+      }
+      if (u.includes('/pwa/direct/signal')) {
+        if (signalMode === 'http-502') {
+          return { ok: false, status: 502, json: async () => ({ ok: false, reason: 'bad-gateway' }) }
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            sessionId: 'sess-1',
+            answerSdp: 'v=0\r\n',
+            answerType: 'answer',
+            candidates: [{ candidate: 'candidate:1 1 udp 1 127.0.0.1 9 typ host', mid: '0' }],
+          }),
+        }
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) }
+    },
+    addEventListener: () => {},
+  }
+  const ctx = vm.createContext({
+    window: fakeWindow,
+    document: { visibilityState: 'visible', addEventListener: () => {} },
+    RTCPeerConnection: TrackedPC,
+    Headers: globalThis.Headers,
+    ReadableStream: globalThis.ReadableStream,
+    Response: globalThis.Response,
+    URL,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    Map,
+    Date,
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    setInterval: (fn, ms) => { const id = ++timerSeq; intervals.set(id, { fn, ms }); return id },
+    clearInterval: (id) => intervals.delete(id),
+    setTimeout: (fn, ms) => { const id = ++timerSeq; timeouts.set(id, { fn, ms }); return id },
+    clearTimeout: (id) => timeouts.delete(id),
+  })
+  vm.runInContext(DIRECT_CLIENT_JS, ctx)
+  const flush = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r)) }
+  await flush()
+
+  const st1 = fakeWindow.__DSH_PWA__.directStats()
+  assert.ok(st1.iceConfigFallbacks >= 1, 'records ice-config-fallback when /pwa/direct/ice fails')
+  assert.equal(st1.lastFailureReason, 'other', 'an unknown server reason folds into the closed vocabulary')
+  assert.ok(st1.failureCounts['other'] >= 1)
+  assert.ok(st1.failureCounts['ice-config-fallback'] >= 1)
+  assert.ok(!JSON.stringify(st1).includes('bad-gateway'), 'raw server reason never reaches diagnostics')
+  assert.ok(diags.some((d) => d.ev === 'rtc-ice-config-fallback'))
+
+  // Now allow /pwa/direct/ice and /pwa/direct/signal to succeed, trigger dc.onopen -> inspect getStats()
+  iceShouldFail = false
+  signalMode = 'ok'
+  for (const [id, t] of [...timeouts.entries()]) { timeouts.delete(id); t.fn() }
+  await flush()
+  assert.ok(latestPc && latestPc._dc, 'second RTCPeerConnection created')
+  latestPc._dc.readyState = 'open'
+  latestPc._dc.onopen?.()
+  await flush()
+
+  const st2 = fakeWindow.__DSH_PWA__.directStats()
+  assert.equal(st2.mode, 'direct')
+  assert.ok(st2.addIceCandidateErrors >= 1, 'counts addIceCandidate errors')
+  assert.equal(st2.selectedCandidatePairType, 'srflx/relay')
+  assert.equal(st2.localCandidateType, 'srflx')
+  assert.equal(st2.remoteCandidateType, 'relay')
+})
+
+test('direct-client.js allowlists: arbitrary signaling reasons and getStats() candidate types fold into closed vocabularies', async () => {
+  const diags = []
+  const h = createDirectClientHarness({
+    signalResponder: () => ({
+      ok: false,
+      status: 502,
+      body: { ok: false, reason: 'server exploded 192.168.1.9 token=abc' },
+    }),
+  })
+  h.fakeWindow.__DSH_PWA__.diag = (ev, detail) => diags.push({ ev, detail })
+  await h.boot()
+  const st = h.fakeWindow.__DSH_PWA__.directStats()
+  assert.equal(st.lastFailureReason, 'other', 'unknown server reason maps to other')
+  assert.deepEqual(JSON.parse(JSON.stringify(st.failureCounts)), { other: 1 })
+  assert.equal(h.fakeWindow.__DSH_PWA__.connectionState.reason, 'other', 'connection state reason is sanitized too')
+  assert.ok(!JSON.stringify(st).includes('exploded'), 'raw server reason never reaches directStats')
+  assert.ok(!JSON.stringify(h.fakeWindow.__DSH_PWA__.connectionState).includes('exploded'))
+  assert.ok(diags.some((d) => d.ev === 'rtc-road-b' && d.detail === 'other'))
+  assert.ok(diags.some((d) => d.ev === 'rtc-connecting' && d.detail === 'boot'), 'internal phase hints stay allowlisted')
+  assert.ok(diags.every((d) => !String(d.detail).includes('exploded')))
+
+  const h2 = createDirectClientHarness({
+    getStats: () => new Map([
+      ['cp', { id: 'cp', type: 'candidate-pair', state: 'succeeded', nominated: true, localCandidateId: 'lc', remoteCandidateId: 'rc' }],
+      ['lc', { id: 'lc', type: 'local-candidate', candidateType: 'host-<script>alert(1)</script>' }],
+      ['rc', { id: 'rc', type: 'remote-candidate', candidateType: 'relay' }],
+    ]),
+  })
+  await h2.boot()
+  await h2.flush()
+  const st2 = h2.fakeWindow.__DSH_PWA__.directStats()
+  assert.equal(st2.localCandidateType, 'unknown', 'arbitrary getStats() candidate type maps to unknown')
+  assert.equal(st2.remoteCandidateType, 'relay')
+  assert.equal(st2.selectedCandidatePairType, 'unknown/relay')
+  assert.ok(!JSON.stringify(st2).includes('script'), 'raw candidate type never reaches directStats')
+})
+
+test('direct-client.js failure accounting: settled timeout guard, aborted body read, reserved other slot, and lifecycle exclusions', async () => {
+  // 1. Timeout aborting the ICE config fetch must count one fallback, not two.
+  const h1 = createDirectClientHarness({
+    iceResponder: (init) => new Promise((_, reject) => {
+      const fail = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+      if (init?.signal?.aborted) { fail(); return }
+      init?.signal?.addEventListener('abort', fail, { once: true })
+    }),
+  })
+  await h1.boot()
+  const iceTimer = h1.timeoutByMs(3000)
+  assert.ok(iceTimer, 'ice config watchdog armed')
+  h1.fireTimer(iceTimer)
+  await h1.flush()
+  const st1 = h1.fakeWindow.__DSH_PWA__.directStats()
+  assert.equal(st1.iceConfigFallbacks, 1, 'aborted fetch and its timeout share one fallback count')
+  assert.equal(st1.failureCounts['ice-config-fallback'], 1)
+
+  // 2. An HTTP 200 body read aborted by the signal watchdog is a timeout, not
+  //    a parse error.
+  const h2 = createDirectClientHarness({
+    signalResponder: () => ({ ok: true, status: 200, abortableBody: true, body: {} }),
+  })
+  await h2.boot()
+  const signalTimer = h2.timeoutByMs(8000)
+  assert.ok(signalTimer, 'signal watchdog armed')
+  h2.fireTimer(signalTimer)
+  await h2.flush()
+  const st2 = h2.fakeWindow.__DSH_PWA__.directStats()
+  assert.equal(st2.lastFailureReason, 'signal-timeout')
+  assert.equal(st2.failureCounts['signal-timeout'], 1)
+  assert.equal(st2.failureCounts['signal-parse-error'], undefined)
+
+  // 3. Page visibility hide/resume are lifecycle transitions, not failures.
+  const h3 = createDirectClientHarness()
+  await h3.boot()
+  h3.document.visibilityState = 'hidden'
+  h3.docListeners.get('visibilitychange')()
+  const release = h3.timeoutByMs(5000)
+  assert.ok(release, 'hidden release timer armed')
+  h3.fireTimer(release)
+  await h3.flush()
+  assert.equal(h3.fakeWindow.__DSH_PWA__.connectionState.reason, 'visibility-hidden')
+  assert.equal(Object.keys(h3.fakeWindow.__DSH_PWA__.directStats().failureCounts).length, 0, 'visibility hide is not a failure')
+  h3.document.visibilityState = 'visible'
+  h3.docListeners.get('visibilitychange')()
+  await h3.flush()
+  const resumeReconnect = h3.timeoutByMs(0)
+  if (resumeReconnect) {
+    h3.fireTimer(resumeReconnect)
+    await h3.flush()
+  }
+  assert.equal(Object.keys(h3.fakeWindow.__DSH_PWA__.directStats().failureCounts).length, 0, 'visibility resume is not a failure')
+
+  // 4. A capacity rejection is expected; it never enters failureCounts.
+  const h4 = createDirectClientHarness({
+    signalResponder: () => ({ ok: false, status: 503, body: { ok: false, reason: 'session-cap-reached' } }),
+  })
+  await h4.boot()
+  assert.equal(h4.fakeWindow.__DSH_PWA__.connectionState.reason, 'session-cap-reached')
+  assert.equal(Object.keys(h4.fakeWindow.__DSH_PWA__.directStats().failureCounts).length, 0, 'capacity rejection is not a failure')
+  assert.equal(h4.fakeWindow.__DSH_PWA__.directStats().lastFailureReason, null)
+
+  // 5. Named keys stop at MAX_FAILURE_REASON_KEYS - 1 so the reserved 'other'
+  //    slot keeps the total bounded at 16.
+  const allowlisted = [
+    'missing-offer', 'invalid-offer', 'pc-init-failed', 'bridge-closed', 'revoked', 'device-revoked',
+    'session-closed', 'answer-timeout', 'no-answer', 'signal-error', 'sdp-offer-error', 'sdp-answer-error',
+    'signal-timeout', 'signal-network-error', 'signal-parse-error', 'dc-error', 'dc-closed', 'pc-failed',
+  ]
+  let idx = 0
+  const h5 = createDirectClientHarness({
+    signalResponder: () => {
+      const reason = allowlisted[Math.min(idx, allowlisted.length - 1)]
+      idx += 1
+      return { ok: false, status: 400, body: { ok: false, reason } }
+    },
+  })
+  await h5.boot()
+  for (let i = 1; i < allowlisted.length; i += 1) {
+    const pending = [...h5.timeouts.entries()].sort((a, b) => a[1].ms - b[1].ms)
+    assert.ok(pending.length > 0, `reconnect timer for cycle ${i}`)
+    const [id, reconnect] = pending[0]
+    h5.timeouts.delete(id)
+    reconnect.fn()
+    await h5.flush()
+  }
+  const st5 = h5.fakeWindow.__DSH_PWA__.directStats()
+  const keys = Object.keys(st5.failureCounts)
+  assert.ok(keys.length <= 16, `failureCounts keys bounded at 16, got ${keys.length}`)
+  assert.ok(keys.filter((k) => k !== 'other').length <= 15, 'named keys bounded at 15')
+  assert.ok(st5.failureCounts.other >= 1, 'overflow lands in the reserved other slot')
+  assert.equal(st5.lastFailureReason, 'other')
+})
+
+test('pwa/inject.js diagnostics: sliding-window rate limit + ring buffer keep late rtc-* events visible after 30 general events', async () => {
+  const INJECT_JS = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const posted = []
+  let fakeNow = 1_700_000_000_000
+  const FakeDate = class extends Date {
+    constructor(...args) { super(...(args.length ? args : [fakeNow])) }
+    static now() { return fakeNow }
+  }
+
+  const fakeEl = () => ({
+    style: {},
+    dataset: {},
+    classList: { add() {}, remove() {}, contains() { return false } },
+    setAttribute() {},
+    getAttribute() { return null },
+    appendChild() {},
+    remove() {},
+    addEventListener() {},
+    querySelector() { return null },
+    querySelectorAll() { return [] },
+    getBoundingClientRect() { return { width: 390, height: 844 } },
+    childElementCount: 1,
+    innerText: 'Home',
+  })
+
+  const fakeWindow = {
+    location: { origin: 'https://demo.zr.local', pathname: '/', search: '', hash: '', href: 'https://demo.zr.local/' },
+    navigator: { userAgent: 'TestAgent', standalone: false },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    addEventListener() {},
+    removeEventListener() {},
+    dispatchEvent() {},
+    localStorage: { getItem() { return null }, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem() { return null }, setItem() {}, removeItem() {} },
+    __DSH_PWA_BOOT__: { build: 'test', hosted: true },
+    fetch: async (url, init) => {
+      if (String(url) === '/pwa/diag' && init?.body) {
+        posted.push(JSON.parse(init.body))
+      }
+      return { ok: true, status: 200, json: async () => ({}) }
+    },
+  }
+  const fakeDoc = {
+    readyState: 'complete',
+    visibilityState: 'visible',
+    head: fakeEl(),
+    body: fakeEl(),
+    documentElement: fakeEl(),
+    createElement: () => fakeEl(),
+    getElementById: () => fakeEl(),
+    querySelector: () => fakeEl(),
+    querySelectorAll: () => [],
+    addEventListener() {},
+  }
+  const ctx = vm.createContext({
+    window: fakeWindow,
+    document: fakeDoc,
+    navigator: fakeWindow.navigator,
+    localStorage: fakeWindow.localStorage,
+    sessionStorage: fakeWindow.sessionStorage,
+    URL,
+    Date: FakeDate,
+    MutationObserver: class { observe() {} disconnect() {} },
+    fetch: fakeWindow.fetch,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: () => 1,
+  })
+  vm.runInContext(INJECT_JS, ctx)
+
+  assert.equal(typeof fakeWindow.__DSH_PWA__.diag, 'function')
+  assert.equal(typeof fakeWindow.__DSH_PWA__.diagHistory, 'function')
+
+  // Clear any boot diag posted during script init
+  posted.length = 0
+
+  // Emit 30 general events in the same window -> capped at 25 network posts
+  for (let i = 0; i < 30; i++) {
+    fakeWindow.__DSH_PWA__.diag('boot', 'interactive')
+  }
+  const generalPosted = posted.filter((p) => p.ev === 'boot' && p.detail === 'interactive')
+  assert.ok(generalPosted.length <= 25, 'general events rate-limited to <=25 per 60s window')
+
+  // Late rtc-* transitions MUST still be sent to /pwa/diag despite general bucket saturation
+  const rtcEvents = ['rtc-connecting', 'rtc-direct', 'rtc-road-b', 'rtc-reconnecting', 'rtc-ice-config-fallback']
+  const rtcDetails = ['boot', 'channel-open', 'visibility-hidden', 'ice-restart', 'timeout']
+  rtcEvents.forEach((ev, i) => fakeWindow.__DSH_PWA__.diag(ev, rtcDetails[i]))
+  const rtcPosted = posted.filter((p) => p.ev.startsWith('rtc-')).map((p) => p.ev)
+  assert.deepEqual(rtcPosted, rtcEvents, 'all late rtc-* events remain visible after 30 general events')
+
+  // Arbitrary events, details, and modes are mapped to the closed vocabulary.
+  fakeWindow.__DSH_PWA__.diag('evil-event', '192.168.1.9 secret-token')
+  const sanitized = fakeWindow.__DSH_PWA__.diagHistory().at(-1)
+  assert.equal(sanitized.ev, 'other', 'unknown event names map to other')
+  assert.equal(sanitized.detail, 'other', 'unknown details map to other')
+  assert.ok(!JSON.stringify(fakeWindow.__DSH_PWA__.diagHistory()).includes('secret-token'))
+  assert.ok(!JSON.stringify(posted).includes('192.168.1.9'))
+
+  // Advance sliding window by 61s -> general events resume sending
+  fakeNow += 61_000
+  fakeWindow.__DSH_PWA__.diag('boot', 'retry')
+  assert.ok(posted.some((p) => p.ev === 'boot' && p.detail === 'retry'), 'sliding window allows new general events after 60s')
+
+  // Emit 60 more events -> diagHistory() stays bounded at 50 entries
+  for (let i = 0; i < 60; i++) {
+    fakeWindow.__DSH_PWA__.diag('boot', '')
+  }
+  const hist = fakeWindow.__DSH_PWA__.diagHistory()
+  assert.equal(hist.length, 50, 'diagHistory() ring buffer bounded at 50 entries')
+  assert.equal(hist[hist.length - 1].ev, 'boot')
+  for (const entry of hist) {
+    assert.ok(entry.ev === 'boot' || entry.ev === 'other', `diagHistory event ${entry.ev} must be allowlisted`)
+  }
+})
+
 test('classifyIceCandidateType and isRemoteIceCandidateType classify host, srflx, prflx, relay, and mDNS candidates', async () => {
   const { classifyIceCandidateType, isRemoteIceCandidateType } = await import(DIRECT_URL)
   assert.equal(classifyIceCandidateType('candidate:1 1 UDP 2122252543 192.168.1.10 54321 typ host'), 'host')
@@ -2480,7 +3182,8 @@ test('HostedDirectBridge: pc disconnected grace timer closes stale session, clea
     assert.equal(bridge.stats().activeSessions, 0, 'dc.onError must close session')
     assert.equal(dc2.closed, true)
     assert.equal(pc2.closed, true)
-    assert.ok(logs.some((line) => line.includes('sctp-stream-reset')), 'dc.onError must log the error')
+    assert.ok(logs.some((line) => line.includes('dc error')), 'dc.onError must log the closed-enum event')
+    assert.ok(!logs.some((line) => line.includes('sctp-stream-reset')), 'raw callback error text is not logged')
   } finally {
     bridge.close()
   }
@@ -3136,7 +3839,9 @@ test('HostedDirectBridge: session close during debounce or signal error clears t
     resolved = res
     return res
   })
-  await expectClosed(bridge, pending, () => resolved, 'set-remote-failed')
+  // The response reason comes from the closed failure vocabulary, never from
+  // the thrown message, so the offer failure reports `invalid-offer`.
+  await expectClosed(bridge, pending, () => resolved, 'invalid-offer')
 })
 
 function createDirectClientHarness(options = {}) {
@@ -3150,6 +3855,12 @@ function createDirectClientHarness(options = {}) {
     signalCalls: 0,
     peers: [],
     dcs: [],
+    getStats: options.getStats || null,
+    iceResponder: options.iceResponder || (() => ({
+      ok: true,
+      status: 200,
+      body: { ok: true, iceServers: [], stunServers: ['stun:s.test:19393'] },
+    })),
     signalResponder: options.signalResponder || (() => ({
       ok: true,
       status: 200,
@@ -3192,6 +3903,7 @@ function createDirectClientHarness(options = {}) {
       return Promise.resolve()
     }
     addIceCandidate() { return Promise.resolve() }
+    getStats() { return Promise.resolve(state.getStats ? state.getStats() : new Map()) }
     close() { this.closed = true; this.connectionState = 'closed'; this.iceConnectionState = 'closed' }
   }
 
@@ -3201,9 +3913,23 @@ function createDirectClientHarness(options = {}) {
     RTCPeerConnection: FakePeerConnection,
     WebSocket: function FakeNativeWs(url) { this.url = url; this.native = true },
     addEventListener: (ev, fn) => winListeners.set(ev, fn),
-    fetch: async (url) => {
+    fetch: async (url, init) => {
       if (String(url).includes('/pwa/direct/ice')) {
-        return { ok: true, status: 200, json: async () => ({ ok: true, iceServers: [], stunServers: ['stun:s.test:19393'] }) }
+        const resp = await state.iceResponder(init)
+        return {
+          ok: Boolean(resp.ok),
+          status: resp.status ?? 200,
+          json: async () => {
+            if (resp.abortableBody) {
+              return await new Promise((_, reject) => {
+                const fail = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+                if (init?.signal?.aborted) { fail(); return }
+                init?.signal?.addEventListener('abort', fail, { once: true })
+              })
+            }
+            return resp.body
+          },
+        }
       }
       if (String(url).includes('/pwa/direct/signal')) {
         state.signalCalls += 1
@@ -3212,6 +3938,13 @@ function createDirectClientHarness(options = {}) {
           ok: Boolean(resp.ok),
           status: resp.status,
           json: async () => {
+            if (resp.abortableBody) {
+              return await new Promise((_, reject) => {
+                const fail = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+                if (init?.signal?.aborted) { fail(); return }
+                init?.signal?.addEventListener('abort', fail, { once: true })
+              })
+            }
             if (resp.nonJson) throw new Error('not-json')
             return resp.body
           },
@@ -3220,12 +3953,13 @@ function createDirectClientHarness(options = {}) {
       return { ok: true, status: 200, json: async () => ({}) }
     },
   }
+  const fakeDocument = {
+    visibilityState: 'visible',
+    addEventListener: (ev, fn) => docListeners.set(ev, fn),
+  }
   const ctx = vm.createContext({
     window: fakeWindow,
-    document: {
-      visibilityState: 'visible',
-      addEventListener: (ev, fn) => docListeners.set(ev, fn),
-    },
+    document: fakeDocument,
     navigator: {
       connection: { addEventListener: (ev, fn) => connListeners.set(ev, fn) },
     },
@@ -3253,6 +3987,7 @@ function createDirectClientHarness(options = {}) {
   return {
     ctx,
     fakeWindow,
+    document: fakeDocument,
     state,
     timeouts,
     docListeners,
@@ -3429,11 +4164,12 @@ test('HostedDirectBridge: dc.onError ignores stale DataChannel callbacks from cl
     await flushMicrotasks()
     assert.equal(bridge.stats().activeSessions, 0, 'error from the live dc still closes the session')
     assert.equal(pc.closed, true)
-    assert.ok(logs.some((line) => line.includes('live-dc-error')))
+    assert.ok(logs.some((line) => line.includes('dc error')))
+    assert.ok(!logs.some((line) => line.includes('live-dc-error')), 'raw callback error text is not logged')
 
     dcLive.emitError('after-close-error')
     await flushMicrotasks()
-    assert.equal(logs.filter((line) => line.includes('after-close-error')).length, 0, 'late error after close is ignored')
+    assert.equal(logs.filter((line) => line.includes('dc error')).length, 1, 'late error after close is ignored')
   } finally {
     bridge.close()
   }
@@ -3657,7 +4393,9 @@ test('direct-client.js: stalled 503 response body keeps the 8s abort timer activ
   await h.flush()
   assert.equal(aborted, true, '8s abort timer must fire while body is unread')
   assert.equal(h.fakeWindow.__DSH_PWA__.connectionState?.phase, 'road-b')
-  assert.equal(h.fakeWindow.__DSH_PWA__.connectionState?.reason, 'signal-503')
+  // The body read itself was aborted by the signal watchdog, so the truthful
+  // failure reason is the timeout, not the HTTP status.
+  assert.equal(h.fakeWindow.__DSH_PWA__.connectionState?.reason, 'signal-timeout')
   assert.equal(h.fakeWindow.__DSH_PWA__.directStats().iceRestarts, 1, 'transient 503 schedules retry after abort')
 
   t.mock.timers.tick(1000)
@@ -3865,7 +4603,7 @@ test('HostedDirectBridge: a failed offer at full cap does not evict the healthy 
 
     failRemoteDescription = true
     const res = await bridge.handleSignal({ deviceId: 'dev-fail-offer', offerSdp: 'v=0' })
-    assert.deepEqual(res, { ok: false, reason: 'set-remote-failed' })
+    assert.deepEqual(res, { ok: false, reason: 'invalid-offer' })
     assert.equal(bridge.stats().activeSessions, 1, 'healthy session must remain active')
     assert.equal(pc.closed, false, 'healthy peer connection must stay open')
     assert.equal(dc.closed, false, 'healthy data channel must stay open')

@@ -771,7 +771,7 @@ for (const trigger of ['close', 'error']) {
     if (trigger === 'close') socket.closed = true
     socket.emit(trigger, Object.assign(new Error('bad fd'), { code: 'EBADF' }))
     const result = await probe
-    assert.deepEqual(result, { reflexiveEndpoint: null, natType: 'unknown' })
+    assert.deepEqual(result, { reflexiveEndpoint: null, natType: 'unknown', transportError: true })
     t.mock.timers.tick(5_000)
     await Promise.resolve()
     assert.equal(socket.sent.length, 2, 'aborted probe clears the retry timer and never resends')
@@ -796,7 +796,7 @@ test('probeStunNatType catches a dead-socket retry send instead of throwing from
   socket.closed = true
   t.mock.timers.tick(400)
   const result = await probe
-  assert.deepEqual(result, { reflexiveEndpoint: null, natType: 'unknown' })
+  assert.deepEqual(result, { reflexiveEndpoint: null, natType: 'unknown', transportError: true })
   assert.equal(socket.sent.length, 2, 'the failed retry never reached the wire')
 })
 
@@ -4579,8 +4579,8 @@ test('probeStunNatType on a closed socket cleans up its bind error listener with
     identity,
     timeoutMs: 500,
   })
-  assert.deepEqual(r1, { reflexiveEndpoint: null, natType: 'unknown' })
-  assert.deepEqual(r2, { reflexiveEndpoint: null, natType: 'unknown' })
+  assert.deepEqual(r1, { reflexiveEndpoint: null, natType: 'unknown', transportError: true })
+  assert.deepEqual(r2, { reflexiveEndpoint: null, natType: 'unknown', transportError: true })
   assert.equal(closedSock.listenerCount('error'), before, 'no error listeners leaked across repeated closed-socket probes')
 })
 
@@ -5116,4 +5116,612 @@ test('probeDirectPeer sends an encrypted PING without counting an outstanding ke
   assert.equal(sentPingFrames, pingsAtTick + 1, 'probeDirectPeer sent an immediate encrypted PING')
   assert.equal(unanswered, 0, 'probeDirectPeer must not count the in-flight keepalive PING as missed')
   sockB.send = origBSend
+})
+
+const { SimulatedNat } = require('./helpers/simulated-nat.cjs')
+
+test('SimulatedNat: STUN classification distinguishes cone vs symmetric NAT', async () => {
+  const primary = await startFakeStun()
+  const alt = await startFakeStun()
+  primary.behavior = (_packet, rinfo) => ({ ip: '198.51.100.10', port: rinfo.port })
+  alt.behavior = (_packet, rinfo) => ({ ip: '198.51.100.10', port: rinfo.port })
+
+  const nats = []
+  const sockets = []
+  try {
+    for (const natKind of ['full-cone', 'address-restricted-cone', 'port-restricted-cone']) {
+      const nat = new SimulatedNat({ type: natKind })
+      nats.push(nat)
+      const sock = await nat.createClientSocket(`client-${natKind}`)
+      sockets.push(sock)
+      const res = await probeStunNatType({
+        primaryHost: '127.0.0.1',
+        primaryPort: primary.port,
+        altPort: alt.port,
+        networkId: NET_ID,
+        identity: PROBE_IDENTITY,
+        timeoutMs: 500,
+        socket: sock,
+        interfaces: () => ({}),
+      })
+      assert.equal(res.natType, 'cone', `${natKind} should classify as cone`)
+      assert.match(res.reflexiveEndpoint ?? '', /^198\.51\.100\.10:\d+$/)
+      assert.equal(nat.externalEndpoints().length, 1, `${natKind} keeps a single external mapping`)
+    }
+
+    const symNat = new SimulatedNat({ type: 'symmetric' })
+    nats.push(symNat)
+    const symSock = await symNat.createClientSocket('client-symmetric')
+    sockets.push(symSock)
+    const symRes = await probeStunNatType({
+      primaryHost: '127.0.0.1',
+      primaryPort: primary.port,
+      altPort: alt.port,
+      networkId: NET_ID,
+      identity: PROBE_IDENTITY,
+      timeoutMs: 500,
+      socket: symSock,
+      interfaces: () => ({}),
+    })
+    assert.equal(symRes.natType, 'symmetric', 'symmetric NAT allocates distinct ports per destination')
+    assert.equal(symNat.externalEndpoints().length, 2, 'symmetric NAT created 2 mappings for 2 STUN servers')
+  } finally {
+    for (const s of sockets) { try { s.close() } catch {} }
+    for (const n of nats) { await n.close() }
+    await primary.close()
+    await alt.close()
+  }
+})
+
+test('SimulatedNat: simultaneous UDP hole punch succeeds across Full Cone, Address-Restricted Cone, and Port-Restricted Cone', async () => {
+  const stun = await startFakeStun()
+  const pairs = [
+    ['full-cone', 'full-cone'],
+    ['address-restricted-cone', 'address-restricted-cone'],
+    ['port-restricted-cone', 'port-restricted-cone'],
+  ]
+  try {
+    for (const [typeA, typeB] of pairs) {
+      const natA = new SimulatedNat({ type: typeA })
+      const natB = new SimulatedNat({ type: typeB })
+      const sockA = await natA.createClientSocket('node-a')
+      const sockB = await natB.createClientSocket('node-b')
+      const idA = generatePeerIdentity()
+      const idB = generatePeerIdentity()
+      const clockA = manualClock()
+      const clockB = manualClock()
+      let mgrA
+      let mgrB
+      try {
+        const probeA = await probeStunNatType({
+          primaryHost: '127.0.0.1',
+          primaryPort: stun.port,
+          networkId: NET_ID,
+          identity: idA,
+          timeoutMs: 500,
+          socket: sockA,
+        })
+        const probeB = await probeStunNatType({
+          primaryHost: '127.0.0.1',
+          primaryPort: stun.port,
+          networkId: NET_ID,
+          identity: idB,
+          timeoutMs: 500,
+          socket: sockB,
+        })
+        assert.ok(probeA.reflexiveEndpoint, `${typeA} discovered reflexive endpoint`)
+        assert.ok(probeB.reflexiveEndpoint, `${typeB} discovered reflexive endpoint`)
+
+        const readyA = defer()
+        const readyB = defer()
+        const inboundAllowedABefore = natA.stats.inboundAllowed
+        const inboundAllowedBBefore = natB.stats.inboundAllowed
+        mgrA = new PeerPunchManager({
+          networkId: NET_ID,
+          identity: idA,
+          socket: sockA,
+          clock: clockA,
+          interfaces: () => ({}),
+          onDirectReady: (nodeId, info) => readyA.resolve({ nodeId, ...info }),
+        })
+        mgrB = new PeerPunchManager({
+          networkId: NET_ID,
+          identity: idB,
+          socket: sockB,
+          clock: clockB,
+          interfaces: () => ({}),
+          onDirectReady: (nodeId, info) => readyB.resolve({ nodeId, ...info }),
+        })
+
+        await mgrA.ready()
+        await mgrB.ready()
+        mgrA.beginPunch({
+          peerNodeId: idB.nodeId,
+          peerPublicKeyHex: idB.publicKeyHex,
+          lanEndpoints: [],
+          reflexiveEndpoint: probeB.reflexiveEndpoint,
+        })
+        mgrB.beginPunch({
+          peerNodeId: idA.nodeId,
+          peerPublicKeyHex: idA.publicKeyHex,
+          lanEndpoints: [],
+          reflexiveEndpoint: probeA.reflexiveEndpoint,
+        })
+
+        // Pump 100ms burst ticks until both sides complete the handshake.
+        let done = false
+        const both = Promise.all([readyA.promise, readyB.promise]).then((res) => { done = true; return res })
+        for (let i = 0; i < 8 && !done; i++) {
+          await sleep(20)
+          clockA.advance(100)
+          clockB.advance(100)
+        }
+        const [infoA, infoB] = await withTimeout(both, 1500, `${typeA}<->${typeB} punch`)
+        assert.equal(infoA.nodeId, idB.nodeId)
+        assert.equal(infoB.nodeId, idA.nodeId)
+        // SimulatedNat external endpoints are loopback, which classifyPunchEndpoint maps to 'lan'.
+        assert.equal(infoA.mode, 'lan', `${typeA}<->${typeB} punch must use the loopback-classified lan path`)
+        assert.equal(infoB.mode, 'lan', `${typeB}<->${typeA} punch must use the loopback-classified lan path`)
+        assert.ok(natA.stats.inboundAllowed > inboundAllowedABefore, `${typeA} forwarded inbound peer traffic`)
+        assert.ok(natB.stats.inboundAllowed > inboundAllowedBBefore, `${typeB} forwarded inbound peer traffic`)
+      } finally {
+        mgrA?.close()
+        mgrB?.close()
+        try { sockA.close() } catch {}
+        try { sockB.close() } catch {}
+        await natA.close()
+        await natB.close()
+      }
+    }
+  } finally {
+    await stun.close()
+  }
+})
+
+test('SimulatedNat: fallback reasons distinguish zero-candidates, hello-timeout (Symmetric vs Port-Restricted), and ack-timeout', async () => {
+  const stun = await startFakeStun()
+  const natSym = new SimulatedNat({ type: 'symmetric' })
+  const natCone = new SimulatedNat({ type: 'port-restricted-cone' })
+  const sockSym = await natSym.createClientSocket('sym-node')
+  const sockCone = await natCone.createClientSocket('cone-node')
+  const idSym = generatePeerIdentity()
+  const idCone = generatePeerIdentity()
+  const clockSym = manualClock()
+  const clockCone = manualClock()
+  let mgrSym
+  let mgrCone
+  try {
+    const probeSym = await probeStunNatType({
+      primaryHost: '127.0.0.1',
+      primaryPort: stun.port,
+      networkId: NET_ID,
+      identity: idSym,
+      timeoutMs: 500,
+      socket: sockSym,
+    })
+    const probeCone = await probeStunNatType({
+      primaryHost: '127.0.0.1',
+      primaryPort: stun.port,
+      networkId: NET_ID,
+      identity: idCone,
+      timeoutMs: 500,
+      socket: sockCone,
+    })
+
+    const fallbacksSym = []
+    const fallbacksCone = []
+    mgrSym = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: idSym,
+      socket: sockSym,
+      clock: clockSym,
+      interfaces: () => ({}),
+      onPunchFallback: (peerNodeId, reason) => fallbacksSym.push({ peerNodeId, reason }),
+    })
+    mgrCone = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: idCone,
+      socket: sockCone,
+      clock: clockCone,
+      interfaces: () => ({}),
+      onPunchFallback: (peerNodeId, reason) => fallbacksCone.push({ peerNodeId, reason }),
+    })
+
+    await mgrSym.ready()
+    await mgrCone.ready()
+
+    // 1. Zero candidates -> zero-candidates fallback when punch window expires
+    const dummy = generatePeerIdentity()
+    mgrSym.beginPunch({ peerNodeId: dummy.nodeId, peerPublicKeyHex: dummy.publicKeyHex, lanEndpoints: [] })
+    clockSym.advance(1100)
+    assert.deepEqual(fallbacksSym.splice(0), [{ peerNodeId: dummy.nodeId, reason: 'zero-candidates' }])
+
+    // 2. Symmetric vs Port-Restricted Cone -> packets dropped by NAT -> hello-timeout
+    mgrSym.beginPunch({
+      peerNodeId: idCone.nodeId,
+      peerPublicKeyHex: idCone.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: probeCone.reflexiveEndpoint,
+    })
+    mgrCone.beginPunch({
+      peerNodeId: idSym.nodeId,
+      peerPublicKeyHex: idSym.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: probeSym.reflexiveEndpoint,
+    })
+    const droppedBefore = natCone.stats.inboundDropped
+    const deadline = Date.now() + 5000
+    for (;;) {
+      const bothReported = fallbacksSym.some((f) => f.peerNodeId === idCone.nodeId && f.reason === 'hello-timeout')
+        && fallbacksCone.some((f) => f.peerNodeId === idSym.nodeId && f.reason === 'hello-timeout')
+      if (bothReported && natCone.stats.inboundDropped > droppedBefore) break
+      assert.ok(Date.now() < deadline, 'symmetric punch traffic observed and both windows expired')
+      clockSym.advance(100)
+      clockCone.advance(100)
+      await sleep(5)
+    }
+    assert.ok(natCone.stats.inboundDropped > droppedBefore, 'port-restricted NAT dropped mismatched symmetric source port')
+    assert.ok(
+      fallbacksSym.some((f) => f.peerNodeId === idCone.nodeId && f.reason === 'hello-timeout'),
+      'symmetric side reports hello-timeout',
+    )
+    assert.ok(
+      fallbacksCone.some((f) => f.peerNodeId === idSym.nodeId && f.reason === 'hello-timeout'),
+      'cone side reports hello-timeout',
+    )
+  } finally {
+    mgrSym?.close()
+    mgrCone?.close()
+    try { sockSym.close() } catch {}
+    try { sockCone.close() } catch {}
+    await natSym.close()
+    await natCone.close()
+    await stun.close()
+  }
+
+  // 3. ack-timeout: peer sends a valid signed HELLO (so local marks receivedHello=true)
+  //    but drops ACK packets so handshake never completes before the 1000ms window expires.
+  const idLocal = generatePeerIdentity()
+  const idRemote = generatePeerIdentity()
+  const clockLocal = manualClock()
+  const fallbacksLocal = []
+  const remoteSock = dgram.createSocket('udp4')
+  await new Promise((r) => remoteSock.bind(0, '127.0.0.1', r))
+  const remotePort = remoteSock.address().port
+  const localSock = dgram.createSocket('udp4')
+  await new Promise((r) => localSock.bind(0, '127.0.0.1', r))
+  const localPort = localSock.address().port
+  let mgrLocal
+  try {
+    mgrLocal = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: idLocal,
+      socket: localSock,
+      clock: clockLocal,
+      interfaces: () => ({}),
+      onPunchFallback: (peerNodeId, reason) => fallbacksLocal.push({ peerNodeId, reason }),
+    })
+    await mgrLocal.ready()
+    const eph = generateEphemeralX25519()
+    const hello = buildPeerHandshakeEnvelope({
+      kind: 'hello',
+      networkId: NET_ID,
+      identity: idRemote,
+      selfEphPubHex: eph.publicKeyHex,
+      peerNodeId: idLocal.nodeId,
+      peerEphPubHex: null,
+      nonce: randomBytes(8).toString('hex'),
+      timestamp: Date.now(),
+    })
+    mgrLocal.beginPunch({
+      peerNodeId: idRemote.nodeId,
+      peerPublicKeyHex: idRemote.publicKeyHex,
+      lanEndpoints: [`127.0.0.1:${remotePort}`],
+    })
+    const acks = []
+    remoteSock.on('message', (msg) => {
+      try { if (JSON.parse(msg.toString('utf8')).kind === 'zr-hello-ack') acks.push(msg) } catch {}
+    })
+    remoteSock.send(hello, localPort, '127.0.0.1')
+    const ackDeadline = Date.now() + 2000
+    while (acks.length === 0 && Date.now() < ackDeadline) await sleep(5)
+    assert.equal(acks.length, 1, 'local manager answered the inbound HELLO')
+    clockLocal.advance(1100)
+    assert.ok(
+      fallbacksLocal.some((f) => f.peerNodeId === idRemote.nodeId && f.reason === 'ack-timeout'),
+      'receiving HELLO without completing ACK reports ack-timeout',
+    )
+  } finally {
+    mgrLocal?.close()
+    try { localSock.close() } catch {}
+    remoteSock.close()
+  }
+})
+
+test('virtual clock: an inbound HELLO that revives an idle session keeps receivedHello, so the next expiry is ack-timeout not hello-timeout', async () => {
+  const idLocal = generatePeerIdentity()
+  const idRemote = generatePeerIdentity()
+  const clock = manualClock()
+  const fallbacks = []
+  const localSock = await openSocket()
+  const remoteSock = await openSocket()
+  let mgr
+  try {
+    mgr = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: idLocal,
+      socket: localSock,
+      clock,
+      interfaces: () => ({}),
+      // Only the inbound HELLO may revive this session; the silent reprobe stays far away.
+      reprobeInitialDelaysMs: [60_000, 120_000],
+      onPunchFallback: (peerNodeId, reason) => fallbacks.push({ peerNodeId, reason }),
+    })
+    await mgr.ready()
+    mgr.beginPunch({
+      peerNodeId: idRemote.nodeId,
+      peerPublicKeyHex: idRemote.publicKeyHex,
+      lanEndpoints: [endpointOf(remoteSock)],
+    })
+    clock.advance(1100)
+    assert.deepEqual(
+      fallbacks.splice(0),
+      [{ peerNodeId: idRemote.nodeId, reason: 'hello-timeout' }],
+      'a silent peer with candidates reports hello-timeout',
+    )
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'idle', 'window expiry returns the session to idle')
+
+    const acks = []
+    remoteSock.on('message', (msg) => {
+      try { if (JSON.parse(msg.toString('utf8')).kind === 'zr-hello-ack') acks.push(msg) } catch {}
+    })
+    const eph = generateEphemeralX25519()
+    const hello = buildPeerHandshakeEnvelope({
+      kind: 'hello',
+      networkId: NET_ID,
+      identity: idRemote,
+      selfEphPubHex: eph.publicKeyHex,
+      peerNodeId: idLocal.nodeId,
+      peerEphPubHex: null,
+      nonce: randomBytes(8).toString('hex'),
+      timestamp: Date.now(),
+    })
+    remoteSock.send(hello, localSock.address().port, '127.0.0.1')
+    const ackDeadline = Date.now() + 2000
+    while (acks.length === 0 && Date.now() < ackDeadline) await sleep(5)
+    assert.equal(acks.length, 1, 'the idle session answered the inbound HELLO')
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'punching', 'the HELLO revived the idle session')
+
+    clock.advance(1100)
+    assert.deepEqual(
+      fallbacks.splice(0),
+      [{ peerNodeId: idRemote.nodeId, reason: 'ack-timeout' }],
+      'the revived window reports ack-timeout because the HELLO receipt is known',
+    )
+  } finally {
+    mgr?.close()
+    try { localSock.close() } catch {}
+    try { remoteSock.close() } catch {}
+  }
+})
+
+test('virtual clock: onPunchAttempt counts real punch cycles only (duplicate beginPunch once, reprobe and idle HELLO revival each add one)', async () => {
+  const idLocal = generatePeerIdentity()
+  const idRemote = generatePeerIdentity()
+  const clock = manualClock()
+  const attempts = []
+  const fallbacks = []
+  const localSock = await openSocket()
+  const remoteSock = await openSocket()
+  let mgr
+  try {
+    mgr = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: idLocal,
+      socket: localSock,
+      clock,
+      interfaces: () => ({}),
+      reprobeInitialDelaysMs: [5000, 15000],
+      onPunchAttempt: (peerNodeId) => attempts.push(peerNodeId),
+      onPunchFallback: (peerNodeId, reason) => fallbacks.push({ peerNodeId, reason }),
+    })
+    await mgr.ready()
+    const peerInfo = {
+      peerNodeId: idRemote.nodeId,
+      peerPublicKeyHex: idRemote.publicKeyHex,
+      lanEndpoints: [endpointOf(remoteSock)],
+    }
+    mgr.beginPunch(peerInfo)
+    mgr.beginPunch(peerInfo)
+    assert.equal(attempts.length, 1, 'duplicate beginPunch on a live window starts no new attempt')
+    assert.deepEqual(attempts, [idRemote.nodeId])
+
+    clock.advance(1100)
+    assert.equal(fallbacks.length, 1)
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'idle')
+
+    // The scheduled reprobe (5s) starts the next cycle.
+    clock.advance(5000)
+    assert.equal(attempts.length, 2, 'reprobe starts one attempt')
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'punching')
+    clock.advance(1100)
+    assert.equal(fallbacks.length, 2)
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'idle')
+
+    // An inbound HELLO revives the idle session and starts exactly one more cycle.
+    const acks = []
+    remoteSock.on('message', (msg) => {
+      try { if (JSON.parse(msg.toString('utf8')).kind === 'zr-hello-ack') acks.push(msg) } catch {}
+    })
+    const eph = generateEphemeralX25519()
+    const hello = buildPeerHandshakeEnvelope({
+      kind: 'hello',
+      networkId: NET_ID,
+      identity: idRemote,
+      selfEphPubHex: eph.publicKeyHex,
+      peerNodeId: idLocal.nodeId,
+      peerEphPubHex: null,
+      nonce: randomBytes(8).toString('hex'),
+      timestamp: Date.now(),
+    })
+    remoteSock.send(hello, localSock.address().port, '127.0.0.1')
+    const ackDeadline = Date.now() + 2000
+    while (acks.length === 0 && Date.now() < ackDeadline) await sleep(5)
+    assert.equal(acks.length, 1, 'idle session answered the HELLO')
+    assert.equal(attempts.length, 3, 'idle HELLO revival starts one attempt')
+    assert.equal(mgr.peerState(idRemote.nodeId)?.state, 'punching')
+    clock.advance(1100)
+    assert.equal(fallbacks.length, 3, 'every started cycle ends in exactly one fallback')
+    assert.equal(attempts.length, 3, 'attempts match fallbacks once the window is idle again')
+  } finally {
+    mgr?.close()
+    try { localSock.close() } catch {}
+    try { remoteSock.close() } catch {}
+  }
+})
+
+test('SimulatedNat: mid-session NAT mapping expiry with external port rebind triggers direct-lost and recovers via re-punch', async () => {
+  const stun = await startFakeStun()
+  const natA = new SimulatedNat({ type: 'port-restricted-cone' })
+  const natB = new SimulatedNat({ type: 'port-restricted-cone' })
+  const sockA = await natA.createClientSocket('rebind-a')
+  const sockB = await natB.createClientSocket('rebind-b')
+  const idA = generatePeerIdentity()
+  const idB = generatePeerIdentity()
+  const clockA = manualClock()
+  const clockB = manualClock()
+  let mgrA
+  let mgrB
+  try {
+    const probeA1 = await probeStunNatType({
+      primaryHost: '127.0.0.1',
+      primaryPort: stun.port,
+      networkId: NET_ID,
+      identity: idA,
+      timeoutMs: 500,
+      socket: sockA,
+    })
+    const probeB1 = await probeStunNatType({
+      primaryHost: '127.0.0.1',
+      primaryPort: stun.port,
+      networkId: NET_ID,
+      identity: idB,
+      timeoutMs: 500,
+      socket: sockB,
+    })
+
+    let readyCountA = 0
+    let readyCountB = 0
+    let readyA = defer()
+    let readyB = defer()
+    const lostA = []
+    const lostB = []
+    const unansweredA = []
+
+    mgrA = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: idA,
+      socket: sockA,
+      clock: clockA,
+      interfaces: () => ({}),
+      onDirectReady: (info) => { readyCountA += 1; readyA.resolve(info) },
+      onDirectLost: (peerId) => lostA.push(peerId),
+      onPingUnanswered: (peerId, count) => unansweredA.push({ peerId, count }),
+    })
+    mgrB = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: idB,
+      socket: sockB,
+      clock: clockB,
+      interfaces: () => ({}),
+      onDirectReady: (info) => { readyCountB += 1; readyB.resolve(info) },
+      onDirectLost: (peerId) => lostB.push(peerId),
+    })
+
+    await mgrA.ready()
+    await mgrB.ready()
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: probeB1.reflexiveEndpoint,
+    })
+    mgrB.beginPunch({
+      peerNodeId: idA.nodeId,
+      peerPublicKeyHex: idA.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: probeA1.reflexiveEndpoint,
+    })
+    let established = false
+    const p1 = Promise.all([readyA.promise, readyB.promise]).then((r) => { established = true; return r })
+    const establishDeadline = Date.now() + 5000
+    while (!established && Date.now() < establishDeadline) {
+      clockA.advance(100)
+      clockB.advance(100)
+      await sleep(5)
+    }
+    await withTimeout(p1, 1500, 'initial direct punch')
+
+    // Expire NAT A's mapping mid-session -> old external port closes, new packets bind a fresh port
+    // which NAT B (port-restricted-cone) drops because it only allowed A's old external port.
+    await natA.expireMappings()
+    assert.equal(natA.stats.rebinds, 1)
+
+    const lostDeadline = Date.now() + 5000
+    while (!(unansweredA.length >= 1 && lostA.includes(idB.nodeId) && lostB.includes(idA.nodeId))
+      && Date.now() < lostDeadline) {
+      clockA.advance(5000)
+      clockB.advance(5000)
+      await sleep(5)
+    }
+    assert.ok(unansweredA.length >= 1, 'unanswered keepalive pings observed after NAT rebind')
+    assert.ok(lostA.includes(idB.nodeId), 'node A detected direct-lost after NAT mapping expiry')
+    assert.ok(lostB.includes(idA.nodeId), 'node B detected direct-lost after NAT mapping expiry')
+
+    // Re-probe STUN to learn A's new external port and re-punch
+    const probeA2 = await probeStunNatType({
+      primaryHost: '127.0.0.1',
+      primaryPort: stun.port,
+      networkId: NET_ID,
+      identity: idA,
+      timeoutMs: 500,
+      socket: sockA,
+    })
+    assert.ok(probeA2.reflexiveEndpoint)
+    assert.notEqual(probeA2.reflexiveEndpoint, probeA1.reflexiveEndpoint, 'NAT rebind allocated a new external port')
+
+    readyA = defer()
+    readyB = defer()
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: probeB1.reflexiveEndpoint,
+    })
+    mgrB.beginPunch({
+      peerNodeId: idA.nodeId,
+      peerPublicKeyHex: idA.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: probeA2.reflexiveEndpoint,
+    })
+    let recovered = false
+    const p2 = Promise.all([readyA.promise, readyB.promise]).then((r) => { recovered = true; return r })
+    const recoverDeadline = Date.now() + 5000
+    while (!recovered && Date.now() < recoverDeadline) {
+      clockA.advance(100)
+      clockB.advance(100)
+      await sleep(5)
+    }
+    await withTimeout(p2, 1500, 're-punch recovery after NAT rebind')
+    assert.equal(readyCountA, 2)
+    assert.equal(readyCountB, 2)
+  } finally {
+    mgrA?.close()
+    mgrB?.close()
+    try { sockA.close() } catch {}
+    try { sockB.close() } catch {}
+    await natA.close()
+    await natB.close()
+    await stun.close()
+  }
 })
