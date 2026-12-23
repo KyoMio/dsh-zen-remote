@@ -1989,7 +1989,7 @@ test('⑬ self-hosted PWA UI hygiene, Peer/Host UI decoupling, native TLS base-d
 
 // ---------------------------------------------------------------------------
 // ⑭ 共享判定函数单一来源：isPlainObject / isRecord / isLoopbackOrPrivateHostname
-// 只能在各自的共享模块里定义，别处再定义（含同名 const 箭头函数）即失败。
+// 只能在各自的共享模块里定义，别处再定义（含同名 const 箭头函数）即失败。isIosUserAgent 同理。
 // 此前 isPlainObject / isRecord 在 src/ 与 gateway-server/ 下有二十来份副本，
 // 其中两份不排除数组；isLoopbackOrPrivateHostname 的 invite.ts 副本漏了
 // IPv6 方括号剥离，与 gateway-server 的两份分叉。
@@ -2006,6 +2006,10 @@ const SHARED_HELPER_HOMES = {
   isLoopbackOrPrivateHostname: {
     homes: ['src/peer/invite.ts', 'gateway-server/src/http/hostname.ts'],
     hint: '主仓请从 src/peer/invite.ts 导入，gateway-server 内请从 gateway-server/src/http/hostname.ts 导入；两边行为由 test/hostname-privacy-parity.test.mjs 比对',
+  },
+  isIosUserAgent: {
+    homes: ['src/client/ios-user-agent.ts'],
+    hint: '请从 src/client/ios-user-agent.ts 导入 isIosUserAgent（忽略大小写）。phone-chrome 的 isIosDevice 与 pwa/inject.js 的 isIOS 有意保持区分大小写，不要强行合并',
   },
 }
 // src/intercept.ts 的 isPlainObject 副本暂留：该文件的 summarySync 队列正在观察期，本次整改约定不改它。
@@ -2043,7 +2047,7 @@ function sharedHelperScanInputs() {
   return [...srcFiles, ...gatewayFiles].map((file) => ({ file, text: read(file) }))
 }
 
-test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname are defined only in their shared modules', () => {
+test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isIosUserAgent are defined only in their shared modules', () => {
   // Negative proof: the pre-refactor copies (function and const-arrow forms) must be caught.
   const pastCopies = [
     { file: 'src/relay-filter.ts', text: "function isPlainObject(value) {\n  return typeof value === 'object' && value !== null && !Array.isArray(value)\n}\n" },
@@ -2053,6 +2057,7 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname are defined onl
     { file: 'gateway-server/src/store/advanced-tuning.ts', text: "function isPlainObject(value) {\n  return typeof value === 'object' && value !== null && !Array.isArray(value);\n}\n" },
     { file: 'gateway-server/src/http/routes-admin.ts', text: "function isLoopbackOrPrivateHostname(hostname) {\n  return false;\n}\n" },
     { file: 'gateway-server/src/http/routes-networks.ts', text: "const isLoopbackOrPrivateHostname = (hostname) => false;\n" },
+    { file: 'src/client/pwa-install-guide.ts', text: "export function isIosUserAgent(ua, maxTouchPoints = 0) {\n  return /iPhone/i.test(ua)\n}\n" },
   ]
   const detected = scanSharedHelperDefinitions(pastCopies)
   assert.strictEqual(detected.length, pastCopies.length, 'expected scanner to catch every past copy, got: ' + JSON.stringify(detected))
@@ -2062,6 +2067,8 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname are defined onl
       { file: 'src/relay-filter.ts', text: "import { isPlainObject } from './plain-object.js'\n" },
       { file: 'src/plain-object.ts', text: 'export function isPlainObject(value) { return true }\n' },
       { file: 'gateway-server/src/http/hostname.ts', text: 'export function isLoopbackOrPrivateHostname(h) { return false }\n' },
+      { file: 'src/client/ios-user-agent.ts', text: 'export function isIosUserAgent(ua) { return false }\n' },
+      { file: 'src/client/pwa-install-guide.ts', text: "export { isIosUserAgent } from './ios-user-agent.ts'\n" },
     ]),
     [],
     'imports and the shared modules themselves must not be flagged',
@@ -2073,6 +2080,38 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname are defined onl
     [],
     '共享判定函数只能在共享模块里定义：\n  ' + offenders.join('\n  '),
   )
+})
+
+
+test('MobileNavToggle and MobileSessionHeader share createFrameScheduler instead of copying rAF coalesce', () => {
+  const nav = read('src/client/MobileNavToggle.tsx')
+  const header = read('src/client/MobileSessionHeader.tsx')
+  for (const [label, src] of [['MobileNavToggle', nav], ['MobileSessionHeader', header]]) {
+    assert.ok(
+      src.includes("from './frame-scheduler.ts'") || src.includes('from "./frame-scheduler.ts"'),
+      label + ' must import createFrameScheduler from frame-scheduler.ts',
+    )
+    assert.ok(
+      !/const cancelScheduled = ()/.test(src),
+      label + ' must not redefine the local cancelScheduled rAF helper',
+    )
+    assert.ok(
+      !/const scheduleSync = ()/.test(src),
+      label + ' must not redefine the local scheduleSync rAF helper',
+    )
+  }
+  // Negative proof against the pre-extract copies.
+  const past = [
+    'const cancelScheduled = (): void => {',
+    'const scheduleSync = (): void => {',
+    'rafId = requestAnimationFrame(() => {',
+  ]
+  for (const needle of past) {
+    assert.ok(
+      !nav.includes(needle) && !header.includes(needle),
+      'extracted files must not still contain ' + needle,
+    )
+  }
 })
 
 // ---------------------------------------------------------------------------
