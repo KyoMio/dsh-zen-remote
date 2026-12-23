@@ -22,7 +22,7 @@ import {
 } from '../client-data/settings-form.ts'
 import { isPwaGatewayContext } from './pwa-install-guide.ts'
 import { getFocusableElements } from './a11y/useFocusTrap.ts'
-import { isDocumentVisible, useSingleFlight, useVisibilityPolling } from './visibility-polling.ts'
+import { useVisibilityPolling } from './visibility-polling.ts'
 import { NS } from './locales.ts'
 
 export const DESKTOP_ONBOARDING_CSS = `
@@ -315,13 +315,13 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
     return () => mq.removeEventListener?.('change', onChange)
   }, [])
 
-  const loadSnapshot = useCallback(async (): Promise<void> => {
+  const loadSnapshot = useCallback(async ({ signal }: { signal: AbortSignal }): Promise<void> => {
     if (viaGateway || !isDesktopViewport) return
     try {
-      const adminRes = await fetch(ADMIN_STATUS_ROUTE)
+      const adminRes = await fetch(ADMIN_STATUS_ROUTE, { signal })
       if (!adminRes.ok) return
       const adminBody = (await adminRes.json().catch(() => undefined)) as AdminStatusBody | undefined
-      if (!adminBody || adminBody.ok !== true) return
+      if (signal.aborted || !adminBody || adminBody.ok !== true) return
 
       const rawRole = adminBody.config?.values?.role
       const role: 'host' | 'client' | 'peer' = rawRole === 'client' || rawRole === 'peer' ? rawRole : 'host'
@@ -338,7 +338,7 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
 
       let clientPaired = adminBody.config?.values?.deviceToken === '[configured]'
       if (role === 'client') {
-        const clientRes = await fetch(CLIENT_STATUS_ROUTE)
+        const clientRes = await fetch(CLIENT_STATUS_ROUTE, { signal })
         if (clientRes.ok) {
           const clientBody = (await clientRes.json().catch(() => undefined)) as { state?: unknown; servers?: unknown[] } | undefined
           if (clientBody !== undefined) {
@@ -353,13 +353,14 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
 
       let peerView: PeerStatusView | undefined
       if (role === 'peer') {
-        const peerRes = await fetch(CLIENT_PEER_STATUS_ROUTE)
+        const peerRes = await fetch(CLIENT_PEER_STATUS_ROUTE, { signal })
         if (peerRes.ok) {
           const peerBody = await peerRes.json().catch(() => undefined)
           peerView = derivePeerStatusView(peerBody)
         }
       }
 
+      if (signal.aborted) return
       setSnapshot({
         loaded: true,
         role,
@@ -371,8 +372,6 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
     } catch {
     }
   }, [viaGateway, isDesktopViewport])
-
-  const runSnapshot = useSingleFlight(loadSnapshot)
 
   const state = deriveDesktopOnboardingState({
     viaGateway,
@@ -388,39 +387,20 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
     migrationSnoozed,
   })
 
-  const pollingActive = !viaGateway && isDesktopViewport && !(snapshot.loaded && state.kind === 'hidden')
-  useVisibilityPolling(runSnapshot, 15_000, {
-    enabled: pollingActive,
-    immediate: true,
+  const active = !viaGateway && isDesktopViewport
+  const runSnapshot = useVisibilityPolling(loadSnapshot, snapshot.loaded && state.kind === 'hidden' ? null : 15_000, {
+    enabled: active,
   })
 
   useEffect(() => {
-    if (!pollingActive) return
-    const onFocus = (): void => {
-      if (isDocumentVisible()) void runSnapshot()
-    }
-    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('focus', onFocus)
-    }
+    if (!active || typeof window === 'undefined') return
+    window.addEventListener?.('focus', runSnapshot)
+    window.addEventListener?.(ONBOARDING_REFRESH_EVENT, runSnapshot)
     return () => {
-      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('focus', onFocus)
-      }
+      window.removeEventListener?.('focus', runSnapshot)
+      window.removeEventListener?.(ONBOARDING_REFRESH_EVENT, runSnapshot)
     }
-  }, [pollingActive, runSnapshot])
-
-  useEffect(() => {
-    if (viaGateway || !isDesktopViewport) return
-    const onRefresh = (): void => { void runSnapshot() }
-    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener(ONBOARDING_REFRESH_EVENT, onRefresh)
-    }
-    return () => {
-      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener(ONBOARDING_REFRESH_EVENT, onRefresh)
-      }
-    }
-  }, [viaGateway, isDesktopViewport, runSnapshot])
+  }, [active, runSnapshot])
 
   useEffect(() => () => {
     if (retryTimerRef.current !== undefined) clearTimeout(retryTimerRef.current)

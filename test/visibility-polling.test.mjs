@@ -1,33 +1,14 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import { createHookRuntime, loadClientModule, makeJsxRuntime } from './helpers/client-bundle-harness.mjs'
 
 import { ONBOARDING_REFRESH_EVENT } from '../src/client-data/desktop-onboarding.ts'
 import { ZenRemoteSettingsForm } from '../src/client-data/settings-form.ts'
 import { en } from '../src/client/locales.ts'
 
-const CLIENT_BUNDLE = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
-
 function loadBundledModule(entry, stubs) {
-  const patched = CLIENT_BUNDLE.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    `return __localRequire(${JSON.stringify(entry)});`,
-  )
-  let loaded = null
-  const targetWindow = globalThis.window ?? {}
-  const prevLoader = targetWindow.__ModuleLoader__
-  targetWindow.__ModuleLoader__ = {
-    load(reg) {
-      loaded = reg.factory((id) => stubs[id] ?? {})
-    },
-  }
-  try {
-    new Function('window', patched)(targetWindow)
-  } finally {
-    if (prevLoader === undefined) delete targetWindow.__ModuleLoader__
-    else targetWindow.__ModuleLoader__ = prevLoader
-  }
-  return loaded
+  return loadClientModule(entry, stubs, globalThis.window)
 }
 
 function createPeerForm(role = 'peer') {
@@ -92,113 +73,31 @@ function createFakeVisibilityDocument(initialState = 'visible') {
 }
 
 function createHookRunner() {
-  const states = []
-  const refs = []
-  const memos = []
-  const callbacks = []
-  const effects = []
-  const cleanups = []
-  const ids = []
-  let hookIdx = 0
-  let dirty = false
+  const runtime = createHookRuntime()
   const stateUpdates = []
-
-  const depsChanged = (prev, next) => {
-    if (prev === undefined || next === undefined) return true
-    if (prev.length !== next.length) return true
-    return next.some((v, i) => !Object.is(v, prev[i]))
+  const { useState } = runtime.react
+  runtime.react.useState = (init) => {
+    const [value, setState] = useState(init)
+    return [value, next => {
+      stateUpdates.push(next)
+      setState(next)
+    }]
   }
-
-  const react = {
-    useState(init) {
-      const i = hookIdx++
-      if (!(i in states)) states[i] = typeof init === 'function' ? init() : init
-      const setState = (next) => {
-        const val = typeof next === 'function' ? next(states[i]) : next
-        stateUpdates.push({ index: i, prev: states[i], next: val })
-        if (!Object.is(val, states[i])) {
-          states[i] = val
-          dirty = true
-        }
-      }
-      return [states[i], setState]
-    },
-    useRef(init) {
-      const i = hookIdx++
-      if (!(i in refs)) refs[i] = { current: init }
-      return refs[i]
-    },
-    useCallback(fn, deps) {
-      const i = hookIdx++
-      const prev = callbacks[i]
-      if (prev === undefined || depsChanged(prev.deps, deps)) callbacks[i] = { fn, deps }
-      return callbacks[i].fn
-    },
-    useMemo(fn, deps) {
-      const i = hookIdx++
-      const prev = memos[i]
-      if (prev === undefined || depsChanged(prev.deps, deps)) memos[i] = { value: fn(), deps }
-      return memos[i].value
-    },
-    useId() {
-      const i = hookIdx++
-      if (!(i in ids)) ids[i] = `:r${i}:`
-      return ids[i]
-    },
-    useSyncExternalStore(subscribe, getSnapshot) {
-      const [, setTick] = react.useState(0)
-      react.useEffect(() => subscribe(() => setTick((n) => n + 1)), [subscribe])
-      return getSnapshot()
-    },
-    useEffect(fn, deps) {
-      const i = hookIdx++
-      const prev = effects[i]
-      const shouldRun = prev === undefined || depsChanged(prev.deps, deps)
-      effects[i] = { fn, deps, shouldRun }
-    },
-  }
-
-  const render = (fn) => {
-    let output
-    for (let guard = 0; guard < 12; guard += 1) {
-      dirty = false
-      hookIdx = 0
-      output = fn()
-      for (let i = 0; i < effects.length; i += 1) {
-        if (!effects[i]?.shouldRun) continue
-        effects[i].shouldRun = false
-        cleanups[i]?.()
-        cleanups[i] = effects[i].fn()
-      }
-      if (!dirty) break
-    }
-    return output
-  }
-
-  const unmount = () => {
-    for (let i = 0; i < cleanups.length; i += 1) {
-      cleanups[i]?.()
-      cleanups[i] = undefined
-    }
-    for (const effect of effects) {
-      if (effect) effect.shouldRun = false
-    }
-  }
-
   return {
-    react,
-    render,
-    unmount,
+    react: runtime.react,
     stateUpdates,
-    isDirty: () => dirty,
+    unmount: runtime.cleanup,
+    render(fn) {
+      for (let i = 0; i < 12; i++) {
+        const tree = runtime.render(fn)
+        if (!runtime.isDirty()) return tree
+      }
+      assert.fail('component did not settle')
+    },
   }
 }
 
-const JSX_STUB = {
-  jsx: (type, props) => ({ type, props }),
-  jsxs: (type, props) => ({ type, props }),
-  Fragment: Symbol('Fragment'),
-}
+const JSX_STUB = makeJsxRuntime()
 
 test('useVisibilityPolling pauses while hidden, catches up once on visible, and deduplicates slow in-flight requests', async (t) => {
   t.mock.timers.enable({ apis: ['setInterval', 'Date'] })
@@ -267,6 +166,29 @@ test('useVisibilityPolling pauses while hidden, catches up once on visible, and 
   runner.unmount()
   t.mock.timers.tick(30_000)
   assert.equal(calls, 4, 'unmount stops all polling')
+})
+
+test('a stalled request expires, and its late response cannot unlock a newer request', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const runner = createHookRunner()
+  const { useVisibilityPolling } = loadBundledModule('./client/visibility-polling.js', { react: runner.react })
+  const requests = []
+  const refresh = runner.render(() => useVisibilityPolling(({ signal }) => {
+    const request = createDeferred()
+    requests.push({ signal, ...request })
+    return request.promise
+  }, null))
+  assert.equal(requests.length, 1)
+  t.mock.timers.tick(30_000)
+  assert.equal(requests[0].signal.aborted, true)
+  refresh()
+  assert.equal(requests.length, 2)
+  requests[0].resolve()
+  await flushMicrotasks()
+  refresh()
+  assert.equal(requests.length, 2, 'a late response must not release the current request')
+  runner.unmount()
+  assert.equal(requests[1].signal.aborted, true)
 })
 
 test('useVisibilityPolling defaults to visible when document or document.visibilityState is absent', (t) => {
@@ -443,23 +365,31 @@ test('DesktopOnboardingPill deduplicates visibilitychange/focus/refresh and stop
   await resolveNext()
   assert.equal(render(), null, 'configured host hides onboarding pill')
 
-  // Once loaded && state.kind === 'hidden', 15,000ms periodic polling and focus must stop
   t.mock.timers.tick(60_000)
+  assert.equal(fetchCount, 2, 'hidden onboarding pill pauses periodic requests')
   dispatchWin('focus')
-  fakeDoc.setVisibility('hidden')
-  fakeDoc.setVisibility('visible')
-  t.mock.timers.tick(30_000)
-  assert.equal(fetchCount, 2, 'hidden onboarding pill must stop 15,000ms periodic polling')
-
-  // Explicit ONBOARDING_REFRESH_EVENT still wakes it up
-  ingressMode = 'off'
-  dispatchWin(ONBOARDING_REFRESH_EVENT)
-  assert.equal(fetchCount, 3, 'ONBOARDING_REFRESH_EVENT still triggers refresh while hidden')
+  assert.equal(fetchCount, 3, 'focus rechecks configuration even while the pill is hidden')
   await resolveNext()
-  assert.notEqual(render(), null, 'pill re-awakens when state becomes visible again')
+  fakeDoc.setVisibility('hidden')
+  dispatchWin('focus')
+  assert.equal(fetchCount, 3, 'a background focus event cannot start a fetch')
+
+  // A CLI change does not dispatch an event into this window.
+  ingressMode = 'off'
+  fakeDoc.setVisibility('visible')
+  dispatchWin('focus')
+  assert.equal(fetchCount, 4, 'activation and focus coalesce into one external config check')
+  await resolveNext()
+  assert.notEqual(render(), null, 'the button returns after the configuration changes')
+  assert.equal(fetchCount, 4, 'resuming the timer does not fetch twice')
 
   t.mock.timers.tick(15_000)
-  assert.equal(fetchCount, 4, 'periodic polling resumes once pill is visible again')
+  assert.equal(fetchCount, 5, 'periodic polling resumes once the pill is visible again')
+  ingressMode = 'caddy'
+  await resolveNext()
+  assert.equal(render(), null)
+  dispatchWin(ONBOARDING_REFRESH_EVENT)
+  assert.equal(fetchCount, 6, 'an explicit refresh works even when the pill is hidden')
   await resolveNext()
 
   runner.unmount()
@@ -667,6 +597,8 @@ test('SettingsSection pauses loadPeerStatus, loadStatus, and setNow while hidden
   }
 
   let peerCalls = 0
+  let clientCalls = 0
+  let pendingSignal
   let adminCalls = 0
   let deferPeer = false
   let pendingPeer = null
@@ -675,11 +607,16 @@ test('SettingsSection pauses loadPeerStatus, loadStatus, and setNow while hidden
     status: 200,
     json: async () => body,
   })
-  globalThis.fetch = async (url) => {
+  globalThis.fetch = async (url, options) => {
     const target = String(url)
+    if (target.endsWith('/client/status')) {
+      clientCalls += 1
+      return jsonResponse({ state: 'connected' })
+    }
     if (target.endsWith('/client/peer/status')) {
       peerCalls += 1
       if (deferPeer) {
+        pendingSignal = options.signal
         pendingPeer = createDeferred()
         await pendingPeer.promise
       }
@@ -772,9 +709,27 @@ test('SettingsSection pauses loadPeerStatus, loadStatus, and setNow while hidden
   t.mock.timers.tick(15_000)
   assert.equal(peerCalls, peerHiddenStart + 1, 'slow loadPeerStatus must not overlap concurrent requests')
 
+  props.config = createPeerForm('client')
+  render()
+  assert.equal(pendingSignal.aborted, true, 'switching roles cancels the pending peer request')
+  assert.equal(clientCalls, 1)
+  await flushMicrotasks()
+  render()
+  await flushMicrotasks()
+  const beforeStaleResponse = runner.stateUpdates.length
   pendingPeer.resolve()
   deferPeer = false
   await flushMicrotasks()
+  assert.equal(runner.stateUpdates.length, beforeStaleResponse, 'the previous role cannot publish after switching')
+  t.mock.timers.tick(15_000)
+  assert.equal(clientCalls, 2)
+  assert.equal(peerCalls, peerHiddenStart + 1)
+  await flushMicrotasks()
+  props.config = form
+  render()
+  assert.equal(peerCalls, peerHiddenStart + 2, 'switching back refreshes immediately')
+  t.mock.timers.tick(15_000)
+  assert.equal(clientCalls, 2, 'the connected client interval stops on a peer row')
   runner.unmount()
 })
 

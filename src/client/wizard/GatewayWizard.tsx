@@ -650,7 +650,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
   const clientTicketRef = useRef(0)
   const clientManualCountRef = useRef(0)
-  const loadClientStatus = useCallback(async (options?: { manual?: boolean }): Promise<void> => {
+  const loadClientStatus = useCallback(async (options?: { manual?: boolean; signal?: AbortSignal }): Promise<void> => {
     const manual = options?.manual === true
     const mine = ++clientTicketRef.current
     if (manual) {
@@ -658,10 +658,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       setClientRefreshing(true)
     }
     try {
-      const response = await fetch(CLIENT_STATUS_ROUTE)
+      const response = await fetch(CLIENT_STATUS_ROUTE, { signal: options?.signal ?? null })
       if (response.ok) {
         const body = (await response.json()) as ClientStatusBody
-        if (mine === clientTicketRef.current) {
+        if (!options?.signal?.aborted && mine === clientTicketRef.current) {
           setClientView(deriveClientStatusView(body))
         }
       }
@@ -679,7 +679,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   // undefined and the overview renders the not-joined copy.
   const peerTicketRef = useRef(0)
   const peerManualCountRef = useRef(0)
-  const loadPeerStatus = useCallback(async (options?: { manual?: boolean }): Promise<void> => {
+  const loadPeerStatus = useCallback(async (options?: { manual?: boolean; signal?: AbortSignal }): Promise<void> => {
     const manual = options?.manual === true
     const mine = ++peerTicketRef.current
     if (manual) {
@@ -687,10 +687,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       setPeerRefreshing(true)
     }
     try {
-      const response = await fetch(CLIENT_PEER_STATUS_ROUTE)
+      const response = await fetch(CLIENT_PEER_STATUS_ROUTE, { signal: options?.signal ?? null })
       if (response.ok) {
         const body = await response.json()
-        if (mine === peerTicketRef.current) {
+        if (!options?.signal?.aborted && mine === peerTicketRef.current) {
           setPeerView(derivePeerStatusView(body))
         }
       }
@@ -942,21 +942,21 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   }
 
   const hostTicketRef = useRef(0)
-  const loadHostStatus = useCallback(async (): Promise<void> => {
+  const loadHostStatus = useCallback(async (options?: { signal: AbortSignal }): Promise<void> => {
     const mine = ++hostTicketRef.current
     try {
       const [wizardResponse, adminResponse, bridgeResponse] = await Promise.all([
-        viaGateway ? undefined : fetch(WIZARD_STATUS_ROUTE).catch(() => undefined),
-        hosted ? undefined : fetch(ADMIN_STATUS_ROUTE),
-        viaGateway ? undefined : fetch(ADMIN_PLUGIN_BRIDGE_ROUTE).catch(() => undefined),
+        viaGateway ? undefined : fetch(WIZARD_STATUS_ROUTE, options).catch(() => undefined),
+        hosted ? undefined : fetch(ADMIN_STATUS_ROUTE, options),
+        viaGateway ? undefined : fetch(ADMIN_PLUGIN_BRIDGE_ROUTE, options).catch(() => undefined),
       ])
       // Hosted HTTP and WebRTC both deny admin routes. After that explicit
       // verdict, poll only the authenticated, read-only peer summary.
       if (hosted || (adminResponse?.status === 403 && (await adminResponse.json())?.reason === 'hosted-forbidden')) {
-        const summary = await fetch(REMOTE_STATUS_ROUTE)
+        const summary = await fetch(REMOTE_STATUS_ROUTE, options)
           .then(response => response.ok ? response.json() : undefined)
           .catch(() => undefined)
-        if (mine !== hostTicketRef.current) return
+        if (options?.signal.aborted || mine !== hostTicketRef.current) return
         const connected = summary?.peerMode === true
         setStatusFailed(!connected)
         setRemoteStatus({ hosted: true, peerOverview: connected ? summary.peerOverview : undefined })
@@ -964,10 +964,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       }
       if (wizardResponse?.ok) {
         const body = (await wizardResponse.json()) as WizardStatusBody
-        if (mine === hostTicketRef.current && body?.ok === true) setWizardStatus(body)
+        if (!options?.signal.aborted && mine === hostTicketRef.current && body?.ok === true) setWizardStatus(body)
       }
       const body = adminResponse?.ok ? (await adminResponse.json()) as AdminStatusBody : undefined
-      if (mine === hostTicketRef.current) {
+      if (!options?.signal.aborted && mine === hostTicketRef.current) {
         setShowRemoteEnvironments(shouldShowRemoteEnvironments(body))
         setStatusFailed(body?.ok !== true)
         if (body?.ok === true) {
@@ -985,7 +985,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       }
       if (bridgeResponse?.ok === true) {
         const body = (await bridgeResponse.json().catch(() => undefined)) as { value?: { plugins?: unknown } } | undefined
-        if (mine === hostTicketRef.current && Array.isArray(body?.value?.plugins)) {
+        if (!options?.signal.aborted && mine === hostTicketRef.current && Array.isArray(body?.value?.plugins)) {
           const parsed: AdminBridgeRowView[] = []
           for (const item of body.value.plugins) {
             const row = readAdminBridgeRow(item)
@@ -995,7 +995,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         }
       }
     } catch {
-      if (mine === hostTicketRef.current) {
+      if (!options?.signal.aborted && mine === hostTicketRef.current) {
         setShowRemoteEnvironments(false)
         setStatusFailed(true)
       }
@@ -1078,7 +1078,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   })
   useVisibilityPolling(loadHostStatus, hostStatusIntervalMs, {
     enabled: hostStatusPollActive,
-    immediate: true,
+    scope: hosted ? 'hosted' : viaGateway ? 'gateway' : effectivePeer ? 'peer' : 'host',
   })
 
   const runDeviceAction = async (payload: Record<string, unknown>): Promise<void> => {
@@ -1788,21 +1788,22 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   // leaves the previous mode's status bar or notices on screen.
   const caddyPath = wizardRole === 'host' && path === 'caddy'
   const tunnelPath = wizardRole === 'host' && path === 'cloudflared'
-  const pollIngressState = async (route: string, apply: (state: CaddyState) => void): Promise<void> => {
+  const pollIngressState = async (route: string, apply: (state: CaddyState) => void, signal: AbortSignal): Promise<void> => {
     try {
-      const response = await fetch(route)
+      const response = await fetch(route, { signal })
       if (!response.ok) return
       const body = (await response.json()) as { state?: unknown }
+      if (signal.aborted) return
       if (body?.state === 'running' || body?.state === 'stopped' || body?.state === 'never-started') apply(body.state)
     } catch {
     }
   }
   const pollCaddyState = useCallback(
-    (): Promise<void> => pollIngressState(WIZARD_CADDY_STATUS_ROUTE, setCaddyState),
+    ({ signal }: { signal: AbortSignal }): Promise<void> => pollIngressState(WIZARD_CADDY_STATUS_ROUTE, setCaddyState, signal),
     [],
   )
   const pollTunnelState = useCallback(
-    (): Promise<void> => pollIngressState(WIZARD_TUNNEL_STATUS_ROUTE, setTunnelState),
+    ({ signal }: { signal: AbortSignal }): Promise<void> => pollIngressState(WIZARD_TUNNEL_STATUS_ROUTE, setTunnelState, signal),
     [],
   )
   useVisibilityPolling(pollCaddyState, 3000, {

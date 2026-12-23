@@ -5612,6 +5612,7 @@ test('push and notificationclick preserve sessionId/url, focus + postMessage wit
   let focusCalls = 0
   const postedToClient = []
   let activeClients = [{
+    url: ORIGIN + '/',
     focus: async () => { focusCalls += 1 },
     navigate: () => { navigateCalls += 1 },
     postMessage: (m) => { postedToClient.push(m) }
@@ -6032,10 +6033,12 @@ test('SW notificationclick: failed focus falls back to next window then openWind
   const opened = []
   const clients = [
     {
+      url: ORIGIN + '/',
       focus: async () => { focus1 += 1; throw new Error('focus failed') },
       postMessage: (m) => posted.push({ target: 1, m })
     },
     {
+      url: ORIGIN + '/',
       focus: async () => { focus2 += 1 },
       postMessage: (m) => posted.push({ target: 2, m })
     }
@@ -6062,8 +6065,8 @@ test('SW notificationclick: failed focus falls back to next window then openWind
   let failA = 0
   let failB = 0
   activeClients = [
-    { focus: async () => { failA += 1; throw new Error('a') }, postMessage: () => { throw new Error('must not post') } },
-    { focus: async () => { failB += 1; throw new Error('b') }, postMessage: () => { throw new Error('must not post') } }
+    { url: ORIGIN + '/', focus: async () => { failA += 1; throw new Error('a') }, postMessage: () => { throw new Error('must not post') } },
+    { url: ORIGIN + '/', focus: async () => { failB += 1; throw new Error('b') }, postMessage: () => { throw new Error('must not post') } }
   ]
   const waits2 = []
   sw.listeners.notificationclick({
@@ -7720,4 +7723,217 @@ test('sw: notifyAuthLost rejects messages carrying a launchId issued by the curr
   )
   const runtimeCache = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
   assert.strictEqual(await runtimeCache.match(ORIGIN + '/assets/revoked-chunk-Abcd1234.js'), undefined)
+})
+
+test('sw: cold-start /?session=<id> hits cached app shell while unknown query params stay network-first', async () => {
+  const manifest = {
+    rev: 'g-deeplink',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const html = manifestHtml(manifest)
+  let rootCalls = 0
+  let unknownCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u.includes('/assets/') || u.includes('/pwa/')) {
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+    }
+    if (u === ORIGIN + '/') {
+      rootCalls += 1
+      if (rootCalls === 1) {
+        return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"dl-1"' } })
+      }
+      return new Response(null, { status: 304, headers: { ETag: 'W/"dl-1"' } })
+    }
+    if (u.includes('foo=bar')) {
+      unknownCalls += 1
+      return new Response('<html><body>unknown-network-first</body></html>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8' }
+      })
+    }
+    throw new Error('unexpected direct navigation fetch: ' + u)
+  })
+
+  // Seed NAV_CACHE via initial root navigation.
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+  assert.strictEqual(rootCalls, 1)
+
+  // Cold-start notification deep-link /?session=<id> must serve the cached app shell and revalidate '/'.
+  const deepRes = await dispatchFetch(sw, {
+    method: 'GET',
+    url: ORIGIN + '/?session=sess-42',
+    mode: 'navigate'
+  }).waitUntilDone()
+  const deepText = await deepRes.text()
+  assert.strictEqual(deepRes.headers.get('X-DSH-SW-Shell'), '1', '/?session=<id> hits cached app shell')
+  assert.ok(deepText.includes('index-HashOne1.js'), 'cached app shell body is returned')
+  assert.doesNotMatch(deepText, /__dsh_pwa_retry=1/)
+  assert.strictEqual(rootCalls, 2, 'revalidation fetched / instead of falling back to networkFirstNavigation')
+
+  // Unknown query params on / must stay on networkFirstNavigation.
+  const unknownRes1 = await dispatchFetch(sw, {
+    method: 'GET',
+    url: ORIGIN + '/?foo=bar',
+    mode: 'navigate'
+  }).waitUntilDone()
+  assert.strictEqual(await unknownRes1.text(), '<html><body>unknown-network-first</body></html>')
+  assert.strictEqual(unknownRes1.headers.get('X-DSH-SW-Shell'), null)
+
+  const unknownRes2 = await dispatchFetch(sw, {
+    method: 'GET',
+    url: ORIGIN + '/?session=sess-42&foo=bar',
+    mode: 'navigate'
+  }).waitUntilDone()
+  assert.strictEqual(await unknownRes2.text(), '<html><body>unknown-network-first</body></html>')
+  assert.strictEqual(unknownRes2.headers.get('X-DSH-SW-Shell'), null)
+  assert.strictEqual(unknownCalls, 2)
+})
+
+test('sw: serveCachedLaunch retry preserves session parameter and safely encodes special characters', async () => {
+  const manifest = {
+    rev: 'g-retry-session',
+    entries: [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-a/client.js&rev=aaaa1111', rev: 'aaaa1111', entries: ['pkg-a'] }]
+  }
+  const html = manifestHtml(manifest)
+  let rootCalls = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u.includes('/assets/') || u.includes('/pwa/')) {
+      return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
+    }
+    rootCalls += 1
+    if (rootCalls === 1) {
+      return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"good"' } })
+    }
+    return new Response(null, { status: 304, headers: { ETag: 'W/"mismatch"' } })
+  })
+
+  await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
+
+  // Normal session parameter is preserved on retry.
+  const retryWithSession = await dispatchFetch(sw, {
+    method: 'GET',
+    url: ORIGIN + '/?session=sess-42',
+    mode: 'navigate'
+  }).waitUntilDone()
+  const retryText = await retryWithSession.text()
+  assert.ok(
+    retryText.includes('<script>location.replace("/?session=sess-42&__dsh_pwa_retry=1")</script>'),
+    'retry script preserves session parameter: ' + retryText
+  )
+
+  // Special characters in session parameter are URL-encoded and safely escaped in the script literal.
+  const tricky = 'a"</script>/b\'<img'
+  const retryTricky = await dispatchFetch(sw, {
+    method: 'GET',
+    url: ORIGIN + '/?session=' + encodeURIComponent(tricky),
+    mode: 'navigate'
+  }).waitUntilDone()
+  const trickyText = await retryTricky.text()
+  const match = trickyText.match(/<script>location\.replace\(("(?:[^"\\]|\\.)*")\)<\/script>/)
+  assert.ok(match, 'retry script contains a valid JSON string literal')
+  assert.doesNotMatch(match[1], /</, 'serialized retry literal must escape < characters')
+  const parsedTarget = new URL(JSON.parse(match[1]), ORIGIN)
+  assert.strictEqual(parsedTarget.pathname, '/')
+  assert.strictEqual(parsedTarget.searchParams.get('session'), tricky)
+  assert.strictEqual(parsedTarget.searchParams.get('__dsh_pwa_retry'), '1')
+
+  // Empty session parameter or bare '/' keeps the canonical /?__dsh_pwa_retry=1 retry URL.
+  const retryEmpty = await dispatchFetch(sw, {
+    method: 'GET',
+    url: ORIGIN + '/?session=',
+    mode: 'navigate'
+  }).waitUntilDone()
+  assert.ok(
+    (await retryEmpty.text()).includes('<script>location.replace("/?__dsh_pwa_retry=1")</script>'),
+    'empty session parameter falls back to /?__dsh_pwa_retry=1'
+  )
+
+  const retryRoot = await dispatchFetch(sw, {
+    method: 'GET',
+    url: ORIGIN + '/',
+    mode: 'navigate'
+  }).waitUntilDone()
+  assert.ok(
+    (await retryRoot.text()).includes('<script>location.replace("/?__dsh_pwa_retry=1")</script>'),
+    'root navigation without session keeps /?__dsh_pwa_retry=1'
+  )
+})
+
+test('sw: notificationclick skips non-app-shell windows, focuses app-shell window, and falls back to openWindow when none exist', async () => {
+  const focusedUrls = []
+  const posted = []
+  const opened = []
+  let navigateCalls = 0
+
+  const makeClient = (url) => ({
+    url,
+    focus: async () => { focusedUrls.push(url) },
+    navigate: () => { navigateCalls += 1 },
+    postMessage: (m) => { posted.push({ url, m }) }
+  })
+
+  let activeClients = [
+    makeClient(ORIGIN + '/lan-gate/pair'),
+    makeClient(ORIGIN + '/lan-gate/pair/claim'),
+    makeClient(ORIGIN + '/lan-gate/pwa-handoff?t=abc'),
+    makeClient(ORIGIN + '/pwa/offline.html'),
+    makeClient('https://other.test/'),
+    makeClient(''),
+    { focus: async () => { focusedUrls.push('missing-url') }, postMessage: (m) => posted.push({ url: 'missing-url', m }) },
+    makeClient('not a valid url'),
+    makeClient(ORIGIN + '/?session=prev-1')
+  ]
+
+  const sw = loadSw(async () => new Response('', { status: 200 }), {
+    matchAllHook: async () => activeClients
+  })
+  sw.context.self.registration = { showNotification: async () => {} }
+  sw.context.self.clients.openWindow = async (url) => { opened.push(url); return {} }
+
+  const waits1 = []
+  sw.listeners.notificationclick({
+    notification: { close: () => {}, data: { sessionId: 'sess-77', url: '/?session=sess-77' } },
+    waitUntil: (p) => waits1.push(p)
+  })
+  await Promise.all(waits1)
+
+  assert.deepStrictEqual(focusedUrls, [ORIGIN + '/?session=prev-1'], 'only app-shell root window is focused')
+  assert.strictEqual(navigateCalls, 0, 'notificationclick must never call client.navigate')
+  assert.deepStrictEqual(opened, [], 'openWindow is not called when an app-shell window is focused')
+  assert.deepStrictEqual(posted.map((p) => ({ url: p.url, m: { ...p.m } })), [{
+    url: ORIGIN + '/?session=prev-1',
+    m: {
+      type: 'dsh-pwa-notification-click',
+      sessionId: 'sess-77',
+      url: '/?session=sess-77'
+    }
+  }])
+
+  // When only non-app-shell windows are open, fall back to openWindow(target).
+  focusedUrls.length = 0
+  posted.length = 0
+  activeClients = [
+    makeClient(ORIGIN + '/lan-gate/pair'),
+    makeClient(ORIGIN + '/lan-gate/pair/claim'),
+    makeClient(ORIGIN + '/lan-gate/pwa-handoff'),
+    makeClient(ORIGIN + '/pwa/offline.html'),
+    makeClient('https://other.test/'),
+    makeClient('')
+  ]
+
+  const waits2 = []
+  sw.listeners.notificationclick({
+    notification: { close: () => {}, data: { sessionId: 'sess-88', url: '/?session=sess-88' } },
+    waitUntil: (p) => waits2.push(p)
+  })
+  await Promise.all(waits2)
+
+  assert.deepStrictEqual(focusedUrls, [], 'non-app-shell windows are never focused')
+  assert.deepStrictEqual(posted, [], 'non-app-shell windows never receive dsh-pwa-notification-click')
+  assert.strictEqual(navigateCalls, 0)
+  assert.deepStrictEqual(opened, ['/?session=sess-88'], 'falls back to openWindow(target) when no app-shell window exists')
 })
