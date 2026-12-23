@@ -307,7 +307,7 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       assert.equal(adminBlocked.json?.reason, 'hosted-forbidden');
 
       const adminPairBlocked = await httpRequest(gw.base, 'POST', '/_dsh/zen-remote/admin/pair', {
-        headers: { host: autoHost },
+        headers: { host: autoHost, origin: `https://${autoHost}` },
         cookie: deviceCookie,
         body: {},
       });

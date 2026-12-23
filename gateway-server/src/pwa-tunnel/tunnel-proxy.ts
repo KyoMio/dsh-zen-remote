@@ -32,6 +32,109 @@ const HOP_BY_HOP_HEADERS = new Set([
   'upgrade',
 ]);
 
+const SAFE_HTTP_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+function normalizeTunnelHost(rawHost: string): string | null {
+  if (rawHost.length === 0 || rawHost !== rawHost.trim() || /[\s/\\@#?]/.test(rawHost)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(`https://${rawHost}`);
+    if (
+      parsed.protocol !== 'https:' ||
+      parsed.origin === 'null' ||
+      parsed.username.length > 0 ||
+      parsed.password.length > 0 ||
+      parsed.pathname !== '/' ||
+      parsed.search.length > 0 ||
+      parsed.hash.length > 0
+    ) {
+      return null;
+    }
+    return parsed.host.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function parseTunnelOriginHost(rawOrigin: string | string[] | undefined): string | null {
+  if (
+    typeof rawOrigin !== 'string' ||
+    rawOrigin.length === 0 ||
+    rawOrigin !== rawOrigin.trim() ||
+    rawOrigin.toLowerCase() === 'null'
+  ) {
+    return null;
+  }
+  const schemeEnd = rawOrigin.indexOf('://');
+  if (schemeEnd < 0 || rawOrigin.indexOf('/', schemeEnd + 3) >= 0) return null;
+  try {
+    const parsed = new URL(rawOrigin);
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      parsed.origin === 'null' ||
+      parsed.username.length > 0 ||
+      parsed.password.length > 0 ||
+      parsed.pathname !== '/' ||
+      parsed.search.length > 0 ||
+      parsed.hash.length > 0
+    ) {
+      return null;
+    }
+    return parsed.host.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function isSameOriginHeaderForHost(
+  rawOrigin: string | string[] | undefined,
+  hostHeader: string,
+): boolean {
+  const originHost = parseTunnelOriginHost(rawOrigin);
+  if (originHost === null) return false;
+  const expectedHost = normalizeTunnelHost(hostHeader);
+  return expectedHost !== null && originHost === expectedHost;
+}
+
+function isSameOriginRefererForHost(
+  rawReferer: string | string[] | undefined,
+  hostHeader: string,
+): boolean {
+  if (typeof rawReferer !== 'string' || rawReferer.length === 0) return false;
+  const expectedHost = normalizeTunnelHost(hostHeader);
+  if (expectedHost === null) return false;
+  try {
+    const parsed = new URL(rawReferer);
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin === 'null') {
+      return false;
+    }
+    return parsed.host.toLowerCase() === expectedHost;
+  } catch {
+    return false;
+  }
+}
+
+export function isCrossOriginTunnelRequest(
+  rawHeaders: IncomingMessage['headers'],
+  hostHeader: string,
+): boolean {
+  const rawFetchSite = rawHeaders['sec-fetch-site'];
+  const fetchSite =
+    typeof rawFetchSite === 'string'
+      ? rawFetchSite.trim().toLowerCase()
+      : rawFetchSite === undefined
+        ? ''
+        : '__invalid__';
+  if (fetchSite === 'cross-site' || fetchSite === 'same-site' || fetchSite === '__invalid__') {
+    return true;
+  }
+  if (rawHeaders['origin'] !== undefined) {
+    return !isSameOriginHeaderForHost(rawHeaders['origin'], hostHeader);
+  }
+  return !(fetchSite === '' || fetchSite === 'same-origin' || fetchSite === 'none');
+}
+
 export interface ConsumeTrafficResult {
   allowed: boolean;
   retryAfterMs: number;
@@ -108,6 +211,12 @@ export function sanitizeTunnelRequestHeaders(
     ) {
       continue;
     }
+    if (key === 'origin' && !isSameOriginHeaderForHost(value, opts.hostHeader)) {
+      continue;
+    }
+    if (key === 'referer' && !isSameOriginRefererForHost(value, opts.hostHeader)) {
+      continue;
+    }
     out[key] = value;
   }
 
@@ -138,7 +247,7 @@ function escapeHtml(text: string): string {
 }
 
 export function renderTunnelErrorHtml(opts: {
-  status: 404 | 503;
+  status: 403 | 404 | 503;
   titleZh: string;
   titleEn: string;
   bodyZh: string;
@@ -180,7 +289,7 @@ export function renderTunnelErrorHtml(opts: {
 
 function sendHtmlError(
   res: ServerResponse,
-  status: 404 | 503,
+  status: 403 | 404 | 503,
   titleZh: string,
   titleEn: string,
   bodyZh: string,
@@ -198,7 +307,7 @@ function sendHtmlError(
   res.end(html);
 }
 
-function writeRawUpgradeError(socket: Duplex, status: 404 | 503, reason: string, html: string): void {
+function writeRawUpgradeError(socket: Duplex, status: 403 | 404 | 503, reason: string, html: string): void {
   if (socket.destroyed) return;
   const payload = Buffer.from(html, 'utf8');
   const head =
@@ -901,6 +1010,20 @@ export class SelfHostedPwaTunnel {
     clientIp: string;
   }): Promise<void> {
     const { req, res } = opts;
+    const requestHostHeader =
+      typeof req.headers['host'] === 'string' && req.headers['host'].length > 0 ? req.headers['host'] : opts.fqdn;
+    const method = (req.method ?? 'GET').toUpperCase();
+    if (!SAFE_HTTP_METHODS.has(method) && isCrossOriginTunnelRequest(req.headers, requestHostHeader)) {
+      sendHtmlError(
+        res,
+        403,
+        '跨源请求被拒绝',
+        'Cross-Origin Request Blocked',
+        '该请求来源与当前设备域名不一致，已被网关拦截。',
+        'This request origin does not match the target device host and was blocked by the gateway.',
+      );
+      return;
+    }
     const prepared = await this.openPreparedTarget({
       ...opts,
       fallbackZh: '无法连接到目标桌面端本地服务，请确认桌面端正常运行后刷新。',
@@ -1008,6 +1131,19 @@ export class SelfHostedPwaTunnel {
     clientIp: string;
   }): Promise<void> {
     const { req, socket, head } = opts;
+    const requestHostHeader =
+      typeof req.headers['host'] === 'string' && req.headers['host'].length > 0 ? req.headers['host'] : opts.fqdn;
+    if (isCrossOriginTunnelRequest(req.headers, requestHostHeader)) {
+      const html = renderTunnelErrorHtml({
+        status: 403,
+        titleZh: '跨源连接被拒绝',
+        titleEn: 'Cross-Origin Upgrade Blocked',
+        bodyZh: '该 WebSocket 来源与当前设备域名不一致，已被网关拦截。',
+        bodyEn: 'This WebSocket origin does not match the target device host and was blocked by the gateway.',
+      });
+      writeRawUpgradeError(socket, 403, 'Forbidden', html);
+      return;
+    }
     const prepared = await this.openPreparedTarget({
       ...opts,
       fallbackZh: '无法建立实时 WebSocket 隧道。',
