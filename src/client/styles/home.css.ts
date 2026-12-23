@@ -599,7 +599,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     white-space: nowrap;
   }
   [data-mobile-nav="home-row-status"] {
-    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .5));
+    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
     font-size: 12.5px;
     line-height: 17px;
     overflow: hidden;
@@ -609,7 +609,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   [data-mobile-nav="home-row-time"] {
     flex: none;
     align-self: flex-start;
-    color: var(--dsw-alias-label-tertiary, rgba(0, 0, 0, .4));
+    color: var(--dsw-alias-label-tertiary, var(--zr-label-tertiary, #595f6b));
     font-size: 12.5px;
     line-height: 18px;
   }
@@ -620,7 +620,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     border-radius: 22px;
     /* Stands in for the rows, so it carries the rows' surface. */
     background: var(--dsw-specific-sidebar-fill, #f5f5f5);
-    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .5));
+    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
     font-size: 15px;
     text-align: center;
   }
@@ -708,7 +708,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   }
   [data-mobile-nav="home-sheet-title"] {
     padding: 10px 12px 6px;
-    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .5));
+    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
     font-size: 13px;
   }
   [data-mobile-nav="home-sheet-item"] {
@@ -899,7 +899,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     display: grid;
     place-items: center;
     background: transparent;
-    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .5));
+    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
     cursor: pointer;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;

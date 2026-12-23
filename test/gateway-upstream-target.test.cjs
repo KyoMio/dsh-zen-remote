@@ -149,7 +149,7 @@ function wsUpgradeViaGateway(gwPort, { path: reqPath, cookie, origin, referer })
     const sock = net.connect(gwPort, '127.0.0.1', () => {
       const lines = [
         `GET ${reqPath} HTTP/1.1`,
-        `Host: 127.0.0.1:${gwPort}`,
+        'Host: public.example.test',
         'Upgrade: websocket',
         'Connection: Upgrade',
         'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
@@ -217,6 +217,7 @@ async function verifyTargetProxy({ host, protocol, cert }) {
       path: '/',
       headers: {
         ...REMOTE_HEADERS,
+        host: 'public.example.test',
         accept: 'text/html',
         cookie,
         origin: 'https://public.example.test',
@@ -245,6 +246,7 @@ async function verifyTargetProxy({ host, protocol, cert }) {
         path: '/chat',
         headers: {
           ...REMOTE_HEADERS,
+          host: 'public.example.test',
           accept: 'text/html',
           cookie: `${deviceCookie}; ${authCookie}; theme=dark; lg_device_extra=keep`,
           origin: 'https://public.example.test',
@@ -369,6 +371,7 @@ async function verifyDefaultPortAuthority({ host, cert }) {
       path: '/api/same-origin',
       headers: {
         ...REMOTE_HEADERS,
+        host: 'public.example.test',
         accept: 'application/json',
         cookie: `${cookie}; dsh-auth-x=v1`,
         origin: 'https://public.example.test',

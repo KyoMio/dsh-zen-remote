@@ -818,6 +818,7 @@ test('ctx.fs downloads fail closed when supplemental Node identity inspection fa
   await writeFile(file, 'identity-content')
   const canonicalDir = await realpath(dir)
   let targetOverride
+  let metadata = {}
   const identityFs = {
     resolve: async (path, opts) => {
       if (path === 'identity.txt' && targetOverride !== undefined) return { targetKey: targetOverride }
@@ -829,7 +830,7 @@ test('ctx.fs downloads fail closed when supplemental Node identity inspection fa
       const rel = relative(parent.targetKey, child.targetKey)
       return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
     },
-    stat: async () => ({ type: 'file', size: Buffer.byteLength('identity-content') }),
+    stat: async () => ({ type: 'file', size: Buffer.byteLength('identity-content'), ...metadata }),
   }
   const live = new Map([['sess-identity-fs', { header: { id: 'sess-identity-fs', cwd: dir } }]])
   const server = await serveBackend(makeServices({ live, fs: identityFs }))
@@ -839,6 +840,18 @@ test('ctx.fs downloads fail closed when supplemental Node identity inspection fa
     const good = await httpRequest(server.port, { path: `${FILE_DOWNLOAD_ROUTE}?ticket=${issued.json.ticket}` })
     assert.equal(good.status, 200)
     assert.equal(good.text, 'identity-content')
+
+    // The host file service may supply either integer representation.
+    const { dev, ino, size } = await stat(file, { bigint: true })
+    for (metadata of [{ dev, ino, size }, { dev: Number(dev), ino: Number(ino) }]) {
+      const refreshed = await ticket(server.port, 'sess-identity-fs', 'identity.txt')
+      assert.equal(refreshed.status, 200)
+      assert.equal(refreshed.json.size, Number(size))
+      const download = await httpRequest(server.port, { path: `${FILE_DOWNLOAD_ROUTE}?ticket=${refreshed.json.ticket}` })
+      assert.equal(download.status, 200)
+      assert.equal(download.text, 'identity-content')
+    }
+    metadata = {}
 
     targetOverride = join(canonicalDir, 'missing-identity.txt')
     const rejected = await httpRequest(server.port, { path: `${FILE_DOWNLOAD_ROUTE}?ticket=${issued.json.ticket}` })
