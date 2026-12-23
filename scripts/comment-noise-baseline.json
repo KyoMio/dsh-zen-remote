@@ -37,7 +37,6 @@
     "src/client/styles/compat.css.ts": 1,
     "src/debug-redact.ts": 1,
     "src/fingerprint.ts": 1,
-    "src/intercept.ts": 7,
     "src/merge-streams.ts": 5,
     "src/peer/arq.ts": 1,
     "src/peer/mux.ts": 1,
