@@ -5588,3 +5588,344 @@ test('direct-client.js: DirectAwareWebSocket graceful close drains backpressured
     assert.equal(h.timeoutByMs(5000), undefined, 'dc teardown clears pending close drain timeout')
   }
 })
+
+test('direct-client.js: binary HTTP upload copies mutable Uint8Array/ArrayBuffer on acceptance across backpressure pause and pre-first-frame fallback', async () => {
+  // 1. Uint8Array mutated during backpressure pause after chunk 1 still transmits original bytes [65, 65, 65].
+  {
+    const h = createDirectClientHarness()
+    await h.boot()
+    const dc = h.state.dcs[0]
+    const sentFrames = []
+    let chunksSent = 0
+    dc.send = (raw) => {
+      dc.sent.push(raw)
+      const msg = JSON.parse(raw)
+      sentFrames.push(msg)
+      if (msg.t === 'reqChunk') {
+        chunksSent += 1
+        if (chunksSent === 1) dc.bufferedAmount = 300 * 1024
+      }
+      if (msg.t === 'reqEnd') {
+        dc.onmessage?.({ data: JSON.stringify({ t: 'res', id: msg.id, status: 200, headers: {} }) })
+        dc.onmessage?.({ data: JSON.stringify({ t: 'resEnd', id: msg.id }) })
+      }
+    }
+
+    const callerBuf = new Uint8Array(40 * 1024)
+    callerBuf.fill(65)
+    const reqP = h.fakeWindow.fetch('/api/upload-u8', { method: 'POST', body: callerBuf })
+    await h.flush()
+
+    assert.equal(chunksSent, 1, 'paused after chunk 1 under backpressure')
+    callerBuf.fill(66)
+
+    dc.bufferedAmount = 0
+    dc.onbufferedamountlow()
+    await h.flush()
+    const res = await reqP
+    assert.equal(res.status, 200)
+
+    const chunkBufs = sentFrames
+      .filter((f) => f.t === 'reqChunk')
+      .map((f) => Buffer.from(f.dataB64, 'base64'))
+    assert.equal(chunkBufs.length, 3, '40 KiB upload splits into 3 chunks')
+    assert.deepEqual(chunkBufs.map((b) => b[0]), [65, 65, 65], 'every chunk preserves original byte 65')
+    const combined = Buffer.concat(chunkBufs)
+    assert.equal(combined.length, 40 * 1024)
+    assert.equal(combined.every((b) => b === 65), true, 'byte-for-byte payload matches pre-mutation snapshot')
+  }
+
+  // 2. ArrayBuffer mutated during backpressure pause after chunk 1 still transmits original bytes.
+  {
+    const h = createDirectClientHarness()
+    await h.boot()
+    const dc = h.state.dcs[0]
+    const sentFrames = []
+    let chunksSent = 0
+    dc.send = (raw) => {
+      dc.sent.push(raw)
+      const msg = JSON.parse(raw)
+      sentFrames.push(msg)
+      if (msg.t === 'reqChunk') {
+        chunksSent += 1
+        if (chunksSent === 1) dc.bufferedAmount = 300 * 1024
+      }
+      if (msg.t === 'reqEnd') {
+        dc.onmessage?.({ data: JSON.stringify({ t: 'res', id: msg.id, status: 200, headers: {} }) })
+        dc.onmessage?.({ data: JSON.stringify({ t: 'resEnd', id: msg.id }) })
+      }
+    }
+
+    const ab = new ArrayBuffer(40 * 1024)
+    const view = new Uint8Array(ab)
+    view.fill(77)
+    const reqP = h.fakeWindow.fetch('/api/upload-ab', { method: 'POST', body: ab })
+    await h.flush()
+
+    assert.equal(chunksSent, 1)
+    view.fill(88)
+
+    dc.bufferedAmount = 0
+    dc.onbufferedamountlow()
+    await h.flush()
+    const res = await reqP
+    assert.equal(res.status, 200)
+
+    const combined = Buffer.concat(
+      sentFrames.filter((f) => f.t === 'reqChunk').map((f) => Buffer.from(f.dataB64, 'base64'))
+    )
+    assert.equal(combined.length, 40 * 1024)
+    assert.equal(combined.every((b) => b === 77), true, 'ArrayBuffer snapshot is immune to caller mutation')
+  }
+
+  // 3. Pre-first-frame Road B fallback receives the immutable snapshot, not the mutated caller buffer.
+  {
+    const roadBBodies = []
+    const h = createDirectClientHarness({
+      roadBResponder: async (_url, init) => {
+        const bytes = init.body instanceof ArrayBuffer ? new Uint8Array(init.body) : new Uint8Array(init.body.buffer, init.body.byteOffset, init.body.byteLength)
+        roadBBodies.push(Buffer.from(bytes))
+        return { ok: true, status: 200, json: async () => ({ via: 'road-b' }) }
+      },
+    })
+    await h.boot()
+    const dc = h.state.dcs[0]
+    dc.bufferedAmount = 300 * 1024
+
+    const u8 = new Uint8Array(128)
+    u8.fill(90)
+    const ab = new ArrayBuffer(128)
+    const abView = new Uint8Array(ab)
+    abView.fill(91)
+
+    const p1 = h.fakeWindow.fetch('/api/fallback-u8', { method: 'POST', body: u8 })
+    const p2 = h.fakeWindow.fetch('/api/fallback-ab', { method: 'POST', body: ab })
+    // Mutate synchronously right after fetch() acceptance while paused before first frame.
+    u8.fill(99)
+    abView.fill(99)
+    await h.flush()
+    assert.equal(dc.sent.length, 0, 'no frames sent while backpressured')
+
+    dc.onclose()
+    await Promise.all([p1, p2])
+    assert.equal(roadBBodies.length, 2)
+    assert.equal(roadBBodies[0].every((b) => b === 90), true, 'Uint8Array pre-first-frame fallback uses immutable snapshot')
+    assert.equal(roadBBodies[1].every((b) => b === 91), true, 'ArrayBuffer pre-first-frame fallback uses immutable snapshot')
+  }
+})
+
+test('direct-client.js: closing or timing out a backpressured WebSocket immediately purges its cancelled frames from dcOutQueue without harming sibling WebSockets', async () => {
+  // 1. WS A queues 4095 small frames + graceful close under 300 KiB backpressure and times out at 5000ms:
+  //    cancelled frames are purged immediately, 15ms drain timer stops, and WS B can send without dc-send-overflow.
+  {
+    const h = createDirectClientHarness()
+    await h.boot()
+    const dc = h.state.dcs[0]
+
+    const wsA = new h.fakeWindow.WebSocket('wss://pwa.test/ws/a')
+    const wsB = new h.fakeWindow.WebSocket('wss://pwa.test/ws/b')
+    const openA = JSON.parse(dc.sent[0])
+    const openB = JSON.parse(dc.sent[1])
+    dc.onmessage({ data: JSON.stringify({ t: 'wsOpenAck', id: openA.id }) })
+    dc.onmessage({ data: JSON.stringify({ t: 'wsOpenAck', id: openB.id }) })
+
+    let wsAClose = null
+    wsA.onclose = (ev) => { wsAClose = ev }
+
+    dc.bufferedAmount = 300 * 1024
+    for (let i = 0; i < 4095; i += 1) {
+      wsA.send('x')
+    }
+    wsA.close(1000, 'bye')
+    assert.equal(wsA.readyState, 2)
+    assert.ok(h.timeoutByMs(15), '15ms drain timer armed while WS A has queued frames')
+
+    const drainTimeout = h.timeoutByMs(5000)
+    assert.ok(drainTimeout, '5000ms close drain timeout armed')
+    h.fireTimer(drainTimeout)
+
+    assert.equal(wsA.readyState, 3)
+    assert.equal(wsAClose?.code, 1006)
+    assert.equal(wsAClose?.reason, 'ws-close-drain-timeout')
+    assert.equal(h.timeoutByMs(15), undefined, '15ms drain timer stops once all cancelled frames are purged and no live work remains')
+    assert.equal(h.fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+
+    // WS B sending 1 byte while still backpressured must succeed without hitting dc-send-overflow.
+    wsB.send('Z')
+    assert.equal(wsB.readyState, 1, 'WS B stays open')
+    assert.equal(wsB.bufferedAmount, 1)
+    const st = h.fakeWindow.__DSH_PWA__.directStats()
+    assert.equal(st.mode, 'direct', 'DataChannel is not torn down by dc-send-overflow')
+    assert.equal(st.failureCounts['dc-send-overflow'], undefined)
+    assert.ok(h.timeoutByMs(15), '15ms drain timer re-armed for live WS B frame')
+
+    // Releasing backpressure delivers only WS B's frame and stops the drain timer.
+    dc.bufferedAmount = 0
+    dc.onbufferedamountlow()
+    const wsFrames = dc.sent.map((raw) => JSON.parse(raw)).filter((m) => m.t === 'wsFrame')
+    assert.equal(wsFrames.length, 1)
+    assert.equal(wsFrames[0].id, openB.id)
+    assert.equal(Buffer.from(wsFrames[0].dataB64, 'base64').toString('utf8'), 'Z')
+    assert.equal(wsB.bufferedAmount, 0)
+    assert.equal(h.timeoutByMs(15), undefined)
+  }
+
+  // 2. Interleaved sibling WS B frames preserve strict FIFO order when WS A aborts mid-queue.
+  {
+    const h = createDirectClientHarness()
+    await h.boot()
+    const dc = h.state.dcs[0]
+
+    const wsA = new h.fakeWindow.WebSocket('wss://pwa.test/ws/order-a')
+    const wsB = new h.fakeWindow.WebSocket('wss://pwa.test/ws/order-b')
+    const openA = JSON.parse(dc.sent[0])
+    const openB = JSON.parse(dc.sent[1])
+    dc.onmessage({ data: JSON.stringify({ t: 'wsOpenAck', id: openA.id }) })
+    dc.onmessage({ data: JSON.stringify({ t: 'wsOpenAck', id: openB.id }) })
+
+    dc.bufferedAmount = 300 * 1024
+    wsB.send('b1')
+    for (let i = 0; i < 20; i += 1) wsA.send('a' + i)
+    wsB.send('b2')
+
+    wsA.close(1006, 'abort-a')
+    assert.equal(wsA.readyState, 3)
+    assert.ok(h.timeoutByMs(15), 'drain timer remains armed because WS B still has live frames')
+
+    dc.bufferedAmount = 0
+    dc.onbufferedamountlow()
+    const wsFrames = dc.sent.map((raw) => JSON.parse(raw)).filter((m) => m.t === 'wsFrame')
+    assert.deepEqual(
+      wsFrames.map((f) => ({ id: f.id, text: Buffer.from(f.dataB64, 'base64').toString('utf8') })),
+      [{ id: openB.id, text: 'b1' }, { id: openB.id, text: 'b2' }],
+      'sibling WS B frames drain in exact FIFO order without WS A frames'
+    )
+    assert.equal(h.timeoutByMs(15), undefined)
+  }
+})
+
+test('direct-client.js: AbortSignal aborting HTTP fetch before first frame cancels queued drain wait without sending or Road B fallback', async () => {
+  // 1. Single-frame POST aborted while backpressured (0 frames sent) rejects with AbortError and never transmits or falls back.
+  {
+    let roadBCalls = 0
+    const h = createDirectClientHarness({
+      roadBResponder: async () => {
+        roadBCalls += 1
+        return { ok: true, status: 200, json: async () => ({ via: 'road-b' }) }
+      },
+    })
+    await h.boot()
+    const dc = h.state.dcs[0]
+    dc.bufferedAmount = 300 * 1024
+
+    const ac = new AbortController()
+    const reqP = h.fakeWindow.fetch('/api/write', {
+      method: 'POST',
+      body: JSON.stringify({ hello: 'world' }),
+      signal: ac.signal,
+    })
+    await h.flush()
+    assert.equal(dc.sent.length, 0, '0 frames sent while backpressured')
+    assert.ok(h.timeoutByMs(15), 'drain timer armed while waiting')
+
+    ac.abort()
+    await assert.rejects(
+      () => reqP,
+      (err) => err && err.name === 'AbortError',
+      'aborted pre-first-frame POST rejects with AbortError'
+    )
+    assert.equal(h.timeoutByMs(15), undefined, 'aborting sole drain waiter clears 15ms drain timer')
+
+    // Releasing backpressure must NOT transmit the aborted request.
+    dc.bufferedAmount = 0
+    dc.onbufferedamountlow()
+    await h.flush()
+    assert.equal(dc.sent.length, 0, 'aborted POST must not transmit after backpressure clears')
+    assert.equal(roadBCalls, 0, 'aborted POST must not fall back to Road B')
+    assert.equal(h.fakeWindow.__DSH_PWA__.directStats().mode, 'direct', 'aborting a fetch does not tear down DataChannel')
+  }
+
+  // 2. Chunked POST (> 16 KiB) aborted before reqStart rejects with AbortError without sending or falling back.
+  {
+    let roadBCalls = 0
+    const h = createDirectClientHarness({
+      roadBResponder: async () => {
+        roadBCalls += 1
+        return { ok: true, status: 200 }
+      },
+    })
+    await h.boot()
+    const dc = h.state.dcs[0]
+    dc.bufferedAmount = 300 * 1024
+
+    const ac = new AbortController()
+    const reqP = h.fakeWindow.fetch('/api/write-large', {
+      method: 'POST',
+      body: new Uint8Array(40 * 1024),
+      signal: ac.signal,
+    })
+    await h.flush()
+    assert.equal(dc.sent.length, 0)
+
+    ac.abort()
+    await assert.rejects(() => reqP, (err) => err && err.name === 'AbortError')
+
+    dc.bufferedAmount = 0
+    dc.onbufferedamountlow()
+    await h.flush()
+    assert.equal(dc.sent.length, 0)
+    assert.equal(roadBCalls, 0)
+  }
+
+  // 3. Already-aborted AbortSignal rejects immediately without sending or falling back.
+  {
+    let roadBCalls = 0
+    const h = createDirectClientHarness({
+      roadBResponder: async () => {
+        roadBCalls += 1
+        return { ok: true, status: 200 }
+      },
+    })
+    await h.boot()
+    const dc = h.state.dcs[0]
+
+    const ac = new AbortController()
+    ac.abort()
+    await assert.rejects(
+      () => h.fakeWindow.fetch('/api/write-preaborted', { method: 'POST', body: 'x', signal: ac.signal }),
+      (err) => err && err.name === 'AbortError'
+    )
+    assert.equal(dc.sent.length, 0)
+    assert.equal(roadBCalls, 0)
+  }
+
+  // 4. Post-first-frame non-idempotent no-replay guard remains intact when signal was supplied.
+  {
+    let roadBCalls = 0
+    const h = createDirectClientHarness({
+      roadBResponder: async () => {
+        roadBCalls += 1
+        return { ok: true, status: 200 }
+      },
+    })
+    await h.boot()
+    const dc = h.state.dcs[0]
+    dc.send = (raw) => {
+      dc.sent.push(raw)
+      const msg = JSON.parse(raw)
+      if (msg.t === 'reqStart') dc.bufferedAmount = 300 * 1024
+    }
+
+    const ac = new AbortController()
+    const reqP = h.fakeWindow.fetch('/api/write-post-first', {
+      method: 'POST',
+      body: 'Z'.repeat(40000),
+      signal: ac.signal,
+    })
+    await h.flush()
+    assert.equal(dc.sent.length, 1, 'reqStart sent')
+    dc.onclose()
+    await assert.rejects(() => reqP, /direct-fallback-non-idempotent:dc-closed/)
+    assert.equal(roadBCalls, 0)
+  }
+})

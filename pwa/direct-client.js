@@ -316,22 +316,88 @@
     }
   }
 
+  function makeAbortError(signal) {
+    if (signal && signal.reason !== undefined) return signal.reason
+    if (typeof DOMException === 'function') {
+      try { return new DOMException('The operation was aborted.', 'AbortError') } catch (e) {}
+    }
+    var err = new Error('The operation was aborted.')
+    err.name = 'AbortError'
+    return err
+  }
+
+  function removeDcDrainWaiter(waiter) {
+    var idx = dcDrainWaiters.indexOf(waiter)
+    if (idx !== -1) dcDrainWaiters.splice(idx, 1)
+    if (dcDrainWaiters.length === 0 && dcOutQueueLength() === 0) {
+      clearDcDrainTimer()
+    }
+  }
+
+  function purgeCancelledDcFrames(channel) {
+    if (dcOutQueueHead >= dcOutQueue.length) {
+      if (dcOutQueue.length > 0) {
+        dcOutQueue.length = 0
+        dcOutQueueHead = 0
+        dcOutQueuedBytes = 0
+      }
+      if (dcDrainWaiters.length === 0) clearDcDrainTimer()
+      return
+    }
+    var nextQueue = []
+    var nextBytes = 0
+    var removedAny = false
+    for (var i = dcOutQueueHead; i < dcOutQueue.length; i += 1) {
+      var item = dcOutQueue[i]
+      if (!item) {
+        removedAny = true
+        continue
+      }
+      if (typeof item.isCancelled === 'function' && item.isCancelled()) {
+        removedAny = true
+        continue
+      }
+      nextQueue.push(item)
+      nextBytes += item.bytes
+    }
+    if (removedAny || dcOutQueueHead > 0) {
+      dcOutQueue = nextQueue
+      dcOutQueueHead = 0
+      dcOutQueuedBytes = nextBytes
+    }
+    if (dcOutQueue.length === 0) {
+      if (dcDrainWaiters.length === 0) {
+        clearDcDrainTimer()
+      } else if (!dcPumping && channel && dc === channel && channel.readyState === 'open' && !isDcBackpressured(channel)) {
+        pumpDcOutbound(channel)
+      }
+    }
+  }
+
   function pumpDcOutbound(channel) {
     if (dcPumping || !channel || dc !== channel || channel.readyState !== 'open') return
     dcPumping = true
     try {
       while (dcOutQueueHead < dcOutQueue.length) {
         if (dc !== channel || channel.readyState !== 'open') break
+        var item = dcOutQueue[dcOutQueueHead]
+        if (!item) {
+          dcOutQueueHead += 1
+          continue
+        }
+        if (typeof item.isCancelled === 'function' && item.isCancelled()) {
+          dcOutQueue[dcOutQueueHead] = null
+          dcOutQueueHead += 1
+          dcOutQueuedBytes = Math.max(0, dcOutQueuedBytes - item.bytes)
+          continue
+        }
         if (isDcBackpressured(channel)) {
           armDcDrainTimer(channel)
           break
         }
-        var item = dcOutQueue[dcOutQueueHead]
         dcOutQueue[dcOutQueueHead] = null
         dcOutQueueHead += 1
-        if (!item) continue
         dcOutQueuedBytes = Math.max(0, dcOutQueuedBytes - item.bytes)
-        if (typeof item.isCancelled === 'function' && item.isCancelled()) continue
         try {
           channel.send(item.payload)
         } catch (e) {
@@ -362,14 +428,20 @@
         } else if (dc === channel && channel.readyState === 'open') {
           armDcDrainTimer(channel)
         }
+      } else if (dcOutQueueHead >= dcOutQueue.length) {
+        clearDcDrainTimer()
       }
     } finally {
       dcPumping = false
     }
   }
 
-  function waitForDcDrain(channel) {
+  function waitForDcDrain(channel, signal) {
     return new Promise(function (resolve, reject) {
+      if (signal && signal.aborted) {
+        reject(makeAbortError(signal))
+        return
+      }
       if (!channel || dc !== channel || channel.readyState !== 'open' || mode !== 'direct') {
         reject(new Error('dc-closed:not-open'))
         return
@@ -378,7 +450,39 @@
         resolve()
         return
       }
-      dcDrainWaiters.push({ resolve: resolve, reject: reject })
+      var settled = false
+      var onAbort = null
+      function cleanup() {
+        if (signal && onAbort && typeof signal.removeEventListener === 'function') {
+          try { signal.removeEventListener('abort', onAbort) } catch (e) {}
+        }
+        onAbort = null
+      }
+      var waiter = {
+        resolve: function () {
+          if (settled) return
+          settled = true
+          cleanup()
+          resolve()
+        },
+        reject: function (err) {
+          if (settled) return
+          settled = true
+          cleanup()
+          reject(err)
+        }
+      }
+      if (signal && typeof signal.addEventListener === 'function') {
+        onAbort = function () {
+          if (settled) return
+          settled = true
+          cleanup()
+          removeDcDrainWaiter(waiter)
+          reject(makeAbortError(signal))
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+      dcDrainWaiters.push(waiter)
       armDcDrainTimer(channel)
     })
   }
@@ -414,6 +518,9 @@
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null }
     clearDcOutbound(reason)
     pendingHttp.forEach(function (entry) {
+      if (typeof entry.cleanup === 'function') {
+        try { entry.cleanup() } catch (e0) {}
+      }
       if (entry.started) {
         try { entry.controller && entry.controller.error(new Error('direct-fallback:' + reason)) } catch (e) {}
       } else if (entry.nonIdempotent && entry.firstFrameSent) {
@@ -1051,6 +1158,11 @@
       return NativeFetch(input, init)
     }
 
+    var signal = (init && init.signal) || (input && input.signal) || null
+    if (signal && signal.aborted) {
+      return Promise.reject(makeAbortError(signal))
+    }
+
     var id = 'h' + (++reqSeq)
     var method = (init && init.method) || (input && input.method) || 'GET'
     var isIdempotent = /^(GET|HEAD|OPTIONS)$/i.test(String(method).toUpperCase())
@@ -1062,6 +1174,7 @@
       Object.keys(rawHdrs).forEach(function (k) { hdrs[k] = String(rawHdrs[k]) })
     }
     var bodyPromise = Promise.resolve(null)
+    var fallbackInit = init
     if (typeof Request === 'function' && input instanceof Request && input.body != null && (!init || init.body == null)) {
       stats.roadBRequests += 1
       return NativeFetch(input, init)
@@ -1070,9 +1183,13 @@
       if (typeof init.body === 'string') {
         bodyPromise = Promise.resolve(new TextEncoder().encode(init.body))
       } else if (init.body instanceof Uint8Array) {
-        bodyPromise = Promise.resolve(init.body)
+        var copiedUint8 = init.body.slice()
+        fallbackInit = Object.assign({}, init, { body: copiedUint8 })
+        bodyPromise = Promise.resolve(copiedUint8)
       } else if (init.body instanceof ArrayBuffer) {
-        bodyPromise = Promise.resolve(new Uint8Array(init.body))
+        var copiedAb = new Uint8Array(init.body.slice(0))
+        fallbackInit = Object.assign({}, init, { body: copiedAb.buffer })
+        bodyPromise = Promise.resolve(copiedAb)
       } else {
         stats.roadBRequests += 1
         return NativeFetch(input, init)
@@ -1081,13 +1198,24 @@
 
     return bodyPromise.then(function (bodyBytes) {
       return new Promise(function (resolve, reject) {
+        if (signal && signal.aborted) {
+          reject(makeAbortError(signal))
+          return
+        }
         if (mode !== 'direct' || !dc || dc.readyState !== 'open') {
           stats.roadBRequests += 1
-          NativeFetch(input, init).then(resolve, reject)
+          NativeFetch(input, fallbackInit).then(resolve, reject)
           return
         }
         var channel = dc
         var firstFrameSent = false
+        var onHttpAbort = null
+        function cleanupSignal() {
+          if (signal && onHttpAbort && typeof signal.removeEventListener === 'function') {
+            try { signal.removeEventListener('abort', onHttpAbort) } catch (e) {}
+          }
+          onHttpAbort = null
+        }
         var httpEntry = {
           path: parsed.pathname,
           started: false,
@@ -1096,17 +1224,30 @@
           resolve: resolve,
           reject: reject,
           controller: null,
+          cleanup: cleanupSignal,
           fallback: function () {
+            cleanupSignal()
             stats.roadBRequests += 1
-            NativeFetch(input, init).then(resolve, reject)
+            NativeFetch(input, fallbackInit).then(resolve, reject)
           }
         }
         stats.directRequests += 1
         pendingHttp.set(id, httpEntry)
 
+        if (signal && typeof signal.addEventListener === 'function') {
+          onHttpAbort = function () {
+            if (!pendingHttp.has(id) || firstFrameSent) return
+            pendingHttp.delete(id)
+            cleanupSignal()
+            reject(makeAbortError(signal))
+          }
+          signal.addEventListener('abort', onHttpAbort, { once: true })
+        }
+
         function handleHttpSendError() {
           if (!pendingHttp.has(id)) return
           pendingHttp.delete(id)
+          cleanupSignal()
           if (dc === channel) {
             fallbackToRoadB('req-send-err', true)
           }
@@ -1115,7 +1256,7 @@
             return
           }
           stats.roadBRequests += 1
-          NativeFetch(input, init).then(resolve, reject)
+          NativeFetch(input, fallbackInit).then(resolve, reject)
         }
 
         function sendHttpPayload(payload, markFirst) {
@@ -1129,6 +1270,7 @@
             if (markFirst) {
               firstFrameSent = true
               httpEntry.firstFrameSent = true
+              cleanupSignal()
             }
             return true
           } catch (e) {
@@ -1142,13 +1284,22 @@
           var startSent = false
           var sendNextHttpStep = function () {
             if (!pendingHttp.has(id)) return
+            if (!startSent && signal && signal.aborted) {
+              if (onHttpAbort) onHttpAbort()
+              else {
+                pendingHttp.delete(id)
+                cleanupSignal()
+                reject(makeAbortError(signal))
+              }
+              return
+            }
             if (mode !== 'direct' || dc !== channel || channel.readyState !== 'open') {
               handleHttpSendError()
               return
             }
             if (!startSent) {
               if (dcOutQueueLength() > 0 || isDcBackpressured(channel)) {
-                waitForDcDrain(channel).then(sendNextHttpStep, handleHttpSendError)
+                waitForDcDrain(channel, signal).then(sendNextHttpStep, handleHttpSendError)
                 return
               }
               if (!sendHttpPayload(JSON.stringify({ t: 'reqStart', id: id, method: method, path: parsed.pathname + parsed.search, headers: hdrs }), true)) {
@@ -1183,12 +1334,21 @@
         } else {
           var sendSingleHttp = function () {
             if (!pendingHttp.has(id)) return
+            if (signal && signal.aborted) {
+              if (onHttpAbort) onHttpAbort()
+              else {
+                pendingHttp.delete(id)
+                cleanupSignal()
+                reject(makeAbortError(signal))
+              }
+              return
+            }
             if (mode !== 'direct' || dc !== channel || channel.readyState !== 'open') {
               handleHttpSendError()
               return
             }
             if (dcOutQueueLength() > 0 || isDcBackpressured(channel)) {
-              waitForDcDrain(channel).then(sendSingleHttp, handleHttpSendError)
+              waitForDcDrain(channel, signal).then(sendSingleHttp, handleHttpSendError)
               return
             }
             var bodyB64 = bodyBytes && bodyBytes.length > 0 ? bytesToB64(bodyBytes) : ''
@@ -1352,6 +1512,7 @@
               queuedFrames = 0
               pendingWs.delete(id)
               wsObj._rxChunks = null
+              purgeCancelledDcFrames(channel)
               try { if (dc === channel && dc && dc.readyState === 'open') dc.send(closePayload) } catch (e) {}
               wsObj._closeFromBridge(1006, 'ws-close-drain-timeout')
             }, WS_CLOSE_DRAIN_TIMEOUT_MS)
@@ -1364,6 +1525,7 @@
         wsObj.bufferedAmount = 0
         pendingWs.delete(id)
         wsObj._rxChunks = null
+        purgeCancelledDcFrames(dc)
         try { if (dc && dc.readyState === 'open') dc.send(closePayload) } catch (e) {}
         wsObj._closeFromBridge(closeCode, closeReason)
       },
@@ -1385,6 +1547,7 @@
         wsObj.readyState = WS_CLOSED
         wsObj.bufferedAmount = 0
         wsObj._rxChunks = null
+        purgeCancelledDcFrames(dc)
         if (code === 1006) {
           dispatchWs('error', 'onerror', { type: 'error' })
         }
