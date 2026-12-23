@@ -7548,6 +7548,184 @@ test('sw: a shared fetch rejection still converges queued plugin storePromise wr
   }
 })
 
+test('sw: handlePluginComboRequest cold-hash path only re-reads previously missed parts', async () => {
+  const hashes = {
+    'pkg-0': 'aaaaaaaaaaaaaaaa',
+    'pkg-1': 'bbbbbbbbbbbbbbbb',
+    'pkg-2': 'cccccccccccccccc',
+    'pkg-3': 'dddddddddddddddd'
+  }
+  const manifest = {
+    rev: 'g-cold-inc',
+    entries: [
+      { id: 'pkg-0', rev: '11111111', url: 'plugins/??pkg-0/client.js&rev=11111111' },
+      { id: 'pkg-1', rev: '22222222', url: 'plugins/??pkg-1/client.js&rev=22222222' },
+      { id: 'pkg-2', rev: '33333333', url: 'plugins/??pkg-2/client.js&rev=33333333' },
+      { id: 'pkg-3', rev: '44444444', url: 'plugins/??pkg-3/client.js&rev=44444444' }
+    ],
+    batches: [{
+      phase: 'application',
+      url: 'plugins/??pkg-0/client.js,pkg-1/client.js,pkg-2/client.js,pkg-3/client.js&rev=99999999',
+      rev: '99999999',
+      entries: ['pkg-0', 'pkg-1', 'pkg-2', 'pkg-3']
+    }]
+  }
+  let hashFetches = 0
+  let pluginNetFetches = 0
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    const parsed = new URL(u)
+    if (parsed.pathname === '/') {
+      return new Response(manifestHtml(manifest), {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"inc-1"' }
+      })
+    }
+    if (parsed.pathname === '/lan-gate/plugin-hashes') {
+      hashFetches += 1
+      return new Response(JSON.stringify({ ok: true, rev: manifest.rev, hashes }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }
+      })
+    }
+    if (parsed.pathname.startsWith('/plugins/')) pluginNetFetches += 1
+    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+  })
+
+  // Seed PLUGIN_CACHE: pkg-0 & pkg-2 at rev URLs (hit in pass 1), pkg-1 & pkg-3 at hash URLs (hit in pass 2).
+  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
+  await pluginCache.put(ORIGIN + '/plugins/??pkg-0/client.js&rev=11111111', new Response('/*p0*/', { headers: { 'Content-Type': 'text/javascript; charset=utf-8' } }))
+  await pluginCache.put(ORIGIN + '/__dsh_plugin_hash__/pkg-1?h=' + hashes['pkg-1'], new Response('/*p1*/', { headers: { 'Content-Type': 'text/javascript; charset=utf-8' } }))
+  await pluginCache.put(ORIGIN + '/plugins/??pkg-2/client.js&rev=33333333', new Response('/*p2*/', { headers: { 'Content-Type': 'text/javascript; charset=utf-8' } }))
+  await pluginCache.put(ORIGIN + '/__dsh_plugin_hash__/pkg-3?h=' + hashes['pkg-3'], new Response('/*p3*/', { headers: { 'Content-Type': 'text/javascript; charset=utf-8' } }))
+
+  // Load manifest via navigation so activeBoot is populated without hashesLoaded.
+  await dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }, { clientId: 'c-inc' }).waitUntilDone()
+
+  // Instrument PLUGIN_CACHE.match to verify already-hit entries are never re-read.
+  const matchUrls = []
+  const origOpen = sw.caches.open
+  sw.caches.open = async (name) => {
+    const cache = await origOpen(name)
+    if (name !== 'dsh-mobile-pwa-plugins-v1') return cache
+    return {
+      match: async (k) => {
+        matchUrls.push(typeof k === 'string' ? k : k.url)
+        return cache.match(k)
+      },
+      put: (...args) => cache.put(...args),
+      delete: (...args) => cache.delete(...args),
+      keys: (...args) => cache.keys(...args),
+      addAll: (...args) => cache.addAll(...args)
+    }
+  }
+
+  const combo = dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/' + manifest.batches[0].url, mode: 'cors' }, { clientId: 'c-inc' })
+  const text = await (await combo).text()
+  await combo.waitUntilDone()
+
+  assert.strictEqual(text, '/*p0*/\n;\n/*p1*/\n;\n/*p2*/\n;\n/*p3*/')
+  assert.strictEqual(hashFetches, 1)
+  assert.strictEqual(pluginNetFetches, 0)
+  assert.strictEqual(matchUrls.filter((u) => u.includes('pkg-0')).length, 1, 'pkg-0 hit in pass 1 must not be re-read in pass 2')
+  assert.strictEqual(matchUrls.filter((u) => u.includes('pkg-2')).length, 1, 'pkg-2 hit in pass 1 must not be re-read in pass 2')
+  assert.ok(matchUrls.includes(ORIGIN + '/__dsh_plugin_hash__/pkg-1?h=' + hashes['pkg-1']))
+  assert.ok(matchUrls.includes(ORIGIN + '/__dsh_plugin_hash__/pkg-3?h=' + hashes['pkg-3']))
+})
+
+test('sw: hasCachedChunkHashes and hasCachedPluginHashes single-flight concurrent cold-start probes and clear on auth loss', async () => {
+  const ownerHash = 'eeeeeeeeeeeeeeee'
+  const manifest = {
+    rev: 'g-sf-chunks',
+    entries: [{ id: 'pkg-ui', rev: 'aaaaaaaa', url: 'plugins/??pkg-ui/client.js&rev=aaaaaaaa' }],
+    batches: [{ phase: 'application', url: 'plugins/??pkg-ui/client.js&rev=aaaaaaaa', rev: 'aaaaaaaa', entries: ['pkg-ui'] }]
+  }
+  const sw = loadSw(async (req) => {
+    const u = typeof req === 'string' ? req : req.url
+    const parsed = new URL(u)
+    if (parsed.pathname === '/') {
+      return new Response(manifestHtml(manifest), {
+        status: 200,
+        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"sf-1"' }
+      })
+    }
+    if (parsed.pathname === '/lan-gate/plugin-hashes') {
+      return new Response(JSON.stringify({ ok: true, rev: manifest.rev, hashes: { 'pkg-ui': ownerHash } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }
+      })
+    }
+    return new Response('/*chunk*/', {
+      status: 200,
+      headers: { 'Content-Type': 'text/javascript; charset=utf-8', 'X-DSH-Chunk-Owner-Hash': ownerHash }
+    })
+  })
+
+  // Seed cached hashed chunks so cold-start chunk requests hit hasCachedChunkHashes -> fetchBootPluginHashesShared.
+  const runtimeCache = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  const chunkCount = 12
+  for (let i = 0; i < chunkCount; i += 1) {
+    await runtimeCache.put(
+      ORIGIN + `/__dsh_chunk_hash__/pkg-ui/client.chunk-${i}.js?h=${ownerHash}`,
+      new Response(`/*cached-chunk-${i}*/`, { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
+    )
+  }
+
+  await dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }, { clientId: 'c-sf' }).waitUntilDone()
+
+  let runtimeKeysCalls = 0
+  const keysGate = makeDeferredGate()
+  const origOpen = sw.caches.open
+  sw.caches.open = async (name) => {
+    const cache = await origOpen(name)
+    if (name !== 'dsh-mobile-pwa-runtime-v4') return cache
+    return {
+      match: (...args) => cache.match(...args),
+      put: (...args) => cache.put(...args),
+      delete: (...args) => cache.delete(...args),
+      keys: async () => {
+        runtimeKeysCalls += 1
+        await keysGate.promise
+        return cache.keys()
+      },
+      addAll: (...args) => cache.addAll(...args)
+    }
+  }
+
+  // Launch 12 concurrent chunk requests while hasWrittenChunkHash is still false.
+  const pending = Array.from({ length: chunkCount }, (_, i) =>
+    dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + `/plugins/pkg-ui/client.chunk-${i}.js?rev=aaaaaaaa`, mode: 'cors' }, { clientId: 'c-sf' })
+  )
+  await settleEventLoop(6)
+  assert.strictEqual(runtimeKeysCalls, 1, '12 concurrent chunk requests must share a single hasCachedChunkHashes cache.keys() scan')
+  keysGate.resolve()
+  const bodies = await Promise.all(pending.map(async (p) => (await p.waitUntilDone()).text()))
+  for (let i = 0; i < chunkCount; i += 1) {
+    assert.strictEqual(bodies[i], `/*cached-chunk-${i}*/`)
+  }
+  assert.strictEqual(runtimeKeysCalls, 1)
+
+  // Verify hasCachedPluginHashes also single-flights concurrent calls and notifyAuthLost clears in-flight probes.
+  let pluginKeysCalls = 0
+  const pluginKeysGate = makeDeferredGate()
+  const fakePluginCache = {
+    keys: async () => {
+      pluginKeysCalls += 1
+      await pluginKeysGate.promise
+      return [{ url: ORIGIN + '/__dsh_plugin_hash__/pkg-ui?h=' + ownerHash }]
+    }
+  }
+  const ep = vm.runInContext('pairingEpoch', sw.context)
+  const pCalls = Array.from({ length: 6 }, () => sw.context.hasCachedPluginHashes(fakePluginCache, ep))
+  await settleEventLoop(4)
+  assert.strictEqual(pluginKeysCalls, 1, 'concurrent hasCachedPluginHashes calls must trigger only 1 cache.keys() scan')
+  await sw.context.notifyAuthLost()
+  pluginKeysGate.resolve()
+  const results = await Promise.all(pCalls)
+  assert.deepStrictEqual(results, new Array(6).fill(false), 'probe invalidated by notifyAuthLost must return false')
+  assert.strictEqual(vm.runInContext('hasWrittenPluginHash', sw.context), false, 'stale probe must not flip hasWrittenPluginHash')
+})
+
 test('sw: stale launchId after worker takeover adopts claimed client via source.id without hijacking other clients', async () => {
   const manifest = {
     rev: 'g-takeover-new',
@@ -7723,643 +7901,6 @@ test('sw: notifyAuthLost rejects messages carrying a launchId issued by the curr
   )
   const runtimeCache = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
   assert.strictEqual(await runtimeCache.match(ORIGIN + '/assets/revoked-chunk-Abcd1234.js'), undefined)
-})
-
-test('sw: readPluginParts runs with bounded concurrency, preserves order, and halts on pairingEpoch change or MAX_PLUGIN_BATCH_BYTES overflow', async () => {
-  // 1. Bounded concurrency cap (8) + index-aligned parts & ordered misses even under out-of-order completion.
-  {
-    const sw = loadSw(async () => new Response('ok', { status: 200 }))
-    const epoch = vm.runInContext('pairingEpoch', sw.context)
-    const entries = Array.from({ length: 20 }, (_, i) => ({
-      id: `pkg-${String(i).padStart(2, '0')}`,
-      rev: `${(0x10000000 + i).toString(16)}`,
-      hash: ''
-    }))
-    const missSet = new Set([1, 5, 11, 17])
-    const gates = entries.map(() => makeDeferredGate())
-    let inFlight = 0
-    let maxInFlight = 0
-    let waveReleased = false
-    const fakeCache = {
-      match: async (url) => {
-        const idx = entries.findIndex((e) => url.includes(`??${e.id}/client.js&rev=${e.rev}`))
-        assert.ok(idx >= 0, 'unexpected match url: ' + url)
-        inFlight += 1
-        if (inFlight > maxInFlight) maxInFlight = inFlight
-        if (inFlight === 8 && !waveReleased) {
-          waveReleased = true
-          // Resolve the first wave in reverse order to verify ordering preservation.
-          for (let k = 7; k >= 0; k -= 1) gates[k].resolve()
-        }
-        if (idx >= 8) gates[idx].resolve()
-        await gates[idx].promise
-        inFlight -= 1
-        if (missSet.has(idx)) return undefined
-        return new Response(`/*part-${idx}*/`, {
-          status: 200,
-          headers: { 'Content-Type': 'text/javascript; charset=utf-8' }
-        })
-      },
-      delete: async () => true
-    }
-    const res = await sw.context.readPluginParts(fakeCache, entries, epoch)
-    assert.strictEqual(maxInFlight, 8, 'readPluginParts should run with exact bounded concurrency 8')
-    assert.strictEqual(res.stale, undefined)
-    assert.strictEqual(res.overflow, undefined)
-    assert.deepStrictEqual(Array.from(res.misses, (m) => m.index), [1, 5, 11, 17], 'misses must remain sorted by original index')
-    const decoder = new TextDecoder()
-    for (let i = 0; i < entries.length; i += 1) {
-      if (missSet.has(i)) assert.strictEqual(res.parts[i], undefined)
-      else assert.strictEqual(decoder.decode(res.parts[i]), `/*part-${i}*/`)
-    }
-  }
-
-  // 2. pairingEpoch change halts queued items immediately.
-  {
-    const sw = loadSw(async () => new Response('ok', { status: 200 }))
-    const epoch = vm.runInContext('pairingEpoch', sw.context)
-    const entries = Array.from({ length: 16 }, (_, i) => ({
-      id: `ep-${i}`,
-      rev: `${(0x20000000 + i).toString(16)}`,
-      hash: ''
-    }))
-    const gate = makeDeferredGate()
-    let started = 0
-    const fakeCache = {
-      match: async () => {
-        started += 1
-        if (started === 8) {
-          vm.runInContext('pairingEpoch += 1', sw.context)
-          gate.resolve()
-        }
-        await gate.promise
-        return new Response('/*ok*/', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
-      },
-      delete: async () => true
-    }
-    const res = await sw.context.readPluginParts(fakeCache, entries, epoch)
-    assert.strictEqual(res.stale, true)
-    assert.strictEqual(started, 8, 'queued entries must not start after pairingEpoch advances')
-  }
-
-  // 3. MAX_PLUGIN_BATCH_BYTES overflow halts queued items immediately.
-  {
-    const sw = loadSw(async () => new Response('ok', { status: 200 }))
-    const epoch = vm.runInContext('pairingEpoch', sw.context)
-    const entries = Array.from({ length: 16 }, (_, i) => ({
-      id: `ov-${i}`,
-      rev: `${(0x30000000 + i).toString(16)}`,
-      hash: ''
-    }))
-    const bigPart = new Uint8Array(13 * 1024 * 1024)
-    const gate = makeDeferredGate()
-    let started = 0
-    const fakeCache = {
-      match: async () => {
-        started += 1
-        if (started === 8) gate.resolve()
-        await gate.promise
-        return new Response(bigPart, { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
-      },
-      delete: async () => true
-    }
-    const res = await sw.context.readPluginParts(fakeCache, entries, epoch)
-    assert.strictEqual(res.overflow, true)
-    assert.strictEqual(started, 8, 'queued entries must not start after MAX_PLUGIN_BATCH_BYTES overflow')
-  }
-})
-
-test('sw: handlePluginComboRequest cold-hash path only re-reads previously missed parts', async () => {
-  const hashes = {
-    'pkg-0': 'aaaaaaaaaaaaaaaa',
-    'pkg-1': 'bbbbbbbbbbbbbbbb',
-    'pkg-2': 'cccccccccccccccc',
-    'pkg-3': 'dddddddddddddddd'
-  }
-  const manifest = {
-    rev: 'g-cold-inc',
-    entries: [
-      { id: 'pkg-0', rev: '11111111', url: 'plugins/??pkg-0/client.js&rev=11111111' },
-      { id: 'pkg-1', rev: '22222222', url: 'plugins/??pkg-1/client.js&rev=22222222' },
-      { id: 'pkg-2', rev: '33333333', url: 'plugins/??pkg-2/client.js&rev=33333333' },
-      { id: 'pkg-3', rev: '44444444', url: 'plugins/??pkg-3/client.js&rev=44444444' }
-    ],
-    batches: [{
-      phase: 'application',
-      url: 'plugins/??pkg-0/client.js,pkg-1/client.js,pkg-2/client.js,pkg-3/client.js&rev=99999999',
-      rev: '99999999',
-      entries: ['pkg-0', 'pkg-1', 'pkg-2', 'pkg-3']
-    }]
-  }
-  let hashFetches = 0
-  let pluginNetFetches = 0
-  const sw = loadSw(async (req) => {
-    const u = typeof req === 'string' ? req : req.url
-    const parsed = new URL(u)
-    if (parsed.pathname === '/') {
-      return new Response(manifestHtml(manifest), {
-        status: 200,
-        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"inc-1"' }
-      })
-    }
-    if (parsed.pathname === '/lan-gate/plugin-hashes') {
-      hashFetches += 1
-      return new Response(JSON.stringify({ ok: true, rev: manifest.rev, hashes }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }
-      })
-    }
-    if (parsed.pathname.startsWith('/plugins/')) pluginNetFetches += 1
-    return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
-  })
-
-  // Seed PLUGIN_CACHE: pkg-0 & pkg-2 at rev URLs (hit in pass 1), pkg-1 & pkg-3 at hash URLs (hit in pass 2).
-  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
-  await pluginCache.put(ORIGIN + '/plugins/??pkg-0/client.js&rev=11111111', new Response('/*p0*/', { headers: { 'Content-Type': 'text/javascript; charset=utf-8' } }))
-  await pluginCache.put(ORIGIN + '/__dsh_plugin_hash__/pkg-1?h=' + hashes['pkg-1'], new Response('/*p1*/', { headers: { 'Content-Type': 'text/javascript; charset=utf-8' } }))
-  await pluginCache.put(ORIGIN + '/plugins/??pkg-2/client.js&rev=33333333', new Response('/*p2*/', { headers: { 'Content-Type': 'text/javascript; charset=utf-8' } }))
-  await pluginCache.put(ORIGIN + '/__dsh_plugin_hash__/pkg-3?h=' + hashes['pkg-3'], new Response('/*p3*/', { headers: { 'Content-Type': 'text/javascript; charset=utf-8' } }))
-
-  // Load manifest via navigation so activeBoot is populated without hashesLoaded.
-  await dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }, { clientId: 'c-inc' }).waitUntilDone()
-
-  // Instrument PLUGIN_CACHE.match to verify already-hit entries are never re-read.
-  const matchUrls = []
-  const origOpen = sw.caches.open
-  sw.caches.open = async (name) => {
-    const cache = await origOpen(name)
-    if (name !== 'dsh-mobile-pwa-plugins-v1') return cache
-    return {
-      match: async (k) => {
-        matchUrls.push(typeof k === 'string' ? k : k.url)
-        return cache.match(k)
-      },
-      put: (...args) => cache.put(...args),
-      delete: (...args) => cache.delete(...args),
-      keys: (...args) => cache.keys(...args),
-      addAll: (...args) => cache.addAll(...args)
-    }
-  }
-
-  const combo = dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/' + manifest.batches[0].url, mode: 'cors' }, { clientId: 'c-inc' })
-  const text = await (await combo).text()
-  await combo.waitUntilDone()
-
-  assert.strictEqual(text, '/*p0*/\n;\n/*p1*/\n;\n/*p2*/\n;\n/*p3*/')
-  assert.strictEqual(hashFetches, 1)
-  assert.strictEqual(pluginNetFetches, 0)
-  assert.strictEqual(matchUrls.filter((u) => u.includes('pkg-0')).length, 1, 'pkg-0 hit in pass 1 must not be re-read in pass 2')
-  assert.strictEqual(matchUrls.filter((u) => u.includes('pkg-2')).length, 1, 'pkg-2 hit in pass 1 must not be re-read in pass 2')
-  assert.ok(matchUrls.includes(ORIGIN + '/__dsh_plugin_hash__/pkg-1?h=' + hashes['pkg-1']))
-  assert.ok(matchUrls.includes(ORIGIN + '/__dsh_plugin_hash__/pkg-3?h=' + hashes['pkg-3']))
-})
-
-test('sw: storePluginParts runs cache.put and stale key cache.delete with bounded concurrency and halts on pairingEpoch change', async () => {
-  const sw = loadSw(async () => new Response('ok', { status: 200 }))
-  const epoch = vm.runInContext('pairingEpoch', sw.context)
-  const count = 16
-  const meta = Array.from({ length: count }, (_, i) => ({
-    id: `sp-${String(i).padStart(2, '0')}`,
-    rev: `${(0x40000000 + i).toString(16)}`
-  }))
-  const oldHashes = meta.map((_, i) => `111111111111${String(i).padStart(4, '0')}`)
-  const newHashes = meta.map((_, i) => `222222222222${String(i).padStart(4, '0')}`)
-  const parts = meta.map((_, i) => new TextEncoder().encode(`/*new-${i}*/`))
-
-  const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
-  for (let i = 0; i < count; i += 1) {
-    await pluginCache.put(ORIGIN + `/__dsh_plugin_hash__/${meta[i].id}?h=${oldHashes[i]}`, new Response('/*old*/'))
-    await pluginCache.put(ORIGIN + `/plugins/??${meta[i].id}/client.js&rev=00000001`, new Response('/*legacy*/'))
-  }
-
-  let putInFlight = 0
-  let maxPutInFlight = 0
-  let delInFlight = 0
-  let maxDelInFlight = 0
-  let keysCalls = 0
-  const putGate = makeDeferredGate()
-  const delGate = makeDeferredGate()
-  let putWaveReleased = false
-  let delWaveReleased = false
-
-  const origOpen = sw.caches.open
-  sw.caches.open = async (name) => {
-    const cache = await origOpen(name)
-    if (name !== 'dsh-mobile-pwa-plugins-v1') return cache
-    return {
-      match: (...args) => cache.match(...args),
-      put: async (k, v) => {
-        putInFlight += 1
-        if (putInFlight > maxPutInFlight) maxPutInFlight = putInFlight
-        if (putInFlight === 8 && !putWaveReleased) {
-          putWaveReleased = true
-          putGate.resolve()
-        }
-        await putGate.promise
-        const out = await cache.put(k, v)
-        putInFlight -= 1
-        return out
-      },
-      delete: async (k) => {
-        delInFlight += 1
-        if (delInFlight > maxDelInFlight) maxDelInFlight = delInFlight
-        if (delInFlight === 8 && !delWaveReleased) {
-          delWaveReleased = true
-          delGate.resolve()
-        }
-        await delGate.promise
-        const out = await cache.delete(k)
-        delInFlight -= 1
-        return out
-      },
-      keys: async () => {
-        keysCalls += 1
-        return cache.keys()
-      },
-      addAll: (...args) => cache.addAll(...args)
-    }
-  }
-
-  await sw.context.storePluginParts(meta, parts, epoch, newHashes)
-  assert.strictEqual(maxPutInFlight, 8, 'storePluginParts puts should run with bounded concurrency 8')
-  assert.strictEqual(maxDelInFlight, 8, 'storePluginParts deletes should run with bounded concurrency 8')
-  assert.strictEqual(keysCalls, 1, 'storePluginParts should scan cache.keys() once')
-
-  const remainingKeys = (await pluginCache.keys()).map((r) => r.url).sort()
-  const expectedKeys = meta.map((m, i) => ORIGIN + `/__dsh_plugin_hash__/${m.id}?h=${newHashes[i]}`).sort()
-  assert.deepStrictEqual(remainingKeys, expectedKeys, 'only the new hashed plugin entries should remain')
-
-  // Verify pairingEpoch change halts queued puts and skips cleanup.
-  const staleGate = makeDeferredGate()
-  let stalePutStarted = 0
-  let staleKeysCalls = 0
-  sw.caches.open = async (name) => {
-    const cache = await origOpen(name)
-    if (name !== 'dsh-mobile-pwa-plugins-v1') return cache
-    return {
-      match: (...args) => cache.match(...args),
-      put: async (k, v) => {
-        stalePutStarted += 1
-        if (stalePutStarted === 8) {
-          vm.runInContext('pairingEpoch += 1', sw.context)
-          staleGate.resolve()
-        }
-        await staleGate.promise
-        return cache.put(k, v)
-      },
-      delete: (...args) => cache.delete(...args),
-      keys: async () => {
-        staleKeysCalls += 1
-        return cache.keys()
-      },
-      addAll: (...args) => cache.addAll(...args)
-    }
-  }
-  const epoch2 = vm.runInContext('pairingEpoch', sw.context)
-  await sw.context.storePluginParts(meta, parts, epoch2, newHashes)
-  assert.strictEqual(stalePutStarted, 8, 'queued puts must not start after pairingEpoch advances')
-  assert.strictEqual(staleKeysCalls, 0, 'cleanup scan must be skipped after pairingEpoch advances')
-})
-
-test('sw: hasCachedChunkHashes and hasCachedPluginHashes single-flight concurrent cold-start probes and clear on auth loss', async () => {
-  const ownerHash = 'eeeeeeeeeeeeeeee'
-  const manifest = {
-    rev: 'g-sf-chunks',
-    entries: [{ id: 'pkg-ui', rev: 'aaaaaaaa', url: 'plugins/??pkg-ui/client.js&rev=aaaaaaaa' }],
-    batches: [{ phase: 'application', url: 'plugins/??pkg-ui/client.js&rev=aaaaaaaa', rev: 'aaaaaaaa', entries: ['pkg-ui'] }]
-  }
-  const sw = loadSw(async (req) => {
-    const u = typeof req === 'string' ? req : req.url
-    const parsed = new URL(u)
-    if (parsed.pathname === '/') {
-      return new Response(manifestHtml(manifest), {
-        status: 200,
-        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"sf-1"' }
-      })
-    }
-    if (parsed.pathname === '/lan-gate/plugin-hashes') {
-      return new Response(JSON.stringify({ ok: true, rev: manifest.rev, hashes: { 'pkg-ui': ownerHash } }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }
-      })
-    }
-    return new Response('/*chunk*/', {
-      status: 200,
-      headers: { 'Content-Type': 'text/javascript; charset=utf-8', 'X-DSH-Chunk-Owner-Hash': ownerHash }
-    })
-  })
-
-  // Seed cached hashed chunks so cold-start chunk requests hit hasCachedChunkHashes -> fetchBootPluginHashesShared.
-  const runtimeCache = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
-  const chunkCount = 12
-  for (let i = 0; i < chunkCount; i += 1) {
-    await runtimeCache.put(
-      ORIGIN + `/__dsh_chunk_hash__/pkg-ui/client.chunk-${i}.js?h=${ownerHash}`,
-      new Response(`/*cached-chunk-${i}*/`, { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
-    )
-  }
-
-  await dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }, { clientId: 'c-sf' }).waitUntilDone()
-
-  let runtimeKeysCalls = 0
-  const keysGate = makeDeferredGate()
-  const origOpen = sw.caches.open
-  sw.caches.open = async (name) => {
-    const cache = await origOpen(name)
-    if (name !== 'dsh-mobile-pwa-runtime-v4') return cache
-    return {
-      match: (...args) => cache.match(...args),
-      put: (...args) => cache.put(...args),
-      delete: (...args) => cache.delete(...args),
-      keys: async () => {
-        runtimeKeysCalls += 1
-        await keysGate.promise
-        return cache.keys()
-      },
-      addAll: (...args) => cache.addAll(...args)
-    }
-  }
-
-  // Launch 12 concurrent chunk requests while hasWrittenChunkHash is still false.
-  const pending = Array.from({ length: chunkCount }, (_, i) =>
-    dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + `/plugins/pkg-ui/client.chunk-${i}.js?rev=aaaaaaaa`, mode: 'cors' }, { clientId: 'c-sf' })
-  )
-  await settleEventLoop(6)
-  assert.strictEqual(runtimeKeysCalls, 1, '12 concurrent chunk requests must share a single hasCachedChunkHashes cache.keys() scan')
-  keysGate.resolve()
-  const bodies = await Promise.all(pending.map(async (p) => (await p.waitUntilDone()).text()))
-  for (let i = 0; i < chunkCount; i += 1) {
-    assert.strictEqual(bodies[i], `/*cached-chunk-${i}*/`)
-  }
-  assert.strictEqual(runtimeKeysCalls, 1)
-
-  // Verify hasCachedPluginHashes also single-flights concurrent calls and notifyAuthLost clears in-flight probes.
-  let pluginKeysCalls = 0
-  const pluginKeysGate = makeDeferredGate()
-  const fakePluginCache = {
-    keys: async () => {
-      pluginKeysCalls += 1
-      await pluginKeysGate.promise
-      return [{ url: ORIGIN + '/__dsh_plugin_hash__/pkg-ui?h=' + ownerHash }]
-    }
-  }
-  const ep = vm.runInContext('pairingEpoch', sw.context)
-  const pCalls = Array.from({ length: 6 }, () => sw.context.hasCachedPluginHashes(fakePluginCache, ep))
-  await settleEventLoop(4)
-  assert.strictEqual(pluginKeysCalls, 1, 'concurrent hasCachedPluginHashes calls must trigger only 1 cache.keys() scan')
-  await sw.context.notifyAuthLost()
-  pluginKeysGate.resolve()
-  const results = await Promise.all(pCalls)
-  assert.deepStrictEqual(results, new Array(6).fill(false), 'probe invalidated by notifyAuthLost must return false')
-  assert.strictEqual(vm.runInContext('hasWrittenPluginHash', sw.context), false, 'stale probe must not flip hasWrittenPluginHash')
-})
-
-test('sw: storePluginChunkHashed coalesces burst cleanup into one cache.keys scan, deletes stale keys in parallel, and preserves latest keepUrl on rapid same-path updates', async () => {
-  const oldHash = '1111111111111111'
-  const newHash = '2222222222222222'
-  const manifest = {
-    rev: 'g-coalesce',
-    entries: [{ id: 'pkg-c', rev: 'cccccccc', url: 'plugins/??pkg-c/client.js&rev=cccccccc' }],
-    batches: [{ phase: 'application', url: 'plugins/??pkg-c/client.js&rev=cccccccc', rev: 'cccccccc', entries: ['pkg-c'] }]
-  }
-  const sw = loadSw(async (req) => {
-    const u = typeof req === 'string' ? req : req.url
-    const parsed = new URL(u)
-    if (parsed.pathname === '/') {
-      return new Response(manifestHtml(manifest), {
-        status: 200,
-        headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"coal-1"' }
-      })
-    }
-    return new Response(`/*fresh-${parsed.pathname}*/`, {
-      status: 200,
-      headers: {
-        'Content-Type': 'text/javascript; charset=utf-8',
-        'Cache-Control': 'public, max-age=31536000, immutable',
-        'X-DSH-Chunk-Owner-Hash': newHash
-      }
-    })
-  })
-
-  await dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }, { clientId: 'c-coal' }).waitUntilDone()
-
-  const runtimeCache = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
-  const chunkCount = 12
-  for (let i = 0; i < chunkCount; i += 1) {
-    await runtimeCache.put(ORIGIN + `/__dsh_chunk_hash__/pkg-c/client.c${i}.js?h=${oldHash}`, new Response('/*old*/'))
-    await runtimeCache.put(ORIGIN + `/plugins/pkg-c/client.c${i}.js?rev=00000001`, new Response('/*legacy*/'))
-  }
-  await runtimeCache.put(ORIGIN + '/assets/keep-AbCd1234.js', new Response('/*unrelated*/'))
-  // Mark hasWrittenChunkHash so handlePluginChunkRequest skips cold-start probe and isolates cleanup cache.keys().
-  vm.runInContext('hasWrittenChunkHash = true', sw.context)
-
-  let keysCalls = 0
-  let delInFlight = 0
-  let maxDelInFlight = 0
-  const delGate = makeDeferredGate()
-  let delWaveReleased = false
-  const origOpen = sw.caches.open
-  sw.caches.open = async (name) => {
-    const cache = await origOpen(name)
-    if (name !== 'dsh-mobile-pwa-runtime-v4') return cache
-    return {
-      match: (...args) => cache.match(...args),
-      put: (...args) => cache.put(...args),
-      delete: async (k) => {
-        delInFlight += 1
-        if (delInFlight > maxDelInFlight) maxDelInFlight = delInFlight
-        if (delInFlight === 8 && !delWaveReleased) {
-          delWaveReleased = true
-          delGate.resolve()
-        }
-        await delGate.promise
-        const out = await cache.delete(k)
-        delInFlight -= 1
-        return out
-      },
-      keys: async () => {
-        keysCalls += 1
-        return cache.keys()
-      },
-      addAll: (...args) => cache.addAll(...args)
-    }
-  }
-
-  const fetches = Array.from({ length: chunkCount }, (_, i) =>
-    dispatchFetchEvent(sw, { method: 'GET', url: ORIGIN + `/plugins/pkg-c/client.c${i}.js?rev=cccccccc`, mode: 'cors' }, { clientId: 'c-coal' })
-  )
-  await Promise.all(fetches.map((f) => f.waitUntilDone()))
-
-  assert.strictEqual(keysCalls, 1, '12 concurrent chunk writes must coalesce into 1 cache.keys() scan')
-  assert.strictEqual(maxDelInFlight, 8, 'coalesced stale chunk deletes must run with bounded concurrency 8')
-  const remaining = (await runtimeCache.keys()).map((r) => r.url).sort()
-  assert.ok(remaining.includes(ORIGIN + '/assets/keep-AbCd1234.js'), 'unrelated runtime assets must stay intact')
-  for (let i = 0; i < chunkCount; i += 1) {
-    assert.ok(remaining.includes(ORIGIN + `/__dsh_chunk_hash__/pkg-c/client.c${i}.js?h=${newHash}`), `new chunk ${i} must be kept`)
-    assert.ok(!remaining.includes(ORIGIN + `/__dsh_chunk_hash__/pkg-c/client.c${i}.js?h=${oldHash}`), `old chunk ${i} must be deleted`)
-    assert.ok(!remaining.includes(ORIGIN + `/plugins/pkg-c/client.c${i}.js?rev=00000001`), `legacy chunk ${i} must be deleted`)
-  }
-
-  // Rapid consecutive updates to the SAME chunk path (including one landing mid-flush) must always keep the latest keepUrl.
-  sw.caches.open = origOpen
-  const epoch = vm.runInContext('pairingEpoch', sw.context)
-  const chunk = { ownerId: 'pkg-c', fileName: 'rapid.js', rev: 'cccccccc' }
-  const h1 = 'aaaa000000000001'
-  const h2 = 'aaaa000000000002'
-  const h3 = 'aaaa000000000003'
-  const h4 = 'aaaa000000000004'
-  await runtimeCache.put(ORIGIN + '/plugins/pkg-c/rapid.js?rev=00000001', new Response('/*legacy*/'))
-
-  // Phase A: h1 -> h2 -> h3 within the same coalescing window.
-  const p1 = sw.context.storePluginChunkHashed(runtimeCache, chunk, h1, '', new Response('/*h1*/'), epoch)
-  const p2 = sw.context.storePluginChunkHashed(runtimeCache, chunk, h2, '', new Response('/*h2*/'), epoch)
-  const p3 = sw.context.storePluginChunkHashed(runtimeCache, chunk, h3, '', new Response('/*h3*/'), epoch)
-  await Promise.all([p1, p2, p3])
-  const afterA = (await runtimeCache.keys()).map((r) => r.url).filter((u) => u.includes('rapid.js'))
-  assert.deepStrictEqual(afterA, [ORIGIN + `/__dsh_chunk_hash__/pkg-c/rapid.js?h=${h3}`], 'same-window updates must retain only the latest keepUrl (h3)')
-
-  // Phase B: h4 arrives while h3's flush is blocked mid-cache.keys() — h3's flush must not delete h4.
-  const flushKeysGate = makeDeferredGate()
-  let flushKeysEntered
-  const onFlushKeysEntered = new Promise((resolve) => { flushKeysEntered = resolve })
-  let blockFirstKeys = true
-  const wrappedCache = {
-    match: (...args) => runtimeCache.match(...args),
-    put: (...args) => runtimeCache.put(...args),
-    delete: (...args) => runtimeCache.delete(...args),
-    keys: async () => {
-      if (blockFirstKeys) {
-        blockFirstKeys = false
-        flushKeysEntered()
-        await flushKeysGate.promise
-      }
-      return runtimeCache.keys()
-    }
-  }
-  const p3Again = sw.context.storePluginChunkHashed(wrappedCache, chunk, h3, '', new Response('/*h3-again*/'), epoch)
-  await onFlushKeysEntered
-  const p4 = sw.context.storePluginChunkHashed(wrappedCache, chunk, h4, '', new Response('/*h4*/'), epoch)
-  // Let h4's cache.put land before h3's blocked cache.keys() resumes.
-  await settleEventLoop(4)
-  flushKeysGate.resolve()
-  await Promise.all([p3Again, p4])
-  const afterB = (await runtimeCache.keys()).map((r) => r.url).filter((u) => u.includes('rapid.js'))
-  assert.deepStrictEqual(afterB, [ORIGIN + `/__dsh_chunk_hash__/pkg-c/rapid.js?h=${h4}`], 'in-flight older flush must never delete a newer keepUrl (h4)')
-})
-
-test('sw: benchmark regression — bounded cache pool and coalesced cleanup reduce combo IPC rounds and cache.keys() scans', async () => {
-  const sw = loadSw(async () => new Response('ok', { status: 200 }))
-  const epoch = vm.runInContext('pairingEpoch', sw.context)
-  const entryCount = 24
-  let ipcRounds = 0
-  let pendingWave = []
-  let waveScheduled = false
-  const flushWave = () => {
-    waveScheduled = false
-    const resolvers = pendingWave
-    pendingWave = []
-    ipcRounds += 1
-    for (const resolve of resolvers) resolve()
-  }
-  const delay = () => new Promise((resolve) => {
-    pendingWave.push(resolve)
-    if (!waveScheduled) {
-      waveScheduled = true
-      setImmediate(flushWave)
-    }
-  })
-
-  const meta = Array.from({ length: entryCount }, (_, i) => ({
-    id: `bench-${String(i).padStart(2, '0')}`,
-    rev: `${(0x50000000 + i).toString(16)}`,
-    hash: `555555555555${String(i).padStart(4, '0')}`
-  }))
-  const parts = meta.map((_, i) => new TextEncoder().encode(`/*bench-part-${i}*/`))
-  const hashes = meta.map((m) => m.hash)
-
-  const store = new Map()
-  let storeKeysCalls = 0
-  let putInFlight = 0
-  let maxPutInFlight = 0
-  let matchInFlight = 0
-  let maxMatchInFlight = 0
-  const slowPluginCache = {
-    match: async (k) => {
-      matchInFlight += 1
-      if (matchInFlight > maxMatchInFlight) maxMatchInFlight = matchInFlight
-      try {
-        await delay()
-        const v = store.get(typeof k === 'string' ? k : k.url)
-        return v instanceof Response ? v.clone() : v
-      } finally {
-        matchInFlight -= 1
-      }
-    },
-    put: async (k, v) => {
-      putInFlight += 1
-      if (putInFlight > maxPutInFlight) maxPutInFlight = putInFlight
-      try {
-        await delay()
-        store.set(typeof k === 'string' ? k : k.url, v)
-      } finally {
-        putInFlight -= 1
-      }
-    },
-    delete: async (k) => {
-      await delay()
-      return store.delete(typeof k === 'string' ? k : k.url)
-    },
-    keys: async () => {
-      storeKeysCalls += 1
-      await delay()
-      return Array.from(store.keys(), (u) => ({ url: u }))
-    }
-  }
-  sw.caches.open = async () => slowPluginCache
-
-  // Serial execution of 24 puts/matches takes >= 24 IPC rounds; bounded concurrency (8) collapses this to ~3-4 rounds.
-  const writeRoundsStart = ipcRounds
-  await sw.context.storePluginParts(meta, parts, epoch, hashes)
-  const writeRounds = ipcRounds - writeRoundsStart
-
-  const readRoundsStart = ipcRounds
-  const readRes = await sw.context.readPluginParts(slowPluginCache, meta, epoch)
-  const readRounds = ipcRounds - readRoundsStart
-
-  assert.strictEqual(readRes.misses.length, 0)
-  assert.strictEqual(storeKeysCalls, 1, 'storePluginParts should scan keys once')
-  assert.strictEqual(maxPutInFlight, 8, 'storePluginParts should saturate bounded concurrency 8')
-  assert.strictEqual(maxMatchInFlight, 8, 'readPluginParts should saturate bounded concurrency 8')
-  assert.ok(writeRounds <= Math.ceil(entryCount / 8) + 2, `bounded storePluginParts (${writeRounds} IPC rounds) should significantly beat serial baseline (${entryCount} rounds)`)
-  assert.ok(readRounds <= Math.ceil(entryCount / 8) + 2, `bounded readPluginParts (${readRounds} IPC rounds) should significantly beat serial baseline (${entryCount} rounds)`)
-
-  // Verify C=12 concurrent chunk probes + writes collapse cache.keys() from 2*C=24 down to 2 (1 probe + 1 coalesced cleanup).
-  let chunkKeysCalls = 0
-  const chunkStore = new Map()
-  chunkStore.set(ORIGIN + '/__dsh_chunk_hash__/bench-owner/init.js?h=aaaaaaaaaaaaaaaa', new Response('/*seed*/'))
-  const chunkCache = {
-    put: async (k, v) => { chunkStore.set(typeof k === 'string' ? k : k.url, v) },
-    delete: async (k) => chunkStore.delete(typeof k === 'string' ? k : k.url),
-    keys: async () => {
-      chunkKeysCalls += 1
-      await delay()
-      return Array.from(chunkStore.keys(), (u) => ({ url: u }))
-    }
-  }
-  const chunkCount = 12
-  await Promise.all(Array.from({ length: chunkCount }, () => sw.context.hasCachedChunkHashes(chunkCache, epoch)))
-  assert.strictEqual(chunkKeysCalls, 1, '12 concurrent hasCachedChunkHashes calls must trigger only 1 cache.keys() scan')
-  await Promise.all(Array.from({ length: chunkCount }, (_, i) =>
-    sw.context.storePluginChunkHashed(
-      chunkCache,
-      { ownerId: 'bench-owner', fileName: `b${i}.js`, rev: '66666666' },
-      'bbbbbbbbbbbbbbbb',
-      '',
-      new Response(`/*b-${i}*/`),
-      epoch
-    )
-  ))
-  assert.strictEqual(chunkKeysCalls, 2, '12 concurrent storePluginChunkHashed writes must coalesce into 1 additional cache.keys() scan')
 })
 
 test('sw: cold-start /?session=<id> hits cached app shell while unknown query params stay network-first', async () => {

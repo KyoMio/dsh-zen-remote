@@ -22,8 +22,6 @@ const PLUGIN_DELTA_MAX_BYTES = 8000
 const PLUGIN_DIRECT_CONCURRENCY = 3
 const PLUGIN_DELTA_CONCURRENCY = 2
 const PREWARM_CONCURRENCY = 2
-const PLUGIN_CACHE_CONCURRENCY = 8
-const CHUNK_CLEANUP_COALESCE_MS = 16
 const MAX_PART_ENTRIES = 256
 const MAX_PART_BYTES = 16 * 1024 * 1024
 const MAX_PLUGIN_BATCH_BYTES = 48 * 1024 * 1024
@@ -665,8 +663,7 @@ async function cacheHasPathPrefix(cache, prefix) {
   } catch (e) {}
   return false
 }
-function hasCachedPluginHashes(cache, epoch) {
-  const probeEpoch = typeof epoch === 'number' ? epoch : pairingEpoch
+function hasCachedPluginHashes(cache, probeEpoch = pairingEpoch) {
   if (probeEpoch !== pairingEpoch) return Promise.resolve(false)
   if (hasWrittenPluginHash) return Promise.resolve(true)
   return shareInFlight(inFlightCacheProbes, 'plugin-hashes', probeEpoch, async () => {
@@ -678,8 +675,7 @@ function hasCachedPluginHashes(cache, epoch) {
     return found
   })
 }
-function hasCachedChunkHashes(cache, epoch) {
-  const probeEpoch = typeof epoch === 'number' ? epoch : pairingEpoch
+function hasCachedChunkHashes(cache, probeEpoch = pairingEpoch) {
   if (probeEpoch !== pairingEpoch) return Promise.resolve(false)
   if (hasWrittenChunkHash) return Promise.resolve(true)
   return shareInFlight(inFlightCacheProbes, 'chunk-hashes', probeEpoch, async () => {
@@ -755,16 +751,15 @@ async function storePluginParts(meta, parts, epoch, hashes) {
   try { cache = await caches.open(PLUGIN_CACHE) } catch (e) { return }
   if (epoch !== pairingEpoch) return
   const writtenHashes = new Map()
-  const shouldStop = () => epoch !== pairingEpoch
-  await runBoundedPool(meta, PLUGIN_CACHE_CONCURRENCY, shouldStop, async (item, i) => {
+  for (let i = 0; i < meta.length; i += 1) {
     if (epoch !== pairingEpoch) return
+    const item = meta[i]
     const rawHash = hashes && isContentHash(hashes[i]) ? hashes[i].toLowerCase() : (isContentHash(item.hash) ? item.hash.toLowerCase() : '')
     const targetUrl = rawHash ? pluginHashCacheUrl(item.id, rawHash) : pluginCacheUrl(item.id, item.rev)
     try {
       await cache.put(targetUrl, new Response(parts[i], {
         headers: { 'Content-Type': 'text/javascript; charset=utf-8' }
       }))
-      if (epoch !== pairingEpoch) return
       if (rawHash) {
         hasWrittenPluginHash = true
         writtenHashes.set(item.id, targetUrl)
@@ -775,8 +770,8 @@ async function storePluginParts(meta, parts, epoch, hashes) {
         }
       }
     } catch (e) {}
-  })
-  if (epoch !== pairingEpoch) return
+    if (epoch !== pairingEpoch) return
+  }
   if (writtenHashes.size > 0 && typeof cache.keys === 'function' && epoch === pairingEpoch) {
     try {
       const existingKeys = await cache.keys()
@@ -785,30 +780,28 @@ async function storePluginParts(meta, parts, epoch, hashes) {
       writtenHashes.forEach((keepUrl, id) => {
         encodedIds.set('/__dsh_plugin_hash__/' + encodeURIComponent(id), keepUrl)
       })
-      const staleKeys = []
       for (const req of existingKeys) {
+        if (epoch !== pairingEpoch) return
         const raw = typeof req === 'string' ? req : (req && req.url ? req.url : '')
         if (!raw) continue
         let parsed
         try { parsed = new URL(raw, self.location.origin) } catch (e) { continue }
         const keepUrl = encodedIds.get(parsed.pathname)
         if (keepUrl) {
-          if (parsed.href !== keepUrl) staleKeys.push(req)
+          if (parsed.href !== keepUrl) {
+            try { await cache.delete(req) } catch (e) {}
+          }
           continue
         }
         if (parsed.pathname === '/plugins/' && parsed.search.indexOf('??') === 0) {
           const suffixIdx = parsed.search.indexOf('/client.js&rev=')
           if (suffixIdx > 2) {
             const legacyId = parsed.search.slice(2, suffixIdx)
-            if (writtenHashes.has(legacyId)) staleKeys.push(req)
+            if (writtenHashes.has(legacyId)) {
+              try { await cache.delete(req) } catch (e) {}
+            }
           }
         }
-      }
-      if (staleKeys.length > 0 && epoch === pairingEpoch) {
-        await runBoundedPool(staleKeys, PLUGIN_CACHE_CONCURRENCY, shouldStop, async (req) => {
-          if (epoch !== pairingEpoch) return
-          try { await cache.delete(req) } catch (e) {}
-        })
       }
     } catch (e) {}
   }
@@ -906,61 +899,43 @@ function assembleComboResponse(parts) {
     headers: { 'Content-Type': 'text/javascript; charset=utf-8' }
   })
 }
-async function readPluginParts(cache, entries, epoch, initialBytes) {
+async function readPluginParts(cache, entries, epoch, initialBytes = 0) {
   const parts = new Array(entries.length)
-  const missFlags = new Array(entries.length)
-  let bytes = Math.max(0, Number(initialBytes) || 0)
-  let stale = epoch !== pairingEpoch
-  let overflow = bytes > MAX_PLUGIN_BATCH_BYTES
-  const shouldStop = () => {
-    if (epoch !== pairingEpoch) {
-      stale = true
-      return true
-    }
-    return stale || overflow
-  }
-  await runBoundedPool(entries, PLUGIN_CACHE_CONCURRENCY, shouldStop, async (entry, i) => {
-    if (shouldStop()) return
+  const misses = []
+  let bytes = initialBytes
+  for (let i = 0; i < entries.length; i += 1) {
+    if (epoch !== pairingEpoch) return { stale: true }
+    const entry = entries[i]
     let hit = null
     let matchedUrl = ''
     if (entry.hash && isContentHash(entry.hash)) {
       const hashUrl = pluginHashCacheUrl(entry.id, entry.hash)
       try { hit = await cache.match(hashUrl) } catch (e) {}
-      if (shouldStop()) return
+      if (epoch !== pairingEpoch) return { stale: true }
       if (hit) matchedUrl = hashUrl
     }
     if (!hit) {
       const partUrl = pluginCacheUrl(entry.id, entry.rev)
       try { hit = await cache.match(partUrl) } catch (e) {}
-      if (shouldStop()) return
+      if (epoch !== pairingEpoch) return { stale: true }
       if (hit) matchedUrl = partUrl
     }
     if (hit) {
       if (hit.ok && isCacheEntryEligible(requestUrlObject(matchedUrl), hit)) {
         try {
           const part = await readResponseBytes(hit, MAX_PART_BYTES)
-          if (shouldStop()) return
+          if (epoch !== pairingEpoch) return { stale: true }
           bytes += part.length
-          if (bytes > MAX_PLUGIN_BATCH_BYTES) {
-            overflow = true
-            return
-          }
+          if (bytes > MAX_PLUGIN_BATCH_BYTES) return { parts, misses, bytes, overflow: true }
           parts[i] = part
-          return
+          continue
         } catch (e) {}
       }
-      if (shouldStop()) return
       try { await cache.delete(matchedUrl) } catch (e) {}
-      if (shouldStop()) return
+      if (epoch !== pairingEpoch) return { stale: true }
     }
-    missFlags[i] = entry
-  })
-  if (stale || epoch !== pairingEpoch) return { stale: true }
-  const misses = []
-  for (let i = 0; i < missFlags.length; i += 1) {
-    if (missFlags[i]) misses.push({ index: i, entry: missFlags[i] })
+    misses.push({ index: i, entry })
   }
-  if (overflow) return { parts, misses, bytes, overflow: true }
   return { parts, misses, bytes }
 }
 async function readMissingPluginParts(cache, entries, hits, epoch) {
@@ -2098,118 +2073,32 @@ self.addEventListener('message', (event) => {
   if (typeof event.waitUntil === 'function') event.waitUntil(save)
 })
 
-const latestChunkKeepUrls = new Map()
-const inFlightChunkPutCounts = new Map()
-let pendingChunkCleanup = null
-
-function trackInFlightChunkPut(url, delta) {
-  const next = (inFlightChunkPutCounts.get(url) || 0) + delta
-  if (next <= 0) inFlightChunkPutCounts.delete(url)
-  else inFlightChunkPutCounts.set(url, next)
-}
-
-function cancelPendingChunkCleanup() {
-  if (!pendingChunkCleanup) return
-  const batch = pendingChunkCleanup
-  pendingChunkCleanup = null
-  if (batch.timer !== null) {
-    clearTimeout(batch.timer)
-    batch.timer = null
-  }
-  batch.resolve()
-}
-
-async function flushChunkCacheCleanup(batch) {
-  const { epoch, cache, targetKeepUrls, legacyPaths } = batch
-  if (epoch !== pairingEpoch || !cache || typeof cache.keys !== 'function') return
+async function storePluginChunkHashed(cache, chunk, ownerHash, releaseKey, res, epoch) {
+  if (epoch !== pairingEpoch) return
+  const keepUrl = pluginChunkHashCacheUrl(chunk.ownerId, chunk.fileName, ownerHash, releaseKey)
+  try {
+    await cache.put(keepUrl, res)
+    hasWrittenChunkHash = true
+  } catch (e) { return }
+  if (epoch !== pairingEpoch || typeof cache.keys !== 'function') return
+  const targetPath = '/__dsh_chunk_hash__/' + encodeURIComponent(chunk.ownerId) + '/' + encodeURIComponent(chunk.fileName)
+  const legacyPath = '/plugins/' + chunk.ownerId + '/' + chunk.fileName
   try {
     const keys = await cache.keys()
     if (epoch !== pairingEpoch) return
-    const staleKeys = []
     for (const req of keys) {
+      if (epoch !== pairingEpoch) return
       const raw = typeof req === 'string' ? req : (req && req.url ? req.url : '')
       if (!raw) continue
       let parsed
       try { parsed = new URL(raw, self.location.origin) } catch (e) { continue }
-      const batchKeepUrl = targetKeepUrls.get(parsed.pathname)
-      if (batchKeepUrl) {
-        const latest = latestChunkKeepUrls.get(parsed.pathname)
-        const activeKeepUrl = (latest && latest.epoch === epoch) ? latest.keepUrl : batchKeepUrl
-        if (parsed.href !== activeKeepUrl && !inFlightChunkPutCounts.has(parsed.href)) {
-          staleKeys.push({ req, targetPath: parsed.pathname, href: parsed.href })
-        }
-      } else if (legacyPaths.has(parsed.pathname)) {
-        staleKeys.push({ req, targetPath: '', href: parsed.href })
+      if (parsed.pathname === targetPath && parsed.href !== keepUrl) {
+        try { await cache.delete(req) } catch (e) {}
+      } else if (parsed.pathname === legacyPath) {
+        try { await cache.delete(req) } catch (e) {}
       }
     }
-    if (staleKeys.length > 0 && epoch === pairingEpoch) {
-      const shouldStop = () => epoch !== pairingEpoch
-      await runBoundedPool(staleKeys, PLUGIN_CACHE_CONCURRENCY, shouldStop, async (item) => {
-        if (epoch !== pairingEpoch) return
-        if (item.targetPath) {
-          const latest = latestChunkKeepUrls.get(item.targetPath)
-          if (latest && latest.epoch === epoch && latest.keepUrl === item.href) return
-          if (inFlightChunkPutCounts.has(item.href)) return
-        }
-        try { await cache.delete(item.req) } catch (e) {}
-      })
-    }
   } catch (e) {}
-}
-
-function scheduleChunkCacheCleanup(cache, targetPath, legacyPath, keepUrl, epoch) {
-  if (epoch !== pairingEpoch) return Promise.resolve()
-  if (pendingChunkCleanup && pendingChunkCleanup.epoch !== epoch) {
-    cancelPendingChunkCleanup()
-  }
-  if (!pendingChunkCleanup) {
-    let resolveBatch
-    const promise = new Promise((resolve) => { resolveBatch = resolve })
-    const batch = {
-      epoch,
-      cache,
-      targetKeepUrls: new Map(),
-      legacyPaths: new Set(),
-      promise,
-      resolve: resolveBatch,
-      timer: null
-    }
-    pendingChunkCleanup = batch
-    const runFlush = () => {
-      if (pendingChunkCleanup === batch) pendingChunkCleanup = null
-      batch.timer = null
-      flushChunkCacheCleanup(batch).finally(() => batch.resolve())
-    }
-    if (typeof setTimeout === 'function') {
-      batch.timer = setTimeout(runFlush, CHUNK_CLEANUP_COALESCE_MS)
-    } else {
-      Promise.resolve().then(runFlush)
-    }
-  }
-  pendingChunkCleanup.cache = cache
-  pendingChunkCleanup.targetKeepUrls.set(targetPath, keepUrl)
-  pendingChunkCleanup.legacyPaths.add(legacyPath)
-  return pendingChunkCleanup.promise
-}
-
-async function storePluginChunkHashed(cache, chunk, ownerHash, releaseKey, res, epoch) {
-  if (epoch !== pairingEpoch) return
-  const keepUrl = pluginChunkHashCacheUrl(chunk.ownerId, chunk.fileName, ownerHash, releaseKey)
-  const targetPath = '/__dsh_chunk_hash__/' + encodeURIComponent(chunk.ownerId) + '/' + encodeURIComponent(chunk.fileName)
-  const legacyPath = '/plugins/' + chunk.ownerId + '/' + chunk.fileName
-  trackInFlightChunkPut(keepUrl, 1)
-  try {
-    await cache.put(keepUrl, res)
-    if (epoch !== pairingEpoch) return
-    hasWrittenChunkHash = true
-    latestChunkKeepUrls.set(targetPath, { epoch, keepUrl })
-  } catch (e) {
-    return
-  } finally {
-    trackInFlightChunkPut(keepUrl, -1)
-  }
-  if (epoch !== pairingEpoch || typeof cache.keys !== 'function') return
-  return scheduleChunkCacheCleanup(cache, targetPath, legacyPath, keepUrl, epoch)
 }
 async function handlePluginChunkRequest(req, url, event, chunk) {
   const epoch = pairingEpoch
@@ -3153,9 +3042,6 @@ async function notifyAuthLost() {
   pairingEpoch++
   cancelWarmWaiters()
   clearInFlightFetches()
-  cancelPendingChunkCleanup()
-  latestChunkKeepUrls.clear()
-  inFlightChunkPutCounts.clear()
   hasWrittenPluginHash = false
   hasWrittenChunkHash = false
   knownBootHashes.clear()
