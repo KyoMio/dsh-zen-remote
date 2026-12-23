@@ -1,6 +1,6 @@
 {
   "name": "dsh-zen-remote",
-  "version": "3.1.6",
+  "version": "3.1.7",
   "gatewayVersion": "0.2.8",
   "description": "Remote access & E2EE mesh plugin for DeepSeek Harness (DSH): mobile PWA, lock-screen Web Push, remote workspaces & Plugin Bridge. 面向 DSH 的远程访问与多机加密互联插件。",
   "license": "MIT",
