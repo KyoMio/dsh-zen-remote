@@ -1199,3 +1199,55 @@ test('info-sheet badges use block display and border-box for narrow-screen ellip
   assert.match(badgeRule, /text-overflow:\s*ellipsis;/)
   assert.match(badgeRule, /white-space:\s*nowrap;/)
 })
+
+test('unified header-height and overlay-top clearance tokens align session-conn-banner and agent-teams', () => {
+  const rootVars = /:root\s*\{([^}]*)\}/.exec(stripCssComments(BASE_CSS))
+  assert.ok(rootVars, 'BASE_CSS must define :root custom properties')
+  assert.match(rootVars[1], /--mnav-sat:\s*env\(safe-area-inset-top,\s*0px\);/)
+  assert.match(rootVars[1], /--mnav-sab:\s*env\(safe-area-inset-bottom,\s*0px\);/)
+  assert.match(rootVars[1], /--mnav-header-height:\s*48px;/)
+  assert.match(rootVars[1], /--mnav-overlay-top:\s*calc\(var\(--mnav-sat\)\s*\+\s*var\(--mnav-header-height\)\s*\+\s*8px\);/)
+
+  const headerPhone = HEADER_CSS.slice(HEADER_CSS.indexOf('@media (max-width: 767px)'))
+  const headerRoot = ruleBody(headerPhone, ':root', 'HEADER_CSS phone :root')
+  assert.match(headerRoot, /--mnav-header-height:\s*76px;/)
+
+  const phoneStart = HOME_CSS.indexOf('@media (max-width: 767px)')
+  const tabletStart = HOME_CSS.indexOf('@media (min-width: 768px) and (max-width: 1023px)')
+  const phoneBanner = ruleBody(HOME_CSS.slice(phoneStart, tabletStart), '[data-mobile-nav="session-conn-banner"]', 'HOME_CSS phone session-conn-banner')
+  const tabletBanner = ruleBody(HOME_CSS.slice(tabletStart), '[data-mobile-nav="session-conn-banner"]', 'HOME_CSS tablet session-conn-banner')
+  for (const [label, rule] of [['phone', phoneBanner], ['tablet', tabletBanner]]) {
+    assert.match(rule, /top:\s*var\(--mnav-overlay-top\);/, `${label} session-conn-banner must use --mnav-overlay-top`)
+    assert.match(rule, /box-sizing:\s*border-box;/, `${label} session-conn-banner must declare box-sizing: border-box`)
+  }
+
+  const agentTeamsFloater = ruleBody(
+    COMPAT_CSS,
+    '[data-agent-teams-host] [class$="_badge"],\n    [data-agent-teams-host] [class$="_panel"]',
+    'COMPAT_CSS agent-teams floater',
+  )
+  assert.match(agentTeamsFloater, /top:\s*var\(--mnav-overlay-top\)\s*!important;/)
+  const afterFloater = COMPAT_CSS.slice(COMPAT_CSS.indexOf(agentTeamsFloater) + agentTeamsFloater.length)
+  const agentTeamsPanel = ruleBody(afterFloater, '[data-agent-teams-host] [class$="_panel"]', 'COMPAT_CSS agent-teams panel')
+  assert.match(agentTeamsPanel, /max-height:\s*calc\(100dvh\s*-\s*var\(--mnav-overlay-top\)\s*-\s*var\(--mnav-sab\)\s*-\s*76px\)\s*!important;/)
+})
+
+test('aionui explorer, preview drawer, and fullscreen preview reserve --mnav-sab bottom safe area', () => {
+  const explorer = ruleBody(COMPAT_CSS, '[data-aionui-explorer-col]', 'COMPAT_CSS explorer col')
+  assert.match(explorer, /bottom:\s*calc\(var\(--mnav-sab\)\s*\+\s*36px\)\s*!important;/)
+  assert.match(explorer, /max-height:\s*calc\(100dvh\s*-\s*var\(--mnav-sat\)\s*-\s*var\(--mnav-sab\)\s*-\s*44px\)\s*!important;/)
+
+  const afterExplorer = COMPAT_CSS.slice(COMPAT_CSS.indexOf(explorer) + explorer.length)
+  const preview = ruleBody(afterExplorer, '[data-aionui-preview-col]', 'COMPAT_CSS preview col')
+  assert.match(preview, /bottom:\s*calc\(var\(--mnav-sab\)\s*\+\s*40px\)\s*!important;/)
+  assert.match(preview, /max-height:\s*calc\(100dvh\s*-\s*var\(--mnav-sat\)\s*-\s*var\(--mnav-sab\)\s*-\s*48px\)\s*!important;/)
+  assert.match(preview, /padding-top\s+\.24s\s+var\(--ds-ease-out,\s*ease-in-out\),\s*padding-bottom\s+\.24s\s+var\(--ds-ease-out,\s*ease-in-out\)\s*!important;/)
+
+  const fullscreen = ruleBody(
+    COMPAT_CSS,
+    '[data-mobile-nav="frame"][data-aionui-preview-open][data-mobile-preview-full] [data-aionui-preview-col]',
+    'COMPAT_CSS fullscreen preview',
+  )
+  assert.match(fullscreen, /padding-top:\s*var\(--mnav-sat\)\s*!important;/)
+  assert.match(fullscreen, /padding-bottom:\s*var\(--mnav-sab\)\s*!important;/)
+})
