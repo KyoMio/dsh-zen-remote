@@ -161,6 +161,37 @@ describe('Gateway Web A11y: FormField, accessible names, toggle states, and .sr-
     assert.match(firstChildMatch[1], /overflow-wrap:\s*anywhere;/);
   });
 
+  test('global.css mobile device-table and admin-table shrink first grid column and wrap long tokens', () => {
+    const css = fs.readFileSync(path.join(WEB_DIR, 'styles/global.css'), 'utf8');
+    const mobileIdx = css.indexOf('@media (max-width: 767px)');
+    assert.ok(mobileIdx >= 0, 'expected @media (max-width: 767px) block in global.css');
+    const mobileCss = css.slice(mobileIdx);
+
+    const rowMatch = mobileCss.match(/\.device-table tr\.device-row,\s*\.admin-table tbody tr\s*\{([^}]+)\}/);
+    assert.ok(rowMatch, 'expected mobile .device-table tr.device-row, .admin-table tbody tr rule');
+    assert.match(rowMatch[1], /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto;/);
+
+    const tdMatch = mobileCss.match(/\.device-table td\s*\{([^}]+)\}/);
+    assert.ok(tdMatch, 'expected mobile .device-table td rule');
+    assert.match(tdMatch[1], /min-width:\s*0;/);
+    assert.match(tdMatch[1], /overflow-wrap:\s*anywhere;/);
+
+    const deviceNameCell = mobileCss.match(/\.device-table td\.device-cell-name\s*\{([^}]+)\}/);
+    assert.ok(deviceNameCell, 'expected mobile .device-table td.device-cell-name rule');
+    assert.match(deviceNameCell[1], /min-width:\s*0;/);
+    assert.match(deviceNameCell[1], /overflow-wrap:\s*anywhere;/);
+
+    const deviceNameText = mobileCss.match(/\.device-table \.device-name\s*\{([^}]+)\}/);
+    assert.ok(deviceNameText, 'expected mobile .device-table .device-name rule');
+    assert.match(deviceNameText[1], /min-width:\s*0;/);
+    assert.match(deviceNameText[1], /overflow-wrap:\s*anywhere;/);
+
+    const adminUserCell = mobileCss.match(/\.admin-table td\.admin-cell-user\s*\{([^}]+)\}/);
+    assert.ok(adminUserCell, 'expected mobile .admin-table td.admin-cell-user rule');
+    assert.match(adminUserCell[1], /min-width:\s*0;/);
+    assert.match(adminUserCell[1], /overflow-wrap:\s*anywhere;/);
+  });
+
   test('OneTimeSecret focuses its step heading on mount and Modal recovers focus on in-place step transitions', () => {
     const usersSrc = fs.readFileSync(path.join(WEB_DIR, 'components/AdminUsersGroups.tsx'), 'utf8');
     const oneTimeStart = usersSrc.indexOf('export function OneTimeSecret(');
