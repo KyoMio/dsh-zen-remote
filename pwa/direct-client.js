@@ -29,6 +29,8 @@
   var stableDirectTimer = null
   var hiddenAt = 0
   var restartAttempt = 0
+  var consecutiveIceFailures = 0
+  var ICE_RELAY_FALLBACK_THRESHOLD = 1
   var connecting = false
   var connectToken = 0
   var directDisabled = false
@@ -50,6 +52,9 @@
     selectedCandidatePairType: null,
     localCandidateType: null,
     remoteCandidateType: null,
+    turnConfigured: false,
+    lastGatherHasRelay: false,
+    iceTransportPolicy: 'all',
     addIceCandidateErrors: 0,
     iceConfigFallbacks: 0,
     lastFailureReason: null,
@@ -109,6 +114,7 @@
   }
 
   var CANDIDATE_TYPES = { host: true, srflx: true, prflx: true, relay: true }
+  var ICE_FAILURE_REASONS = { 'ice-failed': true, 'pc-failed': true, 'ice-connect-timeout': true }
   var PHASE_HINTS = { 'boot': true, 'ice-restart': true, 'channel-open': true }
 
   function hasOwn(obj, key) {
@@ -255,7 +261,10 @@
     if (stableDirectTimer) { clearTimeout(stableDirectTimer); stableDirectTimer = null }
     if (hiddenReleaseTimer) { clearTimeout(hiddenReleaseTimer); hiddenReleaseTimer = null }
     connecting = false
-    if (reason) recordFailure(reason)
+    if (reason) {
+      recordFailure(reason)
+      if (hasOwn(ICE_FAILURE_REASONS, reason)) consecutiveIceFailures += 1
+    }
     if (mode === 'direct') stats.fallbacks += 1
     mode = 'road-b'
     stats.mode = 'road-b'
@@ -561,6 +570,20 @@
     return stuns.map(function (url) { return { urls: url } })
   }
 
+  function hasTurnIceServer(servers) {
+    if (!Array.isArray(servers)) return false
+    for (var i = 0; i < servers.length; i++) {
+      var item = servers[i]
+      if (!item || typeof item !== 'object') continue
+      var urls = typeof item.urls === 'string' ? [item.urls] : (Array.isArray(item.urls) ? item.urls : [])
+      for (var j = 0; j < urls.length; j++) {
+        var parsed = parseIceUrl(urls[j])
+        if (parsed && (parsed.scheme === 'turn' || parsed.scheme === 'turns')) return true
+      }
+    }
+    return false
+  }
+
   function loadIceConfig(token, callback) {
     var fallbackStuns = sanitizeStunList(pwa.hosted.stunServers)
     var settled = false
@@ -643,10 +666,15 @@
   }
 
   function startDirectPeer(iceServers, stuns) {
+    var turnConfigured = hasTurnIceServer(iceServers)
+    var iceTransportPolicy = (turnConfigured && consecutiveIceFailures >= ICE_RELAY_FALLBACK_THRESHOLD) ? 'relay' : 'all'
+    stats.turnConfigured = turnConfigured
+    stats.lastGatherHasRelay = false
+    stats.iceTransportPolicy = iceTransportPolicy
     var peer = null
     var channel = null
     try {
-      peer = new RTCPeerConnection({ iceServers: iceServers })
+      peer = new RTCPeerConnection({ iceServers: iceServers, iceTransportPolicy: iceTransportPolicy })
       channel = peer.createDataChannel('dsh-direct')
     } catch (e) {
       try { if (peer) peer.close() } catch (e2) {}
@@ -667,6 +695,8 @@
         stableDirectTimer = null
         if (mode === 'direct' && dc === channel && channel.readyState === 'open') {
           restartAttempt = 0
+          consecutiveIceFailures = 0
+          stats.iceTransportPolicy = 'all'
         }
       }, STABLE_DIRECT_MS)
       emitConnectionState('direct', 'channel-open')
@@ -723,15 +753,21 @@
     }
 
     var localCands = []
-    var hasRemoteCandidate = false
-    var onRemoteCandidateArrived = null
+    var gatherDone = false
+    var hasSettleCandidate = false
+    var onSettleCandidateArrived = null
     peer.onicecandidate = function (ev) {
       if (!ev || !ev.candidate || !ev.candidate.candidate) return
+      if (gatherDone) return
       localCands.push({ candidate: ev.candidate.candidate, sdpMid: ev.candidate.sdpMid })
       var candType = classifyIceCandidateType(ev.candidate)
-      if (isRemoteIceCandidateType(candType)) {
-        hasRemoteCandidate = true
-        if (typeof onRemoteCandidateArrived === 'function') onRemoteCandidateArrived()
+      if (candType === 'relay' && pc === peer) {
+        stats.lastGatherHasRelay = true
+      }
+      var triggersSettle = turnConfigured ? candType === 'relay' : isRemoteIceCandidateType(candType)
+      if (triggersSettle) {
+        hasSettleCandidate = true
+        if (typeof onSettleCandidateArrived === 'function') onSettleCandidateArrived()
       }
     }
 
@@ -759,14 +795,16 @@
       return Promise.resolve(peer.setLocalDescription(offer)).catch(function (err) {
         throw tagDirectError('sdp-offer-error', err)
       }).then(function () {
-        if (peer.iceGatheringState === 'complete') return
+        if (peer.iceGatheringState === 'complete') {
+          gatherDone = true
+          return
+        }
         return new Promise(function (resolve) {
-          var gatherDone = false
           var settleTimer = null
           var finishGather = function () {
             if (gatherDone) return
             gatherDone = true
-            onRemoteCandidateArrived = null
+            onSettleCandidateArrived = null
             clearTimeout(maxTimer)
             if (settleTimer) { clearTimeout(settleTimer); settleTimer = null }
             resolve()
@@ -776,8 +814,8 @@
             settleTimer = setTimeout(finishGather, ICE_GATHER_SETTLE_MS)
           }
           var maxTimer = setTimeout(finishGather, ICE_GATHER_MAX_MS)
-          onRemoteCandidateArrived = armSettleTimer
-          if (hasRemoteCandidate) armSettleTimer()
+          onSettleCandidateArrived = armSettleTimer
+          if (hasSettleCandidate) armSettleTimer()
           peer.onicegatheringstatechange = function () {
             if (peer.iceGatheringState === 'complete') finishGather()
           }
@@ -1131,6 +1169,8 @@
     if (directDisabled) return
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
     if (isHandshakeInFlight()) return
+    consecutiveIceFailures = 0
+    stats.iceTransportPolicy = 'all'
     if (isHealthyDirectSession()) {
       probeDirectOnResume()
       return

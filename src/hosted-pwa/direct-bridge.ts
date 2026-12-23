@@ -137,6 +137,8 @@ export interface HostedDirectBridgeStats {
   signalSucceeded: number
   signalFailures: Record<string, number>
   gatherTimeouts: number
+  lastGatherTurnConfigured: boolean
+  lastGatherHasRelay: boolean
   candidatesByType: HostedDirectCandidateCounts
   pcFailed: number
   pcClosed: number
@@ -172,6 +174,10 @@ export function classifyIceCandidateType(candidate: string): IceCandidateType | 
 
 export function isRemoteIceCandidateType(type: IceCandidateType | null): boolean {
   return type === 'srflx' || type === 'relay' || type === 'prflx'
+}
+
+export function hasTurnIceServer(servers: ReadonlyArray<string | NdcIceServerObject>): boolean {
+  return servers.some((entry) => typeof entry === 'object' && entry !== null && typeof entry.hostname === 'string')
 }
 
 function formatIceHost(host: string): string {
@@ -463,6 +469,8 @@ export class HostedDirectBridge {
   #signalSucceeded = 0
   readonly #signalFailures = new Map<string, number>()
   #gatherTimeouts = 0
+  #lastGatherTurnConfigured = false
+  #lastGatherHasRelay = false
   readonly #candidatesByType: HostedDirectCandidateCounts = {
     host: 0,
     srflx: 0,
@@ -498,6 +506,8 @@ export class HostedDirectBridge {
       signalSucceeded: this.#signalSucceeded,
       signalFailures,
       gatherTimeouts: this.#gatherTimeouts,
+      lastGatherTurnConfigured: this.#lastGatherTurnConfigured,
+      lastGatherHasRelay: this.#lastGatherHasRelay,
       candidatesByType: { ...this.#candidatesByType },
       pcFailed: this.#pcFailed,
       pcClosed: this.#pcClosed,
@@ -726,6 +736,10 @@ export class HostedDirectBridge {
       this.opts.getStunServers?.(),
       input.stunServers,
     )
+    const turnConfigured = hasTurnIceServer(iceServers)
+    let gatherHasRelay = false
+    this.#lastGatherTurnConfigured = turnConfigured
+    this.#lastGatherHasRelay = false
 
     let pc: NdcPeerConnection
     try {
@@ -877,7 +891,12 @@ export class HostedDirectBridge {
           this.#candidatesByType[candType ?? 'other'] += 1
           if (settled) return
           localCandidates.push({ candidate, mid })
-          if (isRemoteIceCandidateType(candType)) {
+          if (candType === 'relay') {
+            gatherHasRelay = true
+            this.#lastGatherHasRelay = true
+          }
+          const shouldArmSettle = turnConfigured ? candType === 'relay' : isRemoteIceCandidateType(candType)
+          if (shouldArmSettle) {
             armSettleTimer()
           }
           if (completeDrainDeadline !== null) finishWhenReady()
@@ -1028,6 +1047,8 @@ export class HostedDirectBridge {
     this.#sessions.set(sessionId, session)
 
     await gatherPromise
+    this.#lastGatherTurnConfigured = turnConfigured
+    this.#lastGatherHasRelay = gatherHasRelay
     if (session.closed) {
       // A terminal PC/DC error already owns this session's single telemetry
       // event, and a clean DC close during gathering is not an unexpected
@@ -1037,7 +1058,7 @@ export class HostedDirectBridge {
     }
     if (gatherTimedOut && !gathered) {
       this.#gatherTimeouts += 1
-      this.opts.onLog?.(`ice gather timeout session=${sessionId.slice(0, 8)} candidates=${localCandidates.length}`)
+      this.opts.onLog?.(`ice gather timeout session=${sessionId.slice(0, 8)} candidates=${localCandidates.length} turn=${turnConfigured} relay=${gatherHasRelay}`)
       if (answerSdp !== null) {
         try { this.opts.onTelemetryError?.({ subsystem: 'hosted_webrtc', errorCode: 'webrtc_ice_timeout' }) } catch {}
       }
