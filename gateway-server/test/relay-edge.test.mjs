@@ -224,6 +224,84 @@ test('egressTagForIp buckets IPv4 /24 and IPv6 /48 identically in gateway and pe
   }
 });
 
+test('relay-control stun accepts IPv6 reflexiveIp reports and still rejects invalid IPs', { timeout: 5000 }, async (t) => {
+  const { store, network } = await setup(t, 'edge-stun-v6');
+  const relayId = 'edge-v6';
+  const credential = randomBytes(32).toString('base64url');
+  const signer = new RelayTicketSigner(generateKeyPairSync('ed25519').privateKey);
+  const authority = new RelayAuthority(
+    signer,
+    [{ relayId, origin: 'http://127.0.0.1:9989', credential }],
+    new Set([network.id]),
+    () => {},
+  );
+  const observations = [];
+  const server = createGatewayApiServer({
+    store,
+    masterKey: randomBytes(32),
+    relayAuthority: authority,
+    onRelayNat: (record) => observations.push(record),
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const headers = { authorization: `Bearer ${credential}`, 'content-type': 'application/json' };
+    const post = (pathname, body) => fetch(`${origin}/api/v1/relay-control/${relayId}/${pathname}`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+    });
+    const heartbeat = await post('heartbeat', { draining: false, live: [] });
+    assert.equal(heartbeat.status, 200, await heartbeat.text());
+
+    const identity = generatePeerIdentity();
+    const admission = authority.register({
+      networkId: network.id,
+      nodeId: identity.nodeId,
+      publicKeyHex: identity.publicKeyHex,
+    });
+    assert.ok(admission);
+    const ticket = authority.issue(admission, relayId, 'receive');
+    assert.ok(ticket);
+    const residenceResponse = await post('residence', { ticket });
+    assert.equal(residenceResponse.status, 200);
+    const { data: residence } = await residenceResponse.json();
+    const report = {
+      networkId: network.id,
+      nodeId: identity.nodeId,
+      generation: residence.generation,
+      natType: 'cone',
+      reflexiveIp: '2001:db8::1',
+      reflexivePort: 50000,
+      serverPortRole: 'primary',
+    };
+    const accepted = await post('stun', report);
+    assert.equal(accepted.status, 200, await accepted.text());
+    assert.deepEqual(observations, [report]);
+
+    const rejected = await post('stun', { ...report, reflexiveIp: 'not-an-ip' });
+    assert.equal(rejected.status, 400);
+
+    // portDelta is meaningful only for a symmetric NAT and must stay in ±65534.
+    const nonSymmetricStride = await post('stun', { ...report, natType: 'cone', portDelta: 2 });
+    assert.equal(nonSymmetricStride.status, 400, 'non-symmetric natType must reject portDelta');
+    const outOfRangeStride = await post('stun', { ...report, natType: 'symmetric', portDelta: 65_535 });
+    assert.equal(outOfRangeStride.status, 400);
+    const zeroStride = await post('stun', { ...report, natType: 'symmetric', portDelta: 0 });
+    assert.equal(zeroStride.status, 400);
+
+    const symmetric = await post('stun', { ...report, natType: 'symmetric', portDelta: -2 });
+    assert.equal(symmetric.status, 200, await symmetric.text());
+    assert.deepEqual(observations.at(-1), { ...report, natType: 'symmetric', portDelta: -2 });
+    const symmetricNoStride = await post('stun', { ...report, natType: 'symmetric' });
+    assert.equal(symmetricNoStride.status, 200, await symmetricNoStride.text());
+    assert.equal('portDelta' in observations.at(-1), false, 'omitted stride stays omitted on the relay hop');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 for (const scenario of [
   { name: 'fast', frameBytes: 16 * 1024, interval: 0, cap: Infinity },
   { name: 'slow', frameBytes: 1024, interval: 20, cap: Infinity },

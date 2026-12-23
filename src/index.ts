@@ -46,7 +46,7 @@ import { createActivityTracker, createParentIndex, seedParentIndexFromSnapshots,
 import { ADMIN_ROUTE_PREFIX, admitRejectionCode, createAdminHandler } from './admin-routes.js'
 import type { AdminHandlerOptions, SessionQueryLike } from './admin-routes.js'
 import { CLIENT_ROUTE_PREFIX, createClientHandler } from './client-routes.js'
-import { guardRemoteConnection, responseJson, sameOriginPost } from './http.js'
+import { createRemoteConnectionGuard, responseJson, sameOriginPost } from './http.js'
 import { createFileDownloadBackend, FILE_DOWNLOAD_ROUTE, FILE_TICKET_ROUTE } from './file-download.js'
 import { createDeferredRewindTracker, isBlankSession, isFirstTurnStart, onSessionCreated, restoreBusy } from './share-ops.js'
 import type { AgentStatusLike, TurnBoundaryLike } from './share-ops.js'
@@ -77,15 +77,15 @@ import { checkFetchRouteShape, installFetchRouteIntercept, shouldFallbackInstall
 import type { FetchRouteInterceptDiagnostics, FetchRouteInterceptHandle, FetchRouteShapeCheck } from './fetch-route-intercept.js'
 import { checkWebServerShape, installPluginRouteIntercept } from './plugin-route-intercept.js'
 import type { PluginRouteInterceptDiagnostics, PluginRouteInterceptHandle, WebServerShapeCheck } from './plugin-route-intercept.js'
-import { normalizeAdapter, adapterOwnsRegistryEntry } from './plugin-adapter-core.js'
+import {
+  normalizeAdapter,
+  adapterOwnsRegistryEntry,
+  validateSurfaceExtractor,
+  collectViaGatewayRefusals,
+  collectRefusalTelemetry,
+} from './plugin-adapter-core.js'
 import type { NormalizedAdapter } from './plugin-adapter-core.js'
 import { ADAPTERS } from './adapters/index.js'
-// PB-19: the better-sidebar surface extractor, a PURE utility inside the
-// adapters directory — the one subdirectory import the wiring makes besides
-// the ADAPTERS array (test/adapters-pluggable.test.cjs pins both to this
-// file). The fs read that feeds it also lives HERE: nothing inside
-// src/adapters/ touches the disk.
-import { betterSidebarSurfaceDigest, extractBetterSidebarSurface, surfaceLooksHealthy } from './adapters/dsh-better-sidebar/surface.js'
 import { createRelayHandler, loadServerId, RELAY_PREFIX, resolveDshVersion } from './relay-server.js'
 import { compareSemver, parseSemver, sanitizeConsoleOrigin } from './peer/version-sync.js'
 import type { RelayGateway, RelayHandler } from './relay-server.js'
@@ -777,6 +777,79 @@ export function detectRemoteEnvironmentsSupported(
   }
 }
 
+/** Resolve the wire-surface digest an adapter must offer for the installed
+ * version: unlisted versions and adapters declaring generation-gated
+ * (`requiresSurface`) routes need one, while a listed adapter without gated
+ * routes needs none. The extractor is pure over the entry file's source;
+ * reading the file and validating the result stays here so every failure
+ * warns and yields no digest, which leaves normalizeAdapter to refuse closed
+ * rather than bridging a partial route table. A valid result is strictly
+ * `{ ok: true, digest: string }` with a 16-hex digest — no implicit
+ * conversion of array/String-object digests or truthy non-boolean `ok`. */
+export function resolveAdapterSurfaceDigest(
+  adapter: {
+    plugin: string
+    versions: readonly string[]
+    routes: readonly { requiresSurface?: unknown }[]
+    surfaceExtractor?: unknown
+  },
+  installedVersion: string,
+  found: { dir?: unknown } | undefined,
+  warn: (text: string) => void,
+): string | undefined {
+  const unlisted = !adapter.versions.includes(installedVersion)
+  const needsSurface = unlisted || adapter.routes.some((route) => route.requiresSurface !== undefined)
+  if (!needsSurface) return undefined
+  const extractor = validateSurfaceExtractor(adapter.surfaceExtractor)
+  if (extractor === undefined) {
+    warn(`${adapter.plugin}: version ${installedVersion} ${unlisted ? 'is unlisted' : 'declares requiresSurface routes'} and has no surface extractor`)
+    return undefined
+  }
+  const dir = typeof found?.dir === 'string' && found.dir !== '' ? found.dir : undefined
+  if (dir === undefined) {
+    warn(`${adapter.plugin}: version ${installedVersion} is ${unlisted ? 'unlisted' : 'listed'} and packageOf gave no dir; no surface digest to offer`)
+    return undefined
+  }
+  const entryPath = join(dir, extractor.entryFile)
+  let source: string
+  try {
+    source = readFileSync(entryPath, 'utf8')
+  } catch (error) {
+    warn(`${adapter.plugin}: cannot read ${entryPath} for a surface digest: ${error instanceof Error ? error.message : String(error)}`)
+    return undefined
+  }
+  let result: unknown
+  try {
+    result = extractor.extract(source)
+  } catch (error) {
+    warn(`${adapter.plugin}: surface extractor threw on ${entryPath}: ${error instanceof Error ? error.message : String(error)}`)
+    return undefined
+  }
+  if (result === null || typeof result !== 'object') {
+    warn(`${adapter.plugin}: surface extractor returned ${result === null ? 'null' : typeof result} instead of a result object — treating as unknown surface`)
+    return undefined
+  }
+  const record = result as { ok?: unknown; digest?: unknown; reason?: unknown }
+  const ok = record.ok
+  if (ok === false) {
+    const reason = typeof record.reason === 'string' && record.reason !== '' ? record.reason : 'unhealthy surface'
+    warn(`${adapter.plugin}: ${reason} — treating as unknown surface`)
+    return undefined
+  }
+  if (ok !== true) {
+    const shownOk = typeof ok === 'string' ? JSON.stringify(ok) : `(type ${typeof ok})`
+    warn(`${adapter.plugin}: surface extractor returned invalid ok ${shownOk} — treating as unknown surface`)
+    return undefined
+  }
+  const digest = record.digest
+  if (typeof digest !== 'string' || !/^[0-9a-f]{16}$/u.test(digest)) {
+    const shownDigest = typeof digest === 'string' ? JSON.stringify(digest) : `(type ${typeof digest})`
+    warn(`${adapter.plugin}: surface extractor returned invalid digest ${shownDigest} — treating as unknown surface`)
+    return undefined
+  }
+  return digest
+}
+
 /**
  * Host half: mount the upload route wherever a webServer and live sessions
  * exist. Both are injected INSIDE apply rather than declared as a top-level
@@ -958,38 +1031,16 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         // its wire surface. Extract it, hash it, and let normalizeAdapter
         // judge the digest against the adapter's `surfaces` table. Anything
         // that goes wrong here leaves the digest undefined — the core then
-        // refuses as a plain unlisted version, and the warns below name WHY
-        // no digest was offered (no dir, unreadable file, lost dispatch
-        // table), distinct from a digest that simply missed.
+        // refuses as a plain unlisted version, and resolveAdapterSurfaceDigest
+        // warns WHY no digest was offered (no dir, unreadable file, invalid
+        // result, lost dispatch table), distinct from a digest that simply missed.
         // PB-27: the digest is ALSO computed for LISTED versions when the
         // adapter declares generation-gated (`requiresSurface`) routes —
         // the gate needs the installed build's generation either way, and
         // a listed version whose surface can no longer be extracted refuses
         // closed inside normalizeAdapter rather than bridging half a table.
         const unlisted = !adapter.versions.includes(installedVersion)
-        const needsSurface = unlisted || adapter.routes.some((route) => route.requiresSurface !== undefined)
-        let surfaceDigest: string | undefined
-        if (needsSurface) {
-          if (adapter.plugin !== 'dsh-better-sidebar') {
-            adapterWarn(`${adapter.plugin}: version ${installedVersion} ${unlisted ? 'is unlisted' : 'declares requiresSurface routes'} and has no surface extractor`)
-          } else {
-            const dir = typeof found?.dir === 'string' && found.dir !== '' ? found.dir : undefined
-            if (dir === undefined) {
-              adapterWarn(`${adapter.plugin}: version ${installedVersion} is ${unlisted ? 'unlisted' : 'listed'} and packageOf gave no dir; no surface digest to offer`)
-            } else {
-              try {
-                const surface = extractBetterSidebarSurface(readFileSync(join(dir, 'lib/index.js'), 'utf8'))
-                if (!surfaceLooksHealthy(surface)) {
-                  adapterWarn(`${adapter.plugin}: surface extractor lost the dispatch table (${surface.methods.length} methods) — treating as unknown surface`)
-                } else {
-                  surfaceDigest = betterSidebarSurfaceDigest(surface)
-                }
-              } catch (error) {
-                adapterWarn(`${adapter.plugin}: cannot read ${join(dir, 'lib/index.js')} for a surface digest: ${error instanceof Error ? error.message : String(error)}`)
-              }
-            }
-          }
-        }
+        const surfaceDigest = resolveAdapterSurfaceDigest(adapter, installedVersion, found, adapterWarn)
         const normalized = normalizeAdapter(adapter, installedVersion, surfaceDigest === undefined ? undefined : { surfaceDigest })
         if (registry.get(normalized.plugin) !== undefined) {
           adapterWarn(`${normalized.plugin}: the plugin registers its own bridge declaration; the adapter yields`)
@@ -1201,7 +1252,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
   })
   if (servesRole(effective.values.role)) {
     // Run before DSH's own webserver/request listener for browser QR login.
-    ctx.on('webserver/request', guardRemoteConnection, { prepend: true })
+    const adapterViaGatewayRefusals = collectViaGatewayRefusals(ADAPTERS)
+    ctx.on('webserver/request', createRemoteConnectionGuard({ extraRefusals: adapterViaGatewayRefusals }), { prepend: true })
     // A row that switched from client to host must not leave a stale relay
     // client where getRelayClient() can find it — and no stale
     // pool either where getRelayPool() can (MS-5; a peer row rebuilds its
@@ -2188,10 +2240,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                       ...(typeof body.authCookie === 'string' && body.authCookie !== '' ? { authCookie: body.authCookie } : {}),
                     }
                     const out = await servingHostedDirectSignal(reqPayload)
-                    if (!out.ok) {
-                      telemetryClient.recordError({ subsystem: 'hosted_webrtc', errorCode: 'webrtc_failed', httpStatus: 400 })
-                    }
-                    responseJson(res, out.ok ? 200 : 400, out)
+                    // Telemetry lives in HostedDirectBridge, which owns the
+                    // failure vocabulary and suppresses expected rejections.
+                    // Reporting again here double-counted every failure.
+                    const capReached = !out.ok && out.reason === 'session-cap-reached'
+                    responseJson(res, out.ok ? 200 : (capReached ? 503 : 400), out)
                     return
                   }
                   const grant = typeof body.grant === 'string' ? body.grant : ''
@@ -2793,11 +2846,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
               getTargetPort: () => servingWebServerPort ?? resolveConfig(config, readFileConfig(), process.env).values.targetPort ?? 3080,
               getStunServers: () => activeHostedManager()?.assignment?.stunServers ?? [],
               getIceServers: () => activeHostedManager()?.assignment?.iceServers ?? [],
+              onTelemetryError: (ev) => {
+                telemetryClient.recordError(ev)
+              },
               onLog: (line) => {
                 ring.push('warn', 'hosted-direct: %s', line)
-                if (/fail|error|closed/iu.test(line)) {
-                  telemetryClient.recordError({ subsystem: 'hosted_webrtc', errorCode: 'webrtc_failed' })
-                }
               },
             })
             servingHostedGrantRedeemer = (grant, routeId) => activeHostedManager()!.redeemGrant(grant, routeId)
@@ -3291,6 +3344,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         telemetryClient.recordError({ subsystem: 'plugin_bridge', errorCode: 'shape_mismatch' })
         return
       }
+      const adapterRefusalTelemetry = collectRefusalTelemetry(ADAPTERS)
       const handle = installPluginRouteIntercept({
         webServer: raw,
         registry,
@@ -3325,7 +3379,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         onTelemetryRefusal: (reason) => {
           telemetryClient.recordError({
             subsystem: 'plugin_bridge',
-            errorCode: mapBridgeRefusalToTelemetryCode(reason),
+            errorCode: mapBridgeRefusalToTelemetryCode(reason, adapterRefusalTelemetry),
           })
         },
       })

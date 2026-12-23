@@ -11,11 +11,40 @@
 // 判定结果经 onNatDetected 回调交给 ws-hub（更新内存端点与 natType、排入
 // 遥测刷盘、推控制台 SSE）。解析失败的包静默丢弃——UDP 上垃圾是常态。
 import { createSocket } from 'node:dgram';
-import type { RemoteInfo, Socket } from 'node:dgram';
+import type { RemoteInfo, Socket, SocketOptions } from 'node:dgram';
+import net from 'node:net';
 
 import { normalizeNetworkId, normalizeNodeId, normalizePublicKeyHex, verifyStunProbeSignature } from './peer-crypto.js';
 
 export type ServerPortRole = 'primary' | 'alt';
+
+export interface UdpStunDropCounters {
+  oversized: number;
+  empty: number;
+  malformedJson: number;
+  invalidProbeFields: number;
+  binaryRateLimited: number;
+  invalidBinaryStun: number;
+  expiredTimestamp: number;
+  unadmittedNode: number;
+  invalidSignature: number;
+  /** Valid probes whose admission token rotated between signature verification
+   *  and the post-send admission re-check (regardless of whether `socket.send`
+   *  succeeded or errored); the NAT observation is discarded. */
+  staleAdmission: number;
+}
+
+export interface UdpStunStats {
+  receivedPackets: number;
+  /** RFC 5389 binding requests whose reply `socket.send` callback succeeded. */
+  binaryStunReplied: number;
+  /** Signed JSON `stun-probe` requests whose reply `socket.send` callback succeeded. */
+  jsonProbesReplied: number;
+  /** Reply sends that failed (async callback error or synchronous throw). These
+   *  never increment the two replied counters above. */
+  replySendErrors: number;
+  drops: UdpStunDropCounters;
+}
 
 export interface NatObservation {
   networkId: string;
@@ -24,6 +53,7 @@ export interface NatObservation {
   reflexiveIp: string;
   reflexivePort: number;
   serverPortRole: ServerPortRole;
+  portDelta?: number;
   generation?: number;
 }
 
@@ -35,8 +65,10 @@ export interface UdpStunOptions {
    *  正数 = 固定端口。配置层 `udpAltPort === 0 表示关闭` 的语义由组合根映射成
    *  null */
   altPort?: number | null;
-  /** 绑定地址，默认 '0.0.0.0' */
+  /** 绑定地址，缺省双栈 '::'（IPv6 不可用时自动回退 '0.0.0.0'） */
   host?: string;
+  /** Optional socket factory override for tests */
+  createSocket?: typeof createSocket;
   /** 同一节点主/辅两次探测的最大间隔，默认 10000ms */
   windowMs?: number;
   /** 时间戳新鲜度窗口（±，默认 5 分钟，与入网签名一致） */
@@ -144,6 +176,32 @@ export function buildRfc5389BindingResponse(buf: Buffer, rinfo: { address: strin
 const STUN_BINARY_WINDOW_MS = 10_000;
 const STUN_BINARY_MAX_PACKETS = 30;
 const STUN_BINARY_MAX_IPS = 10_000;
+const IPV6_UNAVAILABLE_CODES = new Set([
+  'EAFNOSUPPORT',
+  'EPROTONOSUPPORT',
+  'EADDRNOTAVAIL',
+  'EINVAL',
+  'ENOPROTOOPT',
+]);
+
+export function normalizePeerAddress(address: string): string {
+  const match = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(address);
+  return match !== null ? match[1]! : address;
+}
+
+function isIpv6UnavailableError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null || !('code' in err)) return false;
+  const code = (err as { code?: unknown }).code;
+  return typeof code === 'string' && IPV6_UNAVAILABLE_CODES.has(code);
+}
+
+function closeSocketQuietly(socket: Socket | null): void {
+  if (socket === null) return;
+  try {
+    socket.close();
+  } catch {
+  }
+}
 
 export class UdpStunService {
   private readonly options: UdpStunOptions;
@@ -157,6 +215,22 @@ export class UdpStunService {
   private readonly slots = new Map<string, SlotEntry>();
   /** Per-IP window counters for binary RFC 5389 STUN packets. */
   private readonly binaryStunRates = new Map<string, { windowStart: number; count: number }>();
+  private receivedPackets = 0;
+  private binaryStunReplied = 0;
+  private jsonProbesReplied = 0;
+  private replySendErrors = 0;
+  private readonly drops: UdpStunDropCounters = {
+    oversized: 0,
+    empty: 0,
+    malformedJson: 0,
+    invalidProbeFields: 0,
+    binaryRateLimited: 0,
+    invalidBinaryStun: 0,
+    expiredTimestamp: 0,
+    unadmittedNode: 0,
+    invalidSignature: 0,
+    staleAdmission: 0,
+  };
 
   constructor(options: UdpStunOptions) {
     this.options = options;
@@ -165,20 +239,93 @@ export class UdpStunService {
     this.now = options.now ?? Date.now;
   }
 
+  getStats(): UdpStunStats {
+    return {
+      receivedPackets: this.receivedPackets,
+      binaryStunReplied: this.binaryStunReplied,
+      jsonProbesReplied: this.jsonProbesReplied,
+      replySendErrors: this.replySendErrors,
+      drops: { ...this.drops },
+    };
+  }
+
+  /**
+   * Send one reply and report whether the socket accepted it. The replied
+   * counters only advance for `true`; every failure path (callback error or
+   * synchronous throw) increments `replySendErrors` exactly once.
+   */
+  private sendReply(socket: Socket, payload: Buffer, rinfo: RemoteInfo): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (!ok) this.replySendErrors += 1;
+        resolve(ok);
+      };
+      try {
+        socket.send(payload, rinfo.port, rinfo.address, (err?: Error | null) => finish(!err));
+      } catch {
+        finish(false);
+      }
+    });
+  }
+
   /** 绑定两个（或单个）UDP 端口，返回实际端口（port=0 时为内核分配值） */
   async bind(): Promise<{ primaryPort: number; altPort: number | null }> {
-    const host = this.options.host ?? '0.0.0.0';
-    this.primary = createSocket('udp4');
-    this.primary.on('message', (buf, rinfo) => void this.handlePacket(this.primary as Socket, 'primary', buf, rinfo));
-    this.primary.on('error', () => {/* 单包错误不影响服务；socket 级错误下次 bind 暴露 */});
-    await this.listen(this.primary, this.options.primaryPort, host);
+    const explicitHost = this.options.host;
     const altPort = this.options.altPort;
-    if (altPort !== null && altPort !== undefined) {
-      this.alt = createSocket('udp4');
-      this.alt.on('message', (buf, rinfo) => void this.handlePacket(this.alt as Socket, 'alt', buf, rinfo));
-      this.alt.on('error', () => {});
-      await this.listen(this.alt, altPort, host);
+
+    if (explicitHost === undefined) {
+      try {
+        return await this.bindPair({ type: 'udp6', ipv6Only: false }, '::', altPort);
+      } catch (err) {
+        if (!isIpv6UnavailableError(err)) throw err;
+        return await this.bindPair({ type: 'udp4' }, '0.0.0.0', altPort);
+      }
     }
+
+    const strippedHost =
+      explicitHost.startsWith('[') && explicitHost.endsWith(']')
+        ? explicitHost.slice(1, -1)
+        : explicitHost;
+    if (net.isIPv6(strippedHost)) {
+      return await this.bindPair(
+        { type: 'udp6', ipv6Only: strippedHost !== '::' },
+        strippedHost,
+        altPort,
+      );
+    }
+    return await this.bindPair({ type: 'udp4' }, strippedHost, altPort);
+  }
+
+  private async bindPair(
+    socketOptions: SocketOptions,
+    host: string,
+    altPort: number | null | undefined,
+  ): Promise<{ primaryPort: number; altPort: number | null }> {
+    const makeSocket = this.options.createSocket ?? createSocket;
+    let primary: Socket | null = null;
+    let alt: Socket | null = null;
+    try {
+      primary = makeSocket(socketOptions);
+      primary.on('message', (buf, rinfo) => void this.handlePacket(primary as Socket, 'primary', buf, rinfo));
+      primary.on('error', () => {/* 单包错误不影响服务；socket 级错误下次 bind 暴露 */});
+      await this.listen(primary, this.options.primaryPort, host);
+
+      if (altPort !== null && altPort !== undefined) {
+        alt = makeSocket(socketOptions);
+        alt.on('message', (buf, rinfo) => void this.handlePacket(alt as Socket, 'alt', buf, rinfo));
+        alt.on('error', () => {});
+        await this.listen(alt, altPort, host);
+      }
+    } catch (err) {
+      closeSocketQuietly(alt);
+      closeSocketQuietly(primary);
+      throw err;
+    }
+    this.primary = primary;
+    this.alt = alt;
     return {
       primaryPort: this.primary.address().port,
       altPort: this.alt !== null ? this.alt.address().port : null,
@@ -222,25 +369,45 @@ export class UdpStunService {
   }
 
   private async handlePacket(socket: Socket, role: ServerPortRole, buf: Buffer, rinfo: RemoteInfo): Promise<void> {
-    if (buf.length > MAX_PACKET_BYTES) return;
-    if (buf.length === 0) return;
+    this.receivedPackets += 1;
+    if (buf.length > MAX_PACKET_BYTES) {
+      this.drops.oversized += 1;
+      return;
+    }
+    if (buf.length === 0) {
+      this.drops.empty += 1;
+      return;
+    }
+    const peerIp = normalizePeerAddress(rinfo.address);
     if (buf[0] !== 0x7b) {
-      if (!this.allowBinaryStun(rinfo.address, this.now())) return;
+      if (!this.allowBinaryStun(peerIp, this.now())) {
+        this.drops.binaryRateLimited += 1;
+        return;
+      }
       const stunReply = buildRfc5389BindingResponse(buf, rinfo);
       if (stunReply !== null) {
-        await new Promise<void>((resolve) => socket.send(stunReply, rinfo.port, rinfo.address, () => resolve()));
+        if (await this.sendReply(socket, stunReply, rinfo)) this.binaryStunReplied += 1;
+      } else {
+        this.drops.invalidBinaryStun += 1;
       }
       return;
     }
     let parsed: Record<string, unknown>;
     try {
       const value: unknown = JSON.parse(buf.toString('utf8'));
-      if (typeof value !== 'object' || value === null) return;
+      if (typeof value !== 'object' || value === null) {
+        this.drops.malformedJson += 1;
+        return;
+      }
       parsed = value as Record<string, unknown>;
     } catch {
+      this.drops.malformedJson += 1;
       return;
     }
-    if (parsed['type'] !== 'stun-probe') return;
+    if (parsed['type'] !== 'stun-probe') {
+      this.drops.invalidProbeFields += 1;
+      return;
+    }
     const networkId = normalizeNetworkId(parsed['networkId']);
     const nodeId = normalizeNodeId(parsed['nodeId']);
     const publicKeyHex = normalizePublicKeyHex(parsed['publicKeyHex']);
@@ -248,15 +415,30 @@ export class UdpStunService {
     const timestamp = typeof parsed['timestamp'] === 'number' ? parsed['timestamp'] : null;
     const signatureHex = typeof parsed['signatureHex'] === 'string' ? parsed['signatureHex'] : null;
     const generation = parsed['generation'];
-    if (generation !== undefined && (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation <= 0)) return;
-    if (networkId === null || nodeId === null || publicKeyHex === null) return;
-    if (nonce === null || timestamp === null || signatureHex === null) return;
-    if (!Number.isFinite(timestamp) || Math.abs(this.now() - timestamp) > this.timestampWindowMs) return;
+    if (generation !== undefined && (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation <= 0)) {
+      this.drops.invalidProbeFields += 1;
+      return;
+    }
+    if (networkId === null || nodeId === null || publicKeyHex === null) {
+      this.drops.invalidProbeFields += 1;
+      return;
+    }
+    if (nonce === null || timestamp === null || signatureHex === null) {
+      this.drops.invalidProbeFields += 1;
+      return;
+    }
+    if (!Number.isFinite(timestamp) || Math.abs(this.now() - timestamp) > this.timestampWindowMs) {
+      this.drops.expiredTimestamp += 1;
+      return;
+    }
 
     const admitted = () => this.options.admitProbe === undefined
       ? this.standaloneAdmission : this.options.admitProbe(networkId, nodeId, publicKeyHex, generation);
     const admission = admitted();
-    if (admission === null) return;
+    if (admission === null) {
+      this.drops.unadmittedNode += 1;
+      return;
+    }
 
     if (!verifyStunProbeSignature({
       networkId,
@@ -266,21 +448,27 @@ export class UdpStunService {
       timestamp,
       signatureHex,
       generation,
-    })) return;
+    })) {
+      this.drops.invalidSignature += 1;
+      return;
+    }
 
     // 先原路回包再分类——反射应答不依赖对方是否探测过另一个端口
     const reply = Buffer.from(JSON.stringify({
       type: 'stun-reply',
       nonce: typeof nonce === 'string' ? nonce.toLowerCase() : nonce,
-      reflexiveIp: rinfo.address,
+      reflexiveIp: peerIp,
       reflexivePort: rinfo.port,
       serverPortRole: role,
     }));
-    await new Promise<void>((resolve) => socket.send(reply, rinfo.port, rinfo.address, () => resolve()));
+    if (await this.sendReply(socket, reply, rinfo)) this.jsonProbesReplied += 1;
 
     // A disable/re-enable or same-identity reconnect invalidates this pending reply.
-    if (admitted() !== admission) return;
-    this.classify(networkId, nodeId, role, rinfo.address, rinfo.port, admission, generation);
+    if (admitted() !== admission) {
+      this.drops.staleAdmission += 1;
+      return;
+    }
+    this.classify(networkId, nodeId, role, peerIp, rinfo.port, admission, generation);
   }
 
   /**
@@ -324,15 +512,21 @@ export class UdpStunService {
     }
 
     const natType = this.comparePair(networkId, nodeId, primary, alt);
+    const portDelta = primary.ip === alt.ip && primary.port !== alt.port
+      ? alt.port - primary.port
+      : undefined;
     // 反射端点一律取主口观察（NAT 分类才比较主辅结果）
-    this.publish(networkId, nodeId, natType, primary.ip, primary.port, role, generation);
+    this.publish(networkId, nodeId, natType, primary.ip, primary.port, role, generation, portDelta);
   }
 
   /** 主辅两次反射比对判定 NAT 类型（判定口径不变） */
   private comparePair(networkId: string, nodeId: string, primary: ProbeSlot, alt: ProbeSlot): 'cone' | 'symmetric' | 'public' {
     if (primary.ip === alt.ip && primary.port === alt.port) {
       const lan = this.options.lanEndpointsLookup?.(networkId, nodeId) ?? [];
-      return lan.includes(`${primary.ip}:${primary.port}`) ? 'public' : 'cone';
+      const isPublic =
+        lan.includes(`${primary.ip}:${primary.port}`) ||
+        (primary.ip.includes(':') && lan.includes(`[${primary.ip}]:${primary.port}`));
+      return isPublic ? 'public' : 'cone';
     }
     return 'symmetric';
   }
@@ -346,6 +540,7 @@ export class UdpStunService {
     port: number,
     role: ServerPortRole,
     generation?: number,
+    portDelta?: number,
   ): void {
     try {
       this.options.onNatDetected({
@@ -355,6 +550,7 @@ export class UdpStunService {
         reflexiveIp: ip,
         reflexivePort: port,
         serverPortRole: role,
+        ...(portDelta === undefined ? {} : { portDelta }),
         ...(generation === undefined ? {} : { generation }),
       });
     } catch {

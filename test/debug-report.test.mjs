@@ -400,3 +400,144 @@ test('D23-4: debug.ts detects both <style data-plugin> (0.2.2-rc.2+) and legacy 
   assert.match(absent, /\bcss false\b/)
   assert.match(absent, /\bcssLen 0\b/)
 })
+
+test('assembleDebugReport: exports redacted peerDiagnostics (natType, STUN, peers, punchCounters) and hostedDiagnostics', () => {
+  const report = assembleDebugReport({
+    meta: {
+      generatedAt: '2026-12-22T00:00:00.000Z',
+      pluginVersion: '3.1.6',
+      dshVersion: '0.3.0',
+      platform: 'linux x64',
+      role: 'peer',
+    },
+    configSummary: {
+      role: 'peer',
+      host: '127.0.0.1',
+      port: 3080,
+      serverUrl: '',
+    },
+    statusBody: { ok: true, mode: 'peer' },
+    peerDiagnostics: {
+      gatewayState: 'authorized',
+      configured: true,
+      networkIdPresent: true,
+      natType: 'cone',
+      stunProbeStatus: 'ok',
+      stunProbeLatencyMs: 24,
+      peerCount: 1,
+      directCount: 0,
+      relayRoute: 'edge-us-1',
+      preferredRelayId: null,
+      edgeProbesCount: 2,
+      punchCounters: {
+        stunProbes: 1,
+        stunFailures: 0,
+        punchAttempts: 2,
+        punchSuccesses: 1,
+        punchFallbacks: 1,
+        zeroCandidatePunches: 0,
+        symmetricMismatches: 0,
+        helloTimeouts: 1,
+        ackTimeouts: 0,
+        udpKeepaliveTimeouts: 1,
+        directDemotions: { rttCap: 0, pathLost: 1, arqStalled: 0, peerRelay: 0 },
+        directLost: 1,
+      },
+      peers: [
+        {
+          nodeId: 'a1b2c3d4',
+          path: 'relay',
+          natType: 'symmetric',
+          rttMs: null,
+          directDemoted: false,
+          directDemoteReason: 'path-lost',
+          lastDirectDemoteReason: 'path-lost',
+          secretNote: `leaked token=${TOKEN_64} at https://192.168.1.99:8443/x`,
+        },
+      ],
+    },
+    hostedDiagnostics: {
+      enabled: true,
+      ready: true,
+      directBridge: {
+        available: true,
+        activeSessions: 0,
+        signalAttempts: 3,
+        signalSucceeded: 2,
+        signalFailures: { 'answer-timeout': 1 },
+        gatherTimeouts: 1,
+        candidatesByType: { host: 2, srflx: 1, relay: 0, prflx: 0, other: 0 },
+        pcFailed: 1,
+        pcClosed: 1,
+        dcErrors: 1,
+        dcClosed: 1,
+      },
+    },
+    logs: [],
+    home: HOME_UNIX,
+  })
+
+  assert.equal(report.peer.natType, 'cone')
+  assert.equal(report.peer.stunProbeStatus, 'ok')
+  assert.equal(report.peer.stunProbeLatencyMs, 24)
+  assert.equal(report.peer.punchCounters.udpKeepaliveTimeouts, 1)
+  assert.equal(report.peer.punchCounters.directLost, 1)
+  assert.equal(report.peer.peers.length, 1)
+  assert.equal(report.peer.peers[0].nodeId, 'a1b2c3d4')
+  assert.equal(report.peer.peers[0].natType, 'symmetric')
+  assert.equal(report.peer.peers[0].directDemoteReason, 'path-lost')
+  assert.ok(!JSON.stringify(report.peer).includes(TOKEN_64), 'tokens in peerDiagnostics must be redacted')
+  assert.ok(!JSON.stringify(report.peer).includes('192.168.1.99'), 'IPs in peerDiagnostics must be redacted')
+  assert.equal(report.hosted.directBridge.gatherTimeouts, 1)
+  assert.equal(report.hosted.directBridge.candidatesByType.srflx, 1)
+  assert.equal(report.hosted.directBridge.dcErrors, 1)
+})
+
+test('redactText and assembleDebugReport redact bare IPv4/IPv6 endpoints, ICE candidates, and ICE credentials', () => {
+  assert.equal(redactText('peer at 192.0.2.4:3300 refused', {}), 'peer at <ip>:3300 refused')
+  assert.equal(redactText('peer at 192.0.2.4 refused', {}), 'peer at <ip> refused')
+  assert.equal(redactText('failed at 192.0.2.4.', {}), 'failed at <ip>.')
+  assert.equal(redactText('v6 peer 2001:db8::1 unreachable', {}), 'v6 peer <ip> unreachable')
+  assert.equal(redactText('raddr:2001:db8::1', {}), 'raddr:<ip>')
+  assert.equal(redactText('bracket [2001:db8::1]:3300 dial', {}), 'bracket <ip>:3300 dial')
+  assert.equal(redactText('full fe80:0:0:0:0:0:0:1 link', {}), 'full <ip> link')
+  assert.equal(redactText('mapped ::ffff:192.168.1.5 refused', {}), 'mapped <ip> refused')
+  assert.equal(redactText('mapped ::ffff:192.0.2.4:3300 refused', {}), 'mapped <ip>:3300 refused')
+  assert.equal(redactText('[12:34:56] heartbeat ok', {}), '[12:34:56] heartbeat ok')
+  assert.equal(redactText('2026-11-01T12:00:00.000Z unchanged', {}), '2026-11-01T12:00:00.000Z unchanged')
+
+  const candidate = 'candidate:842163049 1 udp 1677729535 203.0.113.77 54321 typ srflx raddr 192.168.1.5 rport 54321 generation 0 ufrag AbCdEf network-cost 999'
+  const sdp = `a=ice-ufrag:AbCdEf\r\na=ice-pwd:SuperSecretIcePwd123\r\na=${candidate}`
+  for (const field of ['a=ice-ufrag:AbCdEf', 'a=ice-pwd:SuperSecretIcePwd123', sdp]) {
+    const out = redactText(field, {})
+    for (const leak of ['AbCdEf', 'SuperSecretIcePwd123', '203.0.113.77', '192.168.1.5', '842163049']) {
+      assert.ok(!out.includes(leak), `"${leak}" leaked from ${field.slice(0, 24)}: ${out}`)
+    }
+  }
+  assert.ok(redactText(`sdp ${candidate}`, {}).includes('<ice-candidate>'))
+  assert.ok(redactText('a=ice-pwd:SuperSecretIcePwd123', {}).includes('<token>'))
+  assert.ok(redactText('"ice-pwd":"SuperSecretIcePwd123"', {}).includes('<token>'))
+  assert.ok(!redactText('"ice-pwd":"SuperSecretIcePwd123"', {}).includes('SuperSecretIcePwd123'))
+
+  const report = assembleDebugReport({
+    meta: {
+      generatedAt: '2026-12-22T00:00:00.000Z',
+      pluginVersion: '3.1.6',
+      dshVersion: '0.3.0',
+      platform: 'linux x64',
+      role: 'peer',
+    },
+    configSummary: { role: 'peer', host: '0.0.0.0', port: 3080, serverUrl: '' },
+    statusBody: { ok: true },
+    logs: [
+      { t: '2026-12-22T00:00:00.000Z', level: 'warn', msg: 'peer 192.0.2.4:3300 and [2001:db8::1]:3300 went silent; bare 2001:db8:abcd::9 too' },
+      { t: '2026-12-22T00:00:00.001Z', level: 'warn', msg: `sdp a=${candidate} ice-pwd:SuperSecretIcePwd123` },
+    ],
+    home: HOME_UNIX,
+  })
+  const serialized = JSON.stringify(report)
+  for (const poison of ['192.0.2.4', '2001:db8::1', '2001:db8:abcd::9', '203.0.113.77', '192.168.1.5', 'AbCdEf', 'SuperSecretIcePwd123']) {
+    assert.ok(!serialized.includes(poison), `poisoned log field "${poison}" leaked into the debug report`)
+  }
+  assert.ok(JSON.stringify(report.logs).includes('<ice-candidate>'), 'candidate placeholder survives')
+})

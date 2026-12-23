@@ -146,6 +146,146 @@ test('PB-11 core: validation — versions gate, typo guard, local routes stay ou
   assert.equal(mixed.routes.length, 2, 'both routes live on the adapter')
   assert.equal(mixed.declaration.routes.length, 1, 'the local route never reaches the registry')
   assert.equal(mixed.declaration.routes[0].path, '/p/data')
+
+  // surfaceExtractor validation and digest invariance
+  const baseAdapter = { plugin: 'p', versions: ['1'], routes: [{ path: '/p/d', match: 'exact', locator: { in: 'query', name: 'sid' } }] }
+  const withExtractor = core.normalizeAdapter(
+    { ...baseAdapter, surfaceExtractor: { entryFile: 'lib/index.js', extract: () => ({ ok: true, digest: '0123456789abcdef' }) } },
+    '1',
+  )
+  const withoutExtractor = core.normalizeAdapter(baseAdapter, '1')
+  assert.equal(withExtractor.digest, withoutExtractor.digest, 'surfaceExtractor must not change the route-table digest')
+
+  const invalidExtractors = [
+    null,
+    'lib/index.js',
+    42,
+    [],
+    { entryFile: 'lib/index.js', extract: () => ({ ok: false, reason: 'x' }), extra: true },
+    { entryFile: '', extract: () => ({ ok: false, reason: 'x' }) },
+    { entryFile: 123, extract: () => ({ ok: false, reason: 'x' }) },
+    { entryFile: '/lib/index.js', extract: () => ({ ok: false, reason: 'x' }) },
+    { entryFile: '\\lib\\index.js', extract: () => ({ ok: false, reason: 'x' }) },
+    { entryFile: 'C:/lib/index.js', extract: () => ({ ok: false, reason: 'x' }) },
+    { entryFile: '../lib/index.js', extract: () => ({ ok: false, reason: 'x' }) },
+    { entryFile: 'lib/../index.js', extract: () => ({ ok: false, reason: 'x' }) },
+    { entryFile: 'lib/index.js\0', extract: () => ({ ok: false, reason: 'x' }) },
+    { entryFile: 'lib/index.js' },
+    { entryFile: 'lib/index.js', extract: 'not-a-fn' },
+  ]
+  for (const bad of invalidExtractors) {
+    assert.throws(
+      () => core.normalizeAdapter({ ...baseAdapter, surfaceExtractor: bad }, '1'),
+      /surfaceExtractor/,
+      `invalid surfaceExtractor rejected: ${JSON.stringify(bad)}`,
+    )
+  }
+})
+
+test('adapter core: viaGatewayRefusals and refusalTelemetry validate strictly and never alter route digests', async () => {
+  const core = await importLib('plugin-adapter-core.js')
+  const base = {
+    plugin: 'p',
+    versions: ['1.0.0'],
+    routes: [{ path: '/p/data', match: 'exact', locator: { in: 'query', name: 'sid' } }],
+  }
+  const plain = core.normalizeAdapter(base, '1.0.0')
+  const decorated = core.normalizeAdapter({
+    ...base,
+    viaGatewayRefusals: [
+      { path: '/p/open', methods: ['POST'] },
+      { path: '/p/admin', match: 'prefix', methods: ['GET', 'POST'], status: 404 },
+    ],
+    refusalTelemetry: {
+      'custom-unsupported': 'bridge_route_denied',
+      'custom-offline': 'bridge_offline',
+    },
+  }, '1.0.0')
+  assert.equal(decorated.digest, plain.digest, 'viaGatewayRefusals and refusalTelemetry must not change route-table digest')
+
+  // Invalid viaGatewayRefusals shapes
+  for (const [label, viaGatewayRefusals, pattern] of [
+    ['not an array', {}, /viaGatewayRefusals/],
+    ['rule not an object', ['bad'], /viaGatewayRefusals\[0\]/],
+    ['unknown rule key', [{ path: '/p/x', extra: true }], /viaGatewayRefusals\[0\]\.extra/],
+    ['relative path', [{ path: 'p/x' }], /viaGatewayRefusals\[0\]\.path/],
+    ['host-owned /api path', [{ path: '/api/x' }], /host-owned/],
+    ['host-owned /_dsh/ path', [{ path: '/_dsh/x' }], /host-owned/],
+    ['invalid match', [{ path: '/p/x', match: 'glob' }], /viaGatewayRefusals\[0\]\.match/],
+    ['empty methods', [{ path: '/p/x', methods: [] }], /viaGatewayRefusals\[0\]\.methods/],
+    ['invalid method', [{ path: '/p/x', methods: ['CONNECT'] }], /viaGatewayRefusals\[0\]\.methods/],
+    ['status out of range', [{ path: '/p/x', status: 200 }], /viaGatewayRefusals\[0\]\.status/],
+    ['non-integer status', [{ path: '/p/x', status: 403.5 }], /viaGatewayRefusals\[0\]\.status/],
+    ['rule is a Map', [new Map([['path', '/p/x']])], /viaGatewayRefusals\[0\]/],
+    ['rule is a Date', [new Date()], /viaGatewayRefusals\[0\]/],
+  ]) {
+    assert.throws(
+      () => core.normalizeAdapter({ ...base, viaGatewayRefusals }, '1.0.0'),
+      pattern,
+      `invalid viaGatewayRefusals (${label}) must throw`,
+    )
+  }
+
+  // Invalid refusalTelemetry shapes
+  for (const [label, refusalTelemetry, pattern] of [
+    ['not an object', [], /refusalTelemetry/],
+    ['empty reason key', { '': 'bridge_route_denied' }, /refusalTelemetry/],
+    ['unknown telemetry code', { 'my-reason': 'unbounded_label' }, /refusalTelemetry\.my-reason/],
+    ['non-string code', { 'my-reason': 42 }, /refusalTelemetry\.my-reason/],
+    ['Map instance', new Map([['my-reason', 'bridge_route_denied']]), /refusalTelemetry/],
+    ['Date instance', new Date(), /refusalTelemetry/],
+  ]) {
+    assert.throws(
+      () => core.normalizeAdapter({ ...base, refusalTelemetry }, '1.0.0'),
+      pattern,
+      `invalid refusalTelemetry (${label}) must throw`,
+    )
+  }
+})
+
+test('adapter core: refusal collectors skip malformed entries while keeping valid rules', async () => {
+  const core = await importLib('plugin-adapter-core.js')
+  const refusals = core.collectViaGatewayRefusals([
+    {
+      viaGatewayRefusals: [
+        { path: '/p/open', methods: ['POST'], status: 404 },
+        { path: '/p/bad-status', status: 200 },
+        new Map([['path', '/p/map']]),
+        { path: '/p/extra', status: 403, extra: true },
+      ],
+    },
+    { viaGatewayRefusals: new Map([['path', '/p/not-an-array']]) },
+    { viaGatewayRefusals: [{ path: '/p/admin', match: 'prefix', methods: ['GET', 'POST'] }] },
+    { refusalTelemetry: { unrelated: 'bridge_route_denied' } },
+  ])
+  assert.deepEqual(refusals, [
+    { path: '/p/open', methods: ['POST'], status: 404 },
+    { path: '/p/admin', match: 'prefix', methods: ['GET', 'POST'] },
+  ])
+
+  const ownForbidden = Object.assign(Object.create(null), {
+    'remote-open-unsupported': 'bridge_route_denied',
+    constructor: 'bridge_offline',
+    prototype: 'bridge_offline',
+    ['__proto__']: 'bridge_offline',
+  })
+  const telemetry = core.collectRefusalTelemetry([
+    { refusalTelemetry: ownForbidden },
+    { refusalTelemetry: { 'bad-code': 'unbounded_label', '': 'bridge_offline' } },
+    { refusalTelemetry: new Map([['mapped-reason', 'bridge_route_denied']]) },
+    { refusalTelemetry: new Date() },
+    { refusalTelemetry: { 'remote-clues-unsupported': 'bridge_route_denied' } },
+  ])
+  assert.equal(Object.getPrototypeOf(telemetry), null, 'collector returns a null-prototype map')
+  assert.deepEqual(
+    Object.keys(telemetry).sort(),
+    ['remote-clues-unsupported', 'remote-open-unsupported'],
+  )
+  assert.equal(telemetry['remote-open-unsupported'], 'bridge_route_denied')
+  assert.equal(telemetry['remote-clues-unsupported'], 'bridge_route_denied')
+  for (const key of ['constructor', 'prototype', '__proto__', 'bad-code', '']) {
+    assert.equal(Object.hasOwn(telemetry, key), false, `invalid/reserved key ${JSON.stringify(key)} was skipped`)
+  }
 })
 
 test('PB-27 core: requiresSurface supports string and readonly string[], validates strictly, fails closed on non-whitelisted surface, and keeps digests byte-identical', async () => {
@@ -222,6 +362,110 @@ test('PB-27 core: requiresSurface supports string and readonly string[], validat
   // Without a surfaces table, a valid gated adapter still normalizes by surfaceDigest.
   const noSurfacesTable = { plugin: 'p', versions: ['1.0.0'], routes: [baseRoute, { ...extraRoute, requiresSurface: gen2 }] }
   assert.deepEqual(core.normalizeAdapter(noSurfacesTable, '1.0.0', { surfaceDigest: gen1 }).routes.map((r) => r.path), ['/p/base'])
+})
+
+test('surface extraction wiring: strict extractor validation and file-read failures fail closed for listed gated and unlisted versions', async () => {
+  const core = await importLib('plugin-adapter-core.js')
+  const index = await importLib('index.js')
+  assert.equal(typeof index.resolveAdapterSurfaceDigest, 'function', 'host wiring exposes its surface resolution step')
+
+  const gen = '0123456789abcdef'
+  const listedVersion = '1.0.0'
+  const unlistedVersion = '1.5.0'
+  const gatedPath = '/some-panel/gated'
+  const baseRoute = { path: '/some-panel/base', match: 'exact', locator: { in: 'query', name: 'sid' } }
+  const gatedRoute = { path: gatedPath, match: 'exact', locator: { in: 'query', name: 'sid' }, requiresSurface: gen }
+  const workDir = fs.mkdtempSync(path.join(ROOT, 'surface-wiring-'))
+  const packageDir = path.join(workDir, 'package')
+  fs.mkdirSync(path.join(packageDir, 'lib'), { recursive: true })
+  fs.writeFileSync(path.join(packageDir, 'lib', 'index.js'), 'export const healthy = true\n')
+
+  const makeAdapter = (extract, routes = [baseRoute, gatedRoute]) => ({
+    plugin: 'some-panel',
+    versions: [listedVersion],
+    surfaces: { [gen]: 'the installed generation' },
+    surfaceExtractor: { entryFile: 'lib/index.js', extract },
+    routes,
+  })
+  const attempt = (adapter, version, found = { dir: packageDir }) => {
+    const warns = []
+    const digest = index.resolveAdapterSurfaceDigest(adapter, version, found, (text) => warns.push(text))
+    let normalized
+    let refusal
+    try {
+      normalized = core.normalizeAdapter(adapter, version, digest === undefined ? undefined : { surfaceDigest: digest })
+    } catch (error) {
+      refusal = error
+    }
+    return { digest, warns, normalized, refusal }
+  }
+
+  try {
+    // Healthy extraction: a valid 16-hex digest registers both the listed
+    // gated version and an unlisted surface-identical version with the
+    // generation-gated route retained.
+    for (const version of [listedVersion, unlistedVersion]) {
+      const outcome = attempt(makeAdapter(() => ({ ok: true, digest: gen })), version)
+      assert.equal(outcome.digest, gen, `${version}: valid 16-hex digest accepted`)
+      assert.deepEqual(outcome.warns, [], `${version}: no warning on healthy extraction`)
+      assert.equal(outcome.refusal, undefined, `${version}: normalizes cleanly`)
+      assert.equal(outcome.normalized.declaration.version, version)
+      assert.ok(outcome.normalized.routes.some((route) => route.path === gatedPath), `${version}: gated route retained`)
+    }
+
+    // A listed adapter without gated routes never needs or invokes extraction.
+    let extractorCalls = 0
+    const listedPlain = attempt(
+      makeAdapter(() => {
+        extractorCalls += 1
+        return { ok: true, digest: gen }
+      }, [baseRoute]),
+      listedVersion,
+    )
+    assert.equal(extractorCalls, 0, 'listed non-gated version does not read or invoke the extractor')
+    assert.equal(listedPlain.digest, undefined)
+    assert.equal(listedPlain.normalized.plugin, 'some-panel')
+
+    // Every malformed result, read failure and thrown extractor must be
+    // refused: no non-string digest may reach normalizeAdapter, and both
+    // the listed gated version and the unlisted version must fail closed
+    // instead of registering with the gated route silently dropped.
+    const failures = [
+      { label: 'array digest', extract: () => ({ ok: true, digest: [gen] }), warn: /invalid digest/ },
+      { label: 'String-object digest', extract: () => ({ ok: true, digest: new String(gen) }), warn: /invalid digest/ },
+      { label: 'uppercase digest', extract: () => ({ ok: true, digest: gen.toUpperCase() }), warn: /invalid digest/ },
+      { label: 'non-boolean ok "false"', extract: () => ({ ok: 'false', digest: gen }), warn: /invalid ok/ },
+      { label: 'non-boolean ok 1', extract: () => ({ ok: 1, digest: gen }), warn: /invalid ok/ },
+      { label: 'missing ok', extract: () => ({ digest: gen }), warn: /invalid ok/ },
+      { label: 'null result', extract: () => null, warn: /result object/ },
+      { label: 'non-object result', extract: () => gen, warn: /result object/ },
+      { label: 'unhealthy result', extract: () => ({ ok: false, reason: 'lost dispatch table' }), warn: /lost dispatch table/ },
+      { label: 'extractor throws', extract: () => { throw new Error('extractor exploded') }, warn: /extractor threw/ },
+      {
+        label: 'unreadable entry file',
+        extract: () => ({ ok: true, digest: gen }),
+        warn: /cannot read/,
+        found: { dir: path.join(workDir, 'missing-package') },
+      },
+    ]
+    for (const failure of failures) {
+      for (const version of [listedVersion, unlistedVersion]) {
+        const outcome = attempt(makeAdapter(failure.extract), version, failure.found)
+        assert.equal(outcome.digest, undefined, `${failure.label} / ${version}: digest rejected`)
+        assert.equal(outcome.warns.length, 1, `${failure.label} / ${version}: one warning logged`)
+        assert.match(outcome.warns[0], failure.warn, `${failure.label} / ${version}: warning names the cause`)
+        assert.equal(outcome.normalized, undefined, `${failure.label} / ${version}: adapter must not register`)
+        assert.ok(outcome.refusal instanceof Error, `${failure.label} / ${version}: normalizeAdapter refuses`)
+        assert.match(
+          outcome.refusal.message,
+          version === listedVersion ? /requiresSurface/ : /not among the adapter's versions/,
+          `${failure.label} / ${version}: refusal fails closed instead of dropping gated routes`,
+        )
+      }
+    }
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true })
+  }
 })
 
 test('PB-23b core: the prefix tail red line — the four illegal shapes refuse on the RAW tail, equality and non-matches stay false', async () => {
