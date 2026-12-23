@@ -2430,6 +2430,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     })
   }
   let localSeen = false
+  let localSupportsEnvironments = false
   let localBaselineFrame: unknown = undefined
   let localLists = { orderIds: [], archivedIds: [], pinnedIds: [] } as { orderIds: string[]; archivedIds: string[]; pinnedIds: string[] }
 
@@ -2544,7 +2545,9 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     const merger = slot.merger as WorkspaceMerger
     const gone = merger.onRemoteGone()
     const removes = gone.filter((frame) => isPlainObject(frame) && frame.type === 'remove')
-    const envRemovals = gone.filter((frame) => isPlainObject(frame) && frame.type === 'environmentRemoved')
+    const envRemovals = localSupportsEnvironments
+      ? gone.filter((frame) => isPlainObject(frame) && frame.type === 'environmentRemoved')
+      : []
     if ((removes.length > 0 || envRemovals.length > 0) && deps.workspaceEpochs !== undefined) {
       deps.workspaceEpochs.set(serverId, (deps.workspaceEpochs.get(serverId) ?? 0) + 1)
     }
@@ -2559,7 +2562,12 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     const merger = slot.merger as WorkspaceMerger
     const frames = merger.onStatusChanged()
     if (frames.length > 0) {
-      pushOut(frames.filter((frame) => isPlainObject(frame) && (frame.type === 'upsert' || frame.type === 'environment')))
+      pushOut(
+        frames.filter(
+          (frame) =>
+            isPlainObject(frame) && (frame.type === 'upsert' || (localSupportsEnvironments && frame.type === 'environment')),
+        ),
+      )
       pushCanonicalTrio()
     }
   }
@@ -2640,8 +2648,8 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
                       isPlainObject(outFrame) &&
                       (outFrame.type === 'upsert' ||
                         outFrame.type === 'remove' ||
-                        outFrame.type === 'environment' ||
-                        outFrame.type === 'environmentRemoved'),
+                        (localSupportsEnvironments &&
+                          (outFrame.type === 'environment' || outFrame.type === 'environmentRemoved'))),
                   ),
                 )
                 const hasTrioImpact = out.some(
@@ -2762,6 +2770,10 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
       return
     }
     if (frame.type === 'baseline' || frame.type === 'replace') {
+      const value = isPlainObject(frame.value) ? frame.value : {}
+      const items = Array.isArray(value.items) ? value.items : []
+      const localEnvs = Array.isArray(value.environments) ? value.environments : undefined
+      localSupportsEnvironments = localEnvs !== undefined
       localSeen = true
       localBaselineFrame = frame
       const parts = orderedRemoteParts()
@@ -2772,16 +2784,13 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
             remote.archivedIds.length +
             remote.pinnedIds.length +
             remote.workspaces.length +
-            (remote.environments?.length ?? 0) >
+            (localSupportsEnvironments ? (remote.environments?.length ?? 0) : 0) >
           0,
       )
       if (!hasRemote) {
         pushOut([frame])
         return
       }
-      const value = isPlainObject(frame.value) ? frame.value : {}
-      const items = Array.isArray(value.items) ? value.items : []
-      const localEnvs = Array.isArray(value.environments) ? value.environments : undefined
       const composed = composeMergedWorkspaceFrames(localLists, remotes)
       pushOut([
         {
@@ -2789,7 +2798,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
           value: {
             ...value,
             items: [...composed.workspaces, ...items],
-            ...(composed.environments.length > 0 || localEnvs !== undefined
+            ...(localSupportsEnvironments
               ? { environments: [...composed.environments, ...(localEnvs ?? [])] }
               : {}),
             archivedSessionIds: composed.archived.archivedSessionIds,
@@ -2799,6 +2808,9 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
         ...composed.workspaces.map((workspace) => ({ type: 'upsert', workspace })),
       ])
       return
+    }
+    if (frame.type === 'environment' || frame.type === 'environmentRemoved') {
+      localSupportsEnvironments = true
     }
     const remotes = orderedRemoteParts().map((part) => part.remote)
     if (frame.type === 'order') {
