@@ -2543,7 +2543,7 @@ test('T5: punch-coordinate preserves pluginVersion, re-anchor suppresses demote 
     type: 'punch-coordinate',
     peerNodeId: env.identityB.nodeId,
     publicKeyHex: env.identityB.publicKeyHex,
-    lanEndpoints: [endpointOf(env.rawSocketB)],
+    lanEndpoints: ['127.0.0.1:19999'],
     reflexiveEndpoint: null,
     connSeq: 1,
   })
@@ -2551,6 +2551,14 @@ test('T5: punch-coordinate preserves pluginVersion, re-anchor suppresses demote 
   await sleep(30)
   assert.equal(env.engineB.status().peers[0].directDemoted, false, 're-anchor on A must not send WS demote beacon that marks B demoted')
   assert.equal(env.logsB.some((l) => l.includes('demoted to relay')), false, 'B must not receive peer relay demotion from A re-anchor')
+  env.sendControlTo(env.identityA.nodeId, {
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: [endpointOf(env.rawSocketB)],
+    reflexiveEndpoint: null,
+    connSeq: 1,
+  })
   // Both sides immediately re-promote within <500ms without a 30s peerRelayHoldUntil cooldown
   await waitFor(
     () => env.logsA.filter((l) => l.includes('direct ready')).length >= 2,
@@ -7797,3 +7805,341 @@ test('deterministic stop: cancels pending STUN refresh and punch scheduling so n
   assert.equal(remotePackets, packetsAfterStop, 'no further scheduled punch sends after stop()')
   assert.equal(clock.pendingCount(), 0, 'no timers re-armed after advancing clock post-stop')
 })
+
+test('active-endpoint-aware re-anchoring: LAN direct preserves session and RTT across reflexive rotation and explicit null clear', async (t) => {
+  const env = await buildRttPair(t, { cap: 300 })
+  await env.waitReady()
+  await env.sample(50)
+  await env.sample(50)
+  assert.equal(env.peerOf().path, 'lan')
+  assert.equal(env.peerOf().directRttMs, 50)
+
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: [endpointOf(env.socketB)],
+    reflexiveEndpoint: '203.0.113.5:4000',
+  })
+  await waitFor(() => env.logs.some((l) => l.includes(`beginPunch(${env.identityB.nodeId}) candidates=2 `)), 'initial reflexive synced')
+
+  // Rotate reflexiveEndpoint from old -> new: active LAN endpoint is unaffected, so no re-anchor.
+  env.logs.length = 0
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: [endpointOf(env.socketB)],
+    reflexiveEndpoint: '203.0.113.5:4001',
+  })
+  await waitFor(() => env.logs.some((l) => l.includes(`beginPunch(${env.identityB.nodeId}) candidates=2 `)), 'rotated reflexive synced')
+  await sleep(30)
+  assert.equal(env.logs.some((l) => l.includes('re-anchored')), false, 'reflexive rotation must not re-anchor healthy LAN direct')
+  assert.equal(env.peerOf().path, 'lan')
+  assert.equal(env.peerOf().directRttMs, 50)
+
+  // Explicit reflexiveEndpoint: null clears stale reflexive without re-anchoring healthy LAN direct.
+  env.logs.length = 0
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: [endpointOf(env.socketB)],
+    reflexiveEndpoint: null,
+  })
+  await waitFor(() => env.logs.some((l) => l.includes(`beginPunch(${env.identityB.nodeId}) candidates=1 `)), 'explicit null cleared reflexive')
+  await sleep(30)
+  assert.equal(env.logs.some((l) => l.includes('re-anchored')), false, 'clearing unused reflexiveEndpoint must not re-anchor healthy LAN direct')
+  assert.equal(env.peerOf().path, 'lan')
+  assert.equal(env.peerOf().directRttMs, 50)
+
+  // Replacing the active LAN endpoint still triggers immediate re-anchoring.
+  env.logs.length = 0
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: ['127.0.0.1:1'],
+    reflexiveEndpoint: null,
+  })
+  await waitFor(() => env.logs.some((l) => l.includes('re-anchored') && l.includes('endpoints changed')), 'active endpoint removal re-anchors')
+  assert.equal(env.peerOf().path, 'relay')
+  assert.equal(env.peerOf().directRttMs, null)
+})
+
+test('active-endpoint-aware re-anchoring: symmetric NAT direct on non-reflexive active endpoint survives reflexive rotation', async (t) => {
+  const env = await startManualClockEngine(t, { welcome: authorizedWelcome({ peerDirectMaxRttMs: 0 }) })
+  const sockB = await openUdp()
+  const idB = generatePeerIdentity()
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idB,
+    socket: sockB,
+    clock: env.clock,
+    keepAliveMs: KEEPALIVE_MS,
+    keepAliveLostFrames: 3,
+    reprobeIntervalMs: 800,
+  })
+  await mgrB.ready()
+  t.after(async () => {
+    const closed = waitClose(sockB)
+    mgrB.close()
+    await closed
+  })
+
+  // Peer advertises no LAN endpoints and a symmetric NAT reflexiveEndpoint that differs from the
+  // actual predicted/roamed active UDP endpoint (`endpointOf(sockB)`).
+  env.gateway.send({
+    type: 'peer-joined',
+    nodeId: idB.nodeId,
+    publicKeyHex: idB.publicKeyHex,
+    name: 'sym-peer',
+    lanEndpoints: [],
+    reflexiveEndpoint: '198.51.100.10:41000',
+    natType: 'symmetric',
+    portDelta: 1,
+    connSeq: 1,
+  })
+  await waitFor(() => env.logs.some((l) => l.includes(`beginPunch(${idB.nodeId})`)), 'initial punch started')
+
+  // Simulate inbound/predicted-port handshake completing from sockB (activeEndpoint !== reflexiveEndpoint).
+  mgrB.beginPunch({
+    peerNodeId: env.identity.nodeId,
+    peerPublicKeyHex: env.identity.publicKeyHex,
+    lanEndpoints: [endpointOf(env.sock)],
+    reflexiveEndpoint: null,
+  })
+  await waitFor(() => env.engine.status().peers.find((p) => p.nodeId === idB.nodeId)?.path === 'lan', 'symmetric direct established')
+
+  // Rotate reflexiveEndpoint from 41000 -> 41050: activeEndpoint (sockB) is unaffected, so stay direct!
+  env.logs.length = 0
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: idB.nodeId,
+    publicKeyHex: idB.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: '198.51.100.10:41050',
+    natType: 'symmetric',
+    portDelta: 1,
+    connSeq: 1,
+  })
+  await waitFor(() => env.logs.some((l) => l.includes(`beginPunch(${idB.nodeId}) candidates=1 `)), 'rotated symmetric reflexive synced')
+  await sleep(30)
+  assert.equal(env.logs.some((l) => l.includes('re-anchored')), false, 'reflexive rotation must not re-anchor symmetric direct on non-reflexive active endpoint')
+  assert.equal(env.engine.status().peers.find((p) => p.nodeId === idB.nodeId)?.path, 'lan')
+})
+
+test('active-endpoint-aware re-anchoring: reflexive rotation while punching merges new candidate without re-anchoring or rotating handshake nonce', async (t) => {
+  const env = await startManualClockEngine(t)
+  const peer = generatePeerIdentity()
+  const refSock1 = await openUdp()
+  const refSock2 = await openUdp()
+  t.after(async () => {
+    for (const s of [refSock1, refSock2]) {
+      const closed = new Promise((resolve) => s.once('close', resolve))
+      try { s.close() } catch { continue }
+      await closed
+    }
+  })
+
+  const nonces1 = []
+  const nonces2 = []
+  refSock1.on('message', (buf) => {
+    try {
+      const msg = JSON.parse(buf.toString('utf8'))
+      if (msg?.kind === 'zr-hello' && typeof msg.nonce === 'string') nonces1.push(msg.nonce)
+    } catch {}
+  })
+  refSock2.on('message', (buf) => {
+    try {
+      const msg = JSON.parse(buf.toString('utf8'))
+      if (msg?.kind === 'zr-hello' && typeof msg.nonce === 'string') nonces2.push(msg.nonce)
+    } catch {}
+  })
+
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: ['198.51.100.10:5000'],
+    reflexiveEndpoint: endpointOf(refSock1),
+    natType: 'symmetric',
+    portDelta: 1,
+  })
+  await waitFor(() => nonces1.length >= 1, 'initial hello sent to old reflexive')
+
+  env.logs.length = 0
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: ['198.51.100.10:5000'],
+    reflexiveEndpoint: endpointOf(refSock2),
+    natType: 'symmetric',
+    portDelta: 1,
+  })
+  await waitFor(() => nonces2.length >= 1, 'merged hello sent to rotated reflexive')
+  assert.equal(env.logs.some((l) => l.includes('re-anchored')), false, 'reflexive rotation while punching must not re-anchor')
+  assert.equal(nonces2[0], nonces1[0], 'handshake nonce preserved across reflexive rotation while punching')
+})
+
+test('lan-endpoints-update: UDP socket recovery reports new port before STUN probe without WS reconnect or duplicates', async (t) => {
+  const gateway = await startFakeWsGateway({ challenge: true })
+  t.after(() => gateway.close())
+  const stunSock = dgram.createSocket('udp4')
+  await new Promise((resolve) => stunSock.bind(0, '127.0.0.1', resolve))
+  t.after(() => { try { stunSock.close() } catch {} })
+
+  const stunPortsSeen = []
+  stunSock.on('message', (msg, rinfo) => {
+    let parsed
+    try { parsed = JSON.parse(msg.toString('utf8')) } catch { return }
+    if (parsed.type !== 'stun-probe') return
+    stunPortsSeen.push(rinfo.port)
+    stunSock.send(Buffer.from(JSON.stringify({
+      type: 'stun-reply',
+      nonce: parsed.nonce,
+      reflexiveIp: '192.0.2.10',
+      reflexivePort: rinfo.port,
+      natType: 'public',
+    })), rinfo.port, rinfo.address)
+  })
+
+  gateway.welcome = authorizedWelcome({ continuityId: CONTINUITY_ID })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-lan-update-recover-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const stateFile = path.join(dir, 'state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  const createdUdp4 = []
+  const origCreateSocket = dgram.createSocket.bind(dgram)
+  t.mock.method(dgram, 'createSocket', (opts) => {
+    const sock = origCreateSocket(opts)
+    const type = typeof opts === 'string' ? opts : opts?.type
+    if (type === 'udp4') createdUdp4.push(sock)
+    return sock
+  })
+  const clock = manualClock(1000)
+  const readNets = () => ({
+    lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    en0: [{ address: '192.0.2.10', netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: '192.0.2.10/24' }],
+  })
+
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'lan-update-recover-node',
+    networkInterfaces: readNets,
+    clock,
+    pathReportMs: 60_000,
+    stunProbeTimeoutMs: 500,
+    udpProbe: { primaryPort: stunSock.address().port },
+    punch: { enableIpv6: false },
+  })
+  t.after(() => engine.stop())
+
+  const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  assert.equal(joined.ok, true)
+  await waitFor(() => engine.status().gatewayState === 'authorized' && stunPortsSeen.length >= 1, 'initial auth + STUN')
+
+  assert.equal(createdUdp4.length, 1)
+  const firstSock = createdUdp4[0]
+  const oldPort = firstSock.address().port
+
+  const authMsg = gateway.clientMessages.find((m) => m.type === 'auth')
+  assert.ok(authMsg !== undefined)
+  assert.deepEqual(authMsg.lanEndpoints, [`192.0.2.10:${oldPort}`])
+  assert.equal(gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update').length, 0, 'no redundant update after auth')
+
+  // Trigger fatal UDP error to force PeerPunchManager to bind a replacement socket on a new port.
+  const probesBefore = stunPortsSeen.length
+  firstSock.emit('error', Object.assign(new Error('simulated socket failure'), { code: 'EBADF' }))
+
+  await waitFor(
+    () => gateway.clientMessages.some((m) => m.type === 'lan-endpoints-update') && stunPortsSeen.length > probesBefore,
+    'lan-endpoints-update and recovery STUN probe observed',
+  )
+
+  const updates = gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update')
+  assert.equal(updates.length, 1, 'exactly one lan-endpoints-update sent on recovery')
+  assert.equal(gateway.upgradeCount(), 1, 'WS remained connected without reconnecting')
+  const recoveredPort = stunPortsSeen.at(-1)
+  assert.notEqual(recoveredPort, oldPort, 'recovery bound a new UDP port')
+  assert.deepEqual(updates[0].lanEndpoints, [`192.0.2.10:${recoveredPort}`])
+
+  // Advancing addressWatch without interface changes must not resend lan-endpoints-update.
+  clock.advance(500)
+  await sleep(20)
+  assert.equal(gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update').length, 1)
+})
+
+test('lan-endpoints-update: adding a local interface while WS stays online syncs new candidates without duplicates', async (t) => {
+  const gateway = await startFakeWsGateway({ challenge: true })
+  t.after(() => gateway.close())
+
+  gateway.welcome = authorizedWelcome({ continuityId: CONTINUITY_ID })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-lan-update-nic-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const stateFile = path.join(dir, 'state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  const injectedSock = await openUdp()
+  const port = injectedSock.address().port
+  const clock = manualClock(1000)
+
+  let includeEthernet = false
+  const readNets = () => ({
+    lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    en0: [{ address: '192.0.2.10', netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: '192.0.2.10/24' }],
+    ...(includeEthernet
+      ? {
+          en1: [{ address: '198.51.100.20', netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:66', internal: false, cidr: '198.51.100.20/24' }],
+        }
+      : {}),
+  })
+
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'lan-update-nic-node',
+    udpSocket: injectedSock,
+    networkInterfaces: readNets,
+    clock,
+    pathReportMs: 60_000,
+    udpProbe: null,
+    punch: { enableIpv6: false },
+  })
+  t.after(() => engine.stop())
+
+  const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  assert.equal(joined.ok, true)
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'authorized')
+
+  // Unchanged tick must not send lan-endpoints-update.
+  clock.advance(500)
+  await sleep(20)
+  assert.equal(gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update').length, 0)
+
+  // Add Ethernet/VPN interface while keeping WS local address (127.0.0.1) intact.
+  includeEthernet = true
+  clock.advance(500)
+  await waitFor(
+    () => gateway.clientMessages.some((m) => m.type === 'lan-endpoints-update'),
+    'lan-endpoints-update sent after NIC addition',
+  )
+
+  const updates = gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update')
+  assert.equal(updates.length, 1)
+  assert.equal(gateway.upgradeCount(), 1, 'WS remained online across NIC addition')
+  assert.deepEqual(updates[0].lanEndpoints, [`192.0.2.10:${port}`, `198.51.100.20:${port}`])
+
+  // Subsequent poll with unchanged interfaces must not resend.
+  clock.advance(500)
+  await sleep(20)
+  assert.equal(gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update').length, 1)
+})
+

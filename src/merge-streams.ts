@@ -62,6 +62,9 @@ export function virtualizeWorkspace(
   const virtualizeWs = (id: string): string => toVirtual(identity.serverId, workspaceEpoch > 0 ? `#${workspaceEpoch}~${id}` : id)
   const out: Record<string, unknown> = { ...record }
   if (typeof record.workspaceId === 'string') out.workspaceId = virtualizeWs(record.workspaceId)
+  if (typeof record.defaultEnvironmentId === 'string' && record.defaultEnvironmentId !== '') {
+    out.defaultEnvironmentId = virtualizeWs(record.defaultEnvironmentId)
+  }
   if (typeof record.title === 'string') {
     const suffix = annotation === 'none' ? '' : ANNOTATION_SUFFIX_BY_LANG[lang][annotation]
     out.title = `${identity.serverName} · ${record.title}${suffix}`
@@ -79,6 +82,7 @@ export interface WorkspaceMergerOptions extends MergerIdentity {
    * blacklist without requiring a page reload. */
   workspaceEpoch?: number
   removedWorkspaceEpochs?: Map<string, number>
+  removedEnvironmentEpochs?: Map<string, number>
   onDiagnostic?: (message: string) => void
   now?: () => number
   lang?: MergerLang | (() => MergerLang) | undefined
@@ -92,6 +96,7 @@ export interface WorkspaceMergerParts {
     archivedIds: string[]
     pinnedIds: string[]
     workspaces: Record<string, unknown>[]
+    environments?: Record<string, unknown>[]
   }
 }
 
@@ -148,16 +153,21 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
   let identity: MergerIdentity = { serverId: options.serverId, serverName: options.serverName }
 
   let localSeen = false
+  let localSupportsEnvironments = false
   let localOrder: string[] = []
   let localArchived: string[] = []
   let localPinned: string[] = []
 
   let remote = new Map<string, Record<string, unknown>>()
+  let remoteEnvironments = new Map<string, Record<string, unknown>>()
+  const shownEnvironments = new Map<string, string>()
   let remoteArchived: string[] = []
   let remotePinned: string[] = []
   let sessionHome = new Map<string, string>()
   const shown = new Map<string, string>()
+  const shownDefaultEnvironmentIds = new Map<string, string>()
   let removedWorkspaceEpochs = options.removedWorkspaceEpochs ?? new Map<string, number>()
+  let removedEnvironmentEpochs = options.removedEnvironmentEpochs ?? new Map<string, number>()
   let currentRaw: string | undefined = undefined
   let currentReadable = false
   const hiddenSessions = new Set<string>()
@@ -174,16 +184,24 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
 
   const virtualize = (id: string): string => toVirtual(identity.serverId, id)
   const epochOf = (id: string): number => Math.max(workspaceEpoch, removedWorkspaceEpochs.get(id) ?? 0)
+  const envEpochOf = (id: string): number => Math.max(workspaceEpoch, removedEnvironmentEpochs.get(id) ?? 0)
   const virtualizeWorkspaceId = (id: string): string => {
     const shownId = shown.get(id)
     if (shownId !== undefined) return shownId
     const epoch = epochOf(id)
     return toVirtual(identity.serverId, epoch > 0 ? `#${epoch}~${id}` : id)
   }
+  const virtualizeEnvironmentId = (id: string): string => {
+    const shownId = shownEnvironments.get(id)
+    if (shownId !== undefined) return shownId
+    const epoch = envEpochOf(id)
+    return toVirtual(identity.serverId, epoch > 0 ? `#${epoch}~${id}` : id)
+  }
   const emitRemove = (id: string): Record<string, unknown> | undefined => {
     const emitted = shown.get(id)
     if (emitted === undefined) return undefined
     shown.delete(id)
+    shownDefaultEnvironmentIds.delete(id)
     const parts = fromVirtual(emitted)
     const emittedEpoch = parts !== undefined ? parseWorkspaceEpoch(parts.id) : epochOf(id)
     removedWorkspaceEpochs.set(id, Math.max(removedWorkspaceEpochs.get(id) ?? 0, emittedEpoch + 1))
@@ -344,6 +362,9 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
     const out = virtualizeWorkspace(record, identity, annotation, resolveMergerLang(options.lang), workspaceEpoch)
     const workspaceId = typeof record.workspaceId === 'string' ? record.workspaceId : undefined
     if (workspaceId !== undefined) out.workspaceId = virtualizeWorkspaceId(workspaceId)
+    if (typeof record.defaultEnvironmentId === 'string' && record.defaultEnvironmentId !== '') {
+      out.defaultEnvironmentId = virtualizeEnvironmentId(record.defaultEnvironmentId)
+    }
     if (workspaceId === undefined || !Array.isArray(out.sessionIds)) return out
     const live = new Set(stringList(record.sessionIds))
     for (const [id, home] of sessionHome) {
@@ -358,12 +379,39 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
    * {@link shown} for `remove` safety. Only call on paths that actually emit
    * (after the local baseline has passed). Never-shown groups arriving while
    * unpaired/revoked are held back until pairing is restored. */
+  function recordShownDefaultEnv(wsId: string, forwarded: Record<string, unknown>): void {
+    if (typeof forwarded.defaultEnvironmentId === 'string' && forwarded.defaultEnvironmentId !== '') {
+      shownDefaultEnvironmentIds.set(wsId, forwarded.defaultEnvironmentId)
+    } else {
+      shownDefaultEnvironmentIds.delete(wsId)
+    }
+  }
   function forwardVisible(record: Record<string, unknown>): Record<string, unknown> | undefined {
     const id = typeof record.workspaceId === 'string' ? record.workspaceId : undefined
-    if (id !== undefined && shown.has(id)) return forwardWorkspace(record)
+    if (id !== undefined && shown.has(id)) {
+      const out = forwardWorkspace(record)
+      recordShownDefaultEnv(id, out)
+      return out
+    }
     if (isPairingDisconnected()) return undefined
     const out = forwardWorkspace(record)
-    if (id !== undefined && typeof out.workspaceId === 'string') shown.set(id, out.workspaceId)
+    if (id !== undefined && typeof out.workspaceId === 'string') {
+      shown.set(id, out.workspaceId)
+      recordShownDefaultEnv(id, out)
+    }
+    return out
+  }
+  function upsertsForReappearedEnvironment(rawEnvId: string): unknown[] {
+    const nextVirtualEnvId = shownEnvironments.get(rawEnvId)
+    if (nextVirtualEnvId === undefined) return []
+    const out: unknown[] = []
+    for (const [wsId, record] of remote) {
+      if (!shown.has(wsId)) continue
+      if (record.defaultEnvironmentId !== rawEnvId) continue
+      if (shownDefaultEnvironmentIds.get(wsId) === nextVirtualEnvId) continue
+      const forwarded = forwardVisible(record)
+      if (forwarded !== undefined) out.push({ type: 'upsert', workspace: forwarded })
+    }
     return out
   }
   const virtualWorkspaces = (): Record<string, unknown>[] => {
@@ -373,6 +421,37 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
       if (forwarded !== undefined) out.push(forwarded)
     }
     return out
+  }
+  function virtualizeEnvironmentRecord(record: Record<string, unknown>): Record<string, unknown> {
+    const out: Record<string, unknown> = { ...record }
+    if (typeof record.environmentId === 'string' && record.environmentId !== '') {
+      out.environmentId = virtualizeEnvironmentId(record.environmentId)
+    }
+    return out
+  }
+  function forwardEnvironment(rawId: string, record: Record<string, unknown>): Record<string, unknown> | undefined {
+    if (!shownEnvironments.has(rawId) && isPairingDisconnected()) return undefined
+    const out = virtualizeEnvironmentRecord(record)
+    const emittedId = typeof out.environmentId === 'string' ? out.environmentId : virtualizeEnvironmentId(rawId)
+    shownEnvironments.set(rawId, emittedId)
+    return out
+  }
+  const virtualEnvironments = (): Record<string, unknown>[] => {
+    const out: Record<string, unknown>[] = []
+    for (const [rawId, record] of remoteEnvironments) {
+      const forwarded = forwardEnvironment(rawId, record)
+      if (forwarded !== undefined) out.push(forwarded)
+    }
+    return out
+  }
+  const emitEnvironmentRemove = (rawId: string): Record<string, unknown> | undefined => {
+    const emitted = shownEnvironments.get(rawId)
+    if (emitted === undefined) return undefined
+    shownEnvironments.delete(rawId)
+    const parts = fromVirtual(emitted)
+    const emittedEpoch = parts !== undefined ? parseWorkspaceEpoch(parts.id) : envEpochOf(rawId)
+    removedEnvironmentEpochs.set(rawId, Math.max(removedEnvironmentEpochs.get(rawId) ?? 0, emittedEpoch + 1))
+    return { type: 'environmentRemoved', environmentId: emitted }
   }
   const upsertFrames = (): unknown[] => virtualWorkspaces().map((workspace) => ({ type: 'upsert', workspace }))
   const mergedOrderFrame = (): unknown => ({ type: 'order', workspaceIds: [...remoteIds(), ...localOrder] })
@@ -408,7 +487,12 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
       localOrder = idList(value.items)
       localArchived = stringList(value.archivedSessionIds)
       localPinned = stringList(value.pinnedSessionIds)
+      localSupportsEnvironments = Array.isArray(value.environments)
       localSeen = true
+      return
+    }
+    if (frame.type === 'environment' || frame.type === 'environmentRemoved') {
+      localSupportsEnvironments = true
       return
     }
     if (frame.type === 'order') {
@@ -439,11 +523,17 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
     retarget(next: MergerIdentity): void {
       if (next.serverId !== identity.serverId) {
         removedWorkspaceEpochs = new Map()
+        removedEnvironmentEpochs = new Map()
       }
       identity = { serverId: next.serverId, serverName: next.serverName }
     },
 
     parts(): WorkspaceMergerParts {
+      const environments = localSupportsEnvironments
+        ? [...remoteEnvironments.entries()]
+            .filter(([rawId]) => shownEnvironments.has(rawId))
+            .map(([, record]) => virtualizeEnvironmentRecord(record))
+        : []
       return {
         local: {
           orderIds: [...localOrder],
@@ -457,6 +547,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
           workspaces: [...remote.entries()]
             .filter(([id]) => shown.has(id))
             .map(([, record]) => forwardWorkspace(record)),
+          ...(environments.length > 0 ? { environments } : {}),
         },
       }
     },
@@ -467,8 +558,10 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
       if (frame.type === 'baseline' || frame.type === 'replace') {
         syncHiddenSessions()
         const shownWorkspaces = virtualWorkspaces()
+        const shownEnvs = localSupportsEnvironments ? virtualEnvironments() : []
         if (
           shownWorkspaces.length === 0 &&
+          shownEnvs.length === 0 &&
           remoteArchived.length === 0 &&
           remotePinned.length === 0 &&
           sessionHome.size === 0 &&
@@ -478,12 +571,16 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
         }
         const value = isPlainObject(frame.value) ? frame.value : {}
         const items = Array.isArray(value.items) ? value.items : []
+        const localEnvs = Array.isArray(value.environments) ? value.environments : undefined
         return [
           {
             ...frame,
             value: {
               ...value,
               items: [...shownWorkspaces, ...items],
+              ...(localSupportsEnvironments
+                ? { environments: [...shownEnvs, ...(localEnvs ?? [])] }
+                : {}),
               archivedSessionIds: mergedArchivedIds(),
               pinnedSessionIds: [...localPinned, ...remotePinnedVirtual()],
             },
@@ -512,7 +609,8 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
         return []
       }
       switch (frame.type) {
-        case 'baseline': {
+        case 'baseline':
+        case 'replace': {
           const value = isPlainObject(frame.value) ? frame.value : undefined
           if (value === undefined || !Array.isArray(value.items)) {
             drop('dropped a workspace/follow baseline without a value.items array')
@@ -522,6 +620,14 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
           for (const item of value.items) {
             if (isPlainObject(item) && typeof item.workspaceId === 'string') next.set(item.workspaceId, { ...item })
           }
+          const nextEnvironments = new Map<string, Record<string, unknown>>()
+          if (Array.isArray(value.environments)) {
+            for (const env of value.environments) {
+              if (isPlainObject(env) && typeof env.environmentId === 'string' && env.environmentId !== '') {
+                nextEnvironments.set(env.environmentId, { ...env })
+              }
+            }
+          }
           const nextArchived = stringList(value.archivedSessionIds)
           const nextPinned = stringList(value.pinnedSessionIds)
           // Report the final inventory once, after both moves and removals.
@@ -530,12 +636,14 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
             if (learnSessions(record, id)) learned = true
           }
           const removedIds = new Set([...remote.keys()].filter((id) => !next.has(id)))
+          const removedEnvKeys = [...remoteEnvironments.keys()].filter((key) => !nextEnvironments.has(key))
           const forgot = forgetWorkspaces(removedIds)
           if (learned || forgot) reportKnownSessions()
           // Never a second baseline: the UI has either seen local data (which
           // it must keep) or nothing (cache only).
           if (!localSeen) {
             remote = next
+            remoteEnvironments = nextEnvironments
             remoteArchived = nextArchived
             remotePinned = nextPinned
             return []
@@ -543,6 +651,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
           const out: unknown[] = []
           const prev = remote
           remote = next
+          remoteEnvironments = nextEnvironments
           remoteArchived = nextArchived
           remotePinned = nextPinned
           for (const [id, record] of next) noteClosedTransitions(prev.get(id), record)
@@ -554,6 +663,16 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
           for (const id of removedIds) {
             const removed = emitRemove(id)
             if (removed !== undefined) out.push(removed)
+          }
+          if (localSupportsEnvironments) {
+            for (const [rawId, record] of nextEnvironments) {
+              const forwardedEnv = forwardEnvironment(rawId, record)
+              if (forwardedEnv !== undefined) out.push({ type: 'environment', environment: forwardedEnv })
+            }
+            for (const rawId of removedEnvKeys) {
+              const removedEnv = emitEnvironmentRemove(rawId)
+              if (removedEnv !== undefined) out.push(removedEnv)
+            }
           }
           out.push(mergedOrderFrame(), mergedArchivedFrame(), mergedPinnedFrame())
           return out
@@ -629,6 +748,38 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
           remotePinned = stringList(frame.pinnedSessionIds)
           if (!localSeen) return []
           return [mergedPinnedFrame()]
+        case 'environment': {
+          if (
+            !isPlainObject(frame.environment) ||
+            typeof frame.environment.environmentId !== 'string' ||
+            frame.environment.environmentId === ''
+          ) {
+            drop('dropped a workspace environment frame without an environmentId')
+            return []
+          }
+          const rawId = frame.environment.environmentId
+          const storedRecord: Record<string, unknown> = { ...frame.environment }
+          remoteEnvironments.set(rawId, storedRecord)
+          if (!localSeen || !localSupportsEnvironments) return []
+          const forwardedEnv = forwardEnvironment(rawId, storedRecord)
+          if (forwardedEnv === undefined) return []
+          return [{ ...frame, environment: forwardedEnv }, ...upsertsForReappearedEnvironment(rawId)]
+        }
+        case 'environmentRemoved': {
+          const envId = typeof frame.environmentId === 'string' && frame.environmentId !== '' ? frame.environmentId : undefined
+          if (envId === undefined) {
+            drop('dropped a workspace environmentRemoved frame without an environmentId')
+            return []
+          }
+          remoteEnvironments.delete(envId)
+          if (!localSeen) return []
+          if (!localSupportsEnvironments) {
+            shownEnvironments.delete(envId)
+            return []
+          }
+          const removedEnv = emitEnvironmentRemove(envId)
+          return removedEnv !== undefined ? [removedEnv] : []
+        }
         default:
           drop(`dropped a workspace/follow frame of unknown type ${String(frame.type)}`)
           return []
@@ -653,7 +804,16 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
       const changed = syncHiddenSessions()
       const prevShownSize = shown.size
       const out = upsertFrames()
-      if (shown.size > prevShownSize) out.push(mergedOrderFrame())
+      if (shown.size > prevShownSize) {
+        if (localSupportsEnvironments) {
+          for (const [rawId, record] of remoteEnvironments) {
+            if (shownEnvironments.has(rawId)) continue
+            const forwardedEnv = forwardEnvironment(rawId, record)
+            if (forwardedEnv !== undefined) out.push({ type: 'environment', environment: forwardedEnv })
+          }
+        }
+        out.push(mergedOrderFrame())
+      }
       if (changed.hidden.length > 0 || changed.revealed.length > 0) out.push(mergedArchivedFrame())
       return out
     },
@@ -679,16 +839,30 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
     onRemoteGone(): unknown[] {
       const out: unknown[] = []
       const removedIds = [...remote.keys()].filter((id) => shown.has(id))
-      if (localSeen && (removedIds.length > 0 || remoteArchived.length > 0 || remotePinned.length > 0 || hiddenSessions.size > 0)) {
+      const removedEnvKeys = localSupportsEnvironments ? [...shownEnvironments.keys()] : []
+      if (
+        localSeen &&
+        (removedIds.length > 0 ||
+          removedEnvKeys.length > 0 ||
+          remoteArchived.length > 0 ||
+          remotePinned.length > 0 ||
+          hiddenSessions.size > 0)
+      ) {
         for (const id of removedIds) {
           const removed = emitRemove(id)
           if (removed !== undefined) out.push(removed)
+        }
+        for (const mapKey of removedEnvKeys) {
+          const removedEnv = emitEnvironmentRemove(mapKey)
+          if (removedEnv !== undefined) out.push(removedEnv)
         }
         out.push({ type: 'order', workspaceIds: [...localOrder] })
         out.push({ type: 'archived', archivedSessionIds: [...localArchived] })
         out.push({ type: 'pinned', pinnedSessionIds: [...localPinned] })
       }
       remote.clear()
+      remoteEnvironments.clear()
+      shownEnvironments.clear()
       remoteArchived = []
       remotePinned = []
       sessionHome = new Map()
@@ -697,6 +871,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
       currentRaw = undefined
       currentReadable = false
       shown.clear()
+      shownDefaultEnvironmentIds.clear()
       reportKnownSessions()
       return out
     },
@@ -1320,7 +1495,7 @@ export interface LocalWorkspaceLists {
 
 export function localWorkspaceLists(frame: unknown, current: LocalWorkspaceLists): LocalWorkspaceLists {
   if (!isPlainObject(frame)) return current
-  if (frame.type === 'baseline') {
+  if (frame.type === 'baseline' || frame.type === 'replace') {
     const value = isPlainObject(frame.value) ? frame.value : {}
     return {
       orderIds: idList(value.items),
@@ -1339,6 +1514,7 @@ export interface RemoteWorkspaceContribution {
   archivedIds: string[]
   pinnedIds: string[]
   workspaces: Record<string, unknown>[]
+  environments?: Record<string, unknown>[]
 }
 
 export function composeMergedWorkspaceFrames(
@@ -1349,6 +1525,7 @@ export function composeMergedWorkspaceFrames(
   archived: { type: 'archived'; archivedSessionIds: string[] }
   pinned: { type: 'pinned'; pinnedSessionIds: string[] }
   workspaces: Record<string, unknown>[]
+  environments: Record<string, unknown>[]
 } {
   const remoteOrderIds: string[] = []
   const archived: string[] = []
@@ -1363,17 +1540,20 @@ export function composeMergedWorkspaceFrames(
   addArchived(local.archivedIds)
   const pinnedIds = [...local.pinnedIds]
   const workspaces: Record<string, unknown>[] = []
+  const environments: Record<string, unknown>[] = []
   for (const remote of remotes) {
     remoteOrderIds.push(...remote.orderIds)
     addArchived(remote.archivedIds)
     pinnedIds.push(...remote.pinnedIds)
     workspaces.push(...remote.workspaces)
+    if (Array.isArray(remote.environments)) environments.push(...remote.environments)
   }
   return {
     order: { type: 'order', workspaceIds: [...remoteOrderIds, ...local.orderIds] },
     archived: { type: 'archived', archivedSessionIds: archived },
     pinned: { type: 'pinned', pinnedSessionIds: pinnedIds },
     workspaces,
+    environments,
   }
 }
 

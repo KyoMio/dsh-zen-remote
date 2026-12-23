@@ -350,8 +350,7 @@ test('UdpStunService binds dual-stack by default, answers IPv4 and IPv6 RFC 5389
     const pubHex = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex');
     const nodeId = crypto.createHash('sha256').update(Buffer.from(pubHex, 'hex')).digest('hex').slice(0, 8);
     const networkId = '0123456789abcdef';
-    const sendJsonProbe = async (destPort) => {
-      const nonce = crypto.randomBytes(8).toString('hex');
+    const sendJsonProbe = async (destPort, nonce) => {
       const timestamp = Date.now();
       const msg = Buffer.from(`zr-stun-probe-v1|${networkId}|${nodeId}|${nonce}|${timestamp}`, 'utf8');
       const signatureHex = sign(null, msg, privateKey).toString('hex');
@@ -371,10 +370,11 @@ test('UdpStunService binds dual-stack by default, answers IPv4 and IPv6 RFC 5389
       });
     };
 
-    const primaryReply = await sendJsonProbe(primaryPort);
+    const roundNonce = crypto.randomBytes(8).toString('hex');
+    const primaryReply = await sendJsonProbe(primaryPort, roundNonce);
     assert.equal(primaryReply.reflexiveIp, '127.0.0.1');
     assert.equal(primaryReply.reflexivePort, v4Port);
-    const altReply = await sendJsonProbe(altPort);
+    const altReply = await sendJsonProbe(altPort, roundNonce);
     assert.equal(altReply.reflexiveIp, '127.0.0.1');
     assert.equal(altReply.reflexivePort, v4Port);
     assert.equal(observed.at(-1)?.reflexiveIp, '127.0.0.1');
