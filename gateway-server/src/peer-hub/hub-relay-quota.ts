@@ -1,3 +1,4 @@
+import type { WebSocket } from 'ws';
 import { DEFAULT_SETTINGS, currentUtcYearMonth } from '../store/types.js';
 import type { GatewayStore } from '../store/types.js';
 import { DEFAULT_ADVANCED_TUNING } from '../store/advanced-tuning.js';
@@ -10,10 +11,27 @@ import {
 import type { PeerRateLimiter } from './rate-limiter.js';
 import type { RelayAdmission, RelayAuthority, RelayResidence } from './relay-authority.js';
 import type { RelayUsageMeter } from './relay-usage-meter.js';
-import { sendJson } from './hub-connections.js';
-import type { ConnState } from './hub-connections.js';
 
 const RELAY_FRAME_TYPE_DATA = 0x03;
+
+export interface RelayQuotaConn {
+  ws: WebSocket;
+  networkId: string;
+  ownerId: string;
+  nodeId: string;
+  state: 'hanging' | 'authorized' | 'paused' | 'closed';
+  deviceRole?: 'owner' | 'member' | null;
+  stunAdmission: symbol;
+  relayAdmission?: RelayAdmission;
+}
+
+function sendJson(ws: WebSocket, payload: Record<string, unknown>): void {
+  if (ws.readyState !== ws.OPEN) return;
+  try {
+    ws.send(JSON.stringify(payload));
+  } catch {
+  }
+}
 
 /**
  * In-memory snapshot of a network owner's effective relay rate and monthly quota.
@@ -46,9 +64,9 @@ export interface HubRelayQuotaDeps {
   now: () => number;
   maxTargetBufferedBytes: number;
   isClosed: () => boolean;
-  getAuthorizedConn: (networkId: string, nodeId: string) => ConnState | undefined;
-  getNetworkConns: (networkId: string) => ReadonlyMap<string, ConnState> | undefined;
-  getAllNetworks: () => ReadonlyMap<string, ReadonlyMap<string, ConnState>>;
+  getAuthorizedConn: (networkId: string, nodeId: string) => RelayQuotaConn | undefined;
+  getNetworkConns: (networkId: string) => ReadonlyMap<string, RelayQuotaConn> | undefined;
+  getAllNetworks: () => ReadonlyMap<string, ReadonlyMap<string, RelayQuotaConn>>;
   getOwnerDisabledEpoch: (ownerId: string) => number;
 }
 
@@ -100,14 +118,14 @@ export class HubRelayQuotaManager {
     this.pendingRelayBytesByOwner.delete(userId);
   }
 
-  relayDirection(conn: ConnState): 'out' | 'in' {
+  relayDirection(conn: RelayQuotaConn): 'out' | 'in' {
     if (conn.deviceRole === 'owner') return 'out';
     if (conn.deviceRole === 'member') return 'in';
     const netOwnerId = this.networkOwnerById.get(conn.networkId) ?? this.ownerQuotaByNetwork.get(conn.networkId)?.ownerId;
     return netOwnerId !== undefined && conn.ownerId === netOwnerId ? 'out' : 'in';
   }
 
-  relayBinary(conn: ConnState | null, buf: Buffer, allowDefer = true): void {
+  relayBinary(conn: RelayQuotaConn | null, buf: Buffer, allowDefer = true): void {
     if (conn === null || conn.state !== 'authorized') return;
     if (conn.ws.readyState !== conn.ws.OPEN) return;
     const header = readRelayHeader(buf);
@@ -168,7 +186,7 @@ export class HubRelayQuotaManager {
   }
 
   authorizeRelayTraffic(opts: {
-    conn: ConnState;
+    conn: RelayQuotaConn;
     networkId: string;
     bytes: number;
     isDataFrame: boolean;
@@ -333,7 +351,7 @@ export class HubRelayQuotaManager {
     return this.monthlyQuotaDroppedByNetwork.get(networkId) ?? 0;
   }
 
-  handleRelayControl(conn: ConnState, admission: RelayAdmission, message: Record<string, unknown>): void {
+  handleRelayControl(conn: RelayQuotaConn, admission: RelayAdmission, message: Record<string, unknown>): void {
     const authority = this.deps.relayAuthority;
     if (authority === undefined) return;
     if (message['type'] === 'relay-catalog') {

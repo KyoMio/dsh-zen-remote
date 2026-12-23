@@ -7500,3 +7500,187 @@ test('SimulatedNat: close() tracks and closes every client socket and rejects cr
   assert.equal(nat.stats.clientSocketsOpen, 0, 'closing an already-closed client or NAT stays idempotent')
   await new Promise((resolve) => s3.close(resolve))
 })
+
+test('createPeerEngine: destructured status() and stop() work as standalone callbacks and stop() is idempotent', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-engine-callback-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const stateFile = path.join(dir, 'state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'callback-node',
+    networkInterfaces: () => ({}),
+    clock: manualClock(1000),
+  })
+
+  const { status, stop } = engine
+  const before = status()
+  assert.equal(before.nodeId, identity.nodeId)
+  assert.equal(before.gatewayState, 'unconfigured')
+
+  stop()
+  stop()
+
+  const after = status()
+  assert.equal(after.nodeId, identity.nodeId)
+  assert.equal(after.gatewayState, 'unconfigured')
+})
+
+test('deterministic stop: cancels pending control-channel reconnect backoff so no further reconnects occur', async (t) => {
+  const gateway = await startFakeWsGateway({ challenge: true })
+  t.after(() => gateway.close())
+  gateway.welcome = authorizedWelcome()
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-stop-reconnect-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const stateFile = path.join(dir, 'state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  const clock = manualClock(1000)
+
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'reconnect-stop-node',
+    networkInterfaces: () => ({}),
+    clock,
+    wsReconnectBaseMs: 200,
+    pathReportMs: 60_000,
+  })
+  t.after(() => engine.stop())
+
+  const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  assert.equal(joined.ok, true)
+  await waitFor(() => engine.status().gatewayState === 'authorized' && gateway.upgradeCount() === 1, 'initial auth')
+
+  // First drop verifies reconnect scheduling fires deterministically on clock advance.
+  gateway.dropCurrentConnection()
+  await waitFor(() => engine.status().gatewayState === 'offline' && clock.pendingCount() > 0, 'first reconnect timer armed')
+  clock.advance(250)
+  await waitFor(() => engine.status().gatewayState === 'authorized' && gateway.upgradeCount() === 2, 'reconnected after backoff')
+
+  // Second drop leaves a reconnect timer pending; stop() must cancel it completely.
+  gateway.dropCurrentConnection()
+  await waitFor(() => engine.status().gatewayState === 'offline' && clock.pendingCount() > 0, 'second reconnect timer armed')
+  const upgradesBeforeStop = gateway.upgradeCount()
+  assert.equal(upgradesBeforeStop, 2)
+
+  engine.stop()
+  assert.equal(clock.pendingCount(), 0, 'stop() must clear pending reconnect timer')
+
+  clock.advance(60_000)
+  await sleep(30)
+  assert.equal(gateway.upgradeCount(), upgradesBeforeStop, 'no further reconnects after stop()')
+})
+
+test('deterministic stop: cancels pending STUN refresh and punch scheduling so no further probes or sends occur', async (t) => {
+  const gateway = await startFakeWsGateway({ challenge: true })
+  t.after(() => gateway.close())
+  const stunSock = dgram.createSocket('udp4')
+  await new Promise((resolve) => stunSock.bind(0, '127.0.0.1', resolve))
+  t.after(() => { try { stunSock.close() } catch {} })
+  const remoteSock = dgram.createSocket('udp4')
+  await new Promise((resolve) => remoteSock.bind(0, '127.0.0.1', resolve))
+  t.after(() => { try { remoteSock.close() } catch {} })
+
+  let stunProbes = 0
+  stunSock.on('message', (msg, rinfo) => {
+    let parsed
+    try { parsed = JSON.parse(msg.toString('utf8')) } catch { return }
+    if (parsed.type !== 'stun-probe') return
+    stunProbes += 1
+    stunSock.send(Buffer.from(JSON.stringify({
+      type: 'stun-reply',
+      nonce: parsed.nonce,
+      reflexiveIp: '203.0.113.10',
+      reflexivePort: rinfo.port,
+      natType: 'full-cone',
+    })), rinfo.port, rinfo.address)
+  })
+
+  let remotePackets = 0
+  remoteSock.on('message', () => { remotePackets += 1 })
+
+  gateway.welcome = authorizedWelcome()
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-stop-stun-punch-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const stateFile = path.join(dir, 'state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  const peerActive = generatePeerIdentity()
+  const peerDelayed = generatePeerIdentity()
+  const clock = manualClock(1000)
+
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'stun-punch-stop-node',
+    networkInterfaces: () => ({}),
+    clock,
+    pathReportMs: 1000,
+    stunKeepFreshMs: 5000,
+    stunProbeTimeoutMs: 200,
+    udpProbe: { primaryPort: stunSock.address().port },
+  })
+  t.after(() => engine.stop())
+
+  const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  assert.equal(joined.ok, true)
+  await waitFor(() => engine.status().gatewayState === 'authorized' && engine.status().stunProbeStatus === 'ok', 'initial stun ok')
+  assert.equal(stunProbes, 1)
+
+  // Advance virtual clock past nextStunRefreshAt (15s floor) to confirm periodic STUN refresh is active.
+  for (let i = 0; i < 16; i += 1) {
+    clock.advance(1000)
+    await sleep(1)
+  }
+  await waitFor(() => stunProbes >= 2, 'periodic STUN refresh fired')
+
+  const remoteEndpoint = `127.0.0.1:${remoteSock.address().port}`
+  // Start an immediate punch (arms punch retry timers) and a delayed punch-coordinate (arms pendingPunchTimers).
+  gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peerActive.nodeId,
+    publicKeyHex: peerActive.publicKeyHex,
+    lanEndpoints: [remoteEndpoint],
+    reflexiveEndpoint: remoteEndpoint,
+    natType: 'full-cone',
+    startAfterMs: 0,
+  })
+  await waitFor(() => remotePackets >= 1, 'initial punch packet sent')
+
+  const delayedTargetAt = clock.now() + 300
+  gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peerDelayed.nodeId,
+    publicKeyHex: peerDelayed.publicKeyHex,
+    lanEndpoints: [remoteEndpoint],
+    reflexiveEndpoint: remoteEndpoint,
+    natType: 'full-cone',
+    startAfterMs: 300,
+  })
+  await waitFor(() => clock.pendingTimes().includes(delayedTargetAt), 'delayed punch-coordinate timer armed')
+  assert.ok(clock.pendingCount() >= 2, 'multiple timers pending before stop()')
+
+  engine.stop()
+  assert.equal(clock.pendingCount(), 0, 'stop() must cancel all STUN, punch, and delayed coordinate timers')
+  await sleep(20)
+  const probesAfterStop = stunProbes
+  const packetsAfterStop = remotePackets
+
+  for (let i = 0; i < 60; i += 1) {
+    clock.advance(1000)
+  }
+  await sleep(30)
+
+  assert.equal(stunProbes, probesAfterStop, 'no further STUN probes after stop()')
+  assert.equal(remotePackets, packetsAfterStop, 'no further scheduled punch sends after stop()')
+  assert.equal(clock.pendingCount(), 0, 'no timers re-armed after advancing clock post-stop')
+})

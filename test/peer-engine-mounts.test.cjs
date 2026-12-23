@@ -16,7 +16,7 @@ function makeTempStateFile() {
     dir,
     stateFile: path.join(dir, 'state.json'),
     cleanup() {
-      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     },
   }
 }
