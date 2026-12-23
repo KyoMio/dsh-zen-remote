@@ -1800,6 +1800,149 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
     }
   });
 
+  test('迟到的旧轮次主口包不会覆盖新轮次槽位或回退 unknown，同轮重传与更新轮次主口更新仍正常工作', async () => {
+    const gw = await startGateway();
+    const socks = [];
+    const mkSock = async () => { const sock = await udpSocket(); socks.push(sock); return sock; };
+    try {
+      const { net, a, wsB } = await setupPair(gw);
+      const { primaryPort, altPort } = gw.udp;
+      const t1 = Date.now() - 3000;
+      const t2 = t1 + 1000;
+      const t3 = t2 + 1000;
+
+      // Round 2 先完成主/辅双口探测 → cone:p2
+      const s2 = await mkSock();
+      const p2 = s2.address().port;
+      udpProbe(s2, primaryPort, a, { networkId: net.id, nonce: '22bb', timestamp: t2 });
+      await udpRecv(s2);
+      assert.equal((await wsJson(wsB)).natType, 'unknown');
+      udpProbe(s2, altPort, a, { networkId: net.id, nonce: '22bb', timestamp: t2 });
+      await udpRecv(s2);
+      const r2Punch = await wsJson(wsB);
+      assert.equal(r2Punch.natType, 'cone');
+      assert.equal(r2Punch.reflexiveEndpoint, `127.0.0.1:${p2}`);
+
+      // Round 1 迟到的主口包（更早 probeAt、旧端口 p1）到达 → 仅回显 stun-reply，不覆盖主口槽位也不发布 unknown
+      const s1 = await mkSock();
+      const p1 = s1.address().port;
+      assert.notEqual(p1, p2);
+      const recordsBeforeStalePrimary = gw.natRecords.length;
+      udpProbe(s1, primaryPort, a, { networkId: net.id, nonce: '11aa', timestamp: t1 });
+      const stalePrimaryReply = await udpRecv(s1);
+      assert.equal(stalePrimaryReply.nonce, '11aa');
+      assert.equal(stalePrimaryReply.reflexivePort, p1);
+      assert.equal(gw.natRecords.length, recordsBeforeStalePrimary, '迟到的旧轮次主口包不得触发发布');
+      await wsPongBarrier(wsB);
+      assert.equal(wsB.__textQueue.length + wsB.__binaryQueue.length, 0, '迟到的旧轮次主口包不得向同伴广播');
+      assert.equal((await getTopology(gw, net.id)).members.find((m) => m.nodeId === a.nodeId).natType, 'cone');
+
+      // Round 2 同轮主口重传仍被允许并维持 cone:p2
+      udpProbe(s2, primaryPort, a, { networkId: net.id, nonce: '22bb', timestamp: t2 });
+      await udpRecv(s2);
+      assert.deepEqual(gw.natRecords.at(-1), {
+        networkId: net.id,
+        nodeId: a.nodeId,
+        natType: 'cone',
+        reflexiveIp: '127.0.0.1',
+        reflexivePort: p2,
+        serverPortRole: 'primary',
+      });
+
+      // Round 3 更新轮次仅主口到达 → 正常更新主口端点并发布 unknown
+      const s3 = await mkSock();
+      const p3 = s3.address().port;
+      assert.notEqual(p3, p2);
+      udpProbe(s3, primaryPort, a, { networkId: net.id, nonce: '33cc', timestamp: t3 });
+      await udpRecv(s3);
+      assert.deepEqual(gw.natRecords.at(-1), {
+        networkId: net.id,
+        nodeId: a.nodeId,
+        natType: 'unknown',
+        reflexiveIp: '127.0.0.1',
+        reflexivePort: p3,
+        serverPortRole: 'primary',
+      });
+      const r3Punch = await wsJson(wsB);
+      assert.equal(r3Punch.natType, 'unknown');
+      assert.equal(r3Punch.reflexiveEndpoint, `127.0.0.1:${p3}`);
+    } finally {
+      for (const sock of socks.splice(0)) sock.close();
+      await gw.close();
+    }
+  });
+
+  test('旧轮次迟到的完整主辅成对探测（正序与逆序）均被忽略且不破坏新轮次槽位', async () => {
+    const gw = await startGateway();
+    const socks = [];
+    const mkSock = async () => { const sock = await udpSocket(); socks.push(sock); return sock; };
+    try {
+      const { net, a, wsB } = await setupPair(gw);
+      const { primaryPort, altPort } = gw.udp;
+      const t0 = Date.now() - 4000;
+      const t1 = t0 + 1000;
+      const t2 = t1 + 1000;
+
+      // Round 2 完成配对 → cone:p2
+      const s2 = await mkSock();
+      const p2 = s2.address().port;
+      udpProbe(s2, primaryPort, a, { networkId: net.id, nonce: 'bb22', timestamp: t2 });
+      await udpRecv(s2);
+      assert.equal((await wsJson(wsB)).natType, 'unknown');
+      udpProbe(s2, altPort, a, { networkId: net.id, nonce: 'bb22', timestamp: t2 });
+      await udpRecv(s2);
+      const r2Punch = await wsJson(wsB);
+      assert.equal(r2Punch.natType, 'cone');
+      assert.equal(r2Punch.reflexiveEndpoint, `127.0.0.1:${p2}`);
+
+      const recordsBeforeLatePairs = gw.natRecords.length;
+
+      // Round 1 迟到的完整一对（先主后辅）→ 均正常回显 stun-reply，但不写槽位也不发布
+      const s1 = await mkSock();
+      udpProbe(s1, primaryPort, a, { networkId: net.id, nonce: 'aa11', timestamp: t1 });
+      assert.equal((await udpRecv(s1)).nonce, 'aa11');
+      udpProbe(s1, altPort, a, { networkId: net.id, nonce: 'aa11', timestamp: t1 });
+      assert.equal((await udpRecv(s1)).nonce, 'aa11');
+
+      // Round 0 迟到的完整一对（先辅后主）→ 同样完全忽略
+      const s0 = await mkSock();
+      udpProbe(s0, altPort, a, { networkId: net.id, nonce: 'aa00', timestamp: t0 });
+      assert.equal((await udpRecv(s0)).nonce, 'aa00');
+      udpProbe(s0, primaryPort, a, { networkId: net.id, nonce: 'aa00', timestamp: t0 });
+      assert.equal((await udpRecv(s0)).nonce, 'aa00');
+
+      assert.equal(gw.natRecords.length, recordsBeforeLatePairs, '旧轮次迟到的完整主辅对不得触发发布');
+      await wsPongBarrier(wsB);
+      assert.equal(wsB.__textQueue.length + wsB.__binaryQueue.length, 0, '旧轮次迟到的完整主辅对不得向同伴广播');
+      assert.equal((await getTopology(gw, net.id)).members.find((m) => m.nodeId === a.nodeId).natType, 'cone');
+
+      // 验证 Round 2 主/辅槽位均未被破坏：同轮重传仍保持 cone:p2
+      udpProbe(s2, primaryPort, a, { networkId: net.id, nonce: 'bb22', timestamp: t2 });
+      await udpRecv(s2);
+      assert.deepEqual(gw.natRecords.at(-1), {
+        networkId: net.id,
+        nodeId: a.nodeId,
+        natType: 'cone',
+        reflexiveIp: '127.0.0.1',
+        reflexivePort: p2,
+        serverPortRole: 'primary',
+      });
+      udpProbe(s2, altPort, a, { networkId: net.id, nonce: 'bb22', timestamp: t2 });
+      await udpRecv(s2);
+      assert.deepEqual(gw.natRecords.at(-1), {
+        networkId: net.id,
+        nodeId: a.nodeId,
+        natType: 'cone',
+        reflexiveIp: '127.0.0.1',
+        reflexivePort: p2,
+        serverPortRole: 'alt',
+      });
+    } finally {
+      for (const sock of socks.splice(0)) sock.close();
+      await gw.close();
+    }
+  });
+
   test('IPv6 JSON stun-probe → ws-hub brackets reflexiveEndpoint and the peer layer parses it', async (t) => {
     const sock = dgram.createSocket({ type: 'udp6', ipv6Only: true });
     t.after(() => {

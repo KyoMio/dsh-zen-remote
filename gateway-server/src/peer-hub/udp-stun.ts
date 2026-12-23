@@ -506,34 +506,18 @@ export class UdpStunService {
         if (!fresh) this.slots.delete(k);
       }
     }
-    if (role === 'alt') {
-      const freshPrimary =
-        entry.primary !== undefined &&
-        entry.primary.admission === admission &&
-        now - entry.primary.at <= this.windowMs
-          ? entry.primary
-          : undefined;
-      const freshAlt =
-        entry.alt !== undefined &&
-        entry.alt.admission === admission &&
-        now - entry.alt.at <= this.windowMs
-          ? entry.alt
-          : undefined;
-      const matchesCurrentPrimary =
-        freshPrimary !== undefined &&
-        freshPrimary.nonce === nonce &&
-        (freshAlt === undefined || freshPrimary.at >= freshAlt.at);
-      const staleAgainstAlt =
-        freshAlt !== undefined &&
-        freshAlt.nonce !== nonce &&
-        probeAt < freshAlt.probeAt;
-      const staleAgainstPrimary =
-        freshPrimary !== undefined &&
-        freshPrimary.nonce !== nonce &&
-        probeAt < freshPrimary.probeAt;
-      if (!matchesCurrentPrimary && (staleAgainstAlt || staleAgainstPrimary)) {
-        return;
-      }
+    const staleAgainstPrimary =
+      entry.primary !== undefined &&
+      entry.primary.admission === admission &&
+      entry.primary.nonce !== nonce &&
+      probeAt < entry.primary.probeAt;
+    const staleAgainstAlt =
+      entry.alt !== undefined &&
+      entry.alt.admission === admission &&
+      entry.alt.nonce !== nonce &&
+      probeAt < entry.alt.probeAt;
+    if (staleAgainstPrimary || staleAgainstAlt) {
+      return;
     }
     entry[role] = { admission, nonce, at: now, probeAt, ip, port };
     this.slots.set(key, entry);
