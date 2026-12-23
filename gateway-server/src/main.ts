@@ -94,6 +94,8 @@ export interface StartGatewayOptions {
   verifyJoinPermit?: VerifyJoinPermit;
   /** Enable the built-in self-hosted wildcard PWA tunnel (default true). */
   builtInPwaTunnel?: boolean;
+  /** Let the OS assign an auxiliary UDP port. By default a configured zero disables it. */
+  ephemeralUdpAltPort?: boolean;
 }
 
 /** 关停墙钟预算缺省值：末批一小批 + 逐层关闭的正常量级，余量给慢盘 */
@@ -272,8 +274,9 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
     });
     const udp = new UdpStunService({
       primaryPort: config.port,
-      // 配置层 `udpAltPort=0 表示关闭辅助口` → 映射成 udp-stun 的 null
-      altPort: config.udpAltPort === 0 ? null : config.udpAltPort,
+      altPort: options.ephemeralUdpAltPort === true
+        ? 0
+        : (config.udpAltPort === 0 ? null : config.udpAltPort),
       admitProbe: (networkId, nodeId, publicKeyHex) => hub.admitStunProbe(networkId, nodeId, publicKeyHex),
       lanEndpointsLookup: (networkId, nodeId) => hub.getLanEndpoints(networkId, nodeId),
       onNatDetected: (record) => hub.applyNatObservation(record),
