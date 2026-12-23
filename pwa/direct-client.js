@@ -31,6 +31,8 @@
   var restartAttempt = 0
   var consecutiveIceFailures = 0
   var ICE_RELAY_FALLBACK_THRESHOLD = 1
+  var ICE_RELAY_MAX_CONSECUTIVE_ATTEMPTS = 2
+  var ICE_POLICY_CYCLE_LENGTH = ICE_RELAY_FALLBACK_THRESHOLD + ICE_RELAY_MAX_CONSECUTIVE_ATTEMPTS
   var connecting = false
   var connectToken = 0
   var directDisabled = false
@@ -665,9 +667,15 @@
     })
   }
 
+  function selectIceTransportPolicy(turnConfigured) {
+    if (!turnConfigured) return 'all'
+    var cyclePos = consecutiveIceFailures % ICE_POLICY_CYCLE_LENGTH
+    return cyclePos >= ICE_RELAY_FALLBACK_THRESHOLD ? 'relay' : 'all'
+  }
+
   function startDirectPeer(iceServers, stuns) {
     var turnConfigured = hasTurnIceServer(iceServers)
-    var iceTransportPolicy = (turnConfigured && consecutiveIceFailures >= ICE_RELAY_FALLBACK_THRESHOLD) ? 'relay' : 'all'
+    var iceTransportPolicy = selectIceTransportPolicy(turnConfigured)
     stats.turnConfigured = turnConfigured
     stats.lastGatherHasRelay = false
     stats.iceTransportPolicy = iceTransportPolicy

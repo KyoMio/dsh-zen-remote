@@ -5679,5 +5679,40 @@ test('direct-client.js: switches to iceTransportPolicy relay after ICE failure w
     assert.equal(client.pcConfigs.length, 2)
     assert.equal(client.pcConfigs[1].iceTransportPolicy, 'all', 'STUN-only must never switch to relay policy')
   }
-})
 
+  // 4. Repeated ICE failures bound consecutive relay-only attempts and periodically restore 'all'
+  //    (all -> relay -> relay -> all -> relay -> relay -> all) so unreachable TURN cannot lock out direct/STUN recovery.
+  {
+    const client = await bootReconnectClient(turnIce)
+    const expectedPolicies = ['all', 'relay', 'relay', 'all', 'relay', 'relay', 'all']
+    const backoffDelays = [1000, 2000, 4000, 8000, 16000, 16000]
+
+    for (let i = 0; i < expectedPolicies.length; i += 1) {
+      assert.equal(client.pcConfigs.length, i + 1)
+      assert.equal(
+        client.pcConfigs[i].iceTransportPolicy,
+        expectedPolicies[i],
+        `attempt ${i + 1} must use iceTransportPolicy=${expectedPolicies[i]}`,
+      )
+      assert.equal(client.stats().iceTransportPolicy, expectedPolicies[i])
+
+      if (i === expectedPolicies.length - 1) break
+      if (i === 1) {
+        // Trigger ice-connect-timeout (8000ms) on the first relay attempt.
+        await client.advance(8000)
+      } else if (i === 2) {
+        client.peers[i].connectionState = 'failed'
+        client.peers[i].onconnectionstatechange()
+      } else {
+        client.peers[i].iceConnectionState = 'failed'
+        client.peers[i].oniceconnectionstatechange()
+      }
+      await client.advance(backoffDelays[i])
+    }
+
+    assert.deepEqual(
+      client.pcConfigs.map((cfg) => cfg.iceTransportPolicy),
+      expectedPolicies,
+    )
+  }
+})
