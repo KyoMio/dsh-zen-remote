@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode, TouchEvent as ReactTouchEvent } from 'react'
 import type { PropsLocale, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-client-ui-slots'
 import {
@@ -20,10 +20,10 @@ import {
 import { NS } from './locales.ts'
 import { markPwaAuthLost } from './pwa-auth-lost.ts'
 import { GO_HOME_EVENT, readSavedWorkspaceTitle, writeSavedWorkspaceTitle } from './nav-store.ts'
-import { hasLayer, popLayer, pushLayer } from './history-nav.ts'
+import { SESSION_LAYER, hasLayer, popLayer, pushLayer } from './history-nav.ts'
 import { isVirtual } from '../virtual-id.ts'
 
-const SESSION_LAYER = 'session'
+const PWA_INSTALL_LAYER = 'pwa-install-sheet'
 import type { createNavStore } from './nav-store.ts'
 import type { MobileNavKey } from './locales.ts'
 import { dotState } from './session-dot.ts'
@@ -1153,10 +1153,30 @@ export function MobileHome({
     now: Date.now(),
     manualOpen: installGuideOpen,
   })
-  const dismissPwaInstall = (): void => {
+  const closePwaInstallState = useCallback((): void => {
     setInstallGuideOpen(false)
     setInstallSnoozedUntil(writePwaInstallSnooze(Date.now(), typeof localStorage !== 'undefined' ? localStorage : null))
-  }
+  }, [])
+  const dismissPwaInstall = useCallback((): void => {
+    if (hasLayer(PWA_INSTALL_LAYER)) {
+      popLayer(PWA_INSTALL_LAYER)
+      return
+    }
+    closePwaInstallState()
+  }, [closePwaInstallState])
+  useEffect(() => {
+    if (showPwaInstallGuide && !hasLayer(SESSION_LAYER) && !isPwaAuthLost()) {
+      pushLayer({
+        id: PWA_INSTALL_LAYER,
+        close: closePwaInstallState,
+        isBusy: () => document.querySelector('[data-mobile-nav="pwa-install-sheet"]')?.getAttribute('aria-busy') === 'true',
+      })
+      return
+    }
+    if (view === 'home' && hasLayer(PWA_INSTALL_LAYER) && !hasLayer(SESSION_LAYER)) {
+      popLayer(PWA_INSTALL_LAYER)
+    }
+  }, [showPwaInstallGuide, view, closePwaInstallState])
 
   useFocusTrap(homeSheetRef, {
     active: phone && sheet !== null,

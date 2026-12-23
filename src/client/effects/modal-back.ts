@@ -55,6 +55,7 @@ export function installModalBack(ctx: ClientContext): void {
             tracked.delete(el)
             if (el.isConnected) escapeTo(el)
           },
+          isBusy: () => el.getAttribute('aria-busy') === 'true',
         })
       }
 
