@@ -129,7 +129,8 @@ server {
         proxy_set_header Connection $connection_upgrade;
 
         # 网关靠这两个头识别真实客户端和协议，缺了它们配对/推送都会出问题
-        proxy_set_header Host $host;
+        # 保留公开主机名和非默认端口，供 HTTP 和 WebSocket 核对来源。
+        proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
 
@@ -339,7 +340,7 @@ sudo cloudflared service install      # 通了再装成常驻服务
 | `/lan-gate/pair` | POST | 生成一个新的一次性配对码（10 分钟有效）。**码与角色绑定** | `role`（可选）：`desktop-client` 生成桌面应用端码；缺省/无法解析时为 Web 应用端码。响应带 `role` |
 | `/lan-gate/status` | GET | 查看运行状态、当前配对码、已配对设备列表（每台带 `role`） | 无 |
 | `/lan-gate/action` | POST | 管理设备与托管登录审批 | `action`: `set-role` / `set-kind` / `set-push` / `rename` / `revoke` / `revoke-all` / `approve-hosted` / `reject-hosted` / `set-hosted-auto-approve`（以及仅限本机直连、不经 `src/admin-routes.ts` 转发的 `new-code`）；`id`: 设备 id（`revoke-all` / `set-hosted-auto-approve` 不需要，`approve-hosted` / `reject-hosted` 接受 `pendingId` 或 `id`）；`set-role` 需 `role`（`web`/`desktop-client`，改成 `desktop-client` 时推送订阅一并删除）；`set-kind` 需 `kind`（`phone`/`desktop`/`auto`）；`set-push` 与 `set-hosted-auto-approve` 需 `enabled`（布尔）；`rename` 需 `name`（`approve-hosted` 可选传 `name`） |
-| `/pwa/push/send` | POST | 给所有已订阅设备发一条推送 | `title`、`body`（纯文字，不含对话内容）；可选 `tag`（通知分组/去重标签，默认 `dsh-agent-done`）、`url`（点击通知跳转的同源相对路径，默认 `/`）与 `sessionId`（目标会话 ID，供点击通知按会话路由；`url` 与 `sessionId` 也可放在 `data` 对象内） |
+| `/pwa/push/send` | POST | 给所有已订阅设备发一条推送 | `title`、`body`（由调用方提供的纯文字）；可选 `tag`（通知分组/去重标签，默认 `dsh-agent-done`）、`url`（点击通知跳转的同源相对路径，默认 `/`）与 `sessionId`（目标会话 ID，供点击通知按会话路由；`url` 与 `sessionId` 也可放在 `data` 对象内） |
 
 配对兑换入口是仅有的对外开放例外，靠码本身（一次性、10 分钟过期）和失败锁定（连续 5 次错码锁该 IP 15 分钟）防护，不需要本机身份，两个通道各认各的角色：
 
@@ -557,9 +558,9 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 
 - VAPID 密钥对首次启动时自动生成，存在 `~/.dsh/lan-gate-state.json` 里（目录可用 `DSH_HOME` 环境变量改），公钥通过注入脚本下发给页面。
 - 订阅接口 `/pwa/push/subscribe` 要求带有效的设备令牌 Cookie（也就是必须先配对成功），每台设备最多一条订阅，全局最多 20 条，防止陌生人往你服务器塞订阅、也防止借这个接口对外发请求。
-- 推送内容只有标题和一句简短正文（比如「DSH 任务完成」），**不携带任何对话内容**——走的是标准 Web Push（VAPID 签名 + aes128gcm 端到端加密），推送服务商（Google / Apple / Mozilla）只能看到密文，只有用户自己的浏览器在本地解密并显示明文。
+- 自动通知**默认不含对话正文**。开启 `pushSessionName` 会附带会话名称，开启 `pushSummary` 可能显示问题或回合摘要。手动调用和模型工具可以指定通知文字。Web Push 使用 VAPID 签名和 aes128gcm 端到端加密，浏览器解密后，系统可能在锁屏和通知中心展示内容。
 - 设备被吊销时，它的推送订阅一并删除；推送目标返回 404/410（订阅已失效）时网关会自动清掉这条订阅。Service Worker 侧还会监听 `pushsubscriptionchange` 自动使用缓存的 VAPID 公钥续订并重新上报 `/pwa/push/subscribe`（若设备已被吊销返回 401/403 则自动退订并触发 `dsh-pwa-auth-lost` 清理），页面侧通过 `dsh-pwa-vapid` 消息将最新 VAPID 公钥同步给 SW；点击通知（`notificationclick`）时若携带 `sessionId` 会聚焦已有窗口并投递会话路由消息（无窗口时按 `url` 打开对应会话）。
-- 手机浏览器要求页面必须是 HTTPS 才会注册 Service Worker，所以推送和离线能力都依赖第 2 步配好的反代——反代没配好之前，这两项在真机上都不会生效。iOS 与 iPadOS 13+（含桌面模式 UA 为 `Macintosh` 且 `maxTouchPoints > 1` 的 iPad）均需先「添加到主屏幕」以独立 PWA 打开，系统才会授予 Web Push 权限。
+- 手机上的推送和离线功能需要第 2 步配置的 HTTPS。自 [iOS 和 iPadOS 16.4](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/) 起，先「添加到主屏幕」，再从图标打开 Web App 并授权推送。插件通过 `Macintosh` 和 `maxTouchPoints > 1` 识别使用桌面 UA 的 iPad。设备识别无法判断系统是否支持推送。
 - 「什么时候推」由可选宿主插件 `dsh-push.mjs` 决定：它监听 DSH 事件总线并调用本机 `/pwa/push/send`。分两条腿。**事件腿（默认开、必推）**：某个工具在等你授权（会话事件 `approval/asked` 在 5 秒内未等到配对的 `approval/decided`，默认 `5000` ms，可用 `DSH_PUSH_APPROVAL_GRACE_MS` 调整），或者模型调了 `ask_user_question` 在等你回答（会话事件 `tool/call`）——这两类不受去抖压制，子代理里发生的也照推。**回合结束（默认关）**：想要「干完活就响一下」的老行为，设 `DSH_PUSH_TURN_END=1`（1.0.3 之前这是默认行为，现在改成了要显式打开）；打开之后只有顶层会话会推，子代理跑完永远不推。算哪些事件仍由 `DSH_PUSH_EVENTS`（逗号分隔）配置，默认 `agent/turn-stopping`——官方文档定义的「回合即将关闭」检查点；DSH 版本不同导致事件名对不上时用它覆盖。`DSH_PUSH_DEBOUNCE_MS`（默认 15000）控制两条通知的最小间隔。想让通知带上这回合的结果摘要？设 `DSH_PUSH_SUMMARY=1`，正文会换成本回合的**最终文本回复**（只取 `text` 内容块，思考过程不会漏出来；整回合没说话就退回「最后执行了 <工具名>」；截 120 字）——推送 payload 本身是 aes128gcm 端到端加密的，Google/Apple 的推送服务器只见密文，剩下的暴露面是你自己的锁屏和通知中心（两大系统都支持「锁屏隐藏通知内容」，介意就开）。不装它也可以自己在任何脚本里 `curl -X POST http://127.0.0.1:3088/pwa/push/send -H 'Content-Type: application/json' -d '{"title":"DSH 任务完成"}'` 手动触发。
 - 「模型主动推送」由同一个 `dsh-push.mjs` 额外注册一个模型工具 `push_notify`（`title` 必填、`body` 可选），走的是同一条 `/pwa/push/send` 加密发送通道。工具描述里同时写清了**该调**和**不该调**的场景（只写前者会变成每回合都调），同一段文字还通过 `ctx.systemPrompt` 作为会话上下文再强化一遍，两处共用同一个常量、不会各改各的。宿主装了工具注册服务（`ctx.tools`）且没关闭时才会出现；`lan-gate.config.json` 的 `pushTool: false`（或环境变量 `DSH_PUSH_TOOL=0`）可以整体关掉。宿主侧限流独立于上面的自动推送：同一会话 60 秒内最多发 1 条，全部会话合计每小时最多 20 条，超出直接跳过（不发送、不算错误），避免模型高频调用把你手机刷成消息轰炸；发出去之后它会把去抖时钟拨到当下，所以紧跟其后的自动推送会被压掉。
 

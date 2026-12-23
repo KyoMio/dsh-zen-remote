@@ -370,7 +370,7 @@ DSH `0.3.0-rc.1` 移除了实验性消息回溯。只有仍提供 `rewind` 服�
 
 ### `dsh-better-sidebar` 兼容说明
 
-`dsh-zen-remote` 内置针对 **`dsh-better-sidebar`** 的专用适配器（`src/adapters/dsh-better-sidebar/`，兼容 `0.33.x` 与 `0.34.x` 版本），并通过接口表面摘要（wire-surface SHA-256）自动匹配，接口不变的补丁更新无需等待 `zen-remote` 发版即可直接适配：
+`dsh-zen-remote` 内置针对 **`dsh-better-sidebar`** 的专用适配器（`src/adapters/dsh-better-sidebar/`，兼容 `0.25.0` 至 `0.36.0` 共 17 个版本），并通过接口表面摘要（wire-surface SHA-256）自动匹配，接口不变的补丁更新无需等待 `zen-remote` 发版即可直接适配：
 
 - **远程可用能力**：`/sidebar/api/*`（文件树、编辑器、Git 提交图与历史、任务面板、旁聊）、`selection.translate` 选区翻译、`/sidebar/file`、`/sidebar/sidechat-image`、`/sidebar/archive`、`/sidebar/upload`、`/sidebar/write`、`/sidebar/html` 预览，以及相应版本提供的 WebSocket 流（`/sidebar/ws/agent-opens`、`/sidebar/ws/fs-watch` 和按帧改写会话 ID 的 `/sidebar/ws/sidechat`）。 从 `0.34.0-alpha.4` 起，旁聊改用 DSH 自带接口，无需转发插件的旁聊路由。
 - **安全边界**：归类为整机数据（该适配器默认**开启**，包括文件读写和 Git 操作。仅向可信设备共享，可在「高级选项 → 插件桥」关闭，显式设置优先）；服务端钩子自动剥离客户端传入的 `cwd`，强制按已校验的会话 ID 解析目录；远程会话中禁止 `open.external` 与按工作区寻址的 `clues.*` 线索库路由；静态资源 `/sidebar/bundle` 留在本机加载。
@@ -425,9 +425,9 @@ DSH `0.3.0-rc.1` 移除了实验性消息回溯。只有仍提供 `rewind` 服�
   </picture>
 </p>
 
-- **移动端 PWA 界面与单次缓存秒开**：会话列表主屏 + 独立会话页两级页面栈（左缘右滑返回、安卓返回手势接管、内联统一启动页、800ms 短竞态非阻塞 SWR 启动与 12 秒慢加载重试态、跨 DSH 重启按内容哈希复用插件/分片缓存与活跃会话「发现新版本 / 刷新」提示条）。支持自动发现主屏全局面板 chips、顶栏齿轮直达设置与独立安装指南按钮、远程工作区胶囊与呼吸状态圆点、底部重排 composer（模型搜索弹层自动钉在软键盘上方）与附件上传、会话信息卡（六格统计含 `tok/s`、导出日志、重命名、Fork、归档、一键导出 PNG 分享长图、远程访问开关）。在手机浏览器访问网关首页时提供 7 类场景「添加到主屏幕」引导（在微信/QQ/飞书/钉钉/小红书/抖音/微博等应用内浏览器中展示防吞码提示页而不消耗一次性链接，支持一键复制与「继续在浏览器中使用」）。
+- **移动端 PWA 界面与单次缓存秒开**：会话列表主屏 + 独立会话页两级页面栈（左缘右滑返回、安卓返回手势接管、内联统一启动页、800ms 短竞态非阻塞 SWR 启动与 12 秒慢加载重试态、跨 DSH 重启按内容哈希复用插件/分片缓存与活跃会话「发现新版本 / 刷新」提示条）。支持自动发现主屏全局面板 chips、顶栏齿轮直达设置与独立安装指南按钮、远程工作区胶囊与呼吸状态圆点、底部重排 composer（模型搜索弹层自动钉在软键盘上方）与附件上传、会话信息卡（六格统计含 `tok/s`、导出日志、重命名、Fork、归档、一键导出 PNG 分享长图、远程访问开关）。在手机浏览器访问网关首页时提供 7 类场景「添加到主屏幕」引导（支持 iOS 与 iPadOS 13+ 设备识别；在微信/QQ/飞书/钉钉/小红书/抖音/微博/Facebook/Instagram/Line 及通用 Android WebView 等应用内浏览器中展示防吞码提示页而不消耗一次性链接，支持一键复制与「继续在浏览器中使用」）。
 - **免公网 IP 手机扫码直登（`peer` 模式，官方网关 / 自建泛域名网关通用）**：在 DSH 或自建网关控制台「设备详情 → 手机快速访问」生成一次性扫码登录二维码或 `?grant=` 预授权链接，手机无需公网 IP、每机端口映射或每机自配反代即可打开；建连后优先尝试 WebRTC 点对点直连，直连受限或 DSH 自身监听 HTTPS 时走网关加密隧道，iOS 添加到主屏幕后 7 天内打开登录即可自动承接并长期保持登录状态，并支持关闭「允许同账号免确认直登」改为桌面端手动审批。若需完全不搭任何外部网关、只对单台主力机开启手机访问，可切为独立的 `host` 模式。
-- **锁屏推送通知** *（载荷全程 `aes128gcm` 端到端加密；`vapidSubject` 默认为 `mailto:support@zen-remote.com` 并自动关联 OAuth 邮箱，iOS 锁屏推送开箱可用；设置页提供状态徽标，不可用时保留前台应用内提醒；可通过 `pushEnabled` 一键总开关停用，按单台已配对设备独立暂停或恢复通知，或开启 `pushSessionName` 在正文首行显示 `来源会话：<会话名>`）*：
+- **锁屏推送通知** *（载荷全程 `aes128gcm` 端到端加密；`vapidSubject` 默认为 `mailto:support@zen-remote.com` 并自动关联 OAuth 邮箱，iOS 锁屏推送开箱可用；设置页提供状态徽标，不可用时保留前台应用内提醒；点击通知后按清洗后的安全路径直达对应会话路由；可通过 `pushEnabled` 一键总开关停用，按单台已配对设备独立暂停或恢复通知，或开启 `pushSessionName` 在正文首行显示 `来源会话：<会话名>`）*：
   1. **系统自动触发（`pushEnabled` 开启时恒开，不受最小间隔压制）**：
      - **工具等待授权**：超过 `DSH_PUSH_APPROVAL_GRACE_MS`（默认 5 秒，留给自动审批插件先处理）仍未决时推送「DSH 等你授权」。
      - **模型提问等待回答（`ask_user_question`）**：推送「DSH 等你回答」。
@@ -476,7 +476,7 @@ DSH `0.3.0-rc.1` 移除了实验性消息回溯。只有仍提供 `rewind` 服�
 | `keyboardLiftRatio` / `keyboardLiftMaxPx` / `keyboardSafetyPadPx` | `0.42` / `400` / `15` | 软键盘高度不可见环境下的输入框抬升校准参数 |
 | `maxUploadBytes` | `20 MiB` | 手机端输入框单次附件上传大小上限（与中继二进制上传上限 `500 MiB` 相互独立） |
 
-历史环境变量（优先级高于插件行）：`LAN_GATE_PORT`、`LAN_GATE_HOST`、`LAN_GATE_TARGET_PORT`、`LAN_GATE_RATE_LIMIT`、`LAN_GATE_TRUSTED_PROXIES`、`LAN_GATE_VAPID_SUBJECT`、`LAN_GATE_LANG`、`LAN_GATE_LOG_LEVEL`、`LAN_GATE_MAX_SERVERS`、`LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT`、`DSH_PUSH_ENABLED`、`DSH_PUSH_SESSION_NAME`、`DSH_PUSH_TURN_END`、`DSH_PUSH_EVENTS`、`DSH_PUSH_DEBOUNCE_MS`、`DSH_PUSH_SUMMARY`、`DSH_PUSH_TOOL`、`DSH_PUSH_LANG`、`DSH_PUSH_APPROVAL_GRACE_MS`，以及遥测与官方配对源控制变量 `ZR_TELEMETRY`、`DO_NOT_TRACK`、`ZR_OFFICIAL_PAIRING_ORIGIN`。
+历史环境变量（优先级高于插件行）：`LAN_GATE_PORT`、`LAN_GATE_HOST`、`LAN_GATE_TARGET_HOST`、`LAN_GATE_TARGET_PORT`、`LAN_GATE_TARGET_PROTOCOL`（`LAN_GATE_TARGET_HOST` 与 `LAN_GATE_TARGET_PROTOCOL` 未显式设置时自动从宿主 `webServer` 探测，支持回环 HTTPS 上游）、`LAN_GATE_RATE_LIMIT`、`LAN_GATE_TRUSTED_PROXIES`、`LAN_GATE_VAPID_SUBJECT`、`LAN_GATE_LANG`、`LAN_GATE_LOG_LEVEL`、`LAN_GATE_MAX_SERVERS`、`LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT`、`DSH_PUSH_ENABLED`、`DSH_PUSH_SESSION_NAME`、`DSH_PUSH_TURN_END`、`DSH_PUSH_EVENTS`、`DSH_PUSH_DEBOUNCE_MS`、`DSH_PUSH_SUMMARY`、`DSH_PUSH_TOOL`、`DSH_PUSH_LANG`、`DSH_PUSH_APPROVAL_GRACE_MS`，以及遥测与官方配对源控制变量 `ZR_TELEMETRY`、`DO_NOT_TRACK`、`ZR_OFFICIAL_PAIRING_ORIGIN`。
 
 </details>
 
@@ -529,10 +529,11 @@ DSH `0.3.0-rc.1` 移除了实验性消息回溯。只有仍提供 `rewind` 服�
 欢迎从源码构建、运行测试或提交修复。PR 默认提交到 **`main`** 分支，完整开发流程、Issue 与 PR 规范请见 [贡献指南（`CONTRIBUTING.md`）](CONTRIBUTING.md#中文贡献指南)。
 
 ```sh
-pnpm install   # 安装依赖（运行完整测试集需 Node >= 24）
-pnpm build     # 编译 lib/（不入 Git，npm 发包时自动构建）
-pnpm verify    # 类型检查 + 产物与注释门禁
-pnpm test      # 全量单测 + 文档版本一致性检查
+pnpm install      # 安装依赖（运行完整测试集需 Node >= 24）
+pnpm build        # 编译 lib/（不入 Git，npm 发包时自动构建）
+pnpm verify       # 类型检查 + 产物与注释门禁
+pnpm test         # 全量单测 + 文档版本一致性检查
+pnpm test:pwa-ui  # Playwright 移动端/PWA/桌面 UI 契约校验（scripts/verify-pwa-ui.mjs）
 ```
 
 如改动了 `gateway-server/`，请一并执行 `pnpm --dir gateway-server install && pnpm --dir gateway-server verify && pnpm --dir gateway-server build && pnpm --dir gateway-server test`。项目工程约束与模块索引见 [`AGENTS.md`](AGENTS.md) 与 [`docs/codebase-map.md`](docs/codebase-map.md)。
