@@ -4,6 +4,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
+import { loadClientModules } from './helpers/client-bundle-harness.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
@@ -536,24 +537,9 @@ function createClientEnvironment(t, fetchImpl) {
 }
 
 function loadClientBundleModules(runtime, entries, environment) {
-  const bundle = fs.readFileSync(path.join(ROOT, 'lib/client.js'), 'utf8')
-  const marker = '__modules["client/index.js"](__localRequire, module, module.exports);'
-  assert.ok(
-    bundle.includes(marker),
-    'lib/client.js is missing its module entry; run `pnpm build` before this test',
-  )
-  const expression = `({${Object.entries(entries)
-    .map(([name, spec]) => {
-      const [id, exportName] = Array.isArray(spec) ? spec : [spec, null]
-      const localId = id.startsWith('./') ? id : `./${id}`
-      const local = `__localRequire(${JSON.stringify(localId)})`
-      return `${JSON.stringify(name)}: ${exportName === null ? local : `${local}[${JSON.stringify(exportName)}]`}`
-    })
-    .join(', ')}})`
-  const patched = bundle.replace(marker, `return ${expression};`)
   const primitive = (name) => (props) => runtime.jsxRuntime.jsx('div', { ...props, 'data-primitive': name })
   const primitiveCache = new Map()
-  const stubs = {
+  return loadClientModules(entries, {
     react: runtime.react,
     'react/jsx-runtime': runtime.jsxRuntime,
     '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, {
@@ -563,16 +549,7 @@ function loadClientBundleModules(runtime, entries, environment) {
         return primitiveCache.get(key)
       },
     }),
-  }
-  let mod
-  environment.window.__ModuleLoader__ = {
-    load(registration) {
-      mod = registration.factory((id) => stubs[id] ?? {})
-    },
-  }
-  const evaluate = new Function('window', patched)
-  evaluate(environment.window)
-  return mod
+  }, environment.window)
 }
 
 function jsonResponse(body, status = 200) {
