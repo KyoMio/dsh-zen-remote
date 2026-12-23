@@ -5467,3 +5467,61 @@ test('HostedDirectBridge observability: handshake/disconnect timeouts and onIceS
   assert.ok(logs.every((l) => !l.includes('raw-untrusted-value')), 'untrusted ICE state must be sanitized')
   assert.deepEqual(telemetry, ['webrtc_ice_failed'], 'ICE failed + PC failed must emit exactly one telemetry event')
 })
+
+test('HostedDirectBridge telemetry dedup: onIceStateChange(failed) before answer-timeout emits one terminal event while keeping counters', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.after(() => t.mock.timers.reset())
+  const telemetry = []
+  const harness = createMockNdcHarness()
+  const BasePeerConnection = harness.ndc.PeerConnection
+  let failIceDuringOffer = false
+  harness.ndc.PeerConnection = class extends BasePeerConnection {
+    setRemoteDescription() {
+      // Never produce a local answer so handleSignal hits answer-timeout.
+      if (failIceDuringOffer) {
+        queueMicrotask(() => {
+          if (!this.closed) this.emitIceState('failed')
+        })
+      }
+    }
+  }
+
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => 3080,
+    gatherTimeoutMs: 120,
+    answerTimeoutMs: 120,
+    loadNdc: async () => harness.ndc,
+    onTelemetryError: (ev) => telemetry.push(ev.errorCode),
+  })
+  t.after(() => bridge.close())
+
+  // 1. ICE fails before any answer is produced, then gather times out -> answer-timeout.
+  //    Per-stage counters both increment, but only the first terminal telemetry event fires.
+  failIceDuringOffer = true
+  const pending1 = bridge.handleSignal({ deviceId: 'dev-ice-then-timeout', offerSdp: 'v=0' })
+  await flushMicrotasks()
+  t.mock.timers.tick(130)
+  const res1 = await pending1
+  assert.equal(res1.ok, false)
+  assert.equal(res1.reason, 'answer-timeout')
+  assert.equal(bridge.stats().iceFailed, 1)
+  assert.equal(bridge.stats().gatherTimeouts, 1)
+  assert.equal(bridge.stats().signalFailures['answer-timeout'], 1)
+  assert.deepEqual(telemetry, ['webrtc_ice_failed'], 'onIceStateChange(failed) followed by answer-timeout must emit only one terminal telemetry event')
+  telemetry.length = 0
+
+  // 2. Normal answer-timeout without prior ICE failure still emits webrtc_ice_timeout.
+  failIceDuringOffer = false
+  const pending2 = bridge.handleSignal({ deviceId: 'dev-plain-timeout', offerSdp: 'v=0' })
+  await flushMicrotasks()
+  t.mock.timers.tick(130)
+  const res2 = await pending2
+  assert.equal(res2.ok, false)
+  assert.equal(res2.reason, 'answer-timeout')
+  assert.equal(bridge.stats().iceFailed, 1)
+  assert.equal(bridge.stats().gatherTimeouts, 2)
+  assert.equal(bridge.stats().signalFailures['answer-timeout'], 2)
+  assert.deepEqual(telemetry, ['webrtc_ice_timeout'], 'standalone answer-timeout must still emit webrtc_ice_timeout')
+})
+

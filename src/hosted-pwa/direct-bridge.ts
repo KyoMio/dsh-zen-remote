@@ -1104,7 +1104,7 @@ export class HostedDirectBridge {
       }
     }
     if (answerSdp === null) {
-      this.#recordSignalFailure('answer-timeout')
+      this.#recordSignalFailure('answer-timeout', !session.telemetryEmitted && !session.closedCleanly)
       this.#closeSession(sessionId)
       return { ok: false, reason: 'answer-timeout' }
     }
