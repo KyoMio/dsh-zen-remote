@@ -4927,15 +4927,20 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
   )
   assert.equal(stunListener.packets.length, stunBeforeLoss + 1, 'exactly one STUN probe for N simultaneous losses')
 
+  const waitAllPeersDirectBothSides = async (readyBefore, label) => {
+    await waitFor(
+      () => directReadyCount() >= readyBefore + PEER_COUNT
+        && peerEntries.every((peer) => peer.manager.peerState(identityA.nodeId)?.state === 'direct'),
+      label,
+      5000,
+    )
+  }
+
   // Second outage inside the 2.5s cooldown (t=4100 vs last probe at t=2000) must stay silent.
   for (const peer of peerEntries) peer.gate.dropAll = false
   const readyBeforeSecond = directReadyCount()
   clock.advance(100)
-  await waitFor(
-    () => directReadyCount() >= readyBeforeSecond + PEER_COUNT,
-    'all 12 peers re-established direct at t=2100',
-    5000,
-  )
+  await waitAllPeersDirectBothSides(readyBeforeSecond, 'all 12 peers re-established direct at t=2100')
   for (const peer of peerEntries) peer.gate.dropAll = true
   const lostBeforeSecond = directLostCount()
   const stunBeforeSecondLoss = stunListener.packets.length
@@ -4949,11 +4954,7 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
   for (const peer of peerEntries) peer.gate.dropAll = false
   const readyBeforeThird = directReadyCount()
   clock.advance(100)
-  await waitFor(
-    () => directReadyCount() >= readyBeforeThird + PEER_COUNT,
-    'all 12 peers re-established direct at t=4200',
-    5000,
-  )
+  await waitAllPeersDirectBothSides(readyBeforeThird, 'all 12 peers re-established direct at t=4200')
   clock.advance(300)
   for (const peer of peerEntries) peer.gate.dropAll = true
   const lostBeforeThird = directLostCount()
