@@ -4815,9 +4815,23 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
   const peerEntries = []
   for (let i = 0; i < PEER_COUNT; i++) {
     const sock = await openUdp()
-    const gate = makeGate(sock)
-    gate.dropFirstPing = false
-    gate.pongDelayMs = 0
+    const baseGate = makeGate(sock)
+    baseGate.dropFirstPing = false
+    baseGate.pongDelayMs = 0
+    // Make dropAll bidirectional for this outage test so engine keepalive PINGs
+    // cannot keep a peer direct while the engine has already dropped to idle.
+    const gate = {
+      ...baseGate,
+      get dropAll() { return baseGate.dropAll },
+      set dropAll(value) { baseGate.dropAll = value },
+      on(event, listener) {
+        if (event !== 'message') return baseGate.on(event, listener)
+        return baseGate.on('message', (buf, rinfo) => {
+          if (baseGate.dropAll) return
+          listener(buf, rinfo)
+        })
+      },
+    }
     const identity = generatePeerIdentity()
     const manager = new PeerPunchManager({
       networkId: NET_ID,
@@ -4826,8 +4840,8 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
       clock,
       keepAliveMs,
       keepAliveLostFrames: 1,
-      reprobeInitialDelaysMs: [100, 200],
-      reprobeIntervalMs: 400,
+      reprobeInitialDelaysMs: [60_000, 60_000],
+      reprobeIntervalMs: 60_000,
       fastConfirmDelayMs: 0,
       enableIpv6: false,
     })
@@ -4858,6 +4872,9 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
     stunProbeTimeoutMs: 120,
     directMaxRttMs: () => 0,
     punch: {
+      punchIntervalMs: 10,
+      punchRounds: 10,
+      punchWindowMs: 500,
       keepAliveMs,
       keepAliveLostFrames: 1,
       reprobeInitialDelaysMs: [100, 200],
@@ -4907,11 +4924,39 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
   stunListener.replyNonce(stunListener.packets[0].parsed.nonce)
   await waitFor(() => engineSocket.listenerCount('message') === 1, 'initial STUN probe settled')
   const baselineMessages = engineSocket.listenerCount('message')
-  const directReadyCount = () => logs.filter((line) => line.includes('direct ready')).length
+  const directPeers = new Set()
+  const syncDirectPeersFromLogs = () => {
+    directPeers.clear()
+    for (const line of logs) {
+      const readyMatch = line.match(/peer engine: direct ready ([0-9a-f]+)/)
+      if (readyMatch) directPeers.add(readyMatch[1])
+      const lostMatch = line.match(/peer engine: direct lost ([0-9a-f]+)/)
+      if (lostMatch) directPeers.delete(lostMatch[1])
+    }
+    return directPeers.size
+  }
   const directLostCount = () => logs.filter((line) => line.includes('direct lost')).length
+  const waitAllPeersDirectBothSides = async (label) => {
+    const allDirect = () => syncDirectPeersFromLogs() === PEER_COUNT
+      && peerEntries.every((peer) => peer.manager.peerState(identityA.nodeId)?.state === 'direct')
+    const deadline = Date.now() + 5000
+    let retries = 0
+    let lastNudgeAt = Date.now()
+    while (Date.now() < deadline) {
+      if (allDirect()) return
+      await sleep(5)
+      if (!allDirect() && retries < 8 && Date.now() - lastNudgeAt >= 50) {
+        retries += 1
+        lastNudgeAt = Date.now()
+        clock.advance(10)
+      }
+    }
+    assert.ok(allDirect(), `${label} within 5000ms`)
+  }
 
   // All 12 direct sessions lose keepalive in the same synchronous clock advance.
   for (const peer of peerEntries) peer.gate.dropAll = true
+  await sleep(15)
   const stunBeforeLoss = stunListener.packets.length
   clock.advance(keepAliveMs)
   assert.equal(directLostCount(), PEER_COUNT, 'all 12 peers reported direct loss in one tick')
@@ -4927,36 +4972,28 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
   )
   assert.equal(stunListener.packets.length, stunBeforeLoss + 1, 'exactly one STUN probe for N simultaneous losses')
 
-  const waitAllPeersDirectBothSides = async (readyBefore, label) => {
-    await waitFor(
-      () => directReadyCount() >= readyBefore + PEER_COUNT
-        && peerEntries.every((peer) => peer.manager.peerState(identityA.nodeId)?.state === 'direct'),
-      label,
-      5000,
-    )
-  }
-
-  // Second outage inside the 2.5s cooldown (t=4100 vs last probe at t=2000) must stay silent.
+  // Second outage inside the 2.5s cooldown (loss < t=4500 vs last probe at t=2000) must stay silent.
   for (const peer of peerEntries) peer.gate.dropAll = false
-  const readyBeforeSecond = directReadyCount()
   clock.advance(100)
-  await waitAllPeersDirectBothSides(readyBeforeSecond, 'all 12 peers re-established direct at t=2100')
+  await waitAllPeersDirectBothSides('all 12 peers re-established direct at t=2100')
   for (const peer of peerEntries) peer.gate.dropAll = true
+  await sleep(15)
   const lostBeforeSecond = directLostCount()
   const stunBeforeSecondLoss = stunListener.packets.length
   clock.advance(keepAliveMs)
+  assert.ok(clock.now() < 4_500, `second outage at t=${clock.now()} must stay inside 2500ms cooldown`)
   assert.ok(directLostCount() >= lostBeforeSecond + PEER_COUNT, 'all 12 peers lost direct again inside cooldown')
   assert.equal(engineSocket.listenerCount('message'), baselineMessages, 'cooldown suppresses STUN probe')
   await new Promise((resolve) => setImmediate(resolve))
   assert.equal(stunListener.packets.length, stunBeforeSecondLoss, 'no STUN probe during cooldown')
 
-  // Re-establish at t=4200, let the 2.5s cooldown expire at t=4500, then lose direct at t=6200.
+  // Re-establish, let the 2.5s cooldown expire past t=4500, then lose direct again.
   for (const peer of peerEntries) peer.gate.dropAll = false
-  const readyBeforeThird = directReadyCount()
   clock.advance(100)
-  await waitAllPeersDirectBothSides(readyBeforeThird, 'all 12 peers re-established direct at t=4200')
-  clock.advance(300)
+  await waitAllPeersDirectBothSides('all 12 peers re-established direct at t=4200')
+  if (clock.now() < 4_500) clock.advance(4_500 - clock.now())
   for (const peer of peerEntries) peer.gate.dropAll = true
+  await sleep(15)
   const lostBeforeThird = directLostCount()
   const stunBeforeThirdLoss = stunListener.packets.length
   clock.advance(keepAliveMs)
