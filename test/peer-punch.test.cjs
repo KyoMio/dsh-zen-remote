@@ -779,6 +779,79 @@ for (const trigger of ['close', 'error']) {
   })
 }
 
+test('probeStunNatType ignores non-fatal socket errors on the reused socket and still completes NAT classification', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.after(() => t.mock.timers.reset())
+  const socket = new FakeStunSocket()
+  const probe = probeStunNatType({
+    primaryHost: '127.0.0.1',
+    primaryPort: 40000,
+    altPort: 40001,
+    networkId: NET_ID,
+    identity: PROBE_IDENTITY,
+    socket,
+    timeoutMs: 1500,
+  })
+  assert.equal(socket.sent.length, 2)
+  const nonce = JSON.parse(socket.sent[0].bytes.toString('utf8')).nonce
+
+  // Routine ICMP errors from concurrent hole-punch probes on the shared socket
+  // (plus errors without a code) must not abort the STUN probe.
+  socket.emit('error', Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }))
+  socket.emit('error', Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' }))
+  socket.emit('error', new Error('transient error without code'))
+
+  socket.emit(
+    'message',
+    Buffer.from(JSON.stringify({
+      type: 'stun-reply',
+      nonce,
+      reflexiveIp: '203.0.113.10',
+      reflexivePort: 51234,
+    })),
+    { address: '127.0.0.1', port: 40000 },
+  )
+  socket.emit(
+    'message',
+    Buffer.from(JSON.stringify({
+      type: 'stun-reply',
+      nonce,
+      reflexiveIp: '203.0.113.10',
+      reflexivePort: 51234,
+    })),
+    { address: '127.0.0.1', port: 40001 },
+  )
+
+  const result = await probe
+  assert.deepEqual(result, { reflexiveEndpoint: '203.0.113.10:51234', natType: 'cone' })
+  assert.equal(socket.listenerCount('error'), 0, 'error listener detached after probe settles')
+})
+
+test('probeStunNatType aborts immediately on fatal ENETUNREACH socket error after ignoring non-fatal errors', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.after(() => t.mock.timers.reset())
+  const socket = new FakeStunSocket()
+  const probe = probeStunNatType({
+    primaryHost: '127.0.0.1',
+    primaryPort: 40000,
+    altPort: 40001,
+    networkId: NET_ID,
+    identity: PROBE_IDENTITY,
+    socket,
+    timeoutMs: 1500,
+  })
+  assert.equal(socket.sent.length, 2)
+  socket.emit('error', Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }))
+  socket.emit('error', Object.assign(new Error('network unreachable'), { code: 'ENETUNREACH' }))
+
+  const result = await probe
+  assert.deepEqual(result, { reflexiveEndpoint: null, natType: 'unknown', transportError: true })
+  t.mock.timers.tick(5_000)
+  await Promise.resolve()
+  assert.equal(socket.sent.length, 2, 'fatal error clears retry timer and never resends')
+  assert.equal(socket.listenerCount('error'), 0, 'error listener detached after fatal abort')
+})
+
 test('probeStunNatType catches a dead-socket retry send instead of throwing from the timer', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   t.after(() => t.mock.timers.reset())

@@ -584,7 +584,7 @@ export async function probeStunNatType(options: {
   let listenersDetached = false
   let onMessageRef: ((buf: Buffer, rinfo: { address: string; port: number }) => void) | null = null
   let onSocketCloseRef: (() => void) | null = null
-  let onSocketErrorRef: (() => void) | null = null
+  let onSocketErrorRef: ((err?: NodeJS.ErrnoException) => void) | null = null
   let onSignalAbortRef: (() => void) | null = null
   const detachListeners = (): void => {
     if (listenersDetached) return
@@ -633,7 +633,11 @@ export async function probeStunNatType(options: {
     }
   }
   const onSocketClose = (): void => { transportFailed = true; abort() }
-  const onSocketError = (): void => { transportFailed = true; abort() }
+  const onSocketError = (err?: NodeJS.ErrnoException): void => {
+    if (!isFatalUdpSocketErrorCode(err?.code)) return
+    transportFailed = true
+    abort()
+  }
   const onSignalAbort = (): void => { abort() }
   onMessageRef = onMessage
   onSocketCloseRef = onSocketClose
