@@ -158,14 +158,22 @@ describe('TlsManager 校验、权限、路径越权与原子落盘（GT-1）', (
     );
   });
 
-  test('目录外 symlink 逃逸被 TLS_INVALID_FILENAME 拦截且不出现在扫描列表', async () => {
+  test('目录外 symlink 逃逸被 TLS_INVALID_FILENAME 拦截且不出现在扫描列表', async (t) => {
     const certDir = makeCertDir('symlink');
     const outsideDir = makeCertDir('outside');
     const shared = getTestTlsPair();
     const outCert = path.join(outsideDir, 'outside.pem');
     fs.writeFileSync(outCert, shared.cert);
     fs.writeFileSync(path.join(certDir, 'privkey.pem'), shared.key);
-    fs.symlinkSync(outCert, path.join(certDir, 'escape.pem'));
+    try {
+      fs.symlinkSync(outCert, path.join(certDir, 'escape.pem'));
+    } catch (err) {
+      if (IS_WIN && err?.code === 'EPERM') {
+        t.skip('file symlinks are not permitted on this Windows host');
+        return;
+      }
+      throw err;
+    }
 
     const mgr = new TlsManager({ certDir });
     const scan = await mgr.scanDirectory();
