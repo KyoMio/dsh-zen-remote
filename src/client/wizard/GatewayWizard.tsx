@@ -19,6 +19,7 @@ import type { ReactNode } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useFocusTrap } from '../a11y/useFocusTrap.ts'
+import { useVisibilityClock, useVisibilityPolling } from '../visibility-polling.ts'
 import { FormField } from '../FormField.tsx'
 import { RadioGroup, TabList, TabPanel, useRovingList } from '../a11y/roving.tsx'
 import { REMOTE_STATUS_ROUTE } from '../../client-data/remote-status.ts'
@@ -1060,23 +1061,25 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   // routes, because a peer's lower PWA section renders the gateway /
   // ingress / device facts from exactly those; the host wizard +
   // admin routes otherwise.
-  useEffect(() => {
-    if (effectiveClient) {
-      void loadClientStatus()
-      const handle = setInterval(() => { void loadClientStatus() }, 5000)
-      return () => clearInterval(handle)
-    }
-    if (effectivePeer) {
-      // Paired browsers get the aggregate from the admin poll below.
-      if (viaGateway) return
-      void loadPeerStatus()
-      const handle = setInterval(() => { void loadPeerStatus() }, 5000)
-      return () => clearInterval(handle)
-    }
-    void loadHostStatus()
-    const handle = setInterval(() => { void loadHostStatus() }, 5000)
-    return () => clearInterval(handle)
-  }, [effectiveClient, effectivePeer, viaGateway, loadClientStatus, loadPeerStatus, loadHostStatus])
+  const checkingPeerResult = modalOpen && step === 'verify' && wizardRole === 'peer'
+  const pollActivePeerHosted = effectivePeer || (modalOpen && wizardRole === 'peer' && (peerStep > 0 || step === 'verify'))
+  const peerStatusPollActive = (!effectiveClient && effectivePeer && !viaGateway) || checkingPeerResult
+  const peerStatusIntervalMs = checkingPeerResult ? 2000 : 5000
+  const hostStatusPollActive = (!effectiveClient && !effectivePeer) || pollActivePeerHosted
+  const hostStatusIntervalMs = pollActivePeerHosted && hostedStatus?.enabled === true ? 2500 : 5000
+
+  useVisibilityPolling(loadClientStatus, 5000, {
+    enabled: effectiveClient,
+    immediate: true,
+  })
+  useVisibilityPolling(loadPeerStatus, peerStatusIntervalMs, {
+    enabled: peerStatusPollActive,
+    immediate: true,
+  })
+  useVisibilityPolling(loadHostStatus, hostStatusIntervalMs, {
+    enabled: hostStatusPollActive,
+    immediate: true,
+  })
 
   const runDeviceAction = async (payload: Record<string, unknown>): Promise<void> => {
     setDeviceBusy(true)
@@ -1333,26 +1336,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
   }, [verifyPollActive, verifySession])
 
-  useEffect(() => {
-    const pollActivePeerHosted = effectivePeer || (modalOpen && wizardRole === 'peer' && (peerStep > 0 || step === 'verify'))
-    if (!pollActivePeerHosted) return
-    void loadHostStatus()
-    const intervalMs = hostedStatus?.enabled === true ? 2500 : 5000
-    const handle = setInterval(() => { void loadHostStatus() }, intervalMs)
-    return () => clearInterval(handle)
-  }, [effectivePeer, modalOpen, wizardRole, peerStep, step, hostedStatus?.enabled, loadHostStatus])
-
   const hasActiveCountdown = (webPairRequested && visiblePairing !== null)
     || (desktopPairing !== undefined && desktopPairing.expiresAt > now)
     || (hostedTicketModal !== null && hostedTicketModal.expiresAt > now)
     || (hostedWebPair !== null && hostedWebPair.expiresAt > now)
     || (hostedStatus?.pendingApprovals?.length ?? 0) > 0
     || clientView?.nextRetryAt !== undefined
-  useEffect(() => {
-    if (!hasActiveCountdown) return
-    const handle = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(handle)
-  }, [hasActiveCountdown])
+  useVisibilityClock(setNow, 1000, { enabled: hasActiveCountdown })
 
   const probeAccessUrl = useCallback(async (urlToProbe: string): Promise<void> => {
     if (urlToProbe === '') return
@@ -1654,13 +1644,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     return t('wizard.desktop.addressFallback', { port: String(port) })
   }, [path, serverUrl, readiness, wizardStatus, t])
 
-  const checkingPeerResult = modalOpen && step === 'verify' && wizardRole === 'peer'
-  useEffect(() => {
-    if (!checkingPeerResult) return
-    const handle = setInterval(() => { void loadPeerStatus() }, 2000)
-    return () => clearInterval(handle)
-  }, [checkingPeerResult, loadPeerStatus])
-
   const copyDesktopInfo = async (): Promise<void> => {
     if (desktopPairing === undefined) return
     const text = t('wizard.desktop.copiedText', { address: resolvedHostEndpoint, code: desktopPairing.code })
@@ -1814,20 +1797,22 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     } catch {
     }
   }
-  useEffect(() => {
-    if (step !== 'verify' || !caddyPath) return
-    const beat = (): Promise<void> => pollIngressState(WIZARD_CADDY_STATUS_ROUTE, setCaddyState)
-    void beat()
-    const handle = setInterval(() => { void beat() }, 3000)
-    return () => clearInterval(handle)
-  }, [step, caddyPath])
-  useEffect(() => {
-    if (step !== 'verify' || !tunnelPath) return
-    const beat = (): Promise<void> => pollIngressState(WIZARD_TUNNEL_STATUS_ROUTE, setTunnelState)
-    void beat()
-    const handle = setInterval(() => { void beat() }, 3000)
-    return () => clearInterval(handle)
-  }, [step, tunnelPath])
+  const pollCaddyState = useCallback(
+    (): Promise<void> => pollIngressState(WIZARD_CADDY_STATUS_ROUTE, setCaddyState),
+    [],
+  )
+  const pollTunnelState = useCallback(
+    (): Promise<void> => pollIngressState(WIZARD_TUNNEL_STATUS_ROUTE, setTunnelState),
+    [],
+  )
+  useVisibilityPolling(pollCaddyState, 3000, {
+    enabled: step === 'verify' && caddyPath,
+    immediate: true,
+  })
+  useVisibilityPolling(pollTunnelState, 3000, {
+    enabled: step === 'verify' && tunnelPath,
+    immediate: true,
+  })
 
   const startCaddy = async (): Promise<void> => {
     setCaddyStartError(undefined)

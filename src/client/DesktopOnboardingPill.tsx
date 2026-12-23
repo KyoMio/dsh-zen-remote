@@ -22,6 +22,7 @@ import {
 } from '../client-data/settings-form.ts'
 import { isPwaGatewayContext } from './pwa-install-guide.ts'
 import { getFocusableElements } from './a11y/useFocusTrap.ts'
+import { isDocumentVisible, useSingleFlight, useVisibilityPolling } from './visibility-polling.ts'
 import { NS } from './locales.ts'
 
 export const DESKTOP_ONBOARDING_CSS = `
@@ -371,24 +372,7 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
     }
   }, [viaGateway, isDesktopViewport])
 
-  useEffect(() => {
-    if (viaGateway || !isDesktopViewport) return
-    void loadSnapshot()
-    const interval = setInterval(() => { void loadSnapshot() }, 15_000)
-    const onRefresh = (): void => { void loadSnapshot() }
-    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('focus', onRefresh)
-      window.addEventListener(ONBOARDING_REFRESH_EVENT, onRefresh)
-    }
-    return () => {
-      clearInterval(interval)
-      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('focus', onRefresh)
-        window.removeEventListener(ONBOARDING_REFRESH_EVENT, onRefresh)
-      }
-      if (retryTimerRef.current !== undefined) clearTimeout(retryTimerRef.current)
-    }
-  }, [viaGateway, isDesktopViewport, loadSnapshot])
+  const runSnapshot = useSingleFlight(loadSnapshot)
 
   const state = deriveDesktopOnboardingState({
     viaGateway,
@@ -403,6 +387,44 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
     firstRunSnoozed,
     migrationSnoozed,
   })
+
+  const pollingActive = !viaGateway && isDesktopViewport && !(snapshot.loaded && state.kind === 'hidden')
+  useVisibilityPolling(runSnapshot, 15_000, {
+    enabled: pollingActive,
+    immediate: true,
+  })
+
+  useEffect(() => {
+    if (!pollingActive) return
+    const onFocus = (): void => {
+      if (isDocumentVisible()) void runSnapshot()
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('focus', onFocus)
+    }
+    return () => {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('focus', onFocus)
+      }
+    }
+  }, [pollingActive, runSnapshot])
+
+  useEffect(() => {
+    if (viaGateway || !isDesktopViewport) return
+    const onRefresh = (): void => { void runSnapshot() }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener(ONBOARDING_REFRESH_EVENT, onRefresh)
+    }
+    return () => {
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener(ONBOARDING_REFRESH_EVENT, onRefresh)
+      }
+    }
+  }, [viaGateway, isDesktopViewport, runSnapshot])
+
+  useEffect(() => () => {
+    if (retryTimerRef.current !== undefined) clearTimeout(retryTimerRef.current)
+  }, [])
 
   const updatePopoverAnchor = useCallback((): void => {
     if (typeof window === 'undefined' || pillRef.current === null) return

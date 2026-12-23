@@ -4,6 +4,7 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import { Button, SettingsForm, SettingsValueField, Switch } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SettingsFormLabels } from '@deepseek-ai/dsh-client-ui-primitives'
 import { useFocusTrap } from '../a11y/useFocusTrap.ts'
+import { useVisibilityClock, useVisibilityPolling } from '../visibility-polling.ts'
 import { FormField } from '../FormField.tsx'
 import { notifyClientConfigChanged } from '../client-config.ts'
 import {
@@ -455,9 +456,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [entryActionFailed, setEntryActionFailed] = useState(false)
   const pairCodeRef = useRef<HTMLInputElement | null>(null)
 
-  const loadStatus = useCallback(() => {
+  const loadStatus = useCallback((): Promise<void> => {
     const ticket = statusGate.next()
-    fetch(ADMIN_STATUS_ROUTE)
+    return fetch(ADMIN_STATUS_ROUTE)
       .then((res) => {
         if (!res.ok) return Promise.reject(new StatusError(res.status))
         return res.json() as Promise<AdminStatusBody>
@@ -485,9 +486,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
       })
   }, [statusGate])
 
-  const loadClientStatus = useCallback(() => {
+  const loadClientStatus = useCallback((): Promise<void> => {
     const ticket = clientGate.next()
-    fetch(CLIENT_STATUS_ROUTE)
+    return fetch(CLIENT_STATUS_ROUTE)
       .then((res) => {
         if (!res.ok) return Promise.reject(new StatusError(res.status))
         return res.json() as Promise<ClientStatusBody>
@@ -631,9 +632,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     setVersionDismissTick((n) => n + 1)
   }
   const peerStatusTicket = useMemo(createLatestGate, [])
-  const loadPeerStatus = useCallback(() => {
+  const loadPeerStatus = useCallback((): Promise<void> => {
     const ticket = peerStatusTicket.next()
-    fetch(CLIENT_PEER_STATUS_ROUTE)
+    return fetch(CLIENT_PEER_STATUS_ROUTE)
       .then((res) => {
         if (!res.ok) return Promise.reject(new StatusError(res.status))
         return res.json() as Promise<PeerStatusView>
@@ -644,12 +645,10 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
       })
       .catch(() => {})
   }, [peerStatusTicket])
-  useEffect(() => {
-    if (!peerRole) return
-    loadPeerStatus()
-    const timer = window.setInterval(() => { loadPeerStatus() }, 5000)
-    return () => { window.clearInterval(timer) }
-  }, [peerRole, loadPeerStatus])
+  useVisibilityPolling(loadPeerStatus, 5000, {
+    enabled: peerRole,
+    immediate: true,
+  })
 
   const hostedMatchesPeer = !peerRole
     || hostedGateway?.networkId === undefined
@@ -817,11 +816,10 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   }, [statusPoll, loadClientStatus, loadStatus])
 
   const clientConnected = clientView?.state === 'connected'
-  useEffect(() => {
-    if (!clientConnected) return
-    const timer = window.setInterval(() => { loadClientStatus() }, 15_000)
-    return () => { window.clearInterval(timer) }
-  }, [clientConnected, loadClientStatus])
+  useVisibilityPolling(loadClientStatus, 15_000, {
+    enabled: clientConnected,
+    immediate: false,
+  })
 
   const scopeStatus = form.scopeStatus
   const roleKnown = config.rowRoleKnown()
@@ -859,17 +857,14 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     || (freshPairing !== null && freshPairing.expiresAt > now)
   const hasPendingHosted = (hostedGateway?.pendingApprovals?.length ?? 0) > 0
   const hasActiveHostedTicket = activeHostedTicketBox !== null
-  useEffect(() => {
-    if (!pairingShown && !clientCountingDown && !hasPendingHosted && !hasActiveHostedTicket) return
-    const timer = window.setInterval(() => { setNow(Date.now()) }, 1000)
-    return () => { window.clearInterval(timer) }
-  }, [pairingShown, clientCountingDown, hasPendingHosted, hasActiveHostedTicket])
+  useVisibilityClock(setNow, 1000, {
+    enabled: pairingShown || clientCountingDown || hasPendingHosted || hasActiveHostedTicket,
+  })
 
-  useEffect(() => {
-    if (statusPoll !== 'admin' || hostedGateway?.enabled !== true) return
-    const timer = window.setInterval(() => { loadStatus() }, 2500)
-    return () => { window.clearInterval(timer) }
-  }, [statusPoll, hostedGateway?.enabled, loadStatus])
+  useVisibilityPolling(loadStatus, 2500, {
+    enabled: statusPoll === 'admin' && hostedGateway?.enabled === true,
+    immediate: false,
+  })
 
   const loadTelemetryPreview = useCallback(async (): Promise<TelemetryPreviewBody | null> => {
     try {
