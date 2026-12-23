@@ -48,9 +48,8 @@ docker run -d --name zr-gateway \
   kyomio/zen-remote-gateway:latest
 ```
 
-- `-e ZR_GATEWAY_PUBLIC_URL`：按实际对外访问地址填写（走外部 HTTPS 反代 443 时填 `https://zr.example.com`；走网关自带 19393 原生 TLS 时填 `https://zr.example.com:19393`；若先局域网测试或打算之后在控制台热修改，也可省略此变量）。
-
-- 端口：`19393/tcp`（Web 控制台 + WebSocket，可直接内置 HTTPS/WSS）、`19393/udp`（STUN 主口）、`19394/udp`（STUN 辅口）。**TCP 与 UDP 分别映射**。主 UDP 口用于反射地址发现，辅口用于补充 NAT 分类；缺辅口时分类可能为未知，仍会尝试直连并以中转兜底。节点读取网关欢迎消息中的实际绑定探测端口，改端口时需同时调整配置、映射与防火墙；TCP 反代不代替 UDP 转发。
+- `-e ZR_GATEWAY_PUBLIC_URL`：按实际对外访问地址填写（走外部 HTTPS 反代 443 时填 `https://zr.example.com`；走网关自带 19393 原生 TLS 时填 `https://zr.example.com:19393`；若先局域网测试或打算之后在控制台热修改，也可省略此变量）。手机 PWA 设备链接严格从该配置源站（或内置 TLS 留空时回退至当前监听端口）与泛域名派生，不随来访请求头漂移；走反向代理或端口转发时务必显式填写外部 HTTPS 地址。
+- 端口：`19393/tcp`（Web 控制台 + WebSocket，可直接内置 HTTPS/WSS）、`19393/udp`（STUN 主口）、`19394/udp`（STUN 辅口）。**TCP 与 UDP 分别映射**。主 UDP 口用于反射地址发现，辅口用于补充 NAT 分类；缺辅口时分类可能为未知，仍会尝试直连并以中转兜底。未显式指定监听主机时，UDP STUN 默认以双栈 `::`（`udp6`、`ipv6Only: false`）同时监听 IPv6 与 IPv4 探测，并在系统不支持 IPv6 时自动回退到 `0.0.0.0`（`udp4`）；中转控制面同样接受 IPv4 与 IPv6 反射地址。节点读取网关欢迎消息中的实际绑定探测端口，改端口或部署双栈环境时需同步放行并对齐配置、映射与 IPv4/IPv6 防火墙规则；TCP 反代不代替 UDP 转发。
 - 数据卷与证书目录：镜像以非 root 用户（`zr`，`uid=100:gid=101`）运行，数据目录固定为 `/data`，证书目录固定为 `/certs`。推荐使用命名卷 `-v zr-gateway-data:/data`（Docker 首挂自动继承镜像内 `zr:zr` 属主）；若在 Linux 宿主机改用目录挂载（`-v $(pwd)/data:/data`），请先执行 `mkdir -p ./data && sudo chown 100:101 ./data`。升级镜像时保留该卷或目录即可，SQLite 库与自动生成的 `master.key`（权限 `0600`）都在里面。
 - **证书挂载权限说明（`-v $(pwd)/certs:/certs`）**：
   - 若需要通过管理面板「上传 / 粘贴 PEM 证书」或在线保存写入 `fullchain.pem` / `privkey.pem`，宿主机证书目录同样需让容器用户可写：`mkdir -p ./certs && sudo chown 100:101 ./certs`；
@@ -94,12 +93,12 @@ node --experimental-sqlite dist/main.js
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `ZR_GATEWAY_PORT` | `19393` | 主端口（1–65535）：TCP 承载 Web 控制台与 `/peer/v1/ws` WebSocket，同端口号的 UDP 承载 STUN 主口 |
-| `ZR_GATEWAY_UDP_ALT_PORT` | 主端口 + 1（即 `19394`） | 辅助 UDP 口（1–65535）：用于对端 NAT 类型探测；设 `0` 关闭（关闭后打洞成功率下降，不推荐） |
+| `ZR_GATEWAY_PORT` | `19393` | 主端口（1–65535）：TCP 承载 Web 控制台与 `/peer/v1/ws` WebSocket，同端口号的 UDP 承载 STUN 主口（未指定监听主机时默认以双栈 `::`、`ipv6Only: false` 同时监听 IPv6 与 IPv4 探测，IPv6 不可用时自动回退至 `0.0.0.0`；中转控制面同时接受 IPv4 与 IPv6 反射地址） |
+| `ZR_GATEWAY_UDP_ALT_PORT` | 主端口 + 1（即 `19394`） | 辅助 UDP 口（1–65535）：用于对端 NAT 类型探测（同样默认双栈 `::` / `ipv6Only: false` 监听并在 IPv6 不可用时自动回退至 `0.0.0.0`）；设 `0` 关闭（关闭后打洞成功率下降，不推荐） |
 | `ZR_GATEWAY_PUBLIC_URL` | （空） | 反向代理后的对外 URL（不带末尾斜杠，如 `https://zr.example.com`）；设置后邀请链接用这个域名拼接。不设则用本机地址 |
 | `ZR_GATEWAY_PWA_BASE_DOMAIN` | （空） | 可选的手机 PWA 泛域名基础域（如 `zr.example.com` 或 `example.com`）；空库或首次初始化该键时自动写入并启用隧道 |
 | `ZR_GATEWAY_PUBLIC_STUN_HOST` | （空） | 可选的公网 STUN 主机名或 IP，用于生成托管 PWA 下发的 `stun:` 地址；显式配置优先于推导出的 `consoleHost`。控制台经 TCP 反向代理或 CDN 暴露、无法转发 UDP 时配置此项 |
-| `ZR_GATEWAY_ICE_SERVERS` | （空） | 可选的静态 ICE/TURN 服务器 JSON 数组（如 `[{"urls":"turns:turn.example.com:5349?transport=tcp","username":"...","credential":"..."}]`），随托管 PWA 分配下发并仅经 `/pwa/direct/ice` 交付给 PWA 客户端。含 `turn:`/`turns:` URL 的条目必须同时提供 `username` 与 `credential`，仅含 `stun:`/`stuns:` 的条目不得携带凭据。配置非空时网关会把自身 STUN 地址前置合并进下发的 `iceServers` |
+| `ZR_GATEWAY_ICE_SERVERS` | （空） | 可选的静态 ICE/TURN 服务器 JSON 数组（如 `[{"urls":"turns:turn.example.com:5349?transport=tcp","username":"...","credential":"..."}]`），随托管 PWA 分配下发并仅经 `/pwa/direct/ice` 交付给 PWA 客户端。含 `turn:`/`turns:` URL 的条目必须同时提供 `username` 与 `credential`，仅含 `stun:`/`stuns:` 的条目不得携带凭据。启动校验限制数组最多 **16** 条、单条 `urls` 最多 **8** 个 URL，且序列化后 UTF-8 字节数不超过 **16384** 字节（任一超限即启动失败）。当网关前置自身 STUN 地址合并进下发的 `iceServers` 时，仅保留前 **15** 条静态条目；配置满 16 条且未包含全部网关 STUN 地址时，第 16 条会被静默截断 |
 | `ZR_GATEWAY_DATA_DIR` | `./data` | 数据目录：SQLite 库与 `0600` 权限的 `master.key`。Docker 镜像里固定为 `/data` |
 | `ZR_GATEWAY_CERT_DIR` | `./certs`（Docker 内固定为 `/certs`） | TLS 证书目录：存放 `fullchain.pem` / `privkey.pem` 或其他可选证书文件，管理面板上传与宿主机续期共用 |
 | `ZR_GATEWAY_DATABASE_URL` | （空） | PostgreSQL 连接串；未设则使用内置 SQLite（WAL 模式）。小规模部署用默认 SQLite 即可 |
@@ -124,7 +123,7 @@ node --experimental-sqlite dist/main.js
 
 网络 `maxPeers` 包含本机。节点默认最多挂载 `maxPeers - 1` 个远端，本机显式 `maxServers` 还能进一步限制挂载。已授权、暂停、身份异常成员占席位；待审批、已吊销不占。缩容不踢已有挂载，但限制新加入或新增挂载；扩容后补位。修改“新网络默认席位”不批量改动已有网络。
 
-每个网络还有一个「**直连延迟上限**」（`peerDirectMaxRttMs`，控制台网络详情里编辑，0–10000 毫秒整数，默认 300，0 = 不限制）：节点实测的直连 RTT 持续超过它就走网关中转，低延迟样本连中两次再升回直连。该值由网关随入网欢迎与网络更新广播实时下发，改完即刻生效，无需节点重新入网；节点端没有各自的本地设置，全网始终用同一个值。
+每个网络还有一个「**直连延迟上限**」（`peerDirectMaxRttMs`，控制台网络详情里编辑，0–10000 毫秒整数，默认 300，0 = 不限制）：节点实测的直连 RTT 持续超过它就走网关中转，仅在连续两次采样均 `≤ 0.7×` 上限时才升回直连。该值由网关随入网欢迎与网络更新广播实时下发，改完即刻生效，无需节点重新入网；节点端没有各自的本地设置，全网始终用同一个值。
 
 控制台将本地身份阻断显示为“已阻断”，未知延迟为 `—`，实测零延迟才是 `0 ms`。拓扑概览、设备列表与设备详情统一按**双向直连**判定连接态：仅当双方链路均报直连时才显示直连与延迟区间；单侧直连而对侧报中转或尚未上报时统一显示「经网关中转」（延迟 `—`），无中转连接时不再同时显示「正在中转」。速率以 5 秒窗口统计，`KB/s` 表示 1024 字节/秒；历史 API 字段中的 `Kbps` 后缀保留，但不表示千比特/秒。当前网络顶栏跟随 SSE；管理页可见时每 3 秒刷新在线数和速率，慢请求不重叠，隐藏或离开时取消轮询。其他未订阅网络不保证实时。
 
