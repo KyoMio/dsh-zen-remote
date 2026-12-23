@@ -9,7 +9,7 @@ import { Socket } from 'node:net'
 import { PassThrough } from 'node:stream'
 import type { RelayClient } from '../relay-client.js'
 import type { BridgeStatus, NormalizedBridgeRoute } from '../plugin-bridge.js'
-import { routeLocatorOf, routeMaxBodyOf, routeMethodsOf, routePrefixOf } from '../plugin-bridge.js'
+import { routeLocatorOf, routeMaxBodyOf, routeMethodsOf, routePrefixOf, routeUpgradesOf } from '../plugin-bridge.js'
 import type { AdapterIdHit, NormalizedAdapterRoute } from '../plugin-adapter-core.js'
 import { MAX_ADAPTER_RESPONSE_BUFFER_BYTES } from '../plugin-adapter-core.js'
 import { fromVirtual, isVirtual, toVirtual } from '../virtual-id.js'
@@ -249,8 +249,8 @@ export function bridgeRouteAsAdapterRoute(route: NormalizedBridgeRoute): Normali
     methods: routeMethodsOf(route),
     locator: routeLocatorOf(route),
     maxBody: routeMaxBodyOf(route),
-    stream: false,
-    upgrade: false,
+    stream: route.stream,
+    upgrade: routeUpgradesOf(route),
     local: false,
   }
 }

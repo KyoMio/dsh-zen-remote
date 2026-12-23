@@ -164,18 +164,13 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
       ? { auth: route.auth }
       : {}
     const originalResource = resourceOf(route)
-    if (originalResource !== undefined) {
-      return {
-        ...(isRecord(route) ? route : {}),
-        path: pathname,
-        ...authProp,
-        resource: wrapResourceSurrogate(ctx, (orig) => buildSurrogate(orig), originalResource),
-      }
-    }
     return {
+      kind: 'exact',
       path: pathname,
       ...authProp,
-      handler: buildSurrogate(handlerOf(route)),
+      ...(originalResource !== undefined
+        ? { resource: wrapResourceSurrogate(ctx, (orig) => buildSurrogate(orig), originalResource) }
+        : { handler: buildSurrogate(handlerOf(route)) }),
     }
   }
 

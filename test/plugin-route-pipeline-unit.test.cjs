@@ -8,17 +8,21 @@ const { pathToFileURL } = require('node:url')
 
 const HTTP_PIPELINE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'plugin-route-intercept', 'http-pipeline.js')).href
 const WS_PIPELINE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'plugin-route-intercept', 'ws-pipeline.js')).href
+const INTERCEPT_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'plugin-route-intercept.js')).href
 const BRIDGE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'plugin-bridge.js')).href
+const ADAPTER_CORE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'plugin-adapter-core.js')).href
 const VIRTUAL_ID_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'virtual-id.js')).href
 
 async function loadModules() {
-  const [httpPipe, wsPipe, bridge, virtualId] = await Promise.all([
+  const [httpPipe, wsPipe, intercept, bridge, adapterCore, virtualId] = await Promise.all([
     import(HTTP_PIPELINE_URL),
     import(WS_PIPELINE_URL),
+    import(INTERCEPT_URL),
     import(BRIDGE_URL),
+    import(ADAPTER_CORE_URL),
     import(VIRTUAL_ID_URL),
   ])
-  return { httpPipe, wsPipe, bridge, virtualId }
+  return { httpPipe, wsPipe, intercept, bridge, adapterCore, virtualId }
 }
 
 function createMockRes() {
@@ -267,5 +271,122 @@ describe('plugin-route-intercept unified HTTP & WS pipeline helpers', () => {
     tracker.markClosed() // idempotent
     assert.equal(ctx.diagnostics().tunnelsClosed, 1)
     assert.equal(ctx.diagnostics().tunnelsCurrent, 0)
+  })
+
+  it('preserves kind: exact and original auth metadata for handler and resource matches, including prefix source routes', async () => {
+    const { intercept, bridge, adapterCore } = await loadModules()
+    const registry = bridge.createBridgeRegistry()
+    registry.register({
+      plugin: 'demo-plugin',
+      version: '1.0.0',
+      routes: [
+        { path: '/demo/exact-handler', scope: 'session', sessionParam: 'sessionId' },
+        { path: '/demo/exact-resource', scope: 'session', sessionParam: 'sessionId' },
+        { path: '/demo/prefix-handler', scope: 'session', prefix: true, locator: { in: 'path-segment', index: 2 } },
+        { path: '/demo/prefix-resource', scope: 'session', prefix: true, locator: { in: 'path-segment', index: 2 } },
+      ],
+    })
+
+    const adapter = adapterCore.normalizeAdapter(
+      {
+        plugin: 'demo-adapter',
+        versions: ['1.0.0'],
+        routes: [
+          { path: '/adapted/prefix', match: 'prefix', methods: ['GET'], locator: { in: 'path-segment', index: 2 } },
+        ],
+      },
+      '1.0.0',
+    )
+    registry.registerNormalized(adapter.declaration)
+
+    const authToken = { required: true, scope: 'session:read' }
+    const hostRoutes = new Map([
+      ['/demo/exact-handler', { kind: 'exact', path: '/demo/exact-handler', auth: authToken, handler: () => {} }],
+      ['/demo/exact-resource', { kind: 'exact', path: '/demo/exact-resource', auth: authToken, resource: () => ({ GET: () => {} }) }],
+      ['/demo/prefix-handler/s1', { kind: 'prefix', path: '/demo/prefix-handler', auth: authToken, handler: () => {} }],
+      ['/demo/prefix-resource/s1', { kind: 'prefix', path: '/demo/prefix-resource', auth: authToken, resource: () => ({ GET: () => {} }) }],
+      ['/adapted/prefix/s1', { kind: 'prefix', path: '/adapted/prefix', auth: authToken, resource: () => ({ GET: () => {} }) }],
+    ])
+
+    const webServer = {
+      exact: new Map(),
+      prefixes: new Map(),
+      upgrades: new Map(),
+      match(pathname) {
+        return hostRoutes.get(pathname)
+      },
+    }
+
+    const handle = intercept.installPluginRouteIntercept({
+      webServer,
+      registry,
+      adapters: [adapter],
+      getRelayForServer: () => undefined,
+      getStatusForServer: () => [],
+    })
+
+    try {
+      const exactHandler = webServer.match('/demo/exact-handler')
+      assert.equal(exactHandler.kind, 'exact')
+      assert.equal(exactHandler.path, '/demo/exact-handler')
+      assert.deepEqual(exactHandler.auth, authToken)
+      assert.equal(typeof exactHandler.handler, 'function')
+      assert.equal('resource' in exactHandler, false)
+
+      const exactResource = webServer.match('/demo/exact-resource')
+      assert.equal(exactResource.kind, 'exact')
+      assert.equal(exactResource.path, '/demo/exact-resource')
+      assert.deepEqual(exactResource.auth, authToken)
+      assert.equal(typeof exactResource.resource, 'function')
+      assert.equal('handler' in exactResource, false)
+
+      const prefixHandler = webServer.match('/demo/prefix-handler/s1')
+      assert.equal(prefixHandler.kind, 'exact')
+      assert.equal(prefixHandler.path, '/demo/prefix-handler/s1')
+      assert.deepEqual(prefixHandler.auth, authToken)
+      assert.equal(typeof prefixHandler.handler, 'function')
+
+      const prefixResource = webServer.match('/demo/prefix-resource/s1')
+      assert.equal(prefixResource.kind, 'exact')
+      assert.equal(prefixResource.path, '/demo/prefix-resource/s1')
+      assert.deepEqual(prefixResource.auth, authToken)
+      assert.equal(typeof prefixResource.resource, 'function')
+
+      const adaptedPrefixResource = webServer.match('/adapted/prefix/s1')
+      assert.equal(adaptedPrefixResource.kind, 'exact')
+      assert.equal(adaptedPrefixResource.path, '/adapted/prefix/s1')
+      assert.deepEqual(adaptedPrefixResource.auth, authToken)
+      assert.equal(typeof adaptedPrefixResource.resource, 'function')
+    } finally {
+      handle.uninstall()
+    }
+  })
+
+  it('preserves route.stream and routeUpgradesOf(route) in bridgeRouteAsAdapterRoute', async () => {
+    const { httpPipe, bridge } = await loadModules()
+    const registry = bridge.createBridgeRegistry()
+    registry.register({
+      plugin: 'cap-plugin',
+      version: '1.0.0',
+      routes: [
+        { path: '/cap/plain', scope: 'session', sessionParam: 'sessionId' },
+        { path: '/cap/stream', scope: 'session', sessionParam: 'sessionId', stream: true },
+        { path: '/cap/ws', scope: 'session', sessionParam: 'sessionId', upgrade: true },
+      ],
+    })
+    const decl = registry.get('cap-plugin')
+    assert.ok(decl)
+
+    const plainView = httpPipe.bridgeRouteAsAdapterRoute(decl.routes.find((r) => r.path === '/cap/plain'))
+    assert.equal(plainView.stream, false)
+    assert.equal(plainView.upgrade, false)
+
+    const streamView = httpPipe.bridgeRouteAsAdapterRoute(decl.routes.find((r) => r.path === '/cap/stream'))
+    assert.equal(streamView.stream, true)
+    assert.equal(streamView.upgrade, false)
+
+    const upgradeView = httpPipe.bridgeRouteAsAdapterRoute(decl.routes.find((r) => r.path === '/cap/ws'))
+    assert.equal(upgradeView.stream, false)
+    assert.equal(upgradeView.upgrade, true)
   })
 })
