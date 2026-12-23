@@ -1510,6 +1510,7 @@ function createFrameChannel(): {
 interface GatewayWorkspaceEpochState {
   server: Map<string, number>
   perWorkspace: Map<string, Map<string, number>>
+  perEnvironment: Map<string, Map<string, number>>
 }
 
 const workspaceEpochsByGateway = new WeakMap<object, GatewayWorkspaceEpochState>()
@@ -1517,7 +1518,7 @@ const workspaceEpochsByGateway = new WeakMap<object, GatewayWorkspaceEpochState>
 function getGatewayWorkspaceEpochState(raw: object): GatewayWorkspaceEpochState {
   let state = workspaceEpochsByGateway.get(raw)
   if (state === undefined) {
-    state = { server: new Map(), perWorkspace: new Map() }
+    state = { server: new Map(), perWorkspace: new Map(), perEnvironment: new Map() }
     workspaceEpochsByGateway.set(raw, state)
   }
   return state
@@ -1576,6 +1577,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
             ? {
                 workspaceEpoch: deps.workspaceEpochState.server.get(identity.serverId) ?? 0,
                 removedWorkspaceEpochs: removedWorkspaceEpochsFor(deps.workspaceEpochState.perWorkspace, identity.serverId),
+                removedEnvironmentEpochs: removedWorkspaceEpochsFor(deps.workspaceEpochState.perEnvironment, identity.serverId),
               }
             : {}),
           onDiagnostic,
@@ -1756,7 +1758,8 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
           const prevServerId = merger.serverId
           const gone = merger.onRemoteGone()
           const removes = gone.filter((frame) => isPlainObject(frame) && frame.type === 'remove')
-          if (endpoint === 'workspace/follow' && prevServerId !== '' && removes.length > 0 && deps.workspaceEpochState !== undefined) {
+          const envRemovals = gone.filter((frame) => isPlainObject(frame) && frame.type === 'environmentRemoved')
+          if (endpoint === 'workspace/follow' && prevServerId !== '' && (removes.length > 0 || envRemovals.length > 0) && deps.workspaceEpochState !== undefined) {
             deps.workspaceEpochState.server.set(prevServerId, (deps.workspaceEpochState.server.get(prevServerId) ?? 0) + 1)
           }
           for (const frame of gone) channel.push(frame)
@@ -2393,6 +2396,7 @@ interface MergedGlobalStreamMultiDeps {
   isServerTransientOffline?: (serverId: string) => boolean
   workspaceEpochs?: Map<string, number>
   removedWorkspaceEpochsByServer?: Map<string, Map<string, number>>
+  removedEnvironmentEpochsByServer?: Map<string, Map<string, number>>
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   lang?: InterceptLang | (() => InterceptLang) | undefined
 }
@@ -2426,6 +2430,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     })
   }
   let localSeen = false
+  let localSupportsEnvironments = false
   let localBaselineFrame: unknown = undefined
   let localLists = { orderIds: [], archivedIds: [], pinnedIds: [] } as { orderIds: string[]; archivedIds: string[]; pinnedIds: string[] }
 
@@ -2540,10 +2545,13 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     const merger = slot.merger as WorkspaceMerger
     const gone = merger.onRemoteGone()
     const removes = gone.filter((frame) => isPlainObject(frame) && frame.type === 'remove')
-    if (removes.length > 0 && deps.workspaceEpochs !== undefined) {
+    const envRemovals = localSupportsEnvironments
+      ? gone.filter((frame) => isPlainObject(frame) && frame.type === 'environmentRemoved')
+      : []
+    if ((removes.length > 0 || envRemovals.length > 0) && deps.workspaceEpochs !== undefined) {
       deps.workspaceEpochs.set(serverId, (deps.workspaceEpochs.get(serverId) ?? 0) + 1)
     }
-    pushOut(removes)
+    pushOut([...removes, ...envRemovals])
     pushCanonicalTrio()
   }
   const applySlotAnnotation = (slot: PoolGlobalSlot, next: MergerAnnotation): void => {
@@ -2554,7 +2562,12 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     const merger = slot.merger as WorkspaceMerger
     const frames = merger.onStatusChanged()
     if (frames.length > 0) {
-      pushOut(frames.filter((frame) => isPlainObject(frame) && frame.type === 'upsert'))
+      pushOut(
+        frames.filter(
+          (frame) =>
+            isPlainObject(frame) && (frame.type === 'upsert' || (localSupportsEnvironments && frame.type === 'environment')),
+        ),
+      )
       pushCanonicalTrio()
     }
   }
@@ -2629,8 +2642,22 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
             const out = slot.merger.onRemote(frame)
             if (out.length > 0) {
               if (isWorkspace) {
-                pushOut(out.filter((outFrame) => isPlainObject(outFrame) && (outFrame.type === 'upsert' || outFrame.type === 'remove')))
-                pushCanonicalTrio()
+                pushOut(
+                  out.filter(
+                    (outFrame) =>
+                      isPlainObject(outFrame) &&
+                      (outFrame.type === 'upsert' ||
+                        outFrame.type === 'remove' ||
+                        (localSupportsEnvironments &&
+                          (outFrame.type === 'environment' || outFrame.type === 'environmentRemoved'))),
+                  ),
+                )
+                const hasTrioImpact = out.some(
+                  (outFrame) =>
+                    !isPlainObject(outFrame) ||
+                    (outFrame.type !== 'environment' && outFrame.type !== 'environmentRemoved'),
+                )
+                if (hasTrioImpact) pushCanonicalTrio()
               } else {
                 pushOut(out)
               }
@@ -2693,6 +2720,9 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
             ...(deps.removedWorkspaceEpochsByServer !== undefined
               ? { removedWorkspaceEpochs: removedWorkspaceEpochsFor(deps.removedWorkspaceEpochsByServer, serverId) }
               : {}),
+            ...(deps.removedEnvironmentEpochsByServer !== undefined
+              ? { removedEnvironmentEpochs: removedWorkspaceEpochsFor(deps.removedEnvironmentEpochsByServer, serverId) }
+              : {}),
             onDiagnostic,
             now: clock.now,
             lang: deps.lang,
@@ -2740,19 +2770,27 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
       return
     }
     if (frame.type === 'baseline' || frame.type === 'replace') {
+      const value = isPlainObject(frame.value) ? frame.value : {}
+      const items = Array.isArray(value.items) ? value.items : []
+      const localEnvs = Array.isArray(value.environments) ? value.environments : undefined
+      localSupportsEnvironments = localEnvs !== undefined
       localSeen = true
       localBaselineFrame = frame
       const parts = orderedRemoteParts()
       const remotes = parts.map((part) => part.remote)
       const hasRemote = remotes.some(
-        (remote) => remote.orderIds.length + remote.archivedIds.length + remote.pinnedIds.length + remote.workspaces.length > 0,
+        (remote) =>
+          remote.orderIds.length +
+            remote.archivedIds.length +
+            remote.pinnedIds.length +
+            remote.workspaces.length +
+            (localSupportsEnvironments ? (remote.environments?.length ?? 0) : 0) >
+          0,
       )
       if (!hasRemote) {
         pushOut([frame])
         return
       }
-      const value = isPlainObject(frame.value) ? frame.value : {}
-      const items = Array.isArray(value.items) ? value.items : []
       const composed = composeMergedWorkspaceFrames(localLists, remotes)
       pushOut([
         {
@@ -2760,6 +2798,9 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
           value: {
             ...value,
             items: [...composed.workspaces, ...items],
+            ...(localSupportsEnvironments
+              ? { environments: [...composed.environments, ...(localEnvs ?? [])] }
+              : {}),
             archivedSessionIds: composed.archived.archivedSessionIds,
             pinnedSessionIds: composed.pinned.pinnedSessionIds,
           },
@@ -2767,6 +2808,9 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
         ...composed.workspaces.map((workspace) => ({ type: 'upsert', workspace })),
       ])
       return
+    }
+    if (frame.type === 'environment' || frame.type === 'environmentRemoved') {
+      localSupportsEnvironments = true
     }
     const remotes = orderedRemoteParts().map((part) => part.remote)
     if (frame.type === 'order') {
@@ -3927,6 +3971,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   const epochState = getGatewayWorkspaceEpochState(raw)
   const workspaceEpochs = epochState.server
   const removedWorkspaceEpochsByServer = epochState.perWorkspace
+  const removedEnvironmentEpochsByServer = epochState.perEnvironment
   const transientOfflineServers = new Set<string>()
   const watchPool = (fn: () => void): (() => void) => {
     poolListeners.add(fn)
@@ -4597,6 +4642,17 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           resolveInterceptLang(options.lang),
           effectiveEpoch,
         )
+        const rawDefaultEnvId =
+          typeof restored.workspace.defaultEnvironmentId === 'string' && restored.workspace.defaultEnvironmentId !== ''
+            ? restored.workspace.defaultEnvironmentId
+            : undefined
+        if (rawDefaultEnvId !== undefined) {
+          const effectiveEnvEpoch = Math.max(
+            workspaceEpochs.get(serverId) ?? 0,
+            removedEnvironmentEpochsByServer.get(serverId)?.get(rawDefaultEnvId) ?? 0,
+          )
+          ws.defaultEnvironmentId = toVirtual(serverId, effectiveEnvEpoch > 0 ? `#${effectiveEnvEpoch}~${rawDefaultEnvId}` : rawDefaultEnvId)
+        }
         return { ok: true, value: { ...restored, workspace: ws } }
       }
       const rewrittenValue = rewriteResult(endpoint, restored, serverId, remoteDefaultOf(serverId))
@@ -5967,6 +6023,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               isServerTransientOffline: (sid) => transientOfflineServers.has(sid),
               workspaceEpochs,
               removedWorkspaceEpochsByServer,
+              removedEnvironmentEpochsByServer,
               lang: options.lang,
               onRemoteFrame: (sid, ep, frame) => {
                 if (ep === 'workspace/follow') prewarmScheduler?.noteWorkspaceFrame(sid, frame)

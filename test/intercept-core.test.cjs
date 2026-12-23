@@ -3071,3 +3071,105 @@ test('0.3.0-alpha.1: agentPresets/composed, sidechat/archiveUnused, terminal/han
 
   handle.uninstall()
 })
+
+test('0.4.0-alpha.1: workspace/updateEnvironment and workspace/checkResources stay local-only, workspace/insertSessionBefore virtualizes defaultEnvironmentId, and session/page stays registered', async () => {
+  assert.equal(CLIENT_METHOD_FIELDS['workspace/updateEnvironment'], undefined)
+  assert.equal(CLIENT_METHOD_FIELDS['workspace/checkResources'], undefined)
+  assert.deepEqual(CLIENT_METHOD_FIELDS['session/page'], ['request.address'])
+
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const { handle } = install(gateway, relay)
+
+  // workspace/updateEnvironment stays local-only (consistent with workspace/rename, create, delete):
+  // - a virtual (remote) environmentId is refused client-side as remote-unsupported (never relayed)
+  const epochEnvVirtual = toVirtual(SERVER_ID, '#2~env-1')
+  const resources = [
+    { kind: 'dir', path: '/srv/w-1' },
+    { kind: 'dir', path: '/srv/shared' },
+  ]
+  const remoteUpdateRes = await gateway.rpcBridge(
+    'workspace/updateEnvironment',
+    {
+      args: {
+        request: {
+          environmentId: epochEnvVirtual,
+          resources,
+        },
+      },
+    },
+    undefined,
+    undefined,
+  )
+  assert.equal(remoteUpdateRes.ok, false)
+  assert.equal(remoteUpdateRes.error.code, 'remote-unsupported')
+  assert.equal(relay.invokes.length, 0, 'workspace/updateEnvironment never enters the relay')
+  assert.equal(gateway.rpcCalls.length, 0, 'virtual environmentId does not leak to local gateway')
+
+  // - a local environmentId passes straight to the local gateway (0 relay invokes)
+  const localUpdateRes = await gateway.rpcBridge(
+    'workspace/updateEnvironment',
+    {
+      args: {
+        request: {
+          environmentId: 'env-local',
+          resources: [{ kind: 'dir', path: '/local/repo' }],
+        },
+      },
+    },
+    undefined,
+    undefined,
+  )
+  assert.equal(localUpdateRes.ok, true)
+  assert.equal(relay.invokes.length, 0, 'local workspace/updateEnvironment never enters the relay')
+  assert.equal(gateway.rpcCalls.length, 1)
+  assert.equal(gateway.rpcCalls[0].endpoint, 'workspace/updateEnvironment')
+
+  // workspace/checkResources carries only { resources } and stays local-only
+  const checkRes = await gateway.rpcBridge(
+    'workspace/checkResources',
+    {
+      args: {
+        request: {
+          resources: [{ kind: 'dir', path: '/srv/missing' }],
+        },
+      },
+    },
+    undefined,
+    undefined,
+  )
+  assert.equal(checkRes.ok, true)
+  assert.equal(relay.invokes.length, 0, 'workspace/checkResources never enters the relay')
+  assert.equal(gateway.rpcCalls.length, 2)
+  assert.equal(gateway.rpcCalls[1].endpoint, 'workspace/checkResources')
+
+  // workspace/insertSessionBefore virtualizes returned workspace.defaultEnvironmentId
+  relay.invokeValues['workspace/insertSessionBefore'] = {
+    workspace: {
+      workspaceId: 'w-1',
+      name: 'Alpha',
+      path: '/srv/w-1',
+      defaultEnvironmentId: 'env-1',
+      sessionIds: ['S-1'],
+    },
+  }
+  const insertRes = await gateway.rpcBridge(
+    'workspace/insertSessionBefore',
+    {
+      args: {
+        request: {
+          workspaceId: toVirtual(SERVER_ID, 'w-1'),
+          sessionId: toVirtual(SERVER_ID, 'S-1'),
+        },
+      },
+    },
+    undefined,
+    undefined,
+  )
+  assert.equal(insertRes.ok, true)
+  assert.equal(relay.invokes.length, 1)
+  assert.equal(insertRes.value.workspace.workspaceId, toVirtual(SERVER_ID, 'w-1'))
+  assert.equal(insertRes.value.workspace.defaultEnvironmentId, toVirtual(SERVER_ID, 'env-1'))
+
+  handle.uninstall()
+})
