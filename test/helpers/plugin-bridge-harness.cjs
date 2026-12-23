@@ -1,12 +1,13 @@
 'use strict'
 const http = require('node:http')
+const { performance } = require('node:perf_hooks')
 const { startResetServer } = require('../util.cjs')
 
 async function waitFor(predicate, timeoutMs = 2000, stepMs = 15) {
-  const deadline = Date.now() + timeoutMs
+  const deadline = performance.now() + timeoutMs
   while (true) {
     if (await predicate()) return
-    if (Date.now() >= deadline) throw new Error(`waitFor timed out after ${timeoutMs} ms`)
+    if (performance.now() >= deadline) throw new Error(`waitFor timed out after ${timeoutMs} ms`)
     await new Promise((resolve) => setTimeout(resolve, stepMs))
   }
 }
@@ -57,7 +58,10 @@ function startFakeHost(initialHits, registerLocal) {
       res.end()
     }).catch(() => { try { res.destroy() } catch {} })
   })
+  const upgradeSockets = new Set()
   server.on('upgrade', (req, socket, head) => {
+    upgradeSockets.add(socket)
+    socket.on('close', () => upgradeSockets.delete(socket))
     const rawPath = new URL(req.url ?? '/', 'http://x').pathname
     const entry = raw.upgrades.get(rawPath)
     if (entry !== undefined && typeof entry.handler === 'function') {
@@ -73,10 +77,15 @@ function startFakeHost(initialHits, registerLocal) {
         raw,
         hits,
         port,
-        stop: () => new Promise((done) => { server.closeAllConnections(); server.close(done) }),
+        stop: () => new Promise((done) => {
+          for (const socket of upgradeSockets) socket.destroy()
+          server.closeAllConnections()
+          server.close(done)
+        }),
         registerLocalPlugin: () => registerLocal(raw, hits),
-        get: (pathWithQuery, { headers = {}, signal, method, body } = {}) =>
+        get: (pathWithQuery, { headers = {}, signal, method, body, ...rest } = {}) =>
           fetch(`http://127.0.0.1:${port}${pathWithQuery}`, {
+            ...rest,
             method: method ?? 'GET',
             headers,
             ...(body !== undefined ? { body, ...(body instanceof ReadableStream ? { duplex: 'half' } : {}) } : {}),
@@ -204,4 +213,61 @@ function fakeRelayClient(relayPort) {
   return client
 }
 
-module.exports = { waitFor, startResetServer, startFakeHost, startFakeRelay, fakeRelayClient }
+/**
+ * In-memory relay client stub recording forwarded plugin requests and
+ * answering from a canned path table, with optional tunnel stubs and
+ * send-failure injection.
+ */
+function createMemoryRelayClient({
+  defaultAnswer = { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ok: true, value: {} }) },
+  withTunnel = false,
+  failSends = false,
+} = {}) {
+  const forwarded = []
+  const answers = new Map()
+  const client = {
+    forwarded,
+    answer(path, response) { answers.set(path, response) },
+    pluginRequest: async (request) => {
+      const bodyChunks = []
+      if (request.body !== undefined && request.body !== null) {
+        for await (const chunk of request.body) bodyChunks.push(Buffer.from(chunk))
+      }
+      forwarded.push({
+        plugin: request.plugin,
+        version: request.version,
+        digest: request.digest,
+        path: request.path,
+        query: request.query,
+        method: request.method,
+        headerTimeoutMs: request.headerTimeoutMs,
+        contentType: request.contentType,
+        contentLength: request.contentLength,
+        body: bodyChunks.length > 0 ? Buffer.concat(bodyChunks).toString('utf8') : undefined,
+      })
+      const answer = answers.get(request.path) ?? defaultAnswer
+      return new Response(answer.body, { status: answer.status, headers: answer.headers })
+    },
+  }
+  if (withTunnel || failSends) {
+    const tunnelOpens = []
+    const tunnelSends = []
+    client.tunnelOpens = tunnelOpens
+    client.tunnelSends = tunnelSends
+    client.pluginTunnelOpen = async (request) => {
+      tunnelOpens.push(request)
+      return {
+        tunnel: `t-${tunnelOpens.length}`,
+        frames: { [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) },
+      }
+    }
+    client.pluginTunnelSend = async (tunnel, seq, bytes) => {
+      if (failSends) throw Object.assign(new Error('send died'), { code: 'offline' })
+      tunnelSends.push({ tunnel, seq, bytes: Buffer.from(bytes) })
+    }
+    client.pluginTunnelClose = async () => {}
+  }
+  return client
+}
+
+module.exports = { waitFor, startResetServer, startFakeHost, startFakeRelay, fakeRelayClient, createMemoryRelayClient }
