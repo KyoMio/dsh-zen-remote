@@ -9,6 +9,7 @@ const path = require('node:path')
 const crypto = require('node:crypto')
 const { createHash } = require('node:crypto')
 const { pathToFileURL } = require('node:url')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
 const { createPeerEngine, arqProfileForPath, parsePeerTuning, DEFAULT_PEER_TUNING } = require('../lib/peer/engine.js')
 const { PeerPunchManager } = require('../lib/peer/punch.js')
@@ -1440,8 +1441,9 @@ async function startProbeListener() {
 }
 
 async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, networkInterfaces, relayPool, clock, pathReportMs, stunKeepFreshMs, stunProbeTimeoutMs, punch } = {}) {
+  const cleanup = createCleanupStack(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-bare-node-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  cleanup.rmTempDir(home)
   const stateFile = path.join(home, 'zen-remote-state.json')
   const identity = ensurePeerIdentity(stateFile)
   const networkId = randomHex(8)
@@ -1470,7 +1472,7 @@ async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, networkInt
     ...(punch === undefined ? {} : { punch }),
     log: (line) => logs.push(line),
   })
-  t.after(() => engine.stop())
+  cleanup.add(() => engine.stop())
   engine.resumeFromState()
   return { engine, logs, networkId, stateFile }
 }
