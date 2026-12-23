@@ -913,6 +913,78 @@ function isLocalDirect(req, client) {
   return !client.viaProxy && isLoopbackIp(client.ip) && !hasForwardHeaders(req) && hostNamesLoopback(req.headers.host)
 }
 
+var SAFE_HTTP_METHODS = { GET: 1, HEAD: 1, OPTIONS: 1 }
+
+function expectedOriginForRequest(req, client) {
+  var rawHost = req && req.headers
+    ? (req.headers.host !== undefined ? req.headers.host : req.headers[':authority'])
+    : undefined
+  if (typeof rawHost !== 'string' || rawHost === '' || rawHost !== rawHost.trim() || /[\s/\\@#?]/.test(rawHost)) {
+    return null
+  }
+  var xfp = (client && client.trusted && typeof req.headers['x-forwarded-proto'] === 'string')
+    ? req.headers['x-forwarded-proto'].split(',')[0].trim().toLowerCase()
+    : ''
+  var proto = ((client && client.https === true) || xfp === 'https') ? 'https:' : 'http:'
+  try {
+    var parsed = new URL(proto + '//' + rawHost)
+    if (parsed.protocol !== proto || parsed.origin === 'null') return null
+    if (parsed.username !== '' || parsed.password !== '' || parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') return null
+    return parsed.origin
+  } catch (e) {
+    return null
+  }
+}
+
+function parseOriginHeader(rawOrigin) {
+  if (typeof rawOrigin !== 'string' || rawOrigin === '' || rawOrigin !== rawOrigin.trim() || rawOrigin.toLowerCase() === 'null') {
+    return null
+  }
+  var schemeEnd = rawOrigin.indexOf('://')
+  if (schemeEnd < 0 || rawOrigin.indexOf('/', schemeEnd + 3) >= 0) return null
+  try {
+    var parsed = new URL(rawOrigin)
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin === 'null') return null
+    if (parsed.username !== '' || parsed.password !== '' || parsed.pathname !== '/' || parsed.search !== '' || parsed.hash !== '') return null
+    return parsed.origin
+  } catch (e) {
+    return null
+  }
+}
+
+function isSameOriginHeader(rawOrigin, req, client) {
+  var parsedOrigin = parseOriginHeader(rawOrigin)
+  if (parsedOrigin === null) return false
+  var expectedOrigin = expectedOriginForRequest(req, client)
+  return expectedOrigin !== null && parsedOrigin === expectedOrigin
+}
+
+function isSameOriginReferer(rawReferer, req, client) {
+  if (typeof rawReferer !== 'string' || rawReferer === '') return false
+  var expectedOrigin = expectedOriginForRequest(req, client)
+  if (expectedOrigin === null) return false
+  try {
+    var parsed = new URL(rawReferer)
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin === 'null') return false
+    return parsed.origin === expectedOrigin
+  } catch (e) {
+    return false
+  }
+}
+
+function isSameOriginRequest(req, client) {
+  var rawFetchSite = req && req.headers ? req.headers['sec-fetch-site'] : undefined
+  var fetchSite = typeof rawFetchSite === 'string'
+    ? rawFetchSite.trim().toLowerCase()
+    : (rawFetchSite === undefined ? '' : '__invalid__')
+  if (fetchSite === 'cross-site' || fetchSite === 'same-site' || fetchSite === '__invalid__') return false
+  var hasOrigin = Boolean(req && req.headers && req.headers.origin !== undefined)
+  if (hasOrigin) {
+    return isSameOriginHeader(req.headers.origin, req, client)
+  }
+  return fetchSite === '' || fetchSite === 'same-origin' || fetchSite === 'none'
+}
+
 // Each credential only ever matches its own role: a cookie is a web device,
 // a Bearer token is a desktop-client device — presenting either one the
 // "wrong" way authenticates nothing.
@@ -2901,9 +2973,9 @@ function pushSendHandler(req, res) {
 }
 
 // ---- proxy -----------------------------------------------------------------
-function cleanHeaders(req, clientIp, device) {
+function cleanHeaders(req, clientIp, device, client) {
   var headers = req.headers
-  var drop = { host: 1, origin: 1, connection: 1, 'proxy-connection': 1, 'keep-alive': 1, te: 1, trailer: 1, 'transfer-encoding': 1, upgrade: 1, 'proxy-authorization': 1, 'proxy-authenticate': 1 }
+  var drop = { host: 1, origin: 1, referer: 1, connection: 1, 'proxy-connection': 1, 'keep-alive': 1, te: 1, trailer: 1, 'transfer-encoding': 1, upgrade: 1, 'proxy-authorization': 1, 'proxy-authenticate': 1 }
   // For HTML navigations we buffer + modify the body, so ask upstream for
   // identity encoding (otherwise we'd corrupt gzip).
   var wantsHtml = String(headers.accept || '').indexOf('text/html') >= 0
@@ -2928,13 +3000,13 @@ function cleanHeaders(req, clientIp, device) {
   var targetOrigin = TARGET_URL_BASE ? TARGET_URL_BASE.origin : TARGET_PROTOCOL + '//' + TARGET_AUTHORITY
   var targetHostHeader = TARGET_URL_BASE ? TARGET_URL_BASE.host : TARGET_AUTHORITY
   // DSH's /api trust fence validates browser Origin/Referer against its own
-  // origin; dropping Origin (the old behavior) or leaking the public domain
-  // breaks state-changing plugin calls (e.g. dshmarket installs). Requests
-  // reaching here already passed the device-token gate — and SameSite=Lax
-  // keeps cross-site POSTs cookie-less — so presenting them to DSH as
-  // same-origin does not reopen CSRF.
-  if (headers.origin !== undefined) out['origin'] = targetOrigin
-  if (typeof headers.referer === 'string') {
+  // origin; rewrite them to targetOrigin ONLY when the inbound header matches
+  // the gateway's own Host and protocol. Cross-origin or malformed Origin and
+  // Referer headers are dropped instead of being rewritten.
+  if (headers.origin !== undefined && isSameOriginHeader(headers.origin, req, client)) {
+    out['origin'] = targetOrigin
+  }
+  if (typeof headers.referer === 'string' && isSameOriginReferer(headers.referer, req, client)) {
     try { var refUrl = new URL(headers.referer); out['referer'] = targetOrigin + refUrl.pathname + refUrl.search } catch (e) { delete out['referer'] }
   }
   out['host'] = targetHostHeader
@@ -3591,7 +3663,7 @@ function fetchPluginPartFromUpstream(id, rev, headers, signal, budget) {
   })
 }
 function withLoopbackPartHeaders(req, client, device, signal, cb) {
-  var headers = cleanHeaders(req, client.ip, device)
+  var headers = cleanHeaders(req, client.ip, device, client)
   headers['accept-encoding'] = 'identity'
   delete headers['if-none-match']
   delete headers['if-modified-since']
@@ -4145,7 +4217,7 @@ function forwardRequest(req, res, client, device) {
 }
 
 function forwardRequestUpstream(req, res, client, device) {
-  var headers = cleanHeaders(req, client.ip, device)
+  var headers = cleanHeaders(req, client.ip, device, client)
   var pathname = String(req.url || '/').split('?')[0]
   if (pathname === RELAY_PREFIX + 'v1/upload') {
     try { if (req.socket && typeof req.socket.setTimeout === 'function') req.socket.setTimeout(900000) } catch (e) {}
@@ -4178,7 +4250,7 @@ function forwardRequestUpstream(req, res, client, device) {
         return
       }
       pushPwaDiag('server', 'sw-reval-exchange-ok', '')
-      var retryHeaders = cleanHeaders(req, client.ip, device)
+      var retryHeaders = cleanHeaders(req, client.ip, device, client)
       retryHeaders['cookie'] = mergeFreshAuthCookie(req.headers.cookie, fresh.cookiePair)
       var retrySetCookies = normalizeUpstreamSetCookies(fresh.setCookies, client.https === true)
       var retryReq = upstreamRequest({ host: TARGET_HOST, port: TARGET_PORT, method: req.method, path: req.url, headers: retryHeaders }, function (upRes2) {
@@ -4593,6 +4665,12 @@ function handleHttpRequest(req, res) {
   }
 
   if (local || device) {
+    var reqMethod = String(req.method || 'GET').toUpperCase()
+    var isPwaMutationPath = pathname === '/pwa/direct/signal' || pathname === '/pwa/push/subscribe' || pathname === '/pwa/push/toggle' || pathname === '/pwa/diag'
+    if ((!SAFE_HTTP_METHODS[reqMethod] || isPwaMutationPath) && !isSameOriginRequest(req, client)) {
+      json(req, res, 403, { ok: false, reason: 'cross-origin' })
+      return
+    }
     if (pathname === '/pwa/direct/ice') { directIceHandler(req, res, device); return }
     if (device) {
       touchDevice(device)
@@ -4643,13 +4721,14 @@ function handleUpgradeRequest(req, socket, head) {
   if (!local && !device && overRate(client.ip)) { try { socket.end('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n') } catch (e) {} return }
   var ok = local || device !== undefined
   if (!ok) { try { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n') } catch (e) {} return }
+  if (!isSameOriginRequest(req, client)) { try { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n') } catch (e) {} return }
   if (device) {
     touchDevice(device)
     // Same admission rule as HTTP: a desktop-client device may only open the
     // relay prefix (normalization-aware — see relayPathOk).
     if (device.role === 'desktop-client' && !relayPathOk(req.url)) { try { socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n') } catch (e) {} return }
   }
-  var headers = cleanHeaders(req, client.ip, device)
+  var headers = cleanHeaders(req, client.ip, device, client)
   headers['upgrade'] = req.headers['upgrade'] || 'websocket'
   headers['connection'] = 'Upgrade'
   // Role as it stood at admission — the recheck in the connect callback
