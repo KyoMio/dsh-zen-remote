@@ -1907,6 +1907,116 @@ test('HostedDirectBridge diagnostics: one telemetry error per signaling failure,
   }
 })
 
+test('HostedDirectBridge isolates remote candidate errors per candidate and records sanitized diagnostics', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.after(() => t.mock.timers.reset())
+  const telemetry = []
+  const logs = []
+  const addedCandidates = []
+  const harness = createMockNdcHarness()
+  const BasePeerConnection = harness.ndc.PeerConnection
+  harness.ndc.PeerConnection = class extends BasePeerConnection {
+    setRemoteDescription(sdp, type) {
+      if (sdp === 'BAD_SDP') throw new Error('invalid sdp payload')
+      super.setRemoteDescription(sdp, type)
+    }
+    addRemoteCandidate(candidate, mid) {
+      if (candidate.includes('malformed')) {
+        throw new Error('libdatachannel error while adding remote candidate: Invalid candidate format 203.0.113.99')
+      }
+      addedCandidates.push({ candidate, mid })
+    }
+  }
+
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => 8080,
+    gatherTimeoutMs: 150,
+    loadNdc: async () => harness.ndc,
+    onLog: (m) => logs.push(m),
+    onTelemetryError: (ev) => telemetry.push(ev.errorCode),
+  })
+  try {
+    // 1. Mixed malformed and valid candidates: valid candidates before and after
+    //    the malformed ones are still added, and handshake succeeds.
+    const validFirst = 'candidate:1 1 udp 2122260223 192.0.2.10 50000 typ host'
+    const malformedFirst = 'candidate:malformed-1 203.0.113.99 garbage'
+    const validSecond = 'candidate:2 1 udp 1686052607 198.51.100.20 50001 typ srflx'
+    const malformedSecond = 'candidate:malformed-2 203.0.113.99 garbage'
+    const validThird = 'candidate:3 1 udp 41885439 198.51.100.30 50002 typ relay'
+
+    const mixedRes = await signalAndDrain(bridge, {
+      deviceId: 'dev-mixed',
+      offerSdp: 'v=0',
+      candidates: [
+        { candidate: validFirst, sdpMid: '0' },
+        { candidate: malformedFirst, sdpMid: '0' },
+        { candidate: validSecond, sdpMid: '1' },
+        { candidate: malformedSecond },
+        { candidate: validThird },
+      ],
+    }, t)
+    assert.equal(mixedRes.ok, true, 'mixed candidate list must still complete handshake')
+    assert.deepEqual(addedCandidates, [
+      { candidate: validFirst, mid: '0' },
+      { candidate: validSecond, mid: '1' },
+      { candidate: validThird, mid: '0' },
+    ], 'all valid candidates must still be added around malformed candidates')
+    assert.equal(bridge.stats().remoteCandidateErrors, 2)
+    assert.deepEqual(telemetry, [], 'remote candidate errors must not emit webrtc_signal_failed')
+
+    // Diagnostics and logs must not leak raw error text, candidate strings, or IPs.
+    const serializedStats = JSON.stringify(bridge.stats())
+    const serializedLogs = JSON.stringify(logs)
+    for (const secret of ['Invalid candidate format', 'libdatachannel', 'malformed', '203.0.113.99']) {
+      assert.ok(!serializedStats.includes(secret), `stats must not leak ${secret}`)
+      assert.ok(!serializedLogs.includes(secret), `logs must not leak ${secret}`)
+    }
+    assert.equal(
+      logs.filter((l) => l.startsWith('remote candidate error session=')).length,
+      2,
+      'each remote candidate error emits a sanitized log with short session id and count',
+    )
+
+    // Subsequent real DC error on the same session still emits terminal telemetry,
+    // confirming remote candidate errors left session.telemetryEmitted untouched.
+    const mixedPc = harness.peers[harness.peers.length - 1]
+    const dc = new harness.MockDc('zr-direct-v1', true)
+    mixedPc.emitDataChannel(dc)
+    dc.emitError('sctp-reset')
+    assert.deepEqual(telemetry, ['webrtc_dc_error'], 'real terminal error after candidate errors still reports once')
+    telemetry.length = 0
+
+    // 2. All remote candidates fail: handshake still returns ok: true (not invalid-offer).
+    const allBadRes = await signalAndDrain(bridge, {
+      deviceId: 'dev-all-bad',
+      offerSdp: 'v=0',
+      candidates: [
+        { candidate: 'candidate:malformed-a 203.0.113.99', sdpMid: '0' },
+        { candidate: 'candidate:malformed-b 203.0.113.99', sdpMid: '0' },
+      ],
+    }, t)
+    assert.equal(allBadRes.ok, true, 'all-malformed candidate list must not return invalid-offer')
+    assert.equal(bridge.stats().remoteCandidateErrors, 4)
+    assert.deepEqual(telemetry, [], 'all-malformed candidates must not emit webrtc_signal_failed')
+
+    // 3. setRemoteDescription failure still returns invalid-offer and emits
+    //    webrtc_signal_failed once without incrementing remoteCandidateErrors.
+    const badOfferRes = await signalAndDrain(bridge, {
+      deviceId: 'dev-bad-sdp',
+      offerSdp: 'BAD_SDP',
+      candidates: [{ candidate: validFirst, sdpMid: '0' }],
+    }, t)
+    assert.equal(badOfferRes.ok, false)
+    assert.equal(badOfferRes.reason, 'invalid-offer')
+    assert.deepEqual(telemetry, ['webrtc_signal_failed'])
+    assert.equal(bridge.stats().remoteCandidateErrors, 4)
+    assert.equal(bridge.stats().signalFailures['invalid-offer'], 1)
+  } finally {
+    bridge.close()
+  }
+})
+
 test('HostedDirectBridge telemetry guards: gathering-phase failures emit once, clean DC close and late capacity callbacks emit nothing, constructor failure is normalized', async (t) => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
