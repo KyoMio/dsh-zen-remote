@@ -4,7 +4,13 @@ import { closeOpenSidebar } from '../sidebar-panels.ts'
 
 const PHONE_QUERY = '(max-width: 767px)'
 
-const SHEET_SELECTOR = '[data-mobile-nav="info-sheet"], [data-mobile-nav="home-sheet"]'
+const SHEET_SELECTORS = [
+  '[data-mobile-nav="share-range-sheet"]',
+  '[data-mobile-nav="info-sheet"]',
+  '[data-mobile-nav="home-sheet"]',
+] as const
+
+const SHEET_SELECTOR = SHEET_SELECTORS.join(', ')
 
 const CLOSE_DISTANCE = 80
 const CLOSE_VELOCITY = 0.5
@@ -12,6 +18,14 @@ const DRAG_COMMIT_PX = 4
 
 function prefersReducedMotion(): boolean {
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches
+}
+
+function findTopmostSheet(): HTMLElement | null {
+  for (const selector of SHEET_SELECTORS) {
+    const sheet = document.querySelector<HTMLElement>(selector)
+    if (sheet !== null) return sheet
+  }
+  return null
 }
 
 function closeSheet(sheet: HTMLElement): void {
@@ -125,23 +139,24 @@ const EDGE_SWIPE_RATIO = 1.6
  * mid-workflow (info card open, workbench panel open) gets "close that"
  * instead of "leave the session" from the same gesture. Checked in the
  * design doc's own order:
- *   1. this plugin's session-info sheet, if open
- *   2. this plugin's home sheet (workspace switcher or S5 chip-customize),
+ *   1. this plugin's share-range sheet (stacked above the info sheet), if open
+ *   2. this plugin's session-info sheet, if open
+ *   3. this plugin's home sheet (workspace switcher or S5 chip-customize),
  *      if open
- *   3. the right-hand panel, if open — the host's own full-screen sidebar
+ *   4. the right-hand panel, if open — the host's own full-screen sidebar
  *      on DSH 0.1.5+, or legacy better-sidebar's panel (代点 whichever's own
  *      close control; anchors shared with the header button, sidebar-
  *      panels.ts). The native panel is a fixed layer over the whole page,
  *      so without this step a swipe under it navigated home BEHIND the
  *      panel while the panel stayed put.
- *   4. otherwise, GO_HOME_EVENT — but only from the session view; the design
+ *   5. otherwise, GO_HOME_EVENT — but only from the session view; the design
  *      doc calls out "在 home 层→无动作" explicitly, and the phone page
  *      stack's current level is read straight off MobileHome's own
  *      `data-view` attribute (no store handle needed here — effects/*.ts is
  *      already all DOM reads, matching every sibling effect in this file).
  */
 function handleEdgeSwipeBack(): void {
-  const sheet = document.querySelector<HTMLElement>(SHEET_SELECTOR)
+  const sheet = findTopmostSheet()
   if (sheet !== null) {
     closeSheet(sheet)
     return
