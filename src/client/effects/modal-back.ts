@@ -19,7 +19,7 @@
  */
 
 import type { ClientContext } from '../compat/types.ts'
-import { hasLayer, popLayer, pushLayer } from '../history-nav.ts'
+import { hasLayer, layerIndex, popLayer, pushLayer } from '../history-nav.ts'
 import { mutationTouchesSelector } from './dom-observer-bus.ts'
 
 const PHONE = '(max-width: 767px)'
@@ -51,6 +51,7 @@ export function installModalBack(ctx: ClientContext): void {
           tracked.delete(el)
           if (el.isConnected) escapeTo(el)
         },
+        isBusy: () => el.getAttribute('aria-busy') === 'true',
       })
     }
 
@@ -64,19 +65,21 @@ export function installModalBack(ctx: ClientContext): void {
       for (const el of open) {
         if (!tracked.has(el)) added.push(el)
       }
-      const gone: Array<[Element, string]> = []
+      const gone: Array<[Element, string, number]> = []
       for (const [el, id] of tracked) {
-        if (!open.has(el)) gone.push([el, id])
+        if (!open.has(el)) gone.push([el, id, layerIndex(id)])
       }
 
-      // Reuse existing history layer IDs when a modal is replaced in the same
-      // sync turn so pushLayer updates the entry in place instead of pushing
-      // the new modal and then unwinding both via history.go(-2).
+      // Sort gone modals by stack order ascending so multi-layer collapse
+      // reuses the lowest stack-index layer IDs in place and pops only higher
+      // entries (avoiding unwinding below the replacement modal).
+      gone.sort((a, b) => a[2] - b[2])
+
       const reusableIds: string[] = []
       const remainingGone: string[] = []
-      for (const [el, id] of gone) {
+      for (const [el, id, stackIdx] of gone) {
         tracked.delete(el)
-        if (!hasLayer(id)) continue
+        if (stackIdx < 0) continue
         if (reusableIds.length < added.length) {
           reusableIds.push(id)
         } else {

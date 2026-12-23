@@ -122,6 +122,15 @@ export function installAionuiCompat(ctx: ClientContext): void {
         // substring, so a bare substring match would treat every row as a
         // directory and no preview would ever open.
         if (row.querySelector('[class*="_treeArrow"]:not([class*="_treeArrowEmpty"])') !== null) return
+        // Snapshot any already-mounted preview column before setting the open
+        // marker so an existing hidden column waiting for delayed host reveal
+        // is distinguished from a lazy-mounted visible column whose first
+        // observed style mutation hides it.
+        const currentPreview = document.querySelector<HTMLElement>(AIONUI_PREVIEW_SELECTOR)
+        if (currentPreview !== null) {
+          lastPreviewEl = currentPreview
+          prevPreviewHidden = currentPreview.style.visibility === 'hidden'
+        }
         frame()?.setAttribute('data-aionui-preview-open', '')
       }
       // The preview sheet's own collapse button (the two inward arrows in the
@@ -149,14 +158,16 @@ export function installAionuiCompat(ctx: ClientContext): void {
         // Read the suite's inline visibility, not the computed value: while the
         // `data-aionui-preview-open` marker is present our stylesheet forces the
         // sheet visible with !important, so getComputedStyle() would never report
-        // hidden and the marker would never be cleared. Only clear the marker on
-        // initial mount or when the host preview column actually transitions to
-        // hidden, so setting `data-aionui-preview-open` before the host reveals
-        // the column does not clear itself.
+        // hidden and the marker would never be cleared. Clear the marker on
+        // initial mount, on a lazy-mounted preview column whose first observed
+        // style mutation hides it (`pv !== lastPreviewEl`), or when a tracked
+        // preview column transitions from visible to hidden (`!prevPreviewHidden`),
+        // while preserving the marker across intermediate style mutations on an
+        // already-hidden column waiting for delayed host reveal.
         const hidden = pv.style.visibility === 'hidden'
         if (initial) {
           if (hidden) closePreview()
-        } else if (pv === lastPreviewEl && hidden && !prevPreviewHidden) {
+        } else if (hidden && (pv !== lastPreviewEl || !prevPreviewHidden)) {
           closePreview()
         }
         lastPreviewEl = pv

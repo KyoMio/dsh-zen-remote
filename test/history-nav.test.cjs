@@ -126,3 +126,145 @@ test('the same id is never stacked twice', async (t) => {
   pushLayer({ id: 'info', close: () => {} })
   assert.equal(layerDepth(), 1)
 })
+
+function asyncHarness(t) {
+  const prevWindow = Object.getOwnPropertyDescriptor(global, 'window')
+  const prevLocation = Object.getOwnPropertyDescriptor(global, 'location')
+  const prevHistory = Object.getOwnPropertyDescriptor(global, 'history')
+  t.after(() => {
+    if (prevWindow === undefined) delete global.window
+    else Object.defineProperty(global, 'window', prevWindow)
+    if (prevLocation === undefined) delete global.location
+    else Object.defineProperty(global, 'location', prevLocation)
+    if (prevHistory === undefined) delete global.history
+    else Object.defineProperty(global, 'history', prevHistory)
+  })
+  const entries = [{ state: null }]
+  let index = 0
+  let onPop = null
+  const pending = []
+  const calls = { pushState: 0, back: 0, go: [] }
+  global.window = {
+    addEventListener: (type, fn) => { if (type === 'popstate') onPop = fn },
+    removeEventListener: () => {},
+  }
+  global.location = { href: 'https://example.test/' }
+  global.history = {
+    pushState(state) {
+      calls.pushState += 1
+      entries.length = index + 1
+      entries.push({ state })
+      index += 1
+    },
+    back() {
+      calls.back += 1
+      pending.push(-1)
+    },
+    go(delta) {
+      calls.go.push(delta)
+      pending.push(delta)
+    },
+  }
+  return {
+    calls,
+    depth: () => index,
+    pendingCount: () => pending.length,
+    flushOne() {
+      const delta = pending.shift()
+      if (delta === undefined) return false
+      index = Math.max(0, Math.min(entries.length - 1, index + delta))
+      onPop && onPop({ state: entries[index].state })
+      return true
+    },
+    flushAll() {
+      while (this.flushOne()) {}
+    },
+    browserBack(steps = 1) {
+      index = Math.max(0, index - steps)
+      onPop && onPop({ state: entries[index].state })
+    },
+  }
+}
+
+test('async popLayer followed by pushLayer before popstate settles keeps the new layer open', async (t) => {
+  const h = asyncHarness(t)
+  const { pushLayer, popLayer, hasLayer, layerDepth } = await load()
+  const closed = []
+  pushLayer({ id: 'modal-1', close: () => closed.push('modal-1') })
+  assert.equal(h.depth(), 1)
+
+  // Notification 1: A removed -> async history.back() queued.
+  popLayer('modal-1')
+  assert.equal(h.calls.back, 1)
+  assert.equal(h.pendingCount(), 1)
+
+  // Notification 2 (before popstate): B mounts -> queued until popstate settles.
+  pushLayer({ id: 'modal-2', close: () => closed.push('modal-2') })
+  assert.equal(hasLayer('modal-2'), true)
+  assert.equal(layerDepth(), 1)
+  assert.equal(h.calls.pushState, 1, 'pushState waits until in-flight popstate settles')
+
+  // Stale popstate from popLayer('modal-1') arrives.
+  h.flushAll()
+  assert.deepEqual(closed, ['modal-1'], 'only old layer closes; newly pushed layer is not closed')
+  assert.equal(hasLayer('modal-1'), false)
+  assert.equal(hasLayer('modal-2'), true)
+  assert.equal(layerDepth(), 1)
+  assert.equal(h.depth(), 1)
+  assert.equal(h.calls.pushState, 2, 'new layer gets its history entry after stale popstate settles')
+
+  // Real browser/system back closes modal-2.
+  h.browserBack()
+  assert.deepEqual(closed, ['modal-1', 'modal-2'])
+  assert.equal(layerDepth(), 0)
+  assert.equal(h.depth(), 0)
+})
+
+test('async multi-layer collapse followed by pushLayer preserves replacement until real back', async (t) => {
+  const h = asyncHarness(t)
+  const { pushLayer, popLayer, hasLayer, layerDepth } = await load()
+  const closed = []
+  pushLayer({ id: 'modal-1', close: () => closed.push('modal-1') })
+  pushLayer({ id: 'modal-2', close: () => closed.push('modal-2') })
+  assert.equal(h.depth(), 2)
+
+  // Two separate unwinds before either popstate arrives, then a replacement layer mounts.
+  popLayer('modal-2')
+  popLayer('modal-1')
+  pushLayer({ id: 'modal-3', close: () => closed.push('modal-3') })
+  assert.equal(layerDepth(), 1)
+
+  // First popstate lands at depth 1 (still above pendingTargetDepth 0), so modal-3 waits.
+  h.flushOne()
+  assert.deepEqual(closed, ['modal-2'])
+  assert.equal(h.calls.pushState, 2)
+
+  // Second popstate lands at depth 0, settles modal-1, and pushes modal-3.
+  h.flushOne()
+  assert.deepEqual(closed, ['modal-2', 'modal-1'])
+  assert.equal(hasLayer('modal-3'), true)
+  assert.equal(layerDepth(), 1)
+  assert.equal(h.depth(), 1)
+
+  // Real browser back closes modal-3.
+  h.browserBack()
+  assert.deepEqual(closed, ['modal-2', 'modal-1', 'modal-3'])
+  assert.equal(layerDepth(), 0)
+})
+
+test('real browser back crossing past a pending programmatic target closes queued layers too', async (t) => {
+  const h = asyncHarness(t)
+  const { pushLayer, popLayer, layerDepth } = await load()
+  const closed = []
+  pushLayer({ id: 'session', close: () => closed.push('session') })
+  pushLayer({ id: 'modal-1', close: () => closed.push('modal-1') })
+
+  popLayer('modal-1')
+  pushLayer({ id: 'modal-2', close: () => closed.push('modal-2') })
+
+  // User hits browser back far enough to land at depth 0 (past pendingTargetDepth 1).
+  h.browserBack(2)
+  assert.deepEqual(closed, ['modal-1', 'session', 'modal-2'])
+  assert.equal(layerDepth(), 0)
+  assert.equal(h.depth(), 0)
+})
