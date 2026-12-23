@@ -51,20 +51,36 @@ export function buildRelayControlRoutes(authority: RelayAuthority, onNat?: (reco
     }),
     route('stun', async (ctx, params) => {
       const body = await readJsonObjectBody(ctx.req, 4096);
-      const { networkId, nodeId, generation, natType, reflexiveIp, reflexivePort, serverPortRole } = body;
+      const { networkId, nodeId, generation, natType, reflexiveIp, reflexivePort, serverPortRole, portDelta } = body;
       if (typeof networkId !== 'string' || typeof nodeId !== 'string' ||
           typeof generation !== 'number' || !Number.isSafeInteger(generation) ||
           (natType !== 'cone' && natType !== 'symmetric' && natType !== 'public' && natType !== 'unknown') ||
           typeof reflexiveIp !== 'string' || isIP(reflexiveIp) === 0 ||
           typeof reflexivePort !== 'number' || !Number.isSafeInteger(reflexivePort) || reflexivePort < 1 || reflexivePort > 65535 ||
-          (serverPortRole !== 'primary' && serverPortRole !== 'alt')) {
+          (serverPortRole !== 'primary' && serverPortRole !== 'alt') ||
+          (portDelta !== undefined && (
+            natType !== 'symmetric' ||
+            typeof portDelta !== 'number' ||
+            !Number.isSafeInteger(portDelta) ||
+            portDelta === 0 ||
+            Math.abs(portDelta) > 65534
+          ))) {
         throw new ApiError(400, 'INVALID_RELAY_STUN', 'invalid relay STUN observation');
       }
       const live = authority.currentResidence(networkId, nodeId);
       if (live?.relayId !== params.relayId || live?.generation !== generation) {
         throw new ApiError(409, 'STALE_RELAY_STUN', 'relay residence changed');
       }
-      onNat?.({ networkId, nodeId, generation, natType, reflexiveIp, reflexivePort, serverPortRole });
+      onNat?.({
+        networkId,
+        nodeId,
+        generation,
+        natType,
+        reflexiveIp,
+        reflexivePort,
+        serverPortRole,
+        ...(portDelta === undefined ? {} : { portDelta }),
+      });
       sendOk(ctx.res, null);
     }),
     route('lease', async (ctx, params) => {

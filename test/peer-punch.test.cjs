@@ -3016,6 +3016,577 @@ test('probeStunNatType resolves to cone when interfaces throws ERR_SYSTEM_ERROR'
   assert.deepEqual(uncaught, [])
 })
 
+test('probe: primary.ip !== alt.ip classifies as symmetric without portDelta; same IP differing port returns portDelta', async () => {
+  const primary = await startFakeStun()
+  const alt = await startFakeStun()
+  try {
+    // IP-changing symmetric NAT (even with identical port) -> symmetric, no portDelta
+    primary.behavior = () => ({ ip: '198.51.100.10', port: 41000 })
+    alt.behavior = () => ({ ip: '198.51.100.11', port: 41000 })
+    const ipChanged = await probeBoth(primary, alt)
+    assert.equal(ipChanged.natType, 'symmetric')
+    assert.equal(ipChanged.reflexiveEndpoint, '198.51.100.10:41000')
+    assert.equal(ipChanged.portDelta, undefined)
+
+    // Same IP, positive stride (+5) -> symmetric with portDelta = 5
+    primary.behavior = () => ({ ip: '198.51.100.10', port: 41000 })
+    alt.behavior = () => ({ ip: '198.51.100.10', port: 41005 })
+    const posStride = await probeBoth(primary, alt)
+    assert.equal(posStride.natType, 'symmetric')
+    assert.equal(posStride.reflexiveEndpoint, '198.51.100.10:41000')
+    assert.equal(posStride.portDelta, 5)
+
+    // Same IP, negative stride (-3) -> symmetric with portDelta = -3
+    primary.behavior = () => ({ ip: '198.51.100.10', port: 41000 })
+    alt.behavior = () => ({ ip: '198.51.100.10', port: 40997 })
+    const negStride = await probeBoth(primary, alt)
+    assert.equal(negStride.natType, 'symmetric')
+    assert.equal(negStride.reflexiveEndpoint, '198.51.100.10:41000')
+    assert.equal(negStride.portDelta, -3)
+  } finally {
+    await primary.close()
+    await alt.close()
+  }
+})
+
+test('probe rejects STUN reflexive port 0 and never produces an impossible ±65535 portDelta', async () => {
+  const primary = await startFakeStun()
+  const alt = await startFakeStun()
+  try {
+    primary.behavior = () => ({ ip: '198.51.100.10', port: 0 })
+    alt.behavior = () => ({ ip: '198.51.100.10', port: 65535 })
+    const zeroPrimary = await probeBoth(primary, alt, 100)
+    assert.equal(zeroPrimary.natType, 'unknown')
+    assert.equal(zeroPrimary.reflexiveEndpoint, null)
+    assert.equal(zeroPrimary.portDelta, undefined)
+
+    primary.behavior = () => ({ ip: '198.51.100.10', port: 41000 })
+    alt.behavior = () => ({ ip: '198.51.100.10', port: 0 })
+    const zeroAlt = await probeBoth(primary, alt, 100)
+    assert.equal(zeroAlt.natType, 'unknown')
+    assert.equal(zeroAlt.reflexiveEndpoint, '198.51.100.10:41000')
+    assert.equal(zeroAlt.portDelta, undefined)
+  } finally {
+    await primary.close()
+    await alt.close()
+  }
+})
+
+/**
+ * In-process virtual UDP router simulating a port-restricted cone NAT and a
+ * symmetric NAT middlebox (with configurable port allocation sequence) so
+ * port-prediction hole-punch tests are 100% deterministic with zero OS port races.
+ */
+function createNatMiddleboxNetwork() {
+  const routes = new Map()
+  const sentLog = []
+
+  function deliver(srcIp, srcPort, dstIp, dstPort, buf) {
+    const handler = routes.get(`${dstIp}:${dstPort}`)
+    if (!handler) return
+    handler(Buffer.from(buf), { address: srcIp, port: srcPort })
+  }
+
+  function makeHostSocket(localIp, localPort, onOutbound) {
+    const sock = new EventEmitter()
+    let closed = false
+    sock.address = () => ({ address: localIp, port: localPort, family: 'IPv4' })
+    sock.bind = (_opts, cb) => { if (typeof cb === 'function') cb() }
+    sock.setRecvBufferSize = () => {}
+    sock.setSendBufferSize = () => {}
+    sock.close = (cb) => {
+      if (closed) return
+      closed = true
+      if (typeof cb === 'function') cb()
+      sock.emit('close')
+    }
+    sock.send = (buf, port, host, cb) => {
+      if (closed) {
+        if (typeof cb === 'function') cb(new Error('socket closed'))
+        return
+      }
+      sentLog.push({ from: `${localIp}:${localPort}`, to: `${host}:${port}` })
+      onOutbound(Buffer.from(buf), host, port)
+      if (typeof cb === 'function') cb(null)
+    }
+    return sock
+  }
+
+  function attachConePeer(localIp, localPort, extIp, extPort) {
+    const allowedRemotes = new Set()
+    const sock = makeHostSocket(localIp, localPort, (buf, dstIp, dstPort) => {
+      allowedRemotes.add(`${dstIp}:${dstPort}`)
+      queueMicrotask(() => deliver(extIp, extPort, dstIp, dstPort, buf))
+    })
+    routes.set(`${extIp}:${extPort}`, (buf, rinfo) => {
+      if (!allowedRemotes.has(`${rinfo.address}:${rinfo.port}`)) return
+      sock.emit('message', buf, rinfo)
+    })
+    return { sock, extEndpoint: `${extIp}:${extPort}`, extIp, extPort }
+  }
+
+  function attachSymmetricPeer(localIp, localPort, extIp, allocatePort) {
+    const dstToExtPort = new Map()
+    const sock = makeHostSocket(localIp, localPort, (buf, dstIp, dstPort) => {
+      const dstKey = `${dstIp}:${dstPort}`
+      let mappedPort = dstToExtPort.get(dstKey)
+      if (mappedPort === undefined) {
+        mappedPort = allocatePort(dstKey)
+        dstToExtPort.set(dstKey, mappedPort)
+        routes.set(`${extIp}:${mappedPort}`, (inBuf, rinfo) => {
+          if (`${rinfo.address}:${rinfo.port}` !== dstKey) return
+          sock.emit('message', inBuf, rinfo)
+        })
+      }
+      queueMicrotask(() => deliver(extIp, mappedPort, dstIp, dstPort, buf))
+    })
+    return {
+      sock,
+      extIp,
+      mappedPortFor: (dstEndpoint) => dstToExtPort.get(dstEndpoint),
+    }
+  }
+
+  return { attachConePeer, attachSymmetricPeer, sentLog }
+}
+
+async function flushMicrotasks(rounds = 12) {
+  for (let i = 0; i < rounds; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+}
+
+function makePredictionManager(identity, clock, sent, options = {}) {
+  const sock = new EventEmitter()
+  sock.address = () => ({ address: '127.0.0.1', port: 55555, family: 'IPv4' })
+  sock.bind = (_opts, cb) => { if (typeof cb === 'function') cb() }
+  sock.setRecvBufferSize = () => {}
+  sock.setSendBufferSize = () => {}
+  sock.close = () => {}
+  sock.send = (buf, port, host) => { sent.push({ at: clock.now(), host, port }) }
+  return new PeerPunchManager({
+    networkId: NET_ID,
+    identity,
+    socket: sock,
+    socket6: null,
+    clock,
+    punchIntervalMs: options.punchIntervalMs ?? 1_000,
+    punchRounds: options.punchRounds ?? 10,
+    punchWindowMs: options.punchWindowMs ?? 5_000,
+  })
+}
+
+test('symmetric NAT middlebox: cone peer establishes direct UDP session with sequential and fixed-stride symmetric peers', async () => {
+  const cases = [
+    { name: 'sequential (+1)', primaryPort: 40000, delta: 1, peerPort: 40002, passDelta: true },
+    { name: 'fixed-stride (+3)', primaryPort: 42000, delta: 3, peerPort: 42006, passDelta: true },
+    { name: 'negative-stride (-2)', primaryPort: 44000, delta: -2, peerPort: 43996, passDelta: true },
+    { name: 'legacy missing portDelta on sequential NAT', primaryPort: 46000, delta: 1, peerPort: 46002, passDelta: false },
+  ]
+
+  for (const tc of cases) {
+    const net = createNatMiddleboxNetwork()
+    const coneId = generatePeerIdentity()
+    const symId = generatePeerIdentity()
+    const coneClock = manualClock()
+    const symClock = manualClock()
+    const coneHost = net.attachConePeer('10.0.0.2', 51000, '198.51.100.1', 51000)
+    const symHost = net.attachSymmetricPeer('10.0.1.2', 52000, '203.0.113.5', () => tc.peerPort)
+
+    const coneReady = []
+    const symReady = []
+    const coneMgr = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: coneId,
+      socket: coneHost.sock,
+      socket6: null,
+      clock: coneClock,
+      onDirectReady: (_id, info) => coneReady.push(info),
+    })
+    const symMgr = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: symId,
+      socket: symHost.sock,
+      socket6: null,
+      clock: symClock,
+      onDirectReady: (_id, info) => symReady.push(info),
+    })
+
+    try {
+      // Symmetric peer punches cone peer first, opening its NAT mapping at tc.peerPort
+      symMgr.beginPunch({
+        peerNodeId: coneId.nodeId,
+        peerPublicKeyHex: coneId.publicKeyHex,
+        lanEndpoints: [],
+        reflexiveEndpoint: coneHost.extEndpoint,
+        localNatType: 'symmetric',
+        peerNatType: 'cone',
+      })
+      await flushMicrotasks()
+      assert.equal(symHost.mappedPortFor(coneHost.extEndpoint), tc.peerPort)
+
+      // Cone peer begins punch with reflexiveEndpoint anchored at STUN primaryPort + stride
+      coneMgr.beginPunch({
+        peerNodeId: symId.nodeId,
+        peerPublicKeyHex: symId.publicKeyHex,
+        lanEndpoints: [],
+        reflexiveEndpoint: `${symHost.extIp}:${tc.primaryPort}`,
+        localNatType: 'cone',
+        peerNatType: 'symmetric',
+        ...(tc.passDelta ? { peerPortDelta: tc.delta } : {}),
+      })
+      await flushMicrotasks()
+
+      assert.equal(coneReady.length, 1, `${tc.name}: cone peer must reach direct`)
+      assert.equal(symReady.length, 1, `${tc.name}: symmetric peer must reach direct`)
+      assert.equal(coneReady[0].endpoint, `${symHost.extIp}:${tc.peerPort}`, `${tc.name}: cone adopts exact mapped port`)
+      assert.equal(symReady[0].endpoint, coneHost.extEndpoint, `${tc.name}: symmetric adopts cone endpoint`)
+      assert.equal(coneReady[0].mode, 'p2p')
+      assert.deepEqual(
+        coneMgr.sessions.get(symId.nodeId).predictedTargets,
+        [],
+        `${tc.name}: completeDirect clears predictedTargets`,
+      )
+
+      // Verify predicted port spray stops immediately after direct handshake completes
+      const sentBeforeAdvance = net.sentLog.filter((e) => e.from === '10.0.0.2:51000').length
+      coneClock.advance(500)
+      await flushMicrotasks()
+      const sentAfterAdvance = net.sentLog.filter((e) => e.from === '10.0.0.2:51000').length
+      assert.equal(sentAfterAdvance, sentBeforeAdvance, `${tc.name}: no further predicted spray after completeDirect`)
+    } finally {
+      coneMgr.close()
+      symMgr.close()
+    }
+  }
+})
+
+test('symmetric NAT middlebox: symmetric-to-symmetric and random-port symmetric bound probe counts and fall back cleanly', async () => {
+  // 1. Symmetric-to-symmetric: neither side sprays predicted ports
+  {
+    const net = createNatMiddleboxNetwork()
+    const aId = generatePeerIdentity()
+    const bId = generatePeerIdentity()
+    const aClock = manualClock()
+    const bClock = manualClock()
+    const aHost = net.attachSymmetricPeer('10.0.2.1', 53000, '198.51.100.20', () => 60001)
+    const bHost = net.attachSymmetricPeer('10.0.2.2', 53001, '203.0.113.20', () => 61001)
+    const fallbacks = []
+    const aMgr = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: aId,
+      socket: aHost.sock,
+      socket6: null,
+      clock: aClock,
+      punchRounds: 4,
+      punchIntervalMs: 100,
+      punchWindowMs: 500,
+      onPunchFallback: (id) => fallbacks.push(id),
+    })
+    const bMgr = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: bId,
+      socket: bHost.sock,
+      socket6: null,
+      clock: bClock,
+      punchRounds: 4,
+      punchIntervalMs: 100,
+      punchWindowMs: 500,
+      onPunchFallback: (id) => fallbacks.push(id),
+    })
+    try {
+      aMgr.beginPunch({
+        peerNodeId: bId.nodeId,
+        peerPublicKeyHex: bId.publicKeyHex,
+        lanEndpoints: [],
+        reflexiveEndpoint: '203.0.113.20:61000',
+        localNatType: 'symmetric',
+        peerNatType: 'symmetric',
+        peerPortDelta: 1,
+      })
+      bMgr.beginPunch({
+        peerNodeId: aId.nodeId,
+        peerPublicKeyHex: aId.publicKeyHex,
+        lanEndpoints: [],
+        reflexiveEndpoint: '198.51.100.20:60000',
+        localNatType: 'symmetric',
+        peerNatType: 'symmetric',
+        peerPortDelta: 1,
+      })
+      aClock.advance(500)
+      bClock.advance(500)
+      await flushMicrotasks()
+
+      const aSends = net.sentLog.filter((e) => e.from === '10.0.2.1:53000')
+      const bSends = net.sentLog.filter((e) => e.from === '10.0.2.2:53001')
+      assert.equal(aSends.length, 4, 'symmetric-to-symmetric sends only 1 exact reflexive probe per round (no spray)')
+      assert.equal(bSends.length, 4, 'symmetric-to-symmetric sends only 1 exact reflexive probe per round (no spray)')
+      assert.equal(fallbacks.length, 2, 'both symmetric peers fall back cleanly at punchWindowMs')
+    } finally {
+      aMgr.close()
+      bMgr.close()
+    }
+  }
+
+  // 2. Cone-to-random-port symmetric NAT: bounded probe count per round, clean fallback
+  {
+    const net = createNatMiddleboxNetwork()
+    const coneId = generatePeerIdentity()
+    const symId = generatePeerIdentity()
+    const coneClock = manualClock()
+    const coneHost = net.attachConePeer('10.0.3.1', 54000, '198.51.100.30', 54000)
+    const symHost = net.attachSymmetricPeer('10.0.3.2', 54001, '203.0.113.30', () => 58765)
+    const fallbacks = []
+    const coneMgr = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: coneId,
+      socket: coneHost.sock,
+      socket6: null,
+      clock: coneClock,
+      punchRounds: 3,
+      punchIntervalMs: 100,
+      punchWindowMs: 400,
+      onPunchFallback: (id) => fallbacks.push(id),
+    })
+    try {
+      // Base port near upper boundary (65530) with delta +2 also exercises port clamping to <= 65535
+      coneMgr.beginPunch({
+        peerNodeId: symId.nodeId,
+        peerPublicKeyHex: symId.publicKeyHex,
+        lanEndpoints: [],
+        reflexiveEndpoint: `${symHost.extIp}:65530`,
+        localNatType: 'cone',
+        peerNatType: 'symmetric',
+        peerPortDelta: 2,
+      })
+      const predicted = coneMgr.sessions.get(symId.nodeId).predictedTargets
+      assert.deepEqual(predicted, [
+        `${symHost.extIp}:65532`,
+        `${symHost.extIp}:65534`,
+        `${symHost.extIp}:65528`,
+        `${symHost.extIp}:65526`,
+        `${symHost.extIp}:65524`,
+        `${symHost.extIp}:65522`,
+      ], 'ports above 65535 are excluded from the upper-boundary spray')
+      const round0Sends = net.sentLog.filter((e) => e.from === '10.0.3.1:54000')
+      assert.ok(round0Sends.length > 1, 'cone-to-symmetric emits predicted probes')
+      assert.equal(round0Sends.length, 1 + predicted.length, 'one reflexive probe plus the bounded predicted spray')
+      assert.ok(round0Sends.length <= 25, `probes per round bounded to <= 1 reflexive + 24 predicted (got ${round0Sends.length})`)
+      for (const entry of round0Sends) {
+        const port = Number(entry.to.split(':')[1])
+        assert.ok(port >= 1 && port <= 65535, `predicted port ${port} must stay within [1, 65535]`)
+      }
+
+      coneClock.advance(400)
+      await flushMicrotasks()
+      assert.deepEqual(fallbacks, [symId.nodeId], 'random-port symmetric NAT falls back cleanly after punchWindowMs')
+      const totalSends = net.sentLog.filter((e) => e.from === '10.0.3.1:54000').length
+      assert.equal(totalSends, round0Sends.length * 3, 'exact bounded probe budget across all 3 rounds')
+    } finally {
+      coneMgr.close()
+    }
+  }
+})
+
+test('port prediction skips stride spray when |portDelta| exceeds 256 and keeps the predictable budget bounded', () => {
+  const local = generatePeerIdentity()
+  const clock = manualClock()
+  const sent = []
+  const mgr = makePredictionManager(local, clock, sent)
+  try {
+    const skipped = [15_000, 257, -257, 0, Number.NaN, 2.5]
+    for (const [index, delta] of skipped.entries()) {
+      const peer = generatePeerIdentity()
+      sent.length = 0
+      mgr.beginPunch({
+        peerNodeId: peer.nodeId,
+        peerPublicKeyHex: peer.publicKeyHex,
+        lanEndpoints: [],
+        reflexiveEndpoint: `203.0.113.${10 + index}:41000`,
+        localNatType: 'cone',
+        peerNatType: 'symmetric',
+        peerPortDelta: delta,
+      })
+      assert.deepEqual(mgr.sessions.get(peer.nodeId).predictedTargets, [], `stride ${String(delta)} must not spray`)
+      assert.deepEqual(sent.map((entry) => entry.port), [41000], `stride ${String(delta)} probes only the exact endpoint`)
+    }
+
+    // The maximum predictable stride stays inside the 24-port spray budget and
+    // never duplicates a candidate that arrived through the normal path.
+    const boundaryPeer = generatePeerIdentity()
+    mgr.beginPunch({
+      peerNodeId: boundaryPeer.nodeId,
+      peerPublicKeyHex: boundaryPeer.publicKeyHex,
+      lanEndpoints: ['203.0.113.99:41256'],
+      reflexiveEndpoint: '203.0.113.99:41000',
+      localNatType: 'cone',
+      peerNatType: 'symmetric',
+      peerPortDelta: 256,
+    })
+    const predicted = mgr.sessions.get(boundaryPeer.nodeId).predictedTargets
+    assert.equal(predicted.length, 23, 'one duplicate candidate is excluded while the rest stay inside the 24-port budget')
+    assert.equal(predicted.includes('203.0.113.99:41256'), false, 'predicted targets never duplicate an existing candidate')
+    assert.equal(new Set(predicted).size, predicted.length, 'predicted targets are unique')
+    for (const endpoint of predicted) {
+      const port = Number(endpoint.split(':')[1])
+      assert.ok(port >= 1 && port <= 65535, `predicted port ${port} stays in 1..65535`)
+    }
+  } finally {
+    mgr.close()
+  }
+})
+
+test('predicted HELLOs stay within the 24-port budget in every punch round under alternating strides', () => {
+  const local = generatePeerIdentity()
+  const clock = manualClock()
+  const sent = []
+  const mgr = makePredictionManager(local, clock, sent, {
+    punchIntervalMs: 100,
+    punchRounds: 10,
+    punchWindowMs: 1_000,
+  })
+  const peer = generatePeerIdentity()
+  const base = '203.0.113.77:41000'
+  const begin = (delta, extra = {}) => mgr.beginPunch({
+    peerNodeId: peer.nodeId,
+    peerPublicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: base,
+    localNatType: 'cone',
+    peerNatType: 'symmetric',
+    peerPortDelta: delta,
+    ...extra,
+  })
+  try {
+    for (let elapsed = 0; elapsed <= 240; elapsed += 20) {
+      begin(
+        elapsed % 40 === 0 ? 3 : 5,
+        elapsed === 60 ? { lanEndpoints: ['203.0.113.77:41111'] } : {},
+      )
+      clock.advance(20)
+    }
+
+    const candidatePorts = new Set([41000, 41111])
+    const predicted = sent.filter((entry) => !candidatePorts.has(entry.port))
+    const buckets = new Map()
+    for (const entry of predicted) {
+      const round = Math.floor(entry.at / 100)
+      buckets.set(round, (buckets.get(round) ?? 0) + 1)
+    }
+    assert.deepEqual([...buckets.keys()].sort((a, b) => a - b), [0, 1, 2])
+    for (const [round, count] of buckets) {
+      assert.ok(count <= 24, `round ${round} sent ${count} predicted HELLOs, above the 24-port budget`)
+    }
+    assert.equal(buckets.get(0), 24, 'the initial round still sprays the full budget')
+    assert.equal(buckets.get(1), 24, 'the next scheduled round gets a fresh 24-port budget')
+    assert.equal(buckets.get(2), 24, 'alternating strides cannot compound the per-round budget')
+    assert.equal(predicted.length, 72, 'excess stride updates wait for the next scheduled round')
+    assert.ok(
+      sent.some((entry) => entry.at === 60 && entry.port === 41111),
+      'ordinary candidate additions still send immediately while the predicted budget is exhausted',
+    )
+  } finally {
+    mgr.close()
+  }
+})
+
+test('port prediction clamps predicted ports to 1..65535 at both boundaries', () => {
+  const local = generatePeerIdentity()
+  const clock = manualClock()
+  const sent = []
+  const mgr = makePredictionManager(local, clock, sent)
+  try {
+    const upperPeer = generatePeerIdentity()
+    mgr.beginPunch({
+      peerNodeId: upperPeer.nodeId,
+      peerPublicKeyHex: upperPeer.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: '203.0.113.5:65530',
+      localNatType: 'cone',
+      peerNatType: 'symmetric',
+      peerPortDelta: 2,
+    })
+    assert.deepEqual(mgr.sessions.get(upperPeer.nodeId).predictedTargets, [
+      '203.0.113.5:65532',
+      '203.0.113.5:65534',
+      '203.0.113.5:65528',
+      '203.0.113.5:65526',
+      '203.0.113.5:65524',
+      '203.0.113.5:65522',
+    ], 'positive stride above 65535 is excluded')
+    assert.deepEqual(sent.map((entry) => entry.port), [65530, 65532, 65534, 65528, 65526, 65524, 65522])
+    assert.ok(sent.every((entry) => entry.port >= 1 && entry.port <= 65535))
+
+    sent.length = 0
+    const lowerPeer = generatePeerIdentity()
+    mgr.beginPunch({
+      peerNodeId: lowerPeer.nodeId,
+      peerPublicKeyHex: lowerPeer.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: '203.0.113.6:2',
+      localNatType: 'cone',
+      peerNatType: 'symmetric',
+      peerPortDelta: -2,
+    })
+    assert.deepEqual(mgr.sessions.get(lowerPeer.nodeId).predictedTargets, [
+      '203.0.113.6:4',
+      '203.0.113.6:6',
+      '203.0.113.6:8',
+      '203.0.113.6:10',
+    ], 'negative stride at or below 0 is excluded')
+    assert.deepEqual(sent.map((entry) => entry.port), [2, 4, 6, 8, 10])
+    assert.ok(sent.every((entry) => entry.port >= 1 && entry.port <= 65535))
+  } finally {
+    mgr.close()
+  }
+})
+
+test('beginPunch clears stale predictedTargets when peer leaves symmetric or stride becomes null', () => {
+  const local = generatePeerIdentity()
+  const clock = manualClock()
+  const sent = []
+  const mgr = makePredictionManager(local, clock, sent)
+  const peer = generatePeerIdentity()
+  const info = (overrides = {}) => ({
+    peerNodeId: peer.nodeId,
+    peerPublicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: '203.0.113.5:41000',
+    localNatType: 'cone',
+    peerNatType: 'symmetric',
+    peerPortDelta: 3,
+    ...overrides,
+  })
+  try {
+    mgr.beginPunch(info())
+    assert.ok(mgr.sessions.get(peer.nodeId).predictedTargets.length > 0)
+
+    mgr.beginPunch(info({ peerNatType: 'cone', peerPortDelta: null }))
+    assert.deepEqual(mgr.sessions.get(peer.nodeId).predictedTargets, [], 'peer leaving symmetric clears the spray')
+
+    mgr.beginPunch(info())
+    assert.ok(mgr.sessions.get(peer.nodeId).predictedTargets.length > 0)
+
+    mgr.beginPunch(info({ peerPortDelta: null }))
+    assert.deepEqual(mgr.sessions.get(peer.nodeId).predictedTargets, [], 'an explicit null stride clears the spray')
+
+    mgr.beginPunch(info())
+    assert.ok(mgr.sessions.get(peer.nodeId).predictedTargets.length > 0)
+
+    mgr.beginPunch(info({ localNatType: 'symmetric' }))
+    assert.deepEqual(mgr.sessions.get(peer.nodeId).predictedTargets, [], 'local NAT losing prediction eligibility clears the spray')
+
+    mgr.beginPunch(info({ localNatType: 'public' }))
+    assert.ok(mgr.sessions.get(peer.nodeId).predictedTargets.length > 0, 'public local NAT predicts again')
+
+    clock.advance(5_000)
+    assert.equal(mgr.peerState(peer.nodeId)?.state, 'idle')
+    assert.deepEqual(mgr.sessions.get(peer.nodeId).predictedTargets, [], 'punch window expiry clears the spray before silent reprobe')
+  } finally {
+    mgr.close()
+  }
+})
+
 const tick = () => new Promise((resolve) => setImmediate(resolve))
 
 test('PeerPunchManager recovers owned IPv4 socket with bounded bind retry backoff and send-path recovery', async (t) => {
