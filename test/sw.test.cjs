@@ -14,7 +14,7 @@
  * ?rev=<content hash> plugin batches); everything else stays network-first.
  */
 'use strict'
-const { test } = require('node:test')
+const { test, afterEach } = require('node:test')
 const assert = require('node:assert')
 const fs = require('node:fs')
 const path = require('node:path')
@@ -23,6 +23,12 @@ const vm = require('node:vm')
 const SW_SOURCE = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'sw.js'), 'utf8')
 const OFFLINE_PAGE = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'offline.html'), 'utf8')
 const ORIGIN = 'https://x.test'
+const loadSwTimeouts = new Set()
+
+afterEach(() => {
+  for (const handle of loadSwTimeouts) clearTimeout(handle)
+  loadSwTimeouts.clear()
+})
 
 function loadSw(fetchImpl, opts) {
   const o = opts || {}
@@ -89,8 +95,20 @@ function loadSw(fetchImpl, opts) {
     },
     addEventListener: (type, fn) => { listeners[type] = fn }
   }
+  const defaultSetTimeout = (fn, ms, ...args) => {
+    const handle = setTimeout((...cbArgs) => {
+      loadSwTimeouts.delete(handle)
+      return fn(...cbArgs)
+    }, ms, ...args)
+    loadSwTimeouts.add(handle)
+    return handle
+  }
+  const defaultClearTimeout = (handle) => {
+    loadSwTimeouts.delete(handle)
+    clearTimeout(handle)
+  }
   const context = vm.createContext({ self, caches, fetch: fetchFn, URL, Set, Response, Request, console,
-    ReadableStream: o.noStreams ? undefined : ReadableStream, TextEncoder, setTimeout: o.setTimeout || setTimeout, clearTimeout: o.clearTimeout || clearTimeout })
+    ReadableStream: o.noStreams ? undefined : ReadableStream, TextEncoder, setTimeout: o.setTimeout || defaultSetTimeout, clearTimeout: o.clearTimeout || defaultClearTimeout })
   vm.runInContext(SW_SOURCE, context, { filename: 'sw.js' })
   const rawMessage = listeners.message
   const signalWarmReady = () => {
@@ -1636,9 +1654,17 @@ test('sw: 304 revalidation reports a running page whose entry or boot signature 
   assert.strictEqual(messages[0].etag, 'W/"e304"')
 })
 
-test('sw: inject.js entry script failure navigates with __dsh_pwa_retry=2 once', async () => {
+test('sw: inject.js entry script failure navigates with __dsh_pwa_retry=2 once', async (t) => {
   const vm = require('node:vm')
   const injectSrc = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const activeTimeouts = new Set()
+  const activeIntervals = new Set()
+  t.after(() => {
+    for (const handle of activeTimeouts) clearTimeout(handle)
+    activeTimeouts.clear()
+    for (const handle of activeIntervals) clearInterval(handle)
+    activeIntervals.clear()
+  })
   const winListeners = {}
   const docListeners = {}
   const navigations = []
@@ -1704,10 +1730,29 @@ test('sw: inject.js entry script failure navigates with __dsh_pwa_retry=2 once',
     Object,
     JSON,
     Promise,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
+    setTimeout: (fn, ms, ...args) => {
+      const handle = setTimeout((...cbArgs) => {
+        activeTimeouts.delete(handle)
+        return fn(...cbArgs)
+      }, ms, ...args)
+      activeTimeouts.add(handle)
+      handle?.unref?.()
+      return handle
+    },
+    clearTimeout: (handle) => {
+      activeTimeouts.delete(handle)
+      clearTimeout(handle)
+    },
+    setInterval: (fn, ms, ...args) => {
+      const handle = setInterval(fn, ms, ...args)
+      activeIntervals.add(handle)
+      handle?.unref?.()
+      return handle
+    },
+    clearInterval: (handle) => {
+      activeIntervals.delete(handle)
+      clearInterval(handle)
+    },
     console
   }
   vm.runInNewContext(injectSrc, sandbox, { filename: 'inject.js' })
