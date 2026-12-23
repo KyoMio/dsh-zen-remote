@@ -3654,6 +3654,10 @@ test('Perf: encrypted UDP ACK(0) promotion beacon clears peer-relay hold after 2
   const identityA = ensurePeerIdentity(stateFileA)
   const identityB = generatePeerIdentity()
   const rawSocketA = await openUdp()
+  let pongs = 0
+  rawSocketA.on('message', (packet) => {
+    if (packet[3] === PeerFrameType.PONG) pongs += 1
+  })
   const natSocketA = makeP2pNatSocket(rawSocketA, clock)
   const socketB = await openUdp()
   const gateB = makeGate(socketB)
@@ -3768,19 +3772,20 @@ test('Perf: encrypted UDP ACK(0) promotion beacon clears peer-relay hold after 2
   mgrB.beginPunch({ peerNodeId: identityA.nodeId, peerPublicKeyHex: identityA.publicKeyHex, lanEndpoints: [] })
   engine.resumeFromState()
   await waitFor(() => logs.some((l) => l.includes('direct ready')) && mgrB.peerState(identityA.nodeId)?.state === 'direct', 'direct ready')
-  await sleep(20)
-  clock.advance(150)
-  await sleep(20)
-  clock.advance(150)
+  // Allow the handshake retry first, then wait for a sample to arm the follow-up.
+  clock.advance(100)
+  await waitFor(() => engine.status().peers[0]?.directRttMs != null, 'first direct RTT recorded')
+  clock.advance(100)
   await waitFor(() => engine.status().peers[0]?.path === 'p2p', 'promoted to p2p')
   muxB.enableRelayPath(identityA.nodeId)
   await waitFor(() => muxB.sessions.get(identityA.nodeId)?.ciphers !== null, 'muxB WS ciphers ready')
   muxB.setDirectPath(identityA.nodeId, mgrB.frameSenderFor(identityA.nodeId))
-  // Step clock across keepalive ticks cleanly without inflating virtual RTT > directMaxRttMs.
-  clock.advance(KEEPALIVE_MS)
-  await sleep(20)
-  clock.advance(KEEPALIVE_MS)
-  await sleep(20)
+  // Let the real socket finish each exchange before advancing the virtual clock.
+  for (let tick = 0; tick < 2; tick++) {
+    const before = pongs
+    clock.advance(KEEPALIVE_MS)
+    await waitFor(() => pongs > before, 'keepalive PONG received')
+  }
 
   // B demotes to relay via WS PING(0) -> A gets peer-relay demotion with 30s hold.
   muxB.setRelayPath(identityA.nodeId)
@@ -3788,12 +3793,11 @@ test('Perf: encrypted UDP ACK(0) promotion beacon clears peer-relay hold after 2
 
   // Advance 2500ms (< 30s hold) and send B's UDP ACK(0) promotion beacon -> A clears peer-relay hold & re-promotes.
   clock.advance(2_500)
+  const beforeBeacon = pongs
   muxB.setDirectPath(identityA.nodeId, mgrB.frameSenderFor(identityA.nodeId))
   mgrB.frameSenderFor(identityA.nodeId)(PeerFrameType.ACK, 0, Buffer.alloc(0), 0)
-  await sleep(20)
-  clock.advance(150)
-  await sleep(20)
-  clock.advance(150)
+  await waitFor(() => pongs > beforeBeacon, 'promotion probe PONG received')
+  clock.advance(100)
   await waitFor(() => engine.status().peers[0]?.path === 'p2p', 'peer-relay hold cleared by ACK(0) so both re-promote together')
 })
 
