@@ -10,8 +10,11 @@ import {
   A11Y_LIGHT_COLORS,
   A11Y_TOKENS_CSS,
 } from '../src/client/styles/a11y-tokens.css.ts'
+import { HEADER_CSS } from '../src/client/styles/header.css.ts'
 import { HOME_CSS } from '../src/client/styles/home.css.ts'
 import { INFO_CSS } from '../src/client/styles/info.css.ts'
+import { REMOTE_SESSION_CSS } from '../src/client/styles/remote-session.css.ts'
+import { REMOTE_WORKSPACE_SIDEBAR_CSS } from '../src/client/styles/remote-workspace-sidebar.css.ts'
 import { SETTINGS_CSS } from '../src/client/settings/settings-css.ts'
 import { REMOTE_STATUS_CSS } from '../src/client/remote-status-css.ts'
 import { REMOTE_SHARE_CSS } from '../src/client/remote-share-css.ts'
@@ -460,4 +463,149 @@ test('M7: forced-colors keeps badge glyph shapes distinguishable with system col
   const forcedBlock = A11Y_TOKENS_CSS.slice(A11Y_TOKENS_CSS.indexOf('@media (forced-colors: active)'))
   assert.match(forcedBlock, /\.zr-badge-icon-glyph,\s*\n\s*\.zr-badge-icon-glyph\[data-tone="ok"\]\s*\{[^}]*forced-color-adjust:\s*none;[^}]*color:\s*ButtonText/)
   assert.match(forcedBlock, /\.zr-badge-icon-glyph \.zr-badge-knockout\s*\{[^}]*fill:\s*ButtonFace;[^}]*stroke:\s*ButtonFace/)
+})
+
+test('all six client CSS modules route fallbacks through --zr-* tokens and meet WCAG 2.2 AA text/non-text contrast', () => {
+  const mixHexOverSurface = (fgHex, alpha, surfaceHex) => {
+    const [r, g, b] = parseHex(fgHex)
+    return compositeOver([r, g, b, alpha], surfaceHex)
+  }
+
+  // 1. remote-session.css.ts: .zr-download-action default, focus-visible, error, ready, hover
+  const downloadSection = REMOTE_SESSION_CSS.slice(REMOTE_SESSION_CSS.indexOf('.zr-download-action'))
+  assert.match(downloadSection, /color:\s*var\(--dsw-alias-label-secondary,\s*var\(--zr-label-secondary,\s*#4d5664\)\)/)
+  assert.match(downloadSection, /outline:\s*2px solid var\(--dsw-focus-ring-color,\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-focus-ring,\s*#2f55c6\)\)\)/)
+  assert.match(downloadSection, /color:\s*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
+  assert.match(downloadSection, /background:\s*color-mix\(in srgb,\s*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)\s*8%,\s*transparent\)/)
+  assert.match(downloadSection, /color:\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)/)
+  assert.match(downloadSection, /background:\s*color-mix\(in srgb,\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)\s*10%,\s*transparent\)/)
+  assert.match(downloadSection, /background:\s*color-mix\(in srgb,\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)\s*16%,\s*transparent\)/)
+  assert.match(downloadSection, /color:\s*var\(--dsw-alias-label-primary,\s*var\(--zr-label-primary,\s*#111827\)\)/)
+  assert.doesNotMatch(downloadSection, /#6b7280|#dc2626|#4f6ef7/i)
+
+  // 2. wizard-css.ts: deviceBadge (warn/invalid) and goalBadge[data-tone="primary"]
+  assert.match(WIZARD_CSS, /\.zr-wizard-deviceBadge\[data-tone="warn"\]\s*\{[^}]*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(WIZARD_CSS, /\.zr-wizard-deviceBadge\[data-tone="invalid"\]\s*\{[^}]*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
+  const goalBadgeMatch = WIZARD_CSS.match(/\.zr-wizard-goalBadge\[data-tone="primary"\]\s*\{([^}]*)\}/)
+  assert.ok(goalBadgeMatch, 'goalBadge[data-tone="primary"] rule must exist')
+  assert.match(goalBadgeMatch[1], /background:\s*color-mix\(in srgb,\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)\s*14%,\s*transparent\)/)
+  assert.match(goalBadgeMatch[1], /color:\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)/)
+  assert.doesNotMatch(goalBadgeMatch[1], /#4f6ef7|rgba\(79,\s*110,\s*247/i)
+
+  // 3. settings-css.ts: error/warn/ok fallbacks use --zr-* and no body[data-ds-dark-theme]-only overrides remain
+  assert.match(SETTINGS_CSS, /\.zr-settings-hint\[data-invalid="true"\]\s*\{[^}]*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-status-line\[data-down="true"\]\s*\{[^}]*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-badge\[data-invalid="true"\]\s*\{[^}]*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-limit-alert\[data-invalid="true"\]\s*\{[^}]*color:\s*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-version-pill\s*\{[^}]*color:\s*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-push-badge\[data-live="true"\]\s*\{[^}]*var\(--dsw-alias-state-success-primary,\s*var\(--zr-ok,\s*#1e7346\)\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-push-badge\[data-warn="true"\]\s*\{[^}]*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-push-status\[data-tone="positive"\]\s*\{[^}]*var\(--dsw-alias-state-success-primary,\s*var\(--zr-ok,\s*#1e7346\)\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-push-status\[data-tone="warn"\]\s*\{[^}]*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-push-status\[data-tone="warn"\] \.zr-settings-push-status-title\s*\{[^}]*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.doesNotMatch(SETTINGS_CSS, /#d5304f|#b45309|#16a34a|#4ade80|#fbbf24/i)
+  assert.doesNotMatch(SETTINGS_CSS, /body\[data-ds-dark-theme\]\s+\[data-zen-remote="settings"\]/)
+
+  // 4. home.css.ts & header.css.ts: no low-contrast rgba(0, 0, 0, .5/.4) label fallbacks
+  for (const attr of ['home-row-status', 'home-empty', 'home-sheet-title', 'pwa-install-close']) {
+    assert.match(
+      HOME_CSS,
+      new RegExp(`\\[data-mobile-nav="${attr}"\\]\\s*\\{[^}]*var\\(--dsw-alias-label-secondary,\\s*var\\(--zr-label-secondary,\\s*#4d5664\\)\\)`),
+      `HOME_CSS ${attr} must route through --zr-label-secondary`,
+    )
+  }
+  assert.match(HOME_CSS, /\[data-mobile-nav="home-row-time"\]\s*\{[^}]*var\(--dsw-alias-label-tertiary,\s*var\(--zr-label-tertiary,\s*#595f6b\)\)/)
+  assert.doesNotMatch(HOME_CSS, /rgba\(0,\s*0,\s*0,\s*\.?[45]\)/)
+
+  for (const attr of ['header-activity', 'header-viewrow']) {
+    assert.match(
+      HEADER_CSS,
+      new RegExp(`\\[data-mobile-nav="${attr}"\\]\\s*\\{[^}]*var\\(--dsw-alias-label-secondary,\\s*var\\(--zr-label-secondary,\\s*#4d5664\\)\\)`),
+      `HEADER_CSS ${attr} must route through --zr-label-secondary`,
+    )
+  }
+  assert.doesNotMatch(HEADER_CSS, /rgba\(0,\s*0,\s*0,\s*\.?[45]\)/)
+
+  // 5. remote-workspace-sidebar.css.ts: dot tokens + focus-visible + forced-colors
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /--zr-ws-online-dot:\s*var\(--dsw-alias-state-success-primary,\s*var\(--zr-ok,\s*#1e7346\)\)/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /--zr-ws-offline-dot:\s*var\(--dsw-alias-label-tertiary,\s*var\(--zr-label-tertiary,\s*#595f6b\)\)/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /--zr-ws-unknown-dot:\s*var\(--dsw-alias-state-warn-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /--zr-ws-error-dot:\s*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
+  assert.match(
+    REMOTE_WORKSPACE_SIDEBAR_CSS,
+    /\[data-zr-ws-header-toggle="1"\]:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--zr-focus-ring,\s*#2f55c6\);[^}]*outline-offset:\s*2px;/,
+  )
+  assert.match(
+    REMOTE_WORKSPACE_SIDEBAR_CSS,
+    /@media\s*\(forced-colors:\s*active\)\s*\{[^}]*\[data-zr-ws-header-toggle="1"\]:focus-visible\s*\{[^}]*outline:\s*2px solid Highlight;/,
+  )
+  assert.doesNotMatch(REMOTE_WORKSPACE_SIDEBAR_CSS, /rgba\(0,\s*0,\s*0,\s*0\.28\)|rgba\(255,\s*255,\s*255,\s*0\.32\)/)
+  assert.doesNotMatch(REMOTE_WORKSPACE_SIDEBAR_CSS, /--zr-ws-offline-dot:[^;]*#9ca3af/i)
+
+  // 6. Contrast verification across light (#ffffff, #f5f5f5, #f5f6f8) and dark (#181b20, #1f232a) surfaces
+  const lightSurfaces = ['#ffffff', '#f5f5f5', '#f5f6f8']
+  const darkSurfaces = ['#181b20', '#1f232a']
+
+  for (const surface of lightSurfaces) {
+    const bg = parseHex(surface)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.labelSecondary), bg) >= 4.5, `light labelSecondary on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.labelTertiary), bg) >= 4.5, `light labelTertiary on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.danger), bg) >= 4.5, `light danger on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.warn), bg) >= 4.5, `light warn on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.ok), bg) >= 4.5, `light ok on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.accent), bg) >= 4.5, `light accent on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.accent), mixHexOverSurface(A11Y_LIGHT_COLORS.accent, 0.1, surface)) >= 4.5, `light accent 10% mix on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.accent), mixHexOverSurface(A11Y_LIGHT_COLORS.accent, 0.14, surface)) >= 4.5, `light accent 14% mix on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.accent), mixHexOverSurface(A11Y_LIGHT_COLORS.accent, 0.16, surface)) >= 4.5, `light accent 16% mix on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.warn), mixHexOverSurface(A11Y_LIGHT_COLORS.warn, 0.12, surface)) >= 4.5, `light warn 12% mix on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.warn), compositeOver([245, 158, 11, 0.1], surface)) >= 4.5, `light version-pill warn on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_LIGHT_COLORS.ok), mixHexOverSurface(A11Y_LIGHT_COLORS.ok, 0.1, surface)) >= 4.5, `light ok 10% mix on ${surface}`)
+
+    // Offline dot composited at opacity: 0.72 must meet SC 1.4.11 (>= 3.0:1)
+    assert.ok(
+      contrastRatio(mixHexOverSurface(A11Y_LIGHT_COLORS.labelTertiary, 0.72, surface), bg) >= 3.0,
+      `light offline dot at 0.72 opacity on ${surface} must be >= 3.0:1`,
+    )
+  }
+  assert.ok(
+    contrastRatio(parseHex(A11Y_LIGHT_COLORS.danger), mixHexOverSurface(A11Y_LIGHT_COLORS.danger, 0.08, A11Y_LIGHT_COLORS.surfaceCard)) >= 4.5,
+    'light danger 8% mix on card surface',
+  )
+  for (const surface of [A11Y_LIGHT_COLORS.surfaceCard, A11Y_LIGHT_COLORS.surfaceBg]) {
+    assert.ok(
+      contrastRatio(parseHex(A11Y_LIGHT_COLORS.focusRing), parseHex(surface)) >= 6.0,
+      `light focusRing on ${surface} must be >= 6.0:1`,
+    )
+  }
+
+  for (const surface of darkSurfaces) {
+    const bg = parseHex(surface)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.labelSecondary), bg) >= 4.5, `dark labelSecondary on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.labelTertiary), bg) >= 4.5, `dark labelTertiary on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.danger), bg) >= 4.5, `dark danger on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.warn), bg) >= 4.5, `dark warn on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.ok), bg) >= 4.5, `dark ok on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.accent), bg) >= 4.5, `dark accent on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.accent), mixHexOverSurface(A11Y_DARK_COLORS.accent, 0.1, surface)) >= 4.5, `dark accent 10% mix on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.accent), mixHexOverSurface(A11Y_DARK_COLORS.accent, 0.14, surface)) >= 4.5, `dark accent 14% mix on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.accent), mixHexOverSurface(A11Y_DARK_COLORS.accent, 0.16, surface)) >= 4.5, `dark accent 16% mix on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.warn), mixHexOverSurface(A11Y_DARK_COLORS.warn, 0.12, surface)) >= 4.5, `dark warn 12% mix on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.warn), compositeOver([245, 158, 11, 0.1], surface)) >= 4.5, `dark version-pill warn on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.ok), mixHexOverSurface(A11Y_DARK_COLORS.ok, 0.1, surface)) >= 4.5, `dark ok 10% mix on ${surface}`)
+
+    // Offline dot composited at opacity: 0.72 must meet SC 1.4.11 (>= 3.0:1)
+    assert.ok(
+      contrastRatio(mixHexOverSurface(A11Y_DARK_COLORS.labelTertiary, 0.72, surface), bg) >= 3.0,
+      `dark offline dot at 0.72 opacity on ${surface} must be >= 3.0:1`,
+    )
+    // Sidebar focus-visible ring must exceed 6.0:1 in dark mode
+    assert.ok(
+      contrastRatio(parseHex(A11Y_DARK_COLORS.focusRing), bg) >= 6.0,
+      `dark focusRing on ${surface} must be >= 6.0:1`,
+    )
+  }
+  assert.ok(
+    contrastRatio(parseHex(A11Y_DARK_COLORS.danger), mixHexOverSurface(A11Y_DARK_COLORS.danger, 0.08, A11Y_DARK_COLORS.surfaceCard)) >= 4.5,
+    'dark danger 8% mix on card surface',
+  )
 })
