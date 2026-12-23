@@ -5383,3 +5383,208 @@ test('direct-client.js: DirectAwareWebSocket throttles large text and binary fra
   }
 })
 
+test('direct-client.js: DirectAwareWebSocket graceful close drains backpressured frames before wsClose, handles chunked frames, drain timeout, and abnormal close', async () => {
+  // 1. Backpressured single wsFrame + graceful ws.close() delivers wsOpen -> wsFrame -> wsClose without data loss.
+  {
+    const h = createDirectClientHarness()
+    await h.boot()
+    const dc = h.state.dcs[0]
+    const ws = new h.fakeWindow.WebSocket('wss://pwa.test/ws/graceful')
+    const openMsg = JSON.parse(dc.sent[0])
+    dc.onmessage({ data: JSON.stringify({ t: 'wsOpenAck', id: openMsg.id }) })
+
+    let closeEv = null
+    ws.onclose = (ev) => { closeEv = ev }
+
+    dc.bufferedAmount = 300 * 1024
+    ws.send('final-message')
+    ws.close(1000, 'bye')
+
+    assert.equal(ws.readyState, 2, 'WS stays CLOSING while accepted outbound frame drains')
+    assert.equal(ws.bufferedAmount, Buffer.byteLength('final-message', 'utf8'))
+    assert.equal(closeEv, null, 'onclose must not fire before queued frames and wsClose drain')
+    assert.deepEqual(dc.sent.map((raw) => JSON.parse(raw).t), ['wsOpen'], 'wsClose must not overtake backpressured wsFrame')
+    assert.ok(h.timeoutByMs(5000), 'drain timeout armed while graceful close is pending')
+
+    dc.bufferedAmount = 0
+    dc.onbufferedamountlow()
+
+    const wire = dc.sent.map((raw) => JSON.parse(raw))
+    assert.deepEqual(wire.map((m) => m.t), ['wsOpen', 'wsFrame', 'wsClose'])
+    assert.equal(Buffer.from(wire[1].dataB64, 'base64').toString('utf8'), 'final-message')
+    assert.equal(ws.readyState, 3)
+    assert.equal(ws.bufferedAmount, 0)
+    assert.equal(closeEv?.code, 1000)
+    assert.equal(closeEv?.reason, 'bye')
+    assert.equal(closeEv?.wasClean, true)
+    assert.equal(h.timeoutByMs(5000), undefined, 'drain timeout cleared once wsClose is sent')
+  }
+
+  // 2. Backpressured chunked frames + graceful ws.close() drains all wsFrameChunks across multiple cycles before wsClose.
+  {
+    const h = createDirectClientHarness()
+    await h.boot()
+    const dc = h.state.dcs[0]
+    dc.bufferedAmount = 0
+    const sentMsgs = []
+    dc.send = (raw) => {
+      dc.sent.push(raw)
+      const msg = JSON.parse(raw)
+      sentMsgs.push(msg)
+      if (msg.t === 'wsFrameChunk') {
+        dc.bufferedAmount += 130 * 1024
+      }
+    }
+
+    const ws = new h.fakeWindow.WebSocket('wss://pwa.test/ws/chunked-close')
+    const openMsg = sentMsgs.find((m) => m.t === 'wsOpen')
+    dc.onmessage({ data: JSON.stringify({ t: 'wsOpenAck', id: openMsg.id }) })
+
+    let closeEv = null
+    ws.onclose = (ev) => { closeEv = ev }
+
+    const largeText = 'A'.repeat(16384) + 'B'.repeat(16384) + 'C'.repeat(16384) + 'D'.repeat(256) // 4 chunks
+    ws.send(largeText)
+    assert.equal(sentMsgs.filter((m) => m.t === 'wsFrameChunk').length, 2, 'first 2 chunks sent before hitting 256 KiB')
+
+    ws.close()
+    assert.equal(ws.readyState, 2)
+    assert.equal(sentMsgs.some((m) => m.t === 'wsClose'), false, 'wsClose queued behind remaining chunks')
+
+    // First drain sends chunks 2 and 3 (bufferedAmount hits 260 KiB again), wsClose still queued.
+    dc.bufferedAmount = 0
+    dc.onbufferedamountlow()
+    assert.equal(sentMsgs.filter((m) => m.t === 'wsFrameChunk').length, 4)
+    assert.equal(ws.bufferedAmount, 0)
+    assert.equal(sentMsgs.some((m) => m.t === 'wsClose'), false)
+    assert.equal(ws.readyState, 2)
+
+    // Second drain sends wsClose and completes clean closure.
+    dc.bufferedAmount = 0
+    dc.onbufferedamountlow()
+    assert.deepEqual(
+      sentMsgs.map((m) => (m.t === 'wsFrameChunk' ? `${m.t}:${m.seq}/${m.total}` : m.t)),
+      ['wsOpen', 'wsFrameChunk:0/4', 'wsFrameChunk:1/4', 'wsFrameChunk:2/4', 'wsFrameChunk:3/4', 'wsClose'],
+    )
+    const rebuilt = Buffer.concat(
+      sentMsgs.filter((m) => m.t === 'wsFrameChunk').map((m) => Buffer.from(m.dataB64, 'base64')),
+    ).toString('utf8')
+    assert.equal(rebuilt, largeText)
+    assert.equal(ws.readyState, 3)
+    assert.equal(closeEv?.code, 1000)
+    assert.equal(closeEv?.wasClean, true)
+  }
+
+  // 3. Drain timeout fires when backpressure never clears, closing abnormally and cancelling stale queued frames.
+  {
+    const h = createDirectClientHarness()
+    await h.boot()
+    const dc = h.state.dcs[0]
+    const ws = new h.fakeWindow.WebSocket('wss://pwa.test/ws/drain-timeout')
+    const openMsg = JSON.parse(dc.sent[0])
+    dc.onmessage({ data: JSON.stringify({ t: 'wsOpenAck', id: openMsg.id }) })
+
+    let errorEvents = 0
+    let closeEv = null
+    ws.onerror = () => { errorEvents += 1 }
+    ws.onclose = (ev) => { closeEv = ev }
+
+    dc.bufferedAmount = 300 * 1024
+    ws.send('stuck-message')
+    ws.close(1000, 'done')
+    assert.equal(ws.readyState, 2)
+
+    const drainTimeout = h.timeoutByMs(5000)
+    assert.ok(drainTimeout, 'close drain timeout armed')
+    h.fireTimer(drainTimeout)
+
+    assert.equal(ws.readyState, 3)
+    assert.equal(ws.bufferedAmount, 0)
+    assert.equal(errorEvents, 1)
+    assert.equal(closeEv?.code, 1006)
+    assert.equal(closeEv?.reason, 'ws-close-drain-timeout')
+    assert.equal(closeEv?.wasClean, false)
+    assert.deepEqual(dc.sent.map((raw) => JSON.parse(raw).t), ['wsOpen', 'wsClose'])
+
+    // Later drain must skip both the cancelled wsFrame and the cancelled queued wsClose.
+    dc.bufferedAmount = 0
+    dc.onbufferedamountlow()
+    assert.deepEqual(dc.sent.map((raw) => JSON.parse(raw).t), ['wsOpen', 'wsClose'])
+  }
+
+  // 4. Abnormal close / error teardown cancels queued frames cleanly without affecting sibling sockets.
+  {
+    const h = createDirectClientHarness()
+    await h.boot()
+    const dc = h.state.dcs[0]
+
+    // 4a. Peer-initiated abnormal wsClose cancels ws1's queued frame while ws2 still drains.
+    const ws1 = new h.fakeWindow.WebSocket('wss://pwa.test/ws/peer-abort')
+    const ws2 = new h.fakeWindow.WebSocket('wss://pwa.test/ws/sibling')
+    const open1 = JSON.parse(dc.sent[0])
+    const open2 = JSON.parse(dc.sent[1])
+    dc.onmessage({ data: JSON.stringify({ t: 'wsOpenAck', id: open1.id }) })
+    dc.onmessage({ data: JSON.stringify({ t: 'wsOpenAck', id: open2.id }) })
+
+    let ws1Close = null
+    ws1.onclose = (ev) => { ws1Close = ev }
+
+    dc.bufferedAmount = 300 * 1024
+    ws1.send('drop-me')
+    ws2.send('keep-me')
+
+    dc.onmessage({ data: JSON.stringify({ t: 'wsClose', id: open1.id, code: 1006, reason: 'upstream-error' }) })
+    assert.equal(ws1.readyState, 3)
+    assert.equal(ws1.bufferedAmount, 0)
+    assert.equal(ws1Close?.code, 1006)
+
+    dc.bufferedAmount = 0
+    dc.onbufferedamountlow()
+    const sentFrames = dc.sent.map((raw) => JSON.parse(raw)).filter((m) => m.t === 'wsFrame')
+    assert.equal(sentFrames.length, 1, 'cancelled ws1 frame skipped; sibling ws2 frame delivered')
+    assert.equal(sentFrames[0].id, open2.id)
+    assert.equal(Buffer.from(sentFrames[0].dataB64, 'base64').toString('utf8'), 'keep-me')
+
+    // 4b. Explicit abnormal ws.close(1006) cancels queued frames immediately.
+    let ws2Close = null
+    ws2.onclose = (ev) => { ws2Close = ev }
+    dc.bufferedAmount = 300 * 1024
+    ws2.send('abort-me')
+    ws2.close(1006, 'client-abort')
+    assert.equal(ws2.readyState, 3)
+    assert.equal(ws2.bufferedAmount, 0)
+    assert.equal(ws2Close?.code, 1006)
+    assert.equal(ws2Close?.wasClean, false)
+
+    const sentBeforeDrain = dc.sent.length
+    dc.bufferedAmount = 0
+    dc.onbufferedamountlow()
+    assert.equal(dc.sent.length, sentBeforeDrain, 'abnormally closed WS must not transmit cancelled queued frames')
+  }
+
+  // 5. DataChannel teardown while WS is in CLOSING cancels drain timer and closes WS with 1006.
+  {
+    const h = createDirectClientHarness()
+    await h.boot()
+    const dc = h.state.dcs[0]
+    const ws = new h.fakeWindow.WebSocket('wss://pwa.test/ws/dc-drop')
+    const openMsg = JSON.parse(dc.sent[0])
+    dc.onmessage({ data: JSON.stringify({ t: 'wsOpenAck', id: openMsg.id }) })
+
+    let closeEv = null
+    ws.onclose = (ev) => { closeEv = ev }
+
+    dc.bufferedAmount = 300 * 1024
+    ws.send('pending-before-drop')
+    ws.close()
+    assert.equal(ws.readyState, 2)
+    assert.ok(h.timeoutByMs(5000))
+
+    dc.onclose()
+    assert.equal(ws.readyState, 3)
+    assert.equal(ws.bufferedAmount, 0)
+    assert.equal(closeEv?.code, 1006)
+    assert.equal(closeEv?.reason, 'dc-closed')
+    assert.equal(h.timeoutByMs(5000), undefined, 'dc teardown clears pending close drain timeout')
+  }
+})

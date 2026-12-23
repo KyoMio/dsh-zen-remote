@@ -43,6 +43,7 @@
   var DC_DRAIN_POLL_MS = 15
   var DC_OUT_QUEUE_MAX_ITEMS = 4096
   var DC_OUT_QUEUE_MAX_BYTES = 16 * 1024 * 1024
+  var WS_CLOSE_DRAIN_TIMEOUT_MS = 5000
   var dcOutQueue = []
   var dcOutQueueHead = 0
   var dcOutQueuedBytes = 0
@@ -382,9 +383,9 @@
     })
   }
 
-  function enqueueDcFrames(channel, frames, totalBytes) {
+  function enqueueDcFrames(channel, frames, totalBytes, allowOverCap) {
     if (!channel || dc !== channel || channel.readyState !== 'open') return false
-    if (dcOutQueueLength() + frames.length > DC_OUT_QUEUE_MAX_ITEMS || dcOutQueuedBytes + totalBytes > DC_OUT_QUEUE_MAX_BYTES) {
+    if (!allowOverCap && (dcOutQueueLength() + frames.length > DC_OUT_QUEUE_MAX_ITEMS || dcOutQueuedBytes + totalBytes > DC_OUT_QUEUE_MAX_BYTES)) {
       fallbackToRoadB('dc-send-overflow', true)
       return false
     }
@@ -1209,6 +1210,16 @@
 
     var id = 'w' + (++reqSeq)
     var listeners = { open: [], message: [], close: [], error: [] }
+    var queuedFrames = 0
+    var aborted = false
+    var closeDrainTimer = null
+    function clearCloseDrainTimer() {
+      if (closeDrainTimer) {
+        clearTimeout(closeDrainTimer)
+        closeDrainTimer = null
+      }
+    }
+    var isWsCancelled = function () { return aborted || wsObj.readyState === WS_CLOSED }
     function dispatchWs(evName, propName, evObj) {
       var propFn = wsObj[propName]
       if (typeof propFn === 'function') propFn(evObj)
@@ -1256,7 +1267,6 @@
           : new TextEncoder().encode(String(data))
         var frames = []
         var totalWireBytes = 0
-        var isWsCancelled = function () { return wsObj.readyState >= WS_CLOSING }
         if (bytes.length <= MAX_CHUNK_BYTES) {
           var singlePayload = JSON.stringify({ t: 'wsFrame', id: id, dataB64: bytesToB64(bytes), binary: isBin })
           var singleBytes = bytes.length
@@ -1266,8 +1276,14 @@
             bytes: singlePayload.length,
             errReason: 'ws-send-err',
             isCancelled: isWsCancelled,
-            onSent: function () { wsObj.bufferedAmount = Math.max(0, wsObj.bufferedAmount - singleBytes) },
-            onAbort: function () { wsObj.bufferedAmount = Math.max(0, wsObj.bufferedAmount - singleBytes) }
+            onSent: function () {
+              queuedFrames = Math.max(0, queuedFrames - 1)
+              wsObj.bufferedAmount = Math.max(0, wsObj.bufferedAmount - singleBytes)
+            },
+            onAbort: function () {
+              queuedFrames = Math.max(0, queuedFrames - 1)
+              wsObj.bufferedAmount = Math.max(0, wsObj.bufferedAmount - singleBytes)
+            }
           })
         } else {
           var total = Math.ceil(bytes.length / MAX_CHUNK_BYTES)
@@ -1282,10 +1298,16 @@
               errReason: 'ws-send-err',
               isCancelled: isWsCancelled,
               onSent: (function (len) {
-                return function () { wsObj.bufferedAmount = Math.max(0, wsObj.bufferedAmount - len) }
+                return function () {
+                  queuedFrames = Math.max(0, queuedFrames - 1)
+                  wsObj.bufferedAmount = Math.max(0, wsObj.bufferedAmount - len)
+                }
               })(chunkLen),
               onAbort: (function (len) {
-                return function () { wsObj.bufferedAmount = Math.max(0, wsObj.bufferedAmount - len) }
+                return function () {
+                  queuedFrames = Math.max(0, queuedFrames - 1)
+                  wsObj.bufferedAmount = Math.max(0, wsObj.bufferedAmount - len)
+                }
               })(chunkLen)
             })
           }
@@ -1295,16 +1317,55 @@
           return
         }
         wsObj.bufferedAmount += bytes.length
+        queuedFrames += frames.length
         enqueueDcFrames(channel, frames, totalWireBytes)
       },
       close: function (code, reason) {
         if (wsObj.readyState >= WS_CLOSING) return
+        var closeCode = code === undefined ? 1000 : code
+        var closeReason = reason || ''
+        var isGraceful = closeCode === 1000 || closeCode === 1001 || (closeCode >= 3000 && closeCode <= 4999)
+        var closePayload = JSON.stringify({ t: 'wsClose', id: id })
         wsObj.readyState = WS_CLOSING
+        if (isGraceful && queuedFrames > 0 && dc && dc.readyState === 'open') {
+          var channel = dc
+          enqueueDcFrames(channel, [{
+            payload: closePayload,
+            bytes: closePayload.length,
+            errReason: 'ws-send-err',
+            isCancelled: isWsCancelled,
+            onSent: function () {
+              clearCloseDrainTimer()
+              pendingWs.delete(id)
+              wsObj._closeFromBridge(closeCode, closeReason)
+            },
+            onAbort: function () {
+              clearCloseDrainTimer()
+            }
+          }], closePayload.length, true)
+          if (wsObj.readyState === WS_CLOSING && dc === channel && channel.readyState === 'open') {
+            clearCloseDrainTimer()
+            closeDrainTimer = setTimeout(function () {
+              closeDrainTimer = null
+              if (wsObj.readyState !== WS_CLOSING) return
+              aborted = true
+              queuedFrames = 0
+              pendingWs.delete(id)
+              wsObj._rxChunks = null
+              try { if (dc === channel && dc && dc.readyState === 'open') dc.send(closePayload) } catch (e) {}
+              wsObj._closeFromBridge(1006, 'ws-close-drain-timeout')
+            }, WS_CLOSE_DRAIN_TIMEOUT_MS)
+          }
+          return
+        }
+        aborted = true
+        queuedFrames = 0
+        clearCloseDrainTimer()
         wsObj.bufferedAmount = 0
         pendingWs.delete(id)
         wsObj._rxChunks = null
-        try { if (dc && dc.readyState === 'open') dc.send(JSON.stringify({ t: 'wsClose', id: id })) } catch (e) {}
-        wsObj._closeFromBridge(code || 1000, reason || '')
+        try { if (dc && dc.readyState === 'open') dc.send(closePayload) } catch (e) {}
+        wsObj._closeFromBridge(closeCode, closeReason)
       },
       _openFromBridge: function () {
         wsObj.readyState = WS_OPEN
@@ -1318,6 +1379,9 @@
       },
       _closeFromBridge: function (code, reason) {
         if (wsObj.readyState === WS_CLOSED) return
+        aborted = true
+        queuedFrames = 0
+        clearCloseDrainTimer()
         wsObj.readyState = WS_CLOSED
         wsObj.bufferedAmount = 0
         wsObj._rxChunks = null
