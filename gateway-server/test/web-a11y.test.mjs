@@ -642,6 +642,96 @@ describe('gateway web console accessibility semantics', () => {
     assert.match(css, /\.login-brand-title\s*\{[^}]*margin:\s*0\s*;/);
   });
 
+  test('rendered NetworkView and DeviceDetail .device-table markup matches mobile grid-shrink and wrap CSS rules', async () => {
+    const { NetworkView } = await viteServer.ssrLoadModule('/src/web/components/NetworkView.tsx');
+    const { DeviceDetail } = await viteServer.ssrLoadModule('/src/web/components/DeviceDetail.tsx');
+    const state = createInitialState();
+    const topology = makeTopology();
+    const network = makeNetwork();
+
+    const networkHtml = renderToStaticMarkup(
+      React.createElement(NetworkView, {
+        t,
+        locale: 'en',
+        network,
+        topology,
+        isAdmin: true,
+        ui: state.ui,
+        onUi: () => {},
+        busy: false,
+        onCopyField: () => {},
+        onMemberAction: () => {},
+        onRenameMember: () => {},
+        onRemoveMember: () => {},
+        onUpdateNetwork: async () => {},
+        onRotateInvite: async () => {},
+        onDeleteNetwork: async () => {},
+        onOpenAdminGateway: () => {},
+      }),
+    );
+
+    const detailHtml = renderToStaticMarkup(
+      React.createElement(DeviceDetail, {
+        t,
+        locale: 'en',
+        topology,
+        member: topology.members[0],
+        isAdmin: true,
+        ui: state.ui,
+        onUi: () => {},
+        busy: false,
+        onBack: () => {},
+        onSelectDevice: () => {},
+        onMemberAction: () => {},
+        onRenameMember: () => {},
+        onRemoveMember: () => {},
+        onCopyField: () => {},
+        onEditSubdomain: () => {},
+        onMintPwaGrant: async () => ({ url: '', expiresAt: 0 }),
+        onOpenAdminGateway: () => {},
+      }),
+    );
+
+    // Verify both real components render the exact class hierarchy targeted by mobile CSS.
+    for (const [label, html] of [
+      ['NetworkView', networkHtml],
+      ['DeviceDetail', detailHtml],
+    ]) {
+      requireTag(html, 'table', { classes: ['device-table'], role: 'table' });
+      requireTag(html, 'tr', { classes: ['device-row'], role: 'row' });
+      requireTag(html, 'td', { classes: ['device-cell-name'], role: 'cell' });
+      assert.ok(
+        tagsWithClass(html, 'span', 'device-name').length > 0,
+        `${label} must render <span class="device-name"> inside .device-table`,
+      );
+    }
+
+    const css = fs.readFileSync(GLOBAL_CSS_PATH, 'utf8');
+    const mobileIdx = css.indexOf('@media (max-width: 767px)');
+    assert.ok(mobileIdx >= 0, 'expected @media (max-width: 767px) block in global.css');
+    const mobileCss = css.slice(mobileIdx);
+
+    const rowMatch = mobileCss.match(/\.device-table\s+tr\.device-row\s*\{([^}]+)\}/);
+    assert.ok(rowMatch, 'expected mobile .device-table tr.device-row rule');
+    assert.match(rowMatch[1], /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto;/);
+
+    const tdMatch = mobileCss.match(/\.device-table\s+td\s*\{([^}]+)\}/);
+    assert.ok(tdMatch, 'expected mobile .device-table td rule');
+    assert.match(tdMatch[1], /min-width:\s*0;/);
+    assert.match(tdMatch[1], /overflow-wrap:\s*anywhere;/);
+
+    const deviceNameCell = mobileCss.match(/\.device-table\s+td\.device-cell-name\s*\{([^}]+)\}/);
+    assert.ok(deviceNameCell, 'expected mobile .device-table td.device-cell-name rule');
+    assert.match(deviceNameCell[1], /min-width:\s*0;/);
+    assert.match(deviceNameCell[1], /overflow-wrap:\s*anywhere;/);
+
+    const deviceNameText = mobileCss.match(/\.device-table\s+\.device-name\s*\{([^}]+)\}/);
+    assert.ok(deviceNameText, 'expected mobile .device-table .device-name rule');
+    assert.match(deviceNameText[1], /min-width:\s*0;/);
+    assert.match(deviceNameText[1], /max-width:\s*100%;/);
+    assert.match(deviceNameText[1], /overflow-wrap:\s*anywhere;/);
+  });
+
   test('source components contain zero p.section-title and zero interactive attributes on <tr> in device tables', () => {
     const compDir = path.join(WEB_ROOT, 'components');
     const componentFiles = fs.readdirSync(compDir);
