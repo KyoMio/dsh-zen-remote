@@ -34,6 +34,7 @@ import {
   installRemoteWorkspaceSidebar,
 } from '../src/client/effects/remote-workspace-sidebar.ts'
 import { parseRemoteStatusBody } from '../src/client-data/remote-status.ts'
+import { A11Y_TOKENS_CSS } from '../src/client/styles/a11y-tokens.css.ts'
 import { REMOTE_WORKSPACE_SIDEBAR_CSS } from '../src/client/styles/remote-workspace-sidebar.css.ts'
 import { CLIENT_CONFIG_CHANGED_EVENT } from '../src/client/client-config.ts'
 
@@ -327,13 +328,18 @@ test('REMOTE_WORKSPACE_SIDEBAR_CSS covers host pill, right-side pulse status dot
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-local-ws-header="1"\]\[data-zr-ws-header-first="1"\][\s\S]*?border-top:\s*none/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-header-toggle="1"\]\[aria-expanded="false"\] svg\s*\{[^}]*rotate\(-90deg\)/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /prefers-reduced-motion:\s*reduce[\s\S]*?\[data-zr-ws-header-meta="1"\] svg[\s\S]*?transition:\s*none/)
-  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /html\[data-ds-theme-source="dark"\] \[data-zr-local-ws-header="1"\]/)
-  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /html\[data-ds-theme-source="system"\] \[data-zr-local-ws-header="1"\]/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-decor="status"\]\s*\{[^}]*color:\s*var\(--dsw-alias-label-tertiary,\s*var\(--zr-label-tertiary,\s*#595f6b\)\)/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-decor="host"\]\s*\{[^}]*color:\s*var\(--dsw-alias-label-secondary,\s*var\(--zr-label-secondary,\s*#4d5664\)\)[^}]*background:\s*var\(--dsw-alias-bg-module-platform,\s*var\(--zr-ws-host-bg,[^}]*border:\s*0\.5px solid var\(--dsw-alias-border-l2,\s*var\(--zr-ws-host-border,/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-remote-ws-header="1"\],\s*\[data-zr-local-ws-header="1"\]\s*\{[^}]*border-top:\s*0\.5px solid var\(--dsw-alias-border-l2,\s*var\(--zr-ws-section-border,[^}]*color:\s*var\(--dsw-alias-label-tertiary,\s*var\(--zr-label-tertiary,\s*#595f6b\)\)/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-header-toggle="1"\]:hover\s*\{[^}]*background:\s*var\(--dsw-alias-interactive-bg-hover,\s*var\(--zr-ws-hover-bg,[^}]*color:\s*var\(--dsw-alias-label-secondary,\s*var\(--zr-label-secondary,\s*#4d5664\)\)/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /--zr-ws-online-pulse:\s*var\(--zr-pulse-online,/)
+  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /--zr-ws-unknown-pulse:\s*var\(--zr-pulse-unknown,/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-ws-header-toggle="1"\]:focus-visible\s*\{[^}]*var\(--zr-focus-ring,\s*#2f55c6\)/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /forced-colors:\s*active[\s\S]*?\[data-zr-ws-header-toggle="1"\]:focus-visible[\s\S]*?outline:\s*2px solid Highlight/)
   assert.doesNotMatch(REMOTE_WORKSPACE_SIDEBAR_CSS, /\[data-zr-sess-decor="time"\]/)
-  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /html\[data-ds-theme-source="dark"\]/)
-  assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /prefers-color-scheme:\s*dark/)
+  assert.doesNotMatch(REMOTE_WORKSPACE_SIDEBAR_CSS, /body\[data-ds-dark-theme\]|html\[data-ds-theme-source=/, 'dark theme fallbacks live in A11Y_TOKENS_CSS')
+  assert.match(A11Y_TOKENS_CSS, /html\[data-ds-theme-source="dark"\]/)
+  assert.match(A11Y_TOKENS_CSS, /prefers-color-scheme:\s*dark/)
   // Four states are distinguished by dot color and pulse motion, never a text label.
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /@keyframes zr-ws-pulse-online/)
   assert.match(REMOTE_WORKSPACE_SIDEBAR_CSS, /@keyframes zr-ws-pulse-unknown/)

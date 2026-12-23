@@ -9,6 +9,7 @@ import {
   resolveMobileTopBarWorkspace,
   shouldSubscribeRemoteWorkspaceStatus,
 } from '../src/client/mobile-workspace-list.ts'
+import { A11Y_TOKENS_CSS } from '../src/client/styles/a11y-tokens.css.ts'
 import { HOME_CSS } from '../src/client/styles/home.css.ts'
 import { LAYOUT_CSS } from '../src/client/styles/layout.css.ts'
 import { en, zh } from '../src/client/locales.ts'
@@ -302,10 +303,10 @@ test('HOME_CSS keeps all remote-workspace styles inside the phone breakpoint wit
   assert.match(meta, /margin-right:\s*auto;/)
   assert.match(meta, /flex:\s*0 0 auto;/)
   assert.match(meta, /overflow:\s*visible;/)
-  assert.match(meta, /--zr-mws-online-dot:\s*var\(--dsw-alias-state-success-primary,\s*#16a34a\)/)
-  assert.match(meta, /--zr-mws-offline-dot:\s*var\(--dsw-alias-label-tertiary,\s*#9ca3af\)/)
-  assert.match(meta, /--zr-mws-unknown-dot:\s*var\(--dsw-alias-state-warn-primary,\s*#d97706\)/)
-  assert.match(meta, /--zr-mws-error-dot:\s*var\(--dsw-alias-state-error-primary,\s*#dc2626\)/)
+  assert.match(meta, /--zr-mws-online-dot:\s*var\(--dsw-alias-state-success-primary,\s*var\(--zr-ok,\s*#1e7346\)\)/)
+  assert.match(meta, /--zr-mws-offline-dot:\s*var\(--dsw-alias-label-tertiary,\s*var\(--zr-label-tertiary,\s*#595f6b\)\)/)
+  assert.match(meta, /--zr-mws-unknown-dot:\s*var\(--dsw-alias-state-warn-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(meta, /--zr-mws-error-dot:\s*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
 
   const host = ruleBody(phone, '[data-mobile-nav="ws-remote-host"]', 'phone remote host pill')
   assert.match(host, /display:\s*inline-block;/)
@@ -411,31 +412,36 @@ test('HOME_CSS keeps all remote-workspace styles inside the phone breakpoint wit
   )
   assert.match(dimSelected, /opacity:\s*(0\.9|1);/)
 
-  // Dark theme: all three paths (legacy body marker, resolved html source, system).
-  assert.match(
-    phone,
-    /body\[data-ds-dark-theme\] \[data-mobile-nav="ws-remote-host"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="ws-remote-host"\] \{[^}]*#d1d5db[^}]*rgba\(255, 255, 255, 0\.08\)[^}]*rgba\(255, 255, 255, 0\.16\)/,
-  )
-  assert.match(
-    phone,
-    /body\[data-ds-dark-theme\] \[data-mobile-nav="ws-remote-meta"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="ws-remote-meta"\] \{[^}]*#22c55e[^}]*#fbbf24[^}]*#f87171/,
-  )
-  assert.match(
-    phone,
-    /body\[data-ds-dark-theme\] \[data-mobile-nav="home-sheet-section"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="home-sheet-section"\] \{[^}]*#9ca3af/,
-  )
-  assert.match(
-    phone,
-    /@media \(prefers-color-scheme: dark\) \{\s*html\[data-ds-theme-source="system"\] \[data-mobile-nav="ws-remote-host"\] \{[^}]*#d1d5db/,
-  )
-  assert.match(
-    phone,
-    /@media \(prefers-color-scheme: dark\) \{\s*html\[data-ds-theme-source="system"\] \[data-mobile-nav="ws-remote-host"\] \{[^}]*\}\s*html\[data-ds-theme-source="system"\] \[data-mobile-nav="ws-remote-meta"\] \{[^}]*#22c55e[^}]*#fbbf24[^}]*#f87171/,
-  )
-  assert.match(
-    phone,
-    /@media \(prefers-color-scheme: dark\) \{\s*html\[data-ds-theme-source="system"\] \[data-mobile-nav="home-sheet-section"\] \{[^}]*#9ca3af/,
-  )
+  // Dark theme: centralized in A11Y_TOKENS_CSS across all four theme blocks; HOME_CSS consumes --zr-* fallbacks with --dsw-alias-* first.
+  const hostRule = ruleBody(phone, '[data-mobile-nav="ws-remote-host"]', 'phone ws-remote-host')
+  assert.match(hostRule, /color:\s*var\(--dsw-alias-label-secondary, var\(--zr-label-secondary, #4d5664\)\);/)
+  assert.match(hostRule, /background:\s*var\(--dsw-alias-bg-module-platform, var\(--zr-ws-host-bg, rgba\(0, 0, 0, 0\.06\)\)\);/)
+  assert.match(hostRule, /border:\s*0\.5px solid var\(--dsw-alias-border-l2, var\(--zr-ws-host-border, rgba\(0, 0, 0, 0\.12\)\)\);/)
+
+  const metaRule = ruleBody(phone, '[data-mobile-nav="ws-remote-meta"]', 'phone ws-remote-meta')
+  assert.match(metaRule, /--zr-mws-online-dot:\s*var\(--dsw-alias-state-success-primary, var\(--zr-ok, #1e7346\)\);/)
+  assert.match(metaRule, /--zr-mws-offline-dot:\s*var\(--dsw-alias-label-tertiary, var\(--zr-label-tertiary, #595f6b\)\);/)
+  assert.match(metaRule, /--zr-mws-unknown-dot:\s*var\(--dsw-alias-state-warn-primary, var\(--zr-warn, #8a5508\)\);/)
+  assert.match(metaRule, /--zr-mws-error-dot:\s*var\(--dsw-alias-state-error-primary, var\(--zr-danger, #c23b3b\)\);/)
+  assert.match(metaRule, /--zr-mws-online-pulse:\s*var\(--zr-pulse-online, rgba\(22, 163, 74, 0\.45\)\);/)
+  assert.match(metaRule, /--zr-mws-unknown-pulse:\s*var\(--zr-pulse-unknown, rgba\(217, 119, 6, 0\.35\)\);/)
+
+  assert.match(section, /border-top:\s*0\.5px solid var\(--dsw-alias-border-l2, var\(--zr-ws-section-border, rgba\(0, 0, 0, 0\.08\)\)\);/)
+  assert.match(section, /color:\s*var\(--dsw-alias-label-tertiary, var\(--zr-label-tertiary, #595f6b\)\);/)
+  assert.doesNotMatch(phone, /body\[data-ds-dark-theme\]|html\[data-ds-theme-source=/, 'phone HOME_CSS should not duplicate dark-theme selectors')
+
+  for (const selectorPattern of [
+    /body\[data-ds-dark-theme\],\s*\nhtml\[data-ds-theme-source="dark"\]\s*\{([^}]*)\}/,
+    /@media \(prefers-color-scheme: dark\)\s*\{\s*:root:not\(\[data-ds-theme-source="light"\]\)\s*\{([^}]*)\}\s*\}/,
+  ]) {
+    const match = selectorPattern.exec(A11Y_TOKENS_CSS)
+    assert.ok(match, `A11Y_TOKENS_CSS dark block missing: ${selectorPattern}`)
+    assert.match(match[1], /--zr-ws-host-bg:\s*rgba\(255, 255, 255, 0\.08\);/)
+    assert.match(match[1], /--zr-ws-host-border:\s*rgba\(255, 255, 255, 0\.16\);/)
+    assert.match(match[1], /--zr-ws-section-border:\s*rgba\(255, 255, 255, 0\.12\);/)
+    assert.match(match[1], /--zr-pulse-online:\s*rgba\(34, 197, 94, 0\.4\);/)
+    assert.match(match[1], /--zr-pulse-unknown:\s*rgba\(251, 191, 36, 0\.35\);/)
+  }
 })
 
 // ---------------------------------------------------------------------------

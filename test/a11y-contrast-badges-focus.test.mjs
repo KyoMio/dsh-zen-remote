@@ -14,6 +14,8 @@ import {
   A11Y_DARK_COLORS,
   A11Y_LIGHT_COLORS,
   A11Y_TOKENS_CSS,
+  THEME_DARK_SURFACE_TOKENS,
+  THEME_LIGHT_SURFACE_TOKENS,
 } from '../src/client/styles/a11y-tokens.css.ts'
 import { HEADER_CSS } from '../src/client/styles/header.css.ts'
 import { HOME_CSS } from '../src/client/styles/home.css.ts'
@@ -313,6 +315,47 @@ test('M2/M3: three-state dark-theme tokens and paired dark surface fallbacks mee
   assert.ok(lightRuleIndex > mediaIndex && lightRuleIndex > darkRuleIndex, 'explicit light token rule must come last')
   assert.match(A11Y_TOKENS_CSS.slice(lightRuleIndex), /--zr-label-primary:\s*#111827/)
 
+  // Centralized surface/status tokens stay in sync across all four theme blocks.
+  const rootBlock = /:root\s*\{([^}]*)\}/.exec(A11Y_TOKENS_CSS)?.[1] ?? ''
+  const darkBlock = /body\[data-ds-dark-theme\],\s*\nhtml\[data-ds-theme-source="dark"\]\s*\{([^}]*)\}/.exec(A11Y_TOKENS_CSS)?.[1] ?? ''
+  const systemDarkBlock = /@media \(prefers-color-scheme: dark\)\s*\{\s*:root:not\(\[data-ds-theme-source="light"\]\)\s*\{([^}]*)\}\s*\}/.exec(A11Y_TOKENS_CSS)?.[1] ?? ''
+  const explicitLightBlock = /html\[data-ds-theme-source="light"\]\s*\{([^}]*)\}/.exec(A11Y_TOKENS_CSS)?.[1] ?? ''
+  const surfaceTokenKeys = [
+    ['--zr-home-logo-filter', 'homeLogoFilter'],
+    ['--zr-home-swipe-shadow', 'homeSwipeShadow'],
+    ['--zr-home-swipe-active-shadow', 'homeSwipeActiveShadow'],
+    ['--zr-home-row-shadow-outer', 'homeRowShadowOuter'],
+    ['--zr-home-row-active-shadow-outer', 'homeRowActiveShadowOuter'],
+    ['--zr-home-row-inset-width', 'homeRowInsetWidth'],
+    ['--zr-home-row-inset-border', 'homeRowInsetBorder'],
+    ['--zr-install-note-border', 'installNoteBorder'],
+    ['--zr-install-note-bg', 'installNoteBg'],
+    ['--zr-conn-banner-border', 'connBannerBorder'],
+    ['--zr-conn-banner-bg', 'connBannerBg'],
+    ['--zr-conn-banner-warn-border', 'connBannerWarnBorder'],
+    ['--zr-conn-banner-warn-bg', 'connBannerWarnBg'],
+    ['--zr-session-conn-banner-border', 'sessionConnBannerBorder'],
+    ['--zr-session-conn-banner-bg-fallback', 'sessionConnBannerBgFallback'],
+    ['--zr-session-conn-banner-mix-base', 'sessionConnBannerMixBase'],
+    ['--zr-session-conn-banner-mix-accent', 'sessionConnBannerMixAccent'],
+    ['--zr-session-conn-banner-warn-bg-fallback', 'sessionConnBannerWarnBgFallback'],
+    ['--zr-session-conn-banner-warn-mix-accent', 'sessionConnBannerWarnMixAccent'],
+    ['--zr-warn-pill-bg', 'warnPillBg'],
+    ['--zr-warn-pill-border', 'warnPillBorder'],
+    ['--zr-ws-host-bg', 'wsHostBg'],
+    ['--zr-ws-host-border', 'wsHostBorder'],
+    ['--zr-ws-section-border', 'wsSectionBorder'],
+    ['--zr-ws-hover-bg', 'wsHoverBg'],
+    ['--zr-pulse-online', 'pulseOnline'],
+    ['--zr-pulse-unknown', 'pulseUnknown'],
+  ]
+  for (const [cssVar, key] of surfaceTokenKeys) {
+    assert.ok(rootBlock.includes(`${cssVar}: ${THEME_LIGHT_SURFACE_TOKENS[key]};`), `:root missing ${cssVar}`)
+    assert.ok(explicitLightBlock.includes(`${cssVar}: ${THEME_LIGHT_SURFACE_TOKENS[key]};`), `explicit light missing ${cssVar}`)
+    assert.ok(darkBlock.includes(`${cssVar}: ${THEME_DARK_SURFACE_TOKENS[key]};`), `pinned dark missing ${cssVar}`)
+    assert.ok(systemDarkBlock.includes(`${cssVar}: ${THEME_DARK_SURFACE_TOKENS[key]};`), `system dark missing ${cssVar}`)
+  }
+
   // M3: paired foreground/background tokens pass AA in both themes.
   for (const [fg, bg, label] of [
     [A11Y_LIGHT_COLORS.labelPrimary, A11Y_LIGHT_COLORS.surfaceCard, 'light primary/card'],
@@ -442,9 +485,15 @@ test('six client stylesheets use the tested fallback palette and focus indicator
   assert.match(downloadSection, /color:\s*var\(--dsw-alias-label-primary,\s*var\(--zr-label-primary,\s*#111827\)\)/)
   assert.doesNotMatch(downloadSection, /#6b7280|#dc2626|#4f6ef7/i)
 
-  // 2. wizard-css.ts: deviceBadge (warn/invalid) and goalBadge[data-tone="primary"]
+  // 2. wizard-css.ts: deviceBadge (warn/invalid), goalBadge[data-tone="primary"], and versionPill
   assert.match(WIZARD_CSS, /\.zr-wizard-deviceBadge\[data-tone="warn"\]\s*\{[^}]*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
   assert.match(WIZARD_CSS, /\.zr-wizard-deviceBadge\[data-tone="invalid"\]\s*\{[^}]*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
+  const versionPillMatch = WIZARD_CSS.match(/\[data-zen-remote="wizard"\] \.zr-wizard-versionPill\s*\{([^}]*)\}/)
+  assert.ok(versionPillMatch, '.zr-wizard-versionPill rule must exist')
+  assert.match(versionPillMatch[1], /color:\s*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\);/)
+  assert.match(versionPillMatch[1], /background:\s*var\(--zr-warn-pill-bg,\s*rgba\(245, 158, 11, 0\.1\)\);/)
+  assert.match(versionPillMatch[1], /border:\s*1px solid var\(--zr-warn-pill-border,\s*rgba\(245, 158, 11, 0\.35\)\);/)
+  assert.doesNotMatch(WIZARD_CSS, /body\[data-ds-dark-theme\]|html\[data-ds-theme-source=/, 'WIZARD_CSS must consume shared --zr-* tokens instead of scattered dark selectors')
   const goalBadgeMatch = WIZARD_CSS.match(/\.zr-wizard-goalBadge\[data-tone="primary"\]\s*\{([^}]*)\}/)
   assert.ok(goalBadgeMatch, 'goalBadge[data-tone="primary"] rule must exist')
   assert.match(goalBadgeMatch[1], /background:\s*color-mix\(in srgb,\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)\s*14%,\s*transparent\)/)
@@ -483,6 +532,7 @@ test('six client stylesheets use the tested fallback palette and focus indicator
   }
   assert.match(HOME_CSS, /\[data-mobile-nav="home-row-time"\]\s*\{[^}]*var\(--dsw-alias-label-tertiary,\s*var\(--zr-label-tertiary,\s*#595f6b\)\)/)
   assert.doesNotMatch(HOME_CSS, /rgba\(0,\s*0,\s*0,\s*\.?[45]\)/)
+  assert.doesNotMatch(HOME_CSS, /body\[data-ds-dark-theme\]|html\[data-ds-theme-source=/, 'HOME_CSS must consume shared --zr-* tokens instead of scattered dark selectors')
 
   for (const attr of ['header-activity', 'header-viewrow']) {
     assert.match(
@@ -508,6 +558,7 @@ test('six client stylesheets use the tested fallback palette and focus indicator
   )
   assert.doesNotMatch(REMOTE_WORKSPACE_SIDEBAR_CSS, /rgba\(0,\s*0,\s*0,\s*0\.28\)|rgba\(255,\s*255,\s*255,\s*0\.32\)/)
   assert.doesNotMatch(REMOTE_WORKSPACE_SIDEBAR_CSS, /--zr-ws-offline-dot:[^;]*#9ca3af/i)
+  assert.doesNotMatch(REMOTE_WORKSPACE_SIDEBAR_CSS, /body\[data-ds-dark-theme\]|html\[data-ds-theme-source=/, 'REMOTE_WORKSPACE_SIDEBAR_CSS must consume shared --zr-* tokens instead of scattered dark selectors')
 
   // 6. Contrast verification across light (#ffffff, #f5f5f5, #f5f6f8) and dark (#181b20, #1f232a) surfaces
   const lightSurfaces = ['#ffffff', '#f5f5f5', '#f5f6f8']
@@ -562,6 +613,7 @@ test('six client stylesheets use the tested fallback palette and focus indicator
     assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.accent), mixHexOverSurface(A11Y_DARK_COLORS.accent, 0.16, surface)) >= 4.5, `dark accent 16% mix on ${surface}`)
     assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.warn), mixHexOverSurface(A11Y_DARK_COLORS.warn, 0.12, surface)) >= 4.5, `dark warn 12% mix on ${surface}`)
     assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.warn), compositeOver([245, 158, 11, 0.1], surface)) >= 4.5, `dark version-pill warn on ${surface}`)
+    assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.warn), compositeOver([245, 158, 11, 0.14], surface)) >= 4.5, `dark version-pill warn 0.14 on ${surface}`)
     assert.ok(contrastRatio(parseHex(A11Y_DARK_COLORS.ok), mixHexOverSurface(A11Y_DARK_COLORS.ok, 0.1, surface)) >= 4.5, `dark ok 10% mix on ${surface}`)
 
     // Offline dot composited at opacity: 0.72 must meet SC 1.4.11 (>= 3.0:1)

@@ -1184,14 +1184,9 @@ export const WIZARD_CSS = `
   border-radius: 8px;
   font-size: 12px;
   line-height: 1.4;
-  color: var(--dsw-alias-state-warning-primary, #b45309);
-  background: rgba(245, 158, 11, 0.1);
-  border: 1px solid rgba(245, 158, 11, 0.35);
-}
-body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
-  color: var(--dsw-alias-state-warning-primary, #fbbf24);
-  background: rgba(245, 158, 11, 0.14);
-  border-color: rgba(245, 158, 11, 0.4);
+  color: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));
+  background: var(--zr-warn-pill-bg, rgba(245, 158, 11, 0.1));
+  border: 1px solid var(--zr-warn-pill-border, rgba(245, 158, 11, 0.35));
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-modalDialog[data-peer-flow="true"] {
   width: min(740px, calc(100vw - 24px));
