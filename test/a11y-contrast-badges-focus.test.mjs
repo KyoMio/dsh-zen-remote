@@ -3,7 +3,12 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import vm from 'node:vm'
+import {
+  findAll,
+  loadClientBundleInContext,
+  makeJsxRuntime,
+  renderTree,
+} from './helpers/client-bundle-harness.mjs'
 
 import {
   A11Y_DARK_COLORS,
@@ -60,79 +65,31 @@ function contrastRatio(rgbA, rgbB) {
 }
 
 function loadClientBundleModules() {
-  const clientJs = readFileSync(join(root, 'lib', 'client.js'), 'utf8')
-  const jsx = (type, props) => ({ type, props: props ?? {} })
-  const Fragment = Symbol('Fragment')
-  const captured = { loader: null }
-  const sandbox = {
-    window: {
-      __ModuleLoader__: {
-        load(entry) {
-          captured.loader = entry
-        },
+  const jsxRuntime = makeJsxRuntime({ defaultProps: {} })
+  return loadClientBundleInContext({
+    sandbox: {
+      window: {
+        matchMedia: () => ({
+          matches: false,
+          addEventListener() {},
+          removeEventListener() {},
+        }),
       },
-      matchMedia: () => ({
-        matches: false,
-        addEventListener() {},
-        removeEventListener() {},
-      }),
+      location: { search: '' },
     },
-    console,
-    URLSearchParams,
-    location: { search: '' },
-  }
-  // Expose internal __modules map from the bundle so we can test individual client components directly.
-  const instrumented = clientJs.replace(
-    'return module.exports; } });',
-    'return { exports: module.exports, localRequire: __localRequire }; } });',
-  )
-  vm.runInNewContext(instrumented, sandbox)
-  assert.ok(captured.loader, 'client bundle must register with __ModuleLoader__')
-  const mockRequire = (id) => {
-    if (id === 'react') {
-      return {
+    stubs: {
+      react: {
         useCallback: (fn) => fn,
         useEffect: () => {},
         useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
         useSyncExternalStore: (_sub, getSnap) => getSnap(),
-      }
-    }
-    if (id === 'react/jsx-runtime') {
-      return { jsx, jsxs: jsx, Fragment }
-    }
-    if (id === '@deepseek-ai/dsh-client-ui-primitives') {
-      return {
-        IconGlobeOutlineRegular: (props) => jsx('svg', { 'data-icon': 'globe', ...props }),
-      }
-    }
-    return {}
-  }
-  return captured.loader.factory(mockRequire)
-}
-
-function renderTree(node) {
-  if (node == null || typeof node === 'boolean') return null
-  if (Array.isArray(node)) return node.map(renderTree).filter((x) => x != null)
-  if (typeof node !== 'object') return node
-  if (typeof node.type === 'function') {
-    return renderTree(node.type(node.props))
-  }
-  const { children, ...rest } = node.props ?? {}
-  return {
-    type: node.type,
-    props: rest,
-    children: children === undefined ? [] : (Array.isArray(children) ? children : [children]).flatMap((c) => {
-      const r = renderTree(c)
-      return r == null ? [] : (Array.isArray(r) ? r : [r])
-    }),
-  }
-}
-
-function findAll(tree, predicate, out = []) {
-  if (!tree || typeof tree !== 'object') return out
-  if (predicate(tree)) out.push(tree)
-  for (const child of tree.children ?? []) findAll(child, predicate, out)
-  return out
+      },
+      'react/jsx-runtime': jsxRuntime,
+      '@deepseek-ai/dsh-client-ui-primitives': {
+        IconGlobeOutlineRegular: (props) => jsxRuntime.jsx('svg', { 'data-icon': 'globe', ...props }),
+      },
+    },
+  })
 }
 
 test('WCAG 2.2 AA contrast ratios pass for all light/dark accessibility tokens and static fallbacks', () => {

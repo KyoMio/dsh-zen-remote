@@ -971,28 +971,10 @@ async function buildRttPair(t, { cap, rttCap, engineOptions, welcomeExtra }) {
       const pongsBefore = pongCount
       const before = sniffA.lastPingAt
       let pingSeen = false
-      let resolvePing = null
-      gateB.onPing = () => {
-        pingSeen = true
-        const cb = resolvePing
-        resolvePing = null
-        if (cb) cb()
-      }
+      gateB.onPing = () => { pingSeen = true }
       clock.advanceUntil(() => sniffA.lastPingAt !== before, KEEPALIVE_MS * 2)
       assert.ok(sniffA.lastPingAt !== before, 'keepalive ping sent')
-      if (!pingSeen) {
-        await new Promise((resolve, reject) => {
-          const tmr = setTimeout(() => {
-            resolvePing = null
-            gateB.onPing = null
-            reject(new Error('timed out waiting for B receives PING'))
-          }, 500)
-          resolvePing = () => {
-            clearTimeout(tmr)
-            resolve()
-          }
-        })
-      }
+      await waitFor(() => pingSeen, 'B receives PING', 500)
       gateB.onPing = null
       const delta = sniffA.lastPingAt + rtt - clock.now()
       if (delta > 0) clock.advance(delta)
@@ -1457,7 +1439,7 @@ async function startProbeListener() {
   return { port: sock.address().port, packets, replyNonce, close: () => new Promise((resolve) => sock.close(resolve)) }
 }
 
-async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, networkInterfaces, addressWatchIntervalMs, relayPool, clock, pathReportMs, stunKeepFreshMs, stunProbeTimeoutMs, punch } = {}) {
+async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, networkInterfaces, relayPool, clock, pathReportMs, stunKeepFreshMs, stunProbeTimeoutMs, punch } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-bare-node-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const stateFile = path.join(home, 'zen-remote-state.json')
@@ -1482,7 +1464,6 @@ async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, networkInt
     ...(udpProbe === undefined ? {} : { udpProbe }),
     ...(edgeRelayOrigin === undefined ? {} : { edgeRelayOrigin }),
     ...(networkInterfaces === undefined ? {} : { networkInterfaces }),
-    ...(addressWatchIntervalMs === undefined ? {} : { addressWatchIntervalMs }),
     ...(clock === undefined ? {} : { clock }),
     ...(pathReportMs === undefined ? {} : { pathReportMs }),
     ...(stunKeepFreshMs === undefined ? {} : { stunKeepFreshMs }),
@@ -2503,12 +2484,10 @@ async function buildDualEnginePair(t, { directCap = 300, bHandlerReadyInitially 
     'both engines connected and direct ready',
   )
 
-  const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve))
   const stepClock = async (totalMs, stepMs = 100) => {
     for (let left = totalMs; left > 0; left -= stepMs) {
       clock.advance(Math.min(stepMs, left))
-      await yieldEventLoop()
-      await yieldEventLoop()
+      await sleep(6)
     }
   }
 
@@ -4072,7 +4051,7 @@ test('500ms addressWatch survives transient networkInterfaces ERR_SYSTEM_ERROR w
       return netsWithLocal()
     }
     gateway.welcome = authorizedWelcome({ continuityId: CONTINUITY_ID })
-    node = await startBareNode(t, gateway, { networkInterfaces: readNets, addressWatchIntervalMs: 25 })
+    node = await startBareNode(t, gateway, { networkInterfaces: readNets })
     await waitFor(() => node.engine.status().gatewayState === 'authorized', 'authorized')
     maxCallsInTurn = 0
 
@@ -4133,7 +4112,7 @@ test('challenge/welcome transient networkInterfaces failure still authorizes, mo
       return netsWithLocal()
     }
     gateway.welcome = authorizedWelcome({ continuityId: CONTINUITY_ID })
-    node = await startBareNode(t, gateway, { networkInterfaces: readNets, addressWatchIntervalMs: 25 })
+    node = await startBareNode(t, gateway, { networkInterfaces: readNets })
     await waitFor(() => node.engine.status().gatewayState === 'authorized', 'authorized despite failing reads')
     const authMessages = gateway.clientMessages.filter((message) => message.type === 'auth')
     assert.equal(authMessages.length, 1, 'challenge/auth handshake completed before welcome')
