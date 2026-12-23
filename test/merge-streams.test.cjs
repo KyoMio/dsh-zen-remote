@@ -369,7 +369,7 @@ test('PB-25b: a session that leaves the inventory (its workspace diffed away) dr
   const { m, reports } = recordingMerger()
   m.onLocal(LOCAL_BASELINE)
   m.onRemote(REMOTE_BASELINE)
-  // The reconnecting baseline diffs w-2 away: forgetWorkspace takes s3 out
+  // The reconnecting baseline diffs w-2 away: forgetting it takes s3 out
   // and the SAME refresh reports the set without it — the consumer never
   // holds a gone id (the wiring's scan stops rewriting it immediately).
   m.onRemote({ type: 'baseline', value: { items: [W1], archivedSessionIds: [], pinnedSessionIds: [] } })
@@ -2038,7 +2038,7 @@ test('local replace frame merges active remote workspaces, archived, and pinned 
   assert.deepEqual(ui.model.pinnedSessionIds, ['l-pin', V('s3')])
 })
 
-test('workspace session index: cross-workspace migration in upsert and baseline drops old tombstones regardless of order', () => {
+test('workspace merger: cross-workspace migration in upsert and baseline drops old tombstones regardless of order', () => {
   const { m, advance } = clockedMerger()
   m.onLocal(LOCAL_BASELINE)
   m.onRemote({
@@ -2063,7 +2063,7 @@ test('workspace session index: cross-workspace migration in upsert and baseline 
   // Hide both tombstones after grace, then revive s1 into w-2 (cross-workspace tombstone revival).
   advance(2_001)
   assert.deepEqual(m.setCurrentSession('session-l1'), [
-    { type: 'archived', archivedSessionIds: [V('s3'), V('s1')] },
+    { type: 'archived', archivedSessionIds: [V('s1'), V('s3')] },
   ])
   assert.equal(m.hasPendingHide, false)
 
@@ -2096,7 +2096,7 @@ test('workspace session index: cross-workspace migration in upsert and baseline 
   assert.equal(m.hasPendingHide, false)
 })
 
-test('workspace session index: disconnect hiding and reconnect recovery track hasPendingHide accurately with sticky hidden sessions', () => {
+test('workspace merger: disconnect hiding and reconnect recovery track hasPendingHide accurately with sticky hidden sessions', () => {
   const { m, advance } = clockedMerger()
   m.onLocal(LOCAL_BASELINE)
   m.onRemote({
@@ -2137,7 +2137,7 @@ test('workspace session index: disconnect hiding and reconnect recovery track ha
   assert.equal(m.hasPendingHide, false)
 })
 
-test('workspace session index: onRemote baseline batches multi-workspace removal into one onKnownSessions report', () => {
+test('workspace merger: onRemote baseline batches multi-workspace removal into one onKnownSessions report', () => {
   const { m, reports } = recordingMerger()
   m.onLocal(LOCAL_BASELINE)
   m.onRemote({
@@ -2176,7 +2176,7 @@ test('workspace session index: onRemote baseline batches multi-workspace removal
   )
 })
 
-test('workspace session index: onRemoteGone clears all workspace and tombstone indexes completely', () => {
+test('workspace merger: onRemoteGone clears workspaces and tombstones', () => {
   const { m, advance } = clockedMerger()
   m.onLocal(LOCAL_BASELINE)
   m.onRemote(REMOTE_BASELINE)
@@ -2185,7 +2185,7 @@ test('workspace session index: onRemoteGone clears all workspace and tombstone i
   assert.equal(m.hasPendingHide, true)
 
   m.onRemoteGone()
-  assert.equal(m.hasPendingHide, false, 'unhidden tombstone index cleared on remote gone')
+  assert.equal(m.hasPendingHide, false, 'no pending tombstones after remote gone')
 
   // Re-attach under a new server id with the same raw workspace/session ids: no leftover tombstones or grace stamps.
   m.retarget({ serverId: 'bbbb2222', serverName: '新机' })
@@ -2210,4 +2210,13 @@ test('workspace session index: onRemoteGone clears all workspace and tombstone i
     { type: 'archived', archivedSessionIds: [toVirtual('bbbb2222', 's2')] },
   ])
   assert.equal(m.hasPendingHide, false)
+})
+
+
+test('workspace merger: successive remote baselines before local startup drop removed homes in one report', () => {
+  const { m, reports } = recordingMerger()
+  assert.deepEqual(m.onRemote(REMOTE_BASELINE), [])
+  assert.deepEqual(m.onRemote({ type: 'baseline', value: { items: [W1] } }), [])
+  assert.deepEqual(m.onRemote({ type: 'baseline', value: { items: [] } }), [])
+  assert.deepEqual(reports, [['s1', 's2', 's3'], ['s1', 's2'], []])
 })

@@ -156,14 +156,6 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
   let remoteArchived: string[] = []
   let remotePinned: string[] = []
   let sessionHome = new Map<string, string>()
-  const sessionSeq = new Map<string, number>()
-  let nextSessionSeq = 0
-  const sessionsByWorkspace = new Map<string, Set<string>>()
-  const liveByWorkspace = new Map<string, Set<string>>()
-  const tombstonesByWorkspace = new Map<string, Set<string>>()
-  const tombstoneMaxSeq = new Map<string, number>()
-  const allTombstones = new Set<string>()
-  const unhiddenTombstones = new Set<string>()
   const shown = new Map<string, string>()
   let removedWorkspaceEpochs = options.removedWorkspaceEpochs ?? new Map<string, number>()
   let currentRaw: string | undefined = undefined
@@ -208,159 +200,31 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
   const remoteArchivedVirtual = (): string[] => remoteArchived.map(virtualize)
   const remotePinnedVirtual = (): string[] => remotePinned.map(virtualize)
 
-  function markHidden(id: string): boolean {
-    if (hiddenSessions.has(id)) return false
-    hiddenSessions.add(id)
-    unhiddenTombstones.delete(id)
-    return true
-  }
-
-  function unmarkHidden(id: string): boolean {
-    if (!hiddenSessions.delete(id)) return false
-    if (allTombstones.has(id)) unhiddenTombstones.add(id)
-    return true
-  }
-
-  function removeTombstone(workspaceId: string, id: string): void {
-    const set = tombstonesByWorkspace.get(workspaceId)
-    if (set !== undefined && set.delete(id)) {
-      if (set.size === 0) {
-        tombstonesByWorkspace.delete(workspaceId)
-        tombstoneMaxSeq.delete(workspaceId)
-      }
-    }
-    allTombstones.delete(id)
-    unhiddenTombstones.delete(id)
-  }
-
-  function clearWorkspaceTombstones(workspaceId: string): void {
-    const set = tombstonesByWorkspace.get(workspaceId)
-    if (set === undefined) return
-    for (const id of set) {
-      allTombstones.delete(id)
-      unhiddenTombstones.delete(id)
-    }
-    tombstonesByWorkspace.delete(workspaceId)
-    tombstoneMaxSeq.delete(workspaceId)
-  }
-
-  function liveSessionSet(record: Record<string, unknown>): Set<string> {
-    const nextLive = new Set<string>()
-    if (!Array.isArray(record.sessionIds)) return nextLive
+  function learnSessions(record: Record<string, unknown>, workspaceId: string): boolean {
+    if (!Array.isArray(record.sessionIds)) return false
+    let learned = false
     for (const id of record.sessionIds) {
-      if (typeof id === 'string') nextLive.add(id)
-    }
-    return nextLive
-  }
-
-  function appendTombstones(workspaceId: string, ids: readonly string[]): void {
-    let set = tombstonesByWorkspace.get(workspaceId)
-    let maxSeq = tombstoneMaxSeq.get(workspaceId) ?? -1
-    let needsSort = false
-    for (const id of ids) {
-      if (set === undefined) {
-        set = new Set([id])
-        tombstonesByWorkspace.set(workspaceId, set)
-        maxSeq = sessionSeq.get(id) ?? 0
-        tombstoneMaxSeq.set(workspaceId, maxSeq)
-      } else if (!set.has(id)) {
-        const seq = sessionSeq.get(id) ?? 0
-        set.add(id)
-        if (seq < maxSeq) needsSort = true
-        else maxSeq = seq
-      }
-      allTombstones.add(id)
-      if (!hiddenSessions.has(id)) unhiddenTombstones.add(id)
-    }
-    if (set !== undefined) {
-      tombstoneMaxSeq.set(workspaceId, maxSeq)
-      if (needsSort) {
-        const sorted = [...set].sort((a, b) => (sessionSeq.get(a) ?? 0) - (sessionSeq.get(b) ?? 0))
-        tombstonesByWorkspace.set(workspaceId, new Set(sorted))
-      }
-    }
-  }
-
-  function learnWorkspaceSessions(
-    record: Record<string, unknown>,
-    workspaceId: string,
-  ): { learned: boolean; prevLive: Set<string> | undefined; nextLive: Set<string> } {
-    const prevLive = liveByWorkspace.get(workspaceId)
-    const nextLive = liveSessionSet(record)
-    let wsSessions = sessionsByWorkspace.get(workspaceId)
-    const learned = nextLive.size > 0
-    if (learned && wsSessions === undefined) {
-      wsSessions = new Set<string>()
-      sessionsByWorkspace.set(workspaceId, wsSessions)
-    }
-    for (const id of nextLive) {
-      const prevHome = sessionHome.get(id)
-      if (prevHome === undefined) {
+      if (typeof id === 'string') {
         sessionHome.set(id, workspaceId)
-        sessionSeq.set(id, nextSessionSeq++)
-        wsSessions!.add(id)
-      } else if (prevHome !== workspaceId) {
-        sessionHome.set(id, workspaceId)
-        const prevWsSessions = sessionsByWorkspace.get(prevHome)
-        if (prevWsSessions !== undefined) {
-          prevWsSessions.delete(id)
-          if (prevWsSessions.size === 0) sessionsByWorkspace.delete(prevHome)
-        }
-        removeTombstone(prevHome, id)
-        wsSessions!.add(id)
-      } else {
-        removeTombstone(workspaceId, id)
+        learned = true
       }
     }
-    liveByWorkspace.set(workspaceId, nextLive)
-    if (prevLive !== undefined) {
-      const newlyTombstoned: string[] = []
-      for (const id of prevLive) {
-        if (!nextLive.has(id) && sessionHome.get(id) === workspaceId) {
-          newlyTombstoned.push(id)
-        }
-      }
-      if (newlyTombstoned.length > 0) appendTombstones(workspaceId, newlyTombstoned)
-    } else if (wsSessions !== undefined && wsSessions.size > nextLive.size) {
-      const restoredTombstones: string[] = []
-      for (const id of wsSessions) {
-        if (!nextLive.has(id)) restoredTombstones.push(id)
-      }
-      if (restoredTombstones.length > 0) appendTombstones(workspaceId, restoredTombstones)
-    }
-    return { learned, prevLive, nextLive }
+    return learned
   }
 
-  function learnSessions(
-    record: Record<string, unknown>,
-    workspaceId: string,
-  ): { prevLive: Set<string> | undefined; nextLive: Set<string> } {
-    const { learned, prevLive, nextLive } = learnWorkspaceSessions(record, workspaceId)
-    // PB-25b: the inventory grew — re-report the full set (replace-style;
-    // see onKnownSessions). Once per record with string ids, never per id.
-    if (learned) reportKnownSessions()
-    return { prevLive, nextLive }
-  }
-
-  /** Drop the ids whose last home was this workspace — tombstones die with
-   * their group (a server remove / a workspace diffed away; a session that
-   * moved on lives under its NEW home and survives this). */
-  function forgetWorkspace(workspaceId: string, notify = true): boolean {
-    liveByWorkspace.delete(workspaceId)
-    clearWorkspaceTombstones(workspaceId)
-    const wsSessions = sessionsByWorkspace.get(workspaceId)
-    if (wsSessions === undefined || wsSessions.size === 0) {
-      sessionsByWorkspace.delete(workspaceId)
-      return false
+  /** Forget only sessions whose last home disappeared. A session that
+   * moved to another workspace in the same baseline survives. */
+  function forgetWorkspaces(removed: ReadonlySet<string>): boolean {
+    if (removed.size === 0) return false
+    let forgot = false
+    for (const [id, home] of sessionHome) {
+      if (removed.has(home)) {
+        sessionHome.delete(id)
+        closedAt.delete(id)
+        forgot = true
+      }
     }
-    for (const id of wsSessions) {
-      sessionHome.delete(id)
-      sessionSeq.delete(id)
-      closedAt.delete(id)
-    }
-    sessionsByWorkspace.delete(workspaceId)
-    if (notify) reportKnownSessions()
-    return true
+    return forgot
   }
 
   function reportKnownSessions(): void {
@@ -370,18 +234,15 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
   /** T65: stamp the ids that JUST left a workspace's live list (their
    * tombstones were created by this frame) and clear the ones that came
    * back. The grace window is judged from these stamps. */
-  function noteClosedTransitions(prevLive: ReadonlySet<string> | undefined, nextLive: ReadonlySet<string>): void {
-    if (prevLive !== undefined && prevLive.size > 0) {
-      let stamp: number | undefined
-      for (const id of prevLive) {
-        if (!nextLive.has(id)) {
-          if (stamp === undefined) stamp = now()
-          closedAt.set(id, stamp)
-        }
-      }
+  function noteClosedTransitions(prevRecord: Record<string, unknown> | undefined, nextRecord: Record<string, unknown>): void {
+    const prevLive = prevRecord === undefined ? [] : stringList(prevRecord.sessionIds)
+    const nextLive = new Set(stringList(nextRecord.sessionIds))
+    const stamp = now()
+    for (const id of prevLive) {
+      if (!nextLive.has(id)) closedAt.set(id, stamp)
     }
     for (const id of nextLive) {
-      if (closedAt.has(id)) closedAt.delete(id)
+      closedAt.delete(id)
     }
   }
 
@@ -399,11 +260,11 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
    * {@link WorkspaceMerger.setCurrentSession} call, every tombstone stays
    * (the conservative fallback) — and a JUST-created tombstone stays for
    * the grace regardless (T65). */
-  function hideTombstone(id: string, current: string | undefined, nowMs: number): boolean {
+  function hideTombstone(id: string): boolean {
     if (!currentReadable) return false
     const closed = closedAt.get(id)
-    if (closed !== undefined && nowMs - closed < TOMBSTONE_HIDE_GRACE_MS) return false
-    return current !== id
+    if (closed !== undefined && now() - closed < TOMBSTONE_HIDE_GRACE_MS) return false
+    return currentOriginal() !== id
   }
 
   /** Whether the relay status is an unpair or token revocation — while in
@@ -413,6 +274,18 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
    * re-sharing automatically reveals them again. */
   function isPairingDisconnected(): boolean {
     return annotation === 'unpaired' || annotation === 'revoked'
+  }
+
+  // Count an id as live only in its current home, even if another workspace
+  // still carries an older copy. Keep sessionHome iteration order for hiding.
+  function liveSessionIds(): Set<string> {
+    const live = new Set<string>()
+    for (const [home, record] of remote) {
+      for (const id of stringList(record.sessionIds)) {
+        if (sessionHome.get(id) === home) live.add(id)
+      }
+    }
+    return live
   }
 
   /** T58: re-derive {@link hiddenSessions} from the live tombstone set (and
@@ -429,29 +302,30 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
     const revealed: string[] = []
     const disconnected = isPairingDisconnected()
     const current = currentOriginal()
-    if (disconnected) {
-      for (const [id, home] of sessionHome) {
-        if (!remote.has(home)) continue
+    const live = disconnected ? undefined : liveSessionIds()
+    for (const [id, home] of sessionHome) {
+      if (!remote.has(home)) continue
+      if (disconnected) {
         if (currentReadable && current !== id) {
-          if (markHidden(id)) hidden.push(id)
-        } else if (unmarkHidden(id)) {
+          if (!hiddenSessions.has(id)) {
+            hiddenSessions.add(id)
+            hidden.push(id)
+          }
+        } else if (hiddenSessions.delete(id)) {
           revealed.push(id)
         }
+        continue
       }
-      return { hidden, revealed }
-    }
-    const nowMs = now()
-    for (const id of hiddenSessions) {
-      if (allTombstones.has(id)) continue
-      const home = sessionHome.get(id)
-      if (home !== undefined && liveByWorkspace.get(home)?.has(id)) {
-        if (unmarkHidden(id)) revealed.push(id)
+      if (live?.has(id)) {
+        if (hiddenSessions.delete(id)) revealed.push(id)
+        continue
       }
-    }
-    for (const id of allTombstones) {
-      if (hideTombstone(id, current, nowMs)) {
-        if (markHidden(id)) hidden.push(id)
-      } else if (unmarkHidden(id)) {
+      if (hideTombstone(id)) {
+        if (!hiddenSessions.has(id)) {
+          hiddenSessions.add(id)
+          hidden.push(id)
+        }
+      } else if (hiddenSessions.delete(id)) {
         revealed.push(id)
       }
     }
@@ -471,9 +345,9 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
     const workspaceId = typeof record.workspaceId === 'string' ? record.workspaceId : undefined
     if (workspaceId !== undefined) out.workspaceId = virtualizeWorkspaceId(workspaceId)
     if (workspaceId === undefined || !Array.isArray(out.sessionIds)) return out
-    const tombstones = tombstonesByWorkspace.get(workspaceId)
-    if (tombstones !== undefined) {
-      for (const id of tombstones) out.sessionIds.push(virtualize(id))
+    const live = new Set(stringList(record.sessionIds))
+    for (const [id, home] of sessionHome) {
+      if (home === workspaceId && !live.has(id)) out.sessionIds.push(virtualize(id))
     }
     return out
   }
@@ -614,7 +488,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
               pinnedSessionIds: [...localPinned, ...remotePinnedVirtual()],
             },
           },
-          ...shownWorkspaces.map((workspace) => ({ type: 'upsert', workspace })),
+          ...upsertFrames(),
         ]
       }
       if (frame.type === 'order') {
@@ -650,63 +524,34 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
           }
           const nextArchived = stringList(value.archivedSessionIds)
           const nextPinned = stringList(value.pinnedSessionIds)
-          const prev = remote
-          // The session inventory is cumulative — a baseline only ever adds
-          // known session ids (each under the workspace now carrying it).
-          let anyLearned = false
-          const transitions: Array<{ prevLive: Set<string> | undefined; nextLive: Set<string> }> = []
+          // Report the final inventory once, after both moves and removals.
+          let learned = false
           for (const [id, record] of next) {
-            const { learned, prevLive, nextLive } = learnWorkspaceSessions(record, id)
-            if (learned) anyLearned = true
-            transitions.push({ prevLive, nextLive })
+            if (learnSessions(record, id)) learned = true
           }
+          const removedIds = new Set([...remote.keys()].filter((id) => !next.has(id)))
+          const forgot = forgetWorkspaces(removedIds)
+          if (learned || forgot) reportKnownSessions()
           // Never a second baseline: the UI has either seen local data (which
           // it must keep) or nothing (cache only).
           if (!localSeen) {
-            for (const id of prev.keys()) {
-              if (next.has(id)) continue
-              liveByWorkspace.delete(id)
-              clearWorkspaceTombstones(id)
-            }
             remote = next
             remoteArchived = nextArchived
             remotePinned = nextPinned
-            if (anyLearned) reportKnownSessions()
             return []
           }
           const out: unknown[] = []
+          const prev = remote
           remote = next
           remoteArchived = nextArchived
           remotePinned = nextPinned
-          let closedStamp: number | undefined
-          for (const { prevLive, nextLive } of transitions) {
-            if (prevLive === undefined || prevLive.size === 0) continue
-            for (const id of prevLive) {
-              if (!nextLive.has(id)) {
-                if (closedStamp === undefined) closedStamp = now()
-                closedAt.set(id, closedStamp)
-              }
-            }
-          }
-          for (const { nextLive } of transitions) {
-            for (const id of nextLive) {
-              if (closedAt.has(id)) closedAt.delete(id)
-            }
-          }
-          const removedWorkspaceIds: string[] = []
-          let anyForgot = false
-          for (const id of prev.keys()) {
-            if (next.has(id)) continue
-            removedWorkspaceIds.push(id)
-            if (forgetWorkspace(id, false)) anyForgot = true
-          }
-          if (anyLearned || anyForgot) reportKnownSessions()
+          for (const [id, record] of next) noteClosedTransitions(prev.get(id), record)
           syncHiddenSessions()
           for (const [, record] of next) {
             const forwarded = forwardVisible(record)
             if (forwarded !== undefined) out.push({ type: 'upsert', workspace: forwarded })
           }
-          for (const id of removedWorkspaceIds) {
+          for (const id of removedIds) {
             const removed = emitRemove(id)
             if (removed !== undefined) out.push(removed)
           }
@@ -720,9 +565,10 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
           }
           const workspace: Record<string, unknown> = frame.workspace
           const id = workspace.workspaceId as string
+          const prevRecord = remote.get(id)
           remote.set(id, { ...workspace })
-          const { prevLive, nextLive } = learnSessions(workspace, id)
-          noteClosedTransitions(prevLive, nextLive)
+          if (learnSessions(workspace, id)) reportKnownSessions()
+          noteClosedTransitions(prevRecord, workspace)
           if (!localSeen) return []
           const changed = syncHiddenSessions()
           const wasShown = shown.has(id)
@@ -744,7 +590,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
           const removed = remote.get(id)
           if (removed === undefined) return []
           remote.delete(id)
-          forgetWorkspace(id)
+          if (forgetWorkspaces(new Set([id]))) reportKnownSessions()
           if (!localSeen) return []
           // T56: a workspace the UI was never shown must not receive a
           // remove — the model would blacklist the id against any future
@@ -822,20 +668,10 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
     },
 
     get hasPendingHide(): boolean {
-      if (!isPairingDisconnected()) {
-        return unhiddenTombstones.size > 0
-      }
-      let activeCount = 0
-      for (const wsId of remote.keys()) {
-        activeCount += sessionsByWorkspace.get(wsId)?.size ?? 0
-      }
-      if (hiddenSessions.size < activeCount) return true
-      for (const wsId of remote.keys()) {
-        const wsSessions = sessionsByWorkspace.get(wsId)
-        if (wsSessions === undefined) continue
-        for (const id of wsSessions) {
-          if (!hiddenSessions.has(id)) return true
-        }
+      const live = isPairingDisconnected() ? undefined : liveSessionIds()
+      for (const [id, home] of sessionHome) {
+        if (hiddenSessions.has(id)) continue
+        if (remote.has(home) && !live?.has(id)) return true
       }
       return false
     },
@@ -856,14 +692,6 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
       remoteArchived = []
       remotePinned = []
       sessionHome = new Map()
-      sessionSeq.clear()
-      nextSessionSeq = 0
-      sessionsByWorkspace.clear()
-      liveByWorkspace.clear()
-      tombstonesByWorkspace.clear()
-      tombstoneMaxSeq.clear()
-      allTombstones.clear()
-      unhiddenTombstones.clear()
       closedAt.clear()
       hiddenSessions.clear()
       currentRaw = undefined

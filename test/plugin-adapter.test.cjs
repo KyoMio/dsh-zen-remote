@@ -23,6 +23,10 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { Readable, Transform } = require('node:stream')
+const {
+  startFakeHost: createFakeHost,
+  createMemoryRelayClient,
+} = require('./helpers/plugin-bridge-harness.cjs')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-adapter-'))
 process.on('exit', () => { try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch {} })
@@ -507,107 +511,45 @@ test('PB-23b core: the prefix tail red line — the four illegal shapes refuse o
   assert.equal(core.adapterTailShapeViolation(prefix, '/p/apix'), false, 'a near-miss reads no violation')
 })
 
-/** The fake host (PB-4's shape): a real http server dispatching through the
- * raw webServer's match. The local plugin's handlers COUNT their hits — the
- * security observable. */
-function startFakeHost() {
-  const hits = { local: 0, lastBody: '' }
-  let raw
-  const server = http.createServer((req, res) => {
-    const rawPath = new URL(req.url ?? '/', 'http://x').pathname
-    Promise.resolve(raw.match(rawPath)).then(async (route) => {
-      if (route !== undefined) {
-        await route.handler(req, res)
-        return
-      }
-      res.writeHead(404)
-      res.end()
-    }).catch(() => { try { res.destroy() } catch {} })
-  })
-  return new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => {
-      const port = server.address().port
-      raw = {
-        exact: new Map(),
-        prefixes: new Map(),
-        upgrades: new Map(),
-        match(pathname) {
-          const exact = this.exact.get(pathname)
-          if (exact !== undefined) return exact
-          for (const [prefix, route] of this.prefixes) {
-            if (pathname === prefix || pathname.startsWith(`${prefix}/`)) return route
-          }
-          return undefined
-        },
-        register(route) {
-          ;(route.kind === 'exact' ? this.exact : this.prefixes).set(route.path, route)
-          return () => undefined
-        },
-      }
-      raw.register({
-        kind: 'exact', path: '/some-panel/data',
-        handler: async (req, res) => {
-          hits.local += 1
+async function startFakeHost() {
+  const host = await createFakeHost({ local: 0, lastBody: '' }, (raw, hits) => {
+    raw.register({
+      kind: 'exact', path: '/some-panel/data',
+      handler: async (req, res) => {
+        hits.local += 1
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ local: true, query: new URL(req.url ?? '/', 'http://x').search }))
+      },
+    })
+    raw.register({
+      kind: 'prefix', path: '/some-panel/api',
+      handler: async (req, res) => {
+        hits.local += 1
+        const chunks = []
+        req.on('data', (c) => chunks.push(c))
+        req.on('end', () => {
+          hits.lastBody = Buffer.concat(chunks).toString('utf8')
           res.writeHead(200, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ local: true, query: new URL(req.url ?? '/', 'http://x').search }))
-        },
-      })
-      raw.register({
-        kind: 'prefix', path: '/some-panel/api',
-        handler: async (req, res) => {
-          hits.local += 1
-          const chunks = []
-          req.on('data', (c) => chunks.push(c))
-          req.on('end', () => {
-            hits.lastBody = Buffer.concat(chunks).toString('utf8')
-            res.writeHead(200, { 'content-type': 'application/json' })
-            res.end(JSON.stringify({ local: true, path: new URL(req.url ?? '/', 'http://x').pathname, body: hits.lastBody }))
-          })
-        },
-      })
-      raw.register({
-        kind: 'prefix', path: '/some-panel/assets',
-        handler: async (req, res) => {
-          hits.local += 1
-          res.writeHead(200, { 'content-type': 'image/svg+xml' })
-          res.end('<svg/>')
-        },
-      })
-      resolve({
-        raw, hits, port,
-        get: (pathWithQuery, init = {}) => fetch(`http://127.0.0.1:${port}${pathWithQuery}`, init),
-        stop: () => new Promise((done) => { server.closeAllConnections(); server.close(done) }),
-      })
+          res.end(JSON.stringify({ local: true, path: new URL(req.url ?? '/', 'http://x').pathname, body: hits.lastBody }))
+        })
+      },
+    })
+    raw.register({
+      kind: 'prefix', path: '/some-panel/assets',
+      handler: async (req, res) => {
+        hits.local += 1
+        res.writeHead(200, { 'content-type': 'image/svg+xml' })
+        res.end('<svg/>')
+      },
     })
   })
+  host.registerLocalPlugin()
+  return host
 }
 
-/** The fake relay client: records what the wrap handed over and answers
- * from a canned table (status, headers, body). */
-function fakeRelayClient() {
-  const forwarded = []
-  const answers = new Map()
-  const client = {
-    forwarded,
-    answer(path, answer) { answers.set(path, answer) },
-    pluginRequest: async (request) => {
-      const bodyChunks = []
-      if (request.body !== undefined && request.body !== null) {
-        for await (const chunk of request.body) bodyChunks.push(Buffer.from(chunk))
-      }
-      const record = {
-        plugin: request.plugin, version: request.version, digest: request.digest,
-        path: request.path, query: request.query, method: request.method,
-        body: bodyChunks.length > 0 ? Buffer.concat(bodyChunks).toString('utf8') : undefined,
-        contentType: request.contentType, contentLength: request.contentLength,
-      }
-      forwarded.push(record)
-      const answer = answers.get(request.path) ?? { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ remote: true, sessionId: 'session-a' }) }
-      return new Response(answer.body, { status: answer.status, headers: answer.headers })
-    },
-  }
-  return client
-}
+const fakeRelayClient = () => createMemoryRelayClient({
+  defaultAnswer: { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ remote: true, sessionId: 'session-a' }) },
+})
 
 /** The install with the standard test verdicts (online + bridged). */
 async function installedIntercept(host, relay, adapters, registry) {
