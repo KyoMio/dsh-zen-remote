@@ -48,7 +48,7 @@ import { PROBE_HEADER, PROBE_PATH, WildcardProbeRegistry, verifyWildcardDomain }
 import { PwaGrantStore } from '../dist/pwa-tunnel/grants.js';
 import { qrMatrix, qrPngDataUrl } from '../dist/web/qr-svg.js';
 import { LOCALES } from '../dist/web/i18n/locales.js';
-import { makeTmpDir, reserveUdpPort, waitFor } from './helpers/fixtures.mjs';
+import { makeTmpDir, waitFor } from './helpers/fixtures.mjs';
 
 const TMP_ROOT = makeTmpDir('zr-pwa-tunnel-test-');
 after(() => {
@@ -2225,6 +2225,18 @@ describe('Review R2-R4 Regressions: Authoritative Public URL, Dual-Port Isolatio
         };
         return [hookStates[idx], set];
       },
+      useMemo: (fn, deps) => {
+        const idx = hookIndex++;
+        const prev = hookStates[idx];
+        const changed =
+          prev === undefined || deps === undefined || !deps.every((d, i) => Object.is(d, prev.deps[i]));
+        if (changed) {
+          const value = fn();
+          hookStates[idx] = { value, deps };
+          return value;
+        }
+        return prev.value;
+      },
       useEffect: (fn, deps) => {
         const idx = hookIndex++;
         const prev = mountedEffects[idx];
@@ -2908,10 +2920,9 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
         credential: 'turn-secret',
       },
     ];
-    const altPort = await reserveUdpPort();
     const gw = await startGateway({
       port: 0,
-      udpAltPort: altPort,
+      udpAltPort: 0,
       publicUrl: undefined,
       dataDir,
       certDir,
@@ -2924,7 +2935,7 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
       relayRateKbps: 4096,
       publicStunHost: 'stun-fallback.example.com',
       iceServers,
-    });
+    }, { ephemeralUdpAltPort: true });
     try {
       const login = await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
         body: { email: 'admin@local', password: 'TestAdminPassword!2026' },

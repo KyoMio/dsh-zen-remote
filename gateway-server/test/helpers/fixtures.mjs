@@ -1,5 +1,4 @@
 import { execFileSync } from 'node:child_process';
-import dgram from 'node:dgram';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -72,20 +71,6 @@ export function getTestTlsPair() {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
-}
-
-export async function reserveUdpPort() {
-  const sock = dgram.createSocket('udp4');
-  await new Promise((resolve, reject) => {
-    sock.once('error', reject);
-    sock.bind(0, '127.0.0.1', () => {
-      sock.removeAllListeners('error');
-      resolve();
-    });
-  });
-  const port = sock.address().port;
-  await new Promise((resolve) => sock.close(() => resolve()));
-  return port;
 }
 
 export async function waitFor(predicate, label = 'condition', timeoutMs = 5000) {

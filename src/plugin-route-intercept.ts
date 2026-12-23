@@ -6,7 +6,8 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { Socket } from 'node:net'
 import type { RelayClient } from './relay-client.js'
 import { fromVirtual, isVirtual, toVirtual } from './virtual-id.js'
-import { encodeRfc6455Frame, parseRfc6455Frames, type Rfc6455Frame } from './plugin-tunnel.js'
+import { encodeRfc6455Frame, parseRfc6455FramesFromQueue, type Rfc6455Frame } from './plugin-tunnel.js'
+import { ChunkedByteQueue } from './chunked-byte-queue.js'
 import type { NormalizedAdapter, NormalizedAdapterRoute, AdapterIdHit, AdapterVerdict, AdapterRemoteVerdict } from './plugin-adapter-core.js'
 import { adapterPathMatches, classifyAdapterRequest, locateAdapterIds, rewriteAdapterRequest, adapterOwnsRegistryEntry, MAX_ADAPTER_RESPONSE_BUFFER_BYTES, ADAPTER_RESPONSE_HEADER_ALLOWLIST, AdapterMultiValueQueryError } from './plugin-adapter-core.js'
 import { isPlainObject as isRecord } from './plain-object.js'
@@ -2225,20 +2226,19 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
        * UNMASKED (server style); every other frame crosses verbatim. */
       const startDownstream = (opened: { tunnel: string; frames: AsyncIterable<Uint8Array> }, serverId: string): void => {
         void (async () => {
-          let downstream = Buffer.alloc(0)
+          const downstream = new ChunkedByteQueue()
           let headerSeen = false
           try {
             for await (const chunk of opened.frames) {
               if (socketGone()) break
-              downstream = Buffer.concat([downstream, chunk])
+              downstream.push(chunk)
               if (!headerSeen) {
                 const end = downstream.indexOf(HEADER_END)
                 if (end === -1) continue
                 headerSeen = true
-                downstream = downstream.subarray(end + HEADER_END.length)
+                downstream.discard(end + HEADER_END.length)
               }
-              const parsed = parseRfc6455Frames(downstream)
-              downstream = downstream.subarray(parsed.consumed)
+              const parsed = parseRfc6455FramesFromQueue(downstream)
               if (parsed.violated) break
               for (const frame of parsed.frames) {
                 if (frame.opcode !== 0x1) {
@@ -2442,13 +2442,13 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
       // Complete frames dispatch through ONE serialized chain (the arrival
       // order is the wire order the plugin and the browser both assume); a
       // declared-oversize frame is a broken sender — refused, never awaited.
-      let intake = Buffer.from(head)
+      const intake = new ChunkedByteQueue()
+      if (head.length > 0) intake.push(head)
       let chain: Promise<void> = Promise.resolve()
       socket.on('data', (chunk: Buffer) => {
         if (socketGone()) return
-        intake = Buffer.concat([intake, chunk])
-        const parsedFrames = parseRfc6455Frames(intake)
-        intake = intake.subarray(parsedFrames.consumed)
+        intake.push(chunk)
+        const parsedFrames = parseRfc6455FramesFromQueue(intake)
         if (parsedFrames.violated) {
           refuseAndDie('bad-query')
           return

@@ -22,7 +22,11 @@ const os = require('node:os')
 const http = require('node:http')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { waitFor } = require('./helpers/plugin-bridge-harness.cjs')
+const {
+  waitFor,
+  startFakeHost: createFakeHost,
+  createMemoryRelayClient,
+} = require('./helpers/plugin-bridge-harness.cjs')
 
 /** Scratch space for the server-side share store — OUTSIDE the repository
  * (a store file in the repo root once landed in the commit staging by
@@ -226,161 +230,59 @@ async function loadAdapter(version = '0.25.0') {
   return { adapter: core.normalizeAdapter(adapter, version, { surfaceDigest: SURFACE_DIGEST_BY_VERSION[version] }), rawAdapter: adapter }
 }
 
-function startFakeHost() {
-  const hits = { local: 0, localWs: 0, localSidechat: 0, localHeaders: [] }
-  let raw
-  const server = http.createServer((req, res) => {
-    Promise.resolve(raw.match(new URL(req.url ?? '/', 'http://x').pathname)).then(async (route) => {
-      if (route !== undefined) {
-        await route.handler(req, res)
-        return
-      }
-      res.writeHead(404)
-      res.end()
-    }).catch(() => { try { res.destroy() } catch { /* gone */ } })
-  })
-  // Without an 'upgrade' listener node destroys every upgrading socket —
-  // the fake host dispatches them through the raw table (the interceptor
-  // shadows `upgrades.get`). Upgraded sockets also ESCAPE
-  // closeAllConnections (the PB-10 finding), so they are tracked and
-  // destroyed at teardown by hand.
-  const upgradeSockets = new Set()
-  server.on('upgrade', (req, socket, head) => {
-    upgradeSockets.add(socket)
-    socket.on('close', () => upgradeSockets.delete(socket))
-    const route = raw.upgrades.get(new URL(req.url ?? '/', 'http://x').pathname)
-    if (route !== undefined) {
-      route.handler(req, socket, head)
-      return
-    }
-    socket.destroy()
-  })
-  return new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => {
-      const port = server.address().port
-      raw = {
-        exact: new Map(), prefixes: new Map(), upgrades: new Map(),
-        match(pathname) {
-          const exact = this.exact.get(pathname)
-          if (exact !== undefined) return exact
-          for (const [prefix, route] of this.prefixes) {
-            if (pathname === prefix || pathname.startsWith(`${prefix}/`)) return route
-          }
-          return undefined
-        },
-        register(route) {
-          ;(route.kind === 'exact' ? this.exact : this.prefixes).set(route.path, route)
-          return () => undefined
-        },
-      }
-      raw.register({
-        kind: 'prefix', path: '/sidebar/api',
-        handler: async (req, res) => {
-          hits.local += 1
-          hits.localHeaders.push({ pathname: req.url, panelSession: req.headers['x-zen-remote-panel-session'] })
-          res.writeHead(200, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ ok: true, value: { local: true } }))
-        },
-      })
-      raw.register({
-        kind: 'prefix', path: '/sidebar/bundle',
-        handler: async (req, res) => {
-          hits.local += 1
-          res.writeHead(200, { 'content-type': 'text/javascript' })
-          res.end('/* bundle */')
-        },
-      })
-      // The LOCAL WS endpoint the adapter's upgrade routes shadow: a LOCAL
-      // session's upgrade must land HERE, never in the tunnel (the PB-13
-      // fix's direct assertion). The accept is computed for real — undici
-      // validates it and fails the connection otherwise.
-      raw.upgrades.set('/sidebar/ws/fs-watch', {
-        path: '/sidebar/ws/fs-watch',
-        handler: (req, socket) => {
-          hits.localWs += 1
-          const key = req.headers['sec-websocket-key']
-          const accept = key === undefined
-            ? 'invalid'
-            : require('node:crypto').createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
-          socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
-        },
-      })
-      // The LOCAL sidechat ws endpoint (PB-26b): a LOCAL watch thread lands
-      // HERE through the frame half's in-memory pipe — the handler answers
-      // with its own 101 (which the frame half strips — the browser already
-      // has one) and echoes the watched thread ids back.
-      raw.upgrades.set('/sidebar/ws/sidechat', {
-        path: '/sidebar/ws/sidechat',
-        handler: (req, socket) => {
-          hits.localSidechat += 1
-          const key = req.headers['sec-websocket-key']
-          const accept = key === undefined
-            ? 'invalid'
-            : require('node:crypto').createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
-          socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
-          socket.on('data', (chunk) => {
-            const frame = wsDecodeClientFrame(chunk)
-            if (frame === null || frame.opcode !== 0x1) return
-            const message = JSON.parse(frame.text)
-            socket.write(wsEncodeText(JSON.stringify({ local: true, watched: message.threadIds ?? [] })))
-          })
-        },
-      })
-      resolve({
-        raw, hits, port,
-        get: (pathWithQuery, init = {}) => fetch(`http://127.0.0.1:${port}${pathWithQuery}`, init),
-        stop: () => new Promise((done) => {
-          for (const socket of upgradeSockets) socket.destroy()
-          server.closeAllConnections()
-          server.close(done)
-        }),
-      })
+async function startFakeHost() {
+  const host = await createFakeHost({ local: 0, localWs: 0, localSidechat: 0, localHeaders: [] }, (raw, hits) => {
+    raw.register({
+      kind: 'prefix', path: '/sidebar/api',
+      handler: async (req, res) => {
+        hits.local += 1
+        hits.localHeaders.push({ pathname: req.url, panelSession: req.headers['x-zen-remote-panel-session'] })
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, value: { local: true } }))
+      },
+    })
+    raw.register({
+      kind: 'prefix', path: '/sidebar/bundle',
+      handler: async (req, res) => {
+        hits.local += 1
+        res.writeHead(200, { 'content-type': 'text/javascript' })
+        res.end('/* bundle */')
+      },
+    })
+    raw.upgrades.set('/sidebar/ws/fs-watch', {
+      path: '/sidebar/ws/fs-watch',
+      handler: (req, socket) => {
+        hits.localWs += 1
+        const key = req.headers['sec-websocket-key']
+        const accept = key === undefined
+          ? 'invalid'
+          : require('node:crypto').createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+        socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+      },
+    })
+    raw.upgrades.set('/sidebar/ws/sidechat', {
+      path: '/sidebar/ws/sidechat',
+      handler: (req, socket) => {
+        hits.localSidechat += 1
+        const key = req.headers['sec-websocket-key']
+        const accept = key === undefined
+          ? 'invalid'
+          : require('node:crypto').createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+        socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+        socket.on('data', (chunk) => {
+          const frame = wsDecodeClientFrame(chunk)
+          if (frame === null || frame.opcode !== 0x1) return
+          const message = JSON.parse(frame.text)
+          socket.write(wsEncodeText(JSON.stringify({ local: true, watched: message.threadIds ?? [] })))
+        })
+      },
     })
   })
+  host.registerLocalPlugin()
+  return host
 }
 
-function fakeRelayClient({ failSends = false } = {}) {
-  const forwarded = []
-  const answers = new Map()
-  // PB-26b: the frame half's tunnel doors — recorded so a client-side test
-  // can assert the re-framed watch bytes without a full relay stack.
-  const tunnelOpens = []
-  const tunnelSends = []
-  return {
-    forwarded,
-    tunnelOpens,
-    tunnelSends,
-    answer(path, answer) { answers.set(path, answer) },
-    pluginRequest: async (request) => {
-      const bodyChunks = []
-      if (request.body !== undefined && request.body !== null) {
-        for await (const chunk of request.body) bodyChunks.push(Buffer.from(chunk))
-      }
-      forwarded.push({
-        plugin: request.plugin, version: request.version, digest: request.digest,
-        path: request.path, query: request.query, method: request.method,
-        headerTimeoutMs: request.headerTimeoutMs,
-        body: bodyChunks.length > 0 ? Buffer.concat(bodyChunks).toString('utf8') : undefined,
-      })
-      const answer = answers.get(request.path) ?? { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ok: true, value: {} }) }
-      return new Response(answer.body, { status: answer.status, headers: answer.headers })
-    },
-    // The frames stream never yields (the downstream pump parks on it until
-    // the socket closes) — a client-side test drives only the upstream.
-    pluginTunnelOpen: async (request) => {
-      tunnelOpens.push(request)
-      return {
-        tunnel: `t-${tunnelOpens.length}`,
-        frames: { [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) },
-      }
-    },
-    pluginTunnelSend: async (tunnel, seq, bytes) => {
-      if (failSends) throw Object.assign(new Error('send died'), { code: 'offline' })
-      tunnelSends.push({ tunnel, seq, bytes: Buffer.from(bytes) })
-    },
-    pluginTunnelClose: async () => {},
-  }
-}
+const fakeRelayClient = ({ failSends = false } = {}) => createMemoryRelayClient({ withTunnel: true, failSends })
 
 async function installedIntercept(host, relay, adapter, { currentSession } = {}) {
   const mod = await importLib('plugin-route-intercept.js')
