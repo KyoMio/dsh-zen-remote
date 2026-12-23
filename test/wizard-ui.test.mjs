@@ -60,7 +60,6 @@ import { en, zh } from '../src/client/locales.ts'
 import { derivePeerStatusView } from '../src/client-data/settings-form.ts'
 import { registerGatewayWizard, WIZARD_BUNDLE_KEY } from '../src/client/wizard/register-wizard.ts'
 import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
-import { rmTempDirSync } from './helpers/cleanup.cjs'
 
 const CLIENT_BUNDLE = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8')
 const COMPONENT_FACTORY_CACHE = new Map()
@@ -3213,7 +3212,7 @@ test('registerGatewayWizard saveRowFields rejects on mutate=false; GatewayWizard
       hw.dispose()
     } finally {
       await host1.close()
-      rmTempDirSync(dir)
+      rmSync(dir, { recursive: true, force: true })
     }
   }
 
@@ -3397,7 +3396,7 @@ test('registerGatewayWizard saveRowFields rejects on mutate=false; GatewayWizard
       }
     } finally {
       await host1.close().catch(() => {})
-      rmTempDirSync(dir)
+      rmSync(dir, { recursive: true, force: true })
     }
   }
 })

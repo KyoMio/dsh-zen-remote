@@ -13,7 +13,6 @@ import { PeerEdgeRelay, RelayLineReporter, probeEdgePing, probeEdgeSample, probe
 import { PeerMux } from '../lib/peer/mux.js'
 import { egressTagForEndpoint, egressTagForIp } from '../lib/peer/punch.js'
 import { encodeFrameHeader, PEER_FRAME_MAGIC, PEER_FRAME_VERSION, PeerFrameType } from '../lib/peer/wire.js'
-import { rmTempDirSync } from './helpers/cleanup.cjs'
 
 function encodeWsText(text) {
   const payload = Buffer.from(text, 'utf8')
@@ -925,7 +924,7 @@ test('Happy Eyeballs closes the losing websocket when a slow primary connects af
 async function loadRealRelayAuthority(t) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-relay-authority-'))
-  t.after(() => rmTempDirSync(dir))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }))
   for (const name of ['peer-crypto', 'relay-ticket', 'relay-authority']) {
     const source = fs.readFileSync(path.join(root, 'gateway-server', 'src', 'peer-hub', `${name}.ts`), 'utf8')

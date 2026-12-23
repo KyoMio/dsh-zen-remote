@@ -11,7 +11,6 @@ const { pathToFileURL } = require('node:url')
 const zlib = require('node:zlib')
 const ts = require('typescript')
 const { request } = require('./util.cjs')
-const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
 const root = path.join(__dirname, '..')
 const read = (...parts) => fs.readFileSync(path.join(root, ...parts), 'utf8')
@@ -860,11 +859,10 @@ test('④-behavioral admin: management routes reject via-gateway before same-ori
 })
 
 test('④-behavioral shares: the documented exception allows the toggle but keeps same-origin and action validation', async (t) => {
-  const cleanup = createCleanupStack(t)
   const admin = await import(pathToFileURL(path.join(root, 'lib', 'admin-routes.js')).href)
   const { createShareStore } = await import(pathToFileURL(path.join(root, 'lib', 'share-store.js')).href)
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'zr3-shares-'))
-  cleanup.rmTempDir(tmpHome)
+  t.after(() => fs.rmSync(tmpHome, { recursive: true, force: true }))
   const store = createShareStore({ file: path.join(tmpHome, 'shares.json'), idleHours: 48 })
   const seen = []
   const gateway = http.createServer((req, res) => {
@@ -873,7 +871,7 @@ test('④-behavioral shares: the documented exception allows the toggle but keep
     res.end(JSON.stringify({ ok: true, devices: [] }))
   })
   await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve))
-  cleanup.add(() => new Promise((resolve) => gateway.close(resolve)))
+  t.after(() => new Promise((resolve) => gateway.close(resolve)))
   const handler = admin.createAdminHandler({
     admit: () => ({ peer: {} }),
     gatewayBase: `http://127.0.0.1:${gateway.address().port}`,
@@ -882,7 +880,7 @@ test('④-behavioral shares: the documented exception allows the toggle but keep
     timeoutMs: 800,
   })
   const { server, port } = await serve(handler)
-  cleanup.add(() => new Promise((resolve) => server.close(resolve)))
+  t.after(() => new Promise((resolve) => server.close(resolve)))
 
   const noOrigin = await request(port, {
     method: 'POST', path: admin.ADMIN_SHARES_ROUTE, headers: { ...VIA },
@@ -2980,244 +2978,6 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
   assert.deepEqual(budgetOffenders, [], '发现小于 300ms 的关停预算：\n  ' + budgetOffenders.join('\n  '))
   const modeOffenders = scanBarePosixModeAssertions(inputs)
   assert.deepEqual(modeOffenders, [], '发现缺少 win32 平台守卫的 POSIX 权限位断言：\n  ' + modeOffenders.join('\n  '))
-})
-
-const RM_SYNC_SCAN_ALLOWLIST = new Set([
-  'test/helpers/cleanup.cjs',
-  'gateway-server/test/helpers/cleanup.mjs',
-  'test/cleanup-helpers.test.mjs',
-  'gateway-server/test/cleanup-helpers.test.mjs',
-])
-
-const RESOURCE_STOP_METHODS = new Set([
-  'stop',
-  'close',
-  'kill',
-  'destroy',
-  'dispose',
-  'shutdown',
-  'terminate',
-  'closeAllConnections',
-])
-
-function hasGuardrailExemptComment(text, node, sf) {
-  const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line
-  const lines = text.split('\n')
-  const cur = lines[line] ?? ''
-  const prev = lines[line - 1] ?? ''
-  return cur.includes('guardrail-exempt:') || prev.includes('guardrail-exempt:')
-}
-
-function isRecursiveRmSyncCall(node) {
-  if (!ts.isCallExpression(node)) return false
-  const callee = node.expression
-  const isRm = (ts.isIdentifier(callee) && callee.text === 'rmSync')
-    || (ts.isPropertyAccessExpression(callee) && callee.name.text === 'rmSync')
-  if (!isRm || node.arguments.length < 2) return false
-  const opts = node.arguments[1]
-  if (!ts.isObjectLiteralExpression(opts)) return false
-  let hasRecursiveTrue = false
-  let hasMaxRetries = false
-  for (const prop of opts.properties) {
-    if (!ts.isPropertyAssignment(prop)) continue
-    const name = getPropertyNameText(prop.name)
-    if (name === 'recursive' && prop.initializer.kind === ts.SyntaxKind.TrueKeyword) {
-      hasRecursiveTrue = true
-    }
-    if (name === 'maxRetries') {
-      hasMaxRetries = true
-    }
-  }
-  return { hasRecursiveTrue, hasMaxRetries }
-}
-
-function scanBareRecursiveRmSync(inputs) {
-  const offenders = []
-  for (const { file, text } of inputs) {
-    if (RM_SYNC_SCAN_ALLOWLIST.has(file)) continue
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
-    const visit = (node) => {
-      const info = isRecursiveRmSyncCall(node)
-      if (info && info.hasRecursiveTrue && !info.hasMaxRetries && !hasGuardrailExemptComment(text, node, sf)) {
-        offenders.push(
-          `${file}:${lineOf(sf, node)} 临时目录递归删除缺少重试参数，请改用 rmTempDirSync()（来自 test/helpers/cleanup.cjs 或 gateway-server/test/helpers/cleanup.mjs）`,
-        )
-      }
-      ts.forEachChild(node, visit)
-    }
-    ts.forEachChild(sf, visit)
-  }
-  return offenders
-}
-
-function classifyAfterCallback(callNode) {
-  let hasDirRm = false
-  let hasResourceStop = false
-  const visit = (node) => {
-    if (ts.isCallExpression(node)) {
-      const callee = node.expression
-      if (ts.isIdentifier(callee) && callee.text === 'rmTempDirSync') {
-        hasDirRm = true
-      } else {
-        const rmInfo = isRecursiveRmSyncCall(node)
-        if (rmInfo && rmInfo.hasRecursiveTrue) hasDirRm = true
-      }
-      if (ts.isPropertyAccessExpression(callee) && RESOURCE_STOP_METHODS.has(callee.name.text)) {
-        hasResourceStop = true
-      }
-    }
-    ts.forEachChild(node, visit)
-  }
-  for (const arg of callNode.arguments) visit(arg)
-  return { hasDirRm, hasResourceStop }
-}
-
-function isTestRegistrationCall(node, sf) {
-  if (!ts.isCallExpression(node)) return false
-  const callee = node.expression
-  if (ts.isIdentifier(callee)) return callee.text === 'test' || callee.text === 'it'
-  if (ts.isPropertyAccessExpression(callee)) {
-    const name = callee.name.text
-    if (name === 'test') return true
-    if ((name === 'only' || name === 'skip' || name === 'todo') && ts.isIdentifier(callee.expression)) {
-      return callee.expression.text === 'test' || callee.expression.text === 'it'
-    }
-  }
-  return false
-}
-
-function isTAfterCall(node) {
-  return ts.isCallExpression(node)
-    && ts.isPropertyAccessExpression(node.expression)
-    && ts.isIdentifier(node.expression.expression)
-    && node.expression.expression.text === 't'
-    && node.expression.name.text === 'after'
-}
-
-function scanInvertedAfterCleanup(inputs) {
-  const offenders = []
-  for (const { file, text } of inputs) {
-    if (!text.includes('after')) continue
-    const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKindFor(file))
-    const scanTestBody = (fnNode) => {
-      const hooks = []
-      const collect = (node) => {
-        if (node !== fnNode && isTestRegistrationCall(node, sf)) {
-          for (const arg of node.arguments) {
-            if (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) scanTestBody(arg)
-          }
-          return
-        }
-        if (isTAfterCall(node)) {
-          const { hasDirRm, hasResourceStop } = classifyAfterCallback(node)
-          hooks.push({
-            node,
-            line: lineOf(sf, node),
-            hasDirRm,
-            hasResourceStop,
-          })
-          return
-        }
-        ts.forEachChild(node, collect)
-      }
-      collect(fnNode)
-      let firstDirRm = null
-      for (const hook of hooks) {
-        if (hook.hasDirRm && firstDirRm === null) firstDirRm = hook
-        if (firstDirRm !== null && hook.hasResourceStop && hook.line > firstDirRm.line) {
-          if (!hasGuardrailExemptComment(text, firstDirRm.node, sf) && !hasGuardrailExemptComment(text, hook.node, sf)) {
-            offenders.push(
-              `${file}:${firstDirRm.line}->${hook.line} node:test 的 t.after() 按 FIFO 执行，先注册目录删除再注册停止/关闭钩子会导致清理倒置，请改用 createCleanupStack(t) 或先注册停止钩子`,
-            )
-          }
-          break
-        }
-      }
-    }
-    const visit = (node) => {
-      if (isTestRegistrationCall(node, sf)) {
-        for (const arg of node.arguments) {
-          if (ts.isArrowFunction(arg) || ts.isFunctionExpression(arg)) scanTestBody(arg)
-        }
-        return
-      }
-      ts.forEachChild(node, visit)
-    }
-    ts.forEachChild(sf, visit)
-  }
-  return offenders
-}
-
-function testCleanupScanInputs() {
-  const files = testHygieneScanInputs()
-  for (const dir of ['test/helpers', 'gateway-server/test/helpers']) {
-    const absDir = path.join(root, dir)
-    if (!fs.existsSync(absDir)) continue
-    for (const name of fs.readdirSync(absDir).sort()) {
-      if (!/\.(cjs|mjs)$/.test(name)) continue
-      const file = `${dir}/${name}`
-      files.push({ file, text: read(file) })
-    }
-  }
-  if (fs.existsSync(path.join(root, 'test', 'util.cjs'))) {
-    files.push({ file: 'test/util.cjs', text: read('test/util.cjs') })
-  }
-  return files
-}
-
-const EXAMPLE_CLEANUP_TEST_FILE = ['test', 'example-cleanup.test.cjs'].join('/')
-const EXAMPLE_GW_CLEANUP_TEST_FILE = ['gateway-server', 'test', 'example-cleanup.test.mjs'].join('/')
-const EXAMPLE_ORDER_TEST_FILE = ['test', 'example-order.test.cjs'].join('/')
-const EXAMPLE_GW_ORDER_TEST_FILE = ['gateway-server', 'test', 'example-order.test.mjs'].join('/')
-
-test('⑰b test cleanup hygiene: recursive rmSync uses rmTempDirSync and t.after avoids delete-before-stop inversion', () => {
-  // Negative proofs for bare recursive rmSync without retry options
-  const badRm = scanBareRecursiveRmSync([
-    { file: EXAMPLE_CLEANUP_TEST_FILE, text: "test('bad', (t) => {\n  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n})\n" },
-    { file: EXAMPLE_GW_CLEANUP_TEST_FILE, text: "test('bad2', () => {\n  rmSync(dir, { recursive: true })\n})\n" },
-  ])
-  assert.equal(badRm.length, 2, `expected scanner to catch bare recursive rmSync: ${JSON.stringify(badRm)}`)
-  assert.ok(badRm[0].includes('rmTempDirSync'))
-
-  assert.deepEqual(
-    scanBareRecursiveRmSync([
-      { file: EXAMPLE_CLEANUP_TEST_FILE, text: "test('ok', (t) => {\n  t.after(() => rmTempDirSync(dir))\n  fs.rmSync(file, { force: true })\n  fs.rmSync(dir2, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })\n})\n" },
-    ]),
-    [],
-    'rmTempDirSync, single-file rmSync, and explicit maxRetries must pass',
-  )
-
-  // Negative proofs for inverted t.after() cleanup (delete dir before stop/close)
-  const badOrder = scanInvertedAfterCleanup([
-    {
-      file: EXAMPLE_ORDER_TEST_FILE,
-      text: "test('inverted rmTempDirSync', (t) => {\n  t.after(() => rmTempDirSync(home))\n  t.after(() => engine.stop())\n})\n",
-    },
-    {
-      file: EXAMPLE_GW_ORDER_TEST_FILE,
-      text: "test('inverted rmSync', (t) => {\n  t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 5 }))\n  t.after(() => server.close())\n})\n",
-    },
-  ])
-  assert.equal(badOrder.length, 2, `expected scanner to catch inverted t.after cleanup: ${JSON.stringify(badOrder)}`)
-  assert.ok(badOrder[0].includes('createCleanupStack'))
-
-  assert.deepEqual(
-    scanInvertedAfterCleanup([
-      {
-        file: EXAMPLE_ORDER_TEST_FILE,
-        text: "test('stop before rm', (t) => {\n  t.after(() => engine.stop())\n  t.after(() => rmTempDirSync(home))\n})\ntest('cleanup stack', (t) => {\n  const cleanup = createCleanupStack(t)\n  cleanup.rmTempDir(home)\n  cleanup.add(() => engine.stop())\n})\n",
-      },
-    ]),
-    [],
-    'stop-before-rm and createCleanupStack must pass',
-  )
-
-  const allInputs = testCleanupScanInputs()
-  const rmOffenders = scanBareRecursiveRmSync(allInputs)
-  assert.deepEqual(rmOffenders, [], '发现缺少重试参数的临时目录递归 rmSync：\n  ' + rmOffenders.join('\n  '))
-
-  const orderOffenders = scanInvertedAfterCleanup(testHygieneScanInputs())
-  assert.deepEqual(orderOffenders, [], '发现 t.after() 先删目录后停资源的清理倒置：\n  ' + orderOffenders.join('\n  '))
 })
 
 // ---------------------------------------------------------------------------

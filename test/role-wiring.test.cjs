@@ -23,7 +23,6 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { request, startResetServer } = require('./util.cjs')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const INDEX_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href
 const SHARE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'share-export.js')).href
@@ -34,7 +33,7 @@ const PATCH_PATH = path.join(__dirname, '..', 'cordis.patch.yml')
 // from the layer the test itself provided.
 const TEMP_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-role-wiring-'))
 process.env.DSH_HOME = TEMP_HOME
-process.on('exit', () => { try { rmTempDirSync(TEMP_HOME) } catch { /* best effort */ } })
+process.on('exit', () => { try { fs.rmSync(TEMP_HOME, { recursive: true, force: true }) } catch { /* best effort */ } })
 
 // T12-fix test isolation: a LAN_GATE_* / DSH_PUSH_* variable exported in the
 // developer's shell would flow through apply()'s resolveConfig and flip the
@@ -1548,7 +1547,7 @@ test('T17: the upload route refuses an unadmitted request and passes an admitted
       await close(server)
     }
   } finally {
-    rmTempDirSync(workspace)
+    fs.rmSync(workspace, { recursive: true, force: true })
   }
 })
 
@@ -2209,7 +2208,7 @@ test('D23-1: createAdmitFn routes all 6 route groups through connection.authenti
   const index = await import(INDEX_URL)
   const share = await import(SHARE_URL)
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-d23-1-'))
-  t.after(() => rmTempDirSync(workspace))
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }))
 
   // Build a Cordis-faithful strict context where accessing `connection.admit`
   // throws `cannot get property "connection.authentication" without inject`

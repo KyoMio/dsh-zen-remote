@@ -32,7 +32,6 @@ const {
   computeFingerprints,
   compareFingerprints,
 } = require('../lib/fingerprint.js')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 /** A duck-typed zod schema: the only thing normalization may rely on. */
 const schemaLike = (shape) => ({ toJSONSchema: (params) => ({ ...shape, unrepresentable: params.unrepresentable }) })
@@ -149,7 +148,7 @@ test('fingerprintPackageFile: real dev closure hashes f:-prefixed; unresolvable 
  */
 function makeFakeRoot(rootName) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-zen-remote-fp-${rootName}-`))
-  process.on('exit', () => { try { rmTempDirSync(root) } catch {} })
+  process.on('exit', () => { try { fs.rmSync(root, { recursive: true, force: true }) } catch {} })
   const pkgDir = path.join(root, 'node_modules', '@deepseek-ai', 'dsh-api-remotes')
   fs.mkdirSync(path.join(pkgDir, 'lib'), { recursive: true })
   fs.writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({ name: '@deepseek-ai/dsh-api-remotes', main: 'lib/index.js', type: 'module' }))
@@ -185,7 +184,7 @@ test('computeFingerprints: the host anchor is consulted before the plugin anchor
 test('computeFingerprints: anchors fall through when a root lacks the package', async () => {
   const host = makeFakeRoot('thin-host')
   // The host root has NO dsh-fp-fake-ctl — the fallback anchor must answer.
-  rmTempDirSync(path.join(host.root, 'node_modules', '@deepseek-ai', 'dsh-fp-fake-ctl'))
+  fs.rmSync(path.join(host.root, 'node_modules', '@deepseek-ai', 'dsh-fp-fake-ctl'), { recursive: true, force: true })
   const plugin = makeFakeRoot('fat-plugin')
   const value = fingerprintPackageFile('@deepseek-ai/dsh-fp-fake-ctl', [host.anchor, plugin.anchor])
   const pluginText = fs.readFileSync(plugin.ctlFile, 'utf8')
@@ -206,7 +205,7 @@ test('defaultAnchors: a symlinked process entry resolves through to the real clo
   // points at (the npm CLI's entry exists too — it is what Node runs).
   fs.writeFileSync(path.join(real.root, 'entry.js'), '// anchor target\n')
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-fp-bin-'))
-  process.on('exit', () => { try { rmTempDirSync(bin) } catch {} })
+  process.on('exit', () => { try { fs.rmSync(bin, { recursive: true, force: true }) } catch {} })
   const link = path.join(bin, 'dsh')
   fs.symlinkSync(path.join(real.root, 'entry.js'), link)
   const originalEntry = process.argv[1]

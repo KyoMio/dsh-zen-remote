@@ -10,7 +10,6 @@ const path = require('node:path')
 const net = require('node:net')
 const http = require('node:http')
 const { REMOTE_HEADERS, startMockTarget, startGateway, startGatewayAt, request, cookieFrom, pairDevice, stopAll } = require('./util.cjs')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 let SHARED_PORT = 0
 let sharedTarget
@@ -198,7 +197,7 @@ test('rate limit hits unpaired clients only', async (t) => {
 test('lan-gate.config.json configures the gateway (env absent)', async (t) => {
   const cleanup = trackCleanup(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mobile-pwa-test-'))
-  cleanup(() => rmTempDirSync(home))
+  cleanup(() => fs.rmSync(home, { recursive: true, force: true }))
   fs.writeFileSync(path.join(home, 'lan-gate.config.json'), JSON.stringify({ rateLimit: 5 }))
   const target = await startMockTarget(0)
   let gw
@@ -216,7 +215,7 @@ test('lan-gate.config.json configures the gateway (env absent)', async (t) => {
 test('v1 state file is archived, not loaded', async (t) => {
   const cleanup = trackCleanup(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-mobile-pwa-test-'))
-  cleanup(() => rmTempDirSync(home))
+  cleanup(() => fs.rmSync(home, { recursive: true, force: true }))
   fs.writeFileSync(path.join(home, 'lan-gate-state.json'), JSON.stringify({ decisions: { '192.168.1.5': { allow: true, token: 'x' } } }))
   const target = await startMockTarget(0)
   let gw
@@ -234,7 +233,7 @@ test('paired devices survive a gateway restart', async (t) => {
   const targetPort = target.address().port
   const gw1 = startGateway(0, targetPort)
   t.after(() => stopAll(null, gw1.child, { keepHome: true }))
-  t.after(() => rmTempDirSync(gw1.home))
+  t.after(() => fs.rmSync(gw1.home, { recursive: true, force: true }))
   const port1 = await gw1.ready
   let cookie
   try {

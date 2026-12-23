@@ -7,7 +7,6 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { REMOTE_HEADERS, startGateway, startGatewayAt, request, cookieFrom, pairDevice, pairDesktop, startRecordingTarget, rawUpgrade, stopAll } = require('./util.cjs')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const DEVICE_NAME_PATH = '/_dsh/zen-remote/relay/v1/device/name'
 
@@ -78,7 +77,7 @@ test('T13-1: a v2 state file without roles backfills role=web and is written bac
   const cleanup = trackCleanup(t)
   const webpush = require('web-push')
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-roles-'))
-  cleanup(() => rmTempDirSync(home))
+  cleanup(() => fs.rmSync(home, { recursive: true, force: true }))
   fs.writeFileSync(path.join(home, 'lan-gate-state.json'), JSON.stringify({
     version: 2,
     vapid: webpush.generateVAPIDKeys(),
@@ -532,7 +531,7 @@ test('T59-fix: a pairing name cut at 39 chars + an emoji keeps the WHOLE emoji; 
 test('T59-fix: a poisoned name in the STATE FILE is scrubbed at boot and every request works', async (t) => {
   const cleanup = trackCleanup(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 't59fix-state-'))
-  cleanup(() => rmTempDirSync(home))
+  cleanup(() => fs.rmSync(home, { recursive: true, force: true }))
   const poisonName = 'x'.repeat(10) + '\ud800'
   const token = 'f'.repeat(64)
   const state = {

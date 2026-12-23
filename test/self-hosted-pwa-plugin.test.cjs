@@ -11,7 +11,6 @@ const test = require('node:test')
 const { pathToFileURL } = require('node:url')
 
 const { startGatewayAt, stopAll } = require('./util.cjs')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const PROTOCOL_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'protocol.js')).href
 const SPLICE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'splice-client.js')).href
@@ -704,7 +703,7 @@ test('Plugin self-hosted gateway-tls pipeline: ZRH1P HTTP/WS proxy, security bou
     upstreamServer.closeAllConnections?.()
     mockGateway.close()
     upstreamServer.close()
-    rmTempDirSync(tempDir)
+    fs.rmSync(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
 })
 

@@ -6,11 +6,10 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { mainEntryGatewayConfig } = require('./util.cjs')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const TEMP_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-lan-gate-entry-'))
 process.env.DSH_HOME = TEMP_HOME
-process.on('exit', () => { try { rmTempDirSync(TEMP_HOME) } catch { /* best effort */ } })
+process.on('exit', () => { try { fs.rmSync(TEMP_HOME, { recursive: true, force: true }) } catch { /* best effort */ } })
 
 const FLUSH = () => new Promise((resolve) => setImmediate(resolve))
 const loadEntry = () => import('../lan-gate.mjs')

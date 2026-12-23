@@ -5,7 +5,6 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const load = (rel) => import(pathToFileURL(path.join(__dirname, '..', 'lib', 'wizard', rel)).href)
 
@@ -24,7 +23,7 @@ before(async () => {
 })
 
 after(() => {
-  for (const home of homes) rmTempDirSync(home)
+  for (const home of homes) fs.rmSync(home, { recursive: true, force: true })
 })
 
 function freshHome(prefix = 'dsh-zen-remote-proc-') {

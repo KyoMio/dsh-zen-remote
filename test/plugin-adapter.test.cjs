@@ -27,10 +27,9 @@ const {
   startFakeHost: createFakeHost,
   createMemoryRelayClient,
 } = require('./helpers/plugin-bridge-harness.cjs')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-adapter-'))
-process.on('exit', () => { try { rmTempDirSync(ROOT) } catch {} })
+process.on('exit', () => { try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch {} })
 
 const importLib = async (name) => import(pathToFileURL(path.join(__dirname, '..', 'lib', name)).href)
 
@@ -469,7 +468,7 @@ test('surface extraction wiring: strict extractor validation and file-read failu
       }
     }
   } finally {
-    rmTempDirSync(workDir)
+    fs.rmSync(workDir, { recursive: true, force: true })
   }
 })
 

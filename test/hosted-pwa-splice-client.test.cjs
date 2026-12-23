@@ -13,7 +13,6 @@ const test = require('node:test')
 const tls = require('node:tls')
 const { pathToFileURL } = require('node:url')
 const { pairDevice, request, startGateway } = require('./util.cjs')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const PROTO_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'protocol.js')).href
 const SPLICE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'splice-client.js')).href
@@ -258,8 +257,8 @@ test('HostedSpliceClient: 0x5A48 sliding window, 1.2 MiB H2 payload with <=32 Ki
     try { gw.child.kill('SIGTERM') } catch {}
     await new Promise((r) => gw.child.exitCode !== null ? r() : gw.child.once('exit', r))
     upstream.close()
-    rmTempDirSync(tempDir)
-    rmTempDirSync(gw.home)
+    fs.rmSync(tempDir, { recursive: true, force: true })
+    fs.rmSync(gw.home, { recursive: true, force: true })
   }
 })
 
@@ -521,7 +520,7 @@ test('hosted relay meta: 7-segment ZRH1 preface attaches relay path on H1/H2, ke
     await new Promise((r) => gw.child.exitCode !== null ? r() : gw.child.once('exit', r))
     upstream.closeAllConnections?.()
     upstream.close()
-    rmTempDirSync(tempDir)
-    rmTempDirSync(gw.home)
+    fs.rmSync(tempDir, { recursive: true, force: true })
+    fs.rmSync(gw.home, { recursive: true, force: true })
   }
 })

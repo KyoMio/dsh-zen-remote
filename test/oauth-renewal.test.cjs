@@ -15,7 +15,6 @@ const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const PAIRING_OAUTH_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'peer', 'pairing-oauth.js')).href
 const STATE_STORE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'state-store.js')).href
@@ -49,7 +48,7 @@ function hashRefreshToken(token) {
 function makeTempState(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-oauth-renewal-'))
   const file = path.join(dir, 'zen-remote-state.json')
-  t.after(() => { try { rmTempDirSync(dir) } catch {} })
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }) } catch {} })
   return file
 }
 

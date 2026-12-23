@@ -17,7 +17,6 @@ const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const WRITER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'config-writer.js')).href
 const IPC_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'ipc-server.js')).href
@@ -31,7 +30,7 @@ function makeHome(tag) {
 }
 
 function cleanup(home) {
-  try { rmTempDirSync(home) } catch { /* best effort */ }
+  try { fs.rmSync(home, { recursive: true, force: true }) } catch { /* best effort */ }
 }
 
 /** 向 IPC socket 发一个 HTTP 请求并收完整响应。

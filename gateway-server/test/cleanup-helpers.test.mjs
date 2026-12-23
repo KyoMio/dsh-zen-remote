@@ -85,3 +85,12 @@ test('patchGlobals and withGlobalProps delete previously absent global keys', as
   );
   assert.equal(Object.prototype.hasOwnProperty.call(globalThis, ABSENT_KEY), false);
 });
+
+test('patchGlobals rolls back earlier changes when a later property cannot be replaced', () => {
+  const target = {};
+  Object.defineProperty(target, 'existing', { get: () => 'original', configurable: true });
+  Object.defineProperty(target, 'locked', { value: 'unchanged' });
+  const before = Object.getOwnPropertyDescriptors(target);
+  assert.throws(() => patchGlobals({ existing: 1, added: 2, locked: 3 }, target), TypeError);
+  assert.deepEqual(Object.getOwnPropertyDescriptors(target), before);
+});

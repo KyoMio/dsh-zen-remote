@@ -5,7 +5,6 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { hashPassword } from '../../dist/master-key.js';
-import { rmTempDirSync } from './cleanup.mjs';
 
 export const ADMIN_EMAIL = 'admin@local';
 export const ADMIN_PASSWORD = 'admin-pass-1234';
@@ -71,7 +70,7 @@ export function getTestTlsPair() {
     };
     return cachedTlsPair;
   } finally {
-    rmTempDirSync(dir);
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 

@@ -11,7 +11,6 @@ import {
   extractDshHostSurface,
   resolveLocalDshAppAsar,
 } from '../scripts/extract-dsh-host-surface.mjs';
-import { rmTempDirSync } from './helpers/cleanup.cjs'
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const snapshotPath = join(repoRoot, 'test', 'fixtures', 'dsh-host-surface.json');
@@ -173,7 +172,7 @@ test('L1: requireAppAsar refuses the snapshot+node_modules fallback', () => {
 
 test('L1: snapshot cross-check flags an installed package that dropped a rendered core slot', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-host-surface-crosscheck-'));
-  t.after(() => rmTempDirSync(root));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const pkgDir = join(root, 'node_modules', '@deepseek-ai', 'dsh-client-ui-layout');
   mkdirSync(join(pkgDir, 'lib'), { recursive: true });
   writeFileSync(
@@ -458,7 +457,7 @@ function seamIds(result) {
 
 test('L1: five upstream-breakage mutations are each caught on their exact seamId', async (t) => {
   const fixtureRoot = mkdtempSync(join(tmpdir(), 'dsh-host-surface-fixture-'));
-  t.after(() => rmTempDirSync(fixtureRoot));
+  t.after(() => rmSync(fixtureRoot, { recursive: true, force: true }));
   writeCleanSourceFixture(fixtureRoot);
   const clean = makeCleanSurface();
 
@@ -522,7 +521,7 @@ test('L1: five upstream-breakage mutations are each caught on their exact seamId
 
 function copyRealClientSource(t) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-host-surface-real-'));
-  t.after(() => rmTempDirSync(root));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   cpSync(join(repoRoot, 'src', 'client'), join(root, 'src', 'client'), { recursive: true });
   return root;
 }

@@ -6,7 +6,6 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const FS_ATOMIC_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'fs-atomic.js')).href
 const BOOTSTRAP_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'bootstrap.js')).href
@@ -22,7 +21,7 @@ function makeTmp(tag) {
 }
 
 function cleanup(dir) {
-  try { rmTempDirSync(dir) } catch {}
+  try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
 }
 
 function errno(code) {

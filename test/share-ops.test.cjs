@@ -20,10 +20,9 @@ const os = require('node:os')
 const path = require('node:path')
 const { restoreBusy, onSessionCreated, isBlankSession, isFirstTurnStart, createDeferredRewindTracker } = require('../lib/share-ops.js')
 const { createShareStore } = require('../lib/share-store.js')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-share-ops-'))
-process.on('exit', () => { try { rmTempDirSync(ROOT) } catch {} })
+process.on('exit', () => { try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch {} })
 
 let fileCounter = 0
 function makeStore() {

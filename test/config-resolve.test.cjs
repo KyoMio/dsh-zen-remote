@@ -16,7 +16,6 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const CONFIG_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'config.js')).href
 const WRITER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'config-writer.js')).href
@@ -45,7 +44,7 @@ test.after(() => {
 /** One throwaway DSH_HOME passed to readFileConfig explicitly; removed after. */
 async function withTempHome(fn) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-config-'))
-  try { return await fn({ DSH_HOME: home }) } finally { rmTempDirSync(home) }
+  try { return await fn({ DSH_HOME: home }) } finally { fs.rmSync(home, { recursive: true, force: true }) }
 }
 
 /** Set one env variable for the duration of `fn`, restoring afterwards. */
@@ -646,7 +645,7 @@ test('writeCliConfig writes maxServers to the file layer and refuses under the e
     assert.deepEqual(refused, { ok: false, code: 'env-shadowed', field: 'maxServers', envVar: 'LAN_GATE_MAX_SERVERS' })
     assert.equal(JSON.parse(fs.readFileSync(path.join(home, 'lan-gate.config.json'), 'utf8')).maxServers, 12, 'the refusal wrote nothing')
   } finally {
-    rmTempDirSync(home)
+    fs.rmSync(home, { recursive: true, force: true })
   }
 })
 

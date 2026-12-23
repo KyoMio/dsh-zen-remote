@@ -14,7 +14,6 @@ import { createGatewayApiServer } from '../dist/server.js';
 import { SqliteStore } from '../dist/store/sqlite-store.js';
 import { currentUtcYearMonth } from '../dist/store/types.js';
 import { makeTmpDir, TENANT_HASH } from './helpers/fixtures.mjs';
-import { rmTempDirSync } from './helpers/cleanup.mjs';
 
 const pluginLib = process.env.ZR_TEST_PLUGIN_LIB === undefined
   ? new URL('../../lib/', import.meta.url)
@@ -27,7 +26,7 @@ async function setup(t, name) {
   const store = new SqliteStore();
   t.after(async () => {
     await store.close();
-    rmTempDirSync(dir);
+    rmSync(dir, { recursive: true, force: true });
   });
   const group = await store.createUserGroup({
     code: 'relay', name: 'Relay', maxNetworks: 1, maxPeersPerNetwork: 8, relayRateKbps: 128, monthlyRelayQuotaBytes: 1000,

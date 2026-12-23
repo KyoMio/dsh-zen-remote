@@ -24,10 +24,9 @@ const { createBridgeRegistry, normalizeDeclaration } = require('../lib/plugin-br
 const { createPluginLoopback } = require('../lib/plugin-loopback.js')
 const { createPluginTunnel } = require('../lib/plugin-tunnel.js')
 const { waitFor } = require('./helpers/plugin-bridge-harness.cjs')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-plugin-relay-'))
-process.on('exit', () => { try { rmTempDirSync(ROOT) } catch { /* best effort */ } })
+process.on('exit', () => { try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch { /* best effort */ } })
 
 const SECRET = 'a1b2c3d4'.repeat(8)
 const AUTH = {

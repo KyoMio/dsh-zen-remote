@@ -20,12 +20,11 @@ import {
   parseAndValidateCertPair,
 } from '../dist/tls/tls-manager.js';
 import { getTestTlsPair, makeTmpDir, waitFor } from './helpers/fixtures.mjs';
-import { rmTempDirSync } from './helpers/cleanup.mjs';
 
 const TMP_ROOT = makeTmpDir('zr-tls-test-');
 const IS_WIN = process.platform === 'win32';
 after(() => {
-  rmTempDirSync(TMP_ROOT);
+  fs.rmSync(TMP_ROOT, { recursive: true, force: true });
 });
 
 let seq = 0;
@@ -69,7 +68,7 @@ function generateCustomCert({ cn = 'gw.test.local', san = 'DNS:gw.test.local,DNS
   }
   const certPem = fs.readFileSync(certPath, 'utf8');
   const keyPem = fs.readFileSync(keyPath, 'utf8');
-  rmTempDirSync(work);
+  fs.rmSync(work, { recursive: true, force: true });
   return { certPem, keyPem };
 }
 

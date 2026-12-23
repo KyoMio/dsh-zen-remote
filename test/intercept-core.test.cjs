@@ -48,7 +48,6 @@ const {
   openMergedEvents,
   waitUntil,
 } = require('./helpers/intercept-harness.cjs')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 test('checkGatewayShape: the faithful fake passes with no reasons', () => {
   const verdict = checkGatewayShape(new FakeTypertGateway())
@@ -104,8 +103,8 @@ test('intercept-harness exit cleanup removes only the created home and restores 
     assert.equal(fs.existsSync(replacementHome), true, 'the replacement directory survives the exit cleanup')
     assert.equal(fs.existsSync(path.join(replacementHome, 'keep.txt')), true, 'files inside the replacement directory survive')
   } finally {
-    rmTempDirSync(originalHome)
-    rmTempDirSync(replacementHome)
+    fs.rmSync(originalHome, { recursive: true, force: true })
+    fs.rmSync(replacementHome, { recursive: true, force: true })
     for (const file of tempFiles) fs.rmSync(file, { force: true })
   }
 })

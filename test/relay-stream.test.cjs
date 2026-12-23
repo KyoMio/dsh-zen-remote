@@ -21,10 +21,9 @@ const os = require('node:os')
 const path = require('node:path')
 const { createRelayHandler, loadServerId } = require('../lib/relay-server.js')
 const { createShareStore } = require('../lib/share-store.js')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-relay-stream-'))
-process.on('exit', () => { try { rmTempDirSync(ROOT) } catch { /* best effort */ } })
+process.on('exit', () => { try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch { /* best effort */ } })
 
 const SECRET = 'f1e2d3c4'.repeat(8)
 const AUTH = {

@@ -19,7 +19,6 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const MODULE_URL = pathToFileURL(path.join(__dirname, '..', 'dsh-push.mjs')).href
 let pushPromise
@@ -227,7 +226,7 @@ test('push_notify: not registered when lan-gate.config.json sets {"pushTool": fa
   } finally {
     if (originalHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = originalHome
-    rmTempDirSync(home)
+    fs.rmSync(home, { recursive: true, force: true })
   }
 })
 

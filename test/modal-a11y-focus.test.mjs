@@ -7,8 +7,6 @@ import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 
-import { patchGlobals, withGlobalProps } from './helpers/cleanup.cjs'
-
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const require = createRequire(import.meta.url)
 
@@ -353,18 +351,21 @@ function loadClientA11yModules() {
 }
 
 function withFakeGlobals(doc, fn) {
-  return withGlobalProps(
-    {
-      document: doc,
-      window: {
-        getComputedStyle: (el) => ({
-          display: el.style?.display ?? 'block',
-          visibility: el.style?.visibility ?? 'visible',
-        }),
-      },
-    },
-    fn,
-  )
+  const prevDoc = globalThis.document
+  const prevWin = globalThis.window
+  globalThis.document = doc
+  globalThis.window = {
+    getComputedStyle: (el) => ({
+      display: el.style?.display ?? 'block',
+      visibility: el.style?.visibility ?? 'visible',
+    }),
+  }
+  try {
+    return fn()
+  } finally {
+    globalThis.document = prevDoc
+    globalThis.window = prevWin
+  }
 }
 
 function collectTreeNodes(node, predicate, out = []) {
@@ -467,19 +468,23 @@ function createMobileInfoHarness(t, opts = {}) {
   }
   if (opts.disableHistoryGo) delete historyStub.go
 
+  const prevDoc = globalThis.document
+  const prevWindow = globalThis.window
+  const prevHistory = globalThis.history
+  const prevLocation = globalThis.location
+  const prevMutationObserver = globalThis.MutationObserver
+  const prevFetch = globalThis.fetch
   let fetchImpl = opts.fetch ?? (() => Promise.reject(new Error('unexpected fetch in MobileSessionInfo test')))
 
-  const restoreGlobals = patchGlobals({
-    document: doc,
-    window: windowStub,
-    history: historyStub,
-    location: { href: 'https://example.test/' },
-    MutationObserver: class {
-      observe() {}
-      disconnect() {}
-    },
-    fetch: (...args) => fetchImpl(...args),
-  })
+  globalThis.document = doc
+  globalThis.window = windowStub
+  globalThis.history = historyStub
+  globalThis.location = { href: 'https://example.test/' }
+  globalThis.MutationObserver = class {
+    observe() {}
+    disconnect() {}
+  }
+  globalThis.fetch = (...args) => fetchImpl(...args)
 
   const { loadTs, renderOnly, flushEffects, renderInstance, unmountInstance, useFocusTrapMod } = loadClientA11yModules()
   const infoMod = loadTs('client/MobileSessionInfo.tsx')
@@ -549,7 +554,12 @@ function createMobileInfoHarness(t, opts = {}) {
     cleaned = true
     for (const id of [...mountedIds]) unmountInstance(id)
     mountedIds.clear()
-    restoreGlobals()
+    globalThis.document = prevDoc
+    globalThis.window = prevWindow
+    globalThis.history = prevHistory
+    globalThis.location = prevLocation
+    globalThis.MutationObserver = prevMutationObserver
+    globalThis.fetch = prevFetch
   }
   if (t) t.after(cleanup)
   return {
@@ -1089,15 +1099,16 @@ test('MobileNavOverlay: drawer tabindex fallback is removed on close, desktop sw
     getComputedStyle: () => ({ display: 'block', visibility: 'visible' }),
   }
 
-  const restoreGlobals = patchGlobals({
-    document: doc,
-    window: win,
-    MutationObserver: class {
-      constructor(cb) { this.cb = cb }
-      observe(_target, options) { observerCallbacks.push({ cb: this.cb, options }) }
-      disconnect() {}
-    },
-  })
+  const prevDoc = globalThis.document
+  const prevWin = globalThis.window
+  const prevMO = globalThis.MutationObserver
+  globalThis.document = doc
+  globalThis.window = win
+  globalThis.MutationObserver = class {
+    constructor(cb) { this.cb = cb }
+    observe(_target, options) { observerCallbacks.push({ cb: this.cb, options }) }
+    disconnect() {}
+  }
   const notifyFrame = () => {
     for (const { cb, options } of [...observerCallbacks]) {
       if (options?.attributeFilter?.includes('data-sidebar-collapsed')) cb()
@@ -1153,7 +1164,9 @@ test('MobileNavOverlay: drawer tabindex fallback is removed on close, desktop sw
     render()
     assert.equal(drawer.getAttribute('tabindex'), '0', 'pre-existing host tabindex is never removed')
   } finally {
-    restoreGlobals()
+    globalThis.document = prevDoc
+    globalThis.window = prevWin
+    globalThis.MutationObserver = prevMO
   }
 })
 

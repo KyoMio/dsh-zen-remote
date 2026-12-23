@@ -58,27 +58,10 @@ function createCleanupStack(t) {
 }
 
 function patchGlobals(overrides, target = globalThis) {
-  const entries = Object.entries(overrides)
-  const saved = entries.map(([key]) => ({
-    key,
-    descriptor: Object.getOwnPropertyDescriptor(target, key),
-  }))
-
-  for (const [key, value] of entries) {
-    Object.defineProperty(target, key, {
-      value,
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    })
-  }
-
-  let restored = false
-  return function restore() {
-    if (restored) return
-    restored = true
-    for (let i = saved.length - 1; i >= 0; i -= 1) {
-      const { key, descriptor } = saved[i]
+  const saved = []
+  function restore() {
+    while (saved.length > 0) {
+      const { key, descriptor } = saved.pop()
       if (descriptor === undefined) {
         delete target[key]
       } else {
@@ -86,6 +69,23 @@ function patchGlobals(overrides, target = globalThis) {
       }
     }
   }
+
+  try {
+    for (const [key, value] of Object.entries(overrides)) {
+      const descriptor = Object.getOwnPropertyDescriptor(target, key)
+      Object.defineProperty(target, key, {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      })
+      saved.push({ key, descriptor })
+    }
+  } catch (error) {
+    restore()
+    throw error
+  }
+  return restore
 }
 
 function withGlobalProps(overrides, fn, target = globalThis) {
@@ -93,12 +93,12 @@ function withGlobalProps(overrides, fn, target = globalThis) {
   let result
   try {
     result = fn()
+    if (result && typeof result.then === 'function') {
+      return Promise.resolve(result).finally(restore)
+    }
   } catch (error) {
     restore()
     throw error
-  }
-  if (result && typeof result.then === 'function') {
-    return result.finally(restore)
   }
   restore()
   return result

@@ -11,7 +11,6 @@ const { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } = require(
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const guardPath = join(__dirname, '..', 'scripts', 'check-excuse-comments.mjs')
 // 测试夹具路径在运行时拼出，避免静态仓库路径引用检查把样例当成真实文件引用。
@@ -314,7 +313,7 @@ test('仓内集成：当前仓库治理范围内零违规（含手写 lib 服务
 
 test('CLI 集成：子进程扫描临时违规目录必须非零退出并报告违规位置（mutation 自检）', (t) => {
   const tmpDir = mkdtempSync(join(tmpdir(), 'zr-guard-mutation-'))
-  t.after(() => rmTempDirSync(tmpDir))
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
   mkdirSync(join(tmpDir, 'src'), { recursive: true })
   writeFileSync(join(tmpDir, 'src', 'clean.ts'), '// 正常说明\nexport const ok = true\n')
 
@@ -347,7 +346,7 @@ test('CSS：.css 文件的 /* */ 注释同样受借口注释门禁约束，字�
 test('目录扫描：.css 文件进入扫描范围', async (t) => {
   const { runCheck } = await loadScanner()
   const tmpDir = mkdtempSync(join(tmpdir(), 'zr-guard-css-'))
-  t.after(() => rmTempDirSync(tmpDir))
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
   mkdirSync(join(tmpDir, 'pwa'), { recursive: true })
   writeFileSync(join(tmpDir, 'pwa', 'app.css'), '/* shell rules */\n.a { color: red; }\n')
   const cleanRun = runCheck({ root: tmpDir })
@@ -475,7 +474,7 @@ test('评审过程噪音：生产文件的 Codex / Must-Fix / KMN 轮次标注�
 test('棘轮基线：未登记新文件/超基线净增红灯，只降不升且清理归 0 移出基线', async (t) => {
   const { runCheck } = await loadScanner()
   const tmpDir = mkdtempSync(join(tmpdir(), 'zr-guard-baseline-'))
-  t.after(() => rmTempDirSync(tmpDir))
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
   mkdirSync(join(tmpDir, 'src'), { recursive: true })
   mkdirSync(join(tmpDir, 'scripts'), { recursive: true })
   const baselinePath = join(tmpDir, 'scripts', 'comment-noise-baseline.json')

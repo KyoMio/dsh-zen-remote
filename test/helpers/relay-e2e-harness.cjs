@@ -7,7 +7,6 @@ const { createRelayHandler, loadServerId } = require('../../lib/relay-server.js'
 const { createShareStore } = require('../../lib/share-store.js')
 const { createRelayClient } = require('../../lib/relay-client.js')
 const { startGatewayAt, pairDesktop, stopAll } = require('../util.cjs')
-const { rmTempDirSync } = require('./cleanup.cjs')
 
 const SECRET = '7e6a5b4c3d2e1f00'.repeat(4)
 const SERVER_NAME = '端到端服务器'
@@ -321,7 +320,7 @@ function buildRelayParts(home, opts = {}) {
  */
 function createE2eHarness(prefix = 'dsh-zen-remote-e2e-') {
   const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
-  process.on('exit', () => { try { rmTempDirSync(ROOT) } catch { /* best effort */ } })
+  process.on('exit', () => { try { fs.rmSync(ROOT, { recursive: true, force: true }) } catch { /* best effort */ } })
 
   let sharedGw
   let sharedGwPort = 0

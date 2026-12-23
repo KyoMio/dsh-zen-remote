@@ -9,7 +9,6 @@ import { fileURLToPath } from 'node:url';
 
 import { SqliteStore } from '../dist/store/sqlite-store.js';
 import { makeTmpDir } from './helpers/fixtures.mjs';
-import { rmTempDirSync } from './helpers/cleanup.mjs';
 
 const TEST_ROOT = path.dirname(fileURLToPath(import.meta.url));
 const CHILD_PATH = path.join(TEST_ROOT, 'pc19-shutdown-child.mjs');
@@ -52,7 +51,7 @@ function waitForExit(child, capture) {
 describe('PC-19 第二片：真实 SIGTERM 子进程（SQLite os.tmpdir 零 skip）', () => {
   const dirs = [];
   after(() => {
-    for (const d of dirs.splice(0)) rmTempDirSync(d);
+    for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
   });
 
   test('正常 SIGTERM：真实主入口组装退出 0，重开 SQLite 读回末批累计', async (t) => {

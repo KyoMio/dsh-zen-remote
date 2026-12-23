@@ -6,7 +6,6 @@ const os = require('node:os')
 const path = require('node:path')
 const test = require('node:test')
 const { pathToFileURL } = require('node:url')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const INDEX_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href
 const LAN_GATE_URL = pathToFileURL(path.join(__dirname, '..', 'lan-gate.mjs')).href
@@ -22,7 +21,7 @@ function withTempHome(fn) {
     .finally(() => {
       if (prevHome === undefined) delete process.env.DSH_HOME
       else process.env.DSH_HOME = prevHome
-      rmTempDirSync(tempHome)
+      fs.rmSync(tempHome, { recursive: true, force: true })
     })
 }
 

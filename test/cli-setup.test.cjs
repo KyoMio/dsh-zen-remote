@@ -20,7 +20,6 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { rmTempDirSync } = require('./helpers/cleanup.cjs')
 
 const MAIN_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'main.js')).href
 const ARGS_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'args.js')).href
@@ -36,7 +35,7 @@ function makeHome(tag) {
 }
 
 function cleanup(home) {
-  try { rmTempDirSync(home) } catch {}
+  try { fs.rmSync(home, { recursive: true, force: true }) } catch {}
 }
 
 function mkdirIn(home, ...parts) {

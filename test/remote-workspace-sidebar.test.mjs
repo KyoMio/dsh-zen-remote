@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { patchGlobals } from './helpers/cleanup.cjs'
 
 import {
   REMOTE_WS_SECTION_COLLAPSED_KEY,
@@ -715,6 +714,11 @@ class FakeDocument {
 }
 
 function setupEnvironment(t) {
+  const original = {
+    document: globalThis.document,
+    window: globalThis.window,
+    MutationObserver: globalThis.MutationObserver,
+  }
   const doc = new FakeDocument()
   doc.documentElement.setAttribute('lang', 'zh-CN')
   const winListeners = new Map()
@@ -806,12 +810,14 @@ function setupEnvironment(t) {
       })
     }
   }
-  const restoreGlobals = patchGlobals({
-    document: doc,
-    window: windowObj,
-    MutationObserver: FakeMutationObserver,
+  globalThis.document = doc
+  globalThis.window = windowObj
+  globalThis.MutationObserver = FakeMutationObserver
+  t.after(() => {
+    globalThis.document = original.document
+    globalThis.window = original.window
+    globalThis.MutationObserver = original.MutationObserver
   })
-  t.after(restoreGlobals)
   return {
     doc,
     winListeners,
