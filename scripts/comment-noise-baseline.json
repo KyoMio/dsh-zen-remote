@@ -44,6 +44,7 @@
     "src/peer/wire.ts": 1,
     "src/peer/ws-client.ts": 1,
     "src/relay-pool.ts": 10,
+    "src/relay-server.ts": 1,
     "src/session-reference.ts": 1,
     "src/wizard/cloudflared.ts": 1
   }
