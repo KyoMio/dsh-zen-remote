@@ -23,6 +23,7 @@ export interface NdcPeerConnection {
   onLocalCandidate(cb: (candidate: string, mid: string) => void): void
   onGatheringStateChange(cb: (state: string) => void): void
   onStateChange(cb: (state: string) => void): void
+  onIceStateChange?(cb: (state: string) => void): void
   onDataChannel(cb: (dc: NdcDataChannel) => void): void
   setRemoteDescription(sdp: string, type: string): void
   addRemoteCandidate(candidate: string, mid: string): void
@@ -137,7 +138,11 @@ export interface HostedDirectBridgeStats {
   signalSucceeded: number
   signalFailures: Record<string, number>
   gatherTimeouts: number
+  handshakeTimeouts: number
+  disconnectGraceTimeouts: number
   candidatesByType: HostedDirectCandidateCounts
+  iceFailed: number
+  addRemoteCandidateErrors: number
   pcFailed: number
   pcClosed: number
   dcErrors: number
@@ -159,6 +164,15 @@ export const DEFAULT_ICE_ANSWER_TIMEOUT_MS = 3500
 
 const ICE_CANDIDATE_TYPE_RE = /\btyp\s+(host|srflx|prflx|relay)\b/i
 const ICE_MDNS_HOST_RE = /\.local\b/i
+const KNOWN_ICE_STATES: ReadonlySet<string> = new Set([
+  'new',
+  'checking',
+  'connected',
+  'completed',
+  'failed',
+  'disconnected',
+  'closed',
+])
 
 export function classifyIceCandidateType(candidate: string): IceCandidateType | null {
   if (typeof candidate !== 'string' || candidate.length === 0) return null
@@ -463,6 +477,8 @@ export class HostedDirectBridge {
   #signalSucceeded = 0
   readonly #signalFailures = new Map<string, number>()
   #gatherTimeouts = 0
+  #handshakeTimeouts = 0
+  #disconnectGraceTimeouts = 0
   readonly #candidatesByType: HostedDirectCandidateCounts = {
     host: 0,
     srflx: 0,
@@ -470,6 +486,8 @@ export class HostedDirectBridge {
     prflx: 0,
     other: 0,
   }
+  #iceFailed = 0
+  #addRemoteCandidateErrors = 0
   #pcFailed = 0
   #pcClosed = 0
   #dcErrors = 0
@@ -498,7 +516,11 @@ export class HostedDirectBridge {
       signalSucceeded: this.#signalSucceeded,
       signalFailures,
       gatherTimeouts: this.#gatherTimeouts,
+      handshakeTimeouts: this.#handshakeTimeouts,
+      disconnectGraceTimeouts: this.#disconnectGraceTimeouts,
       candidatesByType: { ...this.#candidatesByType },
+      iceFailed: this.#iceFailed,
+      addRemoteCandidateErrors: this.#addRemoteCandidateErrors,
       pcFailed: this.#pcFailed,
       pcClosed: this.#pcClosed,
       dcErrors: this.#dcErrors,
@@ -531,7 +553,7 @@ export class HostedDirectBridge {
    */
   #emitSessionTelemetry(
     session: DirectSession,
-    errorCode: 'webrtc_ice_failed' | 'webrtc_dc_error',
+    errorCode: 'webrtc_ice_timeout' | 'webrtc_ice_failed' | 'webrtc_dc_error',
   ): void {
     if (session.closed || session.closedCleanly || session.telemetryEmitted) return
     session.telemetryEmitted = true
@@ -604,6 +626,9 @@ export class HostedDirectBridge {
     const timer = setTimeout(() => {
       session.handshakeTimer = null
       if (!session.closed) {
+        this.#handshakeTimeouts += 1
+        this.opts.onLog?.(`handshake timeout session=${session.sessionId.slice(0, 8)}`)
+        this.#emitSessionTelemetry(session, 'webrtc_ice_timeout')
         this.#closeSession(session.sessionId)
       }
     }, this.#handshakeTimeoutMs())
@@ -639,6 +664,9 @@ export class HostedDirectBridge {
     const timer = setTimeout(() => {
       session.disconnectGraceTimer = null
       if (!session.closed) {
+        this.#disconnectGraceTimeouts += 1
+        this.opts.onLog?.(`disconnect grace timeout session=${session.sessionId.slice(0, 8)}`)
+        this.#emitSessionTelemetry(session, 'webrtc_ice_timeout')
         this.#closeSession(session.sessionId)
       }
     }, this.#disconnectGraceMs())
@@ -922,6 +950,21 @@ export class HostedDirectBridge {
       }
     })
 
+    pc.onIceStateChange?.((state) => {
+      try {
+        if (session.closed) return
+        const normalized = typeof state === 'string' ? state.toLowerCase() : ''
+        const safeState = KNOWN_ICE_STATES.has(normalized) ? normalized : 'unknown'
+        this.opts.onLog?.(`ice state ${safeState} session=${sessionId.slice(0, 8)}`)
+        if (safeState === 'failed') {
+          this.#iceFailed += 1
+          this.#emitSessionTelemetry(session, 'webrtc_ice_failed')
+        }
+      } catch {
+        this.#recordCallbackError('onIceStateChange')
+      }
+    })
+
     pc.onDataChannel((dc) => {
       try {
         if (session.closed) {
@@ -1001,17 +1044,22 @@ export class HostedDirectBridge {
 
     try {
       pc.setRemoteDescription(input.offerSdp, input.offerType || 'offer')
-      if (Array.isArray(input.candidates)) {
-        for (const c of input.candidates) {
-          if (c && typeof c.candidate === 'string' && c.candidate.length > 0) {
-            pc.addRemoteCandidate(c.candidate, c.sdpMid || '0')
-          }
-        }
-      }
     } catch {
       this.#recordSignalFailure('invalid-offer', !session.telemetryEmitted && !session.closedCleanly)
       this.#discardUnregisteredSession(session)
       return { ok: false, reason: 'invalid-offer' }
+    }
+    if (Array.isArray(input.candidates)) {
+      for (const c of input.candidates) {
+        if (c && typeof c.candidate === 'string' && c.candidate.length > 0) {
+          try {
+            pc.addRemoteCandidate(c.candidate, c.sdpMid || '0')
+          } catch {
+            this.#addRemoteCandidateErrors += 1
+            this.opts.onLog?.(`add remote candidate failed session=${sessionId.slice(0, 8)}`)
+          }
+        }
+      }
     }
 
     const admission = this.#planAdmission(deviceId, input.sessionId)

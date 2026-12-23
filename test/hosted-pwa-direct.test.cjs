@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict')
 const { execFileSync } = require('node:child_process')
 const crypto = require('node:crypto')
+const dgram = require('node:dgram')
 const fs = require('node:fs')
 const http = require('node:http')
 const http2 = require('node:http2')
@@ -1539,6 +1540,7 @@ test('HostedDirectBridge keeps desktop ICE authoritative and rejects client over
   } finally {
     clientPc.close()
     bridge.close()
+    try { (ndc.cleanup || ndc.default?.cleanup)?.() } catch {}
   }
 })
 
@@ -3003,6 +3005,7 @@ function createMockNdcHarness() {
       this._onLocalCandidate = null
       this._onGatheringStateChange = null
       this._onStateChange = null
+      this._onIceStateChange = null
       this._onDataChannel = null
       peers.push(this)
     }
@@ -3010,6 +3013,7 @@ function createMockNdcHarness() {
     onLocalCandidate(cb) { this._onLocalCandidate = cb }
     onGatheringStateChange(cb) { this._onGatheringStateChange = cb }
     onStateChange(cb) { this._onStateChange = cb }
+    onIceStateChange(cb) { this._onIceStateChange = cb }
     onDataChannel(cb) { this._onDataChannel = cb }
     setRemoteDescription() {
       queueMicrotask(() => {
@@ -3022,6 +3026,7 @@ function createMockNdcHarness() {
     addRemoteCandidate() {}
     close() { this.closed = true }
     emitState(state) { this._onStateChange?.(state) }
+    emitIceState(state) { this._onIceStateChange?.(state) }
     emitDataChannel(dc) { this._onDataChannel?.(dc) }
   }
   return {
@@ -5071,4 +5076,450 @@ test('HostedDirectBridge: replacing DataChannel after partial drain resets outQu
   await flushMicrotasks()
   assert.equal(dcNew.sent.length, 1, 'reset outQueueHead must allow immediate delivery on replacement channel')
   assert.equal(JSON.parse(dcNew.sent[0]).ts, 777)
+})
+
+test('direct-client.js diagnostics: preserves signal-<status>, upstream-invalid, upstream-unreachable, and req-send-err while keeping key cap', async () => {
+  const responses = [
+    { ok: false, status: 401, body: {} },
+    { ok: false, status: 502, body: {} },
+    { ok: false, status: 503, body: null, nonJson: true },
+    { ok: false, status: 502, body: { ok: false, reason: 'upstream-invalid' } },
+    { ok: false, status: 502, body: { ok: false, reason: 'upstream-unreachable' } },
+    { ok: false, status: 502, body: { ok: false, reason: 'signal-5020' } },
+    { ok: true, status: 200, body: { ok: true, sessionId: 's-ok', answerSdp: 'v=0\r\nans', answerType: 'answer', candidates: [] } },
+  ]
+  const expectedReasons = [
+    'signal-401',
+    'signal-502',
+    'signal-503',
+    'upstream-invalid',
+    'upstream-unreachable',
+    'other',
+  ]
+  let seq = 0
+  const h = createDirectClientHarness({
+    signalResponder: () => responses[Math.min(seq++, responses.length - 1)],
+  })
+  await h.boot()
+  assert.equal(h.fakeWindow.__DSH_PWA__.directStats().lastFailureReason, expectedReasons[0])
+  assert.equal(h.fakeWindow.__DSH_PWA__.connectionState.reason, expectedReasons[0])
+
+  for (let i = 1; i < expectedReasons.length; i += 1) {
+    const pending = [...h.timeouts.entries()].sort((a, b) => a[1].ms - b[1].ms)
+    assert.ok(pending.length > 0, `reconnect timer for step ${i}`)
+    h.fireTimer(pending[0])
+    await h.flush()
+    assert.equal(h.fakeWindow.__DSH_PWA__.directStats().lastFailureReason, expectedReasons[i])
+    assert.equal(h.fakeWindow.__DSH_PWA__.connectionState.reason, expectedReasons[i])
+  }
+
+  // Next retry opens direct channel; force dc.send to throw during fetch -> req-send-err.
+  const openTimer = [...h.timeouts.entries()].sort((a, b) => a[1].ms - b[1].ms)[0]
+  assert.ok(openTimer, 'reconnect timer before direct open')
+  h.fireTimer(openTimer)
+  await h.flush()
+  assert.equal(h.fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+
+  const activeDc = h.state.dcs[h.state.dcs.length - 1]
+  activeDc.send = () => { throw new Error('dc send exploded') }
+  await h.fakeWindow.fetch('https://pwa.test/api/test')
+  await h.flush()
+
+  const st = h.fakeWindow.__DSH_PWA__.directStats()
+  assert.equal(st.lastFailureReason, 'req-send-err')
+  assert.equal(st.failureCounts['signal-401'], 1)
+  assert.equal(st.failureCounts['signal-502'], 1)
+  assert.equal(st.failureCounts['signal-503'], 1)
+  assert.equal(st.failureCounts['upstream-invalid'], 1)
+  assert.equal(st.failureCounts['upstream-unreachable'], 1)
+  assert.equal(st.failureCounts['req-send-err'], 1)
+  assert.equal(st.failureCounts['other'], 1)
+  assert.equal(st.failureCounts['signal-5020'], undefined)
+})
+
+test('direct-client.js diagnostics: retains local and remote candidate type distribution on ice-failed and ice-connect-timeout', async () => {
+  const timeouts = new Map()
+  const intervals = new Map()
+  let timerSeq = 0
+  const peers = []
+
+  class CandidateTrackingPC {
+    constructor() {
+      this.connectionState = 'new'
+      this.iceConnectionState = 'new'
+      this.iceGatheringState = 'gathering'
+      this.localDescription = { sdp: 'v=0\r\noffer', type: 'offer' }
+      this.dc = null
+      peers.push(this)
+    }
+    createDataChannel(label) {
+      this.dc = { label, readyState: 'connecting', send() {}, close() { this.readyState = 'closed' } }
+      return this.dc
+    }
+    createOffer() { return Promise.resolve({ sdp: 'v=0\r\noffer', type: 'offer' }) }
+    setLocalDescription() {
+      queueMicrotask(() => {
+        this.onicecandidate?.({ candidate: { candidate: 'candidate:1 1 udp 1 192.168.1.10 50000 typ host', sdpMid: '0' } })
+        this.onicecandidate?.({ candidate: { candidate: 'candidate:2 1 udp 1 203.0.113.10 50001 typ srflx raddr 192.168.1.10 rport 50000', sdpMid: '0' } })
+        this.onicecandidate?.({ candidate: { candidate: 'candidate:3 1 udp 1 198.51.100.10 50002 typ prflx raddr 192.168.1.10 rport 50000', sdpMid: '0' } })
+        this.onicecandidate?.({ candidate: { candidate: 'candidate:4 1 udp 1 198.51.100.20 50003 typ relay raddr 203.0.113.10 rport 50001', sdpMid: '0' } })
+        this.onicecandidate?.({ candidate: { candidate: 'candidate:5 1 udp 1 198.51.100.30 50004 typ unknown', sdpMid: '0' } })
+        this.iceGatheringState = 'complete'
+        this.onicegatheringstatechange?.()
+      })
+      return Promise.resolve()
+    }
+    setRemoteDescription() { return Promise.resolve() }
+    addIceCandidate() { return Promise.resolve() }
+    close() { this.connectionState = 'closed'; this.iceConnectionState = 'closed' }
+  }
+
+  const fakeWindow = {
+    location: { origin: 'https://pwa.test', host: 'pwa.test', protocol: 'https:' },
+    __DSH_PWA__: { hosted: { routeId: 'abcd', stunServers: ['stun:s.test:19393'] } },
+    RTCPeerConnection: CandidateTrackingPC,
+    WebSocket: function FakeWs() {},
+    addEventListener() {},
+    fetch: async (url) => {
+      if (String(url).includes('/pwa/direct/ice')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, iceServers: [], stunServers: ['stun:s.test:19393'] }) }
+      }
+      if (String(url).includes('/pwa/direct/signal')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            sessionId: 'sess-cand',
+            answerSdp: 'v=0\r\nans',
+            answerType: 'answer',
+            candidates: [
+              { candidate: 'candidate:10 1 udp 1 10.0.0.2 51000 typ host', mid: '0' },
+              { candidate: 'candidate:11 1 udp 1 10.0.0.3 51001 typ host', mid: '0' },
+              { candidate: 'candidate:12 1 udp 1 203.0.113.20 51002 typ srflx', mid: '0' },
+              { candidate: 'candidate:13 1 udp 1 198.51.100.40 51003 typ prflx', mid: '0' },
+              { candidate: 'candidate:14 1 udp 1 198.51.100.50 51004 typ relay', mid: '0' },
+              { candidate: 'candidate:15 1 udp 1 198.51.100.60 51005', mid: '0' },
+            ],
+          }),
+        }
+      }
+      return { ok: true, status: 200, json: async () => ({}) }
+    },
+  }
+  const ctx = vm.createContext({
+    window: fakeWindow,
+    document: { visibilityState: 'visible', addEventListener() {} },
+    RTCPeerConnection: CandidateTrackingPC,
+    AbortController: globalThis.AbortController,
+    Headers: globalThis.Headers,
+    ReadableStream: globalThis.ReadableStream,
+    Response: globalThis.Response,
+    URL, TextEncoder, TextDecoder, Uint8Array, ArrayBuffer, Map, Date,
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    setInterval: (fn, ms) => { const id = ++timerSeq; intervals.set(id, { fn, ms }); return id },
+    clearInterval: (id) => intervals.delete(id),
+    setTimeout: (fn, ms) => { const id = ++timerSeq; timeouts.set(id, { fn, ms }); return id },
+    clearTimeout: (id) => timeouts.delete(id),
+  })
+  vm.runInContext(DIRECT_CLIENT_JS, ctx)
+  const flush = async () => { for (let i = 0; i < 12; i += 1) await new Promise((r) => setImmediate(r)) }
+  await flush()
+
+  // 1. Trigger ice-failed and verify candidate type counts remain readable.
+  const pc1 = peers[0]
+  pc1.iceConnectionState = 'failed'
+  pc1.oniceconnectionstatechange?.()
+  await flush()
+  const stFailed = fakeWindow.__DSH_PWA__.directStats()
+  assert.equal(stFailed.lastFailureReason, 'ice-failed')
+  assert.deepEqual(JSON.parse(JSON.stringify(stFailed.localCandidatesByType)), {
+    host: 1, srflx: 1, prflx: 1, relay: 1, other: 1,
+  })
+  assert.deepEqual(JSON.parse(JSON.stringify(stFailed.remoteCandidatesByType)), {
+    host: 2, srflx: 1, prflx: 1, relay: 1, other: 1,
+  })
+  // Mutating returned snapshot must not affect internal stats.
+  stFailed.localCandidatesByType.host = 999
+  assert.equal(fakeWindow.__DSH_PWA__.directStats().localCandidatesByType.host, 1)
+
+  // 2. Retry and trigger ice-connect-timeout (8000ms timer).
+  const retryEntry = [...timeouts.entries()].sort((a, b) => a[1].ms - b[1].ms)[0]
+  assert.ok(retryEntry, 'retry timer armed after ice-failed')
+  timeouts.delete(retryEntry[0])
+  retryEntry[1].fn()
+  await flush()
+
+  const iceTimeoutEntry = [...timeouts.entries()].find(([, t]) => t.ms === 8000)
+  assert.ok(iceTimeoutEntry, '8000ms iceConnectTimer armed')
+  timeouts.delete(iceTimeoutEntry[0])
+  iceTimeoutEntry[1].fn()
+  await flush()
+
+  const stTimeout = fakeWindow.__DSH_PWA__.directStats()
+  assert.equal(stTimeout.lastFailureReason, 'ice-connect-timeout')
+  assert.deepEqual(JSON.parse(JSON.stringify(stTimeout.localCandidatesByType)), {
+    host: 1, srflx: 1, prflx: 1, relay: 1, other: 1,
+  })
+  assert.deepEqual(JSON.parse(JSON.stringify(stTimeout.remoteCandidatesByType)), {
+    host: 2, srflx: 1, prflx: 1, relay: 1, other: 1,
+  })
+})
+
+test('HostedDirectBridge observability: handshake/disconnect timeouts, onIceStateChange, and isolated addRemoteCandidate errors', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.after(() => t.mock.timers.reset())
+  const logs = []
+  const telemetry = []
+  const addedCandidates = []
+  const harness = createMockNdcHarness()
+  const BasePeerConnection = harness.ndc.PeerConnection
+  harness.ndc.PeerConnection = class extends BasePeerConnection {
+    addRemoteCandidate(candidate, mid) {
+      if (candidate.includes('BAD_CAND')) {
+        throw new Error('malformed candidate 192.0.2.99')
+      }
+      addedCandidates.push({ candidate, mid })
+    }
+  }
+
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => 3080,
+    gatherTimeoutMs: 150,
+    handshakeTimeoutMs: 180,
+    disconnectGraceMs: 160,
+    idleTimeoutMs: 5000,
+    loadNdc: async () => harness.ndc,
+    onLog: (m) => logs.push(m),
+    onTelemetryError: (ev) => telemetry.push(ev.errorCode),
+  })
+  t.after(() => bridge.close())
+
+  // 1. Single bad remote candidate is counted and logged without failing the offer or dropping valid candidates.
+  const res1 = await signalAndDrain(bridge, {
+    deviceId: 'dev-obs-1',
+    offerSdp: 'v=0',
+    candidates: [
+      { candidate: 'candidate:bad BAD_CAND', sdpMid: '0' },
+      { candidate: 'candidate:good 1 udp 1 192.168.1.5 50000 typ host', sdpMid: '0' },
+    ],
+  }, t)
+  assert.equal(res1.ok, true, 'valid offer must succeed despite one bad remote candidate')
+  assert.equal(addedCandidates.length, 1)
+  assert.equal(addedCandidates[0].candidate, 'candidate:good 1 udp 1 192.168.1.5 50000 typ host')
+  assert.equal(bridge.stats().addRemoteCandidateErrors, 1)
+  assert.ok(logs.some((l) => l.includes('add remote candidate failed')))
+  assert.ok(logs.every((l) => !l.includes('192.0.2.99')), 'raw candidate error message must never reach logs')
+  assert.deepEqual(telemetry, [], 'non-fatal candidate error must not consume session telemetry')
+
+  // 2. Handshake timeout increments handshakeTimeouts, logs, and emits one webrtc_ice_timeout.
+  t.mock.timers.tick(190)
+  await flushMicrotasks()
+  assert.equal(bridge.stats().handshakeTimeouts, 1)
+  assert.equal(bridge.stats().activeSessions, 0)
+  assert.ok(logs.some((l) => l.includes('handshake timeout')))
+  assert.deepEqual(telemetry, ['webrtc_ice_timeout'])
+  telemetry.length = 0
+
+  // 3. Disconnect grace timeout increments disconnectGraceTimeouts, logs, and emits one webrtc_ice_timeout.
+  const res2 = await signalAndDrain(bridge, { deviceId: 'dev-obs-2', offerSdp: 'v=0' }, t)
+  assert.equal(res2.ok, true)
+  const pc2 = harness.peers[1]
+  pc2.emitDataChannel(new harness.MockDc('dsh-direct', true))
+  pc2.emitState('disconnected')
+  await flushMicrotasks()
+  t.mock.timers.tick(170)
+  await flushMicrotasks()
+  assert.equal(bridge.stats().disconnectGraceTimeouts, 1)
+  assert.equal(bridge.stats().activeSessions, 0)
+  assert.ok(logs.some((l) => l.includes('disconnect grace timeout')))
+  assert.deepEqual(telemetry, ['webrtc_ice_timeout'])
+  telemetry.length = 0
+
+  // 4. pc.onIceStateChange tracks ICE states (sanitizing unknown values), increments iceFailed,
+  //    and deduplicates webrtc_ice_failed with pc.onStateChange('failed').
+  const res3 = await signalAndDrain(bridge, { deviceId: 'dev-obs-3', offerSdp: 'v=0' }, t)
+  assert.equal(res3.ok, true)
+  const pc3 = harness.peers[2]
+  pc3.emitIceState('checking')
+  pc3.emitIceState('raw-untrusted-value')
+  pc3.emitIceState('failed')
+  pc3.emitState('failed')
+  await flushMicrotasks()
+  assert.equal(bridge.stats().iceFailed, 1)
+  assert.equal(bridge.stats().pcFailed, 1)
+  assert.ok(logs.some((l) => l.includes('ice state checking')))
+  assert.ok(logs.some((l) => l.includes('ice state unknown')))
+  assert.ok(logs.some((l) => l.includes('ice state failed')))
+  assert.ok(logs.every((l) => !l.includes('raw-untrusted-value')), 'untrusted ICE state must be sanitized')
+  assert.deepEqual(telemetry, ['webrtc_ice_failed'], 'ICE failed + PC failed must emit exactly one telemetry event')
+})
+
+test('HostedDirectBridge: offline RFC 5389 STUN responder + NAT host-candidate filter establishes real node-datachannel srflx DataChannel', async () => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const ndc = await import('node-datachannel')
+
+  // Pick a non-loopback IPv4 interface so libjuice accepts the STUN XOR-MAPPED-ADDRESS as a genuine srflx candidate.
+  let mappedIpv4 = null
+  for (const addrs of Object.values(os.networkInterfaces())) {
+    for (const info of addrs || []) {
+      if (info && info.family === 'IPv4' && !info.internal && !info.address.startsWith('127.')) {
+        mappedIpv4 = info.address
+        break
+      }
+    }
+    if (mappedIpv4) break
+  }
+  assert.ok(mappedIpv4, 'host must have a non-loopback IPv4 address for local STUN srflx mapping')
+
+  // Minimal RFC 5389 STUN Binding responder bound to 127.0.0.1:0.
+  const stunSock = dgram.createSocket('udp4')
+  let stunRequests = 0
+  stunSock.on('message', (msg, rinfo) => {
+    if (msg.length < 20) return
+    if (msg.readUInt16BE(0) !== 0x0001 || msg.readUInt32BE(4) !== 0x2112a442) return
+    stunRequests += 1
+    const res = Buffer.alloc(32)
+    res.writeUInt16BE(0x0101, 0) // Binding Success Response
+    res.writeUInt16BE(12, 2) // XOR-MAPPED-ADDRESS attribute length (4 header + 8 value)
+    res.writeUInt32BE(0x2112a442, 4) // RFC 5389 Magic Cookie
+    msg.copy(res, 8, 8, 20) // Echo 12-byte Transaction ID
+    res.writeUInt16BE(0x0020, 20) // XOR-MAPPED-ADDRESS
+    res.writeUInt16BE(8, 22)
+    res.writeUInt8(0, 24)
+    res.writeUInt8(1, 25) // IPv4 family
+    res.writeUInt16BE(rinfo.port ^ 0x2112, 26)
+    const octets = mappedIpv4.split('.').map(Number)
+    const cookie = [0x21, 0x12, 0xa4, 0x42]
+    for (let i = 0; i < 4; i += 1) res[28 + i] = octets[i] ^ cookie[i]
+    stunSock.send(res, rinfo.port, rinfo.address)
+  })
+  await new Promise((resolve) => stunSock.bind(0, '127.0.0.1', resolve))
+  const stunPort = stunSock.address().port
+  const stunUrl = `stun:127.0.0.1:${stunPort}`
+
+  const upstream = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, path: req.url, via: 'stun-srflx' }))
+  })
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  const upstreamPort = upstream.address().port
+
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => upstreamPort,
+    getIceServers: () => [{ urls: stunUrl }],
+    gatherTimeoutMs: 2500,
+    gatherSettleMs: 300,
+  })
+  const clientPc = new ndc.PeerConnection('mobile-stun-nat-test', { iceServers: [stunUrl] })
+
+  const stripHostCandidatesFromSdp = (sdp) =>
+    String(sdp)
+      .split(/\r?\n/)
+      .filter((line) => !/^a=candidate:.*\btyp\s+host\b/i.test(line))
+      .join('\r\n')
+  const isNonHostCandidate = (cand) => !/\btyp\s+host\b/i.test(String(cand || ''))
+
+    let dc = null
+    try {
+      const clientCands = []
+      let offerSdp = null
+      let clientGatherDone = false
+      const dcMessages = []
+      const waiters = []
+
+      const waitMsg = (pred, timeoutMs = 5000) => new Promise((resolve, reject) => {
+        const existing = dcMessages.findIndex(pred)
+        if (existing >= 0) { resolve(dcMessages.splice(existing, 1)[0]); return }
+        const timer = setTimeout(() => reject(new Error('datachannel msg timeout')), timeoutMs)
+        waiters.push({
+          pred,
+          resolve: (m) => { clearTimeout(timer); resolve(m) },
+        })
+      })
+
+      clientPc.onLocalCandidate((candidate, mid) => {
+        clientCands.push({ candidate, sdpMid: mid })
+      })
+      clientPc.onLocalDescription((sdp) => { offerSdp = sdp })
+      clientPc.onGatheringStateChange((st) => {
+        if (st === 'complete') clientGatherDone = true
+      })
+
+      dc = clientPc.createDataChannel('dsh-direct')
+      const dcOpenPromise = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('srflx datachannel open timeout')), 5000)
+        dc.onOpen(() => { clearTimeout(timer); resolve() })
+      })
+      dc.onMessage((raw) => {
+        const msg = JSON.parse(String(raw))
+        const idx = waiters.findIndex((w) => w.pred(msg))
+        if (idx >= 0) {
+          const [w] = waiters.splice(idx, 1)
+          w.resolve(msg)
+        } else {
+          dcMessages.push(msg)
+        }
+      })
+
+      // Wait for client offer and at least one srflx candidate from the local STUN server.
+      const deadline = Date.now() + 4000
+      while (Date.now() < deadline) {
+        const hasClientSrflx = clientCands.some((c) => /\btyp\s+srflx\b/i.test(c.candidate))
+        if (offerSdp && hasClientSrflx && clientGatherDone) break
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      assert.ok(offerSdp, 'client must produce an SDP offer')
+      const filteredClientCands = clientCands.filter((c) => isNonHostCandidate(c.candidate))
+      assert.ok(
+        filteredClientCands.some((c) => /\btyp\s+srflx\b/i.test(c.candidate)),
+        `expected client srflx candidate from local STUN, got: ${JSON.stringify(clientCands)}`,
+      )
+
+      const signalRes = await bridge.handleSignal({
+        deviceId: 'dev-stun-nat',
+        offerSdp: stripHostCandidatesFromSdp(offerSdp),
+        candidates: filteredClientCands,
+      })
+      assert.equal(signalRes.ok, true)
+      assert.ok(signalRes.answerSdp)
+      const filteredBridgeCands = (signalRes.candidates || []).filter((c) => isNonHostCandidate(c.candidate))
+      assert.ok(
+        filteredBridgeCands.some((c) => /\btyp\s+srflx\b/i.test(c.candidate)),
+        `expected bridge srflx candidate from local STUN, got: ${JSON.stringify(signalRes.candidates)}`,
+      )
+      assert.ok(bridge.stats().candidatesByType.srflx >= 1, 'bridge must record gathered srflx candidate')
+      assert.ok(stunRequests >= 2, `expected STUN Binding Requests from both peers, got ${stunRequests}`)
+
+      clientPc.setRemoteDescription(stripHostCandidatesFromSdp(signalRes.answerSdp), signalRes.answerType || 'answer')
+      for (const c of filteredBridgeCands) {
+        clientPc.addRemoteCandidate(c.candidate, c.mid || '0')
+      }
+      await dcOpenPromise
+
+      // Verify bidirectional ping/pong and HTTP request over the srflx-only DataChannel.
+      dc.sendMessage(JSON.stringify({ t: 'ping', ts: 98765 }))
+      const pong = await waitMsg((m) => m.t === 'pong')
+      assert.equal(pong.ts, 98765)
+
+      dc.sendMessage(JSON.stringify({ t: 'req', id: 'stun-r1', method: 'GET', path: '/api/stun-ok' }))
+      const head = await waitMsg((m) => m.t === 'res' && m.id === 'stun-r1')
+      assert.equal(head.status, 200)
+      const chunk = await waitMsg((m) => m.t === 'resChunk' && m.id === 'stun-r1')
+      await waitMsg((m) => m.t === 'resEnd' && m.id === 'stun-r1')
+      assert.deepEqual(JSON.parse(Buffer.from(chunk.dataB64, 'base64').toString('utf8')), {
+        ok: true,
+        path: '/api/stun-ok',
+        via: 'stun-srflx',
+      })
+    } finally {
+      try { dc?.close() } catch {}
+      try { clientPc.close() } catch {}
+      bridge.close()
+      await new Promise((resolve) => stunSock.close(resolve))
+      await new Promise((resolve) => upstream.close(resolve))
+      try { (ndc.cleanup || ndc.default?.cleanup)?.() } catch {}
+    }
 })
