@@ -61,6 +61,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
 
 @media (max-width: 767px) {
   :root {
+    --mnav-header-height: 76px;
     --dsh-frame-overlay-top: calc(var(--mnav-sat) + 12px);
   }
 

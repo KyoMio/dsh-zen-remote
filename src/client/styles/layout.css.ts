@@ -397,15 +397,16 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
        panel overflowing the max-content drawer shifts the fixed overlay's
        coordinate frame, dragging the whole sidebar content off-screen. The
        safe-area inset keeps the sheet below the status bar / notch. */
-    top: calc(var(--mnav-sat) + 12px) !important;
+    top: calc(var(--mnav-sat) + var(--mnav-vvt, 0px) + 12px) !important;
     width: calc(100vw - 16px) !important;
     max-width: calc(100vw - 16px) !important;
     /* Height follows the content (no dead space under a short page); it
-       caps at 100dvh-24 (less both safe-area insets) and the options area
-       scrolls only then. */
+       caps at the visual viewport height minus margins and safe-area insets
+       (falling back to 100dvh / 100vh) and the options area scrolls only then. */
     height: auto !important;
     max-height: min(800px, calc(100vh - 24px - var(--mnav-sat) - var(--mnav-sab))) !important;
     max-height: min(800px, calc(100dvh - 24px - var(--mnav-sat) - var(--mnav-sab))) !important;
+    max-height: min(800px, calc(var(--mnav-vvh, 100dvh) - 24px - var(--mnav-sat) - var(--mnav-sab))) !important;
     flex-direction: column !important;
     border-radius: 14px !important;
     animation: dsh-mobile-nav-sheet-in .22s var(--ds-ease-out, ease-in-out);

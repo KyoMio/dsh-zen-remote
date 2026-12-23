@@ -9,6 +9,7 @@ const ROOT = '[data-slot="conversation.composer.bar"] > [class$="_root"]'
 const TRAILING = ':is([class$="_trailing"], [class*="_trailing "])'
 const STD = `${ROW} > ${TRAILING} > [class$="_standardControls"]`
 const MODEL = `${STD} > [data-slot="conversation.input.model"] > *:not([data-mobile-nav])`
+const MODEL_TRIGGER = ':is([class$="_trigger"], [class*="_trigger "])'
 const ESC = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 let sheet
@@ -93,7 +94,9 @@ test('composer row shrink: modes does not shrink, model seat matches any plugin 
   assert.match(composer, /\[data-slot="conversation\.input\.model"\] > \*/)
   assert.doesNotMatch(composer, /\[data-slot="conversation\.input\.model"\] > \[class\$="_root"\]/)
   assert.match(composer, new RegExp(`${ESC(MODEL)} > button \\{[^}]*text-overflow: ellipsis !important;`))
-  assert.match(composer, new RegExp(`${ESC(MODEL)} > \\[class\\$="_trigger"\\],\\s*${ESC(MODEL)} > button \\{`))
+  assert.match(composer, new RegExp(`${ESC(MODEL)} > ${ESC(MODEL_TRIGGER)},\\s*${ESC(MODEL)} > button \\{`))
+  assert.match(composer, new RegExp(`${ESC(MODEL)} > ${ESC(MODEL_TRIGGER)} > \\[class\\$="_triggerLabel"\\] \\{[^}]*text-overflow: ellipsis !important;[^}]*white-space: nowrap !important;`))
+  assert.match(composer, new RegExp(`${ESC(MODEL)} > ${ESC(MODEL_TRIGGER)} > :is\\(\\[class\\$="_triggerEffort"\\], \\[class\\$="_triggerCaption"\\]\\) \\{[^}]*flex: none !important;[^}]*white-space: nowrap !important;`))
   assert.match(section, /flex-wrap: nowrap !important;/)
 })
 
