@@ -29,7 +29,74 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  docs:
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      code_changed: ${{ steps.changes.outputs.code_changed }}
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Detect non-doc changes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          node - <<'EOF'
+          const { execFileSync } = require('node:child_process')
+          const { appendFileSync } = require('node:fs')
+
+          const DOC_ONLY_PATTERNS = [
+            /^LICENSE$/,
+            /^CHANGELOG\.md$/,
+            /^llms\.txt$/,
+            /^docs\//,
+            /^README[^/]*\.md$/,
+          ]
+
+          let codeChanged = true
+          if (process.env.EVENT_NAME === 'pull_request' && process.env.BASE_SHA && process.env.HEAD_SHA) {
+            try {
+              const raw = execFileSync(
+                'git',
+                ['-c', 'core.quotepath=false', 'diff', '--name-only', '-z', `${process.env.BASE_SHA}...${process.env.HEAD_SHA}`],
+                { encoding: 'utf8' },
+              )
+              const files = raw.split('\0').filter(Boolean)
+              if (files.length > 0) {
+                codeChanged = files.some((file) => !DOC_ONLY_PATTERNS.some((re) => re.test(file)))
+              }
+              console.log(`Changed files (${files.length}): ${files.join(', ')}`)
+            } catch (err) {
+              console.warn(`Failed to diff PR files, defaulting to full test matrix: ${err.message}`)
+              codeChanged = true
+            }
+          }
+
+          console.log(`code_changed=${codeChanged}`)
+          appendFileSync(process.env.GITHUB_OUTPUT, `code_changed=${codeChanged}\n`)
+          EOF
+
+      - name: Check doc & gateway version sync
+        run: node scripts/sync-doc-version.mjs --check
+
+      - name: Check repository path references in docs
+        run: node --test test/repo-path-references.test.mjs
+
   test:
+    needs: docs
+    if: ${{ github.event_name != 'pull_request' || needs.docs.outputs.code_changed == 'true' }}
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -49,14 +116,41 @@ jobs:
           node-version: 24
           cache: pnpm
 
+      - name: Check doc & gateway version sync
+        run: node scripts/sync-doc-version.mjs --check
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Build lib artifacts
         run: pnpm build
 
-      - name: Typecheck
-        run: pnpm verify
+      - name: Run static guards
+        run: pnpm run verify:guards
 
       - name: Run main test suite
         run: pnpm test
+
+  ci-gate:
+    needs: [docs, test]
+    if: always()
+    timeout-minutes: 5
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Verify required CI jobs
+        env:
+          DOCS_RESULT: ${{ needs.docs.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          echo "docs=${DOCS_RESULT}, test=${TEST_RESULT}"
+          if [ "${DOCS_RESULT}" != "success" ]; then
+            echo "docs job did not succeed (${DOCS_RESULT})" >&2
+            exit 1
+          fi
+          if [ "${TEST_RESULT}" != "success" ] && [ "${TEST_RESULT}" != "skipped" ]; then
+            echo "test job did not succeed (${TEST_RESULT})" >&2
+            exit 1
+          fi

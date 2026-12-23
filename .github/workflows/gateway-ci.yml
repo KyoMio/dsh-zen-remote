@@ -46,6 +46,9 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            gateway-server/pnpm-lock.yaml
 
       - name: Install and build root artifacts
         run: |
@@ -57,6 +60,6 @@ jobs:
           ZR_TEST_PG_URL: postgres://zr_test:zr_test_password@127.0.0.1:5432/zr_test
         run: |
           pnpm --dir gateway-server install --frozen-lockfile
-          pnpm --dir gateway-server verify
+          pnpm --dir gateway-server run verify:web
           pnpm --dir gateway-server build
-          pnpm --dir gateway-server test
+          pnpm --dir gateway-server run test:run

@@ -13,15 +13,20 @@ const MAX_TIMER_TIMEOUT_MS = 2147483647
 const DEFAULT_KILL_GRACE_MS = 2000
 
 export const LPT_PRIORITY_FILES = [
+  'test/peer-engine.test.cjs',
+  'test/hosted-pwa-direct.test.cjs',
   'test/excuse-comments-guard.test.cjs',
   'test/architecture-guardrails.test.cjs',
-  'test/peer-engine.test.cjs',
-  'test/wizard-ui.test.mjs',
-  'test/gateway.test.cjs',
   'test/sw.test.cjs',
+  'test/gateway.test.cjs',
+  'test/adapters-pluggable.test.cjs',
   'test/relay-client.test.cjs',
-  'test/gateway-hardening.test.cjs',
+  'test/wizard-ui.test.mjs',
   'test/telemetry.test.cjs',
+  'test/modal-a11y-focus.test.mjs',
+  'test/peer-edge-relay.test.mjs',
+  'test/relay-e2e.test.cjs',
+  'test/admin-routes.test.cjs',
 ]
 
 function normalizePath(filePath, cwd = root) {
