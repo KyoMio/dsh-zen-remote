@@ -61,6 +61,7 @@ import {
 import type { ServerPluginEntry } from './plugin-bridge.js'
 import { IF_VERSION_HEADER, PreviewCache, canonicalJson } from './preview-cache.js'
 import { isPlainObject as isRecord } from './plain-object.js'
+import { NdjsonLineAccumulator } from './relay-client/stream-parser.js'
 
 const RELAY_PROTOCOL = 1
 
@@ -2509,72 +2510,24 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         })()
       }
       const decoder = new TextDecoder('utf-8')
-      let pendingChunks: Uint8Array[] = []
-      let pendingBytes = 0
+      const accumulator = new NdjsonLineAccumulator(
+        MAX_STREAM_LINE_BYTES,
+        (limit) => new RelayError('line-too-large', `relay stream line exceeded ${limit} bytes`),
+      )
       reader = response.body.getReader()
       while (true) {
         const { done, value } = await reader.read()
         armIdle()
         if (done) break
         if (value.byteLength === 0) continue
-        let pos = 0
-        while (pos < value.byteLength) {
-          const nl = value.indexOf(0x0a, pos)
-          if (nl === -1) {
-            const tailLen = value.byteLength - pos
-            if (pendingBytes + tailLen > MAX_STREAM_LINE_BYTES) {
-              throw new RelayError('line-too-large', `relay stream line exceeded ${MAX_STREAM_LINE_BYTES} bytes`)
-            }
-            // Copy tail into an independent short buffer so V8 does not pin a multi-MB parent ArrayBuffer.
-            pendingChunks.push(value.slice(pos))
-            pendingBytes += tailLen
-            break
-          }
-          const segLen = nl - pos
-          if (pendingBytes + segLen > MAX_STREAM_LINE_BYTES) {
-            throw new RelayError('line-too-large', `relay stream line exceeded ${MAX_STREAM_LINE_BYTES} bytes`)
-          }
-          let lineBytes: Uint8Array
-          if (pendingChunks.length === 0) {
-            const end = segLen > 0 && value[nl - 1] === 0x0d ? nl - 1 : nl
-            lineBytes = value.subarray(pos, end)
-          } else {
-            const total = pendingBytes + segLen
-            const combined = new Uint8Array(total)
-            let offset = 0
-            for (const chunk of pendingChunks) {
-              combined.set(chunk, offset)
-              offset += chunk.byteLength
-            }
-            if (segLen > 0) combined.set(value.subarray(pos, nl), offset)
-            pendingChunks = []
-            pendingBytes = 0
-            const end = total > 0 && combined[total - 1] === 0x0d ? total - 1 : total
-            lineBytes = end === total ? combined : combined.subarray(0, end)
-          }
-          pos = nl + 1
+        for (const lineBytes of accumulator.pushChunk(value)) {
           const line = decoder.decode(lineBytes)
           const verdict = await parseStreamLine(line, decoder)
           if (yield* emitVerdict(verdict, true)) return
         }
       }
-      if (pendingBytes > 0) {
-        let tailBytes: Uint8Array
-        if (pendingChunks.length === 1) {
-          tailBytes = pendingChunks[0]!
-        } else {
-          tailBytes = new Uint8Array(pendingBytes)
-          let offset = 0
-          for (const chunk of pendingChunks) {
-            tailBytes.set(chunk, offset)
-            offset += chunk.byteLength
-          }
-        }
-        pendingChunks = []
-        pendingBytes = 0
-        if (tailBytes.byteLength > 0 && tailBytes[tailBytes.byteLength - 1] === 0x0d) {
-          tailBytes = tailBytes.subarray(0, tailBytes.byteLength - 1)
-        }
+      const tailBytes = accumulator.flushTail()
+      if (tailBytes !== undefined) {
         const tailLine = decoder.decode(tailBytes)
         if (tailLine.trim() !== '') {
           const verdict = await parseStreamLine(tailLine, decoder)
