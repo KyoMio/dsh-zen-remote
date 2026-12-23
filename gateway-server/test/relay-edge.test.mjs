@@ -282,6 +282,21 @@ test('relay-control stun accepts IPv6 reflexiveIp reports and still rejects inva
 
     const rejected = await post('stun', { ...report, reflexiveIp: 'not-an-ip' });
     assert.equal(rejected.status, 400);
+
+    // portDelta is meaningful only for a symmetric NAT and must stay in ±65534.
+    const nonSymmetricStride = await post('stun', { ...report, natType: 'cone', portDelta: 2 });
+    assert.equal(nonSymmetricStride.status, 400, 'non-symmetric natType must reject portDelta');
+    const outOfRangeStride = await post('stun', { ...report, natType: 'symmetric', portDelta: 65_535 });
+    assert.equal(outOfRangeStride.status, 400);
+    const zeroStride = await post('stun', { ...report, natType: 'symmetric', portDelta: 0 });
+    assert.equal(zeroStride.status, 400);
+
+    const symmetric = await post('stun', { ...report, natType: 'symmetric', portDelta: -2 });
+    assert.equal(symmetric.status, 200, await symmetric.text());
+    assert.deepEqual(observations.at(-1), { ...report, natType: 'symmetric', portDelta: -2 });
+    const symmetricNoStride = await post('stun', { ...report, natType: 'symmetric' });
+    assert.equal(symmetricNoStride.status, 200, await symmetricNoStride.text());
+    assert.equal('portDelta' in observations.at(-1), false, 'omitted stride stays omitted on the relay hop');
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

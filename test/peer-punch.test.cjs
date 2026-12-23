@@ -3016,450 +3016,574 @@ test('probeStunNatType resolves to cone when interfaces throws ERR_SYSTEM_ERROR'
   assert.deepEqual(uncaught, [])
 })
 
-const { SimulatedNat } = require('./helpers/simulated-nat.cjs')
-
-test('SimulatedNat: STUN classification distinguishes cone vs symmetric NAT', async () => {
+test('probe: primary.ip !== alt.ip classifies as symmetric without portDelta; same IP differing port returns portDelta', async () => {
   const primary = await startFakeStun()
   const alt = await startFakeStun()
-  primary.behavior = (_packet, rinfo) => ({ ip: '198.51.100.10', port: rinfo.port })
-  alt.behavior = (_packet, rinfo) => ({ ip: '198.51.100.10', port: rinfo.port })
-
-  const nats = []
-  const sockets = []
   try {
-    for (const natKind of ['full-cone', 'address-restricted-cone', 'port-restricted-cone']) {
-      const nat = new SimulatedNat({ type: natKind })
-      nats.push(nat)
-      const sock = await nat.createClientSocket(`client-${natKind}`)
-      sockets.push(sock)
-      const res = await probeStunNatType({
-        primaryHost: '127.0.0.1',
-        primaryPort: primary.port,
-        altPort: alt.port,
-        networkId: NET_ID,
-        identity: PROBE_IDENTITY,
-        timeoutMs: 500,
-        socket: sock,
-        interfaces: () => ({}),
-      })
-      assert.equal(res.natType, 'cone', `${natKind} should classify as cone`)
-      assert.match(res.reflexiveEndpoint ?? '', /^198\.51\.100\.10:\d+$/)
-      assert.equal(nat.externalEndpoints().length, 1, `${natKind} keeps a single external mapping`)
-    }
+    // IP-changing symmetric NAT (even with identical port) -> symmetric, no portDelta
+    primary.behavior = () => ({ ip: '198.51.100.10', port: 41000 })
+    alt.behavior = () => ({ ip: '198.51.100.11', port: 41000 })
+    const ipChanged = await probeBoth(primary, alt)
+    assert.equal(ipChanged.natType, 'symmetric')
+    assert.equal(ipChanged.reflexiveEndpoint, '198.51.100.10:41000')
+    assert.equal(ipChanged.portDelta, undefined)
 
-    const symNat = new SimulatedNat({ type: 'symmetric' })
-    nats.push(symNat)
-    const symSock = await symNat.createClientSocket('client-symmetric')
-    sockets.push(symSock)
-    const symRes = await probeStunNatType({
-      primaryHost: '127.0.0.1',
-      primaryPort: primary.port,
-      altPort: alt.port,
-      networkId: NET_ID,
-      identity: PROBE_IDENTITY,
-      timeoutMs: 500,
-      socket: symSock,
-      interfaces: () => ({}),
-    })
-    assert.equal(symRes.natType, 'symmetric', 'symmetric NAT allocates distinct ports per destination')
-    assert.equal(symNat.externalEndpoints().length, 2, 'symmetric NAT created 2 mappings for 2 STUN servers')
+    // Same IP, positive stride (+5) -> symmetric with portDelta = 5
+    primary.behavior = () => ({ ip: '198.51.100.10', port: 41000 })
+    alt.behavior = () => ({ ip: '198.51.100.10', port: 41005 })
+    const posStride = await probeBoth(primary, alt)
+    assert.equal(posStride.natType, 'symmetric')
+    assert.equal(posStride.reflexiveEndpoint, '198.51.100.10:41000')
+    assert.equal(posStride.portDelta, 5)
+
+    // Same IP, negative stride (-3) -> symmetric with portDelta = -3
+    primary.behavior = () => ({ ip: '198.51.100.10', port: 41000 })
+    alt.behavior = () => ({ ip: '198.51.100.10', port: 40997 })
+    const negStride = await probeBoth(primary, alt)
+    assert.equal(negStride.natType, 'symmetric')
+    assert.equal(negStride.reflexiveEndpoint, '198.51.100.10:41000')
+    assert.equal(negStride.portDelta, -3)
   } finally {
-    for (const s of sockets) { try { s.close() } catch {} }
-    for (const n of nats) { await n.close() }
     await primary.close()
     await alt.close()
   }
 })
 
-test('SimulatedNat: simultaneous UDP hole punch succeeds across Full Cone, Address-Restricted Cone, and Port-Restricted Cone', async () => {
-  const stun = await startFakeStun()
-  const pairs = [
-    ['full-cone', 'full-cone'],
-    ['address-restricted-cone', 'address-restricted-cone'],
-    ['port-restricted-cone', 'port-restricted-cone'],
-  ]
+test('probe rejects STUN reflexive port 0 and never produces an impossible ±65535 portDelta', async () => {
+  const primary = await startFakeStun()
+  const alt = await startFakeStun()
   try {
-    for (const [typeA, typeB] of pairs) {
-      const natA = new SimulatedNat({ type: typeA })
-      const natB = new SimulatedNat({ type: typeB })
-      const sockA = await natA.createClientSocket('node-a')
-      const sockB = await natB.createClientSocket('node-b')
-      const idA = generatePeerIdentity()
-      const idB = generatePeerIdentity()
-      const clockA = manualClock()
-      const clockB = manualClock()
-      let mgrA
-      let mgrB
-      try {
-        const probeA = await probeStunNatType({
-          primaryHost: '127.0.0.1',
-          primaryPort: stun.port,
-          networkId: NET_ID,
-          identity: idA,
-          timeoutMs: 500,
-          socket: sockA,
-        })
-        const probeB = await probeStunNatType({
-          primaryHost: '127.0.0.1',
-          primaryPort: stun.port,
-          networkId: NET_ID,
-          identity: idB,
-          timeoutMs: 500,
-          socket: sockB,
-        })
-        assert.ok(probeA.reflexiveEndpoint, `${typeA} discovered reflexive endpoint`)
-        assert.ok(probeB.reflexiveEndpoint, `${typeB} discovered reflexive endpoint`)
+    primary.behavior = () => ({ ip: '198.51.100.10', port: 0 })
+    alt.behavior = () => ({ ip: '198.51.100.10', port: 65535 })
+    const zeroPrimary = await probeBoth(primary, alt, 100)
+    assert.equal(zeroPrimary.natType, 'unknown')
+    assert.equal(zeroPrimary.reflexiveEndpoint, null)
+    assert.equal(zeroPrimary.portDelta, undefined)
 
-        const readyA = defer()
-        const readyB = defer()
-        mgrA = new PeerPunchManager({
-          networkId: NET_ID,
-          identity: idA,
-          socket: sockA,
-          clock: clockA,
-          interfaces: () => ({}),
-          onDirectReady: (nodeId, info) => readyA.resolve({ nodeId, ...info }),
-        })
-        mgrB = new PeerPunchManager({
-          networkId: NET_ID,
-          identity: idB,
-          socket: sockB,
-          clock: clockB,
-          interfaces: () => ({}),
-          onDirectReady: (nodeId, info) => readyB.resolve({ nodeId, ...info }),
-        })
+    primary.behavior = () => ({ ip: '198.51.100.10', port: 41000 })
+    alt.behavior = () => ({ ip: '198.51.100.10', port: 0 })
+    const zeroAlt = await probeBoth(primary, alt, 100)
+    assert.equal(zeroAlt.natType, 'unknown')
+    assert.equal(zeroAlt.reflexiveEndpoint, '198.51.100.10:41000')
+    assert.equal(zeroAlt.portDelta, undefined)
+  } finally {
+    await primary.close()
+    await alt.close()
+  }
+})
 
-        await mgrA.ready()
-        await mgrB.ready()
-        mgrA.beginPunch({
-          peerNodeId: idB.nodeId,
-          peerPublicKeyHex: idB.publicKeyHex,
-          lanEndpoints: [],
-          reflexiveEndpoint: probeB.reflexiveEndpoint,
-        })
-        mgrB.beginPunch({
-          peerNodeId: idA.nodeId,
-          peerPublicKeyHex: idA.publicKeyHex,
-          lanEndpoints: [],
-          reflexiveEndpoint: probeA.reflexiveEndpoint,
-        })
+/**
+ * In-process virtual UDP router simulating a port-restricted cone NAT and a
+ * symmetric NAT middlebox (with configurable port allocation sequence) so
+ * port-prediction hole-punch tests are 100% deterministic with zero OS port races.
+ */
+function createNatMiddleboxNetwork() {
+  const routes = new Map()
+  const sentLog = []
 
-        // Pump 100ms burst ticks until both sides complete the handshake.
-        let done = false
-        const both = Promise.all([readyA.promise, readyB.promise]).then((res) => { done = true; return res })
-        for (let i = 0; i < 8 && !done; i++) {
-          await sleep(20)
-          clockA.advance(100)
-          clockB.advance(100)
-        }
-        const [infoA, infoB] = await withTimeout(both, 1500, `${typeA}<->${typeB} punch`)
-        assert.equal(infoA.nodeId, idB.nodeId)
-        assert.equal(infoB.nodeId, idA.nodeId)
-        assert.ok(infoA.mode === 'p2p' || infoA.mode === 'lan')
-        assert.ok(infoB.mode === 'p2p' || infoB.mode === 'lan')
-        assert.ok(natA.stats.inboundAllowed > 0, `${typeA} forwarded inbound peer traffic`)
-        assert.ok(natB.stats.inboundAllowed > 0, `${typeB} forwarded inbound peer traffic`)
-      } finally {
-        mgrA?.close()
-        mgrB?.close()
-        try { sockA.close() } catch {}
-        try { sockB.close() } catch {}
-        await natA.close()
-        await natB.close()
+  function deliver(srcIp, srcPort, dstIp, dstPort, buf) {
+    const handler = routes.get(`${dstIp}:${dstPort}`)
+    if (!handler) return
+    handler(Buffer.from(buf), { address: srcIp, port: srcPort })
+  }
+
+  function makeHostSocket(localIp, localPort, onOutbound) {
+    const sock = new EventEmitter()
+    let closed = false
+    sock.address = () => ({ address: localIp, port: localPort, family: 'IPv4' })
+    sock.bind = (_opts, cb) => { if (typeof cb === 'function') cb() }
+    sock.setRecvBufferSize = () => {}
+    sock.setSendBufferSize = () => {}
+    sock.close = (cb) => {
+      if (closed) return
+      closed = true
+      if (typeof cb === 'function') cb()
+      sock.emit('close')
+    }
+    sock.send = (buf, port, host, cb) => {
+      if (closed) {
+        if (typeof cb === 'function') cb(new Error('socket closed'))
+        return
       }
+      sentLog.push({ from: `${localIp}:${localPort}`, to: `${host}:${port}` })
+      onOutbound(Buffer.from(buf), host, port)
+      if (typeof cb === 'function') cb(null)
     }
-  } finally {
-    await stun.close()
+    return sock
+  }
+
+  function attachConePeer(localIp, localPort, extIp, extPort) {
+    const allowedRemotes = new Set()
+    const sock = makeHostSocket(localIp, localPort, (buf, dstIp, dstPort) => {
+      allowedRemotes.add(`${dstIp}:${dstPort}`)
+      queueMicrotask(() => deliver(extIp, extPort, dstIp, dstPort, buf))
+    })
+    routes.set(`${extIp}:${extPort}`, (buf, rinfo) => {
+      if (!allowedRemotes.has(`${rinfo.address}:${rinfo.port}`)) return
+      sock.emit('message', buf, rinfo)
+    })
+    return { sock, extEndpoint: `${extIp}:${extPort}`, extIp, extPort }
+  }
+
+  function attachSymmetricPeer(localIp, localPort, extIp, allocatePort) {
+    const dstToExtPort = new Map()
+    const sock = makeHostSocket(localIp, localPort, (buf, dstIp, dstPort) => {
+      const dstKey = `${dstIp}:${dstPort}`
+      let mappedPort = dstToExtPort.get(dstKey)
+      if (mappedPort === undefined) {
+        mappedPort = allocatePort(dstKey)
+        dstToExtPort.set(dstKey, mappedPort)
+        routes.set(`${extIp}:${mappedPort}`, (inBuf, rinfo) => {
+          if (`${rinfo.address}:${rinfo.port}` !== dstKey) return
+          sock.emit('message', inBuf, rinfo)
+        })
+      }
+      queueMicrotask(() => deliver(extIp, mappedPort, dstIp, dstPort, buf))
+    })
+    return {
+      sock,
+      extIp,
+      mappedPortFor: (dstEndpoint) => dstToExtPort.get(dstEndpoint),
+    }
+  }
+
+  return { attachConePeer, attachSymmetricPeer, sentLog }
+}
+
+async function flushMicrotasks(rounds = 12) {
+  for (let i = 0; i < rounds; i += 1) {
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+}
+
+function makePredictionManager(identity, clock, sent, options = {}) {
+  const sock = new EventEmitter()
+  sock.address = () => ({ address: '127.0.0.1', port: 55555, family: 'IPv4' })
+  sock.bind = (_opts, cb) => { if (typeof cb === 'function') cb() }
+  sock.setRecvBufferSize = () => {}
+  sock.setSendBufferSize = () => {}
+  sock.close = () => {}
+  sock.send = (buf, port, host) => { sent.push({ at: clock.now(), host, port }) }
+  return new PeerPunchManager({
+    networkId: NET_ID,
+    identity,
+    socket: sock,
+    socket6: null,
+    clock,
+    punchIntervalMs: options.punchIntervalMs ?? 1_000,
+    punchRounds: options.punchRounds ?? 10,
+    punchWindowMs: options.punchWindowMs ?? 5_000,
+  })
+}
+
+test('symmetric NAT middlebox: cone peer establishes direct UDP session with sequential and fixed-stride symmetric peers', async () => {
+  const cases = [
+    { name: 'sequential (+1)', primaryPort: 40000, delta: 1, peerPort: 40002, passDelta: true },
+    { name: 'fixed-stride (+3)', primaryPort: 42000, delta: 3, peerPort: 42006, passDelta: true },
+    { name: 'negative-stride (-2)', primaryPort: 44000, delta: -2, peerPort: 43996, passDelta: true },
+    { name: 'legacy missing portDelta on sequential NAT', primaryPort: 46000, delta: 1, peerPort: 46002, passDelta: false },
+  ]
+
+  for (const tc of cases) {
+    const net = createNatMiddleboxNetwork()
+    const coneId = generatePeerIdentity()
+    const symId = generatePeerIdentity()
+    const coneClock = manualClock()
+    const symClock = manualClock()
+    const coneHost = net.attachConePeer('10.0.0.2', 51000, '198.51.100.1', 51000)
+    const symHost = net.attachSymmetricPeer('10.0.1.2', 52000, '203.0.113.5', () => tc.peerPort)
+
+    const coneReady = []
+    const symReady = []
+    const coneMgr = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: coneId,
+      socket: coneHost.sock,
+      socket6: null,
+      clock: coneClock,
+      onDirectReady: (_id, info) => coneReady.push(info),
+    })
+    const symMgr = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: symId,
+      socket: symHost.sock,
+      socket6: null,
+      clock: symClock,
+      onDirectReady: (_id, info) => symReady.push(info),
+    })
+
+    try {
+      // Symmetric peer punches cone peer first, opening its NAT mapping at tc.peerPort
+      symMgr.beginPunch({
+        peerNodeId: coneId.nodeId,
+        peerPublicKeyHex: coneId.publicKeyHex,
+        lanEndpoints: [],
+        reflexiveEndpoint: coneHost.extEndpoint,
+        localNatType: 'symmetric',
+        peerNatType: 'cone',
+      })
+      await flushMicrotasks()
+      assert.equal(symHost.mappedPortFor(coneHost.extEndpoint), tc.peerPort)
+
+      // Cone peer begins punch with reflexiveEndpoint anchored at STUN primaryPort + stride
+      coneMgr.beginPunch({
+        peerNodeId: symId.nodeId,
+        peerPublicKeyHex: symId.publicKeyHex,
+        lanEndpoints: [],
+        reflexiveEndpoint: `${symHost.extIp}:${tc.primaryPort}`,
+        localNatType: 'cone',
+        peerNatType: 'symmetric',
+        ...(tc.passDelta ? { peerPortDelta: tc.delta } : {}),
+      })
+      await flushMicrotasks()
+
+      assert.equal(coneReady.length, 1, `${tc.name}: cone peer must reach direct`)
+      assert.equal(symReady.length, 1, `${tc.name}: symmetric peer must reach direct`)
+      assert.equal(coneReady[0].endpoint, `${symHost.extIp}:${tc.peerPort}`, `${tc.name}: cone adopts exact mapped port`)
+      assert.equal(symReady[0].endpoint, coneHost.extEndpoint, `${tc.name}: symmetric adopts cone endpoint`)
+      assert.equal(coneReady[0].mode, 'p2p')
+      assert.deepEqual(
+        coneMgr.sessions.get(symId.nodeId).predictedTargets,
+        [],
+        `${tc.name}: completeDirect clears predictedTargets`,
+      )
+
+      // Verify predicted port spray stops immediately after direct handshake completes
+      const sentBeforeAdvance = net.sentLog.filter((e) => e.from === '10.0.0.2:51000').length
+      coneClock.advance(500)
+      await flushMicrotasks()
+      const sentAfterAdvance = net.sentLog.filter((e) => e.from === '10.0.0.2:51000').length
+      assert.equal(sentAfterAdvance, sentBeforeAdvance, `${tc.name}: no further predicted spray after completeDirect`)
+    } finally {
+      coneMgr.close()
+      symMgr.close()
+    }
   }
 })
 
-test('SimulatedNat: fallback reasons distinguish zero-candidates, hello-timeout (Symmetric vs Port-Restricted), and ack-timeout', async () => {
-  const stun = await startFakeStun()
-  const natSym = new SimulatedNat({ type: 'symmetric' })
-  const natCone = new SimulatedNat({ type: 'port-restricted-cone' })
-  const sockSym = await natSym.createClientSocket('sym-node')
-  const sockCone = await natCone.createClientSocket('cone-node')
-  const idSym = generatePeerIdentity()
-  const idCone = generatePeerIdentity()
-  const clockSym = manualClock()
-  const clockCone = manualClock()
-  let mgrSym
-  let mgrCone
-  try {
-    const probeSym = await probeStunNatType({
-      primaryHost: '127.0.0.1',
-      primaryPort: stun.port,
+test('symmetric NAT middlebox: symmetric-to-symmetric and random-port symmetric bound probe counts and fall back cleanly', async () => {
+  // 1. Symmetric-to-symmetric: neither side sprays predicted ports
+  {
+    const net = createNatMiddleboxNetwork()
+    const aId = generatePeerIdentity()
+    const bId = generatePeerIdentity()
+    const aClock = manualClock()
+    const bClock = manualClock()
+    const aHost = net.attachSymmetricPeer('10.0.2.1', 53000, '198.51.100.20', () => 60001)
+    const bHost = net.attachSymmetricPeer('10.0.2.2', 53001, '203.0.113.20', () => 61001)
+    const fallbacks = []
+    const aMgr = new PeerPunchManager({
       networkId: NET_ID,
-      identity: idSym,
-      timeoutMs: 500,
-      socket: sockSym,
+      identity: aId,
+      socket: aHost.sock,
+      socket6: null,
+      clock: aClock,
+      punchRounds: 4,
+      punchIntervalMs: 100,
+      punchWindowMs: 500,
+      onPunchFallback: (id) => fallbacks.push(id),
     })
-    const probeCone = await probeStunNatType({
-      primaryHost: '127.0.0.1',
-      primaryPort: stun.port,
+    const bMgr = new PeerPunchManager({
       networkId: NET_ID,
-      identity: idCone,
-      timeoutMs: 500,
-      socket: sockCone,
+      identity: bId,
+      socket: bHost.sock,
+      socket6: null,
+      clock: bClock,
+      punchRounds: 4,
+      punchIntervalMs: 100,
+      punchWindowMs: 500,
+      onPunchFallback: (id) => fallbacks.push(id),
     })
+    try {
+      aMgr.beginPunch({
+        peerNodeId: bId.nodeId,
+        peerPublicKeyHex: bId.publicKeyHex,
+        lanEndpoints: [],
+        reflexiveEndpoint: '203.0.113.20:61000',
+        localNatType: 'symmetric',
+        peerNatType: 'symmetric',
+        peerPortDelta: 1,
+      })
+      bMgr.beginPunch({
+        peerNodeId: aId.nodeId,
+        peerPublicKeyHex: aId.publicKeyHex,
+        lanEndpoints: [],
+        reflexiveEndpoint: '198.51.100.20:60000',
+        localNatType: 'symmetric',
+        peerNatType: 'symmetric',
+        peerPortDelta: 1,
+      })
+      aClock.advance(500)
+      bClock.advance(500)
+      await flushMicrotasks()
 
-    const fallbacksSym = []
-    const fallbacksCone = []
-    mgrSym = new PeerPunchManager({
-      networkId: NET_ID,
-      identity: idSym,
-      socket: sockSym,
-      clock: clockSym,
-      interfaces: () => ({}),
-      onPunchFallback: (peerNodeId, reason) => fallbacksSym.push({ peerNodeId, reason }),
-    })
-    mgrCone = new PeerPunchManager({
-      networkId: NET_ID,
-      identity: idCone,
-      socket: sockCone,
-      clock: clockCone,
-      interfaces: () => ({}),
-      onPunchFallback: (peerNodeId, reason) => fallbacksCone.push({ peerNodeId, reason }),
-    })
-
-    await mgrSym.ready()
-    await mgrCone.ready()
-
-    // 1. Zero candidates -> zero-candidates fallback when punch window expires
-    const dummy = generatePeerIdentity()
-    mgrSym.beginPunch({ peerNodeId: dummy.nodeId, peerPublicKeyHex: dummy.publicKeyHex, lanEndpoints: [] })
-    clockSym.advance(1100)
-    assert.deepEqual(fallbacksSym.splice(0), [{ peerNodeId: dummy.nodeId, reason: 'zero-candidates' }])
-
-    // 2. Symmetric vs Port-Restricted Cone -> packets dropped by NAT -> hello-timeout
-    mgrSym.beginPunch({
-      peerNodeId: idCone.nodeId,
-      peerPublicKeyHex: idCone.publicKeyHex,
-      lanEndpoints: [],
-      reflexiveEndpoint: probeCone.reflexiveEndpoint,
-    })
-    mgrCone.beginPunch({
-      peerNodeId: idSym.nodeId,
-      peerPublicKeyHex: idSym.publicKeyHex,
-      lanEndpoints: [],
-      reflexiveEndpoint: probeSym.reflexiveEndpoint,
-    })
-    for (let i = 0; i < 12; i++) {
-      await sleep(15)
-      clockSym.advance(100)
-      clockCone.advance(100)
+      const aSends = net.sentLog.filter((e) => e.from === '10.0.2.1:53000')
+      const bSends = net.sentLog.filter((e) => e.from === '10.0.2.2:53001')
+      assert.equal(aSends.length, 4, 'symmetric-to-symmetric sends only 1 exact reflexive probe per round (no spray)')
+      assert.equal(bSends.length, 4, 'symmetric-to-symmetric sends only 1 exact reflexive probe per round (no spray)')
+      assert.equal(fallbacks.length, 2, 'both symmetric peers fall back cleanly at punchWindowMs')
+    } finally {
+      aMgr.close()
+      bMgr.close()
     }
-    assert.ok(natCone.stats.inboundDropped > 0, 'port-restricted NAT dropped mismatched symmetric source port')
-    assert.ok(
-      fallbacksSym.some((f) => f.peerNodeId === idCone.nodeId && f.reason === 'hello-timeout'),
-      'symmetric side reports hello-timeout',
-    )
-    assert.ok(
-      fallbacksCone.some((f) => f.peerNodeId === idSym.nodeId && f.reason === 'hello-timeout'),
-      'cone side reports hello-timeout',
-    )
-  } finally {
-    mgrSym?.close()
-    mgrCone?.close()
-    try { sockSym.close() } catch {}
-    try { sockCone.close() } catch {}
-    await natSym.close()
-    await natCone.close()
-    await stun.close()
   }
 
-  // 3. ack-timeout: peer sends a valid signed HELLO (so local marks receivedHello=true)
-  //    but drops ACK packets so handshake never completes before the 1000ms window expires.
-  const idLocal = generatePeerIdentity()
-  const idRemote = generatePeerIdentity()
-  const clockLocal = manualClock()
-  const fallbacksLocal = []
-  const remoteSock = dgram.createSocket('udp4')
-  await new Promise((r) => remoteSock.bind(0, '127.0.0.1', r))
-  const remotePort = remoteSock.address().port
-  const localSock = dgram.createSocket('udp4')
-  await new Promise((r) => localSock.bind(0, '127.0.0.1', r))
-  const localPort = localSock.address().port
-  let mgrLocal
-  try {
-    mgrLocal = new PeerPunchManager({
+  // 2. Cone-to-random-port symmetric NAT: bounded probe count per round, clean fallback
+  {
+    const net = createNatMiddleboxNetwork()
+    const coneId = generatePeerIdentity()
+    const symId = generatePeerIdentity()
+    const coneClock = manualClock()
+    const coneHost = net.attachConePeer('10.0.3.1', 54000, '198.51.100.30', 54000)
+    const symHost = net.attachSymmetricPeer('10.0.3.2', 54001, '203.0.113.30', () => 58765)
+    const fallbacks = []
+    const coneMgr = new PeerPunchManager({
       networkId: NET_ID,
-      identity: idLocal,
-      socket: localSock,
-      clock: clockLocal,
-      interfaces: () => ({}),
-      onPunchFallback: (peerNodeId, reason) => fallbacksLocal.push({ peerNodeId, reason }),
+      identity: coneId,
+      socket: coneHost.sock,
+      socket6: null,
+      clock: coneClock,
+      punchRounds: 3,
+      punchIntervalMs: 100,
+      punchWindowMs: 400,
+      onPunchFallback: (id) => fallbacks.push(id),
     })
-    await mgrLocal.ready()
-    const eph = generateEphemeralX25519()
-    const hello = buildPeerHandshakeEnvelope({
-      kind: 'hello',
-      networkId: NET_ID,
-      identity: idRemote,
-      selfEphPubHex: eph.publicKeyHex,
-      peerNodeId: idLocal.nodeId,
-      peerEphPubHex: null,
-      nonce: randomBytes(8).toString('hex'),
-      timestamp: Date.now(),
-    })
-    mgrLocal.beginPunch({
-      peerNodeId: idRemote.nodeId,
-      peerPublicKeyHex: idRemote.publicKeyHex,
-      lanEndpoints: [`127.0.0.1:${remotePort}`],
-    })
-    remoteSock.send(hello, localPort, '127.0.0.1')
-    await sleep(30)
-    clockLocal.advance(1100)
-    assert.ok(
-      fallbacksLocal.some((f) => f.peerNodeId === idRemote.nodeId && f.reason === 'ack-timeout'),
-      'receiving HELLO without completing ACK reports ack-timeout',
-    )
-  } finally {
-    mgrLocal?.close()
-    try { localSock.close() } catch {}
-    remoteSock.close()
+    try {
+      // Base port near upper boundary (65530) with delta +2 also exercises port clamping to <= 65535
+      coneMgr.beginPunch({
+        peerNodeId: symId.nodeId,
+        peerPublicKeyHex: symId.publicKeyHex,
+        lanEndpoints: [],
+        reflexiveEndpoint: `${symHost.extIp}:65530`,
+        localNatType: 'cone',
+        peerNatType: 'symmetric',
+        peerPortDelta: 2,
+      })
+      const predicted = coneMgr.sessions.get(symId.nodeId).predictedTargets
+      assert.deepEqual(predicted, [
+        `${symHost.extIp}:65532`,
+        `${symHost.extIp}:65534`,
+        `${symHost.extIp}:65528`,
+        `${symHost.extIp}:65526`,
+        `${symHost.extIp}:65524`,
+        `${symHost.extIp}:65522`,
+      ], 'ports above 65535 are excluded from the upper-boundary spray')
+      const round0Sends = net.sentLog.filter((e) => e.from === '10.0.3.1:54000')
+      assert.ok(round0Sends.length > 1, 'cone-to-symmetric emits predicted probes')
+      assert.equal(round0Sends.length, 1 + predicted.length, 'one reflexive probe plus the bounded predicted spray')
+      assert.ok(round0Sends.length <= 25, `probes per round bounded to <= 1 reflexive + 24 predicted (got ${round0Sends.length})`)
+      for (const entry of round0Sends) {
+        const port = Number(entry.to.split(':')[1])
+        assert.ok(port >= 1 && port <= 65535, `predicted port ${port} must stay within [1, 65535]`)
+      }
+
+      coneClock.advance(400)
+      await flushMicrotasks()
+      assert.deepEqual(fallbacks, [symId.nodeId], 'random-port symmetric NAT falls back cleanly after punchWindowMs')
+      const totalSends = net.sentLog.filter((e) => e.from === '10.0.3.1:54000').length
+      assert.equal(totalSends, round0Sends.length * 3, 'exact bounded probe budget across all 3 rounds')
+    } finally {
+      coneMgr.close()
+    }
   }
 })
 
-test('SimulatedNat: mid-session NAT mapping expiry with external port rebind triggers direct-lost and recovers via re-punch', async () => {
-  const stun = await startFakeStun()
-  const natA = new SimulatedNat({ type: 'port-restricted-cone' })
-  const natB = new SimulatedNat({ type: 'port-restricted-cone' })
-  const sockA = await natA.createClientSocket('rebind-a')
-  const sockB = await natB.createClientSocket('rebind-b')
-  const idA = generatePeerIdentity()
-  const idB = generatePeerIdentity()
-  const clockA = manualClock()
-  const clockB = manualClock()
-  let mgrA
-  let mgrB
+test('port prediction skips stride spray when |portDelta| exceeds 256 and keeps the predictable budget bounded', () => {
+  const local = generatePeerIdentity()
+  const clock = manualClock()
+  const sent = []
+  const mgr = makePredictionManager(local, clock, sent)
   try {
-    const probeA1 = await probeStunNatType({
-      primaryHost: '127.0.0.1',
-      primaryPort: stun.port,
-      networkId: NET_ID,
-      identity: idA,
-      timeoutMs: 500,
-      socket: sockA,
-    })
-    const probeB1 = await probeStunNatType({
-      primaryHost: '127.0.0.1',
-      primaryPort: stun.port,
-      networkId: NET_ID,
-      identity: idB,
-      timeoutMs: 500,
-      socket: sockB,
-    })
-
-    let readyCountA = 0
-    let readyCountB = 0
-    let readyA = defer()
-    let readyB = defer()
-    const lostA = []
-    const lostB = []
-    const unansweredA = []
-
-    mgrA = new PeerPunchManager({
-      networkId: NET_ID,
-      identity: idA,
-      socket: sockA,
-      clock: clockA,
-      interfaces: () => ({}),
-      onDirectReady: (info) => { readyCountA += 1; readyA.resolve(info) },
-      onDirectLost: (peerId) => lostA.push(peerId),
-      onPingUnanswered: (peerId, count) => unansweredA.push({ peerId, count }),
-    })
-    mgrB = new PeerPunchManager({
-      networkId: NET_ID,
-      identity: idB,
-      socket: sockB,
-      clock: clockB,
-      interfaces: () => ({}),
-      onDirectReady: (info) => { readyCountB += 1; readyB.resolve(info) },
-      onDirectLost: (peerId) => lostB.push(peerId),
-    })
-
-    await mgrA.ready()
-    await mgrB.ready()
-    mgrA.beginPunch({
-      peerNodeId: idB.nodeId,
-      peerPublicKeyHex: idB.publicKeyHex,
-      lanEndpoints: [],
-      reflexiveEndpoint: probeB1.reflexiveEndpoint,
-    })
-    mgrB.beginPunch({
-      peerNodeId: idA.nodeId,
-      peerPublicKeyHex: idA.publicKeyHex,
-      lanEndpoints: [],
-      reflexiveEndpoint: probeA1.reflexiveEndpoint,
-    })
-    let established = false
-    const p1 = Promise.all([readyA.promise, readyB.promise]).then((r) => { established = true; return r })
-    for (let i = 0; i < 8 && !established; i++) {
-      await sleep(20)
-      clockA.advance(100)
-      clockB.advance(100)
+    const skipped = [15_000, 257, -257, 0, Number.NaN, 2.5]
+    for (const [index, delta] of skipped.entries()) {
+      const peer = generatePeerIdentity()
+      sent.length = 0
+      mgr.beginPunch({
+        peerNodeId: peer.nodeId,
+        peerPublicKeyHex: peer.publicKeyHex,
+        lanEndpoints: [],
+        reflexiveEndpoint: `203.0.113.${10 + index}:41000`,
+        localNatType: 'cone',
+        peerNatType: 'symmetric',
+        peerPortDelta: delta,
+      })
+      assert.deepEqual(mgr.sessions.get(peer.nodeId).predictedTargets, [], `stride ${String(delta)} must not spray`)
+      assert.deepEqual(sent.map((entry) => entry.port), [41000], `stride ${String(delta)} probes only the exact endpoint`)
     }
-    await withTimeout(p1, 1500, 'initial direct punch')
 
-    // Expire NAT A's mapping mid-session -> old external port closes, new packets bind a fresh port
-    // which NAT B (port-restricted-cone) drops because it only allowed A's old external port.
-    await natA.expireMappings()
-    assert.equal(natA.stats.rebinds, 1)
-
-    for (let i = 0; i < 5; i++) {
-      clockA.advance(5000)
-      clockB.advance(5000)
-      await sleep(15)
+    // The maximum predictable stride stays inside the 24-port spray budget and
+    // never duplicates a candidate that arrived through the normal path.
+    const boundaryPeer = generatePeerIdentity()
+    mgr.beginPunch({
+      peerNodeId: boundaryPeer.nodeId,
+      peerPublicKeyHex: boundaryPeer.publicKeyHex,
+      lanEndpoints: ['203.0.113.99:41256'],
+      reflexiveEndpoint: '203.0.113.99:41000',
+      localNatType: 'cone',
+      peerNatType: 'symmetric',
+      peerPortDelta: 256,
+    })
+    const predicted = mgr.sessions.get(boundaryPeer.nodeId).predictedTargets
+    assert.equal(predicted.length, 23, 'one duplicate candidate is excluded while the rest stay inside the 24-port budget')
+    assert.equal(predicted.includes('203.0.113.99:41256'), false, 'predicted targets never duplicate an existing candidate')
+    assert.equal(new Set(predicted).size, predicted.length, 'predicted targets are unique')
+    for (const endpoint of predicted) {
+      const port = Number(endpoint.split(':')[1])
+      assert.ok(port >= 1 && port <= 65535, `predicted port ${port} stays in 1..65535`)
     }
-    assert.ok(unansweredA.length >= 1, 'unanswered keepalive pings observed after NAT rebind')
-    assert.ok(lostA.includes(idB.nodeId), 'node A detected direct-lost after NAT mapping expiry')
-    assert.ok(lostB.includes(idA.nodeId), 'node B detected direct-lost after NAT mapping expiry')
-
-    // Re-probe STUN to learn A's new external port and re-punch
-    const probeA2 = await probeStunNatType({
-      primaryHost: '127.0.0.1',
-      primaryPort: stun.port,
-      networkId: NET_ID,
-      identity: idA,
-      timeoutMs: 500,
-      socket: sockA,
-    })
-    assert.ok(probeA2.reflexiveEndpoint)
-    assert.notEqual(probeA2.reflexiveEndpoint, probeA1.reflexiveEndpoint, 'NAT rebind allocated a new external port')
-
-    readyA = defer()
-    readyB = defer()
-    mgrA.beginPunch({
-      peerNodeId: idB.nodeId,
-      peerPublicKeyHex: idB.publicKeyHex,
-      lanEndpoints: [],
-      reflexiveEndpoint: probeB1.reflexiveEndpoint,
-    })
-    mgrB.beginPunch({
-      peerNodeId: idA.nodeId,
-      peerPublicKeyHex: idA.publicKeyHex,
-      lanEndpoints: [],
-      reflexiveEndpoint: probeA2.reflexiveEndpoint,
-    })
-    let recovered = false
-    const p2 = Promise.all([readyA.promise, readyB.promise]).then((r) => { recovered = true; return r })
-    for (let i = 0; i < 8 && !recovered; i++) {
-      await sleep(20)
-      clockA.advance(100)
-      clockB.advance(100)
-    }
-    await withTimeout(p2, 1500, 're-punch recovery after NAT rebind')
-    assert.equal(readyCountA, 2)
-    assert.equal(readyCountB, 2)
   } finally {
-    mgrA?.close()
-    mgrB?.close()
-    try { sockA.close() } catch {}
-    try { sockB.close() } catch {}
-    await natA.close()
-    await natB.close()
-    await stun.close()
+    mgr.close()
+  }
+})
+
+test('predicted HELLOs stay within the 24-port budget in every punch round under alternating strides', () => {
+  const local = generatePeerIdentity()
+  const clock = manualClock()
+  const sent = []
+  const mgr = makePredictionManager(local, clock, sent, {
+    punchIntervalMs: 100,
+    punchRounds: 10,
+    punchWindowMs: 1_000,
+  })
+  const peer = generatePeerIdentity()
+  const base = '203.0.113.77:41000'
+  const begin = (delta, extra = {}) => mgr.beginPunch({
+    peerNodeId: peer.nodeId,
+    peerPublicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: base,
+    localNatType: 'cone',
+    peerNatType: 'symmetric',
+    peerPortDelta: delta,
+    ...extra,
+  })
+  try {
+    for (let elapsed = 0; elapsed <= 240; elapsed += 20) {
+      begin(
+        elapsed % 40 === 0 ? 3 : 5,
+        elapsed === 60 ? { lanEndpoints: ['203.0.113.77:41111'] } : {},
+      )
+      clock.advance(20)
+    }
+
+    const candidatePorts = new Set([41000, 41111])
+    const predicted = sent.filter((entry) => !candidatePorts.has(entry.port))
+    const buckets = new Map()
+    for (const entry of predicted) {
+      const round = Math.floor(entry.at / 100)
+      buckets.set(round, (buckets.get(round) ?? 0) + 1)
+    }
+    assert.deepEqual([...buckets.keys()].sort((a, b) => a - b), [0, 1, 2])
+    for (const [round, count] of buckets) {
+      assert.ok(count <= 24, `round ${round} sent ${count} predicted HELLOs, above the 24-port budget`)
+    }
+    assert.equal(buckets.get(0), 24, 'the initial round still sprays the full budget')
+    assert.equal(buckets.get(1), 24, 'the next scheduled round gets a fresh 24-port budget')
+    assert.equal(buckets.get(2), 24, 'alternating strides cannot compound the per-round budget')
+    assert.equal(predicted.length, 72, 'excess stride updates wait for the next scheduled round')
+    assert.ok(
+      sent.some((entry) => entry.at === 60 && entry.port === 41111),
+      'ordinary candidate additions still send immediately while the predicted budget is exhausted',
+    )
+  } finally {
+    mgr.close()
+  }
+})
+
+test('port prediction clamps predicted ports to 1..65535 at both boundaries', () => {
+  const local = generatePeerIdentity()
+  const clock = manualClock()
+  const sent = []
+  const mgr = makePredictionManager(local, clock, sent)
+  try {
+    const upperPeer = generatePeerIdentity()
+    mgr.beginPunch({
+      peerNodeId: upperPeer.nodeId,
+      peerPublicKeyHex: upperPeer.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: '203.0.113.5:65530',
+      localNatType: 'cone',
+      peerNatType: 'symmetric',
+      peerPortDelta: 2,
+    })
+    assert.deepEqual(mgr.sessions.get(upperPeer.nodeId).predictedTargets, [
+      '203.0.113.5:65532',
+      '203.0.113.5:65534',
+      '203.0.113.5:65528',
+      '203.0.113.5:65526',
+      '203.0.113.5:65524',
+      '203.0.113.5:65522',
+    ], 'positive stride above 65535 is excluded')
+    assert.deepEqual(sent.map((entry) => entry.port), [65530, 65532, 65534, 65528, 65526, 65524, 65522])
+    assert.ok(sent.every((entry) => entry.port >= 1 && entry.port <= 65535))
+
+    sent.length = 0
+    const lowerPeer = generatePeerIdentity()
+    mgr.beginPunch({
+      peerNodeId: lowerPeer.nodeId,
+      peerPublicKeyHex: lowerPeer.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: '203.0.113.6:2',
+      localNatType: 'cone',
+      peerNatType: 'symmetric',
+      peerPortDelta: -2,
+    })
+    assert.deepEqual(mgr.sessions.get(lowerPeer.nodeId).predictedTargets, [
+      '203.0.113.6:4',
+      '203.0.113.6:6',
+      '203.0.113.6:8',
+      '203.0.113.6:10',
+    ], 'negative stride at or below 0 is excluded')
+    assert.deepEqual(sent.map((entry) => entry.port), [2, 4, 6, 8, 10])
+    assert.ok(sent.every((entry) => entry.port >= 1 && entry.port <= 65535))
+  } finally {
+    mgr.close()
+  }
+})
+
+test('beginPunch clears stale predictedTargets when peer leaves symmetric or stride becomes null', () => {
+  const local = generatePeerIdentity()
+  const clock = manualClock()
+  const sent = []
+  const mgr = makePredictionManager(local, clock, sent)
+  const peer = generatePeerIdentity()
+  const info = (overrides = {}) => ({
+    peerNodeId: peer.nodeId,
+    peerPublicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: '203.0.113.5:41000',
+    localNatType: 'cone',
+    peerNatType: 'symmetric',
+    peerPortDelta: 3,
+    ...overrides,
+  })
+  try {
+    mgr.beginPunch(info())
+    assert.ok(mgr.sessions.get(peer.nodeId).predictedTargets.length > 0)
+
+    mgr.beginPunch(info({ peerNatType: 'cone', peerPortDelta: null }))
+    assert.deepEqual(mgr.sessions.get(peer.nodeId).predictedTargets, [], 'peer leaving symmetric clears the spray')
+
+    mgr.beginPunch(info())
+    assert.ok(mgr.sessions.get(peer.nodeId).predictedTargets.length > 0)
+
+    mgr.beginPunch(info({ peerPortDelta: null }))
+    assert.deepEqual(mgr.sessions.get(peer.nodeId).predictedTargets, [], 'an explicit null stride clears the spray')
+
+    mgr.beginPunch(info())
+    assert.ok(mgr.sessions.get(peer.nodeId).predictedTargets.length > 0)
+
+    mgr.beginPunch(info({ localNatType: 'symmetric' }))
+    assert.deepEqual(mgr.sessions.get(peer.nodeId).predictedTargets, [], 'local NAT losing prediction eligibility clears the spray')
+
+    mgr.beginPunch(info({ localNatType: 'public' }))
+    assert.ok(mgr.sessions.get(peer.nodeId).predictedTargets.length > 0, 'public local NAT predicts again')
+
+    clock.advance(5_000)
+    assert.equal(mgr.peerState(peer.nodeId)?.state, 'idle')
+    assert.deepEqual(mgr.sessions.get(peer.nodeId).predictedTargets, [], 'punch window expiry clears the spray before silent reprobe')
+  } finally {
+    mgr.close()
   }
 })
 
@@ -4992,4 +5116,451 @@ test('probeDirectPeer sends an encrypted PING without counting an outstanding ke
   assert.equal(sentPingFrames, pingsAtTick + 1, 'probeDirectPeer sent an immediate encrypted PING')
   assert.equal(unanswered, 0, 'probeDirectPeer must not count the in-flight keepalive PING as missed')
   sockB.send = origBSend
+})
+
+const { SimulatedNat } = require('./helpers/simulated-nat.cjs')
+
+test('SimulatedNat: STUN classification distinguishes cone vs symmetric NAT', async () => {
+  const primary = await startFakeStun()
+  const alt = await startFakeStun()
+  primary.behavior = (_packet, rinfo) => ({ ip: '198.51.100.10', port: rinfo.port })
+  alt.behavior = (_packet, rinfo) => ({ ip: '198.51.100.10', port: rinfo.port })
+
+  const nats = []
+  const sockets = []
+  try {
+    for (const natKind of ['full-cone', 'address-restricted-cone', 'port-restricted-cone']) {
+      const nat = new SimulatedNat({ type: natKind })
+      nats.push(nat)
+      const sock = await nat.createClientSocket(`client-${natKind}`)
+      sockets.push(sock)
+      const res = await probeStunNatType({
+        primaryHost: '127.0.0.1',
+        primaryPort: primary.port,
+        altPort: alt.port,
+        networkId: NET_ID,
+        identity: PROBE_IDENTITY,
+        timeoutMs: 500,
+        socket: sock,
+        interfaces: () => ({}),
+      })
+      assert.equal(res.natType, 'cone', `${natKind} should classify as cone`)
+      assert.match(res.reflexiveEndpoint ?? '', /^198\.51\.100\.10:\d+$/)
+      assert.equal(nat.externalEndpoints().length, 1, `${natKind} keeps a single external mapping`)
+    }
+
+    const symNat = new SimulatedNat({ type: 'symmetric' })
+    nats.push(symNat)
+    const symSock = await symNat.createClientSocket('client-symmetric')
+    sockets.push(symSock)
+    const symRes = await probeStunNatType({
+      primaryHost: '127.0.0.1',
+      primaryPort: primary.port,
+      altPort: alt.port,
+      networkId: NET_ID,
+      identity: PROBE_IDENTITY,
+      timeoutMs: 500,
+      socket: symSock,
+      interfaces: () => ({}),
+    })
+    assert.equal(symRes.natType, 'symmetric', 'symmetric NAT allocates distinct ports per destination')
+    assert.equal(symNat.externalEndpoints().length, 2, 'symmetric NAT created 2 mappings for 2 STUN servers')
+  } finally {
+    for (const s of sockets) { try { s.close() } catch {} }
+    for (const n of nats) { await n.close() }
+    await primary.close()
+    await alt.close()
+  }
+})
+
+test('SimulatedNat: simultaneous UDP hole punch succeeds across Full Cone, Address-Restricted Cone, and Port-Restricted Cone', async () => {
+  const stun = await startFakeStun()
+  const pairs = [
+    ['full-cone', 'full-cone'],
+    ['address-restricted-cone', 'address-restricted-cone'],
+    ['port-restricted-cone', 'port-restricted-cone'],
+  ]
+  try {
+    for (const [typeA, typeB] of pairs) {
+      const natA = new SimulatedNat({ type: typeA })
+      const natB = new SimulatedNat({ type: typeB })
+      const sockA = await natA.createClientSocket('node-a')
+      const sockB = await natB.createClientSocket('node-b')
+      const idA = generatePeerIdentity()
+      const idB = generatePeerIdentity()
+      const clockA = manualClock()
+      const clockB = manualClock()
+      let mgrA
+      let mgrB
+      try {
+        const probeA = await probeStunNatType({
+          primaryHost: '127.0.0.1',
+          primaryPort: stun.port,
+          networkId: NET_ID,
+          identity: idA,
+          timeoutMs: 500,
+          socket: sockA,
+        })
+        const probeB = await probeStunNatType({
+          primaryHost: '127.0.0.1',
+          primaryPort: stun.port,
+          networkId: NET_ID,
+          identity: idB,
+          timeoutMs: 500,
+          socket: sockB,
+        })
+        assert.ok(probeA.reflexiveEndpoint, `${typeA} discovered reflexive endpoint`)
+        assert.ok(probeB.reflexiveEndpoint, `${typeB} discovered reflexive endpoint`)
+
+        const readyA = defer()
+        const readyB = defer()
+        mgrA = new PeerPunchManager({
+          networkId: NET_ID,
+          identity: idA,
+          socket: sockA,
+          clock: clockA,
+          interfaces: () => ({}),
+          onDirectReady: (nodeId, info) => readyA.resolve({ nodeId, ...info }),
+        })
+        mgrB = new PeerPunchManager({
+          networkId: NET_ID,
+          identity: idB,
+          socket: sockB,
+          clock: clockB,
+          interfaces: () => ({}),
+          onDirectReady: (nodeId, info) => readyB.resolve({ nodeId, ...info }),
+        })
+
+        await mgrA.ready()
+        await mgrB.ready()
+        mgrA.beginPunch({
+          peerNodeId: idB.nodeId,
+          peerPublicKeyHex: idB.publicKeyHex,
+          lanEndpoints: [],
+          reflexiveEndpoint: probeB.reflexiveEndpoint,
+        })
+        mgrB.beginPunch({
+          peerNodeId: idA.nodeId,
+          peerPublicKeyHex: idA.publicKeyHex,
+          lanEndpoints: [],
+          reflexiveEndpoint: probeA.reflexiveEndpoint,
+        })
+
+        // Pump 100ms burst ticks until both sides complete the handshake.
+        let done = false
+        const both = Promise.all([readyA.promise, readyB.promise]).then((res) => { done = true; return res })
+        for (let i = 0; i < 8 && !done; i++) {
+          await sleep(20)
+          clockA.advance(100)
+          clockB.advance(100)
+        }
+        const [infoA, infoB] = await withTimeout(both, 1500, `${typeA}<->${typeB} punch`)
+        assert.equal(infoA.nodeId, idB.nodeId)
+        assert.equal(infoB.nodeId, idA.nodeId)
+        assert.ok(infoA.mode === 'p2p' || infoA.mode === 'lan')
+        assert.ok(infoB.mode === 'p2p' || infoB.mode === 'lan')
+        assert.ok(natA.stats.inboundAllowed > 0, `${typeA} forwarded inbound peer traffic`)
+        assert.ok(natB.stats.inboundAllowed > 0, `${typeB} forwarded inbound peer traffic`)
+      } finally {
+        mgrA?.close()
+        mgrB?.close()
+        try { sockA.close() } catch {}
+        try { sockB.close() } catch {}
+        await natA.close()
+        await natB.close()
+      }
+    }
+  } finally {
+    await stun.close()
+  }
+})
+
+test('SimulatedNat: fallback reasons distinguish zero-candidates, hello-timeout (Symmetric vs Port-Restricted), and ack-timeout', async () => {
+  const stun = await startFakeStun()
+  const natSym = new SimulatedNat({ type: 'symmetric' })
+  const natCone = new SimulatedNat({ type: 'port-restricted-cone' })
+  const sockSym = await natSym.createClientSocket('sym-node')
+  const sockCone = await natCone.createClientSocket('cone-node')
+  const idSym = generatePeerIdentity()
+  const idCone = generatePeerIdentity()
+  const clockSym = manualClock()
+  const clockCone = manualClock()
+  let mgrSym
+  let mgrCone
+  try {
+    const probeSym = await probeStunNatType({
+      primaryHost: '127.0.0.1',
+      primaryPort: stun.port,
+      networkId: NET_ID,
+      identity: idSym,
+      timeoutMs: 500,
+      socket: sockSym,
+    })
+    const probeCone = await probeStunNatType({
+      primaryHost: '127.0.0.1',
+      primaryPort: stun.port,
+      networkId: NET_ID,
+      identity: idCone,
+      timeoutMs: 500,
+      socket: sockCone,
+    })
+
+    const fallbacksSym = []
+    const fallbacksCone = []
+    mgrSym = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: idSym,
+      socket: sockSym,
+      clock: clockSym,
+      interfaces: () => ({}),
+      onPunchFallback: (peerNodeId, reason) => fallbacksSym.push({ peerNodeId, reason }),
+    })
+    mgrCone = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: idCone,
+      socket: sockCone,
+      clock: clockCone,
+      interfaces: () => ({}),
+      onPunchFallback: (peerNodeId, reason) => fallbacksCone.push({ peerNodeId, reason }),
+    })
+
+    await mgrSym.ready()
+    await mgrCone.ready()
+
+    // 1. Zero candidates -> zero-candidates fallback when punch window expires
+    const dummy = generatePeerIdentity()
+    mgrSym.beginPunch({ peerNodeId: dummy.nodeId, peerPublicKeyHex: dummy.publicKeyHex, lanEndpoints: [] })
+    clockSym.advance(1100)
+    assert.deepEqual(fallbacksSym.splice(0), [{ peerNodeId: dummy.nodeId, reason: 'zero-candidates' }])
+
+    // 2. Symmetric vs Port-Restricted Cone -> packets dropped by NAT -> hello-timeout
+    mgrSym.beginPunch({
+      peerNodeId: idCone.nodeId,
+      peerPublicKeyHex: idCone.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: probeCone.reflexiveEndpoint,
+    })
+    mgrCone.beginPunch({
+      peerNodeId: idSym.nodeId,
+      peerPublicKeyHex: idSym.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: probeSym.reflexiveEndpoint,
+    })
+    for (let i = 0; i < 12; i++) {
+      await sleep(15)
+      clockSym.advance(100)
+      clockCone.advance(100)
+    }
+    assert.ok(natCone.stats.inboundDropped > 0, 'port-restricted NAT dropped mismatched symmetric source port')
+    assert.ok(
+      fallbacksSym.some((f) => f.peerNodeId === idCone.nodeId && f.reason === 'hello-timeout'),
+      'symmetric side reports hello-timeout',
+    )
+    assert.ok(
+      fallbacksCone.some((f) => f.peerNodeId === idSym.nodeId && f.reason === 'hello-timeout'),
+      'cone side reports hello-timeout',
+    )
+  } finally {
+    mgrSym?.close()
+    mgrCone?.close()
+    try { sockSym.close() } catch {}
+    try { sockCone.close() } catch {}
+    await natSym.close()
+    await natCone.close()
+    await stun.close()
+  }
+
+  // 3. ack-timeout: peer sends a valid signed HELLO (so local marks receivedHello=true)
+  //    but drops ACK packets so handshake never completes before the 1000ms window expires.
+  const idLocal = generatePeerIdentity()
+  const idRemote = generatePeerIdentity()
+  const clockLocal = manualClock()
+  const fallbacksLocal = []
+  const remoteSock = dgram.createSocket('udp4')
+  await new Promise((r) => remoteSock.bind(0, '127.0.0.1', r))
+  const remotePort = remoteSock.address().port
+  const localSock = dgram.createSocket('udp4')
+  await new Promise((r) => localSock.bind(0, '127.0.0.1', r))
+  const localPort = localSock.address().port
+  let mgrLocal
+  try {
+    mgrLocal = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: idLocal,
+      socket: localSock,
+      clock: clockLocal,
+      interfaces: () => ({}),
+      onPunchFallback: (peerNodeId, reason) => fallbacksLocal.push({ peerNodeId, reason }),
+    })
+    await mgrLocal.ready()
+    const eph = generateEphemeralX25519()
+    const hello = buildPeerHandshakeEnvelope({
+      kind: 'hello',
+      networkId: NET_ID,
+      identity: idRemote,
+      selfEphPubHex: eph.publicKeyHex,
+      peerNodeId: idLocal.nodeId,
+      peerEphPubHex: null,
+      nonce: randomBytes(8).toString('hex'),
+      timestamp: Date.now(),
+    })
+    mgrLocal.beginPunch({
+      peerNodeId: idRemote.nodeId,
+      peerPublicKeyHex: idRemote.publicKeyHex,
+      lanEndpoints: [`127.0.0.1:${remotePort}`],
+    })
+    remoteSock.send(hello, localPort, '127.0.0.1')
+    await sleep(30)
+    clockLocal.advance(1100)
+    assert.ok(
+      fallbacksLocal.some((f) => f.peerNodeId === idRemote.nodeId && f.reason === 'ack-timeout'),
+      'receiving HELLO without completing ACK reports ack-timeout',
+    )
+  } finally {
+    mgrLocal?.close()
+    try { localSock.close() } catch {}
+    remoteSock.close()
+  }
+})
+
+test('SimulatedNat: mid-session NAT mapping expiry with external port rebind triggers direct-lost and recovers via re-punch', async () => {
+  const stun = await startFakeStun()
+  const natA = new SimulatedNat({ type: 'port-restricted-cone' })
+  const natB = new SimulatedNat({ type: 'port-restricted-cone' })
+  const sockA = await natA.createClientSocket('rebind-a')
+  const sockB = await natB.createClientSocket('rebind-b')
+  const idA = generatePeerIdentity()
+  const idB = generatePeerIdentity()
+  const clockA = manualClock()
+  const clockB = manualClock()
+  let mgrA
+  let mgrB
+  try {
+    const probeA1 = await probeStunNatType({
+      primaryHost: '127.0.0.1',
+      primaryPort: stun.port,
+      networkId: NET_ID,
+      identity: idA,
+      timeoutMs: 500,
+      socket: sockA,
+    })
+    const probeB1 = await probeStunNatType({
+      primaryHost: '127.0.0.1',
+      primaryPort: stun.port,
+      networkId: NET_ID,
+      identity: idB,
+      timeoutMs: 500,
+      socket: sockB,
+    })
+
+    let readyCountA = 0
+    let readyCountB = 0
+    let readyA = defer()
+    let readyB = defer()
+    const lostA = []
+    const lostB = []
+    const unansweredA = []
+
+    mgrA = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: idA,
+      socket: sockA,
+      clock: clockA,
+      interfaces: () => ({}),
+      onDirectReady: (info) => { readyCountA += 1; readyA.resolve(info) },
+      onDirectLost: (peerId) => lostA.push(peerId),
+      onPingUnanswered: (peerId, count) => unansweredA.push({ peerId, count }),
+    })
+    mgrB = new PeerPunchManager({
+      networkId: NET_ID,
+      identity: idB,
+      socket: sockB,
+      clock: clockB,
+      interfaces: () => ({}),
+      onDirectReady: (info) => { readyCountB += 1; readyB.resolve(info) },
+      onDirectLost: (peerId) => lostB.push(peerId),
+    })
+
+    await mgrA.ready()
+    await mgrB.ready()
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: probeB1.reflexiveEndpoint,
+    })
+    mgrB.beginPunch({
+      peerNodeId: idA.nodeId,
+      peerPublicKeyHex: idA.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: probeA1.reflexiveEndpoint,
+    })
+    let established = false
+    const p1 = Promise.all([readyA.promise, readyB.promise]).then((r) => { established = true; return r })
+    for (let i = 0; i < 8 && !established; i++) {
+      await sleep(20)
+      clockA.advance(100)
+      clockB.advance(100)
+    }
+    await withTimeout(p1, 1500, 'initial direct punch')
+
+    // Expire NAT A's mapping mid-session -> old external port closes, new packets bind a fresh port
+    // which NAT B (port-restricted-cone) drops because it only allowed A's old external port.
+    await natA.expireMappings()
+    assert.equal(natA.stats.rebinds, 1)
+
+    for (let i = 0; i < 5; i++) {
+      clockA.advance(5000)
+      clockB.advance(5000)
+      await sleep(15)
+    }
+    assert.ok(unansweredA.length >= 1, 'unanswered keepalive pings observed after NAT rebind')
+    assert.ok(lostA.includes(idB.nodeId), 'node A detected direct-lost after NAT mapping expiry')
+    assert.ok(lostB.includes(idA.nodeId), 'node B detected direct-lost after NAT mapping expiry')
+
+    // Re-probe STUN to learn A's new external port and re-punch
+    const probeA2 = await probeStunNatType({
+      primaryHost: '127.0.0.1',
+      primaryPort: stun.port,
+      networkId: NET_ID,
+      identity: idA,
+      timeoutMs: 500,
+      socket: sockA,
+    })
+    assert.ok(probeA2.reflexiveEndpoint)
+    assert.notEqual(probeA2.reflexiveEndpoint, probeA1.reflexiveEndpoint, 'NAT rebind allocated a new external port')
+
+    readyA = defer()
+    readyB = defer()
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: probeB1.reflexiveEndpoint,
+    })
+    mgrB.beginPunch({
+      peerNodeId: idA.nodeId,
+      peerPublicKeyHex: idA.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: probeA2.reflexiveEndpoint,
+    })
+    let recovered = false
+    const p2 = Promise.all([readyA.promise, readyB.promise]).then((r) => { recovered = true; return r })
+    for (let i = 0; i < 8 && !recovered; i++) {
+      await sleep(20)
+      clockA.advance(100)
+      clockB.advance(100)
+    }
+    await withTimeout(p2, 1500, 're-punch recovery after NAT rebind')
+    assert.equal(readyCountA, 2)
+    assert.equal(readyCountB, 2)
+  } finally {
+    mgrA?.close()
+    mgrB?.close()
+    try { sockA.close() } catch {}
+    try { sockB.close() } catch {}
+    await natA.close()
+    await natB.close()
+    await stun.close()
+  }
 })

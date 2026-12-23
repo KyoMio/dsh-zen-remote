@@ -45,6 +45,7 @@ export interface NatObservation {
   reflexiveIp: string;
   reflexivePort: number;
   serverPortRole: ServerPortRole;
+  portDelta?: number;
   generation?: number;
 }
 
@@ -481,8 +482,11 @@ export class UdpStunService {
     }
 
     const natType = this.comparePair(networkId, nodeId, primary, alt);
+    const portDelta = primary.ip === alt.ip && primary.port !== alt.port
+      ? alt.port - primary.port
+      : undefined;
     // 反射端点一律取主口观察（NAT 分类才比较主辅结果）
-    this.publish(networkId, nodeId, natType, primary.ip, primary.port, role, generation);
+    this.publish(networkId, nodeId, natType, primary.ip, primary.port, role, generation, portDelta);
   }
 
   /** 主辅两次反射比对判定 NAT 类型（判定口径不变） */
@@ -506,6 +510,7 @@ export class UdpStunService {
     port: number,
     role: ServerPortRole,
     generation?: number,
+    portDelta?: number,
   ): void {
     try {
       this.options.onNatDetected({
@@ -515,6 +520,7 @@ export class UdpStunService {
         reflexiveIp: ip,
         reflexivePort: port,
         serverPortRole: role,
+        ...(portDelta === undefined ? {} : { portDelta }),
         ...(generation === undefined ? {} : { generation }),
       });
     } catch {

@@ -4238,279 +4238,282 @@ test('welcome with two peers reads networkInterfaces once when the first read fa
   assert.deepEqual(uncaught, [])
 })
 
-const { SimulatedNat } = require('./helpers/simulated-nat.cjs')
-
-test('stage diagnostics: stun_probe_failed, punch_zero_candidates, punch_symmetric_mismatch, peer natType, and punchCounters', async (t) => {
+test('PeerEngine parses peer natType and portDelta from welcome, peer-joined, and punch-coordinate and forwards them to punch', async (t) => {
   const gateway = await startFakeWsGateway({ challenge: true })
-  const peerZero = generatePeerIdentity()
-  const peerSym = generatePeerIdentity()
-  const telemetry = []
+  const peerWelcome = generatePeerIdentity()
+  const peerJoined = generatePeerIdentity()
+  const sentPorts = []
 
-  // Local UDP STUN servers: initially silent (triggers stun_probe_failed), then return differing ports (symmetric)
-  let stunRespond = false
-  const stunPrimary = dgram.createSocket('udp4')
-  const stunAlt = dgram.createSocket('udp4')
-  await Promise.all([
-    new Promise((r) => stunPrimary.bind(0, '127.0.0.1', r)),
-    new Promise((r) => stunAlt.bind(0, '127.0.0.1', r)),
-  ])
-  t.after(() => { try { stunPrimary.close() } catch {} })
-  t.after(() => { try { stunAlt.close() } catch {} })
-
-  const replyStun = (sock, portOffset) => (msg, rinfo) => {
-    if (!stunRespond) return
-    let parsed
-    try { parsed = JSON.parse(msg.toString('utf8')) } catch { return }
-    if (parsed.type !== 'stun-probe') return
-    const reply = Buffer.from(JSON.stringify({
-      type: 'stun-reply',
-      nonce: parsed.nonce,
-      reflexiveIp: '203.0.113.9',
-      reflexivePort: rinfo.port + portOffset,
-      natType: 'unknown',
-    }))
-    sock.send(reply, rinfo.port, rinfo.address)
+  const spySocket = dgram.createSocket('udp4')
+  await new Promise((resolve) => spySocket.bind(0, '127.0.0.1', resolve))
+  const origSend = spySocket.send.bind(spySocket)
+  spySocket.send = (buf, port, host, ...rest) => {
+    sentPorts.push({ host, port })
+    return origSend(buf, port, host, ...rest)
   }
-  stunPrimary.on('message', replyStun(stunPrimary, 0))
-  stunAlt.on('message', replyStun(stunAlt, 100))
 
   gateway.welcome = authorizedWelcome({
     peers: [
       {
-        nodeId: peerZero.nodeId,
-        publicKeyHex: peerZero.publicKeyHex,
-        name: 'zero-cand-peer',
+        nodeId: peerWelcome.nodeId,
+        publicKeyHex: peerWelcome.publicKeyHex,
+        name: 'sym-welcome',
         lanEndpoints: [],
-        reflexiveEndpoint: null,
-        natType: 'unknown',
-        connSeq: 1,
-      },
-      {
-        nodeId: peerSym.nodeId,
-        publicKeyHex: peerSym.publicKeyHex,
-        name: 'sym-peer',
-        lanEndpoints: [],
-        reflexiveEndpoint: '198.51.100.44:55555',
+        reflexiveEndpoint: '127.0.0.1:41000',
         natType: 'symmetric',
+        portDelta: 3,
         connSeq: 1,
       },
     ],
   })
 
-  const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-diag-')), 'state.json')
-  t.after(() => fs.rmSync(path.dirname(stateFile), { recursive: true, force: true }))
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-nat-stride-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const stateFile = path.join(home, 'zen-remote-state.json')
   const identity = ensurePeerIdentity(stateFile)
-  const pool = fakePool()
+  writePeerNetwork(stateFile, {
+    gatewayWsUrl: `ws://127.0.0.1:${gateway.port}`,
+    gatewayHttpOrigin: `http://127.0.0.1:${gateway.port}`,
+    networkId: randomHex(8),
+    joinedAt: 1,
+  })
   const engine = createPeerEngine({
     stateFile,
     identity,
-    relayPool: pool,
-    relayHandler: () => undefined,
-    relaySecret: () => 'secret',
-    serverName: () => 'diag-node',
-    networkInterfaces: () => ({}),
-    onTelemetryError: (ev) => telemetry.push(ev.errorCode),
-    stunProbeTimeoutMs: 400,
-    udpProbe: { primaryPort: stunPrimary.address().port, altPort: stunAlt.address().port },
-  })
-  t.after(() => engine.stop())
-  t.after(() => gateway.close())
-
-  const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
-  assert.equal(joined.ok, true)
-  await waitFor(() => engine.status().gatewayState === 'authorized', 'authorized')
-  await waitFor(() => telemetry.includes('stun_probe_failed'), 'stun_probe_failed emitted', 4000)
-  await waitFor(() => telemetry.includes('punch_zero_candidates'), 'punch_zero_candidates emitted', 4000)
-
-  const st1 = engine.status()
-  assert.equal(st1.stunProbeStatus, 'timeout')
-  assert.equal(typeof st1.stunProbeLatencyMs, 'number')
-  assert.ok(st1.punchCounters.stunFailures >= 1)
-  assert.ok(st1.punchCounters.zeroCandidatePunches >= 1)
-  const pZero = st1.peers.find((p) => p.nodeId === peerZero.nodeId)
-  const pSym = st1.peers.find((p) => p.nodeId === peerSym.nodeId)
-  assert.equal(pZero?.natType, 'unknown')
-  assert.equal(pSym?.natType, 'symmetric')
-
-  // Enable STUN replies with differing ports -> a fresh engine classifies local natType as 'symmetric',
-  // and coordinating with symmetric peer emits punch_symmetric_mismatch.
-  stunRespond = true
-  engine.stop()
-  const stateFile2 = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-diag2-')), 'state.json')
-  t.after(() => fs.rmSync(path.dirname(stateFile2), { recursive: true, force: true }))
-  const identity2 = ensurePeerIdentity(stateFile2)
-  const telemetry2 = []
-  const engine2 = createPeerEngine({
-    stateFile: stateFile2,
-    identity: identity2,
     relayPool: fakePool(),
     relayHandler: () => undefined,
-    relaySecret: () => 'secret',
-    serverName: () => 'diag-node-2',
-    networkInterfaces: () => ({}),
-    onTelemetryError: (ev) => telemetry2.push(ev.errorCode),
-    stunProbeTimeoutMs: 400,
-    udpProbe: { primaryPort: stunPrimary.address().port, altPort: stunAlt.address().port },
+    relaySecret: () => 'test',
+    serverName: () => 'nat-stride-node',
+    udpSocket: spySocket,
+    udpProbe: null,
+    log: () => {},
   })
-  t.after(() => engine2.stop())
+  t.after(async () => {
+    engine.stop()
+    try { spySocket.close() } catch {}
+    await gateway.close()
+  })
+  engine.resumeFromState()
 
-  const joined2 = await engine2.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
-  assert.equal(joined2.ok, true)
-  await waitFor(() => engine2.status().natType === 'symmetric', 'local natType updated to symmetric', 4000)
+  await waitFor(
+    () => engine.status().gatewayState === 'authorized' && engine.status().peers.length === 1,
+    'authorized with welcome symmetric peer',
+  )
+
+  // Local NAT transitions to cone via nat-updated -> triggers predicted spray for welcome peer (stride +3)
+  sentPorts.length = 0
+  gateway.send({ type: 'nat-updated', natType: 'cone' })
+  await waitFor(
+    () => sentPorts.some((p) => p.host === '127.0.0.1' && p.port === 41015),
+    'welcome symmetric peer receives a stride-exclusive (+15) HELLO outside the legacy +1 range',
+  )
+
+  // peer-joined with symmetric + portDelta=4 -> immediately sprays stride +4
+  sentPorts.length = 0
+  gateway.send({
+    type: 'peer-joined',
+    nodeId: peerJoined.nodeId,
+    publicKeyHex: peerJoined.publicKeyHex,
+    name: 'sym-joined',
+    lanEndpoints: [],
+    reflexiveEndpoint: '127.0.0.1:42000',
+    natType: 'symmetric',
+    portDelta: 4,
+    connSeq: 2,
+  })
+  await waitFor(
+    () => sentPorts.some((p) => p.host === '127.0.0.1' && p.port === 42016),
+    'peer-joined symmetric peer receives a stride-exclusive (+16) HELLO outside the legacy +1 range',
+  )
+
+  // punch-coordinate updates portDelta to +5 on same reflexiveEndpoint -> sprays stride +5
+  sentPorts.length = 0
   gateway.send({
     type: 'punch-coordinate',
-    peerNodeId: peerSym.nodeId,
-    natType: 'symmetric',
+    peerNodeId: peerJoined.nodeId,
+    publicKeyHex: peerJoined.publicKeyHex,
     lanEndpoints: [],
-    reflexiveEndpoint: '198.51.100.44:55555',
+    reflexiveEndpoint: '127.0.0.1:42000',
+    natType: 'symmetric',
+    portDelta: 5,
+    connSeq: 2,
   })
-  await waitFor(() => telemetry2.includes('punch_symmetric_mismatch'), 'punch_symmetric_mismatch emitted', 4000)
-  const st2 = engine2.status()
-  assert.equal(st2.stunProbeStatus, 'ok')
-  assert.ok(st2.punchCounters.symmetricMismatches >= 1)
+  await waitFor(
+    () => sentPorts.some((p) => p.host === '127.0.0.1' && p.port === 42025),
+    'punch-coordinate updated portDelta triggers the new stride-exclusive (+25) HELLO',
+  )
 })
 
-test('stage diagnostics: SimulatedNat rebind emits udp_keepalive_timeout (not ws_keepalive_timeout), direct_demoted_path_lost, direct_lost, and preserves lastDirectDemoteReason', async (t) => {
-  const gateway = await startFakeWsGateway({ challenge: true })
-  const stunSock = dgram.createSocket('udp4')
-  await new Promise((r) => stunSock.bind(0, '127.0.0.1', r))
-  t.after(() => { try { stunSock.close() } catch {} })
-  stunSock.on('message', (msg, rinfo) => {
-    let parsed
-    try { parsed = JSON.parse(msg.toString('utf8')) } catch { return }
-    if (parsed.type !== 'stun-probe') return
-    stunSock.send(Buffer.from(JSON.stringify({
-      type: 'stun-reply',
-      nonce: parsed.nonce,
-      reflexiveIp: rinfo.address,
-      reflexivePort: rinfo.port,
-      natType: 'unknown',
-    })), rinfo.port, rinfo.address)
-  })
-
-  const natA = new SimulatedNat({ type: 'port-restricted-cone' })
-  const natB = new SimulatedNat({ type: 'port-restricted-cone' })
-  const sockA = await natA.createClientSocket('engine-a')
-  const sockB = await natB.createClientSocket('peer-b')
-  t.after(async () => {
-    try { sockA.close() } catch {}
-    try { sockB.close() } catch {}
-    await natA.close()
-    await natB.close()
-  })
-
-  const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-keepalive-')), 'state.json')
-  t.after(() => fs.rmSync(path.dirname(stateFile), { recursive: true, force: true }))
-  const identityA = ensurePeerIdentity(stateFile)
-  const identityB = generatePeerIdentity()
-  const clockA = manualClock()
-  const clockB = manualClock()
-  const telemetry = []
-
-  // Discover B's NAT external endpoint via STUN first
-  const { probeStunNatType } = require('../lib/peer/punch.js')
-  const probeB = await probeStunNatType({
-    primaryHost: '127.0.0.1',
-    primaryPort: stunSock.address().port,
-    networkId: NET_ID,
-    identity: identityB,
-    timeoutMs: 500,
-    socket: sockB,
-  })
-  assert.ok(probeB.reflexiveEndpoint)
-
-  const mgrB = new PeerPunchManager({
-    networkId: NET_ID,
-    identity: identityB,
-    socket: sockB,
-    clock: clockB,
-    interfaces: () => ({}),
-    keepAliveMs: KEEPALIVE_MS,
-    keepAliveLostFrames: 3,
-    reprobeIntervalMs: 60_000,
-  })
-  await mgrB.ready()
-  t.after(() => mgrB.close())
-
-  gateway.welcome = authorizedWelcome({
-    peerDirectMaxRttMs: 0,
-    peers: [
-      {
-        nodeId: identityB.nodeId,
-        publicKeyHex: identityB.publicKeyHex,
-        name: 'direct-peer',
-        lanEndpoints: [],
-        reflexiveEndpoint: probeB.reflexiveEndpoint,
-        natType: 'cone',
-        connSeq: 1,
-      },
-    ],
-  })
-
-  const engine = createPeerEngine({
-    stateFile,
-    identity: identityA,
-    relayPool: fakePool(),
-    relayHandler: () => undefined,
-    relaySecret: () => 'secret',
-    serverName: () => 'keepalive-node',
-    networkInterfaces: () => ({}),
-    onTelemetryError: (ev) => telemetry.push(ev.errorCode),
-    udpSocket: sockA,
-    clock: clockA,
-    directMaxRttMs: () => 0,
-    udpProbe: { primaryPort: stunSock.address().port },
-    punch: {
-      keepAliveMs: KEEPALIVE_MS,
-      keepAliveLostFrames: 3,
-      pingRetryDelayMs: 1000,
-      reprobeIntervalMs: 60_000,
-    },
-  })
-  t.after(() => engine.stop())
-  t.after(() => gateway.close())
-
-  const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
-  assert.equal(joined.ok, true)
-  await waitFor(() => engine.status().gatewayState === 'authorized' && natA.externalEndpoints().length > 0, 'authorized with STUN')
-
-  // B starts punching A's NAT external endpoint
-  mgrB.beginPunch({
-    peerNodeId: identityA.nodeId,
-    peerPublicKeyHex: identityA.publicKeyHex,
+test('r-156 MF-1: same-connection welcome forceRelay=true tears down active prediction spray', async (t) => {
+  const peer = generatePeerIdentity()
+  const peerEntry = {
+    nodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    name: 'sym',
     lanEndpoints: [],
-    reflexiveEndpoint: natA.externalEndpoints()[0],
+    reflexiveEndpoint: '127.0.0.1:41000',
+    natType: 'symmetric',
+    portDelta: 3,
+    connSeq: 1,
+  }
+  const env = await startStrideSpyEngine(t, authorizedWelcome({ peers: [peerEntry] }))
+  env.gateway.send({ type: 'nat-updated', natType: 'cone' })
+  await waitFor(() => env.sentPorts.some((entry) => entry.port === 41015), 'prediction spray active before forceRelay')
+
+  env.gateway.send({
+    type: 'welcome',
+    status: 'authorized',
+    maxPeers: 8,
+    forceRelay: true,
+    peers: [{ ...peerEntry, reflexiveEndpoint: null, portDelta: null }],
   })
-  for (let i = 0; i < 12; i++) {
-    const p = engine.status().peers[0]?.path
-    if (p === 'p2p' || p === 'lan') break
-    await sleep(20)
-    clockA.advance(100)
-    clockB.advance(100)
+  await waitFor(() => env.engine.status().forceRelay === true, 'same-connection welcome applied forceRelay')
+  const quietFrom = env.sentPorts.length
+  env.clock.advance(20_000)
+  assert.equal(env.sentPorts.length, quietFrom, 'no UDP HELLOs fire across the punch window or reprobe interval')
+  assert.equal(env.engine.status().peers[0]?.path, 'relay')
+})
+
+test('r-156 MF-2: symmetric portDelta:null disables prediction while an omitted legacy stride keeps the +1 fallback', async (t) => {
+  for (const explicitNull of [true, false]) {
+    const peer = generatePeerIdentity()
+    const peerEntry = {
+      nodeId: peer.nodeId,
+      publicKeyHex: peer.publicKeyHex,
+      name: 'sym',
+      lanEndpoints: [],
+      reflexiveEndpoint: '127.0.0.1:41000',
+      natType: 'symmetric',
+      connSeq: 1,
+      ...(explicitNull ? { portDelta: null } : {}),
+    }
+    const env = await startStrideSpyEngine(t, authorizedWelcome({ peers: [peerEntry] }))
+    const beforeCone = env.sentPorts.length
+    env.gateway.send({ type: 'nat-updated', natType: 'cone' })
+    await waitFor(() => env.engine.status().natType === 'cone', `local cone applied (explicit null: ${String(explicitNull)})`)
+
+    if (explicitNull) {
+      assert.equal(env.sentPorts.length, beforeCone, 'explicit null adds no predicted HELLOs immediately')
+      env.clock.advance(100)
+      const ports = [...new Set(env.sentPorts.slice(beforeCone).map((entry) => entry.port))]
+      assert.deepEqual(ports, [41000], 'explicit null probes only the exact reflexive endpoint')
+    } else {
+      const ports = new Set(env.sentPorts.slice(beforeCone).map((entry) => entry.port))
+      for (let step = 1; step <= 12; step += 1) {
+        assert.ok(ports.has(41000 + step), `legacy omission keeps sequential +${step} prediction`)
+      }
+      for (const port of [40999, 40998, 40997, 40996]) {
+        assert.ok(ports.has(port), `legacy omission keeps reverse prediction ${port}`)
+      }
+      assert.equal(ports.has(41013), false, 'legacy fallback stops at the 12-forward-port bound')
+    }
   }
-  await waitFor(() => {
-    const p = engine.status().peers[0]?.path
-    return p === 'p2p' || p === 'lan'
-  }, 'direct path established through SimulatedNat')
+})
 
-  // Expire NAT A's mapping mid-session -> keepalive pings go unanswered
-  await natA.expireMappings()
-  for (let i = 0; i < 6; i++) {
-    clockA.advance(KEEPALIVE_MS)
-    await sleep(15)
-  }
+test('r-156 MF-5: stride updates stop probing obsolete targets and explicit null suppresses prediction', async (t) => {
+  const peer = generatePeerIdentity()
+  const env = await startStrideSpyEngine(t, authorizedWelcome({
+    peers: [{
+      nodeId: peer.nodeId,
+      publicKeyHex: peer.publicKeyHex,
+      name: 'sym',
+      lanEndpoints: [],
+      reflexiveEndpoint: '127.0.0.1:42000',
+      natType: 'symmetric',
+      portDelta: 4,
+      connSeq: 1,
+    }],
+  }))
+  env.gateway.send({ type: 'nat-updated', natType: 'cone' })
+  await waitFor(() => env.sentPorts.some((entry) => entry.port === 42016), 'initial +4 spray')
 
-  assert.ok(telemetry.includes('udp_keepalive_timeout'), 'emits udp_keepalive_timeout')
-  assert.ok(!telemetry.includes('ws_keepalive_timeout'), 'must not emit ws_keepalive_timeout for UDP keepalive')
-  assert.ok(telemetry.includes('direct_demoted_path_lost'), 'emits direct_demoted_path_lost')
-  assert.ok(telemetry.includes('direct_lost'), 'emits direct_lost')
+  const beforeUpdate = env.sentPorts.length
+  const beforeUpdateLogs = env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: '127.0.0.1:42000',
+    natType: 'symmetric',
+    portDelta: 5,
+    connSeq: 1,
+  })
+  await waitFor(
+    () => env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length > beforeUpdateLogs,
+    'updated +5 stride applied',
+  )
+  env.clock.advance(100)
+  await waitFor(
+    () => env.sentPorts.slice(beforeUpdate).some((entry) => entry.port === 42025),
+    'updated +5 spray',
+  )
+  const beforeNextRound = env.sentPorts.length
+  env.clock.advance(100)
+  const roundPorts = env.sentPorts.slice(beforeNextRound).map((entry) => entry.port)
+  assert.equal(roundPorts.includes(42016), false, 'the obsolete +4 target is never probed after the stride update')
+  assert.ok(roundPorts.includes(42025), 'the next round sends the current +5 target list')
 
-  const stLost = engine.status()
-  assert.equal(stLost.peers[0].directDemoted, false)
-  assert.equal(stLost.peers[0].directDemoteReason, null)
-  assert.equal(stLost.peers[0].lastDirectDemoteReason, 'path-lost')
-  assert.ok(stLost.punchCounters.directDemotions.pathLost >= 1)
-  assert.ok(stLost.punchCounters.directLost >= 1)
+  const beforeNull = env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: '127.0.0.1:42000',
+    natType: 'symmetric',
+    portDelta: null,
+    connSeq: 1,
+  })
+  await waitFor(
+    () => env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length > beforeNull,
+    'explicit null stride applied',
+  )
+  const beforeNullRound = env.sentPorts.length
+  env.clock.advance(100)
+  const nullPorts = [...new Set(env.sentPorts.slice(beforeNullRound).map((entry) => entry.port))]
+  assert.deepEqual(nullPorts, [42000], 'explicit null suppresses every predicted port')
+
+  const beforeRearmLogs = env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: '127.0.0.1:42000',
+    natType: 'symmetric',
+    portDelta: 5,
+    connSeq: 1,
+  })
+  await waitFor(
+    () => env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length > beforeRearmLogs,
+    'symmetric +5 stride re-applied',
+  )
+  env.clock.advance(100)
+  await waitFor(
+    () => env.sentPorts.some((entry) => entry.port === 42025),
+    're-applied +5 spray',
+  )
+
+  const beforeConeLogs = env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: '127.0.0.1:42000',
+    natType: 'cone',
+    portDelta: 5,
+    connSeq: 1,
+  })
+  await waitFor(
+    () => env.logs.filter((line) => line.includes(`beginPunch(${peer.nodeId})`)).length > beforeConeLogs,
+    'non-symmetric reclassification applied',
+  )
+  const beforeConeRound = env.sentPorts.length
+  env.clock.advance(100)
+  const conePorts = [...new Set(env.sentPorts.slice(beforeConeRound).map((entry) => entry.port))]
+  assert.deepEqual(conePorts, [42000], 'non-symmetric natType clears a stale stride')
 })
 
 test('PeerEngine delegates UDP socket ownership to PeerPunchManager, recovers on fatal error, re-runs STUN on new socket, and re-punches eligible peers', async (t) => {
@@ -5690,6 +5693,56 @@ test('delayed STUN (>500ms) WAN simulation: symmetric punch-coordinate with star
   assert.equal(logsB.some((l) => l.includes('punch fallback')), false, 'B completed direct UDP without fallback')
 })
 
+async function startStrideSpyEngine(t, welcome) {
+  const gateway = await startFakeWsGateway({ challenge: true })
+  gateway.welcome = welcome
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-stride-spy-'))
+  const stateFile = path.join(home, 'zen-remote-state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  writePeerNetwork(stateFile, {
+    gatewayWsUrl: `ws://127.0.0.1:${gateway.port}`,
+    gatewayHttpOrigin: `http://127.0.0.1:${gateway.port}`,
+    networkId: randomHex(8),
+    joinedAt: 1,
+  })
+  const clock = manualClock()
+  const logs = []
+  const sentPorts = []
+  const spySocket = dgram.createSocket('udp4')
+  await new Promise((resolve, reject) => {
+    spySocket.once('error', reject)
+    spySocket.bind(0, '127.0.0.1', resolve)
+  })
+  const origSend = spySocket.send.bind(spySocket)
+  spySocket.send = (buf, port, host, ...rest) => {
+    sentPorts.push({ at: clock.now(), host, port })
+    return origSend(buf, port, host, ...rest)
+  }
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'test',
+    serverName: () => 'stride-spy-node',
+    udpSocket: spySocket,
+    udpProbe: null,
+    clock,
+    wsReconnectBaseMs: 60_000,
+    punch: { punchIntervalMs: 100, punchRounds: 10, punchWindowMs: 1_000 },
+    log: (line) => logs.push(line),
+  })
+  t.after(async () => {
+    engine.stop()
+    try { spySocket.close() } catch {}
+    await gateway.close()
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+  engine.resumeFromState()
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'stride spy engine authorized')
+  return { gateway, engine, clock, logs, sentPorts }
+}
+
 async function startManualClockEngine(t, options = {}) {
   const clock = manualClock()
   const gateway = await startFakeWsGateway({ challenge: true })
@@ -6745,4 +6798,279 @@ test('MF-5: same-connection forceRelay welcome cancels an in-flight idle STUN re
     settledLogsBefore,
     'cancelled probe logs no result',
   )
+})
+
+const { SimulatedNat } = require('./helpers/simulated-nat.cjs')
+
+test('stage diagnostics: stun_probe_failed, punch_zero_candidates, punch_symmetric_mismatch, peer natType, and punchCounters', async (t) => {
+  const gateway = await startFakeWsGateway({ challenge: true })
+  const peerZero = generatePeerIdentity()
+  const peerSym = generatePeerIdentity()
+  const telemetry = []
+
+  // Local UDP STUN servers: initially silent (triggers stun_probe_failed), then return differing ports (symmetric)
+  let stunRespond = false
+  const stunPrimary = dgram.createSocket('udp4')
+  const stunAlt = dgram.createSocket('udp4')
+  await Promise.all([
+    new Promise((r) => stunPrimary.bind(0, '127.0.0.1', r)),
+    new Promise((r) => stunAlt.bind(0, '127.0.0.1', r)),
+  ])
+  t.after(() => { try { stunPrimary.close() } catch {} })
+  t.after(() => { try { stunAlt.close() } catch {} })
+
+  const replyStun = (sock, portOffset) => (msg, rinfo) => {
+    if (!stunRespond) return
+    let parsed
+    try { parsed = JSON.parse(msg.toString('utf8')) } catch { return }
+    if (parsed.type !== 'stun-probe') return
+    const reply = Buffer.from(JSON.stringify({
+      type: 'stun-reply',
+      nonce: parsed.nonce,
+      reflexiveIp: '203.0.113.9',
+      reflexivePort: rinfo.port + portOffset,
+      natType: 'unknown',
+    }))
+    sock.send(reply, rinfo.port, rinfo.address)
+  }
+  stunPrimary.on('message', replyStun(stunPrimary, 0))
+  stunAlt.on('message', replyStun(stunAlt, 100))
+
+  gateway.welcome = authorizedWelcome({
+    peers: [
+      {
+        nodeId: peerZero.nodeId,
+        publicKeyHex: peerZero.publicKeyHex,
+        name: 'zero-cand-peer',
+        lanEndpoints: [],
+        reflexiveEndpoint: null,
+        natType: 'unknown',
+        connSeq: 1,
+      },
+      {
+        nodeId: peerSym.nodeId,
+        publicKeyHex: peerSym.publicKeyHex,
+        name: 'sym-peer',
+        lanEndpoints: [],
+        reflexiveEndpoint: '198.51.100.44:55555',
+        natType: 'symmetric',
+        connSeq: 1,
+      },
+    ],
+  })
+
+  const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-diag-')), 'state.json')
+  t.after(() => fs.rmSync(path.dirname(stateFile), { recursive: true, force: true }))
+  const identity = ensurePeerIdentity(stateFile)
+  const pool = fakePool()
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: pool,
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'diag-node',
+    networkInterfaces: () => ({}),
+    onTelemetryError: (ev) => telemetry.push(ev.errorCode),
+    stunProbeTimeoutMs: 400,
+    udpProbe: { primaryPort: stunPrimary.address().port, altPort: stunAlt.address().port },
+  })
+  t.after(() => engine.stop())
+  t.after(() => gateway.close())
+
+  const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  assert.equal(joined.ok, true)
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'authorized')
+  await waitFor(() => telemetry.includes('stun_probe_failed'), 'stun_probe_failed emitted', 4000)
+  await waitFor(() => telemetry.includes('punch_zero_candidates'), 'punch_zero_candidates emitted', 4000)
+
+  const st1 = engine.status()
+  assert.equal(st1.stunProbeStatus, 'timeout')
+  assert.equal(typeof st1.stunProbeLatencyMs, 'number')
+  assert.ok(st1.punchCounters.stunFailures >= 1)
+  assert.ok(st1.punchCounters.zeroCandidatePunches >= 1)
+  const pZero = st1.peers.find((p) => p.nodeId === peerZero.nodeId)
+  const pSym = st1.peers.find((p) => p.nodeId === peerSym.nodeId)
+  assert.equal(pZero?.natType, 'unknown')
+  assert.equal(pSym?.natType, 'symmetric')
+
+  // Enable STUN replies with differing ports -> a fresh engine classifies local natType as 'symmetric',
+  // and coordinating with symmetric peer emits punch_symmetric_mismatch.
+  stunRespond = true
+  engine.stop()
+  const stateFile2 = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-diag2-')), 'state.json')
+  t.after(() => fs.rmSync(path.dirname(stateFile2), { recursive: true, force: true }))
+  const identity2 = ensurePeerIdentity(stateFile2)
+  const telemetry2 = []
+  const engine2 = createPeerEngine({
+    stateFile: stateFile2,
+    identity: identity2,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'diag-node-2',
+    networkInterfaces: () => ({}),
+    onTelemetryError: (ev) => telemetry2.push(ev.errorCode),
+    stunProbeTimeoutMs: 400,
+    udpProbe: { primaryPort: stunPrimary.address().port, altPort: stunAlt.address().port },
+  })
+  t.after(() => engine2.stop())
+
+  const joined2 = await engine2.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  assert.equal(joined2.ok, true)
+  await waitFor(() => engine2.status().natType === 'symmetric', 'local natType updated to symmetric', 4000)
+  gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peerSym.nodeId,
+    natType: 'symmetric',
+    lanEndpoints: [],
+    reflexiveEndpoint: '198.51.100.44:55555',
+  })
+  await waitFor(() => telemetry2.includes('punch_symmetric_mismatch'), 'punch_symmetric_mismatch emitted', 4000)
+  const st2 = engine2.status()
+  assert.equal(st2.stunProbeStatus, 'ok')
+  assert.ok(st2.punchCounters.symmetricMismatches >= 1)
+})
+
+test('stage diagnostics: SimulatedNat rebind emits udp_keepalive_timeout (not ws_keepalive_timeout), direct_demoted_path_lost, direct_lost, and preserves lastDirectDemoteReason', async (t) => {
+  const gateway = await startFakeWsGateway({ challenge: true })
+  const stunSock = dgram.createSocket('udp4')
+  await new Promise((r) => stunSock.bind(0, '127.0.0.1', r))
+  t.after(() => { try { stunSock.close() } catch {} })
+  stunSock.on('message', (msg, rinfo) => {
+    let parsed
+    try { parsed = JSON.parse(msg.toString('utf8')) } catch { return }
+    if (parsed.type !== 'stun-probe') return
+    stunSock.send(Buffer.from(JSON.stringify({
+      type: 'stun-reply',
+      nonce: parsed.nonce,
+      reflexiveIp: rinfo.address,
+      reflexivePort: rinfo.port,
+      natType: 'unknown',
+    })), rinfo.port, rinfo.address)
+  })
+
+  const natA = new SimulatedNat({ type: 'port-restricted-cone' })
+  const natB = new SimulatedNat({ type: 'port-restricted-cone' })
+  const sockA = await natA.createClientSocket('engine-a')
+  const sockB = await natB.createClientSocket('peer-b')
+  t.after(async () => {
+    try { sockA.close() } catch {}
+    try { sockB.close() } catch {}
+    await natA.close()
+    await natB.close()
+  })
+
+  const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-keepalive-')), 'state.json')
+  t.after(() => fs.rmSync(path.dirname(stateFile), { recursive: true, force: true }))
+  const identityA = ensurePeerIdentity(stateFile)
+  const identityB = generatePeerIdentity()
+  const clockA = manualClock()
+  const clockB = manualClock()
+  const telemetry = []
+
+  // Discover B's NAT external endpoint via STUN first
+  const { probeStunNatType } = require('../lib/peer/punch.js')
+  const probeB = await probeStunNatType({
+    primaryHost: '127.0.0.1',
+    primaryPort: stunSock.address().port,
+    networkId: NET_ID,
+    identity: identityB,
+    timeoutMs: 500,
+    socket: sockB,
+  })
+  assert.ok(probeB.reflexiveEndpoint)
+
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: identityB,
+    socket: sockB,
+    clock: clockB,
+    interfaces: () => ({}),
+    keepAliveMs: KEEPALIVE_MS,
+    keepAliveLostFrames: 3,
+    reprobeIntervalMs: 60_000,
+  })
+  await mgrB.ready()
+  t.after(() => mgrB.close())
+
+  gateway.welcome = authorizedWelcome({
+    peerDirectMaxRttMs: 0,
+    peers: [
+      {
+        nodeId: identityB.nodeId,
+        publicKeyHex: identityB.publicKeyHex,
+        name: 'direct-peer',
+        lanEndpoints: [],
+        reflexiveEndpoint: probeB.reflexiveEndpoint,
+        natType: 'cone',
+        connSeq: 1,
+      },
+    ],
+  })
+
+  const engine = createPeerEngine({
+    stateFile,
+    identity: identityA,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'secret',
+    serverName: () => 'keepalive-node',
+    networkInterfaces: () => ({}),
+    onTelemetryError: (ev) => telemetry.push(ev.errorCode),
+    udpSocket: sockA,
+    clock: clockA,
+    directMaxRttMs: () => 0,
+    udpProbe: { primaryPort: stunSock.address().port },
+    punch: {
+      keepAliveMs: KEEPALIVE_MS,
+      keepAliveLostFrames: 3,
+      pingRetryDelayMs: 1000,
+      reprobeIntervalMs: 60_000,
+    },
+  })
+  t.after(() => engine.stop())
+  t.after(() => gateway.close())
+
+  const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
+  assert.equal(joined.ok, true)
+  await waitFor(() => engine.status().gatewayState === 'authorized' && natA.externalEndpoints().length > 0, 'authorized with STUN')
+
+  // B starts punching A's NAT external endpoint
+  mgrB.beginPunch({
+    peerNodeId: identityA.nodeId,
+    peerPublicKeyHex: identityA.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: natA.externalEndpoints()[0],
+  })
+  for (let i = 0; i < 12; i++) {
+    const p = engine.status().peers[0]?.path
+    if (p === 'p2p' || p === 'lan') break
+    await sleep(20)
+    clockA.advance(100)
+    clockB.advance(100)
+  }
+  await waitFor(() => {
+    const p = engine.status().peers[0]?.path
+    return p === 'p2p' || p === 'lan'
+  }, 'direct path established through SimulatedNat')
+
+  // Expire NAT A's mapping mid-session -> keepalive pings go unanswered
+  await natA.expireMappings()
+  for (let i = 0; i < 6; i++) {
+    clockA.advance(KEEPALIVE_MS)
+    await sleep(15)
+  }
+
+  assert.ok(telemetry.includes('udp_keepalive_timeout'), 'emits udp_keepalive_timeout')
+  assert.ok(!telemetry.includes('ws_keepalive_timeout'), 'must not emit ws_keepalive_timeout for UDP keepalive')
+  assert.ok(telemetry.includes('direct_demoted_path_lost'), 'emits direct_demoted_path_lost')
+  assert.ok(telemetry.includes('direct_lost'), 'emits direct_lost')
+
+  const stLost = engine.status()
+  assert.equal(stLost.peers[0].directDemoted, false)
+  assert.equal(stLost.peers[0].directDemoteReason, null)
+  assert.equal(stLost.peers[0].lastDirectDemoteReason, 'path-lost')
+  assert.ok(stLost.punchCounters.directDemotions.pathLost >= 1)
+  assert.ok(stLost.punchCounters.directLost >= 1)
 })
