@@ -1989,10 +1989,13 @@ test('⑬ self-hosted PWA UI hygiene, Peer/Host UI decoupling, native TLS base-d
 
 // ---------------------------------------------------------------------------
 // ⑭ 共享判定函数单一来源：isPlainObject / isRecord / isLoopbackOrPrivateHostname
-// 只能在各自的共享模块里定义，别处再定义（含同名 const 箭头函数）即失败。
+// / isPwaAuthLost 只能在各自的共享模块里定义，别处再定义（含同名 const 箭头
+// 函数）即失败。
 // 此前 isPlainObject / isRecord 在 src/ 与 gateway-server/ 下有二十来份副本，
 // 其中两份不排除数组；isLoopbackOrPrivateHostname 的 invite.ts 副本漏了
 // IPv6 方括号剥离，与 gateway-server 的两份分叉。
+// isPwaAuthLost 在 #161 抽出共享模块后，MobileHome.tsx 与 index.tsx 仍各留
+// 了一份本地定义（前者与共享模块逐字相同，后者只查 window.__DSH_PWA__）。
 // ---------------------------------------------------------------------------
 const SHARED_HELPER_HOMES = {
   isPlainObject: {
@@ -2006,6 +2009,10 @@ const SHARED_HELPER_HOMES = {
   isLoopbackOrPrivateHostname: {
     homes: ['src/peer/invite.ts', 'gateway-server/src/http/hostname.ts'],
     hint: '主仓请从 src/peer/invite.ts 导入，gateway-server 内请从 gateway-server/src/http/hostname.ts 导入；两边行为由 test/hostname-privacy-parity.test.mjs 比对',
+  },
+  isPwaAuthLost: {
+    homes: ['src/client/pwa-auth-lost.ts'],
+    hint: '请从 src/client/pwa-auth-lost.ts 导入 isPwaAuthLost',
   },
 }
 // src/intercept.ts 的 isPlainObject 副本暂留：该文件的 summarySync 队列正在观察期，本次整改约定不改它。
@@ -2043,7 +2050,7 @@ function sharedHelperScanInputs() {
   return [...srcFiles, ...gatewayFiles].map((file) => ({ file, text: read(file) }))
 }
 
-test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname are defined only in their shared modules', () => {
+test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isPwaAuthLost are defined only in their shared modules', () => {
   // Negative proof: the pre-refactor copies (function and const-arrow forms) must be caught.
   const pastCopies = [
     { file: 'src/relay-filter.ts', text: "function isPlainObject(value) {\n  return typeof value === 'object' && value !== null && !Array.isArray(value)\n}\n" },
@@ -2053,6 +2060,8 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname are defined onl
     { file: 'gateway-server/src/store/advanced-tuning.ts', text: "function isPlainObject(value) {\n  return typeof value === 'object' && value !== null && !Array.isArray(value);\n}\n" },
     { file: 'gateway-server/src/http/routes-admin.ts', text: "function isLoopbackOrPrivateHostname(hostname) {\n  return false;\n}\n" },
     { file: 'gateway-server/src/http/routes-networks.ts', text: "const isLoopbackOrPrivateHostname = (hostname) => false;\n" },
+    { file: 'src/client/MobileHome.tsx', text: "function isPwaAuthLost(): boolean {\n  if (authLostObserved) return true\n  return false\n}\n" },
+    { file: 'src/client/index.tsx', text: "function isPwaAuthLost(): boolean {\n  return false\n}\n" },
   ]
   const detected = scanSharedHelperDefinitions(pastCopies)
   assert.strictEqual(detected.length, pastCopies.length, 'expected scanner to catch every past copy, got: ' + JSON.stringify(detected))
@@ -2062,6 +2071,8 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname are defined onl
       { file: 'src/relay-filter.ts', text: "import { isPlainObject } from './plain-object.js'\n" },
       { file: 'src/plain-object.ts', text: 'export function isPlainObject(value) { return true }\n' },
       { file: 'gateway-server/src/http/hostname.ts', text: 'export function isLoopbackOrPrivateHostname(h) { return false }\n' },
+      { file: 'src/client/pwa-auth-lost.ts', text: 'export function isPwaAuthLost() { return false }\n' },
+      { file: 'src/client/MobileHome.tsx', text: "import { isPwaAuthLost } from './pwa-auth-lost.ts'\n" },
     ]),
     [],
     'imports and the shared modules themselves must not be flagged',
