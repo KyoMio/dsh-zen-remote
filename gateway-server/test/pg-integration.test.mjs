@@ -35,6 +35,7 @@ import { hashOtpCode } from '../dist/http/auth.js';
 import { resolveGatewayConfig } from '../dist/config.js';
 import { startGateway } from '../dist/main.js';
 import { exerciseRelayLedger } from './helpers/relay-ledger.mjs';
+import { registerStoreContractSuite } from './helpers/store-contract.mjs';
 
 const urlDirectEnv = process.env.ZR_TEST_PG_URL;
 const urlFileEnv = process.env.ZR_TEST_PG_URL_FILE;
@@ -1800,5 +1801,20 @@ function runTestChild(mode, schema, deadlineMs) {
 
     const usage = await store.listMonthlyRelayUsage(ym);
     assert.equal((usage.get(net.ownerId) ?? 0) - usageBefore, delta);
+  });
+
+  registerStoreContractSuite('PgStore', async (seed) => {
+    const schema = await createOwnedSchema(rawUrl);
+    const contractStore = await PgStore.connect(databaseUrlFor(schema, 'zr_contract_test'), seed);
+    return {
+      store: contractStore,
+      cleanup: async () => {
+        try {
+          await bounded('contractStore.close', TEARDOWN_STEP_MS, contractStore.close());
+        } finally {
+          await dropOwnedSchema(rawUrl, schema);
+        }
+      },
+    };
   });
 });

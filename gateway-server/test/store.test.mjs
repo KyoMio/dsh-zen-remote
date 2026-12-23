@@ -38,6 +38,7 @@ import {
 import { gatewayLeaveMessage, verifyGatewayLeaveSignature } from '../dist/peer-hub/peer-crypto.js';
 import { TENANT_HASH } from './helpers/fixtures.mjs';
 import { exerciseRelayLedger } from './helpers/relay-ledger.mjs';
+import { registerStoreContractSuite } from './helpers/store-contract.mjs';
 
 const HEX16 = /^[0-9a-f]{16}$/;
 const HEX8 = /^[0-9a-f]{8}$/;
@@ -3088,4 +3089,12 @@ describe('buildSyntheticDefaultGroup and resolveEffectiveGroupFromMap', () => {
       await store.close();
     }
   });
+});
+
+registerStoreContractSuite('SqliteStore', async (seed) => {
+  const store = new SqliteStore({ seed });
+  return {
+    store,
+    cleanup: () => store.close(),
+  };
 });

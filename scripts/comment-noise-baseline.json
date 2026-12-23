@@ -14,8 +14,6 @@
     "gateway-server/src/peer-hub/udp-stun.ts": 3,
     "gateway-server/src/peer-hub/ws-hub.ts": 57,
     "gateway-server/src/server.ts": 9,
-    "gateway-server/src/store/pg-store.ts": 20,
-    "gateway-server/src/store/sqlite-store.ts": 9,
     "gateway-server/src/web/App.tsx": 12,
     "gateway-server/src/web/components/AccountSettingsModal.tsx": 1,
     "gateway-server/src/web/components/AdminGatewaySettings.tsx": 1,
