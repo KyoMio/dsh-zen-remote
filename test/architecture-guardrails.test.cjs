@@ -938,21 +938,35 @@ function collectBindingNames(pattern, out = []) {
   return out
 }
 
-test('⑤ apply() must not snapshot-destructure volatile config (AST-level)', () => {
-  const full = path.join(root, 'src', 'index.ts')
-  const sourceFile = ts.createSourceFile(full, fs.readFileSync(full, 'utf8'), ts.ScriptTarget.Latest, true)
-  let applyFn
-  const findApply = (node) => {
-    if (ts.isFunctionDeclaration(node) && node.name?.text === 'apply') applyFn = node
-    ts.forEachChild(node, findApply)
-  }
-  ts.forEachChild(sourceFile, findApply)
-  assert.ok(applyFn, 'src/index.ts 里找不到 apply()')
-  const configParam = applyFn.parameters[1]
-  assert.ok(configParam && ts.isIdentifier(configParam.name), 'apply() 第二参数不是 config 标识符——签名变了，护栏需要跟着改')
-
+function scanVolatileConfigOffenders(relPath, sourceFile, fnNode, initialConfigAliases, initialRtAliases) {
   const offenders = []
-  const visit = (node, aliases) => {
+
+  const getPropertyKeyName = (el) => {
+    if (el.propertyName) {
+      if (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName)) return el.propertyName.text
+      return undefined
+    }
+    if (ts.isIdentifier(el.name)) return el.name.text
+    return undefined
+  }
+
+  const isDirectConfigExpr = (expr, configAliases, rtAliases) => {
+    const inner = unwrapExpr(expr)
+    if (!inner) return false
+    if (ts.isIdentifier(inner) && configAliases.has(inner.text)) return true
+    if (ts.isPropertyAccessExpression(inner) && inner.name.text === 'config') {
+      const target = unwrapExpr(inner.expression)
+      if (target && ts.isIdentifier(target) && rtAliases.has(target.text)) return true
+    }
+    return false
+  }
+
+  const isDirectRtExpr = (expr, rtAliases) => {
+    const inner = unwrapExpr(expr)
+    return Boolean(inner && ts.isIdentifier(inner) && rtAliases.has(inner.text))
+  }
+
+  const visit = (node, configAliases, rtAliases) => {
     if (
       ts.isFunctionDeclaration(node) ||
       ts.isFunctionExpression(node) ||
@@ -961,52 +975,301 @@ test('⑤ apply() must not snapshot-destructure volatile config (AST-level)', ()
       ts.isGetAccessorDeclaration(node) ||
       ts.isSetAccessorDeclaration(node)
     ) {
-      const innerAliases = new Set(aliases)
+      const innerConfig = new Set(configAliases)
+      const innerRt = new Set(rtAliases)
       for (const param of node.parameters) {
-        for (const name of collectBindingNames(param.name)) innerAliases.delete(name)
+        for (const name of collectBindingNames(param.name)) {
+          innerConfig.delete(name)
+          innerRt.delete(name)
+        }
       }
-      if (node.body) visit(node.body, innerAliases)
+      if (node.body) visit(node.body, innerConfig, innerRt)
       return
     }
     if (ts.isBlock(node)) {
-      const blockAliases = new Set(aliases)
-      ts.forEachChild(node, (child) => visit(child, blockAliases))
+      const blockConfig = new Set(configAliases)
+      const blockRt = new Set(rtAliases)
+      ts.forEachChild(node, (child) => visit(child, blockConfig, blockRt))
       return
     }
     if (ts.isVariableDeclaration(node)) {
-      const inner = node.initializer ? unwrapExpr(node.initializer) : undefined
-      const isDirectConfig = Boolean(inner && ts.isIdentifier(inner) && aliases.has(inner.text))
+      const isDirectConfig = Boolean(node.initializer && isDirectConfigExpr(node.initializer, configAliases, rtAliases))
+      const isDirectRt = Boolean(node.initializer && isDirectRtExpr(node.initializer, rtAliases))
       if (ts.isObjectBindingPattern(node.name)) {
-        if (isDirectConfig) offenders.push(`src/index.ts:${lineOf(sourceFile, node)}`)
-        for (const name of collectBindingNames(node.name)) aliases.delete(name)
+        if (isDirectConfig) {
+          offenders.push(`${relPath}:${lineOf(sourceFile, node)}`)
+          for (const name of collectBindingNames(node.name)) {
+            configAliases.delete(name)
+            rtAliases.delete(name)
+          }
+        } else if (isDirectRt) {
+          for (const el of node.name.elements) {
+            if (!ts.isBindingElement(el)) continue
+            const propKey = getPropertyKeyName(el)
+            if (propKey === 'config') {
+              if (ts.isObjectBindingPattern(el.name) || ts.isArrayBindingPattern(el.name)) {
+                offenders.push(`${relPath}:${lineOf(sourceFile, el)}`)
+                for (const name of collectBindingNames(el.name)) {
+                  configAliases.delete(name)
+                  rtAliases.delete(name)
+                }
+              } else if (ts.isIdentifier(el.name)) {
+                configAliases.add(el.name.text)
+                rtAliases.delete(el.name.text)
+              }
+            } else {
+              for (const name of collectBindingNames(el.name)) {
+                configAliases.delete(name)
+                rtAliases.delete(name)
+              }
+            }
+          }
+        } else {
+          for (const name of collectBindingNames(node.name)) {
+            configAliases.delete(name)
+            rtAliases.delete(name)
+          }
+        }
+      } else if (ts.isArrayBindingPattern(node.name)) {
+        if (isDirectConfig) offenders.push(`${relPath}:${lineOf(sourceFile, node)}`)
+        for (const name of collectBindingNames(node.name)) {
+          configAliases.delete(name)
+          rtAliases.delete(name)
+        }
       } else if (ts.isIdentifier(node.name)) {
-        if (isDirectConfig) aliases.add(node.name.text)
-        else aliases.delete(node.name.text)
+        if (isDirectConfig) {
+          configAliases.add(node.name.text)
+          rtAliases.delete(node.name.text)
+        } else if (isDirectRt) {
+          rtAliases.add(node.name.text)
+          configAliases.delete(node.name.text)
+        } else {
+          configAliases.delete(node.name.text)
+          rtAliases.delete(node.name.text)
+        }
       }
-      if (node.initializer) visit(node.initializer, aliases)
+      if (node.initializer) visit(node.initializer, configAliases, rtAliases)
       return
     }
     if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-      const inner = unwrapExpr(node.right)
-      const isDirectConfig = Boolean(inner && ts.isIdentifier(inner) && aliases.has(inner.text))
+      const isDirectConfig = isDirectConfigExpr(node.right, configAliases, rtAliases)
+      const isDirectRt = isDirectRtExpr(node.right, rtAliases)
       if (ts.isObjectLiteralExpression(node.left)) {
-        if (isDirectConfig) offenders.push(`src/index.ts:${lineOf(sourceFile, node)}`)
+        if (isDirectConfig) {
+          offenders.push(`${relPath}:${lineOf(sourceFile, node)}`)
+        } else if (isDirectRt) {
+          for (const prop of node.left.properties) {
+            if (ts.isPropertyAssignment(prop)) {
+              const key = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : undefined
+              if (key === 'config') {
+                if (ts.isObjectLiteralExpression(prop.initializer) || ts.isArrayLiteralExpression(prop.initializer)) {
+                  offenders.push(`${relPath}:${lineOf(sourceFile, prop)}`)
+                } else if (ts.isIdentifier(prop.initializer)) {
+                  configAliases.add(prop.initializer.text)
+                  rtAliases.delete(prop.initializer.text)
+                }
+              }
+            } else if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === 'config') {
+              configAliases.add('config')
+              rtAliases.delete('config')
+            }
+          }
+        }
+      } else if (ts.isArrayLiteralExpression(node.left)) {
+        if (isDirectConfig) offenders.push(`${relPath}:${lineOf(sourceFile, node)}`)
       } else if (ts.isIdentifier(node.left)) {
-        if (isDirectConfig) aliases.add(node.left.text)
-        else aliases.delete(node.left.text)
+        if (isDirectConfig) {
+          configAliases.add(node.left.text)
+          rtAliases.delete(node.left.text)
+        } else if (isDirectRt) {
+          rtAliases.add(node.left.text)
+          configAliases.delete(node.left.text)
+        } else {
+          configAliases.delete(node.left.text)
+          rtAliases.delete(node.left.text)
+        }
       }
-      visit(node.right, aliases)
+      visit(node.right, configAliases, rtAliases)
       return
     }
-    ts.forEachChild(node, (child) => visit(child, aliases))
+    ts.forEachChild(node, (child) => visit(child, configAliases, rtAliases))
   }
 
-  if (applyFn.body) visit(applyFn.body, new Set([configParam.name.text]))
+  if (fnNode.body) visit(fnNode.body, new Set(initialConfigAliases), new Set(initialRtAliases))
+  return offenders
+}
+
+function collectExportedWiringParamSeeds(relPath, sourceFile, fnNode) {
+  const configAliases = new Set()
+  const rtAliases = new Set()
+  const paramOffenders = []
+  for (const param of fnNode.parameters) {
+    const typeText = param.type ? param.type.getText(sourceFile) : ''
+    const isRtType = /\bRuntimeStageContext\b/.test(typeText)
+    if (ts.isIdentifier(param.name)) {
+      if (param.name.text === 'config') configAliases.add('config')
+      if (param.name.text === 'rt' || isRtType) rtAliases.add(param.name.text)
+    } else if (ts.isObjectBindingPattern(param.name) && isRtType) {
+      for (const el of param.name.elements) {
+        if (!ts.isBindingElement(el)) continue
+        const propKey = el.propertyName
+          ? (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName) ? el.propertyName.text : undefined)
+          : (ts.isIdentifier(el.name) ? el.name.text : undefined)
+        if (propKey === 'config') {
+          if (ts.isObjectBindingPattern(el.name) || ts.isArrayBindingPattern(el.name)) {
+            paramOffenders.push(`${relPath}:${lineOf(sourceFile, el)}`)
+          } else if (ts.isIdentifier(el.name)) {
+            configAliases.add(el.name.text)
+          }
+        }
+      }
+    }
+  }
+  return { configAliases, rtAliases, paramOffenders }
+}
+
+test('⑤ apply() and src/wiring/ functions must not snapshot-destructure volatile config (AST-level)', () => {
+  const offenders = []
+
+  // 1. Check apply() in src/index.ts
+  const indexFull = path.join(root, 'src', 'index.ts')
+  const indexSf = ts.createSourceFile(indexFull, fs.readFileSync(indexFull, 'utf8'), ts.ScriptTarget.Latest, true)
+  let applyFn
+  const findApply = (node) => {
+    if (ts.isFunctionDeclaration(node) && node.name?.text === 'apply') applyFn = node
+    ts.forEachChild(node, findApply)
+  }
+  ts.forEachChild(indexSf, findApply)
+  assert.ok(applyFn, 'src/index.ts 里找不到 apply()')
+  const configParam = applyFn.parameters[1]
+  assert.ok(configParam && ts.isIdentifier(configParam.name), 'apply() 第二参数不是 config 标识符——签名变了，护栏需要跟着改')
+  offenders.push(...scanVolatileConfigOffenders('src/index.ts', indexSf, applyFn, [configParam.name.text], []))
+
+  // 2. Check every exported function in src/wiring/*.ts
+  const wiringDir = path.join(root, 'src', 'wiring')
+  const wiringFiles = fs.readdirSync(wiringDir).filter((f) => f.endsWith('.ts')).sort()
+  assert.ok(wiringFiles.length >= 4, 'src/wiring/ 下应包含提取的接线模块')
+  let checkedWiringFunctions = 0
+  for (const file of wiringFiles) {
+    const relPath = `src/wiring/${file}`
+    const full = path.join(wiringDir, file)
+    const sf = ts.createSourceFile(full, fs.readFileSync(full, 'utf8'), ts.ScriptTarget.Latest, true)
+    const checkNode = (node) => {
+      if (ts.isFunctionDeclaration(node) && node.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+        const { configAliases, rtAliases, paramOffenders } = collectExportedWiringParamSeeds(relPath, sf, node)
+        offenders.push(...paramOffenders)
+        if (configAliases.size > 0 || rtAliases.size > 0) {
+          checkedWiringFunctions += 1
+          offenders.push(...scanVolatileConfigOffenders(relPath, sf, node, configAliases, rtAliases))
+        }
+      }
+      ts.forEachChild(node, checkNode)
+    }
+    ts.forEachChild(sf, checkNode)
+  }
+  assert.ok(checkedWiringFunctions >= 6, `应扫描至少 6 个接收 config/rt 的 wiring 导出函数（实际 ${checkedWiringFunctions}）`)
+
   assert.deepEqual(
     offenders,
     [],
-    `禁止在 apply() 时解构 volatile Config（非重启字段变更后将永久拿到旧值）。请改用 unwrapVolatile() 或 resolveConfig() 现场读取。（命中：${offenders[0] ?? ''}）`,
+    `禁止在 apply() 或 src/wiring/ 接线函数中解构 volatile Config（非重启字段变更后将永久拿到旧值）。请改用 unwrapVolatile() 或 resolveConfig() 现场读取。（命中：${offenders[0] ?? ''}）`,
   )
+
+  // 3. Self-check: ensure the AST guard flags synthetic destructuring violations
+  const synthetic = `
+    export function badDirect(ctx: unknown, config: Record<string, unknown>) {
+      const { serverName } = config
+      return serverName
+    }
+    export function badRtProp(rt: RuntimeStageContext) {
+      const { serverName } = rt.config
+      return serverName
+    }
+    export function badRtNested(rt: RuntimeStageContext) {
+      const { config: { serverName } } = rt
+      return serverName
+    }
+    export function badAlias(rt: RuntimeStageContext) {
+      const { config } = rt
+      const row = config
+      const { serverName } = row
+      return serverName
+    }
+  `
+  const synSf = ts.createSourceFile('synthetic.ts', synthetic, ts.ScriptTarget.Latest, true)
+  const synHits = []
+  ts.forEachChild(synSf, (node) => {
+    if (ts.isFunctionDeclaration(node)) {
+      const { configAliases, rtAliases, paramOffenders } = collectExportedWiringParamSeeds('synthetic.ts', synSf, node)
+      synHits.push(...paramOffenders)
+      synHits.push(...scanVolatileConfigOffenders('synthetic.ts', synSf, node, configAliases, rtAliases))
+    }
+  })
+  assert.equal(synHits.length, 4, `AST 守卫自检应命中 4 种违规解构模式，实际命中 ${synHits.length}: ${synHits.join(', ')}`)
+})
+
+test('⑤b src/wiring/ initRuntimeContext observes volatile config updates after setup without restart', async () => {
+  const { pathToFileURL } = require('node:url')
+  const os = require('node:os')
+  const runtimeCtxMod = await import(pathToFileURL(path.join(root, 'lib', 'wiring', 'runtime-context.js')).href)
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-volatile-wiring-'))
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = tmpHome
+  try {
+    const live = {
+      serverName: 'BeforeEdit',
+      lang: 'zh',
+      idleHours: 12,
+      maxServers: 4,
+      pluginBridgeConsent: { 'demo-plugin': false },
+    }
+    const volatileRow = {
+      role: { get: () => 'host' },
+      serverName: { get: () => live.serverName },
+      lang: { get: () => live.lang },
+      idleHours: { get: () => live.idleHours },
+      maxServers: { get: () => live.maxServers },
+      pluginBridgeConsent: { get: () => live.pluginBridgeConsent },
+    }
+    const fakeCtx = {
+      logger: { info() {}, warn() {}, debug() {}, error() {} },
+      provide() {},
+      effect() {},
+    }
+    const rt = runtimeCtxMod.initRuntimeContext(fakeCtx, volatileRow, {
+      pluginVersion: '3.1.7',
+      recommendedGatewayVersion: '0.2.8',
+      rawAdapters: [],
+      getBridgeRegistry: () => undefined,
+      setBridgeRegistry: () => {},
+      resolveAdapterSurfaceDigest: () => undefined,
+      getLivePeerEngine: () => undefined,
+      getClientRelayPool: () => undefined,
+    })
+
+    assert.equal(rt.getConfig().values.serverName, 'BeforeEdit')
+    assert.equal(rt.resolveActiveLang(), 'zh')
+    assert.equal(rt.getConfig().values.idleHours, 12)
+    assert.equal(rt.getConfig().values.maxServers, 4)
+    assert.equal(rt.effectivePluginConsent()['demo-plugin'], false)
+
+    // Mutate volatile backing fields after setup without restarting / re-running initRuntimeContext
+    live.serverName = 'AfterEdit'
+    live.lang = 'en'
+    live.idleHours = 48
+    live.maxServers = 9
+    live.pluginBridgeConsent = { 'demo-plugin': true }
+
+    assert.equal(rt.getConfig().values.serverName, 'AfterEdit')
+    assert.equal(rt.resolveActiveLang(), 'en')
+    assert.equal(rt.getConfig().values.idleHours, 48)
+    assert.equal(rt.getConfig().values.maxServers, 9)
+    assert.equal(rt.effectivePluginConsent()['demo-plugin'], true)
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    fs.rmSync(tmpHome, { recursive: true, force: true })
+  }
 })
 
 // ---------------------------------------------------------------------------
