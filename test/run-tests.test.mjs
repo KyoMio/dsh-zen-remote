@@ -570,10 +570,20 @@ test('writes to stderr', () => {
 })
 `)
 
-  const result = await runCli([file, '--test-isolation=none'])
+  const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number)
+  const isolationArgs = nodeMajor >= 24
+    ? ['--test-isolation=none']
+    : (nodeMajor > 22 || (nodeMajor === 22 && nodeMinor >= 8))
+        ? ['--experimental-test-isolation=none']
+        : []
+  const result = await runCli([file, ...isolationArgs])
   assert.equal(result.code, 0, result.stderr)
   assert.equal(readFileSync(join(dir, 'runs.log'), 'utf8'), 'run\n')
   assert.match(result.stdout, /STDOUT_MARK/)
+  if (isolationArgs.length === 0) {
+    assert.match(result.stdout + result.stderr, /STDERR_MARK/)
+    return t.skip('separate stderr requires test isolation control on Node.js 22.8 or later')
+  }
   assert.doesNotMatch(result.stdout, /STDERR_MARK/)
   assert.match(result.stderr, /STDERR_MARK/)
 })

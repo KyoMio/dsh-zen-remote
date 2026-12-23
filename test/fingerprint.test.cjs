@@ -194,7 +194,7 @@ test('computeFingerprints: anchors fall through when a root lacks the package', 
   )
 })
 
-test('defaultAnchors: a symlinked process entry resolves through to the real closure behind it (T23b2-fix3)', async () => {
+test('defaultAnchors: a symlinked process entry resolves through to the real closure behind it (T23b2-fix3)', async (t) => {
   // The npm global CLI shape: `…/bin/dsh` is a SYMLINK into the real install
   // (whose node_modules sits beside the target). Without the realpath the
   // host anchor would be the bin directory — its upward node_modules walk
@@ -207,7 +207,15 @@ test('defaultAnchors: a symlinked process entry resolves through to the real clo
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-fp-bin-'))
   process.on('exit', () => { try { fs.rmSync(bin, { recursive: true, force: true }) } catch {} })
   const link = path.join(bin, 'dsh')
-  fs.symlinkSync(path.join(real.root, 'entry.js'), link)
+  try {
+    fs.symlinkSync(path.join(real.root, 'entry.js'), link)
+  } catch (err) {
+    if (process.platform === 'win32' && err?.code === 'EPERM') {
+      t.skip('file symlinks are not permitted on this Windows host')
+      return
+    }
+    throw err
+  }
   const originalEntry = process.argv[1]
   process.argv[1] = link
   try {

@@ -13,10 +13,20 @@ const { test } = require('node:test')
 const assert = require('node:assert')
 const fs = require('node:fs')
 const http = require('node:http')
-const os = require('node:os')
 const path = require('node:path')
 const { PassThrough } = require('node:stream')
 const { pathToFileURL } = require('node:url')
+const {
+  makeHome,
+  cleanup,
+  mkdirIn,
+  captureStdout,
+  sleep,
+  startMinimalIpcServer: startIpcServer,
+  fakePrompter,
+} = require('./helpers/cli-harness.cjs')
+
+const IS_WIN = process.platform === 'win32'
 
 const ARGS_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'args.js')).href
 const I18N_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'i18n.js')).href
@@ -28,40 +38,9 @@ const CLIENT_ROUTES_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'clien
 const RELAY_POOL_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'relay-pool.js')).href
 const WRITER_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'cli', 'config-writer.js')).href
 
-const IS_WIN = process.platform === 'win32'
-
-function makeHome(tag) {
-  return fs.mkdtempSync(path.join(IS_WIN ? os.tmpdir() : '/tmp', `dshzr2-${tag}-`))
-}
-
-function cleanup(home) {
-  try { fs.rmSync(home, { recursive: true, force: true }) } catch {}
-}
-
-function mkdirIn(home, ...parts) {
-  const dir = path.join(home, ...parts)
-  fs.mkdirSync(dir, { recursive: true })
-  return dir
-}
-
 function writeProfilePackage(home, profile, packageJson) {
   const dir = mkdirIn(home, 'profiles', profile)
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify(packageJson))
-}
-
-/** 真实 IPC server + 最小 ping delegate（discovery 只打 ping）；可挂真实
- * clientHandler（status 测试用，与 cli-ipc.test.cjs 同一接缝）。 */
-async function startIpcServer(home, overrides = {}) {
-  const ipc = await import(IPC_SERVER_URL)
-  const delegate = {
-    role: () => overrides.role ?? 'host',
-    serverName: () => overrides.serverName ?? 'test-host',
-    profileName: () => overrides.profileName,
-    pluginVersion: () => '9.9.9-test',
-    writeConfig: overrides.writeConfig ?? (() => ({ ok: true, values: {} })),
-    ...(overrides.clientHandler === undefined ? {} : { clientHandler: overrides.clientHandler }),
-  }
-  return ipc.createCliIpcServer({ dshHome: home, delegate })
 }
 
 /** 在指定 socket 路径上起一个应答任意 ping 体（版本不对）的裸 http server。 */
@@ -78,8 +57,6 @@ async function startFakePingServer(socketPath, pingBody) {
   return server
 }
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
 /** execProbe 录妆替身：key 是 `command arg1 arg2`，缺 map 时回 127。 */
 function execProbeRecorder(map = {}, hooks = {}) {
   const calls = []
@@ -92,11 +69,6 @@ function execProbeRecorder(map = {}, hooks = {}) {
     return { code: 127, stdout: '' }
   }
   return { calls, probe }
-}
-
-function captureStdout() {
-  const lines = []
-  return { lines, write: (text) => lines.push(text), text: () => lines.join('') }
 }
 
 test('args: 命令路由全表——help/version/未知命令/host·client 子命令族与 target', async () => {
@@ -376,27 +348,13 @@ test('scanCandidateProfiles: 没有 profiles 目录时只保底 web', async () =
   }
 })
 
-function fakePrompter(multiAnswer) {
-  const calls = []
-  return {
-    calls,
-    async selectMulti(question, choices, defaultIndices, allowCustomInput) {
-      calls.push({ question, choices, defaultIndices, allowCustomInput })
-      return multiAnswer
-    },
-    async selectOne() { return 0 },
-    async inputText() { return '' },
-    async confirm() { return true },
-  }
-}
-
 test('ensurePluginInstalled: 多选 [work, web] 依次代跑两次安装，首选运行 profile 是 web', async () => {
   const bootstrap = await import(BOOTSTRAP_URL)
   const home = makeHome('install-multi')
   try {
     mkdirIn(home, 'profiles', 'work')
     mkdirIn(home, 'profiles', 'web')
-    const prompter = fakePrompter({ indices: [1, 0], customNames: [] })
+    const prompter = fakePrompter({ multi: { indices: [1, 0], customNames: [] } })
     const spawnCalls = []
     const out = captureStdout()
     const result = await bootstrap.ensurePluginInstalled({
@@ -584,7 +542,7 @@ test('discoverCliSockets: 存活 socket 进 live；版本不匹配进 versionMis
     assert.equal(mismatched.versionMismatch[0].socketPath, fakePath)
     assert.equal(mismatched.versionMismatch[0].cliProtocolVersion, 999)
 
-    if (!IS_WIN) {
+    if (!IS_WIN && process.getuid?.() !== 0) {
       eacces = await startIpcServer(eaccesHome)
       fs.chmodSync(eacces.socketPath, 0o000)
       const denied = await ipcClient.discoverCliSockets({ dshHome: eaccesHome })
@@ -710,7 +668,7 @@ test('ensureDshRunning: 已有 socket 直接连通；多实例时优先选目标
   }
 })
 
-test('ensureDshRunning: socket EACCES 报跨用户错误并提示 sudo -E，不触发守护拉起', { skip: IS_WIN }, async () => {
+test('ensureDshRunning: socket EACCES 报跨用户错误并提示 sudo -E，不触发守护拉起', { skip: IS_WIN || process.getuid?.() === 0 }, async () => {
   const bootstrap = await import(BOOTSTRAP_URL)
   const home = makeHome('launch-eacces')
   let server
