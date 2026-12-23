@@ -30,8 +30,25 @@ const API_ROUTES: ReadonlySet<string> = new Set(['/api/changes.summary', '/api/c
 export interface RemoteFetchBlockRule {
   matchPath(pathname: string): boolean
   refusalBody(): string
-  status?: number
-  annotateLocalHeader?: boolean
+  status?: number | undefined
+  annotateLocalHeader?: boolean | undefined
+}
+
+/** Localized placeholder copy injected into a CSS custom property when a
+ * plugin is not bridged for the active remote session. */
+export interface ClientAdapterUnbridgedNote {
+  readonly cssVar: string
+  readonly zh: string
+  readonly en: string
+}
+
+/** Declarative client-side adapter rule bundle for one third-party plugin. */
+export interface ClientAdapterRule {
+  readonly plugin: string
+  readonly fetchBlockRules?: readonly RemoteFetchBlockRule[] | undefined
+  readonly wsMatchPath?: ((pathname: string) => boolean) | undefined
+  readonly remoteSessionCss?: string | undefined
+  readonly unbridgedNote?: ClientAdapterUnbridgedNote | undefined
 }
 
 /** The remote-session probe, overridable in tests: whether the CURRENT
@@ -186,8 +203,9 @@ export interface FetchHost {
 
 /** Options configuring plugin block rules and local header annotation. */
 export interface InstallRemoteApiFetchOptions {
-  blockRules?: readonly RemoteFetchBlockRule[]
-  shouldAnnotateLocal?: () => boolean
+  blockRules?: readonly RemoteFetchBlockRule[] | undefined
+  adapterRules?: readonly ClientAdapterRule[] | undefined
+  shouldAnnotateLocal?: (() => boolean) | undefined
 }
 
 /**
@@ -241,7 +259,8 @@ let activeShouldAnnotateLocal: (() => boolean) | undefined
  */
 export function installRemoteApiFetch(host: FetchHost, options?: InstallRemoteApiFetchOptions): () => void {
   const token: object = {}
-  activeBlockRules = options?.blockRules ?? []
+  const adapterBlockRules = (options?.adapterRules ?? []).flatMap((rule) => rule.fetchBlockRules ?? [])
+  activeBlockRules = [...(options?.blockRules ?? []), ...adapterBlockRules]
   activeShouldAnnotateLocal = options?.shouldAnnotateLocal
   if (!active) {
     originalFetch = host.fetch
@@ -291,11 +310,17 @@ export function installRemoteApiFetch(host: FetchHost, options?: InstallRemoteAp
   }
 }
 
+export interface RemoteWebSocketRule {
+  plugin: string
+  matchPath: (pathname: string) => boolean
+}
+
 export interface RemoteWebSocketGuardState {
   isRemoteSession: boolean
   remoteStatusReady: boolean
-  bridged: boolean
-  classifySession?: (sessionId: string) => { isRemote: boolean; bridged: boolean }
+  bridged?: boolean | undefined
+  isPluginBridged?: ((plugin: string) => boolean) | undefined
+  classifySession?: ((sessionId: string, plugin?: string) => { isRemote: boolean; bridged: boolean }) | undefined
 }
 
 export interface WebSocketHost {
@@ -307,7 +332,8 @@ export interface WebSocketHost {
 
 export interface InstallRemoteWebSocketGuardOptions {
   getState: () => RemoteWebSocketGuardState
-  matchPath: (pathname: string) => boolean
+  matchPath?: ((pathname: string) => boolean) | undefined
+  rules?: readonly RemoteWebSocketRule[] | undefined
 }
 
 export function resolveWebSocketBaseHref(host: Pick<WebSocketHost, 'location' | 'document' | '__DSH_TRANSPORT__'>): string {
@@ -360,25 +386,37 @@ export function resolveSameOriginWebSocketPathname(url: unknown, baseHref: strin
 
 /**
  * Circuit-breaker check: short-circuit same-origin WebSocket routes matched
- * by `matchPath` after remote status has answered (`remoteStatusReady`),
- * allowing explicit local-session sockets even while an unbridged remote session is active.
+ * by `matcher` (a single path predicate or per-plugin rule list) after remote
+ * status has answered (`remoteStatusReady`), allowing explicit local-session
+ * sockets even while an unbridged remote session is active.
  */
 export function shouldBlockRemoteWebSocket(
   url: unknown,
   baseHref: string,
   state: RemoteWebSocketGuardState,
-  matchPath: (pathname: string) => boolean,
+  matcher: ((pathname: string) => boolean) | readonly RemoteWebSocketRule[],
 ): boolean {
   if (!state.isRemoteSession || !state.remoteStatusReady) return false
   const target = resolveSameOriginWebSocketTarget(url, baseHref)
-  if (target === undefined || !matchPath(target.pathname)) return false
+  if (target === undefined) return false
+  let matchedPlugin: string | undefined
+  if (typeof matcher === 'function') {
+    if (!matcher(target.pathname)) return false
+  } else {
+    const matchedRule = matcher.find((rule) => rule.matchPath(target.pathname))
+    if (matchedRule === undefined) return false
+    matchedPlugin = matchedRule.plugin
+  }
   const wsSessionId = target.searchParams.get('sessionId')
   if (wsSessionId !== null && wsSessionId !== '' && state.classifySession !== undefined) {
-    const cls = state.classifySession(wsSessionId)
+    const cls = state.classifySession(wsSessionId, matchedPlugin)
     if (!cls.isRemote) return false
     return !cls.bridged
   }
-  return !state.bridged
+  if (matchedPlugin !== undefined && state.isPluginBridged !== undefined) {
+    return !state.isPluginBridged(matchedPlugin)
+  }
+  return !(state.bridged ?? false)
 }
 
 function createBlockedWebSocket(resolvedUrl: string): WebSocket {
@@ -465,13 +503,15 @@ export function installRemoteWebSocketGuard(
       protocols?: string | string[],
     ): WebSocket {
       if (wsActive && activeWebSocketOptions !== undefined) {
+        const matcher = activeWebSocketOptions.rules ?? activeWebSocketOptions.matchPath
         const wsBaseHref = resolveWebSocketBaseHref(host)
         if (
-          shouldBlockRemoteWebSocket(
+          matcher !== undefined
+          && shouldBlockRemoteWebSocket(
             url,
             wsBaseHref,
             activeWebSocketOptions.getState(),
-            activeWebSocketOptions.matchPath,
+            matcher,
           )
         ) {
           let resolvedUrl = String(url)

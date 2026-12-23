@@ -28,6 +28,26 @@
  * (the one runtime dependency; everything else is Node stdlib).
  */
 
+const INITIAL_PPID = process.ppid
+// CP4: a parent that dies without a SIGTERM (crash, kill -9) would leave this
+// child holding the port forever as an orphan. Every 5s the parent must still
+// exist — reparented to pid 1 or a subreaper (ppid changed from INITIAL_PPID),
+// or un-signalable for any reason other than EPERM (which means "exists, not
+// ours"), means it is gone: shut down. An invalid initial ppid (0/negative/NaN)
+// is never probed and never reported as gone.
+function checkParentGone(opts) {
+  var o = opts || {}
+  var initialPpid = o.initialPpid === undefined ? INITIAL_PPID : o.initialPpid
+  var currentPpid = o.currentPpid === undefined ? process.ppid : o.currentPpid
+  var kill = typeof o.kill === 'function' ? o.kill : function (pid, sig) { return process.kill(pid, sig) }
+  if (!(initialPpid > 0)) return false
+  if (currentPpid === 1 || currentPpid !== initialPpid) return true
+  try { kill(initialPpid, 0); return false } catch (e) { return !e || e.code !== 'EPERM' }
+}
+if (require.main !== module) {
+  module.exports = { checkParentGone: checkParentGone }
+  return
+}
 const os = require('node:os')
 const crypto = require('node:crypto')
 const http = require('node:http')
@@ -35,6 +55,7 @@ const http2 = require('node:http2')
 const https = require('node:https')
 const zlib = require('node:zlib')
 const net = require('node:net')
+const dns = require('node:dns')
 const tls = require('node:tls')
 const fs = require('node:fs')
 const path = require('node:path')
@@ -79,14 +100,26 @@ function cfg(envName, fileKey, fallback) {
 var PROXY_PORT = Number(cfg('LAN_GATE_PORT', 'port', 3088))
 const LISTEN_HOST = cfg('LAN_GATE_HOST', 'host', '127.0.0.1')
 const RATE_LIMIT_PER_MIN = Number(cfg('LAN_GATE_RATE_LIMIT', 'rateLimit', 120))
-const TARGET_HOST = '127.0.0.1'
+function unbracketHost(h) {
+  var s = String(h || '').trim()
+  return s.charAt(0) === '[' && s.charAt(s.length - 1) === ']' ? s.slice(1, -1) : s
+}
+function formatUrlHost(h) {
+  var s = String(h || '')
+  return s.indexOf(':') >= 0 && s.charAt(0) !== '[' ? '[' + s + ']' : s
+}
+function formatHostPort(host, port) {
+  return formatUrlHost(host) + ':' + port
+}
+const TARGET_HOST = unbracketHost(cfg('LAN_GATE_TARGET_HOST', 'targetHost', '127.0.0.1')) || '127.0.0.1'
 const TARGET_PORT = Number(cfg('LAN_GATE_TARGET_PORT', 'targetPort', 3080))
+var TARGET_AUTHORITY = formatHostPort(TARGET_HOST, TARGET_PORT)
 // 0.1.2 browser auth: the host half hands us a one-use token URL via env.
 // ABSENT env = 0.1.1 mode — every auth-exchange branch below short-circuits
 // and proxying behaves exactly as before. Only the token value is kept (and
 // never written to any response, log, or state file).
 var UPSTREAM_TOKEN = null
-var TARGET_PROTOCOL = String(process.env.LAN_GATE_TARGET_PROTOCOL || '').toLowerCase() === 'https:' ? 'https:' : 'http:'
+var TARGET_PROTOCOL = String(cfg('LAN_GATE_TARGET_PROTOCOL', 'targetProtocol', 'http:') || '').toLowerCase() === 'https:' ? 'https:' : 'http:'
 ;(function () {
   var url = process.env.LAN_GATE_UPSTREAM_TOKEN_URL
   if (!url) return
@@ -96,8 +129,12 @@ var TARGET_PROTOCOL = String(process.env.LAN_GATE_TARGET_PROTOCOL || '').toLower
     UPSTREAM_TOKEN = parsed.searchParams.get('token') || null
   } catch (e) { UPSTREAM_TOKEN = null }
 })()
+var TARGET_URL_BASE = (function () {
+  try { return new URL(TARGET_PROTOCOL + '//' + TARGET_AUTHORITY) } catch (e) { return null }
+})()
 function isLoopbackTrustedHost(h) {
-  return h === '127.0.0.1' || h === 'localhost' || h === '::1'
+  var host = unbracketHost(h).toLowerCase()
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1'
 }
 function upstreamRequest(opts, cb) {
   if (TARGET_PROTOCOL === 'https:') {
@@ -660,6 +697,164 @@ function isPrivateOrLoopbackIp(ip) {
   var lower = String(ip || '').toLowerCase()
   return /^f[cd][0-9a-f]{2}:/.test(lower) || /^fe[89ab][0-9a-f]:/.test(lower)
 }
+function stripIpBrackets(host) {
+  var s = String(host || '').trim()
+  if (s.charAt(0) === '[' && s.charAt(s.length - 1) === ']') return s.slice(1, -1)
+  return s
+}
+function parseIpv6Groups(ip) {
+  var raw = String(ip || '').toLowerCase()
+  if (!raw) return null
+  var pct = raw.indexOf('%')
+  if (pct >= 0) raw = raw.slice(0, pct)
+  var dbl = raw.indexOf('::')
+  if (dbl >= 0 && raw.indexOf('::', dbl + 2) >= 0) return null
+  var leftStr = dbl >= 0 ? raw.slice(0, dbl) : raw
+  var rightStr = dbl >= 0 ? raw.slice(dbl + 2) : ''
+  var leftParts = leftStr ? leftStr.split(':') : []
+  var rightParts = rightStr ? rightStr.split(':') : []
+  function expandPart(part, isLast) {
+    if (isLast && part.indexOf('.') >= 0) {
+      var m4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(part)
+      if (!m4) return null
+      var a = Number(m4[1]), b = Number(m4[2]), c = Number(m4[3]), d = Number(m4[4])
+      if (a > 255 || b > 255 || c > 255 || d > 255) return null
+      return [(a << 8) | b, (c << 8) | d]
+    }
+    if (!/^[0-9a-f]{1,4}$/.test(part)) return null
+    return [parseInt(part, 16)]
+  }
+  var left = []
+  for (var i = 0; i < leftParts.length; i++) {
+    var expandedL = expandPart(leftParts[i], dbl < 0 && i === leftParts.length - 1)
+    if (!expandedL) return null
+    for (var li = 0; li < expandedL.length; li++) left.push(expandedL[li])
+  }
+  var right = []
+  for (var j = 0; j < rightParts.length; j++) {
+    var expandedR = expandPart(rightParts[j], j === rightParts.length - 1)
+    if (!expandedR) return null
+    for (var ri = 0; ri < expandedR.length; ri++) right.push(expandedR[ri])
+  }
+  if (dbl < 0) {
+    return left.length === 8 ? left : null
+  }
+  var missing = 8 - (left.length + right.length)
+  if (missing < 1) return null
+  var out = left.slice()
+  for (var z = 0; z < missing; z++) out.push(0)
+  for (var k = 0; k < right.length; k++) out.push(right[k])
+  return out
+}
+function isNonPublicIpv4(ip) {
+  var m4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip)
+  if (!m4) return true
+  var a = Number(m4[1]), b = Number(m4[2]), c = Number(m4[3]), d = Number(m4[4])
+  if (a > 255 || b > 255 || c > 255 || d > 255) return true
+  if (a === 0) return true // 0.0.0.0/8
+  if (a === 10) return true // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true // 100.64.0.0/10
+  if (a === 127) return true // 127.0.0.0/8
+  if (a === 169 && b === 254) return true // 169.254.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true // 172.16.0.0/12
+  if (a === 192 && b === 168) return true // 192.168.0.0/16
+  if (a >= 224) return true // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
+  return false
+}
+function isNonPublicIp(rawIp) {
+  var ip = stripIpBrackets(rawIp)
+  if (!ip) return true
+  var pct = ip.indexOf('%')
+  if (pct >= 0) ip = ip.slice(0, pct)
+  if (net.isIPv4(ip)) return isNonPublicIpv4(ip)
+  if (net.isIPv6(ip)) {
+    var g = parseIpv6Groups(ip)
+    if (!g) return true
+    var zeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0
+    if (zeroPrefix && g[5] === 0) return true // ::, ::1, and ::/96
+    if (zeroPrefix && g[5] === 0xffff) {
+      var mappedV4 = ((g[6] >> 8) & 0xff) + '.' + (g[6] & 0xff) + '.' + ((g[7] >> 8) & 0xff) + '.' + (g[7] & 0xff)
+      return isNonPublicIpv4(mappedV4) // ::ffff:0:0/96 IPv4-mapped
+    }
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) {
+      var nat64V4 = ((g[6] >> 8) & 0xff) + '.' + (g[6] & 0xff) + '.' + ((g[7] >> 8) & 0xff) + '.' + (g[7] & 0xff)
+      return isNonPublicIpv4(nat64V4) // 64:ff9b::/96 NAT64 well-known prefix
+    }
+    if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) return true // 64:ff9b:1::/48 local-use NAT64
+    if ((g[0] & 0xfe00) === 0xfc00) return true // fc00::/7
+    if ((g[0] & 0xffc0) === 0xfe80) return true // fe80::/10
+    if ((g[0] & 0xff00) === 0xff00) return true // ff00::/8
+    return false
+  }
+  return true
+}
+function validatePushEndpointUrl(rawEndpoint) {
+  if (typeof rawEndpoint !== 'string' || !rawEndpoint) return { ok: false, reason: 'bad-url' }
+  var u
+  try { u = new URL(rawEndpoint) } catch (e) { return { ok: false, reason: 'bad-url' } }
+  if (u.username || u.password) return { ok: false, reason: 'credentials' }
+  var host = stripIpBrackets(u.hostname).toLowerCase()
+  if (!host) return { ok: false, reason: 'bad-host' }
+  var allowHttpLoopback = process.env.LAN_GATE_ALLOW_HTTP_PUSH === '1' && u.protocol === 'http:' && host === '127.0.0.1'
+  if (allowHttpLoopback) return { ok: true, url: u, host: host, allowHttpLoopback: true }
+  if (u.protocol !== 'https:') return { ok: false, reason: 'bad-protocol' }
+  var hostNoDot = host.replace(/\.+$/, '')
+  if (!hostNoDot || hostNoDot === 'localhost' || hostNoDot.endsWith('.localhost') || hostNoDot.endsWith('.local') || hostNoDot.endsWith('.internal')) {
+    return { ok: false, reason: 'non-public-host' }
+  }
+  if (net.isIP(host) && isNonPublicIp(host)) return { ok: false, reason: 'non-public-ip' }
+  return { ok: true, url: u, host: host, allowHttpLoopback: false }
+}
+function resolvePublicPushHost(hostname, cb) {
+  dns.lookup(hostname, { all: true }, function (err, addresses) {
+    if (err) {
+      // Unresolvable hostnames cannot be connected to; deliverPush enforces
+      // fail-closed DNS-pinned validation before opening any socket.
+      if (err.code === 'ENOTFOUND' || err.code === 'EAI_AGAIN' || err.code === 'ENODATA') {
+        cb(null, [])
+        return
+      }
+      cb(err)
+      return
+    }
+    if (!Array.isArray(addresses) || addresses.length === 0) {
+      cb(null, [])
+      return
+    }
+    for (var i = 0; i < addresses.length; i++) {
+      if (!addresses[i] || isNonPublicIp(addresses[i].address)) {
+        cb(new Error('push endpoint resolved to non-public IP'))
+        return
+      }
+    }
+    cb(null, addresses)
+  })
+}
+function createPublicPushLookup() {
+  return function publicPushLookup(hostname, options, callback) {
+    if (typeof options === 'function') { callback = options; options = {} }
+    var opts = options || {}
+    var lookupOpts = { all: true }
+    if (opts.family) lookupOpts.family = opts.family
+    if (opts.hints) lookupOpts.hints = opts.hints
+    if (opts.verbatim !== undefined) lookupOpts.verbatim = opts.verbatim
+    dns.lookup(hostname, lookupOpts, function (err, addresses) {
+      if (err) { callback(err); return }
+      if (!Array.isArray(addresses) || addresses.length === 0) {
+        callback(new Error('push endpoint resolved no addresses'))
+        return
+      }
+      for (var i = 0; i < addresses.length; i++) {
+        if (!addresses[i] || isNonPublicIp(addresses[i].address)) {
+          callback(new Error('push endpoint resolved to non-public IP'))
+          return
+        }
+      }
+      if (opts.all) callback(null, addresses)
+      else callback(null, addresses[0].address, addresses[0].family)
+    })
+  }
+}
 function hasForwardHeaders(req) { return req.headers['x-forwarded-for'] !== undefined || req.headers['x-forwarded-proto'] !== undefined || req.headers['x-forwarded-host'] !== undefined }
 
 // Resolve who is really talking to us. Forwarded headers are only trusted
@@ -831,7 +1026,13 @@ function verifyHostedGrantCallback(grant, routeId, cb) {
     'x-zen-remote-hosted-secret': HOSTED_SECRET
   }
   if (RELAY_SECRET) headers['x-zen-remote-secret'] = RELAY_SECRET
-  var vReq = transport.request(parsed, { method: 'POST', headers: headers }, function (vRes) {
+  var reqOpts = { method: 'POST', headers: headers }
+  if (parsed.protocol === 'https:') {
+    var parsedHost = unbracketHost(parsed.hostname)
+    reqOpts.rejectUnauthorized = !isLoopbackTrustedHost(parsedHost)
+    if (!net.isIP(parsedHost)) reqOpts.servername = parsedHost
+  }
+  var vReq = transport.request(parsed, reqOpts, function (vRes) {
     var chunks = []
     vRes.on('data', function (c) { if (chunks.length < 16) chunks.push(c) })
     vRes.on('end', function () {
@@ -1108,7 +1309,7 @@ function copyScript(lang) { return 'var C=' + JSON.stringify(copyOf(lang)).repla
 // cannot install the PWA and can burn a one-time login link before the user
 // reaches a real browser. Detect them on the server so the credential stays
 // untouched until a system browser opens the same URL.
-var IN_APP_WEBVIEW_UA_RE = /MicroMessenger|QQ\/|Qzone|Lark|Feishu|DingTalk|Xiaohongshu|XiaoHongShu|xhslink|discover\/|xhs|BytedanceWebview|aweme|Douyin|Weibo/i
+var IN_APP_WEBVIEW_UA_RE = /MicroMessenger|QQ\/|Qzone|Lark|Feishu|DingTalk|Xiaohongshu|XiaoHongShu|xhslink|discover\/|\bxhs\b|FBAN|FBAV|Instagram|Line\/|BytedanceWebview|aweme|Douyin|Weibo|\bwv\b/i
 function isInAppWebViewUA(ua) { return IN_APP_WEBVIEW_UA_RE.test(String(ua || '')) }
 
 // A browser document navigation (sec-fetch-mode: navigate, or an Accept that
@@ -1392,7 +1593,7 @@ function statusHandler(req, res) {
     }
   })
   json(req, res, 200, {
-    state: 'running', host: LISTEN_HOST, port: PROXY_PORT, target: TARGET_HOST + ':' + TARGET_PORT, pwa: true,
+    state: 'running', host: LISTEN_HOST, port: PROXY_PORT, target: TARGET_AUTHORITY, pwa: true,
     // 0.1.2 浏览器鉴权模式：token 存在 = 自动交换；缺失 = 0.1.1 直连。只报有无。
     upstreamAuth: UPSTREAM_TOKEN === null ? 'none' : 'token',
     pairing: (pairing && pairing.expiresAt > Date.now()) ? pairing : null,
@@ -1601,21 +1802,35 @@ function actionHandler(req, res) {
 
 // Compress textual gateway responses (>=1 KiB) when the client accepts gzip.
 const GZIPPABLE_PWA_EXTS = { '.js': 1, '.mjs': 1, '.css': 1, '.html': 1, '.svg': 1, '.json': 1 }
-function maybeGzip(req, buf, headers) {
+function acceptsGzip(req) {
   var ae = String((req && req.headers && req.headers['accept-encoding']) || '')
-  if (buf.length >= 1024 && /\bgzip\b/i.test(ae)) {
-    var gz = zlib.gzipSync(buf, { level: 4 })
-    headers['content-encoding'] = 'gzip'
-    var varyKey = headers.Vary !== undefined ? 'Vary' : 'vary'
-    var vary = headers[varyKey] ? String(headers[varyKey]) : ''
-    if (!/\baccept-encoding\b/i.test(vary)) {
-      headers[varyKey] = vary ? vary + ', Accept-Encoding' : 'Accept-Encoding'
-    }
-    headers['content-length'] = String(gz.length)
-    return gz
+  return /\bgzip\b/i.test(ae)
+}
+function appendVaryAcceptEncoding(headers) {
+  var varyKey = headers.Vary !== undefined ? 'Vary' : 'vary'
+  var vary = headers[varyKey] ? String(headers[varyKey]) : ''
+  if (!/\baccept-encoding\b/i.test(vary)) {
+    headers[varyKey] = vary ? vary + ', Accept-Encoding' : 'Accept-Encoding'
+  }
+}
+function maybeGzip(req, buf, headers, cb) {
+  var compressible = buf.length >= 1024
+  if (compressible) appendVaryAcceptEncoding(headers)
+  if (compressible && acceptsGzip(req)) {
+    zlib.gzip(buf, { level: 4 }, function (err, gz) {
+      if (err || !gz) {
+        headers['content-length'] = String(buf.length)
+        cb(buf)
+        return
+      }
+      headers['content-encoding'] = 'gzip'
+      headers['content-length'] = String(gz.length)
+      cb(gz)
+    })
+    return
   }
   headers['content-length'] = String(buf.length)
-  return buf
+  cb(buf)
 }
 
 // ---- PWA asset serving ------------------------------------------------------
@@ -1624,31 +1839,100 @@ const PWA_FILE_TYPES = {
   '.css': 'text/css; charset=utf-8', '.html': 'text/html; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png',
   '.webp': 'image/webp', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf'
 }
+const pwaAssetCache = new Map()
+let pwaManifestBase = null
+function loadPwaAssetCache() {
+  pwaAssetCache.clear()
+  pwaManifestBase = null
+  let offlineText = ''
+  try { offlineText = fs.readFileSync(path.join(PWA_DIR, 'offline.html'), 'utf8') } catch (e) {}
+  const activeRealDirs = new Set()
+  try { activeRealDirs.add(fs.realpathSync(PWA_DIR)) } catch (e) {}
+  function walk(dir, prefix) {
+    let entries
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch (e) { return }
+    for (let i = 0; i < entries.length; i++) {
+      const ent = entries[i]
+      const abs = path.join(dir, ent.name)
+      const rel = prefix ? prefix + '/' + ent.name : ent.name
+      let isDir = ent.isDirectory()
+      let isFile = ent.isFile()
+      if (ent.isSymbolicLink()) {
+        let target
+        try { target = fs.statSync(abs) } catch (e) { continue }
+        isDir = target.isDirectory()
+        isFile = target.isFile()
+      }
+      if (isDir) {
+        let real
+        try { real = fs.realpathSync(abs) } catch (e) { continue }
+        if (activeRealDirs.has(real)) continue
+        activeRealDirs.add(real)
+        try { walk(abs, rel) } finally { activeRealDirs.delete(real) }
+        continue
+      }
+      if (!isFile) continue
+      let body
+      try { body = fs.readFileSync(abs) } catch (e) { continue }
+      if (rel === 'sw.js') {
+        // Keep the first offline navigation usable even if precaching failed.
+        body = Buffer.from(body.toString('utf8').replace("const OFFLINE_TEMPLATE = ''", () =>
+          'const OFFLINE_TEMPLATE = ' + JSON.stringify(offlineText)))
+      }
+      if (rel === 'manifest.json') {
+        try {
+          const parsed = JSON.parse(body.toString('utf8'))
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) pwaManifestBase = parsed
+        } catch (e) {}
+      }
+      const ext = path.extname(ent.name).toLowerCase()
+      const gzippable = Boolean(GZIPPABLE_PWA_EXTS[ext])
+      const gzip = (gzippable && body.length >= 1024) ? zlib.gzipSync(body, { level: 4 }) : null
+      pwaAssetCache.set(rel, {
+        body: body,
+        gzip: gzip,
+        etag: weakEtagForSignature(body),
+        contentType: PWA_FILE_TYPES[ext] || 'application/octet-stream',
+        serviceWorkerAllowed: rel === 'sw.js'
+      })
+    }
+  }
+  walk(PWA_DIR, '')
+}
+loadPwaAssetCache()
+
 function servePwaAsset(req, res) {
   const p = String(req.url || '').split('?')[0]
   if (p.indexOf('/pwa/') !== 0) return false
   const rel = p.slice('/pwa/'.length)
-  if (rel.indexOf('..') !== -1 || rel.indexOf('\0') !== -1) return false
-  const abs = path.normalize(path.join(PWA_DIR, rel))
-  if (abs.indexOf(path.normalize(PWA_DIR)) !== 0) return false
-  let body
-  try { body = fs.readFileSync(abs) } catch (e) { return false }
-  if (rel === 'sw.js') {
-    // Keep the first offline navigation usable even if precaching failed.
-    const offline = readPwaText('offline.html')
-    body = Buffer.from(body.toString('utf8').replace("const OFFLINE_TEMPLATE = ''", () =>
-      'const OFFLINE_TEMPLATE = ' + JSON.stringify(offline)))
+  if (!rel || rel.indexOf('..') !== -1 || rel.indexOf('\0') !== -1 || rel.indexOf('\\') !== -1) return false
+  const normalized = path.posix.normalize(rel).replace(/^\/+/, '')
+  if (!normalized || normalized.indexOf('..') === 0) return false
+  const entry = pwaAssetCache.get(normalized)
+  if (!entry) return false
+  if ((req.method === 'GET' || req.method === 'HEAD') && ifNoneMatchMatches(req.headers['if-none-match'], entry.etag)) {
+    const notModifiedHeaders = { 'Cache-Control': 'no-cache', 'ETag': entry.etag }
+    // sw.js is served from /pwa/ but must control the whole app (scope "/",
+    // matching start_url). This header is what lets a worker ask for a scope
+    // wider than its own script directory — paired with { scope: '/' } on the
+    // register() call in inject.js.
+    if (entry.serviceWorkerAllowed) notModifiedHeaders['Service-Worker-Allowed'] = '/'
+    if (entry.gzip) notModifiedHeaders['Vary'] = 'Accept-Encoding'
+    res.writeHead(304, sanitizeOutHeaders(req, notModifiedHeaders))
+    res.end()
+    return true
   }
-  const ext = path.extname(abs).toLowerCase()
-  const headers = { 'Content-Type': PWA_FILE_TYPES[ext] || 'application/octet-stream', 'Cache-Control': 'no-cache' }
-  // sw.js is served from /pwa/ but must control the whole app (scope "/",
-  // matching start_url). This header is what lets a worker ask for a scope
-  // wider than its own script directory — paired with { scope: '/' } on the
-  // register() call in inject.js.
-  if (rel === 'sw.js') headers['Service-Worker-Allowed'] = '/'
-  const out = GZIPPABLE_PWA_EXTS[ext] ? maybeGzip(req, body, headers) : body
+  const headers = { 'Content-Type': entry.contentType, 'Cache-Control': 'no-cache', 'ETag': entry.etag }
+  if (entry.serviceWorkerAllowed) headers['Service-Worker-Allowed'] = '/'
+  if (entry.gzip) appendVaryAcceptEncoding(headers)
+  let out = entry.body
+  if (entry.gzip && acceptsGzip(req)) {
+    out = entry.gzip
+    headers['content-encoding'] = 'gzip'
+  }
+  headers['content-length'] = String(out.length)
   res.writeHead(200, sanitizeOutHeaders(req, headers))
-  res.end(out)
+  res.end(req.method === 'HEAD' ? undefined : out)
   return true
 }
 
@@ -1660,24 +1944,20 @@ function serveManifest(req, res) {
   if (!handoff || !resolveInstallHandoff(handoff)) {
     return servePwaAsset(req, res)
   }
-  var body
-  try {
-    body = fs.readFileSync(path.join(PWA_DIR, 'manifest.json'), 'utf8')
-  } catch (e) {
-    return false
+  if (!pwaManifestBase) {
+    return pwaAssetCache.has('manifest.json') ? servePwaAsset(req, res) : false
   }
-  try {
-    var manifest = JSON.parse(body)
-    manifest.start_url = '/lan-gate/pwa-handoff?t=' + encodeURIComponent(handoff)
-    res.writeHead(200, sanitizeOutHeaders(req, {
-      'Content-Type': 'application/manifest+json; charset=utf-8',
-      'Cache-Control': 'no-store'
-    }))
-    res.end(req.method === 'HEAD' ? undefined : JSON.stringify(manifest))
-    return true
-  } catch (e) {
-    return servePwaAsset(req, res)
-  }
+  var manifest = Object.assign({}, pwaManifestBase, {
+    start_url: '/lan-gate/pwa-handoff?t=' + encodeURIComponent(handoff)
+  })
+  var payload = Buffer.from(JSON.stringify(manifest), 'utf8')
+  res.writeHead(200, sanitizeOutHeaders(req, {
+    'Content-Type': 'application/manifest+json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': String(payload.length)
+  }))
+  res.end(req.method === 'HEAD' ? undefined : payload)
+  return true
 }
 
 function pwaHandoffHandler(req, res, client, local, device) {
@@ -1720,7 +2000,11 @@ const UUID_POLYFILL = 'if(!window.crypto||!window.crypto.randomUUID){window.cryp
   'return h}}'
 
 function injectDeviceAttr(html, kind) { if (!kind) return html; var m = html.match(/<html[^>]*/i); if (!m) return html; return html.slice(0, m.index) + m[0] + ' data-lan-device="' + kind + '"' + html.slice(m.index + m[0].length) }
-function readPwaText(name) { try { return fs.readFileSync(path.join(PWA_DIR, name), 'utf8') } catch (e) { return '' } }
+function readPwaText(name) {
+  var cached = pwaAssetCache.get(name)
+  if (cached) return cached.body.toString('utf8')
+  try { return fs.readFileSync(path.join(PWA_DIR, name), 'utf8') } catch (e) { return '' }
+}
 const INJECT_JS = readPwaText('inject.js')
 
 // NOTE (2026-08-17): this used to be where an inline `DEVICE_CSS` <style>
@@ -1944,7 +2228,7 @@ const FAVICON_LINK = '<link rel="icon" href="/pwa/icons/icon.svg" type="image/sv
 // exactly that. Left empty on purpose.
 const THEME_META = ''
 const APPLE_META = '<meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Zen Remote">'
-const APPLE_TOUCH = '<link rel="apple-touch-icon" href="/pwa/icons/icon-192.png">'
+const APPLE_TOUCH = '<link rel="apple-touch-icon" href="/pwa/icons/icon-maskable-192.png">'
 
 // ---- first-paint launch splash ----------------------------------------------
 // Inlined into the first HTML response (and cached in NAV_CACHE for 0-RTT
@@ -1954,6 +2238,7 @@ const APPLE_TOUCH = '<link rel="apple-touch-icon" href="/pwa/icons/icon-192.png"
 const BOOT_SHELL_CSS = [
   '#dsh-zen-boot{position:fixed;inset:0;z-index:2147483010;display:flex;flex-direction:column;align-items:center;gap:12px;padding:max(16px,env(safe-area-inset-top)) 24px max(16px,env(safe-area-inset-bottom));background:var(--dsh-boot-bg,var(--zb-bg));--zb-bg:#fff;color:#111318;font-family:-apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;text-align:center;overflow:auto;--zb-sub:#667085;--zb-track:rgba(15,17,21,.08);--zb-accent:#3D5CFF}',
   '@media (prefers-color-scheme:dark){#dsh-zen-boot{--zb-bg:#151517;color:#f4f5f7;--zb-sub:#9aa3b2;--zb-track:rgba(255,255,255,.12);--zb-accent:#8299ff}}',
+  'body[data-ds-dark-theme] #dsh-zen-boot{--zb-bg:#151517;color:#f4f5f7;--zb-sub:#9aa3b2;--zb-track:rgba(255,255,255,.12);--zb-accent:#8299ff}',
   'html[data-ds-theme-source="light"] #dsh-zen-boot{--zb-bg:#fff;color:#111318;--zb-sub:#667085;--zb-track:rgba(15,17,21,.08);--zb-accent:#3D5CFF}',
   'html[data-ds-theme-source="dark"] #dsh-zen-boot{--zb-bg:#151517;color:#f4f5f7;--zb-sub:#9aa3b2;--zb-track:rgba(255,255,255,.12);--zb-accent:#8299ff}',
   '#dsh-zen-boot>*{flex:none}',
@@ -2020,23 +2305,39 @@ function bootShellScript(lang) {
     'var el=document.getElementById("dsh-zen-boot");if(!el)return;' +
     'try{if(typeof location!=="undefined"&&location.pathname==="/lan-gate/pwa-handoff"&&typeof history!=="undefined"&&typeof history.replaceState==="function"){history.replaceState(null,"","/")}}catch(e){}' +
     'var pwa=typeof window!=="undefined"&&window.__DSH_PWA__;if(pwa&&pwa.startBootShell&&pwa.startBootShell(el))return;' +
+    'var startedAt=typeof Date!=="undefined"&&typeof Date.now==="function"?Date.now():0;' +
+    'try{el.__dshBootStartedAt=startedAt;var pws=typeof window!=="undefined"&&window.__DSH_PWA__;if(pws)pws.__bootShellStartedAt=startedAt}catch(e){}' +
     'var CO=' + copyJson + ';' +
     'var msg=document.getElementById("dsh-zen-boot-msg");' +
     'var btn=null;try{if(typeof el.querySelector==="function")btn=el.querySelector("[data-act=retry]")}catch(e){}' +
-    'var state="starting",retrying=false,resetTimer=null;' +
+    'try{el.__dshBootMsg=msg;el.__dshBootAction=btn}catch(e){}' +
+    'var state="starting",retrying=false,resetTimer=null,slowTimer=null,bootObserver=null,cleaned=false;' +
     'var STATES={starting:{text:null,action:false,disabled:false},slow:{text:CO.slow,action:true,disabled:false},retrying:{text:CO.retrying,action:true,disabled:true},issue:{text:null,action:true,disabled:false}};' +
     'function setAttr(n,v){try{if(typeof el.setAttribute==="function")el.setAttribute(n,v)}catch(e){}}' +
     'function apply(next){state=next;var def=STATES[next]||STATES.starting;var text=def.text;if(text&&msg&&typeof msg.textContent==="string"&&msg.textContent!==text)msg.textContent=text;if(typeof el.setAttribute==="function")el.setAttribute("data-state",next);if(btn){btn.hidden=!def.action;btn.disabled=Boolean(def.disabled);if(def.action&&typeof btn.textContent==="string"){var label=next==="retrying"?CO.retrying:CO.retry;if(btn.textContent!==label)btn.textContent=label}}}' +
     'function scheduleReset(){if(typeof setTimeout!=="function")return;resetTimer=setTimeout(function(){resetTimer=null;retrying=false;if(btn)btn.disabled=false;apply("slow");if(msg)msg.textContent=CO.stillUnreachable},6000)}' +
     'function retry(){if(retrying)return;retrying=true;apply("retrying");try{if(typeof location!=="undefined"&&typeof location.replace==="function")location.replace("/?__dsh_pwa_retry=1")}catch(e){}scheduleReset()}' +
+    'function onSwMessage(ev){var d=ev&&ev.data;if(d&&d.type==="dsh-pwa-launch-meta")applyLaunchMeta(d)}' +
+    'function cleanup(){if(cleaned)return;cleaned=true;' +
+    'if(slowTimer!==null&&typeof clearTimeout==="function"){clearTimeout(slowTimer);slowTimer=null}' +
+    'if(resetTimer!==null&&typeof clearTimeout==="function"){clearTimeout(resetTimer);resetTimer=null}' +
+    'if(bootObserver){try{bootObserver.disconnect()}catch(e){}bootObserver=null}' +
+    'if(typeof document.removeEventListener==="function"){try{document.removeEventListener("DOMContentLoaded",start)}catch(e){}}' +
+    'if(btn&&typeof btn.removeEventListener==="function"){try{btn.removeEventListener("click",retry)}catch(e){}}' +
+    'if(typeof navigator!=="undefined"&&navigator.serviceWorker&&typeof navigator.serviceWorker.removeEventListener==="function"){try{navigator.serviceWorker.removeEventListener("message",onSwMessage)}catch(e){}}' +
+    'try{delete el.__dshBootCleanup}catch(e){el.__dshBootCleanup=null}' +
+    'try{var pw=typeof window!=="undefined"&&window.__DSH_PWA__;if(pw&&pw.__bootShellFallbackCleanup===cleanup)pw.__bootShellFallbackCleanup=null}catch(e){}' +
+    '}' +
+    'el.__dshBootCleanup=cleanup;' +
+    'try{var pw2=typeof window!=="undefined"&&window.__DSH_PWA__;if(pw2)pw2.__bootShellFallbackCleanup=cleanup}catch(e){}' +
     'if(btn&&typeof btn.addEventListener==="function")btn.addEventListener("click",retry);' +
-    'if(typeof setTimeout==="function"){setTimeout(function(){if(state==="starting")apply("slow")},12000)}' +
+    'if(typeof setTimeout==="function"){slowTimer=setTimeout(function(){if(state==="starting")apply("slow")},12000)}' +
     'function applyLaunchMeta(m){if(!m)return;if(m.cache)setAttr("data-zr-cache",String(m.cache));var t=m.serverTiming||m.server_timing||"";if(t)setAttr("data-zr-timing",String(t));if(m.edge!==undefined)setAttr("data-zr-edge",String(m.edge||""));if(m.home!==undefined)setAttr("data-zr-home",String(m.home||""));if(m.path)setAttr("data-zr-path",String(m.path))}' +
-    'if(typeof navigator!=="undefined"&&navigator.serviceWorker&&typeof navigator.serviceWorker.addEventListener==="function"){navigator.serviceWorker.addEventListener("message",function(ev){var d=ev&&ev.data;if(d&&d.type==="dsh-pwa-launch-meta")applyLaunchMeta(d)})}' +
-    'function start(){var root=document.getElementById("root"),obs;' +
+    'if(typeof navigator!=="undefined"&&navigator.serviceWorker&&typeof navigator.serviceWorker.addEventListener==="function"){navigator.serviceWorker.addEventListener("message",onSwMessage)}' +
+    'function start(){var root=document.getElementById("root");' +
     'function check(){if(root&&(!root.childElementCount||(root.childElementCount===1&&root.firstElementChild&&root.firstElementChild.hasAttribute&&root.firstElementChild.hasAttribute("data-dsh-boot"))))return;' +
-    'if(resetTimer!==null&&typeof clearTimeout==="function")clearTimeout(resetTimer);if(obs)obs.disconnect();if(el.parentNode)el.parentNode.removeChild(el)}' +
-    'if(root&&typeof MutationObserver==="function"){obs=new MutationObserver(check);obs.observe(root,{childList:true,subtree:true,attributes:true})}check()}' +
+    'cleanup();if(el.parentNode)el.parentNode.removeChild(el)}' +
+    'if(root&&typeof MutationObserver==="function"){bootObserver=new MutationObserver(check);bootObserver.observe(root,{childList:true,subtree:true,attributes:true})}check()}' +
     'if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",start);else start()' +
     '})()</script>'
 }
@@ -2235,14 +2536,28 @@ function pushSubscribeHandler(req, res, device) {
     if (bodyErrorResponse(req, res, bodyErr)) return
     if (!body) { json(req, res, 400, { ok: false }); return }
     var sub = body.subscription
-    // Real push services are always https; the loopback-http exception exists for tests.
-    var allowHttpLoopback = process.env.LAN_GATE_ALLOW_HTTP_PUSH === '1' && typeof (sub && sub.endpoint) === 'string' && /^http:\/\/127\.0\.0\.1[:/]/.test(sub.endpoint)
-    if (!sub || typeof sub.endpoint !== 'string' || (!/^https:\/\//.test(sub.endpoint) && !allowHttpLoopback)) { json(req, res, 400, { ok: false, reason: 'bad-subscription' }); return }
+    var check = validatePushEndpointUrl(sub && sub.endpoint)
+    if (!sub || !check.ok) { json(req, res, 400, { ok: false, reason: 'bad-subscription' }); return }
     var isNew = !state.pushSubscriptions[device.id]
     if (isNew && Object.keys(state.pushSubscriptions).length >= MAX_PUSH_SUBSCRIPTIONS) { json(req, res, 429, { ok: false, reason: 'too-many-subscriptions' }); return }
-    state.pushSubscriptions[device.id] = { endpoint: sub.endpoint, keys: sub.keys || {}, at: Date.now(), ua: String(req.headers['user-agent'] || '').slice(0, 160) }
-    saveState()
-    json(req, res, 200, { ok: true })
+    function commitSubscription() {
+      if (res.writableEnded || res.destroyed) return
+      if (!state.devices[device.id] || state.devices[device.id] !== device) { json(req, res, 401, { ok: false, reason: 'unpaired' }); return }
+      var stillNew = !state.pushSubscriptions[device.id]
+      if (stillNew && Object.keys(state.pushSubscriptions).length >= MAX_PUSH_SUBSCRIPTIONS) { json(req, res, 429, { ok: false, reason: 'too-many-subscriptions' }); return }
+      state.pushSubscriptions[device.id] = { endpoint: sub.endpoint, keys: sub.keys || {}, at: Date.now(), ua: String(req.headers['user-agent'] || '').slice(0, 160) }
+      saveState()
+      json(req, res, 200, { ok: true })
+    }
+    if (check.allowHttpLoopback || net.isIP(check.host)) {
+      commitSubscription()
+      return
+    }
+    resolvePublicPushHost(check.host, function (dnsErr) {
+      if (res.writableEnded || res.destroyed) return
+      if (dnsErr) { json(req, res, 400, { ok: false, reason: 'bad-subscription' }); return }
+      commitSubscription()
+    })
   })
 }
 function pushStatusHandler(req, res, device) {
@@ -2264,14 +2579,19 @@ function pushToggleHandler(req, res, device) {
 // scheme is honored (real push services are https; tests use http loopback).
 function deliverPush(subscription, payload, cb) {
   if (!webpush) { cb(new Error('web-push-unavailable')); return }
+  var preCheck = validatePushEndpointUrl(subscription && subscription.endpoint)
+  if (!preCheck.ok) { cb(new Error('push endpoint rejected: ' + preCheck.reason)); return }
   var details
   try { details = webpush.generateRequestDetails(subscription, payload, { TTL: 3600 }) } catch (e) { cb(e); return }
-  var u
-  try { u = new URL(details.endpoint) } catch (e) { cb(e); return }
-  var mod = u.protocol === 'https:' ? https : http
+  var check = validatePushEndpointUrl(details.endpoint)
+  if (!check.ok) { cb(new Error('push endpoint rejected: ' + check.reason)); return }
+  var u = check.url
+  var mod = check.allowHttpLoopback ? http : https
   var settled = false
   var done = function (err) { if (settled) return; settled = true; cb(err) }
-  var pReq = mod.request({ hostname: u.hostname, port: u.port, path: u.pathname + u.search, method: details.method, headers: details.headers }, function (pRes) {
+  var reqOpts = { hostname: check.host, port: u.port, path: u.pathname + u.search, method: details.method, headers: details.headers }
+  if (!check.allowHttpLoopback) reqOpts.lookup = createPublicPushLookup()
+  var pReq = mod.request(reqOpts, function (pRes) {
     var chunks = []
     pRes.on('data', function (c) { if (chunks.length < 8) chunks.push(c) })
     pRes.on('error', function (e) { done(e) })
@@ -2293,9 +2613,16 @@ function deliverPush(subscription, payload, cb) {
 
 function stripGatewayCookie(rawCookie) {
   if (!rawCookie) return ''
-  return String(rawCookie).split(';').map(function (part) { return part.trim() }).filter(function (part) {
-    return part !== '' && part.indexOf('lg_device=') !== 0
-  }).join('; ')
+  var parts = String(rawCookie).split(';')
+  var kept = []
+  for (var i = 0; i < parts.length; i++) {
+    var part = parts[i].trim()
+    if (part === '') continue
+    var eq = part.indexOf('=')
+    if (eq >= 0 && part.slice(0, eq).trim() === COOKIE_NAME) continue
+    kept.push(part)
+  }
+  return kept.join('; ')
 }
 
 function normalizeUpstreamSetCookies(rawCookies, isHttps) {
@@ -2325,7 +2652,7 @@ function extractUpstreamAuthCookiePair(rawCookies) {
 
 function hasFreshUpstreamAuthCookie(rawCookie) {
   var auth = cachedUpstreamAuth
-  if (!rawCookie || !auth || auth.target !== TARGET_HOST + ':' + TARGET_PORT) return false
+  if (!rawCookie || !auth || auth.target !== TARGET_AUTHORITY) return false
   var parts = String(rawCookie).split(';')
   var found = false
   for (var i = 0; i < parts.length; i++) {
@@ -2370,7 +2697,7 @@ function appendSetCookies(outHeaders, extraSetCookies) {
 
 function resolveUpstreamAuth(client, rawCookie, forceFresh, cb) {
   if (UPSTREAM_TOKEN === null) { cb(null); return }
-  var targetKey = TARGET_HOST + ':' + TARGET_PORT
+  var targetKey = TARGET_AUTHORITY
   if (!forceFresh && cachedUpstreamAuth !== null && cachedUpstreamAuth.target === targetKey) {
     if (hasFreshUpstreamAuthCookie(rawCookie)) {
       cb(null)
@@ -2390,7 +2717,7 @@ function recordUpstreamAuthCookies(rawCookies) {
   var extracted = extractUpstreamAuthCookiePair(list)
   if (!extracted) return null
   cachedUpstreamAuth = {
-    target: TARGET_HOST + ':' + TARGET_PORT,
+    target: TARGET_AUTHORITY,
     cookieName: extracted.cookieName,
     cookiePair: extracted.cookiePair,
     setCookies: list.slice()
@@ -2484,7 +2811,7 @@ function directSignalHandler(req, res, client, device) {
           }
         })
       })
-      uReq.setTimeout(5000, function () { try { uReq.destroy(new Error('timeout')) } catch (e) {} })
+      uReq.setTimeout(10000, function () { try { uReq.destroy(new Error('timeout')) } catch (e) {} })
       uReq.on('error', function () { json(req, res, 502, { ok: false, reason: 'upstream-unreachable' }) })
       uReq.end(payload)
     }
@@ -2516,13 +2843,38 @@ function pwaDiagHandler(req, res, device) {
   })
 }
 
+function sanitizePushTargetUrl(raw) {
+  if (typeof raw !== 'string') return '/'
+  var trimmed = raw.trim()
+  if (!trimmed || trimmed.charAt(0) !== '/' || trimmed.charAt(1) === '/' || trimmed.indexOf('\\') >= 0 || /[\r\n\0]/.test(trimmed)) {
+    return '/'
+  }
+  return trimmed.slice(0, 256)
+}
+
+function sanitizePushMetaString(raw, maxLen) {
+  if (typeof raw !== 'string') return ''
+  return raw.replace(/[\r\n\0]/g, '').trim().slice(0, maxLen)
+}
+
 function pushSendHandler(req, res) {
   if (req.method !== 'POST') { json(req, res, 405, { ok: false, reason: 'post-only' }); return }
   readJsonBody(req, 16384, function (body, bodyErr) {
     if (bodyErrorResponse(req, res, bodyErr)) return
     if (!body) { json(req, res, 400, { ok: false }); return }
-    // Deliberately no conversation content: title + optional session label only.
-    var payload = JSON.stringify({ title: String(body.title || copyOf(langOf(req)).turnEnd).slice(0, 80), body: String(body.body || '').slice(0, 120), tag: String(body.tag || 'dsh-agent-done'), data: { url: '/' } })
+    // Deliberately no conversation content: title + optional session label, tag, and routing metadata only.
+    var rawData = (body.data && typeof body.data === 'object' && !Array.isArray(body.data)) ? body.data : {}
+    var safeTag = sanitizePushMetaString(body.tag, 128) || 'dsh-agent-done'
+    var safeUrl = sanitizePushTargetUrl(typeof body.url === 'string' ? body.url : rawData.url)
+    var safeSessionId = sanitizePushMetaString(typeof body.sessionId === 'string' ? body.sessionId : rawData.sessionId, 128)
+    var pushData = { url: safeUrl }
+    if (safeSessionId) pushData.sessionId = safeSessionId
+    var payload = JSON.stringify({
+      title: String(body.title || copyOf(langOf(req)).turnEnd).slice(0, 80),
+      body: String(body.body || '').slice(0, 120),
+      tag: safeTag,
+      data: pushData
+    })
     var ids = Object.keys(state.pushSubscriptions).filter(function (id) {
       var dev = state.devices[id]
       return dev && dev.pushEnabled !== false
@@ -2566,9 +2918,15 @@ function cleanHeaders(req, clientIp, device) {
     // reach upstream, never one a client brought along.
     if (lk.indexOf('x-zen-remote-') === 0) continue
     if (wantsHtml && lk === 'accept-encoding') continue
+    if (lk === 'cookie') {
+      var strippedCookie = stripGatewayCookie(headers[k])
+      if (strippedCookie) out['cookie'] = strippedCookie
+      continue
+    }
     out[k] = headers[k]
   }
-  var targetOrigin = 'http://' + TARGET_HOST + ':' + TARGET_PORT
+  var targetOrigin = TARGET_URL_BASE ? TARGET_URL_BASE.origin : TARGET_PROTOCOL + '//' + TARGET_AUTHORITY
+  var targetHostHeader = TARGET_URL_BASE ? TARGET_URL_BASE.host : TARGET_AUTHORITY
   // DSH's /api trust fence validates browser Origin/Referer against its own
   // origin; dropping Origin (the old behavior) or leaking the public domain
   // breaks state-changing plugin calls (e.g. dshmarket installs). Requests
@@ -2579,7 +2937,7 @@ function cleanHeaders(req, clientIp, device) {
   if (typeof headers.referer === 'string') {
     try { var refUrl = new URL(headers.referer); out['referer'] = targetOrigin + refUrl.pathname + refUrl.search } catch (e) { delete out['referer'] }
   }
-  out['host'] = TARGET_HOST + ':' + TARGET_PORT
+  out['host'] = targetHostHeader
   out['x-forwarded-for'] = clientIp
   // Marking headers: only for requests that passed device auth. The local
   // user's requests stay unmarked — DSH sees them exactly as when it is
@@ -2723,8 +3081,10 @@ function isContentAddressedAsset(pathname) {
 
 // The launch signature binds the weak ETag to the full launch identity: the
 // ordered __DSH_BOOT__ graph, every script/stylesheet URL, inline script
-// hashes (UUID polyfill / pwaBoot / boot shell) and the pwaBoot config digest.
-// Unknown shell structures are never eligible for 304.
+// hashes (UUID polyfill / pwaBoot / boot shell), the pwaBoot config digest and
+// the injected shell head tags (icon, apple-touch-icon, manifest, PWA meta) so
+// an icon-link upgrade invalidates a stale 304. Unknown shell structures are
+// never eligible for 304.
 function hashText(value) {
   return crypto.createHash('sha256').update(String(value || '')).digest('base64')
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
@@ -2846,8 +3206,16 @@ function isLaunchStructureValid(html) {
 function launchSignatureFromHtml(html, bootSig, bootDigest) {
   var text = String(html || '')
   var identities = []
+  var shellHead = []
   var inline = []
   eachHtmlTag(text, function (tag, attrs, meta) {
+    if (tag === 'meta') {
+      var metaName = readHtmlAttr(attrs, 'name').toLowerCase()
+      if (metaName === 'mobile-web-app-capable' || metaName === 'apple-mobile-web-app-title') {
+        shellHead.push('meta:' + metaName + ':' + decodeHtmlAttr(readHtmlAttr(attrs, 'content')))
+      }
+      return
+    }
     if (tag === 'script') {
       if (meta.closeStart >= 0) inline.push(hashText(text.slice(meta.end, meta.closeStart)))
       var src = decodeHtmlAttr(readHtmlAttr(attrs, 'src'))
@@ -2861,18 +3229,29 @@ function launchSignatureFromHtml(html, bootSig, bootDigest) {
     if (!href) return
     var isPreload = rel.indexOf('preload') !== -1 || rel.indexOf('modulepreload') !== -1
     var isStyle = rel.indexOf('stylesheet') !== -1 || as === 'style'
-    if (!isPreload && !isStyle && as !== 'script') return
-    identities.push('link:' + rel + ':' + as + ':' + normalizeRouteKey(href))
+    if (isPreload || isStyle || as === 'script') {
+      identities.push('link:' + rel + ':' + as + ':' + normalizeRouteKey(href))
+      return
+    }
+    var relTokens = rel.split(/\s+/)
+    if (relTokens.indexOf('icon') !== -1 || relTokens.indexOf('apple-touch-icon') !== -1 || relTokens.indexOf('manifest') !== -1) {
+      var type = decodeHtmlAttr(readHtmlAttr(attrs, 'type'))
+      var sizes = decodeHtmlAttr(readHtmlAttr(attrs, 'sizes'))
+      var shellHref = normalizeRouteKey(href)
+      if (relTokens.indexOf('manifest') !== -1) shellHref = shellHref.split('?')[0]
+      shellHead.push('link:' + rel + ':' + type + ':' + sizes + ':' + shellHref)
+    }
   })
   return JSON.stringify({
     identities: identities,
+    shellHead: shellHead,
     inline: inline,
     boot: bootSig,
     pwaBoot: bootDigest
   })
 }
 function weakEtagForSignature(signature) {
-  var digest = crypto.createHash('sha256').update(String(signature)).digest('base64')
+  var digest = crypto.createHash('sha256').update(Buffer.isBuffer(signature) ? signature : String(signature)).digest('base64')
     .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '').slice(0, 32)
   return 'W/"' + digest + '"'
 }
@@ -3365,16 +3744,28 @@ function sendPluginPartsResponse(req, res, entries, parts, extraSetCookies, forc
   }
   appendSetCookies(headers, extraSetCookies)
   var body = payload.body
-  if (forceGzip) {
-    body = zlib.gzipSync(body, { level: 4 })
-    headers['Content-Encoding'] = 'gzip'
-    headers['Content-Length'] = String(body.length)
-    headers['Vary'] = 'Accept-Encoding'
-  } else {
-    body = maybeGzip(req, body, headers)
+  function finish(outBody) {
+    if (res.writableEnded || res.destroyed || res.headersSent) return
+    try {
+      res.writeHead(200, sanitizeOutHeaders(req, headers))
+      res.end(req.method === 'HEAD' ? undefined : outBody)
+    } catch (e) { try { res.end() } catch (e2) {} }
   }
-  res.writeHead(200, sanitizeOutHeaders(req, headers))
-  res.end(req.method === 'HEAD' ? undefined : body)
+  if (forceGzip) {
+    zlib.gzip(body, { level: 4 }, function (err, gz) {
+      if (res.writableEnded || res.destroyed || res.headersSent) return
+      if (err || !gz) {
+        json(req, res, 500, { ok: false, reason: 'compression-failed' })
+        return
+      }
+      headers['Content-Encoding'] = 'gzip'
+      headers['Content-Length'] = String(gz.length)
+      headers['Vary'] = 'Accept-Encoding'
+      finish(gz)
+    })
+  } else {
+    maybeGzip(req, body, headers, finish)
+  }
 }
 function handlePluginComboRequest(req, res, client, device, fallback, signal) {
   if (req.method !== 'GET' && req.method !== 'HEAD') { fallback(); return }
@@ -3500,9 +3891,13 @@ function pluginHashesHandler(req, res, client, device, signal) {
     var headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }
     appendSetCookies(headers, extraSetCookies)
     var payload = Buffer.from(JSON.stringify({ ok: true, rev: manifest.rev, hashes: hashes }), 'utf8')
-    var body = maybeGzip(req, payload, headers)
-    res.writeHead(200, sanitizeOutHeaders(req, headers))
-    res.end(body)
+    maybeGzip(req, payload, headers, function (body) {
+      if (res.writableEnded || res.destroyed || res.headersSent) return
+      try {
+        res.writeHead(200, sanitizeOutHeaders(req, headers))
+        res.end(body)
+      } catch (e) { try { res.end() } catch (e2) {} }
+    })
   }
   if (!missing.length) {
     sendHashes(null)
@@ -3619,21 +4014,30 @@ function sendUpstreamResponse(req, res, device, upRes, extraSetCookies) {
           ? weakEtagForSignature(launchSignatureFromHtml(html, bootSig, pwaBootDigest(lang, viaGateway)))
           : null
         if ((upRes.statusCode || 0) === 200 && etag) outHeaders['etag'] = etag
-        if (etag && (upRes.statusCode || 0) === 200 && String(req.headers['x-dsh-sw-revalidate'] || '') === '1' &&
+        if (etag && (upRes.statusCode || 0) === 200 && (req.method === 'GET' || req.method === 'HEAD') &&
+            String(req.headers['x-dsh-sw-revalidate'] || '') === '1' &&
             ifNoneMatchMatches(req.headers['if-none-match'], etag)) {
           delete outHeaders['content-length']
           delete outHeaders['content-encoding']
           var notModifiedHeaders = sanitizeOutHeaders(req, { 'Cache-Control': 'no-store', 'ETag': etag })
+          var upstreamVary = outHeaders.vary !== undefined ? outHeaders.vary : outHeaders.Vary
+          if (upstreamVary !== undefined) notModifiedHeaders['Vary'] = String(upstreamVary)
           appendSetCookies(notModifiedHeaders, extraSetCookies)
+          if (Buffer.byteLength(html, 'utf8') >= 1024) appendVaryAcceptEncoding(notModifiedHeaders)
           res.writeHead(304, notModifiedHeaders)
           res.end()
           return
         }
         delete outHeaders['content-length']
         var rawBuf = Buffer.from(html, 'utf8')
-        var payload = maybeGzip(req, rawBuf, outHeaders)
-        res.writeHead(upRes.statusCode || 502, outHeaders)
-        res.end(payload)
+        var statusCode = upRes.statusCode || 502
+        maybeGzip(req, rawBuf, outHeaders, function (payload) {
+          if (res.writableEnded || res.destroyed || res.headersSent) return
+          try {
+            res.writeHead(statusCode, outHeaders)
+            res.end(payload)
+          } catch (e) { try { res.end() } catch (e2) {} }
+        })
       } catch (e) { try { res.end() } catch (e2) {} }
     })
     upRes.on('error', function () { if (!done) { done = true; try { res.end() } catch (e) {} } })
@@ -4475,7 +4879,7 @@ server.listen(PROXY_PORT, LISTEN_HOST, function () {
   var bound = server.address()
   if (bound && typeof bound.port === 'number') PROXY_PORT = bound.port
   writeRuntimePort(PROXY_PORT)
-  console.log('[lan-gate] listening on ' + LISTEN_HOST + ':' + PROXY_PORT + ' -> ' + TARGET_HOST + ':' + TARGET_PORT + ' (pwa=on, auth=pairing)')
+  console.log('[lan-gate] listening on ' + LISTEN_HOST + ':' + PROXY_PORT + ' -> ' + TARGET_AUTHORITY + ' (pwa=on, auth=pairing)')
 })
 
 var sweep = setInterval(function () {
@@ -4493,14 +4897,7 @@ var sweep = setInterval(function () {
   if (lastSeenDirty) { lastSeenDirty = false; saveState() }
 }, 3000)
 function shutdown() { clearInterval(sweep); if (lastSeenDirty) saveState(); removeRuntimePort(); try { server.close() } catch (e) {} try { if (hostedTcpServer) hostedTcpServer.close() } catch (e) {} try { if (hostedTlsServer) hostedTlsServer.close() } catch (e) {} process.exit(0) }
-// CP4: a parent that dies without a SIGTERM (crash, kill -9) would leave this
-// child holding the port forever as an orphan. Every 5s the parent must still
-// exist — reparented to pid 1, or un-signalable for any reason other than
-// EPERM (which means "exists, not ours"), means it is gone: shut down.
-function parentGone() {
-  if (process.ppid === 1) return true
-  try { process.kill(process.ppid, 0); return false } catch (e) { return !e || e.code !== 'EPERM' }
-}
+function parentGone() { return checkParentGone({}) }
 var parentCheck = setInterval(function () { if (parentGone()) { console.log('[lan-gate] parent process is gone, exiting'); shutdown() } }, Number(process.env.LAN_GATE_ORPHAN_CHECK_MS) || 5000)
 if (typeof parentCheck.unref === 'function') parentCheck.unref()
 process.on('SIGTERM', shutdown)

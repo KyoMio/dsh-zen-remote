@@ -16,6 +16,7 @@ import { TLSSocket } from 'node:tls';
 import { checkPassword, PASSWORD_POLICY_MESSAGE } from './password-policy.js';
 
 import { decryptSecret, encryptSecret, hashPassword, verifyPassword } from '../master-key.js';
+import type { GatewayIceServer } from '../config.js';
 import { sendMail } from '../mail/smtp-client.js';
 import type { SmtpSecurityMode } from '../mail/smtp-client.js';
 import { renderOtpEmail } from '../mail/templates.js';
@@ -73,6 +74,8 @@ export interface GatewayRuntimeMeta {
   secretSource: 'env' | 'file';
   /** 启动环境变量的对外地址（settings 未配 publicUrl 时的回退） */
   publicUrlFromEnv?: string;
+  /** Optional live UDP STUN drop & reply counters for gateway diagnostics. */
+  getUdpStunStats?: () => import('../peer-hub/udp-stun.js').UdpStunStats;
 }
 
 export interface ApiServerConfig {
@@ -80,6 +83,18 @@ export interface ApiServerConfig {
   publicUrl: string | undefined;
   /** GC-6a 只读运行态元信息；缺省时 /admin/runtime 按保守值呈现 */
   runtimeMeta?: GatewayRuntimeMeta;
+  /** Optional public STUN hostname/IP fallback when consoleHost is null */
+  publicStunHost?: string;
+  /** Optional static ICE/TURN server entries for hosted PWA assignments */
+  iceServers?: readonly GatewayIceServer[];
+}
+
+/** 单遍运行时快照：全网在线设备总数、总实时中转速率以及按用户聚合表 */
+export interface RuntimeStatsSnapshot {
+  totalOnlineDevices: number;
+  totalLiveRelayKbps: number;
+  onlineByUser: Map<string, number>;
+  relayKbpsByUser: Map<string, number>;
 }
 
 /** PG-5 运行时注入：WS 在线表与实时中继速率的查询口；缺省全 0 */
@@ -87,12 +102,19 @@ export interface GatewayRuntimeStats {
   getOnlineCountByNetwork(networkId: string): number;
   getOnlineCountByUser(userId: string): number;
   getRelayKbpsByUser(userId: string): number;
+  snapshotRuntimeStats?(): RuntimeStatsSnapshot;
 }
 
 export const NOOP_RUNTIME_STATS: GatewayRuntimeStats = {
   getOnlineCountByNetwork: () => 0,
   getOnlineCountByUser: () => 0,
   getRelayKbpsByUser: () => 0,
+  snapshotRuntimeStats: () => ({
+    totalOnlineDevices: 0,
+    totalLiveRelayKbps: 0,
+    onlineByUser: new Map(),
+    relayKbpsByUser: new Map(),
+  }),
 };
 
 /** 成员五态操作（含 DELETE 彻底移除与 PATCH 改名）后的事件，供 PG-5 实时通知 WS 与 SSE */

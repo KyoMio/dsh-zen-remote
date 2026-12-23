@@ -36,6 +36,8 @@ export const zh = {
   'attachFailedForbidden': '上传失败（无权限 403）',
   'attachFailedUnavailable': '上传失败（认证服务不可用 503）',
   'attachRemove': '移除附件 {name}',
+  'attachErrorDismiss': '关闭上传错误提示',
+  'sharePreviewClose': '关闭分享卡预览',
   'infoClose': '关闭',
   'infoMode': '模式',
   'infoCwdFallback': '未知目录',
@@ -368,7 +370,6 @@ export const zh = {
   'remoteStatusPeerOfflineClick': '远程节点已离线，无法操作',
   'remoteStatusUnshareFail': '关闭远程失败，请稍后再试',
   'remoteStatusUnshareFailCode': '关闭远程失败（{code}），请稍后再试',
-  'remoteBridgeUnbridgedNote': 'better-sidebar 未在远程会话桥接（服务端未安装、版本不匹配或未允许整机数据），请在主服务端核对插件版本与桥接开关；文件与改动请以会话内消息为准',
   // 远程分组标题的后缀（后台 merge-streams 拿不到界面语言，固定用中文）；
   // 这里登记英文对照，供界面侧需要复述同样状态时使用。
   'remoteGroupOffline': '（离线）',
@@ -440,6 +441,7 @@ export const zh = {
   'wizard.light.pass': '正常',
   'wizard.light.pending': '待验证',
   'wizard.light.fail': '异常',
+  'wizard.pairTarget.label': '配对目标',
   'wizard.pairTarget.web': '配对手机 / 浏览器（扫码）',
   'wizard.pairTarget.desktop': '配对另一台电脑（桌面客户端）',
   'wizard.startVerify': '生成配对二维码',
@@ -1004,6 +1006,8 @@ export const en: Record<MobileNavKey, string> = {
   'attachFailedForbidden': 'Upload failed (403 forbidden)',
   'attachFailedUnavailable': 'Upload failed (503 unavailable)',
   'attachRemove': 'Remove attachment {name}',
+  'attachErrorDismiss': 'Dismiss upload error',
+  'sharePreviewClose': 'Close share preview',
   'infoClose': 'Close',
   'infoMode': 'Mode',
   'infoCwdFallback': 'Unknown directory',
@@ -1333,7 +1337,6 @@ export const en: Record<MobileNavKey, string> = {
   'remoteStatusPeerOfflineClick': 'Remote peer is offline — nothing to do',
   'remoteStatusUnshareFail': 'Closing the remote failed — try again later',
   'remoteStatusUnshareFailCode': 'Closing the remote failed ({code}) — try again later',
-  'remoteBridgeUnbridgedNote': 'better-sidebar is not bridged for this remote session (missing on server, version mismatch, or consent off) — check plugin version and bridge consent on the host; treat files and changes as session messages only',
   // Remote group title suffixes (the background merger cannot know the UI
   // language and always uses the Chinese forms); the English equivalents
   // live here for UI surfaces that restate the same status.
@@ -1406,6 +1409,7 @@ export const en: Record<MobileNavKey, string> = {
   'wizard.light.pass': 'Ready',
   'wizard.light.pending': 'Waiting',
   'wizard.light.fail': 'Failed',
+  'wizard.pairTarget.label': 'Pairing target',
   'wizard.pairTarget.web': 'Pair Phone / Browser (QR)',
   'wizard.pairTarget.desktop': 'Pair Another Computer (Desktop Client)',
   'wizard.startVerify': 'Generate Pairing QR Code',

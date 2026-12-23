@@ -4,7 +4,7 @@ import type net from 'node:net'
 import { safeNetworkInterfaces } from '../network-interfaces.js'
 import { normalizeIceServerList, normalizeStunServerList, parseIceUrl, type HostedIceServer } from './guidance.js'
 
-interface NdcDataChannel {
+export interface NdcDataChannel {
   getLabel(): string
   isOpen(): boolean
   onOpen(cb: () => void): void
@@ -18,7 +18,7 @@ interface NdcDataChannel {
   close(): void
 }
 
-interface NdcPeerConnection {
+export interface NdcPeerConnection {
   onLocalDescription(cb: (sdp: string, type: string) => void): void
   onLocalCandidate(cb: (candidate: string, mid: string) => void): void
   onGatheringStateChange(cb: (state: string) => void): void
@@ -29,7 +29,7 @@ interface NdcPeerConnection {
   close(): void
 }
 
-interface NdcIceServerObject {
+export interface NdcIceServerObject {
   hostname: string
   port: number
   username?: string
@@ -37,7 +37,7 @@ interface NdcIceServerObject {
   relayType?: 'TurnUdp' | 'TurnTcp' | 'TurnTls'
 }
 
-interface NdcModule {
+export interface NdcModule {
   PeerConnection: new (peerName: string, config: { iceServers: (string | NdcIceServerObject)[]; portRangeBegin?: number; portRangeEnd?: number }) => NdcPeerConnection
   cleanup?: () => void
 }
@@ -68,7 +68,110 @@ export interface HostedDirectBridgeOptions {
   getStunServers?: () => string[]
   getIceServers?: () => HostedIceServer[]
   gatherTimeoutMs?: number
+  ndcModule?: NdcModule
+  gatherSettleMs?: number
+  answerTimeoutMs?: number
+  handshakeTimeoutMs?: number
+  idleTimeoutMs?: number
+  disconnectGraceMs?: number
+  maxSessions?: number
+  maxSessionsPerDevice?: number
   onLog?: (msg: string) => void
+  loadNdc?: () => Promise<NdcModule | { default?: NdcModule } | null>
+  onTelemetryError?: (ev: {
+    subsystem: 'hosted_webrtc'
+    errorCode:
+      | 'webrtc_failed'
+      | 'webrtc_signal_failed'
+      | 'webrtc_ice_timeout'
+      | 'webrtc_ice_failed'
+      | 'webrtc_dc_error'
+  }) => void
+}
+
+/**
+ * Closed set of `handleSignal` failure reasons. The client response, the
+ * `signalFailures` diagnostic map, and the telemetry code all come from this
+ * one vocabulary, so an arbitrary `err.message` never reaches either surface.
+ */
+export const HOSTED_DIRECT_SIGNAL_FAILURE_REASONS = [
+  'bridge-closed',
+  'revoked',
+  'device-revoked',
+  'datachannel-unavailable',
+  'missing-offer',
+  'invalid-offer',
+  'pc-init-failed',
+  'session-closed',
+  'answer-timeout',
+  'other',
+] as const
+
+export type HostedDirectSignalFailureReason = (typeof HOSTED_DIRECT_SIGNAL_FAILURE_REASONS)[number]
+
+/** Expected in a healthy deployment: counted locally, never reported. */
+const NON_ERROR_SIGNAL_REASONS: ReadonlySet<HostedDirectSignalFailureReason> = new Set([
+  'datachannel-unavailable',
+])
+
+const signalFailureErrorCode = (
+  reason: HostedDirectSignalFailureReason,
+): 'webrtc_signal_failed' | 'webrtc_ice_timeout' =>
+  reason === 'answer-timeout' ? 'webrtc_ice_timeout' : 'webrtc_signal_failed'
+
+export interface HostedDirectCandidateCounts {
+  host: number
+  srflx: number
+  relay: number
+  prflx: number
+  other: number
+}
+
+export interface HostedDirectBridgeStats {
+  available: boolean
+  activeSessions: number
+  directRequests: number
+  blockedRequests: number
+  wsOpened: number
+  signalAttempts: number
+  signalSucceeded: number
+  signalFailures: Record<string, number>
+  gatherTimeouts: number
+  candidatesByType: HostedDirectCandidateCounts
+  pcFailed: number
+  pcClosed: number
+  dcErrors: number
+  dcClosed: number
+  callbackErrors: number
+}
+
+const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000
+const DEFAULT_IDLE_TIMEOUT_MS = 120_000
+const DEFAULT_DISCONNECT_GRACE_MS = 5_000
+const DEFAULT_MAX_SESSIONS = 16
+const DEFAULT_MAX_SESSIONS_PER_DEVICE = 2
+
+export type IceCandidateType = 'host' | 'srflx' | 'prflx' | 'relay'
+
+export const DEFAULT_ICE_GATHER_SETTLE_MS = 400
+export const DEFAULT_ICE_GATHER_MAX_MS = 2200
+export const DEFAULT_ICE_ANSWER_TIMEOUT_MS = 3500
+
+const ICE_CANDIDATE_TYPE_RE = /\btyp\s+(host|srflx|prflx|relay)\b/i
+const ICE_MDNS_HOST_RE = /\.local\b/i
+
+export function classifyIceCandidateType(candidate: string): IceCandidateType | null {
+  if (typeof candidate !== 'string' || candidate.length === 0) return null
+  const match = ICE_CANDIDATE_TYPE_RE.exec(candidate)
+  if (match && match[1]) {
+    return match[1].toLowerCase() as IceCandidateType
+  }
+  if (ICE_MDNS_HOST_RE.test(candidate)) return 'host'
+  return null
+}
+
+export function isRemoteIceCandidateType(type: IceCandidateType | null): boolean {
+  return type === 'srflx' || type === 'relay' || type === 'prflx'
 }
 
 function formatIceHost(host: string): string {
@@ -139,6 +242,8 @@ export function resolveHostedIceServers(
 
 export const MAX_CHUNK_BYTES = 16 * 1024
 export const MAX_DC_MESSAGE_BYTES = 128 * 1024
+export const COMPLETE_DRAIN_CAP_MS = 150
+export const COMPLETE_DRAIN_DEBOUNCE_MS = 40
 const MAX_WS_INBOUND_BYTES = 32 * 1024 * 1024
 const MAX_WS_OUTBOUND_BYTES = 64 * 1024 * 1024
 
@@ -325,20 +430,50 @@ interface DirectSession {
   wsPendingReqs: Map<string, http.ClientRequest>
   wsInChunks: Map<string, WsInboundAssembly>
   reqInStreams: Map<string, http.ClientRequest>
+  upstreamReqs: Set<http.ClientRequest>
+  upstreamResponses: Set<http.IncomingMessage>
   pauseTargets: Set<{ pause(): void; resume(): void }>
   outQueue: string[]
   drainTimer: ReturnType<typeof setTimeout> | null
+  handshakeTimer: ReturnType<typeof setTimeout> | null
+  idleTimer: ReturnType<typeof setTimeout> | null
+  disconnectGraceTimer: ReturnType<typeof setTimeout> | null
   pumping: boolean
   closed: boolean
+  pcDisconnected: boolean
+  /** One terminal PC/DC telemetry event per session; late callbacks stay silent. */
+  telemetryEmitted: boolean
+  /** A datachannel closed cleanly (screen lock, tab close, idle) before signaling finished. */
+  closedCleanly: boolean
+  cancelGather?: () => void
 }
 
 export class HostedDirectBridge {
   #ndcPromise: Promise<NdcModule | null> | null = null
   readonly #sessions = new Map<string, DirectSession>()
+  readonly #deviceRevokeEpochs = new Map<string, number>()
+  #revokeEpoch = 0
+  #closed = false
   #available = false
   #directRequests = 0
   #blockedRequests = 0
   #wsOpened = 0
+  #signalAttempts = 0
+  #signalSucceeded = 0
+  readonly #signalFailures = new Map<string, number>()
+  #gatherTimeouts = 0
+  readonly #candidatesByType: HostedDirectCandidateCounts = {
+    host: 0,
+    srflx: 0,
+    relay: 0,
+    prflx: 0,
+    other: 0,
+  }
+  #pcFailed = 0
+  #pcClosed = 0
+  #dcErrors = 0
+  #dcClosed = 0
+  #callbackErrors = 0
 
   constructor(private readonly opts: HostedDirectBridgeOptions) {}
 
@@ -347,32 +482,81 @@ export class HostedDirectBridge {
     return ndc !== null
   }
 
-  stats(): {
-    available: boolean
-    activeSessions: number
-    directRequests: number
-    blockedRequests: number
-    wsOpened: number
-  } {
+  stats(): HostedDirectBridgeStats {
+    const signalFailures: Record<string, number> = {}
+    for (const [reason, count] of this.#signalFailures) {
+      signalFailures[reason] = count
+    }
     return {
       available: this.#available,
       activeSessions: this.#sessions.size,
       directRequests: this.#directRequests,
       blockedRequests: this.#blockedRequests,
       wsOpened: this.#wsOpened,
+      signalAttempts: this.#signalAttempts,
+      signalSucceeded: this.#signalSucceeded,
+      signalFailures,
+      gatherTimeouts: this.#gatherTimeouts,
+      candidatesByType: { ...this.#candidatesByType },
+      pcFailed: this.#pcFailed,
+      pcClosed: this.#pcClosed,
+      dcErrors: this.#dcErrors,
+      dcClosed: this.#dcClosed,
+      callbackErrors: this.#callbackErrors,
     }
   }
 
+  /**
+   * The single telemetry emitter for a failed `handleSignal`. One failure
+   * records one closed-enum key and, unless it is an expected deployment
+   * condition, emits exactly one error event. Callers never pass `err.message`.
+   */
+  #recordSignalFailure(reason: HostedDirectSignalFailureReason, emitTelemetry = true): void {
+    this.#signalFailures.set(reason, (this.#signalFailures.get(reason) ?? 0) + 1)
+    this.opts.onLog?.(`signal failed: ${reason}`)
+    if (!emitTelemetry || NON_ERROR_SIGNAL_REASONS.has(reason)) return
+    try {
+      this.opts.onTelemetryError?.({
+        subsystem: 'hosted_webrtc',
+        errorCode: signalFailureErrorCode(reason),
+      })
+    } catch {}
+  }
+
+  /**
+   * Terminal per-session error emitter. The first PC failure or DC error owns
+   * the session's only event; everything after it (including a second
+   * detector on the same dead connection) stays silent.
+   */
+  #emitSessionTelemetry(
+    session: DirectSession,
+    errorCode: 'webrtc_ice_failed' | 'webrtc_dc_error',
+  ): void {
+    if (session.closed || session.closedCleanly || session.telemetryEmitted) return
+    session.telemetryEmitted = true
+    try { this.opts.onTelemetryError?.({ subsystem: 'hosted_webrtc', errorCode }) } catch {}
+  }
+
+  #recordCallbackError(stage: string): void {
+    this.#callbackErrors += 1
+    this.opts.onLog?.(`callback error (${stage})`)
+  }
+
   async #loadNdc(): Promise<NdcModule | null> {
+    if (this.opts.ndcModule) {
+      this.#available = true
+      return this.opts.ndcModule
+    }
     if (this.#ndcPromise !== null) return this.#ndcPromise
     this.#ndcPromise = (async () => {
       try {
-        const mod = (await import('node-datachannel')) as unknown as NdcModule & { default?: NdcModule }
-        const resolved = typeof mod.PeerConnection === 'function' ? mod : mod.default
+        const mod = (await (this.opts.loadNdc ? this.opts.loadNdc() : import('node-datachannel'))) as unknown as (NdcModule & { default?: NdcModule }) | null | undefined
+        const resolved = mod && typeof mod.PeerConnection === 'function' ? mod : mod?.default
         if (resolved && typeof resolved.PeerConnection === 'function') {
           this.#available = true
           return resolved
         }
+        this.#available = false
         return null
       } catch {
         this.#available = false
@@ -382,15 +566,157 @@ export class HostedDirectBridge {
     return this.#ndcPromise
   }
 
-  async handleSignal(input: HostedDirectSignalRequest): Promise<HostedDirectSignalResponse> {
-    const ndc = await this.#loadNdc()
-    if (ndc === null) return { ok: false, reason: 'datachannel-unavailable' }
-    if (!input.offerSdp || typeof input.offerSdp !== 'string') {
-      return { ok: false, reason: 'missing-offer' }
-    }
+  #handshakeTimeoutMs(): number {
+    const v = this.opts.handshakeTimeoutMs
+    return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : DEFAULT_HANDSHAKE_TIMEOUT_MS
+  }
 
-    if (input.sessionId && this.#sessions.has(input.sessionId)) {
-      this.#closeSession(input.sessionId)
+  #idleTimeoutMs(): number {
+    const v = this.opts.idleTimeoutMs
+    return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : DEFAULT_IDLE_TIMEOUT_MS
+  }
+
+  #disconnectGraceMs(): number {
+    const v = this.opts.disconnectGraceMs
+    return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : DEFAULT_DISCONNECT_GRACE_MS
+  }
+
+  #maxSessions(): number {
+    const v = this.opts.maxSessions
+    return typeof v === 'number' && Number.isFinite(v) && v >= 1 ? Math.floor(v) : DEFAULT_MAX_SESSIONS
+  }
+
+  #maxSessionsPerDevice(): number {
+    const v = this.opts.maxSessionsPerDevice
+    return typeof v === 'number' && Number.isFinite(v) && v >= 1 ? Math.floor(v) : DEFAULT_MAX_SESSIONS_PER_DEVICE
+  }
+
+  #clearHandshakeTimer(session: DirectSession): void {
+    if (session.handshakeTimer !== null) {
+      clearTimeout(session.handshakeTimer)
+      session.handshakeTimer = null
+    }
+  }
+
+  #armHandshakeTimer(session: DirectSession): void {
+    if (session.closed || session.handshakeTimer !== null) return
+    const timer = setTimeout(() => {
+      session.handshakeTimer = null
+      if (!session.closed) {
+        this.#closeSession(session.sessionId)
+      }
+    }, this.#handshakeTimeoutMs())
+    if (typeof timer.unref === 'function') timer.unref()
+    session.handshakeTimer = timer
+  }
+
+  #refreshIdleTimer(session: DirectSession): void {
+    if (session.closed) return
+    if (session.idleTimer !== null) {
+      clearTimeout(session.idleTimer)
+      session.idleTimer = null
+    }
+    const timer = setTimeout(() => {
+      session.idleTimer = null
+      if (!session.closed) {
+        this.#closeSession(session.sessionId)
+      }
+    }, this.#idleTimeoutMs())
+    if (typeof timer.unref === 'function') timer.unref()
+    session.idleTimer = timer
+  }
+
+  #clearDisconnectGraceTimer(session: DirectSession): void {
+    if (session.disconnectGraceTimer !== null) {
+      clearTimeout(session.disconnectGraceTimer)
+      session.disconnectGraceTimer = null
+    }
+  }
+
+  #armDisconnectGraceTimer(session: DirectSession): void {
+    if (session.closed || session.disconnectGraceTimer !== null) return
+    const timer = setTimeout(() => {
+      session.disconnectGraceTimer = null
+      if (!session.closed) {
+        this.#closeSession(session.sessionId)
+      }
+    }, this.#disconnectGraceMs())
+    if (typeof timer.unref === 'function') timer.unref()
+    session.disconnectGraceTimer = timer
+  }
+
+  #onDataChannelOpen(session: DirectSession, dc: NdcDataChannel): void {
+    if (session.closed || session.dc !== dc) return
+    this.#clearHandshakeTimer(session)
+    this.#refreshIdleTimer(session)
+  }
+
+  #isHealthyOpenSession(session: DirectSession): boolean {
+    if (session.closed || session.pcDisconnected) return false
+    return session.dc !== null && session.dc.isOpen()
+  }
+
+  #planAdmission(
+    deviceId: string,
+    ignoreSessionId?: string,
+  ): { ok: true; victims: DirectSession[] } | { ok: false } {
+    const active = new Map<string, DirectSession>()
+    for (const [id, s] of this.#sessions) {
+      if (ignoreSessionId !== undefined && id === ignoreSessionId) continue
+      active.set(id, s)
+    }
+    const victims: DirectSession[] = []
+    const pickVictim = (candidates: DirectSession[]): DirectSession | null => {
+      for (const s of candidates) {
+        if (!this.#isHealthyOpenSession(s)) return s
+      }
+      return null
+    }
+    const maxPerDevice = this.#maxSessionsPerDevice()
+    const deviceSessions = (): DirectSession[] => [...active.values()].filter((s) => s.deviceId === deviceId)
+    while (deviceSessions().length >= maxPerDevice) {
+      const victim = pickVictim(deviceSessions())
+      if (victim === null) return { ok: false }
+      victims.push(victim)
+      active.delete(victim.sessionId)
+    }
+    const maxGlobal = this.#maxSessions()
+    while (active.size >= maxGlobal) {
+      const victim = pickVictim([...active.values()])
+      if (victim === null) return { ok: false }
+      victims.push(victim)
+      active.delete(victim.sessionId)
+    }
+    return { ok: true, victims }
+  }
+
+  async handleSignal(input: HostedDirectSignalRequest): Promise<HostedDirectSignalResponse> {
+    this.#signalAttempts += 1
+    const deviceId = input.deviceId || 'direct'
+    const bridgeClosedAtStart = this.#closed
+    const globalRevokeEpochAtStart = this.#revokeEpoch
+    const deviceRevokeEpochAtStart = this.#deviceRevokeEpochs.get(deviceId) ?? 0
+
+    const ndc = await this.#loadNdc()
+    if (this.#closed || bridgeClosedAtStart) {
+      this.#recordSignalFailure('bridge-closed')
+      return { ok: false, reason: 'bridge-closed' }
+    }
+    if (this.#revokeEpoch !== globalRevokeEpochAtStart) {
+      this.#recordSignalFailure('revoked')
+      return { ok: false, reason: 'revoked' }
+    }
+    if ((this.#deviceRevokeEpochs.get(deviceId) ?? 0) !== deviceRevokeEpochAtStart) {
+      this.#recordSignalFailure('device-revoked')
+      return { ok: false, reason: 'device-revoked' }
+    }
+    if (ndc === null) {
+      this.#recordSignalFailure('datachannel-unavailable')
+      return { ok: false, reason: 'datachannel-unavailable' }
+    }
+    if (!input.offerSdp || typeof input.offerSdp !== 'string') {
+      this.#recordSignalFailure('missing-offer')
+      return { ok: false, reason: 'missing-offer' }
     }
 
     const sessionId = randomBytes(12).toString('hex')
@@ -400,10 +726,16 @@ export class HostedDirectBridge {
       input.stunServers,
     )
 
-    const pc = new ndc.PeerConnection(`zr-direct-${sessionId.slice(0, 8)}`, { iceServers })
+    let pc: NdcPeerConnection
+    try {
+      pc = new ndc.PeerConnection(`zr-direct-${sessionId.slice(0, 8)}`, { iceServers })
+    } catch {
+      this.#recordSignalFailure('pc-init-failed')
+      return { ok: false, reason: 'pc-init-failed' }
+    }
     const session: DirectSession = {
       sessionId,
-      deviceId: input.deviceId || 'direct',
+      deviceId,
       ...(typeof input.authCookie === 'string' && input.authCookie !== '' ? { authCookie: input.authCookie } : {}),
       pc,
       dc: null,
@@ -411,97 +743,257 @@ export class HostedDirectBridge {
       wsPendingReqs: new Map(),
       wsInChunks: new Map(),
       reqInStreams: new Map(),
+      upstreamReqs: new Set(),
+      upstreamResponses: new Set(),
       pauseTargets: new Set(),
       outQueue: [],
       drainTimer: null,
+      handshakeTimer: null,
+      idleTimer: null,
+      disconnectGraceTimer: null,
       pumping: false,
       closed: false,
+      pcDisconnected: false,
+      telemetryEmitted: false,
+      closedCleanly: false,
     }
-    this.#sessions.set(sessionId, session)
 
     const localCandidates: Array<{ candidate: string; mid: string }> = []
     let answerSdp: string | null = null
     let answerType = 'answer'
     let gathered = false
+    let gatherTimedOut = false
+    let candidateBudgetExpired = false
+
+    const maxGatherMs = this.opts.gatherTimeoutMs ?? DEFAULT_ICE_GATHER_MAX_MS
+    const settleMs = Math.min(this.opts.gatherSettleMs ?? DEFAULT_ICE_GATHER_SETTLE_MS, maxGatherMs)
+    const answerTimeoutMs = this.opts.answerTimeoutMs ?? Math.max(DEFAULT_ICE_ANSWER_TIMEOUT_MS, maxGatherMs)
 
     const gatherPromise = new Promise<void>((resolve) => {
       let settled = false
       let completeDrainTimer: ReturnType<typeof setTimeout> | null = null
+      let completeDrainDeadline: number | null = null
+      let settleTimer: ReturnType<typeof setTimeout> | null = null
+      const clearSettleTimer = () => {
+        if (settleTimer === null) return
+        clearTimeout(settleTimer)
+        settleTimer = null
+      }
       const done = () => {
         if (settled) return
         settled = true
-        clearTimeout(timer)
-        if (completeDrainTimer !== null) clearTimeout(completeDrainTimer)
+        clearTimeout(maxGatherTimer)
+        clearTimeout(answerTimer)
+        clearSettleTimer()
+        if (completeDrainTimer !== null) {
+          clearTimeout(completeDrainTimer)
+          completeDrainTimer = null
+        }
         resolve()
       }
+      session.cancelGather = done
+      const scheduleCompleteDrain = (delayMs: number) => {
+        if (settled) return
+        if (completeDrainTimer !== null) {
+          clearTimeout(completeDrainTimer)
+          completeDrainTimer = null
+        }
+        if (delayMs <= 0) {
+          done()
+          return
+        }
+        completeDrainTimer = setTimeout(done, delayMs)
+        if (typeof completeDrainTimer.unref === 'function') completeDrainTimer.unref()
+      }
+      const onCandidateBudgetExpired = () => {
+        if (settled || candidateBudgetExpired) return
+        candidateBudgetExpired = true
+        clearTimeout(maxGatherTimer)
+        clearSettleTimer()
+        if (answerSdp !== null) done()
+      }
+      const armSettleTimer = () => {
+        if (settled || gathered || candidateBudgetExpired || settleTimer !== null) return
+        settleTimer = setTimeout(onCandidateBudgetExpired, settleMs)
+        if (typeof settleTimer.unref === 'function') settleTimer.unref()
+      }
       const finishWhenReady = () => {
-        if (answerSdp === null || !gathered) return
-        if (localCandidates.length > 0) {
+        if (settled || answerSdp === null) return
+        if (!gathered) {
+          if (candidateBudgetExpired) done()
+          return
+        }
+        // The complete drain owns settlement from here: clear the adaptive,
+        // max-gather, and answer timers so they cannot cut it short.
+        clearTimeout(maxGatherTimer)
+        clearTimeout(answerTimer)
+        clearSettleTimer()
+        const now = Date.now()
+        if (completeDrainDeadline === null) {
+          completeDrainDeadline = now + COMPLETE_DRAIN_CAP_MS
+        }
+        const remainingMs = completeDrainDeadline - now
+        if (remainingMs <= 0) {
           done()
           return
         }
         // On Windows, node-datachannel can deliver gathering 'complete' on its
-        // own callback before queued onLocalCandidate callbacks drain.
-        if (completeDrainTimer === null) {
-          completeDrainTimer = setTimeout(done, 150)
-          if (typeof completeDrainTimer.unref === 'function') completeDrainTimer.unref()
-        }
+        // own callback before queued onLocalCandidate callbacks drain. Keep a
+        // short trailing window after each candidate up to the 150 ms cap so
+        // staggered host, srflx, and relay candidates are all returned.
+        const delayMs = localCandidates.length === 0
+          ? remainingMs
+          : Math.min(COMPLETE_DRAIN_DEBOUNCE_MS, remainingMs)
+        scheduleCompleteDrain(delayMs)
       }
-      const timer = setTimeout(done, this.opts.gatherTimeoutMs ?? 500)
-      if (typeof timer.unref === 'function') timer.unref()
+      const maxGatherTimer = setTimeout(() => {
+        if (!settled && !gathered) gatherTimedOut = true
+        onCandidateBudgetExpired()
+      }, maxGatherMs)
+      if (typeof maxGatherTimer.unref === 'function') maxGatherTimer.unref()
+
+      const answerTimer = setTimeout(() => {
+        if (!settled && !gathered) gatherTimedOut = true
+        done()
+      }, answerTimeoutMs)
+      if (typeof answerTimer.unref === 'function') answerTimer.unref()
 
       pc.onLocalDescription((sdp, type) => {
         try {
+          if (session.closed) return
           answerSdp = sdp
           answerType = type || 'answer'
           finishWhenReady()
-        } catch { /* ignore */ }
+        } catch {
+          this.#recordCallbackError('onLocalDescription')
+        }
       })
       pc.onLocalCandidate((candidate, mid) => {
         try {
+          if (session.closed) return
+          const candType = classifyIceCandidateType(candidate)
+          this.#candidatesByType[candType ?? 'other'] += 1
+          if (settled) return
           localCandidates.push({ candidate, mid })
-          if (completeDrainTimer !== null) finishWhenReady()
-        } catch { /* ignore */ }
+          if (isRemoteIceCandidateType(candType)) {
+            armSettleTimer()
+          }
+          if (completeDrainDeadline !== null) finishWhenReady()
+        } catch {
+          this.#recordCallbackError('onLocalCandidate')
+        }
       })
       pc.onGatheringStateChange((state) => {
         try {
+          if (session.closed) return
           if (state === 'complete') {
             gathered = true
             finishWhenReady()
           }
-        } catch { /* ignore */ }
+        } catch {
+          this.#recordCallbackError('onGatheringStateChange')
+        }
       })
     })
 
     pc.onStateChange((state) => {
       try {
-        if (state === 'closed' || state === 'failed') {
-          queueMicrotask(() => this.#closeSession(sessionId))
+        if (session.closed) return
+        if (state === 'connected') session.pcDisconnected = false
+        else if (state === 'disconnected' || state === 'failed' || state === 'closed') session.pcDisconnected = true
+        if (state === 'failed') {
+          this.#pcFailed += 1
+          this.opts.onLog?.(`pc state failed session=${sessionId.slice(0, 8)}`)
+          this.#emitSessionTelemetry(session, 'webrtc_ice_failed')
+          queueMicrotask(() => this.#closeOrDiscardSession(session))
+        } else if (state === 'closed') {
+          this.#pcClosed += 1
+          this.opts.onLog?.(`pc state closed session=${sessionId.slice(0, 8)}`)
+          queueMicrotask(() => this.#closeOrDiscardSession(session))
+        } else if (state === 'disconnected') {
+          queueMicrotask(() => this.#armDisconnectGraceTimer(session))
+        } else if (state === 'connected') {
+          queueMicrotask(() => this.#clearDisconnectGraceTimer(session))
         }
-      } catch { /* ignore */ }
+      } catch {
+        this.#recordCallbackError('onStateChange')
+      }
     })
 
     pc.onDataChannel((dc) => {
       try {
+        if (session.closed) {
+          try { dc.close() } catch { /* ignore */ }
+          return
+        }
+        if (session.dc !== null && session.dc !== dc) {
+          if (session.drainTimer !== null) {
+            clearTimeout(session.drainTimer)
+            session.drainTimer = null
+          }
+          session.outQueue.length = 0
+          session.pumping = false
+          for (const target of session.pauseTargets) {
+            try { target.resume() } catch { /* ignore */ }
+          }
+        }
         session.dc = dc
         try {
           dc.setBufferedAmountLowThreshold?.(64 * 1024)
           dc.onBufferedAmountLow?.(() => {
+            if (session.closed || session.dc !== dc) return
             queueMicrotask(() => this.#pumpOutQueue(session))
           })
-        } catch { /* ignore */ }
+        } catch {
+          this.#recordCallbackError('onBufferedAmountLow')
+        }
+        dc.onOpen(() => {
+          if (session.closed || session.dc !== dc) return
+          queueMicrotask(() => this.#onDataChannelOpen(session, dc))
+        })
+        if (dc.isOpen()) {
+          this.#onDataChannelOpen(session, dc)
+        }
         dc.onMessage((raw) => {
+          if (session.closed || session.dc !== dc) return
           const text = typeof raw === 'string'
             ? raw
             : Buffer.isBuffer(raw)
               ? raw.toString('utf8')
               : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString('utf8')
-          queueMicrotask(() => void this.#handleDcMessage(session, dc, text))
+          queueMicrotask(() => {
+            if (session.closed || session.dc !== dc) return
+            this.#clearHandshakeTimer(session)
+            this.#refreshIdleTimer(session)
+            void this.#handleDcMessage(session, dc, text)
+          })
+        })
+        dc.onError(() => {
+          if (session.closed || session.dc !== dc) return
+          this.#dcErrors += 1
+          this.opts.onLog?.(`dc error session=${sessionId.slice(0, 8)}`)
+          this.#emitSessionTelemetry(session, 'webrtc_dc_error')
+          queueMicrotask(() => {
+            if (session.closed || session.dc !== dc) return
+            this.#closeOrDiscardSession(session)
+          })
         })
         dc.onClosed(() => {
-          queueMicrotask(() => this.#closeSession(sessionId))
+          if (session.closed || session.dc !== dc) return
+          // Screen locks, tab closes, and idle disconnects all land here. The
+          // counter and log keep the diagnostic visible without counting a
+          // normal teardown as an error.
+          session.closedCleanly = true
+          this.#dcClosed += 1
+          this.opts.onLog?.(`dc closed session=${sessionId.slice(0, 8)}`)
+          queueMicrotask(() => {
+            if (session.closed || session.dc !== dc) return
+            this.#closeOrDiscardSession(session)
+          })
         })
-      } catch { /* ignore */ }
+      } catch {
+        this.#recordCallbackError('onDataChannel')
+      }
     })
 
     try {
@@ -513,17 +1005,50 @@ export class HostedDirectBridge {
           }
         }
       }
-    } catch (err) {
-      this.#closeSession(sessionId)
-      return { ok: false, reason: err instanceof Error ? err.message : 'signal-failed' }
+    } catch {
+      this.#recordSignalFailure('invalid-offer', !session.telemetryEmitted && !session.closedCleanly)
+      this.#discardUnregisteredSession(session)
+      return { ok: false, reason: 'invalid-offer' }
     }
 
+    const admission = this.#planAdmission(deviceId, input.sessionId)
+    if (!admission.ok) {
+      this.#discardUnregisteredSession(session)
+      return { ok: false, reason: 'session-cap-reached' }
+    }
+    if (input.sessionId && this.#sessions.has(input.sessionId)) {
+      this.#closeSession(input.sessionId)
+    }
+    for (const victim of admission.victims) {
+      this.#closeSession(victim.sessionId)
+    }
+    this.#sessions.set(sessionId, session)
+
     await gatherPromise
+    if (session.closed) {
+      // A terminal PC/DC error already owns this session's single telemetry
+      // event, and a clean DC close during gathering is not an unexpected
+      // signaling failure; neither may emit a second `webrtc_signal_failed`.
+      this.#recordSignalFailure('session-closed', !session.telemetryEmitted && !session.closedCleanly)
+      return { ok: false, reason: 'session-closed' }
+    }
+    if (gatherTimedOut && !gathered) {
+      this.#gatherTimeouts += 1
+      this.opts.onLog?.(`ice gather timeout session=${sessionId.slice(0, 8)} candidates=${localCandidates.length}`)
+      if (answerSdp !== null) {
+        try { this.opts.onTelemetryError?.({ subsystem: 'hosted_webrtc', errorCode: 'webrtc_ice_timeout' }) } catch {}
+      }
+    }
     if (answerSdp === null) {
+      this.#recordSignalFailure('answer-timeout')
       this.#closeSession(sessionId)
       return { ok: false, reason: 'answer-timeout' }
     }
 
+    this.#signalSucceeded += 1
+    if (!session.dc || !session.dc.isOpen()) {
+      this.#armHandshakeTimer(session)
+    }
     return {
       ok: true,
       sessionId,
@@ -535,12 +1060,15 @@ export class HostedDirectBridge {
   }
 
   close(): void {
+    this.#closed = true
+    this.#revokeEpoch += 1
     for (const id of [...this.#sessions.keys()]) {
       this.#closeSession(id)
     }
   }
 
   revokeDevice(deviceId: string): number {
+    this.#deviceRevokeEpochs.set(deviceId, (this.#deviceRevokeEpochs.get(deviceId) ?? 0) + 1)
     let closed = 0
     for (const s of [...this.#sessions.values()]) {
       if (s.deviceId === deviceId) {
@@ -552,6 +1080,7 @@ export class HostedDirectBridge {
   }
 
   revokeAllDevices(): number {
+    this.#revokeEpoch += 1
     let closed = 0
     for (const id of [...this.#sessions.keys()]) {
       this.#closeSession(id)
@@ -565,22 +1094,61 @@ export class HostedDirectBridge {
     if (!s) return
     s.closed = true
     this.#sessions.delete(sessionId)
+    this.#disposeSession(s)
+  }
+
+  /**
+   * A session that fails or loses its DataChannel while still gathering is not
+   * in `#sessions` yet, so `#closeSession` would be a no-op. Mark it closed and
+   * dispose it directly; `cancelGather` resolves the pending wait.
+   */
+  #closeOrDiscardSession(session: DirectSession): void {
+    if (session.closed) return
+    if (this.#sessions.get(session.sessionId) === session) {
+      this.#closeSession(session.sessionId)
+      return
+    }
+    session.closed = true
+    this.#disposeSession(session)
+  }
+
+  #discardUnregisteredSession(session: DirectSession): void {
+    session.closed = true
+    this.#disposeSession(session)
+  }
+
+  #disposeSession(s: DirectSession): void {
+    s.cancelGather?.()
     if (s.drainTimer !== null) {
       clearTimeout(s.drainTimer)
       s.drainTimer = null
     }
+    this.#clearHandshakeTimer(s)
+    if (s.idleTimer !== null) {
+      clearTimeout(s.idleTimer)
+      s.idleTimer = null
+    }
+    this.#clearDisconnectGraceTimer(s)
     s.outQueue.length = 0
+    for (const res of [...s.upstreamResponses]) {
+      try { res.destroy() } catch { /* ignore */ }
+    }
+    s.upstreamResponses.clear()
+    for (const req of [...s.upstreamReqs]) {
+      try { req.destroy() } catch { /* ignore */ }
+    }
+    s.upstreamReqs.clear()
     s.pauseTargets.clear()
-    for (const sock of s.wsSockets.values()) {
+    for (const sock of [...s.wsSockets.values()]) {
       try { sock.destroy() } catch { /* ignore */ }
     }
     s.wsSockets.clear()
-    for (const req of s.wsPendingReqs.values()) {
+    for (const req of [...s.wsPendingReqs.values()]) {
       try { req.destroy() } catch { /* ignore */ }
     }
     s.wsPendingReqs.clear()
     s.wsInChunks.clear()
-    for (const req of s.reqInStreams.values()) {
+    for (const req of [...s.reqInStreams.values()]) {
       try { req.destroy() } catch { /* ignore */ }
     }
     s.reqInStreams.clear()
@@ -614,8 +1182,8 @@ export class HostedDirectBridge {
         const head = session.outQueue.shift()!
         try {
           dc.sendMessage(head)
-        } catch (err) {
-          this.opts.onLog?.(`datachannel sendMessage threw: ${err instanceof Error ? err.message : String(err)}`)
+        } catch {
+          this.opts.onLog?.(`datachannel sendMessage failed session=${session.sessionId.slice(0, 8)}`)
           this.#closeSession(session.sessionId)
           return
         }
@@ -749,12 +1317,27 @@ export class HostedDirectBridge {
         path: safePath,
         headers: cleanHeaders,
       }, (proxyRes) => {
+        if (session.closed || session.dc !== dc) {
+          try { proxyRes.destroy() } catch { /* ignore */ }
+          return
+        }
+        session.upstreamResponses.add(proxyRes)
+        const releaseResponse = (): void => {
+          session.upstreamResponses.delete(proxyRes)
+          session.pauseTargets.delete(proxyRes)
+          session.upstreamReqs.delete(proxyReq)
+        }
         const outHeaders: Record<string, string> = {}
         for (const [hk, hv] of Object.entries(proxyRes.headers)) {
           if (typeof hv === 'string') outHeaders[hk] = hv
           else if (Array.isArray(hv)) outHeaders[hk] = hv.join(', ')
         }
-        this.#sendJson(session, dc, { t: 'res', id, status: proxyRes.statusCode ?? 502, headers: outHeaders })
+        if (!this.#sendJson(session, dc, { t: 'res', id, status: proxyRes.statusCode ?? 502, headers: outHeaders })) {
+          try { proxyRes.destroy() } catch { /* ignore */ }
+          session.upstreamResponses.delete(proxyRes)
+          session.upstreamReqs.delete(proxyReq)
+          return
+        }
         session.pauseTargets.add(proxyRes)
         proxyRes.on('data', (chunk) => {
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
@@ -766,19 +1349,24 @@ export class HostedDirectBridge {
             }
           }
         })
-        proxyRes.on('end', () => { session.pauseTargets.delete(proxyRes); this.#sendJson(session, dc, { t: 'resEnd', id }) })
-        proxyRes.on('close', () => session.pauseTargets.delete(proxyRes))
-        proxyRes.on('error', () => { session.pauseTargets.delete(proxyRes); this.#sendJson(session, dc, { t: 'resEnd', id, error: 'upstream-error' }) })
+        proxyRes.on('end', () => { releaseResponse(); this.#sendJson(session, dc, { t: 'resEnd', id }) })
+        proxyRes.on('close', releaseResponse)
+        proxyRes.on('error', () => { releaseResponse(); this.#sendJson(session, dc, { t: 'resEnd', id, error: 'upstream-error' }) })
       })
     } catch {
       this.#sendJson(session, dc, { t: 'res', id, status: 400, headers: { 'content-type': 'text/plain' } })
       this.#sendJson(session, dc, { t: 'resEnd', id })
       return null
     }
+    session.upstreamReqs.add(proxyReq)
     proxyReq.on('error', () => {
+      session.upstreamReqs.delete(proxyReq)
       session.reqInStreams.delete(id)
       this.#sendJson(session, dc, { t: 'res', id, status: 502, headers: { 'content-type': 'text/plain' } })
       this.#sendJson(session, dc, { t: 'resEnd', id })
+    })
+    proxyReq.on('close', () => {
+      session.upstreamReqs.delete(proxyReq)
     })
     return proxyReq
   }

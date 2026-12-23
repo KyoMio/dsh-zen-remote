@@ -12,6 +12,8 @@ import { INFO_CSS } from '../src/client/styles/info.css.ts'
 import { LAYOUT_CSS } from '../src/client/styles/layout.css.ts'
 import { MISC_CSS } from '../src/client/styles/misc.css.ts'
 import { MOBILE_CSS } from '../src/client/styles/index.ts'
+import { SETTINGS_CSS } from '../src/client/settings/settings-css.ts'
+import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
 import { en, zh } from '../src/client/locales.ts'
 import {
   AUTO_RESUME_CARD_SELECTOR,
@@ -955,4 +957,225 @@ test('mobile conversation root clips overflow and hides desktop width handles in
       'the active conversation root overflow rule must not leak into a desktop media block',
     )
   }
+})
+
+test('PWA boot shell and overlay CSS support legacy body[data-ds-dark-theme]; manifest keeps light launch colors', () => {
+  const repoRoot = path.join(import.meta.dirname, '..')
+
+  // 1. BOOT_SHELL_CSS in lan-gate-server.cjs
+  const lanGateSrc = fs.readFileSync(path.join(repoRoot, 'lan-gate-server.cjs'), 'utf8')
+  const bootCssMatch = /const BOOT_SHELL_CSS\s*=\s*\[([\s\S]*?)\]\.join/.exec(lanGateSrc)
+  assert.ok(bootCssMatch, 'BOOT_SHELL_CSS array is missing in lan-gate-server.cjs')
+  const bootCss = bootCssMatch[1]
+  const bootMediaIdx = bootCss.indexOf('@media (prefers-color-scheme:dark){#dsh-zen-boot{')
+  const bootLegacyIdx = bootCss.indexOf('body[data-ds-dark-theme] #dsh-zen-boot{--zb-bg:#151517;')
+  const bootLightIdx = bootCss.indexOf('html[data-ds-theme-source="light"] #dsh-zen-boot{')
+  const bootDarkIdx = bootCss.indexOf('html[data-ds-theme-source="dark"] #dsh-zen-boot{')
+  assert.ok(bootMediaIdx >= 0, 'BOOT_SHELL_CSS missing prefers-color-scheme:dark rule')
+  assert.ok(bootLegacyIdx > bootMediaIdx, 'BOOT_SHELL_CSS missing body[data-ds-dark-theme] rule after prefers-color-scheme')
+  assert.ok(bootLightIdx > bootLegacyIdx, 'BOOT_SHELL_CSS html[data-ds-theme-source="light"] must follow body[data-ds-dark-theme] to keep precedence')
+  assert.ok(bootDarkIdx > bootLightIdx, 'BOOT_SHELL_CSS missing html[data-ds-theme-source="dark"] rule')
+
+  // 2. UPDATE_BANNER_CSS and NOTIF_HINT_CSS in pwa/inject.js
+  const injectSrc = fs.readFileSync(path.join(repoRoot, 'pwa', 'inject.js'), 'utf8')
+  const updateMediaIdx = injectSrc.indexOf('@media (prefers-color-scheme:dark){#dsh-zen-update-banner{')
+  const updateLegacyIdx = injectSrc.indexOf('body[data-ds-dark-theme] #dsh-zen-update-banner{')
+  const updateLegacyBtnIdx = injectSrc.indexOf('body[data-ds-dark-theme] #dsh-zen-update-banner button{')
+  const updateLightIdx = injectSrc.indexOf('html[data-ds-theme-source="light"] #dsh-zen-update-banner{')
+  const updateDarkIdx = injectSrc.indexOf('html[data-ds-theme-source="dark"] #dsh-zen-update-banner{')
+  assert.ok(updateMediaIdx >= 0, 'UPDATE_BANNER_CSS missing prefers-color-scheme:dark rule')
+  assert.ok(updateLegacyIdx > updateMediaIdx, 'UPDATE_BANNER_CSS missing body[data-ds-dark-theme] rule after prefers-color-scheme')
+  assert.ok(updateLegacyBtnIdx > updateLegacyIdx, 'UPDATE_BANNER_CSS missing body[data-ds-dark-theme] button rule')
+  assert.ok(updateLightIdx > updateLegacyBtnIdx, 'UPDATE_BANNER_CSS html[data-ds-theme-source="light"] must follow body[data-ds-dark-theme]')
+  assert.ok(updateDarkIdx > updateLightIdx, 'UPDATE_BANNER_CSS missing html[data-ds-theme-source="dark"] rule')
+
+  const notifMediaIdx = injectSrc.indexOf('@media (prefers-color-scheme:dark){#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{')
+  const notifLegacyIdx = injectSrc.indexOf('@media (max-width:1023px){body[data-ds-dark-theme] #dsh-pwa-notif-hint,body[data-ds-dark-theme] #dsh-pwa-foreground-reminder{')
+  const notifLightIdx = injectSrc.indexOf('html[data-ds-theme-source="light"] #dsh-pwa-notif-hint,html[data-ds-theme-source="light"] #dsh-pwa-foreground-reminder{')
+  const notifDarkIdx = injectSrc.indexOf('html[data-ds-theme-source="dark"] #dsh-pwa-notif-hint,html[data-ds-theme-source="dark"] #dsh-pwa-foreground-reminder{')
+  assert.ok(notifMediaIdx >= 0, 'NOTIF_HINT_CSS missing prefers-color-scheme:dark rule')
+  assert.ok(notifLegacyIdx > notifMediaIdx, 'NOTIF_HINT_CSS legacy body[data-ds-dark-theme] rule must sit inside @media (max-width:1023px) after prefers-color-scheme')
+  assert.ok(notifLightIdx > notifLegacyIdx, 'NOTIF_HINT_CSS html[data-ds-theme-source="light"] must follow body[data-ds-dark-theme]')
+  assert.ok(notifDarkIdx > notifLightIdx, 'NOTIF_HINT_CSS missing html[data-ds-theme-source="dark"] rule')
+
+  // 3. pwa/manifest.json keeps light launch colors so iOS does not flash black on launch
+  const manifest = JSON.parse(fs.readFileSync(path.join(repoRoot, 'pwa', 'manifest.json'), 'utf8'))
+  assert.equal(manifest.background_color, '#ffffff', 'manifest background_color must stay #ffffff for iOS light launch')
+  assert.equal(manifest.theme_color, '#ffffff', 'manifest theme_color must stay #ffffff for iOS light launch')
+})
+
+test('HOME_CSS adds tablet-scoped (768px–1023px) session-conn-banner styles without relaxing 767px phone shell', () => {
+  const phoneStart = HOME_CSS.indexOf('@media (max-width: 767px)')
+  const tabletStart = HOME_CSS.indexOf('@media (min-width: 768px) and (max-width: 1023px)')
+  assert.ok(phoneStart >= 0, 'HOME_CSS keeps @media (max-width: 767px) phone block')
+  assert.ok(tabletStart > phoneStart, 'HOME_CSS adds tablet-scoped @media (min-width: 768px) and (max-width: 1023px) block')
+
+  const tabletBlock = HOME_CSS.slice(tabletStart)
+  assert.doesNotMatch(tabletBlock, /@media\s*\(min-width:\s*1024px\)/, 'tablet block must not target >=1024px')
+  assert.doesNotMatch(tabletBlock, /\[data-mobile-nav="home"\]/, 'tablet block must not include phone home shell rules')
+  assert.doesNotMatch(tabletBlock, /\[data-mobile-nav="home-top"\]/, 'tablet block must not include phone home-top rules')
+
+  const bannerRule = ruleBody(tabletBlock, '[data-mobile-nav="session-conn-banner"]', 'HOME_CSS tablet session-conn-banner')
+  assert.match(bannerRule, /position:\s*fixed;/)
+  assert.match(bannerRule, /z-index:\s*25;/)
+  assert.match(bannerRule, /pointer-events:\s*auto;/)
+
+  const dotRule = ruleBody(tabletBlock, '[data-mobile-nav="conn-banner-dot"]', 'HOME_CSS tablet conn-banner-dot')
+  assert.match(dotRule, /border-radius:\s*999px;/)
+
+  const textRule = ruleBody(tabletBlock, '[data-mobile-nav="conn-banner-text"]', 'HOME_CSS tablet conn-banner-text')
+  assert.match(textRule, /text-overflow:\s*ellipsis;/)
+
+  const retryRule = ruleBody(tabletBlock, '[data-mobile-nav="conn-banner-retry"]', 'HOME_CSS tablet conn-banner-retry')
+  assert.match(retryRule, /cursor:\s*pointer;/)
+
+  const phoneBlock = HOME_CSS.slice(phoneStart, tabletStart)
+  for (const [label, block] of [['phone', phoneBlock], ['tablet', tabletBlock]]) {
+    const session = ruleBody(block, '[data-mobile-nav="session-conn-banner"]', `HOME_CSS ${label} session-conn-banner`)
+    assert.match(session, /background:\s*#eef2ff;/, `${label} floating banner keeps an opaque light fallback`)
+    assert.match(session, /background:\s*color-mix\(in srgb, var\(--dsw-alias-bg-base, #ffffff\) 88%, #3D5CFF\);/, `${label} floating banner mixes an opaque base for the connecting state`)
+    assert.doesNotMatch(session, /background:\s*rgba\(/, `${label} floating banner must not use a translucent background`)
+
+    const sessionState = /\[data-mobile-nav="session-conn-banner"\]\[data-state="disconnected"\],\s*\[data-mobile-nav="session-conn-banner"\]\[data-state="offline"\]\s*\{([^}]*)\}/.exec(block)
+    assert.ok(sessionState, `HOME_CSS ${label} session-conn-banner disconnected/offline rule is present`)
+    assert.match(sessionState[1], /background:\s*#fef3c7;/)
+    assert.match(sessionState[1], /background:\s*color-mix\(in srgb, var\(--dsw-alias-bg-base, #ffffff\) 86%, #d97706\);/)
+    assert.doesNotMatch(sessionState[1], /background:\s*rgba\(/)
+
+    const sessionDark = /body\[data-ds-dark-theme\] \[data-mobile-nav="session-conn-banner"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="session-conn-banner"\]\s*\{([^}]*)\}/.exec(block)
+    assert.ok(sessionDark, `HOME_CSS ${label} session-conn-banner dark rule is present`)
+    assert.match(sessionDark[1], /background:\s*#1c1f26;/)
+    assert.match(sessionDark[1], /background:\s*color-mix\(in srgb, var\(--dsw-alias-bg-base, #151517\) 88%, #8299ff\);/)
+
+    const sessionDarkState = /body\[data-ds-dark-theme\] \[data-mobile-nav="session-conn-banner"\]\[data-state="disconnected"\],\s*body\[data-ds-dark-theme\] \[data-mobile-nav="session-conn-banner"\]\[data-state="offline"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="session-conn-banner"\]\[data-state="disconnected"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="session-conn-banner"\]\[data-state="offline"\]\s*\{([^}]*)\}/.exec(block)
+    assert.ok(sessionDarkState, `HOME_CSS ${label} session-conn-banner dark disconnected/offline rule is present`)
+    assert.match(sessionDarkState[1], /background:\s*#3b2a12;/)
+    assert.match(sessionDarkState[1], /background:\s*color-mix\(in srgb, var\(--dsw-alias-bg-base, #151517\) 86%, #f59e0b\);/)
+    assert.doesNotMatch(sessionDarkState[1], /background:\s*rgba\(/)
+
+    const retry = ruleBody(block, '[data-mobile-nav="conn-banner-retry"]', `HOME_CSS ${label} conn-banner-retry`)
+    assert.match(retry, /min-height:\s*var\(--zr-target-min, 24px\);/)
+    assert.match(retry, /min-width:\s*var\(--zr-target-min, 24px\);/)
+  }
+})
+
+test('mobile --mnav-vvh/--mnav-vvt visual-viewport modal sizing in Settings and Wizard CSS', () => {
+  // 1. Settings CSS: <=767px --mnav-vvh modal height and backdrop bottom padding
+  const settingsPhoneBlocks = mediaBlocks(SETTINGS_CSS, 'max-width:\\s*767px')
+  assert.ok(settingsPhoneBlocks.length >= 1, 'SETTINGS_CSS must have a @media (max-width: 767px) block')
+  const settingsPhoneBody = settingsPhoneBlocks.map((b) => b.body).join('\n')
+  const settingsBackdrop = ruleBody(
+    settingsPhoneBody,
+    '[data-zen-remote="settings"] .zr-settings-modalBackdrop',
+    'SETTINGS_CSS <=767px modalBackdrop',
+  )
+  assert.match(settingsBackdrop, /padding-top:\s*calc\(16px\s*\+\s*var\(--mnav-vvt,\s*0px\)\);/)
+  assert.match(
+    settingsBackdrop,
+    /padding-bottom:\s*calc\(16px\s*\+\s*max\(0px,\s*calc\(100dvh\s*-\s*var\(--mnav-vvt,\s*0px\)\s*-\s*var\(--mnav-vvh,\s*100dvh\)\)\)\);/,
+  )
+  const settingsModal = ruleBody(
+    settingsPhoneBody,
+    '[data-zen-remote="settings"] .zr-settings-modal',
+    'SETTINGS_CSS <=767px modal',
+  )
+  assert.match(settingsModal, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*32px\);/)
+  const settingsOutside = outsideMediaBlocks(SETTINGS_CSS, settingsPhoneBlocks)
+  assert.ok(!settingsOutside.includes('--mnav-vvh') && !settingsOutside.includes('--mnav-vvt'),
+    'SETTINGS_CSS --mnav-vvh/--mnav-vvt rules must stay inside @media (max-width: 767px)')
+
+  // 2. Wizard CSS: <=767px --mnav-vvh modal height and backdrop bottom padding
+  const wizardPhoneBlocks = mediaBlocks(WIZARD_CSS, 'max-width:\\s*767px')
+  assert.ok(wizardPhoneBlocks.length >= 1, 'WIZARD_CSS must have a @media (max-width: 767px) block')
+  const wizardPhoneBody = wizardPhoneBlocks.map((b) => b.body).join('\n')
+  const wizardBackdrops = ruleBody(
+    wizardPhoneBody,
+    '[data-zen-remote="wizard-modal"],\n  [data-zen-remote="wizard-card"]',
+    'WIZARD_CSS <=767px modal/card backdrops',
+  )
+  assert.match(wizardBackdrops, /padding-top:\s*calc\(16px\s*\+\s*var\(--mnav-vvt,\s*0px\)\);/)
+  assert.match(
+    wizardBackdrops,
+    /padding-bottom:\s*calc\(16px\s*\+\s*max\(0px,\s*calc\(100dvh\s*-\s*var\(--mnav-vvt,\s*0px\)\s*-\s*var\(--mnav-vvh,\s*100dvh\)\)\)\);/,
+  )
+  const wizardDialogs = ruleBody(
+    wizardPhoneBody,
+    '[data-zen-remote="wizard-modal"] .zr-wizard-modalDialog,\n  [data-zen-remote="wizard-card"] .zr-wizard-cardPanel',
+    'WIZARD_CSS <=767px modalDialog/cardPanel',
+  )
+  assert.match(wizardDialogs, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*32px\);/)
+  const wizardPeerFlow = ruleBody(
+    wizardPhoneBody,
+    '[data-zen-remote="wizard-modal"] .zr-wizard-modalDialog[data-peer-flow="true"]',
+    'WIZARD_CSS <=767px peer-flow modalDialog',
+  )
+  assert.match(wizardPeerFlow, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*32px\);/)
+
+  // 5. Wizard CSS: landscape phone block follows <=767px and keeps vvh keyboard compensation
+  const wizardLandscapeBlocks = mediaBlocks(
+    WIZARD_CSS,
+    'max-height:\\s*480px\\s*\\)\\s*and\\s*\\(orientation:\\s*landscape',
+  )
+  assert.equal(wizardLandscapeBlocks.length, 1, 'WIZARD_CSS must carry exactly one landscape phone block')
+  const wizardLandscape = wizardLandscapeBlocks[0]
+  assert.ok(
+    wizardLandscape.start > wizardPhoneBlocks[0].end,
+    'WIZARD_CSS landscape block must come after @media (max-width: 767px) so its dialog max-height wins',
+  )
+  const wizardLandscapeBackdrop = ruleBody(
+    wizardLandscape.body,
+    '[data-zen-remote="wizard-modal"][data-peer-flow="true"]',
+    'WIZARD_CSS landscape peer-flow backdrop',
+  )
+  assert.match(wizardLandscapeBackdrop, /padding:\s*6px;/)
+  assert.match(wizardLandscapeBackdrop, /padding-top:\s*calc\(6px\s*\+\s*var\(--mnav-vvt,\s*0px\)\);/)
+  assert.match(
+    wizardLandscapeBackdrop,
+    /padding-bottom:\s*calc\(6px\s*\+\s*max\(0px,\s*calc\(100dvh\s*-\s*var\(--mnav-vvt,\s*0px\)\s*-\s*var\(--mnav-vvh,\s*100dvh\)\)\)\);/,
+  )
+  const wizardLandscapeDialog = ruleBody(
+    wizardLandscape.body,
+    '[data-zen-remote="wizard-modal"] .zr-wizard-modalDialog[data-peer-flow="true"]',
+    'WIZARD_CSS landscape peer-flow modalDialog',
+  )
+  assert.match(wizardLandscapeDialog, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*12px\);/)
+
+  // 6. Wizard CSS: <=1023px short landscape keeps non-peer dialogs scrollable inside the viewport
+  const wizardShortLandscapeBlocks = mediaBlocks(
+    WIZARD_CSS,
+    'max-width:\\s*1023px\\s*\\)\\s*and\\s*\\(max-height:\\s*480px\\s*\\)\\s*and\\s*\\(orientation:\\s*landscape',
+  )
+  assert.equal(wizardShortLandscapeBlocks.length, 1, 'WIZARD_CSS must gate short-landscape dialog scroll to <=1023px')
+  const wizardShortLandscape = wizardShortLandscapeBlocks[0]
+  assert.ok(
+    wizardShortLandscape.start > wizardLandscape.start,
+    'WIZARD_CSS short-landscape non-peer rules must follow the peer landscape block',
+  )
+  const wizardShortBackdrop = ruleBody(
+    wizardShortLandscape.body,
+    '[data-zen-remote="wizard-modal"]',
+    'WIZARD_CSS short-landscape modal backdrop',
+  )
+  assert.match(wizardShortBackdrop, /padding:\s*6px;/)
+  assert.match(wizardShortBackdrop, /padding-top:\s*calc\(6px\s*\+\s*var\(--mnav-vvt,\s*0px\)\);/)
+  assert.match(
+    wizardShortBackdrop,
+    /padding-bottom:\s*calc\(6px\s*\+\s*max\(0px,\s*calc\(100dvh\s*-\s*var\(--mnav-vvt,\s*0px\)\s*-\s*var\(--mnav-vvh,\s*100dvh\)\)\)\);/,
+  )
+  const wizardShortDialog = ruleBody(
+    wizardShortLandscape.body,
+    '[data-zen-remote="wizard-modal"] .zr-wizard-modalDialog',
+    'WIZARD_CSS short-landscape any modalDialog',
+  )
+  assert.match(wizardShortDialog, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*12px\);/)
+  assert.match(wizardShortDialog, /overflow-y:\s*auto;/)
+
+  const wizardVarsOutside = outsideMediaBlocks(
+    WIZARD_CSS,
+    [...wizardPhoneBlocks, wizardLandscape, wizardShortLandscape],
+  )
+  assert.ok(
+    !wizardVarsOutside.includes('--mnav-vvh') && !wizardVarsOutside.includes('--mnav-vvt'),
+    'WIZARD_CSS --mnav-vvh/--mnav-vvt rules must stay inside the phone and landscape blocks',
+  )
 })

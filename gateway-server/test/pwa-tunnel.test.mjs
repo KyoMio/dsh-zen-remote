@@ -12,7 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 import ts from 'typescript';
 import WebSocket, { WebSocketServer } from 'ws';
 
-import { resolveGatewayConfig } from '../dist/config.js';
+import { MAX_ICE_SERVERS_JSON_BYTES, resolveGatewayConfig } from '../dist/config.js';
 import { startGateway } from '../dist/main.js';
 import { loadOrCreateMasterKey, deriveMasterKeyFromSecret, hashPassword } from '../dist/master-key.js';
 import { createGatewayApiServer } from '../dist/server.js';
@@ -42,12 +42,13 @@ import {
 } from '../dist/pwa-tunnel/protocol.js';
 import {
   computePwaTunnelState,
+  mergeHostedIceServers,
 } from '../dist/pwa-tunnel/routes.js';
 import { PROBE_HEADER, PROBE_PATH, WildcardProbeRegistry, verifyWildcardDomain } from '../dist/pwa-tunnel/probe.js';
 import { PwaGrantStore } from '../dist/pwa-tunnel/grants.js';
 import { qrMatrix, qrPngDataUrl } from '../dist/web/qr-svg.js';
 import { LOCALES } from '../dist/web/i18n/locales.js';
-import { makeTmpDir, waitFor } from './helpers/fixtures.mjs';
+import { makeTmpDir, reserveUdpPort, waitFor } from './helpers/fixtures.mjs';
 
 const TMP_ROOT = makeTmpDir('zr-pwa-tunnel-test-');
 after(() => {
@@ -551,6 +552,7 @@ describe('Config, SqliteStore & PgStore PWA Tunnel Parity', () => {
         name TEXT,
         note TEXT,
         pwa_subdomain TEXT,
+        hosted_route_id TEXT,
         status TEXT NOT NULL,
         public_key_hex TEXT NOT NULL,
         candidate_public_key_hex TEXT,
@@ -563,9 +565,12 @@ describe('Config, SqliteStore & PgStore PWA Tunnel Parity', () => {
         PRIMARY KEY (network_id, node_id)
       );
       CREATE UNIQUE INDEX idx_members_pwa_subdomain ON network_members(pwa_subdomain) WHERE pwa_subdomain IS NOT NULL;
+      CREATE INDEX idx_members_hosted_route_id ON network_members(hosted_route_id);
     `);
-    db.prepare(`INSERT INTO network_members VALUES ('net1', 'aa001122', 'A', NULL, NULL, 'authorized', 'pk1', NULL, 'owner', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')`).run();
-    db.prepare(`INSERT INTO network_members VALUES ('net1', 'bb001122', 'B', NULL, NULL, 'authorized', 'pk2', NULL, 'member', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')`).run();
+    const routeA = deriveHostedRouteId('net1', 'aa001122');
+    const routeB = deriveHostedRouteId('net1', 'bb001122');
+    db.prepare(`INSERT INTO network_members VALUES ('net1', 'aa001122', 'A', NULL, NULL, ?, 'authorized', 'pk1', NULL, 'owner', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')`).run(routeA);
+    db.prepare(`INSERT INTO network_members VALUES ('net1', 'bb001122', 'B', NULL, NULL, ?, 'authorized', 'pk2', NULL, 'member', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')`).run(routeB);
 
     const pg = new PgStore(async (sql, params = []) => {
       if (/^(BEGIN|COMMIT|ROLLBACK)$/i.test(sql.trim())) {
@@ -583,7 +588,6 @@ describe('Config, SqliteStore & PgStore PWA Tunnel Parity', () => {
       return { rows: [] };
     });
 
-    const routeA = deriveHostedRouteId('net1', 'aa001122');
     assert.equal((await pg.findMemberByPwaLabel(`d-${routeA}`))?.nodeId, 'aa001122');
     const updated = await pg.updateMemberProfile('net1', 'aa001122', { pwaSubdomain: 'studio' });
     assert.equal(updated.pwaSubdomain, 'studio');
@@ -856,6 +860,7 @@ describe('Full Gateway Wildcard PWA Tunnel End-to-End', () => {
       assert.equal(assign2.json.data.routeId, routeId);
       assert.equal(assign2.json.data.fqdn, `d-${routeId}.zr.example.com`);
       assert.equal(assign2.json.data.publicUrl, `https://d-${routeId}.zr.example.com`);
+      assert.equal('iceServers' in assign2.json.data, false, 'empty ZR_GATEWAY_ICE_SERVERS keeps assignment without iceServers');
 
       // Before readiness=true -> status endpoint returns desktop_offline with CORS *
       const statusBefore = await apiJson(gw.base, 'GET', `/api/v1/hosted-pwa/status?routeId=${routeId}`);
@@ -2713,5 +2718,352 @@ describe('Review R2-R4 Regressions: Authoritative Public URL, Dual-Port Isolatio
       await upA.close();
       await upB.close();
     }
+  });
+});
+
+describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () => {
+  test('resolveGatewayConfig validates ZR_GATEWAY_PUBLIC_STUN_HOST and ZR_GATEWAY_ICE_SERVERS fail-fast', () => {
+    // Valid public STUN hosts: DNS, IPv4, IPv6 (unbracketed & bracketed)
+    assert.equal(
+      resolveGatewayConfig({ ZR_GATEWAY_PUBLIC_STUN_HOST: 'STUN.Example.COM' }).publicStunHost,
+      'stun.example.com',
+    );
+    assert.equal(
+      resolveGatewayConfig({ ZR_GATEWAY_PUBLIC_STUN_HOST: '203.0.113.10' }).publicStunHost,
+      '203.0.113.10',
+    );
+    assert.equal(
+      resolveGatewayConfig({ ZR_GATEWAY_PUBLIC_STUN_HOST: '2001:DB8::1' }).publicStunHost,
+      '[2001:db8::1]',
+    );
+    assert.equal(
+      resolveGatewayConfig({ ZR_GATEWAY_PUBLIC_STUN_HOST: '[2001:db8::2]' }).publicStunHost,
+      '[2001:db8::2]',
+    );
+
+    // Invalid public STUN hosts throw at startup
+    for (const badHost of [
+      'https://stun.example.com',
+      'stun:stun.example.com:3478',
+      'stun.example.com:3478',
+      '*.example.com',
+      'bad host',
+      '2001:db8::1%eth0',
+      '999.999.999.999',
+      '   ',
+    ]) {
+      assert.throws(
+        () => resolveGatewayConfig({ ZR_GATEWAY_PUBLIC_STUN_HOST: badHost }),
+        /ZR_GATEWAY_PUBLIC_STUN_HOST/,
+        `expected invalid STUN host to throw: ${badHost}`,
+      );
+    }
+
+    // Valid static TURN/ICE servers
+    const iceJson = JSON.stringify([
+      {
+        urls: [
+          'turn:turn.example.com:3478?transport=udp',
+          'turns:turn.example.com:5349?transport=tcp',
+        ],
+        username: 'turn-user',
+        credential: 'turn-secret',
+      },
+      {
+        urls: 'turn:[2001:db8::5]:3478',
+        username: 'turn-user',
+        credential: 'turn-secret',
+      },
+      {
+        urls: 'stun:[2001:db8::6]:3478',
+      },
+    ]);
+    const cfg = resolveGatewayConfig({ ZR_GATEWAY_ICE_SERVERS: iceJson });
+    assert.deepEqual(cfg.iceServers, [
+      {
+        urls: [
+          'turn:turn.example.com:3478?transport=udp',
+          'turns:turn.example.com:5349?transport=tcp',
+        ],
+        username: 'turn-user',
+        credential: 'turn-secret',
+      },
+      {
+        urls: 'turn:[2001:db8::5]:3478',
+        username: 'turn-user',
+        credential: 'turn-secret',
+      },
+      {
+        urls: 'stun:[2001:db8::6]:3478',
+      },
+    ]);
+    assert.equal(resolveGatewayConfig({ ZR_GATEWAY_ICE_SERVERS: '[]' }).iceServers, undefined);
+
+    // Invalid static TURN/ICE servers throw at startup
+    for (const badIce of [
+      'not-json',
+      '{"urls":"turn:turn.example.com"}',
+      JSON.stringify([{ urls: 'https://turn.example.com:443', username: 'u', credential: 'p' }]),
+      JSON.stringify([{ urls: 'stun:stun.example.com:3478?transport=tcp' }]),
+      JSON.stringify([{ urls: 'turn:turn.example.com:3478?foo=bar', username: 'u', credential: 'p' }]),
+      JSON.stringify([{ urls: 'turn:turn.example.com:99999', username: 'u', credential: 'p' }]),
+      JSON.stringify([{ urls: 'turn:turn.example.com:3478', username: 'u' }]),
+      JSON.stringify([{ urls: 'turn:turn.example.com:3478', credential: 'p' }]),
+      JSON.stringify([{ urls: 'turn:turn.example.com:3478' }]),
+      JSON.stringify([{ urls: 'turns:turn.example.com:5349' }]),
+      JSON.stringify([{ urls: ['stun:stun.example.com:3478', 'turn:turn.example.com:3478'] }]),
+      JSON.stringify([{ urls: 'stun:stun.example.com:3478', username: 'u', credential: 'p' }]),
+      JSON.stringify([{ urls: 'stun:stun.example.com:3478', username: 'u' }]),
+      JSON.stringify([{ urls: 'stun:stun.example.com:3478', credential: 'p' }]),
+      JSON.stringify([{ urls: 'turn:turn.example.com:3478', username: '', credential: 'p' }]),
+      JSON.stringify([{ urls: [] }]),
+      JSON.stringify(Array.from({ length: 17 }, () => ({ urls: 'turn:turn.example.com:3478' }))),
+    ]) {
+      assert.throws(
+        () => resolveGatewayConfig({ ZR_GATEWAY_ICE_SERVERS: badIce }),
+        /ZR_GATEWAY_ICE_SERVERS/,
+        `expected invalid ICE servers to throw: ${badIce}`,
+      );
+    }
+
+    // Startup errors must never echo credential values
+    const secretCredential = 'super-secret-credential-value';
+    assert.throws(
+      () => resolveGatewayConfig({
+        ZR_GATEWAY_ICE_SERVERS: JSON.stringify([
+          { urls: 'turn:turn.example.com:3478', credential: secretCredential },
+        ]),
+      }),
+      (error) => error instanceof Error
+        && /ZR_GATEWAY_ICE_SERVERS/.test(error.message)
+        && !error.message.includes(secretCredential),
+    );
+    assert.throws(
+      () => resolveGatewayConfig({
+        ZR_GATEWAY_ICE_SERVERS: JSON.stringify([
+          { urls: 'stun:stun.example.com:3478', username: 'u', credential: secretCredential },
+        ]),
+      }),
+      (error) => error instanceof Error
+        && /ZR_GATEWAY_ICE_SERVERS/.test(error.message)
+        && !error.message.includes(secretCredential),
+    );
+
+    // Cumulative serialized size budget: exact boundary passes, one byte over fails
+    const sizedEntry = { urls: 'turn:turn.example.com:3478', username: 'u', credential: 'a' };
+    const baseBytes = Buffer.byteLength(JSON.stringify([sizedEntry]), 'utf8');
+    const atLimit = [{
+      ...sizedEntry,
+      credential: 'a'.repeat(1 + MAX_ICE_SERVERS_JSON_BYTES - baseBytes),
+    }];
+    assert.equal(Buffer.byteLength(JSON.stringify(atLimit), 'utf8'), MAX_ICE_SERVERS_JSON_BYTES);
+    assert.deepEqual(
+      resolveGatewayConfig({ ZR_GATEWAY_ICE_SERVERS: JSON.stringify(atLimit) }).iceServers,
+      atLimit,
+    );
+    const overLimit = [{
+      ...sizedEntry,
+      credential: 'a'.repeat(2 + MAX_ICE_SERVERS_JSON_BYTES - baseBytes),
+    }];
+    assert.equal(Buffer.byteLength(JSON.stringify(overLimit), 'utf8'), MAX_ICE_SERVERS_JSON_BYTES + 1);
+    assert.throws(
+      () => resolveGatewayConfig({ ZR_GATEWAY_ICE_SERVERS: JSON.stringify(overLimit) }),
+      (error) => error instanceof Error
+        && /ZR_GATEWAY_ICE_SERVERS/.test(error.message)
+        && !error.message.includes(overLimit[0].credential),
+    );
+    const fifteenOversized = Array.from({ length: 15 }, (_, i) => ({
+      urls: `turn:t${i}.example.com:3478`,
+      username: `user-${i}`,
+      credential: 'c'.repeat(4400),
+    }));
+    assert.throws(
+      () => resolveGatewayConfig({ ZR_GATEWAY_ICE_SERVERS: JSON.stringify(fifteenOversized) }),
+      (error) => error instanceof Error
+        && /ZR_GATEWAY_ICE_SERVERS/.test(error.message)
+        && !error.message.includes('c'.repeat(64)),
+    );
+  });
+
+  test('handleGetHostedAssignment prefers publicStunHost over consoleHost and prepends gateway STUN to static TURN iceServers', async () => {
+    const dataDir = makeTmpDir('zr-stun-turn-assign-');
+    const certDir = path.join(dataDir, 'certs');
+    fs.mkdirSync(certDir, { recursive: true });
+    // Wildcard-only cert (*.gw.example.com without apex gw.example.com) + unset publicUrl
+    // puts the tunnel in status='ready' while resolveAssignmentConsoleHost returns null.
+    const { certPem, keyPem } = generateSanCert({
+      cn: '*.gw.example.com',
+      san: 'DNS:*.gw.example.com',
+    });
+    fs.writeFileSync(path.join(certDir, 'fullchain.pem'), certPem);
+    fs.writeFileSync(path.join(certDir, 'privkey.pem'), keyPem);
+
+    const iceServers = [
+      {
+        urls: [
+          'turn:turn.example.com:3478?transport=udp',
+          'turns:turn.example.com:5349?transport=tcp',
+        ],
+        username: 'turn-user',
+        credential: 'turn-secret',
+      },
+    ];
+    const altPort = await reserveUdpPort();
+    const gw = await startGateway({
+      port: 0,
+      udpAltPort: altPort,
+      publicUrl: undefined,
+      dataDir,
+      certDir,
+      databaseUrl: undefined,
+      adminUser: 'admin@local',
+      adminPassword: 'TestAdminPassword!2026',
+      allowSignup: false,
+      defaultMaxPeers: 8,
+      maxNetworksPerUser: 3,
+      relayRateKbps: 4096,
+      publicStunHost: 'stun-fallback.example.com',
+      iceServers,
+    });
+    try {
+      const login = await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'TestAdminPassword!2026' },
+        rejectUnauthorized: false,
+      });
+      assert.equal(login.status, 200);
+      const adminCookie = login.cookie;
+
+      const enableTunnel = await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaTunnelEnabled: true },
+        rejectUnauthorized: false,
+      });
+      assert.equal(enableTunnel.status, 200);
+
+      const created = await apiJson(gw.base, 'POST', '/api/v1/networks', {
+        cookie: adminCookie,
+        body: { name: 'StunTurnNet', admissionMode: 'manual' },
+        rejectUnauthorized: false,
+      });
+      assert.equal(created.status, 200);
+      const net = created.json.data;
+      const peer = generatePeerIdentity();
+      await gw.store.upsertMemberJoinAttempt({
+        networkId: net.id,
+        nodeId: peer.nodeId,
+        publicKeyHex: peer.publicKeyHex,
+        name: 'Peer 1',
+        joinKeyMatched: false,
+        ip: '127.0.0.1',
+      });
+      await gw.store.transitionMemberStatus(net.id, peer.nodeId, 'approve');
+
+      const fetchAssignment = async () => {
+        const ts = Date.now();
+        const pathname = '/api/v1/hosted-pwa/assignment';
+        return apiJson(gw.base, 'GET', pathname, {
+          headers: {
+            'x-zr-network-id': net.id,
+            'x-zr-node-id': peer.nodeId,
+            'x-zr-timestamp': String(ts),
+            'x-zr-signature': peer.signHostedAuth(net.id, 'GET', pathname, ts),
+          },
+          rejectUnauthorized: false,
+        });
+      };
+
+      const fallbackStuns = [
+        `stun:stun-fallback.example.com:${gw.udpPorts.primaryPort}`,
+        `stun:stun-fallback.example.com:${gw.udpPorts.altPort}`,
+      ];
+      const expectedIceServers = [{ urls: fallbackStuns }, ...iceServers];
+
+      // With publicUrl unset & wildcard-only SAN (consoleHost === null), buildPublicStunServers uses publicStunHost
+      const assign1 = await fetchAssignment();
+      assert.equal(assign1.status, 200);
+      assert.equal(assign1.json.data.enabled, true);
+      assert.deepEqual(assign1.json.data.stunServers, fallbackStuns);
+      assert.deepEqual(assign1.json.data.iceServers, expectedIceServers);
+
+      // Explicit ZR_GATEWAY_PUBLIC_STUN_HOST (config.publicStunHost) still wins once consoleHost is derived from publicUrl
+      const patchUrl = await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { publicUrl: 'https://console.example.com' },
+        rejectUnauthorized: false,
+      });
+      assert.equal(patchUrl.status, 200);
+      const assign2 = await fetchAssignment();
+      assert.equal(assign2.status, 200);
+      assert.deepEqual(assign2.json.data.stunServers, fallbackStuns);
+      assert.deepEqual(assign2.json.data.iceServers, expectedIceServers);
+    } finally {
+      await gw.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('mergeHostedIceServers dedupes STUN URLs, keeps empty config empty, and preserves gateway STUN under the 16-entry cap', () => {
+    const turn = {
+      urls: 'turn:turn.example.com:3478',
+      username: 'turn-user',
+      credential: 'turn-secret',
+    };
+    const stuns = ['stun:edge.example.com:19393', 'stun:edge.example.com:19394'];
+    const [mainStun, altStun] = stuns;
+    assert.deepEqual(mergeHostedIceServers([turn], stuns), [{ urls: stuns }, turn]);
+    assert.deepEqual(
+      mergeHostedIceServers([{ urls: 'stun:edge.example.com:19393' }, turn], stuns),
+      [{ urls: ['stun:edge.example.com:19394'] }, { urls: 'stun:edge.example.com:19393' }, turn],
+      'STUN URLs already present in configured entries are not duplicated',
+    );
+    const mixedEntry = {
+      urls: ['turn:mixed.example.com:3478', mainStun],
+      username: 'turn-user',
+      credential: 'turn-secret',
+    };
+    assert.deepEqual(
+      mergeHostedIceServers([mixedEntry, turn], stuns),
+      [{ urls: [altStun] }, mixedEntry, turn],
+      'mixed URL entries keep their STUN URL in place while only missing gateway STUNs are prepended',
+    );
+    assert.deepEqual(mergeHostedIceServers([], stuns), []);
+    assert.deepEqual(mergeHostedIceServers([turn], []), [turn]);
+    const fifteenTurn = Array.from({ length: 15 }, (_, i) => ({
+      urls: `turn:t${i}.example.com:3478`,
+      username: 'turn-user',
+      credential: 'turn-secret',
+    }));
+    const primaryInSixteenth = mergeHostedIceServers(
+      [...fifteenTurn, { urls: mainStun }],
+      stuns,
+    );
+    assert.equal(primaryInSixteenth.length, 16);
+    assert.deepEqual(primaryInSixteenth[0], { urls: stuns }, 'primary and alt gateway STUN survive the cap');
+    assert.deepEqual(primaryInSixteenth.slice(1), fifteenTurn);
+    const dualStunInSixteenth = mergeHostedIceServers(
+      [...fifteenTurn, { urls: [mainStun, altStun] }],
+      stuns,
+    );
+    assert.equal(dualStunInSixteenth.length, 16);
+    assert.deepEqual(dualStunInSixteenth[0], { urls: stuns });
+    assert.deepEqual(dualStunInSixteenth.slice(1), fifteenTurn);
+    const stunsAlreadyPresent = [
+      ...fifteenTurn.slice(0, 14),
+      { urls: [mainStun, altStun] },
+      turn,
+    ];
+    assert.deepEqual(
+      mergeHostedIceServers(stunsAlreadyPresent, stuns),
+      stunsAlreadyPresent,
+      'all 16 user entries survive when gateway STUN URLs already appear within the kept slice',
+    );
+    const sixteen = Array.from({ length: 16 }, (_, i) => ({
+      urls: `turn:t${i}.example.com:3478`,
+      username: 'turn-user',
+      credential: 'turn-secret',
+    }));
+    const capped = mergeHostedIceServers(sixteen, ['stun:edge.example.com:19393']);
+    assert.equal(capped.length, 16);
+    assert.deepEqual(capped[0], { urls: ['stun:edge.example.com:19393'] });
   });
 });

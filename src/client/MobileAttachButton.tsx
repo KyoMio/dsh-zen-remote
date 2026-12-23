@@ -86,6 +86,11 @@ export function MobileAttachButton({ t, sessionId, useInput, inputActions, useSe
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<{ label: string; detail: string } | null>(null)
   const [hostPickerReady, setHostPickerReady] = useState(false)
+  const [phoneViewport, setPhoneViewport] = useState(() =>
+    typeof window === 'undefined' || typeof window.matchMedia !== 'function'
+      ? true
+      : window.matchMedia('(max-width: 767px)').matches,
+  )
   const draft = useInput((state) => state.draft)
   const row = useSessions((sessions) => sessions.byId[sessionId])
   const isSubagent = row?.origin === 'subagent'
@@ -93,7 +98,7 @@ export function MobileAttachButton({ t, sessionId, useInput, inputActions, useSe
   liveDraft.current = draft
 
   useEffect(() => {
-    if (!isSubagent) {
+    if (!phoneViewport || !isSubagent) {
       setHostPickerReady(false)
       return undefined
     }
@@ -113,7 +118,18 @@ export function MobileAttachButton({ t, sessionId, useInput, inputActions, useSe
     return () => {
       observer.disconnect()
     }
-  }, [isSubagent, sessionId])
+  }, [phoneViewport, isSubagent, sessionId])
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
+    const query = window.matchMedia('(max-width: 767px)')
+    const onChange = (event: MediaQueryListEvent): void => setPhoneViewport(event.matches)
+    setPhoneViewport(query.matches)
+    query.addEventListener('change', onChange)
+    return () => query.removeEventListener('change', onChange)
+  }, [])
+
+  if (!phoneViewport) return null
 
   if (isSubagent) {
     if (!hostPickerReady) {
@@ -172,25 +188,36 @@ export function MobileAttachButton({ t, sessionId, useInput, inputActions, useSe
         data-mobile-nav="attach-picker"
         onChange={(event) => { void pick(event) }}
       />
-      <button
-        type="button"
-        data-mobile-nav="attach"
-        data-busy={busy ? '' : undefined}
-        aria-label={t('attach')}
-        aria-busy={busy}
-        title={error?.detail ?? (busy ? t('attachBusy') : t('attach'))}
-        onClick={() => {
-          setError(null)
-          picker.current?.click()
-        }}
-      >
-        <IconPaperclipOutlineRegular size={16} />
+      <div data-mobile-nav="attach-wrap">
+        <button
+          type="button"
+          data-mobile-nav="attach"
+          data-busy={busy ? '' : undefined}
+          aria-label={t('attach')}
+          aria-busy={busy}
+          title={error?.detail ?? (busy ? t('attachBusy') : t('attach'))}
+          onClick={() => {
+            setError(null)
+            picker.current?.click()
+          }}
+        >
+          <IconPaperclipOutlineRegular size={16} />
+        </button>
         {error === null ? null : (
-          <span data-mobile-nav="attach-error" role="status" onClick={(e) => { e.stopPropagation(); setError(null) }}>
-            {error.label}
-          </span>
+          <div data-mobile-nav="attach-error" role="status">
+            <span data-mobile-nav="attach-error-text">{error.label}</span>
+            <button
+              type="button"
+              data-mobile-nav="attach-error-dismiss"
+              aria-label={t('attachErrorDismiss')}
+              title={t('attachErrorDismiss')}
+              onClick={() => setError(null)}
+            >
+              <span aria-hidden="true">✕</span>
+            </button>
+          </div>
         )}
-      </button>
+      </div>
     </>
   )
 }

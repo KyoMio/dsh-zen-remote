@@ -1,5 +1,6 @@
 import { defineStore } from './compat/store.ts'
 import type { WorkspaceId } from './compat/types.ts'
+import { isPwaAuthLost } from './pwa-auth-lost.ts'
 
 /** The two levels of the phone page stack. */
 export type MobileView = 'home' | 'session'
@@ -46,6 +47,7 @@ export function readSavedWorkspace(): WorkspaceFilter {
 
 export function writeSavedWorkspace(workspace: WorkspaceFilter): void {
   if (typeof localStorage === 'undefined') return
+  if (isPwaAuthLost()) return
   try {
     if (workspace === null) {
       localStorage.removeItem(WORKSPACE_STORAGE_KEY)
@@ -71,6 +73,7 @@ export function readSavedWorkspaceTitle(): string | undefined {
 
 export function writeSavedWorkspaceTitle(title: string | undefined): void {
   if (typeof localStorage === 'undefined') return
+  if (isPwaAuthLost()) return
   try {
     if (title === undefined || title === '') localStorage.removeItem(WORKSPACE_TITLE_STORAGE_KEY)
     else localStorage.setItem(WORKSPACE_TITLE_STORAGE_KEY, title)

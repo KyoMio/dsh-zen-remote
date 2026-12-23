@@ -18,6 +18,7 @@ import {
   reportContractDegraded,
 } from './compat/host-contracts.ts'
 import { NS } from './locales.ts'
+import { markPwaAuthLost } from './pwa-auth-lost.ts'
 import { GO_HOME_EVENT, readSavedWorkspaceTitle, writeSavedWorkspaceTitle } from './nav-store.ts'
 import { hasLayer, popLayer, pushLayer } from './history-nav.ts'
 import { isVirtual } from '../virtual-id.ts'
@@ -39,6 +40,7 @@ import {
 } from './mobile-workspace-list.ts'
 import type { MobileWorkspaceGroups, MobileWorkspaceRow } from './mobile-workspace-list.ts'
 import { CLIENT_CONFIG_CHANGED_EVENT, clientConfig } from './client-config.ts'
+import { useFocusTrap } from './a11y/useFocusTrap.ts'
 import { MobileHomeChips, MobileHomeChipsSheetBody } from './MobileHomeChips.tsx'
 import {
   filterCachedSessionRows,
@@ -77,6 +79,11 @@ interface DshPwaRuntime extends StandaloneCheckWindow {
 
 export type MobileConnectionBannerState = 'offline' | 'disconnected' | 'connecting'
 
+export interface ReconnectHostOptions {
+  /** When false, a host without a live connection service must not reload the page. Default true. */
+  allowReload?: boolean
+}
+
 export function resolveMobileConnectionBanner(input: {
   connectionState: ConnectionStateLike | undefined
   browserOffline: boolean
@@ -109,10 +116,68 @@ export type MobileHomeProps =
      */
     useSessionPendingInteraction?: UsePendingInteractions
     useConnectionState?: UseConnectionState
-    reconnectHost?: () => void
+    reconnectHost?: (opts?: ReconnectHostOptions) => void
   }
 
-const PHONE_QUERY = '(max-width: 767px)'
+export const PHONE_QUERY = '(max-width: 767px)'
+export const TABLET_QUERY = '(min-width: 768px) and (max-width: 1023px)'
+export const ONLINE_RECONNECT_COOLDOWN_MS = 2000
+export const NOTIFICATION_CLICK_EVENT = 'dsh-pwa:notification-click'
+
+let pendingNotificationSession: string | null = null
+let mountedMobileHomes = 0
+let authLostObserved = false
+
+export function setPendingNotificationSession(sessionId: string | null): void {
+  pendingNotificationSession = typeof sessionId === 'string' && sessionId.trim() !== ''
+    ? sessionId.trim()
+    : null
+}
+
+export function consumePendingNotificationSession(): string | null {
+  const sessionId = pendingNotificationSession
+  pendingNotificationSession = null
+  return sessionId
+}
+
+export function markMobileHomeMounted(): () => void {
+  mountedMobileHomes += 1
+  return () => {
+    mountedMobileHomes = Math.max(0, mountedMobileHomes - 1)
+  }
+}
+
+export function isMobileHomeMounted(): boolean {
+  return mountedMobileHomes > 0
+}
+
+export function isPhoneViewport(): boolean {
+  try {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+    return window.matchMedia(PHONE_QUERY).matches
+  } catch {
+    return false
+  }
+}
+
+function matchLiveMobileShell(): boolean | undefined {
+  try {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return undefined
+    return window.matchMedia(PHONE_QUERY).matches || window.matchMedia(TABLET_QUERY).matches
+  } catch {
+    return undefined
+  }
+}
+
+function isPwaAuthLost(): boolean {
+  if (authLostObserved) return true
+  try {
+    if (typeof window === 'undefined') return false
+    return (window as { __DSH_PWA__?: { authLost?: unknown } }).__DSH_PWA__?.authLost === true
+  } catch {
+    return false
+  }
+}
 
 /**
  * Peer cold start can deliver the local workspace baseline before the remote
@@ -195,10 +260,10 @@ function MobileWorkspaceSheetRows({
     <button
       key={row.workspaceId}
       type="button"
-      role="menuitem"
       data-mobile-nav="home-sheet-item"
       data-zr-ws-state={row.display.state}
       data-selected={selected === row.workspaceId ? '' : undefined}
+      aria-current={selected === row.workspaceId ? 'true' : undefined}
       onClick={() => onSelect(row)}
     >
       <span data-mobile-nav="ws-item-name">{row.display.workspaceName}</span>
@@ -209,9 +274,9 @@ function MobileWorkspaceSheetRows({
     <button
       key={row.workspaceId}
       type="button"
-      role="menuitem"
       data-mobile-nav="home-sheet-item"
       data-selected={selected === row.workspaceId ? '' : undefined}
+      aria-current={selected === row.workspaceId ? 'true' : undefined}
       onClick={() => onSelect(row)}
     >
       {row.title}
@@ -387,6 +452,23 @@ function usePhone(): boolean {
   return phone
 }
 
+/** Live matchMedia hook for the tablet breakpoint (768px–1023px). */
+function useTablet(): boolean {
+  const [tablet, setTablet] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia(TABLET_QUERY).matches
+      : false,
+  )
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const query = window.matchMedia(TABLET_QUERY)
+    const onChange = (event: MediaQueryListEvent) => setTablet(event.matches)
+    query.addEventListener?.('change', onChange)
+    return () => query.removeEventListener?.('change', onChange)
+  }, [])
+  return tablet
+}
+
 /**
  * The site's own favicon, read at runtime from `document.head` (real-device
  * round 2 feedback: a home-screen logo, without shipping any trademarked
@@ -484,6 +566,7 @@ export function MobileHome({
   t,
 }: MobileHomeProps) {
   const phone = usePhone()
+  const tablet = useTablet()
   const siteIcon = useSiteIcon()
   const [iconBroken, setIconBroken] = useState(false)
   const view = useStore((s) => s.view)
@@ -545,9 +628,40 @@ export function MobileHome({
       window.removeEventListener(PWA_APP_INSTALLED_EVENT, onInstalled)
     }
   }, [])
+  const onlineReconnectStateRef = useRef({
+    active: phone || tablet,
+    connectionState,
+    revalidationUnreachable,
+    reconnectHost,
+  })
+  onlineReconnectStateRef.current = {
+    active: phone || tablet,
+    connectionState,
+    revalidationUnreachable,
+    reconnectHost,
+  }
+  const lastOnlineReconnectAtRef = useRef<number | null>(null)
   useEffect(() => {
     if (typeof window === 'undefined') return
-    const onOnline = (): void => setBrowserOffline(false)
+    const onOnline = (): void => {
+      setBrowserOffline(false)
+      if (isPwaAuthLost()) return
+      const current = onlineReconnectStateRef.current
+      const active = matchLiveMobileShell() ?? current.active
+      if (!active) return
+      if (current.connectionState === 'disconnected' || current.revalidationUnreachable) {
+        if (typeof current.reconnectHost !== 'function') return
+        const now = Date.now()
+        if (
+          lastOnlineReconnectAtRef.current !== null
+          && now - lastOnlineReconnectAtRef.current < ONLINE_RECONNECT_COOLDOWN_MS
+        ) {
+          return
+        }
+        lastOnlineReconnectAtRef.current = now
+        current.reconnectHost({ allowReload: false })
+      }
+    }
     const onOffline = (): void => setBrowserOffline(true)
     const onRevalidation = (ev: Event): void => {
       const detail = (ev as CustomEvent<{ status?: string }>).detail
@@ -637,7 +751,10 @@ export function MobileHome({
   const remoteStatusView = useRemoteWorkspaceStatusView(phone && needsRemoteWorkspaceStatus)
 
   useEffect(() => {
-    if (!phone) return
+    if (!phone) {
+      consumePendingNotificationSession()
+      return
+    }
     if (!selectedWorkspaceMissing) {
       if (remoteGraceExpiredFor !== null) setRemoteGraceExpiredFor(null)
       return
@@ -814,13 +931,54 @@ export function MobileHome({
   // `show('home')` fallback covers a session view that was somehow entered
   // without a layer (a restored session, a host that blocks pushState).
   useEffect(() => {
+    if (!phone) return
+    const showSessionView = (): void => {
+      if (!phone || !isPhoneViewport() || isPwaAuthLost()) return
+      setSheet(null)
+      actions.show('session')
+      if (!hasLayer(SESSION_LAYER)) {
+        pushLayer({ id: SESSION_LAYER, close: () => actions.show('home') })
+      }
+    }
+    const pendingSessionId = isPhoneViewport() && !isPwaAuthLost() ? consumePendingNotificationSession() : null
+    if (pendingSessionId !== null) showSessionView()
     const onGoHome = (): void => {
       if (hasLayer(SESSION_LAYER)) popLayer(SESSION_LAYER)
       else actions.show('home')
     }
+    const onNotificationClick = (event: Event): void => {
+      if (!phone || !isPhoneViewport() || isPwaAuthLost()) return
+      const detail = (event as CustomEvent<{ sessionId?: string | null }>).detail
+      const sessionId = typeof detail?.sessionId === 'string' ? detail.sessionId.trim() : ''
+      if (!sessionId) return
+      consumePendingNotificationSession()
+      showSessionView()
+    }
     window.addEventListener(GO_HOME_EVENT, onGoHome)
-    return () => window.removeEventListener(GO_HOME_EVENT, onGoHome)
-  }, [actions])
+    window.addEventListener(NOTIFICATION_CLICK_EVENT, onNotificationClick)
+    const releaseMounted = markMobileHomeMounted()
+    return () => {
+      releaseMounted()
+      window.removeEventListener(GO_HOME_EVENT, onGoHome)
+      window.removeEventListener(NOTIFICATION_CLICK_EVENT, onNotificationClick)
+    }
+  }, [actions, phone])
+
+  useEffect(() => {
+    const onAuthLost = (): void => {
+      authLostObserved = true
+      markPwaAuthLost()
+      consumePendingNotificationSession()
+    }
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('dsh-pwa:auth-lost', onAuthLost)
+    }
+    return () => {
+      if (typeof window.removeEventListener === 'function') {
+        window.removeEventListener('dsh-pwa:auth-lost', onAuthLost)
+      }
+    }
+  }, [])
 
   // Mirror the current phone view onto the AppFrame element itself so CSS inside
   // the main column (session header hide + fade strip gate) can key off a direct
@@ -956,7 +1114,7 @@ export function MobileHome({
     revalidationUnreachable,
     liveCatalogReady: liveCatalogReady || cacheExpired,
   })
-  const waitingForConnection = phone && connectionBanner !== null
+  const waitingForConnection = (phone || tablet) && connectionBanner !== null
   const [showConnection, setShowConnection] = useState(false)
   useEffect(() => {
     if (!waitingForConnection) {
@@ -968,7 +1126,72 @@ export function MobileHome({
     return () => clearTimeout(timer)
   }, [waitingForConnection])
 
-  if (!phone) return null
+  const homeSheetRef = useRef<HTMLDivElement>(null)
+  const pwaInstallSheetRef = useRef<HTMLDivElement>(null)
+
+  const lanDeviceAttr = typeof document !== 'undefined' ? document.documentElement?.dataset?.lanDevice : undefined
+  const pwaContext = isPwaGatewayContext(
+    typeof window !== 'undefined' ? (window as DshPwaRuntime) : undefined,
+    typeof document !== 'undefined' ? document : undefined,
+  )
+  const installGuideEligible = isPwaInstallGuideEligible({
+    phone,
+    desktopShell: false,
+    lanDevice: lanDeviceAttr,
+    standalone: standalonePwa,
+    pwaContext,
+    view,
+  })
+  const showPwaInstallGuide = phone && sheet === null && shouldShowPwaInstallGuide({
+    phone,
+    desktopShell: false,
+    lanDevice: lanDeviceAttr,
+    standalone: standalonePwa,
+    pwaContext,
+    view,
+    snoozedUntil: installSnoozedUntil,
+    now: Date.now(),
+    manualOpen: installGuideOpen,
+  })
+  const dismissPwaInstall = (): void => {
+    setInstallGuideOpen(false)
+    setInstallSnoozedUntil(writePwaInstallSnooze(Date.now(), typeof localStorage !== 'undefined' ? localStorage : null))
+  }
+
+  useFocusTrap(homeSheetRef, {
+    active: phone && sheet !== null,
+    onEscape: () => setSheet(null),
+  })
+  useFocusTrap(pwaInstallSheetRef, {
+    active: showPwaInstallGuide,
+    onEscape: dismissPwaInstall,
+  })
+
+  const bannerState = showConnection ? connectionBanner : null
+  const bannerText = bannerState === 'offline'
+    ? t('connOffline')
+    : bannerState === 'disconnected'
+      ? t('connReconnecting')
+      : bannerState === 'connecting'
+        ? t('connConnecting')
+        : null
+
+  if (!phone) {
+    if (tablet && bannerState !== null && bannerText !== null) {
+      return (
+        <div data-mobile-nav="session-conn-banner" data-state={bannerState} role="status" aria-live="polite">
+          <span data-mobile-nav="conn-banner-dot" aria-hidden="true" />
+          <span data-mobile-nav="conn-banner-text">{bannerText}</span>
+          {(bannerState === 'disconnected' || bannerState === 'offline') && (
+            <button type="button" data-mobile-nav="conn-banner-retry" onClick={() => reconnectHost?.()}>
+              {t('connRetry')}
+            </button>
+          )}
+        </div>
+      )
+    }
+    return null
+  }
 
   // Only the initial launch observes this flag. A cached catalog uses the
   // same interactive rows as a live one, including the workspace filter.
@@ -990,42 +1213,15 @@ export function MobileHome({
     ? buildMobileWorkspaceGroups({ items: workspaces.items, statusView: remoteStatusView, lang })
     : undefined
 
-  const lanDeviceAttr = typeof document !== 'undefined' ? document.documentElement?.dataset?.lanDevice : undefined
-  const pwaContext = isPwaGatewayContext(
-    typeof window !== 'undefined' ? (window as DshPwaRuntime) : undefined,
-    typeof document !== 'undefined' ? document : undefined,
-  )
-  const installGuideEligible = isPwaInstallGuideEligible({
-    phone,
-    desktopShell: false,
-    lanDevice: lanDeviceAttr,
-    standalone: standalonePwa,
-    pwaContext,
-    view,
-  })
-  const showPwaInstallGuide = sheet === null && shouldShowPwaInstallGuide({
-    phone,
-    desktopShell: false,
-    lanDevice: lanDeviceAttr,
-    standalone: standalonePwa,
-    pwaContext,
-    view,
-    snoozedUntil: installSnoozedUntil,
-    now: Date.now(),
-    manualOpen: installGuideOpen,
-  })
   const installPlatform = showPwaInstallGuide
     ? detectPwaInstallPlatform(
         typeof navigator !== 'undefined' ? navigator.userAgent : '',
         hasDeferredInstallPrompt,
+        typeof navigator !== 'undefined' ? navigator.maxTouchPoints : 0,
       )
     : 'other-mobile'
   const offerCopyLink = showPwaInstallGuide && shouldOfferCopyLink(installPlatform)
   const currentUrl = typeof window !== 'undefined' ? window.location.href : ''
-  const dismissPwaInstall = (): void => {
-    setInstallGuideOpen(false)
-    setInstallSnoozedUntil(writePwaInstallSnooze(Date.now(), typeof localStorage !== 'undefined' ? localStorage : null))
-  }
   const copyCurrentLink = async (): Promise<void> => {
     const url = currentUrl
     if (!url) return
@@ -1082,15 +1278,6 @@ export function MobileHome({
     }
   }
 
-  const bannerState = showConnection ? connectionBanner : null
-  const bannerText = bannerState === 'offline'
-    ? t('connOffline')
-    : bannerState === 'disconnected'
-      ? t('connReconnecting')
-      : bannerState === 'connecting'
-        ? t('connConnecting')
-        : null
-
   return (
     <>
       {view === 'session' && (
@@ -1140,7 +1327,7 @@ export function MobileHome({
         <button
           type="button"
           data-mobile-nav="ws-switch"
-          aria-haspopup="menu"
+          aria-haspopup="dialog"
           onClick={() => setSheet('filter')}
         >
           {topBarWorkspace.remote !== undefined ? (
@@ -1272,15 +1459,22 @@ export function MobileHome({
             aria-label={t('close')}
             onClick={() => setSheet(null)}
           />
-          <div data-mobile-nav="home-sheet" role={sheet === 'chips' ? undefined : 'menu'}>
+          <div
+            ref={homeSheetRef}
+            data-mobile-nav="home-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label={sheet === 'filter' ? t('switchWorkspace') : sheet === 'new-session' ? t('pickWorkspaceNew') : t('chipCustomize')}
+            tabIndex={-1}
+          >
             {sheet === 'filter' && (
               <>
                 <div data-mobile-nav="home-sheet-title">{t('switchWorkspace')}</div>
                 <button
                   type="button"
-                  role="menuitem"
                   data-mobile-nav="home-sheet-item"
                   data-selected={selected === 'all' ? '' : undefined}
+                  aria-current={selected === 'all' ? 'true' : undefined}
                   onClick={() => {
                     actions.filter('all')
                     setSheet(null)
@@ -1332,9 +1526,12 @@ export function MobileHome({
             onClick={dismissPwaInstall}
           />
           <div
+            ref={pwaInstallSheetRef}
             data-mobile-nav="pwa-install-sheet"
             role="dialog"
+            aria-modal="true"
             aria-labelledby="dsh-pwa-install-title"
+            tabIndex={-1}
           >
             <div data-mobile-nav="pwa-install-head">
               <div data-mobile-nav="pwa-install-badge" aria-hidden="true">

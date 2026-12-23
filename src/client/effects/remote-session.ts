@@ -2,10 +2,9 @@ import type { ClientContext, MobileSessionRow } from '../compat/types.ts'
 import { mainSessionIdOf } from '../compat/types.ts'
 import { fromVirtual, isVirtual } from '../../virtual-id.ts'
 import { REMOTE_SESSION_CSS } from '../styles/remote-session.css.ts'
-import { BRIDGE_STAMP_ATTRIBUTE, BRIDGE_STAMP_PLUGIN, getRemoteStatusStore, shouldStampBridgeForSession, subscribeIfVirtual } from '../../client-data/remote-status.ts'
-import { isSidebarWsPath } from '../adapter-rules/better-sidebar-clues.ts'
+import { bridgeStampAttribute, getRemoteStatusStore, shouldStampBridgeForSession, subscribeIfVirtual } from '../../client-data/remote-status.ts'
 import { installRemoteWebSocketGuard } from '../remote-fetch.ts'
-import { en, zh } from '../locales.ts'
+import type { ClientAdapterRule, ClientAdapterUnbridgedNote } from '../remote-fetch.ts'
 import { REMOTE_SERVER_ATTRIBUTE } from '../../client-data/model-group-side.ts'
 import { isPwaGatewayContext, isViaGatewayContext } from '../pwa-install-guide.ts'
 
@@ -169,20 +168,33 @@ function currentMainSessionIdOf(ctx: ClientContext): string | undefined {
     : mainSessionIdOf(byId)
 }
 
-function bridgeNoteOf(language: string | undefined): string {
-  const key = 'remoteBridgeUnbridgedNote' as const
-  return typeof language === 'string' && language.startsWith('zh') ? zh[key] : en[key]
+function adapterNoteOf(note: ClientAdapterUnbridgedNote, language: string | undefined): string {
+  return typeof language === 'string' && language.startsWith('zh') ? note.zh : note.en
 }
 
-export function installRemoteSessionGuard(ctx: ClientContext): void {
+export function installRemoteSessionGuard(
+  ctx: ClientContext,
+  adapterRules: readonly ClientAdapterRule[] = [],
+): void {
   ctx.effect(() => {
-    const tag = document.createElement('style')
-    tag.dataset.plugin = 'dsh-zen-remote'
-    tag.dataset.pluginCss = 'dsh-zen-remote/remote-session.css'
-    tag.textContent = REMOTE_SESSION_CSS
-    document.head.appendChild(tag)
+    const tags: HTMLStyleElement[] = []
+    const coreTag = document.createElement('style')
+    coreTag.dataset.plugin = 'dsh-zen-remote'
+    coreTag.dataset.pluginCss = 'dsh-zen-remote/remote-session.css'
+    coreTag.textContent = REMOTE_SESSION_CSS
+    document.head.appendChild(coreTag)
+    tags.push(coreTag)
+    for (const rule of adapterRules) {
+      if (typeof rule.remoteSessionCss !== 'string' || rule.remoteSessionCss === '') continue
+      const adapterTag = document.createElement('style')
+      adapterTag.dataset.plugin = 'dsh-zen-remote'
+      adapterTag.dataset.pluginCss = `dsh-zen-remote/adapter-${rule.plugin}.css`
+      adapterTag.textContent = rule.remoteSessionCss
+      document.head.appendChild(adapterTag)
+      tags.push(adapterTag)
+    }
     return () => {
-      tag.remove()
+      for (const tag of tags) tag.remove()
     }
   }, 'dsh-zen-remote: remote-session styles')
 
@@ -227,23 +239,37 @@ export function installRemoteSessionGuard(ctx: ClientContext): void {
   }, 'dsh-zen-remote: remote-session attribute')
 
   ctx.effect(() => {
+    if (adapterRules.length === 0) return () => {}
     const root = document.documentElement
     const store = getRemoteStatusStore()
     let offStore: (() => void) | undefined
     const clear = (): void => {
-      root.removeAttribute(BRIDGE_STAMP_ATTRIBUTE)
-      root.style.removeProperty('--zr-bridge-note')
+      for (const rule of adapterRules) {
+        root.removeAttribute(bridgeStampAttribute(rule.plugin))
+        if (rule.unbridgedNote !== undefined) {
+          root.style.removeProperty(rule.unbridgedNote.cssVar)
+        }
+      }
     }
     const applyBridge = (): void => {
       const view = store.getSnapshot().view
-      if (shouldStampBridgeForSession(view, currentMainSessionIdOf(ctx), BRIDGE_STAMP_PLUGIN)) {
-        root.setAttribute(BRIDGE_STAMP_ATTRIBUTE, '1')
-        root.style.removeProperty('--zr-bridge-note')
-      } else {
-        root.removeAttribute(BRIDGE_STAMP_ATTRIBUTE)
-        // JSON.stringify's quotes are a legal CSS string — the stylesheet's
-        // ::before spends it as `content: var(--zr-bridge-note)`.
-        root.style.setProperty('--zr-bridge-note', JSON.stringify(bridgeNoteOf(navigator.language)))
+      const sessionId = currentMainSessionIdOf(ctx)
+      const language = typeof navigator !== 'undefined' ? navigator.language : undefined
+      for (const rule of adapterRules) {
+        const attr = bridgeStampAttribute(rule.plugin)
+        if (shouldStampBridgeForSession(view, sessionId, rule.plugin)) {
+          root.setAttribute(attr, '1')
+          if (rule.unbridgedNote !== undefined) {
+            root.style.removeProperty(rule.unbridgedNote.cssVar)
+          }
+        } else {
+          root.removeAttribute(attr)
+          if (rule.unbridgedNote !== undefined) {
+            // JSON.stringify's quotes are a legal CSS string — the stylesheet's
+            // ::before spends it as `content: var(<cssVar>)`.
+            root.style.setProperty(rule.unbridgedNote.cssVar, JSON.stringify(adapterNoteOf(rule.unbridgedNote, language)))
+          }
+        }
       }
     }
     const retune = (): void => {
@@ -302,26 +328,37 @@ export function installRemoteSessionGuard(ctx: ClientContext): void {
     if (typeof window === 'undefined' || typeof window.WebSocket !== 'function') {
       return () => {}
     }
+    const wsRules = adapterRules
+      .filter((rule): rule is ClientAdapterRule & { wsMatchPath: (pathname: string) => boolean } =>
+        typeof rule.wsMatchPath === 'function',
+      )
+      .map((rule) => ({ plugin: rule.plugin, matchPath: rule.wsMatchPath }))
+    if (wsRules.length === 0) return () => {}
     const store = getRemoteStatusStore()
     return installRemoteWebSocketGuard(window, {
-      matchPath: isSidebarWsPath,
+      rules: wsRules,
       getState: () => {
         const snap = store.getSnapshot()
+        const currentSessionId = currentMainSessionIdOf(ctx)
         return {
           isRemoteSession: document.documentElement.getAttribute('data-zr-remote-session') === '1',
           remoteStatusReady: snap.ready === true,
-          bridged: shouldStampBridgeForSession(snap.view, currentMainSessionIdOf(ctx), BRIDGE_STAMP_PLUGIN),
-          classifySession: (sessionId: string) => {
+          isPluginBridged: (plugin: string) =>
+            shouldStampBridgeForSession(snap.view, currentSessionId, plugin),
+          classifySession: (sessionId: string, plugin?: string) => {
             if (!isVirtual(sessionId)) {
               return { isRemote: false, bridged: true }
             }
+            if (plugin === undefined) {
+              return { isRemote: true, bridged: false }
+            }
             return {
               isRemote: true,
-              bridged: shouldStampBridgeForSession(store.getSnapshot().view, sessionId, BRIDGE_STAMP_PLUGIN),
+              bridged: shouldStampBridgeForSession(store.getSnapshot().view, sessionId, plugin),
             }
           },
         }
       },
     })
-  }, 'dsh-zen-remote: remote-sidebar ws guard')
+  }, 'dsh-zen-remote: remote-adapter ws guard')
 }

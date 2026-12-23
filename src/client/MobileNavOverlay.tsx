@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { IconPanelLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { getFocusableElements } from './a11y/useFocusTrap.ts'
 import { NS } from './locales.ts'
 import { collapseInitialLandscapePanels, LANDSCAPE_PHONE_QUERY } from './sidebar-panels.ts'
 import { findComposerInput } from './compat/composer-input.ts'
@@ -41,6 +42,19 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   const landscapePhone = useMedia(LANDSCAPE_PHONE_QUERY)
   const [open, setOpen] = useState(false)
   const [fabVisible, setFabVisible] = useState(false)
+  const drawerPrevFocusRef = useRef<HTMLElement | null>(null)
+  const drawerWasOpenRef = useRef(false)
+  const drawerTabIndexRef = useRef<HTMLElement | null>(null)
+
+  // Focus fallback: a drawer with nothing tabbable gets a tabindex="-1" so it
+  // can take focus. Take that attribute back the moment the drawer closes, the
+  // tablet range ends, or this component unmounts — widening past 1023px must
+  // leave the host sidebar exactly as it was found.
+  const releaseDrawerTabIndex = (): void => {
+    const node = drawerTabIndexRef.current
+    drawerTabIndexRef.current = null
+    if (node !== null) node.removeAttribute('tabindex')
+  }
 
   useLayoutEffect(() => {
     if (!mobile) {
@@ -98,6 +112,50 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   }, [tablet, open, toggleSidebar])
 
   useEffect(() => {
+    if (!tablet) {
+      drawerWasOpenRef.current = false
+      drawerPrevFocusRef.current = null
+      releaseDrawerTabIndex()
+      return
+    }
+    if (open) {
+      if (!drawerWasOpenRef.current) {
+        drawerWasOpenRef.current = true
+        const active = document.activeElement
+        drawerPrevFocusRef.current =
+          active !== null && typeof (active as HTMLElement).focus === 'function'
+            ? (active as HTMLElement)
+            : null
+        const drawer = document.querySelector<HTMLElement>(
+          '[data-mobile-nav="frame"] > [class$="_sidebarCol"], [data-mobile-nav="frame"] > :first-child:not([data-sidebar-mask])',
+        )
+        if (drawer !== null && (active === null || !drawer.contains(active))) {
+          const first = getFocusableElements(drawer)[0]
+          if (first !== undefined) {
+            first.focus()
+          } else {
+            if (!drawer.hasAttribute('tabindex')) {
+              drawer.setAttribute('tabindex', '-1')
+              drawerTabIndexRef.current = drawer
+            }
+            drawer.focus()
+          }
+        }
+      }
+    } else if (drawerWasOpenRef.current) {
+      drawerWasOpenRef.current = false
+      const prev = drawerPrevFocusRef.current
+      drawerPrevFocusRef.current = null
+      if (prev !== null && prev.isConnected !== false && typeof prev.focus === 'function') {
+        prev.focus()
+      } else {
+        document.querySelector<HTMLElement>('[data-mobile-nav="fab"]')?.focus()
+      }
+    }
+    return releaseDrawerTabIndex
+  }, [tablet, open])
+
+  useEffect(() => {
     if (!tablet || !open) return
     const onDrawerClick = (event: MouseEvent) => {
       if (document.querySelector('[aria-modal="true"]') !== null) return
@@ -135,10 +193,17 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
     if (!mobile) return
     let button: HTMLButtonElement | null = null
     let observer: MutationObserver | null = null
+    const syncFullscreenExpanded = (): void => {
+      if (button === null) return
+      const full = findFrame()?.hasAttribute('data-mobile-preview-full') ?? false
+      button.setAttribute('aria-expanded', String(full))
+    }
     const onClick = (): void => {
       findFrame()?.toggleAttribute('data-mobile-preview-full')
+      syncFullscreenExpanded()
     }
     const ensure = (): void => {
+      syncFullscreenExpanded()
       const col = document.querySelector('[data-aionui-preview-col]')
       if (col === null) return
       if (button === null) {
@@ -158,10 +223,16 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
         button.addEventListener('click', onClick)
       }
       if (button.parentElement !== col) col.appendChild(button)
+      syncFullscreenExpanded()
     }
     ensure()
     observer = new MutationObserver(ensure)
-    observer.observe(document.body, { childList: true, subtree: true })
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-mobile-preview-full'],
+    })
     return () => {
       observer.disconnect()
       button?.remove()
@@ -240,8 +311,7 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
       {open && (
         <div
           data-mobile-nav="backdrop"
-          role="button"
-          aria-label={t('backdrop')}
+          aria-hidden="true"
           onClick={() => toggleSidebar()}
         />
       )}
@@ -250,6 +320,7 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
           type="button"
           data-mobile-nav="fab"
           aria-label={t('open')}
+          aria-expanded={open}
           title={t('open')}
           onClick={() => toggleSidebar()}
         >

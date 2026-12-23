@@ -198,9 +198,33 @@ export function shouldStampBridgeForSession(
   return shouldStampBridgeAttribute(resolveServerStatusView(view, sessionId)?.bridgedPlugins, plugin)
 }
 
-export const BRIDGE_STAMP_PLUGIN = 'dsh-better-sidebar'
+/** The one plugin-name shape that needs no escaping: lowercase words joined by
+ * single hyphens. Never starts with `-`, never contains `--`. */
+const BRIDGE_STAMP_PLAIN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 
-export const BRIDGE_STAMP_ATTRIBUTE = `data-zr-bridge-${BRIDGE_STAMP_PLUGIN}`
+/** Build the html-level bridge stamp attribute name for one plugin.
+ *
+ * Two disjoint forms, so distinct plugin names NEVER share a stamp. Folding
+ * every stray character to `-` sent `@scope/my-plugin`, `@scope-my/plugin`
+ * and `my.plugin` to one attribute, so bridging any single one of them
+ * un-hid all three:
+ *
+ * - a {@link BRIDGE_STAMP_PLAIN} name is used verbatim, byte-identical to the
+ *   literal the adapter stylesheets gate on
+ *   (`:not([data-zr-bridge-<plugin>="1"])`);
+ * - every other name (scoped npm names, dots, underscores, uppercase, `--`,
+ *   an empty string) takes `data-zr-bridge--<utf8 hex>`.
+ *
+ * The forms cannot collide: a plain name never begins with `-`. The hex is a
+ * lossless encoding of the raw name, so the escape form is injective too. Both
+ * forms are legal html attribute names (no `@`, `/`, `.` or quotes) and carry
+ * no CSS selector metacharacters. */
+export function bridgeStampAttribute(plugin: string): string {
+  if (BRIDGE_STAMP_PLAIN.test(plugin)) return `data-zr-bridge-${plugin}`
+  let hex = ''
+  for (const byte of new TextEncoder().encode(plugin)) hex += byte.toString(16).padStart(2, '0')
+  return `data-zr-bridge--${hex}`
+}
 
 /** The locale keys `describeRemoteStatus` needs. */
 export type RemoteStatusTextKey =

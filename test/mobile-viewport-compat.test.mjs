@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { installPhoneChrome, isEditableFocusTarget, isViewportSunkBelowStatusBar as sunk } from '../src/client/effects/phone-chrome.ts'
-import { composerLift, estimatedLift, keyboardLift as lift, safetyPad } from '../src/client/effects/keyboard-avoid.ts'
+import { installPhoneChrome, installViewportHeal, isEditableFocusTarget, isIosDevice, isViewportSunkBelowStatusBar as sunk } from '../src/client/effects/phone-chrome.ts'
+import {
+  composerLift,
+  estimatedLift,
+  installKeyboardAvoid,
+  keyboardLift as lift,
+  safetyPad,
+  VISUAL_VIEWPORT_HEIGHT_VAR,
+  VISUAL_VIEWPORT_TOP_VAR,
+} from '../src/client/effects/keyboard-avoid.ts'
 import { KEYBOARD_DEFAULTS, parseClientConfig } from '../src/client/client-config.ts'
 import { COMPOSER_CSS } from '../src/client/styles/composer.css.ts'
 import { HOME_CSS } from '../src/client/styles/home.css.ts'
@@ -65,6 +73,185 @@ test('phone chrome attaches one solid status-bar backing, restores the host and 
   resize(true)
   assert.equal(body.children.size, 0)
   assert.equal(viewport.content, original)
+})
+
+test('phone chrome syncs theme-color on data-ds-theme-source, data-ds-dark-theme, and prefers-color-scheme changes with safe fallback', (t) => {
+  const setup = ({ colorSchemeFactory, narrowFactory, existingHostThemeMeta = null } = {}) => {
+    const viewport = { content: 'width=device-width, initial-scale=1' }
+    const narrow = narrowFactory ? narrowFactory() : Object.assign(new EventTarget(), { matches: true })
+    const colorScheme = colorSchemeFactory ? colorSchemeFactory() : Object.assign(new EventTarget(), { matches: false })
+    const body = {
+      children: new Set(),
+      appendChild(el) { this.children.add(el); el.parentElement = this },
+    }
+    const documentElement = { tagName: 'HTML' }
+    const headChildren = new Set(existingHostThemeMeta ? [existingHostThemeMeta] : [])
+    let currentBg = 'rgb(255, 255, 255)'
+    const observations = []
+    let observerCallback = null
+    let disconnected = false
+
+    const doc = Object.assign(new EventTarget(), {
+      body,
+      documentElement,
+      head: {
+        querySelector: (selector) => {
+          if (selector !== 'meta[name="theme-color"]') return null
+          return [...headChildren].find((el) => el.name === 'theme-color') ?? null
+        },
+        appendChild(el) { headChildren.add(el); el.parentElement = this },
+      },
+      querySelector: (selector) => selector === 'meta[name="viewport"]' ? viewport : null,
+      createElement: () => ({
+        parentElement: null,
+        setAttribute(key, value) { this[key] = value },
+        remove() {
+          body.children.delete(this)
+          headChildren.delete(this)
+          this.parentElement = null
+        },
+      }),
+    })
+
+    const globals = {
+      window: {
+        matchMedia: (query) => (query === '(prefers-color-scheme: dark)' ? colorScheme : narrow),
+      },
+      document: doc,
+      getComputedStyle: () => ({ backgroundColor: currentBg }),
+      MutationObserver: class {
+        constructor(cb) { observerCallback = cb }
+        observe(target, options) { observations.push({ target, options }) }
+        disconnect() { disconnected = true }
+      },
+    }
+    const restores = []
+    for (const [key, value] of Object.entries(globals)) {
+      const before = Object.getOwnPropertyDescriptor(globalThis, key)
+      restores.push(() => {
+        if (before) Object.defineProperty(globalThis, key, before)
+        else delete globalThis[key]
+      })
+      globalThis[key] = value
+    }
+    const restoreGlobals = () => {
+      for (const fn of restores) fn()
+    }
+    t.after(restoreGlobals)
+
+    let dispose
+    installPhoneChrome({ effect: (start) => { dispose = start() } })
+    return {
+      narrow,
+      colorScheme,
+      body,
+      documentElement,
+      headChildren,
+      observations,
+      setBg: (bg) => { currentBg = bg },
+      triggerMutation: () => observerCallback?.([], {}),
+      isDisconnected: () => disconnected,
+      dispose: () => {
+        dispose()
+        restoreGlobals()
+      },
+    }
+  }
+
+  // 1. Standard MediaQueryList with addEventListener + MutationObserver on both body and documentElement
+  const env = setup()
+  assert.deepEqual(
+    env.observations.map((o) => ({ target: o.target, filter: o.options.attributeFilter })),
+    [
+      { target: env.body, filter: ['data-ds-dark-theme'] },
+      { target: env.documentElement, filter: ['data-ds-theme-source'] },
+    ],
+  )
+  const themeMeta = [...env.headChildren].find((el) => el.name === 'theme-color')
+  assert.ok(themeMeta, 'installPhoneChrome should append a theme-color meta tag on narrow viewports')
+  assert.equal(themeMeta.content, 'rgb(255, 255, 255)')
+
+  // DSH 0.3.0-rc.3+ data-ds-theme-source or legacy data-ds-dark-theme mutation
+  env.setBg('rgb(21, 21, 23)')
+  env.triggerMutation()
+  assert.equal(themeMeta.content, 'rgb(21, 21, 23)')
+
+  // OS prefers-color-scheme change event
+  env.setBg('rgb(248, 249, 250)')
+  env.colorScheme.matches = false
+  env.colorScheme.dispatchEvent(Object.assign(new Event('change'), { matches: false }))
+  assert.equal(themeMeta.content, 'rgb(248, 249, 250)')
+
+  // Desktop viewport removes owned themeMeta; subsequent theme changes are no-ops
+  env.narrow.matches = false
+  env.narrow.dispatchEvent(Object.assign(new Event('change'), { matches: false }))
+  assert.equal(env.headChildren.size, 0)
+  env.setBg('rgb(10, 10, 12)')
+  env.colorScheme.dispatchEvent(Object.assign(new Event('change'), { matches: true }))
+  assert.equal(themeMeta.content, 'rgb(248, 249, 250)')
+
+  // Returning to narrow re-attaches and syncs latest background
+  env.narrow.matches = true
+  env.narrow.dispatchEvent(Object.assign(new Event('change'), { matches: true }))
+  assert.equal(themeMeta.content, 'rgb(10, 10, 12)')
+
+  // Cleanup disconnects observer and removes prefers-color-scheme listener
+  env.dispose()
+  assert.equal(env.isDisconnected(), true)
+  env.setBg('rgb(99, 99, 99)')
+  env.colorScheme.dispatchEvent(Object.assign(new Event('change'), { matches: true }))
+  assert.equal(themeMeta.content, 'rgb(10, 10, 12)')
+
+  // 2. Fallback when MediaQueryList lacks addEventListener on BOTH narrow and prefers-color-scheme (legacy addListener/removeListener)
+  const narrowListeners = new Set()
+  const legacyColorListeners = new Set()
+  const legacyEnv = setup({
+    narrowFactory: () => ({
+      matches: true,
+      addListener(fn) { narrowListeners.add(fn) },
+      removeListener(fn) { narrowListeners.delete(fn) },
+    }),
+    colorSchemeFactory: () => ({
+      matches: false,
+      addListener(fn) { legacyColorListeners.add(fn) },
+      removeListener(fn) { legacyColorListeners.delete(fn) },
+    }),
+  })
+  assert.equal(narrowListeners.size, 1)
+  assert.equal(legacyColorListeners.size, 1)
+  const legacyMeta = [...legacyEnv.headChildren].find((el) => el.name === 'theme-color')
+  legacyEnv.setBg('rgb(21, 21, 23)')
+  for (const fn of legacyColorListeners) fn({ matches: true })
+  assert.equal(legacyMeta.content, 'rgb(21, 21, 23)')
+  legacyEnv.narrow.matches = false
+  for (const fn of narrowListeners) fn({ matches: false })
+  assert.equal(legacyEnv.headChildren.size, 0)
+  legacyEnv.narrow.matches = true
+  for (const fn of narrowListeners) fn({ matches: true })
+  assert.equal(legacyEnv.headChildren.size, 1)
+  assert.doesNotThrow(() => legacyEnv.dispose())
+  assert.equal(narrowListeners.size, 0)
+  assert.equal(legacyColorListeners.size, 0)
+  assert.equal(legacyEnv.body.children.size, 0)
+
+  // 3. Fallback when MediaQueryList on BOTH queries has neither addEventListener nor addListener
+  const bareEnv = setup({
+    narrowFactory: () => ({ matches: true }),
+    colorSchemeFactory: () => ({ matches: false }),
+  })
+  assert.equal(bareEnv.headChildren.size, 1, 'install still syncs theme-color without any listener interface')
+  assert.doesNotThrow(() => bareEnv.dispose())
+  assert.equal(bareEnv.body.children.size, 0)
+  assert.equal(bareEnv.headChildren.size, 0)
+
+  // 4. Existing host-owned meta[name="theme-color"] is left untouched
+  const hostMeta = { name: 'theme-color', content: '#123456', remove() { throw new Error('must not remove host meta') } }
+  const hostEnv = setup({ existingHostThemeMeta: hostMeta })
+  hostEnv.setBg('rgb(21, 21, 23)')
+  hostEnv.triggerMutation()
+  hostEnv.colorScheme.dispatchEvent(Object.assign(new Event('change'), { matches: true }))
+  assert.equal(hostMeta.content, '#123456')
+  assert.doesNotThrow(() => hostEnv.dispose())
 })
 
 test('isViewportSunkBelowStatusBar: standalone iOS sunk viewport vs Safari, black-translucent, landscape, Android, partial', () => {
@@ -273,4 +460,302 @@ test('KMN-35 non-standalone mobile viewport uses dynamic height and clips horizo
   assert.match(phoneBlock, /html:not\(\[data-lan-device="desktop"\]\)[\s\S]*?overflow-x:\s*hidden;/)
   assert.match(COMPOSER_CSS, /--dsh-composer-text-max-height:\s*clamp\(112px,\s*28dvh,\s*156px\)\s*!important;/)
   assert.match(COMPOSER_CSS, /padding-bottom:\s*clamp\(12px,\s*var\(--mnav-sab\),\s*20px\)\s*!important;/)
+})
+
+test('iPadOS 13+ Safari detection enables standalone viewport heal while skipping macOS desktop', (t) => {
+  const ipadUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15'
+  const iphoneUa = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1'
+
+  assert.equal(isIosDevice({ userAgent: iphoneUa, maxTouchPoints: 5 }), true)
+  assert.equal(isIosDevice({ userAgent: ipadUa, maxTouchPoints: 5 }), true)
+  assert.equal(isIosDevice({ userAgent: ipadUa, maxTouchPoints: 0 }), false)
+  assert.equal(isIosDevice({ userAgent: ipadUa, maxTouchPoints: 1 }), false)
+  assert.equal(isIosDevice({ userAgent: 'Mozilla/5.0 (Linux; Android 14)', maxTouchPoints: 5 }), false)
+
+  const runHealWith = (userAgent, maxTouchPoints) => {
+    const timers = []
+    const winListeners = []
+    const docListeners = []
+    const globals = {
+      window: {
+        matchMedia: () => ({ matches: true }),
+        innerHeight: 800,
+        screen: { height: 852 },
+        setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length },
+        clearTimeout: () => {},
+        addEventListener: (ev, fn) => winListeners.push({ ev, fn }),
+        removeEventListener: () => {},
+      },
+      navigator: { userAgent, maxTouchPoints, standalone: true },
+      document: {
+        visibilityState: 'visible',
+        querySelector: () => null,
+        addEventListener: (ev, fn) => docListeners.push({ ev, fn }),
+        removeEventListener: () => {},
+      },
+    }
+    const backups = Object.entries(globals).map(([k]) => [k, Object.getOwnPropertyDescriptor(globalThis, k)])
+    for (const [k, v] of Object.entries(globals)) {
+      Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true })
+    }
+    try {
+      let dispose
+      installViewportHeal({ effect: (start) => { dispose = start() } })
+      dispose()
+      return { timers: timers.length, winListeners: winListeners.length, docListeners: docListeners.length }
+    } finally {
+      for (const [k, desc] of backups) {
+        if (desc) Object.defineProperty(globalThis, k, desc)
+        else delete globalThis[k]
+      }
+    }
+  }
+
+  const ipadRes = runHealWith(ipadUa, 5)
+  assert.ok(ipadRes.timers > 0 && ipadRes.winListeners > 0 && ipadRes.docListeners > 0, 'iPadOS 13+ standalone installs viewport heal')
+
+  const macRes = runHealWith(ipadUa, 0)
+  assert.deepEqual(macRes, { timers: 0, winListeners: 0, docListeners: 0 }, 'macOS desktop skips viewport heal')
+})
+
+function createKeyboardAvoidHarness(t, { width, innerHeight = 844, height = 844, offsetTop = 0, scale = 1 }) {
+  const props = new Map()
+  const attrs = new Map()
+  const root = {
+    style: {
+      setProperty(name, value) { props.set(name, String(value)) },
+      removeProperty(name) { props.delete(name) },
+    },
+    setAttribute(name, value) { attrs.set(name, String(value)) },
+    removeAttribute(name) { attrs.delete(name) },
+  }
+  const viewport = Object.assign(new EventTarget(), {
+    height,
+    offsetTop,
+    scale,
+  })
+  const queries = new Map()
+  const mediaListFor = (source) => {
+    let list = queries.get(source)
+    if (!list) {
+      const matches = source === '(max-width: 767px)' ? width <= 767
+        : source === '(max-width: 1023px)' ? width <= 1023
+        : false
+      list = Object.assign(new EventTarget(), { matches })
+      queries.set(source, list)
+    }
+    return list
+  }
+  const doc = Object.assign(new EventTarget(), {
+    documentElement: root,
+    activeElement: null,
+  })
+  const rafQueue = []
+  let nextRafId = 1
+  const flushRaf = () => {
+    while (rafQueue.length > 0) {
+      const { fn } = rafQueue.shift()
+      fn(0)
+    }
+  }
+  const globals = {
+    window: {
+      visualViewport: viewport,
+      matchMedia: mediaListFor,
+      innerHeight,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+    },
+    document: doc,
+    HTMLElement: class {},
+    navigator: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile' },
+    requestAnimationFrame: (fn) => {
+      const id = nextRafId++
+      rafQueue.push({ id, fn })
+      return id
+    },
+    cancelAnimationFrame: (id) => {
+      const idx = rafQueue.findIndex((entry) => entry.id === id)
+      if (idx !== -1) rafQueue.splice(idx, 1)
+    },
+    fetch: () => Promise.resolve({ ok: false }),
+  }
+  for (const [key, value] of Object.entries(globals)) {
+    const before = Object.getOwnPropertyDescriptor(globalThis, key)
+    t.after(() => {
+      if (before) Object.defineProperty(globalThis, key, before)
+      else delete globalThis[key]
+    })
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true })
+  }
+
+  let dispose
+  installKeyboardAvoid({ effect: (start) => { dispose = start() } })
+
+  const setWidth = (nextWidth) => {
+    width = nextWidth
+    for (const [source, matches] of [
+      ['(max-width: 767px)', nextWidth <= 767],
+      ['(max-width: 1023px)', nextWidth <= 1023],
+    ]) {
+      const list = queries.get(source)
+      if (!list || list.matches === matches) continue
+      list.matches = matches
+      list.dispatchEvent(Object.assign(new Event('change'), { matches }))
+    }
+  }
+
+  return {
+    props,
+    attrs,
+    viewport,
+    flushRaf,
+    setWidth,
+    dispose: () => dispose(),
+  }
+}
+
+test('installKeyboardAvoid publishes --mnav-vvh and --mnav-vvt on visualViewport changes, suppresses on pinch-zoom, and cleans up on detach/dispose', (t) => {
+  const { props, viewport, flushRaf, setWidth, dispose } = createKeyboardAvoidHarness(t, { width: 390 })
+
+  // Initial attach publishes --mnav-vvh even when composer is not focused
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '844px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '0px')
+
+  // Soft keyboard shrinks visualViewport (fractional height rounds cleanly)
+  viewport.height = 492.6
+  viewport.dispatchEvent(new Event('resize'))
+  flushRaf()
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '493px')
+
+  // Scroll-only pan updates --mnav-vvt without waiting for a resize
+  viewport.offsetTop = 100
+  viewport.dispatchEvent(new Event('scroll'))
+  flushRaf()
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '100px')
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '493px')
+
+  // Pinch-zoom (scale > 1.01) suppresses --mnav-vvh so CSS falls back to 100dvh
+  viewport.scale = 1.5
+  viewport.height = 380
+  viewport.dispatchEvent(new Event('resize'))
+  flushRaf()
+  assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+  assert.equal(props.has(VISUAL_VIEWPORT_TOP_VAR), false)
+
+  // Returning to scale <= 1.01 restores --mnav-vvh
+  viewport.scale = 1.01
+  viewport.height = 510.2
+  viewport.dispatchEvent(new Event('resize'))
+  flushRaf()
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '510px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '100px')
+
+  // Non-positive height removes --mnav-vvh
+  viewport.height = 0
+  viewport.dispatchEvent(new Event('resize'))
+  flushRaf()
+  assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+  assert.equal(props.has(VISUAL_VIEWPORT_TOP_VAR), false)
+
+  // Restore height, then transition to desktop viewport -> detach cleans up --mnav-vvh
+  viewport.height = 700
+  viewport.dispatchEvent(new Event('resize'))
+  flushRaf()
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '700px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '100px')
+
+  setWidth(1024)
+  assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+  assert.equal(props.has(VISUAL_VIEWPORT_TOP_VAR), false)
+
+  // Viewport events while detached do not re-set --mnav-vvh
+  viewport.height = 600
+  viewport.offsetTop = 200
+  viewport.dispatchEvent(new Event('resize'))
+  viewport.dispatchEvent(new Event('scroll'))
+  flushRaf()
+  assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+  assert.equal(props.has(VISUAL_VIEWPORT_TOP_VAR), false)
+
+  // Returning to phone re-attaches and publishes current height, then dispose cleans up
+  setWidth(390)
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '600px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '200px')
+
+  dispose()
+  assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+  assert.equal(props.has(VISUAL_VIEWPORT_TOP_VAR), false)
+  viewport.height = 500
+  viewport.offsetTop = 50
+  viewport.dispatchEvent(new Event('resize'))
+  viewport.dispatchEvent(new Event('scroll'))
+  flushRaf()
+  assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+  assert.equal(props.has(VISUAL_VIEWPORT_TOP_VAR), false)
+})
+
+test('installKeyboardAvoid updates --mnav-vvh and --mnav-vvt before the lift rAF runs', (t) => {
+  const { props, viewport, flushRaf } = createKeyboardAvoidHarness(t, { width: 390 })
+
+  viewport.height = 512.4
+  viewport.offsetTop = 37
+  viewport.dispatchEvent(new Event('resize'))
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '512px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '37px')
+
+  viewport.height = 600
+  viewport.offsetTop = 88
+  viewport.dispatchEvent(new Event('scroll'))
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '600px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '88px')
+
+  flushRaf()
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '600px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '88px')
+})
+
+test('installKeyboardAvoid publishes visual viewport vars at 844x390 landscape, keeps lift phone-only, and clears them at 1024px', (t) => {
+  const { props, attrs, viewport, flushRaf, setWidth } = createKeyboardAvoidHarness(t, {
+    width: 844,
+    innerHeight: 390,
+    height: 390,
+  })
+
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '390px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '0px')
+
+  // Keyboard opens in 844x390 landscape: vars track vvh/vvt, composer lift stays phone-only
+  viewport.height = 180
+  viewport.offsetTop = 96
+  viewport.dispatchEvent(new Event('resize'))
+  flushRaf()
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '180px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '96px')
+  assert.equal(props.has('--mnav-kb-lift'), false)
+  assert.equal(attrs.has('data-mnav-kb'), false)
+
+  viewport.offsetTop = 112
+  viewport.dispatchEvent(new Event('scroll'))
+  flushRaf()
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '112px')
+  assert.equal(props.has('--mnav-kb-lift'), false)
+
+  // Crossing 1024px drops both vars even if the visual viewport keeps reporting values
+  setWidth(1024)
+  assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+  assert.equal(props.has(VISUAL_VIEWPORT_TOP_VAR), false)
+  viewport.height = 300
+  viewport.offsetTop = 40
+  viewport.dispatchEvent(new Event('resize'))
+  viewport.dispatchEvent(new Event('scroll'))
+  flushRaf()
+  assert.equal(props.has(VISUAL_VIEWPORT_HEIGHT_VAR), false)
+  assert.equal(props.has(VISUAL_VIEWPORT_TOP_VAR), false)
+
+  // Returning to 844x390 republishes without enabling composer lift
+  setWidth(844)
+  assert.equal(props.get(VISUAL_VIEWPORT_HEIGHT_VAR), '300px')
+  assert.equal(props.get(VISUAL_VIEWPORT_TOP_VAR), '40px')
+  assert.equal(props.has('--mnav-kb-lift'), false)
 })

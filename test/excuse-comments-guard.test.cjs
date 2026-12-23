@@ -20,6 +20,7 @@ const FIXTURE_GATEWAY_TS = ['gateway-server/src', 'x.ts'].join('/')
 const FIXTURE_BIN_MJS = ['bin', 'x.mjs'].join('/')
 const FIXTURE_TEST_FOO = ['test', 'foo.test.cjs'].join('/')
 const FIXTURE_SRC_LEGACY = ['src', 'legacy.ts'].join('/')
+const FIXTURE_SRC_CLEAN = ['src', 'clean.ts'].join('/')
 const FIXTURE_SRC_MISSING = ['src', 'missing.ts'].join('/')
 
 async function loadScanner() {
@@ -186,6 +187,97 @@ test('正则字面量里的双斜线不被当注释', async () => {
   assert.equal(scanSource('foo.ts', src).length, 0)
 })
 
+test('正则字面量紧跟块注释或行注释不被词法吞没（/foo//*\\nTODO\\n*/ 回归）', async () => {
+  const { scanSource } = await loadScanner()
+  const blockAfterRegex = scanSource('foo.ts', 'const re = /foo//*\nTODO\n*/\n')
+  assert.equal(blockAfterRegex.length, 1)
+  assert.equal(blockAfterRegex[0].rule, 'excuse-comment')
+  assert.equal(blockAfterRegex[0].line, 1)
+
+  const lineAfterRegex = scanSource('foo.ts', 'const re = /foo///TODO\n')
+  assert.equal(lineAfterRegex.length, 1)
+  assert.equal(lineAfterRegex[0].rule, 'excuse-comment')
+  assert.equal(lineAfterRegex[0].line, 1)
+
+  const blockAfterRegexFlags = scanSource('foo.ts', 'const re = /foo/gi/* hack */\n')
+  assert.equal(blockAfterRegexFlags.length, 1)
+  assert.equal(blockAfterRegexFlags[0].rule, 'excuse-comment')
+  assert.equal(blockAfterRegexFlags[0].line, 1)
+})
+
+test('比较运算符紧跟行注释（`1 <// TODO`）在 JS/TS 各扩展名下都命中', async () => {
+  const { scanSource } = await loadScanner()
+  for (const rel of ['foo.ts', 'foo.mts', 'foo.js', 'foo.cjs', 'foo.mjs']) {
+    const todo = scanSource(rel, 'const x = 1 <// TODO\n2\n')
+    assert.equal(
+      todo.length,
+      1,
+      `${rel} 应命中 <// TODO，实际：${JSON.stringify(todo)}`,
+    )
+    assert.equal(todo[0].rule, 'excuse-comment')
+    assert.equal(todo[0].line, 1)
+
+    const ignored = scanSource(rel, 'const x = 1 <// @ts-ignore\n2\n')
+    assert.equal(ignored.length, 1, `${rel} 应命中 <// @ts-ignore`)
+    assert.equal(ignored[0].rule, 'ts-suppression')
+    assert.equal(ignored[0].line, 1)
+
+    const eslint = scanSource(rel, 'const x = 1 <// eslint-disable\n2\n')
+    assert.equal(eslint.length, 1, `${rel} 应命中 <// eslint-disable`)
+    assert.equal(eslint[0].rule, 'dead-eslint-disable')
+    assert.equal(eslint[0].line, 1)
+
+    const site = scanSource(rel, 'const x = 1 <// production-site.example\n2\n')
+    assert.equal(site.length, 1, `${rel} 应命中 <// 站点词`)
+    assert.equal(site[0].rule, 'production-site-term')
+    assert.equal(site[0].line, 1)
+  }
+})
+
+test('注释紧邻合法正则与伪字符串边界：不能吞掉行注释也不能把正则内容当注释', async () => {
+  const { scanSource } = await loadScanner()
+  const allExtensions = ['foo.ts', 'foo.mts', 'foo.cts', 'foo.js', 'foo.cjs', 'foo.mjs', 'foo.tsx', 'foo.jsx']
+  for (const rel of allExtensions) {
+    // 块注释的尾斜杠不属于后面的正则；行注释必须被识别。
+    const commentAfterRegex = scanSource(rel, "const re = /* note *//'/; // TODO\n")
+    assert.equal(
+      commentAfterRegex.length,
+      1,
+      `${rel} 应命中紧跟合法正则的行注释，实际：${JSON.stringify(commentAfterRegex)}`,
+    )
+    assert.equal(commentAfterRegex[0].rule, 'excuse-comment')
+    assert.equal(commentAfterRegex[0].line, 1)
+
+    // 正则内部 `[//]` 的双斜线不是注释。
+    const regexContent = scanSource(rel, 'const re = /* note *//[//]TODO/;\n')
+    assert.equal(regexContent.length, 0, `${rel} 不应把正则内部当注释：${JSON.stringify(regexContent)}`)
+  }
+  for (const rel of ['foo.ts', 'foo.mts', 'foo.js', 'foo.cjs', 'foo.mjs']) {
+    // 非 JSX 扩展名不得按 JSX 解析，字符串里的斜线/引号不能把后续 TODO 吞掉。
+    const pseudoString = scanSource(rel, 'const x = 1 <// see "a/b" TODO\n2;\n')
+    assert.equal(pseudoString.length, 1, `${rel} 应命中伪字符串场景下的 TODO：${JSON.stringify(pseudoString)}`)
+    assert.equal(pseudoString[0].rule, 'excuse-comment')
+    assert.equal(pseudoString[0].line, 1)
+  }
+})
+
+test('JS 扩展名中的尖括号与正则边界：不误判为泛型参数也不把正则内容当注释', async () => {
+  const { scanSource } = await loadScanner()
+  for (const rel of ['foo.js', 'foo.cjs', 'foo.mjs']) {
+    const commentAfterRegex = scanSource(rel, "const x = [0 < 1, 2 > /'/.source.length]; // TODO\n")
+    assert.equal(
+      commentAfterRegex.length,
+      1,
+      `${rel} 应命中数组比较后的行注释：${JSON.stringify(commentAfterRegex)}`,
+    )
+    assert.equal(commentAfterRegex[0].rule, 'excuse-comment')
+    assert.equal(commentAfterRegex[0].line, 1)
+
+    const regexContent = scanSource(rel, 'const x = [0 < 1, 2 > /[//]TODO/.source.length];\n')
+    assert.equal(regexContent.length, 0, `${rel} 不应把正则内部当注释：${JSON.stringify(regexContent)}`)
+  }
+})
+
 test('嵌套花括号回归：JSX 属性内箭头函数块不提前弹出 code 模式', async () => {
   const { scanSource } = await loadScanner()
   const src = [
@@ -208,16 +300,15 @@ test('嵌套花括号回归：模板插值内对象字面量不提前弹出 code
   assert.equal(hits[0].line, 1)
 })
 
-test('CLI 集成：当前仓库治理范围内零违规（含手写 lib 服务端）', () => {
-  const result = spawnSync(process.execPath, [guardPath], {
-    cwd: join(__dirname, '..'),
-    encoding: 'utf8',
-  })
+test('仓内集成：当前仓库治理范围内零违规（含手写 lib 服务端）', async () => {
+  const { runCheck } = await loadScanner()
+  const result = runCheck({ root: join(__dirname, '..') })
   assert.equal(
-    result.status,
-    0,
-    `guard CLI 应全绿。stderr:\n${result.stderr}\nstdout:\n${result.stdout}`,
+    result.ok,
+    true,
+    `guard 应全绿，发现违规：\n${result.violations.map((v) => `${v.file}:${v.line} [${v.rule}] ${v.message}`).join('\n')}`,
   )
+  assert.ok(result.filesScanned > 0, 'should scan repository files')
 })
 
 test('CLI 集成：子进程扫描临时违规目录必须非零退出并报告违规位置（mutation 自检）', (t) => {
@@ -230,6 +321,7 @@ test('CLI 集成：子进程扫描临时违规目录必须非零退出并报告�
     encoding: 'utf8',
   })
   assert.equal(cleanRun.status, 0, `干净目录应退出 0。stderr:\n${cleanRun.stderr}`)
+  assert.match(cleanRun.stdout, /1 files scanned, 0 violations/)
 
   writeFileSync(join(tmpDir, 'src', 'bad.ts'), 'export const x = 1\n// hack: bypass\n')
   const dirtyRun = spawnSync(process.execPath, [guardPath, '--root', tmpDir], {
@@ -251,18 +343,22 @@ test('CSS：.css 文件的 /* */ 注释同样受借口注释门禁约束，字�
   assert.equal(notComment.length, 0)
 })
 
-test('CLI 集成：.css 文件进入扫描范围', (t) => {
+test('目录扫描：.css 文件进入扫描范围', async (t) => {
+  const { runCheck } = await loadScanner()
   const tmpDir = mkdtempSync(join(tmpdir(), 'zr-guard-css-'))
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
   mkdirSync(join(tmpDir, 'pwa'), { recursive: true })
   writeFileSync(join(tmpDir, 'pwa', 'app.css'), '/* shell rules */\n.a { color: red; }\n')
-  const cleanRun = spawnSync(process.execPath, [guardPath, '--root', tmpDir], { encoding: 'utf8' })
-  assert.equal(cleanRun.status, 0, 'clean css should pass: ' + cleanRun.stderr)
-  assert.match(cleanRun.stdout, /1 files scanned/)
+  const cleanRun = runCheck({ root: tmpDir })
+  assert.equal(cleanRun.ok, true, 'clean css should pass: ' + JSON.stringify(cleanRun.violations))
+  assert.equal(cleanRun.filesScanned, 1)
   writeFileSync(join(tmpDir, 'pwa', 'app.css'), '/* TODO workaround hack */\n.a { color: red; }\n')
-  const dirtyRun = spawnSync(process.execPath, [guardPath, '--root', tmpDir], { encoding: 'utf8' })
-  assert.equal(dirtyRun.status, 1, 'css with an excuse comment should fail')
-  assert.match(dirtyRun.stderr, /pwa\/app\.css:1 \[excuse-comment\]/)
+  const dirtyRun = runCheck({ root: tmpDir })
+  assert.equal(dirtyRun.ok, false, 'css with an excuse comment should fail')
+  assert.ok(
+    dirtyRun.violations.some((v) => v.file === 'pwa/app.css' && v.line === 1 && v.rule === 'excuse-comment'),
+    'expected excuse-comment violation at pwa/app.css:1, got: ' + JSON.stringify(dirtyRun.violations),
+  )
 })
 
 test('仓库没有 ESLint：源码里不应再出现不起作用的 eslint-disable 注释', () => {
@@ -375,50 +471,63 @@ test('评审过程噪音：生产文件的 Codex / Must-Fix / KMN 轮次标注�
   assert.equal(scanSource(FIXTURE_SRC_FOO, '// upstream Codex CLI 兼容说明\n').length, 0)
 })
 
-test('CLI 棘轮：未登记新文件/超基线净增红灯，只降不升且清理归 0 移出基线', (t) => {
+test('棘轮基线：未登记新文件/超基线净增红灯，只降不升且清理归 0 移出基线', async (t) => {
+  const { runCheck } = await loadScanner()
   const tmpDir = mkdtempSync(join(tmpdir(), 'zr-guard-baseline-'))
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
   mkdirSync(join(tmpDir, 'src'), { recursive: true })
   mkdirSync(join(tmpDir, 'scripts'), { recursive: true })
   const baselinePath = join(tmpDir, 'scripts', 'comment-noise-baseline.json')
   const writeBaseline = (files) => writeFileSync(baselinePath, JSON.stringify({ version: 1, files }, null, 2))
-  const run = () => spawnSync(process.execPath, [guardPath, '--root', tmpDir], { encoding: 'utf8' })
+  const run = () => runCheck({ root: tmpDir })
 
   writeBaseline({ [FIXTURE_SRC_LEGACY]: 1 })
   writeFileSync(join(tmpDir, 'src', 'legacy.ts'), '// PC-01: legacy note\nexport const a = 1\n')
   writeFileSync(join(tmpDir, 'src', 'clean.ts'), '// Why: keeps the parser bounded.\nexport const b = 2\n')
   let result = run()
-  assert.equal(result.status, 0, `baseline-matched legacy should pass: ${result.stderr}`)
+  assert.equal(result.ok, true, `baseline-matched legacy should pass: ${JSON.stringify(result.violations)}`)
 
   // 未登记的新文件出现工单噪音 → 红灯
   writeFileSync(join(tmpDir, 'src', 'clean.ts'), '// KMN-40: new ticket\nexport const b = 2\n')
   result = run()
-  assert.equal(result.status, 1, 'unregistered production file must flag noise')
-  assert.match(result.stderr, /src\/clean\.ts:1 \[review-process-noise\]/)
+  assert.equal(result.ok, false, 'unregistered production file must flag noise')
+  assert.ok(
+    result.violations.some((v) => v.file === FIXTURE_SRC_CLEAN && v.line === 1 && v.rule === 'review-process-noise'),
+    `expected review-process-noise at ${FIXTURE_SRC_CLEAN}:1`,
+  )
 
   // 既有文件超过基线存量 → 红灯
   writeFileSync(join(tmpDir, 'src', 'clean.ts'), '// Why: keeps the parser bounded.\nexport const b = 2\n')
   writeFileSync(join(tmpDir, 'src', 'legacy.ts'), '// PC-01: legacy note\n// PC-02: added one\nexport const a = 1\n')
   result = run()
-  assert.equal(result.status, 1, 'exceeding baseline cap must fail')
-  assert.match(result.stderr, /src\/legacy\.ts:2 \[review-process-noise\]/)
+  assert.equal(result.ok, false, 'exceeding baseline cap must fail')
+  assert.ok(
+    result.violations.some((v) => v.file === FIXTURE_SRC_LEGACY && v.line === 2 && v.rule === 'review-process-noise'),
+    `expected review-process-noise at ${FIXTURE_SRC_LEGACY}:2`,
+  )
 
   // 存量下降但基线未同步下调 → 红灯（棘轮只降不升）
   writeFileSync(join(tmpDir, 'src', 'legacy.ts'), '// Clean explanation of an invariant.\nexport const a = 1\n')
   result = run()
-  assert.equal(result.status, 1, 'stale baseline must be retired')
-  assert.match(result.stderr, /存量基线高于当前实际/)
+  assert.equal(result.ok, false, 'stale baseline must be retired')
+  assert.ok(
+    result.violations.some((v) => /存量基线高于当前实际/.test(v.message)),
+    'expected stale baseline violation message',
+  )
 
   // 清理归 0 后移出基线 → 绿灯
   writeBaseline({})
   result = run()
-  assert.equal(result.status, 0, `cleaned file should pass after removing baseline entry: ${result.stderr}`)
+  assert.equal(result.ok, true, `cleaned file should pass after removing baseline entry: ${JSON.stringify(result.violations)}`)
 
   // 基线登记不存在路径 → 红灯
   writeBaseline({ [FIXTURE_SRC_MISSING]: 1 })
   result = run()
-  assert.equal(result.status, 1, 'missing baseline path must fail')
-  assert.match(result.stderr, /基线登记的路径不在扫描范围或文件不存在/)
+  assert.equal(result.ok, false, 'missing baseline path must fail')
+  assert.ok(
+    result.violations.some((v) => /基线登记的路径不在扫描范围或文件不存在/.test(v.message)),
+    'expected missing baseline path violation message',
+  )
 })
 
 test('TSX 泛型箭头不遮蔽后续注释：真实 MobileHome / GatewayWizard 形态精确命中', async () => {

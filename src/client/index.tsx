@@ -3,7 +3,15 @@ import { isDesktopShell } from './compat/desktop.ts'
 import { MobileNavToggle } from './MobileNavToggle.tsx'
 import { MobileNavOverlay } from './MobileNavOverlay.tsx'
 import { MobileDrawerFooter } from './MobileDrawerFooter.tsx'
-import { MobileHome } from './MobileHome.tsx'
+import {
+  MobileHome,
+  NOTIFICATION_CLICK_EVENT,
+  PHONE_QUERY,
+  isMobileHomeMounted,
+  isPhoneViewport,
+  setPendingNotificationSession,
+} from './MobileHome.tsx'
+import type { ReconnectHostOptions } from './MobileHome.tsx'
 import { MobileHeaderActions, MobileHeaderUtilities } from './MobileSessionHeader.tsx'
 import { MobileSessionInfo } from './MobileSessionInfo.tsx'
 import { MobileAttachButton } from './MobileAttachButton.tsx'
@@ -26,6 +34,7 @@ import { installKeyboardGuard } from './effects/keyboard-guard.ts'
 import { installKeyboardAvoid } from './effects/keyboard-avoid.ts'
 import { SharePreview } from './share/share-preview.tsx'
 import { NS } from './locales.ts'
+import { markPwaAuthLost } from './pwa-auth-lost.ts'
 import type { MobileNavKey } from './locales.ts'
 import { SettingsSection } from './settings/SettingsSection.tsx'
 import { registerSettingsPage } from './settings/register-settings.ts'
@@ -43,7 +52,7 @@ import { isPwaGatewayContext } from './pwa-install-guide.ts'
 import { mountRemoteDropGuard } from './effects/remote-drop.ts'
 import { mountRemoteGroupExpansionKeeper } from './remote-group-expansion.ts'
 import { installRemoteApiFetch } from './remote-fetch.ts'
-import { BETTER_SIDEBAR_CLUES_RULE } from './adapter-rules/better-sidebar-clues.ts'
+import { CLIENT_ADAPTER_RULES } from './adapter-rules/index.ts'
 import { installRemoteSessionGuard } from './effects/remote-session.ts'
 import { installModelGroupSide } from './effects/model-group-side.ts'
 import { installRemoteWorkspaceVisibility } from './effects/remote-workspace-visibility.ts'
@@ -57,6 +66,7 @@ import {
 } from './RemoteFileDownload.tsx'
 import { createRemoteFileActions } from './remote-file-save.ts'
 import { DESKTOP_ONBOARDING_CSS, DesktopOnboardingPill } from './DesktopOnboardingPill.tsx'
+import { A11Y_TOKENS_CSS } from './styles/a11y-tokens.css.ts'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
@@ -124,12 +134,133 @@ function connectionInject(ctx: ClientContext) {
     hooks: {
       connectionState: conn === undefined ? NO_CONNECTION_SOURCE : conn.state,
     },
-    reconnectHost: () => {
+    reconnectHost: (opts?: ReconnectHostOptions) => {
       const live = ctx.get('connection') as ConnectionLike | undefined
       if (live !== undefined && typeof live.reconnect === 'function') live.reconnect()
-      else if (typeof window !== 'undefined' && typeof window.location?.reload === 'function') window.location.reload()
+      else if (opts?.allowReload !== false && typeof window !== 'undefined' && typeof window.location?.reload === 'function') window.location.reload()
     },
   }
+}
+
+function readColdStartSessionId(): string {
+  try {
+    if (typeof window === 'undefined') return ''
+    const raw = new URLSearchParams(window.location.search).get('session')
+    return typeof raw === 'string' ? raw.trim() : ''
+  } catch {
+    return ''
+  }
+}
+
+function takeInjectedPendingNotificationSession(): string {
+  try {
+    if (typeof window === 'undefined') return ''
+    const pwa = (window as { __DSH_PWA__?: { pendingNotificationSession?: unknown } }).__DSH_PWA__
+    if (pwa === null || typeof pwa !== 'object') return ''
+    const raw = pwa.pendingNotificationSession
+    pwa.pendingNotificationSession = null
+    if (raw === null || typeof raw !== 'object') return ''
+    const sessionId = (raw as { sessionId?: unknown }).sessionId
+    const direct = typeof sessionId === 'string' ? sessionId.trim() : ''
+    if (direct !== '') return direct
+    const url = (raw as { url?: unknown }).url
+    if (typeof url !== 'string') return ''
+    try {
+      const query = url.indexOf('?') >= 0 ? url.slice(url.indexOf('?') + 1).split('#')[0] : ''
+      return (new URLSearchParams(query).get('session') ?? '').trim()
+    } catch {
+      return ''
+    }
+  } catch {
+    return ''
+  }
+}
+
+function isPwaAuthLost(): boolean {
+  try {
+    if (typeof window === 'undefined') return false
+    return (window as { __DSH_PWA__?: { authLost?: unknown } }).__DSH_PWA__?.authLost === true
+  } catch {
+    return false
+  }
+}
+
+function removeSessionQueryParam(): void {
+  try {
+    if (typeof window === 'undefined' || !window.location || !window.history || typeof window.history.replaceState !== 'function') return
+    const rawSearch = typeof window.location.search === 'string' ? window.location.search : ''
+    if (!new URLSearchParams(rawSearch).has('session')) return
+    const kept = rawSearch
+      .replace(/^\?/, '')
+      .split('&')
+      .filter((part) => {
+        if (part === '') return false
+        const eq = part.indexOf('=')
+        const rawKey = eq >= 0 ? part.slice(0, eq) : part
+        let key = rawKey
+        try { key = decodeURIComponent(rawKey.replace(/\+/g, ' ')) } catch {}
+        return key !== 'session'
+      })
+    const search = kept.length > 0 ? `?${kept.join('&')}` : ''
+    const pathname = typeof window.location.pathname === 'string' && window.location.pathname !== ''
+      ? window.location.pathname
+      : '/'
+    const hash = typeof window.location.hash === 'string' ? window.location.hash : ''
+    window.history.replaceState(window.history.state ?? null, '', `${pathname}${search}${hash}`)
+  } catch {
+    // Leave the URL untouched when the History API or location is unavailable.
+  }
+}
+
+function openSessionFromRoute(ctx: ClientContext, sessionId: SessionId): () => void {
+  let consumed = false
+  let cancelled = false
+  let fiber: { dispose?: () => unknown } | undefined
+  let disposeRequested = false
+  let fiberDisposed = false
+  const disposeFiber = (): void => {
+    if (fiber === undefined) {
+      disposeRequested = true
+      return
+    }
+    if (fiberDisposed) return
+    fiberDisposed = true
+    const handle = fiber
+    fiber = undefined
+    try { handle?.dispose?.() } catch {}
+  }
+  const cancel = (): void => {
+    cancelled = true
+    disposeFiber()
+  }
+  const tryOpen = (live: UiWorkspaceLike | undefined): boolean => {
+    if (consumed || cancelled || live === undefined) return false
+    if (isPwaAuthLost()) {
+      cancelled = true
+      disposeFiber()
+      return false
+    }
+    if (!isPhoneViewport()) return false
+    consumed = true
+    live.openSession(sessionId)
+    return true
+  }
+  if (tryOpen(ctx.get('uiWorkspace') as UiWorkspaceLike | undefined)) return cancel
+  try {
+    if (typeof ctx.inject === 'function') {
+      fiber = ctx.inject(['uiWorkspace'], (scoped) => {
+        if (consumed || cancelled) { disposeFiber(); return }
+        if (isPwaAuthLost()) { cancelled = true; disposeFiber(); return }
+        if (!isPhoneViewport()) { disposeFiber(); return }
+        if (!tryOpen(scoped.get('uiWorkspace') as UiWorkspaceLike | undefined)) return
+        disposeFiber()
+      }) as unknown as { dispose?: () => unknown } | undefined
+      if (fiber !== undefined && (consumed || cancelled || disposeRequested)) disposeFiber()
+    }
+  } catch {
+    // A host without uiWorkspace cannot route to a session.
+  }
+  return cancel
 }
 
 /**
@@ -139,6 +270,16 @@ function connectionInject(ctx: ClientContext) {
  * @param ctx - client root context.
  */
 export function apply(ctx: ClientContext): void {
+  ctx.effect(() => {
+    const tag = document.createElement('style')
+    tag.dataset.plugin = 'dsh-zen-remote-a11y-tokens'
+    tag.textContent = A11Y_TOKENS_CSS
+    document.head.appendChild(tag)
+    return () => {
+      tag.remove()
+    }
+  }, 'dsh-zen-remote: a11y tokens')
+
   // 2.0.0 设置页：必须在桌面门之前注册——桌面端 App 里手机外壳整体不生效，
   // 但设置页必须生效（主服务端就是桌面端）。字典、设置页样式与设置表单服务
   // 的按需注入都在 registerSettingsPage 里（那个服务名绝不进顶层的 inject
@@ -203,7 +344,7 @@ export function apply(ctx: ClientContext): void {
     let disposed = false
     let canAnnotateLocalPanel = false
     const uninstall = installRemoteApiFetch(window, {
-      blockRules: [BETTER_SIDEBAR_CLUES_RULE],
+      adapterRules: CLIENT_ADAPTER_RULES,
       shouldAnnotateLocal: () => canAnnotateLocalPanel,
     })
     void probeClientConfigRole().then((role) => {
@@ -216,7 +357,7 @@ export function apply(ctx: ClientContext): void {
       uninstall()
     }
   }, 'dsh-zen-remote: remote api fetch')
-  installRemoteSessionGuard(ctx)
+  installRemoteSessionGuard(ctx, CLIENT_ADAPTER_RULES)
   // T74 模型选单分组按会话归属显示：0.2.0 的 MenuGroup 的 aria-labelledby 只剩
   // useId（分组 id 不再出现在标记里），旧的 zr~ 前缀选择器失效——改为 effect 给
   // 分组打 data-zr-group 标（分类依据是虚拟分组名开头的不可见标记，见
@@ -439,7 +580,7 @@ export function apply(ctx: ClientContext): void {
   }, MobileHeaderActions))
 
   // Session-info entry (placeholder — S4 owns the sheet) + workbench entry
-  // (dsh-better-sidebar, see MobileSessionHeader.tsx for the trigger).
+  // (see MobileSessionHeader.tsx for the trigger).
   ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
     name: 'conversation.session.header.utilities',
     id: 'mobile-header-utilities',
@@ -588,6 +729,93 @@ export function apply(ctx: ClientContext): void {
       toggleSidebar: () => ctx.layout.toggleSidebar(),
     }),
   }, MobileDrawerFooter))
+
+  ctx.effect(() => {
+    const hasWindow = typeof window !== 'undefined'
+    if (!hasWindow || typeof window.matchMedia !== 'function') return () => {}
+    const query = window.matchMedia(PHONE_QUERY)
+    if (!query || typeof query.addEventListener !== 'function') return () => {}
+    let attached = false
+    let coldStartHandled = false
+    let authLostReached = false
+    const pendingCancels = new Set<() => void>()
+    const cancelPending = (): void => {
+      for (const cancel of pendingCancels) {
+        try { cancel() } catch {}
+      }
+      pendingCancels.clear()
+    }
+    const routeSession = (sessionId: string): void => {
+      if (authLostReached || isPwaAuthLost()) return
+      const cancel = openSessionFromRoute(ctx, sessionId as SessionId)
+      const wrapped = (): void => {
+        pendingCancels.delete(wrapped)
+        cancel()
+      }
+      pendingCancels.add(wrapped)
+    }
+    const onNotificationClick = (event: Event): void => {
+      if (!isPhoneViewport() || authLostReached || isPwaAuthLost()) return
+      const bufferedSessionId = takeInjectedPendingNotificationSession()
+      const detail = (event as CustomEvent<{ sessionId?: string | null; url?: string }>).detail
+      const eventSessionId = typeof detail?.sessionId === 'string' ? detail.sessionId.trim() : ''
+      const sessionId = eventSessionId || bufferedSessionId
+      if (!sessionId) return
+      if (!isMobileHomeMounted()) setPendingNotificationSession(sessionId)
+      routeSession(sessionId)
+    }
+    const enable = (): void => {
+      if (attached) return
+      if (authLostReached || isPwaAuthLost()) return
+      attached = true
+      if (typeof window.addEventListener === 'function') {
+        window.addEventListener(NOTIFICATION_CLICK_EVENT, onNotificationClick)
+      }
+      const bufferedSessionId = takeInjectedPendingNotificationSession()
+      let coldStartSessionId = ''
+      if (!coldStartHandled) {
+        coldStartHandled = true
+        coldStartSessionId = readColdStartSessionId()
+      }
+      const sessionId = bufferedSessionId || coldStartSessionId
+      if (sessionId !== '') {
+        if (!isMobileHomeMounted()) setPendingNotificationSession(sessionId)
+        routeSession(sessionId)
+      }
+      if (coldStartSessionId !== '') removeSessionQueryParam()
+    }
+    const disable = (): void => {
+      if (!attached) return
+      attached = false
+      if (typeof window.removeEventListener === 'function') {
+        window.removeEventListener(NOTIFICATION_CLICK_EVENT, onNotificationClick)
+      }
+      cancelPending()
+      setPendingNotificationSession(null)
+    }
+    const onAuthLost = (): void => {
+      authLostReached = true
+      markPwaAuthLost()
+      cancelPending()
+      setPendingNotificationSession(null)
+    }
+    const onChange = (event: MediaQueryListEvent): void => {
+      if (event.matches) enable()
+      else disable()
+    }
+    if (query.matches) enable()
+    query.addEventListener('change', onChange)
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('dsh-pwa:auth-lost', onAuthLost)
+    }
+    return () => {
+      try { query.removeEventListener('change', onChange) } catch {}
+      if (typeof window.removeEventListener === 'function') {
+        window.removeEventListener('dsh-pwa:auth-lost', onAuthLost)
+      }
+      disable()
+    }
+  }, 'dsh-mobile-nav: notification click session routing')
 
   // Share-card debug preview (ticket 03): renders the share-card template at
   // the top of the page so its layout is inspectable before the rasterizer

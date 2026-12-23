@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
+import * as vmMod from 'node:vm'
 
 import {
   buildMobileWorkspaceGroups,
@@ -9,6 +10,7 @@ import {
   shouldSubscribeRemoteWorkspaceStatus,
 } from '../src/client/mobile-workspace-list.ts'
 import { HOME_CSS } from '../src/client/styles/home.css.ts'
+import { LAYOUT_CSS } from '../src/client/styles/layout.css.ts'
 import { en, zh } from '../src/client/locales.ts'
 import { SESSION_LIST_CACHE_KEY } from '../src/client/session-list-cache.ts'
 
@@ -565,24 +567,24 @@ function loadMobileHomeModule(runtime, jsxRuntime, windowStub) {
   const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
   const patched = bundle.replace(
     '__modules["client/index.js"](__localRequire, module, module.exports);',
-    'return { home: __localRequire("./client/MobileHome.js") };',
+    'return { home: __localRequire("./client/MobileHome.js"), chips: __localRequire("./client/MobileHomeChips.js"), nav: __localRequire("./client/nav-store.js"), cache: __localRequire("./client/session-list-cache.js") };',
   )
   const stubs = {
     react: runtime.react,
     'react/jsx-runtime': jsxRuntime,
     '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
   }
-  let home
+  let mods
   new Function('window', patched)({
     ...windowStub,
     __ModuleLoader__: {
       load(reg) {
-        home = reg.factory((id) => stubs[id] ?? {}).home
+        mods = reg.factory((id) => stubs[id] ?? {})
       },
     },
   })
-  assert.equal(typeof home.MobileHome, 'function')
-  return home
+  assert.equal(typeof mods.home.MobileHome, 'function')
+  return mods
 }
 
 function makeJsxRuntime() {
@@ -593,10 +595,11 @@ function makeJsxRuntime() {
   }
 }
 
-function makeBrowserGlobals({ phone = true } = {}) {
+function makeBrowserGlobals({ phone = true, tablet = false } = {}) {
   const listeners = () => {
     const map = new Map()
     return {
+      map,
       addEventListener(type, fn) {
         const set = map.get(type) ?? new Set()
         set.add(fn)
@@ -605,18 +608,48 @@ function makeBrowserGlobals({ phone = true } = {}) {
       removeEventListener(type, fn) {
         map.get(type)?.delete(fn)
       },
+      dispatchEvent(ev) {
+        for (const fn of map.get(ev.type) ?? []) fn(ev)
+        return true
+      },
     }
+  }
+  const phoneQuery = {
+    media: '(max-width: 767px)',
+    matches: phone,
+    listeners: new Set(),
+    addEventListener(type, fn) { if (type === 'change') this.listeners.add(fn) },
+    removeEventListener(type, fn) { if (type === 'change') this.listeners.delete(fn) },
+    dispatch(matches) {
+      this.matches = matches
+      for (const fn of this.listeners) fn({ matches, media: this.media })
+    },
+  }
+  const tabletQuery = {
+    media: '(min-width: 768px) and (max-width: 1023px)',
+    matches: tablet,
+    listeners: new Set(),
+    addEventListener(type, fn) { if (type === 'change') this.listeners.add(fn) },
+    removeEventListener(type, fn) { if (type === 'change') this.listeners.delete(fn) },
+    dispatch(matches) {
+      this.matches = matches
+      for (const fn of this.listeners) fn({ matches, media: this.media })
+    },
   }
   const windowStub = {
     ...listeners(),
     location: { origin: 'https://example.test', href: 'https://example.test/' },
     matchMedia(query) {
+      if (query === '(max-width: 767px)') return phoneQuery
+      if (query === '(min-width: 768px) and (max-width: 1023px)') return tabletQuery
       return {
         matches: phone && query === '(max-width: 767px)',
         addEventListener() {},
         removeEventListener() {},
       }
     },
+    phoneQuery,
+    tabletQuery,
     confirm: () => true,
     alert: () => {},
   }
@@ -646,7 +679,10 @@ function makeStorage(initial = {}) {
 }
 
 function renderHarness(input) {
-  const { windowStub, documentStub } = makeBrowserGlobals({ phone: input.phone ?? true })
+  const { windowStub, documentStub } = makeBrowserGlobals({
+    phone: input.phone ?? true,
+    tablet: input.tablet ?? false,
+  })
   const initialStorage = {}
   if (input.savedTitle !== undefined) initialStorage[WORKSPACE_TITLE_STORAGE_KEY] = input.savedTitle
   if (input.cachedSessions !== undefined) initialStorage[SESSION_LIST_CACHE_KEY] = JSON.stringify(input.cachedSessions)
@@ -691,6 +727,7 @@ function renderHarness(input) {
     value: {
       pushed: [],
       pushState(state, _title, url) { this.pushed.push({ state, url }) },
+      replaceState(state, _title, url) { this.replaced = { state, url } },
       back() {},
     },
     configurable: true,
@@ -698,15 +735,20 @@ function renderHarness(input) {
   })
 
   const runtime = createHookRuntime()
-  const home = loadMobileHomeModule(runtime, makeJsxRuntime(), windowStub)
+  const mods = loadMobileHomeModule(runtime, makeJsxRuntime(), windowStub)
+  const home = mods.home
   const storeState = { view: 'home', workspace: input.selected ?? 'all' }
   const actions = {
     filters: [],
+    shows: [],
     filter(value) {
       this.filters.push(value)
       storeState.workspace = value
     },
-    show() {},
+    show(value) {
+      this.shows.push(value)
+      storeState.view = value
+    },
   }
   const started = []
   const sessionsSnapshot = input.sessions ?? { ids: [], byId: {}, phase: 'ready' }
@@ -719,12 +761,14 @@ function renderHarness(input) {
     error: null,
   }
   const locale = input.lang === 'en' ? en : zh
+  const connRef = { state: input.connectionState ?? 'connected' }
   const props = {
     useStore: (sel) => sel(storeState),
     useSessions: (sel) => sel(sessionsSnapshot),
     useWorkspaces: (sel) => sel(workspacesSnapshot),
     useSessionPendingInteraction: (sel) => sel(new Map()),
-    useConnectionState: (sel) => sel('connected'),
+    useConnectionState: (sel) => sel(connRef.state),
+    ...(input.reconnectHost !== undefined ? { reconnectHost: input.reconnectHost } : {}),
     actions,
     openSession() {},
     startSession(id) { started.push(id) },
@@ -733,6 +777,13 @@ function renderHarness(input) {
     t: (key) => locale[key] ?? key,
   }
   const render = () => runtime.render(home.MobileHome, props)
+  const renderChips = (chipProps = {}) => runtime.render(mods.chips.MobileHomeChips, {
+    t: (key) => key,
+    sessionId: undefined,
+    downloadSessionLog() {},
+    onCustomize() {},
+    ...chipProps,
+  })
   const advanceTime = (ms) => {
     const target = timerClock + ms
     for (;;) {
@@ -763,7 +814,11 @@ function renderHarness(input) {
     if (prevLocation === undefined) delete globalThis.location
     else Object.defineProperty(globalThis, 'location', { value: prevLocation, configurable: true, writable: true })
   }
-  return { render, cleanup, fetched, actions, data, started, windowStub, home, workspacesSnapshot, sessionsSnapshot, advanceTime }
+  return {
+    render, renderChips, cleanup, fetched, actions, data, started, windowStub, home,
+    workspacesSnapshot, sessionsSnapshot, advanceTime, storeState, connRef,
+    storage, chips: mods.chips, nav: mods.nav, cache: mods.cache,
+  }
 }
 
 const WS_ITEM = (workspaceId, title, sessionIds = []) => ({
@@ -804,6 +859,7 @@ test('MobileHome local-only: no remote-status request, no remote section header,
     const wsSwitch = findOne(tree, byMobileNav('ws-switch'))
     const switchText = textOf(wsSwitch)
     assert.equal(switchText, '全部')
+    assert.equal(wsSwitch.props['aria-haspopup'], 'dialog', 'workspace switcher opens a dialog, not a menu')
     assert.equal(findAll(wsSwitch, byMobileNav('ws-remote-meta')).length, 0)
 
     // Opening the switcher drawer: all row + local rows only, no remote header.
@@ -817,6 +873,21 @@ test('MobileHome local-only: no remote-status request, no remote section header,
   } finally {
     harness.cleanup()
   }
+})
+
+test('MF-07: generic modal width clamp excludes the full-bleed phone sheets', () => {
+  const rule = /\[aria-modal="true"\]:not\(:has\(> :first-child > :last-child > button\)\)[^{]*\{[^}]*max-width:\s*calc\(100vw - 32px\) !important;[^}]*\}/.exec(LAYOUT_CSS)
+  assert.ok(rule, 'generic aria-modal width clamp rule exists in LAYOUT_CSS')
+  for (const nav of ['info-sheet', 'share-range-sheet', 'home-sheet', 'pwa-install-sheet']) {
+    assert.ok(
+      rule[0].includes(`:not([data-mobile-nav="${nav}"])`),
+      `width clamp must exclude data-mobile-nav="${nav}"`,
+    )
+  }
+  assert.ok(
+    rule[0].includes(':not([data-shortcut-modal="settings"])'),
+    'settings source dialog remains excluded from the generic clamp',
+  )
 })
 
 test('MobileHome mixed: subscribes to remote status, renders shared rows, header, capsule and pulse dot', () => {
@@ -927,6 +998,41 @@ test('MobileHome filter drawer: remote row keeps capsule/dot, selected state and
     items[1].props.onClick()
     assert.deepEqual(harness.actions.filters, [remoteId])
     assert.equal(harness.data.get(WORKSPACE_TITLE_STORAGE_KEY), 'mac-mini · 未知工作区')
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome workspace sheet items keep button semantics with aria-current and no orphan menuitem role', () => {
+  const remoteId = `zr~${SERVER_IDS.missing}~ws-2`
+  const harness = renderHarness({
+    selected: remoteId,
+    workspaces: [
+      WS_ITEM('local-1', '本地项目'),
+      WS_ITEM(remoteId, 'mac-mini · 未知工作区'),
+    ],
+    savedTitle: 'mac-mini · 未知工作区',
+    remoteStatusBody: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'mac-mini',
+      servers: {},
+    },
+  })
+  try {
+    const tree = harness.render()
+    findOne(tree, byMobileNav('ws-switch')).props.onClick()
+    const sheetTree = harness.render()
+    const items = findAll(sheetTree, byMobileNav('home-sheet-item'))
+    assert.ok(items.length >= 3)
+    for (const item of items) {
+      assert.equal(item.props.role, undefined, 'workspace sheet items must not carry orphan menuitem role')
+      assert.equal(item.type, 'button')
+    }
+    assert.equal(items[0].props['aria-current'], undefined, 'all-workspaces row is not current while a workspace is selected')
+    assert.equal(items[1].props['aria-current'], 'true', 'selected workspace row exposes aria-current')
+    assert.equal(items[2].props['aria-current'], undefined, 'unselected local workspace row has no aria-current')
+    assert.equal(items[1].props['data-selected'], '', 'selected row keeps its data-selected styling hook')
   } finally {
     harness.cleanup()
   }
@@ -1284,5 +1390,924 @@ test('MobileHome desktop browser (phone=false) never resets workspace selection 
     assert.equal(existingWorkspace.data.get(WORKSPACE_TITLE_STORAGE_KEY), '手机端缓存标题', 'desktop browser must not overwrite the cached title')
   } finally {
     existingWorkspace.cleanup()
+  }
+})
+
+test('MobileHome phone=false ignores notification clicks without touching actions.show or history', () => {
+  const harness = renderHarness({
+    phone: false,
+    selected: 'all',
+    workspaces: [WS_ITEM('local-1', '本地项目')],
+  })
+  try {
+    assert.equal(harness.render(), null)
+    harness.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:notification-click', {
+      detail: { sessionId: 'sess-123' },
+    }))
+    assert.deepEqual(harness.actions.shows, [], 'desktop/tablet notification click must not call actions.show')
+    assert.equal(globalThis.history.pushed.length, 0, 'non-phone view must not push a history layer')
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome phone=true notification click switches to session view and pushes SESSION_LAYER', () => {
+  const harness = renderHarness({
+    phone: true,
+    selected: 'all',
+    workspaces: [WS_ITEM('local-1', '本地项目')],
+  })
+  try {
+    harness.render()
+    harness.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:notification-click', {
+      detail: { sessionId: 'sess-123' },
+    }))
+    assert.deepEqual(harness.actions.shows, ['session'])
+    assert.equal(globalThis.history.pushed.length, 1, 'phone notification click pushes the session layer')
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('cold start /?session=sess-123: index opens the session, phone shell enters session view, URL query removed', () => {
+  const { windowStub, documentStub } = makeBrowserGlobals({ phone: true })
+  windowStub.location = {
+    origin: 'https://example.test',
+    href: 'https://example.test/?session=sess-123&keep=1#h',
+    pathname: '/',
+    search: '?session=sess-123&keep=1',
+    hash: '#h',
+  }
+  windowStub.history = {
+    state: null,
+    replaced: null,
+    replaceState(state, _title, url) { this.replaced = { state, url } },
+  }
+  const prevDocument = globalThis.document
+  const prevLocalStorage = globalThis.localStorage
+  const prevFetch = globalThis.fetch
+  const prevHistory = globalThis.history
+  const prevLocation = globalThis.location
+  Object.defineProperty(globalThis, 'document', { value: documentStub, configurable: true, writable: true })
+  const { storage } = makeStorage({})
+  Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true, writable: true })
+  globalThis.fetch = async () => ({ ok: false })
+  Object.defineProperty(globalThis, 'location', { value: windowStub.location, configurable: true, writable: true })
+  Object.defineProperty(globalThis, 'history', { value: { pushed: [], pushState(state, _t, url) { this.pushed.push({ state, url }) }, replaceState() {}, back() {} }, configurable: true, writable: true })
+  const runtime = createHookRuntime()
+  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
+  const patched = bundle.replace(
+    '__modules["client/index.js"](__localRequire, module, module.exports);',
+    'return { index: __localRequire("./client/index.js"), home: __localRequire("./client/MobileHome.js") };',
+  )
+  const stubs = {
+    react: runtime.react,
+    'react/jsx-runtime': makeJsxRuntime(),
+    '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
+  }
+  let mods
+  new Function('window', patched)({
+    ...windowStub,
+    __ModuleLoader__: { load(reg) { mods = reg.factory((id) => stubs[id] ?? {}) } },
+  })
+  const opened = []
+  const effects = []
+  const ctx = {
+    effect(producer, label) { effects.push({ label, producer }); return () => {} },
+    inject() { return () => {} },
+    locale: { register() { return () => {} } },
+    slots: { inject() { return () => {} }, register() { return () => {} } },
+    get(name) {
+      if (name === 'uiWorkspace') return { openSession(id) { opened.push(id) }, startSession() {}, archiveSession: async () => {} }
+      if (name === 'jobs' || name === 'connection') return undefined
+      return undefined
+    },
+    sessions: { binding: () => undefined, fork: async () => {} },
+    workspaces: { archiveSession: async () => {}, items: [] },
+    sessionLogDownload: { download() {} },
+    layout: { toggleSidebar() {}, selectPanel() {} },
+  }
+  const storeState = { view: 'home', workspace: 'all' }
+  const actions = {
+    shows: [],
+    filter() {},
+    show(value) { this.shows.push(value); storeState.view = value },
+  }
+  const workspaceSnapshot = { items: [WS_ITEM('local-1', '本地项目')], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null }
+  const sessionsSnapshot = { ids: [], byId: {}, phase: 'ready' }
+  const enLocale = en
+  let tree
+  try {
+    mods.index.apply(ctx)
+    const routing = effects.find((e) => e.label === 'dsh-mobile-nav: notification click session routing')
+    assert.ok(routing, 'routing effect registered')
+    routing.producer()
+    assert.deepEqual(opened, ['sess-123'], 'cold-start query opens the target session')
+    assert.strictEqual(windowStub.history.replaced.url, '/?keep=1#h', 'only session param removed, path/other params/hash preserved')
+    runtime.render(mods.home.MobileHome, {
+      useStore: (sel) => sel(storeState),
+      useSessions: (sel) => sel(sessionsSnapshot),
+      useWorkspaces: (sel) => sel(workspaceSnapshot),
+      useSessionPendingInteraction: (sel) => sel(new Map()),
+      useConnectionState: (sel) => sel('connected'),
+      actions,
+      openSession() {},
+      startSession() {},
+      downloadSessionLog() {},
+      archiveSession: async () => {},
+      t: (key) => enLocale[key] ?? key,
+    })
+    assert.deepEqual(actions.shows, ['session'], 'phone shell enters session view for cold-start session')
+    assert.equal(globalThis.history.pushed.length, 1, 'SESSION_LAYER pushed once')
+  } finally {
+    runtime.cleanup()
+    if (prevDocument === undefined) delete globalThis.document
+    else Object.defineProperty(globalThis, 'document', { value: prevDocument, configurable: true, writable: true })
+    if (prevLocalStorage === undefined) delete globalThis.localStorage
+    else Object.defineProperty(globalThis, 'localStorage', { value: prevLocalStorage, configurable: true, writable: true })
+    if (prevFetch === undefined) delete globalThis.fetch
+    else globalThis.fetch = prevFetch
+    if (prevHistory === undefined) delete globalThis.history
+    else Object.defineProperty(globalThis, 'history', { value: prevHistory, configurable: true, writable: true })
+    if (prevLocation === undefined) delete globalThis.location
+    else Object.defineProperty(globalThis, 'location', { value: prevLocation, configurable: true, writable: true })
+  }
+})
+
+function createRoutingHarness(options = {}) {
+  const phone = options.phone ?? true
+  const search = options.search ?? ''
+  const hash = options.hash ?? ''
+  const { windowStub, documentStub } = makeBrowserGlobals({ phone })
+  windowStub.location = {
+    origin: 'https://example.test',
+    href: `https://example.test/${search}${hash}`,
+    pathname: '/',
+    search,
+    hash,
+  }
+  windowStub.history = {
+    state: null,
+    replaced: null,
+    replaceState(state, _title, url) { this.replaced = { state, url } },
+  }
+  windowStub.__DSH_PWA__ = options.pwa ?? {}
+  const prevDocument = globalThis.document
+  const prevLocalStorage = globalThis.localStorage
+  const prevFetch = globalThis.fetch
+  const prevHistory = globalThis.history
+  const prevLocation = globalThis.location
+  Object.defineProperty(globalThis, 'document', { value: documentStub, configurable: true, writable: true })
+  const { storage } = makeStorage({})
+  Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true, writable: true })
+  globalThis.fetch = async () => ({ ok: false })
+  Object.defineProperty(globalThis, 'location', { value: windowStub.location, configurable: true, writable: true })
+  const historyStub = {
+    pushed: [],
+    pushState(state, _title, url) { this.pushed.push({ state, url }) },
+    replaceState() {},
+    back() {},
+  }
+  Object.defineProperty(globalThis, 'history', { value: historyStub, configurable: true, writable: true })
+  const runtime = createHookRuntime()
+  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
+  const patched = bundle.replace(
+    '__modules["client/index.js"](__localRequire, module, module.exports);',
+    'return { index: __localRequire("./client/index.js"), home: __localRequire("./client/MobileHome.js") };',
+  )
+  const stubs = {
+    react: runtime.react,
+    'react/jsx-runtime': makeJsxRuntime(),
+    '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
+  }
+  let mods
+  new Function('window', patched)({
+    ...windowStub,
+    __ModuleLoader__: { load(reg) { mods = reg.factory((id) => stubs[id] ?? {}) } },
+  })
+  const opened = []
+  const effects = []
+  const injects = []
+  const slotConfigs = []
+  let uiState = options.uiWorkspace
+  if (uiState === undefined) {
+    uiState = { openSession(id) { opened.push(id) }, startSession() {}, archiveSession: async () => {} }
+  }
+  const getUi = options.getUi ?? (() => uiState)
+  const ctx = {
+    effect(producer, label) { effects.push({ label, producer }); return () => {} },
+    inject(services, cb) {
+      const handle = options.injectImpl ? options.injectImpl(services, cb, injects) : undefined
+      injects.push({ services, cb, handle })
+      return handle ?? (() => {})
+    },
+    locale: { register() { return () => {} } },
+    slots: {
+      inject(name, factory) {
+        if (name === 'shell.overlay' && typeof factory === 'function') factory()
+        return () => {}
+      },
+      register(config) {
+        slotConfigs.push(config)
+        return () => {}
+      },
+    },
+    get(name) {
+      if (name === 'uiWorkspace') return getUi()
+      if (name === 'connection') return options.connection
+      return undefined
+    },
+    sessions: { binding: () => undefined, fork: async () => {} },
+    workspaces: { archiveSession: async () => {}, items: [] },
+    sessionLogDownload: { download() {} },
+    layout: { toggleSidebar() {}, selectPanel() {} },
+  }
+  const storeState = { view: 'home', workspace: 'all' }
+  const actions = {
+    shows: [],
+    filter() {},
+    show(value) { this.shows.push(value); storeState.view = value },
+  }
+  const workspaceSnapshot = { items: [WS_ITEM('local-1', '本地项目')], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null }
+  const sessionsSnapshot = { ids: [], byId: {}, phase: 'ready' }
+  const baseHomeProps = {
+    useStore: (sel) => sel(storeState),
+    useSessions: (sel) => sel(sessionsSnapshot),
+    useWorkspaces: (sel) => sel(workspaceSnapshot),
+    useSessionPendingInteraction: (sel) => sel(new Map()),
+    useConnectionState: (sel) => sel('connected'),
+    actions,
+    openSession() {},
+    startSession() {},
+    downloadSessionLog() {},
+    archiveSession: async () => {},
+    t: (key) => en[key] ?? key,
+  }
+  const renderMobileHome = (overrides = {}) => runtime.render(mods.home.MobileHome, { ...baseHomeProps, ...overrides })
+  const applyIndex = () => {
+    mods.index.apply(ctx)
+    const routing = effects.find((e) => e.label === 'dsh-mobile-nav: notification click session routing')
+    assert.ok(routing, 'routing effect registered')
+    routing.producer()
+    return routing
+  }
+  const cleanup = () => {
+    runtime.cleanup()
+    if (prevDocument === undefined) delete globalThis.document
+    else Object.defineProperty(globalThis, 'document', { value: prevDocument, configurable: true, writable: true })
+    if (prevLocalStorage === undefined) delete globalThis.localStorage
+    else Object.defineProperty(globalThis, 'localStorage', { value: prevLocalStorage, configurable: true, writable: true })
+    if (prevFetch === undefined) delete globalThis.fetch
+    else globalThis.fetch = prevFetch
+    if (prevHistory === undefined) delete globalThis.history
+    else Object.defineProperty(globalThis, 'history', { value: prevHistory, configurable: true, writable: true })
+    if (prevLocation === undefined) delete globalThis.location
+    else Object.defineProperty(globalThis, 'location', { value: prevLocation, configurable: true, writable: true })
+  }
+  return { windowStub, historyStub, runtime, mods, opened, effects, injects, slotConfigs, ctx, actions, storeState, renderMobileHome, applyIndex, cleanup }
+}
+
+test('MF-1 non-phone viewport: routing effect adds no listener, opens no session and leaves URL untouched', () => {
+  const h = createRoutingHarness({ phone: false, search: '?session=desktop&keep=1', hash: '#h' })
+  try {
+    h.applyIndex()
+    assert.equal(h.windowStub.map.get('dsh-pwa:notification-click')?.size ?? 0, 0, 'non-phone viewport registers zero listeners')
+    assert.deepEqual(h.opened, [], 'no openSession on non-phone cold start')
+    assert.equal(h.windowStub.history.replaced, null, 'no replaceState on non-phone cold start')
+    h.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:notification-click', { detail: { sessionId: 'desktop' } }))
+    assert.deepEqual(h.opened, [], 'no openSession on non-phone notification click')
+    assert.equal(h.windowStub.history.replaced, null, 'URL stays untouched on non-phone notification click')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('MF-6a notification click before MobileHome mounts still switches the phone shell into session view', () => {
+  const h = createRoutingHarness({ phone: true })
+  try {
+    h.applyIndex()
+    h.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:notification-click', { detail: { sessionId: 'sess-early' } }))
+    assert.deepEqual(h.opened, ['sess-early'], 'session opens once before mount')
+    h.renderMobileHome()
+    assert.deepEqual(h.actions.shows, ['session'], 'mount consumes the pending session and enters session view')
+    assert.equal(h.historyStub.pushed.length, 1, 'SESSION_LAYER pushed once after mount')
+    assert.equal(h.mods.home.consumePendingNotificationSession(), null, 'pending session consumed exactly once')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('MF-6b notification click with uiWorkspace unavailable defers one-shot openSession and still switches view', () => {
+  let uiReady = false
+  const lateUi = { openSession(id) { h.opened.push(id) }, startSession() {}, archiveSession: async () => {} }
+  const h = createRoutingHarness({
+    phone: true,
+    getUi: () => (uiReady ? lateUi : undefined),
+    injectImpl: (services, cb) => {
+      if (!services.includes('uiWorkspace')) return undefined
+      return { dispose() { h.injects.disposed += 1 } }
+    },
+  })
+  try {
+    h.injects.disposed = 0
+    h.applyIndex()
+    h.renderMobileHome()
+    h.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:notification-click', { detail: { sessionId: 'sess-late' } }))
+    assert.deepEqual(h.actions.shows, ['session'], 'view switches even when uiWorkspace is not ready yet')
+    assert.deepEqual(h.opened, [], 'session waits for uiWorkspace')
+    const waiting = h.injects.find((entry) => entry.services.includes('uiWorkspace'))
+    assert.ok(waiting, 'delayed uiWorkspace injection registered')
+    uiReady = true
+    waiting.cb({ get: (name) => (name === 'uiWorkspace' ? lateUi : undefined) })
+    assert.deepEqual(h.opened, ['sess-late'], 'delayed uiWorkspace callback opens the session once')
+    waiting.cb({ get: (name) => (name === 'uiWorkspace' ? lateUi : undefined) })
+    assert.deepEqual(h.opened, ['sess-late'], 're-provided uiWorkspace callback stays one-shot')
+    assert.equal(h.injects.disposed, 1, 'injection handle disposed after consume')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('MF-5 cold-start deep link waits for uiWorkspace with a one-shot callback', () => {
+  let uiReady = false
+  const lateUi = { openSession(id) { h.opened.push(id) }, startSession() {}, archiveSession: async () => {} }
+  const h = createRoutingHarness({
+    phone: true,
+    search: '?session=deep-link&keep=1',
+    hash: '#h',
+    getUi: () => (uiReady ? lateUi : undefined),
+    injectImpl: (services, cb) => {
+      if (!services.includes('uiWorkspace')) return undefined
+      return { dispose() { h.injects.disposed += 1 } }
+    },
+  })
+  try {
+    h.injects.disposed = 0
+    h.applyIndex()
+    assert.equal(h.windowStub.history.replaced.url, '/?keep=1#h')
+    assert.deepEqual(h.opened, [])
+    const waiting = h.injects.find((entry) => entry.services.includes('uiWorkspace'))
+    assert.ok(waiting)
+    uiReady = true
+    waiting.cb({ get: (name) => (name === 'uiWorkspace' ? lateUi : undefined) })
+    assert.deepEqual(h.opened, ['deep-link'])
+    assert.equal(h.injects.disposed, 1)
+    waiting.cb({ get: (name) => (name === 'uiWorkspace' ? lateUi : undefined) })
+    assert.deepEqual(h.opened, ['deep-link'], 're-provisioned uiWorkspace never reopens the deep link')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('MF-1 dynamic viewport: phone click with pending uiWorkspace cancelled on switching to desktop', () => {
+  let uiReady = false
+  const lateUi = { openSession(id) { h.opened.push(id) }, startSession() {}, archiveSession: async () => {} }
+  const h = createRoutingHarness({
+    phone: true,
+    getUi: () => (uiReady ? lateUi : undefined),
+    injectImpl: (services, cb) => {
+      if (!services.includes('uiWorkspace')) return undefined
+      return { dispose() { h.injects.disposed += 1 } }
+    },
+  })
+  try {
+    h.injects.disposed = 0
+    h.applyIndex()
+    h.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:notification-click', { detail: { sessionId: 'sess-switch' } }))
+    const waiting = h.injects.find((entry) => entry.services.includes('uiWorkspace'))
+    assert.ok(waiting, 'delayed uiWorkspace callback registered on phone')
+    h.windowStub.phoneQuery.dispatch(false)
+    assert.ok(h.injects.disposed >= 1, 'switching to desktop disposes pending injection')
+    uiReady = true
+    waiting.cb({ get: (name) => (name === 'uiWorkspace' ? lateUi : undefined) })
+    assert.deepEqual(h.opened, [], 'late uiWorkspace after switching to desktop never calls openSession')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('MF-1 dynamic viewport: phone to desktop switch removes listener before React effect cleanup', () => {
+  const h = createRoutingHarness({ phone: true })
+  try {
+    h.applyIndex()
+    h.renderMobileHome()
+    const beforeSwitch = h.windowStub.map.get('dsh-pwa:notification-click')?.size ?? 0
+    assert.ok(beforeSwitch >= 1, 'router listener attached on phone')
+    h.windowStub.phoneQuery.dispatch(false)
+    const afterSwitch = h.windowStub.map.get('dsh-pwa:notification-click')?.size ?? 0
+    assert.ok(afterSwitch < beforeSwitch, 'router listener removed when switching to desktop')
+    h.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:notification-click', { detail: { sessionId: 'sess-late-switch' } }))
+    assert.deepEqual(h.opened, [], 'notification after switch does not open session')
+    assert.deepEqual(h.actions.shows, [], 'MobileHome does not switch view after switching to desktop')
+    assert.equal(h.historyStub.pushed.length, 0, 'no history layer pushed after switching to desktop')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('MF-1 dynamic viewport: desktop startup switching to phone then notification opens session once', () => {
+  const h = createRoutingHarness({ phone: false })
+  try {
+    h.applyIndex()
+    assert.equal(h.windowStub.map.get('dsh-pwa:notification-click')?.size ?? 0, 0)
+    h.windowStub.phoneQuery.dispatch(true)
+    assert.equal(h.windowStub.map.get('dsh-pwa:notification-click')?.size ?? 0, 1, 'listener attached when switching to phone')
+    h.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:notification-click', { detail: { sessionId: 'sess-phone' } }))
+    assert.deepEqual(h.opened, ['sess-phone'], 'notification click after switching to phone opens once')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('MF-6 inject.js bridge buffers notification click before applyIndex and consumes it once on mount', () => {
+  const injectSrc = readFileSync(new URL('../pwa/inject.js', import.meta.url), 'utf8')
+  const pwa = {}
+  let uiReady = false
+  const lateUi = { openSession(id) { h.opened.push(id) }, startSession() {}, archiveSession: async () => {} }
+  const h = createRoutingHarness({
+    phone: true,
+    pwa,
+    getUi: () => (uiReady ? lateUi : undefined),
+    injectImpl: (services) => {
+      if (!services.includes('uiWorkspace')) return undefined
+      return { dispose() { h.injects.disposed += 1 } }
+    },
+  })
+  try {
+    h.injects.disposed = 0
+    // Minimal inject.js sandbox sharing the routing harness window.
+    const swListeners = {}
+    const win = {
+      location: { origin: 'https://example.test', host: 'example.test', href: 'https://example.test/', pathname: '/', search: '', replace() {} },
+      matchMedia: () => ({ matches: true, addEventListener() {}, removeEventListener() {} }),
+      localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+      fetch: async () => ({ ok: true, status: 200, json: async () => ({}), text: async () => '{}' }),
+      navigator: {
+        language: 'en',
+        userAgent: 'Mozilla/5.0 (Linux; Android 14)',
+        onLine: true,
+        serviceWorker: {
+          addEventListener: (ev, fn) => { swListeners[ev] = fn },
+          register: async () => ({}),
+          ready: Promise.resolve({}),
+        },
+      },
+      document: {
+        readyState: 'complete',
+        visibilityState: 'visible',
+        documentElement: { getAttribute: () => null },
+        head: { appendChild() {}, querySelector: () => null },
+        body: { appendChild() {}, querySelector: () => null },
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        createElement: () => ({ style: {}, setAttribute() {}, remove() {}, appendChild() {} }),
+        addEventListener: () => {},
+      },
+      addEventListener: () => {},
+      dispatchEvent: () => true,
+      __DSH_PWA__: pwa,
+    }
+    vmMod.runInNewContext(injectSrc, {
+      window: win,
+      location: win.location,
+      document: win.document,
+      navigator: win.navigator,
+      localStorage: win.localStorage,
+      sessionStorage: win.sessionStorage,
+      CustomEvent: globalThis.CustomEvent,
+      Response,
+      URL,
+      Date,
+      Math,
+      Object,
+      JSON,
+      Promise,
+      Uint8Array,
+      ArrayBuffer,
+      fetch: (...a) => win.fetch(...a),
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => 1,
+      clearInterval: () => {},
+      atob: (s) => Buffer.from(String(s), 'base64').toString('binary'),
+      console,
+    }, { filename: 'inject.js' })
+    assert.equal(typeof swListeners.message, 'function', 'inject.js installed message bridge')
+    swListeners.message({ data: { type: 'dsh-pwa-notification-click', sessionId: 'sess-bridge', url: '/?session=sess-bridge' } })
+    assert.equal(pwa.pendingNotificationSession.sessionId, 'sess-bridge', 'inject buffers pending click session id')
+    assert.equal(pwa.pendingNotificationSession.url, '/?session=sess-bridge', 'inject buffers pending click url')
+    // applyIndex mounts after inject buffered the click; buffered click must
+    // open the session once and clear the bridge buffer.
+    h.applyIndex()
+    assert.equal(pwa.pendingNotificationSession, null, 'bridge buffer is cleared at applyIndex mount')
+    assert.deepEqual(h.opened, [], 'buffered inject click waits for uiWorkspace')
+    const waiting = h.injects.find((entry) => entry.services.includes('uiWorkspace'))
+    assert.ok(waiting, 'buffered inject click registered the delayed uiWorkspace callback')
+    uiReady = true
+    waiting.cb({ get: (name) => (name === 'uiWorkspace' ? lateUi : undefined) })
+    assert.deepEqual(h.opened, ['sess-bridge'], 'buffered inject click opens exactly once when uiWorkspace becomes ready')
+    h.renderMobileHome()
+    assert.deepEqual(h.actions.shows, ['session'], 'phone shell enters session view from buffered click')
+    h.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:notification-click', { detail: { sessionId: 'sess-bridge', url: '/?session=sess-bridge' } }))
+    assert.deepEqual(h.opened, ['sess-bridge', 'sess-bridge'], 'a fresh click opens once more; the bridge buffer does not replay')
+    swListeners.message({ data: { type: 'dsh-pwa-auth-lost' } })
+    assert.equal(pwa.authLost, true, 'inject marks auth-lost for the client bridge')
+    assert.equal(pwa.pendingNotificationSession, null, 'inject clears buffered pending click on auth-lost')
+    swListeners.message({ data: { type: 'dsh-pwa-notification-click', sessionId: 'sess-after-loss', url: '/?session=sess-after-loss' } })
+    assert.equal(pwa.pendingNotificationSession, null, 'post-auth-lost click does not refill the bridge buffer')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('MF-6 auth-lost cancels buffered notification open and blocks later MobileHome session view', () => {
+  let uiReady = false
+  const pwa = {}
+  const lateUi = { openSession(id) { h.opened.push(id) }, startSession() {}, archiveSession: async () => {} }
+  const h = createRoutingHarness({
+    phone: true,
+    pwa,
+    getUi: () => (uiReady ? lateUi : undefined),
+    injectImpl: (services) => {
+      if (!services.includes('uiWorkspace')) return undefined
+      return { dispose() { h.injects.disposed += 1 } }
+    },
+  })
+  try {
+    h.injects.disposed = 0
+    pwa.pendingNotificationSession = { sessionId: 'sess-lost', url: '/?session=sess-lost' }
+    h.applyIndex()
+    assert.deepEqual(h.opened, [], 'buffered click waits while uiWorkspace is unavailable')
+    const waiting = h.injects.find((entry) => entry.services.includes('uiWorkspace'))
+    assert.ok(waiting, 'delayed injection registered before auth-lost')
+    pwa.authLost = true
+    pwa.pendingNotificationSession = null
+    h.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:auth-lost'))
+    assert.ok(h.injects.disposed >= 1, 'auth-lost disposes pending delayed uiWorkspace injection')
+    uiReady = true
+    waiting.cb({ get: (name) => (name === 'uiWorkspace' ? lateUi : undefined) })
+    assert.deepEqual(h.opened, [], 'auth-lost prevents delayed uiWorkspace callback from opening session')
+    h.renderMobileHome()
+    assert.deepEqual(h.actions.shows, [], 'auth-lost keeps MobileHome from showing session view')
+    assert.equal(h.historyStub.pushed.length, 0, 'auth-lost prevents SESSION_LAYER history push')
+    assert.equal(h.mods.home.consumePendingNotificationSession(), null, 'pending session consumed/cleared on auth-lost')
+    h.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:notification-click', { detail: { sessionId: 'sess-after-auth-lost' } }))
+    assert.deepEqual(h.opened, [], 'post-auth-lost notification click is ignored by the router')
+    assert.equal(h.actions.shows.length, 0)
+    assert.equal(h.historyStub.pushed.length, 0)
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('MobileHome online event triggers reconnectHost with cooldown on phone/tablet and stays no-op on desktop', (t) => {
+  const realDateNow = Date.now
+  let fakeNow = 10_000
+  Date.now = () => fakeNow
+  t.after(() => { Date.now = realDateNow })
+
+  let reconnectCalls = 0
+  const harness = renderHarness({
+    phone: true,
+    connectionState: 'disconnected',
+    reconnectHost: () => { reconnectCalls += 1 },
+  })
+  try {
+    harness.render()
+    // First online event while disconnected calls reconnectHost once.
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(reconnectCalls, 1, 'online while disconnected triggers reconnectHost once')
+
+    // Rapid repeat online events within cooldown do not trigger duplicate reconnects.
+    fakeNow += 500
+    harness.windowStub.dispatchEvent(new Event('online'))
+    fakeNow += 500
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(reconnectCalls, 1, 'rapid repeat online events within cooldown are suppressed')
+
+    // After cooldown expires, another online event while still disconnected triggers reconnectHost again.
+    fakeNow += harness.home.ONLINE_RECONNECT_COOLDOWN_MS
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(reconnectCalls, 2, 'online after cooldown triggers reconnectHost again')
+
+    // When connected and reachable, online does not call reconnectHost.
+    harness.connRef.state = 'connected'
+    harness.render()
+    fakeNow += harness.home.ONLINE_RECONNECT_COOLDOWN_MS + 100
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(reconnectCalls, 2, 'online while connected and reachable does not call reconnectHost')
+
+    // When connected but revalidationUnreachable is true, online triggers reconnectHost.
+    harness.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:revalidation-status', { detail: { status: 'unreachable' } }))
+    harness.render()
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(reconnectCalls, 3, 'online while revalidationUnreachable triggers reconnectHost')
+  } finally {
+    harness.cleanup()
+  }
+
+  // Desktop (>= 1024px: phone=false, tablet=false) stays a strict no-op.
+  let desktopReconnects = 0
+  const desktop = renderHarness({
+    phone: false,
+    tablet: false,
+    connectionState: 'disconnected',
+    reconnectHost: () => { desktopReconnects += 1 },
+  })
+  try {
+    assert.equal(desktop.render(), null)
+    desktop.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(desktopReconnects, 0, 'desktop viewport never triggers reconnectHost on online')
+  } finally {
+    desktop.cleanup()
+  }
+})
+
+test('MobileHome online reads live media queries when breakpoint flips before React rerenders', () => {
+  const assertOnlineAfterFlip = (start, flip, expectedCalls, message) => {
+    let reconnects = 0
+    const harness = renderHarness({
+      phone: start.phone,
+      tablet: start.tablet,
+      connectionState: 'disconnected',
+      reconnectHost: () => { reconnects += 1 },
+    })
+    try {
+      harness.render()
+      flip(harness.windowStub)
+      harness.windowStub.dispatchEvent(new Event('online'))
+      assert.equal(reconnects, expectedCalls, message)
+    } finally {
+      harness.cleanup()
+    }
+  }
+
+  assertOnlineAfterFlip(
+    { phone: true, tablet: false },
+    (ws) => { ws.phoneQuery.dispatch(false) },
+    0,
+    'phone -> desktop flip before rerender does not reconnect at >=1024px',
+  )
+  assertOnlineAfterFlip(
+    { phone: false, tablet: true },
+    (ws) => { ws.tabletQuery.dispatch(false) },
+    0,
+    'tablet -> desktop flip before rerender does not reconnect at >=1024px',
+  )
+  assertOnlineAfterFlip(
+    { phone: false, tablet: false },
+    (ws) => { ws.phoneQuery.dispatch(true) },
+    1,
+    'desktop -> phone flip before rerender triggers reconnectHost',
+  )
+  assertOnlineAfterFlip(
+    { phone: false, tablet: false },
+    (ws) => { ws.tabletQuery.dispatch(true) },
+    1,
+    'desktop -> tablet flip before rerender triggers reconnectHost',
+  )
+})
+
+test('MobileHome online reconnect ignores undefined/connecting states and auth-lost, and asks for allowReload:false', (t) => {
+  const realDateNow = Date.now
+  let fakeNow = 100_000
+  Date.now = () => fakeNow
+  t.after(() => { Date.now = realDateNow })
+
+  const calls = []
+  const harness = renderHarness({
+    phone: true,
+    reconnectHost: (opts) => { calls.push(opts) },
+  })
+  try {
+    harness.render()
+
+    harness.connRef.state = undefined
+    harness.render()
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(calls.length, 0, 'undefined connectionState must not trigger reconnect or a page reload')
+
+    harness.connRef.state = 'connecting'
+    harness.render()
+    fakeNow += 5_000
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(calls.length, 0, 'a connecting handshake must not be interrupted by online')
+
+    harness.connRef.state = 'disconnected'
+    harness.render()
+    fakeNow += 5_000
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.deepEqual(calls, [{ allowReload: false }], 'disconnected online reconnect asks for no full-page reload')
+
+    harness.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:auth-lost'))
+    fakeNow += 5_000
+    harness.connRef.state = 'disconnected'
+    harness.render()
+    harness.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(calls.length, 1, 'auth-lost suppresses online reconnect')
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('connectionInject reconnectHost reloads only for manual Retry and uses live.reconnect without reload', () => {
+  const noConnReloads = []
+  const noConn = createRoutingHarness({ phone: true, connection: undefined })
+  try {
+    noConn.windowStub.location.reload = () => { noConnReloads.push('reload') }
+    noConn.applyIndex()
+    const config = noConn.slotConfigs.find((entry) => entry.id === 'mobile-home')
+    assert.ok(config, 'mobile-home slot registered')
+    const injected = config.inject()
+    assert.equal(typeof injected.reconnectHost, 'function')
+
+    let state = undefined
+    noConn.renderMobileHome({
+      useConnectionState: (sel) => sel(state),
+      reconnectHost: injected.reconnectHost,
+    })
+    noConn.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(noConnReloads.length, 0, 'online with undefined connectionState must not reload the page')
+
+    state = 'disconnected'
+    noConn.renderMobileHome({
+      useConnectionState: (sel) => sel(state),
+      reconnectHost: injected.reconnectHost,
+    })
+    noConn.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(noConnReloads.length, 0, 'automatic online reconnect must not reload without a live connection service')
+
+    injected.reconnectHost()
+    assert.equal(noConnReloads.length, 1, 'manual Retry keeps the default reload fallback')
+  } finally {
+    noConn.cleanup()
+  }
+
+  const liveReconnects = []
+  const liveReloads = []
+  const live = {
+    state: { getSnapshot: () => 'disconnected', subscribe: () => () => {} },
+    reconnect: () => { liveReconnects.push('reconnect') },
+  }
+  const withLive = createRoutingHarness({ phone: true, connection: live })
+  try {
+    withLive.windowStub.location.reload = () => { liveReloads.push('reload') }
+    withLive.applyIndex()
+    const config = withLive.slotConfigs.find((entry) => entry.id === 'mobile-home')
+    assert.ok(config, 'mobile-home slot registered with live connection')
+    const injected = config.inject()
+    withLive.renderMobileHome({
+      useConnectionState: (sel) => sel('disconnected'),
+      reconnectHost: injected.reconnectHost,
+    })
+    withLive.windowStub.dispatchEvent(new Event('online'))
+    assert.equal(liveReconnects.length, 1, 'online while disconnected calls live.reconnect')
+    assert.equal(liveReloads.length, 0, 'online reconnect with a live connection never reloads the page')
+  } finally {
+    withLive.cleanup()
+  }
+})
+
+test('MobileHome tablet viewport (768px–1023px) renders only floating session-conn-banner with Retry while >=1024px renders null', () => {
+  let retryClicks = 0
+  const tablet = renderHarness({
+    phone: false,
+    tablet: true,
+    connectionState: 'disconnected',
+    reconnectHost: () => { retryClicks += 1 },
+  })
+  try {
+    // Before the 3s grace period expires, tablet renders null.
+    assert.equal(tablet.render(), null, 'tablet renders null during 3s disconnect grace period')
+
+    tablet.advanceTime(3000)
+    const tree = tablet.render()
+    assert.ok(tree, 'tablet renders floating banner after 3s disconnect grace period')
+    assert.equal(tree.props?.['data-mobile-nav'], 'session-conn-banner', 'tablet root element is session-conn-banner')
+    assert.equal(tree.props?.['data-state'], 'disconnected')
+    assert.equal(findAll(tree, byMobileNav('home')).length, 0, 'tablet does not render phone home shell')
+    const retryBtn = findOne(tree, byMobileNav('conn-banner-retry'))
+    retryBtn.props.onClick()
+    assert.equal(retryClicks, 1, 'tablet Retry button calls reconnectHost')
+
+    // Once reconnected, tablet returns to null.
+    tablet.connRef.state = 'connected'
+    assert.equal(tablet.render(), null, 'tablet returns to null once reconnected')
+  } finally {
+    tablet.cleanup()
+  }
+
+  // Desktop (>= 1024px) renders null even after 3s disconnected.
+  const desktop = renderHarness({
+    phone: false,
+    tablet: false,
+    connectionState: 'disconnected',
+  })
+  try {
+    assert.equal(desktop.render(), null)
+    desktop.advanceTime(3000)
+    assert.equal(desktop.render(), null, 'desktop (>=1024px) renders nothing even when disconnected')
+  } finally {
+    desktop.cleanup()
+  }
+})
+
+test('MF-2 auth-lost keeps cleared persistent caches from being rewritten by catalog ready or workspace title effects', () => {
+  const WORKSPACE_KEY = 'dsh-mobile-nav.workspace'
+  const TITLE_KEY = WORKSPACE_TITLE_STORAGE_KEY
+  const HARVESTED_KEY = 'dsh-mobile-nav.harvested-chips'
+  const harness = renderHarness({
+    phone: true,
+    selected: 'all',
+    sessions: { ids: [], byId: {}, phase: 'pending' },
+    workspaces: [WS_ITEM('local-1', '本地项目', [])],
+    workspacesPhase: 'pending',
+  })
+  try {
+    harness.render()
+    harness.nav.writeSavedWorkspace('ws-before')
+    assert.equal(harness.storage.getItem(WORKSPACE_KEY), 'ws-before', 'workspace filter persists before auth-lost')
+    harness.storage.removeItem(WORKSPACE_KEY)
+
+    harness.windowStub.dispatchEvent(new Event('dsh-pwa:auth-lost'))
+
+    harness.nav.writeSavedWorkspace('ws-after')
+    harness.nav.writeSavedWorkspaceTitle('Title after')
+    harness.cache.writeCachedSessionRows([
+      { id: 's-after', displayTitle: 'After', updatedAt: 1, workspaceIds: ['local-1'] },
+    ])
+    harness.chips.writeCachedHarvestedChips([
+      { id: 'harvest:Plugins', kind: 'footer', name: 'Plugins', iconHtml: '', el: null },
+    ])
+    assert.equal(harness.storage.getItem(WORKSPACE_KEY), null, 'auth-lost blocks workspace filter writes')
+    assert.equal(harness.storage.getItem(TITLE_KEY), null, 'auth-lost blocks workspace title writes')
+    assert.equal(harness.storage.getItem(SESSION_LIST_CACHE_KEY), null, 'auth-lost blocks session cache writes')
+    assert.equal(harness.storage.getItem(HARVESTED_KEY), null, 'auth-lost blocks harvested chips writes')
+
+    harness.sessionsSnapshot.phase = 'ready'
+    harness.sessionsSnapshot.ids = ['s-after']
+    harness.sessionsSnapshot.byId = { 's-after': SESSION_ROW('s-after', 'After') }
+    harness.workspacesSnapshot.phase = 'ready'
+    harness.workspacesSnapshot.items = [WS_ITEM('local-1', '本地项目', ['s-after'])]
+    harness.render()
+    assert.equal(harness.storage.getItem(SESSION_LIST_CACHE_KEY), null, 'catalog ready after auth-lost does not rewrite session-list')
+    harness.storeState.workspace = 'local-1'
+    harness.render()
+    assert.equal(harness.storage.getItem(TITLE_KEY), null, 'workspace title effect after auth-lost does not rewrite workspace-title')
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MF-2 auth-lost cancels the harvested-chip settle timer and DOM mutation after revocation does not write localStorage', (t) => {
+  const HARVESTED_KEY = 'dsh-mobile-nav.harvested-chips'
+  const prevMutationObserver = Object.getOwnPropertyDescriptor(globalThis, 'MutationObserver')
+  const prevGetComputedStyle = Object.getOwnPropertyDescriptor(globalThis, 'getComputedStyle')
+  t.after(() => {
+    if (prevMutationObserver === undefined) delete globalThis.MutationObserver
+    else Object.defineProperty(globalThis, 'MutationObserver', prevMutationObserver)
+    if (prevGetComputedStyle === undefined) delete globalThis.getComputedStyle
+    else Object.defineProperty(globalThis, 'getComputedStyle', prevGetComputedStyle)
+  })
+  const observers = []
+  class FakeMutationObserver {
+    constructor(cb) {
+      this.cb = cb
+      this.disconnected = false
+      observers.push(this)
+    }
+    observe() {}
+    disconnect() { this.disconnected = true }
+  }
+  globalThis.MutationObserver = FakeMutationObserver
+  globalThis.getComputedStyle = () => ({ position: 'static' })
+
+  const harness = renderHarness({ phone: true })
+  try {
+    harness.storage.setItem(HARVESTED_KEY, JSON.stringify([
+      { id: 'harvest:Plugins', kind: 'footer', name: 'Plugins', iconHtml: '' },
+    ]))
+    harness.renderChips()
+    assert.ok(observers.length >= 1, 'chips mounted a MutationObserver')
+
+    harness.storage.removeItem(HARVESTED_KEY)
+    harness.windowStub.dispatchEvent(new Event('dsh-pwa:auth-lost'))
+
+    const liveButton = {
+      textContent: 'Plugins',
+      hasAttribute: () => false,
+      querySelector: () => null,
+      matches: (sel) => sel === 'button, a[href]',
+      getAttribute: () => null,
+    }
+    const footer = { children: [liveButton] }
+    globalThis.document.querySelector = (sel) => (sel === '[data-slot="sidebar.footer.action"]' ? footer : null)
+    for (const observer of observers) observer.cb()
+    harness.advanceTime(4000)
+    assert.equal(harness.storage.getItem(HARVESTED_KEY), null, 'auth-lost leaves harvested-chips empty after DOM mutations and timer expiry')
+  } finally {
+    harness.cleanup()
   }
 })
