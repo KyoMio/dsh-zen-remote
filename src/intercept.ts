@@ -137,6 +137,7 @@ export type SessionField =
   | 'request.childSessionId'
   | 'request.beforeSessionId'
   | 'request.workspaceId'
+  | 'request.environmentId'
   | 'parentSessionId'
   | 'childSessionId'
   | 'sessionId'
@@ -165,7 +166,6 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'session/rename': ['request.sessionId'],
   'session/selectModel': ['request.sessionId'],
   'session/updateQueue': ['request.sessionId'],
-  'session/resumeQueue': ['request.sessionId'],
   'session/attachment': ['request.sessionId'],
   'session/create': ['request.workspaceId'],
   'session/fork': ['request.sessionId'],
@@ -257,8 +257,7 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'workspace/archiveSession': ['request.sessionId'],
   'workspace/unarchiveSession': ['request.sessionId'],
   'workspace/insertSessionBefore': ['request.workspaceId', 'request.sessionId'],
-  'workspace/updateEnvironment': ['request.workspaceId'],
-  'workspace/checkResources': ['request.workspaceId'],
+  'workspace/updateEnvironment': ['request.environmentId'],
   'session/search': [],
   'agentPresets/list': [],
   'agentPresets/read': [],
@@ -387,7 +386,6 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   'job/list',
   'job/follow',
   'workspace/follow',
-  'workspace/checkResources',
   '$zr/events',
   'session/list',
   'session/modelCatalog',
@@ -942,8 +940,8 @@ function forEachRegisteredSlot(
       visit(request, short)
       continue
     }
-    if (field === 'request.workspaceId') {
-      visit(request, 'workspaceId')
+    if (field === 'request.workspaceId' || field === 'request.environmentId') {
+      visit(request, short)
       continue
     }
     const address = request.address
@@ -1068,7 +1066,10 @@ function restoreRegisteredFields(fields: readonly SessionField[], args: unknown)
   forEachRegisteredSlot(fields, args, (container, key) => {
     const parts = fromVirtual(container[key])
     if (parts !== undefined) {
-      container[key] = key === 'workspaceId' ? parts.id.replace(/^#\d+~/, '') : parts.id
+      container[key] =
+        key === 'workspaceId' || key === 'environmentId'
+          ? parts.id.replace(/^#\d+~/, '')
+          : parts.id
     }
   })
 }
@@ -1514,6 +1515,7 @@ function createFrameChannel(): {
 interface GatewayWorkspaceEpochState {
   server: Map<string, number>
   perWorkspace: Map<string, Map<string, number>>
+  perEnvironment: Map<string, Map<string, number>>
 }
 
 const workspaceEpochsByGateway = new WeakMap<object, GatewayWorkspaceEpochState>()
@@ -1521,7 +1523,7 @@ const workspaceEpochsByGateway = new WeakMap<object, GatewayWorkspaceEpochState>
 function getGatewayWorkspaceEpochState(raw: object): GatewayWorkspaceEpochState {
   let state = workspaceEpochsByGateway.get(raw)
   if (state === undefined) {
-    state = { server: new Map(), perWorkspace: new Map() }
+    state = { server: new Map(), perWorkspace: new Map(), perEnvironment: new Map() }
     workspaceEpochsByGateway.set(raw, state)
   }
   return state
@@ -1580,6 +1582,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
             ? {
                 workspaceEpoch: deps.workspaceEpochState.server.get(identity.serverId) ?? 0,
                 removedWorkspaceEpochs: removedWorkspaceEpochsFor(deps.workspaceEpochState.perWorkspace, identity.serverId),
+                removedEnvironmentEpochs: removedWorkspaceEpochsFor(deps.workspaceEpochState.perEnvironment, identity.serverId),
               }
             : {}),
           onDiagnostic,
@@ -1760,7 +1763,8 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
           const prevServerId = merger.serverId
           const gone = merger.onRemoteGone()
           const removes = gone.filter((frame) => isPlainObject(frame) && frame.type === 'remove')
-          if (endpoint === 'workspace/follow' && prevServerId !== '' && removes.length > 0 && deps.workspaceEpochState !== undefined) {
+          const envRemovals = gone.filter((frame) => isPlainObject(frame) && frame.type === 'environmentRemoved')
+          if (endpoint === 'workspace/follow' && prevServerId !== '' && (removes.length > 0 || envRemovals.length > 0) && deps.workspaceEpochState !== undefined) {
             deps.workspaceEpochState.server.set(prevServerId, (deps.workspaceEpochState.server.get(prevServerId) ?? 0) + 1)
           }
           for (const frame of gone) channel.push(frame)
@@ -2397,6 +2401,7 @@ interface MergedGlobalStreamMultiDeps {
   isServerTransientOffline?: (serverId: string) => boolean
   workspaceEpochs?: Map<string, number>
   removedWorkspaceEpochsByServer?: Map<string, Map<string, number>>
+  removedEnvironmentEpochsByServer?: Map<string, Map<string, number>>
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   lang?: InterceptLang | (() => InterceptLang) | undefined
 }
@@ -2545,7 +2550,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
     const gone = merger.onRemoteGone()
     const removes = gone.filter((frame) => isPlainObject(frame) && frame.type === 'remove')
     const envRemovals = gone.filter((frame) => isPlainObject(frame) && frame.type === 'environmentRemoved')
-    if (removes.length > 0 && deps.workspaceEpochs !== undefined) {
+    if ((removes.length > 0 || envRemovals.length > 0) && deps.workspaceEpochs !== undefined) {
       deps.workspaceEpochs.set(serverId, (deps.workspaceEpochs.get(serverId) ?? 0) + 1)
     }
     pushOut([...removes, ...envRemovals])
@@ -2711,6 +2716,9 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
             workspaceEpoch: deps.workspaceEpochs?.get(serverId) ?? 0,
             ...(deps.removedWorkspaceEpochsByServer !== undefined
               ? { removedWorkspaceEpochs: removedWorkspaceEpochsFor(deps.removedWorkspaceEpochsByServer, serverId) }
+              : {}),
+            ...(deps.removedEnvironmentEpochsByServer !== undefined
+              ? { removedEnvironmentEpochs: removedWorkspaceEpochsFor(deps.removedEnvironmentEpochsByServer, serverId) }
               : {}),
             onDiagnostic,
             now: clock.now,
@@ -3956,6 +3964,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   const epochState = getGatewayWorkspaceEpochState(raw)
   const workspaceEpochs = epochState.server
   const removedWorkspaceEpochsByServer = epochState.perWorkspace
+  const removedEnvironmentEpochsByServer = epochState.perEnvironment
   const transientOfflineServers = new Set<string>()
   const watchPool = (fn: () => void): (() => void) => {
     poolListeners.add(fn)
@@ -4591,17 +4600,6 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           return { ok: true, value: structuredClone(cachedPage) }
         }
       }
-      if (
-        endpoint === 'workspace/updateEnvironment' &&
-        isPlainObject(clone) &&
-        isPlainObject(clone.request) &&
-        typeof clone.request.environmentId === 'string'
-      ) {
-        const envParts = fromVirtual(clone.request.environmentId)
-        if (envParts !== undefined && envParts.serverId === serverId) {
-          clone.request.environmentId = envParts.id
-        }
-      }
       const leaveFg = enterForeground(serverId)
       let value: unknown
       try {
@@ -4637,64 +4635,47 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           resolveInterceptLang(options.lang),
           effectiveEpoch,
         )
+        const rawDefaultEnvId =
+          typeof restored.workspace.defaultEnvironmentId === 'string' && restored.workspace.defaultEnvironmentId !== ''
+            ? restored.workspace.defaultEnvironmentId
+            : undefined
+        if (rawDefaultEnvId !== undefined) {
+          const effectiveEnvEpoch = Math.max(
+            workspaceEpochs.get(serverId) ?? 0,
+            removedEnvironmentEpochsByServer.get(serverId)?.get(rawDefaultEnvId) ?? 0,
+          )
+          ws.defaultEnvironmentId = toVirtual(serverId, effectiveEnvEpoch > 0 ? `#${effectiveEnvEpoch}~${rawDefaultEnvId}` : rawDefaultEnvId)
+        }
         return { ok: true, value: { ...restored, workspace: ws } }
       }
       if (
-        (endpoint === 'workspace/updateEnvironment' || endpoint === 'workspace/checkResources') &&
-        isPlainObject(restored)
+        endpoint === 'workspace/updateEnvironment' &&
+        isPlainObject(restored) &&
+        isPlainObject(restored.environment) &&
+        typeof restored.environment.environmentId === 'string' &&
+        restored.environment.environmentId !== ''
       ) {
-        const requestedWsId =
-          isPlainObject(args) && isPlainObject(args.request) && typeof args.request.workspaceId === 'string'
-            ? args.request.workspaceId
+        const requestedEnvId =
+          isPlainObject(args) && isPlainObject(args.request) && typeof args.request.environmentId === 'string'
+            ? args.request.environmentId
             : undefined
-        const requestedParts = requestedWsId !== undefined ? fromVirtual(requestedWsId) : undefined
-        const virtualizeResultWsId = (rawWsId: string): string => {
-          const effectiveEpoch = Math.max(
-            workspaceEpochs.get(serverId) ?? 0,
-            requestedParts !== undefined && requestedParts.serverId === serverId ? parseWorkspaceEpoch(requestedParts.id) : 0,
-            removedWorkspaceEpochsByServer.get(serverId)?.get(rawWsId) ?? 0,
-          )
-          return toVirtual(serverId, effectiveEpoch > 0 ? `#${effectiveEpoch}~${rawWsId}` : rawWsId)
+        const requestedEnvParts = requestedEnvId !== undefined ? fromVirtual(requestedEnvId) : undefined
+        const rawEnvId = restored.environment.environmentId
+        const effectiveEnvEpoch = Math.max(
+          workspaceEpochs.get(serverId) ?? 0,
+          requestedEnvParts !== undefined && requestedEnvParts.serverId === serverId ? parseWorkspaceEpoch(requestedEnvParts.id) : 0,
+          removedEnvironmentEpochsByServer.get(serverId)?.get(rawEnvId) ?? 0,
+        )
+        return {
+          ok: true,
+          value: {
+            ...restored,
+            environment: {
+              ...restored.environment,
+              environmentId: toVirtual(serverId, effectiveEnvEpoch > 0 ? `#${effectiveEnvEpoch}~${rawEnvId}` : rawEnvId),
+            },
+          },
         }
-        let changed = false
-        const next: Record<string, unknown> = { ...restored }
-        if (typeof restored.workspaceId === 'string' && restored.workspaceId !== '') {
-          next.workspaceId = virtualizeResultWsId(restored.workspaceId)
-          changed = true
-        }
-        if (isPlainObject(restored.environment)) {
-          const env: Record<string, unknown> = { ...restored.environment }
-          let envChanged = false
-          if (typeof env.workspaceId === 'string' && env.workspaceId !== '') {
-            env.workspaceId = virtualizeResultWsId(env.workspaceId)
-            envChanged = true
-          }
-          if (typeof env.environmentId === 'string' && env.environmentId !== '') {
-            env.environmentId = toVirtual(serverId, env.environmentId)
-            envChanged = true
-          }
-          if (envChanged) {
-            next.environment = env
-            changed = true
-          }
-        }
-        if (isPlainObject(restored.workspace)) {
-          const rawWsId = typeof restored.workspace.workspaceId === 'string' ? restored.workspace.workspaceId : undefined
-          const effectiveEpoch = Math.max(
-            workspaceEpochs.get(serverId) ?? 0,
-            requestedParts !== undefined && requestedParts.serverId === serverId ? parseWorkspaceEpoch(requestedParts.id) : 0,
-            rawWsId !== undefined ? (removedWorkspaceEpochsByServer.get(serverId)?.get(rawWsId) ?? 0) : 0,
-          )
-          next.workspace = virtualizeWorkspace(
-            restored.workspace,
-            { serverId, serverName: serverDisplayNameOf(serverId) ?? serverId },
-            'none',
-            resolveInterceptLang(options.lang),
-            effectiveEpoch,
-          )
-          changed = true
-        }
-        return { ok: true, value: changed ? next : restored }
       }
       const rewrittenValue = rewriteResult(endpoint, restored, serverId, remoteDefaultOf(serverId))
       if (pageCacheable && pageParams !== undefined) {
@@ -6064,6 +6045,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               isServerTransientOffline: (sid) => transientOfflineServers.has(sid),
               workspaceEpochs,
               removedWorkspaceEpochsByServer,
+              removedEnvironmentEpochsByServer,
               lang: options.lang,
               onRemoteFrame: (sid, ep, frame) => {
                 if (ep === 'workspace/follow') prewarmScheduler?.noteWorkspaceFrame(sid, frame)

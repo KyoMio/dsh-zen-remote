@@ -3542,66 +3542,129 @@ test('0.3.0-alpha.1 rewind/rewind: rechecks authorization on rejection (source/c
   }
 })
 
-test('0.4.0-alpha.1 relay-server: workspace/updateEnvironment & workspace/checkResources verify workspaceExists, session/resumeQueue verifies share', async () => {
-  const parts = makeParts('dsh-040-server', { stream: workspaceStream([WORKSPACE('w-1', '/srv/w-1')]) })
+test('0.4.0-alpha.1 relay-server: workspace/updateEnvironment validates workspace <-> defaultEnvironmentId ownership and rejects workspace/checkResources', async () => {
+  const env1 = {
+    environmentId: 'env-1',
+    resources: [{ kind: 'dir', path: '/srv/w-1' }],
+    createdAt: '2026-12-23T00:00:00.000Z',
+    updatedAt: '2026-12-23T00:00:00.000Z',
+  }
+  const orphanEnv = {
+    environmentId: 'env-orphan',
+    resources: [{ kind: 'dir', path: '/srv/orphan' }],
+    createdAt: '2026-12-23T00:00:00.000Z',
+    updatedAt: '2026-12-23T00:00:00.000Z',
+  }
+  const parts = makeParts('dsh-040-server', {
+    stream: async function* (call) {
+      if (call.namespace === 'workspace' && call.method === 'follow') {
+        yield {
+          type: 'baseline',
+          value: {
+            items: [{ ...WORKSPACE('w-1', '/srv/w-1'), defaultEnvironmentId: 'env-1' }],
+            environments: [env1, orphanEnv],
+            archivedSessionIds: [],
+            pinnedSessionIds: [],
+          },
+        }
+      }
+    },
+  })
   parts.gateway.invoke = async (call) => {
     parts.calls.push(call)
     if (call.namespace === 'workspace' && call.method === 'updateEnvironment') {
-      return { workspaceId: call.args.request.workspaceId, environment: { workspaceId: call.args.request.workspaceId, resources: call.args.request.resources } }
-    }
-    if (call.namespace === 'workspace' && call.method === 'checkResources') {
-      return { workspaceId: call.args.request.workspaceId, unavailable: [] }
-    }
-    if (call.namespace === 'session' && call.method === 'resumeQueue') {
-      return { accepted: true }
+      return {
+        environment: {
+          environmentId: call.args.request.environmentId,
+          resources: call.args.request.resources,
+          createdAt: env1.createdAt,
+          updatedAt: '2026-12-23T01:00:00.000Z',
+        },
+      }
     }
     return { ok: true }
   }
   const server = await startServer(parts.handler)
   try {
-    for (const method of ['updateEnvironment', 'checkResources']) {
-      const missing = await server.fetch(
-        '/_dsh/zen-remote/relay/v1/invoke',
-        post('/i', { namespace: 'workspace', method, args: { request: { workspaceId: 'w-404', resources: [] } } }, AUTH),
-      )
-      assert.equal(missing.status, 403, `workspace/${method} unknown workspaceId`)
-      assert.deepEqual(await missing.json(), { ok: false, error: { code: 'workspace/not-found' } })
-    }
-    assert.equal(parts.calls.length, 0, 'unknown workspaceIds never reach gateway.invoke')
+    // Unknown environmentId (even with a decoy workspaceId) is rejected via ownership mapping
+    const missing = await server.fetch(
+      '/_dsh/zen-remote/relay/v1/invoke',
+      post(
+        '/i',
+        {
+          namespace: 'workspace',
+          method: 'updateEnvironment',
+          args: { request: { environmentId: 'env-404', workspaceId: 'w-1', resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
+        },
+        AUTH,
+      ),
+    )
+    assert.equal(missing.status, 403)
+    assert.deepEqual(await missing.json(), { ok: false, error: { code: 'workspace/environment-not-found' } })
 
+    // Orphan environment not owned as any workspace's defaultEnvironmentId is rejected
+    const orphan = await server.fetch(
+      '/_dsh/zen-remote/relay/v1/invoke',
+      post(
+        '/i',
+        {
+          namespace: 'workspace',
+          method: 'updateEnvironment',
+          args: { request: { environmentId: 'env-orphan', resources: [{ kind: 'dir', path: '/srv/orphan' }] } },
+        },
+        AUTH,
+      ),
+    )
+    assert.equal(orphan.status, 403)
+    assert.deepEqual(await orphan.json(), { ok: false, error: { code: 'workspace/environment-not-found' } })
+
+    // workspace/checkResources is not relayed (local-only)
+    const checkDenied = await server.fetch(
+      '/_dsh/zen-remote/relay/v1/invoke',
+      post(
+        '/i',
+        {
+          namespace: 'workspace',
+          method: 'checkResources',
+          args: { request: { resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
+        },
+        AUTH,
+      ),
+    )
+    assert.equal(checkDenied.status, 403)
+    assert.deepEqual(await checkDenied.json(), { ok: false, error: { code: 'forbidden-method' } })
+    assert.equal(parts.calls.length, 0, 'unowned environments and checkResources never reach gateway.invoke')
+
+    // Owned environment succeeds with exact 0.4.0-alpha.1 { environmentId, resources } shape
+    const nextResources = [
+      { kind: 'dir', path: '/srv/w-1' },
+      { kind: 'dir', path: '/srv/shared' },
+    ]
     const updateOk = await server.fetch(
       '/_dsh/zen-remote/relay/v1/invoke',
-      post('/i', { namespace: 'workspace', method: 'updateEnvironment', args: { request: { workspaceId: 'w-1', resources: [{ kind: 'directory', path: '/srv/w-1' }] } } }, AUTH),
+      post(
+        '/i',
+        {
+          namespace: 'workspace',
+          method: 'updateEnvironment',
+          args: { request: { environmentId: 'env-1', resources: nextResources } },
+        },
+        AUTH,
+      ),
     )
     assert.equal(updateOk.status, 200)
     assert.deepEqual(await updateOk.json(), {
       ok: true,
-      value: { workspaceId: 'w-1', environment: { workspaceId: 'w-1', resources: [{ kind: 'directory', path: '/srv/w-1' }] } },
+      value: {
+        environment: {
+          environmentId: 'env-1',
+          resources: nextResources,
+          createdAt: env1.createdAt,
+          updatedAt: '2026-12-23T01:00:00.000Z',
+        },
+      },
     })
-
-    const checkOk = await server.fetch(
-      '/_dsh/zen-remote/relay/v1/invoke',
-      post('/i', { namespace: 'workspace', method: 'checkResources', args: { request: { workspaceId: 'w-1', resources: [{ kind: 'directory', path: '/srv/w-1' }] } } }, AUTH),
-    )
-    assert.equal(checkOk.status, 200)
-    assert.deepEqual(await checkOk.json(), { ok: true, value: { workspaceId: 'w-1', unavailable: [] } })
-
-    const resumeDenied = await server.fetch(
-      '/_dsh/zen-remote/relay/v1/invoke',
-      post('/i', { namespace: 'session', method: 'resumeQueue', args: { request: { sessionId: 'S-a' } } }, AUTH),
-    )
-    assert.equal(resumeDenied.status, 403)
-    assert.deepEqual(await resumeDenied.json(), { ok: false, error: { code: 'not-shared' } })
-
-    parts.store.share('S-a')
-    const resumeOk = await server.fetch(
-      '/_dsh/zen-remote/relay/v1/invoke',
-      post('/i', { namespace: 'session', method: 'resumeQueue', args: { request: { sessionId: 'S-a' } } }, AUTH),
-    )
-    assert.equal(resumeOk.status, 200)
-    assert.deepEqual(await resumeOk.json(), { ok: true, value: { accepted: true } })
   } finally {
     await server.stop()
   }
 })
-

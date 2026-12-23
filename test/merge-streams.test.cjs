@@ -2221,20 +2221,32 @@ test('workspace merger: successive remote baselines before local startup drop re
   assert.deepEqual(reports, [['s1', 's2', 's3'], ['s1', 's2'], []])
 })
 
-test('0.4.0-alpha.1 workspace merger: buffers environments before localSeen, merges baseline.value.environments, forwards incremental updates with epoch consistency, and cleans up onRemoteGone', () => {
-  const m = createWorkspaceMerger({ serverId: SID, serverName: NAME, workspaceEpoch: 2 })
-  const VWs = (id) => toVirtual(SID, `#2~${id}`)
+test('0.4.0-alpha.1 workspace merger: buffers environments before localSeen, aligns defaultEnvironmentId/environmentId epochs, handles replace/delete and offline/remount recovery', () => {
+  const removedWorkspaceEpochs = new Map()
+  const removedEnvironmentEpochs = new Map()
+  const m = createWorkspaceMerger({
+    serverId: SID,
+    serverName: NAME,
+    workspaceEpoch: 2,
+    removedWorkspaceEpochs,
+    removedEnvironmentEpochs,
+  })
+  const VEpoch = (epoch, id) => toVirtual(SID, `#${epoch}~${id}`)
+  const envView = (environmentId, paths, updatedAt = '2026-12-23T00:00:00.000Z') => ({
+    environmentId,
+    resources: paths.map((p) => ({ kind: 'dir', path: p })),
+    createdAt: '2026-12-23T00:00:00.000Z',
+    updatedAt,
+  })
+  const w1WithEnv = { ...W1, defaultEnvironmentId: 'env-1' }
 
   // Remote baseline + incremental environment updates before localSeen are buffered silently
   assert.deepEqual(
     m.onRemote({
       type: 'baseline',
       value: {
-        items: [W1],
-        environments: [
-          { workspaceId: 'w-1', environmentId: 'env-1', resources: [{ kind: 'directory', path: '/srv/w1' }] },
-          { workspaceId: 'w-stale', environmentId: 'env-stale', resources: [] },
-        ],
+        items: [w1WithEnv],
+        environments: [envView('env-1', ['/srv/w1']), envView('env-stale', ['/srv/stale'])],
         archivedSessionIds: [],
         pinnedSessionIds: [],
       },
@@ -2244,77 +2256,143 @@ test('0.4.0-alpha.1 workspace merger: buffers environments before localSeen, mer
   assert.deepEqual(
     m.onRemote({
       type: 'environment',
-      environment: { workspaceId: 'w-1', environmentId: 'env-1', resources: [{ kind: 'directory', path: '/srv/w1-updated' }] },
+      environment: envView('env-1', ['/srv/w1-updated'], '2026-12-23T00:05:00.000Z'),
     }),
     [],
   )
-  assert.deepEqual(m.onRemote({ type: 'environmentRemoved', workspaceId: 'w-stale' }), [])
+  assert.deepEqual(m.onRemote({ type: 'environmentRemoved', environmentId: 'env-stale' }), [])
 
   // Local baseline flushes merged environments (remote virtualized first, then local)
-  const localEnv = { workspaceId: 'ws-local', environmentId: 'env-local', resources: [{ kind: 'directory', path: '/local' }] }
+  // and WorkspaceView.defaultEnvironmentId matches EnvironmentView.environmentId
+  const localEnv = envView('env-local', ['/local'])
   const merged = m.onLocal({
     type: 'baseline',
     value: {
-      items: [LOCAL_WS],
+      items: [{ ...LOCAL_WS, defaultEnvironmentId: 'env-local' }],
       environments: [localEnv],
       archivedSessionIds: [],
       pinnedSessionIds: [],
     },
   })
   assert.equal(merged[0].type, 'baseline')
+  assert.equal(merged[0].value.items[0].workspaceId, VEpoch(2, 'w-1'))
+  assert.equal(merged[0].value.items[0].defaultEnvironmentId, VEpoch(2, 'env-1'))
   assert.deepEqual(merged[0].value.environments, [
-    { workspaceId: VWs('w-1'), environmentId: V('env-1'), resources: [{ kind: 'directory', path: '/srv/w1-updated' }] },
+    envView(VEpoch(2, 'env-1'), ['/srv/w1-updated'], '2026-12-23T00:05:00.000Z'),
     localEnv,
   ])
 
-  // Incremental environment and environmentRemoved after localSeen are virtualized with matching epoch workspaceId
+  // Incremental environment and replace/delete after localSeen
   const envInc = m.onRemote({
     type: 'environment',
-    environment: { workspaceId: 'w-1', environmentId: 'env-1', resources: [{ kind: 'directory', path: '/srv/w1-v2' }] },
+    environment: envView('env-1', ['/srv/w1-v2', '/srv/shared'], '2026-12-23T00:10:00.000Z'),
   })
   assert.deepEqual(envInc, [
     {
       type: 'environment',
-      environment: { workspaceId: VWs('w-1'), environmentId: V('env-1'), resources: [{ kind: 'directory', path: '/srv/w1-v2' }] },
+      environment: envView(VEpoch(2, 'env-1'), ['/srv/w1-v2', '/srv/shared'], '2026-12-23T00:10:00.000Z'),
     },
   ])
 
-  const envIdOnly = m.onRemote({
+  const env2Add = m.onRemote({
     type: 'environment',
-    environment: { environmentId: 'env-2', resources: [{ kind: 'directory', path: '/srv/w2' }] },
+    environment: envView('env-2', ['/srv/w2']),
   })
-  assert.deepEqual(envIdOnly, [
-    {
-      type: 'environment',
-      environment: { environmentId: V('env-2'), resources: [{ kind: 'directory', path: '/srv/w2' }] },
+  assert.deepEqual(env2Add, [
+    { type: 'environment', environment: envView(VEpoch(2, 'env-2'), ['/srv/w2']) },
+  ])
+
+  // replace frame dropping env-2 emits environmentRemoved for env-2 and keeps env-1
+  const replaced = m.onRemote({
+    type: 'replace',
+    value: {
+      items: [w1WithEnv],
+      environments: [envView('env-1', ['/srv/w1-v3'], '2026-12-23T00:15:00.000Z')],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
     },
-  ])
+  })
+  assert.deepEqual(
+    replaced.filter((f) => f.type === 'environment'),
+    [{ type: 'environment', environment: envView(VEpoch(2, 'env-1'), ['/srv/w1-v3'], '2026-12-23T00:15:00.000Z') }],
+  )
+  assert.deepEqual(
+    replaced.filter((f) => f.type === 'environmentRemoved'),
+    [{ type: 'environmentRemoved', environmentId: VEpoch(2, 'env-2') }],
+  )
+  assert.equal(removedEnvironmentEpochs.get('env-2'), 3, 'removed environment bumps per-env epoch')
 
-  assert.deepEqual(m.onRemote({ type: 'environmentRemoved', environmentId: 'env-2' }), [
-    { type: 'environmentRemoved', environmentId: V('env-2') },
-  ])
+  // Transient offline recovery: onRemoteDown emits nothing and reconnect updates in place
+  assert.deepEqual(m.onRemoteDown(), [])
+  const reconnected = m.onRemote({
+    type: 'baseline',
+    value: {
+      items: [w1WithEnv],
+      environments: [envView('env-1', ['/srv/w1-recovered'], '2026-12-23T00:20:00.000Z')],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  assert.deepEqual(
+    reconnected.filter((f) => f.type === 'environment'),
+    [{ type: 'environment', environment: envView(VEpoch(2, 'env-1'), ['/srv/w1-recovered'], '2026-12-23T00:20:00.000Z') }],
+  )
+  assert.deepEqual(reconnected.filter((f) => f.type === 'environmentRemoved'), [])
 
-  // onRemoteGone emits environmentRemoved for all shown remote environments using the exact shown virtual workspaceId
+  // onRemoteGone emits environmentRemoved for shown remote environments and bumps epoch for remount
   const gone = m.onRemoteGone()
   assert.deepEqual(
     gone.filter((f) => f.type === 'remove'),
-    [{ type: 'remove', workspaceId: VWs('w-1') }],
+    [{ type: 'remove', workspaceId: VEpoch(2, 'w-1') }],
   )
   assert.deepEqual(
     gone.filter((f) => f.type === 'environmentRemoved'),
-    [{ type: 'environmentRemoved', workspaceId: VWs('w-1') }],
+    [{ type: 'environmentRemoved', environmentId: VEpoch(2, 'env-1') }],
   )
+  assert.equal(removedEnvironmentEpochs.get('env-1'), 3)
   assert.deepEqual(m.onRemoteGone(), [], 'onRemoteGone remains idempotent')
+
+  // Re-mounting after onRemoteGone uses bumped epoch (#3~) to bypass ClientWorkspaceModel.removedEnvironmentIds
+  const mRemount = createWorkspaceMerger({
+    serverId: SID,
+    serverName: NAME,
+    workspaceEpoch: 3,
+    removedWorkspaceEpochs,
+    removedEnvironmentEpochs,
+  })
+  mRemount.onLocal({
+    type: 'baseline',
+    value: { items: [LOCAL_WS], environments: [localEnv], archivedSessionIds: [], pinnedSessionIds: [] },
+  })
+  const remountOut = mRemount.onRemote({
+    type: 'baseline',
+    value: {
+      items: [w1WithEnv],
+      environments: [envView('env-1', ['/srv/w1-remounted'])],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  assert.equal(remountOut.find((f) => f.type === 'upsert').workspace.defaultEnvironmentId, VEpoch(3, 'env-1'))
+  assert.equal(remountOut.find((f) => f.type === 'environment').environment.environmentId, VEpoch(3, 'env-1'))
 })
 
-test('0.4.0-alpha.1 composeMergedWorkspaceFrames: flattens virtualized remote environments across multiple nodes in slot order', () => {
+test('0.4.0-alpha.1 composeMergedWorkspaceFrames: isolates multi-host same-name environments and preserves 0.3 <-> 0.4 interop', () => {
+  const envView = (environmentId, path) => ({
+    environmentId,
+    resources: [{ kind: 'dir', path }],
+    createdAt: '2026-12-23T00:00:00.000Z',
+    updatedAt: '2026-12-23T00:00:00.000Z',
+  })
+  // Multi-host same-name environmentId ("env-default") across Local, Host A, and Host B
   const mA = createWorkspaceMerger({ serverId: 'aaa11111', serverName: 'A' })
   const mB = createWorkspaceMerger({ serverId: 'bbb22222', serverName: 'B', workspaceEpoch: 3 })
+  const localEnv = envView('env-default', '/local')
   const localFrame = {
     type: 'baseline',
     value: {
-      items: [LOCAL_WS],
-      environments: [{ workspaceId: 'ws-local', resources: [{ kind: 'directory', path: '/local' }] }],
+      items: [{ ...LOCAL_WS, defaultEnvironmentId: 'env-default' }],
+      environments: [localEnv],
       archivedSessionIds: [],
       pinnedSessionIds: [],
     },
@@ -2324,8 +2402,8 @@ test('0.4.0-alpha.1 composeMergedWorkspaceFrames: flattens virtualized remote en
   mA.onRemote({
     type: 'baseline',
     value: {
-      items: [remoteWorkspace('w-a', 'A工作区', [])],
-      environments: [{ workspaceId: 'w-a', resources: [{ kind: 'directory', path: '/a' }] }],
+      items: [{ ...remoteWorkspace('w-a', 'A工作区', []), defaultEnvironmentId: 'env-default' }],
+      environments: [envView('env-default', '/host-a/repo')],
       archivedSessionIds: [],
       pinnedSessionIds: [],
     },
@@ -2333,8 +2411,8 @@ test('0.4.0-alpha.1 composeMergedWorkspaceFrames: flattens virtualized remote en
   mB.onRemote({
     type: 'baseline',
     value: {
-      items: [remoteWorkspace('w-b', 'B工作区', [])],
-      environments: [{ workspaceId: 'w-b', resources: [{ kind: 'directory', path: '/b' }] }],
+      items: [{ ...remoteWorkspace('w-b', 'B工作区', []), defaultEnvironmentId: 'env-default' }],
+      environments: [envView('env-default', '/host-b/repo')],
       archivedSessionIds: [],
       pinnedSessionIds: [],
     },
@@ -2345,8 +2423,49 @@ test('0.4.0-alpha.1 composeMergedWorkspaceFrames: flattens virtualized remote en
     [mA.parts().remote, mB.parts().remote],
   )
   assert.deepEqual(composed.environments, [
-    { workspaceId: toVirtual('aaa11111', 'w-a'), resources: [{ kind: 'directory', path: '/a' }] },
-    { workspaceId: toVirtual('bbb22222', '#3~w-b'), resources: [{ kind: 'directory', path: '/b' }] },
+    envView(toVirtual('aaa11111', 'env-default'), '/host-a/repo'),
+    envView(toVirtual('bbb22222', '#3~env-default'), '/host-b/repo'),
   ])
-})
+  assert.equal(composed.workspaces[0].defaultEnvironmentId, toVirtual('aaa11111', 'env-default'))
+  assert.equal(composed.workspaces[1].defaultEnvironmentId, toVirtual('bbb22222', '#3~env-default'))
 
+  // 0.3.x <-> 0.4.0 interop:
+  // (a) Local 0.4.0 + Remote 0.3.x (no environments, no defaultEnvironmentId)
+  const mLegacyRemote = createWorkspaceMerger({ serverId: 'ccc33333', serverName: 'Legacy' })
+  mLegacyRemote.onRemote({
+    type: 'baseline',
+    value: { items: [remoteWorkspace('w-old', 'Old', [])], archivedSessionIds: [], pinnedSessionIds: [] },
+  })
+  const merged04Local = mLegacyRemote.onLocal(localFrame)
+  assert.deepEqual(merged04Local[0].value.environments, [localEnv])
+  assert.equal('defaultEnvironmentId' in merged04Local[0].value.items[0], false)
+
+  // (b) Local 0.3.x (no environments) + Remote 0.4.0 (with environments)
+  const mLegacyLocal = createWorkspaceMerger({ serverId: 'ddd44444', serverName: 'NewRemote' })
+  mLegacyLocal.onRemote({
+    type: 'baseline',
+    value: {
+      items: [{ ...remoteWorkspace('w-new', 'New', []), defaultEnvironmentId: 'env-new' }],
+      environments: [envView('env-new', '/new')],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  const merged03Local = mLegacyLocal.onLocal({
+    type: 'baseline',
+    value: { items: [LOCAL_WS], archivedSessionIds: [], pinnedSessionIds: [] },
+  })
+  assert.deepEqual(merged03Local[0].value.environments, [envView(toVirtual('ddd44444', 'env-new'), '/new')])
+
+  // (c) Both 0.3.x (neither has environments) -> environments field stays omitted
+  const mBothLegacy = createWorkspaceMerger({ serverId: 'eee55555', serverName: 'OldRemote' })
+  mBothLegacy.onRemote({
+    type: 'baseline',
+    value: { items: [remoteWorkspace('w-old', 'Old', [])], archivedSessionIds: [], pinnedSessionIds: [] },
+  })
+  const mergedBothLegacy = mBothLegacy.onLocal({
+    type: 'baseline',
+    value: { items: [LOCAL_WS], archivedSessionIds: [], pinnedSessionIds: [] },
+  })
+  assert.equal('environments' in mergedBothLegacy[0].value, false)
+})

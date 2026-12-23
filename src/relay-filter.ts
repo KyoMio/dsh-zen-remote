@@ -194,11 +194,8 @@ export function createWorkspaceFollowState(): WorkspaceFollowState {
   let pinned: unknown[] = []
 
   const storeList = (value: unknown): unknown[] => (Array.isArray(value) ? [...(value as unknown[])] : [])
-  const envKeyOf = (env: Record<string, unknown>): string | undefined => {
-    if (typeof env.workspaceId === 'string' && env.workspaceId !== '') return `ws:${env.workspaceId}`
-    if (typeof env.environmentId === 'string' && env.environmentId !== '') return `env:${env.environmentId}`
-    return undefined
-  }
+  const envKeyOf = (env: Record<string, unknown>): string | undefined =>
+    typeof env.environmentId === 'string' && env.environmentId !== '' ? env.environmentId : undefined
 
   return {
     apply(frame: unknown): void {
@@ -243,11 +240,8 @@ export function createWorkspaceFollowState(): WorkspaceFollowState {
           }
           return
         case 'environmentRemoved':
-          if (typeof frame.workspaceId === 'string' && frame.workspaceId !== '') {
-            environments.delete(`ws:${frame.workspaceId}`)
-          }
           if (typeof frame.environmentId === 'string' && frame.environmentId !== '') {
-            environments.delete(`env:${frame.environmentId}`)
+            environments.delete(frame.environmentId)
           }
           return
         case 'order': {

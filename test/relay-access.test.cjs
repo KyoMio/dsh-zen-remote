@@ -1011,46 +1011,53 @@ test('0.3.0-alpha.1: execHostOption/*, rewind/rewind, sidechat/archiveUnused, ag
   }
 })
 
-test('0.4.0-alpha.1: session/resumeQueue, workspace/updateEnvironment, workspace/checkResources and retained session/page', () => {
+test('0.4.0-alpha.1: workspace/updateEnvironment requires request.environmentId, workspace/checkResources stays local-only, and session/page stays retained', () => {
   assert.deepEqual(
-    decideInvoke('session', 'resumeQueue', { request: { sessionId: 'S-shared' } }, only(['S-shared'])),
+    decideInvoke(
+      'workspace',
+      'updateEnvironment',
+      { request: { environmentId: 'env-1', resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
+      no,
+    ),
     { allow: true },
+    'workspace/updateEnvironment valid environmentId',
   )
   assert.deepEqual(
-    decideInvoke('session', 'resumeQueue', { request: { sessionId: 'S-secret' } }, only(['S-shared'])),
-    { allow: false, reason: 'not-shared' },
-  )
-  assert.deepEqual(
-    decideInvoke('session', 'resumeQueue', { sessionId: 'S-shared' }, yes),
+    decideInvoke('workspace', 'updateEnvironment', { request: { environmentId: '' } }, yes),
     { allow: false, reason: 'no-session' },
+    'workspace/updateEnvironment empty environmentId',
   )
   assert.deepEqual(
-    decideStream('session', 'resumeQueue', { request: { sessionId: 'S-shared' } }, yes),
+    decideInvoke('workspace', 'updateEnvironment', { request: { workspaceId: 'w-1', resources: [] } }, yes),
+    { allow: false, reason: 'no-session' },
+    'workspace/updateEnvironment rejects workspaceId without environmentId',
+  )
+  assert.deepEqual(
+    decideInvoke('workspace', 'updateEnvironment', { environmentId: 'env-1' }, yes),
+    { allow: false, reason: 'no-session' },
+    'workspace/updateEnvironment wrong nesting',
+  )
+  assert.deepEqual(
+    decideStream('workspace', 'updateEnvironment', { request: { environmentId: 'env-1' } }, yes),
     { allow: false, reason: 'forbidden-method' },
+    'workspace/updateEnvironment stream refused',
   )
 
-  for (const method of ['updateEnvironment', 'checkResources']) {
-    assert.deepEqual(
-      decideInvoke('workspace', method, { request: { workspaceId: 'w-1', resources: [] } }, no),
-      { allow: true },
-      `workspace/${method} valid workspaceId`,
-    )
-    assert.deepEqual(
-      decideInvoke('workspace', method, { request: { workspaceId: '' } }, yes),
-      { allow: false, reason: 'no-session' },
-      `workspace/${method} empty workspaceId`,
-    )
-    assert.deepEqual(
-      decideInvoke('workspace', method, { workspaceId: 'w-1' }, yes),
-      { allow: false, reason: 'no-session' },
-      `workspace/${method} wrong nesting`,
-    )
-    assert.deepEqual(
-      decideStream('workspace', method, { request: { workspaceId: 'w-1' } }, yes),
-      { allow: false, reason: 'forbidden-method' },
-      `workspace/${method} stream refused`,
-    )
-  }
+  // workspace/checkResources carries only { resources } and stays local-only
+  assert.deepEqual(
+    decideInvoke(
+      'workspace',
+      'checkResources',
+      { request: { resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
+      yes,
+    ),
+    { allow: false, reason: 'forbidden-method' },
+    'workspace/checkResources is not relayed',
+  )
+  assert.deepEqual(
+    decideStream('workspace', 'checkResources', { request: { resources: [] } }, yes),
+    { allow: false, reason: 'forbidden-method' },
+  )
 
   // Retain 0.3.x session/page compatibility
   assert.deepEqual(
@@ -1058,4 +1065,3 @@ test('0.4.0-alpha.1: session/resumeQueue, workspace/updateEnvironment, workspace
     { allow: true },
   )
 })
-

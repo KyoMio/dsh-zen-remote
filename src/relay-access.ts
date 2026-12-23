@@ -6,8 +6,9 @@
  * `request.workspaceId` must yield an id that passes the share-table check
  * (top-level `sessionId` / `workspaceFileScopeId` ARE session ids — the
  * wire type symbols say so — and inherit ancestor shares like any other);
- * `request.workspaceId` must merely be present (its validation is the relay
- * route's workspace probe, not this table).
+ * `request.workspaceId` and `request.environmentId` must merely be present
+ * (their validation is the relay route's workspace / environment ownership
+ * probe, not this table).
  */
 import { isPlainObject } from './plain-object.js'
 
@@ -18,6 +19,7 @@ type SessionField =
   | 'request.childSessionId'
   | 'request.beforeSessionId'
   | 'request.workspaceId'
+  | 'request.environmentId'
   | 'parentSessionId'
   | 'childSessionId'
   | 'sessionId'
@@ -85,7 +87,6 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'session/rename': { fields: ['request.sessionId'] },
   'session/selectModel': { fields: ['request.sessionId'] },
   'session/updateQueue': { fields: ['request.sessionId'] },
-  'session/resumeQueue': { fields: ['request.sessionId'] },
   'session/attachment': { fields: ['request.sessionId'] },
   // session/* — creation and forking (T31): the route validates the workspace
   // / source session and auto-shares the NEW session from the result
@@ -229,8 +230,7 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'workspace/archiveSession': { fields: ['request.sessionId'] },
   'workspace/unarchiveSession': { fields: ['request.sessionId'] },
   'workspace/insertSessionBefore': { fields: ['request.workspaceId', 'request.sessionId'], optionalFields: ['request.beforeSessionId'], resultFilter: 'workspace-value' },
-  'workspace/updateEnvironment': { fields: ['request.workspaceId'] },
-  'workspace/checkResources': { fields: ['request.workspaceId'] },
+  'workspace/updateEnvironment': { fields: ['request.environmentId'] },
   // Global search is row-filtered by the shared table on the server; agent
   // presets have NO per-row filter — they are privacy-gated only while the
   // share table is EMPTY (list -> [], read -> 403 not-shared). Once any
@@ -376,9 +376,11 @@ function collectFieldIds(
   const request = args.request
   if (request === undefined && !required) return undefined
   if (!isPlainObject(request)) return 'no-session'
-  if (field === 'request.workspaceId') {
-    if (!required && request.workspaceId === undefined) return undefined
-    return ownedId(request.workspaceId) === undefined ? 'no-session' : undefined
+  if (field === 'request.workspaceId' || field === 'request.environmentId') {
+    const short = field.slice('request.'.length)
+    const raw = request[short]
+    if (!required && raw === undefined) return undefined
+    return ownedId(raw) === undefined ? 'no-session' : undefined
   }
   if (field === 'request.address') {
     const address = request.address
