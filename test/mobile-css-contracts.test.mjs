@@ -1080,9 +1080,91 @@ test('mobile --mnav-vvh/--mnav-vvt visual-viewport modal sizing in Settings and 
     'SETTINGS_CSS <=767px modal',
   )
   assert.match(settingsModal, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*32px\);/)
-  const settingsOutside = outsideMediaBlocks(SETTINGS_CSS, settingsPhoneBlocks)
+
+  // 1b. Settings CSS: <=1023px short landscape keeps settings modals scrollable inside the viewport
+  const settingsShortLandscapeBlocks = mediaBlocks(
+    SETTINGS_CSS,
+    'max-width:\\s*1023px\\s*\\)\\s*and\\s*\\(max-height:\\s*480px\\s*\\)\\s*and\\s*\\(orientation:\\s*landscape',
+  )
+  assert.equal(
+    settingsShortLandscapeBlocks.length,
+    1,
+    'SETTINGS_CSS must gate short-landscape modal scroll to <=1023px',
+  )
+  const settingsShortLandscape = settingsShortLandscapeBlocks[0]
+  assert.ok(
+    settingsShortLandscape.start > settingsPhoneBlocks[0].end,
+    'SETTINGS_CSS short-landscape block must come after @media (max-width: 767px)',
+  )
+  const settingsShortBackdrop = ruleBody(
+    settingsShortLandscape.body,
+    '[data-zen-remote="settings"] .zr-settings-modalBackdrop',
+    'SETTINGS_CSS short-landscape modalBackdrop',
+  )
+  assert.match(settingsShortBackdrop, /box-sizing:\s*border-box;/)
+  assert.match(settingsShortBackdrop, /padding:\s*6px;/)
+  assert.match(settingsShortBackdrop, /padding-top:\s*calc\(6px\s*\+\s*var\(--mnav-vvt,\s*0px\)\);/)
+  assert.match(
+    settingsShortBackdrop,
+    /padding-bottom:\s*calc\(6px\s*\+\s*max\(0px,\s*calc\(100dvh\s*-\s*var\(--mnav-vvt,\s*0px\)\s*-\s*var\(--mnav-vvh,\s*100dvh\)\)\)\);/,
+  )
+  const settingsShortModal = ruleBody(
+    settingsShortLandscape.body,
+    '[data-zen-remote="settings"] .zr-settings-modal',
+    'SETTINGS_CSS short-landscape modal',
+  )
+  assert.match(settingsShortModal, /box-sizing:\s*border-box;/)
+  assert.match(settingsShortModal, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*12px\);/)
+  assert.match(settingsShortModal, /overflow-y:\s*auto;/)
+
+  const settingsOutside = outsideMediaBlocks(SETTINGS_CSS, [...settingsPhoneBlocks, settingsShortLandscape])
   assert.ok(!settingsOutside.includes('--mnav-vvh') && !settingsOutside.includes('--mnav-vvt'),
-    'SETTINGS_CSS --mnav-vvh/--mnav-vvt rules must stay inside @media (max-width: 767px)')
+    'SETTINGS_CSS --mnav-vvh/--mnav-vvt rules must stay inside the phone and short-landscape blocks')
+
+  // 1c. Layout CSS: <=1023px host settings modal consumes --mnav-vvt and --mnav-vvh with 100vh/100dvh fallbacks
+  const layoutMobileBlocks = mediaBlocks(MOBILE_CSS, 'max-width:\\s*1023px')
+  assert.ok(layoutMobileBlocks.length >= 1, 'MOBILE_CSS must have a @media (max-width: 1023px) block')
+  const layoutMobileBody = layoutMobileBlocks.map((b) => b.body).join('\n')
+  const hostSettingsSelector = '[aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"])):has([class$="_navList"])'
+  assert.ok(
+    LAYOUT_CSS.indexOf('@media (max-width: 1023px)') >= 0
+      && LAYOUT_CSS.indexOf(hostSettingsSelector) > LAYOUT_CSS.indexOf('@media (max-width: 1023px)'),
+    'LAYOUT_CSS host settings modal rule must live inside @media (max-width: 1023px)',
+  )
+  const hostSettingsRule = ruleBody(layoutMobileBody, hostSettingsSelector, 'LAYOUT_CSS <=1023px host settings modal')
+  assert.match(
+    hostSettingsRule,
+    /top:\s*calc\(var\(--mnav-sat\)\s*\+\s*var\(--mnav-vvt,\s*0px\)\s*\+\s*12px\)\s*!important;/,
+  )
+  assert.match(
+    hostSettingsRule,
+    /max-height:\s*min\(800px,\s*calc\(100vh\s*-\s*24px\s*-\s*var\(--mnav-sat\)\s*-\s*var\(--mnav-sab\)\)\)\s*!important;/,
+  )
+  assert.match(
+    hostSettingsRule,
+    /max-height:\s*min\(800px,\s*calc\(100dvh\s*-\s*24px\s*-\s*var\(--mnav-sat\)\s*-\s*var\(--mnav-sab\)\)\)\s*!important;/,
+  )
+  assert.match(
+    hostSettingsRule,
+    /max-height:\s*min\(800px,\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*24px\s*-\s*var\(--mnav-sat\)\s*-\s*var\(--mnav-sab\)\)\)\s*!important;/,
+  )
+  const layoutBeforeMedia = LAYOUT_CSS.slice(0, LAYOUT_CSS.indexOf('@media (max-width: 1023px)'))
+  assert.ok(
+    !layoutBeforeMedia.includes('--mnav-vvh') && !layoutBeforeMedia.includes('--mnav-vvt'),
+    'LAYOUT_CSS --mnav-vvh/--mnav-vvt rules must stay inside @media (max-width: 1023px)',
+  )
+
+  // 1d. ShareRangeSheet: constrains height to visual viewport + safe areas and enables vertical scroll
+  const shareSheetSource = fs.readFileSync(new URL('../src/client/share/share-sheet.tsx', import.meta.url), 'utf8')
+  const sheetStyleMatch = /const SHEET_STYLE:\s*CSSProperties\s*=\s*\{([\s\S]*?)\n\}/.exec(shareSheetSource)
+  assert.ok(sheetStyleMatch, 'share-sheet.tsx must define SHEET_STYLE')
+  const sheetStyleBody = sheetStyleMatch[1]
+  assert.match(
+    sheetStyleBody,
+    /maxHeight:\s*['"]calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*var\(--mnav-sat,\s*0px\)\s*-\s*var\(--mnav-sab,\s*0px\)\s*-\s*16px\)['"]/,
+  )
+  assert.match(sheetStyleBody, /overflowY:\s*['"]auto['"]/)
+  assert.match(sheetStyleBody, /overscrollBehavior:\s*['"]contain['"]/)
 
   // 2. Wizard CSS: <=767px --mnav-vvh modal height and backdrop bottom padding
   const wizardPhoneBlocks = mediaBlocks(WIZARD_CSS, 'max-width:\\s*767px')
