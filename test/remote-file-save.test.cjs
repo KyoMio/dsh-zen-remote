@@ -1140,3 +1140,63 @@ test('iOS standalone PWAs collapse share-eligible document actions to a single S
   assert.equal(documentActionLayoutFor(true, androidStandaloneWin, {}, androidStandaloneNav), 'share-and-download')
   assert.equal(documentActionLayoutFor(false, androidStandaloneWin, {}, androidStandaloneNav), 'download')
 })
+
+test('resolveFilesFace supports DSH 0.4.0 remote:workspaceFiles, 0.3.x remote.workspaceFiles, precedence, and unload fallback', async () => {
+  const { createRemoteFileActions } = await import('../src/client/remote-file-save.ts')
+
+  // 1. Colon-only (DSH 0.4.0-alpha.1): hits remote:workspaceFiles without touching remote proxy.
+  const colonOnly = makeRemoteFiles({ statBytes: 111 })
+  let remoteTouched = false
+  const colonOnlyCtx = {
+    get(name) {
+      if (name === 'remote:workspaceFiles') return colonOnly.files
+      if (name === 'remote') {
+        remoteTouched = true
+        return undefined
+      }
+      return undefined
+    },
+  }
+  const colonActions = createRemoteFileActions(colonOnlyCtx, {})
+  assert.equal(await colonActions.statSize('s1', '/ws/report.pdf'), 111)
+  assert.equal(colonOnly.calls.stat, 1)
+  assert.equal(remoteTouched, false, 'direct remote:workspaceFiles lookup must not need ctx.get("remote")')
+  colonActions.dispose()
+
+  // 2. Dot-only (DSH 0.3.x): hits remote.workspaceFiles.
+  const dotOnly = makeRemoteFiles({ statBytes: 222 })
+  const dotActions = createRemoteFileActions(makeClientCtx(dotOnly.files), {})
+  assert.equal(await dotActions.statSize('s1', '/ws/report.pdf'), 222)
+  assert.equal(dotOnly.calls.stat, 1)
+  dotActions.dispose()
+
+  // 3. Precedence & unload fallback: remote:workspaceFiles -> remote.workspaceFiles -> remote.workspaceFiles property -> unavailable.
+  const colonDual = makeRemoteFiles({ statBytes: 333 })
+  const dotDual = makeRemoteFiles({ statBytes: 444 })
+  const legacyDual = makeRemoteFiles({ statBytes: 555 })
+  const services = new Map([
+    ['remote:workspaceFiles', colonDual.files],
+    ['remote.workspaceFiles', dotDual.files],
+    ['remote', { workspaceFiles: legacyDual.files }],
+  ])
+  const dynamicActions = createRemoteFileActions({ get: (name) => services.get(name) }, {})
+
+  assert.equal(await dynamicActions.statSize('s1', '/ws/report.pdf'), 333)
+  assert.equal(colonDual.calls.stat, 1)
+  assert.equal(dotDual.calls.stat, 0)
+  assert.equal(legacyDual.calls.stat, 0)
+
+  services.delete('remote:workspaceFiles')
+  assert.equal(await dynamicActions.statSize('s1', '/ws/report.pdf'), 444)
+  assert.equal(dotDual.calls.stat, 1)
+  assert.equal(legacyDual.calls.stat, 0)
+
+  services.delete('remote.workspaceFiles')
+  assert.equal(await dynamicActions.statSize('s1', '/ws/report.pdf'), 555)
+  assert.equal(legacyDual.calls.stat, 1)
+
+  services.delete('remote')
+  assert.equal(await dynamicActions.statSize('s1', '/ws/report.pdf'), undefined)
+  dynamicActions.dispose()
+})
+

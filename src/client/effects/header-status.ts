@@ -17,14 +17,18 @@ export type PendingStatusSource =
   | { readonly kind: 'pending'; readonly source: PendingInteractionStore }
 
 /**
- * Resolve the pending-interaction observable across DSH 0.2.3-alpha.4 (`uiSession.sessionStatus`
- * registered as a dotted Cordis sub-service, or `uiSession.pendingInteractions` on `uiSession`)
- * and <=0.2.2 (own property on `uiSession`) without triggering an uninjected dotted-service throw.
+ * Resolve the pending-interaction observable across DSH >=0.4.0-alpha.1 (`uiSession:sessionStatus`),
+ * DSH 0.2.3-alpha.4–0.3.x (`uiSession.sessionStatus` registered as a dotted Cordis sub-service, or
+ * `uiSession.pendingInteractions` on `uiSession`), and <=0.2.2 (own property on `uiSession`)
+ * without triggering an uninjected sub-service throw.
  * @param ctx - Browser Cordis client context.
  * @returns The resolved status or pending-interaction store, or undefined when unavailable.
  */
 export function resolvePendingStatusSource(ctx: ClientContext): PendingStatusSource | undefined {
-  const directStatus = ctx.get('uiSession.sessionStatus') as PendingStatusStore | undefined
+  const directStatus = (
+    ctx.get('uiSession:sessionStatus' as unknown as 'uiSession.sessionStatus')
+    ?? ctx.get('uiSession.sessionStatus')
+  ) as PendingStatusStore | undefined
   if (directStatus !== undefined) {
     return { kind: 'status', source: directStatus }
   }

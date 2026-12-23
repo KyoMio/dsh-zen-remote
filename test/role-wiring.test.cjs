@@ -2211,15 +2211,17 @@ test('D23-1: createAdmitFn routes all 6 route groups through connection.authenti
   t.after(() => fs.rmSync(workspace, { recursive: true, force: true }))
 
   // Build a Cordis-faithful strict context where accessing `connection.admit`
-  // throws `cannot get property "connection.authentication" without inject`
-  // unless the calling fiber (or ancestor) declared `connection.authentication`.
-  function mountAllRoutes({ role, withAuthService }) {
+  // throws `cannot get property "<authService>" without inject`
+  // unless the calling fiber (or ancestor) declared an active auth sub-service.
+  function mountAllRoutes({ role, withAuthService = false, authServices }) {
+    const activeAuthServices = authServices ?? (withAuthService ? ['connection.authentication'] : [])
     const routes = []
-    const authCleanup = []
+    const authCleanupByService = new Map()
     const disposedAuthFibers = new Set()
     let currentAdmission = { peer: { principal: { kind: 'owner' } } }
     let directCalls = 0
-    let subFiberCalls = 0
+    let colonSubFiberCalls = 0
+    let dotSubFiberCalls = 0
     const services = {
       logger: { warn() {} },
       webServer: { register: (route) => { routes.push(route); return () => {} } },
@@ -2231,7 +2233,7 @@ test('D23-1: createAdmitFn routes all 6 route groups through connection.authenti
         },
       },
       connection: { __strict: true },
-      ...(withAuthService ? { 'connection.authentication': {} } : {}),
+      ...Object.fromEntries(activeAuthServices.map((name) => [name, {}])),
     }
 
     const makeScope = (mergedDeps, fiberId) => {
@@ -2241,11 +2243,18 @@ test('D23-1: createAdmitFn routes all 6 route groups through connection.authenti
         inject: (subDeps, subCb) => runInject(subDeps, subCb, mergedDeps),
         effect: (fn) => {
           const out = trackEffect(fn)
-          if (typeof out === 'function' && mergedDeps.includes('connection.authentication')) {
-            authCleanup.push(() => {
+          const ownAuthService = mergedDeps.includes('connection:authentication')
+            ? 'connection:authentication'
+            : mergedDeps.includes('connection.authentication')
+              ? 'connection.authentication'
+              : undefined
+          if (typeof out === 'function' && ownAuthService !== undefined) {
+            const list = authCleanupByService.get(ownAuthService) ?? []
+            list.push(() => {
               disposedAuthFibers.add(fiberId)
               out()
             })
+            authCleanupByService.set(ownAuthService, list)
           }
           return out
         },
@@ -2259,12 +2268,15 @@ test('D23-1: createAdmitFn routes all 6 route groups through connection.authenti
               return {
                 admit: () => {
                   if (disposedAuthFibers.has(fiberId)) {
-                    throw new Error('admit called on disposed connection.authentication fiber')
+                    throw new Error('admit called on disposed auth fiber')
                   }
-                  if (withAuthService && !mergedDeps.includes('connection.authentication')) {
-                    throw new Error('cannot get property "connection.authentication" without inject')
+                  const hasColon = mergedDeps.includes('connection:authentication')
+                  const hasDot = mergedDeps.includes('connection.authentication')
+                  if (activeAuthServices.length > 0 && !activeAuthServices.some((s) => mergedDeps.includes(s))) {
+                    throw new Error(`cannot get property "${activeAuthServices[0]}" without inject`)
                   }
-                  if (mergedDeps.includes('connection.authentication')) subFiberCalls += 1
+                  if (hasColon) colonSubFiberCalls += 1
+                  else if (hasDot) dotSubFiberCalls += 1
                   else directCalls += 1
                   return currentAdmission
                 },
@@ -2315,8 +2327,22 @@ test('D23-1: createAdmitFn routes all 6 route groups through connection.authenti
       routes,
       server,
       setAdmission(next) { currentAdmission = next },
-      unloadAuth() { while (authCleanup.length > 0) authCleanup.pop()() },
-      counts() { return { directCalls, subFiberCalls } },
+      unloadAuth(serviceName) {
+        const keys = serviceName !== undefined ? [serviceName] : [...authCleanupByService.keys()]
+        for (const key of keys) {
+          const list = authCleanupByService.get(key)
+          if (!list) continue
+          while (list.length > 0) list.pop()()
+        }
+      },
+      counts() {
+        return {
+          directCalls,
+          colonSubFiberCalls,
+          dotSubFiberCalls,
+          subFiberCalls: colonSubFiberCalls + dotSubFiberCalls,
+        }
+      },
     }
   }
 
@@ -2397,6 +2423,82 @@ test('D23-1: createAdmitFn routes all 6 route groups through connection.authenti
   }
   assert.equal(legacy.counts().directCalls, legacyProbes.length)
   assert.equal(legacy.counts().subFiberCalls, 0)
+
+  // 4. DSH >=0.4.0-alpha.1 host with `connection:authentication` only: all 6 route groups
+  //    route through the colon sub-fiber, enforce owner/503, and fall back cleanly on unload.
+  const colonHost = mountAllRoutes({ role: 'host', authServices: ['connection:authentication'] })
+  const colonHostBase = await listen(colonHost.server)
+  t.after(() => close(colonHost.server))
+
+  const colonHostProbes = makeHostProbes(colonHostBase)
+  for (const probe of colonHostProbes) {
+    colonHost.setAdmission({ peer: { principal: { kind: 'owner' } } })
+    const ok = await fetch(`${colonHostBase}${probe.path}`, { method: probe.method, headers: probe.headers, body: probe.body })
+    assert.equal(ok.status, probe.okStatus, `colon ${probe.name} admits owner`)
+
+    colonHost.setAdmission({ peer: { principal: { kind: 'viewer' } } })
+    const nonOwner = await fetch(`${colonHostBase}${probe.path}`, { method: probe.method, headers: probe.headers, body: probe.body })
+    assert.equal(nonOwner.status, 403, `colon ${probe.name} rejects non-owner principal with 403`)
+    assert.equal((await nonOwner.json()).error.code, 'forbidden')
+
+    colonHost.setAdmission({ rejection: 503 })
+    const unavailable = await fetch(`${colonHostBase}${probe.path}`, { method: probe.method, headers: probe.headers, body: probe.body })
+    assert.equal(unavailable.status, 503, `colon ${probe.name} maps 503 rejection`)
+    assert.equal((await unavailable.json()).error.code, 'service-unavailable')
+  }
+  assert.equal(colonHost.counts().colonSubFiberCalls, colonHostProbes.length * 3)
+  assert.equal(colonHost.counts().dotSubFiberCalls, 0)
+  assert.equal(colonHost.counts().directCalls, 0)
+
+  colonHost.unloadAuth('connection:authentication')
+  colonHost.setAdmission({ peer: { principal: { kind: 'owner' } } })
+  await assert.rejects(async () => {
+    await colonHost.routes.find((r) => r.path === '/_dsh/zen-remote/admin').handler(
+      { method: 'GET', url: '/_dsh/zen-remote/admin/status', headers: {} },
+      { setHeader() {}, writeHead() {}, end() {} },
+    )
+  }, /cannot get property "connection:authentication" without inject/)
+
+  const colonClient = mountAllRoutes({ role: 'client', authServices: ['connection:authentication'] })
+  const colonClientBase = await listen(colonClient.server)
+  t.after(() => close(colonClient.server))
+
+  colonClient.setAdmission({ peer: { principal: { kind: 'owner' } } })
+  assert.equal((await fetch(`${colonClientBase}/_dsh/zen-remote/client/remote-status`)).status, 200)
+  colonClient.setAdmission({ peer: { principal: { kind: 'peer' } } })
+  assert.equal((await fetch(`${colonClientBase}/_dsh/zen-remote/client/remote-status`)).status, 403)
+  colonClient.setAdmission({ rejection: 503 })
+  const cc503 = await fetch(`${colonClientBase}/_dsh/zen-remote/client/remote-status`)
+  assert.equal(cc503.status, 503)
+  assert.equal((await cc503.json()).error.code, 'service-unavailable')
+  assert.equal(colonClient.counts().colonSubFiberCalls, 3)
+  assert.equal(colonClient.counts().dotSubFiberCalls, 0)
+
+  // 5. Dual-service host exposing both `connection:authentication` and `connection.authentication`:
+  //    prefers colon sub-fiber, and unloading colon leaves dot sub-fiber intact before falling back to routeCtx.
+  const dual = mountAllRoutes({ role: 'host', authServices: ['connection:authentication', 'connection.authentication'] })
+  const dualBase = await listen(dual.server)
+  t.after(() => close(dual.server))
+
+  dual.setAdmission({ peer: { principal: { kind: 'owner' } } })
+  assert.equal((await fetch(`${dualBase}/_dsh/zen-remote/admin/status`)).status, 200)
+  assert.equal(dual.counts().colonSubFiberCalls, 1)
+  assert.equal(dual.counts().dotSubFiberCalls, 0)
+  assert.equal(dual.counts().directCalls, 0)
+
+  dual.unloadAuth('connection:authentication')
+  assert.equal((await fetch(`${dualBase}/_dsh/zen-remote/admin/status`)).status, 200)
+  assert.equal(dual.counts().colonSubFiberCalls, 1)
+  assert.equal(dual.counts().dotSubFiberCalls, 1)
+  assert.equal(dual.counts().directCalls, 0)
+
+  dual.unloadAuth('connection.authentication')
+  await assert.rejects(async () => {
+    await dual.routes.find((r) => r.path === '/_dsh/zen-remote/admin').handler(
+      { method: 'GET', url: '/_dsh/zen-remote/admin/status', headers: {} },
+      { setHeader() {}, writeHead() {}, end() {} },
+    )
+  }, /cannot get property "connection:authentication" without inject/)
 })
 
 test('D23-3: index relayCtx pluginLoopback resolves token via webserver/entry-url when authenticatedUrl is absent', async (t) => {

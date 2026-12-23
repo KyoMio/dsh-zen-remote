@@ -555,9 +555,13 @@ function errorNameOf(error: unknown): string {
 }
 
 function resolveFilesFace(ctx: ClientContext): RemoteFilesFace | undefined {
-  const direct = ctx.get('remote.workspaceFiles') as RemoteFilesFace | undefined
+  const direct = (
+    ctx.get('remote:workspaceFiles' as unknown as 'remote.workspaceFiles')
+    ?? ctx.get('remote.workspaceFiles')
+  ) as RemoteFilesFace | undefined
+  if (direct !== undefined) return direct
   const remote = ctx.get('remote') as { workspaceFiles?: RemoteFilesFace } | undefined
-  return direct ?? remote?.workspaceFiles
+  return remote?.workspaceFiles
 }
 
 function readWholeRemoteFile(
