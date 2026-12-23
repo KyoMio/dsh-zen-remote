@@ -229,7 +229,7 @@ html[data-zr-via-gateway="1"] .zr-download-action[data-phase="busy"] {
 }
 html[data-zr-remote-session="1"] .zr-download-action[data-phase="error"],
 html[data-zr-via-gateway="1"] .zr-download-action[data-phase="error"] {
-  color: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
+  color: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 68%, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
   border-color: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
   background: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 3%, transparent);
 }

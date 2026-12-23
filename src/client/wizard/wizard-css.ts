@@ -2014,7 +2014,7 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
 [data-zen-remote="wizard-modal"] .zr-wizard-goalBadge[data-tone="primary"] {
   background: rgba(47, 85, 198, 0.14);
   background: color-mix(in srgb, var(--dsw-alias-state-business-primary, var(--zr-accent, #2f55c6)) 14%, transparent);
-  color: var(--dsw-alias-state-business-primary, var(--zr-accent, #2f55c6));
+  color: color-mix(in srgb, var(--dsw-alias-state-business-primary, var(--zr-accent, #2f55c6)) 68%, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-advancedDetails {
   border: 1px solid var(--dsw-alias-border-l2);

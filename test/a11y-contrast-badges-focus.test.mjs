@@ -422,7 +422,7 @@ test('M7: forced-colors keeps badge glyph shapes distinguishable with system col
   assert.match(forcedBlock, /\.zr-badge-icon-glyph \.zr-badge-knockout\s*\{[^}]*fill:\s*ButtonFace;[^}]*stroke:\s*ButtonFace/)
 })
 
-test('all six client CSS modules route fallbacks through --zr-* tokens and meet WCAG 2.2 AA text/non-text contrast', () => {
+test('six client stylesheets use the tested fallback palette and focus indicators', () => {
   const mixHexOverSurface = (fgHex, alpha, surfaceHex) => {
     const [r, g, b] = parseHex(fgHex)
     return compositeOver([r, g, b, alpha], surfaceHex)
@@ -432,7 +432,7 @@ test('all six client CSS modules route fallbacks through --zr-* tokens and meet 
   const downloadSection = REMOTE_SESSION_CSS.slice(REMOTE_SESSION_CSS.indexOf('.zr-download-action'))
   assert.match(downloadSection, /color:\s*var\(--dsw-alias-label-secondary,\s*var\(--zr-label-secondary,\s*#4d5664\)\)/)
   assert.match(downloadSection, /outline:\s*2px solid var\(--dsw-focus-ring-color,\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-focus-ring,\s*#2f55c6\)\)\)/)
-  assert.match(downloadSection, /color:\s*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
+  assert.match(downloadSection, /color:\s*color-mix\(in srgb, var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\) 68%, var\(--dsw-alias-label-primary,/)
   const errorTint = downloadSection.match(/background:\s*color-mix\(in srgb,\s*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)\s*(\d+)%,\s*transparent\)/)
   assert.ok(errorTint, 'download error background must use the error color token')
   const errorAlpha = Number(errorTint[1]) / 100
@@ -448,20 +448,28 @@ test('all six client CSS modules route fallbacks through --zr-* tokens and meet 
   const goalBadgeMatch = WIZARD_CSS.match(/\.zr-wizard-goalBadge\[data-tone="primary"\]\s*\{([^}]*)\}/)
   assert.ok(goalBadgeMatch, 'goalBadge[data-tone="primary"] rule must exist')
   assert.match(goalBadgeMatch[1], /background:\s*color-mix\(in srgb,\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)\s*14%,\s*transparent\)/)
-  assert.match(goalBadgeMatch[1], /color:\s*var\(--dsw-alias-state-business-primary,\s*var\(--zr-accent,\s*#2f55c6\)\)/)
+  const goalMix = goalBadgeMatch[1].match(/color:\s*color-mix\(in srgb, var\(--dsw-alias-state-business-primary, var\(--zr-accent, #2f55c6\)\) (\d+)%, var\(--dsw-alias-label-primary,/)
+  assert.ok(goalMix)
+  for (const [accent, label, card] of [
+    ['#4176e6', '#0f1115', '#ffffff'],
+    ['#7aaaff', '#f9fafb', '#353638'],
+  ]) {
+    const fg = mixHexOverSurface(accent, Number(goalMix[1]) / 100, label)
+    assert.ok(contrastRatio(fg, mixHexOverSurface(accent, 0.14, card)) >= 4.5, `goal badge on ${card}`)
+  }
   assert.doesNotMatch(goalBadgeMatch[1], /#4f6ef7|rgba\(79,\s*110,\s*247/i)
 
   // 3. settings-css.ts: error/warn/ok fallbacks use --zr-* and no body[data-ds-dark-theme]-only overrides remain
-  assert.match(SETTINGS_CSS, /\.zr-settings-hint\[data-invalid="true"\]\s*\{[^}]*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
-  assert.match(SETTINGS_CSS, /\.zr-settings-status-line\[data-down="true"\]\s*\{[^}]*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
-  assert.match(SETTINGS_CSS, /\.zr-settings-badge\[data-invalid="true"\]\s*\{[^}]*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
-  assert.match(SETTINGS_CSS, /\.zr-settings-limit-alert\[data-invalid="true"\]\s*\{[^}]*color:\s*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
-  assert.match(SETTINGS_CSS, /\.zr-settings-version-pill\s*\{[^}]*color:\s*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-hint\[data-invalid="true"\]\s*\{[^}]*color:\s*var\(--zr-settings-error-text\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-status-line\[data-down="true"\]\s*\{[^}]*color:\s*var\(--zr-settings-error-text\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-badge\[data-invalid="true"\]\s*\{[^}]*color:\s*var\(--zr-settings-error-text\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-limit-alert\[data-invalid="true"\]\s*\{[^}]*color:\s*var\(--zr-settings-error-text\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-version-pill\s*\{[^}]*color:\s*var\(--zr-settings-warning-text\)/)
   assert.match(SETTINGS_CSS, /\.zr-settings-push-badge\[data-live="true"\]\s*\{[^}]*var\(--dsw-alias-state-success-primary,\s*var\(--zr-ok,\s*#1e7346\)\)/)
   assert.match(SETTINGS_CSS, /\.zr-settings-push-badge\[data-warn="true"\]\s*\{[^}]*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
   assert.match(SETTINGS_CSS, /\.zr-settings-push-status\[data-tone="positive"\]\s*\{[^}]*var\(--dsw-alias-state-success-primary,\s*var\(--zr-ok,\s*#1e7346\)\)/)
   assert.match(SETTINGS_CSS, /\.zr-settings-push-status\[data-tone="warn"\]\s*\{[^}]*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
-  assert.match(SETTINGS_CSS, /\.zr-settings-push-status\[data-tone="warn"\] \.zr-settings-push-status-title\s*\{[^}]*var\(--dsw-alias-state-warning-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(SETTINGS_CSS, /\.zr-settings-push-status\[data-tone="warn"\] \.zr-settings-push-status-title\s*\{[^}]*color:\s*var\(--zr-settings-warning-text\)/)
   assert.doesNotMatch(SETTINGS_CSS, /#d5304f|#b45309|#16a34a|#4ade80|#fbbf24/i)
   assert.doesNotMatch(SETTINGS_CSS, /body\[data-ds-dark-theme\]\s+\[data-zen-remote="settings"\]/)
 
@@ -566,5 +574,28 @@ test('all six client CSS modules route fallbacks through --zr-* tokens and meet 
       contrastRatio(parseHex(A11Y_DARK_COLORS.focusRing), bg) >= 6.0,
       `dark focusRing on ${surface} must be >= 6.0:1`,
     )
+  }
+})
+
+test('settings status text remains legible on the light and dark DSH push cards', () => {
+  const weight = (name) => {
+    const declaration = SETTINGS_CSS.split(`--zr-settings-${name}-text:`)[1].split(';')[0]
+    assert.ok(declaration.includes(`color-mix(in srgb, var(--dsw-alias-state-${name}-primary,`))
+    assert.ok(declaration.includes('var(--dsw-alias-label-primary,'))
+    return Number(declaration.match(/(\d+)%/)[1]) / 100
+  }
+  const tint = SETTINGS_CSS.split('.zr-settings-push-badge[data-live="true"]')[1].split('}')[0]
+  const alpha = Number(tint.match(/background:[^;]*?([0-9]+)%,/)[1]) / 100
+  assert.match(SETTINGS_CSS, /\.zr-settings-badge\[data-live="true"\]\s*\{[^}]*color:\s*var\(--zr-settings-success-text\)/)
+  for (const [card, label, error] of [
+    ['#f5f6f7', '#0f1115', '#ec1313'],
+    ['#353638', '#f9fafb', '#f25a5a'],
+  ]) {
+    const success = parseHex('#22c55e')
+    const badge = compositeOver([...success, alpha], card)
+    const foreground = compositeOver([...success, weight('success')], label)
+    const hint = compositeOver([...parseHex(error), weight('error')], label)
+    assert.ok(contrastRatio(foreground, badge) >= 4.5, `configured badge on ${card}`)
+    assert.ok(contrastRatio(hint, parseHex(card)) >= 4.5, `invalid hint on ${card}`)
   }
 })
