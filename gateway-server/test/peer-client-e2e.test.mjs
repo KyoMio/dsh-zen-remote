@@ -21,7 +21,6 @@ import {
   ADMIN_EMAIL,
   ADMIN_PASSWORD,
   makeTmpDir,
-  reserveUdpPort,
   seedSession,
   waitFor,
 } from './helpers/fixtures.mjs';
@@ -503,7 +502,6 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
 
   before(async () => {
     gwDataDir = makeTmpDir('zr-peer-e2e-gw-');
-    const altPort = await reserveUdpPort();
     gw = await startGateway(
       {
         ...resolveGatewayConfig({
@@ -515,11 +513,11 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
           ZR_GATEWAY_MAX_NETWORKS_PER_USER: '50',
           ZR_GATEWAY_DEFAULT_MAX_PEERS: '8',
           ZR_GATEWAY_RELAY_RATE_KBPS: '4096',
-          ZR_GATEWAY_UDP_ALT_PORT: String(altPort),
+          ZR_GATEWAY_UDP_ALT_PORT: '0',
         }),
         port: 0,
       },
-      { closeBudgetMs: 450, abortStepBudgetMs: 180 },
+      { closeBudgetMs: 450, abortStepBudgetMs: 180, ephemeralUdpAltPort: true },
     );
     const adminSession = await seedSession(gw.store, { email: ADMIN_EMAIL, role: 'admin' });
     gw.adminCookie = adminSession.cookie;
