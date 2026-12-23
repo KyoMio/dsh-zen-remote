@@ -41,6 +41,7 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
    scoped rules — mirrors the existing [data-mobile-nav="*"] desktop no-op
    list in misc.css.ts. */
 [data-mobile-nav="header-back"],
+[data-mobile-nav="header-subrow"],
 [data-mobile-nav="header-viewrow"],
 [data-mobile-nav="header-activity"],
 [data-mobile-nav="header-info"],
@@ -432,8 +433,11 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
   ${CONVERSATION_HEADER} [data-slot="conversation.session.header.actions"] [data-mobile-nav="header-back"] {
     display: inline-flex !important;
   }
-  /* header-viewrow is position:absolute (see below), so its re-shown
-     display value must match the flex layout its own rule declares. */
+  /* header-subrow is position:absolute and hosts header-viewrow + header-activity
+     as flex siblings, so its re-shown display value must match its flex layout. */
+  ${CONVERSATION_HEADER} [data-slot="conversation.session.header.actions"] [data-mobile-nav="header-subrow"] {
+    display: flex !important;
+  }
   ${CONVERSATION_HEADER} [data-slot="conversation.session.header.actions"] [data-mobile-nav="header-viewrow"] {
     display: flex !important;
   }
@@ -553,30 +557,35 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
     pointer-events: none !important;
   }
 
-  /* View-switch row: "current view name + dots", replacing the (still
-     present, still clickable) official tablist visually. It renders inside
-     headerActions/headerUtilities, but titleRow's own position:relative
-     (set above) makes IT the containing block for absolute descendants —
-     display:contents on titleCluster does not break that search — so
-     top:100% sits directly under the title regardless of the title row's
-     actual height, with no hardcoded offset to keep in sync. */
-  /* Activity chip (subagents / background tasks) rides the right end of the
-     same band. It is a SIBLING of the switch button, not a child — that
-     button spans the full row, so nesting would make every tap on the chip
-     switch views too — and it shares titleRow as its containing block, so
-     top:100% lands both on the same 28px line. z-index puts it above the
-     row it overlaps. */
-  [data-mobile-nav="header-activity"] {
-    pointer-events: none;
+  /* Shared second-row band under titleRow (28px, total header 48 + 28 = 76px).
+     titleRow's position:relative makes it the containing block across
+     display:contents on titleCluster, while flex flow keeps header-viewrow
+     and header-activity disjoint on narrow screens and enlarged font sizes. */
+  [data-mobile-nav="header-subrow"] {
     position: absolute;
+    left: 0;
     right: 0;
     top: 100%;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    min-width: 0;
+  }
+  /* Activity chip (subagents / background tasks) rides the right end of the
+     shared subrow. z-index: 1 stays below overlaid native triggers (z-index: 3)
+     while margin-left: auto keeps it right-aligned when header-viewrow is absent. */
+  [data-mobile-nav="header-activity"] {
+    pointer-events: none;
+    position: relative;
+    flex: 0 0 auto;
+    margin-left: auto;
     z-index: 1;
     display: inline-flex;
     align-items: center;
     gap: 9px;
     height: 28px;
-    padding: 0 2px 0 10px;
+    padding: 0 2px;
     border: none;
     background: transparent;
     color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
@@ -643,10 +652,8 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
   }
 
   [data-mobile-nav="header-viewrow"] {
-    position: absolute;
-    left: 0;
-    right: 0;
-    top: 100%;
+    flex: 1 1 auto;
+    min-width: 0;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -663,7 +670,14 @@ export const HEADER_CSS = `/* ---------- session header five-piece reflow (< 768
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
   }
+  [data-mobile-nav="header-viewrow-label"] {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   [data-mobile-nav="header-viewrow-dots"] {
+    flex-shrink: 0;
     display: inline-flex;
     align-items: center;
     gap: 3px;
