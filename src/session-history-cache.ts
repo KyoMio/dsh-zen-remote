@@ -407,8 +407,12 @@ interface InternalSnapshotEntry {
   cursor: number
   stale: boolean
   truncatedUnsafe: boolean
+  head: number
   overheadBytes: number
   recordSizes: number[]
+  recordMaxOwn: number[]
+  recordMinDep: number[]
+  recordIsTurnStart: boolean[]
   byteLength: number
   snapshot: CachedSnapshotFrame
 }
@@ -741,57 +745,89 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     else serverBytes.set(entry.serverId, nextSrvBytes)
   }
 
+  const trimSuffixMinDep: number[] = []
+
+  function activeRecordCount(entry: InternalSnapshotEntry): number {
+    return entry.snapshot.records.length - entry.head
+  }
+
+  function maybeCompactEntryRecords(entry: InternalSnapshotEntry): boolean {
+    if (entry.head <= 0) return false
+    const len = entry.snapshot.records.length
+    if (entry.head >= maxRecordsPerSession || (entry.head >= 256 && entry.head * 2 >= len)) {
+      entry.snapshot.records = entry.snapshot.records.slice(entry.head)
+      entry.recordSizes = entry.recordSizes.slice(entry.head)
+      entry.recordMaxOwn = entry.recordMaxOwn.slice(entry.head)
+      entry.recordMinDep = entry.recordMinDep.slice(entry.head)
+      entry.recordIsTurnStart = entry.recordIsTurnStart.slice(entry.head)
+      entry.head = 0
+      return true
+    }
+    return false
+  }
+
   /**
-   * Trim prefix records when `records.length > maxRecordsPerSession` along the
-   * earliest `turn/start` that does not sever `sourceEventSeqs` references of
-   * retained records; falls back to the earliest `sourceEventSeqs`-safe cut if
-   * the whole window belongs to a single turn, or `minDrop` as last resort.
+   * Trim prefix records when active count exceeds `limit` along the earliest
+   * `turn/start` that does not sever `sourceEventSeqs` references of retained
+   * records; falls back to the earliest `sourceEventSeqs`-safe cut if the whole
+   * window belongs to a single turn, or `minDrop` as last resort.
    */
   function computeTrimCut(
-    records: unknown[],
+    recordCount: number,
+    recordMaxOwn: number[],
+    recordMinDep: number[],
+    recordIsTurnStart: boolean[],
+    head: number,
     limit: number,
+    hasExtra = false,
+    extraMaxOwn = -Infinity,
+    extraMinDep = Infinity,
+    extraIsTurnStart = false,
   ): { cut: number; truncatedUnsafe: boolean } | undefined {
-    const len = records.length
+    const baseLen = recordCount - head
+    const len = hasExtra ? baseLen + 1 : baseLen
     if (len <= limit) return undefined
     const minDrop = len - limit
 
-    const prefixMaxSeq = new Array<number>(len)
-    let runningMax = -Infinity
-    for (let i = 0; i < len; i += 1) {
-      const { maxOwn } = sourceSeqBoundsOf(records[i])
-      if (maxOwn > runningMax) runningMax = maxOwn
-      prefixMaxSeq[i] = runningMax
-    }
-
-    const suffixMinDep = new Array<number>(len)
     let runningMin = Infinity
-    for (let i = len - 1; i >= 0; i -= 1) {
-      const { minDep } = sourceSeqBoundsOf(records[i])
+    for (let i = len - 1; i >= minDrop; i -= 1) {
+      const minDep = i < baseLen ? recordMinDep[head + i]! : extraMinDep
       if (minDep < runningMin) runningMin = minDep
-      suffixMinDep[i] = runningMin
+      trimSuffixMinDep[i] = runningMin
     }
 
-    const isSafeCut = (cut: number): boolean => suffixMinDep[cut]! > prefixMaxSeq[cut - 1]!
+    let runningMax = -Infinity
+    for (let i = 0; i < minDrop; i += 1) {
+      const maxOwn = i < baseLen ? recordMaxOwn[head + i]! : extraMaxOwn
+      if (maxOwn > runningMax) runningMax = maxOwn
+    }
 
     let chosenCut = -1
+    let fallbackCut = -1
     for (let cut = minDrop; cut < len; cut += 1) {
-      if (isTurnStartRecord(records[cut]) && isSafeCut(cut)) {
-        chosenCut = cut
-        break
-      }
-    }
-    if (chosenCut === -1) {
-      for (let cut = minDrop; cut < len; cut += 1) {
-        if (isSafeCut(cut)) {
+      if (trimSuffixMinDep[cut]! > runningMax) {
+        const turnStart = cut < baseLen ? recordIsTurnStart[head + cut]! : extraIsTurnStart
+        if (turnStart) {
           chosenCut = cut
           break
         }
+        if (fallbackCut === -1) fallbackCut = cut
       }
+      const maxOwn = cut < baseLen ? recordMaxOwn[head + cut]! : extraMaxOwn
+      if (maxOwn > runningMax) runningMax = maxOwn
     }
-    if (chosenCut === -1) {
-      return { cut: minDrop, truncatedUnsafe: true }
+
+    if (trimSuffixMinDep.length > 4096) {
+      trimSuffixMinDep.length = 0
     }
-    return { cut: chosenCut, truncatedUnsafe: false }
+
+    if (chosenCut !== -1) {
+      return { cut: chosenCut, truncatedUnsafe: false }
+    }
+    if (fallbackCut !== -1) {
+      return { cut: fallbackCut, truncatedUnsafe: false }
+    }
+    return { cut: minDrop, truncatedUnsafe: true }
   }
 
   function snapshotView(entry: InternalSnapshotEntry): CachedSnapshotEntry {
@@ -807,7 +843,7 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
       byteLength: entry.byteLength,
       snapshot: {
         ...entry.snapshot,
-        records: entry.snapshot.records.slice(),
+        records: entry.snapshot.records.slice(entry.head),
       },
     }
   }
@@ -827,12 +863,21 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
 
     const sanitized = sanitizeSnapshotFrame(rawSnapshot)
     const overheadBytes = snapshotOverheadBytes(sanitized)
-    const recordSizes = new Array<number>(sanitized.records.length)
+    const recordCount = sanitized.records.length
+    const recordSizes = new Array<number>(recordCount)
+    const recordMaxOwn = new Array<number>(recordCount)
+    const recordMinDep = new Array<number>(recordCount)
+    const recordIsTurnStart = new Array<boolean>(recordCount)
     let recordsBytes = 0
-    for (let i = 0; i < sanitized.records.length; i += 1) {
-      const sz = estimateValueBytes(sanitized.records[i])
+    for (let i = 0; i < recordCount; i += 1) {
+      const rec = sanitized.records[i]
+      const sz = estimateValueBytes(rec)
       recordSizes[i] = sz
       recordsBytes += sz
+      const bounds = sourceSeqBoundsOf(rec)
+      recordMaxOwn[i] = bounds.maxOwn
+      recordMinDep[i] = bounds.minDep
+      recordIsTurnStart[i] = isTurnStartRecord(rec)
     }
     const byteLength = overheadBytes + recordsBytes
 
@@ -881,8 +926,12 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
       cursor: sanitized.cursor,
       stale: false,
       truncatedUnsafe: false,
+      head: 0,
       overheadBytes,
       recordSizes,
+      recordMaxOwn,
+      recordMinDep,
+      recordIsTurnStart,
       byteLength,
       snapshot: sanitized,
     }
@@ -974,26 +1023,34 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     }
 
     const recSize = estimateValueBytes(normalized.wire)
-    let nextRecords = entry.snapshot.records.slice()
-    let nextRecordSizes = entry.recordSizes.slice()
-    nextRecords.push(normalized.wire)
-    nextRecordSizes.push(recSize)
-    let nextByteLength = entry.byteLength + recSize
-    let nextTruncatedUnsafe = entry.truncatedUnsafe
-    let nextHasMore = entry.snapshot.hasMore
+    const bounds = sourceSeqBoundsOf(normalized.wire)
+    const recIsTurnStart = normalized.event.type === 'turn/start'
+    const baseLen = activeRecordCount(entry)
+    const trimResult =
+      baseLen + 1 > maxRecordsPerSession
+        ? computeTrimCut(
+            entry.snapshot.records.length,
+            entry.recordMaxOwn,
+            entry.recordMinDep,
+            entry.recordIsTurnStart,
+            entry.head,
+            maxRecordsPerSession,
+            true,
+            bounds.maxOwn,
+            bounds.minDep,
+            recIsTurnStart,
+          )
+        : undefined
 
-    const trimResult = computeTrimCut(nextRecords, maxRecordsPerSession)
+    let removedBytes = 0
     if (trimResult !== undefined) {
-      if (trimResult.truncatedUnsafe) nextTruncatedUnsafe = true
-      let removedBytes = 0
       for (let i = 0; i < trimResult.cut; i += 1) {
-        removedBytes += nextRecordSizes[i] ?? 0
+        removedBytes += i < baseLen ? (entry.recordSizes[entry.head + i] ?? 0) : recSize
       }
-      nextRecords = nextRecords.slice(trimResult.cut)
-      nextRecordSizes = nextRecordSizes.slice(trimResult.cut)
-      nextHasMore = true
-      nextByteLength -= removedBytes
     }
+
+    const deltaBytes = recSize - removedBytes
+    const nextByteLength = entry.byteLength + deltaBytes
 
     if (isOversizedSnapshot(nextByteLength)) {
       removeSnapshot(entry)
@@ -1007,19 +1064,31 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     const prevTotalBytes = snapshotBytesTotal + pageBytesTotal
     const evictedServers = new Set<string>()
     const evictPolicy = options?.evictPolicy ?? (entry.tier === 'prewarmed' ? 'prewarmed-only' : 'any')
-    const deltaBytes = nextByteLength - entry.byteLength
     const policyOutcome = enforcePolicyForWrite(serverId, entry.key, evictPolicy, false, deltaBytes, evictedServers)
     if (policyOutcome !== 'ok') {
       options?.onOutcome?.(policyOutcome)
       return false
     }
 
-    entry.snapshot.records = nextRecords
-    entry.recordSizes = nextRecordSizes
+    entry.snapshot.records.push(normalized.wire)
+    entry.recordSizes.push(recSize)
+    entry.recordMaxOwn.push(bounds.maxOwn)
+    entry.recordMinDep.push(bounds.minDep)
+    entry.recordIsTurnStart.push(recIsTurnStart)
+    if (trimResult !== undefined) {
+      const oldHead = entry.head
+      const newHead = oldHead + trimResult.cut
+      entry.head = newHead
+      entry.snapshot.hasMore = true
+      if (trimResult.truncatedUnsafe) entry.truncatedUnsafe = true
+      if (!maybeCompactEntryRecords(entry)) {
+        for (let i = oldHead; i < newHead; i += 1) {
+          entry.snapshot.records[i] = undefined
+        }
+      }
+    }
     entry.cursor = seq
     entry.snapshot.cursor = seq
-    entry.truncatedUnsafe = nextTruncatedUnsafe
-    entry.snapshot.hasMore = nextHasMore
     adjustSnapshotBytes(entry, deltaBytes)
     if (evictPolicy === 'any') {
       enforceServerSnapshotQuotas(serverId, entry.key)
@@ -1046,8 +1115,11 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     }
 
     let nextCursor = entry.cursor
-    let nextRecords = entry.snapshot.records.slice()
-    let nextRecordSizes = entry.recordSizes.slice()
+    let nextRecords = entry.snapshot.records.slice(entry.head)
+    let nextRecordSizes = entry.recordSizes.slice(entry.head)
+    let nextRecordMaxOwn = entry.recordMaxOwn.slice(entry.head)
+    let nextRecordMinDep = entry.recordMinDep.slice(entry.head)
+    let nextRecordIsTurnStart = entry.recordIsTurnStart.slice(entry.head)
     let recordsBytes = entry.byteLength - entry.overheadBytes
 
     for (const rec of delta.records) {
@@ -1063,8 +1135,12 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
         return undefined
       }
       const recSize = estimateValueBytes(normalized.wire)
+      const bounds = sourceSeqBoundsOf(normalized.wire)
       nextRecords.push(normalized.wire)
       nextRecordSizes.push(recSize)
+      nextRecordMaxOwn.push(bounds.maxOwn)
+      nextRecordMinDep.push(bounds.minDep)
+      nextRecordIsTurnStart.push(normalized.event.type === 'turn/start')
       recordsBytes += recSize
       nextCursor = seq
     }
@@ -1090,7 +1166,14 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
     }
 
     let nextTruncatedUnsafe = entry.truncatedUnsafe
-    const trimResult = computeTrimCut(nextRecords, maxRecordsPerSession)
+    const trimResult = computeTrimCut(
+      nextRecords.length,
+      nextRecordMaxOwn,
+      nextRecordMinDep,
+      nextRecordIsTurnStart,
+      0,
+      maxRecordsPerSession,
+    )
     if (trimResult !== undefined) {
       if (trimResult.truncatedUnsafe) nextTruncatedUnsafe = true
       for (let i = 0; i < trimResult.cut; i += 1) {
@@ -1098,6 +1181,9 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
       }
       nextRecords = nextRecords.slice(trimResult.cut)
       nextRecordSizes = nextRecordSizes.slice(trimResult.cut)
+      nextRecordMaxOwn = nextRecordMaxOwn.slice(trimResult.cut)
+      nextRecordMinDep = nextRecordMinDep.slice(trimResult.cut)
+      nextRecordIsTurnStart = nextRecordIsTurnStart.slice(trimResult.cut)
       nextFrame.records = nextRecords
       nextFrame.hasMore = true
     }
@@ -1125,8 +1211,12 @@ export function createSessionHistoryCache(options: SessionHistoryCacheOptions = 
 
     entry.cursor = nextCursor
     entry.truncatedUnsafe = nextTruncatedUnsafe
+    entry.head = 0
     entry.overheadBytes = nextOverhead
     entry.recordSizes = nextRecordSizes
+    entry.recordMaxOwn = nextRecordMaxOwn
+    entry.recordMinDep = nextRecordMinDep
+    entry.recordIsTurnStart = nextRecordIsTurnStart
     entry.snapshot = nextFrame
     adjustSnapshotBytes(entry, deltaBytes)
     touchSnapshotLru(entry)
