@@ -7,9 +7,9 @@
  * at most one `requestAnimationFrame` dispatch per frame and filtering by
  * subscribed mutation types, attribute names, and optional target predicates.
  *
- * NOTE: Subscribers that must hide host DOM synchronously on the first frame
- * (e.g. `turn-fold.ts`, `model-sheet-extras.ts`, `remote-session.ts`,
- * `aionui-compat.ts`) intentionally do NOT use this bus.
+ * NOTE: Subscribers that must react synchronously in the MutationObserver
+ * microtask (e.g. `turn-fold.ts`, `model-sheet-extras.ts`, `remote-session.ts`,
+ * `aionui-compat.ts`, `modal-back.ts`) intentionally do NOT use this bus.
  */
 
 /**
@@ -219,7 +219,17 @@ function syncObserver(): void {
     return
   }
 
-  sharedObserver?.disconnect()
+  let drainedRecords: MutationRecord[] = []
+  if (sharedObserver !== null) {
+    if (typeof sharedObserver.takeRecords === 'function') {
+      try {
+        drainedRecords = sharedObserver.takeRecords()
+      } catch {
+        drainedRecords = []
+      }
+    }
+    sharedObserver.disconnect()
+  }
   if (sharedObserver === null || ctorChanged) {
     sharedObserver = new MutationObserver(onBodyMutations)
     observedCtor = MutationObserver
@@ -234,6 +244,10 @@ function syncObserver(): void {
     observeOptions.attributeFilter = sortedAttrs
   }
   sharedObserver.observe(document.body, observeOptions)
+
+  if (drainedRecords.length > 0) {
+    onBodyMutations(drainedRecords)
+  }
 }
 
 /**

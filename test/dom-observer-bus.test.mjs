@@ -48,13 +48,20 @@ function makeFakeObserverClass(observers) {
       this.cb = cb
       this.observed = []
       this.disconnected = 0
+      this.pendingQueue = []
       observers.push(this)
     }
     observe(target, opts) {
       this.observed.push({ target, opts })
     }
+    takeRecords() {
+      const drained = this.pendingQueue
+      this.pendingQueue = []
+      return drained
+    }
     disconnect() {
       this.disconnected += 1
+      this.pendingQueue = []
     }
   }
 }
@@ -695,4 +702,327 @@ test('dom-observer-bus bounds pending records while document.hidden is true and 
 
   unsub()
   assert.equal(docListeners.get('visibilitychange')?.size ?? 0, 0, 'visibilitychange listener must be removed at zero subscribers')
+})
+
+test('dom-observer-bus drains takeRecords() before disconnecting on observer reconfiguration', (t) => {
+  saveGlobals(t, ['document', 'MutationObserver', 'requestAnimationFrame', 'cancelAnimationFrame'])
+
+  const observers = []
+  const raf = makeRafHarness()
+  const body = makeMockEl('body')
+
+  globalThis.document = { body }
+  globalThis.MutationObserver = makeFakeObserverClass(observers)
+  globalThis.requestAnimationFrame = raf.requestAnimationFrame
+  globalThis.cancelAnimationFrame = raf.cancelAnimationFrame
+
+  const bus = loadClientModule('./client/effects/dom-observer-bus.js')
+
+  const received = []
+  const unsubModal = bus.subscribeBodyMutations({
+    childList: true,
+    onMutation: (records) => {
+      received.push(records)
+    },
+  })
+  const unsubAria = bus.subscribeBodyMutations({
+    childList: false,
+    attributes: ['aria-label'],
+    onMutation: () => {},
+  })
+
+  assert.equal(observers.length, 1)
+
+  // Queue an undelivered modal insertion in the same turn, then unsubscribe the
+  // aria-label subscriber so syncObserver() reconfigures the shared observer.
+  const modalNode = makeMockEl('div', { 'aria-modal': 'true' })
+  observers[0].pendingQueue.push({
+    type: 'childList',
+    target: body,
+    addedNodes: [modalNode],
+    removedNodes: [],
+  })
+
+  unsubAria()
+  assert.equal(raf.queue.size, 1, 'drained records from reconfiguration must schedule a flush')
+  raf.flush()
+  assert.equal(received.length, 1, 'undelivered modal mutation must not be lost across unsubscribe reconfiguration')
+  assert.equal(received[0].length, 1)
+  assert.equal(received[0][0].addedNodes[0], modalNode)
+
+  // Also verify adding a subscriber that widens the observer config preserves undelivered mutations.
+  const secondNode = makeMockEl('div', { 'aria-modal': 'true' })
+  observers[0].pendingQueue.push({
+    type: 'childList',
+    target: body,
+    addedNodes: [secondNode],
+    removedNodes: [],
+  })
+  const unsubTab = bus.subscribeBodyMutations({
+    childList: false,
+    attributes: ['aria-selected'],
+    onMutation: () => {},
+  })
+  raf.flush()
+  assert.equal(received.length, 2, 'undelivered mutation must survive subscribe reconfiguration')
+  assert.equal(received[1][0].addedNodes[0], secondNode)
+
+  unsubTab()
+  unsubModal()
+})
+
+test('modal-back handles same-frame modal replacement without closing newly opened busy modal and stays no-op on desktop', async (t) => {
+  saveGlobals(t, ['document', 'window', 'history', 'location', 'KeyboardEvent', 'MutationObserver', 'requestAnimationFrame', 'cancelAnimationFrame'])
+
+  const observers = []
+  const raf = makeRafHarness()
+  const body = makeMockEl('body')
+
+  const popstateListeners = new Set()
+  const historyStack = [{ dshNav: 0 }]
+  let historyIdx = 0
+  const historyCalls = { pushState: 0, back: 0, go: [] }
+
+  const dispatchPopstate = () => {
+    const state = historyStack[historyIdx] ?? null
+    for (const fn of [...popstateListeners]) fn({ state })
+  }
+
+  globalThis.location = { href: 'http://localhost/' }
+  globalThis.history = {
+    pushState(state) {
+      historyCalls.pushState += 1
+      historyStack.splice(historyIdx + 1)
+      historyStack.push(state)
+      historyIdx = historyStack.length - 1
+    },
+    back() {
+      historyCalls.back += 1
+      if (historyIdx > 0) historyIdx -= 1
+      dispatchPopstate()
+    },
+    go(delta) {
+      historyCalls.go.push(delta)
+      historyIdx = Math.max(0, Math.min(historyStack.length - 1, historyIdx + delta))
+      dispatchPopstate()
+    },
+  }
+  globalThis.KeyboardEvent = class FakeKeyboardEvent {
+    constructor(type, init = {}) {
+      this.type = type
+      Object.assign(this, init)
+    }
+  }
+
+  let openModals = []
+  let queryCount = 0
+  globalThis.document = {
+    body,
+    querySelectorAll: (sel) => {
+      if (sel.includes('aria-modal')) {
+        queryCount += 1
+        return openModals
+      }
+      return []
+    },
+  }
+
+  const makeMedia = (initialMatches) => {
+    let matches = initialMatches
+    const listeners = new Set()
+    return {
+      mql: {
+        get matches() { return matches },
+        addEventListener(_type, fn) { listeners.add(fn) },
+        removeEventListener(_type, fn) { listeners.delete(fn) },
+      },
+    }
+  }
+
+  let currentMq = makeMedia(false)
+  globalThis.window = {
+    matchMedia: () => currentMq.mql,
+    addEventListener(type, fn) {
+      if (type === 'popstate') popstateListeners.add(fn)
+    },
+    removeEventListener(type, fn) {
+      if (type === 'popstate') popstateListeners.delete(fn)
+    },
+  }
+  globalThis.MutationObserver = makeFakeObserverClass(observers)
+  globalThis.requestAnimationFrame = raf.requestAnimationFrame
+  globalThis.cancelAnimationFrame = raf.cancelAnimationFrame
+
+  const historyNav = await import('../src/client/history-nav.ts')
+  const modalBack = await import('../src/client/effects/modal-back.ts')
+  historyNav.resetLayers()
+
+  // 1. Desktop (>=768px): zero observers attached.
+  const desktopCleanups = []
+  modalBack.installModalBack({
+    effect(fn) {
+      const c = fn()
+      if (typeof c === 'function') desktopCleanups.push(c)
+    },
+  })
+  assert.equal(observers.length, 0, 'desktop must attach zero modal-back MutationObservers')
+  for (const c of desktopCleanups) c()
+
+  // 2. Phone (<768px): synchronous observer with replacement-safe stack reconciliation.
+  currentMq = makeMedia(true)
+  const makeModalEl = (attrs) => {
+    const el = makeMockEl('div', attrs)
+    el.dispatched = []
+    el.dispatchEvent = (ev) => {
+      el.dispatched.push(ev)
+      return true
+    }
+    return el
+  }
+
+  const modalA = makeModalEl({ 'aria-modal': 'true' })
+  openModals = [modalA]
+
+  const phoneCleanups = []
+  modalBack.installModalBack({
+    effect(fn) {
+      const c = fn()
+      if (typeof c === 'function') phoneCleanups.push(c)
+    },
+  })
+
+  assert.equal(observers.length, 1, 'phone must attach a synchronous modal-back MutationObserver')
+  assert.equal(historyNav.layerDepth(), 1)
+  assert.equal(historyCalls.pushState, 1)
+
+  // Unrelated streaming mutation skips querySelectorAll and schedules no rAF.
+  const queriesBeforeStream = queryCount
+  observers[0].cb([{ type: 'childList', target: body, addedNodes: [makeMockEl('p')], removedNodes: [] }])
+  assert.equal(queryCount, queriesBeforeStream, 'unrelated streaming mutations must skip modal query')
+  assert.equal(raf.queue.size, 0, 'modal-back must not defer through requestAnimationFrame')
+
+  // Same-frame replacement: modal A closes and busy modal B opens together.
+  modalA.isConnected = false
+  const modalB = makeModalEl({ 'aria-modal': 'true', 'aria-busy': 'true' })
+  openModals = [modalB]
+  observers[0].cb([
+    { type: 'childList', target: body, addedNodes: [modalB], removedNodes: [modalA] },
+  ])
+
+  assert.equal(raf.queue.size, 0, 'modal replacement must reconcile synchronously without rAF')
+  assert.deepEqual(historyCalls.go, [], 'same-frame modal replacement must not call history.go(-2)')
+  assert.equal(historyCalls.back, 0, 'same-frame modal replacement must not call history.back()')
+  assert.equal(historyCalls.pushState, 1, 'same-frame modal replacement must reuse existing history layer in place')
+  assert.equal(historyNav.layerDepth(), 1, 'history stack depth must stay 1 for the replacement modal')
+  assert.equal(modalB.dispatched.length, 0, 'newly opened busy modal B must not receive Escape')
+
+  // Subsequent Android back gesture closes modal B via Escape.
+  history.back()
+  assert.equal(historyNav.layerDepth(), 0)
+  assert.equal(modalB.dispatched.length, 2, 'back gesture must send Escape keydown+keyup to modal B')
+  assert.equal(modalB.dispatched[0].key, 'Escape')
+
+  for (const c of phoneCleanups) c()
+  historyNav.resetLayers()
+})
+
+test('aionui-compat preserves data-aionui-preview-open across delayed host reveal and clears it on hide transition', (t) => {
+  saveGlobals(t, ['document', 'window', 'MutationObserver', 'getComputedStyle'])
+
+  const observers = []
+  const body = makeMockEl('body')
+  const frame = makeMockEl('div', { 'data-mobile-nav': 'frame' })
+  const previewCol = makeMockEl('div', { 'data-aionui-preview-col': '' })
+  const explorerCol = makeMockEl('div', { 'data-aionui-explorer-col': '' })
+  previewCol.style.visibility = 'hidden'
+  explorerCol.style.visibility = 'visible'
+
+  let computedPreviewVisibility = 'hidden'
+  globalThis.getComputedStyle = (el) => ({
+    visibility: el === previewCol ? computedPreviewVisibility : 'visible',
+  })
+
+  const clickListeners = []
+  globalThis.document = {
+    body,
+    addEventListener(type, fn) {
+      if (type === 'click') clickListeners.push(fn)
+    },
+    removeEventListener(type, fn) {
+      const idx = clickListeners.indexOf(fn)
+      if (idx >= 0) clickListeners.splice(idx, 1)
+    },
+    querySelector: (sel) => {
+      if (sel === '[data-mobile-nav="frame"]') return frame
+      if (sel === '[data-aionui-preview-col]') return previewCol
+      if (sel === '[data-aionui-explorer-col]') return explorerCol
+      return null
+    },
+  }
+  globalThis.MutationObserver = makeFakeObserverClass(observers)
+
+  const aionuiMod = loadClientModule(
+    './client/effects/aionui-compat.js',
+    {},
+    {
+      matchMedia: () => ({
+        matches: true,
+        addEventListener() {},
+        removeEventListener() {},
+      }),
+    },
+  )
+
+  const cleanups = []
+  aionuiMod.installAionuiCompat({
+    effect(fn) {
+      const c = fn()
+      if (typeof c === 'function') cleanups.push(c)
+    },
+  })
+  assert.equal(observers.length, 1)
+
+  // User taps a file row while previewCol still has inline visibility: hidden.
+  const fileRow = {
+    closest: (sel) => (sel === '[data-aionui-explorer-col] [class*="_treeRow"]' ? fileRow : null),
+    querySelector: () => null,
+  }
+  for (const fn of clickListeners) fn({ target: fileRow })
+  assert.equal(frame.hasAttribute('data-aionui-preview-open'), true, 'file tap must set data-aionui-preview-open')
+
+  // Observer fires on its own attribute write before host flips previewCol.style.visibility.
+  observers[0].cb([{ type: 'attributes', attributeName: 'data-aionui-preview-open', target: frame }])
+  assert.equal(
+    frame.hasAttribute('data-aionui-preview-open'),
+    true,
+    'observer firing on data-aionui-preview-open must not clear marker before host reveals preview',
+  )
+
+  // Intermediate style update on previewCol while still hidden must also not clear marker.
+  previewCol.style.width = '100%'
+  observers[0].cb([{ type: 'attributes', attributeName: 'style', target: previewCol }])
+  assert.equal(
+    frame.hasAttribute('data-aionui-preview-open'),
+    true,
+    'non-transition style update while still hidden must preserve data-aionui-preview-open',
+  )
+
+  // Delayed host reveal: host flips inline visibility to visible.
+  previewCol.style.visibility = 'visible'
+  computedPreviewVisibility = 'visible'
+  observers[0].cb([{ type: 'attributes', attributeName: 'style', target: previewCol }])
+  assert.equal(frame.hasAttribute('data-aionui-preview-open'), true, 'revealed preview must keep open marker')
+  assert.equal(previewCol.animations, 1, 'delayed host reveal must play rise animation')
+
+  // Host later transitions previewCol back to hidden -> marker is cleared synchronously.
+  previewCol.style.visibility = 'hidden'
+  computedPreviewVisibility = 'hidden'
+  observers[0].cb([{ type: 'attributes', attributeName: 'style', target: previewCol }])
+  assert.equal(
+    frame.hasAttribute('data-aionui-preview-open'),
+    false,
+    'actual transition to hidden must clear data-aionui-preview-open synchronously',
+  )
+
+  for (const c of cleanups) c()
 })

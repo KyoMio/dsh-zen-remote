@@ -1,6 +1,23 @@
 import type { ClientContext } from '../compat/types.ts'
 
+const AIONUI_PREVIEW_SELECTOR = '[data-aionui-preview-col]'
 const AIONUI_TARGET_SELECTOR = '[data-aionui-preview-col], [data-aionui-explorer-col], [data-mobile-nav="frame"]'
+
+function isPreviewColTarget(target: Node | null | undefined): boolean {
+  if (target === null || target === undefined) return false
+  const el = target as Element
+  if (typeof el.matches === 'function') {
+    try {
+      return el.matches(AIONUI_PREVIEW_SELECTOR)
+    } catch {
+      return false
+    }
+  }
+  if (typeof el.hasAttribute === 'function') {
+    return el.hasAttribute('data-aionui-preview-col')
+  }
+  return false
+}
 
 function isAionuiTarget(target: Node | null | undefined): boolean {
   if (target === null || target === undefined) return false
@@ -120,16 +137,32 @@ export function installAionuiCompat(ctx: ClientContext): void {
           closePreview()
         }
       }
-      const syncPreview = (): void => {
-        const pv = document.querySelector<HTMLElement>('[data-aionui-preview-col]')
-        if (pv === null) return
+      let lastPreviewEl: HTMLElement | null = null
+      let prevPreviewHidden = false
+      const syncPreview = (initial: boolean): void => {
+        const pv = document.querySelector<HTMLElement>(AIONUI_PREVIEW_SELECTOR)
+        if (pv === null) {
+          lastPreviewEl = null
+          prevPreviewHidden = false
+          return
+        }
         // Read the suite's inline visibility, not the computed value: while the
         // `data-aionui-preview-open` marker is present our stylesheet forces the
         // sheet visible with !important, so getComputedStyle() would never report
-        // hidden and the marker would never be cleared.
-        if (pv.style.visibility === 'hidden') closePreview()
+        // hidden and the marker would never be cleared. Only clear the marker on
+        // initial mount or when the host preview column actually transitions to
+        // hidden, so setting `data-aionui-preview-open` before the host reveals
+        // the column does not clear itself.
+        const hidden = pv.style.visibility === 'hidden'
+        if (initial) {
+          if (hidden) closePreview()
+        } else if (pv === lastPreviewEl && hidden && !prevPreviewHidden) {
+          closePreview()
+        }
+        lastPreviewEl = pv
+        prevPreviewHidden = hidden
       }
-      const cols = ['[data-aionui-explorer-col]', '[data-aionui-preview-col]']
+      const cols = ['[data-aionui-explorer-col]', AIONUI_PREVIEW_SELECTOR]
       const seen = new Map<string, boolean>()
       const play = (el: Element): void => {
         el.animate(
@@ -150,31 +183,31 @@ export function installAionuiCompat(ctx: ClientContext): void {
           seen.set(sel, visible)
         }
       }
-      const syncAll = (): void => {
-        syncPreview()
-        checkRise()
-      }
       document.addEventListener('click', onTap, true)
       document.addEventListener('click', onCollapse, true)
       // Keep this observer synchronous (outside rAF batching) so hiding the
       // preview sheet and starting the rise animation happen before first paint,
       // while filtering by target so unrelated style/class mutations skip work.
       const observer = new MutationObserver((records) => {
-        if (
-          Array.isArray(records)
-          && records.length > 0
-          && !records.some((record) => isAionuiTarget(record.target))
-        ) {
+        const isUnfiltered = !Array.isArray(records) || records.length === 0
+        if (!isUnfiltered && !records.some((record) => isAionuiTarget(record.target))) {
           return
         }
-        syncAll()
+        if (
+          isUnfiltered
+          || records.some((record) => record.attributeName === 'style' && isPreviewColTarget(record.target))
+        ) {
+          syncPreview(false)
+        }
+        checkRise()
       })
       observer.observe(document.body, {
         attributes: true,
         subtree: true,
         attributeFilter: ['style', 'class', 'data-aionui-explorer-open', 'data-aionui-preview-open'],
       })
-      syncAll()
+      syncPreview(true)
+      checkRise()
       cleanup = () => {
         document.removeEventListener('click', onTap, true)
         document.removeEventListener('click', onCollapse, true)
