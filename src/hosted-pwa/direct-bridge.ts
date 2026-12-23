@@ -148,6 +148,7 @@ export interface HostedDirectBridgeStats {
   dcErrors: number
   dcClosed: number
   callbackErrors: number
+  remoteCandidateErrors: number
 }
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000
@@ -188,24 +189,26 @@ export function isRemoteIceCandidateType(type: IceCandidateType | null): boolean
   return type === 'srflx' || type === 'relay' || type === 'prflx'
 }
 
-function formatIceHost(host: string): string {
-  return host.includes(':') ? `[${host}]` : host
-}
-
 /**
- * Convert WebRTC-shaped iceServers into node-datachannel's config shape:
- * STUN stays a URL string, TURN becomes a native object so credentials are
- * never re-encoded into the URL and TLS/TCP/UDP relay type is explicit.
+ * Convert WebRTC-shaped iceServers into node-datachannel's native object
+ * shape: STUN becomes `{ hostname, port }` (with IPv6 brackets stripped by
+ * `parseIceUrl`), unsupported `stuns:` entries are skipped, and TURN becomes
+ * a native object so credentials are never re-encoded into the URL and
+ * TLS/TCP/UDP relay type is explicit.
  */
-export function toNdcIceServers(servers: HostedIceServer[]): (string | NdcIceServerObject)[] {
-  const out: (string | NdcIceServerObject)[] = []
+export function toNdcIceServers(servers: HostedIceServer[]): NdcIceServerObject[] {
+  const out: NdcIceServerObject[] = []
   for (const server of servers) {
     const urls = Array.isArray(server.urls) ? server.urls : [server.urls]
     for (const raw of urls) {
       const parsed = parseIceUrl(raw)
       if (parsed === null) continue
-      if (parsed.scheme === 'stun' || parsed.scheme === 'stuns') {
-        out.push(`${parsed.scheme}:${formatIceHost(parsed.host)}:${parsed.port}`)
+      if (parsed.scheme === 'stuns') continue
+      if (parsed.scheme === 'stun') {
+        out.push({
+          hostname: parsed.host,
+          port: parsed.port,
+        })
         continue
       }
       const relayType = parsed.scheme === 'turns' ? 'TurnTls' : parsed.transport === 'tcp' ? 'TurnTcp' : 'TurnUdp'
@@ -223,17 +226,27 @@ export function toNdcIceServers(servers: HostedIceServer[]): (string | NdcIceSer
 
 const MAX_LEGACY_CLIENT_STUN_SERVERS = 8
 
-function sanitizeLegacyClientStunServers(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return []
-  const out: string[] = []
+function toNdcStunServers(raw: readonly unknown[], maxServers?: number): NdcIceServerObject[] {
+  const out: NdcIceServerObject[] = []
+  const seen = new Set<string>()
   for (const item of raw) {
-    if (out.length >= MAX_LEGACY_CLIENT_STUN_SERVERS) break
+    if (maxServers !== undefined && out.length >= maxServers) break
     const parsed = parseIceUrl(item)
-    if (parsed === null || (parsed.scheme !== 'stun' && parsed.scheme !== 'stuns')) continue
-    const value = (item as string).trim()
-    if (!out.includes(value)) out.push(value)
+    if (parsed === null || parsed.scheme !== 'stun') continue
+    const key = `${parsed.host.toLowerCase()}:${parsed.port}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      hostname: parsed.host,
+      port: parsed.port,
+    })
   }
   return out
+}
+
+function sanitizeLegacyClientStunServers(raw: unknown): NdcIceServerObject[] {
+  if (!Array.isArray(raw)) return []
+  return toNdcStunServers(raw, MAX_LEGACY_CLIENT_STUN_SERVERS)
 }
 
 /**
@@ -245,11 +258,11 @@ export function resolveHostedIceServers(
   desktopIceRaw: unknown,
   desktopStunRaw: unknown,
   clientStunRaw?: unknown,
-): (string | NdcIceServerObject)[] {
+): NdcIceServerObject[] {
   const desktopIce = normalizeIceServerList(desktopIceRaw)
   if (desktopIce.length > 0) return toNdcIceServers(desktopIce)
   if (Array.isArray(desktopStunRaw) && desktopStunRaw.length > 0) {
-    return normalizeStunServerList(desktopStunRaw)
+    return toNdcStunServers(normalizeStunServerList(desktopStunRaw))
   }
   return sanitizeLegacyClientStunServers(clientStunRaw)
 }
@@ -493,6 +506,7 @@ export class HostedDirectBridge {
   #dcErrors = 0
   #dcClosed = 0
   #callbackErrors = 0
+  #remoteCandidateErrors = 0
 
   constructor(private readonly opts: HostedDirectBridgeOptions) {}
 
@@ -526,6 +540,7 @@ export class HostedDirectBridge {
       dcErrors: this.#dcErrors,
       dcClosed: this.#dcClosed,
       callbackErrors: this.#callbackErrors,
+      remoteCandidateErrors: this.#remoteCandidateErrors,
     }
   }
 
@@ -1057,6 +1072,19 @@ export class HostedDirectBridge {
           } catch {
             this.#addRemoteCandidateErrors += 1
             this.opts.onLog?.(`add remote candidate failed session=${sessionId.slice(0, 8)}`)
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(input.candidates)) {
+      for (const c of input.candidates) {
+        if (c && typeof c.candidate === 'string' && c.candidate.length > 0) {
+          try {
+            pc.addRemoteCandidate(c.candidate, c.sdpMid || '0')
+          } catch {
+            this.#remoteCandidateErrors += 1
+            this.opts.onLog?.(`remote candidate error session=${sessionId.slice(0, 8)} count=${this.#remoteCandidateErrors}`)
           }
         }
       }

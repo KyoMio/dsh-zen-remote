@@ -84,6 +84,7 @@ const DEFAULT_WS_PING_INTERVAL_MS = 10_000;
 const DEFAULT_WS_PONG_TIMEOUT_MS = 15_000;
 const MAX_PATH_REPORTS_PER_NODE = 64;
 const MAX_LAN_ENDPOINTS = 16;
+const DEFAULT_LAN_ENDPOINTS_UPDATE_THROTTLE_MS = 1_000;
 /** PC-19 第二片：关停末批的收尾轮数上界（追平在途/尾轮 + 写库在途期间的少量新增） */
 const MAX_CLOSE_FLUSH_ROUNDS = 8;
 /** T8：目标 WS 发送缓冲上限（默认 4 MiB），超限丢弃 DATA 帧以防慢接收端拖垮网关内存 */
@@ -129,6 +130,8 @@ export interface PeerWsHubOptions {
   maxPreAuthPerIp?: number;
   /** 受信任反代 IP 列表（默认空 = 不采信任何代理头，直取 socket.remoteAddress） */
   trustedProxies?: readonly string[];
+  /** 单连接 lan-endpoints-update 广播最小间隔（ms，默认 1000；0 表示不节流） */
+  lanEndpointsUpdateThrottleMs?: number;
   now?: () => number;
   /** 生产实例的真实 UDP STUN 端口供给器：组合根在 UdpStunService.bind() 完成后才返回
    * 实际绑定值（不得用配置值或 HTTP 端口冒充）；返回 null 或缺省时 welcome 不带 stun 字段 */
@@ -183,6 +186,10 @@ interface ConnState {
   publicKeyHex: string;
   name: string | null;
   lanEndpoints: string[];
+  lastBroadcastedLanEndpoints: string[];
+  lastLanEndpointsBroadcastAt: number | null;
+  lanEndpointsBroadcastTimer: NodeJS.Timeout | null;
+  pendingLanEndpointsBroadcast: boolean;
   natType: NatType;
   portDelta: number | null;
   reflexive: { ip: string; port: number } | null;
@@ -283,18 +290,28 @@ function parseJsonObject(data: RawData): Record<string, unknown> | null {
   }
 }
 
-/** lanEndpoints：≤16 条、每条 1..64 字符的字符串（`ip:port` 形态由节点侧保证） */
+/** lanEndpoints：≤16 条、每条 1..64 字符的去重字符串（`ip:port` 形态由节点侧保证） */
 function parseLanEndpoints(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   const out: string[] = [];
+  const seen = new Set<string>();
   for (const item of value) {
     if (typeof item !== 'string') continue;
     const trimmed = item.trim();
-    if (trimmed.length < 1 || trimmed.length > 64) continue;
+    if (trimmed.length < 1 || trimmed.length > 64 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
     out.push(trimmed);
     if (out.length >= MAX_LAN_ENDPOINTS) break;
   }
   return out;
+}
+
+function sameLanEndpoints(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (const item of a) {
+    if (!b.includes(item)) return false;
+  }
+  return true;
 }
 
 function parseName(value: unknown): string | null {
@@ -350,6 +367,7 @@ export class PeerWsHub {
   private readonly hasMaxPreAuthSocketsOverride: boolean;
   private readonly hasMaxPreAuthPerIpOverride: boolean;
   private readonly trustedProxies: readonly ParsedCidr[];
+  private readonly lanEndpointsUpdateThrottleMs: number;
   private readonly now: () => number;
   private nextConnSeq = 0;
   /** 真实 UDP STUN 端口供给器；null 表示组合根未接入（welcome 不带 stun 字段） */
@@ -485,6 +503,11 @@ export class PeerWsHub {
     this.maxPreAuthSockets = maxPreAuthSockets;
     this.maxPreAuthPerIp = maxPreAuthPerIp;
     this.trustedProxies = parseTrustedProxyCidrs(options.trustedProxies);
+    const lanThrottleMs = options.lanEndpointsUpdateThrottleMs ?? DEFAULT_LAN_ENDPOINTS_UPDATE_THROTTLE_MS;
+    if (!Number.isInteger(lanThrottleMs) || lanThrottleMs < 0 || lanThrottleMs > 2_147_483_647) {
+      throw new TypeError('PeerWsHub: invalid lanEndpointsUpdateThrottleMs');
+    }
+    this.lanEndpointsUpdateThrottleMs = lanThrottleMs;
     this.now = options.now ?? Date.now;
     this.stunPorts = options.stunPorts ?? null;
     if (typeof options.gatewayVersion === 'function') {
@@ -611,16 +634,19 @@ export class PeerWsHub {
     for (const net of this.conns.values()) {
       for (const conn of net.values()) {
         this.clearConnHeartbeat(conn);
+        this.clearConnLanEndpointsTimer(conn);
         if (conn.relayAdmission !== undefined) this.relayAuthority?.remove(conn.relayAdmission);
         conn.ws.terminate();
       }
     }
     for (const conn of this.hanging.values()) {
       this.clearConnHeartbeat(conn);
+      this.clearConnLanEndpointsTimer(conn);
       conn.ws.terminate();
     }
     for (const conn of this.pausedConns.values()) {
       this.clearConnHeartbeat(conn);
+      this.clearConnLanEndpointsTimer(conn);
       conn.ws.terminate();
     }
     this.conns.clear();
@@ -813,6 +839,10 @@ export class PeerWsHub {
         this.handlePathReport(conn, message);
         return;
       }
+      if (conn !== null && conn.state === 'authorized' && message['type'] === 'lan-endpoints-update') {
+        this.handleLanEndpointsUpdate(conn, message);
+        return;
+      }
       if (conn !== null && conn.state === 'authorized' && message['type'] === 'rename') {
         void this.handleRename(conn, message);
       }
@@ -846,6 +876,14 @@ export class PeerWsHub {
       clearTimeout(conn.pongTimer);
       conn.pongTimer = null;
     }
+  }
+
+  private clearConnLanEndpointsTimer(conn: ConnState): void {
+    if (conn.lanEndpointsBroadcastTimer !== null) {
+      clearTimeout(conn.lanEndpointsBroadcastTimer);
+      conn.lanEndpointsBroadcastTimer = null;
+    }
+    conn.pendingLanEndpointsBroadcast = false;
   }
 
   private touchConnAlive(conn: ConnState): void {
@@ -896,6 +934,7 @@ export class PeerWsHub {
   private teardown(conn: ConnState | null, code: number): void {
     if (conn === null) return; // preauth 就断开，无状态可清
     this.clearConnHeartbeat(conn);
+    this.clearConnLanEndpointsTimer(conn);
     if (conn.state === 'authorized') {
       const net = this.conns.get(conn.networkId);
       if (net !== undefined && net.get(conn.nodeId) === conn) {
@@ -992,6 +1031,7 @@ export class PeerWsHub {
     // 打洞协调：向配对节点对（新节点 ↔ 每个在线成员）同时下发；
     // 强制中转模式跳过打洞坐标下发；publicKeyHex 供对端做 TOFU 锚定与 E2EE 握手
     if (!this.forceRelay) {
+      conn.lastBroadcastedLanEndpoints = conn.lanEndpoints;
       for (const other of others) {
         sendJson(conn.ws, {
           type: 'punch-coordinate',
@@ -1308,6 +1348,7 @@ export class PeerWsHub {
       maxPeers: network.maxPeers,
       peerDirectMaxRttMs: network.peerDirectMaxRttMs,
     });
+    const initialLanEndpoints = parseLanEndpoints(message['lanEndpoints']);
     const conn: ConnState = {
       relayCapable: message['relayEdgeVersion'] === 1,
       ...(runtimeId !== undefined ? { runtimeId } : {}),
@@ -1326,7 +1367,11 @@ export class PeerWsHub {
       peerDirectMaxRttMs: limits.peerDirectMaxRttMs,
       publicKeyHex,
       name: member.name ?? name,
-      lanEndpoints: parseLanEndpoints(message['lanEndpoints']),
+      lanEndpoints: initialLanEndpoints,
+      lastBroadcastedLanEndpoints: initialLanEndpoints,
+      lastLanEndpointsBroadcastAt: null,
+      lanEndpointsBroadcastTimer: null,
+      pendingLanEndpointsBroadcast: false,
       natType: member.natType,
       portDelta: null,
       reflexive: null,
@@ -1480,6 +1525,62 @@ export class PeerWsHub {
   /** GC-3：月度配额耗尽被静默丢弃的 DATA 帧计数；不传 networkId 返回全网关总数 */
   getMonthlyQuotaDroppedCount(networkId?: string): number {
     return this.relayQuota.getMonthlyQuotaDroppedCount(networkId);
+  }
+
+  private broadcastLanEndpointsPunchCoordinate(conn: ConnState): void {
+    if (this.closed || this.forceRelay || conn.state !== 'authorized') return;
+    const net = this.conns.get(conn.networkId);
+    if (net === undefined) return;
+    const reflexiveEndpoint = endpointString(conn.reflexive);
+    for (const other of net.values()) {
+      if (other === conn) continue;
+      sendJson(other.ws, {
+        type: 'punch-coordinate',
+        peerNodeId: conn.nodeId,
+        publicKeyHex: conn.publicKeyHex,
+        lanEndpoints: conn.lanEndpoints,
+        reflexiveEndpoint,
+        natType: conn.natType,
+        ...(conn.natType === 'symmetric' ? { portDelta: conn.portDelta } : {}),
+        connSeq: conn.connSeq,
+        startAfterMs: 20,
+      });
+    }
+  }
+
+  private handleLanEndpointsUpdate(conn: ConnState, message: Record<string, unknown>): void {
+    if (this.closed || conn.state !== 'authorized') return;
+    if (!Array.isArray(message['lanEndpoints'])) return;
+    const next = parseLanEndpoints(message['lanEndpoints']);
+    if (sameLanEndpoints(conn.lanEndpoints, next)) return;
+    conn.lanEndpoints = next;
+    if (this.forceRelay) return;
+    const now = this.now();
+    const elapsed = conn.lastLanEndpointsBroadcastAt === null ? Infinity : now - conn.lastLanEndpointsBroadcastAt;
+    if (this.lanEndpointsUpdateThrottleMs <= 0 || elapsed >= this.lanEndpointsUpdateThrottleMs) {
+      this.clearConnLanEndpointsTimer(conn);
+      conn.lastLanEndpointsBroadcastAt = now;
+      conn.lastBroadcastedLanEndpoints = conn.lanEndpoints;
+      this.broadcastLanEndpointsPunchCoordinate(conn);
+      return;
+    }
+    conn.pendingLanEndpointsBroadcast = true;
+    if (conn.lanEndpointsBroadcastTimer === null) {
+      const delayMs = Math.max(1, this.lanEndpointsUpdateThrottleMs - elapsed);
+      conn.lanEndpointsBroadcastTimer = setTimeout(() => {
+        conn.lanEndpointsBroadcastTimer = null;
+        if (this.closed || conn.state !== 'authorized' || this.forceRelay || !conn.pendingLanEndpointsBroadcast) {
+          conn.pendingLanEndpointsBroadcast = false;
+          return;
+        }
+        conn.pendingLanEndpointsBroadcast = false;
+        if (sameLanEndpoints(conn.lastBroadcastedLanEndpoints, conn.lanEndpoints)) return;
+        conn.lastLanEndpointsBroadcastAt = this.now();
+        conn.lastBroadcastedLanEndpoints = conn.lanEndpoints;
+        this.broadcastLanEndpointsPunchCoordinate(conn);
+      }, delayMs);
+      conn.lanEndpointsBroadcastTimer.unref?.();
+    }
   }
 
   private async handleRename(conn: ConnState, message: Record<string, unknown>): Promise<void> {
@@ -1845,6 +1946,7 @@ export class PeerWsHub {
    */
   private demoteToPaused(conn: ConnState): void {
     conn.state = 'paused';
+    this.clearConnLanEndpointsTimer(conn);
     this.removeFromRouting(conn);
     conn.pathReports.clear();
     // fix1：旧授权代次的 STUN 准入随暂停失效（暂停期间 admitStunProbe 本就
@@ -1890,6 +1992,7 @@ export class PeerWsHub {
     if (conn.state === 'closed') return;
     conn.state = 'closed';
     this.clearConnHeartbeat(conn);
+    this.clearConnLanEndpointsTimer(conn);
     this.removeFromRouting(conn);
     const key = connKey(conn.networkId, conn.nodeId);
     if (this.hanging.get(key) === conn) this.hanging.delete(key);
@@ -2002,8 +2105,15 @@ export class PeerWsHub {
         forceRelay: next,
         ...(!next && stunPorts !== null ? { stun: stunPorts } : {}),
       });
-      if (!next) {
+      if (next) {
+        for (const conn of net.values()) {
+          this.clearConnLanEndpointsTimer(conn);
+        }
+      } else {
         const members = [...net.values()];
+        for (const conn of members) {
+          conn.lastBroadcastedLanEndpoints = conn.lanEndpoints;
+        }
         for (let i = 0; i < members.length; i += 1) {
           for (let j = i + 1; j < members.length; j += 1) {
             const a = members[i]!;
