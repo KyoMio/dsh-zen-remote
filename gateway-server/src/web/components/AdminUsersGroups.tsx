@@ -90,11 +90,13 @@ export function OneTimeSecret(props: {
   onDone: () => void;
 }) {
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
   const codeRef = useRef<HTMLElement | null>(null);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setCopyState('idle');
+    headingRef.current?.focus();
   }, [props.value]);
 
   useEffect(() => {
@@ -134,7 +136,7 @@ export function OneTimeSecret(props: {
 
   return (
     <div className="modal-body">
-      <h3 className="section-title" style={{ margin: '0 0 6px' }}>
+      <h3 ref={headingRef} tabIndex={-1} className="section-title" style={{ margin: '0 0 6px' }}>
         {props.label}
       </h3>
       {props.hint !== undefined && (
