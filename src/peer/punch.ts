@@ -68,6 +68,7 @@ const DEFAULT_SEQUENTIAL_REVERSE_STEPS = 4
 export const MAX_PREDICTABLE_PORT_STRIDE = 256
 const MAX_REFLEXIVE_WINDOW_RESETS = 1
 export const MAX_PUNCH_START_AFTER_MS = 2_000
+export const DELAYED_COORDINATE_HOLD_GRACE_MS = 50
 const FAST_PROBE_COOLDOWN_MS = 5_000
 const SOCKET_RECOVER_COOLDOWN_MS = 1_000
 const SOCKET_RETRY_DELAYS_MS = [500, 1_000, 2_000, 5_000] as const
@@ -1499,6 +1500,10 @@ export class PeerPunchManager {
       if (existing.state === 'punching' && existing.peerPublicKeyHex === peer.peerPublicKeyHex) {
         if (!this.isWindowLive(existing)) {
           this.onPunchWindowExpired(existing)
+          for (const ep of candidates) {
+            this.addCandidate(existing, ep)
+          }
+          if (nextReflexive !== null) existing.reflexiveEndpoint = nextReflexive
           return
         }
         const addedCandidates: string[] = []
@@ -1561,10 +1566,10 @@ export class PeerPunchManager {
       return false
     }
     const now = this.clock.now()
-    // One tick past the delayed callback deadline, bounded per punch window.
+    // Leave jitter grace past the delayed callback deadline, bounded per punch window.
     const holdUntil = Math.min(
-      now + delayMs + 1,
-      session.windowDeadlineAt + MAX_PUNCH_START_AFTER_MS + 1,
+      now + delayMs + DELAYED_COORDINATE_HOLD_GRACE_MS,
+      session.windowDeadlineAt + MAX_PUNCH_START_AFTER_MS + DELAYED_COORDINATE_HOLD_GRACE_MS,
     )
     if (session.windowHoldBaseExpiresAt !== null) {
       if (session.windowExpiresAt === null || now >= session.windowExpiresAt) {
