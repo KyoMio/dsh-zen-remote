@@ -139,10 +139,487 @@ test('PB-11 pluggable: compiling src/index.ts succeeds with ADAPTERS = [] and sr
   assert.deepEqual(loadedRemoved, [], 'no files from src/adapters/dsh-better-sidebar/ should be loaded')
 })
 
-test('BS34-3: src/client/remote-fetch.ts stays generic with no hardcoded plugin literals', () => {
-  const text = fs.readFileSync(path.join(SRC, 'client', 'remote-fetch.ts'), 'utf8')
-  for (const forbidden of ['/sidebar/', 'clues', 'dsh-better-sidebar']) {
-    assert.ok(!text.includes(forbidden), `src/client/remote-fetch.ts must not contain ${JSON.stringify(forbidden)}`)
+test('BS34-3: core client files stay generic with no hardcoded plugin literals', () => {
+  const coreClientFiles = [
+    'client/index.tsx',
+    'client/effects/remote-session.ts',
+    'client/remote-fetch.ts',
+    'client-data/remote-status.ts',
+    'client/styles/remote-session.css.ts',
+    'client/locales.ts',
+  ]
+  const forbiddenLiterals = ['dsh-better-sidebar', '/sidebar/', 'clues']
+  for (const rel of coreClientFiles) {
+    const text = fs.readFileSync(path.join(SRC, rel), 'utf8')
+    for (const forbidden of forbiddenLiterals) {
+      assert.ok(!text.includes(forbidden), `src/${rel} must not contain ${JSON.stringify(forbidden)}`)
+    }
+  }
+})
+
+function scanClientAdapterRuleImports() {
+  const entries = []
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(full)
+        continue
+      }
+      if (entry.name.endsWith('.ts') || entry.name.endsWith('.tsx')) {
+        entries.push(path.relative(SRC, full).split(path.sep).join('/'))
+      }
+    }
+  }
+  walk(path.join(SRC, 'client'))
+  walk(path.join(SRC, 'client-data'))
+  const indexImporters = []
+  const submoduleImporters = []
+  for (const file of entries) {
+    if (file.startsWith('client/adapter-rules/')) continue
+    const text = fs.readFileSync(path.join(SRC, file), 'utf8')
+    const specs = [
+      ...[...text.matchAll(/from\s+['"]([^'"]*adapter-rules(?:\/[^'"]*)?)['"]/g)].map((m) => m[1]),
+      ...[...text.matchAll(/import\(\s*['"]([^'"]*adapter-rules(?:\/[^'"]*)?)['"]\s*\)/g)].map((m) => m[1]),
+    ]
+    for (const spec of specs) {
+      if (/adapter-rules\/index(?:\.[jt]s)?$/.test(spec)) {
+        indexImporters.push(file)
+      } else {
+        submoduleImporters.push(`${file} -> ${spec}`)
+      }
+    }
+  }
+  return { indexImporters, submoduleImporters }
+}
+
+test('client adapter-rules pluggable: only src/client/index.tsx imports adapter-rules/index.ts and no core file imports submodules', () => {
+  const { indexImporters, submoduleImporters } = scanClientAdapterRuleImports()
+  assert.deepEqual(
+    indexImporters.filter((file) => file !== 'client/index.tsx'),
+    [],
+    `only src/client/index.tsx may import adapter-rules/index.ts — found: ${indexImporters.join(', ')}`,
+  )
+  assert.ok(indexImporters.includes('client/index.tsx'), 'src/client/index.tsx must wire CLIENT_ADAPTER_RULES')
+  assert.deepEqual(
+    submoduleImporters,
+    [],
+    `no file outside src/client/adapter-rules/ may import adapter-rule submodules — found: ${submoduleImporters.join(', ')}`,
+  )
+})
+
+test('client adapter-rules pluggable: empty adapterRules runs cleanly with core CSS only and no bridge stamps', async (t) => {
+  const { installRemoteApiFetch, setRemoteSessionProbeForTests } = await import(
+    '../src/client/remote-fetch.ts?' + Math.random()
+  )
+  const { installRemoteSessionGuard } = await import('../src/client/effects/remote-session.ts?' + Math.random())
+  const { REMOTE_SESSION_CSS } = await import('../src/client/styles/remote-session.css.ts')
+
+  const originalCalls = []
+  const fetchHost = {
+    location: { href: 'https://app.test/' },
+    fetch: async (input, init) => {
+      originalCalls.push({ input: String(input), init })
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+  }
+  setRemoteSessionProbeForTests(() => true)
+  const uninstallFetch = installRemoteApiFetch(fetchHost, { adapterRules: [] })
+  t.after(() => {
+    uninstallFetch()
+    setRemoteSessionProbeForTests(undefined)
+  })
+
+  await fetchHost.fetch('api/changes.summary?sessionId=zr~aaaa1111~s1&seq=1')
+  assert.equal(originalCalls.length, 1)
+  assert.equal(originalCalls[0].input, '/_dsh/zen-remote/client/http/changes.summary?sessionId=zr~aaaa1111~s1&seq=1')
+
+  const attrs = new Map()
+  const styleProps = new Map()
+  const appendedStyles = []
+  const root = {
+    setAttribute: (name, value) => { attrs.set(name, String(value)) },
+    getAttribute: (name) => attrs.get(name) ?? null,
+    removeAttribute: (name) => { attrs.delete(name) },
+    style: {
+      setProperty: (name, value) => { styleProps.set(name, String(value)) },
+      removeProperty: (name) => { styleProps.delete(name) },
+    },
+  }
+  const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const createdWs = []
+  class FakeWs extends EventTarget {
+    static CONNECTING = 0
+    static OPEN = 1
+    static CLOSING = 2
+    static CLOSED = 3
+    constructor(url) {
+      super()
+      createdWs.push(String(url))
+    }
+  }
+  globalThis.document = {
+    documentElement: root,
+    body: null,
+    head: {
+      appendChild: (tag) => { appendedStyles.push(tag) },
+    },
+    createElement: () => ({
+      dataset: {},
+      textContent: '',
+      remove() {
+        const idx = appendedStyles.indexOf(this)
+        if (idx >= 0) appendedStyles.splice(idx, 1)
+      },
+    }),
+    querySelectorAll: () => [],
+    visibilityState: 'visible',
+    addEventListener() {},
+    removeEventListener() {},
+  }
+  globalThis.window = {
+    WebSocket: FakeWs,
+    location: { href: 'https://app.test/' },
+  }
+  const effects = new Map()
+  const ctx = {
+    effect: (producer, label) => { effects.set(label, producer) },
+    get: () => undefined,
+    sessions: {
+      list: {
+        getSnapshot: () => ({ byId: { 'zr~aaaa1111~s1': { id: 'zr~aaaa1111~s1', retainedBy: { mainView: 1 } } } }),
+        subscribe: () => () => {},
+      },
+    },
+  }
+  installRemoteSessionGuard(ctx, [])
+  const disposes = []
+  for (const producer of effects.values()) disposes.push(producer())
+  t.after(() => {
+    for (const dispose of disposes) dispose()
+    if (prevDoc === undefined) delete globalThis.document
+    else Object.defineProperty(globalThis, 'document', prevDoc)
+    if (prevWin === undefined) delete globalThis.window
+    else Object.defineProperty(globalThis, 'window', prevWin)
+  })
+
+  assert.equal(appendedStyles.length, 1, 'only core REMOTE_SESSION_CSS is injected')
+  assert.equal(appendedStyles[0].textContent, REMOTE_SESSION_CSS)
+  assert.equal(attrs.get('data-zr-remote-session'), '1')
+  assert.deepEqual(
+    [...attrs.keys()].filter((k) => k.startsWith('data-zr-bridge-')),
+    [],
+    'no plugin bridge attributes stamped when adapterRules is empty',
+  )
+  assert.equal(styleProps.size, 0, 'no unbridged note CSS variables set')
+  assert.equal(globalThis.window.WebSocket, FakeWs, 'WebSocket is untouched when no wsMatchPath rules exist')
+})
+
+test('client adapter-rules pluggable: two concurrent mock adapters isolate stamps, notes, CSS, fetch blocks, and WS guards', async (t) => {
+  const { installRemoteApiFetch, setRemoteSessionProbeForTests } = await import(
+    '../src/client/remote-fetch.ts?' + Math.random()
+  )
+  const { installRemoteSessionGuard } = await import('../src/client/effects/remote-session.ts?' + Math.random())
+  const { bridgeStampAttribute, getRemoteStatusStore } = await import('../src/client-data/remote-status.ts')
+
+  const mockRuleAlpha = {
+    plugin: 'mock-alpha',
+    fetchBlockRules: [{
+      matchPath: (p) => p.startsWith('/alpha/local/'),
+      refusalBody: () => JSON.stringify({ ok: false, error: { code: 'alpha-blocked' } }),
+      status: 503,
+    }],
+    wsMatchPath: (p) => p.startsWith('/alpha/ws/'),
+    remoteSessionCss: 'html[data-zr-remote-session="1"] [data-alpha] { display: none; }',
+    unbridgedNote: {
+      cssVar: '--zr-alpha-note',
+      zh: 'alpha 未桥接',
+      en: 'alpha not bridged',
+    },
+  }
+  const mockRuleBeta = {
+    plugin: 'mock-beta',
+    fetchBlockRules: [{
+      matchPath: (p) => p.startsWith('/beta/local/'),
+      refusalBody: () => JSON.stringify({ ok: false, error: { code: 'beta-blocked' } }),
+      status: 503,
+    }],
+    wsMatchPath: (p) => p.startsWith('/beta/ws/'),
+    remoteSessionCss: 'html[data-zr-remote-session="1"] [data-beta] { display: none; }',
+    unbridgedNote: {
+      cssVar: '--zr-beta-note',
+      zh: 'beta 未桥接',
+      en: 'beta not bridged',
+    },
+  }
+
+  // 1) Fetch block rules from both adapters apply concurrently
+  const fetchCalls = []
+  const fetchHost = {
+    location: { href: 'https://app.test/' },
+    fetch: async (input) => {
+      fetchCalls.push(String(input))
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+  }
+  setRemoteSessionProbeForTests(() => true)
+  const uninstallFetch = installRemoteApiFetch(fetchHost, { adapterRules: [mockRuleAlpha, mockRuleBeta] })
+  t.after(() => {
+    uninstallFetch()
+    setRemoteSessionProbeForTests(undefined)
+  })
+  const alphaBlocked = await fetchHost.fetch('/alpha/local/data')
+  assert.equal(alphaBlocked.status, 503)
+  assert.equal((await alphaBlocked.json()).error.code, 'alpha-blocked')
+  const betaBlocked = await fetchHost.fetch('/beta/local/data')
+  assert.equal(betaBlocked.status, 503)
+  assert.equal((await betaBlocked.json()).error.code, 'beta-blocked')
+  assert.equal(fetchCalls.length, 0)
+
+  // 2) Session guard: stamps, notes, CSS, and independent WebSocket blocking
+  const attrs = new Map()
+  const styleProps = new Map()
+  const appendedStyles = []
+  const root = {
+    setAttribute: (name, value) => { attrs.set(name, String(value)) },
+    getAttribute: (name) => attrs.get(name) ?? null,
+    removeAttribute: (name) => { attrs.delete(name) },
+    style: {
+      setProperty: (name, value) => { styleProps.set(name, String(value)) },
+      removeProperty: (name) => { styleProps.delete(name) },
+    },
+  }
+  const constructedWs = []
+  class FakeWs extends EventTarget {
+    static CONNECTING = 0
+    static OPEN = 1
+    static CLOSING = 2
+    static CLOSED = 3
+    constructor(url) {
+      super()
+      this.url = String(url)
+      constructedWs.push(this.url)
+    }
+  }
+  const realFetch = globalThis.fetch
+  const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document')
+  const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  globalThis.document = {
+    documentElement: root,
+    body: null,
+    head: {
+      appendChild: (tag) => { appendedStyles.push(tag) },
+    },
+    createElement: () => ({
+      dataset: {},
+      textContent: '',
+      remove() {
+        const idx = appendedStyles.indexOf(this)
+        if (idx >= 0) appendedStyles.splice(idx, 1)
+      },
+    }),
+    querySelectorAll: () => [],
+    visibilityState: 'visible',
+    addEventListener() {},
+    removeEventListener() {},
+  }
+  globalThis.window = {
+    WebSocket: FakeWs,
+    location: { href: 'https://app.test/' },
+  }
+  // Server A bridges only mock-alpha; Server B bridges only mock-beta.
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => ({
+      state: 'online',
+      closed: {},
+      bridgedPlugins: ['mock-alpha'],
+      servers: {
+        aaaa1111: { state: 'online', bridgedPlugins: ['mock-alpha'] },
+        bbbb2222: { state: 'online', bridgedPlugins: ['mock-beta'] },
+      },
+    }),
+  })
+
+  const SESSION_A = 'zr~aaaa1111~s1'
+  const SESSION_B = 'zr~bbbb2222~s2'
+  const currentListeners = new Set()
+  const uiSession = {
+    current: {
+      value: { key: SESSION_A },
+      subscribe: (listener) => { currentListeners.add(listener); return () => { currentListeners.delete(listener) } },
+    },
+  }
+  const effects = new Map()
+  const ctx = {
+    effect: (producer, label) => { effects.set(label, producer) },
+    get: (name) => (name === 'uiSession' ? uiSession : undefined),
+    sessions: {
+      list: {
+        getSnapshot: () => ({
+          byId: {
+            [SESSION_A]: { retainedBy: { mainView: 1 } },
+            [SESSION_B]: { retainedBy: { mainView: 1 } },
+          },
+        }),
+        subscribe: () => () => {},
+      },
+    },
+  }
+  installRemoteSessionGuard(ctx, [mockRuleAlpha, mockRuleBeta])
+  const disposes = []
+  for (const producer of effects.values()) disposes.push(producer())
+  t.after(() => {
+    for (const dispose of disposes) dispose()
+    globalThis.fetch = realFetch
+    if (prevDoc === undefined) delete globalThis.document
+    else Object.defineProperty(globalThis, 'document', prevDoc)
+    if (prevWin === undefined) delete globalThis.window
+    else Object.defineProperty(globalThis, 'window', prevWin)
+  })
+
+  assert.equal(appendedStyles.length, 3, 'core CSS plus two adapter stylesheets are injected')
+  assert.ok(appendedStyles.some((s) => s.textContent === mockRuleAlpha.remoteSessionCss))
+  assert.ok(appendedStyles.some((s) => s.textContent === mockRuleBeta.remoteSessionCss))
+
+  await getRemoteStatusStore().refresh()
+  const alphaAttr = bridgeStampAttribute('mock-alpha')
+  const betaAttr = bridgeStampAttribute('mock-beta')
+
+  // On Server A: mock-alpha is bridged, mock-beta is unbridged.
+  assert.equal(attrs.get(alphaAttr), '1')
+  assert.equal(attrs.has(betaAttr), false)
+  assert.equal(styleProps.has('--zr-alpha-note'), false)
+  assert.equal(styleProps.has('--zr-beta-note'), true)
+
+  new globalThis.window.WebSocket(`wss://app.test/alpha/ws/watch?sessionId=${SESSION_A}`)
+  assert.equal(constructedWs.length, 1, 'bridged mock-alpha WS connects')
+  new globalThis.window.WebSocket(`wss://app.test/beta/ws/watch?sessionId=${SESSION_A}`)
+  assert.equal(constructedWs.length, 1, 'unbridged mock-beta WS is blocked')
+
+  // Switch to Server B: mock-alpha becomes unbridged, mock-beta becomes bridged.
+  uiSession.current.value = { key: SESSION_B }
+  for (const listener of currentListeners) listener()
+  assert.equal(attrs.has(alphaAttr), false)
+  assert.equal(attrs.get(betaAttr), '1')
+  assert.equal(styleProps.has('--zr-alpha-note'), true)
+  assert.equal(styleProps.has('--zr-beta-note'), false)
+
+  new globalThis.window.WebSocket(`wss://app.test/alpha/ws/watch?sessionId=${SESSION_B}`)
+  assert.equal(constructedWs.length, 1, 'unbridged mock-alpha WS on Server B is blocked')
+  new globalThis.window.WebSocket(`wss://app.test/beta/ws/watch?sessionId=${SESSION_B}`)
+  assert.equal(constructedWs.length, 2, 'bridged mock-beta WS on Server B connects')
+})
+
+test('client adapter-rules validation: rejects duplicate plugin, duplicate stamp, and duplicate note cssVar', async () => {
+  const { assertValidClientAdapterRules } = await import('../src/client/adapter-rules/index.ts')
+  assert.throws(
+    () => assertValidClientAdapterRules([{ plugin: 'dup-plugin' }, { plugin: 'dup-plugin' }]),
+    /duplicate plugin "dup-plugin"/,
+  )
+  assert.throws(
+    () => assertValidClientAdapterRules(
+      [{ plugin: 'alpha' }, { plugin: 'beta' }],
+      () => 'data-zr-bridge-same',
+    ),
+    /both stamp data-zr-bridge-same/,
+  )
+  assert.throws(
+    () => assertValidClientAdapterRules([
+      { plugin: 'alpha', unbridgedNote: { cssVar: '--zr-shared', messageKey: 'a' } },
+      { plugin: 'beta', unbridgedNote: { cssVar: '--zr-shared', messageKey: 'b' } },
+    ]),
+    /both write --zr-shared/,
+  )
+  assert.doesNotThrow(() => assertValidClientAdapterRules([
+    { plugin: 'dsh-better-sidebar', unbridgedNote: { cssVar: '--zr-plain', messageKey: 'a' } },
+    { plugin: '@dsh/better-sidebar', unbridgedNote: { cssVar: '--zr-scoped', messageKey: 'b' } },
+  ]))
+})
+
+test('client adapter-rules pluggable: scoped and unscoped plugins with colliding raw chars stay isolated in both orders', async (t) => {
+  const { installRemoteSessionGuard } = await import('../src/client/effects/remote-session.ts')
+  const { bridgeStampAttribute, getRemoteStatusStore } = await import('../src/client-data/remote-status.ts')
+
+  const plainRule = {
+    plugin: 'dsh-better-sidebar',
+    unbridgedNote: { cssVar: '--zr-plain-note', zh: '未桥接', en: 'Unbridged' },
+  }
+  const scopedRule = {
+    plugin: '@dsh/better-sidebar',
+    unbridgedNote: { cssVar: '--zr-scoped-note', zh: '作用域未桥接', en: 'Scoped unbridged' },
+  }
+  const plainAttr = bridgeStampAttribute(plainRule.plugin)
+  const scopedAttr = bridgeStampAttribute(scopedRule.plugin)
+  assert.notEqual(plainAttr, scopedAttr)
+
+  for (const order of [[plainRule, scopedRule], [scopedRule, plainRule]]) {
+    const attrs = new Map()
+    const styleProps = new Map()
+    const root = {
+      getAttribute: (k) => attrs.get(k) ?? null,
+      setAttribute: (k, v) => attrs.set(k, v),
+      removeAttribute: (k) => attrs.delete(k),
+      style: {
+        setProperty: (k, v) => styleProps.set(k, v),
+        removeProperty: (k) => styleProps.delete(k),
+      },
+    }
+    const realFetch = globalThis.fetch
+    const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document')
+    const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window')
+    globalThis.document = {
+      documentElement: root,
+      body: null,
+      head: { appendChild() {} },
+      createElement: () => ({ dataset: {}, textContent: '', remove() {} }),
+      querySelectorAll: () => [],
+      visibilityState: 'visible',
+      addEventListener() {},
+      removeEventListener() {},
+    }
+    globalThis.window = { WebSocket: class extends EventTarget {}, location: { href: 'https://app.test/' } }
+    globalThis.fetch = async () => ({
+      ok: true,
+      json: async () => ({
+        state: 'online',
+        closed: {},
+        bridgedPlugins: ['@dsh/better-sidebar'],
+        servers: { cccc3333: { state: 'online', bridgedPlugins: ['@dsh/better-sidebar'] } },
+      }),
+    })
+    const SESSION = 'zr~cccc3333~s1'
+    const uiSession = { current: { value: { key: SESSION }, subscribe: () => () => {} } }
+    const effects = new Map()
+    const ctx = {
+      effect: (producer, label) => { effects.set(label, producer) },
+      get: (name) => (name === 'uiSession' ? uiSession : undefined),
+      sessions: {
+        list: {
+          getSnapshot: () => ({ byId: { [SESSION]: { retainedBy: { mainView: 1 } } } }),
+          subscribe: () => () => {},
+        },
+      },
+    }
+    const disposes = []
+    try {
+      installRemoteSessionGuard(ctx, order)
+      for (const producer of effects.values()) disposes.push(producer())
+      await getRemoteStatusStore().refresh()
+      assert.equal(attrs.get(scopedAttr), '1', 'bridged scoped plugin receives its stamp')
+      assert.equal(attrs.has(plainAttr), false, 'unbridged unscoped plugin must NOT receive a stamp')
+      assert.equal(styleProps.has('--zr-scoped-note'), false)
+      assert.equal(styleProps.has('--zr-plain-note'), true)
+      assert.ok(typeof styleProps.get('--zr-plain-note') === 'string' && styleProps.get('--zr-plain-note').length > 0)
+    } finally {
+      for (const dispose of disposes) dispose()
+      globalThis.fetch = realFetch
+      if (prevDoc === undefined) delete globalThis.document
+      else Object.defineProperty(globalThis, 'document', prevDoc)
+      if (prevWin === undefined) delete globalThis.window
+      else Object.defineProperty(globalThis, 'window', prevWin)
+    }
   }
 })
 

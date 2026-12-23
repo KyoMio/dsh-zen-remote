@@ -21,7 +21,7 @@ function load() {
 }
 
 function loadCluesRule() {
-  return import('../src/client/adapter-rules/better-sidebar-clues.ts?' + Math.random())
+  return import('../src/client/adapter-rules/dsh-better-sidebar.ts?' + Math.random())
 }
 
 test('rewrite: the two exact /api routes with a virtual sessionId rewrite to the relay route', async () => {

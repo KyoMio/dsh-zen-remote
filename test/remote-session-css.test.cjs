@@ -13,6 +13,22 @@ const start = css.indexOf('export const REMOTE_SESSION_CSS = `')
 const sheet = css.slice(start)
 assert.ok(sheet.length > 0, 'the template literal must exist')
 
+const sidebarRuleSource = fs.readFileSync(
+  path.join(__dirname, '..', 'src', 'client', 'adapter-rules', 'dsh-better-sidebar.ts'),
+  'utf8',
+)
+const sidebarStart = sidebarRuleSource.indexOf('export const DSH_BETTER_SIDEBAR_REMOTE_SESSION_CSS = `')
+const sidebarSheet = sidebarRuleSource.slice(sidebarStart)
+assert.ok(sidebarSheet.length > 0, 'the dsh-better-sidebar adapter stylesheet must exist')
+
+test('adapter registry wires the sidebar stylesheet into CLIENT_ADAPTER_RULES at runtime', async () => {
+  const { CLIENT_ADAPTER_RULES } = await import('../src/client/adapter-rules/index.ts')
+  const { DSH_BETTER_SIDEBAR_REMOTE_SESSION_CSS } = await import('../src/client/adapter-rules/dsh-better-sidebar.ts')
+  const entry = CLIENT_ADAPTER_RULES.find((rule) => rule.plugin === 'dsh-better-sidebar')
+  assert.ok(entry !== undefined, 'dsh-better-sidebar rule must be registered in CLIENT_ADAPTER_RULES')
+  assert.equal(entry.remoteSessionCss, DSH_BETTER_SIDEBAR_REMOTE_SESSION_CSS)
+})
+
 /*
  * The model-menu group rules (T52) and the native-option rule (T52-fix) both
  * key on attributes the COMPONENTS themselves write, so their shape is worth
@@ -175,19 +191,19 @@ const T53_TARGETS = [
 test('PB-14: every T53 rule sits behind the bridge stamp and fires only while unbridged', () => {
   for (const target of T53_TARGETS) {
     assert.ok(
-      sheet.includes(`html[data-zr-remote-session="1"]:not([data-zr-bridge-dsh-better-sidebar="1"]) ${target}`),
+      sidebarSheet.includes(`html[data-zr-remote-session="1"]:not([data-zr-bridge-dsh-better-sidebar="1"]) ${target}`),
       `the ${target} rule must sit behind the bridge stamp`,
     )
   }
   assert.match(
-    sheet,
+    sidebarSheet,
     /html\[data-zr-remote-session="1"\]:not\(\[data-zr-bridge-dsh-better-sidebar="1"\]\) \{\s*--dsh-sidebar-height: 0px !important;/,
   )
   // The UNBRIDGED-ONLY shape must be the only shape: a bare
   // `html[data-zr-remote-session="1"] <T53 target>` rule would hide the
   // panels even when bridged. Every legacy occurrence has to carry the
   // :not gate.
-  const sheetWithoutGated = sheet.replaceAll(
+  const sheetWithoutGated = sidebarSheet.replaceAll(
     'html[data-zr-remote-session="1"]:not([data-zr-bridge-dsh-better-sidebar="1"])',
     'GATED',
   )
@@ -198,7 +214,7 @@ test('PB-14: every T53 rule sits behind the bridge stamp and fires only while un
     )
   }
   assert.equal(
-    sheet.includes('[data-sidebar-right-guide-entry="sidechat"]'),
+    sidebarSheet.includes('[data-sidebar-right-guide-entry="sidechat"]'),
     false,
     'sidechat is an official plugin in DSH 0.2.3-alpha.4 and must not be suppressed under remote-session',
   )
@@ -206,17 +222,17 @@ test('PB-14: every T53 rule sits behind the bridge stamp and fires only while un
 
 test('PB-14: the unbridged tab body spends the note variable as its ::before', () => {
   assert.match(
-    sheet,
+    sidebarSheet,
     /html\[data-zr-remote-session="1"\]:not\(\[data-zr-bridge-dsh-better-sidebar="1"\]\) \[data-dsh-native-tab-host\] > \* \{\s*display: none !important;/,
   )
   assert.match(
-    sheet,
+    sidebarSheet,
     /html\[data-zr-remote-session="1"\]:not\(\[data-zr-bridge-dsh-better-sidebar="1"\]\) \[data-dsh-native-tab-host\]::before \{\s*content: var\(--zr-bridge-note\);/,
   )
   // Unset variable (the effect not running) must render NOTHING: the
   // content declaration is the only source of the ::before.
   assert.ok(
-    !/content:\s*["'].*better-sidebar[^"']*["']/.test(sheet),
+    !/content:\s*["'].*better-sidebar[^"']*["']/.test(sidebarSheet),
     'the note copy must live in the effect (per-locale), never inline in the sheet',
   )
 })
@@ -241,7 +257,7 @@ test('PB-27 / BS34-4: every clue rule keys on the remote-session attribute ALONE
   ]
   for (const target of CLUE_TARGETS) {
     assert.ok(
-      sheet.includes(`html[data-zr-remote-session="1"] ${target}`),
+      sidebarSheet.includes(`html[data-zr-remote-session="1"] ${target}`),
       `the ${target} rule keys on the remote-session attribute`,
     )
     // The whole point of finding 4's fix: unlike the T53 surfaces, the clue
@@ -249,38 +265,38 @@ test('PB-27 / BS34-4: every clue rule keys on the remote-session attribute ALONE
     // local machine's either way. No clue selector may carry the bridge
     // stamp's :not() gate.
     assert.ok(
-      !sheet.includes(`html[data-zr-remote-session="1"]:not([data-zr-bridge-dsh-better-sidebar="1"]) ${target}`),
+      !sidebarSheet.includes(`html[data-zr-remote-session="1"]:not([data-zr-bridge-dsh-better-sidebar="1"]) ${target}`),
       `the ${target} rule must not be gated on the bridge stamp`,
     )
   }
   // Never match a bare [data-floating-window] without :has(...) — non-clue
   // floating windows must stay visible when bridged.
   assert.ok(
-    !/html\[data-zr-remote-session="1"\] \[data-floating-window\](?!:has\()/.test(sheet),
+    !/html\[data-zr-remote-session="1"\] \[data-floating-window\](?!:has\()/.test(sidebarSheet),
     'must not hide bare [data-floating-window] without :has(...)',
   )
   // Each target hides, none styles.
   for (const target of ['[data-clue-tab]', '[data-sidebar-right-guide-entry="clues"]', '[data-dsh-better-sidebar-clue-notice]']) {
-    const ruleIndex = sheet.indexOf(`html[data-zr-remote-session="1"] ${target} {`)
+    const ruleIndex = sidebarSheet.indexOf(`html[data-zr-remote-session="1"] ${target} {`)
     assert.ok(ruleIndex >= 0, `${target} has a rule`)
-    assert.ok(sheet.slice(ruleIndex, ruleIndex + 200).includes('display: none !important'), `${target} hides`)
+    assert.ok(sidebarSheet.slice(ruleIndex, ruleIndex + 200).includes('display: none !important'), `${target} hides`)
   }
-  const windowRuleIndex = sheet.indexOf(`html[data-zr-remote-session="1"] [data-floating-window]:has(${CLUE_WINDOW_MARKERS[0]})`)
+  const windowRuleIndex = sidebarSheet.indexOf(`html[data-zr-remote-session="1"] [data-floating-window]:has(${CLUE_WINDOW_MARKERS[0]})`)
   assert.ok(windowRuleIndex >= 0, 'clue floating-window rule exists')
-  const windowRuleEnd = sheet.indexOf('}', windowRuleIndex)
+  const windowRuleEnd = sidebarSheet.indexOf('}', windowRuleIndex)
   assert.ok(windowRuleEnd > windowRuleIndex)
-  assert.ok(sheet.slice(windowRuleIndex, windowRuleEnd + 1).includes('display: none !important'), 'clue floating-window block hides')
+  assert.ok(sidebarSheet.slice(windowRuleIndex, windowRuleEnd + 1).includes('display: none !important'), 'clue floating-window block hides')
   // The chip rule discriminates on the clues glyph suffix — it must not be
   // the broad _chipIcon one (that would hide the bridged files/changes/tasks
   // chips too).
   assert.match(
-    sheet,
+    sidebarSheet,
     /html\[data-zr-remote-session="1"\] \[data-dockkit-tab\]:has\(\[class\$="_clues"\]\) \{\s*display: none !important;/,
   )
   // The chip suffix is the plural clues glyph's — never the singular or a
   // contains-match that could catch an unrelated class.
-  assert.ok(!sheet.includes('[class*="_clues"]'), 'no contains-match on the clues glyph class')
-  assert.ok(!sheet.includes('[class$="_clue"]'), 'no singular clue suffix')
+  assert.ok(!sidebarSheet.includes('[class*="_clues"]'), 'no contains-match on the clues glyph class')
+  assert.ok(!sidebarSheet.includes('[class$="_clue"]'), 'no singular clue suffix')
 })
 
 test('via-gateway marker hides host open targets, the settings document action, and marked context-menu items', () => {

@@ -195,6 +195,29 @@ test('② only lan-gate.mjs may reference the lan-gate-server module', () => {
 // verbatim whitespace-normalized selectors grouped per sheet.
 // ---------------------------------------------------------------------------
 
+// Two adapter rules sharing a plugin name must BOTH reach the scan. The sheet
+// map used to be keyed by `rule.plugin`, so the second stylesheet overwrote the
+// first and any violation inside the shadowed one was never inspected. Every
+// sheet now carries its registry index in the key, and a duplicate plugin name
+// fails the gate before the scan: one plugin name owns one rule slot (see
+// assertValidClientAdapterRules in src/client/adapter-rules/index.ts).
+function adapterStyleSheets(rules) {
+  const sheets = []
+  const duplicatePlugins = []
+  const seen = new Set()
+  for (const [index, rule] of rules.entries()) {
+    const plugin = typeof rule?.plugin === 'string' ? rule.plugin : ''
+    if (plugin !== '') {
+      if (seen.has(plugin)) duplicatePlugins.push(plugin)
+      seen.add(plugin)
+    }
+    const cssText = rule?.remoteSessionCss
+    if (typeof cssText !== 'string' || cssText === '') continue
+    sheets.push([`adapter-rule[${index}]:${plugin}`, cssText])
+  }
+  return { sheets, duplicatePlugins }
+}
+
 // Evaluate the styles half of the SHIPPED bundle instead of guessing what
 // source templates compose to: lib/client.js is what the browser actually
 // runs, so a scan over its evaluated strings cannot drift from runtime
@@ -234,6 +257,21 @@ function evaluateClientBundle() {
     for (const [name, value] of Object.entries(exports_)) {
       if (typeof value === 'string') styles.set(`${key}#${name}`, value)
     }
+  }
+  // Client adapter rules ship their own remote-session stylesheets as
+  // `remoteSessionCss` strings instead of `client/styles/*.css.js` modules —
+  // collect them into the scanned set so check ③ gates every adapter sheet.
+  const adapterRulesKey = 'client/adapter-rules/index.js'
+  const adapterRules = localRequire(adapterRulesKey).CLIENT_ADAPTER_RULES
+  assert.ok(Array.isArray(adapterRules), `adapter-rules registry failed to evaluate (${adapterRulesKey}) — the bundle shape changed`)
+  const { sheets, duplicatePlugins } = adapterStyleSheets(adapterRules)
+  assert.deepEqual(
+    duplicatePlugins,
+    [],
+    `客户端适配器注册表出现重复的 plugin 名（${duplicatePlugins[0] ?? ''}）：两条规则抢同一个桥接戳与备注变量，样式表也无法逐条扫描。请在 src/client/adapter-rules/ 合并或改名。`,
+  )
+  for (const [key, cssText] of sheets) {
+    styles.set(`${adapterRulesKey}#remoteSessionCss:${key}`, cssText)
   }
   assert.ok(styles.size >= 5, `styles modules failed to evaluate (${styles.size}) — the sandbox or the bundle shape broke`)
   return styles
@@ -320,9 +358,13 @@ function* cssRules(css) {
   }
 }
 
-// Option 2 selector depth predicate: flags a selector when EITHER:
-//   (1) any :has(...) argument contains a non-leading `>` or >= 2 `>` inside :has(...), OR
-//   (2) the selector contains >= 2 child combinators `>` in total (ignoring quoted `>`).
+// Option 2 selector depth predicate: flags a selector when ANY of:
+//   (1) a :has(...) opens while another :has(...) is still open — nested
+//       :has() like `a:has(b:has(c))` or `a:has(:is(b:has(c)))` is a second
+//       structural guess stacked on the first, not one predicate. Sibling
+//       :has() (`a:has(b):has(c)`) is fine: the first frame closes first.
+//   (2) any :has(...) argument contains a non-leading `>` or >= 2 `>` inside :has(...), OR
+//   (3) the selector contains >= 2 child combinators `>` in total (ignoring quoted `>`).
 // Benign 1-level direct-child predicates like `:has(> svg)` are allowed.
 function isDeepChainOrHas(sel) {
   let quote = null
@@ -342,6 +384,11 @@ function isDeepChainOrHas(sel) {
       continue
     }
     if (sel.slice(i, i + 5).toLowerCase() === ':has(') {
+      // An enclosing :has() frame means this one nests inside it — the depth
+      // guess then holds for TWO host wrappings at once. Register such a
+      // selector in test/css-depth-allowlist.json (with the structural reason)
+      // or drop it for a JS ancestor walk (foldsWholeRows).
+      if (hasStack.length > 0) return true
       for (const frame of hasStack) frame.atArgStart = false
       parenDepth += 1
       hasStack.push({ depth: parenDepth, atArgStart: true, childCount: 0, nonLeadingChild: false })
@@ -382,13 +429,14 @@ function isDeepChainOrHas(sel) {
   return childCount >= 2
 }
 
-test('③ no unjustified deep child-combinator chains or nested :has() depth guesses (artifact-level)', () => {
-  const allowlistDoc = JSON.parse(fs.readFileSync(path.join(root, 'test', 'css-depth-allowlist.json'), 'utf8'))
-  const styles = evaluateClientBundle()
+// Scan a `where -> css` map for selector-depth violations. Split out of the
+// gate so a negative fixture can feed it stylesheets the shipped bundle must
+// never contain and prove they are caught.
+function collectDepthViolations(styles, allowlistDoc) {
   const offenders = []
   const matchedBySheet = new Map()
   for (const [where, css] of styles) {
-    const approved = new Set((allowlistDoc.sheets[where]?.selectors ?? []).map((x) => x.replace(/\s+/g, ' ').trim()))
+    const approved = new Set((allowlistDoc.sheets?.[where]?.selectors ?? []).map((x) => x.replace(/\s+/g, ' ').trim()))
     const matched = new Set()
     matchedBySheet.set(where, matched)
     for (const rule of cssRules(css)) {
@@ -403,6 +451,13 @@ test('③ no unjustified deep child-combinator chains or nested :has() depth gue
       }
     }
   }
+  return { offenders, matchedBySheet }
+}
+
+test('③ no unjustified deep child-combinator chains or nested :has() depth guesses (artifact-level)', () => {
+  const allowlistDoc = JSON.parse(fs.readFileSync(path.join(root, 'test', 'css-depth-allowlist.json'), 'utf8'))
+  const styles = evaluateClientBundle()
+  const { offenders, matchedBySheet } = collectDepthViolations(styles, allowlistDoc)
   assert.deepEqual(
     offenders,
     [],
@@ -433,6 +488,55 @@ test('③ no unjustified deep child-combinator chains or nested :has() depth gue
     [],
     `test/css-depth-allowlist.json 存在已失效的豁免条目（目标选择器或样式表已不在 lib/client.js 中）。请从 test/css-depth-allowlist.json 删除这些过时条目：${stale[0] ?? ''}`,
   )
+})
+
+test('③ nested :has() is rejected, sibling :has() passes, and duplicate plugin sheets cannot hide CSS', () => {
+  // Nested structural guesses: a :has() that opens inside another :has()
+  // argument (directly, or through :is()/:not()) is the same depth assumption
+  // twice over. Sibling :has() closes its frame first, so it stays legal.
+  assert.equal(isDeepChainOrHas('a:has(b:has(c))'), true, 'a:has(b:has(c)) must be rejected')
+  assert.equal(isDeepChainOrHas('a:has(:is(b:has(c)))'), true, 'a:has(:is(b:has(c))) must be rejected')
+  assert.equal(isDeepChainOrHas('a:has(b):not(:has(c))'), false, 'a:has(b):not(:has(c)) is siblings, not nesting')
+  assert.equal(isDeepChainOrHas('a:has(b):has(c)'), false, 'a:has(b):has(c) must pass')
+  assert.equal(isDeepChainOrHas('a:has(> svg)'), false, 'a single leading-child predicate still passes')
+  assert.equal(isDeepChainOrHas('a:not(:has(b))'), false, 'a :has() inside :not() with no outer :has() passes')
+
+  // The nested selector admits no escape through the scanner itself: reachable
+  // through the same collection the gate runs, unregistered.
+  const nested = 'html[data-zr-remote-session="1"] [data-x] a:has(b:has(c)) { display: none; }'
+  const plain = 'html[data-zr-remote-session="1"] [data-y] { display: none; }'
+  const flagged = collectDepthViolations(new Map([['fixture#nested', nested]]), { sheets: {} })
+  assert.equal(flagged.offenders.length, 1, 'the nested :has() fixture is an offender')
+  assert.match(flagged.offenders[0], /:has\(b:has\(c\)\)/)
+
+  // A registered selector stays exempt — the allowlist path is unchanged.
+  const exempt = collectDepthViolations(new Map([['fixture#nested', nested]]), {
+    sheets: { 'fixture#nested': { selectors: ['html[data-zr-remote-session="1"] [data-x] a:has(b:has(c))'] } },
+  })
+  assert.deepEqual(exempt.offenders, [])
+
+  // Two adapter rules sharing one plugin name: the second stylesheet must not
+  // overwrite the first in the sheet map (it did while the key was
+  // `rule.plugin`, which hid violations in the shadowed sheet). The bad sheet
+  // is registered FIRST here on purpose: an index-free key would replace it
+  // with the clean second sheet and the scan would come back empty.
+  const { sheets, duplicatePlugins } = adapterStyleSheets([
+    { plugin: 'dup-plugin', remoteSessionCss: nested },
+    { plugin: 'dup-plugin', remoteSessionCss: plain },
+  ])
+  assert.deepEqual(duplicatePlugins, ['dup-plugin'], 'the duplicate plugin name fails the gate outright')
+  assert.equal(sheets.length, 2, 'both stylesheets reach the scan')
+  assert.equal(new Set(sheets.map(([key]) => key)).size, 2, 'each stylesheet keeps a key of its own')
+  const sheetMap = new Map(sheets.map(([key, cssText]) => [`adapter#${key}`, cssText]))
+  const scanned = collectDepthViolations(sheetMap, { sheets: {} })
+  assert.equal(scanned.offenders.length, 1, 'the shadowable first sheet is scanned, not overwritten')
+  assert.ok(scanned.offenders[0].startsWith('adapter#adapter-rule[0]:dup-plugin'), `the offender is the first registered sheet, got ${scanned.offenders[0]}`)
+  assert.match(scanned.offenders[0], /:has\(b:has\(c\)\)/)
+  // The overwrite this fix prevents, spelled out: a plugin-keyed map keeps only
+  // the LAST sheet, so the offending first one vanishes without a trace.
+  const collapsed = new Map([['adapter#dup-plugin', nested], ['adapter#dup-plugin', plain]])
+  assert.equal(collapsed.size, 1, 'a plugin-keyed map keeps only the last sheet')
+  assert.deepEqual(collectDepthViolations(collapsed, { sheets: {} }).offenders, [], 'which is how a violation stayed hidden')
 })
 
 // A phase can contain both the navigation bar and a question card. Catch

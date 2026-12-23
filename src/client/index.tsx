@@ -50,7 +50,7 @@ import { isPwaGatewayContext } from './pwa-install-guide.ts'
 import { mountRemoteDropGuard } from './effects/remote-drop.ts'
 import { mountRemoteGroupExpansionKeeper } from './remote-group-expansion.ts'
 import { installRemoteApiFetch } from './remote-fetch.ts'
-import { BETTER_SIDEBAR_CLUES_RULE } from './adapter-rules/better-sidebar-clues.ts'
+import { CLIENT_ADAPTER_RULES } from './adapter-rules/index.ts'
 import { installRemoteSessionGuard } from './effects/remote-session.ts'
 import { installModelGroupSide } from './effects/model-group-side.ts'
 import { installRemoteWorkspaceVisibility } from './effects/remote-workspace-visibility.ts'
@@ -342,7 +342,7 @@ export function apply(ctx: ClientContext): void {
     let disposed = false
     let canAnnotateLocalPanel = false
     const uninstall = installRemoteApiFetch(window, {
-      blockRules: [BETTER_SIDEBAR_CLUES_RULE],
+      adapterRules: CLIENT_ADAPTER_RULES,
       shouldAnnotateLocal: () => canAnnotateLocalPanel,
     })
     void probeClientConfigRole().then((role) => {
@@ -355,7 +355,7 @@ export function apply(ctx: ClientContext): void {
       uninstall()
     }
   }, 'dsh-zen-remote: remote api fetch')
-  installRemoteSessionGuard(ctx)
+  installRemoteSessionGuard(ctx, CLIENT_ADAPTER_RULES)
   // T74 模型选单分组按会话归属显示：0.2.0 的 MenuGroup 的 aria-labelledby 只剩
   // useId（分组 id 不再出现在标记里），旧的 zr~ 前缀选择器失效——改为 effect 给
   // 分组打 data-zr-group 标（分类依据是虚拟分组名开头的不可见标记，见
@@ -578,7 +578,7 @@ export function apply(ctx: ClientContext): void {
   }, MobileHeaderActions))
 
   // Session-info entry (placeholder — S4 owns the sheet) + workbench entry
-  // (dsh-better-sidebar, see MobileSessionHeader.tsx for the trigger).
+  // (see MobileSessionHeader.tsx for the trigger).
   ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
     name: 'conversation.session.header.utilities',
     id: 'mobile-header-utilities',

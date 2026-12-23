@@ -914,7 +914,7 @@ test('Unit 1B: confirmed-unbridged remote /sidebar/ws/* circuit-breaker skips ne
   const { shouldBlockRemoteWebSocket, installRemoteWebSocketGuard } = await import(
     '../src/client/remote-fetch.ts?' + Math.random()
   )
-  const { isSidebarWsPath } = await import('../src/client/adapter-rules/better-sidebar-clues.ts')
+  const { isSidebarWsPath } = await import('../src/client/adapter-rules/dsh-better-sidebar.ts')
   const baseHref = 'https://dsh.test/'
 
   assert.equal(

@@ -249,7 +249,7 @@ export const dshBetterSidebarAdapter: BridgeAdapter = {
         // across a session switch — so this hook can misjudge in BOTH
         // directions during the overlap. That is why the primary gate moved
         // to the browser: the clue entries are hidden and every clue fetch
-        // is blocked inside the page (remote-session.css.ts / remote-fetch.ts)
+        // is blocked inside the page (client/adapter-rules/dsh-better-sidebar.ts / remote-fetch.ts)
         // off the SAME html attribute the panels render from, with zero lag
         // in either direction. This hook stays as belt-and-braces for clue
         // calls no entry point can account for (a foreign automation, a
