@@ -104,7 +104,7 @@ export function egressTagForIp(raw: string | null | undefined): string | null {
 
 export interface RelayEdgeOptions {
   relayId: string;
-  authority: string;
+  authority: string | ((boundPort: number) => string | Promise<string>);
   credential: string;
   host: string;
   port: number;
@@ -132,13 +132,22 @@ function json(ws: WebSocket, data: object): void {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
 }
 
-export async function startRelayEdge(options: RelayEdgeOptions) {
-  const authority = new URL(options.authority);
-  const localAuthority = ['127.0.0.1', '[::1]', 'localhost'].includes(authority.hostname);
-  if (authority.origin !== options.authority || (authority.protocol !== 'https:' && !(localAuthority && authority.protocol === 'http:')) ||
-      !RELAY_ID_PATTERN.test(options.relayId) || !/^[A-Za-z0-9_-]{43,96}$/.test(options.credential)) {
+function parseAuthorityUrl(raw: string): URL {
+  const url = new URL(raw);
+  const localAuthority = ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname);
+  if (url.origin !== raw || (url.protocol !== 'https:' && !(localAuthority && url.protocol === 'http:'))) {
     throw new Error('invalid relay edge configuration');
   }
+  return url;
+}
+
+export async function startRelayEdge(options: RelayEdgeOptions) {
+  if (!RELAY_ID_PATTERN.test(options.relayId) || !/^[A-Za-z0-9_-]{43,96}$/.test(options.credential)) {
+    throw new Error('invalid relay edge configuration');
+  }
+  let authority: URL | undefined = typeof options.authority === 'string'
+    ? parseAuthorityUrl(options.authority)
+    : undefined;
   const now = options.now ?? Date.now;
   const keys = new Map<string, KeyObject>();
   const members = new Map<string, RelayAdmission>();
@@ -153,6 +162,7 @@ export async function startRelayEdge(options: RelayEdgeOptions) {
   let heartbeat: Promise<void> | undefined;
   const background = new AbortController();
   const call = async <T>(action: string, body: object): Promise<T> => {
+    if (authority === undefined) throw new Error('relay edge authority not initialized');
     const result = await fetch(new URL(`/api/v1/relay-control/${options.relayId}/${action}`, authority), {
       method: 'POST',
       headers: { authorization: `Bearer ${options.credential}`, 'content-type': 'application/json' },
@@ -371,10 +381,20 @@ export async function startRelayEdge(options: RelayEdgeOptions) {
       server.once('error', reject);
       server.listen(options.port, options.host, () => { server.off('error', reject); resolve(); });
     });
+    if (typeof options.authority === 'function') {
+      const address = server.address();
+      if (address === null || typeof address === 'string') {
+        throw new Error('relay edge failed to resolve listening port');
+      }
+      authority = parseAuthorityUrl(await options.authority(address.port));
+    }
   } catch (error) {
     await stun?.close().catch(() => {});
     await meter.close().catch(() => {});
     wss.close();
+    if (server.listening) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
     throw error;
   }
   await refresh();

@@ -29,7 +29,6 @@ import {
   TENANT_HASH,
   getTestTlsPair,
   makeTmpDir,
-  reserveUdpPort,
 } from './helpers/fixtures.mjs';
 
 const DATA_ROOT = makeTmpDir('zr-full-server-data-');
@@ -54,7 +53,7 @@ function makeDataDir() {
 function makeConfig(overrides = {}) {
   return {
     port: 0,
-    udpAltPort: 0, // 默认关辅助口；UDP 用例自行覆盖为预留端口
+    udpAltPort: 0, // 默认关辅助口；UDP 用例通过 options.ephemeralUdpAltPort 交由内核分配
     publicUrl: undefined,
     dataDir: makeDataDir(),
     databaseUrl: undefined,
@@ -68,8 +67,8 @@ function makeConfig(overrides = {}) {
   };
 }
 
-async function startTestGateway(configOverrides = {}) {
-  const gw = await startGateway(makeConfig(configOverrides));
+async function startTestGateway(configOverrides = {}, options = {}) {
+  const gw = await startGateway(makeConfig(configOverrides), options);
   return gw;
 }
 
@@ -540,11 +539,14 @@ describe('完整实例：API + WS + UDP 同进程协同', () => {
   });
 
   test('UDP 双端口探测应答，NAT 分类进拓扑', async () => {
-    const altPort = await reserveUdpPort();
-    const gw = await startTestGateway({ udpAltPort: altPort });
+    const gw = await startTestGateway({}, { ephemeralUdpAltPort: true });
     try {
-      assert.equal(gw.udpPorts.altPort, altPort);
+      assert.ok(
+        Number.isInteger(gw.udpPorts.altPort) && gw.udpPorts.altPort >= 1 && gw.udpPorts.altPort <= 65535,
+        `显式临时辅助口应返回有效内核分配端口，实际 ${gw.udpPorts.altPort}`,
+      );
       assert.notEqual(gw.udpPorts.primaryPort, 0);
+      assert.notEqual(gw.udpPorts.altPort, gw.udpPorts.primaryPort);
 
       const cookie = await login(gw.base, ADMIN_EMAIL, ADMIN_PASSWORD);
       const created = await api(gw.base, 'POST', '/api/v1/networks', { body: { name: 'net-udp', admissionMode: 'key', inviteMaxUses: 10 }, cookie });
@@ -647,11 +649,14 @@ describe('welcome 公布真实 UDP STUN 端口', () => {
     }
   });
 
-  test('自定义辅助端口：welcome.stun 携带主/辅两个实际绑定端口', async () => {
-    const altPort = await reserveUdpPort();
-    const gw = await startTestGateway({ udpAltPort: altPort });
+  test('显式临时辅助端口：welcome.stun 携带主/辅两个实际绑定端口', async () => {
+    const gw = await startTestGateway({}, { ephemeralUdpAltPort: true });
     try {
-      assert.equal(gw.udpPorts.altPort, altPort);
+      const altPort = gw.udpPorts.altPort;
+      assert.ok(
+        Number.isInteger(altPort) && altPort >= 1 && altPort <= 65535,
+        `实际绑定辅助端口应为有效整数，收到 ${altPort}`,
+      );
 
       const cookie = await login(gw.base, ADMIN_EMAIL, ADMIN_PASSWORD);
       const created = await api(gw.base, 'POST', '/api/v1/networks', { body: { name: 'net-stun-alt', admissionMode: 'key', inviteMaxUses: 10 }, cookie });
@@ -767,8 +772,7 @@ describe('UDP 启动窗口：回调安全与端口就绪时序', () => {
 
 describe('无泄漏关停', () => {
   test('close() 后 HTTP 拒连、UDP 静默，重复 close 幂等', async () => {
-    const altPort = await reserveUdpPort();
-    const gw = await startTestGateway({ udpAltPort: altPort });
+    const gw = await startTestGateway({}, { ephemeralUdpAltPort: true });
 
     const alive = await fetch(gw.base + '/');
     assert.equal(alive.status, 200);
@@ -794,7 +798,7 @@ describe('无泄漏关停', () => {
   });
 
   test('close() 归还全部资源：store、hub、udp、server 逐层收尾不悬挂', async () => {
-    const gw = await startTestGateway({ udpAltPort: await reserveUdpPort() });
+    const gw = await startTestGateway({}, { ephemeralUdpAltPort: true });
     const startedAt = Date.now();
     await gw.close();
     const elapsed = Date.now() - startedAt;

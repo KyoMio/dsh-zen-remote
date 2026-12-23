@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import dgram from 'node:dgram';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 
 import { hashPassword } from '../../dist/master-key.js';
 
@@ -74,23 +74,9 @@ export function getTestTlsPair() {
   }
 }
 
-export async function reserveUdpPort() {
-  const sock = dgram.createSocket('udp4');
-  await new Promise((resolve, reject) => {
-    sock.once('error', reject);
-    sock.bind(0, '127.0.0.1', () => {
-      sock.removeAllListeners('error');
-      resolve();
-    });
-  });
-  const port = sock.address().port;
-  await new Promise((resolve) => sock.close(() => resolve()));
-  return port;
-}
-
 export async function waitFor(predicate, label = 'condition', timeoutMs = 5000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
     if (await predicate()) return;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }

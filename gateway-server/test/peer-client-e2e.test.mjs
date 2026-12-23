@@ -4,7 +4,6 @@ import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
-import netServer from 'node:net';
 import path from 'node:path';
 
 import { createPeerEngine } from '../../lib/peer/engine.js';
@@ -21,7 +20,6 @@ import {
   ADMIN_EMAIL,
   ADMIN_PASSWORD,
   makeTmpDir,
-  reserveUdpPort,
   seedSession,
   waitFor,
 } from './helpers/fixtures.mjs';
@@ -428,30 +426,33 @@ test('PeerEngine routes through its peer’s edge and falls back without remount
   const network = await createNetwork(gw);
   await gw.close();
 
-  const socket = netServer.createServer().listen(0, '127.0.0.1');
-  await once(socket, 'listening');
-  const edgePort = socket.address().port;
-  await new Promise((resolve) => socket.close(resolve));
   const signingKeyFile = path.join(dir, 'relay.pem');
   const relayAuthorityFile = path.join(dir, 'relay.json');
   const credential = randomBytes(32).toString('base64url');
   fs.writeFileSync(signingKeyFile, generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
-  fs.writeFileSync(relayAuthorityFile, JSON.stringify({
-    signingKeyFile,
-    networks: [network.id],
-    relays: [{ relayId: 'edge-a', origin: `http://127.0.0.1:${edgePort}`, credential }],
-  }), { mode: 0o600 });
-  gw = await startGateway({ ...config, relayAuthorityFile });
-  gw.adminCookie = (await seedSession(gw.store, { email: ADMIN_EMAIL, role: 'admin' })).cookie;
   const settled = [];
-  const settle = gw.store.settleRelayBatch.bind(gw.store);
-  gw.store.settleRelayBatch = async (batch) => {
-    const result = await settle(batch);
-    settled.push(result);
-    return result;
-  };
   edge = await startRelayEdge({
-    relayId: 'edge-a', authority: gw.base, credential, host: '127.0.0.1', port: edgePort, journalPath: path.join(dir, 'edge.sqlite'),
+    relayId: 'edge-a',
+    authority: async (edgePort) => {
+      fs.writeFileSync(relayAuthorityFile, JSON.stringify({
+        signingKeyFile,
+        networks: [network.id],
+        relays: [{ relayId: 'edge-a', origin: `http://127.0.0.1:${edgePort}`, credential }],
+      }), { mode: 0o600 });
+      gw = await startGateway({ ...config, relayAuthorityFile });
+      gw.adminCookie = (await seedSession(gw.store, { email: ADMIN_EMAIL, role: 'admin' })).cookie;
+      const settle = gw.store.settleRelayBatch.bind(gw.store);
+      gw.store.settleRelayBatch = async (batch) => {
+        const result = await settle(batch);
+        settled.push(result);
+        return result;
+      };
+      return gw.base;
+    },
+    credential,
+    host: '127.0.0.1',
+    port: 0,
+    journalPath: path.join(dir, 'edge.sqlite'),
   });
   const A = await startNode(t, gw, { name: 'edge-a-device', firewall: true, shared: ['s-edge'] });
   const B = await startNode(t, gw, { name: 'edge-b-device', firewall: true });
@@ -503,7 +504,6 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
 
   before(async () => {
     gwDataDir = makeTmpDir('zr-peer-e2e-gw-');
-    const altPort = await reserveUdpPort();
     gw = await startGateway(
       {
         ...resolveGatewayConfig({
@@ -515,11 +515,11 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
           ZR_GATEWAY_MAX_NETWORKS_PER_USER: '50',
           ZR_GATEWAY_DEFAULT_MAX_PEERS: '8',
           ZR_GATEWAY_RELAY_RATE_KBPS: '4096',
-          ZR_GATEWAY_UDP_ALT_PORT: String(altPort),
+          ZR_GATEWAY_UDP_ALT_PORT: '0',
         }),
         port: 0,
       },
-      { closeBudgetMs: 450, abortStepBudgetMs: 180 },
+      { closeBudgetMs: 450, abortStepBudgetMs: 180, ephemeralUdpAltPort: true },
     );
     const adminSession = await seedSession(gw.store, { email: ADMIN_EMAIL, role: 'admin' });
     gw.adminCookie = adminSession.cookie;
