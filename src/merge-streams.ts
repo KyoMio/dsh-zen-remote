@@ -200,8 +200,8 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
   const remoteArchivedVirtual = (): string[] => remoteArchived.map(virtualize)
   const remotePinnedVirtual = (): string[] => remotePinned.map(virtualize)
 
-  function learnSessions(record: Record<string, unknown>, workspaceId: string): void {
-    if (!Array.isArray(record.sessionIds)) return
+  function learnSessions(record: Record<string, unknown>, workspaceId: string): boolean {
+    if (!Array.isArray(record.sessionIds)) return false
     let learned = false
     for (const id of record.sessionIds) {
       if (typeof id === 'string') {
@@ -209,24 +209,22 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
         learned = true
       }
     }
-    // PB-25b: the inventory grew — re-report the full set (replace-style;
-    // see onKnownSessions). Once per record with string ids, never per id.
-    if (learned) reportKnownSessions()
+    return learned
   }
 
-  /** Drop the ids whose last home was this workspace — tombstones die with
-   * their group (a server remove / a workspace diffed away; a session that
-   * moved on lives under its NEW home and survives this). */
-  function forgetWorkspace(workspaceId: string): void {
+  /** Forget only sessions whose last home disappeared. A session that
+   * moved to another workspace in the same baseline survives. */
+  function forgetWorkspaces(removed: ReadonlySet<string>): boolean {
+    if (removed.size === 0) return false
     let forgot = false
     for (const [id, home] of sessionHome) {
-      if (home === workspaceId) {
+      if (removed.has(home)) {
         sessionHome.delete(id)
         closedAt.delete(id)
         forgot = true
       }
     }
-    if (forgot) reportKnownSessions()
+    return forgot
   }
 
   function reportKnownSessions(): void {
@@ -238,13 +236,13 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
    * back. The grace window is judged from these stamps. */
   function noteClosedTransitions(prevRecord: Record<string, unknown> | undefined, nextRecord: Record<string, unknown>): void {
     const prevLive = prevRecord === undefined ? [] : stringList(prevRecord.sessionIds)
-    const nextLive = stringList(nextRecord.sessionIds)
+    const nextLive = new Set(stringList(nextRecord.sessionIds))
     const stamp = now()
     for (const id of prevLive) {
-      if (!nextLive.includes(id)) closedAt.set(id, stamp)
+      if (!nextLive.has(id)) closedAt.set(id, stamp)
     }
     for (const id of nextLive) {
-      if (closedAt.has(id)) closedAt.delete(id)
+      closedAt.delete(id)
     }
   }
 
@@ -278,6 +276,18 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
     return annotation === 'unpaired' || annotation === 'revoked'
   }
 
+  // Count an id as live only in its current home, even if another workspace
+  // still carries an older copy. Keep sessionHome iteration order for hiding.
+  function liveSessionIds(): Set<string> {
+    const live = new Set<string>()
+    for (const [home, record] of remote) {
+      for (const id of stringList(record.sessionIds)) {
+        if (sessionHome.get(id) === home) live.add(id)
+      }
+    }
+    return live
+  }
+
   /** T58: re-derive {@link hiddenSessions} from the live tombstone set (and
    * when unpaired/revoked with a readable current session, every known remote
    * session) — tombstones hide unless they ARE the current session (or no
@@ -292,9 +302,9 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
     const revealed: string[] = []
     const disconnected = isPairingDisconnected()
     const current = currentOriginal()
+    const live = disconnected ? undefined : liveSessionIds()
     for (const [id, home] of sessionHome) {
-      const record = remote.get(home)
-      if (record === undefined) continue
+      if (!remote.has(home)) continue
       if (disconnected) {
         if (currentReadable && current !== id) {
           if (!hiddenSessions.has(id)) {
@@ -306,7 +316,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
         }
         continue
       }
-      if (stringList(record.sessionIds).includes(id)) {
+      if (live?.has(id)) {
         if (hiddenSessions.delete(id)) revealed.push(id)
         continue
       }
@@ -334,10 +344,10 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
     const out = virtualizeWorkspace(record, identity, annotation, resolveMergerLang(options.lang), workspaceEpoch)
     const workspaceId = typeof record.workspaceId === 'string' ? record.workspaceId : undefined
     if (workspaceId !== undefined) out.workspaceId = virtualizeWorkspaceId(workspaceId)
-    const live = stringList(record.sessionIds)
     if (workspaceId === undefined || !Array.isArray(out.sessionIds)) return out
+    const live = new Set(stringList(record.sessionIds))
     for (const [id, home] of sessionHome) {
-      if (home === workspaceId && !live.includes(id)) out.sessionIds.push(virtualize(id))
+      if (home === workspaceId && !live.has(id)) out.sessionIds.push(virtualize(id))
     }
     return out
   }
@@ -514,9 +524,14 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
           }
           const nextArchived = stringList(value.archivedSessionIds)
           const nextPinned = stringList(value.pinnedSessionIds)
-          // The session inventory is cumulative — a baseline only ever adds
-          // known session ids (each under the workspace now carrying it).
-          for (const [id, record] of next) learnSessions(record, id)
+          // Report the final inventory once, after both moves and removals.
+          let learned = false
+          for (const [id, record] of next) {
+            if (learnSessions(record, id)) learned = true
+          }
+          const removedIds = new Set([...remote.keys()].filter((id) => !next.has(id)))
+          const forgot = forgetWorkspaces(removedIds)
+          if (learned || forgot) reportKnownSessions()
           // Never a second baseline: the UI has either seen local data (which
           // it must keep) or nothing (cache only).
           if (!localSeen) {
@@ -536,9 +551,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
             const forwarded = forwardVisible(record)
             if (forwarded !== undefined) out.push({ type: 'upsert', workspace: forwarded })
           }
-          for (const id of prev.keys()) {
-            if (next.has(id)) continue
-            forgetWorkspace(id)
+          for (const id of removedIds) {
             const removed = emitRemove(id)
             if (removed !== undefined) out.push(removed)
           }
@@ -554,7 +567,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
           const id = workspace.workspaceId as string
           const prevRecord = remote.get(id)
           remote.set(id, { ...workspace })
-          learnSessions(workspace, id)
+          if (learnSessions(workspace, id)) reportKnownSessions()
           noteClosedTransitions(prevRecord, workspace)
           if (!localSeen) return []
           const changed = syncHiddenSessions()
@@ -577,7 +590,7 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
           const removed = remote.get(id)
           if (removed === undefined) return []
           remote.delete(id)
-          forgetWorkspace(id)
+          if (forgetWorkspaces(new Set([id]))) reportKnownSessions()
           if (!localSeen) return []
           // T56: a workspace the UI was never shown must not receive a
           // remove — the model would blacklist the id against any future
@@ -655,11 +668,10 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
     },
 
     get hasPendingHide(): boolean {
-      const disconnected = isPairingDisconnected()
+      const live = isPairingDisconnected() ? undefined : liveSessionIds()
       for (const [id, home] of sessionHome) {
         if (hiddenSessions.has(id)) continue
-        const record = remote.get(home)
-        if (record !== undefined && (disconnected || !stringList(record.sessionIds).includes(id))) return true
+        if (remote.has(home) && !live?.has(id)) return true
       }
       return false
     },
