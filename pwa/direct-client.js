@@ -25,14 +25,19 @@
   var iceDisconnectTimer = null
   var hiddenReleaseTimer = null
   var resumeProbeTimer = null
+  var networkChangeTimer = null
+  var stableDirectTimer = null
   var hiddenAt = 0
   var restartAttempt = 0
   var connecting = false
   var connectToken = 0
+  var directDisabled = false
   var HEARTBEAT_INTERVAL_MS = 500
   var HEARTBEAT_TIMEOUT_MS = 4500
   var HIDDEN_RELEASE_MS = 5000
   var RESUME_PROBE_TIMEOUT_MS = 2500
+  var NETWORK_CHANGE_DEBOUNCE_MS = 300
+  var STABLE_DIRECT_MS = 15000
 
   var stats = {
     state: 'idle',
@@ -156,6 +161,7 @@
     connectToken += 1
     clearIceTimers()
     if (resumeProbeTimer) { clearTimeout(resumeProbeTimer); resumeProbeTimer = null }
+    if (stableDirectTimer) { clearTimeout(stableDirectTimer); stableDirectTimer = null }
     if (hiddenReleaseTimer) { clearTimeout(hiddenReleaseTimer); hiddenReleaseTimer = null }
     connecting = false
     if (reason) recordFailure(reason)
@@ -186,9 +192,9 @@
   }
 
   function scheduleIceRestart(immediate) {
-    if (restartTimer || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return
+    if (directDisabled || restartTimer || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return
     var delay = immediate === true ? 0 : Math.min(30000, 1000 * Math.pow(2, Math.min(4, restartAttempt)))
-    restartAttempt += 1
+    if (immediate !== true) restartAttempt += 1
     stats.iceRestarts += 1
     restartTimer = setTimeout(function () {
       restartTimer = null
@@ -513,7 +519,7 @@
   }
 
   function connectDirect() {
-    if (connecting) return
+    if (directDisabled || connecting) return
     connecting = true
     var token = ++connectToken
     clearIceTimers()
@@ -544,7 +550,13 @@
       clearIceTimers()
       mode = 'direct'
       stats.mode = 'direct'
-      restartAttempt = 0
+      if (stableDirectTimer) { clearTimeout(stableDirectTimer); stableDirectTimer = null }
+      stableDirectTimer = setTimeout(function () {
+        stableDirectTimer = null
+        if (mode === 'direct' && dc === channel && channel.readyState === 'open') {
+          restartAttempt = 0
+        }
+      }, STABLE_DIRECT_MS)
       emitConnectionState('direct', 'channel-open')
       inspectSelectedCandidatePair(peer)
       startWatchdog()
@@ -552,6 +564,13 @@
     channel.onclose = function () { if (dc === channel) fallbackToRoadB('dc-closed', true) }
     channel.onerror = function () { if (dc === channel) fallbackToRoadB('dc-error', true) }
     channel.onmessage = function (ev) { if (dc === channel) onDcMessage(ev) }
+    peer.onconnectionstatechange = function () {
+      if (pc !== peer) return
+      var st = peer.connectionState
+      if (st === 'failed' || st === 'closed') {
+        fallbackToRoadB('pc-' + st, true)
+      }
+    }
     peer.oniceconnectionstatechange = function () {
       if (pc !== peer) return
       var st = peer.iceConnectionState
@@ -652,7 +671,7 @@
           }
         })
       }).then(function () {
-        if (pc !== peer) return
+        if (pc !== peer) return null
         var signalCtrl = typeof AbortController === 'function' ? new AbortController() : null
         var signalTimer = signalCtrl ? setTimeout(function () {
           signalTimedOut = true
@@ -672,24 +691,38 @@
         }, signalCtrl ? { signal: signalCtrl.signal } : {}))).catch(function (err) {
           var reason = (signalTimedOut || (err && err.name === 'AbortError')) ? 'signal-timeout' : 'signal-network-error'
           throw tagDirectError(reason, err)
+        }).then(function (res) {
+          if (pc !== peer) return null
+          var status = res ? res.status : 0
+          var ok = Boolean(res && res.ok)
+          return Promise.resolve(res && typeof res.json === 'function' ? res.json() : null)
+            .catch(function (err) {
+              if (ok) throw tagDirectError('signal-parse-error', err)
+              return null
+            })
+            .then(function (body) { return { ok: ok, status: status, body: body } })
         }).finally(function () {
-          if (signalTimer) clearTimeout(signalTimer)
+          if (signalTimer) { clearTimeout(signalTimer); signalTimer = null }
         })
       })
-    }).then(function (res) {
-      if (pc !== peer) return
-      if (!res || !res.ok) {
-        var statusCode = res && typeof res.status === 'number' ? res.status : 0
-        throw tagDirectError('signal-http-' + statusCode, new Error('signal-' + statusCode))
-      }
-      return Promise.resolve(res.json()).catch(function (err) {
-        throw tagDirectError('signal-parse-error', err)
-      })
-    }).then(function (ans) {
-      if (pc !== peer) return
+    }).then(function (result) {
+      if (pc !== peer || !result) return null
       connecting = false
+      var ans = result.body
+      var reason = ans && typeof ans.reason === 'string' ? ans.reason : ''
+      var disabledReason = explicitDirectDisabledReason(ans)
+      if (disabledReason) {
+        directDisabled = true
+        if (restartTimer) { clearTimeout(restartTimer); restartTimer = null }
+        fallbackToRoadB(disabledReason, false)
+        return null
+      }
+      if (!result.ok) {
+        fallbackToRoadB(reason || ('signal-' + result.status), true)
+        return null
+      }
       if (!ans || !ans.ok || !ans.answerSdp) {
-        fallbackToRoadB(ans && typeof ans.reason === 'string' && ans.reason ? 'no-answer:' + ans.reason : 'no-answer', true)
+        fallbackToRoadB(reason || 'no-answer', true)
         return null
       }
       sessionId = ans.sessionId || sessionId
@@ -929,10 +962,9 @@
 
   function probeDirectOnResume() {
     if (mode !== 'direct' || !dc || dc.readyState !== 'open') return false
-    if (resumeProbeTimer) { clearTimeout(resumeProbeTimer); resumeProbeTimer = null }
+    if (resumeProbeTimer) return true
     if (iceDisconnectTimer) { clearTimeout(iceDisconnectTimer); iceDisconnectTimer = null }
     var channel = dc
-    lastPongAt = Date.now()
     resumeProbeTimer = setTimeout(function () {
       resumeProbeTimer = null
       if (mode !== 'direct' || dc !== channel) return
@@ -945,6 +977,63 @@
       return true
     }
     return true
+  }
+
+  function explicitDirectDisabledReason(body) {
+    if (!body || typeof body !== 'object') return ''
+    var candidates = [body.reason, body.error, body.code]
+    for (var i = 0; i < candidates.length; i += 1) {
+      if (candidates[i] === 'datachannel-unavailable' || candidates[i] === 'direct-unavailable') {
+        return candidates[i]
+      }
+    }
+    return ''
+  }
+
+  function isHealthyDirectSession() {
+    if (mode !== 'direct' || !pc || !dc || dc.readyState !== 'open') return false
+    var connectionState = pc.connectionState
+    if (connectionState === 'failed' || connectionState === 'closed' || connectionState === 'disconnected') return false
+    var iceState = pc.iceConnectionState
+    if (iceState === 'failed' || iceState === 'closed' || iceState === 'disconnected') return false
+    return true
+  }
+
+  function isHandshakeInFlight() {
+    if (connecting) return true
+    return mode !== 'direct' && pc !== null && dc !== null && dc.readyState !== 'open'
+  }
+
+  function triggerForegroundRecovery(reason) {
+    if (directDisabled) return
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    restartAttempt = 0
+    if (restartTimer) { clearTimeout(restartTimer); restartTimer = null }
+    fallbackToRoadB(reason, true, true)
+  }
+
+  function triggerNetworkRecovery(reason) {
+    if (directDisabled) return
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    if (isHandshakeInFlight()) return
+    if (isHealthyDirectSession()) {
+      probeDirectOnResume()
+      return
+    }
+    restartAttempt = 0
+    if (restartTimer) { clearTimeout(restartTimer); restartTimer = null }
+    fallbackToRoadB(reason, true, true)
+  }
+
+  function triggerNetworkChangeRecovery() {
+    if (directDisabled) return
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    if (isHandshakeInFlight()) return
+    if (networkChangeTimer) clearTimeout(networkChangeTimer)
+    networkChangeTimer = setTimeout(function () {
+      networkChangeTimer = null
+      triggerNetworkRecovery('network-change')
+    }, NETWORK_CHANGE_DEBOUNCE_MS)
   }
 
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
@@ -970,16 +1059,34 @@
         var hiddenDuration = hiddenAt > 0 ? Date.now() - hiddenAt : 0
         hiddenAt = 0
         if (hiddenReleaseTimer) { clearTimeout(hiddenReleaseTimer); hiddenReleaseTimer = null }
+        if (directDisabled) return
         if (mode === 'direct' && dc && dc.readyState === 'open' && hiddenDuration < HIDDEN_RELEASE_MS) {
+          if (pc && (pc.connectionState === 'failed' || pc.connectionState === 'closed')) {
+            triggerForegroundRecovery('pc-' + pc.connectionState)
+            return
+          }
           if (pc && (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed')) {
-            fallbackToRoadB('ice-' + pc.iceConnectionState, true, true)
+            triggerForegroundRecovery('ice-' + pc.iceConnectionState)
             return
           }
           probeDirectOnResume()
           return
         }
-        fallbackToRoadB('visibility-resume', true, true)
+        triggerForegroundRecovery('visibility-resume')
       }
+    })
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('online', function () {
+      triggerNetworkRecovery('network-online')
+    })
+  }
+
+  var navConn = typeof navigator !== 'undefined' ? navigator.connection : null
+  if (navConn && typeof navConn.addEventListener === 'function') {
+    navConn.addEventListener('change', function () {
+      triggerNetworkChangeRecovery()
     })
   }
 

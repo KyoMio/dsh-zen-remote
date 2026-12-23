@@ -26,7 +26,6 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { createSocket } from 'node:dgram'
 import type { Socket as DgramSocket } from 'node:dgram'
 import { hostname as osHostname } from 'node:os'
 
@@ -555,7 +554,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   let selfLanReanchorEpoch = 0
   let lastSelfLanKey: string | null = null
   let punch: PeerPunchManager | null = null
-  let punchSocket: DgramSocket | undefined
   let mux: PeerMux | null = null
   let pathReportTimer: unknown = null
   let edgeHealthTimer: unknown = null
@@ -1618,6 +1616,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
 
   const runStunProbeOnce = (welcomeStun: unknown, edge?: { origin: string; generation: number }, refresh = false): void => {
     if (stopped || punch === null || forceRelayFromGateway) return
+    const punchManager = punch
+    const primarySocket = punchManager.getPrimarySocket()
+    if (primarySocket === null) return
     if (options.udpProbe === null) return
     if (edge === undefined) {
       if ((!refresh && stunProbedAtEpoch === connEpoch) || edgeRelay.generation !== undefined) return
@@ -1660,12 +1661,20 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       // 承重墙：从打洞层自己的 socket 发探测——网关记录并广播的
       // reflexiveEndpoint 必须是 peers 真能打到的那个端口。临时探测 socket
       // 一关，反射端口就成了黑洞，同机回环与真实 cone NAT 都打不通。
-      ...(punchSocket !== undefined ? { socket: punchSocket } : {}),
+      socket: primarySocket,
       timeoutMs: options.stunProbeTimeoutMs ?? 2000,
       ...(options.networkInterfaces !== undefined ? { interfaces: options.networkInterfaces } : {}),
     })
       .then((result) => {
-        if (stopped || epoch !== connEpoch || edgeRelay.generation !== generation) return
+        if (
+          stopped ||
+          epoch !== connEpoch ||
+          edgeRelay.generation !== generation ||
+          punch !== punchManager ||
+          punchManager.getPrimarySocket() !== primarySocket
+        ) {
+          return
+        }
         const latencyMs = Math.max(0, Date.now() - probeStartedAt)
         const status: StunProbeStatus = result.reflexiveEndpoint === null
           ? 'timeout'
@@ -1683,7 +1692,15 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         log(`peer engine: STUN probe → ${result.natType} (${result.reflexiveEndpoint ?? 'no reflexive answer'}, status=${status}, ${latencyMs}ms)`)
       })
       .catch(() => {
-        if (stopped || epoch !== connEpoch || edgeRelay.generation !== generation) return
+        if (
+          stopped ||
+          epoch !== connEpoch ||
+          edgeRelay.generation !== generation ||
+          punch !== punchManager ||
+          punchManager.getPrimarySocket() !== primarySocket
+        ) {
+          return
+        }
         stunProbeStatus = 'error'
         stunProbeLatencyMs = null
         punchCounters.stunFailures += 1
@@ -2061,17 +2078,37 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     schedulePathReport()
   }
 
+  const onSocketRecovered = (family: 4 | 6): void => {
+    if (stopped || forceRelayFromGateway || gatewayState !== 'authorized') return
+    log(`peer engine: udp${family} socket recovered — refreshing STUN and re-punching eligible peers`)
+    const edge = edgeRelayEnabled ? edgeRelay.stunRoute : null
+    runStunProbeOnce(edge === null ? lastWelcomeStun : edge.stun, edge ?? undefined, true)
+    if (punch === null) return
+    for (const member of members.values()) {
+      if (member.state !== 'eligible') continue
+      if (member.lastLanEndpoints.length === 0 && member.lastReflexive === null) continue
+      try {
+        punch.beginPunch({
+          peerNodeId: member.nodeId,
+          peerPublicKeyHex: member.publicKeyHex,
+          lanEndpoints: member.lastLanEndpoints,
+          ...(member.lastReflexive !== null ? { reflexiveEndpoint: member.lastReflexive } : {}),
+        } satisfies PunchPeerInfo)
+      } catch {}
+    }
+  }
+
   const buildPunch = (): PeerPunchManager | null => {
     if (stopped) return null
     if (punch !== null) return punch
     const net = readPeerNetwork(stateFile)
     if (net === undefined) return null
-    // Socket 归一：打洞与 STUN 探测必须共用同一个已绑定的 UDP
-    // socket——网关记录并广播的 reflexiveEndpoint 只有在探测帧真的出自
-    // 打洞 socket 时才指向 peers 可达的端口。注入 socket（测试/防火墙包装）
-    // 未绑定时这里代绑；没有注入时引擎自建一个并持有（stop 时关闭），
-    // punch 管理器因此永远走「自带 socket」的路径（ownsSocket=false）。
-    if (options.udpSocket !== undefined && punchSocket === undefined) {
+    // Socket 归一：打洞与 STUN 探测共用 PeerPunchManager 持有的 UDP socket——
+    // 网关记录并广播的 reflexiveEndpoint 只有在探测帧真的出自打洞 socket 时才指向
+    // peers 可达的端口。生产路径不传 socket，由 PeerPunchManager 拥有并在致命错误时
+    // 自愈重建；测试注入 options.udpSocket 时沿用代绑或回退自建路径。
+    let injectedSocket: DgramSocket | undefined
+    if (options.udpSocket !== undefined) {
       let bound = true
       try {
         bound = options.udpSocket.address().port > 0
@@ -2079,30 +2116,24 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         bound = false
       }
       if (bound) {
-        punchSocket = options.udpSocket
+        injectedSocket = options.udpSocket
       } else {
         try {
           options.udpSocket.bind({ port: 0, address: '0.0.0.0' }, () => {})
-          punchSocket = options.udpSocket
+          injectedSocket = options.udpSocket
         } catch {
           // 前一轮 resetActiveSession 中 PeerPunchManager.close() 已关闭注入的 socket，
-          // dgram.Socket 关闭后不可重绑（ERR_SOCKET_DGRAM_NOT_RUNNING），回退自建新 socket。
-          punchSocket = undefined
+          // dgram.Socket 关闭后不可重绑（ERR_SOCKET_DGRAM_NOT_RUNNING），交由 PeerPunchManager 自建新 socket。
+          injectedSocket = undefined
         }
       }
-    }
-    if (punchSocket === undefined) {
-      const socket = createSocket('udp4')
-      socket.unref?.()
-      socket.bind({ port: 0, address: '0.0.0.0' }, () => {})
-      punchSocket = socket
     }
     const fastConfirmDelayMs = options.punch?.fastConfirmDelayMs ?? 200
     const keepAliveMs = options.punch?.keepAliveMs ?? 5_000
     punch = new PeerPunchManager({
       networkId: net.networkId,
       identity,
-      socket: punchSocket,
+      ...(injectedSocket !== undefined ? { socket: injectedSocket } : { bindHost: '0.0.0.0' }),
       enableIpv6: options.punch?.enableIpv6 ?? true,
       clock,
       reprobeInitialDelaysMs: [3_000, 8_000],
@@ -2118,6 +2149,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       onDirectLost,
       onRttSample,
       onPingUnanswered,
+      onSocketRecovered,
       onEncryptedFrame: (header, plaintext) => {
         const m = members.get(header.srcNodeId.toLowerCase())
         mux?.handleOpenedFrame(header, plaintext)
@@ -2259,13 +2291,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     mux = null
     punch?.close()
     punch = null
-    // PeerPunchManager.close() 关闭了底层 dgram socket；引擎自建的 punchSocket
-    // 必须清空引用，下一轮 joinNetwork 的 buildPunch() 才会重建已绑定新 socket，
-    // 避免在已关闭 socket 上等待 ready() 永久挂起。
-    if (punchSocket !== undefined && punchSocket !== options.udpSocket) {
-      try { punchSocket.close() } catch {}
-    }
-    punchSocket = undefined
     // 换代：resetActiveSession 先把 ws 置 null，旧连接的 close 事件因此不会
     // 走到 close 回调里的换代（ws !== client 早退）——这里必须自己换代，
     // 换网/leave 之后在途探测的迟到结果才不会写进新会话。
@@ -2679,10 +2704,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       mux = null
       punch?.close()
       punch = null
-      if (punchSocket !== undefined && punchSocket !== options.udpSocket) {
-        try { punchSocket.close() } catch {}
-      }
-      punchSocket = undefined
       gatewayState = 'unconfigured'
     },
   }
