@@ -29,6 +29,7 @@ function findTopmostSheet(): HTMLElement | null {
 }
 
 function closeSheet(sheet: HTMLElement): void {
+  if (sheet.getAttribute('aria-busy') === 'true') return
   sheet.parentElement?.querySelector<HTMLElement>('[data-mobile-nav$="-mask"]')?.click()
 }
 
@@ -71,7 +72,7 @@ function installSheetDragClose(ctx: ClientContext): void {
         return
       }
       const sheet = target.closest<HTMLElement>(SHEET_SELECTOR)
-      if (sheet === null) {
+      if (sheet === null || sheet.getAttribute('aria-busy') === 'true') {
         drag = null
         return
       }

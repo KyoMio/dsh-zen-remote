@@ -239,6 +239,25 @@ test('left-edge swipe closes share-range-sheet first, then info-sheet on second 
   assert.equal(document.querySelector('[data-mobile-nav="info-sheet"]'), null)
 })
 
+test('an in-progress export blocks drag and edge dismissal without closing the sheet underneath', (t) => {
+  const h = createHarness(t)
+  const infoMask = new StubElement({ 'data-mobile-nav': 'info-mask' })
+  const infoSheet = new StubElement({ 'data-mobile-nav': 'info-sheet' })
+  const shareMask = new StubElement({ 'data-mobile-nav': 'share-range-mask' })
+  const shareSheet = new StubElement({ 'data-mobile-nav': 'share-range-sheet', 'aria-busy': 'true' })
+  h.root.append(infoMask, infoSheet, new StubElement().append(shareMask, shareSheet))
+
+  h.edgeSwipeBack()
+  assert.equal(h.dragSheet(shareSheet, { moves: [350, 420] }).prevented, 0)
+  assert.equal(shareMask.clicks, 0)
+  assert.equal(infoMask.clicks, 0)
+  assert.equal(h.dispatchedWindowEvents.length, 0)
+
+  shareSheet.attrs.set('aria-busy', 'false')
+  h.edgeSwipeBack()
+  assert.equal(shareMask.clicks, 1)
+})
+
 test('left-edge swipe fallback order remains home-sheet -> sidebar -> GO_HOME_EVENT when share-range-sheet is closed', (t) => {
   const h = createHarness(t)
 
