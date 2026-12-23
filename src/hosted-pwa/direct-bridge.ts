@@ -142,7 +142,6 @@ export interface HostedDirectBridgeStats {
   disconnectGraceTimeouts: number
   candidatesByType: HostedDirectCandidateCounts
   iceFailed: number
-  addRemoteCandidateErrors: number
   pcFailed: number
   pcClosed: number
   dcErrors: number
@@ -500,7 +499,6 @@ export class HostedDirectBridge {
     other: 0,
   }
   #iceFailed = 0
-  #addRemoteCandidateErrors = 0
   #pcFailed = 0
   #pcClosed = 0
   #dcErrors = 0
@@ -534,7 +532,6 @@ export class HostedDirectBridge {
       disconnectGraceTimeouts: this.#disconnectGraceTimeouts,
       candidatesByType: { ...this.#candidatesByType },
       iceFailed: this.#iceFailed,
-      addRemoteCandidateErrors: this.#addRemoteCandidateErrors,
       pcFailed: this.#pcFailed,
       pcClosed: this.#pcClosed,
       dcErrors: this.#dcErrors,
@@ -1063,18 +1060,6 @@ export class HostedDirectBridge {
       this.#recordSignalFailure('invalid-offer', !session.telemetryEmitted && !session.closedCleanly)
       this.#discardUnregisteredSession(session)
       return { ok: false, reason: 'invalid-offer' }
-    }
-    if (Array.isArray(input.candidates)) {
-      for (const c of input.candidates) {
-        if (c && typeof c.candidate === 'string' && c.candidate.length > 0) {
-          try {
-            pc.addRemoteCandidate(c.candidate, c.sdpMid || '0')
-          } catch {
-            this.#addRemoteCandidateErrors += 1
-            this.opts.onLog?.(`add remote candidate failed session=${sessionId.slice(0, 8)}`)
-          }
-        }
-      }
     }
 
     if (Array.isArray(input.candidates)) {
