@@ -71,7 +71,7 @@ function parseTunnelOriginHost(rawOrigin: string | string[] | undefined): string
   try {
     const parsed = new URL(rawOrigin);
     if (
-      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+      parsed.protocol !== 'https:' ||
       parsed.origin === 'null' ||
       parsed.username.length > 0 ||
       parsed.password.length > 0 ||
@@ -106,7 +106,7 @@ function isSameOriginRefererForHost(
   if (expectedHost === null) return false;
   try {
     const parsed = new URL(rawReferer);
-    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin === 'null') {
+    if (parsed.protocol !== 'https:' || parsed.origin === 'null') {
       return false;
     }
     return parsed.host.toLowerCase() === expectedHost;

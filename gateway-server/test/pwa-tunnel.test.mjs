@@ -3113,6 +3113,15 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
     assert.equal(isCrossOriginTunnelRequest({ origin: `https://${host}`, 'sec-fetch-site': 'same-origin' }, host), false);
     assert.equal(isCrossOriginTunnelRequest({ origin: `https://${host}:443` }, host), false);
     assert.equal(isCrossOriginTunnelRequest({}, host), false);
+    assert.equal(isCrossOriginTunnelRequest({ origin: `https://${host}:8443` }, `${host}:8443`), false);
+    assert.equal(isCrossOriginTunnelRequest({ origin: `https://${host}` }, `${host}:8443`), true);
+    assert.equal(isCrossOriginTunnelRequest({ origin: `http://${host}` }, host), true);
+    const forwarded = sanitizeTunnelRequestHeaders(
+      { origin: `https://${host}:8443`, referer: `http://${host}:8443/chat` },
+      { clientIp: '203.0.113.5', hostHeader: `${host}:8443`, preserveUpgrade: false },
+    );
+    assert.equal(forwarded.origin, `https://${host}:8443`);
+    assert.equal(forwarded.referer, undefined);
     assert.equal(isCrossOriginTunnelRequest({ 'sec-fetch-site': 'none' }, host), false);
 
     assert.equal(isCrossOriginTunnelRequest({ origin: 'https://attacker.zr.example.com', 'sec-fetch-site': 'same-site' }, host), true);

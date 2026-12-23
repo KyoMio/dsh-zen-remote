@@ -274,44 +274,46 @@ test('same-origin requests, headerless local callers, and cleanHeaders defense-i
     assert.strictEqual(localHeaderlessWs.status, 101)
 
     // 4. Remote HTTPS same-origin POST, WS, and /pwa/push/toggle -> 200 / 101
-    const remoteSameHeaders = {
-      host: 'victim.example.test',
-      'x-forwarded-for': '203.0.113.20',
-      'x-forwarded-proto': 'https',
-      origin: 'https://victim.example.test',
-      referer: 'https://victim.example.test/session/abc',
-      'sec-fetch-site': 'same-origin',
-      cookie: paired.cookie,
+    for (const publicHost of ['victim.example.test', 'victim.example.test:8443']) {
+      const remoteSameHeaders = {
+        host: publicHost,
+        'x-forwarded-for': '203.0.113.20',
+        'x-forwarded-proto': 'https',
+        origin: `https://${publicHost}`,
+        referer: `https://${publicHost}/session/abc`,
+        'sec-fetch-site': 'same-origin',
+        cookie: paired.cookie,
+      }
+      const remoteSamePost = await request(port, {
+        method: 'POST',
+        path: '/api/remote',
+        headers: remoteSameHeaders,
+        body: { ok: true },
+      })
+      assert.strictEqual(remoteSamePost.status, 200)
+      const remoteSameJson = JSON.parse(remoteSamePost.body)
+      assert.strictEqual(remoteSameJson.origin, expectedTargetOrigin)
+      assert.strictEqual(remoteSameJson.referer, `${expectedTargetOrigin}/session/abc`)
+
+      const remoteToggle = await request(port, {
+        method: 'POST',
+        path: '/pwa/push/toggle',
+        headers: remoteSameHeaders,
+        body: { enabled: false },
+      })
+      assert.strictEqual(remoteToggle.status, 200)
+      assert.strictEqual(JSON.parse(remoteToggle.body).pushEnabled, false)
+
+      const remoteSameWs = await rawUpgrade(port, '/ws-remote', {
+        Host: publicHost,
+        'X-Forwarded-For': '203.0.113.20',
+        'X-Forwarded-Proto': 'https',
+        Origin: `https://${publicHost}`,
+        'Sec-Fetch-Site': 'same-origin',
+        Cookie: paired.cookie,
+      })
+      assert.strictEqual(remoteSameWs.status, 101)
     }
-    const remoteSamePost = await request(port, {
-      method: 'POST',
-      path: '/api/remote',
-      headers: remoteSameHeaders,
-      body: { ok: true },
-    })
-    assert.strictEqual(remoteSamePost.status, 200)
-    const remoteSameJson = JSON.parse(remoteSamePost.body)
-    assert.strictEqual(remoteSameJson.origin, expectedTargetOrigin)
-    assert.strictEqual(remoteSameJson.referer, `${expectedTargetOrigin}/session/abc`)
-
-    const remoteToggle = await request(port, {
-      method: 'POST',
-      path: '/pwa/push/toggle',
-      headers: remoteSameHeaders,
-      body: { enabled: false },
-    })
-    assert.strictEqual(remoteToggle.status, 200)
-    assert.strictEqual(JSON.parse(remoteToggle.body).pushEnabled, false)
-
-    const remoteSameWs = await rawUpgrade(port, '/ws-remote', {
-      Host: 'victim.example.test',
-      'X-Forwarded-For': '203.0.113.20',
-      'X-Forwarded-Proto': 'https',
-      Origin: 'https://victim.example.test',
-      'Sec-Fetch-Site': 'same-origin',
-      Cookie: paired.cookie,
-    })
-    assert.strictEqual(remoteSameWs.status, 101)
 
     // 5. cleanHeaders defense-in-depth on GET: cross-origin Origin & Referer are dropped, not rewritten
     const crossGet = await request(port, {

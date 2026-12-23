@@ -1179,3 +1179,23 @@ test('mobile --mnav-vvh/--mnav-vvt visual-viewport modal sizing in Settings and 
     'WIZARD_CSS --mnav-vvh/--mnav-vvt rules must stay inside the phone and landscape blocks',
   )
 })
+
+test('info-sheet badges use block display and border-box for narrow-screen ellipsis without overflow', () => {
+  const infoPhoneBlocks = mediaBlocks(INFO_CSS, 'max-width:\\s*767px')
+  assert.ok(infoPhoneBlocks.length >= 1, 'INFO_CSS must have a @media (max-width: 767px) block')
+  const infoPhoneBody = infoPhoneBlocks.map((b) => b.body).join('\n')
+
+  const badgeRule = ruleBody(
+    infoPhoneBody,
+    '[data-mobile-nav="info-badge"],\n  [data-mobile-nav="info-badge-cwd"]',
+    'INFO_CSS <=767px info badges',
+  )
+  assert.match(badgeRule, /display:\s*block;/)
+  assert.doesNotMatch(badgeRule, /display:\s*(?:inline-)?flex\b/)
+  assert.match(badgeRule, /box-sizing:\s*border-box;/)
+  assert.match(badgeRule, /min-width:\s*0;/)
+  assert.match(badgeRule, /max-width:\s*100%;/)
+  assert.match(badgeRule, /overflow:\s*hidden;/)
+  assert.match(badgeRule, /text-overflow:\s*ellipsis;/)
+  assert.match(badgeRule, /white-space:\s*nowrap;/)
+})
