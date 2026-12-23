@@ -12,8 +12,6 @@
     "rootDir": "src",
     "outDir": "lib",
     "declarationDir": "lib/types",
-    "allowImportingTsExtensions": true,
-    "rewriteRelativeImportExtensions": true,
     "types": [
       "node"
     ]
@@ -62,8 +60,7 @@
     "src/wizard/proxy-snippets.ts",
     "src/wizard/probe.ts",
     "src/wizard/verify.ts",
-    "src/hosted-pwa/*.ts",
-    "src/shared/*.ts"
+    "src/hosted-pwa/*.ts"
   ],
   "exclude": [
     "src/client",

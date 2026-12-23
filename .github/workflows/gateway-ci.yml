@@ -6,8 +6,6 @@ on:
   pull_request:
     paths:
       - 'gateway-server/**'
-      - 'shared/**'
-      - 'scripts/sync-shared-core.mjs'
       - 'src/**'
       - 'lan-gate-server.cjs'
       - '.github/workflows/gateway-ci.yml'

@@ -96,8 +96,7 @@
 | `src/client-data/wizard.ts` | 设置向导浏览器端状态与路由常量（配置向导各步骤请求） |
 | `src/wizard/relay-probe.ts` | 设置向导中继探测目标解析与探测执行（校验公网 HTTPS origin 与 relay id，限制数量防开放代理） |
 | `src/wizard/` | 设置向导后端：`src/wizard/routes.ts`（经 via 网关拒止墙，护栏 ④ 行为测试）、`src/wizard/binary.ts`、`src/wizard/binary-io.ts`、`src/wizard/caddy.ts`、`src/wizard/caddy-process.ts`、`src/wizard/cloudflare.ts`、`src/wizard/cloudflared.ts`、`src/wizard/probe.ts`、`src/wizard/proxy-snippets.ts`、`src/wizard/source-detect.ts`、`src/wizard/status.ts`、`src/wizard/token-store.ts`、`src/wizard/tunnel-orchestrator.ts`、`src/wizard/verify.ts` |
-| `src/hosted-pwa/` | 托管 PWA 引擎：`src/hosted-pwa/csr.ts` 密钥材料与 CSR、`src/hosted-pwa/direct-bridge.ts` WebRTC 直连与 ICE 边界、`src/hosted-pwa/guidance.ts` ICE 规范化、`src/hosted-pwa/manager.ts` 分配与证书管理、`src/hosted-pwa/protocol.ts` 隧道帧协议（薄重导出自 `src/shared/hosted-pwa-protocol.ts`）、`src/hosted-pwa/splice-client.ts` 拼接客户端 |
-| `shared/` + `src/shared/` | 跨包单一事实源目录（`shared/hosted-pwa-protocol.ts`、`shared/peer-crypto-core.ts`、`shared/egress-tag.ts`、`shared/semver.ts`、`shared/qr.ts`）及其自动同步到根包的只读镜像（`src/shared/hosted-pwa-protocol.ts`、`src/shared/peer-crypto-core.ts`、`src/shared/egress-tag.ts`、`src/shared/semver.ts`、`src/shared/qr.ts`）；禁止手改镜像文件，改动 `shared/` 后运行 `node scripts/sync-shared-core.mjs` 同步 |
+| `src/hosted-pwa/` | 托管 PWA 引擎：`src/hosted-pwa/csr.ts` 密钥材料与 CSR、`src/hosted-pwa/direct-bridge.ts` WebRTC 直连与 ICE 边界、`src/hosted-pwa/guidance.ts` ICE 规范化、`src/hosted-pwa/manager.ts` 分配与证书管理、`src/hosted-pwa/protocol.ts` 隧道帧协议、`src/hosted-pwa/splice-client.ts` 拼接客户端 |
 | `lan-gate.mjs` | 网关子插件入口（host 角色加载）：只 spawn + 生命周期，共享密钥与 `LAN_GATE_TARGET_PROTOCOL` 经它进子进程，并消费监听端口回调 |
 | `lan-gate-server.cjs` | 网关本体（独立 Node 子进程，stdlib + `web-push`）：设备角色、标记头与共享密钥、desktop-client 只放行中继前缀、`0o600` 原子写盘与 `.corrupt.*` 备份、900s 上传超时放宽、`https:` 上游与 `<DSH_HOME>/lan-gate-runtime.json` 实际端口探测、请求路径异步 `zlib.gzip` 与启动预加载/预压缩 `pwa/` 静态资源缓存（弱 ETag + `304 Not Modified`） |
 | `dsh-push.mjs` | 推送子插件（与网关一起加载）：回合结束推送 + `push_notify` 工具；动态从 `<DSH_HOME>/lan-gate-runtime.json` 读实际端口并校验 `pid` 存活；`onTurnEnd` 前置短路资格/去抖，`resolveSessionName` 优先经 `ctx.reflect.get('sessionProjections')` 直读并支持 `''` 负缓存（仅非空 `session/title` 覆写），开摘要时与 `turnSummary` 复用单次 `evs` |
@@ -119,7 +118,6 @@
 | `scripts/clean-build.mjs` | 跨平台清理 `lib/` 与 `.client-build/`（`pnpm build` 入口步骤，防止本地残留过期编译产物） |
 | `scripts/check-orphan-lib.mjs` | 本地死产物门禁：比对 `lib/` 与源码产物，拦截未清理的过期产物（挂 `pnpm verify`） |
 | `scripts/check-excuse-comments.mjs` | 注释治理门禁：借口注释、生产站点词（支持仓外词表注入）、死 `eslint-disable`、TS 抑制注释与评审过程噪音棘轮（挂 `pnpm verify`） |
-| `scripts/sync-shared-core.mjs` | 跨包单一事实源同步脚本与 `--check` 漂移门禁：将 `shared/*.ts` 确定性生成到 `src/shared/` 与 `gateway-server/src/shared/`（挂根包与网关 `pnpm verify`） |
 | `scripts/comment-noise-baseline.json` | 生产代码存量工单/评审轮次标注上限基线（只降不升，归零移出） |
 | `scripts/sync-doc-version.mjs` | 同步根 `gatewayVersion` 与两份 README 依赖示例版本；`--check` 漏同步报错，`npm version` 期间告警网关 tag/提交 |
 | `scripts/extract-dsh-host-surface.mjs` | 宿主 UI 表面快照抽取与离线校验（从安装的 app.asar 或仓库快照对照 node_modules） |
