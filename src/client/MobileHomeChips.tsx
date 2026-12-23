@@ -13,6 +13,7 @@ import type { MobileNavKey } from './locales.ts'
 import { isChipEnabled, toggleChip, useChipsPrefs } from './chips-store.ts'
 import { isPwaAuthLost } from './pwa-auth-lost.ts'
 import { BETTER_TOGGLE } from './sidebar-panels.ts'
+import { subscribeBodyMutations } from './effects/dom-observer-bus.ts'
 
 type IconFC = (props: { size?: number }) => React.JSX.Element
 
@@ -52,21 +53,31 @@ export const CHIP_DEFS: readonly ChipDef[] = [
   { id: 'sessionLog', label: 'sessionLog', Icon: IconDownloadOutlineRegular, selector: null },
 ]
 
-function useDetectedIds(): ReadonlySet<string> {
+function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false
+  for (const id of a) {
+    if (!b.has(id)) return false
+  }
+  return true
+}
+
+function useDetectedIds(active = true): ReadonlySet<string> {
   const [detected, setDetected] = useState<ReadonlySet<string>>(() => new Set())
   useEffect(() => {
+    if (!active) return
     const sync = (): void => {
       const next = new Set<string>()
       for (const def of CHIP_DEFS) {
         if (def.selector !== null && document.querySelector(def.selector) !== null) next.add(def.id)
       }
-      setDetected(next)
+      setDetected((prev) => (sameStringSet(prev, next) ? prev : next))
     }
     sync()
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, { childList: true, subtree: true })
-    return () => observer.disconnect()
-  }, [])
+    return subscribeBodyMutations({
+      childList: true,
+      onMutation: sync,
+    })
+  }, [active])
   return detected
 }
 
@@ -112,15 +123,31 @@ export function readCachedHarvestedChips(): HarvestedChip[] {
   }
 }
 
+let lastWrittenHarvestedChipsJson: string | null = null
+let lastWrittenHarvestedChipsStorage: Storage | null = null
+
 export function writeCachedHarvestedChips(chips: readonly HarvestedChip[]): void {
   if (typeof localStorage === 'undefined') return
-  if (isPwaAuthLost()) return
+  if (isPwaAuthLost()) {
+    lastWrittenHarvestedChipsJson = null
+    lastWrittenHarvestedChipsStorage = null
+    return
+  }
   try {
     const serializable = chips
       .slice(0, MAX_CACHED_HARVESTED_CHIPS)
       .filter((c) => c.iconHtml.length <= MAX_CACHED_ICON_HTML_LENGTH)
       .map((c) => ({ id: c.id, kind: c.kind, name: c.name, iconHtml: c.iconHtml }))
-    localStorage.setItem(HARVESTED_CHIPS_STORAGE_KEY, JSON.stringify(serializable))
+    const serialized = JSON.stringify(serializable)
+    if (
+      lastWrittenHarvestedChipsStorage === localStorage
+      && lastWrittenHarvestedChipsJson === serialized
+    ) {
+      return
+    }
+    localStorage.setItem(HARVESTED_CHIPS_STORAGE_KEY, serialized)
+    lastWrittenHarvestedChipsStorage = localStorage
+    lastWrittenHarvestedChipsJson = serialized
   } catch {
     // Storage may be disabled in private browsing or restricted embeds.
   }
@@ -185,12 +212,26 @@ function clonePanelIconHtml(el: HTMLElement): string {
 }
 
 function hasDialogAncestor(el: HTMLElement, boundary: Element): boolean {
+  const chain: Element[] = []
   let node: Element | null = el
   while (node !== null) {
-    if (node.getAttribute('role') === 'dialog' || node.getAttribute('aria-modal') === 'true') return true
-    if (getComputedStyle(node).position === 'fixed') return true
+    const role = node.getAttribute('role')
+    if (
+      role === 'dialog'
+      || role === 'alertdialog'
+      || node.getAttribute('aria-modal') === 'true'
+      || node.tagName === 'DIALOG'
+      || (node as HTMLElement).style?.position === 'fixed'
+    ) {
+      return true
+    }
+    chain.push(node)
     if (node === boundary) break
     node = node.parentElement
+  }
+  if (typeof getComputedStyle !== 'function') return false
+  for (const candidate of chain) {
+    if (getComputedStyle(candidate).position === 'fixed') return true
   }
   return false
 }
@@ -317,9 +358,10 @@ function sameHarvested(a: readonly HarvestedChip[], b: readonly HarvestedChip[])
   )
 }
 
-function useHarvestedChips(): readonly HarvestedChip[] {
+function useHarvestedChips(active = true): readonly HarvestedChip[] {
   const [harvested, setHarvested] = useState<readonly HarvestedChip[]>(() => readCachedHarvestedChips())
   useEffect(() => {
+    if (!active) return
     const initialCached = readCachedHarvestedChips()
     let settled = initialCached.length === 0 || isPwaAuthLost()
     let settleTimer: ReturnType<typeof setTimeout> | null = null
@@ -363,14 +405,14 @@ function useHarvestedChips(): readonly HarvestedChip[] {
       }, HARVEST_SETTLE_MS)
       ;(settleTimer as { unref?: () => void }).unref?.()
     }
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, {
+    const unsubscribe = subscribeBodyMutations({
       childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['aria-label'],
+      attributes: ['aria-label'],
+      onMutation: sync,
     })
     const onAuthLost = (): void => {
+      lastWrittenHarvestedChipsJson = null
+      lastWrittenHarvestedChipsStorage = null
       if (settleTimer !== null) {
         clearTimeout(settleTimer)
         settleTimer = null
@@ -380,13 +422,13 @@ function useHarvestedChips(): readonly HarvestedChip[] {
       window.addEventListener('dsh-pwa:auth-lost', onAuthLost)
     }
     return () => {
-      observer.disconnect()
+      unsubscribe()
       if (settleTimer !== null) clearTimeout(settleTimer)
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
         window.removeEventListener('dsh-pwa:auth-lost', onAuthLost)
       }
     }
-  }, [])
+  }, [active])
   return harvested
 }
 
@@ -406,6 +448,7 @@ function activate(def: ChipDef, sessionId: string | undefined, downloadSessionLo
 /** Full props for the chip row. */
 export interface MobileHomeChipsProps {
   t: Translate<MobileNavKey>
+  active?: boolean
   sessionId: string | undefined
   downloadSessionLog: (id: string) => void
   onOpenPanel?: (start: () => void) => void
@@ -425,9 +468,16 @@ export interface MobileHomeChipsProps {
  * {@link useHarvestedChips} and appended after the hand-registered ones —
  * "装了新插件、chips 行零代码长出对应入口".
  */
-export function MobileHomeChips({ t, sessionId, downloadSessionLog, onOpenPanel, onCustomize }: MobileHomeChipsProps) {
-  const detected = useDetectedIds()
-  const harvested = useHarvestedChips()
+export function MobileHomeChips({
+  t,
+  active = true,
+  sessionId,
+  downloadSessionLog,
+  onOpenPanel,
+  onCustomize,
+}: MobileHomeChipsProps) {
+  const detected = useDetectedIds(active)
+  const harvested = useHarvestedChips(active)
   const prefs = useChipsPrefs()
   const visible = CHIP_DEFS.filter((def) => {
     if (!isChipEnabled(prefs, def.id)) return false

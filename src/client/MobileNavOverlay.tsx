@@ -5,6 +5,7 @@ import { getFocusableElements } from './a11y/useFocusTrap.ts'
 import { NS } from './locales.ts'
 import { collapseInitialLandscapePanels, LANDSCAPE_PHONE_QUERY } from './sidebar-panels.ts'
 import { findComposerInput } from './compat/composer-input.ts'
+import { mutationTouchesSelector, subscribeBodyMutations } from './effects/dom-observer-bus.ts'
 
 export interface MobileNavOverlayProps extends PropsRuntime<'shell.overlay'>, PropsLocale<typeof NS> {
   toggleSidebar: () => void
@@ -192,7 +193,6 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   useEffect(() => {
     if (!mobile) return
     let button: HTMLButtonElement | null = null
-    let observer: MutationObserver | null = null
     const syncFullscreenExpanded = (): void => {
       if (button === null) return
       const full = findFrame()?.hasAttribute('data-mobile-preview-full') ?? false
@@ -226,15 +226,19 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
       syncFullscreenExpanded()
     }
     ensure()
-    observer = new MutationObserver(ensure)
-    observer.observe(document.body, {
+    const unsubscribe = subscribeBodyMutations({
       childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['data-mobile-preview-full'],
+      attributes: ['data-mobile-preview-full'],
+      filter: (records) =>
+        records.some((record) =>
+          (record.type === 'attributes' && record.attributeName === 'data-mobile-preview-full')
+          || (button !== null && button.isConnected === false)
+          || mutationTouchesSelector([record], '[data-aionui-preview-col]', { checkAncestors: true }),
+        ),
+      onMutation: ensure,
     })
     return () => {
-      observer.disconnect()
+      unsubscribe()
       button?.remove()
     }
   }, [mobile, t])
@@ -250,7 +254,6 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   // is untouched.
   useEffect(() => {
     if (!mobile) return
-    let observer: MutationObserver | null = null
     const ensure = (): void => {
       const chip = document.querySelector(
         '[data-slot="conversation.input.dock"] [data-gitgraph-chip-anchor]',
@@ -261,10 +264,18 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
       if (chip.parentElement !== card) card.insertBefore(chip, card.firstChild)
     }
     ensure()
-    observer = new MutationObserver(ensure)
-    observer.observe(document.body, { childList: true, subtree: true })
+    const unsubscribe = subscribeBodyMutations({
+      childList: true,
+      filter: (records) =>
+        mutationTouchesSelector(
+          records,
+          '[data-slot="conversation.input.dock"], [data-gitgraph-chip-anchor], [data-composer-input], [class$="_card"]',
+          { checkAncestors: true },
+        ),
+      onMutation: ensure,
+    })
     return () => {
-      observer?.disconnect()
+      unsubscribe()
       const chip = document.querySelector(
         '[data-slot="conversation.input.dock"] [data-gitgraph-chip-anchor]',
       )
@@ -285,7 +296,6 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
   // querying the nav first makes the move a no-op there.
   useEffect(() => {
     if (!mobile) return
-    let observer: MutationObserver | null = null
     const ensure = (): void => {
       const dialog = document.querySelector('[aria-modal="true"]')
       if (dialog === null) return
@@ -300,9 +310,12 @@ export function MobileNavOverlay({ toggleSidebar, t }: MobileNavOverlayProps) {
       if (header.parentElement !== nav) nav.appendChild(header)
     }
     ensure()
-    observer = new MutationObserver(ensure)
-    observer.observe(document.body, { childList: true, subtree: true })
-    return () => observer?.disconnect()
+    return subscribeBodyMutations({
+      childList: true,
+      filter: (records) =>
+        mutationTouchesSelector(records, '[aria-modal="true"]', { checkAncestors: true }),
+      onMutation: ensure,
+    })
   }, [mobile])
 
   if (!tablet) return null
