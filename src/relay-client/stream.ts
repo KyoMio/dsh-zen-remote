@@ -121,8 +121,7 @@ class NdjsonLineAccumulator {
   private pendingChunks: Uint8Array[] = []
   private pendingBytes = 0
 
-  pushChunk(value: Uint8Array): Uint8Array[] {
-    const lines: Uint8Array[] = []
+  public *pushChunk(value: Uint8Array): Generator<Uint8Array> {
     let pos = 0
     while (pos < value.byteLength) {
       const nl = value.indexOf(0x0a, pos)
@@ -139,10 +138,10 @@ class NdjsonLineAccumulator {
       if (this.pendingBytes + segLen > MAX_STREAM_LINE_BYTES) {
         throw new RelayError('line-too-large', `relay stream line exceeded ${MAX_STREAM_LINE_BYTES} bytes`)
       }
-      lines.push(this.assembleLine(value, pos, nl, segLen))
+      const lineBytes = this.assembleLine(value, pos, nl, segLen)
       pos = nl + 1
+      yield lineBytes
     }
-    return lines
   }
 
   flushTail(): Uint8Array | undefined {
