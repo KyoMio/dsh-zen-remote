@@ -2068,16 +2068,6 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
     grid-template-columns: minmax(0, 1fr);
   }
 }
-@media (max-width: 1023px) {
-  [data-zen-remote="wizard"] .zr-wizard-select,
-  [data-zen-remote="wizard-card"] .zr-wizard-select,
-  [data-zen-remote="wizard-modal"] .zr-wizard-select,
-  [data-zen-remote="wizard-modal"] .zr-wizard-advSelect {
-    font-size: max(16px, calc(1em * var(--dsh-pwa-font-scale, 1)));
-    height: auto;
-    min-height: 36px;
-  }
-}
 @media (max-width: 767px) {
   [data-zen-remote="wizard-modal"],
   [data-zen-remote="wizard-card"] {

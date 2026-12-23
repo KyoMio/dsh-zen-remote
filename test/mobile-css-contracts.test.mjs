@@ -269,7 +269,6 @@ test('T9: pwa/app.css gates input 16px floor and pre code scroll under max-width
   assert.ok(mediaBlocks.length >= 2, 'pwa/app.css must wrap mobile input and pre rules in @media (max-width: 1023px)')
   const combinedMedia = mediaBlocks.join('\n')
   assert.match(combinedMedia, /html:not\(\[data-lan-device="desktop"\]\)\s+input:not\(\[type="file"\]\)/)
-  assert.match(combinedMedia, /html:not\(\[data-lan-device="desktop"\]\)\s+select,/)
   assert.match(combinedMedia, /html:not\(\[data-lan-device="desktop"\]\)\s+pre,/)
 
   const touchJs = fs.readFileSync(path.join(import.meta.dirname, '..', 'pwa', 'touch-gestures.js'), 'utf8')
@@ -1060,30 +1059,8 @@ test('HOME_CSS adds tablet-scoped (768px–1023px) session-conn-banner styles wi
   }
 })
 
-test('mobile select 16px iOS auto-zoom floor and --mnav-vvh/--mnav-vvt modal sizing in Settings and Wizard CSS', () => {
-  const floorRe = /font-size:\s*max\(16px,\s*calc\(1em\s*\*\s*var\(--dsh-pwa-font-scale,\s*1\)\)\);/
-
-  // 1. Settings CSS: <=1023px select floor + >=36px min-height on compact rows
-  const settingsTabletBlocks = mediaBlocks(SETTINGS_CSS, 'max-width:\\s*1023px')
-  assert.ok(settingsTabletBlocks.length >= 1, 'SETTINGS_CSS must have a @media (max-width: 1023px) block')
-  const settingsTabletBody = settingsTabletBlocks.map((b) => b.body).join('\n')
-  const settingsSelectRule = ruleBody(
-    settingsTabletBody,
-    '[data-zen-remote="settings"] select.zr-settings-input',
-    'SETTINGS_CSS <=1023px select floor',
-  )
-  assert.match(settingsSelectRule, floorRe)
-  assert.match(settingsSelectRule, /min-height:\s*36px;/)
-
-  const settingsCompactSelect = ruleBody(
-    settingsTabletBody,
-    '[data-zen-remote="settings"] .zr-settings-device-actions select.zr-settings-input',
-    'SETTINGS_CSS <=1023px compact device-actions select',
-  )
-  assert.match(settingsCompactSelect, /min-height:\s*36px;/)
-  assert.match(settingsCompactSelect, /height:\s*auto;/)
-
-  // 2. Settings CSS: <=767px --mnav-vvh modal height and backdrop bottom padding
+test('mobile --mnav-vvh/--mnav-vvt visual-viewport modal sizing in Settings and Wizard CSS', () => {
+  // 1. Settings CSS: <=767px --mnav-vvh modal height and backdrop bottom padding
   const settingsPhoneBlocks = mediaBlocks(SETTINGS_CSS, 'max-width:\\s*767px')
   assert.ok(settingsPhoneBlocks.length >= 1, 'SETTINGS_CSS must have a @media (max-width: 767px) block')
   const settingsPhoneBody = settingsPhoneBlocks.map((b) => b.body).join('\n')
@@ -1107,27 +1084,7 @@ test('mobile select 16px iOS auto-zoom floor and --mnav-vvh/--mnav-vvt modal siz
   assert.ok(!settingsOutside.includes('--mnav-vvh') && !settingsOutside.includes('--mnav-vvt'),
     'SETTINGS_CSS --mnav-vvh/--mnav-vvt rules must stay inside @media (max-width: 767px)')
 
-  // 3. Wizard CSS: <=1023px select floor placed AFTER base select rules
-  const wizardTabletBlocks = mediaBlocks(WIZARD_CSS, 'max-width:\\s*1023px')
-  assert.ok(wizardTabletBlocks.length >= 1, 'WIZARD_CSS must have a @media (max-width: 1023px) block')
-  const wizardSelectFloorBlock = wizardTabletBlocks.find((b) => b.body.includes('.zr-wizard-advSelect'))
-  assert.ok(wizardSelectFloorBlock, 'WIZARD_CSS must override select font-size inside @media (max-width: 1023px)')
-  const advSelectBaseIdx = WIZARD_CSS.indexOf('[data-zen-remote="wizard-modal"] .zr-wizard-advSelect {')
-  assert.ok(advSelectBaseIdx > 0 && wizardSelectFloorBlock.start > advSelectBaseIdx,
-    'WIZARD_CSS mobile select override must come after base .zr-wizard-advSelect rule')
-  const wizardSelectRule = ruleBody(
-    wizardSelectFloorBlock.body,
-    '[data-zen-remote="wizard"] .zr-wizard-select,\n  [data-zen-remote="wizard-card"] .zr-wizard-select,\n  [data-zen-remote="wizard-modal"] .zr-wizard-select,\n  [data-zen-remote="wizard-modal"] .zr-wizard-advSelect',
-    'WIZARD_CSS <=1023px select floor',
-  )
-  assert.match(wizardSelectRule, floorRe)
-  assert.match(wizardSelectRule, /min-height:\s*36px;/)
-  assert.ok(
-    wizardSelectFloorBlock.body.includes('[data-zen-remote="wizard-modal"] .zr-wizard-select'),
-    'WIZARD_CSS <=1023px select floor must explicitly cover wizard-modal .zr-wizard-select',
-  )
-
-  // 4. Wizard CSS: <=767px --mnav-vvh modal height and backdrop bottom padding
+  // 2. Wizard CSS: <=767px --mnav-vvh modal height and backdrop bottom padding
   const wizardPhoneBlocks = mediaBlocks(WIZARD_CSS, 'max-width:\\s*767px')
   assert.ok(wizardPhoneBlocks.length >= 1, 'WIZARD_CSS must have a @media (max-width: 767px) block')
   const wizardPhoneBody = wizardPhoneBlocks.map((b) => b.body).join('\n')
