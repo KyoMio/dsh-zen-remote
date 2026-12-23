@@ -1,0 +1,452 @@
+import { DEFAULT_SETTINGS, currentUtcYearMonth } from '../store/types.js';
+import type { GatewayStore } from '../store/types.js';
+import { DEFAULT_ADVANCED_TUNING } from '../store/advanced-tuning.js';
+import type { RuntimeStatsSnapshot } from '../http/auth.js';
+import {
+  RELAY_FRAME_TYPE_HELLO,
+  RELAY_MAX_NON_HELLO_CONTROL_FRAME_BYTES,
+  readRelayHeader,
+} from './relay-frame.js';
+import type { PeerRateLimiter } from './rate-limiter.js';
+import type { RelayAdmission, RelayAuthority, RelayResidence } from './relay-authority.js';
+import type { RelayUsageMeter } from './relay-usage-meter.js';
+import { sendJson } from './hub-connections.js';
+import type { ConnState } from './hub-connections.js';
+
+const RELAY_FRAME_TYPE_DATA = 0x03;
+
+/**
+ * In-memory snapshot of a network owner's effective relay rate and monthly quota.
+ * Lazily loaded on registration or first frame; invalidated on UTC month rollover,
+ * group expiration, refreshQuota, or settings updates.
+ */
+export interface OwnerQuotaSnapshot {
+  ownerId: string;
+  isAdmin: boolean;
+  relayRateKbps: number;
+  monthlyRelayQuotaBytes: number | null;
+  dbUsedBytes: number;
+  yearMonth: string;
+  expiresAtMs: number | null;
+  seqBeforeRead: number;
+}
+
+export type RelayTrafficDecision =
+  | { kind: 'ok'; usedMeter: boolean }
+  | { kind: 'defer_or_quota' }
+  | { kind: 'quota' }
+  | { kind: 'rate' }
+  | { kind: 'unavailable' };
+
+export interface HubRelayQuotaDeps {
+  store: Pick<GatewayStore, 'getNetwork' | 'findUserById' | 'resolveEffectiveUserQuota'>;
+  limiter: PeerRateLimiter;
+  relayAuthority: RelayAuthority | undefined;
+  relayMeter: RelayUsageMeter | undefined;
+  now: () => number;
+  maxTargetBufferedBytes: number;
+  isClosed: () => boolean;
+  getAuthorizedConn: (networkId: string, nodeId: string) => ConnState | undefined;
+  getNetworkConns: (networkId: string) => ReadonlyMap<string, ConnState> | undefined;
+  getAllNetworks: () => ReadonlyMap<string, ReadonlyMap<string, ConnState>>;
+  getOwnerDisabledEpoch: (ownerId: string) => number;
+}
+
+export class HubRelayQuotaManager {
+  private readonly deps: HubRelayQuotaDeps;
+  private rateKbps: number = DEFAULT_SETTINGS.relayRateKbps;
+  maxTargetBufferedBytes: number;
+  controlRateMaxBytesPerSec: number = DEFAULT_ADVANCED_TUNING.gateway.controlRateMaxKbps * 1024;
+  readonly ownerQuotaByNetwork = new Map<string, OwnerQuotaSnapshot>();
+  private readonly ownerQuotaLoading = new Map<string, Promise<OwnerQuotaSnapshot | null>>();
+  readonly pendingRelayBytesByOwner = new Map<string, number>();
+  readonly monthlyQuotaDroppedByNetwork = new Map<string, number>();
+  private readonly networkOwnerById = new Map<string, string>();
+  private committedFlushSeq = 0;
+
+  constructor(deps: HubRelayQuotaDeps) {
+    this.deps = deps;
+    this.maxTargetBufferedBytes = deps.maxTargetBufferedBytes;
+  }
+
+  setRateKbps(kbps: number): void {
+    this.rateKbps = kbps;
+  }
+
+  onSettingsChanged(relayRateKbps: number): void {
+    this.rateKbps = relayRateKbps;
+    this.ownerQuotaByNetwork.clear();
+  }
+
+  recordNetworkOwner(networkId: string, ownerId: string): void {
+    this.networkOwnerById.set(networkId, ownerId);
+  }
+
+  prewarmOwnerQuota(networkId: string): void {
+    void this.loadOwnerQuota(networkId).then((snapshot) => this.storeOwnerQuota(networkId, snapshot));
+  }
+
+  onNetworkDeleted(networkId: string): void {
+    this.ownerQuotaByNetwork.delete(networkId);
+    this.monthlyQuotaDroppedByNetwork.delete(networkId);
+  }
+
+  onUserDisabled(userId: string): void {
+    for (const [networkId, entry] of [...this.ownerQuotaByNetwork]) {
+      if (entry.ownerId !== userId) continue;
+      this.ownerQuotaByNetwork.delete(networkId);
+      this.monthlyQuotaDroppedByNetwork.delete(networkId);
+    }
+    this.pendingRelayBytesByOwner.delete(userId);
+  }
+
+  relayDirection(conn: ConnState): 'out' | 'in' {
+    if (conn.deviceRole === 'owner') return 'out';
+    if (conn.deviceRole === 'member') return 'in';
+    const netOwnerId = this.networkOwnerById.get(conn.networkId) ?? this.ownerQuotaByNetwork.get(conn.networkId)?.ownerId;
+    return netOwnerId !== undefined && conn.ownerId === netOwnerId ? 'out' : 'in';
+  }
+
+  relayBinary(conn: ConnState | null, buf: Buffer, allowDefer = true): void {
+    if (conn === null || conn.state !== 'authorized') return;
+    if (conn.ws.readyState !== conn.ws.OPEN) return;
+    const header = readRelayHeader(buf);
+    if (header === null || header.srcNodeId !== conn.nodeId || header.dstNodeId === conn.nodeId) return;
+    const target = this.deps.getAuthorizedConn(conn.networkId, header.dstNodeId);
+    if (target === undefined || target.ws.readyState !== target.ws.OPEN) return;
+    const isDataFrame = header.frameType === RELAY_FRAME_TYPE_DATA;
+    const isHelloFrame = header.frameType === RELAY_FRAME_TYPE_HELLO;
+    if (!isDataFrame && !isHelloFrame && buf.length > RELAY_MAX_NON_HELLO_CONTROL_FRAME_BYTES) return;
+    if (isDataFrame && target.ws.bufferedAmount > this.maxTargetBufferedBytes) return;
+    if (!isDataFrame) {
+      const maxControlBufferedBytes = Math.max(this.maxTargetBufferedBytes * 2, 1024 * 1024);
+      if (target.ws.bufferedAmount > maxControlBufferedBytes) return;
+    }
+    const traffic = this.authorizeRelayTraffic({
+      conn,
+      networkId: conn.networkId,
+      bytes: buf.length,
+      isDataFrame,
+      scope: { networkId: conn.networkId, nodeId: conn.nodeId, peerNodeId: header.dstNodeId },
+    });
+    if (traffic.kind === 'defer_or_quota') {
+      if (allowDefer) {
+        const sourceAdmission = conn.stunAdmission;
+        const targetAdmission = target.stunAdmission;
+        if (this.deps.relayMeter?.deferFrame(conn.networkId, buf.length, isDataFrame, () => {
+          if (
+            conn.stunAdmission !== sourceAdmission ||
+            target.stunAdmission !== targetAdmission ||
+            this.deps.getAuthorizedConn(conn.networkId, conn.nodeId) !== conn ||
+            this.deps.getAuthorizedConn(conn.networkId, target.nodeId) !== target
+          ) return;
+          this.relayBinary(conn, buf, false);
+        })) return;
+      }
+      this.recordMonthlyQuotaDrop(conn.networkId);
+      return;
+    }
+    if (traffic.kind !== 'ok') return;
+    target.ws.send(buf, { binary: true }, () => { /* write failure handled by close event */ });
+    if (traffic.usedMeter) return;
+    this.recordPendingRelayBytes(conn.networkId, conn.ownerId, buf.length);
+  }
+
+  recordMonthlyQuotaDrop(networkId: string): void {
+    this.monthlyQuotaDroppedByNetwork.set(
+      networkId,
+      (this.monthlyQuotaDroppedByNetwork.get(networkId) ?? 0) + 1,
+    );
+  }
+
+  recordPendingRelayBytes(networkId: string, ownerId: string, bytes: number): void {
+    this.networkOwnerById.set(networkId, ownerId);
+    this.pendingRelayBytesByOwner.set(
+      ownerId,
+      (this.pendingRelayBytesByOwner.get(ownerId) ?? 0) + bytes,
+    );
+  }
+
+  authorizeRelayTraffic(opts: {
+    conn: ConnState;
+    networkId: string;
+    bytes: number;
+    isDataFrame: boolean;
+    scope: { networkId: string; nodeId: string; peerNodeId: string };
+  }): RelayTrafficDecision {
+    const quota = this.currentOwnerQuota(opts.networkId);
+    const meteredQuota =
+      quota !== null && !quota.isAdmin && quota.monthlyRelayQuotaBytes !== null ? quota : null;
+    let charge: (() => void) | null | undefined;
+    try {
+      charge = this.deps.relayMeter?.reserveFrame(opts.networkId, opts.bytes, opts.isDataFrame, this.relayDirection(opts.conn));
+    } catch (err) {
+      console.warn('[gateway] relay usage reserve failed:', err instanceof Error ? err.message : String(err));
+      return { kind: 'unavailable' };
+    }
+    if (charge === null) return { kind: 'defer_or_quota' };
+    if (
+      this.deps.relayMeter === undefined &&
+      opts.isDataFrame &&
+      meteredQuota !== null &&
+      meteredQuota.monthlyRelayQuotaBytes !== null &&
+      meteredQuota.dbUsedBytes + (this.pendingRelayBytesByOwner.get(meteredQuota.ownerId) ?? 0) >=
+        meteredQuota.monthlyRelayQuotaBytes
+    ) {
+      this.recordMonthlyQuotaDrop(opts.networkId);
+      return { kind: 'quota' };
+    }
+    const configuredRateKbps = quota === null ? this.rateKbps : quota.relayRateKbps;
+    const distributed = this.deps.relayAuthority?.metersNetwork(opts.networkId) ?? false;
+    const effectiveRateKbps =
+      distributed && this.deps.relayAuthority !== undefined
+        ? this.deps.relayAuthority.rateShare(configuredRateKbps)
+        : configuredRateKbps;
+    const controlRateBytesPerSec = Math.min(
+      this.controlRateMaxBytesPerSec,
+      Math.max(64 * 1024, Math.ceil(effectiveRateKbps * 1024 * 0.12)),
+    );
+    const allowed = opts.isDataFrame
+      ? this.deps.limiter.tryRelay(opts.scope, opts.bytes, effectiveRateKbps, distributed)
+      : this.deps.limiter.tryRelayControl(opts.scope, opts.bytes, controlRateBytesPerSec);
+    if (!allowed) return { kind: 'rate' };
+    if (charge !== undefined) {
+      try {
+        charge();
+      } catch (err) {
+        console.warn('[gateway] primary relay usage journal failed:', err instanceof Error ? err.message : String(err));
+        return { kind: 'unavailable' };
+      }
+      return { kind: 'ok', usedMeter: true };
+    }
+    return { kind: 'ok', usedMeter: false };
+  }
+
+  consumeTunnelTraffic(
+    networkId: string,
+    nodeId: string,
+    bytes: number,
+    onLeaseSettled?: (ready: boolean) => void,
+  ): { allowed: boolean; retryAfterMs: number; deferred?: boolean; reason?: 'quota' | 'rate' | 'unavailable' } {
+    if (this.deps.isClosed() || bytes <= 0) return { allowed: false, retryAfterMs: 0, reason: 'unavailable' };
+    const conn = this.deps.getAuthorizedConn(networkId, nodeId);
+    if (conn === undefined || conn.state !== 'authorized') {
+      return { allowed: false, retryAfterMs: 0, reason: 'unavailable' };
+    }
+    const result = this.authorizeRelayTraffic({
+      conn,
+      networkId,
+      bytes,
+      isDataFrame: true,
+      scope: { networkId, nodeId, peerNodeId: '__pwa__' },
+    });
+    if (result.kind === 'defer_or_quota') {
+      if (onLeaseSettled !== undefined && this.deps.relayMeter?.onLeaseSettled(networkId, true, onLeaseSettled)) {
+        return { allowed: false, retryAfterMs: 0, deferred: true };
+      }
+      this.recordMonthlyQuotaDrop(networkId);
+      return { allowed: false, retryAfterMs: 0, reason: 'quota' };
+    }
+    if (result.kind === 'quota') return { allowed: false, retryAfterMs: 0, reason: 'quota' };
+    if (result.kind === 'rate') return { allowed: false, retryAfterMs: 50, reason: 'rate' };
+    if (result.kind === 'unavailable') return { allowed: false, retryAfterMs: 0, reason: 'unavailable' };
+    if (!result.usedMeter) this.recordPendingRelayBytes(networkId, conn.ownerId, bytes);
+    return { allowed: true, retryAfterMs: 0 };
+  }
+
+  async loadOwnerQuota(networkId: string): Promise<OwnerQuotaSnapshot | null> {
+    const inFlight = this.ownerQuotaLoading.get(networkId);
+    if (inFlight !== undefined) return inFlight;
+    const load = (async (): Promise<OwnerQuotaSnapshot | null> => {
+      try {
+        const network = await this.deps.store.getNetwork(networkId);
+        if (network === null) return null;
+        this.networkOwnerById.set(networkId, network.ownerId);
+        const owner = await this.deps.store.findUserById(network.ownerId);
+        if (owner === null) return null;
+        const seqBeforeRead = this.committedFlushSeq;
+        const disabledEpochAtRead = this.deps.getOwnerDisabledEpoch(network.ownerId);
+        const quota = await this.deps.store.resolveEffectiveUserQuota(network.ownerId, this.deps.now());
+        if (this.deps.getOwnerDisabledEpoch(network.ownerId) !== disabledEpochAtRead) return null;
+        const parsedExpiresAt = quota.groupExpiresAt !== null ? Date.parse(quota.groupExpiresAt) : Number.NaN;
+        const expiresAtMs =
+          !quota.isExpiredFallback && quota.groupExpiresAt !== null && Number.isFinite(parsedExpiresAt)
+            ? parsedExpiresAt
+            : null;
+        return {
+          ownerId: network.ownerId,
+          isAdmin: owner.role === 'admin',
+          relayRateKbps: quota.group.relayRateKbps,
+          monthlyRelayQuotaBytes: quota.group.monthlyRelayQuotaBytes,
+          dbUsedBytes: quota.monthlyRelayUsedBytes,
+          yearMonth: quota.yearMonth,
+          expiresAtMs,
+          seqBeforeRead,
+        };
+      } catch {
+        return null;
+      } finally {
+        this.ownerQuotaLoading.delete(networkId);
+      }
+    })();
+    this.ownerQuotaLoading.set(networkId, load);
+    return load;
+  }
+
+  storeOwnerQuota(networkId: string, snapshot: OwnerQuotaSnapshot | null): void {
+    if (snapshot === null || this.deps.isClosed()) return;
+    this.ownerQuotaByNetwork.set(networkId, snapshot);
+  }
+
+  currentOwnerQuota(networkId: string): OwnerQuotaSnapshot | null {
+    const cached = this.ownerQuotaByNetwork.get(networkId);
+    if (cached !== undefined) {
+      const expired =
+        currentUtcYearMonth(this.deps.now()) !== cached.yearMonth ||
+        (cached.expiresAtMs !== null && this.deps.now() >= cached.expiresAtMs);
+      if (!expired) return cached;
+      this.ownerQuotaByNetwork.delete(networkId);
+    }
+    void this.loadOwnerQuota(networkId).then((snapshot) => this.storeOwnerQuota(networkId, snapshot));
+    return null;
+  }
+
+  async refreshQuota(userId?: string): Promise<void> {
+    const targets: string[] = [];
+    for (const [networkId, entry] of this.ownerQuotaByNetwork) {
+      if (userId === undefined || entry.ownerId === userId) targets.push(networkId);
+    }
+    for (const networkId of targets) this.ownerQuotaByNetwork.delete(networkId);
+    await Promise.all(
+      targets.map((networkId) =>
+        this.loadOwnerQuota(networkId).then((snapshot) => this.storeOwnerQuota(networkId, snapshot)),
+      ),
+    );
+  }
+
+  getMonthlyQuotaDroppedCount(networkId?: string): number {
+    if (networkId === undefined) {
+      let total = 0;
+      for (const count of this.monthlyQuotaDroppedByNetwork.values()) total += count;
+      return total;
+    }
+    return this.monthlyQuotaDroppedByNetwork.get(networkId) ?? 0;
+  }
+
+  handleRelayControl(conn: ConnState, admission: RelayAdmission, message: Record<string, unknown>): void {
+    const authority = this.deps.relayAuthority;
+    if (authority === undefined) return;
+    if (message['type'] === 'relay-catalog') {
+      sendJson(conn.ws, { type: 'relay-catalog', relays: authority.catalog(admission), residences: authority.residences(admission) });
+      return;
+    }
+    const relayId = message['relayId'];
+    const purpose = message['purpose'];
+    const requestId = message['requestId'];
+    if (
+      typeof relayId !== 'string' ||
+      (purpose !== 'send' && purpose !== 'receive') ||
+      typeof requestId !== 'string' ||
+      !/^[a-zA-Z0-9_-]{1,48}$/.test(requestId)
+    ) return;
+    const ticket = authority.issue(admission, relayId, purpose, this.relayDirection(conn));
+    sendJson(conn.ws, { type: 'relay-ticket', requestId, ticket });
+  }
+
+  announceRelayResidence(residence: RelayResidence | null, admission: RelayAdmission): void {
+    const message = { type: 'relay-residence', nodeId: admission.nodeId, residence };
+    for (const conn of this.deps.getNetworkConns(admission.networkId)?.values() ?? []) {
+      if (conn.relayAdmission !== undefined) sendJson(conn.ws, message);
+    }
+  }
+
+  reconcileFlushedBytes(byteBatch: ReadonlyArray<{ networkId: string; bytes: number }>, seenAtIso: string): void {
+    const flushSeq = ++this.committedFlushSeq;
+    const confirmedByNetwork = new Map<string, number>();
+    for (const item of byteBatch) {
+      confirmedByNetwork.set(item.networkId, (confirmedByNetwork.get(item.networkId) ?? 0) + item.bytes);
+    }
+    const confirmedByOwner = new Map<string, number>();
+    for (const [networkId, bytes] of confirmedByNetwork) {
+      const ownerId = this.networkOwnerById.get(networkId) ?? this.ownerQuotaByNetwork.get(networkId)?.ownerId;
+      if (ownerId === undefined) continue;
+      confirmedByOwner.set(ownerId, (confirmedByOwner.get(ownerId) ?? 0) + bytes);
+    }
+    for (const [ownerId, delta] of confirmedByOwner) {
+      const pending = this.pendingRelayBytesByOwner.get(ownerId);
+      if (pending === undefined) continue;
+      const next = pending - delta;
+      if (next > 0) this.pendingRelayBytesByOwner.set(ownerId, next);
+      else this.pendingRelayBytesByOwner.delete(ownerId);
+    }
+    const yearMonth = seenAtIso.slice(0, 7);
+    for (const entry of this.ownerQuotaByNetwork.values()) {
+      const delta = confirmedByOwner.get(entry.ownerId);
+      if (delta === undefined) continue;
+      if (entry.yearMonth !== yearMonth || entry.seqBeforeRead >= flushSeq) continue;
+      entry.dbUsedBytes += delta;
+      entry.seqBeforeRead = flushSeq;
+    }
+  }
+
+  networkLiveRelayKbps(networkId: string, precomputedPrimaryKbps?: number): number {
+    return precomputedPrimaryKbps ?? this.deps.limiter.liveRelayKbpsByNetwork(networkId);
+  }
+
+  getRelayKbpsByUser(userId: string): number {
+    const allNetworks = this.deps.getAllNetworks();
+    if (allNetworks.size === 0) return 0;
+    const ratesByNetwork = this.deps.limiter.snapshotAllNetworkRates();
+    let total = 0;
+    for (const [networkId, net] of allNetworks) {
+      const owned = [...net.values()].some((conn) => conn.ownerId === userId);
+      if (owned) total += this.networkLiveRelayKbps(networkId, ratesByNetwork.get(networkId) ?? 0);
+    }
+    return total;
+  }
+
+  getTotalLiveRelayKbps(): number {
+    const allNetworks = this.deps.getAllNetworks();
+    if (allNetworks.size === 0) return 0;
+    const ratesByNetwork = this.deps.limiter.snapshotAllNetworkRates();
+    let total = 0;
+    for (const networkId of allNetworks.keys()) {
+      total += this.networkLiveRelayKbps(networkId, ratesByNetwork.get(networkId) ?? 0);
+    }
+    return total;
+  }
+
+  snapshotRuntimeStats(): RuntimeStatsSnapshot {
+    const allNetworks = this.deps.getAllNetworks();
+    const ratesByNetwork = this.deps.limiter.snapshotAllNetworkRates();
+    let totalOnlineDevices = 0;
+    let totalLiveRelayKbps = 0;
+    const onlineByUser = new Map<string, number>();
+    const relayKbpsByUser = new Map<string, number>();
+    for (const [networkId, net] of allNetworks) {
+      const networkRate = this.networkLiveRelayKbps(networkId, ratesByNetwork.get(networkId) ?? 0);
+      totalLiveRelayKbps += networkRate;
+      let firstOwner: string | null = null;
+      let ownersForNet: Set<string> | null = null;
+      for (const conn of net.values()) {
+        totalOnlineDevices += 1;
+        onlineByUser.set(conn.ownerId, (onlineByUser.get(conn.ownerId) ?? 0) + 1);
+        if (firstOwner === null) {
+          firstOwner = conn.ownerId;
+        } else if (firstOwner !== conn.ownerId) {
+          if (ownersForNet === null) ownersForNet = new Set([firstOwner]);
+          ownersForNet.add(conn.ownerId);
+        }
+      }
+      if (networkRate <= 0) continue;
+      if (ownersForNet !== null) {
+        for (const ownerId of ownersForNet) {
+          relayKbpsByUser.set(ownerId, (relayKbpsByUser.get(ownerId) ?? 0) + networkRate);
+        }
+      } else if (firstOwner !== null) {
+        relayKbpsByUser.set(firstOwner, (relayKbpsByUser.get(firstOwner) ?? 0) + networkRate);
+      }
+    }
+    return { totalOnlineDevices, totalLiveRelayKbps, onlineByUser, relayKbpsByUser };
+  }
+}
