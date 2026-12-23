@@ -1440,14 +1440,17 @@ test('toNdcIceServers maps TURN-TLS/TCP/UDP and STUN entries for node-datachanne
     { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
     { urls: ['stun:stun.example.test:3478', 'turn:relay.example.test:3478?transport=udp'], username: 'u2', credential: 'p2' },
     { urls: 'turn:relay.example.test:3478?transport=tcp', username: 'u3', credential: 'p3' },
+    { urls: ['stun:[2001:db8::1]:3478', 'stun:[2001:db8::2]', 'stuns:stun.example.test:5349'] },
     { urls: 'http://evil.example.test:3478', username: 'bad', credential: 'bad' },
   ])
   const mapped = toNdcIceServers(normalized)
   assert.deepEqual(mapped, [
     { hostname: 'relay.example.test', port: 5349, username: 'u1', password: 'p1', relayType: 'TurnTls' },
-    'stun:stun.example.test:3478',
+    { hostname: 'stun.example.test', port: 3478 },
     { hostname: 'relay.example.test', port: 3478, username: 'u2', password: 'p2', relayType: 'TurnUdp' },
     { hostname: 'relay.example.test', port: 3478, username: 'u3', password: 'p3', relayType: 'TurnTcp' },
+    { hostname: '2001:db8::1', port: 3478 },
+    { hostname: '2001:db8::2', port: 3478 },
   ])
   const probePc = new ndc.PeerConnection('zr-ice-map', { iceServers: mapped })
   probePc.close()
@@ -1468,12 +1471,19 @@ test('HostedDirectBridge keeps desktop ICE authoritative and rejects client over
   )
   assert.deepEqual(desktopMapped, [
     { hostname: '127.0.0.1', port: 1, username: 'u', password: 'p', relayType: 'TurnTls' },
-    'stun:127.0.0.1:1',
+    { hostname: '127.0.0.1', port: 1 },
   ])
-  assert.deepEqual(
-    resolveHostedIceServers([], ['stun:desk.example.test:3478'], ['stun:client.example.test:3478']),
-    ['stun:desk.example.test:3478'],
+  const desktopIpv6Stun = resolveHostedIceServers(
+    [],
+    ['stun:desk.example.test', 'stun:desk.example.test:3478', 'stun:[2001:db8::1]:3478', 'stun:[2001:db8::1]', 'stuns:desk.example.test:5349'],
+    ['stun:client.example.test:3478'],
   )
+  assert.deepEqual(desktopIpv6Stun, [
+    { hostname: 'desk.example.test', port: 3478 },
+    { hostname: '2001:db8::1', port: 3478 },
+  ])
+  const ipv6StunPc = new ndc.PeerConnection('zr-ipv6-stun', { iceServers: desktopIpv6Stun })
+  ipv6StunPc.close()
   assert.deepEqual(
     resolveHostedIceServers([], [
       'stun:[:::]:3478',
@@ -1483,7 +1493,10 @@ test('HostedDirectBridge keeps desktop ICE authoritative and rejects client over
       'stun:desk.example.test:3478',
       ...Array.from({ length: 20 }, (_, i) => `stun:d${i}.example.test:3478`),
     ], ['stun:client.example.test:3478']),
-    ['stun:desk.example.test:3478', ...Array.from({ length: 15 }, (_, i) => `stun:d${i}.example.test:3478`)],
+    [
+      { hostname: 'desk.example.test', port: 3478 },
+      ...Array.from({ length: 15 }, (_, i) => ({ hostname: `d${i}.example.test`, port: 3478 })),
+    ],
   )
   assert.deepEqual(
     resolveHostedIceServers([], ['stun:[:::]:3478', 'turns:evil.example.test:5349?transport=tcp'], ['stun:client.example.test:3478']),
@@ -1491,29 +1504,44 @@ test('HostedDirectBridge keeps desktop ICE authoritative and rejects client over
     'desktop STUN config that sanitizes to empty must not fall back to client input',
   )
   assert.deepEqual(
-    resolveHostedIceServers([], [], [
-      'stun:ok.example.test:3478',
-      'stun:ok.example.test:3478',
-      'stuns:ok2.example.test',
-      'turns:evil.example.test:5349?transport=tcp',
-      'turn:evil.example.test:3478',
-      'stun:bad..host:3478',
-      'stun:[:::]:3478',
-      'stun:host:0',
-      'http://evil.example.test',
-      ...Array.from({ length: 12 }, (_, i) => `stun:cap${i}.example.test:3478`),
-    ]),
+    resolveHostedIceServers([{ urls: 'stuns:desk.example.test:5349' }], ['stun:desk.example.test:3478'], ['stun:client.example.test:3478']),
+    [],
+    'desktop ICE config with only stuns: must not fall back to STUN or client input',
+  )
+  assert.deepEqual(
+    resolveHostedIceServers([], ['stuns:desk.example.test:5349'], ['stun:client.example.test:3478']),
+    [],
+    'desktop STUN config with only stuns: must not fall back to client input',
+  )
+  const legacyClientStun = resolveHostedIceServers([], [], [
+    'stun:ok.example.test',
+    'stun:ok.example.test:3478',
+    'stun:[2001:db8::10]',
+    'stun:[2001:db8::10]:3478',
+    'stuns:ok2.example.test',
+    'turns:evil.example.test:5349?transport=tcp',
+    'turn:evil.example.test:3478',
+    'stun:bad..host:3478',
+    'stun:[:::]:3478',
+    'stun:host:0',
+    'http://evil.example.test',
+    ...Array.from({ length: 12 }, (_, i) => `stun:cap${i}.example.test:3478`),
+  ])
+  assert.deepEqual(
+    legacyClientStun,
     [
-      'stun:ok.example.test:3478',
-      'stuns:ok2.example.test',
-      'stun:cap0.example.test:3478',
-      'stun:cap1.example.test:3478',
-      'stun:cap2.example.test:3478',
-      'stun:cap3.example.test:3478',
-      'stun:cap4.example.test:3478',
-      'stun:cap5.example.test:3478',
+      { hostname: 'ok.example.test', port: 3478 },
+      { hostname: '2001:db8::10', port: 3478 },
+      { hostname: 'cap0.example.test', port: 3478 },
+      { hostname: 'cap1.example.test', port: 3478 },
+      { hostname: 'cap2.example.test', port: 3478 },
+      { hostname: 'cap3.example.test', port: 3478 },
+      { hostname: 'cap4.example.test', port: 3478 },
+      { hostname: 'cap5.example.test', port: 3478 },
     ],
   )
+  const legacyClientPc = new ndc.PeerConnection('zr-legacy-client-stun', { iceServers: legacyClientStun })
+  legacyClientPc.close()
   const bridge = new HostedDirectBridge({
     getTargetPort: () => 1,
     getIceServers: () => servers,
@@ -1902,6 +1930,116 @@ test('HostedDirectBridge diagnostics: one telemetry error per signaling failure,
     assert.equal(st.pcClosed, 1)
     assert.ok(logs.some((l) => l.includes('dc error')))
     assert.ok(logs.some((l) => l.includes('dc closed')))
+  } finally {
+    bridge.close()
+  }
+})
+
+test('HostedDirectBridge isolates remote candidate errors per candidate and records sanitized diagnostics', async (t) => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  t.after(() => t.mock.timers.reset())
+  const telemetry = []
+  const logs = []
+  const addedCandidates = []
+  const harness = createMockNdcHarness()
+  const BasePeerConnection = harness.ndc.PeerConnection
+  harness.ndc.PeerConnection = class extends BasePeerConnection {
+    setRemoteDescription(sdp, type) {
+      if (sdp === 'BAD_SDP') throw new Error('invalid sdp payload')
+      super.setRemoteDescription(sdp, type)
+    }
+    addRemoteCandidate(candidate, mid) {
+      if (candidate.includes('malformed')) {
+        throw new Error('libdatachannel error while adding remote candidate: Invalid candidate format 203.0.113.99')
+      }
+      addedCandidates.push({ candidate, mid })
+    }
+  }
+
+  const bridge = new HostedDirectBridge({
+    getTargetPort: () => 8080,
+    gatherTimeoutMs: 150,
+    loadNdc: async () => harness.ndc,
+    onLog: (m) => logs.push(m),
+    onTelemetryError: (ev) => telemetry.push(ev.errorCode),
+  })
+  try {
+    // 1. Mixed malformed and valid candidates: valid candidates before and after
+    //    the malformed ones are still added, and handshake succeeds.
+    const validFirst = 'candidate:1 1 udp 2122260223 192.0.2.10 50000 typ host'
+    const malformedFirst = 'candidate:malformed-1 203.0.113.99 garbage'
+    const validSecond = 'candidate:2 1 udp 1686052607 198.51.100.20 50001 typ srflx'
+    const malformedSecond = 'candidate:malformed-2 203.0.113.99 garbage'
+    const validThird = 'candidate:3 1 udp 41885439 198.51.100.30 50002 typ relay'
+
+    const mixedRes = await signalAndDrain(bridge, {
+      deviceId: 'dev-mixed',
+      offerSdp: 'v=0',
+      candidates: [
+        { candidate: validFirst, sdpMid: '0' },
+        { candidate: malformedFirst, sdpMid: '0' },
+        { candidate: validSecond, sdpMid: '1' },
+        { candidate: malformedSecond },
+        { candidate: validThird },
+      ],
+    }, t)
+    assert.equal(mixedRes.ok, true, 'mixed candidate list must still complete handshake')
+    assert.deepEqual(addedCandidates, [
+      { candidate: validFirst, mid: '0' },
+      { candidate: validSecond, mid: '1' },
+      { candidate: validThird, mid: '0' },
+    ], 'all valid candidates must still be added around malformed candidates')
+    assert.equal(bridge.stats().remoteCandidateErrors, 2)
+    assert.deepEqual(telemetry, [], 'remote candidate errors must not emit webrtc_signal_failed')
+
+    // Diagnostics and logs must not leak raw error text, candidate strings, or IPs.
+    const serializedStats = JSON.stringify(bridge.stats())
+    const serializedLogs = JSON.stringify(logs)
+    for (const secret of ['Invalid candidate format', 'libdatachannel', 'malformed', '203.0.113.99']) {
+      assert.ok(!serializedStats.includes(secret), `stats must not leak ${secret}`)
+      assert.ok(!serializedLogs.includes(secret), `logs must not leak ${secret}`)
+    }
+    assert.equal(
+      logs.filter((l) => l.startsWith('remote candidate error session=')).length,
+      2,
+      'each remote candidate error emits a sanitized log with short session id and count',
+    )
+
+    // Subsequent real DC error on the same session still emits terminal telemetry,
+    // confirming remote candidate errors left session.telemetryEmitted untouched.
+    const mixedPc = harness.peers[harness.peers.length - 1]
+    const dc = new harness.MockDc('zr-direct-v1', true)
+    mixedPc.emitDataChannel(dc)
+    dc.emitError('sctp-reset')
+    assert.deepEqual(telemetry, ['webrtc_dc_error'], 'real terminal error after candidate errors still reports once')
+    telemetry.length = 0
+
+    // 2. All remote candidates fail: handshake still returns ok: true (not invalid-offer).
+    const allBadRes = await signalAndDrain(bridge, {
+      deviceId: 'dev-all-bad',
+      offerSdp: 'v=0',
+      candidates: [
+        { candidate: 'candidate:malformed-a 203.0.113.99', sdpMid: '0' },
+        { candidate: 'candidate:malformed-b 203.0.113.99', sdpMid: '0' },
+      ],
+    }, t)
+    assert.equal(allBadRes.ok, true, 'all-malformed candidate list must not return invalid-offer')
+    assert.equal(bridge.stats().remoteCandidateErrors, 4)
+    assert.deepEqual(telemetry, [], 'all-malformed candidates must not emit webrtc_signal_failed')
+
+    // 3. setRemoteDescription failure still returns invalid-offer and emits
+    //    webrtc_signal_failed once without incrementing remoteCandidateErrors.
+    const badOfferRes = await signalAndDrain(bridge, {
+      deviceId: 'dev-bad-sdp',
+      offerSdp: 'BAD_SDP',
+      candidates: [{ candidate: validFirst, sdpMid: '0' }],
+    }, t)
+    assert.equal(badOfferRes.ok, false)
+    assert.equal(badOfferRes.reason, 'invalid-offer')
+    assert.deepEqual(telemetry, ['webrtc_signal_failed'])
+    assert.equal(bridge.stats().remoteCandidateErrors, 4)
+    assert.equal(bridge.stats().signalFailures['invalid-offer'], 1)
   } finally {
     bridge.close()
   }
@@ -5083,6 +5221,7 @@ test('hasTurnIceServer detects TURN objects and desktop ICE budgets stay strictl
 
   assert.equal(hasTurnIceServer([]), false)
   assert.equal(hasTurnIceServer(['stun:stun.example.test:3478']), false)
+  assert.equal(hasTurnIceServer([{ hostname: 'stun.example.test', port: 3478 }]), false)
   assert.equal(
     hasTurnIceServer(resolveHostedIceServers([{ urls: 'stun:stun.example.test:3478' }], undefined)),
     false,
