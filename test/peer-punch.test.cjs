@@ -36,6 +36,7 @@ const {
   PeerPunchManager,
   collectLanEndpoints,
   classifyPunchEndpoint,
+  DELAYED_COORDINATE_HOLD_GRACE_MS,
 } = require('../lib/peer/punch.js')
 const { generatePeerIdentity, buildPeerHandshakeEnvelope, generateEphemeralX25519, derivePeerSessionCiphers } = require('../lib/peer/crypto.js')
 const { PeerFrameType, decodeFrameHeader, packEncryptedFrame, unpackEncryptedFrame } = require('../lib/peer/wire.js')
@@ -5080,6 +5081,118 @@ test('delayed-coordinate hold survives the original deadline for one reset; an o
     assert.equal(fallbacks2, 1, `${attempt}: fallback fires once`)
     assert.equal(mgr2.peerState(B2.nodeId)?.state, 'idle')
   }
+})
+
+test('delayed-coordinate hold absorbs timer jitter and preserves candidates on extreme lag expiry for silent reprobe', async (t) => {
+  const A = generatePeerIdentity()
+  const B = generatePeerIdentity()
+  const clock = manualClock()
+  let fallbacks = 0
+  const { mgr, socket } = await makeManager(A, clock, {
+    punchIntervalMs: 100,
+    punchRounds: 10,
+    punchWindowMs: 1000,
+    onPunchFallback: () => { fallbacks += 1 },
+  })
+  t.after(async () => { await closeManager({ mgr, socket }) })
+  const lanSink = await openSocket('127.0.0.1')
+  const refSink = await openSocket('127.0.0.1')
+  closeUdpOnAfter(t, lanSink)
+  closeUdpOnAfter(t, refSink)
+  const lanHellos = collectJsonPackets(lanSink)
+  const refHellos = collectJsonPackets(refSink)
+  const lanEp = endpointOf(lanSink)
+  const refEp = endpointOf(refSink)
+
+  mgr.beginPunch({
+    peerNodeId: B.nodeId,
+    peerPublicKeyHex: B.publicKeyHex,
+    lanEndpoints: [lanEp],
+    reflexiveEndpoint: null,
+  })
+  await waitPacketCount(lanHellos, 1, 'initial LAN HELLO')
+  const initial = lanHellos[0]
+
+  clock.advance(990)
+  assert.equal(mgr.holdPunchWindowForDelayedCoordinate(B.nodeId, B.publicKeyHex, refEp, 20, true), true)
+  // Simulate 20ms timer jitter (callback due at 1010 fires at 1030, still within hold grace).
+  clock.setNow(1030)
+  mgr.beginPunch({
+    peerNodeId: B.nodeId,
+    peerPublicKeyHex: B.publicKeyHex,
+    lanEndpoints: [lanEp],
+    reflexiveEndpoint: refEp,
+    resetWindow: true,
+  })
+  await waitPacketCount(refHellos, 1, 'jittered callback still reuses held session and resets window')
+  assert.equal(refHellos[0].nonce, initial.nonce, 'jittered reset preserves the session nonce')
+  assert.equal(refHellos[0].ephPubHex, initial.ephPubHex, 'jittered reset preserves the ephemeral key')
+  assert.equal(fallbacks, 0, 'no fallback when callback lands within jitter grace')
+  clock.advance(999)
+  assert.equal(fallbacks, 0, 'renewed window stays live for full 1000ms after jittered reset')
+  clock.advance(1)
+  assert.equal(fallbacks, 1, 'renewed window falls back at its own deadline')
+  assert.equal(mgr.peerState(B.nodeId)?.state, 'idle')
+
+  // Extreme lag past holdUntil triggers fallback with no immediate HELLO,
+  // but preserves new candidates and reflexiveEndpoint for silent reprobe.
+  const A2 = generatePeerIdentity()
+  const B2 = generatePeerIdentity()
+  const clock2 = manualClock()
+  let fallbacks2 = 0
+  const { mgr: mgr2, socket: socket2 } = await makeManager(A2, clock2, {
+    punchIntervalMs: 100,
+    punchRounds: 10,
+    punchWindowMs: 1000,
+    reprobeInitialDelaysMs: [5000, 15000],
+    onPunchFallback: () => { fallbacks2 += 1 },
+  })
+  t.after(async () => { await closeManager({ mgr: mgr2, socket: socket2 }) })
+  const lanSink2 = await openSocket('127.0.0.1')
+  const extraLanSink2 = await openSocket('127.0.0.1')
+  const refSink2 = await openSocket('127.0.0.1')
+  closeUdpOnAfter(t, lanSink2)
+  closeUdpOnAfter(t, extraLanSink2)
+  closeUdpOnAfter(t, refSink2)
+  const lanHellos2 = collectJsonPackets(lanSink2)
+  const extraLanHellos2 = collectJsonPackets(extraLanSink2)
+  const refHellos2 = collectJsonPackets(refSink2)
+  const lanEp2 = endpointOf(lanSink2)
+  const extraLanEp2 = endpointOf(extraLanSink2)
+  const refEp2 = endpointOf(refSink2)
+
+  mgr2.beginPunch({
+    peerNodeId: B2.nodeId,
+    peerPublicKeyHex: B2.publicKeyHex,
+    lanEndpoints: [lanEp2],
+    reflexiveEndpoint: null,
+  })
+  await waitPacketCount(lanHellos2, 1, 'extreme lag: initial LAN HELLO')
+  const initial2 = lanHellos2[0]
+  clock2.advance(990)
+  assert.equal(mgr2.holdPunchWindowForDelayedCoordinate(B2.nodeId, B2.publicKeyHex, refEp2, 20, true), true)
+  const holdUntil = 1010 + DELAYED_COORDINATE_HOLD_GRACE_MS
+  clock2.setNow(holdUntil + 10)
+  const beforeLanCount = lanHellos2.length
+  mgr2.beginPunch({
+    peerNodeId: B2.nodeId,
+    peerPublicKeyHex: B2.publicKeyHex,
+    lanEndpoints: [lanEp2, extraLanEp2],
+    reflexiveEndpoint: refEp2,
+    resetWindow: true,
+  })
+  assert.equal(fallbacks2, 1, 'extreme lag past hold triggers fallback once')
+  assert.equal(mgr2.peerState(B2.nodeId)?.state, 'idle', 'expired session enters idle')
+  assert.equal(lanHellos2.length, beforeLanCount, 'expired branch sends no immediate LAN HELLO')
+  assert.equal(extraLanHellos2.length, 0, 'expired branch sends no immediate extra LAN HELLO')
+  assert.equal(refHellos2.length, 0, 'expired branch sends no immediate reflexive HELLO')
+
+  clock2.advance(5000)
+  await waitPacketCount(refHellos2, 1, 'silent reprobe probes preserved reflexive endpoint')
+  await waitPacketCount(extraLanHellos2, 1, 'silent reprobe probes preserved extra LAN candidate')
+  assert.notEqual(refHellos2[0].nonce, initial2.nonce, 'silent reprobe starts a fresh nonce')
+  assert.notEqual(refHellos2[0].ephPubHex, initial2.ephPubHex, 'silent reprobe starts a fresh ephemeral key')
+  assert.equal(fallbacks2, 1, 'fallback count remains unchanged when reprobe starts')
 })
 
 test('probeStunNatType detaches listeners synchronously on same-tick abort and cleans up pending bind on abort', async () => {
