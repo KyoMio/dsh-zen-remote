@@ -30,9 +30,10 @@
   var hiddenAt = 0
   var restartAttempt = 0
   var consecutiveIceFailures = 0
+  var relayAttemptsRemaining = 0
+  var lastAttemptPolicy = 'all'
   var ICE_RELAY_FALLBACK_THRESHOLD = 1
   var ICE_RELAY_MAX_CONSECUTIVE_ATTEMPTS = 2
-  var ICE_POLICY_CYCLE_LENGTH = ICE_RELAY_FALLBACK_THRESHOLD + ICE_RELAY_MAX_CONSECUTIVE_ATTEMPTS
   var connecting = false
   var connectToken = 0
   var directDisabled = false
@@ -265,7 +266,13 @@
     connecting = false
     if (reason) {
       recordFailure(reason)
-      if (hasOwn(ICE_FAILURE_REASONS, reason)) consecutiveIceFailures += 1
+      if (stats.turnConfigured && hasOwn(ICE_FAILURE_REASONS, reason) && lastAttemptPolicy !== 'relay') {
+        consecutiveIceFailures += 1
+        if (consecutiveIceFailures >= ICE_RELAY_FALLBACK_THRESHOLD) {
+          relayAttemptsRemaining = ICE_RELAY_MAX_CONSECUTIVE_ATTEMPTS
+          consecutiveIceFailures = 0
+        }
+      }
     }
     if (mode === 'direct') stats.fallbacks += 1
     mode = 'road-b'
@@ -667,15 +674,30 @@
     })
   }
 
-  function selectIceTransportPolicy(turnConfigured) {
-    if (!turnConfigured) return 'all'
-    var cyclePos = consecutiveIceFailures % ICE_POLICY_CYCLE_LENGTH
-    return cyclePos >= ICE_RELAY_FALLBACK_THRESHOLD ? 'relay' : 'all'
+  function resetIcePolicyState() {
+    consecutiveIceFailures = 0
+    relayAttemptsRemaining = 0
+    lastAttemptPolicy = 'all'
+    stats.iceTransportPolicy = 'all'
+  }
+
+  function consumeIceTransportPolicy(turnConfigured) {
+    if (!turnConfigured) {
+      consecutiveIceFailures = 0
+      relayAttemptsRemaining = 0
+      return 'all'
+    }
+    if (relayAttemptsRemaining > 0) {
+      relayAttemptsRemaining -= 1
+      return 'relay'
+    }
+    return 'all'
   }
 
   function startDirectPeer(iceServers, stuns) {
     var turnConfigured = hasTurnIceServer(iceServers)
-    var iceTransportPolicy = selectIceTransportPolicy(turnConfigured)
+    var iceTransportPolicy = consumeIceTransportPolicy(turnConfigured)
+    lastAttemptPolicy = iceTransportPolicy
     stats.turnConfigured = turnConfigured
     stats.lastGatherHasRelay = false
     stats.iceTransportPolicy = iceTransportPolicy
@@ -703,8 +725,7 @@
         stableDirectTimer = null
         if (mode === 'direct' && dc === channel && channel.readyState === 'open') {
           restartAttempt = 0
-          consecutiveIceFailures = 0
-          stats.iceTransportPolicy = 'all'
+          resetIcePolicyState()
         }
       }, STABLE_DIRECT_MS)
       emitConnectionState('direct', 'channel-open')
@@ -1177,8 +1198,7 @@
     if (directDisabled) return
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
     if (isHandshakeInFlight()) return
-    consecutiveIceFailures = 0
-    stats.iceTransportPolicy = 'all'
+    resetIcePolicyState()
     if (isHealthyDirectSession()) {
       probeDirectOnResume()
       return

@@ -5715,4 +5715,66 @@ test('direct-client.js: switches to iceTransportPolicy relay after ICE failure w
       expectedPolicies,
     )
   }
+
+  // 5. Mixed failures: one ice-failed followed by repeated short-lived (< STABLE_DIRECT_MS)
+  //    relay DataChannel disconnects must still consume the relay budget and restore 'all'
+  //    after ICE_RELAY_MAX_CONSECUTIVE_ATTEMPTS (2), rather than staying pinned on 'relay'.
+  {
+    const client = await bootReconnectClient(turnIce)
+    assert.equal(client.pcConfigs[0].iceTransportPolicy, 'all')
+    assert.equal(client.stats().iceTransportPolicy, 'all')
+
+    // Attempt 1 ('all') fails with ice-failed -> arms relay budget (2 attempts).
+    client.peers[0].iceConnectionState = 'failed'
+    client.peers[0].oniceconnectionstatechange()
+    await client.advance(1000)
+
+    // Attempt 2 ('relay') opens DataChannel, stays open 1s (< 15s), then closes with dc-closed.
+    assert.equal(client.pcConfigs.length, 2)
+    assert.equal(client.pcConfigs[1].iceTransportPolicy, 'relay')
+    assert.equal(client.stats().iceTransportPolicy, 'relay')
+    client.peers[1].dc.readyState = 'open'
+    client.peers[1].dc.onopen()
+    await client.advance(1000)
+    client.peers[1].dc.onclose()
+    await client.advance(2000)
+
+    // Attempt 3 ('relay') opens DataChannel, stays open 1s (< 15s), then closes with dc-closed.
+    assert.equal(client.pcConfigs.length, 3)
+    assert.equal(client.pcConfigs[2].iceTransportPolicy, 'relay')
+    assert.equal(client.stats().iceTransportPolicy, 'relay')
+    client.peers[2].dc.readyState = 'open'
+    client.peers[2].dc.onopen()
+    await client.advance(1000)
+    client.peers[2].dc.onclose()
+    await client.advance(4000)
+
+    // Attempt 4 must restore 'all' because the 2-attempt relay budget is exhausted.
+    assert.equal(client.pcConfigs.length, 4)
+    assert.equal(client.pcConfigs[3].iceTransportPolicy, 'all', '4th attempt must restore all after 2 short-lived relay disconnects')
+    assert.equal(client.stats().iceTransportPolicy, 'all')
+
+    // Another short-lived non-ICE disconnect on Attempt 4 ('all') must remain 'all'.
+    client.peers[3].dc.readyState = 'open'
+    client.peers[3].dc.onopen()
+    await client.advance(1000)
+    client.peers[3].dc.onclose()
+    await client.advance(8000)
+    assert.equal(client.pcConfigs.length, 5)
+    assert.equal(client.pcConfigs[4].iceTransportPolicy, 'all', 'non-ICE disconnect on all must keep policy all')
+    assert.equal(client.stats().iceTransportPolicy, 'all')
+
+    // A subsequent ice-failed on Attempt 5 ('all') re-arms relay fallback for Attempt 6.
+    client.peers[4].iceConnectionState = 'failed'
+    client.peers[4].oniceconnectionstatechange()
+    await client.advance(16000)
+    assert.equal(client.pcConfigs.length, 6)
+    assert.equal(client.pcConfigs[5].iceTransportPolicy, 'relay', 'new ice-failed on all must re-arm relay fallback')
+    assert.equal(client.stats().iceTransportPolicy, 'relay')
+
+    assert.deepEqual(
+      client.pcConfigs.map((cfg) => cfg.iceTransportPolicy),
+      ['all', 'relay', 'relay', 'all', 'all', 'relay'],
+    )
+  }
 })
