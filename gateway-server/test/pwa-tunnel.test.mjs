@@ -467,51 +467,48 @@ describe('Config, SqliteStore & PgStore PWA Tunnel Parity', () => {
   test('SQLite migration, partial unique pwa_subdomain, findMemberByPwaLabel & findMemberByHostedRouteId', async () => {
     const dbPath = path.join(TMP_ROOT, 'legacy-migrate.sqlite');
     const legacy = new DatabaseSync(dbPath);
-    try {
-      legacy.exec(`
-        CREATE TABLE system_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE users (
-          id TEXT PRIMARY KEY,
-          email TEXT NOT NULL UNIQUE,
-          password_hash TEXT NOT NULL,
-          role TEXT NOT NULL,
-          active INTEGER NOT NULL DEFAULT 1,
-          created_at TEXT NOT NULL
-        );
-        CREATE TABLE sessions (
-          token_hash TEXT PRIMARY KEY,
-          user_id TEXT NOT NULL,
-          expires_at TEXT NOT NULL,
-          created_at TEXT NOT NULL
-        );
-        CREATE TABLE networks (
-          id TEXT PRIMARY KEY,
-          owner_id TEXT NOT NULL,
-          name TEXT NOT NULL,
-          admission_mode TEXT NOT NULL,
-          join_key_enc TEXT NOT NULL,
-          max_peers INTEGER NOT NULL,
-          created_at TEXT NOT NULL
-        );
-        CREATE TABLE network_members (
-          network_id TEXT NOT NULL,
-          node_id TEXT NOT NULL,
-          name TEXT,
-          note TEXT,
-          status TEXT NOT NULL,
-          public_key_hex TEXT NOT NULL,
-          candidate_public_key_hex TEXT,
-          last_ip TEXT,
-          nat_type TEXT NOT NULL DEFAULT 'unknown',
-          cumulative_relay_bytes INTEGER NOT NULL DEFAULT 0,
-          last_seen_at TEXT,
-          created_at TEXT NOT NULL,
-          PRIMARY KEY (network_id, node_id)
-        );
-      `);
-    } finally {
-      legacy.close();
-    }
+    legacy.exec(`
+      CREATE TABLE system_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE users (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE sessions (
+        token_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE networks (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        admission_mode TEXT NOT NULL,
+        join_key_enc TEXT NOT NULL,
+        max_peers INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE network_members (
+        network_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        name TEXT,
+        note TEXT,
+        status TEXT NOT NULL,
+        public_key_hex TEXT NOT NULL,
+        candidate_public_key_hex TEXT,
+        last_ip TEXT,
+        nat_type TEXT NOT NULL DEFAULT 'unknown',
+        cumulative_relay_bytes INTEGER NOT NULL DEFAULT 0,
+        last_seen_at TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (network_id, node_id)
+      );
+    `);
+    legacy.close();
 
     const store = new SqliteStore({ path: dbPath });
     try {
@@ -546,64 +543,61 @@ describe('Config, SqliteStore & PgStore PWA Tunnel Parity', () => {
 
   test('PgStore PWA lookup & duplicate-pwa-subdomain parity against SQLite-backed mock PG driver', async () => {
     const db = new DatabaseSync(':memory:');
-    try {
-      db.exec(`
-        CREATE TABLE system_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE networks (id TEXT PRIMARY KEY, owner_id TEXT, name TEXT);
-        CREATE TABLE network_members (
-          network_id TEXT NOT NULL,
-          node_id TEXT NOT NULL,
-          name TEXT,
-          note TEXT,
-          pwa_subdomain TEXT,
-          hosted_route_id TEXT,
-          status TEXT NOT NULL,
-          public_key_hex TEXT NOT NULL,
-          candidate_public_key_hex TEXT,
-          device_role TEXT,
-          last_ip TEXT,
-          nat_type TEXT NOT NULL DEFAULT 'unknown',
-          cumulative_relay_bytes INTEGER NOT NULL DEFAULT 0,
-          last_seen_at TEXT,
-          created_at TEXT NOT NULL,
-          PRIMARY KEY (network_id, node_id)
-        );
-        CREATE UNIQUE INDEX idx_members_pwa_subdomain ON network_members(pwa_subdomain) WHERE pwa_subdomain IS NOT NULL;
-        CREATE INDEX idx_members_hosted_route_id ON network_members(hosted_route_id);
-      `);
-      const routeA = deriveHostedRouteId('net1', 'aa001122');
-      const routeB = deriveHostedRouteId('net1', 'bb001122');
-      db.prepare(`INSERT INTO network_members VALUES ('net1', 'aa001122', 'A', NULL, NULL, ?, 'authorized', 'pk1', NULL, 'owner', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')`).run(routeA);
-      db.prepare(`INSERT INTO network_members VALUES ('net1', 'bb001122', 'B', NULL, NULL, ?, 'authorized', 'pk2', NULL, 'member', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')`).run(routeB);
-
-      const pg = new PgStore(async (sql, params = []) => {
-        if (/^(BEGIN|COMMIT|ROLLBACK)$/i.test(sql.trim())) {
-          return { rows: [] };
-        }
-        const values = [];
-        const sqliteSql = sql.replace(/\$(\d+)/g, (_, idx) => {
-          values.push(params[Number(idx) - 1]);
-          return '?';
-        });
-        if (/^\s*(SELECT|INSERT|UPDATE|DELETE).*RETURNING\b/is.test(sqliteSql) || /^\s*SELECT\b/i.test(sqliteSql)) {
-          return { rows: db.prepare(sqliteSql).all(...values) };
-        }
-        db.prepare(sqliteSql).run(...values);
-        return { rows: [] };
-      });
-
-      assert.equal((await pg.findMemberByPwaLabel(`d-${routeA}`))?.nodeId, 'aa001122');
-      const updated = await pg.updateMemberProfile('net1', 'aa001122', { pwaSubdomain: 'studio' });
-      assert.equal(updated.pwaSubdomain, 'studio');
-      assert.equal((await pg.findMemberByPwaLabel('studio'))?.nodeId, 'aa001122');
-      assert.equal((await pg.findMemberByHostedRouteId(routeA))?.pwaSubdomain, 'studio');
-      await assert.rejects(
-        () => pg.updateMemberProfile('net1', 'bb001122', { pwaSubdomain: 'studio' }),
-        (err) => err instanceof StoreError && err.code === 'duplicate-pwa-subdomain',
+    db.exec(`
+      CREATE TABLE system_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE networks (id TEXT PRIMARY KEY, owner_id TEXT, name TEXT);
+      CREATE TABLE network_members (
+        network_id TEXT NOT NULL,
+        node_id TEXT NOT NULL,
+        name TEXT,
+        note TEXT,
+        pwa_subdomain TEXT,
+        hosted_route_id TEXT,
+        status TEXT NOT NULL,
+        public_key_hex TEXT NOT NULL,
+        candidate_public_key_hex TEXT,
+        device_role TEXT,
+        last_ip TEXT,
+        nat_type TEXT NOT NULL DEFAULT 'unknown',
+        cumulative_relay_bytes INTEGER NOT NULL DEFAULT 0,
+        last_seen_at TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (network_id, node_id)
       );
-    } finally {
-      db.close();
-    }
+      CREATE UNIQUE INDEX idx_members_pwa_subdomain ON network_members(pwa_subdomain) WHERE pwa_subdomain IS NOT NULL;
+      CREATE INDEX idx_members_hosted_route_id ON network_members(hosted_route_id);
+    `);
+    const routeA = deriveHostedRouteId('net1', 'aa001122');
+    const routeB = deriveHostedRouteId('net1', 'bb001122');
+    db.prepare(`INSERT INTO network_members VALUES ('net1', 'aa001122', 'A', NULL, NULL, ?, 'authorized', 'pk1', NULL, 'owner', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')`).run(routeA);
+    db.prepare(`INSERT INTO network_members VALUES ('net1', 'bb001122', 'B', NULL, NULL, ?, 'authorized', 'pk2', NULL, 'member', NULL, 'unknown', 0, NULL, '2026-01-01T00:00:00Z')`).run(routeB);
+
+    const pg = new PgStore(async (sql, params = []) => {
+      if (/^(BEGIN|COMMIT|ROLLBACK)$/i.test(sql.trim())) {
+        return { rows: [] };
+      }
+      const values = [];
+      const sqliteSql = sql.replace(/\$(\d+)/g, (_, idx) => {
+        values.push(params[Number(idx) - 1]);
+        return '?';
+      });
+      if (/^\s*(SELECT|INSERT|UPDATE|DELETE).*RETURNING\b/is.test(sqliteSql) || /^\s*SELECT\b/i.test(sqliteSql)) {
+        return { rows: db.prepare(sqliteSql).all(...values) };
+      }
+      db.prepare(sqliteSql).run(...values);
+      return { rows: [] };
+    });
+
+    assert.equal((await pg.findMemberByPwaLabel(`d-${routeA}`))?.nodeId, 'aa001122');
+    const updated = await pg.updateMemberProfile('net1', 'aa001122', { pwaSubdomain: 'studio' });
+    assert.equal(updated.pwaSubdomain, 'studio');
+    assert.equal((await pg.findMemberByPwaLabel('studio'))?.nodeId, 'aa001122');
+    assert.equal((await pg.findMemberByHostedRouteId(routeA))?.pwaSubdomain, 'studio');
+    await assert.rejects(
+      () => pg.updateMemberProfile('net1', 'bb001122', { pwaSubdomain: 'studio' }),
+      (err) => err instanceof StoreError && err.code === 'duplicate-pwa-subdomain',
+    );
+    db.close();
   });
 });
 
@@ -2914,25 +2908,22 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
         credential: 'turn-secret',
       },
     ];
-    const gw = await startGateway(
-      {
-        port: 0,
-        udpAltPort: 0,
-        publicUrl: undefined,
-        dataDir,
-        certDir,
-        databaseUrl: undefined,
-        adminUser: 'admin@local',
-        adminPassword: 'TestAdminPassword!2026',
-        allowSignup: false,
-        defaultMaxPeers: 8,
-        maxNetworksPerUser: 3,
-        relayRateKbps: 4096,
-        publicStunHost: 'stun-fallback.example.com',
-        iceServers,
-      },
-      { ephemeralUdpAltPort: true },
-    );
+    const gw = await startGateway({
+      port: 0,
+      udpAltPort: 0,
+      publicUrl: undefined,
+      dataDir,
+      certDir,
+      databaseUrl: undefined,
+      adminUser: 'admin@local',
+      adminPassword: 'TestAdminPassword!2026',
+      allowSignup: false,
+      defaultMaxPeers: 8,
+      maxNetworksPerUser: 3,
+      relayRateKbps: 4096,
+      publicStunHost: 'stun-fallback.example.com',
+      iceServers,
+    }, { ephemeralUdpAltPort: true });
     try {
       const login = await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
         body: { email: 'admin@local', password: 'TestAdminPassword!2026' },

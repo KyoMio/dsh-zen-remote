@@ -94,10 +94,7 @@ export interface StartGatewayOptions {
   verifyJoinPermit?: VerifyJoinPermit;
   /** Enable the built-in self-hosted wildcard PWA tunnel (default true). */
   builtInPwaTunnel?: boolean;
-  /**
-   * 为测试/嵌入场景显式启用内核分配的临时辅助 UDP 端口（透传 `altPort: 0` 给 UdpStunService）；
-   * 缺省/false 保持生产语义：`config.udpAltPort === 0` 表示关闭辅助口（映射为 `null`）。
-   */
+  /** Let the OS assign an auxiliary UDP port. By default a configured zero disables it. */
   ephemeralUdpAltPort?: boolean;
 }
 
@@ -277,7 +274,6 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
     });
     const udp = new UdpStunService({
       primaryPort: config.port,
-      // 显式开启 ephemeralUdpAltPort 时交由内核分配临时辅助口；否则保持生产语义：`udpAltPort=0` 关闭辅助口（映射为 null）
       altPort: options.ephemeralUdpAltPort === true
         ? 0
         : (config.udpAltPort === 0 ? null : config.udpAltPort),

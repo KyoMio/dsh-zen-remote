@@ -2,7 +2,6 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { performance } from 'node:perf_hooks';
 
 import { hashPassword } from '../../dist/master-key.js';
 
@@ -75,8 +74,8 @@ export function getTestTlsPair() {
 }
 
 export async function waitFor(predicate, label = 'condition', timeoutMs = 5000) {
-  const deadline = performance.now() + timeoutMs;
-  while (performance.now() < deadline) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
     if (await predicate()) return;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }

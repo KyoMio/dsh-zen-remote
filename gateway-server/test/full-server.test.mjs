@@ -68,8 +68,7 @@ function makeConfig(overrides = {}) {
 }
 
 async function startTestGateway(configOverrides = {}, options = {}) {
-  const gw = await startGateway(makeConfig(configOverrides), options);
-  return gw;
+  return startGateway(makeConfig(configOverrides), options);
 }
 
 // ---------------------------------------------------------------- REST 客户端
@@ -647,6 +646,16 @@ describe('welcome 公布真实 UDP STUN 端口', () => {
     } finally {
       await gw.close();
     }
+  });
+
+  test('指定正数辅助端口被占用时启动失败，不自动切换到临时端口', async (t) => {
+    const occupied = await udpSocket();
+    t.after(() => new Promise((resolve) => occupied.close(resolve)));
+    const udpAltPort = occupied.address().port;
+    await assert.rejects(async () => {
+      const gw = await startTestGateway({ udpAltPort });
+      await gw.close();
+    }, { code: 'EADDRINUSE' });
   });
 
   test('显式临时辅助端口：welcome.stun 携带主/辅两个实际绑定端口', async () => {

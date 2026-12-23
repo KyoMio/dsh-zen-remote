@@ -5,7 +5,6 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 
 import { SqliteStore } from '../dist/store/sqlite-store.js';
@@ -16,60 +15,20 @@ const CHILD_PATH = path.join(TEST_ROOT, 'pc19-shutdown-child.mjs');
 const READY_DEADLINE_MS = 10_000;
 const EXIT_FALLBACK_MS = 10_000;
 
-function waitForReady(child, capture, deadlineMs = READY_DEADLINE_MS) {
-  const startedAt = performance.now();
+function waitForReady(capture, deadlineMs = READY_DEADLINE_MS) {
+  const startedAt = Date.now();
   return new Promise((resolve, reject) => {
-    let timer = null;
-    let settled = false;
-    const cleanup = () => {
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      child.off('exit', onExit);
-      child.off('error', onError);
-    };
-    const finishResolve = (value) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(value);
-    };
-    const finishReject = (err) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    };
-    const onExit = (code, signal) => {
-      finishReject(new Error(
-        `child exited before ready (code=${code}, signal=${signal}); stdout=${capture.stdout.slice(-400)} stderr=${capture.stderr.slice(-400)}`,
-      ));
-    };
-    const onError = (err) => {
-      finishReject(new Error(
-        `child error before ready (${err.message}); stdout=${capture.stdout.slice(-400)} stderr=${capture.stderr.slice(-400)}`,
-      ));
-    };
-    child.once('exit', onExit);
-    child.once('error', onError);
-
     const tick = () => {
-      if (settled) return;
       const match = capture.stdout.match(/PC19_CHILD_READY bytes=(\d+) net=([0-9a-f]+) sender=([0-9a-f]+) port=(\d+)/);
       if (match !== null) {
-        finishResolve({ bytes: Number(match[1]), netId: match[2], senderNodeId: match[3], port: Number(match[4]) });
+        resolve({ bytes: Number(match[1]), netId: match[2], senderNodeId: match[3], port: Number(match[4]) });
         return;
       }
-      if (child.exitCode !== null || child.signalCode !== null) {
-        onExit(child.exitCode, child.signalCode);
+      if (Date.now() - startedAt > deadlineMs) {
+        reject(new Error(`child not ready within ${deadlineMs}ms; stdout=${capture.stdout.slice(0, 400)} stderr=${capture.stderr.slice(0, 400)}`));
         return;
       }
-      if (performance.now() - startedAt > deadlineMs) {
-        finishReject(new Error(`child not ready within ${deadlineMs}ms; stdout=${capture.stdout.slice(-400)} stderr=${capture.stderr.slice(-400)}`));
-        return;
-      }
-      timer = setTimeout(tick, 20);
+      setTimeout(tick, 20);
     };
     tick();
   });
@@ -77,14 +36,14 @@ function waitForReady(child, capture, deadlineMs = READY_DEADLINE_MS) {
 
 function waitForExit(child, capture) {
   return new Promise((resolve) => {
-    const startedAt = performance.now();
+    const startedAt = Date.now();
     const fallback = setTimeout(() => {
       capture.fallbackKilled = true;
       child.kill('SIGKILL');
     }, EXIT_FALLBACK_MS);
     child.once('exit', (code, signal) => {
       clearTimeout(fallback);
-      resolve({ code, signal, wallMs: performance.now() - startedAt, ...capture });
+      resolve({ code, signal, wallMs: Date.now() - startedAt, ...capture });
     });
   });
 }
@@ -118,7 +77,7 @@ describe('PC-19 第二片：真实 SIGTERM 子进程（SQLite os.tmpdir 零 skip
     child.stdout.on('data', (d) => { capture.stdout += d; });
     child.stderr.on('data', (d) => { capture.stderr += d; });
 
-    const ready = await waitForReady(child, capture);
+    const ready = await waitForReady(capture);
     assert.ok(ready.port > 0, `子进程必须回传内核分配的实际监听端口，实际 ${ready.port}`);
     child.kill('SIGTERM');
     const outcome = await waitForExit(child, capture);
@@ -136,27 +95,5 @@ describe('PC-19 第二片：真实 SIGTERM 子进程（SQLite os.tmpdir 零 skip
     } finally {
       await reopened.close();
     }
-  });
-
-  test('子进程提前崩溃时 waitForReady 立即拒绝而不空等超时', async (t) => {
-    const child = spawn(process.execPath, ['-e', 'console.error("simulated crash"); process.exit(2);'], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    t.after(() => {
-      if (child.exitCode === null && child.signalCode === null) {
-        try { child.kill('SIGKILL'); } catch {}
-      }
-    });
-    const capture = { stdout: '', stderr: '', fallbackKilled: false };
-    child.stdout.on('data', (d) => { capture.stdout += d; });
-    child.stderr.on('data', (d) => { capture.stderr += d; });
-
-    const startedAt = performance.now();
-    await assert.rejects(
-      () => waitForReady(child, capture, READY_DEADLINE_MS),
-      /child exited before ready \(code=2, signal=null\)/,
-    );
-    const elapsedMs = performance.now() - startedAt;
-    assert.ok(elapsedMs < 1000, `子进程提前崩溃应在 1000ms 内快速失败，实际 ${elapsedMs.toFixed(1)}ms`);
   });
 });

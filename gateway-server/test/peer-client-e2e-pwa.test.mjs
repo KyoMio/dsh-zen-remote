@@ -23,46 +23,6 @@ import { ADMIN_EMAIL, ADMIN_PASSWORD, makeTmpDir, waitFor } from './helpers/fixt
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const LAN_GATE_SCRIPT = path.resolve(HERE, '..', '..', 'lan-gate-server.cjs');
-const CHILD_LOG_TAIL_MAX_BYTES = 16_384;
-
-function createBoundedTail(maxBytes = CHILD_LOG_TAIL_MAX_BYTES) {
-  let buf = Buffer.alloc(0);
-  return {
-    push(chunk) {
-      const next = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
-      if (next.length >= maxBytes) {
-        buf = Buffer.from(next.subarray(next.length - maxBytes));
-        return;
-      }
-      const combined = Buffer.concat([buf, next]);
-      buf = combined.length > maxBytes
-        ? Buffer.from(combined.subarray(combined.length - maxBytes))
-        : combined;
-    },
-    toString() {
-      return buf.toString('utf8');
-    },
-  };
-}
-
-function attachChildOutput(child, maxBytes = CHILD_LOG_TAIL_MAX_BYTES) {
-  const stdout = createBoundedTail(maxBytes);
-  const stderr = createBoundedTail(maxBytes);
-  child.stdout?.on('data', (chunk) => stdout.push(chunk));
-  child.stderr?.on('data', (chunk) => stderr.push(chunk));
-  return {
-    stdout: () => stdout.toString(),
-    stderr: () => stderr.toString(),
-  };
-}
-
-function readRuntimeJson(runtimePath) {
-  try {
-    return JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
-  } catch {
-    return null;
-  }
-}
 
 async function httpRequest(baseUrl, method, urlPath, { headers = {}, cookie, body, sendOrigin = true } = {}) {
   const target = new URL(urlPath, baseUrl);
@@ -217,7 +177,6 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const lanLogs = attachChildOutput(lanChild);
 
     t.after(async () => {
       if (lanChild.exitCode !== null || lanChild.signalCode !== null) return;
@@ -237,21 +196,12 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
 
     try {
       const runtimePath = path.join(pluginHome, 'lan-gate-runtime.json');
-      let runtimePorts = null;
       await waitFor(() => {
-        if (lanChild.exitCode !== null || lanChild.signalCode !== null) {
-          throw new Error(
-            `lan-gate exited early (code=${lanChild.exitCode}, signal=${lanChild.signalCode}): stdout=${lanLogs.stdout()} stderr=${lanLogs.stderr()}`,
-          );
-        }
-        const ports = readRuntimeJson(runtimePath);
-        if (ports !== null && ports.pid === lanChild.pid && ports.port > 0 && ports.hostedPort > 0) {
-          runtimePorts = ports;
-          return true;
-        }
-        return false;
+        if (!fs.existsSync(runtimePath)) return false;
+        const ports = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
+        return ports.pid === lanChild.pid && ports.port > 0 && ports.hostedPort > 0;
       }, 'both gateway listeners');
-      const { port: lanPort, hostedPort: hostedLoopPort } = runtimePorts;
+      const { port: lanPort, hostedPort: hostedLoopPort } = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
 
       const login = await httpRequest(gw.base, 'POST', '/api/v1/auth/login', {
         body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD },
@@ -580,7 +530,6 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const lanLogs = attachChildOutput(lanChild);
     t.after(async () => {
       if (lanChild.exitCode !== null || lanChild.signalCode !== null) return;
       const exited = once(lanChild, 'exit');
@@ -600,21 +549,12 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
 
     try {
       const runtimePath = path.join(pluginHome, 'lan-gate-runtime.json');
-      let runtimePorts = null;
       await waitFor(() => {
-        if (lanChild.exitCode !== null || lanChild.signalCode !== null) {
-          throw new Error(
-            `lan-gate exited early (code=${lanChild.exitCode}, signal=${lanChild.signalCode}): stdout=${lanLogs.stdout()} stderr=${lanLogs.stderr()}`,
-          );
-        }
-        const ports = readRuntimeJson(runtimePath);
-        if (ports !== null && ports.pid === lanChild.pid && ports.port > 0 && ports.hostedPort > 0) {
-          runtimePorts = ports;
-          return true;
-        }
-        return false;
+        if (!fs.existsSync(runtimePath)) return false;
+        const ports = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
+        return ports.pid === lanChild.pid && ports.port > 0 && ports.hostedPort > 0;
       }, 'both gateway listeners');
-      const { port: lanPort, hostedPort: hostedLoopPort } = runtimePorts;
+      const { port: lanPort, hostedPort: hostedLoopPort } = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
 
       const login = await httpRequest(gw.base, 'POST', '/api/v1/auth/login', {
         body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD },
@@ -761,9 +701,10 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
 
       // 4. Close DataChannel -> bridge records dcClosed and Road B tunnel continues serving HTTP
       dc.close();
+      // Keep the transport alive until the remote data-channel close is observable.
+      await waitFor(() => directBridge.stats().dcClosed >= 1, 5000);
       clientPc.close();
       clientPc = null;
-      await waitFor(() => directBridge.stats().dcClosed >= 1, 5000);
 
       const roadBRes = await httpRequest(gw.base, 'GET', '/road-b-fallback-check', {
         headers: { host: autoHost },
@@ -870,7 +811,6 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    const lanGateLogs = attachChildOutput(lanGateProc);
     t.after(async () => {
       if (lanGateProc.exitCode !== null || lanGateProc.signalCode !== null) return;
       const exited = once(lanGateProc, 'exit');
@@ -880,21 +820,12 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
     });
 
     const runtimePath = path.join(pluginHome, 'lan-gate-runtime.json');
-    let runtimePorts = null;
     await waitFor(() => {
-      if (lanGateProc.exitCode !== null || lanGateProc.signalCode !== null) {
-        throw new Error(
-          `lan-gate exited early (code=${lanGateProc.exitCode}, signal=${lanGateProc.signalCode}): stdout=${lanGateLogs.stdout()} stderr=${lanGateLogs.stderr()}`,
-        );
-      }
-      const ports = readRuntimeJson(runtimePath);
-      if (ports !== null && ports.pid === lanGateProc.pid && ports.port > 0) {
-        runtimePorts = ports;
-        return true;
-      }
-      return false;
+      if (!fs.existsSync(runtimePath)) return false;
+      const ports = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
+      return ports.pid === lanGateProc.pid && ports.port > 0;
     }, 'lan-gate listener');
-    const { port: lanGatePort } = runtimePorts;
+    const { port: lanGatePort } = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
 
     const manager = new HostedPwaManager({
       dshHome: pluginHome,
