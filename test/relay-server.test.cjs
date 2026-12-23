@@ -3542,16 +3542,10 @@ test('0.3.0-alpha.1 rewind/rewind: rechecks authorization on rejection (source/c
   }
 })
 
-test('0.4.0-alpha.1 relay-server: workspace/updateEnvironment validates workspace <-> defaultEnvironmentId ownership and rejects workspace/checkResources', async () => {
+test('0.4.0-alpha.1 relay-server: workspace/updateEnvironment and workspace/checkResources stay local-only and are rejected by relay', async () => {
   const env1 = {
     environmentId: 'env-1',
     resources: [{ kind: 'dir', path: '/srv/w-1' }],
-    createdAt: '2026-12-23T00:00:00.000Z',
-    updatedAt: '2026-12-23T00:00:00.000Z',
-  }
-  const orphanEnv = {
-    environmentId: 'env-orphan',
-    resources: [{ kind: 'dir', path: '/srv/orphan' }],
     createdAt: '2026-12-23T00:00:00.000Z',
     updatedAt: '2026-12-23T00:00:00.000Z',
   }
@@ -3562,7 +3556,7 @@ test('0.4.0-alpha.1 relay-server: workspace/updateEnvironment validates workspac
           type: 'baseline',
           value: {
             items: [{ ...WORKSPACE('w-1', '/srv/w-1'), defaultEnvironmentId: 'env-1' }],
-            environments: [env1, orphanEnv],
+            environments: [env1],
             archivedSessionIds: [],
             pinnedSessionIds: [],
           },
@@ -3572,51 +3566,33 @@ test('0.4.0-alpha.1 relay-server: workspace/updateEnvironment validates workspac
   })
   parts.gateway.invoke = async (call) => {
     parts.calls.push(call)
-    if (call.namespace === 'workspace' && call.method === 'updateEnvironment') {
-      return {
-        environment: {
-          environmentId: call.args.request.environmentId,
-          resources: call.args.request.resources,
-          createdAt: env1.createdAt,
-          updatedAt: '2026-12-23T01:00:00.000Z',
-        },
-      }
-    }
     return { ok: true }
   }
   const server = await startServer(parts.handler)
   try {
-    // Unknown environmentId (even with a decoy workspaceId) is rejected via ownership mapping
-    const missing = await server.fetch(
+    // workspace/updateEnvironment is rejected even for an owned environmentId
+    const updateDenied = await server.fetch(
       '/_dsh/zen-remote/relay/v1/invoke',
       post(
         '/i',
         {
           namespace: 'workspace',
           method: 'updateEnvironment',
-          args: { request: { environmentId: 'env-404', workspaceId: 'w-1', resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
+          args: {
+            request: {
+              environmentId: 'env-1',
+              resources: [
+                { kind: 'dir', path: '/srv/w-1' },
+                { kind: 'dir', path: '/srv/shared' },
+              ],
+            },
+          },
         },
         AUTH,
       ),
     )
-    assert.equal(missing.status, 403)
-    assert.deepEqual(await missing.json(), { ok: false, error: { code: 'workspace/environment-not-found' } })
-
-    // Orphan environment not owned as any workspace's defaultEnvironmentId is rejected
-    const orphan = await server.fetch(
-      '/_dsh/zen-remote/relay/v1/invoke',
-      post(
-        '/i',
-        {
-          namespace: 'workspace',
-          method: 'updateEnvironment',
-          args: { request: { environmentId: 'env-orphan', resources: [{ kind: 'dir', path: '/srv/orphan' }] } },
-        },
-        AUTH,
-      ),
-    )
-    assert.equal(orphan.status, 403)
-    assert.deepEqual(await orphan.json(), { ok: false, error: { code: 'workspace/environment-not-found' } })
+    assert.equal(updateDenied.status, 403)
+    assert.deepEqual(await updateDenied.json(), { ok: false, error: { code: 'forbidden-method' } })
 
     // workspace/checkResources is not relayed (local-only)
     const checkDenied = await server.fetch(
@@ -3633,37 +3609,7 @@ test('0.4.0-alpha.1 relay-server: workspace/updateEnvironment validates workspac
     )
     assert.equal(checkDenied.status, 403)
     assert.deepEqual(await checkDenied.json(), { ok: false, error: { code: 'forbidden-method' } })
-    assert.equal(parts.calls.length, 0, 'unowned environments and checkResources never reach gateway.invoke')
-
-    // Owned environment succeeds with exact 0.4.0-alpha.1 { environmentId, resources } shape
-    const nextResources = [
-      { kind: 'dir', path: '/srv/w-1' },
-      { kind: 'dir', path: '/srv/shared' },
-    ]
-    const updateOk = await server.fetch(
-      '/_dsh/zen-remote/relay/v1/invoke',
-      post(
-        '/i',
-        {
-          namespace: 'workspace',
-          method: 'updateEnvironment',
-          args: { request: { environmentId: 'env-1', resources: nextResources } },
-        },
-        AUTH,
-      ),
-    )
-    assert.equal(updateOk.status, 200)
-    assert.deepEqual(await updateOk.json(), {
-      ok: true,
-      value: {
-        environment: {
-          environmentId: 'env-1',
-          resources: nextResources,
-          createdAt: env1.createdAt,
-          updatedAt: '2026-12-23T01:00:00.000Z',
-        },
-      },
-    })
+    assert.equal(parts.calls.length, 0, 'workspace/updateEnvironment and workspace/checkResources never reach gateway.invoke')
   } finally {
     await server.stop()
   }

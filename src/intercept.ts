@@ -137,7 +137,6 @@ export type SessionField =
   | 'request.childSessionId'
   | 'request.beforeSessionId'
   | 'request.workspaceId'
-  | 'request.environmentId'
   | 'parentSessionId'
   | 'childSessionId'
   | 'sessionId'
@@ -257,7 +256,6 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'workspace/archiveSession': ['request.sessionId'],
   'workspace/unarchiveSession': ['request.sessionId'],
   'workspace/insertSessionBefore': ['request.workspaceId', 'request.sessionId'],
-  'workspace/updateEnvironment': ['request.environmentId'],
   'session/search': [],
   'agentPresets/list': [],
   'agentPresets/read': [],
@@ -940,8 +938,8 @@ function forEachRegisteredSlot(
       visit(request, short)
       continue
     }
-    if (field === 'request.workspaceId' || field === 'request.environmentId') {
-      visit(request, short)
+    if (field === 'request.workspaceId') {
+      visit(request, 'workspaceId')
       continue
     }
     const address = request.address
@@ -1066,10 +1064,7 @@ function restoreRegisteredFields(fields: readonly SessionField[], args: unknown)
   forEachRegisteredSlot(fields, args, (container, key) => {
     const parts = fromVirtual(container[key])
     if (parts !== undefined) {
-      container[key] =
-        key === 'workspaceId' || key === 'environmentId'
-          ? parts.id.replace(/^#\d+~/, '')
-          : parts.id
+      container[key] = key === 'workspaceId' ? parts.id.replace(/^#\d+~/, '') : parts.id
     }
   })
 }
@@ -4647,35 +4642,6 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           ws.defaultEnvironmentId = toVirtual(serverId, effectiveEnvEpoch > 0 ? `#${effectiveEnvEpoch}~${rawDefaultEnvId}` : rawDefaultEnvId)
         }
         return { ok: true, value: { ...restored, workspace: ws } }
-      }
-      if (
-        endpoint === 'workspace/updateEnvironment' &&
-        isPlainObject(restored) &&
-        isPlainObject(restored.environment) &&
-        typeof restored.environment.environmentId === 'string' &&
-        restored.environment.environmentId !== ''
-      ) {
-        const requestedEnvId =
-          isPlainObject(args) && isPlainObject(args.request) && typeof args.request.environmentId === 'string'
-            ? args.request.environmentId
-            : undefined
-        const requestedEnvParts = requestedEnvId !== undefined ? fromVirtual(requestedEnvId) : undefined
-        const rawEnvId = restored.environment.environmentId
-        const effectiveEnvEpoch = Math.max(
-          workspaceEpochs.get(serverId) ?? 0,
-          requestedEnvParts !== undefined && requestedEnvParts.serverId === serverId ? parseWorkspaceEpoch(requestedEnvParts.id) : 0,
-          removedEnvironmentEpochsByServer.get(serverId)?.get(rawEnvId) ?? 0,
-        )
-        return {
-          ok: true,
-          value: {
-            ...restored,
-            environment: {
-              ...restored.environment,
-              environmentId: toVirtual(serverId, effectiveEnvEpoch > 0 ? `#${effectiveEnvEpoch}~${rawEnvId}` : rawEnvId),
-            },
-          },
-        }
       }
       const rewrittenValue = rewriteResult(endpoint, restored, serverId, remoteDefaultOf(serverId))
       if (pageCacheable && pageParams !== undefined) {

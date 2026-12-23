@@ -1203,32 +1203,6 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
     }
   }
 
-  const environmentOwnedByWorkspace = async (environmentId: string, signal: AbortSignal): Promise<boolean> => {
-    try {
-      const iterable = await gateway.stream(withPeer({ namespace: 'workspace', method: 'follow', args: {}, signal }, options.getPeer))
-      for await (const frame of iterable) {
-        if (!isPlainObject(frame) || frame.type !== 'baseline') return false
-        const value = isPlainObject(frame.value) ? frame.value : undefined
-        if (value === undefined || !Array.isArray(value.items)) return false
-        const ownedByWorkspace = value.items.some(
-          (item) =>
-            isPlainObject(item) &&
-            typeof item.workspaceId === 'string' &&
-            item.workspaceId !== '' &&
-            item.defaultEnvironmentId === environmentId,
-        )
-        if (!ownedByWorkspace) return false
-        if (Array.isArray(value.environments)) {
-          return value.environments.some((env) => isPlainObject(env) && env.environmentId === environmentId)
-        }
-        return true
-      }
-      return false
-    } catch {
-      return false
-    }
-  }
-
   const openEventsStream = async (signal: AbortSignal): Promise<AsyncIterable<unknown>> => {
     const open = gateway.wireStream?.open
     if (typeof open !== 'function') {
@@ -1511,17 +1485,6 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           }
           if (!decideInvoke(namespace, method, args, isAccessible).allow) {
             responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
-            return
-          }
-        }
-        if (namespace === 'workspace' && method === 'updateEnvironment') {
-          const request = isPlainObject(args) ? args.request : undefined
-          const environmentId =
-            isPlainObject(request) && typeof request.environmentId === 'string' && request.environmentId !== ''
-              ? request.environmentId
-              : undefined
-          if (environmentId === undefined || !(await environmentOwnedByWorkspace(environmentId, hangUp.signal))) {
-            responseJson(res, 403, { ok: false, error: { code: 'workspace/environment-not-found' } })
             return
           }
         }

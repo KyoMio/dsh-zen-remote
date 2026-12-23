@@ -1011,31 +1011,17 @@ test('0.3.0-alpha.1: execHostOption/*, rewind/rewind, sidechat/archiveUnused, ag
   }
 })
 
-test('0.4.0-alpha.1: workspace/updateEnvironment requires request.environmentId, workspace/checkResources stays local-only, and session/page stays retained', () => {
+test('0.4.0-alpha.1: workspace/updateEnvironment and workspace/checkResources stay local-only, and session/page stays retained', () => {
+  // workspace/updateEnvironment stays local-only (consistent with workspace/rename, create, delete)
   assert.deepEqual(
     decideInvoke(
       'workspace',
       'updateEnvironment',
       { request: { environmentId: 'env-1', resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
-      no,
+      yes,
     ),
-    { allow: true },
-    'workspace/updateEnvironment valid environmentId',
-  )
-  assert.deepEqual(
-    decideInvoke('workspace', 'updateEnvironment', { request: { environmentId: '' } }, yes),
-    { allow: false, reason: 'no-session' },
-    'workspace/updateEnvironment empty environmentId',
-  )
-  assert.deepEqual(
-    decideInvoke('workspace', 'updateEnvironment', { request: { workspaceId: 'w-1', resources: [] } }, yes),
-    { allow: false, reason: 'no-session' },
-    'workspace/updateEnvironment rejects workspaceId without environmentId',
-  )
-  assert.deepEqual(
-    decideInvoke('workspace', 'updateEnvironment', { environmentId: 'env-1' }, yes),
-    { allow: false, reason: 'no-session' },
-    'workspace/updateEnvironment wrong nesting',
+    { allow: false, reason: 'forbidden-method' },
+    'workspace/updateEnvironment is not relayed',
   )
   assert.deepEqual(
     decideStream('workspace', 'updateEnvironment', { request: { environmentId: 'env-1' } }, yes),
