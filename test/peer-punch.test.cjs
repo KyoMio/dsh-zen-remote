@@ -800,6 +800,55 @@ test('probeStunNatType catches a dead-socket retry send instead of throwing from
   assert.equal(socket.sent.length, 2, 'the failed retry never reached the wire')
 })
 
+test('MF-1: aborting probeStunNatType (pre-aborted and mid-flight) resolves unknown, detaches listeners, and suppresses the retry', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.after(() => t.mock.timers.reset())
+
+  const preAborted = new AbortController()
+  preAborted.abort()
+  const preSocket = new FakeStunSocket()
+  const preResult = await probeStunNatType({
+    primaryHost: '127.0.0.1',
+    primaryPort: 40000,
+    altPort: 40001,
+    networkId: NET_ID,
+    identity: PROBE_IDENTITY,
+    socket: preSocket,
+    timeoutMs: 1500,
+    signal: preAborted.signal,
+  })
+  assert.deepEqual(preResult, { reflexiveEndpoint: null, natType: 'unknown' })
+  assert.equal(preSocket.sent.length, 0, 'pre-aborted probe sends nothing')
+  for (const event of ['message', 'close', 'error']) {
+    assert.equal(preSocket.listenerCount(event), 0, `pre-aborted probe leaves no ${event} listener`)
+  }
+
+  const controller = new AbortController()
+  const socket = new FakeStunSocket()
+  const probe = probeStunNatType({
+    primaryHost: '127.0.0.1',
+    primaryPort: 40000,
+    altPort: 40001,
+    networkId: NET_ID,
+    identity: PROBE_IDENTITY,
+    socket,
+    timeoutMs: 1500,
+    signal: controller.signal,
+  })
+  assert.equal(socket.sent.length, 2, 'both slots probed before abort')
+  assert.equal(socket.listenerCount('message'), 1, 'probe listener attached while in flight')
+  controller.abort()
+  const result = await probe
+  assert.deepEqual(result, { reflexiveEndpoint: null, natType: 'unknown' })
+  for (const event of ['message', 'close', 'error']) {
+    assert.equal(socket.listenerCount(event), 0, `aborted probe detaches its ${event} listener`)
+  }
+  t.mock.timers.tick(5_000)
+  await Promise.resolve()
+  assert.equal(socket.sent.length, 2, 'aborted probe never fires the 400ms retry')
+  assert.equal(socket.closed, false, 'the reused socket stays open')
+})
+
 test('two managers punch through real loopback UDP and derive interop E2EE ciphers < 200ms', async () => {
   const bReceived = defer()
   const pair = await establishPair({}, {
@@ -4701,4 +4750,113 @@ test('delayed-coordinate hold survives the original deadline for one reset; an o
     assert.equal(fallbacks2, 1, `${attempt}: fallback fires once`)
     assert.equal(mgr2.peerState(B2.nodeId)?.state, 'idle')
   }
+})
+
+test('probeStunNatType detaches listeners synchronously on same-tick abort and cleans up pending bind on abort', async () => {
+  const { EventEmitter } = require('node:events')
+  const identity = generatePeerIdentity()
+
+  // Part 1: 25 synchronous start+abort cycles in the same event-loop turn never accumulate listeners.
+  const boundSock = new EventEmitter()
+  boundSock.address = () => ({ address: '127.0.0.1', port: 54321, family: 'IPv4' })
+  boundSock.send = () => {}
+  const settled = []
+  for (let i = 0; i < 25; i += 1) {
+    const ac = new AbortController()
+    settled.push(probeStunNatType({
+      socket: boundSock,
+      primaryHost: '127.0.0.1',
+      primaryPort: 3478,
+      networkId: NET_ID,
+      identity,
+      timeoutMs: 10_000,
+      signal: ac.signal,
+    }))
+    assert.equal(boundSock.listenerCount('message'), 1, `cycle ${i}: exactly one message listener active`)
+    ac.abort()
+    assert.equal(boundSock.listenerCount('message'), 0, `cycle ${i}: message listener detached synchronously on abort`)
+    assert.equal(boundSock.listenerCount('close'), 0, `cycle ${i}: close listener detached synchronously on abort`)
+    assert.equal(boundSock.listenerCount('error'), 0, `cycle ${i}: error listener detached synchronously on abort`)
+  }
+  const results = await Promise.all(settled)
+  for (const r of results) assert.deepEqual(r, { reflexiveEndpoint: null, natType: 'unknown' })
+
+  // Part 2: aborting while bind() is pending resolves unknown and removes bind listeners cleanly.
+  const unboundSock = new EventEmitter()
+  unboundSock.address = () => { throw new Error('not bound') }
+  unboundSock.bind = () => {}
+  unboundSock.send = () => {}
+  const ac2 = new AbortController()
+  const p = probeStunNatType({
+    socket: unboundSock,
+    primaryHost: '127.0.0.1',
+    primaryPort: 3478,
+    networkId: NET_ID,
+    identity,
+    timeoutMs: 10_000,
+    signal: ac2.signal,
+  })
+  assert.equal(unboundSock.listenerCount('error'), 1)
+  assert.equal(unboundSock.listenerCount('listening'), 1)
+  ac2.abort()
+  assert.equal(unboundSock.listenerCount('error'), 0, 'bind error listener detached synchronously on abort')
+  assert.equal(unboundSock.listenerCount('listening'), 0, 'bind listening listener detached synchronously on abort')
+  assert.deepEqual(await p, { reflexiveEndpoint: null, natType: 'unknown' })
+})
+
+test('probeDirectPeer sends an encrypted PING without counting an outstanding keepalive PING as missed', async (t) => {
+  const A = generatePeerIdentity()
+  const B = generatePeerIdentity()
+  const clock = manualClock()
+  const aReady = defer()
+  const bReady = defer()
+  let unanswered = 0
+  const { mgr: mgrA, socket: sockA } = await makeManager(A, clock, {
+    keepAliveMs: 5_000,
+    pingRetryDelayMs: 1_500,
+    onDirectReady: (id) => { if (id === B.nodeId) aReady.resolve() },
+    onPingUnanswered: () => { unanswered += 1 },
+  })
+  const { mgr: mgrB, socket: sockB } = await makeManager(B, clock, {
+    keepAliveMs: 5_000,
+    onDirectReady: (id) => { if (id === A.nodeId) bReady.resolve() },
+  })
+  t.after(async () => {
+    await closeManager({ mgr: mgrA, socket: sockA })
+    await closeManager({ mgr: mgrB, socket: sockB })
+  })
+
+  mgrB.beginPunch({ peerNodeId: A.nodeId, peerPublicKeyHex: A.publicKeyHex, lanEndpoints: [] })
+  mgrA.beginPunch({
+    peerNodeId: B.nodeId,
+    peerPublicKeyHex: B.publicKeyHex,
+    lanEndpoints: [endpointOf(sockB)],
+    reflexiveEndpoint: null,
+  })
+  await withTimeout(Promise.all([aReady.promise, bReady.promise]), 1000, 'pair direct ready')
+
+  // Drop inbound packets to A temporarily while keepalive PING is in flight.
+  const origSend = sockA.send.bind(sockA)
+  let sentPingFrames = 0
+  sockA.send = (buf, ...rest) => {
+    const hdr = decodeFrameHeader(buf)
+    if (hdr?.frameType === PeerFrameType.PING) sentPingFrames += 1
+    return origSend(buf, ...rest)
+  }
+  // Suppress B's PONG replies so A's keepalive PING stays pending.
+  const origBSend = sockB.send.bind(sockB)
+  sockB.send = () => {}
+
+  // Advance to first periodic keepalive PING (t=5000).
+  clock.advance(5_000)
+  const pingsAtTick = sentPingFrames
+  assert.ok(pingsAtTick >= 1, 'periodic keepalive PING sent')
+  assert.equal(unanswered, 0)
+
+  // 500ms into the 1500ms retry window, trigger probeDirectPeer (interface change).
+  clock.advance(500)
+  assert.equal(mgrA.probeDirectPeer(B.nodeId), true)
+  assert.equal(sentPingFrames, pingsAtTick + 1, 'probeDirectPeer sent an immediate encrypted PING')
+  assert.equal(unanswered, 0, 'probeDirectPeer must not count the in-flight keepalive PING as missed')
+  sockB.send = origBSend
 })
