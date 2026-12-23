@@ -427,6 +427,10 @@ export async function probeStunNatType(options: {
   socket?: DgramSocket
   generation?: number
   interfaces?: () => NetworkInterfacesDict
+  /** Cancels an in-flight probe: clears every timer and socket listener and
+   *  resolves `{ reflexiveEndpoint: null, natType: 'unknown' }` immediately.
+   *  The reused socket is left open and otherwise untouched. */
+  signal?: AbortSignal
 }): Promise<StunProbeResult> {
   const primaryHost = options.primaryHost
   if (typeof primaryHost !== 'string' || primaryHost.length === 0) {
@@ -447,10 +451,53 @@ export async function probeStunNatType(options: {
   if (reused !== undefined && typeof reused.send !== 'function') {
     throw new TypeError('socket must be a dgram Socket when provided')
   }
+  const signal = options.signal
+  if (signal?.aborted === true) return { reflexiveEndpoint: null, natType: 'unknown' }
 
   // Reuse path: no bind, no close — the punch layer keeps the socket. Our
   // own `message` listener is tracked so ONLY it is removed on exit.
   let socket: DgramSocket
+  const bindAbortable = async (sock: DgramSocket): Promise<boolean> => {
+    if (signal?.aborted) return false
+    return await new Promise<boolean>((resolve, reject) => {
+      let settled = false
+      const cleanup = (): void => {
+        sock.removeListener('error', onError)
+        sock.removeListener('listening', onListening)
+        if (signal !== undefined) signal.removeEventListener('abort', onAbort)
+      }
+      const onError = (err: Error): void => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(err)
+      }
+      const onListening = (): void => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve(true)
+      }
+      const onAbort = (): void => {
+        if (settled) return
+        settled = true
+        cleanup()
+        resolve(false)
+      }
+      sock.once('error', onError)
+      sock.once('listening', onListening)
+      if (signal !== undefined) signal.addEventListener('abort', onAbort, { once: true })
+      try {
+        sock.bind(0)
+      } catch (err) {
+        if (!settled) {
+          settled = true
+          cleanup()
+          reject(err)
+        }
+      }
+    })
+  }
   let bound = false
   if (reused !== undefined) {
     socket = reused
@@ -461,22 +508,8 @@ export async function probeStunNatType(options: {
     }
     if (!bound) {
       try {
-        await new Promise<void>((resolve, reject) => {
-          const onError = (err: Error) => {
-            socket.removeListener('error', onError)
-            reject(err)
-          }
-          socket.once('error', onError)
-          try {
-            socket.bind(0, () => {
-              socket.removeListener('error', onError)
-              resolve()
-            })
-          } catch (err) {
-            socket.removeListener('error', onError)
-            reject(err)
-          }
-        })
+        const ok = await bindAbortable(socket)
+        if (!ok) return { reflexiveEndpoint: null, natType: 'unknown' }
       } catch (err) {
         if ((err as NodeJS.ErrnoException | undefined)?.code === 'ERR_SOCKET_DGRAM_NOT_RUNNING') {
           return { reflexiveEndpoint: null, natType: 'unknown' }
@@ -487,17 +520,16 @@ export async function probeStunNatType(options: {
   } else {
     socket = dgram.createSocket('udp4')
     socket.on('error', () => {}) // ICMP port-unreachables are routine here; never crash
-    await new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => {
-        socket.removeListener('error', onError)
-        reject(err)
+    try {
+      const ok = await bindAbortable(socket)
+      if (!ok) {
+        try { socket.close() } catch {}
+        return { reflexiveEndpoint: null, natType: 'unknown' }
       }
-      socket.once('error', onError)
-      socket.bind(0, () => {
-        socket.removeListener('error', onError)
-        resolve()
-      })
-    })
+    } catch (err) {
+      try { socket.close() } catch {}
+      throw err
+    }
   }
 
   const nonce = randomBytes(8).toString('hex')
@@ -536,10 +568,24 @@ export async function probeStunNatType(options: {
     timer = undefined
     retryTimer = undefined
   }
+  let listenersDetached = false
+  let onMessageRef: ((buf: Buffer, rinfo: { address: string; port: number }) => void) | null = null
+  let onSocketCloseRef: (() => void) | null = null
+  let onSocketErrorRef: (() => void) | null = null
+  let onSignalAbortRef: (() => void) | null = null
+  const detachListeners = (): void => {
+    if (listenersDetached) return
+    listenersDetached = true
+    if (onMessageRef !== null) socket.removeListener('message', onMessageRef)
+    if (onSocketCloseRef !== null) socket.removeListener('close', onSocketCloseRef)
+    if (onSocketErrorRef !== null) socket.removeListener('error', onSocketErrorRef)
+    if (signal !== undefined && onSignalAbortRef !== null) signal.removeEventListener('abort', onSignalAbortRef)
+  }
   const abort = (): void => {
     if (finished || allReplied) return
     aborted = true
     clearTimers()
+    detachListeners()
     settleEarly()
   }
   const deadline = new Promise<void>((resolve) => {
@@ -575,9 +621,18 @@ export async function probeStunNatType(options: {
   }
   const onSocketClose = (): void => { abort() }
   const onSocketError = (): void => { abort() }
+  const onSignalAbort = (): void => { abort() }
+  onMessageRef = onMessage
+  onSocketCloseRef = onSocketClose
+  onSocketErrorRef = onSocketError
+  onSignalAbortRef = onSignalAbort
   socket.on('message', onMessage)
   socket.on('close', onSocketClose)
   socket.on('error', onSocketError)
+  if (signal !== undefined) {
+    signal.addEventListener('abort', onSignalAbort, { once: true })
+    if (signal.aborted) abort()
+  }
   const send = (port: number, slot: 'primary' | 'alt'): boolean => {
     if (aborted || finished) return false
     slots.set(port, slot)
@@ -630,9 +685,7 @@ export async function probeStunNatType(options: {
     // The reuse contract: leave the punch layer's socket exactly as we found
     // it — our listener removed, everything else untouched. The throwaway
     // path (no `socket` given) closes its own.
-    socket.removeListener('message', onMessage)
-    socket.removeListener('close', onSocketClose)
-    socket.removeListener('error', onSocketError)
+    detachListeners()
     if (reused === undefined) {
       try { socket.close() } catch {}
     }
@@ -1505,6 +1558,27 @@ export class PeerPunchManager {
       state: session.state,
       recentRxAgeMs: session.state === 'direct' ? Math.max(0, this.clock.now() - session.lastSeen) : null,
     }
+  }
+
+  /**
+   * Send one immediate encrypted PING to an established direct peer so a local
+   * interface change reaches the peer without waiting for the next keepalive
+   * tick. Never advances `lastSeen` (only received authenticated frames do)
+   * and never counts a missed ping. Returns false when the peer is not direct.
+   */
+  probeDirectPeer(peerNodeId: string): boolean {
+    if (this.closed || typeof peerNodeId !== 'string') return false
+    const session = this.sessions.get(peerNodeId.toLowerCase())
+    if (!session || session.state !== 'direct' || !session.ciphers) return false
+    // Send a standalone encrypted PING without disturbing pendingPings or the
+    // active keepalive retry timer so an in-flight cycle is never prematurely
+    // counted as missed while still within its retry window.
+    try {
+      this.sendEncryptedTo(session, PeerFrameType.PING, 0, randomBytes(8), 0)
+    } catch {
+      return false
+    }
+    return true
   }
 
   dropPeer(peerNodeId: string): void {
