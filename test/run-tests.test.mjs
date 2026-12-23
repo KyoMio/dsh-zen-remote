@@ -580,10 +580,12 @@ test('writes to stderr', () => {
   assert.equal(result.code, 0, result.stderr)
   assert.equal(readFileSync(join(dir, 'runs.log'), 'utf8'), 'run\n')
   assert.match(result.stdout, /STDOUT_MARK/)
-  if (isolationArgs.length > 0) {
-    assert.doesNotMatch(result.stdout, /STDERR_MARK/)
-    assert.match(result.stderr, /STDERR_MARK/)
+  if (isolationArgs.length === 0) {
+    assert.match(result.stdout + result.stderr, /STDERR_MARK/)
+    return t.skip('separate stderr requires test isolation control on Node.js 22.8 or later')
   }
+  assert.doesNotMatch(result.stdout, /STDERR_MARK/)
+  assert.match(result.stderr, /STDERR_MARK/)
 })
 
 test('CLI SIGTERM cancels in-flight child process tree and exits with conventional code', {

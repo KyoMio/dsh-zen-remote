@@ -522,32 +522,32 @@ test('upload endpoint integration: disk writes, caps, symlinks, and admission wa
   assert.equal(crossSite.status, 403)
   assert.equal(crossSite.body.error.code, 'origin-rejected')
 
-  const trapWorkspace = await mkdtemp(join(tmpdir(), 'mnav-trap-'))
-  t.after(() => rm(trapWorkspace, { recursive: true, force: true }))
-  await mkdir(join(outside, 'loot'), { recursive: true })
-  let trapLinked = true
-  try {
-    await symlink(
-      join(outside, 'loot'),
-      join(trapWorkspace, UPLOAD_DIR),
-      process.platform === 'win32' ? 'junction' : undefined,
-    )
-  } catch (err) {
-    if (process.platform === 'win32' && err?.code === 'EPERM') {
-      trapLinked = false
-    } else {
+  assert.equal(logged, 6)
+  await t.test('upload refuses a directory link outside the workspace', async (t) => {
+    const trapWorkspace = await mkdtemp(join(tmpdir(), 'mnav-trap-'))
+    t.after(() => rm(trapWorkspace, { recursive: true, force: true }))
+    await mkdir(join(outside, 'loot'), { recursive: true })
+    try {
+      await symlink(
+        join(outside, 'loot'),
+        join(trapWorkspace, UPLOAD_DIR),
+        process.platform === 'win32' ? 'junction' : undefined,
+      )
+    } catch (err) {
+      if (process.platform === 'win32' && err?.code === 'EPERM') {
+        return t.skip('directory junctions are not permitted on this Windows host')
+      }
       throw err
     }
-  }
-  if (trapLinked) {
     getSession = (id) => (id === 'session-trap' ? { header: { cwd: trapWorkspace } } : undefined)
     const trapped = await post('?session=session-trap&name=a.txt', 'x')
     assert.equal(trapped.status, 400)
     assert.equal(trapped.body.error.code, 'path-escape')
     assert.deepEqual(await readdir(join(outside, 'loot')), [])
-  }
+    assert.equal(logged, 7)
+  })
 
-  assert.equal(logged, 7)
+  const loggedBeforeAdmission = logged
   assert.deepEqual((await readdir(join(workspace, UPLOAD_DIR))).sort(), [
     '.gitignore', 'blob.bin', 'evil.txt', 'notes-1.txt', 'notes.txt',
   ])
@@ -573,7 +573,7 @@ test('upload endpoint integration: disk writes, caps, symlinks, and admission wa
   assert.deepEqual(await readdir(join(workspace, UPLOAD_DIR)), [
     '.gitignore', 'blob.bin', 'evil.txt', 'notes-1.txt', 'notes.txt',
   ])
-  assert.equal(logged, 7)
+  assert.equal(logged, loggedBeforeAdmission)
 
   currentAdmission = 'peer'
   const allowed = await post('?session=session-live&name=admitted.txt', 'through the wall')
