@@ -788,11 +788,15 @@ function makeGate(realSocket) {
 function makePingSniffer(realSocket, clock) {
   const sniff = {
     lastPingAt: -1,
+    pings: [],
     send(buf, offset, length, port, host, cb) {
       if (typeof length === 'string') {
         cb = port; host = length; port = offset; offset = 0; length = buf.length
       }
-      if (length >= 4 && buf[offset + 3] === PeerFrameType.PING) sniff.lastPingAt = clock.now()
+      if (length >= 4 && buf[offset + 3] === PeerFrameType.PING) {
+        sniff.lastPingAt = clock.now()
+        sniff.pings.push({ port, host, at: sniff.lastPingAt })
+      }
       realSocket.send(buf, offset, length, port, host, cb)
     },
     on: (...args) => realSocket.on(...args),
@@ -807,7 +811,7 @@ function makePingSniffer(realSocket, clock) {
   return sniff
 }
 
-async function startRttGateway({ peers, rttCap }) {
+async function startRttGateway({ peers, rttCap, welcomeExtra }) {
   const server = http.createServer()
   const sockets = []
   server.on('upgrade', (req, socket) => {
@@ -834,6 +838,7 @@ async function startRttGateway({ peers, rttCap }) {
             status: 'authorized',
             maxPeers: 8,
             ...(rttCap !== undefined ? { peerDirectMaxRttMs: rttCap } : {}),
+            ...(welcomeExtra ?? {}),
             peers: peers(),
           }))
         }
@@ -862,7 +867,7 @@ async function startRttGateway({ peers, rttCap }) {
   }
 }
 
-async function buildRttPair(t, { cap, rttCap, engineOptions }) {
+async function buildRttPair(t, { cap, rttCap, engineOptions, welcomeExtra }) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-rtt-cap-'))
   const clock = manualClock()
   const logs = []
@@ -885,6 +890,7 @@ async function buildRttPair(t, { cap, rttCap, engineOptions }) {
   const identityB = generatePeerIdentity()
   const gateway = await startRttGateway({
     rttCap,
+    welcomeExtra,
     peers: () => [{
       nodeId: identityB.nodeId,
       publicKeyHex: identityB.publicKeyHex,
@@ -990,7 +996,7 @@ async function buildRttPair(t, { cap, rttCap, engineOptions }) {
     }
   }
 
-  return { engine, mgrB, gateB, gateway, clock, logs, capRef, peerOf, waitReady, waitLost, sample, drain, identityB, identityA, socketB, stateFileA, reconnectCalls }
+  return { engine, mgrB, gateB, gateway, clock, logs, capRef, peerOf, waitReady, waitLost, sample, drain, identityB, identityA, socketA, sniffA, socketB, stateFileA, reconnectCalls }
 }
 
 test('RTT cap: cap 0 promotes immediately; cap > 0 enforces 2-sample promotion streak and reset', async (t) => {
@@ -1433,7 +1439,7 @@ async function startProbeListener() {
   return { port: sock.address().port, packets, replyNonce, close: () => new Promise((resolve) => sock.close(resolve)) }
 }
 
-async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, networkInterfaces, relayPool, clock, pathReportMs, stunKeepFreshMs, punch } = {}) {
+async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, networkInterfaces, relayPool, clock, pathReportMs, stunKeepFreshMs, stunProbeTimeoutMs, punch } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-bare-node-'))
   t.after(() => fs.rmSync(home, { recursive: true, force: true }))
   const stateFile = path.join(home, 'zen-remote-state.json')
@@ -1453,7 +1459,7 @@ async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, networkInt
     relayHandler: () => undefined,
     relaySecret: () => 'test',
     serverName: () => 'bare',
-    stunProbeTimeoutMs: 120,
+    stunProbeTimeoutMs: stunProbeTimeoutMs ?? 120,
     wsReconnectBaseMs: 40,
     ...(udpProbe === undefined ? {} : { udpProbe }),
     ...(edgeRelayOrigin === undefined ? {} : { edgeRelayOrigin }),
@@ -4236,7 +4242,9 @@ test('PeerEngine delegates UDP socket ownership to PeerPunchManager, recovers on
   const gateway = await startFakeWsGateway()
   const stunListener = await startProbeListener()
   const peerListener = await startProbeListener()
+  const disabledPeerListener = await startProbeListener()
   t.after(async () => {
+    await disabledPeerListener.close()
     await peerListener.close()
     await stunListener.close()
     await gateway.close()
@@ -4268,6 +4276,7 @@ test('PeerEngine delegates UDP socket ownership to PeerPunchManager, recovers on
   const clock = manualClock()
 
   const peerIdentity = generatePeerIdentity()
+  const disabledPeerIdentity = generatePeerIdentity()
   gateway.welcome = authorizedWelcome({
     stun: { primaryPort: stunListener.port, altPort: null },
     peers: [
@@ -4276,6 +4285,14 @@ test('PeerEngine delegates UDP socket ownership to PeerPunchManager, recovers on
         publicKeyHex: peerIdentity.publicKeyHex,
         name: 'peer-recover',
         lanEndpoints: [`127.0.0.1:${peerListener.port}`],
+        reflexiveEndpoint: null,
+        connSeq: 1,
+      },
+      {
+        nodeId: disabledPeerIdentity.nodeId,
+        publicKeyHex: disabledPeerIdentity.publicKeyHex,
+        name: 'peer-disabled',
+        lanEndpoints: [`127.0.0.1:${disabledPeerListener.port}`],
         reflexiveEndpoint: null,
         connSeq: 1,
       },
@@ -4319,10 +4336,20 @@ test('PeerEngine delegates UDP socket ownership to PeerPunchManager, recovers on
   await waitFor(() => engine.status().gatewayState === 'authorized', 'engine authorized')
   await waitFor(() => stunListener.packets.length >= 1, 'initial STUN probe sent')
   await waitFor(() => peerListener.packets.some((p) => p.parsed?.kind === 'zr-hello'), 'initial peer HELLO sent')
+  await waitFor(
+    () => disabledPeerListener.packets.some((p) => p.parsed?.kind === 'zr-hello'),
+    'initial disabled-peer HELLO sent',
+  )
+  engine.setNodeDisabled(disabledPeerIdentity.nodeId, true)
+  await waitFor(
+    () => engine.status().peers.some((member) => member.nodeId === disabledPeerIdentity.nodeId && member.state === 'disabled'),
+    'disabled peer marked ineligible',
+  )
   // Advance the virtual clock through the punch window so the peer enters idle
   // and recovery must actively re-punch it.
   clock.advance(120)
   await waitFor(() => engine.status().peers[0]?.path === 'relay', 'peer fell back to relay after punch window')
+  const disabledHellosBeforeRecovery = disabledPeerListener.packets.filter((p) => p.parsed?.kind === 'zr-hello').length
 
   assert.equal(createdUdp4.length, 1, 'PeerPunchManager owns the single production udp4 socket')
   const firstSock = createdUdp4[0]
@@ -4354,6 +4381,11 @@ test('PeerEngine delegates UDP socket ownership to PeerPunchManager, recovers on
     () => peerListener.packets.slice(helloCountBefore).some((p) => p.parsed?.kind === 'zr-hello' && p.rinfo.port === secondPort),
     'eligible peer re-punched on replacement socket',
   )
+  assert.equal(
+    disabledPeerListener.packets.filter((p) => p.parsed?.kind === 'zr-hello').length,
+    disabledHellosBeforeRecovery,
+    'socket recovery skips disabled peers',
+  )
 
   // While forceRelay is active, socket recovery stays silent (no STUN probe or re-punch)
   gateway.send({ type: 'network-updated', networkId, forceRelay: true })
@@ -4372,6 +4404,11 @@ test('PeerEngine delegates UDP socket ownership to PeerPunchManager, recovers on
     peerListener.packets.filter((p) => p.parsed?.kind === 'zr-hello').length,
     helloCountForceRelay,
     'no peer re-punch during forceRelay',
+  )
+  assert.equal(
+    disabledPeerListener.packets.filter((p) => p.parsed?.kind === 'zr-hello').length,
+    disabledHellosBeforeRecovery,
+    'forceRelay socket recovery skips disabled peers',
   )
 })
 
@@ -4491,10 +4528,14 @@ test('syncSelfLanKey: interface change triggers forced STUN probe and re-punches
   const gateway = await startFakeWsGateway()
   const listener = await startProbeListener()
   const peerSock = await openUdp()
+  const disabledPeerSock = await openUdp()
   t.after(async () => {
     const closing = waitClose(peerSock)
+    const disabledClosing = waitClose(disabledPeerSock)
     peerSock.close()
+    disabledPeerSock.close()
     await closing
+    await disabledClosing
     await listener.close()
     await gateway.close()
   })
@@ -4503,9 +4544,15 @@ test('syncSelfLanKey: interface change triggers forced STUN probe and re-punches
   peerSock.on('message', (msg) => {
     if (msg.length > 0) peerHellos.push(msg)
   })
+  const disabledPeerHellos = []
+  disabledPeerSock.on('message', (msg) => {
+    if (msg.length > 0) disabledPeerHellos.push(msg)
+  })
 
   const peer = generatePeerIdentity()
   const peerEndpoint = endpointOf(peerSock)
+  const disabledPeer = generatePeerIdentity()
+  const disabledPeerEndpoint = endpointOf(disabledPeerSock)
   let currentLanIp = '192.0.2.10'
   const readNets = () => ({
     lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
@@ -4513,17 +4560,38 @@ test('syncSelfLanKey: interface change triggers forced STUN probe and re-punches
   })
 
   const clock = manualClock()
+  const sentDatagrams = []
+  const origCreateSocket = dgram.createSocket.bind(dgram)
+  t.mock.method(dgram, 'createSocket', (opts) => {
+    const sock = origCreateSocket(opts)
+    const origSend = sock.send.bind(sock)
+    sock.send = (...args) => {
+      sentDatagrams.push(args)
+      return origSend(...args)
+    }
+    return sock
+  })
   gateway.welcome = authorizedWelcome({
     continuityId: CONTINUITY_ID,
     stun: { primaryPort: listener.port, altPort: null },
-    peers: [{
-      nodeId: peer.nodeId,
-      publicKeyHex: peer.publicKeyHex,
-      name: 'remote-peer',
-      lanEndpoints: [peerEndpoint],
-      reflexiveEndpoint: null,
-      connSeq: 1,
-    }],
+    peers: [
+      {
+        nodeId: peer.nodeId,
+        publicKeyHex: peer.publicKeyHex,
+        name: 'remote-peer',
+        lanEndpoints: [peerEndpoint],
+        reflexiveEndpoint: null,
+        connSeq: 1,
+      },
+      {
+        nodeId: disabledPeer.nodeId,
+        publicKeyHex: disabledPeer.publicKeyHex,
+        name: 'disabled-peer',
+        lanEndpoints: [disabledPeerEndpoint],
+        reflexiveEndpoint: null,
+        connSeq: 1,
+      },
+    ],
   })
   const node = await startBareNode(t, gateway, {
     clock,
@@ -4534,6 +4602,15 @@ test('syncSelfLanKey: interface change triggers forced STUN probe and re-punches
   await waitFor(() => node.engine.status().gatewayState === 'authorized', 'authorized')
   await waitFor(() => listener.packets.length >= 1, 'initial STUN probe sent')
   await waitFor(() => peerHellos.length >= 1, 'initial punch HELLO sent')
+  await waitFor(() => disabledPeerHellos.length >= 1, 'initial disabled-peer HELLO sent')
+  node.engine.setNodeDisabled(disabledPeer.nodeId, true)
+  await waitFor(
+    () => node.engine.status().peers.some((member) => member.nodeId === disabledPeer.nodeId && member.state === 'disabled'),
+    'disabled peer marked ineligible',
+  )
+  const disabledHellosAfterDisable = disabledPeerHellos.length
+  listener.replyNonce(listener.packets[0].parsed.nonce)
+  await waitFor(() => node.logs.filter((line) => line.includes('STUN probe →')).length >= 1, 'initial STUN probe settled')
 
   // Expire initial punch window so peer transitions to fallback state
   clock.advance(500)
@@ -4543,16 +4620,30 @@ test('syncSelfLanKey: interface change triggers forced STUN probe and re-punches
   const hellosBefore = peerHellos.length
   currentLanIp = '192.0.2.20'
   // addressWatch polls every 500ms and calls syncSelfLanKey(nets)
+  clock.advance(500)
   await waitFor(() => listener.packets.length > stunBefore, 'forced STUN probe sent on interface change')
   await waitFor(() => peerHellos.length > hellosBefore, 'beginPunch re-sent HELLO on interface change')
+  assert.equal(disabledPeerHellos.length, disabledHellosAfterDisable, 'interface change skips disabled peers')
+
+  // A second interface change while the previous probe is still in flight still
+  // issues a follow-up probe instead of being coalesced onto the stale context.
+  const stunAfterFirst = listener.packets.length
+  const sendsAfterFirst = sentDatagrams.length
+  currentLanIp = '192.0.2.25'
+  clock.advance(500)
+  assert.ok(sentDatagrams.length > sendsAfterFirst, 'follow-up STUN probe sent on second interface change')
+  await waitFor(() => listener.packets.length > stunAfterFirst, 'follow-up STUN probe observed')
+  assert.equal(disabledPeerHellos.length, disabledHellosAfterDisable, 'follow-up interface change skips disabled peers')
 
   // Under forceRelay, interface changes must not send STUN probes or punch HELLOs
   gateway.send({ type: 'network-updated', networkId: node.networkId, forceRelay: true })
   await waitFor(() => node.engine.status().forceRelay === true, 'forceRelay enabled')
   const stunUnderForceRelay = listener.packets.length
   const hellosUnderForceRelay = peerHellos.length
+  const sendsUnderForceRelay = sentDatagrams.length
   currentLanIp = '192.0.2.30'
-  await sleep(700)
+  clock.advance(500)
+  assert.equal(sentDatagrams.length, sendsUnderForceRelay, 'forceRelay skips STUN probe and punch HELLOs on interface change')
   assert.equal(listener.packets.length, stunUnderForceRelay, 'forceRelay skips STUN probe on interface change')
   assert.equal(peerHellos.length, hellosUnderForceRelay, 'forceRelay skips beginPunch on interface change')
 })
@@ -4573,27 +4664,31 @@ test('armPathReport: refreshes STUN on stunKeepFreshMs for idle and LAN-only nod
     })
     await waitFor(() => node.engine.status().gatewayState === 'authorized', 'idle authorized')
     await waitFor(() => listener.packets.length >= 1, 'initial STUN probe')
+    listener.replyNonce(listener.packets[0].parsed.nonce)
+    await waitFor(() => node.logs.filter((line) => line.includes('STUN probe →')).length >= 1, 'initial STUN settled')
     gateway.send({ type: 'nat-updated', natType: 'cone', reflexiveEndpoint: '203.0.113.10:40000' })
     await waitFor(() => node.engine.status().natType === 'cone', 'natType verified cone')
 
     // 15s, 30s, 45s ticks must not send keep-fresh yet
     clock.advance(45_000)
-    await sleep(30)
     assert.equal(listener.packets.length, 1, 'idle node waits until stunKeepFreshMs before refreshing')
 
     // 60s tick triggers periodic WAN STUN keep-fresh
     clock.advance(15_000)
     await waitFor(() => listener.packets.length === 2, 'idle node sends keep-fresh STUN at 60s')
+    listener.replyNonce(listener.packets[1].parsed.nonce)
+    await waitFor(() => node.logs.filter((line) => line.includes('STUN probe →')).length >= 2, 'first keep-fresh STUN settled')
 
     // Another 60s triggers the next keep-fresh probe
     clock.advance(60_000)
     await waitFor(() => listener.packets.length === 3, 'idle node sends second keep-fresh STUN at 120s')
+    listener.replyNonce(listener.packets[2].parsed.nonce)
+    await waitFor(() => node.logs.filter((line) => line.includes('STUN probe →')).length >= 3, 'second keep-fresh STUN settled')
 
     // forceRelay suppresses keep-fresh probes
     gateway.send({ type: 'network-updated', networkId: node.networkId, forceRelay: true })
     await waitFor(() => node.engine.status().forceRelay === true, 'forceRelay enabled')
     clock.advance(120_000)
-    await sleep(30)
     assert.equal(listener.packets.length, 3, 'forceRelay suppresses keep-fresh STUN')
   }
 
@@ -4615,6 +4710,8 @@ test('armPathReport: refreshes STUN on stunKeepFreshMs for idle and LAN-only nod
     await env.sample(40)
     assert.equal(env.peerOf().path, 'lan', 'peer is direct LAN')
     await waitFor(() => listener.packets.length >= 1, 'initial STUN probe')
+    listener.replyNonce(listener.packets[0].parsed.nonce)
+    await waitFor(() => env.logs.filter((line) => line.includes('STUN probe →')).length >= 1, 'initial STUN settled')
     env.gateway.send({ type: 'nat-updated', natType: 'cone', reflexiveEndpoint: '203.0.113.11:40001' })
     await waitFor(() => env.engine.status().natType === 'cone', 'natType verified cone')
 
@@ -4646,6 +4743,8 @@ test('onDirectLost: triggers immediate forced STUN probe without waiting for pat
   await env.sample(40)
   assert.equal(env.peerOf().path, 'lan')
   await waitFor(() => listener.packets.length >= 1, 'initial STUN probe')
+  listener.replyNonce(listener.packets[0].parsed.nonce)
+  await waitFor(() => env.logs.filter((line) => line.includes('STUN probe →')).length >= 1, 'initial STUN settled')
 
   const beforeLost = listener.packets.length
   env.gateB.dropAll = true
@@ -4654,6 +4753,223 @@ test('onDirectLost: triggers immediate forced STUN probe without waiting for pat
   assert.equal(env.peerOf().path, 'relay')
   // Clock has only moved ~21s total, well before pathReportMs (120s), yet STUN probe fires immediately
   await waitFor(() => listener.packets.length > beforeLost, 'onDirectLost immediately triggers forced STUN probe')
+})
+
+test('stunKeepFreshMs: invalid NaN/0/negative/Infinity values fall back to the 60s default cadence', async (t) => {
+  for (const invalid of [NaN, 0, -100, Infinity]) {
+    const gateway = await startFakeWsGateway()
+    const listener = await startProbeListener()
+    let node = null
+    try {
+      const clock = manualClock()
+      gateway.welcome = authorizedWelcome({ stun: { primaryPort: listener.port, altPort: null } })
+      node = await startBareNode(t, gateway, {
+        clock,
+        pathReportMs: 15_000,
+        stunKeepFreshMs: invalid,
+      })
+      await waitFor(() => node.engine.status().gatewayState === 'authorized', `${String(invalid)} authorized`)
+      await waitFor(() => listener.packets.length >= 1, `${String(invalid)} initial STUN probe`)
+      listener.replyNonce(listener.packets[0].parsed.nonce)
+      await waitFor(
+        () => node.logs.filter((line) => line.includes('STUN probe →')).length >= 1,
+        `${String(invalid)} initial STUN settled`,
+      )
+      gateway.send({ type: 'nat-updated', natType: 'cone', reflexiveEndpoint: '203.0.113.10:40000' })
+      await waitFor(() => node.engine.status().natType === 'cone', `${String(invalid)} natType cone`)
+      clock.advance(45_000)
+      assert.equal(
+        listener.packets.length,
+        1,
+        `stunKeepFreshMs=${String(invalid)} must not refresh before the 60s default`,
+      )
+      clock.advance(15_000)
+      await waitFor(
+        () => listener.packets.length === 2,
+        `stunKeepFreshMs=${String(invalid)} refreshes at the 60s default`,
+      )
+      listener.replyNonce(listener.packets[1].parsed.nonce)
+      await waitFor(
+        () => node.logs.filter((line) => line.includes('STUN probe →')).length >= 2,
+        `stunKeepFreshMs=${String(invalid)} keep-fresh settled`,
+      )
+    } finally {
+      if (node !== null) node.engine.stop()
+      await listener.close()
+      await gateway.close()
+    }
+  }
+})
+
+test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, honor cooldown, and probe again after it expires', async (t) => {
+  const PEER_COUNT = 12
+  const keepAliveMs = 2_000
+  const gateway = await startFakeWsGateway()
+  const stunListener = await startProbeListener()
+  const clock = manualClock()
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-multi-loss-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const stateFile = path.join(home, 'a-state.json')
+  const identityA = ensurePeerIdentity(stateFile)
+  const engineSocket = await openUdp()
+  const peerEntries = []
+  for (let i = 0; i < PEER_COUNT; i++) {
+    const sock = await openUdp()
+    const gate = makeGate(sock)
+    gate.dropFirstPing = false
+    gate.pongDelayMs = 0
+    const identity = generatePeerIdentity()
+    const manager = new PeerPunchManager({
+      networkId: NET_ID,
+      identity,
+      socket: gate,
+      clock,
+      keepAliveMs,
+      keepAliveLostFrames: 1,
+      reprobeInitialDelaysMs: [100, 200],
+      reprobeIntervalMs: 400,
+      fastConfirmDelayMs: 0,
+      enableIpv6: false,
+    })
+    await manager.ready()
+    peerEntries.push({ sock, gate, identity, manager })
+  }
+  gateway.welcome = authorizedWelcome({
+    stun: { primaryPort: stunListener.port, altPort: null },
+    peers: peerEntries.map((peer, index) => ({
+      nodeId: peer.identity.nodeId,
+      publicKeyHex: peer.identity.publicKeyHex,
+      name: `peer-${index}`,
+      lanEndpoints: [endpointOf(peer.sock)],
+      reflexiveEndpoint: null,
+      connSeq: 1,
+    })),
+  })
+  const logs = []
+  const engine = createPeerEngine({
+    stateFile,
+    identity: identityA,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'test',
+    serverName: () => 'node-A',
+    udpSocket: engineSocket,
+    clock,
+    stunProbeTimeoutMs: 120,
+    directMaxRttMs: () => 0,
+    punch: {
+      keepAliveMs,
+      keepAliveLostFrames: 1,
+      reprobeInitialDelaysMs: [100, 200],
+      reprobeIntervalMs: 400,
+      fastConfirmDelayMs: 0,
+      enableIpv6: false,
+    },
+    log: (line) => logs.push(line),
+  })
+  const warnings = []
+  const onWarning = (warning) => warnings.push(warning)
+  process.on('warning', onWarning)
+  t.after(async () => {
+    process.removeListener('warning', onWarning)
+    const closing = peerEntries.map((peer) => waitClose(peer.sock))
+    const engineClosing = waitClose(engineSocket)
+    for (const peer of peerEntries) peer.manager.close()
+    engine.stop()
+    await Promise.all([...closing, engineClosing])
+    await stunListener.close()
+    await gateway.close()
+  })
+  writePeerNetwork(stateFile, {
+    gatewayWsUrl: `ws://127.0.0.1:${gateway.port}`,
+    gatewayHttpOrigin: `http://127.0.0.1:${gateway.port}`,
+    networkId: NET_ID,
+    joinedAt: 1,
+  })
+  engine.resumeFromState()
+  await waitFor(
+    () => engine.status().gatewayState === 'authorized' && engine.status().peers.length === PEER_COUNT,
+    'authorized with 12 peers',
+  )
+  const engineEndpoint = endpointOf(engineSocket)
+  for (const peer of peerEntries) {
+    peer.manager.beginPunch({
+      peerNodeId: identityA.nodeId,
+      peerPublicKeyHex: identityA.publicKeyHex,
+      lanEndpoints: [engineEndpoint],
+    })
+  }
+  await waitFor(
+    () => engine.status().peers.filter((peer) => peer.path === 'lan').length === PEER_COUNT,
+    'all 12 peers direct',
+  )
+  await waitFor(() => stunListener.packets.length >= 1, 'initial STUN probe')
+  stunListener.replyNonce(stunListener.packets[0].parsed.nonce)
+  await waitFor(() => engineSocket.listenerCount('message') === 1, 'initial STUN probe settled')
+  const baselineMessages = engineSocket.listenerCount('message')
+  const directReadyCount = () => logs.filter((line) => line.includes('direct ready')).length
+  const directLostCount = () => logs.filter((line) => line.includes('direct lost')).length
+
+  // All 12 direct sessions lose keepalive in the same synchronous clock advance.
+  for (const peer of peerEntries) peer.gate.dropAll = true
+  const stunBeforeLoss = stunListener.packets.length
+  clock.advance(keepAliveMs)
+  assert.equal(directLostCount(), PEER_COUNT, 'all 12 peers reported direct loss in one tick')
+  assert.equal(engineSocket.listenerCount('message'), baselineMessages + 1, 'exactly one STUN probe listener attached')
+  await waitFor(() => stunListener.packets.length === stunBeforeLoss + 1, 'coalesced loss STUN probe')
+  stunListener.replyNonce(stunListener.packets.at(-1).parsed.nonce)
+  await waitFor(() => engineSocket.listenerCount('message') === baselineMessages, 'loss STUN probe settled')
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(
+    warnings.filter((warning) => warning.name === 'MaxListenersExceededWarning').length,
+    0,
+    'no MaxListenersExceededWarning',
+  )
+  assert.equal(stunListener.packets.length, stunBeforeLoss + 1, 'exactly one STUN probe for N simultaneous losses')
+
+  // Second outage inside the 2.5s cooldown (t=4100 vs last probe at t=2000) must stay silent.
+  for (const peer of peerEntries) peer.gate.dropAll = false
+  const readyBeforeSecond = directReadyCount()
+  clock.advance(100)
+  await waitFor(
+    () => directReadyCount() >= readyBeforeSecond + PEER_COUNT,
+    'all 12 peers re-established direct at t=2100',
+    5000,
+  )
+  for (const peer of peerEntries) peer.gate.dropAll = true
+  const lostBeforeSecond = directLostCount()
+  const stunBeforeSecondLoss = stunListener.packets.length
+  clock.advance(keepAliveMs)
+  assert.ok(directLostCount() >= lostBeforeSecond + PEER_COUNT, 'all 12 peers lost direct again inside cooldown')
+  assert.equal(engineSocket.listenerCount('message'), baselineMessages, 'cooldown suppresses STUN probe')
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(stunListener.packets.length, stunBeforeSecondLoss, 'no STUN probe during cooldown')
+
+  // Re-establish at t=4200, let the 2.5s cooldown expire at t=4500, then lose direct at t=6200.
+  for (const peer of peerEntries) peer.gate.dropAll = false
+  const readyBeforeThird = directReadyCount()
+  clock.advance(100)
+  await waitFor(
+    () => directReadyCount() >= readyBeforeThird + PEER_COUNT,
+    'all 12 peers re-established direct at t=4200',
+    5000,
+  )
+  clock.advance(300)
+  for (const peer of peerEntries) peer.gate.dropAll = true
+  const lostBeforeThird = directLostCount()
+  const stunBeforeThirdLoss = stunListener.packets.length
+  clock.advance(keepAliveMs)
+  assert.ok(directLostCount() >= lostBeforeThird + PEER_COUNT, 'all 12 peers lost direct after cooldown')
+  assert.equal(engineSocket.listenerCount('message'), baselineMessages + 1, 'post-cooldown loss sends one STUN probe')
+  await waitFor(() => stunListener.packets.length === stunBeforeThirdLoss + 1, 'STUN probe resumes after cooldown expires')
+  stunListener.replyNonce(stunListener.packets.at(-1).parsed.nonce)
+  await waitFor(() => engineSocket.listenerCount('message') === baselineMessages, 'post-cooldown STUN probe settled')
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(
+    warnings.filter((warning) => warning.name === 'MaxListenersExceededWarning').length,
+    0,
+    'no MaxListenersExceededWarning across loss cycles',
+  )
 })
 
 test('single 15s outage escalates relayHoldStep once (30s) instead of twice (60s); second outage escalates to 60s', async (t) => {
@@ -5849,4 +6165,271 @@ test('cancelling a replaced delayed coordinate releases the transferred hold and
     assert.equal(fallbackCount(), 1, `${scenario.label}: fallback fires at the original 1000ms deadline`)
     assert.equal(ref1.packets.length + ref2.packets.length, 0, `${scenario.label}: no reflexive HELLO after cancellation`)
   }
+})
+
+test('MF-1: 13 rapid forceRelay toggles keep STUN probe listeners bounded, emit no MaxListenersExceededWarning, and send no STUN after forceRelay=true', async (t) => {
+  const gateway = await startFakeWsGateway()
+  const listener = await startProbeListener()
+  t.after(async () => { await listener.close(); await gateway.close() })
+  const clock = manualClock()
+  const sockets = []
+  const origCreateSocket = dgram.createSocket.bind(dgram)
+  t.mock.method(dgram, 'createSocket', (opts) => {
+    const sock = origCreateSocket(opts)
+    sockets.push(sock)
+    return sock
+  })
+  const warnings = []
+  const onWarning = (warning) => warnings.push(warning)
+  process.on('warning', onWarning)
+  t.after(() => process.removeListener('warning', onWarning))
+
+  gateway.welcome = authorizedWelcome({ stun: { primaryPort: listener.port, altPort: null } })
+  const node = await startBareNode(t, gateway, {
+    clock,
+    stunProbeTimeoutMs: 60_000,
+    punch: { enableIpv6: false },
+  })
+  await waitFor(() => node.engine.status().gatewayState === 'authorized', 'authorized')
+  await waitFor(() => listener.packets.length >= 1, 'initial STUN probe in flight')
+  assert.equal(sockets.length, 1, 'punch manager owns the one shared UDP socket')
+  const probeSocket = sockets[0]
+  const baseMessage = probeSocket.listenerCount('message')
+  const baseError = probeSocket.listenerCount('error')
+  const baseClose = probeSocket.listenerCount('close')
+  assert.ok(baseMessage >= 2, 'punch + in-flight probe listeners present')
+
+  let forceRelay = false
+  for (let i = 0; i < 13; i++) {
+    forceRelay = !forceRelay
+    gateway.send({ type: 'network-updated', networkId: node.networkId, forceRelay })
+    await waitFor(() => node.engine.status().forceRelay === forceRelay, `forceRelay=${forceRelay} applied (#${i + 1})`)
+    assert.ok(probeSocket.listenerCount('message') <= baseMessage, `message listeners bounded after toggle #${i + 1}`)
+    assert.ok(probeSocket.listenerCount('error') <= baseError, `error listeners bounded after toggle #${i + 1}`)
+    assert.ok(probeSocket.listenerCount('close') <= baseClose, `close listeners bounded after toggle #${i + 1}`)
+  }
+  assert.equal(forceRelay, true, 'toggle loop ends under forceRelay=true')
+  assert.equal(probeSocket.listenerCount('message'), baseMessage - 1, 'forceRelay=true cancelled the in-flight probe')
+  const packetsUnderForceRelay = listener.packets.length
+  await sleep(450)
+  assert.equal(listener.packets.length, packetsUnderForceRelay, 'no STUN packets after forceRelay=true')
+  assert.deepEqual(warnings.filter((w) => w?.name === 'MaxListenersExceededWarning'), [], 'no MaxListenersExceededWarning')
+})
+
+test('MF-2: WS reconnect welcome after a LAN IP change never punches removed peer A or stale peer B endpoints', async (t) => {
+  const gateway = await startFakeWsGateway()
+  const clock = manualClock()
+  const sockA = await openUdp()
+  const sockBOld = await openUdp()
+  const sockBNew = await openUdp()
+  t.after(async () => {
+    const closes = [sockA, sockBOld, sockBNew].map((sock) => waitClose(sock))
+    for (const sock of [sockA, sockBOld, sockBNew]) sock.close()
+    await Promise.all(closes)
+    await gateway.close()
+  })
+  const hellosA = []
+  const hellosBOld = []
+  const hellosBNew = []
+  sockA.on('message', (buf) => hellosA.push(buf))
+  sockBOld.on('message', (buf) => hellosBOld.push(buf))
+  sockBNew.on('message', (buf) => hellosBNew.push(buf))
+
+  const peerA = generatePeerIdentity()
+  const peerB = generatePeerIdentity()
+  let currentLanIp = '192.0.2.10'
+  const readNets = () => ({
+    lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    en0: [{ address: currentLanIp, netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: `${currentLanIp}/24` }],
+  })
+  const welcomeWith = (peers) => authorizedWelcome({ peers })
+  gateway.welcome = welcomeWith([
+    { nodeId: peerA.nodeId, publicKeyHex: peerA.publicKeyHex, name: 'peer-a', lanEndpoints: [endpointOf(sockA)], reflexiveEndpoint: null, connSeq: 1 },
+    { nodeId: peerB.nodeId, publicKeyHex: peerB.publicKeyHex, name: 'peer-b', lanEndpoints: [endpointOf(sockBOld)], reflexiveEndpoint: null, connSeq: 1 },
+  ])
+  const node = await startBareNode(t, gateway, {
+    clock,
+    networkInterfaces: readNets,
+    relayPool: fakePool(),
+    punch: { punchRounds: 1, punchWindowMs: 400, reprobeInitialDelaysMs: [60_000, 120_000], reprobeIntervalMs: 60_000, enableIpv6: false },
+  })
+  await waitFor(() => node.engine.status().gatewayState === 'authorized', 'authorized')
+  await waitFor(() => hellosA.length >= 1, 'initial HELLO to peer A')
+  await waitFor(() => hellosBOld.length >= 1, 'initial HELLO to peer B old endpoint')
+  // Let the punch windows expire so a stale re-punch would start fresh rounds.
+  clock.advance(500)
+  assert.equal(node.engine.status().peers.every((peer) => peer.path === 'relay'), true, 'both peers fell back to relay')
+  await sleep(30)
+  const hellosABaseline = hellosA.length
+  const hellosBOldBaseline = hellosBOld.length
+
+  // The local LAN IP changes while the WS is down; the next welcome drops peer A
+  // and moves peer B to its new endpoint.
+  currentLanIp = '192.0.2.20'
+  gateway.welcome = welcomeWith([
+    { nodeId: peerB.nodeId, publicKeyHex: peerB.publicKeyHex, name: 'peer-b', lanEndpoints: [endpointOf(sockBNew)], reflexiveEndpoint: null, connSeq: 1 },
+  ])
+  gateway.dropCurrentConnection()
+  await waitFor(() => node.engine.status().gatewayState !== 'authorized', 'ws closed')
+  clock.advance(40)
+  await waitFor(
+    () => gateway.upgradeCount() === 2 && node.engine.status().gatewayState === 'authorized',
+    'reconnected with the new welcome',
+  )
+  await waitFor(
+    () => node.engine.status().peers.length === 1 && node.engine.status().peers[0].nodeId === peerB.nodeId,
+    'membership reconciled to peer B only',
+  )
+  await waitFor(() => hellosBNew.length >= 1, 'HELLO to peer B new endpoint')
+  await sleep(30)
+  assert.equal(hellosA.length, hellosABaseline, 'removed peer A receives no HELLO after reconnect')
+  assert.equal(hellosBOld.length, hellosBOldBaseline, 'stale peer B endpoint receives no HELLO after reconnect')
+})
+
+test('MF-3: local interface change immediately probes an established direct peer with an encrypted PING before any keepalive tick', async (t) => {
+  let currentLanIp = '192.0.2.10'
+  const readNets = () => ({
+    lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    en0: [{ address: currentLanIp, netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: `${currentLanIp}/24` }],
+  })
+  const env = await buildRttPair(t, {
+    cap: 300,
+    welcomeExtra: { continuityId: CONTINUITY_ID },
+    engineOptions: { networkInterfaces: readNets },
+  })
+  await env.waitReady()
+  await env.sample(40)
+  await env.sample(40)
+  assert.equal(env.peerOf().path, 'lan', 'peer is direct LAN')
+  const pingsBefore = env.sniffA.pings.length
+  const lastPingAtBefore = env.sniffA.lastPingAt
+
+  currentLanIp = '192.0.2.20'
+  // addressWatch polls every 500ms and calls syncSelfLanKey(nets)
+  env.clock.advance(500)
+  assert.equal(env.sniffA.pings.length, pingsBefore + 1, 'interface change emits one immediate PING')
+  const probePing = env.sniffA.pings.at(-1)
+  assert.ok(env.clock.now() - lastPingAtBefore < KEEPALIVE_MS, 'no keepalive interval elapsed')
+  assert.ok(probePing.at > lastPingAtBefore && probePing.at - lastPingAtBefore < KEEPALIVE_MS, 'PING left on the addressWatch tick, not a keepalive tick')
+  assert.equal(probePing.port, env.socketB.address().port, 'PING targets the established peer endpoint')
+  assert.equal(probePing.host, '127.0.0.1')
+})
+
+test('MF-4: one continuous outage with relayHoldBaseMs=10s charges a single hold step when onDirectLost lands after the hold expires', async (t) => {
+  const env = await buildRttPair(t, {
+    cap: 300,
+    engineOptions: {
+      punch: {
+        keepAliveMs: KEEPALIVE_MS,
+        keepAliveLostFrames: 7, // loss deadline lands 24.5s after lastSeen, past the 10s hold
+        reprobeInitialDelaysMs: [500, 1_000],
+        reprobeIntervalMs: 800,
+        fastConfirmDelayMs: 0,
+      },
+    },
+  })
+  await env.waitReady()
+  env.gateway.send({ type: 'network-updated', networkId: NET_ID, peerTuning: { relayHoldBaseMs: 10_000 } })
+  await waitFor(() => env.engine.status().peerTuning.relayHoldBaseMs === 10_000, 'relayHoldBaseMs=10s applied')
+  await env.sample(40)
+  await env.sample(40)
+  assert.equal(env.peerOf().path, 'lan')
+
+  // Continuous outage: keepalive demotion arms the 10s hold, which expires
+  // while the link is still silent; onDirectLost then lands later in the same outage.
+  env.gateB.dropAll = true
+  env.clock.advanceUntil(() => env.logs.some((line) => line.includes('keepalive unanswered')), 30_000)
+  assert.ok(env.logs.some((line) => line.includes('keepalive unanswered')), 'keepalive demotion armed the hold')
+  const demotedAt = env.clock.now()
+  assert.equal(env.peerOf().path, 'relay')
+  env.clock.advanceUntil(() => env.logs.some((line) => line.includes('direct lost')), 30_000)
+  assert.ok(env.logs.some((line) => line.includes('direct lost')), 'onDirectLost landed during the same outage')
+  const lostAt = env.clock.now()
+  assert.ok(lostAt > demotedAt + 10_000, 'onDirectLost landed after the 10s hold expired')
+
+  // Restore UDP: with no second hold armed, the peer promotes before
+  // lostAt + 20s, which is when a stacked 20s hold would have expired.
+  await sleep(10) // let the last pre-loss PING land while B's replies are still dropped
+  env.gateB.dropAll = false
+  env.gateB.dropFirstPing = true
+  env.logs.length = 0
+  env.clock.advance(1_000)
+  await env.waitReady()
+  await env.sample(40)
+  await env.sample(40)
+  assert.equal(env.peerOf().path, 'lan', 'promotes without waiting for a stacked 20s hold')
+  assert.ok(env.clock.now() < lostAt + 20_000, `promoted ${env.clock.now() - lostAt}ms after onDirectLost, before a second 20s hold expires`)
+
+  // A second outage proves relayHoldStep stayed at 1: its hold lasts 20s, not 40s.
+  env.logs.length = 0
+  env.gateB.dropAll = true
+  env.clock.advanceUntil(() => env.logs.some((line) => line.includes('keepalive unanswered')), 20_000)
+  const demotedAgainAt = env.clock.now()
+  assert.equal(env.peerOf().path, 'relay')
+  await sleep(10) // let the demoting PING land while B's replies are still dropped
+  env.gateB.dropAll = false
+  while (env.clock.now() < demotedAgainAt + 19_000) {
+    await env.sample(40)
+    assert.equal(env.peerOf().path, 'relay', 'stays relay inside the 20s hold')
+  }
+  while (env.clock.now() < demotedAgainAt + 30_000 && env.peerOf().path !== 'lan') {
+    await env.sample(40)
+  }
+  assert.equal(env.peerOf().path, 'lan', 'second outage promotes after a 20s hold (step stayed 1, not 2)')
+})
+
+test('MF-5: same-connection forceRelay welcome cancels an in-flight idle STUN refresh and ignores its late reply', async (t) => {
+  const gateway = await startFakeWsGateway()
+  const primary = await startProbeListener()
+  const alt = await startProbeListener()
+  t.after(async () => { await alt.close(); await primary.close(); await gateway.close() })
+  const clock = manualClock()
+  const sockets = []
+  const origCreateSocket = dgram.createSocket.bind(dgram)
+  t.mock.method(dgram, 'createSocket', (opts) => {
+    const sock = origCreateSocket(opts)
+    sockets.push(sock)
+    return sock
+  })
+  const stun = { primaryPort: primary.port, altPort: alt.port }
+  gateway.welcome = authorizedWelcome({ stun })
+  const node = await startBareNode(t, gateway, {
+    clock,
+    pathReportMs: 15_000,
+    stunKeepFreshMs: 15_000,
+    punch: { enableIpv6: false },
+  })
+  await waitFor(() => node.engine.status().gatewayState === 'authorized', 'authorized')
+  await waitFor(() => primary.packets.length >= 1 && alt.packets.length >= 1, 'initial STUN probe')
+  primary.replyNonce(primary.packets[0].parsed.nonce)
+  alt.replyNonce(alt.packets[0].parsed.nonce)
+  await waitFor(() => node.logs.filter((line) => line.includes('STUN probe →')).length >= 1, 'initial STUN settled')
+  gateway.send({ type: 'nat-updated', natType: 'cone', reflexiveEndpoint: '203.0.113.10:40000' })
+  await waitFor(() => node.engine.status().natType === 'cone', 'natType cone')
+
+  // The idle keep-fresh refresh fires from the 15s pathReport tick and stays unanswered.
+  clock.advance(15_000)
+  await waitFor(() => primary.packets.length === 2 && alt.packets.length === 2, 'idle STUN refresh in flight')
+  assert.equal(sockets.length, 1, 'STUN reuses the punch manager socket')
+  const probeSocket = sockets[0]
+  const baseListeners = probeSocket.listenerCount('message')
+  assert.ok(baseListeners >= 2, 'in-flight probe attached its socket listener')
+  const settledLogsBefore = node.logs.filter((line) => line.includes('STUN probe →')).length
+
+  // Same-connection welcome flips forceRelay: the in-flight probe is aborted.
+  gateway.welcome = authorizedWelcome({ stun, forceRelay: true })
+  gateway.resendWelcome()
+  await waitFor(() => node.engine.status().forceRelay === true, 'forceRelay enabled via welcome')
+  await waitFor(() => probeSocket.listenerCount('message') === baseListeners - 1, 'welcome detaches the in-flight probe listener')
+
+  // Late replies for the cancelled probe must neither mutate natType nor log a result.
+  primary.replyNonce(primary.packets[1].parsed.nonce)
+  alt.replyNonce(alt.packets[1].parsed.nonce)
+  await sleep(60)
+  assert.equal(node.engine.status().natType, 'cone', 'late STUN reply does not mutate natType')
+  assert.equal(
+    node.logs.filter((line) => line.includes('STUN probe →')).length,
+    settledLogsBefore,
+    'cancelled probe logs no result',
+  )
 })
