@@ -3880,6 +3880,7 @@ function createDirectClientHarness(options = {}) {
       status: 200,
       body: { ok: true, sessionId: 's1', answerSdp: 'v=0\r\nans', answerType: 'answer', candidates: [] },
     })),
+    roadBResponder: options.roadBResponder || null,
   }
 
   class FakeDc {
@@ -3964,6 +3965,9 @@ function createDirectClientHarness(options = {}) {
           },
         }
       }
+      if (state.roadBResponder) {
+        return await state.roadBResponder(url, init)
+      }
       return { ok: true, status: 200, json: async () => ({}) }
     },
   }
@@ -4004,6 +4008,7 @@ function createDirectClientHarness(options = {}) {
     document: fakeDocument,
     state,
     timeouts,
+    intervals,
     docListeners,
     winListeners,
     connListeners,
@@ -5072,3 +5077,309 @@ test('HostedDirectBridge: replacing DataChannel after partial drain resets outQu
   assert.equal(dcNew.sent.length, 1, 'reset outQueueHead must allow immediate delivery on replacement channel')
   assert.equal(JSON.parse(dcNew.sent[0]).ts, 777)
 })
+
+test('direct-client.js: large HTTP fetch pauses at 256 KiB bufferedAmount and resumes on bufferedamountlow and fallback timer', async () => {
+  const h = createDirectClientHarness()
+  await h.boot()
+  const dc = h.state.dcs[0]
+  assert.equal(dc.bufferedAmountLowThreshold, 64 * 1024, 'bufferedAmountLowThreshold configured to 64 KiB')
+
+  // Simulate SCTP send buffer filling up past 256 KiB after reqStart + 2 chunks.
+  dc.bufferedAmount = 0
+  const sentFrames = []
+  dc.send = (raw) => {
+    dc.sent.push(raw)
+    const msg = JSON.parse(raw)
+    sentFrames.push(msg)
+    if (msg.t === 'reqChunk') {
+      dc.bufferedAmount += 130 * 1024
+    }
+    if (msg.t === 'reqEnd') {
+      dc.onmessage?.({ data: JSON.stringify({ t: 'res', id: msg.id, status: 200, headers: { 'content-type': 'application/json' } }) })
+      dc.onmessage?.({ data: JSON.stringify({ t: 'resChunk', id: msg.id, dataB64: Buffer.from(JSON.stringify({ ok: true, chunks: sentFrames.filter((f) => f.t === 'reqChunk').length })).toString('base64') }) })
+      dc.onmessage?.({ data: JSON.stringify({ t: 'resEnd', id: msg.id }) })
+    }
+  }
+
+  // 5 chunks (80 KiB)
+  const payload = 'A'.repeat(16384) + 'B'.repeat(16384) + 'C'.repeat(16384) + 'D'.repeat(16384) + 'E'.repeat(16384)
+  const fetchPromise = h.fakeWindow.fetch('/api/upload', { method: 'POST', body: payload })
+  await h.flush()
+
+  // Should have sent reqStart + 2 reqChunks (2 * 130 KiB = 260 KiB >= 256 KiB) and paused.
+  assert.equal(sentFrames[0].t, 'reqStart')
+  assert.equal(sentFrames.filter((f) => f.t === 'reqChunk').length, 2, 'upload pauses once bufferedAmount >= 256 KiB')
+  assert.equal(sentFrames.some((f) => f.t === 'reqEnd'), false, 'reqEnd must not be sent while paused')
+  assert.ok(h.timeoutByMs(15), '15ms fallback drain timer armed while backpressured')
+
+  // Drain buffer and fire onbufferedamountlow -> sends next 2 chunks and pauses again.
+  dc.bufferedAmount = 0
+  dc.onbufferedamountlow()
+  await h.flush()
+  assert.equal(sentFrames.filter((f) => f.t === 'reqChunk').length, 4, 'onbufferedamountlow resumes chunk pump')
+  assert.equal(sentFrames.some((f) => f.t === 'reqEnd'), false)
+
+  // Now simulate an environment where bufferedamountlow does not fire: rely on 15ms fallback timer.
+  dc.bufferedAmount = 0
+  const drainTimer = h.timeoutByMs(15)
+  assert.ok(drainTimer, 'fallback drain timer re-armed for second backpressure pause')
+  h.fireTimer(drainTimer)
+  await h.flush()
+
+  const res = await fetchPromise
+  const body = await res.json()
+  assert.equal(body.ok, true)
+  assert.equal(body.chunks, 5)
+  assert.equal(sentFrames[sentFrames.length - 1].t, 'reqEnd')
+  const reconstructed = Buffer.concat(
+    sentFrames.filter((f) => f.t === 'reqChunk').map((f) => Buffer.from(f.dataB64, 'base64'))
+  ).toString('utf8')
+  assert.equal(reconstructed, payload, 'reconstructed chunked upload matches original payload')
+})
+
+test('direct-client.js: non-idempotent fetch rejects without Road B replay after reqStart, while GET and pre-first-frame failures fall back', async () => {
+  // 1. POST, PUT, DELETE failing mid-stream after reqStart must reject and never call NativeFetch.
+  for (const method of ['POST', 'PUT', 'DELETE']) {
+    let roadBCalls = 0
+    const diags = []
+    const h = createDirectClientHarness({
+      roadBResponder: async () => {
+        roadBCalls += 1
+        return { ok: true, status: 200, json: async () => ({ via: 'road-b' }) }
+      },
+    })
+    h.fakeWindow.__DSH_PWA__.diag = (ev, detail) => diags.push({ ev, detail })
+    await h.boot()
+    const dc = h.state.dcs[0]
+    dc.send = (raw) => {
+      const msg = JSON.parse(raw)
+      if (msg.t === 'reqChunk') throw new Error('sctp-send-failed')
+      dc.sent.push(raw)
+    }
+
+    await assert.rejects(
+      () => h.fakeWindow.fetch('/api/mutate', { method, body: 'X'.repeat(40000) }),
+      /direct-fallback-non-idempotent:req-send-err/,
+      `${method} after reqStart must reject instead of replaying`,
+    )
+    assert.equal(roadBCalls, 0, `${method} must never invoke NativeFetch after reqStart`)
+    const st = h.fakeWindow.__DSH_PWA__.directStats()
+    assert.equal(st.mode, 'road-b')
+    assert.equal(st.failureCounts['req-send-err'], 1, `${method} records req-send-err in failureCounts`)
+    assert.equal(st.failureCounts.other, undefined, 'req-send-err must not fold into other')
+    assert.equal(h.fakeWindow.__DSH_PWA__.connectionState.reason, 'req-send-err')
+    assert.ok(diags.some((d) => d.ev === 'rtc-road-b' && d.detail === 'req-send-err'))
+  }
+
+  // 2. POST whose channel closes while waiting for drain AFTER reqStart must reject without Road B replay.
+  {
+    let roadBCalls = 0
+    const h = createDirectClientHarness({
+      roadBResponder: async () => {
+        roadBCalls += 1
+        return { ok: true, status: 200, json: async () => ({ via: 'road-b' }) }
+      },
+    })
+    await h.boot()
+    const dc = h.state.dcs[0]
+    dc.bufferedAmount = 0
+    dc.send = (raw) => {
+      dc.sent.push(raw)
+      const msg = JSON.parse(raw)
+      if (msg.t === 'reqStart') dc.bufferedAmount = 300 * 1024
+    }
+    const reqP = h.fakeWindow.fetch('/api/mutate', { method: 'POST', body: 'Y'.repeat(40000) })
+    await h.flush()
+    assert.equal(dc.sent.length, 1, 'reqStart sent before pause')
+    dc.onclose()
+    await assert.rejects(() => reqP, /direct-fallback-non-idempotent:dc-closed/)
+    assert.equal(roadBCalls, 0, 'closed channel after reqStart must not replay POST')
+  }
+
+  // 3. POST failing BEFORE first frame is sent (send throw on reqStart) safely falls back to Road B.
+  {
+    let roadBCalls = 0
+    const h = createDirectClientHarness({
+      roadBResponder: async () => {
+        roadBCalls += 1
+        return { ok: true, status: 200, json: async () => ({ via: 'road-b' }) }
+      },
+    })
+    await h.boot()
+    const dc = h.state.dcs[0]
+    dc.send = () => { throw new Error('send-failed-before-first-frame') }
+    const res = await h.fakeWindow.fetch('/api/mutate', { method: 'POST', body: 'Z'.repeat(40000) })
+    assert.deepEqual(await res.json(), { via: 'road-b' })
+    assert.equal(roadBCalls, 1, 'POST failing before reqStart is written may fall back to Road B')
+    assert.equal(h.fakeWindow.__DSH_PWA__.directStats().failureCounts['req-send-err'], 1)
+  }
+
+  // 4. POST waiting for drain BEFORE reqStart is sent when channel closes safely falls back to Road B.
+  {
+    let roadBCalls = 0
+    const h = createDirectClientHarness({
+      roadBResponder: async () => {
+        roadBCalls += 1
+        return { ok: true, status: 200, json: async () => ({ via: 'road-b' }) }
+      },
+    })
+    await h.boot()
+    const dc = h.state.dcs[0]
+    dc.bufferedAmount = 300 * 1024
+    const reqP = h.fakeWindow.fetch('/api/mutate', { method: 'POST', body: 'W'.repeat(40000) })
+    await h.flush()
+    assert.equal(dc.sent.length, 0, 'reqStart has not been sent while backpressured')
+    dc.onclose()
+    const res = await reqP
+    assert.deepEqual(await res.json(), { via: 'road-b' })
+    assert.equal(roadBCalls, 1, 'POST closing before reqStart safely falls back to Road B')
+  }
+
+  // 5. Idempotent GET failing mid-stream still falls back to Road B.
+  {
+    let roadBCalls = 0
+    const h = createDirectClientHarness({
+      roadBResponder: async () => {
+        roadBCalls += 1
+        return { ok: true, status: 200, json: async () => ({ via: 'road-b' }) }
+      },
+    })
+    await h.boot()
+    const dc = h.state.dcs[0]
+    dc.send = (raw) => {
+      const msg = JSON.parse(raw)
+      if (msg.t === 'reqChunk') throw new Error('get-mid-fail')
+      dc.sent.push(raw)
+    }
+    const res = await h.fakeWindow.fetch('/api/query', { method: 'GET', body: 'Q'.repeat(40000) })
+    assert.deepEqual(await res.json(), { via: 'road-b' })
+    assert.equal(roadBCalls, 1, 'GET mid-stream failure still falls back to Road B')
+    assert.equal(h.fakeWindow.__DSH_PWA__.directStats().failureCounts['req-send-err'], 1)
+  }
+})
+
+test('direct-client.js: DirectAwareWebSocket throttles large text and binary frames, tracks bufferedAmount, keeps ping unblocked, and falls back on overflow or send error', async () => {
+  // 1. Backpressure throttling for large text + binary frames, accurate bufferedAmount, and unblocked ping.
+  {
+    const h = createDirectClientHarness()
+    await h.boot()
+    const dc = h.state.dcs[0]
+    dc.bufferedAmount = 0
+    const sentMsgs = []
+    dc.send = (raw) => {
+      dc.sent.push(raw)
+      const msg = JSON.parse(raw)
+      sentMsgs.push(msg)
+      if (msg.t === 'wsFrameChunk') {
+        dc.bufferedAmount += 130 * 1024
+      }
+    }
+
+    const ws = new h.fakeWindow.WebSocket('wss://pwa.test/ws/term')
+    const openMsg = sentMsgs.find((m) => m.t === 'wsOpen')
+    assert.ok(openMsg)
+    dc.onmessage({ data: JSON.stringify({ t: 'wsOpenAck', id: openMsg.id }) })
+    assert.equal(ws.readyState, 1)
+
+    const textPayload = 'T'.repeat(16384) + 'U'.repeat(16384) + 'V'.repeat(16384) + 'W'.repeat(500) // 4 chunks
+    const binPayload = new Uint8Array(16384 * 2 + 123) // 3 chunks
+    for (let i = 0; i < binPayload.length; i += 1) binPayload[i] = i & 0xff
+
+    ws.send(textPayload)
+    // First 2 chunks sent synchronously (2 * 130 KiB >= 256 KiB), remaining 2 chunks queued.
+    const textBytes = Buffer.byteLength(textPayload, 'utf8')
+    assert.equal(sentMsgs.filter((m) => m.t === 'wsFrameChunk').length, 2)
+    assert.equal(ws.bufferedAmount, textBytes - 16384 * 2, 'ws.bufferedAmount reflects exact remaining text bytes')
+
+    // Enqueue binary frame while still backpressured -> all 3 chunks stay queued behind text chunks.
+    ws.send(binPayload)
+    assert.equal(sentMsgs.filter((m) => m.t === 'wsFrameChunk').length, 2)
+    assert.equal(ws.bufferedAmount, (textBytes - 16384 * 2) + binPayload.length, 'ws.bufferedAmount accumulates queued binary bytes')
+
+    // Keepalive ping must bypass the backpressured outbound queue.
+    const pingsBefore = sentMsgs.filter((m) => m.t === 'ping').length
+    for (const it of [...h.intervals.values()]) it.fn()
+    assert.equal(sentMsgs.filter((m) => m.t === 'ping').length, pingsBefore + 1, 'keepalive ping is not blocked by backpressured WS queue')
+
+    // Drain in batches via onbufferedamountlow until complete.
+    for (let step = 0; step < 5 && ws.bufferedAmount > 0; step += 1) {
+      dc.bufferedAmount = 0
+      dc.onbufferedamountlow()
+    }
+    assert.equal(ws.bufferedAmount, 0, 'ws.bufferedAmount returns to 0 once all chunks are sent')
+    const chunks = sentMsgs.filter((m) => m.t === 'wsFrameChunk')
+    assert.equal(chunks.length, 7, 'all 4 text + 3 binary chunks sent in FIFO order')
+    assert.deepEqual(chunks.slice(0, 4).map((c) => [c.seq, c.total, c.binary]), [
+      [0, 4, false], [1, 4, false], [2, 4, false], [3, 4, false],
+    ])
+    assert.deepEqual(chunks.slice(4, 7).map((c) => [c.seq, c.total, c.binary]), [
+      [0, 3, true], [1, 3, true], [2, 3, true],
+    ])
+    const rebuiltText = Buffer.concat(chunks.slice(0, 4).map((c) => Buffer.from(c.dataB64, 'base64'))).toString('utf8')
+    const rebuiltBin = Buffer.concat(chunks.slice(4, 7).map((c) => Buffer.from(c.dataB64, 'base64')))
+    assert.equal(rebuiltText, textPayload)
+    assert.deepEqual(new Uint8Array(rebuiltBin), binPayload)
+  }
+
+  // 2. Overflowing the outbound queue hard cap triggers fallbackToRoadB('dc-send-overflow', true) and cleans up stale state on reconnect.
+  {
+    const h = createDirectClientHarness()
+    await h.boot()
+    const dc1 = h.state.dcs[0]
+    const ws = new h.fakeWindow.WebSocket('wss://pwa.test/ws/term')
+    const openMsg = JSON.parse(dc1.sent[0])
+    dc1.onmessage({ data: JSON.stringify({ t: 'wsOpenAck', id: openMsg.id }) })
+    let closedEvent = null
+    ws.onclose = (ev) => { closedEvent = ev }
+
+    // Hold buffer above high-water so frames accumulate in dcOutQueue.
+    dc1.bufferedAmount = 300 * 1024
+    // Enqueue 4096 small frames (at hard item cap) -> still open.
+    for (let i = 0; i < 4096; i += 1) {
+      ws.send('a')
+    }
+    assert.equal(ws.readyState, 1, 'queue stays open at 4096 frames')
+    assert.equal(ws.bufferedAmount, 4096)
+
+    // 4097th frame exceeds cap -> safe fallback with dc-send-overflow.
+    ws.send('b')
+    assert.equal(h.fakeWindow.__DSH_PWA__.directStats().mode, 'road-b')
+    assert.equal(h.fakeWindow.__DSH_PWA__.directStats().failureCounts['dc-send-overflow'], 1)
+    assert.equal(h.fakeWindow.__DSH_PWA__.directStats().failureCounts.other, undefined)
+    assert.equal(ws.readyState, 3, 'WS closed on overflow')
+    assert.equal(ws.bufferedAmount, 0, 'ws.bufferedAmount reset to 0 on overflow close')
+    assert.equal(closedEvent?.code, 1006)
+    assert.equal(closedEvent?.reason, 'dc-send-overflow')
+
+    // Reconnect to a new DataChannel and verify old queued frames & stale callbacks never touch dc2.
+    const restartTimer = h.timeoutByMs(1000)
+    assert.ok(restartTimer)
+    h.fireTimer(restartTimer)
+    await h.flush()
+    const dc2 = h.state.dcs[1]
+    assert.ok(dc2)
+    assert.equal(h.fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+    dc1.bufferedAmount = 0
+    dc1.onbufferedamountlow()
+    assert.equal(dc2.sent.length, 0, 'old channel drain callback must not leak queued frames onto new channel')
+  }
+
+  // 3. dc.send error during WS send triggers fallbackToRoadB('ws-send-err', true) and records ws-send-err.
+  {
+    const h = createDirectClientHarness()
+    await h.boot()
+    const dc = h.state.dcs[0]
+    const ws = new h.fakeWindow.WebSocket('wss://pwa.test/ws/term')
+    const openMsg = JSON.parse(dc.sent[0])
+    dc.onmessage({ data: JSON.stringify({ t: 'wsOpenAck', id: openMsg.id }) })
+    dc.send = () => { throw new Error('ws-dc-broken') }
+    ws.send('hello')
+    const st = h.fakeWindow.__DSH_PWA__.directStats()
+    assert.equal(st.mode, 'road-b')
+    assert.equal(st.failureCounts['ws-send-err'], 1)
+    assert.equal(st.failureCounts.other, undefined)
+    assert.equal(ws.readyState, 3)
+    assert.equal(ws.bufferedAmount, 0)
+  }
+})
+

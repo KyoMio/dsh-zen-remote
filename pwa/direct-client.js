@@ -38,6 +38,17 @@
   var RESUME_PROBE_TIMEOUT_MS = 2500
   var NETWORK_CHANGE_DEBOUNCE_MS = 300
   var STABLE_DIRECT_MS = 15000
+  var DC_BUFFERED_LOW_THRESHOLD = 64 * 1024
+  var DC_BUFFERED_HIGH_WATER = 256 * 1024
+  var DC_DRAIN_POLL_MS = 15
+  var DC_OUT_QUEUE_MAX_ITEMS = 4096
+  var DC_OUT_QUEUE_MAX_BYTES = 16 * 1024 * 1024
+  var dcOutQueue = []
+  var dcOutQueueHead = 0
+  var dcOutQueuedBytes = 0
+  var dcDrainTimer = null
+  var dcDrainWaiters = []
+  var dcPumping = false
 
   var stats = {
     state: 'idle',
@@ -82,6 +93,9 @@
     'ice-connect-timeout': true,
     'heartbeat-timeout': true,
     'ping-send-failed': true,
+    'req-send-err': true,
+    'ws-send-err': true,
+    'dc-send-overflow': true,
     'direct-auth-rejected': true,
     'ws-chunk-mismatch': true,
     'missing-offer': true,
@@ -248,6 +262,140 @@
     return btoa(s)
   }
 
+  function getDcBufferedAmount(channel) {
+    if (!channel) return 0
+    var n = channel.bufferedAmount
+    return typeof n === 'number' && n >= 0 ? n : 0
+  }
+
+  function isDcBackpressured(channel) {
+    return getDcBufferedAmount(channel) >= DC_BUFFERED_HIGH_WATER
+  }
+
+  function dcOutQueueLength() {
+    return dcOutQueue.length - dcOutQueueHead
+  }
+
+  function clearDcDrainTimer() {
+    if (dcDrainTimer) {
+      clearTimeout(dcDrainTimer)
+      dcDrainTimer = null
+    }
+  }
+
+  function armDcDrainTimer(channel) {
+    if (dcDrainTimer || dc !== channel || !channel || channel.readyState !== 'open') return
+    dcDrainTimer = setTimeout(function () {
+      dcDrainTimer = null
+      if (dc !== channel) return
+      pumpDcOutbound(channel)
+    }, DC_DRAIN_POLL_MS)
+  }
+
+  function clearDcOutbound(reason) {
+    clearDcDrainTimer()
+    for (var i = dcOutQueueHead; i < dcOutQueue.length; i += 1) {
+      var item = dcOutQueue[i]
+      dcOutQueue[i] = null
+      if (item && typeof item.onAbort === 'function') {
+        try { item.onAbort(reason) } catch (e) {}
+      }
+    }
+    dcOutQueue.length = 0
+    dcOutQueueHead = 0
+    dcOutQueuedBytes = 0
+    dcPumping = false
+    if (dcDrainWaiters.length > 0) {
+      var waiters = dcDrainWaiters.slice()
+      dcDrainWaiters.length = 0
+      var err = new Error('dc-closed:' + (reason || 'closed'))
+      for (var w = 0; w < waiters.length; w += 1) {
+        try { waiters[w].reject(err) } catch (e2) {}
+      }
+    }
+  }
+
+  function pumpDcOutbound(channel) {
+    if (dcPumping || !channel || dc !== channel || channel.readyState !== 'open') return
+    dcPumping = true
+    try {
+      while (dcOutQueueHead < dcOutQueue.length) {
+        if (dc !== channel || channel.readyState !== 'open') break
+        if (isDcBackpressured(channel)) {
+          armDcDrainTimer(channel)
+          break
+        }
+        var item = dcOutQueue[dcOutQueueHead]
+        dcOutQueue[dcOutQueueHead] = null
+        dcOutQueueHead += 1
+        if (!item) continue
+        dcOutQueuedBytes = Math.max(0, dcOutQueuedBytes - item.bytes)
+        if (typeof item.isCancelled === 'function' && item.isCancelled()) continue
+        try {
+          channel.send(item.payload)
+        } catch (e) {
+          dcPumping = false
+          fallbackToRoadB(item.errReason || 'ws-send-err', true)
+          return
+        }
+        if (typeof item.onSent === 'function') {
+          try { item.onSent() } catch (e2) {}
+        }
+      }
+      if (dcOutQueueHead >= dcOutQueue.length) {
+        dcOutQueue.length = 0
+        dcOutQueueHead = 0
+        dcOutQueuedBytes = 0
+      } else if (dcOutQueueHead >= 256 && dcOutQueueHead * 2 >= dcOutQueue.length) {
+        dcOutQueue = dcOutQueue.slice(dcOutQueueHead)
+        dcOutQueueHead = 0
+      }
+      if (dcDrainWaiters.length > 0) {
+        if (dc === channel && channel.readyState === 'open' && dcOutQueueHead >= dcOutQueue.length && !isDcBackpressured(channel)) {
+          clearDcDrainTimer()
+          var readyWaiters = dcDrainWaiters.slice()
+          dcDrainWaiters.length = 0
+          for (var wi = 0; wi < readyWaiters.length; wi += 1) {
+            try { readyWaiters[wi].resolve() } catch (e3) {}
+          }
+        } else if (dc === channel && channel.readyState === 'open') {
+          armDcDrainTimer(channel)
+        }
+      }
+    } finally {
+      dcPumping = false
+    }
+  }
+
+  function waitForDcDrain(channel) {
+    return new Promise(function (resolve, reject) {
+      if (!channel || dc !== channel || channel.readyState !== 'open' || mode !== 'direct') {
+        reject(new Error('dc-closed:not-open'))
+        return
+      }
+      if (dcOutQueueLength() === 0 && !isDcBackpressured(channel)) {
+        resolve()
+        return
+      }
+      dcDrainWaiters.push({ resolve: resolve, reject: reject })
+      armDcDrainTimer(channel)
+    })
+  }
+
+  function enqueueDcFrames(channel, frames, totalBytes) {
+    if (!channel || dc !== channel || channel.readyState !== 'open') return false
+    if (dcOutQueueLength() + frames.length > DC_OUT_QUEUE_MAX_ITEMS || dcOutQueuedBytes + totalBytes > DC_OUT_QUEUE_MAX_BYTES) {
+      fallbackToRoadB('dc-send-overflow', true)
+      return false
+    }
+    for (var i = 0; i < frames.length; i += 1) {
+      dcOutQueue.push(frames[i])
+      dcOutQueuedBytes += frames[i].bytes
+    }
+    pumpDcOutbound(channel)
+    return dc === channel && mode === 'direct'
+  }
+
   function fallbackToRoadB(reason, shouldRestart, immediateRestart) {
     connectToken += 1
     clearIceTimers()
@@ -263,10 +411,11 @@
     stats.remoteCandidateType = null
     stats.selectedCandidatePairType = null
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null }
+    clearDcOutbound(reason)
     pendingHttp.forEach(function (entry) {
       if (entry.started) {
         try { entry.controller && entry.controller.error(new Error('direct-fallback:' + reason)) } catch (e) {}
-      } else if (entry.nonIdempotent) {
+      } else if (entry.nonIdempotent && entry.firstFrameSent) {
         entry.reject(new Error('direct-fallback-non-idempotent:' + reason))
       } else {
         entry.fallback()
@@ -656,7 +805,14 @@
     }
     pc = peer
     dc = channel
+    clearDcOutbound('channel-replaced')
+    try { channel.bufferedAmountLowThreshold = DC_BUFFERED_LOW_THRESHOLD } catch (e) {}
 
+    channel.onbufferedamountlow = function () {
+      if (dc !== channel) return
+      clearDcDrainTimer()
+      pumpDcOutbound(channel)
+    }
     channel.onopen = function () {
       if (dc !== channel) return
       clearIceTimers()
@@ -929,11 +1085,13 @@
           NativeFetch(input, init).then(resolve, reject)
           return
         }
-        stats.directRequests += 1
-        pendingHttp.set(id, {
+        var channel = dc
+        var firstFrameSent = false
+        var httpEntry = {
           path: parsed.pathname,
           started: false,
           nonIdempotent: !isIdempotent,
+          firstFrameSent: false,
           resolve: resolve,
           reject: reject,
           controller: null,
@@ -941,24 +1099,101 @@
             stats.roadBRequests += 1
             NativeFetch(input, init).then(resolve, reject)
           }
-        })
-        try {
-          if (bodyBytes && bodyBytes.length > MAX_CHUNK_BYTES) {
-            dc.send(JSON.stringify({ t: 'reqStart', id: id, method: method, path: parsed.pathname + parsed.search, headers: hdrs }))
-            for (var off = 0; off < bodyBytes.length; off += MAX_CHUNK_BYTES) {
-              var slice = bodyBytes.subarray(off, Math.min(bodyBytes.length, off + MAX_CHUNK_BYTES))
-              dc.send(JSON.stringify({ t: 'reqChunk', id: id, dataB64: bytesToB64(slice) }))
-            }
-            dc.send(JSON.stringify({ t: 'reqEnd', id: id }))
-          } else {
-            var bodyB64 = bodyBytes && bodyBytes.length > 0 ? bytesToB64(bodyBytes) : ''
-            dc.send(JSON.stringify({ t: 'req', id: id, method: method, path: parsed.pathname + parsed.search, headers: hdrs, bodyB64: bodyB64 }))
-          }
-        } catch (e) {
+        }
+        stats.directRequests += 1
+        pendingHttp.set(id, httpEntry)
+
+        function handleHttpSendError() {
+          if (!pendingHttp.has(id)) return
           pendingHttp.delete(id)
-          fallbackToRoadB('req-send-err', true)
+          if (dc === channel) {
+            fallbackToRoadB('req-send-err', true)
+          }
+          if (!isIdempotent && firstFrameSent) {
+            reject(new Error('direct-fallback-non-idempotent:req-send-err'))
+            return
+          }
           stats.roadBRequests += 1
           NativeFetch(input, init).then(resolve, reject)
+        }
+
+        function sendHttpPayload(payload, markFirst) {
+          if (!pendingHttp.has(id)) return true
+          if (mode !== 'direct' || dc !== channel || channel.readyState !== 'open') {
+            handleHttpSendError()
+            return false
+          }
+          try {
+            channel.send(payload)
+            if (markFirst) {
+              firstFrameSent = true
+              httpEntry.firstFrameSent = true
+            }
+            return true
+          } catch (e) {
+            handleHttpSendError()
+            return false
+          }
+        }
+
+        if (bodyBytes && bodyBytes.length > MAX_CHUNK_BYTES) {
+          var off = 0
+          var startSent = false
+          var sendNextHttpStep = function () {
+            if (!pendingHttp.has(id)) return
+            if (mode !== 'direct' || dc !== channel || channel.readyState !== 'open') {
+              handleHttpSendError()
+              return
+            }
+            if (!startSent) {
+              if (dcOutQueueLength() > 0 || isDcBackpressured(channel)) {
+                waitForDcDrain(channel).then(sendNextHttpStep, handleHttpSendError)
+                return
+              }
+              if (!sendHttpPayload(JSON.stringify({ t: 'reqStart', id: id, method: method, path: parsed.pathname + parsed.search, headers: hdrs }), true)) {
+                return
+              }
+              startSent = true
+            }
+            while (off < bodyBytes.length) {
+              if (!pendingHttp.has(id)) return
+              if (mode !== 'direct' || dc !== channel || channel.readyState !== 'open') {
+                handleHttpSendError()
+                return
+              }
+              if (dcOutQueueLength() > 0 || isDcBackpressured(channel)) {
+                waitForDcDrain(channel).then(sendNextHttpStep, handleHttpSendError)
+                return
+              }
+              var slice = bodyBytes.subarray(off, Math.min(bodyBytes.length, off + MAX_CHUNK_BYTES))
+              if (!sendHttpPayload(JSON.stringify({ t: 'reqChunk', id: id, dataB64: bytesToB64(slice) }), false)) {
+                return
+              }
+              off += MAX_CHUNK_BYTES
+            }
+            if (!pendingHttp.has(id)) return
+            if (dcOutQueueLength() > 0 || isDcBackpressured(channel)) {
+              waitForDcDrain(channel).then(sendNextHttpStep, handleHttpSendError)
+              return
+            }
+            sendHttpPayload(JSON.stringify({ t: 'reqEnd', id: id }), false)
+          }
+          sendNextHttpStep()
+        } else {
+          var sendSingleHttp = function () {
+            if (!pendingHttp.has(id)) return
+            if (mode !== 'direct' || dc !== channel || channel.readyState !== 'open') {
+              handleHttpSendError()
+              return
+            }
+            if (dcOutQueueLength() > 0 || isDcBackpressured(channel)) {
+              waitForDcDrain(channel).then(sendSingleHttp, handleHttpSendError)
+              return
+            }
+            var bodyB64 = bodyBytes && bodyBytes.length > 0 ? bytesToB64(bodyBytes) : ''
+            sendHttpPayload(JSON.stringify({ t: 'req', id: id, method: method, path: parsed.pathname + parsed.search, headers: hdrs, bodyB64: bodyB64 }), true)
+          }
+          sendSingleHttp()
         }
       })
     })
@@ -1014,23 +1249,58 @@
       },
       send: function (data) {
         if (wsObj.readyState !== WS_OPEN || !dc || dc.readyState !== 'open') throw new Error('WebSocket is not open')
+        var channel = dc
         var isBin = typeof data !== 'string'
         var bytes = isBin
           ? (data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
           : new TextEncoder().encode(String(data))
+        var frames = []
+        var totalWireBytes = 0
+        var isWsCancelled = function () { return wsObj.readyState >= WS_CLOSING }
         if (bytes.length <= MAX_CHUNK_BYTES) {
-          dc.send(JSON.stringify({ t: 'wsFrame', id: id, dataB64: bytesToB64(bytes), binary: isBin }))
+          var singlePayload = JSON.stringify({ t: 'wsFrame', id: id, dataB64: bytesToB64(bytes), binary: isBin })
+          var singleBytes = bytes.length
+          totalWireBytes = singlePayload.length
+          frames.push({
+            payload: singlePayload,
+            bytes: singlePayload.length,
+            errReason: 'ws-send-err',
+            isCancelled: isWsCancelled,
+            onSent: function () { wsObj.bufferedAmount = Math.max(0, wsObj.bufferedAmount - singleBytes) },
+            onAbort: function () { wsObj.bufferedAmount = Math.max(0, wsObj.bufferedAmount - singleBytes) }
+          })
+        } else {
+          var total = Math.ceil(bytes.length / MAX_CHUNK_BYTES)
+          for (var seq = 0, off = 0; off < bytes.length; seq += 1, off += MAX_CHUNK_BYTES) {
+            var slice = bytes.subarray(off, Math.min(bytes.length, off + MAX_CHUNK_BYTES))
+            var chunkPayload = JSON.stringify({ t: 'wsFrameChunk', id: id, seq: seq, total: total, binary: isBin, dataB64: bytesToB64(slice) })
+            var chunkLen = slice.length
+            totalWireBytes += chunkPayload.length
+            frames.push({
+              payload: chunkPayload,
+              bytes: chunkPayload.length,
+              errReason: 'ws-send-err',
+              isCancelled: isWsCancelled,
+              onSent: (function (len) {
+                return function () { wsObj.bufferedAmount = Math.max(0, wsObj.bufferedAmount - len) }
+              })(chunkLen),
+              onAbort: (function (len) {
+                return function () { wsObj.bufferedAmount = Math.max(0, wsObj.bufferedAmount - len) }
+              })(chunkLen)
+            })
+          }
+        }
+        if (dcOutQueueLength() + frames.length > DC_OUT_QUEUE_MAX_ITEMS || dcOutQueuedBytes + totalWireBytes > DC_OUT_QUEUE_MAX_BYTES) {
+          fallbackToRoadB('dc-send-overflow', true)
           return
         }
-        var total = Math.ceil(bytes.length / MAX_CHUNK_BYTES)
-        for (var seq = 0, off = 0; off < bytes.length; seq += 1, off += MAX_CHUNK_BYTES) {
-          var slice = bytes.subarray(off, Math.min(bytes.length, off + MAX_CHUNK_BYTES))
-          dc.send(JSON.stringify({ t: 'wsFrameChunk', id: id, seq: seq, total: total, binary: isBin, dataB64: bytesToB64(slice) }))
-        }
+        wsObj.bufferedAmount += bytes.length
+        enqueueDcFrames(channel, frames, totalWireBytes)
       },
       close: function (code, reason) {
         if (wsObj.readyState >= WS_CLOSING) return
         wsObj.readyState = WS_CLOSING
+        wsObj.bufferedAmount = 0
         pendingWs.delete(id)
         wsObj._rxChunks = null
         try { if (dc && dc.readyState === 'open') dc.send(JSON.stringify({ t: 'wsClose', id: id })) } catch (e) {}
@@ -1049,6 +1319,7 @@
       _closeFromBridge: function (code, reason) {
         if (wsObj.readyState === WS_CLOSED) return
         wsObj.readyState = WS_CLOSED
+        wsObj.bufferedAmount = 0
         wsObj._rxChunks = null
         if (code === 1006) {
           dispatchWs('error', 'onerror', { type: 'error' })
