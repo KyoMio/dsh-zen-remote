@@ -17,12 +17,20 @@ function assertRejectsCode(promise, code) {
 /**
  * Registers shared GatewayStore contract tests for a backend factory.
  * @param {string} label
- * @param {(seed?: Record<string, unknown>) => Promise<{ store: import('../../dist/store/types.js').GatewayStore, cleanup: () => Promise<void> }>} createFixture
+ * @param {(seed?: Record<string, unknown>) => Promise<{
+ *   store: import('../../dist/store/types.js').GatewayStore,
+ *   cleanup: () => Promise<void>,
+ *   setRawMemberFields: (networkId: string, nodeId: string, fields: Record<string, string | null>) => Promise<void>,
+ *   assertTransactionCleanedUp: () => Promise<void>,
+ * }>} createFixture
+ * @param {{ emptyMemberTextAsNull: boolean }} options
  */
-export function registerStoreContractSuite(label, createFixture) {
+export function registerStoreContractSuite(label, createFixture, options) {
+  const expectedEmptyText = options.emptyMemberTextAsNull ? null : '';
+
   describe(`GatewayStore dual-backend contract (${label})`, () => {
-    test('mapMemberRow normalizes empty strings to null and formats timestamps as ISO-8601', async (t) => {
-      const { store, cleanup } = await createFixture({ maxNetworksPerUser: 5, defaultMaxPeers: 8 });
+    test('member row mapping preserves dev behavior for empty strings and SQL NULL', async (t) => {
+      const { store, cleanup, setRawMemberFields } = await createFixture({ maxNetworksPerUser: 5, defaultMaxPeers: 8 });
       t.after(cleanup);
 
       const owner = await store.createUser({
@@ -32,7 +40,7 @@ export function registerStoreContractSuite(label, createFixture) {
       });
       const net = await store.createNetwork({
         ownerId: owner.id,
-        name: 'Normalization Net',
+        name: 'Member Mapping Net',
         admissionMode: 'key',
         joinKeyEnc: 'enc-key',
         maxPeers: 8,
@@ -48,8 +56,11 @@ export function registerStoreContractSuite(label, createFixture) {
         note: '',
       });
       assert.ok(joined);
-      assert.equal(joined.name, null, 'empty name must normalize to null');
-      assert.equal(joined.note, null, 'empty note must normalize to null');
+      assert.equal(joined.name, expectedEmptyText, 'empty name must match dev backend behavior');
+      assert.equal(joined.note, expectedEmptyText, 'empty note must match dev backend behavior');
+      assert.equal(joined.pwaSubdomain, null, 'unset pwaSubdomain must be null');
+      assert.equal(joined.candidatePublicKeyHex, null, 'unset candidatePublicKeyHex must be null');
+      assert.equal(joined.deviceRole, 'member', 'key-joined member defaults deviceRole to member');
       assert.equal(joined.lastIp, null, 'unset lastIp must be null');
       assert.equal(joined.lastSeenAt, null, 'unset lastSeenAt must be null');
       assert.match(joined.createdAt, ISO_TIMESTAMP_RE, 'createdAt must be ISO-8601');
@@ -59,9 +70,9 @@ export function registerStoreContractSuite(label, createFixture) {
         note: '',
         pwaSubdomain: '',
       });
-      assert.equal(withEmptyProfile.name, null);
-      assert.equal(withEmptyProfile.note, null);
-      assert.equal(withEmptyProfile.pwaSubdomain, null);
+      assert.equal(withEmptyProfile.name, expectedEmptyText, 'empty profile name must match dev backend behavior');
+      assert.equal(withEmptyProfile.note, expectedEmptyText, 'empty profile note must match dev backend behavior');
+      assert.equal(withEmptyProfile.pwaSubdomain, null, 'empty pwaSubdomain must map to null on both backends');
 
       await store.flushMemberTelemetry([
         {
@@ -74,10 +85,27 @@ export function registerStoreContractSuite(label, createFixture) {
         },
       ]);
       const [afterEmptyIp] = await store.listMembers(net.id);
-      assert.equal(afterEmptyIp.lastIp, null, 'empty lastIp must normalize to null');
+      assert.equal(afterEmptyIp.lastIp, expectedEmptyText, 'empty lastIp must match dev backend behavior');
+      assert.equal(afterEmptyIp.natType, 'cone');
       assert.equal(afterEmptyIp.cumulativeRelayBytes, 64);
       assert.equal(afterEmptyIp.lastSeenAt, '2026-10-15T12:34:56.789Z');
 
+      // Direct SQL empty strings across all nullable text columns
+      await setRawMemberFields(net.id, '11223344', {
+        name: '',
+        note: '',
+        pwa_subdomain: '',
+        candidate_public_key_hex: '',
+        last_ip: '',
+      });
+      const [fromRawEmpty] = await store.listMembers(net.id);
+      assert.equal(fromRawEmpty.name, expectedEmptyText, 'SQL empty name must match dev backend behavior');
+      assert.equal(fromRawEmpty.note, expectedEmptyText, 'SQL empty note must match dev backend behavior');
+      assert.equal(fromRawEmpty.lastIp, expectedEmptyText, 'SQL empty last_ip must match dev backend behavior');
+      assert.equal(fromRawEmpty.pwaSubdomain, null, 'SQL empty pwa_subdomain must map to null');
+      assert.equal(fromRawEmpty.candidatePublicKeyHex, null, 'SQL empty candidate_public_key_hex must map to null');
+
+      // Non-empty values round-trip cleanly
       const updated = await store.updateMemberProfile(net.id, '11223344', {
         name: 'Office Box',
         note: 'Primary host',
@@ -87,6 +115,17 @@ export function registerStoreContractSuite(label, createFixture) {
       assert.equal(updated.note, 'Primary host');
       assert.equal(updated.pwaSubdomain, 'office-box');
 
+      await store.flushMemberTelemetry([
+        {
+          networkId: net.id,
+          nodeId: '11223344',
+          lastIp: '203.0.113.42',
+        },
+      ]);
+      const [withNonEmptyIp] = await store.listMembers(net.id);
+      assert.equal(withNonEmptyIp.lastIp, '203.0.113.42');
+
+      // Explicit API nulls clear nullable profile fields
       const cleared = await store.updateMemberProfile(net.id, '11223344', {
         name: null,
         note: null,
@@ -95,6 +134,259 @@ export function registerStoreContractSuite(label, createFixture) {
       assert.equal(cleared.name, null);
       assert.equal(cleared.note, null);
       assert.equal(cleared.pwaSubdomain, null);
+
+      // Direct SQL NULL across all nullable member columns must map to null on both backends
+      await setRawMemberFields(net.id, '11223344', {
+        name: null,
+        note: null,
+        pwa_subdomain: null,
+        candidate_public_key_hex: null,
+        device_role: null,
+        last_ip: null,
+        last_seen_at: null,
+      });
+      const [fromSqlNull] = await store.listMembers(net.id);
+      assert.equal(fromSqlNull.name, null, 'SQL NULL name must map to null');
+      assert.equal(fromSqlNull.note, null, 'SQL NULL note must map to null');
+      assert.equal(fromSqlNull.pwaSubdomain, null, 'SQL NULL pwa_subdomain must map to null');
+      assert.equal(fromSqlNull.candidatePublicKeyHex, null, 'SQL NULL candidate_public_key_hex must map to null');
+      assert.equal(fromSqlNull.deviceRole, null, 'SQL NULL device_role must map to null');
+      assert.equal(fromSqlNull.lastIp, null, 'SQL NULL last_ip must map to null');
+      assert.equal(fromSqlNull.lastSeenAt, null, 'SQL NULL last_seen_at must map to null');
+      assert.match(fromSqlNull.createdAt, ISO_TIMESTAMP_RE, 'createdAt must remain ISO-8601');
+    });
+
+    test('multi-row telemetry batch updates member and monthly accounting totals accurately', async (t) => {
+      const { store, cleanup } = await createFixture({ maxNetworksPerUser: 5, defaultMaxPeers: 8 });
+      t.after(cleanup);
+
+      const ownerA = await store.createUser({ email: 'tel-a@contract.test', passwordHash: 'hash', role: 'user' });
+      const ownerB = await store.createUser({ email: 'tel-b@contract.test', passwordHash: 'hash', role: 'user' });
+      const netA = await store.createNetwork({
+        ownerId: ownerA.id,
+        name: 'Telemetry Net A',
+        admissionMode: 'key',
+        joinKeyEnc: 'key-a',
+        maxPeers: 4,
+      });
+      const netB = await store.createNetwork({
+        ownerId: ownerB.id,
+        name: 'Telemetry Net B',
+        admissionMode: 'key',
+        joinKeyEnc: 'key-b',
+        maxPeers: 4,
+      });
+
+      for (const [net, nodeId, keyByte] of [
+        [netA, 'aa000001', '11'],
+        [netA, 'aa000002', '22'],
+        [netB, 'bb000001', '33'],
+        [netB, 'bb000002', '44'],
+      ]) {
+        await store.upsertMemberJoinAttempt({
+          networkId: net.id,
+          nodeId,
+          publicKeyHex: keyByte.repeat(32),
+          joinKeyMatched: true,
+          verifiedJoinKeyEnc: net.joinKeyEnc,
+        });
+      }
+
+      await store.flushMemberTelemetry([
+        {
+          networkId: netA.id,
+          nodeId: 'aa000001',
+          relayBytesDelta: 100,
+          lastIp: '198.51.100.1',
+          natType: 'cone',
+          lastSeenAt: '2026-11-05T10:00:00.000Z',
+        },
+        {
+          networkId: netA.id,
+          nodeId: 'aa000001',
+          relayBytesDelta: 250,
+          lastIp: '198.51.100.2',
+          natType: 'symmetric',
+          lastSeenAt: '2026-11-06T12:00:00.000Z',
+        },
+        {
+          networkId: netA.id,
+          nodeId: 'aa000002',
+          relayBytesDelta: 400,
+          lastIp: '198.51.100.3',
+          natType: 'cone',
+          lastSeenAt: '2026-11-10T08:00:00.000Z',
+        },
+        {
+          networkId: netA.id,
+          nodeId: 'aa000002',
+          relayBytesDelta: 300,
+          lastSeenAt: '2026-12-01T08:00:00.000Z',
+        },
+        {
+          networkId: netB.id,
+          nodeId: 'bb000001',
+          relayBytesDelta: 500,
+          relayBytesSettledSeparately: true,
+          lastIp: '203.0.113.1',
+          natType: 'cone',
+          lastSeenAt: '2026-11-12T09:00:00.000Z',
+        },
+        {
+          networkId: netB.id,
+          nodeId: 'bb000002',
+          relayBytesDelta: 0,
+          lastIp: '203.0.113.2',
+          natType: 'symmetric',
+          lastSeenAt: '2026-11-12T09:30:00.000Z',
+        },
+        {
+          networkId: netB.id,
+          nodeId: 'bb000002',
+          relayBytesDelta: 150,
+          lastSeenAt: '2026-11-12T10:00:00.000Z',
+        },
+      ]);
+
+      const membersA = await store.listMembers(netA.id);
+      const a1 = membersA.find((m) => m.nodeId === 'aa000001');
+      const a2 = membersA.find((m) => m.nodeId === 'aa000002');
+      assert.equal(a1?.cumulativeRelayBytes, 350);
+      assert.equal(a1?.lastIp, '198.51.100.2');
+      assert.equal(a1?.natType, 'symmetric');
+      assert.equal(a1?.lastSeenAt, '2026-11-06T12:00:00.000Z');
+      assert.equal(a2?.cumulativeRelayBytes, 700);
+      assert.equal(a2?.lastIp, '198.51.100.3');
+      assert.equal(a2?.lastSeenAt, '2026-12-01T08:00:00.000Z');
+
+      const membersB = await store.listMembers(netB.id);
+      const b1 = membersB.find((m) => m.nodeId === 'bb000001');
+      const b2 = membersB.find((m) => m.nodeId === 'bb000002');
+      assert.equal(b1?.cumulativeRelayBytes, 500);
+      assert.equal(b2?.cumulativeRelayBytes, 150);
+      assert.equal(b2?.lastIp, '203.0.113.2');
+      assert.equal(b2?.natType, 'symmetric');
+      assert.equal(b2?.lastSeenAt, '2026-11-12T10:00:00.000Z');
+
+      assert.equal(await store.getMonthlyRelayUsage(ownerA.id, '2026-11'), 750);
+      assert.equal(await store.getMonthlyRelayUsage(ownerA.id, '2026-12'), 300);
+      assert.equal(await store.getMonthlyRelayUsage(ownerB.id, '2026-11'), 150);
+
+      const novUsage = await store.listMonthlyRelayUsage('2026-11');
+      assert.equal(novUsage.get(ownerA.id), 750);
+      assert.equal(novUsage.get(ownerB.id), 150);
+      assert.equal(await store.sumCumulativeRelayBytes(), 1700);
+    });
+
+    test('failed transaction rolls back partial writes, cleans up resources, and allows next operation', async (t) => {
+      const { store, cleanup, assertTransactionCleanedUp } = await createFixture({
+        maxNetworksPerUser: 5,
+        defaultMaxPeers: 8,
+      });
+      t.after(cleanup);
+
+      const owner = await store.createUser({ email: 'tx-owner@contract.test', passwordHash: 'hash', role: 'admin' });
+      const net = await store.createNetwork({
+        ownerId: owner.id,
+        name: 'Rollback Net',
+        admissionMode: 'key',
+        joinKeyEnc: 'tx-key',
+        maxPeers: 4,
+      });
+      await store.upsertMemberJoinAttempt({
+        networkId: net.id,
+        nodeId: 'tx000001',
+        publicKeyHex: '55'.repeat(32),
+        joinKeyMatched: true,
+        verifiedJoinKeyEnc: net.joinKeyEnc,
+      });
+      await store.upsertMemberJoinAttempt({
+        networkId: net.id,
+        nodeId: 'tx000002',
+        publicKeyHex: '66'.repeat(32),
+        joinKeyMatched: true,
+        verifiedJoinKeyEnc: net.joinKeyEnc,
+      });
+
+      // Establish non-zero baseline
+      await store.flushMemberTelemetry([
+        {
+          networkId: net.id,
+          nodeId: 'tx000001',
+          relayBytesDelta: 120,
+          lastIp: '198.51.100.1',
+          natType: 'cone',
+          lastSeenAt: '2026-12-01T10:00:00.000Z',
+        },
+        {
+          networkId: net.id,
+          nodeId: 'tx000002',
+          relayBytesDelta: 80,
+          lastIp: '198.51.100.2',
+          natType: 'symmetric',
+          lastSeenAt: '2026-12-01T10:00:00.000Z',
+        },
+      ]);
+
+      // Second row violates network_members.nat_type CHECK constraint mid-transaction
+      await assert.rejects(
+        store.flushMemberTelemetry([
+          {
+            networkId: net.id,
+            nodeId: 'tx000001',
+            relayBytesDelta: 999,
+            lastIp: '198.51.100.99',
+            natType: 'symmetric',
+            lastSeenAt: '2026-12-02T10:00:00.000Z',
+          },
+          {
+            networkId: net.id,
+            nodeId: 'tx000002',
+            relayBytesDelta: 555,
+            lastIp: '198.51.100.88',
+            natType: /** @type {any} */ ('invalid-nat-type'),
+            lastSeenAt: '2026-12-02T10:00:00.000Z',
+          },
+        ]),
+      );
+
+      // Verify full rollback of row 1 and monthly usage
+      const afterFail = await store.listMembers(net.id);
+      const m1AfterFail = afterFail.find((m) => m.nodeId === 'tx000001');
+      const m2AfterFail = afterFail.find((m) => m.nodeId === 'tx000002');
+      assert.equal(m1AfterFail?.cumulativeRelayBytes, 120);
+      assert.equal(m1AfterFail?.lastIp, '198.51.100.1');
+      assert.equal(m1AfterFail?.natType, 'cone');
+      assert.equal(m1AfterFail?.lastSeenAt, '2026-12-01T10:00:00.000Z');
+      assert.equal(m2AfterFail?.cumulativeRelayBytes, 80);
+      assert.equal(m2AfterFail?.lastIp, '198.51.100.2');
+      assert.equal(m2AfterFail?.natType, 'symmetric');
+      assert.equal(await store.getMonthlyRelayUsage(owner.id, '2026-12'), 200);
+      assert.equal(await store.sumCumulativeRelayBytes(), 200);
+
+      // Verify backend transaction/connection resources were cleanly released
+      await assertTransactionCleanedUp();
+
+      // Verify subsequent operations on the same store succeed
+      await store.flushMemberTelemetry([
+        {
+          networkId: net.id,
+          nodeId: 'tx000001',
+          relayBytesDelta: 50,
+          lastIp: '198.51.100.11',
+          natType: 'cone',
+          lastSeenAt: '2026-12-03T10:00:00.000Z',
+        },
+      ]);
+      const updatedM2 = await store.updateMemberProfile(net.id, 'tx000002', { name: 'Recovered' });
+      assert.equal(updatedM2.name, 'Recovered');
+
+      const afterRecovery = await store.listMembers(net.id);
+      const m1AfterRecovery = afterRecovery.find((m) => m.nodeId === 'tx000001');
+      assert.equal(m1AfterRecovery?.cumulativeRelayBytes, 170);
+      assert.equal(m1AfterRecovery?.lastIp, '198.51.100.11');
+      assert.equal(m1AfterRecovery?.lastSeenAt, '2026-12-03T10:00:00.000Z');
+      assert.equal(await store.getMonthlyRelayUsage(owner.id, '2026-12'), 250);
     });
 
     test('quota enforcement, group expiration fallback, and bidirectional default-group settings sync', async (t) => {

@@ -1803,18 +1803,59 @@ function runTestChild(mode, schema, deadlineMs) {
     assert.equal((usage.get(net.ownerId) ?? 0) - usageBefore, delta);
   });
 
-  registerStoreContractSuite('PgStore', async (seed) => {
-    const schema = await createOwnedSchema(rawUrl);
-    const contractStore = await PgStore.connect(databaseUrlFor(schema, 'zr_contract_test'), seed);
-    return {
-      store: contractStore,
-      cleanup: async () => {
-        try {
-          await bounded('contractStore.close', TEARDOWN_STEP_MS, contractStore.close());
-        } finally {
-          await dropOwnedSchema(rawUrl, schema);
-        }
-      },
-    };
-  });
+  const ALLOWED_PG_MEMBER_RAW_COLUMNS = new Set([
+    'name',
+    'note',
+    'pwa_subdomain',
+    'candidate_public_key_hex',
+    'device_role',
+    'last_ip',
+    'last_seen_at',
+  ]);
+
+  registerStoreContractSuite(
+    'PgStore',
+    async (seed) => {
+      const schema = await createOwnedSchema(rawUrl);
+      const appName = `zr_contract_${randomBytes(4).toString('hex')}`;
+      const contractStore = await PgStore.connect(databaseUrlFor(schema, appName), seed);
+      return {
+        store: contractStore,
+        cleanup: async () => {
+          try {
+            await bounded('contractStore.close', TEARDOWN_STEP_MS, contractStore.close());
+            const remaining = await countConnections(rawUrl, appName);
+            assert.equal(remaining, 0, `expected all PG connections for ${appName} to close cleanly`);
+          } finally {
+            await dropOwnedSchema(rawUrl, schema);
+          }
+        },
+        setRawMemberFields: async (networkId, nodeId, fields) => {
+          const entries = Object.entries(fields);
+          for (const [col] of entries) {
+            assert.ok(ALLOWED_PG_MEMBER_RAW_COLUMNS.has(col), `unexpected member column: ${col}`);
+          }
+          const assignments = entries.map(([col], idx) => `${col} = $${idx + 1}`).join(', ');
+          const params = entries.map(([, val]) => val);
+          await withRootClient(rawUrl, async (c) => {
+            await c.query(
+              `UPDATE ${schema}.network_members SET ${assignments} WHERE network_id = $${params.length + 1} AND node_id = $${params.length + 2}`,
+              [...params, networkId, nodeId],
+            );
+          });
+        },
+        assertTransactionCleanedUp: async () => {
+          const stuck = await withRootClient(rawUrl, async (c) => {
+            const { rows } = await c.query(
+              "SELECT COUNT(*)::int AS n FROM pg_stat_activity WHERE application_name = $1 AND state LIKE 'idle in transaction%'",
+              [appName],
+            );
+            return rows[0].n;
+          });
+          assert.equal(stuck, 0, `expected zero idle-in-transaction sessions for ${appName}, got ${stuck}`);
+        },
+      };
+    },
+    { emptyMemberTextAsNull: true },
+  );
 });
