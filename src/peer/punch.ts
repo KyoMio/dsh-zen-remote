@@ -776,6 +776,8 @@ export interface DirectReadyInfo {
 /** Same frame-sending seam `src/peer/arq.ts` consumes after `onDirectReady`. */
 export type PunchFrameSender = (frameType: number, streamId: number, payload: Uint8Array, ack: number) => void
 
+export type CandidateSyncMode = 'replace' | 'merge'
+
 export interface PunchPeerInfo {
   peerNodeId: string
   peerPublicKeyHex: string
@@ -785,6 +787,98 @@ export interface PunchPeerInfo {
   peerNatType?: PeerNatType | null
   peerPortDelta?: number | null
   resetWindow?: boolean
+  /**
+   * Candidate sync policy when `beginPunch` updates an existing `direct` or
+   * `punching` session:
+   * - `'replace'` (default): full-snapshot replacement using `lanEndpoints` and
+   *   the effective `reflexiveEndpoint` (still reserving space for the active
+   *   `endpoint` when direct and the effective `reflexiveEndpoint`).
+   * - `'merge'`: incremental addition preserving existing non-superseded
+   *   candidates while still clearing/replacing `reflexiveEndpoint` when
+   *   explicitly provided (including `null`).
+   */
+  candidateSyncMode?: CandidateSyncMode
+}
+
+function buildCappedCandidates(
+  pool: readonly string[],
+  reserved: readonly (string | null | undefined)[],
+  limit = MAX_PUNCH_CANDIDATES,
+): string[] {
+  const validReserved: string[] = []
+  const reservedSet = new Set<string>()
+  for (const ep of reserved) {
+    if (typeof ep === 'string' && parseEndpoint(ep) !== null && !reservedSet.has(ep)) {
+      reservedSet.add(ep)
+      validReserved.push(ep)
+    }
+  }
+  const maxOther = Math.max(0, limit - validReserved.length)
+  const result: string[] = []
+  const seen = new Set<string>()
+  let otherCount = 0
+  for (const ep of pool) {
+    if (typeof ep !== 'string' || parseEndpoint(ep) === null || seen.has(ep)) continue
+    if (reservedSet.has(ep)) {
+      seen.add(ep)
+      result.push(ep)
+    } else if (otherCount < maxOther) {
+      seen.add(ep)
+      result.push(ep)
+      otherCount += 1
+    }
+  }
+  for (const ep of validReserved) {
+    if (result.length >= limit) break
+    if (!seen.has(ep)) {
+      seen.add(ep)
+      result.push(ep)
+    }
+  }
+  return result
+}
+
+function syncSessionCandidates(
+  existing: Pick<PunchSession, 'state' | 'endpoint' | 'reflexiveEndpoint' | 'candidates'>,
+  lanCandidates: readonly string[],
+  nextReflexive: string | null,
+  explicitReflexive: boolean,
+  mode: CandidateSyncMode,
+): { candidates: string[]; reflexiveEndpoint: string | null } {
+  const activeEndpoint =
+    existing.state === 'direct' &&
+    existing.endpoint !== null &&
+    parseEndpoint(existing.endpoint) !== null
+      ? existing.endpoint
+      : null
+  const previousReflexive =
+    existing.reflexiveEndpoint !== null && parseEndpoint(existing.reflexiveEndpoint) !== null
+      ? existing.reflexiveEndpoint
+      : null
+  const effectiveReflexive = explicitReflexive ? nextReflexive : previousReflexive
+  const pool: string[] = []
+  if (mode === 'merge') {
+    const dropPreviousReflexive =
+      explicitReflexive &&
+      previousReflexive !== null &&
+      previousReflexive !== effectiveReflexive &&
+      !lanCandidates.includes(previousReflexive) &&
+      previousReflexive !== activeEndpoint
+    for (const ep of existing.candidates) {
+      if (dropPreviousReflexive && ep === previousReflexive) continue
+      pool.push(ep)
+    }
+  }
+  for (const ep of lanCandidates) {
+    pool.push(ep)
+  }
+  if (effectiveReflexive !== null) {
+    pool.push(effectiveReflexive)
+  }
+  return {
+    candidates: buildCappedCandidates(pool, [activeEndpoint, effectiveReflexive]),
+    reflexiveEndpoint: effectiveReflexive,
+  }
 }
 
 function buildPredictedEndpoints(peer: PunchPeerInfo, exclude: readonly string[]): string[] {
@@ -1479,44 +1573,25 @@ export class PeerPunchManager {
       throw new TypeError('peerNodeId is not the self-certifying hash of peerPublicKeyHex')
     }
     if (nodeId === this.identity.nodeId) throw new TypeError('cannot punch ourselves')
-    const candidates: string[] = []
+    const lanCandidates: string[] = []
+    const explicitReflexive = 'reflexiveEndpoint' in peer && peer.reflexiveEndpoint !== undefined
     const nextReflexive = typeof peer.reflexiveEndpoint === 'string' && parseEndpoint(peer.reflexiveEndpoint)
       ? peer.reflexiveEndpoint
       : null
-    const raw = [...(Array.isArray(peer.lanEndpoints) ? peer.lanEndpoints : [])]
-    if (nextReflexive) raw.push(nextReflexive)
-    for (const endpoint of raw) {
-      if (typeof endpoint === 'string' && parseEndpoint(endpoint) && !candidates.includes(endpoint)) {
-        candidates.push(endpoint)
+    const syncMode: CandidateSyncMode = peer.candidateSyncMode === 'merge' ? 'merge' : 'replace'
+    if (Array.isArray(peer.lanEndpoints)) {
+      for (const endpoint of peer.lanEndpoints) {
+        if (typeof endpoint === 'string' && parseEndpoint(endpoint) && !lanCandidates.includes(endpoint)) {
+          lanCandidates.push(endpoint)
+        }
       }
     }
     const existing = this.sessions.get(nodeId)
     if (existing) {
       if (existing.state === 'direct' && existing.peerPublicKeyHex === peer.peerPublicKeyHex && existing.ciphers) {
-        const syncedCandidates = candidates.slice(0, MAX_PUNCH_CANDIDATES)
-        const explicitReflexive = 'reflexiveEndpoint' in peer && peer.reflexiveEndpoint !== undefined
-        if (explicitReflexive) {
-          existing.reflexiveEndpoint = nextReflexive
-        } else if (
-          existing.reflexiveEndpoint !== null &&
-          parseEndpoint(existing.reflexiveEndpoint) !== null &&
-          !syncedCandidates.includes(existing.reflexiveEndpoint) &&
-          syncedCandidates.length < MAX_PUNCH_CANDIDATES
-        ) {
-          syncedCandidates.push(existing.reflexiveEndpoint)
-        }
-        if (
-          existing.endpoint !== null &&
-          parseEndpoint(existing.endpoint) !== null &&
-          !syncedCandidates.includes(existing.endpoint)
-        ) {
-          if (syncedCandidates.length >= MAX_PUNCH_CANDIDATES) {
-            syncedCandidates[syncedCandidates.length - 1] = existing.endpoint
-          } else {
-            syncedCandidates.push(existing.endpoint)
-          }
-        }
-        existing.candidates = syncedCandidates
+        const synced = syncSessionCandidates(existing, lanCandidates, nextReflexive, explicitReflexive, syncMode)
+        existing.reflexiveEndpoint = synced.reflexiveEndpoint
+        existing.candidates = synced.candidates
         existing.predictedTargets = []
         existing.predictedSentInRound = 0
         return
@@ -1524,28 +1599,27 @@ export class PeerPunchManager {
       if (existing.state === 'punching' && existing.peerPublicKeyHex === peer.peerPublicKeyHex) {
         if (!this.isWindowLive(existing)) {
           this.onPunchWindowExpired(existing)
-          for (const ep of candidates) {
-            this.addCandidate(existing, ep)
-          }
-          if (nextReflexive !== null) existing.reflexiveEndpoint = nextReflexive
+          const synced = syncSessionCandidates(existing, lanCandidates, nextReflexive, explicitReflexive, syncMode)
+          existing.reflexiveEndpoint = synced.reflexiveEndpoint
+          existing.candidates = synced.candidates
           return
         }
-        const addedCandidates: string[] = []
-        for (const ep of candidates) {
-          if (!existing.candidates.includes(ep)) {
-            existing.candidates.push(ep)
-            addedCandidates.push(ep)
-          }
-        }
+        const prevCandidates = new Set(existing.candidates)
+        const synced = syncSessionCandidates(existing, lanCandidates, nextReflexive, explicitReflexive, syncMode)
+        existing.reflexiveEndpoint = synced.reflexiveEndpoint
+        existing.candidates = synced.candidates
+        const addedCandidates = synced.candidates.filter((ep) => !prevCandidates.has(ep))
         const prevPredicted = new Set(existing.predictedTargets)
-        const nextPredicted = buildPredictedEndpoints(peer, existing.candidates)
+        const predictionPeer: PunchPeerInfo = explicitReflexive
+          ? peer
+          : { ...peer, reflexiveEndpoint: existing.reflexiveEndpoint }
+        const nextPredicted = buildPredictedEndpoints(predictionPeer, existing.candidates)
         existing.predictedTargets = nextPredicted
         const addedPredicted = nextPredicted.filter((ep) => !prevPredicted.has(ep))
         const shouldResetWindow =
           peer.resetWindow === true &&
           nextReflexive !== null &&
           existing.reflexiveWindowResets < MAX_REFLEXIVE_WINDOW_RESETS
-        if (nextReflexive !== null) existing.reflexiveEndpoint = nextReflexive
         if (shouldResetWindow) {
           existing.reflexiveWindowResets += 1
           this.schedulePunchRounds(existing)
@@ -1558,6 +1632,10 @@ export class PeerPunchManager {
       this.clearSessionTimers(existing)
       this.sessions.delete(nodeId)
     }
+    const candidates = buildCappedCandidates(
+      nextReflexive !== null ? [...lanCandidates, nextReflexive] : lanCandidates,
+      [nextReflexive],
+    )
     const predictedTargets = buildPredictedEndpoints(peer, candidates)
     const session = this.createSession(nodeId, peer.peerPublicKeyHex, candidates, predictedTargets, nextReflexive)
     this.startPunchRounds(session)
@@ -1908,7 +1986,10 @@ export class PeerPunchManager {
     const predIdx = session.predictedTargets.indexOf(target)
     if (predIdx >= 0) session.predictedTargets.splice(predIdx, 1)
     if (session.candidates.length >= MAX_PUNCH_CANDIDATES) {
-      const evictIdx = session.candidates.findIndex((ep) => ep !== session.endpoint)
+      let evictIdx = session.candidates.findIndex(
+        (ep) => ep !== session.endpoint && ep !== session.reflexiveEndpoint,
+      )
+      if (evictIdx < 0) evictIdx = session.candidates.findIndex((ep) => ep !== session.endpoint)
       session.candidates.splice(evictIdx >= 0 ? evictIdx : 0, 1)
     }
     session.candidates.push(target)

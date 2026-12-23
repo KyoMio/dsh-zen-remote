@@ -816,6 +816,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     peerPublicKeyHex: member.publicKeyHex,
     lanEndpoints: member.lastLanEndpoints,
     reflexiveEndpoint: member.lastReflexive,
+    candidateSyncMode: 'replace',
     ...(natType !== null ? { localNatType: natType } : {}),
     ...(member.natType !== null ? { peerNatType: member.natType } : {}),
     ...(member.portDelta !== undefined ? { peerPortDelta: member.portDelta } : {}),
