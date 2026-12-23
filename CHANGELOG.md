@@ -3,6 +3,54 @@
 This file tracks user-visible changes (Compatibility / Added / Improved / Fixed), mirrored into each GitHub Release body (English first, Chinese second, from this release onward). Older releases are archived in [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases).
 本文件记录用户可感知的变化，自本版本起采用英文在前、中文在后的双语格式；更早归档见 [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases)。
 
+## 3.1.7（2026-12-23）
+
+### English
+
+#### Compatibility
+
+- Updated compatibility with `dsh-better-sidebar` `0.36.0` and DeepSeek Harness `0.3.0-rc.4`.
+
+#### Improved
+
+- **Faster, steadier direct connections**: mobile and peer-to-peer direct connections connect faster, succeed more often on restrictive networks, and recover automatically when your network changes or drops briefly.
+- **Better mobile & tablet experience**:
+  - Settings and setup dialogs stay visible above the on-screen keyboard in both portrait and landscape.
+  - Tablets now show a clear connection banner with a Retry button when disconnected, and mobile/tablet pages reconnect automatically when you come back online without reloading the whole page.
+  - Added a maskable app icon and automatic dark/light status bar color matching across pairing, offline, and loading screens.
+- **Easier tap and keyboard controls**: buttons, menus, tabs, and dialogs across mobile and desktop are easier to tap and navigate with a keyboard or screen reader.
+- **More reliable push notifications**: push subscriptions renew automatically and open directly into the target session on cold start, with better iPad support.
+
+#### Fixed
+
+- Fixed brief network hiccups unexpectedly dropping healthy mobile direct connections or keeping direct mode disabled afterward.
+- Fixed mobile pages getting stuck in a reload loop after a device is unpaired, or reloading unexpectedly when regaining internet.
+- Fixed push notification endpoints accepting unsafe local/private addresses.
+
+---
+
+### 中文
+
+#### 兼容
+
+- 适配 `dsh-better-sidebar` `0.36.0` 与 DeepSeek Harness `0.3.0-rc.4`。
+
+#### 优化
+
+- **直连更快、更容易连上**：手机直连与设备间 P2P 直连建连更快，在复杂网络下直连成功率更高，切换网络或短暂断网后可自动恢复。
+- **手机与平板体验优化**：
+  - 设置与配置向导弹窗在竖屏、横屏弹出软键盘时自动避让，不再被键盘遮挡。
+  - 平板端断连时新增顶部悬浮提示条与重试按钮；手机和平板恢复联网后自动静默重连，不再整页刷新丢失现场。
+  - 补充适配圆角/圆形裁切的应用图标，并让配对页、离线页与加载页自动跟随浅色/深色主题配色。
+- **点按与键盘操作更顺手**：增大可点击控件触控区域，完善弹窗、标签页、菜单与表单的键盘和读屏支持。
+- **推送提醒更稳定**：推送订阅自动续期，冷启动点击通知可直达对应会话，并优化 iPad 识别与支持。
+
+#### 修复
+
+- 修复网络短暂波动误断开健康手机直连，或导致后续一直无法切回直连的问题。
+- 修复设备取消配对后页面反复刷新，以及恢复联网时误触发整页重载的问题。
+- 修复推送地址未拦截内网与本机地址的安全问题。
+
 ## 3.1.6（2026-12-21）
 
 ### English
