@@ -8,6 +8,7 @@ import {
   type SessionPanelSectionId,
 } from './compat/host-contracts.ts'
 import { createSessionPanelBridge, type SessionPanelBridge } from './effects/session-panel-bridge.ts'
+import { mutationTouchesSelector, subscribeBodyMutations } from './effects/dom-observer-bus.ts'
 import { useEffect, useRef, useState } from 'react'
 import type { ReactElement } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
@@ -100,15 +101,15 @@ function useSessionPanelExpanded(): boolean | null {
       read()
     }
     bind()
-    if (typeof MutationObserver !== 'function' || document.body === undefined || document.body === null) {
-      return () => {
-        attributeObserver?.disconnect()
-      }
-    }
-    const bodyObserver = new MutationObserver(bind)
-    bodyObserver.observe(document.body, { childList: true, subtree: true })
+    const unsubscribe = subscribeBodyMutations({
+      childList: true,
+      filter: (records) =>
+        (toggle !== null && toggle.isConnected === false)
+        || mutationTouchesSelector(records, SESSION_PANEL_TOGGLE, { checkAncestors: true }),
+      onMutation: bind,
+    })
     return () => {
-      bodyObserver.disconnect()
+      unsubscribe()
       attributeObserver?.disconnect()
     }
   }, [])
@@ -179,19 +180,34 @@ export function readViewTabs(): ViewTabInfo[] {
   }))
 }
 
+function sameViewTabs(a: readonly ViewTabInfo[], b: readonly ViewTabInfo[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((tab, index) => {
+      const other = b[index]
+      return other !== undefined && tab.label === other.label && tab.active === other.active && tab.el === other.el
+    })
+  )
+}
+
 export function useViewTabs(): ViewTabInfo[] {
   const [tabs, setTabs] = useState<ViewTabInfo[]>(() => [])
   useEffect(() => {
-    const sync = (): void => setTabs(readViewTabs())
+    const sync = (): void => {
+      const next = readViewTabs()
+      setTabs((prev) => (sameViewTabs(prev, next) ? prev : next))
+    }
     sync()
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, {
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['aria-selected'],
+    return subscribeBodyMutations({
       childList: true,
+      attributes: ['aria-selected'],
+      filter: (records) =>
+        records.some((record) =>
+          record.type === 'attributes'
+          || mutationTouchesSelector([record], `${VIEW_TABLIST_SELECTOR}, [role="tab"]`, { checkAncestors: true }),
+        ),
+      onMutation: sync,
     })
-    return () => observer.disconnect()
   }, [])
   return tabs
 }
@@ -343,10 +359,11 @@ function useSidebarTarget(): SidebarTarget {
   const [target, setTarget] = useState<SidebarTarget>(readSidebarTarget)
   useEffect(() => {
     const check = (): void => setTarget(readSidebarTarget())
-    const observer = new MutationObserver(check)
-    observer.observe(document.body, { childList: true, subtree: true })
     check()
-    return () => observer.disconnect()
+    return subscribeBodyMutations({
+      childList: true,
+      onMutation: check,
+    })
   }, [])
   return target
 }

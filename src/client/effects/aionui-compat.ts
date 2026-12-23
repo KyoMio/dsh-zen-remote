@@ -1,4 +1,27 @@
 import type { ClientContext } from '../compat/types.ts'
+import { subscribeBodyMutations } from './dom-observer-bus.ts'
+
+const AIONUI_TARGET_SELECTOR = '[data-aionui-preview-col], [data-aionui-explorer-col], [data-mobile-nav="frame"]'
+
+function isAionuiTarget(target: Node | null | undefined): boolean {
+  if (target === null || target === undefined) return false
+  const el = target as Element
+  if (typeof el.matches === 'function') {
+    try {
+      return el.matches(AIONUI_TARGET_SELECTOR)
+    } catch {
+      return false
+    }
+  }
+  if (typeof el.hasAttribute === 'function') {
+    return (
+      el.hasAttribute('data-aionui-preview-col')
+      || el.hasAttribute('data-aionui-explorer-col')
+      || (typeof el.getAttribute === 'function' && el.getAttribute('data-mobile-nav') === 'frame')
+    )
+  }
+  return false
+}
 
 /** dsh-web-ui 兼容：explorer / preview 列的显隐标记与升起动画（同域同机制，合并一处）。 */
 export function installAionuiCompat(ctx: ClientContext): void {
@@ -46,9 +69,10 @@ export function installAionuiCompat(ctx: ClientContext): void {
   // preview sheet over the fresh UI after a reload. Gate it like the
   // explorer: the stylesheet keeps the column hidden unless the frame
   // carries `data-aionui-preview-open`; this effect sets that marker when
-  // the user actually taps a file row in the explorer sheet, and clears it
+  // the user actually taps a file row in the explorer sheet, clears it
   // whenever the suite hides the column again (collapse chevron / tab
-  // close), so a restored-but-unwanted sheet never appears.
+  // close), and replays the rise animation via Web Animations API each time
+  // an explorer or preview column turns visible.
   ctx.effect(() => {
     const narrow = window.matchMedia('(max-width: 1023px)')
     let cleanup: (() => void) | undefined
@@ -97,7 +121,7 @@ export function installAionuiCompat(ctx: ClientContext): void {
           closePreview()
         }
       }
-      const sync = (): void => {
+      const syncPreview = (): void => {
         const pv = document.querySelector<HTMLElement>('[data-aionui-preview-col]')
         if (pv === null) return
         // Read the suite's inline visibility, not the computed value: while the
@@ -105,39 +129,6 @@ export function installAionuiCompat(ctx: ClientContext): void {
         // sheet visible with !important, so getComputedStyle() would never report
         // hidden and the marker would never be cleared.
         if (pv.style.visibility === 'hidden') closePreview()
-      }
-      document.addEventListener('click', onTap, true)
-      document.addEventListener('click', onCollapse, true)
-      const observer = new MutationObserver(sync)
-      observer.observe(document.body, { attributes: true, subtree: true, attributeFilter: ['style'] })
-      sync()
-      cleanup = () => {
-        document.removeEventListener('click', onTap, true)
-        document.removeEventListener('click', onCollapse, true)
-        observer.disconnect()
-      }
-    }
-    install()
-    narrow.addEventListener('change', install)
-    return () => {
-      narrow.removeEventListener('change', install)
-      cleanup?.()
-    }
-  }, 'dsh-mobile-nav: preview sheet open marker')
-
-  // The dsh-web-ui explorer / preview columns toggle via `visibility`
-  // (their inline style), which never restarts a CSS animation — so the
-  // sheets would only animate on first mount. Replay the rise animation
-  // with the Web Animations API each time a column turns visible, then
-  // leave the resting state to the stylesheet.
-  ctx.effect(() => {
-    const narrow = window.matchMedia('(max-width: 1023px)')
-    let cleanup: (() => void) | undefined
-    const install = (): void => {
-      cleanup?.()
-      if (!narrow.matches) {
-        cleanup = undefined
-        return
       }
       const cols = ['[data-aionui-explorer-col]', '[data-aionui-preview-col]']
       const seen = new Map<string, boolean>()
@@ -150,7 +141,7 @@ export function installAionuiCompat(ctx: ClientContext): void {
           { duration: 280, easing: 'cubic-bezier(.16, 1, .3, 1)', fill: 'backwards' },
         )
       }
-      const check = (): void => {
+      const checkRise = (): void => {
         for (const sel of cols) {
           const el = document.querySelector(sel)
           if (el === null) continue
@@ -160,13 +151,23 @@ export function installAionuiCompat(ctx: ClientContext): void {
           seen.set(sel, visible)
         }
       }
-      const observer = new MutationObserver(check)
-      // Visibility flips come through inline style mutations (suite) or the
-      // explorer-open marker on the frame; class changes are watched too.
-      observer.observe(document.body, { attributes: true, subtree: true, attributeFilter: ['style', 'class', 'data-aionui-explorer-open'] })
-      check()
+      const syncAll = (): void => {
+        syncPreview()
+        checkRise()
+      }
+      document.addEventListener('click', onTap, true)
+      document.addEventListener('click', onCollapse, true)
+      const unsubscribe = subscribeBodyMutations({
+        childList: false,
+        attributes: ['style', 'class', 'data-aionui-explorer-open', 'data-aionui-preview-open'],
+        filter: (records) => records.some((record) => isAionuiTarget(record.target)),
+        onMutation: syncAll,
+      })
+      syncAll()
       cleanup = () => {
-        observer.disconnect()
+        document.removeEventListener('click', onTap, true)
+        document.removeEventListener('click', onCollapse, true)
+        unsubscribe()
       }
     }
     install()
@@ -175,5 +176,5 @@ export function installAionuiCompat(ctx: ClientContext): void {
       narrow.removeEventListener('change', install)
       cleanup?.()
     }
-  }, 'dsh-mobile-nav: sheet rise animation replay')
+  }, 'dsh-mobile-nav: preview sheet open marker and rise animation')
 }

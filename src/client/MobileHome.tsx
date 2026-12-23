@@ -1382,6 +1382,7 @@ export function MobileHome({
 
       <MobileHomeChips
         t={t}
+        active={view === 'home'}
         sessionId={current}
         downloadSessionLog={(id) => downloadSessionLog(id as SessionId)}
         onOpenPanel={enter}

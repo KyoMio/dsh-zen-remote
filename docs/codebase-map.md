@@ -79,6 +79,7 @@
 | `src/client/compat/conversation-header.ts` | 会话顶栏槽位选择器 `CONVERSATION_HEADER` 唯一来源，避免误选提问卡片（护栏 ③） |
 | `src/client/compat/host-contracts.ts` | 手机/PWA 依赖的宿主选择器与 DOM 契约单源（会话面板、旧触发器等），不含 React 与样式依赖 |
 | `src/client/effects/remote-workspace-sidebar.ts` | 桌面侧栏远程工作区增强：状态徽标/标题槽、隐藏与折叠策略，仅在存在远程工作区行时注入样式 |
+| `src/client/effects/dom-observer-bus.ts` | 移动端共享按帧批处理 `document.body` `MutationObserver` 调度器：合并容忍一帧延迟的订阅方、`requestAnimationFrame` 合帧派发、按节点/属性过滤并在零订阅时自动断开 |
 | `src/client/effects/session-panel-bridge.ts` | 手机活动药丸与会话面板的桥接状态机（0.2.x 无面板时交回旧触发 overlay） |
 | `src/client/mobile-workspace-list.ts` | 手机 PWA 工作区列表整形纯函数（本地/远程分组、标题与状态摘要、目录订阅判定） |
 | `src/client/styles/remote-workspace-sidebar.css.ts` | 桌面远程工作区侧栏样式（只锚定自有 `data-zr-*` 标记，不猜宿主 DOM 层数） |

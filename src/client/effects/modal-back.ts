@@ -20,6 +20,7 @@
 
 import type { ClientContext } from '../compat/types.ts'
 import { hasLayer, popLayer, pushLayer } from '../history-nav.ts'
+import { mutationTouchesSelector, subscribeBodyMutations } from './dom-observer-bus.ts'
 
 const PHONE = '(max-width: 767px)'
 const MODAL = '[aria-modal="true"]:not([data-mobile-nav])'
@@ -35,11 +36,16 @@ export function installModalBack(ctx: ClientContext): void {
   ctx.effect(() => {
     const phone = window.matchMedia(PHONE)
     const tracked = new Map<Element, string>()
+    let unsubscribe: (() => void) | null = null
+
+    const clearTracked = (): void => {
+      for (const id of tracked.values()) if (hasLayer(id)) popLayer(id)
+      tracked.clear()
+    }
 
     const sync = (): void => {
       if (!phone.matches) {
-        for (const id of tracked.values()) if (hasLayer(id)) popLayer(id)
-        tracked.clear()
+        clearTracked()
         return
       }
       const open = new Set(document.querySelectorAll(MODAL))
@@ -65,16 +71,35 @@ export function installModalBack(ctx: ClientContext): void {
       }
     }
 
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-modal'] })
-    phone.addEventListener('change', sync)
-    sync()
+    const apply = (): void => {
+      unsubscribe?.()
+      unsubscribe = null
+      if (!phone.matches) {
+        clearTracked()
+        return
+      }
+      sync()
+      unsubscribe = subscribeBodyMutations({
+        childList: true,
+        attributes: ['aria-modal'],
+        filter: (records) =>
+          records.some((record) =>
+            record.type === 'attributes'
+            || mutationTouchesSelector([record], '[aria-modal="true"]', { checkAncestors: true }),
+          )
+          || [...tracked.keys()].some((el) => el.isConnected === false),
+        onMutation: sync,
+      })
+    }
+
+    phone.addEventListener('change', apply)
+    apply()
 
     return () => {
-      observer.disconnect()
-      phone.removeEventListener('change', sync)
-      for (const id of tracked.values()) if (hasLayer(id)) popLayer(id)
-      tracked.clear()
+      unsubscribe?.()
+      unsubscribe = null
+      phone.removeEventListener('change', apply)
+      clearTracked()
     }
   }, 'dsh-zen-remote: modal back gesture')
 }

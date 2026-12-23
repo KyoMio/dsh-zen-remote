@@ -7,6 +7,7 @@ import { installRemoteWebSocketGuard } from '../remote-fetch.ts'
 import type { ClientAdapterRule, ClientAdapterUnbridgedNote } from '../remote-fetch.ts'
 import { REMOTE_SERVER_ATTRIBUTE } from '../../client-data/model-group-side.ts'
 import { isPwaGatewayContext, isViaGatewayContext } from '../pwa-install-guide.ts'
+import { mutationTouchesSelector, subscribeBodyMutations } from './dom-observer-bus.ts'
 
 export const REMOTE_EXPORT_ITEM_ATTR = 'data-zen-remote-export-item'
 export const REMOTE_EXPORT_ICON_SELECTOR =
@@ -310,15 +311,15 @@ export function installRemoteSessionGuard(
       syncViaGatewayMenuItems(document)
     }
     sync()
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, {
+    const unsubscribe = subscribeBodyMutations({
       childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['disabled', 'aria-disabled'],
+      attributes: ['disabled', 'aria-disabled'],
+      filter: (records) =>
+        mutationTouchesSelector(records, '[data-context-menu], button[role="menuitem"]', { checkAncestors: true }),
+      onMutation: sync,
     })
     return () => {
-      observer.disconnect()
+      unsubscribe()
       for (const el of document.querySelectorAll(`[${REMOTE_EXPORT_ITEM_ATTR}]`)) el.removeAttribute(REMOTE_EXPORT_ITEM_ATTR)
       for (const el of document.querySelectorAll(`[${VIA_GATEWAY_HOST_ITEM_ATTR}]`)) el.removeAttribute(VIA_GATEWAY_HOST_ITEM_ATTR)
     }
