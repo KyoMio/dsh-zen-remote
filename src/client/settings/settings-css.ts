@@ -504,4 +504,17 @@ export const SETTINGS_CSS = `
     max-width: 100%;
   }
 }
+@media (max-width: 1023px) and (max-height: 480px) and (orientation: landscape) {
+  [data-zen-remote="settings"] .zr-settings-modalBackdrop {
+    box-sizing: border-box;
+    padding: 6px;
+    padding-top: calc(6px + var(--mnav-vvt, 0px));
+    padding-bottom: calc(6px + max(0px, calc(100dvh - var(--mnav-vvt, 0px) - var(--mnav-vvh, 100dvh))));
+  }
+  [data-zen-remote="settings"] .zr-settings-modal {
+    box-sizing: border-box;
+    max-height: calc(var(--mnav-vvh, 100dvh) - 12px);
+    overflow-y: auto;
+  }
+}
 `

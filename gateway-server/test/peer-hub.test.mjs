@@ -525,6 +525,7 @@ async function startGateway(opts = {}) {
     ...(opts.getLatestKnownPluginVersion !== undefined ? { getLatestKnownPluginVersion: opts.getLatestKnownPluginVersion } : {}),
     ...(opts.wireCompatRange !== undefined ? { wireCompatRange: opts.wireCompatRange } : {}),
     ...(opts.stunPorts !== undefined ? { stunPorts: opts.stunPorts } : {}),
+    ...(opts.lanEndpointsUpdateThrottleMs !== undefined ? { lanEndpointsUpdateThrottleMs: opts.lanEndpointsUpdateThrottleMs } : {}),
   });
   const server = createGatewayApiServer({ store, masterKey, runtime: hub, hooks: hub.hooks, topology: hub });
   await new Promise((resolve, reject) => {
@@ -5789,3 +5790,177 @@ test('same-endpoint unpaired unknown STUN refresh or out-of-order report preserv
   assert.equal(changedAtB.natType, 'symmetric');
   assert.equal(changedAtB.portDelta, 5);
 });
+
+describe('lan-endpoints-update 控制消息', () => {
+  test('原地更新 conn.lanEndpoints 并向同网在线同伴推送 punch-coordinate（connSeq 不变，无 peer-left/peer-joined）', async (t) => {
+    const gw = await startGateway({ lanEndpointsUpdateThrottleMs: 0 });
+    t.after(() => gw.close());
+    const net = await createNetwork(gw, { mode: 'key' });
+    const a = identity();
+    const b = identity();
+    const wsA = await wsOpen(gw.base);
+    const wsB = await wsOpen(gw.base);
+    t.after(() => { wsA.close(); wsB.close(); });
+
+    await authNode(wsA, a, { networkId: net.id, joinKey: net.joinKey, lanEndpoints: ['192.168.1.10:40000'] });
+    const welcomeA = await wsJson(wsA);
+    assert.equal(welcomeA.status, 'authorized');
+    const connSeqA = welcomeA.connSeq;
+
+    await authNode(wsB, b, { networkId: net.id, joinKey: net.joinKey, lanEndpoints: ['192.168.1.20:40000'] });
+    const welcomeB = await wsJson(wsB);
+    assert.equal(welcomeB.status, 'authorized');
+    assert.equal((await wsJson(wsB)).type, 'punch-coordinate');
+    assert.equal((await wsJson(wsA)).type, 'peer-joined');
+    assert.equal((await wsJson(wsA)).type, 'punch-coordinate');
+
+    // Update A's lanEndpoints in place (new port + IPv6 candidate)
+    wsA.send(JSON.stringify({
+      type: 'lan-endpoints-update',
+      lanEndpoints: ['192.168.1.10:45000', '[2001:db8::10]:45001'],
+    }));
+
+    const coordAtB = await wsJson(wsB);
+    assert.equal(coordAtB.type, 'punch-coordinate');
+    assert.equal(coordAtB.peerNodeId, a.nodeId);
+    assert.equal(coordAtB.publicKeyHex, a.publicKeyHex);
+    assert.deepEqual(coordAtB.lanEndpoints, ['192.168.1.10:45000', '[2001:db8::10]:45001']);
+    assert.equal(coordAtB.connSeq, connSeqA, 'connSeq must remain unchanged');
+    assert.deepEqual(gw.hub.getLanEndpoints(net.id, a.nodeId), ['192.168.1.10:45000', '[2001:db8::10]:45001']);
+
+    // Identical content (even reordered) must be ignored
+    wsA.send(JSON.stringify({
+      type: 'lan-endpoints-update',
+      lanEndpoints: ['[2001:db8::10]:45001', '192.168.1.10:45000'],
+    }));
+    await Promise.all([wsPongBarrier(wsA), wsPongBarrier(wsB)]);
+    assert.equal(wsB.__textQueue.length, 0, 'unchanged lanEndpoints must not rebroadcast');
+    assert.equal(wsA.__textQueue.length, 0, 'sender must not receive peer-left/peer-joined or self punch-coordinate');
+  });
+
+  test('非法载荷、超限数组与重复条目安全过滤，且不覆盖现有合法端点', async (t) => {
+    const gw = await startGateway({ lanEndpointsUpdateThrottleMs: 0 });
+    t.after(() => gw.close());
+    const { net, a, wsA, wsB } = await setupPair(gw);
+
+    wsA.send(JSON.stringify({ type: 'lan-endpoints-update', lanEndpoints: ['10.0.0.1:41000'] }));
+    const first = await wsJson(wsB);
+    assert.deepEqual(first.lanEndpoints, ['10.0.0.1:41000']);
+
+    // Non-array / missing payloads must be ignored without wiping existing endpoints
+    wsA.send(JSON.stringify({ type: 'lan-endpoints-update' }));
+    wsA.send(JSON.stringify({ type: 'lan-endpoints-update', lanEndpoints: '10.0.0.2:41000' }));
+    wsA.send(JSON.stringify({ type: 'lan-endpoints-update', lanEndpoints: null }));
+    wsA.send(JSON.stringify({ type: 'lan-endpoints-update', lanEndpoints: { a: 1 } }));
+    await Promise.all([wsPongBarrier(wsA), wsPongBarrier(wsB)]);
+    assert.deepEqual(gw.hub.getLanEndpoints(net.id, a.nodeId), ['10.0.0.1:41000']);
+    assert.equal(wsB.__textQueue.length, 0);
+
+    // Over-limit (>16), duplicates, empty, >64 char, and non-string entries are filtered and capped at 16
+    const noisy = [
+      '',
+      '   ',
+      123,
+      'x'.repeat(65),
+      ' 10.0.0.1:42000 ',
+      '10.0.0.1:42000',
+      ...Array.from({ length: 20 }, (_, i) => `10.0.1.${i + 1}:42000`),
+    ];
+    wsA.send(JSON.stringify({ type: 'lan-endpoints-update', lanEndpoints: noisy }));
+    const filtered = await wsJson(wsB);
+    assert.equal(filtered.type, 'punch-coordinate');
+    assert.equal(filtered.lanEndpoints.length, 16);
+    assert.equal(filtered.lanEndpoints[0], '10.0.0.1:42000');
+    assert.equal(filtered.lanEndpoints[15], '10.0.1.15:42000');
+    assert.deepEqual(gw.hub.getLanEndpoints(net.id, a.nodeId), filtered.lanEndpoints);
+  });
+
+  test('高频变更节流合并保护避免广播风暴，最终收敛到最新端点列表', async (t) => {
+    const gw = await startGateway({ lanEndpointsUpdateThrottleMs: 200 });
+    t.after(() => gw.close());
+    const { net, a, wsA, wsB } = await setupPair(gw);
+
+    // Send 5 rapid updates within the 200ms throttle window
+    for (let i = 1; i <= 5; i += 1) {
+      wsA.send(JSON.stringify({ type: 'lan-endpoints-update', lanEndpoints: [`10.0.2.${i}:43000`] }));
+    }
+
+    // First update broadcasts immediately
+    const first = await wsJson(wsB);
+    assert.equal(first.type, 'punch-coordinate');
+    assert.deepEqual(first.lanEndpoints, ['10.0.2.1:43000']);
+
+    // Gateway state immediately reflects the latest endpoints for STUN lookup
+    await waitFor(
+      () => gw.hub.getLanEndpoints(net.id, a.nodeId)[0] === '10.0.2.5:43000',
+      'hub immediately stores latest lanEndpoints',
+    );
+
+    // Trailing coalesced broadcast delivers the final state without intermediate storm
+    const finalCoord = await wsJson(wsB, 2000);
+    assert.equal(finalCoord.type, 'punch-coordinate');
+    assert.deepEqual(finalCoord.lanEndpoints, ['10.0.2.5:43000']);
+    await Promise.all([wsPongBarrier(wsA), wsPongBarrier(wsB)]);
+    assert.equal(wsB.__textQueue.length, 0, 'intermediate throttled updates must be coalesced');
+  });
+
+  test('forceRelay 模式下不向对端下发 punch-coordinate 或泄露局域网端点', async (t) => {
+    const gw = await startGateway({ lanEndpointsUpdateThrottleMs: 0 });
+    t.after(() => gw.close());
+    const { net, a, wsA, wsB } = await setupPair(gw);
+
+    const enableRes = await fetch(`${gw.base}/api/v1/admin/settings`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', cookie: gw.adminCookie },
+      body: JSON.stringify({ forceRelay: true }),
+    });
+    assert.equal(enableRes.status, 200);
+    assert.equal((await wsJson(wsA)).type, 'network-updated');
+    assert.equal((await wsJson(wsB)).type, 'network-updated');
+
+    wsA.send(JSON.stringify({ type: 'lan-endpoints-update', lanEndpoints: ['10.0.9.9:49000'] }));
+    await Promise.all([wsPongBarrier(wsA), wsPongBarrier(wsB)]);
+    assert.equal(wsB.__textQueue.length, 0, 'forceRelay must suppress punch-coordinate broadcast');
+    assert.deepEqual(gw.hub.getLanEndpoints(net.id, a.nodeId), ['10.0.9.9:49000']);
+  });
+
+  test('公网主机 UDP 套接字更换端口后上报 lan-endpoints-update，STUN 重探仍准确判定为 public 而非 cone', async (t) => {
+    const gw = await startGateway({ lanEndpointsUpdateThrottleMs: 0 });
+    t.after(() => gw.close());
+    const net = await createNetwork(gw, { mode: 'key' });
+    const a = identity();
+    const s0 = await udpSocket();
+    const s1 = await udpSocket();
+    t.after(() => { s0.close(); s1.close(); });
+
+    const port0 = s0.address().port;
+    const port1 = s1.address().port;
+    assert.notEqual(port0, port1);
+
+    const wsA = await wsOpen(gw.base);
+    t.after(() => wsA.close());
+    await authNode(wsA, a, { networkId: net.id, joinKey: net.joinKey, lanEndpoints: [`127.0.0.1:${port0}`] });
+    assert.equal((await wsJson(wsA)).status, 'authorized');
+
+    const { primaryPort, altPort } = gw.udp;
+    udpProbe(s0, primaryPort, a, { networkId: net.id, nonce: 'bb01' });
+    await udpRecv(s0);
+    udpProbe(s0, altPort, a, { networkId: net.id, nonce: 'bb02' });
+    await udpRecv(s0);
+    assert.equal(gw.natRecords.at(-1).natType, 'public');
+    assert.equal(gw.natRecords.at(-1).reflexivePort, port0);
+
+    // Simulate UDP socket recovery binding a new random port, syncing via lan-endpoints-update before STUN
+    wsA.send(JSON.stringify({ type: 'lan-endpoints-update', lanEndpoints: [`127.0.0.1:${port1}`] }));
+    await wsPongBarrier(wsA);
+    assert.deepEqual(gw.hub.getLanEndpoints(net.id, a.nodeId), [`127.0.0.1:${port1}`]);
+
+    udpProbe(s1, primaryPort, a, { networkId: net.id, nonce: 'bb03' });
+    await udpRecv(s1);
+    udpProbe(s1, altPort, a, { networkId: net.id, nonce: 'bb04' });
+    await udpRecv(s1);
+    assert.equal(gw.natRecords.at(-1).natType, 'public', 'public host must remain public after port change');
+    assert.equal(gw.natRecords.at(-1).reflexivePort, port1);
+  });
+});
+
