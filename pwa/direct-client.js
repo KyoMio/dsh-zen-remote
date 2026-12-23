@@ -29,6 +29,11 @@
   var stableDirectTimer = null
   var hiddenAt = 0
   var restartAttempt = 0
+  var consecutiveIceFailures = 0
+  var relayAttemptsRemaining = 0
+  var lastAttemptPolicy = 'all'
+  var ICE_RELAY_FALLBACK_THRESHOLD = 1
+  var ICE_RELAY_MAX_CONSECUTIVE_ATTEMPTS = 2
   var connecting = false
   var connectToken = 0
   var directDisabled = false
@@ -56,6 +61,9 @@
     remoteCandidateType: null,
     localCandidatesByType: emptyCandidateCounts(),
     remoteCandidatesByType: emptyCandidateCounts(),
+    turnConfigured: false,
+    lastGatherHasRelay: false,
+    iceTransportPolicy: 'all',
     addIceCandidateErrors: 0,
     iceConfigFallbacks: 0,
     lastFailureReason: null,
@@ -118,6 +126,7 @@
   }
 
   var CANDIDATE_TYPES = { host: true, srflx: true, prflx: true, relay: true }
+  var ICE_FAILURE_REASONS = { 'ice-failed': true, 'pc-failed': true, 'ice-connect-timeout': true }
   var PHASE_HINTS = { 'boot': true, 'ice-restart': true, 'channel-open': true }
 
   function hasOwn(obj, key) {
@@ -270,7 +279,16 @@
     if (stableDirectTimer) { clearTimeout(stableDirectTimer); stableDirectTimer = null }
     if (hiddenReleaseTimer) { clearTimeout(hiddenReleaseTimer); hiddenReleaseTimer = null }
     connecting = false
-    if (reason) recordFailure(reason)
+    if (reason) {
+      recordFailure(reason)
+      if (stats.turnConfigured && hasOwn(ICE_FAILURE_REASONS, reason) && lastAttemptPolicy !== 'relay') {
+        consecutiveIceFailures += 1
+        if (consecutiveIceFailures >= ICE_RELAY_FALLBACK_THRESHOLD) {
+          relayAttemptsRemaining = ICE_RELAY_MAX_CONSECUTIVE_ATTEMPTS
+          consecutiveIceFailures = 0
+        }
+      }
+    }
     if (mode === 'direct') stats.fallbacks += 1
     mode = 'road-b'
     stats.mode = 'road-b'
@@ -576,6 +594,20 @@
     return stuns.map(function (url) { return { urls: url } })
   }
 
+  function hasTurnIceServer(servers) {
+    if (!Array.isArray(servers)) return false
+    for (var i = 0; i < servers.length; i++) {
+      var item = servers[i]
+      if (!item || typeof item !== 'object') continue
+      var urls = typeof item.urls === 'string' ? [item.urls] : (Array.isArray(item.urls) ? item.urls : [])
+      for (var j = 0; j < urls.length; j++) {
+        var parsed = parseIceUrl(urls[j])
+        if (parsed && (parsed.scheme === 'turn' || parsed.scheme === 'turns')) return true
+      }
+    }
+    return false
+  }
+
   function loadIceConfig(token, callback) {
     var fallbackStuns = sanitizeStunList(pwa.hosted.stunServers)
     var settled = false
@@ -659,11 +691,37 @@
     })
   }
 
+  function resetIcePolicyState() {
+    consecutiveIceFailures = 0
+    relayAttemptsRemaining = 0
+    lastAttemptPolicy = 'all'
+    stats.iceTransportPolicy = 'all'
+  }
+
+  function consumeIceTransportPolicy(turnConfigured) {
+    if (!turnConfigured) {
+      consecutiveIceFailures = 0
+      relayAttemptsRemaining = 0
+      return 'all'
+    }
+    if (relayAttemptsRemaining > 0) {
+      relayAttemptsRemaining -= 1
+      return 'relay'
+    }
+    return 'all'
+  }
+
   function startDirectPeer(iceServers, stuns) {
+    var turnConfigured = hasTurnIceServer(iceServers)
+    var iceTransportPolicy = consumeIceTransportPolicy(turnConfigured)
+    lastAttemptPolicy = iceTransportPolicy
+    stats.turnConfigured = turnConfigured
+    stats.lastGatherHasRelay = false
+    stats.iceTransportPolicy = iceTransportPolicy
     var peer = null
     var channel = null
     try {
-      peer = new RTCPeerConnection({ iceServers: iceServers })
+      peer = new RTCPeerConnection({ iceServers: iceServers, iceTransportPolicy: iceTransportPolicy })
       channel = peer.createDataChannel('dsh-direct')
     } catch (e) {
       try { if (peer) peer.close() } catch (e2) {}
@@ -684,6 +742,7 @@
         stableDirectTimer = null
         if (mode === 'direct' && dc === channel && channel.readyState === 'open') {
           restartAttempt = 0
+          resetIcePolicyState()
         }
       }, STABLE_DIRECT_MS)
       emitConnectionState('direct', 'channel-open')
@@ -740,17 +799,23 @@
     }
 
     var localCands = []
-    var hasRemoteCandidate = false
-    var onRemoteCandidateArrived = null
+    var gatherDone = false
+    var hasSettleCandidate = false
+    var onSettleCandidateArrived = null
     peer.onicecandidate = function (ev) {
       if (pc !== peer) return
       if (!ev || !ev.candidate || !ev.candidate.candidate) return
-      localCands.push({ candidate: ev.candidate.candidate, sdpMid: ev.candidate.sdpMid })
       var candType = classifyIceCandidateType(ev.candidate)
       stats.localCandidatesByType[candType || 'other'] += 1
-      if (isRemoteIceCandidateType(candType)) {
-        hasRemoteCandidate = true
-        if (typeof onRemoteCandidateArrived === 'function') onRemoteCandidateArrived()
+      if (gatherDone) return
+      localCands.push({ candidate: ev.candidate.candidate, sdpMid: ev.candidate.sdpMid })
+      if (candType === 'relay') {
+        stats.lastGatherHasRelay = true
+      }
+      var triggersSettle = turnConfigured ? candType === 'relay' : isRemoteIceCandidateType(candType)
+      if (triggersSettle) {
+        hasSettleCandidate = true
+        if (typeof onSettleCandidateArrived === 'function') onSettleCandidateArrived()
       }
     }
 
@@ -778,14 +843,16 @@
       return Promise.resolve(peer.setLocalDescription(offer)).catch(function (err) {
         throw tagDirectError('sdp-offer-error', err)
       }).then(function () {
-        if (peer.iceGatheringState === 'complete') return
+        if (peer.iceGatheringState === 'complete') {
+          gatherDone = true
+          return
+        }
         return new Promise(function (resolve) {
-          var gatherDone = false
           var settleTimer = null
           var finishGather = function () {
             if (gatherDone) return
             gatherDone = true
-            onRemoteCandidateArrived = null
+            onSettleCandidateArrived = null
             clearTimeout(maxTimer)
             if (settleTimer) { clearTimeout(settleTimer); settleTimer = null }
             resolve()
@@ -795,8 +862,8 @@
             settleTimer = setTimeout(finishGather, ICE_GATHER_SETTLE_MS)
           }
           var maxTimer = setTimeout(finishGather, ICE_GATHER_MAX_MS)
-          onRemoteCandidateArrived = armSettleTimer
-          if (hasRemoteCandidate) armSettleTimer()
+          onSettleCandidateArrived = armSettleTimer
+          if (hasSettleCandidate) armSettleTimer()
           peer.onicegatheringstatechange = function () {
             if (peer.iceGatheringState === 'complete') finishGather()
           }
@@ -1152,6 +1219,7 @@
     if (directDisabled) return
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
     if (isHandshakeInFlight()) return
+    resetIcePolicyState()
     if (isHealthyDirectSession()) {
       probeDirectOnResume()
       return
