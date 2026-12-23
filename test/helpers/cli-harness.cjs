@@ -18,9 +18,7 @@ const IPC_SERVER_URL = pathToFileURL(path.join(__dirname, '..', '..', 'lib', 'cl
 const IS_WIN = process.platform === 'win32'
 
 const SCRATCH_ROOT = fs.mkdtempSync(path.join(IS_WIN ? os.tmpdir() : '/tmp', 'dshzr-'))
-process.on('exit', () => {
-  try { fs.rmSync(SCRATCH_ROOT, { recursive: true, force: true }) } catch {}
-})
+process.on('exit', () => cleanup(SCRATCH_ROOT))
 
 let homeSeq = 0
 
@@ -31,7 +29,7 @@ function makeHome(_tag) {
 }
 
 function cleanup(home) {
-  try { fs.rmSync(home, { recursive: true, force: true }) } catch {}
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
 }
 
 function mkdirIn(home, ...parts) {

@@ -434,6 +434,7 @@ interface DirectSession {
   upstreamResponses: Set<http.IncomingMessage>
   pauseTargets: Set<{ pause(): void; resume(): void }>
   outQueue: string[]
+  outQueueHead: number
   drainTimer: ReturnType<typeof setTimeout> | null
   handshakeTimer: ReturnType<typeof setTimeout> | null
   idleTimer: ReturnType<typeof setTimeout> | null
@@ -747,6 +748,7 @@ export class HostedDirectBridge {
       upstreamResponses: new Set(),
       pauseTargets: new Set(),
       outQueue: [],
+      outQueueHead: 0,
       drainTimer: null,
       handshakeTimer: null,
       idleTimer: null,
@@ -932,6 +934,7 @@ export class HostedDirectBridge {
             session.drainTimer = null
           }
           session.outQueue.length = 0
+          session.outQueueHead = 0
           session.pumping = false
           for (const target of session.pauseTargets) {
             try { target.resume() } catch { /* ignore */ }
@@ -1130,6 +1133,7 @@ export class HostedDirectBridge {
     }
     this.#clearDisconnectGraceTimer(s)
     s.outQueue.length = 0
+    s.outQueueHead = 0
     for (const res of [...s.upstreamResponses]) {
       try { res.destroy() } catch { /* ignore */ }
     }
@@ -1156,13 +1160,17 @@ export class HostedDirectBridge {
     try { s.pc.close() } catch { /* ignore */ }
   }
 
+  #outQueueLength(session: DirectSession): number {
+    return session.outQueue.length - session.outQueueHead
+  }
+
   #pumpOutQueue(session: DirectSession): void {
     if (session.pumping || session.closed) return
     const dc = session.dc
     if (!dc || !dc.isOpen()) return
     session.pumping = true
     try {
-      while (session.outQueue.length > 0 && !session.closed) {
+      while (session.outQueueHead < session.outQueue.length && !session.closed) {
         if (!dc.isOpen()) {
           this.#closeSession(session.sessionId)
           return
@@ -1179,7 +1187,9 @@ export class HostedDirectBridge {
           }
           break
         }
-        const head = session.outQueue.shift()!
+        const head = session.outQueue[session.outQueueHead]!
+        session.outQueue[session.outQueueHead] = ''
+        session.outQueueHead += 1
         try {
           dc.sendMessage(head)
         } catch {
@@ -1188,7 +1198,14 @@ export class HostedDirectBridge {
           return
         }
       }
-      if (session.outQueue.length <= 16) {
+      if (session.outQueueHead >= session.outQueue.length) {
+        session.outQueue.length = 0
+        session.outQueueHead = 0
+      } else if (session.outQueueHead >= 256 && session.outQueueHead * 2 >= session.outQueue.length) {
+        session.outQueue = session.outQueue.slice(session.outQueueHead)
+        session.outQueueHead = 0
+      }
+      if (this.#outQueueLength(session) <= 16) {
         for (const target of session.pauseTargets) {
           try { target.resume() } catch { /* ignore */ }
         }
@@ -1207,13 +1224,14 @@ export class HostedDirectBridge {
       this.#closeSession(session.sessionId)
       return false
     }
-    if (session.outQueue.length >= 4096) {
-      this.opts.onLog?.(`datachannel outbound queue full (${session.outQueue.length}), closing session ${session.sessionId}`)
+    const queued = this.#outQueueLength(session)
+    if (queued >= 4096) {
+      this.opts.onLog?.(`datachannel outbound queue full (${queued}), closing session ${session.sessionId}`)
       this.#closeSession(session.sessionId)
       return false
     }
     session.outQueue.push(serialized)
-    if (session.outQueue.length >= 64) {
+    if (this.#outQueueLength(session) >= 64) {
       for (const target of session.pauseTargets) {
         try { target.pause() } catch { /* ignore */ }
       }
