@@ -8244,12 +8244,27 @@ test('sw: storePluginChunkHashed coalesces burst cleanup into one cache.keys sca
   assert.deepStrictEqual(afterB, [ORIGIN + `/__dsh_chunk_hash__/pkg-c/rapid.js?h=${h4}`], 'in-flight older flush must never delete a newer keepUrl (h4)')
 })
 
-test('sw: benchmark regression — bounded cache pool and coalesced cleanup reduce combo latency and cache.keys() scans', async () => {
+test('sw: benchmark regression — bounded cache pool and coalesced cleanup reduce combo IPC rounds and cache.keys() scans', async () => {
   const sw = loadSw(async () => new Response('ok', { status: 200 }))
   const epoch = vm.runInContext('pairingEpoch', sw.context)
   const entryCount = 24
-  const ioDelayMs = 4
-  const delay = () => new Promise((resolve) => setTimeout(resolve, ioDelayMs))
+  let ipcRounds = 0
+  let pendingWave = []
+  let waveScheduled = false
+  const flushWave = () => {
+    waveScheduled = false
+    const resolvers = pendingWave
+    pendingWave = []
+    ipcRounds += 1
+    for (const resolve of resolvers) resolve()
+  }
+  const delay = () => new Promise((resolve) => {
+    pendingWave.push(resolve)
+    if (!waveScheduled) {
+      waveScheduled = true
+      setImmediate(flushWave)
+    }
+  })
 
   const meta = Array.from({ length: entryCount }, (_, i) => ({
     id: `bench-${String(i).padStart(2, '0')}`,
@@ -8261,15 +8276,31 @@ test('sw: benchmark regression — bounded cache pool and coalesced cleanup redu
 
   const store = new Map()
   let storeKeysCalls = 0
+  let putInFlight = 0
+  let maxPutInFlight = 0
+  let matchInFlight = 0
+  let maxMatchInFlight = 0
   const slowPluginCache = {
     match: async (k) => {
-      await delay()
-      const v = store.get(typeof k === 'string' ? k : k.url)
-      return v instanceof Response ? v.clone() : v
+      matchInFlight += 1
+      if (matchInFlight > maxMatchInFlight) maxMatchInFlight = matchInFlight
+      try {
+        await delay()
+        const v = store.get(typeof k === 'string' ? k : k.url)
+        return v instanceof Response ? v.clone() : v
+      } finally {
+        matchInFlight -= 1
+      }
     },
     put: async (k, v) => {
-      await delay()
-      store.set(typeof k === 'string' ? k : k.url, v)
+      putInFlight += 1
+      if (putInFlight > maxPutInFlight) maxPutInFlight = putInFlight
+      try {
+        await delay()
+        store.set(typeof k === 'string' ? k : k.url, v)
+      } finally {
+        putInFlight -= 1
+      }
     },
     delete: async (k) => {
       await delay()
@@ -8283,21 +8314,21 @@ test('sw: benchmark regression — bounded cache pool and coalesced cleanup redu
   }
   sw.caches.open = async () => slowPluginCache
 
-  // Serial lower bound for 24 sequential puts/matches at 4ms each is ~96ms.
-  const serialLowerBoundMs = entryCount * ioDelayMs
-
-  const writeStart = performance.now()
+  // Serial execution of 24 puts/matches takes >= 24 IPC rounds; bounded concurrency (8) collapses this to ~3-4 rounds.
+  const writeRoundsStart = ipcRounds
   await sw.context.storePluginParts(meta, parts, epoch, hashes)
-  const writeMs = performance.now() - writeStart
+  const writeRounds = ipcRounds - writeRoundsStart
 
-  const readStart = performance.now()
+  const readRoundsStart = ipcRounds
   const readRes = await sw.context.readPluginParts(slowPluginCache, meta, epoch)
-  const readMs = performance.now() - readStart
+  const readRounds = ipcRounds - readRoundsStart
 
   assert.strictEqual(readRes.misses.length, 0)
   assert.strictEqual(storeKeysCalls, 1, 'storePluginParts should scan keys once')
-  assert.ok(writeMs < serialLowerBoundMs * 0.6, `bounded storePluginParts (${writeMs.toFixed(1)}ms) should significantly beat serial baseline (${serialLowerBoundMs}ms)`)
-  assert.ok(readMs < serialLowerBoundMs * 0.6, `bounded readPluginParts (${readMs.toFixed(1)}ms) should significantly beat serial baseline (${serialLowerBoundMs}ms)`)
+  assert.strictEqual(maxPutInFlight, 8, 'storePluginParts should saturate bounded concurrency 8')
+  assert.strictEqual(maxMatchInFlight, 8, 'readPluginParts should saturate bounded concurrency 8')
+  assert.ok(writeRounds <= Math.ceil(entryCount / 8) + 2, `bounded storePluginParts (${writeRounds} IPC rounds) should significantly beat serial baseline (${entryCount} rounds)`)
+  assert.ok(readRounds <= Math.ceil(entryCount / 8) + 2, `bounded readPluginParts (${readRounds} IPC rounds) should significantly beat serial baseline (${entryCount} rounds)`)
 
   // Verify C=12 concurrent chunk probes + writes collapse cache.keys() from 2*C=24 down to 2 (1 probe + 1 coalesced cleanup).
   let chunkKeysCalls = 0
