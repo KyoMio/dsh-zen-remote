@@ -143,6 +143,7 @@ export interface HostedDirectBridgeStats {
   dcErrors: number
   dcClosed: number
   callbackErrors: number
+  remoteCandidateErrors: number
 }
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000
@@ -475,6 +476,7 @@ export class HostedDirectBridge {
   #dcErrors = 0
   #dcClosed = 0
   #callbackErrors = 0
+  #remoteCandidateErrors = 0
 
   constructor(private readonly opts: HostedDirectBridgeOptions) {}
 
@@ -504,6 +506,7 @@ export class HostedDirectBridge {
       dcErrors: this.#dcErrors,
       dcClosed: this.#dcClosed,
       callbackErrors: this.#callbackErrors,
+      remoteCandidateErrors: this.#remoteCandidateErrors,
     }
   }
 
@@ -1001,17 +1004,23 @@ export class HostedDirectBridge {
 
     try {
       pc.setRemoteDescription(input.offerSdp, input.offerType || 'offer')
-      if (Array.isArray(input.candidates)) {
-        for (const c of input.candidates) {
-          if (c && typeof c.candidate === 'string' && c.candidate.length > 0) {
-            pc.addRemoteCandidate(c.candidate, c.sdpMid || '0')
-          }
-        }
-      }
     } catch {
       this.#recordSignalFailure('invalid-offer', !session.telemetryEmitted && !session.closedCleanly)
       this.#discardUnregisteredSession(session)
       return { ok: false, reason: 'invalid-offer' }
+    }
+
+    if (Array.isArray(input.candidates)) {
+      for (const c of input.candidates) {
+        if (c && typeof c.candidate === 'string' && c.candidate.length > 0) {
+          try {
+            pc.addRemoteCandidate(c.candidate, c.sdpMid || '0')
+          } catch {
+            this.#remoteCandidateErrors += 1
+            this.opts.onLog?.(`remote candidate error session=${sessionId.slice(0, 8)} count=${this.#remoteCandidateErrors}`)
+          }
+        }
+      }
     }
 
     const admission = this.#planAdmission(deviceId, input.sessionId)
