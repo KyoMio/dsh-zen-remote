@@ -496,7 +496,7 @@
 
     function scheduleNextPoll() {
       clearPollTimer()
-      if (reloading || document.hidden === true) return
+      if (reloading || document.hidden === true || isOfflineNow()) return
       var waitMs = jitteredDelay(pollAttempt)
       if (typeof setTimeout === 'function') {
         pollTimer = setTimeout(pollOnce, waitMs)
@@ -583,7 +583,7 @@
 
     function pollOnce() {
       clearPollTimer()
-      if (reloading || pollInFlight || document.hidden === true || !statusEndpoint) return
+      if (reloading || pollInFlight || document.hidden === true || isOfflineNow() || !statusEndpoint) return
       pollInFlight = true
       var gen = ++pollGeneration
       setPollStatus('checking')
@@ -643,14 +643,14 @@
         })
         .catch(function () {
           if (gen !== pollGeneration) return
-          if (reloading || document.hidden === true) {
+          if (reloading || document.hidden === true || isOfflineNow()) {
             pollInFlight = false
             return
           }
           consecutiveStatusErrors += 1
           var finalizeError = function () {
             pollInFlight = false
-            if (gen !== pollGeneration || reloading || document.hidden === true) return
+            if (gen !== pollGeneration || reloading || document.hidden === true || isOfflineNow()) return
             renderReasonAndShadow(true)
             setPollStatus('error')
             pollAttempt = Math.min(3, pollAttempt + 1)
@@ -689,10 +689,17 @@
             abortInFlightPoll()
           } else if (pendingReloadOnVisible) {
             autoReconnect()
-          } else {
+          } else if (!isOfflineNow()) {
             pollAttempt = readOfflineBackoff()
             if (!pollInFlight) pollOnce()
           }
+        })
+      }
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('offline', function () {
+          if (reloading) return
+          clearPollTimer()
+          abortInFlightPoll()
         })
       }
       scheduleNextPoll()

@@ -512,6 +512,25 @@ const sameWelcomeStun = (a: unknown, b: unknown): boolean => {
   return left.primaryPort === right.primaryPort && left.altPort === right.altPort
 }
 
+const MAX_LAN_ENDPOINTS = 16
+
+const normalizeLanEndpoints = (endpoints: readonly string[]): string[] => {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of endpoints) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (trimmed.length < 1 || trimmed.length > 64 || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+    if (out.length >= MAX_LAN_ENDPOINTS) break
+  }
+  return out
+}
+
+const lanEndpointsSnapshotKey = (endpoints: readonly string[]): string =>
+  [...endpoints].sort().join('\n')
+
 export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   const runtimeId = randomBytes(16).toString('hex')
   const clock = options.clock ?? realClock
@@ -608,6 +627,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   }
   let selfLanReanchorEpoch = 0
   let lastSelfLanKey: string | null = null
+  let lastReportedLanEndpointsKey: string | null = null
   let punch: PeerPunchManager | null = null
   let mux: PeerMux | null = null
   let pathReportTimer: unknown = null
@@ -680,12 +700,24 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     }
   }
 
-  const sendControl = (message: Record<string, unknown>): void => {
-    if (ws === null || ws.state !== 'open') return
+  const sendControl = (message: Record<string, unknown>): boolean => {
+    if (ws === null || ws.state !== 'open') return false
     try {
       ws.send(JSON.stringify(message))
+      return true
     } catch {
+      return false
     }
+  }
+
+  const syncReportedLanEndpoints = (prefetched?: NetworkInterfacesDict | null): boolean => {
+    if (stopped || gatewayState !== 'authorized' || punch === null) return false
+    const lanEndpoints = normalizeLanEndpoints(punch.lanEndpoints(prefetched))
+    const key = lanEndpointsSnapshotKey(lanEndpoints)
+    if (key === lastReportedLanEndpointsKey) return false
+    if (!sendControl({ type: 'lan-endpoints-update', lanEndpoints })) return false
+    lastReportedLanEndpointsKey = key
+    return true
   }
 
   const receiveRelayFrame = (data: Buffer): void => {
@@ -853,6 +885,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       selfLanReanchorEpoch += 1
       cancelStunProbeFlight()
       lastLossStunProbeAt = null
+      if (gatewayState === 'authorized') {
+        syncReportedLanEndpoints(nets)
+      }
       if (edgeRelayEnabled && gatewayState === 'authorized') edgeRelay.refresh()
       if (gatewayState === 'authorized' && !forceRelayFromGateway && cur !== '') {
         const edge = edgeRelayEnabled ? edgeRelay.stunRoute : null
@@ -1198,6 +1233,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       clearAuthDeadline()
       clearAllPendingPunchTimers()
       ws = null
+      lastReportedLanEndpointsKey = null
       relayQuotaExhausted = false
       if (wsHadOpen) wsClosedAfterOpen = true
       connEpoch += 1
@@ -1240,13 +1276,14 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       const timestamp = clock.now()
       const selfPluginVer = parseSemver(options.pluginVersion?.())?.normalized
       const recGwVer = parseSemver(options.recommendedGatewayVersion?.())?.normalized
-      sendControl({
+      const lanEndpoints = normalizeLanEndpoints(punch?.lanEndpoints() ?? [])
+      const sent = sendControl({
         type: 'auth',
         networkId: net.networkId,
         nodeId: identity.nodeId,
         publicKeyHex: identity.publicKeyHex,
         name: options.serverName(),
-        lanEndpoints: punch?.lanEndpoints() ?? [],
+        lanEndpoints,
         pauseHold: true,
         relayEdgeVersion: 1,
         reconnect: net.everAdmitted === true,
@@ -1269,6 +1306,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
           : {}),
         ...(pendingJoinPermit !== undefined ? { joinPermit: pendingJoinPermit } : {}),
       })
+      if (sent) lastReportedLanEndpointsKey = lanEndpointsSnapshotKey(lanEndpoints)
       return
     }
     if (type === 'welcome') {
@@ -1387,6 +1425,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         // Reconcile membership/endpoints first: announcePeer below drives
         // punching for the live peers only, never stale members.
         syncSelfLanKey(initialNets, { triggerRepunch: false })
+        syncReportedLanEndpoints(initialNets)
         const livePeerIds = new Set<string>()
         for (const peer of Array.isArray(message['peers']) ? (message['peers'] as Array<Record<string, unknown>>) : []) {
           if (typeof peer?.nodeId !== 'string' || typeof peer?.publicKeyHex !== 'string') continue
@@ -2322,7 +2361,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
   const onSocketRecovered = (family: 4 | 6): void => {
     cancelStunProbeFlight()
     lastLossStunProbeAt = null
-    if (stopped || forceRelayFromGateway || gatewayState !== 'authorized') return
+    if (stopped || gatewayState !== 'authorized') return
+    syncReportedLanEndpoints()
+    if (forceRelayFromGateway) return
     log(`peer engine: udp${family} socket recovered — refreshing STUN and re-punching eligible peers`)
     const edge = edgeRelayEnabled ? edgeRelay.stunRoute : null
     runStunProbeOnce(edge === null ? lastWelcomeStun : edge.stun, edge ?? undefined, true)
@@ -2518,6 +2559,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     stopAddressWatch()
     selfLanReanchorEpoch = 0
     lastSelfLanKey = null
+    lastReportedLanEndpointsKey = null
     activePeerTuning = { ...DEFAULT_PEER_TUNING }
     try { ws?.close() } catch {}
     ws = null

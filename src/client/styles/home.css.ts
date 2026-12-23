@@ -1068,13 +1068,14 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   }
   [data-mobile-nav="session-conn-banner"] {
     position: fixed;
-    top: calc(var(--mnav-sat) + 52px);
+    top: var(--mnav-overlay-top);
     left: 50%;
     transform: translateX(-50%);
     z-index: 25;
     display: inline-flex;
     align-items: center;
     gap: 8px;
+    box-sizing: border-box;
     max-width: calc(100vw - 32px);
     padding: 6px 12px;
     border-radius: 999px;
@@ -1196,13 +1197,14 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
 @media (min-width: 768px) and (max-width: 1023px) {
   [data-mobile-nav="session-conn-banner"] {
     position: fixed;
-    top: calc(var(--mnav-sat) + 52px);
+    top: var(--mnav-overlay-top);
     left: 50%;
     transform: translateX(-50%);
     z-index: 25;
     display: inline-flex;
     align-items: center;
     gap: 8px;
+    box-sizing: border-box;
     max-width: calc(100vw - 32px);
     padding: 6px 12px;
     border-radius: 999px;
