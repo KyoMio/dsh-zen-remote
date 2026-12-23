@@ -7,7 +7,7 @@ import { installRemoteWebSocketGuard } from '../remote-fetch.ts'
 import type { ClientAdapterRule, ClientAdapterUnbridgedNote } from '../remote-fetch.ts'
 import { REMOTE_SERVER_ATTRIBUTE } from '../../client-data/model-group-side.ts'
 import { isPwaGatewayContext, isViaGatewayContext } from '../pwa-install-guide.ts'
-import { mutationTouchesSelector, subscribeBodyMutations } from './dom-observer-bus.ts'
+import { mutationTouchesSelector } from './dom-observer-bus.ts'
 
 export const REMOTE_EXPORT_ITEM_ATTR = 'data-zen-remote-export-item'
 export const REMOTE_EXPORT_ICON_SELECTOR =
@@ -311,15 +311,26 @@ export function installRemoteSessionGuard(
       syncViaGatewayMenuItems(document)
     }
     sync()
-    const unsubscribe = subscribeBodyMutations({
+    // Keep this observer synchronous (outside rAF batching) so newly mounted
+    // context-menu export / via-gateway rows are hidden before first paint.
+    const observer = new MutationObserver((records) => {
+      if (
+        Array.isArray(records)
+        && records.length > 0
+        && !mutationTouchesSelector(records, '[data-context-menu], button[role="menuitem"]', { checkAncestors: true })
+      ) {
+        return
+      }
+      sync()
+    })
+    observer.observe(document.body, {
       childList: true,
-      attributes: ['disabled', 'aria-disabled'],
-      filter: (records) =>
-        mutationTouchesSelector(records, '[data-context-menu], button[role="menuitem"]', { checkAncestors: true }),
-      onMutation: sync,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['disabled', 'aria-disabled'],
     })
     return () => {
-      unsubscribe()
+      observer.disconnect()
       for (const el of document.querySelectorAll(`[${REMOTE_EXPORT_ITEM_ATTR}]`)) el.removeAttribute(REMOTE_EXPORT_ITEM_ATTR)
       for (const el of document.querySelectorAll(`[${VIA_GATEWAY_HOST_ITEM_ATTR}]`)) el.removeAttribute(VIA_GATEWAY_HOST_ITEM_ATTR)
     }

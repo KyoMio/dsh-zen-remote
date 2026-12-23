@@ -8,9 +8,17 @@
  * subscribed mutation types, attribute names, and optional target predicates.
  *
  * NOTE: Subscribers that must hide host DOM synchronously on the first frame
- * (e.g. `turn-fold.ts`, `model-sheet-extras.ts`) intentionally do NOT use this
- * bus.
+ * (e.g. `turn-fold.ts`, `model-sheet-extras.ts`, `remote-session.ts`,
+ * `aionui-compat.ts`) intentionally do NOT use this bus.
  */
+
+/**
+ * Hard upper bound on queued `MutationRecord`s between frames. If exceeded (or
+ * while `document.hidden` is `true` and rAF is paused), retained records are
+ * discarded and collapsed into a single unfiltered resync pass on the next
+ * frame so long-lived background tabs cannot accumulate unbounded state.
+ */
+export const MAX_PENDING_RECORDS = 256
 
 export interface BodyObserverSubscription {
   /** Subscribe to `childList` mutations under `document.body`. */
@@ -36,6 +44,7 @@ interface InternalSubscription {
 const subscribers = new Set<InternalSubscription>()
 
 let sharedObserver: MutationObserver | null = null
+let observedDoc: Document | null = null
 let observedBody: Node | null = null
 let observedCtor: typeof MutationObserver | null = null
 let observedConfigKey = ''
@@ -44,6 +53,33 @@ let pendingRecords: MutationRecord[] = []
 let hasUnfilteredTrigger = false
 let scheduled = false
 let rafId: number | null = null
+
+function isDocumentHidden(): boolean {
+  return typeof document !== 'undefined' && document.hidden === true
+}
+
+function onVisibilityChange(): void {
+  if (isDocumentHidden() && pendingRecords.length > 0) {
+    pendingRecords = []
+    hasUnfilteredTrigger = true
+  }
+}
+
+function detachVisibilityListener(): void {
+  if (observedDoc !== null && typeof observedDoc.removeEventListener === 'function') {
+    observedDoc.removeEventListener('visibilitychange', onVisibilityChange)
+  }
+  observedDoc = null
+}
+
+function attachVisibilityListener(): void {
+  if (typeof document === 'undefined' || observedDoc === document) return
+  detachVisibilityListener()
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    observedDoc = document
+  }
+}
 
 function cancelScheduledFlush(): void {
   if (rafId !== null && typeof cancelAnimationFrame === 'function') {
@@ -116,7 +152,18 @@ function scheduleFlush(): void {
 
 function onBodyMutations(records?: MutationRecord[]): void {
   if (subscribers.size === 0) return
-  if (!Array.isArray(records) || records.length === 0) {
+  if (hasUnfilteredTrigger) {
+    if (pendingRecords.length > 0) pendingRecords = []
+    scheduleFlush()
+    return
+  }
+  if (
+    isDocumentHidden()
+    || !Array.isArray(records)
+    || records.length === 0
+    || pendingRecords.length + records.length > MAX_PENDING_RECORDS
+  ) {
+    pendingRecords = []
     hasUnfilteredTrigger = true
   } else {
     for (const record of records) pendingRecords.push(record)
@@ -130,6 +177,7 @@ function disconnectObserver(): void {
   observedBody = null
   observedCtor = null
   observedConfigKey = ''
+  detachVisibilityListener()
   cancelScheduledFlush()
 }
 
@@ -164,6 +212,8 @@ function syncObserver(): void {
   const configKey = `${needChildList ? '1' : '0'}|${sortedAttrs.join(',')}`
   const bodyChanged = observedBody !== document.body
   const ctorChanged = observedCtor !== MutationObserver
+
+  attachVisibilityListener()
 
   if (sharedObserver !== null && !bodyChanged && !ctorChanged && observedConfigKey === configKey) {
     return

@@ -1,5 +1,4 @@
 import type { ClientContext } from '../compat/types.ts'
-import { subscribeBodyMutations } from './dom-observer-bus.ts'
 
 const AIONUI_TARGET_SELECTOR = '[data-aionui-preview-col], [data-aionui-explorer-col], [data-mobile-nav="frame"]'
 
@@ -157,17 +156,29 @@ export function installAionuiCompat(ctx: ClientContext): void {
       }
       document.addEventListener('click', onTap, true)
       document.addEventListener('click', onCollapse, true)
-      const unsubscribe = subscribeBodyMutations({
-        childList: false,
-        attributes: ['style', 'class', 'data-aionui-explorer-open', 'data-aionui-preview-open'],
-        filter: (records) => records.some((record) => isAionuiTarget(record.target)),
-        onMutation: syncAll,
+      // Keep this observer synchronous (outside rAF batching) so hiding the
+      // preview sheet and starting the rise animation happen before first paint,
+      // while filtering by target so unrelated style/class mutations skip work.
+      const observer = new MutationObserver((records) => {
+        if (
+          Array.isArray(records)
+          && records.length > 0
+          && !records.some((record) => isAionuiTarget(record.target))
+        ) {
+          return
+        }
+        syncAll()
+      })
+      observer.observe(document.body, {
+        attributes: true,
+        subtree: true,
+        attributeFilter: ['style', 'class', 'data-aionui-explorer-open', 'data-aionui-preview-open'],
       })
       syncAll()
       cleanup = () => {
         document.removeEventListener('click', onTap, true)
         document.removeEventListener('click', onCollapse, true)
-        unsubscribe()
+        observer.disconnect()
       }
     }
     install()

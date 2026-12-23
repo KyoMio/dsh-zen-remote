@@ -504,7 +504,7 @@ test('aionui-compat skips getComputedStyle on unrelated style/class mutations an
   assert.equal(getComputedStyleCalls, 0, 'desktop must not call getComputedStyle')
   for (const c of desktopCleanups) c()
 
-  // 2. Mobile (<1024px): single shared observer, unrelated style/class mutations skip getComputedStyle.
+  // 2. Mobile (<1024px): single synchronous merged observer, unrelated style/class mutations skip getComputedStyle.
   currentMq = makeMedia(true)
   const mobileCleanups = []
   aionuiMod.installAionuiCompat({
@@ -513,7 +513,7 @@ test('aionui-compat skips getComputedStyle on unrelated style/class mutations an
       if (typeof c === 'function') mobileCleanups.push(c)
     },
   })
-  assert.equal(observers.length, 1, 'merged aionui-compat must use one shared observer')
+  assert.equal(observers.length, 1, 'merged aionui-compat must use one observer')
   const callsAfterMount = getComputedStyleCalls
 
   const unrelatedNode = makeMockEl('span', { class: 'streaming-cursor' })
@@ -523,24 +523,176 @@ test('aionui-compat skips getComputedStyle on unrelated style/class mutations an
       { type: 'attributes', attributeName: 'class', target: unrelatedNode },
     ])
   }
-  raf.flush()
+  assert.equal(raf.queue.size, 0, 'aionui-compat must not defer through requestAnimationFrame')
   assert.equal(getComputedStyleCalls, callsAfterMount, 'unrelated style/class mutations must not invoke getComputedStyle')
 
-  // Relevant preview-col mutation runs visibility sync and rise animation.
+  // Relevant preview-col mutation runs visibility sync and rise animation synchronously before rAF.
   computedVisibility = 'visible'
   previewCol.style.visibility = 'visible'
   observers[0].cb([{ type: 'attributes', attributeName: 'style', target: previewCol }])
-  raf.flush()
+  assert.equal(raf.queue.size, 0, 'rise animation must run synchronously without waiting for rAF')
   assert.ok(getComputedStyleCalls > callsAfterMount, 'relevant preview-col mutation must check computed visibility')
-  assert.equal(previewCol.animations, 1, 'preview-col turning visible must replay rise animation')
+  assert.equal(previewCol.animations, 1, 'preview-col turning visible must replay rise animation synchronously')
 
-  // Preview-col turning hidden clears preview-open marker.
+  // Preview-col turning hidden clears preview-open marker synchronously on the first frame.
   computedVisibility = 'hidden'
   previewCol.style.visibility = 'hidden'
   frame.setAttribute('data-aionui-preview-open', '')
   observers[0].cb([{ type: 'attributes', attributeName: 'style', target: previewCol }])
-  raf.flush()
-  assert.equal(frame.hasAttribute('data-aionui-preview-open'), false, 'hidden preview-col must clear data-aionui-preview-open')
+  assert.equal(raf.queue.size, 0, 'preview hiding must run synchronously without waiting for rAF')
+  assert.equal(frame.hasAttribute('data-aionui-preview-open'), false, 'hidden preview-col must clear data-aionui-preview-open synchronously')
 
   for (const c of mobileCleanups) c()
+})
+
+test('remote-session hides export menu items synchronously in the MutationObserver microtask without rAF delay', async (t) => {
+  saveGlobals(t, ['document', 'window', 'MutationObserver', 'requestAnimationFrame', 'cancelAnimationFrame'])
+
+  const observers = []
+  const raf = makeRafHarness()
+  const body = makeMockEl('body')
+  const head = makeMockEl('head')
+  const docEl = makeMockEl('html')
+
+  let menuQueryCount = 0
+  const menus = []
+
+  globalThis.document = {
+    body,
+    head,
+    documentElement: docEl,
+    createElement: (tag) => {
+      const el = makeMockEl(tag)
+      el.dataset = {}
+      el.remove = () => {}
+      return el
+    },
+    querySelectorAll: (sel) => {
+      if (sel === '[data-context-menu]') {
+        menuQueryCount += 1
+        return menus
+      }
+      return []
+    },
+  }
+  globalThis.window = { location: { pathname: '/', search: '' } }
+  globalThis.MutationObserver = makeFakeObserverClass(observers)
+  globalThis.requestAnimationFrame = raf.requestAnimationFrame
+  globalThis.cancelAnimationFrame = raf.cancelAnimationFrame
+
+  const remoteSession = await import('../src/client/effects/remote-session.ts')
+
+  const cleanups = []
+  remoteSession.installRemoteSessionGuard({
+    sessions: {
+      list: {
+        getSnapshot: () => ({ byId: {} }),
+        subscribe: () => () => {},
+      },
+    },
+    get: () => undefined,
+    effect(fn) {
+      const c = fn()
+      if (typeof c === 'function') cleanups.push(c)
+    },
+  })
+
+  assert.equal(observers.length, 1, 'remote-session should register its own synchronous MutationObserver')
+  const queriesAfterMount = menuQueryCount
+
+  // Unrelated streaming mutation should skip scanning context menus.
+  const streamChunk = makeMockEl('p', {}, 'streaming token')
+  observers[0].cb([{ type: 'childList', target: body, addedNodes: [streamChunk], removedNodes: [] }])
+  assert.equal(menuQueryCount, queriesAfterMount, 'unrelated streaming mutations must not scan context menus')
+  assert.equal(raf.queue.size, 0, 'remote-session must not schedule rAF')
+
+  // Mounting a context menu with an export button must stamp data-zen-remote-export-item synchronously.
+  const menu = makeMockEl('div', { 'data-context-menu': '' })
+  const wrapper = makeMockEl('div')
+  const exportBtn = makeMockEl('button', { role: 'menuitem' })
+  const exportIcon = makeMockEl('span', {
+    'data-slot': 'contextMenu.icon',
+    'data-plugin': '@deepseek-ai/dsh-session-log-export',
+  })
+  exportBtn.querySelector = (sel) => (sel === remoteSession.REMOTE_EXPORT_ICON_SELECTOR ? exportIcon : null)
+  wrapper.appendChild(exportBtn)
+  menu.appendChild(wrapper)
+  menus.push(menu)
+
+  observers[0].cb([{ type: 'childList', target: body, addedNodes: [menu], removedNodes: [] }])
+
+  assert.equal(raf.queue.size, 0, 'remote-session must not defer hiding to requestAnimationFrame')
+  assert.equal(
+    exportBtn.hasAttribute(remoteSession.REMOTE_EXPORT_ITEM_ATTR),
+    true,
+    'export menu item must be marked synchronously inside the MutationObserver callback before rAF',
+  )
+
+  for (const c of cleanups) c()
+  assert.equal(observers[0].disconnected, 1)
+})
+
+test('dom-observer-bus bounds pending records while document.hidden is true and over MAX_PENDING_RECORDS', (t) => {
+  saveGlobals(t, ['document', 'MutationObserver', 'requestAnimationFrame', 'cancelAnimationFrame'])
+
+  const observers = []
+  const raf = makeRafHarness()
+  const body = makeMockEl('body')
+  const docListeners = new Map()
+  let hidden = true
+
+  globalThis.document = {
+    body,
+    get hidden() { return hidden },
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set())
+      docListeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) {
+      docListeners.get(type)?.delete(fn)
+    },
+  }
+  globalThis.MutationObserver = makeFakeObserverClass(observers)
+  globalThis.requestAnimationFrame = raf.requestAnimationFrame
+  globalThis.cancelAnimationFrame = raf.cancelAnimationFrame
+
+  const bus = loadClientModule('./client/effects/dom-observer-bus.js')
+  const receivedBatches = []
+  const unsub = bus.subscribeBodyMutations({
+    childList: true,
+    onMutation: (records) => {
+      receivedBatches.push(records.length)
+    },
+  })
+
+  // 1. Background tab (document.hidden === true): thousands of mutations collapse to 0 retained records & 1 rAF.
+  for (let i = 0; i < 1000; i++) {
+    observers[0].cb([{ type: 'childList', target: body, addedNodes: [makeMockEl('div')], removedNodes: [] }])
+  }
+  assert.equal(raf.queue.size, 1, 'background mutations must schedule at most one rAF')
+  hidden = false
+  raf.flush()
+  assert.deepEqual(receivedBatches, [0], 'background burst must flush once as a collapsed empty-batch resync')
+
+  // 2. Foreground mutations queued, then tab becomes hidden via visibilitychange -> queued records released.
+  for (let i = 0; i < 10; i++) {
+    observers[0].cb([{ type: 'childList', target: body, addedNodes: [makeMockEl('span')], removedNodes: [] }])
+  }
+  hidden = true
+  for (const fn of docListeners.get('visibilitychange') ?? []) fn()
+  hidden = false
+  raf.flush()
+  assert.deepEqual(receivedBatches, [0, 0], 'visibilitychange to hidden must discard retained records into a collapsed resync')
+
+  // 3. Foreground burst exceeding MAX_PENDING_RECORDS collapses instead of accumulating unbounded records.
+  const hugeBatch = []
+  for (let i = 0; i <= bus.MAX_PENDING_RECORDS; i++) {
+    hugeBatch.push({ type: 'childList', target: body, addedNodes: [makeMockEl('p')], removedNodes: [] })
+  }
+  observers[0].cb(hugeBatch)
+  raf.flush()
+  assert.deepEqual(receivedBatches, [0, 0, 0], 'bursts over MAX_PENDING_RECORDS must collapse instead of retaining all records')
+
+  unsub()
+  assert.equal(docListeners.get('visibilitychange')?.size ?? 0, 0, 'visibilitychange listener must be removed at zero subscribers')
 })
