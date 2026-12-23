@@ -9,6 +9,7 @@ import { routeLocatorOf, routeMaxBodyOf, routeMethodsOf, routePrefixOf, routeUpg
 import type { BridgeRegistry, NormalizedBridgeRoute, NormalizedDeclaration } from './plugin-bridge.js'
 import type { PluginLoopback } from './plugin-loopback.js'
 import { isPlainObject as isRecord } from './plain-object.js'
+import { ChunkedByteQueue } from './chunked-byte-queue.js'
 
 /** The shared validation verdict for the two plugin routes (PB-3, reused by
  * the tunnel open in PB-10): the whole chain from the coordinate headers to
@@ -183,6 +184,56 @@ export function parseRfc6455Frames(buffer: Buffer): { frames: Rfc6455Frame[]; co
   return { frames, consumed: offset, violated: false }
 }
 
+/**
+ * Streaming RFC 6455 frame parser backed by {@link ChunkedByteQueue}.
+ * Peeks only the 2/4/10-byte frame header until a full frame is queued,
+ * immediately reporting `violated: true` when a frame's declared payload
+ * length exceeds {@link MAX_GATE_FRAME_BYTES}.
+ */
+export function parseRfc6455FramesFromQueue(queue: ChunkedByteQueue): { frames: Rfc6455Frame[]; violated: boolean } {
+  const frames: Rfc6455Frame[] = []
+  while (true) {
+    const remain = queue.length
+    if (remain < 2) break
+    const head2 = queue.peekHeader(2)
+    const fin = (head2[0] & 0x80) !== 0
+    const opcode = head2[0] & 0x0f
+    const masked = (head2[1] & 0x80) !== 0
+    let length = head2[1] & 0x7f
+    let headerLength = 2
+    if (length === 126) {
+      if (remain < 4) break
+      const head4 = queue.peekHeader(4)
+      length = head4.readUInt16BE(2)
+      headerLength = 4
+    } else if (length === 127) {
+      if (remain < 10) break
+      const head10 = queue.peekHeader(10)
+      const declared = head10.readBigUInt64BE(2)
+      if (declared > BigInt(MAX_GATE_FRAME_BYTES)) return { frames, violated: true }
+      length = Number(declared)
+      headerLength = 10
+    }
+    if (length > MAX_GATE_FRAME_BYTES) return { frames, violated: true }
+    const maskLength = masked ? 4 : 0
+    const frameLength = headerLength + maskLength + length
+    if (remain < frameLength) break
+    const raw = queue.shift(frameLength)
+    const maskAt = headerLength
+    const payloadAt = maskAt + maskLength
+    let payload: Buffer
+    if (masked) {
+      payload = Buffer.from(raw.subarray(payloadAt, frameLength))
+      const mask = raw.subarray(maskAt, payloadAt)
+      for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4]
+    } else {
+      payload = raw.subarray(payloadAt, frameLength)
+    }
+    frames.push({ opcode, fin, payload, raw })
+  }
+  return { frames, violated: false }
+}
+
 /** Encode one RFC 6455 frame. `mask: true` produces the CLIENT side's
  * masked form (4 fresh random bytes, payload XORed) — the bytes the sub-
  * client forwards must look like the browser's own. `false` is the server
@@ -250,7 +301,7 @@ interface Tunnel {
   expectedSeq: number
   heartbeat: ReturnType<typeof setInterval>
   route: NormalizedBridgeRoute
-  upFrameBuffer: Buffer | undefined
+  upFrameBuffer: ChunkedByteQueue | undefined
 }
 
 export interface CreatePluginTunnelOptions {
@@ -286,6 +337,7 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
     if (tunnels.get(id) !== tunnel) return
     tunnels.delete(id)
     clearInterval(tunnel.heartbeat)
+    tunnel.upFrameBuffer?.clear()
     if (reason !== null && !tunnel.res.writableEnded && !tunnel.res.destroyed) {
       writeLine(tunnel.res, { type: 'end', reason })
     }
@@ -317,8 +369,8 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
   }
 
   const admitUpstreamFrames = (tunnel: Tunnel, isAccessible: (sessionId: string) => boolean): { ok: true; bytes: Buffer } | { ok: false; status: number; code: string } => {
-    const buffer = tunnel.upFrameBuffer!
-    const parsed = parseRfc6455Frames(buffer)
+    const queue = tunnel.upFrameBuffer!
+    const parsed = parseRfc6455FramesFromQueue(queue)
     if (parsed.violated) return { ok: false, status: 400, code: 'bad-request' }
     const verified: Buffer[] = []
     for (const frame of parsed.frames) {
@@ -326,8 +378,10 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
       if (!verdict.ok) return verdict
       verified.push(frame.raw)
     }
-    tunnel.upFrameBuffer = buffer.subarray(parsed.consumed)
-    return { ok: true, bytes: Buffer.concat(verified) }
+    return {
+      ok: true,
+      bytes: verified.length === 0 ? Buffer.alloc(0) : verified.length === 1 ? verified[0] : Buffer.concat(verified),
+    }
   }
 
   return {
@@ -440,7 +494,7 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         res,
         expectedSeq: 0,
         route: validation.route,
-        upFrameBuffer: gated ? Buffer.alloc(0) : undefined,
+        upFrameBuffer: gated ? new ChunkedByteQueue() : undefined,
         heartbeat: setInterval(() => {
           writeLine(res, { type: 'ping' })
         }, options.heartbeatMs),
@@ -473,7 +527,7 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
       ]
       upstream.write(requestLines.join('\r\n'))
       if (tunnel.upFrameBuffer !== undefined && head.length > 0) {
-        tunnel.upFrameBuffer = Buffer.concat([tunnel.upFrameBuffer, head])
+        tunnel.upFrameBuffer.push(head)
         const admitted = admitUpstreamFrames(tunnel, options.isAccessible)
         if (!admitted.ok) {
           teardown(tunnel, id, 'client-closed')
@@ -484,13 +538,12 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         upstream.write(head)
       }
 
-      let downstreamBuffer: Buffer = Buffer.alloc(0)
+      const downstreamQueue = new ChunkedByteQueue()
       let drainPending = false
       const pumpDownstream = (): void => {
         if (drainPending) return
-        while (downstreamBuffer.length > 0) {
-          const chunk = downstreamBuffer.subarray(0, TUNNEL_DOWN_CHUNK_BYTES)
-          downstreamBuffer = downstreamBuffer.subarray(chunk.length)
+        while (downstreamQueue.length > 0) {
+          const chunk = downstreamQueue.shift(TUNNEL_DOWN_CHUNK_BYTES)
           if (!writeLine(res, { type: 'data', b64: chunk.toString('base64') })) {
             upstream.pause()
             drainPending = true
@@ -504,14 +557,15 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         }
       }
       upstream.on('data', (chunk: Buffer) => {
-        downstreamBuffer = Buffer.concat([downstreamBuffer, chunk])
+        downstreamQueue.push(chunk)
         pumpDownstream()
       })
       upstream.on('close', () => {
-        if (downstreamBuffer.length > 0 && !res.destroyed && !res.writableEnded) {
-          writeLine(res, { type: 'data', b64: downstreamBuffer.toString('base64') })
-          downstreamBuffer = Buffer.alloc(0)
+        while (downstreamQueue.length > 0 && !res.destroyed && !res.writableEnded) {
+          const chunk = downstreamQueue.shift(TUNNEL_DOWN_CHUNK_BYTES)
+          writeLine(res, { type: 'data', b64: chunk.toString('base64') })
         }
+        downstreamQueue.clear()
         teardown(tunnel, id, 'upstream-closed')
       })
       upstream.on('error', () => {
@@ -559,23 +613,22 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
           over = true
           break
         }
-        chunks.push(Buffer.from(chunk as Uint8Array))
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array))
       }
       if (over) {
         pluginBridgeError(res, 413, 'body-too-large')
         req.resume()
         return
       }
-      const bytes = Buffer.concat(chunks)
       tunnel.expectedSeq = seq + 1
       // PB-26b: a json-body upgrade tunnel parses its upstream bytes into
       // RFC 6455 frames FIRST — every text frame is located and share-
       // checked before a byte of it reaches the plugin; a refused frame
       // answers the send's own HTTP status and tears the tunnel down. An
       // opaque (query-locator) tunnel skips the gate entirely.
-      let outbound: Buffer = bytes
+      let outbound: Buffer
       if (tunnel.upFrameBuffer !== undefined) {
-        tunnel.upFrameBuffer = Buffer.concat([tunnel.upFrameBuffer, bytes])
+        for (const chunk of chunks) tunnel.upFrameBuffer.push(chunk)
         const admitted = admitUpstreamFrames(tunnel, options.isAccessible)
         if (!admitted.ok) {
           pluginBridgeError(res, admitted.status, admitted.code)
@@ -583,6 +636,8 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
           return
         }
         outbound = admitted.bytes
+      } else {
+        outbound = chunks.length === 0 ? Buffer.alloc(0) : chunks.length === 1 ? chunks[0] : Buffer.concat(chunks)
       }
       if (outbound.length > 0) {
         const flushed = tunnel.upstream.write(outbound)
