@@ -380,6 +380,9 @@ export interface StunProbeResult {
   natType: PeerNatType
   /** Observed `alt.port - primary.port` when primary and alt IPs match and ports differ. */
   portDelta?: number
+  /** The socket refused the send or died before any answer: a transport
+   *  failure, not a silent STUN server. Callers classify it as `error`. */
+  transportError?: boolean
 }
 
 function isReflexiveIpLocal(ip: string, interfacesReader?: () => NetworkInterfacesDict): boolean {
@@ -521,7 +524,7 @@ export async function probeStunNatType(options: {
         if (!ok) return { reflexiveEndpoint: null, natType: 'unknown' }
       } catch (err) {
         if ((err as NodeJS.ErrnoException | undefined)?.code === 'ERR_SOCKET_DGRAM_NOT_RUNNING') {
-          return { reflexiveEndpoint: null, natType: 'unknown' }
+          return { reflexiveEndpoint: null, natType: 'unknown', transportError: true }
         }
         throw err
       }
@@ -571,6 +574,7 @@ export async function probeStunNatType(options: {
   let aborted = false
   let finished = false
   let allReplied = false
+  let transportFailed = false
   const clearTimers = (): void => {
     clearTimeout(timer)
     clearTimeout(retryTimer)
@@ -628,8 +632,8 @@ export async function probeStunNatType(options: {
       settleEarly()
     }
   }
-  const onSocketClose = (): void => { abort() }
-  const onSocketError = (): void => { abort() }
+  const onSocketClose = (): void => { transportFailed = true; abort() }
+  const onSocketError = (): void => { transportFailed = true; abort() }
   const onSignalAbort = (): void => { abort() }
   onMessageRef = onMessage
   onSocketCloseRef = onSocketClose
@@ -642,19 +646,28 @@ export async function probeStunNatType(options: {
     signal.addEventListener('abort', onSignalAbort, { once: true })
     if (signal.aborted) abort()
   }
+  const handleSendFailure = (port: number, slot: 'primary' | 'alt'): void => {
+    slots.delete(port)
+    if (slot === 'alt' && replies.has('primary')) {
+      settleEarly()
+      return
+    }
+    if (slot === 'primary' || slots.size === 0) {
+      transportFailed = true
+      abort()
+    }
+  }
   const send = (port: number, slot: 'primary' | 'alt'): boolean => {
     if (aborted || finished) return false
     slots.set(port, slot)
     try {
       socket.send(packet, port, primaryHost, (err) => {
         if (!err) return
-        slots.delete(port)
-        if ((err as NodeJS.ErrnoException | undefined)?.code === 'ERR_SOCKET_DGRAM_NOT_RUNNING') abort()
+        handleSendFailure(port, slot)
       })
       return true
     } catch {
-      slots.delete(port)
-      abort()
+      handleSendFailure(port, slot)
       return false
     }
   }
@@ -679,10 +692,15 @@ export async function probeStunNatType(options: {
     await Promise.race([deadline, early])
     finished = true
     clearTimers()
-    if (aborted) return { reflexiveEndpoint: null, natType: 'unknown' }
-
+    const transportError = transportFailed ? { transportError: true } : {}
     const primary = replies.get('primary')
-    if (!primary) return { reflexiveEndpoint: null, natType: 'unknown' }
+    if (aborted) {
+      if (signal?.aborted || !primary) {
+        return { reflexiveEndpoint: null, natType: 'unknown', ...transportError }
+      }
+      return { reflexiveEndpoint: formatEndpoint(primary.ip, primary.port), natType: 'unknown' }
+    }
+    if (!primary) return { reflexiveEndpoint: null, natType: 'unknown', ...transportError }
     const reflexiveEndpoint = formatEndpoint(primary.ip, primary.port)
     const alt = replies.get('alt')
     if (!alt) return { reflexiveEndpoint, natType: 'unknown' }
@@ -859,6 +877,10 @@ export interface PeerPunchOptions {
   pingRetryDelayMs?: number
   onDirectReady?: (peerNodeId: string, info: DirectReadyInfo) => void
   onPunchFallback?: (peerNodeId: string, reason: PunchFallbackReason) => void
+  /** Fired once per real punch cycle started by `startPunchRounds`: the initial
+   *  beginPunch, a scheduled reprobe, or an idle HELLO revival. Duplicate
+   *  beginPunch calls on a live window do not start a cycle. */
+  onPunchAttempt?: (peerNodeId: string) => void
   onDirectLost?: (peerNodeId: string) => void
   /** Each measured PING→PONG round trip, including the immediate handshake
    *  PING sent from `completeDirect` (T4/T5: engine RTT policy samples). */
@@ -1897,6 +1919,11 @@ export class PeerPunchManager {
 
   private startPunchRounds(session: PunchSession): void {
     session.state = 'punching'
+    try {
+      this.options.onPunchAttempt?.(session.peerNodeId)
+    } catch {
+      // A listener bug must never wound the state machine.
+    }
     // A new round cycle is a new key exchange: invalidate everything
     // derived from the previous ephemeral key.
     session.myEph = generateEphemeralX25519()
@@ -2205,7 +2232,6 @@ export class PeerPunchManager {
     // Admission comes exclusively from beginPunch (gateway announcement + TOFU).
     const session = this.sessions.get(parsed.nodeId)
     if (!session || session.peerPublicKeyHex !== parsed.publicKeyHex) return
-    session.receivedHello = true
     // A peer can recover just before our scheduled reprobe. Give this exchange
     // its own window now, so the old timer cannot rotate our key/nonce before
     // the reply arrives. Admission still requires the ACK to our fresh nonce.
@@ -2213,6 +2239,10 @@ export class PeerPunchManager {
       this.clearSessionTimers(session)
       this.startPunchRounds(session)
     }
+    // After startPunchRounds: that reset clears the flag for the new round, and
+    // this HELLO is exactly the evidence a revived window must keep, so a
+    // missing ACK classifies as ack-timeout rather than hello-timeout.
+    session.receivedHello = true
     this.sendHelloAck(session, parsed.nonce, parsed.ephPubHex, rinfo)
     const target = formatEndpoint(rinfo.address, rinfo.port)
     this.addCandidate(session, target)

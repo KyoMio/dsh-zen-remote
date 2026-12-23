@@ -493,3 +493,51 @@ test('assembleDebugReport: exports redacted peerDiagnostics (natType, STUN, peer
   assert.equal(report.hosted.directBridge.dcErrors, 1)
 })
 
+test('redactText and assembleDebugReport redact bare IPv4/IPv6 endpoints, ICE candidates, and ICE credentials', () => {
+  assert.equal(redactText('peer at 192.0.2.4:3300 refused', {}), 'peer at <ip>:3300 refused')
+  assert.equal(redactText('peer at 192.0.2.4 refused', {}), 'peer at <ip> refused')
+  assert.equal(redactText('failed at 192.0.2.4.', {}), 'failed at <ip>.')
+  assert.equal(redactText('v6 peer 2001:db8::1 unreachable', {}), 'v6 peer <ip> unreachable')
+  assert.equal(redactText('raddr:2001:db8::1', {}), 'raddr:<ip>')
+  assert.equal(redactText('bracket [2001:db8::1]:3300 dial', {}), 'bracket <ip>:3300 dial')
+  assert.equal(redactText('full fe80:0:0:0:0:0:0:1 link', {}), 'full <ip> link')
+  assert.equal(redactText('mapped ::ffff:192.168.1.5 refused', {}), 'mapped <ip> refused')
+  assert.equal(redactText('mapped ::ffff:192.0.2.4:3300 refused', {}), 'mapped <ip>:3300 refused')
+  assert.equal(redactText('[12:34:56] heartbeat ok', {}), '[12:34:56] heartbeat ok')
+  assert.equal(redactText('2026-11-01T12:00:00.000Z unchanged', {}), '2026-11-01T12:00:00.000Z unchanged')
+
+  const candidate = 'candidate:842163049 1 udp 1677729535 203.0.113.77 54321 typ srflx raddr 192.168.1.5 rport 54321 generation 0 ufrag AbCdEf network-cost 999'
+  const sdp = `a=ice-ufrag:AbCdEf\r\na=ice-pwd:SuperSecretIcePwd123\r\na=${candidate}`
+  for (const field of ['a=ice-ufrag:AbCdEf', 'a=ice-pwd:SuperSecretIcePwd123', sdp]) {
+    const out = redactText(field, {})
+    for (const leak of ['AbCdEf', 'SuperSecretIcePwd123', '203.0.113.77', '192.168.1.5', '842163049']) {
+      assert.ok(!out.includes(leak), `"${leak}" leaked from ${field.slice(0, 24)}: ${out}`)
+    }
+  }
+  assert.ok(redactText(`sdp ${candidate}`, {}).includes('<ice-candidate>'))
+  assert.ok(redactText('a=ice-pwd:SuperSecretIcePwd123', {}).includes('<token>'))
+  assert.ok(redactText('"ice-pwd":"SuperSecretIcePwd123"', {}).includes('<token>'))
+  assert.ok(!redactText('"ice-pwd":"SuperSecretIcePwd123"', {}).includes('SuperSecretIcePwd123'))
+
+  const report = assembleDebugReport({
+    meta: {
+      generatedAt: '2026-12-22T00:00:00.000Z',
+      pluginVersion: '3.1.6',
+      dshVersion: '0.3.0',
+      platform: 'linux x64',
+      role: 'peer',
+    },
+    configSummary: { role: 'peer', host: '0.0.0.0', port: 3080, serverUrl: '' },
+    statusBody: { ok: true },
+    logs: [
+      { t: '2026-12-22T00:00:00.000Z', level: 'warn', msg: 'peer 192.0.2.4:3300 and [2001:db8::1]:3300 went silent; bare 2001:db8:abcd::9 too' },
+      { t: '2026-12-22T00:00:00.001Z', level: 'warn', msg: `sdp a=${candidate} ice-pwd:SuperSecretIcePwd123` },
+    ],
+    home: HOME_UNIX,
+  })
+  const serialized = JSON.stringify(report)
+  for (const poison of ['192.0.2.4', '2001:db8::1', '2001:db8:abcd::9', '203.0.113.77', '192.168.1.5', 'AbCdEf', 'SuperSecretIcePwd123']) {
+    assert.ok(!serialized.includes(poison), `poisoned log field "${poison}" leaked into the debug report`)
+  }
+  assert.ok(JSON.stringify(report.logs).includes('<ice-candidate>'), 'candidate placeholder survives')
+})

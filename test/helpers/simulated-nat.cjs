@@ -9,8 +9,7 @@ function bindUdp4(host = '127.0.0.1') {
     sock.unref?.()
     const onError = (err) => {
       sock.removeListener('listening', onListen)
-      try { sock.close() } catch {}
-      reject(err)
+      void closeSocket(sock).then(() => reject(err))
     }
     const onListen = () => {
       sock.removeListener('error', onError)
@@ -69,13 +68,17 @@ class SimulatedNat {
       : (address) => address
     this.mappings = new Map()
     this.pendingAllocations = new Map()
+    this.pendingTasks = new Set()
+    this.clientSockets = new Set()
     this.closed = false
+    this._closePromise = null
     this.stats = {
       outboundPackets: 0,
       inboundAllowed: 0,
       inboundDropped: 0,
       mappingsCreated: 0,
       rebinds: 0,
+      clientSocketsOpen: 0,
     }
   }
 
@@ -90,6 +93,13 @@ class SimulatedNat {
     return this.mappingTtlMs > 0 && (this.now() - mapping.lastActiveAt) >= this.mappingTtlMs
   }
 
+  _trackTask(promise) {
+    this.pendingTasks.add(promise)
+    const cleanup = () => { this.pendingTasks.delete(promise) }
+    promise.then(cleanup, cleanup)
+    return promise
+  }
+
   async _ensureMapping(client, dstHost, dstPort) {
     if (this.closed) return null
     const key = this._mappingKey(client.key, dstHost, dstPort)
@@ -101,13 +111,14 @@ class SimulatedNat {
       }
       this.mappings.delete(key)
       this.stats.rebinds += 1
-      await closeSocket(existing.extSocket)
+      await this._trackTask(closeSocket(existing.extSocket))
+      if (this.closed) return null
     }
 
     const inflight = this.pendingAllocations.get(key)
     if (inflight) return inflight
 
-    const allocPromise = (async () => {
+    const allocPromise = this._trackTask((async () => {
       const extSocket = await bindUdp4(this.bindHost)
       if (this.closed) {
         await closeSocket(extSocket)
@@ -152,7 +163,7 @@ class SimulatedNat {
       this.mappings.set(key, mapping)
       this.stats.mappingsCreated += 1
       return mapping
-    })()
+    })())
 
     this.pendingAllocations.set(key, allocPromise)
     try {
@@ -171,7 +182,7 @@ class SimulatedNat {
     }
     try {
       const mapping = await this._ensureMapping(client, dstHost, dstPort)
-      if (!mapping) {
+      if (!mapping || this.closed) {
         if (typeof cb === 'function') cb(new Error('NAT closed'))
         return
       }
@@ -202,10 +213,12 @@ class SimulatedNat {
    * allocate brand-new external ports.
    */
   async expireMappings() {
-    const active = [...this.mappings.values()]
-    this.mappings.clear()
-    if (active.length > 0) this.stats.rebinds += 1
-    await Promise.all(active.map((m) => closeSocket(m.extSocket)))
+    return this._trackTask((async () => {
+      const active = [...this.mappings.values()]
+      this.mappings.clear()
+      if (active.length > 0) this.stats.rebinds += 1
+      await Promise.all(active.map((m) => closeSocket(m.extSocket)))
+    })())
   }
 
   /**
@@ -213,11 +226,41 @@ class SimulatedNat {
    * Compatible with `probeStunNatType`, `PeerPunchManager`, and `createPeerEngine`.
    */
   async createClientSocket(clientId) {
-    const lanSocket = await bindUdp4(this.bindHost)
+    if (this.closed) throw new Error('NAT closed')
+    const lanSocket = await this._trackTask((async () => {
+      const sock = await bindUdp4(this.bindHost)
+      if (this.closed) {
+        await closeSocket(sock)
+        throw new Error('NAT closed')
+      }
+      return sock
+    })())
     const lanPort = lanSocket.address().port
     const key = clientId || `${this.bindHost}:${lanPort}`
     const wrapper = new EventEmitter()
     let closed = false
+    let closePromise = null
+
+    const closeClient = () => {
+      if (closePromise !== null) return closePromise
+      closed = true
+      this.clientSockets.delete(entry)
+      this.stats.clientSocketsOpen -= 1
+      closePromise = this._trackTask(new Promise((resolve) => {
+        try {
+          lanSocket.close(() => {
+            wrapper.emit('close')
+            resolve()
+          })
+        } catch {
+          resolve()
+        }
+      }))
+      return closePromise
+    }
+    const entry = { close: closeClient }
+    this.clientSockets.add(entry)
+    this.stats.clientSocketsOpen += 1
 
     const client = {
       key,
@@ -254,13 +297,7 @@ class SimulatedNat {
       return wrapper
     }
     wrapper.close = (cb) => {
-      if (closed) {
-        if (typeof cb === 'function') cb()
-        return
-      }
-      closed = true
-      lanSocket.close(() => {
-        wrapper.emit('close')
+      void closeClient().then(() => {
         if (typeof cb === 'function') cb()
       })
     }
@@ -268,11 +305,29 @@ class SimulatedNat {
   }
 
   async close() {
-    if (this.closed) return
+    if (this._closePromise !== null) return this._closePromise
     this.closed = true
-    const active = [...this.mappings.values()]
-    this.mappings.clear()
-    await Promise.all(active.map((m) => closeSocket(m.extSocket)))
+    this._closePromise = (async () => {
+      while (
+        this.pendingTasks.size > 0 ||
+        this.pendingAllocations.size > 0 ||
+        this.mappings.size > 0 ||
+        this.clientSockets.size > 0
+      ) {
+        const tasks = [...this.pendingTasks].map((p) => Promise.resolve(p).catch(() => null))
+        const pending = [...this.pendingAllocations.values()].map((p) => Promise.resolve(p).catch(() => null))
+        const active = [...this.mappings.values()]
+        this.mappings.clear()
+        const clients = [...this.clientSockets]
+        await Promise.allSettled([
+          ...tasks,
+          ...pending,
+          ...active.map((m) => closeSocket(m.extSocket)),
+          ...clients.map((entry) => entry.close()),
+        ])
+      }
+    })()
+    return this._closePromise
   }
 }
 

@@ -661,10 +661,11 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
         waiters.push({ pred, resolve: (m) => { clearTimeout(timer); resolve(m); } });
       });
 
+      let offerWatchdog = null;
       const sdp = await Promise.race([
         offerReady,
-        new Promise((_, reject) => setTimeout(() => reject(new Error('offer timeout')), 4000)),
-      ]);
+        new Promise((_, reject) => { offerWatchdog = setTimeout(() => reject(new Error('offer timeout')), 4000); }),
+      ]).finally(() => clearTimeout(offerWatchdog));
       const sigRes = await httpRequest(gw.base, 'POST', '/pwa/direct/signal', {
         headers: { host: autoHost, origin: `https://${autoHost}` },
         cookie: deviceCookie,
@@ -678,10 +679,11 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       for (const c of sigRes.json.candidates ?? []) {
         try { clientPc.addRemoteCandidate(c.candidate, c.mid || '0'); } catch {}
       }
+      let dcOpenWatchdog = null;
       await Promise.race([
         dcOpen,
-        new Promise((_, reject) => setTimeout(() => reject(new Error('dc open timeout')), 5000)),
-      ]);
+        new Promise((_, reject) => { dcOpenWatchdog = setTimeout(() => reject(new Error('dc open timeout')), 5000); }),
+      ]).finally(() => clearTimeout(dcOpenWatchdog));
 
       // 3. Direct HTTP request over WebRTC DataChannel
       dc.sendMessage(JSON.stringify({ t: 'req', id: 'req-e2e-1', method: 'GET', path: '/direct-e2e-check' }));
@@ -701,7 +703,7 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       dc.close();
       clientPc.close();
       clientPc = null;
-      await waitFor(() => directBridge.stats().dcClosed >= 1 || directBridge.stats().pcClosed >= 1, 5000);
+      await waitFor(() => directBridge.stats().dcClosed >= 1, 5000);
 
       const roadBRes = await httpRequest(gw.base, 'GET', '/road-b-fallback-check', {
         headers: { host: autoHost },

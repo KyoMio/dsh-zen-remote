@@ -28,13 +28,21 @@ export interface UdpStunDropCounters {
   expiredTimestamp: number;
   unadmittedNode: number;
   invalidSignature: number;
+  /** Valid probes whose admission token rotated between signature verification
+   *  and the post-send admission re-check (regardless of whether `socket.send`
+   *  succeeded or errored); the NAT observation is discarded. */
   staleAdmission: number;
 }
 
 export interface UdpStunStats {
   receivedPackets: number;
+  /** RFC 5389 binding requests whose reply `socket.send` callback succeeded. */
   binaryStunReplied: number;
+  /** Signed JSON `stun-probe` requests whose reply `socket.send` callback succeeded. */
   jsonProbesReplied: number;
+  /** Reply sends that failed (async callback error or synchronous throw). These
+   *  never increment the two replied counters above. */
+  replySendErrors: number;
   drops: UdpStunDropCounters;
 }
 
@@ -210,6 +218,7 @@ export class UdpStunService {
   private receivedPackets = 0;
   private binaryStunReplied = 0;
   private jsonProbesReplied = 0;
+  private replySendErrors = 0;
   private readonly drops: UdpStunDropCounters = {
     oversized: 0,
     empty: 0,
@@ -235,8 +244,31 @@ export class UdpStunService {
       receivedPackets: this.receivedPackets,
       binaryStunReplied: this.binaryStunReplied,
       jsonProbesReplied: this.jsonProbesReplied,
+      replySendErrors: this.replySendErrors,
       drops: { ...this.drops },
     };
+  }
+
+  /**
+   * Send one reply and report whether the socket accepted it. The replied
+   * counters only advance for `true`; every failure path (callback error or
+   * synchronous throw) increments `replySendErrors` exactly once.
+   */
+  private sendReply(socket: Socket, payload: Buffer, rinfo: RemoteInfo): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (!ok) this.replySendErrors += 1;
+        resolve(ok);
+      };
+      try {
+        socket.send(payload, rinfo.port, rinfo.address, (err?: Error | null) => finish(!err));
+      } catch {
+        finish(false);
+      }
+    });
   }
 
   /** 绑定两个（或单个）UDP 端口，返回实际端口（port=0 时为内核分配值） */
@@ -354,8 +386,7 @@ export class UdpStunService {
       }
       const stunReply = buildRfc5389BindingResponse(buf, rinfo);
       if (stunReply !== null) {
-        this.binaryStunReplied += 1;
-        await new Promise<void>((resolve) => socket.send(stunReply, rinfo.port, rinfo.address, () => resolve()));
+        if (await this.sendReply(socket, stunReply, rinfo)) this.binaryStunReplied += 1;
       } else {
         this.drops.invalidBinaryStun += 1;
       }
@@ -430,8 +461,7 @@ export class UdpStunService {
       reflexivePort: rinfo.port,
       serverPortRole: role,
     }));
-    this.jsonProbesReplied += 1;
-    await new Promise<void>((resolve) => socket.send(reply, rinfo.port, rinfo.address, () => resolve()));
+    if (await this.sendReply(socket, reply, rinfo)) this.jsonProbesReplied += 1;
 
     // A disable/re-enable or same-identity reconnect invalidates this pending reply.
     if (admitted() !== admission) {

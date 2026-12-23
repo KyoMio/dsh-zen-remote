@@ -124,6 +124,77 @@ test('UdpStunService multiplexes RFC 5389 STUN and 0x7b JSON stun-probe on the s
     const stats = svc.getStats();
     assert.equal(stats.binaryStunReplied, 1);
     assert.equal(stats.jsonProbesReplied, 1);
+    assert.equal(stats.replySendErrors, 0);
+  } finally {
+    sock.close();
+    await svc.close();
+  }
+});
+
+test('UdpStunService counts reply send failures separately from successful replies', async () => {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const pubHex = Buffer.from(publicKey.export({ format: 'jwk' }).x, 'base64url').toString('hex');
+  const nodeId = crypto.createHash('sha256').update(Buffer.from(pubHex, 'hex')).digest('hex').slice(0, 8);
+  const networkId = '0123456789abcdef';
+
+  let sendCall = 0;
+  const makeFailingSocket = (opts) => {
+    const real = dgram.createSocket(opts);
+    real.send = (_buf, _port, _addr, cb) => {
+      sendCall += 1;
+      if (sendCall === 1) {
+        queueMicrotask(() => { if (typeof cb === 'function') cb(new Error('send refused')); });
+        return;
+      }
+      throw new Error('send threw');
+    };
+    return real;
+  };
+  const svc = new UdpStunService({
+    primaryPort: 0,
+    altPort: null,
+    host: '127.0.0.1',
+    createSocket: makeFailingSocket,
+    onNatDetected: () => {},
+  });
+  const { primaryPort } = await svc.bind();
+  const sock = dgram.createSocket('udp4');
+  await new Promise((r) => sock.bind(0, '127.0.0.1', r));
+  const sendRaw = (buf) => new Promise((resolve, reject) => {
+    sock.send(buf, primaryPort, '127.0.0.1', (err) => (err ? reject(err) : resolve()));
+  });
+  const waitForErrors = async (count) => {
+    const deadline = Date.now() + 2000;
+    while (svc.getStats().replySendErrors < count && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+  try {
+    // 1. RFC 5389 request → send callback error.
+    await sendRaw(makeStunBindingRequest(crypto.randomBytes(12)));
+    await waitForErrors(1);
+    assert.equal(svc.getStats().replySendErrors, 1);
+    assert.equal(svc.getStats().binaryStunReplied, 0, 'a failed binary reply send is not counted as replied');
+
+    // 2. Signed JSON stun-probe → synchronous send throw.
+    const nonce = crypto.randomBytes(8).toString('hex');
+    const timestamp = Date.now();
+    const msg = Buffer.from(`zr-stun-probe-v1|${networkId}|${nodeId}|${nonce}|${timestamp}`, 'utf8');
+    const signatureHex = sign(null, msg, privateKey).toString('hex');
+    await sendRaw(Buffer.from(JSON.stringify({
+      type: 'stun-probe',
+      networkId,
+      nodeId,
+      publicKeyHex: pubHex,
+      nonce,
+      timestamp,
+      signatureHex,
+    })));
+    await waitForErrors(2);
+    const stats = svc.getStats();
+    assert.equal(stats.replySendErrors, 2, 'callback error and synchronous throw both count');
+    assert.equal(stats.jsonProbesReplied, 0, 'a failed JSON reply send is not counted as replied');
+    assert.equal(stats.binaryStunReplied, 0, 'a failed binary reply send is not counted as replied');
   } finally {
     sock.close();
     await svc.close();
@@ -157,6 +228,17 @@ test('UdpStunService records structured drop/rejection counters for every malfor
   const sendRaw = (buf) => new Promise((resolve, reject) => {
     sock.send(buf, primaryPort, '127.0.0.1', (err) => (err ? reject(err) : resolve()));
   });
+
+  // Packet handling is asynchronous; poll the service counters we assert on
+  // instead of sleeping a fixed number of milliseconds before reading them.
+  const waitForStat = async (predicate, label, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (predicate(svc.getStats())) return;
+      if (Date.now() > deadline) assert.fail(`timed out waiting for ${label}`);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  };
 
   const makeSignedProbe = ({ ts = Date.now(), sigOverride = null, nid = nodeId, pk = pubHex } = {}) => {
     const nonce = crypto.randomBytes(8).toString('hex');
@@ -192,17 +274,15 @@ test('UdpStunService records structured drop/rejection counters for every malfor
     await sendRaw(makeSignedProbe({ ts: Date.now() - 400_000 }));
     // 8. invalidSignature (corrupted signature)
     await sendRaw(makeSignedProbe({ sigOverride: '00'.repeat(64) }));
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForStat((s) => s.drops.invalidSignature === 1, 'invalidSignature drop');
     // 9. unadmittedNode (admitProbe returns null)
     admitMode = 'deny';
     await sendRaw(makeSignedProbe());
-    await new Promise((r) => setTimeout(r, 30));
+    await waitForStat((s) => s.drops.unadmittedNode === 1, 'unadmittedNode drop');
     // 10. staleAdmission (admitProbe returns a fresh symbol on re-check after signature verification)
     admitMode = 'rotate';
     await sendRaw(makeSignedProbe());
-
-    // Wait briefly for UDP loopback delivery
-    await new Promise((r) => setTimeout(r, 100));
+    await waitForStat((s) => s.drops.staleAdmission === 1, 'staleAdmission drop');
 
     const stats = svc.getStats();
     assert.equal(stats.binaryStunReplied, 29);

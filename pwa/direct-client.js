@@ -56,8 +56,98 @@
     failureCounts: {}
   }
 
+  var MAX_FAILURE_REASON_CHARS = 48
+  var MAX_FAILURE_REASON_KEYS = 16
+
+  // Closed vocabulary for failureCounts. Anything a server, network, or
+  // getStats() returns that is not listed here folds into 'other'.
+  var FAILURE_REASONS = {
+    'ice-config-fallback': true,
+    'add-ice-candidate-error': true,
+    'sdp-offer-error': true,
+    'sdp-answer-error': true,
+    'signal-timeout': true,
+    'signal-network-error': true,
+    'signal-parse-error': true,
+    'signal-error': true,
+    'no-answer': true,
+    'dc-closed': true,
+    'dc-error': true,
+    'pc-init-error': true,
+    'pc-failed': true,
+    'pc-closed': true,
+    'ice-failed': true,
+    'ice-closed': true,
+    'ice-disconnected': true,
+    'ice-connect-timeout': true,
+    'heartbeat-timeout': true,
+    'ping-send-failed': true,
+    'direct-auth-rejected': true,
+    'ws-chunk-mismatch': true,
+    'missing-offer': true,
+    'invalid-offer': true,
+    'pc-init-failed': true,
+    'bridge-closed': true,
+    'revoked': true,
+    'device-revoked': true,
+    'session-closed': true,
+    'answer-timeout': true
+  }
+
+  // Expected lifecycle transitions: they move the connection but are not
+  // failures and never enter failureCounts.
+  var LIFECYCLE_REASONS = {
+    'visibility-hidden': true,
+    'visibility-resume': true,
+    'visibility-liveness-timeout': true,
+    'visibility-ping-failed': true,
+    'network-online': true,
+    'network-change': true,
+    'session-cap-reached': true,
+    'datachannel-unavailable': true,
+    'direct-unavailable': true
+  }
+
+  var CANDIDATE_TYPES = { host: true, srflx: true, prflx: true, relay: true }
+  var PHASE_HINTS = { 'boot': true, 'ice-restart': true, 'channel-open': true }
+
+  function hasOwn(obj, key) {
+    return Object.prototype.hasOwnProperty.call(obj, key)
+  }
+
+  function normalizeCandidateType(raw) {
+    var value = typeof raw === 'string' ? raw.toLowerCase() : ''
+    return hasOwn(CANDIDATE_TYPES, value) ? value : 'unknown'
+  }
+
+  function sanitizeDiagReason(reason) {
+    var raw = String(reason || '')
+    if (raw === '') return ''
+    if (hasOwn(FAILURE_REASONS, raw) || hasOwn(LIFECYCLE_REASONS, raw) || hasOwn(PHASE_HINTS, raw)) return raw
+    return 'other'
+  }
+
+  function sanitizeIceDiagReason(subReason) {
+    var raw = String(subReason || '')
+    if (raw === 'no-fetch' || raw === 'timeout' || raw === 'fetch-error'
+      || raw === 'invalid-response' || raw === 'http-error' || raw === 'fallback') return raw
+    if (/^http-\d{3}$/.test(raw)) return raw
+    return 'other'
+  }
+
   function recordFailure(reason) {
-    var key = String(reason || 'unknown')
+    var raw = String(reason || '')
+    if (raw === '' || hasOwn(LIFECYCLE_REASONS, raw)) return
+    var key = hasOwn(FAILURE_REASONS, raw) ? raw : 'other'
+    if (key.length > MAX_FAILURE_REASON_CHARS) key = 'other'
+    if (!Object.prototype.hasOwnProperty.call(stats.failureCounts, key)) {
+      // One slot is always reserved for 'other'.
+      var named = 0
+      for (var name in stats.failureCounts) {
+        if (Object.prototype.hasOwnProperty.call(stats.failureCounts, name) && name !== 'other') named += 1
+      }
+      if (key !== 'other' && named >= MAX_FAILURE_REASON_KEYS - 1) key = 'other'
+    }
     stats.lastFailureReason = key
     stats.failureCounts[key] = (stats.failureCounts[key] || 0) + 1
   }
@@ -100,8 +190,8 @@
         if (!selectedPair) return
         var localCand = selectedPair.localCandidateId ? localById[selectedPair.localCandidateId] : null
         var remoteCand = selectedPair.remoteCandidateId ? remoteById[selectedPair.remoteCandidateId] : null
-        var localType = localCand && localCand.candidateType ? String(localCand.candidateType) : null
-        var remoteType = remoteCand && remoteCand.candidateType ? String(remoteCand.candidateType) : null
+        var localType = localCand ? normalizeCandidateType(localCand.candidateType) : null
+        var remoteType = remoteCand ? normalizeCandidateType(remoteCand.candidateType) : null
         stats.localCandidateType = localType
         stats.remoteCandidateType = remoteType
         if (localType && remoteType) {
@@ -114,15 +204,16 @@
   }
 
   function emitConnectionState(phase, reason) {
+    var safeReason = sanitizeDiagReason(reason)
     var detail = {
       phase: phase,
       mode: mode,
-      reason: reason || '',
+      reason: safeReason,
       updatedAt: Date.now()
     }
     pwa.connectionState = detail
     if (typeof pwa.diag === 'function') {
-      pwa.diag('rtc-' + phase, reason || '')
+      pwa.diag('rtc-' + phase, safeReason)
     }
     if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
       try {
@@ -168,6 +259,9 @@
     if (mode === 'direct') stats.fallbacks += 1
     mode = 'road-b'
     stats.mode = 'road-b'
+    stats.localCandidateType = null
+    stats.remoteCandidateType = null
+    stats.selectedCandidatePairType = null
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null }
     pendingHttp.forEach(function (entry) {
       if (entry.started) {
@@ -467,10 +561,13 @@
     return stuns.map(function (url) { return { urls: url } })
   }
 
-  function loadIceConfig(callback) {
+  function loadIceConfig(token, callback) {
     var fallbackStuns = sanitizeStunList(pwa.hosted.stunServers)
     var settled = false
     var timer = null
+    var isStale = function () {
+      return !connecting || token !== connectToken
+    }
     var finish = function (iceServers, stuns) {
       if (settled) return
       settled = true
@@ -478,16 +575,28 @@
       callback(iceServers, stuns)
     }
     var fallback = function (subReason) {
+      if (settled) return
+      if (isStale()) {
+        settled = true
+        if (timer) { clearTimeout(timer); timer = null }
+        return
+      }
       stats.iceConfigFallbacks += 1
       recordFailure('ice-config-fallback')
       if (typeof pwa.diag === 'function') {
-        pwa.diag('rtc-ice-config-fallback', subReason || 'fallback')
+        pwa.diag('rtc-ice-config-fallback', sanitizeIceDiagReason(subReason || 'fallback'))
       }
       finish(stunListToIceServers(fallbackStuns), fallbackStuns)
     }
     if (typeof NativeFetch !== 'function') { fallback('no-fetch'); return }
     var ctrl = typeof AbortController === 'function' ? new AbortController() : null
     timer = setTimeout(function () {
+      if (isStale()) {
+        settled = true
+        timer = null
+        if (ctrl) { try { ctrl.abort() } catch (e) {} }
+        return
+      }
       if (ctrl) { try { ctrl.abort() } catch (e) {} }
       fallback('timeout')
     }, 3000)
@@ -522,9 +631,12 @@
     if (directDisabled || connecting) return
     connecting = true
     var token = ++connectToken
+    stats.localCandidateType = null
+    stats.remoteCandidateType = null
+    stats.selectedCandidatePairType = null
     clearIceTimers()
     emitConnectionState(restartAttempt > 0 ? 'reconnecting' : 'connecting', restartAttempt > 0 ? 'ice-restart' : 'boot')
-    loadIceConfig(function (iceServers, stuns) {
+    loadIceConfig(token, function (iceServers, stuns) {
       if (!connecting || token !== connectToken) return
       startDirectPeer(iceServers, stuns)
     })
@@ -697,6 +809,9 @@
           var ok = Boolean(res && res.ok)
           return Promise.resolve(res && typeof res.json === 'function' ? res.json() : null)
             .catch(function (err) {
+              if (signalTimedOut || (err && err.name === 'AbortError')) {
+                throw tagDirectError('signal-timeout', err)
+              }
               if (ok) throw tagDirectError('signal-parse-error', err)
               return null
             })
