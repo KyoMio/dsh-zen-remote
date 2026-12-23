@@ -74,6 +74,8 @@ export interface GatewayRuntimeMeta {
   secretSource: 'env' | 'file';
   /** 启动环境变量的对外地址（settings 未配 publicUrl 时的回退） */
   publicUrlFromEnv?: string;
+  /** Optional live UDP STUN drop & reply counters for gateway diagnostics. */
+  getUdpStunStats?: () => import('../peer-hub/udp-stun.js').UdpStunStats;
 }
 
 export interface ApiServerConfig {

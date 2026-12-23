@@ -2240,10 +2240,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                       ...(typeof body.authCookie === 'string' && body.authCookie !== '' ? { authCookie: body.authCookie } : {}),
                     }
                     const out = await servingHostedDirectSignal(reqPayload)
-                    if (!out.ok) {
-                      telemetryClient.recordError({ subsystem: 'hosted_webrtc', errorCode: 'webrtc_failed', httpStatus: 400 })
-                    }
-                    responseJson(res, out.ok ? 200 : 400, out)
+                    // Telemetry lives in HostedDirectBridge, which owns the
+                    // failure vocabulary and suppresses expected rejections.
+                    // Reporting again here double-counted every failure.
+                    const capReached = !out.ok && out.reason === 'session-cap-reached'
+                    responseJson(res, out.ok ? 200 : (capReached ? 503 : 400), out)
                     return
                   }
                   const grant = typeof body.grant === 'string' ? body.grant : ''
@@ -2845,11 +2846,11 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
               getTargetPort: () => servingWebServerPort ?? resolveConfig(config, readFileConfig(), process.env).values.targetPort ?? 3080,
               getStunServers: () => activeHostedManager()?.assignment?.stunServers ?? [],
               getIceServers: () => activeHostedManager()?.assignment?.iceServers ?? [],
+              onTelemetryError: (ev) => {
+                telemetryClient.recordError(ev)
+              },
               onLog: (line) => {
                 ring.push('warn', 'hosted-direct: %s', line)
-                if (/fail|error|closed/iu.test(line)) {
-                  telemetryClient.recordError({ subsystem: 'hosted_webrtc', errorCode: 'webrtc_failed' })
-                }
               },
             })
             servingHostedGrantRedeemer = (grant, routeId) => activeHostedManager()!.redeemGrant(grant, routeId)

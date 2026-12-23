@@ -536,7 +536,110 @@
   var retryPending = false
   var retryResetTimer = null
   var RETRY_RESET_MS = 6000
-  var diagSent = 0
+  var DIAG_WINDOW_MS = 60000
+  var DIAG_MAX_PER_WINDOW = 25
+  var DIAG_RTC_MAX_PER_WINDOW = 25
+  var DIAG_RING_LIMIT = 50
+  var diagGeneralTimestamps = []
+  var diagRtcTimestamps = []
+  var diagRing = []
+  // Closed vocabularies for /pwa/diag. External strings (signaling responses,
+  // URLs, getStats()) never reach the ring or the network verbatim.
+  var DIAG_EVENTS = {
+    'sw-auth-lost': true,
+    'sw-unreachable': true,
+    'sw-shell-updated': true,
+    'guard-blank': true,
+    'ui-mounted': true,
+    'boot-failed': true,
+    'boot': true,
+    'pageerror': true,
+    'rtc-connecting': true,
+    'rtc-direct': true,
+    'rtc-road-b': true,
+    'rtc-reconnecting': true,
+    'rtc-ice-config-fallback': true
+  }
+  var DIAG_DETAILS = {
+    'retry': true,
+    'interactive': true,
+    'entry': true,
+    'plugins': true,
+    'error': true,
+    'empty-post-mount': true,
+    'edge_outage': true,
+    'desktop_offline': true,
+    'entitlement_paused': true,
+    'boot': true,
+    'ice-restart': true,
+    'channel-open': true,
+    'ice-config-fallback': true,
+    'add-ice-candidate-error': true,
+    'sdp-offer-error': true,
+    'sdp-answer-error': true,
+    'signal-timeout': true,
+    'signal-network-error': true,
+    'signal-parse-error': true,
+    'signal-error': true,
+    'no-answer': true,
+    'dc-closed': true,
+    'dc-error': true,
+    'pc-init-error': true,
+    'pc-failed': true,
+    'pc-closed': true,
+    'ice-failed': true,
+    'ice-closed': true,
+    'ice-disconnected': true,
+    'ice-connect-timeout': true,
+    'heartbeat-timeout': true,
+    'ping-send-failed': true,
+    'direct-auth-rejected': true,
+    'ws-chunk-mismatch': true,
+    'missing-offer': true,
+    'invalid-offer': true,
+    'pc-init-failed': true,
+    'bridge-closed': true,
+    'revoked': true,
+    'device-revoked': true,
+    'session-closed': true,
+    'answer-timeout': true,
+    'visibility-hidden': true,
+    'visibility-resume': true,
+    'visibility-liveness-timeout': true,
+    'visibility-ping-failed': true,
+    'network-online': true,
+    'network-change': true,
+    'session-cap-reached': true,
+    'datachannel-unavailable': true,
+    'direct-unavailable': true,
+    'fallback': true,
+    'no-fetch': true,
+    'timeout': true,
+    'fetch-error': true,
+    'invalid-response': true,
+    'http-error': true,
+    'other': true
+  }
+  function hasOwn(obj, key) {
+    return Object.prototype.hasOwnProperty.call(obj, key)
+  }
+  function sanitizeDiagEvent(ev) {
+    var raw = String(ev || '')
+    return hasOwn(DIAG_EVENTS, raw) ? raw : 'other'
+  }
+  function sanitizeDiagDetail(detail) {
+    var raw = String(detail || '')
+    if (raw === '') return ''
+    if (hasOwn(DIAG_DETAILS, raw)) return raw
+    if (/^http-\d{3}$/.test(raw)) return raw
+    return 'other'
+  }
+  function sanitizeDiagMode(st, pwaObj) {
+    var raw = st && st.mode
+      ? String(st.mode)
+      : (pwaObj && pwaObj.connectionState && pwaObj.connectionState.mode ? String(pwaObj.connectionState.mode) : '')
+    return raw === 'direct' || raw === 'road-b' ? raw : 'unknown'
+  }
   var BOOT_FSM = {
     starting: { action: false },
     preparing: { action: false },
@@ -563,28 +666,43 @@
 
   function reportPwaDiag(ev, detail) {
     try {
+      var evStr = sanitizeDiagEvent(ev)
+      var detailStr = sanitizeDiagDetail(detail)
+      var now = Date.now()
+      var pwaObj = window.__DSH_PWA__
+      var st = pwaObj && typeof pwaObj.directStats === 'function' ? pwaObj.directStats() : null
+      var modeVal = sanitizeDiagMode(st, pwaObj)
+      if (diagRing.length >= DIAG_RING_LIMIT) diagRing.shift()
+      diagRing.push({ t: now, ev: evStr, detail: detailStr, mode: modeVal })
+
       var fetchFn = window && typeof window.fetch === 'function'
         ? window.fetch.bind(window)
         : (typeof fetch === 'function' ? fetch : null)
-      if (diagSent >= 25 || !fetchFn) return
-      diagSent += 1
+      if (!fetchFn) return
+
+      var isRtc = evStr.indexOf('rtc-') === 0
+      var bucket = isRtc ? diagRtcTimestamps : diagGeneralTimestamps
+      var limit = isRtc ? DIAG_RTC_MAX_PER_WINDOW : DIAG_MAX_PER_WINDOW
+      while (bucket.length > 0 && now - bucket[0] >= DIAG_WINDOW_MS) {
+        bucket.shift()
+      }
+      if (bucket.length >= limit) return
+      bucket.push(now)
+
       var root = typeof document.getElementById === 'function' ? document.getElementById('root') : null
       var home = typeof document.querySelector === 'function' ? document.querySelector('[data-mobile-nav="home"]') : null
       var txtRaw = root && typeof root.innerText === 'string'
         ? root.innerText
         : (document.body && typeof document.body.innerText === 'string' ? document.body.innerText : '')
-      var pwaObj = window.__DSH_PWA__
-      var st = pwaObj && typeof pwaObj.directStats === 'function' ? pwaObj.directStats() : null
-      var modeVal = st && st.mode ? String(st.mode) : (pwaObj && pwaObj.connectionState && pwaObj.connectionState.mode ? String(pwaObj.connectionState.mode) : '')
       fetchFn('/pwa/diag', {
         method: 'POST',
         credentials: 'same-origin',
         keepalive: true,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          ev: String(ev || '').slice(0, 40),
-          detail: String(detail || '').slice(0, 80),
-          mode: modeVal.slice(0, 16),
+          ev: evStr,
+          detail: detailStr,
+          mode: modeVal,
           rootCount: root ? root.childElementCount : -1,
           hasHome: Boolean(home),
           textLen: txtRaw.trim().length
@@ -593,6 +711,9 @@
     } catch (e) {}
   }
   window.__DSH_PWA__.diag = reportPwaDiag
+  window.__DSH_PWA__.diagHistory = function () {
+    return diagRing.slice()
+  }
 
   function isPostMountUiVisuallyBlank() {
     var home = typeof document.querySelector === 'function' ? document.querySelector('[data-mobile-nav="home"]') : null

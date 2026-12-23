@@ -314,6 +314,7 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
             ? 'env'
             : 'file',
         publicUrlFromEnv: config.publicUrl,
+        getUdpStunStats: () => udp.getStats(),
       },
       trustedProxies: config.trustedProxies,
       runtime: hub,

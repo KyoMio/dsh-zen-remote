@@ -183,7 +183,7 @@ test('apply order guard: registerSettingsPage, registerRemoteShareUi, registerRe
     'registerSettingsPage(ctx, SettingsSection)',
     'registerRemoteShareUi(ctx, RemoteHeaderIcon, RemoteShareMenuItem)',
     'registerRemoteStatusUi(ctx, RemoteStatusIcon, RemoteComposerBanner)',
-    'installRemoteSessionGuard(ctx)',
+    'installRemoteSessionGuard(ctx, CLIENT_ADAPTER_RULES)',
     'mountLegacyGatewayUpgradePrompt(ctx)',
   ]) {
     const at = source.indexOf(call)

@@ -1813,32 +1813,6 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
     grid-template-columns: minmax(0, 1fr);
   }
 }
-@media (max-height: 480px) and (orientation: landscape) {
-  [data-zen-remote="wizard-modal"][data-peer-flow="true"] {
-    padding: 6px;
-  }
-  [data-zen-remote="wizard-modal"] .zr-wizard-modalDialog[data-peer-flow="true"] {
-    max-height: calc(100dvh - 12px);
-  }
-  [data-zen-remote="wizard-modal"] [data-peer-flow="true"] .zr-wizard-modalHeader,
-  [data-zen-remote="wizard-modal"] [data-peer-flow="true"] .zr-wizard-stepper,
-  [data-zen-remote="wizard-modal"] [data-peer-flow="true"] .zr-wizard-modalBody,
-  [data-zen-remote="wizard-modal"] [data-peer-flow="true"] .zr-wizard-modalFooter {
-    padding: 6px 12px;
-  }
-  [data-zen-remote="wizard-modal"] [data-peer-flow="true"] .zr-wizard-peerCard {
-    padding: 8px 12px;
-  }
-  [data-zen-remote="wizard-modal"] [data-peer-flow="true"] .zr-wizard-peerSplitCard {
-    padding: 0;
-  }
-  [data-zen-remote="wizard-modal"] .zr-wizard-peerFull {
-    padding: 8px 12px;
-  }
-  [data-zen-remote="wizard-modal"] .zr-wizard-peerCard .zr-wizard-formStack {
-    gap: 6px;
-  }
-}
 @media (prefers-reduced-motion: reduce) {
   [data-zen-remote="wizard-modal"] .zr-wizard-peerSplit,
   [data-zen-remote="wizard-modal"] .zr-wizard-peerDivider,
@@ -2092,6 +2066,73 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
 @media (max-width: 560px) {
   [data-zen-remote="wizard-modal"] .zr-wizard-goalGrid {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 1023px) {
+  [data-zen-remote="wizard"] .zr-wizard-select,
+  [data-zen-remote="wizard-card"] .zr-wizard-select,
+  [data-zen-remote="wizard-modal"] .zr-wizard-select,
+  [data-zen-remote="wizard-modal"] .zr-wizard-advSelect {
+    font-size: max(16px, calc(1em * var(--dsh-pwa-font-scale, 1)));
+    height: auto;
+    min-height: 36px;
+  }
+}
+@media (max-width: 767px) {
+  [data-zen-remote="wizard-modal"],
+  [data-zen-remote="wizard-card"] {
+    box-sizing: border-box;
+    padding: 16px;
+    padding-top: calc(16px + var(--mnav-vvt, 0px));
+    padding-bottom: calc(16px + max(0px, calc(100dvh - var(--mnav-vvt, 0px) - var(--mnav-vvh, 100dvh))));
+  }
+  [data-zen-remote="wizard-modal"] .zr-wizard-modalDialog,
+  [data-zen-remote="wizard-card"] .zr-wizard-cardPanel {
+    box-sizing: border-box;
+    max-height: calc(var(--mnav-vvh, 100dvh) - 32px);
+  }
+  [data-zen-remote="wizard-modal"] .zr-wizard-modalDialog[data-peer-flow="true"] {
+    max-height: calc(var(--mnav-vvh, 100dvh) - 32px);
+  }
+}
+@media (max-height: 480px) and (orientation: landscape) {
+  [data-zen-remote="wizard-modal"][data-peer-flow="true"] {
+    padding: 6px;
+    padding-top: calc(6px + var(--mnav-vvt, 0px));
+    padding-bottom: calc(6px + max(0px, calc(100dvh - var(--mnav-vvt, 0px) - var(--mnav-vvh, 100dvh))));
+  }
+  [data-zen-remote="wizard-modal"] .zr-wizard-modalDialog[data-peer-flow="true"] {
+    max-height: calc(var(--mnav-vvh, 100dvh) - 12px);
+  }
+  [data-zen-remote="wizard-modal"] [data-peer-flow="true"] .zr-wizard-modalHeader,
+  [data-zen-remote="wizard-modal"] [data-peer-flow="true"] .zr-wizard-stepper,
+  [data-zen-remote="wizard-modal"] [data-peer-flow="true"] .zr-wizard-modalBody,
+  [data-zen-remote="wizard-modal"] [data-peer-flow="true"] .zr-wizard-modalFooter {
+    padding: 6px 12px;
+  }
+  [data-zen-remote="wizard-modal"] [data-peer-flow="true"] .zr-wizard-peerCard {
+    padding: 8px 12px;
+  }
+  [data-zen-remote="wizard-modal"] [data-peer-flow="true"] .zr-wizard-peerSplitCard {
+    padding: 0;
+  }
+  [data-zen-remote="wizard-modal"] .zr-wizard-peerFull {
+    padding: 8px 12px;
+  }
+  [data-zen-remote="wizard-modal"] .zr-wizard-peerCard .zr-wizard-formStack {
+    gap: 6px;
+  }
+}
+@media (max-width: 1023px) and (max-height: 480px) and (orientation: landscape) {
+  [data-zen-remote="wizard-modal"] {
+    box-sizing: border-box;
+    padding: 6px;
+    padding-top: calc(6px + var(--mnav-vvt, 0px));
+    padding-bottom: calc(6px + max(0px, calc(100dvh - var(--mnav-vvt, 0px) - var(--mnav-vvh, 100dvh))));
+  }
+  [data-zen-remote="wizard-modal"] .zr-wizard-modalDialog {
+    max-height: calc(var(--mnav-vvh, 100dvh) - 12px);
+    overflow-y: auto;
   }
 }
 `

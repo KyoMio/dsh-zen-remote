@@ -2811,7 +2811,7 @@ function directSignalHandler(req, res, client, device) {
           }
         })
       })
-      uReq.setTimeout(5000, function () { try { uReq.destroy(new Error('timeout')) } catch (e) {} })
+      uReq.setTimeout(10000, function () { try { uReq.destroy(new Error('timeout')) } catch (e) {} })
       uReq.on('error', function () { json(req, res, 502, { ok: false, reason: 'upstream-unreachable' }) })
       uReq.end(payload)
     }

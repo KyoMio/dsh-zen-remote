@@ -3,8 +3,11 @@ import { findComposerField } from '../compat/composer-input.ts'
 import { clientConfig, KEYBOARD_DEFAULTS, type KeyboardTuning } from '../client-config.ts'
 
 const PHONE_QUERY = '(max-width: 767px)'
+const VIEWPORT_VAR_QUERY = '(max-width: 1023px)'
 
 const LIFT_VAR = '--mnav-kb-lift'
+export const VISUAL_VIEWPORT_HEIGHT_VAR = '--mnav-vvh'
+export const VISUAL_VIEWPORT_TOP_VAR = '--mnav-vvt'
 
 /** Root attribute gating the transform rule. Present only while lifting:
  * a transform — even translateY(0) — makes the bar the containing block for
@@ -161,6 +164,10 @@ export function composerLift(
  * react, the composer therefore also gets {@link safetyPad} of clearance —
  * Android only, where the under-reporting happens.
  * See {@link composerLift} for how the three sources compose.
+ *
+ * The visual-viewport variables publish through 1023px so landscape phones
+ * wider than 767px still size and pan their modals; the composer lift stays
+ * phone-only.
  */
 export function installKeyboardAvoid(ctx: ClientContext): void {
   ctx.effect(() => {
@@ -168,10 +175,15 @@ export function installKeyboardAvoid(ctx: ClientContext): void {
     if (vv === null || vv === undefined) return () => {}
     const viewport = vv
     const narrow = window.matchMedia(PHONE_QUERY)
+    const viewportVars = window.matchMedia(VIEWPORT_VAR_QUERY)
     const root = document.documentElement
     let frame = 0
     let applied = 0
-    let attached = false
+    let appliedVvh = 0
+    let appliedVvt: number | null = null
+    let liftAttached = false
+    let varsAttached = false
+    let viewportListening = false
     let estimate = 0
     let probeTimer = 0
     let lastTouch = 0
@@ -198,7 +210,33 @@ export function installKeyboardAvoid(ctx: ClientContext): void {
      * never ran. Also matches descendants within contenteditable. */
     const composerField = (node: unknown): boolean => findComposerField(node, COMPOSER) !== null
 
-    const sync = (): void => {
+    const syncVars = (): void => {
+      const readable = viewport.scale <= MAX_SCALE
+        && Number.isFinite(viewport.height)
+        && viewport.height > 0
+      const nextVvh = readable ? Math.round(viewport.height) : 0
+      if (nextVvh !== appliedVvh) {
+        appliedVvh = nextVvh
+        if (nextVvh === 0) {
+          root.style.removeProperty(VISUAL_VIEWPORT_HEIGHT_VAR)
+        } else {
+          root.style.setProperty(VISUAL_VIEWPORT_HEIGHT_VAR, `${nextVvh}px`)
+        }
+      }
+      const nextVvt = readable && Number.isFinite(viewport.offsetTop)
+        ? Math.max(0, Math.round(viewport.offsetTop))
+        : null
+      if (nextVvt !== appliedVvt) {
+        appliedVvt = nextVvt
+        if (nextVvt === null) {
+          root.style.removeProperty(VISUAL_VIEWPORT_TOP_VAR)
+        } else {
+          root.style.setProperty(VISUAL_VIEWPORT_TOP_VAR, `${nextVvt}px`)
+        }
+      }
+    }
+
+    const syncLift = (): void => {
       const focused = composerField(document.activeElement)
       if (!focused) baseline = viewport.height
       const geometric = keyboardLift({
@@ -219,12 +257,20 @@ export function installKeyboardAvoid(ctx: ClientContext): void {
         root.setAttribute(LIFT_ATTR, '')
       }
     }
+    const sync = (): void => {
+      if (varsAttached) syncVars()
+      if (liftAttached) syncLift()
+    }
     const schedule = (): void => {
       if (frame !== 0) return
       frame = requestAnimationFrame(() => {
         frame = 0
         sync()
       })
+    }
+    const onViewportChange = (): void => {
+      if (varsAttached) syncVars()
+      if (liftAttached) schedule()
     }
 
     const stopProbe = (): void => {
@@ -312,29 +358,61 @@ export function installKeyboardAvoid(ctx: ClientContext): void {
       sync()
     }
 
-    const attach = (): void => {
-      if (attached) return
-      attached = true
-      viewport.addEventListener('resize', schedule)
-      viewport.addEventListener('scroll', schedule)
+    const refreshViewportListeners = (): void => {
+      const listening = varsAttached || liftAttached
+      if (listening === viewportListening) return
+      viewportListening = listening
+      if (listening) {
+        viewport.addEventListener('resize', onViewportChange)
+        viewport.addEventListener('scroll', onViewportChange)
+      } else {
+        viewport.removeEventListener('resize', onViewportChange)
+        viewport.removeEventListener('scroll', onViewportChange)
+      }
+    }
+    const cancelPendingFrame = (): void => {
+      if (varsAttached || liftAttached) return
+      if (frame !== 0) cancelAnimationFrame(frame)
+      frame = 0
+    }
+
+    const attachVars = (): void => {
+      if (varsAttached) return
+      varsAttached = true
+      refreshViewportListeners()
+      sync()
+    }
+    const detachVars = (): void => {
+      if (!varsAttached) return
+      varsAttached = false
+      refreshViewportListeners()
+      cancelPendingFrame()
+      appliedVvh = 0
+      appliedVvt = null
+      root.style.removeProperty(VISUAL_VIEWPORT_HEIGHT_VAR)
+      root.style.removeProperty(VISUAL_VIEWPORT_TOP_VAR)
+    }
+
+    const attachLift = (): void => {
+      if (liftAttached) return
+      liftAttached = true
       document.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true })
       document.addEventListener('touchmove', onTouchMove, { capture: true, passive: true })
       document.addEventListener('focusin', onFocusIn, true)
       document.addEventListener('focusout', onFocusOut, true)
+      refreshViewportListeners()
       sync()
     }
-    const detach = (): void => {
-      if (!attached) return
-      attached = false
-      viewport.removeEventListener('resize', schedule)
-      viewport.removeEventListener('scroll', schedule)
+    const detachLift = (): void => {
+      if (!liftAttached) return
+      liftAttached = false
       document.removeEventListener('pointerdown', onPointerDown, true)
       document.removeEventListener('touchmove', onTouchMove, true)
       document.removeEventListener('focusin', onFocusIn, true)
       document.removeEventListener('focusout', onFocusOut, true)
+      refreshViewportListeners()
       stopProbe()
-      if (frame !== 0) cancelAnimationFrame(frame)
-      frame = 0
+      cancelPendingFrame()
       applied = 0
       estimate = 0
       baseline = 0
@@ -342,12 +420,19 @@ export function installKeyboardAvoid(ctx: ClientContext): void {
       root.removeAttribute(LIFT_ATTR)
     }
 
-    if (narrow.matches) attach()
-    const onChange = (event: MediaQueryListEvent): void => (event.matches ? attach() : detach())
-    narrow.addEventListener('change', onChange)
+    if (viewportVars.matches) attachVars()
+    if (narrow.matches) attachLift()
+    const onVarsChange = (event: MediaQueryListEvent): void =>
+      (event.matches ? attachVars() : detachVars())
+    const onLiftChange = (event: MediaQueryListEvent): void =>
+      (event.matches ? attachLift() : detachLift())
+    viewportVars.addEventListener('change', onVarsChange)
+    narrow.addEventListener('change', onLiftChange)
     return () => {
-      narrow.removeEventListener('change', onChange)
-      detach()
+      viewportVars.removeEventListener('change', onVarsChange)
+      narrow.removeEventListener('change', onLiftChange)
+      detachLift()
+      detachVars()
     }
   }, 'dsh-mobile-nav: composer keyboard avoid')
 }

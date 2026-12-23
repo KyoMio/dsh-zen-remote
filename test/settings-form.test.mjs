@@ -40,7 +40,9 @@ import {
   readAdminBridgeRow,
   togglePluginConsent,
 } from '../src/client-data/plugin-bridge.ts'
-import { BRIDGE_STAMP_PLUGIN } from '../src/client-data/remote-status.ts'
+import { DSH_BETTER_SIDEBAR_RULE } from '../src/client/adapter-rules/dsh-better-sidebar.ts'
+
+const BRIDGE_STAMP_PLUGIN = DSH_BETTER_SIDEBAR_RULE.plugin
 
 const NOW = 1_700_000_000_000
 

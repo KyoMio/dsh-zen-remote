@@ -79,7 +79,7 @@
 | `src/client/mobile-workspace-list.ts` | 手机 PWA 工作区列表整形纯函数（本地/远程分组、标题与状态摘要、目录订阅判定） |
 | `src/client/styles/remote-workspace-sidebar.css.ts` | 桌面远程工作区侧栏样式（只锚定自有 `data-zr-*` 标记，不猜宿主 DOM 层数） |
 | `src/client/remote-fetch.ts` | 浏览器端通用 `window.fetch` 拦截器：虚拟 `zr~` 请求路径与 body id 改写，以及可插拔的请求拦截与本机面板注解规则引擎（零具体插件字面量，与 `Request.headers` 保留/大小写去重） |
-| `src/client/adapter-rules/better-sidebar-clues.ts` | `dsh-better-sidebar` 0.34+ 线索面规则插件（`BETTER_SIDEBAR_CLUES_RULE`）：声明远程会话下阻塞与本机面板注解的线索路径，由 `src/client/index.tsx` 按需装配进 `src/client/remote-fetch.ts` |
+| `src/client/adapter-rules/index.ts`、`src/client/adapter-rules/types.ts`、`src/client/adapter-rules/dsh-better-sidebar.ts` | 客户端可插拔适配器规则单门注册表（`CLIENT_ADAPTER_RULES`）、作者侧类型重导出与 `dsh-better-sidebar` 声明式规则模块（fetch 线索拦截、WebSocket 守卫、远程会话隐藏样式表与双语未桥接提示），仅由 `src/client/index.tsx` 装配 |
 | `src/peer/version-sync.ts` → `lib/peer/version-sync.js` | 零依赖纯逻辑双向版本同步判定（semver 比较、旧 `0.1.0` 网关推断、脱敏 `sanitizeConsoleOrigin`、`versionDismissKey`），供 `PeerEngine` 与 `/client/peer/status` 共享 |
 | `src/client-data/current-session.ts` + `src/client/current-session-report.ts` | 当前会话信号浏览器上报（T62）：拦截层读不到浏览器 localStorage，由浏览器端解析宿主选择存储、变化时 POST `client/current-session`；纯函数（解析 + 变化判定）与上报循环分居 |
 | `src/client-data/remote-group-expansion.ts` + `src/client/remote-group-expansion.ts` | 服务端分组展开记忆与恢复（T64）：宿主 retainAccountKeys 每次加载清掉 zr~ 分组记录，浏览器端镜像进自己存储、按记录（默认展开）点击行恢复；纯函数与 keeper 循环分居 |

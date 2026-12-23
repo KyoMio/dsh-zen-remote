@@ -297,8 +297,7 @@ test('PB-14 & MS-6: bridgedPlugins parsing, shouldStampBridgeAttribute, and shou
     parseRemoteStatusBody,
     shouldStampBridgeAttribute,
     shouldStampBridgeForSession,
-    BRIDGE_STAMP_ATTRIBUTE,
-    BRIDGE_STAMP_PLUGIN,
+    bridgeStampAttribute,
   } = await importStore()
   const now = 1_700_000_000_000
 
@@ -309,8 +308,29 @@ test('PB-14 & MS-6: bridgedPlugins parsing, shouldStampBridgeAttribute, and shou
   assert.deepEqual(parseRemoteStatusBody({ bridgedPlugins: { 0: 'dsh-better-sidebar' } }, now).bridgedPlugins, [])
   assert.deepEqual(parseRemoteStatusBody('garbage', now).bridgedPlugins, [])
 
-  assert.equal(BRIDGE_STAMP_PLUGIN, 'dsh-better-sidebar')
-  assert.equal(BRIDGE_STAMP_ATTRIBUTE, 'data-zr-bridge-dsh-better-sidebar')
+  assert.equal(bridgeStampAttribute('dsh-better-sidebar'), 'data-zr-bridge-dsh-better-sidebar')
+  assert.equal(bridgeStampAttribute('other-panel'), 'data-zr-bridge-other-panel')
+  // Scoped npm names are legal PLUGIN_PATTERN inputs but their `@` / `/` throw
+  // InvalidCharacterError in setAttribute. The escape form carries the raw name
+  // losslessly, so names the old dash folding merged stay distinct stamps.
+  const scopedStamp = bridgeStampAttribute('@scope/my-plugin')
+  assert.equal(scopedStamp, `data-zr-bridge--${Buffer.from('@scope/my-plugin', 'utf8').toString('hex')}`)
+  assert.match(scopedStamp, /^data-zr-bridge--[0-9a-f]+$/)
+  assert.notEqual(scopedStamp, bridgeStampAttribute('@scope-my-plugin'), 'the escaped form never collapses onto a plain name')
+  // Four names that all fell onto one attribute once. Plain names stay verbatim;
+  // every other shape takes the hex escape, so no two plugins can be bridged as
+  // one, and `dsh-better-sidebar` keeps the literal its stylesheet gates on.
+  const colliding = ['dsh-better-sidebar', '@dsh/better-sidebar', '@dsh-better/sidebar', 'dsh.better-sidebar']
+  const collisionStamps = colliding.map((plugin) => bridgeStampAttribute(plugin))
+  assert.equal(collisionStamps[0], 'data-zr-bridge-dsh-better-sidebar')
+  assert.equal(new Set(collisionStamps).size, colliding.length, `the four names must produce four distinct attributes, got ${JSON.stringify(collisionStamps)}`)
+  for (const [index, attr] of collisionStamps.entries()) {
+    assert.match(attr, /^data-zr-bridge-{1,2}[a-z0-9_-]+$/, 'every stamp is a legal html attribute name')
+    const hex = /^data-zr-bridge--([0-9a-f]+)$/.exec(attr)
+    if (hex !== null) {
+      assert.equal(Buffer.from(hex[1], 'hex').toString('utf8'), colliding[index], 'the escape form decodes back to the raw plugin name')
+    }
+  }
   assert.equal(shouldStampBridgeAttribute(['dsh-better-sidebar'], 'dsh-better-sidebar'), true)
   assert.equal(shouldStampBridgeAttribute(['other-panel'], 'dsh-better-sidebar'), false)
   assert.equal(shouldStampBridgeAttribute(undefined, 'dsh-better-sidebar'), false)
@@ -449,8 +469,10 @@ test('MS-6: switching remote A to remote B re-judges the bridge stamp without a 
     },
   }
   const { installRemoteSessionGuard } = await import('../src/client/effects/remote-session.ts')
-  const { BRIDGE_STAMP_ATTRIBUTE, getRemoteStatusStore } = await importStore()
-  installRemoteSessionGuard(ctx)
+  const { CLIENT_ADAPTER_RULES } = await import('../src/client/adapter-rules/index.ts')
+  const { bridgeStampAttribute, getRemoteStatusStore } = await importStore()
+  const sidebarStampAttr = bridgeStampAttribute('dsh-better-sidebar')
+  installRemoteSessionGuard(ctx, CLIENT_ADAPTER_RULES)
   const dispose = effects.get('dsh-zen-remote: bridge stamp')()
   t.after(() => {
     dispose()
@@ -460,15 +482,15 @@ test('MS-6: switching remote A to remote B re-judges the bridge stamp without a 
   })
 
   await getRemoteStatusStore().refresh()
-  assert.equal(attrs.get(BRIDGE_STAMP_ATTRIBUTE), '1')
+  assert.equal(attrs.get(sidebarStampAttr), '1')
 
   uiSession.current.value = { key: SESSION_B }
   for (const listener of currentListeners) listener()
-  assert.equal(attrs.has(BRIDGE_STAMP_ATTRIBUTE), false)
+  assert.equal(attrs.has(sidebarStampAttr), false)
 
   uiSession.current.value = { key: SESSION_A }
   for (const listener of currentListeners) listener()
-  assert.equal(attrs.get(BRIDGE_STAMP_ATTRIBUTE), '1')
+  assert.equal(attrs.get(sidebarStampAttr), '1')
 })
 
 test('T7 chat silence: RemoteStatusIcon and RemoteComposerBanner never alter state on gatewayOutdated/pluginOutdated', async () => {
