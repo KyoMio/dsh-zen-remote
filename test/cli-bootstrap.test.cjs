@@ -584,7 +584,7 @@ test('discoverCliSockets: 存活 socket 进 live；版本不匹配进 versionMis
     assert.equal(mismatched.versionMismatch[0].socketPath, fakePath)
     assert.equal(mismatched.versionMismatch[0].cliProtocolVersion, 999)
 
-    if (!IS_WIN) {
+    if (!IS_WIN && process.getuid?.() !== 0) {
       eacces = await startIpcServer(eaccesHome)
       fs.chmodSync(eacces.socketPath, 0o000)
       const denied = await ipcClient.discoverCliSockets({ dshHome: eaccesHome })
@@ -710,7 +710,7 @@ test('ensureDshRunning: 已有 socket 直接连通；多实例时优先选目标
   }
 })
 
-test('ensureDshRunning: socket EACCES 报跨用户错误并提示 sudo -E，不触发守护拉起', { skip: IS_WIN }, async () => {
+test('ensureDshRunning: socket EACCES 报跨用户错误并提示 sudo -E，不触发守护拉起', { skip: IS_WIN || process.getuid?.() === 0 }, async () => {
   const bootstrap = await import(BOOTSTRAP_URL)
   const home = makeHome('launch-eacces')
   let server

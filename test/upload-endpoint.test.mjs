@@ -525,12 +525,27 @@ test('upload endpoint integration: disk writes, caps, symlinks, and admission wa
   const trapWorkspace = await mkdtemp(join(tmpdir(), 'mnav-trap-'))
   t.after(() => rm(trapWorkspace, { recursive: true, force: true }))
   await mkdir(join(outside, 'loot'), { recursive: true })
-  await symlink(join(outside, 'loot'), join(trapWorkspace, UPLOAD_DIR))
-  getSession = (id) => (id === 'session-trap' ? { header: { cwd: trapWorkspace } } : undefined)
-  const trapped = await post('?session=session-trap&name=a.txt', 'x')
-  assert.equal(trapped.status, 400)
-  assert.equal(trapped.body.error.code, 'path-escape')
-  assert.deepEqual(await readdir(join(outside, 'loot')), [])
+  let trapLinked = true
+  try {
+    await symlink(
+      join(outside, 'loot'),
+      join(trapWorkspace, UPLOAD_DIR),
+      process.platform === 'win32' ? 'junction' : undefined,
+    )
+  } catch (err) {
+    if (process.platform === 'win32' && err?.code === 'EPERM') {
+      trapLinked = false
+    } else {
+      throw err
+    }
+  }
+  if (trapLinked) {
+    getSession = (id) => (id === 'session-trap' ? { header: { cwd: trapWorkspace } } : undefined)
+    const trapped = await post('?session=session-trap&name=a.txt', 'x')
+    assert.equal(trapped.status, 400)
+    assert.equal(trapped.body.error.code, 'path-escape')
+    assert.deepEqual(await readdir(join(outside, 'loot')), [])
+  }
 
   assert.equal(logged, 7)
   assert.deepEqual((await readdir(join(workspace, UPLOAD_DIR))).sort(), [
