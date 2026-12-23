@@ -5945,7 +5945,7 @@ describe('lan-endpoints-update 控制消息', () => {
     const { primaryPort, altPort } = gw.udp;
     udpProbe(s0, primaryPort, a, { networkId: net.id, nonce: 'bb01' });
     await udpRecv(s0);
-    udpProbe(s0, altPort, a, { networkId: net.id, nonce: 'bb02' });
+    udpProbe(s0, altPort, a, { networkId: net.id, nonce: 'bb01' });
     await udpRecv(s0);
     assert.equal(gw.natRecords.at(-1).natType, 'public');
     assert.equal(gw.natRecords.at(-1).reflexivePort, port0);
@@ -5957,7 +5957,7 @@ describe('lan-endpoints-update 控制消息', () => {
 
     udpProbe(s1, primaryPort, a, { networkId: net.id, nonce: 'bb03' });
     await udpRecv(s1);
-    udpProbe(s1, altPort, a, { networkId: net.id, nonce: 'bb04' });
+    udpProbe(s1, altPort, a, { networkId: net.id, nonce: 'bb03' });
     await udpRecv(s1);
     assert.equal(gw.natRecords.at(-1).natType, 'public', 'public host must remain public after port change');
     assert.equal(gw.natRecords.at(-1).reflexivePort, port1);
