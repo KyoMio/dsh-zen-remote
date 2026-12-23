@@ -2548,10 +2548,14 @@ html[data-theme='dark'] dialog.modal::backdrop {
   .device-table tr.device-row,
   .admin-table tbody tr {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-columns: 1fr auto;
     gap: 6px 12px;
     padding: 14px 16px;
     border-bottom: 1px solid var(--line);
+  }
+
+  .device-table tr.device-row {
+    grid-template-columns: minmax(0, 1fr) auto;
   }
 
   .device-table td {
@@ -2602,8 +2606,6 @@ html[data-theme='dark'] dialog.modal::backdrop {
   .admin-table td.admin-cell-user {
     grid-column: 1;
     grid-row: 1;
-    min-width: 0;
-    overflow-wrap: anywhere;
   }
 
   .admin-table td.admin-cell-online {
