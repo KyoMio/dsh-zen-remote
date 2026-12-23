@@ -418,9 +418,9 @@ test('syncViaGatewayMenuItems keeps disabled sidebar/float rows visible while hi
 test('remote file action ready state uses business accent tokens and hover is gated on hover-capable pointers', () => {
   const readyRule = /html\[data-zr-remote-session="1"\] \.zr-download-action\[data-phase="ready"\],\s*html\[data-zr-via-gateway="1"\] \.zr-download-action\[data-phase="ready"\] \{([^}]*)\}/.exec(sheet)
   assert.ok(readyRule, 'ready-state rule is missing')
-  assert.match(readyRule[1], /color:\s*var\(--dsw-alias-state-business-primary, #4f6ef7\);/)
-  assert.match(readyRule[1], /background:\s*color-mix\(in srgb, var\(--dsw-alias-state-business-primary, #4f6ef7\) 10%, transparent\);/)
-  assert.match(readyRule[1], /border-color:\s*color-mix\(in srgb, var\(--dsw-alias-state-business-primary, #4f6ef7\) 40%, transparent\);/)
+  assert.match(readyRule[1], /color:\s*var\(--dsw-alias-state-business-primary, var\(--zr-accent, #2f55c6\)\);/)
+  assert.match(readyRule[1], /background:\s*color-mix\(in srgb, var\(--dsw-alias-state-business-primary, var\(--zr-accent, #2f55c6\)\) 10%, transparent\);/)
+  assert.match(readyRule[1], /border-color:\s*color-mix\(in srgb, var\(--dsw-alias-state-business-primary, var\(--zr-accent, #2f55c6\)\) 40%, transparent\);/)
   assert.match(readyRule[1], /font-weight:\s*500;/)
 
   const hoverStart = sheet.indexOf('@media (hover: hover) {')

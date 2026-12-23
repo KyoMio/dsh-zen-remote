@@ -947,10 +947,10 @@ export const WIZARD_CSS = `
   color: var(--zr-success-fg);
 }
 [data-zen-remote="wizard"] .zr-wizard-deviceBadge[data-tone="warn"] {
-  color: var(--dsw-alias-state-warning-primary, #b8860b);
+  color: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));
 }
 [data-zen-remote="wizard"] .zr-wizard-deviceBadge[data-tone="invalid"] {
-  color: var(--dsw-alias-state-error-primary, #d5304f);
+  color: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
 }
 [data-zen-remote="wizard"] .zr-wizard-deviceActions {
   display: flex;
@@ -2012,8 +2012,9 @@ body[data-ds-dark-theme] [data-zen-remote="wizard"] .zr-wizard-versionPill {
   color: var(--dsw-alias-label-secondary);
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-goalBadge[data-tone="primary"] {
-  background: rgba(79, 110, 247, 0.14);
-  color: var(--dsw-alias-state-business-primary, #4f6ef7);
+  background: rgba(47, 85, 198, 0.14);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, var(--zr-accent, #2f55c6)) 14%, transparent);
+  color: color-mix(in srgb, var(--dsw-alias-state-business-primary, var(--zr-accent, #2f55c6)) 68%, var(--dsw-alias-label-primary, var(--zr-label-primary, #111827)));
 }
 [data-zen-remote="wizard-modal"] .zr-wizard-advancedDetails {
   border: 1px solid var(--dsw-alias-border-l2);
