@@ -516,6 +516,8 @@ async function handleGetRuntime(ctx: RouteContext): Promise<void> {
       })
     : undefined;
 
+  const udpStunStats = meta?.getUdpStunStats?.();
+
   sendOk(ctx.res, {
     listenPort,
     udpPort,
@@ -530,6 +532,7 @@ async function handleGetRuntime(ctx: RouteContext): Promise<void> {
     totalLiveRelayKbps,
     cumulativeRelayBytes,
     securityWarnings,
+    ...(udpStunStats !== undefined ? { udpStunStats } : {}),
     ...(pwaTunnel !== undefined ? { pwaTunnel } : {}),
     update: ctx.update !== undefined
       ? ctx.update.getRuntimeSummary(ext.autoUpdateEnabled)

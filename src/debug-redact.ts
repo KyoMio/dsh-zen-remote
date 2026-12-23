@@ -208,6 +208,31 @@ const WINDOWS_PATH = /(?<!\w)([A-Za-z]:[\\/](?:[^\\/:*?"<>|\r\n]+[\\/])*)([^\\/:
  * (`~/work/x.txt`) is never re-matched. */
 const UNIX_PATH = /(?<![\w:/.\\~])(\/(?:[^/\s]+\/)*)([^/\s]+)/gu
 
+/** ICE candidate lines (with or without the SDP `a=` attribute prefix) and
+ * their bare form: everything after `candidate:` describes the transport
+ * address and fingerprints, so the whole run folds to one placeholder. */
+const ICE_CANDIDATE = /(?:a=)?candidate:\S+\s+\d+\s+(?:udp|tcp)\b[^\r\n]*/giu
+
+/** SDP/ICE credentials: `a=ice-ufrag:…`, `ice-pwd=…`, `"ice-pwd":"…"`. The
+ * value often fits under the token-run threshold, so it needs its own pass. */
+const ICE_CREDENTIAL = /(\b(?:a=)?ice-(?:ufrag|pwd)["']?\s*[:=]\s*["']?)[^\s"',;]+/giu
+
+const IPV6_BRACKET = /\[(?:(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4})*)?::(?:(?:[0-9A-Fa-f]{1,4}:)*(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4})*)?)\](?::\d{1,5})?/gu
+
+const IPV6_MAPPED_IPV4 = /(?<![0-9A-Fa-f])::ffff:(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?!\d|\.\d)/giu
+
+const IPV6_BARE = /(?<![0-9A-Fa-f])(?:(?:[0-9A-Fa-f]{1,4}:)+:(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4})*)?|::[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4})*|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4})(?![0-9A-Fa-f:])/gu
+
+const IPV4 = /(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?!\d|\.\d)/gu
+
+function redactAddressRun(match: string): string {
+  const portAt = match.lastIndexOf(':')
+  if (portAt === -1) return '<ip>'
+  const port = match.slice(portAt)
+  // Bracketed IPv6 carries its port after `]`; bare IPv4 after the octets.
+  return `<ip>${/^:\d{1,5}$/u.test(port) ? port : ''}`
+}
+
 export function redactText(text: string, context: { home?: string }): string {
   if (typeof text !== 'string' || text === '') return text
   const urls: string[] = []
@@ -241,6 +266,15 @@ export function redactText(text: string, context: { home?: string }): string {
   out = out.replace(UNC_ROOT, () => '<路径>')
   out = out.replace(WINDOWS_PATH, (_match: string, _prefix: string, leaf: string) => `<路径:${leaf}>`)
   out = out.replace(UNIX_PATH, (_match: string, _prefix: string, leaf: string) => `<路径:${leaf}>`)
+  out = out.replace(ICE_CANDIDATE, () => '<ice-candidate>')
+  out = out.replace(ICE_CREDENTIAL, (_match: string, prefix: string) => `${prefix}<token>`)
+  out = out.replace(IPV6_BRACKET, (match: string) => {
+    const close = match.indexOf(']')
+    return `<ip>${match.slice(close + 1)}`
+  })
+  out = out.replace(IPV6_MAPPED_IPV4, (match: string) => redactAddressRun(match))
+  out = out.replace(IPV6_BARE, () => '<ip>')
+  out = out.replace(IPV4, (match: string) => redactAddressRun(match))
   return out.replace(URL_SENTINEL, (_match: string, index: string) => degradeUrl(urls[Number(index)] ?? ''))
 }
 

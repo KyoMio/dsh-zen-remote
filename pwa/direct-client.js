@@ -25,14 +25,19 @@
   var iceDisconnectTimer = null
   var hiddenReleaseTimer = null
   var resumeProbeTimer = null
+  var networkChangeTimer = null
+  var stableDirectTimer = null
   var hiddenAt = 0
   var restartAttempt = 0
   var connecting = false
   var connectToken = 0
+  var directDisabled = false
   var HEARTBEAT_INTERVAL_MS = 500
   var HEARTBEAT_TIMEOUT_MS = 4500
   var HIDDEN_RELEASE_MS = 5000
   var RESUME_PROBE_TIMEOUT_MS = 2500
+  var NETWORK_CHANGE_DEBOUNCE_MS = 300
+  var STABLE_DIRECT_MS = 15000
 
   var stats = {
     state: 'idle',
@@ -41,19 +46,174 @@
     roadBRequests: 0,
     fallbacks: 0,
     iceRestarts: 0,
-    rttMs: null
+    rttMs: null,
+    selectedCandidatePairType: null,
+    localCandidateType: null,
+    remoteCandidateType: null,
+    addIceCandidateErrors: 0,
+    iceConfigFallbacks: 0,
+    lastFailureReason: null,
+    failureCounts: {}
+  }
+
+  var MAX_FAILURE_REASON_CHARS = 48
+  var MAX_FAILURE_REASON_KEYS = 16
+
+  // Closed vocabulary for failureCounts. Anything a server, network, or
+  // getStats() returns that is not listed here folds into 'other'.
+  var FAILURE_REASONS = {
+    'ice-config-fallback': true,
+    'add-ice-candidate-error': true,
+    'sdp-offer-error': true,
+    'sdp-answer-error': true,
+    'signal-timeout': true,
+    'signal-network-error': true,
+    'signal-parse-error': true,
+    'signal-error': true,
+    'no-answer': true,
+    'dc-closed': true,
+    'dc-error': true,
+    'pc-init-error': true,
+    'pc-failed': true,
+    'pc-closed': true,
+    'ice-failed': true,
+    'ice-closed': true,
+    'ice-disconnected': true,
+    'ice-connect-timeout': true,
+    'heartbeat-timeout': true,
+    'ping-send-failed': true,
+    'direct-auth-rejected': true,
+    'ws-chunk-mismatch': true,
+    'missing-offer': true,
+    'invalid-offer': true,
+    'pc-init-failed': true,
+    'bridge-closed': true,
+    'revoked': true,
+    'device-revoked': true,
+    'session-closed': true,
+    'answer-timeout': true
+  }
+
+  // Expected lifecycle transitions: they move the connection but are not
+  // failures and never enter failureCounts.
+  var LIFECYCLE_REASONS = {
+    'visibility-hidden': true,
+    'visibility-resume': true,
+    'visibility-liveness-timeout': true,
+    'visibility-ping-failed': true,
+    'network-online': true,
+    'network-change': true,
+    'session-cap-reached': true,
+    'datachannel-unavailable': true,
+    'direct-unavailable': true
+  }
+
+  var CANDIDATE_TYPES = { host: true, srflx: true, prflx: true, relay: true }
+  var PHASE_HINTS = { 'boot': true, 'ice-restart': true, 'channel-open': true }
+
+  function hasOwn(obj, key) {
+    return Object.prototype.hasOwnProperty.call(obj, key)
+  }
+
+  function normalizeCandidateType(raw) {
+    var value = typeof raw === 'string' ? raw.toLowerCase() : ''
+    return hasOwn(CANDIDATE_TYPES, value) ? value : 'unknown'
+  }
+
+  function sanitizeDiagReason(reason) {
+    var raw = String(reason || '')
+    if (raw === '') return ''
+    if (hasOwn(FAILURE_REASONS, raw) || hasOwn(LIFECYCLE_REASONS, raw) || hasOwn(PHASE_HINTS, raw)) return raw
+    return 'other'
+  }
+
+  function sanitizeIceDiagReason(subReason) {
+    var raw = String(subReason || '')
+    if (raw === 'no-fetch' || raw === 'timeout' || raw === 'fetch-error'
+      || raw === 'invalid-response' || raw === 'http-error' || raw === 'fallback') return raw
+    if (/^http-\d{3}$/.test(raw)) return raw
+    return 'other'
+  }
+
+  function recordFailure(reason) {
+    var raw = String(reason || '')
+    if (raw === '' || hasOwn(LIFECYCLE_REASONS, raw)) return
+    var key = hasOwn(FAILURE_REASONS, raw) ? raw : 'other'
+    if (key.length > MAX_FAILURE_REASON_CHARS) key = 'other'
+    if (!Object.prototype.hasOwnProperty.call(stats.failureCounts, key)) {
+      // One slot is always reserved for 'other'.
+      var named = 0
+      for (var name in stats.failureCounts) {
+        if (Object.prototype.hasOwnProperty.call(stats.failureCounts, name) && name !== 'other') named += 1
+      }
+      if (key !== 'other' && named >= MAX_FAILURE_REASON_KEYS - 1) key = 'other'
+    }
+    stats.lastFailureReason = key
+    stats.failureCounts[key] = (stats.failureCounts[key] || 0) + 1
+  }
+
+  function inspectSelectedCandidatePair(peer) {
+    if (!peer || typeof peer.getStats !== 'function') return
+    try {
+      Promise.resolve(peer.getStats()).then(function (report) {
+        if (pc !== peer || !report || typeof report.forEach !== 'function') return
+        var selectedPair = null
+        var transportSelectedId = null
+        var localById = {}
+        var remoteById = {}
+        var pairs = []
+        report.forEach(function (entry) {
+          if (!entry || typeof entry !== 'object') return
+          if (entry.type === 'transport' && entry.selectedCandidatePairId) {
+            transportSelectedId = entry.selectedCandidatePairId
+          } else if (entry.type === 'candidate-pair') {
+            pairs.push(entry)
+          } else if (entry.type === 'local-candidate' && entry.id) {
+            localById[entry.id] = entry
+          } else if (entry.type === 'remote-candidate' && entry.id) {
+            remoteById[entry.id] = entry
+          }
+        })
+        for (var i = 0; i < pairs.length; i++) {
+          var p = pairs[i]
+          if (transportSelectedId && p.id === transportSelectedId) { selectedPair = p; break }
+          if (p.selected === true || (p.nominated === true && p.state === 'succeeded')) {
+            selectedPair = p
+            if (p.selected === true) break
+          }
+        }
+        if (!selectedPair) {
+          for (var j = 0; j < pairs.length; j++) {
+            if (pairs[j].state === 'succeeded') { selectedPair = pairs[j]; break }
+          }
+        }
+        if (!selectedPair) return
+        var localCand = selectedPair.localCandidateId ? localById[selectedPair.localCandidateId] : null
+        var remoteCand = selectedPair.remoteCandidateId ? remoteById[selectedPair.remoteCandidateId] : null
+        var localType = localCand ? normalizeCandidateType(localCand.candidateType) : null
+        var remoteType = remoteCand ? normalizeCandidateType(remoteCand.candidateType) : null
+        stats.localCandidateType = localType
+        stats.remoteCandidateType = remoteType
+        if (localType && remoteType) {
+          stats.selectedCandidatePairType = localType + '/' + remoteType
+        } else if (localType || remoteType) {
+          stats.selectedCandidatePairType = localType || remoteType
+        }
+      }).catch(function () {})
+    } catch (e) {}
   }
 
   function emitConnectionState(phase, reason) {
+    var safeReason = sanitizeDiagReason(reason)
     var detail = {
       phase: phase,
       mode: mode,
-      reason: reason || '',
+      reason: safeReason,
       updatedAt: Date.now()
     }
     pwa.connectionState = detail
     if (typeof pwa.diag === 'function') {
-      pwa.diag('rtc-' + phase, reason || '')
+      pwa.diag('rtc-' + phase, safeReason)
     }
     if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
       try {
@@ -68,7 +228,11 @@
   }
 
   pwa.directStats = function () {
-    return Object.assign({}, stats, { state: dc ? dc.readyState : (pc ? pc.iceConnectionState : 'idle'), mode: mode })
+    return Object.assign({}, stats, {
+      failureCounts: Object.assign({}, stats.failureCounts),
+      state: dc ? dc.readyState : (pc ? pc.iceConnectionState : 'idle'),
+      mode: mode
+    })
   }
 
   function b64ToBytes(b64) {
@@ -88,11 +252,16 @@
     connectToken += 1
     clearIceTimers()
     if (resumeProbeTimer) { clearTimeout(resumeProbeTimer); resumeProbeTimer = null }
+    if (stableDirectTimer) { clearTimeout(stableDirectTimer); stableDirectTimer = null }
     if (hiddenReleaseTimer) { clearTimeout(hiddenReleaseTimer); hiddenReleaseTimer = null }
     connecting = false
+    if (reason) recordFailure(reason)
     if (mode === 'direct') stats.fallbacks += 1
     mode = 'road-b'
     stats.mode = 'road-b'
+    stats.localCandidateType = null
+    stats.remoteCandidateType = null
+    stats.selectedCandidatePairType = null
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null }
     pendingHttp.forEach(function (entry) {
       if (entry.started) {
@@ -117,9 +286,9 @@
   }
 
   function scheduleIceRestart(immediate) {
-    if (restartTimer || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return
+    if (directDisabled || restartTimer || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return
     var delay = immediate === true ? 0 : Math.min(30000, 1000 * Math.pow(2, Math.min(4, restartAttempt)))
-    restartAttempt += 1
+    if (immediate !== true) restartAttempt += 1
     stats.iceRestarts += 1
     restartTimer = setTimeout(function () {
       restartTimer = null
@@ -392,54 +561,82 @@
     return stuns.map(function (url) { return { urls: url } })
   }
 
-  function loadIceConfig(callback) {
+  function loadIceConfig(token, callback) {
     var fallbackStuns = sanitizeStunList(pwa.hosted.stunServers)
     var settled = false
     var timer = null
+    var isStale = function () {
+      return !connecting || token !== connectToken
+    }
     var finish = function (iceServers, stuns) {
       if (settled) return
       settled = true
       if (timer) { clearTimeout(timer); timer = null }
       callback(iceServers, stuns)
     }
-    var fallback = function () {
+    var fallback = function (subReason) {
+      if (settled) return
+      if (isStale()) {
+        settled = true
+        if (timer) { clearTimeout(timer); timer = null }
+        return
+      }
+      stats.iceConfigFallbacks += 1
+      recordFailure('ice-config-fallback')
+      if (typeof pwa.diag === 'function') {
+        pwa.diag('rtc-ice-config-fallback', sanitizeIceDiagReason(subReason || 'fallback'))
+      }
       finish(stunListToIceServers(fallbackStuns), fallbackStuns)
     }
-    if (typeof NativeFetch !== 'function') { fallback(); return }
+    if (typeof NativeFetch !== 'function') { fallback('no-fetch'); return }
     var ctrl = typeof AbortController === 'function' ? new AbortController() : null
     timer = setTimeout(function () {
+      if (isStale()) {
+        settled = true
+        timer = null
+        if (ctrl) { try { ctrl.abort() } catch (e) {} }
+        return
+      }
       if (ctrl) { try { ctrl.abort() } catch (e) {} }
-      fallback()
+      fallback('timeout')
     }, 3000)
     var init = { method: 'GET', headers: { 'Accept': 'application/json' } }
     if (ctrl) init.signal = ctrl.signal
     var request
     try { request = NativeFetch('/pwa/direct/ice', init) } catch (e) {
-      fallback()
+      fallback('fetch-error')
       return
     }
     Promise.resolve(request).then(function (res) {
-      if (!res || !res.ok) throw new Error('ice-status')
+      if (!res || !res.ok) {
+        var statusErr = new Error('ice-status')
+        statusErr.iceFallbackReason = res && typeof res.status === 'number' ? 'http-' + res.status : 'http-error'
+        throw statusErr
+      }
       return res.json()
     }).then(function (data) {
-      if (!data || data.ok === false) { fallback(); return }
+      if (!data || data.ok === false) { fallback('invalid-response'); return }
       var ice = sanitizeIceServers(data.iceServers)
       var stuns = sanitizeStunList(data.stunServers)
       if (stuns.length === 0) stuns = fallbackStuns
       if (ice.length === 0) ice = stunListToIceServers(stuns)
       finish(ice, stuns)
-    }).catch(function () {
-      fallback()
+    }).catch(function (err) {
+      var reason = err && err.iceFallbackReason ? err.iceFallbackReason : (err && err.name === 'AbortError' ? 'timeout' : 'fetch-error')
+      fallback(reason)
     })
   }
 
   function connectDirect() {
-    if (connecting) return
+    if (directDisabled || connecting) return
     connecting = true
     var token = ++connectToken
+    stats.localCandidateType = null
+    stats.remoteCandidateType = null
+    stats.selectedCandidatePairType = null
     clearIceTimers()
     emitConnectionState(restartAttempt > 0 ? 'reconnecting' : 'connecting', restartAttempt > 0 ? 'ice-restart' : 'boot')
-    loadIceConfig(function (iceServers, stuns) {
+    loadIceConfig(token, function (iceServers, stuns) {
       if (!connecting || token !== connectToken) return
       startDirectPeer(iceServers, stuns)
     })
@@ -465,18 +662,33 @@
       clearIceTimers()
       mode = 'direct'
       stats.mode = 'direct'
-      restartAttempt = 0
+      if (stableDirectTimer) { clearTimeout(stableDirectTimer); stableDirectTimer = null }
+      stableDirectTimer = setTimeout(function () {
+        stableDirectTimer = null
+        if (mode === 'direct' && dc === channel && channel.readyState === 'open') {
+          restartAttempt = 0
+        }
+      }, STABLE_DIRECT_MS)
       emitConnectionState('direct', 'channel-open')
+      inspectSelectedCandidatePair(peer)
       startWatchdog()
     }
     channel.onclose = function () { if (dc === channel) fallbackToRoadB('dc-closed', true) }
     channel.onerror = function () { if (dc === channel) fallbackToRoadB('dc-error', true) }
     channel.onmessage = function (ev) { if (dc === channel) onDcMessage(ev) }
+    peer.onconnectionstatechange = function () {
+      if (pc !== peer) return
+      var st = peer.connectionState
+      if (st === 'failed' || st === 'closed') {
+        fallbackToRoadB('pc-' + st, true)
+      }
+    }
     peer.oniceconnectionstatechange = function () {
       if (pc !== peer) return
       var st = peer.iceConnectionState
       if (st === 'connected' || st === 'completed') {
         if (iceDisconnectTimer) { clearTimeout(iceDisconnectTimer); iceDisconnectTimer = null }
+        inspectSelectedCandidatePair(peer)
         return
       }
       if (st === 'failed' || st === 'closed') {
@@ -533,9 +745,20 @@
       }
       return
     }
-    Promise.resolve(offerPromise).then(function (offer) {
+    function tagDirectError(reason, err) {
+      var wrapped = err instanceof Error ? err : new Error(String(err || reason))
+      if (!wrapped.directReason) wrapped.directReason = reason
+      return wrapped
+    }
+
+    var signalTimedOut = false
+    Promise.resolve(offerPromise).catch(function (err) {
+      throw tagDirectError('sdp-offer-error', err)
+    }).then(function (offer) {
       if (pc !== peer) return
-      return peer.setLocalDescription(offer).then(function () {
+      return Promise.resolve(peer.setLocalDescription(offer)).catch(function (err) {
+        throw tagDirectError('sdp-offer-error', err)
+      }).then(function () {
         if (peer.iceGatheringState === 'complete') return
         return new Promise(function (resolve) {
           var gatherDone = false
@@ -560,9 +783,12 @@
           }
         })
       }).then(function () {
-        if (pc !== peer) return
+        if (pc !== peer) return null
         var signalCtrl = typeof AbortController === 'function' ? new AbortController() : null
-        var signalTimer = signalCtrl ? setTimeout(function () { try { signalCtrl.abort() } catch (e) {} }, 8000) : null
+        var signalTimer = signalCtrl ? setTimeout(function () {
+          signalTimedOut = true
+          try { signalCtrl.abort() } catch (e) {}
+        }, 8000) : null
         var signalBody = {
           offerSdp: peer.localDescription ? peer.localDescription.sdp : offer.sdp,
           offerType: 'offer',
@@ -570,31 +796,63 @@
           stunServers: stuns,
           sessionId: sessionId
         }
-        return NativeFetch('/pwa/direct/signal', Object.assign({
+        return Promise.resolve(NativeFetch('/pwa/direct/signal', Object.assign({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(signalBody)
-        }, signalCtrl ? { signal: signalCtrl.signal } : {})).finally(function () {
-          if (signalTimer) clearTimeout(signalTimer)
+        }, signalCtrl ? { signal: signalCtrl.signal } : {}))).catch(function (err) {
+          var reason = (signalTimedOut || (err && err.name === 'AbortError')) ? 'signal-timeout' : 'signal-network-error'
+          throw tagDirectError(reason, err)
+        }).then(function (res) {
+          if (pc !== peer) return null
+          var status = res ? res.status : 0
+          var ok = Boolean(res && res.ok)
+          return Promise.resolve(res && typeof res.json === 'function' ? res.json() : null)
+            .catch(function (err) {
+              if (signalTimedOut || (err && err.name === 'AbortError')) {
+                throw tagDirectError('signal-timeout', err)
+              }
+              if (ok) throw tagDirectError('signal-parse-error', err)
+              return null
+            })
+            .then(function (body) { return { ok: ok, status: status, body: body } })
+        }).finally(function () {
+          if (signalTimer) { clearTimeout(signalTimer); signalTimer = null }
         })
       })
-    }).then(function (res) {
-      if (pc !== peer) return
-      if (!res.ok) throw new Error('signal-' + res.status)
-      return res.json()
-    }).then(function (ans) {
-      if (pc !== peer) return
+    }).then(function (result) {
+      if (pc !== peer || !result) return null
       connecting = false
+      var ans = result.body
+      var reason = ans && typeof ans.reason === 'string' ? ans.reason : ''
+      var disabledReason = explicitDirectDisabledReason(ans)
+      if (disabledReason) {
+        directDisabled = true
+        if (restartTimer) { clearTimeout(restartTimer); restartTimer = null }
+        fallbackToRoadB(disabledReason, false)
+        return null
+      }
+      if (!result.ok) {
+        fallbackToRoadB(reason || ('signal-' + result.status), true)
+        return null
+      }
       if (!ans || !ans.ok || !ans.answerSdp) {
-        fallbackToRoadB('no-answer', true)
+        fallbackToRoadB(reason || 'no-answer', true)
         return null
       }
       sessionId = ans.sessionId || sessionId
-      return peer.setRemoteDescription({ type: ans.answerType || 'answer', sdp: ans.answerSdp }).then(function () {
+      return Promise.resolve(peer.setRemoteDescription({ type: ans.answerType || 'answer', sdp: ans.answerSdp })).catch(function (err) {
+        throw tagDirectError('sdp-answer-error', err)
+      }).then(function () {
         if (pc !== peer) return
         if (Array.isArray(ans.candidates)) {
           ans.candidates.forEach(function (c) {
-            if (c && c.candidate) peer.addIceCandidate({ candidate: c.candidate, sdpMid: c.mid || '0' }).catch(function () {})
+            if (c && c.candidate) {
+              Promise.resolve(peer.addIceCandidate({ candidate: c.candidate, sdpMid: c.mid || '0' })).catch(function () {
+                stats.addIceCandidateErrors += 1
+                recordFailure('add-ice-candidate-error')
+              })
+            }
           })
         }
         if (pc === peer && dc === channel && channel.readyState !== 'open' && !iceConnectTimer) {
@@ -606,9 +864,12 @@
           }, 8000)
         }
       })
-    }).catch(function () {
+    }).catch(function (err) {
       if (pc !== peer) return
-      fallbackToRoadB('signal-error', true)
+      var reason = err && typeof err.directReason === 'string'
+        ? err.directReason
+        : (err && err.name === 'AbortError' ? 'signal-timeout' : 'signal-error')
+      fallbackToRoadB(reason, true)
     })
   }
 
@@ -816,10 +1077,9 @@
 
   function probeDirectOnResume() {
     if (mode !== 'direct' || !dc || dc.readyState !== 'open') return false
-    if (resumeProbeTimer) { clearTimeout(resumeProbeTimer); resumeProbeTimer = null }
+    if (resumeProbeTimer) return true
     if (iceDisconnectTimer) { clearTimeout(iceDisconnectTimer); iceDisconnectTimer = null }
     var channel = dc
-    lastPongAt = Date.now()
     resumeProbeTimer = setTimeout(function () {
       resumeProbeTimer = null
       if (mode !== 'direct' || dc !== channel) return
@@ -832,6 +1092,63 @@
       return true
     }
     return true
+  }
+
+  function explicitDirectDisabledReason(body) {
+    if (!body || typeof body !== 'object') return ''
+    var candidates = [body.reason, body.error, body.code]
+    for (var i = 0; i < candidates.length; i += 1) {
+      if (candidates[i] === 'datachannel-unavailable' || candidates[i] === 'direct-unavailable') {
+        return candidates[i]
+      }
+    }
+    return ''
+  }
+
+  function isHealthyDirectSession() {
+    if (mode !== 'direct' || !pc || !dc || dc.readyState !== 'open') return false
+    var connectionState = pc.connectionState
+    if (connectionState === 'failed' || connectionState === 'closed' || connectionState === 'disconnected') return false
+    var iceState = pc.iceConnectionState
+    if (iceState === 'failed' || iceState === 'closed' || iceState === 'disconnected') return false
+    return true
+  }
+
+  function isHandshakeInFlight() {
+    if (connecting) return true
+    return mode !== 'direct' && pc !== null && dc !== null && dc.readyState !== 'open'
+  }
+
+  function triggerForegroundRecovery(reason) {
+    if (directDisabled) return
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    restartAttempt = 0
+    if (restartTimer) { clearTimeout(restartTimer); restartTimer = null }
+    fallbackToRoadB(reason, true, true)
+  }
+
+  function triggerNetworkRecovery(reason) {
+    if (directDisabled) return
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    if (isHandshakeInFlight()) return
+    if (isHealthyDirectSession()) {
+      probeDirectOnResume()
+      return
+    }
+    restartAttempt = 0
+    if (restartTimer) { clearTimeout(restartTimer); restartTimer = null }
+    fallbackToRoadB(reason, true, true)
+  }
+
+  function triggerNetworkChangeRecovery() {
+    if (directDisabled) return
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+    if (isHandshakeInFlight()) return
+    if (networkChangeTimer) clearTimeout(networkChangeTimer)
+    networkChangeTimer = setTimeout(function () {
+      networkChangeTimer = null
+      triggerNetworkRecovery('network-change')
+    }, NETWORK_CHANGE_DEBOUNCE_MS)
   }
 
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
@@ -857,16 +1174,34 @@
         var hiddenDuration = hiddenAt > 0 ? Date.now() - hiddenAt : 0
         hiddenAt = 0
         if (hiddenReleaseTimer) { clearTimeout(hiddenReleaseTimer); hiddenReleaseTimer = null }
+        if (directDisabled) return
         if (mode === 'direct' && dc && dc.readyState === 'open' && hiddenDuration < HIDDEN_RELEASE_MS) {
+          if (pc && (pc.connectionState === 'failed' || pc.connectionState === 'closed')) {
+            triggerForegroundRecovery('pc-' + pc.connectionState)
+            return
+          }
           if (pc && (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed')) {
-            fallbackToRoadB('ice-' + pc.iceConnectionState, true, true)
+            triggerForegroundRecovery('ice-' + pc.iceConnectionState)
             return
           }
           probeDirectOnResume()
           return
         }
-        fallbackToRoadB('visibility-resume', true, true)
+        triggerForegroundRecovery('visibility-resume')
       }
+    })
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('online', function () {
+      triggerNetworkRecovery('network-online')
+    })
+  }
+
+  var navConn = typeof navigator !== 'undefined' ? navigator.connection : null
+  if (navConn && typeof navConn.addEventListener === 'function') {
+    navConn.addEventListener('change', function () {
+      triggerNetworkChangeRecovery()
     })
   }
 
