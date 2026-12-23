@@ -53,11 +53,15 @@ export function filterWorkspaceFrame(frame: unknown, isAccessible: Accessibility
     case 'replace': {
       const value = frame.value
       if (!isPlainObject(value) || !Array.isArray(value.items)) return null
+      const environments = Array.isArray(value.environments)
+        ? value.environments.map((env) => (isPlainObject(env) ? { ...env } : env))
+        : undefined
       return {
         ...frame,
         value: {
           ...value,
           items: value.items.map((workspace) => accessibleWorkspace(workspace, isAccessible)),
+          ...(environments !== undefined ? { environments } : {}),
           archivedSessionIds: accessibleIds(value.archivedSessionIds, isAccessible),
           pinnedSessionIds: accessibleIds(value.pinnedSessionIds, isAccessible),
         },
@@ -67,6 +71,8 @@ export function filterWorkspaceFrame(frame: unknown, isAccessible: Accessibility
       return { ...frame, workspace: accessibleWorkspace(frame.workspace, isAccessible) }
     case 'remove':
     case 'order':
+    case 'environment':
+    case 'environmentRemoved':
       return frame
     case 'archived':
       return { ...frame, archivedSessionIds: accessibleIds(frame.archivedSessionIds, isAccessible) }
@@ -183,24 +189,39 @@ export interface WorkspaceFollowState {
 
 export function createWorkspaceFollowState(): WorkspaceFollowState {
   const workspaces = new Map<string, Record<string, unknown>>()
+  const environments = new Map<string, Record<string, unknown>>()
   let archived: unknown[] = []
   let pinned: unknown[] = []
 
   const storeList = (value: unknown): unknown[] => (Array.isArray(value) ? [...(value as unknown[])] : [])
+  const envKeyOf = (env: Record<string, unknown>): string | undefined => {
+    if (typeof env.workspaceId === 'string' && env.workspaceId !== '') return `ws:${env.workspaceId}`
+    if (typeof env.environmentId === 'string' && env.environmentId !== '') return `env:${env.environmentId}`
+    return undefined
+  }
 
   return {
     apply(frame: unknown): void {
       if (!isPlainObject(frame)) return
       switch (frame.type) {
-        case 'baseline': {
+        case 'baseline':
+        case 'replace': {
           const value = frame.value
           if (!isPlainObject(value)) return
           workspaces.clear()
+          environments.clear()
           if (Array.isArray(value.items)) {
             for (const workspace of value.items) {
               if (isPlainObject(workspace) && typeof workspace.workspaceId === 'string') {
                 workspaces.set(workspace.workspaceId, { ...workspace })
               }
+            }
+          }
+          if (Array.isArray(value.environments)) {
+            for (const env of value.environments) {
+              if (!isPlainObject(env)) continue
+              const key = envKeyOf(env)
+              if (key !== undefined) environments.set(key, { ...env })
             }
           }
           archived = storeList(value.archivedSessionIds)
@@ -214,6 +235,20 @@ export function createWorkspaceFollowState(): WorkspaceFollowState {
           return
         case 'remove':
           if (typeof frame.workspaceId === 'string') workspaces.delete(frame.workspaceId)
+          return
+        case 'environment':
+          if (isPlainObject(frame.environment)) {
+            const key = envKeyOf(frame.environment)
+            if (key !== undefined) environments.set(key, { ...frame.environment })
+          }
+          return
+        case 'environmentRemoved':
+          if (typeof frame.workspaceId === 'string' && frame.workspaceId !== '') {
+            environments.delete(`ws:${frame.workspaceId}`)
+          }
+          if (typeof frame.environmentId === 'string' && frame.environmentId !== '') {
+            environments.delete(`env:${frame.environmentId}`)
+          }
           return
         case 'order': {
           if (!Array.isArray(frame.workspaceIds)) return

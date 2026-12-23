@@ -85,6 +85,7 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'session/rename': { fields: ['request.sessionId'] },
   'session/selectModel': { fields: ['request.sessionId'] },
   'session/updateQueue': { fields: ['request.sessionId'] },
+  'session/resumeQueue': { fields: ['request.sessionId'] },
   'session/attachment': { fields: ['request.sessionId'] },
   // session/* — creation and forking (T31): the route validates the workspace
   // / source session and auto-shares the NEW session from the result
@@ -228,6 +229,8 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'workspace/archiveSession': { fields: ['request.sessionId'] },
   'workspace/unarchiveSession': { fields: ['request.sessionId'] },
   'workspace/insertSessionBefore': { fields: ['request.workspaceId', 'request.sessionId'], optionalFields: ['request.beforeSessionId'], resultFilter: 'workspace-value' },
+  'workspace/updateEnvironment': { fields: ['request.workspaceId'] },
+  'workspace/checkResources': { fields: ['request.workspaceId'] },
   // Global search is row-filtered by the shared table on the server; agent
   // presets have NO per-row filter — they are privacy-gated only while the
   // share table is EMPTY (list -> [], read -> 403 not-shared). Once any

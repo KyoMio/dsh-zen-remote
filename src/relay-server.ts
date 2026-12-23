@@ -1488,6 +1488,17 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             return
           }
         }
+        if (namespace === 'workspace' && (method === 'updateEnvironment' || method === 'checkResources')) {
+          const request = isPlainObject(args) ? args.request : undefined
+          const workspaceId =
+            isPlainObject(request) && typeof request.workspaceId === 'string' && request.workspaceId !== ''
+              ? request.workspaceId
+              : undefined
+          if (workspaceId === undefined || !(await workspaceExists(workspaceId, hangUp.signal))) {
+            responseJson(res, 403, { ok: false, error: { code: 'workspace/not-found' } })
+            return
+          }
+        }
         if (namespace === 'session' && method === 'create') {
           const request = isPlainObject(args) ? args.request : undefined
           const workspaceId =

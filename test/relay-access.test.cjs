@@ -1010,3 +1010,52 @@ test('0.3.0-alpha.1: execHostOption/*, rewind/rewind, sidechat/archiveUnused, ag
     assert.deepEqual(decideStream(namespace, method, args, yes), { allow: false, reason: 'forbidden-method' }, `${namespace}/${method} stream`)
   }
 })
+
+test('0.4.0-alpha.1: session/resumeQueue, workspace/updateEnvironment, workspace/checkResources and retained session/page', () => {
+  assert.deepEqual(
+    decideInvoke('session', 'resumeQueue', { request: { sessionId: 'S-shared' } }, only(['S-shared'])),
+    { allow: true },
+  )
+  assert.deepEqual(
+    decideInvoke('session', 'resumeQueue', { request: { sessionId: 'S-secret' } }, only(['S-shared'])),
+    { allow: false, reason: 'not-shared' },
+  )
+  assert.deepEqual(
+    decideInvoke('session', 'resumeQueue', { sessionId: 'S-shared' }, yes),
+    { allow: false, reason: 'no-session' },
+  )
+  assert.deepEqual(
+    decideStream('session', 'resumeQueue', { request: { sessionId: 'S-shared' } }, yes),
+    { allow: false, reason: 'forbidden-method' },
+  )
+
+  for (const method of ['updateEnvironment', 'checkResources']) {
+    assert.deepEqual(
+      decideInvoke('workspace', method, { request: { workspaceId: 'w-1', resources: [] } }, no),
+      { allow: true },
+      `workspace/${method} valid workspaceId`,
+    )
+    assert.deepEqual(
+      decideInvoke('workspace', method, { request: { workspaceId: '' } }, yes),
+      { allow: false, reason: 'no-session' },
+      `workspace/${method} empty workspaceId`,
+    )
+    assert.deepEqual(
+      decideInvoke('workspace', method, { workspaceId: 'w-1' }, yes),
+      { allow: false, reason: 'no-session' },
+      `workspace/${method} wrong nesting`,
+    )
+    assert.deepEqual(
+      decideStream('workspace', method, { request: { workspaceId: 'w-1' } }, yes),
+      { allow: false, reason: 'forbidden-method' },
+      `workspace/${method} stream refused`,
+    )
+  }
+
+  // Retain 0.3.x session/page compatibility
+  assert.deepEqual(
+    decideInvoke('session', 'page', { request: { address: { kind: 'session', sessionId: 'S-shared' } } }, only(['S-shared'])),
+    { allow: true },
+  )
+})
+

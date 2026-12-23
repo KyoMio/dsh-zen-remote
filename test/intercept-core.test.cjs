@@ -3071,3 +3071,106 @@ test('0.3.0-alpha.1: agentPresets/composed, sidechat/archiveUnused, terminal/han
 
   handle.uninstall()
 })
+
+test('0.4.0-alpha.1: session/resumeQueue, workspace/updateEnvironment, and workspace/checkResources routing and virtualization', async () => {
+  assert.deepEqual(CLIENT_METHOD_FIELDS['session/resumeQueue'], ['request.sessionId'])
+  assert.deepEqual(CLIENT_METHOD_FIELDS['workspace/updateEnvironment'], ['request.workspaceId'])
+  assert.deepEqual(CLIENT_METHOD_FIELDS['workspace/checkResources'], ['request.workspaceId'])
+  assert.deepEqual(CLIENT_METHOD_FIELDS['session/page'], ['request.address'])
+  assert.equal(isRemoteWrite('session/resumeQueue'), true)
+  assert.equal(isRemoteWrite('workspace/updateEnvironment'), true)
+  assert.equal(isRemoteWrite('workspace/checkResources'), false)
+
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const { handle } = install(gateway, relay)
+
+  relay.invokeValues['session/resumeQueue'] = { accepted: true }
+  const resumeRes = await gateway.rpcBridge(
+    'session/resumeQueue',
+    { args: { request: { sessionId: VIRTUAL_ID } } },
+    undefined,
+    undefined,
+  )
+  assert.deepEqual(resumeRes, { ok: true, value: { accepted: true } })
+  assert.equal(relay.invokes[0].namespace, 'session')
+  assert.equal(relay.invokes[0].method, 'resumeQueue')
+  assert.deepEqual(relay.invokes[0].args, { request: { sessionId: LOCAL_ID } })
+
+  const epochWsVirtual = toVirtual(SERVER_ID, '#2~w-1')
+  const envVirtual = toVirtual(SERVER_ID, 'env-1')
+  relay.invokeValues['workspace/updateEnvironment'] = {
+    workspaceId: 'w-1',
+    environment: {
+      workspaceId: 'w-1',
+      environmentId: 'env-1',
+      resources: [{ kind: 'directory', path: '/srv/w-1' }],
+    },
+  }
+  const updateRes = await gateway.rpcBridge(
+    'workspace/updateEnvironment',
+    {
+      args: {
+        request: {
+          workspaceId: epochWsVirtual,
+          environmentId: envVirtual,
+          resources: [{ kind: 'directory', path: '/srv/w-1' }],
+        },
+      },
+    },
+    undefined,
+    undefined,
+  )
+  assert.equal(updateRes.ok, true)
+  assert.equal(relay.invokes[1].namespace, 'workspace')
+  assert.equal(relay.invokes[1].method, 'updateEnvironment')
+  assert.deepEqual(relay.invokes[1].args, {
+    request: {
+      workspaceId: 'w-1',
+      environmentId: 'env-1',
+      resources: [{ kind: 'directory', path: '/srv/w-1' }],
+    },
+  })
+  assert.deepEqual(updateRes.value, {
+    workspaceId: epochWsVirtual,
+    environment: {
+      workspaceId: epochWsVirtual,
+      environmentId: envVirtual,
+      resources: [{ kind: 'directory', path: '/srv/w-1' }],
+    },
+  })
+
+  relay.invokeValues['workspace/checkResources'] = {
+    workspaceId: 'w-1',
+    unavailable: [{ kind: 'directory', path: '/srv/missing' }],
+  }
+  const checkRes = await gateway.rpcBridge(
+    'workspace/checkResources',
+    {
+      args: {
+        request: {
+          workspaceId: epochWsVirtual,
+          resources: [{ kind: 'directory', path: '/srv/missing' }],
+        },
+      },
+    },
+    undefined,
+    undefined,
+  )
+  assert.equal(checkRes.ok, true)
+  assert.equal(relay.invokes[2].namespace, 'workspace')
+  assert.equal(relay.invokes[2].method, 'checkResources')
+  assert.deepEqual(relay.invokes[2].args, {
+    request: {
+      workspaceId: 'w-1',
+      resources: [{ kind: 'directory', path: '/srv/missing' }],
+    },
+  })
+  assert.deepEqual(checkRes.value, {
+    workspaceId: epochWsVirtual,
+    unavailable: [{ kind: 'directory', path: '/srv/missing' }],
+  })
+
+  handle.uninstall()
+})
+
