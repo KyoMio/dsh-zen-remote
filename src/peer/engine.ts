@@ -346,20 +346,27 @@ const canonicalEndpoints = (lan: string[], reflexive: string | null): string => 
   return [...set].sort().join(' ')
 }
 
-const hasRemovedOrReplacedEndpoint = (
+const computeRemovedEndpoints = (
   oldLan: string[],
   oldReflexive: string | null,
   newLan: string[],
   newReflexive: string | null,
-): boolean => {
+): { removed: Set<string>; removedLan: boolean } => {
   const nextSet = new Set<string>()
   for (const ep of newLan) if (typeof ep === 'string' && ep !== '') nextSet.add(ep)
   if (typeof newReflexive === 'string' && newReflexive !== '') nextSet.add(newReflexive)
+  const removed = new Set<string>()
+  let removedLan = false
   for (const ep of oldLan) {
-    if (typeof ep === 'string' && ep !== '' && !nextSet.has(ep)) return true
+    if (typeof ep === 'string' && ep !== '' && !nextSet.has(ep)) {
+      removed.add(ep)
+      removedLan = true
+    }
   }
-  if (typeof oldReflexive === 'string' && oldReflexive !== '' && !nextSet.has(oldReflexive)) return true
-  return false
+  if (typeof oldReflexive === 'string' && oldReflexive !== '' && !nextSet.has(oldReflexive)) {
+    removed.add(oldReflexive)
+  }
+  return { removed, removedLan }
 }
 
 const parseConnSeq = (value: unknown): number | null =>
@@ -776,7 +783,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     peerNodeId: member.nodeId,
     peerPublicKeyHex: member.publicKeyHex,
     lanEndpoints: member.lastLanEndpoints,
-    ...(member.lastReflexive !== null ? { reflexiveEndpoint: member.lastReflexive } : {}),
+    reflexiveEndpoint: member.lastReflexive,
     ...(natType !== null ? { localNatType: natType } : {}),
     ...(member.natType !== null ? { peerNatType: member.natType } : {}),
     ...(member.portDelta !== undefined ? { peerPortDelta: member.portDelta } : {}),
@@ -1057,14 +1064,22 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         pState !== null &&
         (pState.state === 'punching' ||
           (pState.state === 'direct' && pState.recentRxAgeMs !== null && pState.recentRxAgeMs <= keepAliveMs))
-      const endpointReplacedOrRemoved = endpointsChanged
-        && hasRemovedOrReplacedEndpoint(oldLan, oldReflexive, member.lastLanEndpoints, member.lastReflexive)
+      const removedInfo = endpointsChanged
+        ? computeRemovedEndpoints(oldLan, oldReflexive, member.lastLanEndpoints, member.lastReflexive)
+        : null
+      const endpointRequiresReanchor = removedInfo !== null && removedInfo.removed.size > 0 && (
+        pState === null || !keepDirectOrPunching
+          ? true
+          : pState.state === 'direct'
+            ? pState.activeEndpoint === null || removedInfo.removed.has(pState.activeEndpoint)
+            : removedInfo.removedLan
+      )
       const reflexiveArrived = !isNewMember && oldReflexive === null && member.lastReflexive !== null
       const shouldReanchor = (selfWsEpochChanged && !liveDirectAcrossGatewayRestart)
         || selfLanEpochChanged
         || (connSeqChanged && !liveDirectAcrossGatewayRestart)
         || (continuityChanged && !liveDirectAcrossGatewayRestart)
-        || endpointReplacedOrRemoved
+        || endpointRequiresReanchor
         || (endpointsChanged && pState?.state === 'direct' && !keepDirectOrPunching)
       if (shouldReanchor) {
         const reason = connSeqChanged

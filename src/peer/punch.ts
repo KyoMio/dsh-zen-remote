@@ -1488,12 +1488,32 @@ export class PeerPunchManager {
     const existing = this.sessions.get(nodeId)
     if (existing) {
       if (existing.state === 'direct' && existing.peerPublicKeyHex === peer.peerPublicKeyHex && existing.ciphers) {
-        for (const ep of candidates) {
-          if (!existing.candidates.includes(ep)) existing.candidates.push(ep)
+        const syncedCandidates = candidates.slice(0, MAX_PUNCH_CANDIDATES)
+        const explicitReflexive = 'reflexiveEndpoint' in peer && peer.reflexiveEndpoint !== undefined
+        if (explicitReflexive) {
+          existing.reflexiveEndpoint = nextReflexive
+        } else if (
+          existing.reflexiveEndpoint !== null &&
+          parseEndpoint(existing.reflexiveEndpoint) !== null &&
+          !syncedCandidates.includes(existing.reflexiveEndpoint) &&
+          syncedCandidates.length < MAX_PUNCH_CANDIDATES
+        ) {
+          syncedCandidates.push(existing.reflexiveEndpoint)
         }
+        if (
+          existing.endpoint !== null &&
+          parseEndpoint(existing.endpoint) !== null &&
+          !syncedCandidates.includes(existing.endpoint)
+        ) {
+          if (syncedCandidates.length >= MAX_PUNCH_CANDIDATES) {
+            syncedCandidates[syncedCandidates.length - 1] = existing.endpoint
+          } else {
+            syncedCandidates.push(existing.endpoint)
+          }
+        }
+        existing.candidates = syncedCandidates
         existing.predictedTargets = []
         existing.predictedSentInRound = 0
-        if (nextReflexive !== null) existing.reflexiveEndpoint = nextReflexive
         return
       }
       if (existing.state === 'punching' && existing.peerPublicKeyHex === peer.peerPublicKeyHex) {
@@ -1657,12 +1677,13 @@ export class PeerPunchManager {
     return this.sessions.get(peerNodeId.toLowerCase())?.rttMs ?? null
   }
 
-  peerState(peerNodeId: string): { state: PunchState; recentRxAgeMs: number | null } | null {
+  peerState(peerNodeId: string): { state: PunchState; recentRxAgeMs: number | null; activeEndpoint: string | null } | null {
     const session = this.sessions.get(peerNodeId.toLowerCase())
     if (!session) return null
     return {
       state: session.state,
       recentRxAgeMs: session.state === 'direct' ? Math.max(0, this.clock.now() - session.lastSeen) : null,
+      activeEndpoint: session.state === 'direct' ? session.endpoint : null,
     }
   }
 

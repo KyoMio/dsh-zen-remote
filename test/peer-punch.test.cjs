@@ -5725,3 +5725,122 @@ test('SimulatedNat: mid-session NAT mapping expiry with external port rebind tri
     await stun.close()
   }
 })
+
+test('peerState exposes activeEndpoint only in direct state and beginPunch syncs direct candidates and reflexiveEndpoint losslessly', async () => {
+  const clockA = manualClock(10_000)
+  const clockB = manualClock(10_000)
+  const idA = generatePeerIdentity()
+  const idB = generatePeerIdentity()
+  const sockA = await openSocket()
+  const sockB = await openSocket()
+  let readyA = defer()
+  let readyB = defer()
+  const mgrA = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idA,
+    socket: sockA,
+    clock: clockA,
+    keepAliveMs: 5000,
+    keepAliveLostFrames: 3,
+    reprobeIntervalMs: 800,
+    onDirectReady: () => readyA.resolve(true),
+  })
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idB,
+    socket: sockB,
+    clock: clockB,
+    keepAliveMs: 5000,
+    keepAliveLostFrames: 3,
+    reprobeIntervalMs: 800,
+    onDirectReady: () => readyB.resolve(true),
+  })
+  try {
+    await mgrA.ready()
+    await mgrB.ready()
+
+    assert.equal(mgrA.peerState(idB.nodeId), null)
+
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: ['198.51.100.99:55555'],
+      reflexiveEndpoint: '203.0.113.5:4000',
+    })
+    assert.deepEqual(mgrA.peerState(idB.nodeId), {
+      state: 'punching',
+      recentRxAgeMs: null,
+      activeEndpoint: null,
+    })
+
+    clockA.advance(1200)
+    assert.deepEqual(mgrA.peerState(idB.nodeId), {
+      state: 'idle',
+      recentRxAgeMs: null,
+      activeEndpoint: null,
+    })
+
+    const epB = endpointOf(sockB)
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: [epB],
+      reflexiveEndpoint: '203.0.113.5:4000',
+    })
+    mgrB.beginPunch({
+      peerNodeId: idA.nodeId,
+      peerPublicKeyHex: idA.publicKeyHex,
+      lanEndpoints: [endpointOf(sockA)],
+      reflexiveEndpoint: null,
+    })
+    await Promise.all([
+      withTimeout(readyA.promise, 1500, 'A direct ready'),
+      withTimeout(readyB.promise, 1500, 'B direct ready'),
+    ])
+
+    const directState = mgrA.peerState(idB.nodeId)
+    assert.equal(directState?.state, 'direct')
+    assert.equal(directState?.activeEndpoint, epB)
+    assert.equal(typeof directState?.recentRxAgeMs, 'number')
+
+    const ciphersBefore = mgrA.sessionCiphers(idB.nodeId)
+    assert.ok(ciphersBefore)
+    clockA.advance(5000)
+    await sleep(30)
+    const rttBefore = mgrA.sessionRttMs(idB.nodeId)
+    assert.equal(typeof rttBefore, 'number')
+
+    // Rotate reflexiveEndpoint while direct: replaces stale reflexive without dropping session/keys/RTT.
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: [epB],
+      reflexiveEndpoint: '203.0.113.5:4001',
+    })
+    assert.equal(mgrA.sessionCiphers(idB.nodeId), ciphersBefore)
+    assert.equal(mgrA.sessionRttMs(idB.nodeId), rttBefore)
+    assert.equal(mgrA.peerState(idB.nodeId)?.activeEndpoint, epB)
+    const sessionAfterRotate = mgrA.sessions.get(idB.nodeId)
+    assert.equal(sessionAfterRotate.reflexiveEndpoint, '203.0.113.5:4001')
+    assert.deepEqual(sessionAfterRotate.candidates, [epB, '203.0.113.5:4001'])
+
+    // Explicit null clears reflexiveEndpoint while preserving active endpoint even when omitted from lanEndpoints.
+    mgrA.beginPunch({
+      peerNodeId: idB.nodeId,
+      peerPublicKeyHex: idB.publicKeyHex,
+      lanEndpoints: [],
+      reflexiveEndpoint: null,
+    })
+    assert.equal(mgrA.sessionCiphers(idB.nodeId), ciphersBefore)
+    assert.equal(mgrA.sessionRttMs(idB.nodeId), rttBefore)
+    assert.equal(mgrA.peerState(idB.nodeId)?.activeEndpoint, epB)
+    assert.equal(sessionAfterRotate.reflexiveEndpoint, null)
+    assert.deepEqual(sessionAfterRotate.candidates, [epB])
+  } finally {
+    mgrA.close()
+    mgrB.close()
+    try { sockA.close() } catch {}
+    try { sockB.close() } catch {}
+  }
+})
+

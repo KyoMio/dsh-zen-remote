@@ -2543,7 +2543,7 @@ test('T5: punch-coordinate preserves pluginVersion, re-anchor suppresses demote 
     type: 'punch-coordinate',
     peerNodeId: env.identityB.nodeId,
     publicKeyHex: env.identityB.publicKeyHex,
-    lanEndpoints: [endpointOf(env.rawSocketB)],
+    lanEndpoints: ['127.0.0.1:19999'],
     reflexiveEndpoint: null,
     connSeq: 1,
   })
@@ -2551,6 +2551,14 @@ test('T5: punch-coordinate preserves pluginVersion, re-anchor suppresses demote 
   await sleep(30)
   assert.equal(env.engineB.status().peers[0].directDemoted, false, 're-anchor on A must not send WS demote beacon that marks B demoted')
   assert.equal(env.logsB.some((l) => l.includes('demoted to relay')), false, 'B must not receive peer relay demotion from A re-anchor')
+  env.sendControlTo(env.identityA.nodeId, {
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: [endpointOf(env.rawSocketB)],
+    reflexiveEndpoint: null,
+    connSeq: 1,
+  })
   // Both sides immediately re-promote within <500ms without a 30s peerRelayHoldUntil cooldown
   await waitFor(
     () => env.logsA.filter((l) => l.includes('direct ready')).length >= 2,
@@ -7690,3 +7698,181 @@ test('deterministic stop: cancels pending STUN refresh and punch scheduling so n
   assert.equal(remotePackets, packetsAfterStop, 'no further scheduled punch sends after stop()')
   assert.equal(clock.pendingCount(), 0, 'no timers re-armed after advancing clock post-stop')
 })
+
+test('active-endpoint-aware re-anchoring: LAN direct preserves session and RTT across reflexive rotation and explicit null clear', async (t) => {
+  const env = await buildRttPair(t, { cap: 300 })
+  await env.waitReady()
+  await env.sample(50)
+  await env.sample(50)
+  assert.equal(env.peerOf().path, 'lan')
+  assert.equal(env.peerOf().directRttMs, 50)
+
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: [endpointOf(env.socketB)],
+    reflexiveEndpoint: '203.0.113.5:4000',
+  })
+  await waitFor(() => env.logs.some((l) => l.includes(`beginPunch(${env.identityB.nodeId}) candidates=2 `)), 'initial reflexive synced')
+
+  // Rotate reflexiveEndpoint from old -> new: active LAN endpoint is unaffected, so no re-anchor.
+  env.logs.length = 0
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: [endpointOf(env.socketB)],
+    reflexiveEndpoint: '203.0.113.5:4001',
+  })
+  await waitFor(() => env.logs.some((l) => l.includes(`beginPunch(${env.identityB.nodeId}) candidates=2 `)), 'rotated reflexive synced')
+  await sleep(30)
+  assert.equal(env.logs.some((l) => l.includes('re-anchored')), false, 'reflexive rotation must not re-anchor healthy LAN direct')
+  assert.equal(env.peerOf().path, 'lan')
+  assert.equal(env.peerOf().directRttMs, 50)
+
+  // Explicit reflexiveEndpoint: null clears stale reflexive without re-anchoring healthy LAN direct.
+  env.logs.length = 0
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: [endpointOf(env.socketB)],
+    reflexiveEndpoint: null,
+  })
+  await waitFor(() => env.logs.some((l) => l.includes(`beginPunch(${env.identityB.nodeId}) candidates=1 `)), 'explicit null cleared reflexive')
+  await sleep(30)
+  assert.equal(env.logs.some((l) => l.includes('re-anchored')), false, 'clearing unused reflexiveEndpoint must not re-anchor healthy LAN direct')
+  assert.equal(env.peerOf().path, 'lan')
+  assert.equal(env.peerOf().directRttMs, 50)
+
+  // Replacing the active LAN endpoint still triggers immediate re-anchoring.
+  env.logs.length = 0
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: ['127.0.0.1:1'],
+    reflexiveEndpoint: null,
+  })
+  await waitFor(() => env.logs.some((l) => l.includes('re-anchored') && l.includes('endpoints changed')), 'active endpoint removal re-anchors')
+  assert.equal(env.peerOf().path, 'relay')
+  assert.equal(env.peerOf().directRttMs, null)
+})
+
+test('active-endpoint-aware re-anchoring: symmetric NAT direct on non-reflexive active endpoint survives reflexive rotation', async (t) => {
+  const env = await startManualClockEngine(t, { welcome: authorizedWelcome({ peerDirectMaxRttMs: 0 }) })
+  const sockB = await openUdp()
+  const idB = generatePeerIdentity()
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: idB,
+    socket: sockB,
+    clock: env.clock,
+    keepAliveMs: KEEPALIVE_MS,
+    keepAliveLostFrames: 3,
+    reprobeIntervalMs: 800,
+  })
+  await mgrB.ready()
+  t.after(async () => {
+    const closed = waitClose(sockB)
+    mgrB.close()
+    await closed
+  })
+
+  // Peer advertises no LAN endpoints and a symmetric NAT reflexiveEndpoint that differs from the
+  // actual predicted/roamed active UDP endpoint (`endpointOf(sockB)`).
+  env.gateway.send({
+    type: 'peer-joined',
+    nodeId: idB.nodeId,
+    publicKeyHex: idB.publicKeyHex,
+    name: 'sym-peer',
+    lanEndpoints: [],
+    reflexiveEndpoint: '198.51.100.10:41000',
+    natType: 'symmetric',
+    portDelta: 1,
+    connSeq: 1,
+  })
+  await waitFor(() => env.logs.some((l) => l.includes(`beginPunch(${idB.nodeId})`)), 'initial punch started')
+
+  // Simulate inbound/predicted-port handshake completing from sockB (activeEndpoint !== reflexiveEndpoint).
+  mgrB.beginPunch({
+    peerNodeId: env.identity.nodeId,
+    peerPublicKeyHex: env.identity.publicKeyHex,
+    lanEndpoints: [endpointOf(env.sock)],
+    reflexiveEndpoint: null,
+  })
+  await waitFor(() => env.engine.status().peers.find((p) => p.nodeId === idB.nodeId)?.path === 'lan', 'symmetric direct established')
+
+  // Rotate reflexiveEndpoint from 41000 -> 41050: activeEndpoint (sockB) is unaffected, so stay direct!
+  env.logs.length = 0
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: idB.nodeId,
+    publicKeyHex: idB.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: '198.51.100.10:41050',
+    natType: 'symmetric',
+    portDelta: 1,
+    connSeq: 1,
+  })
+  await waitFor(() => env.logs.some((l) => l.includes(`beginPunch(${idB.nodeId}) candidates=1 `)), 'rotated symmetric reflexive synced')
+  await sleep(30)
+  assert.equal(env.logs.some((l) => l.includes('re-anchored')), false, 'reflexive rotation must not re-anchor symmetric direct on non-reflexive active endpoint')
+  assert.equal(env.engine.status().peers.find((p) => p.nodeId === idB.nodeId)?.path, 'lan')
+})
+
+test('active-endpoint-aware re-anchoring: reflexive rotation while punching merges new candidate without re-anchoring or rotating handshake nonce', async (t) => {
+  const env = await startManualClockEngine(t)
+  const peer = generatePeerIdentity()
+  const refSock1 = await openUdp()
+  const refSock2 = await openUdp()
+  t.after(async () => {
+    for (const s of [refSock1, refSock2]) {
+      const closed = new Promise((resolve) => s.once('close', resolve))
+      try { s.close() } catch { continue }
+      await closed
+    }
+  })
+
+  const nonces1 = []
+  const nonces2 = []
+  refSock1.on('message', (buf) => {
+    try {
+      const msg = JSON.parse(buf.toString('utf8'))
+      if (msg?.kind === 'zr-hello' && typeof msg.nonce === 'string') nonces1.push(msg.nonce)
+    } catch {}
+  })
+  refSock2.on('message', (buf) => {
+    try {
+      const msg = JSON.parse(buf.toString('utf8'))
+      if (msg?.kind === 'zr-hello' && typeof msg.nonce === 'string') nonces2.push(msg.nonce)
+    } catch {}
+  })
+
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: ['198.51.100.10:5000'],
+    reflexiveEndpoint: endpointOf(refSock1),
+    natType: 'symmetric',
+    portDelta: 1,
+  })
+  await waitFor(() => nonces1.length >= 1, 'initial hello sent to old reflexive')
+
+  env.logs.length = 0
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: peer.nodeId,
+    publicKeyHex: peer.publicKeyHex,
+    lanEndpoints: ['198.51.100.10:5000'],
+    reflexiveEndpoint: endpointOf(refSock2),
+    natType: 'symmetric',
+    portDelta: 1,
+  })
+  await waitFor(() => nonces2.length >= 1, 'merged hello sent to rotated reflexive')
+  assert.equal(env.logs.some((l) => l.includes('re-anchored')), false, 'reflexive rotation while punching must not re-anchor')
+  assert.equal(nonces2[0], nonces1[0], 'handshake nonce preserved across reflexive rotation while punching')
+})
+
