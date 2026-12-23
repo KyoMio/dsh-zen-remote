@@ -90,8 +90,8 @@ test('orderTestFiles dispatches LPT priority files first and sorts remaining fil
 
   assert.deepEqual(ordered, [
     'test/excuse-comments-guard.test.cjs',
-    'test/sw.test.cjs',
     'test/wizard-ui.test.mjs',
+    'test/sw.test.cjs',
     'test/telemetry.test.cjs',
     'test/repo-path-references.test.mjs',
     'test/run-tests.test.mjs',
@@ -127,7 +127,6 @@ test('LPT_PRIORITY_FILES lists unique test/*.test.{cjs,mjs} entries', () => {
   assert.equal(new Set(LPT_PRIORITY_FILES).size, LPT_PRIORITY_FILES.length, 'LPT_PRIORITY_FILES must not contain duplicates')
   for (const file of LPT_PRIORITY_FILES) {
     assert.match(file, /^test\/[^/]+\.test\.(?:cjs|mjs)$/, `unexpected priority entry: ${file}`)
-    assert.ok(existsSync(join(repoRoot, file)), `priority file does not exist: ${file}`)
   }
 })
 

@@ -46,9 +46,9 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            gateway-server/pnpm-lock.yaml
+
+      - name: Check document versions before build can rewrite them
+        run: node scripts/sync-doc-version.mjs --check
 
       - name: Install and build root artifacts
         run: |
@@ -61,5 +61,5 @@ jobs:
         run: |
           pnpm --dir gateway-server install --frozen-lockfile
           pnpm --dir gateway-server run verify:web
-          pnpm --dir gateway-server build
-          pnpm --dir gateway-server run test:run
+          # pretest builds the server with tsc and bundles the web client with Vite.
+          pnpm --dir gateway-server test

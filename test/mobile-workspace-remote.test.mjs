@@ -13,6 +13,14 @@ import { HOME_CSS } from '../src/client/styles/home.css.ts'
 import { LAYOUT_CSS } from '../src/client/styles/layout.css.ts'
 import { en, zh } from '../src/client/locales.ts'
 import { SESSION_LIST_CACHE_KEY } from '../src/client/session-list-cache.ts'
+import {
+  createHookRuntime as createBaseHookRuntime,
+  findAll,
+  findOne,
+  loadClientModules,
+  makeJsxRuntime,
+  textOf,
+} from './helpers/client-bundle-harness.mjs'
 
 const ROOT = join(import.meta.dirname, '..')
 const WORKSPACE_TITLE_STORAGE_KEY = 'dsh-mobile-nav.workspace-title'
@@ -434,165 +442,22 @@ test('HOME_CSS keeps all remote-workspace styles inside the phone breakpoint wit
 // MobileHome bundle behavior: rendering + on-demand status subscription
 // ---------------------------------------------------------------------------
 
-function isElement(node) {
-  return node !== null && typeof node === 'object' && 'type' in node && 'props' in node
-}
-
-function normalizeTree(node) {
-  const expand = new Set(['RemoteWorkspaceMeta', 'MobileWorkspaceSheetRows'])
-  if (Array.isArray(node)) return node.flatMap(normalizeTree)
-  if (!isElement(node)) return node
-  if (typeof node.type === 'function' && expand.has(node.type.name)) {
-    return normalizeTree(node.type(node.props))
-  }
-  const props = node.props ?? {}
-  if (Object.prototype.hasOwnProperty.call(props, 'children')) {
-    return { ...node, props: { ...props, children: normalizeTree(props.children) } }
-  }
-  return node
-}
-
-function findAll(node, predicate, out = []) {
-  if (Array.isArray(node)) {
-    for (const child of node) findAll(child, predicate, out)
-    return out
-  }
-  if (!isElement(node)) return out
-  if (predicate(node)) out.push(node)
-  if (node.props && 'children' in node.props) findAll(node.props.children, predicate, out)
-  return out
-}
-
-function findOne(root, predicate) {
-  const all = findAll(root, predicate)
-  assert.ok(all.length >= 1, 'expected rendered element not found')
-  return all[0]
-}
-
-function textOf(node) {
-  if (node === null || node === undefined || typeof node === 'boolean') return ''
-  if (typeof node === 'string' || typeof node === 'number') return String(node)
-  if (Array.isArray(node)) return node.map(textOf).join('')
-  if (isElement(node)) return textOf(node.props?.children)
-  return ''
-}
-
-function sameDeps(a, b) {
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
-  for (let i = 0; i < a.length; i += 1) {
-    if (!Object.is(a[i], b[i])) return false
-  }
-  return true
-}
-
-function createHookRuntime() {
-  const hooks = []
-  const syncSlots = []
-  let index = 0
-  let pendingEffects = []
-  const react = {
-    useEffect(fn, deps) {
-      const i = index++
-      pendingEffects.push({ i, fn, deps })
-    },
-    useLayoutEffect() {},
-    useMemo(fn, deps) {
-      const i = index++
-      const prev = hooks[i]
-      if (prev !== undefined && sameDeps(prev.deps, deps)) return prev.value
-      const value = fn()
-      hooks[i] = { deps, value }
-      return value
-    },
-    useRef(init) {
-      const i = index++
-      if (hooks[i] === undefined) hooks[i] = { current: init }
-      return hooks[i]
-    },
-    useState(init) {
-      const i = index++
-      if (hooks[i] === undefined) hooks[i] = { value: typeof init === 'function' ? init() : init }
-      const slot = hooks[i]
-      return [slot.value, (update) => {
-        slot.value = typeof update === 'function' ? update(slot.value) : update
-      }]
-    },
-    useSyncExternalStore(subscribe, getSnapshot) {
-      const i = index++
-      const value = getSnapshot()
-      let slot = hooks[i]
-      if (slot === undefined) {
-        slot = { subscribe, unsubscribe: subscribe(() => {}) }
-        hooks[i] = slot
-        syncSlots.push(slot)
-      } else if (slot.subscribe !== subscribe) {
-        slot.unsubscribe?.()
-        slot.subscribe = subscribe
-        slot.unsubscribe = subscribe(() => {})
-      }
-      return value
-    },
-  }
-  return {
-    react,
-    render(component, props) {
-      index = 0
-      const tree = normalizeTree(component(props))
-      const effects = pendingEffects
-      pendingEffects = []
-      for (const { i, fn, deps } of effects) {
-        const prev = hooks[i]
-        if (prev !== undefined && sameDeps(prev.deps, deps)) continue
-        if (typeof prev?.cleanup === 'function') prev.cleanup()
-        const cleanup = fn()
-        hooks[i] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined }
-      }
-      return tree
-    },
-    cleanup() {
-      for (const slot of syncSlots) slot.unsubscribe?.()
-      syncSlots.length = 0
-      for (const hook of hooks) {
-        if (typeof hook?.cleanup === 'function') {
-          hook.cleanup()
-          hook.cleanup = undefined
-        }
-      }
-      pendingEffects = []
-    },
-  }
-}
+const MOBILE_HOME_EXPAND = new Set(['RemoteWorkspaceMeta', 'MobileWorkspaceSheetRows'])
+const createHookRuntime = () => createBaseHookRuntime({ expand: MOBILE_HOME_EXPAND })
 
 function loadMobileHomeModule(runtime, jsxRuntime, windowStub) {
-  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    'return { home: __localRequire("./client/MobileHome.js"), chips: __localRequire("./client/MobileHomeChips.js"), nav: __localRequire("./client/nav-store.js"), cache: __localRequire("./client/session-list-cache.js") };',
-  )
-  const stubs = {
+  const mods = loadClientModules({
+    home: './client/MobileHome.js',
+    chips: './client/MobileHomeChips.js',
+    nav: './client/nav-store.js',
+    cache: './client/session-list-cache.js',
+  }, {
     react: runtime.react,
     'react/jsx-runtime': jsxRuntime,
     '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
-  }
-  let mods
-  new Function('window', patched)({
-    ...windowStub,
-    __ModuleLoader__: {
-      load(reg) {
-        mods = reg.factory((id) => stubs[id] ?? {})
-      },
-    },
-  })
+  }, windowStub)
   assert.equal(typeof mods.home.MobileHome, 'function')
   return mods
-}
-
-function makeJsxRuntime() {
-  return {
-    jsx: (type, props) => ({ type, props }),
-    jsxs: (type, props) => ({ type, props }),
-    Fragment: Symbol('Fragment'),
-  }
 }
 
 function makeBrowserGlobals({ phone = true, tablet = false } = {}) {
@@ -1455,21 +1320,14 @@ test('cold start /?session=sess-123: index opens the session, phone shell enters
   Object.defineProperty(globalThis, 'location', { value: windowStub.location, configurable: true, writable: true })
   Object.defineProperty(globalThis, 'history', { value: { pushed: [], pushState(state, _t, url) { this.pushed.push({ state, url }) }, replaceState() {}, back() {} }, configurable: true, writable: true })
   const runtime = createHookRuntime()
-  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    'return { index: __localRequire("./client/index.js"), home: __localRequire("./client/MobileHome.js") };',
-  )
-  const stubs = {
+  const mods = loadClientModules({
+    index: './client/index.js',
+    home: './client/MobileHome.js',
+  }, {
     react: runtime.react,
     'react/jsx-runtime': makeJsxRuntime(),
     '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
-  }
-  let mods
-  new Function('window', patched)({
-    ...windowStub,
-    __ModuleLoader__: { load(reg) { mods = reg.factory((id) => stubs[id] ?? {}) } },
-  })
+  }, windowStub)
   const opened = []
   const effects = []
   const ctx = {
@@ -1570,21 +1428,14 @@ function createRoutingHarness(options = {}) {
   }
   Object.defineProperty(globalThis, 'history', { value: historyStub, configurable: true, writable: true })
   const runtime = createHookRuntime()
-  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    'return { index: __localRequire("./client/index.js"), home: __localRequire("./client/MobileHome.js") };',
-  )
-  const stubs = {
+  const mods = loadClientModules({
+    index: './client/index.js',
+    home: './client/MobileHome.js',
+  }, {
     react: runtime.react,
     'react/jsx-runtime': makeJsxRuntime(),
     '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
-  }
-  let mods
-  new Function('window', patched)({
-    ...windowStub,
-    __ModuleLoader__: { load(reg) { mods = reg.factory((id) => stubs[id] ?? {}) } },
-  })
+  }, windowStub)
   const opened = []
   const effects = []
   const injects = []

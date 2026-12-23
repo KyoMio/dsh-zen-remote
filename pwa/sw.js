@@ -2158,6 +2158,18 @@ async function handlePluginChunkRequest(req, url, event, chunk) {
   return res
 }
 
+function isAppShellNavigationUrl(url) {
+  if (!url) return false
+  if (url.pathname === '/lan-gate/pwa-handoff') return true
+  if (url.pathname !== '/') return false
+  if (url.search === '') return true
+  if (!url.searchParams) return false
+  for (const key of url.searchParams.keys()) {
+    if (key !== 'session' && key !== '__dsh_pwa_retry') return false
+  }
+  return true
+}
+
 self.addEventListener('fetch', (event) => {
   const req = event.request
   const url = new URL(req.url)
@@ -2172,8 +2184,7 @@ self.addEventListener('fetch', (event) => {
       url.pathname === '/_dsh/zen-remote/file-ticket' || url.pathname.indexOf('/_dsh/zen-remote/file-ticket/') === 0) return
 
   if (req.mode === 'navigate') {
-    if (url.pathname === '/lan-gate/pwa-handoff' ||
-        (url.pathname === '/' && (url.search === '' || url.searchParams.has('__dsh_pwa_retry')))) {
+    if (isAppShellNavigationUrl(url)) {
       event.respondWith(handleAppShellNavigation(req, url, event))
       return
     }
@@ -3632,11 +3643,24 @@ function raceLaunchCheck(promise, ms) {
   })
 }
 
-async function serveCachedLaunch(cached, handoff, event, docSeq, launchId) {
+function buildAppShellRetryUrl(url) {
+  const retryUrl = new URL('/', self.location.origin)
+  if (url && url.pathname === '/' && url.searchParams) {
+    const session = url.searchParams.get('session')
+    if (typeof session === 'string' && session !== '') {
+      retryUrl.searchParams.set('session', session)
+    }
+  }
+  retryUrl.searchParams.set('__dsh_pwa_retry', '1')
+  return retryUrl.pathname + retryUrl.search
+}
+
+async function serveCachedLaunch(cached, handoff, event, docSeq, launchId, navUrl) {
   const epoch = pairingEpoch
   const seq = typeof docSeq === 'number' ? docSeq : ++launchDocSeq
   const targetLaunchId = typeof launchId === 'string' && launchId !== '' ? launchId : currentLaunchId
-  const retry = '<script>location.replace("/?__dsh_pwa_retry=1")</script>'
+  const retryLiteral = JSON.stringify(buildAppShellRetryUrl(navUrl)).replace(/</g, '\\u003c')
+  const retry = '<script>location.replace(' + retryLiteral + ')</script>'
   const verified = '<script>if(window.__DSH_PWA__)window.__DSH_PWA__.shellChecked=true</script>'
   const cachedEtag = responseHeader(cached, 'etag')
   const cachedAssets = responseHeader(cached, 'x-dsh-sw-assets')
@@ -3752,7 +3776,7 @@ async function handleAppShellNavigation(req, url, event) {
       if (epoch !== pairingEpoch) return staleAuthResponse()
       if (cached) {
         const hasHandoffToken = url.pathname === '/lan-gate/pwa-handoff' && url.searchParams && url.searchParams.has('t')
-        return await serveCachedLaunch(cached, hasHandoffToken ? req : null, event, docSeq, launchId)
+        return await serveCachedLaunch(cached, hasHandoffToken ? req : null, event, docSeq, launchId, url)
       }
     } catch (e) {}
   }
@@ -3988,6 +4012,16 @@ self.addEventListener('pushsubscriptionchange', (event) => {
   if (event && typeof event.waitUntil === 'function') event.waitUntil(work)
 })
 
+function isAppShellWindowClient(client) {
+  if (!client || typeof client.url !== 'string' || !client.url) return false
+  try {
+    const parsed = new URL(client.url)
+    return parsed.origin === self.location.origin && parsed.pathname === '/'
+  } catch (e) {
+    return false
+  }
+}
+
 self.addEventListener('notificationclick', (event) => {
   event.notification.close()
   const notifData = (event.notification && event.notification.data && typeof event.notification.data === 'object')
@@ -3998,7 +4032,7 @@ self.addEventListener('notificationclick', (event) => {
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (list) => {
       for (const client of list) {
-        if (!client || typeof client.focus !== 'function') continue
+        if (!isAppShellWindowClient(client) || typeof client.focus !== 'function') continue
         let focused
         try {
           focused = await client.focus()
