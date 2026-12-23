@@ -86,7 +86,9 @@ export interface UdpStunOptions {
 
 interface ProbeSlot {
   admission: symbol;
+  nonce: string;
   at: number;
+  probeAt: number;
   ip: string;
   port: number;
 }
@@ -453,10 +455,11 @@ export class UdpStunService {
       return;
     }
 
+    const normalizedNonce = nonce.toLowerCase();
     // 先原路回包再分类——反射应答不依赖对方是否探测过另一个端口
     const reply = Buffer.from(JSON.stringify({
       type: 'stun-reply',
-      nonce: typeof nonce === 'string' ? nonce.toLowerCase() : nonce,
+      nonce: normalizedNonce,
       reflexiveIp: peerIp,
       reflexivePort: rinfo.port,
       serverPortRole: role,
@@ -468,7 +471,7 @@ export class UdpStunService {
       this.drops.staleAdmission += 1;
       return;
     }
-    this.classify(networkId, nodeId, role, peerIp, rinfo.port, admission, generation);
+    this.classify(networkId, nodeId, role, peerIp, rinfo.port, admission, normalizedNonce, timestamp, generation);
   }
 
   /**
@@ -478,10 +481,20 @@ export class UdpStunService {
    *   配对成功发布 cone/public/symmetric，未配对发布 unknown。
    * - 辅助口观察：只记槽位等主口配对；配对成功补充分类，端点仍取主口观察，
    *   绝不冒充主口端点发布。
-   * - 配对要求：两端口观察同代（同一连接准入 token）且都在窗口内（fix1：
-   *   分类无跨窗口缓存，过窗即诚实降级 unknown）。
+   * - 配对要求：两端口观察同代（同一连接准入 token）、同轮（同一 nonce）
+   *   且都在窗口内（fix1：分类无跨窗口缓存，过窗即诚实降级 unknown）。
    */
-  private classify(networkId: string, nodeId: string, role: ServerPortRole, ip: string, port: number, admission: symbol, generation?: number): void {
+  private classify(
+    networkId: string,
+    nodeId: string,
+    role: ServerPortRole,
+    ip: string,
+    port: number,
+    admission: symbol,
+    nonce: string,
+    probeAt: number,
+    generation?: number,
+  ): void {
     const key = `${networkId}|${nodeId}`;
     const entry: SlotEntry = this.slots.get(key) ?? {};
     const now = this.now();
@@ -493,7 +506,36 @@ export class UdpStunService {
         if (!fresh) this.slots.delete(k);
       }
     }
-    entry[role] = { admission, at: now, ip, port };
+    if (role === 'alt') {
+      const freshPrimary =
+        entry.primary !== undefined &&
+        entry.primary.admission === admission &&
+        now - entry.primary.at <= this.windowMs
+          ? entry.primary
+          : undefined;
+      const freshAlt =
+        entry.alt !== undefined &&
+        entry.alt.admission === admission &&
+        now - entry.alt.at <= this.windowMs
+          ? entry.alt
+          : undefined;
+      const matchesCurrentPrimary =
+        freshPrimary !== undefined &&
+        freshPrimary.nonce === nonce &&
+        (freshAlt === undefined || freshPrimary.at >= freshAlt.at);
+      const staleAgainstAlt =
+        freshAlt !== undefined &&
+        freshAlt.nonce !== nonce &&
+        probeAt < freshAlt.probeAt;
+      const staleAgainstPrimary =
+        freshPrimary !== undefined &&
+        freshPrimary.nonce !== nonce &&
+        probeAt < freshPrimary.probeAt;
+      if (!matchesCurrentPrimary && (staleAgainstAlt || staleAgainstPrimary)) {
+        return;
+      }
+    }
+    entry[role] = { admission, nonce, at: now, probeAt, ip, port };
     this.slots.set(key, entry);
 
     const primary = entry['primary'];
@@ -501,10 +543,11 @@ export class UdpStunService {
     if (
       primary === undefined || alt === undefined ||
       primary.admission !== alt.admission ||
+      primary.nonce !== alt.nonce ||
       now - primary.at > this.windowMs ||
       now - alt.at > this.windowMs
     ) {
-      // 未配对（缺另一口 / 跨代次 / 超窗）。只辅助口可达不发布——等主口；
+      // 未配对（缺另一口 / 跨代次 / 跨轮次 / 超窗）。只辅助口可达不发布——等主口；
       // 主口立即发布（反射端点是路由事实，分类未定时 natType=unknown）
       if (role !== 'primary') return;
       this.publish(networkId, nodeId, 'unknown', ip, port, role, generation);

@@ -64,7 +64,7 @@ const joinProof = (joinKey, networkId, nodeId, challengeHex) =>
     .update(Buffer.from(`zr-join-v1|${networkId}|${nodeId}|${challengeHex}`, 'utf8'))
     .digest('hex');
 const stunMessage = (networkId, nodeId, nonce, timestamp) =>
-  Buffer.from(`zr-stun-probe-v1|${networkId}|${nodeId}|${nonce}|${timestamp}`, 'utf8');
+  Buffer.from(`zr-stun-probe-v1|${networkId}|${nodeId}|${nonce.toLowerCase()}|${timestamp}`, 'utf8');
 
 // ---------------------------------------------------------------- 28B 帧头 + 假密文载荷
 
@@ -1201,11 +1201,11 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       assert.equal(reply1.reflexivePort, localPort);
       assert.equal(reply1.serverPortRole, 'primary');
 
-      udpProbe(s1, altPort, a, { networkId: net.id, nonce: 'aa02' });
+      udpProbe(s1, altPort, a, { networkId: net.id, nonce: 'aa01' });
       const reply2 = await udpRecv(s1);
       assert.equal(reply2.serverPortRole, 'alt');
       assert.equal(reply2.reflexivePort, localPort);
-      assert.equal(reply2.nonce, 'aa02');
+      assert.equal(reply2.nonce, 'aa01');
 
       // 反射地址不在 lanEndpoints 里 → cone（而非 public）
       assert.deepEqual(gw.natRecords.at(-1), {
@@ -1225,7 +1225,7 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       udpProbe(s2, primaryPort, a, { networkId: net.id, nonce: 'bb01' });
       const reply3 = await udpRecv(s2);
       assert.equal(reply3.serverPortRole, 'primary');
-      udpProbe(s3, altPort, a, { networkId: net.id, nonce: 'bb02' });
+      udpProbe(s3, altPort, a, { networkId: net.id, nonce: 'bb01' });
       const reply4 = await udpRecv(s3);
       assert.equal(reply4.serverPortRole, 'alt');
       assert.notEqual(reply4.reflexivePort, reply3.reflexivePort);
@@ -1249,9 +1249,9 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       await authNode(wsA, a, { networkId: net.id, joinKey: net.joinKey, lanEndpoints: [`127.0.0.1:${publicPort}`] });
       assert.equal((await wsJson(wsA)).status, 'authorized');
       const { primaryPort, altPort } = gw.udp;
-      udpProbe(s0, primaryPort, a, { networkId: net.id });
+      udpProbe(s0, primaryPort, a, { networkId: net.id, nonce: 'aa01' });
       await udpRecv(s0);
-      udpProbe(s0, altPort, a, { networkId: net.id, nonce: 'aa02' });
+      udpProbe(s0, altPort, a, { networkId: net.id, nonce: 'aa01' });
       await udpRecv(s0);
       assert.equal(gw.natRecords.at(-1).natType, 'public');
       s0.close();
@@ -1341,7 +1341,7 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       assert.equal(punchAtA.publicKeyHex, b.publicKeyHex);
       assert.equal(punchAtA.reflexiveEndpoint, null);
       assert.equal(punchAtA.startAfterMs, punchUnknown.startAfterMs, '双向补发必须携带一致的 startAfterMs');
-      udpProbe(s1, altPort, a, { networkId: net.id, nonce: 'aa02' });
+      udpProbe(s1, altPort, a, { networkId: net.id, nonce: 'aa01' });
       await udpRecv(s1);
       assert.equal(gw.natRecords.at(-1).natType, 'cone', '辅口配对完成 cone 分类');
       const punchCone = await wsJson(wsB);
@@ -1358,45 +1358,42 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       assert.equal(wsB.__textQueue.length + wsB.__binaryQueue.length, 0, '无后续变化 → 不重复补发');
       assert.equal(wsA.__textQueue.length + wsA.__binaryQueue.length, 0, '本端同样不再重复补发');
 
-      // 反射端点变化（主口换新源端口）→ 再补发一次携带新端点；路由端点以
-      // 主口观察为准。round-1 的槽位还在 10s 窗口内：s2 的 primary 探测先与
-      // 旧辅口判出一次 symmetric（端点 p2, portDelta = p1 - p2）；s3 的辅口
-      // 随后配对，端点仍取主口 p2，但 portDelta 变为 p3 - p2 → 补发更新后的步长
+      // 反射端点变化（主口换新源端口、新轮次 nonce）：不再与上一轮残留辅口跨轮配对，
+      // 先以新主口端点与 natType=unknown 补发；待新轮次同 nonce 辅口到达后，
+      // 才配对发布真实 symmetric 分类与 portDelta = p3 - p2（端点仍取主口 p2）
       const s2 = await mkSock();
       const s3 = await mkSock();
       const p2 = s2.address().port;
       const p3 = s3.address().port;
       udpProbe(s2, primaryPort, a, { networkId: net.id, nonce: 'bb01' });
       await udpRecv(s2);
-      const punchSym1 = await wsJson(wsB);
-      assert.equal(punchSym1.type, 'punch-coordinate');
-      assert.equal(punchSym1.peerNodeId, a.nodeId);
-      assert.equal(punchSym1.reflexiveEndpoint, `127.0.0.1:${p2}`);
-      assert.equal(punchSym1.natType, 'symmetric');
-      assert.equal(punchSym1.portDelta, p1 - p2);
-
-      udpProbe(s3, altPort, a, { networkId: net.id, nonce: 'bb02' });
-      await udpRecv(s3);
-      assert.equal(gw.natRecords.at(-1).reflexivePort, p2, '辅口配对发布的反射端点也以主口观察为准');
-      assert.equal(gw.natRecords.at(-1).portDelta, p3 - p2);
+      const punchUnknown2 = await wsJson(wsB);
+      assert.equal(punchUnknown2.type, 'punch-coordinate');
+      assert.equal(punchUnknown2.peerNodeId, a.nodeId);
+      assert.equal(punchUnknown2.reflexiveEndpoint, `127.0.0.1:${p2}`);
+      assert.equal(punchUnknown2.natType, 'unknown');
+      assert.equal(punchUnknown2.portDelta, undefined);
       const punchAtA2 = await wsJson(wsA);
       assert.equal(punchAtA2.type, 'punch-coordinate');
       assert.equal(punchAtA2.peerNodeId, b.nodeId);
       assert.equal(punchAtA2.publicKeyHex, b.publicKeyHex);
       assert.equal(punchAtA2.reflexiveEndpoint, null);
-      assert.equal(punchAtA2.startAfterMs, punchSym1.startAfterMs, '端点变化时双向补发携带一致 startAfterMs');
-      if (p3 !== p1) {
-        const punchSym2 = await wsJson(wsB);
-        assert.equal(punchSym2.type, 'punch-coordinate');
-        assert.equal(punchSym2.peerNodeId, a.nodeId);
-        assert.equal(punchSym2.reflexiveEndpoint, `127.0.0.1:${p2}`);
-        assert.equal(punchSym2.natType, 'symmetric');
-        assert.equal(punchSym2.portDelta, p3 - p2);
-        const punchAtA3 = await wsJson(wsA);
-        assert.equal(punchAtA3.type, 'punch-coordinate');
-        assert.equal(punchAtA3.peerNodeId, b.nodeId);
-        assert.equal(punchAtA3.startAfterMs, punchSym2.startAfterMs, '步长变化时双向补发携带一致 startAfterMs');
-      }
+      assert.equal(punchAtA2.startAfterMs, punchUnknown2.startAfterMs, '端点变化时双向补发携带一致 startAfterMs');
+
+      udpProbe(s3, altPort, a, { networkId: net.id, nonce: 'bb01' });
+      await udpRecv(s3);
+      assert.equal(gw.natRecords.at(-1).reflexivePort, p2, '辅口配对发布的反射端点也以主口观察为准');
+      assert.equal(gw.natRecords.at(-1).portDelta, p3 - p2);
+      const punchSym2 = await wsJson(wsB);
+      assert.equal(punchSym2.type, 'punch-coordinate');
+      assert.equal(punchSym2.peerNodeId, a.nodeId);
+      assert.equal(punchSym2.reflexiveEndpoint, `127.0.0.1:${p2}`);
+      assert.equal(punchSym2.natType, 'symmetric');
+      assert.equal(punchSym2.portDelta, p3 - p2);
+      const punchAtA3 = await wsJson(wsA);
+      assert.equal(punchAtA3.type, 'punch-coordinate');
+      assert.equal(punchAtA3.peerNodeId, b.nodeId);
+      assert.equal(punchAtA3.startAfterMs, punchSym2.startAfterMs, '步长变化时双向补发携带一致 startAfterMs');
       await Promise.all([wsPongBarrier(wsB), wsPongBarrier(wsA)]);
       assert.equal(wsB.__textQueue.length + wsB.__binaryQueue.length, 0, '端点与步长不变时不重复补发');
       assert.equal(wsA.__textQueue.length + wsA.__binaryQueue.length, 0, '本端同样不再重复补发');
@@ -1508,7 +1505,7 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       // 主口后到（不同源端口 → symmetric）：发布端点必须取主口观察
       const primarySock = await mkSock();
       const primaryPort0 = primarySock.address().port;
-      udpProbe(primarySock, primaryPort, a, { networkId: net.id, nonce: 'ee02' });
+      udpProbe(primarySock, primaryPort, a, { networkId: net.id, nonce: 'ee01' });
       await udpRecv(primarySock);
       assert.deepEqual(gw.natRecords.at(-1), {
         networkId: net.id,
@@ -1545,18 +1542,18 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       const punchUnknown = await wsJson(wsB);
       assert.equal(punchUnknown.reflexiveEndpoint, `127.0.0.1:${p1}`);
       assert.equal(punchUnknown.natType, 'unknown');
-      udpProbe(s1, altPort, a, { networkId: net.id, nonce: 'ff02' });
+      udpProbe(s1, altPort, a, { networkId: net.id, nonce: 'ff01' });
       await udpRecv(s1);
       assert.equal(gw.natRecords.at(-1).natType, 'cone');
       const punchCone = await wsJson(wsB);
       assert.equal(punchCone.reflexiveEndpoint, `127.0.0.1:${p1}`);
       assert.equal(punchCone.natType, 'cone');
 
-      // 窗口内仅主口更新（新源端口）：同代辅口仍新鲜 → 继续配对分类
+      // 窗口内同轮次主口更新（同 nonce 新源端口）：同代同轮辅口仍新鲜 → 继续配对分类
       // （不同源端口 → symmetric），不是无条件先发 unknown
       const s2 = await mkSock();
       const p2 = s2.address().port;
-      udpProbe(s2, primaryPort, a, { networkId: net.id, nonce: 'ff03' });
+      udpProbe(s2, primaryPort, a, { networkId: net.id, nonce: 'ff01' });
       await udpRecv(s2);
       assert.deepEqual(gw.natRecords.at(-1), {
         networkId: net.id,
@@ -1572,12 +1569,12 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       assert.equal(punchSymmetric.natType, 'symmetric');
       assert.equal(punchSymmetric.portDelta, p1 - p2);
 
-      // 等 > windowMs：主辅槽位过期。此后仅主口的观察没有新鲜配对——
+      // 等 > windowMs：主辅槽位过期。此后即使同 nonce 仅主口到达也没有新鲜配对——
       // 正确降级为 unknown（诚实反映「当前分类不可知」），端点照常更新
       fakeNow += 120;
       const s3 = await mkSock();
       const p3 = s3.address().port;
-      udpProbe(s3, primaryPort, a, { networkId: net.id, nonce: 'ff04' });
+      udpProbe(s3, primaryPort, a, { networkId: net.id, nonce: 'ff01' });
       await udpRecv(s3);
       assert.deepEqual(gw.natRecords.at(-1), {
         networkId: net.id,
@@ -1614,7 +1611,7 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       const s1 = await mkSock();
       udpProbe(s1, primaryPort, a, { networkId: net.id, nonce: 'ab01' });
       await udpRecv(s1);
-      udpProbe(s1, altPort, a, { networkId: net.id, nonce: 'ab02' });
+      udpProbe(s1, altPort, a, { networkId: net.id, nonce: 'ab01' });
       await udpRecv(s1);
       assert.equal(gw.natRecords.at(-1).natType, 'cone');
 
@@ -1627,11 +1624,11 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       await authNode(wsA2, a, { networkId: net.id, joinKey: net.joinKey });
       assert.equal((await wsJson(wsA2)).status, 'authorized');
 
-      // 新代次仅主口探测：必须发布 unknown——既不能沿用旧代次的 cone，
+      // 新代次仅主口探测（即使复用了同一 nonce）：必须发布 unknown——既不能沿用旧代次的 cone，
       // 也不能沉默（新连接没有反射端点可供同伴打洞）
       const s2 = await mkSock();
       const p2 = s2.address().port;
-      udpProbe(s2, primaryPort, a, { networkId: net.id, nonce: 'ab03' });
+      udpProbe(s2, primaryPort, a, { networkId: net.id, nonce: 'ab01' });
       await udpRecv(s2);
       assert.deepEqual(gw.natRecords.at(-1), {
         networkId: net.id,
@@ -1672,6 +1669,131 @@ describe('双 UDP 端口 STUN 与 NAT 判定', () => {
       const recB = gw.natRecords.find((r) => r.nodeId === b.nodeId);
       assert.equal(recA.reflexivePort, portA, 'A 的记录带 A 自己的反射端口');
       assert.equal(recB.reflexivePort, portB, 'B 的记录带 B 自己的反射端口');
+    } finally {
+      for (const sock of socks.splice(0)) sock.close();
+      await gw.close();
+    }
+  });
+
+  test('端口变化后 10 秒内跨轮重探（辅口丢失/延迟）不误判 symmetric，同轮辅口到达后恢复准确分类', async () => {
+    const gw = await startGateway();
+    const socks = [];
+    const mkSock = async () => { const sock = await udpSocket(); socks.push(sock); return sock; };
+    try {
+      const { net, a, wsB } = await setupPair(gw);
+      const { primaryPort, altPort } = gw.udp;
+
+      // Round 1：旧端口 s1 完整探测 → cone
+      const s1 = await mkSock();
+      const p1 = s1.address().port;
+      udpProbe(s1, primaryPort, a, { networkId: net.id, nonce: '11aa' });
+      await udpRecv(s1);
+      assert.equal((await wsJson(wsB)).natType, 'unknown');
+      udpProbe(s1, altPort, a, { networkId: net.id, nonce: '11aa' });
+      await udpRecv(s1);
+      const round1Punch = await wsJson(wsB);
+      assert.equal(round1Punch.natType, 'cone');
+      assert.equal(round1Punch.reflexiveEndpoint, `127.0.0.1:${p1}`);
+      assert.equal(round1Punch.portDelta, undefined);
+
+      // Round 2：10s 窗口内端口切换为 s2 并使用新 nonce 重探，辅口包丢失/延迟
+      const s2 = await mkSock();
+      const p2 = s2.address().port;
+      assert.notEqual(p2, p1);
+      udpProbe(s2, primaryPort, a, { networkId: net.id, nonce: '22bb' });
+      await udpRecv(s2);
+
+      // 不得与 Round 1 的旧辅口槽位跨轮配对，不得广播 symmetric 或错误 portDelta
+      assert.deepEqual(gw.natRecords.at(-1), {
+        networkId: net.id,
+        nodeId: a.nodeId,
+        natType: 'unknown',
+        reflexiveIp: '127.0.0.1',
+        reflexivePort: p2,
+        serverPortRole: 'primary',
+      });
+      const round2PrimaryPunch = await wsJson(wsB);
+      assert.equal(round2PrimaryPunch.type, 'punch-coordinate');
+      assert.equal(round2PrimaryPunch.peerNodeId, a.nodeId);
+      assert.equal(round2PrimaryPunch.reflexiveEndpoint, `127.0.0.1:${p2}`);
+      assert.equal(round2PrimaryPunch.natType, 'unknown');
+      assert.equal(round2PrimaryPunch.portDelta, undefined);
+
+      // Round 2 同 nonce 辅口包随后到达 → 立即恢复准确 cone 分类
+      udpProbe(s2, altPort, a, { networkId: net.id, nonce: '22bb' });
+      await udpRecv(s2);
+      assert.deepEqual(gw.natRecords.at(-1), {
+        networkId: net.id,
+        nodeId: a.nodeId,
+        natType: 'cone',
+        reflexiveIp: '127.0.0.1',
+        reflexivePort: p2,
+        serverPortRole: 'alt',
+      });
+      const round2AltPunch = await wsJson(wsB);
+      assert.equal(round2AltPunch.type, 'punch-coordinate');
+      assert.equal(round2AltPunch.peerNodeId, a.nodeId);
+      assert.equal(round2AltPunch.reflexiveEndpoint, `127.0.0.1:${p2}`);
+      assert.equal(round2AltPunch.natType, 'cone');
+      assert.equal(round2AltPunch.portDelta, undefined);
+    } finally {
+      for (const sock of socks.splice(0)) sock.close();
+      await gw.close();
+    }
+  });
+
+  test('nonce 大小写规范化配对，且迟到的旧轮次辅口包不会覆盖新轮次已配对槽位', async () => {
+    const gw = await startGateway();
+    const socks = [];
+    const mkSock = async () => { const sock = await udpSocket(); socks.push(sock); return sock; };
+    try {
+      const { net, a, wsB } = await setupPair(gw);
+      const { primaryPort, altPort } = gw.udp;
+      const t1 = Date.now() - 2000;
+      const t2 = t1 + 1000;
+
+      // Round 1 仅主口先到，辅口在网络中延迟
+      const s1 = await mkSock();
+      udpProbe(s1, primaryPort, a, { networkId: net.id, nonce: 'AA11', timestamp: t1 });
+      await udpRecv(s1);
+      assert.equal((await wsJson(wsB)).natType, 'unknown');
+
+      // Round 2 主口大写 nonce + 辅口小写 nonce → 规范化后成功配对为 cone
+      const s2 = await mkSock();
+      const p2 = s2.address().port;
+      udpProbe(s2, primaryPort, a, { networkId: net.id, nonce: 'BB22', timestamp: t2 });
+      const r2Primary = await udpRecv(s2);
+      assert.equal(r2Primary.nonce, 'bb22');
+      assert.equal((await wsJson(wsB)).natType, 'unknown');
+
+      udpProbe(s2, altPort, a, { networkId: net.id, nonce: 'bb22', timestamp: t2 });
+      const r2Alt = await udpRecv(s2);
+      assert.equal(r2Alt.nonce, 'bb22');
+      assert.equal(gw.natRecords.at(-1).natType, 'cone');
+      const r2Punch = await wsJson(wsB);
+      assert.equal(r2Punch.natType, 'cone');
+      assert.equal(r2Punch.reflexiveEndpoint, `127.0.0.1:${p2}`);
+
+      // Round 1 迟到的辅口包到达 → 正常回显 stun-reply，但不发布观察也不覆盖 Round 2 的辅口槽位
+      const recordsBeforeLateAlt = gw.natRecords.length;
+      udpProbe(s1, altPort, a, { networkId: net.id, nonce: 'aa11', timestamp: t1 });
+      const lateAltReply = await udpRecv(s1);
+      assert.equal(lateAltReply.nonce, 'aa11');
+      assert.equal(gw.natRecords.length, recordsBeforeLateAlt, '迟到的旧轮次辅口包不得触发发布');
+      await wsPongBarrier(wsB);
+      assert.equal(wsB.__textQueue.length + wsB.__binaryQueue.length, 0, '迟到的旧轮次辅口包不得向同伴广播');
+
+      // Round 2 同轮主口重试到达 → 仍可与未被覆盖的 Round 2 辅口槽位保持 cone 配对（不会降级 unknown）
+      udpProbe(s2, primaryPort, a, { networkId: net.id, nonce: 'bb22', timestamp: t2 });
+      await udpRecv(s2);
+      assert.deepEqual(gw.natRecords.at(-1), {
+        networkId: net.id,
+        nodeId: a.nodeId,
+        natType: 'cone',
+        reflexiveIp: '127.0.0.1',
+        reflexivePort: p2,
+        serverPortRole: 'primary',
+      });
     } finally {
       for (const sock of socks.splice(0)) sock.close();
       await gw.close();
