@@ -506,9 +506,22 @@ test('aria-busy="true" on top history-nav layer blocks edge swipe without fallin
   assert.equal(h.historyDepth(), 3)
   assert.equal(h.dispatchedWindowEvents.length, 0)
 
+  // Browser/system back (popstate) cannot be cancelled and still pops the busy layer directly.
+  globalThis.history.back()
+  assert.deepEqual(closed, ['modal-busy'], 'system back pops busy layer directly via popstate')
+  assert.equal(layerDepth(), 2)
+  assert.equal(h.historyDepth(), 2)
+  assert.equal(h.dispatchedWindowEvents.length, 0)
+
+  // Re-push busy modal, then clear aria-busy to confirm custom edge swipe resumes.
+  pushLayer({
+    id: 'modal-busy',
+    close: () => closed.push('modal-busy'),
+    isBusy: () => modal.getAttribute('aria-busy') === 'true',
+  })
   modal.attrs.set('aria-busy', 'false')
   h.edgeSwipeBack()
-  assert.deepEqual(closed, ['modal-busy'], 'unblocked layer closes on next swipe')
+  assert.deepEqual(closed, ['modal-busy', 'modal-busy'], 'unblocked layer closes on next swipe')
   assert.equal(layerDepth(), 2)
   assert.equal(h.historyDepth(), 2)
 })

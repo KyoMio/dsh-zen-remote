@@ -175,6 +175,30 @@ test('popTopLayer blocks when top layer is busy and resumes once unblocked', asy
   assert.equal(h.depth(), 1)
 })
 
+test('browser/system back (popstate) still pops a busy layer directly even though popTopLayer blocks', async (t) => {
+  const h = harness(t)
+  const { pushLayer, popTopLayer, isTopLayerBusy, layerDepth } = await load()
+  const closed = []
+  pushLayer({ id: 'session', close: () => closed.push('session') })
+  pushLayer({
+    id: 'session-info',
+    close: () => closed.push('session-info'),
+    isBusy: () => true,
+  })
+
+  assert.equal(isTopLayerBusy(), true)
+  assert.equal(popTopLayer(), 'blocked', 'custom dismissal respects isBusy')
+  assert.deepEqual(closed, [])
+  assert.equal(layerDepth(), 2)
+  assert.equal(h.depth(), 2)
+
+  // Browser/system back fires popstate directly and always unwinds to match history.
+  global.history.back()
+  assert.deepEqual(closed, ['session-info'], 'popstate closes the busy layer directly')
+  assert.equal(layerDepth(), 1)
+  assert.equal(h.depth(), 1)
+})
+
 test('popTopLayer honors excludeIds so SESSION_LAYER can defer to unstacked overlays', async (t) => {
   const h = harness(t)
   const { SESSION_LAYER, pushLayer, popTopLayer, layerDepth } = await load()

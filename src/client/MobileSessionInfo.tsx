@@ -262,7 +262,8 @@ export function MobileSessionInfo({
           shareDataSeqRef.current += 1
           setOpen(false)
         },
-        isBusy: () => document.querySelector('[data-mobile-nav="info-sheet"]')?.getAttribute('aria-busy') === 'true',
+        isBusy: () => busyRef.current
+          || document.querySelector('[data-mobile-nav="info-sheet"]')?.getAttribute('aria-busy') === 'true',
       })
     }
     window.addEventListener(SESSION_INFO_EVENT, onOpen)
@@ -617,6 +618,7 @@ export function MobileSessionInfo({
         data-mobile-nav="info-sheet"
         role="dialog"
         aria-modal="true"
+        aria-busy={busy ? 'true' : undefined}
         aria-label={t('sessionInfo')}
         tabIndex={-1}
       >

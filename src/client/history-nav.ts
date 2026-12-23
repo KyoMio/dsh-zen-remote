@@ -32,6 +32,12 @@ export const SESSION_LAYER = 'session'
 export interface HistoryLayer {
   id: string
   close: () => void
+  /**
+   * Optional guard consulted by custom gesture dismissal (`popTopLayer()` /
+   * `isTopLayerBusy()`, e.g. iOS left-edge swipe-back). Browser/system back
+   * (`popstate`) cannot be intercepted on the web, so `onPopState` always
+   * unwinds to the browser's history depth and calls `close()`.
+   */
   isBusy?: () => boolean
 }
 
