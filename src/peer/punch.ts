@@ -68,6 +68,17 @@ const DEFAULT_SEQUENTIAL_REVERSE_STEPS = 4
 const MAX_REFLEXIVE_WINDOW_RESETS = 1
 export const MAX_PUNCH_START_AFTER_MS = 2_000
 const FAST_PROBE_COOLDOWN_MS = 5_000
+const SOCKET_RECOVER_COOLDOWN_MS = 1_000
+const SOCKET_RETRY_DELAYS_MS = [500, 1_000, 2_000, 5_000] as const
+const FATAL_UDP_SOCKET_ERROR_CODES = new Set(['ENETUNREACH', 'EINVAL', 'EBADF', 'EADDRNOTAVAIL'])
+
+function socketRetryDelayMs(attempt: number): number {
+  return SOCKET_RETRY_DELAYS_MS[Math.min(attempt, SOCKET_RETRY_DELAYS_MS.length - 1)]!
+}
+
+function isFatalUdpSocketErrorCode(code: unknown): boolean {
+  return typeof code === 'string' && FATAL_UDP_SOCKET_ERROR_CODES.has(code)
+}
 
 export const STUN_PROBE_DOMAIN = 'zr-stun-probe-v1'
 const EGRESS_TAG_DOMAIN = 'zr-edge-egress-v1|'
@@ -276,9 +287,10 @@ function parseEndpoint(endpoint: string): { host: string; port: number; family: 
 }
 
 /**
- * All non-loopback IPv4 (plus routable global/ULA IPv6 when `port6` is bound)
- * addresses of `interfaces` as punch candidates (`ip:port` / `[ipv6]:port6`).
- * Link-local 169.254/16, fe80::/10, multicast, and loopback are excluded.
+ * All non-loopback IPv4 (when `port` is bound) plus routable global/ULA IPv6
+ * (when `port6` is bound) addresses of `interfaces` as punch candidates
+ * (`ip:port` / `[ipv6]:port6`). Link-local 169.254/16, fe80::/10, multicast,
+ * and loopback are excluded.
  */
 export function collectLanEndpoints(
   interfaces: Record<string, ReadonlyArray<LanInterfaceInfo> | undefined>,
@@ -288,6 +300,7 @@ export function collectLanEndpoints(
   const ipv4: string[] = []
   const ipv6: string[] = []
   const seen = new Set<string>()
+  const includeIpv4 = Number.isInteger(port) && port > 0 && port <= 65535
   const includeIpv6 = typeof port6 === 'number' && Number.isInteger(port6) && port6 > 0 && port6 <= 65535
   for (const list of Object.values(interfaces)) {
     for (const entry of list ?? []) {
@@ -295,6 +308,7 @@ export function collectLanEndpoints(
       const address = entry.address
       if (typeof address !== 'string') continue
       if (isIPv4Family(entry.family)) {
+        if (!includeIpv4) continue
         if (address.startsWith('127.') || address.startsWith('169.254.')) continue
         const formatted = `${address}:${port}`
         if (!seen.has(formatted)) {
@@ -453,17 +467,29 @@ export async function probeStunNatType(options: {
       bound = false
     }
     if (!bound) {
-      await new Promise<void>((resolve, reject) => {
-        const onError = (err: Error) => {
-          socket.removeListener('error', onError)
-          reject(err)
-        }
-        socket.once('error', onError)
-        socket.bind(0, () => {
-          socket.removeListener('error', onError)
-          resolve()
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const onError = (err: Error) => {
+            socket.removeListener('error', onError)
+            reject(err)
+          }
+          socket.once('error', onError)
+          try {
+            socket.bind(0, () => {
+              socket.removeListener('error', onError)
+              resolve()
+            })
+          } catch (err) {
+            socket.removeListener('error', onError)
+            reject(err)
+          }
         })
-      })
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | undefined)?.code === 'ERR_SOCKET_DGRAM_NOT_RUNNING') {
+          return { reflexiveEndpoint: null, natType: 'unknown' }
+        }
+        throw err
+      }
     }
   } else {
     socket = dgram.createSocket('udp4')
@@ -508,6 +534,21 @@ export async function probeStunNatType(options: {
   })
   let timer: ReturnType<typeof setTimeout> | undefined
   let retryTimer: ReturnType<typeof setTimeout> | undefined
+  let aborted = false
+  let finished = false
+  let allReplied = false
+  const clearTimers = (): void => {
+    clearTimeout(timer)
+    clearTimeout(retryTimer)
+    timer = undefined
+    retryTimer = undefined
+  }
+  const abort = (): void => {
+    if (finished || allReplied) return
+    aborted = true
+    clearTimers()
+    settleEarly()
+  }
   const deadline = new Promise<void>((resolve) => {
     timer = setTimeout(resolve, timeoutMs)
   })
@@ -533,36 +574,55 @@ export async function probeStunNatType(options: {
     if (!slot || replies.has(slot)) return
     replies.set(slot, { ip, port })
     if (replies.size === slots.size) {
+      allReplied = true
       clearTimeout(retryTimer)
+      retryTimer = undefined
       settleEarly()
     }
   }
+  const onSocketClose = (): void => { abort() }
+  const onSocketError = (): void => { abort() }
   socket.on('message', onMessage)
-  const send = (port: number, slot: 'primary' | 'alt'): void => {
+  socket.on('close', onSocketClose)
+  socket.on('error', onSocketError)
+  const send = (port: number, slot: 'primary' | 'alt'): boolean => {
+    if (aborted || finished) return false
     slots.set(port, slot)
-    socket.send(packet, port, primaryHost, (err) => {
-      if (err) slots.delete(port)
-    })
+    try {
+      socket.send(packet, port, primaryHost, (err) => {
+        if (!err) return
+        slots.delete(port)
+        if ((err as NodeJS.ErrnoException | undefined)?.code === 'ERR_SOCKET_DGRAM_NOT_RUNNING') abort()
+      })
+      return true
+    } catch {
+      slots.delete(port)
+      abort()
+      return false
+    }
+  }
+  let retriesRemaining = 3
+  const scheduleRetry = (): void => {
+    if (aborted || finished || retriesRemaining <= 0 || replies.size >= slots.size) return
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined
+      if (aborted || finished || replies.size >= slots.size) return
+      retriesRemaining -= 1
+      if (!replies.has('primary')) send(options.primaryPort, 'primary')
+      if (aborted) return
+      if (altPort > 0 && !replies.has('alt')) send(altPort, 'alt')
+      if (aborted) return
+      if (retriesRemaining > 0 && replies.size < slots.size) scheduleRetry()
+    }, 400)
   }
   try {
     send(options.primaryPort, 'primary')
     if (altPort > 0) send(altPort, 'alt')
-    if (timeoutMs >= 600) {
-      let retriesRemaining = 3
-      const scheduleRetry = (): void => {
-        if (retriesRemaining <= 0 || replies.size >= slots.size) return
-        retryTimer = setTimeout(() => {
-          retriesRemaining -= 1
-          if (!replies.has('primary')) send(options.primaryPort, 'primary')
-          if (altPort > 0 && !replies.has('alt')) send(altPort, 'alt')
-          if (retriesRemaining > 0 && replies.size < slots.size) scheduleRetry()
-        }, 400)
-      }
-      scheduleRetry()
-    }
+    if (timeoutMs >= 600) scheduleRetry()
     await Promise.race([deadline, early])
-    clearTimeout(timer)
-    clearTimeout(retryTimer)
+    finished = true
+    clearTimers()
+    if (aborted) return { reflexiveEndpoint: null, natType: 'unknown' }
 
     const primary = replies.get('primary')
     if (!primary) return { reflexiveEndpoint: null, natType: 'unknown' }
@@ -575,13 +635,17 @@ export async function probeStunNatType(options: {
     }
     return { reflexiveEndpoint, natType: isReflexiveIpLocal(primary.ip, options.interfaces) ? 'public' : 'cone' }
   } finally {
-    clearTimeout(timer)
-    clearTimeout(retryTimer)
+    finished = true
+    clearTimers()
     // The reuse contract: leave the punch layer's socket exactly as we found
     // it — our listener removed, everything else untouched. The throwaway
     // path (no `socket` given) closes its own.
     socket.removeListener('message', onMessage)
-    if (reused === undefined) socket.close()
+    socket.removeListener('close', onSocketClose)
+    socket.removeListener('error', onSocketError)
+    if (reused === undefined) {
+      try { socket.close() } catch {}
+    }
   }
 }
 
@@ -726,6 +790,7 @@ export interface PeerPunchOptions {
   onPingUnanswered?: (peerNodeId: string) => void
   interfaces?: () => NetworkInterfacesDict
   onEncryptedFrame?: (header: PeerFrameHeader, plaintext: Uint8Array, rinfo: PunchRemoteInfo) => void
+  onSocketRecovered?: (family: 4 | 6) => void
 }
 
 type PunchState = 'punching' | 'direct' | 'idle'
@@ -785,12 +850,21 @@ export class PeerPunchManager {
   private readonly clock: PunchClock
   private readonly networkId: string
   private readonly identity: PeerIdentityKeyPair
-  private socket: DgramSocket
+  private socket: DgramSocket | null = null
+  private readonly closedSockets = new WeakSet<DgramSocket>()
   private readonly ownsSocket: boolean
-  private lastSocketRecoverAt = 0
+  private lastSocketRecoverAt: number | null = null
   private recoveringSocket = false
+  private primarySocketBound = false
+  private socketRetryTimer: unknown = null
+  private socketRetryAttempt = 0
   private socket6: DgramSocket | null = null
   private ownsSocket6 = false
+  private lastSocket6RecoverAt: number | null = null
+  private recoveringSocket6 = false
+  private ipv6SocketBound = false
+  private socket6RetryTimer: unknown = null
+  private socket6RetryAttempt = 0
   private readonly readInterfaces: (() => NetworkInterfacesDict) | undefined
   private readonly pingRetryDelayMs: number
   private readonly sessions = new Map<string, PunchSession>()
@@ -834,19 +908,22 @@ export class PeerPunchManager {
     this.clock = options.clock ?? realClock
     this.readInterfaces = options.interfaces
 
+    let initialPrimary: DgramSocket
     if (options.socket) {
-      this.socket = options.socket
+      initialPrimary = options.socket
       this.ownsSocket = false
     } else {
-      this.socket = dgram.createSocket('udp4')
+      initialPrimary = dgram.createSocket('udp4')
+      initialPrimary.unref?.()
       this.ownsSocket = true
     }
-    this.attachPrimarySocket(this.socket)
+    this.socket = initialPrimary
+    this.attachPrimarySocket(initialPrimary)
 
     if (options.socket6 !== undefined && options.socket6 !== null) {
       this.socket6 = options.socket6
       this.ownsSocket6 = false
-    } else if (options.socket6 !== null && (this.ownsSocket || options.enableIpv6 === true)) {
+    } else if (options.socket6 !== null && (options.enableIpv6 ?? this.ownsSocket)) {
       try {
         const s6 = dgram.createSocket({ type: 'udp6', ipv6Only: true })
         s6.unref?.()
@@ -857,31 +934,56 @@ export class PeerPunchManager {
         this.ownsSocket6 = false
       }
     }
-    if (this.socket6 !== null) {
-      this.socket6.on('error', () => {})
-      this.socket6.on('message', (buf, rinfo) => this.handlePacket(buf, rinfo))
-    }
 
     const readyTasks: Promise<void>[] = []
     let boundPort = 0
     try {
-      boundPort = this.socket.address().port
+      boundPort = initialPrimary.address().port
     } catch {
       boundPort = 0
     }
     if (boundPort > 0) {
-      tuneUdpSocketBuffers(this.socket)
+      this.primarySocketBound = true
+      tuneUdpSocketBuffers(initialPrimary)
     } else {
       readyTasks.push(new Promise<void>((resolve) => {
-        this.socket.once('listening', () => {
+        let settled = false
+        const settle = (): void => {
+          if (settled) return
+          settled = true
+          initialPrimary.removeListener('listening', onListening)
+          initialPrimary.removeListener('error', onError)
+          resolve()
+        }
+        const onListening = (): void => {
+          if (this.socket === initialPrimary) this.primarySocketBound = true
           try {
-            tuneUdpSocketBuffers(this.socket)
+            tuneUdpSocketBuffers(initialPrimary)
           } finally {
-            resolve()
+            settle()
           }
-        })
+        }
+        const onError = (): void => {
+          if (this.ownsSocket && !this.recoveringSocket && this.socket === initialPrimary) {
+            this.beginPrimaryRecovery()
+          }
+          settle()
+        }
+        initialPrimary.once('listening', onListening)
+        initialPrimary.once('error', onError)
+        if (this.ownsSocket) {
+          try {
+            initialPrimary.bind({ port: 0, address: options.bindHost ?? undefined })
+          } catch {
+            if (!settled) {
+              if (this.socket === initialPrimary) this.socket = null
+              this.closeSocketOnce(initialPrimary)
+              this.beginPrimaryBindRetry()
+            }
+            settle()
+          }
+        }
       }))
-      if (this.ownsSocket) this.socket.bind({ port: 0, address: options.bindHost ?? undefined })
     }
 
     if (this.socket6 !== null) {
@@ -893,11 +995,17 @@ export class PeerPunchManager {
         boundPort6 = 0
       }
       if (boundPort6 > 0) {
+        this.ipv6SocketBound = true
+        this.attachIpv6Socket(s6)
         tuneUdpSocketBuffers(s6)
       } else if (this.ownsSocket6) {
         readyTasks.push(new Promise<void>((resolve) => {
           const onListen = () => {
             s6.removeListener('error', onBindError)
+            if (!this.closed && this.socket6 === s6) {
+              this.ipv6SocketBound = true
+              this.attachIpv6Socket(s6)
+            }
             try {
               tuneUdpSocketBuffers(s6)
             } finally {
@@ -909,8 +1017,9 @@ export class PeerPunchManager {
             if (this.socket6 === s6) {
               this.socket6 = null
               this.ownsSocket6 = false
+              this.ipv6SocketBound = false
             }
-            try { s6.close() } catch {}
+            this.closeSocketOnce(s6)
             resolve()
           }
           s6.once('listening', onListen)
@@ -922,14 +1031,23 @@ export class PeerPunchManager {
           }
         }))
       } else {
+        this.attachIpv6Socket(s6)
         readyTasks.push(new Promise<void>((resolve) => {
-          s6.once('listening', () => {
+          const settle = (): void => {
+            s6.removeListener('listening', onListening)
+            s6.removeListener('error', settle)
+            resolve()
+          }
+          const onListening = (): void => {
+            if (this.socket6 === s6) this.ipv6SocketBound = true
             try {
               tuneUdpSocketBuffers(s6)
             } finally {
-              resolve()
+              settle()
             }
-          })
+          }
+          s6.once('listening', onListening)
+          s6.once('error', settle)
         }))
       }
     }
@@ -943,42 +1061,284 @@ export class PeerPunchManager {
     return this.readyPromise
   }
 
+  getPrimarySocket(): DgramSocket | null {
+    if (this.closed || this.recoveringSocket || !this.primarySocketBound || this.socket === null) return null
+    return this.socket
+  }
+
+  private closeSocketOnce(sock: DgramSocket | null): void {
+    if (sock === null || this.closedSockets.has(sock)) return
+    this.closedSockets.add(sock)
+    try { sock.close() } catch {}
+  }
+
   private attachPrimarySocket(sock: DgramSocket): void {
     // Probing dead ports earns ICMP errors on macOS/Windows; only recreate on irreversible local socket faults.
     sock.on('error', (err: NodeJS.ErrnoException) => {
-      const code = err?.code
-      if (
-        (code === 'ENETUNREACH' || code === 'EINVAL' || code === 'EBADF' || code === 'EADDRNOTAVAIL') &&
-        this.ownsSocket && !this.closed && !this.recoveringSocket && this.socket === sock
-      ) {
-        const now = this.clock.now()
-        if (now - this.lastSocketRecoverAt < 1_000) return
-        this.lastSocketRecoverAt = now
-        this.recoveringSocket = true
-        try { sock.close() } catch {}
-        try {
-          const next = dgram.createSocket('udp4')
-          this.socket = next
-          this.attachPrimarySocket(next)
-          next.once('listening', () => {
-            this.recoveringSocket = false
-            try { tuneUdpSocketBuffers(next) } catch {}
-            this.refreshLanEndpoints()
-          })
-          next.bind({ port: 0, address: this.options.bindHost ?? undefined })
-        } catch {
-          this.recoveringSocket = false
-        }
-      }
+      if (!isFatalUdpSocketErrorCode(err?.code)) return
+      if (!this.ownsSocket || this.closed || this.recoveringSocket || this.socket !== sock) return
+      this.beginPrimaryRecovery()
     })
     sock.on('message', (buf, rinfo) => this.handlePacket(buf, rinfo))
   }
 
+  private attachIpv6Socket(sock: DgramSocket): void {
+    sock.on('error', (err: NodeJS.ErrnoException) => {
+      if (!isFatalUdpSocketErrorCode(err?.code)) return
+      if (!this.ownsSocket6 || this.closed || this.recoveringSocket6 || this.socket6 !== sock) return
+      this.beginIpv6Recovery()
+    })
+    sock.on('message', (buf, rinfo) => this.handlePacket(buf, rinfo))
+  }
+
+  private beginPrimaryRecovery(): void {
+    if (this.closed || !this.ownsSocket || this.recoveringSocket) return
+    this.clearSocketRetryTimer()
+    this.recoveringSocket = true
+    this.primarySocketBound = false
+    const old = this.socket
+    this.socket = null
+    this.closeSocketOnce(old)
+    this.refreshLanEndpoints()
+    const now = this.clock.now()
+    const remaining = this.lastSocketRecoverAt !== null
+      ? SOCKET_RECOVER_COOLDOWN_MS - (now - this.lastSocketRecoverAt)
+      : 0
+    if (remaining > 0) {
+      this.socketRetryTimer = this.clock.setTimeout(() => {
+        this.socketRetryTimer = null
+        if (this.closed || !this.recoveringSocket) return
+        this.lastSocketRecoverAt = this.clock.now()
+        this.createReplacementPrimarySocket()
+      }, remaining)
+      return
+    }
+    this.lastSocketRecoverAt = now
+    this.createReplacementPrimarySocket()
+  }
+
+  private beginPrimaryBindRetry(): void {
+    if (this.closed) return
+    this.primarySocketBound = false
+    this.recoveringSocket = true
+    this.schedulePrimaryRetry()
+  }
+
+  private createReplacementPrimarySocket(): void {
+    if (this.closed) return
+    let next: DgramSocket | null = null
+    try {
+      next = dgram.createSocket('udp4')
+      next.unref?.()
+    } catch {
+      next = null
+    }
+    if (next === null) {
+      this.beginPrimaryBindRetry()
+      return
+    }
+    const sock = next
+    this.socket = sock
+    this.attachPrimarySocket(sock)
+    let settled = false
+    const fail = (): void => {
+      if (settled) return
+      settled = true
+      sock.removeListener('listening', onListening)
+      sock.removeListener('error', onBindError)
+      const wasCurrent = this.socket === sock
+      if (wasCurrent) this.socket = null
+      this.closeSocketOnce(sock)
+      if (wasCurrent) this.beginPrimaryBindRetry()
+    }
+    const onListening = (): void => {
+      if (settled) return
+      settled = true
+      sock.removeListener('error', onBindError)
+      if (this.closed || this.socket !== sock) {
+        if (this.socket === sock) this.socket = null
+        this.closeSocketOnce(sock)
+        return
+      }
+      this.recoveringSocket = false
+      this.primarySocketBound = true
+      this.socketRetryAttempt = 0
+      try { tuneUdpSocketBuffers(sock) } catch {}
+      this.refreshLanEndpoints()
+      this.reprobeSessionsAfterRecovery(4)
+      try {
+        this.options.onSocketRecovered?.(4)
+      } catch {}
+    }
+    const onBindError = (): void => {
+      fail()
+    }
+    sock.once('listening', onListening)
+    sock.once('error', onBindError)
+    try {
+      sock.bind({ port: 0, address: this.options.bindHost ?? undefined })
+    } catch {
+      fail()
+    }
+  }
+
+  private schedulePrimaryRetry(): void {
+    if (this.closed || this.socketRetryTimer !== null) return
+    const delay = socketRetryDelayMs(this.socketRetryAttempt)
+    this.socketRetryAttempt += 1
+    this.socketRetryTimer = this.clock.setTimeout(() => {
+      this.socketRetryTimer = null
+      if (this.closed || !this.recoveringSocket) return
+      this.createReplacementPrimarySocket()
+    }, delay)
+  }
+
+  private clearSocketRetryTimer(): void {
+    if (this.socketRetryTimer === null) return
+    this.clock.clearTimeout(this.socketRetryTimer)
+    this.socketRetryTimer = null
+  }
+
+  private beginIpv6Recovery(): void {
+    if (this.closed || !this.ownsSocket6 || this.recoveringSocket6) return
+    this.clearSocket6RetryTimer()
+    this.recoveringSocket6 = true
+    this.ipv6SocketBound = false
+    const old = this.socket6
+    this.socket6 = null
+    this.closeSocketOnce(old)
+    this.refreshLanEndpoints()
+    const now = this.clock.now()
+    const remaining = this.lastSocket6RecoverAt !== null
+      ? SOCKET_RECOVER_COOLDOWN_MS - (now - this.lastSocket6RecoverAt)
+      : 0
+    if (remaining > 0) {
+      this.socket6RetryTimer = this.clock.setTimeout(() => {
+        this.socket6RetryTimer = null
+        if (this.closed || !this.recoveringSocket6) return
+        this.lastSocket6RecoverAt = this.clock.now()
+        this.createReplacementIpv6Socket()
+      }, remaining)
+      return
+    }
+    this.lastSocket6RecoverAt = now
+    this.createReplacementIpv6Socket()
+  }
+
+  private beginIpv6BindRetry(): void {
+    if (this.closed) return
+    this.ipv6SocketBound = false
+    this.recoveringSocket6 = true
+    this.scheduleSocket6Retry()
+  }
+
+  private createReplacementIpv6Socket(): void {
+    if (this.closed) return
+    let next: DgramSocket | null = null
+    try {
+      next = dgram.createSocket({ type: 'udp6', ipv6Only: true })
+      next.unref?.()
+    } catch {
+      next = null
+    }
+    if (next === null) {
+      this.beginIpv6BindRetry()
+      return
+    }
+    const sock = next
+    this.socket6 = sock
+    this.attachIpv6Socket(sock)
+    let settled = false
+    const fail = (): void => {
+      if (settled) return
+      settled = true
+      sock.removeListener('listening', onListening)
+      sock.removeListener('error', onBindError)
+      const wasCurrent = this.socket6 === sock
+      if (wasCurrent) this.socket6 = null
+      this.closeSocketOnce(sock)
+      if (wasCurrent) this.beginIpv6BindRetry()
+    }
+    const onListening = (): void => {
+      if (settled) return
+      settled = true
+      sock.removeListener('error', onBindError)
+      if (this.closed || this.socket6 !== sock) {
+        if (this.socket6 === sock) this.socket6 = null
+        this.closeSocketOnce(sock)
+        return
+      }
+      this.recoveringSocket6 = false
+      this.ipv6SocketBound = true
+      this.socket6RetryAttempt = 0
+      try { tuneUdpSocketBuffers(sock) } catch {}
+      this.refreshLanEndpoints()
+      this.reprobeSessionsAfterRecovery(6)
+      try {
+        this.options.onSocketRecovered?.(6)
+      } catch {}
+    }
+    const onBindError = (): void => {
+      fail()
+    }
+    sock.once('listening', onListening)
+    sock.once('error', onBindError)
+    try {
+      sock.bind({ port: 0, address: '::' })
+    } catch {
+      fail()
+    }
+  }
+
+  private scheduleSocket6Retry(): void {
+    if (this.closed || this.socket6RetryTimer !== null) return
+    const delay = socketRetryDelayMs(this.socket6RetryAttempt)
+    this.socket6RetryAttempt += 1
+    this.socket6RetryTimer = this.clock.setTimeout(() => {
+      this.socket6RetryTimer = null
+      if (this.closed || !this.recoveringSocket6) return
+      this.createReplacementIpv6Socket()
+    }, delay)
+  }
+
+  private clearSocket6RetryTimer(): void {
+    if (this.socket6RetryTimer === null) return
+    this.clock.clearTimeout(this.socket6RetryTimer)
+    this.socket6RetryTimer = null
+  }
+
+  /** The primary socket moved to a new local port: sessions bound to the
+   *  old transport must re-probe immediately instead of waiting for the
+   *  keepalive or reprobe timers. Punching/idle sessions restart their
+   *  HELLO rounds; direct sessions send an immediate encrypted PING so
+   *  the peer learns the new source port and replies to it. */
+  private reprobeSessionsAfterRecovery(family: 4 | 6): void {
+    if (this.closed) return
+    for (const session of [...this.sessions.values()]) {
+      if (this.sessions.get(session.peerNodeId) !== session) continue
+      if (session.state === 'direct') {
+        const parsed = session.endpoint === null ? null : parseEndpoint(session.endpoint)
+        if (parsed !== null && parsed.family !== family) continue
+        // Preserve lastSeen so repeated local recoveries cannot mask a silent
+        // peer indefinitely; only an authenticated inbound reply advances it.
+        this.sendPing(session, false, false)
+        continue
+      }
+      const usesFamily = session.candidates.some((ep) => parseEndpoint(ep)?.family === family)
+      if (!usesFamily) continue
+      this.clearSessionTimers(session)
+      session.reprobeAttempts = 0
+      this.startPunchRounds(session)
+    }
+  }
+
   private boundPorts(): { port4: number; port6: number } {
     let port4 = 0
-    try { port4 = this.socket.address().port } catch { port4 = 0 }
+    if (!this.closed && !this.recoveringSocket && this.primarySocketBound && this.socket !== null) {
+      try { port4 = this.socket.address().port } catch { port4 = 0 }
+    }
     let port6 = 0
-    if (this.socket6 !== null) {
+    if (!this.closed && !this.recoveringSocket6 && this.ipv6SocketBound && this.socket6 !== null) {
       try { port6 = this.socket6.address().port } catch { port6 = 0 }
     }
     return { port4, port6 }
@@ -986,7 +1346,8 @@ export class PeerPunchManager {
 
   /** This machine's non-loopback IPv4 (and routable IPv6 when bound) addresses
    *  with our bound ports. Without a prefetched snapshot it enumerates LIVE
-   *  each call; a failed read keeps the last cached list. */
+   *  each call; a failed read keeps the cached list trimmed to currently
+   *  bound address families. */
   lanEndpoints(prefetched?: NetworkInterfacesDict | null): string[] {
     this.refreshLanEndpoints(prefetched)
     return [...this.lanEndpointList]
@@ -1251,18 +1612,18 @@ export class PeerPunchManager {
   close(): void {
     if (this.closed) return
     this.closed = true
+    this.clearSocketRetryTimer()
+    this.clearSocket6RetryTimer()
     for (const session of this.sessions.values()) this.clearSessionTimers(session)
     this.sessions.clear()
-    try {
-      this.socket.close()
-    } catch {
-    }
-    if (this.socket6 !== null) {
-      try {
-        this.socket6.close()
-      } catch {
-      }
-    }
+    const primary = this.socket
+    this.socket = null
+    this.primarySocketBound = false
+    this.closeSocketOnce(primary)
+    const secondary = this.socket6
+    this.socket6 = null
+    this.ipv6SocketBound = false
+    this.closeSocketOnce(secondary)
   }
 
   private createSession(
@@ -1398,17 +1759,32 @@ export class PeerPunchManager {
   }
 
   private refreshLanEndpoints(prefetched?: NetworkInterfacesDict | null): void {
-    const nets = prefetched !== undefined ? prefetched : this.safeReadInterfaces()
-    if (nets === null) return
-    this.lastLocalIps = collectLocalIps(nets)
     const { port4, port6 } = this.boundPorts()
-    if (port4 > 0) {
-      this.lanEndpointList = collectLanEndpoints(nets, port4, port6 > 0 ? port6 : undefined)
+    const nets = prefetched !== undefined ? prefetched : this.safeReadInterfaces()
+    if (nets === null) {
+      this.filterLanEndpointsToBoundPorts(port4, port6)
+      return
     }
+    this.lastLocalIps = collectLocalIps(nets)
+    this.lanEndpointList = collectLanEndpoints(nets, port4, port6 > 0 ? port6 : undefined)
+  }
+
+  private filterLanEndpointsToBoundPorts(port4: number, port6: number): void {
+    this.lanEndpointList = this.lanEndpointList.filter((endpoint) => {
+      const parsed = parseEndpoint(endpoint)
+      if (parsed === null) return false
+      if (parsed.family === 4) return port4 > 0 && parsed.port === port4
+      return port6 > 0 && parsed.port === port6
+    })
   }
 
   private socketForFamily(family: 4 | 6): DgramSocket | null {
-    return family === 6 ? this.socket6 : this.socket
+    if (family === 6) {
+      if (this.closed || this.recoveringSocket6 || !this.ipv6SocketBound || this.socket6 === null) return null
+      return this.socket6
+    }
+    if (this.closed || this.recoveringSocket || !this.primarySocketBound || this.socket === null) return null
+    return this.socket
   }
 
   private startPunchRounds(session: PunchSession): void {
@@ -1630,7 +2006,8 @@ export class PeerPunchManager {
       if (!targetSocket) continue
       try {
         targetSocket.send(packet, parsed.port, parsed.host)
-      } catch {
+      } catch (err) {
+        this.handleSocketSendFailure(targetSocket, err)
       }
     }
   }
@@ -1655,7 +2032,18 @@ export class PeerPunchManager {
     if (!targetSocket) return
     try {
       targetSocket.send(packet, rinfo.port, rinfo.address)
-    } catch {
+    } catch (err) {
+      this.handleSocketSendFailure(targetSocket, err)
+    }
+  }
+
+  private handleSocketSendFailure(sock: DgramSocket, err: unknown): void {
+    if (this.closed) return
+    if ((err as NodeJS.ErrnoException | undefined)?.code !== 'ERR_SOCKET_DGRAM_NOT_RUNNING') return
+    if (sock === this.socket && this.ownsSocket && !this.recoveringSocket) {
+      this.beginPrimaryRecovery()
+    } else if (sock === this.socket6 && this.ownsSocket6 && !this.recoveringSocket6) {
+      this.beginIpv6Recovery()
     }
   }
 
@@ -1898,7 +2286,8 @@ export class PeerPunchManager {
     if (!targetSocket) return
     try {
       targetSocket.send(frame, parsed.port, parsed.host)
-    } catch {
+    } catch (err) {
+      this.handleSocketSendFailure(targetSocket, err)
     }
   }
 }

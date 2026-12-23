@@ -41,6 +41,28 @@ const PONG_DELAY_MS = 10
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const randomHex = (bytes) => crypto.randomBytes(bytes).toString('hex')
 
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+async function withTimeout(promise, ms, label) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} within ${ms}ms`)), ms)
+  })
+  try {
+    return await Promise.race([promise, timeout])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function waitFor(predicate, label = 'condition', ms = 3000) {
   const deadline = Date.now() + ms
   while (Date.now() < deadline) {
@@ -4308,6 +4330,261 @@ test('PeerEngine parses peer natType and portDelta from welcome, peer-joined, an
     () => sentPorts.some((p) => p.host === '127.0.0.1' && p.port === 42010),
     'punch-coordinate updated portDelta triggers new stride-predicted HELLO',
   )
+})
+
+test('PeerEngine delegates UDP socket ownership to PeerPunchManager, recovers on fatal error, re-runs STUN on new socket, and re-punches eligible peers', async (t) => {
+  const gateway = await startFakeWsGateway()
+  const stunListener = await startProbeListener()
+  const peerListener = await startProbeListener()
+  t.after(async () => {
+    await peerListener.close()
+    await stunListener.close()
+    await gateway.close()
+  })
+
+  const createdUdp4 = []
+  const listening = new WeakMap()
+  const sentBySocket = new WeakMap()
+  const origCreateSocket = dgram.createSocket.bind(dgram)
+  t.mock.method(dgram, 'createSocket', (opts) => {
+    const sock = origCreateSocket(opts)
+    const type = typeof opts === 'string' ? opts : opts?.type
+    if (type === 'udp4') {
+      const ready = deferred()
+      listening.set(sock, ready.promise)
+      sock.once('listening', () => ready.resolve())
+      const sends = []
+      sentBySocket.set(sock, sends)
+      const origSend = sock.send.bind(sock)
+      sock.send = (...args) => {
+        sends.push(args[1])
+        return origSend(...args)
+      }
+      createdUdp4.push(sock)
+    }
+    return sock
+  })
+
+  const clock = manualClock()
+
+  const peerIdentity = generatePeerIdentity()
+  gateway.welcome = authorizedWelcome({
+    stun: { primaryPort: stunListener.port, altPort: null },
+    peers: [
+      {
+        nodeId: peerIdentity.nodeId,
+        publicKeyHex: peerIdentity.publicKeyHex,
+        name: 'peer-recover',
+        lanEndpoints: [`127.0.0.1:${peerListener.port}`],
+        reflexiveEndpoint: null,
+        connSeq: 1,
+      },
+    ],
+  })
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-udp-recover-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const stateFile = path.join(home, 'zen-remote-state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  const networkId = randomHex(8)
+  writePeerNetwork(stateFile, {
+    gatewayWsUrl: `ws://127.0.0.1:${gateway.port}`,
+    gatewayHttpOrigin: `http://127.0.0.1:${gateway.port}`,
+    networkId,
+    joinedAt: 1,
+  })
+  const logs = []
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'test',
+    serverName: () => 'recover-node',
+    clock,
+    stunProbeTimeoutMs: 120,
+    punch: {
+      punchIntervalMs: 30,
+      punchRounds: 2,
+      punchWindowMs: 120,
+      reprobeInitialDelaysMs: [60_000, 60_000],
+      reprobeIntervalMs: 60_000,
+      enableIpv6: false,
+    },
+    log: (line) => logs.push(line),
+  })
+  t.after(() => engine.stop())
+  engine.resumeFromState()
+
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'engine authorized')
+  await waitFor(() => stunListener.packets.length >= 1, 'initial STUN probe sent')
+  await waitFor(() => peerListener.packets.some((p) => p.parsed?.kind === 'zr-hello'), 'initial peer HELLO sent')
+  // Advance the virtual clock through the punch window so the peer enters idle
+  // and recovery must actively re-punch it.
+  clock.advance(120)
+  await waitFor(() => engine.status().peers[0]?.path === 'relay', 'peer fell back to relay after punch window')
+
+  assert.equal(createdUdp4.length, 1, 'PeerPunchManager owns the single production udp4 socket')
+  const firstSock = createdUdp4[0]
+  const firstPort = firstSock.address().port
+  assert.equal(stunListener.packets[0].rinfo.port, firstPort, 'initial STUN probe uses primary socket')
+  assert.equal(
+    peerListener.packets.find((p) => p.parsed?.kind === 'zr-hello').rinfo.port,
+    firstPort,
+    'initial peer HELLO uses primary socket',
+  )
+
+  const stunCountBefore = stunListener.packets.length
+  const helloCountBefore = peerListener.packets.filter((p) => p.parsed?.kind === 'zr-hello').length
+
+  // Emit fatal error on the live owned socket
+  firstSock.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
+
+  assert.equal(createdUdp4.length, 2, 'replacement udp4 socket created immediately')
+  const secondSock = createdUdp4[1]
+  assert.notEqual(secondSock, firstSock, 'recovery binds a distinct replacement socket instance')
+  await withTimeout(listening.get(secondSock), 1000, 'replacement udp4 socket bound')
+  const secondPort = secondSock.address().port
+
+  await waitFor(
+    () => stunListener.packets.slice(stunCountBefore).some((p) => p.parsed?.type === 'stun-probe' && p.rinfo.port === secondPort),
+    'STUN probe re-sent on replacement socket',
+  )
+  await waitFor(
+    () => peerListener.packets.slice(helloCountBefore).some((p) => p.parsed?.kind === 'zr-hello' && p.rinfo.port === secondPort),
+    'eligible peer re-punched on replacement socket',
+  )
+
+  // While forceRelay is active, socket recovery stays silent (no STUN probe or re-punch)
+  gateway.send({ type: 'network-updated', networkId, forceRelay: true })
+  await waitFor(() => engine.status().forceRelay === true, 'forceRelay enabled')
+  const stunCountForceRelay = stunListener.packets.length
+  const helloCountForceRelay = peerListener.packets.filter((p) => p.parsed?.kind === 'zr-hello').length
+
+  clock.advance(1_000)
+  secondSock.emit('error', Object.assign(new Error('net unreachable'), { code: 'ENETUNREACH' }))
+  assert.equal(createdUdp4.length, 3, 'third udp4 socket created under forceRelay')
+  const thirdSock = createdUdp4[2]
+  await withTimeout(listening.get(thirdSock), 1000, 'third udp4 socket bound')
+  assert.deepEqual(sentBySocket.get(thirdSock), [], 'no STUN probe or peer frame leaves the socket during forceRelay')
+  assert.equal(stunListener.packets.length, stunCountForceRelay, 'no STUN probe during forceRelay')
+  assert.equal(
+    peerListener.packets.filter((p) => p.parsed?.kind === 'zr-hello').length,
+    helloCountForceRelay,
+    'no peer re-punch during forceRelay',
+  )
+})
+
+test('PeerEngine skips STUN while the primary UDP socket is recovering and probes once on the bound replacement', async (t) => {
+  const gateway = await startFakeWsGateway()
+  const stunListener = await startProbeListener()
+  t.after(async () => {
+    await stunListener.close()
+    await gateway.close()
+  })
+
+  const createdUdp4 = []
+  const listening = new WeakMap()
+  const sentBySocket = new WeakMap()
+  const deferredBinds = []
+  let deferNextBind = false
+  const origCreateSocket = dgram.createSocket.bind(dgram)
+  t.mock.method(dgram, 'createSocket', (opts) => {
+    const sock = origCreateSocket(opts)
+    const type = typeof opts === 'string' ? opts : opts?.type
+    if (type === 'udp4') {
+      const ready = deferred()
+      listening.set(sock, ready.promise)
+      sock.once('listening', () => ready.resolve())
+      const sends = []
+      sentBySocket.set(sock, sends)
+      const origSend = sock.send.bind(sock)
+      sock.send = (...args) => {
+        sends.push(args[1])
+        return origSend(...args)
+      }
+      if (deferNextBind) {
+        deferNextBind = false
+        const origBind = sock.bind.bind(sock)
+        sock.bindCalls = []
+        sock.bind = (...args) => {
+          sock.bindCalls.push(args)
+          if (sock.bindCalls.length > 1) {
+            throw Object.assign(new Error('bind already called'), { code: 'ERR_SOCKET_BIND_ALREADY_CALLED' })
+          }
+          deferredBinds.push(() => origBind(...args))
+        }
+      }
+      createdUdp4.push(sock)
+    }
+    return sock
+  })
+
+  const clock = manualClock()
+
+  gateway.welcome = authorizedWelcome({
+    stun: { primaryPort: stunListener.port, altPort: null },
+    peers: [],
+  })
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-udp-stun-recover-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const stateFile = path.join(home, 'zen-remote-state.json')
+  const identity = ensurePeerIdentity(stateFile)
+  const networkId = randomHex(8)
+  writePeerNetwork(stateFile, {
+    gatewayWsUrl: `ws://127.0.0.1:${gateway.port}`,
+    gatewayHttpOrigin: `http://127.0.0.1:${gateway.port}`,
+    networkId,
+    joinedAt: 1,
+  })
+  const engine = createPeerEngine({
+    stateFile,
+    identity,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'test',
+    serverName: () => 'stun-recover-node',
+    clock,
+    stunProbeTimeoutMs: 120,
+    punch: { enableIpv6: false },
+    log: () => {},
+  })
+  t.after(() => engine.stop())
+  engine.resumeFromState()
+
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'engine authorized')
+  await waitFor(() => stunListener.packets.length >= 1, 'initial STUN probe sent')
+  assert.equal(createdUdp4.length, 1, 'PeerPunchManager owns the single production udp4 socket')
+  const firstSock = createdUdp4[0]
+  const firstPort = firstSock.address().port
+  assert.equal(stunListener.packets[0].rinfo.port, firstPort, 'initial STUN probe uses primary socket')
+
+  deferNextBind = true
+  firstSock.emit('error', Object.assign(new Error('bad fd'), { code: 'EBADF' }))
+  assert.equal(createdUdp4.length, 2, 'replacement udp4 socket created immediately')
+  const secondSock = createdUdp4[1]
+  assert.equal(secondSock.bindCalls.length, 1, 'replacement bind called once')
+  assert.deepEqual(secondSock.bindCalls[0], [{ port: 0, address: '0.0.0.0' }])
+
+  const stunBeforeReprobe = stunListener.packets.length
+  engine.reprobePunch()
+  await Promise.resolve()
+  assert.equal(secondSock.bindCalls.length, 1, 'concurrent reprobe never calls bind(0) on the recovering socket')
+  assert.deepEqual(sentBySocket.get(secondSock), [], 'recovering socket sends nothing while unbound')
+  assert.equal(stunListener.packets.length, stunBeforeReprobe, 'STUN probe is skipped while the primary socket recovers')
+
+  deferredBinds.shift()()
+  await withTimeout(listening.get(secondSock), 1000, 'replacement udp4 socket bound')
+  const secondPort = secondSock.address().port
+  assert.notEqual(secondSock, firstSock, 'recovery binds a distinct replacement socket instance')
+  await waitFor(
+    () => stunListener.packets.slice(stunBeforeReprobe).some(
+      (packet) => packet.parsed?.type === 'stun-probe' && packet.rinfo.port === secondPort,
+    ),
+    'STUN probe sent on the bound replacement socket',
+  )
+  assert.equal(secondSock.bindCalls.length, 1)
 })
 
 test('punch-coordinate honors startAfterMs via injected clock, clamps upper bound, and cancels superseded/dropped timers', async (t) => {
