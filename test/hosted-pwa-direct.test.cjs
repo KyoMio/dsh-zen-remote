@@ -7280,13 +7280,27 @@ test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 
     assert.equal(client.intervals.size, 0)
   }
 
-  // 3. /pwa/direct/ice returning 401 or 403 stops without fallbackStuns or PeerConnection, sets pwa.authLost, and cancels the ICE timer.
+  // 3. /pwa/direct/ice returning 401 or 403 stops without fallbackStuns or PeerConnection, aborts stalled body via cancelIce(), sets pwa.authLost, and cancels the ICE timer.
   for (const status of [401, 403]) {
+    let iceAbortSignal = null
+    let jsonCalled = false
     const client = await bootAuthClient({
-      onIceFetch: async () => ({ ok: false, status, json: async () => ({ ok: false }) }),
+      onIceFetch: (_calls, init) => {
+        iceAbortSignal = init?.signal || null
+        return Promise.resolve({
+          ok: false,
+          status,
+          json: () => {
+            jsonCalled = true
+            return new Promise(() => {})
+          },
+        })
+      },
     })
     assert.equal(client.iceCalls(), 1)
     assert.equal(client.signalCalls(), 0)
+    assert.equal(jsonCalled, false, `ICE ${status} must stop before awaiting stalled response body`)
+    assert.equal(iceAbortSignal?.aborted, true, `ICE ${status} must abort controller via cancelIce() to cancel stalled body`)
     assert.equal(client.peers.length, 0, `ICE ${status} must not fall back to STUN or create RTCPeerConnection`)
     assert.equal(client.timeouts.size, 0, `ICE ${status} must clear the 3s ICE fetch timeout`)
     assert.equal(client.stats().iceConfigFallbacks, 0)
@@ -7580,5 +7594,181 @@ test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 
     assert.equal(client.intervals.size, 0, 'pingTimer must still be cleared when WS listener throws')
     assert.equal(client.stats().mode, 'road-b')
     assert.equal(client.pwa.connectionState?.reason, 'auth-lost')
+  }
+
+  // 12. fallbackToRoadB() detaches dc/pc before WS close callbacks and preserves 'auth-lost' if a WS callback synchronously triggers auth-lost during a normal dc-error fallback.
+  {
+    const client = await bootAuthClient()
+    assert.equal(client.stats().mode, 'direct')
+    const ws = new client.window.WebSocket('wss://pwa.test/api/ws')
+    let wsCloseTriggeredAuthLost = false
+    ws.onclose = () => {
+      wsCloseTriggeredAuthLost = true
+      client.dispatchAuthLost()
+    }
+
+    client.peers[0].dc.onerror()
+    assert.equal(wsCloseTriggeredAuthLost, true)
+    assert.equal(client.peers[0].closedCount, 1, 'pc must be detached before WS callbacks and closed exactly once')
+    assert.equal(client.peers[0].dc.closedCount, 1, 'dc must be detached before WS callbacks and closed exactly once')
+    assert.equal(client.stats().mode, 'road-b')
+    assert.equal(client.pwa.authLost, true)
+    assert.equal(client.pwa.connectionState?.reason, 'auth-lost', 'outer dc-error fallback must not overwrite auth-lost')
+    assert.equal(client.stateEvents.at(-1).reason, 'auth-lost', 'last connection-state event must remain auth-lost')
+    assert.equal(client.stats().iceRestarts, 0, 'no ICE restart should be scheduled after synchronous auth-lost')
+    assert.equal(client.timeouts.size, 0)
+    await client.triggerAllRecoveryEvents()
+  }
+})
+
+test('inject.js clears and guards in-memory sessionListPrefetch on SW auth-lost and ICE 401', async () => {
+  const INJECT_JS = fs.readFileSync(path.join(__dirname, '..', 'pwa', 'inject.js'), 'utf8')
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 12; i += 1) await Promise.resolve()
+  }
+  const makeSessionListBody = (rpcId) => JSON.stringify({
+    type: 'client-request',
+    rpcId,
+    method: 'session/list',
+    payload: { args: { _request: {} } },
+  })
+  const makeCatalogRes = () => ({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-type': 'application/json' }),
+    json: async () => ({
+      type: 'server-response',
+      rpcId: 'dsh-boot-prefetch-session-list',
+      result: { ok: true, sessions: [{ id: 'stale-sess-1' }] },
+    }),
+  })
+  const make401Res = () => new Response(JSON.stringify({ ok: false, error: 'unauthorized' }), {
+    status: 401,
+    headers: { 'Content-Type': 'application/json' },
+  })
+
+  const bootInjectPrefetch = ({ deferPrefetch = false } = {}) => {
+    let resolvePrefetch = null
+    let fetchCalls = 0
+    const swMsgListeners = []
+    const fakeDoc = {
+      documentElement: { getAttribute: () => 'phone' },
+      head: { appendChild() {} },
+      body: { appendChild() {}, querySelector: () => null },
+      visibilityState: 'visible',
+      readyState: 'complete',
+      addEventListener() {},
+      removeEventListener() {},
+      getElementById: () => null,
+      createElement: () => ({ style: {}, setAttribute() {}, addEventListener() {}, appendChild() {} }),
+    }
+    const fakeWin = {
+      location: { origin: 'https://demo.zr.local', pathname: '/', search: '', hash: '', href: 'https://demo.zr.local/', replace() {} },
+      navigator: {
+        userAgent: 'TestAgent',
+        standalone: false,
+        serviceWorker: {
+          addEventListener: (ev, fn) => { if (ev === 'message') swMsgListeners.push(fn) },
+          register: () => Promise.resolve({ active: null, installing: null, waiting: null, addEventListener() {}, update() { return Promise.resolve() } }),
+          ready: new Promise(() => {}),
+        },
+      },
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+      addEventListener() {},
+      removeEventListener() {},
+      dispatchEvent() {},
+      localStorage: { getItem() { return null }, setItem() {}, removeItem() {} },
+      sessionStorage: { getItem() { return null }, setItem() {}, removeItem() {} },
+      __DSH_PWA_BOOT__: { build: 'test', hosted: true },
+      Response,
+      fetch: (url) => {
+        if (String(url) !== '/api/session/list') {
+          return Promise.resolve({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({}) })
+        }
+        fetchCalls += 1
+        if (fetchCalls === 1) {
+          if (deferPrefetch) return new Promise((resolve) => { resolvePrefetch = resolve })
+          return Promise.resolve(makeCatalogRes())
+        }
+        return Promise.resolve(make401Res())
+      },
+    }
+    const ctx = vm.createContext({
+      window: fakeWin,
+      document: fakeDoc,
+      location: fakeWin.location,
+      navigator: fakeWin.navigator,
+      localStorage: fakeWin.localStorage,
+      sessionStorage: fakeWin.sessionStorage,
+      CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init?.detail } },
+      URL,
+      Response,
+      Headers,
+      MutationObserver: class { observe() {} disconnect() {} },
+      fetch: fakeWin.fetch,
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+      setInterval: () => 1,
+      clearInterval: () => {},
+      requestAnimationFrame: () => 1,
+    })
+    vm.runInContext(INJECT_JS, ctx)
+    return {
+      win: fakeWin,
+      fetchCalls: () => fetchCalls,
+      resolvePrefetch: () => resolvePrefetch && resolvePrefetch(makeCatalogRes()),
+      triggerSwAuthLost: () => {
+        for (const fn of swMsgListeners) fn({ data: { type: 'dsh-pwa-auth-lost' } })
+      },
+      triggerIce401AuthLost: () => {
+        fakeWin.__DSH_PWA__.authLost = true
+      },
+    }
+  }
+
+  // 1. Completed prefetch cleared on SW dsh-pwa-auth-lost -> subsequent session/list hits origFetch (401), not stale 200.
+  {
+    const env = bootInjectPrefetch({ deferPrefetch: false })
+    await flushMicrotasks()
+    assert.equal(env.fetchCalls(), 1)
+    env.triggerSwAuthLost()
+    const res = await env.win.fetch('/api/session/list', { method: 'POST', body: makeSessionListBody('rpc-after-sw') })
+    assert.equal(env.fetchCalls(), 2, 'post-SW-auth-lost session/list must bypass cleared prefetch')
+    assert.equal(res.status, 401, 'post-SW-auth-lost session/list must not return stale 200 catalog')
+  }
+
+  // 2. Completed prefetch guarded when ICE 401 sets window.__DSH_PWA__.authLost = true -> subsequent session/list hits origFetch (401).
+  {
+    const env = bootInjectPrefetch({ deferPrefetch: false })
+    await flushMicrotasks()
+    assert.equal(env.fetchCalls(), 1)
+    env.triggerIce401AuthLost()
+    const res = await env.win.fetch('/api/session/list', { method: 'POST', body: makeSessionListBody('rpc-after-ice-401') })
+    assert.equal(env.fetchCalls(), 2, 'post-ICE-401 session/list must bypass in-memory prefetch')
+    assert.equal(res.status, 401, 'post-ICE-401 session/list must not return stale 200 catalog')
+  }
+
+  // 3. In-flight prefetch consumed before SW auth-lost resolves after auth-lost -> must fall through to origFetch (401), not stale 200.
+  {
+    const env = bootInjectPrefetch({ deferPrefetch: true })
+    assert.equal(env.fetchCalls(), 1)
+    const pendingRes = env.win.fetch('/api/session/list', { method: 'POST', body: makeSessionListBody('rpc-inflight-sw') })
+    env.triggerSwAuthLost()
+    env.resolvePrefetch()
+    const res = await pendingRes
+    assert.equal(env.fetchCalls(), 2, 'in-flight prefetch resolving after SW auth-lost must fall through to origFetch')
+    assert.equal(res.status, 401, 'in-flight prefetch resolving after SW auth-lost must not synthesize 200 catalog')
+  }
+
+  // 4. In-flight prefetch consumed before ICE 401 resolves after window.__DSH_PWA__.authLost = true -> must fall through to origFetch (401).
+  {
+    const env = bootInjectPrefetch({ deferPrefetch: true })
+    assert.equal(env.fetchCalls(), 1)
+    const pendingRes = env.win.fetch('/api/session/list', { method: 'POST', body: makeSessionListBody('rpc-inflight-ice-401') })
+    env.triggerIce401AuthLost()
+    env.resolvePrefetch()
+    const res = await pendingRes
+    assert.equal(env.fetchCalls(), 2, 'in-flight prefetch resolving after ICE 401 must fall through to origFetch')
+    assert.equal(res.status, 401, 'in-flight prefetch resolving after ICE 401 must not synthesize 200 catalog')
   }
 })

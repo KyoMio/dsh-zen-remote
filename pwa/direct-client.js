@@ -530,6 +530,7 @@
   }
 
   function fallbackToRoadB(reason, shouldRestart, immediateRestart) {
+    var wasAuthLost = isAuthLost()
     connectToken += 1
     clearIceTimers()
     if (resumeProbeTimer) { clearTimeout(resumeProbeTimer); resumeProbeTimer = null }
@@ -555,6 +556,10 @@
     stats.selectedCandidatePairType = null
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null }
     clearDcOutbound(reason)
+    var channel = dc
+    var peer = pc
+    dc = null
+    pc = null
     pendingHttp.forEach(function (entry) {
       if (typeof entry.cleanup === 'function') {
         try { entry.cleanup() } catch (e0) {}
@@ -574,13 +579,13 @@
     for (var wi = 0; wi < wsList.length; wi += 1) {
       try { wsList[wi]._closeFromBridge(1006, reason) } catch (e) {}
     }
-    var channel = dc
-    var peer = pc
-    dc = null
-    pc = null
     try { if (channel) channel.close() } catch (e) {}
     try { if (peer) peer.close() } catch (e) {}
-    emitConnectionState('road-b', reason)
+    if (!wasAuthLost && isAuthLost()) {
+      if (!authLost) stopForAuthLost('auth-lost')
+    } else {
+      emitConnectionState('road-b', reason)
+    }
     if (shouldRestart && !directDisabled && !isAuthLost()) scheduleIceRestart(immediateRestart === true)
   }
 
@@ -974,9 +979,7 @@
         return null
       }
       if (res && (res.status === 401 || res.status === 403)) {
-        settled = true
-        if (timer) { clearTimeout(timer); timer = null }
-        if (activeIceCancel === cancelIce) activeIceCancel = null
+        cancelIce()
         stopForAuthLost('auth-lost')
         return null
       }
