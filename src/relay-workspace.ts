@@ -133,6 +133,8 @@ interface LiveWorkspaceTracker {
   readonly environments: ReadonlyMap<string, Record<string, unknown>>
   readonly sessionIds: ReadonlySet<string>
   isHealthy(): boolean
+  isPresent(): boolean
+  markDeleteDispatched(): void
   waitForRemove(timeoutMs?: number): Promise<void>
   close(): void
 }
@@ -147,6 +149,7 @@ async function openLiveWorkspaceTracker(
   let healthy = true
   let endedReason: string | null = null
   let removeSeen = false
+  let deleteDispatched = false
   let resolveRemove!: () => void
   const removePromise = new Promise<void>((resolve) => {
     resolveRemove = resolve
@@ -265,7 +268,7 @@ async function openLiveWorkspaceTracker(
         while (!closed && !streamAbort.signal.aborted) {
           const step = await iterator.next()
           if (step.done) {
-            if (!closed && !removeSeen) {
+            if (!closed && !(deleteDispatched && removeSeen)) {
               healthy = false
               endedReason = 'Workspace follow stream ended unexpectedly'
             }
@@ -310,8 +313,12 @@ async function openLiveWorkspaceTracker(
   }
 
   const isHealthy = (): boolean => healthy && endedReason === null
+  const isPresent = (): boolean => workspaces.has(workspaceId)
+  const markDeleteDispatched = (): void => {
+    deleteDispatched = true
+  }
 
-  return { workspaces, environments, sessionIds, isHealthy, waitForRemove, close }
+  return { workspaces, environments, sessionIds, isHealthy, isPresent, markDeleteDispatched, waitForRemove, close }
 }
 
 export async function buildExistingPathKeys(
@@ -400,18 +407,18 @@ function extractExplicitInvalidPaths(error: unknown): string[] | undefined {
 }
 
 async function findPhysicalDuplicatePaths(
-  resources: readonly { readonly kind: 'dir'; readonly path: string }[],
+  entries: readonly { readonly path: string; readonly rawPath?: string }[],
   platform: NodeJS.Platform,
 ): Promise<string[]> {
   const pathApi = pathApiFor(platform)
   const seen = new Set<string>()
   const reported = new Set<string>()
   const duplicates: string[] = []
-  for (const resource of resources) {
-    let key = normalizePathKey(resource.path, platform)
-    if (isFullyQualifiedPath(resource.path, platform)) {
+  for (const entry of entries) {
+    let key = normalizePathKey(entry.path, platform)
+    if (isFullyQualifiedPath(entry.path, platform)) {
       try {
-        const canonical = await fsRealpath(pathApi.resolve(resource.path))
+        const canonical = await fsRealpath(pathApi.resolve(entry.path))
         key = normalizePathKey(canonical, platform)
       } catch {
       }
@@ -419,7 +426,7 @@ async function findPhysicalDuplicatePaths(
     if (seen.has(key)) {
       if (!reported.has(key)) {
         reported.add(key)
-        duplicates.push(resource.path)
+        duplicates.push(entry.rawPath ?? entry.path)
       }
     } else {
       seen.add(key)
@@ -702,6 +709,7 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
               args: { request: { workspaceId } },
               signal: hangUp.signal,
             }, options.getPeer))
+            if (hangUp.signal.aborted) return true
             const sessionId = isPlainObject(sessionResult) && typeof sessionResult.sessionId === 'string' && sessionResult.sessionId !== ''
               ? sessionResult.sessionId
               : undefined
@@ -951,16 +959,16 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
             }
             let invalidPaths: string[]
             let duplicatePaths: string[]
-            let normalizedResources: Array<{ kind: 'dir'; path: string }>
+            let normalizedEntries: Array<{ readonly resource: { readonly kind: 'dir'; readonly path: string }; readonly rawPath: string }>
             try {
               const validated = await runWithFsLimiter(options.fsLimiter, async () => {
                 let resolvedRoots: readonly string[] | undefined
                 let rootsUnavailable = false
                 const bad: string[] = []
-                const normalized: Array<{ kind: 'dir'; path: string }> = []
+                const entries: Array<{ readonly resource: { readonly kind: 'dir'; readonly path: string }; readonly rawPath: string }> = []
                 for (const resource of parsedResources.resources) {
                   if (await isExistingStoredPath(resource.path, existingKeys, platform)) {
-                    normalized.push({ kind: 'dir', path: resource.path })
+                    entries.push({ resource: { kind: 'dir', path: resource.path }, rawPath: resource.path })
                     continue
                   }
                   if (rootsUnavailable) {
@@ -975,7 +983,7 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
                       signal: hangUp.signal,
                       resolvedRoots,
                     })
-                    normalized.push({ kind: 'dir', path: canonical })
+                    entries.push({ resource: { kind: 'dir', path: canonical }, rawPath: resource.path })
                   } catch (error) {
                     if (error instanceof RemoteFsError && error.code === 'directory-picker/unavailable') {
                       rootsUnavailable = true
@@ -983,12 +991,17 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
                     bad.push(resource.path)
                   }
                 }
-                const dupes = bad.length === 0 ? await findPhysicalDuplicatePaths(normalized, platform) : []
-                return { invalidPaths: bad, duplicatePaths: dupes, normalizedResources: normalized }
+                const dupes = bad.length === 0
+                  ? await findPhysicalDuplicatePaths(
+                    entries.map((entry) => ({ path: entry.resource.path, rawPath: entry.rawPath })),
+                    platform,
+                  )
+                  : []
+                return { invalidPaths: bad, duplicatePaths: dupes, normalizedEntries: entries }
               })
               invalidPaths = validated.invalidPaths
               duplicatePaths = validated.duplicatePaths
-              normalizedResources = validated.normalizedResources
+              normalizedEntries = validated.normalizedEntries
             } catch (error) {
               if (error instanceof RemoteFsError && error.code === 'too-many-invokes') {
                 sendSafe(res, 429, {
@@ -1034,6 +1047,7 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
               return true
             }
             if (hangUp.signal.aborted) return true
+            const normalizedResources = normalizedEntries.map((entry) => entry.resource)
             try {
               const updateResult = await options.gateway.invoke(withPeer({
                 namespace: 'workspace',
@@ -1055,13 +1069,18 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
                 if (code === 'workspace/environment-resources-invalid') {
                   try {
                     failedPaths = await runWithFsLimiter(options.fsLimiter, async () => {
-                      const flagged = new Set<string>(await findPhysicalDuplicatePaths(normalizedResources, platform))
-                      for (const resource of normalizedResources) {
-                        if (!(await isReadableDirectory(resource.path, platform))) {
-                          flagged.add(resource.path)
+                      const dupes = await findPhysicalDuplicatePaths(
+                        normalizedEntries.map((entry) => ({ path: entry.resource.path, rawPath: entry.rawPath })),
+                        platform,
+                      )
+                      if (dupes.length > 0) return dupes
+                      const unreadable: string[] = []
+                      for (const entry of normalizedEntries) {
+                        if (!(await isReadableDirectory(entry.resource.path, platform))) {
+                          unreadable.push(entry.resource.path)
                         }
                       }
-                      return [...flagged]
+                      return unreadable
                     })
                   } catch (recheckError) {
                     if (recheckError instanceof RemoteFsError && recheckError.code === 'too-many-invokes') {
@@ -1117,28 +1136,26 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
             sendSafe(res, 500, { ok: false, error: { code: 'internal', message: errorMessageOf(error) } })
             return true
           }
-          try {
+          const checkTracker = (): boolean => {
             if (!tracker.isHealthy()) {
               sendSafe(res, 500, { ok: false, error: { code: 'internal', message: FOLLOW_TERMINATED_MESSAGE } })
-              return true
+              return false
             }
-            if (!tracker.workspaces.has(workspaceId)) {
+            if (!tracker.isPresent()) {
               sendSafe(res, 404, { ok: false, error: { code: 'workspace/not-found', message: `Workspace "${workspaceId}" not found` } })
-              return true
+              return false
             }
+            return true
+          }
+          try {
+            if (!checkTracker()) return true
             const checkedIds = new Set<string>()
             while (true) {
-              if (!tracker.isHealthy()) {
-                sendSafe(res, 500, { ok: false, error: { code: 'internal', message: FOLLOW_TERMINATED_MESSAGE } })
-                return true
-              }
+              if (!checkTracker()) return true
               const pendingIds = [...tracker.sessionIds].filter((id) => !checkedIds.has(id))
               if (pendingIds.length === 0) {
                 await new Promise<void>((resolve) => setImmediate(resolve))
-                if (!tracker.isHealthy()) {
-                  sendSafe(res, 500, { ok: false, error: { code: 'internal', message: FOLLOW_TERMINATED_MESSAGE } })
-                  return true
-                }
+                if (!checkTracker()) return true
                 if ([...tracker.sessionIds].every((id) => checkedIds.has(id))) break
                 continue
               }
@@ -1213,10 +1230,8 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
               }
             }
             if (hangUp.signal.aborted) return true
-            if (!tracker.isHealthy()) {
-              sendSafe(res, 500, { ok: false, error: { code: 'internal', message: FOLLOW_TERMINATED_MESSAGE } })
-              return true
-            }
+            if (!checkTracker()) return true
+            tracker.markDeleteDispatched()
             try {
               await options.gateway.invoke(withPeer({
                 namespace: 'workspace',

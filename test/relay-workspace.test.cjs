@@ -1477,16 +1477,41 @@ test('MF-01: concurrent delete waits for create follow-up session/create + share
   const sessionCreateStarted = new Promise((resolve) => { markSessionCreateStarted = resolve })
   let releaseSessionCreate
   const sessionCreateGate = new Promise((resolve) => { releaseSessionCreate = resolve })
+  let sessionCreateFinished = false
+  let sawFollowBeforeCreateDone = false
+  let sawDeleteBeforeCreateDone = false
+  let sawStoreSharedAtDelete = false
 
   const { srv, store, state } = await makeRelayHarness(cleanup, base, {
+    streamImpl: async (call) => {
+      if (call.namespace === 'workspace' && call.method === 'follow' && !sessionCreateFinished) {
+        sawFollowBeforeCreateDone = true
+      }
+      return undefined
+    },
     invokeImpl: async (call) => {
       if (call.namespace === 'session' && call.method === 'create') {
         markSessionCreateStarted()
         await sessionCreateGate
+        sessionCreateFinished = true
+      }
+      if (call.namespace === 'workspace' && call.method === 'delete') {
+        if (!sessionCreateFinished) sawDeleteBeforeCreateDone = true
+        sawStoreSharedAtDelete = store.list().length === 1
       }
       return undefined
     },
   })
+
+  let markDeleteBodyRead
+  const deleteBodyRead = new Promise((resolve) => { markDeleteBodyRead = resolve })
+  const onRequest = (req) => {
+    if (req.url === '/_dsh/zen-remote/relay/v1/workspaces/delete') {
+      req.once('end', markDeleteBodyRead)
+    }
+  }
+  srv.server.on('request', onRequest)
+  cleanup.add(() => srv.server.off('request', onRequest))
 
   const createPromise = sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/create', {
     headers: RELAY_AUTH,
@@ -1498,12 +1523,10 @@ test('MF-01: concurrent delete waits for create follow-up session/create + share
     headers: RELAY_AUTH,
     body: { workspaceId: 'ws-1' },
   })
-  await new Promise((resolve) => setTimeout(resolve, 25))
-  assert.equal(
-    state.calls.some((c) => c.namespace === 'workspace' && c.method === 'delete'),
-    false,
-    'delete must wait until create finishes session/create and share',
-  )
+  await deleteBodyRead
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(sawFollowBeforeCreateDone, false, 'delete must not open follow stream before create finishes')
+  assert.equal(sawDeleteBeforeCreateDone, false, 'delete must wait until create finishes session/create and share')
 
   releaseSessionCreate()
   const [createRes, deleteRes] = await Promise.all([createPromise, deletePromise])
@@ -1511,8 +1534,68 @@ test('MF-01: concurrent delete waits for create follow-up session/create + share
   assert.equal(typeof createRes.json.sessionId, 'string')
   assert.equal(deleteRes.status, 200)
   assert.equal(deleteRes.json.deleted, true)
+  assert.equal(sawFollowBeforeCreateDone, false)
+  assert.equal(sawDeleteBeforeCreateDone, false)
+  assert.equal(sawStoreSharedAtDelete, true, 'create must share initial session before delete runs')
   assert.ok(deleteRes.json.unsharedSessionIds.includes(createRes.json.sessionId))
   assert.equal(store.isShared(createRes.json.sessionId), false)
+})
+
+test('MF-01: client disconnect while session/create is pending skips store.share even if host returns sess-late', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const base = makeTempDir(cleanup, 'dsh-relay-mf01-abort-')
+  const projDir = path.join(base, 'proj')
+  fs.mkdirSync(projDir, { recursive: true })
+
+  let sessionCreateSignal
+  let markSessionCreateStarted
+  const sessionCreateStarted = new Promise((resolve) => { markSessionCreateStarted = resolve })
+  let releaseSessionCreate
+  const sessionCreateGate = new Promise((resolve) => { releaseSessionCreate = resolve })
+
+  const { srv, store } = await makeRelayHarness(cleanup, base, {
+    invokeImpl: async (call) => {
+      if (call.namespace === 'session' && call.method === 'create') {
+        sessionCreateSignal = call.signal
+        markSessionCreateStarted()
+        await sessionCreateGate
+        return { sessionId: 'sess-late' }
+      }
+      return undefined
+    },
+  })
+
+  const payload = JSON.stringify({ path: projDir, title: 'Abort WS' })
+  const req = http.request({
+    host: '127.0.0.1',
+    port: srv.port,
+    method: 'POST',
+    path: '/_dsh/zen-remote/relay/v1/workspaces/create',
+    headers: {
+      ...RELAY_AUTH,
+      'content-type': 'application/json',
+      'content-length': Buffer.byteLength(payload),
+    },
+  })
+  req.on('error', () => {})
+  req.end(payload)
+
+  await sessionCreateStarted
+  const aborted = new Promise((resolve) => {
+    if (sessionCreateSignal.aborted) resolve()
+    else sessionCreateSignal.addEventListener('abort', resolve, { once: true })
+  })
+  req.destroy()
+  await aborted
+
+  releaseSessionCreate()
+  const lockDrain = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+    headers: RELAY_AUTH,
+    body: { workspaceId: 'ws-1' },
+  })
+  assert.equal(lockDrain.status, 200)
+  assert.equal(store.isShared('sess-late'), false)
+  assert.equal(store.list().length, 0)
 })
 
 test('MF-02: delete fails with 500 without deleting when follow stream throws or ends early, and consumes delayed upsert before remove', async (t) => {
@@ -1656,6 +1739,103 @@ test('MF-02: delete fails with 500 without deleting when follow stream throws or
   assert.equal(delayedHarness.store.isShared('s-delayed'), false)
 })
 
+test('MF-02: pre-delete removal followed by EOF returns 500, and pre-delete removal with open stream returns 404, with zero workspace/delete calls', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const cases = [
+    { name: 'remove+eof', frame: { type: 'remove', workspaceId: 'ws-pre' }, sendEof: true, expectedStatus: 500, expectedCode: 'internal' },
+    { name: 'replace-drop+eof', frame: { type: 'replace', value: { items: [] } }, sendEof: true, expectedStatus: 500, expectedCode: 'internal' },
+    { name: 'remove+open', frame: { type: 'remove', workspaceId: 'ws-pre' }, sendEof: false, expectedStatus: 404, expectedCode: 'workspace/not-found' },
+  ]
+
+  for (const tc of cases) {
+    const base = makeTempDir(cleanup, `dsh-relay-mf02-${tc.name}-`)
+    let pushFrame
+    let closeStream
+    let frameYielded = false
+    let markEofDelivered
+    const eofDelivered = new Promise((resolve) => { markEofDelivered = resolve })
+    let markNextAfterFrame
+    const nextAfterFrame = new Promise((resolve) => { markNextAfterFrame = resolve })
+
+    const harness = await makeRelayHarness(cleanup, base, {
+      streamImpl: async (call) => {
+        if (call.namespace !== 'workspace' || call.method !== 'follow') return undefined
+        const queue = [{
+          type: 'baseline',
+          value: {
+            items: [...harness.state.workspaces.values()].map((w) => ({ ...w, sessionIds: [...w.sessionIds] })),
+            environments: [],
+            archivedSessionIds: [],
+            pinnedSessionIds: [],
+          },
+        }]
+        const waiters = []
+        let done = false
+        pushFrame = (frame) => {
+          if (done) return
+          if (waiters.length > 0) waiters.shift()({ value: frame, done: false })
+          else queue.push(frame)
+        }
+        closeStream = () => {
+          if (done) return
+          done = true
+          while (waiters.length > 0) waiters.shift()({ value: undefined, done: true })
+        }
+        call.signal?.addEventListener('abort', closeStream, { once: true })
+        return {
+          [Symbol.asyncIterator]() {
+            return {
+              next: async () => {
+                if (frameYielded) markNextAfterFrame()
+                let step
+                if (queue.length > 0) step = { value: queue.shift(), done: false }
+                else if (done) step = { value: undefined, done: true }
+                else step = await new Promise((resolve) => waiters.push(resolve))
+                if (step.done) markEofDelivered()
+                else if (step.value?.type === tc.frame.type) frameYielded = true
+                return step
+              },
+              return: async () => {
+                closeStream()
+                return { value: undefined, done: true }
+              },
+            }
+          },
+        }
+      },
+      checkSessionActivity: async () => {
+        pushFrame(tc.frame)
+        if (tc.sendEof) {
+          closeStream()
+          await eofDelivered
+        } else {
+          await nextAfterFrame
+        }
+        await new Promise((resolve) => setImmediate(resolve))
+        return []
+      },
+    })
+    harness.state.sessions.set('s-pre', { sessionId: 's-pre', running: false, title: 'Idle' })
+    harness.state.workspaces.set('ws-pre', {
+      workspaceId: 'ws-pre',
+      path: base,
+      title: 'Pre-removed WS',
+      sessionIds: ['s-pre'],
+      defaultEnvironmentId: 'env-pre',
+    })
+    harness.store.share('s-pre')
+
+    const res = await sendJson(harness.srv.url, '/_dsh/zen-remote/relay/v1/workspaces/delete', {
+      headers: RELAY_AUTH,
+      body: { workspaceId: 'ws-pre' },
+    })
+    assert.equal(res.status, tc.expectedStatus, tc.name)
+    assert.equal(res.json.error.code, tc.expectedCode, tc.name)
+    assert.equal(harness.state.calls.some((c) => c.namespace === 'workspace' && c.method === 'delete'), false, tc.name)
+    assert.equal(harness.store.isShared('s-pre'), true, tc.name)
+  }
+})
+
 test('MF-03: physical duplicate detection rejects symlink alias before updateEnvironment without misreporting valid or offline paths', async (t) => {
   const cleanup = createCleanupStack(t)
   const base = makeTempDir(cleanup, 'dsh-relay-mf03-')
@@ -1665,7 +1845,7 @@ test('MF-03: physical duplicate detection rejects symlink alias before updateEnv
   const offlineLegacy = path.join(base, 'offline-legacy')
   fs.mkdirSync(validA, { recursive: true })
   fs.mkdirSync(realDir, { recursive: true })
-  fs.symlinkSync(realDir, aliasDir, 'dir')
+  fs.symlinkSync(realDir, aliasDir, process.platform === 'win32' ? 'junction' : 'dir')
 
   const { srv, state } = await makeRelayHarness(cleanup, base)
   state.workspaces.set('ws-sym', {
@@ -1711,6 +1891,80 @@ test('MF-03: physical duplicate detection rejects symlink alias before updateEnv
   assert.equal(withOffline.status, 400)
   assert.deepEqual(withOffline.json.error.invalidPaths, [aliasDir])
   assert.equal(state.calls.some((c) => c.namespace === 'workspace' && c.method === 'updateEnvironment'), false)
+})
+
+test('MF-03: newly added [realDir, aliasDir] reports aliasDir, and failure re-check reports only duplicate without offline legacy path', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const base = makeTempDir(cleanup, 'dsh-relay-mf03-raw-')
+  const storedDir = path.join(base, 'stored')
+  const realDir = path.join(base, 'real-dir')
+  const aliasDir = path.join(base, 'alias-dir')
+  const toctouDir = path.join(base, 'toctou-dir')
+  const offlineLegacy = path.join(base, 'offline-legacy')
+  const symlinkType = process.platform === 'win32' ? 'junction' : 'dir'
+  fs.mkdirSync(storedDir, { recursive: true })
+  fs.mkdirSync(realDir, { recursive: true })
+  fs.mkdirSync(toctouDir, { recursive: true })
+  fs.symlinkSync(realDir, aliasDir, symlinkType)
+
+  const { srv, state } = await makeRelayHarness(cleanup, base, {
+    invokeImpl: async (call) => {
+      if (call.namespace === 'workspace' && call.method === 'updateEnvironment') {
+        fs.rmSync(toctouDir, { recursive: true, force: true })
+        fs.symlinkSync(realDir, toctouDir, symlinkType)
+        throw Object.assign(new Error('invalid resources'), {
+          code: 'workspace/environment-resources-invalid',
+          details: { resources: call.args.request.resources },
+        })
+      }
+      return undefined
+    },
+  })
+  state.workspaces.set('ws-new-dup', {
+    workspaceId: 'ws-new-dup',
+    path: storedDir,
+    title: 'New Dup WS',
+    sessionIds: [],
+    defaultEnvironmentId: 'env-new-dup',
+  })
+  state.environments.set('env-new-dup', {
+    environmentId: 'env-new-dup',
+    resources: [{ kind: 'dir', path: storedDir }, { kind: 'dir', path: offlineLegacy }],
+  })
+
+  // 1. Pre-check with two newly added dirs [realDir, aliasDir] (neither previously stored).
+  const precheck = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+    headers: RELAY_AUTH,
+    body: {
+      workspaceId: 'ws-new-dup',
+      resources: [
+        { kind: 'dir', path: storedDir },
+        { kind: 'dir', path: realDir },
+        { kind: 'dir', path: aliasDir },
+      ],
+    },
+  })
+  assert.equal(precheck.status, 400)
+  assert.equal(precheck.json.error.code, 'workspace/environment-resources-invalid')
+  assert.deepEqual(precheck.json.error.invalidPaths, [aliasDir])
+  assert.equal(state.calls.some((c) => c.namespace === 'workspace' && c.method === 'updateEnvironment'), false)
+
+  // 2. Failure re-check when updateEnvironment rejects with details.resources containing duplicate + offline legacy dir.
+  const recheck = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+    headers: RELAY_AUTH,
+    body: {
+      workspaceId: 'ws-new-dup',
+      resources: [
+        { kind: 'dir', path: offlineLegacy },
+        { kind: 'dir', path: realDir },
+        { kind: 'dir', path: toctouDir },
+      ],
+    },
+  })
+  assert.equal(recheck.status, 400)
+  assert.equal(recheck.json.error.code, 'workspace/environment-resources-invalid')
+  assert.deepEqual(recheck.json.error.invalidPaths, [toctouDir])
+  assert.equal(state.calls.filter((c) => c.namespace === 'workspace' && c.method === 'updateEnvironment').length, 1)
 })
 
 test('MF-04: edit failure re-check preserves 429 too-many-invokes when fsLimiter saturates during updateEnvironment', async (t) => {
