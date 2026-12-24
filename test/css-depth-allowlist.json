@@ -47,6 +47,7 @@
         "[data-slot=\"conversation.composer.dock\"] > [data-slot-item] > [class$=\"_root\"]",
         "[data-slot=\"conversation.composer.dock\"] > [data-slot-item] > [data-composer-stat]",
         "[data-slot=\"conversation.input.dock\"] > :where([data-slot-item]) > *",
+        "[data-slot=\"conversation.input.dock\"] > [data-slot-item] > .timeline-dock",
         "[data-slot=\"conversation.input.dock\"] > [data-slot-item] > [data-goal-bar]",
         "[data-slot=\"conversation.input.dock\"] > [data-slot-item] > [data-mobile-nav=\"attach-chips\"]",
         "[data-slot=\"conversation.input.dock\"] > [data-slot-item] > [data-queue-dock]",

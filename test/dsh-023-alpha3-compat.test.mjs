@@ -80,7 +80,7 @@ test('D23-a3 list-item roots: header, info, composer, and compat CSS cover [data
 
   assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.right"\] > :not\(\[data-slot-item\]\)/)
   assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.right"\] > \[data-slot-item\] > \*/)
-  assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.dock"\]:has\(\[data-queue-dock\], \[data-mobile-nav="attach-chips"\], \[data-testid="todo-panel"\], \[data-goal-bar\]\)/)
+  assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.dock"\]:has\(\[data-queue-dock\], \[data-mobile-nav="attach-chips"\], \[data-testid="todo-panel"\], \[data-goal-bar\], \.timeline-dock\)/)
   assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.dock"\] \[data-queue-dock\] > \*/)
   assert.match(COMPOSER_CSS, /\[data-slot="conversation\.composer\.dock"\] > \[data-slot-item\] > \[class\$="_root"\]/)
   assert.match(COMPOSER_CSS, /\[data-slot="conversation\.composer\.dock"\] > \[data-slot-item\] > \[data-composer-stat\]/)
