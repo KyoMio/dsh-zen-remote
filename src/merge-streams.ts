@@ -87,6 +87,7 @@ export interface WorkspaceMergerOptions extends MergerIdentity {
   now?: () => number
   lang?: MergerLang | (() => MergerLang) | undefined
   onKnownSessions?: (ids: ReadonlySet<string>) => void
+  onWorkspaceRemoved?: (rawWorkspaceId: string, rawSessionIds: readonly string[]) => void
 }
 
 export interface WorkspaceMergerParts {
@@ -137,6 +138,7 @@ export interface WorkspaceMerger {
    * session was never readable (conservative fallback). While true the
    * caller should keep polling {@link setCurrentSession} at ≥1s intervals. */
   readonly hasPendingHide: boolean
+  currentVirtualWorkspaceId(rawWorkspaceId: string): string
   retarget(identity: MergerIdentity): void
   parts(): WorkspaceMergerParts
 }
@@ -708,15 +710,56 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
           }
           const removed = remote.get(id)
           if (removed === undefined) return []
+          const removedSessionSet = new Set<string>()
+          for (const [sid, home] of sessionHome) {
+            if (home === id) removedSessionSet.add(sid)
+          }
+          for (const sid of stringList(removed.sessionIds)) {
+            const home = sessionHome.get(sid)
+            if (home === undefined || home === id) removedSessionSet.add(sid)
+          }
           remote.delete(id)
+          // Preserve any session currently owned by another remaining workspace.
+          for (const [otherId, otherRecord] of remote) {
+            if (otherId === id) continue
+            for (const sid of stringList(otherRecord.sessionIds)) {
+              if (sessionHome.get(sid) === otherId) removedSessionSet.delete(sid)
+            }
+          }
+          const removedRawSessionIds = [...removedSessionSet]
           if (forgetWorkspaces(new Set([id]))) reportKnownSessions()
+          let archivedChanged = false
+          let pinnedChanged = false
+          if (removedSessionSet.size > 0) {
+            const nextArchived = remoteArchived.filter((sid) => !removedSessionSet.has(sid))
+            if (nextArchived.length !== remoteArchived.length) {
+              remoteArchived = nextArchived
+              archivedChanged = true
+            }
+            const nextPinned = remotePinned.filter((sid) => !removedSessionSet.has(sid))
+            if (nextPinned.length !== remotePinned.length) {
+              remotePinned = nextPinned
+              pinnedChanged = true
+            }
+            for (const sid of removedSessionSet) {
+              if (hiddenSessions.delete(sid)) archivedChanged = true
+            }
+          }
+          const hiddenSync = syncHiddenSessions()
+          if (hiddenSync.hidden.length > 0 || hiddenSync.revealed.length > 0) archivedChanged = true
+          options.onWorkspaceRemoved?.(id, removedRawSessionIds)
           if (!localSeen) return []
           // T56: a workspace the UI was never shown must not receive a
           // remove — the model would blacklist the id against any future
           // re-share of the same workspace id.
           const removedFrame = emitRemove(id)
-          if (removedFrame === undefined) return []
-          return [removedFrame, mergedOrderFrame()]
+          const out: unknown[] = []
+          if (removedFrame !== undefined) {
+            out.push(removedFrame, mergedOrderFrame())
+          }
+          if (archivedChanged) out.push(mergedArchivedFrame())
+          if (pinnedChanged) out.push(mergedPinnedFrame())
+          return out
         }
         case 'order': {
           if (!Array.isArray(frame.workspaceIds)) {
@@ -835,6 +878,8 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
       }
       return false
     },
+
+    currentVirtualWorkspaceId: virtualizeWorkspaceId,
 
     onRemoteGone(): unknown[] {
       const out: unknown[] = []

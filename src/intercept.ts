@@ -847,6 +847,7 @@ export interface InterceptHandle {
    * a Markdown image of a remote session's reply loads from the server's
    * disk instead of 404ing on the sub-client's own. */
   resolveRemoteFileScope(path: string): { serverId: string; sessionId: string } | undefined
+  virtualizeWorkspaceId(serverId: string, rawWorkspaceId: string): string
   historyCacheStats?(): SessionHistoryCacheStats
 }
 
@@ -1539,6 +1540,7 @@ interface MergedGlobalStreamDeps {
   createSessionInventorySlot?: () => SessionInventorySlot
   workspaceEpochState?: GatewayWorkspaceEpochState
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
+  onWorkspaceRemoved?: (serverId: string, rawSessionIds: readonly string[]) => void
   lang?: InterceptLang | (() => InterceptLang) | undefined
 }
 
@@ -1567,6 +1569,9 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
           now: clock.now,
           lang: deps.lang,
           ...(sessionSlot !== undefined ? { onKnownSessions: (ids: ReadonlySet<string>) => sessionSlot.replace(ids) } : {}),
+          ...(deps.onWorkspaceRemoved !== undefined
+            ? { onWorkspaceRemoved: (_rawWsId: string, rawSessionIds: readonly string[]) => deps.onWorkspaceRemoved!(identity.serverId, rawSessionIds) }
+            : {}),
         })
   let merger: WorkspaceMerger | ControlMerger = makeMerger({ serverId: initial?.serverId ?? '', serverName: initial?.serverName ?? '' })
   let localBaselineFrame: unknown = undefined
@@ -1886,6 +1891,7 @@ interface MergedEventsStreamDeps {
   clock: RelayClock
   summarySync: SessionSummarySync
   getRemoteDefault: (serverId: string) => unknown
+  onWorkspaceSessionsRemoved?: (fn: (serverId: string, virtualIds: readonly string[]) => void) => () => void
   onSessionStatus?: (serverId: string, sessionId: string, running: boolean) => void
 }
 
@@ -1932,6 +1938,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
   const askedForGood = new Set<string>()
   const retryAt = new Map<string, number>()
   const pendingOfflineIds = new Set<string>()
+  const pendingRemovedIds = new Set<string>()
   const MAX_ASK_ATTEMPTS = 3
   const ASK_RETRY_FIRST_MS = 2_000
   const ASK_RETRY_SECOND_MS = 10_000
@@ -2199,6 +2206,33 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
   }
   if (signal !== undefined) signal.addEventListener('abort', onExternalAbort)
   const offSyncRequest = deps.summarySync.onForwardedSessionIds(handleForwardedBatch)
+  const offWorkspaceSessionsRemoved = deps.onWorkspaceSessionsRemoved?.((serverId, ids) => {
+    if (legServerId !== undefined && legServerId !== serverId) return
+    const toRemove = new Set<string>()
+    for (const id of ids) {
+      if (fromVirtual(id)?.serverId === serverId) toRemove.add(id)
+    }
+    if (toRemove.size === 0) return
+    for (const id of toRemove) {
+      announced.delete(id)
+      askAttempts.delete(id)
+      askedForGood.delete(id)
+      retryAt.delete(id)
+      pendingOfflineIds.delete(id)
+      deferredIds.delete(id)
+      latestLiveStatus.delete(id)
+    }
+    midFlightBatches = midFlightBatches.filter((id) => !toRemove.has(id))
+    askingNow = askingNow.filter((id) => !toRemove.has(id))
+    scheduleRetry()
+    if (!localOpened) {
+      for (const id of toRemove) pendingRemovedIds.add(id)
+      return
+    }
+    for (const id of toRemove) {
+      channel.push({ type: 'emit', event: 'api-session/removed', args: [id] })
+    }
+  }) ?? (() => {})
 
   const waitOnline = async (): Promise<void> => {
     await new Promise<void>((resolve) => {
@@ -2215,6 +2249,12 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         channel.push(result.value)
         if (!localOpened) {
           localOpened = true
+          if (pendingRemovedIds.size > 0) {
+            for (const id of pendingRemovedIds) {
+              channel.push({ type: 'emit', event: 'api-session/removed', args: [id] })
+            }
+            pendingRemovedIds.clear()
+          }
           if (deferredRefresh) {
             deferredRefresh = false
             channel.push(catalogRefreshFrame())
@@ -2337,6 +2377,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
     }
     offState()
     offSyncRequest()
+    offWorkspaceSessionsRemoved()
     if (signal !== undefined) signal.removeEventListener('abort', onExternalAbort)
     currentController?.abort()
     flushWaiters()
@@ -2381,6 +2422,7 @@ interface MergedGlobalStreamMultiDeps {
   removedWorkspaceEpochsByServer?: Map<string, Map<string, number>>
   removedEnvironmentEpochsByServer?: Map<string, Map<string, number>>
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
+  onWorkspaceRemoved?: (serverId: string, rawSessionIds: readonly string[]) => void
   lang?: InterceptLang | (() => InterceptLang) | undefined
 }
 
@@ -2710,6 +2752,9 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
             now: clock.now,
             lang: deps.lang,
             ...(inventory !== undefined ? { onKnownSessions: (ids: ReadonlySet<string>) => inventory.replace(ids) } : {}),
+            ...(deps.onWorkspaceRemoved !== undefined
+              ? { onWorkspaceRemoved: (_rawWsId: string, rawSessionIds: readonly string[]) => deps.onWorkspaceRemoved!(serverId, rawSessionIds) }
+              : {}),
           })
         : createControlMerger({ serverId, serverName: entry.displayName, onDiagnostic })
       const slot: PoolGlobalSlot = {
@@ -3215,6 +3260,7 @@ interface MergedEventsStreamMultiDeps {
   watchPool(fn: () => void): () => void
   isServerTransientOffline?: (serverId: string) => boolean
   onServerSessionsRemoved?: (fn: (serverId: string, virtualIds: readonly string[]) => void) => () => void
+  onWorkspaceSessionsRemoved?: (fn: (serverId: string, virtualIds: readonly string[]) => void) => () => void
   rememberSession?: (virtualId: string) => void
   onSessionStatus?: (serverId: string, sessionId: string, running: boolean) => void
 }
@@ -3781,6 +3827,32 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     retireServerSessions(serverId, ids)
     flushWaiters()
   }) ?? (() => {})
+  const offWorkspaceSessionsRemoved = deps.onWorkspaceSessionsRemoved?.((serverId, ids) => {
+    const toRemove = new Set<string>()
+    for (const id of ids) {
+      if (fromVirtual(id)?.serverId === serverId) toRemove.add(id)
+    }
+    if (toRemove.size === 0) return
+    for (const id of toRemove) {
+      announced.delete(id)
+      askAttempts.delete(id)
+      askedForGood.delete(id)
+      retryAt.delete(id)
+      pendingOfflineIds.delete(id)
+      deferredIds.delete(id)
+      latestLiveStatus.delete(id)
+    }
+    midFlightBatches = midFlightBatches.filter((id) => !toRemove.has(id))
+    askingNow = askingNow.filter((id) => !toRemove.has(id))
+    scheduleRetry()
+    if (!localOpened) {
+      for (const id of toRemove) pendingRemovedIds.add(id)
+      return
+    }
+    for (const id of toRemove) {
+      channel.push({ type: 'emit', event: 'api-session/removed', args: [id] })
+    }
+  }) ?? (() => {})
 
   const onExternalAbort = (): void => {
     alive = false
@@ -3860,6 +3932,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     offSyncRequest()
     offPool()
     offServerRemoved()
+    offWorkspaceSessionsRemoved()
     if (signal !== undefined) signal.removeEventListener('abort', onExternalAbort)
     for (const slot of [...slots.values()]) {
       slot.removed = true
@@ -4067,6 +4140,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     bucket.add(canonical)
   }
   const eventRemovalSinks = new Set<(serverId: string, virtualIds: readonly string[]) => void>()
+  const workspaceSessionRemovalSinks = new Set<(serverId: string, virtualIds: readonly string[]) => void>()
   const offRememberSummary = summarySync.onForwardedSessionIds((ids) => {
     for (const id of ids) rememberVirtualSessionId(id)
   })
@@ -4268,6 +4342,58 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     historyCache?.deleteServer(oldServerId)
     prewarmScheduler?.onServerRemoved(oldServerId)
     for (const sink of [...eventRemovalSinks]) sink(oldServerId, [...drained])
+  }
+  const purgeRemovedWorkspaceSessions = (serverId: string, rawSessionIds: readonly string[]): void => {
+    if (serverId === '' || rawSessionIds.length === 0) return
+    const rawSet = new Set<string>()
+    const purgedVirtualIds = new Set<string>()
+    for (const rawId of rawSessionIds) {
+      if (typeof rawId !== 'string' || rawId === '') continue
+      rawSet.add(rawId)
+      purgedVirtualIds.add(toVirtual(serverId, rawId))
+    }
+    if (rawSet.size === 0) return
+    const known = knownVirtualSessionsByServer.get(serverId)
+    if (known !== undefined) {
+      for (const vid of purgedVirtualIds) known.delete(vid)
+      if (known.size === 0) knownVirtualSessionsByServer.delete(serverId)
+    }
+    for (const vid of purgedVirtualIds) {
+      remoteSessionCwds.delete(vid)
+    }
+    let closedCleared = false
+    for (const vid of purgedVirtualIds) {
+      if (closedSessions.delete(vid)) closedCleared = true
+    }
+    if (closedCleared) {
+      for (const waiter of [...closedClearWaiters]) waiter()
+    }
+    for (const [token, rec] of [...activeRemoteFollows]) {
+      if (rec.serverId === serverId && rawSet.has(rec.sessionId)) {
+        activeRemoteFollows.delete(token)
+      }
+    }
+    if (
+      lastFollowedSession?.kind === 'remote' &&
+      lastFollowedSession.serverId === serverId &&
+      rawSet.has(lastFollowedSession.sessionId)
+    ) {
+      lastFollowedSession = undefined
+    }
+    for (const rawId of rawSet) {
+      bumpSessionInvalidationEpoch(serverId, rawId)
+      historyCache?.deleteSessionFamily(serverId, rawId)
+    }
+    const virtualList = [...purgedVirtualIds]
+    for (const sink of [...workspaceSessionRemovalSinks]) sink(serverId, virtualList)
+  }
+  const virtualizeWorkspaceId = (serverId: string, rawWorkspaceId: string): string => {
+    if (serverId === '' || rawWorkspaceId === '') return toVirtual(serverId, rawWorkspaceId)
+    const epoch = Math.max(
+      workspaceEpochs.get(serverId) ?? 0,
+      removedWorkspaceEpochsByServer.get(serverId)?.get(rawWorkspaceId) ?? 0,
+    )
+    return toVirtual(serverId, epoch > 0 ? `#${epoch}~${rawWorkspaceId}` : rawWorkspaceId)
   }
   if (pool === undefined) {
     let lastSingleServerId = singleGetServerId()
@@ -6072,6 +6198,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                 eventRemovalSinks.delete(fn)
               }
             },
+            onWorkspaceSessionsRemoved: (fn) => {
+              workspaceSessionRemovalSinks.add(fn)
+              return () => {
+                workspaceSessionRemovalSinks.delete(fn)
+              }
+            },
             rememberSession: rememberVirtualSessionId,
             onSessionStatus: (sid, sessId, running) => prewarmScheduler?.noteSessionStatus(sid, sessId, running),
           })
@@ -6085,6 +6217,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           clock,
           summarySync,
           getRemoteDefault: remoteDefaultOf,
+          onWorkspaceSessionsRemoved: (fn) => {
+            workspaceSessionRemovalSinks.add(fn)
+            return () => {
+              workspaceSessionRemovalSinks.delete(fn)
+            }
+          },
           onSessionStatus: (sid, sessId, running) => prewarmScheduler?.noteSessionStatus(sid, sessId, running),
         })
       })()
@@ -6187,6 +6325,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                 if (ep === 'workspace/follow') prewarmScheduler?.noteWorkspaceFrame(sid, frame)
                 else prewarmScheduler?.noteControlFrame(sid, frame)
               },
+              onWorkspaceRemoved: (sid, rawSessionIds) => purgeRemovedWorkspaceSessions(sid, rawSessionIds),
             })
           }
           return mergedGlobalStream({
@@ -6209,6 +6348,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               if (ep === 'workspace/follow') prewarmScheduler?.noteWorkspaceFrame(sid, frame)
               else prewarmScheduler?.noteControlFrame(sid, frame)
             },
+            onWorkspaceRemoved: (sid, rawSessionIds) => purgeRemovedWorkspaceSessions(sid, rawSessionIds),
             ...(createSessionInventorySlot !== undefined
               ? { createSessionInventorySlot: () => createSessionInventorySlot(undefined) }
               : {}),
@@ -6406,6 +6546,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       remoteSessionCwds.clear()
       knownVirtualSessionsByServer.clear()
       eventRemovalSinks.clear()
+      workspaceSessionRemovalSinks.clear()
       entryServerIds.clear()
       transientOfflineServers.clear()
       activeRemoteFollows.clear()
@@ -6471,6 +6612,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       for (const listener of [...poolListeners]) listener()
     },
     resolveRemoteFileScope,
+    virtualizeWorkspaceId,
     ...(historyCache !== undefined ? { historyCacheStats: () => historyCache.stats() } : {}),
   }
 }

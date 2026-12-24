@@ -30,7 +30,7 @@ import { responseJson, sameOriginPost } from './http.js'
 import type { BridgeStatus } from './plugin-bridge.js'
 import { RELAY_HTTP_ROUTES } from './relay-access.js'
 import { relayCredentialsDigest, RelayError } from './relay-client.js'
-import type { RelayClient, RelayHttpResult } from './relay-client.js'
+import type { RelayClient, RelayDirResourceInput, RelayHttpResult, RelayJsonResult } from './relay-client.js'
 import { MAX_PAIRED_SERVERS } from './relay-pool.js'
 import type { RelayPool, RelayPoolEntryView } from './relay-pool.js'
 import { resolveDshVersion } from './relay-server.js'
@@ -56,7 +56,8 @@ import {
   type TelemetrySubsystem,
   type TelemetrySurface,
 } from './telemetry/schema.js'
-import { fromVirtual } from './virtual-id.js'
+import { isPlainObject } from './plain-object.js'
+import { fromVirtual, toVirtual } from './virtual-id.js'
 
 export const CLIENT_ROUTE_PREFIX = '/_dsh/zen-remote/client'
 
@@ -139,6 +140,8 @@ const MAX_CURRENT_SESSION_ID = 512
 
 export const CLIENT_HTTP_ROUTE_PREFIX = `${CLIENT_ROUTE_PREFIX}/http/`
 
+export const CLIENT_SERVERS_PREFIX = `${CLIENT_ROUTE_PREFIX}/servers/`
+
 const CLAIM_TIMEOUT_MS = 10_000
 
 const PROBE_TIMEOUT_MS = 5_000
@@ -202,6 +205,8 @@ export interface ClientHandlerOptions {
   /** Live volatile toggle reporting whether this host allows remote/PWA
    * workspace management. Defaults to `true` when omitted. */
   getAllowRemoteWorkspaceManage?: () => boolean
+  /** Compute the live epoch-qualified virtual workspace ID for a server. */
+  virtualizeWorkspaceId?: (serverId: string, rawWorkspaceId: string) => string
   telemetry?: TelemetryClient | undefined
 }
 
@@ -314,6 +319,221 @@ function respondUpstream(res: ServerResponse, result: RelayHttpResult): void {
  * status and code (an unshared session is the relay's 403 `not-shared`,
  * verbatim); anything else is a bug and answers a bare 502.
  */
+function handshakeExtras(info: RelayClient['handshakeInfo']): Record<string, unknown> {
+  if (info === undefined) return {}
+  return {
+    ...(info.capabilities !== undefined ? { capabilities: [...info.capabilities] } : {}),
+    ...(info.hostPlatform !== undefined ? { hostPlatform: info.hostPlatform } : {}),
+    ...(info.hostHome !== undefined ? { hostHome: info.hostHome } : {}),
+  }
+}
+
+type WorkspaceProxyAction =
+  | 'fs/list'
+  | 'fs/mkdir'
+  | 'workspaces/create'
+  | 'workspaces/check-resources'
+  | 'workspaces/edit'
+  | 'workspaces/delete'
+
+interface WorkspaceProxySpec {
+  readonly requiredCapability: 'directory-picker/browse' | 'workspace/manage'
+  readonly unsupportedMessage: string
+  readonly hasWorkspaceId: boolean
+}
+
+const WORKSPACE_PROXY_SPECS: Record<WorkspaceProxyAction, WorkspaceProxySpec> = {
+  'fs/list': {
+    requiredCapability: 'directory-picker/browse',
+    unsupportedMessage: 'Remote directory browsing is not available on this server',
+    hasWorkspaceId: false,
+  },
+  'fs/mkdir': {
+    requiredCapability: 'directory-picker/browse',
+    unsupportedMessage: 'Remote directory browsing is not available on this server',
+    hasWorkspaceId: false,
+  },
+  'workspaces/create': {
+    requiredCapability: 'workspace/manage',
+    unsupportedMessage: 'Remote workspace management is not available on this server',
+    hasWorkspaceId: false,
+  },
+  'workspaces/check-resources': {
+    requiredCapability: 'workspace/manage',
+    unsupportedMessage: 'Remote workspace management is not available on this server',
+    hasWorkspaceId: true,
+  },
+  'workspaces/edit': {
+    requiredCapability: 'workspace/manage',
+    unsupportedMessage: 'Remote workspace management is not available on this server',
+    hasWorkspaceId: true,
+  },
+  'workspaces/delete': {
+    requiredCapability: 'workspace/manage',
+    unsupportedMessage: 'Remote workspace management is not available on this server',
+    hasWorkspaceId: true,
+  },
+}
+
+const WORKSPACE_PROXY_ROUTE_RE = /^([^/]+)\/(fs\/list|fs\/mkdir|workspaces\/create|workspaces\/check-resources|workspaces\/edit|workspaces\/delete)$/
+
+function isDirResourceArray(value: unknown): value is readonly RelayDirResourceInput[] {
+  return (
+    Array.isArray(value) &&
+    value.every((entry) => isPlainObject(entry) && entry.kind === 'dir' && typeof entry.path === 'string')
+  )
+}
+
+function respondWorkspaceRelayError(res: ServerResponse, error: unknown): void {
+  if (error instanceof RelayError) {
+    if (error.code === 'aborted') return
+    if (error.code === 'offline' || error.code === 'unpaired') {
+      responseJson(res, 409, { ok: false, error: { code: 'remote-offline', message: error.message } })
+      return
+    }
+    if (error.code === 'revoked') {
+      responseJson(res, 401, { ok: false, error: { code: 'revoked', message: error.message } })
+      return
+    }
+    if (error.code === 'incompatible') {
+      responseJson(res, 409, { ok: false, error: { code: 'incompatible', message: error.message } })
+      return
+    }
+    if (error.code === 'timeout' || error.code === 'request-timeout') {
+      responseJson(res, 504, { ok: false, error: { code: 'timeout', message: error.message } })
+      return
+    }
+    if (error.status !== undefined && error.status >= 400 && error.status <= 599) {
+      responseJson(res, error.status, { ok: false, error: { code: error.code, message: error.message } })
+      return
+    }
+  }
+  responseJson(res, 502, { ok: false, error: { code: 'internal', message: 'Unexpected relay error' } })
+}
+
+function mapWorkspaceProxyFailure(res: ServerResponse, error: unknown): void {
+  if (res.writableEnded || res.destroyed) return
+  respondWorkspaceRelayError(res, error)
+}
+
+async function dispatchWorkspaceProxy(
+  client: RelayClient,
+  action: WorkspaceProxyAction,
+  body: Record<string, unknown>,
+  rawWorkspaceId: string | undefined,
+  signal: AbortSignal,
+): Promise<{ status: number; body: Record<string, unknown> } | { badRequest: string }> {
+  switch (action) {
+    case 'fs/list': {
+      if (body.path !== undefined && typeof body.path !== 'string') {
+        return { badRequest: 'path must be a string' }
+      }
+      if (body.includeHidden !== undefined && typeof body.includeHidden !== 'boolean') {
+        return { badRequest: 'includeHidden must be a boolean' }
+      }
+      return await client.fsList(
+        {
+          ...(body.path !== undefined ? { path: body.path } : {}),
+          ...(body.includeHidden !== undefined ? { includeHidden: body.includeHidden } : {}),
+        },
+        signal,
+      )
+    }
+    case 'fs/mkdir': {
+      if (typeof body.path !== 'string' || typeof body.name !== 'string') {
+        return { badRequest: 'path and name must be strings' }
+      }
+      return await client.fsMkdir({ path: body.path, name: body.name }, signal)
+    }
+    case 'workspaces/create': {
+      if (typeof body.path !== 'string') {
+        return { badRequest: 'path must be a string' }
+      }
+      if (body.title !== undefined && typeof body.title !== 'string') {
+        return { badRequest: 'title must be a string' }
+      }
+      return await client.workspaceCreate(
+        {
+          path: body.path,
+          ...(body.title !== undefined ? { title: body.title } : {}),
+        },
+        signal,
+      )
+    }
+    case 'workspaces/check-resources': {
+      if (!isDirResourceArray(body.resources)) {
+        return { badRequest: 'resources must be an array of dir entries' }
+      }
+      return await client.workspaceCheckResources({ workspaceId: rawWorkspaceId!, resources: body.resources }, signal)
+    }
+    case 'workspaces/edit': {
+      if (body.title !== undefined && typeof body.title !== 'string') {
+        return { badRequest: 'title must be a string' }
+      }
+      if (body.resources !== undefined && !isDirResourceArray(body.resources)) {
+        return { badRequest: 'resources must be an array of dir entries' }
+      }
+      return await client.workspaceEdit(
+        {
+          workspaceId: rawWorkspaceId!,
+          ...(body.title !== undefined ? { title: body.title } : {}),
+          ...(body.resources !== undefined ? { resources: body.resources } : {}),
+        },
+        signal,
+      )
+    }
+    case 'workspaces/delete': {
+      return await client.workspaceDelete({ workspaceId: rawWorkspaceId! }, signal)
+    }
+  }
+}
+
+function rewriteWorkspaceProxyBody(
+  action: WorkspaceProxyAction,
+  serverId: string,
+  requestBody: Record<string, unknown>,
+  result: RelayJsonResult,
+  virtualizeWorkspaceId: ((serverId: string, rawWorkspaceId: string) => string) | undefined,
+): Record<string, unknown> {
+  if (result.body.ok !== true) return result.body
+  const virtWs = (rawId: string): string => virtualizeWorkspaceId?.(serverId, rawId) ?? toVirtual(serverId, rawId)
+  if (action === 'workspaces/create') {
+    const workspace = isPlainObject(result.body.workspace) ? result.body.workspace : undefined
+    const rawWsId = workspace !== undefined && typeof workspace.workspaceId === 'string' && workspace.workspaceId !== ''
+      ? workspace.workspaceId
+      : undefined
+    const rawSessionId = typeof result.body.sessionId === 'string' && result.body.sessionId !== ''
+      ? result.body.sessionId
+      : undefined
+    return {
+      ...result.body,
+      ...(rawWsId !== undefined ? { virtualWorkspaceId: virtWs(rawWsId) } : {}),
+      virtualSessionId: rawSessionId !== undefined ? toVirtual(serverId, rawSessionId) : null,
+    }
+  }
+  if (action === 'workspaces/edit') {
+    const workspace = isPlainObject(result.body.workspace) ? result.body.workspace : undefined
+    const rawWsId = workspace !== undefined && typeof workspace.workspaceId === 'string' && workspace.workspaceId !== ''
+      ? workspace.workspaceId
+      : undefined
+    return {
+      ...result.body,
+      ...(rawWsId !== undefined ? { virtualWorkspaceId: virtWs(rawWsId) } : {}),
+    }
+  }
+  if (action === 'workspaces/delete') {
+    const unsharedIds = Array.isArray(result.body.unsharedSessionIds)
+      ? result.body.unsharedSessionIds.filter((id): id is string => typeof id === 'string' && id !== '')
+      : []
+    return {
+      ...result.body,
+      virtualWorkspaceId: requestBody.workspaceId,
+      unsharedVirtualSessionIds: unsharedIds.map((id) => toVirtual(serverId, id)),
+    }
+  }
+  return result.body
+}
+
 function respondRelayFailure(res: ServerResponse, error: unknown): void {
   if (error instanceof RelayError) {
     if (error.code === 'offline' || error.code === 'unpaired' || error.code === 'revoked' || error.code === 'incompatible') {
@@ -1339,6 +1559,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
               versionMismatch: (entry.client.compat?.different?.length ?? 0) > 0,
               serverName: entry.serverName ?? '',
               bridgedPlugins: bridgedOf(entry.serverId, entry.client),
+              ...handshakeExtras(entry.client.handshakeInfo),
             }
           }
           if (
@@ -1391,6 +1612,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             .filter((status) => status.bridged)
             .map((status) => status.plugin)
             .sort(),
+          ...handshakeExtras(relay?.handshakeInfo),
           workspaceManage: options.getAllowRemoteWorkspaceManage?.() ?? true,
         })
         return
@@ -1488,6 +1710,95 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           // keys the short copy on it.
           const code = error instanceof RelayError ? error.code : 'internal'
           responseJson(res, 200, { ok: false, error: { code, message: error instanceof Error ? error.message : String(error) } })
+        }
+        return
+      }
+      if (route.startsWith(CLIENT_SERVERS_PREFIX)) {
+        const match = WORKSPACE_PROXY_ROUTE_RE.exec(route.slice(CLIENT_SERVERS_PREFIX.length))
+        if (match === null) {
+          responseJson(res, 404, { ok: false, error: { code: 'not-found', message: 'Unknown client route' } })
+          return
+        }
+        const action = match[2] as WorkspaceProxyAction
+        if (!Object.prototype.hasOwnProperty.call(WORKSPACE_PROXY_SPECS, action)) {
+          responseJson(res, 404, { ok: false, error: { code: 'not-found', message: 'Unknown client route' } })
+          return
+        }
+        const spec = WORKSPACE_PROXY_SPECS[action]
+        if (method !== 'POST') {
+          res.setHeader('Allow', 'POST')
+          responseJson(res, 405, { ok: false, error: { code: 'method-not-allowed', message: 'Use POST' } })
+          return
+        }
+        if (!sameOriginPost(req)) {
+          responseJson(res, 403, {
+            ok: false,
+            error: { code: 'origin-rejected', message: 'The request must originate from this DSH Web application' },
+          })
+          return
+        }
+        let serverId: string
+        try {
+          serverId = decodeURIComponent(match[1]!)
+        } catch {
+          responseJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'Invalid serverId' } })
+          return
+        }
+        const pool = options.pool
+        const client = pool !== undefined
+          ? pool.getByServerId(serverId)?.client
+          : (() => {
+            const relay = options.getRelayClient?.()
+            return relay?.handshakeInfo?.serverId === serverId ? relay : undefined
+          })()
+        if (client === undefined) {
+          responseJson(res, 404, { ok: false, error: { code: 'server-not-found', message: 'Server not found' } })
+          return
+        }
+        if (client.state !== 'online') {
+          responseJson(res, 409, { ok: false, error: { code: 'remote-offline', message: 'Remote server is offline' } })
+          return
+        }
+        if (client.handshakeInfo?.capabilities?.includes(spec.requiredCapability) !== true) {
+          responseJson(res, 403, { ok: false, error: { code: 'remote-unsupported', message: spec.unsupportedMessage } })
+          return
+        }
+        const body = await readJsonBody(req)
+        let rawWorkspaceId: string | undefined
+        if (spec.hasWorkspaceId) {
+          if (typeof body.workspaceId !== 'string' || body.workspaceId === '') {
+            responseJson(res, 400, { ok: false, error: { code: 'remote-mismatch', message: 'Workspace does not belong to the target server' } })
+            return
+          }
+          const parts = fromVirtual(body.workspaceId)
+          if (parts === undefined || parts.serverId !== serverId) {
+            responseJson(res, 400, { ok: false, error: { code: 'remote-mismatch', message: 'Workspace does not belong to the target server' } })
+            return
+          }
+          rawWorkspaceId = parts.id.replace(/^#\d+~/, '')
+          if (rawWorkspaceId === '') {
+            responseJson(res, 400, { ok: false, error: { code: 'remote-mismatch', message: 'Workspace does not belong to the target server' } })
+            return
+          }
+        }
+        const hangUp = new AbortController()
+        const onClose = (): void => {
+          if (!res.writableEnded) hangUp.abort()
+        }
+        res.once('close', onClose)
+        try {
+          const outcome = await dispatchWorkspaceProxy(client, action, body, rawWorkspaceId, hangUp.signal)
+          if ('badRequest' in outcome) {
+            responseJson(res, 400, { ok: false, error: { code: 'gateway/bad-request', message: outcome.badRequest } })
+            return
+          }
+          if (res.writableEnded || res.destroyed) return
+          const responseBody = rewriteWorkspaceProxyBody(action, serverId, body, outcome, options.virtualizeWorkspaceId)
+          responseJson(res, outcome.status, responseBody)
+        } catch (error) {
+          mapWorkspaceProxyFailure(res, error)
+        } finally {
+          res.off('close', onClose)
         }
         return
       }

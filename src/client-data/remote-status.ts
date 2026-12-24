@@ -59,6 +59,9 @@ export interface RemoteServerStatusView {
   versionMismatch: boolean
   serverName: string
   bridgedPlugins: readonly string[]
+  capabilities?: readonly string[]
+  hostPlatform?: string
+  hostHome?: string
 }
 
 export interface RemoteStatusView {
@@ -71,6 +74,11 @@ export interface RemoteStatusView {
    * nothing is ever considered bridged on a shape the parse does not
    * trust. */
   bridgedPlugins: readonly string[]
+  capabilities?: readonly string[]
+  hostPlatform?: string
+  hostHome?: string
+  /** Whether the local host currently allows remote/PWA workspace management. */
+  workspaceManage?: boolean
   /** Per-server views keyed by the handshake serverId (MS-6). A legacy body
    * without the field parses to the empty dict — the parts then fall back to
    * the top-level mirror. */
@@ -95,6 +103,11 @@ export interface RemoteStatusSnapshot {
  * default — never a throw into the polling loop. */
 function parseServerStatusEntry(value: unknown): RemoteServerStatusView {
   const record = value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+  const capabilities = Array.isArray(record.capabilities)
+    ? record.capabilities.filter((item): item is string => typeof item === 'string' && item !== '')
+    : undefined
+  const hostPlatform = typeof record.hostPlatform === 'string' && record.hostPlatform !== '' ? record.hostPlatform : undefined
+  const hostHome = typeof record.hostHome === 'string' && record.hostHome !== '' ? record.hostHome : undefined
   return {
     state: record.state === 'online' || record.state === 'revoked' || record.state === 'unpaired' ? record.state : 'offline',
     versionMismatch: record.versionMismatch === true,
@@ -102,6 +115,9 @@ function parseServerStatusEntry(value: unknown): RemoteServerStatusView {
     bridgedPlugins: Array.isArray(record.bridgedPlugins)
       ? record.bridgedPlugins.filter((name): name is string => typeof name === 'string' && name !== '')
       : [],
+    ...(capabilities !== undefined ? { capabilities } : {}),
+    ...(hostPlatform !== undefined ? { hostPlatform } : {}),
+    ...(hostHome !== undefined ? { hostHome } : {}),
   }
 }
 
@@ -135,6 +151,7 @@ export function parseRemoteStatusBody(body: unknown, now: number): RemoteStatusV
     closed,
     servers,
     hasServersMap,
+    ...(typeof record.workspaceManage === 'boolean' ? { workspaceManage: record.workspaceManage } : {}),
     ...(record.peerMode === true ? { peerMode: true } : {}),
     asOf: now,
   }

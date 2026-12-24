@@ -108,6 +108,7 @@ import { createPluginTunnel } from './plugin-tunnel.js'
 import { resolveUpstreamTokenUrl } from './upstream-token.js'
 import { createLogRing, createPluginLog } from './log-ring.js'
 import { DEFAULT_MAX_UPLOAD_BYTES } from './upload-limits.js'
+import { toVirtual } from './virtual-id.js'
 import { applyUnshadowedRowKeys, clearUnshadowedRowKeys, writeCliConfig } from './cli/config-writer.js'
 import { acquireCliIpcServer } from './cli/ipc-server.js'
 import type { CliIpcDelegate, CliRouteHandler } from './cli/ipc-server.js'
@@ -3533,6 +3534,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       getProfileName: profileName,
       getPluginVersion: () => pluginVersion,
       getAllowRemoteWorkspaceManage: () => resolveConfig(config, readFileConfig(), process.env).values.allowRemoteWorkspaceManage,
+      virtualizeWorkspaceId: (serverId: string, rawWorkspaceId: string) =>
+        interceptHandle?.virtualizeWorkspaceId(serverId, rawWorkspaceId) ?? toVirtual(serverId, rawWorkspaceId),
       lang: resolveActiveLang,
       telemetry: telemetryClient,
     })

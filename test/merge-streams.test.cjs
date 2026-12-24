@@ -171,10 +171,11 @@ test('remote remove: virtual remove + merged order; the group\'s tombstones die 
   m.onRemote(REMOTE_BASELINE)
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) })
   const out = m.onRemote({ type: 'remove', workspaceId: 'w-1' })
-  // No archived frame: CP4-client-fix2 removed the orphan hiding — a remove
+  // Deleting w-1 purges its archived session s2 from remoteArchived (I-DEL-3).
   assert.deepEqual(out, [
     { type: 'remove', workspaceId: V('w-1') },
     { type: 'order', workspaceIds: [V('w-2'), 'ws-local'] },
+    { type: 'archived', archivedSessionIds: [] },
   ])
   const recreated = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '新组', ['s9']) })
   assert.deepEqual(recreated[0].workspace.sessionIds, [V('s9')])
@@ -1359,7 +1360,7 @@ test('T58/T65: with no readable current session the tombstone behavior is exactl
   assert.deepEqual(none, [{ type: 'archived', archivedSessionIds: ['session-l1', V('s1')] }])
 })
 
-test('T58/T65: a hidden session stays hidden when its workspace is deleted; onRemoteGone clears it with the identity', () => {
+test('T58/T65: deleting a workspace purges its hidden session from archived immediately (I-DEL-3)', () => {
   const { m, advance } = clockedMerger()
   m.onLocal(T58_LOCAL_BASELINE)
   m.onRemote(T58_BASELINE)
@@ -1368,18 +1369,16 @@ test('T58/T65: a hidden session stays hidden when its workspace is deleted; onRe
   advance(2_001)
   m.setCurrentSession('session-l2') // the poll's re-judge hides
 
-  // the server DELETES w-1: the shown group removes (T56 rule), but the
-  // hidden session must NOT resurface as a 「未分组」 stray
+  // When w-1 is deleted, the delete cascade drops s1 from hiddenSessions
+  // alongside emitting remove/order/archived so no zombie zr~ stays archived.
   assert.deepEqual(m.onRemote({ type: 'remove', workspaceId: 'w-1' }), [
     { type: 'remove', workspaceId: V('w-1') },
     { type: 'order', workspaceIds: [V('w-2'), 'ws-local'] },
+    { type: 'archived', archivedSessionIds: ['session-l1'] },
   ])
   assert.deepEqual(m.onRemote({ type: 'archived', archivedSessionIds: [] }), [
-    { type: 'archived', archivedSessionIds: ['session-l1', V('s1')] },
+    { type: 'archived', archivedSessionIds: ['session-l1'] },
   ])
-
-  // the identity ends: the hidden set dies with it (the new server mints new
-  // ids) and the archived list restores local-only
   m.onRemoteGone()
   assert.deepEqual(m.onRemote({ type: 'archived', archivedSessionIds: [] }), [
     { type: 'archived', archivedSessionIds: ['session-l1'] },
@@ -1473,8 +1472,7 @@ test('T58-fix: a local archived frame and a local baseline merge instead of pass
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-2', '远端二', []) }).forEach(ui.apply) // s3 closed (in grace)
   advance(2_001)
   m.setCurrentSession('session-l2').forEach(ui.apply) // the poll's re-judge hides both
-  m.onRemote({ type: 'remove', workspaceId: 'w-1' }).forEach(ui.apply)
-  m.onRemote({ type: 'remove', workspaceId: 'w-2' }).forEach(ui.apply)
+  m.onRemote({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } }).forEach(ui.apply)
   assert.equal(ui.ids(), 'ws-local')
 
   // the user archives a local session: the local-only list must arrive
@@ -1531,8 +1529,7 @@ test('T58-fix: onRemoteGone with ONLY hidden sessions left still restores the ar
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-2', '远端二', []) }) // s3 closed (in grace)
   advance(2_001)
   m.setCurrentSession('session-l2') // the poll's re-judge hides both
-  m.onRemote({ type: 'remove', workspaceId: 'w-1' }) // group deleted — s1 sticky-hidden
-  m.onRemote({ type: 'remove', workspaceId: 'w-2' })
+  m.onRemote({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
   // nothing shown and both server lists empty — but the hidden ids sit in
   // the UI's archived set and must leave it with the identity
   const out = m.onRemoteGone()
@@ -2288,16 +2285,16 @@ test('workspace merger: disconnect hiding and reconnect recovery track hasPendin
   m.onStatusChanged()
   assert.equal(m.hasPendingHide, true, 'active remote session s3 is still unhidden while unpaired')
 
-  // Navigating away hides s3 as well, clearing hasPendingHide.
+  // Navigating away hides s3 as well, clearing hasPendingHide (s1 was purged on w-1 remove).
   const hidS3 = m.setCurrentSession('session-l1')
-  assert.deepEqual(hidS3, [{ type: 'archived', archivedSessionIds: [V('s1'), V('s3')] }])
+  assert.deepEqual(hidS3, [{ type: 'archived', archivedSessionIds: [V('s3')] }])
   assert.equal(m.hasPendingHide, false)
 
-  // Reconnecting reveals live s3 while keeping sticky-hidden s1 archived.
+  // Reconnecting reveals live s3 and leaves no zombie s1 archived.
   m.setStatus('none')
   const restored = m.onStatusChanged()
   const archivedFrame = restored.find((f) => f.type === 'archived')
-  assert.deepEqual(archivedFrame, { type: 'archived', archivedSessionIds: [V('s1')] })
+  assert.deepEqual(archivedFrame, { type: 'archived', archivedSessionIds: [] })
   assert.equal(m.hasPendingHide, false)
 })
 
