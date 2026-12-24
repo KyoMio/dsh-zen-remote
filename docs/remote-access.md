@@ -92,7 +92,72 @@ DSH 的网页外壳是一个空的 `<div id="root">`，冷启动需等 HTML、�
 dsh plugin --profile web add dsh-zen-remote
 ```
 
-装完重启桌面端 App 或 `dsh web`。命令行不接受 `--profile desktop`（桌面端 profile 由 App 独占管理）；手动写法与本地开发装法见[根 README](../README.zh-CN.md#安装)；不走插件管理的静态挂载见 [`cordis.patch.yml.example`](../cordis.patch.yml.example)。
+装完重启桌面端 App 或 `dsh web`。命令行不接受 `--profile desktop`（桌面端 profile 由 App 独占管理）；不走插件管理的静态挂载见 [`cordis.patch.yml.example`](../cordis.patch.yml.example)。
+
+#### 无头服务器 CLI 工具（`dsh-zen-remote`）
+
+CLI 通过本机 `0600` 权限的 IPC socket（`~/.dsh/zen-remote-cli.sock`）驱动运行中的插件进程，Caddy 与 `cloudflared` 始终由插件进程托管；`setup` 在未显式传入 `--lang zh|en` 或 `ZEN_REMOTE_LANG` 时会先在终端交互选择界面语言，TTY 下支持方向键（`↑/↓`、`Space`、`Enter`）操作，非交互脚本可加 `--yes` 附带参数零提问完成。
+
+```sh
+# 节点端命令（role 为 peer 时可用，支持 OAuth 授权入网或自建 zr-net:// 邀请链接）
+npx dsh-zen-remote setup --role peer                             # 交互向导：选语言 → OAuth（浏览器 / 设备码）或 zr-net:// → 测速选节点
+dsh-zen-remote peer join --oauth-device [--network <id>] [--relay <id|auto>]
+dsh-zen-remote peer join --oauth-browser [--network <id>] [--relay <id|auto>]
+npx dsh-zen-remote setup --role peer --invite "zr-net://gw.example.com/0123456789abcdef#join-key" [--yes]
+dsh-zen-remote peer join "zr-net://gw.example.com/0123456789abcdef#join-key" [--name My-Mac] [--yes]
+dsh-zen-remote peer status                                     # 查看 nodeId、准入状态、网内设备、实时连接路径与 RTT（支持 --json）
+dsh-zen-remote peer trust <nodeId>                             # 对端身份变更拦截后，在本机显式信任新身份
+dsh-zen-remote peer leave [--yes]                              # 退出虚拟网络
+
+# 主服务端命令（role 为 host 时可用）
+dsh-zen-remote host device pair --device-role web              # 生成手机/浏览器配对二维码与 8 位码（或 desktop-client）
+dsh-zen-remote host device list                                # 列出全部已配对设备（支持 --json）
+dsh-zen-remote host device revoke <id|--all> [--yes]           # 吊销单台或全部已配对设备
+dsh-zen-remote host ingress start --mode lan                   # 配置并启动入口（caddy | cloudflared | external | lan）
+dsh-zen-remote host ingress stop [--yes]                       # 停止托管的 Caddy / Cloudflare Tunnel 进程
+dsh-zen-remote host ingress verify [--no-wait]                 # 三灯连通自检并同时打印手机二维码与桌面客户端配对码
+dsh-zen-remote host ingress snippet [--proxy nginx|caddy|lucky] # 打印反向代理配置片段
+
+# 子客户端命令（role 为 client 时可用，最多同时连接 8 台主服务端）
+dsh-zen-remote client pair http://192.168.1.2:3088 --code 12345678 [--name My-Mac]
+dsh-zen-remote client list                                     # 列出已配对的主服务端及在线状态
+dsh-zen-remote client unpair <hostUrl|entryId|--all> [--yes]   # 移除单台或全部已配对的主服务端
+
+# 诊断导出与匿名遥测
+dsh-zen-remote status --debug                                  # 导出脱敏诊断报告
+dsh-zen-remote setup --telemetry off                           # 在无头配置中显式关闭匿名遥测
+dsh-zen-remote telemetry <on|off|status|preview>               # 开关遥测、查看状态或预览最近 20 条上报
+```
+
+#### 手动编辑 Profile / 本地开发（`link:` 安装）
+
+把依赖写进 profile 的 `package.json`（桌面端在 `~/.dsh/profiles/desktop`，Web 端在 `~/.dsh/profiles/web`），并确保 `"dsh-zen-remote"` 已加入同文件 `dsh.profile.bundles` 数组末尾：
+
+```jsonc
+// ~/.dsh/profiles/desktop/package.json
+{
+  "dependencies": {
+    "dsh-zen-remote": "^3.1.7"        // 本地开发换成 "link:/path/to/dsh-zen-remote"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": ["dsh-zen-remote"]
+    }
+  }
+}
+```
+
+```sh
+cd /path/to/dsh-zen-remote && pnpm install && pnpm build
+cd ~/.dsh/profiles/desktop && pnpm install
+```
+
+#### 升级与卸载
+
+- **开着 HMR 升级插件**：先卸载再添加（`dsh plugin --profile <name> remove dsh-zen-remote` 后再 `add`），直接在运行中的旧版上覆盖安装不会被干净接管。
+- **DSH 0.2.1-alpha.3+ 模板重置**：`dsh --profile <name> --from-default-profile <模板>` 会用新副本覆盖自定义 profile，执行前请先备份 `~/.dsh/profiles/<name>`。
+- **从 1.x 升级**：2.0 起挂载层合并为 `dsh-zen-remote` 单行，请删掉 `cordis.patch.yml` 里旧的 `dsh-zen-remote-gateway` / `dsh-zen-remote-push` / `dsh-push.mjs` 行。原有配置与已配对设备全部自动保留。
+- **彻底卸载**：在「插件」页点「卸载」后重启。若需连同配对与共享记录一并清空，删除 `~/.dsh/lan-gate-state.json`、`~/.dsh/lan-gate.config.json` 与 `~/.dsh/zen-remote-state.json`。
 
 ### 2. 配你自己的反代
 
@@ -312,7 +377,41 @@ sudo cloudflared service install      # 通了再装成常驻服务
 | `DO_NOT_TRACK` | 未设置 | 设为 `1`/`true` 时与 `ZR_TELEMETRY=0` 同样强制关闭全部匿名遥测 |
 | `ZR_OFFICIAL_PAIRING_ORIGIN` | （构建默认） | 运行期覆盖官方配对/遥测源地址；设为 `none` 或 `off` 时关闭官方配对源与匿名遥测上报 |
 
-除了环境变量，**推荐在 DSH「插件」页的设置区块里改配置**（全部字段的字段表见根 README）；`~/.dsh/lan-gate.config.json` 作为旧配置仍然生效。每个字段的优先级是 **环境变量 > 插件行设置 > `lan-gate.config.json` > 默认值**，某层的值不合法时该层视为未设置（手写坏 `port: "abc"` 会露出文件层的端口，而不是报错）。文件键名 = 环境变量去掉前缀转小驼峰：
+除了环境变量，**推荐在 DSH「插件」页的设置区块里改配置**（完整字段见下表）；`~/.dsh/lan-gate.config.json` 作为旧配置仍然生效。每个字段的优先级是 **环境变量 > 插件行设置 > `lan-gate.config.json` > 默认值**，某层的值不合法时该层视为未设置（手写坏 `port: "abc"` 会露出文件层的端口，而不是报错）。文件键名 = 环境变量去掉前缀转小驼峰：
+
+### 插件行配置字段参考
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `role` | `host` | `peer` 加入官方或自建虚拟网络（跨机互联 + 经网关提供手机 PWA 与推送）；`host` 运行独立单机本地网关（`:3088`）+ 推送 + 点对点共享；`client` 仅作为桌面客户端连接远端 |
+| `serverName` | 电脑名 | **设备名称**（≤ 40 字），作工作区侧边栏前缀或登记名（客户端改名会向已配对服务端单向广播） |
+| `port` | `3088` | 本地网关端口；被占用时自动向上递增重试（最多 `+20`） |
+| `host` | `127.0.0.1` | 网关监听地址；本机反代/隧道保持 `127.0.0.1`，局域网/Tailscale 直连设为 `0.0.0.0` |
+| `targetPort` | （自动） | 本机 DSH Web UI 端口，留空自动探测宿主实际监听端口 |
+| `rateLimit` | `120` | 未配对请求每分钟速率上限（按真实客户端 IP 计数） |
+| `trustedProxies` | 空 | 逗号分隔的受信任反代 IP（反代不在本机时配置） |
+| `vapidSubject` | `mailto:support@zen-remote.com` | Web Push 联系标识；内置默认值可路由、iOS 开箱即用，需要时可改为自己的 `mailto:` 邮箱或 `https://` 网址 |
+| `lang` | `auto` | 网关页面与通知语言：`auto`（跟随浏览器）、`zh`、`en` |
+| `pushEnabled` | 开 | 会话通知总开关；关闭后停用全部自动推送及 `push_notify` 工具 |
+| `pushSessionName` | 关 | 推送正文第一行加 `来源会话：<会话名>` |
+| `pushTurnEnd` | 关 | 普通回合结束时是否也发送推送 |
+| `pushEvents` | `agent/turn-stopping` | 触发回合结束推送的事件名（逗号分隔） |
+| `pushDebounceMs` | `15000` | 两条自动推送之间的最小间隔毫秒数 |
+| `pushSummary` | 关 | 推送正文是否附带 120 字以内的最终回复摘要 |
+| `pushTool` | 开 | 是否向模型注册 `push_notify` 工具 |
+| `idleHours` | `48` | 远程共享会话的闲置自动休眠时长（小时，范围 `(0, 8760]`） |
+| `maxServers` | `8` | 最多同时挂载几台服务端（`1..64`，现场读取；环境变量 `LAN_GATE_MAX_SERVERS` 优先）。`peer` 模式下远端挂载上限为 `min(maxPeers - 1, maxServers)` |
+| `logLevel` | `info` | `ctx.logger` 与诊断日志环级别：`info` / `debug` / `warn`（现场读取；环境变量 `LAN_GATE_LOG_LEVEL` 优先） |
+| `autoShareNewSessions` | 关 | 新建会话是否自动开启远程共享 |
+| `hideInactiveRemoteWorkspaces` | 开 | 在侧栏与手机工作区筛选抽屉中隐藏没有活跃共享会话的远程工作区分组（新建会话选择工作区时仍显示全部） |
+| `hostedAutoApproveSameAccount` | 开 | `peer` 模式下网关手机扫码 / 预授权链接直登时默认免桌面端二次确认，关掉则需在桌面端点击允许 |
+| `allowRemoteEnvironments` | 关 | 允许已配对桌面端查看并切换本机配置的远程执行环境（仅宿主启用该服务时显示，隐藏期间保留原设置） |
+| `telemetryEnabled` | 开 | 匿名诊断开关；可在启动前设置 `ZR_TELEMETRY=0` 或 `DO_NOT_TRACK=1` 禁用上报 |
+| `pluginBridgeConsent` | `{}` | 插件桥整机数据授权表（插件名 → 布尔值） |
+| `serverUrl` / `deviceToken` | 空 | 旧版单服务端客户端字段，首次启动时自动迁入 `~/.dsh/zen-remote-state.json` |
+| `turnFoldDesktop` | 关 | 是否在桌面端宽度也默认折叠回合中间过程（仅插件行生效） |
+| `keyboardLiftRatio` / `keyboardLiftMaxPx` / `keyboardSafetyPadPx` | `0.42` / `400` / `15` | 软键盘高度不可见环境下的输入框抬升校准参数（仅插件行生效） |
+| `maxUploadBytes` | `20 MiB` | 手机端输入框单次附件上传大小上限（仅插件行生效，与中继二进制上传上限 `500 MiB` 独立） |
 
 ```json
 {

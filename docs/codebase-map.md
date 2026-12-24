@@ -124,7 +124,7 @@
 | `scripts/check-orphan-lib.mjs` | 本地死产物门禁：比对 `lib/` 与源码产物，拦截未清理的过期产物（挂 `pnpm verify`） |
 | `scripts/check-excuse-comments.mjs` | 注释治理门禁：借口注释、生产站点词（支持仓外词表注入）、死 `eslint-disable`、TS 抑制注释与评审过程噪音棘轮（挂 `pnpm verify`） |
 | `scripts/comment-noise-baseline.json` | 生产代码存量工单/评审轮次标注上限基线（只降不升，归零移出） |
-| `scripts/sync-doc-version.mjs` | 同步根 `gatewayVersion` 与两份 README 依赖示例版本；`--check` 漏同步报错，`npm version` 期间告警网关 tag/提交 |
+| `scripts/sync-doc-version.mjs` | 同步根 `gatewayVersion`、`docs/remote-access*.md` 依赖示例版本与两份 README 的 DSH 支持版本徽章；`--check` 漏同步报错，`npm version` 期间告警网关 tag/提交 |
 | `scripts/extract-dsh-host-surface.mjs` | 宿主 UI 表面快照抽取与离线校验（从安装的 app.asar 或仓库快照对照 node_modules） |
 | `scripts/verify-pwa-ui.mjs` | 隔离真实 DSH + Playwright 的 PWA UI 契约验证（`pnpm test:pwa-ui`） |
 | `scripts/verify-better-sidebar-tarballs.mjs` | 离线维护者脚本：校验 `/tmp/bs-versions/` 历史 tarball 与 better-sidebar 适配器表（不进默认 `npm test`） |

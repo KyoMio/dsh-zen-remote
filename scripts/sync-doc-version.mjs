@@ -13,6 +13,56 @@ const checkOnly = process.argv.includes('--check')
 const missing = []
 const drifted = []
 
+function parseSemver(raw) {
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(raw)
+  if (!m) return null
+  return {
+    raw,
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    pre: m[4] ? m[4].split('.').map((p) => (/^\d+$/.test(p) ? Number(p) : p)) : [],
+  }
+}
+
+function compareSemver(a, b) {
+  for (const key of ['major', 'minor', 'patch']) {
+    if (a[key] !== b[key]) return a[key] - b[key]
+  }
+  if (a.pre.length === 0 && b.pre.length === 0) return 0
+  if (a.pre.length === 0) return 1
+  if (b.pre.length === 0) return -1
+  const len = Math.max(a.pre.length, b.pre.length)
+  for (let i = 0; i < len; i++) {
+    if (i >= a.pre.length) return -1
+    if (i >= b.pre.length) return 1
+    const x = a.pre[i]
+    const y = b.pre[i]
+    if (x === y) continue
+    if (typeof x === 'number' && typeof y === 'number') return x - y
+    if (typeof x === 'number') return -1
+    if (typeof y === 'number') return 1
+    return x < y ? -1 : 1
+  }
+  return 0
+}
+
+function resolveDshSupportRange(pkg) {
+  const dshEngine = typeof pkg.engines?.dsh === 'string' ? pkg.engines.dsh : ''
+  const minMatch = />=(\d+\.\d+\.\d+)/.exec(dshEngine)
+  const peerRange = typeof pkg.peerDependencies?.['@deepseek-ai/dsh-session'] === 'string'
+    ? pkg.peerDependencies['@deepseek-ai/dsh-session']
+    : ''
+  const parsedPeers = peerRange
+    .split('||')
+    .map((part) => parseSemver(part.trim().replace(/^[\^~>=<=\s]+/, '')))
+    .filter(Boolean)
+    .sort(compareSemver)
+  const maxPeer = parsedPeers.at(-1)?.raw ?? ''
+  if (!minMatch || !maxPeer) return null
+  return { min: minMatch[1], max: maxPeer }
+}
+
 const gatewayPkgPath = join(root, 'gateway-server', 'package.json')
 let nextRootPkgRaw = null
 
@@ -73,14 +123,35 @@ if (existsSync(gatewayPkgPath)) {
   }
 }
 
-const targets = ['README.md', 'README.zh-CN.md'].flatMap((file) => [
-  {
+const dshRange = resolveDshSupportRange(rootPkg)
+if (!dshRange) {
+  missing.push('package.json: engines.dsh or peerDependencies["@deepseek-ai/dsh-session"] missing or unparsable')
+}
+
+const targets = [
+  ...['docs/remote-access.en.md', 'docs/remote-access.md'].map((file) => ({
     file,
     label: 'profile dependency example',
     pattern: /"dsh-zen-remote": "\^\d+\.\d+\.\d+"/,
     replace: `"dsh-zen-remote": "^${version}"`,
-  },
-])
+  })),
+  ...(dshRange
+    ? ['README.md', 'README.zh-CN.md'].flatMap((file) => [
+        {
+          file,
+          label: 'DSH supported version badge URL',
+          pattern: /https:\/\/img\.shields\.io\/badge\/DeepSeek%20Harness-[^"?]+-4D6BFE\?style=flat-square/,
+          replace: `https://img.shields.io/badge/DeepSeek%20Harness-${dshRange.min}%20%E2%80%93%20${dshRange.max.replace(/-/g, '--')}-4D6BFE?style=flat-square`,
+        },
+        {
+          file,
+          label: 'DSH supported version badge alt',
+          pattern: /alt="DeepSeek Harness [^"]+"/,
+          replace: `alt="DeepSeek Harness ${dshRange.min} to ${dshRange.max}"`,
+        },
+      ])
+    : []),
+]
 
 const edits = new Map()
 
