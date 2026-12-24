@@ -2873,8 +2873,44 @@ function testHygieneScanInputs() {
   return files
 }
 
-const TEMP_DIR_REMOVE_CALLEES = new Set(['rmSync', 'rm', 'rmdirSync', 'rmdir', 'rmTempDirSync'])
+const TEMP_DIR_ALWAYS_REMOVE_CALLEES = new Set(['rmdirSync', 'rmdir', 'rmTempDirSync'])
+const TEMP_DIR_CONDITIONAL_REMOVE_CALLEES = new Set(['rmSync', 'rm'])
 const RESOURCE_TEARDOWN_METHODS = new Set(['stop', 'close', 'kill'])
+const RESOURCE_TEARDOWN_HELPER_RE = /^(?:close|stop|kill)(?:[A-Z]|$)/
+
+function rmCallHasRecursiveOption(callNode) {
+  if (callNode.arguments.length < 2) return false
+  const opts = unwrapParens(callNode.arguments[1])
+  if (!opts) return false
+  if (opts.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(opts) && opts.text === 'undefined')) {
+    return false
+  }
+  if (!ts.isObjectLiteralExpression(opts)) {
+    // Non-literal options expression (e.g. RM_RETRY_OPTIONS): conservatively treat as recursive.
+    return true
+  }
+  let hasSpread = false
+  let explicitRecursive
+  for (const prop of opts.properties) {
+    if (ts.isSpreadAssignment(prop)) {
+      hasSpread = true
+      continue
+    }
+    if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === 'recursive') {
+      explicitRecursive = true
+      continue
+    }
+    if (ts.isPropertyAssignment(prop)) {
+      const key = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) ? prop.name.text : null
+      if (key === 'recursive') {
+        const val = unwrapParens(prop.initializer)
+        explicitRecursive = !(val && val.kind === ts.SyntaxKind.FalseKeyword)
+      }
+    }
+  }
+  if (explicitRecursive !== undefined) return explicitRecursive
+  return hasSpread
+}
 
 function callbackRemovesTempDir(callbackNode) {
   let found = false
@@ -2882,11 +2918,17 @@ function callbackRemovesTempDir(callbackNode) {
     if (found) return
     if (ts.isCallExpression(node)) {
       const callee = unwrapParens(node.expression)
-      if (ts.isIdentifier(callee) && TEMP_DIR_REMOVE_CALLEES.has(callee.text)) {
+      let name = null
+      if (ts.isIdentifier(callee)) {
+        name = callee.text
+      } else if (ts.isPropertyAccessExpression(callee)) {
+        name = callee.name.text
+      }
+      if (name && TEMP_DIR_ALWAYS_REMOVE_CALLEES.has(name)) {
         found = true
         return
       }
-      if (ts.isPropertyAccessExpression(callee) && TEMP_DIR_REMOVE_CALLEES.has(callee.name.text)) {
+      if (name && TEMP_DIR_CONDITIONAL_REMOVE_CALLEES.has(name) && rmCallHasRecursiveOption(node)) {
         found = true
         return
       }
@@ -2903,7 +2945,11 @@ function callbackTearsDownResource(callbackNode) {
     if (found) return
     if (ts.isCallExpression(node)) {
       const callee = unwrapParens(node.expression)
-      if (ts.isPropertyAccessExpression(callee) && RESOURCE_TEARDOWN_METHODS.has(callee.name.text)) {
+      if (ts.isPropertyAccessExpression(callee) && (RESOURCE_TEARDOWN_METHODS.has(callee.name.text) || RESOURCE_TEARDOWN_HELPER_RE.test(callee.name.text))) {
+        found = true
+        return
+      }
+      if (ts.isIdentifier(callee) && RESOURCE_TEARDOWN_HELPER_RE.test(callee.text)) {
         found = true
         return
       }
@@ -2912,6 +2958,21 @@ function callbackTearsDownResource(callbackNode) {
   }
   ts.forEachChild(callbackNode, visit)
   return found
+}
+
+function statementAlwaysExits(stmt) {
+  if (!stmt) return false
+  if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return true
+  if (ts.isBlock(stmt) && stmt.statements.length > 0) {
+    return statementAlwaysExits(stmt.statements[stmt.statements.length - 1])
+  }
+  return false
+}
+
+function switchClauseFallsThrough(clause) {
+  if (!clause.statements || clause.statements.length === 0) return true
+  const last = clause.statements[clause.statements.length - 1]
+  return !(ts.isBreakStatement(last) || ts.isReturnStatement(last) || ts.isThrowStatement(last) || ts.isContinueStatement(last))
 }
 
 function isTestRegistrationCall(node) {
@@ -2944,9 +3005,12 @@ function scanInvertedCleanupAfterCalls(files) {
       const firstParam = fnNode.parameters[0]
       if (!firstParam || !ts.isIdentifier(firstParam.name)) return
       const tName = firstParam.name.text
-      const afterCalls = []
-      const walkBody = (node) => {
-        if (node !== fnNode && ts.isFunctionLike(node)) return
+      let reported = false
+
+      const scanNode = (node, firstRmCall) => {
+        if (!node || reported) return firstRmCall
+        if (node !== fnNode && ts.isFunctionLike(node)) return firstRmCall
+
         if (ts.isCallExpression(node)) {
           const callee = unwrapParens(node.expression)
           if (
@@ -2956,33 +3020,73 @@ function scanInvertedCleanupAfterCalls(files) {
             && callee.name.text === 'after'
             && node.arguments.length >= 1
           ) {
-            afterCalls.push(node)
-            return
+            const cb = node.arguments[0]
+            if (firstRmCall && callbackTearsDownResource(cb)) {
+              const rmLine = lineOf(sf, firstRmCall)
+              const teardownLine = lineOf(sf, node)
+              offenders.push(
+                `${file}:${teardownLine} ${tName}.after() 清理顺序倒置：先在第 ${rmLine} 行注册临时目录删除，随后在第 ${teardownLine} 行注册资源释放（.stop()/.close()/.kill() 或本地关闭助手）。`
+                + `node:test 的 t.after() 按先进先出顺序执行，会在资源尚未停止前删除目录并触发 Windows 文件句柄占用失败或并发清理竞态。`
+                + `请改用 createCleanupStack(t)（cleanup.rmTempDir(...) + cleanup.add(...)）按后进先出顺序清理。`,
+              )
+              reported = true
+              return firstRmCall
+            }
+            if (!firstRmCall && callbackRemovesTempDir(cb)) {
+              return node
+            }
+            return firstRmCall
           }
         }
-        ts.forEachChild(node, walkBody)
-      }
-      ts.forEachChild(fnNode.body, walkBody)
-      if (afterCalls.length < 2) return
 
-      let firstRmCall = null
-      for (const call of afterCalls) {
-        const cb = call.arguments[0]
-        if (!firstRmCall && callbackRemovesTempDir(cb)) {
-          firstRmCall = call
-          continue
+        if (ts.isIfStatement(node)) {
+          const condRm = scanNode(node.expression, firstRmCall)
+          const thenRm = scanNode(node.thenStatement, condRm)
+          const elseRm = node.elseStatement ? scanNode(node.elseStatement, condRm) : condRm
+          const thenReachesAfter = !statementAlwaysExits(node.thenStatement)
+          const elseReachesAfter = !node.elseStatement || !statementAlwaysExits(node.elseStatement)
+          if (thenReachesAfter && elseReachesAfter) return thenRm || elseRm
+          if (thenReachesAfter) return thenRm
+          if (elseReachesAfter) return elseRm
+          return firstRmCall
         }
-        if (firstRmCall && callbackTearsDownResource(cb)) {
-          const rmLine = lineOf(sf, firstRmCall)
-          const teardownLine = lineOf(sf, call)
-          offenders.push(
-            `${file}:${teardownLine} ${tName}.after() 清理顺序倒置：先在第 ${rmLine} 行注册临时目录删除，随后在第 ${teardownLine} 行注册 .stop()/.close()/.kill() 资源释放。`
-            + `node:test 的 t.after() 按先进先出顺序执行，会在资源尚未停止前删除目录并触发 Windows 文件句柄占用失败或并发清理竞态。`
-            + `请改用 createCleanupStack(t)（cleanup.rmTempDir(...) + cleanup.add(...)）按后进先出顺序清理。`,
-          )
-          break
+
+        if (ts.isConditionalExpression(node)) {
+          const condRm = scanNode(node.condition, firstRmCall)
+          const trueRm = scanNode(node.whenTrue, condRm)
+          const falseRm = scanNode(node.whenFalse, condRm)
+          return trueRm || falseRm
         }
+
+        if (ts.isSwitchStatement(node)) {
+          const exprRm = scanNode(node.expression, firstRmCall)
+          let mergedRm = null
+          let fallthroughRm = null
+          for (const clause of node.caseBlock.clauses) {
+            let clauseRm = fallthroughRm || exprRm
+            for (const stmt of clause.statements) {
+              clauseRm = scanNode(stmt, clauseRm)
+            }
+            if (switchClauseFallsThrough(clause)) {
+              fallthroughRm = clauseRm
+            } else {
+              fallthroughRm = null
+              if (!statementAlwaysExits(clause.statements[clause.statements.length - 1])) {
+                mergedRm = mergedRm || clauseRm
+              }
+            }
+          }
+          return mergedRm || fallthroughRm || exprRm
+        }
+
+        let currentRm = firstRmCall
+        ts.forEachChild(node, (child) => {
+          currentRm = scanNode(child, currentRm)
+        })
+        return currentRm
       }
+
+      scanNode(fnNode.body, null)
     }
 
     const visit = (node) => {
@@ -3180,11 +3284,19 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
       file: CLEANUP_ORDER_INVERTED_TEST_FILE,
       text: "test('subtest inversion', async (t) => {\n  await t.test('inner', async (st) => {\n    st.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n    st.after(() => pool.stop())\n  })\n})\n",
     },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "test('rmSync before local close helper', async (t) => {\n  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }))\n  t.after(() => close(server))\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "test('rmSync in branch before post-branch close', async (t) => {\n  if (flag) {\n    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n  }\n  t.after(() => closeServer(server))\n})\n",
+    },
   ])
   assert.equal(
     invertedCleanupSamples.length,
-    4,
-    'expected scanner to catch rmSync/rm before .stop()/.close()/.kill() in test and subtest bodies: ' + JSON.stringify(invertedCleanupSamples),
+    6,
+    'expected scanner to catch rmSync/rm before .stop()/.close()/.kill() or local close helpers across linear and post-branch flows: ' + JSON.stringify(invertedCleanupSamples),
   )
   assert.ok(
     invertedCleanupSamples.every((line) => line.includes(CLEANUP_ORDER_INVERTED_TEST_FILE) && line.includes('createCleanupStack(t)')),
@@ -3208,9 +3320,21 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
         file: CLEANUP_ORDER_OK_TEST_FILE,
         text: "test('sibling rmSync', async (t) => {\n  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n})\ntest('sibling stop', async (t) => {\n  t.after(() => engine.stop())\n})\n",
       },
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "test('plain file rmSync before close', async (t) => {\n  t.after(() => {\n    fs.rmSync(runtimeFile, { force: true })\n    fs.rmSync(stateFile)\n  })\n  t.after(() => close(routeServer))\n})\n",
+      },
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "test('mutually exclusive if/else branches', async (t) => {\n  if (useDir) {\n    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n  } else {\n    t.after(() => close(server))\n  }\n})\n",
+      },
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "test('early return before close', async (t) => {\n  if (onlyDir) {\n    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n    return\n  }\n  t.after(() => server.close())\n})\n",
+      },
     ]),
     [],
-    'correct t.after order, createCleanupStack(t), single combined t.after, and sibling tests must pass',
+    'correct t.after order, createCleanupStack(t), plain-file rmSync, mutually exclusive branches, early-return branches, single combined t.after, and sibling tests must pass',
   )
 
   const inputs = testHygieneScanInputs()

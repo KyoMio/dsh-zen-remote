@@ -7097,6 +7097,7 @@ test('stage diagnostics: stun_probe_failed, punch_zero_candidates, punch_symmetr
 test('stage diagnostics: one SimulatedNat link drop emits exactly one udp_keepalive_timeout (no duplicate demote/lost errors) and preserves lastDirectDemoteReason', async (t) => {
   const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway({ challenge: true })
+  cleanup.add(() => gateway.close())
   const stunSock = dgram.createSocket('udp4')
   await new Promise((r) => stunSock.bind(0, '127.0.0.1', r))
   cleanup.add(() => { try { stunSock.close() } catch {} })
@@ -7192,7 +7193,6 @@ test('stage diagnostics: one SimulatedNat link drop emits exactly one udp_keepal
       reprobeIntervalMs: 60_000,
     },
   })
-  cleanup.add(() => gateway.close())
   cleanup.add(() => engine.stop())
 
   const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
@@ -7248,15 +7248,15 @@ test('stage diagnostics: one SimulatedNat link drop emits exactly one udp_keepal
 
 const { buildPeerHandshakeEnvelope, generateEphemeralX25519 } = require('../lib/peer/crypto.js')
 
-async function startSymmetricStunPair(t) {
+async function startSymmetricStunPair(cleanup) {
   const primary = dgram.createSocket('udp4')
   const alt = dgram.createSocket('udp4')
   await Promise.all([
     new Promise((resolve) => primary.bind(0, '127.0.0.1', resolve)),
     new Promise((resolve) => alt.bind(0, '127.0.0.1', resolve)),
   ])
-  t.after(() => { try { primary.close() } catch {} })
-  t.after(() => { try { alt.close() } catch {} })
+  cleanup.add(() => { try { primary.close() } catch {} })
+  cleanup.add(() => { try { alt.close() } catch {} })
   const reply = (sock, offset) => (msg, rinfo) => {
     let parsed
     try { parsed = JSON.parse(msg.toString('utf8')) } catch { return }
@@ -7401,7 +7401,7 @@ test('stage diagnostics: symmetric+symmetric with zero candidates reports zero-c
   const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway({ challenge: true })
   cleanup.add(() => gateway.close())
-  const stun = await startSymmetricStunPair(t)
+  const stun = await startSymmetricStunPair(cleanup)
   const peer = generatePeerIdentity()
   gateway.welcome = authorizedWelcome({
     peers: [{
@@ -7456,7 +7456,7 @@ test('stage diagnostics: symmetric+symmetric with an observed HELLO reports ack-
   const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway({ challenge: true })
   cleanup.add(() => gateway.close())
-  const stun = await startSymmetricStunPair(t)
+  const stun = await startSymmetricStunPair(cleanup)
   const peer = generatePeerIdentity()
   const remote = await openUdp()
   cleanup.add(() => { try { remote.close() } catch {} })

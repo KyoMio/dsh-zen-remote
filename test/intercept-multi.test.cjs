@@ -1344,7 +1344,7 @@ test('T5 e2e: real relay server + client auto-prewarms cold-safely, upgrades to 
     pool,
     prewarm: { proactiveListDelayMs: 20, idleDelayMs: 30 },
   })
-  t.after(() => handle.uninstall())
+  cleanup.add(() => handle.uninstall())
 
   const deadline = Date.now() + 2000
   while (handle.historyCacheStats().prewarmedCount < 1) {
