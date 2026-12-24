@@ -3325,32 +3325,125 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
     assert.equal((await frozenCached.findMemberByPwaLabel('renamed'))?.nodeId, 'node-frozen', 'frozen store must not serve stale negative route after write');
     assert.equal((await frozenCached.getExtendedSettings()).pwaTunnelEnabled, false, 'frozen store must not serve stale settings after write');
 
-    // Partially non-configurable store (one required member mutator non-configurable) also falls back to uncached reads
-    let partialRecord = {
-      networkId: 'net1',
-      nodeId: 'node-partial',
-      status: 'authorized',
-      name: 'Partial Device',
-      pwaSubdomain: 'partial',
-    };
-    const partialStore = {
-      async findMemberByHostedRouteId() { return partialRecord; },
-      async findMemberByPwaLabel(label) { return partialRecord?.pwaSubdomain === label ? partialRecord : null; },
-      async updateMemberProfile() { return partialRecord; },
-    };
-    Object.defineProperty(partialStore, 'removeMember', {
-      configurable: false,
-      writable: false,
-      value: async () => { partialRecord = null; },
-    });
-    const partialCached = createCachedGatewayStore(partialStore, {
+    // Frozen store with private fields returns the original store directly (preserving `#field` access & write consistency)
+    class FrozenPrivateStore {
+      #record = {
+        networkId: 'net1',
+        nodeId: 'node-frozen-priv',
+        status: 'authorized',
+        name: 'Frozen Private Device',
+        pwaSubdomain: 'priv',
+      };
+      #tunnelEnabled = true;
+
+      async getExtendedSettings() {
+        return { pwaTunnelEnabled: this.#tunnelEnabled };
+      }
+      async updateExtendedSettings(patch) {
+        if (patch.pwaTunnelEnabled !== undefined) this.#tunnelEnabled = patch.pwaTunnelEnabled;
+        return { pwaTunnelEnabled: this.#tunnelEnabled };
+      }
+      async findMemberByHostedRouteId(routeId) {
+        return routeId === '0011223344556677' ? this.#record : null;
+      }
+      async findMemberByPwaLabel(label) {
+        return this.#record !== null && this.#record.pwaSubdomain === label ? this.#record : null;
+      }
+      async updateMemberProfile(_netId, _nodeId, patch) {
+        if (this.#record !== null) this.#record = { ...this.#record, ...patch };
+        return this.#record;
+      }
+    }
+    const frozenPrivateStore = Object.freeze(new FrozenPrivateStore());
+    const frozenPrivateCached = createCachedGatewayStore(frozenPrivateStore, {
+      settingsTtlMs: 60_000,
       memberPositiveTtlMs: 60_000,
       memberNegativeTtlMs: 60_000,
       now: () => nowMs,
     });
+    assert.equal(
+      frozenPrivateCached,
+      frozenPrivateStore,
+      'store with both caches disabled must be returned directly without Object.create wrapper',
+    );
+    assert.equal((await frozenPrivateCached.findMemberByPwaLabel('priv'))?.nodeId, 'node-frozen-priv');
+    assert.equal((await frozenPrivateCached.getExtendedSettings()).pwaTunnelEnabled, true);
+    await frozenPrivateCached.updateMemberProfile('net1', 'node-frozen-priv', { pwaSubdomain: 'priv2' });
+    await frozenPrivateCached.updateExtendedSettings({ pwaTunnelEnabled: false });
+    assert.equal(await frozenPrivateCached.findMemberByPwaLabel('priv'), null);
+    assert.equal((await frozenPrivateCached.findMemberByPwaLabel('priv2'))?.nodeId, 'node-frozen-priv');
+    assert.equal((await frozenPrivateCached.getExtendedSettings()).pwaTunnelEnabled, false);
+
+    // Partially non-configurable store (settings cache attaches, member route cache fails to attach):
+    // preserves original store `this` binding and private fields so state mutations never diverge across calls
+    class PartialStatefulStore {
+      #secretTag = 'priv-ok';
+      record = {
+        networkId: 'net1',
+        nodeId: 'node-partial',
+        status: 'authorized',
+        name: 'Partial Device',
+        pwaSubdomain: 'partial',
+      };
+      tunnelEnabled = true;
+      lookupCount = 0;
+      settingsReadCount = 0;
+
+      async getExtendedSettings() {
+        this.settingsReadCount += 1;
+        return { pwaTunnelEnabled: this.tunnelEnabled, secretTag: this.#secretTag };
+      }
+      async updateExtendedSettings(patch) {
+        if (patch.pwaTunnelEnabled !== undefined) this.tunnelEnabled = patch.pwaTunnelEnabled;
+        return { pwaTunnelEnabled: this.tunnelEnabled, secretTag: this.#secretTag };
+      }
+      async findMemberByHostedRouteId() {
+        this.lookupCount += 1;
+        return this.record;
+      }
+      async findMemberByPwaLabel(label) {
+        this.lookupCount += 1;
+        void this.#secretTag;
+        return this.record?.pwaSubdomain === label ? this.record : null;
+      }
+      async updateMemberProfile(_netId, _nodeId, patch) {
+        if (this.record !== null) this.record = { ...this.record, ...patch };
+        return this.record;
+      }
+    }
+    const partialStore = new PartialStatefulStore();
+    Object.defineProperty(partialStore, 'removeMember', {
+      configurable: false,
+      writable: false,
+      value: async function () {
+        this.record = null;
+      },
+    });
+    const partialCached = createCachedGatewayStore(partialStore, {
+      settingsTtlMs: 60_000,
+      memberPositiveTtlMs: 60_000,
+      memberNegativeTtlMs: 60_000,
+      now: () => nowMs,
+    });
+    assert.notEqual(partialCached, partialStore, 'partially attached store still wraps the attached settings cache');
+    // Settings cache is attached and caches reads
+    assert.equal((await partialCached.getExtendedSettings()).pwaTunnelEnabled, true);
+    assert.equal((await partialCached.getExtendedSettings()).pwaTunnelEnabled, true);
+    assert.equal(partialStore.settingsReadCount, 1);
+    await partialCached.updateExtendedSettings({ pwaTunnelEnabled: false });
+    assert.equal((await partialCached.getExtendedSettings()).pwaTunnelEnabled, false);
+    assert.equal(partialStore.settingsReadCount, 2);
+    // Uncached member fallback methods & non-configurable mutators bind `this` to `partialStore` without diverging
     assert.equal((await partialCached.findMemberByPwaLabel('partial'))?.nodeId, 'node-partial');
+    assert.equal(partialStore.lookupCount, 1, 'this.lookupCount must mutate on original store');
     await partialCached.removeMember('net1', 'node-partial');
-    assert.equal(await partialCached.findMemberByPwaLabel('partial'), null, 'store with non-configurable mutator must fall back to uncached reads');
+    assert.equal(partialStore.record, null, 'non-configurable removeMember must mutate this.record on original store');
+    assert.equal(
+      await partialCached.findMemberByPwaLabel('partial'),
+      null,
+      'store with non-configurable mutator must fall back to uncached reads and see mutated store state',
+    );
+    assert.equal(partialStore.lookupCount, 2);
     assert.equal(settingsCalls, 0);
   });
 
@@ -3779,6 +3872,67 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
     assert.equal((await inFlightBeforeRemove)?.nodeId, 'device-c');
     // Stale in-flight positive result must not poison cache for subsequent requests
     assert.equal(await cachedPg.findMemberByPwaLabel('studio'), null);
+
+    // Out-of-order regression when memberPositiveTtlMs === 0:
+    // Older in-flight `null` queries started before cross-replica binding resolve AFTER a newer read already
+    // returned a valid device -> they must NOT populate negativeMemberCache and flip the live route back to 404.
+    nowMs += 2000; // expire prior negative cache entry for 'studio'
+    activeOwner = null;
+    const heldNullResolvers = [];
+    const origPgQuery = pgStore.findMemberByPwaLabel.bind(pgStore);
+    let interceptCount = 0;
+    pgStore.findMemberByPwaLabel = async (label) => {
+      if (label === 'studio' && interceptCount < 2) {
+        interceptCount += 1;
+        await new Promise((resolve) => {
+          heldNullResolvers.push(resolve);
+        });
+        return null;
+      }
+      return origPgQuery(label);
+    };
+    const olderNull1 = cachedPg.findMemberByPwaLabel('studio');
+    const olderNull2 = cachedPg.findMemberByPwaLabel('studio');
+    assert.equal(heldNullResolvers.length, 2);
+
+    // Another replica binds 'studio' to device-d; newer read resolves with valid device before older null reads finish
+    activeOwner = {
+      network_id: 'net1',
+      node_id: 'device-d',
+      status: 'authorized',
+      name: 'Device D',
+      pwa_subdomain: 'studio',
+    };
+    const newerValid = await cachedPg.findMemberByPwaLabel('studio');
+    assert.equal(newerValid?.nodeId, 'device-d');
+
+    // Now the older in-flight `null` reads resolve out of order
+    heldNullResolvers[0]();
+    assert.equal(await olderNull1, null);
+    assert.equal(
+      (await cachedPg.findMemberByPwaLabel('studio'))?.nodeId,
+      'device-d',
+      'older null query must not overwrite newer valid route with negative cache',
+    );
+    heldNullResolvers[1]();
+    assert.equal(await olderNull2, null);
+    assert.equal(
+      (await cachedPg.findMemberByPwaLabel('studio'))?.nodeId,
+      'device-d',
+      'second older null query must not flip live route back to 404',
+    );
+
+    // A genuinely NEWER null read after cross-replica removal still populates negativeMemberCache
+    activeOwner = null;
+    const countBeforeNewNull = queryCount;
+    assert.equal(await cachedPg.findMemberByPwaLabel('studio'), null);
+    assert.equal(await cachedPg.findMemberByPwaLabel('studio'), null);
+    assert.equal(
+      queryCount,
+      countBeforeNewNull + 1,
+      'newer null read after removal must still be negative-cached',
+    );
+    pgStore.findMemberByPwaLabel = origPgQuery;
 
     // Cross-replica ExtendedSystemSettings tunnel disable on PgStore WS upgrade path (no 2s stale window)
     nowMs += 2000;
