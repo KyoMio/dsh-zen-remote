@@ -7354,6 +7354,18 @@ test('Unit 5: GatewayWizard renders and saves allowRemoteWorkspaceManage and rem
     options: undefined,
   })
 
+  const equivTextarea = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'textarea' && n.props.id === 'zr-wizard-remoteWorkspaceRoots',
+  )[0]
+  equivTextarea.props.onChange({ currentTarget: { value: '/Users/alice/projects, C:\\work' } })
+  await host.settle()
+  const rootsSaveButtons = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'button' && host.textOf(n) === 'settings.save',
+  )
+  assert.equal(rootsSaveButtons.length, 0, 'equivalent parsed array must not mark remoteWorkspaceRoots dirty')
+
   const clearedTextarea = host.collectNodes(
     host.getTree(),
     (n) => n.type === 'textarea' && n.props.id === 'zr-wizard-remoteWorkspaceRoots',
@@ -7389,6 +7401,167 @@ test('Unit 5: GatewayWizard renders and saves allowRemoteWorkspaceManage and rem
     (n) => n.type === 'textarea' && n.props.id === 'zr-wizard-remoteWorkspaceRoots',
   )[0]
   assert.equal(disabledTextarea.props.disabled, true, 'turning off allowRemoteWorkspaceManage disables roots textarea')
+
+  host.dispose()
+})
+
+test('MF-05 & MF-09: Host setup step hydrates file-sourced allowRemoteWorkspaceManage=false without clobbering and saves remoteWorkspaceRoots', async (t) => {
+  const savedOps = []
+  const snapshot = { scopeStatus: 'ready', deviceToken: { configured: false } }
+  const rowValues = { role: 'host', host: '0.0.0.0' }
+  const host = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          mode: 'caddy',
+          domain: 'dsh.example.com',
+          httpsPort: 443,
+          publicUrl: 'https://dsh.example.com',
+          gatewayActualPort: 3088,
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          viaGateway: false,
+          gatewayReachable: true,
+          gatewayStatus: 200,
+          gateway: { state: 'running', port: 3088, devices: [] },
+          config: {
+            values: {
+              role: 'host',
+              allowRemoteWorkspaceManage: false,
+              remoteWorkspaceRoots: ['/from/file'],
+            },
+            sources: {
+              role: 'row',
+              allowRemoteWorkspaceManage: 'file',
+              remoteWorkspaceRoots: 'file',
+            },
+          },
+        }), { status: 200 })
+      }
+      if (target.includes('/verify')) {
+        return new Response(JSON.stringify({ ok: false, reason: 'gateway-unreachable' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => snapshot,
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => false,
+        rowRoleKnown: () => true,
+        rowValue: (key) => rowValues[key],
+      },
+      saveRowFields: async (fields, options) => {
+        savedOps.push({ fields, options })
+      },
+      reconcileClientConfig: () => {},
+    }),
+  })
+  await host.settle()
+
+  const editConfigBtn = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'button' && host.textOf(n).includes('wizard.overview.reconfigure'),
+  )[0]
+  assert.ok(editConfigBtn, 'reconfigure button opens Host configure step')
+  editConfigBtn.props.onClick()
+  await host.settle()
+
+  const lanPickBtn = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'button' && host.textOf(n).includes('wizard.pick.lanTitle'),
+  )[0]
+  assert.ok(lanPickBtn, 'LAN option advances pick step to Host configure step')
+  lanPickBtn.props.onDoubleClick()
+  await host.settle()
+
+  const getWsCheckbox = () => host.collectNodes(host.getTree(), (n) => n.type === 'input' && n.props?.type === 'checkbox')[1]
+  const getHostRoots = () => host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'textarea' && n.props.id === 'zr-wizard-host-remoteWorkspaceRoots',
+  )[0]
+  const getSaveNextBtn = () => host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'button' && host.textOf(n).includes('wizard.modal.saveAndNext'),
+  )[0]
+
+  const wsCheckbox = getWsCheckbox()
+  assert.ok(wsCheckbox, 'allowRemoteWorkspaceManage checkbox renders on Host setup step')
+  assert.equal(wsCheckbox.props.checked, false, 'file-sourced allowRemoteWorkspaceManage=false hydrates unchecked')
+
+  const hostRootsArea = getHostRoots()
+  assert.ok(hostRootsArea, 'Host setup step renders remoteWorkspaceRoots textarea')
+  assert.equal(hostRootsArea.props.value, '/from/file')
+  assert.equal(hostRootsArea.props.disabled, true)
+
+  const saveNextBtn = getSaveNextBtn()
+  assert.ok(saveNextBtn, 'wizard.modal.saveAndNext button renders on Host setup step')
+  saveNextBtn.props.onClick()
+  await host.settle()
+  assert.equal(savedOps.length, 1, 'host save runs without touching workspace manage fields')
+  assert.equal(
+    Object.hasOwn(savedOps[0].fields, 'allowRemoteWorkspaceManage'),
+    false,
+    'untouched file-sourced allowRemoteWorkspaceManage=false must not be overwritten',
+  )
+  assert.equal(
+    Object.hasOwn(savedOps[0].fields, 'remoteWorkspaceRoots'),
+    false,
+    'untouched remoteWorkspaceRoots must not be overwritten',
+  )
+
+  const backToConfig = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    await host.settle()
+    const backBtn = host.collectNodes(
+      host.getTree(),
+      (n) => n.type === 'button' && host.textOf(n).includes('wizard.back'),
+    )[0]
+    assert.ok(backBtn, 'back button returns to configure step')
+    assert.equal(getWsCheckbox(), undefined, 'wizard transitioned to verify step before going back')
+    backBtn.props.onClick()
+  }
+
+  await backToConfig()
+  await host.settle()
+  getWsCheckbox().props.onChange({ target: { checked: true } })
+  await host.settle()
+  assert.equal(getHostRoots().props.disabled, false, 'enabling allowRemoteWorkspaceManage enables roots textarea')
+  getHostRoots().props.onChange({ currentTarget: { value: 'relative/bad' } })
+  await host.settle()
+  assert.equal(getHostRoots().props['data-invalid'], 'true')
+  getSaveNextBtn().props.onClick()
+  await host.settle()
+  assert.equal(savedOps.length, 1, 'invalid remoteWorkspaceRoots while enabled blocks host save')
+
+  getHostRoots().props.onChange({ currentTarget: { value: '/new/root\n/other/root' } })
+  await host.settle()
+  getSaveNextBtn().props.onClick()
+  await host.settle()
+  assert.equal(savedOps.length, 2, 'valid edited roots save')
+  assert.equal(savedOps[1].fields.allowRemoteWorkspaceManage, true)
+  assert.deepEqual(savedOps[1].fields.remoteWorkspaceRoots, ['/new/root', '/other/root'])
+
+  await backToConfig()
+  await host.settle()
+  getHostRoots().props.onChange({ currentTarget: { value: 'relative/ignored' } })
+  await host.settle()
+  getWsCheckbox().props.onChange({ target: { checked: false } })
+  await host.settle()
+  assert.equal(getHostRoots().props.disabled, true)
+  getSaveNextBtn().props.onClick()
+  await host.settle()
+  assert.equal(savedOps.length, 3, 'disabled invalid draft must not block saving allowRemoteWorkspaceManage=false')
+  assert.equal(savedOps[2].fields.allowRemoteWorkspaceManage, false)
+  assert.equal(Object.hasOwn(savedOps[2].fields, 'remoteWorkspaceRoots'), false)
 
   host.dispose()
 })

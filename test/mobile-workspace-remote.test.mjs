@@ -556,6 +556,7 @@ function renderHarness(input) {
     phone: input.phone ?? true,
     tablet: input.tablet ?? false,
   })
+  if (input.pwa !== undefined) windowStub.__DSH_PWA__ = input.pwa
   const initialStorage = {}
   if (input.savedTitle !== undefined) initialStorage[WORKSPACE_TITLE_STORAGE_KEY] = input.savedTitle
   if (input.cachedSessions !== undefined) initialStorage[SESSION_LIST_CACHE_KEY] = JSON.stringify(input.cachedSessions)
@@ -2246,6 +2247,132 @@ test('Unit 5: WORKSPACE_DIALOGS_CSS is strictly <768px, appended to MOBILE_CSS, 
   assert.equal(/>[^>]*>/.test(stripped), false)
   assert.match(stripped, /\[class\$="_column"\]:empty\s*\{\s*display:\s*none;/)
   assert.match(stripped, /\[class\$="_footerGap"\]\s*\{\s*flex:\s*1 0 100%;/)
-  assert.match(stripped, /\[class\$="_row"\]\s*\{[^}]*min-height:\s*44px;/)
-  assert.match(stripped, /\[class\$="_removeFolder"\]\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/)
+  assert.match(stripped, /\[class\$="_rowSelected"\]\s*\{[^}]*min-height:\s*44px;/)
+  assert.match(stripped, /\[class\$="_folderRow"\] button\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/)
+})
+
+test('MF-04: MobileHome does not misclassify local ./manifest.webmanifest or viaGateway=false as gateway', async () => {
+  const remoteId = `zr~${SERVER_IDS.online}~ws-remote`
+  const remoteSessionId = `zr~${SERVER_IDS.online}~s-1`
+  const workspaces = [
+    WS_ITEM('local-1', 'Local Alpha'),
+    WS_ITEM(remoteId, 'Studio · Remote Beta', [remoteSessionId]),
+  ]
+  const sessions = {
+    ids: [remoteSessionId],
+    byId: { [remoteSessionId]: SESSION_ROW(remoteSessionId, 'Remote Session') },
+    phase: 'ready',
+  }
+  const statusBody = {
+    state: 'online',
+    workspaceManage: false,
+    servers: {
+      [SERVER_IDS.online]: {
+        state: 'online',
+        serverName: 'Studio',
+        capabilities: ['workspace/manage'],
+        bridgedPlugins: [],
+      },
+    },
+    closed: {},
+    bridgedPlugins: [],
+  }
+
+  for (const setup of [
+    {
+      name: 'local manifest.webmanifest',
+      apply(win, doc) {
+        doc.querySelector = (sel) => (sel === 'link[rel="manifest"]' ? { getAttribute: (name) => (name === 'href' ? './manifest.webmanifest' : null) } : null)
+        delete win.__DSH_PWA__
+      },
+    },
+    {
+      name: 'explicit viaGateway=false',
+      pwa: { viaGateway: false },
+      apply(_win, doc) {
+        doc.querySelector = (sel) => (sel === 'link[rel="manifest"]' ? { getAttribute: (name) => (name === 'href' ? '/pwa/manifest.json' : null) } : null)
+      },
+    },
+  ]) {
+    const harness = renderHarness({
+      phone: true,
+      workspaces,
+      sessions,
+      remoteStatusBody: statusBody,
+      ...(setup.pwa !== undefined ? { pwa: setup.pwa } : {}),
+    })
+    try {
+      setup.apply(harness.windowStub, globalThis.document)
+      const tree = harness.render()
+      findOne(tree, byMobileNav('ws-switch')).props.onClick()
+      harness.render()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      const after = harness.render()
+      assert.equal(findAll(after, byMobileNav('ws-create-btn')).length, 1, `${setup.name}: create button remains visible`)
+      assert.equal(findAll(after, byMobileNav('ws-row-manage')).length, 2, `${setup.name}: both local and remote manage buttons render`)
+    } finally {
+      harness.cleanup()
+    }
+  }
+})
+
+test('MF-06: MobileHome hides manage buttons on filter reopen until a fresh remote-status read resolves true', async () => {
+  let nextResponse = () => Promise.resolve({
+    ok: true,
+    json: async () => ({ state: 'online', workspaceManage: true, servers: {}, closed: {}, bridgedPlugins: [] }),
+  })
+  const harness = renderHarness({
+    phone: true,
+    workspaces: [WS_ITEM('local-1', 'Local Alpha')],
+  })
+  globalThis.fetch = (url) => {
+    if (url === '/_dsh/mobile-nav/client-config') return Promise.resolve({ ok: false })
+    if (url === '/_dsh/zen-remote/client/remote-status') return nextResponse()
+    return Promise.resolve({ ok: false })
+  }
+  try {
+    globalThis.document.querySelector = (sel) => (
+      sel === 'link[rel="manifest"]'
+        ? { getAttribute: (name) => (name === 'href' ? '/pwa/manifest.json' : null) }
+        : null
+    )
+    const tree1 = harness.render()
+    findOne(tree1, byMobileNav('ws-switch')).props.onClick()
+    harness.render()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const open1 = harness.render()
+    assert.equal(findAll(open1, byMobileNav('ws-create-btn')).length, 1)
+    assert.equal(findAll(open1, byMobileNav('ws-row-manage')).length, 1)
+
+    findOne(open1, byMobileNav('home-sheet-mask')).props.onClick()
+    const closed = harness.render()
+
+    let resolveSecond
+    nextResponse = () => new Promise((resolve) => { resolveSecond = resolve })
+    findOne(closed, byMobileNav('ws-switch')).props.onClick()
+    const pendingReopen = harness.render()
+    assert.equal(findAll(pendingReopen, byMobileNav('ws-create-btn')).length, 0, 'stale true must stay hidden until fresh read resolves')
+    assert.equal(findAll(pendingReopen, byMobileNav('ws-row-manage')).length, 0, 'stale true row button must stay hidden until fresh read resolves')
+
+    resolveSecond({
+      ok: true,
+      json: async () => ({ state: 'online', workspaceManage: false, servers: {}, closed: {}, bridgedPlugins: [] }),
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const deniedReopen = harness.render()
+    assert.equal(findAll(deniedReopen, byMobileNav('ws-create-btn')).length, 0)
+    assert.equal(findAll(deniedReopen, byMobileNav('ws-row-manage')).length, 0)
+
+    findOne(deniedReopen, byMobileNav('home-sheet-mask')).props.onClick()
+    const closed2 = harness.render()
+    nextResponse = () => Promise.resolve({ ok: false, status: 500 })
+    findOne(closed2, byMobileNav('ws-switch')).props.onClick()
+    harness.render()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const failedReopen = harness.render()
+    assert.equal(findAll(failedReopen, byMobileNav('ws-create-btn')).length, 0)
+    assert.equal(findAll(failedReopen, byMobileNav('ws-row-manage')).length, 0)
+  } finally {
+    harness.cleanup()
+  }
 })

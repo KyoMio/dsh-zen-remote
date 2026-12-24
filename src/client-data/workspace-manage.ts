@@ -346,12 +346,22 @@ export interface LocalWorkspaceApi extends LocalDirectoryApi {
 }
 
 export interface LocalWorkspacesServiceLike {
-  create(input: { path: string }): Promise<{ workspaceId: string; title?: string; defaultEnvironmentId?: string } & Record<string, unknown>>
+  create(input: { path: string }): Promise<{ workspaceId: string; title?: string; created?: unknown } & Record<string, unknown>>
   rename(workspaceId: string, title: string): Promise<unknown>
   delete(workspaceId: string): Promise<void>
+  list?: { getSnapshot(): { readonly items: readonly { readonly workspaceId: string }[] } }
   checkResources?: (resources: readonly DirResource[]) => Promise<unknown>
   updateEnvironment?: (environmentId: string, resources: readonly DirResource[]) => Promise<unknown>
   unavailableDirectories?: { getSnapshot(): Iterable<string> }
+}
+
+function createAbortError(): Error {
+  if (typeof DOMException === 'function') {
+    return new DOMException('Aborted', 'AbortError')
+  }
+  const err = new Error('Aborted')
+  err.name = 'AbortError'
+  return err
 }
 
 let localRpcSeq = 0
@@ -397,6 +407,7 @@ function readActiveSessions(details: Record<string, unknown> | undefined): Activ
 export function createLocalTypertDirectoryApi(fetchImpl: typeof fetch = fetch): LocalDirectoryApi {
   const invoke = async (
     endpoint: string,
+    method: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<{ status: number; ok: boolean; body: unknown }> => {
@@ -407,6 +418,7 @@ export function createLocalTypertDirectoryApi(fetchImpl: typeof fetch = fetch): 
       body: JSON.stringify({
         type: 'client-request',
         rpcId,
+        method,
         payload: { args },
       }),
       cache: 'no-store',
@@ -450,7 +462,7 @@ export function createLocalTypertDirectoryApi(fetchImpl: typeof fetch = fetch): 
       const args: Record<string, unknown> = path !== undefined ? { path } : {}
       let response: { status: number; ok: boolean; body: unknown }
       try {
-        response = await invoke('/api/directoryPicker/list', args, signal)
+        response = await invoke('/api/directoryPicker/list', 'directoryPicker/list', args, signal)
       } catch (err) {
         rethrowOrWrapNetworkError(err, signal)
       }
@@ -464,7 +476,7 @@ export function createLocalTypertDirectoryApi(fetchImpl: typeof fetch = fetch): 
     async fsMkdir(path, name, signal) {
       let response: { status: number; ok: boolean; body: unknown }
       try {
-        response = await invoke('/api/directoryPicker/createDirectory', { path, name }, signal)
+        response = await invoke('/api/directoryPicker/createDirectory', 'directoryPicker/createDirectory', { path, name }, signal)
       } catch (err) {
         rethrowOrWrapNetworkError(err, signal)
       }
@@ -490,15 +502,32 @@ export function createLocalWorkspaceApi(
     canEditFolders,
     fsList: (path, signal) => dirApi.fsList(path, signal),
     fsMkdir: (path, name, signal) => dirApi.fsMkdir(path, name, signal),
-    async workspaceCreate(input) {
-      let ws: { workspaceId: string; title?: string } & Record<string, unknown>
+    async workspaceCreate(input, signal) {
+      if (signal?.aborted) throw createAbortError()
+      const existingItems = typeof workspaces.list?.getSnapshot === 'function'
+        ? workspaces.list.getSnapshot()?.items
+        : undefined
+      const existingIds = Array.isArray(existingItems)
+        ? new Set(existingItems.map((item) => item.workspaceId))
+        : undefined
+      let ws: { workspaceId: string; title?: string; created?: unknown } & Record<string, unknown>
       try {
         ws = await workspaces.create({ path: input.path })
       } catch (err) {
+        if (signal?.aborted) throw createAbortError()
         const failure = readLocalRpcFailure(err)
         return {
           ok: false,
           error: { code: failure.code, message: failure.message },
+        }
+      }
+      if (signal?.aborted) throw createAbortError()
+      if (ws.created === false || existingIds?.has(ws.workspaceId) === true) {
+        return {
+          ok: true,
+          created: false,
+          workspace: ws,
+          virtualSessionId: null,
         }
       }
       const trimmedTitle = input.title?.trim() ?? ''
@@ -507,6 +536,7 @@ export function createLocalWorkspaceApi(
         try {
           await workspaces.rename(ws.workspaceId, trimmedTitle)
         } catch (err) {
+          if (signal?.aborted) throw createAbortError()
           renameError = readLocalRpcFailure(err).message
         }
       }
@@ -518,7 +548,8 @@ export function createLocalWorkspaceApi(
         ...(renameError !== undefined && renameError !== '' ? { renameError } : {}),
       }
     },
-    async workspaceCheckResources(resources) {
+    async workspaceCheckResources(resources, signal) {
+      if (signal?.aborted) throw createAbortError()
       if (
         typeof workspaces.checkResources !== 'function'
         || typeof workspaces.unavailableDirectories?.getSnapshot !== 'function'
@@ -530,11 +561,13 @@ export function createLocalWorkspaceApi(
       }
       try {
         await workspaces.checkResources(resources)
+        if (signal?.aborted) throw createAbortError()
         const requestedSet = new Set(resources.map((item) => item.path))
         const unavailable = [...workspaces.unavailableDirectories.getSnapshot()]
           .filter((item) => typeof item === 'string' && requestedSet.has(item))
         return { ok: true, unavailable }
       } catch (err) {
+        if (signal?.aborted) throw createAbortError()
         const failure = readLocalRpcFailure(err)
         return {
           ok: false,
@@ -542,7 +575,8 @@ export function createLocalWorkspaceApi(
         }
       }
     },
-    async workspaceEdit(input) {
+    async workspaceEdit(input, signal) {
+      if (signal?.aborted) throw createAbortError()
       let renamed = false
       const foldersUpdated = false
       if (input.title !== undefined) {
@@ -550,6 +584,7 @@ export function createLocalWorkspaceApi(
           await workspaces.rename(input.workspaceId, input.title)
           renamed = true
         } catch (err) {
+          if (signal?.aborted) throw createAbortError()
           const failure = readLocalRpcFailure(err)
           return {
             ok: false,
@@ -560,6 +595,7 @@ export function createLocalWorkspaceApi(
         }
       }
       if (input.resources !== undefined) {
+        if (signal?.aborted) throw createAbortError()
         if (
           typeof workspaces.updateEnvironment !== 'function'
           || typeof input.defaultEnvironmentId !== 'string'
@@ -579,6 +615,7 @@ export function createLocalWorkspaceApi(
           await workspaces.updateEnvironment(input.defaultEnvironmentId, input.resources)
           return { ok: true, renamed, foldersUpdated: true }
         } catch (err) {
+          if (signal?.aborted) throw createAbortError()
           const failure = readLocalRpcFailure(err)
           const invalidPaths = readStringArray(failure.details?.invalidPaths)
             ?? readStringArray(failure.details?.resources)
@@ -596,11 +633,14 @@ export function createLocalWorkspaceApi(
       }
       return { ok: true, renamed, foldersUpdated }
     },
-    async workspaceDelete(workspaceId) {
+    async workspaceDelete(workspaceId, signal) {
+      if (signal?.aborted) throw createAbortError()
       try {
         await workspaces.delete(workspaceId)
+        if (signal?.aborted) throw createAbortError()
         return { ok: true, deleted: true }
       } catch (err) {
+        if (signal?.aborted) throw createAbortError()
         const failure = readLocalRpcFailure(err)
         const activeSessions = failure.code === 'workspace/sessions-active'
           ? readActiveSessions(failure.details)

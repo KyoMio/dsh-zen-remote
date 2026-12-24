@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
-import { A11Y_TOKENS_CSS } from '../src/client/styles/a11y-tokens.css.ts'
+import { A11Y_DARK_COLORS, A11Y_LIGHT_COLORS, A11Y_TOKENS_CSS } from '../src/client/styles/a11y-tokens.css.ts'
 import { BASE_CSS } from '../src/client/styles/base.css.ts'
 import { COMPAT_CSS } from '../src/client/styles/compat.css.ts'
 import { COMPOSER_CSS } from '../src/client/styles/composer.css.ts'
@@ -13,6 +13,7 @@ import { INFO_CSS } from '../src/client/styles/info.css.ts'
 import { LAYOUT_CSS } from '../src/client/styles/layout.css.ts'
 import { MISC_CSS } from '../src/client/styles/misc.css.ts'
 import { MOBILE_CSS } from '../src/client/styles/index.ts'
+import { WORKSPACE_DIALOGS_CSS } from '../src/client/styles/workspace-dialogs.css.ts'
 import { SETTINGS_CSS } from '../src/client/settings/settings-css.ts'
 import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
 import { en, zh } from '../src/client/locales.ts'
@@ -1480,4 +1481,45 @@ test('info-sheet stats and actions grids use minmax(0, 1fr), min-width: 0, and w
 
   const actionSpan = ruleBody(infoPhoneBody, '[data-mobile-nav="info-action"] span', 'INFO_CSS <=767px info-action span')
   assert.match(actionSpan, /min-width:\s*0;/)
+})
+
+test('MF-07 & MF-08: workspace-dialogs touch targets and ws-create-btn WCAG 2.2 AA contrast', () => {
+  const stripped = stripCssComments(WORKSPACE_DIALOGS_CSS).trim()
+  assert.match(stripped, /^@media \(max-width: 767px\) \{[\s\S]*\}$/)
+  assert.equal(stripped.includes(':has('), false)
+  assert.equal(stripped.includes('>'), false, 'workspace-dialogs CSS must use zero > combinators')
+
+  assert.match(
+    stripped,
+    /\[class\$="_millerRow"\] button\[class\*="_row "\],\s*\[class\$="_millerRow"\] button\[class\$="_row"\],\s*\[class\$="_millerRow"\] \[class\$="_rowSelected"\]\s*\{[^}]*min-height:\s*44px;[^}]*height:\s*auto;[^}]*padding:\s*8px 10px;/,
+  )
+  assert.match(
+    stripped,
+    /\[class\$="_footerBar"\] \[class\$="_showHiddenToggle"\],\s*\[class\$="_footerBar"\] \[class\$="_showHiddenToggleActive"\]\s*\{[^}]*min-height:\s*44px;[^}]*padding:\s*0 6px;/,
+  )
+  assert.match(stripped, /\[class\$="_footerBar"\] button\s*\{[^}]*min-height:\s*44px;/)
+  assert.match(
+    stripped,
+    /\[class\$="_folderList"\] \[class\$="_folderRow"\] button\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;[^}]*display:\s*inline-flex;[^}]*align-items:\s*center;[^}]*justify-content:\s*center;/,
+  )
+  assert.match(stripped, /\[class\$="_dialog"\] \[class\$="_close"\]\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/)
+  assert.match(stripped, /\[class\$="_crumbBar"\] \[class\$="_crumbEditZone"\]\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;[^}]*height:\s*44px;/)
+
+  const createBtn = ruleBody(HOME_CSS, '[data-mobile-nav="ws-create-btn"]', 'HOME_CSS ws-create-btn')
+  assert.match(createBtn, /color:\s*var\(--zr-accent,\s*#2f55c6\);/)
+  assert.doesNotMatch(createBtn, /--dsw-alias-state-business-primary/)
+
+  const luminance = (hex) => {
+    const clean = hex.replace('#', '')
+    const ch = [0, 2, 4].map((i) => parseInt(clean.slice(i, i + 2), 16) / 255)
+      .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]
+  }
+  const contrast = (a, b) => {
+    const l1 = luminance(a)
+    const l2 = luminance(b)
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
+  }
+  assert.ok(contrast(A11Y_LIGHT_COLORS.accent, '#ffffff') >= 4.5, 'light accent contrast on #ffffff must be >= 4.5:1')
+  assert.ok(contrast(A11Y_DARK_COLORS.accent, '#181b20') >= 4.5, 'dark accent contrast on #181b20 must be >= 4.5:1')
 })

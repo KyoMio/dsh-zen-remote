@@ -158,6 +158,19 @@ const PUSH_LANG_OPTIONS = ['auto', 'zh', 'en'] as const
 const isBooleanValue = (value: unknown): value is boolean => typeof value === 'boolean'
 const isValidWorkspaceRootsValue = (value: unknown): value is string[] | string =>
   (Array.isArray(value) && value.every((item) => typeof item === 'string')) || typeof value === 'string'
+
+function normalizeWorkspaceRootsArray(value: unknown): string[] {
+  if (Array.isArray(value)) return value.filter((item): item is string => typeof item === 'string')
+  if (typeof value === 'string') {
+    const parsed = WORKSPACE_ROOTS_FIELD_SPEC.parse(value)
+    return parsed?.kind === 'set' ? (parsed.value as string[]) : []
+  }
+  return []
+}
+
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((item, idx) => item === b[idx])
+}
 const isValidIdleHours = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= IDLE_HOURS_MAX
 const isValidDebounceMs = (value: unknown): value is number =>
@@ -382,6 +395,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [allowRemoteEnvironments, setAllowRemoteEnvironments] = useState(false)
   const [allowRemoteEnvsBusy, setAllowRemoteEnvsBusy] = useState(false)
   const [allowRemoteWorkspaceManage, setAllowRemoteWorkspaceManage] = useState(true)
+  const allowRemoteWorkspaceManageTouchedRef = useRef(false)
+  const [hostWorkspaceRootsDraft, setHostWorkspaceRootsDraft] = useState('')
+  const [hostWorkspaceRootsInvalid, setHostWorkspaceRootsInvalid] = useState(false)
+  const hostWorkspaceRootsTouchedRef = useRef(false)
   const [showRemoteEnvironments, setShowRemoteEnvironments] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
   const [formErrorSeq, setFormErrorSeq] = useState(0)
@@ -631,7 +648,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     const rowName = typeof config.rowValue('serverName') === 'string' ? (config.rowValue('serverName') as string) : ''
     const rowAutoShare = config.rowValue('autoShareNewSessions')
     const rowAllowRemoteEnvs = config.rowValue('allowRemoteEnvironments')
-    const rowAllowRemoteWsManage = config.rowValue('allowRemoteWorkspaceManage')
     const rowClientUrl = typeof config.rowValue('serverUrl') === 'string' ? (config.rowValue('serverUrl') as string) : ''
     if (rowName !== '') {
       setHostName(rowName)
@@ -639,7 +655,6 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
     if (typeof rowAutoShare === 'boolean') setAutoShare(rowAutoShare)
     if (typeof rowAllowRemoteEnvs === 'boolean') setAllowRemoteEnvironments(rowAllowRemoteEnvs)
-    if (typeof rowAllowRemoteWsManage === 'boolean') setAllowRemoteWorkspaceManage(rowAllowRemoteWsManage)
     if (rowClientUrl !== '') setClientServerUrl(rowClientUrl)
     if (effectiveClient) {
       setWizardRole('client')
@@ -655,9 +670,41 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     if (roleSnapshot.scopeStatus === 'loading' || modalOpen || allowRemoteEnvsBusy) return
     const rowAllowRemoteEnvs = config.rowValue('allowRemoteEnvironments')
     if (typeof rowAllowRemoteEnvs === 'boolean') setAllowRemoteEnvironments(rowAllowRemoteEnvs)
-    const rowAllowRemoteWsManage = config.rowValue('allowRemoteWorkspaceManage')
-    if (typeof rowAllowRemoteWsManage === 'boolean') setAllowRemoteWorkspaceManage(rowAllowRemoteWsManage)
   }, [roleSnapshot, modalOpen, allowRemoteEnvsBusy, config])
+
+  const effectiveAllowRemoteWsManage = adminFields?.allowRemoteWorkspaceManage?.locked === true
+    && typeof adminFields.allowRemoteWorkspaceManage.value === 'boolean'
+    ? adminFields.allowRemoteWorkspaceManage.value
+    : typeof config.rowValue('allowRemoteWorkspaceManage') === 'boolean'
+      ? (config.rowValue('allowRemoteWorkspaceManage') as boolean)
+      : typeof adminFields?.allowRemoteWorkspaceManage?.value === 'boolean'
+        ? adminFields.allowRemoteWorkspaceManage.value
+        : undefined
+  const effectiveHostWorkspaceRoots = adminFields?.remoteWorkspaceRoots?.locked === true
+    && isValidWorkspaceRootsValue(adminFields.remoteWorkspaceRoots.value)
+    ? adminFields.remoteWorkspaceRoots.value
+    : isValidWorkspaceRootsValue(config.rowValue('remoteWorkspaceRoots'))
+      ? config.rowValue('remoteWorkspaceRoots')
+      : isValidWorkspaceRootsValue(adminFields?.remoteWorkspaceRoots?.value)
+        ? adminFields.remoteWorkspaceRoots.value
+        : undefined
+  const effectiveHostWorkspaceRootsText = effectiveHostWorkspaceRoots !== undefined
+    ? WORKSPACE_ROOTS_FIELD_SPEC.format(effectiveHostWorkspaceRoots)
+    : ''
+  const effectiveHostWorkspaceRootsArray = normalizeWorkspaceRootsArray(effectiveHostWorkspaceRoots)
+
+  useEffect(() => {
+    if (allowRemoteWorkspaceManageTouchedRef.current || savingConfig || advBusyField === 'allowRemoteWorkspaceManage') return
+    if (effectiveAllowRemoteWsManage !== undefined) {
+      setAllowRemoteWorkspaceManage(effectiveAllowRemoteWsManage)
+    }
+  }, [effectiveAllowRemoteWsManage, modalOpen, savingConfig, advBusyField])
+
+  useEffect(() => {
+    if (hostWorkspaceRootsTouchedRef.current || savingConfig || advBusyField === 'remoteWorkspaceRoots') return
+    setHostWorkspaceRootsDraft(effectiveHostWorkspaceRootsText)
+    setHostWorkspaceRootsInvalid(false)
+  }, [effectiveHostWorkspaceRootsText, modalOpen, savingConfig, advBusyField])
 
   const clientTicketRef = useRef(0)
   const clientManualCountRef = useRef(0)
@@ -1421,6 +1468,35 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     void probeAccessUrl(resolvedVerifyUrl)
   }, [modalOpen, step, wizardRole, path, pairTarget, webPairRequested, disabled, resolvedVerifyUrl, caddyState, tunnelState, probeAccessUrl])
 
+  const buildHostWorkspaceManageSavePayload = ():
+    | { ok: true; fields: Record<string, unknown>; unset: string[] }
+    | { ok: false; error: string } => {
+    const fields: Record<string, unknown> = {}
+    const unset: string[] = []
+    if (allowRemoteWorkspaceManageTouchedRef.current && adminFields?.allowRemoteWorkspaceManage?.locked !== true) {
+      fields.allowRemoteWorkspaceManage = allowRemoteWorkspaceManage
+    }
+    if (
+      hostWorkspaceRootsTouchedRef.current
+      && allowRemoteWorkspaceManage
+      && adminFields?.remoteWorkspaceRoots?.locked !== true
+    ) {
+      const parsed = WORKSPACE_ROOTS_FIELD_SPEC.parse(hostWorkspaceRootsDraft)
+      if (parsed === undefined) {
+        return { ok: false, error: t('settings.invalidWorkspaceRoots') }
+      }
+      if (parsed.kind === 'clear') {
+        if (config.rowValue('remoteWorkspaceRoots') !== undefined) unset.push('remoteWorkspaceRoots')
+      } else {
+        const nextRoots = parsed.value as string[]
+        if (!sameStringList(nextRoots, effectiveHostWorkspaceRootsArray)) {
+          fields.remoteWorkspaceRoots = nextRoots
+        }
+      }
+    }
+    return { ok: true, fields, unset }
+  }
+
   const saveTokenValue = async (rawToken: string): Promise<boolean> => {
     try {
       const response = await fetch(WIZARD_CF_TOKEN_ROUTE, {
@@ -1429,13 +1505,21 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         body: JSON.stringify({ token: rawToken }),
       })
       if (response.status === 404 && effectiveClient) {
-        await props.saveRowFields({
-          role: targetHostSaveRole(keepPeerRole),
-          autoShareNewSessions: autoShare,
-          allowRemoteWorkspaceManage,
-          ...(showRemoteEnvironments ? { allowRemoteEnvironments } : {}),
-          ...(hostName.trim() !== '' ? { serverName: hostName.trim() } : {}),
-        })
+        const wsPayload = buildHostWorkspaceManageSavePayload()
+        await props.saveRowFields(
+          {
+            role: targetHostSaveRole(keepPeerRole),
+            autoShareNewSessions: autoShare,
+            ...(wsPayload.ok ? wsPayload.fields : {}),
+            ...(showRemoteEnvironments ? { allowRemoteEnvironments } : {}),
+            ...(hostName.trim() !== '' ? { serverName: hostName.trim() } : {}),
+          },
+          wsPayload.ok && wsPayload.unset.length > 0 ? { unset: wsPayload.unset } : undefined,
+        )
+        if (wsPayload.ok) {
+          allowRemoteWorkspaceManageTouchedRef.current = false
+          hostWorkspaceRootsTouchedRef.current = false
+        }
         setProbedRole(keepPeerRole ? 'peer' : 'host')
         for (let i = 0; i < 6; i++) {
           await new Promise((resolve) => setTimeout(resolve, 650))
@@ -1469,6 +1553,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       setFormError(readiness.error)
       return
     }
+    const wsPayload = buildHostWorkspaceManageSavePayload()
+    if (!wsPayload.ok) {
+      setHostWorkspaceRootsInvalid(true)
+      setFormErrorSeq((seq) => seq + 1)
+      setFormError(wsPayload.error)
+      return
+    }
     setSavingConfig(true)
     const wasClient = effectiveClient
     const currentHostSetting = typeof config.rowValue('host') === 'string' ? (config.rowValue('host') as string).trim() : ''
@@ -1481,7 +1572,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         const baseFields: Record<string, unknown> = {
           role: targetHostSaveRole(keepPeerRole),
           autoShareNewSessions: autoShare,
-          allowRemoteWorkspaceManage,
+          ...wsPayload.fields,
           ...(showRemoteEnvironments ? { allowRemoteEnvironments } : {}),
           ...(hostName.trim() !== '' ? { serverName: hostName.trim() } : {}),
         }
@@ -1489,6 +1580,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
           // LAN / Tailscale direct connections arrive on the machine's LAN or
           // Tailscale interface, so the gateway child binds to `0.0.0.0` (with
           // lan-gate's private-IP wall blocking any unproxied public IP).
+          const lanUnset = [
+            ...(readiness.publicUrl === '' ? ['ingressPublicUrl'] : []),
+            ...wsPayload.unset,
+          ]
           await props.saveRowFields(
             {
               ...baseFields,
@@ -1496,26 +1591,34 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
               ingressMode: 'off',
               ...(readiness.publicUrl !== '' ? { ingressPublicUrl: readiness.publicUrl } : {}),
             },
-            readiness.publicUrl === '' ? { unset: ['ingressPublicUrl'] } : undefined,
+            lanUnset.length > 0 ? { unset: lanUnset } : undefined,
           )
         } else if (path === 'external') {
-          await props.saveRowFields({
-            ...baseFields,
-            ingressMode: 'external',
-            ingressPublicUrl: readiness.publicUrl,
-          })
+          await props.saveRowFields(
+            {
+              ...baseFields,
+              ingressMode: 'external',
+              ingressPublicUrl: readiness.publicUrl,
+            },
+            wsPayload.unset.length > 0 ? { unset: wsPayload.unset } : undefined,
+          )
         } else {
           // Managed Caddy and Cloudflare Tunnel both run on the same host and
           // connect to the gateway over loopback, so reset `host` back to
           // `127.0.0.1` in case the user previously enabled LAN mode.
-          await props.saveRowFields({
-            ...baseFields,
-            host: '127.0.0.1',
-            ingressMode: path,
-            ingressDomain: domain.trim(),
-            ingressHttpsPort: readiness.httpsPort,
-          })
+          await props.saveRowFields(
+            {
+              ...baseFields,
+              host: '127.0.0.1',
+              ingressMode: path,
+              ingressDomain: domain.trim(),
+              ingressHttpsPort: readiness.httpsPort,
+            },
+            wsPayload.unset.length > 0 ? { unset: wsPayload.unset } : undefined,
+          )
         }
+        allowRemoteWorkspaceManageTouchedRef.current = false
+        hostWorkspaceRootsTouchedRef.current = false
         if (wasClient || needsLanHostBind) {
           setProbedRole(keepPeerRole ? 'peer' : 'host')
           if (needsLanHostBind && !wasClient) {
@@ -2504,6 +2607,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     setAdvBusyField(field)
     try {
       await props.saveRowFields({ [field]: next })
+      if (field === 'allowRemoteWorkspaceManage') allowRemoteWorkspaceManageTouchedRef.current = false
       if (field === 'hideInactiveRemoteWorkspaces') {
         setClientHideInactive(next)
         notifyClientConfigChanged()
@@ -2606,6 +2710,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     )
   }
 
+  const workspaceRootsBaseline = normalizeWorkspaceRootsArray(workspaceRootsState.value)
+
   const commitWorkspaceRootsField = async (rawText: string): Promise<void> => {
     if (disabled || advBusyField !== null) return
     if (adminFields?.remoteWorkspaceRoots?.locked === true) return
@@ -2616,7 +2722,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
     setWorkspaceRootsInvalid(false)
     const nextText = parsed.kind === 'clear' ? '' : WORKSPACE_ROOTS_FIELD_SPEC.format(parsed.value)
-    if (nextText === workspaceRootsText) {
+    const parsedArray = parsed.kind === 'clear' ? [] : (parsed.value as string[])
+    if (sameStringList(parsedArray, workspaceRootsBaseline)) {
       setWorkspaceRootsDraft(workspaceRootsText)
       return
     }
@@ -2640,6 +2747,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         lastSyncedRootsRef.current = nextText
         await props.saveRowFields({ remoteWorkspaceRoots: nextRoots })
       }
+      hostWorkspaceRootsTouchedRef.current = false
       if (!effectiveClient) await loadHostStatus()
     } catch {
       setAdvOverrides((prev) => {
@@ -2655,7 +2763,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
   const idleHoursDirty = idleHoursDraft !== String(idleHoursState.value) && !idleHoursInvalid
   const pushDebounceDirty = pushDebounceDraft !== String(pushDebounceState.value) && !pushDebounceInvalid
-  const workspaceRootsDirty = workspaceRootsDraft !== workspaceRootsText && !workspaceRootsInvalid
+  const parsedWorkspaceRootsDraft = WORKSPACE_ROOTS_FIELD_SPEC.parse(workspaceRootsDraft)
+  const workspaceRootsDirty = parsedWorkspaceRootsDraft === undefined
+    ? true
+    : !sameStringList(
+        parsedWorkspaceRootsDraft.kind === 'clear' ? [] : (parsedWorkspaceRootsDraft.value as string[]),
+        workspaceRootsBaseline,
+      )
 
   // Opening Advanced options supersedes any lingering hosted ticket dialog so
   // the old ticket never paints under the newer modal.
@@ -2677,6 +2791,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     setFormError(null)
     setSelfHostedAdvancedOpen(false)
     setPeerResumeToSelect(options?.resumePeerSelect ?? true)
+    allowRemoteWorkspaceManageTouchedRef.current = false
+    hostWorkspaceRootsTouchedRef.current = false
     const nextRole = targetStep === 'pick' ? (options?.role ?? 'peer') : (options?.role ?? wizardRole)
     if (targetStep === 'pick') setWizardRole(nextRole)
     else if (options?.role !== undefined) setWizardRole(options.role)
@@ -4020,12 +4136,47 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           <input
                             type="checkbox"
                             checked={allowRemoteWorkspaceManage}
-                            disabled={disabled}
-                            onChange={(event) => setAllowRemoteWorkspaceManage(event.target.checked)}
+                            disabled={disabled || adminFields?.allowRemoteWorkspaceManage?.locked === true}
+                            onChange={(event) => {
+                              allowRemoteWorkspaceManageTouchedRef.current = true
+                              setAllowRemoteWorkspaceManage(event.target.checked)
+                            }}
                           />
                           <span>{t('wizard.allowRemoteWorkspaceManage')}</span>
                         </label>
                         <p className="zr-wizard-hint">{t('wizard.allowRemoteWorkspaceManageHint')}</p>
+
+                        <div className="zr-wizard-field">
+                          <FormField
+                            id="zr-wizard-host-remoteWorkspaceRoots"
+                            className="zr-wizard-bridgeMeta"
+                            label={t('settings.fieldRemoteWorkspaceRoots')}
+                            labelClassName="zr-wizard-label"
+                            hint={t('settings.fieldRemoteWorkspaceRootsHint')}
+                            hintClassName="zr-wizard-hint"
+                            error={allowRemoteWorkspaceManage && hostWorkspaceRootsInvalid ? t('settings.invalidWorkspaceRoots') : undefined}
+                            errorClassName="zr-wizard-advError"
+                            invalid={allowRemoteWorkspaceManage && hostWorkspaceRootsInvalid}
+                          >
+                            {(fieldProps) => (
+                              <textarea
+                                {...fieldProps}
+                                className="zr-wizard-input zr-wizard-textarea"
+                                rows={3}
+                                placeholder={t('settings.remoteWorkspaceRootsPlaceholder')}
+                                data-invalid={allowRemoteWorkspaceManage && hostWorkspaceRootsInvalid ? 'true' : undefined}
+                                disabled={disabled || !allowRemoteWorkspaceManage || adminFields?.remoteWorkspaceRoots?.locked === true}
+                                value={hostWorkspaceRootsDraft}
+                                onChange={(event) => {
+                                  const nextText = event.currentTarget.value
+                                  hostWorkspaceRootsTouchedRef.current = true
+                                  setHostWorkspaceRootsDraft(nextText)
+                                  setHostWorkspaceRootsInvalid(WORKSPACE_ROOTS_FIELD_SPEC.parse(nextText) === undefined)
+                                }}
+                              />
+                            )}
+                          </FormField>
+                        </div>
 
                         {showRemoteEnvironments && (
                           <>

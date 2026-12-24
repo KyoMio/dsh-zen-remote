@@ -1618,8 +1618,16 @@ export class ZenRemoteSettingsForm {
     return this.scope.getSnapshot().value?.[field]
   }
 
+  private isWorkspaceRootsDisabled(): boolean {
+    const draft = this.staged.get('allowRemoteWorkspaceManage')
+    if (draft !== undefined && 'text' in draft) return draft.text === 'false'
+    if (draft !== undefined && 'clear' in draft) return false
+    return this.displayValue('allowRemoteWorkspaceManage') === false
+  }
+
   private anyInvalid(): boolean {
     return SETTINGS_FIELDS.some((spec) => {
+      if (spec.field === 'remoteWorkspaceRoots' && this.isWorkspaceRootsDisabled()) return false
       const draft = this.staged.get(spec.field)
       return draft !== undefined && 'text' in draft && spec.parse(draft.text) === undefined
     })
@@ -1666,7 +1674,9 @@ export class ZenRemoteSettingsForm {
         : 'clear' in draft
           ? false
           : spec.parse(draft.text)?.kind === 'set'
-      const invalid = stagedText !== undefined && spec.parse(stagedText) === undefined
+      const invalid = !(spec.field === 'remoteWorkspaceRoots' && this.isWorkspaceRootsDisabled())
+        && stagedText !== undefined
+        && spec.parse(stagedText) === undefined
       fields[spec.field as SettingsFieldName] = {
         text,
         overridden,

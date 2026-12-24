@@ -69,7 +69,7 @@ export interface RemoteWorkspaceModalsProps {
   readonly useWorkspaces: UseWorkspacesHookLike
   readonly useEnvironments: UseEnvironmentsHookLike
   readonly openSession: (sessionId: SessionId) => void
-  readonly statusStore?: Pick<RemoteStatusStore, 'getSnapshot' | 'subscribe'> | undefined
+  readonly statusStore?: (Pick<RemoteStatusStore, 'getSnapshot' | 'subscribe'> & Partial<Pick<RemoteStatusStore, 'refresh'>>) | undefined
   readonly renderFactorySlot?: RenderFactorySlot | RenderFactorySlotFn | undefined
   readonly t: WorkspaceManageTranslator
   readonly api?: RemoteWorkspaceApi | undefined
@@ -178,9 +178,19 @@ export function RemoteWorkspaceModals({
   const [deletePhase, setDeletePhase] = useState<DeletePhase>('confirm')
   const [activeSessions, setActiveSessions] = useState<readonly ActiveSessionSummary[]>([])
   const [capabilityDropped, setCapabilityDropped] = useState(false)
+  const [localRefreshState, setLocalRefreshState] = useState<'idle' | 'loading' | 'ready' | 'failed'>(() => (
+    viaGateway && initialRequest !== null && (
+      initialRequest.mode === 'create'
+        ? initialRequest.target === 'local'
+        : initialRequest.target === 'local'
+    )
+      ? 'loading'
+      : 'idle'
+  ))
   const [toastMessage, setToastMessage] = useState<string | null>(null)
 
   const requestSeqRef = useRef(0)
+  const localFreshSeqRef = useRef(0)
   const actionSeqRef = useRef(0)
   const actionAbortRef = useRef<AbortController | null>(null)
   const checkSeqRef = useRef(0)
@@ -235,6 +245,7 @@ export function RemoteWorkspaceModals({
 
   const closeModal = useCallback((): void => {
     requestSeqRef.current += 1
+    localFreshSeqRef.current += 1
     abortInFlightNetwork()
     clearDeleteFollowTimer()
     pinnedCreateServerRef.current = ''
@@ -252,6 +263,7 @@ export function RemoteWorkspaceModals({
     setDeletePhase('confirm')
     setActiveSessions([])
     setCapabilityDropped(false)
+    setLocalRefreshState('idle')
     setEditDraft(null)
     setFoldersDirty(false)
   }, [abortInFlightNetwork, clearDeleteFollowTimer])
@@ -259,6 +271,7 @@ export function RemoteWorkspaceModals({
   const openRequest = useCallback((nextReq: WorkspaceManageRequest): void => {
     const seededServer = initialServerSelection(nextReq)
     requestSeqRef.current += 1
+    localFreshSeqRef.current += 1
     abortInFlightNetwork()
     clearDeleteFollowTimer()
     pinnedCreateServerRef.current = nextReq.mode === 'create' ? seededServer : ''
@@ -281,7 +294,8 @@ export function RemoteWorkspaceModals({
     setDeletePhase('confirm')
     setActiveSessions([])
     setCapabilityDropped(false)
-  }, [abortInFlightNetwork, clearDeleteFollowTimer])
+    setLocalRefreshState(viaGateway && nextReq.target === 'local' ? 'loading' : 'idle')
+  }, [abortInFlightNetwork, clearDeleteFollowTimer, viaGateway])
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
@@ -360,7 +374,39 @@ export function RemoteWorkspaceModals({
     (envs) => findEnvironmentById(envs, workspace?.defaultEnvironmentId),
   )
 
-  const effectiveReady = requiresStatusReady ? statusSnap.ready : true
+  useEffect(() => {
+    const seq = ++localFreshSeqRef.current
+    if (!viaGateway || request === null || !isLocalSelected) {
+      setLocalRefreshState('idle')
+      return
+    }
+    setLocalRefreshState('loading')
+    const refreshFn = activeStore !== undefined && typeof activeStore.refresh === 'function'
+      ? activeStore.refresh.bind(activeStore)
+      : undefined
+    if (refreshFn === undefined) {
+      setLocalRefreshState('failed')
+      return
+    }
+    void refreshFn().then(
+      (ok) => {
+        if (seq !== localFreshSeqRef.current) return
+        setLocalRefreshState(ok ? 'ready' : 'failed')
+      },
+      () => {
+        if (seq !== localFreshSeqRef.current) return
+        setLocalRefreshState('failed')
+      },
+    )
+  }, [viaGateway, request, isLocalSelected, activeStore])
+
+  const localStatusFresh = localRefreshState === 'ready'
+  const localStatusSettled = localRefreshState === 'ready' || localRefreshState === 'failed'
+  const effectiveReady = !requiresStatusReady
+    ? true
+    : (viaGateway && isLocalSelected)
+      ? (localStatusSettled && (localRefreshState === 'failed' || statusSnap.ready))
+      : statusSnap.ready
   const manageableServers = viaGateway ? [] : listManageableRemoteServers(statusSnap.view)
   const firstManageableId = manageableServers[0]?.serverId ?? ''
   const effectiveServerId = request === null
@@ -369,7 +415,11 @@ export function RemoteWorkspaceModals({
       ? selectedServerId
       : (request.serverId ?? '')
   const activeServer = isLocalSelected ? undefined : manageableServers.find((entry) => entry.serverId === effectiveServerId)
-  const localCapabilityActive = localApi !== undefined && (viaGateway ? (statusSnap.ready && statusSnap.view?.workspaceManage === true) : true)
+  const localCapabilityActive = localApi !== undefined && (
+    viaGateway
+      ? (localStatusFresh && statusSnap.ready && statusSnap.view?.workspaceManage === true)
+      : true
+  )
   const canBrowse = isLocalSelected ? localApi !== undefined : activeServer?.canBrowse === true
   const targetCanManage = isLocalSelected
     ? localCapabilityActive

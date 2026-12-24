@@ -1,6 +1,6 @@
 import type { ClientContext } from '../compat/types.ts'
 import { CLIENT_CONFIG_CHANGED_EVENT } from '../client-config.ts'
-import { isPwaGatewayContext } from '../pwa-install-guide.ts'
+import { isViaGatewayContext } from '../pwa-install-guide.ts'
 import { probeClientConfigRole } from '../remote-share-register.ts'
 import { mutationTouchesSelector } from './dom-observer-bus.ts'
 import {
@@ -155,7 +155,11 @@ export function installRemoteWorkspaceGuard(
   const probeRole = options.probeRole ?? probeClientConfigRole
   const readLang = options.lang ?? detectGuardLang
   const toastDurationMs = options.toastDurationMs ?? DEFAULT_TOAST_DURATION_MS
-  const allowManage = options.allowManage ?? (typeof window === 'undefined' ? true : !isPwaGatewayContext(window))
+  const allowManage = options.allowManage ?? (
+    typeof window === 'undefined'
+      ? true
+      : !isViaGatewayContext(window, typeof document !== 'undefined' ? document : undefined)
+  )
 
   ctx.effect(() => {
     if (typeof document === 'undefined') return () => {}

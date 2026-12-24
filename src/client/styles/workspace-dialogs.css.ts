@@ -28,7 +28,9 @@ export const WORKSPACE_DIALOGS_CSS = `/* ---------- narrow-viewport official wor
     margin-left: auto;
   }
 
-  [class$="_millerRow"] [class$="_row"] {
+  [class$="_millerRow"] button[class*="_row "],
+  [class$="_millerRow"] button[class$="_row"],
+  [class$="_millerRow"] [class$="_rowSelected"] {
     min-height: 44px;
     height: auto;
     padding: 8px 10px;
@@ -40,6 +42,7 @@ export const WORKSPACE_DIALOGS_CSS = `/* ---------- narrow-viewport official wor
     padding: 0 4px;
   }
   [class$="_crumbBar"] [class$="_crumbEditZone"] {
+    min-width: 44px;
     min-height: 44px;
     height: 44px;
   }
@@ -48,15 +51,20 @@ export const WORKSPACE_DIALOGS_CSS = `/* ---------- narrow-viewport official wor
     height: 44px;
     font-size: 16px;
   }
-  [class$="_footerBar"] [class$="_showHiddenToggle"] {
+  [class$="_footerBar"] [class$="_showHiddenToggle"],
+  [class$="_footerBar"] [class$="_showHiddenToggleActive"] {
     min-height: 44px;
     padding: 0 6px;
   }
-  [class$="_footerBar"] [class$="_footerAction"] {
+  [class$="_footerBar"] button {
     min-height: 44px;
   }
   [class$="_dialog"] [class$="_header"] {
     padding: 12px 14px 8px 16px;
+  }
+  [class$="_dialog"] [class$="_close"] {
+    min-width: 44px;
+    min-height: 44px;
   }
   [class$="_dialog"] [class$="_content"] {
     padding: 12px 14px;
@@ -66,7 +74,7 @@ export const WORKSPACE_DIALOGS_CSS = `/* ---------- narrow-viewport official wor
     min-height: 44px;
     padding-left: 12px;
   }
-  [class$="_folderList"] [class$="_removeFolder"] {
+  [class$="_folderList"] [class$="_folderRow"] button {
     min-width: 44px;
     min-height: 44px;
     display: inline-flex;

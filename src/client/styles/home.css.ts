@@ -655,7 +655,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     border: none;
     border-radius: 10px;
     background: transparent;
-    color: var(--dsw-alias-state-business-primary, var(--zr-accent, #2f55c6));
+    color: var(--zr-accent, #2f55c6);
     font-family: inherit;
     font-size: 13.5px;
     font-weight: 600;

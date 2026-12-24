@@ -1509,6 +1509,9 @@ test('Unit 5: allowRemoteWorkspaceManage and remoteWorkspaceRoots are volatile, 
 
   form.stage('allowRemoteWorkspaceManage', 'false')
   assert.equal(form.getSnapshot().allowRemoteWorkspaceManage.text, 'false')
+  assert.equal(form.getSnapshot().remoteWorkspaceRoots.invalid, false)
+  assert.equal(form.getSnapshot().invalid, false)
+  assert.equal(form.canSave(), true)
   assert.equal(form.getSnapshot().restartPending, false)
 
   form.stage('remoteWorkspaceRoots', '')
@@ -1518,6 +1521,18 @@ test('Unit 5: allowRemoteWorkspaceManage and remoteWorkspaceRoots are volatile, 
   assert.deepEqual(state.mutateCalls[0].ops, [
     { op: 'set', path: ['allowRemoteWorkspaceManage'], value: false },
     { op: 'unset', path: ['remoteWorkspaceRoots'] },
+  ])
+
+  form.stage('allowRemoteWorkspaceManage', 'true')
+  form.stage('remoteWorkspaceRoots', 'relative/still-bad')
+  assert.equal(form.getSnapshot().invalid, true)
+  assert.equal(form.canSave(), false)
+  form.stage('allowRemoteWorkspaceManage', 'false')
+  assert.equal(form.getSnapshot().invalid, false)
+  assert.equal(form.canSave(), true)
+  assert.equal(await form.save(), true)
+  assert.deepEqual(state.mutateCalls[1].ops, [
+    { op: 'set', path: ['allowRemoteWorkspaceManage'], value: false },
   ])
 
   form.setLockedFields(['remoteWorkspaceRoots'])

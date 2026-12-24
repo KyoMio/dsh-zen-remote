@@ -1896,10 +1896,17 @@ test('Unit 5: createLocalTypertDirectoryApi sends Typert envelopes, extracts { p
   assert.equal(calls[0].url, '/api/directoryPicker/list')
   assert.equal(calls[0].cache, 'no-store')
   assert.equal(calls[0].body.type, 'client-request')
+  assert.equal(typeof calls[0].body.rpcId, 'string')
+  assert.ok(calls[0].body.rpcId.length > 0)
+  assert.equal(calls[0].body.method, 'directoryPicker/list')
   assert.deepEqual(calls[0].body.payload.args, { path: '/Users/alice/projects' })
 
   assert.equal(await okApi.fsMkdir('/Users/alice/projects', 'new'), '/Users/alice/projects/new')
   assert.equal(calls[1].url, '/api/directoryPicker/createDirectory')
+  assert.equal(calls[1].body.type, 'client-request')
+  assert.equal(typeof calls[1].body.rpcId, 'string')
+  assert.ok(calls[1].body.rpcId.length > 0)
+  assert.equal(calls[1].body.method, 'directoryPicker/createDirectory')
   assert.deepEqual(calls[1].body.payload.args, { path: '/Users/alice/projects', name: 'new' })
 
   const rpcErrApi = wsManage.createLocalTypertDirectoryApi(async () => ({
@@ -2004,23 +2011,26 @@ test('Unit 5: RemoteWorkspaceModals supports local PWA target, live workspaceMan
   const modalsMod = loadTs('client/workspace-manage/RemoteWorkspaceModals.tsx')
   const wsManage = loadTs('client-data/workspace-manage.ts')
 
-  const statusStore = createFakeStatusStore({
-    ready: true,
-    view: {
-      state: 'online',
-      versionMismatch: false,
-      serverName: '',
-      closed: {},
-      bridgedPlugins: [],
-      workspaceManage: true,
-      hostHome: '/Users/alice',
-      servers: {
-        s1: { state: 'online', versionMismatch: false, serverName: 'Studio', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+  const statusStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: '',
+        closed: {},
+        bridgedPlugins: [],
+        workspaceManage: true,
+        hostHome: '/Users/alice',
+        servers: {
+          s1: { state: 'online', versionMismatch: false, serverName: 'Studio', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+        },
+        hasServersMap: true,
+        asOf: 1,
       },
-      hasServersMap: true,
-      asOf: 1,
-    },
-  })
+    }),
+    { refresh: async () => true },
+  )
 
   const localCalls = []
   let deleteResolve
@@ -2073,7 +2083,7 @@ test('Unit 5: RemoteWorkspaceModals supports local PWA target, live workspaceMan
 
   // 2. Local Edit modal has Edit->Delete switch button that transitions cleanly to local Delete mode.
   reactHarness.unmount('m')
-  const editTree = renderTree({
+  const editProps = {
     useWorkspaces: (sel) => sel({ items: workspaces }),
     useEnvironments: (sel) => sel(environments),
     openSession() {},
@@ -2082,21 +2092,17 @@ test('Unit 5: RemoteWorkspaceModals supports local PWA target, live workspaceMan
     viaGateway: true,
     t: tr,
     initialRequest: { mode: 'edit', target: 'local', workspaceId: 'ws-local-1' },
-  })
+  }
+  renderTree(editProps)
+  await Promise.resolve()
+  const editTree = renderTree(editProps)
   const switchDeleteBtn = findNodes(editTree, (n) => n.props?.['data-zen-remote'] === 'ws-manage-switch-delete')[0]
   assert.ok(switchDeleteBtn, 'Edit modal exposes secondary Delete switch button')
   assert.equal(switchDeleteBtn.props.disabled, false)
   switchDeleteBtn.props.onClick()
-  const deleteTree = renderTree({
-    useWorkspaces: (sel) => sel({ items: workspaces }),
-    useEnvironments: (sel) => sel(environments),
-    openSession() {},
-    statusStore,
-    localApi,
-    viaGateway: true,
-    t: tr,
-    initialRequest: { mode: 'edit', target: 'local', workspaceId: 'ws-local-1' },
-  })
+  renderTree(editProps)
+  await Promise.resolve()
+  const deleteTree = renderTree(editProps)
   const modal = findNodes(deleteTree, (n) => n.props?.dialogProps?.['data-zen-remote'] === 'ws-manage-modal')[0]
   assert.equal(modal.props.dialogProps['data-mode'], 'delete')
 
@@ -2110,19 +2116,164 @@ test('Unit 5: RemoteWorkspaceModals supports local PWA target, live workspaceMan
     ready: true,
     view: { ...statusStore.getSnapshot().view, workspaceManage: false },
   })
-  const droppedTree = renderTree({
-    useWorkspaces: (sel) => sel({ items: workspaces }),
-    useEnvironments: (sel) => sel(environments),
-    openSession() {},
-    statusStore,
-    localApi,
-    viaGateway: true,
-    t: tr,
-    initialRequest: { mode: 'edit', target: 'local', workspaceId: 'ws-local-1' },
-  })
+  const droppedTree = renderTree(editProps)
   assert.equal(signal.aborted, true, 'live workspaceManage=false aborts in-flight local request')
   const lockedBtn = findNodes(droppedTree, (n) => n.type === 'button' && n.props?.['data-variant'] === 'danger')[0]
   assert.equal(lockedBtn.props.disabled, true)
   deleteResolve?.({ ok: true, deleted: true })
   reactHarness.unmount('m')
+})
+
+test('MF-02 & MF-03: local workspaceCreate skips rename for existing workspace and honors AbortSignal across phases', async () => {
+  const wsManage = createTsLoader()('client-data/workspace-manage.ts')
+
+  const dupCalls = []
+  const dupListApi = wsManage.createLocalWorkspaceApi({
+    list: { getSnapshot: () => ({ items: [{ workspaceId: 'ws-existing' }] }) },
+    async create(input) {
+      dupCalls.push(['create', input])
+      return { workspaceId: 'ws-existing', title: 'Keep Original Name' }
+    },
+    async rename(id, title) { dupCalls.push(['rename', id, title]) },
+    async delete(id) { dupCalls.push(['delete', id]) },
+  })
+  const dupByList = await dupListApi.workspaceCreate({ path: '/work/existing', title: 'Do Not Overwrite' })
+  assert.equal(dupByList.ok, true)
+  assert.equal(dupByList.created, false)
+  assert.equal(dupByList.virtualSessionId, null)
+  assert.deepEqual(dupCalls, [['create', { path: '/work/existing' }]])
+
+  const flagCalls = []
+  const dupFlagApi = wsManage.createLocalWorkspaceApi({
+    async create(input) {
+      flagCalls.push(['create', input])
+      return { workspaceId: 'ws-flag', title: 'Original', created: false }
+    },
+    async rename(id, title) { flagCalls.push(['rename', id, title]) },
+    async delete(id) { flagCalls.push(['delete', id]) },
+  })
+  const dupByFlag = await dupFlagApi.workspaceCreate({ path: '/work/flag', title: 'Renamed' })
+  assert.equal(dupByFlag.ok, true)
+  assert.equal(dupByFlag.created, false)
+  assert.deepEqual(flagCalls, [['create', { path: '/work/flag' }]])
+
+  const createAbort = new AbortController()
+  const createPhaseCalls = []
+  const createAbortApi = wsManage.createLocalWorkspaceApi({
+    async create(input) {
+      createPhaseCalls.push(['create', input])
+      createAbort.abort()
+      return { workspaceId: 'ws-new', title: 'New' }
+    },
+    async rename(id, title) { createPhaseCalls.push(['rename', id, title]) },
+    async delete(id) { createPhaseCalls.push(['delete', id]) },
+  })
+  await assert.rejects(
+    () => createAbortApi.workspaceCreate({ path: '/work/new', title: 'Custom' }, createAbort.signal),
+    (err) => err.name === 'AbortError',
+  )
+  assert.deepEqual(createPhaseCalls, [['create', { path: '/work/new' }]])
+
+  const editAbort = new AbortController()
+  const editPhaseCalls = []
+  const editAbortApi = wsManage.createLocalWorkspaceApi({
+    async create(input) { return { workspaceId: 'ws-e', path: input.path } },
+    async rename(id, title) {
+      editPhaseCalls.push(['rename', id, title])
+      editAbort.abort()
+    },
+    async updateEnvironment(envId, resources) { editPhaseCalls.push(['updateEnvironment', envId, resources]) },
+    async delete(id) { editPhaseCalls.push(['delete', id]) },
+  })
+  await assert.rejects(
+    () => editAbortApi.workspaceEdit({
+      workspaceId: 'ws-e',
+      defaultEnvironmentId: 'env-1',
+      title: 'Renamed',
+      resources: [{ kind: 'dir', path: '/work/new' }],
+    }, editAbort.signal),
+    (err) => err.name === 'AbortError',
+  )
+  assert.deepEqual(editPhaseCalls, [['rename', 'ws-e', 'Renamed']])
+
+  const preAborted = new AbortController()
+  preAborted.abort()
+  const preCalls = []
+  const preAbortApi = wsManage.createLocalWorkspaceApi({
+    async create(input) { preCalls.push(['create', input]); return { workspaceId: 'ws-x' } },
+    async rename(id, title) { preCalls.push(['rename', id, title]) },
+    async checkResources(res) { preCalls.push(['checkResources', res]) },
+    unavailableDirectories: { getSnapshot: () => [] },
+    async delete(id) { preCalls.push(['delete', id]) },
+  })
+  await assert.rejects(() => preAbortApi.workspaceCreate({ path: '/a' }, preAborted.signal), (err) => err.name === 'AbortError')
+  await assert.rejects(() => preAbortApi.workspaceCheckResources([{ kind: 'dir', path: '/a' }], preAborted.signal), (err) => err.name === 'AbortError')
+  await assert.rejects(() => preAbortApi.workspaceEdit({ workspaceId: 'ws-x', title: 'T' }, preAborted.signal), (err) => err.name === 'AbortError')
+  await assert.rejects(() => preAbortApi.workspaceDelete('ws-x', preAborted.signal), (err) => err.name === 'AbortError')
+  assert.deepEqual(preCalls, [])
+})
+
+test('MF-06: RemoteWorkspaceModals requires fresh refresh() resolution before allowing local manage under viaGateway', async (t) => {
+  const prevWindow = globalThis.window
+  globalThis.window = createFakeWindow()
+  t.after(() => { globalThis.window = prevWindow })
+
+  const reactHarness = createReactHarness()
+  const loadTs = createTsLoader({
+    react: reactHarness.fakeReact,
+    'react/jsx-runtime': reactHarness.fakeJsxRuntime,
+  })
+  const locales = loadTs('client/locales.ts')
+  const modalsMod = loadTs('client/workspace-manage/RemoteWorkspaceModals.tsx')
+
+  let resolveRefresh
+  const refreshPromise = new Promise((resolve) => { resolveRefresh = resolve })
+  const statusStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: '',
+        closed: {},
+        bridgedPlugins: [],
+        workspaceManage: true,
+        servers: {},
+        hasServersMap: true,
+        asOf: 1,
+      },
+    }),
+    { refresh: () => refreshPromise },
+  )
+  const localApi = {
+    canEditFolders: true,
+    async fsList() { return { path: '/a', home: '/a', crumbs: [], entries: [], truncated: false } },
+    async fsMkdir() { return '/a/b' },
+    async workspaceCreate() { return { ok: true, created: true, workspace: { workspaceId: 'ws-1' }, virtualSessionId: null } },
+    async workspaceCheckResources() { return { ok: true, unavailable: [] } },
+    async workspaceEdit() { return { ok: true, renamed: true, foldersUpdated: false } },
+    async workspaceDelete() { return { ok: true, deleted: true } },
+  }
+  const props = {
+    useWorkspaces: (sel) => sel({ items: [{ workspaceId: 'ws-1', title: 'Local', path: '/a', defaultEnvironmentId: 'env-1' }] }),
+    useEnvironments: (sel) => sel([{ environmentId: 'env-1', resources: [{ kind: 'dir', path: '/a' }] }]),
+    openSession() {},
+    statusStore,
+    localApi,
+    viaGateway: true,
+    t: (key) => locales.en[key] ?? key,
+    initialRequest: { mode: 'delete', target: 'local', workspaceId: 'ws-1' },
+  }
+
+  const pendingTree = reactHarness.settle('mf06', () => modalsMod.RemoteWorkspaceModals(props), 5)
+  const pendingBtn = findNodes(pendingTree, (n) => n.type === 'button' && n.props?.['data-variant'] === 'danger')[0]
+  assert.equal(pendingBtn.props.disabled, true, 'cached workspaceManage=true must stay disabled until fresh refresh resolves')
+
+  resolveRefresh(false)
+  await Promise.resolve()
+  await Promise.resolve()
+  const failedTree = reactHarness.settle('mf06', () => modalsMod.RemoteWorkspaceModals(props), 5)
+  const failedBtn = findNodes(failedTree, (n) => n.type === 'button' && n.props?.['data-variant'] === 'danger')[0]
+  assert.equal(failedBtn.props.disabled, true, 'failed refresh must keep controls disabled')
+  reactHarness.unmount('mf06')
 })

@@ -59,6 +59,7 @@ import {
   detectPwaInstallPlatform,
   isPwaInstallGuideEligible,
   isPwaGatewayContext,
+  isViaGatewayContext,
   isStandaloneDisplayMode,
   readPwaInstallSnooze,
   shouldOfferCopyLink,
@@ -773,8 +774,32 @@ export function MobileHome({
     && (!pinnedIsRemote || (pinned !== null && remoteGraceExpiredFor === pinned))
   const awaitingRemoteWorkspace = pinnedIsRemote && selectedWorkspaceMissing && !missingSavedWorkspace
   const selected: WorkspaceId | 'all' = missingSavedWorkspace ? 'all' : (pinned ?? 'all')
+  const viaGatewayContext = isViaGatewayContext(
+    typeof window !== 'undefined' ? (window as DshPwaRuntime) : undefined,
+    typeof document !== 'undefined' ? document : undefined,
+  )
   const needsRemoteWorkspaceStatus = shouldSubscribeRemoteWorkspaceStatus(workspaces.items)
   const remoteStatusView = useRemoteWorkspaceStatusView(phone && (needsRemoteWorkspaceStatus || sheet === 'filter'))
+  const [filterStatusFresh, setFilterStatusFresh] = useState(false)
+  const filterRefreshSeqRef = useRef(0)
+  useEffect(() => {
+    const seq = ++filterRefreshSeqRef.current
+    if (!phone || !viaGatewayContext || sheet !== 'filter') {
+      setFilterStatusFresh(false)
+      return
+    }
+    setFilterStatusFresh(false)
+    void getRemoteStatusStore().refresh().then(
+      (ok) => {
+        if (seq !== filterRefreshSeqRef.current) return
+        if (ok) setFilterStatusFresh(true)
+      },
+      () => {
+        if (seq !== filterRefreshSeqRef.current) return
+        setFilterStatusFresh(false)
+      },
+    )
+  }, [phone, viaGatewayContext, sheet])
 
   useEffect(() => {
     if (!phone) {
@@ -1257,12 +1282,14 @@ export function MobileHome({
   const newSessionGroups = sheet === 'new-session'
     ? buildMobileWorkspaceGroups({ items: workspaces.items, statusView: remoteStatusView, lang })
     : undefined
-  const canManageLocal = pwaContext ? remoteStatusView?.workspaceManage === true : true
-  const manageableRemoteServers = pwaContext ? [] : listManageableRemoteServers(remoteStatusView)
+  const canManageLocal = viaGatewayContext
+    ? (filterStatusFresh && remoteStatusView?.workspaceManage === true)
+    : true
+  const manageableRemoteServers = viaGatewayContext ? [] : listManageableRemoteServers(remoteStatusView)
   const canCreateWorkspace = canManageLocal || manageableRemoteServers.length > 0
   const canManageRow = (row: MobileWorkspaceRow<WorkspaceId>): boolean => {
     if (row.kind === 'local') return canManageLocal
-    return !pwaContext
+    return !viaGatewayContext
       && row.display.serverId !== undefined
       && canManageRemoteServer(remoteStatusView, row.display.serverId)
   }
