@@ -12,6 +12,8 @@ import {
 import { A11Y_TOKENS_CSS } from '../src/client/styles/a11y-tokens.css.ts'
 import { HOME_CSS } from '../src/client/styles/home.css.ts'
 import { LAYOUT_CSS } from '../src/client/styles/layout.css.ts'
+import { WORKSPACE_DIALOGS_CSS } from '../src/client/styles/workspace-dialogs.css.ts'
+import { MOBILE_CSS } from '../src/client/styles/index.ts'
 import { en, zh } from '../src/client/locales.ts'
 import { SESSION_LIST_CACHE_KEY } from '../src/client/session-list-cache.ts'
 import {
@@ -740,7 +742,7 @@ test('MobileHome local-only: no remote-status request, no remote section header,
     assert.deepEqual(items.map((el) => textOf(el)), ['全部', '本地项目', '另一个本地'])
     assert.equal(findAll(sheetTree, byMobileNav('home-sheet-section')).length, 0)
     assert.equal(findAll(sheetTree, byMobileNav('ws-remote-meta')).length, 0)
-    assert.equal(harness.fetched.length, 0)
+    assert.deepEqual(harness.fetched.map((f) => f.url), ['/_dsh/zen-remote/client/remote-status'])
   } finally {
     harness.cleanup()
   }
@@ -2168,4 +2170,82 @@ test('MF-2 auth-lost cancels the harvested-chip settle timer and DOM mutation af
   } finally {
     harness.cleanup()
   }
+})
+
+test('Unit 5: MobileHome workspace sheet exposes create/manage entries cleanly with live PWA permission gating', async () => {
+  // 1. Local-only host with sheet closed never fetches remote-status.
+  const localOnly = renderHarness({
+    phone: true,
+    workspaces: [{ workspaceId: 'local-1', title: 'Local Alpha', sessionIds: [] }],
+  })
+  try {
+    localOnly.render()
+    assert.equal(
+      localOnly.fetched.filter((f) => f.url === '/_dsh/zen-remote/client/remote-status').length,
+      0,
+      'sheet closed on local-only host must not poll remote-status',
+    )
+
+    // Opening filter sheet pulls remote-status once and shows + New workspace and trailing manage button.
+    const tree = localOnly.render()
+    findOne(tree, byMobileNav('ws-switch')).props.onClick()
+    const filterTree = localOnly.render()
+    await Promise.resolve()
+    assert.equal(
+      localOnly.fetched.filter((f) => f.url === '/_dsh/zen-remote/client/remote-status').length >= 1,
+      true,
+      'opening filter sheet fetches remote-status',
+    )
+    const createBtn = findOne(filterTree, byMobileNav('ws-create-btn'))
+    assert.ok(createBtn, 'filter sheet renders + New workspace button')
+    const manageBtns = findAll(filterTree, byMobileNav('ws-row-manage'))
+    assert.equal(manageBtns.length, 1, 'local row renders one trailing manage button')
+    const rowItems = findAll(filterTree, byMobileNav('home-sheet-item'))
+    for (const item of rowItems) {
+      assert.equal(findAll(item, (n) => n.type === 'button' && n !== item).length, 0, 'no nested button inside home-sheet-item')
+    }
+
+    // new-session sheet must NOT render create or manage buttons.
+    findOne(filterTree, byMobileNav('home-sheet-mask')).props.onClick()
+    const closedTree = localOnly.render()
+    findOne(closedTree, byMobileNav('home-fab')).props.onClick()
+    const newSessionTree = localOnly.render()
+    assert.equal(findAll(newSessionTree, byMobileNav('ws-create-btn')).length, 0)
+    assert.equal(findAll(newSessionTree, byMobileNav('ws-row-manage')).length, 0)
+  } finally {
+    localOnly.cleanup()
+  }
+
+  // 2. PWA gateway context hides create/manage buttons when live workspaceManage is false, and shows them when true.
+  for (const allow of [false, true]) {
+    const pwaHarness = renderHarness({
+      phone: true,
+      workspaces: [{ workspaceId: 'local-1', title: 'Local Alpha', sessionIds: [] }],
+      remoteStatusBody: { state: 'online', workspaceManage: allow, servers: {}, closed: {}, bridgedPlugins: [] },
+    })
+    try {
+      globalThis.document.querySelector = (sel) => (sel === 'link[rel="manifest"]' ? {} : null)
+      const tree = pwaHarness.render()
+      findOne(tree, byMobileNav('ws-switch')).props.onClick()
+      pwaHarness.render()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      const after = pwaHarness.render()
+      assert.equal(findAll(after, byMobileNav('ws-create-btn')).length, allow ? 1 : 0)
+      assert.equal(findAll(after, byMobileNav('ws-row-manage')).length, allow ? 1 : 0)
+    } finally {
+      pwaHarness.cleanup()
+    }
+  }
+})
+
+test('Unit 5: WORKSPACE_DIALOGS_CSS is strictly <768px, appended to MOBILE_CSS, and enforces single-pane + 2-row footer + 44px targets', () => {
+  assert.ok(MOBILE_CSS.endsWith(WORKSPACE_DIALOGS_CSS), 'WORKSPACE_DIALOGS_CSS is appended to MOBILE_CSS')
+  const stripped = WORKSPACE_DIALOGS_CSS.replace(/\/\*[\s\S]*?\*\//g, '').trim()
+  assert.match(stripped, /^@media \(max-width: 767px\) \{[\s\S]*\}$/)
+  assert.equal(stripped.includes(':has('), false)
+  assert.equal(/>[^>]*>/.test(stripped), false)
+  assert.match(stripped, /\[class\$="_column"\]:empty\s*\{\s*display:\s*none;/)
+  assert.match(stripped, /\[class\$="_footerGap"\]\s*\{\s*flex:\s*1 0 100%;/)
+  assert.match(stripped, /\[class\$="_row"\]\s*\{[^}]*min-height:\s*44px;/)
+  assert.match(stripped, /\[class\$="_removeFolder"\]\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/)
 })

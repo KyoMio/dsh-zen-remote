@@ -30,6 +30,11 @@ import { dotState } from './session-dot.ts'
 import { decideNewSessionAction } from '../client-data/new-session.ts'
 import { getRemoteStatusStore } from '../client-data/remote-status.ts'
 import type { RemoteStatusView } from '../client-data/remote-status.ts'
+import {
+  canManageRemoteServer,
+  dispatchOpenWorkspaceManage,
+  listManageableRemoteServers,
+} from '../client-data/workspace-manage.ts'
 import { hiddenRemoteWorkspaceIds } from '../client-data/remote-workspace-visibility.ts'
 import { normalizeSidebarLang } from '../client-data/remote-workspace-sidebar.ts'
 import type { RemoteWorkspaceDisplay, SidebarLang } from '../client-data/remote-workspace-sidebar.ts'
@@ -239,38 +244,70 @@ function MobileWorkspaceSheetRows({
   selected,
   firstSection = false,
   onSelect,
+  onManage,
+  canManageRow,
+  manageLabelFor,
+  manageTitle,
 }: {
   groups: MobileWorkspaceGroups<WorkspaceId>
   selected?: WorkspaceId | 'all'
   firstSection?: boolean
   onSelect: (row: MobileWorkspaceRow<WorkspaceId>) => void
+  onManage?: (row: MobileWorkspaceRow<WorkspaceId>) => void
+  canManageRow?: (row: MobileWorkspaceRow<WorkspaceId>) => boolean
+  manageLabelFor?: (name: string) => string
+  manageTitle?: string
 }) {
-  const remoteButtons = groups.remote.map((row) => (
-    <button
-      key={row.workspaceId}
-      type="button"
-      data-mobile-nav="home-sheet-item"
-      data-zr-ws-state={row.display.state}
-      data-selected={selected === row.workspaceId ? '' : undefined}
-      aria-current={selected === row.workspaceId ? 'true' : undefined}
-      onClick={() => onSelect(row)}
-    >
-      <span data-mobile-nav="ws-item-name">{row.display.workspaceName}</span>
-      <RemoteWorkspaceMeta display={row.display} />
-    </button>
-  ))
-  const localButtons = groups.local.map((row) => (
-    <button
-      key={row.workspaceId}
-      type="button"
-      data-mobile-nav="home-sheet-item"
-      data-selected={selected === row.workspaceId ? '' : undefined}
-      aria-current={selected === row.workspaceId ? 'true' : undefined}
-      onClick={() => onSelect(row)}
-    >
-      {row.title}
-    </button>
-  ))
+  const renderRow = (row: MobileWorkspaceRow<WorkspaceId>) => {
+    const selectButton = row.kind === 'remote' ? (
+      <button
+        key={onManage ? undefined : row.workspaceId}
+        type="button"
+        data-mobile-nav="home-sheet-item"
+        data-zr-ws-state={row.display.state}
+        data-selected={selected === row.workspaceId ? '' : undefined}
+        aria-current={selected === row.workspaceId ? 'true' : undefined}
+        onClick={() => onSelect(row)}
+      >
+        <span data-mobile-nav="ws-item-name">{row.display.workspaceName}</span>
+        <RemoteWorkspaceMeta display={row.display} />
+      </button>
+    ) : (
+      <button
+        key={onManage ? undefined : row.workspaceId}
+        type="button"
+        data-mobile-nav="home-sheet-item"
+        data-selected={selected === row.workspaceId ? '' : undefined}
+        aria-current={selected === row.workspaceId ? 'true' : undefined}
+        onClick={() => onSelect(row)}
+      >
+        {row.title}
+      </button>
+    )
+    if (onManage === undefined || (canManageRow !== undefined && !canManageRow(row))) {
+      return selectButton
+    }
+    const rowName = row.kind === 'remote' ? (row.display.workspaceName || row.title) : row.title
+    const ariaLabel = manageLabelFor !== undefined ? manageLabelFor(rowName) : rowName
+    return (
+      <div key={row.workspaceId} data-mobile-nav="home-sheet-row">
+        {selectButton}
+        <button
+          type="button"
+          data-mobile-nav="ws-row-manage"
+          aria-label={ariaLabel}
+          title={manageTitle}
+          onClick={() => onManage(row)}
+        >
+          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M13.5 3.5a2.1 2.1 0 0 1 3 3L7 16l-4 1 1-4 9.5-9.5Z" />
+          </svg>
+        </button>
+      </div>
+    )
+  }
+  const remoteButtons = groups.remote.map(renderRow)
+  const localButtons = groups.local.map(renderRow)
   return (
     <>
       {groups.remoteHeader !== undefined ? (
@@ -737,7 +774,7 @@ export function MobileHome({
   const awaitingRemoteWorkspace = pinnedIsRemote && selectedWorkspaceMissing && !missingSavedWorkspace
   const selected: WorkspaceId | 'all' = missingSavedWorkspace ? 'all' : (pinned ?? 'all')
   const needsRemoteWorkspaceStatus = shouldSubscribeRemoteWorkspaceStatus(workspaces.items)
-  const remoteStatusView = useRemoteWorkspaceStatusView(phone && needsRemoteWorkspaceStatus)
+  const remoteStatusView = useRemoteWorkspaceStatusView(phone && (needsRemoteWorkspaceStatus || sheet === 'filter'))
 
   useEffect(() => {
     if (!phone) {
@@ -1220,6 +1257,15 @@ export function MobileHome({
   const newSessionGroups = sheet === 'new-session'
     ? buildMobileWorkspaceGroups({ items: workspaces.items, statusView: remoteStatusView, lang })
     : undefined
+  const canManageLocal = pwaContext ? remoteStatusView?.workspaceManage === true : true
+  const manageableRemoteServers = pwaContext ? [] : listManageableRemoteServers(remoteStatusView)
+  const canCreateWorkspace = canManageLocal || manageableRemoteServers.length > 0
+  const canManageRow = (row: MobileWorkspaceRow<WorkspaceId>): boolean => {
+    if (row.kind === 'local') return canManageLocal
+    return !pwaContext
+      && row.display.serverId !== undefined
+      && canManageRemoteServer(remoteStatusView, row.display.serverId)
+  }
 
   const installPlatform = showPwaInstallGuide
     ? detectPwaInstallPlatform(
@@ -1478,7 +1524,33 @@ export function MobileHome({
           >
             {sheet === 'filter' && (
               <>
-                <div data-mobile-nav="home-sheet-title">{t('switchWorkspace')}</div>
+                <div data-mobile-nav="home-sheet-head">
+                  <div data-mobile-nav="home-sheet-title">{t('switchWorkspace')}</div>
+                  {canCreateWorkspace && (
+                    <button
+                      type="button"
+                      data-mobile-nav="ws-create-btn"
+                      onClick={() => {
+                        setSheet(null)
+                        if (canManageLocal && manageableRemoteServers.length > 0) {
+                          dispatchOpenWorkspaceManage({ mode: 'create', allowLocal: true })
+                        } else if (canManageLocal) {
+                          dispatchOpenWorkspaceManage({ mode: 'create', target: 'local' })
+                        } else {
+                          const first = manageableRemoteServers[0]
+                          dispatchOpenWorkspaceManage({
+                            mode: 'create',
+                            target: 'remote',
+                            ...(first !== undefined ? { serverId: first.serverId } : {}),
+                          })
+                        }
+                      }}
+                    >
+                      <IconPlusOutlineRegular size={14} />
+                      <span>{t('wsManage.newWorkspaceShort')}</span>
+                    </button>
+                  )}
+                </div>
                 <button
                   type="button"
                   data-mobile-nav="home-sheet-item"
@@ -1499,6 +1571,21 @@ export function MobileHome({
                       writeSavedWorkspaceTitle(row.title)
                       actions.filter(row.workspaceId)
                       setSheet(null)
+                    }}
+                    canManageRow={canManageRow}
+                    manageLabelFor={(name) => t('wsManage.manageWorkspaceAria', { name })}
+                    manageTitle={t('wsManage.editTitle')}
+                    onManage={(row) => {
+                      if (!canManageRow(row)) return
+                      setSheet(null)
+                      dispatchOpenWorkspaceManage({
+                        mode: 'edit',
+                        target: row.kind,
+                        workspaceId: row.workspaceId,
+                        ...(row.kind === 'remote' && row.display.serverId !== undefined
+                          ? { serverId: row.display.serverId }
+                          : {}),
+                      })
                     }}
                   />
                 )}

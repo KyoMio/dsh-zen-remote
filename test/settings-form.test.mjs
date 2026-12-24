@@ -13,12 +13,14 @@ import {
   CLIENT_UNPAIR_ROUTE,
   MAX_PAIRED_SERVERS,
   SETTINGS_FIELDS,
+  RESTART_FIELDS,
   ZenRemoteSettingsForm,
   awaitClientStatusReady,
   canSubmitClientPairing,
   claimDeviceNameOf,
   clientStatusLineOf,
   consentField,
+  workspaceRootsField,
   createLatestGate,
   debugExportFileName,
   deriveClientStatusView,
@@ -1462,4 +1464,76 @@ test('KMN-39: deriveSettingsView exposes vapidSubjectStatus and the effective va
   const absent = deriveSettingsView({ ok: true }, { now: NOW })
   assert.equal(absent.vapidSubjectStatus, 'missing')
   assert.equal(absent.vapidSubject, '')
+})
+
+test('Unit 5: allowRemoteWorkspaceManage and remoteWorkspaceRoots are volatile, validate paths, and avoid false dirty states', async () => {
+  assert.equal(RESTART_FIELDS.includes('allowRemoteWorkspaceManage'), false)
+  assert.equal(RESTART_FIELDS.includes('remoteWorkspaceRoots'), false)
+
+  const rootsSpec = workspaceRootsField('remoteWorkspaceRoots')
+  assert.equal(rootsSpec.format(['/a', '/b']), '/a\n/b')
+  assert.equal(rootsSpec.format([]), '')
+  assert.equal(rootsSpec.format('/single'), '/single')
+  assert.deepEqual(rootsSpec.parse(''), { kind: 'clear' })
+  assert.deepEqual(rootsSpec.parse('  \n\t '), { kind: 'clear' })
+  assert.deepEqual(rootsSpec.parse('/Users/alice/work\nC:\\work, //server/share/dir; /tmp/ok'), {
+    kind: 'set',
+    value: ['/Users/alice/work', 'C:\\work', '//server/share/dir', '/tmp/ok'],
+  })
+  assert.equal(rootsSpec.parse('relative/path'), undefined)
+  assert.equal(rootsSpec.parse('~/projects'), undefined)
+  assert.equal(rootsSpec.parse('//'), undefined)
+  assert.equal(rootsSpec.parse('\\foo'), undefined)
+  assert.equal(rootsSpec.parse('/ok\nrelative/bad'), undefined)
+
+  const { scope, state } = fakeScope({
+    value: { allowRemoteWorkspaceManage: true, remoteWorkspaceRoots: ['/a', '/b'] },
+    user: { remoteWorkspaceRoots: ['/a', '/b'] },
+  })
+  const form = new ZenRemoteSettingsForm(scope)
+  form.setBaseline({ allowRemoteWorkspaceManage: true, remoteWorkspaceRoots: ['/a', '/b'] })
+
+  assert.equal(form.getSnapshot().allowRemoteWorkspaceManage.text, 'true')
+  assert.equal(form.getSnapshot().remoteWorkspaceRoots.text, '/a\n/b')
+  assert.equal(form.getSnapshot().dirty, false)
+  assert.equal(form.getSnapshot().restartPending, false)
+
+  form.stage('remoteWorkspaceRoots', '/a, /b\n')
+  assert.equal(form.getSnapshot().dirty, false)
+  assert.equal(form.getSnapshot().remoteWorkspaceRoots.invalid, false)
+
+  form.stage('remoteWorkspaceRoots', 'relative/bad')
+  assert.equal(form.getSnapshot().remoteWorkspaceRoots.invalid, true)
+  assert.equal(form.getSnapshot().invalid, true)
+  assert.equal(form.canSave(), false)
+
+  form.stage('allowRemoteWorkspaceManage', 'false')
+  assert.equal(form.getSnapshot().allowRemoteWorkspaceManage.text, 'false')
+  assert.equal(form.getSnapshot().restartPending, false)
+
+  form.stage('remoteWorkspaceRoots', '')
+  assert.equal(form.getSnapshot().remoteWorkspaceRoots.invalid, false)
+  assert.equal(form.getSnapshot().dirty, true)
+  assert.equal(await form.save(), true)
+  assert.deepEqual(state.mutateCalls[0].ops, [
+    { op: 'set', path: ['allowRemoteWorkspaceManage'], value: false },
+    { op: 'unset', path: ['remoteWorkspaceRoots'] },
+  ])
+
+  form.setLockedFields(['remoteWorkspaceRoots'])
+  form.stage('remoteWorkspaceRoots', '/blocked')
+  assert.equal(form.getSnapshot().remoteWorkspaceRoots.locked, true)
+  assert.equal(form.getSnapshot().remoteWorkspaceRoots.text, '/a\n/b')
+  form.dispose()
+})
+
+test('Unit 5: allowRemoteWorkspaceManage defaults to true when unset', () => {
+  const { scope } = fakeScope({ value: {}, user: {} })
+  const form = new ZenRemoteSettingsForm(scope)
+  form.setBaseline({})
+  assert.equal(form.getSnapshot().allowRemoteWorkspaceManage.text, 'true')
+  assert.equal(form.getSnapshot().remoteWorkspaceRoots.text, '')
+  form.stage('allowRemoteWorkspaceManage', 'true')
+  assert.equal(form.getSnapshot().dirty, false)
+  form.dispose()
 })

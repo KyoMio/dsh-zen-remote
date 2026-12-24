@@ -178,3 +178,32 @@ test('alpha.4: allowRemoteEnvironments toggle is wired in both SettingsSection a
   assert.equal(wizardSrc.includes("t('wizard.allowRemoteEnvironments')"), true)
   assert.equal(wizardSrc.includes("t('settings.fieldAllowRemoteEnvironments')"), true)
 })
+
+test('Unit 5: allowRemoteWorkspaceManage and remoteWorkspaceRoots render in host/peer share block with validation and reset', () => {
+  const shareTitleAt = source.indexOf("t('settings.shareTitle')")
+  const clientGateAt = source.lastIndexOf('{!clientRole && (', shareTitleAt)
+  const bridgeTitleAt = source.indexOf("t('settings.bridge.title')", shareTitleAt)
+  assert.ok(clientGateAt !== -1 && shareTitleAt > clientGateAt && bridgeTitleAt > shareTitleAt)
+
+  const shareBlock = source.slice(shareTitleAt, bridgeTitleAt)
+  assert.ok(shareBlock.includes("bool(form.allowRemoteWorkspaceManage, 'allowRemoteWorkspaceManage'"))
+  assert.ok(shareBlock.includes("textarea(form.remoteWorkspaceRoots, 'remoteWorkspaceRoots'"))
+  assert.ok(shareBlock.includes("form.allowRemoteWorkspaceManage.text !== 'true'"))
+  assert.ok(shareBlock.includes("t('settings.invalidWorkspaceRoots')"))
+
+  const textareaFnAt = source.indexOf('const textarea = (')
+  assert.notEqual(textareaFnAt, -1)
+  const textareaFn = source.slice(textareaFnAt, source.indexOf('const bool = (', textareaFnAt))
+  assert.ok(textareaFn.includes('config.resetField(field)'))
+  assert.ok(textareaFn.includes('config.stage(field, e.currentTarget.value)'))
+  assert.ok(textareaFn.includes('zr-settings-textarea'))
+  assert.ok(css.includes('.zr-settings-textarea'))
+  assert.ok(textareaFn.includes('headExtra='))
+
+  assert.ok(wizardSrc.includes('allowRemoteWorkspaceManage'))
+  assert.ok(wizardSrc.includes('remoteWorkspaceRoots'))
+  assert.ok(wizardSrc.includes("t('wizard.allowRemoteWorkspaceManage')"))
+  assert.ok(wizardSrc.includes("t('settings.fieldAllowRemoteWorkspaceManage')"))
+  assert.ok(wizardSrc.includes("t('settings.fieldRemoteWorkspaceRoots')"))
+  assert.ok(wizardSrc.includes("t('settings.invalidWorkspaceRoots')"))
+})

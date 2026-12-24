@@ -59,6 +59,7 @@ import { installRemoteWorkspaceVisibility } from './effects/remote-workspace-vis
 import { installRemoteWorkspaceSidebar } from './effects/remote-workspace-sidebar.ts'
 import { installRemoteWorkspaceGuard } from './effects/remote-workspace-guard.ts'
 import { getRemoteStatusStore } from '../client-data/remote-status.ts'
+import { createLocalWorkspaceApi, type LocalWorkspacesServiceLike } from '../client-data/workspace-manage.ts'
 import { WORKSPACE_MANAGE_CSS } from './styles/workspace-manage.css.ts'
 import { RemoteWorkspaceHeaderAction } from './workspace-manage/RemoteWorkspaceHeaderAction.tsx'
 import {
@@ -428,6 +429,8 @@ export function apply(ctx: ClientContext): void {
             environments: workspacesExt.environments ?? NO_ENVIRONMENTS_SOURCE,
           },
           statusStore: getRemoteStatusStore(),
+          localApi: createLocalWorkspaceApi(ctx.workspaces as unknown as LocalWorkspacesServiceLike),
+          viaGateway,
         }),
       },
       RemoteWorkspaceModals,

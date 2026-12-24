@@ -1321,6 +1321,53 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     </div>
   )
 
+  const textarea = (
+    state: SettingsFieldState,
+    field: string,
+    label: string,
+    hint: string,
+    placeholder: string,
+    invalidText: string,
+    parentDisabled = false,
+  ) => {
+    const controlDisabled = formDisabled || state.locked || parentDisabled
+    return (
+      <div className="zr-settings-field" key={field} data-disabled={parentDisabled ? 'true' : undefined}>
+        <FormField
+          id={`zr-settings-${field}`}
+          className="zr-settings-field-body"
+          headClassName="zr-settings-head"
+          label={label}
+          headExtra={state.overridden ? (
+            <>
+              <span className="zr-settings-badge">{t('settings.overridden')}</span>
+              <button type="button" className="zr-settings-reset" disabled={controlDisabled} onClick={() => { config.resetField(field) }}>{t('settings.reset')}</button>
+            </>
+          ) : undefined}
+          hint={hint}
+          hintClassName="zr-settings-hint"
+          error={state.invalid ? invalidText : undefined}
+          errorClassName="zr-settings-hint"
+          invalid={state.invalid}
+        >
+          {(fieldProps) => (
+            <textarea
+              {...fieldProps}
+              className="zr-settings-input zr-settings-textarea"
+              rows={3}
+              placeholder={placeholder}
+              disabled={controlDisabled}
+              value={state.text}
+              onChange={(e) => { config.stage(field, e.currentTarget.value) }}
+            />
+          )}
+        </FormField>
+        {clearPreviewNote(state)}
+        {annotations(field)}
+      </div>
+    )
+  }
+
   const bool = (
     state: SettingsFieldState,
     field: string,
@@ -1598,6 +1645,17 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                 t('settings.fieldAllowRemoteEnvironmentsHint'),
                 false,
                 t('settings.remoteEnvsMinVersionBadge'),
+              )}
+              {bool(form.allowRemoteWorkspaceManage, 'allowRemoteWorkspaceManage',
+                t('settings.fieldAllowRemoteWorkspaceManage'),
+                t('settings.fieldAllowRemoteWorkspaceManageHint'),
+              )}
+              {textarea(form.remoteWorkspaceRoots, 'remoteWorkspaceRoots',
+                t('settings.fieldRemoteWorkspaceRoots'),
+                t('settings.fieldRemoteWorkspaceRootsHint'),
+                t('settings.remoteWorkspaceRootsPlaceholder'),
+                t('settings.invalidWorkspaceRoots'),
+                form.allowRemoteWorkspaceManage.text !== 'true',
               )}
 
               <h3 className="zr-settings-card-title">{t('settings.bridge.title')}</h3>

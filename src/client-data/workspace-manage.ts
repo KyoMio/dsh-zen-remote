@@ -6,11 +6,14 @@ import { resolveServerStatusView, type RemoteStatusView } from './remote-status.
 export type { DirectoryCrumb }
 
 export const OPEN_WORKSPACE_MANAGE_EVENT = 'dsh-zen-remote:workspace-manage-open'
+export const LOCAL_HOST_SENTINEL = '__local__'
+
+export type WorkspaceManageTarget = 'remote' | 'local'
 
 export type WorkspaceManageRequest =
-  | { readonly mode: 'create'; readonly serverId?: string }
-  | { readonly mode: 'edit'; readonly workspaceId: string; readonly serverId: string }
-  | { readonly mode: 'delete'; readonly workspaceId: string; readonly serverId: string }
+  | { readonly mode: 'create'; readonly target?: WorkspaceManageTarget; readonly serverId?: string; readonly allowLocal?: boolean }
+  | { readonly mode: 'edit'; readonly target?: WorkspaceManageTarget; readonly workspaceId: string; readonly serverId?: string }
+  | { readonly mode: 'delete'; readonly target?: WorkspaceManageTarget; readonly workspaceId: string; readonly serverId?: string }
 
 export function dispatchOpenWorkspaceManage(req: WorkspaceManageRequest): void {
   if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return
@@ -310,6 +313,309 @@ export interface RemoteWorkspaceApi {
     workspaceId: string,
     signal?: AbortSignal,
   ): Promise<RemoteWorkspaceDeleteResult>
+}
+
+export interface LocalDirectoryApi {
+  fsList(path?: string, signal?: AbortSignal): Promise<DirectoryListing>
+  fsMkdir(path: string, name: string, signal?: AbortSignal): Promise<string>
+}
+
+export interface LocalWorkspaceApi extends LocalDirectoryApi {
+  workspaceCreate(
+    input: { readonly path: string; readonly title?: string },
+    signal?: AbortSignal,
+  ): Promise<RemoteWorkspaceCreateResult>
+  workspaceCheckResources(
+    resources: readonly DirResource[],
+    signal?: AbortSignal,
+  ): Promise<RemoteWorkspaceCheckResourcesResult>
+  workspaceEdit(
+    input: {
+      readonly workspaceId: string
+      readonly defaultEnvironmentId?: string
+      readonly title?: string
+      readonly resources?: readonly DirResource[]
+    },
+    signal?: AbortSignal,
+  ): Promise<RemoteWorkspaceEditResult>
+  workspaceDelete(
+    workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<RemoteWorkspaceDeleteResult>
+  readonly canEditFolders?: boolean
+}
+
+export interface LocalWorkspacesServiceLike {
+  create(input: { path: string }): Promise<{ workspaceId: string; title?: string; defaultEnvironmentId?: string } & Record<string, unknown>>
+  rename(workspaceId: string, title: string): Promise<unknown>
+  delete(workspaceId: string): Promise<void>
+  checkResources?: (resources: readonly DirResource[]) => Promise<unknown>
+  updateEnvironment?: (environmentId: string, resources: readonly DirResource[]) => Promise<unknown>
+  unavailableDirectories?: { getSnapshot(): Iterable<string> }
+}
+
+let localRpcSeq = 0
+
+function readLocalRpcFailure(err: unknown): {
+  code: string
+  message: string
+  details?: Record<string, unknown>
+} {
+  if (err !== null && typeof err === 'object') {
+    const rpcErr = (err as { rpcError?: unknown }).rpcError
+    if (isPlainObject(rpcErr)) {
+      const code = typeof rpcErr.code === 'string' && rpcErr.code !== '' ? rpcErr.code : 'error'
+      const message = typeof rpcErr.message === 'string' && rpcErr.message !== ''
+        ? rpcErr.message
+        : (err instanceof Error && err.message !== '' ? err.message : code)
+      const details = isPlainObject(rpcErr.details) ? rpcErr.details : undefined
+      return { code, message, ...(details !== undefined ? { details } : {}) }
+    }
+  }
+  const message = err instanceof Error && err.message !== '' ? err.message : String(err)
+  return { code: 'error', message }
+}
+
+function readStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const out = value.filter((item): item is string => typeof item === 'string' && item !== '')
+  return out.length > 0 ? out : undefined
+}
+
+function readActiveSessions(details: Record<string, unknown> | undefined): ActiveSessionSummary[] | undefined {
+  const raw = details?.activeSessions ?? details?.sessions
+  if (!Array.isArray(raw)) return undefined
+  const items = raw
+    .filter((item): item is Record<string, unknown> => isPlainObject(item) && typeof item.id === 'string')
+    .map((item) => ({
+      id: String(item.id),
+      title: typeof item.title === 'string' ? item.title : '',
+    }))
+  return items.length > 0 ? items : undefined
+}
+
+export function createLocalTypertDirectoryApi(fetchImpl: typeof fetch = fetch): LocalDirectoryApi {
+  const invoke = async (
+    endpoint: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<{ status: number; ok: boolean; body: unknown }> => {
+    const rpcId = `zr-local-fs-${++localRpcSeq}`
+    const init: RequestInit = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        type: 'client-request',
+        rpcId,
+        payload: { args },
+      }),
+      cache: 'no-store',
+      ...(signal !== undefined ? { signal } : {}),
+    }
+    const res = await fetchImpl(endpoint, init)
+    let body: unknown
+    try {
+      body = await res.json()
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) {
+        throw err
+      }
+      body = undefined
+    }
+    return { status: res.status, ok: res.ok, body }
+  }
+
+  const unwrapResult = (response: { status: number; ok: boolean; body: unknown }): unknown => {
+    const { status, ok, body } = response
+    if (isPlainObject(body) && isPlainObject(body.result)) {
+      if (body.result.ok === true) return body.result.value
+      if (body.result.ok === false) {
+        const errObj = isPlainObject(body.result.error) ? body.result.error : undefined
+        const code = typeof errObj?.code === 'string' && errObj.code !== '' ? errObj.code : `http-${status}`
+        const message = typeof errObj?.message === 'string' && errObj.message !== ''
+          ? errObj.message
+          : `Request failed (HTTP ${status})`
+        throw createRpcError(code, message)
+      }
+    }
+    if (!ok) {
+      const err = extractErrorPayload(body, status)
+      throw createRpcError(err.code, err.message)
+    }
+    throw createRpcError('invalid-response', `Unexpected directory response (HTTP ${status})`)
+  }
+
+  return {
+    async fsList(path, signal) {
+      const args: Record<string, unknown> = path !== undefined ? { path } : {}
+      let response: { status: number; ok: boolean; body: unknown }
+      try {
+        response = await invoke('/api/directoryPicker/list', args, signal)
+      } catch (err) {
+        rethrowOrWrapNetworkError(err, signal)
+      }
+      const value = unwrapResult(response)
+      if (!isPlainObject(value)) {
+        throw createRpcError('invalid-response', 'Directory listing response was invalid')
+      }
+      return value as unknown as DirectoryListing
+    },
+
+    async fsMkdir(path, name, signal) {
+      let response: { status: number; ok: boolean; body: unknown }
+      try {
+        response = await invoke('/api/directoryPicker/createDirectory', { path, name }, signal)
+      } catch (err) {
+        rethrowOrWrapNetworkError(err, signal)
+      }
+      const value = unwrapResult(response)
+      const created = typeof value === 'string'
+        ? value
+        : (isPlainObject(value) && typeof value.path === 'string' ? value.path : undefined)
+      if (created === undefined || created === '') {
+        throw createRpcError('invalid-response', 'Create directory response was invalid')
+      }
+      return created
+    },
+  }
+}
+
+export function createLocalWorkspaceApi(
+  workspaces: LocalWorkspacesServiceLike,
+  fetchImpl: typeof fetch = fetch,
+): LocalWorkspaceApi {
+  const dirApi = createLocalTypertDirectoryApi(fetchImpl)
+  const canEditFolders = typeof workspaces.updateEnvironment === 'function'
+  return {
+    canEditFolders,
+    fsList: (path, signal) => dirApi.fsList(path, signal),
+    fsMkdir: (path, name, signal) => dirApi.fsMkdir(path, name, signal),
+    async workspaceCreate(input) {
+      let ws: { workspaceId: string; title?: string } & Record<string, unknown>
+      try {
+        ws = await workspaces.create({ path: input.path })
+      } catch (err) {
+        const failure = readLocalRpcFailure(err)
+        return {
+          ok: false,
+          error: { code: failure.code, message: failure.message },
+        }
+      }
+      const trimmedTitle = input.title?.trim() ?? ''
+      let renameError: string | undefined
+      if (trimmedTitle !== '' && trimmedTitle !== (ws.title ?? '')) {
+        try {
+          await workspaces.rename(ws.workspaceId, trimmedTitle)
+        } catch (err) {
+          renameError = readLocalRpcFailure(err).message
+        }
+      }
+      return {
+        ok: true,
+        created: true,
+        workspace: ws,
+        virtualSessionId: null,
+        ...(renameError !== undefined && renameError !== '' ? { renameError } : {}),
+      }
+    },
+    async workspaceCheckResources(resources) {
+      if (
+        typeof workspaces.checkResources !== 'function'
+        || typeof workspaces.unavailableDirectories?.getSnapshot !== 'function'
+      ) {
+        return {
+          ok: false,
+          error: { code: 'workspace/unsupported', message: 'Checking folders is not supported on this host.' },
+        }
+      }
+      try {
+        await workspaces.checkResources(resources)
+        const requestedSet = new Set(resources.map((item) => item.path))
+        const unavailable = [...workspaces.unavailableDirectories.getSnapshot()]
+          .filter((item) => typeof item === 'string' && requestedSet.has(item))
+        return { ok: true, unavailable }
+      } catch (err) {
+        const failure = readLocalRpcFailure(err)
+        return {
+          ok: false,
+          error: { code: failure.code, message: failure.message },
+        }
+      }
+    },
+    async workspaceEdit(input) {
+      let renamed = false
+      const foldersUpdated = false
+      if (input.title !== undefined) {
+        try {
+          await workspaces.rename(input.workspaceId, input.title)
+          renamed = true
+        } catch (err) {
+          const failure = readLocalRpcFailure(err)
+          return {
+            ok: false,
+            renamed,
+            foldersUpdated,
+            error: { code: failure.code, message: failure.message },
+          }
+        }
+      }
+      if (input.resources !== undefined) {
+        if (
+          typeof workspaces.updateEnvironment !== 'function'
+          || typeof input.defaultEnvironmentId !== 'string'
+          || input.defaultEnvironmentId === ''
+        ) {
+          return {
+            ok: false,
+            renamed,
+            foldersUpdated,
+            error: {
+              code: 'workspace/unsupported',
+              message: 'Updating folders is not supported on this host.',
+            },
+          }
+        }
+        try {
+          await workspaces.updateEnvironment(input.defaultEnvironmentId, input.resources)
+          return { ok: true, renamed, foldersUpdated: true }
+        } catch (err) {
+          const failure = readLocalRpcFailure(err)
+          const invalidPaths = readStringArray(failure.details?.invalidPaths)
+            ?? readStringArray(failure.details?.resources)
+          return {
+            ok: false,
+            renamed,
+            foldersUpdated: false,
+            error: {
+              code: failure.code,
+              message: failure.message,
+              ...(invalidPaths !== undefined ? { invalidPaths } : {}),
+            },
+          }
+        }
+      }
+      return { ok: true, renamed, foldersUpdated }
+    },
+    async workspaceDelete(workspaceId) {
+      try {
+        await workspaces.delete(workspaceId)
+        return { ok: true, deleted: true }
+      } catch (err) {
+        const failure = readLocalRpcFailure(err)
+        const activeSessions = failure.code === 'workspace/sessions-active'
+          ? readActiveSessions(failure.details)
+          : undefined
+        return {
+          ok: false,
+          error: {
+            code: failure.code,
+            message: failure.message,
+            ...(activeSessions !== undefined ? { activeSessions } : {}),
+          },
+        }
+      }
+    },
+  }
 }
 
 function createRpcError(code: string, message: string): RemoteRpcError {

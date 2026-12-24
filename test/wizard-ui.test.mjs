@@ -7251,3 +7251,144 @@ test('GatewayWizard verify-step TabPanels keep the zr-wizard-formStack class', a
     client.dispose()
   }
 })
+
+test('Unit 5: GatewayWizard renders and saves allowRemoteWorkspaceManage and remoteWorkspaceRoots', async (t) => {
+  const savedOps = []
+  const snapshot = { scopeStatus: 'ready', deviceToken: { configured: false } }
+  const rowValues = {
+    role: 'host',
+    allowRemoteWorkspaceManage: true,
+    remoteWorkspaceRoots: ['/Users/alice/projects'],
+  }
+  const host = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          mode: 'caddy',
+          domain: 'dsh.example.com',
+          httpsPort: 443,
+          publicUrl: 'https://dsh.example.com',
+          gatewayActualPort: 3088,
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          viaGateway: false,
+          gatewayReachable: true,
+          gatewayStatus: 200,
+          gateway: { state: 'running', port: 3088, devices: [] },
+          config: {
+            values: {
+              role: 'host',
+              allowRemoteWorkspaceManage: true,
+              remoteWorkspaceRoots: ['/Users/alice/projects'],
+            },
+            sources: {
+              role: 'row',
+              allowRemoteWorkspaceManage: 'row',
+              remoteWorkspaceRoots: 'row',
+            },
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => snapshot,
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => false,
+        rowRoleKnown: () => true,
+        rowValue: (key) => rowValues[key],
+      },
+      saveRowFields: async (fields, options) => {
+        savedOps.push({ fields, options })
+      },
+      reconcileClientConfig: () => {},
+    }),
+  })
+  await host.settle()
+
+  const advBtn = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'button' && host.textOf(n).includes('wizard.advancedOptions'),
+  )[0]
+  assert.ok(advBtn, 'advanced options button renders on host overview')
+  advBtn.props.onClick()
+  await host.settle()
+
+  const rootsTextarea = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'textarea' && n.props.id === 'zr-wizard-remoteWorkspaceRoots',
+  )[0]
+  assert.ok(rootsTextarea, 'remoteWorkspaceRoots textarea renders in advanced modal')
+  assert.equal(rootsTextarea.props.value, '/Users/alice/projects')
+
+  rootsTextarea.props.onChange({ currentTarget: { value: 'relative/bad' } })
+  await host.settle()
+  const invalidTextarea = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'textarea' && n.props.id === 'zr-wizard-remoteWorkspaceRoots',
+  )[0]
+  assert.equal(invalidTextarea.props['data-invalid'], 'true')
+  invalidTextarea.props.onBlur()
+  await host.settle()
+  assert.equal(savedOps.length, 0, 'invalid roots must not save')
+
+  invalidTextarea.props.onChange({ currentTarget: { value: '/Users/alice/projects\nC:\\work' } })
+  await host.settle()
+  const validTextarea = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'textarea' && n.props.id === 'zr-wizard-remoteWorkspaceRoots',
+  )[0]
+  validTextarea.props.onBlur()
+  await host.settle()
+  assert.deepEqual(savedOps[0], {
+    fields: { remoteWorkspaceRoots: ['/Users/alice/projects', 'C:\\work'] },
+    options: undefined,
+  })
+
+  const clearedTextarea = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'textarea' && n.props.id === 'zr-wizard-remoteWorkspaceRoots',
+  )[0]
+  clearedTextarea.props.onChange({ currentTarget: { value: '' } })
+  await host.settle()
+  const clearedRef = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'textarea' && n.props.id === 'zr-wizard-remoteWorkspaceRoots',
+  )[0]
+  clearedRef.props.onBlur()
+  await host.settle()
+  assert.deepEqual(savedOps[1], {
+    fields: {},
+    options: { unset: ['remoteWorkspaceRoots'] },
+  })
+
+  const wsManageSwitch = host.collectNodes(
+    host.getTree(),
+    (n) => n.props?.label === 'settings.fieldAllowRemoteWorkspaceManage' && typeof n.props?.onChange === 'function',
+  )[0]
+  assert.ok(wsManageSwitch, 'allowRemoteWorkspaceManage switch renders in advanced modal')
+  assert.equal(wsManageSwitch.props.checked, true)
+  wsManageSwitch.props.onChange(false)
+  await host.settle()
+  assert.deepEqual(savedOps[2], {
+    fields: { allowRemoteWorkspaceManage: false },
+    options: undefined,
+  })
+
+  const disabledTextarea = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'textarea' && n.props.id === 'zr-wizard-remoteWorkspaceRoots',
+  )[0]
+  assert.equal(disabledTextarea.props.disabled, true, 'turning off allowRemoteWorkspaceManage disables roots textarea')
+
+  host.dispose()
+})

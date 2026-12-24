@@ -55,6 +55,11 @@ export const SETTINGS_CSS = `
   gap: 6px;
   padding: 12px 0;
 }
+[data-zen-remote="settings"] .zr-settings-field-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
 [data-zen-remote="settings"] .zr-settings-field + .zr-settings-field {
   border-top: 1px solid var(--dsw-alias-border-l2);
 }
@@ -110,7 +115,8 @@ export const SETTINGS_CSS = `
   color: var(--dsw-alias-label-primary);
 }
 [data-zen-remote="settings"] input.zr-settings-input,
-[data-zen-remote="settings"] select.zr-settings-input {
+[data-zen-remote="settings"] select.zr-settings-input,
+[data-zen-remote="settings"] textarea.zr-settings-input {
   height: 34px;
   border-radius: 8px;
   border: 1px solid var(--dsw-alias-border-l2);
@@ -118,6 +124,17 @@ export const SETTINGS_CSS = `
   color: var(--dsw-alias-label-primary);
   font-size: 13px;
   padding: 0 10px;
+}
+[data-zen-remote="settings"] textarea.zr-settings-input.zr-settings-textarea {
+  height: auto;
+  min-height: 68px;
+  padding: 8px 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.45;
+  resize: vertical;
+  box-sizing: border-box;
+  width: 100%;
 }
 [data-zen-remote="settings"] select.zr-settings-input {
   max-width: 260px;

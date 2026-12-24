@@ -67,6 +67,7 @@ import {
   shouldReloadAfterClientActivation,
   shouldShowPeerVersionPrompt,
   shouldShowRemoteEnvironments,
+  workspaceRootsField,
   type GatewayHostedStatus,
   type HostedPwaGuidance,
   type PeerStatusView,
@@ -151,9 +152,12 @@ type StartFailureKey = 'wizard.startFailedProbe' | 'wizard.startFailedRuntime' |
 
 const IDLE_HOURS_FIELD_SPEC = hoursField('idleHours', IDLE_HOURS_MAX)
 const PUSH_DEBOUNCE_FIELD_SPEC = intField('pushDebounceMs', 0, Number.MAX_SAFE_INTEGER)
+const WORKSPACE_ROOTS_FIELD_SPEC = workspaceRootsField('remoteWorkspaceRoots')
 const PUSH_LANG_OPTIONS = ['auto', 'zh', 'en'] as const
 
 const isBooleanValue = (value: unknown): value is boolean => typeof value === 'boolean'
+const isValidWorkspaceRootsValue = (value: unknown): value is string[] | string =>
+  (Array.isArray(value) && value.every((item) => typeof item === 'string')) || typeof value === 'string'
 const isValidIdleHours = (value: unknown): value is number =>
   typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= IDLE_HOURS_MAX
 const isValidDebounceMs = (value: unknown): value is number =>
@@ -377,6 +381,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [autoShare, setAutoShare] = useState(true)
   const [allowRemoteEnvironments, setAllowRemoteEnvironments] = useState(false)
   const [allowRemoteEnvsBusy, setAllowRemoteEnvsBusy] = useState(false)
+  const [allowRemoteWorkspaceManage, setAllowRemoteWorkspaceManage] = useState(true)
   const [showRemoteEnvironments, setShowRemoteEnvironments] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
   const [formErrorSeq, setFormErrorSeq] = useState(0)
@@ -552,6 +557,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [idleHoursInvalid, setIdleHoursInvalid] = useState(false)
   const [pushDebounceDraft, setPushDebounceDraft] = useState('15000')
   const [pushDebounceInvalid, setPushDebounceInvalid] = useState(false)
+  const [workspaceRootsDraft, setWorkspaceRootsDraft] = useState('')
+  const [workspaceRootsInvalid, setWorkspaceRootsInvalid] = useState(false)
   // The role-keep flag. The phone-PWA flows run under
   // wizardRole 'host' — when the user entered them from a PEER surface the
   // channel saves must write `role: 'peer'` (targetHostSaveRole), or the
@@ -624,6 +631,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     const rowName = typeof config.rowValue('serverName') === 'string' ? (config.rowValue('serverName') as string) : ''
     const rowAutoShare = config.rowValue('autoShareNewSessions')
     const rowAllowRemoteEnvs = config.rowValue('allowRemoteEnvironments')
+    const rowAllowRemoteWsManage = config.rowValue('allowRemoteWorkspaceManage')
     const rowClientUrl = typeof config.rowValue('serverUrl') === 'string' ? (config.rowValue('serverUrl') as string) : ''
     if (rowName !== '') {
       setHostName(rowName)
@@ -631,6 +639,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     }
     if (typeof rowAutoShare === 'boolean') setAutoShare(rowAutoShare)
     if (typeof rowAllowRemoteEnvs === 'boolean') setAllowRemoteEnvironments(rowAllowRemoteEnvs)
+    if (typeof rowAllowRemoteWsManage === 'boolean') setAllowRemoteWorkspaceManage(rowAllowRemoteWsManage)
     if (rowClientUrl !== '') setClientServerUrl(rowClientUrl)
     if (effectiveClient) {
       setWizardRole('client')
@@ -646,6 +655,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     if (roleSnapshot.scopeStatus === 'loading' || modalOpen || allowRemoteEnvsBusy) return
     const rowAllowRemoteEnvs = config.rowValue('allowRemoteEnvironments')
     if (typeof rowAllowRemoteEnvs === 'boolean') setAllowRemoteEnvironments(rowAllowRemoteEnvs)
+    const rowAllowRemoteWsManage = config.rowValue('allowRemoteWorkspaceManage')
+    if (typeof rowAllowRemoteWsManage === 'boolean') setAllowRemoteWorkspaceManage(rowAllowRemoteWsManage)
   }, [roleSnapshot, modalOpen, allowRemoteEnvsBusy, config])
 
   const clientTicketRef = useRef(0)
@@ -1421,6 +1432,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         await props.saveRowFields({
           role: targetHostSaveRole(keepPeerRole),
           autoShareNewSessions: autoShare,
+          allowRemoteWorkspaceManage,
           ...(showRemoteEnvironments ? { allowRemoteEnvironments } : {}),
           ...(hostName.trim() !== '' ? { serverName: hostName.trim() } : {}),
         })
@@ -1469,6 +1481,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         const baseFields: Record<string, unknown> = {
           role: targetHostSaveRole(keepPeerRole),
           autoShareNewSessions: autoShare,
+          allowRemoteWorkspaceManage,
           ...(showRemoteEnvironments ? { allowRemoteEnvironments } : {}),
           ...(hostName.trim() !== '' ? { serverName: hostName.trim() } : {}),
         }
@@ -2313,6 +2326,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const telemetryEnabledState = readModalField('telemetryEnabled', isBooleanValue, true)
   const idleHoursState = readModalField('idleHours', isValidIdleHours, 48)
   const autoShareModalState = readModalField('autoShareNewSessions', isBooleanValue, false)
+  const allowRemoteWorkspaceManageModalState = readModalField('allowRemoteWorkspaceManage', isBooleanValue, true)
+  const workspaceRootsState = readModalField('remoteWorkspaceRoots', isValidWorkspaceRootsValue, [] as string[])
+  const workspaceRootsText = WORKSPACE_ROOTS_FIELD_SPEC.format(workspaceRootsState.value)
   const pushEnabledState = readModalField('pushEnabled', isBooleanValue, true)
   const pushSessionNameState = readModalField('pushSessionName', isBooleanValue, false)
   const pushSummaryState = readModalField('pushSummary', isBooleanValue, false)
@@ -2325,6 +2341,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const prevAdvModalOpenRef = useRef(false)
   const lastSyncedIdleRef = useRef(48)
   const lastSyncedDebounceRef = useRef(15000)
+  const lastSyncedRootsRef = useRef('')
   useEffect(() => {
     if (!advancedModalOpen) {
       if (prevAdvModalOpenRef.current) {
@@ -2332,6 +2349,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         setAdvOverrides({})
         setIdleHoursInvalid(false)
         setPushDebounceInvalid(false)
+        setWorkspaceRootsInvalid(false)
         setTelemetryModalSaveError(null)
       }
       return
@@ -2351,12 +2369,18 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       setPushDebounceDraft(String(pushDebounceState.value))
       setPushDebounceInvalid(false)
     }
-  }, [advancedModalOpen, idleHoursState.value, pushDebounceState.value, refreshTelemetryPreview])
+    if (justOpened || lastSyncedRootsRef.current !== workspaceRootsText) {
+      lastSyncedRootsRef.current = workspaceRootsText
+      setWorkspaceRootsDraft(workspaceRootsText)
+      setWorkspaceRootsInvalid(false)
+    }
+  }, [advancedModalOpen, idleHoursState.value, pushDebounceState.value, workspaceRootsText, refreshTelemetryPreview])
 
   const saveModalBoolean = async (
     field:
       | 'hideInactiveRemoteWorkspaces'
       | 'autoShareNewSessions'
+      | 'allowRemoteWorkspaceManage'
       | 'pushEnabled'
       | 'pushSessionName'
       | 'pushSummary'
@@ -2473,8 +2497,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       return
     }
     const prevAutoShare = autoShare
+    const prevAllowRemoteWsManage = allowRemoteWorkspaceManage
     setAdvOverrides((prev) => ({ ...prev, [field]: next }))
     if (field === 'autoShareNewSessions') setAutoShare(next)
+    if (field === 'allowRemoteWorkspaceManage') setAllowRemoteWorkspaceManage(next)
     setAdvBusyField(field)
     try {
       await props.saveRowFields({ [field]: next })
@@ -2485,6 +2511,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       if (!effectiveClient) await loadHostStatus()
     } catch {
       if (field === 'autoShareNewSessions') setAutoShare(prevAutoShare)
+      if (field === 'allowRemoteWorkspaceManage') setAllowRemoteWorkspaceManage(prevAllowRemoteWsManage)
       setAdvOverrides((prev) => {
         const copy = { ...prev }
         if (hadOverride) copy[field] = prevOverride
@@ -2579,8 +2606,56 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     )
   }
 
+  const commitWorkspaceRootsField = async (rawText: string): Promise<void> => {
+    if (disabled || advBusyField !== null) return
+    if (adminFields?.remoteWorkspaceRoots?.locked === true) return
+    const parsed = WORKSPACE_ROOTS_FIELD_SPEC.parse(rawText)
+    if (parsed === undefined) {
+      setWorkspaceRootsInvalid(true)
+      return
+    }
+    setWorkspaceRootsInvalid(false)
+    const nextText = parsed.kind === 'clear' ? '' : WORKSPACE_ROOTS_FIELD_SPEC.format(parsed.value)
+    if (nextText === workspaceRootsText) {
+      setWorkspaceRootsDraft(workspaceRootsText)
+      return
+    }
+    const hadOverride = Object.hasOwn(advOverrides, 'remoteWorkspaceRoots')
+    const prevOverride = advOverrides.remoteWorkspaceRoots
+    setAdvBusyField('remoteWorkspaceRoots')
+    try {
+      if (parsed.kind === 'clear') {
+        setAdvOverrides((prev) => {
+          const copy = { ...prev }
+          delete copy.remoteWorkspaceRoots
+          return copy
+        })
+        await props.saveRowFields({}, { unset: ['remoteWorkspaceRoots'] })
+        setWorkspaceRootsDraft('')
+        lastSyncedRootsRef.current = ''
+      } else {
+        const nextRoots = parsed.value as string[]
+        setAdvOverrides((prev) => ({ ...prev, remoteWorkspaceRoots: nextRoots }))
+        setWorkspaceRootsDraft(nextText)
+        lastSyncedRootsRef.current = nextText
+        await props.saveRowFields({ remoteWorkspaceRoots: nextRoots })
+      }
+      if (!effectiveClient) await loadHostStatus()
+    } catch {
+      setAdvOverrides((prev) => {
+        const copy = { ...prev }
+        if (hadOverride) copy.remoteWorkspaceRoots = prevOverride
+        else delete copy.remoteWorkspaceRoots
+        return copy
+      })
+    } finally {
+      setAdvBusyField(null)
+    }
+  }
+
   const idleHoursDirty = idleHoursDraft !== String(idleHoursState.value) && !idleHoursInvalid
   const pushDebounceDirty = pushDebounceDraft !== String(pushDebounceState.value) && !pushDebounceInvalid
+  const workspaceRootsDirty = workspaceRootsDraft !== workspaceRootsText && !workspaceRootsInvalid
 
   // Opening Advanced options supersedes any lingering hosted ticket dialog so
   // the old ticket never paints under the newer modal.
@@ -3940,6 +4015,17 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           />
                           <span>{t('wizard.autoShare')}</span>
                         </label>
+
+                        <label className="zr-wizard-checkRow">
+                          <input
+                            type="checkbox"
+                            checked={allowRemoteWorkspaceManage}
+                            disabled={disabled}
+                            onChange={(event) => setAllowRemoteWorkspaceManage(event.target.checked)}
+                          />
+                          <span>{t('wizard.allowRemoteWorkspaceManage')}</span>
+                        </label>
+                        <p className="zr-wizard-hint">{t('wizard.allowRemoteWorkspaceManageHint')}</p>
 
                         {showRemoteEnvironments && (
                           <>
@@ -5472,6 +5558,73 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           {modalFieldMeta('allowRemoteEnvironments')}
                         </div>
                       )}
+
+                      <div className="zr-wizard-advItem" data-disabled={allowRemoteWorkspaceManageModalState.locked ? 'true' : undefined}>
+                        <div className="zr-wizard-advSwitchRow">
+                          <div className="zr-wizard-bridgeMeta">
+                            <span className="zr-wizard-lightName">{t('settings.fieldAllowRemoteWorkspaceManage')}</span>
+                            <span className="zr-wizard-hint">{t('settings.fieldAllowRemoteWorkspaceManageHint')}</span>
+                          </div>
+                          <Switch
+                            checked={allowRemoteWorkspaceManageModalState.value}
+                            disabled={disabled || allowRemoteWorkspaceManageModalState.locked || advBusyField !== null}
+                            label={t('settings.fieldAllowRemoteWorkspaceManage')}
+                            onChange={(next) => { void saveModalBoolean('allowRemoteWorkspaceManage', next) }}
+                          />
+                        </div>
+                        {modalFieldMeta('allowRemoteWorkspaceManage')}
+                      </div>
+
+                      <div
+                        className="zr-wizard-advItem"
+                        data-disabled={workspaceRootsState.locked || !allowRemoteWorkspaceManageModalState.value ? 'true' : undefined}
+                      >
+                        <FormField
+                          id="zr-wizard-remoteWorkspaceRoots"
+                          className="zr-wizard-bridgeMeta"
+                          label={t('settings.fieldRemoteWorkspaceRoots')}
+                          labelClassName="zr-wizard-lightName"
+                          hint={t('settings.fieldRemoteWorkspaceRootsHint')}
+                          hintClassName="zr-wizard-hint"
+                          hintAs="span"
+                          error={workspaceRootsInvalid ? t('settings.invalidWorkspaceRoots') : undefined}
+                          errorClassName="zr-wizard-advError"
+                          invalid={workspaceRootsInvalid}
+                        >
+                          {(fieldProps) => (
+                            <div className="zr-wizard-advControlRow">
+                              <textarea
+                                {...fieldProps}
+                                className="zr-wizard-input zr-wizard-textarea"
+                                rows={3}
+                                aria-label={t('settings.fieldRemoteWorkspaceRoots')}
+                                placeholder={t('settings.remoteWorkspaceRootsPlaceholder')}
+                                data-invalid={workspaceRootsInvalid ? 'true' : undefined}
+                                disabled={disabled || workspaceRootsState.locked || !allowRemoteWorkspaceManageModalState.value || advBusyField === 'remoteWorkspaceRoots'}
+                                value={workspaceRootsDraft}
+                                onChange={(event) => {
+                                  const nextText = event.currentTarget.value
+                                  setWorkspaceRootsDraft(nextText)
+                                  setWorkspaceRootsInvalid(WORKSPACE_ROOTS_FIELD_SPEC.parse(nextText) === undefined)
+                                }}
+                                onBlur={() => { void commitWorkspaceRootsField(workspaceRootsDraft) }}
+                              />
+                              {workspaceRootsDirty ? (
+                                <button
+                                  type="button"
+                                  className="zr-wizard-btn"
+                                  disabled={disabled || workspaceRootsState.locked || !allowRemoteWorkspaceManageModalState.value || advBusyField !== null}
+                                  onMouseDown={(event) => event.preventDefault()}
+                                  onClick={() => { void commitWorkspaceRootsField(workspaceRootsDraft) }}
+                                >
+                                  {advBusyField === 'remoteWorkspaceRoots' ? t('settings.saving') : t('settings.save')}
+                                </button>
+                              ) : null}
+                            </div>
+                          )}
+                        </FormField>
+                        {modalFieldMeta('remoteWorkspaceRoots')}
+                      </div>
 
                       {effectivePeer && overviewReadyUrl !== null ? (
                         <div className="zr-wizard-advItem">

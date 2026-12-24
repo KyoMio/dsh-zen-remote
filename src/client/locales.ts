@@ -213,6 +213,12 @@ export const zh = {
   'settings.fieldAllowRemoteEnvironments': '允许远端使用本地的远程环境',
   'settings.fieldAllowRemoteEnvironmentsHint': '默认关闭。开启后，已配对的桌面客户端可在共享会话中查看并切换本机配置的远程执行环境（如 SSH 主机）并浏览其目录。',
   'settings.remoteEnvsMinVersionBadge': 'DSH 0.2.3-alpha.4+',
+  'settings.fieldAllowRemoteWorkspaceManage': '允许远程管理工作区与浏览目录',
+  'settings.fieldAllowRemoteWorkspaceManageHint': '默认开启。关闭后，手机 PWA 与已配对桌面端将无法在本机浏览目录或新建、编辑、删除工作区。实时生效，无需重启。',
+  'settings.fieldRemoteWorkspaceRoots': '允许的目录根目录',
+  'settings.fieldRemoteWorkspaceRootsHint': '每行填写一个绝对路径（也支持逗号或分号分隔）。留空表示允许当前系统账号可读的所有目录；填写后仅允许访问这些目录及其子目录。实时生效。',
+  'settings.remoteWorkspaceRootsPlaceholder': '例如：\n/Users/alice/projects\nC:\\work',
+  'settings.invalidWorkspaceRoots': '每项都必须是有效的绝对路径（不支持相对路径、~ 或设备路径）',
   'settings.fieldHideInactiveRemoteWorkspaces': '侧栏隐藏无活跃会话的远程工作区',
   'settings.fieldHideInactiveRemoteWorkspacesHint': '开启后，没有活跃共享会话的远程工作区不在侧栏显示，但新建会话选择工作区时仍可看到。',
   'settings.invalidName': '名称需要 1–40 个字符',
@@ -415,6 +421,8 @@ export const zh = {
   'wizard.autoShare': '新建会话自动共享给已配对的桌面客户端',
   'wizard.allowRemoteEnvironments': '允许已配对桌面端在共享会话中使用本机配置的远程环境（默认关闭）',
   'wizard.allowRemoteEnvironmentsHint': '开启后，远端可查看本机已注册的远程执行环境（如 SSH）并浏览目录；关闭时远端请求将被拒绝。',
+  'wizard.allowRemoteWorkspaceManage': '允许远程管理工作区与浏览目录（默认开启）',
+  'wizard.allowRemoteWorkspaceManageHint': '允许手机 PWA 与已配对桌面端在本机浏览目录并新建、编辑或删除工作区；关闭后立即生效，无需重启。',
   'wizard.advancedOptions': '高级选项',
   'wizard.advancedModal.title': '高级选项',
   'wizard.advancedModal.subtitle': '分组管理本机的界面显示、远程共享、推送通知与插件桥',
@@ -1026,6 +1034,9 @@ export const zh = {
   'wsManage.dirEnterFolder': '进入 {name}',
   'wsManage.dirOpen': '打开',
   'wsManage.genericError': '操作失败，请稍后重试。',
+  'wsManage.localHostLabel': '本机',
+  'wsManage.newWorkspaceShort': '新建工作区',
+  'wsManage.manageWorkspaceAria': '管理工作区 {name}',
 } as const
 
 /** English dictionary, key-identical to the Chinese source of truth. */
@@ -1240,6 +1251,12 @@ export const en: Record<MobileNavKey, string> = {
   'settings.fieldAllowRemoteEnvironments': 'Allow remote use of local remote environments',
   'settings.fieldAllowRemoteEnvironmentsHint': 'Off by default. When enabled, paired desktop clients can inspect, browse directories of, and switch to remote execution environments (such as SSH hosts) configured on this machine inside shared sessions.',
   'settings.remoteEnvsMinVersionBadge': 'DSH 0.2.3-alpha.4+',
+  'settings.fieldAllowRemoteWorkspaceManage': 'Allow remote workspace management & folder browsing',
+  'settings.fieldAllowRemoteWorkspaceManageHint': 'On by default. When off, phones/PWAs and paired desktop clients cannot browse folders or create, edit, or delete workspaces on this machine. Applies live without restart.',
+  'settings.fieldRemoteWorkspaceRoots': 'Allowed workspace root directories',
+  'settings.fieldRemoteWorkspaceRootsHint': 'One absolute path per line (commas or semicolons also accepted). Leave empty to allow every directory readable by this account; when set, only these roots and their subdirectories are accessible. Applies live.',
+  'settings.remoteWorkspaceRootsPlaceholder': 'Example:\n/Users/alice/projects\nC:\\work',
+  'settings.invalidWorkspaceRoots': 'Each entry must be a valid absolute path (relative, ~, and device paths are not allowed)',
   'settings.fieldHideInactiveRemoteWorkspaces': 'Hide empty remote workspaces in sidebar',
   'settings.fieldHideInactiveRemoteWorkspacesHint': 'When enabled, remote workspaces without active shared sessions are hidden from the sidebar, while remaining selectable when creating a new session.',
   'settings.invalidName': 'Enter 1–40 characters',
@@ -1440,6 +1457,8 @@ export const en: Record<MobileNavKey, string> = {
   'wizard.autoShare': 'Automatically share new sessions with paired desktop clients',
   'wizard.allowRemoteEnvironments': 'Allow paired desktop clients to use remote environments configured on this machine (off by default)',
   'wizard.allowRemoteEnvironmentsHint': 'When enabled, paired clients can list and browse this machine\u2019s configured remote execution environments (such as SSH) inside shared sessions.',
+  'wizard.allowRemoteWorkspaceManage': 'Allow remote workspace management & folder browsing (on by default)',
+  'wizard.allowRemoteWorkspaceManageHint': 'Lets phones/PWAs and paired desktop clients browse directories and create, edit, or delete workspaces on this machine. Applies live without restart.',
   'wizard.advancedOptions': 'Advanced options',
   'wizard.advancedModal.title': 'Advanced options',
   'wizard.advancedModal.subtitle': 'Configure display, remote sharing, push notifications, and plugin bridges on this machine',
@@ -2051,6 +2070,9 @@ export const en: Record<MobileNavKey, string> = {
   'wsManage.dirEnterFolder': 'Open {name}',
   'wsManage.dirOpen': 'Open',
   'wsManage.genericError': 'Action failed. Please try again.',
+  'wsManage.localHostLabel': 'This machine',
+  'wsManage.newWorkspaceShort': 'New workspace',
+  'wsManage.manageWorkspaceAria': 'Manage workspace {name}',
 }
 
 /** Key domain of the `mobileNav` namespace (zh is the source of truth). */

@@ -1864,3 +1864,265 @@ test('MF-11 & MF-12: fsList/fsMkdir wrap network errors with rpcError while pres
   assert.ok(locales.zh['wsManage.foldersReadOnlyNotice'].length > 0)
   assert.ok(locales.en['wsManage.foldersReadOnlyNotice'].length > 0)
 })
+
+test('Unit 5: createLocalTypertDirectoryApi sends Typert envelopes, extracts { path }, preserves AbortError, and wraps network errors', async () => {
+  const wsManage = createTsLoader()('client-data/workspace-manage.ts')
+  const calls = []
+  const listing = {
+    path: '/Users/alice/projects',
+    home: '/Users/alice',
+    crumbs: [{ name: 'alice', path: '/Users/alice', hidden: false }],
+    entries: [{ name: 'app', path: '/Users/alice/projects/app', hidden: false }],
+    truncated: false,
+  }
+  const okApi = wsManage.createLocalTypertDirectoryApi(async (url, init) => {
+    const body = JSON.parse(init.body)
+    calls.push({ url, body, cache: init.cache })
+    if (url === '/api/directoryPicker/list') {
+      return {
+        status: 200,
+        ok: true,
+        async json() { return { type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: listing } } },
+      }
+    }
+    return {
+      status: 200,
+      ok: true,
+      async json() { return { type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: { path: '/Users/alice/projects/new' } } } },
+    }
+  })
+
+  assert.deepEqual(await okApi.fsList('/Users/alice/projects'), listing)
+  assert.equal(calls[0].url, '/api/directoryPicker/list')
+  assert.equal(calls[0].cache, 'no-store')
+  assert.equal(calls[0].body.type, 'client-request')
+  assert.deepEqual(calls[0].body.payload.args, { path: '/Users/alice/projects' })
+
+  assert.equal(await okApi.fsMkdir('/Users/alice/projects', 'new'), '/Users/alice/projects/new')
+  assert.equal(calls[1].url, '/api/directoryPicker/createDirectory')
+  assert.deepEqual(calls[1].body.payload.args, { path: '/Users/alice/projects', name: 'new' })
+
+  const rpcErrApi = wsManage.createLocalTypertDirectoryApi(async () => ({
+    status: 200,
+    ok: true,
+    async json() {
+      return {
+        type: 'server-response',
+        rpcId: 'x',
+        result: { ok: false, error: { code: 'directory-picker/unreadable', message: 'denied' } },
+      }
+    },
+  }))
+  await assert.rejects(
+    () => rpcErrApi.fsList('/secret'),
+    (err) => err.rpcError?.code === 'directory-picker/unreadable' && err.rpcError?.message === 'denied',
+  )
+
+  const abortErr = Object.assign(new Error('aborted'), { name: 'AbortError' })
+  const abortApi = wsManage.createLocalTypertDirectoryApi(async () => { throw abortErr })
+  await assert.rejects(() => abortApi.fsList('/tmp'), (err) => err === abortErr)
+  await assert.rejects(() => abortApi.fsMkdir('/tmp', 'a'), (err) => err === abortErr)
+
+  const netErrApi = wsManage.createLocalTypertDirectoryApi(async () => { throw new TypeError('offline') })
+  await assert.rejects(
+    () => netErrApi.fsList('/tmp'),
+    (err) => err.rpcError?.code === 'network-error' && err.rpcError?.message === 'offline',
+  )
+  await assert.rejects(
+    () => netErrApi.fsMkdir('/tmp', 'a'),
+    (err) => err.rpcError?.code === 'network-error' && err.rpcError?.message === 'offline',
+  )
+})
+
+test('Unit 5: createLocalWorkspaceApi covers create/rename-warn, checkResources, two-phase edit, and active-session delete refusal', async () => {
+  const wsManage = createTsLoader()('client-data/workspace-manage.ts')
+  let unavailableSet = new Set(['/gone'])
+  const calls = []
+  const localApi = wsManage.createLocalWorkspaceApi({
+    async create(input) {
+      calls.push(['create', input])
+      return { workspaceId: 'ws-local-1', title: 'proj', path: input.path, defaultEnvironmentId: 'env-1' }
+    },
+    async rename(id, title) {
+      calls.push(['rename', id, title])
+      if (title === 'fail-rename') throw Object.assign(new Error('rename blocked'), { rpcError: { code: 'bad', message: 'rename blocked' } })
+    },
+    async checkResources(resources) {
+      calls.push(['checkResources', resources])
+    },
+    unavailableDirectories: { getSnapshot: () => unavailableSet },
+    async updateEnvironment(envId, resources) {
+      calls.push(['updateEnvironment', envId, resources])
+      throw Object.assign(new Error('invalid dir'), {
+        rpcError: { code: 'workspace/environment-resources-invalid', message: 'invalid dir', details: { invalidPaths: ['/bad'] } },
+      })
+    },
+    async delete(id) {
+      calls.push(['delete', id])
+      throw Object.assign(new Error('active'), {
+        rpcError: { code: 'workspace/sessions-active', message: 'busy', details: { activeSessions: [{ id: 's1', title: 'Run' }] } },
+      })
+    },
+  }, async () => ({ status: 500, ok: false, async json() { return {} } }))
+
+  const created = await localApi.workspaceCreate({ path: '/work/proj', title: 'fail-rename' })
+  assert.equal(created.ok, true)
+  assert.equal(created.renameError, 'rename blocked')
+
+  const checked = await localApi.workspaceCheckResources([{ kind: 'dir', path: '/ok' }, { kind: 'dir', path: '/gone' }])
+  assert.deepEqual(checked, { ok: true, unavailable: ['/gone'] })
+
+  const edited = await localApi.workspaceEdit({
+    workspaceId: 'ws-local-1',
+    defaultEnvironmentId: 'env-1',
+    title: 'New Name',
+    resources: [{ kind: 'dir', path: '/bad' }],
+  })
+  assert.equal(edited.ok, false)
+  assert.equal(edited.renamed, true)
+  assert.equal(edited.foldersUpdated, false)
+  assert.deepEqual(edited.error.invalidPaths, ['/bad'])
+
+  const deleted = await localApi.workspaceDelete('ws-local-1')
+  assert.equal(deleted.ok, false)
+  assert.equal(deleted.error.code, 'workspace/sessions-active')
+  assert.deepEqual(deleted.error.activeSessions, [{ id: 's1', title: 'Run' }])
+})
+
+test('Unit 5: RemoteWorkspaceModals supports local PWA target, live workspaceManage drop locking, Edit->Delete switch, and allowLocal host picker', async (t) => {
+  const prevWindow = globalThis.window
+  const fakeWindow = createFakeWindow()
+  globalThis.window = fakeWindow
+  t.after(() => { globalThis.window = prevWindow })
+
+  const reactHarness = createReactHarness()
+  const loadTs = createTsLoader({
+    react: reactHarness.fakeReact,
+    'react/jsx-runtime': reactHarness.fakeJsxRuntime,
+  })
+  const locales = loadTs('client/locales.ts')
+  const modalsMod = loadTs('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const wsManage = loadTs('client-data/workspace-manage.ts')
+
+  const statusStore = createFakeStatusStore({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: '',
+      closed: {},
+      bridgedPlugins: [],
+      workspaceManage: true,
+      hostHome: '/Users/alice',
+      servers: {
+        s1: { state: 'online', versionMismatch: false, serverName: 'Studio', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+      },
+      hasServersMap: true,
+      asOf: 1,
+    },
+  })
+
+  const localCalls = []
+  let deleteResolve
+  const localApi = {
+    canEditFolders: true,
+    async fsList() { return { path: '/Users/alice/app', home: '/Users/alice', crumbs: [], entries: [], truncated: false } },
+    async fsMkdir() { return '/Users/alice/app/sub' },
+    async workspaceCreate(input) {
+      localCalls.push(['create', input])
+      return { ok: true, created: true, workspace: { workspaceId: 'ws-local-1' }, virtualSessionId: null }
+    },
+    async workspaceCheckResources() { return { ok: true, unavailable: [] } },
+    async workspaceEdit(input) {
+      localCalls.push(['edit', input])
+      return { ok: true, renamed: true, foldersUpdated: false }
+    },
+    workspaceDelete(id, signal) {
+      localCalls.push(['delete', id, signal])
+      return new Promise((resolve) => { deleteResolve = resolve })
+    },
+  }
+
+  const workspaces = [{ workspaceId: 'ws-local-1', title: 'Local App', path: '/Users/alice/app', defaultEnvironmentId: 'env-1' }]
+  const environments = [{ environmentId: 'env-1', resources: [{ kind: 'dir', path: '/Users/alice/app' }] }]
+  const tr = (key, params) => {
+    let text = locales.en[key] ?? key
+    if (params) {
+      for (const [k, v] of Object.entries(params)) text = text.replaceAll(`{${k}}`, String(v))
+    }
+    return text
+  }
+
+  const renderTree = (props) => reactHarness.settle('m', () => modalsMod.RemoteWorkspaceModals(props), 5)
+
+  // 1. allowLocal with online remote server shows host select including __local__.
+  const createTree = renderTree({
+    useWorkspaces: (sel) => sel({ items: workspaces }),
+    useEnvironments: (sel) => sel(environments),
+    openSession() {},
+    statusStore,
+    localApi,
+    viaGateway: false,
+    t: tr,
+    initialRequest: { mode: 'create', allowLocal: true },
+  })
+  const hostSelect = findNodes(createTree, (n) => n.type === 'select')[0]
+  assert.ok(hostSelect, 'host selector renders when allowLocal and remote servers exist')
+  const optionValues = findNodes(hostSelect, (n) => n.type === 'option').map((n) => n.props.value)
+  assert.deepEqual(optionValues, [wsManage.LOCAL_HOST_SENTINEL, 's1'])
+
+  // 2. Local Edit modal has Edit->Delete switch button that transitions cleanly to local Delete mode.
+  reactHarness.unmount('m')
+  const editTree = renderTree({
+    useWorkspaces: (sel) => sel({ items: workspaces }),
+    useEnvironments: (sel) => sel(environments),
+    openSession() {},
+    statusStore,
+    localApi,
+    viaGateway: true,
+    t: tr,
+    initialRequest: { mode: 'edit', target: 'local', workspaceId: 'ws-local-1' },
+  })
+  const switchDeleteBtn = findNodes(editTree, (n) => n.props?.['data-zen-remote'] === 'ws-manage-switch-delete')[0]
+  assert.ok(switchDeleteBtn, 'Edit modal exposes secondary Delete switch button')
+  assert.equal(switchDeleteBtn.props.disabled, false)
+  switchDeleteBtn.props.onClick()
+  const deleteTree = renderTree({
+    useWorkspaces: (sel) => sel({ items: workspaces }),
+    useEnvironments: (sel) => sel(environments),
+    openSession() {},
+    statusStore,
+    localApi,
+    viaGateway: true,
+    t: tr,
+    initialRequest: { mode: 'edit', target: 'local', workspaceId: 'ws-local-1' },
+  })
+  const modal = findNodes(deleteTree, (n) => n.props?.dialogProps?.['data-zen-remote'] === 'ws-manage-modal')[0]
+  assert.equal(modal.props.dialogProps['data-mode'], 'delete')
+
+  // 3. Live capability drop on viaGateway aborts in-flight delete and locks controls (I-REV-5).
+  const confirmDeleteBtn = findNodes(deleteTree, (n) => n.type === 'button' && n.props?.['data-variant'] === 'danger')[0]
+  confirmDeleteBtn.props.onClick()
+  const signal = localCalls[0][2]
+  assert.equal(signal.aborted, false)
+
+  statusStore.setSnapshot({
+    ready: true,
+    view: { ...statusStore.getSnapshot().view, workspaceManage: false },
+  })
+  const droppedTree = renderTree({
+    useWorkspaces: (sel) => sel({ items: workspaces }),
+    useEnvironments: (sel) => sel(environments),
+    openSession() {},
+    statusStore,
+    localApi,
+    viaGateway: true,
+    t: tr,
+    initialRequest: { mode: 'edit', target: 'local', workspaceId: 'ws-local-1' },
+  })
+  assert.equal(signal.aborted, true, 'live workspaceManage=false aborts in-flight local request')
+  const lockedBtn = findNodes(droppedTree, (n) => n.type === 'button' && n.props?.['data-variant'] === 'danger')[0]
+  assert.equal(lockedBtn.props.disabled, true)
+  deleteResolve?.({ ok: true, deleted: true })
+  reactHarness.unmount('m')
+})

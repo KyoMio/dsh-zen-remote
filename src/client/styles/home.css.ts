@@ -632,10 +632,76 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
       animation: none !important;
     }
   }
+  [data-mobile-nav="home-sheet-head"] {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-right: 4px;
+  }
   [data-mobile-nav="home-sheet-title"] {
     padding: 10px 12px 6px;
     color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
     font-size: 13px;
+    min-width: 0;
+  }
+  [data-mobile-nav="ws-create-btn"] {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: 0 0 auto;
+    min-height: 44px;
+    padding: 0 12px;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--dsw-alias-state-business-primary, var(--zr-accent, #2f55c6));
+    font-family: inherit;
+    font-size: 13.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+  [data-mobile-nav="ws-create-btn"]:active {
+    background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06));
+  }
+  [data-mobile-nav="home-sheet-row"] {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+  }
+  [data-mobile-nav="home-sheet-row"] [data-mobile-nav="home-sheet-item"] {
+    flex: 1 1 auto;
+    min-width: 0;
+    width: auto;
+  }
+  [data-mobile-nav="ws-row-manage"] {
+    flex: 0 0 44px;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+  [data-mobile-nav="ws-row-manage"]:active {
+    background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06));
+  }
+  [data-mobile-nav="ws-create-btn"]:focus-visible,
+  [data-mobile-nav="ws-row-manage"]:focus-visible {
+    outline: 2px solid var(--zr-focus-ring, #2f55c6);
+    outline-offset: 2px;
   }
   [data-mobile-nav="home-sheet-item"] {
     display: flex;

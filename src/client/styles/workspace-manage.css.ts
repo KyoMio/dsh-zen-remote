@@ -382,6 +382,15 @@ html[data-ds-theme-source="light"] [data-zen-remote="compact-dir-browser"] {
   background: var(--zr-ws-danger-hover, #9f2c2c);
   color: #ffffff;
 }
+[data-zen-remote="ws-manage-modal"] .zr-ws-btn[data-variant="danger-text"] {
+  margin-right: auto;
+  border-color: transparent;
+  background: transparent;
+  color: var(--zr-ws-danger-text, #b91c1c);
+}
+[data-zen-remote="ws-manage-modal"] .zr-ws-btn[data-variant="danger-text"]:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, var(--zr-ws-hover-bg, rgba(0, 0, 0, 0.05)));
+}
 [data-zen-remote="ws-manage-modal"] .zr-ws-btn:disabled,
 [data-zen-remote="compact-dir-browser"] .zr-dir-btn:disabled {
   opacity: 0.5;
