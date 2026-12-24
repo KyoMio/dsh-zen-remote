@@ -16,6 +16,7 @@ const zlib = require('node:zlib')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { waitFor: waitForCondition } = require('./helpers/wait.cjs')
 const { createRelayHandler, loadServerId, encodeSessionReferenceUri, decodeSessionReferenceUri } = require('../lib/relay-server.js')
 const { decodeBinaryEnvelope, BINARY_ENVELOPE_ENCODING } = require('../lib/invoke-binary.js')
 const { createShareStore } = require('../lib/share-store.js')
@@ -3194,7 +3195,7 @@ test('PR78-R2-M1: gzip-negotiated sessionStatus/follow rechecks accessibility on
     ),
   )
 
-  while (!pushFrame) await new Promise((r) => setTimeout(r, 5))
+  await waitForCondition(() => Boolean(pushFrame), { timeoutMs: 2000, intervalMs: 5, label: 'sessionStatus/follow pushFrame registered' })
 
   const mkState = (sessionId, turn, extra = {}) => ({
     sessionId,
