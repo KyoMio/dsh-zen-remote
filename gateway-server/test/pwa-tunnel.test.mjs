@@ -3031,11 +3031,54 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
       const expectedIceServers = [{ urls: fallbackStuns }, ...iceServers];
 
       // With publicUrl unset & wildcard-only SAN (consoleHost === null), buildPublicStunServers uses publicStunHost
+      // and statusUrl falls back to the device subdomain's absolute publicUrl.
       const assign1 = await fetchAssignment();
       assert.equal(assign1.status, 200);
       assert.equal(assign1.json.data.enabled, true);
       assert.deepEqual(assign1.json.data.stunServers, fallbackStuns);
       assert.deepEqual(assign1.json.data.iceServers, expectedIceServers);
+      assert.ok(
+        assign1.json.data.statusUrl.startsWith(`https://${assign1.json.data.fqdn}`),
+        `expected statusUrl to start with https://${assign1.json.data.fqdn}, got ${assign1.json.data.statusUrl}`,
+      );
+      assert.equal(
+        assign1.json.data.statusUrl,
+        `${assign1.json.data.publicUrl}/api/v1/hosted-pwa/status?routeId=${encodeURIComponent(assign1.json.data.routeId)}`,
+      );
+
+      // Device subdomain serves GET and OPTIONS /api/v1/hosted-pwa/status locally even while desktop is offline.
+      const deviceHost = new URL(assign1.json.data.publicUrl).host;
+      const statusPath = `/api/v1/hosted-pwa/status?routeId=${encodeURIComponent(assign1.json.data.routeId)}`;
+      const subdomainStatusGet = await apiJson(gw.base, 'GET', statusPath, {
+        headers: { host: deviceHost },
+        rejectUnauthorized: false,
+      });
+      assert.equal(subdomainStatusGet.status, 200);
+      assert.equal(subdomainStatusGet.json?.data?.state, 'desktop_offline');
+      assert.equal(subdomainStatusGet.headers['access-control-allow-origin'], '*');
+      assert.equal(subdomainStatusGet.headers['cache-control'], 'no-store');
+
+      const subdomainStatusOptions = await apiJson(gw.base, 'OPTIONS', statusPath, {
+        headers: { host: deviceHost },
+        rejectUnauthorized: false,
+      });
+      assert.equal(subdomainStatusOptions.status, 204);
+      assert.equal(subdomainStatusOptions.headers['access-control-allow-origin'], '*');
+
+      // Other /api/v1/* paths and non-GET/OPTIONS methods on device subdomains must stay isolated from gateway APIs.
+      const subdomainAdminGet = await apiJson(gw.base, 'GET', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        headers: { host: deviceHost },
+        rejectUnauthorized: false,
+      });
+      assert.equal(subdomainAdminGet.status, 503);
+
+      const subdomainStatusPost = await apiJson(gw.base, 'POST', statusPath, {
+        body: {},
+        headers: { host: deviceHost, origin: assign1.json.data.publicUrl },
+        rejectUnauthorized: false,
+      });
+      assert.equal(subdomainStatusPost.status, 503);
 
       // Explicit ZR_GATEWAY_PUBLIC_STUN_HOST (config.publicStunHost) still wins once consoleHost is derived from publicUrl
       const patchUrl = await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
@@ -3048,7 +3091,168 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
       assert.equal(assign2.status, 200);
       assert.deepEqual(assign2.json.data.stunServers, fallbackStuns);
       assert.deepEqual(assign2.json.data.iceServers, expectedIceServers);
+      assert.equal(
+        assign2.json.data.statusUrl,
+        `https://console.example.com/api/v1/hosted-pwa/status?routeId=${encodeURIComponent(assign2.json.data.routeId)}`,
+      );
     } finally {
+      await gw.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('handleGetHostedStatus returns desktop_offline when gateway PWA tunnel is disabled while desktop stays online, and recovers when re-enabled', async () => {
+    const dataDir = fs.mkdtempSync(path.join(TMP_ROOT, 'status-tunnel-toggle-'));
+    const certDir = path.join(dataDir, 'certs');
+    fs.mkdirSync(certDir, { recursive: true });
+    const { certPem, keyPem } = generateSanCert({
+      cn: '*.zr.example.com',
+      san: 'DNS:*.zr.example.com',
+    });
+    fs.writeFileSync(path.join(certDir, 'fullchain.pem'), certPem);
+    fs.writeFileSync(path.join(certDir, 'privkey.pem'), keyPem);
+
+    const gw = await startGateway({
+      port: 0,
+      udpAltPort: 0,
+      publicUrl: undefined,
+      dataDir,
+      certDir,
+      databaseUrl: undefined,
+      adminUser: 'admin@local',
+      adminPassword: 'TestAdminPassword!2026',
+      allowSignup: false,
+      defaultMaxPeers: 8,
+      maxNetworksPerUser: 3,
+      relayRateKbps: 4096,
+    }, { ephemeralUdpAltPort: true });
+
+    let peerConn = null;
+    try {
+      const login = await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'TestAdminPassword!2026' },
+        rejectUnauthorized: false,
+      });
+      assert.equal(login.status, 200);
+      const adminCookie = login.cookie;
+
+      const enableTunnel = await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaTunnelEnabled: true },
+        rejectUnauthorized: false,
+      });
+      assert.equal(enableTunnel.status, 200);
+
+      const created = await apiJson(gw.base, 'POST', '/api/v1/networks', {
+        cookie: adminCookie,
+        body: { name: 'ToggleNet', admissionMode: 'both', maxPeers: 8 },
+        rejectUnauthorized: false,
+      });
+      assert.equal(created.status, 200);
+      const rotateRes = await apiJson(gw.base, 'POST', `/api/v1/networks/${created.json.data.id}/rotate-key`, {
+        cookie: adminCookie,
+        body: { inviteMaxUses: 5, inviteTtlHours: 1 },
+        rejectUnauthorized: false,
+      });
+      assert.equal(rotateRes.status, 200);
+      const net = rotateRes.json.data;
+
+      // Connect desktop peer WebSocket and authenticate.
+      const peer = generatePeerIdentity();
+      const routeId = deriveHostedRouteId(net.id, peer.nodeId);
+      peerConn = await connectWs(`wss://127.0.0.1:${gw.port}/peer/v1/ws`, { rejectUnauthorized: false });
+      const challenge = await peerConn.nextJson();
+      const authTs = Date.now();
+      peerConn.ws.send(
+        JSON.stringify({
+          type: 'auth',
+          networkId: net.id,
+          nodeId: peer.nodeId,
+          publicKeyHex: peer.publicKeyHex,
+          timestamp: authTs,
+          signatureHex: peer.signChallenge(net.id, challenge.challengeHex, authTs),
+          name: 'Online Desktop',
+          joinKeyProofHex: createHmac('sha256', Buffer.from(net.joinKey, 'utf8'))
+            .update(`zr-join-v1|${net.id}|${peer.nodeId}|${challenge.challengeHex}`)
+            .digest('hex'),
+          pauseHold: true,
+        }),
+      );
+      const welcome = await peerConn.nextJson();
+      assert.equal(welcome.type, 'welcome');
+      assert.equal(welcome.status, 'authorized');
+
+      // Mark peer route ready.
+      const readTs = Date.now();
+      const readPath = `/api/v1/hosted-pwa/routes/${routeId}/readiness`;
+      const readOk = await apiJson(gw.base, 'PUT', readPath, {
+        headers: {
+          'x-zr-network-id': net.id,
+          'x-zr-node-id': peer.nodeId,
+          'x-zr-timestamp': String(readTs),
+          'x-zr-signature': peer.signHostedAuth(net.id, 'PUT', readPath, readTs),
+        },
+        body: { ready: true },
+        rejectUnauthorized: false,
+      });
+      assert.equal(readOk.status, 200);
+
+      const deviceHost = `d-${routeId}.zr.example.com:${gw.port}`;
+      const statusPath = `/api/v1/hosted-pwa/status?routeId=${encodeURIComponent(routeId)}`;
+
+      // While gateway PWA tunnel is enabled & desktop is online+ready, status is 'ready'.
+      const readyBefore = await apiJson(gw.base, 'GET', statusPath, {
+        headers: { host: deviceHost },
+        rejectUnauthorized: false,
+      });
+      assert.equal(readyBefore.status, 200);
+      assert.equal(readyBefore.json?.data?.state, 'ready');
+
+      // Admin disables the gateway PWA tunnel while desktop remains connected and ready.
+      const disableTunnel = await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaTunnelEnabled: false },
+        rejectUnauthorized: false,
+      });
+      assert.equal(disableTunnel.status, 200);
+
+      // Page navigation on the device subdomain now returns 503...
+      const navWhileDisabled = await apiJson(gw.base, 'GET', '/', {
+        headers: { host: deviceHost },
+        rejectUnauthorized: false,
+      });
+      assert.equal(navWhileDisabled.status, 503);
+
+      // ...and /api/v1/hosted-pwa/status must NOT report 'ready' (prevents offline.html reload loop).
+      const statusWhileDisabledSubdomain = await apiJson(gw.base, 'GET', statusPath, {
+        headers: { host: deviceHost },
+        rejectUnauthorized: false,
+      });
+      assert.equal(statusWhileDisabledSubdomain.status, 200);
+      assert.equal(statusWhileDisabledSubdomain.json?.data?.state, 'desktop_offline');
+
+      const statusWhileDisabledDirect = await apiJson(gw.base, 'GET', statusPath, {
+        rejectUnauthorized: false,
+      });
+      assert.equal(statusWhileDisabledDirect.status, 200);
+      assert.equal(statusWhileDisabledDirect.json?.data?.state, 'desktop_offline');
+
+      // Admin re-enables the gateway PWA tunnel while desktop is still online -> status recovers to 'ready'.
+      const reenableTunnel = await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaTunnelEnabled: true },
+        rejectUnauthorized: false,
+      });
+      assert.equal(reenableTunnel.status, 200);
+
+      const statusAfterReenable = await apiJson(gw.base, 'GET', statusPath, {
+        headers: { host: deviceHost },
+        rejectUnauthorized: false,
+      });
+      assert.equal(statusAfterReenable.status, 200);
+      assert.equal(statusAfterReenable.json?.data?.state, 'ready');
+    } finally {
+      if (peerConn !== null) await peerConn.close();
       await gw.close();
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
