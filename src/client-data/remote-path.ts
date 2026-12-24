@@ -22,7 +22,7 @@ const WIN32_DRIVE_FQ_RE = /^[A-Za-z]:[\\/]/
 const WIN32_DEVICE_NS_RE = /^[\\/]{2}[.?][\\/]/
 const WIN32_UNC_FQ_RE = /^[\\/]{2}([^\\/]+)[\\/]+([^\\/]+)/
 const WIN32_INVALID_SEGMENT_CHARS_RE = /[<>:"|?*]/
-const WIN32_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?$/i
+const WIN32_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])(?:\..*)?$/i
 const SEGMENT_INVALID_CHARS_RE = /[/\\\u0000-\u001f\u007f]/
 const UTF8_ENCODER = new TextEncoder()
 

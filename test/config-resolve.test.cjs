@@ -722,11 +722,34 @@ test('remoteWorkspaceRoots: default [], parses arrays and env/string lists witho
   assert.deepEqual(blankEnvDoesNotWiden.values.remoteWorkspaceRoots, ['/safe'])
   assert.equal(blankEnvDoesNotWiden.sources.remoteWorkspaceRoots, 'row')
 
-  for (const bad of [42, true, null, ['/a', 1], ['   ']]) {
+  for (const bad of [42, true, null, ['/a', 1], ['   '], ['relative'], ['./foo'], ['~/foo'], ['/a\0b'], ['\\\\server'], ['\\\\.\\pipe\\x'], ['/a', 'relative']]) {
     const rescued = resolveConfig({ remoteWorkspaceRoots: bad }, { remoteWorkspaceRoots: ['/fallback'] }, {})
     assert.deepEqual(rescued.values.remoteWorkspaceRoots, ['/fallback'], `invalid row ${JSON.stringify(bad)} must stay transparent`)
     assert.equal(rescued.sources.remoteWorkspaceRoots, 'file')
   }
+
+  for (const badEnv of ['relative', './foo', '~/foo', '\\\\server', '\\\\.\\pipe\\x', '/a,relative', '/a\0b']) {
+    const rescuedEnv = resolveConfig(
+      { remoteWorkspaceRoots: ['/a'] },
+      { remoteWorkspaceRoots: ['/fallback'] },
+      { LAN_GATE_REMOTE_WORKSPACE_ROOTS: badEnv },
+    )
+    assert.deepEqual(rescuedEnv.values.remoteWorkspaceRoots, ['/a'], `invalid env ${JSON.stringify(badEnv)} must fall back to row`)
+    assert.equal(rescuedEnv.sources.remoteWorkspaceRoots, 'row')
+  }
+
+  const nonexistentFq = resolveConfig(
+    { remoteWorkspaceRoots: ['/a'] },
+    {},
+    { LAN_GATE_REMOTE_WORKSPACE_ROOTS: '/nonexistent/workspace-root' },
+  )
+  assert.deepEqual(nonexistentFq.values.remoteWorkspaceRoots, ['/nonexistent/workspace-root'])
+  assert.equal(nonexistentFq.sources.remoteWorkspaceRoots, 'env')
+  const { resolveAllowedRoots, RemoteFsError } = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'remote-fs.js')).href)
+  await assert.rejects(
+    () => resolveAllowedRoots(nonexistentFq.values.remoteWorkspaceRoots, { platform: 'posix' }),
+    (err) => err instanceof RemoteFsError && err.code === 'directory-picker/unavailable',
+  )
 
   assert.ok(!RESTART_FIELDS.includes('remoteWorkspaceRoots'))
   assert.equal(Config.dict.remoteWorkspaceRoots.meta?.volatile, true)

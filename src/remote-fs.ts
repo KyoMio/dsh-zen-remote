@@ -163,10 +163,50 @@ function resolveTimeoutMs(raw: number | undefined): number {
   return raw !== undefined && Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_TIMEOUT_MS
 }
 
-function combineSignal(timeoutMs: number, callerSignal?: AbortSignal): AbortSignal {
-  const timeoutSignal = AbortSignal.timeout(timeoutMs)
-  if (!callerSignal) return timeoutSignal
-  return AbortSignal.any([callerSignal, timeoutSignal])
+function createTimeoutError(): Error {
+  const err = new Error('The operation was aborted due to timeout')
+  err.name = 'TimeoutError'
+  return err
+}
+
+function createOperationSignal(
+  timeoutMs: number,
+  callerSignal?: AbortSignal,
+): { readonly signal: AbortSignal; cleanup(): void } {
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let cleaned = false
+
+  const onCallerAbort = (): void => {
+    if (!controller.signal.aborted) {
+      controller.abort(callerSignal?.reason)
+    }
+  }
+
+  const cleanup = (): void => {
+    if (cleaned) return
+    cleaned = true
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    callerSignal?.removeEventListener('abort', onCallerAbort)
+  }
+
+  if (callerSignal?.aborted) {
+    controller.abort(callerSignal.reason)
+    return { signal: controller.signal, cleanup }
+  }
+
+  callerSignal?.addEventListener('abort', onCallerAbort, { once: true })
+  timer = setTimeout(() => {
+    if (!controller.signal.aborted) {
+      controller.abort(createTimeoutError())
+    }
+  }, timeoutMs)
+  timer.unref?.()
+
+  return { signal: controller.signal, cleanup }
 }
 
 function createAbortError(signal: AbortSignal): RemoteFsError {
@@ -400,127 +440,141 @@ export async function listRemoteDirectory(
     const maxEntries = resolveMaxEntries(policy.maxEntries)
     const timeoutMs = resolveTimeoutMs(policy.timeoutMs)
     const includeHidden = options.includeHidden === true
-    const signal = combineSignal(timeoutMs, options.signal)
-
-    const resolvedRoots = await resolveAllowedRoots(policy.allowedRoots, { platform, fs: ops, signal })
-    const rawHome = policy.homeDir ?? os.homedir()
-    const home = await resolveListingHome(rawHome, resolvedRoots, platform, ops, signal)
-    const isEmptyRequest = requestedPath === undefined || requestedPath === ''
-
-    if (resolvedRoots.length > 1 && isEmptyRequest) {
-      return {
-        path: '',
-        home,
-        crumbs: [{ name: ALLOWED_ROOTS_CRUMB_NAME, path: '', hidden: false }],
-        entries: resolvedRoots.map((root) => ({
-          name: root,
-          path: root,
-          hidden: false,
-        })),
-        truncated: false,
-      }
-    }
-
-    let targetPath: string
-    if (isEmptyRequest) {
-      if (resolvedRoots.length === 1) {
-        targetPath = resolvedRoots[0] as string
-      } else {
-        const fallbackRoot = platform === 'win32' ? 'C:\\' : '/'
-        const defaultEntry = rawHome || fallbackRoot
-        try {
-          targetPath = await validateRemoteDirectoryPath(defaultEntry, policy, {
-            fs: ops,
-            signal,
-            resolvedRoots,
-          })
-        } catch (error) {
-          if (signal.aborted || defaultEntry === fallbackRoot) throw error
-          targetPath = await validateRemoteDirectoryPath(fallbackRoot, policy, {
-            fs: ops,
-            signal,
-            resolvedRoots,
-          })
-        }
-      }
-    } else {
-      targetPath = await validateRemoteDirectoryPath(requestedPath, policy, {
-        fs: ops,
-        signal,
-        resolvedRoots,
-      })
-    }
-
-    const crumbs = buildScopedCrumbs(targetPath, resolvedRoots, platform)
-    const allowlistActive = resolvedRoots.length > 0
-    const entries: DirectoryEntry[] = []
-    let truncated = false
-    let dir: RemoteDirHandle | null = null
+    const opSignal = createOperationSignal(timeoutMs, options.signal)
+    const { signal } = opSignal
 
     try {
-      dir = await raceAbort(ops.opendir(targetPath), signal, closeQuietly)
-      while (true) {
-        const dirent = await raceAbort(dir.read(), signal)
-        if (dirent === null) break
-        const name = dirent.name
-        if (name === '.' || name === '..') continue
-        const hidden = name.startsWith('.')
-        if (!includeHidden && hidden) continue
+      const resolvedRoots = await resolveAllowedRoots(policy.allowedRoots, { platform, fs: ops, signal })
+      const rawHome = policy.homeDir ?? os.homedir()
+      const home = await resolveListingHome(rawHome, resolvedRoots, platform, ops, signal)
+      const isEmptyRequest = requestedPath === undefined || requestedPath === ''
 
-        const isDir = dirent.isDirectory()
-        const isLink = dirent.isSymbolicLink()
-        if (!isDir && !isLink) continue
-
-        const rawEntryPath = pathApi.join(targetPath, name)
-        let entryPath = rawEntryPath
-        if (isLink) {
-          try {
-            entryPath = await raceAbort(ops.realpath(rawEntryPath), signal)
-          } catch {
-            if (signal.aborted) throw createAbortError(signal)
-            continue
-          }
-          if (allowlistActive && !isContainedInAny(entryPath, resolvedRoots, platform)) {
-            continue
-          }
-          let st: Pick<Stats, 'isDirectory'>
-          try {
-            st = await raceAbort(ops.stat(entryPath), signal)
-          } catch {
-            if (signal.aborted) throw createAbortError(signal)
-            continue
-          }
-          if (!st.isDirectory()) continue
+      if (resolvedRoots.length > 1 && isEmptyRequest) {
+        const truncated = resolvedRoots.length > maxEntries
+        return {
+          path: '',
+          home,
+          crumbs: [{ name: ALLOWED_ROOTS_CRUMB_NAME, path: '', hidden: false }],
+          entries: resolvedRoots.slice(0, maxEntries).map((root) => ({
+            name: root,
+            path: root,
+            hidden: false,
+          })),
+          truncated,
         }
-
-        if (entries.length >= maxEntries) {
-          truncated = true
-          break
-        }
-        entries.push({ name, path: entryPath, hidden })
       }
-    } catch (error) {
-      if (error instanceof RemoteFsError) throw error
-      if (signal.aborted) throw createAbortError(signal)
-      throw new RemoteFsError(
-        'directory-picker/unreadable',
-        allowlistActive ? OUTSIDE_ROOTS_MESSAGE : 'Directory is unreadable',
-        { path: '' },
-      )
-    } finally {
-      if (dir !== null) {
-        if (signal.aborted) {
-          closeQuietly(dir)
+
+      let targetPath: string
+      if (isEmptyRequest) {
+        if (resolvedRoots.length === 1) {
+          targetPath = resolvedRoots[0] as string
         } else {
+          const fallbackRoot = platform === 'win32' ? 'C:\\' : '/'
+          const defaultEntry = rawHome || fallbackRoot
           try {
-            await dir.close()
-          } catch {}
+            targetPath = await validateRemoteDirectoryPath(defaultEntry, policy, {
+              fs: ops,
+              signal,
+              resolvedRoots,
+            })
+          } catch (error) {
+            if (signal.aborted || defaultEntry === fallbackRoot) throw error
+            targetPath = await validateRemoteDirectoryPath(fallbackRoot, policy, {
+              fs: ops,
+              signal,
+              resolvedRoots,
+            })
+          }
+        }
+      } else {
+        targetPath = await validateRemoteDirectoryPath(requestedPath, policy, {
+          fs: ops,
+          signal,
+          resolvedRoots,
+        })
+      }
+
+      const crumbs = buildScopedCrumbs(targetPath, resolvedRoots, platform)
+      const allowlistActive = resolvedRoots.length > 0
+      const entries: DirectoryEntry[] = []
+      let truncated = false
+      let dir: RemoteDirHandle | null = null
+
+      try {
+        dir = await raceAbort(ops.opendir(targetPath), signal, closeQuietly)
+        while (true) {
+          const dirent = await raceAbort(dir.read(), signal)
+          if (dirent === null) break
+          const name = dirent.name
+          if (name === '.' || name === '..') continue
+          const hidden = name.startsWith('.')
+          if (!includeHidden && hidden) continue
+
+          const isDir = dirent.isDirectory()
+          const isLink = dirent.isSymbolicLink()
+          if (!isDir && !isLink) continue
+
+          const rawEntryPath = pathApi.join(targetPath, name)
+          let entryPath = rawEntryPath
+          if (isLink) {
+            try {
+              entryPath = await raceAbort(ops.realpath(rawEntryPath), signal)
+            } catch {
+              if (signal.aborted) throw createAbortError(signal)
+              continue
+            }
+            if (allowlistActive && !isContainedInAny(entryPath, resolvedRoots, platform)) {
+              continue
+            }
+            let st: Pick<Stats, 'isDirectory'>
+            try {
+              st = await raceAbort(ops.stat(entryPath), signal)
+            } catch {
+              if (signal.aborted) throw createAbortError(signal)
+              continue
+            }
+            if (!st.isDirectory()) continue
+          }
+
+          if (entries.length >= maxEntries) {
+            truncated = true
+            break
+          }
+          entries.push({ name, path: entryPath, hidden })
+        }
+      } catch (error) {
+        if (error instanceof RemoteFsError) throw error
+        if (signal.aborted) throw createAbortError(signal)
+        throw new RemoteFsError(
+          'directory-picker/unreadable',
+          allowlistActive ? OUTSIDE_ROOTS_MESSAGE : 'Directory is unreadable',
+          { path: '' },
+        )
+      } finally {
+        if (dir !== null) {
+          if (signal.aborted) {
+            closeQuietly(dir)
+          } else {
+            let closePromise: Promise<void>
+            try {
+              closePromise = Promise.resolve(dir.close())
+            } catch {
+              closePromise = Promise.resolve()
+            }
+            try {
+              await raceAbort(closePromise, signal)
+            } catch {
+              if (signal.aborted) throw createAbortError(signal)
+            }
+          }
         }
       }
-    }
 
-    entries.sort(compareEntries)
-    return { path: targetPath, home, crumbs, entries, truncated }
+      entries.sort(compareEntries)
+      return { path: targetPath, home, crumbs, entries, truncated }
+    } finally {
+      opSignal.cleanup()
+    }
   })
 }
 
@@ -536,59 +590,64 @@ export async function createRemoteDirectory(
     const ops = options.fs ?? DEFAULT_FS_OPS
     const pathApi = pathApiFor(platform)
     const timeoutMs = resolveTimeoutMs(policy.timeoutMs)
-    const signal = combineSignal(timeoutMs, options.signal)
+    const opSignal = createOperationSignal(timeoutMs, options.signal)
+    const { signal } = opSignal
 
-    if (typeof parentPath !== 'string' || parentPath.length === 0) {
-      throw new RemoteFsError('directory-picker/create-failed', 'Parent directory is required')
-    }
-    const segment = validateDirectorySegment(name, platform)
-    if (!segment.ok) {
-      throw new RemoteFsError('directory-picker/create-failed', segment.reason)
-    }
-
-    const resolvedRoots = await resolveAllowedRoots(policy.allowedRoots, { platform, fs: ops, signal })
-    const canonicalParent = await validateRemoteDirectoryPath(parentPath, policy, {
-      fs: ops,
-      signal,
-      resolvedRoots,
-    })
-
-    const targetPath = pathApi.join(canonicalParent, name)
     try {
-      await raceAbort(ops.mkdir(targetPath, { recursive: false }), signal)
-    } catch (error) {
-      if (error instanceof RemoteFsError) throw error
-      if (signal.aborted) throw createAbortError(signal)
-      if ((error as NodeJS.ErrnoException | null | undefined)?.code === 'EEXIST') {
-        throw new RemoteFsError('directory-picker/exists', 'Directory already exists')
+      if (typeof parentPath !== 'string' || parentPath.length === 0) {
+        throw new RemoteFsError('directory-picker/create-failed', 'Parent directory is required')
       }
-      throw new RemoteFsError('directory-picker/create-failed', 'Failed to create directory')
-    }
+      const segment = validateDirectorySegment(name, platform)
+      if (!segment.ok) {
+        throw new RemoteFsError('directory-picker/create-failed', segment.reason)
+      }
 
-    let postStat: Pick<Stats, 'isDirectory' | 'isSymbolicLink'>
-    try {
-      postStat = await raceAbort(ops.lstat(targetPath), signal)
-    } catch (error) {
-      if (error instanceof RemoteFsError) throw error
-      if (signal.aborted) throw createAbortError(signal)
-      throw new RemoteFsError('directory-picker/create-failed', 'Created path verification failed')
-    }
-    if (postStat.isSymbolicLink() || !postStat.isDirectory()) {
-      throw new RemoteFsError('directory-picker/create-failed', 'Created path verification failed')
-    }
+      const resolvedRoots = await resolveAllowedRoots(policy.allowedRoots, { platform, fs: ops, signal })
+      const canonicalParent = await validateRemoteDirectoryPath(parentPath, policy, {
+        fs: ops,
+        signal,
+        resolvedRoots,
+      })
 
-    let canonicalCreated: string
-    try {
-      canonicalCreated = await raceAbort(ops.realpath(targetPath), signal)
-    } catch (error) {
-      if (error instanceof RemoteFsError) throw error
-      if (signal.aborted) throw createAbortError(signal)
-      throw new RemoteFsError('directory-picker/create-failed', 'Created path verification failed')
-    }
-    if (resolvedRoots.length > 0 && !isContainedInAny(canonicalCreated, resolvedRoots, platform)) {
-      throw new RemoteFsError('directory-picker/create-failed', 'Created directory is outside allowed workspace roots')
-    }
+      const targetPath = pathApi.join(canonicalParent, name)
+      try {
+        await raceAbort(ops.mkdir(targetPath, { recursive: false }), signal)
+      } catch (error) {
+        if (error instanceof RemoteFsError) throw error
+        if (signal.aborted) throw createAbortError(signal)
+        if ((error as NodeJS.ErrnoException | null | undefined)?.code === 'EEXIST') {
+          throw new RemoteFsError('directory-picker/exists', 'Directory already exists')
+        }
+        throw new RemoteFsError('directory-picker/create-failed', 'Failed to create directory')
+      }
 
-    return canonicalCreated
+      let postStat: Pick<Stats, 'isDirectory' | 'isSymbolicLink'>
+      try {
+        postStat = await raceAbort(ops.lstat(targetPath), signal)
+      } catch (error) {
+        if (error instanceof RemoteFsError) throw error
+        if (signal.aborted) throw createAbortError(signal)
+        throw new RemoteFsError('directory-picker/create-failed', 'Created path verification failed')
+      }
+      if (postStat.isSymbolicLink() || !postStat.isDirectory()) {
+        throw new RemoteFsError('directory-picker/create-failed', 'Created path verification failed')
+      }
+
+      let canonicalCreated: string
+      try {
+        canonicalCreated = await raceAbort(ops.realpath(targetPath), signal)
+      } catch (error) {
+        if (error instanceof RemoteFsError) throw error
+        if (signal.aborted) throw createAbortError(signal)
+        throw new RemoteFsError('directory-picker/create-failed', 'Created path verification failed')
+      }
+      if (resolvedRoots.length > 0 && !isContainedInAny(canonicalCreated, resolvedRoots, platform)) {
+        throw new RemoteFsError('directory-picker/create-failed', 'Created directory is outside allowed workspace roots')
+      }
+
+      return canonicalCreated
+    } finally {
+      opSignal.cleanup()
+    }
   })
 }

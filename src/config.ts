@@ -32,6 +32,7 @@ import { readFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { join } from 'node:path'
 import z from '@deepseek-ai/schemastery'
+import { isFullyQualifiedPath } from './client-data/remote-path.js'
 
 /** Where a resolved field value came from, in resolution order. */
 export type ConfigSource = 'env' | 'row' | 'file' | 'default'
@@ -343,19 +344,28 @@ function splitWorkspaceRoots(raw: string): string[] {
   return raw.split(/[,;\r\n]+/).map((item) => item.trim()).filter((item) => item.length > 0)
 }
 
+function isValidWorkspaceRootSyntax(entry: string): boolean {
+  return isFullyQualifiedPath(entry, 'posix') || isFullyQualifiedPath(entry, 'win32')
+}
+
+function parseWorkspaceRoots(cleaned: string[]): string[] | undefined {
+  if (cleaned.length === 0) return undefined
+  return cleaned.every(isValidWorkspaceRootSyntax) ? cleaned : undefined
+}
+
 /** `remoteWorkspaceRoots`: an array of strings (trimmed, empty entries dropped)
  * or a comma/semicolon/newline-separated string. An explicit empty array `[]`
- * clears the allowlist; a non-empty array or string containing only blanks
- * stays transparent so a typo never silently widens an allowlist. */
+ * clears the allowlist; a non-empty array or string containing only blanks or
+ * any syntactically invalid path stays transparent so a typo falls back to
+ * the next layer instead of clobbering it. */
 function workspaceRoots(value: unknown): string[] | undefined {
   if (Array.isArray(value) && value.every((item) => typeof item === 'string')) {
     if (value.length === 0) return []
     const cleaned = value.map((item) => item.trim()).filter((item) => item.length > 0)
-    return cleaned.length > 0 ? cleaned : undefined
+    return parseWorkspaceRoots(cleaned)
   }
   if (typeof value === 'string') {
-    const cleaned = splitWorkspaceRoots(value)
-    return cleaned.length > 0 ? cleaned : undefined
+    return parseWorkspaceRoots(splitWorkspaceRoots(value))
   }
   return undefined
 }
@@ -364,8 +374,7 @@ function envWorkspaceRoots(name: string): (env: NodeJS.ProcessEnv) => string[] |
   return (env) => {
     const raw = env[name]
     if (raw === undefined) return undefined
-    const cleaned = splitWorkspaceRoots(raw)
-    return cleaned.length > 0 ? cleaned : undefined
+    return parseWorkspaceRoots(splitWorkspaceRoots(raw))
   }
 }
 

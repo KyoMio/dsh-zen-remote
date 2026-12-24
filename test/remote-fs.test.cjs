@@ -182,7 +182,11 @@ test('U4: createDirectory single-segment validation fence for POSIX and Win32', 
   assert.equal(validateDirectorySegment('a'.repeat(255), 'linux').ok, true)
   assert.equal(validateDirectorySegment('é'.repeat(127), 'linux').ok, true)
 
-  const win32Bad = ['CON', 'nul', 'NUL.txt', 'COM1', 'com9.log', 'LPT9', 'bad.', 'bad ', 'a<b', 'a:b', 'a|b', 'a?b', 'a*b', 'a"b']
+  const win32Bad = [
+    'CON', 'nul', 'NUL.txt', 'COM1', 'com9.log', 'LPT9',
+    'COM\u00b9', 'COM\u00b2.txt', 'LPT\u00b3', 'LPT\u00b3.log',
+    'bad.', 'bad ', 'a<b', 'a:b', 'a|b', 'a?b', 'a*b', 'a"b',
+  ]
   for (const name of win32Bad) {
     assert.equal(validateDirectorySegment(name, 'win32').ok, false, `win32 must reject ${JSON.stringify(name)}`)
   }
@@ -406,43 +410,193 @@ test('A4: stalled opendir/read respects concurrency cap, aborts without awaiting
   }
 })
 
-test('A6: parent-swap TOCTOU during createRemoteDirectory fails without calling rmdir', async () => {
+test('A6: post-mkdir lstat and realpath verification enforce order, reject symlink and escape, and never call rmdir', async () => {
   const { RemoteFsError, createRemoteDirectory } = await loadFs()
-  let rmdirCalled = false
-  let realpathCall = 0
 
+  for (const scenario of [
+    { name: 'lstat-symlink', isSymbolicLink: true, isDirectory: false, realpathTarget: '/allowed/child' },
+    { name: 'lstat-nondir', isSymbolicLink: false, isDirectory: false, realpathTarget: '/allowed/child' },
+    { name: 'realpath-escape', isSymbolicLink: false, isDirectory: true, realpathTarget: '/outside/child' },
+  ]) {
+    const events = []
+    let rmdirCalled = false
+    const ops = {
+      opendir: async () => ({ read: async () => null, close: async () => {} }),
+      stat: async () => ({ isDirectory: () => true }),
+      lstat: async (target) => {
+        events.push({ op: 'lstat', target })
+        return { isDirectory: () => scenario.isDirectory, isSymbolicLink: () => scenario.isSymbolicLink }
+      },
+      mkdir: async (target, options) => {
+        events.push({ op: 'mkdir', target, options })
+        return undefined
+      },
+      rmdir: async () => {
+        rmdirCalled = true
+      },
+      realpath: async (target) => {
+        events.push({ op: 'realpath', target })
+        if (target === '/allowed/child') return scenario.realpathTarget
+        return target
+      },
+    }
+
+    await assert.rejects(
+      () =>
+        createRemoteDirectory(
+          '/allowed',
+          'child',
+          { allowedRoots: ['/allowed'], platform: 'linux', homeDir: '/allowed' },
+          { fs: ops },
+        ),
+      (err) =>
+        err instanceof RemoteFsError &&
+        err.code === 'directory-picker/create-failed' &&
+        !err.message.includes('/outside/child') &&
+        !err.message.includes('/allowed/child'),
+      scenario.name,
+    )
+
+    const mkdirIdx = events.findIndex((e) => e.op === 'mkdir')
+    const postLstatIdx = events.findIndex((e, idx) => idx > mkdirIdx && e.op === 'lstat' && e.target === '/allowed/child')
+    assert.ok(mkdirIdx >= 0, `${scenario.name}: mkdir called`)
+    assert.deepEqual(events[mkdirIdx], { op: 'mkdir', target: '/allowed/child', options: { recursive: false } })
+    assert.ok(postLstatIdx > mkdirIdx, `${scenario.name}: lstat must run after mkdir`)
+    if (scenario.name === 'realpath-escape') {
+      const postRealpathIdx = events.findIndex((e, idx) => idx > postLstatIdx && e.op === 'realpath' && e.target === '/allowed/child')
+      assert.ok(postRealpathIdx > postLstatIdx, 'realpath must run after post-mkdir lstat')
+    }
+    assert.equal(rmdirCalled, false, `${scenario.name}: must never call rmdir on failed post-mkdir check`)
+  }
+})
+
+test('MF-1: abort during pending dir.close() releases limiter immediately with zero unhandledRejection, and non-abort close failure is swallowed', async () => {
+  const { RemoteFsError, createRemoteFsLimiter, listRemoteDirectory } = await loadFs()
+  const unhandled = []
+  const onUnhandled = (reason) => unhandled.push(reason)
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const limiter = createRemoteFsLimiter(1)
+    let markCloseStarted
+    const closeStarted = new Promise((resolve) => {
+      markCloseStarted = resolve
+    })
+    let rejectClose
+    const hangingCloseOps = {
+      realpath: async (p) => p,
+      stat: async () => ({ isDirectory: () => true }),
+      lstat: async () => ({ isDirectory: () => true, isSymbolicLink: () => false }),
+      mkdir: async () => undefined,
+      opendir: async () => ({
+        read: async () => null,
+        close: () => {
+          markCloseStarted()
+          return new Promise((_, reject) => {
+            rejectClose = reject
+          })
+        },
+      }),
+    }
+
+    const ac = new AbortController()
+    const policy = { allowedRoots: ['/mock'], platform: 'linux', homeDir: '/mock', timeoutMs: 30_000 }
+    const pending = listRemoteDirectory('/mock', policy, { fs: hangingCloseOps, limiter, signal: ac.signal })
+    await closeStarted
+    ac.abort(new Error('client disconnect'))
+
+    await assert.rejects(
+      () => pending,
+      (err) => err instanceof RemoteFsError && err.code === 'directory-picker/unreadable',
+    )
+    assert.equal(limiter.active, 0, 'limiter slot must release immediately when abort fires during close()')
+
+    const healthyOps = {
+      ...hangingCloseOps,
+      opendir: async () => ({
+        read: async () => null,
+        close: async () => {
+          throw new Error('benign close error')
+        },
+      }),
+    }
+    const followUp = await listRemoteDirectory('/mock', policy, { fs: healthyOps, limiter })
+    assert.equal(followUp.path, '/mock')
+
+    rejectClose(new Error('late close rejection'))
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(unhandled, [], 'late close() rejection must not trigger unhandledRejection')
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
+})
+
+test('MF-4: multi-root virtual listing honors maxEntries truncation', async () => {
+  const { listRemoteDirectory } = await loadFs()
   const ops = {
-    opendir: async () => ({ read: async () => null, close: async () => {} }),
+    realpath: async (p) => p,
     stat: async () => ({ isDirectory: () => true }),
     lstat: async () => ({ isDirectory: () => true, isSymbolicLink: () => false }),
     mkdir: async () => undefined,
-    rmdir: async () => {
-      rmdirCalled = true
-    },
-    realpath: async (target) => {
-      realpathCall += 1
-      if (target === '/allowed/child') {
-        return '/outside/child'
-      }
-      return target
-    },
+    opendir: async () => ({ read: async () => null, close: async () => {} }),
   }
-
-  await assert.rejects(
-    () =>
-      createRemoteDirectory(
-        '/allowed',
-        'child',
-        { allowedRoots: ['/allowed'], platform: 'linux', homeDir: '/allowed' },
-        { fs: ops },
-      ),
-    (err) =>
-      err instanceof RemoteFsError &&
-      err.code === 'directory-picker/create-failed' &&
-      !err.message.includes('/outside/child'),
+  const listing = await listRemoteDirectory(
+    undefined,
+    { allowedRoots: ['/root-a', '/root-b'], platform: 'linux', homeDir: '/root-a', maxEntries: 1 },
+    { fs: ops },
   )
-  assert.ok(realpathCall >= 3, 'must re-check realpath after mkdir')
-  assert.equal(rmdirCalled, false, 'must never call rmdir on failed post-mkdir check')
+  assert.equal(listing.path, '')
+  assert.equal(listing.entries.length, 1)
+  assert.equal(listing.entries[0].path, '/root-a')
+  assert.equal(listing.truncated, true)
+})
+
+test('MF-5: caller abort and timeout work without AbortSignal.any or AbortSignal.timeout (Node 18 compat)', async () => {
+  const { RemoteFsError, createRemoteFsLimiter, listRemoteDirectory } = await loadFs()
+  const origAny = AbortSignal.any
+  const origTimeout = AbortSignal.timeout
+  Object.defineProperty(AbortSignal, 'any', { value: undefined, configurable: true, writable: true })
+  Object.defineProperty(AbortSignal, 'timeout', { value: undefined, configurable: true, writable: true })
+  try {
+    const limiter = createRemoteFsLimiter(2)
+    const stalledOps = {
+      realpath: async (p) => p,
+      stat: async () => ({ isDirectory: () => true }),
+      lstat: async () => ({ isDirectory: () => true, isSymbolicLink: () => false }),
+      mkdir: async () => undefined,
+      opendir: async () => ({
+        read: () => new Promise(() => {}),
+        close: async () => {},
+      }),
+    }
+
+    const ac = new AbortController()
+    const abortedCall = listRemoteDirectory(
+      '/mock',
+      { allowedRoots: ['/mock'], platform: 'linux', homeDir: '/mock', timeoutMs: 30_000 },
+      { fs: stalledOps, limiter, signal: ac.signal },
+    )
+    await new Promise((resolve) => setImmediate(resolve))
+    ac.abort(new Error('manual cancel'))
+    await assert.rejects(
+      () => abortedCall,
+      (err) => err instanceof RemoteFsError && err.code === 'directory-picker/unreadable' && /aborted/i.test(err.message),
+    )
+
+    await assert.rejects(
+      () =>
+        listRemoteDirectory(
+          '/mock',
+          { allowedRoots: ['/mock'], platform: 'linux', homeDir: '/mock', timeoutMs: 30 },
+          { fs: stalledOps, limiter },
+        ),
+      (err) => err instanceof RemoteFsError && err.code === 'directory-picker/unreadable' && /timed out/i.test(err.message),
+    )
+    assert.equal(limiter.active, 0)
+  } finally {
+    Object.defineProperty(AbortSignal, 'any', { value: origAny, configurable: true, writable: true })
+    Object.defineProperty(AbortSignal, 'timeout', { value: origTimeout, configurable: true, writable: true })
+  }
 })
 
 test('A8: 100,000-entry streaming dir stops at maxEntries with truncated=true', async () => {
