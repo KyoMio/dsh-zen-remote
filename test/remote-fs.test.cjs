@@ -557,6 +557,7 @@ test('MF-5: caller abort and timeout work without AbortSignal.any or AbortSignal
   const origTimeout = AbortSignal.timeout
   Object.defineProperty(AbortSignal, 'any', { value: undefined, configurable: true, writable: true })
   Object.defineProperty(AbortSignal, 'timeout', { value: undefined, configurable: true, writable: true })
+  const keepAlive = setTimeout(() => {}, 5_000)
   try {
     const limiter = createRemoteFsLimiter(2)
     const stalledOps = {
@@ -594,6 +595,7 @@ test('MF-5: caller abort and timeout work without AbortSignal.any or AbortSignal
     )
     assert.equal(limiter.active, 0)
   } finally {
+    clearTimeout(keepAlive)
     Object.defineProperty(AbortSignal, 'any', { value: origAny, configurable: true, writable: true })
     Object.defineProperty(AbortSignal, 'timeout', { value: origTimeout, configurable: true, writable: true })
   }

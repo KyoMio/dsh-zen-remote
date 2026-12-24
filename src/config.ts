@@ -345,6 +345,7 @@ function splitWorkspaceRoots(raw: string): string[] {
 }
 
 function isValidWorkspaceRootSyntax(entry: string): boolean {
+  if (entry.startsWith('//')) return isFullyQualifiedPath(entry, 'win32')
   return isFullyQualifiedPath(entry, 'posix') || isFullyQualifiedPath(entry, 'win32')
 }
 

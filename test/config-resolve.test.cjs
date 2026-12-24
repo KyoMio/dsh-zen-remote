@@ -722,13 +722,43 @@ test('remoteWorkspaceRoots: default [], parses arrays and env/string lists witho
   assert.deepEqual(blankEnvDoesNotWiden.values.remoteWorkspaceRoots, ['/safe'])
   assert.equal(blankEnvDoesNotWiden.sources.remoteWorkspaceRoots, 'row')
 
-  for (const bad of [42, true, null, ['/a', 1], ['   '], ['relative'], ['./foo'], ['~/foo'], ['/a\0b'], ['\\\\server'], ['\\\\.\\pipe\\x'], ['/a', 'relative']]) {
+  for (const bad of [42, true, null, ['/a', 1], ['   '], ['relative'], ['./foo'], ['~/foo'], ['/a\0b'], ['\\\\server'], ['\\\\.\\pipe\\x'], ['//./pipe/x'], ['//?/C:/foo'], ['//server'], ['/a', 'relative']]) {
     const rescued = resolveConfig({ remoteWorkspaceRoots: bad }, { remoteWorkspaceRoots: ['/fallback'] }, {})
     assert.deepEqual(rescued.values.remoteWorkspaceRoots, ['/fallback'], `invalid row ${JSON.stringify(bad)} must stay transparent`)
     assert.equal(rescued.sources.remoteWorkspaceRoots, 'file')
   }
 
-  for (const badEnv of ['relative', './foo', '~/foo', '\\\\server', '\\\\.\\pipe\\x', '/a,relative', '/a\0b']) {
+  for (const badSlashPath of ['//./pipe/x', '//?/C:/foo', '//server']) {
+    const envToRow = resolveConfig(
+      { remoteWorkspaceRoots: ['/row-root'] },
+      { remoteWorkspaceRoots: ['/file-root'] },
+      { LAN_GATE_REMOTE_WORKSPACE_ROOTS: badSlashPath },
+    )
+    assert.deepEqual(envToRow.values.remoteWorkspaceRoots, ['/row-root'], `${badSlashPath} env falls back to row`)
+    assert.equal(envToRow.sources.remoteWorkspaceRoots, 'row')
+
+    const rowToFile = resolveConfig(
+      { remoteWorkspaceRoots: [badSlashPath] },
+      { remoteWorkspaceRoots: ['/file-root'] },
+      {},
+    )
+    assert.deepEqual(rowToFile.values.remoteWorkspaceRoots, ['/file-root'], `${badSlashPath} row falls back to file`)
+    assert.equal(rowToFile.sources.remoteWorkspaceRoots, 'file')
+
+    const fileToDefaultArray = resolveConfig({}, { remoteWorkspaceRoots: [badSlashPath] }, {})
+    assert.deepEqual(fileToDefaultArray.values.remoteWorkspaceRoots, [], `${badSlashPath} file array falls back to default`)
+    assert.equal(fileToDefaultArray.sources.remoteWorkspaceRoots, 'default')
+
+    const fileToDefaultString = resolveConfig({}, { remoteWorkspaceRoots: badSlashPath }, {})
+    assert.deepEqual(fileToDefaultString.values.remoteWorkspaceRoots, [], `${badSlashPath} file string falls back to default`)
+    assert.equal(fileToDefaultString.sources.remoteWorkspaceRoots, 'default')
+  }
+
+  const validUncAndPosix = resolveConfig({ remoteWorkspaceRoots: ['//server/share/dir', '/a/b'] }, {}, {})
+  assert.deepEqual(validUncAndPosix.values.remoteWorkspaceRoots, ['//server/share/dir', '/a/b'])
+  assert.equal(validUncAndPosix.sources.remoteWorkspaceRoots, 'row')
+
+  for (const badEnv of ['relative', './foo', '~/foo', '\\\\server', '\\\\.\\pipe\\x', '//./pipe/x', '//?/C:/foo', '//server', '/a,relative', '/a\0b']) {
     const rescuedEnv = resolveConfig(
       { remoteWorkspaceRoots: ['/a'] },
       { remoteWorkspaceRoots: ['/fallback'] },
