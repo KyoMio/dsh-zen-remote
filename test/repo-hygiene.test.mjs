@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
 import { dirname, join, relative, sep } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -196,4 +198,53 @@ test('Task 6: gatewayVersion sync, release-check gating, and publish.yml gateway
     'publish.yml must check gateway-v<gatewayVersion> before pnpm publish')
   assert.match(publishYml, /git rev-parse[^\n]*refs\/tags\//,
     'publish.yml must verify refs/tags/ for gateway tag guard')
+})
+
+test('sync-doc-version catches and repairs drifted DSH badge and docs dependency version', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'zr-sync-doc-'))
+  try {
+    mkdirSync(join(dir, 'docs'), { recursive: true })
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({
+      name: 'dsh-zen-remote',
+      version: '3.2.0',
+      engines: { dsh: '>=0.2.1-alpha.2 <0.6.0-0' },
+      peerDependencies: { '@deepseek-ai/dsh-session': '^0.2.1-alpha.1 || ^0.5.0-rc.2 || ^0.4.0-alpha.1' },
+    }, null, 2) + '\n')
+    const staleReadme = '<img src="https://img.shields.io/badge/DeepSeek%20Harness-0.2.1%20%E2%80%93%200.4.0--alpha.1-4D6BFE?style=flat-square" alt="DeepSeek Harness 0.2.1 to 0.4.0-alpha.1">\n'
+    const staleDoc = '"dsh-zen-remote": "^3.1.7"\n'
+    writeFileSync(join(dir, 'README.md'), staleReadme)
+    writeFileSync(join(dir, 'README.zh-CN.md'), staleReadme)
+    writeFileSync(join(dir, 'docs', 'remote-access.en.md'), staleDoc)
+    writeFileSync(join(dir, 'docs', 'remote-access.md'), staleDoc)
+
+    const scriptPath = join(root, 'scripts', 'sync-doc-version.mjs')
+    const checkBefore = spawnSync(process.execPath, [scriptPath, '--check'], {
+      env: { ...process.env, ZR_SYNC_ROOT: dir },
+      encoding: 'utf8',
+    })
+    assert.notEqual(checkBefore.status, 0, '--check must fail when DSH badge or docs dep version drifted')
+
+    const syncRun = spawnSync(process.execPath, [scriptPath], {
+      env: { ...process.env, ZR_SYNC_ROOT: dir },
+      encoding: 'utf8',
+    })
+    assert.equal(syncRun.status, 0, syncRun.stderr || syncRun.stdout)
+
+    for (const file of ['README.md', 'README.zh-CN.md']) {
+      const text = readFileSync(join(dir, file), 'utf8')
+      assert.match(text, /DeepSeek%20Harness-0\.2\.1%20%E2%80%93%200\.5\.0--rc\.2-4D6BFE\?style=flat-square/)
+      assert.match(text, /alt="DeepSeek Harness 0\.2\.1 to 0\.5\.0-rc\.2"/)
+    }
+    for (const file of ['docs/remote-access.en.md', 'docs/remote-access.md']) {
+      assert.equal(readFileSync(join(dir, file), 'utf8'), '"dsh-zen-remote": "^3.2.0"\n')
+    }
+
+    const checkAfter = spawnSync(process.execPath, [scriptPath, '--check'], {
+      env: { ...process.env, ZR_SYNC_ROOT: dir },
+      encoding: 'utf8',
+    })
+    assert.equal(checkAfter.status, 0, checkAfter.stderr || checkAfter.stdout)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

@@ -434,7 +434,7 @@ PWA，再进来就是冷启动。插件自己的边缘手势也触发不了—�
 dsh plugin --profile web add dsh-zen-remote
 ```
 
-装完重启桌面端 App 或 `dsh web`。命令行不接受 `--profile desktop`（桌面端 profile 由 App 独占管理）；手动写法与本地开发装法见[根 README](../README.zh-CN.md#安装)。
+装完重启桌面端 App 或 `dsh web`。命令行不接受 `--profile desktop`（桌面端 profile 由 App 独占管理）；手动写法与本地开发装法见 [remote-access.md](remote-access.md#1-安装插件)。
 
 ## 构建
 
