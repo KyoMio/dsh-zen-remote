@@ -38,6 +38,8 @@ export function probeClientConfigRole(refetch = false): Promise<'host' | 'client
   if (!refetch) {
     if (probeAnswer !== undefined) return Promise.resolve(probeAnswer)
     if (probeInFlight !== undefined) return probeInFlight
+  } else {
+    probeAnswer = undefined
   }
   const generation = ++probeGeneration
   const req = fetch(CLIENT_CONFIG_ROUTE)
