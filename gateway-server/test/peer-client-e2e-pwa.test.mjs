@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import { once } from 'node:events';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 
 import WebSocket, { WebSocketServer } from 'ws';
@@ -19,11 +20,206 @@ import { ensurePeerIdentity } from '../../lib/state-store.js';
 
 import { startGateway } from '../dist/main.js';
 import { deriveHostedRouteId } from '../dist/pwa-tunnel/domain.js';
-import { ADMIN_EMAIL, ADMIN_PASSWORD, makeTmpDir, waitFor } from './helpers/fixtures.mjs';
 import { createCleanupStack } from './helpers/cleanup.mjs';
+import { ADMIN_EMAIL, ADMIN_PASSWORD, makeTmpDir, waitFor } from './helpers/fixtures.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const LAN_GATE_SCRIPT = path.resolve(HERE, '..', '..', 'lan-gate-server.cjs');
+const CHILD_LOG_TAIL_BYTES = 8 * 1024;
+
+function createTailBuffer(maxBytes = CHILD_LOG_TAIL_BYTES) {
+  let chunks = [];
+  let totalBytes = 0;
+  return {
+    push(chunk) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      if (buf.length === 0) return;
+      if (buf.length >= maxBytes) {
+        chunks = [buf.subarray(buf.length - maxBytes)];
+        totalBytes = maxBytes;
+        return;
+      }
+      chunks.push(buf);
+      totalBytes += buf.length;
+      while (totalBytes > maxBytes && chunks.length > 0) {
+        const excess = totalBytes - maxBytes;
+        if (chunks[0].length <= excess) {
+          totalBytes -= chunks[0].length;
+          chunks.shift();
+        } else {
+          chunks[0] = chunks[0].subarray(excess);
+          totalBytes -= excess;
+        }
+      }
+    },
+    toString() {
+      return Buffer.concat(chunks).toString('utf8');
+    },
+  };
+}
+
+function spawnManagedChild(t, command, args, options = {}) {
+  const stdoutBuf = createTailBuffer();
+  const stderrBuf = createTailBuffer();
+  const child = spawn(command, args, {
+    ...options,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  child.stdout?.on('data', (chunk) => stdoutBuf.push(chunk));
+  child.stderr?.on('data', (chunk) => stderrBuf.push(chunk));
+
+  let exitInfo = null;
+  let spawnError = null;
+  let resolveExited;
+  let resolveClosed;
+  let closeFallbackTimer = null;
+  const exited = new Promise((resolve) => { resolveExited = resolve; });
+  const closed = new Promise((resolve) => { resolveClosed = resolve; });
+
+  const markClosed = () => {
+    if (closeFallbackTimer !== null) {
+      clearTimeout(closeFallbackTimer);
+      closeFallbackTimer = null;
+    }
+    resolveClosed(exitInfo);
+  };
+
+  const recordExit = (info) => {
+    if (exitInfo !== null) return;
+    exitInfo = info;
+    resolveExited(info);
+    if (info.error) {
+      markClosed();
+    } else {
+      closeFallbackTimer = setTimeout(markClosed, 100);
+      closeFallbackTimer.unref?.();
+    }
+  };
+
+  child.once('error', (err) => {
+    spawnError = err;
+    recordExit({ code: null, signal: null, error: err });
+  });
+  child.once('exit', (code, signal) => {
+    recordExit({ code, signal, error: null });
+  });
+  child.once('close', (code, signal) => {
+    recordExit({ code, signal, error: null });
+    markClosed();
+  });
+
+  const formatDiagnostics = (reason) => {
+    const stdoutTail = stdoutBuf.toString().trim();
+    const stderrTail = stderrBuf.toString().trim();
+    const parts = [reason];
+    if (spawnError) parts.push(`spawnError=${spawnError.message}`);
+    if (exitInfo) parts.push(`code=${exitInfo.code} signal=${exitInfo.signal}`);
+    if (stderrTail) parts.push(`stderr tail:\n${stderrTail}`);
+    if (stdoutTail) parts.push(`stdout tail:\n${stdoutTail}`);
+    return parts.join('\n');
+  };
+
+  const stop = async () => {
+    if (exitInfo !== null || child.exitCode !== null || child.signalCode !== null) {
+      await closed;
+      return;
+    }
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+    }, 2000);
+    timer.unref?.();
+    try { child.kill('SIGTERM'); } catch {}
+    try {
+      await closed;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  if (t && typeof t.after === 'function') {
+    t.after(stop);
+  }
+
+  return {
+    child,
+    get pid() { return child.pid; },
+    get exitInfo() { return exitInfo; },
+    exited,
+    closed,
+    stdoutTail: () => stdoutBuf.toString(),
+    stderrTail: () => stderrBuf.toString(),
+    formatDiagnostics,
+    stop,
+  };
+}
+
+function readLanGateRuntime(runtimePath) {
+  try {
+    return JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
+  } catch (err) {
+    if (err && (err.code === 'ENOENT' || err instanceof SyntaxError)) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+async function waitForLanGateRuntime(managed, runtimePath, {
+  requireHostedPort = true,
+  label = requireHostedPort ? 'both gateway listeners' : 'lan-gate listener',
+  timeoutMs = 5000,
+} = {}) {
+  const ac = new AbortController();
+  const abortOnExit = () => {
+    if (!ac.signal.aborted) {
+      ac.abort(new Error(managed.formatDiagnostics(`${label}: lan-gate-server exited prematurely`)));
+    }
+  };
+  managed.closed.then(abortOnExit);
+
+  let ports = null;
+  try {
+    await waitFor(() => {
+      if (managed.exitInfo !== null) return false;
+      const parsed = readLanGateRuntime(runtimePath);
+      if (!parsed || parsed.pid !== managed.pid || !(parsed.port > 0)) return false;
+      if (requireHostedPort && !(parsed.hostedPort > 0)) return false;
+      if (managed.exitInfo !== null) return false;
+      ports = parsed;
+      return true;
+    }, label, timeoutMs, { signal: ac.signal });
+  } catch (err) {
+    if (ac.signal.aborted) {
+      throw ac.signal.reason;
+    }
+    if (managed.exitInfo !== null) {
+      await managed.closed;
+      throw new Error(managed.formatDiagnostics(`${label}: lan-gate-server exited prematurely`));
+    }
+    throw new Error(managed.formatDiagnostics(err instanceof Error ? err.message : String(err)), { cause: err });
+  } finally {
+    if (!ac.signal.aborted) ac.abort();
+  }
+  if (managed.exitInfo !== null) {
+    await managed.closed;
+    throw new Error(managed.formatDiagnostics(`${label}: lan-gate-server exited prematurely`));
+  }
+  return ports;
+}
+
+function startManagedLanGate(t, envOverrides) {
+  return spawnManagedChild(t, process.execPath, [LAN_GATE_SCRIPT], {
+    env: {
+      ...process.env,
+      LAN_GATE_PORT: '0',
+      LAN_GATE_HOST: '127.0.0.1',
+      LAN_GATE_HOSTED_PORT: '0',
+      LAN_GATE_HOSTED_ENABLED: '1',
+      LAN_GATE_NO_BROWSER: '1',
+      ...envOverrides,
+    },
+  });
+}
 
 async function httpRequest(baseUrl, method, urlPath, { headers = {}, cookie, body, sendOrigin = true } = {}) {
   const target = new URL(urlPath, baseUrl);
@@ -71,7 +267,9 @@ async function httpRequest(baseUrl, method, urlPath, { headers = {}, cookie, bod
 
 describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngine <-> lan-gate)', () => {
   test('Full stack: external unconfigured guidance -> live wildcard activation -> QR ticket -> cookie/header strip -> WS echo -> custom subdomain', { timeout: 25_000 }, async (t) => {
+    const cleanup = createCleanupStack(t);
     const tmpRoot = makeTmpDir('zr-cross-pwa-e2e-');
+    cleanup.rmTempDir(tmpRoot);
     const gwDataDir = path.join(tmpRoot, 'gw-data');
     const pluginHome = path.join(tmpRoot, 'plugin-home');
     fs.mkdirSync(gwDataDir, { recursive: true });
@@ -136,15 +334,15 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
         ws.on('message', (data) => ws.send(`dsh-ws:${data.toString('utf8')}`));
       });
     });
-    t.after(() => {
-      for (const c of upstreamWss.clients) c.terminate();
-      upstreamWss.close();
-      upstreamServer.closeAllConnections?.();
-      upstreamServer.close();
-    });
     upstreamServer.listen(0, '127.0.0.1');
     await once(upstreamServer, 'listening');
     const upstreamPort = upstreamServer.address().port;
+    cleanup.add(() => {
+      for (const c of upstreamWss.clients) c.terminate();
+      upstreamWss.close();
+      upstreamServer.closeAllConnections?.();
+      return new Promise((resolve) => upstreamServer.close(() => resolve()));
+    });
 
     const gw = await startGateway({
       port: 0,
@@ -160,33 +358,16 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       publicUrl: 'https://zr.local',
     });
 
-    t.after(() => gw.close());
-    const lanChild = spawn(process.execPath, [LAN_GATE_SCRIPT], {
-      env: {
-        ...process.env,
-        DSH_HOME: pluginHome,
-        LAN_GATE_PORT: '0',
-        LAN_GATE_HOST: '127.0.0.1',
-        LAN_GATE_TARGET_PORT: String(upstreamPort),
-        LAN_GATE_RELAY_SECRET: relaySecret,
-        LAN_GATE_HOSTED_SECRET: hostedSecret,
-        LAN_GATE_HOSTED_PORT: '0',
-        LAN_GATE_HOSTED_ENABLED: '1',
-        LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT: 'true',
-        LAN_GATE_HOSTED_GRANT_VERIFY_URL: `http://127.0.0.1:${upstreamPort}/_dsh/zen-remote/hosted/redeem-grant`,
-        LAN_GATE_NO_BROWSER: '1',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
+    cleanup.add(() => gw.close());
+    const lanChild = startManagedLanGate(null, {
+      DSH_HOME: pluginHome,
+      LAN_GATE_TARGET_PORT: String(upstreamPort),
+      LAN_GATE_RELAY_SECRET: relaySecret,
+      LAN_GATE_HOSTED_SECRET: hostedSecret,
+      LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT: 'true',
+      LAN_GATE_HOSTED_GRANT_VERIFY_URL: `http://127.0.0.1:${upstreamPort}/_dsh/zen-remote/hosted/redeem-grant`,
     });
-
-    t.after(async () => {
-      if (lanChild.exitCode !== null || lanChild.signalCode !== null) return;
-      const exited = once(lanChild, 'exit');
-      const timer = setTimeout(() => lanChild.kill('SIGKILL'), 2000);
-      lanChild.kill('SIGTERM');
-      try { await exited; } finally { clearTimeout(timer); }
-    });
-    t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+    cleanup.add(() => lanChild.stop());
     let wsClient = null;
     let peerEngine = null;
     let splice = null;
@@ -197,12 +378,11 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
 
     try {
       const runtimePath = path.join(pluginHome, 'lan-gate-runtime.json');
-      await waitFor(() => {
-        if (!fs.existsSync(runtimePath)) return false;
-        const ports = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
-        return ports.pid === lanChild.pid && ports.port > 0 && ports.hostedPort > 0;
-      }, 'both gateway listeners');
-      const { port: lanPort, hostedPort: hostedLoopPort } = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
+      const { port: lanPort, hostedPort: hostedLoopPort } = await waitForLanGateRuntime(
+        lanChild,
+        runtimePath,
+        { requireHostedPort: true, label: 'both gateway listeners' },
+      );
 
       const login = await httpRequest(gw.base, 'POST', '/api/v1/auth/login', {
         body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD },
@@ -437,7 +617,9 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
 
   test('WebRTC direct upgrade via /pwa/direct/ice + /pwa/direct/signal and Road B fallback on DataChannel close', { timeout: 25_000 }, async (t) => {
     const ndc = await import('node-datachannel');
+    const cleanup = createCleanupStack(t);
     const tmpRoot = makeTmpDir('zr-cross-pwa-webrtc-');
+    cleanup.rmTempDir(tmpRoot);
     const gwDataDir = path.join(tmpRoot, 'gw-data');
     const pluginHome = path.join(tmpRoot, 'plugin-home');
     fs.mkdirSync(gwDataDir, { recursive: true });
@@ -484,13 +666,13 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
         via: req.headers['x-zen-remote-via'] ?? null,
       }));
     });
-    t.after(() => {
-      upstreamServer.closeAllConnections?.();
-      upstreamServer.close();
-    });
     upstreamServer.listen(0, '127.0.0.1');
     await once(upstreamServer, 'listening');
     const upstreamPort = upstreamServer.address().port;
+    cleanup.add(() => {
+      upstreamServer.closeAllConnections?.();
+      return new Promise((resolve) => upstreamServer.close(() => resolve()));
+    });
 
     directBridge = new HostedDirectBridge({
       getTargetPort: () => upstreamPort,
@@ -498,7 +680,7 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       gatherTimeoutMs: 1500,
     });
     assert.equal(await directBridge.isAvailable(), true);
-    t.after(() => directBridge.close());
+    cleanup.add(() => directBridge.close());
 
     const gw = await startGateway({
       port: 0,
@@ -513,32 +695,16 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       relayRateKbps: 10240,
       publicUrl: 'https://zr.local',
     });
-    t.after(() => gw.close());
+    cleanup.add(() => gw.close());
 
-    const lanChild = spawn(process.execPath, [LAN_GATE_SCRIPT], {
-      env: {
-        ...process.env,
-        DSH_HOME: pluginHome,
-        LAN_GATE_PORT: '0',
-        LAN_GATE_HOST: '127.0.0.1',
-        LAN_GATE_TARGET_PORT: String(upstreamPort),
-        LAN_GATE_RELAY_SECRET: relaySecret,
-        LAN_GATE_HOSTED_SECRET: hostedSecret,
-        LAN_GATE_HOSTED_PORT: '0',
-        LAN_GATE_HOSTED_ENABLED: '1',
-        LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT: 'true',
-        LAN_GATE_NO_BROWSER: '1',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
+    const lanChild = startManagedLanGate(null, {
+      DSH_HOME: pluginHome,
+      LAN_GATE_TARGET_PORT: String(upstreamPort),
+      LAN_GATE_RELAY_SECRET: relaySecret,
+      LAN_GATE_HOSTED_SECRET: hostedSecret,
+      LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT: 'true',
     });
-    t.after(async () => {
-      if (lanChild.exitCode !== null || lanChild.signalCode !== null) return;
-      const exited = once(lanChild, 'exit');
-      const timer = setTimeout(() => lanChild.kill('SIGKILL'), 2000);
-      lanChild.kill('SIGTERM');
-      try { await exited; } finally { clearTimeout(timer); }
-    });
-    t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+    cleanup.add(() => lanChild.stop());
 
     let peerEngine = null;
     let splice = null;
@@ -550,12 +716,11 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
 
     try {
       const runtimePath = path.join(pluginHome, 'lan-gate-runtime.json');
-      await waitFor(() => {
-        if (!fs.existsSync(runtimePath)) return false;
-        const ports = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
-        return ports.pid === lanChild.pid && ports.port > 0 && ports.hostedPort > 0;
-      }, 'both gateway listeners');
-      const { port: lanPort, hostedPort: hostedLoopPort } = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
+      const { port: lanPort, hostedPort: hostedLoopPort } = await waitForLanGateRuntime(
+        lanChild,
+        runtimePath,
+        { requireHostedPort: true, label: 'both gateway listeners' },
+      );
 
       const login = await httpRequest(gw.base, 'POST', '/api/v1/auth/login', {
         body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD },
@@ -796,36 +961,20 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
     });
     await gw.store.transitionMemberStatus(network.id, identity.nodeId, 'approve');
 
-    const lanGateProc = spawn(process.execPath, [LAN_GATE_SCRIPT], {
-      env: {
-        ...process.env,
-        DSH_HOME: pluginHome,
-        LAN_GATE_PORT: '0',
-        LAN_GATE_HOST: '127.0.0.1',
-        LAN_GATE_TARGET_PORT: String(upstreamPort),
-        LAN_GATE_RELAY_SECRET: relaySecret,
-        LAN_GATE_HOSTED_SECRET: hostedSecret,
-        LAN_GATE_HOSTED_PORT: '0',
-        LAN_GATE_HOSTED_ENABLED: '1',
-        LAN_GATE_NO_BROWSER: '1',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
+    const lanGateProc = startManagedLanGate(null, {
+      DSH_HOME: pluginHome,
+      LAN_GATE_TARGET_PORT: String(upstreamPort),
+      LAN_GATE_RELAY_SECRET: relaySecret,
+      LAN_GATE_HOSTED_SECRET: hostedSecret,
     });
-    cleanup.add(async () => {
-      if (lanGateProc.exitCode !== null || lanGateProc.signalCode !== null) return;
-      const exited = once(lanGateProc, 'exit');
-      const timer = setTimeout(() => lanGateProc.kill('SIGKILL'), 2000);
-      lanGateProc.kill('SIGTERM');
-      try { await exited; } finally { clearTimeout(timer); }
-    });
+    cleanup.add(() => lanGateProc.stop());
 
     const runtimePath = path.join(pluginHome, 'lan-gate-runtime.json');
-    await waitFor(() => {
-      if (!fs.existsSync(runtimePath)) return false;
-      const ports = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
-      return ports.pid === lanGateProc.pid && ports.port > 0;
-    }, 'lan-gate listener');
-    const { port: lanGatePort } = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
+    const { port: lanGatePort } = await waitForLanGateRuntime(
+      lanGateProc,
+      runtimePath,
+      { requireHostedPort: false, label: 'lan-gate listener' },
+    );
 
     const manager = new HostedPwaManager({
       dshHome: pluginHome,
@@ -866,5 +1015,154 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
     assert.ok(!htmlRes.text.includes('turn-e2e-secret-value'), 'pwaBoot must never embed TURN credentials');
     assert.ok(!htmlRes.text.includes('turn-e2e-user'), 'pwaBoot must never embed TURN usernames');
     assert.ok(!htmlRes.text.includes('"iceServers"'), 'pwaBoot must never embed raw iceServers');
+  });
+});
+
+describe('E2E harness reliability helpers', () => {
+  test('waitFor propagates predicate exceptions immediately and readLanGateRuntime retries ENOENT/SyntaxError', async (t) => {
+    const cleanup = createCleanupStack(t);
+    const tmpDir = makeTmpDir('zr-waitfor-runtime-');
+    cleanup.rmTempDir(tmpDir);
+
+    let attempts = 0;
+    const startedAt = performance.now();
+    await assert.rejects(
+      () => waitFor(() => {
+        attempts += 1;
+        throw new TypeError('unexpected programming bug');
+      }, 'must not swallow predicate error', 5000),
+      (err) => {
+        assert.ok(err instanceof TypeError);
+        assert.equal(err.message, 'unexpected programming bug');
+        return true;
+      },
+    );
+    assert.equal(attempts, 1);
+    assert.ok(performance.now() - startedAt < 1000, 'predicate exception should fail immediately without waiting for timeout');
+
+    const runtimePath = path.join(tmpDir, 'lan-gate-runtime.json');
+    assert.equal(readLanGateRuntime(runtimePath), null, 'ENOENT should return null for retry');
+    fs.writeFileSync(runtimePath, '{"pid": 123, "port":', 'utf8');
+    assert.equal(readLanGateRuntime(runtimePath), null, 'truncated JSON should return null for retry');
+    fs.writeFileSync(runtimePath, JSON.stringify({ pid: 123, port: 4321, hostedPort: 5432 }), 'utf8');
+    assert.deepEqual(readLanGateRuntime(runtimePath), { pid: 123, port: 4321, hostedPort: 5432 });
+  });
+
+  test('waitForLanGateRuntime fails fast with exit code and stderr tail on premature child exit', async (t) => {
+    const cleanup = createCleanupStack(t);
+    const tmpDir = makeTmpDir('zr-managed-child-crash-');
+    cleanup.rmTempDir(tmpDir);
+    const runtimePath = path.join(tmpDir, 'lan-gate-runtime.json');
+
+    const managed = spawnManagedChild(null, process.execPath, [
+      '-e',
+      'console.error("fatal-startup-boom"); process.exit(42);',
+    ]);
+    cleanup.add(() => managed.stop());
+
+    const startedAt = performance.now();
+    await assert.rejects(
+      () => waitForLanGateRuntime(managed, runtimePath, { timeoutMs: 5000 }),
+      (err) => {
+        assert.match(err.message, /code=42/);
+        assert.match(err.message, /fatal-startup-boom/);
+        return true;
+      },
+    );
+    const elapsedMs = performance.now() - startedAt;
+    assert.ok(elapsedMs < 3500, `expected fast failure on premature exit, took ${elapsedMs.toFixed(1)}ms`);
+  });
+
+  test('spawnManagedChild drains >64 KiB stdout without deadlocking and bounds retained tail', async (t) => {
+    const managed = spawnManagedChild(t, process.execPath, [
+      '-e',
+      'process.stdout.write("A".repeat(128 * 1024) + "TAIL-MARKER");',
+    ]);
+    await managed.closed;
+    assert.equal(managed.exitInfo?.code, 0);
+    const tail = managed.stdoutTail();
+    assert.ok(tail.endsWith('TAIL-MARKER'));
+    assert.ok(Buffer.byteLength(tail, 'utf8') <= CHILD_LOG_TAIL_BYTES);
+  });
+
+  test('waitForLanGateRuntime rejects if child writes runtime.json and exits non-zero before stdio close', async (t) => {
+    const cleanup = createCleanupStack(t);
+    const tmpDir = makeTmpDir('zr-runtime-then-exit-');
+    cleanup.rmTempDir(tmpDir);
+    const runtimePath = path.join(tmpDir, 'lan-gate-runtime.json');
+
+    const managed = spawnManagedChild(null, process.execPath, [
+      '-e',
+      [
+        'const fs = require("node:fs");',
+        'const { spawn } = require("node:child_process");',
+        `fs.writeFileSync(${JSON.stringify(runtimePath)}, JSON.stringify({ pid: process.pid, port: 43210, hostedPort: 43211 }));`,
+        // Keep inherited stdio open briefly in a grandchild so exit fires before close.
+        'const keeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60)"], { stdio: "inherit" });',
+        'keeper.unref();',
+        'console.error("crash-after-runtime-write");',
+        'process.exit(23);',
+      ].join(' '),
+    ]);
+    cleanup.add(() => managed.stop());
+
+    // Wait for exit event so exitInfo is populated while stdio close is still pending.
+    await managed.exited;
+    assert.equal(managed.exitInfo?.code, 23);
+
+    await assert.rejects(
+      () => waitForLanGateRuntime(managed, runtimePath, { timeoutMs: 5000 }),
+      (err) => {
+        assert.match(err.message, /code=23/);
+        assert.match(err.message, /crash-after-runtime-write/);
+        return true;
+      },
+    );
+  });
+
+  test('waitFor aborts promptly when options.signal fires during in-flight async predicate', async () => {
+    // Polling phase abort
+    {
+      const ac = new AbortController();
+      let resolvePending;
+      const pending = new Promise((resolve) => { resolvePending = resolve; });
+      const startedAt = performance.now();
+      const timer = setTimeout(() => ac.abort(new Error('aborted-during-poll')), 25);
+      try {
+        await assert.rejects(
+          () => waitFor(() => pending, 'in-flight poll', 5000, { signal: ac.signal }),
+          (err) => {
+            assert.equal(err.message, 'aborted-during-poll');
+            return true;
+          },
+        );
+      } finally {
+        clearTimeout(timer);
+        resolvePending(true);
+      }
+      assert.ok(performance.now() - startedAt < 1000, 'should abort promptly without waiting for predicate');
+    }
+
+    // Final evaluation phase abort (timeoutMs = 0 skips polling loop)
+    {
+      const ac = new AbortController();
+      let rejectPending;
+      const pending = new Promise((_, reject) => { rejectPending = reject; });
+      const startedAt = performance.now();
+      const timer = setTimeout(() => ac.abort(new Error('aborted-during-final')), 25);
+      try {
+        await assert.rejects(
+          () => waitFor(() => pending, 'in-flight final', 0, { signal: ac.signal }),
+          (err) => {
+            assert.equal(err.message, 'aborted-during-final');
+            return true;
+          },
+        );
+      } finally {
+        clearTimeout(timer);
+        rejectPending(new Error('late-predicate-error-must-not-be-unhandled'));
+      }
+      assert.ok(performance.now() - startedAt < 1000, 'should abort promptly in final evaluation');
+    }
   });
 });
