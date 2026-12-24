@@ -536,6 +536,7 @@
     if (stableDirectTimer) { clearTimeout(stableDirectTimer); stableDirectTimer = null }
     if (hiddenReleaseTimer) { clearTimeout(hiddenReleaseTimer); hiddenReleaseTimer = null }
     connecting = false
+    cancelInFlightHandshake()
     if (reason) {
       recordFailure(reason)
       if (stats.turnConfigured && hasOwn(ICE_FAILURE_REASONS, reason) && lastAttemptPolicy !== 'relay') {
@@ -567,8 +568,12 @@
       }
     })
     pendingHttp.clear()
-    pendingWs.forEach(function (ws) { ws._closeFromBridge(1006, reason) })
+    var wsList = []
+    pendingWs.forEach(function (ws) { wsList.push(ws) })
     pendingWs.clear()
+    for (var wi = 0; wi < wsList.length; wi += 1) {
+      try { wsList[wi]._closeFromBridge(1006, reason) } catch (e) {}
+    }
     var channel = dc
     var peer = pc
     dc = null
@@ -576,7 +581,7 @@
     try { if (channel) channel.close() } catch (e) {}
     try { if (peer) peer.close() } catch (e) {}
     emitConnectionState('road-b', reason)
-    if (shouldRestart) scheduleIceRestart(immediateRestart === true)
+    if (shouldRestart && !directDisabled && !isAuthLost()) scheduleIceRestart(immediateRestart === true)
   }
 
   function isAuthLost() {
@@ -604,6 +609,7 @@
     if (authLost) return
     authLost = true
     directDisabled = true
+    try { pwa.authLost = true } catch (e) {}
     if (restartTimer) { clearTimeout(restartTimer); restartTimer = null }
     if (networkChangeTimer) { clearTimeout(networkChangeTimer); networkChangeTimer = null }
     fallbackToRoadB(reason || 'auth-lost', false)
@@ -649,6 +655,7 @@
   }
 
   function startWatchdog() {
+    if (directDisabled || isAuthLost() || mode !== 'direct' || !dc) return
     if (pingTimer) clearInterval(pingTimer)
     lastPongAt = Date.now()
     pingTimer = setInterval(function () {
@@ -937,6 +944,7 @@
       finish(stunListToIceServers(fallbackStuns), fallbackStuns)
     }
     if (typeof NativeFetch !== 'function') { fallback('no-fetch'); return }
+    if (typeof activeIceCancel === 'function') { try { activeIceCancel() } catch (e) {} }
     ctrl = typeof AbortController === 'function' ? new AbortController() : null
     activeIceCancel = cancelIce
     timer = setTimeout(function () {
@@ -959,6 +967,12 @@
     }
     Promise.resolve(request).then(function (res) {
       if (settled) return null
+      if (isStale()) {
+        settled = true
+        if (timer) { clearTimeout(timer); timer = null }
+        if (activeIceCancel === cancelIce) activeIceCancel = null
+        return null
+      }
       if (res && (res.status === 401 || res.status === 403)) {
         settled = true
         if (timer) { clearTimeout(timer); timer = null }
@@ -974,6 +988,12 @@
       return res.json()
     }).then(function (data) {
       if (settled) return
+      if (isStale()) {
+        settled = true
+        if (timer) { clearTimeout(timer); timer = null }
+        if (activeIceCancel === cancelIce) activeIceCancel = null
+        return
+      }
       if (!data || data.ok === false) { fallback('invalid-response'); return }
       var ice = sanitizeIceServers(data.iceServers)
       var stuns = sanitizeStunList(data.stunServers)
@@ -988,6 +1008,7 @@
 
   function connectDirect() {
     if (directDisabled || isAuthLost() || connecting) return
+    cancelInFlightHandshake()
     connecting = true
     var token = ++connectToken
     stats.localCandidateType = null
@@ -997,6 +1018,7 @@
     stats.remoteCandidatesByType = emptyCandidateCounts()
     clearIceTimers()
     emitConnectionState(restartAttempt > 0 ? 'reconnecting' : 'connecting', restartAttempt > 0 ? 'ice-restart' : 'boot')
+    if (directDisabled || isAuthLost() || !connecting || token !== connectToken) return
     loadIceConfig(token, function (iceServers, stuns) {
       if (directDisabled || isAuthLost() || !connecting || token !== connectToken) return
       startDirectPeer(iceServers, stuns)
@@ -1052,7 +1074,7 @@
       pumpDcOutbound(channel)
     }
     channel.onopen = function () {
-      if (dc !== channel) return
+      if (dc !== channel || directDisabled || isAuthLost()) return
       clearIceTimers()
       mode = 'direct'
       stats.mode = 'direct'
@@ -1065,6 +1087,7 @@
         }
       }, STABLE_DIRECT_MS)
       emitConnectionState('direct', 'channel-open')
+      if (dc !== channel || pc !== peer || mode !== 'direct' || directDisabled || isAuthLost()) return
       inspectSelectedCandidatePair(peer)
       startWatchdog()
     }
@@ -1158,10 +1181,11 @@
     Promise.resolve(offerPromise).catch(function (err) {
       throw tagDirectError('sdp-offer-error', err)
     }).then(function (offer) {
-      if (pc !== peer) return
+      if (pc !== peer || directDisabled || isAuthLost()) return
       return Promise.resolve(peer.setLocalDescription(offer)).catch(function (err) {
         throw tagDirectError('sdp-offer-error', err)
       }).then(function () {
+        if (pc !== peer || directDisabled || isAuthLost()) return
         if (peer.iceGatheringState === 'complete') {
           gatherDone = true
           return
@@ -1181,6 +1205,7 @@
             if (gatherDone || settleTimer) return
             settleTimer = setTimeout(finishGather, ICE_GATHER_SETTLE_MS)
           }
+          if (typeof activeGatherCancel === 'function') { try { activeGatherCancel() } catch (e) {} }
           var maxTimer = setTimeout(finishGather, ICE_GATHER_MAX_MS)
           activeGatherCancel = finishGather
           onSettleCandidateArrived = armSettleTimer
@@ -1190,7 +1215,8 @@
           }
         })
       }).then(function () {
-        if (pc !== peer) return null
+        if (pc !== peer || directDisabled || isAuthLost()) return null
+        if (typeof activeSignalCancel === 'function') { try { activeSignalCancel() } catch (e) {} }
         var signalCtrl = typeof AbortController === 'function' ? new AbortController() : null
         var signalTimer = signalCtrl ? setTimeout(function () {
           signalTimedOut = true
@@ -1217,8 +1243,12 @@
           var reason = (signalTimedOut || (err && err.name === 'AbortError')) ? 'signal-timeout' : 'signal-network-error'
           throw tagDirectError(reason, err)
         }).then(function (res) {
-          if (pc !== peer) return null
+          if (pc !== peer || directDisabled || isAuthLost()) return null
           var status = res ? res.status : 0
+          if (status === 401 || status === 403) {
+            stopForAuthLost('signal-' + status)
+            return null
+          }
           var ok = Boolean(res && res.ok)
           return Promise.resolve(res && typeof res.json === 'function' ? res.json() : null)
             .catch(function (err) {
@@ -1235,7 +1265,7 @@
         })
       })
     }).then(function (result) {
-      if (pc !== peer || !result) return null
+      if (pc !== peer || directDisabled || isAuthLost() || !result) return null
       connecting = false
       var ans = result.body
       var reason = ans && typeof ans.reason === 'string' ? ans.reason : ''
@@ -1262,7 +1292,7 @@
       return Promise.resolve(peer.setRemoteDescription({ type: ans.answerType || 'answer', sdp: ans.answerSdp })).catch(function (err) {
         throw tagDirectError('sdp-answer-error', err)
       }).then(function () {
-        if (pc !== peer) return
+        if (pc !== peer || directDisabled || isAuthLost()) return
         if (Array.isArray(ans.candidates)) {
           ans.candidates.forEach(function (c) {
             if (c && c.candidate) {
@@ -1275,7 +1305,7 @@
             }
           })
         }
-        if (pc === peer && dc === channel && channel.readyState !== 'open' && !iceConnectTimer) {
+        if (pc === peer && dc === channel && !directDisabled && !isAuthLost() && channel.readyState !== 'open' && !iceConnectTimer) {
           iceConnectTimer = setTimeout(function () {
             iceConnectTimer = null
             if (pc === peer && dc === channel && channel.readyState !== 'open') {
@@ -1285,7 +1315,7 @@
         }
       })
     }).catch(function (err) {
-      if (pc !== peer) return
+      if (pc !== peer || directDisabled || isAuthLost()) return
       var reason = err && typeof err.directReason === 'string'
         ? err.directReason
         : (err && err.name === 'AbortError' ? 'signal-timeout' : 'signal-error')
@@ -1538,7 +1568,9 @@
     var isWsCancelled = function () { return aborted || wsObj.readyState === WS_CLOSED }
     function dispatchWs(evName, propName, evObj) {
       var propFn = wsObj[propName]
-      if (typeof propFn === 'function') propFn(evObj)
+      if (typeof propFn === 'function') {
+        try { propFn(evObj) } catch (e) {}
+      }
       var list = listeners[evName] ? listeners[evName].slice() : []
       if (listeners[evName]) {
         listeners[evName] = listeners[evName].filter(function (item) {
@@ -1546,7 +1578,7 @@
         })
       }
       for (var li = 0; li < list.length; li += 1) {
-        list[li].fn(evObj)
+        try { list[li].fn(evObj) } catch (e) {}
       }
     }
     var wsObj = {

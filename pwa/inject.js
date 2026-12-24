@@ -293,12 +293,12 @@
       navigator.serviceWorker.addEventListener('message', function (ev) {
         if (!ev || !ev.data) return
         if (ev.data.type === 'dsh-pwa-auth-lost') {
-          reportPwaDiag('sw-auth-lost', '')
           authLost = true
           if (window.__DSH_PWA__) {
             window.__DSH_PWA__.pendingNotificationSession = null
             window.__DSH_PWA__.authLost = true
           }
+          reportPwaDiag('sw-auth-lost', '')
           warmSignalGeneration += 1
           cancelShellWarmReady()
           stopBootGuard()
