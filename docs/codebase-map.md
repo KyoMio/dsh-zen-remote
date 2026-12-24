@@ -79,6 +79,7 @@
 | `src/client/compat/conversation-header.ts` | 会话顶栏槽位选择器 `CONVERSATION_HEADER` 唯一来源，避免误选提问卡片（护栏 ③） |
 | `src/client/compat/host-contracts.ts` | 手机/PWA 依赖的宿主选择器与 DOM 契约单源（会话面板、旧触发器等），不含 React 与样式依赖 |
 | `src/client/effects/remote-workspace-sidebar.ts` | 桌面侧栏远程工作区增强：状态徽标/标题槽、隐藏与折叠策略，仅在存在远程工作区行时注入样式 |
+| `src/client/effects/remote-workspace-guard.ts` | 远程工作区管理入口守卫（桌面门前挂载，`host` 角色静默）：识别 `workspace:zr~` 上下文菜单中的编辑/重命名/删除项并拦截弹出双语提示，保留新建会话与本地工作区无影响 |
 | `src/client/effects/dom-observer-bus.ts` | 移动端共享按帧批处理 `document.body` `MutationObserver` 调度器：合并容忍一帧延迟的订阅方、`requestAnimationFrame` 合帧派发、按节点/属性过滤并在零订阅时自动断开 |
 | `src/client/effects/session-panel-bridge.ts` | 手机活动药丸与会话面板的桥接状态机（0.2.x 无面板时交回旧触发 overlay） |
 | `src/client/mobile-workspace-list.ts` | 手机 PWA 工作区列表整形纯函数（本地/远程分组、标题与状态摘要、目录订阅判定） |
@@ -95,6 +96,7 @@
 | `src/client-data/remote-drop.ts` | 远程会话拖拽决策纯函数（识别虚拟会话并重包 File，去掉本机快路径路径避免远端坏附件） |
 | `src/client-data/remote-status.ts` | 子客户端连接状态轮询存储与解析（多服务端映射、按会话解析各自服务端状态） |
 | `src/client-data/remote-workspace-sidebar.ts` | 远程工作区侧栏/手机列表共享的标题解析、状态描述与折叠存储纯函数 |
+| `src/client-data/remote-workspace-guard.ts` | 远程工作区上下文菜单不支持操作分类与中英双语提示文案纯函数 |
 | `src/client-data/remote-workspace-visibility.ts` | 侧栏隐藏远程工作区行判定与 DOM 标记属性（`data-zr-hidden-ws`） |
 | `src/client-data/settings-form.ts` | 设置页表单与状态投影纯逻辑（配置来源、设备、宿主 PWA 引导视图） |
 | `src/client-data/shares.ts` | 共享会话轮询存储与状态解析（供远程分享入口与设置页共享列表使用） |

@@ -1011,7 +1011,7 @@ test('0.3.0-alpha.1: execHostOption/*, rewind/rewind, sidechat/archiveUnused, ag
   }
 })
 
-test('0.4.0-alpha.1: workspace/updateEnvironment stays local-only, workspace/checkResources is allowed for invoke, and session/page stays retained', () => {
+test('0.4.0-alpha.1: workspace/updateEnvironment and workspace/checkResources stay local-only, and session/page stays retained', () => {
   // workspace/updateEnvironment stays local-only (consistent with workspace/rename, create, delete)
   assert.deepEqual(
     decideInvoke(
@@ -1029,21 +1029,20 @@ test('0.4.0-alpha.1: workspace/updateEnvironment stays local-only, workspace/che
     'workspace/updateEnvironment stream refused',
   )
 
-  // workspace/checkResources is a field-less read-only invoke (zero-share gate lives in relay-server)
+  // workspace/checkResources carries only { resources } and stays local-only
   assert.deepEqual(
     decideInvoke(
       'workspace',
       'checkResources',
       { request: { resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
-      no,
+      yes,
     ),
-    { allow: true },
-    'workspace/checkResources invoke is allowed by the method registry',
+    { allow: false, reason: 'forbidden-method' },
+    'workspace/checkResources is not relayed',
   )
   assert.deepEqual(
     decideStream('workspace', 'checkResources', { request: { resources: [] } }, yes),
     { allow: false, reason: 'forbidden-method' },
-    'workspace/checkResources stream refused',
   )
 
   // Retain 0.3.x session/page compatibility and admit 0.4.0-alpha.1 session/events,

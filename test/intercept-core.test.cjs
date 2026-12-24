@@ -3073,11 +3073,9 @@ test('0.3.0-alpha.1: agentPresets/composed, sidechat/archiveUnused, terminal/han
   handle.uninstall()
 })
 
-test('0.4.0-alpha.1: workspace/updateEnvironment stays local-only, workspace/checkResources is registered as read-only, workspace/insertSessionBefore virtualizes defaultEnvironmentId, and session/page stays registered', async () => {
+test('0.4.0-alpha.1: workspace/updateEnvironment and workspace/checkResources stay local-only, workspace/insertSessionBefore virtualizes defaultEnvironmentId, and session/page stays registered', async () => {
   assert.equal(CLIENT_METHOD_FIELDS['workspace/updateEnvironment'], undefined)
-  assert.deepEqual(CLIENT_METHOD_FIELDS['workspace/checkResources'], [])
-  assert.equal(REMOTE_READ_METHODS.has('workspace/checkResources'), true)
-  assert.equal(isRemoteWrite('workspace/checkResources'), false)
+  assert.equal(CLIENT_METHOD_FIELDS['workspace/checkResources'], undefined)
   assert.deepEqual(CLIENT_METHOD_FIELDS['session/page'], ['request.address'])
 
   const gateway = new FakeTypertGateway()
@@ -3128,13 +3126,13 @@ test('0.4.0-alpha.1: workspace/updateEnvironment stays local-only, workspace/che
   assert.equal(gateway.rpcCalls.length, 1)
   assert.equal(gateway.rpcCalls[0].endpoint, 'workspace/updateEnvironment')
 
-  // workspace/checkResources with unknown/local paths passes through to local gateway
+  // workspace/checkResources carries only { resources } and stays local-only
   const checkRes = await gateway.rpcBridge(
     'workspace/checkResources',
     {
       args: {
         request: {
-          resources: [{ kind: 'dir', path: '/local/missing' }],
+          resources: [{ kind: 'dir', path: '/srv/missing' }],
         },
       },
     },
@@ -3142,7 +3140,7 @@ test('0.4.0-alpha.1: workspace/updateEnvironment stays local-only, workspace/che
     undefined,
   )
   assert.equal(checkRes.ok, true)
-  assert.equal(relay.invokes.length, 0, 'local-only workspace/checkResources never enters the relay')
+  assert.equal(relay.invokes.length, 0, 'workspace/checkResources never enters the relay')
   assert.equal(gateway.rpcCalls.length, 2)
   assert.equal(gateway.rpcCalls[1].endpoint, 'workspace/checkResources')
 
@@ -3691,37 +3689,78 @@ test('T2: session/prompt referencing an unshared session B does not close live s
   handle.uninstall()
 })
 
-test('workspace/checkResources: routes remote workspace & environment paths, merges mixed batches in order, and cleans up on removal', async () => {
+test('remote workspace management endpoints return specific localized (zh / en) remote-unsupported messages', async () => {
+  const cases = [
+    {
+      endpoint: 'workspace/updateEnvironment',
+      args: { request: { environmentId: toVirtual(SERVER_ID, '#2~env-1'), resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
+      zhMatch: /编辑远程工作区/,
+      enMatch: /Editing remote workspaces/,
+    },
+    {
+      endpoint: 'workspace/rename',
+      args: { request: { workspaceId: toVirtual(SERVER_ID, 'w-1'), name: 'Renamed' } },
+      zhMatch: /重命名远程工作区/,
+      enMatch: /Renaming remote workspaces/,
+    },
+    {
+      endpoint: 'workspace/delete',
+      args: { request: { workspaceId: toVirtual(SERVER_ID, 'w-1') } },
+      zhMatch: /删除远程工作区/,
+      enMatch: /Deleting remote workspaces/,
+    },
+    {
+      endpoint: 'workspace/create',
+      args: { request: { workspaceId: toVirtual(SERVER_ID, 'w-new'), path: '/srv/new' } },
+      zhMatch: /创建远程工作区/,
+      enMatch: /Creating remote workspaces/,
+    },
+    {
+      endpoint: 'workspace/customAction',
+      args: { request: { workspaceId: toVirtual(SERVER_ID, 'w-1') } },
+      zhMatch: /创建或编辑远程工作区/,
+      enMatch: /Creating or editing remote workspaces/,
+    },
+  ]
+
+  for (const lang of ['zh', 'en']) {
+    const gateway = new FakeTypertGateway()
+    const relay = createFakeRelay()
+    // Even while offline / not connected, unsupported remote workspace endpoints still return remote-unsupported.
+    relay.state = 'offline'
+    relay.handshakeInfo = undefined
+    const { handle } = install(gateway, relay, { lang })
+    for (const tc of cases) {
+      const res = await gateway.rpcBridge(tc.endpoint, { args: tc.args }, undefined, undefined)
+      assert.equal(res.ok, false, `${lang} ${tc.endpoint} should fail`)
+      assert.equal(res.error.code, 'remote-unsupported', `${lang} ${tc.endpoint} should return remote-unsupported`)
+      assert.match(res.error.message, lang === 'zh' ? tc.zhMatch : tc.enMatch)
+      assert.doesNotMatch(res.error.message, /远程会话|remote sessions/, `${lang} ${tc.endpoint} should not use generic session wording`)
+    }
+    assert.equal(relay.invokes.length, 0, `${lang}: remote workspace endpoints never enter relay`)
+    assert.equal(gateway.rpcCalls.length, 0, `${lang}: virtual workspace IDs never reach local gateway`)
+
+    // Local workspace calls remain completely unaffected.
+    const localRename = await gateway.rpcBridge(
+      'workspace/rename',
+      { args: { request: { workspaceId: 'local-w-1', name: 'Local' } } },
+      undefined,
+      undefined,
+    )
+    assert.equal(localRename.ok, true)
+    assert.equal(gateway.rpcCalls.length, 1)
+    assert.equal(gateway.rpcCalls[0].endpoint, 'workspace/rename')
+    handle.uninstall()
+  }
+})
+
+test('workspace/checkResources refuses exact remote-only workspace & environment paths without probing local disk, while keeping local workspaces unaffected', async () => {
   const ac = new AbortController()
   const { gateway, localGate } = createMergeGateway(ac.signal)
-  const origDispatch = gateway.dispatchRpc.bind(gateway)
-  gateway.dispatchRpc = function (endpoint, payload, signal, peer) {
-    if (endpoint === 'workspace/checkResources') {
-      this.rpcCalls.push({ endpoint, payload, signal, peer })
-      const resources = payload.args.request.resources
-      return Promise.resolve({
-        ok: true,
-        value: {
-          unavailable: resources.filter((r) => r.path.includes('missing')),
-        },
-      })
-    }
-    return origDispatch(endpoint, payload, signal, peer)
-  }
-
   const relay = createControllableRelay()
-  const origInvoke = relay.invoke.bind(relay)
-  relay.invoke = async (namespace, method, args, signal) => {
-    if (namespace === 'workspace' && method === 'checkResources') {
-      relay.invokes.push({ namespace, method, args, signal })
-      return {
-        unavailable: args.request.resources.filter((r) => r.path.includes('missing')),
-      }
-    }
-    return origInvoke(namespace, method, args, signal)
-  }
+  let lang = 'zh'
+  const { handle } = install(gateway, relay, { lang: () => lang })
 
-  const { handle } = install(gateway, relay)
   const stream = await gateway.wireStream.open('workspace/follow', { args: {} }, undefined, undefined, ac.signal)
   const iter = stream[Symbol.asyncIterator]()
   const firstFrame = iter.next()
@@ -3731,7 +3770,10 @@ test('workspace/checkResources: routes remote workspace & environment paths, mer
   localGate.push({
     type: 'baseline',
     value: {
-      items: [{ workspaceId: 'lw-1', name: 'Local', path: '/local/app', sessionIds: [] }],
+      items: [
+        { workspaceId: 'lw-1', name: 'Local', path: '/local/app', sessionIds: [] },
+        { workspaceId: 'lw-shared', name: 'SamePath', path: '/shared/same', sessionIds: [] },
+      ],
       environments: [
         { environmentId: 'le-1', resources: [{ kind: 'dir', path: '/local/extra' }] },
       ],
@@ -3742,7 +3784,10 @@ test('workspace/checkResources: routes remote workspace & environment paths, mer
   remoteStream.gate.push({
     type: 'baseline',
     value: {
-      items: [{ workspaceId: 'rw-1', name: 'Remote', path: '/srv/project', defaultEnvironmentId: 're-1', sessionIds: ['S-1'] }],
+      items: [
+        { workspaceId: 'rw-1', name: 'Remote', path: '/srv/project', defaultEnvironmentId: 're-1', sessionIds: ['S-1'] },
+        { workspaceId: 'rw-same', name: 'SamePathRemote', path: '/shared/same', sessionIds: ['S-2'] },
+      ],
       environments: [
         { environmentId: 're-1', resources: [{ kind: 'dir', path: '/srv/project' }, { kind: 'dir', path: '/srv/shared-lib' }] },
       ],
@@ -3750,391 +3795,91 @@ test('workspace/checkResources: routes remote workspace & environment paths, mer
       pinnedSessionIds: [],
     },
   })
-
   await firstFrame
-  await readSome(iter, 1)
-  await flushAsync()
+  await iter.next()
 
-  // 1. Remote-only check (workspace path + environment resource subpath) routes strictly to remote
-  const remoteOnly = await gateway.rpcBridge(
+  // Remote workspace path is refused locally with zh message without touching local gateway or relay.
+  const remoteWsCheck = await gateway.rpcBridge(
     'workspace/checkResources',
-    {
-      args: {
-        request: {
-          resources: [
-            { kind: 'dir', path: '/srv/project' },
-            { kind: 'dir', path: '/srv/shared-lib/missing-sub' },
-          ],
-        },
-      },
-    },
+    { args: { request: { resources: [{ kind: 'dir', path: '/srv/project' }] } } },
     undefined,
     undefined,
   )
-  assert.deepEqual(remoteOnly, {
-    ok: true,
-    value: { unavailable: [{ kind: 'dir', path: '/srv/shared-lib/missing-sub' }] },
-  })
-  assert.equal(gateway.rpcCalls.length, 0, 'remote-only batch never touches local gateway')
-  assert.equal(relay.invokes.length, 1)
-  assert.deepEqual(relay.invokes[0].args.request.resources, [
-    { kind: 'dir', path: '/srv/project' },
-    { kind: 'dir', path: '/srv/shared-lib/missing-sub' },
-  ])
+  assert.equal(remoteWsCheck.ok, false)
+  assert.equal(remoteWsCheck.error.code, 'remote-unsupported')
+  assert.match(remoteWsCheck.error.message, /编辑远程工作区/)
+  assert.equal(gateway.rpcCalls.length, 0, 'must not probe local disk for remote workspace path')
+  assert.equal(relay.invokes.length, 0, 'must not relay workspace/checkResources')
 
-  // 2. Mixed local + remote batch splits cleanly and preserves original request order
-  const mixed = await gateway.rpcBridge(
+  // Remote environment resource path is also refused locally with en message when lang flips.
+  lang = 'en'
+  const remoteEnvCheck = await gateway.rpcBridge(
     'workspace/checkResources',
-    {
-      args: {
-        request: {
-          resources: [
-            { kind: 'dir', path: '/local/app/missing-1' },
-            { kind: 'dir', path: '/srv/project/missing-2' },
-            { kind: 'dir', path: '/local/extra/ok' },
-            { kind: 'dir', path: '/srv/shared-lib/missing-3' },
-            { kind: 'dir', path: '/local/extra/missing-4' },
-          ],
-        },
-      },
-    },
+    { args: { request: { resources: [{ kind: 'dir', path: '/srv/shared-lib' }] } } },
     undefined,
     undefined,
   )
-  assert.deepEqual(mixed, {
-    ok: true,
-    value: {
-      unavailable: [
-        { kind: 'dir', path: '/local/app/missing-1' },
-        { kind: 'dir', path: '/srv/project/missing-2' },
-        { kind: 'dir', path: '/srv/shared-lib/missing-3' },
-        { kind: 'dir', path: '/local/extra/missing-4' },
-      ],
-    },
-  })
+  assert.equal(remoteEnvCheck.ok, false)
+  assert.equal(remoteEnvCheck.error.code, 'remote-unsupported')
+  assert.match(remoteEnvCheck.error.message, /Editing remote workspaces/)
+  assert.equal(gateway.rpcCalls.length, 0)
+  assert.equal(relay.invokes.length, 0)
+
+  // Local workspace path passes through untouched.
+  const localCheck = await gateway.rpcBridge(
+    'workspace/checkResources',
+    { args: { request: { resources: [{ kind: 'dir', path: '/local/app' }, { kind: 'dir', path: '/local/extra' }] } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(localCheck.ok, true)
   assert.equal(gateway.rpcCalls.length, 1)
-  assert.deepEqual(gateway.rpcCalls[0].payload.args.request.resources, [
-    { kind: 'dir', path: '/local/app/missing-1' },
-    { kind: 'dir', path: '/local/extra/ok' },
-    { kind: 'dir', path: '/local/extra/missing-4' },
-  ])
-  assert.equal(relay.invokes.length, 2)
-  assert.deepEqual(relay.invokes[1].args.request.resources, [
-    { kind: 'dir', path: '/srv/project/missing-2' },
-    { kind: 'dir', path: '/srv/shared-lib/missing-3' },
-  ])
 
-  // 3. After workspace remove + environmentRemoved, paths are no longer attributed to remote
-  remoteStream.gate.push({ type: 'remove', workspaceId: 'rw-1' })
+  // Path present on BOTH local and remote passes through so local workspaces are never falsely blocked.
+  const samePathCheck = await gateway.rpcBridge(
+    'workspace/checkResources',
+    { args: { request: { resources: [{ kind: 'dir', path: '/shared/same' }] } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(samePathCheck.ok, true)
+  assert.equal(gateway.rpcCalls.length, 2)
+
+  // Exact match only (no prefix matching): a sub-path or traversal path is not treated as a prefix match.
+  const subPathCheck = await gateway.rpcBridge(
+    'workspace/checkResources',
+    { args: { request: { resources: [{ kind: 'dir', path: '/srv/project/sub' }] } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(subPathCheck.ok, true)
+  assert.equal(gateway.rpcCalls.length, 3)
+
+  // Cleanup on remove / environmentRemoved allows subsequent calls to pass through.
   remoteStream.gate.push({ type: 'environmentRemoved', environmentId: 're-1' })
-  await flushAsync()
-
-  const afterRemove = await gateway.rpcBridge(
+  await iter.next()
+  const afterEnvRemove = await gateway.rpcBridge(
     'workspace/checkResources',
-    {
-      args: {
-        request: {
-          resources: [{ kind: 'dir', path: '/srv/shared-lib/missing-sub' }],
-        },
-      },
-    },
+    { args: { request: { resources: [{ kind: 'dir', path: '/srv/shared-lib' }] } } },
     undefined,
     undefined,
   )
-  assert.equal(afterRemove.ok, true)
-  assert.equal(relay.invokes.length, 2, 'removed remote paths do not route to remote anymore')
-  assert.equal(gateway.rpcCalls.length, 2, 'removed path falls back to local dispatch')
+  assert.equal(afterEnvRemove.ok, true)
+  assert.equal(gateway.rpcCalls.length, 4)
+
+  remoteStream.gate.push({ type: 'remove', workspaceId: 'rw-1' })
+  await iter.next()
+  const afterWsRemove = await gateway.rpcBridge(
+    'workspace/checkResources',
+    { args: { request: { resources: [{ kind: 'dir', path: '/srv/project' }] } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(afterWsRemove.ok, true)
+  assert.equal(gateway.rpcCalls.length, 5)
+  assert.equal(relay.invokes.length, 0)
 
   ac.abort()
-  localGate.finish()
-  remoteStream.gate.finish()
+  await iter.return?.()
   handle.uninstall()
 })
-
-test('workspace/checkResources: disambiguates identical paths by active session (local vs remote and multi-remote)', async () => {
-  const ac = new AbortController()
-  let currentSession = { kind: 'open', sessionId: 'local-sess-1' }
-
-  const { gateway, localGate } = createMergeGateway(ac.signal)
-  const origDispatch = gateway.dispatchRpc.bind(gateway)
-  gateway.dispatchRpc = function (endpoint, payload, signal, peer) {
-    if (endpoint === 'workspace/checkResources') {
-      this.rpcCalls.push({ endpoint, payload, signal, peer })
-      return Promise.resolve({ ok: true, value: { unavailable: [{ kind: 'dir', path: '/shared/repo' }] } })
-    }
-    return origDispatch(endpoint, payload, signal, peer)
-  }
-
-  const makeRemote = (serverId, displayName, unavailablePaths) => {
-    const r = createControllableRelay()
-    r.handshakeInfo = { relayProtocol: 1, serverId, serverName: displayName, dshVersion: '0.4.0-alpha.1', fingerprints: {} }
-    const baseInvoke = r.invoke.bind(r)
-    r.invoke = async (namespace, method, args, signal) => {
-      if (namespace === 'workspace' && method === 'checkResources') {
-        r.invokes.push({ namespace, method, args, signal })
-        return { unavailable: unavailablePaths.map((p) => ({ kind: 'dir', path: p })) }
-      }
-      return baseInvoke(namespace, method, args, signal)
-    }
-    return r
-  }
-
-  const relayA = makeRemote('aaaaaaaa', 'Host A', [])
-  const relayB = makeRemote('bbbbbbbb', 'Host B', ['/shared/repo'])
-  const poolEntries = [
-    { entryId: 'e-a', serverId: 'aaaaaaaa', displayName: 'Host A', client: relayA },
-    { entryId: 'e-b', serverId: 'bbbbbbbb', displayName: 'Host B', client: relayB },
-  ]
-  const pool = {
-    entries: () => poolEntries,
-    getByServerId: (sid) => poolEntries.find((e) => e.serverId === sid),
-    onChange: () => () => {},
-  }
-
-  const handle = installIntercept({
-    raw: gateway,
-    pool,
-    getCurrentSession: () => currentSession,
-  })
-  relayA.invokes.length = 0
-  relayB.invokes.length = 0
-
-  const stream = await gateway.wireStream.open('workspace/follow', { args: {} }, undefined, undefined, ac.signal)
-  const iter = stream[Symbol.asyncIterator]()
-  const firstFrame = iter.next()
-  await waitForStream(relayA, 1)
-  await waitForStream(relayB, 1)
-  const streamA = relayA.streams[0]
-  const streamB = relayB.streams[0]
-
-  localGate.push({
-    type: 'baseline',
-    value: {
-      items: [{ workspaceId: 'lw', name: 'Local', path: '/shared/repo', sessionIds: ['local-sess-1'] }],
-      archivedSessionIds: [],
-      pinnedSessionIds: [],
-    },
-  })
-  streamA.gate.push({
-    type: 'baseline',
-    value: {
-      items: [
-        { workspaceId: 'wa', name: 'A', path: '/shared/repo', sessionIds: ['SA-1'] },
-        { workspaceId: 'wa-only', name: 'A-only', path: '/only-a', sessionIds: [] },
-      ],
-      archivedSessionIds: [],
-      pinnedSessionIds: [],
-    },
-  })
-  streamB.gate.push({
-    type: 'baseline',
-    value: {
-      items: [{ workspaceId: 'wb', name: 'B', path: '/shared/repo', sessionIds: ['SB-1'] }],
-      archivedSessionIds: [],
-      pinnedSessionIds: [],
-    },
-  })
-
-  await firstFrame
-  await readSome(iter, 2)
-  await flushAsync()
-
-  // Active session is local -> /shared/repo goes to local (not remote), while /only-a still goes to srv-a
-  const resLocal = await gateway.rpcBridge(
-    'workspace/checkResources',
-    { args: { request: { resources: [{ kind: 'dir', path: '/shared/repo' }] } } },
-    undefined,
-    undefined,
-  )
-  assert.deepEqual(resLocal, { ok: true, value: { unavailable: [{ kind: 'dir', path: '/shared/repo' }] } })
-  assert.equal(gateway.rpcCalls.length, 1, 'same path routes to local when local session is active')
-  assert.equal(relayA.invokes.length, 0)
-  assert.equal(relayB.invokes.length, 0)
-
-  const resOnlyA = await gateway.rpcBridge(
-    'workspace/checkResources',
-    { args: { request: { resources: [{ kind: 'dir', path: '/only-a' }] } } },
-    undefined,
-    undefined,
-  )
-  assert.deepEqual(resOnlyA, { ok: true, value: { unavailable: [] } })
-  assert.equal(relayA.invokes.length, 1, 'unambiguous remote path still routes to srv-a while viewing local session')
-
-  // Switch active session to srv-a -> /shared/repo routes to srv-a
-  currentSession = { kind: 'open', sessionId: toVirtual('aaaaaaaa', 'SA-1') }
-  const resA = await gateway.rpcBridge(
-    'workspace/checkResources',
-    { args: { request: { resources: [{ kind: 'dir', path: '/shared/repo' }] } } },
-    undefined,
-    undefined,
-  )
-  assert.deepEqual(resA, { ok: true, value: { unavailable: [] } })
-  assert.equal(relayA.invokes.length, 2)
-  assert.equal(relayB.invokes.length, 0)
-
-  // Switch active session to srv-b -> /shared/repo routes to srv-b
-  currentSession = { kind: 'open', sessionId: toVirtual('bbbbbbbb', 'SB-1') }
-  const resB = await gateway.rpcBridge(
-    'workspace/checkResources',
-    { args: { request: { resources: [{ kind: 'dir', path: '/shared/repo' }] } } },
-    undefined,
-    undefined,
-  )
-  assert.deepEqual(resB, { ok: true, value: { unavailable: [{ kind: 'dir', path: '/shared/repo' }] } })
-  assert.equal(relayB.invokes.length, 1)
-
-  ac.abort()
-  localGate.finish()
-  streamA.gate.finish()
-  streamB.gate.finish()
-  handle.uninstall()
-})
-
-test('workspace/checkResources: silently degrades on 0.3.x / older relay (forbidden-method & endpoint-missing) and handles offline / not-shared errors', async () => {
-  for (const mode of ['forbidden-method', 'endpoint-missing']) {
-    const ac = new AbortController()
-    const { gateway, localGate } = createMergeGateway(ac.signal)
-    const relay = createControllableRelay()
-    if (mode === 'forbidden-method') {
-      relay.invokeThrow = new RelayError('forbidden-method', 'forbidden-method', 403)
-    } else {
-      relay.endpointMissing = ['workspace/checkResources']
-    }
-
-    const { handle } = install(gateway, relay)
-    const stream = await gateway.wireStream.open('workspace/follow', { args: {} }, undefined, undefined, ac.signal)
-    const iter = stream[Symbol.asyncIterator]()
-    const firstFrame = iter.next()
-    await waitForStream(relay, 1)
-    const remoteStream = relay.streams[0]
-
-    localGate.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
-    remoteStream.gate.push({
-      type: 'baseline',
-      value: {
-        items: [{ workspaceId: 'rw-1', name: 'OldHost', path: '/srv/old', sessionIds: ['S-1'] }],
-        archivedSessionIds: [],
-        pinnedSessionIds: [],
-      },
-    })
-    await firstFrame
-    await readSome(iter, 1)
-    await flushAsync()
-
-    // First call hits remote, sees unsupported, marks unsupported, returns empty unavailable without local fallback
-    const first = await gateway.rpcBridge(
-      'workspace/checkResources',
-      { args: { request: { resources: [{ kind: 'dir', path: '/srv/old' }] } } },
-      undefined,
-      undefined,
-    )
-    assert.deepEqual(first, { ok: true, value: { unavailable: [] } }, `${mode}: first call degrades to empty unavailable`)
-    assert.equal(gateway.rpcCalls.length, 0, `${mode}: never falls back to local`)
-    assert.equal(relay.invokes.length, 1, `${mode}: first call probed remote once`)
-
-    // Second call skips remote invoke entirely (cached unsupported)
-    const second = await gateway.rpcBridge(
-      'workspace/checkResources',
-      { args: { request: { resources: [{ kind: 'dir', path: '/srv/old' }] } } },
-      undefined,
-      undefined,
-    )
-    assert.deepEqual(second, { ok: true, value: { unavailable: [] } }, `${mode}: second call returns cached empty unavailable`)
-    assert.equal(relay.invokes.length, 1, `${mode}: second call skips remote invoke`)
-    assert.equal(gateway.rpcCalls.length, 0, `${mode}: still never touches local`)
-
-    ac.abort()
-    localGate.finish()
-    remoteStream.gate.finish()
-    handle.uninstall()
-  }
-
-  // Offline / not-shared: single-remote batch returns failure envelope & records failure; mixed batch keeps local results
-  const ac = new AbortController()
-  const { gateway, localGate } = createMergeGateway(ac.signal)
-  const origDispatch = gateway.dispatchRpc.bind(gateway)
-  gateway.dispatchRpc = function (endpoint, payload, signal, peer) {
-    if (endpoint === 'workspace/checkResources') {
-      this.rpcCalls.push({ endpoint, payload, signal, peer })
-      return Promise.resolve({
-        ok: true,
-        value: { unavailable: payload.args.request.resources },
-      })
-    }
-    return origDispatch(endpoint, payload, signal, peer)
-  }
-  const relay = createControllableRelay()
-  relay.invokeThrow = new RelayError('not-shared', 'not-shared', 403)
-  const { handle } = install(gateway, relay)
-  const stream = await gateway.wireStream.open('workspace/follow', { args: {} }, undefined, undefined, ac.signal)
-  const iter = stream[Symbol.asyncIterator]()
-  const firstFrame = iter.next()
-  await waitForStream(relay, 1)
-  const remoteStream = relay.streams[0]
-
-  localGate.push({
-    type: 'baseline',
-    value: {
-      items: [{ workspaceId: 'lw', name: 'Local', path: '/local/dir', sessionIds: [] }],
-      archivedSessionIds: [],
-      pinnedSessionIds: [],
-    },
-  })
-  remoteStream.gate.push({
-    type: 'baseline',
-    value: {
-      items: [{ workspaceId: 'rw', name: 'Remote', path: '/srv/dir', sessionIds: ['S-1'] }],
-      archivedSessionIds: [],
-      pinnedSessionIds: [],
-    },
-  })
-  await firstFrame
-  await readSome(iter, 1)
-  await flushAsync()
-
-  // Remote-only batch returns failure envelope
-  const remoteErr = await gateway.rpcBridge(
-    'workspace/checkResources',
-    { args: { request: { resources: [{ kind: 'dir', path: '/srv/dir' }] } } },
-    undefined,
-    undefined,
-  )
-  assert.equal(remoteErr.ok, false)
-  assert.equal(remoteErr.error.code, 'not-shared')
-  assert.ok(
-    handle.diagnostics().recentFailures.some((f) => f.endpoint === 'workspace/checkResources' && f.code === 'not-shared'),
-    'records not-shared failure',
-  )
-
-  // Mixed batch preserves local results and ignores failed remote slice
-  relay.transition('offline')
-  const mixedOffline = await gateway.rpcBridge(
-    'workspace/checkResources',
-    {
-      args: {
-        request: {
-          resources: [
-            { kind: 'dir', path: '/local/dir' },
-            { kind: 'dir', path: '/srv/dir' },
-          ],
-        },
-      },
-    },
-    undefined,
-    undefined,
-  )
-  assert.deepEqual(mixedOffline, {
-    ok: true,
-    value: { unavailable: [{ kind: 'dir', path: '/local/dir' }] },
-  })
-  assert.ok(
-    handle.diagnostics().recentFailures.some((f) => f.endpoint === 'workspace/checkResources' && f.code === 'remote-offline'),
-    'records remote-offline failure',
-  )
-
-  ac.abort()
-  localGate.finish()
-  remoteStream.gate.finish()
-  handle.uninstall()
-})
-

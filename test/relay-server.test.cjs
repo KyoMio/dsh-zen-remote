@@ -3885,7 +3885,7 @@ test('0.3.0-alpha.1 rewind/rewind: rechecks authorization on rejection (source/c
   }
 })
 
-test('0.4.0-alpha.1 relay-server: workspace/updateEnvironment stays rejected and workspace/checkResources enforces zero-share gate', async () => {
+test('0.4.0-alpha.1 relay-server: workspace/updateEnvironment and workspace/checkResources stay local-only and are rejected by relay', async () => {
   const env1 = {
     environmentId: 'env-1',
     resources: [{ kind: 'dir', path: '/srv/w-1' }],
@@ -3909,9 +3909,6 @@ test('0.4.0-alpha.1 relay-server: workspace/updateEnvironment stays rejected and
   })
   parts.gateway.invoke = async (call) => {
     parts.calls.push(call)
-    if (call.namespace === 'workspace' && call.method === 'checkResources') {
-      return { unavailable: [{ kind: 'dir', path: '/srv/missing' }] }
-    }
     return { ok: true }
   }
   const server = await startServer(parts.handler)
@@ -3940,7 +3937,7 @@ test('0.4.0-alpha.1 relay-server: workspace/updateEnvironment stays rejected and
     assert.equal(updateDenied.status, 403)
     assert.deepEqual(await updateDenied.json(), { ok: false, error: { code: 'forbidden-method' } })
 
-    // workspace/checkResources is blocked with 403 not-shared while share table is empty
+    // workspace/checkResources is not relayed (local-only)
     const checkDenied = await server.fetch(
       '/_dsh/zen-remote/relay/v1/invoke',
       post(
@@ -3954,28 +3951,8 @@ test('0.4.0-alpha.1 relay-server: workspace/updateEnvironment stays rejected and
       ),
     )
     assert.equal(checkDenied.status, 403)
-    assert.deepEqual(await checkDenied.json(), { ok: false, error: { code: 'not-shared' } })
-    assert.equal(parts.calls.length, 0, 'blocked calls never reach gateway.invoke')
-
-    // Once at least one session is shared, workspace/checkResources forwards to gateway.invoke
-    parts.store.share('S-1')
-    const checkOk = await server.fetch(
-      '/_dsh/zen-remote/relay/v1/invoke',
-      post(
-        '/i',
-        {
-          namespace: 'workspace',
-          method: 'checkResources',
-          args: { request: { resources: [{ kind: 'dir', path: '/srv/w-1' }, { kind: 'dir', path: '/srv/missing' }] } },
-        },
-        AUTH,
-      ),
-    )
-    assert.equal(checkOk.status, 200)
-    assert.deepEqual(await checkOk.json(), { ok: true, value: { unavailable: [{ kind: 'dir', path: '/srv/missing' }] } })
-    assert.equal(parts.calls.length, 1)
-    assert.equal(parts.calls[0].namespace, 'workspace')
-    assert.equal(parts.calls[0].method, 'checkResources')
+    assert.deepEqual(await checkDenied.json(), { ok: false, error: { code: 'forbidden-method' } })
+    assert.equal(parts.calls.length, 0, 'workspace/updateEnvironment and workspace/checkResources never reach gateway.invoke')
   } finally {
     await server.stop()
   }
