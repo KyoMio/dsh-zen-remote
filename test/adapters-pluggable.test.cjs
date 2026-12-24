@@ -46,8 +46,8 @@ function scanAdapterImports() {
     // `import('...')` — an adapter pulled in dynamically would dodge the
     // delete-the-directory guarantee just as surely.
     const specs = [
-      ...[...text.matchAll(/from\s+['"]([^'"]*adapters\/[^'"]*)['"]/g)].map((match) => match[1]),
-      ...[...text.matchAll(/import\(\s*['"]([^'"]*adapters\/[^'"]*)['"]\s*\)/g)].map((match) => match[1]),
+      ...[...text.matchAll(/from\s+['"]([^'"]*(?:^|\/)adapters(?:\/[^'"]*)?)['"]/g)].map((match) => match[1]),
+      ...[...text.matchAll(/import\(\s*['"]([^'"]*(?:^|\/)adapters(?:\/[^'"]*)?)['"]\s*\)/g)].map((match) => match[1]),
     ]
     for (const spec of specs) {
       if (/adapters\/index/.test(spec)) indexImporters.push(file)
@@ -699,6 +699,11 @@ test('pluggable core: core server files contain no hardcoded sidebar literals', 
     ['src/plugin-route-intercept.ts', path.join(SRC, 'plugin-route-intercept.ts')],
     ...interceptFiles,
     ['src/plugin-loopback.ts', path.join(SRC, 'plugin-loopback.ts')],
+    ['src/relay-server.ts', path.join(SRC, 'relay-server.ts')],
+    ['src/plugin-tunnel.ts', path.join(SRC, 'plugin-tunnel.ts')],
+    ['src/plugin-adapter-core.ts', path.join(SRC, 'plugin-adapter-core.ts')],
+    ['src/plugin-bridge.ts', path.join(SRC, 'plugin-bridge.ts')],
+    ['src/relay-client.ts', path.join(SRC, 'relay-client.ts')],
   ]
   assert.ok(interceptFiles.length > 0, 'src/plugin-route-intercept/ must contain .ts files to scan')
   for (const [label, fullPath] of codeCheckedFiles) {
@@ -709,16 +714,40 @@ test('pluggable core: core server files contain no hardcoded sidebar literals', 
   }
 })
 
-test('server adapters validation: rejects empty/duplicate plugin and conflicting refusalTelemetry, allows empty list and identical mappings', async () => {
+test('server adapters validation: rejects malformed entries, empty/padded/duplicate plugin, invalid refusals and conflicting refusalTelemetry', async () => {
   const { assertValidAdapters } = await importLib('plugin-adapter-core.js')
   assert.doesNotThrow(() => assertValidAdapters([]))
   assert.throws(
+    () => assertValidAdapters('not-an-array'),
+    /registry must be an array/,
+  )
+  assert.throws(
+    () => assertValidAdapters([null]),
+    /every adapter entry must be an object/,
+  )
+  assert.throws(
     () => assertValidAdapters([{ plugin: '' }]),
-    /non-empty string plugin/,
+    /non-empty trimmed string plugin/,
+  )
+  assert.throws(
+    () => assertValidAdapters([{ plugin: '   ' }]),
+    /non-empty trimmed string plugin/,
+  )
+  assert.throws(
+    () => assertValidAdapters([{ plugin: ' padded-plugin ' }]),
+    /non-empty trimmed string plugin/,
   )
   assert.throws(
     () => assertValidAdapters([{ plugin: 'dup-plugin' }, { plugin: 'dup-plugin' }]),
     /duplicate plugin "dup-plugin"/,
+  )
+  assert.throws(
+    () => assertValidAdapters([{ plugin: 'bad-refusal', viaGatewayRefusals: [{ path: 'no-leading-slash' }] }]),
+    /viaGatewayRefusals\[0\]\.path/,
+  )
+  assert.throws(
+    () => assertValidAdapters([{ plugin: 'bad-telemetry', refusalTelemetry: { 'bad-reason': 'not_a_real_code' } }]),
+    /refusalTelemetry\.bad-reason/,
   )
   assert.throws(
     () => assertValidAdapters([
@@ -728,7 +757,11 @@ test('server adapters validation: rejects empty/duplicate plugin and conflicting
     /refusalTelemetry conflict for reason "shared-reason"/,
   )
   assert.doesNotThrow(() => assertValidAdapters([
-    { plugin: 'alpha', refusalTelemetry: { 'shared-reason': 'bridge_refused' } },
+    {
+      plugin: 'alpha',
+      viaGatewayRefusals: [{ path: '/alpha/open', methods: ['POST'] }],
+      refusalTelemetry: { 'shared-reason': 'bridge_refused' },
+    },
     { plugin: 'beta', refusalTelemetry: { 'shared-reason': 'bridge_refused', 'beta-only': 'bridge_offline' } },
   ]))
 })

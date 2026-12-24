@@ -380,11 +380,15 @@ export interface AdapterRegistryEntry extends AdapterRefusalDeclaration {
   readonly plugin: unknown
 }
 
-/** Reject a server adapter registry whose entries collide on `plugin` name or
- * map the same `refusalTelemetry` reason to conflicting telemetry error codes.
+/** Reject a server adapter registry whose entries are malformed, collide on
+ * `plugin` name, declare invalid static `viaGatewayRefusals`, or map the same
+ * `refusalTelemetry` reason to conflicting telemetry error codes.
  * Mirrors client-side `assertValidClientAdapterRules`: an empty array passes,
  * and identical `reason -> code` declarations across adapters remain allowed. */
 export function assertValidAdapters(adapters: readonly AdapterRegistryEntry[]): void {
+  if (!Array.isArray(adapters)) {
+    throw new Error('server adapters: registry must be an array')
+  }
   const byPlugin = new Set<string>()
   const byReason = new Map<string, { code: TelemetryErrorCode; plugin: string }>()
   for (const adapter of adapters) {
@@ -392,13 +396,16 @@ export function assertValidAdapters(adapters: readonly AdapterRegistryEntry[]): 
       throw new Error('server adapters: every adapter entry must be an object')
     }
     const plugin = adapter.plugin
-    if (typeof plugin !== 'string' || plugin.trim() === '') {
-      throw new Error('server adapters: every adapter needs a non-empty string plugin')
+    if (typeof plugin !== 'string' || plugin.trim() === '' || plugin !== plugin.trim()) {
+      throw new Error('server adapters: every adapter needs a non-empty trimmed string plugin')
     }
     if (byPlugin.has(plugin)) {
       throw new Error(`server adapters: duplicate plugin "${plugin}" — two adapters cannot share one plugin slot`)
     }
     byPlugin.add(plugin)
+    if (adapter.viaGatewayRefusals !== undefined) {
+      validateViaGatewayRefusals(adapter.viaGatewayRefusals)
+    }
     if (adapter.refusalTelemetry !== undefined) {
       const normalized = validateRefusalTelemetry(adapter.refusalTelemetry)
       for (const [reason, code] of Object.entries(normalized)) {
