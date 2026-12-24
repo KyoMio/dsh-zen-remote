@@ -1218,6 +1218,7 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
                 }
               }
               if (activeSessions.length > 0) {
+                if (!checkTracker()) return true
                 sendSafe(res, 409, {
                   ok: false,
                   error: {

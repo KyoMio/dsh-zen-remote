@@ -1748,7 +1748,9 @@ test('MF-02: pre-delete removal followed by EOF returns 500, and pre-delete remo
   ]
 
   for (const tc of cases) {
-    const base = makeTempDir(cleanup, `dsh-relay-mf02-${tc.name}-`)
+    for (const activityResult of [[], [{ kind: 'turn' }]]) {
+      const label = `${tc.name}:${activityResult.length > 0 ? 'active' : 'idle'}`
+      const base = makeTempDir(cleanup, `dsh-relay-mf02-${tc.name}-`)
     let pushFrame
     let closeStream
     let frameYielded = false
@@ -1812,7 +1814,7 @@ test('MF-02: pre-delete removal followed by EOF returns 500, and pre-delete remo
           await nextAfterFrame
         }
         await new Promise((resolve) => setImmediate(resolve))
-        return []
+        return activityResult
       },
     })
     harness.state.sessions.set('s-pre', { sessionId: 's-pre', running: false, title: 'Idle' })
@@ -1829,10 +1831,11 @@ test('MF-02: pre-delete removal followed by EOF returns 500, and pre-delete remo
       headers: RELAY_AUTH,
       body: { workspaceId: 'ws-pre' },
     })
-    assert.equal(res.status, tc.expectedStatus, tc.name)
-    assert.equal(res.json.error.code, tc.expectedCode, tc.name)
-    assert.equal(harness.state.calls.some((c) => c.namespace === 'workspace' && c.method === 'delete'), false, tc.name)
-    assert.equal(harness.store.isShared('s-pre'), true, tc.name)
+    assert.equal(res.status, tc.expectedStatus, label)
+    assert.equal(res.json.error.code, tc.expectedCode, label)
+    assert.equal(harness.state.calls.some((c) => c.namespace === 'workspace' && c.method === 'delete'), false, label)
+    assert.equal(harness.store.isShared('s-pre'), true, label)
+    }
   }
 })
 
