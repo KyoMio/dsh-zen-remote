@@ -98,23 +98,63 @@ export async function waitFor(predicate, label = 'condition', timeoutMs = 5000, 
   const { signal, intervalMs = 10 } = options ?? {};
   const deadline = performance.now() + timeoutMs;
 
+  const toAbortError = () => (
+    signal.reason instanceof Error
+      ? signal.reason
+      : new Error(String(signal.reason ?? `waitFor aborted: ${label}`))
+  );
+
   const checkAborted = () => {
     if (signal?.aborted) {
-      throw signal.reason instanceof Error
-        ? signal.reason
-        : new Error(String(signal.reason ?? `waitFor aborted: ${label}`));
+      throw toAbortError();
     }
   };
 
-  while (performance.now() < deadline) {
+  const evaluatePredicate = () => {
     checkAborted();
-    if (await predicate()) return;
+    const predPromise = Promise.resolve().then(predicate);
+    if (!signal) {
+      return predPromise;
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        reject(toAbortError());
+      };
+      if (signal.aborted) {
+        onAbort();
+        predPromise.catch(() => {});
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+      predPromise.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          if (signal.aborted) {
+            reject(toAbortError());
+            return;
+          }
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          if (signal.aborted) {
+            reject(toAbortError());
+            return;
+          }
+          reject(err);
+        },
+      );
+    });
+  };
+
+  while (performance.now() < deadline) {
+    if (await evaluatePredicate()) return;
     checkAborted();
     const remaining = deadline - performance.now();
     if (remaining <= 0) break;
     await sleepWithAbort(Math.min(intervalMs, remaining), signal);
   }
+  if (await evaluatePredicate()) return;
   checkAborted();
-  if (await predicate()) return;
   throw new Error(`waitFor timeout (${timeoutMs}ms): ${label}`);
 }

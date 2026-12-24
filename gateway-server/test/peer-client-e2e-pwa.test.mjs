@@ -180,9 +180,11 @@ async function waitForLanGateRuntime(managed, runtimePath, {
   let ports = null;
   try {
     await waitFor(() => {
+      if (managed.exitInfo !== null) return false;
       const parsed = readLanGateRuntime(runtimePath);
       if (!parsed || parsed.pid !== managed.pid || !(parsed.port > 0)) return false;
       if (requireHostedPort && !(parsed.hostedPort > 0)) return false;
+      if (managed.exitInfo !== null) return false;
       ports = parsed;
       return true;
     }, label, timeoutMs, { signal: ac.signal });
@@ -190,9 +192,17 @@ async function waitForLanGateRuntime(managed, runtimePath, {
     if (ac.signal.aborted) {
       throw ac.signal.reason;
     }
+    if (managed.exitInfo !== null) {
+      await managed.closed;
+      throw new Error(managed.formatDiagnostics(`${label}: lan-gate-server exited prematurely`));
+    }
     throw new Error(managed.formatDiagnostics(err instanceof Error ? err.message : String(err)), { cause: err });
   } finally {
     if (!ac.signal.aborted) ac.abort();
+  }
+  if (managed.exitInfo !== null) {
+    await managed.closed;
+    throw new Error(managed.formatDiagnostics(`${label}: lan-gate-server exited prematurely`));
   }
   return ports;
 }
@@ -1073,5 +1083,86 @@ describe('E2E harness reliability helpers', () => {
     const tail = managed.stdoutTail();
     assert.ok(tail.endsWith('TAIL-MARKER'));
     assert.ok(Buffer.byteLength(tail, 'utf8') <= CHILD_LOG_TAIL_BYTES);
+  });
+
+  test('waitForLanGateRuntime rejects if child writes runtime.json and exits non-zero before stdio close', async (t) => {
+    const cleanup = createCleanupStack(t);
+    const tmpDir = makeTmpDir('zr-runtime-then-exit-');
+    cleanup.rmTempDir(tmpDir);
+    const runtimePath = path.join(tmpDir, 'lan-gate-runtime.json');
+
+    const managed = spawnManagedChild(null, process.execPath, [
+      '-e',
+      [
+        'const fs = require("node:fs");',
+        'const { spawn } = require("node:child_process");',
+        `fs.writeFileSync(${JSON.stringify(runtimePath)}, JSON.stringify({ pid: process.pid, port: 43210, hostedPort: 43211 }));`,
+        // Keep inherited stdio open briefly in a grandchild so exit fires before close.
+        'const keeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60)"], { stdio: "inherit" });',
+        'keeper.unref();',
+        'console.error("crash-after-runtime-write");',
+        'process.exit(23);',
+      ].join(' '),
+    ]);
+    cleanup.add(() => managed.stop());
+
+    // Wait for exit event so exitInfo is populated while stdio close is still pending.
+    await managed.exited;
+    assert.equal(managed.exitInfo?.code, 23);
+
+    await assert.rejects(
+      () => waitForLanGateRuntime(managed, runtimePath, { timeoutMs: 5000 }),
+      (err) => {
+        assert.match(err.message, /code=23/);
+        assert.match(err.message, /crash-after-runtime-write/);
+        return true;
+      },
+    );
+  });
+
+  test('waitFor aborts promptly when options.signal fires during in-flight async predicate', async () => {
+    // Polling phase abort
+    {
+      const ac = new AbortController();
+      let resolvePending;
+      const pending = new Promise((resolve) => { resolvePending = resolve; });
+      const startedAt = performance.now();
+      const timer = setTimeout(() => ac.abort(new Error('aborted-during-poll')), 25);
+      try {
+        await assert.rejects(
+          () => waitFor(() => pending, 'in-flight poll', 5000, { signal: ac.signal }),
+          (err) => {
+            assert.equal(err.message, 'aborted-during-poll');
+            return true;
+          },
+        );
+      } finally {
+        clearTimeout(timer);
+        resolvePending(true);
+      }
+      assert.ok(performance.now() - startedAt < 1000, 'should abort promptly without waiting for predicate');
+    }
+
+    // Final evaluation phase abort (timeoutMs = 0 skips polling loop)
+    {
+      const ac = new AbortController();
+      let rejectPending;
+      const pending = new Promise((_, reject) => { rejectPending = reject; });
+      const startedAt = performance.now();
+      const timer = setTimeout(() => ac.abort(new Error('aborted-during-final')), 25);
+      try {
+        await assert.rejects(
+          () => waitFor(() => pending, 'in-flight final', 0, { signal: ac.signal }),
+          (err) => {
+            assert.equal(err.message, 'aborted-during-final');
+            return true;
+          },
+        );
+      } finally {
+        clearTimeout(timer);
+        rejectPending(new Error('late-predicate-error-must-not-be-unhandled'));
+      }
+      assert.ok(performance.now() - startedAt < 1000, 'should abort promptly in final evaluation');
+    }
   });
 });
