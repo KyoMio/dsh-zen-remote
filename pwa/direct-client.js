@@ -37,6 +37,7 @@
   var connecting = false
   var connectToken = 0
   var directDisabled = false
+  var authLost = false
   var HEARTBEAT_INTERVAL_MS = 500
   var HEARTBEAT_TIMEOUT_MS = 4500
   var HIDDEN_RELEASE_MS = 5000
@@ -136,7 +137,8 @@
     'network-change': true,
     'session-cap-reached': true,
     'datachannel-unavailable': true,
-    'direct-unavailable': true
+    'direct-unavailable': true,
+    'auth-lost': true
   }
 
   var CANDIDATE_TYPES = { host: true, srflx: true, prflx: true, relay: true }
@@ -574,8 +576,26 @@
     if (shouldRestart) scheduleIceRestart(immediateRestart === true)
   }
 
+  function isAuthLost() {
+    if (authLost) return true
+    try {
+      return Boolean(window.__DSH_PWA__ && window.__DSH_PWA__.authLost === true)
+    } catch (e) {
+      return false
+    }
+  }
+
+  function stopForAuthLost(reason) {
+    if (authLost) return
+    authLost = true
+    directDisabled = true
+    if (restartTimer) { clearTimeout(restartTimer); restartTimer = null }
+    if (networkChangeTimer) { clearTimeout(networkChangeTimer); networkChangeTimer = null }
+    fallbackToRoadB(reason || 'auth-lost', false)
+  }
+
   function scheduleIceRestart(immediate) {
-    if (directDisabled || restartTimer || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return
+    if (directDisabled || isAuthLost() || restartTimer || (typeof document !== 'undefined' && document.visibilityState === 'hidden')) return
     var delay = immediate === true ? 0 : Math.min(30000, 1000 * Math.pow(2, Math.min(4, restartAttempt)))
     if (immediate !== true) restartAttempt += 1
     stats.iceRestarts += 1
@@ -869,7 +889,7 @@
     var settled = false
     var timer = null
     var isStale = function () {
-      return !connecting || token !== connectToken
+      return directDisabled || isAuthLost() || !connecting || token !== connectToken
     }
     var finish = function (iceServers, stuns) {
       if (settled) return
@@ -911,6 +931,12 @@
       return
     }
     Promise.resolve(request).then(function (res) {
+      if (res && (res.status === 401 || res.status === 403)) {
+        settled = true
+        if (timer) { clearTimeout(timer); timer = null }
+        stopForAuthLost('auth-lost')
+        return null
+      }
       if (!res || !res.ok) {
         var statusErr = new Error('ice-status')
         statusErr.iceFallbackReason = res && typeof res.status === 'number' ? 'http-' + res.status : 'http-error'
@@ -918,6 +944,7 @@
       }
       return res.json()
     }).then(function (data) {
+      if (settled) return
       if (!data || data.ok === false) { fallback('invalid-response'); return }
       var ice = sanitizeIceServers(data.iceServers)
       var stuns = sanitizeStunList(data.stunServers)
@@ -931,7 +958,7 @@
   }
 
   function connectDirect() {
-    if (directDisabled || connecting) return
+    if (directDisabled || isAuthLost() || connecting) return
     connecting = true
     var token = ++connectToken
     stats.localCandidateType = null
@@ -942,7 +969,7 @@
     clearIceTimers()
     emitConnectionState(restartAttempt > 0 ? 'reconnecting' : 'connecting', restartAttempt > 0 ? 'ice-restart' : 'boot')
     loadIceConfig(token, function (iceServers, stuns) {
-      if (!connecting || token !== connectToken) return
+      if (directDisabled || isAuthLost() || !connecting || token !== connectToken) return
       startDirectPeer(iceServers, stuns)
     })
   }
@@ -1182,6 +1209,10 @@
         return null
       }
       if (!result.ok) {
+        if (result.status === 401 || result.status === 403) {
+          stopForAuthLost(reason || ('signal-' + result.status))
+          return null
+        }
         fallbackToRoadB(reason || ('signal-' + result.status), true)
         return null
       }
@@ -1705,7 +1736,7 @@
   }
 
   function triggerForegroundRecovery(reason) {
-    if (directDisabled) return
+    if (directDisabled || isAuthLost()) return
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
     restartAttempt = 0
     if (restartTimer) { clearTimeout(restartTimer); restartTimer = null }
@@ -1713,7 +1744,7 @@
   }
 
   function triggerNetworkRecovery(reason) {
-    if (directDisabled) return
+    if (directDisabled || isAuthLost()) return
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
     if (isHandshakeInFlight()) return
     resetIcePolicyState()
@@ -1727,7 +1758,7 @@
   }
 
   function triggerNetworkChangeRecovery() {
-    if (directDisabled) return
+    if (directDisabled || isAuthLost()) return
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
     if (isHandshakeInFlight()) return
     if (networkChangeTimer) clearTimeout(networkChangeTimer)
@@ -1760,7 +1791,7 @@
         var hiddenDuration = hiddenAt > 0 ? Date.now() - hiddenAt : 0
         hiddenAt = 0
         if (hiddenReleaseTimer) { clearTimeout(hiddenReleaseTimer); hiddenReleaseTimer = null }
-        if (directDisabled) return
+        if (directDisabled || isAuthLost()) return
         if (mode === 'direct' && dc && dc.readyState === 'open' && hiddenDuration < HIDDEN_RELEASE_MS) {
           if (pc && (pc.connectionState === 'failed' || pc.connectionState === 'closed')) {
             triggerForegroundRecovery('pc-' + pc.connectionState)
@@ -1782,6 +1813,9 @@
     window.addEventListener('online', function () {
       triggerNetworkRecovery('network-online')
     })
+    window.addEventListener('dsh-pwa:auth-lost', function () {
+      stopForAuthLost('auth-lost')
+    })
   }
 
   var navConn = typeof navigator !== 'undefined' ? navigator.connection : null
@@ -1791,5 +1825,7 @@
     })
   }
 
-  connectDirect()
+  if (!isAuthLost()) {
+    connectDirect()
+  }
 })()
