@@ -703,6 +703,15 @@ export class PeerWsHub {
    */
   private async finalFlushOnClose(telemetryBudgetMs: number): Promise<void> {
     if (telemetryBudgetMs <= 0) {
+      const summary = this.pendingTelemetrySummary();
+      if (
+        summary.bytes === 0 &&
+        summary.members === 0 &&
+        summary.natObservations === 0 &&
+        this.flushInFlight === null
+      ) {
+        return;
+      }
       this.warnIncompleteFinalFlush('shutdown telemetry budget exhausted before final flush');
       return;
     }

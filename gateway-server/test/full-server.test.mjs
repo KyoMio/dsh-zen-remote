@@ -1052,12 +1052,12 @@ describe('PC-19 第二片：停止接收后补末批与有界退出', () => {
     };
     let gw;
     try {
-      gw = await startGateway(makeConfig(), { closeBudgetMs: 450, abortStepBudgetMs: 180 });
+      gw = await startGateway(makeConfig(), { closeBudgetMs: 650, abortStepBudgetMs: 180 });
       await driveRelayTraffic(gw);
       const origWssClose = gw.hub.wss.close.bind(gw.hub.wss);
       gw.hub.wss.close = (cb) => {
-        // 超过 225ms 遥测上限但留足剩余尾段预算给 HTTP 与 store 关停
-        setTimeout(() => origWssClose(cb), 260);
+        // 超过 325ms 遥测上限，同时留足约 300ms 尾段预算给 HTTP 与 store 关停
+        setTimeout(() => origWssClose(cb), 350);
       };
       trackFlush = true;
       const startedAt = Date.now();
@@ -1078,6 +1078,30 @@ describe('PC-19 第二片：停止接收后补末批与有界退出', () => {
     } finally {
       console.warn = origWarn;
       SqliteStore.prototype.flushMemberTelemetry = originalFlush;
+      if (gw !== undefined) await gw.close().catch(() => {});
+    }
+  });
+
+  test('空闲 hub 关停且遥测预算耗尽时静默返回不打告警日志', async () => {
+    const origWarn = console.warn;
+    const warnings = [];
+    console.warn = (...args) => warnings.push(args.map(String).join(' '));
+    let gw;
+    try {
+      gw = await startGateway(makeConfig(), { closeBudgetMs: 650, abortStepBudgetMs: 180 });
+      const origWssClose = gw.hub.wss.close.bind(gw.hub.wss);
+      gw.hub.wss.close = (cb) => {
+        setTimeout(() => origWssClose(cb), 350);
+      };
+      await gw.close();
+      assert.equal(
+        warnings.filter((line) => /final telemetry flush incomplete/i.test(line)).length,
+        0,
+        `无待刷遥测且无在途 flush 时不应输出未完成刷盘告警，实际：${JSON.stringify(warnings)}`,
+      );
+      await assert.rejects(() => fetch(gw.base + '/'), undefined, '关停后资源停净：HTTP 拒连');
+    } finally {
+      console.warn = origWarn;
       if (gw !== undefined) await gw.close().catch(() => {});
     }
   });

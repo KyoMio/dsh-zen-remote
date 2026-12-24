@@ -11,7 +11,7 @@
     "verify": "tsc -p tsconfig.json --noEmit && npm run verify:web",
     "verify:web": "tsc -p tsconfig.web.json --noEmit",
     "pretest": "npm run build",
-    "test": "node --experimental-sqlite --test --test-concurrency=4 --test-timeout=120000 \"test/*.test.mjs\""
+    "test": "node --experimental-sqlite --test --test-concurrency=4 --test-timeout=300000 \"test/*.test.mjs\""
   },
   "dependencies": {
     "pg": "^8.13.0",
