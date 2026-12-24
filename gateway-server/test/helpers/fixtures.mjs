@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 
 import { hashPassword } from '../../dist/master-key.js';
 
@@ -73,13 +74,70 @@ export function getTestTlsPair() {
   }
 }
 
-export async function waitFor(predicate, label = 'condition', timeoutMs = 5000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 10));
+function sleepWithAbort(ms, signal) {
+  if (!signal) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
   }
-  if (!(await predicate())) {
-    throw new Error(`waitFor timeout (${timeoutMs}ms): ${label}`);
+  if (signal.aborted) {
+    return Promise.resolve();
   }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export async function waitFor(predicate, label = 'condition', timeoutMs = 5000, options = {}) {
+  if (typeof label === 'number') {
+    options = typeof timeoutMs === 'object' && timeoutMs !== null ? timeoutMs : {};
+    timeoutMs = label;
+    label = 'condition';
+  }
+  const { signal, intervalMs = 10 } = options ?? {};
+  const deadline = performance.now() + timeoutMs;
+  let lastError = null;
+
+  const checkAborted = () => {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error(String(signal.reason ?? `waitFor aborted: ${label}`));
+    }
+  };
+
+  const runPredicate = async () => {
+    try {
+      const result = await predicate();
+      lastError = null;
+      return result;
+    } catch (err) {
+      lastError = err;
+      return false;
+    }
+  };
+
+  while (performance.now() < deadline) {
+    checkAborted();
+    if (await runPredicate()) return;
+    checkAborted();
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+    await sleepWithAbort(Math.min(intervalMs, remaining), signal);
+  }
+  checkAborted();
+  if (await runPredicate()) return;
+  const errorSuffix = lastError
+    ? ` (last error: ${lastError instanceof Error ? lastError.message : String(lastError)})`
+    : '';
+  throw new Error(
+    `waitFor timeout (${timeoutMs}ms): ${label}${errorSuffix}`,
+    lastError instanceof Error ? { cause: lastError } : undefined,
+  );
 }
