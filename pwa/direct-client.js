@@ -140,8 +140,7 @@
     'network-change': true,
     'session-cap-reached': true,
     'datachannel-unavailable': true,
-    'direct-unavailable': true,
-    'auth-lost': true
+    'direct-unavailable': true
   }
 
   var CANDIDATE_TYPES = { host: true, srflx: true, prflx: true, relay: true }
@@ -164,6 +163,7 @@
   function sanitizeDiagReason(reason) {
     var raw = String(reason || '')
     if (raw === '') return ''
+    if (raw === 'auth-lost' && authLost) return raw
     if (isAllowedFailureReason(raw) || hasOwn(LIFECYCLE_REASONS, raw) || hasOwn(PHASE_HINTS, raw)) return raw
     return 'other'
   }
@@ -178,7 +178,7 @@
 
   function recordFailure(reason) {
     var raw = String(reason || '')
-    if (raw === '' || hasOwn(LIFECYCLE_REASONS, raw)) return
+    if (raw === '' || hasOwn(LIFECYCLE_REASONS, raw) || (raw === 'auth-lost' && authLost)) return
     var key = isAllowedFailureReason(raw) ? raw : 'other'
     if (key.length > MAX_FAILURE_REASON_CHARS) key = 'other'
     if (!Object.prototype.hasOwnProperty.call(stats.failureCounts, key)) {
@@ -573,7 +573,7 @@
       } else if (entry.nonIdempotent && entry.firstFrameSent) {
         try { entry.reject(new Error('direct-fallback-non-idempotent:' + reason)) } catch (e) {}
       } else {
-        try { entry.fallback() } catch (e) {}
+        try { entry.fallback() } catch (e) { try { entry.reject(e) } catch (e2) {} }
       }
     }
     var wsList = []

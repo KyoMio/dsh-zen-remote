@@ -7116,20 +7116,20 @@ test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 
         }
         for (const fn of winListeners.get(ev?.type) || []) fn(ev)
       },
-      fetch: async (url, init) => {
+      fetch: (url, init) => {
         if (String(url).includes('/pwa/direct/ice')) {
           iceCalls += 1
           if (typeof options.onIceFetch === 'function') {
-            return options.onIceFetch(iceCalls, init)
+            return Promise.resolve().then(() => options.onIceFetch(iceCalls, init))
           }
-          return { ok: true, status: 200, json: async () => ({ ok: true, iceServers: [], stunServers: ['stun:s.test:19393'] }) }
+          return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, iceServers: [], stunServers: ['stun:s.test:19393'] }) })
         }
         if (String(url).includes('/pwa/direct/signal')) {
           signalCalls += 1
           if (typeof options.onSignalFetch === 'function') {
-            return options.onSignalFetch(signalCalls, init)
+            return Promise.resolve().then(() => options.onSignalFetch(signalCalls, init))
           }
-          return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's' + signalCalls, answerSdp: 'v=0\r\nans', answerType: 'answer', candidates: [] }) }
+          return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's' + signalCalls, answerSdp: 'v=0\r\nans', answerType: 'answer', candidates: [] }) })
         }
         if (typeof options.onOtherFetch === 'function') {
           return options.onOtherFetch(url, init, {
@@ -7139,7 +7139,7 @@ test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 
             },
           })
         }
-        return { ok: true, status: 200, json: async () => ({}) }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({}) })
       },
     }
 
@@ -7689,6 +7689,59 @@ test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 
     assert.equal(client.stats().iceRestarts, 0)
     assert.equal(client.timeouts.size, 0)
     await client.triggerAllRecoveryEvents()
+  }
+
+  // 15. fallbackToRoadB() rejects entry when entry.fallback() throws synchronously while isolating subsequent pendingHttp entries.
+  {
+    let fallbackAttempt = 0
+    const client = await bootAuthClient({
+      onOtherFetch: (url) => {
+        if (String(url).includes('/api/fail-sync')) {
+          fallbackAttempt += 1
+          throw new Error('sync-native-fetch-boom')
+        }
+        if (String(url).includes('/api/succeed-second')) {
+          fallbackAttempt += 1
+          return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) })
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({}) })
+      },
+    })
+    assert.equal(client.stats().mode, 'direct')
+    // Force DC backpressure so both requests sit in pendingHttp with firstFrameSent === false.
+    client.peers[0].dc.bufferedAmount = 1024 * 1024
+    const firstPromise = client.window.fetch('https://pwa.test/api/fail-sync', { method: 'GET' })
+    const secondPromise = client.window.fetch('https://pwa.test/api/succeed-second', { method: 'GET' })
+    await client.flush()
+    assert.equal(fallbackAttempt, 0)
+
+    client.peers[0].dc.onerror()
+    await assert.rejects(firstPromise, /sync-native-fetch-boom/, 'first request must reject instead of hanging when NativeFetch throws synchronously')
+    const secondRes = await secondPromise
+    assert.equal(secondRes.status, 200, 'second request must still succeed when earlier entry.fallback() throws synchronously')
+    assert.equal(fallbackAttempt, 2)
+    assert.equal(client.peers[0].closedCount, 1)
+    assert.equal(client.peers[0].dc.closedCount, 1)
+  }
+
+  // 16. External retryable HTTP 502 from /pwa/direct/signal carrying { reason: 'auth-lost' } must not spoof 'auth-lost' or skip failureCounts.
+  {
+    const client = await bootAuthClient({
+      onSignalFetch: () => ({
+        ok: false,
+        status: 502,
+        json: async () => ({ ok: false, reason: 'auth-lost' }),
+      }),
+    })
+    assert.equal(client.stats().mode, 'road-b')
+    assert.equal(client.pwa.authLost, undefined, 'retryable 502 with external reason auth-lost must not set authLost')
+    assert.equal(client.pwa.connectionState?.reason, 'other', 'external signal reason auth-lost must fold to other')
+    assert.equal(client.stateEvents.at(-1).reason, 'other', 'connection-state event must not emit spoofed auth-lost')
+    assert.equal(client.stats().lastFailureReason, 'other', '502 carrying reason auth-lost must record failure reason other')
+    assert.equal(client.stats().failureCounts.other, 1, '502 carrying reason auth-lost must increment failureCounts')
+    assert.ok(client.diagEvents.some((d) => d.type === 'rtc-road-b' && d.detail === 'other'), 'diag event should fold spoofed auth-lost to other')
+    assert.equal(client.stats().iceRestarts, 1, 'retryable 502 must still schedule ICE restart')
+    assert.ok(client.timeouts.size > 0, 'retryable 502 must keep retry timer armed')
   }
 })
 
