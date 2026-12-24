@@ -226,7 +226,7 @@ test('sw: upgrading from SHELL_CACHE v7 retires the stale manifest and precaches
   })
   const legacyShell = await sw.caches.open('dsh-mobile-pwa-shell-v7')
   await legacyShell.put('/pwa/manifest.json', new Response(legacyManifest, { status: 200, headers: { 'Content-Type': 'application/manifest+json' } }))
-  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   await navCache.put('/__dsh_app_shell__', new Response('current launch'))
   for (const step of ['install', 'activate']) {
     const work = []
@@ -234,7 +234,7 @@ test('sw: upgrading from SHELL_CACHE v7 retires the stale manifest and precaches
     await Promise.all(work)
   }
   assert.equal(sw.cacheStores.has('dsh-mobile-pwa-shell-v7'), false, 'the obsolete v7 shell cache is deleted on activation')
-  assert.ok(await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__'), 'NAV_CACHE v6 survives activation')
+  assert.ok(await (await sw.caches.open('dsh-mobile-pwa-nav-v7')).match('/__dsh_app_shell__'), 'NAV_CACHE v7 survives activation')
   const shell = await sw.caches.open('dsh-mobile-pwa-shell-v8')
   const stored = await shell.match('/pwa/manifest.json')
   assert.ok(stored, 'the upgraded worker precaches the manifest into the v8 shell cache')
@@ -270,16 +270,16 @@ test('sw: losing one icon during an upgrade still retires pre-check and preview 
     if (u.endsWith('.png')) return new Response('png', { status: 200, headers: { 'Content-Type': 'image/png' } })
     return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript; charset=utf-8' } })
   }, { failPrecache: '/pwa/icons/icon.svg' })
-  const retired = ['dsh-mobile-pwa-nav-v2', 'dsh-mobile-pwa-nav-v3', 'dsh-mobile-pwa-nav-v5']
+  const retired = ['dsh-mobile-pwa-nav-v2', 'dsh-mobile-pwa-nav-v3', 'dsh-mobile-pwa-nav-v5', 'dsh-mobile-pwa-nav-v6']
   for (const old of retired) await (await sw.caches.open(old)).put('/__dsh_app_shell__', new Response('stale launch'))
-  await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).put('/__dsh_app_shell__', new Response('current launch'))
+  await (await sw.caches.open('dsh-mobile-pwa-nav-v7')).put('/__dsh_app_shell__', new Response('current launch'))
   for (const step of ['install', 'activate']) {
     const work = []
     sw.listeners[step]({ waitUntil: (p) => work.push(p) })
     await Promise.all(work)
   }
   for (const old of retired) assert.equal(sw.cacheStores.has(old), false, old + ' must not run obsolete inline boot code')
-  assert.ok(await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__'), 'NAV_CACHE v6 survives activation')
+  assert.ok(await (await sw.caches.open('dsh-mobile-pwa-nav-v7')).match('/__dsh_app_shell__'), 'NAV_CACHE v7 survives activation')
   const shell = await sw.caches.open('dsh-mobile-pwa-shell-v8')
   assert.ok(await shell.match('/pwa/offline.html'))
   assert.ok(await shell.match('/pwa/icons/badge.svg'))
@@ -612,7 +612,7 @@ test('sw: bypasses dynamic install-handoff manifest, passes through cold pwa-han
   // First / fetch populates sanitized NAV_CACHE and prewarms immutable JS assets
   const warmRoot = await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
   assert.strictEqual(warmRoot.status, 200)
-  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   const cachedShell = await navCache.match('/__dsh_app_shell__')
   assert.ok(cachedShell, 'NAV_CACHE stores sanitized SPA shell')
   const cachedHtml = await cachedShell.text()
@@ -650,7 +650,7 @@ test('sw: bypasses dynamic install-handoff manifest, passes through cold pwa-han
   let warmDone
   sw.listeners.message({ data: { type: 'dsh-warm-shell' }, waitUntil: (p) => { warmDone = p } })
   await warmDone
-  assert.strictEqual(await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__'), undefined, 'NAV_CACHE purged on 401')
+  assert.strictEqual(await (await sw.caches.open('dsh-mobile-pwa-nav-v7')).match('/__dsh_app_shell__'), undefined, 'NAV_CACHE purged on 401')
   assert.deepStrictEqual(JSON.parse(JSON.stringify(sw.clientMessages)), [{ type: 'dsh-pwa-auth-lost' }], 'auth-lost message broadcast')
 })
 
@@ -820,7 +820,7 @@ test('sw: proto2 cached launch delivers a fresh 200 document inside the race and
   assert.ok(String(shellUpdated.bootSig).includes('g-fast'))
   assert.strictEqual(shellUpdated.entry, ORIGIN + '/assets/index-HashTwo2.js')
   assert.strictEqual(shellUpdated.etag, 'W/"fresh-55667788"')
-  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   const cached = await nav.match('/__dsh_app_shell__')
   assert.ok(cached)
   const cachedText = await cached.text()
@@ -904,7 +904,7 @@ test('sw: verified navigation completes while CacheStorage is still writing the 
     writable.resolve()
     await launch.waitUntilDone()
   }
-  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   assert.equal(await nav.match('/__dsh_app_shell__'), undefined, 'finishing a previous write cannot undo revocation')
   assert.equal(sw.cacheStores.has('dsh-mobile-pwa-runtime-v4'), false, 'a retired launch cannot restart prewarming')
 })
@@ -913,7 +913,7 @@ test('sw: a slow host still delivers the complete cached launch after the short 
   const entry = '<script type="module" src="/assets/index-HashOne1.js"></script>'
   const html = '<html><head>' + entry + '</head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>'
   const sw = loadSw(() => new Promise(() => {}), { setTimeout: (fn) => { queueMicrotask(fn); return 1 } })
-  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   await nav.put('/__dsh_app_shell__', new Response(html))
   const res = await dispatchFetch(sw, { method: 'GET', mode: 'navigate', url: ORIGIN + '/' })
   const text = await res.text()
@@ -1026,7 +1026,7 @@ test('sw: revalidateAppShell sends x-dsh-sw-revalidate header and does not fire 
   })
 
   await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
-  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   assert.ok(await navCache.match('/__dsh_app_shell__'))
 
   mode = 'tap-through'
@@ -1044,7 +1044,7 @@ test('sw: revalidateAppShell sends x-dsh-sw-revalidate header and does not fire 
   let unauthDone
   sw.listeners.message({ data: { type: 'dsh-warm-shell' }, waitUntil: (p) => { unauthDone = p } })
   await unauthDone
-  assert.strictEqual(await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__'), undefined, 'real 401 still purges NAV_CACHE')
+  assert.strictEqual(await (await sw.caches.open('dsh-mobile-pwa-nav-v7')).match('/__dsh_app_shell__'), undefined, 'real 401 still purges NAV_CACHE')
   assert.strictEqual(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), true, 'real 401 still broadcasts dsh-pwa-auth-lost')
 })
 
@@ -1352,7 +1352,7 @@ test('sw: 304 binds to the launched cached document even if CacheStorage is repl
     seen.push(headers)
     return rootPending
   })
-  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   await navCache.put('/__dsh_app_shell__', new Response(manifestHtml(graphA), {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
@@ -1599,7 +1599,7 @@ test('sw: retry=1 reuses plugin and runtime caches, while retry=2 evicts only th
   const navRetry = await dispatchFetch(sw, { method: 'GET', mode: 'navigate', url: ORIGIN + '/?__dsh_pwa_retry=1' }).waitUntilDone()
   assert.strictEqual(navRetry.status, 200)
   assert.ok(rootHeaders.length >= 2, 'a normal retry still checks the network for HTML')
-  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   assert.ok(await nav.match('/__dsh_app_shell__'), 'a successful retry navigation writes the shell back to NAV_CACHE')
 })
 
@@ -1896,7 +1896,7 @@ test('sw: plugin manifest conflict 409 triggers recheck without auth loss', asyn
   assert.strictEqual(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), false, 'manifest conflict never triggers auth loss')
   assert.ok(seenRoots.some((h) => h['x-dsh-sw-revalidate'] === '1'), '409 triggers a shell recheck')
   assert.strictEqual(pluginCalls, 1, '409 never falls back to another whole-batch request')
-  assert.ok(sw.cacheStores.has('dsh-mobile-pwa-nav-v6'), 'caches stay intact on manifest conflict')
+  assert.ok(sw.cacheStores.has('dsh-mobile-pwa-nav-v7'), 'caches stay intact on manifest conflict')
 })
 
 test('sw: unmanaged prewarm 401 triggers auth-loss cleanup', async () => {
@@ -1922,7 +1922,7 @@ test('sw: unmanaged prewarm 401 triggers auth-loss cleanup', async () => {
   await dispatchFetch(sw, { method: 'GET', url: ORIGIN + '/', mode: 'navigate' }).waitUntilDone()
   assert.strictEqual(unknownCalls, 1)
   assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'prewarm 401 broadcasts auth-lost')
-  assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-nav-v6'), false, 'prewarm 401 clears NAV_CACHE')
+  assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-nav-v7'), false, 'prewarm 401 clears NAV_CACHE')
 })
 
 test('sw: 304 with a mismatched response ETag is not treated as verified', async () => {
@@ -2123,7 +2123,7 @@ test('sw: ordinary GET business 403/401 passes through without auth loss or cach
     }
     return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
   })
-  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   await nav.put('/__dsh_app_shell__', new Response('shell-cache'))
   const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
   await runtime.put(ORIGIN + '/api/keep', new Response('keep'))
@@ -3095,7 +3095,7 @@ test('sw: a hung old NAV_CACHE read cannot restore the boot manifest after a new
     return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
   }, {
     matchHook: async (name, key, store) => {
-      if (armHold && name === 'dsh-mobile-pwa-nav-v6' && key === '/__dsh_app_shell__') {
+      if (armHold && name === 'dsh-mobile-pwa-nav-v7' && key === '/__dsh_app_shell__') {
         armHold = false
         const snapshot = store.get(key)
         const old = snapshot instanceof Response ? snapshot.clone() : snapshot
@@ -3106,7 +3106,7 @@ test('sw: a hung old NAV_CACHE read cannot restore the boot manifest after a new
       return undefined
     }
   })
-  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   await nav.put('/__dsh_app_shell__', new Response(oldHtml, { headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"hung-old"' } }))
   const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
   await pluginCache.put(oldCombo, new Response('/*old-cached*/', { headers: { 'Content-Type': 'text/javascript' } }))
@@ -3142,7 +3142,7 @@ test('sw: concurrent plugin batches share one valid boot read without dropping e
   const navGate = new Promise((resolve) => { releaseNav = resolve })
   const sw = loadSw(async () => { throw new Error('offline') }, {
     matchHook: async (name, key) => {
-      if (name === 'dsh-mobile-pwa-nav-v6' && key === '/__dsh_app_shell__') {
+      if (name === 'dsh-mobile-pwa-nav-v7' && key === '/__dsh_app_shell__') {
         navReads += 1
         if (navReads === 2) releaseNav()
         await navGate
@@ -3150,7 +3150,7 @@ test('sw: concurrent plugin batches share one valid boot read without dropping e
       return undefined
     }
   })
-  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   await nav.put('/__dsh_app_shell__', new Response(manifestHtml(manifest), {
     headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: 'W/"concurrent-boot"' }
   }))
@@ -3629,7 +3629,7 @@ test('sw: retry navigation 401/403 clears pairing caches and still returns the s
       }
       return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
     })
-    const nav = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+    const nav = await sw.caches.open('dsh-mobile-pwa-nav-v7')
     await nav.put('/__dsh_app_shell__', new Response('cached'))
     const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
     await runtime.put(ORIGIN + '/assets/keep-Abc12345.js', new Response('keep'))
@@ -3645,7 +3645,7 @@ test('sw: retry navigation 401/403 clears pairing caches and still returns the s
     assert.strictEqual(res.status, status, 'the server response status is preserved for retry ' + status)
     assert.strictEqual(await res.text(), '<html><body>pairing-wall</body></html>', 'the pairing page body is preserved')
     assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'retry ' + status + ' broadcasts auth-lost')
-    for (const name of ['dsh-mobile-pwa-nav-v6', 'dsh-mobile-pwa-runtime-v4', 'dsh-mobile-pwa-plugins-v1', 'dsh-mobile-pwa-shell-v8']) {
+    for (const name of ['dsh-mobile-pwa-nav-v7', 'dsh-mobile-pwa-runtime-v4', 'dsh-mobile-pwa-plugins-v1', 'dsh-mobile-pwa-shell-v8']) {
       assert.strictEqual(sw.cacheStores.has(name), false, 'retry ' + status + ' clears ' + name)
     }
   }
@@ -3675,7 +3675,7 @@ test('sw: a 401 handoff recovery suspends the 800ms timeout so old cached script
     setTimeout: (fn, ms) => { timers.push({ fn, ms, cleared: false }); return timers.length },
     clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true }
   })
-  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   await navCache.put('/__dsh_app_shell__', new Response(oldPage, {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
@@ -3702,7 +3702,7 @@ test('sw: a 401 handoff recovery suspends the 800ms timeout so old cached script
   assert.match(body, /__dsh_pwa_retry=1/)
   assert.ok(rootCalls >= 2, 'handoff recovery rechecks the root before deciding')
   assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'))
-  assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-nav-v6'), false)
+  assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-nav-v7'), false)
   assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-runtime-v4'), false)
 })
 
@@ -3755,7 +3755,7 @@ test('sw: a slow launch finishing after a newer retry cannot overwrite NAV_CACHE
   }))
   const slowRes = await slowNav.waitUntilDone()
   assert.strictEqual(slowRes.status, 200)
-  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   const cached = await nav.match('/__dsh_app_shell__')
   assert.ok(cached)
   assert.strictEqual(cached.headers.get('etag'), 'W/"latest"', 'the newer retry shell keeps NAV_CACHE')
@@ -3966,7 +3966,7 @@ test('sw: a cold-start 304 cached launch waits for WS ready before prewarming, w
       setTimeout: (fn, ms) => { timers.push({ fn, ms, cleared: false }); return timers.length },
       clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true }
     })
-    const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+    const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v7')
     await navCache.put('/__dsh_app_shell__', new Response(html, {
       headers: {
         'Content-Type': 'text/html; charset=utf-8',
@@ -4042,7 +4042,7 @@ test('sw: LAN or missing relay timing replaces and clears stale hosted path meta
   assert.match(bootTag, /data-zr-path="lan"/)
   assert.doesNotMatch(bootTag, /data-zr-edge|data-zr-home/, 'LAN timing clears old hosted relay ids')
   assert.match(launch.headers.get('Server-Timing') || '', /zr-path;desc="lan".*zr-cache;desc="cached"/)
-  const cached = await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__')
+  const cached = await (await sw.caches.open('dsh-mobile-pwa-nav-v7')).match('/__dsh_app_shell__')
   assert.ok(cached)
   const cachedTag = ((await cached.text()).match(/<div id="dsh-zen-boot"[^>]*>/) || [''])[0]
   assert.doesNotMatch(cachedTag, /data-zr-edge|data-zr-home/, 'background 304 metadata refresh also clears stale relay attrs')
@@ -4153,7 +4153,7 @@ test('sw: a late stale retry or handoff 401 cannot clear caches created after re
       }
       return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/plain' } })
     })
-    const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+    const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v7')
     await navCache.put('/__dsh_app_shell__', new Response(
       '<!doctype html><html><head></head><body><div id="dsh-zen-boot"></div><div id="root"></div></body></html>',
       { headers: { 'Content-Type': 'text/html; charset=utf-8', 'X-DSH-SW-Shell': '1', 'X-DSH-SW-Assets': '', ETag: 'W/"old-pair"' } }
@@ -4165,7 +4165,7 @@ test('sw: a late stale retry or handoff 401 cannot clear caches created after re
     await warmDone
     assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'revalidation 401 performs auth loss')
     const authLostCount = sw.clientMessages.filter((m) => m.type === 'dsh-pwa-auth-lost').length
-    const newCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+    const newCache = await sw.caches.open('dsh-mobile-pwa-nav-v7')
     await newCache.put('/__dsh_app_shell__', new Response('new-pair-shell', {
       headers: { 'Content-Type': 'text/html; charset=utf-8', 'X-DSH-SW-Shell': '1', 'X-DSH-SW-Assets': '' }
     }))
@@ -4178,7 +4178,7 @@ test('sw: a late stale retry or handoff 401 cannot clear caches created after re
       authLostCount,
       'late stale 401 does not broadcast a second auth-lost for ' + path
     )
-    const kept = await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__')
+    const kept = await (await sw.caches.open('dsh-mobile-pwa-nav-v7')).match('/__dsh_app_shell__')
     assert.ok(kept, 'the new pairing NAV_CACHE stays for ' + path)
     assert.strictEqual(await kept.text(), 'new-pair-shell')
   }
@@ -4198,7 +4198,7 @@ test('sw: a handoff 303 followed by a fast 503 during auth recovery never releas
     if (u.startsWith(ORIGIN + '/lan-gate/pwa-handoff')) return new Response(null, { status: 303 })
     return new Response('ok', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
   })
-  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   await navCache.put('/__dsh_app_shell__', new Response(oldPage, {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
@@ -4246,7 +4246,7 @@ test('sw: a changing or timing-less 304 advances the launch generation so older 
     }
     return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
   })
-  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   await navCache.put('/__dsh_app_shell__', new Response(cachedShell, {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
@@ -4538,7 +4538,7 @@ test('sw: launchId isolates ready and observed assets between launches, and shar
   const htmlA = await (await navA).text()
   const launchA = (htmlA.match(/<meta name="dsh-pwa-launch-id" content="([^"]+)"/) || [])[1]
   assert.ok(launchA, 'launch HTML carries a launchId meta tag')
-  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const nav = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   for (let i = 0; i < 20 && !(await nav.match('/__dsh_app_shell__')); i += 1) {
     await new Promise((resolve) => setImmediate(resolve))
   }
@@ -4569,7 +4569,7 @@ test('sw: launchId isolates ready and observed assets between launches, and shar
     }
     return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
   }, { autoWarmReady: false })
-  const sharedCache = await sharedSw.caches.open('dsh-mobile-pwa-nav-v6')
+  const sharedCache = await sharedSw.caches.open('dsh-mobile-pwa-nav-v7')
   await sharedCache.put('/__dsh_app_shell__', new Response(sharedHtml, {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
@@ -4632,7 +4632,7 @@ test('sw: a 304 without Server-Timing clears old relay path metadata in delivery
   const bootTag = (text.match(/<div id="dsh-zen-boot"[^>]*>/) || [''])[0]
   assert.doesNotMatch(bootTag, /data-zr-path|data-zr-edge|data-zr-home|data-zr-timing/, 'delivery clears every old path field')
   assert.match(bootTag, /data-zr-cache="cached"/)
-  const cached = await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__')
+  const cached = await (await sw.caches.open('dsh-mobile-pwa-nav-v7')).match('/__dsh_app_shell__')
   assert.ok(cached)
   const cachedTag = ((await cached.text()).match(/<div id="dsh-zen-boot"[^>]*>/) || [''])[0]
   assert.doesNotMatch(cachedTag, /data-zr-path|data-zr-edge|data-zr-home|data-zr-timing/, 'persistent cached HTML clears every old path field')
@@ -4774,7 +4774,7 @@ test('sw: first-visit ready/warm messages without launchId recover the real clie
   })
   await warmDone
   assert.ok(rootCalls >= 1, 'the matching clientId recovers the implicit launch state and revalidates the root')
-  const cached = await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__')
+  const cached = await (await sw.caches.open('dsh-mobile-pwa-nav-v7')).match('/__dsh_app_shell__')
   assert.ok(cached, 'first-visit warm-shell writes the verified shell to NAV_CACHE')
   assert.strictEqual(cached.headers.get('etag'), 'W/"first-visit"')
 })
@@ -4829,7 +4829,7 @@ test('sw: page A conflict recheck waits for A ready and is not released by newer
     if (u === comboUrl) return new Response('conflict', { status: 409, headers: { 'Content-Type': 'application/json' } })
     return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
   }, { autoWarmReady: false })
-  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   await navCache.put('/__dsh_app_shell__', new Response(html, {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
@@ -4905,7 +4905,7 @@ test('sw: a conflict recheck superseded by a forced retry while prewarming keeps
     if (u === comboUrl) return new Response('conflict', { status: 409, headers: { 'Content-Type': 'application/json' } })
     return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
   }, { autoWarmReady: false })
-  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   await navCache.put('/__dsh_app_shell__', new Response(htmlA, {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
@@ -5160,7 +5160,7 @@ test('sw: delayed clients.matchAll never delivers entry-changed after a newer re
       return [{ postMessage: (m) => delivered.push(m) }]
     }
   })
-  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   await navCache.put('/__dsh_app_shell__', new Response(html, {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
@@ -5279,7 +5279,7 @@ test('sw: an unsourced conflict recheck uses an isolated anonymous context, not 
     if (u === comboUrl) return new Response('conflict', { status: 409, headers: { 'Content-Type': 'application/json' } })
     return new Response('console.log(1)', { status: 200, headers: { 'Content-Type': 'text/javascript' } })
   }, { autoWarmReady: false, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout })
-  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   await navCache.put('/__dsh_app_shell__', new Response(html, {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
@@ -5416,7 +5416,7 @@ test('sw: delayed unreachable broadcasts are dropped after newer C commits and b
     await combo.waitUntilDone()
     assert.ok(!delivered.some((m) => m.type === 'dsh-pwa-revalidation-status' && m.status === 'unreachable'),
       failureMode + ': delayed old unreachable broadcast is dropped')
-    const cached = await (await sw.caches.open('dsh-mobile-pwa-nav-v6')).match('/__dsh_app_shell__')
+    const cached = await (await sw.caches.open('dsh-mobile-pwa-nav-v7')).match('/__dsh_app_shell__')
     assert.strictEqual(cached.headers.get('etag'), 'W/"r5-c"')
   }
 })
@@ -5534,7 +5534,7 @@ test('sw: content-hash cache reuses unchanged plugins and package chunks across 
   assert.strictEqual(counts.chunks, 1)
   const pluginCache = await sw.caches.open('dsh-mobile-pwa-plugins-v1')
   const runtimeCache = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
-  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   assert.strictEqual((await pluginCache.keys()).length, 3, 'PLUGIN_CACHE holds 3 content-hashed plugins')
   assert.ok(await navCache.match('/__dsh_boot_hashes__'), 'NAV_CACHE persists boot hashes for same-gen & offline reuse')
 
@@ -7391,7 +7391,7 @@ test('sw: an in-flight prewarm 401 in the same pairing epoch still triggers auth
   sw.signalWarmReady()
   await retryPending.waitUntilDone()
   await settleEventLoop(6)
-  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v6')
+  const navCache = await sw.caches.open('dsh-mobile-pwa-nav-v7')
   const committedC = await navCache.match('/__dsh_app_shell__')
   assert.ok(committedC, 'the newer retry document committed in the same pairing epoch')
   assert.strictEqual(committedC.headers.get('etag'), 'W/"prewarm-epoch-c"')
@@ -7399,7 +7399,7 @@ test('sw: an in-flight prewarm 401 in the same pairing epoch still triggers auth
   releaseGate.resolve()
   await navA.waitUntilDone()
   assert.ok(sw.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'the in-flight prewarm 401 still broadcasts auth-lost')
-  assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-nav-v6'), false, 'the in-flight prewarm 401 still clears NAV_CACHE')
+  assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-nav-v7'), false, 'the in-flight prewarm 401 still clears NAV_CACHE')
   assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-runtime-v4'), false, 'the in-flight prewarm 401 still clears RUNTIME_CACHE')
   assert.strictEqual(sw.cacheStores.has('dsh-mobile-pwa-shell-v8'), false, 'the in-flight prewarm 401 still clears SHELL_CACHE')
 })

@@ -4,6 +4,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { Readable, Transform } from 'node:stream'
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
@@ -51,6 +52,8 @@ import { IF_VERSION_HEADER } from './preview-cache.js'
 import { MAX_INVOKE_BODY_BYTES, MAX_UPLOAD_BYTES } from './upload-limits.js'
 import type { NormalizedAdapter, AdapterVerdict } from './plugin-adapter-core.js'
 import { matchAdapterRoute, adapterTailShapeViolation, locateAdapterIds, adapterOwnsRegistryEntry, AdapterMultiValueQueryError } from './plugin-adapter-core.js'
+import { createRelayWorkspaceHandler } from './relay-workspace.js'
+import type { RemoteFsLimiter } from './remote-fs.js'
 import { isPlainObject } from './plain-object.js'
 
 /**
@@ -215,6 +218,17 @@ export interface RelayHandlerOptions {
    * select this host's remote execution environments (`environmentOption/*`).
    * Defaults to `false` (off). */
   getAllowRemoteEnvironments?: () => boolean
+  /** Live volatile toggle authorizing paired remote clients to browse
+   * directories and manage workspaces. Defaults to `false` when omitted. */
+  getAllowRemoteWorkspaceManage?: () => boolean
+  /** Live volatile optional directory allowlist for remote workspace browsing
+   * and management. Empty means full account-readable filesystem. */
+  getRemoteWorkspaceRoots?: () => readonly string[]
+  /** Live probe reporting whether this Host exposes workspace create, rename,
+   * delete, and updateEnvironment RPCs. */
+  hasWorkspaceManageSupport?: () => boolean
+  /** Shared concurrency limiter guarding Host filesystem operations. */
+  fsLimiter?: RemoteFsLimiter
   /** The host's `/api` shared-fetch dispatcher (T41b), probed lazily per
    * request: `undefined` — no connection service, or no shared handler —
    * answers 501 `unsupported` instead of touching the network. The wiring
@@ -1203,6 +1217,36 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
     return null
   }
 
+  const acquiresInvokeSlot = (device: string): (() => void) | null => {
+    if ((invokesByDevice.get(device) ?? 0) >= MAX_INVOKES_PER_DEVICE) return null
+    invokesByDevice.set(device, (invokesByDevice.get(device) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const remaining = (invokesByDevice.get(device) ?? 1) - 1
+      if (remaining <= 0) invokesByDevice.delete(device)
+      else invokesByDevice.set(device, remaining)
+    }
+  }
+
+  const handleRelayWorkspace = createRelayWorkspaceHandler({
+    prefix: RELAY_PREFIX,
+    gateway,
+    store,
+    getPeer: options.getPeer,
+    getPolicy: () => ({
+      allow: options.getAllowRemoteWorkspaceManage?.() === true,
+      allowedRoots: options.getRemoteWorkspaceRoots?.() ?? [],
+      platform: process.platform,
+      homeDir: homedir(),
+    }),
+    fsLimiter: options.fsLimiter,
+    readBody: readBodyOrRespond,
+    sendJson: responseJson,
+    acquireInvokeSlot: acquiresInvokeSlot,
+  })
+
   const handle: RelayHandler = async function handleRelay(req, res) {
     if (
       !secretsMatch(headerValue(req, 'x-zen-remote-secret'), secret) ||
@@ -1247,6 +1291,14 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       } catch {
         plugins = {}
       }
+      const allowWorkspaceManage = options.getAllowRemoteWorkspaceManage?.() === true
+      const capabilities = ['models/catalog']
+      if (allowWorkspaceManage) {
+        capabilities.push('directory-picker/browse')
+        if (options.hasWorkspaceManageSupport?.() === true) {
+          capabilities.push('workspace/manage')
+        }
+      }
       responseJson(res, 200, {
         ok: true,
         relayProtocol: RELAY_PROTOCOL,
@@ -1257,7 +1309,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         plugins,
         // Advertise supported relay capabilities so upgraded clients can target
         // `models/catalog` directly while older relays stay on `session/modelCatalog`.
-        capabilities: ['models/catalog'],
+        capabilities,
+        ...(allowWorkspaceManage ? { hostPlatform: process.platform, hostHome: homedir() } : {}),
         ...(deviceNameHeaderOf(req) !== undefined ? { deviceName: deviceNameHeaderOf(req) } : {}),
       })
       return
@@ -2919,6 +2972,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       }
       return
     }
+
+    if (await handleRelayWorkspace(req, res, pathname)) return
 
     responseJson(res, 404, { ok: false, error: { code: 'not-found' } })
   }

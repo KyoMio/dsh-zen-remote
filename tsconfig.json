@@ -51,6 +51,7 @@
     "src/client-data/desktop-onboarding.ts",
     "src/client-data/remote-path.ts",
     "src/remote-fs.ts",
+    "src/relay-workspace.ts",
     "src/wizard/status.ts",
     "src/wizard/binary.ts",
     "src/wizard/binary-io.ts",

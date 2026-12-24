@@ -5,7 +5,7 @@ const RUNTIME_CACHE = 'dsh-mobile-pwa-runtime-v4'
 const META_CACHE = 'dsh-mobile-pwa-meta-v1'
 const PLUGIN_CACHE = 'dsh-mobile-pwa-plugins-v1'
 // v3 pages can start a second session list from inline code before validation.
-const NAV_CACHE = 'dsh-mobile-pwa-nav-v6'
+const NAV_CACHE = 'dsh-mobile-pwa-nav-v7'
 const META_KEY = '/__dsh_pwa_meta.json'
 const VAPID_KEY = '/__dsh_pwa_vapid.json'
 const APP_SHELL_KEY = '/__dsh_app_shell__'

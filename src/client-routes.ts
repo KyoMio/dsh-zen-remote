@@ -199,6 +199,9 @@ export interface ClientHandlerOptions {
    * this one instance instead of constructing a private client. */
   pairingClient?: PairingOAuthClient | undefined
   getHostedDiagnostics?: () => Record<string, unknown> | undefined
+  /** Live volatile toggle reporting whether this host allows remote/PWA
+   * workspace management. Defaults to `true` when omitted. */
+  getAllowRemoteWorkspaceManage?: () => boolean
   telemetry?: TelemetryClient | undefined
 }
 
@@ -1371,6 +1374,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             closed: Object.fromEntries((intercept?.closedSessions ?? []).map((record) => [record.sessionId, record.reason])),
             bridgedPlugins: first !== undefined ? bridgedOf(first.serverId, first.client) : [],
             servers,
+            workspaceManage: options.getAllowRemoteWorkspaceManage?.() ?? true,
             ...(peerEngine !== undefined ? { peerMode: true } : {}),
             ...(peerStatus !== undefined && req.headers['x-zen-remote-via'] !== undefined
               ? { peerOverview: peerOverview(peerStatus) } : {}),
@@ -1387,6 +1391,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             .filter((status) => status.bridged)
             .map((status) => status.plugin)
             .sort(),
+          workspaceManage: options.getAllowRemoteWorkspaceManage?.() ?? true,
         })
         return
       }

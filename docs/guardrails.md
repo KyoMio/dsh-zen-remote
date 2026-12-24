@@ -20,7 +20,7 @@
 | WebRTC DataChannel 单点入队发包、无 `sendMessage` 返回值重发、128 KiB 线长硬上限、`lastPongAt` 先刷新与 `DirectAwareWebSocket` 常量 | `test/architecture-guardrails.test.cjs` ⑨ + `test/hosted-pwa-direct.test.cjs`（`pnpm test`） |
 | SWR 会话目录权威 `phase === 'ready'` 门控（`isLiveCatalogReady`）与 `dsh-pwa-auth-lost` 全量清理导出的持久缓存键 | `test/architecture-guardrails.test.cjs` ⑩ + `test/dsh-023-alpha3-compat.test.mjs`（`pnpm test`） |
 | 全量 `pwa/icons/*` 预缓存、0-RTT `NAV_CACHE` `<base href="/">` / `accept: 'text/html'` 与 `#dsh-zen-boot` 跳过 `[data-dsh-boot]` 及层级顺序 | `test/architecture-guardrails.test.cjs` ⑪ + `test/sw.test.cjs` + `test/gateway.test.cjs`（`pnpm test`） |
-| 重启后原图标首开：`NAV_CACHE` 为 `dsh-mobile-pwa-nav-v6`（激活清旧 `v5`），800ms 短竞态优先交付新文档，超时回退完整缓存壳，鉴权恢复中与撤权禁释旧脚本 | `test/sw.test.cjs`、`test/phase2-resilience.test.mjs`（`pnpm test`） |
+| 重启后原图标首开：`NAV_CACHE` 为 `dsh-mobile-pwa-nav-v7`（激活清旧 `v6`），800ms 短竞态优先交付新文档，超时回退完整缓存壳，鉴权恢复中与撤权禁释旧脚本 | `test/sw.test.cjs`、`test/phase2-resilience.test.mjs`（`pnpm test`） |
 | 缓存页脚本预加载与脚本同核版本；版本确认即交付，写盘与预热走后台，撤权后旧写入不可恢复启动页或重启预热 | `test/sw.test.cjs`、`test/phase2-resilience.test.mjs`（`pnpm test`） |
 | 启动脚本可预取会话，列表展示只归 `MobileHome`，不展示简版列表或灰色骨架 | `test/architecture-guardrails.test.cjs` ⑪（`pnpm test`）+ `test/helpers/pwa-startup.mjs` |
 | CLI 官方 OAuth 取消隔离、Web/CLI `/edge/v1/ping` 探测安全齐平、`setup` 参数透传与预检前选语言、命令层零裸 ANSI | `test/architecture-guardrails.test.cjs` ⑫ + `test/cli-peer-commands.test.cjs` + `test/cli-setup.test.cjs`（`pnpm test`） |

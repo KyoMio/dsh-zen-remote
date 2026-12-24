@@ -952,6 +952,7 @@ test('T34 remote-status: the body carries state/compat/name/closed — and never
       closed: { [T34_VIRTUAL]: 'idle', [toVirtual(T34_SERVER_ID, 'b')]: 'client' },
       // PB-2: no verdict source wired on this mount → the empty bridge list.
       bridgedPlugins: [],
+      workspaceManage: true,
     })
     assert.ok(!res.body.includes('tok-row'), 'no token anywhere in the body')
     assert.ok(!res.body.includes(gwUrl), 'no server address in the body')
@@ -963,7 +964,7 @@ test('T34 remote-status: no relay client reads unpaired; an offline relay reads 
   const { server, port } = await startClientServer(row)
   try {
     const body = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })).body)
-    assert.deepEqual(body, { state: 'unpaired', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [] })
+    assert.deepEqual(body, { state: 'unpaired', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: true })
   } finally { await closeServer(server) }
 
   const relay = fakeRelay({ state: 'offline', handshakeInfo: INFO('断线服务器'), lastHandshakeDigest: 'd' })
@@ -1111,7 +1112,7 @@ test('T41a-fix2 remoteStatusOnly: the host mount serves remote-status alone — 
   try {
     const status = await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })
     assert.equal(status.status, 200)
-    assert.deepEqual(JSON.parse(status.body), { state: 'unpaired', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [] })
+    assert.deepEqual(JSON.parse(status.body), { state: 'unpaired', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: true })
   } finally { await closeServer(server) }
 
   const unadmitted = await startClientServer(row, { remoteStatusOnly: true, admit: () => ({ rejection: 401 }) })

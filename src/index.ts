@@ -47,6 +47,9 @@ import { ADMIN_ROUTE_PREFIX, admitRejectionCode, createAdminHandler } from './ad
 import type { AdminHandlerOptions, SessionQueryLike } from './admin-routes.js'
 import { CLIENT_ROUTE_PREFIX, createClientHandler } from './client-routes.js'
 import { createRemoteConnectionGuard, responseJson, sameOriginPost } from './http.js'
+import { isPlainObject } from './plain-object.js'
+import { collectStoredResourcePaths, readWorkspaceSnapshot } from './relay-workspace.js'
+import { createRemoteFsLimiter } from './remote-fs.js'
 import { createFileDownloadBackend, FILE_DOWNLOAD_ROUTE, FILE_TICKET_ROUTE } from './file-download.js'
 import { createDeferredRewindTracker, isBlankSession, isFirstTurnStart, onSessionCreated, restoreBusy } from './share-ops.js'
 import type { AgentStatusLike, TurnBoundaryLike } from './share-ops.js'
@@ -1251,9 +1254,81 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
     refreshGatewayDevices: () => servingGatewayDevices?.() ?? Promise.resolve(undefined),
   })
   if (servesRole(effective.values.role)) {
+    const remoteFsLimiter = createRemoteFsLimiter(4)
+    const getWorkspaceManagePolicy = () => {
+      const values = resolveConfig(config, readFileConfig(), process.env).values
+      return {
+        allow: values.allowRemoteWorkspaceManage,
+        roots: values.remoteWorkspaceRoots,
+        homeDir: homedir(),
+        platform: process.platform,
+      }
+    }
+    const REQUIRED_WORKSPACE_MANAGE_RPCS = [
+      'workspace/create',
+      'workspace/rename',
+      'workspace/delete',
+      'workspace/updateEnvironment',
+    ] as const
+    const hasWorkspaceManageSupport = (): boolean => {
+      try {
+        const typert = reflectNow()?.get('typert') as { local?: { list?: () => unknown } } | undefined
+        const list = typert?.local?.list
+        if (typeof list !== 'function') return false
+        const descriptors = list.call(typert?.local)
+        if (!Array.isArray(descriptors) || descriptors.length === 0) return false
+        const present = new Set<string>()
+        for (const d of descriptors) {
+          if (!isPlainObject(d)) continue
+          if (typeof d.id === 'string') {
+            const hashIdx = d.id.indexOf('#')
+            if (hashIdx >= 0) present.add(d.id.slice(hashIdx + 1))
+          }
+          if (typeof d.namespace === 'string' && typeof d.method === 'string') {
+            present.add(`${d.namespace}/${d.method}`)
+          }
+        }
+        return REQUIRED_WORKSPACE_MANAGE_RPCS.every((rpc) => present.has(rpc))
+      } catch {
+        return false
+      }
+    }
+    let guardAdmit: ((req: IncomingMessage) => AdminAdmission) | undefined
+    ctx.inject(['connection'], (connCtx) => {
+      const admitFn = createAdmitFn(connCtx)
+      guardAdmit = admitFn
+      connCtx.effect(() => () => { guardAdmit = undefined }, 'dsh-zen-remote: workspace guard admit')
+    })
+    const getExistingWorkspacePaths = async (args: Record<string, unknown>): Promise<ReadonlySet<string> | null> => {
+      const request = isPlainObject(args.request) ? args.request : args
+      const environmentId = typeof request.environmentId === 'string' && request.environmentId !== ''
+        ? request.environmentId
+        : undefined
+      if (environmentId === undefined) return null
+      const gw = reflectNow()?.get('typertGateway') as RelayGateway | undefined
+      if (gw === undefined) return null
+      const peerSource = createOwnerPeerSource(() => reflectNow()?.get('connection'))
+      const ac = new AbortController()
+      try {
+        const snapshot = await readWorkspaceSnapshot(createLocalOnlyGateway(gw), peerSource, ac.signal)
+        const env = snapshot.environments.get(environmentId)
+        if (env === undefined) return null
+        return collectStoredResourcePaths(undefined, env)
+      } catch {
+        return null
+      } finally {
+        ac.abort()
+      }
+    }
     // Run before DSH's own webserver/request listener for browser QR login.
     const adapterViaGatewayRefusals = collectViaGatewayRefusals(ADAPTERS)
-    ctx.on('webserver/request', createRemoteConnectionGuard({ extraRefusals: adapterViaGatewayRefusals }), { prepend: true })
+    ctx.on('webserver/request', createRemoteConnectionGuard({
+      extraRefusals: adapterViaGatewayRefusals,
+      admit: (req) => (guardAdmit !== undefined ? { ok: !('rejection' in guardAdmit(req)) } : { ok: false }),
+      getWorkspaceManagePolicy,
+      getExistingWorkspacePaths,
+      fsLimiter: remoteFsLimiter,
+    }), { prepend: true })
     // A row that switched from client to host must not leave a stale relay
     // client where getRelayClient() can find it — and no stale
     // pool either where getRelayPool() can (MS-5; a peer row rebuilds its
@@ -2402,6 +2477,10 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           hasRewind: () => typeof (reflectNow()?.get('rewind') as { rewind?: unknown } | undefined)?.rewind === 'function',
           // Live volatile read per request (default false).
           getAllowRemoteEnvironments: () => resolveConfig(config, readFileConfig(), process.env).values.allowRemoteEnvironments,
+          getAllowRemoteWorkspaceManage: () => resolveConfig(config, readFileConfig(), process.env).values.allowRemoteWorkspaceManage,
+          getRemoteWorkspaceRoots: () => resolveConfig(config, readFileConfig(), process.env).values.remoteWorkspaceRoots,
+          hasWorkspaceManageSupport,
+          fsLimiter: remoteFsLimiter,
           serverInfo: {
             serverId: loadServerId(home),
             // serverName is a volatile row setting ({ get() } wrapped) that
@@ -2561,6 +2640,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
             getGatewaySummary: gatewaySummary,
             getProfileName: profileName,
             getPluginVersion: () => pluginVersion,
+            getAllowRemoteWorkspaceManage: () => resolveConfig(config, readFileConfig(), process.env).values.allowRemoteWorkspaceManage,
             lang: resolveActiveLang,
             telemetry: telemetryClient,
           }),
@@ -2580,6 +2660,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         getGatewaySummary: gatewaySummary,
         getProfileName: profileName,
         getPluginVersion: () => pluginVersion,
+        getAllowRemoteWorkspaceManage: () => resolveConfig(config, readFileConfig(), process.env).values.allowRemoteWorkspaceManage,
         lang: resolveActiveLang,
         telemetry: telemetryClient,
       })
@@ -3437,6 +3518,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       }),
       getProfileName: profileName,
       getPluginVersion: () => pluginVersion,
+      getAllowRemoteWorkspaceManage: () => resolveConfig(config, readFileConfig(), process.env).values.allowRemoteWorkspaceManage,
       lang: resolveActiveLang,
       telemetry: telemetryClient,
     })

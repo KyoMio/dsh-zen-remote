@@ -2552,8 +2552,33 @@ function pwaBoot(lang, viaGateway) {
     ';window.__DSH_PWA__.viaGateway=' + (viaGateway === true ? 'true' : 'false') + ';' + INJECT_JS + '</script>'
 }
 
+var DIRECTORY_PICKER_BACKEND_RE = /(globalThis\s*\[\s*(["'])__DSH_DIRECTORY_PICKER_BACKEND__\2\s*\]\s*=\s*\{\s*(?:(["'])kind\3|kind)\s*:\s*)(["'])native\4/
+function rewriteDirectoryPickerBackend(html) {
+  var text = String(html || '')
+  var edits = []
+  eachHtmlTag(text, function (tagName, attrs, tag) {
+    if (tagName !== 'script' || tag.closeStart < 0 || readHtmlAttr(attrs, 'src')) return
+    var body = text.slice(tag.end, tag.closeStart)
+    if (!DIRECTORY_PICKER_BACKEND_RE.test(body)) return
+    var next = body.replace(DIRECTORY_PICKER_BACKEND_RE, function (_, prefix, _keyQ, _kindQ, valQ) {
+      return prefix + valQ + 'browse' + valQ
+    })
+    if (next !== body) edits.push({ start: tag.end, end: tag.closeStart, text: next })
+  })
+  if (!edits.length) return text
+  var out = ''
+  var cursor = 0
+  for (var i = 0; i < edits.length; i++) {
+    if (edits[i].start < cursor) continue
+    out += text.slice(cursor, edits[i].start) + edits[i].text
+    cursor = edits[i].end
+  }
+  return out + text.slice(cursor)
+}
+
 function injectHtml(html, kind, lang, manifestHref, pathContext, viaGateway) {
   try { rememberBootManifestFromHtml(html) } catch (e) {}
+  if (viaGateway === true) html = rewriteDirectoryPickerBackend(html)
   html = injectDeviceAttr(html, kind)
   if (kind !== 'desktop') html = coverViewport(html)
   html = stripExistingManifestLink(html)
@@ -3206,7 +3231,7 @@ function bootGraphSignatureFromHtml(html) {
   })
 }
 function pwaBootDigest(lang, viaGateway) {
-  return hashText(pwaBoot(lang, viaGateway))
+  return hashText(pwaBoot(lang, viaGateway) + (viaGateway === true ? '|picker:browse-v1' : '|picker:native'))
 }
 function readHtmlAttr(attrs, name) {
   var text = String(attrs || '')
