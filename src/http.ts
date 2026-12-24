@@ -124,13 +124,14 @@ function readBoundedUtf8(req: IncomingMessage, maxBytes: number): Promise<string
 function replayRequestBody(req: IncomingMessage, raw: Buffer): void {
   const pass = new PassThrough()
   pass.end(raw)
-  const dataEvents = new Set<string | symbol>(['data', 'end', 'readable', 'close'])
+  const dataEvents = new Set<string | symbol>(['data', 'end', 'readable', 'close', 'error'])
   const origOn = req.on.bind(req)
   const origOnce = req.once.bind(req)
   const origOff = req.off.bind(req)
   const origAddListener = req.addListener.bind(req)
   const origRemoveListener = req.removeListener.bind(req)
   const origDestroy = req.destroy.bind(req)
+  origOn('error', () => {})
   const passInternal = pass as unknown as { _readableState?: unknown }
   Object.defineProperties(req, {
     _readableState: { get: () => passInternal._readableState, configurable: true },
@@ -191,7 +192,7 @@ function replayRequestBody(req: IncomingMessage, raw: Buffer): void {
     destroy: {
       value: (err?: Error) => {
         pass.destroy(err)
-        return origDestroy(err)
+        return origDestroy()
       },
       configurable: true,
     },
@@ -492,26 +493,30 @@ export function createRemoteConnectionGuard(
         const existingPaths = path === '/api/workspace/updateEnvironment'
           ? await options.getExistingWorkspacePaths?.(envelope.args)
           : null
-        const existingKeys = existingPaths ? await buildExistingPathKeys(existingPaths, platform) : null
-        const fsPolicy: RemoteFsPolicy = {
-          allowedRoots: policy.roots,
-          homeDir: policy.homeDir,
-          platform,
-        }
-        const resolvedRoots = await resolveAllowedRoots(policy.roots, { platform, signal: hangUp.signal })
-        for (const candidate of candidatePaths) {
-          if (existingKeys !== null && (await isExistingStoredPath(candidate, existingKeys, platform))) {
-            continue
+        const validateCandidates = async (): Promise<void> => {
+          const existingKeys = existingPaths ? await buildExistingPathKeys(existingPaths, platform) : null
+          const fsPolicy: RemoteFsPolicy = {
+            allowedRoots: policy.roots,
+            homeDir: policy.homeDir,
+            platform,
           }
-          await validateRemoteDirectoryPath(candidate, fsPolicy, { signal: hangUp.signal, resolvedRoots })
+          let resolvedRoots: readonly string[] | undefined
+          for (const candidate of candidatePaths) {
+            if (existingKeys !== null && (await isExistingStoredPath(candidate, existingKeys, platform))) {
+              continue
+            }
+            if (resolvedRoots === undefined) {
+              resolvedRoots = await resolveAllowedRoots(policy.roots, { platform, signal: hangUp.signal })
+            }
+            await validateRemoteDirectoryPath(candidate, fsPolicy, { signal: hangUp.signal, resolvedRoots })
+          }
         }
+        await (options.fsLimiter !== undefined ? options.fsLimiter.run(validateCandidates) : validateCandidates())
       } catch (error) {
-        const code = error instanceof RemoteFsError && error.code === 'directory-picker/unavailable'
-          ? 'directory-picker/unavailable'
-          : rootErrCode
-        const message = error instanceof RemoteFsError && error.code === 'directory-picker/unavailable'
-          ? error.message
-          : OUTSIDE_ROOTS_MESSAGE
+        const unavailable = error instanceof RemoteFsError
+          && (error.code === 'directory-picker/unavailable' || error.code === 'too-many-invokes')
+        const code = unavailable ? 'directory-picker/unavailable' : rootErrCode
+        const message = unavailable ? error.message : OUTSIDE_ROOTS_MESSAGE
         replyTypertError(res, envelope.rpcId, code, message)
         return
       } finally {

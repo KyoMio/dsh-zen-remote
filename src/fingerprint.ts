@@ -105,8 +105,6 @@ export const FINGERPRINT_GROUP_PACKAGES: Readonly<Record<string, string>> = {
   execHostOption: '@deepseek-ai/dsh-client-ui-exec-host',
   rewind: '@deepseek-ai/dsh-client-ui-rewind',
   agentPresets: '@deepseek-ai/dsh-agent-preset-registry',
-  'workspace-core': '@deepseek-ai/dsh-workspace',
-  'directory-picker-browse': '@deepseek-ai/dsh-host-directory-picker-browse',
 }
 
 const FINGERPRINT_CHARS = 12

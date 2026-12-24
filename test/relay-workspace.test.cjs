@@ -459,6 +459,8 @@ function makeRelayHarness(cleanup, base, initial = {}) {
     sessions: new Map(),
     calls: [],
     invokeImpl: initial.invokeImpl,
+    streamImpl: initial.streamImpl,
+    checkSessionActivity: initial.checkSessionActivity,
   }
   const storePromise = loadShareStore().then(({ createShareStore }) =>
     createShareStore({ file: path.join(base, `shares-${Math.random().toString(36).slice(2)}.json`), idleHours: 48 }),
@@ -522,6 +524,10 @@ function makeRelayHarness(cleanup, base, initial = {}) {
         throw Object.assign(new Error(`unexpected ${call.namespace}/${call.method}`), { code: 'internal' })
       },
       stream: async (call) => {
+        if (state.streamImpl) {
+          const override = await state.streamImpl(call, state)
+          if (override !== undefined) return override
+        }
         if (call.namespace === 'workspace' && call.method === 'follow') {
           return (async function* () {
             yield {
@@ -550,7 +556,8 @@ function makeRelayHarness(cleanup, base, initial = {}) {
       getAllowRemoteWorkspaceManage: () => state.allow,
       getRemoteWorkspaceRoots: () => state.roots,
       hasWorkspaceManageSupport: () => state.hasSupport,
-      fsLimiter: createRemoteFsLimiter(4),
+      fsLimiter: initial.fsLimiter ?? createRemoteFsLimiter(4),
+      checkSessionActivity: initial.checkSessionActivity,
     })
     cleanup.add(() => handler.closeAll('test-end'))
     const srv = await startServer(cleanup, handler)
@@ -803,4 +810,577 @@ test('I2: delete atomically refuses active sessions with 409 (zero writes) and u
   assert.equal(deleted.json.unsharedSessionIds.length, 22)
   assert.equal(store.isShared('s-1'), false)
   assert.equal(store.isShared('unrelated-session'), true)
+})
+
+test('P1-01: delete refuses active sessions via session/state (agentAvailable=true) and checkSessionActivity background work', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const base = makeTempDir(cleanup, 'dsh-relay-p101-')
+  const activityCalls = []
+  let reportBackground = false
+  let stateActive = true
+  const { srv, store, state } = await makeRelayHarness(cleanup, base, {
+    checkSessionActivity: async (sessionId) => {
+      activityCalls.push(sessionId)
+      return reportBackground ? [{ kind: 'background-job' }] : []
+    },
+    invokeImpl: async (call) => {
+      if (call.namespace === 'session' && call.method === 'state') {
+        return { cursor: 1, active: stateActive, running: false }
+      }
+      return undefined
+    },
+  })
+  state.sessions.set('s-agent', { sessionId: 's-agent', running: false, agentAvailable: true, title: 'Agent Active' })
+  state.workspaces.set('ws-a', {
+    workspaceId: 'ws-a',
+    path: base,
+    title: 'WS A',
+    sessionIds: ['s-agent'],
+    defaultEnvironmentId: 'env-a',
+  })
+  store.share('s-agent')
+
+  const refusedState = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/delete', {
+    headers: RELAY_AUTH,
+    body: { workspaceId: 'ws-a' },
+  })
+  assert.equal(refusedState.status, 409)
+  assert.equal(refusedState.json.error.code, 'workspace/sessions-active')
+  assert.equal(refusedState.json.error.activeSessions[0].id, 's-agent')
+  assert.equal(state.calls.some((c) => c.namespace === 'workspace' && c.method === 'delete'), false)
+  assert.equal(state.calls.some((c) => c.namespace === 'session' && c.method === 'state' && c.args.request.sessionId === 's-agent'), true)
+  assert.equal(store.isShared('s-agent'), true)
+
+  stateActive = false
+  reportBackground = true
+  const refusedBg = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/delete', {
+    headers: RELAY_AUTH,
+    body: { workspaceId: 'ws-a' },
+  })
+  assert.equal(refusedBg.status, 409)
+  assert.equal(refusedBg.json.error.code, 'workspace/sessions-active')
+  assert.ok(activityCalls.includes('s-agent'))
+  assert.equal(state.calls.some((c) => c.namespace === 'workspace' && c.method === 'delete'), false)
+  assert.equal(store.isShared('s-agent'), true)
+
+  reportBackground = false
+  const deleted = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/delete', {
+    headers: RELAY_AUTH,
+    body: { workspaceId: 'ws-a' },
+  })
+  assert.equal(deleted.status, 200)
+  assert.equal(store.isShared('s-agent'), false)
+})
+
+test('P1-02: delete live-follows workspace upsert mid-check (refuses active joiner, unshares idle joiner)', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const base = makeTempDir(cleanup, 'dsh-relay-p102-')
+  let pushFrame
+  let listCount = 0
+  let joinerRunning = true
+  const { srv, store, state } = await makeRelayHarness(cleanup, base, {
+    streamImpl: async (call) => {
+      if (call.namespace !== 'workspace' || call.method !== 'follow') return undefined
+      const queue = [{
+        type: 'baseline',
+        value: {
+          items: [...state.workspaces.values()].map((w) => ({ ...w, sessionIds: [...w.sessionIds] })),
+          environments: [],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+        },
+      }]
+      const waiters = []
+      let done = false
+      pushFrame = (frame) => {
+        if (done) return
+        if (waiters.length > 0) waiters.shift()({ value: frame, done: false })
+        else queue.push(frame)
+      }
+      call.signal?.addEventListener('abort', () => {
+        done = true
+        while (waiters.length > 0) waiters.shift()({ value: undefined, done: true })
+      }, { once: true })
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            next: () => {
+              if (queue.length > 0) return Promise.resolve({ value: queue.shift(), done: false })
+              if (done) return Promise.resolve({ value: undefined, done: true })
+              return new Promise((resolve) => waiters.push(resolve))
+            },
+            return: () => {
+              done = true
+              while (waiters.length > 0) waiters.shift()({ value: undefined, done: true })
+              return Promise.resolve({ value: undefined, done: true })
+            },
+          }
+        },
+      }
+    },
+    invokeImpl: async (call) => {
+      if (call.namespace === 'session' && call.method === 'list') {
+        listCount += 1
+        if (listCount === 1 || listCount === 3) {
+          state.sessions.set('s-joiner', { sessionId: 's-joiner', running: joinerRunning, title: 'Joiner' })
+          pushFrame({
+            type: 'upsert',
+            workspace: {
+              workspaceId: 'ws-live',
+              path: base,
+              title: 'Live WS',
+              sessionIds: ['s-base', 's-joiner'],
+              defaultEnvironmentId: 'env-live',
+            },
+          })
+          await new Promise((resolve) => setImmediate(resolve))
+        }
+        return { items: [...state.sessions.values()] }
+      }
+      return undefined
+    },
+  })
+  state.sessions.set('s-base', { sessionId: 's-base', running: false, title: 'Base' })
+  state.workspaces.set('ws-live', {
+    workspaceId: 'ws-live',
+    path: base,
+    title: 'Live WS',
+    sessionIds: ['s-base'],
+    defaultEnvironmentId: 'env-live',
+  })
+  store.share('s-base')
+  store.share('s-joiner')
+
+  const refused = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/delete', {
+    headers: RELAY_AUTH,
+    body: { workspaceId: 'ws-live' },
+  })
+  assert.equal(refused.status, 409)
+  assert.equal(refused.json.error.activeSessions[0].id, 's-joiner')
+  assert.equal(state.calls.some((c) => c.namespace === 'workspace' && c.method === 'delete'), false)
+  assert.equal(store.isShared('s-base'), true)
+  assert.equal(store.isShared('s-joiner'), true)
+
+  joinerRunning = false
+  listCount = 2
+  const deleted = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/delete', {
+    headers: RELAY_AUTH,
+    body: { workspaceId: 'ws-live' },
+  })
+  assert.equal(deleted.status, 200)
+  assert.equal(store.isShared('s-base'), false)
+  assert.equal(store.isShared('s-joiner'), false)
+  assert.deepEqual([...deleted.json.unsharedSessionIds].sort(), ['s-base', 's-joiner'])
+})
+
+test('P1-02: concurrent mutations on the same workspaceId are serialized', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const base = makeTempDir(cleanup, 'dsh-relay-p102-lock-')
+  let inFlight = 0
+  let maxInFlight = 0
+  let markFirstRename
+  const firstRenameStarted = new Promise((resolve) => {
+    markFirstRename = resolve
+  })
+  let releaseFirstRename
+  const firstRenameGate = new Promise((resolve) => {
+    releaseFirstRename = resolve
+  })
+  const { srv, state } = await makeRelayHarness(cleanup, base, {
+    invokeImpl: async (call) => {
+      if (call.namespace === 'workspace' && call.method === 'rename') {
+        inFlight += 1
+        maxInFlight = Math.max(maxInFlight, inFlight)
+        if (call.args.request.title === 'First') {
+          markFirstRename()
+          await firstRenameGate
+        }
+        inFlight -= 1
+      }
+      return undefined
+    },
+  })
+  state.workspaces.set('ws-lock', {
+    workspaceId: 'ws-lock',
+    path: base,
+    title: 'Initial',
+    sessionIds: [],
+    defaultEnvironmentId: 'env-lock',
+  })
+
+  const p1 = sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+    headers: RELAY_AUTH,
+    body: { workspaceId: 'ws-lock', title: 'First' },
+  })
+  await firstRenameStarted
+  const p2 = sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+    headers: RELAY_AUTH,
+    body: { workspaceId: 'ws-lock', title: 'Second' },
+  })
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  assert.equal(maxInFlight, 1, 'second mutation on same workspaceId must wait for first')
+  releaseFirstRename()
+  const [r1, r2] = await Promise.all([p1, p2])
+  assert.equal(r1.status, 200)
+  assert.equal(r2.status, 200)
+  assert.equal(maxInFlight, 1)
+  assert.equal(state.workspaces.get('ws-lock').title, 'Second')
+})
+
+test('P1-03: replayRequestBody cancels cleanly under Readable.toWeb(req).getReader().cancel() with zero uncaught errors', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const { createRemoteConnectionGuard } = await loadHttp()
+  const base = makeTempDir(cleanup, 'dsh-relay-p103-')
+  const allowedRoot = path.join(base, 'allowed')
+  fs.mkdirSync(allowedRoot, { recursive: true })
+
+  const uncaught = []
+  const unhandled = []
+  const onUncaught = (err) => uncaught.push(err)
+  const onUnhandled = (err) => unhandled.push(err)
+  process.on('uncaughtException', onUncaught)
+  process.on('unhandledRejection', onUnhandled)
+  cleanup.add(() => {
+    process.off('uncaughtException', onUncaught)
+    process.off('unhandledRejection', onUnhandled)
+  })
+
+  const guard = createRemoteConnectionGuard({
+    admit: () => ({ ok: true }),
+    getWorkspaceManagePolicy: () => ({ allow: true, roots: [allowedRoot], homeDir: base, platform: process.platform }),
+  })
+  const srv = await startServer(cleanup, (req, res) => {
+    guard(req, res, async () => {
+      const reader = Readable.toWeb(req).getReader()
+      await reader.cancel('caller-cancel')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ cancelled: true }))
+    })
+  })
+
+  const res = await sendJson(srv.url, '/api/workspace/create', {
+    headers: VIA,
+    body: { type: 'client-request', rpcId: 'r-cancel', payload: { args: { request: { path: allowedRoot } } } },
+  })
+  assert.equal(res.status, 200)
+  assert.equal(res.json.cancelled, true)
+  await new Promise((resolve) => setImmediate(resolve))
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(uncaught, [], 'reader.cancel() must not raise uncaughtException')
+  assert.deepEqual(unhandled, [], 'reader.cancel() must not raise unhandledRejection')
+})
+
+test('P1-04: client disconnect during rename prevents subsequent updateEnvironment call', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const base = makeTempDir(cleanup, 'dsh-relay-p104-')
+  const dirA = path.join(base, 'a')
+  const dirB = path.join(base, 'b')
+  fs.mkdirSync(dirA, { recursive: true })
+  fs.mkdirSync(dirB, { recursive: true })
+
+  let markRenameStarted
+  const renameStarted = new Promise((resolve) => {
+    markRenameStarted = resolve
+  })
+  let releaseRename
+  const renameGate = new Promise((resolve) => {
+    releaseRename = resolve
+  })
+  const { srv, state } = await makeRelayHarness(cleanup, base, {
+    invokeImpl: async (call) => {
+      if (call.namespace === 'workspace' && call.method === 'rename') {
+        markRenameStarted()
+        await renameGate
+      }
+      return undefined
+    },
+  })
+  state.workspaces.set('ws-abort', {
+    workspaceId: 'ws-abort',
+    path: dirA,
+    title: 'Old',
+    sessionIds: [],
+    defaultEnvironmentId: 'env-abort',
+  })
+  state.environments.set('env-abort', {
+    environmentId: 'env-abort',
+    resources: [{ kind: 'dir', path: dirA }],
+  })
+
+  const payload = JSON.stringify({
+    workspaceId: 'ws-abort',
+    title: 'New',
+    resources: [{ kind: 'dir', path: dirA }, { kind: 'dir', path: dirB }],
+  })
+  const req = http.request({
+    host: '127.0.0.1',
+    port: srv.port,
+    method: 'POST',
+    path: '/_dsh/zen-remote/relay/v1/workspaces/edit',
+    headers: {
+      ...RELAY_AUTH,
+      'content-type': 'application/json',
+      'content-length': Buffer.byteLength(payload),
+    },
+  })
+  req.on('error', () => {})
+  req.end(payload)
+
+  await renameStarted
+  req.destroy()
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  releaseRename()
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  assert.equal(
+    state.calls.some((c) => c.namespace === 'workspace' && c.method === 'updateEnvironment'),
+    false,
+    'updateEnvironment must not run after client disconnect during rename',
+  )
+})
+
+test('P1-05: create respects created=false idempotency and still creates/shares initial session if rename fails', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const base = makeTempDir(cleanup, 'dsh-relay-p105-')
+  const existingDir = path.join(base, 'existing')
+  const freshDir = path.join(base, 'fresh')
+  fs.mkdirSync(existingDir, { recursive: true })
+  fs.mkdirSync(freshDir, { recursive: true })
+
+  let mode = 'idempotent'
+  const { srv, store, state } = await makeRelayHarness(cleanup, base, {
+    invokeImpl: async (call) => {
+      if (mode === 'idempotent' && call.namespace === 'workspace' && call.method === 'create') {
+        return {
+          created: false,
+          workspace: { workspaceId: 'ws-old', path: existingDir, title: 'Original', sessionIds: [], defaultEnvironmentId: 'env-old' },
+        }
+      }
+      if (mode === 'rename-fail' && call.namespace === 'workspace' && call.method === 'rename') {
+        throw Object.assign(new Error('name taken'), { code: 'workspace/name-conflict' })
+      }
+      return undefined
+    },
+  })
+
+  const idempotent = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/create', {
+    headers: RELAY_AUTH,
+    body: { path: existingDir, title: 'ShouldNotOverwrite' },
+  })
+  assert.equal(idempotent.status, 200)
+  assert.equal(idempotent.json.ok, true)
+  assert.equal(idempotent.json.created, false)
+  assert.equal(idempotent.json.sessionId, null)
+  assert.equal(idempotent.json.workspace.title, 'Original')
+  assert.equal(state.calls.some((c) => c.namespace === 'workspace' && c.method === 'rename'), false)
+  assert.equal(state.calls.some((c) => c.namespace === 'session' && c.method === 'create'), false)
+
+  mode = 'rename-fail'
+  const renamedFail = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/create', {
+    headers: RELAY_AUTH,
+    body: { path: freshDir, title: 'ConflictName' },
+  })
+  assert.equal(renamedFail.status, 200)
+  assert.equal(renamedFail.json.ok, true)
+  assert.equal(renamedFail.json.created, true)
+  assert.equal(typeof renamedFail.json.sessionId, 'string')
+  assert.equal(store.isShared(renamedFail.json.sessionId), true)
+  assert.match(renamedFail.json.renameError, /name taken/)
+})
+
+test('P1-06: duplicate folders and Host details.resources failures report only actually invalid paths', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const base = makeTempDir(cleanup, 'dsh-relay-p106-')
+  const dirA = path.join(base, 'dir-a')
+  const dirB = path.join(base, 'dir-b')
+  const badB = path.join(base, 'bad-b')
+  fs.mkdirSync(dirA, { recursive: true })
+  fs.mkdirSync(dirB, { recursive: true })
+  fs.mkdirSync(badB, { recursive: true })
+
+  const { srv, state } = await makeRelayHarness(cleanup, base, {
+    invokeImpl: async (call) => {
+      if (call.namespace === 'workspace' && call.method === 'updateEnvironment') {
+        throw Object.assign(new Error('invalid resources'), {
+          code: 'workspace/environment-resources-invalid',
+          details: { resources: call.args.request.resources },
+        })
+      }
+      return undefined
+    },
+  })
+  state.workspaces.set('ws-dup', {
+    workspaceId: 'ws-dup',
+    path: dirA,
+    title: 'Dup WS',
+    sessionIds: [],
+    defaultEnvironmentId: 'env-dup',
+  })
+  state.environments.set('env-dup', {
+    environmentId: 'env-dup',
+    resources: [{ kind: 'dir', path: dirA }, { kind: 'dir', path: badB }],
+  })
+
+  const dup = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+    headers: RELAY_AUTH,
+    body: {
+      workspaceId: 'ws-dup',
+      resources: [{ kind: 'dir', path: dirA }, { kind: 'dir', path: dirB }, { kind: 'dir', path: dirB }],
+    },
+  })
+  assert.equal(dup.status, 400)
+  assert.equal(dup.json.error.code, 'workspace/environment-resources-invalid')
+  assert.deepEqual(dup.json.error.invalidPaths, [dirB])
+  assert.equal(state.calls.some((c) => c.namespace === 'workspace' && c.method === 'updateEnvironment'), false)
+
+  // Remove badB from disk so it stays exempt as stored path, then Host rejects with details.resources containing [dirA, badB].
+  fs.rmdirSync(badB)
+  const hostRejected = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+    headers: RELAY_AUTH,
+    body: {
+      workspaceId: 'ws-dup',
+      resources: [{ kind: 'dir', path: dirA }, { kind: 'dir', path: badB }],
+    },
+  })
+  assert.equal(hostRejected.status, 400)
+  assert.equal(hostRejected.json.error.code, 'workspace/environment-resources-invalid')
+  assert.deepEqual(hostRejected.json.error.invalidPaths, [badB])
+})
+
+test('P1-07: saturating shared fsLimiter returns 429 too-many-invokes for create, check-resources, and edit, and unavailable on HTTP guard', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const { createRemoteFsLimiter } = await loadRemoteFs()
+  const { createRemoteConnectionGuard } = await loadHttp()
+  const base = makeTempDir(cleanup, 'dsh-relay-p107-')
+  const proj = path.join(base, 'proj')
+  fs.mkdirSync(proj, { recursive: true })
+
+  const fsLimiter = createRemoteFsLimiter(1)
+  const { srv, state } = await makeRelayHarness(cleanup, base, { fsLimiter })
+  state.workspaces.set('ws-lim', {
+    workspaceId: 'ws-lim',
+    path: proj,
+    title: 'Lim WS',
+    sessionIds: [],
+    defaultEnvironmentId: 'env-lim',
+  })
+  state.environments.set('env-lim', {
+    environmentId: 'env-lim',
+    resources: [{ kind: 'dir', path: proj }],
+  })
+
+  const guard = createRemoteConnectionGuard({
+    admit: () => ({ ok: true }),
+    getWorkspaceManagePolicy: () => ({ allow: true, roots: [base], homeDir: base, platform: process.platform }),
+    fsLimiter,
+  })
+  const guardSrv = await startServer(cleanup, (req, res) => {
+    guard(req, res, async () => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ forwarded: true }))
+    })
+  })
+
+  let releaseHold
+  const held = fsLimiter.run(() => new Promise((resolve) => { releaseHold = resolve }))
+  try {
+    const createRes = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/create', {
+      headers: RELAY_AUTH,
+      body: { path: proj },
+    })
+    assert.equal(createRes.status, 429)
+    assert.equal(createRes.json.error.code, 'too-many-invokes')
+
+    const checkRes = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/check-resources', {
+      headers: RELAY_AUTH,
+      body: { workspaceId: 'ws-lim', resources: [{ kind: 'dir', path: proj }] },
+    })
+    assert.equal(checkRes.status, 429)
+    assert.equal(checkRes.json.error.code, 'too-many-invokes')
+
+    const editRes = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+      headers: RELAY_AUTH,
+      body: { workspaceId: 'ws-lim', resources: [{ kind: 'dir', path: proj }] },
+    })
+    assert.equal(editRes.status, 429)
+    assert.equal(editRes.json.error.code, 'too-many-invokes')
+
+    const guardRes = await sendJson(guardSrv.url, '/api/workspace/create', {
+      headers: VIA,
+      body: { type: 'client-request', rpcId: 'r-lim', payload: { args: { request: { path: proj } } } },
+    })
+    assert.equal(guardRes.status, 200)
+    assert.equal(guardRes.json.result.ok, false)
+    assert.equal(guardRes.json.result.error.code, 'directory-picker/unavailable')
+  } finally {
+    releaseHold()
+    await held
+  }
+})
+
+test('P2-08: HTTP guard resolves allowed roots lazily so reordering existing paths succeeds while roots are offline', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const { createRemoteConnectionGuard } = await loadHttp()
+  const base = makeTempDir(cleanup, 'dsh-relay-p208-')
+  const legacyA = path.join(base, 'legacy-a')
+  const legacyB = path.join(base, 'legacy-b')
+  const newPath = path.join(base, 'new-path')
+  fs.mkdirSync(legacyA, { recursive: true })
+  fs.mkdirSync(legacyB, { recursive: true })
+  fs.mkdirSync(newPath, { recursive: true })
+
+  const guard = createRemoteConnectionGuard({
+    admit: () => ({ ok: true }),
+    getWorkspaceManagePolicy: () => ({
+      allow: true,
+      roots: [path.join(base, 'offline-root')],
+      homeDir: base,
+      platform: process.platform,
+    }),
+    getExistingWorkspacePaths: async () => new Set([legacyA, legacyB]),
+  })
+  const srv = await startServer(cleanup, (req, res) => {
+    guard(req, res, async () => {
+      const chunks = []
+      for await (const c of req) chunks.push(c)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ forwarded: true, body: Buffer.concat(chunks).toString('utf8') }))
+    })
+  })
+
+  const reorder = await sendJson(srv.url, '/api/workspace/updateEnvironment', {
+    headers: VIA,
+    body: {
+      type: 'client-request',
+      rpcId: 'r-reorder',
+      payload: {
+        args: {
+          request: {
+            environmentId: 'env-1',
+            resources: [{ kind: 'dir', path: legacyB }, { kind: 'dir', path: legacyA }],
+          },
+        },
+      },
+    },
+  })
+  assert.equal(reorder.status, 200)
+  assert.equal(reorder.json.forwarded, true)
+
+  const addNew = await sendJson(srv.url, '/api/workspace/updateEnvironment', {
+    headers: VIA,
+    body: {
+      type: 'client-request',
+      rpcId: 'r-add',
+      payload: {
+        args: {
+          request: {
+            environmentId: 'env-1',
+            resources: [{ kind: 'dir', path: legacyA }, { kind: 'dir', path: newPath }],
+          },
+        },
+      },
+    },
+  })
+  assert.equal(addNew.status, 200)
+  assert.equal(addNew.json.result.ok, false)
+  assert.equal(addNew.json.result.error.code, 'directory-picker/unavailable')
 })

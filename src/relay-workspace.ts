@@ -36,6 +36,7 @@ export interface RelayWorkspaceHandlerOptions {
   readonly getPeer?: () => unknown
   readonly getPolicy: () => RelayWorkspacePolicy
   readonly fsLimiter?: RemoteFsLimiter
+  readonly checkSessionActivity?: (sessionId: string, signal: AbortSignal) => Promise<readonly unknown[]>
   readonly readBody: (req: IncomingMessage, res: ServerResponse) => Promise<Record<string, unknown> | undefined>
   readonly sendJson: (res: ServerResponse, status: number, body: unknown) => void
   readonly acquireInvokeSlot: (device: string) => (() => void) | null
@@ -122,6 +123,137 @@ export async function readWorkspaceSnapshot(
   }
 }
 
+function runWithFsLimiter<T>(limiter: RemoteFsLimiter | undefined, fn: () => Promise<T>): Promise<T> {
+  return limiter !== undefined ? limiter.run(fn) : fn()
+}
+
+interface LiveWorkspaceTracker {
+  readonly workspaces: ReadonlyMap<string, Record<string, unknown>>
+  readonly environments: ReadonlyMap<string, Record<string, unknown>>
+  readonly sessionIds: ReadonlySet<string>
+  drain(): Promise<void>
+  close(): void
+}
+
+async function openLiveWorkspaceTracker(
+  gateway: Pick<RelayWorkspaceGateway, 'stream'>,
+  getPeer: (() => unknown) | undefined,
+  workspaceId: string,
+  signal: AbortSignal,
+): Promise<LiveWorkspaceTracker> {
+  const streamAbort = new AbortController()
+  const onParentAbort = (): void => {
+    streamAbort.abort()
+  }
+  if (signal.aborted) {
+    streamAbort.abort()
+  } else {
+    signal.addEventListener('abort', onParentAbort, { once: true })
+  }
+
+  const workspaces = new Map<string, Record<string, unknown>>()
+  const environments = new Map<string, Record<string, unknown>>()
+  const sessionIds = new Set<string>()
+  const addSessionIds = (ws: Record<string, unknown>): void => {
+    if (!Array.isArray(ws.sessionIds)) return
+    for (const id of ws.sessionIds) {
+      if (typeof id === 'string' && id !== '') sessionIds.add(id)
+    }
+  }
+  const applyFrame = (frame: unknown): boolean => {
+    if (!isPlainObject(frame)) return false
+    if (frame.type === 'baseline') {
+      const value = isPlainObject(frame.value) ? frame.value : undefined
+      if (value !== undefined && Array.isArray(value.items)) {
+        for (const item of value.items) {
+          if (isPlainObject(item) && typeof item.workspaceId === 'string' && item.workspaceId !== '') {
+            workspaces.set(item.workspaceId, item)
+            if (item.workspaceId === workspaceId) addSessionIds(item)
+          }
+        }
+      }
+      if (value !== undefined && Array.isArray(value.environments)) {
+        for (const env of value.environments) {
+          if (isPlainObject(env) && typeof env.environmentId === 'string' && env.environmentId !== '') {
+            environments.set(env.environmentId, env)
+          }
+        }
+      }
+      return true
+    }
+    if (frame.type === 'upsert' && isPlainObject(frame.workspace) && typeof frame.workspace.workspaceId === 'string') {
+      workspaces.set(frame.workspace.workspaceId, frame.workspace)
+      if (frame.workspace.workspaceId === workspaceId) addSessionIds(frame.workspace)
+    } else if (frame.type === 'replace' && isPlainObject(frame.value) && Array.isArray(frame.value.items)) {
+      for (const item of frame.value.items) {
+        if (isPlainObject(item) && typeof item.workspaceId === 'string' && item.workspaceId !== '') {
+          workspaces.set(item.workspaceId, item)
+          if (item.workspaceId === workspaceId) addSessionIds(item)
+        }
+      }
+    }
+    return false
+  }
+
+  let closed = false
+  let iterable: AsyncIterable<unknown>
+  try {
+    iterable = await gateway.stream(withPeer({
+      namespace: 'workspace',
+      method: 'follow',
+      args: {},
+      signal: streamAbort.signal,
+    }, getPeer))
+  } catch (error) {
+    signal.removeEventListener('abort', onParentAbort)
+    streamAbort.abort()
+    throw error
+  }
+
+  const iterator = iterable[Symbol.asyncIterator]()
+  let baselineSeen = false
+  try {
+    while (!baselineSeen) {
+      const step = await iterator.next()
+      if (step.done) break
+      if (applyFrame(step.value)) {
+        baselineSeen = true
+      }
+    }
+  } catch (error) {
+    signal.removeEventListener('abort', onParentAbort)
+    streamAbort.abort()
+    try { void Promise.resolve(iterator.return?.()).catch(() => {}) } catch {}
+    throw error
+  }
+
+  void (async () => {
+    try {
+      while (!closed && !streamAbort.signal.aborted) {
+        const step = await iterator.next()
+        if (step.done) break
+        applyFrame(step.value)
+      }
+    } catch {
+    }
+  })()
+
+  const close = (): void => {
+    if (closed) return
+    closed = true
+    signal.removeEventListener('abort', onParentAbort)
+    streamAbort.abort()
+    try { void Promise.resolve(iterator.return?.()).catch(() => {}) } catch {}
+  }
+
+  const drain = async (): Promise<void> => {
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    close()
+  }
+
+  return { workspaces, environments, sessionIds, drain, close }
+}
+
 export async function buildExistingPathKeys(
   storedPaths: ReadonlySet<string>,
   platform: NodeJS.Platform,
@@ -195,22 +327,37 @@ function httpStatusForErrorCode(code: string): number {
   }
 }
 
-function extractInvalidPaths(error: unknown): string[] {
-  if (error === null || typeof error !== 'object') return []
+function extractExplicitInvalidPaths(error: unknown): string[] | undefined {
+  if (error === null || typeof error !== 'object') return undefined
   const details = (error as { details?: unknown }).details
-  if (!isPlainObject(details)) return []
-  const raw = Array.isArray(details.invalidPaths)
-    ? details.invalidPaths
-    : Array.isArray(details.resources)
-      ? details.resources
-      : undefined
-  if (raw === undefined) return []
+  if (!isPlainObject(details) || !Array.isArray(details.invalidPaths)) return undefined
   const out: string[] = []
-  for (const item of raw) {
+  for (const item of details.invalidPaths) {
     if (typeof item === 'string' && item !== '') out.push(item)
     else if (isPlainObject(item) && typeof item.path === 'string' && item.path !== '') out.push(item.path)
   }
   return out
+}
+
+function findDuplicatePaths(
+  resources: readonly { readonly kind: 'dir'; readonly path: string }[],
+  platform: NodeJS.Platform,
+): string[] {
+  const seen = new Set<string>()
+  const reported = new Set<string>()
+  const duplicates: string[] = []
+  for (const resource of resources) {
+    const key = normalizePathKey(resource.path, platform)
+    if (seen.has(key)) {
+      if (!reported.has(key)) {
+        reported.add(key)
+        duplicates.push(resource.path)
+      }
+    } else {
+      seen.add(key)
+    }
+  }
+  return duplicates
 }
 
 function parseDirResources(raw: unknown): { ok: true; resources: Array<{ kind: 'dir'; path: string }> } | { ok: false } {
@@ -292,6 +439,26 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
     wsEditPath,
     wsDeletePath,
   ])
+
+  const workspaceLocks = new Map<string, Promise<void>>()
+  const withWorkspaceLock = async <T>(workspaceId: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = workspaceLocks.get(workspaceId) ?? Promise.resolve()
+    let release!: () => void
+    const current = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const tail = prev.then(() => current, () => current)
+    workspaceLocks.set(workspaceId, tail)
+    await prev.catch(() => {})
+    try {
+      return await fn()
+    } finally {
+      release()
+      if (workspaceLocks.get(workspaceId) === tail) {
+        workspaceLocks.delete(workspaceId)
+      }
+    }
+  }
 
   const sendSafe = (res: ServerResponse, status: number, body: unknown): void => {
     if (res.writableEnded || res.destroyed || res.headersSent) return
@@ -396,14 +563,22 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
         }
         let canonicalPath: string
         try {
-          canonicalPath = await validateRemoteDirectoryPath(body.path, fsPolicy, { signal: hangUp.signal })
+          canonicalPath = await runWithFsLimiter(options.fsLimiter, () =>
+            validateRemoteDirectoryPath(body.path as string, fsPolicy, { signal: hangUp.signal }),
+          )
         } catch (error) {
+          if (error instanceof RemoteFsError && error.code === 'too-many-invokes') {
+            sendSafe(res, 429, { ok: false, error: { code: error.code, message: error.message } })
+            return true
+          }
           const code = error instanceof RemoteFsError && error.code === 'directory-picker/unavailable'
             ? error.code
             : 'workspace/invalid-path'
           sendSafe(res, 400, { ok: false, error: { code, message: errorMessageOf(error) } })
           return true
         }
+        if (hangUp.signal.aborted) return true
+        let createdFlag = true
         let workspace: Record<string, unknown> | undefined
         try {
           const created = await options.gateway.invoke(withPeer({
@@ -412,6 +587,9 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
             args: { request: { path: canonicalPath } },
             signal: hangUp.signal,
           }, options.getPeer))
+          if (isPlainObject(created) && typeof created.created === 'boolean') {
+            createdFlag = created.created
+          }
           workspace = unwrapWorkspace(created)
         } catch (error) {
           const code = errorCodeOf(error)
@@ -425,9 +603,15 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
           sendSafe(res, 500, { ok: false, error: { code: 'internal', message: 'Host did not return a workspace' } })
           return true
         }
+        if (!createdFlag) {
+          sendSafe(res, 200, { ok: true, created: false, workspace, sessionId: null })
+          return true
+        }
+        let renameError: string | undefined
         const trimmedTitle = typeof body.title === 'string' ? body.title.trim() : ''
         const currentTitle = typeof workspace.title === 'string' ? workspace.title : ''
         if (trimmedTitle !== '' && trimmedTitle !== currentTitle) {
+          if (hangUp.signal.aborted) return true
           try {
             const renamed = await options.gateway.invoke(withPeer({
               namespace: 'workspace',
@@ -437,15 +621,10 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
             }, options.getPeer))
             workspace = unwrapWorkspace(renamed) ?? workspace
           } catch (error) {
-            const code = errorCodeOf(error)
-            sendSafe(res, httpStatusForErrorCode(code), {
-              ok: false,
-              workspace,
-              error: { code, message: errorMessageOf(error) },
-            })
-            return true
+            renameError = errorMessageOf(error)
           }
         }
+        if (hangUp.signal.aborted) return true
         try {
           const sessionResult = await options.gateway.invoke(withPeer({
             namespace: 'session',
@@ -459,19 +638,29 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
           if (sessionId === undefined) {
             sendSafe(res, 200, {
               ok: true,
+              created: true,
               workspace,
               sessionId: null,
+              ...(renameError !== undefined ? { renameError } : {}),
               initialSessionError: 'Host did not return a session id',
             })
             return true
           }
           options.store.share(sessionId)
-          sendSafe(res, 200, { ok: true, workspace, sessionId })
+          sendSafe(res, 200, {
+            ok: true,
+            created: true,
+            workspace,
+            sessionId,
+            ...(renameError !== undefined ? { renameError } : {}),
+          })
         } catch (error) {
           sendSafe(res, 200, {
             ok: true,
+            created: true,
             workspace,
             sessionId: null,
+            ...(renameError !== undefined ? { renameError } : {}),
             initialSessionError: errorMessageOf(error),
           })
         }
@@ -506,41 +695,55 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
           : undefined
         const environment = defaultEnvId !== undefined ? snapshot.environments.get(defaultEnvId) : undefined
         const storedPaths = collectStoredResourcePaths(workspace, environment)
-        const existingKeys = await buildExistingPathKeys(storedPaths, platform)
-
-        let resolvedRoots: readonly string[] | undefined
-        let rootsUnavailable = false
-        const unavailable: string[] = []
-        for (const resource of parsedResources.resources) {
+        let unavailable: string[]
+        try {
+          unavailable = await runWithFsLimiter(options.fsLimiter, async () => {
+            const existingKeys = await buildExistingPathKeys(storedPaths, platform)
+            let resolvedRoots: readonly string[] | undefined
+            let rootsUnavailable = false
+            const result: string[] = []
+            for (const resource of parsedResources.resources) {
+              if (hangUp.signal.aborted) {
+                throw new RemoteFsError('directory-picker/unreadable', 'Directory operation was aborted')
+              }
+              if (await isExistingStoredPath(resource.path, existingKeys, platform)) {
+                if (!(await isReadableDirectory(resource.path, platform))) {
+                  result.push(resource.path)
+                }
+                continue
+              }
+              if (rootsUnavailable) {
+                result.push(resource.path)
+                continue
+              }
+              try {
+                if (resolvedRoots === undefined) {
+                  resolvedRoots = await resolveAllowedRoots(fsPolicy.allowedRoots, { platform, signal: hangUp.signal })
+                }
+                await validateRemoteDirectoryPath(resource.path, fsPolicy, { signal: hangUp.signal, resolvedRoots })
+              } catch (error) {
+                if (hangUp.signal.aborted) {
+                  throw new RemoteFsError('directory-picker/unreadable', 'Directory operation was aborted')
+                }
+                if (error instanceof RemoteFsError && error.code === 'directory-picker/unavailable') {
+                  rootsUnavailable = true
+                }
+                result.push(resource.path)
+              }
+            }
+            return result
+          })
+        } catch (error) {
+          if (error instanceof RemoteFsError && error.code === 'too-many-invokes') {
+            sendSafe(res, 429, { ok: false, error: { code: error.code, message: error.message } })
+            return true
+          }
           if (hangUp.signal.aborted) {
             sendSafe(res, 400, { ok: false, error: { code: 'directory-picker/unreadable', message: 'Directory operation was aborted' } })
             return true
           }
-          if (await isExistingStoredPath(resource.path, existingKeys, platform)) {
-            if (!(await isReadableDirectory(resource.path, platform))) {
-              unavailable.push(resource.path)
-            }
-            continue
-          }
-          if (rootsUnavailable) {
-            unavailable.push(resource.path)
-            continue
-          }
-          try {
-            if (resolvedRoots === undefined) {
-              resolvedRoots = await resolveAllowedRoots(fsPolicy.allowedRoots, { platform, signal: hangUp.signal })
-            }
-            await validateRemoteDirectoryPath(resource.path, fsPolicy, { signal: hangUp.signal, resolvedRoots })
-          } catch (error) {
-            if (hangUp.signal.aborted) {
-              sendSafe(res, 400, { ok: false, error: { code: 'directory-picker/unreadable', message: 'Directory operation was aborted' } })
-              return true
-            }
-            if (error instanceof RemoteFsError && error.code === 'directory-picker/unavailable') {
-              rootsUnavailable = true
-            }
-            unavailable.push(resource.path)
-          }
+          sendSafe(res, 500, { ok: false, error: { code: 'internal', message: errorMessageOf(error) } })
+          return true
         }
         sendSafe(res, 200, { ok: true, unavailable })
         return true
@@ -566,173 +769,255 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
           })
           return true
         }
-        let snapshot: WorkspaceSnapshot
-        try {
-          snapshot = await readWorkspaceSnapshot(options.gateway, options.getPeer, hangUp.signal)
-        } catch (error) {
-          sendSafe(res, 500, {
-            ok: false,
-            renamed: false,
-            foldersUpdated: false,
-            error: { code: 'internal', message: errorMessageOf(error) },
-          })
-          return true
-        }
-        const existingWorkspace = snapshot.workspaces.get(workspaceId)
-        if (existingWorkspace === undefined) {
-          sendSafe(res, 404, {
-            ok: false,
-            renamed: false,
-            foldersUpdated: false,
-            error: { code: 'workspace/not-found', message: `Workspace "${workspaceId}" not found` },
-          })
-          return true
-        }
-
-        const hostResolvedEnvId = typeof existingWorkspace.defaultEnvironmentId === 'string' && existingWorkspace.defaultEnvironmentId !== ''
-          ? existingWorkspace.defaultEnvironmentId
-          : undefined
-        const currentTitle = typeof existingWorkspace.title === 'string' ? existingWorkspace.title : ''
-        const environment = hostResolvedEnvId !== undefined ? snapshot.environments.get(hostResolvedEnvId) : undefined
-        const storedPaths = collectStoredResourcePaths(existingWorkspace, environment)
-        const existingKeys = await buildExistingPathKeys(storedPaths, platform)
-
-        let workspace: Record<string, unknown> = existingWorkspace
-        let updatedEnvironment: Record<string, unknown> | undefined
-        let renamed = false
-        let foldersUpdated = false
-
-        const trimmedTitle = typeof body.title === 'string' ? body.title.trim() : undefined
-        if (trimmedTitle !== undefined && trimmedTitle !== currentTitle) {
+        return await withWorkspaceLock(workspaceId, async () => {
+          let snapshot: WorkspaceSnapshot
           try {
-            const renameResult = await options.gateway.invoke(withPeer({
-              namespace: 'workspace',
-              method: 'rename',
-              args: { request: { workspaceId, title: trimmedTitle } },
-              signal: hangUp.signal,
-            }, options.getPeer))
-            workspace = unwrapWorkspace(renameResult) ?? { ...workspace, title: trimmedTitle }
-            renamed = true
+            snapshot = await readWorkspaceSnapshot(options.gateway, options.getPeer, hangUp.signal)
           } catch (error) {
-            const code = errorCodeOf(error)
-            sendSafe(res, httpStatusForErrorCode(code), {
+            sendSafe(res, 500, {
               ok: false,
               renamed: false,
               foldersUpdated: false,
-              error: { code, message: errorMessageOf(error) },
+              error: { code: 'internal', message: errorMessageOf(error) },
             })
             return true
           }
-        }
+          const existingWorkspace = snapshot.workspaces.get(workspaceId)
+          if (existingWorkspace === undefined) {
+            sendSafe(res, 404, {
+              ok: false,
+              renamed: false,
+              foldersUpdated: false,
+              error: { code: 'workspace/not-found', message: `Workspace "${workspaceId}" not found` },
+            })
+            return true
+          }
 
-        if (body.resources !== undefined) {
-          const parsedResources = parseDirResources(body.resources)
-          if (!parsedResources.ok) {
-            sendSafe(res, 400, {
-              ok: false,
-              renamed,
-              foldersUpdated: false,
-              error: {
-                code: 'workspace/environment-resources-invalid',
-                message: 'resources must be a non-empty array of dir entries',
-                invalidPaths: [],
-              },
-            })
-            return true
-          }
-          if (hostResolvedEnvId === undefined) {
-            sendSafe(res, 400, {
-              ok: false,
-              renamed,
-              foldersUpdated: false,
-              error: {
-                code: 'workspace/environment-resources-invalid',
-                message: 'Workspace has no default environment',
-                invalidPaths: [],
-              },
-            })
-            return true
-          }
-          let resolvedRoots: readonly string[] | undefined
-          let rootsUnavailable = false
-          const invalidPaths: string[] = []
-          const normalizedResources: Array<{ kind: 'dir'; path: string }> = []
-          for (const resource of parsedResources.resources) {
-            if (await isExistingStoredPath(resource.path, existingKeys, platform)) {
-              normalizedResources.push({ kind: 'dir', path: resource.path })
-              continue
-            }
-            if (rootsUnavailable) {
-              invalidPaths.push(resource.path)
-              continue
-            }
-            try {
-              if (resolvedRoots === undefined) {
-                resolvedRoots = await resolveAllowedRoots(fsPolicy.allowedRoots, { platform, signal: hangUp.signal })
-              }
-              const canonical = await validateRemoteDirectoryPath(resource.path, fsPolicy, {
-                signal: hangUp.signal,
-                resolvedRoots,
-              })
-              normalizedResources.push({ kind: 'dir', path: canonical })
-            } catch (error) {
-              if (error instanceof RemoteFsError && error.code === 'directory-picker/unavailable') {
-                rootsUnavailable = true
-              }
-              invalidPaths.push(resource.path)
-            }
-          }
-          if (invalidPaths.length > 0) {
-            sendSafe(res, 400, {
-              ok: false,
-              renamed,
-              foldersUpdated: false,
-              error: {
-                code: 'workspace/environment-resources-invalid',
-                message: INVALID_RESOURCES_MESSAGE,
-                invalidPaths,
-              },
-            })
-            return true
-          }
+          const hostResolvedEnvId = typeof existingWorkspace.defaultEnvironmentId === 'string' && existingWorkspace.defaultEnvironmentId !== ''
+            ? existingWorkspace.defaultEnvironmentId
+            : undefined
+          const currentTitle = typeof existingWorkspace.title === 'string' ? existingWorkspace.title : ''
+          const environment = hostResolvedEnvId !== undefined ? snapshot.environments.get(hostResolvedEnvId) : undefined
+          const storedPaths = collectStoredResourcePaths(existingWorkspace, environment)
+          let existingKeys: ReadonlySet<string>
           try {
-            const updateResult = await options.gateway.invoke(withPeer({
-              namespace: 'workspace',
-              method: 'updateEnvironment',
-              args: { request: { environmentId: hostResolvedEnvId, resources: normalizedResources } },
-              signal: hangUp.signal,
-            }, options.getPeer))
-            if (isPlainObject(updateResult) && isPlainObject(updateResult.environment)) {
-              updatedEnvironment = updateResult.environment
-            }
-            const nextPrimary = normalizedResources[0]?.path
-            workspace = unwrapWorkspace(updateResult) ?? (nextPrimary !== undefined ? { ...workspace, path: nextPrimary } : workspace)
-            foldersUpdated = true
+            existingKeys = await runWithFsLimiter(options.fsLimiter, () => buildExistingPathKeys(storedPaths, platform))
           } catch (error) {
-            const code = errorCodeOf(error)
-            const failedPaths = extractInvalidPaths(error)
-            sendSafe(res, httpStatusForErrorCode(code), {
+            if (error instanceof RemoteFsError && error.code === 'too-many-invokes') {
+              sendSafe(res, 429, {
+                ok: false,
+                renamed: false,
+                foldersUpdated: false,
+                error: { code: error.code, message: error.message },
+              })
+              return true
+            }
+            sendSafe(res, 500, {
               ok: false,
-              renamed,
+              renamed: false,
               foldersUpdated: false,
-              error: {
-                code,
-                message: errorMessageOf(error),
-                ...(failedPaths.length > 0 ? { invalidPaths: failedPaths } : { invalidPaths: [] }),
-              },
+              error: { code: 'internal', message: errorMessageOf(error) },
             })
             return true
           }
-        }
 
-        sendSafe(res, 200, {
-          ok: true,
-          renamed,
-          foldersUpdated,
-          workspace,
-          ...(updatedEnvironment !== undefined ? { environment: updatedEnvironment } : {}),
+          let workspace: Record<string, unknown> = existingWorkspace
+          let updatedEnvironment: Record<string, unknown> | undefined
+          let renamed = false
+          let foldersUpdated = false
+
+          const trimmedTitle = typeof body.title === 'string' ? body.title.trim() : undefined
+          if (trimmedTitle !== undefined && trimmedTitle !== currentTitle) {
+            if (hangUp.signal.aborted) return true
+            try {
+              const renameResult = await options.gateway.invoke(withPeer({
+                namespace: 'workspace',
+                method: 'rename',
+                args: { request: { workspaceId, title: trimmedTitle } },
+                signal: hangUp.signal,
+              }, options.getPeer))
+              workspace = unwrapWorkspace(renameResult) ?? { ...workspace, title: trimmedTitle }
+              renamed = true
+            } catch (error) {
+              const code = errorCodeOf(error)
+              sendSafe(res, httpStatusForErrorCode(code), {
+                ok: false,
+                renamed: false,
+                foldersUpdated: false,
+                error: { code, message: errorMessageOf(error) },
+              })
+              return true
+            }
+          }
+
+          if (body.resources !== undefined) {
+            const parsedResources = parseDirResources(body.resources)
+            if (!parsedResources.ok) {
+              sendSafe(res, 400, {
+                ok: false,
+                renamed,
+                foldersUpdated: false,
+                error: {
+                  code: 'workspace/environment-resources-invalid',
+                  message: 'resources must be a non-empty array of dir entries',
+                  invalidPaths: [],
+                },
+              })
+              return true
+            }
+            if (hostResolvedEnvId === undefined) {
+              sendSafe(res, 400, {
+                ok: false,
+                renamed,
+                foldersUpdated: false,
+                error: {
+                  code: 'workspace/environment-resources-invalid',
+                  message: 'Workspace has no default environment',
+                  invalidPaths: [],
+                },
+              })
+              return true
+            }
+            let invalidPaths: string[]
+            let normalizedResources: Array<{ kind: 'dir'; path: string }>
+            try {
+              const validated = await runWithFsLimiter(options.fsLimiter, async () => {
+                let resolvedRoots: readonly string[] | undefined
+                let rootsUnavailable = false
+                const bad: string[] = []
+                const normalized: Array<{ kind: 'dir'; path: string }> = []
+                for (const resource of parsedResources.resources) {
+                  if (await isExistingStoredPath(resource.path, existingKeys, platform)) {
+                    normalized.push({ kind: 'dir', path: resource.path })
+                    continue
+                  }
+                  if (rootsUnavailable) {
+                    bad.push(resource.path)
+                    continue
+                  }
+                  try {
+                    if (resolvedRoots === undefined) {
+                      resolvedRoots = await resolveAllowedRoots(fsPolicy.allowedRoots, { platform, signal: hangUp.signal })
+                    }
+                    const canonical = await validateRemoteDirectoryPath(resource.path, fsPolicy, {
+                      signal: hangUp.signal,
+                      resolvedRoots,
+                    })
+                    normalized.push({ kind: 'dir', path: canonical })
+                  } catch (error) {
+                    if (error instanceof RemoteFsError && error.code === 'directory-picker/unavailable') {
+                      rootsUnavailable = true
+                    }
+                    bad.push(resource.path)
+                  }
+                }
+                return { invalidPaths: bad, normalizedResources: normalized }
+              })
+              invalidPaths = validated.invalidPaths
+              normalizedResources = validated.normalizedResources
+            } catch (error) {
+              if (error instanceof RemoteFsError && error.code === 'too-many-invokes') {
+                sendSafe(res, 429, {
+                  ok: false,
+                  renamed,
+                  foldersUpdated: false,
+                  error: { code: error.code, message: error.message },
+                })
+                return true
+              }
+              sendSafe(res, 500, {
+                ok: false,
+                renamed,
+                foldersUpdated: false,
+                error: { code: 'internal', message: errorMessageOf(error) },
+              })
+              return true
+            }
+            if (invalidPaths.length > 0) {
+              sendSafe(res, 400, {
+                ok: false,
+                renamed,
+                foldersUpdated: false,
+                error: {
+                  code: 'workspace/environment-resources-invalid',
+                  message: INVALID_RESOURCES_MESSAGE,
+                  invalidPaths,
+                },
+              })
+              return true
+            }
+            const duplicatePaths = findDuplicatePaths(normalizedResources, platform)
+            if (duplicatePaths.length > 0) {
+              sendSafe(res, 400, {
+                ok: false,
+                renamed,
+                foldersUpdated: false,
+                error: {
+                  code: 'workspace/environment-resources-invalid',
+                  message: 'Duplicate directory paths are not allowed',
+                  invalidPaths: duplicatePaths,
+                },
+              })
+              return true
+            }
+            if (hangUp.signal.aborted) return true
+            try {
+              const updateResult = await options.gateway.invoke(withPeer({
+                namespace: 'workspace',
+                method: 'updateEnvironment',
+                args: { request: { environmentId: hostResolvedEnvId, resources: normalizedResources } },
+                signal: hangUp.signal,
+              }, options.getPeer))
+              if (isPlainObject(updateResult) && isPlainObject(updateResult.environment)) {
+                updatedEnvironment = updateResult.environment
+              }
+              const nextPrimary = normalizedResources[0]?.path
+              workspace = unwrapWorkspace(updateResult) ?? (nextPrimary !== undefined ? { ...workspace, path: nextPrimary } : workspace)
+              foldersUpdated = true
+            } catch (error) {
+              const code = errorCodeOf(error)
+              let failedPaths = extractExplicitInvalidPaths(error)
+              if (failedPaths === undefined) {
+                failedPaths = []
+                if (code === 'workspace/environment-resources-invalid') {
+                  try {
+                    failedPaths = await runWithFsLimiter(options.fsLimiter, async () => {
+                      const flagged = new Set<string>(findDuplicatePaths(normalizedResources, platform))
+                      for (const resource of normalizedResources) {
+                        if (!(await isReadableDirectory(resource.path, platform))) {
+                          flagged.add(resource.path)
+                        }
+                      }
+                      return [...flagged]
+                    })
+                  } catch {
+                    failedPaths = []
+                  }
+                }
+              }
+              sendSafe(res, httpStatusForErrorCode(code), {
+                ok: false,
+                renamed,
+                foldersUpdated: false,
+                error: {
+                  code,
+                  message: errorMessageOf(error),
+                  invalidPaths: failedPaths,
+                },
+              })
+              return true
+            }
+          }
+
+          sendSafe(res, 200, {
+            ok: true,
+            renamed,
+            foldersUpdated,
+            workspace,
+            ...(updatedEnvironment !== undefined ? { environment: updatedEnvironment } : {}),
+          })
+          return true
         })
-        return true
       }
 
       if (pathname === wsDeletePath) {
@@ -741,74 +1026,124 @@ export function createRelayWorkspaceHandler(options: RelayWorkspaceHandlerOption
           sendSafe(res, 400, { ok: false, error: { code: 'gateway/bad-request', message: 'workspaceId is required' } })
           return true
         }
-        let snapshot: WorkspaceSnapshot
-        try {
-          snapshot = await readWorkspaceSnapshot(options.gateway, options.getPeer, hangUp.signal)
-        } catch (error) {
-          sendSafe(res, 500, { ok: false, error: { code: 'internal', message: errorMessageOf(error) } })
-          return true
-        }
-        const workspace = snapshot.workspaces.get(workspaceId)
-        if (workspace === undefined) {
-          sendSafe(res, 404, { ok: false, error: { code: 'workspace/not-found', message: `Workspace "${workspaceId}" not found` } })
-          return true
-        }
-        const wsSessionIds = Array.isArray(workspace.sessionIds)
-          ? workspace.sessionIds.filter((id): id is string => typeof id === 'string' && id !== '')
-          : []
-        const wsSessionSet = new Set(wsSessionIds)
-        if (wsSessionSet.size > 0) {
-          let listResult: unknown
+        return await withWorkspaceLock(workspaceId, async () => {
+          let tracker: LiveWorkspaceTracker
           try {
-            listResult = await options.gateway.invoke(withPeer({
-              namespace: 'session',
-              method: 'list',
-              args: { _request: {} },
-              signal: hangUp.signal,
-            }, options.getPeer))
-          } catch {
-            sendSafe(res, 500, { ok: false, error: { code: 'internal', message: 'Failed to inspect workspace sessions' } })
+            tracker = await openLiveWorkspaceTracker(options.gateway, options.getPeer, workspaceId, hangUp.signal)
+          } catch (error) {
+            if (hangUp.signal.aborted) return true
+            sendSafe(res, 500, { ok: false, error: { code: 'internal', message: errorMessageOf(error) } })
             return true
           }
-          const activeSessions: Array<{ id: string; title: string }> = []
-          for (const item of extractSessionItems(listResult)) {
-            const id = typeof item.sessionId === 'string' ? item.sessionId : undefined
-            if (id === undefined || !wsSessionSet.has(id) || !isSessionActive(item)) continue
-            activeSessions.push({ id, title: sessionTitleOf(item) })
-            if (activeSessions.length >= MAX_ACTIVE_SESSIONS) break
-          }
-          if (activeSessions.length > 0) {
-            sendSafe(res, 409, {
-              ok: false,
-              error: {
-                code: 'workspace/sessions-active',
-                message: 'Workspace has active sessions',
-                activeSessions,
-              },
-            })
+          try {
+            if (!tracker.workspaces.has(workspaceId)) {
+              sendSafe(res, 404, { ok: false, error: { code: 'workspace/not-found', message: `Workspace "${workspaceId}" not found` } })
+              return true
+            }
+            const checkedIds = new Set<string>()
+            while (true) {
+              const pendingIds = [...tracker.sessionIds].filter((id) => !checkedIds.has(id))
+              if (pendingIds.length === 0) {
+                await new Promise<void>((resolve) => setImmediate(resolve))
+                if ([...tracker.sessionIds].every((id) => checkedIds.has(id))) break
+                continue
+              }
+              if (hangUp.signal.aborted) return true
+              let listResult: unknown
+              try {
+                listResult = await options.gateway.invoke(withPeer({
+                  namespace: 'session',
+                  method: 'list',
+                  args: { _request: {} },
+                  signal: hangUp.signal,
+                }, options.getPeer))
+              } catch {
+                if (hangUp.signal.aborted) return true
+                sendSafe(res, 500, { ok: false, error: { code: 'internal', message: 'Failed to inspect workspace sessions' } })
+                return true
+              }
+              const sessionById = new Map<string, Record<string, unknown>>()
+              for (const item of extractSessionItems(listResult)) {
+                const id = typeof item.sessionId === 'string' ? item.sessionId : undefined
+                if (id !== undefined) sessionById.set(id, item)
+              }
+              const activeSessions: Array<{ id: string; title: string }> = []
+              for (const id of pendingIds) {
+                if (hangUp.signal.aborted) return true
+                const item = sessionById.get(id)
+                let active = item !== undefined && isSessionActive(item)
+                if (!active && options.checkSessionActivity !== undefined) {
+                  try {
+                    const activity = await options.checkSessionActivity(id, hangUp.signal)
+                    if (hangUp.signal.aborted) return true
+                    active = Array.isArray(activity) && activity.length > 0
+                  } catch {
+                    if (hangUp.signal.aborted) return true
+                    sendSafe(res, 500, { ok: false, error: { code: 'internal', message: 'Failed to inspect workspace sessions' } })
+                    return true
+                  }
+                }
+                if (!active && item?.agentAvailable === true) {
+                  try {
+                    const stateResult = await options.gateway.invoke(withPeer({
+                      namespace: 'session',
+                      method: 'state',
+                      args: { request: { sessionId: id } },
+                      signal: hangUp.signal,
+                    }, options.getPeer))
+                    if (hangUp.signal.aborted) return true
+                    active = isPlainObject(stateResult) && (stateResult.active === true || stateResult.running === true)
+                  } catch {
+                    if (hangUp.signal.aborted) return true
+                    sendSafe(res, 500, { ok: false, error: { code: 'internal', message: 'Failed to inspect workspace sessions' } })
+                    return true
+                  }
+                }
+                checkedIds.add(id)
+                if (active) {
+                  activeSessions.push({ id, title: item !== undefined ? sessionTitleOf(item) : '' })
+                  if (activeSessions.length >= MAX_ACTIVE_SESSIONS) break
+                }
+              }
+              if (activeSessions.length > 0) {
+                sendSafe(res, 409, {
+                  ok: false,
+                  error: {
+                    code: 'workspace/sessions-active',
+                    message: 'Workspace has active sessions',
+                    activeSessions,
+                  },
+                })
+                return true
+              }
+            }
+            if (hangUp.signal.aborted) return true
+            try {
+              await options.gateway.invoke(withPeer({
+                namespace: 'workspace',
+                method: 'delete',
+                args: { request: { workspaceId } },
+                signal: hangUp.signal,
+              }, options.getPeer))
+            } catch (error) {
+              if (hangUp.signal.aborted) return true
+              const code = errorCodeOf(error)
+              sendSafe(res, httpStatusForErrorCode(code), { ok: false, error: { code, message: errorMessageOf(error) } })
+              return true
+            }
+            await tracker.drain()
+            const unsharedSessionIds: string[] = []
+            for (const sessionId of tracker.sessionIds) {
+              if (options.store.unshare(sessionId, 'manual')) {
+                unsharedSessionIds.push(sessionId)
+              }
+            }
+            sendSafe(res, 200, { ok: true, deleted: true, unsharedSessionIds })
             return true
+          } finally {
+            tracker.close()
           }
-        }
-        try {
-          await options.gateway.invoke(withPeer({
-            namespace: 'workspace',
-            method: 'delete',
-            args: { request: { workspaceId } },
-            signal: hangUp.signal,
-          }, options.getPeer))
-        } catch (error) {
-          const code = errorCodeOf(error)
-          sendSafe(res, httpStatusForErrorCode(code), { ok: false, error: { code, message: errorMessageOf(error) } })
-          return true
-        }
-        const unsharedSessionIds: string[] = []
-        for (const sessionId of wsSessionIds) {
-          if (options.store.unshare(sessionId, 'manual')) {
-            unsharedSessionIds.push(sessionId)
-          }
-        }
-        sendSafe(res, 200, { ok: true, deleted: true, unsharedSessionIds })
-        return true
+        })
       }
 
       return false

@@ -229,6 +229,9 @@ export interface RelayHandlerOptions {
   hasWorkspaceManageSupport?: () => boolean
   /** Shared concurrency limiter guarding Host filesystem operations. */
   fsLimiter?: RemoteFsLimiter
+  /** Authoritative Host session activity probe (e.g. Cordis `workspace/session-activity`
+   * waterfall) consulted before deleting a workspace. */
+  checkSessionActivity?: (sessionId: string, signal: AbortSignal) => Promise<readonly unknown[]>
   /** The host's `/api` shared-fetch dispatcher (T41b), probed lazily per
    * request: `undefined` — no connection service, or no shared handler —
    * answers 501 `unsupported` instead of touching the network. The wiring
@@ -1242,6 +1245,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       homeDir: homedir(),
     }),
     fsLimiter: options.fsLimiter,
+    checkSessionActivity: options.checkSessionActivity,
     readBody: readBodyOrRespond,
     sendJson: responseJson,
     acquireInvokeSlot: acquiresInvokeSlot,

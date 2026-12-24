@@ -1299,6 +1299,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       guardAdmit = admitFn
       connCtx.effect(() => () => { guardAdmit = undefined }, 'dsh-zen-remote: workspace guard admit')
     })
+    const workspaceGuardPeerSource = createOwnerPeerSource(() => reflectNow()?.get('connection'))
     const getExistingWorkspacePaths = async (args: Record<string, unknown>): Promise<ReadonlySet<string> | null> => {
       const request = isPlainObject(args.request) ? args.request : args
       const environmentId = typeof request.environmentId === 'string' && request.environmentId !== ''
@@ -1307,10 +1308,9 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       if (environmentId === undefined) return null
       const gw = reflectNow()?.get('typertGateway') as RelayGateway | undefined
       if (gw === undefined) return null
-      const peerSource = createOwnerPeerSource(() => reflectNow()?.get('connection'))
       const ac = new AbortController()
       try {
-        const snapshot = await readWorkspaceSnapshot(createLocalOnlyGateway(gw), peerSource, ac.signal)
+        const snapshot = await readWorkspaceSnapshot(createLocalOnlyGateway(gw), workspaceGuardPeerSource, ac.signal)
         const env = snapshot.environments.get(environmentId)
         if (env === undefined) return null
         return collectStoredResourcePaths(undefined, env)
@@ -2461,6 +2461,19 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         // the PB-10 tunnel): a single cookie cache behind two consumers.
         const pluginLoopback = createPluginLoopback({ getTarget: getLoopbackTarget, getTokenUrl, loopbackSecret: pluginLoopbackSecret })
         const pluginConsent = effectivePluginConsent
+        const ctxWaterfall = (ctx as Context & {
+          waterfall?: (
+            event: string,
+            payload: { sessionId: string },
+            next: () => Promise<readonly unknown[]>,
+          ) => Promise<readonly unknown[]>
+        }).waterfall
+        const checkSessionActivity = typeof ctxWaterfall === 'function'
+          ? async (sessionId: string): Promise<readonly unknown[]> => {
+              const result = await ctxWaterfall.call(ctx, 'workspace/session-activity', { sessionId }, () => Promise.resolve([]))
+              return Array.isArray(result) ? result : []
+            }
+          : undefined
         const handler = createRelayHandler({
           secret: relaySecret,
           store,
@@ -2481,6 +2494,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           getRemoteWorkspaceRoots: () => resolveConfig(config, readFileConfig(), process.env).values.remoteWorkspaceRoots,
           hasWorkspaceManageSupport,
           fsLimiter: remoteFsLimiter,
+          checkSessionActivity,
           serverInfo: {
             serverId: loadServerId(home),
             // serverName is a volatile row setting ({ get() } wrapped) that

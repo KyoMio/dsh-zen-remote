@@ -414,7 +414,7 @@ test('compareFingerprints: hostile junk degrades to unavailable, never different
   assert.deepEqual(compareFingerprints(undefined, undefined), { identical: [], different: [], unavailable: [] })
 })
 
-test('API-3: FINGERPRINT_GROUP_PACKAGES covers all 23 package groups + events = 24 keys with registry-tier hashing and unavailable fallback', async () => {
+test('API-3: FINGERPRINT_GROUP_PACKAGES covers all 21 package groups + events = 22 keys with registry-tier hashing and unavailable fallback', async () => {
   const expectedGroups = [
     'session',
     'workspace',
@@ -437,8 +437,6 @@ test('API-3: FINGERPRINT_GROUP_PACKAGES covers all 23 package groups + events = 
     'execHostOption',
     'rewind',
     'agentPresets',
-    'workspace-core',
-    'directory-picker-browse',
   ]
   assert.deepEqual(Object.keys(FINGERPRINT_GROUP_PACKAGES), expectedGroups)
 
@@ -458,7 +456,7 @@ test('API-3: FINGERPRINT_GROUP_PACKAGES covers all 23 package groups + events = 
   const fingerprints = await computeFingerprints({
     reflect: { get: (name) => (name === 'typert' ? { local: { list: () => fakeDescriptors } } : undefined) },
   })
-  assert.equal(Object.keys(fingerprints).length, 24)
+  assert.equal(Object.keys(fingerprints).length, 22)
   assert.match(fingerprints.forge, /^r:[0-9a-f]{12}$/)
   assert.match(fingerprints.agentTeam, /^r:[0-9a-f]{12}$/)
   assert.match(fingerprints.terminal, /^r:[0-9a-f]{12}$/)
