@@ -91,7 +91,72 @@ In the desktop app or the web UI: **Plugins** page in the sidebar → **Add plug
 dsh plugin --profile web add dsh-zen-remote
 ```
 
-The package declares a `dsh.bundle` manifest with a single row; restart DSH (the desktop app, or `dsh web`) after installing. The CLI refuses `--profile desktop` (the desktop app manages that profile itself); manual install steps live in the [root README](../README.md#install).
+The package declares a `dsh.bundle` manifest with a single row; restart DSH (the desktop app, or `dsh web`) after installing. The CLI refuses `--profile desktop` (the desktop app manages that profile itself).
+
+#### Bundled Headless CLI (`dsh-zen-remote`)
+
+The CLI communicates with the running plugin over a `0600` local IPC socket (`~/.dsh/zen-remote-cli.sock`); Caddy and `cloudflared` remain managed by the plugin process. When `--lang zh|en` or `ZEN_REMOTE_LANG` is not set, interactive `setup` begins with a language picker and supports keyboard navigation (`↑/↓`, `Space`, `Enter`) in TTYs; pass `--yes` with flags for unattended scripts.
+
+```sh
+# Peer commands (when role is peer, join via OAuth onboarding or a self-hosted zr-net:// invite)
+npx dsh-zen-remote setup --role peer                             # Interactive wizard: language → OAuth (browser / device code) or zr-net:// → edge probe
+dsh-zen-remote peer join --oauth-device [--network <id>] [--relay <id|auto>]
+dsh-zen-remote peer join --oauth-browser [--network <id>] [--relay <id|auto>]
+npx dsh-zen-remote setup --role peer --invite "zr-net://gw.example.com/0123456789abcdef#join-key" [--yes]
+dsh-zen-remote peer join "zr-net://gw.example.com/0123456789abcdef#join-key" [--name My-Mac] [--yes]
+dsh-zen-remote peer status                                     # nodeId, admission state, peers, paths & RTT (--json)
+dsh-zen-remote peer trust <nodeId>                             # explicitly trust a peer's new identity after a mismatch
+dsh-zen-remote peer leave [--yes]                              # leave the virtual network
+
+# Host commands (when role is host)
+dsh-zen-remote host device pair --device-role web              # mint a phone/browser pairing code + terminal QR (or desktop-client)
+dsh-zen-remote host device list                                # list paired devices (--json supported)
+dsh-zen-remote host device revoke <id|--all> [--yes]           # revoke one or all paired devices
+dsh-zen-remote host ingress start --mode lan                   # configure & start ingress (caddy | cloudflared | external | lan)
+dsh-zen-remote host ingress stop [--yes]                       # stop managed Caddy / Cloudflare Tunnel processes
+dsh-zen-remote host ingress verify [--no-wait]                 # three-light check + mint web QR & desktop pairing codes
+dsh-zen-remote host ingress snippet [--proxy nginx|caddy|lucky] # print reverse-proxy config snippets
+
+# Client commands (when role is client, up to 8 paired hosts)
+dsh-zen-remote client pair http://192.168.1.2:3088 --code 12345678 [--name My-Mac]
+dsh-zen-remote client list                                     # list paired hosts (up to 8) and connection states
+dsh-zen-remote client unpair <hostUrl|entryId|--all> [--yes]   # remove one or all paired hosts
+
+# Diagnostics & Telemetry
+dsh-zen-remote status --debug                                  # export redacted diagnostics report
+dsh-zen-remote setup --telemetry off                           # opt out during headless setup
+dsh-zen-remote telemetry <on|off|status|preview>               # toggle telemetry or inspect recent 20 payloads
+```
+
+#### Manual Profile Edit / Local Development (`link:`)
+
+Add the dependency to the profile's `package.json` (`~/.dsh/profiles/desktop` for the desktop app, `~/.dsh/profiles/web` for the web service) and append `"dsh-zen-remote"` to the `dsh.profile.bundles` array:
+
+```jsonc
+// ~/.dsh/profiles/desktop/package.json
+{
+  "dependencies": {
+    "dsh-zen-remote": "^3.1.7"        // for local development: "link:/path/to/dsh-zen-remote"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": ["dsh-zen-remote"]
+    }
+  }
+}
+```
+
+```sh
+cd /path/to/dsh-zen-remote && pnpm install && pnpm build
+cd ~/.dsh/profiles/desktop && pnpm install
+```
+
+#### Upgrading & Uninstall
+
+- **Upgrading with HMR on**: remove `dsh-zen-remote` first, then install the new version (`dsh plugin --profile <name> remove dsh-zen-remote` → `add dsh-zen-remote`, or Uninstall → Add in the Plugins page).
+- **DSH 0.2.1-alpha.3+ profile reset**: `dsh --profile <name> --from-default-profile <template>` replaces an existing custom profile with a fresh copy; back up `~/.dsh/profiles/<name>` first.
+- **Upgrading from 1.x**: since 2.0.0 the composition layer is a single row (`dsh-zen-remote`). Remove legacy `dsh-zen-remote-gateway`, `dsh-zen-remote-push`, or manual `dsh-push.mjs` lines from `cordis.patch.yml`. Existing `~/.dsh/lan-gate.config.json` and paired devices carry over automatically.
+- **Uninstalling**: click **Uninstall** on the `dsh-zen-remote` plugin page and restart. To wipe pairing and share state too, delete `~/.dsh/lan-gate-state.json`, `~/.dsh/lan-gate.config.json`, and `~/.dsh/zen-remote-state.json`.
 
 ### 2. Put your own reverse proxy in front
 
@@ -310,7 +375,41 @@ The settings block can also rename devices, change a device's role (`set-role`),
 | `DO_NOT_TRACK` | unset | Set to `1`/`true` to hard-disable anonymous diagnostics and telemetry identically to `ZR_TELEMETRY=0` |
 | `ZR_OFFICIAL_PAIRING_ORIGIN` | *(build default)* | Runtime override for the official pairing/telemetry origin; set to `none` or `off` to disable both the official pairing origin and telemetry reporting |
 
-Besides env vars, **the recommended surface is the dsh-zen-remote settings block in the DSH Plugins page** (the full field table lives in the root README); the legacy `~/.dsh/lan-gate.config.json` keeps working. Per field the first legal value wins in this order: **environment variable > plugin row settings > `lan-gate.config.json` > default** — a value that fails its field's check makes that layer transparent (a hand-edited `port: "abc"` surfaces the file's port, not an error). File keys = env var names minus the prefix, camelCased:
+Besides env vars, **the recommended surface is the dsh-zen-remote settings block in the DSH Plugins page** (see the full field table below); the legacy `~/.dsh/lan-gate.config.json` keeps working. Per field the first legal value wins in this order: **environment variable > plugin row settings > `lan-gate.config.json` > default** — a value that fails its field's check makes that layer transparent (a hand-edited `port: "abc"` surfaces the file's port, not an error). File keys = env var names minus the prefix, camelCased:
+
+### Plugin row settings reference
+
+| Field | Default | What it does |
+| --- | --- | --- |
+| `role` | `host` | `peer` joins an official or self-hosted virtual network (cross-machine mesh + gateway-backed mobile PWA & push); `host` runs standalone local gateway (`:3088`) + push + direct pairing; `client` connects to paired hosts only |
+| `serverName` | computer name | **Device name** (≤ 40 chars): sidebar group title on a serving machine, registered name on a client (renaming on a client broadcasts one-way to paired servers) |
+| `port` | `3088` | Gateway port; retries upward (up to `+20`) if occupied |
+| `host` | `127.0.0.1` | Gateway bind address (`127.0.0.1` for local proxy/tunnel, `0.0.0.0` for LAN/Tailscale direct) |
+| `targetPort` | *(auto)* | Local DSH Web UI port; leave empty to auto-discover |
+| `rateLimit` | `120` | Per-minute cap on unpaired requests per client IP |
+| `trustedProxies` | empty | Comma-separated trusted proxy IPs when the reverse proxy runs on another machine |
+| `vapidSubject` | `mailto:support@zen-remote.com` | Web Push contact. The built-in default is routable and works for iOS out of the box; override with your own `mailto:` or `https://` URL if needed |
+| `lang` | `auto` | Gateway & notification language: `auto` (browser `Accept-Language`), `zh`, or `en` |
+| `pushEnabled` | on | Master switch for session notifications; off stops automatic pushes and unregisters `push_notify` |
+| `pushSessionName` | off | Prepend `Session: <name>` to notification bodies |
+| `pushTurnEnd` | off | Also push when ordinary turns finish (approvals/questions always push) |
+| `pushEvents` | `agent/turn-stopping` | Comma-separated events treated as turn end when `pushTurnEnd` is on |
+| `pushDebounceMs` | `15000` | Minimum interval (ms) between automatic pushes |
+| `pushSummary` | off | Include up to 120 chars of the final reply in notification bodies |
+| `pushTool` | on | Register the model-callable `push_notify` tool |
+| `idleHours` | `48` | Idle-sleep window in hours for shared sessions; range `(0, 8760]` |
+| `maxServers` | `8` | Paired host limit (`1..64`, live read; env `LAN_GATE_MAX_SERVERS` outranks). In `peer` mode, remote mounts are bounded by `min(maxPeers - 1, maxServers)` |
+| `logLevel` | `info` | Logging threshold (`info` / `debug` / `warn`, live read; env `LAN_GATE_LOG_LEVEL` outranks) |
+| `autoShareNewSessions` | off | Automatically enable remote access on newly created sessions |
+| `hideInactiveRemoteWorkspaces` | on | Hide remote workspace groups with no active shared sessions from the sidebar and mobile filter drawer (all workspaces remain available when creating a new session) |
+| `hostedAutoApproveSameAccount` | on | Auto-approve gateway QR / `?grant=` mobile sign-ins in `peer` mode without waiting for a desktop approval click |
+| `allowRemoteEnvironments` | off | Allow paired desktops to inspect and switch this host's remote execution environments (shown only when the host enables the execution host service; hiding preserves the saved setting) |
+| `telemetryEnabled` | on | Anonymous diagnostics; set `ZR_TELEMETRY=0` or `DO_NOT_TRACK=1` to disable reporting before startup |
+| `pluginBridgeConsent` | `{}` | Whole-machine data consent map (`pluginName -> boolean`) for the Plugin Bridge |
+| `serverUrl` / `deviceToken` | empty | Legacy single-server client fields, auto-migrated into `~/.dsh/zen-remote-state.json` on first start |
+| `turnFoldDesktop` | off | Enable turn-process folding on desktop widths as well as mobile (plugin-row only) |
+| `keyboardLiftRatio` / `keyboardLiftMaxPx` / `keyboardSafetyPadPx` | `0.42` / `400` / `15` | Soft-keyboard lift calibration fallback (plugin-row only) |
+| `maxUploadBytes` | `20 MiB` | Mobile composer attachment upload cap (plugin-row only, separate from the `500 MiB` relay upload cap) |
 
 ```json
 {
