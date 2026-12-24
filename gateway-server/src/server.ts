@@ -145,6 +145,17 @@ function isConsolePath(req: IncomingMessage): boolean {
   }
 }
 
+function isHostedPwaStatusRequest(req: IncomingMessage): boolean {
+  const method = (req.method ?? '').toUpperCase();
+  if (method !== 'GET' && method !== 'OPTIONS') return false;
+  try {
+    const { pathname } = new URL(req.url ?? '/', 'http://gateway.internal');
+    return pathname === '/api/v1/hosted-pwa/status';
+  } catch {
+    return false;
+  }
+}
+
 function safeDecodeSegment(segment: string): string {
   try {
     return decodeURIComponent(segment);
@@ -330,6 +341,9 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
     const probeBase = state.baseDomain ?? ext.pwaBaseDomain ?? state.suggestedBaseDomain;
     if (probeRegistry !== null && probeRegistry.tryRespondProbe(req, res, hostname, probeBase)) {
       return true;
+    }
+    if (isHostedPwaStatusRequest(req)) {
+      return false;
     }
     if (pwaTunnel !== undefined) {
       const matched = await resolveIncomingPwaTarget({

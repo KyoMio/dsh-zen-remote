@@ -3031,11 +3031,54 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
       const expectedIceServers = [{ urls: fallbackStuns }, ...iceServers];
 
       // With publicUrl unset & wildcard-only SAN (consoleHost === null), buildPublicStunServers uses publicStunHost
+      // and statusUrl falls back to the device subdomain's absolute publicUrl.
       const assign1 = await fetchAssignment();
       assert.equal(assign1.status, 200);
       assert.equal(assign1.json.data.enabled, true);
       assert.deepEqual(assign1.json.data.stunServers, fallbackStuns);
       assert.deepEqual(assign1.json.data.iceServers, expectedIceServers);
+      assert.ok(
+        assign1.json.data.statusUrl.startsWith(`https://${assign1.json.data.fqdn}`),
+        `expected statusUrl to start with https://${assign1.json.data.fqdn}, got ${assign1.json.data.statusUrl}`,
+      );
+      assert.equal(
+        assign1.json.data.statusUrl,
+        `${assign1.json.data.publicUrl}/api/v1/hosted-pwa/status?routeId=${encodeURIComponent(assign1.json.data.routeId)}`,
+      );
+
+      // Device subdomain serves GET and OPTIONS /api/v1/hosted-pwa/status locally even while desktop is offline.
+      const deviceHost = new URL(assign1.json.data.publicUrl).host;
+      const statusPath = `/api/v1/hosted-pwa/status?routeId=${encodeURIComponent(assign1.json.data.routeId)}`;
+      const subdomainStatusGet = await apiJson(gw.base, 'GET', statusPath, {
+        headers: { host: deviceHost },
+        rejectUnauthorized: false,
+      });
+      assert.equal(subdomainStatusGet.status, 200);
+      assert.equal(subdomainStatusGet.json?.data?.state, 'desktop_offline');
+      assert.equal(subdomainStatusGet.headers['access-control-allow-origin'], '*');
+      assert.equal(subdomainStatusGet.headers['cache-control'], 'no-store');
+
+      const subdomainStatusOptions = await apiJson(gw.base, 'OPTIONS', statusPath, {
+        headers: { host: deviceHost },
+        rejectUnauthorized: false,
+      });
+      assert.equal(subdomainStatusOptions.status, 204);
+      assert.equal(subdomainStatusOptions.headers['access-control-allow-origin'], '*');
+
+      // Other /api/v1/* paths and non-GET/OPTIONS methods on device subdomains must stay isolated from gateway APIs.
+      const subdomainAdminGet = await apiJson(gw.base, 'GET', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        headers: { host: deviceHost },
+        rejectUnauthorized: false,
+      });
+      assert.equal(subdomainAdminGet.status, 503);
+
+      const subdomainStatusPost = await apiJson(gw.base, 'POST', statusPath, {
+        body: {},
+        headers: { host: deviceHost, origin: assign1.json.data.publicUrl },
+        rejectUnauthorized: false,
+      });
+      assert.equal(subdomainStatusPost.status, 503);
 
       // Explicit ZR_GATEWAY_PUBLIC_STUN_HOST (config.publicStunHost) still wins once consoleHost is derived from publicUrl
       const patchUrl = await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
@@ -3048,6 +3091,10 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
       assert.equal(assign2.status, 200);
       assert.deepEqual(assign2.json.data.stunServers, fallbackStuns);
       assert.deepEqual(assign2.json.data.iceServers, expectedIceServers);
+      assert.equal(
+        assign2.json.data.statusUrl,
+        `https://console.example.com/api/v1/hosted-pwa/status?routeId=${encodeURIComponent(assign2.json.data.routeId)}`,
+      );
     } finally {
       await gw.close();
       fs.rmSync(dataDir, { recursive: true, force: true });

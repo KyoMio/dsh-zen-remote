@@ -1839,6 +1839,33 @@ test('sw: file-download and file-ticket bypass the fetch handler and never becom
   assert.strictEqual(sw.fetchCalls.length, 0, 'bypassed requests never touch the worker fetch pipeline')
 })
 
+test('sw: same-origin GET /api/v1/hosted-pwa/status bypasses networkFirst and RUNTIME_CACHE', async () => {
+  const sw = loadSw(async () => new Response(JSON.stringify({ ok: true, data: { state: 'desktop_offline' } }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+  }))
+  let intercepted = false
+  const statusUrl = ORIGIN + '/api/v1/hosted-pwa/status?routeId=0123456789abcdef'
+  sw.listeners.fetch({
+    request: { method: 'GET', url: statusUrl, mode: 'cors' },
+    respondWith: () => { intercepted = true },
+    waitUntil: () => {},
+  })
+  assert.strictEqual(intercepted, false, '/api/v1/hosted-pwa/status bypasses SW fetch interception')
+  assert.strictEqual(sw.fetchCalls.length, 0, '/api/v1/hosted-pwa/status never enters the SW fetch pipeline')
+  const runtime = await sw.caches.open('dsh-mobile-pwa-runtime-v4')
+  assert.equal(await runtime.match(statusUrl), undefined, '/api/v1/hosted-pwa/status never enters RUNTIME_CACHE')
+  const cacheable = new Response(JSON.stringify({ ok: true, data: { state: 'ready' } }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  })
+  assert.strictEqual(
+    sw.context.isCacheEntryEligible(new URL(statusUrl), cacheable),
+    false,
+    '/api/v1/hosted-pwa/status must never satisfy isCacheEntryEligible',
+  )
+})
+
 test('sw: plugin manifest conflict 409 triggers recheck without auth loss', async () => {
   const entries = [{ id: 'pkg-a', rev: 'aaaa1111', url: 'plugins/??pkg-a/client.js&rev=aaaa1111' }]
   const manifest = {
