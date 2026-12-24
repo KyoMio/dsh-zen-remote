@@ -1989,10 +1989,13 @@ test('⑬ self-hosted PWA UI hygiene, Peer/Host UI decoupling, native TLS base-d
 
 // ---------------------------------------------------------------------------
 // ⑭ 共享判定函数单一来源：isPlainObject / isRecord / isLoopbackOrPrivateHostname
-// 只能在各自的共享模块里定义，别处再定义（含同名 const 箭头函数）即失败。isIosUserAgent 同理。
+// / isPwaAuthLost / isIosUserAgent 只能在各自的共享模块里定义，别处再定义
+// （含同名 const 箭头函数）即失败。
 // 此前 isPlainObject / isRecord 在 src/ 与 gateway-server/ 下有二十来份副本，
 // 其中两份不排除数组；isLoopbackOrPrivateHostname 的 invite.ts 副本漏了
 // IPv6 方括号剥离，与 gateway-server 的两份分叉。
+// isPwaAuthLost 在 #161 抽出共享模块后，MobileHome.tsx 与 index.tsx 仍各留
+// 了一份本地定义（前者与共享模块逐字相同，后者只查 window.__DSH_PWA__）。
 // ---------------------------------------------------------------------------
 const SHARED_HELPER_HOMES = {
   isPlainObject: {
@@ -2006,6 +2009,10 @@ const SHARED_HELPER_HOMES = {
   isLoopbackOrPrivateHostname: {
     homes: ['src/peer/invite.ts', 'gateway-server/src/http/hostname.ts'],
     hint: '主仓请从 src/peer/invite.ts 导入，gateway-server 内请从 gateway-server/src/http/hostname.ts 导入；两边行为由 test/hostname-privacy-parity.test.mjs 比对',
+  },
+  isPwaAuthLost: {
+    homes: ['src/client/pwa-auth-lost.ts'],
+    hint: '请从 src/client/pwa-auth-lost.ts 导入 isPwaAuthLost',
   },
   isIosUserAgent: {
     homes: ['src/client/ios-user-agent.ts'],
@@ -2047,7 +2054,7 @@ function sharedHelperScanInputs() {
   return [...srcFiles, ...gatewayFiles].map((file) => ({ file, text: read(file) }))
 }
 
-test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isIosUserAgent are defined only in their shared modules', () => {
+test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isPwaAuthLost / isIosUserAgent are defined only in their shared modules', () => {
   // Negative proof: the pre-refactor copies (function and const-arrow forms) must be caught.
   const pastCopies = [
     { file: 'src/relay-filter.ts', text: "function isPlainObject(value) {\n  return typeof value === 'object' && value !== null && !Array.isArray(value)\n}\n" },
@@ -2057,6 +2064,8 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isIosUserAgen
     { file: 'gateway-server/src/store/advanced-tuning.ts', text: "function isPlainObject(value) {\n  return typeof value === 'object' && value !== null && !Array.isArray(value);\n}\n" },
     { file: 'gateway-server/src/http/routes-admin.ts', text: "function isLoopbackOrPrivateHostname(hostname) {\n  return false;\n}\n" },
     { file: 'gateway-server/src/http/routes-networks.ts', text: "const isLoopbackOrPrivateHostname = (hostname) => false;\n" },
+    { file: 'src/client/MobileHome.tsx', text: "function isPwaAuthLost(): boolean {\n  if (authLostObserved) return true\n  return false\n}\n" },
+    { file: 'src/client/index.tsx', text: "function isPwaAuthLost(): boolean {\n  return false\n}\n" },
     { file: 'src/client/pwa-install-guide.ts', text: "export function isIosUserAgent(ua, maxTouchPoints = 0) {\n  return /iPhone/i.test(ua)\n}\n" },
   ]
   const detected = scanSharedHelperDefinitions(pastCopies)
@@ -2067,6 +2076,8 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isIosUserAgen
       { file: 'src/relay-filter.ts', text: "import { isPlainObject } from './plain-object.js'\n" },
       { file: 'src/plain-object.ts', text: 'export function isPlainObject(value) { return true }\n' },
       { file: 'gateway-server/src/http/hostname.ts', text: 'export function isLoopbackOrPrivateHostname(h) { return false }\n' },
+      { file: 'src/client/pwa-auth-lost.ts', text: 'export function isPwaAuthLost() { return false }\n' },
+      { file: 'src/client/MobileHome.tsx', text: "import { isPwaAuthLost } from './pwa-auth-lost.ts'\n" },
       { file: 'src/client/ios-user-agent.ts', text: 'export function isIosUserAgent(ua) { return false }\n' },
       { file: 'src/client/pwa-install-guide.ts', text: "export { isIosUserAgent } from './ios-user-agent.ts'\n" },
     ]),
@@ -2082,34 +2093,46 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isIosUserAgen
   )
 })
 
+function scanHeaderFrameScheduler(file, src) {
+  const problems = []
+  const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, false)
+  const code = ts.createPrinter({ removeComments: true }).printFile(sf)
+  if (!/import\s*\{[^}]*\bcreateFrameScheduler\b[^}]*\}\s*from\s*['"]\.\/frame-scheduler\.ts['"]/.test(code)) {
+    problems.push(file + ' must import createFrameScheduler from ./frame-scheduler.ts')
+  }
+  if (!/\bcreateFrameScheduler\s*\(/.test(code)) {
+    problems.push(file + ' must call createFrameScheduler(...)')
+  }
+  if (/\b(?:requestAnimationFrame|cancelAnimationFrame)\b/.test(code)) {
+    problems.push(file + ' must not call requestAnimationFrame / cancelAnimationFrame directly; use createFrameScheduler')
+  }
+  return problems
+}
 
 test('MobileNavToggle and MobileSessionHeader share createFrameScheduler instead of copying rAF coalesce', () => {
-  const nav = read('src/client/MobileNavToggle.tsx')
-  const header = read('src/client/MobileSessionHeader.tsx')
-  for (const [label, src] of [['MobileNavToggle', nav], ['MobileSessionHeader', header]]) {
-    assert.ok(
-      src.includes("from './frame-scheduler.ts'") || src.includes('from "./frame-scheduler.ts"'),
-      label + ' must import createFrameScheduler from frame-scheduler.ts',
-    )
-    assert.ok(
-      !/const cancelScheduled = ()/.test(src),
-      label + ' must not redefine the local cancelScheduled rAF helper',
-    )
-    assert.ok(
-      !/const scheduleSync = ()/.test(src),
-      label + ' must not redefine the local scheduleSync rAF helper',
-    )
-  }
-  // Negative proof against the pre-extract copies.
-  const past = [
-    'const cancelScheduled = (): void => {',
-    'const scheduleSync = (): void => {',
-    'rafId = requestAnimationFrame(() => {',
-  ]
-  for (const needle of past) {
-    assert.ok(
-      !nav.includes(needle) && !header.includes(needle),
-      'extracted files must not still contain ' + needle,
+  // Negative proof: pre-extract raw rAF coalescing and missing import must be caught.
+  const preExtractSample = `
+    let rafId: number | null = null
+    const cancelScheduled = (): void => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId)
+      rafId = null
+    }
+    const scheduleSync = (): void => {
+      rafId = requestAnimationFrame(() => { rafId = null })
+    }
+  `
+  const negativeProblems = scanHeaderFrameScheduler('src/client/MobileNavToggle.tsx', preExtractSample)
+  assert.ok(negativeProblems.length >= 2, 'scanner must reject raw rAF coalesce copy: ' + JSON.stringify(negativeProblems))
+  assert.ok(
+    negativeProblems.some((p) => p.includes('requestAnimationFrame')),
+    'scanner must flag direct rAF usage: ' + JSON.stringify(negativeProblems),
+  )
+
+  for (const file of ['src/client/MobileNavToggle.tsx', 'src/client/MobileSessionHeader.tsx']) {
+    assert.deepEqual(
+      scanHeaderFrameScheduler(file, read(file)),
+      [],
+      file + ' must route rAF coalescing through createFrameScheduler',
     )
   }
 })

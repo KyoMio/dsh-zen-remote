@@ -1903,6 +1903,170 @@ test('API-6 mergeSessionSearch, mergeAgentPresetRosters & agentPreset projection
   )
 })
 
+test('virtualizeProjectionValues and control merger mirror forgeWorktree <-> sessionWorktree without overwriting real keys', () => {
+  const wt = {
+    path: '/srv/wt/feat',
+    branch: 'feat',
+    from: 'refs/heads/main',
+    baseCommit: 'abcdef1234',
+    repositoryRoot: '/srv/repo',
+  }
+  const from04 = virtualizeProjectionValues({ sessionWorktree: wt }, SID)
+  assert.deepEqual(from04, { sessionWorktree: wt, forgeWorktree: wt })
+
+  const from03 = virtualizeProjectionValues({ forgeWorktree: wt }, SID)
+  assert.deepEqual(from03, { forgeWorktree: wt, sessionWorktree: wt })
+
+  // Authoritative null on sibling key must not be overwritten
+  const preserved = virtualizeProjectionValues({ sessionWorktree: wt, forgeWorktree: null }, SID)
+  assert.deepEqual(preserved, { sessionWorktree: wt, forgeWorktree: null })
+
+  const merger = createControlMerger({ serverId: SID, serverName: 'Server' })
+  merger.onLocal({ type: 'baseline', value: { projections: {} } })
+  const baseline = merger.onRemote({
+    type: 'baseline',
+    value: { projections: { 's-1': { asOfSeq: 4, values: { sessionWorktree: wt } } } },
+  })
+  assert.deepEqual(baseline, [
+    { type: 'projection', sessionId: V('s-1'), key: 'sessionWorktree', value: wt, seq: 4, changes: [{ key: 'sessionWorktree', val: wt }] },
+    { type: 'projection', sessionId: V('s-1'), key: 'forgeWorktree', value: wt, seq: 4, changes: [{ key: 'forgeWorktree', val: wt }] },
+  ])
+  const delta = merger.onRemote({
+    type: 'projection',
+    sessionId: 's-1b',
+    key: 'forgeWorktree',
+    value: wt,
+    seq: 5,
+  })
+  assert.deepEqual(delta, [
+    { type: 'projection', sessionId: V('s-1b'), key: 'forgeWorktree', value: wt, seq: 5, changes: [{ key: 'forgeWorktree', val: wt }] },
+    { type: 'projection', sessionId: V('s-1b'), key: 'sessionWorktree', value: wt, seq: 5, changes: [{ key: 'sessionWorktree', val: wt }] },
+  ])
+
+  // R3: baseline declaring both keys (including authoritative null) prevents later single-key delta from overwriting it
+  const m2 = createControlMerger({ serverId: SID, serverName: 'Server' })
+  m2.onLocal({ type: 'baseline', value: { projections: {} } })
+  const baseBoth = m2.onRemote({
+    type: 'baseline',
+    value: { projections: { 's-2': { asOfSeq: 4, values: { sessionWorktree: wt, forgeWorktree: null } } } },
+  })
+  assert.deepEqual(baseBoth, [
+    { type: 'projection', sessionId: V('s-2'), key: 'sessionWorktree', value: wt, seq: 4, changes: [{ key: 'sessionWorktree', val: wt }] },
+    { type: 'projection', sessionId: V('s-2'), key: 'forgeWorktree', value: null, seq: 4, changes: [{ key: 'forgeWorktree', val: null }] },
+  ])
+  const wtB = { ...wt, branch: 'feat-b' }
+  const deltaAfterBoth = m2.onRemote({
+    type: 'projection',
+    sessionId: 's-2',
+    key: 'sessionWorktree',
+    value: wtB,
+    seq: 5,
+  })
+  assert.deepEqual(deltaAfterBoth, [
+    { type: 'projection', sessionId: V('s-2'), key: 'sessionWorktree', value: wtB, seq: 5, changes: [{ key: 'sessionWorktree', val: wtB }] },
+  ])
+
+  // Batched projection frame carrying both keys at the same seq emits no conflicting mirror frames
+  const m3 = createControlMerger({ serverId: SID, serverName: 'Server' })
+  m3.onLocal({ type: 'baseline', value: { projections: {} } })
+  const batched = m3.onRemote({
+    type: 'projection',
+    sessionId: 's-3',
+    seq: 6,
+    changes: [
+      { key: 'sessionWorktree', val: wt },
+      { key: 'forgeWorktree', val: null },
+    ],
+  })
+  assert.deepEqual(batched, [
+    { type: 'projection', sessionId: V('s-3'), key: 'sessionWorktree', value: wt, seq: 6, changes: [{ key: 'sessionWorktree', val: wt }] },
+    { type: 'projection', sessionId: V('s-3'), key: 'forgeWorktree', value: null, seq: 6, changes: [{ key: 'forgeWorktree', val: null }] },
+  ])
+  // Simulate upstream ProjectionValueStore (seq <= row.seq drops same-seq duplicates)
+  const store = new Map()
+  for (const frame of batched) {
+    const prev = store.get(frame.key)
+    if (prev !== undefined && frame.seq <= prev.seq) continue
+    store.set(frame.key, { seq: frame.seq, value: frame.value })
+  }
+  assert.deepEqual(store.get('sessionWorktree'), { seq: 6, value: wt })
+  assert.deepEqual(store.get('forgeWorktree'), { seq: 6, value: null })
+
+  // T4: same-server rename (retarget with same serverId) keeps nativeKeysBySession
+  m2.retarget({ serverId: SID, serverName: 'Renamed Server' })
+  const deltaAfterRename = m2.onRemote({
+    type: 'projection',
+    sessionId: 's-2',
+    key: 'sessionWorktree',
+    value: wtB,
+    seq: 6,
+  })
+  assert.deepEqual(deltaAfterRename, [
+    { type: 'projection', sessionId: V('s-2'), key: 'sessionWorktree', value: wtB, seq: 6, changes: [{ key: 'sessionWorktree', val: wtB }] },
+  ])
+
+  // T4: new authoritative baseline (e.g. 0.3 -> 0.4 upgrade reconnect) rebuilds nativeKeysBySession
+  const newBaseline = m2.onRemote({
+    type: 'baseline',
+    value: { projections: { 's-2': { asOfSeq: 7, values: { sessionWorktree: wt } } } },
+  })
+  assert.deepEqual(newBaseline, [
+    { type: 'projection', sessionId: V('s-2'), key: 'sessionWorktree', value: wt, seq: 7, changes: [{ key: 'sessionWorktree', val: wt }] },
+    { type: 'projection', sessionId: V('s-2'), key: 'forgeWorktree', value: wt, seq: 7, changes: [{ key: 'forgeWorktree', val: wt }] },
+  ])
+  const deltaAfterUpgrade = m2.onRemote({
+    type: 'projection',
+    sessionId: 's-2',
+    key: 'sessionWorktree',
+    value: wtB,
+    seq: 8,
+  })
+  assert.deepEqual(deltaAfterUpgrade, [
+    { type: 'projection', sessionId: V('s-2'), key: 'sessionWorktree', value: wtB, seq: 8, changes: [{ key: 'sessionWorktree', val: wtB }] },
+    { type: 'projection', sessionId: V('s-2'), key: 'forgeWorktree', value: wtB, seq: 8, changes: [{ key: 'forgeWorktree', val: wtB }] },
+  ])
+
+  // Cross-server retarget clears native key tracking (seed both native keys first to prove clearing is non-vacuous)
+  m2.onRemote({
+    type: 'baseline',
+    value: { projections: { 's-2': { asOfSeq: 9, values: { sessionWorktree: wt, forgeWorktree: null } } } },
+  })
+  assert.equal(
+    m2.onRemote({ type: 'projection', sessionId: 's-2', key: 'sessionWorktree', value: wtB, seq: 10 }).length,
+    1,
+    'both native keys active before cross-server retarget',
+  )
+  m2.retarget({ serverId: 'deadbeef', serverName: 'Other' })
+  const afterCrossRetarget = m2.onRemote({
+    type: 'projection',
+    sessionId: 's-2',
+    key: 'sessionWorktree',
+    value: wt,
+    seq: 1,
+  })
+  assert.equal(afterCrossRetarget.length, 2)
+
+  // onRemoteGone clears native key tracking (seed both native keys first to prove clearing is non-vacuous)
+  m2.onRemote({
+    type: 'baseline',
+    value: { projections: { 's-2': { asOfSeq: 11, values: { sessionWorktree: wt, forgeWorktree: null } } } },
+  })
+  assert.equal(
+    m2.onRemote({ type: 'projection', sessionId: 's-2', key: 'sessionWorktree', value: wtB, seq: 12 }).length,
+    1,
+    'both native keys active before onRemoteGone',
+  )
+  m2.onRemoteGone()
+  const afterGone = m2.onRemote({
+    type: 'projection',
+    sessionId: 's-2',
+    key: 'sessionWorktree',
+    value: wt,
+    seq: 1,
+  })
+  assert.equal(afterGone.length, 2)
+})
+
 test('D23-5 createSessionStatusMerger(): holds until local baseline, virtualizes per server, re-baselines on shrink or removeServer', () => {
   const m = createSessionStatusMerger()
   const rec = (sessionId, completedTurn = 1, readTurn = 0, manualUnread = false) => ({

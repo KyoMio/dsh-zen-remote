@@ -967,7 +967,6 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
     'forgePanel/restoreWorktree',
     'forgePanel/retryWorktree',
     'forgePanel/stopCreation',
-    'forgePanel/worktreeCleanup',
     'forgePanel/refresh',
     'forgePanel/track',
     'forgePanel/dismiss',
@@ -991,6 +990,13 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
     'environmentOption/clearSelection',
     'execHostOption/setSelection',
     'execHostOption/clearSelection',
+    'session/resumeQueue',
+    'worktreeUi/requestWorktree',
+    'worktreeUi/cancelWorktree',
+    'worktreeUi/stopCreation',
+    'worktreeUi/retryWorktree',
+    'worktreeUi/restoreWorktree',
+    'worktreeUi/continueInProject',
   ])
   for (const endpoint of Object.keys(CLIENT_METHOD_FIELDS)) {
     assert.ok(
@@ -1002,7 +1008,7 @@ test('T34-fix: every client-table method classifies read or write; the T31 write
     assert.equal(isRemoteWrite(endpoint), true, endpoint)
   }
   // spot-check the read side (the full list lives in the source comment)
-  for (const endpoint of ['session/page', 'session/attachment', 'session/list', 'agentPresets/composed', 'execHostOption/state', 'execHostOption/listDirectories', 'fileReferences/list', 'job/list', 'workspace/follow']) {
+  for (const endpoint of ['session/page', 'session/events', 'session/attachment', 'session/list', 'agentPresets/composed', 'agentPresets/label', 'worktreeUi/follow', 'worktreeUi/revisit', 'worktreeUi/worktreeBases', 'worktreeUi/worktreeCleanup', 'forgePanel/worktreeCleanup', 'execHostOption/state', 'execHostOption/listDirectories', 'fileReferences/list', 'job/list', 'workspace/follow']) {
     assert.equal(isRemoteWrite(endpoint), false, endpoint)
   }
   // TA-2: the duplex set names exactly the stream the host feeds an uplink
@@ -1685,7 +1691,13 @@ test('T4 session/page cache + full-path invalidation (unshared, not-shared, offl
   })
   relay.invokes.length = 0 // discard proactive install-time modelCatalog probe
 
-  relay.invokeValues['session/page'] = { records: [makeFollowEvent(5)], hasMore: true }
+  const pageRpcCount = () => relay.invokes.filter((inv) => inv.namespace === 'session' && (inv.method === 'page' || inv.method === 'events')).length
+  const makeEventsPage = (seq, cursor) => ({
+    records: [makeFollowEvent(seq)],
+    hasMore: true,
+    cursor,
+  })
+  relay.invokeValues['session/page'] = makeEventsPage(5, 15)
   const page1 = await gateway.rpcBridge(
     'session/page',
     { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID }, beforeSeq: 10, throughSeq: 15, maxMessages: 20, turnWindow: { minMessages: 5, minTurns: 1 } } } },
@@ -1693,26 +1705,80 @@ test('T4 session/page cache + full-path invalidation (unshared, not-shared, offl
     gateway.operatorPeer(),
   )
   assert.equal(page1.ok, true)
-  assert.equal(relay.invokes.length, 1)
+  assert.equal(page1.value.cursor, 15)
+  assert.equal(pageRpcCount(), 1)
   page1.value.records.push('mutated')
 
-  const page2 = await gateway.rpcBridge(
+  // Identical window params including throughSeq share cache across session/page and session/events
+  const pageEventsAlias = await gateway.rpcBridge(
+    'session/events',
+    { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID }, beforeSeq: 10, throughSeq: 15, maxMessages: 20, turnWindow: { minMessages: 5, minTurns: 1 } } } },
+    undefined,
+    gateway.operatorPeer(),
+  )
+  assert.equal(pageEventsAlias.ok, true)
+  assert.equal(pageEventsAlias.value.cursor, 15)
+  assert.equal(pageRpcCount(), 1, 'session/events shares cache with session/page for identical params')
+  assert.equal(pageEventsAlias.value.records.length, 1, 'caller mutation did not poison cached page')
+
+  // Offline hit returns cached page without hitting relay
+  relay.transition('offline')
+  const pageOffline = await gateway.rpcBridge(
+    'session/page',
+    { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID }, beforeSeq: 10, throughSeq: 15, maxMessages: 20, turnWindow: { minMessages: 5, minTurns: 1 } } } },
+    undefined,
+    gateway.operatorPeer(),
+  )
+  assert.equal(pageOffline.ok, true)
+  assert.equal(pageOffline.value.cursor, 15)
+  assert.equal(pageRpcCount(), 1, 'offline read hits cached page')
+  relay.transition('online')
+
+  // Different throughSeq misses cache and fetches the new cut from the host
+  relay.invokeValues['session/page'] = makeEventsPage(7, 20)
+  const pageDiffCut = await gateway.rpcBridge(
+    'session/page',
+    { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID }, beforeSeq: 10, throughSeq: 20, maxMessages: 20, turnWindow: { minMessages: 5, minTurns: 1 } } } },
+    undefined,
+    gateway.operatorPeer(),
+  )
+  assert.equal(pageDiffCut.ok, true)
+  assert.equal(pageDiffCut.value.cursor, 20)
+  assert.equal(pageRpcCount(), 2, 'different throughSeq must not reuse stale cut')
+
+  // Out-of-range throughSeq forwards to host, propagates gateway/bad-request, and is not cached
+  delete relay.invokeValues['session/page']
+  relay.invokeThrow = new RelayError('gateway/bad-request', 'session history cut 99 exceeds 20')
+  const pageBadCut = await gateway.rpcBridge(
     'session/page',
     { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID }, beforeSeq: 10, throughSeq: 99, maxMessages: 20, turnWindow: { minMessages: 5, minTurns: 1 } } } },
     undefined,
     gateway.operatorPeer(),
   )
-  assert.equal(page2.ok, true)
-  assert.equal(relay.invokes.length, 1, 'second session/page hits cache with 0 RPC')
-  assert.equal(page2.value.records.length, 1, 'caller mutation did not poison cached page')
+  assert.equal(pageBadCut.ok, false)
+  assert.equal(pageBadCut.error.code, 'gateway/bad-request')
+  assert.equal(pageRpcCount(), 3)
+  relay.invokeThrow = undefined
 
+  // Also ensure the rejected out-of-range cut was never cached
+  relay.invokeValues['session/page'] = makeEventsPage(9, 20)
+  const pageBadCutRetry = await gateway.rpcBridge(
+    'session/page',
+    { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID }, beforeSeq: 10, throughSeq: 99, maxMessages: 20, turnWindow: { minMessages: 5, minTurns: 1 } } } },
+    undefined,
+    gateway.operatorPeer(),
+  )
+  assert.equal(pageBadCutRetry.ok, true)
+  assert.equal(pageRpcCount(), 4, 'rejected out-of-range throughSeq must not be cached')
+
+  relay.invokeValues['session/page'] = makeEventsPage(8, 15)
   await gateway.rpcBridge(
     'session/page',
     { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID }, beforeSeq: 20, throughSeq: 15, maxMessages: 20, turnWindow: { minMessages: 5, minTurns: 1 } } } },
     undefined,
     gateway.operatorPeer(),
   )
-  assert.equal(relay.invokes.length, 2)
+  assert.equal(pageRpcCount(), 5)
 
   const gen0 = consumeStream(gateway, 'session/follow', { request: { address: { kind: 'session', sessionId: VIRTUAL_ID } } })
   await waitForStream(relay, 1)

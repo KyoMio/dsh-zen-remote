@@ -35,7 +35,7 @@ import {
 import { mimeTypeForFileName, sanitizeFileName, shareMimeTypeForFileName } from '../mime-types.ts'
 import { isPlainObject as isRecord } from '../plain-object.ts'
 import { isIosUserAgent } from './ios-user-agent.ts'
-export { isIosUserAgent } from './ios-user-agent.ts'
+export { isIosUserAgent }
 
 export { shareMimeTypeForFileName } from '../mime-types.ts'
 

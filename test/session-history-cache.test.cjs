@@ -283,24 +283,29 @@ test('applyDelta merges contiguous records and updates projections/cursor', () =
   assert.deepEqual(merged.projections, { asOfSeq: 12, values: { title: 'Updated' } })
 })
 
-test('session/page cache ignores throughSeq in key and enforces independent maxPageBytes/maxPages and global budget', () => {
-  const p1 = { items: ['a'.repeat(100)] }
+test('session/page cache includes throughSeq in key and enforces independent maxPageBytes/maxPages and global budget', () => {
+  const p1 = { records: [makeRecord(5)], hasMore: true, cursor: 15 }
+  const p2 = { records: [makeRecord(6)], hasMore: true, cursor: 20 }
   const pSize = estimateValueBytes(p1)
   const cache = createSessionHistoryCache({
     maxPageBytes: Math.floor(pSize * 2.5),
     maxPages: 2,
     maxTotalBytes: Math.floor(pSize * 10),
   })
-  assert.equal(cache.putPage('srv-1', 's-1', { beforeSeq: 50, maxMessages: 20, minMessages: 5, minTurns: 1 }, p1), true)
-  // Lookup with identical window params succeeds (throughSeq not part of key)
-  assert.deepEqual(cache.getPage('srv-1', 's-1', { beforeSeq: 50, maxMessages: 20, minMessages: 5, minTurns: 1 }), p1)
+  assert.equal(cache.putPage('srv-1', 's-1', { beforeSeq: 50, throughSeq: 15, maxMessages: 20, minMessages: 5, minTurns: 1 }, p1), true)
+  // Exact window params including throughSeq hit cache
+  assert.deepEqual(cache.getPage('srv-1', 's-1', { beforeSeq: 50, throughSeq: 15, maxMessages: 20, minMessages: 5, minTurns: 1 }), p1)
+  // Different throughSeq misses cache
+  assert.equal(cache.getPage('srv-1', 's-1', { beforeSeq: 50, throughSeq: 20, maxMessages: 20, minMessages: 5, minTurns: 1 }), undefined)
+  assert.equal(cache.getPage('srv-1', 's-1', { beforeSeq: 50, maxMessages: 20, minMessages: 5, minTurns: 1 }), undefined)
 
-  assert.equal(cache.putPage('srv-1', 's-1', { beforeSeq: 30, maxMessages: 20, minMessages: 5, minTurns: 1 }, p1), true)
+  // Storing a different throughSeq keeps both entries independently within budget
+  assert.equal(cache.putPage('srv-1', 's-1', { beforeSeq: 50, throughSeq: 20, maxMessages: 20, minMessages: 5, minTurns: 1 }, p2), true)
   // Touch first page so second becomes LRU
-  cache.getPage('srv-1', 's-1', { beforeSeq: 50, maxMessages: 20, minMessages: 5, minTurns: 1 })
-  assert.equal(cache.putPage('srv-1', 's-1', { beforeSeq: 10, maxMessages: 20, minMessages: 5, minTurns: 1 }, p1), true)
-  assert.equal(cache.getPage('srv-1', 's-1', { beforeSeq: 30, maxMessages: 20, minMessages: 5, minTurns: 1 }), undefined)
-  assert.deepEqual(cache.getPage('srv-1', 's-1', { beforeSeq: 50, maxMessages: 20, minMessages: 5, minTurns: 1 }), p1)
+  assert.deepEqual(cache.getPage('srv-1', 's-1', { beforeSeq: 50, throughSeq: 15, maxMessages: 20, minMessages: 5, minTurns: 1 }), p1)
+  assert.equal(cache.putPage('srv-1', 's-1', { beforeSeq: 10, throughSeq: 15, maxMessages: 20, minMessages: 5, minTurns: 1 }, p1), true)
+  assert.equal(cache.getPage('srv-1', 's-1', { beforeSeq: 50, throughSeq: 20, maxMessages: 20, minMessages: 5, minTurns: 1 }), undefined)
+  assert.deepEqual(cache.getPage('srv-1', 's-1', { beforeSeq: 50, throughSeq: 15, maxMessages: 20, minMessages: 5, minTurns: 1 }), p1)
   assert.equal(cache.stats().pageCount, 2)
 })
 

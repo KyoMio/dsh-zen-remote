@@ -1,5 +1,5 @@
 import { isIosUserAgent } from './ios-user-agent.ts'
-export { isIosUserAgent } from './ios-user-agent.ts'
+export { isIosUserAgent }
 
 const PWA_INSTALL_SNOOZE_KEY = 'dsh-pwa-install-snooze'
 

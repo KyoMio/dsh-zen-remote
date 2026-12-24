@@ -828,7 +828,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      sits closest to the input it will be sent from. The rail only wraps
      while one of the two full-width entries exists, so a session with
      neither keeps the original single scrolling chip line. */
-  [data-slot="conversation.input.dock"]:has([data-queue-dock], [data-mobile-nav="attach-chips"], [data-testid="todo-panel"], [data-goal-bar]) {
+  [data-slot="conversation.input.dock"]:has([data-queue-dock], [data-mobile-nav="attach-chips"], [data-testid="todo-panel"], [data-goal-bar], .timeline-dock) {
     flex-wrap: wrap !important;
   }
   [data-slot="conversation.input.dock"] > [data-queue-dock],
@@ -862,6 +862,34 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     overflow: visible !important;
     font-size: 13px !important;
     line-height: normal !important;
+  }
+  /* dsh-timeline's task-tree progress strip (.timeline-dock) renders a 36px
+     flex bar (.timeline-dock-bar) with title, progress track, percentage, and
+     expand button. The 26px pill cage clipped its bottom 10px via
+     max-height:26px + overflow:hidden, pushing the centered text toward the
+     bottom edge and capping its width at 70%. Opt it out onto its own full-
+     width line with natural height so every child aligns on the bar's true
+     vertical center. */
+  [data-slot="conversation.input.dock"] > .timeline-dock,
+  [data-slot="conversation.input.dock"] > [data-slot-item] > .timeline-dock {
+    flex: 1 0 100% !important;
+    order: 2 !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    margin: 0 !important;
+    border-radius: var(--dsw-radius-md, 12px) !important;
+    overflow: visible !important;
+    font-size: 13px !important;
+    line-height: 20px !important;
+  }
+  [data-slot="conversation.input.dock"] .timeline-dock-bar {
+    width: 100% !important;
+    max-width: none !important;
+  }
+  [data-slot="conversation.input.dock"] .timeline-dock-percent {
+    text-box: trim-both cap alphabetic;
   }
 
   /* The panel is the dock's only child; upstream rounds its top corners only

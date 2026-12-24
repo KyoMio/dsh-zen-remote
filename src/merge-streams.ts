@@ -956,9 +956,21 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
   // before the local baseline has passed.
   let localSeen = false
   let buffered: unknown[] = []
+  const nativeKeysBySession = new Map<string, Set<string>>()
+
+  const recordNativeKeys = (rawSessionId: string, keys: Iterable<string>): Set<string> => {
+    let set = nativeKeysBySession.get(rawSessionId)
+    if (set === undefined) {
+      set = new Set<string>()
+      nativeKeysBySession.set(rawSessionId, set)
+    }
+    for (const key of keys) set.add(key)
+    return set
+  }
 
   function convert(frame: Record<string, unknown>): unknown[] {
     if (frame.type === 'baseline') {
+      nativeKeysBySession.clear()
       const value = isPlainObject(frame.value) ? frame.value : undefined
       const projections = value !== undefined && isPlainObject(value.projections) ? value.projections : {}
       const out: unknown[] = []
@@ -977,6 +989,7 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
           )
           continue
         }
+        recordNativeKeys(sessionId, Object.keys(values))
         const virtualValues = virtualizeProjectionValues(values, identity.serverId)
         for (const key of Object.keys(virtualValues)) {
           out.push(
@@ -1007,16 +1020,25 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
         onDiagnostic?.('dropped a session/control projection frame with neither key/value nor a changes list')
         return []
       }
-      const sessionId = virtualize(frame.sessionId)
+      const rawSessionId = frame.sessionId
+      const sessionId = virtualize(rawSessionId)
       const seq = frame.seq
-      return changes.map(({ key, value }) =>
-        controlProjectionFrame(
-          sessionId,
-          key,
-          virtualizeProjectionValue(key, value, identity.serverId),
-          seq,
-        ),
-      )
+      const nativeKeys = recordNativeKeys(rawSessionId, changes.map((change) => change.key))
+      const out: unknown[] = []
+      for (const { key, value } of changes) {
+        const virtualized = virtualizeProjectionValue(key, value, identity.serverId)
+        out.push(controlProjectionFrame(sessionId, key, virtualized, seq))
+        const mirrorKey =
+          key === 'sessionWorktree'
+            ? 'forgeWorktree'
+            : key === 'forgeWorktree'
+              ? 'sessionWorktree'
+              : undefined
+        if (mirrorKey !== undefined && !nativeKeys.has(mirrorKey) && virtualized !== undefined) {
+          out.push(controlProjectionFrame(sessionId, mirrorKey, virtualized, seq))
+        }
+      }
+      return out
     }
     onDiagnostic?.(`dropped a session/control frame of unknown type ${String(frame.type)}`)
     return []
@@ -1031,6 +1053,9 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
     },
 
     retarget(next: MergerIdentity): void {
+      if (next.serverId !== identity.serverId) {
+        nativeKeysBySession.clear()
+      }
       identity = { serverId: next.serverId, serverName: next.serverName }
     },
 
@@ -1063,6 +1088,7 @@ export function createControlMerger(options: ControlMergerOptions): ControlMerge
 
     onRemoteGone(): unknown[] {
       buffered = []
+      nativeKeysBySession.clear()
       return []
     },
 
@@ -1437,6 +1463,14 @@ export function virtualizeProjectionValues(
       changed = true
     }
   }
+  const hasOwn = Object.prototype.hasOwnProperty
+  if (hasOwn.call(out, 'sessionWorktree') && !hasOwn.call(out, 'forgeWorktree') && out.sessionWorktree !== undefined) {
+    out.forgeWorktree = out.sessionWorktree
+    changed = true
+  } else if (hasOwn.call(out, 'forgeWorktree') && !hasOwn.call(out, 'sessionWorktree') && out.forgeWorktree !== undefined) {
+    out.sessionWorktree = out.forgeWorktree
+    changed = true
+  }
   return changed ? out : values
 }
 
@@ -1573,12 +1607,14 @@ export function mergeSessionSearch(localResult: unknown, remoteResult: unknown, 
 const BUILTIN_PRESET_NAMES: Record<MergerLang, Readonly<Record<string, string>>> = {
   zh: {
     standard: '标准模式',
+    chat: '聊天模式',
     ptc: 'PTC 模式',
     minimal: '极简模式',
     cordis: '创造模式',
   },
   en: {
     standard: 'Standard mode',
+    chat: 'Chat mode',
     ptc: 'PTC mode',
     minimal: 'Minimal mode',
     cordis: 'Creator mode',

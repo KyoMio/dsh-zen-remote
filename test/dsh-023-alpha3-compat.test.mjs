@@ -15,12 +15,18 @@ import {
 
 const ROOT = join(import.meta.dirname, '..')
 
-test('D23-a3 manifest: peerDependencies.react admits React 18 and 19 and engines.dsh admits 0.3.0-alpha.1', () => {
+test('D23-a3 manifest: peerDependencies.react admits React 18 and 19 and engines.dsh admits 0.3.x and 0.4.0-alpha.1', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
   assert.match(pkg.peerDependencies.react, /\^18\.2\.0/)
   assert.match(pkg.peerDependencies.react, /\^19\.0\.0/)
-  assert.equal(pkg.engines.dsh, '>=0.2.1-alpha.2 <0.4.0-0')
+  assert.equal(pkg.engines.dsh, '>=0.2.1-alpha.2 <0.5.0-0')
   assert.match(pkg.peerDependencies['@deepseek-ai/dsh-session'], /\^0\.3\.0-alpha\.1/)
+  assert.match(pkg.peerDependencies['@deepseek-ai/dsh-session'], /\^0\.4\.0-alpha\.1/)
+  for (const [dep, range] of Object.entries(pkg.peerDependencies)) {
+    if (!dep.startsWith('@deepseek-ai/dsh-')) continue
+    assert.match(range, /\^0\.3\.0-alpha\.1/, `${dep} must keep 0.3.x peer range`)
+    assert.match(range, /\^0\.4\.0-alpha\.1/, `${dep} must include 0.4.x peer range`)
+  }
 })
 
 test('D23-a3 module loader: lib/client.js registers via __ModuleLoader__.load and requires only platform externals', () => {
@@ -74,7 +80,7 @@ test('D23-a3 list-item roots: header, info, composer, and compat CSS cover [data
 
   assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.right"\] > :not\(\[data-slot-item\]\)/)
   assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.right"\] > \[data-slot-item\] > \*/)
-  assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.dock"\]:has\(\[data-queue-dock\], \[data-mobile-nav="attach-chips"\], \[data-testid="todo-panel"\], \[data-goal-bar\]\)/)
+  assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.dock"\]:has\(\[data-queue-dock\], \[data-mobile-nav="attach-chips"\], \[data-testid="todo-panel"\], \[data-goal-bar\], \.timeline-dock\)/)
   assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.dock"\] \[data-queue-dock\] > \*/)
   assert.match(COMPOSER_CSS, /\[data-slot="conversation\.composer\.dock"\] > \[data-slot-item\] > \[class\$="_root"\]/)
   assert.match(COMPOSER_CSS, /\[data-slot="conversation\.composer\.dock"\] > \[data-slot-item\] > \[data-composer-stat\]/)

@@ -18,7 +18,7 @@ import {
   reportContractDegraded,
 } from './compat/host-contracts.ts'
 import { NS } from './locales.ts'
-import { markPwaAuthLost } from './pwa-auth-lost.ts'
+import { isPwaAuthLost, markPwaAuthLost } from './pwa-auth-lost.ts'
 import { GO_HOME_EVENT, readSavedWorkspaceTitle, writeSavedWorkspaceTitle } from './nav-store.ts'
 import { SESSION_LAYER, hasLayer, popLayer, pushLayer } from './history-nav.ts'
 import { isVirtual } from '../virtual-id.ts'
@@ -126,7 +126,6 @@ export const NOTIFICATION_CLICK_EVENT = 'dsh-pwa:notification-click'
 
 let pendingNotificationSession: string | null = null
 let mountedMobileHomes = 0
-let authLostObserved = false
 
 export function setPendingNotificationSession(sessionId: string | null): void {
   pendingNotificationSession = typeof sessionId === 'string' && sessionId.trim() !== ''
@@ -166,16 +165,6 @@ function matchLiveMobileShell(): boolean | undefined {
     return window.matchMedia(PHONE_QUERY).matches || window.matchMedia(TABLET_QUERY).matches
   } catch {
     return undefined
-  }
-}
-
-function isPwaAuthLost(): boolean {
-  if (authLostObserved) return true
-  try {
-    if (typeof window === 'undefined') return false
-    return (window as { __DSH_PWA__?: { authLost?: unknown } }).__DSH_PWA__?.authLost === true
-  } catch {
-    return false
   }
 }
 
@@ -966,7 +955,6 @@ export function MobileHome({
 
   useEffect(() => {
     const onAuthLost = (): void => {
-      authLostObserved = true
       markPwaAuthLost()
       consumePendingNotificationSession()
     }
