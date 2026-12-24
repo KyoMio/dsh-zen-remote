@@ -3130,7 +3130,27 @@ test('R5 MF-2: deleting child workspace does not walk backwards along active fol
   const localWs = makeAsyncQueue()
   const localEvents = makeAsyncQueue()
   const remoteWs = makeAsyncQueue()
-  const queues = { mid: makeAsyncQueue(), leaf: makeAsyncQueue() }
+  const pulled = { mid: false, leaf: false }
+  const makeTrackedQueue = (key) => {
+    const q = makeAsyncQueue()
+    return {
+      ...q,
+      iterable: {
+        [Symbol.asyncIterator]() {
+          const inner = q.iterable[Symbol.asyncIterator]()
+          return {
+            async next() {
+              const res = await inner.next()
+              if (!res.done && res.value?.type === 'snapshot-sync') pulled[key] = true
+              return res
+            },
+            return: () => inner.return(),
+          }
+        },
+      },
+    }
+  }
+  const queues = { mid: makeTrackedQueue('mid'), leaf: makeTrackedQueue('leaf') }
   const signals = {}
   const rawGateway = {
     async openWireStream(endpoint) {
@@ -3159,16 +3179,23 @@ test('R5 MF-2: deleting child workspace does not walk backwards along active fol
       const sid = args?.request?.address?.sessionId
       if (namespace === 'session' && method === 'follow' && sid in queues) {
         signals[sid] = signal
+        signal?.addEventListener('abort', () => queues[sid].end(), { once: true })
         return queues[sid].iterable
       }
       return makeAsyncQueue().iterable
     },
   })
   const historyCache = createSessionHistoryCache()
-  for (const id of ['p', 'mid', 'leaf', 'sibling']) {
+  const headers = {
+    p: { id: 'p', cwd: '/repo/p' },
+    mid: { id: 'mid', origin: 'side', parentSession: 'p', cwd: '/repo/mid' },
+    leaf: { id: 'leaf', origin: 'subagent', parentSession: 'mid', cwd: '/repo/leaf' },
+    sibling: { id: 'sibling', origin: 'side', parentSession: 'p', cwd: '/repo/sibling' },
+  }
+  for (const [id, header] of Object.entries(headers)) {
     historyCache.putSnapshot(SRV_A, id, {
       type: 'snapshot',
-      header: { id, cwd: `/repo/${id}` },
+      header,
       cursor: 1,
       records: [{ type: 'event', event: { seq: 1, kind: 'user', text: id } }],
       hasMore: false,
@@ -3219,6 +3246,11 @@ test('R5 MF-2: deleting child workspace does not walk backwards along active fol
     header: { id: 'leaf', origin: 'subagent', parentSession: 'mid', cwd: '/repo/leaf' },
     hasMore: false, projections: {},
   })
+  await waitFor(() => pulled.mid && pulled.leaf, 'snapshot-sync pulled for mid and leaf')
+  const midNext = midIter.next()
+  const leafNext = leafIter.next()
+  midNext.catch(() => {})
+  leafNext.catch(() => {})
   await new Promise((resolve) => setTimeout(resolve, 10))
 
   eventFrames.length = 0
@@ -3230,6 +3262,7 @@ test('R5 MF-2: deleting child workspace does not walk backwards along active fol
   assert.deepEqual(removedIds, [toVirtual(SRV_A, 'leaf')])
   assert.equal(signals.leaf.aborted, true)
   assert.equal(signals.mid.aborted, false)
+  assert.equal((await leafNext).done, true, 'purged leaf stream must terminate cleanly')
   assert.equal(historyCache.getSnapshot(SRV_A, 'leaf'), undefined)
   for (const surviving of ['p', 'mid', 'sibling']) {
     assert.notEqual(historyCache.getSnapshot(SRV_A, surviving), undefined, `${surviving} cache must survive`)
@@ -3584,5 +3617,350 @@ test('R5 cycle: no-cwd multi-level chain and 4-node cycle terminate cleanly and 
   const removed = new Set(eventFrames.filter((f) => f.type === 'emit' && f.event === 'api-session/removed').map((f) => f.args?.[0]))
   for (const id of ['a', 'b', 'c', 'd']) {
     assert.equal(removed.has(toVirtual(SRV_A, id)), true, `cycle node ${id} must be purged`)
+  }
+})
+
+test('R6 MF-1/MF-2: pairing loss aborts active session/follow with terminal code and preserves CP5 errors across streams', async (t) => {
+  const { installIntercept } = await loadIntercept()
+  const { createSessionHistoryCache } = await loadHistoryCache()
+  const { RelayError } = await loadRelayClient()
+  const { toVirtual } = await loadVirtualId()
+
+  for (const mode of ['single-relay', 'pool']) {
+    // 1. Active session/follow waiting for next frame aborts and rejects with pairing-loss code (never hangs or ends silently).
+    for (const wallState of ['revoked', 'unpaired']) {
+      for (const abortMode of ['throw-abort', 'end-done']) {
+        const subscribers = new Set()
+        const queues = new Map()
+        const signals = new Map()
+        const client = fakeRelay({
+          state: 'online',
+          handshakeInfo: { relayProtocol: 1, serverId: SRV_A, serverName: 'A', dshVersion: '0.4.0-alpha.1', fingerprints: {} },
+          subscribe(fn) {
+            subscribers.add(fn)
+            return () => subscribers.delete(fn)
+          },
+          openStream(namespace, method, args, signal) {
+            const key = `${namespace}/${method}:${args?.request?.address?.sessionId ?? 'x'}`
+            const q = makeAsyncQueue()
+            queues.set(key, q)
+            signals.set(key, signal)
+            if (signal !== undefined) {
+              signal.addEventListener('abort', () => {
+                if (abortMode === 'throw-abort') q.fail(new DOMException('aborted', 'AbortError'))
+                else q.end()
+              }, { once: true })
+            }
+            return q.iterable
+          },
+        })
+        const setState = (next) => {
+          client.state = next
+          for (const fn of [...subscribers]) fn(next)
+        }
+        const rawGateway = {
+          async openWireStream() { return makeAsyncQueue().iterable },
+          async dispatchRpc() { return { ok: true, value: { items: [] } } },
+        }
+        const handle = installIntercept(
+          mode === 'pool'
+            ? {
+                raw: rawGateway,
+                pool: fakePool([{ entryId: 'e1', serverId: SRV_A, serverName: 'A', serverUrl: 'http://10.0.0.1:3080', client }]),
+                prewarm: false,
+              }
+            : { raw: rawGateway, relay: client, getServerId: () => SRV_A, prewarm: false },
+        )
+
+        const iter = (await rawGateway.openWireStream('session/follow', {
+          args: { request: { address: { kind: 'session', sessionId: toVirtual(SRV_A, 's1') } } },
+        }))[Symbol.asyncIterator]()
+        const q = queues.get('session/follow:s1')
+        const sig = signals.get('session/follow:s1')
+        q.push({ type: 'snapshot', header: { id: 's1', cwd: '/repo/s1' }, cursor: 1, records: [], hasMore: false, projections: {} })
+        assert.equal((await iter.next()).value?.type, 'snapshot')
+
+        const waiting = iter.next()
+        setState(wallState)
+
+        assert.equal(sig.aborted, true, `${mode}/${wallState}/${abortMode} must abort upstream signal`)
+        await assert.rejects(
+          waiting,
+          (err) => err?.code === wallState,
+          `${mode}/${wallState}/${abortMode} must reject with ${wallState}`,
+        )
+        handle.uninstall()
+      }
+    }
+
+    // 2. SWR active session/follow (waiting on background sync) aborts and rejects with revoked.
+    {
+      const subscribers = new Set()
+      let bgSignal
+      let bgQueue
+      const historyCache = createSessionHistoryCache()
+      historyCache.putSnapshot(SRV_A, 's-swr', {
+        type: 'snapshot',
+        header: { id: 's-swr', cwd: '/repo/swr' },
+        cursor: 1,
+        records: [{ type: 'event', event: { seq: 1, kind: 'user', text: 'hi' } }],
+        hasMore: false,
+        projections: {},
+      }, 'visited')
+      const client = fakeRelay({
+        state: 'online',
+        handshakeInfo: { relayProtocol: 1, serverId: SRV_A, serverName: 'A', dshVersion: '0.4.0-alpha.1', fingerprints: {} },
+        subscribe(fn) {
+          subscribers.add(fn)
+          return () => subscribers.delete(fn)
+        },
+        openStream(namespace, method, _args, signal) {
+          if (namespace === 'session' && method === 'follow') {
+            bgSignal = signal
+            bgQueue = makeAsyncQueue()
+            signal?.addEventListener('abort', () => bgQueue.fail(new DOMException('aborted', 'AbortError')), { once: true })
+            return bgQueue.iterable
+          }
+          return makeAsyncQueue().iterable
+        },
+      })
+      const setState = (next) => {
+        client.state = next
+        for (const fn of [...subscribers]) fn(next)
+      }
+      const rawGateway = {
+        async openWireStream() { return makeAsyncQueue().iterable },
+        async dispatchRpc() { return { ok: true, value: { items: [] } } },
+      }
+      const handle = installIntercept(
+        mode === 'pool'
+          ? {
+              raw: rawGateway,
+              pool: fakePool([{ entryId: 'e1', serverId: SRV_A, serverName: 'A', serverUrl: 'http://10.0.0.1:3080', client }]),
+              historyCache,
+              prewarm: false,
+            }
+          : { raw: rawGateway, relay: client, getServerId: () => SRV_A, historyCache, prewarm: false },
+      )
+
+      const iter = (await rawGateway.openWireStream('session/follow', {
+        args: { request: { address: { kind: 'session', sessionId: toVirtual(SRV_A, 's-swr') } } },
+      }))[Symbol.asyncIterator]()
+      assert.equal((await iter.next()).value?.type, 'snapshot')
+      await waitFor(() => bgSignal !== undefined, `${mode} swr bg opened`)
+      const waiting = iter.next()
+      setState('revoked')
+
+      assert.equal(bgSignal.aborted, true, `${mode} swr bg signal must abort on revoked`)
+      await assert.rejects(waiting, (err) => err?.code === 'revoked', `${mode} swr must reject with revoked`)
+      handle.uninstall()
+    }
+
+    // 3. Upstream RelayError('revoked' | 'unpaired') propagates CP5 code on session/follow, job/follow, and workspaceFiles/changes.
+    for (const wallCode of ['revoked', 'unpaired']) {
+      for (const transitionFirst of [false, true]) {
+        const subscribers = new Set()
+        const queues = new Map()
+        const client = fakeRelay({
+          state: 'online',
+          handshakeInfo: { relayProtocol: 1, serverId: SRV_A, serverName: 'A', dshVersion: '0.4.0-alpha.1', fingerprints: {} },
+          subscribe(fn) {
+            subscribers.add(fn)
+            return () => subscribers.delete(fn)
+          },
+          openStream(namespace, method) {
+            const q = makeAsyncQueue()
+            queues.set(`${namespace}/${method}`, q)
+            return q.iterable
+          },
+        })
+        const setState = (next) => {
+          client.state = next
+          for (const fn of [...subscribers]) fn(next)
+        }
+        const rawGateway = {
+          async openWireStream() { return makeAsyncQueue().iterable },
+          async dispatchRpc() { return { ok: true, value: { items: [] } } },
+        }
+        const handle = installIntercept(
+          mode === 'pool'
+            ? {
+                raw: rawGateway,
+                pool: fakePool([{ entryId: 'e1', serverId: SRV_A, serverName: 'A', serverUrl: 'http://10.0.0.1:3080', client }]),
+                prewarm: false,
+              }
+            : { raw: rawGateway, relay: client, getServerId: () => SRV_A, prewarm: false },
+        )
+
+        const targets = [
+          ['session/follow', { request: { address: { kind: 'session', sessionId: toVirtual(SRV_A, 's1') } } }],
+          ['job/follow', { request: { sessionId: toVirtual(SRV_A, 's1') } }],
+          ['workspaceFiles/changes', { workspaceFileScopeId: toVirtual(SRV_A, 's1') }],
+        ]
+        const waiters = []
+        for (const [endpoint, args] of targets) {
+          const iter = (await rawGateway.openWireStream(endpoint, { args }))[Symbol.asyncIterator]()
+          waiters.push({ endpoint, promise: iter.next() })
+        }
+        if (transitionFirst) setState(wallCode)
+        for (const [endpoint] of targets) {
+          queues.get(endpoint).fail(new RelayError(wallCode, `${wallCode} from upstream`))
+        }
+        for (const { endpoint, promise } of waiters) {
+          await assert.rejects(
+            promise,
+            (err) => err?.code === wallCode,
+            `${mode}/${wallCode}/transitionFirst=${transitionFirst} ${endpoint} must reject with ${wallCode}`,
+          )
+        }
+        handle.uninstall()
+      }
+    }
+  }
+})
+
+test('R6 MF-6: revoked and unpaired clear cwd children, lastFollowedSession, and stale session state across re-pair in both modes', async (t) => {
+  const { installIntercept } = await loadIntercept()
+  const { toVirtual } = await loadVirtualId()
+
+  for (const mode of ['single-relay', 'pool']) {
+    for (const wallState of ['revoked', 'unpaired']) {
+      const localWs = makeAsyncQueue()
+      const localEvents = makeAsyncQueue()
+      const remoteWs1 = makeAsyncQueue()
+      const remoteWs2 = makeAsyncQueue()
+      const followQueues = new Map()
+      let wsOpenCount = 0
+      const subscribers = new Set()
+      const staleListDeferreds = []
+      let failStaleList = true
+      let listItems = [
+        { sessionId: 'p', cwd: '/repo/p' },
+        { sessionId: 'c_cwd', origin: 'side', parentSessionId: 'p', cwd: '/repo/c_cwd' },
+        { sessionId: 'c_nocwd', origin: 'subagent', parentSession: 'p' },
+        { sessionId: 'p_old', cwd: '/repo/p_old' },
+      ]
+      const client = fakeRelay({
+        state: 'online',
+        handshakeInfo: { relayProtocol: 1, serverId: SRV_A, serverName: 'A', dshVersion: '0.4.0-alpha.1', fingerprints: {} },
+        subscribe(fn) {
+          subscribers.add(fn)
+          return () => subscribers.delete(fn)
+        },
+        invoke(namespace, method) {
+          if (namespace === 'session' && method === 'list') {
+            if (failStaleList === 'defer') {
+              const d = makeDeferred()
+              staleListDeferreds.push(d)
+              return d.promise
+            }
+            return Promise.resolve({ items: listItems })
+          }
+          return Promise.resolve({})
+        },
+        openStream(namespace, method, args) {
+          if (namespace === 'workspace' && method === 'follow') {
+            wsOpenCount += 1
+            return wsOpenCount === 1 ? remoteWs1.iterable : remoteWs2.iterable
+          }
+          if (namespace === 'session' && method === 'follow') {
+            const q = makeAsyncQueue()
+            followQueues.set(args?.request?.address?.sessionId, q)
+            return q.iterable
+          }
+          return makeAsyncQueue().iterable
+        },
+      })
+      const setState = (next) => {
+        client.state = next
+        for (const fn of [...subscribers]) fn(next)
+      }
+      const rawGateway = {
+        async openWireStream(endpoint) {
+          if (endpoint === 'workspace/follow') return localWs.iterable
+          if (endpoint === '$events') return localEvents.iterable
+          return makeAsyncQueue().iterable
+        },
+        async dispatchRpc() { return { ok: true, value: { items: [] } } },
+      }
+      const handle = installIntercept(
+        mode === 'pool'
+          ? {
+              raw: rawGateway,
+              pool: fakePool([{ entryId: 'e1', serverId: SRV_A, serverName: 'A', serverUrl: 'http://10.0.0.1:3080', client }]),
+              prewarm: false,
+            }
+          : { raw: rawGateway, relay: client, getServerId: () => SRV_A, prewarm: false },
+      )
+      t.after(() => { localWs.end(); localEvents.end(); remoteWs1.end(); remoteWs2.end(); handle.uninstall() })
+
+      const wsFrames = []
+      const eventFrames = []
+      drainStream((await rawGateway.openWireStream('workspace/follow', { args: {} }))[Symbol.asyncIterator](), wsFrames)
+      drainStream((await rawGateway.openWireStream('$events', { args: {} }))[Symbol.asyncIterator](), eventFrames)
+      localWs.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+      localEvents.push({ type: 'emit', event: 'local/ready', args: [] })
+      remoteWs1.push({
+        type: 'baseline',
+        value: {
+          items: [
+            { workspaceId: 'w1', title: 'W1', sessionIds: ['p'] },
+            { workspaceId: 'w_old', title: 'WOld', sessionIds: ['p_old'] },
+          ],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+        },
+      })
+      await waitFor(() => wsFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === toVirtual(SRV_A, 'w_old')), `${mode}/${wallState} w_old upsert`)
+      await rawGateway.dispatchRpc('session/list', { args: { _request: {} } })
+
+      const cFollow = (await rawGateway.openWireStream('session/follow', {
+        args: { request: { address: { kind: 'session', sessionId: toVirtual(SRV_A, 'c_cwd') } } },
+      }))[Symbol.asyncIterator]()
+      followQueues.get('c_cwd').push({
+        type: 'snapshot',
+        header: { id: 'c_cwd', origin: 'side', parentSessionId: 'p', cwd: '/repo/c_cwd' },
+        cursor: 1,
+        records: [],
+        hasMore: false,
+        projections: {},
+      })
+      assert.equal((await cFollow.next()).value?.type, 'snapshot')
+      assert.deepEqual(handle.resolveRemoteFileScope('/repo/c_cwd/a.png'), { serverId: SRV_A, sessionId: 'c_cwd' })
+
+      // Populate sessionPurgedAtSeq / sessionInvalidationEpoch for p_old before pairing loss.
+      remoteWs1.push({ type: 'remove', workspaceId: 'w_old' })
+      await waitFor(() => wsFrames.some((f) => f.type === 'remove' && f.workspaceId === toVirtual(SRV_A, 'w_old')), `${mode}/${wallState} w_old removed`)
+
+      // Start a pre-revoke session/list RPC that resolves only after re-pair; serverInvalidationEpoch must discard it.
+      failStaleList = 'defer'
+      const staleListPromise = rawGateway.dispatchRpc('session/list', { args: { _request: {} } })
+      await waitFor(() => staleListDeferreds.length >= 1, `${mode}/${wallState} stale list deferred`)
+
+      setState(wallState)
+      assert.equal(handle.resolveRemoteFileScope('/repo/c_cwd/a.png'), undefined, `${mode}/${wallState} must clear remoteSessionCwds`)
+      assert.equal(handle.resolveRemoteFileScope('/unrelated/a.png'), undefined, `${mode}/${wallState} must clear lastFollowedSession`)
+      remoteWs1.end()
+
+      failStaleList = false
+      listItems = [{ sessionId: 'p', cwd: '/repo/p' }]
+      setState('online')
+      for (const d of staleListDeferreds) {
+        d.resolve({ items: [{ sessionId: 'stale-s', cwd: '/repo/stale' }] })
+      }
+      await staleListPromise
+      assert.equal(handle.resolveRemoteFileScope('/repo/stale/a.png'), undefined, `${mode}/${wallState} pre-revoke list must be discarded`)
+
+      await waitFor(() => wsOpenCount >= 2, `${mode}/${wallState} workspace/follow reopened after re-pair`)
+      remoteWs2.push({ type: 'baseline', value: { items: [{ workspaceId: 'w2', title: 'W2', sessionIds: ['p'] }], archivedSessionIds: [], pinnedSessionIds: [] } })
+      await waitFor(() => wsFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId?.endsWith('w2')), `${mode}/${wallState} w2 upsert`)
+
+      eventFrames.length = 0
+      remoteWs2.push({ type: 'remove', workspaceId: 'w2' })
+      await waitFor(() => eventFrames.some((f) => f.type === 'emit' && f.event === 'api-session/removed' && f.args?.[0] === toVirtual(SRV_A, 'p')), `${mode}/${wallState} p removed`)
+      const removed = new Set(eventFrames.filter((f) => f.type === 'emit' && f.event === 'api-session/removed').map((f) => f.args?.[0]))
+      assert.equal(removed.has(toVirtual(SRV_A, 'c_cwd')), false, `${mode}/${wallState} must not cascade stale c_cwd after re-pair`)
+      assert.equal(removed.has(toVirtual(SRV_A, 'c_nocwd')), false, `${mode}/${wallState} must not cascade stale c_nocwd after re-pair`)
+    }
   }
 })

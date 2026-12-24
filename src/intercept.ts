@@ -4408,9 +4408,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   const offRememberSummary = summarySync.onForwardedSessionIds((ids) => {
     for (const id of ids) rememberVirtualSessionId(id)
   })
+  type FollowStopReason = 'removed' | 'revoked' | 'unpaired'
   const activeRemoteFollows = new Map<
     symbol,
-    { serverId: string; sessionId: string; attachedParentIds: Set<string>; abort: () => void }
+    { serverId: string; sessionId: string; attachedParentIds: Set<string>; abort: (reason?: FollowStopReason) => void }
   >()
   let lastFollowedSession:
     | { kind: 'remote'; serverId: string; sessionId: string; attachedParentIds: Set<string> }
@@ -4636,6 +4637,22 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     for (const key of [...attachedChildrenByParent.keys()]) {
       if (key.startsWith(prefix)) attachedChildrenByParent.delete(key)
     }
+    for (const [vid, rec] of [...remoteSessionCwds]) {
+      if (rec.serverId === serverId) remoteSessionCwds.delete(vid)
+    }
+    if (lastFollowedSession?.kind === 'remote' && lastFollowedSession.serverId === serverId) {
+      lastFollowedSession = undefined
+    }
+  }
+  const abortFollowsForPairingLoss = (serverId: string, reason: 'revoked' | 'unpaired'): void => {
+    const aborts: Array<(reason?: FollowStopReason) => void> = []
+    for (const [token, rec] of [...activeRemoteFollows]) {
+      if (rec.serverId === serverId) {
+        activeRemoteFollows.delete(token)
+        aborts.push(rec.abort)
+      }
+    }
+    for (const abort of aborts) abort(reason)
   }
   const purgeRemovedServer = (oldServerId: string, permanent = true): void => {
     const drained = new Set<string>()
@@ -4674,9 +4691,6 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
     }
     clearServerSessionState(oldServerId)
-    if (lastFollowedSession?.kind === 'remote' && lastFollowedSession.serverId === oldServerId) {
-      lastFollowedSession = undefined
-    }
     catalogGenerations.set(oldServerId, (catalogGenerations.get(oldServerId) ?? 0) + 1)
     serverCatalogCaches.delete(oldServerId)
     bumpServerInvalidationEpoch(oldServerId)
@@ -4800,16 +4814,16 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           if (sid !== undefined) {
             clearServerSessionState(sid)
             bumpServerInvalidationEpoch(sid)
-            bumpServerFollowInvalidationEpoch(sid)
             historyCache?.deleteServer(sid)
             prewarmScheduler?.onServerRemoved(sid)
+            abortFollowsForPairingLoss(sid, state)
           }
           if (lastSingleServerId !== undefined && lastSingleServerId !== sid) {
             clearServerSessionState(lastSingleServerId)
             bumpServerInvalidationEpoch(lastSingleServerId)
-            bumpServerFollowInvalidationEpoch(lastSingleServerId)
             historyCache?.deleteServer(lastSingleServerId)
             prewarmScheduler?.onServerRemoved(lastSingleServerId)
+            abortFollowsForPairingLoss(lastSingleServerId, state)
           }
           lastSingleServerId = undefined
           return
@@ -4875,10 +4889,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           if (state === 'unpaired' || state === 'revoked') {
             catalogGenerations.set(serverId, (catalogGenerations.get(serverId) ?? 0) + 1)
             serverCatalogCaches.delete(serverId)
+            clearServerSessionState(serverId)
             bumpServerInvalidationEpoch(serverId)
-            bumpServerFollowInvalidationEpoch(serverId)
             historyCache?.deleteServer(serverId)
             prewarmScheduler?.onServerRemoved(serverId)
+            abortFollowsForPairingLoss(serverId, state)
             return
           }
           if (state === 'offline') {
@@ -5639,6 +5654,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     followPrimarySessionId?: string,
     followAttachedParentIds?: Set<string>,
     serverEpochAtStart = getServerFollowInvalidationEpoch(serverId),
+    externalSignal?: AbortSignal,
+    getStopReason?: () => FollowStopReason | undefined,
   ): AsyncGenerator<unknown> {
     let client = initialClient
     let first = true
@@ -5672,16 +5689,29 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
       return false
     }
+    const externalCallerAborted = (): boolean => externalSignal?.aborted === true
     const callerAborted = (): boolean => signal?.aborted === true
     const serverEpochInvalidated = (): boolean => getServerFollowInvalidationEpoch(serverId) !== serverEpochAtStart
     const purged = (): boolean =>
       serverEpochInvalidated() || isTargetPurgedSince(claimed, purgeSeqAtStart) || isObservedPurged()
+    const throwIfPairingLoss = (): void => {
+      if (externalCallerAborted() || purged()) return
+      const reason = getStopReason?.()
+      if (reason !== 'revoked' && reason !== 'unpaired') return
+      recordFailure(endpoint, reason)
+      const c = copy()
+      throw new CodedStreamError(reason, reason === 'revoked' ? c.revoked : c.unpaired)
+    }
     const addressParents = attachedParentIdsOfAddress(rawAddress)
     try {
       while (true) {
         try {
           for await (const frame of current) {
-            if (callerAborted() || purged() || (endpoint === 'session/follow' && isFrameHeaderPurged(frame, serverId, purgeSeqAtStart))) return
+            if (endpoint === 'session/follow' && isFrameHeaderPurged(frame, serverId, purgeSeqAtStart)) return
+            if (callerAborted() || purged()) {
+              throwIfPairingLoss()
+              return
+            }
             if (
               endpoint === 'session/follow' &&
               isPlainObject(frame) &&
@@ -5720,14 +5750,27 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             }
             yield rewriteFrame(endpoint, frame, serverId, remoteDefaultOf(serverId))
           }
+          throwIfPairingLoss()
           return
         } catch (error) {
           leaveFg?.()
           leaveFg = undefined
-          if (callerAborted() || purged()) return
+          if (externalCallerAborted() || purged()) return
+          if (error instanceof RelayError && (error.code === 'revoked' || error.code === 'unpaired')) {
+            recordFailure(endpoint, error.code)
+            throw new CodedStreamError(error.code, messageOf(error))
+          }
+          throwIfPairingLoss()
+          if (callerAborted()) return
           const decision = await handleStreamError(endpoint, error, client, serverId, claimed, signal, first, reopenDelayMs, purgeSeqAtStart, hasCallerSignal)
-          if (decision.action === 'hold-return') return
-          if (callerAborted() || purged()) return
+          if (decision.action === 'hold-return') {
+            throwIfPairingLoss()
+            return
+          }
+          if (callerAborted() || purged()) {
+            throwIfPairingLoss()
+            return
+          }
           if (!first && !SESSION_STREAM_REOPEN_ENDPOINTS.has(endpoint)) return
           client = decision.client
           reopenDelayMs = decision.nextDelayMs
@@ -5755,6 +5798,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     followPrimarySessionId?: string,
     followAttachedParentIds?: Set<string>,
     serverEpochAtStart = getServerFollowInvalidationEpoch(serverId),
+    externalSignal?: AbortSignal,
+    getStopReason?: () => FollowStopReason | undefined,
   ): AsyncGenerator<unknown> {
     if (historyCache === undefined) return
     const wantsAssistantStream = isPlainObject(clone) && isPlainObject(clone.request) && clone.request.assistantStream === true
@@ -5785,13 +5830,21 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       return false
     }
     const addressParents = attachedParentIdsOfAddress(rawAddress)
+    const externalCallerAborted = (): boolean => externalSignal?.aborted === true
     const callerAborted = (): boolean => signal?.aborted === true
     const serverEpochInvalidated = (): boolean => getServerFollowInvalidationEpoch(serverId) !== serverEpochAtStart
+    const purgedWithoutExternalAbort = (): boolean =>
+      serverEpochInvalidated() || isTargetPurgedSince(claimed, purgeSeqAtStart) || isObservedPurged()
     const isStoppedOrPurged = (): boolean =>
-      callerAborted() ||
-      serverEpochInvalidated() ||
-      isTargetPurgedSince(claimed, purgeSeqAtStart) ||
-      isObservedPurged()
+      callerAborted() || purgedWithoutExternalAbort()
+    const throwIfPairingLoss = (): void => {
+      if (externalCallerAborted() || purgedWithoutExternalAbort()) return
+      const reason = getStopReason?.()
+      if (reason !== 'revoked' && reason !== 'unpaired') return
+      recordFailure('session/follow', reason)
+      const c = copy()
+      throw new CodedStreamError(reason, reason === 'revoked' ? c.revoked : c.unpaired)
+    }
 
     const consumeTail = async function* (
       iter: AsyncIterator<unknown>,
@@ -5803,12 +5856,17 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         while (true) {
           if (isStoppedOrPurged()) {
             onAbortCleanup()
+            throwIfPairingLoss()
             return
           }
           const step = await iter.next()
-          if (step.done) return
+          if (step.done) {
+            throwIfPairingLoss()
+            return
+          }
           if (isStoppedOrPurged()) {
             onAbortCleanup()
+            throwIfPairingLoss()
             return
           }
           const frame = step.value
@@ -5819,9 +5877,19 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         }
       } catch (error) {
         onAbortCleanup()
-        if (isStoppedOrPurged()) return
+        if (externalCallerAborted() || purgedWithoutExternalAbort()) return
+        if (error instanceof RelayError && (error.code === 'revoked' || error.code === 'unpaired')) {
+          recordFailure('session/follow', error.code)
+          throw new CodedStreamError(error.code, messageOf(error))
+        }
+        throwIfPairingLoss()
+        if (callerAborted()) return
         const decision = await handleStreamError('session/follow', error, activeClient, serverId, claimed, signal, false, REMOTE_REOPEN_FIRST_MS, purgeSeqAtStart, hasCallerSignal)
-        if (decision.action === 'hold-return') return
+        if (decision.action === 'hold-return') {
+          throwIfPairingLoss()
+          return
+        }
+        throwIfPairingLoss()
         return
       }
     }
@@ -5833,6 +5901,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
       if (isStoppedOrPurged()) {
         abortParked()
+        throwIfPairingLoss()
         return
       }
       const leaveFg = enterForeground(serverId)
@@ -5844,9 +5913,15 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         }
       }
       const rawSnap = isPlainObject(handoffInitial.snapshot) ? handoffInitial.snapshot : { type: 'snapshot', cursor: 0, records: [] }
-      if (isStoppedOrPurged() || isFrameHeaderPurged(rawSnap, serverId, purgeSeqAtStart)) {
+      if (isFrameHeaderPurged(rawSnap, serverId, purgeSeqAtStart)) {
         releaseFg()
         abortParked()
+        return
+      }
+      if (isStoppedOrPurged()) {
+        releaseFg()
+        abortParked()
+        throwIfPairingLoss()
         return
       }
       observeHeader(rawSnap.header)
@@ -5862,9 +5937,15 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           mergeParentIds(attachedParentIdsOfHeader(snapToYield.header), addressParents),
         )
       }
-      if (isStoppedOrPurged() || isFrameHeaderPurged(snapToYield, serverId, purgeSeqAtStart)) {
+      if (isFrameHeaderPurged(snapToYield, serverId, purgeSeqAtStart)) {
         releaseFg()
         abortParked()
+        return
+      }
+      if (isStoppedOrPurged()) {
+        releaseFg()
+        abortParked()
+        throwIfPairingLoss()
         return
       }
       signal?.addEventListener('abort', abortParked, { once: true })
@@ -5876,7 +5957,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           : 0
         const upstreamRev = typeof handoffInitial.upstreamRevision === 'number' ? handoffInitial.upstreamRevision : yieldedRev
         const revOffset = yieldedRev - upstreamRev
-        if (isStoppedOrPurged()) return
+        if (isStoppedOrPurged()) {
+          throwIfPairingLoss()
+          return
+        }
         const iter = handoffInitial.upstreamIterator
         if (iter !== undefined) {
           yield* consumeTail(iter as AsyncIterator<unknown>, revOffset, initialClient, abortParked)
@@ -5889,7 +5973,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       return
     }
 
-    if (cachedInitial === undefined || isStoppedOrPurged() || isFrameHeaderPurged(cachedInitial.snapshot, serverId, purgeSeqAtStart)) return
+    if (cachedInitial === undefined || isFrameHeaderPurged(cachedInitial.snapshot, serverId, purgeSeqAtStart)) return
+    if (isStoppedOrPurged()) {
+      throwIfPairingLoss()
+      return
+    }
     const cachedSnapYield = prepareSnapshotForYield(cachedInitial.snapshot, wantsAssistantStream)
     clearClosed(claimed)
     if (isPlainObject(cachedSnapYield.header)) {
@@ -5934,9 +6022,16 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       let pendingFirstStep: Promise<IteratorResult<unknown>> | undefined = isStoppedOrPurged() ? undefined : kickOffBg()
       pendingFirstStep?.catch(() => {})
 
-      if (isStoppedOrPurged() || isFrameHeaderPurged(cachedSnapYield, serverId, purgeSeqAtStart)) return
+      if (isFrameHeaderPurged(cachedSnapYield, serverId, purgeSeqAtStart)) return
+      if (isStoppedOrPurged()) {
+        throwIfPairingLoss()
+        return
+      }
       yield rewriteFrame('session/follow', cachedSnapYield, serverId, remoteDefaultOf(serverId))
-      if (isStoppedOrPurged()) return
+      if (isStoppedOrPurged()) {
+        throwIfPairingLoss()
+        return
+      }
 
       while (true) {
         let bgFirstReceived = false
@@ -5948,7 +6043,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           leaveFg?.()
           leaveFg = undefined
 
-          if (isStoppedOrPurged() || firstStep.done || iter === undefined) return
+          if (isStoppedOrPurged() || firstStep.done || iter === undefined) {
+            throwIfPairingLoss()
+            return
+          }
           const activeIter = iter
           const firstFrame = firstStep.value
           if (isFrameHeaderPurged(firstFrame, serverId, purgeSeqAtStart)) return
@@ -5958,7 +6056,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             isPlainObject(firstFrame.header)
           ) {
             observeHeader(firstFrame.header)
-            if (isStoppedOrPurged()) return
+            if (isStoppedOrPurged()) {
+              throwIfPairingLoss()
+              return
+            }
           }
           if (!isPlainObject(firstFrame) || (firstFrame.type !== 'snapshot' && firstFrame.type !== 'snapshot-sync')) {
             yield rewriteFrame('session/follow', firstFrame, serverId, remoteDefaultOf(serverId))
@@ -6007,7 +6108,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               deltaRecords = extractContiguousDelta(firstFrame.records, cachedInitial.cursor, remoteCursor)
             }
             if (deltaRecords !== undefined) {
-              if (isStoppedOrPurged() || isFrameHeaderPurged(firstFrame, serverId, purgeSeqAtStart)) return
+              if (isFrameHeaderPurged(firstFrame, serverId, purgeSeqAtStart)) return
+              if (isStoppedOrPurged()) {
+                throwIfPairingLoss()
+                return
+              }
               const merged = historyCache.applyDelta(serverId, rawAddress, {
                 baseCursor: cachedInitial.cursor,
                 cursor: remoteCursor,
@@ -6018,10 +6123,16 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               })
               if (merged !== undefined) {
                 for (const ev of deltaRecords) {
-                  if (isStoppedOrPurged()) return
+                  if (isStoppedOrPurged()) {
+                    throwIfPairingLoss()
+                    return
+                  }
                   yield rewriteFrame('session/follow', ev, serverId, remoteDefaultOf(serverId))
                 }
-                if (isStoppedOrPurged()) return
+                if (isStoppedOrPurged()) {
+                  throwIfPairingLoss()
+                  return
+                }
                 yield* consumeTail(activeIter, revOffset, client, () => upstreamAbort.abort())
                 return
               }
@@ -6062,7 +6173,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             }
           }
 
-          if (freshSnapshot === undefined || isStoppedOrPurged() || isFrameHeaderPurged(freshSnapshot, serverId, purgeSeqAtStart)) {
+          if (freshSnapshot === undefined || isFrameHeaderPurged(freshSnapshot, serverId, purgeSeqAtStart)) {
+            return
+          }
+          if (isStoppedOrPurged()) {
+            throwIfPairingLoss()
             return
           }
           if (!freshFromDelta) {
@@ -6083,10 +6198,22 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         } catch (error) {
           leaveFg?.()
           leaveFg = undefined
-          if (isStoppedOrPurged()) return
+          if (externalCallerAborted() || purgedWithoutExternalAbort()) return
+          if (error instanceof RelayError && (error.code === 'revoked' || error.code === 'unpaired')) {
+            recordFailure('session/follow', error.code)
+            throw new CodedStreamError(error.code, messageOf(error))
+          }
+          throwIfPairingLoss()
+          if (callerAborted()) return
           const decision = await handleStreamError('session/follow', error, client, serverId, claimed, signal, false, reopenDelayMs, purgeSeqAtStart, hasCallerSignal)
-          if (decision.action === 'hold-return') return
-          if (isStoppedOrPurged()) return
+          if (decision.action === 'hold-return') {
+            throwIfPairingLoss()
+            return
+          }
+          if (isStoppedOrPurged()) {
+            throwIfPairingLoss()
+            return
+          }
           if (bgFirstReceived) return
           client = decision.client
           reopenDelayMs = decision.nextDelayMs
@@ -6950,7 +7077,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           offlineAddress = undefined
         }
         const offlinePurgeSeq = currentPurgeSeq()
-        const offlineServerEpoch = getServerInvalidationEpoch(offlineFollowServerId)
+        const offlineServerEpoch = getServerFollowInvalidationEpoch(offlineFollowServerId)
         const normalizedOfflineAddress = offlineAddress !== undefined ? normalizeSessionAddress(offlineAddress) : undefined
         const offlineTargetIds =
           normalizedOfflineAddress !== undefined
@@ -6980,7 +7107,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             }
           }
           if (
-            getServerInvalidationEpoch(offlineFollowServerId) === offlineServerEpoch &&
+            getServerFollowInvalidationEpoch(offlineFollowServerId) === offlineServerEpoch &&
             !isTargetPurgedSince(offlineTargetIds, offlinePurgeSeq) &&
             !isFrameHeaderPurged(cachedSnapYield, offlineFollowServerId, offlinePurgeSeq)
           ) {
@@ -7003,7 +7130,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               )
             }
           }
+          let offlineStopReason: FollowStopReason | undefined
           const linkedAbort = createLinkedAbort(signal)
+          const abortOfflineFollow = (reason: FollowStopReason = 'removed'): void => {
+            offlineStopReason ??= reason
+            linkedAbort.abort()
+          }
           rememberVirtualSessionId(toVirtual(claimed.serverId, claimed.id))
           lastFollowedSession = {
             kind: 'remote',
@@ -7016,18 +7148,25 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             serverId: claimed.serverId,
             sessionId: claimed.id,
             attachedParentIds: offlineAttachedParentIds,
-            abort: linkedAbort.abort,
+            abort: abortOfflineFollow,
           })
           return (async function* () {
             try {
-              if (
-                linkedAbort.signal.aborted ||
-                getServerInvalidationEpoch(offlineFollowServerId) !== offlineServerEpoch ||
+              const isOfflinePurged = (): boolean =>
+                getServerFollowInvalidationEpoch(offlineFollowServerId) !== offlineServerEpoch ||
                 isTargetPurgedSince(offlineTargetIds, offlinePurgeSeq) ||
                 isPurgedSince(offlineFollowServerId, offlinePrimarySessionId, offlinePurgeSeq) ||
-                [...offlineAttachedParentIds].some((id) => isPurgedSince(offlineFollowServerId, id, offlinePurgeSeq)) ||
-                isFrameHeaderPurged(cachedSnapYield, offlineFollowServerId, offlinePurgeSeq)
-              ) {
+                [...offlineAttachedParentIds].some((id) => isPurgedSince(offlineFollowServerId, id, offlinePurgeSeq))
+              const throwOfflinePairingLoss = (): void => {
+                if (signal?.aborted === true || isOfflinePurged()) return
+                if (offlineStopReason !== 'revoked' && offlineStopReason !== 'unpaired') return
+                recordFailure(endpoint, offlineStopReason)
+                const c = copy()
+                throw new CodedStreamError(offlineStopReason, offlineStopReason === 'revoked' ? c.revoked : c.unpaired)
+              }
+              if (isOfflinePurged() || isFrameHeaderPurged(cachedSnapYield, offlineFollowServerId, offlinePurgeSeq)) return
+              if (linkedAbort.signal.aborted) {
+                throwOfflinePairingLoss()
                 return
               }
               yield rewriteFrame('session/follow', cachedSnapYield, offlineFollowServerId, remoteDefaultOf(offlineFollowServerId))
@@ -7048,7 +7187,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                   serve = await waitForOnline(currentClient, linkedAbort.signal, offlineFollowServerId)
                 }
               }
-              if (serve === 'aborted') return
+              if (serve === 'aborted') {
+                throwOfflinePairingLoss()
+                return
+              }
               if (serve !== 'online') {
                 recordFailure(endpoint, serve)
                 const c = copy()
@@ -7080,7 +7222,13 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const hasCallerSignal = signal !== undefined
     const followPurgeSeq = isSessionFollow ? currentPurgeSeq() : undefined
     const followServerEpoch = getServerFollowInvalidationEpoch(serverId)
+    let followStopReason: FollowStopReason | undefined
     const followAbort = isSessionFollow ? createLinkedAbort(signal) : undefined
+    const abortFollow = (reason: FollowStopReason = 'removed'): void => {
+      followStopReason ??= reason
+      followAbort!.abort()
+    }
+    const getFollowStopReason = isSessionFollow ? (): FollowStopReason | undefined => followStopReason : undefined
     const streamSignal = followAbort?.signal ?? signal
     let upstream: AsyncIterable<unknown>
     let clone: unknown
@@ -7138,6 +7286,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             followPrimarySessionId,
             followAttachedParentIds,
             followServerEpoch,
+            signal,
+            getFollowStopReason,
           )
         } else {
           upstream = client.openStream(namespace, method, clone, streamSignal)
@@ -7155,6 +7305,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             followPrimarySessionId,
             followAttachedParentIds,
             followServerEpoch,
+            signal,
+            getFollowStopReason,
           )
         }
       } else {
@@ -7184,6 +7336,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           followPrimarySessionId,
           followAttachedParentIds,
           followServerEpoch,
+          signal,
+          getFollowStopReason,
         )
       }
     } catch (error) {
@@ -7210,7 +7364,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         serverId: claimedServerId,
         sessionId: claimedId,
         attachedParentIds,
-        abort: followAbort!.abort,
+        abort: abortFollow,
       })
       return (async function* () {
         try {
