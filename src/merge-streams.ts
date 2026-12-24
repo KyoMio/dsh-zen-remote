@@ -87,7 +87,7 @@ export interface WorkspaceMergerOptions extends MergerIdentity {
   now?: () => number
   lang?: MergerLang | (() => MergerLang) | undefined
   onKnownSessions?: (ids: ReadonlySet<string>) => void
-  onWorkspaceRemoved?: (rawWorkspaceId: string, rawSessionIds: readonly string[]) => void
+  onWorkspaceRemoved?: (rawWorkspaceId: string, rawSessionIds: readonly string[]) => readonly string[] | void
 }
 
 export interface WorkspaceMergerParts {
@@ -662,32 +662,40 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
               for (const sid of list) allDroppedOrphans.add(sid)
             }
           }
-          const forgot = forgetWorkspaces(removedIds)
+          for (const [droppedId, orphans] of droppedOrphansByWorkspace) {
+            const expanded = options.onWorkspaceRemoved?.(droppedId, orphans)
+            if (Array.isArray(expanded)) {
+              for (const sid of expanded) allDroppedOrphans.add(sid)
+            }
+          }
+          let forgot = forgetWorkspaces(removedIds)
+          for (const sid of allDroppedOrphans) {
+            if (sessionHome.delete(sid)) forgot = true
+            closedAt.delete(sid)
+            hiddenSessions.delete(sid)
+          }
           if (learned || forgot) reportKnownSessions()
-          for (const sid of allDroppedOrphans) hiddenSessions.delete(sid)
+          const filteredArchived =
+            allDroppedOrphans.size > 0 ? nextArchived.filter((sid) => !allDroppedOrphans.has(sid)) : nextArchived
+          const filteredPinned =
+            allDroppedOrphans.size > 0 ? nextPinned.filter((sid) => !allDroppedOrphans.has(sid)) : nextPinned
           // Never a second baseline: the UI has either seen local data (which
           // it must keep) or nothing (cache only).
           if (!localSeen) {
             remote = next
             remoteEnvironments = nextEnvironments
-            remoteArchived = nextArchived
-            remotePinned = nextPinned
-            for (const [droppedId, orphans] of droppedOrphansByWorkspace) {
-              options.onWorkspaceRemoved?.(droppedId, orphans)
-            }
+            remoteArchived = filteredArchived
+            remotePinned = filteredPinned
             return []
           }
           const out: unknown[] = []
           const prev = remote
           remote = next
           remoteEnvironments = nextEnvironments
-          remoteArchived = nextArchived
-          remotePinned = nextPinned
+          remoteArchived = filteredArchived
+          remotePinned = filteredPinned
           for (const [id, record] of next) noteClosedTransitions(prev.get(id), record)
           syncHiddenSessions()
-          for (const [droppedId, orphans] of droppedOrphansByWorkspace) {
-            options.onWorkspaceRemoved?.(droppedId, orphans)
-          }
           for (const [, record] of next) {
             const forwarded = forwardVisible(record)
             if (forwarded !== undefined) out.push({ type: 'upsert', workspace: forwarded })
@@ -757,27 +765,36 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
             }
           }
           const removedRawSessionIds = [...removedSessionSet]
-          if (forgetWorkspaces(new Set([id]))) reportKnownSessions()
+          const expanded = options.onWorkspaceRemoved?.(id, removedRawSessionIds)
+          const effectiveRemovedSet = new Set<string>(removedSessionSet)
+          if (Array.isArray(expanded)) {
+            for (const sid of expanded) effectiveRemovedSet.add(sid)
+          }
+          let forgot = forgetWorkspaces(new Set([id]))
+          for (const sid of effectiveRemovedSet) {
+            if (sessionHome.delete(sid)) forgot = true
+            closedAt.delete(sid)
+          }
+          if (forgot) reportKnownSessions()
           let archivedChanged = false
           let pinnedChanged = false
-          if (removedSessionSet.size > 0) {
-            const nextArchived = remoteArchived.filter((sid) => !removedSessionSet.has(sid))
+          if (effectiveRemovedSet.size > 0) {
+            const nextArchived = remoteArchived.filter((sid) => !effectiveRemovedSet.has(sid))
             if (nextArchived.length !== remoteArchived.length) {
               remoteArchived = nextArchived
               archivedChanged = true
             }
-            const nextPinned = remotePinned.filter((sid) => !removedSessionSet.has(sid))
+            const nextPinned = remotePinned.filter((sid) => !effectiveRemovedSet.has(sid))
             if (nextPinned.length !== remotePinned.length) {
               remotePinned = nextPinned
               pinnedChanged = true
             }
-            for (const sid of removedSessionSet) {
+            for (const sid of effectiveRemovedSet) {
               if (hiddenSessions.delete(sid)) archivedChanged = true
             }
           }
           const hiddenSync = syncHiddenSessions()
           if (hiddenSync.hidden.length > 0 || hiddenSync.revealed.length > 0) archivedChanged = true
-          options.onWorkspaceRemoved?.(id, removedRawSessionIds)
           if (!localSeen) return []
           // T56: a workspace the UI was never shown must not receive a
           // remove — the model would blacklist the id against any future
