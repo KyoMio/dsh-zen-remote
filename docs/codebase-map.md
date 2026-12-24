@@ -61,7 +61,8 @@
 | `src/official-pairing-origin.ts` | 官方配对源解析（`ZR_OFFICIAL_PAIRING_ORIGIN` 覆写，`none`/`off` 关闭）；公开仓文档不展开默认值 |
 | `src/owner-peer.ts` | DSH 0.2.1-alpha.3 起为插件自身网关调用解析 owner Peer（缓存 `createPeer`，回退 `browserPeer`） |
 | `src/plain-object.ts` | host 侧 `isPlainObject` 唯一实现；`isRecord` 只是调用方别名，其他模块不得重复定义（护栏 ⑭） |
-| `src/chunked-byte-queue.ts` | 插件 WebSocket 隧道共享分块字节队列：`ChunkedByteQueue` 维护队头游标与阈值压缩，支持零拷贝单块切片、跨块 `peekHeader`/`indexOf` 与按需线性拼接 |
+| `src/chunked-byte-queue.ts` | 共享分块字节队列：`ChunkedByteQueue` 维护队头游标与阈值压缩，支持零拷贝单块切片、跨块 `peekHeader`/`indexOf` 与按需线性拼接 |
+| `src/rfc6455-frame-parser.ts` | 零依赖共享流式 RFC 6455 帧解析器：基于 `ChunkedByteQueue` 仅窥探 2/4/10 字节帧头并在声明长度超限时立即拒绝，支持按调用方配置上限、`includeRaw` 与 `copyPayload`，供 `src/hosted-pwa/direct-bridge.ts`、`src/peer/ws-client.ts` 与 `src/plugin-tunnel.ts` 共用 |
 | `src/plugin-tunnel.ts` | 插件桥升级请求隧道转发：复用校验链、路由定位与方法校验，并经 `ChunkedByteQueue` 流式解析 RFC 6455 帧与泵送下游背压队列 |
 | `src/preview-cache.ts` | 条件 `v1/invoke` 二进制预览的纯内存 LRU：字节/条目上限、克隆隔离、禁用原型污染键 |
 | `src/upstream-token.ts` | 上游浏览器认证 token URL 解析：兼容 DSH 移除 `authenticatedUrl` 后的 `webserver/entry-url` 事件 |
