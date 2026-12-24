@@ -4329,6 +4329,38 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     return false
   }
   const MAX_REMOTE_SESSION_CWDS = 200
+  const attachedChildrenByParent = new Map<string, Set<string>>()
+  const recordAttachedParents = (serverId: string, childRawId: unknown, parents: readonly string[] | undefined): void => {
+    if (serverId === '' || typeof childRawId !== 'string' || childRawId === '' || parents === undefined || parents.length === 0) {
+      return
+    }
+    const validParents: string[] = []
+    for (const parentId of parents) {
+      if (typeof parentId !== 'string' || parentId === '' || parentId === childRawId) continue
+      if (!validParents.includes(parentId)) validParents.push(parentId)
+    }
+    if (validParents.length === 0) return
+    for (const parentId of validParents) {
+      const key = `${serverId}\0${parentId}`
+      let children = attachedChildrenByParent.get(key)
+      if (children === undefined) {
+        children = new Set<string>()
+        attachedChildrenByParent.set(key, children)
+      }
+      children.add(childRawId)
+    }
+    const existingKey = toVirtual(serverId, childRawId)
+    const existing = remoteSessionCwds.get(existingKey)
+    if (existing !== undefined) {
+      const mergedParents = mergeParentIds(existing.attachedParentIds, validParents)
+      if (mergedParents !== undefined && mergedParents.length !== (existing.attachedParentIds?.length ?? 0)) {
+        remoteSessionCwds.set(existingKey, {
+          ...existing,
+          attachedParentIds: mergedParents,
+        })
+      }
+    }
+  }
   const recordRemoteSessionCwd = (
     serverId: string,
     rawSessionId: unknown,
@@ -4336,6 +4368,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     attachedParentIds?: readonly string[],
   ): void => {
     if (typeof rawSessionId !== 'string' || rawSessionId === '') return
+    if (attachedParentIds !== undefined && attachedParentIds.length > 0) {
+      recordAttachedParents(serverId, rawSessionId, attachedParentIds)
+    }
     if (typeof cwd !== 'string' || cwd === '') return
     const key = toVirtual(serverId, rawSessionId)
     const prev = remoteSessionCwds.get(key)
@@ -4535,6 +4570,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     for (const key of [...sessionPurgedAtSeq.keys()]) {
       if (key.startsWith(prefix)) sessionPurgedAtSeq.delete(key)
     }
+    for (const key of [...attachedChildrenByParent.keys()]) {
+      if (key.startsWith(prefix)) attachedChildrenByParent.delete(key)
+    }
     if (lastFollowedSession?.kind === 'remote' && lastFollowedSession.serverId === oldServerId) {
       lastFollowedSession = undefined
     }
@@ -4554,22 +4592,48 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
     if (rawSet.size === 0) return
     const allPurgedRawIds = new Set<string>(rawSet)
+    const serverPrefix = `${serverId}\0`
+    const queue = [...rawSet]
+    while (queue.length > 0) {
+      const current = queue.pop()!
+      const directChildren = attachedChildrenByParent.get(`${serverPrefix}${current}`)
+      if (directChildren !== undefined) {
+        for (const childId of directChildren) {
+          if (!allPurgedRawIds.has(childId)) {
+            allPurgedRawIds.add(childId)
+            queue.push(childId)
+          }
+        }
+      }
+      for (const [, rec] of remoteSessionCwds) {
+        if (rec.serverId !== serverId || rec.attachedParentIds === undefined) continue
+        if (rec.attachedParentIds.includes(current) && !allPurgedRawIds.has(rec.sessionId)) {
+          allPurgedRawIds.add(rec.sessionId)
+          queue.push(rec.sessionId)
+        }
+      }
+      for (const [, rec] of activeRemoteFollows) {
+        if (rec.serverId !== serverId) continue
+        if (rec.sessionIds.has(current)) {
+          for (const id of rec.sessionIds) {
+            if (!allPurgedRawIds.has(id)) {
+              allPurgedRawIds.add(id)
+              queue.push(id)
+            }
+          }
+        }
+      }
+    }
+    for (const rawId of allPurgedRawIds) {
+      attachedChildrenByParent.delete(`${serverPrefix}${rawId}`)
+    }
+    for (const [key, children] of [...attachedChildrenByParent]) {
+      if (!key.startsWith(serverPrefix)) continue
+      for (const rawId of allPurgedRawIds) children.delete(rawId)
+      if (children.size === 0) attachedChildrenByParent.delete(key)
+    }
     const matchedFollows: Array<{ token: symbol; abort: () => void }> = []
     for (const [token, rec] of [...activeRemoteFollows]) {
-      if (rec.serverId === serverId && hasSessionIntersection(rec.sessionIds, rawSet)) {
-        matchedFollows.push({ token, abort: rec.abort })
-        for (const sid of rec.sessionIds) allPurgedRawIds.add(sid)
-      }
-    }
-    for (const rec of remoteSessionCwds.values()) {
-      if (rec.serverId !== serverId || rec.attachedParentIds === undefined) continue
-      if (rec.attachedParentIds.some((parentId) => rawSet.has(parentId))) {
-        allPurgedRawIds.add(rec.sessionId)
-      }
-    }
-    const matchedTokens = new Set(matchedFollows.map((entry) => entry.token))
-    for (const [token, rec] of [...activeRemoteFollows]) {
-      if (matchedTokens.has(token)) continue
       if (rec.serverId === serverId && hasSessionIntersection(rec.sessionIds, allPurgedRawIds)) {
         matchedFollows.push({ token, abort: rec.abort })
       }
@@ -5474,8 +5538,13 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const observedIds = followSessionIds ?? new Set(claimed.filter((parts) => parts.serverId === serverId).map((parts) => parts.id))
     const observeHeader = (header: unknown): void => {
       if (!isPlainObject(header)) return
-      if (typeof header.id === 'string' && header.id !== '') observedIds.add(header.id)
-      for (const parentId of attachedParentIdsOfHeader(header)) observedIds.add(parentId)
+      const headerId = typeof header.id === 'string' && header.id !== '' ? header.id : undefined
+      if (headerId !== undefined) observedIds.add(headerId)
+      const parents = attachedParentIdsOfHeader(header)
+      for (const parentId of parents) observedIds.add(parentId)
+      if (headerId !== undefined && parents.length > 0) {
+        recordAttachedParents(serverId, headerId, parents)
+      }
     }
     const isObservedPurged = (): boolean => {
       if (purgeSeqAtStart === undefined) return false
@@ -5569,8 +5638,13 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const observedIds = followSessionIds ?? new Set(claimed.filter((parts) => parts.serverId === serverId).map((parts) => parts.id))
     const observeHeader = (header: unknown): void => {
       if (!isPlainObject(header)) return
-      if (typeof header.id === 'string' && header.id !== '') observedIds.add(header.id)
-      for (const parentId of attachedParentIdsOfHeader(header)) observedIds.add(parentId)
+      const headerId = typeof header.id === 'string' && header.id !== '' ? header.id : undefined
+      if (headerId !== undefined) observedIds.add(headerId)
+      const parents = attachedParentIdsOfHeader(header)
+      for (const parentId of parents) observedIds.add(parentId)
+      if (headerId !== undefined && parents.length > 0) {
+        recordAttachedParents(serverId, headerId, parents)
+      }
     }
     const isObservedPurged = (): boolean => {
       if (purgeSeqAtStart === undefined) return false
@@ -6738,13 +6812,14 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           offlineAddress = undefined
         }
         const offlinePurgeSeq = currentPurgeSeq()
+        const normalizedOfflineAddress = offlineAddress !== undefined ? normalizeSessionAddress(offlineAddress) : undefined
         const offlineTargetIds =
-          offlineAddress !== undefined && normalizeSessionAddress(offlineAddress) !== undefined
+          normalizedOfflineAddress !== undefined
             ? mergeUniqueParts([virtuals, sessionPartsOfAddress(offlineFollowServerId, offlineAddress)])
             : virtuals
         const cached =
-          offlineAddress !== undefined && normalizeSessionAddress(offlineAddress) !== undefined
-            ? historyCache.getSnapshot(offlineFollowServerId, offlineAddress, { promoteToVisited: true })
+          normalizedOfflineAddress !== undefined
+            ? historyCache.getSnapshot(offlineFollowServerId, offlineAddress!, { promoteToVisited: true })
             : undefined
         if (cached !== undefined) {
           releaseUplink(uplink)
@@ -6757,6 +6832,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           )
           if (!isTargetPurgedSince(offlineTargetIds, offlinePurgeSeq) && !isFrameHeaderPurged(cachedSnapYield, offlineFollowServerId, offlinePurgeSeq)) {
             clearClosed(offlineTargetIds)
+            if (
+              normalizedOfflineAddress?.parentSessionId !== undefined &&
+              normalizedOfflineAddress.parentSessionId !== normalizedOfflineAddress.sessionId
+            ) {
+              recordAttachedParents(offlineFollowServerId, normalizedOfflineAddress.sessionId, [normalizedOfflineAddress.parentSessionId])
+            }
             if (isPlainObject(cachedSnapYield.header)) {
               for (const parentId of attachedParentIdsOfHeader(cachedSnapYield.header)) offlineSessionIds.add(parentId)
               recordRemoteSessionCwd(
@@ -6848,6 +6929,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     let held: AsyncGenerator<unknown>
     let followTargetIds = virtuals
     let followSessionIds: Set<string> | undefined
+    let normalizedFollowAddress: ReturnType<typeof normalizeSessionAddress>
     try {
       clone = structuredClone(args)
       const fields = allClientFields(endpoint)
@@ -6857,8 +6939,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         isSessionFollow && isPlainObject(clone) && isPlainObject(clone.request)
           ? (clone.request.address as SessionAddressInput | undefined)
           : undefined
-      const followAddressValid = rawFollowAddress !== undefined && normalizeSessionAddress(rawFollowAddress) !== undefined
-      if (isSessionFollow && followAddressValid) {
+      normalizedFollowAddress = isSessionFollow && rawFollowAddress !== undefined ? normalizeSessionAddress(rawFollowAddress) : undefined
+      const followAddressValid = normalizedFollowAddress !== undefined
+      if (isSessionFollow && rawFollowAddress !== undefined && followAddressValid) {
         followTargetIds = mergeUniqueParts([virtuals, sessionPartsOfAddress(serverId, rawFollowAddress)])
       }
       if (isSessionFollow && followTargetIds.length > 0) {
@@ -6868,7 +6951,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         )
       }
 
-      if (isSessionFollow && historyCache !== undefined && followAddressValid) {
+      if (isSessionFollow && historyCache !== undefined && rawFollowAddress !== undefined && followAddressValid) {
         const handoff = historyCache.takeHandoff(serverId, rawFollowAddress)
         const cached = handoff === undefined ? historyCache.getSnapshot(serverId, rawFollowAddress, { promoteToVisited: true }) : undefined
         if (handoff !== undefined || cached !== undefined) {
@@ -6925,6 +7008,13 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     if (isSessionFollow) {
       const claimed = followTargetIds[0]
       const sessionIds = followSessionIds ?? new Set<string>()
+      if (
+        normalizedFollowAddress?.parentSessionId !== undefined &&
+        normalizedFollowAddress.parentSessionId !== normalizedFollowAddress.sessionId &&
+        !isTargetPurgedSince(followTargetIds, followPurgeSeq)
+      ) {
+        recordAttachedParents(serverId, normalizedFollowAddress.sessionId, [normalizedFollowAddress.parentSessionId])
+      }
       rememberVirtualSessionId(toVirtual(claimed.serverId, claimed.id))
       lastFollowedSession = { kind: 'remote', serverId: claimed.serverId, sessionId: claimed.id, sessionIds }
       const token = Symbol()
@@ -6958,6 +7048,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       installed = false
       offRememberSummary()
       remoteSessionCwds.clear()
+      attachedChildrenByParent.clear()
       knownVirtualSessionsByServer.clear()
       eventRemovalSinks.clear()
       workspaceSessionRemovalSinks.clear()

@@ -2661,3 +2661,256 @@ test('MF-fix-4: pool runStatusSync drains queued statusPending sync after discar
     'stale running: true status must be discarded',
   )
 })
+
+test('MF-R1: delta-learned attached parent link persists after follow ends and purges child cwd and historyCache on parent delete', async (t) => {
+  const { installIntercept } = await loadIntercept()
+  const { createSessionHistoryCache } = await loadHistoryCache()
+  const { toVirtual } = await loadVirtualId()
+
+  for (const mode of ['single-relay', 'pool']) {
+    const localWs = makeAsyncQueue()
+    const remoteWs = makeAsyncQueue()
+    const followSide = makeAsyncQueue()
+    const rawGateway = {
+      async openWireStream(endpoint) {
+        if (endpoint === 'workspace/follow') return localWs.iterable
+        return makeAsyncQueue().iterable
+      },
+      async dispatchRpc() {
+        return { ok: true, value: undefined }
+      },
+    }
+    const client = fakeRelay({
+      state: 'online',
+      handshakeInfo: { relayProtocol: 1, serverId: SRV_A, serverName: 'A', dshVersion: '0.4.0-alpha.1', fingerprints: {} },
+      openStream(namespace, method, args) {
+        if (namespace === 'workspace' && method === 'follow') return remoteWs.iterable
+        if (namespace === 'session' && method === 'follow' && args?.request?.address?.sessionId === 'side1') {
+          return followSide.iterable
+        }
+        return makeAsyncQueue().iterable
+      },
+    })
+    const historyCache = createSessionHistoryCache()
+    historyCache.putSnapshot(SRV_A, 'side1', {
+      type: 'snapshot',
+      header: { id: 'side1', cwd: '/repo/w1' },
+      cursor: 1,
+      records: [{ type: 'event', event: { seq: 1, kind: 'user', text: 'hi' } }],
+      hasMore: false,
+      projections: {},
+    }, 'visited')
+
+    const handle = installIntercept(
+      mode === 'pool'
+        ? {
+            raw: rawGateway,
+            pool: fakePool([{ entryId: 'e1', serverId: SRV_A, serverName: 'A', serverUrl: 'http://10.0.0.1:3080', client }]),
+            historyCache,
+            prewarm: false,
+          }
+        : { raw: rawGateway, relay: client, getServerId: () => SRV_A, historyCache, prewarm: false },
+    )
+    t.after(() => {
+      localWs.end(); remoteWs.end(); followSide.end(); handle.uninstall()
+    })
+
+    const wsFrames = []
+    drainStream((await rawGateway.openWireStream('workspace/follow', { args: {} }))[Symbol.asyncIterator](), wsFrames)
+    localWs.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+    remoteWs.push({
+      type: 'baseline',
+      value: { items: [{ workspaceId: 'w1', title: 'W1', sessionIds: ['p'] }], archivedSessionIds: [], pinnedSessionIds: [] },
+    })
+    await waitFor(() => wsFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === toVirtual(SRV_A, 'w1')), `${mode} w1 upsert`)
+
+    const followIter = (await rawGateway.openWireStream('session/follow', {
+      args: { request: { address: { kind: 'session', sessionId: toVirtual(SRV_A, 'side1') } } },
+    }))[Symbol.asyncIterator]()
+    const cachedStep = await followIter.next()
+    assert.equal(cachedStep.value?.type, 'snapshot')
+    assert.deepEqual(handle.resolveRemoteFileScope('/repo/w1/a.png'), { serverId: SRV_A, sessionId: 'side1' })
+
+    followSide.push({
+      type: 'snapshot-sync',
+      mode: 'delta',
+      baseCursor: 1,
+      cursor: 2,
+      header: { id: 'side1', origin: 'side', parentSession: 'p' },
+      records: [{ type: 'event', event: { seq: 2, kind: 'assistant', text: 'd1' } }],
+      hasMore: false,
+      projections: {},
+    })
+    const deltaStep = await followIter.next()
+    assert.equal(deltaStep.done, false)
+    assert.equal(deltaStep.value?.event?.seq, 2)
+
+    followSide.end()
+    const endStep = await followIter.next()
+    assert.equal(endStep.done, true)
+    assert.deepEqual(handle.resolveRemoteFileScope('/repo/w1/a.png'), { serverId: SRV_A, sessionId: 'side1' })
+    assert.notEqual(historyCache.getSnapshot(SRV_A, 'side1'), undefined)
+
+    remoteWs.push({ type: 'remove', workspaceId: 'w1' })
+    await waitFor(() => wsFrames.some((f) => f.type === 'remove' && f.workspaceId === toVirtual(SRV_A, 'w1')), `${mode} w1 remove`)
+
+    assert.equal(handle.resolveRemoteFileScope('/repo/w1/a.png'), undefined, `${mode} side1 cwd must be purged after follow ended and parent workspace deleted`)
+    assert.equal(historyCache.getSnapshot(SRV_A, 'side1'), undefined, `${mode} side1 historyCache must be purged after follow ended and parent workspace deleted`)
+    handle.uninstall()
+  }
+})
+
+test('MF-R2: deleting parent workspace recursively purges multi-level attached child chain (p -> c1 -> c2 -> c3)', async (t) => {
+  const { installIntercept } = await loadIntercept()
+  const { createSessionHistoryCache } = await loadHistoryCache()
+  const { toVirtual } = await loadVirtualId()
+
+  for (const mode of ['single-relay', 'pool']) {
+    const localWs = makeAsyncQueue()
+    const remoteWs = makeAsyncQueue()
+    const followQueues = {
+      c1: makeAsyncQueue(),
+      c2: makeAsyncQueue(),
+      c3: makeAsyncQueue(),
+    }
+    const signals = {}
+    const rawGateway = {
+      async openWireStream(endpoint) {
+        if (endpoint === 'workspace/follow') return localWs.iterable
+        return makeAsyncQueue().iterable
+      },
+      async dispatchRpc() {
+        return { ok: true, value: undefined }
+      },
+    }
+    const client = fakeRelay({
+      state: 'online',
+      handshakeInfo: { relayProtocol: 1, serverId: SRV_A, serverName: 'A', dshVersion: '0.4.0-alpha.1', fingerprints: {} },
+      openStream(namespace, method, args, signal) {
+        if (namespace === 'workspace' && method === 'follow') return remoteWs.iterable
+        const sid = args?.request?.address?.sessionId
+        if (namespace === 'session' && method === 'follow' && sid in followQueues) {
+          signals[sid] = signal
+          return followQueues[sid].iterable
+        }
+        return makeAsyncQueue().iterable
+      },
+    })
+    const historyCache = createSessionHistoryCache()
+    historyCache.putSnapshot(SRV_A, 'c1', {
+      type: 'snapshot',
+      header: { id: 'c1', cwd: '/repo/w1-c1' },
+      cursor: 1,
+      records: [{ type: 'event', event: { seq: 1, kind: 'user', text: 'c1' } }],
+      hasMore: false,
+      projections: {},
+    }, 'visited')
+    historyCache.putSnapshot(SRV_A, 'c2', {
+      type: 'snapshot',
+      header: { id: 'c2', origin: 'side', parentSession: 'c1', cwd: '/repo/w1-c2' },
+      cursor: 1,
+      records: [{ type: 'event', event: { seq: 1, kind: 'user', text: 'c2' } }],
+      hasMore: false,
+      projections: {},
+    }, 'visited')
+    historyCache.putSnapshot(SRV_A, 'c3', {
+      type: 'snapshot',
+      header: { id: 'c3', origin: 'subagent', parentSession: 'c2', cwd: '/repo/w1-c3' },
+      cursor: 1,
+      records: [{ type: 'event', event: { seq: 1, kind: 'user', text: 'c3' } }],
+      hasMore: false,
+      projections: {},
+    }, 'visited')
+
+    const handle = installIntercept(
+      mode === 'pool'
+        ? {
+            raw: rawGateway,
+            pool: fakePool([{ entryId: 'e1', serverId: SRV_A, serverName: 'A', serverUrl: 'http://10.0.0.1:3080', client }]),
+            historyCache,
+            prewarm: false,
+          }
+        : { raw: rawGateway, relay: client, getServerId: () => SRV_A, historyCache, prewarm: false },
+    )
+    t.after(() => {
+      localWs.end(); remoteWs.end(); followQueues.c1.end(); followQueues.c2.end(); followQueues.c3.end(); handle.uninstall()
+    })
+
+    const wsFrames = []
+    drainStream((await rawGateway.openWireStream('workspace/follow', { args: {} }))[Symbol.asyncIterator](), wsFrames)
+    localWs.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+    remoteWs.push({
+      type: 'baseline',
+      value: { items: [{ workspaceId: 'w1', title: 'W1', sessionIds: ['p'] }], archivedSessionIds: [], pinnedSessionIds: [] },
+    })
+    await waitFor(() => wsFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === toVirtual(SRV_A, 'w1')), `${mode} w1 upsert`)
+
+    const c1Iter = (await rawGateway.openWireStream('session/follow', {
+      args: { request: { address: { kind: 'session', sessionId: toVirtual(SRV_A, 'c1') } } },
+    }))[Symbol.asyncIterator]()
+    assert.equal((await c1Iter.next()).value?.type, 'snapshot')
+    followQueues.c1.push({
+      type: 'snapshot-sync',
+      mode: 'delta',
+      baseCursor: 1,
+      cursor: 2,
+      header: { id: 'c1', origin: 'side', parentSession: 'p' },
+      records: [{ type: 'event', event: { seq: 2, kind: 'assistant', text: 'c1-d' } }],
+      hasMore: false,
+      projections: {},
+    })
+    assert.equal((await c1Iter.next()).value?.event?.seq, 2)
+    followQueues.c1.end()
+    assert.equal((await c1Iter.next()).done, true)
+
+    const c2Iter = (await rawGateway.openWireStream('session/follow', {
+      args: { request: { address: { kind: 'session', sessionId: toVirtual(SRV_A, 'c2') } } },
+    }))[Symbol.asyncIterator]()
+    assert.equal((await c2Iter.next()).value?.type, 'snapshot')
+    followQueues.c2.push({
+      type: 'snapshot-sync',
+      mode: 'unchanged',
+      cursor: 1,
+      header: { id: 'c2', origin: 'side', parentSession: 'c1', cwd: '/repo/w1-c2' },
+      hasMore: false,
+      projections: {},
+    })
+    followQueues.c2.end()
+    assert.equal((await c2Iter.next()).done, true)
+
+    const c3Iter = (await rawGateway.openWireStream('session/follow', {
+      args: { request: { address: { kind: 'session', sessionId: toVirtual(SRV_A, 'c3') } } },
+    }))[Symbol.asyncIterator]()
+    assert.equal((await c3Iter.next()).value?.type, 'snapshot')
+    followQueues.c3.push({
+      type: 'snapshot-sync',
+      mode: 'delta',
+      baseCursor: 1,
+      cursor: 3,
+      records: [
+        { type: 'event', event: { seq: 2, kind: 'assistant', text: 'c3-d1' } },
+        { type: 'event', event: { seq: 3, kind: 'assistant', text: 'c3-d2' } },
+      ],
+      hasMore: false,
+      projections: {},
+    })
+    assert.equal((await c3Iter.next()).value?.event?.seq, 2)
+    assert.equal(signals.c3.aborted, false)
+
+    for (const id of ['c1', 'c2', 'c3']) {
+      assert.deepEqual(handle.resolveRemoteFileScope(`/repo/w1-${id}/a.png`), { serverId: SRV_A, sessionId: id }, `${mode} ${id} scope before delete`)
+      assert.notEqual(historyCache.getSnapshot(SRV_A, id), undefined, `${mode} ${id} historyCache before delete`)
+    }
+
+    remoteWs.push({ type: 'remove', workspaceId: 'w1' })
+    await waitFor(() => wsFrames.some((f) => f.type === 'remove' && f.workspaceId === toVirtual(SRV_A, 'w1')), `${mode} w1 remove`)
+
+    assert.equal(signals.c3.aborted, true, `${mode} active leaf follow c3 must abort on parent workspace deletion`)
+    assert.equal((await c3Iter.next()).done, true, `${mode} c3 delta seq 3 must not yield after parent workspace deletion`)
+    for (const id of ['c1', 'c2', 'c3']) {
+      assert.equal(handle.resolveRemoteFileScope(`/repo/w1-${id}/a.png`), undefined, `${mode} ${id} cwd must be purged`)
+      assert.equal(historyCache.getSnapshot(SRV_A, id), undefined, `${mode} ${id} historyCache must be purged`)
+    }
+    handle.uninstall()
+  }
+})
