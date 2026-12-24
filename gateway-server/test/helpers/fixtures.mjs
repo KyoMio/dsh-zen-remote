@@ -95,14 +95,8 @@ function sleepWithAbort(ms, signal) {
 }
 
 export async function waitFor(predicate, label = 'condition', timeoutMs = 5000, options = {}) {
-  if (typeof label === 'number') {
-    options = typeof timeoutMs === 'object' && timeoutMs !== null ? timeoutMs : {};
-    timeoutMs = label;
-    label = 'condition';
-  }
   const { signal, intervalMs = 10 } = options ?? {};
   const deadline = performance.now() + timeoutMs;
-  let lastError = null;
 
   const checkAborted = () => {
     if (signal?.aborted) {
@@ -112,32 +106,15 @@ export async function waitFor(predicate, label = 'condition', timeoutMs = 5000, 
     }
   };
 
-  const runPredicate = async () => {
-    try {
-      const result = await predicate();
-      lastError = null;
-      return result;
-    } catch (err) {
-      lastError = err;
-      return false;
-    }
-  };
-
   while (performance.now() < deadline) {
     checkAborted();
-    if (await runPredicate()) return;
+    if (await predicate()) return;
     checkAborted();
     const remaining = deadline - performance.now();
     if (remaining <= 0) break;
     await sleepWithAbort(Math.min(intervalMs, remaining), signal);
   }
   checkAborted();
-  if (await runPredicate()) return;
-  const errorSuffix = lastError
-    ? ` (last error: ${lastError instanceof Error ? lastError.message : String(lastError)})`
-    : '';
-  throw new Error(
-    `waitFor timeout (${timeoutMs}ms): ${label}${errorSuffix}`,
-    lastError instanceof Error ? { cause: lastError } : undefined,
-  );
+  if (await predicate()) return;
+  throw new Error(`waitFor timeout (${timeoutMs}ms): ${label}`);
 }

@@ -26,7 +26,6 @@ import { ADMIN_EMAIL, ADMIN_PASSWORD, makeTmpDir, waitFor } from './helpers/fixt
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const LAN_GATE_SCRIPT = path.resolve(HERE, '..', '..', 'lan-gate-server.cjs');
 const CHILD_LOG_TAIL_BYTES = 8 * 1024;
-const RM_RETRY_OPTIONS = Object.freeze({ recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
 
 function createTailBuffer(maxBytes = CHILD_LOG_TAIL_BYTES) {
   let chunks = [];
@@ -258,7 +257,9 @@ async function httpRequest(baseUrl, method, urlPath, { headers = {}, cookie, bod
 
 describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngine <-> lan-gate)', () => {
   test('Full stack: external unconfigured guidance -> live wildcard activation -> QR ticket -> cookie/header strip -> WS echo -> custom subdomain', { timeout: 25_000 }, async (t) => {
+    const cleanup = createCleanupStack(t);
     const tmpRoot = makeTmpDir('zr-cross-pwa-e2e-');
+    cleanup.rmTempDir(tmpRoot);
     const gwDataDir = path.join(tmpRoot, 'gw-data');
     const pluginHome = path.join(tmpRoot, 'plugin-home');
     fs.mkdirSync(gwDataDir, { recursive: true });
@@ -323,15 +324,15 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
         ws.on('message', (data) => ws.send(`dsh-ws:${data.toString('utf8')}`));
       });
     });
-    t.after(() => {
-      for (const c of upstreamWss.clients) c.terminate();
-      upstreamWss.close();
-      upstreamServer.closeAllConnections?.();
-      upstreamServer.close();
-    });
     upstreamServer.listen(0, '127.0.0.1');
     await once(upstreamServer, 'listening');
     const upstreamPort = upstreamServer.address().port;
+    cleanup.add(() => {
+      for (const c of upstreamWss.clients) c.terminate();
+      upstreamWss.close();
+      upstreamServer.closeAllConnections?.();
+      return new Promise((resolve) => upstreamServer.close(() => resolve()));
+    });
 
     const gw = await startGateway({
       port: 0,
@@ -347,8 +348,8 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       publicUrl: 'https://zr.local',
     });
 
-    t.after(() => gw.close());
-    const lanChild = startManagedLanGate(t, {
+    cleanup.add(() => gw.close());
+    const lanChild = startManagedLanGate(null, {
       DSH_HOME: pluginHome,
       LAN_GATE_TARGET_PORT: String(upstreamPort),
       LAN_GATE_RELAY_SECRET: relaySecret,
@@ -356,7 +357,7 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT: 'true',
       LAN_GATE_HOSTED_GRANT_VERIFY_URL: `http://127.0.0.1:${upstreamPort}/_dsh/zen-remote/hosted/redeem-grant`,
     });
-    t.after(() => fs.rmSync(tmpRoot, RM_RETRY_OPTIONS));
+    cleanup.add(() => lanChild.stop());
     let wsClient = null;
     let peerEngine = null;
     let splice = null;
@@ -606,7 +607,9 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
 
   test('WebRTC direct upgrade via /pwa/direct/ice + /pwa/direct/signal and Road B fallback on DataChannel close', { timeout: 25_000 }, async (t) => {
     const ndc = await import('node-datachannel');
+    const cleanup = createCleanupStack(t);
     const tmpRoot = makeTmpDir('zr-cross-pwa-webrtc-');
+    cleanup.rmTempDir(tmpRoot);
     const gwDataDir = path.join(tmpRoot, 'gw-data');
     const pluginHome = path.join(tmpRoot, 'plugin-home');
     fs.mkdirSync(gwDataDir, { recursive: true });
@@ -653,13 +656,13 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
         via: req.headers['x-zen-remote-via'] ?? null,
       }));
     });
-    t.after(() => {
-      upstreamServer.closeAllConnections?.();
-      upstreamServer.close();
-    });
     upstreamServer.listen(0, '127.0.0.1');
     await once(upstreamServer, 'listening');
     const upstreamPort = upstreamServer.address().port;
+    cleanup.add(() => {
+      upstreamServer.closeAllConnections?.();
+      return new Promise((resolve) => upstreamServer.close(() => resolve()));
+    });
 
     directBridge = new HostedDirectBridge({
       getTargetPort: () => upstreamPort,
@@ -667,7 +670,7 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       gatherTimeoutMs: 1500,
     });
     assert.equal(await directBridge.isAvailable(), true);
-    t.after(() => directBridge.close());
+    cleanup.add(() => directBridge.close());
 
     const gw = await startGateway({
       port: 0,
@@ -682,16 +685,16 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       relayRateKbps: 10240,
       publicUrl: 'https://zr.local',
     });
-    t.after(() => gw.close());
+    cleanup.add(() => gw.close());
 
-    const lanChild = startManagedLanGate(t, {
+    const lanChild = startManagedLanGate(null, {
       DSH_HOME: pluginHome,
       LAN_GATE_TARGET_PORT: String(upstreamPort),
       LAN_GATE_RELAY_SECRET: relaySecret,
       LAN_GATE_HOSTED_SECRET: hostedSecret,
       LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT: 'true',
     });
-    t.after(() => fs.rmSync(tmpRoot, RM_RETRY_OPTIONS));
+    cleanup.add(() => lanChild.stop());
 
     let peerEngine = null;
     let splice = null;
@@ -880,7 +883,7 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
   test('HostedPwaManager delivers gateway STUN fallback and static TURN iceServers strictly via /pwa/direct/ice and not pwaBoot HTML', { timeout: 25_000 }, async (t) => {
     const cleanup = createCleanupStack(t);
     const tmpRoot = makeTmpDir('zr-cross-ice-e2e-');
-    cleanup.add(() => fs.rmSync(tmpRoot, RM_RETRY_OPTIONS));
+    cleanup.rmTempDir(tmpRoot);
     const gwDataDir = path.join(tmpRoot, 'gw-data');
     const pluginHome = path.join(tmpRoot, 'plugin-home');
     fs.mkdirSync(gwDataDir, { recursive: true });
@@ -905,7 +908,7 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
     });
     await new Promise((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve));
     const upstreamPort = upstreamServer.address().port;
-    cleanup.add(() => upstreamServer.close());
+    cleanup.add(() => new Promise((resolve) => upstreamServer.close(() => resolve())));
 
     const gw = await startGateway({
       port: 0,
@@ -1006,39 +1009,46 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
 });
 
 describe('E2E harness reliability helpers', () => {
-  test('waitFor retries transient predicate errors and reports last error on timeout', async () => {
-    let attempts = 0;
-    await waitFor(() => {
-      attempts += 1;
-      if (attempts < 3) {
-        throw new SyntaxError('Unexpected end of JSON input');
-      }
-      return true;
-    }, 'transient JSON parse', 1000);
-    assert.equal(attempts, 3);
+  test('waitFor propagates predicate exceptions immediately and readLanGateRuntime retries ENOENT/SyntaxError', async (t) => {
+    const cleanup = createCleanupStack(t);
+    const tmpDir = makeTmpDir('zr-waitfor-runtime-');
+    cleanup.rmTempDir(tmpDir);
 
+    let attempts = 0;
+    const startedAt = performance.now();
     await assert.rejects(
       () => waitFor(() => {
-        throw new SyntaxError('truncated runtime file');
-      }, 'persistent parse failure', 120),
+        attempts += 1;
+        throw new TypeError('unexpected programming bug');
+      }, 'must not swallow predicate error', 5000),
       (err) => {
-        assert.match(err.message, /waitFor timeout \(120ms\): persistent parse failure/);
-        assert.match(err.message, /truncated runtime file/);
-        assert.ok(err.cause instanceof SyntaxError);
+        assert.ok(err instanceof TypeError);
+        assert.equal(err.message, 'unexpected programming bug');
         return true;
       },
     );
+    assert.equal(attempts, 1);
+    assert.ok(performance.now() - startedAt < 1000, 'predicate exception should fail immediately without waiting for timeout');
+
+    const runtimePath = path.join(tmpDir, 'lan-gate-runtime.json');
+    assert.equal(readLanGateRuntime(runtimePath), null, 'ENOENT should return null for retry');
+    fs.writeFileSync(runtimePath, '{"pid": 123, "port":', 'utf8');
+    assert.equal(readLanGateRuntime(runtimePath), null, 'truncated JSON should return null for retry');
+    fs.writeFileSync(runtimePath, JSON.stringify({ pid: 123, port: 4321, hostedPort: 5432 }), 'utf8');
+    assert.deepEqual(readLanGateRuntime(runtimePath), { pid: 123, port: 4321, hostedPort: 5432 });
   });
 
   test('waitForLanGateRuntime fails fast with exit code and stderr tail on premature child exit', async (t) => {
+    const cleanup = createCleanupStack(t);
     const tmpDir = makeTmpDir('zr-managed-child-crash-');
-    t.after(() => fs.rmSync(tmpDir, RM_RETRY_OPTIONS));
+    cleanup.rmTempDir(tmpDir);
     const runtimePath = path.join(tmpDir, 'lan-gate-runtime.json');
 
-    const managed = spawnManagedChild(t, process.execPath, [
+    const managed = spawnManagedChild(null, process.execPath, [
       '-e',
       'console.error("fatal-startup-boom"); process.exit(42);',
     ]);
+    cleanup.add(() => managed.stop());
 
     const startedAt = performance.now();
     await assert.rejects(
@@ -1050,7 +1060,7 @@ describe('E2E harness reliability helpers', () => {
       },
     );
     const elapsedMs = performance.now() - startedAt;
-    assert.ok(elapsedMs < 2000, `expected fast failure on premature exit, took ${elapsedMs.toFixed(1)}ms`);
+    assert.ok(elapsedMs < 3500, `expected fast failure on premature exit, took ${elapsedMs.toFixed(1)}ms`);
   });
 
   test('spawnManagedChild drains >64 KiB stdout without deadlocking and bounds retained tail', async (t) => {

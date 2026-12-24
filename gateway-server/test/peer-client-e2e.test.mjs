@@ -444,8 +444,6 @@ test('PeerEngine routes through its peer’s edge and falls back without remount
       probeSocket = null;
       if (sock.listening) {
         await new Promise((resolve) => sock.close(resolve));
-      } else {
-        sock.close();
       }
     };
     try {
