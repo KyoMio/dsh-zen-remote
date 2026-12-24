@@ -16,7 +16,8 @@ export const REMOTE_WS_HINT_TOAST_VALUE = 'remote-workspace-hint'
 const REMOTE_WORKSPACE_KEY_PREFIX = 'workspace:zr~'
 const CONTEXT_MENU_SELECTOR = '[data-context-menu]'
 const MENU_ITEM_SELECTOR = 'button[role="menuitem"]'
-const MENU_OR_SUBMENU_SELECTOR = `${CONTEXT_MENU_SELECTOR}, [role="menu"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [data-submenu-panel]`
+const SUBMENU_PANEL_SELECTOR = '[data-submenu-panel]'
+const ARIA_LINK_SELECTOR = '[aria-controls], [aria-owns]'
 const DEFAULT_TOAST_DURATION_MS = 3500
 
 export interface RemoteWorkspaceGuardOptions {
@@ -79,6 +80,26 @@ function isElementInDocument(el: Element): boolean {
   return false
 }
 
+function isElementHidden(el: Element): boolean {
+  if (el.hasAttribute('hidden')) return true
+  if (el.getAttribute('aria-hidden') === 'true') return true
+  const style = (el as { style?: { display?: string; visibility?: string } }).style
+  if (style?.display === 'none' || style?.visibility === 'hidden') return true
+  return false
+}
+
+function collectAriaReferencedIds(el: Element | null, out: string[]): void {
+  if (el === null) return
+  for (const attr of ['aria-controls', 'aria-owns']) {
+    const raw = el.getAttribute(attr)
+    if (typeof raw === 'string' && raw.trim() !== '') {
+      for (const part of raw.trim().split(/\s+/)) {
+        if (part !== '' && !out.includes(part)) out.push(part)
+      }
+    }
+  }
+}
+
 /**
  * Guard unsupported workspace management actions on remote (`workspace:zr~`)
  * sidebar rows for `client` / `peer` roles: annotates unsupported menu entries
@@ -108,6 +129,8 @@ export function installRemoteWorkspaceGuard(
     let pendingTreeItem: Element | undefined
     let knownMenusBeforeTrigger = new Set<Element>()
     let guardedMenu: Element | undefined
+    let guardedMenuExplicit = false
+    let guardedMenuRetained = false
     const annotatedItems = new Map<Element, string | null>()
     let observer: MutationObserver | undefined
     let listenersAttached = false
@@ -174,66 +197,83 @@ export function installRemoteWorkspaceGuard(
       pendingTreeItem = undefined
       knownMenusBeforeTrigger.clear()
       guardedMenu = undefined
+      guardedMenuExplicit = false
+      guardedMenuRetained = false
       clearMenuAnnotations()
     }
 
     const readControlledIds = (): string[] => {
       if (pendingTriggerEl === undefined) return []
       const ids: string[] = []
-      const collect = (el: Element | null): void => {
-        if (el === null) return
-        for (const attr of ['aria-controls', 'aria-owns']) {
-          const raw = el.getAttribute(attr)
-          if (typeof raw === 'string' && raw.trim() !== '') {
-            for (const part of raw.trim().split(/\s+/)) {
-              if (part !== '' && !ids.includes(part)) ids.push(part)
-            }
-          }
-        }
-      }
-      collect(pendingTriggerEl)
+      collectAriaReferencedIds(pendingTriggerEl, ids)
       if (ids.length === 0) {
-        const triggerAncestor = closestMatching(pendingTriggerEl, '[aria-controls], [aria-owns]')
+        const triggerAncestor = closestMatching(pendingTriggerEl, ARIA_LINK_SELECTOR)
         if (
           triggerAncestor !== null
           && (pendingTreeItem === undefined || isDescendantOf(triggerAncestor, pendingTreeItem))
         ) {
-          collect(triggerAncestor)
+          collectAriaReferencedIds(triggerAncestor, ids)
         }
       }
       return ids
     }
 
+    const findExplicitControlledMenu = (menus: Element[], controlledIds: string[]): Element | undefined => {
+      if (controlledIds.length === 0) return undefined
+      for (const menu of menus) {
+        const menuId = menu.getAttribute('id')
+        if (menuId !== null && controlledIds.includes(menuId)) {
+          return menu
+        }
+      }
+      return undefined
+    }
+
     const resolveGuardedMenu = (): Element | undefined => {
-      if (guardedMenu !== undefined) {
+      if (pendingRemoteWorkspaceId === undefined) {
+        if (guardedMenu !== undefined) clearGuardState()
+        return undefined
+      }
+      const menus = Array.from(document.querySelectorAll(CONTEXT_MENU_SELECTOR))
+      const controlledIds = readControlledIds()
+      if (controlledIds.length > 0 && (guardedMenu === undefined || !guardedMenuExplicit)) {
+        const explicitMatch = findExplicitControlledMenu(menus, controlledIds)
+        if (explicitMatch !== undefined) {
+          guardedMenu = explicitMatch
+          guardedMenuExplicit = true
+          guardedMenuRetained = false
+          return guardedMenu
+        }
+      }
+      if (guardedMenu !== undefined && !guardedMenuRetained) {
         if (isElementInDocument(guardedMenu)) return guardedMenu
         clearGuardState()
         return undefined
       }
-      if (pendingRemoteWorkspaceId === undefined) return undefined
-      const menus = Array.from(document.querySelectorAll(CONTEXT_MENU_SELECTOR))
       const newMenus = menus.filter((menu) => !knownMenusBeforeTrigger.has(menu))
-      if (newMenus.length === 0) return undefined
-      const controlledIds = readControlledIds()
-      if (controlledIds.length > 0) {
-        for (const menu of newMenus) {
-          const menuId = menu.getAttribute('id')
-          if (menuId !== null && controlledIds.includes(menuId)) {
-            guardedMenu = menu
-            return guardedMenu
+      if (newMenus.length > 0) {
+        if (pendingTreeItem !== undefined) {
+          for (const nested of Array.from(pendingTreeItem.querySelectorAll(CONTEXT_MENU_SELECTOR))) {
+            if (!knownMenusBeforeTrigger.has(nested)) {
+              guardedMenu = nested
+              guardedMenuExplicit = false
+              guardedMenuRetained = false
+              return guardedMenu
+            }
           }
         }
+        guardedMenu = newMenus[newMenus.length - 1]
+        guardedMenuExplicit = false
+        guardedMenuRetained = false
+        return guardedMenu
       }
-      if (pendingTreeItem !== undefined) {
-        for (const nested of Array.from(pendingTreeItem.querySelectorAll(CONTEXT_MENU_SELECTOR))) {
-          if (!knownMenusBeforeTrigger.has(nested)) {
-            guardedMenu = nested
-            return guardedMenu
-          }
-        }
+      if (guardedMenu !== undefined) {
+        if (isElementInDocument(guardedMenu)) return guardedMenu
+        guardedMenu = undefined
+        guardedMenuExplicit = false
+        guardedMenuRetained = false
       }
-      guardedMenu = newMenus[newMenus.length - 1]
-      return guardedMenu
+      return undefined
     }
 
     const syncMenus = (): void => {
@@ -274,11 +314,22 @@ export function installRemoteWorkspaceGuard(
     }
 
     const armRemoteWorkspace = (wsId: string, triggerEl: Element, treeItem: Element): void => {
-      if (pendingRemoteWorkspaceId === wsId && guardedMenu === undefined) {
-        pendingTriggerEl = triggerEl
-        pendingTreeItem = treeItem
-        syncMenus()
-        return
+      if (pendingRemoteWorkspaceId === wsId) {
+        if (guardedMenu === undefined) {
+          pendingTriggerEl = triggerEl
+          pendingTreeItem = treeItem
+          syncMenus()
+          return
+        }
+        if (isElementInDocument(guardedMenu)) {
+          pendingTriggerEl = triggerEl
+          pendingTreeItem = treeItem
+          knownMenusBeforeTrigger = new Set(document.querySelectorAll(CONTEXT_MENU_SELECTOR))
+          guardedMenuExplicit = false
+          guardedMenuRetained = true
+          syncMenus()
+          return
+        }
       }
       clearGuardState()
       pendingRemoteWorkspaceId = wsId
@@ -288,14 +339,32 @@ export function installRemoteWorkspaceGuard(
       syncMenus()
     }
 
-    const isInsideMenuOrSubmenu = (el: Element): boolean => (
-      closestMatching(el, MENU_OR_SUBMENU_SELECTOR) !== null
-    )
+    const isInsideGuardedSubmenu = (el: Element, menu: Element): boolean => {
+      if (closestMatching(el, SUBMENU_PANEL_SELECTOR) !== null) return true
+      const referencedIds: string[] = []
+      collectAriaReferencedIds(menu, referencedIds)
+      for (const item of menu.querySelectorAll(ARIA_LINK_SELECTOR)) {
+        collectAriaReferencedIds(item, referencedIds)
+      }
+      if (referencedIds.length === 0) return false
+      let cur: Element | null = el
+      while (cur !== null) {
+        const id = cur.getAttribute('id')
+        if (id !== null && referencedIds.includes(id)) return true
+        cur = cur.parentElement
+      }
+      return false
+    }
+
+    const isInsideGuardedMenuOrSubmenu = (el: Element): boolean => {
+      if (guardedMenu === undefined || !isElementInDocument(guardedMenu)) return false
+      return isDescendantOf(el, guardedMenu) || isInsideGuardedSubmenu(el, guardedMenu)
+    }
 
     const updateTargetFromEvent = (event: Event, allowArm: boolean): void => {
       const targetEl = elementOf(event.target)
       if (targetEl === null) return
-      if (isInsideMenuOrSubmenu(targetEl)) return
+      if (isInsideGuardedMenuOrSubmenu(targetEl)) return
       const treeItem = closestMatching(targetEl, '[role="treeitem"]')
       if (treeItem !== null) {
         const key = treeItem.getAttribute('data-row-key') ?? ''
@@ -357,24 +426,25 @@ export function installRemoteWorkspaceGuard(
         onMenuActivate(event)
         return
       }
-      if (targetEl !== null && isInsideMenuOrSubmenu(targetEl)) return
+      if (targetEl !== null && isInsideGuardedMenuOrSubmenu(targetEl)) return
       updateTargetFromEvent(event, true)
     }
 
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
         if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
-        const targetEl = elementOf(event.target)
-        if (
-          guardedMenu !== undefined
-          && isElementInDocument(guardedMenu)
-          && targetEl !== null
-          && isInsideMenuOrSubmenu(targetEl)
-          && !isDescendantOf(targetEl, guardedMenu)
-        ) {
-          return
-        }
-        clearGuardState()
+        const escapedMenu = guardedMenu
+        const escapedWsId = pendingRemoteWorkspaceId
+        queueMicrotask(() => {
+          if (disposed || !active) return
+          if (escapedMenu !== undefined) {
+            if (guardedMenu === escapedMenu && (!isElementInDocument(escapedMenu) || isElementHidden(escapedMenu))) {
+              clearGuardState()
+            }
+          } else if (guardedMenu === undefined && escapedWsId !== undefined && pendingRemoteWorkspaceId === escapedWsId) {
+            clearGuardState()
+          }
+        })
         return
       }
       if (event.key === 'Enter' || event.key === ' ') {
@@ -383,7 +453,7 @@ export function installRemoteWorkspaceGuard(
           onMenuActivate(event)
           return
         }
-        if (targetEl !== null && isInsideMenuOrSubmenu(targetEl)) return
+        if (targetEl !== null && isInsideGuardedMenuOrSubmenu(targetEl)) return
         updateTargetFromEvent(event, true)
         return
       }
