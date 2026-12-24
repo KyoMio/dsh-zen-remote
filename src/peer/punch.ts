@@ -91,6 +91,7 @@ function ipv4Octets(raw: string): [number, number, number, number] | null {
   const out: number[] = []
   for (const part of parts) {
     if (!/^\d{1,3}$/.test(part)) return null
+    if (part.length > 1 && part.startsWith('0')) return null
     const value = Number(part)
     if (value > 255) return null
     out.push(value)

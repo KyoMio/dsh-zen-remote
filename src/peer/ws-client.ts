@@ -18,8 +18,11 @@ import http from 'node:http'
 import https from 'node:https'
 import { createHash, randomBytes, randomFillSync } from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import { ChunkedByteQueue } from '../chunked-byte-queue.js'
+import { readNextRfc6455Frame } from '../rfc6455-frame-parser.js'
 
 const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+const MAX_FRAME_PAYLOAD_BYTES = 64 * 1024 * 1024
 const MAX_PENDING_BYTES = 4 * 1024 * 1024
 const CONTROL_RESERVE_BYTES = 64 * 1024
 const DEFAULT_PING_INTERVAL_MS = 10_000
@@ -98,7 +101,7 @@ export class WsClient extends EventEmitter {
   state: WsClientState = 'connecting'
 
   private socket: import('node:stream').Duplex | null = null
-  private parseBuf: Buffer = Buffer.alloc(0)
+  private readonly parseQueue = new ChunkedByteQueue()
   private fragments: Buffer[] = []
   private fragmentOpcode = 0
   private closeSent = false
@@ -248,47 +251,28 @@ export class WsClient extends EventEmitter {
     }
   }
 
+  private isClosed(): boolean {
+    return this.state === 'closed'
+  }
+
   private onData(chunk: Buffer): void {
-    const buf = this.parseBuf.length === 0 ? chunk : Buffer.concat([this.parseBuf, chunk])
-    let pos = 0
+    if (this.isClosed()) return
+    this.parseQueue.push(chunk)
     for (;;) {
-      const avail = buf.length - pos
-      if (avail < 2) break
-      const fin = (buf[pos] & 0x80) !== 0
-      const opcode = buf[pos] & 0x0f
-      const masked = (buf[pos + 1] & 0x80) !== 0
-      let len = buf[pos + 1] & 0x7f
-      let offset = 2
-      if (len === 126) {
-        if (avail < 4) break
-        len = buf.readUInt16BE(pos + 2)
-        offset = 4
-      } else if (len === 127) {
-        if (avail < 10) break
-        const big = buf.readBigUInt64BE(pos + 2)
-        if (big > BigInt(64 * 1024 * 1024)) {
-          this.parseBuf = Buffer.alloc(0)
-          this.fail(new Error('ws client: frame exceeds 64MiB'))
-          return
-        }
-        len = Number(big)
-        offset = 10
+      const parsed = readNextRfc6455Frame(this.parseQueue, { maxPayloadBytes: MAX_FRAME_PAYLOAD_BYTES })
+      if (parsed.status === 'incomplete') break
+      if (parsed.status === 'oversize') {
+        this.parseQueue.clear()
+        this.fail(new Error('ws client: frame exceeds 64MiB'))
+        return
       }
-      const maskLen = masked ? 4 : 0
-      if (avail < offset + maskLen + len) break
-      const payload = Buffer.from(buf.subarray(pos + offset + maskLen, pos + offset + maskLen + len))
-      if (masked) {
-        const maskKey = buf.subarray(pos + offset, pos + offset + 4)
-        for (let i = 0; i < payload.length; i++) payload[i] ^= maskKey[i & 3]
-      }
-      pos += offset + maskLen + len
+      const { fin, opcode, payload } = parsed.frame
       this.onFrame(fin, opcode, payload)
-      if (this.state === 'closed') {
-        this.parseBuf = Buffer.alloc(0)
+      if (this.isClosed()) {
+        this.parseQueue.clear()
         return
       }
     }
-    this.parseBuf = pos >= buf.length ? Buffer.alloc(0) : buf.subarray(pos)
   }
 
   private onFrame(fin: boolean, opcode: number, payload: Buffer): void {
@@ -422,6 +406,9 @@ export class WsClient extends EventEmitter {
   private finish(code: number, reason: string): void {
     if (this.state === 'closed') return
     this.state = 'closed'
+    this.parseQueue.clear()
+    this.fragments = []
+    this.fragmentOpcode = 0
     this.clearKeepalive()
     this.request?.destroy()
     this.clearHandshake()
