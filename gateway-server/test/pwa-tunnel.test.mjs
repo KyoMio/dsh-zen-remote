@@ -43,6 +43,7 @@ import {
 import {
   computePwaTunnelState,
   mergeHostedIceServers,
+  resolveIncomingPwaTarget,
 } from '../dist/pwa-tunnel/routes.js';
 import {
   isCrossOriginTunnelRequest,
@@ -3283,17 +3284,73 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
     const freshResult = await freshPromise;
     assert.equal(freshResult?.name, 'FRESH');
 
-    // Frozen store mock degrades safely without throwing
+    // Frozen store disables caching when mutator invalidators fail to attach, preserving write consistency
+    let frozenRecord = {
+      networkId: 'net1',
+      nodeId: 'node-frozen',
+      status: 'authorized',
+      name: 'Frozen Device',
+      pwaSubdomain: 'desk',
+    };
+    let frozenTunnelEnabled = true;
     const frozenMock = Object.freeze({
-      async getExtendedSettings() { return { pwaTunnelEnabled: false }; },
-      async findMemberByHostedRouteId() { return null; },
-      async findMemberByPwaLabel() { return null; },
-      async updateMemberProfile() { return {}; },
+      async getExtendedSettings() { return { pwaTunnelEnabled: frozenTunnelEnabled }; },
+      async updateExtendedSettings(patch) {
+        if (patch.pwaTunnelEnabled !== undefined) frozenTunnelEnabled = patch.pwaTunnelEnabled;
+        return { pwaTunnelEnabled: frozenTunnelEnabled };
+      },
+      async findMemberByHostedRouteId(routeId) {
+        return routeId === '0011223344556677' ? frozenRecord : null;
+      },
+      async findMemberByPwaLabel(label) {
+        return frozenRecord !== null && frozenRecord.pwaSubdomain === label ? frozenRecord : null;
+      },
+      async updateMemberProfile(_netId, _nodeId, patch) {
+        if (frozenRecord !== null) frozenRecord = { ...frozenRecord, ...patch };
+        return frozenRecord;
+      },
     });
-    const frozenCached = createCachedGatewayStore(frozenMock);
-    assert.equal(await frozenCached.findMemberByHostedRouteId('0011223344556677'), null);
-    assert.equal(await frozenCached.findMemberByPwaLabel('any'), null);
-    assert.equal((await frozenCached.getExtendedSettings()).pwaTunnelEnabled, false);
+    const frozenCached = createCachedGatewayStore(frozenMock, {
+      settingsTtlMs: 60_000,
+      memberPositiveTtlMs: 60_000,
+      memberNegativeTtlMs: 60_000,
+      now: () => nowMs,
+    });
+    assert.equal((await frozenCached.findMemberByPwaLabel('desk'))?.nodeId, 'node-frozen');
+    assert.equal(await frozenCached.findMemberByPwaLabel('renamed'), null);
+    assert.equal((await frozenCached.getExtendedSettings()).pwaTunnelEnabled, true);
+    await frozenCached.updateMemberProfile('net1', 'node-frozen', { pwaSubdomain: 'renamed' });
+    await frozenCached.updateExtendedSettings({ pwaTunnelEnabled: false });
+    assert.equal(await frozenCached.findMemberByPwaLabel('desk'), null, 'frozen store must not serve stale positive route after write');
+    assert.equal((await frozenCached.findMemberByPwaLabel('renamed'))?.nodeId, 'node-frozen', 'frozen store must not serve stale negative route after write');
+    assert.equal((await frozenCached.getExtendedSettings()).pwaTunnelEnabled, false, 'frozen store must not serve stale settings after write');
+
+    // Partially non-configurable store (one required member mutator non-configurable) also falls back to uncached reads
+    let partialRecord = {
+      networkId: 'net1',
+      nodeId: 'node-partial',
+      status: 'authorized',
+      name: 'Partial Device',
+      pwaSubdomain: 'partial',
+    };
+    const partialStore = {
+      async findMemberByHostedRouteId() { return partialRecord; },
+      async findMemberByPwaLabel(label) { return partialRecord?.pwaSubdomain === label ? partialRecord : null; },
+      async updateMemberProfile() { return partialRecord; },
+    };
+    Object.defineProperty(partialStore, 'removeMember', {
+      configurable: false,
+      writable: false,
+      value: async () => { partialRecord = null; },
+    });
+    const partialCached = createCachedGatewayStore(partialStore, {
+      memberPositiveTtlMs: 60_000,
+      memberNegativeTtlMs: 60_000,
+      now: () => nowMs,
+    });
+    assert.equal((await partialCached.findMemberByPwaLabel('partial'))?.nodeId, 'node-partial');
+    await partialCached.removeMember('net1', 'node-partial');
+    assert.equal(await partialCached.findMemberByPwaLabel('partial'), null, 'store with non-configurable mutator must fall back to uncached reads');
     assert.equal(settingsCalls, 0);
   });
 
@@ -3337,6 +3394,35 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
       await sqlite.updateMemberProfile(net.id, nodeId, { pwaSubdomain: 'desk' });
       assert.equal((await cached.findMemberByPwaLabel('desk'))?.nodeId, nodeId, 'updateMemberProfile invalidates label cache');
       assert.equal((await cached.findMemberByHostedRouteId(routeId))?.pwaSubdomain, 'desk', 'updateMemberProfile invalidates route cache');
+
+      // Telemetry flushes only update usage/telemetry columns and must NOT invalidate the member route cache
+      let routeReadCount = 0;
+      let labelReadCount = 0;
+      const origRouteRead = sqlite.findMemberByHostedRouteId.bind(sqlite);
+      const origLabelRead = sqlite.findMemberByPwaLabel.bind(sqlite);
+      sqlite.findMemberByHostedRouteId = async (...args) => {
+        routeReadCount += 1;
+        return origRouteRead(...args);
+      };
+      sqlite.findMemberByPwaLabel = async (...args) => {
+        labelReadCount += 1;
+        return origLabelRead(...args);
+      };
+      await sqlite.flushMemberTelemetry([
+        {
+          networkId: net.id,
+          nodeId,
+          relayBytesDelta: 4096,
+          lastIp: '127.0.0.1',
+          lastSeenAt: new Date().toISOString(),
+        },
+      ]);
+      assert.equal((await cached.findMemberByPwaLabel('desk'))?.nodeId, nodeId);
+      assert.equal((await cached.findMemberByHostedRouteId(routeId))?.pwaSubdomain, 'desk');
+      assert.equal(labelReadCount, 0, 'flushMemberTelemetry must not clear cached label routes');
+      assert.equal(routeReadCount, 0, 'flushMemberTelemetry must not clear cached hosted routes');
+      sqlite.findMemberByHostedRouteId = origRouteRead;
+      sqlite.findMemberByPwaLabel = origLabelRead;
 
       // 3) transitionMemberStatus (approve, pause, resume) immediately invalidates
       await sqlite.transitionMemberStatus(net.id, nodeId, 'approve');
@@ -3587,7 +3673,7 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
     assert.equal(labelCalls, 2 + floodCount + 1, 'oldest negative entry was evicted under negative cap');
   });
 
-  test('createCachedGatewayStore: PgStore disables positive member-route caching by default and supports explicit TTL opt-in', async () => {
+  test('createCachedGatewayStore: PgStore disables positive route cache, positive in-flight sharing, and settings cache by default', async () => {
     let nowMs = 100_000;
     let activeOwner = {
       network_id: 'net1',
@@ -3596,22 +3682,41 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
       name: 'Device A',
       pwa_subdomain: 'studio',
     };
+    let tunnelEnabled = true;
+    let baseDomain = 'zr.example.com';
     let queryCount = 0;
-    let holdQuery = false;
-    let releaseQuery = null;
+    let settingsQueryCount = 0;
+    let holdNextQuery = false;
+    let releaseHeldQuery = null;
 
     const pgStore = new PgStore(async (sql, params) => {
+      if (sql.includes('FROM system_settings')) {
+        settingsQueryCount += 1;
+        return {
+          rows: [
+            { key: 'pwa_tunnel_enabled', value: tunnelEnabled ? 'true' : 'false' },
+            { key: 'pwa_base_domain', value: baseDomain },
+            { key: 'pwa_ext_verified_base', value: baseDomain },
+            { key: 'pwa_ext_verified_at', value: '2026-12-24T00:00:00.000Z' },
+            { key: 'pwa_allow_user_subdomain', value: 'true' },
+          ],
+          rowCount: 5,
+        };
+      }
       queryCount += 1;
-      if (holdQuery) {
+      // Capture snapshot before yielding to simulate a DB read that completed before another replica mutated the row
+      const snapshot = activeOwner === null ? null : { ...activeOwner };
+      if (holdNextQuery) {
+        holdNextQuery = false;
         await new Promise((resolve) => {
-          releaseQuery = resolve;
+          releaseHeldQuery = resolve;
         });
       }
       if (sql.includes('WHERE pwa_subdomain = $1') && params?.[0] === 'studio') {
-        return { rows: [activeOwner], rowCount: 1 };
+        return { rows: snapshot !== null ? [snapshot] : [], rowCount: snapshot !== null ? 1 : 0 };
       }
       if (sql.includes('WHERE hosted_route_id = $1') && params?.[0] === '0011223344556677') {
-        return { rows: [activeOwner], rowCount: 1 };
+        return { rows: snapshot !== null ? [snapshot] : [], rowCount: snapshot !== null ? 1 : 0 };
       }
       return { rows: [], rowCount: 0 };
     });
@@ -3644,26 +3749,103 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
     assert.equal(await cachedPg.findMemberByPwaLabel('unknown-host'), null);
     assert.equal(queryCount, 5, 'PgStore still negative-caches unknown subdomains');
 
-    // Concurrent positive misses on PgStore still coalesce via single-flight
-    holdQuery = true;
-    const sf1 = cachedPg.findMemberByPwaLabel('studio');
-    const sf2 = cachedPg.findMemberByPwaLabel('studio');
-    assert.equal(queryCount, 6, 'concurrent PgStore lookups must still single-flight coalesce');
-    releaseQuery();
-    holdQuery = false;
-    const [r1, r2] = await Promise.all([sf1, sf2]);
-    assert.equal(r1?.nodeId, 'device-b');
-    assert.equal(r2?.nodeId, 'device-b');
+    // When memberPositiveTtlMs === 0, do NOT coalesce onto an older in-flight DB query Promise:
+    // Request 1 captures old owner (device-b) before yielding; another replica reassigns to device-c before Request 2 arrives
+    holdNextQuery = true;
+    const inFlightOld = cachedPg.findMemberByPwaLabel('studio');
+    assert.equal(queryCount, 6);
+    activeOwner = {
+      network_id: 'net1',
+      node_id: 'device-c',
+      status: 'authorized',
+      name: 'Device C',
+      pwa_subdomain: 'studio',
+    };
+    const freshAfterReassign = await cachedPg.findMemberByPwaLabel('studio');
+    assert.equal(queryCount, 7, 'memberPositiveTtlMs === 0 must not coalesce onto older in-flight lookup');
+    assert.equal(freshAfterReassign?.nodeId, 'device-c', 'second request must observe reassigned owner immediately');
+    releaseHeldQuery();
+    assert.equal((await inFlightOld)?.nodeId, 'device-b');
 
-    // Explicit opt-in TTL enables bounded positive caching on PgStore (e.g., single-process or short-TTL deployment)
-    const optedInPg = createCachedGatewayStore(pgStore, { memberPositiveTtlMs: 500, now: () => nowMs });
+    // Same regression check for cross-replica device removal while an older lookup is in flight
+    holdNextQuery = true;
+    const inFlightBeforeRemove = cachedPg.findMemberByPwaLabel('studio');
+    assert.equal(queryCount, 8);
+    activeOwner = null;
+    const freshAfterRemove = await cachedPg.findMemberByPwaLabel('studio');
+    assert.equal(queryCount, 9);
+    assert.equal(freshAfterRemove, null, 'second request must observe device removal immediately');
+    releaseHeldQuery();
+    assert.equal((await inFlightBeforeRemove)?.nodeId, 'device-c');
+    // Stale in-flight positive result must not poison cache for subsequent requests
+    assert.equal(await cachedPg.findMemberByPwaLabel('studio'), null);
+
+    // Cross-replica ExtendedSystemSettings tunnel disable on PgStore WS upgrade path (no 2s stale window)
+    nowMs += 2000;
+    activeOwner = {
+      network_id: 'net1',
+      node_id: 'device-c',
+      status: 'authorized',
+      name: 'Device C',
+      pwa_subdomain: 'studio',
+    };
+    const wsUpgradeReq = { headers: { host: 'studio.zr.example.com' } };
+    const beforeDisable = await resolveIncomingPwaTarget({
+      req: wsUpgradeReq,
+      store: cachedPg,
+      configPublicUrl: 'https://gw.zr.example.com',
+    });
+    assert.equal(beforeDisable?.state.status, 'ready');
+    assert.equal(beforeDisable?.target.nodeId, 'device-c');
+    assert.equal(settingsQueryCount, 1);
+
+    // Replica B disables PWA tunnel -> Replica A WS upgrade immediately sees disabled state at +0ms
+    tunnelEnabled = false;
+    const afterDisable = await resolveIncomingPwaTarget({
+      req: wsUpgradeReq,
+      store: cachedPg,
+      configPublicUrl: 'https://gw.zr.example.com',
+    });
+    assert.equal(afterDisable?.state.status, 'disabled', 'PgStore WS upgrade must immediately observe cross-replica tunnel disable');
+    assert.equal(afterDisable?.target, null);
+    assert.equal(settingsQueryCount, 2);
+
+    // Replica B re-enables on a different baseDomain -> old domain immediately stops matching at +0ms
+    tunnelEnabled = true;
+    baseDomain = 'other.example.com';
+    const afterDomainChange = await resolveIncomingPwaTarget({
+      req: wsUpgradeReq,
+      store: cachedPg,
+      configPublicUrl: 'https://gw.zr.example.com',
+    });
+    assert.equal(afterDomainChange, null, 'PgStore WS upgrade must immediately observe cross-replica domain change');
+    assert.equal(settingsQueryCount, 3);
+    baseDomain = 'zr.example.com';
+
+    // Explicit opt-in TTL enables bounded positive caching, single-flight, and settings caching on PgStore
+    tunnelEnabled = true;
+    const optedInPg = createCachedGatewayStore(pgStore, {
+      settingsTtlMs: 500,
+      memberPositiveTtlMs: 500,
+      now: () => nowMs,
+    });
     const optCountBefore = queryCount;
-    assert.equal((await optedInPg.findMemberByPwaLabel('studio'))?.nodeId, 'device-b');
-    assert.equal((await optedInPg.findMemberByPwaLabel('studio'))?.nodeId, 'device-b');
+    const optSettingsBefore = settingsQueryCount;
+    assert.equal((await optedInPg.getExtendedSettings()).pwaTunnelEnabled, true);
+    assert.equal((await optedInPg.getExtendedSettings()).pwaTunnelEnabled, true);
+    assert.equal(settingsQueryCount, optSettingsBefore + 1, 'explicit settingsTtlMs enables settings caching on PgStore');
+    assert.equal((await optedInPg.findMemberByPwaLabel('studio'))?.nodeId, 'device-c');
+    assert.equal((await optedInPg.findMemberByPwaLabel('studio'))?.nodeId, 'device-c');
     assert.equal(queryCount, optCountBefore + 1, 'explicit memberPositiveTtlMs enables positive caching on PgStore');
     nowMs += 500;
-    assert.equal((await optedInPg.findMemberByPwaLabel('studio'))?.nodeId, 'device-b');
-    assert.equal(queryCount, optCountBefore + 2, 'opted-in PgStore positive cache expires after configured TTL');
+    holdNextQuery = true;
+    const sfOpt1 = optedInPg.findMemberByPwaLabel('studio');
+    const sfOpt2 = optedInPg.findMemberByPwaLabel('studio');
+    assert.equal(queryCount, optCountBefore + 2, 'opted-in positive TTL expires and coalesces concurrent misses');
+    releaseHeldQuery();
+    const [sfRes1, sfRes2] = await Promise.all([sfOpt1, sfOpt2]);
+    assert.equal(sfRes1?.nodeId, 'device-c');
+    assert.equal(sfRes2?.nodeId, 'device-c');
 
     // Config env parsing for ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS
     assert.equal(resolveGatewayConfig({}).memberRouteCacheTtlMs, undefined);

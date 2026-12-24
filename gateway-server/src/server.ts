@@ -67,6 +67,10 @@ const SETTINGS_MUTATOR_METHODS = [
   'deleteUserGroup',
 ] as const satisfies readonly (keyof GatewayStore)[];
 
+// `flushMemberTelemetry` is intentionally excluded: it only updates telemetry/usage columns
+// (`cumulative_relay_bytes`, `last_ip`, `nat_type`, `last_seen_at`) and never modifies routing
+// fields (`hosted_route_id`, `pwa_subdomain`, `status`), so periodic telemetry flushes must not
+// evict the member route cache.
 const MEMBER_ROUTE_MUTATOR_METHODS = [
   'updateMemberProfile',
   'transitionMemberStatus',
@@ -76,23 +80,29 @@ const MEMBER_ROUTE_MUTATOR_METHODS = [
   'deleteUser',
 ] as const satisfies readonly (keyof GatewayStore)[];
 
-const storeSettingsInvalidators = new WeakMap<GatewayStore, Set<() => void>>();
-const storeMemberRouteInvalidators = new WeakMap<GatewayStore, Set<() => void>>();
+interface InvalidatorRegistryEntry {
+  listeners: Set<() => void>;
+  allAttached: boolean;
+}
+
+const storeSettingsInvalidators = new WeakMap<GatewayStore, InvalidatorRegistryEntry>();
+const storeMemberRouteInvalidators = new WeakMap<GatewayStore, InvalidatorRegistryEntry>();
 const cachedGatewayStores = new WeakSet<GatewayStore>();
 
 function attachMethodInvalidators(
   store: GatewayStore,
-  registry: WeakMap<GatewayStore, Set<() => void>>,
+  registry: WeakMap<GatewayStore, InvalidatorRegistryEntry>,
   methods: readonly (keyof GatewayStore)[],
   invalidate: () => void,
-): void {
-  let listeners = registry.get(store);
-  if (listeners === undefined) {
-    listeners = new Set();
-    registry.set(store, listeners);
-    const wrapMutator = (method: keyof GatewayStore): void => {
+): boolean {
+  let entry = registry.get(store);
+  if (entry === undefined) {
+    entry = { listeners: new Set(), allAttached: true };
+    registry.set(store, entry);
+    const currentEntry = entry;
+    const wrapMutator = (method: keyof GatewayStore): boolean => {
       const orig = (store[method] as unknown) as ((...args: unknown[]) => Promise<unknown>) | undefined;
-      if (typeof orig !== 'function') return;
+      if (typeof orig !== 'function') return true;
       try {
         Object.defineProperty(store, method, {
           configurable: true,
@@ -101,22 +111,34 @@ function attachMethodInvalidators(
             try {
               return await orig.apply(store, args);
             } finally {
-              for (const cb of registry.get(store) ?? []) cb();
+              for (const cb of currentEntry.listeners) cb();
             }
           },
         });
+        return true;
       } catch {
-        /* frozen or non-configurable store mock */
+        return false;
       }
     };
     for (const method of methods) {
-      wrapMutator(method);
+      if (!wrapMutator(method)) {
+        currentEntry.allAttached = false;
+      }
     }
   }
-  listeners.add(invalidate);
+  if (!entry.allAttached) {
+    return false;
+  }
+  entry.listeners.add(invalidate);
+  return true;
 }
 
 export interface CachedGatewayStoreOptions {
+  /**
+   * Extended system settings cache TTL in ms. Defaults to `0` (disabled) when backed by a
+   * potentially multi-process `PgStore` so cross-replica tunnel toggles and domain updates take
+   * effect immediately on HTTP and WebSocket upgrades; defaults to `2000` ms otherwise.
+   */
   settingsTtlMs?: number;
   /**
    * Positive member-route cache TTL in ms. In-process write invalidation only clears the local
@@ -178,7 +200,7 @@ export function createCachedGatewayStore(
   }
 
   const isMultiProcessStore = options.multiProcessStore ?? (store instanceof PgStore);
-  const settingsTtlMs = options.settingsTtlMs ?? SETTINGS_CACHE_TTL_MS;
+  const settingsTtlMs = options.settingsTtlMs ?? (isMultiProcessStore ? 0 : SETTINGS_CACHE_TTL_MS);
   const memberPositiveTtlMs =
     options.memberPositiveTtlMs ?? (isMultiProcessStore ? 0 : MEMBER_ROUTE_POSITIVE_TTL_MS);
   const memberNegativeTtlMs = options.memberNegativeTtlMs ?? MEMBER_ROUTE_NEGATIVE_TTL_MS;
@@ -198,7 +220,12 @@ export function createCachedGatewayStore(
     cachedSettingsAt = 0;
     settingsInFlight = null;
   };
-  attachMethodInvalidators(store, storeSettingsInvalidators, SETTINGS_MUTATOR_METHODS, invalidateSettingsCache);
+  const settingsInvalidatorsAttached = attachMethodInvalidators(
+    store,
+    storeSettingsInvalidators,
+    SETTINGS_MUTATOR_METHODS,
+    invalidateSettingsCache,
+  );
 
   let memberEpoch = 0;
   const positiveMemberCache = new Map<string, PositiveMemberRouteCacheEntry>();
@@ -210,9 +237,17 @@ export function createCachedGatewayStore(
     negativeMemberCache.clear();
     memberInFlight.clear();
   };
-  attachMethodInvalidators(store, storeMemberRouteInvalidators, MEMBER_ROUTE_MUTATOR_METHODS, invalidateMemberRouteCache);
+  const memberRouteInvalidatorsAttached = attachMethodInvalidators(
+    store,
+    storeMemberRouteInvalidators,
+    MEMBER_ROUTE_MUTATOR_METHODS,
+    invalidateMemberRouteCache,
+  );
 
   const getExtendedSettingsCached = (): Promise<ExtendedSystemSettings> => {
+    if (settingsTtlMs <= 0) {
+      return store.getExtendedSettings();
+    }
     const now = nowFn();
     if (cachedSettings !== null && now - cachedSettingsAt < settingsTtlMs) {
       return Promise.resolve(cachedSettings);
@@ -279,8 +314,10 @@ export function createCachedGatewayStore(
       negativeMemberCache.delete(cacheKey);
     }
 
-    const existing = memberInFlight.get(cacheKey);
-    if (existing !== undefined) return existing;
+    if (memberPositiveTtlMs > 0) {
+      const existing = memberInFlight.get(cacheKey);
+      if (existing !== undefined) return existing;
+    }
 
     const readEpoch = memberEpoch;
     const reqPromise = fetcher(normalized)
@@ -295,20 +332,22 @@ export function createCachedGatewayStore(
           memberInFlight.delete(cacheKey);
         }
       });
-    memberInFlight.set(cacheKey, reqPromise);
+    if (memberPositiveTtlMs > 0) {
+      memberInFlight.set(cacheKey, reqPromise);
+    }
     return reqPromise;
   };
 
   const cachedStore = Object.create(store) as GatewayStore;
-  if (typeof store.getExtendedSettings === 'function') {
+  if (settingsInvalidatorsAttached && typeof store.getExtendedSettings === 'function') {
     defineCachedMethod(cachedStore, 'getExtendedSettings', getExtendedSettingsCached);
   }
-  if (typeof store.findMemberByHostedRouteId === 'function') {
+  if (memberRouteInvalidatorsAttached && typeof store.findMemberByHostedRouteId === 'function') {
     defineCachedMethod(cachedStore, 'findMemberByHostedRouteId', (routeId: string) =>
       lookupMemberCached('route:', routeId, (normalized) => store.findMemberByHostedRouteId(normalized)),
     );
   }
-  if (typeof store.findMemberByPwaLabel === 'function') {
+  if (memberRouteInvalidatorsAttached && typeof store.findMemberByPwaLabel === 'function') {
     defineCachedMethod(cachedStore, 'findMemberByPwaLabel', (label: string) =>
       lookupMemberCached('label:', label, (normalized) => store.findMemberByPwaLabel(normalized)),
     );
