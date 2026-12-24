@@ -34,6 +34,8 @@ import {
 } from './pwa-install-guide.ts'
 import { mimeTypeForFileName, sanitizeFileName, shareMimeTypeForFileName } from '../mime-types.ts'
 import { isPlainObject as isRecord } from '../plain-object.ts'
+import { isIosUserAgent } from './ios-user-agent.ts'
+export { isIosUserAgent }
 
 export { shareMimeTypeForFileName } from '../mime-types.ts'
 
@@ -136,11 +138,6 @@ export function isBlinkShareAllowedFileName(fileName: string): boolean {
   return extension !== '' && BLINK_SHARE_EXTENSIONS.has(extension)
 }
 
-/** Whether the User-Agent and touch capability identify iOS or iPadOS. */
-export function isIosUserAgent(userAgent: string, maxTouchPoints = 0): boolean {
-  return /iPhone|iPad|iPod/iu.test(userAgent)
-    || (/Macintosh/iu.test(userAgent) && maxTouchPoints > 1)
-}
 
 /**
  * Detect an installed iOS or iPadOS standalone PWA where top-level anchor

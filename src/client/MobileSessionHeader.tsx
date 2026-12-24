@@ -15,6 +15,7 @@ import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots
 import { IconChevronLeftOutlineRegular, IconInfoOutlineRegular, IconPanelLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SessionId, UseJobs } from './compat/types.ts'
 import { NS } from './locales.ts'
+import { createFrameScheduler } from './frame-scheduler.ts'
 import { GO_HOME_EVENT, SESSION_INFO_EVENT } from './nav-store.ts'
 import { BETTER_TOGGLE, betterSidebarOpen, officialSidebarOpen, readSidebarTarget, toggleSidebarTarget } from './sidebar-panels.ts'
 import type { SidebarTarget } from './sidebar-panels.ts'
@@ -461,30 +462,13 @@ export function MobileHeaderUtilities({ t }: MobileHeaderUtilitiesProps) {
     if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return
     const narrow = window.matchMedia('(max-width: 1023px)')
     let observer: MutationObserver | null = null
-    let rafId: number | null = null
     const sync = (): void => {
       setInfoOpen(document.querySelector('[data-mobile-nav="info-sheet"]') !== null)
       setSidebarOpen(
         sidebar === 'official' ? officialSidebarOpen() : sidebar === 'better' ? betterSidebarOpen() : false,
       )
     }
-    const cancelScheduled = (): void => {
-      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(rafId)
-      }
-      rafId = null
-    }
-    const scheduleSync = (): void => {
-      if (typeof requestAnimationFrame !== 'function') {
-        sync()
-        return
-      }
-      if (rafId !== null) return
-      rafId = requestAnimationFrame(() => {
-        rafId = null
-        sync()
-      })
-    }
+    const { schedule: scheduleSync, cancel: cancelScheduled } = createFrameScheduler(sync)
     const disconnect = (): void => {
       observer?.disconnect()
       observer = null

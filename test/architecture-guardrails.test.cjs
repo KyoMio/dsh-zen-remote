@@ -1989,8 +1989,8 @@ test('⑬ self-hosted PWA UI hygiene, Peer/Host UI decoupling, native TLS base-d
 
 // ---------------------------------------------------------------------------
 // ⑭ 共享判定函数单一来源：isPlainObject / isRecord / isLoopbackOrPrivateHostname
-// / isPwaAuthLost 只能在各自的共享模块里定义，别处再定义（含同名 const 箭头
-// 函数）即失败。
+// / isPwaAuthLost / isIosUserAgent 只能在各自的共享模块里定义，别处再定义
+// （含同名 const 箭头函数）即失败。
 // 此前 isPlainObject / isRecord 在 src/ 与 gateway-server/ 下有二十来份副本，
 // 其中两份不排除数组；isLoopbackOrPrivateHostname 的 invite.ts 副本漏了
 // IPv6 方括号剥离，与 gateway-server 的两份分叉。
@@ -2013,6 +2013,10 @@ const SHARED_HELPER_HOMES = {
   isPwaAuthLost: {
     homes: ['src/client/pwa-auth-lost.ts'],
     hint: '请从 src/client/pwa-auth-lost.ts 导入 isPwaAuthLost',
+  },
+  isIosUserAgent: {
+    homes: ['src/client/ios-user-agent.ts'],
+    hint: '请从 src/client/ios-user-agent.ts 导入 isIosUserAgent（忽略大小写）。phone-chrome 的 isIosDevice 与 pwa/inject.js 的 isIOS 有意保持区分大小写，不要强行合并',
   },
 }
 // src/intercept.ts 的 isPlainObject 副本暂留：该文件的 summarySync 队列正在观察期，本次整改约定不改它。
@@ -2050,7 +2054,7 @@ function sharedHelperScanInputs() {
   return [...srcFiles, ...gatewayFiles].map((file) => ({ file, text: read(file) }))
 }
 
-test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isPwaAuthLost are defined only in their shared modules', () => {
+test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isPwaAuthLost / isIosUserAgent are defined only in their shared modules', () => {
   // Negative proof: the pre-refactor copies (function and const-arrow forms) must be caught.
   const pastCopies = [
     { file: 'src/relay-filter.ts', text: "function isPlainObject(value) {\n  return typeof value === 'object' && value !== null && !Array.isArray(value)\n}\n" },
@@ -2062,6 +2066,7 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isPwaAuthLost
     { file: 'gateway-server/src/http/routes-networks.ts', text: "const isLoopbackOrPrivateHostname = (hostname) => false;\n" },
     { file: 'src/client/MobileHome.tsx', text: "function isPwaAuthLost(): boolean {\n  if (authLostObserved) return true\n  return false\n}\n" },
     { file: 'src/client/index.tsx', text: "function isPwaAuthLost(): boolean {\n  return false\n}\n" },
+    { file: 'src/client/pwa-install-guide.ts', text: "export function isIosUserAgent(ua, maxTouchPoints = 0) {\n  return /iPhone/i.test(ua)\n}\n" },
   ]
   const detected = scanSharedHelperDefinitions(pastCopies)
   assert.strictEqual(detected.length, pastCopies.length, 'expected scanner to catch every past copy, got: ' + JSON.stringify(detected))
@@ -2073,6 +2078,8 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isPwaAuthLost
       { file: 'gateway-server/src/http/hostname.ts', text: 'export function isLoopbackOrPrivateHostname(h) { return false }\n' },
       { file: 'src/client/pwa-auth-lost.ts', text: 'export function isPwaAuthLost() { return false }\n' },
       { file: 'src/client/MobileHome.tsx', text: "import { isPwaAuthLost } from './pwa-auth-lost.ts'\n" },
+      { file: 'src/client/ios-user-agent.ts', text: 'export function isIosUserAgent(ua) { return false }\n' },
+      { file: 'src/client/pwa-install-guide.ts', text: "export { isIosUserAgent } from './ios-user-agent.ts'\n" },
     ]),
     [],
     'imports and the shared modules themselves must not be flagged',
@@ -2084,6 +2091,50 @@ test('⑭ isPlainObject / isRecord / isLoopbackOrPrivateHostname / isPwaAuthLost
     [],
     '共享判定函数只能在共享模块里定义：\n  ' + offenders.join('\n  '),
   )
+})
+
+function scanHeaderFrameScheduler(file, src) {
+  const problems = []
+  const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, false)
+  const code = ts.createPrinter({ removeComments: true }).printFile(sf)
+  if (!/import\s*\{[^}]*\bcreateFrameScheduler\b[^}]*\}\s*from\s*['"]\.\/frame-scheduler\.ts['"]/.test(code)) {
+    problems.push(file + ' must import createFrameScheduler from ./frame-scheduler.ts')
+  }
+  if (!/\bcreateFrameScheduler\s*\(/.test(code)) {
+    problems.push(file + ' must call createFrameScheduler(...)')
+  }
+  if (/\b(?:requestAnimationFrame|cancelAnimationFrame)\b/.test(code)) {
+    problems.push(file + ' must not call requestAnimationFrame / cancelAnimationFrame directly; use createFrameScheduler')
+  }
+  return problems
+}
+
+test('MobileNavToggle and MobileSessionHeader share createFrameScheduler instead of copying rAF coalesce', () => {
+  // Negative proof: pre-extract raw rAF coalescing and missing import must be caught.
+  const preExtractSample = `
+    let rafId: number | null = null
+    const cancelScheduled = (): void => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId)
+      rafId = null
+    }
+    const scheduleSync = (): void => {
+      rafId = requestAnimationFrame(() => { rafId = null })
+    }
+  `
+  const negativeProblems = scanHeaderFrameScheduler('src/client/MobileNavToggle.tsx', preExtractSample)
+  assert.ok(negativeProblems.length >= 2, 'scanner must reject raw rAF coalesce copy: ' + JSON.stringify(negativeProblems))
+  assert.ok(
+    negativeProblems.some((p) => p.includes('requestAnimationFrame')),
+    'scanner must flag direct rAF usage: ' + JSON.stringify(negativeProblems),
+  )
+
+  for (const file of ['src/client/MobileNavToggle.tsx', 'src/client/MobileSessionHeader.tsx']) {
+    assert.deepEqual(
+      scanHeaderFrameScheduler(file, read(file)),
+      [],
+      file + ' must route rAF coalescing through createFrameScheduler',
+    )
+  }
 })
 
 // ---------------------------------------------------------------------------

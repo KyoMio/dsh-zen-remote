@@ -1,3 +1,6 @@
+import { isIosUserAgent } from './ios-user-agent.ts'
+export { isIosUserAgent }
+
 const PWA_INSTALL_SNOOZE_KEY = 'dsh-pwa-install-snooze'
 
 export const PWA_INSTALL_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000
@@ -108,12 +111,6 @@ export function isViaGatewayContext(
     void err
   }
   return false
-}
-
-/** True when User-Agent and touch capability identify iOS or iPadOS 13+ Safari. */
-export function isIosUserAgent(ua: string, maxTouchPoints = 0): boolean {
-  if (/iPhone|iPad|iPod/i.test(ua)) return true
-  return /Macintosh/i.test(ua) && Number(maxTouchPoints) > 1
 }
 
 /** Classify mobile browser install flow from User-Agent and captured beforeinstallprompt state. */
