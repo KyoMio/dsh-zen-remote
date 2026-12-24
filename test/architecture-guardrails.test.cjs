@@ -11,6 +11,7 @@ const { pathToFileURL } = require('node:url')
 const zlib = require('node:zlib')
 const ts = require('typescript')
 const { request } = require('./util.cjs')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
 const root = path.join(__dirname, '..')
 const read = (...parts) => fs.readFileSync(path.join(root, ...parts), 'utf8')
@@ -861,8 +862,9 @@ test('④-behavioral admin: management routes reject via-gateway before same-ori
 test('④-behavioral shares: the documented exception allows the toggle but keeps same-origin and action validation', async (t) => {
   const admin = await import(pathToFileURL(path.join(root, 'lib', 'admin-routes.js')).href)
   const { createShareStore } = await import(pathToFileURL(path.join(root, 'lib', 'share-store.js')).href)
+  const cleanup = createCleanupStack(t)
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'zr3-shares-'))
-  t.after(() => fs.rmSync(tmpHome, { recursive: true, force: true }))
+  cleanup.rmTempDir(tmpHome)
   const store = createShareStore({ file: path.join(tmpHome, 'shares.json'), idleHours: 48 })
   const seen = []
   const gateway = http.createServer((req, res) => {
@@ -871,7 +873,7 @@ test('④-behavioral shares: the documented exception allows the toggle but keep
     res.end(JSON.stringify({ ok: true, devices: [] }))
   })
   await new Promise((resolve) => gateway.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => gateway.close(resolve)))
+  cleanup.add(() => new Promise((resolve) => gateway.close(resolve)))
   const handler = admin.createAdminHandler({
     admit: () => ({ peer: {} }),
     gatewayBase: `http://127.0.0.1:${gateway.address().port}`,
@@ -880,7 +882,7 @@ test('④-behavioral shares: the documented exception allows the toggle but keep
     timeoutMs: 800,
   })
   const { server, port } = await serve(handler)
-  t.after(() => new Promise((resolve) => server.close(resolve)))
+  cleanup.add(() => new Promise((resolve) => server.close(resolve)))
 
   const noOrigin = await request(port, {
     method: 'POST', path: admin.ADMIN_SHARES_ROUTE, headers: { ...VIA },
@@ -2871,6 +2873,132 @@ function testHygieneScanInputs() {
   return files
 }
 
+const TEMP_DIR_REMOVE_CALLEES = new Set(['rmSync', 'rm', 'rmdirSync', 'rmdir', 'rmTempDirSync'])
+const RESOURCE_TEARDOWN_METHODS = new Set(['stop', 'close', 'kill'])
+
+function callbackRemovesTempDir(callbackNode) {
+  let found = false
+  const visit = (node) => {
+    if (found) return
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapParens(node.expression)
+      if (ts.isIdentifier(callee) && TEMP_DIR_REMOVE_CALLEES.has(callee.text)) {
+        found = true
+        return
+      }
+      if (ts.isPropertyAccessExpression(callee) && TEMP_DIR_REMOVE_CALLEES.has(callee.name.text)) {
+        found = true
+        return
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  ts.forEachChild(callbackNode, visit)
+  return found
+}
+
+function callbackTearsDownResource(callbackNode) {
+  let found = false
+  const visit = (node) => {
+    if (found) return
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapParens(node.expression)
+      if (ts.isPropertyAccessExpression(callee) && RESOURCE_TEARDOWN_METHODS.has(callee.name.text)) {
+        found = true
+        return
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  ts.forEachChild(callbackNode, visit)
+  return found
+}
+
+function isTestRegistrationCall(node) {
+  if (!ts.isCallExpression(node) || node.arguments.length === 0) return false
+  const callee = unwrapParens(node.expression)
+  if (ts.isIdentifier(callee)) {
+    return callee.text === 'test' || callee.text === 'it'
+  }
+  if (ts.isPropertyAccessExpression(callee)) {
+    const method = callee.name.text
+    if (method === 'test') return true
+    if (
+      (method === 'only' || method === 'skip' || method === 'todo')
+      && ts.isIdentifier(callee.expression)
+      && (callee.expression.text === 'test' || callee.expression.text === 'it')
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function scanInvertedCleanupAfterCalls(files) {
+  const offenders = []
+  for (const { file, text } of files) {
+    if (!/\.\s*after\s*\(/.test(text)) continue
+    const { sf } = parseTestHygieneSource(file, text)
+    const inspectTestCallback = (fnNode) => {
+      if (!fnNode.body) return
+      const firstParam = fnNode.parameters[0]
+      if (!firstParam || !ts.isIdentifier(firstParam.name)) return
+      const tName = firstParam.name.text
+      const afterCalls = []
+      const walkBody = (node) => {
+        if (node !== fnNode && ts.isFunctionLike(node)) return
+        if (ts.isCallExpression(node)) {
+          const callee = unwrapParens(node.expression)
+          if (
+            ts.isPropertyAccessExpression(callee)
+            && ts.isIdentifier(callee.expression)
+            && callee.expression.text === tName
+            && callee.name.text === 'after'
+            && node.arguments.length >= 1
+          ) {
+            afterCalls.push(node)
+            return
+          }
+        }
+        ts.forEachChild(node, walkBody)
+      }
+      ts.forEachChild(fnNode.body, walkBody)
+      if (afterCalls.length < 2) return
+
+      let firstRmCall = null
+      for (const call of afterCalls) {
+        const cb = call.arguments[0]
+        if (!firstRmCall && callbackRemovesTempDir(cb)) {
+          firstRmCall = call
+          continue
+        }
+        if (firstRmCall && callbackTearsDownResource(cb)) {
+          const rmLine = lineOf(sf, firstRmCall)
+          const teardownLine = lineOf(sf, call)
+          offenders.push(
+            `${file}:${teardownLine} ${tName}.after() 清理顺序倒置：先在第 ${rmLine} 行注册临时目录删除，随后在第 ${teardownLine} 行注册 .stop()/.close()/.kill() 资源释放。`
+            + `node:test 的 t.after() 按先进先出顺序执行，会在资源尚未停止前删除目录并触发 Windows 文件句柄占用失败或并发清理竞态。`
+            + `请改用 createCleanupStack(t)（cleanup.rmTempDir(...) + cleanup.add(...)）按后进先出顺序清理。`,
+          )
+          break
+        }
+      }
+    }
+
+    const visit = (node) => {
+      if (isTestRegistrationCall(node)) {
+        const cb = node.arguments[node.arguments.length - 1]
+        if (cb && ts.isFunctionLike(cb)) {
+          inspectTestCallback(cb)
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    ts.forEachChild(sf, visit)
+  }
+  return offenders
+}
+
 const CLOCK_SCOPE_TEST_FILE = ['test', 'clock-scope.test.cjs'].join('/')
 const MOCK_DATE_TEST_FILE = ['test', 'mock-date.test.cjs'].join('/')
 const MOCK_DATE_DEFAULT_TEST_FILE = ['test', 'mock-date-default.test.cjs'].join('/')
@@ -2884,6 +3012,8 @@ const PARAM_CLOCK_TEST_FILE = ['test', 'param-clock.test.cjs'].join('/')
 const MOCK_ORDER_BEFORE_TEST_FILE = ['test', 'mock-order-before.test.cjs'].join('/')
 const MOCK_ORDER_RESET_TEST_FILE = ['test', 'mock-order-reset.test.cjs'].join('/')
 const MOCK_ORDER_OK_TEST_FILE = ['test', 'mock-order-ok.test.cjs'].join('/')
+const CLEANUP_ORDER_INVERTED_TEST_FILE = ['test', 'cleanup-order-inverted.test.cjs'].join('/')
+const CLEANUP_ORDER_OK_TEST_FILE = ['test', 'cleanup-order-ok.test.cjs'].join('/')
 
 test('⑰ test robustness: short real deadlines, narrow close budgets, and unguarded POSIX mode assertions', () => {
   const pastShortDeadline = [
@@ -3033,6 +3163,56 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
     'valid compound win32 guards must pass',
   )
 
+  const invertedCleanupSamples = scanInvertedCleanupAfterCalls([
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "test('rmSync before stop', async (t) => {\n  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n  t.after(() => engine.stop())\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "test('rm before close', async (t) => {\n  t.after(() => rm(workspace, { recursive: true, force: true }))\n  t.after(() => new Promise((resolve) => server.close(resolve)))\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "test('rmSync before kill', async (t) => {\n  t.after(async () => { await gw.close(); fs.rmSync(tmpRoot, { recursive: true, force: true }) })\n  t.after(() => child.kill('SIGTERM'))\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "test('subtest inversion', async (t) => {\n  await t.test('inner', async (st) => {\n    st.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n    st.after(() => pool.stop())\n  })\n})\n",
+    },
+  ])
+  assert.equal(
+    invertedCleanupSamples.length,
+    4,
+    'expected scanner to catch rmSync/rm before .stop()/.close()/.kill() in test and subtest bodies: ' + JSON.stringify(invertedCleanupSamples),
+  )
+  assert.ok(
+    invertedCleanupSamples.every((line) => line.includes(CLEANUP_ORDER_INVERTED_TEST_FILE) && line.includes('createCleanupStack(t)')),
+    'cleanup order error must name the file and recommend createCleanupStack(t): ' + JSON.stringify(invertedCleanupSamples),
+  )
+  assert.deepEqual(
+    scanInvertedCleanupAfterCalls([
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "test('stop before rmSync', async (t) => {\n  t.after(() => engine.stop())\n  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n})\n",
+      },
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "test('uses cleanup stack', async (t) => {\n  const cleanup = createCleanupStack(t)\n  cleanup.rmTempDir(dir)\n  cleanup.add(() => engine.stop())\n})\n",
+      },
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "test('single combined after', async (t) => {\n  t.after(async () => {\n    await gw.close()\n    fs.rmSync(dir, { recursive: true, force: true })\n  })\n})\n",
+      },
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "test('sibling rmSync', async (t) => {\n  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n})\ntest('sibling stop', async (t) => {\n  t.after(() => engine.stop())\n})\n",
+      },
+    ]),
+    [],
+    'correct t.after order, createCleanupStack(t), single combined t.after, and sibling tests must pass',
+  )
+
   const inputs = testHygieneScanInputs()
   const shortOffenders = scanShortRealDeadlines(inputs)
   assert.deepEqual(shortOffenders, [], '发现小于 100ms 的真实墙钟微期限：\n  ' + shortOffenders.join('\n  '))
@@ -3040,6 +3220,8 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
   assert.deepEqual(budgetOffenders, [], '发现小于 300ms 的关停预算：\n  ' + budgetOffenders.join('\n  '))
   const modeOffenders = scanBarePosixModeAssertions(inputs)
   assert.deepEqual(modeOffenders, [], '发现缺少 win32 平台守卫的 POSIX 权限位断言：\n  ' + modeOffenders.join('\n  '))
+  const cleanupOrderOffenders = scanInvertedCleanupAfterCalls(inputs)
+  assert.deepEqual(cleanupOrderOffenders, [], '发现 t.after() 先删临时目录后停资源的先进先出倒置：\n  ' + cleanupOrderOffenders.join('\n  '))
 })
 
 // ---------------------------------------------------------------------------
