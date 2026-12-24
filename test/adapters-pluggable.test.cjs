@@ -32,7 +32,9 @@ function scanAdapterImports() {
         walk(full)
         continue
       }
-      if (entry.name.endsWith('.ts')) entries.push(path.relative(SRC, full).split(path.sep).join('/'))
+      if (entry.name.endsWith('.ts') || entry.name.endsWith('.tsx')) {
+        entries.push(path.relative(SRC, full).split(path.sep).join('/'))
+      }
     }
   }
   walk(SRC)
@@ -137,6 +139,53 @@ test('PB-11 pluggable: compiling src/index.ts succeeds with ADAPTERS = [] and sr
 
   const loadedRemoved = program.getSourceFiles().filter((sf) => isRemovedPath(sf.fileName))
   assert.deepEqual(loadedRemoved, [], 'no files from src/adapters/dsh-better-sidebar/ should be loaded')
+})
+
+test('client adapter-rules pluggable: compiling client succeeds with CLIENT_ADAPTER_RULES = [] and dsh-better-sidebar.ts removed', () => {
+  const configPath = path.join(ROOT, 'tsconfig.client.json')
+  const configFile = ts.readConfigFile(configPath, ts.sys.readFile)
+  assert.ok(!configFile.error, 'tsconfig.client.json parses cleanly')
+  const parsed = ts.parseJsonConfigFileContent(configFile.config, ts.sys, ROOT)
+  assert.deepEqual(parsed.errors, [], 'tsconfig.client.json has no config errors')
+
+  const rulesIndexPath = path.resolve(SRC, 'client', 'adapter-rules', 'index.ts')
+  const removedRulePath = path.resolve(SRC, 'client', 'adapter-rules', 'dsh-better-sidebar.ts')
+  const emptyRulesSource = "import type { ClientAdapterRule } from './types.ts'\nexport const CLIENT_ADAPTER_RULES: readonly ClientAdapterRule[] = []\n"
+  const isRemovedPath = (fileName) => path.resolve(fileName) === removedRulePath
+
+  const baseHost = ts.createCompilerHost(parsed.options)
+  const host = {
+    ...baseHost,
+    fileExists: (fileName) => (isRemovedPath(fileName) ? false : baseHost.fileExists(fileName)),
+    readFile: (fileName) => {
+      if (isRemovedPath(fileName)) return undefined
+      if (path.resolve(fileName) === rulesIndexPath) return emptyRulesSource
+      return baseHost.readFile(fileName)
+    },
+    getSourceFile: (fileName, languageVersion, onError, shouldCreateNewSourceFile) => {
+      if (isRemovedPath(fileName)) return undefined
+      if (path.resolve(fileName) === rulesIndexPath) {
+        return ts.createSourceFile(fileName, emptyRulesSource, languageVersion)
+      }
+      return baseHost.getSourceFile(fileName, languageVersion, onError, shouldCreateNewSourceFile)
+    },
+  }
+
+  const rootNames = parsed.fileNames.filter((fileName) => !isRemovedPath(fileName))
+  const program = ts.createProgram(rootNames, { ...parsed.options, noEmit: true }, host)
+  const diagnostics = ts.getPreEmitDiagnostics(program)
+  const formatted = diagnostics.map((d) => {
+    const msg = ts.flattenDiagnosticMessageText(d.messageText, '\n')
+    if (d.file && d.start !== undefined) {
+      const { line, character } = d.file.getLineAndCharacterOfPosition(d.start)
+      return `${path.relative(ROOT, d.file.fileName)}:${line + 1}:${character + 1} - TS${d.code}: ${msg}`
+    }
+    return `TS${d.code}: ${msg}`
+  })
+  assert.deepEqual(formatted, [], `tsc -p tsconfig.client.json --noEmit must succeed without src/client/adapter-rules/dsh-better-sidebar.ts:\n${formatted.join('\n')}`)
+
+  const loadedRemoved = program.getSourceFiles().filter((sf) => isRemovedPath(sf.fileName))
+  assert.deepEqual(loadedRemoved, [], 'src/client/adapter-rules/dsh-better-sidebar.ts should not be loaded')
 })
 
 test('BS34-3: core client files stay generic with no hardcoded plugin literals', () => {
@@ -623,17 +672,65 @@ test('client adapter-rules pluggable: scoped and unscoped plugins with colliding
   }
 })
 
-test('pluggable core: src/http.ts and src/telemetry/bridge-refusal.ts contain no sidebar literals', () => {
-  const httpText = fs.readFileSync(path.join(SRC, 'http.ts'), 'utf8')
-  const telemetryText = fs.readFileSync(path.join(SRC, 'telemetry', 'bridge-refusal.ts'), 'utf8')
-  for (const [label, text] of [
-    ['src/http.ts', httpText],
-    ['src/telemetry/bridge-refusal.ts', telemetryText],
-  ]) {
-    for (const forbidden of ['/sidebar/', 'better-sidebar', 'remote-open-unsupported', 'remote-clues-unsupported']) {
+function extractNonCommentCode(fileName, source) {
+  const sourceFile = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, false)
+  return ts.createPrinter({ removeComments: true }).printFile(sourceFile)
+}
+
+test('pluggable core: core server files contain no hardcoded sidebar literals', () => {
+  const forbiddenLiterals = ['/sidebar/', 'better-sidebar', 'remote-open-unsupported', 'remote-clues-unsupported']
+  const rawCheckedFiles = [
+    ['src/http.ts', path.join(SRC, 'http.ts')],
+    ['src/telemetry/bridge-refusal.ts', path.join(SRC, 'telemetry', 'bridge-refusal.ts')],
+  ]
+  for (const [label, fullPath] of rawCheckedFiles) {
+    const text = fs.readFileSync(fullPath, 'utf8')
+    for (const forbidden of forbiddenLiterals) {
       assert.ok(!text.includes(forbidden), `${label} must not contain ${JSON.stringify(forbidden)}`)
     }
   }
+
+  const interceptDir = path.join(SRC, 'plugin-route-intercept')
+  const interceptFiles = fs.readdirSync(interceptDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.ts'))
+    .map((entry) => [`src/plugin-route-intercept/${entry.name}`, path.join(interceptDir, entry.name)])
+    .sort(([a], [b]) => a.localeCompare(b))
+  const codeCheckedFiles = [
+    ['src/plugin-route-intercept.ts', path.join(SRC, 'plugin-route-intercept.ts')],
+    ...interceptFiles,
+    ['src/plugin-loopback.ts', path.join(SRC, 'plugin-loopback.ts')],
+  ]
+  assert.ok(interceptFiles.length > 0, 'src/plugin-route-intercept/ must contain .ts files to scan')
+  for (const [label, fullPath] of codeCheckedFiles) {
+    const code = extractNonCommentCode(label, fs.readFileSync(fullPath, 'utf8'))
+    for (const forbidden of forbiddenLiterals) {
+      assert.ok(!code.includes(forbidden), `${label} code must not contain ${JSON.stringify(forbidden)}`)
+    }
+  }
+})
+
+test('server adapters validation: rejects empty/duplicate plugin and conflicting refusalTelemetry, allows empty list and identical mappings', async () => {
+  const { assertValidAdapters } = await importLib('plugin-adapter-core.js')
+  assert.doesNotThrow(() => assertValidAdapters([]))
+  assert.throws(
+    () => assertValidAdapters([{ plugin: '' }]),
+    /non-empty string plugin/,
+  )
+  assert.throws(
+    () => assertValidAdapters([{ plugin: 'dup-plugin' }, { plugin: 'dup-plugin' }]),
+    /duplicate plugin "dup-plugin"/,
+  )
+  assert.throws(
+    () => assertValidAdapters([
+      { plugin: 'alpha', refusalTelemetry: { 'shared-reason': 'bridge_refused' } },
+      { plugin: 'beta', refusalTelemetry: { 'shared-reason': 'bridge_route_denied' } },
+    ]),
+    /refusalTelemetry conflict for reason "shared-reason"/,
+  )
+  assert.doesNotThrow(() => assertValidAdapters([
+    { plugin: 'alpha', refusalTelemetry: { 'shared-reason': 'bridge_refused' } },
+    { plugin: 'beta', refusalTelemetry: { 'shared-reason': 'bridge_refused', 'beta-only': 'bridge_offline' } },
+  ]))
 })
 
 test('PB-11 pluggable: every registered adapter is well-formed', async () => {

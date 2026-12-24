@@ -372,6 +372,50 @@ export interface AdapterRefusalDeclaration {
   readonly refusalTelemetry?: unknown
 }
 
+/** Structural view of a server adapter entry validated by
+ * {@link assertValidAdapters}. `BridgeAdapter` in `src/adapters/types.ts`
+ * conforms structurally so the framework core never imports from
+ * `src/adapters/`. */
+export interface AdapterRegistryEntry extends AdapterRefusalDeclaration {
+  readonly plugin: unknown
+}
+
+/** Reject a server adapter registry whose entries collide on `plugin` name or
+ * map the same `refusalTelemetry` reason to conflicting telemetry error codes.
+ * Mirrors client-side `assertValidClientAdapterRules`: an empty array passes,
+ * and identical `reason -> code` declarations across adapters remain allowed. */
+export function assertValidAdapters(adapters: readonly AdapterRegistryEntry[]): void {
+  const byPlugin = new Set<string>()
+  const byReason = new Map<string, { code: TelemetryErrorCode; plugin: string }>()
+  for (const adapter of adapters) {
+    if (!isPlainObject(adapter)) {
+      throw new Error('server adapters: every adapter entry must be an object')
+    }
+    const plugin = adapter.plugin
+    if (typeof plugin !== 'string' || plugin.trim() === '') {
+      throw new Error('server adapters: every adapter needs a non-empty string plugin')
+    }
+    if (byPlugin.has(plugin)) {
+      throw new Error(`server adapters: duplicate plugin "${plugin}" — two adapters cannot share one plugin slot`)
+    }
+    byPlugin.add(plugin)
+    if (adapter.refusalTelemetry !== undefined) {
+      const normalized = validateRefusalTelemetry(adapter.refusalTelemetry)
+      for (const [reason, code] of Object.entries(normalized)) {
+        const existing = byReason.get(reason)
+        if (existing !== undefined && existing.code !== code) {
+          throw new Error(
+            `server adapters: refusalTelemetry conflict for reason "${reason}" — "${existing.plugin}" maps it to "${existing.code}" while "${plugin}" maps it to "${code}"`,
+          )
+        }
+        if (existing === undefined) {
+          byReason.set(reason, { code, plugin })
+        }
+      }
+    }
+  }
+}
+
 /** Collect every valid via-gateway refusal rule declared across the adapters,
  * independently of installed version matching or bridge registration.
  * Malformed rules are skipped entry by entry so one bad declaration never
