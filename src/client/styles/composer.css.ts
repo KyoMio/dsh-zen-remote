@@ -369,10 +369,14 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   body > div[role="menu"][data-zen-sheet="workspace"],
   ${MODEL_MENU} {
     position: fixed !important;
+    position-area: none !important;
+    position-anchor: auto !important;
+    position-try-fallbacks: none !important;
     left: 0 !important;
     right: 0 !important;
     bottom: 0 !important;
     top: auto !important;
+    margin: 0 !important;
     transform: none !important;
     width: 100% !important;
     min-width: 0 !important;
@@ -391,10 +395,14 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   }
   ${MODEL_MENU_PORTAL} {
     position: fixed !important;
+    position-area: none !important;
+    position-anchor: auto !important;
+    position-try-fallbacks: none !important;
     left: 0 !important;
     right: 0 !important;
     bottom: 0 !important;
     top: auto !important;
+    margin: 0 !important;
     transform: none !important;
     width: 100% !important;
     min-width: 0 !important;
