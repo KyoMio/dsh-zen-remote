@@ -3596,7 +3596,13 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       (value) => {
         slot.statusInFlight = false
         if (!alive || slot.removed || slots.get(slot.serverId) !== slot) return
-        if ((deps.getServerInvalidationEpoch?.(slot.serverId) ?? 0) !== serverEpochAtStart) return
+        if ((deps.getServerInvalidationEpoch?.(slot.serverId) ?? 0) !== serverEpochAtStart) {
+          if (slot.statusPending) {
+            slot.statusPending = false
+            runStatusSync(slot)
+          }
+          return
+        }
         const rows = isPlainObject(value) && Array.isArray(value.items) ? value.items : []
         for (const row of rows) {
           if (!isPlainObject(row) || typeof row.sessionId !== 'string' || row.sessionId === '') continue
@@ -3619,6 +3625,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         slot.statusInFlight = false
         if (!alive) return
         recordFailure('session/list', error instanceof RelayError ? error.code : 'internal')
+        if (slot.removed || slots.get(slot.serverId) !== slot) return
         if (slot.statusPending) {
           slot.statusPending = false
           runStatusSync(slot)
@@ -4117,12 +4124,42 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     (sessionPurgedAtSeq.get(`${serverId}\0${rawSessionId}`) ?? 0) > seqAtStart
   const isTargetPurgedSince = (targets: ReadonlyArray<VirtualParts>, seqAtStart: number | undefined): boolean =>
     seqAtStart !== undefined && targets.some((parts) => isPurgedSince(parts.serverId, parts.id, seqAtStart))
+  const isAttachedChildOrigin = (origin: unknown): boolean => origin === 'subagent' || origin === 'side'
+  const attachedParentIdsOfHeader = (header: unknown): string[] => {
+    if (!isPlainObject(header) || !isAttachedChildOrigin(header.origin)) return []
+    const selfId = typeof header.id === 'string' && header.id !== '' ? header.id : undefined
+    const out: string[] = []
+    for (const candidate of [header.parentSession, header.parentSessionId]) {
+      if (typeof candidate !== 'string' || candidate === '' || candidate === selfId) continue
+      if (!out.includes(candidate)) out.push(candidate)
+    }
+    return out
+  }
+  const attachedParentIdsOfAddress = (address: unknown): string[] => {
+    const normalized = normalizeSessionAddress(address)
+    if (normalized === undefined || normalized.parentSessionId === undefined || normalized.parentSessionId === normalized.sessionId) {
+      return []
+    }
+    return [normalized.parentSessionId]
+  }
+  const mergeParentIds = (a: readonly string[] | undefined, b: readonly string[] | undefined): string[] | undefined => {
+    if ((a === undefined || a.length === 0) && (b === undefined || b.length === 0)) return undefined
+    const out: string[] = []
+    for (const list of [a, b]) {
+      if (list === undefined) continue
+      for (const id of list) {
+        if (id !== '' && !out.includes(id)) out.push(id)
+      }
+    }
+    return out.length > 0 ? out : undefined
+  }
   const isFrameHeaderPurged = (frame: unknown, serverId: string, seqAtStart: number | undefined): boolean => {
     if (seqAtStart === undefined || !isPlainObject(frame) || !isPlainObject(frame.header)) return false
     const header = frame.header
     if (typeof header.id === 'string' && isPurgedSince(serverId, header.id, seqAtStart)) return true
-    if (typeof header.parentSessionId === 'string' && isPurgedSince(serverId, header.parentSessionId, seqAtStart)) return true
-    if (typeof header.parentSession === 'string' && isPurgedSince(serverId, header.parentSession, seqAtStart)) return true
+    for (const parentId of attachedParentIdsOfHeader(header)) {
+      if (isPurgedSince(serverId, parentId, seqAtStart)) return true
+    }
     return false
   }
   const filterSessionListSince = (remoteResult: unknown, serverId: string, seqAtStart: number): unknown => {
@@ -4251,7 +4288,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   // `baseline` with value.projections, `projection` with sessionId/seq/
   // changes) carries no session summary and no cwd, so a scan there could
   // never record anything.
-  type RemoteSessionCwd = { serverId: string; sessionId: string; cwd: string }
+  type RemoteSessionCwd = { serverId: string; sessionId: string; cwd: string; attachedParentIds?: readonly string[] }
   const remoteSessionCwds = new Map<string, RemoteSessionCwd>()
   const knownVirtualSessionsByServer = new Map<string, Set<string>>()
   const MAX_KNOWN_VIRTUAL_SESSIONS_PER_SERVER = 2000
@@ -4279,10 +4316,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   })
   const activeRemoteFollows = new Map<
     symbol,
-    { serverId: string; sessionId: string; sessionIds: ReadonlySet<string>; abort: () => void }
+    { serverId: string; sessionId: string; sessionIds: Set<string>; abort: () => void }
   >()
   let lastFollowedSession:
-    | { kind: 'remote'; serverId: string; sessionId: string; sessionIds: ReadonlySet<string> }
+    | { kind: 'remote'; serverId: string; sessionId: string; sessionIds: Set<string> }
     | { kind: 'local' }
     | undefined
   const hasSessionIntersection = (ids: ReadonlySet<string>, target: ReadonlySet<string>): boolean => {
@@ -4292,16 +4329,31 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     return false
   }
   const MAX_REMOTE_SESSION_CWDS = 200
-  const recordRemoteSessionCwd = (serverId: string, rawSessionId: unknown, cwd: unknown): void => {
+  const recordRemoteSessionCwd = (
+    serverId: string,
+    rawSessionId: unknown,
+    cwd: unknown,
+    attachedParentIds?: readonly string[],
+  ): void => {
     if (typeof rawSessionId !== 'string' || rawSessionId === '') return
     if (typeof cwd !== 'string' || cwd === '') return
     const key = toVirtual(serverId, rawSessionId)
+    const prev = remoteSessionCwds.get(key)
+    const mergedParents = mergeParentIds(
+      prev?.attachedParentIds,
+      attachedParentIds?.filter((id) => id !== rawSessionId),
+    )
     remoteSessionCwds.delete(key)
     if (remoteSessionCwds.size >= MAX_REMOTE_SESSION_CWDS) {
       const oldest = remoteSessionCwds.keys().next()
       if (oldest.done !== true) remoteSessionCwds.delete(oldest.value)
     }
-    remoteSessionCwds.set(key, { serverId, sessionId: rawSessionId, cwd })
+    remoteSessionCwds.set(key, {
+      serverId,
+      sessionId: rawSessionId,
+      cwd,
+      ...(mergedParents !== undefined ? { attachedParentIds: mergedParents } : {}),
+    })
   }
   const noteRemoteSessionListCwds = (remoteResult: unknown, serverId: string): void => {
     if (!isPlainObject(remoteResult) || !Array.isArray(remoteResult.items)) return
@@ -4314,7 +4366,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           : undefined
       if (id === undefined) continue
       rememberVirtualSessionId(toVirtual(serverId, id))
-      recordRemoteSessionCwd(serverId, id, item.cwd)
+      recordRemoteSessionCwd(serverId, id, item.cwd, attachedParentIdsOfHeader(item))
     }
   }
   const resolveRemoteFileScope = (rawPath: string): { serverId: string; sessionId: string } | undefined => {
@@ -4496,22 +4548,43 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   const purgeRemovedWorkspaceSessions = (serverId: string, rawSessionIds: readonly string[]): void => {
     if (serverId === '' || rawSessionIds.length === 0) return
     const rawSet = new Set<string>()
-    const purgedVirtualIds = new Set<string>()
     for (const rawId of rawSessionIds) {
       if (typeof rawId !== 'string' || rawId === '') continue
       rawSet.add(rawId)
-      purgedVirtualIds.add(toVirtual(serverId, rawId))
     }
     if (rawSet.size === 0) return
-    purgeSeq += 1
-    for (const rawId of rawSet) {
-      sessionPurgedAtSeq.set(`${serverId}\0${rawId}`, purgeSeq)
-    }
+    const allPurgedRawIds = new Set<string>(rawSet)
+    const matchedFollows: Array<{ token: symbol; abort: () => void }> = []
     for (const [token, rec] of [...activeRemoteFollows]) {
       if (rec.serverId === serverId && hasSessionIntersection(rec.sessionIds, rawSet)) {
-        rec.abort()
-        activeRemoteFollows.delete(token)
+        matchedFollows.push({ token, abort: rec.abort })
+        for (const sid of rec.sessionIds) allPurgedRawIds.add(sid)
       }
+    }
+    for (const rec of remoteSessionCwds.values()) {
+      if (rec.serverId !== serverId || rec.attachedParentIds === undefined) continue
+      if (rec.attachedParentIds.some((parentId) => rawSet.has(parentId))) {
+        allPurgedRawIds.add(rec.sessionId)
+      }
+    }
+    const matchedTokens = new Set(matchedFollows.map((entry) => entry.token))
+    for (const [token, rec] of [...activeRemoteFollows]) {
+      if (matchedTokens.has(token)) continue
+      if (rec.serverId === serverId && hasSessionIntersection(rec.sessionIds, allPurgedRawIds)) {
+        matchedFollows.push({ token, abort: rec.abort })
+      }
+    }
+    const purgedVirtualIds = new Set<string>()
+    for (const rawId of allPurgedRawIds) {
+      purgedVirtualIds.add(toVirtual(serverId, rawId))
+    }
+    purgeSeq += 1
+    for (const rawId of allPurgedRawIds) {
+      sessionPurgedAtSeq.set(`${serverId}\0${rawId}`, purgeSeq)
+    }
+    for (const entry of matchedFollows) {
+      activeRemoteFollows.delete(entry.token)
+      entry.abort()
     }
     const known = knownVirtualSessionsByServer.get(serverId)
     if (known !== undefined) {
@@ -4529,11 +4602,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     if (
       lastFollowedSession?.kind === 'remote' &&
       lastFollowedSession.serverId === serverId &&
-      hasSessionIntersection(lastFollowedSession.sessionIds, rawSet)
+      hasSessionIntersection(lastFollowedSession.sessionIds, allPurgedRawIds)
     ) {
       lastFollowedSession = undefined
     }
-    for (const rawId of rawSet) {
+    for (const rawId of allPurgedRawIds) {
       bumpSessionInvalidationEpoch(serverId, rawId)
       historyCache?.deleteSessionFamily(serverId, rawId)
     }
@@ -5390,6 +5463,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     rawAddress?: SessionAddressInput,
     purgeSeqAtStart?: number,
     hasCallerSignal = signal !== undefined,
+    followSessionIds?: Set<string>,
   ): AsyncGenerator<unknown> {
     let client = initialClient
     let first = true
@@ -5397,13 +5471,36 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     let current = upstream
     let leaveFg: (() => void) | undefined = enterForeground(serverId)
     let reopenDelayMs = REMOTE_REOPEN_FIRST_MS
+    const observedIds = followSessionIds ?? new Set(claimed.filter((parts) => parts.serverId === serverId).map((parts) => parts.id))
+    const observeHeader = (header: unknown): void => {
+      if (!isPlainObject(header)) return
+      if (typeof header.id === 'string' && header.id !== '') observedIds.add(header.id)
+      for (const parentId of attachedParentIdsOfHeader(header)) observedIds.add(parentId)
+    }
+    const isObservedPurged = (): boolean => {
+      if (purgeSeqAtStart === undefined) return false
+      for (const id of observedIds) {
+        if (isPurgedSince(serverId, id, purgeSeqAtStart)) return true
+      }
+      return false
+    }
     const callerAborted = (): boolean => signal?.aborted === true
-    const purged = (): boolean => isTargetPurgedSince(claimed, purgeSeqAtStart)
+    const purged = (): boolean => isTargetPurgedSince(claimed, purgeSeqAtStart) || isObservedPurged()
+    const addressParents = attachedParentIdsOfAddress(rawAddress)
     try {
       while (true) {
         try {
           for await (const frame of current) {
             if (callerAborted() || purged() || (endpoint === 'session/follow' && isFrameHeaderPurged(frame, serverId, purgeSeqAtStart))) return
+            if (
+              endpoint === 'session/follow' &&
+              isPlainObject(frame) &&
+              (frame.type === 'snapshot' || frame.type === 'snapshot-sync') &&
+              isPlainObject(frame.header)
+            ) {
+              observeHeader(frame.header)
+              if (purged()) return
+            }
             if (first || reopened) {
               const wasFirst = first
               first = false
@@ -5424,7 +5521,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               frame.type === 'snapshot' &&
               isPlainObject(frame.header)
             ) {
-              recordRemoteSessionCwd(serverId, frame.header.id, frame.header.cwd)
+              recordRemoteSessionCwd(
+                serverId,
+                frame.header.id,
+                frame.header.cwd,
+                mergeParentIds(attachedParentIdsOfHeader(frame.header), addressParents),
+              )
             }
             yield rewriteFrame(endpoint, frame, serverId, remoteDefaultOf(serverId))
           }
@@ -5460,11 +5562,26 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     cachedInitial: ReturnType<SessionHistoryCache['getSnapshot']>,
     purgeSeqAtStart?: number,
     hasCallerSignal = signal !== undefined,
+    followSessionIds?: Set<string>,
   ): AsyncGenerator<unknown> {
     if (historyCache === undefined) return
     const wantsAssistantStream = isPlainObject(clone) && isPlainObject(clone.request) && clone.request.assistantStream === true
+    const observedIds = followSessionIds ?? new Set(claimed.filter((parts) => parts.serverId === serverId).map((parts) => parts.id))
+    const observeHeader = (header: unknown): void => {
+      if (!isPlainObject(header)) return
+      if (typeof header.id === 'string' && header.id !== '') observedIds.add(header.id)
+      for (const parentId of attachedParentIdsOfHeader(header)) observedIds.add(parentId)
+    }
+    const isObservedPurged = (): boolean => {
+      if (purgeSeqAtStart === undefined) return false
+      for (const id of observedIds) {
+        if (isPurgedSince(serverId, id, purgeSeqAtStart)) return true
+      }
+      return false
+    }
+    const addressParents = attachedParentIdsOfAddress(rawAddress)
     const callerAborted = (): boolean => signal?.aborted === true
-    const isStoppedOrPurged = (): boolean => callerAborted() || isTargetPurgedSince(claimed, purgeSeqAtStart)
+    const isStoppedOrPurged = (): boolean => callerAborted() || isTargetPurgedSince(claimed, purgeSeqAtStart) || isObservedPurged()
 
     const consumeTail = async function* (
       iter: AsyncIterator<unknown>,
@@ -5522,11 +5639,18 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         abortParked()
         return
       }
+      observeHeader(rawSnap.header)
       historyCache.putSnapshot(serverId, rawAddress, rawSnap, 'visited')
       const snapToYield = prepareSnapshotForYield(rawSnap, wantsAssistantStream, true)
       clearClosed(claimed)
       if (isPlainObject(snapToYield.header)) {
-        recordRemoteSessionCwd(serverId, snapToYield.header.id, snapToYield.header.cwd)
+        observeHeader(snapToYield.header)
+        recordRemoteSessionCwd(
+          serverId,
+          snapToYield.header.id,
+          snapToYield.header.cwd,
+          mergeParentIds(attachedParentIdsOfHeader(snapToYield.header), addressParents),
+        )
       }
       if (isStoppedOrPurged() || isFrameHeaderPurged(snapToYield, serverId, purgeSeqAtStart)) {
         releaseFg()
@@ -5559,7 +5683,13 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const cachedSnapYield = prepareSnapshotForYield(cachedInitial.snapshot, wantsAssistantStream)
     clearClosed(claimed)
     if (isPlainObject(cachedSnapYield.header)) {
-      recordRemoteSessionCwd(serverId, cachedSnapYield.header.id, cachedSnapYield.header.cwd)
+      observeHeader(cachedSnapYield.header)
+      recordRemoteSessionCwd(
+        serverId,
+        cachedSnapYield.header.id,
+        cachedSnapYield.header.cwd,
+        mergeParentIds(attachedParentIdsOfHeader(cachedSnapYield.header), addressParents),
+      )
     }
 
     let client = initialClient
@@ -5612,6 +5742,14 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           const activeIter = iter
           const firstFrame = firstStep.value
           if (isFrameHeaderPurged(firstFrame, serverId, purgeSeqAtStart)) return
+          if (
+            isPlainObject(firstFrame) &&
+            (firstFrame.type === 'snapshot' || firstFrame.type === 'snapshot-sync') &&
+            isPlainObject(firstFrame.header)
+          ) {
+            observeHeader(firstFrame.header)
+            if (isStoppedOrPurged()) return
+          }
           if (!isPlainObject(firstFrame) || (firstFrame.type !== 'snapshot' && firstFrame.type !== 'snapshot-sync')) {
             yield rewriteFrame('session/follow', firstFrame, serverId, remoteDefaultOf(serverId))
             yield* consumeTail(activeIter, 0, client, () => upstreamAbort.abort())
@@ -6613,16 +6751,22 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           const wantsAssistantStream =
             isPlainObject(offlineClone) && isPlainObject(offlineClone.request) && offlineClone.request.assistantStream === true
           const cachedSnapYield = prepareSnapshotForYield(cached.snapshot, wantsAssistantStream)
-          if (!isTargetPurgedSince(offlineTargetIds, offlinePurgeSeq) && !isFrameHeaderPurged(cachedSnapYield, offlineFollowServerId, offlinePurgeSeq)) {
-            clearClosed(offlineTargetIds)
-            if (isPlainObject(cachedSnapYield.header)) {
-              recordRemoteSessionCwd(offlineFollowServerId, cachedSnapYield.header.id, cachedSnapYield.header.cwd)
-            }
-          }
           const claimed = offlineTargetIds[0]
           const offlineSessionIds = new Set(
             offlineTargetIds.filter((parts) => parts.serverId === claimed.serverId).map((parts) => parts.id),
           )
+          if (!isTargetPurgedSince(offlineTargetIds, offlinePurgeSeq) && !isFrameHeaderPurged(cachedSnapYield, offlineFollowServerId, offlinePurgeSeq)) {
+            clearClosed(offlineTargetIds)
+            if (isPlainObject(cachedSnapYield.header)) {
+              for (const parentId of attachedParentIdsOfHeader(cachedSnapYield.header)) offlineSessionIds.add(parentId)
+              recordRemoteSessionCwd(
+                offlineFollowServerId,
+                cachedSnapYield.header.id,
+                cachedSnapYield.header.cwd,
+                mergeParentIds(attachedParentIdsOfHeader(cachedSnapYield.header), attachedParentIdsOfAddress(offlineAddress)),
+              )
+            }
+          }
           const linkedAbort = createLinkedAbort(signal)
           rememberVirtualSessionId(toVirtual(claimed.serverId, claimed.id))
           lastFollowedSession = {
@@ -6643,6 +6787,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               if (
                 linkedAbort.signal.aborted ||
                 isTargetPurgedSince(offlineTargetIds, offlinePurgeSeq) ||
+                [...offlineSessionIds].some((id) => isPurgedSince(offlineFollowServerId, id, offlinePurgeSeq)) ||
                 isFrameHeaderPurged(cachedSnapYield, offlineFollowServerId, offlinePurgeSeq)
               ) {
                 return
@@ -6702,6 +6847,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     let clone: unknown
     let held: AsyncGenerator<unknown>
     let followTargetIds = virtuals
+    let followSessionIds: Set<string> | undefined
     try {
       clone = structuredClone(args)
       const fields = allClientFields(endpoint)
@@ -6715,12 +6861,18 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (isSessionFollow && followAddressValid) {
         followTargetIds = mergeUniqueParts([virtuals, sessionPartsOfAddress(serverId, rawFollowAddress)])
       }
+      if (isSessionFollow && followTargetIds.length > 0) {
+        const claimedServerId = followTargetIds[0].serverId
+        followSessionIds = new Set(
+          followTargetIds.filter((parts) => parts.serverId === claimedServerId).map((parts) => parts.id),
+        )
+      }
 
       if (isSessionFollow && historyCache !== undefined && followAddressValid) {
         const handoff = historyCache.takeHandoff(serverId, rawFollowAddress)
         const cached = handoff === undefined ? historyCache.getSnapshot(serverId, rawFollowAddress, { promoteToVisited: true }) : undefined
         if (handoff !== undefined || cached !== undefined) {
-          held = followSessionSwr(client, serverId, followTargetIds, streamSignal, clone, rawFollowAddress, handoff, cached, followPurgeSeq, hasCallerSignal)
+          held = followSessionSwr(client, serverId, followTargetIds, streamSignal, clone, rawFollowAddress, handoff, cached, followPurgeSeq, hasCallerSignal, followSessionIds)
         } else {
           upstream = client.openStream(namespace, method, clone, streamSignal)
           held = rewriteUpstream(
@@ -6734,6 +6886,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             rawFollowAddress,
             followPurgeSeq,
             hasCallerSignal,
+            followSessionIds,
           )
         }
       } else {
@@ -6760,6 +6913,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           followAddressValid ? rawFollowAddress : undefined,
           followPurgeSeq,
           hasCallerSignal,
+          followSessionIds,
         )
       }
     } catch (error) {
@@ -6770,9 +6924,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
     if (isSessionFollow) {
       const claimed = followTargetIds[0]
-      const sessionIds = new Set(
-        followTargetIds.filter((parts) => parts.serverId === claimed.serverId).map((parts) => parts.id),
-      )
+      const sessionIds = followSessionIds ?? new Set<string>()
       rememberVirtualSessionId(toVirtual(claimed.serverId, claimed.id))
       lastFollowedSession = { kind: 'remote', serverId: claimed.serverId, sessionId: claimed.id, sessionIds }
       const token = Symbol()
