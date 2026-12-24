@@ -20,6 +20,7 @@ import { ensurePeerIdentity } from '../../lib/state-store.js';
 import { startGateway } from '../dist/main.js';
 import { deriveHostedRouteId } from '../dist/pwa-tunnel/domain.js';
 import { ADMIN_EMAIL, ADMIN_PASSWORD, makeTmpDir, waitFor } from './helpers/fixtures.mjs';
+import { createCleanupStack } from './helpers/cleanup.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const LAN_GATE_SCRIPT = path.resolve(HERE, '..', '..', 'lan-gate-server.cjs');
@@ -725,7 +726,9 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
   });
 
   test('HostedPwaManager delivers gateway STUN fallback and static TURN iceServers strictly via /pwa/direct/ice and not pwaBoot HTML', { timeout: 25_000 }, async (t) => {
+    const cleanup = createCleanupStack(t);
     const tmpRoot = makeTmpDir('zr-cross-ice-e2e-');
+    cleanup.rmTempDir(tmpRoot);
     const gwDataDir = path.join(tmpRoot, 'gw-data');
     const pluginHome = path.join(tmpRoot, 'plugin-home');
     fs.mkdirSync(gwDataDir, { recursive: true });
@@ -750,7 +753,7 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
     });
     await new Promise((resolve) => upstreamServer.listen(0, '127.0.0.1', resolve));
     const upstreamPort = upstreamServer.address().port;
-    t.after(() => upstreamServer.close());
+    cleanup.add(() => new Promise((resolve) => upstreamServer.close(() => resolve())));
 
     const gw = await startGateway({
       port: 0,
@@ -767,10 +770,7 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       pwaBaseDomain: 'gw-ice.example.test',
       iceServers: staticIceServers,
     });
-    t.after(async () => {
-      await gw.close();
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-    });
+    cleanup.add(() => gw.close());
 
     const loginRes = await httpRequest(gw.base, 'POST', '/api/v1/auth/login', {
       body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD },
@@ -811,7 +811,7 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    t.after(async () => {
+    cleanup.add(async () => {
       if (lanGateProc.exitCode !== null || lanGateProc.signalCode !== null) return;
       const exited = once(lanGateProc, 'exit');
       const timer = setTimeout(() => lanGateProc.kill('SIGKILL'), 2000);
@@ -839,7 +839,7 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       getLocalGatewayPort: () => lanGatePort,
       getHostedSecret: () => hostedSecret,
     });
-    t.after(() => manager.stop());
+    cleanup.add(() => manager.stop());
 
     const assignment = await manager.syncNow();
     assert.ok(assignment && assignment.enabled);

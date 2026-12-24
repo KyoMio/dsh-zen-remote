@@ -13,6 +13,7 @@ const { generatePeerIdentity, generateEphemeralX25519, buildPeerHandshakeEnvelop
 const { encodeFrameHeader, packEncryptedFrame, PeerFrameType, PEER_FRAME_MAGIC, PEER_FRAME_VERSION } = require('../lib/peer/wire.js')
 const { createRelayHandler } = require('../lib/relay-server.js')
 const { createShareStore } = require('../lib/share-store.js')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
 const NETWORK_ID = '0123456789abcdef'
 const immediate = () => new Promise((resolve) => setImmediate(resolve))
@@ -30,7 +31,8 @@ function pair(t, handler) {
       setImmediate(() => to.handleOpenedFrame({ srcNodeId: identity.nodeId, frameType, streamId, ack }, payload))
     })
   }
-  t.after(() => { A.close(); B.close() })
+  const registerCleanup = typeof t.add === 'function' ? (fn) => t.add(fn) : (fn) => t.after(fn)
+  registerCleanup(() => { A.close(); B.close() })
   return { A, B, fetch: A.createFetchForPeer(b.nodeId), sa: A.sessions.get(b.nodeId), sb: B.sessions.get(a.nodeId) }
 }
 
@@ -79,8 +81,9 @@ async function responseWithin(promise) {
 
 for (const method of ['follow', 'control']) {
   test(`peer ${method}: large opening frame does not block later events`, { timeout: 5000 }, async (t) => {
+    const cleanup = createCleanupStack(t)
     const home = mkdtempSync(join(tmpdir(), 'zr-backpressure-'))
-    t.after(() => rmSync(home, { recursive: true, force: true }))
+    cleanup.rmTempDir(home)
     const store = createShareStore({ file: join(home, 'shares.json'), idleHours: 48 })
     store.share('session-test')
     const padding = 'x'.repeat(200000)
@@ -106,11 +109,11 @@ for (const method of ['follow', 'control']) {
         }
       })() },
     })
-    t.after(() => handler.closeAll())
-    const { fetch } = pair(t, handler)
+    cleanup.add(() => handler.closeAll())
+    const { fetch } = pair(cleanup, handler)
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 2000)
-    t.after(() => { clearTimeout(timer); controller.abort() })
+    cleanup.add(() => { clearTimeout(timer); controller.abort() })
     const res = await fetch('http://peer/_dsh/zen-remote/relay/v1/stream', {
       method: 'POST', signal: controller.signal,
       body: JSON.stringify({ namespace: 'session', method, args: method === 'follow' ? { request: { address: { kind: 'session', sessionId: 'session-test' } } } : {} }),
