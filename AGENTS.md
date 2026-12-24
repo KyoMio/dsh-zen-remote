@@ -31,7 +31,7 @@ pnpm --dir gateway-server verify && pnpm --dir gateway-server build && pnpm --di
 机器门禁均挂入 `pnpm verify` / `pnpm test` 且报错自带修复指引（明细见 `docs/guardrails.md`，新增门禁勿回写本文件）。以下只留静态检查覆盖不到的边界与事故教训：
 
 - **产物与发布隔离**：`lib/` 不入 Git、不手改，手写网关服务端在根目录 `lan-gate-server.cjs`；`gateway-server/` 刻意不进 npm 包，严禁 `git add -f` 被 `.gitignore` 忽略的设计/过程文档。
-- **进程与安全边界**：网关保持子进程边界；`LAN_GATE_RELAY_SECRET` 每次 apply 现生成并仅经环境变量传给子进程，不落盘、不外部指定；新增远程方法同步登记 `src/relay-access.ts` 与 `src/intercept.ts`，禁止通用扫描参数里的会话 id（全局读靠输出过滤）；`src/adapters/` 与 `src/client/adapter-rules/` 均须可整目录插拔且协作声明永远优先。
+- **进程与安全边界**：网关保持子进程边界；`LAN_GATE_RELAY_SECRET` 每次 apply 现生成并仅经环境变量传给子进程，不落盘、不外部指定；新增远程方法同步登记 `src/relay-access.ts` 与 `src/intercept.ts`，禁止通用扫描参数里的会话 id（全局读靠输出过滤）；`src/adapters/` 与 `src/client/adapter-rules/` 的适配器实现均须可插拔（保留静态注册表入口、清空数组即可编译运行），且插件桥注册时协作声明永远优先。
 - **桌面端与宿主形状**：DSH 桌面端主进程会删掉 `Origin`/`Sec-Fetch-Site`，`src/http.ts` 的 `sameOriginPost` 对双缺必须放行（只拒跨站）；≥1024px 桌面必须逐像素 no-op；`Config` 每字段都是 volatile，须经 `unwrapVolatile`/`resolveConfig` 现场读取；禁止用 `:has()` 猜宿主 DOM 层数，结构判断用 JS 沿父节点上溯。
 - **界面时序与缓存**：隐藏宿主刚渲染元素优先用 CSS（`src/client/styles/turn-fold.css.ts` 的 `BORN_FOLDED`），否则在 MutationObserver 同步微任务执行，勿用 `requestAnimationFrame`（晚一帧必闪）；首帧壳只能由 `injectBootShell` 内联注入 `#dsh-zen-boot`，手机首页在真实列表或确认空态就绪后同步接管，12 秒进入慢加载重试态（无 30 秒盲淡出）；`immutable` 长缓存仅给哈希形状 `/assets/` 与 `?rev=<hex>` 且非 HTML；排版归 `src/client/styles/`，壳级规则归 `pwa/app.css`。
 - **联调与实测纪律**：同机联调客户端须填局域网 IP 连网关（回环无转发头会跳过设备令牌）；改界面在 `127.0.0.1:3080` 现有会话用 `getComputedStyle` 实测，**禁止为验证新建会话或发消息**（耗真实 token），后台标签 rAF 不触发属观测假象。

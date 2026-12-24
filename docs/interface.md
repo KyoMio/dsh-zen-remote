@@ -101,12 +101,12 @@ v1.0.0（fork 自 [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-
 - 底排控件全部图标化（附件 · 权限 · 模型 · 上下文环 · 发送），不再是挤在一起的文字按钮；
 - 权限、模型这两个官方弹出菜单被 CSS 整成从底部升起的 sheet 样式（结构还是官方的，只换了皮肤）；
 - `conversation.input.dock` 里的入口（git 分支等）压成一行可横滚的 mini chips，挪到输入卡外上方；
-- 例外是对 5 类非 chip 的扩展块豁免出 26px 胶囊笼子（`src/client/styles/composer.css.ts`）：DSH 原生待办卡片（`[data-testid="todo-panel"]`，展开后由官方自限高 180px 并内部滚动）、排队消息坞（`[data-queue-dock]`）、附件预览条（`[data-mobile-nav="attach-chips"]`）、目标状态条（`[data-goal-bar]`）与时间线任务进度条（`.timeline-dock`）。当 dock 中存在上述任一扩展块时自动换行，让扩展块独占整行并保持自然高度，其余 mini chips 仍在顶部横滑行共享空间；
+- 例外是对 6 类非 chip 的扩展块豁免出 26px 胶囊笼子（`src/client/styles/composer.css.ts`）：DSH 原生待办卡片（`[data-testid="todo-panel"]`，展开后由官方自限高 180px 并内部滚动）、远程会话状态横幅（`[data-zen-remote="remote-banner"]`）、排队消息坞（`[data-queue-dock]`）、附件预览条（`[data-mobile-nav="attach-chips"]`）、目标状态条（`[data-goal-bar]`）与时间线任务进度条（`.timeline-dock`）。其中除 `remote-banner` 外的 5 类换行触发器存在时通过 `:has(...)` 让 dock 自动换行，使扩展块独占整行并保持自然高度，其余 mini chips 仍在顶部横滑行共享空间；
 - 消息列表底部沿用宿主 `composerSeat` 的渐隐。顶部由会话顶栏绘制，滚动区保留原生裁剪。
 
 ### 会话信息卡
 
-会话页头部的 ⓘ 打开一张底部信息卡，把原来占位置的统计栏收纳进来：轮次/步数、输出速度、首字延迟、模型耗时、工具耗时、缓存命中与 Token 收支六格统计、Chat/Trajectory 切换、以及导出日志/重命名/Fork 会话/归档四个操作。六格统计（`[data-mobile-nav="info-stats"]`，3 列）与操作按钮区（`[data-mobile-nav="info-actions"]`，2 列）均采用 `minmax(0, 1fr)` 网格轨道，配合单元格 `min-width: 0` 与 `overflow-wrap: anywhere` 收缩规则，避免窄屏或长文案撑破信息卡。
+会话页头部的 ⓘ 打开一张底部信息卡，把原来占位置的统计栏收纳进来：轮次/步数、输出速度、首字延迟、模型耗时、工具耗时、缓存命中与 Token 收支六格统计、Chat/Trajectory 切换、以及导出日志/重命名/Fork 会话/归档/分享图五个操作。六格统计（`[data-mobile-nav="info-stats"]`，3 列）与操作按钮区（`[data-mobile-nav="info-actions"]`，2 列）均采用 `minmax(0, 1fr)` 网格轨道，配合单元格 `min-width: 0` 与 `overflow-wrap: anywhere` 收缩规则，避免窄屏或长文案撑破信息卡。
 
 ### 回合过程折叠
 
@@ -115,7 +115,7 @@ Chat 视图里，同一回合内的推理块、工具调用块默认折叠成一
 ### 手势
 
 - 会话页左边缘往右滑 = 关闭最顶层浮层/抽屉或返回列表：左缘起滑前先经 `isInsideHorizontallyScrolledContainer` 检查是否位于已横向滚动（`scrollWidth > clientWidth && scrollLeft > 0`）的容器内，避免与代码块、表格或横向 chips 滚动冲突；触发后统一优先调用 `history-nav.ts` 的 `popTopLayer({ excludeIds: [SESSION_LAYER] })`（尊重层级的 `isBusy` 忙碌守卫，非空则直接消费），未命中历史栈顶层时再按优先级依次关闭 `SHEET_SELECTORS` 顶层抽屉、展开的右侧栏，最后在会话视图派发返回列表事件；
-- 各类底部 sheet 支持下滑关闭，`SHEET_SELECTORS` 统一涵盖并按顶层优先级排序：`share-range-sheet`（分享范围选择，叠在信息卡之上）、`info-sheet`（会话信息卡）、`pwa-install-sheet`（PWA 安装引导）与 `home-sheet`（工作区切换 / chips 自定义单），权限/模型菜单同样支持下滑关闭；处于 `aria-busy="true"` 时禁止拖拽或手势关闭。
+- 4 类插件自有底部 sheet 支持下滑关闭，`SHEET_SELECTORS`（`src/client/effects/gestures.ts`）统一涵盖并按顶层优先级排序：`share-range-sheet`（分享范围选择，叠在信息卡之上）、`info-sheet`（会话信息卡）、`pwa-install-sheet`（PWA 安装引导）与 `home-sheet`（工作区切换 / chips 自定义单）；处于 `aria-busy="true"` 时禁止拖拽或手势关闭（官方权限/模型弹出菜单不走此下滑手势，改由 `effects/modal-back.ts` 与 Escape 兜底关闭）。
 
 **安卓系统返回手势（2026-08-20）**：安卓边缘内滑就是浏览器的「后退」，而手机端的
 两级页面栈原本是纯 store 状态、从不压历史记录，于是后退发现无处可退 → 直接退出
@@ -124,9 +124,8 @@ PWA，再进来就是冷启动。插件自己的边缘手势也触发不了—�
 
 系统手势**拦不掉**（`systemGestureExclusionRects` 是原生 App 的 API），只能接住：
 `history-nav.ts` 维护一个「可关闭层」栈并镜像进 `history`，同时向自定义手势暴露
-`popTopLayer` 与可选 `isBusy` 守卫（浏览器/系统原生 `popstate` 无法拦截，仍按历史深度回退执行 `close`）。进会话压一层、开信息卡
-再压一层，系统返回与左缘右滑于是统一变成「先关最顶层弹层/抽屉、再退回列表」，在列表按返回才退出应用（根
-页面本该如此）。官方对话框、composer 的权限/模型 sheet、第三方面板由
+`popTopLayer` 与可选 `isBusy` 守卫（浏览器/系统原生 `popstate` 无法拦截，仍按历史深度回退执行 `close`）。对已入栈的可关闭层（如进会话压一层、开信息卡再压一层，以及 `effects/modal-back.ts` 接管的弹窗），系统返回与左缘右滑统一变成「先关最顶层已入栈弹层、再退回列表」，在列表按返回才退出应用（根
+页面本该如此）；首页工作区切换与 chips 自定义单则通过 `setSheet` 切换本地状态（未压入历史栈），左缘右滑由 `src/client/effects/gestures.ts` 的 `SHEET_SELECTORS` DOM 回退兜底关闭。官方对话框、composer 的权限/模型 sheet、第三方面板由
 `effects/modal-back.ts` 统一接管：它们的开关状态都锁在各自组件里没有公开 setter，
 但共享一个 DOM 契约——打开时是 `[aria-modal="true"]`、按 Escape 关闭，所以按契约
 兜底即可，不必为每个插件写适配。
@@ -178,7 +177,7 @@ PWA，再进来就是冷启动。插件自己的边缘手势也触发不了—�
 
 ### 安全区体系与 iOS 26.x 视口缩水
 
-页面各表面的安全区留白统一收进可注入的 CSS 变量（`--mnav-sat`/`--mnav-sab`），平时读 `env(safe-area-inset-*)`，调试参数在时可以整体假冒；在此基础上，`base.css.ts` 与 `header.css.ts` 进一步定义顶栏高度变量 `--mnav-header-height`（默认 `48px`，`<768px` 手机断点覆写为 `76px`）与统一浮层避让偏移变量 `--mnav-overlay-top: calc(var(--mnav-sat) + var(--mnav-header-height) + 8px)`，供会话连接横幅与第三方浮层等表面复用，避免与状态栏及两行会话顶栏重叠。同时，移动端弹层与横屏矮屏下的设置弹窗（`max-width: 1023px` 且 `max-height: 480px` 的 `orientation: landscape`，见 `src/client/settings/settings-css.ts` 与 `src/client/styles/layout.css.ts`）通过 `--mnav-vvt` / `--mnav-vvh` 可视视口变量约束顶部偏移与最大高度，并开启内部垂直滚动（`overflow-y: auto`），防止键盘弹出或横屏时弹窗被裁切。
+页面各表面的安全区留白统一收进可注入的 CSS 变量（`--mnav-sat`/`--mnav-sab`），平时读 `env(safe-area-inset-*)`，调试参数在时可以整体假冒；在此基础上，`base.css.ts` 与 `header.css.ts` 进一步定义顶栏高度变量 `--mnav-header-height`（默认 `48px`，`<768px` 手机断点覆写为 `76px`）与统一浮层避让偏移变量 `--mnav-overlay-top: calc(var(--mnav-sat) + var(--mnav-header-height) + 8px)`，供会话连接横幅与第三方浮层等表面复用，避免与状态栏及两行会话顶栏重叠。各类移动端弹窗与抽屉按场景分治约束高度与滚动：插件设置页内弹窗（`src/client/settings/settings-css.ts`）在横屏矮屏（`max-width: 1023px`、`max-height: 480px`、`orientation: landscape`）下以 `--mnav-vvt` / `--mnav-vvh` 约束内边距与最大高度并启用 `overflow-y: auto`；宿主设置面板（`src/client/styles/layout.css.ts`）在移动端统一以 `--mnav-sat` + `--mnav-vvt` 定位顶部并以 `min(800px, calc(var(--mnav-vvh, 100dvh) - 24px - var(--mnav-sat) - var(--mnav-sab)))` 封顶高度；会话信息卡（`src/client/styles/info.css.ts`）则采用 `max-height: 82dvh` 与内部垂直滚动（`overflow-y: auto` + `overscroll-behavior: contain`）。
 
 这套补偿原本止步于 1023px 断点，若上游页面在非 desktop 设备带了 `viewport-fit=cover`，**宽幅平板的独立 PWA（≥1024px：iPad 横屏、12.9/13 吋 iPad 竖屏恰好 1024、安卓平板）**会画进状态栏下方而无人买单——顶部控件被系统区压住、难以点按。现由 `misc.css.ts` 一条 `(min-width: 1024px) and (display-mode: standalone)` 双门控的规则补偿：锚点是官方 AppFrame（`[data-shell-overlay]` 的直接父层，与 `findFrame()` 同源），`border-box` + 上下两个变量。桌面浏览器（display-mode 不匹配）、桌面 App（整个样式表被 `dshDesktop` 门挡掉）与一切 `env()` 为 0 的环境构造性 no-op，≥1024px 桌面逐像素不变的硬约束不受影响；规则由 `test/mobile-css-contracts.test.mjs` 钉住。
 
