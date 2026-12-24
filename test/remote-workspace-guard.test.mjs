@@ -1779,8 +1779,10 @@ test('installRemoteWorkspaceGuard blocks reveal always and takes over edit/renam
   assert.equal(classifyRemoteWorkspaceMenuLabel('在文件管理器中显示'), 'reveal')
   assert.equal(classifyRemoteWorkspaceMenuLabel('在文件浏览器中显示'), 'reveal')
   assert.equal(classifyRemoteWorkspaceMenuLabel('在文件夹中显示'), 'reveal')
+  assert.equal(classifyRemoteWorkspaceMenuLabel('在文件夹显示'), 'reveal')
   assert.equal(classifyRemoteWorkspaceMenuLabel('打开所在文件夹'), 'reveal')
   assert.equal(classifyRemoteWorkspaceMenuLabel('Reveal in Finder'), 'reveal')
+  assert.equal(classifyRemoteWorkspaceMenuLabel('Show in Folder'), 'reveal')
   assert.equal(classifyRemoteWorkspaceMenuLabel('Show in Explorer...'), 'reveal')
   assert.equal(classifyRemoteWorkspaceMenuLabel('Show in File Explorer'), 'reveal')
   assert.equal(classifyRemoteWorkspaceMenuLabel('Reveal in File Manager'), 'reveal')
@@ -1926,5 +1928,117 @@ test('installRemoteWorkspaceGuard blocks reveal always and takes over edit/renam
 
   clientCleanup?.()
   assert.equal(manageableStore.activeSubscribers, 0, 'detach must unsubscribe status store')
+})
+
+test('installRemoteWorkspaceGuard blocks real 0.4.0 reveal labels across click/Enter/Space and keeps gateway mode read-only (MF-04, MF-09)', async (t) => {
+  const dom = createMockDom()
+  const { trackCleanup } = installMockGlobals(t, dom)
+  const { doc, win, body, makeEl, makeEvent } = dom
+
+  const manageableStore = (() => {
+    const snap = {
+      ready: true,
+      view: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: 'Studio',
+        closed: {},
+        bridgedPlugins: [],
+        servers: {
+          a1b2c3d4: {
+            state: 'online',
+            versionMismatch: false,
+            serverName: 'Studio',
+            bridgedPlugins: [],
+            capabilities: ['workspace/manage'],
+          },
+        },
+        hasServersMap: true,
+        asOf: 1,
+      },
+    }
+    let subscribeCalls = 0
+    return {
+      get subscribeCalls() { return subscribeCalls },
+      getSnapshot: () => snap,
+      subscribe: () => {
+        subscribeCalls += 1
+        return () => {}
+      },
+    }
+  })()
+
+  const remoteRow = body.appendChild(makeEl('div', { role: 'treeitem', 'data-row-key': 'workspace:zr~a1b2c3d4~ws-1' }))
+  const triggerBtn = remoteRow.appendChild(makeEl('button', { 'data-context-menu-trigger': 'true', 'aria-controls': 'gw-menu' }, '...'))
+  const hints = []
+  const manageActions = []
+
+  let gwCleanup
+  installRemoteWorkspaceGuard(
+    { effect(fn) { gwCleanup = fn(); trackCleanup(() => gwCleanup?.()) } },
+    {
+      probeRole: async () => 'client',
+      lang: () => 'zh',
+      toastDurationMs: 60_000,
+      statusStore: manageableStore,
+      allowManage: false,
+      onHint: (kind, message) => hints.push({ kind, message }),
+      onManageAction: (req) => manageActions.push(req),
+    },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(manageableStore.subscribeCalls, 0, 'allowManage:false must not subscribe to remote status store')
+
+  const menu = body.appendChild(makeEl('div', { id: 'gw-menu', 'data-context-menu': '' }))
+  const editItem = menu.appendChild(makeEl('button', { role: 'menuitem' }, '编辑工作区…'))
+  const revealZhItem = menu.appendChild(makeEl('button', { role: 'menuitem' }, '在文件夹显示'))
+  const revealEnItem = menu.appendChild(makeEl('button', { role: 'menuitem' }, 'Show in Folder'))
+
+  doc.dispatchEvent(makeEvent('pointerdown', triggerBtn))
+  assert.equal(editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit')
+  assert.equal(revealZhItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'reveal')
+  assert.equal(revealEnItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'reveal')
+
+  const editClick = makeEvent('click', editItem)
+  doc.dispatchEvent(editClick)
+  assert.equal(editClick.defaultPrevented, true)
+  assert.equal(manageActions.length, 0)
+  assert.equal(hints[0].kind, 'edit')
+
+  doc.dispatchEvent(makeEvent('pointerdown', triggerBtn))
+  const revealZhClick = makeEvent('click', revealZhItem)
+  doc.dispatchEvent(revealZhClick)
+  assert.equal(revealZhClick.defaultPrevented, true)
+  assert.equal(hints[1].kind, 'reveal')
+
+  doc.dispatchEvent(makeEvent('pointerdown', triggerBtn))
+  const revealZhEnter = makeEvent('keydown', revealZhItem, { key: 'Enter' })
+  doc.dispatchEvent(revealZhEnter)
+  assert.equal(revealZhEnter.defaultPrevented, true)
+  assert.equal(hints[2].kind, 'reveal')
+
+  doc.dispatchEvent(makeEvent('pointerdown', triggerBtn))
+  const revealEnSpace = makeEvent('keydown', revealEnItem, { key: ' ' })
+  doc.dispatchEvent(revealEnSpace)
+  assert.equal(revealEnSpace.defaultPrevented, true)
+  assert.equal(hints[3].kind, 'reveal')
+
+  gwCleanup?.()
+  menu.remove()
+
+  // Default allowManage derives !isPwaGatewayContext(window)
+  win.__DSH_PWA__ = { lang: 'zh' }
+  let pwaCleanup
+  installRemoteWorkspaceGuard(
+    { effect(fn) { pwaCleanup = fn(); trackCleanup(() => pwaCleanup?.()) } },
+    {
+      probeRole: async () => 'client',
+      statusStore: manageableStore,
+    },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(manageableStore.subscribeCalls, 0, 'PWA gateway window must default allowManage to false')
+  pwaCleanup?.()
+  delete win.__DSH_PWA__
 })
 

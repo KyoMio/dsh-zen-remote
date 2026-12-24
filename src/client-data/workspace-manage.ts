@@ -316,6 +316,14 @@ function createRpcError(code: string, message: string): RemoteRpcError {
   return Object.assign(new Error(message), { rpcError: { code, message } })
 }
 
+function rethrowOrWrapNetworkError(err: unknown, signal?: AbortSignal): never {
+  if (signal?.aborted || (err instanceof Error && err.name === 'AbortError')) {
+    throw err
+  }
+  const message = err instanceof Error && err.message !== '' ? err.message : String(err)
+  throw createRpcError('network-error', message)
+}
+
 function extractErrorPayload(body: unknown, status: number): {
   code: string
   message: string
@@ -377,7 +385,13 @@ export function createRemoteWorkspaceApi(fetchImpl: typeof fetch = fetch): Remot
         includeHidden: input.includeHidden ?? true,
         ...(input.path !== undefined ? { path: input.path } : {}),
       }
-      const { status, ok, body } = await postJson(serverId, 'fs/list', payload, signal)
+      let result: { status: number; ok: boolean; body: unknown }
+      try {
+        result = await postJson(serverId, 'fs/list', payload, signal)
+      } catch (err) {
+        rethrowOrWrapNetworkError(err, signal)
+      }
+      const { status, ok, body } = result
       if (!ok || !isPlainObject(body) || body.ok !== true || !isPlainObject(body.listing)) {
         const err = extractErrorPayload(body, status)
         throw createRpcError(err.code, err.message)
@@ -386,10 +400,16 @@ export function createRemoteWorkspaceApi(fetchImpl: typeof fetch = fetch): Remot
     },
 
     async fsMkdir(serverId, input, signal) {
-      const { status, ok, body } = await postJson(serverId, 'fs/mkdir', {
-        path: input.path,
-        name: input.name,
-      }, signal)
+      let result: { status: number; ok: boolean; body: unknown }
+      try {
+        result = await postJson(serverId, 'fs/mkdir', {
+          path: input.path,
+          name: input.name,
+        }, signal)
+      } catch (err) {
+        rethrowOrWrapNetworkError(err, signal)
+      }
+      const { status, ok, body } = result
       if (!ok || !isPlainObject(body) || body.ok !== true || typeof body.path !== 'string') {
         const err = extractErrorPayload(body, status)
         throw createRpcError(err.code, err.message)

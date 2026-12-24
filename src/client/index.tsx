@@ -382,7 +382,7 @@ export function apply(ctx: ClientContext): void {
   // 以及无远程行时零写入。同样必须在桌面门之前挂载，桌面壳内的子客户端
   // / 节点端同样生效。
   installRemoteWorkspaceSidebar(ctx)
-  installRemoteWorkspaceGuard(ctx)
+  installRemoteWorkspaceGuard(ctx, { allowManage: !viaGateway })
   ctx.effect(() => {
     const tag = document.createElement('style')
     tag.dataset.plugin = 'dsh-zen-remote-workspace-manage'

@@ -47,6 +47,9 @@ export function CompactRemoteDirectoryBrowser({
 }: CompactRemoteDirectoryBrowserProps): ReactNode {
   const headingId = useId()
   const seqRef = useRef(0)
+  const createSeqRef = useRef(0)
+  const openRef = useRef(open)
+  openRef.current = open
   const abortRef = useRef<AbortController | null>(null)
   const listDirRef = useRef(listDirectory)
   listDirRef.current = listDirectory
@@ -81,6 +84,7 @@ export function CompactRemoteDirectoryBrowser({
       },
       (err: unknown) => {
         if (seq !== seqRef.current || controller?.signal.aborted) return
+        setSelectedPath(null)
         setError(readRpcErrorMessage(err))
         setLoading(false)
       },
@@ -88,8 +92,10 @@ export function CompactRemoteDirectoryBrowser({
   }, [])
 
   useEffect(() => {
+    openRef.current = open
     if (!open) {
       seqRef.current += 1
+      createSeqRef.current += 1
       abortRef.current?.abort()
       abortRef.current = null
       return
@@ -106,7 +112,9 @@ export function CompactRemoteDirectoryBrowser({
     setMkdirError(null)
     loadDirectory(undefined)
     return () => {
+      openRef.current = false
       seqRef.current += 1
+      createSeqRef.current += 1
       abortRef.current?.abort()
       abortRef.current = null
     }
@@ -126,33 +134,40 @@ export function CompactRemoteDirectoryBrowser({
     loadDirectory(target)
   }
 
+  const canCreateFolder = createDirectory !== undefined
+    && !locked
+    && !loading
+    && listing !== null
+    && listing.path !== ''
+
   const handleCreateDirectory = (event: FormEvent): void => {
     event.preventDefault()
-    if (createDirectory === undefined || listing === null || locked) return
+    if (!canCreateFolder || listing === null) return
     const name = mkdirName.trim()
     if (name === '') return
     const parentPath = listing.path
     const openSeq = seqRef.current
+    const createSeq = ++createSeqRef.current
     setCreating(true)
     setMkdirError(null)
     void createDirectory(parentPath, name).then(
       (createdPath) => {
-        if (openSeq !== seqRef.current) return
+        if (!openRef.current || openSeq !== seqRef.current || createSeq !== createSeqRef.current) return
         setCreating(false)
         setMkdirOpen(false)
         setMkdirName('')
         loadDirectory(parentPath, createdPath)
       },
       (err: unknown) => {
-        if (openSeq !== seqRef.current) return
+        if (!openRef.current || openSeq !== seqRef.current || createSeq !== createSeqRef.current) return
         setCreating(false)
         setMkdirError(readRpcErrorMessage(err))
       },
     )
   }
 
-  const canConfirm = !locked && !loading && listing !== null
-  const confirmTarget = selectedPath ?? listing?.path
+  const effectiveTarget = selectedPath ?? (listing?.path ?? '')
+  const canConfirm = !locked && !loading && listing !== null && error === null && effectiveTarget !== ''
 
   return (
     <ModalDialog
@@ -300,14 +315,14 @@ export function CompactRemoteDirectoryBrowser({
               value={mkdirName}
               placeholder={t('wsManage.dirNewFolderPlaceholder')}
               aria-label={t('wsManage.dirNewFolderPlaceholder')}
-              disabled={locked}
+              disabled={locked || loading || listing.path === ''}
               onChange={(e) => setMkdirName(e.target.value)}
             />
             <button
               type="submit"
               className="zr-dir-btn"
               data-variant="primary"
-              disabled={locked || mkdirName.trim() === ''}
+              disabled={!canCreateFolder || mkdirName.trim() === ''}
             >
               {creating ? t('wsManage.dirCreatingFolder') : t('wsManage.dirCreateFolder')}
             </button>
@@ -326,7 +341,7 @@ export function CompactRemoteDirectoryBrowser({
             <button
               type="button"
               className="zr-dir-btn"
-              disabled={locked}
+              disabled={!canCreateFolder}
               onClick={() => {
                 setMkdirOpen((prev) => !prev)
                 setMkdirError(null)
@@ -340,7 +355,16 @@ export function CompactRemoteDirectoryBrowser({
               type="checkbox"
               checked={showHidden}
               disabled={locked}
-              onChange={(e) => setShowHidden(e.target.checked)}
+              onChange={(e) => {
+                const nextShow = e.target.checked
+                setShowHidden(nextShow)
+                if (!nextShow && selectedPath !== null && listing !== null) {
+                  const selectedEntry = listing.entries.find((entry) => entry.path === selectedPath)
+                  if (selectedEntry?.hidden) {
+                    setSelectedPath(null)
+                  }
+                }
+              }}
             />
             <span>{t('wsManage.dirShowHidden')}</span>
           </label>
@@ -352,9 +376,9 @@ export function CompactRemoteDirectoryBrowser({
           type="button"
           className="zr-dir-btn"
           data-variant="primary"
-          disabled={!canConfirm || confirmTarget === undefined}
+          disabled={!canConfirm}
           onClick={() => {
-            if (confirmTarget !== undefined) onOpen(confirmTarget)
+            if (canConfirm && effectiveTarget !== '') onOpen(effectiveTarget)
           }}
         >
           {t('wsManage.dirOpen')}

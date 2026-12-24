@@ -1,5 +1,6 @@
 import type { ClientContext } from '../compat/types.ts'
 import { CLIENT_CONFIG_CHANGED_EVENT } from '../client-config.ts'
+import { isPwaGatewayContext } from '../pwa-install-guide.ts'
 import { probeClientConfigRole } from '../remote-share-register.ts'
 import { mutationTouchesSelector } from './dom-observer-bus.ts'
 import {
@@ -42,6 +43,7 @@ export interface RemoteWorkspaceGuardOptions {
   onHint?: (kind: RemoteWorkspaceActionKind, message: string) => void
   statusStore?: Pick<RemoteStatusStore, 'getSnapshot' | 'subscribe'>
   onManageAction?: (request: RemoteWorkspaceGuardManageRequest) => void
+  allowManage?: boolean
 }
 
 function detectGuardLang(): RemoteWorkspaceGuardLang {
@@ -153,6 +155,7 @@ export function installRemoteWorkspaceGuard(
   const probeRole = options.probeRole ?? probeClientConfigRole
   const readLang = options.lang ?? detectGuardLang
   const toastDurationMs = options.toastDurationMs ?? DEFAULT_TOAST_DURATION_MS
+  const allowManage = options.allowManage ?? (typeof window === 'undefined' ? true : !isPwaGatewayContext(window))
 
   ctx.effect(() => {
     if (typeof document === 'undefined') return () => {}
@@ -177,7 +180,7 @@ export function installRemoteWorkspaceGuard(
     let toastTimer: ReturnType<typeof setTimeout> | undefined
 
     const currentManageTarget = (): { workspaceId: string; serverId: string } | undefined => {
-      if (pendingRemoteWorkspaceId === undefined) return undefined
+      if (!allowManage || pendingRemoteWorkspaceId === undefined) return undefined
       const serverId = extractServerIdFromVirtualWorkspace(pendingRemoteWorkspaceId)
       if (serverId === undefined) return undefined
       if (!canManageRemoteServer(activeStatusStore?.getSnapshot().view, serverId)) return undefined
@@ -614,12 +617,14 @@ export function installRemoteWorkspaceGuard(
     const attach = (): void => {
       if (listenersAttached) return
       listenersAttached = true
-      const resolvedStore = options.statusStore ?? (typeof fetch === 'function' ? getRemoteStatusStore() : undefined)
-      if (resolvedStore !== undefined && unsubscribeStatus === undefined) {
-        activeStatusStore = resolvedStore
-        unsubscribeStatus = resolvedStore.subscribe(() => {
-          if (!disposed && active) syncMenus()
-        })
+      if (allowManage) {
+        const resolvedStore = options.statusStore ?? (typeof fetch === 'function' ? getRemoteStatusStore() : undefined)
+        if (resolvedStore !== undefined && unsubscribeStatus === undefined) {
+          activeStatusStore = resolvedStore
+          unsubscribeStatus = resolvedStore.subscribe(() => {
+            if (!disposed && active) syncMenus()
+          })
+        }
       }
       document.addEventListener('pointerdown', onTriggerPointerOrContext, true)
       document.addEventListener('contextmenu', onTriggerPointerOrContext, true)

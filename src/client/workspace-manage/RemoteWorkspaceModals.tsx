@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import type { RenderFactorySlot } from '@deepseek-ai/dsh-client-ui-slots'
 import { ModalDialog } from '../a11y/ModalDialog.tsx'
@@ -87,22 +87,23 @@ function findEnvironmentById(
   return environments.find((env) => env.environmentId === envId)
 }
 
-function extractDirResources(
-  workspace: RemoteWorkspaceRowLike,
+function extractEnvironmentDirResources(
   environment: RemoteEnvironmentLike | undefined,
-): DirResource[] {
+): DirResource[] | null {
   const resources = environment?.resources
-  if (Array.isArray(resources)) {
-    const dirs: DirResource[] = []
-    const seen = new Set<string>()
-    for (const item of resources) {
-      if (item.kind !== 'dir' || typeof item.path !== 'string' || item.path === '') continue
-      if (seen.has(item.path)) continue
-      seen.add(item.path)
-      dirs.push({ kind: 'dir', path: item.path })
-    }
-    if (dirs.length > 0) return dirs
+  if (!Array.isArray(resources)) return null
+  const dirs: DirResource[] = []
+  const seen = new Set<string>()
+  for (const item of resources) {
+    if (item.kind !== 'dir' || typeof item.path !== 'string' || item.path === '') continue
+    if (seen.has(item.path)) continue
+    seen.add(item.path)
+    dirs.push({ kind: 'dir', path: item.path })
   }
+  return dirs.length > 0 ? dirs : null
+}
+
+function extractFallbackDirResources(workspace: RemoteWorkspaceRowLike): DirResource[] {
   if (typeof workspace.path === 'string' && workspace.path !== '') {
     return [{ kind: 'dir', path: workspace.path }]
   }
@@ -153,6 +154,7 @@ export function RemoteWorkspaceModals({
   const [selectedPath, setSelectedPath] = useState('')
   const [createTitle, setCreateTitle] = useState('')
   const [editDraft, setEditDraft] = useState<WorkspaceEditDraft | null>(null)
+  const [foldersDirty, setFoldersDirty] = useState(false)
   const [checkingFolders, setCheckingFolders] = useState(false)
   const [dirBrowserOpen, setDirBrowserOpen] = useState(false)
   const [submitting, setSubmitting] = useState(false)
@@ -167,12 +169,19 @@ export function RemoteWorkspaceModals({
   const actionAbortRef = useRef<AbortController | null>(null)
   const checkSeqRef = useRef(0)
   const checkAbortRef = useRef<AbortController | null>(null)
+  const mkdirAbortRef = useRef<AbortController | null>(null)
+  const pinnedCreateServerRef = useRef<string>(initialRequest?.mode === 'create' ? (initialRequest.serverId ?? '') : '')
   const sawWorkspaceSeqRef = useRef(-1)
   const editSeededSeqRef = useRef(-1)
+  const foldersHydratedSeqRef = useRef(-1)
   const initialCheckDoneSeqRef = useRef(-1)
   const wasManageableRef = useRef(false)
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const deleteFollowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const requestRef = useRef<WorkspaceManageRequest | null>(request)
+  requestRef.current = request
+  const editDraftRef = useRef<WorkspaceEditDraft | null>(editDraft)
+  editDraftRef.current = editDraft
 
   const clearToastTimer = useCallback((): void => {
     if (toastTimerRef.current !== null) {
@@ -197,21 +206,25 @@ export function RemoteWorkspaceModals({
     }
   }, [])
 
-  const abortInFlight = useCallback((): void => {
+  const abortInFlightNetwork = useCallback((): void => {
     actionSeqRef.current += 1
     actionAbortRef.current?.abort()
     actionAbortRef.current = null
     checkSeqRef.current += 1
     checkAbortRef.current?.abort()
     checkAbortRef.current = null
-    clearDeleteFollowTimer()
-  }, [clearDeleteFollowTimer])
+    mkdirAbortRef.current?.abort()
+    mkdirAbortRef.current = null
+  }, [])
 
   const closeModal = useCallback((): void => {
     requestSeqRef.current += 1
-    abortInFlight()
+    abortInFlightNetwork()
+    clearDeleteFollowTimer()
+    pinnedCreateServerRef.current = ''
     sawWorkspaceSeqRef.current = -1
     editSeededSeqRef.current = -1
+    foldersHydratedSeqRef.current = -1
     initialCheckDoneSeqRef.current = -1
     wasManageableRef.current = false
     setRequest(null)
@@ -223,13 +236,17 @@ export function RemoteWorkspaceModals({
     setActiveSessions([])
     setCapabilityDropped(false)
     setEditDraft(null)
-  }, [abortInFlight])
+    setFoldersDirty(false)
+  }, [abortInFlightNetwork, clearDeleteFollowTimer])
 
   const openRequest = useCallback((nextReq: WorkspaceManageRequest): void => {
     requestSeqRef.current += 1
-    abortInFlight()
+    abortInFlightNetwork()
+    clearDeleteFollowTimer()
+    pinnedCreateServerRef.current = nextReq.mode === 'create' ? (nextReq.serverId ?? '') : ''
     sawWorkspaceSeqRef.current = -1
     editSeededSeqRef.current = -1
+    foldersHydratedSeqRef.current = -1
     initialCheckDoneSeqRef.current = -1
     wasManageableRef.current = false
     setRequest(nextReq)
@@ -237,6 +254,7 @@ export function RemoteWorkspaceModals({
     setSelectedPath('')
     setCreateTitle('')
     setEditDraft(null)
+    setFoldersDirty(false)
     setCheckingFolders(false)
     setDirBrowserOpen(false)
     setSubmitting(false)
@@ -244,7 +262,7 @@ export function RemoteWorkspaceModals({
     setDeletePhase('confirm')
     setActiveSessions([])
     setCapabilityDropped(false)
-  }, [abortInFlight])
+  }, [abortInFlightNetwork, clearDeleteFollowTimer])
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
@@ -275,9 +293,10 @@ export function RemoteWorkspaceModals({
   }, [openRequest])
 
   useEffect(() => () => {
-    abortInFlight()
+    abortInFlightNetwork()
+    clearDeleteFollowTimer()
     clearToastTimer()
-  }, [abortInFlight, clearToastTimer])
+  }, [abortInFlightNetwork, clearDeleteFollowTimer, clearToastTimer])
 
   const activeStore = request !== null ? (statusStore ?? getRemoteStatusStore()) : undefined
   const subscribeStatus = useCallback(
@@ -301,15 +320,24 @@ export function RemoteWorkspaceModals({
   )
 
   const manageableServers = listManageableRemoteServers(statusSnap.view)
+  const firstManageableId = manageableServers[0]?.serverId ?? ''
   const effectiveServerId = request === null
     ? ''
     : request.mode === 'create'
-      ? (selectedServerId !== '' ? selectedServerId : (manageableServers[0]?.serverId ?? ''))
+      ? selectedServerId
       : request.serverId
   const activeServer = manageableServers.find((entry) => entry.serverId === effectiveServerId)
+  const canBrowse = activeServer?.canBrowse === true
   const serverCanManage = statusSnap.ready
     && effectiveServerId !== ''
     && canManageRemoteServer(statusSnap.view, effectiveServerId)
+  const canInteractWithServer = statusSnap.ready && serverCanManage && !capabilityDropped && activeServer !== undefined
+  const envDirs = useMemo(() => extractEnvironmentDirResources(environment), [environment])
+  const hasCompleteEnvironmentFolders = envDirs !== null
+  const canInteractWithServerRef = useRef(canInteractWithServer)
+  canInteractWithServerRef.current = canInteractWithServer
+  const hasCompleteEnvironmentFoldersRef = useRef(hasCompleteEnvironmentFolders)
+  hasCompleteEnvironmentFoldersRef.current = hasCompleteEnvironmentFolders
 
   const runCheckResources = useCallback((
     serverId: string,
@@ -360,6 +388,15 @@ export function RemoteWorkspaceModals({
   }, [getApi])
 
   useEffect(() => {
+    if (request === null || request.mode !== 'create') return
+    if (!statusSnap.ready) return
+    if (selectedServerId === '' && pinnedCreateServerRef.current === '' && firstManageableId !== '') {
+      pinnedCreateServerRef.current = firstManageableId
+      setSelectedServerId(firstManageableId)
+    }
+  }, [request, statusSnap.ready, selectedServerId, firstManageableId])
+
+  useEffect(() => {
     if (request === null) return
     if (!statusSnap.ready) return
     if (serverCanManage) {
@@ -369,34 +406,46 @@ export function RemoteWorkspaceModals({
     }
     if (wasManageableRef.current) {
       wasManageableRef.current = false
-      abortInFlight()
+      abortInFlightNetwork()
+      setDeletePhase((prev) => (prev === 'deleting' ? 'confirm' : prev))
       setSubmitting(false)
       setCheckingFolders(false)
       setDirBrowserOpen(false)
       setCapabilityDropped(true)
     }
-  }, [request, statusSnap.ready, serverCanManage, abortInFlight])
+  }, [request, statusSnap.ready, serverCanManage, abortInFlightNetwork])
 
   useEffect(() => {
     if (request === null || request.mode !== 'edit') return
     const reqSeq = requestSeqRef.current
     if (workspace !== undefined) {
       sawWorkspaceSeqRef.current = reqSeq
-      let folders = editDraft?.folders
       if (editSeededSeqRef.current !== reqSeq) {
         editSeededSeqRef.current = reqSeq
         const cleanTitle = parseRemoteWorkspaceTitle(workspace.title, activeServer?.serverName).workspaceName || workspace.title
-        folders = extractDirResources(workspace, environment)
-        setEditDraft(createWorkspaceEditDraft(cleanTitle, folders))
+        const initialDirs = envDirs ?? extractFallbackDirResources(workspace)
+        setEditDraft(createWorkspaceEditDraft(cleanTitle, initialDirs))
+        if (envDirs !== null) {
+          foldersHydratedSeqRef.current = reqSeq
+        }
+      } else if (envDirs !== null && foldersHydratedSeqRef.current !== reqSeq && !foldersDirty) {
+        foldersHydratedSeqRef.current = reqSeq
+        const hydrated = envDirs.map((folder) => ({ kind: 'dir' as const, path: folder.path }))
+        setEditDraft((prev) => (prev === null ? prev : {
+          ...prev,
+          baselineFolders: hydrated,
+          folders: hydrated,
+        }))
       }
       if (
         serverCanManage
+        && envDirs !== null
+        && foldersHydratedSeqRef.current === reqSeq
         && initialCheckDoneSeqRef.current !== reqSeq
-        && folders !== undefined
-        && folders.length > 0
+        && envDirs.length > 0
       ) {
         initialCheckDoneSeqRef.current = reqSeq
-        runCheckResources(request.serverId, request.workspaceId, folders, reqSeq)
+        runCheckResources(request.serverId, request.workspaceId, envDirs, reqSeq)
       }
       return
     }
@@ -404,11 +453,13 @@ export function RemoteWorkspaceModals({
       closeModal()
       showToast(t('wsManage.workspaceRemovedNotice'))
     }
-  }, [request, workspace, environment, editDraft?.folders, activeServer?.serverName, serverCanManage, runCheckResources, closeModal, showToast, t])
+  }, [request, workspace, envDirs, foldersDirty, activeServer?.serverName, serverCanManage, runCheckResources, closeModal, showToast, t])
 
+  const requestMode = request?.mode
+  const workspacePresent = workspace !== undefined
   useEffect(() => {
-    if (request === null || request.mode !== 'delete' || deletePhase !== 'awaiting-follow-remove') return
-    if (workspace === undefined) {
+    if (requestMode !== 'delete' || deletePhase !== 'awaiting-follow-remove') return
+    if (!workspacePresent) {
       closeModal()
       return
     }
@@ -421,7 +472,59 @@ export function RemoteWorkspaceModals({
     return () => {
       clearDeleteFollowTimer()
     }
-  }, [request, deletePhase, workspace, deleteFollowTimeoutMs, closeModal, clearDeleteFollowTimer])
+  }, [requestMode, deletePhase, workspacePresent, deleteFollowTimeoutMs, closeModal, clearDeleteFollowTimer])
+
+  const listDirectory = useCallback(
+    (path: string | undefined, signal?: AbortSignal) => getApi().fsList(
+      effectiveServerId,
+      { ...(path !== undefined ? { path } : {}), includeHidden: true },
+      signal,
+    ),
+    [getApi, effectiveServerId],
+  )
+
+  const createDirectoryFn = useCallback(
+    (parentPath: string, name: string): Promise<string> => {
+      mkdirAbortRef.current?.abort()
+      const controller = typeof AbortController === 'function' ? new AbortController() : null
+      mkdirAbortRef.current = controller
+      return getApi().fsMkdir(
+        effectiveServerId,
+        { path: parentPath, name },
+        controller?.signal,
+      ).finally(() => {
+        if (mkdirAbortRef.current === controller) {
+          mkdirAbortRef.current = null
+        }
+      })
+    },
+    [getApi, effectiveServerId],
+  )
+
+  const handleDirectoryPicked = useCallback((pickedPath: string): void => {
+    setDirBrowserOpen(false)
+    const curReq = requestRef.current
+    if (curReq === null) return
+    if (curReq.mode === 'create') {
+      setSelectedPath(pickedPath)
+      return
+    }
+    const curDraft = editDraftRef.current
+    if (curReq.mode === 'edit' && curDraft !== null && hasCompleteEnvironmentFoldersRef.current) {
+      const next = addFolderToDraft(curDraft, pickedPath)
+      setEditDraft(next)
+      if (next !== curDraft) {
+        setFoldersDirty(true)
+        if (canInteractWithServerRef.current) {
+          runCheckResources(curReq.serverId, curReq.workspaceId, next.folders, requestSeqRef.current)
+        }
+      }
+    }
+  }, [runCheckResources])
+
+  const handleDirBrowserClose = useCallback((): void => {
+    setDirBrowserOpen(false)
+  }, [])
 
   const toastNode = toastMessage !== null ? (
     <div data-zen-remote="ws-manage-toast" role="status" aria-live="polite">
@@ -434,12 +537,12 @@ export function RemoteWorkspaceModals({
   const controlsLocked = submitting
     || deletePhase === 'deleting'
     || deletePhase === 'awaiting-follow-remove'
-  const canInteractWithServer = statusSnap.ready && serverCanManage && !capabilityDropped && activeServer !== undefined
-  const modalCloseDisabled = controlsLocked
+  const modalCloseDisabled = controlsLocked && !capabilityDropped
 
   const handleServerSwitch = (nextServerId: string): void => {
     if (nextServerId === effectiveServerId) return
-    abortInFlight()
+    abortInFlightNetwork()
+    pinnedCreateServerRef.current = nextServerId
     setSelectedServerId(nextServerId)
     setSelectedPath('')
     setCreateTitle('')
@@ -501,7 +604,15 @@ export function RemoteWorkspaceModals({
     event.preventDefault()
     if (request.mode !== 'edit' || editDraft === null || !canInteractWithServer || controlsLocked) return
     const diff = computeEditDiff(editDraft)
-    if (!diff.canSubmit) return
+    const sendFolders = hasCompleteEnvironmentFolders && diff.foldersChanged
+    const canSubmit = hasCompleteEnvironmentFolders
+      ? diff.canSubmit
+      : (diff.trimmedTitle !== '' && diff.titleChanged)
+    if (!canSubmit) return
+    checkSeqRef.current += 1
+    checkAbortRef.current?.abort()
+    checkAbortRef.current = null
+    setCheckingFolders(false)
     const reqSeq = requestSeqRef.current
     const actionSeq = ++actionSeqRef.current
     actionAbortRef.current?.abort()
@@ -514,7 +625,7 @@ export function RemoteWorkspaceModals({
       {
         workspaceId: request.workspaceId,
         ...(diff.titleChanged ? { title: diff.trimmedTitle } : {}),
-        ...(diff.foldersChanged ? { resources: editDraft.folders } : {}),
+        ...(sendFolders ? { resources: editDraft.folders } : {}),
       },
       controller?.signal,
     ).then(
@@ -576,21 +687,6 @@ export function RemoteWorkspaceModals({
     )
   }
 
-  const handleDirectoryPicked = (pickedPath: string): void => {
-    setDirBrowserOpen(false)
-    if (request.mode === 'create') {
-      setSelectedPath(pickedPath)
-      return
-    }
-    if (request.mode === 'edit' && editDraft !== null) {
-      const next = addFolderToDraft(editDraft, pickedPath)
-      setEditDraft(next)
-      if (next !== editDraft && canInteractWithServer) {
-        runCheckResources(request.serverId, request.workspaceId, next.folders, requestSeqRef.current)
-      }
-    }
-  }
-
   const browserTitle = activeServer !== undefined
     ? t('wsManage.dirBrowserTitleWithHost', { host: activeServer.serverName || activeServer.serverId })
     : t('wsManage.dirBrowserTitle')
@@ -599,19 +695,10 @@ export function RemoteWorkspaceModals({
     open: dirBrowserOpen && canInteractWithServer,
     title: browserTitle,
     busy: controlsLocked,
-    listDirectory: (path, signal) => getApi().fsList(
-      effectiveServerId,
-      { ...(path !== undefined ? { path } : {}), includeHidden: true },
-      signal,
-    ),
-    ...(activeServer?.canBrowse
-      ? {
-          createDirectory: (parentPath: string, name: string) =>
-            getApi().fsMkdir(effectiveServerId, { path: parentPath, name }),
-        }
-      : {}),
+    listDirectory,
+    ...(canBrowse ? { createDirectory: createDirectoryFn } : {}),
     onOpen: handleDirectoryPicked,
-    onClose: () => setDirBrowserOpen(false),
+    onClose: handleDirBrowserClose,
   }
 
   const fallbackBrowser = <CompactRemoteDirectoryBrowser {...browserProps} t={t} />
@@ -625,6 +712,22 @@ export function RemoteWorkspaceModals({
     ? (parseRemoteWorkspaceTitle(workspace.title, activeServer?.serverName).workspaceName || workspace.title)
     : ''
   const editDiff = editDraft !== null ? computeEditDiff(editDraft) : null
+  const canSubmitEdit = editDiff !== null && (
+    hasCompleteEnvironmentFolders
+      ? editDiff.canSubmit
+      : (editDiff.trimmedTitle !== '' && editDiff.titleChanged)
+  )
+  const pinnedServerUnavailable = request.mode === 'create'
+    && effectiveServerId !== ''
+    && activeServer === undefined
+  const showHostSelect = manageableServers.length > 1
+    || (pinnedServerUnavailable && manageableServers.length > 0)
+  const pinnedServerEntry = pinnedServerUnavailable
+    ? statusSnap.view?.servers?.[effectiveServerId]
+    : undefined
+  const pinnedUnavailableLabel = pinnedServerEntry !== undefined && pinnedServerEntry.serverName !== ''
+    ? `${pinnedServerEntry.serverName} (${t('wsManage.unavailableBadge')})`
+    : `${effectiveServerId} (${t('wsManage.unavailableBadge')})`
   const unavailableSet = new Set(editDraft?.unavailablePaths ?? [])
   const modalTitle = request.mode === 'create'
     ? t('wsManage.createTitle')
@@ -667,7 +770,7 @@ export function RemoteWorkspaceModals({
           <form onSubmit={handleCreateSubmit} style={{ display: 'flex', flexDirection: 'column', minHeight: 0 }}>
             <div className="zr-ws-body">
               {statusNoticeNode}
-              {manageableServers.length > 1 ? (
+              {showHostSelect ? (
                 <div className="zr-ws-field">
                   <label htmlFor={hostSelectId} className="zr-ws-label">{t('wsManage.hostLabel')}</label>
                   <select
@@ -677,6 +780,11 @@ export function RemoteWorkspaceModals({
                     disabled={controlsLocked}
                     onChange={(e) => handleServerSwitch(e.target.value)}
                   >
+                    {pinnedServerUnavailable ? (
+                      <option value={effectiveServerId} disabled>
+                        {pinnedUnavailableLabel}
+                      </option>
+                    ) : null}
                     {manageableServers.map((server) => (
                       <option key={server.serverId} value={server.serverId}>
                         {formatHostBadge(server)}
@@ -790,12 +898,15 @@ export function RemoteWorkspaceModals({
                     <button
                       type="button"
                       className="zr-ws-btn"
-                      disabled={!canInteractWithServer || controlsLocked}
+                      disabled={!canInteractWithServer || controlsLocked || !hasCompleteEnvironmentFolders}
                       onClick={() => setDirBrowserOpen(true)}
                     >
                       {t('wsManage.addFolder')}
                     </button>
                   </div>
+                  {!hasCompleteEnvironmentFolders ? (
+                    <p className="zr-ws-notice" role="status">{t('wsManage.foldersReadOnlyNotice')}</p>
+                  ) : null}
                   {checkingFolders ? (
                     <p className="zr-ws-notice" role="status">{t('wsManage.checkingFolders')}</p>
                   ) : null}
@@ -837,8 +948,11 @@ export function RemoteWorkspaceModals({
                               <button
                                 type="button"
                                 className="zr-ws-btn"
-                                disabled={!canInteractWithServer || controlsLocked}
-                                onClick={() => setEditDraft((prev) => (prev === null ? prev : makePrimaryFolderInDraft(prev, folder.path)))}
+                                disabled={!canInteractWithServer || controlsLocked || !hasCompleteEnvironmentFolders}
+                                onClick={() => {
+                                  setFoldersDirty(true)
+                                  setEditDraft((prev) => (prev === null ? prev : makePrimaryFolderInDraft(prev, folder.path)))
+                                }}
                               >
                                 {t('wsManage.makePrimary')}
                               </button>
@@ -846,8 +960,11 @@ export function RemoteWorkspaceModals({
                             <button
                               type="button"
                               className="zr-ws-btn"
-                              disabled={!canInteractWithServer || controlsLocked || editDraft.folders.length <= 1}
-                              onClick={() => setEditDraft((prev) => (prev === null ? prev : removeFolderFromDraft(prev, folder.path)))}
+                              disabled={!canInteractWithServer || controlsLocked || !hasCompleteEnvironmentFolders || editDraft.folders.length <= 1}
+                              onClick={() => {
+                                setFoldersDirty(true)
+                                setEditDraft((prev) => (prev === null ? prev : removeFolderFromDraft(prev, folder.path)))
+                              }}
                             >
                               {t('wsManage.removeFolder')}
                             </button>
@@ -879,7 +996,7 @@ export function RemoteWorkspaceModals({
                   type="submit"
                   className="zr-ws-btn"
                   data-variant="primary"
-                  disabled={!canInteractWithServer || controlsLocked || editDiff === null || !editDiff.canSubmit}
+                  disabled={!canInteractWithServer || controlsLocked || !canSubmitEdit}
                 >
                   {submitting ? t('wsManage.saving') : t('wsManage.saveSubmit')}
                 </button>
