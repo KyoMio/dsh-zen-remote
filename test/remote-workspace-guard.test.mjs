@@ -1658,3 +1658,117 @@ test('installRemoteWorkspaceGuard does not hand off guard from Escape-cancelled 
   assert.equal(hints.length, 1)
   freshMenu.menu.remove()
 })
+
+test('installRemoteWorkspaceGuard handles 2-batch explicit exit->remount without a second trigger across all 5 exit modes and blocks unrelated fallback', async (t) => {
+  const dom = createMockDom()
+  const { trackCleanup } = installMockGlobals(t, dom)
+  const { doc, body, makeEl, makeEvent, makeWorkspaceMenu, batchMutations } = dom
+
+  const remoteRow = body.appendChild(makeEl('div', { role: 'treeitem', 'data-row-key': 'workspace:zr~srv1~ws-1' }))
+  const ariaTriggerBtn = remoteRow.appendChild(
+    makeEl('button', { 'data-context-menu-trigger': 'true', 'aria-controls': 'no-retrigger-same' }, '...'),
+  )
+
+  const hints = []
+  let cleanup
+  installRemoteWorkspaceGuard(
+    {
+      effect(fn) {
+        cleanup = fn()
+        trackCleanup(() => cleanup?.())
+      },
+    },
+    {
+      probeRole: async () => 'client',
+      lang: () => 'en',
+      toastDurationMs: 60_000,
+      onHint: (kind, message) => hints.push({ kind, message }),
+    },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+
+  const exitModes = [
+    { name: 'unmount', exit: (menu) => menu.remove() },
+    { name: 'aria-hidden', exit: (menu) => menu.setAttribute('aria-hidden', 'true') },
+    { name: 'hidden', exit: (menu) => menu.setAttribute('hidden', '') },
+    { name: 'display:none', exit: (menu) => menu.setAttribute('style', 'display: none') },
+    { name: 'visibility:hidden', exit: (menu) => menu.setAttribute('style', 'visibility: hidden') },
+  ]
+
+  let expectedHints = 0
+  for (const mode of exitModes) {
+    // 1. Same-ID 2-batch exit -> remount WITHOUT a second pointerdown.
+    const sameId = `same-${mode.name}`
+    ariaTriggerBtn.setAttribute('aria-controls', sameId)
+    doc.dispatchEvent(makeEvent('pointerdown', ariaTriggerBtn))
+    const oldSame = makeWorkspaceMenu(body, { id: sameId, editTitle: `Old same ${mode.name}` })
+    assert.equal(oldSame.editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit')
+
+    // Batch 1: old explicit menu exits without any second pointerdown.
+    batchMutations(() => {
+      mode.exit(oldSame.menu)
+    })
+    assert.equal(oldSame.editItem.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false, `${mode.name} same-ID: old attr removed`)
+    assert.equal(oldSame.editItem.getAttribute('title'), `Old same ${mode.name}`, `${mode.name} same-ID: old title restored`)
+
+    // Unrelated non-explicit menu mounted while explicitOnlyPending is set must NOT be guarded.
+    let unrelated
+    batchMutations(() => {
+      unrelated = makeWorkspaceMenu(body, { id: `unrelated-${mode.name}`, editTitle: `Unrelated ${mode.name}` })
+    })
+    assert.equal(unrelated.editItem.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false, `${mode.name}: unrelated menu must not be guarded while explicitOnlyPending`)
+    assert.equal(unrelated.editItem.getAttribute('title'), `Unrelated ${mode.name}`)
+    const unrelatedClick = makeEvent('click', unrelated.editItem)
+    doc.dispatchEvent(unrelatedClick)
+    assert.equal(unrelatedClick.defaultPrevented, false, `${mode.name}: unrelated menu click must not be intercepted`)
+    unrelated.menu.remove()
+
+    // Batch 2: replacement explicit menu with same ID mounts.
+    let newSame
+    batchMutations(() => {
+      newSame = makeWorkspaceMenu(body, { id: sameId, editTitle: `New same ${mode.name}` })
+    })
+    assert.equal(newSame.editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit', `${mode.name} same-ID: replacement must be guarded`)
+    const clickSame = makeEvent('click', newSame.editItem)
+    doc.dispatchEvent(clickSame)
+    expectedHints += 1
+    assert.equal(clickSame.defaultPrevented, true, `${mode.name} same-ID: replacement click must be intercepted`)
+    assert.equal(hints.length, expectedHints)
+    assert.equal(newSame.editItem.getAttribute('title'), `New same ${mode.name}`)
+    newSame.menu.remove()
+    if (oldSame.menu.isConnected) oldSame.menu.remove()
+
+    // 2. Changed-ID 2-batch exit -> remount WITHOUT a second pointerdown.
+    const oldId = `changed-old-${mode.name}`
+    const newId = `changed-new-${mode.name}`
+    ariaTriggerBtn.setAttribute('aria-controls', oldId)
+    doc.dispatchEvent(makeEvent('pointerdown', ariaTriggerBtn))
+    const oldChanged = makeWorkspaceMenu(body, { id: oldId, editTitle: `Old changed ${mode.name}` })
+    assert.equal(oldChanged.editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit')
+
+    // Batch 1: old explicit menu exits without any second pointerdown.
+    batchMutations(() => {
+      mode.exit(oldChanged.menu)
+    })
+    assert.equal(oldChanged.editItem.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false, `${mode.name} changed-ID: old attr removed`)
+    assert.equal(oldChanged.editItem.getAttribute('title'), `Old changed ${mode.name}`, `${mode.name} changed-ID: old title restored`)
+
+    // Batch 2: aria-controls updates and replacement menu with new ID mounts.
+    let newChanged
+    batchMutations(() => {
+      ariaTriggerBtn.setAttribute('aria-controls', newId)
+      newChanged = makeWorkspaceMenu(body, { id: newId, editTitle: `New changed ${mode.name}` })
+    })
+    assert.equal(newChanged.editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit', `${mode.name} changed-ID: replacement must be guarded`)
+    const clickChanged = makeEvent('click', newChanged.renameItem)
+    doc.dispatchEvent(clickChanged)
+    expectedHints += 1
+    assert.equal(clickChanged.defaultPrevented, true, `${mode.name} changed-ID: replacement click must be intercepted`)
+    assert.equal(hints.length, expectedHints)
+    assert.equal(hints[expectedHints - 1].kind, 'rename')
+    assert.equal(newChanged.editItem.getAttribute('title'), `New changed ${mode.name}`)
+    newChanged.menu.remove()
+    if (oldChanged.menu.isConnected) oldChanged.menu.remove()
+  }
+})
+

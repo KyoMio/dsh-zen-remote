@@ -152,6 +152,7 @@ export function installRemoteWorkspaceGuard(
     let guardedMenu: Element | undefined
     let guardedMenuExplicit = false
     let guardedMenuRetained = false
+    let explicitOnlyPending = false
     let cancelPendingOnClose = false
     const annotatedItems = new Map<Element, string | null>()
     let observer: MutationObserver | undefined
@@ -221,6 +222,7 @@ export function installRemoteWorkspaceGuard(
       guardedMenu = undefined
       guardedMenuExplicit = false
       guardedMenuRetained = false
+      explicitOnlyPending = false
       cancelPendingOnClose = false
       clearMenuAnnotations()
     }
@@ -280,6 +282,7 @@ export function installRemoteWorkspaceGuard(
           } else {
             guardedMenuExplicit = true
           }
+          explicitOnlyPending = false
           return guardedMenu
         }
       }
@@ -292,9 +295,9 @@ export function installRemoteWorkspaceGuard(
         }
         return undefined
       }
-      if (guardedMenu !== undefined && !guardedMenuRetained) {
-        if (isElementInDocument(guardedMenu) && !isElementHidden(guardedMenu, submenuOpen)) return guardedMenu
-        if (controlledIds.length > 0 && !guardedMenuExplicit) {
+      const handleExitedGuardedMenu = (): undefined => {
+        if (controlledIds.length > 0) {
+          if (guardedMenuExplicit) explicitOnlyPending = true
           guardedMenu = undefined
           guardedMenuExplicit = false
           guardedMenuRetained = false
@@ -303,33 +306,32 @@ export function installRemoteWorkspaceGuard(
         clearGuardState()
         return undefined
       }
-      const newMenus = menus.filter((menu) => !knownMenusBeforeTrigger.has(menu))
-      if (newMenus.length > 0) {
-        if (pendingTreeItem !== undefined) {
-          for (const nested of Array.from(pendingTreeItem.querySelectorAll(CONTEXT_MENU_SELECTOR))) {
-            if (!isElementHidden(nested, submenuOpen) && !knownMenusBeforeTrigger.has(nested)) {
-              guardedMenu = nested
-              guardedMenuExplicit = false
-              guardedMenuRetained = false
-              return guardedMenu
+      if (guardedMenu !== undefined && !guardedMenuRetained) {
+        if (isElementInDocument(guardedMenu) && !isElementHidden(guardedMenu, submenuOpen)) return guardedMenu
+        return handleExitedGuardedMenu()
+      }
+      if (!explicitOnlyPending) {
+        const newMenus = menus.filter((menu) => !knownMenusBeforeTrigger.has(menu))
+        if (newMenus.length > 0) {
+          if (pendingTreeItem !== undefined) {
+            for (const nested of Array.from(pendingTreeItem.querySelectorAll(CONTEXT_MENU_SELECTOR))) {
+              if (!isElementHidden(nested, submenuOpen) && !knownMenusBeforeTrigger.has(nested)) {
+                guardedMenu = nested
+                guardedMenuExplicit = false
+                guardedMenuRetained = false
+                return guardedMenu
+              }
             }
           }
+          guardedMenu = newMenus[newMenus.length - 1]
+          guardedMenuExplicit = false
+          guardedMenuRetained = false
+          return guardedMenu
         }
-        guardedMenu = newMenus[newMenus.length - 1]
-        guardedMenuExplicit = false
-        guardedMenuRetained = false
-        return guardedMenu
       }
       if (guardedMenu !== undefined) {
         if (isElementInDocument(guardedMenu) && !isElementHidden(guardedMenu, submenuOpen)) return guardedMenu
-        if (controlledIds.length > 0 && guardedMenuRetained) {
-          guardedMenu = undefined
-          guardedMenuExplicit = false
-          guardedMenuRetained = false
-          return undefined
-        }
-        clearGuardState()
-        return undefined
+        return handleExitedGuardedMenu()
       }
       return undefined
     }
@@ -373,6 +375,7 @@ export function installRemoteWorkspaceGuard(
 
     const armRemoteWorkspace = (wsId: string, triggerEl: Element, treeItem: Element): void => {
       cancelPendingOnClose = false
+      explicitOnlyPending = false
       if (pendingRemoteWorkspaceId === wsId) {
         if (guardedMenu === undefined) {
           pendingTriggerEl = triggerEl
