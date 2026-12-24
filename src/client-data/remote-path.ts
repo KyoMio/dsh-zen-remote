@@ -24,7 +24,7 @@ const WIN32_UNC_FQ_RE = /^[\\/]{2}([^\\/]+)[\\/]+([^\\/]+)/
 const WIN32_INVALID_SEGMENT_CHARS_RE = /[<>:"|?*]/
 const WIN32_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])(?:\..*)?$/i
 const SEGMENT_INVALID_CHARS_RE = /[/\\\u0000-\u001f\u007f]/
-const UTF8_ENCODER = new TextEncoder()
+let utf8Encoder: TextEncoder | undefined
 
 function isWin32(platform?: RemotePlatform): boolean {
   return platform === 'win32'
@@ -62,7 +62,8 @@ export function validateDirectorySegment(name: string, platform?: RemotePlatform
   if (SEGMENT_INVALID_CHARS_RE.test(name)) {
     return { ok: false, reason: 'Directory name contains invalid characters' }
   }
-  if (UTF8_ENCODER.encode(name).byteLength > 255) {
+  utf8Encoder ??= new TextEncoder()
+  if (utf8Encoder.encode(name).byteLength > 255) {
     return { ok: false, reason: 'Directory name exceeds 255 UTF-8 bytes' }
   }
   if (isWin32(platform)) {

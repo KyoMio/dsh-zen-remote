@@ -86,7 +86,11 @@
 | `src/client/compat/conversation-header.ts` | 会话顶栏槽位选择器 `CONVERSATION_HEADER` 唯一来源，避免误选提问卡片（护栏 ③） |
 | `src/client/compat/host-contracts.ts` | 手机/PWA 依赖的宿主选择器与 DOM 契约单源（会话面板、旧触发器等），不含 React 与样式依赖 |
 | `src/client/effects/remote-workspace-sidebar.ts` | 桌面侧栏远程工作区增强：状态徽标/标题槽、隐藏与折叠策略，仅在存在远程工作区行时注入样式 |
-| `src/client/effects/remote-workspace-guard.ts` | 远程工作区管理入口守卫（桌面门前挂载，`host` 角色静默）：识别 `workspace:zr~` 上下文菜单中的编辑/重命名/删除项并拦截弹出双语提示，保留新建会话与本地工作区无影响 |
+| `src/client/effects/remote-workspace-guard.ts` | 远程工作区管理入口守卫（桌面门前挂载，`host` 角色静默且不订阅状态轮询）：`reveal` 类本地文件管理器操作始终拦截提示；所属主机在线且具备 `workspace/manage` 时接管 `edit`/`rename`/`delete` 打开远程弹窗，否则平滑退化至只读提示 |
+| `src/client/workspace-manage/CompactRemoteDirectoryBrowser.tsx` | DSH `0.3.x` 回退远端目录浏览器弹窗（实现 `DirectoryBrowserDialogProps`：面包屑、路径直输、隐藏文件切换、受控新建子目录、序列号防竞态与焦点陷阱） |
+| `src/client/workspace-manage/RemoteWorkspaceHeaderAction.tsx` | 侧栏工作区头部 `sidebar.workspaces.header.action` 远端新建图标按钮（`host` 角色不订阅状态轮询并返回空） |
+| `src/client/workspace-manage/RemoteWorkspaceModals.tsx` | `shell.overlay` 统一远程工作区管理弹窗（新建/编辑/删除、复用 `renderFactorySlot('directory.browser.dialog')` 与 `CompactRemoteDirectoryBrowser` 回退、两阶段编辑重试、删除活跃会话拒绝与 `awaiting-follow-remove`、能力热撤锁控） |
+| `src/client/styles/workspace-manage.css.ts` | 远程工作区管理弹窗、回退目录浏览器与侧栏头部按钮样式（严格作用域限定、兼容亮暗与强制高对比主题及窄屏 `>=44px` 触控热区） |
 | `src/client/effects/dom-observer-bus.ts` | 移动端共享按帧批处理 `document.body` `MutationObserver` 调度器：合并容忍一帧延迟的订阅方、`requestAnimationFrame` 合帧派发、按节点/属性过滤并在零订阅时自动断开；`MAX_PENDING_RECORDS = 256` 队列硬上限与 `document.hidden` 后台折叠为单次全量重扫，防后台标签无界积压 |
 | `src/client/effects/session-panel-bridge.ts` | 手机活动药丸与会话面板的桥接状态机（0.2.x 无面板时交回旧触发 overlay） |
 | `src/client/mobile-workspace-list.ts` | 手机 PWA 工作区列表整形纯函数（本地/远程分组、标题与状态摘要、目录订阅判定） |
@@ -104,7 +108,8 @@
 | `src/client-data/remote-path.ts` | 零 Node 依赖跨平台路径纯函数（host 与 client 共用）：`isFullyQualifiedPath`（POSIX 与 Win32 盘符/UNC，拒设备命名空间与相对路径）、`validateDirectorySegment`（控制符/UTF-8 255B/Win32 保留名与尾点空格）、`isPathContained`（严格段边界与大小写折叠）、`abbreviateRemotePath` 与 `buildPathCrumbs` |
 | `src/client-data/remote-status.ts` | 子客户端连接状态轮询存储与解析（多服务端映射、按会话解析各自服务端状态） |
 | `src/client-data/remote-workspace-sidebar.ts` | 远程工作区侧栏/手机列表共享的标题解析、状态描述与折叠存储纯函数 |
-| `src/client-data/remote-workspace-guard.ts` | 远程工作区上下文菜单不支持操作分类与中英双语提示文案纯函数 |
+| `src/client-data/remote-workspace-guard.ts` | 远程工作区上下文菜单操作分类（含 `edit`/`rename`/`delete`/`reveal`）与中英双语提示文案纯函数 |
+| `src/client-data/workspace-manage.ts` | 远程工作区管理纯客户端数据层、事件总线、能力/主机发现、两阶段编辑状态机（`I-EDIT-1`..`I-EDIT-3`）与强类型 HTTP API 客户端（`fs/*` 与 `workspaces/*`） |
 | `src/client-data/remote-workspace-visibility.ts` | 侧栏隐藏远程工作区行判定与 DOM 标记属性（`data-zr-hidden-ws`） |
 | `src/client-data/settings-form.ts` | 设置页表单与状态投影纯逻辑（配置来源、设备、宿主 PWA 引导视图） |
 | `src/client-data/shares.ts` | 共享会话轮询存储与状态解析（供远程分享入口与设置页共享列表使用） |

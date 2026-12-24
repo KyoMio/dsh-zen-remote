@@ -9,6 +9,12 @@ import {
   type RemoteWorkspaceActionKind,
   type RemoteWorkspaceGuardLang,
 } from '../../client-data/remote-workspace-guard.ts'
+import { getRemoteStatusStore, type RemoteStatusStore } from '../../client-data/remote-status.ts'
+import {
+  canManageRemoteServer,
+  dispatchOpenWorkspaceManage,
+  extractServerIdFromVirtualWorkspace,
+} from '../../client-data/workspace-manage.ts'
 
 export const REMOTE_WS_UNSUPPORTED_ITEM_ATTR = 'data-zr-remote-ws-unsupported'
 export const REMOTE_WS_HINT_TOAST_VALUE = 'remote-workspace-hint'
@@ -23,11 +29,19 @@ const ARIA_LINK_SELECTOR = '[aria-controls], [aria-owns]'
 const OBSERVER_ATTRIBUTE_FILTER = ['hidden', 'aria-hidden', 'style', 'aria-controls', 'aria-owns']
 const DEFAULT_TOAST_DURATION_MS = 3500
 
+export interface RemoteWorkspaceGuardManageRequest {
+  readonly mode: 'edit' | 'delete'
+  readonly workspaceId: string
+  readonly serverId: string
+}
+
 export interface RemoteWorkspaceGuardOptions {
   probeRole?: (refetch?: boolean) => Promise<'host' | 'client' | 'peer' | undefined>
   lang?: () => RemoteWorkspaceGuardLang
   toastDurationMs?: number
   onHint?: (kind: RemoteWorkspaceActionKind, message: string) => void
+  statusStore?: Pick<RemoteStatusStore, 'getSnapshot' | 'subscribe'>
+  onManageAction?: (request: RemoteWorkspaceGuardManageRequest) => void
 }
 
 function detectGuardLang(): RemoteWorkspaceGuardLang {
@@ -157,8 +171,18 @@ export function installRemoteWorkspaceGuard(
     const annotatedItems = new Map<Element, string | null>()
     let observer: MutationObserver | undefined
     let listenersAttached = false
+    let activeStatusStore: Pick<RemoteStatusStore, 'getSnapshot' | 'subscribe'> | undefined
+    let unsubscribeStatus: (() => void) | undefined
     let toast: HTMLDivElement | undefined
     let toastTimer: ReturnType<typeof setTimeout> | undefined
+
+    const currentManageTarget = (): { workspaceId: string; serverId: string } | undefined => {
+      if (pendingRemoteWorkspaceId === undefined) return undefined
+      const serverId = extractServerIdFromVirtualWorkspace(pendingRemoteWorkspaceId)
+      if (serverId === undefined) return undefined
+      if (!canManageRemoteServer(activeStatusStore?.getSnapshot().view, serverId)) return undefined
+      return { workspaceId: pendingRemoteWorkspaceId, serverId }
+    }
 
     const removeToast = (): void => {
       if (toastTimer !== undefined) {
@@ -347,10 +371,12 @@ export function installRemoteWorkspaceGuard(
         return
       }
       const lang = readLang()
+      const canManage = currentManageTarget() !== undefined
       const liveButtons = new Set<Element>()
       for (const button of menu.querySelectorAll(MENU_ITEM_SELECTOR)) {
         const kind = classifyRemoteWorkspaceMenuLabel(button.textContent ?? '')
-        if (kind !== undefined) {
+        const shouldBlock = kind === 'reveal' || (kind !== undefined && !canManage)
+        if (shouldBlock && kind !== undefined) {
           liveButtons.add(button)
           if (!annotatedItems.has(button)) {
             annotatedItems.set(button, button.hasAttribute('title') ? button.getAttribute('title') : null)
@@ -484,6 +510,20 @@ export function installRemoteWorkspaceGuard(
       if (typeof event.stopImmediatePropagation === 'function') {
         event.stopImmediatePropagation()
       }
+      if (kind !== 'reveal') {
+        const manageTarget = currentManageTarget()
+        if (manageTarget !== undefined) {
+          clearGuardState()
+          dismissContextMenu()
+          const onManage = options.onManageAction ?? dispatchOpenWorkspaceManage
+          onManage({
+            mode: kind === 'delete' ? 'delete' : 'edit',
+            workspaceId: manageTarget.workspaceId,
+            serverId: manageTarget.serverId,
+          })
+          return
+        }
+      }
       const message = remoteWorkspaceActionHint(kind, readLang())
       clearGuardState()
       dismissContextMenu()
@@ -574,6 +614,13 @@ export function installRemoteWorkspaceGuard(
     const attach = (): void => {
       if (listenersAttached) return
       listenersAttached = true
+      const resolvedStore = options.statusStore ?? (typeof fetch === 'function' ? getRemoteStatusStore() : undefined)
+      if (resolvedStore !== undefined && unsubscribeStatus === undefined) {
+        activeStatusStore = resolvedStore
+        unsubscribeStatus = resolvedStore.subscribe(() => {
+          if (!disposed && active) syncMenus()
+        })
+      }
       document.addEventListener('pointerdown', onTriggerPointerOrContext, true)
       document.addEventListener('contextmenu', onTriggerPointerOrContext, true)
       document.addEventListener('click', onClick, true)
@@ -596,6 +643,12 @@ export function installRemoteWorkspaceGuard(
     }
 
     const detach = (): void => {
+      if (unsubscribeStatus !== undefined) {
+        const unsub = unsubscribeStatus
+        unsubscribeStatus = undefined
+        unsub()
+      }
+      activeStatusStore = undefined
       if (listenersAttached) {
         listenersAttached = false
         if (typeof document !== 'undefined') {

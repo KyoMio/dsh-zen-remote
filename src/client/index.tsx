@@ -58,6 +58,13 @@ import { installModelGroupSide } from './effects/model-group-side.ts'
 import { installRemoteWorkspaceVisibility } from './effects/remote-workspace-visibility.ts'
 import { installRemoteWorkspaceSidebar } from './effects/remote-workspace-sidebar.ts'
 import { installRemoteWorkspaceGuard } from './effects/remote-workspace-guard.ts'
+import { getRemoteStatusStore } from '../client-data/remote-status.ts'
+import { WORKSPACE_MANAGE_CSS } from './styles/workspace-manage.css.ts'
+import { RemoteWorkspaceHeaderAction } from './workspace-manage/RemoteWorkspaceHeaderAction.tsx'
+import {
+  RemoteWorkspaceModals,
+  type RemoteEnvironmentLike,
+} from './workspace-manage/RemoteWorkspaceModals.tsx'
 import { mountLegacyGatewayUpgradePrompt } from './effects/legacy-gateway-prompt.ts'
 import {
   DeliverableDownload,
@@ -126,6 +133,12 @@ function activityInject(ctx: ClientContext) {
 
 const NO_CONNECTION_SOURCE = {
   getSnapshot: (): ConnectionStateLike | undefined => undefined,
+  subscribe: (): (() => void) => () => {},
+}
+
+const NO_ENVIRONMENTS_SNAPSHOT = Object.freeze([]) as readonly RemoteEnvironmentLike[]
+const NO_ENVIRONMENTS_SOURCE = {
+  getSnapshot: (): readonly RemoteEnvironmentLike[] => NO_ENVIRONMENTS_SNAPSHOT,
   subscribe: (): (() => void) => () => {},
 }
 
@@ -370,6 +383,56 @@ export function apply(ctx: ClientContext): void {
   // / 节点端同样生效。
   installRemoteWorkspaceSidebar(ctx)
   installRemoteWorkspaceGuard(ctx)
+  ctx.effect(() => {
+    const tag = document.createElement('style')
+    tag.dataset.plugin = 'dsh-zen-remote-workspace-manage'
+    tag.textContent = WORKSPACE_MANAGE_CSS
+    document.head.appendChild(tag)
+    return () => {
+      tag.remove()
+    }
+  }, 'dsh-zen-remote: workspace manage css')
+  if (!viaGateway) {
+    ctx.slots.inject('sidebar.workspaces.header.action', () =>
+      ctx.slots.register(
+        {
+          name: 'sidebar.workspaces.header.action',
+          id: 'zr-remote-workspace-add',
+          order: 20,
+          locale: NS,
+        },
+        RemoteWorkspaceHeaderAction,
+      ),
+    )
+  }
+  ctx.slots.inject('shell.overlay', () => {
+    const workspacesExt = ctx.workspaces as unknown as {
+      environments?: {
+        getSnapshot(): readonly RemoteEnvironmentLike[]
+        subscribe(listener: () => void): () => void
+      }
+    }
+    return ctx.slots.register(
+      {
+        name: 'shell.overlay',
+        id: 'zr-remote-workspace-modals',
+        order: 80,
+        locale: NS,
+        inject: () => ({
+          openSession: (id: SessionId) => {
+            const ui = ctx.get('uiWorkspace') as UiWorkspaceLike | undefined
+            if (ui === undefined) console.warn('[dsh-zen-remote] uiWorkspace service unavailable; cannot open session', id)
+            else ui.openSession(id)
+          },
+          hooks: {
+            environments: workspacesExt.environments ?? NO_ENVIRONMENTS_SOURCE,
+          },
+          statusStore: getRemoteStatusStore(),
+        }),
+      },
+      RemoteWorkspaceModals,
+    )
+  })
   if (!viaGateway) mountLegacyGatewayUpgradePrompt(ctx)
 
   // 2.2.6 远程会话产物下载：子客户端最常见的诉求是「把服务端工作区里刚产出的

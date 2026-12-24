@@ -1772,3 +1772,159 @@ test('installRemoteWorkspaceGuard handles 2-batch explicit exit->remount without
   }
 })
 
+test('installRemoteWorkspaceGuard blocks reveal always and takes over edit/rename/delete when server has workspace/manage', async (t) => {
+  assert.equal(classifyRemoteWorkspaceMenuLabel('在 Finder 中显示'), 'reveal')
+  assert.equal(classifyRemoteWorkspaceMenuLabel('在访达中显示…'), 'reveal')
+  assert.equal(classifyRemoteWorkspaceMenuLabel('在资源管理器中显示'), 'reveal')
+  assert.equal(classifyRemoteWorkspaceMenuLabel('在文件管理器中显示'), 'reveal')
+  assert.equal(classifyRemoteWorkspaceMenuLabel('在文件浏览器中显示'), 'reveal')
+  assert.equal(classifyRemoteWorkspaceMenuLabel('在文件夹中显示'), 'reveal')
+  assert.equal(classifyRemoteWorkspaceMenuLabel('打开所在文件夹'), 'reveal')
+  assert.equal(classifyRemoteWorkspaceMenuLabel('Reveal in Finder'), 'reveal')
+  assert.equal(classifyRemoteWorkspaceMenuLabel('Show in Explorer...'), 'reveal')
+  assert.equal(classifyRemoteWorkspaceMenuLabel('Show in File Explorer'), 'reveal')
+  assert.equal(classifyRemoteWorkspaceMenuLabel('Reveal in File Manager'), 'reveal')
+  assert.equal(classifyRemoteWorkspaceMenuLabel('Open in File Manager'), 'reveal')
+  assert.match(remoteWorkspaceActionHint('reveal', 'zh'), /远端主机/)
+  assert.match(remoteWorkspaceActionHint('reveal', 'en'), /local file manager/)
+
+  const dom = createMockDom()
+  const { trackCleanup } = installMockGlobals(t, dom)
+  const { doc, body, makeEl, makeEvent } = dom
+
+  const makeStore = (initial) => {
+    let snap = initial
+    const listeners = new Set()
+    let subscribeCalls = 0
+    return {
+      get subscribeCalls() { return subscribeCalls },
+      get activeSubscribers() { return listeners.size },
+      getSnapshot: () => snap,
+      subscribe: (fn) => {
+        subscribeCalls += 1
+        listeners.add(fn)
+        return () => listeners.delete(fn)
+      },
+      setSnapshot: (next) => {
+        snap = next
+        for (const fn of [...listeners]) fn()
+      },
+    }
+  }
+
+  const hostStore = makeStore({ ready: true, view: undefined })
+  let hostCleanup
+  installRemoteWorkspaceGuard(
+    { effect(fn) { hostCleanup = fn(); trackCleanup(() => hostCleanup?.()) } },
+    { probeRole: async () => 'host', statusStore: hostStore },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(hostStore.subscribeCalls, 0, 'host role must not subscribe to remote status store')
+
+  const manageableStore = makeStore({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'Studio',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        a1b2c3d4: {
+          state: 'online',
+          versionMismatch: false,
+          serverName: 'Studio',
+          bridgedPlugins: [],
+          capabilities: ['workspace/manage'],
+        },
+      },
+      hasServersMap: true,
+      asOf: 1,
+    },
+  })
+
+  const remoteRow = body.appendChild(makeEl('div', { role: 'treeitem', 'data-row-key': 'workspace:zr~a1b2c3d4~ws-1' }))
+  const triggerBtn = remoteRow.appendChild(makeEl('button', { 'data-context-menu-trigger': 'true', 'aria-controls': 'cap-menu' }, '...'))
+  const hints = []
+  const manageActions = []
+  let clientCleanup
+  installRemoteWorkspaceGuard(
+    { effect(fn) { clientCleanup = fn(); trackCleanup(() => clientCleanup?.()) } },
+    {
+      probeRole: async () => 'client',
+      lang: () => 'en',
+      toastDurationMs: 60_000,
+      statusStore: manageableStore,
+      onHint: (kind, message) => hints.push({ kind, message }),
+      onManageAction: (req) => manageActions.push(req),
+    },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+  assert.equal(manageableStore.activeSubscribers, 1)
+
+  const menu = body.appendChild(makeEl('div', { id: 'cap-menu', 'data-context-menu': '' }))
+  const editItem = menu.appendChild(makeEl('button', { role: 'menuitem', title: 'Edit original' }, 'Edit Workspace…'))
+  const renameItem = menu.appendChild(makeEl('button', { role: 'menuitem' }, 'Rename'))
+  const deleteItem = menu.appendChild(makeEl('button', { role: 'menuitem' }, 'Delete Workspace'))
+  const revealItem = menu.appendChild(makeEl('button', { role: 'menuitem', title: 'Reveal original' }, 'Reveal in Finder'))
+
+  doc.dispatchEvent(makeEvent('pointerdown', triggerBtn))
+
+  assert.equal(editItem.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false)
+  assert.equal(renameItem.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false)
+  assert.equal(deleteItem.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false)
+  assert.equal(revealItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'reveal')
+
+  const editClick = makeEvent('click', editItem)
+  doc.dispatchEvent(editClick)
+  assert.equal(editClick.defaultPrevented, true)
+  assert.equal(hints.length, 0)
+  assert.deepEqual(manageActions, [{ mode: 'edit', workspaceId: 'zr~a1b2c3d4~ws-1', serverId: 'a1b2c3d4' }])
+
+  doc.dispatchEvent(makeEvent('pointerdown', triggerBtn))
+  const deleteClick = makeEvent('click', deleteItem)
+  doc.dispatchEvent(deleteClick)
+  assert.equal(deleteClick.defaultPrevented, true)
+  assert.deepEqual(manageActions[1], { mode: 'delete', workspaceId: 'zr~a1b2c3d4~ws-1', serverId: 'a1b2c3d4' })
+
+  doc.dispatchEvent(makeEvent('pointerdown', triggerBtn))
+  const revealClick = makeEvent('click', revealItem)
+  doc.dispatchEvent(revealClick)
+  assert.equal(revealClick.defaultPrevented, true)
+  assert.equal(hints.length, 1)
+  assert.equal(hints[0].kind, 'reveal')
+
+  // Degrade to #230 read-only hint when server drops offline or lacks capabilities (0.3.x / undefined)
+  for (const nextEntry of [
+    { state: 'offline', versionMismatch: false, serverName: 'Studio', bridgedPlugins: [], capabilities: ['workspace/manage'] },
+    { state: 'online', versionMismatch: false, serverName: 'Studio', bridgedPlugins: [] },
+  ]) {
+    manageableStore.setSnapshot({
+      ready: true,
+      view: {
+        state: nextEntry.state,
+        versionMismatch: false,
+        serverName: 'Studio',
+        closed: {},
+        bridgedPlugins: [],
+        servers: { a1b2c3d4: nextEntry },
+        hasServersMap: true,
+        asOf: 2,
+      },
+    })
+    doc.dispatchEvent(makeEvent('pointerdown', triggerBtn))
+    assert.equal(editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit')
+    const prevActions = manageActions.length
+    const prevHints = hints.length
+    const fallbackClick = makeEvent('click', editItem)
+    doc.dispatchEvent(fallbackClick)
+    assert.equal(fallbackClick.defaultPrevented, true)
+    assert.equal(manageActions.length, prevActions)
+    assert.equal(hints.length, prevHints + 1)
+    assert.equal(hints[hints.length - 1].kind, 'edit')
+  }
+
+  clientCleanup?.()
+  assert.equal(manageableStore.activeSubscribers, 0, 'detach must unsubscribe status store')
+})
+

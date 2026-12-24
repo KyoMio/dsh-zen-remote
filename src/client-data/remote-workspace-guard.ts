@@ -1,6 +1,6 @@
 export type RemoteWorkspaceGuardLang = 'zh' | 'en'
 
-export type RemoteWorkspaceActionKind = 'edit' | 'rename' | 'delete'
+export type RemoteWorkspaceActionKind = 'edit' | 'rename' | 'delete' | 'reveal'
 
 const EDIT_LABELS: ReadonlySet<string> = new Set([
   '编辑工作区',
@@ -27,6 +27,25 @@ const DELETE_LABELS: ReadonlySet<string> = new Set([
   'remove workspace',
 ])
 
+const REVEAL_LABELS: ReadonlySet<string> = new Set([
+  '在 finder 中显示',
+  '在访达中显示',
+  '在资源管理器中显示',
+  '在文件管理器中显示',
+  '在文件浏览器中显示',
+  '在文件夹中显示',
+  '打开所在文件夹',
+  'reveal in finder',
+  'show in finder',
+  'reveal in explorer',
+  'show in explorer',
+  'reveal in file explorer',
+  'show in file explorer',
+  'reveal in file manager',
+  'show in file manager',
+  'open in file manager',
+])
+
 export function normalizeRemoteWorkspaceGuardLang(raw: string | undefined): RemoteWorkspaceGuardLang {
   return typeof raw === 'string' && raw.trim().toLowerCase().startsWith('zh') ? 'zh' : 'en'
 }
@@ -50,6 +69,7 @@ export function classifyRemoteWorkspaceMenuLabel(rawLabel: string): RemoteWorksp
   if (EDIT_LABELS.has(normalized)) return 'edit'
   if (RENAME_LABELS.has(normalized)) return 'rename'
   if (DELETE_LABELS.has(normalized)) return 'delete'
+  if (REVEAL_LABELS.has(normalized)) return 'reveal'
   return undefined
 }
 
@@ -58,11 +78,13 @@ const ACTION_HINTS: Readonly<Record<RemoteWorkspaceGuardLang, Readonly<Record<Re
     edit: '暂不支持编辑远程工作区或环境目录，请在服务端本机操作',
     rename: '暂不支持重命名远程工作区，请在服务端本机操作',
     delete: '暂不支持删除远程工作区，请在服务端本机操作',
+    reveal: '远程工作区目录位于远端主机，无法在本机文件管理器中打开',
   },
   en: {
     edit: 'Editing remote workspaces or environment directories is not supported yet — please manage workspaces on the host machine',
     rename: 'Renaming remote workspaces is not supported yet — please manage workspaces on the host machine',
     delete: 'Deleting remote workspaces is not supported yet — please manage workspaces on the host machine',
+    reveal: 'Remote workspace folders live on the host machine and cannot be revealed in your local file manager',
   },
 }
 
