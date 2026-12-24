@@ -514,6 +514,11 @@ const INTERCEPT_COPY = {
     presetPickServer: (displayName: string) => `请选择「[${displayName}] …」智能体预设`,
     presetMismatch: '此智能体预设属于其他主服务端',
     presetRemoteDefault: '不能将远程智能体预设设为本机默认预设',
+    workspaceCreateUnsupported: '暂不支持创建远程工作区，请在服务端本机操作',
+    workspaceRenameUnsupported: '暂不支持重命名远程工作区，请在服务端本机操作',
+    workspaceDeleteUnsupported: '暂不支持删除远程工作区，请在服务端本机操作',
+    workspaceEditUnsupported: '暂不支持编辑远程工作区或环境目录，请在服务端本机操作',
+    workspaceUnsupported: '远程工作区暂不支持此操作，请在服务端本机操作',
   },
   en: {
     writeOffline: 'Server offline — remote session is temporarily read-only',
@@ -531,8 +536,31 @@ const INTERCEPT_COPY = {
     presetPickServer: (displayName: string) => `Select an agent preset under "[${displayName}] …"`,
     presetMismatch: 'This agent preset belongs to another server',
     presetRemoteDefault: 'Remote agent presets cannot be set as the local default',
+    workspaceCreateUnsupported: 'Creating remote workspaces is not supported yet — please manage workspaces on the host machine',
+    workspaceRenameUnsupported: 'Renaming remote workspaces is not supported yet — please manage workspaces on the host machine',
+    workspaceDeleteUnsupported: 'Deleting remote workspaces is not supported yet — please manage workspaces on the host machine',
+    workspaceEditUnsupported: 'Editing remote workspaces or environment directories is not supported yet — please manage workspaces on the host machine',
+    workspaceUnsupported: 'This action is not supported on remote workspaces yet — run it on the host machine',
   },
 } as const
+
+type InterceptCopy = (typeof INTERCEPT_COPY)[InterceptLang]
+
+function remoteWorkspaceUnsupportedMessage(endpoint: string, c: InterceptCopy): string {
+  switch (endpoint) {
+    case 'workspace/create':
+      return c.workspaceCreateUnsupported
+    case 'workspace/rename':
+      return c.workspaceRenameUnsupported
+    case 'workspace/delete':
+      return c.workspaceDeleteUnsupported
+    case 'workspace/updateEnvironment':
+    case 'workspace/checkResources':
+      return c.workspaceEditUnsupported
+    default:
+      return c.workspaceUnsupported
+  }
+}
 
 function resolveInterceptLang(lang: InterceptLang | (() => InterceptLang) | undefined): InterceptLang {
   const value = typeof lang === 'function' ? lang() : lang
@@ -5989,6 +6017,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         return mergedAgentPresetsListCall(endpoint, payload, signal, peer)
       }
       return (chainTarget.dispatchRpc as (...callArgs: unknown[]) => unknown).call(raw, endpoint, payload, signal, peer)
+    }
+    if (fields === undefined && endpoint.startsWith('workspace/')) {
+      return failEnvelope(endpoint, 'remote-unsupported', remoteWorkspaceUnsupportedMessage(endpoint, copy()))
     }
     return forwardInvoke(endpoint, args, virtuals, signal)
   }

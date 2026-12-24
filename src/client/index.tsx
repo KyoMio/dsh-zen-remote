@@ -57,6 +57,7 @@ import { installRemoteSessionGuard } from './effects/remote-session.ts'
 import { installModelGroupSide } from './effects/model-group-side.ts'
 import { installRemoteWorkspaceVisibility } from './effects/remote-workspace-visibility.ts'
 import { installRemoteWorkspaceSidebar } from './effects/remote-workspace-sidebar.ts'
+import { installRemoteWorkspaceGuard } from './effects/remote-workspace-guard.ts'
 import { mountLegacyGatewayUpgradePrompt } from './effects/legacy-gateway-prompt.ts'
 import {
   DeliverableDownload,
@@ -368,6 +369,7 @@ export function apply(ctx: ClientContext): void {
   // 以及无远程行时零写入。同样必须在桌面门之前挂载，桌面壳内的子客户端
   // / 节点端同样生效。
   installRemoteWorkspaceSidebar(ctx)
+  installRemoteWorkspaceGuard(ctx)
   if (!viaGateway) mountLegacyGatewayUpgradePrompt(ctx)
 
   // 2.2.6 远程会话产物下载：子客户端最常见的诉求是「把服务端工作区里刚产出的

@@ -3689,3 +3689,141 @@ test('T2: session/prompt referencing an unshared session B does not close live s
   )
   handle.uninstall()
 })
+
+test('remote workspace management endpoints return specific localized (zh / en) remote-unsupported messages and neutral fallback for other workspace/* calls', async (t) => {
+  const cases = [
+    {
+      endpoint: 'workspace/updateEnvironment',
+      args: { request: { environmentId: toVirtual(SERVER_ID, '#2~env-1'), resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
+      zhMatch: /编辑远程工作区/,
+      enMatch: /Editing remote workspaces/,
+    },
+    {
+      endpoint: 'workspace/checkResources',
+      args: { request: { environmentId: toVirtual(SERVER_ID, '#2~env-1'), resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
+      zhMatch: /编辑远程工作区/,
+      enMatch: /Editing remote workspaces/,
+    },
+    {
+      endpoint: 'workspace/rename',
+      args: { request: { workspaceId: toVirtual(SERVER_ID, 'w-1'), name: 'Renamed' } },
+      zhMatch: /重命名远程工作区/,
+      enMatch: /Renaming remote workspaces/,
+    },
+    {
+      endpoint: 'workspace/delete',
+      args: { request: { workspaceId: toVirtual(SERVER_ID, 'w-1') } },
+      zhMatch: /删除远程工作区/,
+      enMatch: /Deleting remote workspaces/,
+    },
+    {
+      endpoint: 'workspace/create',
+      args: { request: { workspaceId: toVirtual(SERVER_ID, 'w-new'), path: '/srv/new' } },
+      zhMatch: /创建远程工作区/,
+      enMatch: /Creating remote workspaces/,
+    },
+    {
+      endpoint: 'workspace/archiveAllSessions',
+      args: { request: { workspaceId: toVirtual(SERVER_ID, 'w-1') } },
+      zhMatch: /^远程工作区暂不支持此操作，请在服务端本机操作$/,
+      enMatch: /^This action is not supported on remote workspaces yet — run it on the host machine$/,
+    },
+    {
+      endpoint: 'workspace/insertBefore',
+      args: { request: { workspaceId: toVirtual(SERVER_ID, 'w-1'), beforeWorkspaceId: 'lw-1' } },
+      zhMatch: /^远程工作区暂不支持此操作，请在服务端本机操作$/,
+      enMatch: /^This action is not supported on remote workspaces yet — run it on the host machine$/,
+    },
+  ]
+
+  for (const lang of ['zh', 'en']) {
+    const gateway = new FakeTypertGateway()
+    const relay = createFakeRelay()
+    // Even while offline / not connected, unsupported remote workspace endpoints still return remote-unsupported.
+    relay.state = 'offline'
+    relay.handshakeInfo = undefined
+    const { handle } = install(gateway, relay, { lang })
+    t.after(() => handle.uninstall())
+    for (const tc of cases) {
+      const res = await gateway.rpcBridge(tc.endpoint, { args: tc.args }, undefined, undefined)
+      assert.equal(res.ok, false, `${lang} ${tc.endpoint} should fail`)
+      assert.equal(res.error.code, 'remote-unsupported', `${lang} ${tc.endpoint} should return remote-unsupported`)
+      assert.match(res.error.message, lang === 'zh' ? tc.zhMatch : tc.enMatch)
+      assert.doesNotMatch(res.error.message, /远程会话|remote sessions/, `${lang} ${tc.endpoint} should not use generic session wording`)
+    }
+    assert.equal(relay.invokes.length, 0, `${lang}: remote workspace endpoints never enter relay`)
+    assert.equal(gateway.rpcCalls.length, 0, `${lang}: virtual workspace IDs never reach local gateway`)
+
+    // Local workspace calls remain completely unaffected.
+    const localRename = await gateway.rpcBridge(
+      'workspace/rename',
+      { args: { request: { workspaceId: 'local-w-1', name: 'Local' } } },
+      undefined,
+      undefined,
+    )
+    assert.equal(localRename.ok, true)
+    assert.equal(gateway.rpcCalls.length, 1)
+    assert.equal(gateway.rpcCalls[0].endpoint, 'workspace/rename')
+    handle.uninstall()
+  }
+})
+
+test('workspace/checkResources without virtual IDs always passes through locally, even when a remote peer has the same path', async (t) => {
+  const ac = new AbortController()
+  t.after(() => ac.abort())
+  const { gateway, localGate } = createMergeGateway(ac.signal)
+  const relay = createControllableRelay()
+  const { handle } = install(gateway, relay, { lang: 'zh' })
+  t.after(() => handle.uninstall())
+
+  const stream = await gateway.wireStream.open('workspace/follow', { args: {} }, undefined, undefined, ac.signal)
+  const iter = stream[Symbol.asyncIterator]()
+  t.after(() => iter.return?.())
+  const firstFrame = iter.next()
+  await waitForStream(relay, 1)
+  const remoteStream = relay.streams[0]
+
+  localGate.push({
+    type: 'baseline',
+    value: {
+      items: [{ workspaceId: 'lw-1', name: 'Local', path: '/local/app', sessionIds: [] }],
+      environments: [{ environmentId: 'le-1', resources: [{ kind: 'dir', path: '/local/extra' }] }],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  remoteStream.gate.push({
+    type: 'baseline',
+    value: {
+      items: [{ workspaceId: 'rw-1', name: 'Remote', path: '/srv/project', defaultEnvironmentId: 're-1', sessionIds: ['S-1'] }],
+      environments: [{ environmentId: 're-1', resources: [{ kind: 'dir', path: '/srv/project' }, { kind: 'dir', path: '/srv/lib' }] }],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  await firstFrame
+  await iter.next()
+
+  // Adding local /srv/lib to a local workspace (before it is saved in local environments)
+  // must NOT be rejected just because a remote peer also has /srv/lib.
+  const localAddSamePath = await gateway.rpcBridge(
+    'workspace/checkResources',
+    { args: { request: { resources: [{ kind: 'dir', path: '/srv/lib' }] } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(localAddSamePath.ok, true)
+  assert.equal(gateway.rpcCalls.length, 1)
+  assert.equal(gateway.rpcCalls[0].endpoint, 'workspace/checkResources')
+  assert.equal(relay.invokes.length, 0, 'workspace/checkResources must never be relayed')
+
+  const localExisting = await gateway.rpcBridge(
+    'workspace/checkResources',
+    { args: { request: { resources: [{ kind: 'dir', path: '/local/app' }, { kind: 'dir', path: '/local/extra' }] } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(localExisting.ok, true)
+  assert.equal(gateway.rpcCalls.length, 2)
+  assert.equal(relay.invokes.length, 0)
+})
