@@ -1,0 +1,12 @@
+{
+  "extends": "../packages/shared-protocol/tsconfig.json",
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "rootDir": "../packages/shared-protocol/src",
+    "outDir": "dist/shared-protocol"
+  },
+  "include": [
+    "../packages/shared-protocol/src/**/*.ts"
+  ]
+}

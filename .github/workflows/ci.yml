@@ -5,6 +5,7 @@ on:
     branches: [main, dev]
   pull_request:
     paths:
+      - 'packages/**'
       - 'src/**'
       - 'test/**'
       - 'scripts/**'
@@ -14,6 +15,7 @@ on:
       - 'gateway-server/**'
       - 'package.json'
       - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
       - 'tsconfig*.json'
       - 'lan-gate*'
       - 'LICENSE'

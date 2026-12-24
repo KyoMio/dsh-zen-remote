@@ -92,6 +92,9 @@
       ],
       "@deepseek-ai/dsh-client-ui-primitives/client": [
         "./node_modules/@deepseek-ai/dsh-client-ui-primitives/lib/types/client/index.d.ts"
+      ],
+      "#shared-protocol/*": [
+        "./lib/types/shared-protocol/*.d.ts"
       ]
     },
     "allowImportingTsExtensions": true,

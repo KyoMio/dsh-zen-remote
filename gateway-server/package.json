@@ -3,12 +3,18 @@
   "version": "0.2.8",
   "private": true,
   "type": "module",
+  "imports": {
+    "#shared-protocol/*": {
+      "types": "./dist/shared-protocol/*.d.ts",
+      "default": "./dist/shared-protocol/*.js"
+    }
+  },
   "engines": {
     "node": ">=22.5.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && vite build",
-    "verify": "tsc -p tsconfig.json --noEmit && npm run verify:web",
+    "build": "tsc -p tsconfig.shared-protocol.json && tsc -p tsconfig.json && vite build",
+    "verify": "tsc -p tsconfig.shared-protocol.json --emitDeclarationOnly && tsc -p tsconfig.json --noEmit && npm run verify:web",
     "verify:web": "tsc -p tsconfig.web.json --noEmit",
     "pretest": "npm run build",
     "test": "node --experimental-sqlite --test \"test/*.test.mjs\""

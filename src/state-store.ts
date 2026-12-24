@@ -21,7 +21,7 @@ const SERVER_ID_PATTERN = /^[0-9a-f]{8}$/
 /** A 32-byte key in 64 lowercase hex chars — the Ed25519 identity keys'
  * persisted shape. */
 const KEY_HEX_PATTERN = /^[0-9a-f]{64}$/
-const RELAY_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/
+import { RELAY_ID_PATTERN } from '#shared-protocol/relay-frame'
 const TELEMETRY_SALT_PATTERN = /^[0-9a-f]{16,128}$/
 const TELEMETRY_DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/
 

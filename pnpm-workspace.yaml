@@ -1,3 +1,6 @@
+packages:
+  - 'packages/*'
+
 # pnpm 11 reads pnpm settings only from here, not from .npmrc; .npmrc keeps
 # the same switch for pnpm <= 10. auto-install-peers stays off: it would pull
 # the 0.1.2-rc.1 packages' own peers, whose ranges normalize to versions that

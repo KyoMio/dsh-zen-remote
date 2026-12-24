@@ -5,6 +5,7 @@ on:
     branches: [main, dev]
   pull_request:
     paths:
+      - 'packages/**'
       - 'gateway-server/**'
       - 'src/**'
       - 'lan-gate-server.cjs'

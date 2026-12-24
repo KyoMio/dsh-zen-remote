@@ -74,13 +74,17 @@ export function normalizeStunServerList(raw: unknown): string[] {
   return out
 }
 
-const ICE_URL_SCHEMES = new Set<ParsedIceUrl['scheme']>(['stun', 'stuns', 'turn', 'turns'])
-const ICE_URL_RE = /^([a-z]+):([^\s]+)$/i
-const ICE_CONTROL_RE = /[\u0000-\u001f\u007f]/
-const HOST_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/
-export const MAX_ICE_SERVERS = 16
-export const MAX_ICE_URLS_PER_SERVER = 8
-export const MAX_STUN_SERVERS = 16
+import {
+  HOST_LABEL_RE,
+  ICE_CONTROL_RE,
+  ICE_URL_RE,
+  ICE_URL_SCHEMES,
+  MAX_ICE_SERVERS,
+  MAX_ICE_URLS_PER_SERVER,
+  MAX_STUN_SERVERS,
+} from '#shared-protocol/ice'
+
+export { MAX_ICE_SERVERS, MAX_ICE_URLS_PER_SERVER, MAX_STUN_SERVERS }
 
 function isIPv4Literal(host: string): boolean {
   const parts = host.split('.')
