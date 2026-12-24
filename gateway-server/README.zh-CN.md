@@ -102,6 +102,7 @@ node --experimental-sqlite dist/main.js
 | `ZR_GATEWAY_DATA_DIR` | `./data` | 数据目录：SQLite 库与 `0600` 权限的 `master.key`。Docker 镜像里固定为 `/data` |
 | `ZR_GATEWAY_CERT_DIR` | `./certs`（Docker 内固定为 `/certs`） | TLS 证书目录：存放 `fullchain.pem` / `privkey.pem` 或其他可选证书文件，管理面板上传与宿主机续期共用 |
 | `ZR_GATEWAY_DATABASE_URL` | （空） | PostgreSQL 连接串；未设则使用内置 SQLite（WAL 模式）。小规模部署用默认 SQLite 即可 |
+| `ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS` | `3000`（SQLite）/ `0`（PostgreSQL） | 托管 PWA 成员路由正缓存 TTL（毫秒，范围 `0–60000`）。由于进程内写失效只清理本地进程缓存，使用 `PgStore` 时默认 `0`（关闭）以避免多副本改绑子域名后的跨副本陈旧路由；仅在单进程 PostgreSQL 部署或可接受短窗口陈旧时显式启用 |
 | `ZR_GATEWAY_ADMIN_USER` | `admin@local` | 初始管理员登录名 |
 | `ZR_GATEWAY_ADMIN_PASSWORD` | （空） | 初始管理员密码；未设则首次初始化随机生成 16 位并打印到启动日志（只显示一次）。仅在**空库首次启动**时生效，已有库不受影响 |
 | `ZR_GATEWAY_ALLOW_SIGNUP` | `false` | 设 `true` 或 `1` 开放自助注册；之后也可以在 Web 控制台里随时开关 |

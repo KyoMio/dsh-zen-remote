@@ -342,6 +342,7 @@ function parseIpv4Bytes(hostname: string): number[] | null {
   const bytes: number[] = []
   for (const part of parts) {
     if (!/^\d{1,3}$/.test(part)) return null
+    if (part.length > 1 && part.startsWith('0')) return null
     const value = Number(part)
     if (value > 255) return null
     bytes.push(value)

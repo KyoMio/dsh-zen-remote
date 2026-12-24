@@ -15,6 +15,8 @@ const http = require('node:http')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
+const { waitFor } = require('./helpers/wait.cjs')
 
 const { installIntercept } = require('../lib/intercept.js')
 const { createSessionHistoryCache } = require('../lib/session-history-cache.js')
@@ -1218,8 +1220,9 @@ test('peer-resilience: an aborted held wait releases BOTH subscriptions and neve
 })
 
 test('T5 e2e: real relay server + client auto-prewarms cold-safely, upgrades to visited on open, and preempts on foreground RPC', async (t) => {
+  const cleanup = createCleanupStack(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-t5-e2e-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  cleanup.rmTempDir(home)
   const secret = 'a1b2c3d4'.repeat(8)
   const store = createShareStore({ file: path.join(home, 'shares.json'), idleHours: 48 })
   store.share('s-pre')
@@ -1310,7 +1313,7 @@ test('T5 e2e: real relay server + client auto-prewarms cold-safely, upgrades to 
     handler(req, res).catch(() => { try { res.destroy() } catch { /* ignore */ } })
   })
   await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => { srv.closeAllConnections(); srv.close(resolve) }))
+  cleanup.add(() => new Promise((resolve) => { srv.closeAllConnections(); srv.close(resolve) }))
   const port = srv.address().port
 
   const client = createRelayClient({
@@ -1318,7 +1321,7 @@ test('T5 e2e: real relay server + client auto-prewarms cold-safely, upgrades to 
     getToken: () => 'tok',
     infoRefreshMs: 0,
   })
-  t.after(() => client.stop())
+  cleanup.add(() => client.stop())
   await client.connect()
 
   let releaseTwo
@@ -1342,7 +1345,7 @@ test('T5 e2e: real relay server + client auto-prewarms cold-safely, upgrades to 
     pool,
     prewarm: { proactiveListDelayMs: 20, idleDelayMs: 30 },
   })
-  t.after(() => handle.uninstall())
+  cleanup.add(() => handle.uninstall())
 
   const deadline = Date.now() + 2000
   while (handle.historyCacheStats().prewarmedCount < 1) {
@@ -1651,11 +1654,11 @@ test('T1: mixed parent/child subagent addresses enforce invalidation epochs and 
       : { kind: 'subagent', parentSessionId: 'parent-1', childSessionId: VA('child-1'), mode: 'continuable' }
     const mixedArgs = { request: { address: mixedAddress, beforeSeq: 5, throughSeq: 10, maxMessages: 20 } }
     const inFlight = gateway.rpcBridge('session/events', { args: mixedArgs }, undefined, gateway.operatorPeer())
-    while (pendingPages.length < 1 || failFollow === undefined) await new Promise((r) => setTimeout(r, 5))
+    await waitFor(() => pendingPages.length >= 1 && failFollow !== undefined, { timeoutMs: 2000, intervalMs: 5, label: `${mode}: in-flight session/events and session/follow registered` })
 
     // Unshare the side that was sent raw (unvirtualized) in the subagent address
     failFollow(new RelayError('unshared', 'gone', undefined, 'manual'))
-    while (handle.diagnostics().closedSessions.length === 0) await new Promise((r) => setTimeout(r, 5))
+    await waitFor(() => handle.diagnostics().closedSessions.length > 0, { timeoutMs: 2000, intervalMs: 5, label: `${mode}: unshared session recorded in closedSessions` })
 
     pendingPages[0].resolve({
       records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1700000000000, data: { text: 'late' } } }],
@@ -1738,7 +1741,7 @@ test('T3: whole-server revoked invalidates in-flight session/events so it cannot
 
   const pageArgs = { request: { address: { kind: 'session', sessionId: VA('s-rev') }, beforeSeq: 5, throughSeq: 10, maxMessages: 20 } }
   const inFlight = gateway.rpcBridge('session/events', { args: pageArgs }, undefined, gateway.operatorPeer())
-  while (pendingPages.length < 1) await new Promise((r) => setTimeout(r, 5))
+  await waitFor(() => pendingPages.length >= 1, { timeoutMs: 2000, intervalMs: 5, label: 'in-flight session/events captured before server revocation' })
 
   relayA.transition('revoked')
   pendingPages[0].resolve({

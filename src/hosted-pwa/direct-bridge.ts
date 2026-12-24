@@ -1,7 +1,9 @@
 import { randomBytes } from 'node:crypto'
 import http from 'node:http'
 import type net from 'node:net'
+import { ChunkedByteQueue } from '../chunked-byte-queue.js'
 import { safeNetworkInterfaces } from '../network-interfaces.js'
+import { readNextRfc6455Frame } from '../rfc6455-frame-parser.js'
 import { normalizeIceServerList, normalizeStunServerList, parseIceUrl, type HostedIceServer } from './guidance.js'
 
 export interface NdcDataChannel {
@@ -416,44 +418,6 @@ function encodeWsClientFrame(payload: Buffer, opcode: number): Buffer {
     out[offset + i] = payload[i]! ^ mask[i % 4]!
   }
   return out
-}
-
-function parseWsServerFrames(buf: Buffer): { frames: Array<{ fin: boolean; opcode: number; payload: Buffer }>; rest: Buffer } {
-  const frames: Array<{ fin: boolean; opcode: number; payload: Buffer }> = []
-  let pos = 0
-  while (pos + 2 <= buf.length) {
-    const b0 = buf[pos]!
-    const b1 = buf[pos + 1]!
-    const fin = (b0 & 0x80) !== 0
-    const opcode = b0 & 0x0f
-    const masked = (b1 & 0x80) !== 0
-    let len = b1 & 0x7f
-    let off = pos + 2
-    if (len === 126) {
-      if (off + 2 > buf.length) break
-      len = buf.readUInt16BE(off)
-      off += 2
-    } else if (len === 127) {
-      if (off + 8 > buf.length) break
-      len = Number(buf.readBigUInt64BE(off))
-      off += 8
-    }
-    if (masked) {
-      if (off + 4 > buf.length) break
-      off += 4
-    }
-    if (off + len > buf.length) break
-    let payload = buf.subarray(off, off + len)
-    if (masked) {
-      const maskKey = buf.subarray(off - 4, off)
-      const unmasked = Buffer.allocUnsafe(len)
-      for (let i = 0; i < len; i += 1) unmasked[i] = payload[i]! ^ maskKey[i % 4]!
-      payload = unmasked
-    }
-    frames.push({ fin, opcode, payload })
-    pos = off + len
-  }
-  return { frames, rest: buf.subarray(pos) }
 }
 
 interface WsInboundAssembly {
@@ -1585,7 +1549,7 @@ export class HostedDirectBridge {
         }
         session.wsSockets.set(id, sock)
         session.pauseTargets.add(sock)
-        let rxBuf: Buffer = Buffer.alloc(0)
+        const rxQueue = new ChunkedByteQueue()
         let fragOpcode: number | null = null
         let fragChunks: Buffer[] = []
         let fragBytes = 0
@@ -1593,6 +1557,10 @@ export class HostedDirectBridge {
         const closeSocket = (code: number, reason: string): void => {
           if (wsClosed) return
           wsClosed = true
+          rxQueue.clear()
+          fragOpcode = null
+          fragChunks = []
+          fragBytes = 0
           session.pauseTargets.delete(sock)
           session.wsSockets.delete(id)
           session.wsInChunks.delete(id)
@@ -1600,11 +1568,17 @@ export class HostedDirectBridge {
           this.#sendJson(session, dc, { t: 'wsClose', id, code, reason })
         }
         const processData = (chunk: Buffer | string): void => {
+          if (wsClosed) return
           const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-          rxBuf = Buffer.concat([rxBuf, b])
-          const parsed = parseWsServerFrames(rxBuf)
-          rxBuf = parsed.rest
-          for (const f of parsed.frames) {
+          rxQueue.push(b)
+          for (;;) {
+            const parsed = readNextRfc6455Frame(rxQueue, { maxPayloadBytes: MAX_WS_OUTBOUND_BYTES })
+            if (parsed.status === 'incomplete') break
+            if (parsed.status === 'oversize') {
+              closeSocket(1009, 'message-too-big')
+              return
+            }
+            const f = parsed.frame
             if (f.opcode === 0x8) {
               closeSocket(1000, '')
               return
@@ -1625,9 +1599,6 @@ export class HostedDirectBridge {
                 fragChunks = [f.payload]
                 fragBytes = f.payload.length
                 if (fragBytes > MAX_WS_OUTBOUND_BYTES) {
-                  fragOpcode = null
-                  fragChunks = []
-                  fragBytes = 0
                   closeSocket(1009, 'message-too-big')
                   return
                 }
@@ -1635,9 +1606,6 @@ export class HostedDirectBridge {
             } else if (f.opcode === 0x0 && fragOpcode !== null) {
               fragBytes += f.payload.length
               if (fragBytes > MAX_WS_OUTBOUND_BYTES) {
-                fragOpcode = null
-                fragChunks = []
-                fragBytes = 0
                 closeSocket(1009, 'message-too-big')
                 return
               }
@@ -1651,6 +1619,7 @@ export class HostedDirectBridge {
                 this.#sendWsFrame(session, dc, id, full, binary)
               }
             }
+            if (wsClosed) return
           }
         }
         this.#sendJson(session, dc, { t: 'wsOpenAck', id })

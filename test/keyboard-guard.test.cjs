@@ -51,11 +51,29 @@ test('T72 css: the jump-to-latest :has() gate targets toBottomSlot and spares tu
 
 test('T72 css: 0.3.0 document-portal model menu gets the full-width bottom sheet and 48px rows', async () => {
   const { COMPOSER_CSS } = await import('../src/client/styles/composer.css.ts')
-  const portalSheet = /body > \[data-document-portal\] \[data-model-menu\]\[id\$="-menu"\]\s*\{([\s\S]*?)\n  \}/.exec(COMPOSER_CSS)
+  const phoneStart = COMPOSER_CSS.indexOf('@media (max-width: 767px)')
+  const desktopStart = COMPOSER_CSS.indexOf('@media (min-width: 768px)')
+  assert.ok(phoneStart !== -1 && desktopStart > phoneStart)
+  const phoneBlock = COMPOSER_CSS.slice(phoneStart, desktopStart)
+  const outsidePhone = COMPOSER_CSS.slice(0, phoneStart) + COMPOSER_CSS.slice(desktopStart)
+
+  const sharedSheet = /body > div\[role="menu"\]\[data-zen-sheet="workspace"\],\s*:is\([^\n]+\)\s*\{([\s\S]*?)\n  \}/.exec(phoneBlock)
+  assert.ok(sharedSheet, 'the shared mobile bottom sheet rule is missing')
+  const portalSheet = /body > \[data-document-portal\] \[data-model-menu\]\[id\$="-menu"\]\s*\{([\s\S]*?)\n  \}/.exec(phoneBlock)
   assert.ok(portalSheet, 'the 0.3.0 portal model menu sheet rule is missing')
-  assert.match(portalSheet[1], /position:\s*fixed !important;/)
-  assert.match(portalSheet[1], /bottom:\s*0 !important;/)
-  assert.match(portalSheet[1], /width:\s*100% !important;/)
+
+  for (const [label, body] of [['shared MODEL_MENU sheet', sharedSheet[1]], ['portal MODEL_MENU_PORTAL sheet', portalSheet[1]]]) {
+    assert.match(body, /position:\s*fixed !important;/, `${label} must pin fixed`)
+    assert.match(body, /position-area:\s*none !important;/, `${label} must reset position-area`)
+    assert.match(body, /position-anchor:\s*auto !important;/, `${label} must reset position-anchor`)
+    assert.match(body, /position-try-fallbacks:\s*none !important;/, `${label} must reset position-try-fallbacks`)
+    assert.match(body, /margin:\s*0 !important;/, `${label} must reset margin`)
+    assert.match(body, /bottom:\s*0 !important;/, `${label} must pin to bottom`)
+    assert.match(body, /width:\s*100% !important;/, `${label} must span full width`)
+  }
+
+  assert.doesNotMatch(outsidePhone, /position-area:|position-anchor:|position-try-fallbacks:/, 'anchor positioning resets must stay phone-only')
+
   const portalRows = COMPOSER_CSS.slice(COMPOSER_CSS.indexOf('body > [data-document-portal] [data-model-menu][id$="-menu"] [role="menuitem"]'))
   assert.ok(portalRows.length > 0, 'portal menu rows must cover menuitem')
   assert.match(portalRows.slice(0, 400), /min-height:\s*48px !important;/)

@@ -55,6 +55,12 @@ export interface GatewayConfig {
   publicStunHost?: string;
   /** Optional static ICE/TURN server entries for hosted PWA assignments, env `ZR_GATEWAY_ICE_SERVERS` */
   iceServers?: GatewayIceServer[];
+  /**
+   * Optional positive member-route cache TTL in milliseconds, env `ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS` (0..60000).
+   * Unset defaults to 3000ms for single-process SQLite and 0 (disabled) for PgStore to prevent stale cross-replica
+   * misrouting when custom subdomains are reassigned across multiple processes.
+   */
+  memberRouteCacheTtlMs?: number;
 }
 
 type Env = Record<string, string | undefined>;
@@ -323,5 +329,8 @@ export function resolveGatewayConfig(env: Env = process.env, cwd: string = proce
     ...(pwaBaseDomain !== undefined ? { pwaBaseDomain } : {}),
     ...(publicStunHost !== undefined ? { publicStunHost } : {}),
     ...(iceServers !== undefined ? { iceServers } : {}),
+    ...(optionalNonEmpty(env, 'ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS') !== undefined
+      ? { memberRouteCacheTtlMs: intInRange(env, 'ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS', 0, 0, 60_000) }
+      : {}),
   };
 }

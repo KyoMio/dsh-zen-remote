@@ -20,6 +20,7 @@
 import { randomBytes } from 'node:crypto';
 import type { Server as HttpServer, IncomingMessage } from 'node:http';
 import { isIP } from 'node:net';
+import { performance } from 'node:perf_hooks';
 import type { Duplex } from 'node:stream';
 import type { VerifyJoinPermit } from './owner-permits.js';
 
@@ -101,6 +102,13 @@ const DEFAULT_MAX_PRE_AUTH_PER_IP = 16;
  */
 const PATH_REPORT_PATHS: readonly string[] = ['lan', 'p2p', 'relay', 'blocked'];
 type PeerReportPath = (typeof PATH_REPORT_PATHS)[number];
+
+export interface PeerWsHubCloseOptions {
+  /** 关停末批遥测刷盘相对预算（ms，从调用 close() 起算，自动扣除 wss.close() 耗时） */
+  telemetryBudgetMs?: number;
+  /** 关停末批遥测刷盘绝对单调截止时间戳（performance.now() ms） */
+  telemetryDeadlineMs?: number;
+}
 
 export interface PeerWsHubOptions {
   store: GatewayStore;
@@ -606,15 +614,38 @@ export class PeerWsHub {
    * 连接），再经 flushTelemetry **同一串行入口**补末批——追平在途轮与已合并
    * 尾轮，并有界收尾写库在途期间到达的少量新增；末批确认后才 resolve（组合根
    * 据此保证关 store 前无待确认批次）。末批自身的墙钟预算由调用方施加（见
-   * StartGatewayOptions.closeBudgetMs）；重复/并发 close 共享同一真实结果。
+   * StartGatewayOptions.closeBudgetMs），并在 wss.close() 完成后扣除前置耗时；
+   * 重复/并发 close 共享同一真实结果。
    */
-  close(telemetryBudgetMs = 3_000): Promise<void> {
+  close(budgetOrOptions: number | PeerWsHubCloseOptions = 3_000): Promise<void> {
     if (this.closePromise !== null) return this.closePromise;
-    this.closePromise = this.doClose(telemetryBudgetMs);
+    const now = performance.now();
+    let telemetryDeadlineMs: number;
+    if (typeof budgetOrOptions === 'number') {
+      const budgetMs = Number.isFinite(budgetOrOptions) ? Math.max(0, budgetOrOptions) : 3_000;
+      telemetryDeadlineMs = now + budgetMs;
+    } else {
+      const budgetDeadline =
+        budgetOrOptions.telemetryBudgetMs !== undefined && Number.isFinite(budgetOrOptions.telemetryBudgetMs)
+          ? now + Math.max(0, budgetOrOptions.telemetryBudgetMs)
+          : undefined;
+      const explicitDeadline =
+        budgetOrOptions.telemetryDeadlineMs !== undefined && Number.isFinite(budgetOrOptions.telemetryDeadlineMs)
+          ? budgetOrOptions.telemetryDeadlineMs
+          : undefined;
+      if (explicitDeadline !== undefined && budgetDeadline !== undefined) {
+        telemetryDeadlineMs = Math.min(explicitDeadline, budgetDeadline);
+      } else if (explicitDeadline !== undefined) {
+        telemetryDeadlineMs = explicitDeadline;
+      } else {
+        telemetryDeadlineMs = budgetDeadline ?? now + 3_000;
+      }
+    }
+    this.closePromise = this.doClose(telemetryDeadlineMs);
     return this.closePromise;
   }
 
-  private async doClose(telemetryBudgetMs: number): Promise<void> {
+  private async doClose(telemetryDeadlineMs: number): Promise<void> {
     this.closed = true;
     for (const { timer } of this.reconnecting.values()) clearTimeout(timer);
     this.reconnecting.clear();
@@ -655,7 +686,8 @@ export class PeerWsHub {
     this.subscribers.clear();
     this.lastPublishedKbps.clear();
     await new Promise<void>((resolve) => this.wss.close(() => resolve()));
-    await this.finalFlushOnClose(telemetryBudgetMs);
+    const remainingTelemetryBudgetMs = Math.floor(telemetryDeadlineMs - performance.now());
+    await this.finalFlushOnClose(remainingTelemetryBudgetMs);
   }
 
   private warnIncompleteFinalFlush(reason: string): void {
@@ -670,7 +702,20 @@ export class PeerWsHub {
    * 或轮数耗尽时不再拒绝关停流程，改为记录 warning 告警并正常收尾放行。
    */
   private async finalFlushOnClose(telemetryBudgetMs: number): Promise<void> {
-    const budgetMs = Math.max(1, telemetryBudgetMs);
+    if (telemetryBudgetMs <= 0) {
+      const summary = this.pendingTelemetrySummary();
+      if (
+        summary.bytes === 0 &&
+        summary.members === 0 &&
+        summary.natObservations === 0 &&
+        this.flushInFlight === null
+      ) {
+        return;
+      }
+      this.warnIncompleteFinalFlush('shutdown telemetry budget exhausted before final flush');
+      return;
+    }
+    const budgetMs = telemetryBudgetMs;
     let timer: NodeJS.Timeout | undefined;
     let finished = false;
     const timeoutSentinel = Symbol('telemetry-timeout');

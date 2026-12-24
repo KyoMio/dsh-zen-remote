@@ -7021,6 +7021,157 @@ test('direct-client.js: switches to iceTransportPolicy relay after ICE failure w
   }
 })
 
+test('HostedDirectBridge: upstream WS streaming parser handles split headers, coalesced frames, oversize header rejection (1009), and stop-after-close', async () => {
+  const { HostedDirectBridge } = await import(DIRECT_URL)
+  const { createHash } = require('node:crypto')
+
+  function buildWsFrame(opcode, fin, payload, masked = false) {
+    const b0 = (fin ? 0x80 : 0x00) | (opcode & 0x0f)
+    const maskBit = masked ? 0x80 : 0x00
+    const len = payload.length
+    let hdr
+    if (len < 126) {
+      hdr = Buffer.from([b0, maskBit | len])
+    } else if (len < 65536) {
+      hdr = Buffer.alloc(4)
+      hdr[0] = b0
+      hdr[1] = maskBit | 126
+      hdr.writeUInt16BE(len, 2)
+    } else {
+      hdr = Buffer.alloc(10)
+      hdr[0] = b0
+      hdr[1] = maskBit | 127
+      hdr.writeBigUInt64BE(BigInt(len), 2)
+    }
+    if (!masked) return Buffer.concat([hdr, payload])
+    const mask = Buffer.from([0x13, 0x37, 0x42, 0x99])
+    const body = Buffer.from(payload)
+    for (let i = 0; i < body.length; i += 1) body[i] ^= mask[i & 3]
+    return Buffer.concat([hdr, mask, body])
+  }
+
+  const upstreamSockets = new Map()
+  const upstream = http.createServer()
+  upstream.on('upgrade', (req, sock) => {
+    const key = req.headers['sec-websocket-key'] || ''
+    const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+    sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    sock.on('error', () => {})
+    upstreamSockets.set(req.url, sock)
+  })
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  const upstreamPort = upstream.address().port
+
+  const { peers, module } = createMockNdcModule()
+  const bridge = new HostedDirectBridge({ getTargetPort: () => upstreamPort, loadNdc: async () => module })
+  const sent = []
+  const waiters = []
+  const waitMsg = (pred, timeoutMs = 4000) => new Promise((resolve, reject) => {
+    const idx = sent.findIndex(pred)
+    if (idx >= 0) { resolve(sent.splice(idx, 1)[0]); return }
+    const timer = setTimeout(() => reject(new Error('mock dc msg timeout')), timeoutMs)
+    waiters.push({ pred, resolve: (m) => { clearTimeout(timer); resolve(m) } })
+  })
+  let onDcMessage = null
+  const mockDc = {
+    getLabel: () => 'dsh-direct',
+    isOpen: () => true,
+    onOpen: () => {},
+    onClosed: () => {},
+    onError: () => {},
+    onMessage: (cb) => { onDcMessage = cb },
+    sendMessage: (raw) => {
+      const msg = JSON.parse(String(raw))
+      const idx = waiters.findIndex((w) => w.pred(msg))
+      if (idx >= 0) { const [w] = waiters.splice(idx, 1); w.resolve(msg) }
+      else sent.push(msg)
+      return true
+    },
+    bufferedAmount: () => 0,
+    close: () => {},
+  }
+
+  try {
+    const sigPromise = bridge.handleSignal({ deviceId: 'dev-ws-parser', offerSdp: 'v=0', stunServers: [] })
+    for (let i = 0; i < 6; i += 1) await Promise.resolve()
+    peers[0].emitDescription('v=0\r\na=answer', 'answer')
+    peers[0].emitCandidate('candidate:1 1 UDP 2122252543 127.0.0.1 50000 typ host', '0')
+    peers[0].emitGatheringState('complete')
+    const sig = await sigPromise
+    assert.equal(sig.ok, true)
+    peers[0]._onDataChannel(mockDc)
+
+    // 1. Split 2/4/10-byte headers + masked/unmasked + coalesced frames + close stopping trailing frame
+    onDcMessage(JSON.stringify({ t: 'wsOpen', id: 'ws-split', path: '/ws/split' }))
+    await waitMsg((m) => m.t === 'wsOpenAck' && m.id === 'ws-split')
+    const sock1 = upstreamSockets.get('/ws/split')
+    assert.ok(sock1)
+
+    const p1 = Buffer.from('small-unmasked')
+    const p2 = Buffer.alloc(300, 0x6b)
+    const p3 = Buffer.alloc(70_000, 0x55)
+    const f1 = buildWsFrame(0x1, true, p1, false)
+    const f2 = buildWsFrame(0x2, true, p2, true)
+    const f3 = buildWsFrame(0x2, true, p3, false)
+    const fClose = buildWsFrame(0x8, true, Buffer.alloc(0), false)
+    const fTrailing = buildWsFrame(0x1, true, Buffer.from('trailing-must-not-deliver'), false)
+    const stream = Buffer.concat([f1, f2, f3, fClose, fTrailing])
+
+    const cuts = [1, 2, f1.length + 1, f1.length + 3, f1.length + 6, f1.length + f2.length + 1, f1.length + f2.length + 5, f1.length + f2.length + 10, f1.length + f2.length + 20_000]
+    let off = 0
+    for (const c of cuts) {
+      sock1.write(stream.subarray(off, c))
+      off = c
+      await new Promise((r) => setTimeout(r, 2))
+    }
+    sock1.write(stream.subarray(off))
+
+    const m1 = await waitMsg((m) => m.t === 'wsFrame' && m.id === 'ws-split')
+    assert.equal(m1.binary, false)
+    assert.deepEqual(Buffer.from(m1.dataB64, 'base64'), p1)
+
+    const m2 = await waitMsg((m) => m.t === 'wsFrame' && m.id === 'ws-split')
+    assert.equal(m2.binary, true)
+    assert.deepEqual(Buffer.from(m2.dataB64, 'base64'), p2)
+
+    // p3 (70,000 bytes) is chunked into wsFrameChunk messages of 16 KiB
+    const p3Chunks = []
+    let p3Total = null
+    while (p3Total === null || p3Chunks.length < p3Total) {
+      const ch = await waitMsg((m) => m.t === 'wsFrameChunk' && m.id === 'ws-split')
+      p3Total = ch.total
+      p3Chunks[ch.seq] = Buffer.from(ch.dataB64, 'base64')
+    }
+    assert.deepEqual(Buffer.concat(p3Chunks), p3)
+
+    const wsClose1 = await waitMsg((m) => m.t === 'wsClose' && m.id === 'ws-split')
+    assert.equal(wsClose1.code, 1000)
+    assert.equal(sent.some((m) => m.id === 'ws-split' && (m.t === 'wsFrame' || m.t === 'wsFrameChunk')), false, 'trailing frame after close must not be delivered')
+
+    // 2. Oversize declared header (> 64 MiB) immediately closes with 1009 message-too-big without payload
+    onDcMessage(JSON.stringify({ t: 'wsOpen', id: 'ws-over', path: '/ws/over' }))
+    await waitMsg((m) => m.t === 'wsOpenAck' && m.id === 'ws-over')
+    const sock2 = upstreamSockets.get('/ws/over')
+    assert.ok(sock2)
+
+    const hdr10 = Buffer.alloc(10)
+    hdr10[0] = 0x82
+    hdr10[1] = 127
+    hdr10.writeBigUInt64BE(BigInt(64 * 1024 * 1024 + 1), 2)
+    sock2.write(hdr10.subarray(0, 4))
+    await new Promise((r) => setTimeout(r, 5))
+    sock2.write(hdr10.subarray(4))
+
+    const wsClose2 = await waitMsg((m) => m.t === 'wsClose' && m.id === 'ws-over')
+    assert.equal(wsClose2.code, 1009)
+    assert.equal(wsClose2.reason, 'message-too-big')
+  } finally {
+    bridge.close()
+    for (const s of upstreamSockets.values()) s.destroy()
+    await new Promise((r) => upstream.close(r))
+  }
+})
+
 test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 401/403 ICE or signal responses', async () => {
   async function bootAuthClient(options = {}) {
     let now = 1000

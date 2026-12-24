@@ -48,22 +48,61 @@ import {
 } from './pwa-tunnel/routes.js';
 import type { SelfHostedPwaTunnel } from './pwa-tunnel/tunnel-proxy.js';
 import { ApiError } from './http/auth.js';
+import { PgStore } from './store/pg-store.js';
 import { StoreError } from './store/types.js';
-import type { ExtendedSystemSettings, GatewayStore } from './store/types.js';
+import type { ExtendedSystemSettings, GatewayStore, PwaMemberLookup } from './store/types.js';
 
 export type { GatewayTlsBridge } from './tls/dual-protocol-server.js';
 
 const SETTINGS_CACHE_TTL_MS = 2000;
-const storeSettingsInvalidators = new WeakMap<GatewayStore, Set<() => void>>();
+const MEMBER_ROUTE_POSITIVE_TTL_MS = 3000;
+const MEMBER_ROUTE_NEGATIVE_TTL_MS = 1500;
+const MEMBER_ROUTE_POSITIVE_MAX_ENTRIES = 1024;
+const MEMBER_ROUTE_NEGATIVE_MAX_ENTRIES = 1024;
 
-function attachStoreInvalidator(store: GatewayStore, invalidate: () => void): void {
-  let listeners = storeSettingsInvalidators.get(store);
-  if (listeners === undefined) {
-    listeners = new Set();
-    storeSettingsInvalidators.set(store, listeners);
-    const wrapMutator = (method: keyof GatewayStore): void => {
+const SETTINGS_MUTATOR_METHODS = [
+  'updateExtendedSettings',
+  'updateSettings',
+  'updateUserGroup',
+  'deleteUserGroup',
+] as const satisfies readonly (keyof GatewayStore)[];
+
+// `flushMemberTelemetry` is intentionally excluded: it only updates telemetry/usage columns
+// (`cumulative_relay_bytes`, `last_ip`, `nat_type`, `last_seen_at`) and never modifies routing
+// fields (`hosted_route_id`, `pwa_subdomain`, `status`), so periodic telemetry flushes must not
+// evict the member route cache.
+const MEMBER_ROUTE_MUTATOR_METHODS = [
+  'updateMemberProfile',
+  'transitionMemberStatus',
+  'upsertMemberJoinAttempt',
+  'removeMember',
+  'deleteNetwork',
+  'deleteUser',
+] as const satisfies readonly (keyof GatewayStore)[];
+
+interface InvalidatorRegistryEntry {
+  listeners: Set<() => void>;
+  allAttached: boolean;
+}
+
+const storeSettingsInvalidators = new WeakMap<GatewayStore, InvalidatorRegistryEntry>();
+const storeMemberRouteInvalidators = new WeakMap<GatewayStore, InvalidatorRegistryEntry>();
+const cachedGatewayStores = new WeakSet<GatewayStore>();
+
+function attachMethodInvalidators(
+  store: GatewayStore,
+  registry: WeakMap<GatewayStore, InvalidatorRegistryEntry>,
+  methods: readonly (keyof GatewayStore)[],
+  invalidate: () => void,
+): boolean {
+  let entry = registry.get(store);
+  if (entry === undefined) {
+    entry = { listeners: new Set(), allAttached: true };
+    registry.set(store, entry);
+    const currentEntry = entry;
+    const wrapMutator = (method: keyof GatewayStore): boolean => {
       const orig = (store[method] as unknown) as ((...args: unknown[]) => Promise<unknown>) | undefined;
-      if (typeof orig !== 'function') return;
+      if (typeof orig !== 'function') return true;
       try {
         Object.defineProperty(store, method, {
           configurable: true,
@@ -72,20 +111,276 @@ function attachStoreInvalidator(store: GatewayStore, invalidate: () => void): vo
             try {
               return await orig.apply(store, args);
             } finally {
-              for (const cb of storeSettingsInvalidators.get(store) ?? []) cb();
+              for (const cb of currentEntry.listeners) cb();
             }
           },
         });
+        return true;
       } catch {
-        /* frozen or non-configurable store mock */
+        return false;
       }
     };
-    wrapMutator('updateExtendedSettings');
-    wrapMutator('updateSettings');
-    wrapMutator('updateUserGroup');
-    wrapMutator('deleteUserGroup');
+    for (const method of methods) {
+      if (!wrapMutator(method)) {
+        currentEntry.allAttached = false;
+      }
+    }
   }
-  listeners.add(invalidate);
+  if (!entry.allAttached) {
+    return false;
+  }
+  entry.listeners.add(invalidate);
+  return true;
+}
+
+export interface CachedGatewayStoreOptions {
+  /**
+   * Extended system settings cache TTL in ms. Defaults to `0` (disabled) when backed by a
+   * potentially multi-process `PgStore` so cross-replica tunnel toggles and domain updates take
+   * effect immediately on HTTP and WebSocket upgrades; defaults to `2000` ms otherwise.
+   */
+  settingsTtlMs?: number;
+  /**
+   * Positive member-route cache TTL in ms. In-process write invalidation only clears the local
+   * process cache, so when backed by a potentially multi-process `PgStore` this defaults to `0`
+   * (disabled) to prevent stale cross-replica misrouting on subdomain reassignment. Set explicitly
+   * (e.g. via `ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS`) only for single-process deployments or when
+   * a bounded staleness window is acceptable.
+   */
+  memberPositiveTtlMs?: number;
+  memberNegativeTtlMs?: number;
+  /** Max entries for the positive member-route LRU cache (defaults to `memberMaxEntries` or 1024). */
+  memberPositiveMaxEntries?: number;
+  /** Max entries for the negative (`null`) member-route LRU cache (defaults to `memberMaxEntries` or 1024). */
+  memberNegativeMaxEntries?: number;
+  /** Shared fallback max entries for both positive and negative member-route caches. */
+  memberMaxEntries?: number;
+  /**
+   * Whether the backing store may be shared across multiple gateway processes.
+   * Defaults to `store instanceof PgStore`.
+   */
+  multiProcessStore?: boolean;
+  now?: () => number;
+}
+
+interface PositiveMemberRouteCacheEntry {
+  value: PwaMemberLookup;
+  expiresAt: number;
+}
+
+function setBoundedLruEntry<V>(cache: Map<string, V>, maxEntries: number, key: string, entry: V): void {
+  cache.delete(key);
+  while (cache.size >= maxEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+  cache.set(key, entry);
+}
+
+export function createCachedGatewayStore(
+  store: GatewayStore,
+  options: CachedGatewayStoreOptions = {},
+): GatewayStore {
+  if (cachedGatewayStores.has(store)) {
+    return store;
+  }
+
+  const isMultiProcessStore = options.multiProcessStore ?? (store instanceof PgStore);
+  const settingsTtlMs = options.settingsTtlMs ?? (isMultiProcessStore ? 0 : SETTINGS_CACHE_TTL_MS);
+  const memberPositiveTtlMs =
+    options.memberPositiveTtlMs ?? (isMultiProcessStore ? 0 : MEMBER_ROUTE_POSITIVE_TTL_MS);
+  const memberNegativeTtlMs = options.memberNegativeTtlMs ?? MEMBER_ROUTE_NEGATIVE_TTL_MS;
+  const memberPositiveMaxEntries =
+    options.memberPositiveMaxEntries ?? options.memberMaxEntries ?? MEMBER_ROUTE_POSITIVE_MAX_ENTRIES;
+  const memberNegativeMaxEntries =
+    options.memberNegativeMaxEntries ?? options.memberMaxEntries ?? MEMBER_ROUTE_NEGATIVE_MAX_ENTRIES;
+  const nowFn = options.now ?? Date.now;
+
+  let cachedSettings: ExtendedSystemSettings | null = null;
+  let cachedSettingsAt = 0;
+  let settingsEpoch = 0;
+  let settingsInFlight: Promise<ExtendedSystemSettings> | null = null;
+  const invalidateSettingsCache = (): void => {
+    settingsEpoch += 1;
+    cachedSettings = null;
+    cachedSettingsAt = 0;
+    settingsInFlight = null;
+  };
+  const settingsInvalidatorsAttached = attachMethodInvalidators(
+    store,
+    storeSettingsInvalidators,
+    SETTINGS_MUTATOR_METHODS,
+    invalidateSettingsCache,
+  );
+
+  let memberEpoch = 0;
+  let memberReadSeq = 0;
+  const positiveMemberCache = new Map<string, PositiveMemberRouteCacheEntry>();
+  const negativeMemberCache = new Map<string, number>();
+  const memberLatestPositiveSeq = new Map<string, number>();
+  const memberLatestPositiveSeqMaxEntries = Math.max(memberPositiveMaxEntries, MEMBER_ROUTE_POSITIVE_MAX_ENTRIES);
+  const memberInFlight = new Map<string, Promise<PwaMemberLookup | null>>();
+  const invalidateMemberRouteCache = (): void => {
+    memberEpoch += 1;
+    positiveMemberCache.clear();
+    negativeMemberCache.clear();
+    memberLatestPositiveSeq.clear();
+    memberInFlight.clear();
+  };
+  const memberRouteInvalidatorsAttached = attachMethodInvalidators(
+    store,
+    storeMemberRouteInvalidators,
+    MEMBER_ROUTE_MUTATOR_METHODS,
+    invalidateMemberRouteCache,
+  );
+
+  const canCacheSettings =
+    settingsInvalidatorsAttached && typeof store.getExtendedSettings === 'function';
+  const canCacheHostedRoute =
+    memberRouteInvalidatorsAttached && typeof store.findMemberByHostedRouteId === 'function';
+  const canCachePwaLabel =
+    memberRouteInvalidatorsAttached && typeof store.findMemberByPwaLabel === 'function';
+
+  if (!canCacheSettings && !canCacheHostedRoute && !canCachePwaLabel) {
+    return store;
+  }
+
+  const getExtendedSettingsCached = (): Promise<ExtendedSystemSettings> => {
+    if (settingsTtlMs <= 0) {
+      return store.getExtendedSettings();
+    }
+    const now = nowFn();
+    if (cachedSettings !== null && now - cachedSettingsAt < settingsTtlMs) {
+      return Promise.resolve(cachedSettings);
+    }
+    if (settingsInFlight !== null) return settingsInFlight;
+    const readEpoch = settingsEpoch;
+    const reqPromise = store
+      .getExtendedSettings()
+      .then((ext) => {
+        if (readEpoch === settingsEpoch) {
+          cachedSettings = ext;
+          cachedSettingsAt = nowFn();
+        }
+        return ext;
+      })
+      .finally(() => {
+        if (settingsInFlight === reqPromise) settingsInFlight = null;
+      });
+    settingsInFlight = reqPromise;
+    return reqPromise;
+  };
+
+  const setMemberCacheEntry = (cacheKey: string, value: PwaMemberLookup | null, readSeq: number): void => {
+    if (value !== null) {
+      const prevPositiveSeq = memberLatestPositiveSeq.get(cacheKey) ?? 0;
+      if (readSeq > prevPositiveSeq) {
+        setBoundedLruEntry(memberLatestPositiveSeq, memberLatestPositiveSeqMaxEntries, cacheKey, readSeq);
+      }
+      negativeMemberCache.delete(cacheKey);
+      if (memberPositiveMaxEntries <= 0 || memberPositiveTtlMs <= 0) return;
+      setBoundedLruEntry(positiveMemberCache, memberPositiveMaxEntries, cacheKey, {
+        value,
+        expiresAt: nowFn() + memberPositiveTtlMs,
+      });
+      return;
+    }
+    const latestPositiveSeq = memberLatestPositiveSeq.get(cacheKey) ?? 0;
+    if (readSeq < latestPositiveSeq) {
+      return;
+    }
+    positiveMemberCache.delete(cacheKey);
+    if (memberNegativeMaxEntries <= 0 || memberNegativeTtlMs <= 0) return;
+    setBoundedLruEntry(negativeMemberCache, memberNegativeMaxEntries, cacheKey, nowFn() + memberNegativeTtlMs);
+  };
+
+  const lookupMemberCached = (
+    prefix: 'route:' | 'label:',
+    rawKey: string,
+    fetcher: (normalized: string) => Promise<PwaMemberLookup | null>,
+  ): Promise<PwaMemberLookup | null> => {
+    const normalized = rawKey.trim().toLowerCase();
+    const cacheKey = `${prefix}${normalized}`;
+    const now = nowFn();
+
+    const positiveHit = positiveMemberCache.get(cacheKey);
+    if (positiveHit !== undefined) {
+      if (now < positiveHit.expiresAt) {
+        positiveMemberCache.delete(cacheKey);
+        positiveMemberCache.set(cacheKey, positiveHit);
+        return Promise.resolve(positiveHit.value);
+      }
+      positiveMemberCache.delete(cacheKey);
+    }
+
+    const negativeExpiresAt = negativeMemberCache.get(cacheKey);
+    if (negativeExpiresAt !== undefined) {
+      if (now < negativeExpiresAt) {
+        negativeMemberCache.delete(cacheKey);
+        negativeMemberCache.set(cacheKey, negativeExpiresAt);
+        return Promise.resolve(null);
+      }
+      negativeMemberCache.delete(cacheKey);
+    }
+
+    if (memberPositiveTtlMs > 0) {
+      const existing = memberInFlight.get(cacheKey);
+      if (existing !== undefined) return existing;
+    }
+
+    const readEpoch = memberEpoch;
+    const readSeq = ++memberReadSeq;
+    const reqPromise = fetcher(normalized)
+      .then((result) => {
+        if (readEpoch === memberEpoch) {
+          setMemberCacheEntry(cacheKey, result, readSeq);
+        }
+        return result;
+      })
+      .finally(() => {
+        if (memberInFlight.get(cacheKey) === reqPromise) {
+          memberInFlight.delete(cacheKey);
+        }
+      });
+    if (memberPositiveTtlMs > 0) {
+      memberInFlight.set(cacheKey, reqPromise);
+    }
+    return reqPromise;
+  };
+
+  const findMemberByHostedRouteIdCached = canCacheHostedRoute
+    ? (routeId: string) =>
+        lookupMemberCached('route:', routeId, (normalized) => store.findMemberByHostedRouteId(normalized))
+    : null;
+  const findMemberByPwaLabelCached = canCachePwaLabel
+    ? (label: string) =>
+        lookupMemberCached('label:', label, (normalized) => store.findMemberByPwaLabel(normalized))
+    : null;
+
+  const cachedStore = new Proxy(Object.create(store) as GatewayStore, {
+    get(_target, prop) {
+      if (prop === 'getExtendedSettings' && canCacheSettings) {
+        return getExtendedSettingsCached;
+      }
+      if (prop === 'findMemberByHostedRouteId' && findMemberByHostedRouteIdCached !== null) {
+        return findMemberByHostedRouteIdCached;
+      }
+      if (prop === 'findMemberByPwaLabel' && findMemberByPwaLabelCached !== null) {
+        return findMemberByPwaLabelCached;
+      }
+      const value = Reflect.get(store, prop, store);
+      if (typeof value === 'function' && prop !== 'constructor') {
+        return (...args: unknown[]) => value.apply(store, args);
+      }
+      return value;
+    },
+    set(_target, prop, value) {
+      return Reflect.set(store, prop, value, store);
+    },
+  });
+  cachedGatewayStores.add(cachedStore);
+  return cachedStore;
 }
 
 export interface GatewayApiServerOptions {
@@ -142,6 +437,17 @@ function isConsolePath(req: IncomingMessage): boolean {
     return first !== 'api' && first !== 'peer';
   } catch {
     return true; // 解析不了的 URL 交给静态层回 404
+  }
+}
+
+function isHostedPwaStatusRequest(req: IncomingMessage): boolean {
+  const method = (req.method ?? '').toUpperCase();
+  if (method !== 'GET' && method !== 'OPTIONS') return false;
+  try {
+    const { pathname } = new URL(req.url ?? '/', 'http://gateway.internal');
+    return pathname === '/api/v1/hosted-pwa/status';
+  } catch {
+    return false;
   }
 }
 
@@ -221,41 +527,7 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
     ...(options.publicStunHost !== undefined ? { publicStunHost: options.publicStunHost } : {}),
     ...(options.iceServers !== undefined ? { iceServers: options.iceServers } : {}),
   };
-  let cachedSettings: ExtendedSystemSettings | null = null;
-  let cachedSettingsAt = 0;
-  let settingsEpoch = 0;
-  let settingsInFlight: Promise<ExtendedSystemSettings> | null = null;
-  const invalidateSettingsCache = (): void => {
-    settingsEpoch += 1;
-    cachedSettings = null;
-    cachedSettingsAt = 0;
-    settingsInFlight = null;
-  };
-  attachStoreInvalidator(options.store, invalidateSettingsCache);
-  const getExtendedSettingsCached = (): Promise<ExtendedSystemSettings> => {
-    const now = Date.now();
-    if (cachedSettings !== null && now - cachedSettingsAt < SETTINGS_CACHE_TTL_MS) {
-      return Promise.resolve(cachedSettings);
-    }
-    if (settingsInFlight !== null) return settingsInFlight;
-    const readEpoch = settingsEpoch;
-    const reqPromise = options.store
-      .getExtendedSettings()
-      .then((ext) => {
-        if (readEpoch === settingsEpoch) {
-          cachedSettings = ext;
-          cachedSettingsAt = Date.now();
-        }
-        return ext;
-      })
-      .finally(() => {
-        if (settingsInFlight === reqPromise) settingsInFlight = null;
-      });
-    settingsInFlight = reqPromise;
-    return reqPromise;
-  };
-  const cachedStore = Object.create(options.store) as GatewayStore;
-  cachedStore.getExtendedSettings = getExtendedSettingsCached;
+  const cachedStore = createCachedGatewayStore(options.store);
 
   const hasPwaTunnel = options.pwaTunnel !== undefined;
   const probeRegistry = hasPwaTunnel ? (options.pwaTunnel?.probeRegistry ?? new WildcardProbeRegistry()) : null;
@@ -330,6 +602,9 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
     const probeBase = state.baseDomain ?? ext.pwaBaseDomain ?? state.suggestedBaseDomain;
     if (probeRegistry !== null && probeRegistry.tryRespondProbe(req, res, hostname, probeBase)) {
       return true;
+    }
+    if (isHostedPwaStatusRequest(req)) {
+      return false;
     }
     if (pwaTunnel !== undefined) {
       const matched = await resolveIncomingPwaTarget({

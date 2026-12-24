@@ -30,6 +30,7 @@ const assert = require('node:assert/strict')
 const dgram = require('node:dgram')
 const { EventEmitter } = require('node:events')
 const { createHash, createPrivateKey, createPublicKey, randomBytes, sign, verify } = require('node:crypto')
+const { waitFor } = require('./helpers/wait.cjs')
 
 const {
   probeStunNatType,
@@ -1312,23 +1313,17 @@ test('asymmetric one-way UDP (A -> B arrives, B -> A dropped) never puts B into 
     // Now unblock B -> A and trigger A's first-tier reprobe: 3-way confirmation completes on both sides!
     blockBtoA = false
     clockA.advance(5_000)
-    await withTimeout(
-      (async () => {
-        while (readyA.length === 0 || readyB.length === 0) await sleep(10)
-      })(),
-      500,
-      'both A and B enter direct once B -> A UDP is reachable',
+    await waitFor(
+      () => readyA.length > 0 && readyB.length > 0,
+      { timeoutMs: 500, intervalMs: 10, label: 'both A and B enter direct once B -> A UDP is reachable' },
     )
     assert.equal(readyA.length, 1)
     assert.equal(readyB.length, 1)
 
     mgrB.frameSenderFor(A.nodeId)(PeerFrameType.DATA, 7, Buffer.from('live-reply'), 0)
-    await withTimeout(
-      (async () => {
-        while (dataAtA.length === 0) await sleep(5)
-      })(),
-      250,
-      'B -> A encrypted stream frame arrives after 3-way direct confirmation',
+    await waitFor(
+      () => dataAtA.length > 0,
+      { timeoutMs: 250, intervalMs: 5, label: 'B -> A encrypted stream frame arrives after 3-way direct confirmation' },
     )
     assert.deepEqual(dataAtA, [{ id: B.nodeId, text: 'live-reply' }])
   } finally {
@@ -1352,12 +1347,9 @@ test('beginPunch on an already-direct peer preserves live session ciphers withou
     assert.notEqual(pair.mgrB.sessionCiphers(pair.A.nodeId), null, 'live direct session ciphers must not be wiped')
 
     pair.mgrB.frameSenderFor(pair.A.nodeId)(PeerFrameType.DATA, 1, Buffer.from('still-connected'), 0)
-    await withTimeout(
-      (async () => {
-        while (receivedByA.length === 0) await sleep(5)
-      })(),
-      250,
-      'frame delivered over preserved direct session',
+    await waitFor(
+      () => receivedByA.length > 0,
+      { timeoutMs: 250, intervalMs: 5, label: 'frame delivered over preserved direct session' },
     )
     assert.deepEqual(receivedByA, ['still-connected'])
   } finally {
@@ -1473,21 +1465,15 @@ test('real-clock keepalive: healthy session runs past three cycles without a fal
     await sleep(420)
     assert.deepEqual(events.aLost, [], 'a healthy session never false-loses past three keepalive cycles')
     mgrB.frameSenderFor(pair.A.nodeId)(PeerFrameType.DATA, 1, Buffer.from('last-frame'), 0)
-    await withTimeout(
-      (async () => {
-        while (rxAt.length === 0) await sleep(5)
-      })(),
-      2_000,
-      'the last frame reaches A',
+    await waitFor(
+      () => rxAt.length > 0,
+      { timeoutMs: 2_000, intervalMs: 5, label: 'the last frame reaches A' },
     )
     const lastRx = rxAt[0]
     await closeManager({ mgr: mgrB, socket: sockB })
-    await withTimeout(
-      (async () => {
-        while (events.aLost.length === 0) await sleep(10)
-      })(),
-      3_000,
-      'onDirectLost within 3s of hard silence',
+    await waitFor(
+      () => events.aLost.length > 0,
+      { timeoutMs: 3_000, intervalMs: 10, label: 'onDirectLost within 3s of hard silence' },
     )
     const delay = events.aLost[0].at - lastRx
     assert.equal(events.aLost[0].id, B.nodeId)
@@ -1506,21 +1492,15 @@ test('real-clock keepalive: a receive between PING ticks moves the loss to that 
   try {
     await sleep(160)
     mgrB.frameSenderFor(pair.A.nodeId)(PeerFrameType.DATA, 1, Buffer.from('last-frame'), 0)
-    await withTimeout(
-      (async () => {
-        while (rxAt.length === 0) await sleep(5)
-      })(),
-      2_000,
-      'the last frame reaches A',
+    await waitFor(
+      () => rxAt.length > 0,
+      { timeoutMs: 2_000, intervalMs: 5, label: 'the last frame reaches A' },
     )
     const lastRx = rxAt[0]
     await closeManager({ mgr: mgrB, socket: sockB })
-    await withTimeout(
-      (async () => {
-        while (events.aLost.length === 0) await sleep(10)
-      })(),
-      3_000,
-      'onDirectLost within 3s of hard silence',
+    await waitFor(
+      () => events.aLost.length > 0,
+      { timeoutMs: 3_000, intervalMs: 10, label: 'onDirectLost within 3s of hard silence' },
     )
     const delay = events.aLost[0].at - lastRx
     assert.ok(delay >= 340, `loss no earlier than lastReceive+360ms (got ${delay}ms)`)
@@ -1732,7 +1712,7 @@ test('T4: the responder gets an immediate onRttSample; every keepalive PONG samp
   try {
     // B's immediate completeDirect PING → A's PONG: a sample inside the
     // first RTT, no clock advance — the responder never had one before.
-    await withTimeout((async () => { while (bSamples.length === 0) await sleep(5) })(), 2000, 'B first RTT sample')
+    await waitFor(() => bSamples.length > 0, { timeoutMs: 2000, intervalMs: 5, label: 'B first RTT sample' })
     assert.ok(bSamples[0] >= 0)
     // A's immediate PING can lose the race to B's cipher derivation
     // (B decrypts only after A's HELLO-ACK lands) — its sample then
@@ -1741,11 +1721,11 @@ test('T4: the responder gets an immediate onRttSample; every keepalive PONG samp
     // real sample (state machine survived the listener bug). Two PINGs
     // in flight would yield only ONE sample — advance, observe, advance.
     pair.clockA.advance(5000)
-    await withTimeout((async () => { while (aThrowOnce) await sleep(5) })(), 2000, 'A first sample call arrived (and threw)')
+    await waitFor(() => !aThrowOnce, { timeoutMs: 2000, intervalMs: 5, label: 'A first sample call arrived (and threw)' })
     pair.clockA.advance(5000)
-    await withTimeout((async () => { while (aSamples.length === 0) await sleep(5) })(), 2000, 'A sample after a throwing listener')
+    await waitFor(() => aSamples.length > 0, { timeoutMs: 2000, intervalMs: 5, label: 'A sample after a throwing listener' })
     pair.clockB.advance(5000)
-    await withTimeout((async () => { while (bSamples.length < 2) await sleep(5) })(), 2000, 'B second keepalive sample')
+    await waitFor(() => bSamples.length >= 2, { timeoutMs: 2000, intervalMs: 5, label: 'B second keepalive sample' })
     assert.ok(bSamples.every((rtt) => rtt >= 0))
   } finally {
     await closeManager({ mgr: pair.mgrA, socket: pair.sockA })
@@ -1909,14 +1889,16 @@ test('T3: direct state onHello retries bounded challenge HELLOs when first reply
       mgrA2.beginPunch({ peerNodeId: B.nodeId, peerPublicKeyHex: B.publicKeyHex, lanEndpoints: [endpointOf(sockB)], reflexiveEndpoint: null })
       await sleep(30)
       clockB.advance(100) // B's bounded 100ms challenge retry fires!
-      await withTimeout((async () => {
-        while (mgrB.sessionCiphers(A.nodeId)?.txKeyHex === oldBCipherTx) await sleep(10)
-      })(), 1000, 'B rotated ciphers via direct-state HELLO retry')
+      await waitFor(
+        () => mgrB.sessionCiphers(A.nodeId)?.txKeyHex !== oldBCipherTx,
+        { timeoutMs: 1000, intervalMs: 10, label: 'B rotated ciphers via direct-state HELLO retry' },
+      )
       await sleep(30)
       mgrB.frameSenderFor(A.nodeId)(PeerFrameType.DATA, 9, Buffer.from('after-retry'), 0)
-      await withTimeout((async () => {
-        while (!dataAtA.includes('after-retry')) await sleep(10)
-      })(), 1000, 'A2 decrypted frame after key convergence')
+      await waitFor(
+        () => dataAtA.includes('after-retry'),
+        { timeoutMs: 1000, intervalMs: 10, label: 'A2 decrypted frame after key convergence' },
+      )
     } finally {
       await closeManager({ mgr: mgrA2, socket: sockA2 })
     }

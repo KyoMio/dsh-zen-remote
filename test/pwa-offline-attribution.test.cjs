@@ -36,7 +36,7 @@ function loadSwWithMeta(fetchImpl, metaPayload) {
     clients: { claim() {} },
     addEventListener: (type, fn) => { listeners[type] = fn }
   }
-  const fetchShellAssetAware = async (req) => {
+  const fetchShellAssetAware = async (req, init) => {
     const rawUrl = typeof req === 'string' ? req : (req && req.url ? req.url : '')
     let pathname = ''
     try { pathname = new URL(rawUrl, ORIGIN).pathname } catch (e) {}
@@ -46,7 +46,7 @@ function loadSwWithMeta(fetchImpl, metaPayload) {
       if (pathname.endsWith('.svg')) return new Response('<svg/>', { status: 200, headers: { 'Content-Type': 'image/svg+xml' } })
       return new Response('png', { status: 200, headers: { 'Content-Type': 'image/png' } })
     }
-    return fetchImpl(req)
+    return fetchImpl(req, init)
   }
   const context = vm.createContext({
     self,
@@ -460,7 +460,7 @@ test('offline.html polls statusUrl with backoff, pauses when hidden, handles dyn
   await sim.runNextTimer()
   assert.equal(pollLog.length, 1)
   assert.equal(pollLog[0].url, statusUrl)
-  assert.deepEqual(JSON.parse(JSON.stringify(pollLog[0].init)), { mode: 'cors', cache: 'no-store' })
+  assert.deepEqual(JSON.parse(JSON.stringify(pollLog[0].init)), { mode: 'cors', credentials: 'omit', cache: 'no-store' })
   assert.equal(sim.reloads, 0)
   assert.equal(sim.elements['[data-shadow-device]'].textContent, 'Office-Mac')
   assert.ok(sim.pendingTimers[0].delay >= 8000 && sim.pendingTimers[0].delay <= 12000)
@@ -1396,4 +1396,91 @@ test('offline.html: hosted mode pauses polling when offline, aborts on offline e
   await new Promise((r) => setImmediate(r))
   assert.equal(probeGuardSim.store.dsh_offline_retry, '2', 'finalizeError while offline must not advance backoff')
   assert.equal(probeGuardSim.pendingTimers.length, 0, 'finalizeError while offline must not reschedule next poll')
+})
+
+test('sw & offline.html: same-origin statusUrl omits credentials on status fetches while keeping same-origin recovery probe', async () => {
+  const sameOriginStatusUrl = ORIGIN + '/api/v1/hosted-pwa/status?routeId=0123456789abcdef'
+  const swStatusCalls = []
+  const sw = loadSwWithMeta(async (req, init) => {
+    const u = typeof req === 'string' ? req : req.url
+    if (u === sameOriginStatusUrl) {
+      swStatusCalls.push({ url: u, init })
+      return new Response(JSON.stringify({
+        ok: true,
+        data: { state: 'desktop_offline', deviceName: 'Studio-Mac', checkedAt: '2026-12-15T14:30:00.000Z' }
+      }), { status: 200 })
+    }
+    return new Response('tunnel unavailable', { status: 503 })
+  }, { statusUrl: sameOriginStatusUrl, lang: 'en' })
+  await initWithMeta(sw)
+
+  // 1. SW 503 navigation fallback fetches same-origin statusUrl with credentials: 'omit'.
+  let navPromise
+  sw.listeners.fetch({
+    request: { method: 'GET', url: ORIGIN + '/', mode: 'navigate' },
+    respondWith: (p) => { navPromise = Promise.resolve(p) }
+  })
+  const html = await (await navPromise).text()
+  assert.equal(swStatusCalls.length, 1)
+  assert.equal(swStatusCalls[0].url, sameOriginStatusUrl)
+  assert.equal(swStatusCalls[0].init.mode, 'cors')
+  assert.equal(swStatusCalls[0].init.credentials, 'omit')
+  assert.equal(swStatusCalls[0].init.cache, 'no-store')
+
+  // 2. offline.html polls same-origin statusUrl with credentials: 'omit' and reloads when ready.
+  const pollCalls = []
+  let nextState = 'desktop_offline'
+  const sim = runOfflineScript({
+    html,
+    lang: 'en-US',
+    AbortController,
+    fetch: async (url, init) => {
+      pollCalls.push({ url: String(url), init })
+      return new Response(JSON.stringify({
+        ok: true,
+        data: { state: nextState, checkedAt: '2026-12-15T14:31:00.000Z' }
+      }), { status: 200 })
+    }
+  })
+  await sim.runNextTimer()
+  assert.equal(pollCalls.length, 1)
+  assert.equal(pollCalls[0].url, sameOriginStatusUrl)
+  assert.equal(pollCalls[0].init.mode, 'cors')
+  assert.equal(pollCalls[0].init.credentials, 'omit')
+  assert.equal(pollCalls[0].init.cache, 'no-store')
+  assert.equal(sim.reloads, 0)
+
+  nextState = 'ready'
+  await sim.runNextTimer()
+  assert.equal(pollCalls.length, 2)
+  assert.equal(pollCalls[1].init.credentials, 'omit')
+  assert.equal(sim.reloads, 1)
+
+  // 3. After 3 same-origin status failures (each omitting credentials), probeOriginShell still uses credentials: 'same-origin'.
+  const recoveryCalls = []
+  const recoverySim = runOfflineScript({
+    html,
+    lang: 'en-US',
+    AbortController,
+    fetch: async (url, init) => {
+      const u = String(url)
+      recoveryCalls.push({ url: u, init })
+      if (u.startsWith('/?zr_probe=')) {
+        return new Response('<html><div id="root"></div></html>', { status: 200, headers: { 'Content-Type': 'text/html' } })
+      }
+      throw new Error('status unreachable')
+    }
+  })
+  await recoverySim.runNextTimer()
+  await recoverySim.runNextTimer()
+  await recoverySim.runNextTimer()
+  const statusAttempts = recoveryCalls.filter((c) => c.url === sameOriginStatusUrl)
+  const probeAttempts = recoveryCalls.filter((c) => c.url.startsWith('/?zr_probe='))
+  assert.equal(statusAttempts.length, 3)
+  for (const attempt of statusAttempts) {
+    assert.equal(attempt.init.credentials, 'omit')
+  }
+  assert.equal(probeAttempts.length, 1)
+  assert.equal(probeAttempts[0].init.credentials, 'same-origin')
+  assert.equal(recoverySim.reloads, 1)
 })
