@@ -678,6 +678,8 @@
       if (diagRing.length >= DIAG_RING_LIMIT) diagRing.shift()
       diagRing.push({ t: now, ev: evStr, detail: detailStr, mode: modeVal })
 
+      if (authLost || (pwaObj && pwaObj.authLost === true)) return
+
       var fetchFn = window && typeof window.fetch === 'function'
         ? window.fetch.bind(window)
         : (typeof fetch === 'function' ? fetch : null)

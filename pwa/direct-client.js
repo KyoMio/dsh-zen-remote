@@ -38,6 +38,9 @@
   var connectToken = 0
   var directDisabled = false
   var authLost = false
+  var activeIceCancel = null
+  var activeGatherCancel = null
+  var activeSignalCancel = null
   var HEARTBEAT_INTERVAL_MS = 500
   var HEARTBEAT_TIMEOUT_MS = 4500
   var HIDDEN_RELEASE_MS = 5000
@@ -250,7 +253,7 @@
       updatedAt: Date.now()
     }
     pwa.connectionState = detail
-    if (typeof pwa.diag === 'function') {
+    if (typeof pwa.diag === 'function' && !isAuthLost()) {
       pwa.diag('rtc-' + phase, safeReason)
     }
     if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
@@ -585,6 +588,18 @@
     }
   }
 
+  function cancelInFlightHandshake() {
+    var iceCancel = activeIceCancel
+    var gatherCancel = activeGatherCancel
+    var signalCancel = activeSignalCancel
+    activeIceCancel = null
+    activeGatherCancel = null
+    activeSignalCancel = null
+    if (typeof iceCancel === 'function') { try { iceCancel() } catch (e) {} }
+    if (typeof gatherCancel === 'function') { try { gatherCancel() } catch (e) {} }
+    if (typeof signalCancel === 'function') { try { signalCancel() } catch (e) {} }
+  }
+
   function stopForAuthLost(reason) {
     if (authLost) return
     authLost = true
@@ -592,6 +607,7 @@
     if (restartTimer) { clearTimeout(restartTimer); restartTimer = null }
     if (networkChangeTimer) { clearTimeout(networkChangeTimer); networkChangeTimer = null }
     fallbackToRoadB(reason || 'auth-lost', false)
+    cancelInFlightHandshake()
   }
 
   function scheduleIceRestart(immediate) {
@@ -888,6 +904,13 @@
     var fallbackStuns = sanitizeStunList(pwa.hosted.stunServers)
     var settled = false
     var timer = null
+    var ctrl = null
+    var cancelIce = function () {
+      settled = true
+      if (timer) { clearTimeout(timer); timer = null }
+      if (activeIceCancel === cancelIce) activeIceCancel = null
+      if (ctrl) { try { ctrl.abort() } catch (e) {} }
+    }
     var isStale = function () {
       return directDisabled || isAuthLost() || !connecting || token !== connectToken
     }
@@ -895,6 +918,7 @@
       if (settled) return
       settled = true
       if (timer) { clearTimeout(timer); timer = null }
+      if (activeIceCancel === cancelIce) activeIceCancel = null
       callback(iceServers, stuns)
     }
     var fallback = function (subReason) {
@@ -902,21 +926,24 @@
       if (isStale()) {
         settled = true
         if (timer) { clearTimeout(timer); timer = null }
+        if (activeIceCancel === cancelIce) activeIceCancel = null
         return
       }
       stats.iceConfigFallbacks += 1
       recordFailure('ice-config-fallback')
-      if (typeof pwa.diag === 'function') {
+      if (typeof pwa.diag === 'function' && !isAuthLost()) {
         pwa.diag('rtc-ice-config-fallback', sanitizeIceDiagReason(subReason || 'fallback'))
       }
       finish(stunListToIceServers(fallbackStuns), fallbackStuns)
     }
     if (typeof NativeFetch !== 'function') { fallback('no-fetch'); return }
-    var ctrl = typeof AbortController === 'function' ? new AbortController() : null
+    ctrl = typeof AbortController === 'function' ? new AbortController() : null
+    activeIceCancel = cancelIce
     timer = setTimeout(function () {
       if (isStale()) {
         settled = true
         timer = null
+        if (activeIceCancel === cancelIce) activeIceCancel = null
         if (ctrl) { try { ctrl.abort() } catch (e) {} }
         return
       }
@@ -931,9 +958,11 @@
       return
     }
     Promise.resolve(request).then(function (res) {
+      if (settled) return null
       if (res && (res.status === 401 || res.status === 403)) {
         settled = true
         if (timer) { clearTimeout(timer); timer = null }
+        if (activeIceCancel === cancelIce) activeIceCancel = null
         stopForAuthLost('auth-lost')
         return null
       }
@@ -1145,6 +1174,7 @@
             onSettleCandidateArrived = null
             clearTimeout(maxTimer)
             if (settleTimer) { clearTimeout(settleTimer); settleTimer = null }
+            if (activeGatherCancel === finishGather) activeGatherCancel = null
             resolve()
           }
           var armSettleTimer = function () {
@@ -1152,6 +1182,7 @@
             settleTimer = setTimeout(finishGather, ICE_GATHER_SETTLE_MS)
           }
           var maxTimer = setTimeout(finishGather, ICE_GATHER_MAX_MS)
+          activeGatherCancel = finishGather
           onSettleCandidateArrived = armSettleTimer
           if (hasSettleCandidate) armSettleTimer()
           peer.onicegatheringstatechange = function () {
@@ -1165,6 +1196,12 @@
           signalTimedOut = true
           try { signalCtrl.abort() } catch (e) {}
         }, 8000) : null
+        var cancelSignal = function () {
+          if (signalTimer) { clearTimeout(signalTimer); signalTimer = null }
+          if (activeSignalCancel === cancelSignal) activeSignalCancel = null
+          if (signalCtrl) { try { signalCtrl.abort() } catch (e) {} }
+        }
+        activeSignalCancel = cancelSignal
         var signalBody = {
           offerSdp: peer.localDescription ? peer.localDescription.sdp : offer.sdp,
           offerType: 'offer',
@@ -1194,6 +1231,7 @@
             .then(function (body) { return { ok: ok, status: status, body: body } })
         }).finally(function () {
           if (signalTimer) { clearTimeout(signalTimer); signalTimer = null }
+          if (activeSignalCancel === cancelSignal) activeSignalCancel = null
         })
       })
     }).then(function (result) {
@@ -1771,6 +1809,7 @@
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('visibilitychange', function () {
       if (document.visibilityState === 'hidden') {
+        if (directDisabled || isAuthLost()) return
         hiddenAt = Date.now()
         if (restartTimer) { clearTimeout(restartTimer); restartTimer = null }
         if (resumeProbeTimer) { clearTimeout(resumeProbeTimer); resumeProbeTimer = null }

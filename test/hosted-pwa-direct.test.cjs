@@ -2642,6 +2642,15 @@ test('pwa/inject.js diagnostics: sliding-window rate limit + ring buffer keep la
   for (const entry of hist) {
     assert.ok(entry.ev === 'boot' || entry.ev === 'other', `diagHistory event ${entry.ev} must be allowlisted`)
   }
+
+  // Once authLost is set, reportPwaDiag still records to local diagHistory() but skips network POST /pwa/diag.
+  fakeNow += 61_000
+  const postedBeforeAuthLost = posted.length
+  fakeWindow.__DSH_PWA__.authLost = true
+  fakeWindow.__DSH_PWA__.diag('rtc-road-b', 'visibility-hidden')
+  assert.equal(posted.length, postedBeforeAuthLost, 'reportPwaDiag must not POST /pwa/diag after authLost')
+  assert.equal(fakeWindow.__DSH_PWA__.diagHistory().at(-1).ev, 'rtc-road-b')
+  assert.equal(fakeWindow.__DSH_PWA__.diagHistory().at(-1).detail, 'visibility-hidden')
 })
 
 test('classifyIceCandidateType and isRemoteIceCandidateType classify host, srflx, prflx, relay, and mDNS candidates', async () => {
@@ -6992,7 +7001,7 @@ test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 
         this.config = config
         this.connectionState = 'new'
         this.iceConnectionState = 'new'
-        this.iceGatheringState = 'complete'
+        this.iceGatheringState = options.iceGatheringState || 'complete'
         this.localDescription = { sdp: 'v=0\r\noffer', type: 'offer' }
         this.dc = null
         this.closedCount = 0
@@ -7041,18 +7050,18 @@ test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 
         }
         for (const fn of winListeners.get(ev?.type) || []) fn(ev)
       },
-      fetch: async (url) => {
+      fetch: async (url, init) => {
         if (String(url).includes('/pwa/direct/ice')) {
           iceCalls += 1
           if (typeof options.onIceFetch === 'function') {
-            return options.onIceFetch(iceCalls)
+            return options.onIceFetch(iceCalls, init)
           }
           return { ok: true, status: 200, json: async () => ({ ok: true, iceServers: [], stunServers: ['stun:s.test:19393'] }) }
         }
         if (String(url).includes('/pwa/direct/signal')) {
           signalCalls += 1
           if (typeof options.onSignalFetch === 'function') {
-            return options.onSignalFetch(signalCalls)
+            return options.onSignalFetch(signalCalls, init)
           }
           return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's' + signalCalls, answerSdp: 'v=0\r\nans', answerType: 'answer', candidates: [] }) }
         }
@@ -7111,6 +7120,9 @@ test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 
       await flush()
     }
     const triggerAllRecoveryEvents = async () => {
+      const reasonBefore = pwaObj.connectionState?.reason
+      const stateCountBefore = stateEvents.length
+      const diagCountBefore = diagEvents.length
       fakeDocument.visibilityState = 'hidden'
       docListeners.get('visibilitychange')?.()
       fakeDocument.visibilityState = 'visible'
@@ -7118,6 +7130,9 @@ test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 
       for (const fn of winListeners.get('online') || []) fn()
       connListeners.get('change')?.()
       await advance(30000)
+      assert.equal(pwaObj.connectionState?.reason, reasonBefore, 'recovery events including visibility hidden must not overwrite connectionState.reason')
+      assert.equal(stateEvents.length, stateCountBefore, 'recovery events including visibility hidden must not emit spurious connection-state events')
+      assert.equal(diagEvents.length, diagCountBefore, 'recovery events including visibility hidden must not emit spurious diag events')
     }
 
     vm.runInContext(DIRECT_CLIENT_JS, ctx)
@@ -7165,6 +7180,7 @@ test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 
     assert.equal(client.intervals.size, 1, 'pingTimer interval is active while direct')
     const activePc = client.peers[0]
     const activeDc = activePc.dc
+    const diagCountBeforeAuthLost = client.diagEvents.length
 
     client.dispatchAuthLost()
     assert.equal(client.stats().mode, 'road-b')
@@ -7174,6 +7190,7 @@ test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 
     assert.equal(client.timeouts.size, 0, 'all pending timeouts must be cleared on auth-lost')
     assert.equal(client.pwa.connectionState?.reason, 'auth-lost')
     assert.equal(client.stats().failureCounts['auth-lost'], undefined, 'auth-lost is a lifecycle reason, not a failureCount')
+    assert.equal(client.diagEvents.length, diagCountBeforeAuthLost, 'stopForAuthLost must not emit pwa.diag after auth-lost')
 
     const stateCountAfterFirst = client.stateEvents.length
     const diagCountAfterFirst = client.diagEvents.length
@@ -7200,6 +7217,7 @@ test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 
     assert.equal(client.stats().iceConfigFallbacks, 0)
     assert.equal(client.stats().failureCounts['ice-config-fallback'], undefined)
     assert.equal(client.pwa.connectionState?.reason, 'auth-lost')
+    assert.ok(!client.diagEvents.some((e) => e.type === 'rtc-road-b'), `ICE ${status} must not emit rtc-road-b diag after auth-lost`)
 
     // Concurrent dsh-pwa:auth-lost after ICE 401/403 must not emit duplicate fallback/diag events.
     const stateCount = client.stateEvents.length
@@ -7213,16 +7231,26 @@ test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 
     assert.equal(client.peers.length, 0)
   }
 
-  // 4. dsh-pwa:auth-lost arriving while /pwa/direct/ice is in-flight prevents late 200 response from creating PeerConnection.
+  // 4. dsh-pwa:auth-lost arriving while /pwa/direct/ice is in-flight aborts the fetch, clears the 3s timer, and ignores late 200.
   {
     let resolveIce = null
+    let iceSignal = null
     const client = await bootAuthClient({
-      onIceFetch: () => new Promise((resolve) => { resolveIce = resolve }),
+      onIceFetch: (_calls, init) => {
+        iceSignal = init?.signal || null
+        return new Promise((resolve) => { resolveIce = resolve })
+      },
     })
     assert.equal(client.iceCalls(), 1)
     assert.equal(client.peers.length, 0)
+    assert.equal(client.timeouts.size, 1, '3s ICE fetch timer is armed while in-flight')
+    assert.equal(iceSignal?.aborted, false)
 
     client.dispatchAuthLost()
+    assert.equal(iceSignal?.aborted, true, 'auth-lost must abort in-flight /pwa/direct/ice AbortController')
+    assert.equal(client.timeouts.size, 0, 'auth-lost must immediately clear the 3s ICE fetch timer')
+    assert.ok(!client.diagEvents.some((e) => e.type === 'rtc-road-b'), 'in-flight ICE auth-lost must not emit rtc-road-b diag')
+
     resolveIce({ ok: true, status: 200, json: async () => ({ ok: true, iceServers: [], stunServers: ['stun:s.test:19393'] }) })
     await client.flush()
     assert.equal(client.peers.length, 0, 'late ICE 200 after auth-lost must not create RTCPeerConnection')
@@ -7246,11 +7274,47 @@ test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 
     assert.equal(client.stats().iceRestarts, 0, `signal ${status} must not schedule scheduleIceRestart`)
     assert.equal(client.timeouts.size, 0, `signal ${status} must not leave any retry timer armed`)
     assert.equal(client.pwa.connectionState?.reason, 'signal-' + status)
+    assert.ok(!client.diagEvents.some((e) => e.type === 'rtc-road-b'), `signal ${status} must not emit rtc-road-b diag after auth-lost`)
 
     await client.triggerAllRecoveryEvents()
     assert.equal(client.iceCalls(), 1)
     assert.equal(client.signalCalls(), 1)
     assert.equal(client.peers.length, 1)
+  }
+
+  // 6. dsh-pwa:auth-lost during ICE gathering or in-flight /pwa/direct/signal clears 2.2s/8s timers and aborts signal fetch.
+  {
+    const gatheringClient = await bootAuthClient({ iceGatheringState: 'gathering' })
+    assert.equal(gatheringClient.peers.length, 1)
+    assert.equal(gatheringClient.signalCalls(), 0)
+    assert.equal(gatheringClient.timeouts.size, 1, '2.2s ICE gather maxTimer is armed during gathering')
+
+    gatheringClient.dispatchAuthLost()
+    await gatheringClient.flush()
+    assert.equal(gatheringClient.timeouts.size, 0, 'auth-lost must clear the 2.2s ICE gather timer immediately')
+    assert.equal(gatheringClient.signalCalls(), 0, 'auth-lost during gathering must not proceed to /pwa/direct/signal')
+    assert.equal(gatheringClient.peers[0].closedCount, 1)
+    await gatheringClient.triggerAllRecoveryEvents()
+  }
+  {
+    let signalAbortSignal = null
+    const signalClient = await bootAuthClient({
+      onSignalFetch: (_calls, init) => {
+        signalAbortSignal = init?.signal || null
+        return new Promise(() => {})
+      },
+    })
+    assert.equal(signalClient.signalCalls(), 1)
+    assert.equal(signalClient.timeouts.size, 1, '8s signal timeout timer is armed while /pwa/direct/signal is in-flight')
+    assert.equal(signalAbortSignal?.aborted, false)
+
+    signalClient.dispatchAuthLost()
+    await signalClient.flush()
+    assert.equal(signalAbortSignal?.aborted, true, 'auth-lost must abort in-flight /pwa/direct/signal AbortController')
+    assert.equal(signalClient.timeouts.size, 0, 'auth-lost must clear the 8s signal timeout timer immediately')
+    assert.equal(signalClient.peers[0].closedCount, 1)
+    assert.ok(!signalClient.diagEvents.some((e) => e.type === 'rtc-road-b'), 'in-flight signal auth-lost must not emit rtc-road-b diag')
+    await signalClient.triggerAllRecoveryEvents()
   }
 })
 
