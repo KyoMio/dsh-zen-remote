@@ -11,6 +11,7 @@
 | `src/config.ts` | 配置模型：四层回退（env > 插件行 > `<DSH_HOME>/lan-gate.config.json` > 默认值）、loader 的 `Config` schema（全 volatile）、`resolveRole`（`host` / `client` / `peer`，非精确串降级 host）、`servesRole`（host+peer）/ `connectsRole`（client+peer）两个角色闸 |
 | `src/http.ts` | host 路由共用 JSON 响应封装、同源 POST 门（桌面端无 Origin 头的放行语义见 AGENTS.md 硬约束）与 `createRemoteConnectionGuard` 经网关拒止墙（消费适配器声明的 `viaGatewayRefusals` / `extraRefusals`） |
 | `src/mime-types.ts` | 纯模块零 Node 依赖：文件名 MIME 精确登记表（`mimeTypeForFileName`）、剥离 Bidi/控制符/路径分隔符与首尾点空白的 `sanitizeFileName`、RFC 6266 `buildAttachmentDisposition`（ASCII fallback + RFC 5987 `filename*`）；host 下载路由与浏览器保存/分享共用 |
+| `src/remote-fs.ts` | 共享 Host 文件系统内核（纯 `node:fs/promises`，零 DSH 依赖）：`resolveAllowedRoots`（失效全闭合拒 `directory-picker/unavailable`）、`validateRemoteDirectoryPath`（统一 `realpath` 与可选白名单包含校验、无存在性泄露）、`listRemoteDirectory`（流式 `maxEntries` 截断、符号链接越界过滤、多白名单根虚拟入口、超时 `raceAbort` 与中断非阻塞 `close`）与 `createRemoteDirectory`（单段围栏、`mkdir({ recursive: false })`、`EEXIST` 映射及创建后 `lstat`/`realpath` 复核，无 `rmdir`），内置并发信号量 `createRemoteFsLimiter` |
 | `src/file-download.ts` | host 流式文件交接路由：`POST /_dsh/zen-remote/file-ticket`（admit + sameOriginPost + 拒虚拟会话 + 活跃/持久化会话工作区解析 + `ctx.fs.contains`/realpath 边界校验 + 仅普通文件 + 2 分钟同会话可复用有界 ticket Map）与 `GET/HEAD /_dsh/zen-remote/file-download`（ticket 校验 + TOCTOU 二次边界/规范路径核验 + 安全响应头 + Range 206/416 + 背压流式输出） |
 | `src/admin-routes.ts` | 设置页管理后端 `/_dsh/zen-remote/admin/*`：代调网关本机 API（配对 / 设备 / 测试推送）+ 共享开关；`GET /admin/shares` 走单次冷安全 `session/list`（`{ _request: {} }`）摘要优先（保留显式 `null`）与处理器实例级两级单飞 + 上限 3 FIFO 回退池，`POST` 变更即时失效在飞列表 |
 | `src/client-routes.ts` | 子客户端路由 `/_dsh/zen-remote/client/*`：remote-status（三角色都挂，host 只应答这一条、其余 404）、配对代理、设置页诊断、plain-HTTP 转发 `client/http/*`（改动摘要 / diff）、`debug-report`（脱敏诊断报告，via 墙先于分派，CU-3） |
@@ -99,6 +100,7 @@
 | `src/client-data/new-session.ts` | 手机首页新建会话 FAB 决策纯函数（按已选/可用工作区决定直接新建或先弹工作区抽屉） |
 | `src/client-data/qr.ts` | 纯函数二维码编码器（字节模式 v1–v8、ECC L、固定掩码，返回模块矩阵或 null） |
 | `src/client-data/remote-drop.ts` | 远程会话拖拽决策纯函数（识别虚拟会话并重包 File，去掉本机快路径路径避免远端坏附件） |
+| `src/client-data/remote-path.ts` | 零 Node 依赖跨平台路径纯函数（host 与 client 共用）：`isFullyQualifiedPath`（POSIX 与 Win32 盘符/UNC，拒设备命名空间与相对路径）、`validateDirectorySegment`（控制符/UTF-8 255B/Win32 保留名与尾点空格）、`isPathContained`（严格段边界与大小写折叠）、`abbreviateRemotePath` 与 `buildPathCrumbs` |
 | `src/client-data/remote-status.ts` | 子客户端连接状态轮询存储与解析（多服务端映射、按会话解析各自服务端状态） |
 | `src/client-data/remote-workspace-sidebar.ts` | 远程工作区侧栏/手机列表共享的标题解析、状态描述与折叠存储纯函数 |
 | `src/client-data/remote-workspace-guard.ts` | 远程工作区上下文菜单不支持操作分类与中英双语提示文案纯函数 |

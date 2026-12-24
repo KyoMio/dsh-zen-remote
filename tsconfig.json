@@ -49,6 +49,8 @@
     "src/cli/main.ts",
     "src/client-data/qr.ts",
     "src/client-data/desktop-onboarding.ts",
+    "src/client-data/remote-path.ts",
+    "src/remote-fs.ts",
     "src/wizard/status.ts",
     "src/wizard/binary.ts",
     "src/wizard/binary-io.ts",
