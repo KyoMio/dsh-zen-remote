@@ -69,12 +69,16 @@ const SIDEBAR_HEADER_TIMEOUTS: Readonly<Record<string, number>> = {
   // REWRITE_TIMEOUT_MS in 0.34.0-alpha.0 / 0.36.0).
   'selection.translate': 120_000,
   'selection.rewrite': 120_000,
-  // git.publish waits on `git remote` then `git push --set-upstream` under
-  // the plugin's 30 s default runGit command budget, and the running command
-  // is not cancelled by a client disconnect: a plain 15 s relay wait would
-  // answer 503 while the push may still succeed. 60 s covers the upstream
-  // budget with margin.
+  // git.publish, git.push and git.pull wait on remote Git network commands
+  // under the plugin's 30 s default runGit budget, and the running command is
+  // not cancelled by a client disconnect; git.suggest-message waits up to 30 s
+  // (SUGGEST_TIMEOUT_MS) for model commit-message generation. A plain 15 s
+  // relay wait would answer 503 while the upstream operation may still
+  // succeed. 60 s covers the 30 s upstream budget with margin.
   'git.publish': 60_000,
+  'git.push': 60_000,
+  'git.pull': 60_000,
+  'git.suggest-message': 60_000,
 }
 
 /** The method name out of a `/sidebar/api/*` pathname, or `''`. */
