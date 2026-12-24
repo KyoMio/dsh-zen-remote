@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { resolveGatewayConfig } from './config.js';
@@ -389,9 +390,9 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
     // 每层共享同一墙钟预算；重复/并发 close 共享同一真实结果（共享 closePromise）。
     const closeGateway = async (): Promise<void> => {
       tlsManager.close();
-      const deadline = Date.now() + closeBudgetMs;
+      const deadline = performance.now() + closeBudgetMs;
       const bounded = async (label: string, op: () => Promise<void>): Promise<void> => {
-        const remaining = deadline - Date.now();
+        const remaining = deadline - performance.now();
         if (remaining <= 0) {
           throw new Error(`gateway close budget (${closeBudgetMs}ms) exhausted before ${label}`);
         }
@@ -402,7 +403,7 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
             new Promise<never>((_, reject) => {
               timer = setTimeout(
                 () => reject(new Error(`${label} did not complete within gateway close budget (${closeBudgetMs}ms)`)),
-                remaining,
+                Math.ceil(remaining),
               );
             }),
           ]);
@@ -447,9 +448,10 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
       try {
         await bounded('udp shutdown', () => udp.close());
         await bounded('ws hub shutdown', () => {
-          const remaining = Math.max(50, deadline - Date.now());
-          const telemetryBudgetMs = Math.max(25, Math.min(remaining - 100, Math.floor(closeBudgetMs * 0.7)));
-          return hub.close(telemetryBudgetMs);
+          const tailReserveMs = Math.min(200, Math.floor(closeBudgetMs * 0.45));
+          const maxTelemetryBudgetMs = Math.floor(closeBudgetMs * 0.5);
+          const telemetryDeadlineMs = Math.min(deadline - tailReserveMs, performance.now() + maxTelemetryBudgetMs);
+          return hub.close({ telemetryDeadlineMs });
         });
         await bounded('http server close', closeServer);
         if (relayMeter !== undefined) await bounded('relay usage close', () => relayMeter!.close());

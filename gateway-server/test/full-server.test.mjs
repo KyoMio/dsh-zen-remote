@@ -999,6 +999,89 @@ describe('PC-19 第二片：停止接收后补末批与有界退出', () => {
     }
   });
 
+  test('wss.close() 存在前置延迟时末批遥测扣除已耗时间并在总预算内告警放行', async () => {
+    let holdForever = false;
+    const originalFlush = SqliteStore.prototype.flushMemberTelemetry;
+    const origWarn = console.warn;
+    const warnings = [];
+    console.warn = (...args) => warnings.push(args.map(String).join(' '));
+    SqliteStore.prototype.flushMemberTelemetry = async function (updates) {
+      if (holdForever && updates.length > 0) {
+        await new Promise(() => {});
+      }
+      return originalFlush.call(this, updates);
+    };
+    let gw;
+    try {
+      gw = await startGateway(makeConfig(), { closeBudgetMs: 450, abortStepBudgetMs: 180 });
+      await driveRelayTraffic(gw);
+      const origWssClose = gw.hub.wss.close.bind(gw.hub.wss);
+      gw.hub.wss.close = (cb) => {
+        setTimeout(() => origWssClose(cb), 140);
+      };
+      holdForever = true;
+      const startedAt = Date.now();
+      await gw.close();
+      const elapsed = Date.now() - startedAt;
+      assert.ok(elapsed < 2000, `扣除 wss.close() 延迟后仍须在总预算内完成（耗时 ${elapsed}ms）`);
+      assert.ok(
+        warnings.some((line) => /final telemetry flush incomplete/i.test(line) && /unconfirmed/i.test(line)),
+        `扣除延迟后超时必须打印包含未确认信息的 warning，实际：${JSON.stringify(warnings)}`,
+      );
+      await assert.rejects(() => fetch(gw.base + '/'), undefined, '关停后资源停净：HTTP 拒连');
+    } finally {
+      console.warn = origWarn;
+      SqliteStore.prototype.flushMemberTelemetry = originalFlush;
+      if (gw !== undefined) await gw.close().catch(() => {});
+    }
+  });
+
+  test('wss.close() 耗尽遥测截止时间时直接记录未确认告警并跳过等待放行后续关停', async () => {
+    let flushCallsDuringClose = 0;
+    let trackFlush = false;
+    const originalFlush = SqliteStore.prototype.flushMemberTelemetry;
+    const origWarn = console.warn;
+    const warnings = [];
+    console.warn = (...args) => warnings.push(args.map(String).join(' '));
+    SqliteStore.prototype.flushMemberTelemetry = async function (updates) {
+      if (trackFlush && updates.length > 0) {
+        flushCallsDuringClose += 1;
+        await new Promise(() => {});
+      }
+      return originalFlush.call(this, updates);
+    };
+    let gw;
+    try {
+      gw = await startGateway(makeConfig(), { closeBudgetMs: 450, abortStepBudgetMs: 180 });
+      await driveRelayTraffic(gw);
+      const origWssClose = gw.hub.wss.close.bind(gw.hub.wss);
+      gw.hub.wss.close = (cb) => {
+        // 超过 225ms 遥测上限但留足剩余尾段预算给 HTTP 与 store 关停
+        setTimeout(() => origWssClose(cb), 260);
+      };
+      trackFlush = true;
+      const startedAt = Date.now();
+      await gw.close();
+      const elapsed = Date.now() - startedAt;
+      assert.ok(elapsed < 2000, `耗尽遥测截止时间时须立即放行并在总预算内完成（耗时 ${elapsed}ms）`);
+      assert.equal(flushCallsDuringClose, 0, '遥测剩余预算 <= 0 时不得再发起阻塞刷盘');
+      assert.ok(
+        warnings.some(
+          (line) =>
+            /final telemetry flush incomplete/i.test(line) &&
+            /exhausted before final flush/i.test(line) &&
+            /unconfirmed:\s*[1-9]\d*\s*bytes across\s*[1-9]\d*\s*members/i.test(line),
+        ),
+        `剩余预算耗尽必须记录包含未确认字节与成员数的 warning，实际：${JSON.stringify(warnings)}`,
+      );
+      await assert.rejects(() => fetch(gw.base + '/'), undefined, '关停后资源停净：HTTP 拒连');
+    } finally {
+      console.warn = origWarn;
+      SqliteStore.prototype.flushMemberTelemetry = originalFlush;
+      if (gw !== undefined) await gw.close().catch(() => {});
+    }
+  });
+
   test('已接收的 NAT 观测随末批持久化（重开读回 lastIp/natType）', async () => {
     const gw = await startGateway(makeConfig(), { closeBudgetMs: 5000 });
     try {
