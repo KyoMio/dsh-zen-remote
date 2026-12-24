@@ -57,7 +57,7 @@
     "verify:guards": "node scripts/check-orphan-lib.mjs && node scripts/check-excuse-comments.mjs",
     "test": "node scripts/run-tests.mjs && node scripts/sync-doc-version.mjs --check",
     "test:pwa-ui": "node scripts/verify-pwa-ui.mjs",
-    "version": "node scripts/sync-doc-version.mjs && git add package.json README.md README.zh-CN.md",
+    "version": "node scripts/sync-doc-version.mjs && git add package.json README.md README.zh-CN.md docs/remote-access.md docs/remote-access.en.md",
     "prepack": "npm run build"
   },
   "dsh": {
