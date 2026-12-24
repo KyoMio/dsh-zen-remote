@@ -380,7 +380,20 @@ test('session/follow rewrites snapshot header ids to virtual and relays errors w
   const control = { signal: undefined }
   const iterable = gateway.wireTap('session/follow', { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID }, assistantStream: true } } }, undefined, undefined, undefined, control)
   const frames = await drained(iterable)
-  assert.deepEqual(relay.streams, [{ namespace: 'session', method: 'follow', args: { request: { address: { kind: 'session', sessionId: LOCAL_ID }, assistantStream: true } }, signal: undefined }])
+  assert.equal(relay.streams.length, 1)
+  assert.deepEqual(
+    {
+      namespace: relay.streams[0].namespace,
+      method: relay.streams[0].method,
+      args: relay.streams[0].args,
+    },
+    {
+      namespace: 'session',
+      method: 'follow',
+      args: { request: { address: { kind: 'session', sessionId: LOCAL_ID }, assistantStream: true } },
+    },
+  )
+  assert.ok(relay.streams[0].signal instanceof AbortSignal, 'session/follow passes a cancellable AbortSignal to upstream')
   assert.deepEqual(frames[0].header, { version: 4, id: VIRTUAL_ID, cwd: '/tmp' })
   assert.equal(frames[1], relay.streamFrames[1], 'event frames carry no session id — same object passes through')
 

@@ -494,6 +494,7 @@ function rewriteWorkspaceProxyBody(
   requestBody: Record<string, unknown>,
   result: RelayJsonResult,
   virtualizeWorkspaceId: ((serverId: string, rawWorkspaceId: string) => string) | undefined,
+  targetVirtualWorkspaceId?: string,
 ): Record<string, unknown> {
   if (result.body.ok !== true) return result.body
   const virtWs = (rawId: string): string => virtualizeWorkspaceId?.(serverId, rawId) ?? toVirtual(serverId, rawId)
@@ -518,7 +519,14 @@ function rewriteWorkspaceProxyBody(
       : undefined
     return {
       ...result.body,
-      ...(rawWsId !== undefined ? { virtualWorkspaceId: virtWs(rawWsId) } : {}),
+      ...(rawWsId !== undefined
+        ? {
+            virtualWorkspaceId:
+              targetVirtualWorkspaceId !== undefined && fromVirtual(targetVirtualWorkspaceId)?.id.replace(/^#\d+~/, '') === rawWsId
+                ? targetVirtualWorkspaceId
+                : virtWs(rawWsId),
+          }
+        : {}),
     }
   }
   if (action === 'workspaces/delete') {
@@ -527,7 +535,7 @@ function rewriteWorkspaceProxyBody(
       : []
     return {
       ...result.body,
-      virtualWorkspaceId: requestBody.workspaceId,
+      virtualWorkspaceId: targetVirtualWorkspaceId ?? requestBody.workspaceId,
       unsharedVirtualSessionIds: unsharedIds.map((id) => toVirtual(serverId, id)),
     }
   }
@@ -1781,6 +1789,10 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             return
           }
         }
+        const targetVirtualWorkspaceId =
+          rawWorkspaceId !== undefined
+            ? options.virtualizeWorkspaceId?.(serverId, rawWorkspaceId) ?? toVirtual(serverId, rawWorkspaceId)
+            : undefined
         const hangUp = new AbortController()
         const onClose = (): void => {
           if (!res.writableEnded) hangUp.abort()
@@ -1793,7 +1805,14 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             return
           }
           if (res.writableEnded || res.destroyed) return
-          const responseBody = rewriteWorkspaceProxyBody(action, serverId, body, outcome, options.virtualizeWorkspaceId)
+          const responseBody = rewriteWorkspaceProxyBody(
+            action,
+            serverId,
+            body,
+            outcome,
+            options.virtualizeWorkspaceId,
+            targetVirtualWorkspaceId,
+          )
           responseJson(res, outcome.status, responseBody)
         } catch (error) {
           mapWorkspaceProxyFailure(res, error)

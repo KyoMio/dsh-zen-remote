@@ -1892,6 +1892,8 @@ interface MergedEventsStreamDeps {
   summarySync: SessionSummarySync
   getRemoteDefault: (serverId: string) => unknown
   onWorkspaceSessionsRemoved?: (fn: (serverId: string, virtualIds: readonly string[]) => void) => () => void
+  getPurgeSeq?: () => number
+  isPurgedSince?: (serverId: string, rawSessionId: string, seqAtStart: number) => boolean
   onSessionStatus?: (serverId: string, sessionId: string, running: boolean) => void
 }
 
@@ -2002,6 +2004,11 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
       return
     }
     summarySyncInFlight = true
+    const seqAtStart = deps.getPurgeSeq?.() ?? 0
+    const isVirtualPurged = (virtualId: string): boolean => {
+      const parts = fromVirtual(virtualId)
+      return parts !== undefined && deps.isPurgedSince?.(parts.serverId, parts.id, seqAtStart) === true
+    }
     askingNow = [...new Set(triggerIds)]
     for (const id of askingNow) askAttempts.set(id, (askAttempts.get(id) ?? 0) + 1)
     void relay.invoke('session', 'list', { _request: {} }, undefined).then(
@@ -2016,6 +2023,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
           const row = (frame as { args: unknown[] }).args[0]
           const rowId = isPlainObject(row) && typeof row.sessionId === 'string' ? row.sessionId : undefined
           if (rowId === undefined) continue
+          if (isVirtualPurged(rowId)) continue
           returned.add(rowId)
           retryAt.delete(rowId)
           pendingOfflineIds.delete(rowId)
@@ -2028,6 +2036,11 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
           }
         }
         for (const id of round) {
+          if (isVirtualPurged(id)) {
+            retryAt.delete(id)
+            pendingOfflineIds.delete(id)
+            continue
+          }
           if (returned.has(id)) {
             retryAt.delete(id)
             pendingOfflineIds.delete(id)
@@ -2060,7 +2073,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         if (!alive) return
         if (relay.state !== 'online') {
           for (const id of round) {
-            if (!announced.has(id) && !askedForGood.has(id)) pendingOfflineIds.add(id)
+            if (!isVirtualPurged(id) && !announced.has(id) && !askedForGood.has(id)) pendingOfflineIds.add(id)
           }
           for (const id of queued) {
             if (!announced.has(id) && !askedForGood.has(id)) pendingOfflineIds.add(id)
@@ -2068,6 +2081,11 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
           return
         }
         for (const id of round) {
+          if (isVirtualPurged(id)) {
+            retryAt.delete(id)
+            pendingOfflineIds.delete(id)
+            continue
+          }
           if (announced.has(id)) {
             retryAt.delete(id)
             pendingOfflineIds.delete(id)
@@ -2110,6 +2128,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
     if (identity === undefined || relay.state !== 'online') return
     statusSyncInFlight = true
     liveStatusSeq.clear()
+    const seqAtStart = deps.getPurgeSeq?.() ?? 0
     const startSeq = ++statusSeq
     void relay.invoke('session', 'list', { _request: {} }, undefined).then(
       (value) => {
@@ -2118,6 +2137,7 @@ async function* mergedEventsStream(deps: MergedEventsStreamDeps): AsyncGenerator
         const rows = isPlainObject(value) && Array.isArray(value.items) ? value.items : []
         for (const row of rows) {
           if (!isPlainObject(row) || typeof row.sessionId !== 'string' || row.sessionId === '') continue
+          if (deps.isPurgedSince?.(identity.serverId, row.sessionId, seqAtStart) === true) continue
           if ((liveStatusSeq.get(row.sessionId) ?? 0) > startSeq) continue
           channel.push({
             type: 'emit',
@@ -3261,6 +3281,8 @@ interface MergedEventsStreamMultiDeps {
   isServerTransientOffline?: (serverId: string) => boolean
   onServerSessionsRemoved?: (fn: (serverId: string, virtualIds: readonly string[]) => void) => () => void
   onWorkspaceSessionsRemoved?: (fn: (serverId: string, virtualIds: readonly string[]) => void) => () => void
+  getPurgeSeq?: () => number
+  isPurgedSince?: (serverId: string, rawSessionId: string, seqAtStart: number) => boolean
   rememberSession?: (virtualId: string) => void
   onSessionStatus?: (serverId: string, sessionId: string, running: boolean) => void
 }
@@ -3419,6 +3441,11 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }
     if (rounds.length === 0) return
     summarySyncInFlight = true
+    const seqAtStart = deps.getPurgeSeq?.() ?? 0
+    const isVirtualPurged = (virtualId: string): boolean => {
+      const parts = fromVirtual(virtualId)
+      return parts !== undefined && deps.isPurgedSince?.(parts.serverId, parts.id, seqAtStart) === true
+    }
     askingNow = rounds.flatMap((round) => round.ids)
     for (const round of rounds) {
       for (const id of round.ids) askAttempts.set(id, (askAttempts.get(id) ?? 0) + 1)
@@ -3437,11 +3464,12 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
       if (!alive) return
       askingNow = []
       for (const result of results) {
+        const roundIds = result.round.ids.filter((id) => !isVirtualPurged(id))
         if (result.error !== undefined) {
           recordFailure('session/list', result.error instanceof RelayError ? result.error.code : 'internal')
           if (!result.round.slot.removed && slots.get(result.round.slot.serverId) === result.round.slot) {
             if (result.round.slot.client.state === 'online') {
-              for (const id of result.round.ids) {
+              for (const id of roundIds) {
                 if (announced.has(id)) {
                   retryAt.delete(id)
                   pendingOfflineIds.delete(id)
@@ -3456,12 +3484,12 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
                 }
               }
             } else {
-              for (const id of result.round.ids) {
+              for (const id of roundIds) {
                 if (!announced.has(id) && !askedForGood.has(id)) pendingOfflineIds.add(id)
               }
             }
           } else if (deps.isServerTransientOffline?.(result.round.slot.serverId) === true) {
-            for (const id of result.round.ids) {
+            for (const id of roundIds) {
               if (!announced.has(id) && !askedForGood.has(id)) pendingOfflineIds.add(id)
             }
           }
@@ -3469,7 +3497,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         }
         if (result.round.slot.removed || slots.get(result.round.slot.serverId) !== result.round.slot) {
           if (deps.isServerTransientOffline?.(result.round.slot.serverId) === true) {
-            for (const id of result.round.ids) {
+            for (const id of roundIds) {
               if (!announced.has(id) && !askedForGood.has(id)) pendingOfflineIds.add(id)
             }
           }
@@ -3485,6 +3513,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
           const row = (frame as { args: unknown[] }).args[0]
           const rowId = isPlainObject(row) && typeof row.sessionId === 'string' ? row.sessionId : undefined
           if (rowId === undefined) continue
+          if (isVirtualPurged(rowId)) continue
           noteSessionSeen(rowId)
           returned.add(rowId)
           retryAt.delete(rowId)
@@ -3497,7 +3526,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
             channel.push({ type: 'emit', event: 'api-session/status', args: [rowId, liveRunning] })
           }
         }
-        for (const id of result.round.ids) {
+        for (const id of roundIds) {
           if (returned.has(id)) {
             retryAt.delete(id)
             pendingOfflineIds.delete(id)
@@ -3537,6 +3566,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
     }
     if (slot.client.state !== 'online') return
     slot.statusInFlight = true
+    const seqAtStart = deps.getPurgeSeq?.() ?? 0
     const startSeq = ++statusSeq
     void slot.client.invoke('session', 'list', { _request: {} }, undefined).then(
       (value) => {
@@ -3545,6 +3575,7 @@ async function* mergedEventsStreamMulti(deps: MergedEventsStreamMultiDeps): Asyn
         const rows = isPlainObject(value) && Array.isArray(value.items) ? value.items : []
         for (const row of rows) {
           if (!isPlainObject(row) || typeof row.sessionId !== 'string' || row.sessionId === '') continue
+          if (deps.isPurgedSince?.(slot.serverId, row.sessionId, seqAtStart) === true) continue
           if ((liveStatusSeq.get(row.sessionId) ?? 0) > startSeq) continue
           const virtualId = toVirtual(slot.serverId, row.sessionId)
           noteSessionSeen(virtualId)
@@ -4054,6 +4085,47 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   const closedSessions = new Map<string, ClosedSessionRecord['reason']>()
   const sessionInvalidationEpoch = new Map<string, number>()
   const serverInvalidationEpoch = new Map<string, number>()
+  let purgeSeq = 0
+  const sessionPurgedAtSeq = new Map<string, number>()
+  const currentPurgeSeq = (): number => purgeSeq
+  const isPurgedSince = (serverId: string, rawSessionId: string, seqAtStart: number): boolean =>
+    (sessionPurgedAtSeq.get(`${serverId}\0${rawSessionId}`) ?? 0) > seqAtStart
+  const isTargetPurgedSince = (targets: ReadonlyArray<VirtualParts>, seqAtStart: number | undefined): boolean =>
+    seqAtStart !== undefined && targets.some((parts) => isPurgedSince(parts.serverId, parts.id, seqAtStart))
+  const filterSessionListSince = (remoteResult: unknown, serverId: string, seqAtStart: number): unknown => {
+    if (!isPlainObject(remoteResult) || !Array.isArray(remoteResult.items)) return remoteResult
+    let dropped = false
+    const items = remoteResult.items.filter((item) => {
+      if (!isPlainObject(item)) return true
+      const id = typeof item.sessionId === 'string' && item.sessionId !== ''
+        ? item.sessionId
+        : typeof item.id === 'string' && item.id !== ''
+          ? item.id
+          : undefined
+      if (id !== undefined && isPurgedSince(serverId, id, seqAtStart)) {
+        dropped = true
+        return false
+      }
+      return true
+    })
+    return dropped ? { ...remoteResult, items } : remoteResult
+  }
+  const createLinkedAbort = (
+    external?: AbortSignal,
+  ): { signal: AbortSignal; abort: () => void; dispose: () => void } => {
+    const controller = new AbortController()
+    if (external === undefined) {
+      return { signal: controller.signal, abort: () => controller.abort(), dispose: () => {} }
+    }
+    const onAbort = (): void => controller.abort()
+    if (external.aborted) controller.abort()
+    else external.addEventListener('abort', onAbort, { once: true })
+    return {
+      signal: controller.signal,
+      abort: () => controller.abort(),
+      dispose: () => external.removeEventListener('abort', onAbort),
+    }
+  }
   const bumpSessionInvalidationEpoch = (serverId: string, sessionId: string): void => {
     const key = `${serverId}\0${sessionId}`
     sessionInvalidationEpoch.set(key, (sessionInvalidationEpoch.get(key) ?? 0) + 1)
@@ -4103,7 +4175,34 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   }): boolean =>
     (serverInvalidationEpoch.get(snapshot.serverId) ?? 0) !== snapshot.serverEpoch ||
     snapshot.sessions.some((entry) => (sessionInvalidationEpoch.get(entry.key) ?? 0) !== entry.epoch)
-  const closedClearWaiters = new Set<() => void>()
+  const closedClearWaiters = new Map<string, Set<() => void>>()
+  const addClosedClearWaiter = (virtualIds: readonly string[], waiter: () => void): (() => void) => {
+    for (const vid of virtualIds) {
+      let bucket = closedClearWaiters.get(vid)
+      if (bucket === undefined) {
+        bucket = new Set<() => void>()
+        closedClearWaiters.set(vid, bucket)
+      }
+      bucket.add(waiter)
+    }
+    return () => {
+      for (const vid of virtualIds) {
+        const bucket = closedClearWaiters.get(vid)
+        if (bucket === undefined) continue
+        bucket.delete(waiter)
+        if (bucket.size === 0) closedClearWaiters.delete(vid)
+      }
+    }
+  }
+  const notifyClosedCleared = (virtualIds: Iterable<string>): void => {
+    const toWake = new Set<() => void>()
+    for (const vid of virtualIds) {
+      const bucket = closedClearWaiters.get(vid)
+      if (bucket === undefined) continue
+      for (const waiter of bucket) toWake.add(waiter)
+    }
+    for (const waiter of toWake) waiter()
+  }
   // P55-2: the /api/file attribution state. `remoteSessionCwds` maps each
   // remote session's VIRTUAL id to its cwd as last seen (snapshot header,
   // session/list rows); `activeRemoteFollows` holds every live remote
@@ -4144,7 +4243,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   const offRememberSummary = summarySync.onForwardedSessionIds((ids) => {
     for (const id of ids) rememberVirtualSessionId(id)
   })
-  const activeRemoteFollows = new Map<symbol, { serverId: string; sessionId: string }>()
+  const activeRemoteFollows = new Map<symbol, { serverId: string; sessionId: string; abort: () => void }>()
   let lastFollowedSession: { kind: 'remote'; serverId: string; sessionId: string } | { kind: 'local' } | undefined
   const MAX_REMOTE_SESSION_CWDS = 200
   const recordRemoteSessionCwd = (serverId: string, rawSessionId: unknown, cwd: unknown): void => {
@@ -4316,22 +4415,27 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         remoteSessionCwds.delete(vid)
       }
     }
-    let closedCleared = false
+    const clearedClosed: string[] = []
     for (const vid of [...closedSessions.keys()]) {
       if (fromVirtual(vid)?.serverId === oldServerId) {
         drained.add(vid)
         closedSessions.delete(vid)
-        closedCleared = true
+        clearedClosed.push(vid)
       }
     }
-    if (closedCleared) {
-      for (const waiter of [...closedClearWaiters]) waiter()
+    for (const vid of [...closedClearWaiters.keys()]) {
+      if (fromVirtual(vid)?.serverId === oldServerId) clearedClosed.push(vid)
     }
+    if (clearedClosed.length > 0) notifyClosedCleared(clearedClosed)
     for (const [token, rec] of [...activeRemoteFollows]) {
       if (rec.serverId === oldServerId) {
         drained.add(toVirtual(rec.serverId, rec.sessionId))
         activeRemoteFollows.delete(token)
       }
+    }
+    const prefix = `${oldServerId}\0`
+    for (const key of [...sessionPurgedAtSeq.keys()]) {
+      if (key.startsWith(prefix)) sessionPurgedAtSeq.delete(key)
     }
     if (lastFollowedSession?.kind === 'remote' && lastFollowedSession.serverId === oldServerId) {
       lastFollowedSession = undefined
@@ -4353,6 +4457,16 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       purgedVirtualIds.add(toVirtual(serverId, rawId))
     }
     if (rawSet.size === 0) return
+    purgeSeq += 1
+    for (const rawId of rawSet) {
+      sessionPurgedAtSeq.set(`${serverId}\0${rawId}`, purgeSeq)
+    }
+    for (const [token, rec] of [...activeRemoteFollows]) {
+      if (rec.serverId === serverId && rawSet.has(rec.sessionId)) {
+        rec.abort()
+        activeRemoteFollows.delete(token)
+      }
+    }
     const known = knownVirtualSessionsByServer.get(serverId)
     if (known !== undefined) {
       for (const vid of purgedVirtualIds) known.delete(vid)
@@ -4361,18 +4475,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     for (const vid of purgedVirtualIds) {
       remoteSessionCwds.delete(vid)
     }
-    let closedCleared = false
+    const clearedClosed: string[] = []
     for (const vid of purgedVirtualIds) {
-      if (closedSessions.delete(vid)) closedCleared = true
+      if (closedSessions.delete(vid)) clearedClosed.push(vid)
     }
-    if (closedCleared) {
-      for (const waiter of [...closedClearWaiters]) waiter()
-    }
-    for (const [token, rec] of [...activeRemoteFollows]) {
-      if (rec.serverId === serverId && rawSet.has(rec.sessionId)) {
-        activeRemoteFollows.delete(token)
-      }
-    }
+    if (clearedClosed.length > 0) notifyClosedCleared(clearedClosed)
     if (
       lastFollowedSession?.kind === 'remote' &&
       lastFollowedSession.serverId === serverId &&
@@ -4533,11 +4640,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     closedSessions.set(sessionId, reason)
   }
   const clearClosed = (virtuals: VirtualParts[]): void => {
-    let cleared = false
+    const cleared: string[] = []
     for (const parts of virtuals) {
-      if (closedSessions.delete(toVirtual(parts.serverId, parts.id))) cleared = true
+      const vid = toVirtual(parts.serverId, parts.id)
+      if (closedSessions.delete(vid)) cleared.push(vid)
     }
-    if (cleared) for (const waiter of [...closedClearWaiters]) waiter()
+    if (cleared.length > 0) notifyClosedCleared(cleared)
   }
   let installed = true
   let selfCheck: SelfCheckResult | undefined
@@ -5164,7 +5272,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     signal: AbortSignal | undefined,
     first: boolean,
     reopenDelayMs: number,
+    purgeSeqAtStart?: number,
+    holdOnClosed = signal !== undefined,
   ): Promise<{ action: 'hold-return' } | { action: 'reopen'; client: RelayClient; nextDelayMs: number }> {
+    if (isTargetPurgedSince(claimed, purgeSeqAtStart)) {
+      return { action: 'hold-return' }
+    }
     const code = error instanceof RelayError ? error.code : 'internal'
     if (error instanceof RelayError && (code === 'unshared' || code === 'not-shared')) {
       for (const parts of claimed) {
@@ -5172,21 +5285,23 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         historyCache?.deleteSessionFamily(parts.serverId, parts.id)
       }
       recordFailure(endpoint, code)
-      if (endpoint === 'session/follow' && !first && signal !== undefined) {
-        let onCleared: (() => void) | undefined
-        await Promise.race([
-          untilAborted(signal),
-          new Promise<void>((resolve) => {
-            const waiter = (): void => {
-              closedClearWaiters.delete(waiter)
-              onCleared = undefined
-              resolve()
-            }
-            onCleared = waiter
-            closedClearWaiters.add(waiter)
-          }),
-        ])
-        if (onCleared !== undefined) closedClearWaiters.delete(onCleared)
+      if (endpoint === 'session/follow' && !first && holdOnClosed && signal !== undefined) {
+        const claimedVirtualIds = claimed.map((parts) => toVirtual(parts.serverId, parts.id))
+        while (!signal.aborted && !isTargetPurgedSince(claimed, purgeSeqAtStart) && isAnySessionClosed(claimed)) {
+          let removeWaiter: (() => void) | undefined
+          await Promise.race([
+            untilAborted(signal),
+            new Promise<void>((resolve) => {
+              const waiter = (): void => {
+                removeWaiter?.()
+                removeWaiter = undefined
+                resolve()
+              }
+              removeWaiter = addClosedClearWaiter(claimedVirtualIds, waiter)
+            }),
+          ])
+          removeWaiter?.()
+        }
         return { action: 'hold-return' }
       }
       throw new CodedStreamError(code, copy().closed)
@@ -5227,6 +5342,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     signal: AbortSignal | undefined,
     reopen: (client: RelayClient) => AsyncIterable<unknown>,
     rawAddress?: SessionAddressInput,
+    purgeSeqAtStart?: number,
+    hasCallerSignal = signal !== undefined,
   ): AsyncGenerator<unknown> {
     let client = initialClient
     let first = true
@@ -5235,10 +5352,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     let leaveFg: (() => void) | undefined = enterForeground(serverId)
     let reopenDelayMs = REMOTE_REOPEN_FIRST_MS
     const callerAborted = (): boolean => signal?.aborted === true
+    const purged = (): boolean => isTargetPurgedSince(claimed, purgeSeqAtStart)
     try {
       while (true) {
         try {
           for await (const frame of current) {
+            if (callerAborted() || purged()) return
             if (first || reopened) {
               const wasFirst = first
               first = false
@@ -5253,7 +5372,13 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             } else if (endpoint === 'session/follow' && historyCache !== undefined && rawAddress !== undefined && isPlainObject(frame) && frame.type === 'event') {
               historyCache.appendRecord(serverId, rawAddress, frame)
             }
-            if (endpoint === 'session/follow' && isPlainObject(frame) && frame.type === 'snapshot' && isPlainObject(frame.header)) {
+            if (
+              endpoint === 'session/follow' &&
+              isPlainObject(frame) &&
+              frame.type === 'snapshot' &&
+              isPlainObject(frame.header) &&
+              !(purgeSeqAtStart !== undefined && typeof frame.header.id === 'string' && isPurgedSince(serverId, frame.header.id, purgeSeqAtStart))
+            ) {
               recordRemoteSessionCwd(serverId, frame.header.id, frame.header.cwd)
             }
             yield rewriteFrame(endpoint, frame, serverId, remoteDefaultOf(serverId))
@@ -5262,10 +5387,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         } catch (error) {
           leaveFg?.()
           leaveFg = undefined
-          if (callerAborted()) return
-          const decision = await handleStreamError(endpoint, error, client, serverId, claimed, signal, first, reopenDelayMs)
+          if (callerAborted() || purged()) return
+          const decision = await handleStreamError(endpoint, error, client, serverId, claimed, signal, first, reopenDelayMs, purgeSeqAtStart, hasCallerSignal)
           if (decision.action === 'hold-return') return
-          if (callerAborted()) return
+          if (callerAborted() || purged()) return
           if (!first && !SESSION_STREAM_REOPEN_ENDPOINTS.has(endpoint)) return
           client = decision.client
           reopenDelayMs = decision.nextDelayMs
@@ -5288,10 +5413,15 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     rawAddress: SessionAddressInput,
     handoffInitial: ReturnType<SessionHistoryCache['takeHandoff']>,
     cachedInitial: ReturnType<SessionHistoryCache['getSnapshot']>,
+    purgeSeqAtStart?: number,
+    hasCallerSignal = signal !== undefined,
   ): AsyncGenerator<unknown> {
     if (historyCache === undefined) return
     const wantsAssistantStream = isPlainObject(clone) && isPlainObject(clone.request) && clone.request.assistantStream === true
     const callerAborted = (): boolean => signal?.aborted === true
+    const isStoppedOrPurged = (): boolean => callerAborted() || isTargetPurgedSince(claimed, purgeSeqAtStart)
+    const isHeaderPurged = (header: Record<string, unknown>): boolean =>
+      purgeSeqAtStart !== undefined && typeof header.id === 'string' && isPurgedSince(serverId, header.id, purgeSeqAtStart)
 
     const consumeTail = async function* (
       iter: AsyncIterator<unknown>,
@@ -5301,8 +5431,16 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     ): AsyncGenerator<unknown> {
       try {
         while (true) {
+          if (isStoppedOrPurged()) {
+            onAbortCleanup()
+            return
+          }
           const step = await iter.next()
           if (step.done) return
+          if (isStoppedOrPurged()) {
+            onAbortCleanup()
+            return
+          }
           const frame = step.value
           if (isPlainObject(frame) && frame.type === 'event') {
             historyCache.appendRecord(serverId, rawAddress, frame)
@@ -5311,14 +5449,22 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         }
       } catch (error) {
         onAbortCleanup()
-        if (callerAborted()) return
-        const decision = await handleStreamError('session/follow', error, activeClient, serverId, claimed, signal, false, REMOTE_REOPEN_FIRST_MS)
+        if (isStoppedOrPurged()) return
+        const decision = await handleStreamError('session/follow', error, activeClient, serverId, claimed, signal, false, REMOTE_REOPEN_FIRST_MS, purgeSeqAtStart, hasCallerSignal)
         if (decision.action === 'hold-return') return
         return
       }
     }
 
     if (handoffInitial !== undefined) {
+      const abortParked = (): void => {
+        if (typeof handoffInitial.abortUpstream === 'function') (handoffInitial.abortUpstream as () => void)()
+        else void Promise.resolve(handoffInitial.upstreamIterator?.return?.()).catch(() => {})
+      }
+      if (isStoppedOrPurged()) {
+        abortParked()
+        return
+      }
       const leaveFg = enterForeground(serverId)
       let fgLeft = false
       const releaseFg = (): void => {
@@ -5331,14 +5477,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       historyCache.putSnapshot(serverId, rawAddress, rawSnap, 'visited')
       const snapToYield = prepareSnapshotForYield(rawSnap, wantsAssistantStream, true)
       clearClosed(claimed)
-      if (isPlainObject(snapToYield.header)) {
+      if (isPlainObject(snapToYield.header) && !isHeaderPurged(snapToYield.header)) {
         recordRemoteSessionCwd(serverId, snapToYield.header.id, snapToYield.header.cwd)
       }
-      const abortParked = (): void => {
-        if (typeof handoffInitial.abortUpstream === 'function') (handoffInitial.abortUpstream as () => void)()
-        else void Promise.resolve(handoffInitial.upstreamIterator?.return?.()).catch(() => {})
-      }
-      if (callerAborted()) {
+      if (isStoppedOrPurged()) {
         releaseFg()
         abortParked()
         return
@@ -5352,7 +5494,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           : 0
         const upstreamRev = typeof handoffInitial.upstreamRevision === 'number' ? handoffInitial.upstreamRevision : yieldedRev
         const revOffset = yieldedRev - upstreamRev
-        if (callerAborted()) return
+        if (isStoppedOrPurged()) return
         const iter = handoffInitial.upstreamIterator
         if (iter !== undefined) {
           yield* consumeTail(iter as AsyncIterator<unknown>, revOffset, initialClient, abortParked)
@@ -5365,10 +5507,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       return
     }
 
-    if (cachedInitial === undefined) return
+    if (cachedInitial === undefined || isStoppedOrPurged()) return
     const cachedSnapYield = prepareSnapshotForYield(cachedInitial.snapshot, wantsAssistantStream)
     clearClosed(claimed)
-    if (isPlainObject(cachedSnapYield.header)) {
+    if (isPlainObject(cachedSnapYield.header) && !isHeaderPurged(cachedSnapYield.header)) {
       recordRemoteSessionCwd(serverId, cachedSnapYield.header.id, cachedSnapYield.header.cwd)
     }
 
@@ -5401,11 +5543,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
 
     try {
-      let pendingFirstStep: Promise<IteratorResult<unknown>> | undefined = callerAborted() ? undefined : kickOffBg()
+      let pendingFirstStep: Promise<IteratorResult<unknown>> | undefined = isStoppedOrPurged() ? undefined : kickOffBg()
       pendingFirstStep?.catch(() => {})
 
       yield rewriteFrame('session/follow', cachedSnapYield, serverId, remoteDefaultOf(serverId))
-      if (callerAborted()) return
+      if (isStoppedOrPurged()) return
 
       while (true) {
         let bgFirstReceived = false
@@ -5417,7 +5559,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           leaveFg?.()
           leaveFg = undefined
 
-          if (firstStep.done || iter === undefined) return
+          if (isStoppedOrPurged() || firstStep.done || iter === undefined) return
           const activeIter = iter
           const firstFrame = firstStep.value
           if (!isPlainObject(firstFrame) || (firstFrame.type !== 'snapshot' && firstFrame.type !== 'snapshot-sync')) {
@@ -5519,7 +5661,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             }
           }
 
-          if (freshSnapshot === undefined) {
+          if (freshSnapshot === undefined || isStoppedOrPurged()) {
             return
           }
           if (!freshFromDelta) {
@@ -5540,10 +5682,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         } catch (error) {
           leaveFg?.()
           leaveFg = undefined
-          if (callerAborted()) return
-          const decision = await handleStreamError('session/follow', error, client, serverId, claimed, signal, false, reopenDelayMs)
+          if (isStoppedOrPurged()) return
+          const decision = await handleStreamError('session/follow', error, client, serverId, claimed, signal, false, reopenDelayMs, purgeSeqAtStart, hasCallerSignal)
           if (decision.action === 'hold-return') return
-          if (callerAborted()) return
+          if (isStoppedOrPurged()) return
           if (bgFirstReceived) return
           client = decision.client
           reopenDelayMs = decision.nextDelayMs
@@ -5584,6 +5726,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     if (pool !== undefined) {
       const online = pool.entries().filter((entry) => entry.serverId !== undefined && entry.client.state === 'online')
       if (online.length === 0) return localEnvelope
+      const seqAtStart = currentPurgeSeq()
       const settled = await Promise.all(
         online.map((entry) =>
           entry.client.invoke('session', 'list', isPlainObject(args) ? args : {}, signal).then(
@@ -5598,19 +5741,22 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           recordFailure(endpoint, result.error instanceof RelayError ? result.error.code : 'internal')
           continue
         }
-        noteRemoteSessionListCwds(result.value, result.serverId)
-        prewarmScheduler?.noteSessionList(result.serverId, result.value)
-        value = mergeSessionList(value, result.value, result.serverId, remoteDefaultOf(result.serverId))
+        const filtered = filterSessionListSince(result.value, result.serverId, seqAtStart)
+        noteRemoteSessionListCwds(filtered, result.serverId)
+        prewarmScheduler?.noteSessionList(result.serverId, filtered)
+        value = mergeSessionList(value, filtered, result.serverId, remoteDefaultOf(result.serverId))
       }
       return { ok: true, value }
     }
     const identity = relayIdentityOf(singleRelay)
     if (identity === undefined || singleRelay.state !== 'online') return localEnvelope
     try {
+      const seqAtStart = currentPurgeSeq()
       const remote = await singleRelay.invoke('session', 'list', isPlainObject(args) ? args : {}, signal)
-      noteRemoteSessionListCwds(remote, identity.serverId)
-      prewarmScheduler?.noteSessionList(identity.serverId, remote)
-      return { ok: true, value: mergeSessionList(localEnvelope.value, remote, identity.serverId, remoteDefaultOf(identity.serverId)) }
+      const filtered = filterSessionListSince(remote, identity.serverId, seqAtStart)
+      noteRemoteSessionListCwds(filtered, identity.serverId)
+      prewarmScheduler?.noteSessionList(identity.serverId, filtered)
+      return { ok: true, value: mergeSessionList(localEnvelope.value, filtered, identity.serverId, remoteDefaultOf(identity.serverId)) }
     } catch (error) {
       recordFailure(endpoint, error instanceof RelayError ? error.code : 'internal')
       return localEnvelope
@@ -6204,6 +6350,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                 workspaceSessionRemovalSinks.delete(fn)
               }
             },
+            getPurgeSeq: currentPurgeSeq,
+            isPurgedSince,
             rememberSession: rememberVirtualSessionId,
             onSessionStatus: (sid, sessId, running) => prewarmScheduler?.noteSessionStatus(sid, sessId, running),
           })
@@ -6223,6 +6371,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               workspaceSessionRemovalSinks.delete(fn)
             }
           },
+          getPurgeSeq: currentPurgeSeq,
+          isPurgedSince,
           onSessionStatus: (sid, sessId, running) => prewarmScheduler?.noteSessionStatus(sid, sessId, running),
         })
       })()
@@ -6403,28 +6553,29 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             recordRemoteSessionCwd(offlineFollowServerId, cachedSnapYield.header.id, cachedSnapYield.header.cwd)
           }
           const claimed = virtuals[0]
+          const linkedAbort = createLinkedAbort(signal)
           rememberVirtualSessionId(toVirtual(claimed.serverId, claimed.id))
           lastFollowedSession = { kind: 'remote', serverId: claimed.serverId, sessionId: claimed.id }
           const token = Symbol()
-          activeRemoteFollows.set(token, { serverId: claimed.serverId, sessionId: claimed.id })
+          activeRemoteFollows.set(token, { serverId: claimed.serverId, sessionId: claimed.id, abort: linkedAbort.abort })
           return (async function* () {
             try {
               yield rewriteFrame('session/follow', cachedSnapYield, offlineFollowServerId, remoteDefaultOf(offlineFollowServerId))
-              let serve = await waitForOnline(undefined, signal, offlineFollowServerId)
+              let serve = await waitForOnline(undefined, linkedAbort.signal, offlineFollowServerId)
               let currentClient: RelayClient | undefined = undefined
               let reopenDelayMs = REMOTE_REOPEN_FIRST_MS
               while (serve === 'swapped' || (serve === 'online' && currentClient === undefined)) {
                 const next = pool.getByServerId(offlineFollowServerId)?.client
                 if (next === undefined) {
-                  serve = await waitForOnline(undefined, signal, offlineFollowServerId)
+                  serve = await waitForOnline(undefined, linkedAbort.signal, offlineFollowServerId)
                   continue
                 }
                 currentClient = next
                 if (currentClient.state === 'online') {
-                  serve = await waitServeAgain(currentClient, signal, reopenDelayMs, offlineFollowServerId)
+                  serve = await waitServeAgain(currentClient, linkedAbort.signal, reopenDelayMs, offlineFollowServerId)
                   reopenDelayMs = Math.min(reopenDelayMs * 2, REMOTE_REOPEN_MAX_MS)
                 } else {
-                  serve = await waitForOnline(currentClient, signal, offlineFollowServerId)
+                  serve = await waitForOnline(currentClient, linkedAbort.signal, offlineFollowServerId)
                 }
               }
               if (serve === 'aborted') return
@@ -6434,6 +6585,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
                 throw new CodedStreamError(serve, serve === 'revoked' ? c.revoked : c.unpaired)
               }
             } finally {
+              linkedAbort.dispose()
               activeRemoteFollows.delete(token)
             }
           })()
@@ -6454,6 +6606,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const slash = endpoint.indexOf('/')
     const namespace = slash === -1 ? endpoint : endpoint.slice(0, slash)
     const method = slash === -1 ? '' : endpoint.slice(slash + 1)
+    const isSessionFollow = endpoint === 'session/follow'
+    const hasCallerSignal = signal !== undefined
+    const followPurgeSeq = isSessionFollow ? currentPurgeSeq() : undefined
+    const followAbort = isSessionFollow ? createLinkedAbort(signal) : undefined
+    const streamSignal = followAbort?.signal ?? signal
     let upstream: AsyncIterable<unknown>
     let clone: unknown
     let held: AsyncGenerator<unknown>
@@ -6463,27 +6620,29 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (fields !== undefined) restoreRegisteredFields(fields, clone)
 
       const rawFollowAddress =
-        endpoint === 'session/follow' && isPlainObject(clone) && isPlainObject(clone.request)
+        isSessionFollow && isPlainObject(clone) && isPlainObject(clone.request)
           ? (clone.request.address as SessionAddressInput | undefined)
           : undefined
       const followAddressValid = rawFollowAddress !== undefined && normalizeSessionAddress(rawFollowAddress) !== undefined
 
-      if (endpoint === 'session/follow' && historyCache !== undefined && followAddressValid) {
+      if (isSessionFollow && historyCache !== undefined && followAddressValid) {
         const handoff = historyCache.takeHandoff(serverId, rawFollowAddress)
         const cached = handoff === undefined ? historyCache.getSnapshot(serverId, rawFollowAddress, { promoteToVisited: true }) : undefined
         if (handoff !== undefined || cached !== undefined) {
-          held = followSessionSwr(client, serverId, virtuals, signal, clone, rawFollowAddress, handoff, cached)
+          held = followSessionSwr(client, serverId, virtuals, streamSignal, clone, rawFollowAddress, handoff, cached, followPurgeSeq, hasCallerSignal)
         } else {
-          upstream = client.openStream(namespace, method, clone, signal)
+          upstream = client.openStream(namespace, method, clone, streamSignal)
           held = rewriteUpstream(
             endpoint,
             client,
             upstream,
             serverId,
             virtuals,
-            signal,
-            (serving) => serving.openStream(namespace, method, clone, signal),
+            streamSignal,
+            (serving) => serving.openStream(namespace, method, clone, streamSignal),
             rawFollowAddress,
+            followPurgeSeq,
+            hasCallerSignal,
           )
         }
       } else {
@@ -6492,39 +6651,47 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               namespace,
               method,
               clone,
-              signal,
+              streamSignal,
               {
                 uplink: uplink as AsyncIterable<unknown>,
                 ...(normalizedWindow !== undefined ? { uplinkWindow: normalizedWindow } : {}),
               },
             )
-          : client.openStream(namespace, method, clone, signal)
+          : client.openStream(namespace, method, clone, streamSignal)
         held = rewriteUpstream(
           endpoint,
           client,
           upstream,
           serverId,
           virtuals,
-          signal,
-          (serving) => serving.openStream(namespace, method, clone, signal),
+          streamSignal,
+          (serving) => serving.openStream(namespace, method, clone, streamSignal),
           followAddressValid ? rawFollowAddress : undefined,
+          followPurgeSeq,
+          hasCallerSignal,
         )
       }
     } catch (error) {
+      followAbort?.dispose()
       if (forwardsUplink) releaseUplink(uplink)
       const code = error instanceof RelayError ? error.code : 'internal'
       throwRecorded(endpoint, code, messageOf(error))
     }
-    if (endpoint === 'session/follow') {
+    if (isSessionFollow) {
       const claimed = virtuals[0]
       rememberVirtualSessionId(toVirtual(claimed.serverId, claimed.id))
       lastFollowedSession = { kind: 'remote', serverId: claimed.serverId, sessionId: claimed.id }
       const token = Symbol()
-      activeRemoteFollows.set(token, { serverId: claimed.serverId, sessionId: claimed.id })
+      activeRemoteFollows.set(token, {
+        serverId: claimed.serverId,
+        sessionId: claimed.id,
+        abort: followAbort!.abort,
+      })
       return (async function* () {
         try {
           yield* held
         } finally {
+          followAbort!.dispose()
           activeRemoteFollows.delete(token)
         }
       })()
@@ -6549,6 +6716,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       workspaceSessionRemovalSinks.clear()
       entryServerIds.clear()
       transientOfflineServers.clear()
+      sessionPurgedAtSeq.clear()
+      closedClearWaiters.clear()
       activeRemoteFollows.clear()
       lastFollowedSession = undefined
       prewarmScheduler?.dispose()

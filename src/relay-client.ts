@@ -848,6 +848,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   let nextRetryAt: number | null = null
   let lastError: string | undefined
   let stopped = false
+  let connectionGeneration = 0
   const initialCredentials = currentCredentials()
   let credentialsDigest =
     initialCredentials === undefined ? undefined : relayCredentialsDigest(initialCredentials.url, initialCredentials.token)
@@ -870,7 +871,11 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
 
   function setState(next: RelayState): void {
     if (state === next) return
+    const wasOnline = state === 'online'
     state = next
+    if (next === 'online' || wasOnline) {
+      connectionGeneration += 1
+    }
     // The reconnect hooks ride the transitions (T43): landing offline arms
     // the next wait; online resets the ladder; the three user-action states
     // never reconnect and drop any pending wait; an attempt start leaves the
@@ -1349,7 +1354,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
    * and the server's internal secret disagrees — a server-side fault, and
    * unpairing a valid device would be the wrong lesson.
    */
-  function failureOf(status: number, payload: unknown): RelayError {
+  function failureOf(status: number, payload: unknown, mutateState = true): RelayError {
     const body = isRecord(payload) ? payload : {}
     const error = isRecord(body.error) ? body.error : {}
     const code = typeof error.code === 'string' && error.code !== '' ? error.code : undefined
@@ -1357,14 +1362,14 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     const reason = typeof body.reason === 'string' ? body.reason : undefined
     if (status === 401) {
       if (reason === 'unpaired') {
-        setState('revoked')
+        if (mutateState) setState('revoked')
         return new RelayError('revoked', 'the pairing token was rejected by the server gateway', 401)
       }
       if (code === 'relay-unauthorized') return new RelayError('relay-unauthorized', message, 401)
     }
     if (status === 403) {
       if (reason === 'relay-only') {
-        setState('incompatible')
+        if (mutateState) setState('incompatible')
         return new RelayError('incompatible', 'the server refused the relay prefix — it is not running the 2.0.0 relay', 403)
       }
       if (code === 'not-shared' || code === 'no-session' || code === 'forbidden-method') {
@@ -1376,8 +1381,10 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     // reverse proxy answers when the gateway behind it is down (nginx: an
     // HTML 502). That IS the offline case, and the e2e contract expects it.
     if (status === 502 || status === 503 || status === 504) {
-      noteFailure('offline')
-      setState('offline')
+      if (mutateState) {
+        noteFailure('offline')
+        setState('offline')
+      }
       return new RelayError('offline', `the relay chain answered ${status} — the gateway is unreachable`, status)
     }
     return new RelayError(`http-${status}`, `unexpected relay response with status ${status}`, status)
@@ -1896,6 +1903,10 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       throw new RelayError('offline', 'the relay client is not online')
     }
     if (signal?.aborted) throw abortedError()
+    const digestAtStart = credentialsDigest
+    const genAtStart = connectionGeneration
+    const isCurrentConnection = (): boolean =>
+      !stopped && state === 'online' && credentialsDigest === digestAtStart && connectionGeneration === genAtStart
     const timeoutMs = requestTimeoutMs + peerRecoveryMarginMs
     const controller = new AbortController()
     const onExternalAbort = (): void => {
@@ -1920,11 +1931,13 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       } catch (error) {
         if (signal?.aborted) throw abortedError()
         if (timedOut) {
-          noteFailure('timeout')
+          if (isCurrentConnection()) noteFailure('timeout')
           throw new RelayError('timeout', `no response within ${timeoutMs} ms`)
         }
-        noteFailure('offline')
-        setState('offline')
+        if (isCurrentConnection()) {
+          noteFailure('offline')
+          setState('offline')
+        }
         throw new RelayError('offline', messageOf(error))
       }
       let payload: unknown
@@ -1933,12 +1946,14 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       } catch (error) {
         if (signal?.aborted) throw abortedError()
         if (timedOut) {
-          noteFailure('timeout')
+          if (isCurrentConnection()) noteFailure('timeout')
           throw new RelayError('timeout', `no response within ${timeoutMs} ms`)
         }
         if (error instanceof RelayError) throw error
-        noteFailure('offline')
-        setState('offline')
+        if (isCurrentConnection()) {
+          noteFailure('offline')
+          setState('offline')
+        }
         throw new RelayError('offline', messageOf(error))
       }
       const parsed = isRecord(payload) ? payload : {}
@@ -1949,15 +1964,15 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         (response.status === 401 && (bodyReason === 'unpaired' || errCode === 'relay-unauthorized')) ||
         (response.status === 403 && bodyReason === 'relay-only')
       ) {
-        throw failureOf(response.status, payload)
+        throw failureOf(response.status, payload, isCurrentConnection())
       }
       if (isRecord(payload) && typeof payload.ok === 'boolean') {
-        if (response.status >= 200 && response.status < 300 && payload.ok === true) {
+        if (response.status >= 200 && response.status < 300 && payload.ok === true && isCurrentConnection()) {
           lastError = undefined
         }
         return { status: response.status, body: payload }
       }
-      throw failureOf(response.status, payload)
+      throw failureOf(response.status, payload, isCurrentConnection())
     } finally {
       clearTimeout(timer)
       if (signal !== undefined) signal.removeEventListener('abort', onExternalAbort)

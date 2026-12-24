@@ -639,8 +639,32 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
           }
           const removedIds = new Set([...remote.keys()].filter((id) => !next.has(id)))
           const removedEnvKeys = [...remoteEnvironments.keys()].filter((key) => !nextEnvironments.has(key))
+          const droppedOrphansByWorkspace = new Map<string, string[]>()
+          const allDroppedOrphans = new Set<string>()
+          if (removedIds.size > 0) {
+            const buckets = new Map<string, Set<string>>()
+            for (const droppedId of removedIds) buckets.set(droppedId, new Set<string>())
+            for (const [sid, home] of sessionHome) {
+              const bucket = buckets.get(home)
+              if (bucket !== undefined) bucket.add(sid)
+            }
+            for (const droppedId of removedIds) {
+              const prevRecord = remote.get(droppedId)
+              const bucket = buckets.get(droppedId)!
+              for (const sid of stringList(prevRecord?.sessionIds)) {
+                const home = sessionHome.get(sid)
+                if (home === undefined || home === droppedId) bucket.add(sid)
+              }
+            }
+            for (const [droppedId, bucket] of buckets) {
+              const list = [...bucket]
+              droppedOrphansByWorkspace.set(droppedId, list)
+              for (const sid of list) allDroppedOrphans.add(sid)
+            }
+          }
           const forgot = forgetWorkspaces(removedIds)
           if (learned || forgot) reportKnownSessions()
+          for (const sid of allDroppedOrphans) hiddenSessions.delete(sid)
           // Never a second baseline: the UI has either seen local data (which
           // it must keep) or nothing (cache only).
           if (!localSeen) {
@@ -648,6 +672,9 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
             remoteEnvironments = nextEnvironments
             remoteArchived = nextArchived
             remotePinned = nextPinned
+            for (const [droppedId, orphans] of droppedOrphansByWorkspace) {
+              options.onWorkspaceRemoved?.(droppedId, orphans)
+            }
             return []
           }
           const out: unknown[] = []
@@ -658,6 +685,9 @@ export function createWorkspaceMerger(options: WorkspaceMergerOptions): Workspac
           remotePinned = nextPinned
           for (const [id, record] of next) noteClosedTransitions(prev.get(id), record)
           syncHiddenSessions()
+          for (const [droppedId, orphans] of droppedOrphansByWorkspace) {
+            options.onWorkspaceRemoved?.(droppedId, orphans)
+          }
           for (const [, record] of next) {
             const forwarded = forwardVisible(record)
             if (forwarded !== undefined) out.push({ type: 'upsert', workspace: forwarded })

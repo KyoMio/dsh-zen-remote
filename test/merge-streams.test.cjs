@@ -1471,9 +1471,8 @@ test('T58-fix: a local archived frame and a local baseline merge instead of pass
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) }).forEach(ui.apply) // s1 closed (in grace)
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-2', '远端二', []) }).forEach(ui.apply) // s3 closed (in grace)
   advance(2_001)
-  m.setCurrentSession('session-l2').forEach(ui.apply) // the poll's re-judge hides both
-  m.onRemote({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } }).forEach(ui.apply)
-  assert.equal(ui.ids(), 'ws-local')
+  m.setCurrentSession('session-l2').forEach(ui.apply) // the poll's re-judge hides both while w-1 and w-2 remain present
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`)
 
   // the user archives a local session: the local-only list must arrive
   // MERGED — verbatim it would wipe the hidden ids out of the UI's archived
@@ -1521,15 +1520,12 @@ test('T65: a group whose only session is hidden still forwards with its tombston
 })
 
 test('T58-fix: onRemoteGone with ONLY hidden sessions left still restores the archived list', () => {
-  const { m, advance } = clockedMerger()
+  const { m } = clockedMerger()
   m.onLocal(LOCAL_BASELINE)
+  m.setStatus('unpaired')
+  // Workspaces remain unshown while unpaired, so shown is empty and only hiddenSessions carries remote IDs.
   m.onRemote(T58_BASELINE)
   m.setCurrentSession('session-l2')
-  m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) }) // s1 closed (in grace)
-  m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-2', '远端二', []) }) // s3 closed (in grace)
-  advance(2_001)
-  m.setCurrentSession('session-l2') // the poll's re-judge hides both
-  m.onRemote({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
   // nothing shown and both server lists empty — but the hidden ids sit in
   // the UI's archived set and must leave it with the identity
   const out = m.onRemoteGone()
@@ -2257,7 +2253,7 @@ test('workspace merger: cross-workspace migration in upsert and baseline drops o
   assert.equal(m.hasPendingHide, false)
 })
 
-test('workspace merger: disconnect hiding and reconnect recovery track hasPendingHide accurately with sticky hidden sessions', () => {
+test('workspace merger: disconnect hiding and reconnect recovery track hasPendingHide accurately after workspace remove', () => {
   const { m, advance } = clockedMerger()
   m.onLocal(LOCAL_BASELINE)
   m.onRemote({
@@ -2273,14 +2269,14 @@ test('workspace merger: disconnect hiding and reconnect recovery track hasPendin
   })
   m.setCurrentSession(V('s3'))
 
-  // Tombstone and hide s1, then remove w-1 so s1 remains sticky-hidden.
+  // Tombstone and hide s1, then remove w-1 so s1 is purged from hiddenSessions.
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) })
   advance(2_001)
   m.setCurrentSession(V('s3'))
   m.onRemote({ type: 'remove', workspaceId: 'w-1' })
   assert.equal(m.hasPendingHide, false)
 
-  // Unpair while viewing s3: s3 is kept visible so hasPendingHide must be true even though hiddenSessions.size (1) === active session count (1).
+  // Unpair while viewing s3: s3 stays visible so hasPendingHide must be true until navigating away.
   m.setStatus('unpaired')
   m.onStatusChanged()
   assert.equal(m.hasPendingHide, true, 'active remote session s3 is still unhidden while unpaired')
