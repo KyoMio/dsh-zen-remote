@@ -6,7 +6,7 @@
 
 ```sh
 pnpm install
-pnpm build     # 清理并编译 lib/（tsc host + tsc client + build-client.mjs → lib/；产物不入 Git，仅随 npm 发包构建）
+pnpm build     # 清理并编译 lib/（scripts/clean-build.mjs + scripts/sync-doc-version.mjs + tsc host + tsc client + scripts/build-client.mjs → lib/；产物不入 Git，仅随 npm 发包构建）
 pnpm verify    # 两个 tsconfig 的 --noEmit + scripts/check-orphan-lib.mjs 死产物门禁 + scripts/check-excuse-comments.mjs 注释门禁
 pnpm test      # scripts/run-tests.mjs 全量 test/*.test.{cjs,mjs} + 文档版本一致性检查；ZR_TEST_CONCURRENCY=2 可低并发压测
 node --test test/<file>                                         # 主仓单文件
@@ -40,14 +40,14 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 ### 产物与构建
 
 - **`lib/` 是构建产物，不入 Git、不手改**：改 `src/` → 跑 `pnpm build`（先经 `scripts/clean-build.mjs` 清旧产物再重建 `lib/`，供本地 `pnpm test`、`link:` 联调与 `prepack` 发包使用，不纳入版本库）；手写维护的网关服务端脚本位于根目录 `lan-gate-server.cjs`。`scripts/check-orphan-lib.mjs` 仍挂在 `pnpm verify` 中拦截本地残留的过期产物。
-- **`gateway-server/` 不进发布包**：`package.json` 的 `files` 白名单刻意不含它，主仓 `pnpm build`/`pnpm verify` 不构建网关子包；但 `.github/workflows/gateway-ci.yml` 会先构建主仓 `lib/` 以供 `gateway-server/test/peer-client-e2e.test.mjs` 导入 `../../lib/`，主仓 `test/peer-edge-relay.test.mjs` 也会读取网关源码做协议一致性校验。严禁 `git add -f` 被 `.gitignore` 忽略的设计 / 原型 / 过程文档（网关子包下的设计稿、原型目录与产品/设计文档，以及本地规划笔记）。
+- **`gateway-server/` 不进发布包**：`package.json` 的 `files` 白名单刻意不含它，主仓 `pnpm build`/`pnpm verify` 不构建网关子包；但 `.github/workflows/gateway-ci.yml` 会先构建主仓 `lib/` 以供 `gateway-server/test/peer-client-e2e.test.mjs` 导入 `../../lib/`，主仓 `test/peer-edge-relay.test.mjs`、`test/shared-core-parity.test.mjs`、`test/live-region-parity.test.mjs` 与 `test/hostname-privacy-parity.test.mjs` 也会读取网关源码做跨包协议与共享逻辑一致性校验。严禁 `git add -f` 被 `.gitignore` 忽略的设计 / 原型 / 过程文档（网关子包下的设计稿、原型目录与产品/设计文档，以及本地规划笔记）。
 
 ### 进程与安全边界
 
 - **网关是子进程**：`lan-gate.mjs` 只负责 spawn + 生命周期；进程边界由护栏②机器钉死。
 - **中继共享密钥不落地**：主入口每次 apply 现生成 `LAN_GATE_RELAY_SECRET`，只经环境变量交给网关子进程（无条件覆盖、缺失即删除），中继路由逐请求 `timingSafeEqual` 校验；不外部指定、不进日志和状态文件。
-- **访问控制按方法登记，两张表同步**：新增远程方法同时登记 `src/relay-access.ts` 的 `RELAY_METHODS`（服务端）与 `src/intercept.ts` 的 `CLIENT_METHOD_FIELDS`（客户端），一致性由 `test/intercept-core.test.cjs` 逐方法钉住；插件桥另走一条（声明注册表 + 路径完全相等 + 会话共享，`src/plugin-route-intercept.ts`）。**禁止「从参数里通用扫描会话 id」**——DSH 会悄悄丢掉不认识的参数名，扫描会被诱饵字段骗过；全局读（`session/list` 等）的安全靠输出过滤，不靠输入判定。
-- **适配器必须可插拔**：`src/adapters/` 整目录删掉后其余功能一字不改——框架只消费 `src/plugin-adapter-core.ts`，接线只有 `src/index.ts` 一处 import，改框架两半时不得新增对适配器目录的 import（`test/adapters-pluggable.test.cjs` 静态扫描钉住）；插件自己登记的协作声明永远优先于适配器。
+- **访问控制按方法登记，两张表同步**：新增远程方法同时登记 `src/relay-access.ts` 的 `RELAY_METHODS`（服务端）与 `src/intercept.ts` 的 `CLIENT_METHOD_FIELDS`（客户端），一致性由 `test/intercept-core.test.cjs` 逐方法钉住；插件桥另走一条（声明注册表 + exact 与 `prefix: true` 路由匹配 + 会话共享；`src/plugin-route-intercept.ts` 为薄门面，核心 HTTP/WS 代理流水线已拆分为 `src/plugin-route-intercept/` 下 8 个子模块）。**禁止「从参数里通用扫描会话 id」**——DSH 会悄悄丢掉不认识的参数名，扫描会被诱饵字段骗过；全局读（`session/list` 等）的安全靠输出过滤，不靠输入判定。
+- **适配器必须可插拔**：服务端 `src/adapters/` 整目录删掉后其余功能一字不改——框架只消费 `src/plugin-adapter-core.ts`，接线只有 `src/index.ts` 一处 import，且 `src/adapters/index.ts` 在模块加载期对 `ADAPTERS` 执行 `assertValidAdapters` 冲突与形态校验；客户端声明式适配器注册表 `src/client/adapter-rules/` 遵循对称的单门可插拔边界（仅由 `src/client/index.tsx` 导入，核心客户端文件零硬编码插件字面量），并在加载期执行 `assertValidClientAdapterRules` 槽位与 CSS 变量冲突校验；改框架两半时不得新增对适配器目录的 import（`test/adapters-pluggable.test.cjs` 静态扫描钉住）；插件自己登记的协作声明永远优先于适配器。
 
 ### 桌面端与宿主形状
 
@@ -92,7 +92,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 | 启动脚本可预取会话，列表展示只归 `MobileHome`。不展示简版列表或灰色骨架，正式首页出现后继续观察 20 秒并复测滚动 | `test/architecture-guardrails.test.cjs` ⑪（`pnpm test`）检查重复订阅、读取目录和占位行，`test/helpers/pwa-startup.mjs` 在真实页面检查可操作性和稳定性（手动联调） |
 | CLI 官方 OAuth 取消隔离（不复用已中止 `abortSignal`、仅挂起握手清理）、Web/CLI `/edge/v1/ping` 探测安全齐平、`setup` 参数透传与预检前语言选择、命令层零裸 ANSI | `test/architecture-guardrails.test.cjs` ⑫ + `test/cli-peer-commands.test.cjs` + `test/cli-setup.test.cjs`（`pnpm test`） |
 | 手机 PWA 界面去术语、Peer/Host 通道 UI 隔离、内置证书泛域只读锁定、`DeviceDetail` 6 栏网格 + 独立 `PwaMobileCard` 与 `builtInPwaTunnel` 可选装配边界 | `test/architecture-guardrails.test.cjs` ⑬ + `gateway-server/test/pwa-tunnel.test.mjs`（`pnpm test`） |
-| `isPlainObject` / `isRecord` / `isLoopbackOrPrivateHostname` / `isPwaAuthLost` / `isIosUserAgent` 共享单源（`src/plain-object.ts`、`gateway-server/src/plain-object.ts`、`gateway-server/src/http/hostname.ts`、`src/client/pwa-auth-lost.ts`、`src/client/ios-user-agent.ts`），各模块不得重复定义；两处顶栏共用 `src/client/frame-scheduler.ts` | `test/architecture-guardrails.test.cjs` ⑭（`pnpm test`） |
+| `isPlainObject` / `isRecord` / `isLoopbackOrPrivateHostname` / `isPwaAuthLost` / `isIosUserAgent` 共享单源（`src/plain-object.ts`、`gateway-server/src/plain-object.ts`、`src/peer/invite.ts`、`gateway-server/src/http/hostname.ts`、`src/client/pwa-auth-lost.ts`、`src/client/ios-user-agent.ts`），各模块不得重复定义；两处顶栏共用 `src/client/frame-scheduler.ts` | `test/architecture-guardrails.test.cjs` ⑭（`pnpm test`） |
 | VAPID 热 IPC 保留本机/via 墙、托管 ICE 配置不进 `pwaBoot` 且只经 `/pwa/direct/ice` 下发、透传线路遥测走公开 API | `test/architecture-guardrails.test.cjs` ⑮（`pnpm test`） |
 | 内置默认 VAPID 接线与 PWA 提醒/WebView/iOS 文案不变量 | `test/architecture-guardrails.test.cjs` ⑯（`pnpm test`） |
 | CI 测试健壮性：禁真实 `<100ms` 微期限、禁 `closeBudgetMs < 300`、POSIX 权限位断言须守卫 `win32`、Windows CI 默认并发 ≤2 / 非 Windows CI ≤4 / 本地 ≤6 | `test/architecture-guardrails.test.cjs` ⑰ + `scripts/run-tests.mjs` + `docs/testing.md`（`pnpm test`） |
@@ -100,7 +100,7 @@ node --experimental-sqlite --test gateway-server/test/<file>    # 网关单文�
 | 活跃文档本地文件引用真实存在且未被 `.gitignore` 忽略，`docs/codebase-map.md` 覆盖全部非测试 `src/` 源码 | `test/architecture-guardrails.test.cjs` ⑲（`pnpm test`） |
 | 网卡枚举统一走 `src/network-interfaces.ts` 的 `safeNetworkInterfaces()`，禁止在 `src/` 其他文件直接或经别名调用 `node:os` 的 `networkInterfaces()`（Windows 瞬态 `ERR_SYSTEM_ERROR` 会从定时器逃逸终止宿主进程） | `test/architecture-guardrails.test.cjs` ⑳（`pnpm test`） |
 | PWA 192px `any` 与 `maskable` 图标分离、PNG 快捷方式图标、不透明 `maskable` 资产与 `lan-gate-server.cjs` 的 `APPLE_TOUCH` 常量不变量 | `test/architecture-guardrails.test.cjs` ㉑（`pnpm test`） |
-| 远程访问方法双表同步、插件适配器可插拔 | `test/intercept-core.test.cjs`、`test/adapters-pluggable.test.cjs`（`pnpm test`） |
+| 远程访问方法双表同步、服务端与客户端插件适配器可插拔边界及加载期校验（`assertValidAdapters` / `assertValidClientAdapterRules`） | `test/intercept-core.test.cjs`、`test/adapters-pluggable.test.cjs`（`pnpm test`） |
 | 会话顶栏排版、标签和按钮查找共用 `src/client/compat/conversation-header.ts` 的 `CONVERSATION_HEADER`，提问卡片的 `header` 保留宿主样式 | `test/architecture-guardrails.test.cjs` ③、`test/native-trigger-overlay.test.cjs`（`pnpm test`） |
 | 消息顶部渐隐只由手机前台非空会话顶栏 `::after` 绘制，滚动区禁用遮罩，首页与 PWA 外壳不重复绘制 | `test/architecture-guardrails.test.cjs` ③ 扫描完整样式与 `pwa/app.css`，`test/mobile-css-contracts.test.mjs` 检查位置（`pnpm test`） |
 | 状态栏背衬在手机端挂载，独立模式下零安全区也保持实色。升级 DSH 时复核 AppFrame、首页和背衬的层级 | `test/mobile-viewport-compat.test.mjs` 检查挂载与清理，`test/mobile-css-contracts.test.mjs` 对照宿主样式（`pnpm test`） |
