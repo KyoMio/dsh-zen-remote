@@ -2,6 +2,8 @@
 
 const { performance } = require('node:perf_hooks')
 
+const DEFAULT_MICROTASK_MAX_ITERATIONS = 10_000
+
 function validateNonNegativeFinite(value, name) {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
     throw new RangeError(`waitFor ${name} must be a non-negative finite number, got ${value}`)
@@ -24,7 +26,7 @@ async function waitFor(predicate, options) {
   const timeoutMs = opts.timeoutMs ?? 2000
   const intervalMs = opts.intervalMs ?? 5
   const label = opts.label ?? 'condition'
-  const maxIterations = opts.maxIterations ?? Infinity
+  const maxIterations = opts.maxIterations ?? (intervalMs === 0 ? DEFAULT_MICROTASK_MAX_ITERATIONS : Infinity)
 
   validateNonNegativeFinite(timeoutMs, 'timeoutMs')
   validateNonNegativeFinite(intervalMs, 'intervalMs')

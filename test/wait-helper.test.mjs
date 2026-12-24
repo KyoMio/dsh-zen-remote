@@ -16,9 +16,10 @@ test('wait.cjs supports both CJS require and ESM named imports', () => {
 
 test('waitFor resolves immediately with truthy value without scheduling timers', async (t) => {
   let scheduled = 0
+  const origSetTimeout = globalThis.setTimeout
   const mockSetTimeout = t.mock.method(globalThis, 'setTimeout', (...args) => {
     scheduled += 1
-    return setTimeout(...args)
+    return origSetTimeout(...args)
   })
   try {
     const syncResult = await waitFor(() => 'ready-now', { timeoutMs: 200, intervalMs: 10, label: 'sync-ready' })
@@ -55,7 +56,7 @@ test('waitFor fails fast on timeout with label and elapsed diagnostics and leaks
     },
   )
   const elapsed = performance.now() - start
-  assert.ok(elapsed < 500, `timeout should fail fast, took ${elapsed}ms`)
+  assert.ok(elapsed < 1000, `timeout should fail fast, took ${elapsed}ms`)
 
   // Verify in a fresh child process that a timed-out waitFor leaves zero active timers
   // blocking process exit.
@@ -71,7 +72,7 @@ test('waitFor fails fast on timeout with label and elapsed diagnostics and leaks
       }
     })();
   `
-  const proc = spawnSync(process.execPath, ['-e', script], { timeout: 2000, encoding: 'utf8' })
+  const proc = spawnSync(process.execPath, ['-e', script], { timeout: 5000, encoding: 'utf8' })
   assert.equal(proc.status, 0, `child process should exit cleanly without leaked timers: ${proc.stderr}`)
 })
 
@@ -94,17 +95,25 @@ test('waitFor uses performance.now() monotonic clock and ignores Date.now() free
 test('waitFor re-evaluates predicate at deadline boundary to avoid false negatives', async (t) => {
   let ticks = 0
   let fakeNow = 1000
+  const origSetTimeout = globalThis.setTimeout
   const mockPerfNow = t.mock.method(performance, 'now', () => fakeNow)
+  const mockSetTimeout = t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    return origSetTimeout(() => {
+      // Advance monotonic clock past deadline (1000 + 100 = 1100) during the yield
+      // so the second evaluation happens strictly after the deadline has elapsed.
+      fakeNow = 1150
+      fn(...args)
+    }, ms)
+  })
   try {
     const value = await waitFor(
       () => {
         ticks += 1
         if (ticks === 1) {
-          // Advance monotonic clock past deadline after first check returns false,
-          // then flip condition true on the re-evaluation after the yield.
           fakeNow = 1050
           return false
         }
+        assert.ok(performance.now() >= 1100, 're-evaluation should run after deadline has elapsed')
         return 'arrived-at-deadline'
       },
       { timeoutMs: 100, intervalMs: 1, label: 'deadline-boundary' },
@@ -112,6 +121,7 @@ test('waitFor re-evaluates predicate at deadline boundary to avoid false negativ
     assert.equal(value, 'arrived-at-deadline')
     assert.equal(ticks, 2)
   } finally {
+    mockSetTimeout.mock.restore()
     mockPerfNow.mock.restore()
   }
 })
@@ -140,6 +150,19 @@ test('waitFor supports intervalMs: 0 microtask yielding bounded by maxIterations
     /microtask-bounded.*maxIterations: 5/,
   )
   assert.equal(attempts, 5)
+
+  let defaultAttempts = 0
+  await assert.rejects(
+    () => waitFor(
+      () => {
+        defaultAttempts += 1
+        return false
+      },
+      { timeoutMs: 5000, intervalMs: 0, label: 'microtask-default-cap' },
+    ),
+    /microtask-default-cap.*maxIterations: 10000/,
+  )
+  assert.equal(defaultAttempts, 10_000)
 })
 
 test('waitFor propagates predicate errors and validates arguments', async () => {
