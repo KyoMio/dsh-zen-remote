@@ -1045,9 +1045,67 @@ test('0.4.0-alpha.1: workspace/updateEnvironment and workspace/checkResources st
     { allow: false, reason: 'forbidden-method' },
   )
 
-  // Retain 0.3.x session/page compatibility
+  // Retain 0.3.x session/page compatibility and admit 0.4.0-alpha.1 session/events,
+  // session/resumeQueue, agentPresets/label, and worktreeUi/*
   assert.deepEqual(
     decideInvoke('session', 'page', { request: { address: { kind: 'session', sessionId: 'S-shared' } } }, only(['S-shared'])),
     { allow: true },
   )
+  assert.deepEqual(
+    decideInvoke('session', 'events', { request: { address: { kind: 'session', sessionId: 'S-shared' } } }, only(['S-shared'])),
+    { allow: true },
+  )
+  assert.deepEqual(
+    decideInvoke('session', 'events', { request: { address: { kind: 'session', sessionId: 'S-secret' } } }, only(['S-shared'])),
+    { allow: false, reason: 'not-shared' },
+  )
+  assert.deepEqual(
+    decideStream('session', 'events', { request: { address: { kind: 'session', sessionId: 'S-shared' } } }, yes),
+    { allow: false, reason: 'forbidden-method' },
+  )
+
+  for (const [namespace, method, validArgs, unsharedArgs] of [
+    ['session', 'resumeQueue', { request: { sessionId: 'S-shared' } }, { request: { sessionId: 'S-secret' } }],
+    ['agentPresets', 'label', { agentId: 'S-shared' }, { agentId: 'S-secret' }],
+    ['worktreeUi', 'revisit', { sessionId: 'S-shared' }, { sessionId: 'S-secret' }],
+    ['worktreeUi', 'worktreeCleanup', { sessionId: 'S-shared', revision: null }, { sessionId: 'S-secret', revision: null }],
+    ['worktreeUi', 'worktreeBases', { sessionId: 'S-shared', query: '' }, { sessionId: 'S-secret', query: '' }],
+    ['worktreeUi', 'requestWorktree', { sessionId: 'S-shared', from: 'main', name: null }, { sessionId: 'S-secret', from: 'main', name: null }],
+    ['worktreeUi', 'cancelWorktree', { sessionId: 'S-shared' }, { sessionId: 'S-secret' }],
+    ['worktreeUi', 'stopCreation', { sessionId: 'S-shared' }, { sessionId: 'S-secret' }],
+    ['worktreeUi', 'retryWorktree', { sessionId: 'S-shared', fetch: false }, { sessionId: 'S-secret', fetch: false }],
+    ['worktreeUi', 'restoreWorktree', { sessionId: 'S-shared' }, { sessionId: 'S-secret' }],
+    ['worktreeUi', 'continueInProject', { sessionId: 'S-shared' }, { sessionId: 'S-secret' }],
+  ]) {
+    assert.deepEqual(decideInvoke(namespace, method, validArgs, only(['S-shared'])), { allow: true }, `${namespace}/${method} shared`)
+    assert.deepEqual(decideInvoke(namespace, method, unsharedArgs, only(['S-shared'])), { allow: false, reason: 'not-shared' }, `${namespace}/${method} secret`)
+    assert.deepEqual(decideInvoke(namespace, method, {}, yes), { allow: false, reason: 'no-session' }, `${namespace}/${method} missing`)
+    assert.deepEqual(decideStream(namespace, method, validArgs, yes), { allow: false, reason: 'forbidden-method' }, `${namespace}/${method} stream`)
+  }
+
+  assert.deepEqual(
+    decideStream('worktreeUi', 'follow', { sessionId: 'S-shared' }, only(['S-shared'])),
+    { allow: true, sessionIds: ['S-shared'] },
+    'worktreeUi/follow shared stream',
+  )
+  assert.deepEqual(
+    decideStream('worktreeUi', 'follow', { sessionId: 'S-secret' }, only(['S-shared'])),
+    { allow: false, reason: 'not-shared' },
+    'worktreeUi/follow secret stream',
+  )
+  assert.deepEqual(
+    decideInvoke('worktreeUi', 'follow', { sessionId: 'S-shared' }, yes),
+    { allow: false, reason: 'forbidden-method' },
+    'worktreeUi/follow invoke refused',
+  )
+
+  // New host-level execHostOption endpoints in 0.4.0 stay fail-closed
+  for (const [method, args] of [
+    ['watchHosts', {}],
+    ['connect', { handle: 'ssh-1' }],
+    ['createWorkspace', { handle: 'ssh-1', cwd: '/srv/app' }],
+  ]) {
+    assert.deepEqual(decideInvoke('execHostOption', method, args, yes), { allow: false, reason: 'forbidden-method' }, `execHostOption/${method} invoke`)
+    assert.deepEqual(decideStream('execHostOption', method, args, yes), { allow: false, reason: 'forbidden-method' }, `execHostOption/${method} stream`)
+  }
 })

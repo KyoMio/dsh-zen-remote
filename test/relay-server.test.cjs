@@ -331,6 +331,349 @@ test('invoke: T52 平移不吞业务错误——端点存在但执行失败原�
   } finally { await server.stop() }
 })
 
+test('invoke: session/events ↔ session/page 双向平移——0.3/0.4 跨版本互访并穿透业务错误', async () => {
+  const missing = new Error('no active Remote method exports this endpoint')
+  missing.code = 'gateway/invocation-unavailable'
+
+  // 1. 0.4 client -> old host (only session/page exists): events translates to page
+  {
+    const parts = makeParts('invoke-events-to-page', {
+      invokeImpl: (call) => {
+        if (call.namespace === 'session' && call.method === 'events') throw missing
+        if (call.namespace === 'session' && call.method === 'page') {
+          return {
+            records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1700000000000, data: { text: 'hi' } } }],
+            hasMore: false,
+            cursor: 1,
+          }
+        }
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const args = { request: { address: { kind: 'session', sessionId: 'session-a' }, throughSeq: 1 } }
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'events', args }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, true)
+      assert.equal(body.value.cursor, 1)
+      assert.deepEqual(parts.calls.map((c) => `${c.namespace}/${c.method}`), ['session/events', 'session/page'])
+    } finally { await server.stop() }
+  }
+
+  // 2. 0.3 client -> 0.4 host (only session/events exists): page translates to events
+  {
+    const parts = makeParts('invoke-page-to-events', {
+      invokeImpl: (call) => {
+        if (call.namespace === 'session' && call.method === 'page') throw missing
+        if (call.namespace === 'session' && call.method === 'events') {
+          return {
+            records: [{ type: 'event', event: { type: 'user/message', seq: 2, time: 1700000001000, data: { text: 'next' } } }],
+            hasMore: false,
+            cursor: 2,
+          }
+        }
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const args = { request: { address: { kind: 'session', sessionId: 'session-a' }, throughSeq: 2 } }
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'page', args }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, true)
+      assert.equal(body.value.cursor, 2)
+      assert.deepEqual(parts.calls.map((c) => `${c.namespace}/${c.method}`), ['session/page', 'session/events'])
+    } finally { await server.stop() }
+  }
+
+  // 3. Business error passes through without fallback
+  {
+    const biz = new Error('session not found')
+    biz.code = 'session/not-found'
+    const parts = makeParts('invoke-events-bizerr', {
+      invokeImpl: () => { throw biz },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const args = { request: { address: { kind: 'session', sessionId: 'session-a' } } }
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'events', args }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, false)
+      assert.equal(body.error.code, 'session/not-found')
+      assert.equal(parts.calls.length, 1, 'no fallback on business error')
+    } finally { await server.stop() }
+  }
+})
+
+test('invoke: forgePanel/requestWorktree and removed worktree RPCs translate across 0.3 and 0.4 hosts without dropping params', async () => {
+  const argsInvalid = new Error('arguments do not match descriptor')
+  argsInvalid.code = 'gateway/arguments-invalid'
+  const missing = new Error('no active Remote method exports this endpoint')
+  missing.code = 'gateway/invocation-unavailable'
+
+  // 1. 0.3 client (sessionId, from, name) -> 0.4 host: routes to worktreeUi/requestWorktree with exact args
+  {
+    const parts = makeParts('invoke-wt-03-to-04', {
+      invokeImpl: (call) => {
+        if (call.namespace === 'forgePanel' && call.method === 'requestWorktree') throw argsInvalid
+        if (call.namespace === 'worktreeUi' && call.method === 'requestWorktree') return { ok: true }
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const args = { sessionId: 'session-a', from: 'refs/heads/main', name: 'feat-x' }
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'forgePanel', method: 'requestWorktree', args }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, true)
+      assert.deepEqual(parts.calls.map((c) => [`${c.namespace}/${c.method}`, c.args]), [
+        ['forgePanel/requestWorktree', args],
+        ['worktreeUi/requestWorktree', args],
+      ])
+    } finally { await server.stop() }
+  }
+
+  // 2. 0.3 client (from, name) -> 0.4 host with worktreeUi unavailable: refuses rather than dropping params
+  {
+    const parts = makeParts('invoke-wt-03-to-04-missing', {
+      invokeImpl: (call) => {
+        if (call.namespace === 'forgePanel' && call.method === 'requestWorktree') throw argsInvalid
+        if (call.namespace === 'worktreeUi' && call.method === 'requestWorktree') throw missing
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const args = { sessionId: 'session-a', from: 'refs/heads/main', name: 'feat-x' }
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'forgePanel', method: 'requestWorktree', args }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, false)
+      assert.equal(body.error.code, 'gateway/arguments-invalid')
+      assert.deepEqual(parts.calls.map((c) => `${c.namespace}/${c.method}`), ['forgePanel/requestWorktree', 'worktreeUi/requestWorktree'])
+    } finally { await server.stop() }
+  }
+
+  // 3. 0.3 client (from, name) -> worktreeUi error code remaps to forgePanel/*
+  {
+    const branchExists = new Error('branch already exists')
+    branchExists.code = 'worktreeUi/branch-exists'
+    const parts = makeParts('invoke-wt-err-remap', {
+      invokeImpl: (call) => {
+        if (call.namespace === 'forgePanel' && call.method === 'requestWorktree') throw argsInvalid
+        if (call.namespace === 'worktreeUi' && call.method === 'requestWorktree') throw branchExists
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const args = { sessionId: 'session-a', from: 'refs/heads/main', name: 'feat-dup' }
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'forgePanel', method: 'requestWorktree', args }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, false)
+      assert.equal(body.error.code, 'forgePanel/branch-exists')
+    } finally { await server.stop() }
+  }
+
+  // 4a. 0.4 client ({ sessionId }) -> 0.3 strict host: dual-null succeeds on first call
+  {
+    const parts = makeParts('invoke-wt-04-to-03-strict', {
+      invokeImpl: (call) => {
+        if (call.namespace === 'forgePanel' && call.method === 'requestWorktree') {
+          if (!('from' in call.args) || !('name' in call.args)) throw argsInvalid
+          return { mode: '0.3-strict' }
+        }
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'forgePanel', method: 'requestWorktree', args: { sessionId: 'session-a' } }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, true)
+      assert.equal(parts.calls.length, 1)
+      assert.deepEqual(parts.calls[0].args, { sessionId: 'session-a', from: null, name: null })
+    } finally { await server.stop() }
+  }
+
+  // 4b. 0.4 client ({ sessionId }) -> 0.3 SRC host (omitted args would throw TypeError/internal): dual-null succeeds on first call
+  {
+    const parts = makeParts('invoke-wt-04-to-03-src', {
+      invokeImpl: (call) => {
+        if (call.namespace === 'forgePanel' && call.method === 'requestWorktree') {
+          if (call.args.from === undefined || call.args.name === undefined) {
+            throw new TypeError("Cannot read properties of undefined (reading 'length')")
+          }
+          return { mode: '0.3-src' }
+        }
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'forgePanel', method: 'requestWorktree', args: { sessionId: 'session-a' } }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, true)
+      assert.equal(parts.calls.length, 1)
+      assert.deepEqual(parts.calls[0].args, { sessionId: 'session-a', from: null, name: null })
+    } finally { await server.stop() }
+  }
+
+  // 4c. 0.4 client ({ sessionId }) -> 0.4 strict host: dual-null rejected with gateway/arguments-invalid, falls back to { sessionId }
+  {
+    const parts = makeParts('invoke-wt-04-to-04-strict', {
+      invokeImpl: (call) => {
+        if (call.namespace === 'forgePanel' && call.method === 'requestWorktree') {
+          if ('from' in call.args || 'name' in call.args) throw argsInvalid
+          return { mode: '0.4-strict' }
+        }
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'forgePanel', method: 'requestWorktree', args: { sessionId: 'session-a' } }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, true)
+      assert.equal(parts.calls.length, 2)
+      assert.deepEqual(parts.calls[0].args, { sessionId: 'session-a', from: null, name: null })
+      assert.deepEqual(parts.calls[1].args, { sessionId: 'session-a' })
+    } finally { await server.stop() }
+  }
+
+  // 4d. 0.4 client ({ sessionId }) -> internal error must NEVER replay the write
+  {
+    const internalErr = new Error('boom')
+    internalErr.code = 'internal'
+    const parts = makeParts('invoke-wt-04-no-replay-internal', {
+      invokeImpl: () => { throw internalErr },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'forgePanel', method: 'requestWorktree', args: { sessionId: 'session-a' } }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, false)
+      assert.equal(parts.calls.length, 1, 'internal error must never replay requestWorktree')
+    } finally { await server.stop() }
+  }
+
+  // 5. Removed 0.4 forgePanel/* worktree RPCs fall back to worktreeUi/* on endpoint-missing
+  for (const [method, args] of [
+    ['worktreeCleanup', { sessionId: 'session-a', revision: null }],
+    ['worktreeBases', { sessionId: 'session-a', query: '' }],
+    ['cancelWorktree', { sessionId: 'session-a' }],
+    ['stopCreation', { sessionId: 'session-a' }],
+    ['retryWorktree', { sessionId: 'session-a', fetch: true }],
+    ['continueInProject', { sessionId: 'session-a' }],
+  ]) {
+    const parts = makeParts(`invoke-wt-sib-${method}`, {
+      invokeImpl: (call) => {
+        if (call.namespace === 'forgePanel' && call.method === method) throw missing
+        if (call.namespace === 'worktreeUi' && call.method === method) return { via: 'worktreeUi', method }
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'forgePanel', method, args }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, true)
+      assert.deepEqual(body.value, { via: 'worktreeUi', method })
+      assert.deepEqual(parts.calls.map((c) => `${c.namespace}/${c.method}`), [`forgePanel/${method}`, `worktreeUi/${method}`])
+    } finally { await server.stop() }
+  }
+
+  // 6. R3: session/control syncProjections on share emits one batched frame preserving both sessionWorktree and authoritative null forgeWorktree
+  {
+    const wt = {
+      path: '/srv/wt/feat',
+      branch: 'feat',
+      from: 'refs/heads/main',
+      baseCommit: 'abcdef1234',
+      repositoryRoot: '/srv/repo',
+    }
+    const parts = makeParts('control-sync-batched-wt', {
+      stream: (call) => (async function* () {
+        yield { type: 'baseline', value: { projections: {} } }
+        await new Promise((resolve) => {
+          if (call.signal?.aborted) resolve()
+          else call.signal?.addEventListener('abort', resolve, { once: true })
+        })
+      })(),
+      invokeImpl: (call) => {
+        if (call.namespace === 'session' && call.method === 'projections') {
+          return { asOfSeq: 7, values: { sessionWorktree: wt, forgeWorktree: null } }
+        }
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    const server = await startServer(parts.handler)
+    const ac = new AbortController()
+    try {
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/stream', {
+        method: 'POST',
+        headers: { ...AUTH, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ namespace: 'session', method: 'control', args: {} }),
+        signal: ac.signal,
+      })
+      assert.equal(res.status, 200)
+      const reader = res.body.getReader()
+      const dec = new TextDecoder()
+      let buf = ''
+      const readLine = async () => {
+        while (!buf.includes('\n')) {
+          const { value, done } = await reader.read()
+          if (done) return undefined
+          buf += dec.decode(value, { stream: true })
+        }
+        const idx = buf.indexOf('\n')
+        const line = buf.slice(0, idx)
+        buf = buf.slice(idx + 1)
+        return JSON.parse(line)
+      }
+      const first = await readLine()
+      assert.equal(first.frame.type, 'baseline')
+      parts.store.share('session-a')
+      const synced = await readLine()
+      assert.equal(synced.type, 'frame')
+      assert.deepEqual(synced.frame, {
+        type: 'projection',
+        sessionId: 'session-a',
+        seq: 7,
+        changes: [
+          { key: 'sessionWorktree', val: wt },
+          { key: 'forgeWorktree', val: null },
+        ],
+      })
+    } finally {
+      ac.abort()
+      await server.stop()
+    }
+  }
+})
+
 test('invoke: request.sessionId methods forward through the same gate', async () => {
   const parts = makeParts('invoke-sessionid')
   parts.store.share('session-a')

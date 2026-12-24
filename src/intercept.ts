@@ -91,6 +91,7 @@ import { INVOKE_BINARY_RESULT_METHODS, extractResultAttachments, restoreInvokeBi
 import {
   createSessionHistoryCache,
   normalizeSessionAddress,
+  type PageCacheKeyParams,
   type SessionAddressInput,
   type SessionHistoryCache,
   type SessionHistoryCacheOptions,
@@ -159,12 +160,14 @@ export type SessionField =
 export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField[]>> = {
   'session/follow': ['request.address'],
   'session/page': ['request.address'],
+  'session/events': ['request.address'],
   'session/projections': ['request.sessionId'],
   'session/prompt': ['request.sessionId'],
   'session/cancel': ['request.sessionId'],
   'session/rename': ['request.sessionId'],
   'session/selectModel': ['request.sessionId'],
   'session/updateQueue': ['request.sessionId'],
+  'session/resumeQueue': ['request.sessionId'],
   'session/attachment': ['request.sessionId'],
   'session/create': ['request.workspaceId'],
   'session/fork': ['request.sessionId'],
@@ -196,6 +199,7 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'commands/execute': ['agentId'],
   'agentPresets/select': ['agentId'],
   'agentPresets/composed': ['agentId'],
+  'agentPresets/label': ['agentId'],
   'sessionReferenceResolver/candidates': ['agentId'],
   'sessionFeedback/record': ['request.sessionId'],
   // file tree and previews (T41a) — the top-level workspaceFileScopeId IS the
@@ -298,6 +302,16 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'forgePanel/merge': ['sessionId'],
   'forgePanel/setAutoMerge': ['sessionId'],
   'forgePanel/changeRequestStates': [],
+  'worktreeUi/follow': ['sessionId'],
+  'worktreeUi/revisit': ['sessionId'],
+  'worktreeUi/worktreeCleanup': ['sessionId'],
+  'worktreeUi/worktreeBases': ['sessionId'],
+  'worktreeUi/requestWorktree': ['sessionId'],
+  'worktreeUi/cancelWorktree': ['sessionId'],
+  'worktreeUi/stopCreation': ['sessionId'],
+  'worktreeUi/retryWorktree': ['sessionId'],
+  'worktreeUi/restoreWorktree': ['sessionId'],
+  'worktreeUi/continueInProject': ['sessionId'],
   'sessionStatus/mark': ['sessionId'],
   'sessionStatus/follow': [],
   'environmentOption/state': ['sessionId'],
@@ -389,6 +403,7 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   'session/modelCatalog',
   'models/catalog',
   'session/page',
+  'session/events',
   'session/projections',
   'session/attachment',
   'skills/list',
@@ -439,12 +454,18 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   'forgePanel/reviewerCandidates',
   'forgePanel/revisit',
   'forgePanel/changesLens',
+  'forgePanel/worktreeCleanup',
   'forgePanel/changeRequestStates',
+  'worktreeUi/follow',
+  'worktreeUi/revisit',
+  'worktreeUi/worktreeBases',
+  'worktreeUi/worktreeCleanup',
   'sessionStatus/follow',
   'session/search',
   'agentPresets/list',
   'agentPresets/read',
   'agentPresets/composed',
+  'agentPresets/label',
   'environmentOption/state',
   'environmentOption/listDirectories',
   'execHostOption/state',
@@ -558,6 +579,15 @@ export const SESSION_STREAM_HOLD_ENDPOINTS: ReadonlySet<string> = new Set([
   'job/follow',
   'session/control',
   'workspace/follow',
+])
+
+/**
+ * Streams whose consumer clears state on any stream end and only reopens on a
+ * local `connection/reset`. Reopen in place after a link outage so the same
+ * subscription keeps receiving fresh frames without a local transport reset.
+ */
+const SESSION_STREAM_REOPEN_ENDPOINTS: ReadonlySet<string> = new Set([
+  'worktreeUi/follow',
 ])
 
 const REMOTE_REOPEN_FIRST_MS = 1_000
@@ -1218,8 +1248,33 @@ function prepareSnapshotForYield(
   return { ...snap, assistantStream: { revision: 0 } }
 }
 
+const FORGE_WORKTREE_DEFAULTS: ReadonlyArray<readonly [string, unknown]> = [
+  ['editable', false],
+  ['blocker', null],
+  ['namePrefix', ''],
+  ['request', null],
+  ['created', null],
+  ['creation', null],
+  ['failure', null],
+  ['missing', null],
+  ['restoration', null],
+  ['waiting', null],
+]
+
 export function rewriteFrame(endpoint: string, frame: unknown, serverId: string, remoteDefault?: unknown): unknown {
   const virtualize = (id: string): string => toVirtual(serverId, id)
+  if (endpoint === 'forgePanel/follow') {
+    if (!isPlainObject(frame) || !isPlainObject(frame.worktree)) return frame
+    const wt = frame.worktree
+    let patched: Record<string, unknown> | undefined
+    for (const [key, fallback] of FORGE_WORKTREE_DEFAULTS) {
+      if (wt[key] === undefined) {
+        if (patched === undefined) patched = { ...wt }
+        patched[key] = fallback
+      }
+    }
+    return patched === undefined ? frame : { ...frame, worktree: patched }
+  }
   if (endpoint === 'session/follow') {
     if (!isPlainObject(frame) || frame.type !== 'snapshot' || !isPlainObject(frame.header)) return frame
     const header: Record<string, unknown> = { ...frame.header }
@@ -3996,6 +4051,57 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   const failures: InterceptFailureRecord[] = []
   const incompatible: IncompatibleCallRecord[] = []
   const closedSessions = new Map<string, ClosedSessionRecord['reason']>()
+  const sessionInvalidationEpoch = new Map<string, number>()
+  const serverInvalidationEpoch = new Map<string, number>()
+  const bumpSessionInvalidationEpoch = (serverId: string, sessionId: string): void => {
+    const key = `${serverId}\0${sessionId}`
+    sessionInvalidationEpoch.set(key, (sessionInvalidationEpoch.get(key) ?? 0) + 1)
+  }
+  const bumpServerInvalidationEpoch = (serverId: string): void => {
+    serverInvalidationEpoch.set(serverId, (serverInvalidationEpoch.get(serverId) ?? 0) + 1)
+  }
+  const mergeUniqueParts = (groups: ReadonlyArray<ReadonlyArray<VirtualParts>>): VirtualParts[] => {
+    const seen = new Set<string>()
+    const out: VirtualParts[] = []
+    for (const group of groups) {
+      for (const parts of group) {
+        const key = `${parts.serverId}\0${parts.id}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        out.push(parts)
+      }
+    }
+    return out
+  }
+  const sessionPartsOfAddress = (serverId: string, address: unknown): VirtualParts[] => {
+    const normalized = normalizeSessionAddress(address)
+    if (normalized === undefined) return []
+    const out: VirtualParts[] = [{ serverId, id: normalized.sessionId }]
+    if (normalized.parentSessionId !== undefined && normalized.parentSessionId !== normalized.sessionId) {
+      out.push({ serverId, id: normalized.parentSessionId })
+    }
+    return out
+  }
+  const isAnySessionClosed = (targets: ReadonlyArray<VirtualParts>): boolean =>
+    targets.some((parts) => closedSessions.has(toVirtual(parts.serverId, parts.id)))
+  const snapshotInvalidationEpochs = (
+    serverId: string,
+    targets: ReadonlyArray<VirtualParts>,
+  ): { serverId: string; serverEpoch: number; sessions: Array<{ key: string; epoch: number }> } => ({
+    serverId,
+    serverEpoch: serverInvalidationEpoch.get(serverId) ?? 0,
+    sessions: targets.map((parts) => {
+      const key = `${parts.serverId}\0${parts.id}`
+      return { key, epoch: sessionInvalidationEpoch.get(key) ?? 0 }
+    }),
+  })
+  const hasInvalidatedSince = (snapshot: {
+    serverId: string
+    serverEpoch: number
+    sessions: Array<{ key: string; epoch: number }>
+  }): boolean =>
+    (serverInvalidationEpoch.get(snapshot.serverId) ?? 0) !== snapshot.serverEpoch ||
+    snapshot.sessions.some((entry) => (sessionInvalidationEpoch.get(entry.key) ?? 0) !== entry.epoch)
   const closedClearWaiters = new Set<() => void>()
   // P55-2: the /api/file attribution state. `remoteSessionCwds` maps each
   // remote session's VIRTUAL id to its cwd as last seen (snapshot header,
@@ -4230,6 +4336,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     }
     catalogGenerations.set(oldServerId, (catalogGenerations.get(oldServerId) ?? 0) + 1)
     serverCatalogCaches.delete(oldServerId)
+    bumpServerInvalidationEpoch(oldServerId)
     historyCache?.deleteServer(oldServerId)
     prewarmScheduler?.onServerRemoved(oldServerId)
     for (const sink of [...eventRemovalSinks]) sink(oldServerId, [...drained])
@@ -4243,10 +4350,12 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           catalogGeneration += 1
           serverCatalogCache = undefined
           if (sid !== undefined) {
+            bumpServerInvalidationEpoch(sid)
             historyCache?.deleteServer(sid)
             prewarmScheduler?.onServerRemoved(sid)
           }
           if (lastSingleServerId !== undefined && lastSingleServerId !== sid) {
+            bumpServerInvalidationEpoch(lastSingleServerId)
             historyCache?.deleteServer(lastSingleServerId)
             prewarmScheduler?.onServerRemoved(lastSingleServerId)
           }
@@ -4314,6 +4423,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           if (state === 'unpaired' || state === 'revoked') {
             catalogGenerations.set(serverId, (catalogGenerations.get(serverId) ?? 0) + 1)
             serverCatalogCaches.delete(serverId)
+            bumpServerInvalidationEpoch(serverId)
             historyCache?.deleteServer(serverId)
             prewarmScheduler?.onServerRemoved(serverId)
             return
@@ -4359,6 +4469,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   }
   prewarmScheduler?.syncTargets()
   const registerClosed = (sessionId: string, reason: ClosedSessionRecord['reason']): void => {
+    const parts = fromVirtual(sessionId)
+    if (parts !== undefined) bumpSessionInvalidationEpoch(parts.serverId, parts.id)
     closedSessions.delete(sessionId)
     if (closedSessions.size >= MAX_CLOSED_SESSIONS) {
       const oldest = closedSessions.keys().next()
@@ -4526,6 +4638,89 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     })()
   }
 
+  const DEFAULT_PAGE_MAX_MESSAGES = 50
+  const PAGE_REQUEST_KEYS: ReadonlySet<string> = new Set([
+    'address',
+    'throughSeq',
+    'beforeSeq',
+    'maxMessages',
+    'turnWindow',
+  ])
+  const extractPageCacheRequest = (
+    endpoint: string,
+    clonedArgs: unknown,
+  ): { address: SessionAddressInput; params: PageCacheKeyParams } | undefined => {
+    if (historyCache === undefined || (endpoint !== 'session/page' && endpoint !== 'session/events')) {
+      return undefined
+    }
+    if (!isPlainObject(clonedArgs) || !isPlainObject(clonedArgs.request)) return undefined
+    const outerKeys = Reflect.ownKeys(clonedArgs)
+    if (outerKeys.length !== 1 || outerKeys[0] !== 'request') return undefined
+    const pageRequest = clonedArgs.request
+    for (const key of Reflect.ownKeys(pageRequest)) {
+      if (typeof key !== 'string' || !PAGE_REQUEST_KEYS.has(key)) return undefined
+    }
+    const pageBeforeSeq = pageRequest.beforeSeq
+    const pageThroughSeq = pageRequest.throughSeq
+    const pageAddress = pageRequest.address
+    if (
+      pageAddress === undefined ||
+      normalizeSessionAddress(pageAddress) === undefined ||
+      typeof pageBeforeSeq !== 'number' ||
+      !Number.isSafeInteger(pageBeforeSeq) ||
+      pageBeforeSeq < 0 ||
+      Object.is(pageBeforeSeq, -0) ||
+      typeof pageThroughSeq !== 'number' ||
+      !Number.isSafeInteger(pageThroughSeq) ||
+      pageThroughSeq < -1 ||
+      Object.is(pageThroughSeq, -0) ||
+      pageBeforeSeq > pageThroughSeq + 1
+    ) {
+      return undefined
+    }
+    const rawMaxMessages = pageRequest.maxMessages
+    if (rawMaxMessages !== undefined) {
+      if (typeof rawMaxMessages !== 'number' || !Number.isSafeInteger(rawMaxMessages) || rawMaxMessages <= 0) {
+        return undefined
+      }
+    }
+    const effectiveMaxMessages = rawMaxMessages ?? DEFAULT_PAGE_MAX_MESSAGES
+    const rawTurnWindow = pageRequest.turnWindow
+    let minMessages: number | undefined
+    let minTurns: number | undefined
+    if (rawTurnWindow !== undefined) {
+      if (!isPlainObject(rawTurnWindow)) return undefined
+      for (const key of Object.keys(rawTurnWindow)) {
+        if (key !== 'minMessages' && key !== 'minTurns') return undefined
+      }
+      const rawMinMessages = rawTurnWindow.minMessages
+      const rawMinTurns = rawTurnWindow.minTurns
+      if (
+        typeof rawMinMessages !== 'number' ||
+        !Number.isSafeInteger(rawMinMessages) ||
+        rawMinMessages <= 0 ||
+        rawMinMessages > effectiveMaxMessages ||
+        typeof rawMinTurns !== 'number' ||
+        !Number.isSafeInteger(rawMinTurns) ||
+        rawMinTurns <= 0
+      ) {
+        return undefined
+      }
+      minMessages = rawMinMessages
+      minTurns = rawMinTurns
+    }
+    return {
+      address: pageAddress as SessionAddressInput,
+      params: {
+        beforeSeq: pageBeforeSeq,
+        throughSeq: pageThroughSeq,
+        ...(rawMaxMessages !== undefined ? { maxMessages: rawMaxMessages } : {}),
+        ...(minMessages !== undefined ? { minMessages } : {}),
+        ...(minTurns !== undefined ? { minTurns } : {}),
+      },
+    }
+  }
+
   async function forwardInvoke(
     endpoint: string,
     args: unknown,
@@ -4533,7 +4728,43 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     signal: AbortSignal | undefined,
   ): Promise<DispatchEnvelope> {
     const verdict = validate(endpoint, virtuals)
-    if (!verdict.ok) return failEnvelope(endpoint, verdict.code, verdict.message)
+    if (!verdict.ok) {
+      if (
+        verdict.code === 'remote-offline' &&
+        (endpoint === 'session/page' || endpoint === 'session/events') &&
+        pool !== undefined &&
+        historyCache !== undefined &&
+        virtuals.length > 0 &&
+        transientOfflineServers.has(virtuals[0].serverId)
+      ) {
+        const offlineServerId = virtuals[0].serverId
+        const slash = endpoint.indexOf('/')
+        const namespace = slash === -1 ? endpoint : endpoint.slice(0, slash)
+        const method = slash === -1 ? '' : endpoint.slice(slash + 1)
+        try {
+          let offlineClone: unknown = structuredClone(args)
+          const fields = allClientFields(endpoint)
+          if (fields !== undefined) restoreRegisteredFields(fields, offlineClone)
+          const references = restoreSessionReferences(offlineClone, namespace, method, offlineServerId)
+          if (references.ok) {
+            offlineClone = references.args
+            const pageEntry = extractPageCacheRequest(endpoint, offlineClone)
+            if (pageEntry !== undefined) {
+              const targetIds = mergeUniqueParts([virtuals, sessionPartsOfAddress(offlineServerId, pageEntry.address)])
+              if (!isAnySessionClosed(targetIds)) {
+                const cachedPage = historyCache.getPage(offlineServerId, pageEntry.address, pageEntry.params)
+                if (cachedPage !== undefined) {
+                  return { ok: true, value: structuredClone(cachedPage) }
+                }
+              }
+            }
+          }
+        } catch {
+          // Fall through to remote-offline refusal when cached lookup cannot be parsed safely.
+        }
+      }
+      return failEnvelope(endpoint, verdict.code, verdict.message)
+    }
     if (isRemoteWrite(endpoint) && verdict.client.state !== 'online') {
       return failEnvelope(endpoint, 'remote-offline', copy().writeOffline)
     }
@@ -4542,6 +4773,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     const slash = endpoint.indexOf('/')
     const namespace = slash === -1 ? endpoint : endpoint.slice(0, slash)
     const method = slash === -1 ? '' : endpoint.slice(slash + 1)
+    let catchTargetIds: VirtualParts[] = virtuals
     try {
       let clone: unknown = structuredClone(args)
       const fields = allClientFields(endpoint)
@@ -4567,46 +4799,19 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (!references.ok) {
         return failEnvelope(endpoint, 'remote-unsupported', copy().referenceNotOnServer)
       }
-      const pageRequest = endpoint === 'session/page' && isPlainObject(clone) && isPlainObject(clone.request) ? clone.request : undefined
-      const pageBeforeSeq = pageRequest?.beforeSeq
-      const pageThroughSeq = pageRequest?.throughSeq
-      const pageTurnWindow = isPlainObject(pageRequest?.turnWindow) ? pageRequest.turnWindow : undefined
-      const pageAddress = pageRequest?.address
-      const pageCacheable =
-        historyCache !== undefined &&
-        pageRequest !== undefined &&
-        pageAddress !== undefined &&
-        typeof pageBeforeSeq === 'number' &&
-        Number.isSafeInteger(pageBeforeSeq) &&
-        pageBeforeSeq >= 0 &&
-        typeof pageThroughSeq === 'number' &&
-        Number.isSafeInteger(pageThroughSeq) &&
-        pageBeforeSeq <= pageThroughSeq + 1
-      const pageParams = pageCacheable
-        ? {
-            beforeSeq: pageBeforeSeq,
-            ...(typeof pageRequest.maxMessages === 'number' && Number.isSafeInteger(pageRequest.maxMessages)
-              ? { maxMessages: pageRequest.maxMessages }
-              : {}),
-            ...(pageTurnWindow !== undefined &&
-            typeof pageTurnWindow.minMessages === 'number' &&
-            Number.isSafeInteger(pageTurnWindow.minMessages)
-              ? { minMessages: pageTurnWindow.minMessages }
-              : {}),
-            ...(pageTurnWindow !== undefined &&
-            typeof pageTurnWindow.minTurns === 'number' &&
-            Number.isSafeInteger(pageTurnWindow.minTurns)
-              ? { minTurns: pageTurnWindow.minTurns }
-              : {}),
-          }
-        : undefined
-      if (pageCacheable && pageParams !== undefined) {
-        const cachedPage = historyCache.getPage(serverId, pageAddress as SessionAddressInput, pageParams)
+      const pageEntry = extractPageCacheRequest(endpoint, clone)
+      const targetIds =
+        pageEntry !== undefined
+          ? mergeUniqueParts([virtuals, sessionPartsOfAddress(serverId, pageEntry.address)])
+          : virtuals
+      catchTargetIds = targetIds
+      if (pageEntry !== undefined && !isAnySessionClosed(targetIds)) {
+        const cachedPage = historyCache!.getPage(serverId, pageEntry.address, pageEntry.params)
         if (cachedPage !== undefined) {
-          clearClosed(virtuals)
           return { ok: true, value: structuredClone(cachedPage) }
         }
       }
+      const epochSnapshot = snapshotInvalidationEpochs(serverId, targetIds)
       const leaveFg = enterForeground(serverId)
       let value: unknown
       try {
@@ -4614,7 +4819,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       } finally {
         leaveFg()
       }
-      clearClosed(virtuals)
+      const invalidatedDuringFlight = hasInvalidatedSince(epochSnapshot)
+      if (!invalidatedDuringFlight) {
+        clearClosed(targetIds)
+      }
       const restored = INVOKE_BINARY_RESULT_METHODS.has(endpoint) ? restoreInvokeBinary(value) : value
       if (INVOKE_BINARY_RESULT_METHODS.has(endpoint)) {
         const extracted = extractResultAttachments(restored)
@@ -4655,9 +4863,21 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         }
         return { ok: true, value: { ...restored, workspace: ws } }
       }
+      if (endpoint === 'agentPresets/label' && isPlainObject(restored) && typeof restored.id === 'string' && restored.id !== '') {
+        const displayName = serverDisplayNameOf(serverId) ?? serverId
+        const lang = resolveInterceptLang(options.lang)
+        return {
+          ok: true,
+          value: {
+            ...restored,
+            id: toVirtual(serverId, restored.id),
+            name: resolveRemotePresetName(restored.id, restored.name, displayName, lang),
+          },
+        }
+      }
       const rewrittenValue = rewriteResult(endpoint, restored, serverId, remoteDefaultOf(serverId))
-      if (pageCacheable && pageParams !== undefined) {
-        historyCache?.putPage(serverId, pageAddress as SessionAddressInput, pageParams, structuredClone(rewrittenValue))
+      if (pageEntry !== undefined && !invalidatedDuringFlight) {
+        historyCache?.putPage(serverId, pageEntry.address, pageEntry.params, structuredClone(rewrittenValue))
       }
       if ((endpoint === 'session/create' || endpoint === 'session/fork' || endpoint === 'sidechat/fork') && isPlainObject(rewrittenValue)) {
         rememberVirtualSessionId(rewrittenValue.sessionId)
@@ -4672,7 +4892,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     } catch (error) {
       const code = error instanceof RelayError ? error.code : 'internal'
       if (error instanceof RelayError && (code === 'unshared' || code === 'not-shared')) {
-        for (const parts of virtuals) historyCache?.deleteSessionFamily(parts.serverId, parts.id)
+        for (const parts of catchTargetIds) {
+          bumpSessionInvalidationEpoch(parts.serverId, parts.id)
+          historyCache?.deleteSessionFamily(parts.serverId, parts.id)
+        }
       }
       recordFailure(endpoint, code)
       const message = code === 'not-shared' ? copy().closed : messageOf(error)
@@ -4918,7 +5141,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     if (!(error instanceof RelayError) || !LINK_DOWN_CODES.has(code)) {
       throw new CodedStreamError(code, messageOf(error))
     }
-    if (!SESSION_STREAM_HOLD_ENDPOINTS.has(endpoint)) {
+    if (!SESSION_STREAM_HOLD_ENDPOINTS.has(endpoint) && !SESSION_STREAM_REOPEN_ENDPOINTS.has(endpoint)) {
       throw new CodedStreamError(code, messageOf(error))
     }
     let currentClient = client
@@ -4953,6 +5176,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   ): AsyncGenerator<unknown> {
     let client = initialClient
     let first = true
+    let reopened = false
     let current = upstream
     let leaveFg: (() => void) | undefined = enterForeground(serverId)
     let reopenDelayMs = REMOTE_REOPEN_FIRST_MS
@@ -4961,13 +5185,15 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       while (true) {
         try {
           for await (const frame of current) {
-            if (first) {
+            if (first || reopened) {
+              const wasFirst = first
               first = false
+              reopened = false
               reopenDelayMs = REMOTE_REOPEN_FIRST_MS
               leaveFg?.()
               leaveFg = undefined
               clearClosed(claimed)
-              if (endpoint === 'session/follow' && historyCache !== undefined && rawAddress !== undefined && isPlainObject(frame) && frame.type === 'snapshot') {
+              if (wasFirst && endpoint === 'session/follow' && historyCache !== undefined && rawAddress !== undefined && isPlainObject(frame) && frame.type === 'snapshot') {
                 historyCache.putSnapshot(serverId, rawAddress, frame, 'visited')
               }
             } else if (endpoint === 'session/follow' && historyCache !== undefined && rawAddress !== undefined && isPlainObject(frame) && frame.type === 'event') {
@@ -4986,9 +5212,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           const decision = await handleStreamError(endpoint, error, client, serverId, claimed, signal, first, reopenDelayMs)
           if (decision.action === 'hold-return') return
           if (callerAborted()) return
-          if (!first) return
+          if (!first && !SESSION_STREAM_REOPEN_ENDPOINTS.has(endpoint)) return
           client = decision.client
           reopenDelayMs = decision.nextDelayMs
+          reopened = true
           leaveFg = enterForeground(serverId)
           current = reopen(client)
         }

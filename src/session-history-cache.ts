@@ -95,6 +95,7 @@ export interface CachedSnapshotEntry {
 
 export interface PageCacheKeyParams {
   beforeSeq?: number
+  throughSeq?: number
   maxMessages?: number
   minMessages?: number
   minTurns?: number
@@ -293,6 +294,7 @@ function pageCompositeKey(serverId: string, addressKey: string, params: PageCach
     serverId,
     addressKey,
     params.beforeSeq ?? null,
+    params.throughSeq ?? null,
     params.maxMessages ?? null,
     params.minMessages ?? null,
     params.minTurns ?? null,

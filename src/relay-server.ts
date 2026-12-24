@@ -969,6 +969,34 @@ function errorEnvelopeOf(error: unknown): { ok: false; error: Record<string, unk
   return { ok: false, error: inner }
 }
 
+const FORGE_TO_WORKTREE_UI_METHODS: ReadonlySet<string> = new Set([
+  'worktreeCleanup',
+  'worktreeBases',
+  'cancelWorktree',
+  'stopCreation',
+  'retryWorktree',
+  'continueInProject',
+])
+
+function isArgumentsInvalidError(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false
+  const code = (error as { code?: unknown }).code
+  return code === 'gateway/arguments-invalid' || code === 'arguments-invalid'
+}
+
+function remapWorktreeErrorToForge(error: unknown): unknown {
+  if (error === null || typeof error !== 'object') return error
+  const code = (error as { code?: unknown }).code
+  if (typeof code !== 'string' || !code.startsWith('worktreeUi/')) return error
+  const mapped = new Error(error instanceof Error ? error.message : String(error)) as Error & {
+    code: string
+    details?: unknown
+  }
+  mapped.code = `forgePanel/${code.slice('worktreeUi/'.length)}`
+  if ('details' in error) mapped.details = (error as { details?: unknown }).details
+  return mapped
+}
+
 function errorOf(error: unknown): { code: string; message?: string; details?: Record<string, unknown> } {
   const code =
     error !== null && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
@@ -1523,9 +1551,10 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
           return
         }
-        // Dual-endpoint translation between `models/catalog` and
-        // `session/modelCatalog`: retry with the sibling endpoint only on
-        // missing-endpoint codes so business and permission errors pass through.
+        // Dual-endpoint translation between `models/catalog` ↔ `session/modelCatalog`
+        // and `session/events` ↔ `session/page` (0.4.0 removed `session/page`):
+        // retry with the sibling endpoint only on missing-endpoint codes so
+        // business and permission errors pass through.
         let value: unknown
         if ((namespace === 'models' && method === 'catalog') || (namespace === 'session' && method === 'modelCatalog')) {
           const alt = namespace === 'models' ? { namespace: 'session', method: 'modelCatalog' } : { namespace: 'models', method: 'catalog' }
@@ -1534,6 +1563,52 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           } catch (error) {
             if (!isEndpointMissingError(error)) throw error
             value = await gateway.invoke(withPeer({ ...alt, args, signal: hangUp.signal }, options.getPeer))
+          }
+        } else if (namespace === 'session' && (method === 'events' || method === 'page')) {
+          const alt = method === 'events' ? { namespace: 'session', method: 'page' } : { namespace: 'session', method: 'events' }
+          try {
+            value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+          } catch (error) {
+            if (!isEndpointMissingError(error)) throw error
+            value = await gateway.invoke(withPeer({ ...alt, args, signal: hangUp.signal }, options.getPeer))
+          }
+        } else if (namespace === 'forgePanel' && method === 'requestWorktree') {
+          const hasExplicitWorktreeArgs =
+            isPlainObject(args) &&
+            (Object.prototype.hasOwnProperty.call(args, 'from') ||
+              Object.prototype.hasOwnProperty.call(args, 'name'))
+          if (hasExplicitWorktreeArgs) {
+            try {
+              value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+            } catch (error) {
+              if (!isArgumentsInvalidError(error) && !isEndpointMissingError(error)) throw error
+              try {
+                value = await gateway.invoke(withPeer({ namespace: 'worktreeUi', method: 'requestWorktree', args, signal: hangUp.signal }, options.getPeer))
+              } catch (fallbackError) {
+                throw isEndpointMissingError(fallbackError) ? error : remapWorktreeErrorToForge(fallbackError)
+              }
+            }
+          } else {
+            // Try explicit null defaults first so 0.3 SRC hosts never receive
+            // undefined args; only fall back on strict schema rejection.
+            const expandedArgs = { ...(isPlainObject(args) ? args : {}), from: null, name: null }
+            try {
+              value = await gateway.invoke(withPeer({ namespace, method, args: expandedArgs, signal: hangUp.signal }, options.getPeer))
+            } catch (error) {
+              if (!isArgumentsInvalidError(error)) throw error
+              value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+            }
+          }
+        } else if (namespace === 'forgePanel' && FORGE_TO_WORKTREE_UI_METHODS.has(method)) {
+          try {
+            value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+          } catch (error) {
+            if (!isEndpointMissingError(error)) throw error
+            try {
+              value = await gateway.invoke(withPeer({ namespace: 'worktreeUi', method, args, signal: hangUp.signal }, options.getPeer))
+            } catch (fallbackError) {
+              throw isEndpointMissingError(fallbackError) ? error : remapWorktreeErrorToForge(fallbackError)
+            }
           }
         } else if (namespace === 'rewind' && method === 'rewind') {
           if (options.hasRewind?.() === false) {
@@ -2663,9 +2738,17 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             if (typeof result.asOfSeq !== 'number' || !Number.isSafeInteger(result.asOfSeq) || result.asOfSeq < 0) return
             const values = isPlainObject(result.values) ? result.values : {}
             const seq = result.asOfSeq
-            for (const key of Object.keys(values)) {
-              void writeLine({ type: 'frame', frame: controlProjectionFrame(sessionId, key, values[key], seq) })
-            }
+            const keys = Object.keys(values)
+            if (keys.length === 0) return
+            void writeLine({
+              type: 'frame',
+              frame: {
+                type: 'projection',
+                sessionId,
+                seq,
+                changes: keys.map((key) => ({ key, val: values[key] })),
+              },
+            })
           }
           unsubscribe = store.subscribe((event) => {
             if (event.type !== 'shared' || finished || clientGone) return

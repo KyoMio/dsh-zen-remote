@@ -494,13 +494,23 @@ test('stream: session/control filters foreign projections, then synthesizes them
       frame: { type: 'projection', sessionId: 'S-shared', seq: 6, changes: [{ key: 'title', val: 'yes2' }, { key: 'todos', val: [] }] },
     })
 
-    // Sharing S-secret fetches its current projections and emits one
-    // synthesized projection frame per key, seq = the reported asOfSeq.
+    // Sharing S-secret fetches its current projections and emits one batched
+    // synthesized projection frame with all native keys at seq = asOfSeq.
     parts.store.share('S-secret')
-    await waitFor(() => open.lines.length >= 5)
+    await waitFor(() => open.lines.length >= 4)
     assert.deepEqual(open.lines.slice(3), [
-      { type: 'frame', frame: { type: 'projection', sessionId: 'S-secret', key: 'title', value: 'fresh', seq: 9, changes: [{ key: 'title', val: 'fresh' }] } },
-      { type: 'frame', frame: { type: 'projection', sessionId: 'S-secret', key: 'permissions', value: { currentValue: 'default' }, seq: 9, changes: [{ key: 'permissions', val: { currentValue: 'default' } }] } },
+      {
+        type: 'frame',
+        frame: {
+          type: 'projection',
+          sessionId: 'S-secret',
+          seq: 9,
+          changes: [
+            { key: 'title', val: 'fresh' },
+            { key: 'permissions', val: { currentValue: 'default' } },
+          ],
+        },
+      },
     ])
 
     // Unshare synthesizes nothing: the workspace stream removes the session.

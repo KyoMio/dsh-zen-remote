@@ -17,6 +17,7 @@ const os = require('node:os')
 const path = require('node:path')
 
 const { installIntercept } = require('../lib/intercept.js')
+const { createSessionHistoryCache } = require('../lib/session-history-cache.js')
 const { createRelayClient, RelayError } = require('../lib/relay-client.js')
 const { createRelayHandler, loadServerId } = require('../lib/relay-server.js')
 const { createShareStore } = require('../lib/share-store.js')
@@ -1532,6 +1533,290 @@ test('peer transient offline -> online keeps session alive without api-session/r
   evLocalGate.push({ type: 'sentinel' })
   const trailing = await readUntil(evIter, (f) => f.type === 'sentinel')
   assert.equal(trailing.some((f) => f.event === 'api-session/removed'), false, 'transient offline must never emit api-session/removed')
+})
+
+test('R4: virtual-offline serves cached session/events and session/page while refusing closed sessions', async () => {
+  const relayA1 = createMultiRelay(SID_A)
+  const pagePayload = {
+    records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1700000000000, data: { text: 'cached' } } }],
+    hasMore: false,
+    cursor: 10,
+  }
+  relayA1.invokeValues['session/events'] = pagePayload
+  const pool = createFakePool([makeEntry(SID_A, 'NodeA', relayA1)])
+  const gateway = new FakeTypertGateway()
+  const historyCache = createSessionHistoryCache()
+  const handle = installIntercept({ raw: gateway, pool, historyCache })
+
+  const pageArgs = {
+    request: {
+      address: { kind: 'session', sessionId: VA('s-cache') },
+      beforeSeq: 5,
+      throughSeq: 10,
+      maxMessages: 20,
+    },
+  }
+  const onlineRes = await gateway.rpcBridge('session/events', { args: pageArgs }, undefined, gateway.operatorPeer())
+  assert.equal(onlineRes.ok, true)
+  assert.deepEqual(onlineRes.value, pagePayload)
+
+  // Peer enters virtual-offline (removed from pool, tracked as transient offline)
+  pool.remove(`entry-${SID_A}`)
+  handle.notePoolEvent({ transientOfflineServerId: SID_A })
+
+  const offlineEvents = await gateway.rpcBridge('session/events', { args: pageArgs }, undefined, gateway.operatorPeer())
+  assert.equal(offlineEvents.ok, true)
+  assert.deepEqual(offlineEvents.value, pagePayload)
+  const offlinePage = await gateway.rpcBridge('session/page', { args: pageArgs }, undefined, gateway.operatorPeer())
+  assert.equal(offlinePage.ok, true)
+  assert.deepEqual(offlinePage.value, pagePayload)
+
+  // Different uncached throughSeq still fails remote-offline
+  const uncachedRes = await gateway.rpcBridge(
+    'session/page',
+    { args: { request: { ...pageArgs.request, throughSeq: 15 } } },
+    undefined,
+    gateway.operatorPeer(),
+  )
+  assert.equal(uncachedRes.ok, false)
+  assert.equal(uncachedRes.error.code, 'remote-offline')
+
+  // Closing/revoking the session while online clears cache and blocks virtual-offline hit
+  const relayA2 = createMultiRelay(SID_A)
+  pool.add(makeEntry(SID_A, 'NodeA', relayA2))
+  handle.notePoolEvent()
+  relayA2.invokeThrow = new RelayError('not-shared', 'revoked', undefined, 'manual')
+  const revoked = await gateway.rpcBridge('session/rename', { args: { request: { sessionId: VA('s-cache'), title: 'x' } } }, undefined, gateway.operatorPeer())
+  assert.equal(revoked.ok, false)
+  assert.equal(revoked.error.code, 'not-shared')
+
+  pool.remove(`entry-${SID_A}`)
+  handle.notePoolEvent({ transientOfflineServerId: SID_A })
+  const afterRevokeOffline = await gateway.rpcBridge('session/events', { args: pageArgs }, undefined, gateway.operatorPeer())
+  assert.equal(afterRevokeOffline.ok, false)
+  assert.equal(afterRevokeOffline.error.code, 'remote-offline')
+  handle.uninstall()
+})
+
+test('T1: mixed parent/child subagent addresses enforce invalidation epochs and closedSessions across both sides', async () => {
+  for (const mode of ['parent-virtual', 'child-virtual']) {
+    const relayA = createMultiRelay(SID_A)
+    const pendingPages = []
+    relayA.invoke = (namespace, method) => {
+      if (namespace === 'session' && method === 'events') {
+        return new Promise((resolve) => { pendingPages.push({ resolve }) })
+      }
+      return Promise.resolve(undefined)
+    }
+    let failFollow
+    relayA.openStream = (_ns, _m, _args, signal) => ({
+      [Symbol.asyncIterator]() {
+        let sent = false
+        return {
+          next() {
+            if (!sent) {
+              sent = true
+              return Promise.resolve({
+                value: { type: 'snapshot', cursor: 1, records: [], hasMore: false, header: { id: mode === 'parent-virtual' ? 'child-1' : 'parent-1', cwd: '/srv' } },
+                done: false,
+              })
+            }
+            return new Promise((resolve, reject) => {
+              failFollow = reject
+              if (signal?.aborted) resolve({ value: undefined, done: true })
+              else signal?.addEventListener('abort', () => resolve({ value: undefined, done: true }), { once: true })
+            })
+          },
+        }
+      },
+    })
+    const pool = createFakePool([makeEntry(SID_A, 'NodeA', relayA)])
+    const gateway = new FakeTypertGateway()
+    const handle = installIntercept({ raw: gateway, pool })
+
+    const unvirtualizedVirtualId = mode === 'parent-virtual' ? VA('child-1') : VA('parent-1')
+    const ac = new AbortController()
+    const followDone = (async () => {
+      try {
+        for await (const _f of await gateway.wireTap(
+          'session/follow',
+          { args: { request: { address: { kind: 'session', sessionId: unvirtualizedVirtualId } } } },
+          undefined, undefined, ac.signal, { signal: ac.signal },
+        )) {}
+      } catch {}
+    })()
+
+    const mixedAddress = mode === 'parent-virtual'
+      ? { kind: 'subagent', parentSessionId: VA('parent-1'), childSessionId: 'child-1', mode: 'continuable' }
+      : { kind: 'subagent', parentSessionId: 'parent-1', childSessionId: VA('child-1'), mode: 'continuable' }
+    const mixedArgs = { request: { address: mixedAddress, beforeSeq: 5, throughSeq: 10, maxMessages: 20 } }
+    const inFlight = gateway.rpcBridge('session/events', { args: mixedArgs }, undefined, gateway.operatorPeer())
+    while (pendingPages.length < 1 || failFollow === undefined) await new Promise((r) => setTimeout(r, 5))
+
+    // Unshare the side that was sent raw (unvirtualized) in the subagent address
+    failFollow(new RelayError('unshared', 'gone', undefined, 'manual'))
+    while (handle.diagnostics().closedSessions.length === 0) await new Promise((r) => setTimeout(r, 5))
+
+    pendingPages[0].resolve({
+      records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1700000000000, data: { text: 'late' } } }],
+      hasMore: false,
+      cursor: 10,
+    })
+    await inFlight
+    assert.equal(handle.historyCacheStats().pageCount, 0, `${mode}: late page must not populate cache`)
+    assert.deepEqual(handle.diagnostics().closedSessions, [{ sessionId: unvirtualizedVirtualId, reason: 'manual' }])
+
+    // Even querying with both sides virtualized while virtual-offline must not return stale data or clear closedSessions
+    pool.remove(`entry-${SID_A}`)
+    handle.notePoolEvent({ transientOfflineServerId: SID_A })
+    const doubleVirtualArgs = {
+      request: {
+        address: { kind: 'subagent', parentSessionId: VA('parent-1'), childSessionId: VA('child-1'), mode: 'continuable' },
+        beforeSeq: 5, throughSeq: 10, maxMessages: 20,
+      },
+    }
+    const offlineHit = await gateway.rpcBridge('session/page', { args: doubleVirtualArgs }, undefined, gateway.operatorPeer())
+    assert.equal(offlineHit.ok, false)
+    assert.equal(offlineHit.error.code, 'remote-offline')
+    assert.deepEqual(handle.diagnostics().closedSessions, [{ sessionId: unvirtualizedVirtualId, reason: 'manual' }])
+
+    // P2-1 / P2-3: re-share and succeed with a new page (throughSeq=16) via mixed address;
+    // the raw-side closure must be cleared so repeat read hits cache (0 extra RPC) and virtual-offline serves cursor 16.
+    const relayA2 = createMultiRelay(SID_A)
+    let pageCalls = 0
+    relayA2.invoke = (namespace, method) => {
+      if (namespace === 'session' && method === 'events') {
+        pageCalls += 1
+        return Promise.resolve({
+          records: [{ type: 'event', event: { type: 'user/message', seq: 16, time: 1700000016000, data: { text: 'reshared' } } }],
+          hasMore: false,
+          cursor: 16,
+        })
+      }
+      return Promise.resolve(undefined)
+    }
+    pool.add(makeEntry(SID_A, 'NodeA', relayA2))
+    handle.notePoolEvent()
+    const freshMixedArgs = { request: { address: mixedAddress, beforeSeq: 5, throughSeq: 16, maxMessages: 20 } }
+    const freshRes = await gateway.rpcBridge('session/events', { args: freshMixedArgs }, undefined, gateway.operatorPeer())
+    assert.equal(freshRes.ok, true)
+    assert.equal(freshRes.value.cursor, 16)
+    assert.equal(pageCalls, 1)
+    assert.deepEqual(handle.diagnostics().closedSessions, [], `${mode}: successful fetch clears closure on raw side too`)
+
+    // Repeat read hits cache with zero extra RPC
+    const repeatRes = await gateway.rpcBridge('session/events', { args: freshMixedArgs }, undefined, gateway.operatorPeer())
+    assert.equal(repeatRes.ok, true)
+    assert.equal(repeatRes.value.cursor, 16)
+    assert.equal(pageCalls, 1, `${mode}: repeat read must hit cache after re-share`)
+
+    // virtual-offline serves cursor 16 cleanly
+    pool.remove(`entry-${SID_A}`)
+    handle.notePoolEvent({ transientOfflineServerId: SID_A })
+    const offlineFresh = await gateway.rpcBridge('session/page', { args: freshMixedArgs }, undefined, gateway.operatorPeer())
+    assert.equal(offlineFresh.ok, true)
+    assert.equal(offlineFresh.value.cursor, 16)
+
+    ac.abort()
+    await followDone
+    handle.uninstall()
+  }
+})
+
+test('T3: whole-server revoked invalidates in-flight session/events so it cannot repopulate cache for virtual-offline', async () => {
+  const relayA = createMultiRelay(SID_A)
+  const pendingPages = []
+  relayA.invoke = (namespace, method) => {
+    if (namespace === 'session' && method === 'events') {
+      return new Promise((resolve) => { pendingPages.push({ resolve }) })
+    }
+    return Promise.resolve(undefined)
+  }
+  const pool = createFakePool([makeEntry(SID_A, 'NodeA', relayA)])
+  const gateway = new FakeTypertGateway()
+  const handle = installIntercept({ raw: gateway, pool })
+
+  const pageArgs = { request: { address: { kind: 'session', sessionId: VA('s-rev') }, beforeSeq: 5, throughSeq: 10, maxMessages: 20 } }
+  const inFlight = gateway.rpcBridge('session/events', { args: pageArgs }, undefined, gateway.operatorPeer())
+  while (pendingPages.length < 1) await new Promise((r) => setTimeout(r, 5))
+
+  relayA.transition('revoked')
+  pendingPages[0].resolve({
+    records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1700000000000, data: { text: 'stale-srv' } } }],
+    hasMore: false,
+    cursor: 10,
+  })
+  await inFlight
+  assert.equal(handle.historyCacheStats().pageCount, 0, 'revoked server must drop late in-flight page')
+
+  pool.remove(`entry-${SID_A}`)
+  handle.notePoolEvent({ transientOfflineServerId: SID_A })
+  const offlineRes = await gateway.rpcBridge('session/page', { args: pageArgs }, undefined, gateway.operatorPeer())
+  assert.equal(offlineRes.ok, false)
+  assert.equal(offlineRes.error.code, 'remote-offline')
+  handle.uninstall()
+})
+
+test('T5: virtual-offline rejects invalid maxMessages and turnWindow params instead of hitting default cached page', async () => {
+  const relayA = createMultiRelay(SID_A)
+  const pagePayload = {
+    records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1700000000000, data: { text: 'default' } } }],
+    hasMore: false,
+    cursor: 10,
+  }
+  relayA.invokeValues['session/events'] = pagePayload
+  const pool = createFakePool([makeEntry(SID_A, 'NodeA', relayA)])
+  const gateway = new FakeTypertGateway()
+  const handle = installIntercept({ raw: gateway, pool })
+
+  const defaultArgs = { request: { address: { kind: 'session', sessionId: VA('s-val') }, beforeSeq: 5, throughSeq: 10 } }
+  const onlineRes = await gateway.rpcBridge('session/events', { args: defaultArgs }, undefined, gateway.operatorPeer())
+  assert.equal(onlineRes.ok, true)
+
+  // Warm a valid turnWindow cache entry so extra-key rejection is proven non-vacuously
+  const validTurnWindowArgs = {
+    request: { ...defaultArgs.request, turnWindow: { minMessages: 5, minTurns: 1 } },
+  }
+  const twOnlineRes = await gateway.rpcBridge('session/events', { args: validTurnWindowArgs }, undefined, gateway.operatorPeer())
+  assert.equal(twOnlineRes.ok, true)
+
+  // Outer invalid arg alongside `request` must miss warm cache while online (P2-2)
+  const callsBeforeOuter = relayA.invokes.filter((i) => i.namespace === 'session' && (i.method === 'events' || i.method === 'page')).length
+  const outerInvalidOnline = await gateway.rpcBridge(
+    'session/events',
+    { args: { request: defaultArgs.request, maxMessages: 1.5 } },
+    undefined,
+    gateway.operatorPeer(),
+  )
+  assert.equal(outerInvalidOnline.ok, true) // fake relay echoes staged pagePayload; verify RPC actually went out
+  const callsAfterOuter = relayA.invokes.filter((i) => i.namespace === 'session' && (i.method === 'events' || i.method === 'page')).length
+  assert.equal(callsAfterOuter, callsBeforeOuter + 1, 'outer unknown key must bypass warm cache')
+
+  pool.remove(`entry-${SID_A}`)
+  handle.notePoolEvent({ transientOfflineServerId: SID_A })
+
+  // Valid default args and valid turnWindow still hit cache
+  const validOffline = await gateway.rpcBridge('session/page', { args: defaultArgs }, undefined, gateway.operatorPeer())
+  assert.equal(validOffline.ok, true)
+  const validTwOffline = await gateway.rpcBridge('session/page', { args: validTurnWindowArgs }, undefined, gateway.operatorPeer())
+  assert.equal(validTwOffline.ok, true)
+
+  // Invalid window parameters and unknown keys (inner or outer) must never fall back to cached pages
+  for (const badArgs of [
+    { request: { ...defaultArgs.request, maxMessages: 1.5 } },
+    { request: { ...defaultArgs.request, maxMessages: '50' } },
+    { request: { ...defaultArgs.request, maxMessages: 0 } },
+    { request: { ...defaultArgs.request, turnWindow: {} } },
+    { request: { ...defaultArgs.request, turnWindow: { minMessages: 51, minTurns: 1 } } },
+    { request: { ...defaultArgs.request, turnWindow: { minMessages: 5, minTurns: 1, extra: 1 } } },
+    { request: { ...defaultArgs.request, unknownField: true } },
+    { request: defaultArgs.request, maxMessages: 1.5 },
+  ]) {
+    const res = await gateway.rpcBridge('session/page', { args: badArgs }, undefined, gateway.operatorPeer())
+    assert.equal(res.ok, false, JSON.stringify(badArgs))
+    assert.equal(res.error.code, 'remote-offline', JSON.stringify(badArgs))
+  }
+  handle.uninstall()
 })
 
 test('peer transient offline -> permanent removedServerId emits api-session/removed and bumps workspaceEpochs', async (t) => {
