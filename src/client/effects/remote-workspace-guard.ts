@@ -83,14 +83,28 @@ function isElementInDocument(el: Element): boolean {
   return false
 }
 
-function isElementHidden(el: Element): boolean {
+function isElementStrictlyHidden(el: Element): boolean {
   if (el.hasAttribute('hidden')) return true
-  if (el.getAttribute('aria-hidden') === 'true') return true
   const style = (el as { style?: { display?: string; visibility?: string } }).style
   if (style?.display === 'none' || style?.visibility === 'hidden') return true
   const styleAttr = el.getAttribute('style')
   if (typeof styleAttr === 'string' && /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i.test(styleAttr)) {
     return true
+  }
+  return false
+}
+
+function isElementHidden(el: Element, ignoreAriaHidden = false): boolean {
+  if (isElementStrictlyHidden(el)) return true
+  if (!ignoreAriaHidden && el.getAttribute('aria-hidden') === 'true') return true
+  return false
+}
+
+function hasVisibleSubmenuPanel(): boolean {
+  for (const panel of document.querySelectorAll(SUBMENU_PANEL_SELECTOR)) {
+    if (!isElementStrictlyHidden(panel) && panel.getAttribute('aria-hidden') !== 'true') {
+      return true
+    }
   }
   return false
 }
@@ -138,6 +152,7 @@ export function installRemoteWorkspaceGuard(
     let guardedMenu: Element | undefined
     let guardedMenuExplicit = false
     let guardedMenuRetained = false
+    let cancelPendingOnClose = false
     const annotatedItems = new Map<Element, string | null>()
     let observer: MutationObserver | undefined
     let listenersAttached = false
@@ -206,6 +221,7 @@ export function installRemoteWorkspaceGuard(
       guardedMenu = undefined
       guardedMenuExplicit = false
       guardedMenuRetained = false
+      cancelPendingOnClose = false
       clearMenuAnnotations()
     }
 
@@ -227,6 +243,7 @@ export function installRemoteWorkspaceGuard(
 
     const findExplicitControlledMenu = (menus: Element[], controlledIds: string[]): Element | undefined => {
       if (controlledIds.length === 0) return undefined
+      let currentMatch: Element | undefined
       let fallbackMatch: Element | undefined
       for (const menu of menus) {
         const menuId = menu.getAttribute('id')
@@ -234,12 +251,14 @@ export function installRemoteWorkspaceGuard(
           if (!knownMenusBeforeTrigger.has(menu)) {
             return menu
           }
-          if (menu !== guardedMenu || fallbackMatch === undefined) {
+          if (menu === guardedMenu) {
+            currentMatch = menu
+          } else if (fallbackMatch === undefined) {
             fallbackMatch = menu
           }
         }
       }
-      return fallbackMatch
+      return currentMatch ?? fallbackMatch
     }
 
     const resolveGuardedMenu = (): Element | undefined => {
@@ -247,10 +266,11 @@ export function installRemoteWorkspaceGuard(
         if (guardedMenu !== undefined) clearGuardState()
         return undefined
       }
+      const submenuOpen = hasVisibleSubmenuPanel()
       const menus = Array.from(document.querySelectorAll(CONTEXT_MENU_SELECTOR))
-        .filter((menu) => !isElementHidden(menu))
+        .filter((menu) => !isElementHidden(menu, submenuOpen))
       const controlledIds = readControlledIds()
-      if (controlledIds.length > 0) {
+      if (controlledIds.length > 0 && !cancelPendingOnClose) {
         const explicitMatch = findExplicitControlledMenu(menus, controlledIds)
         if (explicitMatch !== undefined) {
           if (explicitMatch !== guardedMenu) {
@@ -263,8 +283,17 @@ export function installRemoteWorkspaceGuard(
           return guardedMenu
         }
       }
+      if (cancelPendingOnClose) {
+        if (guardedMenu !== undefined && isElementInDocument(guardedMenu) && !isElementHidden(guardedMenu, submenuOpen)) {
+          return guardedMenu
+        }
+        if (guardedMenu !== undefined) {
+          clearGuardState()
+        }
+        return undefined
+      }
       if (guardedMenu !== undefined && !guardedMenuRetained) {
-        if (isElementInDocument(guardedMenu) && !isElementHidden(guardedMenu)) return guardedMenu
+        if (isElementInDocument(guardedMenu) && !isElementHidden(guardedMenu, submenuOpen)) return guardedMenu
         if (controlledIds.length > 0 && !guardedMenuExplicit) {
           guardedMenu = undefined
           guardedMenuExplicit = false
@@ -278,7 +307,7 @@ export function installRemoteWorkspaceGuard(
       if (newMenus.length > 0) {
         if (pendingTreeItem !== undefined) {
           for (const nested of Array.from(pendingTreeItem.querySelectorAll(CONTEXT_MENU_SELECTOR))) {
-            if (!isElementHidden(nested) && !knownMenusBeforeTrigger.has(nested)) {
+            if (!isElementHidden(nested, submenuOpen) && !knownMenusBeforeTrigger.has(nested)) {
               guardedMenu = nested
               guardedMenuExplicit = false
               guardedMenuRetained = false
@@ -292,7 +321,13 @@ export function installRemoteWorkspaceGuard(
         return guardedMenu
       }
       if (guardedMenu !== undefined) {
-        if (isElementInDocument(guardedMenu) && !isElementHidden(guardedMenu)) return guardedMenu
+        if (isElementInDocument(guardedMenu) && !isElementHidden(guardedMenu, submenuOpen)) return guardedMenu
+        if (controlledIds.length > 0 && guardedMenuRetained) {
+          guardedMenu = undefined
+          guardedMenuExplicit = false
+          guardedMenuRetained = false
+          return undefined
+        }
         clearGuardState()
         return undefined
       }
@@ -337,6 +372,7 @@ export function installRemoteWorkspaceGuard(
     }
 
     const armRemoteWorkspace = (wsId: string, triggerEl: Element, treeItem: Element): void => {
+      cancelPendingOnClose = false
       if (pendingRemoteWorkspaceId === wsId) {
         if (guardedMenu === undefined) {
           pendingTriggerEl = triggerEl
@@ -344,7 +380,7 @@ export function installRemoteWorkspaceGuard(
           syncMenus()
           return
         }
-        if (isElementInDocument(guardedMenu) && !isElementHidden(guardedMenu)) {
+        if (isElementInDocument(guardedMenu) && !isElementHidden(guardedMenu, hasVisibleSubmenuPanel())) {
           pendingTriggerEl = triggerEl
           pendingTreeItem = treeItem
           knownMenusBeforeTrigger = new Set(document.querySelectorAll(CONTEXT_MENU_SELECTOR))
@@ -386,12 +422,14 @@ export function installRemoteWorkspaceGuard(
     }
 
     const isInsideGuardedMenuOrSubmenu = (el: Element): boolean => {
-      if (guardedMenu === undefined || !isElementInDocument(guardedMenu) || isElementHidden(guardedMenu)) return false
+      if (guardedMenu === undefined || !isElementInDocument(guardedMenu) || isElementHidden(guardedMenu, hasVisibleSubmenuPanel())) {
+        return false
+      }
       return isDescendantOf(el, guardedMenu) || isInsideGuardedSubmenu(el, guardedMenu)
     }
 
-    const updateTargetFromEvent = (event: Event, allowArm: boolean): void => {
-      syncMenus()
+    const updateTargetFromEvent = (event: Event, allowArm: boolean, sync = true): void => {
+      if (sync) syncMenus()
       const targetEl = elementOf(event.target)
       if (targetEl === null) return
       if (isInsideGuardedMenuOrSubmenu(targetEl)) return
@@ -458,19 +496,25 @@ export function installRemoteWorkspaceGuard(
         return
       }
       if (targetEl !== null && isInsideGuardedMenuOrSubmenu(targetEl)) return
-      updateTargetFromEvent(event, true)
+      updateTargetFromEvent(event, true, false)
     }
 
     const onKeyDown = (event: KeyboardEvent): void => {
       syncMenus()
       if (event.key === 'Escape') {
         if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+        if (!hasVisibleSubmenuPanel()) {
+          cancelPendingOnClose = true
+        }
         const escapedMenu = guardedMenu
         const escapedWsId = pendingRemoteWorkspaceId
         queueMicrotask(() => {
           if (disposed || !active) return
           if (escapedMenu !== undefined) {
-            if (guardedMenu === escapedMenu && (!isElementInDocument(escapedMenu) || isElementHidden(escapedMenu))) {
+            if (
+              guardedMenu === escapedMenu
+              && (!isElementInDocument(escapedMenu) || isElementHidden(escapedMenu, hasVisibleSubmenuPanel()))
+            ) {
               clearGuardState()
             }
           } else if (guardedMenu === undefined && escapedWsId !== undefined && pendingRemoteWorkspaceId === escapedWsId) {
@@ -486,19 +530,24 @@ export function installRemoteWorkspaceGuard(
           return
         }
         if (targetEl !== null && isInsideGuardedMenuOrSubmenu(targetEl)) return
-        updateTargetFromEvent(event, true)
+        updateTargetFromEvent(event, true, false)
         return
       }
-      updateTargetFromEvent(event, false)
+      updateTargetFromEvent(event, false, false)
     }
 
     const onFocusIn = (event: Event): void => {
-      syncMenus()
       updateTargetFromEvent(event, false)
     }
 
     const isRelevantMutation = (records: readonly MutationRecord[]): boolean => {
-      if (mutationTouchesSelector(records, `${CONTEXT_MENU_SELECTOR}, ${MENU_ITEM_SELECTOR}`, { checkAncestors: true })) {
+      if (
+        mutationTouchesSelector(
+          records,
+          `${CONTEXT_MENU_SELECTOR}, ${MENU_ITEM_SELECTOR}, ${SUBMENU_PANEL_SELECTOR}`,
+          { checkAncestors: true },
+        )
+      ) {
         return true
       }
       for (const record of records) {
