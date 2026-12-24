@@ -7041,6 +7041,7 @@ test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 
         this.label = label
         this.readyState = 'connecting'
         this.closedCount = 0
+        this.bufferedAmount = 0
       }
       send() {}
       close() {
@@ -7129,6 +7130,14 @@ test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 
             return options.onSignalFetch(signalCalls, init)
           }
           return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's' + signalCalls, answerSdp: 'v=0\r\nans', answerType: 'answer', candidates: [] }) }
+        }
+        if (typeof options.onOtherFetch === 'function') {
+          return options.onOtherFetch(url, init, {
+            dispatchAuthLost: () => {
+              pwaObj.authLost = true
+              for (const fn of winListeners.get('dsh-pwa:auth-lost') || []) fn({ type: 'dsh-pwa:auth-lost' })
+            },
+          })
         }
         return { ok: true, status: 200, json: async () => ({}) }
       },
@@ -7616,6 +7625,68 @@ test('direct-client.js: stops and cleans up on authLost, dsh-pwa:auth-lost, and 
     assert.equal(client.pwa.connectionState?.reason, 'auth-lost', 'outer dc-error fallback must not overwrite auth-lost')
     assert.equal(client.stateEvents.at(-1).reason, 'auth-lost', 'last connection-state event must remain auth-lost')
     assert.equal(client.stats().iceRestarts, 0, 'no ICE restart should be scheduled after synchronous auth-lost')
+    assert.equal(client.timeouts.size, 0)
+    await client.triggerAllRecoveryEvents()
+  }
+
+  // 13. fallbackToRoadB() snapshots and clears pendingHttp before invoking fallback callbacks so synchronous auth-lost re-entry fires a non-idempotent POST fallback only once.
+  {
+    let postFallbackCalls = 0
+    const client = await bootAuthClient({
+      onOtherFetch: (url, init, controls) => {
+        if (String(url).includes('/api/submit') && init?.method === 'POST') {
+          postFallbackCalls += 1
+          controls.dispatchAuthLost()
+          return Promise.resolve({ ok: false, status: 401, json: async () => ({ ok: false }) })
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({}) })
+      },
+    })
+    assert.equal(client.stats().mode, 'direct')
+    // Force DC backpressure so the non-idempotent POST sits in pendingHttp with firstFrameSent === false.
+    client.peers[0].dc.bufferedAmount = 1024 * 1024
+    const postPromise = client.window.fetch('https://pwa.test/api/submit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ op: 'once' }),
+    })
+    await client.flush()
+    assert.equal(postFallbackCalls, 0, 'POST should be queued in pendingHttp under DC backpressure before fallback')
+
+    client.peers[0].dc.onerror()
+    const res = await postPromise
+    assert.equal(res.status, 401)
+    assert.equal(postFallbackCalls, 1, 'non-idempotent POST fallback must fire only once on synchronous auth-lost re-entry')
+    assert.equal(client.peers[0].closedCount, 1)
+    assert.equal(client.peers[0].dc.closedCount, 1)
+    assert.equal(client.pwa.connectionState?.reason, 'auth-lost', 'outer dc-error fallback must not overwrite auth-lost after POST fallback re-entry')
+    assert.equal(client.stateEvents.at(-1).reason, 'auth-lost')
+    assert.equal(client.stats().iceRestarts, 0)
+    assert.equal(client.timeouts.size, 0)
+    await client.triggerAllRecoveryEvents()
+  }
+
+  // 14. fallbackToRoadB() uses local authLost flag so even if window.__DSH_PWA__.authLost is already true on entry before the local dsh-pwa:auth-lost listener runs, outer dc-error cannot overwrite 'auth-lost'.
+  {
+    const client = await bootAuthClient()
+    assert.equal(client.stats().mode, 'direct')
+    const ws = new client.window.WebSocket('wss://pwa.test/api/ws')
+    let wsCloseTriggeredAuthLost = false
+    ws.onclose = () => {
+      wsCloseTriggeredAuthLost = true
+      client.dispatchAuthLost()
+    }
+
+    // Simulate window.__DSH_PWA__.authLost being set to true before direct-client.js's local dsh-pwa:auth-lost listener runs.
+    client.pwa.authLost = true
+    client.peers[0].dc.onerror()
+    assert.equal(wsCloseTriggeredAuthLost, true)
+    assert.equal(client.peers[0].closedCount, 1)
+    assert.equal(client.peers[0].dc.closedCount, 1)
+    assert.equal(client.stats().mode, 'road-b')
+    assert.equal(client.pwa.connectionState?.reason, 'auth-lost', 'outer dc-error must not overwrite auth-lost when pwa.authLost was already true on entry')
+    assert.equal(client.stateEvents.at(-1).reason, 'auth-lost', 'last connection-state event must remain auth-lost')
+    assert.equal(client.stats().iceRestarts, 0)
     assert.equal(client.timeouts.size, 0)
     await client.triggerAllRecoveryEvents()
   }

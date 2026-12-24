@@ -530,7 +530,7 @@
   }
 
   function fallbackToRoadB(reason, shouldRestart, immediateRestart) {
-    var wasAuthLost = isAuthLost()
+    var wasLocalAuthLost = authLost
     connectToken += 1
     clearIceTimers()
     if (resumeProbeTimer) { clearTimeout(resumeProbeTimer); resumeProbeTimer = null }
@@ -560,19 +560,22 @@
     var peer = pc
     dc = null
     pc = null
-    pendingHttp.forEach(function (entry) {
+    var httpList = []
+    pendingHttp.forEach(function (entry) { httpList.push(entry) })
+    pendingHttp.clear()
+    for (var hi = 0; hi < httpList.length; hi += 1) {
+      var entry = httpList[hi]
       if (typeof entry.cleanup === 'function') {
         try { entry.cleanup() } catch (e0) {}
       }
       if (entry.started) {
         try { entry.controller && entry.controller.error(new Error('direct-fallback:' + reason)) } catch (e) {}
       } else if (entry.nonIdempotent && entry.firstFrameSent) {
-        entry.reject(new Error('direct-fallback-non-idempotent:' + reason))
+        try { entry.reject(new Error('direct-fallback-non-idempotent:' + reason)) } catch (e) {}
       } else {
-        entry.fallback()
+        try { entry.fallback() } catch (e) {}
       }
-    })
-    pendingHttp.clear()
+    }
     var wsList = []
     pendingWs.forEach(function (ws) { wsList.push(ws) })
     pendingWs.clear()
@@ -581,7 +584,7 @@
     }
     try { if (channel) channel.close() } catch (e) {}
     try { if (peer) peer.close() } catch (e) {}
-    if (!wasAuthLost && isAuthLost()) {
+    if (!wasLocalAuthLost && isAuthLost()) {
       if (!authLost) stopForAuthLost('auth-lost')
     } else {
       emitConnectionState('road-b', reason)
