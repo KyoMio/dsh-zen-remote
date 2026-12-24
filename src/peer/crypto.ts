@@ -262,7 +262,7 @@ export function verifyJoinKeyProof(params: {
   nodeId: string
   proofHex: string
 }): boolean {
-  if (typeof params.joinKey !== 'string') return false
+  if (typeof params.joinKey !== 'string' || params.joinKey.length === 0) return false
   if (typeof params.proofHex !== 'string' || params.proofHex.length !== 64 || !LOWER_HEX.test(params.proofHex.toLowerCase())) return false
   try {
     const actual = createHmac('sha256', Buffer.from(params.joinKey, 'utf8')).update(joinKeyProofMessage(params)).digest()
