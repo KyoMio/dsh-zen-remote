@@ -375,7 +375,15 @@ export function createRemoteWorkspaceApi(fetchImpl: typeof fetch = fetch): Remot
       ...(signal !== undefined ? { signal } : {}),
     }
     const res = await fetchImpl(serverEndpoint(serverId, action), init)
-    const body = await res.json().catch(() => undefined)
+    let body: unknown
+    try {
+      body = await res.json()
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) {
+        throw err
+      }
+      body = undefined
+    }
     return { status: res.status, ok: res.ok, body }
   }
 

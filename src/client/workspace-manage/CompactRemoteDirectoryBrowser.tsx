@@ -85,6 +85,7 @@ export function CompactRemoteDirectoryBrowser({
       (err: unknown) => {
         if (seq !== seqRef.current || controller?.signal.aborted) return
         setSelectedPath(null)
+        setMkdirOpen(false)
         setError(readRpcErrorMessage(err))
         setLoading(false)
       },
@@ -137,6 +138,7 @@ export function CompactRemoteDirectoryBrowser({
   const canCreateFolder = createDirectory !== undefined
     && !locked
     && !loading
+    && error === null
     && listing !== null
     && listing.path !== ''
 

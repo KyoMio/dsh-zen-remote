@@ -1693,6 +1693,10 @@ test('MF-08: CompactRemoteDirectoryBrowser handles nav failure, showHidden unche
   assert.equal(openAfterFail.props.disabled, true)
   openAfterFail.props.onClick()
   assert.equal(opened.length, 1)
+  const newFolderAfterFail = findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'New folder')[0]
+  assert.equal(newFolderAfterFail.props.disabled, true, 'navigation failure must also disable New folder')
+  assert.equal(findNodes(tree, (n) => n.type === 'form' && n.props.className === 'zr-dir-mkdir').length, 0)
+  assert.equal(mkdirCalls, 0)
 
   // 3. Loading guard disables New folder and blocks mkdir submission
   const slowLoad = createDeferred()
@@ -1813,6 +1817,46 @@ test('MF-11 & MF-12: fsList/fsMkdir wrap network errors with rpcError while pres
   await assert.rejects(
     () => abortedSignalApi.fsList('a1b2c3d4', {}, ac.signal),
     (err) => err === nonAbortAfterSignal,
+  )
+
+  const bodyAbortErr = Object.assign(new Error('Body read aborted'), { name: 'AbortError' })
+  const bodyAbortApi = wsManage.createRemoteWorkspaceApi(async () => ({
+    status: 200,
+    ok: true,
+    async json() { throw bodyAbortErr },
+  }))
+  await assert.rejects(
+    () => bodyAbortApi.fsList('a1b2c3d4'),
+    (err) => err === bodyAbortErr,
+  )
+  await assert.rejects(
+    () => bodyAbortApi.fsMkdir('a1b2c3d4', { path: '/tmp', name: 'sub' }),
+    (err) => err === bodyAbortErr,
+  )
+
+  const bodyNetErr = new TypeError('body stream terminated')
+  const bodyNetApi = wsManage.createRemoteWorkspaceApi(async () => ({
+    status: 200,
+    ok: true,
+    async json() { throw bodyNetErr },
+  }))
+  await assert.rejects(
+    () => bodyNetApi.fsList('a1b2c3d4'),
+    (err) => err.rpcError?.code === 'network-error' && err.rpcError?.message === 'body stream terminated',
+  )
+  await assert.rejects(
+    () => bodyNetApi.fsMkdir('a1b2c3d4', { path: '/tmp', name: 'sub' }),
+    (err) => err.rpcError?.code === 'network-error' && err.rpcError?.message === 'body stream terminated',
+  )
+
+  const malformedJsonApi = wsManage.createRemoteWorkspaceApi(async () => ({
+    status: 502,
+    ok: false,
+    async json() { throw new SyntaxError('Unexpected token <') },
+  }))
+  await assert.rejects(
+    () => malformedJsonApi.fsList('a1b2c3d4'),
+    (err) => err.rpcError?.code === 'http-502',
   )
 
   assert.equal(locales.zh['wsManage.createExistingNotice'], '该目录已存在对应工作区，无需重复创建。')
