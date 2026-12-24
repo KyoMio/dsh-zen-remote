@@ -198,7 +198,12 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
         })
       : undefined;
     let boundListenPort: number | null = config.port > 0 ? config.port : null;
-    const cachedStore = createCachedGatewayStore(store);
+    const cachedStore = createCachedGatewayStore(
+      store,
+      config.memberRouteCacheTtlMs !== undefined
+        ? { memberPositiveTtlMs: config.memberRouteCacheTtlMs }
+        : undefined,
+    );
     const loadPwaState = () =>
       computePwaTunnelState({
         store: cachedStore,

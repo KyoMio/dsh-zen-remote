@@ -48,6 +48,7 @@ import {
 } from './pwa-tunnel/routes.js';
 import type { SelfHostedPwaTunnel } from './pwa-tunnel/tunnel-proxy.js';
 import { ApiError } from './http/auth.js';
+import { PgStore } from './store/pg-store.js';
 import { StoreError } from './store/types.js';
 import type { ExtendedSystemSettings, GatewayStore, PwaMemberLookup } from './store/types.js';
 
@@ -56,7 +57,8 @@ export type { GatewayTlsBridge } from './tls/dual-protocol-server.js';
 const SETTINGS_CACHE_TTL_MS = 2000;
 const MEMBER_ROUTE_POSITIVE_TTL_MS = 3000;
 const MEMBER_ROUTE_NEGATIVE_TTL_MS = 1500;
-const MEMBER_ROUTE_CACHE_MAX_ENTRIES = 1024;
+const MEMBER_ROUTE_POSITIVE_MAX_ENTRIES = 1024;
+const MEMBER_ROUTE_NEGATIVE_MAX_ENTRIES = 1024;
 
 const SETTINGS_MUTATOR_METHODS = [
   'updateExtendedSettings',
@@ -116,15 +118,42 @@ function attachMethodInvalidators(
 
 export interface CachedGatewayStoreOptions {
   settingsTtlMs?: number;
+  /**
+   * Positive member-route cache TTL in ms. In-process write invalidation only clears the local
+   * process cache, so when backed by a potentially multi-process `PgStore` this defaults to `0`
+   * (disabled) to prevent stale cross-replica misrouting on subdomain reassignment. Set explicitly
+   * (e.g. via `ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS`) only for single-process deployments or when
+   * a bounded staleness window is acceptable.
+   */
   memberPositiveTtlMs?: number;
   memberNegativeTtlMs?: number;
+  /** Max entries for the positive member-route LRU cache (defaults to `memberMaxEntries` or 1024). */
+  memberPositiveMaxEntries?: number;
+  /** Max entries for the negative (`null`) member-route LRU cache (defaults to `memberMaxEntries` or 1024). */
+  memberNegativeMaxEntries?: number;
+  /** Shared fallback max entries for both positive and negative member-route caches. */
   memberMaxEntries?: number;
+  /**
+   * Whether the backing store may be shared across multiple gateway processes.
+   * Defaults to `store instanceof PgStore`.
+   */
+  multiProcessStore?: boolean;
   now?: () => number;
 }
 
-interface MemberRouteCacheEntry {
-  value: PwaMemberLookup | null;
+interface PositiveMemberRouteCacheEntry {
+  value: PwaMemberLookup;
   expiresAt: number;
+}
+
+function setBoundedLruEntry<V>(cache: Map<string, V>, maxEntries: number, key: string, entry: V): void {
+  cache.delete(key);
+  while (cache.size >= maxEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+  cache.set(key, entry);
 }
 
 function defineCachedMethod<K extends keyof GatewayStore>(
@@ -148,10 +177,15 @@ export function createCachedGatewayStore(
     return store;
   }
 
+  const isMultiProcessStore = options.multiProcessStore ?? (store instanceof PgStore);
   const settingsTtlMs = options.settingsTtlMs ?? SETTINGS_CACHE_TTL_MS;
-  const memberPositiveTtlMs = options.memberPositiveTtlMs ?? MEMBER_ROUTE_POSITIVE_TTL_MS;
+  const memberPositiveTtlMs =
+    options.memberPositiveTtlMs ?? (isMultiProcessStore ? 0 : MEMBER_ROUTE_POSITIVE_TTL_MS);
   const memberNegativeTtlMs = options.memberNegativeTtlMs ?? MEMBER_ROUTE_NEGATIVE_TTL_MS;
-  const memberMaxEntries = options.memberMaxEntries ?? MEMBER_ROUTE_CACHE_MAX_ENTRIES;
+  const memberPositiveMaxEntries =
+    options.memberPositiveMaxEntries ?? options.memberMaxEntries ?? MEMBER_ROUTE_POSITIVE_MAX_ENTRIES;
+  const memberNegativeMaxEntries =
+    options.memberNegativeMaxEntries ?? options.memberMaxEntries ?? MEMBER_ROUTE_NEGATIVE_MAX_ENTRIES;
   const nowFn = options.now ?? Date.now;
 
   let cachedSettings: ExtendedSystemSettings | null = null;
@@ -167,11 +201,13 @@ export function createCachedGatewayStore(
   attachMethodInvalidators(store, storeSettingsInvalidators, SETTINGS_MUTATOR_METHODS, invalidateSettingsCache);
 
   let memberEpoch = 0;
-  const memberCache = new Map<string, MemberRouteCacheEntry>();
+  const positiveMemberCache = new Map<string, PositiveMemberRouteCacheEntry>();
+  const negativeMemberCache = new Map<string, number>();
   const memberInFlight = new Map<string, Promise<PwaMemberLookup | null>>();
   const invalidateMemberRouteCache = (): void => {
     memberEpoch += 1;
-    memberCache.clear();
+    positiveMemberCache.clear();
+    negativeMemberCache.clear();
     memberInFlight.clear();
   };
   attachMethodInvalidators(store, storeMemberRouteInvalidators, MEMBER_ROUTE_MUTATOR_METHODS, invalidateMemberRouteCache);
@@ -200,18 +236,18 @@ export function createCachedGatewayStore(
   };
 
   const setMemberCacheEntry = (cacheKey: string, value: PwaMemberLookup | null): void => {
-    const ttlMs = value !== null ? memberPositiveTtlMs : memberNegativeTtlMs;
-    if (memberMaxEntries <= 0 || ttlMs <= 0) return;
-    memberCache.delete(cacheKey);
-    while (memberCache.size >= memberMaxEntries) {
-      const oldestKey = memberCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      memberCache.delete(oldestKey);
+    if (value !== null) {
+      negativeMemberCache.delete(cacheKey);
+      if (memberPositiveMaxEntries <= 0 || memberPositiveTtlMs <= 0) return;
+      setBoundedLruEntry(positiveMemberCache, memberPositiveMaxEntries, cacheKey, {
+        value,
+        expiresAt: nowFn() + memberPositiveTtlMs,
+      });
+      return;
     }
-    memberCache.set(cacheKey, {
-      value,
-      expiresAt: nowFn() + ttlMs,
-    });
+    positiveMemberCache.delete(cacheKey);
+    if (memberNegativeMaxEntries <= 0 || memberNegativeTtlMs <= 0) return;
+    setBoundedLruEntry(negativeMemberCache, memberNegativeMaxEntries, cacheKey, nowFn() + memberNegativeTtlMs);
   };
 
   const lookupMemberCached = (
@@ -222,14 +258,25 @@ export function createCachedGatewayStore(
     const normalized = rawKey.trim().toLowerCase();
     const cacheKey = `${prefix}${normalized}`;
     const now = nowFn();
-    const cached = memberCache.get(cacheKey);
-    if (cached !== undefined) {
-      if (now < cached.expiresAt) {
-        memberCache.delete(cacheKey);
-        memberCache.set(cacheKey, cached);
-        return Promise.resolve(cached.value);
+
+    const positiveHit = positiveMemberCache.get(cacheKey);
+    if (positiveHit !== undefined) {
+      if (now < positiveHit.expiresAt) {
+        positiveMemberCache.delete(cacheKey);
+        positiveMemberCache.set(cacheKey, positiveHit);
+        return Promise.resolve(positiveHit.value);
       }
-      memberCache.delete(cacheKey);
+      positiveMemberCache.delete(cacheKey);
+    }
+
+    const negativeExpiresAt = negativeMemberCache.get(cacheKey);
+    if (negativeExpiresAt !== undefined) {
+      if (now < negativeExpiresAt) {
+        negativeMemberCache.delete(cacheKey);
+        negativeMemberCache.set(cacheKey, negativeExpiresAt);
+        return Promise.resolve(null);
+      }
+      negativeMemberCache.delete(cacheKey);
     }
 
     const existing = memberInFlight.get(cacheKey);

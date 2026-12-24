@@ -3232,20 +3232,26 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
     assert.equal(await cached.findMemberByPwaLabel('missing-1'), null);
     assert.equal(labelCalls, 2);
 
-    // LRU eviction under maxEntries=3: cache currently holds [route:0011..., label:missing-1]
-    assert.equal(await cached.findMemberByPwaLabel('missing-2'), null); // [route:0011..., missing-1, missing-2]
-    assert.equal(labelCalls, 3);
-    // Touch route:0011... so missing-1 becomes least recently used
-    assert.equal((await cached.findMemberByHostedRouteId('0011223344556677'))?.nodeId, 'node1');
-    assert.equal(routeCalls, 1);
-    // Insert missing-3 -> evicts missing-1, retains route:0011..., missing-2, missing-3
-    assert.equal(await cached.findMemberByPwaLabel('missing-3'), null);
+    // Independent LRU eviction under memberMaxEntries=3 (positive and negative maps are isolated):
+    // Negative cache currently holds [label:missing-1]
+    assert.equal(await cached.findMemberByPwaLabel('missing-2'), null); // [missing-1, missing-2]
+    assert.equal(await cached.findMemberByPwaLabel('missing-3'), null); // [missing-1, missing-2, missing-3]
     assert.equal(labelCalls, 4);
-    assert.equal(await cached.findMemberByPwaLabel('missing-2'), null);
-    assert.equal(await cached.findMemberByPwaLabel('missing-3'), null);
-    assert.equal(labelCalls, 4, 'most recent entries stay cached');
+    // Touch missing-1 so missing-2 becomes least recently used in the negative cache
     assert.equal(await cached.findMemberByPwaLabel('missing-1'), null);
-    assert.equal(labelCalls, 5, 'least recently used entry was evicted');
+    assert.equal(labelCalls, 4);
+    // Insert missing-4 -> evicts missing-2, retains missing-3, missing-1, missing-4
+    assert.equal(await cached.findMemberByPwaLabel('missing-4'), null);
+    assert.equal(labelCalls, 5);
+    assert.equal(await cached.findMemberByPwaLabel('missing-1'), null);
+    assert.equal(await cached.findMemberByPwaLabel('missing-3'), null);
+    assert.equal(await cached.findMemberByPwaLabel('missing-4'), null);
+    assert.equal(labelCalls, 5, 'most recent negative entries stay cached');
+    assert.equal(await cached.findMemberByPwaLabel('missing-2'), null);
+    assert.equal(labelCalls, 6, 'least recently used negative entry was evicted');
+    // Active positive route was never evicted by negative churn
+    assert.equal((await cached.findMemberByHostedRouteId('0011223344556677'))?.nodeId, 'node1');
+    assert.equal(routeCalls, 1, 'negative churn must not evict positive route cache');
 
     // Single-flight coalescing on concurrent cold misses
     const pA = cached.findMemberByHostedRouteId('DEADBEEFDEADBEEF');
@@ -3524,6 +3530,151 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
     } finally {
       await gw.close();
       fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('createCachedGatewayStore: flood of distinct unknown subdomains leaves cached active positive routes intact', async () => {
+    let nowMs = 50_000;
+    const positiveRoutes = new Map([
+      ['0011223344556677', { networkId: 'net1', nodeId: 'node1', status: 'authorized', name: 'Auto-1', pwaSubdomain: null }],
+      ['8899aabbccddeeff', { networkId: 'net1', nodeId: 'node2', status: 'authorized', name: 'Auto-2', pwaSubdomain: null }],
+    ]);
+    const positiveLabels = new Map([
+      ['studio', { networkId: 'net1', nodeId: 'node3', status: 'authorized', name: 'Studio', pwaSubdomain: 'studio' }],
+      ['office', { networkId: 'net1', nodeId: 'node4', status: 'authorized', name: 'Office', pwaSubdomain: 'office' }],
+    ]);
+    let routeCalls = 0;
+    let labelCalls = 0;
+
+    const rawStore = {
+      async findMemberByHostedRouteId(routeId) {
+        routeCalls += 1;
+        return positiveRoutes.get(routeId) ?? null;
+      },
+      async findMemberByPwaLabel(label) {
+        labelCalls += 1;
+        return positiveLabels.get(label) ?? null;
+      },
+    };
+
+    // Default capacity (1024 positive / 1024 negative): warm all active routes, then flood 1,200 distinct random labels
+    const cached = createCachedGatewayStore(rawStore, { now: () => nowMs });
+    assert.equal((await cached.findMemberByHostedRouteId('0011223344556677'))?.nodeId, 'node1');
+    assert.equal((await cached.findMemberByHostedRouteId('8899aabbccddeeff'))?.nodeId, 'node2');
+    assert.equal((await cached.findMemberByPwaLabel('studio'))?.nodeId, 'node3');
+    assert.equal((await cached.findMemberByPwaLabel('office'))?.nodeId, 'node4');
+    assert.equal(routeCalls, 2);
+    assert.equal(labelCalls, 2);
+
+    const floodCount = 1200;
+    for (let i = 0; i < floodCount; i += 1) {
+      assert.equal(await cached.findMemberByPwaLabel(`rand-attacker-${i}`), null);
+    }
+    assert.equal(labelCalls, 2 + floodCount);
+
+    // Every previously cached positive route & custom subdomain must still hit the positive cache (0 extra DB queries)
+    assert.equal((await cached.findMemberByHostedRouteId('0011223344556677'))?.nodeId, 'node1');
+    assert.equal((await cached.findMemberByHostedRouteId('8899aabbccddeeff'))?.nodeId, 'node2');
+    assert.equal((await cached.findMemberByPwaLabel('studio'))?.nodeId, 'node3');
+    assert.equal((await cached.findMemberByPwaLabel('office'))?.nodeId, 'node4');
+    assert.equal(routeCalls, 2, 'unknown subdomain flood must not evict positive auto-route entries');
+    assert.equal(labelCalls, 2 + floodCount, 'unknown subdomain flood must not evict positive custom-subdomain entries');
+
+    // Recent negative entries within the 1,024 negative cap remain cached while the oldest negative entry was evicted
+    assert.equal(await cached.findMemberByPwaLabel(`rand-attacker-${floodCount - 1}`), null);
+    assert.equal(labelCalls, 2 + floodCount, 'most recent negative entry stays cached');
+    assert.equal(await cached.findMemberByPwaLabel('rand-attacker-0'), null);
+    assert.equal(labelCalls, 2 + floodCount + 1, 'oldest negative entry was evicted under negative cap');
+  });
+
+  test('createCachedGatewayStore: PgStore disables positive member-route caching by default and supports explicit TTL opt-in', async () => {
+    let nowMs = 100_000;
+    let activeOwner = {
+      network_id: 'net1',
+      node_id: 'device-a',
+      status: 'authorized',
+      name: 'Device A',
+      pwa_subdomain: 'studio',
+    };
+    let queryCount = 0;
+    let holdQuery = false;
+    let releaseQuery = null;
+
+    const pgStore = new PgStore(async (sql, params) => {
+      queryCount += 1;
+      if (holdQuery) {
+        await new Promise((resolve) => {
+          releaseQuery = resolve;
+        });
+      }
+      if (sql.includes('WHERE pwa_subdomain = $1') && params?.[0] === 'studio') {
+        return { rows: [activeOwner], rowCount: 1 };
+      }
+      if (sql.includes('WHERE hosted_route_id = $1') && params?.[0] === '0011223344556677') {
+        return { rows: [activeOwner], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+
+    // Default PgStore wrapping: positive member-route caching is disabled so cross-replica reassignment is visible immediately
+    const cachedPg = createCachedGatewayStore(pgStore, { now: () => nowMs });
+    const first = await cachedPg.findMemberByPwaLabel('studio');
+    assert.equal(first?.nodeId, 'device-a');
+    assert.equal(queryCount, 1);
+
+    // Another replica reassigns `studio` from Device A to Device B without firing local mutators
+    activeOwner = {
+      network_id: 'net1',
+      node_id: 'device-b',
+      status: 'authorized',
+      name: 'Device B',
+      pwa_subdomain: 'studio',
+    };
+    const second = await cachedPg.findMemberByPwaLabel('studio');
+    assert.equal(second?.nodeId, 'device-b', 'PgStore must not serve stale positive route across replicas by default');
+    assert.equal(queryCount, 2);
+
+    // Positive hosted_route_id lookups are also uncached by default on PgStore
+    assert.equal((await cachedPg.findMemberByHostedRouteId('0011223344556677'))?.nodeId, 'device-b');
+    assert.equal((await cachedPg.findMemberByHostedRouteId('0011223344556677'))?.nodeId, 'device-b');
+    assert.equal(queryCount, 4);
+
+    // Negative lookups on PgStore are still cached (cannot misroute across devices)
+    assert.equal(await cachedPg.findMemberByPwaLabel('unknown-host'), null);
+    assert.equal(await cachedPg.findMemberByPwaLabel('unknown-host'), null);
+    assert.equal(queryCount, 5, 'PgStore still negative-caches unknown subdomains');
+
+    // Concurrent positive misses on PgStore still coalesce via single-flight
+    holdQuery = true;
+    const sf1 = cachedPg.findMemberByPwaLabel('studio');
+    const sf2 = cachedPg.findMemberByPwaLabel('studio');
+    assert.equal(queryCount, 6, 'concurrent PgStore lookups must still single-flight coalesce');
+    releaseQuery();
+    holdQuery = false;
+    const [r1, r2] = await Promise.all([sf1, sf2]);
+    assert.equal(r1?.nodeId, 'device-b');
+    assert.equal(r2?.nodeId, 'device-b');
+
+    // Explicit opt-in TTL enables bounded positive caching on PgStore (e.g., single-process or short-TTL deployment)
+    const optedInPg = createCachedGatewayStore(pgStore, { memberPositiveTtlMs: 500, now: () => nowMs });
+    const optCountBefore = queryCount;
+    assert.equal((await optedInPg.findMemberByPwaLabel('studio'))?.nodeId, 'device-b');
+    assert.equal((await optedInPg.findMemberByPwaLabel('studio'))?.nodeId, 'device-b');
+    assert.equal(queryCount, optCountBefore + 1, 'explicit memberPositiveTtlMs enables positive caching on PgStore');
+    nowMs += 500;
+    assert.equal((await optedInPg.findMemberByPwaLabel('studio'))?.nodeId, 'device-b');
+    assert.equal(queryCount, optCountBefore + 2, 'opted-in PgStore positive cache expires after configured TTL');
+
+    // Config env parsing for ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS
+    assert.equal(resolveGatewayConfig({}).memberRouteCacheTtlMs, undefined);
+    assert.equal(resolveGatewayConfig({ ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS: '0' }).memberRouteCacheTtlMs, 0);
+    assert.equal(resolveGatewayConfig({ ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS: '500' }).memberRouteCacheTtlMs, 500);
+    assert.equal(resolveGatewayConfig({ ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS: '60000' }).memberRouteCacheTtlMs, 60_000);
+    for (const bad of ['-1', '60001', 'abc', '1.5']) {
+      assert.throws(
+        () => resolveGatewayConfig({ ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS: bad }),
+        /ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS/,
+      );
     }
   });
 });
