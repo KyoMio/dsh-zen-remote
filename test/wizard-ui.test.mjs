@@ -7565,3 +7565,455 @@ test('MF-05 & MF-09: Host setup step hydrates file-sourced allowRemoteWorkspaceM
 
   host.dispose()
 })
+
+test('R2-02: token 404 fallback validates remoteWorkspaceRoots and normal save maps workspace root error cleanly', async (t) => {
+  const savedOps = []
+  let tokenPostCount = 0
+  const snapshot = { scopeStatus: 'ready', deviceToken: { configured: false } }
+  const rowValues = { role: 'client', serverUrl: 'https://old.example' }
+  const host = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/wizard/cf-token')) {
+        tokenPostCount += 1
+        return new Response(JSON.stringify({ ok: false }), { status: 404 })
+      }
+      if (target.endsWith('/client/status')) {
+        return new Response(JSON.stringify({ state: 'unpaired', servers: [], maxServers: 8 }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => snapshot,
+        savedRoleIsClient: () => true,
+        savedRoleIsPeer: () => false,
+        rowRoleKnown: () => true,
+        rowValue: (key) => rowValues[key],
+      },
+      saveRowFields: async (fields, options) => {
+        savedOps.push({ fields, options })
+      },
+      reconcileClientConfig: () => {},
+    }),
+  })
+  await host.settle()
+
+  const editBtn = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'button' && host.textOf(n).includes('wizard.overview.reconfigure'),
+  )[0]
+  assert.ok(editBtn)
+  editBtn.props.onClick()
+  await host.settle()
+
+  const hostRoleBtn = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'button' && host.textOf(n).includes('wizard.role.host'),
+  )[0]
+  assert.ok(hostRoleBtn)
+  hostRoleBtn.props.onClick()
+  await host.settle()
+
+  const caddyBtn = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'button' && host.textOf(n).includes('wizard.path.caddy'),
+  )[0]
+  assert.ok(caddyBtn)
+  caddyBtn.props.onDoubleClick()
+  await host.settle()
+
+  const getHostRoots = () => host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'textarea' && n.props.id === 'zr-wizard-host-remoteWorkspaceRoots',
+  )[0]
+  const getFormErrors = () => host.collectNodes(
+    host.getTree(),
+    (n) => n.props?.className === 'zr-wizard-notice' && n.props?.['data-tone'] === 'error',
+  ).map((n) => host.textOf(n)).join('\n')
+
+  getHostRoots().props.onChange({ currentTarget: { value: 'relative/bad' } })
+  await host.settle()
+
+  const tokenHowToBtn = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'button' && host.textOf(n).includes('wizard.cfTokenHowTo'),
+  )[0]
+  assert.ok(tokenHowToBtn)
+  tokenHowToBtn.props.onClick()
+  await host.settle()
+
+  const tokenCard = host.collectNodes(
+    host.getTree(),
+    (n) => typeof n.type === 'function' && n.type.name === 'TokenCard',
+  )[0]
+  assert.ok(tokenCard, 'TokenCard opens from wizard.cfTokenHowTo')
+  tokenCard.props.onUse('cf-test-token')
+  await host.settle()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await host.settle()
+
+  assert.equal(tokenPostCount, 1, '404 fallback must not retry token POST on invalid workspace roots')
+  assert.equal(savedOps.length, 0, '404 fallback must not call saveRowFields on invalid workspace roots')
+  assert.equal(getHostRoots().props['data-invalid'], 'true')
+  assert.ok(getFormErrors().includes('settings.invalidWorkspaceRoots'))
+  assert.equal(getFormErrors().includes('wizard.badServerUrl'), false)
+
+  getHostRoots().props.onChange({ currentTarget: { value: '/valid/root' } })
+  await host.settle()
+  assert.equal(getFormErrors().includes('settings.invalidWorkspaceRoots'), false)
+
+  host.dispose()
+})
+
+test('R2-02 & R2-03: normal host save maps bad roots, clears stale error, and stays on configure when saveRowFields rejects', async (t) => {
+  const savedOps = []
+  const stopCalls = []
+  let shouldReject = true
+  const snapshot = { scopeStatus: 'ready', deviceToken: { configured: false } }
+  const rowValues = { role: 'host', host: '0.0.0.0' }
+  const host = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/caddy/stop') || target.endsWith('/tunnel/stop')) {
+        stopCalls.push(target)
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          mode: 'off',
+          domain: '',
+          httpsPort: 443,
+          publicUrl: '',
+          gatewayActualPort: 3088,
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          viaGateway: false,
+          gatewayReachable: true,
+          gatewayStatus: 200,
+          gateway: { state: 'running', port: 3088, devices: [] },
+          config: {
+            values: {
+              role: 'host',
+              allowRemoteWorkspaceManage: true,
+              remoteWorkspaceRoots: ['/from/file'],
+            },
+            sources: {
+              role: 'row',
+              allowRemoteWorkspaceManage: 'file',
+              remoteWorkspaceRoots: 'file',
+            },
+          },
+        }), { status: 200 })
+      }
+      if (target.includes('/verify')) {
+        return new Response(JSON.stringify({ ok: false, reason: 'gateway-unreachable' }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => snapshot,
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => false,
+        rowRoleKnown: () => true,
+        rowValue: (key) => rowValues[key],
+      },
+      saveRowFields: async (fields, options) => {
+        savedOps.push({ fields, options })
+        if (shouldReject) throw new Error('row-save-failed')
+      },
+      reconcileClientConfig: () => {},
+    }),
+  })
+  await host.settle()
+
+  const editBtn = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'button' && host.textOf(n).includes('wizard.overview.reconfigure'),
+  )[0]
+  assert.ok(editBtn)
+  editBtn.props.onClick()
+  await host.settle()
+
+  const lanBtn = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'button' && host.textOf(n).includes('wizard.pick.lanTitle'),
+  )[0]
+  assert.ok(lanBtn)
+  lanBtn.props.onDoubleClick()
+  await host.settle()
+
+  const getWsCheckbox = () => host.collectNodes(host.getTree(), (n) => n.type === 'input' && n.props?.type === 'checkbox')[1]
+  const getHostRoots = () => host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'textarea' && n.props.id === 'zr-wizard-host-remoteWorkspaceRoots',
+  )[0]
+  const getSaveNextBtn = () => host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'button' && host.textOf(n).includes('wizard.modal.saveAndNext'),
+  )[0]
+  const getFormErrors = () => host.collectNodes(
+    host.getTree(),
+    (n) => n.props?.className === 'zr-wizard-notice' && n.props?.['data-tone'] === 'error',
+  ).map((n) => host.textOf(n)).join('\n')
+
+  getHostRoots().props.onChange({ currentTarget: { value: 'relative/bad' } })
+  await host.settle()
+  getSaveNextBtn().props.onClick()
+  await host.settle()
+  assert.equal(savedOps.length, 0)
+  assert.ok(getFormErrors().includes('settings.invalidWorkspaceRoots'))
+  assert.equal(getFormErrors().includes('wizard.badServerUrl'), false)
+
+  getWsCheckbox().props.onChange({ target: { checked: false } })
+  await host.settle()
+  assert.equal(getFormErrors().includes('settings.invalidWorkspaceRoots'), false, 'disabling workspace manage clears bad-workspace-roots error')
+
+  getWsCheckbox().props.onChange({ target: { checked: true } })
+  await host.settle()
+  getHostRoots().props.onChange({ currentTarget: { value: '/draft/kept' } })
+  await host.settle()
+  getSaveNextBtn().props.onClick()
+  await host.settle()
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  await host.settle()
+
+  assert.equal(savedOps.length, 1)
+  assert.ok(getHostRoots(), 'wizard must stay on configure step when saveRowFields rejects')
+  assert.equal(getHostRoots().props.value, '/draft/kept', 'draft must be preserved after save rejection')
+  assert.ok(getFormErrors().includes('settings.saveFailed'))
+  assert.equal(getFormErrors().includes('wizard.badServerUrl'), false)
+  assert.deepEqual(stopCalls, [], 'ingress stop must not run when saveRowFields rejects')
+
+  shouldReject = false
+  getWsCheckbox().props.onChange({ target: { checked: false } })
+  await host.settle()
+  assert.equal(getFormErrors().includes('settings.saveFailed'), false)
+
+  getWsCheckbox().props.onChange({ target: { checked: true } })
+  await host.settle()
+  getSaveNextBtn().props.onClick()
+  await host.settle()
+  assert.equal(savedOps.length, 2)
+  assert.deepEqual(savedOps[1].fields.remoteWorkspaceRoots, ['/draft/kept'], 'touched draft survives rejection and saves on retry')
+
+  host.dispose()
+})
+
+test('R2-04: invalid row remoteWorkspaceRoots does not shadow effective file value in Host setup or Advanced options', async (t) => {
+  const snapshot = { scopeStatus: 'ready', deviceToken: { configured: false } }
+  const rowValues = {
+    role: 'host',
+    allowRemoteWorkspaceManage: true,
+    remoteWorkspaceRoots: ['/work', 'relative'],
+  }
+  const host = createComponentHarness(t, {
+    entry: './client/wizard/GatewayWizard.js',
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          mode: 'caddy',
+          domain: 'dsh.example.com',
+          httpsPort: 443,
+          publicUrl: 'https://dsh.example.com',
+          gatewayActualPort: 3088,
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          viaGateway: false,
+          gatewayReachable: true,
+          gatewayStatus: 200,
+          gateway: { state: 'running', port: 3088, devices: [] },
+          config: {
+            values: {
+              role: 'host',
+              allowRemoteWorkspaceManage: true,
+              remoteWorkspaceRoots: ['/active'],
+            },
+            sources: {
+              role: 'row',
+              allowRemoteWorkspaceManage: 'row',
+              remoteWorkspaceRoots: 'file',
+            },
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+    render: (mod) => mod.GatewayWizard({
+      t: (k) => k,
+      config: {
+        subscribe: () => () => {},
+        getSnapshot: () => snapshot,
+        savedRoleIsClient: () => false,
+        savedRoleIsPeer: () => false,
+        rowRoleKnown: () => true,
+        rowValue: (key) => rowValues[key],
+      },
+      saveRowFields: async () => {},
+      reconcileClientConfig: () => {},
+    }),
+  })
+  await host.settle()
+
+  const advBtn = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'button' && host.textOf(n).includes('wizard.advancedOptions'),
+  )[0]
+  assert.ok(advBtn)
+  advBtn.props.onClick()
+  await host.settle()
+
+  const advRoots = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'textarea' && n.props.id === 'zr-wizard-remoteWorkspaceRoots',
+  )[0]
+  assert.ok(advRoots)
+  assert.equal(advRoots.props.value, '/active', 'Advanced options hydrates effective file value instead of invalid row value')
+
+  const closeAdvBtn = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'button' && host.textOf(n).includes('wizard.card.close'),
+  )[0]
+  assert.ok(closeAdvBtn)
+  closeAdvBtn.props.onClick()
+  await host.settle()
+
+  const editBtn = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'button' && host.textOf(n).includes('wizard.overview.reconfigure'),
+  )[0]
+  assert.ok(editBtn)
+  editBtn.props.onClick()
+  await host.settle()
+
+  const lanBtn = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'button' && host.textOf(n).includes('wizard.pick.lanTitle'),
+  )[0]
+  assert.ok(lanBtn)
+  lanBtn.props.onDoubleClick()
+  await host.settle()
+
+  const hostRoots = host.collectNodes(
+    host.getTree(),
+    (n) => n.type === 'textarea' && n.props.id === 'zr-wizard-host-remoteWorkspaceRoots',
+  )[0]
+  assert.ok(hostRoots)
+  assert.equal(hostRoots.props.value, '/active', 'Host setup step hydrates effective file value instead of invalid row value')
+
+  host.dispose()
+})
+
+test('R2-05: Advanced options normalizes whitespace/empty array items and leaves comma-containing paths untouched on blur', async (t) => {
+  for (const [label, rootsValue, expectedText] of [
+    ['whitespace and empty', [' /a ', '', '/b'], '/a\n/b'],
+    ['comma in path', ['/work,/folder'], '/work,/folder'],
+  ]) {
+    await t.test(label, async (st) => {
+      const savedOps = []
+      const snapshot = { scopeStatus: 'ready', deviceToken: { configured: false } }
+      const rowValues = {
+        role: 'host',
+        allowRemoteWorkspaceManage: true,
+        remoteWorkspaceRoots: rootsValue,
+      }
+      const host = createComponentHarness(st, {
+        entry: './client/wizard/GatewayWizard.js',
+        fetch: async (url) => {
+          const target = String(url)
+          if (target.endsWith('/wizard/status')) {
+            return new Response(JSON.stringify({
+              ok: true,
+              mode: 'caddy',
+              domain: 'dsh.example.com',
+              httpsPort: 443,
+              publicUrl: 'https://dsh.example.com',
+              gatewayActualPort: 3088,
+            }), { status: 200 })
+          }
+          if (target.endsWith('/admin/status')) {
+            return new Response(JSON.stringify({
+              ok: true,
+              viaGateway: false,
+              gatewayReachable: true,
+              gatewayStatus: 200,
+              gateway: { state: 'running', port: 3088, devices: [] },
+              config: {
+                values: {
+                  role: 'host',
+                  allowRemoteWorkspaceManage: true,
+                  remoteWorkspaceRoots: rootsValue,
+                },
+                sources: {
+                  role: 'row',
+                  allowRemoteWorkspaceManage: 'row',
+                  remoteWorkspaceRoots: 'row',
+                },
+              },
+            }), { status: 200 })
+          }
+          return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        },
+        render: (mod) => mod.GatewayWizard({
+          t: (k) => k,
+          config: {
+            subscribe: () => () => {},
+            getSnapshot: () => snapshot,
+            savedRoleIsClient: () => false,
+            savedRoleIsPeer: () => false,
+            rowRoleKnown: () => true,
+            rowValue: (key) => rowValues[key],
+          },
+          saveRowFields: async (fields, options) => {
+            savedOps.push({ fields, options })
+          },
+          reconcileClientConfig: () => {},
+        }),
+      })
+      await host.settle()
+
+      const advBtn = host.collectNodes(
+        host.getTree(),
+        (n) => n.type === 'button' && host.textOf(n).includes('wizard.advancedOptions'),
+      )[0]
+      assert.ok(advBtn)
+      advBtn.props.onClick()
+      await host.settle()
+
+      const advRoots = host.collectNodes(
+        host.getTree(),
+        (n) => n.type === 'textarea' && n.props.id === 'zr-wizard-remoteWorkspaceRoots',
+      )[0]
+      assert.ok(advRoots)
+      assert.equal(advRoots.props.value, expectedText)
+
+      const saveButtons = host.collectNodes(
+        host.getTree(),
+        (n) => n.type === 'button' && host.textOf(n) === 'settings.save',
+      )
+      assert.equal(saveButtons.length, 0, 'untouched roots must not render Save button')
+
+      advRoots.props.onBlur()
+      await host.settle()
+      assert.equal(savedOps.length, 0, 'blurring untouched roots must trigger zero saveRowFields calls')
+
+      host.dispose()
+    })
+  }
+})

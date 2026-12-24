@@ -349,7 +349,7 @@ export interface LocalWorkspacesServiceLike {
   create(input: { path: string }): Promise<{ workspaceId: string; title?: string; created?: unknown } & Record<string, unknown>>
   rename(workspaceId: string, title: string): Promise<unknown>
   delete(workspaceId: string): Promise<void>
-  list?: { getSnapshot(): { readonly items: readonly { readonly workspaceId: string }[] } }
+  list?: { getSnapshot(): { readonly phase?: string; readonly items: readonly { readonly workspaceId: string }[] } }
   checkResources?: (resources: readonly DirResource[]) => Promise<unknown>
   updateEnvironment?: (environmentId: string, resources: readonly DirResource[]) => Promise<unknown>
   unavailableDirectories?: { getSnapshot(): Iterable<string> }
@@ -504,11 +504,12 @@ export function createLocalWorkspaceApi(
     fsMkdir: (path, name, signal) => dirApi.fsMkdir(path, name, signal),
     async workspaceCreate(input, signal) {
       if (signal?.aborted) throw createAbortError()
-      const existingItems = typeof workspaces.list?.getSnapshot === 'function'
-        ? workspaces.list.getSnapshot()?.items
+      const listSnap = typeof workspaces.list?.getSnapshot === 'function'
+        ? workspaces.list.getSnapshot()
         : undefined
-      const existingIds = Array.isArray(existingItems)
-        ? new Set(existingItems.map((item) => item.workspaceId))
+      const listReady = Array.isArray(listSnap?.items) && (listSnap.phase === undefined || listSnap.phase === 'ready')
+      const existingIds = listReady
+        ? new Set(listSnap.items.map((item) => item.workspaceId))
         : undefined
       let ws: { workspaceId: string; title?: string; created?: unknown } & Record<string, unknown>
       try {
@@ -522,7 +523,12 @@ export function createLocalWorkspaceApi(
         }
       }
       if (signal?.aborted) throw createAbortError()
-      if (ws.created === false || existingIds?.has(ws.workspaceId) === true) {
+      const isCreated = ws.created === true
+        ? true
+        : ws.created === false
+          ? false
+          : listReady && existingIds?.has(ws.workspaceId) !== true
+      if (!isCreated) {
         return {
           ok: true,
           created: false,

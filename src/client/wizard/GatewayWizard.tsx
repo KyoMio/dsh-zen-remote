@@ -63,6 +63,7 @@ import {
   hoursField,
   intField,
   normalizePairingCode,
+  normalizeValidWorkspaceRoots,
   resolveHostedPwaPresentation,
   shouldReloadAfterClientActivation,
   shouldShowPeerVersionPrompt,
@@ -157,15 +158,10 @@ const PUSH_LANG_OPTIONS = ['auto', 'zh', 'en'] as const
 
 const isBooleanValue = (value: unknown): value is boolean => typeof value === 'boolean'
 const isValidWorkspaceRootsValue = (value: unknown): value is string[] | string =>
-  (Array.isArray(value) && value.every((item) => typeof item === 'string')) || typeof value === 'string'
+  normalizeValidWorkspaceRoots(value) !== undefined
 
 function normalizeWorkspaceRootsArray(value: unknown): string[] {
-  if (Array.isArray(value)) return value.filter((item): item is string => typeof item === 'string')
-  if (typeof value === 'string') {
-    const parsed = WORKSPACE_ROOTS_FIELD_SPEC.parse(value)
-    return parsed?.kind === 'set' ? (parsed.value as string[]) : []
-  }
-  return []
+  return normalizeValidWorkspaceRoots(value) ?? []
 }
 
 function sameStringList(a: readonly string[], b: readonly string[]): boolean {
@@ -688,10 +684,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       : isValidWorkspaceRootsValue(adminFields?.remoteWorkspaceRoots?.value)
         ? adminFields.remoteWorkspaceRoots.value
         : undefined
-  const effectiveHostWorkspaceRootsText = effectiveHostWorkspaceRoots !== undefined
-    ? WORKSPACE_ROOTS_FIELD_SPEC.format(effectiveHostWorkspaceRoots)
-    : ''
   const effectiveHostWorkspaceRootsArray = normalizeWorkspaceRootsArray(effectiveHostWorkspaceRoots)
+  const effectiveHostWorkspaceRootsText = effectiveHostWorkspaceRoots !== undefined
+    ? WORKSPACE_ROOTS_FIELD_SPEC.format(effectiveHostWorkspaceRootsArray)
+    : ''
 
   useEffect(() => {
     if (allowRemoteWorkspaceManageTouchedRef.current || savingConfig || advBusyField === 'allowRemoteWorkspaceManage') return
@@ -1470,7 +1466,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
   const buildHostWorkspaceManageSavePayload = ():
     | { ok: true; fields: Record<string, unknown>; unset: string[] }
-    | { ok: false; error: string } => {
+    | { ok: false; error: 'bad-workspace-roots' } => {
     const fields: Record<string, unknown> = {}
     const unset: string[] = []
     if (allowRemoteWorkspaceManageTouchedRef.current && adminFields?.allowRemoteWorkspaceManage?.locked !== true) {
@@ -1480,10 +1476,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       hostWorkspaceRootsTouchedRef.current
       && allowRemoteWorkspaceManage
       && adminFields?.remoteWorkspaceRoots?.locked !== true
+      && hostWorkspaceRootsDraft !== effectiveHostWorkspaceRootsText
     ) {
       const parsed = WORKSPACE_ROOTS_FIELD_SPEC.parse(hostWorkspaceRootsDraft)
       if (parsed === undefined) {
-        return { ok: false, error: t('settings.invalidWorkspaceRoots') }
+        return { ok: false, error: 'bad-workspace-roots' }
       }
       if (parsed.kind === 'clear') {
         if (config.rowValue('remoteWorkspaceRoots') !== undefined) unset.push('remoteWorkspaceRoots')
@@ -1506,20 +1503,24 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       })
       if (response.status === 404 && effectiveClient) {
         const wsPayload = buildHostWorkspaceManageSavePayload()
+        if (!wsPayload.ok) {
+          setHostWorkspaceRootsInvalid(true)
+          setFormErrorSeq((seq) => seq + 1)
+          setFormError(wsPayload.error)
+          return false
+        }
         await props.saveRowFields(
           {
             role: targetHostSaveRole(keepPeerRole),
             autoShareNewSessions: autoShare,
-            ...(wsPayload.ok ? wsPayload.fields : {}),
+            ...wsPayload.fields,
             ...(showRemoteEnvironments ? { allowRemoteEnvironments } : {}),
             ...(hostName.trim() !== '' ? { serverName: hostName.trim() } : {}),
           },
-          wsPayload.ok && wsPayload.unset.length > 0 ? { unset: wsPayload.unset } : undefined,
+          wsPayload.unset.length > 0 ? { unset: wsPayload.unset } : undefined,
         )
-        if (wsPayload.ok) {
-          allowRemoteWorkspaceManageTouchedRef.current = false
-          hostWorkspaceRootsTouchedRef.current = false
-        }
+        allowRemoteWorkspaceManageTouchedRef.current = false
+        hostWorkspaceRootsTouchedRef.current = false
         setProbedRole(keepPeerRole ? 'peer' : 'host')
         for (let i = 0; i < 6; i++) {
           await new Promise((resolve) => setTimeout(resolve, 650))
@@ -1617,27 +1618,33 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             wsPayload.unset.length > 0 ? { unset: wsPayload.unset } : undefined,
           )
         }
-        allowRemoteWorkspaceManageTouchedRef.current = false
-        hostWorkspaceRootsTouchedRef.current = false
-        if (wasClient || needsLanHostBind) {
-          setProbedRole(keepPeerRole ? 'peer' : 'host')
-          if (needsLanHostBind && !wasClient) {
-            await new Promise((resolve) => setTimeout(resolve, 900))
-          }
-          for (let i = 0; i < 6; i++) {
-            await new Promise((resolve) => setTimeout(resolve, 650))
-            try {
-              const res = await fetch(ADMIN_STATUS_ROUTE)
-              if (res.ok) {
-                const body = (await res.json()) as AdminStatusBody
-                if (body?.ok === true && body.gatewayReachable === true) break
-              }
-            } catch {
-            }
-          }
-          await loadHostStatus()
-        }
       } catch {
+        setFormErrorSeq((seq) => seq + 1)
+        setFormError('save-failed')
+        return
+      }
+      allowRemoteWorkspaceManageTouchedRef.current = false
+      hostWorkspaceRootsTouchedRef.current = false
+      if (wasClient || needsLanHostBind) {
+        setProbedRole(keepPeerRole ? 'peer' : 'host')
+        if (needsLanHostBind && !wasClient) {
+          await new Promise((resolve) => setTimeout(resolve, 900))
+        }
+        for (let i = 0; i < 6; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 650))
+          try {
+            const res = await fetch(ADMIN_STATUS_ROUTE)
+            if (res.ok) {
+              const body = (await res.json()) as AdminStatusBody
+              if (body?.ok === true && body.gatewayReachable === true) break
+            }
+          } catch {
+          }
+        }
+        try {
+          await loadHostStatus()
+        } catch {
+        }
       }
       if ((path === 'caddy' || path === 'cloudflared') && cfToken.trim() !== '') {
         const saved = await saveTokenValue(cfToken.trim())
@@ -2431,7 +2438,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const autoShareModalState = readModalField('autoShareNewSessions', isBooleanValue, false)
   const allowRemoteWorkspaceManageModalState = readModalField('allowRemoteWorkspaceManage', isBooleanValue, true)
   const workspaceRootsState = readModalField('remoteWorkspaceRoots', isValidWorkspaceRootsValue, [] as string[])
-  const workspaceRootsText = WORKSPACE_ROOTS_FIELD_SPEC.format(workspaceRootsState.value)
+  const workspaceRootsBaseline = normalizeWorkspaceRootsArray(workspaceRootsState.value)
+  const workspaceRootsText = WORKSPACE_ROOTS_FIELD_SPEC.format(workspaceRootsBaseline)
   const pushEnabledState = readModalField('pushEnabled', isBooleanValue, true)
   const pushSessionNameState = readModalField('pushSessionName', isBooleanValue, false)
   const pushSummaryState = readModalField('pushSummary', isBooleanValue, false)
@@ -2710,11 +2718,13 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     )
   }
 
-  const workspaceRootsBaseline = normalizeWorkspaceRootsArray(workspaceRootsState.value)
-
   const commitWorkspaceRootsField = async (rawText: string): Promise<void> => {
     if (disabled || advBusyField !== null) return
     if (adminFields?.remoteWorkspaceRoots?.locked === true) return
+    if (rawText === workspaceRootsText) {
+      setWorkspaceRootsInvalid(false)
+      return
+    }
     const parsed = WORKSPACE_ROOTS_FIELD_SPEC.parse(rawText)
     if (parsed === undefined) {
       setWorkspaceRootsInvalid(true)
@@ -2763,13 +2773,17 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
   const idleHoursDirty = idleHoursDraft !== String(idleHoursState.value) && !idleHoursInvalid
   const pushDebounceDirty = pushDebounceDraft !== String(pushDebounceState.value) && !pushDebounceInvalid
-  const parsedWorkspaceRootsDraft = WORKSPACE_ROOTS_FIELD_SPEC.parse(workspaceRootsDraft)
-  const workspaceRootsDirty = parsedWorkspaceRootsDraft === undefined
-    ? true
-    : !sameStringList(
-        parsedWorkspaceRootsDraft.kind === 'clear' ? [] : (parsedWorkspaceRootsDraft.value as string[]),
-        workspaceRootsBaseline,
-      )
+  const parsedWorkspaceRootsDraft = workspaceRootsDraft === workspaceRootsText
+    ? undefined
+    : WORKSPACE_ROOTS_FIELD_SPEC.parse(workspaceRootsDraft)
+  const workspaceRootsDirty = workspaceRootsDraft === workspaceRootsText
+    ? false
+    : parsedWorkspaceRootsDraft === undefined
+      ? true
+      : !sameStringList(
+          parsedWorkspaceRootsDraft.kind === 'clear' ? [] : (parsedWorkspaceRootsDraft.value as string[]),
+          workspaceRootsBaseline,
+        )
 
   // Opening Advanced options supersedes any lingering hosted ticket dialog so
   // the old ticket never paints under the newer modal.
@@ -4117,7 +4131,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             placeholder={t('wizard.hostNamePlaceholder')}
                             value={hostName}
                             disabled={disabled}
-                            onChange={(event) => setHostName(event.target.value)}
+                            onChange={(event) => {
+                              setHostName(event.target.value)
+                              if (formError === 'save-failed') setFormError(null)
+                            }}
                           />
                           <p className="zr-wizard-hint">{t('wizard.hostNameHint')}</p>
                         </div>
@@ -4127,7 +4144,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             type="checkbox"
                             checked={autoShare}
                             disabled={disabled}
-                            onChange={(event) => setAutoShare(event.target.checked)}
+                            onChange={(event) => {
+                              setAutoShare(event.target.checked)
+                              if (formError === 'save-failed') setFormError(null)
+                            }}
                           />
                           <span>{t('wizard.autoShare')}</span>
                         </label>
@@ -4140,6 +4160,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             onChange={(event) => {
                               allowRemoteWorkspaceManageTouchedRef.current = true
                               setAllowRemoteWorkspaceManage(event.target.checked)
+                              if ((!event.target.checked && formError === 'bad-workspace-roots') || formError === 'save-failed') {
+                                setFormError(null)
+                              }
                             }}
                           />
                           <span>{t('wizard.allowRemoteWorkspaceManage')}</span>
@@ -4172,6 +4195,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                                   hostWorkspaceRootsTouchedRef.current = true
                                   setHostWorkspaceRootsDraft(nextText)
                                   setHostWorkspaceRootsInvalid(WORKSPACE_ROOTS_FIELD_SPEC.parse(nextText) === undefined)
+                                  if (formError === 'bad-workspace-roots' || formError === 'save-failed') {
+                                    setFormError(null)
+                                  }
                                 }}
                               />
                             )}
@@ -4185,7 +4211,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                                 type="checkbox"
                                 checked={allowRemoteEnvironments}
                                 disabled={disabled}
-                                onChange={(event) => setAllowRemoteEnvironments(event.target.checked)}
+                                onChange={(event) => {
+                                  setAllowRemoteEnvironments(event.target.checked)
+                                  if (formError === 'save-failed') setFormError(null)
+                                }}
                               />
                               <span>{t('wizard.allowRemoteEnvironments')}</span>
                               <span className="zr-wizard-deviceBadge">{t('settings.remoteEnvsMinVersionBadge')}</span>
@@ -4205,7 +4234,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             placeholder={t('wizard.lanUrlPlaceholder')}
                             value={serverUrl}
                             disabled={disabled}
-                            onChange={(event) => setServerUrl(event.target.value)}
+                            onChange={(event) => {
+                              setServerUrl(event.target.value)
+                              if (formError === 'save-failed') setFormError(null)
+                            }}
                           />
                           <p className="zr-wizard-hint">{t('wizard.lanUrlHint')}</p>
                         </div>
@@ -4219,7 +4251,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             placeholder="https://dsh.example.com"
                             value={serverUrl}
                             disabled={disabled}
-                            onChange={(event) => setServerUrl(event.target.value)}
+                            onChange={(event) => {
+                              setServerUrl(event.target.value)
+                              if (formError === 'save-failed') setFormError(null)
+                            }}
                           />
                           <p className="zr-wizard-hint">{t('wizard.serverUrlHint')}</p>
                           <div className="zr-wizard-row">
@@ -4240,7 +4275,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                                 placeholder="dsh.example.com"
                                 value={domain}
                                 disabled={disabled}
-                                onChange={(event) => setDomain(event.target.value)}
+                                onChange={(event) => {
+                                  setDomain(event.target.value)
+                                  if (formError === 'save-failed') setFormError(null)
+                                }}
                               />
                               <p className="zr-wizard-hint">{t('wizard.domainHint')}</p>
                             </div>
@@ -4253,7 +4291,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                                 inputMode="numeric"
                                 value={httpsPort}
                                 disabled={disabled}
-                                onChange={(event) => setHttpsPort(event.target.value)}
+                                onChange={(event) => {
+                                  setHttpsPort(event.target.value)
+                                  if (formError === 'save-failed') setFormError(null)
+                                }}
                               />
                             </div>
                           </div>
@@ -4278,7 +4319,10 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                               placeholder={tokenSaved ? '••••••••••••••••' : ''}
                               value={cfToken}
                               disabled={disabled}
-                              onChange={(event) => setCfToken(event.target.value)}
+                              onChange={(event) => {
+                                setCfToken(event.target.value)
+                                if (formError === 'save-failed') setFormError(null)
+                              }}
                             />
                             <p className="zr-wizard-hint">{t('wizard.cfTokenHint')}</p>
                             <div className="zr-wizard-row">
@@ -4300,7 +4344,19 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       </FormError>
                       <FormError className="zr-wizard-notice" data-tone="error" announceSeq={formErrorSeq}>
                         {formError !== null
-                          ? t(formError === 'bad-domain' ? 'wizard.badDomain' : formError === 'bad-port' ? 'wizard.badPort' : formError === 'missing-token' ? 'wizard.missingToken' : 'wizard.badServerUrl')
+                          ? t(
+                              formError === 'bad-domain'
+                                ? 'wizard.badDomain'
+                                : formError === 'bad-port'
+                                  ? 'wizard.badPort'
+                                  : formError === 'missing-token'
+                                    ? 'wizard.missingToken'
+                                    : formError === 'bad-workspace-roots'
+                                      ? 'settings.invalidWorkspaceRoots'
+                                      : formError === 'save-failed'
+                                        ? 'settings.saveFailed'
+                                        : 'wizard.badServerUrl',
+                            )
                           : null}
                       </FormError>
                     </>

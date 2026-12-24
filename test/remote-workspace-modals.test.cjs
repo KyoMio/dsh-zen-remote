@@ -1946,6 +1946,7 @@ test('Unit 5: createLocalWorkspaceApi covers create/rename-warn, checkResources,
   let unavailableSet = new Set(['/gone'])
   const calls = []
   const localApi = wsManage.createLocalWorkspaceApi({
+    list: { getSnapshot: () => ({ phase: 'ready', items: [] }) },
     async create(input) {
       calls.push(['create', input])
       return { workspaceId: 'ws-local-1', title: 'proj', path: input.path, defaultEnvironmentId: 'env-1' }
@@ -2156,6 +2157,22 @@ test('MF-02 & MF-03: local workspaceCreate skips rename for existing workspace a
   assert.equal(dupByFlag.ok, true)
   assert.equal(dupByFlag.created, false)
   assert.deepEqual(flagCalls, [['create', { path: '/work/flag' }]])
+
+  const pendingCalls = []
+  const pendingListApi = wsManage.createLocalWorkspaceApi({
+    list: { getSnapshot: () => ({ phase: 'pending', items: [] }) },
+    async create(input) {
+      pendingCalls.push(['create', input])
+      return { workspaceId: 'existing-ws', title: 'Original' }
+    },
+    async rename(id, title) { pendingCalls.push(['rename', id, title]) },
+    async delete(id) { pendingCalls.push(['delete', id]) },
+  })
+  const pendingResult = await pendingListApi.workspaceCreate({ path: '/work/existing', title: 'Should Not Rename' })
+  assert.equal(pendingResult.ok, true)
+  assert.equal(pendingResult.created, false)
+  assert.equal(pendingResult.virtualSessionId, null)
+  assert.deepEqual(pendingCalls, [['create', { path: '/work/existing' }]])
 
   const createAbort = new AbortController()
   const createPhaseCalls = []

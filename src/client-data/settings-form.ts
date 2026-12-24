@@ -1078,6 +1078,21 @@ function isValidWorkspaceRootSyntax(entry: string): boolean {
   return isFullyQualifiedPath(entry, 'posix') || isFullyQualifiedPath(entry, 'win32')
 }
 
+export function normalizeValidWorkspaceRoots(value: unknown): string[] | undefined {
+  if (Array.isArray(value) && value.every((item) => typeof item === 'string')) {
+    if (value.length === 0) return []
+    const cleaned = value.map((item) => item.trim()).filter((item) => item.length > 0)
+    if (cleaned.length === 0 || !cleaned.every(isValidWorkspaceRootSyntax)) return undefined
+    return cleaned
+  }
+  if (typeof value === 'string') {
+    const cleaned = value.split(/[,;\r\n]+/).map((item) => item.trim()).filter((item) => item.length > 0)
+    if (cleaned.length === 0 || !cleaned.every(isValidWorkspaceRootSyntax)) return undefined
+    return cleaned
+  }
+  return undefined
+}
+
 export function workspaceRootsField(field: string): SettingsFieldSpec {
   return {
     field,
