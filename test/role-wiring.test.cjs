@@ -23,6 +23,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { request, startResetServer } = require('./util.cjs')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
 const INDEX_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href
 const SHARE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'share-export.js')).href
@@ -2205,10 +2206,11 @@ test('T9: host routes track drifted gateway port via lan-gate-runtime.json, onGa
 })
 
 test('D23-1: createAdmitFn routes all 6 route groups through connection.authentication sub-fiber, checks owner, maps 503, and falls back when absent/unloaded', async (t) => {
+  const cleanup = createCleanupStack(t)
   const index = await import(INDEX_URL)
   const share = await import(SHARE_URL)
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-d23-1-'))
-  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }))
+  cleanup.rmTempDir(workspace)
 
   // Build a Cordis-faithful strict context where accessing `connection.admit`
   // throws `cannot get property "connection.authentication" without inject`
@@ -2326,7 +2328,7 @@ test('D23-1: createAdmitFn routes all 6 route groups through connection.authenti
   //    and fall back cleanly when `connection.authentication` unloads.
   const host = mountAllRoutes({ role: 'host', withAuthService: true })
   const hostBase = await listen(host.server)
-  t.after(() => close(host.server))
+  cleanup.add(() => close(host.server))
 
   const makeHostProbes = (base) => [
     { name: 'admin', method: 'GET', path: '/_dsh/zen-remote/admin/status', okStatus: 200 },
@@ -2371,7 +2373,7 @@ test('D23-1: createAdmitFn routes all 6 route groups through connection.authenti
 
   const client = mountAllRoutes({ role: 'client', withAuthService: true })
   const clientBase = await listen(client.server)
-  t.after(() => close(client.server))
+  cleanup.add(() => close(client.server))
 
   client.setAdmission({ peer: { principal: { kind: 'owner' } } })
   assert.equal((await fetch(`${clientBase}/_dsh/zen-remote/client/remote-status`)).status, 200)
@@ -2387,7 +2389,7 @@ test('D23-1: createAdmitFn routes all 6 route groups through connection.authenti
   //    and fall back to routeCtx.connection.admit; peers without `principal` are allowed.
   const legacy = mountAllRoutes({ role: 'host', withAuthService: false })
   const legacyBase = await listen(legacy.server)
-  t.after(() => close(legacy.server))
+  cleanup.add(() => close(legacy.server))
 
   legacy.setAdmission({ peer: {} })
   const legacyProbes = makeHostProbes(legacyBase)

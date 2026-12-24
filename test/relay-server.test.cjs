@@ -16,6 +16,7 @@ const zlib = require('node:zlib')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { waitFor } = require('./helpers/wait.cjs')
 const { createRelayHandler, loadServerId, encodeSessionReferenceUri, decodeSessionReferenceUri } = require('../lib/relay-server.js')
 const { decodeBinaryEnvelope, BINARY_ENVELOPE_ENCODING } = require('../lib/invoke-binary.js')
 const { createShareStore } = require('../lib/share-store.js')
@@ -2050,13 +2051,6 @@ test('T51-fix upload: the 9th concurrent upload of one device answers 429, a rel
   const parts = makeUploadParts('t51-fix-budget', { getApiFetch: () => api.dispatch })
   parts.store.share('session-1')
   const server = await startServer(parts.handler)
-  const waitFor = async (predicate, ms = 3000) => {
-    const start = Date.now()
-    while (!predicate()) {
-      if (Date.now() - start > ms) throw new Error('waitFor timeout')
-      await new Promise((resolve) => setTimeout(resolve, 10))
-    }
-  }
   const uploadPath = '/_dsh/zen-remote/relay/v1/upload?sessionId=session-1'
   /** One request whose body STAYS OPEN (1 byte, never ended): it holds a slot. */
   const stalled = []
@@ -2078,7 +2072,7 @@ test('T51-fix upload: the 9th concurrent upload of one device answers 429, a rel
   })
   try {
     for (let i = 0; i < 8; i += 1) void stallOnce()
-    await waitFor(() => inFlight === 8)
+    await waitFor(() => inFlight === 8, { timeoutMs: 3000, intervalMs: 10, label: 'inFlight === 8' })
     const ninth = await emptyUpload()
     assert.equal(ninth.status, 429, 'the over-budget upload is refused')
     assert.deepEqual(JSON.parse(ninth.body), { ok: false, error: { code: 'too-many-uploads' } })
@@ -2087,9 +2081,9 @@ test('T51-fix upload: the 9th concurrent upload of one device answers 429, a rel
     // (Single-device saturation is the case above; the counter is keyed by
     // x-zen-remote-device, covered by the shared gate test shape.)
     stalled[0].destroy()
-    await waitFor(() => abortedCount === 1 && inFlight === 7)
+    await waitFor(() => abortedCount === 1 && inFlight === 7, { timeoutMs: 3000, intervalMs: 10, label: 'abortedCount === 1 && inFlight === 7' })
     const tenth = emptyUpload()
-    await waitFor(() => inFlight === 8)
+    await waitFor(() => inFlight === 8, { timeoutMs: 3000, intervalMs: 10, label: 'inFlight === 8 after release' })
     pending[pending.length - 1](new Response(JSON.stringify({ ok: true, value: {} }), { status: 200, headers: { 'content-type': 'application/json' } }))
     const done = await tenth
     assert.equal(done.status, 200, 'the released slot admits the next upload')
@@ -2204,13 +2198,6 @@ test('T5x upload slot: a synthetic-request build failure leaves the device budge
   const parts = makeUploadParts('t5x-slot-build-fail', { getApiFetch: () => api.dispatch })
   parts.store.share('session-1')
   const server = await startServer(parts.handler)
-  const waitFor = async (predicate, ms = 3000) => {
-    const start = Date.now()
-    while (!predicate()) {
-      if (Date.now() - start > ms) throw new Error('waitFor timeout')
-      await new Promise((resolve) => setTimeout(resolve, 10))
-    }
-  }
   const stalled = []
   const stallOnce = () => new Promise((resolve) => {
     const req = http.request({ host: '127.0.0.1', port: server.port, method: 'POST', path: '/_dsh/zen-remote/relay/v1/upload?sessionId=session-1', headers: { ...AUTH, 'content-type': 'application/octet-stream' }, agent: false }, (res) => { res.resume(); resolve(res.statusCode) })
@@ -2229,7 +2216,7 @@ test('T5x upload slot: a synthetic-request build failure leaves the device budge
   })
   try {
     for (let i = 0; i < 7; i += 1) void stallOnce()
-    await waitFor(() => inFlight === 7)
+    await waitFor(() => inFlight === 7, { timeoutMs: 3000, intervalMs: 10, label: 'inFlight === 7' })
     // The 8th upload fails to BUILD its synthetic request: 502 on the wire.
     const RealRequest = globalThis.Request
     globalThis.Request = class { constructor() { throw new TypeError('boom') } }
@@ -2245,7 +2232,7 @@ test('T5x upload slot: a synthetic-request build failure leaves the device budge
     // The slot was not leaked: the NEXT upload is the 8th IN FLIGHT, not a
     // 429 — with the pre-T5x leak this exact request answers too-many-uploads.
     const ninth = emptyUpload()
-    await waitFor(() => inFlight === 8)
+    await waitFor(() => inFlight === 8, { timeoutMs: 3000, intervalMs: 10, label: 'inFlight === 8 after failed build' })
     pending[pending.length - 1](new Response(JSON.stringify({ ok: true, value: {} }), { status: 200, headers: { 'content-type': 'application/json' } }))
     const done = await ninth
     assert.equal(done.status, 200, 'the budget still had room after the failed build')
@@ -2255,14 +2242,6 @@ test('T5x upload slot: a synthetic-request build failure leaves the device budge
     await server.stop()
   }
 })
-
-async function waitFor(predicate, ms = 2000, label = '') {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > ms) throw new Error(`waitFor timeout${label === '' ? '' : `: ${label}`}`)
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-}
 
 /** Open one stream with a RAW node:http request and collect its NDJSON lines
  * (the same harness relay-stream.test.cjs drives; a plain fetch would pool
@@ -2378,12 +2357,12 @@ test('TA-1 uplink: attach with uplink:true answers the handshake line, passes th
     // before it may POST a single frame. (openStream resolves on HEADERS —
     // the first data chunk lands a tick later; the gate's snapshot frame may
     // already have followed it.)
-    await waitFor(() => open.lines.length >= 1, 2000, 'handshake line')
+    await waitFor(() => open.lines.length >= 1, { timeoutMs: 2000, intervalMs: 10, label: 'handshake line' })
     assert.equal(open.lines[0].type, 'uplink')
     assert.match(open.lines[0].streamId, /^[0-9a-f]{32}$/, 'a fresh 16-byte hex id per stream')
     const streamId = open.lines[0].streamId
 
-    await waitFor(() => gates.length === 1)
+    await waitFor(() => gates.length === 1, { timeoutMs: 2000, intervalMs: 10, label: 'gates.length === 1' })
     const gate = gates[0]
     assert.equal(gate.call.namespace, 'terminal')
     assert.equal(gate.call.method, 'attach')
@@ -2394,12 +2373,12 @@ test('TA-1 uplink: attach with uplink:true answers the handshake line, passes th
     const first = await uplinkPost(server, { streamId, seq: 1, items: [{ type: 'write', data: 'ls\n' }] })
     assert.equal(first.status, 200)
     assert.deepEqual(await first.json(), { ok: true })
-    await waitFor(() => consume.received.length >= 1)
+    await waitFor(() => consume.received.length >= 1, { timeoutMs: 2000, intervalMs: 10, label: 'consume.received.length >= 1' })
     assert.deepEqual(consume.received, [{ type: 'write', data: 'ls\n' }], 'the frame reached the gateway queue in order')
 
     const second = await uplinkPost(server, { streamId, seq: 2, end: true })
     assert.equal(second.status, 200)
-    await waitFor(consume.settled)
+    await waitFor(consume.settled, { timeoutMs: 2000, intervalMs: 10, label: 'consume.settled' })
     assert.equal(consume.error(), undefined, 'end:true finishes the queue cleanly')
     assert.deepEqual(consume.received, [{ type: 'write', data: 'ls\n' }])
 
@@ -2408,7 +2387,7 @@ test('TA-1 uplink: attach with uplink:true answers the handshake line, passes th
     const late = await uplinkPost(server, { streamId, seq: 3, items: [{ type: 'write', data: 'x' }] })
     assert.equal(late.status, 400)
     assert.deepEqual(await late.json(), { ok: false, error: { code: 'uplink-after-end' } })
-    await waitFor(() => gate.aborted, 2000)
+    await waitFor(() => gate.aborted, { timeoutMs: 2000, intervalMs: 10, label: 'gate.aborted' })
 
     gate.finish()
     await open.done
@@ -2431,9 +2410,9 @@ test('TA-1 uplink: unknown stream and foreign device 404, out-of-order 409, unsh
       namespace: 'terminal', method: 'attach',
       args: { agentId: 'S-a', id: 'term-1' }, uplink: true,
     })
-    await waitFor(() => open.lines.length >= 1, 2000, 'handshake line')
+    await waitFor(() => open.lines.length >= 1, { timeoutMs: 2000, intervalMs: 10, label: 'handshake line' })
     const streamId = open.lines[0].streamId
-    await waitFor(() => gates.length === 1)
+    await waitFor(() => gates.length === 1, { timeoutMs: 2000, intervalMs: 10, label: 'gates.length === 1' })
     const gate = gates[0]
 
     // Unknown id: no live stream by that name.
@@ -2455,7 +2434,7 @@ test('TA-1 uplink: unknown stream and foreign device 404, out-of-order 409, unsh
     const consume = consumeUplink(gate.call.uplink)
     const first = await uplinkPost(server, { streamId, seq: 1, items: [{ type: 'write', data: 'ok' }] })
     assert.equal(first.status, 200)
-    await waitFor(() => consume.received.length >= 1)
+    await waitFor(() => consume.received.length >= 1, { timeoutMs: 2000, intervalMs: 10, label: 'consume.received.length >= 1' })
 
     // Shape validation, before any ownership check.
     for (const [label, body] of [
@@ -2500,15 +2479,15 @@ test('TA-1 uplink: unknown stream and foreign device 404, out-of-order 409, unsh
       args: { agentId: 'S-a', id: 'term-2' }, uplink: true,
       uplinkWindow: { maxBytes: 0, frameOverheadBytes: -1 },
     })
-    await waitFor(() => openB.lines.length >= 1, 2000, 'handshake line B')
+    await waitFor(() => openB.lines.length >= 1, { timeoutMs: 2000, intervalMs: 10, label: 'handshake line B' })
     const streamIdB = openB.lines[0].streamId
-    await waitFor(() => gates.length === 2)
+    await waitFor(() => gates.length === 2, { timeoutMs: 2000, intervalMs: 10, label: 'gates.length === 2' })
     const gateB = gates[1]
     assert.equal(gateB.call.uplinkWindow, undefined, 'an illegal uplinkWindow is dropped, not forwarded')
     const big = await uplinkPost(server, { streamId: streamIdB, seq: 1, items: [{ type: 'write', data: 'x'.repeat(270_000) }] })
     assert.equal(big.status, 413)
     assert.deepEqual(await big.json(), { ok: false, error: { code: 'uplink-overflow' } })
-    await waitFor(() => gateB.aborted, 2000)
+    await waitFor(() => gateB.aborted, { timeoutMs: 2000, intervalMs: 10, label: 'gateB.aborted' })
     assert.equal(gateB.aborted, true, 'the overflow aborted the downstream stream')
   } finally { await server.stop() }
 })
@@ -2526,7 +2505,7 @@ test('TA-1 uplink: a single-direction stream carries no handshake line and no qu
   try {
     const open = await openStream(server, { namespace: 'terminal', method: 'follow', args: { agentId: 'S-a', id: 'term-1' } })
     assert.equal(open.status, 200)
-    await waitFor(() => gates.length === 1, 2000, 'gateway stream')
+    await waitFor(() => gates.length === 1, { timeoutMs: 2000, intervalMs: 10, label: 'gateway stream' })
     gates[0].push({ type: 'output', data: 'hi' })
     gates[0].finish()
     await open.done
@@ -2552,14 +2531,14 @@ test('TA-1 uplink: closeAll closes every live queue — posts answer unknown-str
       namespace: 'terminal', method: 'attach',
       args: { agentId: 'S-a', id: 'term-1' }, uplink: true,
     })
-    await waitFor(() => open.lines.length >= 1, 2000, 'handshake line')
+    await waitFor(() => open.lines.length >= 1, { timeoutMs: 2000, intervalMs: 10, label: 'handshake line' })
     const streamId = open.lines[0].streamId
-    await waitFor(() => gates.length === 1)
+    await waitFor(() => gates.length === 1, { timeoutMs: 2000, intervalMs: 10, label: 'gates.length === 1' })
     const consume = consumeUplink(gates[0].call.uplink)
     assert.equal(consume.settled(), false, 'the consumer is parked on the queue')
 
     parts.handler.closeAll('row reload')
-    await waitFor(consume.settled)
+    await waitFor(consume.settled, { timeoutMs: 2000, intervalMs: 10, label: 'consume.settled' })
     assert.equal(consume.error(), undefined, 'close() finishes the parked consumer instead of hanging it')
     assert.deepEqual(consume.received, [])
 
@@ -3194,7 +3173,7 @@ test('PR78-R2-M1: gzip-negotiated sessionStatus/follow rechecks accessibility on
     ),
   )
 
-  while (!pushFrame) await new Promise((r) => setTimeout(r, 5))
+  await waitFor(() => Boolean(pushFrame), { timeoutMs: 2000, intervalMs: 5, label: 'sessionStatus/follow pushFrame registered' })
 
   const mkState = (sessionId, turn, extra = {}) => ({
     sessionId,

@@ -102,6 +102,7 @@ All optional; defaults apply when omitted. Invalid configuration values fail fas
 | `ZR_GATEWAY_DATA_DIR` | `./data` (`/data` in Docker) | Data directory storing SQLite DB and `0600` `master.key` |
 | `ZR_GATEWAY_CERT_DIR` | `./certs` (`/certs` in Docker) | TLS certificate directory (`fullchain.pem` / `privkey.pem` or other selectable PEM files) |
 | `ZR_GATEWAY_DATABASE_URL` | *(empty)* | PostgreSQL connection string; omit to use built-in SQLite (WAL mode) |
+| `ZR_GATEWAY_MEMBER_ROUTE_CACHE_TTL_MS` | `3000` (SQLite) / `0` (PostgreSQL) | Positive hosted-PWA member-route cache TTL in milliseconds (`0–60000`). Defaults to `0` (disabled) when backed by `PgStore` because in-process write invalidation only clears the local process cache; set explicitly only for single-process PostgreSQL deployments or when a short cross-replica staleness window is acceptable |
 | `ZR_GATEWAY_ADMIN_USER` | `admin@local` | Initial administrator login email / username |
 | `ZR_GATEWAY_ADMIN_PASSWORD` | *(empty)* | Initial admin password; omit on first empty-DB boot to generate a random 16-char password once in startup logs |
 | `ZR_GATEWAY_ALLOW_SIGNUP` | `false` | Set `true` or `1` to enable self-service signup (also toggleable live in the console) |

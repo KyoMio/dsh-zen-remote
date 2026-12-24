@@ -284,8 +284,9 @@ test('resumeFromState: unconfigured returns false; configured resumes; stop prev
 })
 
 test('joinNetwork: repeated rejoin and leave+rejoin do not hang on self-managed UDP socket', async (t) => {
+  const cleanup = createCleanupStack(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-peer-rejoin-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  cleanup.rmTempDir(home)
   const stateFile = path.join(home, 'zen-remote-state.json')
   const clock = recordingClock()
   const engine = createPeerEngine({
@@ -299,7 +300,7 @@ test('joinNetwork: repeated rejoin and leave+rejoin do not hang on self-managed 
     clock,
     log: () => {},
   })
-  t.after(() => engine.stop())
+  cleanup.add(() => engine.stop())
 
   const withJoinTimeout = async (promise, label) => {
     let timer
@@ -1312,11 +1313,12 @@ test('T3: pure UDP rebind preserves MuxSession while connSeq/WS reconnect reset 
   const mgrB = new PeerPunchManager({ networkId: NET_ID, identity: identityB, socket: socketB, clock, keepAliveMs: KEEPALIVE_MS, keepAliveLostFrames: 3, reprobeIntervalMs: 800 })
   await mgrB.ready()
   writePeerNetwork(stateFileA, { gatewayWsUrl: `ws://127.0.0.1:${port}`, gatewayHttpOrigin: `http://127.0.0.1:${port}`, networkId: NET_ID, joinedAt: 1 })
-  t.after(async () => {
+  const cleanup = createCleanupStack(t)
+  cleanup.rmTempDir(home)
+  cleanup.add(async () => {
     mgrB.close(); engine.stop()
     for (const s of sockets) s.destroy()
     await new Promise((resolve) => server.close(resolve))
-    fs.rmSync(home, { recursive: true, force: true })
   })
   mgrB.beginPunch({ peerNodeId: identityA.nodeId, peerPublicKeyHex: identityA.publicKeyHex, lanEndpoints: [] })
   engine.resumeFromState()
@@ -1345,11 +1347,11 @@ test('T3: pure UDP rebind preserves MuxSession while connSeq/WS reconnect reset 
   await assert.rejects(hangingFetchAfterWs, /peer session reset/)
 
   const otherHome = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-t3-netiso-'))
-  t.after(() => fs.rmSync(otherHome, { recursive: true, force: true }))
+  cleanup.rmTempDir(otherHome)
   const otherState = path.join(otherHome, 'state.json')
   const otherPool = createRelayPool({ stateFile: otherState, skipPersistedServers: true, computeOwnFingerprints: () => ({}), createClient: () => ({ state: 'online', subscribe: () => () => {}, connect: async () => {}, stop() {} }) })
   const isoEngine = createPeerEngine({ stateFile: otherState, identity: ensurePeerIdentity(otherState), relayPool: otherPool, relayHandler: () => undefined, relaySecret: () => 'test', serverName: () => 'iso', udpProbe: null })
-  t.after(() => { isoEngine.stop(); otherPool.stop() })
+  cleanup.add(() => { isoEngine.stop(); otherPool.stop() })
   writePeerNetwork(otherState, { gatewayWsUrl: 'ws://127.0.0.1:1', gatewayHttpOrigin: 'http://127.0.0.1:1', networkId: '1111111111111111', joinedAt: 1, disabledNodes: ['deadbeef'], maxPeersFromGateway: 12, peerDirectMaxRttMsFromGateway: 80 })
   assert.deepEqual(await isoEngine.joinNetwork('zr-net://127.0.0.1:1/2222222222222222#secret'), { ok: true })
   const afterOther = readPeerNetwork(otherState)
@@ -1806,11 +1808,12 @@ test('T2: onPeerRelayDemoted syncs member state, restores relay ARQ profile, and
     networkId: NET_ID,
     joinedAt: 1,
   })
-  t.after(async () => {
+  const cleanup = createCleanupStack(t)
+  cleanup.rmTempDir(home)
+  cleanup.add(async () => {
     mgrB.close(); muxB.close(); engine.stop()
     for (const s of wsSockets) s.destroy()
     await new Promise((resolve) => server.close(resolve))
-    fs.rmSync(home, { recursive: true, force: true })
   })
 
   mgrB.beginPunch({ peerNodeId: identityA.nodeId, peerPublicKeyHex: identityA.publicKeyHex, lanEndpoints: [] })
@@ -1866,7 +1869,7 @@ test('T2: onPeerRelayDemoted syncs member state, restores relay ARQ profile, and
     },
   })
   await mgrB2.ready()
-  t.after(() => mgrB2.close())
+  cleanup.add(() => mgrB2.close())
   mgrB2.beginPunch({ peerNodeId: identityA.nodeId, peerPublicKeyHex: identityA.publicKeyHex, lanEndpoints: [`127.0.0.1:${rawSocketA.address().port}`] })
   for (const s of wsSockets) {
     if (!s.destroyed) {
@@ -2013,11 +2016,12 @@ test('T1 version-sync: parseSemver, compareSemver (with prerelease), evaluatePee
 })
 
 test('T2 ws-version-handshake: legacy 0.1.0 inference, peer-joined pluginOutdated, and version-incompatible stops reconnect', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway()
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
 
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-t2-engine-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  cleanup.rmTempDir(home)
   const stateFile = path.join(home, 'zen-remote-state.json')
   const identity = ensurePeerIdentity(stateFile)
   const networkId = randomHex(8)
@@ -2048,7 +2052,7 @@ test('T2 ws-version-handshake: legacy 0.1.0 inference, peer-joined pluginOutdate
     udpProbe: null,
     wsReconnectBaseMs: 30,
   })
-  t.after(() => engine.stop())
+  cleanup.add(() => engine.stop())
   engine.resumeFromState()
   await waitFor(() => engine.status().gatewayState === 'authorized', 'legacy gateway authorized')
   const legacyStatus = engine.status()
@@ -2684,9 +2688,10 @@ test('T5: one-way UDP blackhole and Ping-ok/Data-blackhole both demote symmetric
 })
 
 test('Task 4: relay ARQ profile uses window=160 (p2p stays 16) and onPunchFallback applies relay profile', async (t) => {
+  const cleanup = createCleanupStack(t)
   const clock = manualClock(Date.now())
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-t4-fallback-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  cleanup.rmTempDir(dir)
   const stateFile = path.join(dir, 'peer.json')
   const identityA = ensurePeerIdentity(stateFile)
   const identityB = generatePeerIdentity()
@@ -2754,7 +2759,7 @@ test('Task 4: relay ARQ profile uses window=160 (p2p stays 16) and onPunchFallba
     gatewayHttpOrigin: `http://127.0.0.1:${port}`,
     joinedAt: 1,
   })
-  t.after(async () => {
+  cleanup.add(async () => {
     for (const s of wsSockets) s.destroy()
     await new Promise((resolve) => server.close(resolve))
   })
@@ -2774,7 +2779,7 @@ test('Task 4: relay ARQ profile uses window=160 (p2p stays 16) and onPunchFallba
     relaySecret: () => 'secret',
   })
   muxB.ensureSession(identityA.nodeId, identityA.publicKeyHex, 'node-A')
-  t.after(() => muxB.close())
+  cleanup.add(() => muxB.close())
 
   let mountedFetch
   const engine = createPeerEngine({
@@ -2797,7 +2802,7 @@ test('Task 4: relay ARQ profile uses window=160 (p2p stays 16) and onPunchFallba
     },
     punch: { punchWindowMs: 200 },
   })
-  t.after(() => engine.stop())
+  cleanup.add(() => engine.stop())
   engine.resumeFromState()
   await waitFor(() => wsSockets.length >= 1 && mountedFetch !== undefined, 'engine mounted peer')
 
@@ -4295,8 +4300,9 @@ test('PeerEngine parses peer natType and portDelta from welcome, peer-joined, an
     ],
   })
 
+  const cleanup = createCleanupStack(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-nat-stride-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  cleanup.rmTempDir(home)
   const stateFile = path.join(home, 'zen-remote-state.json')
   const identity = ensurePeerIdentity(stateFile)
   writePeerNetwork(stateFile, {
@@ -4316,7 +4322,7 @@ test('PeerEngine parses peer natType and portDelta from welcome, peer-joined, an
     udpProbe: null,
     log: () => {},
   })
-  t.after(async () => {
+  cleanup.add(async () => {
     engine.stop()
     try { spySocket.close() } catch {}
     await gateway.close()
@@ -4545,11 +4551,12 @@ test('r-156 MF-5: stride updates stop probing obsolete targets and explicit null
 })
 
 test('PeerEngine delegates UDP socket ownership to PeerPunchManager, recovers on fatal error, re-runs STUN on new socket, and re-punches eligible peers', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway()
   const stunListener = await startProbeListener()
   const peerListener = await startProbeListener()
   const disabledPeerListener = await startProbeListener()
-  t.after(async () => {
+  cleanup.add(async () => {
     await disabledPeerListener.close()
     await peerListener.close()
     await stunListener.close()
@@ -4606,7 +4613,7 @@ test('PeerEngine delegates UDP socket ownership to PeerPunchManager, recovers on
   })
 
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-udp-recover-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  cleanup.rmTempDir(home)
   const stateFile = path.join(home, 'zen-remote-state.json')
   const identity = ensurePeerIdentity(stateFile)
   const networkId = randomHex(8)
@@ -4636,7 +4643,7 @@ test('PeerEngine delegates UDP socket ownership to PeerPunchManager, recovers on
     },
     log: (line) => logs.push(line),
   })
-  t.after(() => engine.stop())
+  cleanup.add(() => engine.stop())
   engine.resumeFromState()
 
   await waitFor(() => engine.status().gatewayState === 'authorized', 'engine authorized')
@@ -4719,9 +4726,10 @@ test('PeerEngine delegates UDP socket ownership to PeerPunchManager, recovers on
 })
 
 test('PeerEngine skips STUN while the primary UDP socket is recovering and probes once on the bound replacement', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway()
   const stunListener = await startProbeListener()
-  t.after(async () => {
+  cleanup.add(async () => {
     await stunListener.close()
     await gateway.close()
   })
@@ -4771,7 +4779,7 @@ test('PeerEngine skips STUN while the primary UDP socket is recovering and probe
   })
 
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-udp-stun-recover-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  cleanup.rmTempDir(home)
   const stateFile = path.join(home, 'zen-remote-state.json')
   const identity = ensurePeerIdentity(stateFile)
   const networkId = randomHex(8)
@@ -4793,7 +4801,7 @@ test('PeerEngine skips STUN while the primary UDP socket is recovering and probe
     punch: { enableIpv6: false },
     log: () => {},
   })
-  t.after(() => engine.stop())
+  cleanup.add(() => engine.stop())
   engine.resumeFromState()
 
   await waitFor(() => engine.status().gatewayState === 'authorized', 'engine authorized')
@@ -5113,8 +5121,9 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
   const gateway = await startFakeWsGateway()
   const stunListener = await startProbeListener()
   const clock = manualClock()
+  const cleanup = createCleanupStack(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-multi-loss-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  cleanup.rmTempDir(home)
   const stateFile = path.join(home, 'a-state.json')
   const identityA = ensurePeerIdentity(stateFile)
   const engineSocket = await openUdp()
@@ -5193,7 +5202,7 @@ test('onDirectLost: 12 peers losing direct in one tick coalesce forced STUN, hon
   const warnings = []
   const onWarning = (warning) => warnings.push(warning)
   process.on('warning', onWarning)
-  t.after(async () => {
+  cleanup.add(async () => {
     process.removeListener('warning', onWarning)
     const closing = peerEntries.map((peer) => waitClose(peer.sock))
     const engineClosing = waitClose(engineSocket)
@@ -5404,11 +5413,12 @@ test('reprobePunch clears active peerRelayHoldUntil and relayHoldStep so healthy
 })
 
 test('punch-coordinate honors startAfterMs via injected clock, clamps upper bound, and cancels superseded/dropped timers', async (t) => {
+  const cleanup = createCleanupStack(t)
   const clock = manualClock()
   const gateway = await startFakeWsGateway({ challenge: true })
   gateway.welcome = authorizedWelcome()
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-punch-start-after-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  cleanup.rmTempDir(home)
   const stateFile = path.join(home, 'zen-remote-state.json')
   const identity = ensurePeerIdentity(stateFile)
   writePeerNetwork(stateFile, {
@@ -5431,7 +5441,7 @@ test('punch-coordinate honors startAfterMs via injected clock, clamps upper boun
     clock,
     log: (line) => logs.push(line),
   })
-  t.after(async () => {
+  cleanup.add(async () => {
     engine.stop()
     await gateway.close()
     try { sock.close() } catch {}
@@ -5580,8 +5590,9 @@ test('delayed STUN (>500ms) WAN simulation: symmetric punch-coordinate with star
   gwA.welcome = authorizedWelcome({ peerDirectMaxRttMs: 0 })
   gwB.welcome = authorizedWelcome({ peerDirectMaxRttMs: 0 })
 
+  const cleanup = createCleanupStack(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-delayed-stun-wan-'))
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  cleanup.rmTempDir(home)
   const stateA = path.join(home, 'a-state.json')
   const stateB = path.join(home, 'b-state.json')
   const idA = ensurePeerIdentity(stateA)
@@ -5629,7 +5640,7 @@ test('delayed STUN (>500ms) WAN simulation: symmetric punch-coordinate with star
     punch: { punchIntervalMs: 100, punchRounds: 10, punchWindowMs: 1000 },
     log: (line) => logsB.push(line),
   })
-  t.after(async () => {
+  cleanup.add(async () => {
     engineA.stop()
     engineB.stop()
     await Promise.all([gwA.close(), gwB.close()])
@@ -6938,6 +6949,7 @@ test('MF-5: same-connection forceRelay welcome cancels an in-flight idle STUN re
 const { SimulatedNat } = require('./helpers/simulated-nat.cjs')
 
 test('stage diagnostics: stun_probe_failed, punch_zero_candidates, punch_symmetric_mismatch, peer natType, and punchCounters', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway({ challenge: true })
   const peerZero = generatePeerIdentity()
   const peerSym = generatePeerIdentity()
@@ -6951,8 +6963,8 @@ test('stage diagnostics: stun_probe_failed, punch_zero_candidates, punch_symmetr
     new Promise((r) => stunPrimary.bind(0, '127.0.0.1', r)),
     new Promise((r) => stunAlt.bind(0, '127.0.0.1', r)),
   ])
-  t.after(() => { try { stunPrimary.close() } catch {} })
-  t.after(() => { try { stunAlt.close() } catch {} })
+  cleanup.add(() => { try { stunPrimary.close() } catch {} })
+  cleanup.add(() => { try { stunAlt.close() } catch {} })
 
   const replyStun = (sock, portOffset) => (msg, rinfo) => {
     if (!stunRespond) return
@@ -6998,7 +7010,7 @@ test('stage diagnostics: stun_probe_failed, punch_zero_candidates, punch_symmetr
   })
 
   const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-diag-')), 'state.json')
-  t.after(() => fs.rmSync(path.dirname(stateFile), { recursive: true, force: true }))
+  cleanup.rmTempDir(path.dirname(stateFile))
   const identity = ensurePeerIdentity(stateFile)
   const pool = fakePool()
   const engine = createPeerEngine({
@@ -7013,8 +7025,8 @@ test('stage diagnostics: stun_probe_failed, punch_zero_candidates, punch_symmetr
     stunProbeTimeoutMs: 400,
     udpProbe: { primaryPort: stunPrimary.address().port, altPort: stunAlt.address().port },
   })
-  t.after(() => engine.stop())
-  t.after(() => gateway.close())
+  cleanup.add(() => engine.stop())
+  cleanup.add(() => gateway.close())
 
   const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
   assert.equal(joined.ok, true)
@@ -7039,7 +7051,7 @@ test('stage diagnostics: stun_probe_failed, punch_zero_candidates, punch_symmetr
   engine.stop()
   gateway.welcome = authorizedWelcome({ peers: [zeroPeerEntry] })
   const stateFile2 = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-diag2-')), 'state.json')
-  t.after(() => fs.rmSync(path.dirname(stateFile2), { recursive: true, force: true }))
+  cleanup.rmTempDir(path.dirname(stateFile2))
   const identity2 = ensurePeerIdentity(stateFile2)
   const telemetry2 = []
   const engine2 = createPeerEngine({
@@ -7054,7 +7066,7 @@ test('stage diagnostics: stun_probe_failed, punch_zero_candidates, punch_symmetr
     stunProbeTimeoutMs: 400,
     udpProbe: { primaryPort: stunPrimary.address().port, altPort: stunAlt.address().port },
   })
-  t.after(() => engine2.stop())
+  cleanup.add(() => engine2.stop())
 
   const joined2 = await engine2.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
   assert.equal(joined2.ok, true)
@@ -7083,10 +7095,12 @@ test('stage diagnostics: stun_probe_failed, punch_zero_candidates, punch_symmetr
 })
 
 test('stage diagnostics: one SimulatedNat link drop emits exactly one udp_keepalive_timeout (no duplicate demote/lost errors) and preserves lastDirectDemoteReason', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway({ challenge: true })
+  cleanup.add(() => gateway.close())
   const stunSock = dgram.createSocket('udp4')
   await new Promise((r) => stunSock.bind(0, '127.0.0.1', r))
-  t.after(() => { try { stunSock.close() } catch {} })
+  cleanup.add(() => { try { stunSock.close() } catch {} })
   stunSock.on('message', (msg, rinfo) => {
     let parsed
     try { parsed = JSON.parse(msg.toString('utf8')) } catch { return }
@@ -7104,7 +7118,7 @@ test('stage diagnostics: one SimulatedNat link drop emits exactly one udp_keepal
   const natB = new SimulatedNat({ type: 'port-restricted-cone' })
   const sockA = await natA.createClientSocket('engine-a')
   const sockB = await natB.createClientSocket('peer-b')
-  t.after(async () => {
+  cleanup.add(async () => {
     try { sockA.close() } catch {}
     try { sockB.close() } catch {}
     await natA.close()
@@ -7112,7 +7126,7 @@ test('stage diagnostics: one SimulatedNat link drop emits exactly one udp_keepal
   })
 
   const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-keepalive-')), 'state.json')
-  t.after(() => fs.rmSync(path.dirname(stateFile), { recursive: true, force: true }))
+  cleanup.rmTempDir(path.dirname(stateFile))
   const identityA = ensurePeerIdentity(stateFile)
   const identityB = generatePeerIdentity()
   const clockA = manualClock()
@@ -7142,7 +7156,7 @@ test('stage diagnostics: one SimulatedNat link drop emits exactly one udp_keepal
     reprobeIntervalMs: 60_000,
   })
   await mgrB.ready()
-  t.after(() => mgrB.close())
+  cleanup.add(() => mgrB.close())
 
   gateway.welcome = authorizedWelcome({
     peerDirectMaxRttMs: 0,
@@ -7179,8 +7193,7 @@ test('stage diagnostics: one SimulatedNat link drop emits exactly one udp_keepal
       reprobeIntervalMs: 60_000,
     },
   })
-  t.after(() => engine.stop())
-  t.after(() => gateway.close())
+  cleanup.add(() => engine.stop())
 
   const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
   assert.equal(joined.ok, true)
@@ -7235,15 +7248,15 @@ test('stage diagnostics: one SimulatedNat link drop emits exactly one udp_keepal
 
 const { buildPeerHandshakeEnvelope, generateEphemeralX25519 } = require('../lib/peer/crypto.js')
 
-async function startSymmetricStunPair(t) {
+async function startSymmetricStunPair(cleanup) {
   const primary = dgram.createSocket('udp4')
   const alt = dgram.createSocket('udp4')
   await Promise.all([
     new Promise((resolve) => primary.bind(0, '127.0.0.1', resolve)),
     new Promise((resolve) => alt.bind(0, '127.0.0.1', resolve)),
   ])
-  t.after(() => { try { primary.close() } catch {} })
-  t.after(() => { try { alt.close() } catch {} })
+  cleanup.add(() => { try { primary.close() } catch {} })
+  cleanup.add(() => { try { alt.close() } catch {} })
   const reply = (sock, offset) => (msg, rinfo) => {
     let parsed
     try { parsed = JSON.parse(msg.toString('utf8')) } catch { return }
@@ -7265,15 +7278,16 @@ async function startSymmetricStunPair(t) {
 }
 
 test('stage diagnostics: duplicate punch coordinates count one attempt, and reprobe plus idle HELLO revival keep attempts matched to fallbacks', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway({ challenge: true })
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
   const peer = generatePeerIdentity()
   const sock1 = await openUdp()
   const sock2 = await openUdp()
   const sock3 = await openUdp()
-  t.after(() => { try { sock1.close() } catch {} })
-  t.after(() => { try { sock2.close() } catch {} })
-  t.after(() => { try { sock3.close() } catch {} })
+  cleanup.add(() => { try { sock1.close() } catch {} })
+  cleanup.add(() => { try { sock2.close() } catch {} })
+  cleanup.add(() => { try { sock3.close() } catch {} })
   const endpointOf = (sock) => `127.0.0.1:${sock.address().port}`
   gateway.welcome = authorizedWelcome({
     peers: [{
@@ -7287,10 +7301,10 @@ test('stage diagnostics: duplicate punch coordinates count one attempt, and repr
     }],
   })
   const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-attempts-')), 'state.json')
-  t.after(() => fs.rmSync(path.dirname(stateFile), { recursive: true, force: true }))
+  cleanup.rmTempDir(path.dirname(stateFile))
   const identity = ensurePeerIdentity(stateFile)
   const engineSock = await openUdp()
-  t.after(() => { try { engineSock.close() } catch {} })
+  cleanup.add(() => { try { engineSock.close() } catch {} })
   const clock = manualClock(1000)
   const telemetry = []
   const engine = createPeerEngine({
@@ -7307,7 +7321,7 @@ test('stage diagnostics: duplicate punch coordinates count one attempt, and repr
     onTelemetryError: (ev) => telemetry.push(ev.errorCode),
     punch: { reprobeInitialDelaysMs: [5000, 15000] },
   })
-  t.after(() => engine.stop())
+  cleanup.add(() => engine.stop())
 
   const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
   assert.equal(joined.ok, true)
@@ -7384,9 +7398,10 @@ test('stage diagnostics: duplicate punch coordinates count one attempt, and repr
 })
 
 test('stage diagnostics: symmetric+symmetric with zero candidates reports zero-candidates, not symmetric-mismatch', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway({ challenge: true })
-  t.after(() => gateway.close())
-  const stun = await startSymmetricStunPair(t)
+  cleanup.add(() => gateway.close())
+  const stun = await startSymmetricStunPair(cleanup)
   const peer = generatePeerIdentity()
   gateway.welcome = authorizedWelcome({
     peers: [{
@@ -7400,10 +7415,10 @@ test('stage diagnostics: symmetric+symmetric with zero candidates reports zero-c
     }],
   })
   const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-sym-zero-')), 'state.json')
-  t.after(() => fs.rmSync(path.dirname(stateFile), { recursive: true, force: true }))
+  cleanup.rmTempDir(path.dirname(stateFile))
   const identity = ensurePeerIdentity(stateFile)
   const engineSock = await openUdp()
-  t.after(() => { try { engineSock.close() } catch {} })
+  cleanup.add(() => { try { engineSock.close() } catch {} })
   const clock = manualClock(1000)
   const telemetry = []
   const engine = createPeerEngine({
@@ -7419,7 +7434,7 @@ test('stage diagnostics: symmetric+symmetric with zero candidates reports zero-c
     udpProbe: { primaryPort: stun.primaryPort, altPort: stun.altPort },
     onTelemetryError: (ev) => telemetry.push(ev.errorCode),
   })
-  t.after(() => engine.stop())
+  cleanup.add(() => engine.stop())
 
   const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
   assert.equal(joined.ok, true)
@@ -7438,12 +7453,13 @@ test('stage diagnostics: symmetric+symmetric with zero candidates reports zero-c
 })
 
 test('stage diagnostics: symmetric+symmetric with an observed HELLO reports ack-timeout, not symmetric-mismatch', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway({ challenge: true })
-  t.after(() => gateway.close())
-  const stun = await startSymmetricStunPair(t)
+  cleanup.add(() => gateway.close())
+  const stun = await startSymmetricStunPair(cleanup)
   const peer = generatePeerIdentity()
   const remote = await openUdp()
-  t.after(() => { try { remote.close() } catch {} })
+  cleanup.add(() => { try { remote.close() } catch {} })
   const remoteEndpoint = `127.0.0.1:${remote.address().port}`
   gateway.welcome = authorizedWelcome({
     peers: [{
@@ -7457,10 +7473,10 @@ test('stage diagnostics: symmetric+symmetric with an observed HELLO reports ack-
     }],
   })
   const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-sym-hello-')), 'state.json')
-  t.after(() => fs.rmSync(path.dirname(stateFile), { recursive: true, force: true }))
+  cleanup.rmTempDir(path.dirname(stateFile))
   const identity = ensurePeerIdentity(stateFile)
   const engineSock = await openUdp()
-  t.after(() => { try { engineSock.close() } catch {} })
+  cleanup.add(() => { try { engineSock.close() } catch {} })
   const clock = manualClock(1000)
   const telemetry = []
   const engine = createPeerEngine({
@@ -7476,7 +7492,7 @@ test('stage diagnostics: symmetric+symmetric with an observed HELLO reports ack-
     udpProbe: { primaryPort: stun.primaryPort, altPort: stun.altPort },
     onTelemetryError: (ev) => telemetry.push(ev.errorCode),
   })
-  t.after(() => engine.stop())
+  cleanup.add(() => engine.stop())
 
   const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
   assert.equal(joined.ok, true)
@@ -7514,11 +7530,12 @@ test('stage diagnostics: symmetric+symmetric with an observed HELLO reports ack-
 })
 
 test('stage diagnostics: a welcome without usable STUN ports reports unavailable without failures or periodic re-probes', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway({ challenge: true })
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
   gateway.welcome = authorizedWelcome()
   const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-stun-none-')), 'state.json')
-  t.after(() => fs.rmSync(path.dirname(stateFile), { recursive: true, force: true }))
+  cleanup.rmTempDir(path.dirname(stateFile))
   const identity = ensurePeerIdentity(stateFile)
   const clock = manualClock(1000)
   const telemetry = []
@@ -7534,7 +7551,7 @@ test('stage diagnostics: a welcome without usable STUN ports reports unavailable
     pathReportMs: 1000,
     onTelemetryError: (ev) => telemetry.push(ev.errorCode),
   })
-  t.after(() => engine.stop())
+  cleanup.add(() => engine.stop())
 
   const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
   assert.equal(joined.ok, true)
@@ -7555,11 +7572,12 @@ test('stage diagnostics: a welcome without usable STUN ports reports unavailable
 })
 
 test('stage diagnostics: stunProbeLatencyMs follows the injected clock and ignores wall-clock delay', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway({ challenge: true })
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
   const stunSock = dgram.createSocket('udp4')
   await new Promise((resolve) => stunSock.bind(0, '127.0.0.1', resolve))
-  t.after(() => { try { stunSock.close() } catch {} })
+  cleanup.add(() => { try { stunSock.close() } catch {} })
   gateway.welcome = authorizedWelcome()
   const clock = manualClock(5000)
   let probes = 0
@@ -7580,7 +7598,7 @@ test('stage diagnostics: stunProbeLatencyMs follows the injected clock and ignor
     setTimeout(reply, 45)
   })
   const stateFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'zr-stun-latency-')), 'state.json')
-  t.after(() => fs.rmSync(path.dirname(stateFile), { recursive: true, force: true }))
+  cleanup.rmTempDir(path.dirname(stateFile))
   const identity = ensurePeerIdentity(stateFile)
   const engine = createPeerEngine({
     stateFile,
@@ -7594,7 +7612,7 @@ test('stage diagnostics: stunProbeLatencyMs follows the injected clock and ignor
     stunProbeTimeoutMs: 400,
     udpProbe: { primaryPort: stunSock.address().port },
   })
-  t.after(() => engine.stop())
+  cleanup.add(() => engine.stop())
 
   const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
   assert.equal(joined.ok, true)
@@ -7652,11 +7670,12 @@ test('createPeerEngine: destructured status() and stop() work as standalone call
 })
 
 test('deterministic stop: cancels pending control-channel reconnect backoff so no further reconnects occur', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway({ challenge: true })
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
   gateway.welcome = authorizedWelcome()
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-stop-reconnect-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  cleanup.rmTempDir(dir)
   const stateFile = path.join(dir, 'state.json')
   const identity = ensurePeerIdentity(stateFile)
   const clock = manualClock(1000)
@@ -7673,7 +7692,7 @@ test('deterministic stop: cancels pending control-channel reconnect backoff so n
     wsReconnectBaseMs: 200,
     pathReportMs: 60_000,
   })
-  t.after(() => engine.stop())
+  cleanup.add(() => engine.stop())
 
   const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
   assert.equal(joined.ok, true)
@@ -7700,14 +7719,15 @@ test('deterministic stop: cancels pending control-channel reconnect backoff so n
 })
 
 test('deterministic stop: cancels pending STUN refresh and punch scheduling so no further probes or sends occur', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway({ challenge: true })
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
   const stunSock = dgram.createSocket('udp4')
   await new Promise((resolve) => stunSock.bind(0, '127.0.0.1', resolve))
-  t.after(() => { try { stunSock.close() } catch {} })
+  cleanup.add(() => { try { stunSock.close() } catch {} })
   const remoteSock = dgram.createSocket('udp4')
   await new Promise((resolve) => remoteSock.bind(0, '127.0.0.1', resolve))
-  t.after(() => { try { remoteSock.close() } catch {} })
+  cleanup.add(() => { try { remoteSock.close() } catch {} })
 
   let stunProbes = 0
   stunSock.on('message', (msg, rinfo) => {
@@ -7729,7 +7749,7 @@ test('deterministic stop: cancels pending STUN refresh and punch scheduling so n
 
   gateway.welcome = authorizedWelcome()
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-stop-stun-punch-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  cleanup.rmTempDir(dir)
   const stateFile = path.join(dir, 'state.json')
   const identity = ensurePeerIdentity(stateFile)
   const peerActive = generatePeerIdentity()
@@ -7750,7 +7770,7 @@ test('deterministic stop: cancels pending STUN refresh and punch scheduling so n
     stunProbeTimeoutMs: 200,
     udpProbe: { primaryPort: stunSock.address().port },
   })
-  t.after(() => engine.stop())
+  cleanup.add(() => engine.stop())
 
   const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
   assert.equal(joined.ok, true)
@@ -7984,11 +8004,12 @@ test('active-endpoint-aware re-anchoring: reflexive rotation while punching merg
 })
 
 test('lan-endpoints-update: UDP socket recovery reports new port before STUN probe without WS reconnect or duplicates', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway({ challenge: true })
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
   const stunSock = dgram.createSocket('udp4')
   await new Promise((resolve) => stunSock.bind(0, '127.0.0.1', resolve))
-  t.after(() => { try { stunSock.close() } catch {} })
+  cleanup.add(() => { try { stunSock.close() } catch {} })
 
   const stunPortsSeen = []
   stunSock.on('message', (msg, rinfo) => {
@@ -8007,7 +8028,7 @@ test('lan-endpoints-update: UDP socket recovery reports new port before STUN pro
 
   gateway.welcome = authorizedWelcome({ continuityId: CONTINUITY_ID })
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-lan-update-recover-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  cleanup.rmTempDir(dir)
   const stateFile = path.join(dir, 'state.json')
   const identity = ensurePeerIdentity(stateFile)
   const createdUdp4 = []
@@ -8038,7 +8059,7 @@ test('lan-endpoints-update: UDP socket recovery reports new port before STUN pro
     udpProbe: { primaryPort: stunSock.address().port },
     punch: { enableIpv6: false },
   })
-  t.after(() => engine.stop())
+  cleanup.add(() => engine.stop())
 
   const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
   assert.equal(joined.ok, true)
@@ -8076,12 +8097,13 @@ test('lan-endpoints-update: UDP socket recovery reports new port before STUN pro
 })
 
 test('lan-endpoints-update: adding a local interface while WS stays online syncs new candidates without duplicates', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway({ challenge: true })
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
 
   gateway.welcome = authorizedWelcome({ continuityId: CONTINUITY_ID })
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-lan-update-nic-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  cleanup.rmTempDir(dir)
   const stateFile = path.join(dir, 'state.json')
   const identity = ensurePeerIdentity(stateFile)
   const injectedSock = await openUdp()
@@ -8113,7 +8135,7 @@ test('lan-endpoints-update: adding a local interface while WS stays online syncs
     udpProbe: null,
     punch: { enableIpv6: false },
   })
-  t.after(() => engine.stop())
+  cleanup.add(() => engine.stop())
 
   const joined = await engine.joinNetwork(`zr-net+insecure://127.0.0.1:${gateway.port}/${NET_ID}#join-key`)
   assert.equal(joined.ok, true)

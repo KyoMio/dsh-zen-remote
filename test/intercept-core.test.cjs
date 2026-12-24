@@ -8,6 +8,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { request } = require('./util.cjs')
+const { waitFor } = require('./helpers/wait.cjs')
 const routes = require('../lib/client-routes.js')
 const { checkGatewayShape } = require('../lib/intercept-shape.js')
 const { installIntercept, behaviorSelfCheck, runSelfCheck, CLIENT_METHOD_FIELDS, OPTIONAL_CLIENT_METHOD_FIELDS, REMOTE_READ_METHODS, REMOTE_UPLINK_STREAM_METHODS, SESSION_STREAM_HOLD_ENDPOINTS, isRemoteWrite, rewriteFrame, rewriteRemoteEventFrame } = require('../lib/intercept.js')
@@ -3436,9 +3437,9 @@ test('worktreeUi/follow reopens in place after post-first-frame relay outage and
       }
     })()
 
-    while (queues.length < 1) await Promise.resolve()
+    await waitFor(() => queues.length >= 1, { timeoutMs: 2000, intervalMs: 0, maxIterations: 1000, label: 'worktreeUi/follow initial stream opened' })
     queues[0].push({ directory: '/srv/a', checkout: { state: 'none' }, worktree: { editable: true, blocker: null } })
-    while (received.length < 1) await new Promise((r) => setTimeout(r, 5))
+    await waitFor(() => received.length >= 1, { timeoutMs: 2000, intervalMs: 5, label: 'worktreeUi/follow first frame received' })
 
     relay.transition('offline')
     queues[0].fail(new RelayError('offline', 'link down'))
@@ -3446,9 +3447,9 @@ test('worktreeUi/follow reopens in place after post-first-frame relay outage and
     assert.equal(queues.length, 1, 'waits while offline')
 
     relay.transition('online')
-    while (queues.length < 2) await new Promise((r) => setTimeout(r, 5))
+    await waitFor(() => queues.length >= 2, { timeoutMs: 2000, intervalMs: 5, label: 'worktreeUi/follow stream reopened after online' })
     queues[1].push({ directory: '/srv/b', checkout: { state: 'none' }, worktree: { editable: false, blocker: null } })
-    while (received.length < 2) await new Promise((r) => setTimeout(r, 5))
+    await waitFor(() => received.length >= 2, { timeoutMs: 2000, intervalMs: 5, label: 'worktreeUi/follow second frame received' })
     assert.equal(received[0].directory, '/srv/a')
     assert.equal(received[1].directory, '/srv/b')
 
@@ -3483,9 +3484,9 @@ test('worktreeUi/follow reopens in place after post-first-frame relay outage and
         received.push(frame)
       }
     })()
-    while (queues.length < 1) await Promise.resolve()
+    await waitFor(() => queues.length >= 1, { timeoutMs: 2000, intervalMs: 0, maxIterations: 1000, label: 'worktreeUi/follow stream opened before outage abort' })
     queues[0].push({ directory: '/srv/a', checkout: { state: 'none' }, worktree: {} })
-    while (received.length < 1) await new Promise((r) => setTimeout(r, 5))
+    await waitFor(() => received.length >= 1, { timeoutMs: 2000, intervalMs: 5, label: 'worktreeUi/follow frame received before outage abort' })
 
     relay.transition('offline')
     queues[0].fail(new RelayError('offline', 'link down'))
@@ -3520,7 +3521,7 @@ test('worktreeUi/follow reopens in place after post-first-frame relay outage and
         )
         const iter = stream[Symbol.asyncIterator]()
         const pending = iter.next()
-        while (queues.length < 1) await Promise.resolve()
+        await waitFor(() => queues.length >= 1, { timeoutMs: 2000, intervalMs: 0, maxIterations: 1000, label: `worktreeUi/follow stream opened for ${code}` })
         queues[0].fail(new RelayError(code, code))
         await pending
       },
@@ -3610,7 +3611,7 @@ test('R1/T2/T6: in-flight session/events returning after unshared or not-shared 
     }
     // Seed one cached page so stats().pageCount proves real eviction (T6)
     const seedPromise = gateway.rpcBridge('session/events', { args: seedPageArgs }, undefined, undefined)
-    while (pendingPages.length < 1) await new Promise((r) => setTimeout(r, 5))
+    await waitFor(() => pendingPages.length >= 1, { timeoutMs: 2000, intervalMs: 5, label: 'seed session/events request captured' })
     pendingPages[0].resolve({
       records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1700000000000, data: { text: 'seed' } } }],
       hasMore: false,
@@ -3620,11 +3621,11 @@ test('R1/T2/T6: in-flight session/events returning after unshared or not-shared 
     assert.equal(handle.historyCacheStats().pageCount, 1)
 
     const inFlightPage = gateway.rpcBridge('session/events', { args: pageArgs }, undefined, undefined)
-    while (pendingPages.length < 2 || failFollow === undefined) await new Promise((r) => setTimeout(r, 5))
+    await waitFor(() => pendingPages.length >= 2 && failFollow !== undefined, { timeoutMs: 2000, intervalMs: 5, label: 'in-flight session/events and session/follow registered' })
 
     if (trigger === 'unshared') {
       failFollow(new RelayError('unshared', 'gone', undefined, 'manual'))
-      while (handle.diagnostics().closedSessions.length === 0) await new Promise((r) => setTimeout(r, 5))
+      await waitFor(() => handle.diagnostics().closedSessions.length > 0, { timeoutMs: 2000, intervalMs: 5, label: 'unshared session recorded in closedSessions' })
       assert.deepEqual(handle.diagnostics().closedSessions, [{ sessionId: VIRTUAL_ID, reason: 'manual' }])
     } else {
       const revoked = await gateway.rpcBridge('session/rename', { args: { request: { sessionId: VIRTUAL_ID, title: 'x' } } }, undefined, undefined)

@@ -10,6 +10,7 @@ const path = require('node:path')
 const net = require('node:net')
 const http = require('node:http')
 const { REMOTE_HEADERS, startMockTarget, startGateway, startGatewayAt, request, cookieFrom, pairDevice, stopAll } = require('./util.cjs')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
 let SHARED_PORT = 0
 let sharedTarget
@@ -228,12 +229,13 @@ test('v1 state file is archived, not loaded', async (t) => {
 })
 
 test('paired devices survive a gateway restart', async (t) => {
+  const cleanup = createCleanupStack(t)
   const target = await startMockTarget(0)
-  t.after(() => new Promise((resolve) => target.close(() => resolve())))
+  cleanup.add(() => new Promise((resolve) => target.close(() => resolve())))
   const targetPort = target.address().port
   const gw1 = startGateway(0, targetPort)
-  t.after(() => stopAll(null, gw1.child, { keepHome: true }))
-  t.after(() => fs.rmSync(gw1.home, { recursive: true, force: true }))
+  cleanup.rmTempDir(gw1.home)
+  cleanup.add(() => stopAll(null, gw1.child, { keepHome: true }))
   const port1 = await gw1.ready
   let cookie
   try {
@@ -241,7 +243,7 @@ test('paired devices survive a gateway restart', async (t) => {
   } finally { await stopAll(null, gw1.child, { keepHome: true }) }
   const gw2 = startGatewayAt(gw1.home, 0, targetPort)
   gw2.child._zrHome = gw1.home
-  t.after(() => stopAll(null, gw2.child))
+  cleanup.add(() => stopAll(null, gw2.child))
   const port2 = await gw2.ready
   try {
     const page = await request(port2, { path: '/', headers: { ...REMOTE_HEADERS, cookie } })
