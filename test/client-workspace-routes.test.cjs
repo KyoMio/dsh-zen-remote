@@ -712,6 +712,7 @@ test('I2 & I3: workspace remove cascades across merger and all intercept session
   const remoteWs = makeAsyncQueue()
   const remoteEv = makeAsyncQueue()
   let followS1 = makeAsyncQueue()
+  const followS1b = makeAsyncQueue()
   const followS2 = makeAsyncQueue()
   let s1OpenCount = 0
 
@@ -757,6 +758,7 @@ test('I2 & I3: workspace remove cascades across merger and all intercept session
           s1OpenCount += 1
           return followS1.iterable
         }
+        if (sid === 's1b') return followS1b.iterable
         if (sid === 's2') return followS2.iterable
       }
       return makeAsyncQueue().iterable
@@ -773,6 +775,7 @@ test('I2 & I3: workspace remove cascades across merger and all intercept session
     remoteWs.end()
     remoteEv.end()
     followS1.end()
+    followS1b.end()
     followS2.end()
     handle.uninstall()
   })
@@ -790,7 +793,7 @@ test('I2 & I3: workspace remove cascades across merger and all intercept session
     type: 'baseline',
     value: {
       items: [
-        { workspaceId: 'ws1', title: 'One', sessionIds: ['s1', 's-shared'] },
+        { workspaceId: 'ws1', title: 'One', sessionIds: ['s1', 's1b', 's-shared'] },
         { workspaceId: 'ws2', title: 'Two', sessionIds: ['s2', 's-shared'] },
       ],
       archivedSessionIds: ['s1'],
@@ -805,6 +808,12 @@ test('I2 & I3: workspace remove cascades across merger and all intercept session
   followS1.push({ type: 'snapshot', header: { id: 's1', cwd: '/repo/ws1' }, cursor: 1, records: [], hasMore: false })
   await f1InitRead
   await f1Init.return()
+
+  const f1bInit = (await rawGateway.openWireStream('session/follow', { args: { request: { address: { kind: 'session', sessionId: toVirtual(SRV_A, 's1b') } } } }))[Symbol.asyncIterator]()
+  const f1bInitRead = f1bInit.next()
+  followS1b.push({ type: 'snapshot', header: { id: 's1b', cwd: '/repo/ws1b' }, cursor: 1, records: [], hasMore: false })
+  await f1bInitRead
+  await f1bInit.return()
 
   const f2Init = (await rawGateway.openWireStream('session/follow', { args: { request: { address: { kind: 'session', sessionId: toVirtual(SRV_A, 's2') } } } }))[Symbol.asyncIterator]()
   const f2InitRead = f2Init.next()
@@ -844,7 +853,8 @@ test('I2 & I3: workspace remove cascades across merger and all intercept session
     () => `s1 added (saw ${JSON.stringify(evFrames)})`,
   )
 
-  // Now remove ws1.
+  // Now remove ws1; s1b never received unshared so this independently proves remove clears historyCache.
+  assert.ok(historyCache.getSnapshot(SRV_A, 's1b') !== undefined, 's1b cached before ws1 remove')
   remoteWs.push({ type: 'remove', workspaceId: 'ws1' })
   await waitFor(() => wsFrames.some((f) => f.type === 'remove' && f.workspaceId === toVirtual(SRV_A, 'ws1')), 'ws1 remove frame')
   await waitFor(() => evFrames.some((f) => f.event === 'api-session/removed' && f.args?.[0] === toVirtual(SRV_A, 's1')), 's1 removed event')
@@ -854,7 +864,9 @@ test('I2 & I3: workspace remove cascades across merger and all intercept session
   assert.equal(handle.virtualizeWorkspaceId(SRV_A, 'ws1'), toVirtual(SRV_A, '#1~ws1'))
   assert.equal(handle.diagnostics().closedSessions.some((c) => c.sessionId === toVirtual(SRV_A, 's1')), false)
   assert.equal(handle.resolveRemoteFileScope('/repo/ws1/a.png'), undefined)
+  assert.equal(handle.resolveRemoteFileScope('/repo/ws1b/a.png'), undefined)
   assert.equal(historyCache.getSnapshot(SRV_A, 's1'), undefined)
+  assert.equal(historyCache.getSnapshot(SRV_A, 's1b'), undefined)
   assert.ok(historyCache.getSnapshot(SRV_A, 's2') !== undefined, 'sibling workspace session cache stays intact')
   assert.ok(historyCache.getSnapshot(SRV_A, 's-shared') !== undefined, 'session moved to ws2 survives')
 
@@ -1332,6 +1344,7 @@ test('MF-4: baseline and replace dropping a workspace run full delete cascade wh
     const remoteWs = makeAsyncQueue()
     const remoteEv = makeAsyncQueue()
     const followS1 = makeAsyncQueue()
+    const followS1b = makeAsyncQueue()
     const followS2 = makeAsyncQueue()
     const rawGateway = {
       async openWireStream(endpoint) {
@@ -1352,6 +1365,7 @@ test('MF-4: baseline and replace dropping a workspace run full delete cascade wh
           return {
             items: [
               { sessionId: 's1', cwd: '/repo/w1', updatedAt: 10 },
+              { sessionId: 's1b', cwd: '/repo/w1b', updatedAt: 12 },
               { sessionId: 's-mig', cwd: '/repo/mig', updatedAt: 15 },
               { sessionId: 's2', cwd: '/repo/w2', updatedAt: 20 },
             ],
@@ -1365,6 +1379,7 @@ test('MF-4: baseline and replace dropping a workspace run full delete cascade wh
         if (namespace === 'session' && method === 'follow') {
           const sid = args?.request?.address?.sessionId
           if (sid === 's1') return followS1.iterable
+          if (sid === 's1b') return followS1b.iterable
           if (sid === 's2') return followS2.iterable
         }
         return makeAsyncQueue().iterable
@@ -1388,7 +1403,7 @@ test('MF-4: baseline and replace dropping a workspace run full delete cascade wh
       getCurrentSession: () => ({ kind: 'open', sessionId: 'local-1' }),
     })
     t.after(() => {
-      localWs.end(); localEv.end(); localFollow.end(); remoteWs.end(); remoteEv.end(); followS1.end(); followS2.end(); handle.uninstall()
+      localWs.end(); localEv.end(); localFollow.end(); remoteWs.end(); remoteEv.end(); followS1.end(); followS1b.end(); followS2.end(); handle.uninstall()
     })
 
     const wsFrames = []
@@ -1401,7 +1416,7 @@ test('MF-4: baseline and replace dropping a workspace run full delete cascade wh
       type: 'baseline',
       value: {
         items: [
-          { workspaceId: 'w1', title: 'W1', sessionIds: ['s1', 's-mig'] },
+          { workspaceId: 'w1', title: 'W1', sessionIds: ['s1', 's1b', 's-mig'] },
           { workspaceId: 'w2', title: 'W2', sessionIds: ['s2'] },
         ],
         archivedSessionIds: [],
@@ -1422,15 +1437,20 @@ test('MF-4: baseline and replace dropping a workspace run full delete cascade wh
       () => handle.diagnostics().closedSessions.some((c) => c.sessionId === toVirtual(SRV_A, 's1')),
       `${frameType} s1 closed`,
     )
+    const f1b = (await rawGateway.openWireStream('session/follow', { args: { request: { address: { kind: 'session', sessionId: toVirtual(SRV_A, 's1b') } } } }))[Symbol.asyncIterator]()
+    const f1bSnap = f1b.next()
+    followS1b.push({ type: 'snapshot', header: { id: 's1b', cwd: '/repo/w1b' }, cursor: 1, records: [], hasMore: false })
+    await f1bSnap
+    await f1b.return()
     const fLocal = (await rawGateway.openWireStream('session/follow', { args: { request: { address: { kind: 'session', sessionId: 'local-1' } } } }))[Symbol.asyncIterator]()
     const fLocalRead = fLocal.next()
     localFollow.push({ type: 'snapshot', header: { id: 'local-1', cwd: '/local' }, cursor: 0, records: [], hasMore: false })
     await fLocalRead
     historyCache.putSnapshot(SRV_A, 's-mig', { type: 'snapshot', header: { id: 's-mig', cwd: '/repo/mig' }, cursor: 1, records: [], hasMore: false }, 'visited')
     historyCache.putSnapshot(SRV_A, 's2', { type: 'snapshot', header: { id: 's2', cwd: '/repo/w2' }, cursor: 1, records: [], hasMore: false }, 'visited')
-    remoteWs.push({ type: 'upsert', workspace: { workspaceId: 'w1', title: 'W1', sessionIds: ['s-mig'] } })
+    remoteWs.push({ type: 'upsert', workspace: { workspaceId: 'w1', title: 'W1', sessionIds: ['s1b', 's-mig'] } })
     await waitFor(
-      () => wsFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === toVirtual(SRV_A, 'w1') && f.workspace?.sessionIds?.length === 2),
+      () => wsFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === toVirtual(SRV_A, 'w1') && f.workspace?.sessionIds?.length === 3),
       `${frameType} s1 tombstoned`,
     )
     nowMs += 2_001
@@ -1439,6 +1459,7 @@ test('MF-4: baseline and replace dropping a workspace run full delete cascade wh
       () => wsFrames.some((f) => f.type === 'archived' && f.archivedSessionIds?.includes(toVirtual(SRV_A, 's1'))),
       `${frameType} s1 hidden in archived`,
     )
+    assert.ok(historyCache.getSnapshot(SRV_A, 's1b') !== undefined, `${frameType} s1b cached before drop`)
     remoteWs.push({
       type: frameType,
       value: {
@@ -1453,7 +1474,9 @@ test('MF-4: baseline and replace dropping a workspace run full delete cascade wh
 
     assert.equal(handle.diagnostics().closedSessions.some((c) => c.sessionId === toVirtual(SRV_A, 's1')), false)
     assert.equal(handle.resolveRemoteFileScope('/repo/w1/a.png'), undefined)
+    assert.equal(handle.resolveRemoteFileScope('/repo/w1b/a.png'), undefined)
     assert.equal(historyCache.getSnapshot(SRV_A, 's1'), undefined)
+    assert.equal(historyCache.getSnapshot(SRV_A, 's1b'), undefined, `${frameType} s1b cleared without unshared`)
     assert.ok(historyCache.getSnapshot(SRV_A, 's-mig') !== undefined, `${frameType} migrated session survives`)
     assert.ok(historyCache.getSnapshot(SRV_A, 's2') !== undefined, `${frameType} sibling session survives`)
     const lastArchived = [...wsFrames].reverse().find((f) => f.type === 'archived')
@@ -1854,4 +1877,432 @@ test('E2E loopback: Client Route -> RelayClient -> real createRelayHandler (fs/l
   assert.equal(deleted.json.deleted, true)
   assert.equal(deleted.json.virtualWorkspaceId, `zr~${SRV_A}~ws-1`)
   assert.deepEqual(deleted.json.unsharedVirtualSessionIds, [`zr~${SRV_A}~sess-1`])
+})
+
+test('MF-1: dual-host merged session/list discards removed server batch even after purgeRemovedServer clears sessionPurgedAtSeq', async (t) => {
+  const { installIntercept } = await loadIntercept()
+  const { toVirtual } = await loadVirtualId()
+
+  const localWs = makeAsyncQueue()
+  const wsA = makeAsyncQueue()
+  const wsB = makeAsyncQueue()
+  const listB = makeDeferred()
+  let aListCalls = 0
+  let bListCalls = 0
+
+  const rawGateway = {
+    async openWireStream(endpoint) {
+      if (endpoint === 'workspace/follow') return localWs.iterable
+      return makeAsyncQueue().iterable
+    },
+    async dispatchRpc(endpoint) {
+      if (endpoint === 'session/list') return { ok: true, value: { items: [{ sessionId: 'local-1', updatedAt: 1 }] } }
+      return { ok: true, value: undefined }
+    },
+  }
+  const clientA = fakeRelay({
+    state: 'online',
+    handshakeInfo: { relayProtocol: 1, serverId: SRV_A, serverName: 'A', dshVersion: '0.4.0-alpha.1', fingerprints: {} },
+    invoke(namespace, method) {
+      if (namespace === 'session' && method === 'list') {
+        aListCalls += 1
+        return Promise.resolve({ items: [{ sessionId: 'p', cwd: '/repo/a-w1', updatedAt: 10 }] })
+      }
+      return Promise.resolve({})
+    },
+    openStream(namespace, method) {
+      if (namespace === 'workspace' && method === 'follow') return wsA.iterable
+      return makeAsyncQueue().iterable
+    },
+  })
+  const clientB = fakeRelay({
+    state: 'online',
+    handshakeInfo: { relayProtocol: 1, serverId: SRV_B, serverName: 'B', dshVersion: '0.4.0-alpha.1', fingerprints: {} },
+    invoke(namespace, method) {
+      if (namespace === 'session' && method === 'list') {
+        bListCalls += 1
+        return listB.promise
+      }
+      return Promise.resolve({})
+    },
+    openStream(namespace, method) {
+      if (namespace === 'workspace' && method === 'follow') return wsB.iterable
+      return makeAsyncQueue().iterable
+    },
+  })
+  const pool = fakePool([
+    { entryId: 'ea', serverId: SRV_A, serverName: 'A', serverUrl: 'http://10.0.0.1:3080', client: clientA },
+    { entryId: 'eb', serverId: SRV_B, serverName: 'B', serverUrl: 'http://10.0.0.2:3080', client: clientB },
+  ])
+  const handle = installIntercept({ raw: rawGateway, pool, prewarm: false })
+  t.after(() => {
+    localWs.end(); wsA.end(); wsB.end(); handle.uninstall()
+  })
+
+  const wsFrames = []
+  drainStream((await rawGateway.openWireStream('workspace/follow', { args: {} }))[Symbol.asyncIterator](), wsFrames)
+  localWs.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+  wsA.push({ type: 'baseline', value: { items: [{ workspaceId: 'w1', title: 'A1', sessionIds: ['p'] }], archivedSessionIds: [], pinnedSessionIds: [] } })
+  wsB.push({ type: 'baseline', value: { items: [{ workspaceId: 'wb', title: 'B1', sessionIds: ['b1'] }], archivedSessionIds: [], pinnedSessionIds: [] } })
+  await waitFor(() => wsFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === toVirtual(SRV_A, 'w1')), 'A w1 upsert')
+
+  const pendingList = rawGateway.dispatchRpc('session/list', { args: { _request: {} } })
+  await waitFor(() => aListCalls === 1 && bListCalls === 1, 'both session/list calls issued')
+  await new Promise((resolve) => setTimeout(resolve, 10))
+
+  wsA.push({ type: 'remove', workspaceId: 'w1' })
+  await waitFor(() => wsFrames.some((f) => f.type === 'remove' && f.workspaceId === toVirtual(SRV_A, 'w1')), 'A w1 remove')
+  assert.equal(pool.unpair('ea'), true)
+  handle.notePoolEvent({ removedServerId: SRV_A })
+
+  listB.resolve({ items: [{ sessionId: 'b1', cwd: '/repo/b-w1', updatedAt: 20 }] })
+  const merged = await pendingList
+  assert.equal(merged.ok, true)
+  assert.deepEqual(
+    merged.value.items.map((item) => item.sessionId),
+    ['local-1', toVirtual(SRV_B, 'b1')],
+  )
+  assert.equal(handle.resolveRemoteFileScope('/repo/a-w1/file.txt'), undefined)
+  assert.deepEqual(handle.resolveRemoteFileScope('/repo/b-w1/file.txt'), { serverId: SRV_B, sessionId: 'b1' })
+})
+
+test('MF-2: mixed and both-virtual subagent follows abort and block late snapshot or unshared when parent workspace is deleted', async (t) => {
+  const { installIntercept } = await loadIntercept()
+  const { createSessionHistoryCache } = await loadHistoryCache()
+  const { RelayError } = await loadRelayClient()
+  const { toVirtual } = await loadVirtualId()
+
+  for (const mode of ['single-relay', 'pool']) {
+    for (const shape of ['mixed', 'both-virtual']) {
+      for (const lateKind of ['snapshot', 'unshared']) {
+        const localWs = makeAsyncQueue()
+        const remoteWs = makeAsyncQueue()
+        const followSub = makeAsyncQueue()
+        let capturedSignal
+        const rawGateway = {
+          async openWireStream(endpoint) {
+            if (endpoint === 'workspace/follow') return localWs.iterable
+            return makeAsyncQueue().iterable
+          },
+          async dispatchRpc() {
+            return { ok: true, value: undefined }
+          },
+        }
+        const client = fakeRelay({
+          state: 'online',
+          handshakeInfo: { relayProtocol: 1, serverId: SRV_A, serverName: 'A', dshVersion: '0.4.0-alpha.1', fingerprints: {} },
+          openStream(namespace, method, args, signal) {
+            if (namespace === 'workspace' && method === 'follow') return remoteWs.iterable
+            if (namespace === 'session' && method === 'follow' && args?.request?.address?.kind === 'subagent') {
+              capturedSignal = signal
+              return followSub.iterable
+            }
+            return makeAsyncQueue().iterable
+          },
+        })
+        const historyCache = createSessionHistoryCache()
+        const handle = installIntercept(
+          mode === 'pool'
+            ? {
+                raw: rawGateway,
+                pool: fakePool([{ entryId: 'e1', serverId: SRV_A, serverName: 'A', serverUrl: 'http://10.0.0.1:3080', client }]),
+                historyCache,
+                prewarm: false,
+              }
+            : { raw: rawGateway, relay: client, getServerId: () => SRV_A, historyCache, prewarm: false },
+        )
+        t.after(() => {
+          localWs.end(); remoteWs.end(); followSub.end(); handle.uninstall()
+        })
+
+        const wsFrames = []
+        drainStream((await rawGateway.openWireStream('workspace/follow', { args: {} }))[Symbol.asyncIterator](), wsFrames)
+        localWs.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+        remoteWs.push({
+          type: 'baseline',
+          value: { items: [{ workspaceId: 'w1', title: 'W1', sessionIds: ['p'] }], archivedSessionIds: [], pinnedSessionIds: [] },
+        })
+        await waitFor(() => wsFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === toVirtual(SRV_A, 'w1')), `${mode}/${shape}/${lateKind} upsert`)
+
+        const address = {
+          kind: 'subagent',
+          parentSessionId: shape === 'both-virtual' ? toVirtual(SRV_A, 'p') : 'p',
+          childSessionId: toVirtual(SRV_A, 'c'),
+        }
+        const followIter = (await rawGateway.openWireStream('session/follow', { args: { request: { address } } }))[Symbol.asyncIterator]()
+        const stepPromise = followIter.next()
+        void stepPromise.catch(() => {})
+        await waitFor(() => capturedSignal !== undefined, `${mode}/${shape}/${lateKind} follow opened`)
+
+        remoteWs.push({ type: 'remove', workspaceId: 'w1' })
+        await waitFor(() => wsFrames.some((f) => f.type === 'remove' && f.workspaceId === toVirtual(SRV_A, 'w1')), `${mode}/${shape}/${lateKind} remove`)
+        assert.equal(capturedSignal.aborted, true, `${mode}/${shape}/${lateKind} upstream signal must abort`)
+
+        if (lateKind === 'snapshot') {
+          followSub.push({ type: 'snapshot', header: { id: 'c', parentSessionId: 'p', cwd: '/repo/w1' }, cursor: 1, records: [], hasMore: false })
+        } else {
+          followSub.fail(new RelayError('unshared', 'gone'))
+        }
+        const step = await stepPromise
+        assert.equal(step.done, true, `${mode}/${shape}/${lateKind} follow must terminate`)
+        assert.equal(historyCache.getSnapshot(SRV_A, { kind: 'subagent', parentSessionId: 'p', childSessionId: 'c' }), undefined)
+        assert.equal(handle.resolveRemoteFileScope('/repo/w1/a.png'), undefined)
+        assert.deepEqual(handle.diagnostics().closedSessions, [])
+        handle.uninstall()
+      }
+    }
+  }
+})
+
+test('MF-2: deleting workspace between two delta yields stops stream before emitting next delta', async (t) => {
+  const { installIntercept } = await loadIntercept()
+  const { createSessionHistoryCache } = await loadHistoryCache()
+  const { toVirtual } = await loadVirtualId()
+
+  const localWs = makeAsyncQueue()
+  const remoteWs = makeAsyncQueue()
+  const followS1 = makeAsyncQueue()
+  const rawGateway = {
+    async openWireStream(endpoint) {
+      if (endpoint === 'workspace/follow') return localWs.iterable
+      return makeAsyncQueue().iterable
+    },
+    async dispatchRpc() {
+      return { ok: true, value: undefined }
+    },
+  }
+  const client = fakeRelay({
+    state: 'online',
+    handshakeInfo: { relayProtocol: 1, serverId: SRV_A, serverName: 'A', dshVersion: '0.4.0-alpha.1', fingerprints: {} },
+    openStream(namespace, method, args) {
+      if (namespace === 'workspace' && method === 'follow') return remoteWs.iterable
+      if (namespace === 'session' && method === 'follow' && args?.request?.address?.sessionId === 's1') return followS1.iterable
+      return makeAsyncQueue().iterable
+    },
+  })
+  const historyCache = createSessionHistoryCache()
+  historyCache.putSnapshot(SRV_A, 's1', {
+    type: 'snapshot',
+    header: { id: 's1', cwd: '/repo/w1' },
+    cursor: 1,
+    records: [{ type: 'event', event: { seq: 1, kind: 'user', text: 'hi' } }],
+    hasMore: false,
+    projections: {},
+  }, 'visited')
+
+  const handle = installIntercept({ raw: rawGateway, relay: client, getServerId: () => SRV_A, historyCache, prewarm: false })
+  t.after(() => {
+    localWs.end(); remoteWs.end(); followS1.end(); handle.uninstall()
+  })
+
+  const wsFrames = []
+  drainStream((await rawGateway.openWireStream('workspace/follow', { args: {} }))[Symbol.asyncIterator](), wsFrames)
+  localWs.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+  remoteWs.push({ type: 'baseline', value: { items: [{ workspaceId: 'w1', title: 'W1', sessionIds: ['s1'] }], archivedSessionIds: [], pinnedSessionIds: [] } })
+  await waitFor(() => wsFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === toVirtual(SRV_A, 'w1')), 'w1 upsert')
+
+  const followIter = (await rawGateway.openWireStream('session/follow', {
+    args: { request: { address: { kind: 'session', sessionId: toVirtual(SRV_A, 's1') } } },
+  }))[Symbol.asyncIterator]()
+  const cachedStep = await followIter.next()
+  assert.equal(cachedStep.value?.type, 'snapshot')
+
+  followS1.push({
+    type: 'snapshot-sync',
+    mode: 'delta',
+    baseCursor: 1,
+    cursor: 3,
+    records: [
+      { type: 'event', event: { seq: 2, kind: 'assistant', text: 'd1' } },
+      { type: 'event', event: { seq: 3, kind: 'assistant', text: 'd2' } },
+    ],
+    hasMore: false,
+    projections: {},
+  })
+  const delta1 = await followIter.next()
+  assert.equal(delta1.done, false)
+  assert.equal(delta1.value?.event?.seq, 2)
+
+  remoteWs.push({ type: 'remove', workspaceId: 'w1' })
+  await waitFor(() => wsFrames.some((f) => f.type === 'remove' && f.workspaceId === toVirtual(SRV_A, 'w1')), 'w1 remove')
+
+  const delta2 = await followIter.next()
+  assert.equal(delta2.done, true, 'delta 2 must not be yielded after workspace removal')
+})
+
+test('MF-2: deleting workspace after offline cached follow creation and before first next() yields nothing', async (t) => {
+  const { installIntercept } = await loadIntercept()
+  const { createSessionHistoryCache } = await loadHistoryCache()
+  const { toVirtual } = await loadVirtualId()
+
+  const localWs = makeAsyncQueue()
+  const wsA1 = makeAsyncQueue()
+  const wsA2 = makeAsyncQueue()
+  let wsOpens = 0
+  const rawGateway = {
+    async openWireStream(endpoint) {
+      if (endpoint === 'workspace/follow') return localWs.iterable
+      return makeAsyncQueue().iterable
+    },
+    async dispatchRpc() {
+      return { ok: true, value: undefined }
+    },
+  }
+  const clientA = fakeRelay({
+    state: 'online',
+    handshakeInfo: { relayProtocol: 1, serverId: SRV_A, serverName: 'A', dshVersion: '0.4.0-alpha.1', fingerprints: {} },
+    openStream(namespace, method, _args, signal) {
+      if (namespace === 'workspace' && method === 'follow') {
+        wsOpens += 1
+        const q = wsOpens === 1 ? wsA1 : wsA2
+        signal?.addEventListener('abort', () => q.end(), { once: true })
+        return q.iterable
+      }
+      return makeAsyncQueue().iterable
+    },
+  })
+  const entries = [{ entryId: 'ea', serverId: SRV_A, serverName: 'A', serverUrl: 'http://10.0.0.1:3080', client: clientA }]
+  const pool = fakePool(entries)
+  const historyCache = createSessionHistoryCache()
+  const handle = installIntercept({ raw: rawGateway, pool, historyCache, prewarm: false })
+  t.after(() => {
+    localWs.end(); wsA1.end(); wsA2.end(); handle.uninstall()
+  })
+
+  const wsFrames = []
+  drainStream((await rawGateway.openWireStream('workspace/follow', { args: {} }))[Symbol.asyncIterator](), wsFrames)
+  localWs.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+  wsA1.push({ type: 'baseline', value: { items: [{ workspaceId: 'w1', title: 'W1', sessionIds: ['s1'] }], archivedSessionIds: [], pinnedSessionIds: [] } })
+  await waitFor(() => wsFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === toVirtual(SRV_A, 'w1')), 'w1 upsert')
+
+  historyCache.putSnapshot(SRV_A, 's1', {
+    type: 'snapshot',
+    header: { id: 's1', cwd: '/repo/w1' },
+    cursor: 1,
+    records: [],
+    hasMore: false,
+  }, 'visited')
+
+  pool.unpair('ea')
+  handle.notePoolEvent({ transientOfflineServerId: SRV_A })
+
+  const offlineIter = (await rawGateway.openWireStream('session/follow', {
+    args: { request: { address: { kind: 'session', sessionId: toVirtual(SRV_A, 's1') } } },
+  }))[Symbol.asyncIterator]()
+
+  entries.push({ entryId: 'ea', serverId: SRV_A, serverName: 'A', serverUrl: 'http://10.0.0.1:3080', client: clientA })
+  wsA2.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+  handle.notePoolEvent()
+  await waitFor(() => wsFrames.some((f) => f.type === 'remove' && f.workspaceId === toVirtual(SRV_A, 'w1')), 'w1 removed while offline stream unopened')
+
+  const first = await offlineIter.next()
+  assert.equal(first.done, true, 'offline cached follow must not yield stale snapshot after workspace removal')
+})
+
+test('MF-4: prewarm cancels in-flight fetch and drops late snapshot on replace frame dropping workspace (single-relay and pool)', async (t) => {
+  const { installIntercept } = await loadIntercept()
+  const { createSessionHistoryCache } = await loadHistoryCache()
+  const { toVirtual } = await loadVirtualId()
+
+  for (const mode of ['single-relay', 'pool']) {
+    const localWs = makeAsyncQueue()
+    const remoteWs = makeAsyncQueue()
+    const pendingP = makeDeferred()
+    let pSignal
+    let pFetchCount = 0
+    const rawGateway = {
+      async openWireStream(endpoint) {
+        if (endpoint === 'workspace/follow') return localWs.iterable
+        return makeAsyncQueue().iterable
+      },
+      async dispatchRpc(endpoint) {
+        if (endpoint === 'session/list') return { ok: true, value: { items: [] } }
+        return { ok: true, value: undefined }
+      },
+    }
+    const client = fakeRelay({
+      state: 'online',
+      handshakeInfo: { relayProtocol: 1, serverId: SRV_A, serverName: 'A', dshVersion: '0.4.0-alpha.1', fingerprints: {} },
+      invoke(namespace, method) {
+        if (namespace === 'session' && method === 'list') {
+          return Promise.resolve({
+            items: [
+              { sessionId: 'p', cwd: '/repo/w1', updatedAt: 100 },
+              { sessionId: 's2', cwd: '/repo/w2', updatedAt: 50 },
+            ],
+          })
+        }
+        return Promise.resolve({})
+      },
+      openStream(namespace, method) {
+        if (namespace === 'workspace' && method === 'follow') return remoteWs.iterable
+        return makeAsyncQueue().iterable
+      },
+      fetchSessionSnapshot(params, signal) {
+        if (params?.address?.sessionId === 'p') {
+          pFetchCount += 1
+          pSignal = signal
+          return pendingP.promise
+        }
+        return Promise.resolve({
+          ok: true,
+          mode: 'full',
+          snapshot: { type: 'snapshot', header: { id: params.address.sessionId, cwd: '/repo/w2' }, cursor: 0, records: [], hasMore: false },
+        })
+      },
+    })
+    const historyCache = createSessionHistoryCache()
+    const handle = installIntercept(
+      mode === 'pool'
+        ? {
+            raw: rawGateway,
+            pool: fakePool([{ entryId: 'e1', serverId: SRV_A, serverName: 'A', serverUrl: 'http://10.0.0.1:3080', client }]),
+            historyCache,
+            prewarm: {},
+          }
+        : { raw: rawGateway, relay: client, getServerId: () => SRV_A, historyCache, prewarm: {} },
+    )
+    t.after(() => {
+      localWs.end(); remoteWs.end(); handle.uninstall()
+    })
+
+    const wsFrames = []
+    drainStream((await rawGateway.openWireStream('workspace/follow', { args: {} }))[Symbol.asyncIterator](), wsFrames)
+    localWs.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+    remoteWs.push({
+      type: 'baseline',
+      value: {
+        items: [
+          { workspaceId: 'w1', title: 'W1', sessionIds: ['p'] },
+          { workspaceId: 'w2', title: 'W2', sessionIds: ['s2'] },
+        ],
+        archivedSessionIds: [],
+        pinnedSessionIds: [],
+      },
+    })
+    await waitFor(() => wsFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === toVirtual(SRV_A, 'w1')), `${mode} w1 upsert`)
+
+    await rawGateway.dispatchRpc('session/list', { args: { _request: {} } })
+    await waitFor(() => pFetchCount === 1 && pSignal !== undefined, `${mode} prewarm fetch p started`)
+
+    remoteWs.push({
+      type: 'replace',
+      value: {
+        items: [{ workspaceId: 'w2', title: 'W2', sessionIds: ['s2'] }],
+        archivedSessionIds: [],
+        pinnedSessionIds: [],
+      },
+    })
+    await waitFor(() => wsFrames.some((f) => f.type === 'remove' && f.workspaceId === toVirtual(SRV_A, 'w1')), `${mode} replace remove emitted`)
+    assert.equal(pSignal.aborted, true, `${mode} prewarm signal must abort on replace dropping w1/p`)
+
+    pendingP.resolve({
+      ok: true,
+      mode: 'full',
+      snapshot: { type: 'snapshot', header: { id: 'p', cwd: '/repo/w1' }, cursor: 1, records: [], hasMore: false },
+    })
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(historyCache.getSnapshot(SRV_A, 'p'), undefined, `${mode} late prewarm snapshot must not populate historyCache`)
+    handle.uninstall()
+  }
 })
