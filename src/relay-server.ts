@@ -1501,6 +1501,12 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             return
           }
         }
+        if (namespace === 'workspace' && method === 'checkResources') {
+          if (store.list().length === 0) {
+            responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
+            return
+          }
+        }
         if (namespace === 'workspace' && method === 'insertSessionBefore') {
           const request = isPlainObject(args) ? args.request : undefined
           const workspaceId =

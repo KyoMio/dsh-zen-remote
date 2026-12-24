@@ -260,6 +260,7 @@ export const CLIENT_METHOD_FIELDS: Readonly<Record<string, readonly SessionField
   'workspace/archiveSession': ['request.sessionId'],
   'workspace/unarchiveSession': ['request.sessionId'],
   'workspace/insertSessionBefore': ['request.workspaceId', 'request.sessionId'],
+  'workspace/checkResources': [],
   'session/search': [],
   'agentPresets/list': [],
   'agentPresets/read': [],
@@ -398,6 +399,7 @@ export const REMOTE_READ_METHODS: ReadonlySet<string> = new Set([
   'job/list',
   'job/follow',
   'workspace/follow',
+  'workspace/checkResources',
   '$zr/events',
   'session/list',
   'session/modelCatalog',
@@ -1610,6 +1612,7 @@ interface MergedGlobalStreamDeps {
   summarySync: SessionSummarySync
   createSessionInventorySlot?: () => SessionInventorySlot
   workspaceEpochState?: GatewayWorkspaceEpochState
+  onLocalFrame?: (endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   lang?: InterceptLang | (() => InterceptLang) | undefined
 }
@@ -1784,6 +1787,7 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
         if (isPlainObject(result.value) && (result.value.type === 'baseline' || result.value.type === 'replace')) {
           localBaselineFrame = result.value
         }
+        deps.onLocalFrame?.(endpoint, result.value)
         const out = merger.onLocal(result.value)
         for (const frame of out) channel.push(frame)
         noteForwardedSessions(out)
@@ -2452,6 +2456,7 @@ interface MergedGlobalStreamMultiDeps {
   workspaceEpochs?: Map<string, number>
   removedWorkspaceEpochsByServer?: Map<string, Map<string, number>>
   removedEnvironmentEpochsByServer?: Map<string, Map<string, number>>
+  onLocalFrame?: (endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   lang?: InterceptLang | (() => InterceptLang) | undefined
 }
@@ -2816,6 +2821,7 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
   }
 
   const pushLocalWorkspace = (frame: unknown): void => {
+    deps.onLocalFrame?.(endpoint, frame)
     localLists = localWorkspaceLists(frame, localLists)
     for (const slot of [...slots.values()]) {
       for (const out of slot.merger.onLocal(frame)) void out
@@ -4206,6 +4212,162 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     if (latestMatch !== undefined) return { serverId: latestMatch.serverId, sessionId: latestMatch.sessionId }
     return activeRemote
   }
+  type WorkspaceResourceIndex = {
+    workspaces: Map<string, string>
+    environments: Map<string, string[]>
+  }
+  const createWorkspaceResourceIndex = (): WorkspaceResourceIndex => ({
+    workspaces: new Map(),
+    environments: new Map(),
+  })
+  const localWorkspaceResourceIndex = createWorkspaceResourceIndex()
+  const remoteWorkspaceResourceIndex = new Map<string, WorkspaceResourceIndex>()
+  const extractEnvironmentResourcePaths = (env: Record<string, unknown>): string[] => {
+    if (!Array.isArray(env.resources)) return []
+    const paths: string[] = []
+    for (const res of env.resources) {
+      if (isPlainObject(res) && typeof res.path === 'string' && res.path !== '') {
+        paths.push(res.path)
+      }
+    }
+    return paths
+  }
+  const noteWorkspaceResourceFrame = (index: WorkspaceResourceIndex, frame: unknown): void => {
+    if (!isPlainObject(frame)) return
+    const type = frame.type
+    if (type === 'baseline' || type === 'replace') {
+      const value = isPlainObject(frame.value) ? frame.value : undefined
+      if (value === undefined) return
+      if (Array.isArray(value.items)) {
+        index.workspaces.clear()
+        for (const item of value.items) {
+          if (
+            isPlainObject(item) &&
+            typeof item.workspaceId === 'string' &&
+            item.workspaceId !== '' &&
+            typeof item.path === 'string' &&
+            item.path !== ''
+          ) {
+            index.workspaces.set(item.workspaceId, item.path)
+          }
+        }
+      }
+      index.environments.clear()
+      if (Array.isArray(value.environments)) {
+        for (const env of value.environments) {
+          if (isPlainObject(env) && typeof env.environmentId === 'string' && env.environmentId !== '') {
+            const paths = extractEnvironmentResourcePaths(env)
+            if (paths.length > 0) index.environments.set(env.environmentId, paths)
+          }
+        }
+      }
+      return
+    }
+    if (type === 'upsert') {
+      const ws = isPlainObject(frame.workspace) ? frame.workspace : undefined
+      if (ws === undefined || typeof ws.workspaceId !== 'string' || ws.workspaceId === '') return
+      if (typeof ws.path === 'string' && ws.path !== '') {
+        index.workspaces.set(ws.workspaceId, ws.path)
+      } else {
+        index.workspaces.delete(ws.workspaceId)
+      }
+      return
+    }
+    if (type === 'remove') {
+      if (typeof frame.workspaceId === 'string' && frame.workspaceId !== '') {
+        index.workspaces.delete(frame.workspaceId)
+      }
+      return
+    }
+    if (type === 'environment' || type === 'environmentUpsert') {
+      const env = isPlainObject(frame.environment) ? frame.environment : undefined
+      if (env === undefined || typeof env.environmentId !== 'string' || env.environmentId === '') return
+      const paths = extractEnvironmentResourcePaths(env)
+      if (paths.length > 0) index.environments.set(env.environmentId, paths)
+      else index.environments.delete(env.environmentId)
+      return
+    }
+    if (type === 'environmentRemoved' || type === 'environmentRemove') {
+      if (typeof frame.environmentId === 'string' && frame.environmentId !== '') {
+        index.environments.delete(frame.environmentId)
+      }
+    }
+  }
+  const noteRemoteWorkspaceResourceFrame = (serverId: string, frame: unknown): void => {
+    let index = remoteWorkspaceResourceIndex.get(serverId)
+    if (index === undefined) {
+      index = createWorkspaceResourceIndex()
+      remoteWorkspaceResourceIndex.set(serverId, index)
+    }
+    noteWorkspaceResourceFrame(index, frame)
+  }
+  const noteLocalWorkspaceResourceFrame = (frame: unknown): void => {
+    noteWorkspaceResourceFrame(localWorkspaceResourceIndex, frame)
+  }
+  const indexMatchesPath = (index: WorkspaceResourceIndex, rawPath: string): boolean => {
+    for (const wsPath of index.workspaces.values()) {
+      if (pathMatchesCwd(rawPath, wsPath)) return true
+    }
+    for (const envPaths of index.environments.values()) {
+      for (const envPath of envPaths) {
+        if (pathMatchesCwd(rawPath, envPath)) return true
+      }
+    }
+    return false
+  }
+  const resolveCheckResourceTarget = (resource: unknown): string | undefined => {
+    if (!isPlainObject(resource) || typeof resource.path !== 'string' || resource.path === '') return undefined
+    const rawPath = resource.path
+    const matchedServers = new Set<string>()
+    for (const [serverId, index] of remoteWorkspaceResourceIndex) {
+      if (indexMatchesPath(index, rawPath)) matchedServers.add(serverId)
+    }
+    let latestCwdMatchServerId: string | undefined
+    for (const entry of remoteSessionCwds.values()) {
+      if (pathMatchesCwd(rawPath, entry.cwd)) {
+        matchedServers.add(entry.serverId)
+        latestCwdMatchServerId = entry.serverId
+      }
+    }
+    if (matchedServers.size === 0) return undefined
+    const matchesLocal = indexMatchesPath(localWorkspaceResourceIndex, rawPath)
+    let activeHost: { kind: 'local' } | { kind: 'remote'; serverId: string } | undefined
+    if (lastFollowedSession?.kind === 'local') {
+      activeHost = { kind: 'local' }
+    } else {
+      const current = getCurrentSession()
+      if (current.kind === 'open') {
+        const parts = fromVirtual(current.sessionId)
+        if (parts !== undefined) {
+          activeHost = { kind: 'remote', serverId: parts.serverId }
+        } else if (lastFollowedSession?.kind === 'remote') {
+          activeHost = { kind: 'remote', serverId: lastFollowedSession.serverId }
+        } else {
+          activeHost = { kind: 'local' }
+        }
+      } else if (lastFollowedSession?.kind === 'remote') {
+        activeHost = { kind: 'remote', serverId: lastFollowedSession.serverId }
+      }
+    }
+    if (activeHost?.kind === 'remote' && matchedServers.has(activeHost.serverId)) {
+      return activeHost.serverId
+    }
+    if (activeHost?.kind === 'local' && matchesLocal) {
+      return undefined
+    }
+    const followedValues = [...activeRemoteFollows.values()]
+    for (let i = followedValues.length - 1; i >= 0; i -= 1) {
+      const candidate = followedValues[i]
+      if (candidate !== undefined && matchedServers.has(candidate.serverId)) {
+        return candidate.serverId
+      }
+    }
+    if (matchesLocal) return undefined
+    if (latestCwdMatchServerId !== undefined && matchedServers.has(latestCwdMatchServerId)) {
+      return latestCwdMatchServerId
+    }
+    return matchedServers.values().next().value
+  }
   let serverCatalogCache: { identity: MergerIdentity; value: unknown } | undefined
   let catalogGeneration = 0
   const rememberServerCatalog = (identity: MergerIdentity, value: unknown, generation: number): void => {
@@ -4334,6 +4496,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     if (lastFollowedSession?.kind === 'remote' && lastFollowedSession.serverId === oldServerId) {
       lastFollowedSession = undefined
     }
+    remoteWorkspaceResourceIndex.delete(oldServerId)
     catalogGenerations.set(oldServerId, (catalogGenerations.get(oldServerId) ?? 0) + 1)
     serverCatalogCaches.delete(oldServerId)
     bumpServerInvalidationEpoch(oldServerId)
@@ -4350,11 +4513,13 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           catalogGeneration += 1
           serverCatalogCache = undefined
           if (sid !== undefined) {
+            remoteWorkspaceResourceIndex.delete(sid)
             bumpServerInvalidationEpoch(sid)
             historyCache?.deleteServer(sid)
             prewarmScheduler?.onServerRemoved(sid)
           }
           if (lastSingleServerId !== undefined && lastSingleServerId !== sid) {
+            remoteWorkspaceResourceIndex.delete(lastSingleServerId)
             bumpServerInvalidationEpoch(lastSingleServerId)
             historyCache?.deleteServer(lastSingleServerId)
             prewarmScheduler?.onServerRemoved(lastSingleServerId)
@@ -4421,6 +4586,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           }
           entryServerIds.set(entry.entryId, serverId)
           if (state === 'unpaired' || state === 'revoked') {
+            remoteWorkspaceResourceIndex.delete(serverId)
             catalogGenerations.set(serverId, (catalogGenerations.get(serverId) ?? 0) + 1)
             serverCatalogCaches.delete(serverId)
             bumpServerInvalidationEpoch(serverId)
@@ -6022,6 +6188,193 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     return principal.kind !== 'owner'
   }
 
+  const resourceMatches = (returned: unknown, requested: unknown): boolean => {
+    if (returned === requested) return true
+    if (!isPlainObject(returned) || !isPlainObject(requested)) return false
+    if (returned.path !== requested.path) return false
+    if (returned.kind !== undefined && requested.kind !== undefined && returned.kind !== requested.kind) return false
+    return true
+  }
+
+  const collectOrderedUnavailable = (
+    indices: readonly number[],
+    bucketResources: readonly unknown[],
+    unavailable: readonly unknown[],
+    out: Array<{ index: number; subOrder: number; item: unknown }>,
+  ): void => {
+    const used = new Set<number>()
+    let fallbackPos = 0
+    for (let i = 0; i < unavailable.length; i += 1) {
+      const item = unavailable[i]
+      let matchedIndex: number | undefined
+      for (let j = 0; j < bucketResources.length; j += 1) {
+        if (used.has(j)) continue
+        if (resourceMatches(item, bucketResources[j])) {
+          used.add(j)
+          matchedIndex = indices[j]
+          break
+        }
+      }
+      if (matchedIndex === undefined) {
+        while (fallbackPos < indices.length && used.has(fallbackPos)) fallbackPos += 1
+        matchedIndex = indices[Math.min(fallbackPos, indices.length - 1)] ?? Number.MAX_SAFE_INTEGER
+        fallbackPos += 1
+      }
+      out.push({ index: matchedIndex, subOrder: i, item })
+    }
+  }
+
+  async function dispatchWorkspaceCheckResources(
+    payload: unknown,
+    args: unknown,
+    signal: AbortSignal | undefined,
+    peer: unknown,
+  ): Promise<unknown> {
+    const endpoint = 'workspace/checkResources'
+    const request = isPlainObject(args) && isPlainObject(args.request) ? args.request : undefined
+    const resources = request !== undefined && Array.isArray(request.resources) ? request.resources : undefined
+    if (resources === undefined || resources.length === 0) {
+      return (chainTarget.dispatchRpc as (this: unknown, ...callArgs: unknown[]) => unknown).call(
+        raw,
+        endpoint,
+        payload,
+        signal,
+        peer,
+      )
+    }
+    const localIndices: number[] = []
+    const localResources: unknown[] = []
+    const remoteBuckets = new Map<string, { indices: number[]; resources: unknown[] }>()
+    for (let i = 0; i < resources.length; i += 1) {
+      const resource = resources[i]
+      const targetServerId = resolveCheckResourceTarget(resource)
+      if (targetServerId === undefined) {
+        localIndices.push(i)
+        localResources.push(resource)
+      } else {
+        let bucket = remoteBuckets.get(targetServerId)
+        if (bucket === undefined) {
+          bucket = { indices: [], resources: [] }
+          remoteBuckets.set(targetServerId, bucket)
+        }
+        bucket.indices.push(i)
+        bucket.resources.push(resource)
+      }
+    }
+    if (remoteBuckets.size === 0) {
+      return (chainTarget.dispatchRpc as (this: unknown, ...callArgs: unknown[]) => unknown).call(
+        raw,
+        endpoint,
+        payload,
+        signal,
+        peer,
+      )
+    }
+    const localPromise: Promise<unknown> | undefined =
+      localResources.length > 0
+        ? Promise.resolve(
+            (chainTarget.dispatchRpc as (this: unknown, ...callArgs: unknown[]) => unknown).call(
+              raw,
+              endpoint,
+              {
+                ...(isPlainObject(payload) ? payload : {}),
+                args: {
+                  ...(args as Record<string, unknown>),
+                  request: {
+                    ...request,
+                    resources: localResources,
+                  },
+                },
+              },
+              signal,
+              peer,
+            ),
+          )
+        : undefined
+    type RemoteSliceResult =
+      | { ok: true; indices: number[]; resources: unknown[]; unavailable: unknown[] }
+      | { ok: false; code: string; message: string; details: Record<string, unknown> }
+    const remoteEntries = [...remoteBuckets.entries()]
+    const remotePromises: Array<Promise<RemoteSliceResult>> = remoteEntries.map(
+      async ([serverId, bucket]): Promise<RemoteSliceResult> => {
+      const client =
+        pool !== undefined
+          ? pool.getByServerId(serverId)?.client
+          : singleGetServerId() === serverId
+            ? singleRelay
+            : undefined
+      if (client === undefined || client.state !== 'online') {
+        recordFailure(endpoint, 'remote-offline')
+        return { ok: false, code: 'remote-offline', message: copy().notConnected, details: {} }
+      }
+      if (isEndpointUnsupported(client, endpoint)) {
+        return { ok: true, indices: bucket.indices, resources: bucket.resources, unavailable: [] }
+      }
+      try {
+        const value = await client.invoke('workspace', 'checkResources', { request: { resources: bucket.resources } }, signal)
+        const unavailable = isPlainObject(value) && Array.isArray(value.unavailable) ? value.unavailable : []
+        return { ok: true, indices: bucket.indices, resources: bucket.resources, unavailable }
+      } catch (error) {
+        if ((error instanceof RelayError && error.code === 'forbidden-method') || isEndpointMissingError(error)) {
+          markEndpointUnsupported(client, endpoint)
+          return { ok: true, indices: bucket.indices, resources: bucket.resources, unavailable: [] }
+        }
+        const code = error instanceof RelayError ? error.code : 'internal'
+        recordFailure(endpoint, code)
+        const message = code === 'not-shared' ? copy().closed : messageOf(error)
+        const details = error instanceof RelayError && isPlainObject(error.details) ? error.details : {}
+        return { ok: false, code, message, details }
+      }
+    })
+    const [localEnvelope, remoteResults] = await Promise.all([
+      localPromise ?? Promise.resolve(undefined),
+      Promise.all(remotePromises),
+    ])
+    if (localResources.length === 0 && remoteResults.length === 1 && !remoteResults[0].ok) {
+      return {
+        ok: false,
+        error: {
+          code: remoteResults[0].code,
+          message: remoteResults[0].message,
+          details: remoteResults[0].details,
+        },
+      }
+    }
+    if (localResources.length > 0 && (!isPlainObject(localEnvelope) || localEnvelope.ok !== true)) {
+      return localEnvelope
+    }
+    if (localResources.length === 0 && remoteResults.every((r) => !r.ok)) {
+      const first = remoteResults[0] as Extract<RemoteSliceResult, { ok: false }>
+      return {
+        ok: false,
+        error: {
+          code: first.code,
+          message: first.message,
+          details: first.details,
+        },
+      }
+    }
+    const ordered: Array<{ index: number; subOrder: number; item: unknown }> = []
+    if (localResources.length > 0 && isPlainObject(localEnvelope) && localEnvelope.ok === true) {
+      const localUnavailable =
+        isPlainObject(localEnvelope.value) && Array.isArray(localEnvelope.value.unavailable)
+          ? localEnvelope.value.unavailable
+          : []
+      collectOrderedUnavailable(localIndices, localResources, localUnavailable, ordered)
+    }
+    for (const res of remoteResults) {
+      if (!res.ok) continue
+      collectOrderedUnavailable(res.indices, res.resources, res.unavailable, ordered)
+    }
+    ordered.sort((a, b) => a.index - b.index || a.subOrder - b.subOrder)
+    return {
+      ok: true,
+      value: {
+        unavailable: ordered.map((entry) => entry.item),
+      },
+    }
+  }
+
   const wrappedDispatch = function wrappedDispatch(
     this: unknown,
     endpoint: string,
@@ -6087,6 +6440,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       }
       if (endpoint === 'agentPresets/list') {
         return mergedAgentPresetsListCall(endpoint, payload, signal, peer)
+      }
+      if (endpoint === 'workspace/checkResources') {
+        return dispatchWorkspaceCheckResources(payload, args, signal, peer)
       }
       return (chainTarget.dispatchRpc as (...callArgs: unknown[]) => unknown).call(raw, endpoint, payload, signal, peer)
     }
@@ -6252,9 +6608,16 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               removedWorkspaceEpochsByServer,
               removedEnvironmentEpochsByServer,
               lang: options.lang,
+              onLocalFrame: (ep, frame) => {
+                if (ep === 'workspace/follow') noteLocalWorkspaceResourceFrame(frame)
+              },
               onRemoteFrame: (sid, ep, frame) => {
-                if (ep === 'workspace/follow') prewarmScheduler?.noteWorkspaceFrame(sid, frame)
-                else prewarmScheduler?.noteControlFrame(sid, frame)
+                if (ep === 'workspace/follow') {
+                  noteRemoteWorkspaceResourceFrame(sid, frame)
+                  prewarmScheduler?.noteWorkspaceFrame(sid, frame)
+                } else {
+                  prewarmScheduler?.noteControlFrame(sid, frame)
+                }
               },
             })
           }
@@ -6274,9 +6637,16 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             summarySync,
             workspaceEpochState: epochState,
             lang: options.lang,
+            onLocalFrame: (ep, frame) => {
+              if (ep === 'workspace/follow') noteLocalWorkspaceResourceFrame(frame)
+            },
             onRemoteFrame: (sid, ep, frame) => {
-              if (ep === 'workspace/follow') prewarmScheduler?.noteWorkspaceFrame(sid, frame)
-              else prewarmScheduler?.noteControlFrame(sid, frame)
+              if (ep === 'workspace/follow') {
+                noteRemoteWorkspaceResourceFrame(sid, frame)
+                prewarmScheduler?.noteWorkspaceFrame(sid, frame)
+              } else {
+                prewarmScheduler?.noteControlFrame(sid, frame)
+              }
             },
             ...(createSessionInventorySlot !== undefined
               ? { createSessionInventorySlot: () => createSessionInventorySlot(undefined) }

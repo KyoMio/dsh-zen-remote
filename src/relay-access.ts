@@ -231,6 +231,7 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'workspace/archiveSession': { fields: ['request.sessionId'] },
   'workspace/unarchiveSession': { fields: ['request.sessionId'] },
   'workspace/insertSessionBefore': { fields: ['request.workspaceId', 'request.sessionId'], optionalFields: ['request.beforeSessionId'], resultFilter: 'workspace-value' },
+  'workspace/checkResources': { fields: [] },
   // Global search is row-filtered by the shared table on the server; agent
   // presets have NO per-row filter — they are privacy-gated only while the
   // share table is EMPTY (list -> [], read -> 403 not-shared). Once any
