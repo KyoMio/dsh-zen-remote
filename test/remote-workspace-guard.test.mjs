@@ -48,13 +48,27 @@ function createMockDom() {
   let batchDepth = 0
   let pendingBatch = []
 
+  function observerWantsRecord(obs, record) {
+    if (obs.disconnected) return false
+    const opts = obs.options ?? { childList: true }
+    if (record.type === 'childList') return opts.childList !== false
+    if (record.type === 'attributes') {
+      if (!opts.attributes) return false
+      if (Array.isArray(opts.attributeFilter)) {
+        return opts.attributeFilter.includes(record.attributeName)
+      }
+      return true
+    }
+    return false
+  }
+
   function notifyObservers(record) {
     if (batchDepth > 0) {
       pendingBatch.push(record)
       return
     }
     for (const obs of [...observers]) {
-      if (!obs.disconnected) {
+      if (observerWantsRecord(obs, record)) {
         obs.cb([record], obs)
       }
     }
@@ -70,8 +84,9 @@ function createMockDom() {
         const records = pendingBatch
         pendingBatch = []
         for (const obs of [...observers]) {
-          if (!obs.disconnected) {
-            obs.cb(records, obs)
+          const matched = records.filter((record) => observerWantsRecord(obs, record))
+          if (matched.length > 0) {
+            obs.cb(matched, obs)
           }
         }
       }
@@ -81,7 +96,7 @@ function createMockDom() {
   function matchesSingle(el, sel) {
     if (sel === '[role="treeitem"]') return el.getAttribute('role') === 'treeitem'
     if (sel === '[data-context-menu]') return el.hasAttribute('data-context-menu')
-    if (sel === '[data-submenu-panel]') return el.hasAttribute('data-submenu-panel')
+    if (sel === '[data-submenu-layout]') return el.hasAttribute('data-submenu-layout')
     if (sel === '[aria-controls]') return el.hasAttribute('aria-controls')
     if (sel === '[aria-owns]') return el.hasAttribute('aria-owns')
     if (sel === '[role="menu"]') return el.getAttribute('role') === 'menu'
@@ -100,8 +115,18 @@ function createMockDom() {
   function makeEl(tag, attrs = {}, text = '') {
     const map = new Map(Object.entries(attrs))
     const dataset = {}
-    const style = { cssText: '' }
-    const el = {
+    const styleBacking = { cssText: '' }
+    let el
+    const style = new Proxy(styleBacking, {
+      set(target, prop, value) {
+        target[prop] = value
+        if (el !== undefined && el.isConnected) {
+          notifyObservers({ type: 'attributes', target: el, attributeName: 'style' })
+        }
+        return true
+      },
+    })
+    el = {
       nodeType: 1,
       tagName: tag.toUpperCase(),
       parentElement: null,
@@ -123,13 +148,19 @@ function createMockDom() {
       },
       setAttribute(name, value) {
         map.set(name, String(value))
+        if (this.isConnected) {
+          notifyObservers({ type: 'attributes', target: this, attributeName: name })
+        }
       },
       hasAttribute(name) {
         if (name === 'data-zen-remote' && dataset.zenRemote !== undefined) return true
         return map.has(name)
       },
       removeAttribute(name) {
-        map.delete(name)
+        const existed = map.delete(name)
+        if (existed && this.isConnected) {
+          notifyObservers({ type: 'attributes', target: this, attributeName: name })
+        }
       },
       appendChild(child) {
         child.parentElement = this
@@ -233,9 +264,12 @@ function createMockDom() {
     constructor(cb) {
       this.cb = cb
       this.disconnected = false
+      this.options = null
       observers.push(this)
     }
-    observe() {}
+    observe(_target, options = {}) {
+      this.options = options
+    }
     disconnect() {
       this.disconnected = true
     }
@@ -807,18 +841,21 @@ test('installRemoteWorkspaceGuard keeps parent menu guarded across Shift+Escape 
     assert.equal(parentMenu.editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit')
   }
 
-  // 2. Focus moving into a detached submenu panel ([data-submenu-panel] or aria-controls-linked)
+  // 2. Focus moving into a real DSH submenu panel ([data-submenu-layout="side"|"page"] or aria-controls-linked [role="menu"])
   //    and returning to parent menu must NOT disarm.
-  const submenuPanel = body.appendChild(makeEl('div', { 'data-submenu-panel': '', role: 'menu' }))
-  const submenuItem = submenuPanel.appendChild(makeEl('button', { role: 'menuitem' }, 'Submenu option'))
-  doc.dispatchEvent(makeEvent('focusin', submenuItem))
-  doc.dispatchEvent(makeEvent('keydown', submenuItem, { key: 'ArrowDown' }))
-  doc.dispatchEvent(makeEvent('keydown', submenuItem, { key: 'Escape' }))
-  submenuPanel.remove()
-  doc.dispatchEvent(makeEvent('focusin', parentMenu.editItem))
-  await new Promise((r) => setTimeout(r, 0))
+  for (const layout of ['side', 'page']) {
+    const submenuPanel = body.appendChild(makeEl('div', { 'data-submenu-layout': layout, role: 'menu' }))
+    const submenuItem = submenuPanel.appendChild(makeEl('button', { role: 'menuitem' }, 'Submenu option'))
+    doc.dispatchEvent(makeEvent('focusin', submenuItem))
+    doc.dispatchEvent(makeEvent('keydown', submenuItem, { key: 'ArrowDown' }))
+    doc.dispatchEvent(makeEvent('keydown', submenuItem, { key: 'Escape' }))
+    submenuPanel.remove()
+    doc.dispatchEvent(makeEvent('focusin', parentMenu.editItem))
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(parentMenu.editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit')
+  }
 
-  // Also test submenu linked via aria-controls from an item inside parentMenu.
+  // Also test submenu linked via aria-controls from a [role="menuitem"] inside parentMenu.
   const submenuTrigger = parentMenu.menu.appendChild(
     makeEl('button', { role: 'menuitem', 'aria-controls': 'linked-submenu-1' }, 'More'),
   )
@@ -875,6 +912,29 @@ test('installRemoteWorkspaceGuard keeps parent menu guarded across Shift+Escape 
   assert.equal(clickAfterSheetFocus.defaultPrevented, false)
   unrelatedSheet.remove()
   parentMenu3.menu.remove()
+
+  // 7. ARIA link on a non-menuitem descendant or pointing to an ordinary dialog/sheet must NOT keep guard armed.
+  doc.dispatchEvent(makeEvent('pointerdown', remoteMenuBtn))
+  const parentMenu4 = makeWorkspaceMenu(body, { editTitle: 'Restore on non-menuitem link' })
+  parentMenu4.menu.appendChild(makeEl('div', { 'aria-controls': 'non-menuitem-linked-menu' }, 'Header'))
+  const nonMenuItemTarget = body.appendChild(makeEl('div', { id: 'non-menuitem-linked-menu', role: 'menu' }))
+  const nonMenuItemBtn = nonMenuItemTarget.appendChild(makeEl('button', { role: 'menuitem' }, 'Other'))
+  doc.dispatchEvent(makeEvent('focusin', nonMenuItemBtn))
+  assert.equal(parentMenu4.editItem.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false, 'aria-controls on non-menuitem must not keep parent guard alive')
+  assert.equal(parentMenu4.editItem.getAttribute('title'), 'Restore on non-menuitem link')
+  nonMenuItemTarget.remove()
+  parentMenu4.menu.remove()
+
+  doc.dispatchEvent(makeEvent('pointerdown', remoteMenuBtn))
+  const parentMenu5 = makeWorkspaceMenu(body, { editTitle: 'Restore on dialog link' })
+  parentMenu5.menu.appendChild(makeEl('button', { role: 'menuitem', 'aria-controls': 'linked-dialog-1' }, 'Info'))
+  const linkedDialog = body.appendChild(makeEl('div', { id: 'linked-dialog-1', role: 'dialog' }))
+  const dialogBtn = linkedDialog.appendChild(makeEl('button', {}, 'Close dialog'))
+  doc.dispatchEvent(makeEvent('focusin', dialogBtn))
+  assert.equal(parentMenu5.editItem.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false, 'aria-controls pointing to role="dialog" must not keep parent guard alive')
+  assert.equal(parentMenu5.editItem.getAttribute('title'), 'Restore on dialog link')
+  linkedDialog.remove()
+  parentMenu5.menu.remove()
 })
 
 test('installRemoteWorkspaceGuard preserves guard when reusing an existing menu node (same-row right-click, pointerdown+click, pre-existing aria-controls)', async (t) => {
@@ -949,7 +1009,7 @@ test('installRemoteWorkspaceGuard preserves guard when reusing an existing menu 
 test('installRemoteWorkspaceGuard reassigns from tentative fallback to explicit aria-controls match across MutationObserver batches', async (t) => {
   const dom = createMockDom()
   const { trackCleanup } = installMockGlobals(t, dom)
-  const { doc, body, makeEl, makeEvent, makeWorkspaceMenu } = dom
+  const { doc, body, makeEl, makeEvent, makeWorkspaceMenu, batchMutations } = dom
 
   const remoteRow = body.appendChild(makeEl('div', { role: 'treeitem', 'data-row-key': 'workspace:zr~srv1~ws-1' }))
   const ariaTriggerBtn = remoteRow.appendChild(
@@ -999,6 +1059,240 @@ test('installRemoteWorkspaceGuard reassigns from tentative fallback to explicit 
 
   unrelatedMenu.menu.remove()
   targetMenu.menu.remove()
+
+  // 3-batch sequence: batch 1 mounts tentative fallback, batch 2 removes it, batch 3 mounts explicit target.
+  doc.dispatchEvent(makeEvent('pointerdown', ariaTriggerBtn))
+
+  let b1Fallback
+  batchMutations(() => {
+    b1Fallback = makeWorkspaceMenu(body, { id: 'tentative-b1', editTitle: 'B1 original' })
+  })
+  assert.equal(b1Fallback.editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit')
+
+  batchMutations(() => {
+    b1Fallback.menu.remove()
+  })
+  assert.equal(b1Fallback.editItem.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false)
+  assert.equal(b1Fallback.editItem.getAttribute('title'), 'B1 original')
+
+  let b3Target
+  batchMutations(() => {
+    b3Target = makeWorkspaceMenu(body, { id: 'cross-batch-target', editTitle: 'B3 target' })
+  })
+  assert.equal(b3Target.editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit', 'batch 3 explicit target must still attach after batch 2 tentative removal')
+  const b3Click = makeEvent('click', b3Target.renameItem)
+  doc.dispatchEvent(b3Click)
+  assert.equal(b3Click.defaultPrevented, true)
+  assert.equal(hints.length, 2)
+  assert.equal(hints[1].kind, 'rename')
+  assert.equal(b3Target.editItem.getAttribute('title'), 'B3 target')
+  b3Target.menu.remove()
+})
+
+test('installRemoteWorkspaceGuard syncs synchronously before focusin/click/keydown when host focuses before MutationObserver drains', async (t) => {
+  const dom = createMockDom()
+  const { trackCleanup } = installMockGlobals(t, dom)
+  const { doc, body, makeEl, makeEvent, makeWorkspaceMenu, batchMutations } = dom
+
+  const remoteRow = body.appendChild(makeEl('div', { role: 'treeitem', 'data-row-key': 'workspace:zr~srv1~ws-1' }))
+  const remoteMenuBtn = remoteRow.appendChild(makeEl('button', { 'data-context-menu-trigger': 'true' }, '...'))
+
+  const hints = []
+  let cleanup
+  installRemoteWorkspaceGuard(
+    {
+      effect(fn) {
+        cleanup = fn()
+        trackCleanup(() => cleanup?.())
+      },
+    },
+    {
+      probeRole: async () => 'client',
+      lang: () => 'en',
+      toastDurationMs: 60_000,
+      onHint: (kind, message) => hints.push({ kind, message }),
+    },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+
+  doc.dispatchEvent(makeEvent('keydown', remoteMenuBtn, { key: 'Enter' }))
+
+  let syncMenu
+  let editClick
+  batchMutations(() => {
+    // Menu is inserted AND synchronously focused before MutationObserver callback drains.
+    syncMenu = makeWorkspaceMenu(body, { editTitle: 'Sync focus edit' })
+    doc.dispatchEvent(makeEvent('focusin', syncMenu.newSessionItem))
+    assert.equal(syncMenu.editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit', 'focusin before MO drain must sync and keep guard armed')
+    doc.dispatchEvent(makeEvent('keydown', syncMenu.newSessionItem, { key: 'ArrowDown' }))
+    assert.equal(syncMenu.editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit')
+    editClick = makeEvent('click', syncMenu.editItem)
+    doc.dispatchEvent(editClick)
+  })
+
+  assert.equal(editClick.defaultPrevented, true)
+  assert.equal(hints.length, 1)
+  assert.equal(hints[0].kind, 'edit')
+  assert.equal(syncMenu.editItem.getAttribute('title'), 'Sync focus edit')
+  syncMenu.menu.remove()
+})
+
+test('installRemoteWorkspaceGuard re-matches explicit aria-controls across node replacement (same ID and changed ID)', async (t) => {
+  const dom = createMockDom()
+  const { trackCleanup } = installMockGlobals(t, dom)
+  const { doc, body, makeEl, makeEvent, makeWorkspaceMenu, batchMutations } = dom
+
+  const remoteRow = body.appendChild(makeEl('div', { role: 'treeitem', 'data-row-key': 'workspace:zr~srv1~ws-1' }))
+  const ariaTriggerBtn = remoteRow.appendChild(
+    makeEl('button', { 'data-context-menu-trigger': 'true', 'aria-controls': 'explicit-replace-1' }, '...'),
+  )
+
+  const hints = []
+  let cleanup
+  installRemoteWorkspaceGuard(
+    {
+      effect(fn) {
+        cleanup = fn()
+        trackCleanup(() => cleanup?.())
+      },
+    },
+    {
+      probeRole: async () => 'client',
+      lang: () => 'en',
+      toastDurationMs: 60_000,
+      onHint: (kind, message) => hints.push({ kind, message }),
+    },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+
+  // 1. Same-ID replacement after re-triggering while explicit menu is still mounted.
+  doc.dispatchEvent(makeEvent('pointerdown', ariaTriggerBtn))
+  const menu1 = makeWorkspaceMenu(body, { id: 'explicit-replace-1', editTitle: 'Old same-ID' })
+  assert.equal(menu1.editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit')
+
+  doc.dispatchEvent(makeEvent('pointerdown', ariaTriggerBtn))
+  let menu2
+  batchMutations(() => {
+    menu2 = makeWorkspaceMenu(body, { id: 'explicit-replace-1', editTitle: 'New same-ID' })
+  })
+  assert.equal(menu1.editItem.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false, 'old menu unannotated when replacement mounts')
+  assert.equal(menu1.editItem.getAttribute('title'), 'Old same-ID')
+  assert.equal(menu2.editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit', 'replacement menu with same ID must be guarded')
+
+  batchMutations(() => {
+    menu1.menu.remove()
+  })
+  const click2 = makeEvent('click', menu2.editItem)
+  doc.dispatchEvent(click2)
+  assert.equal(click2.defaultPrevented, true)
+  assert.equal(hints.length, 1)
+  menu2.menu.remove()
+
+  // 2. Changed-ID replacement after re-triggering while explicit menu is still mounted.
+  ariaTriggerBtn.setAttribute('aria-controls', 'explicit-id-a')
+  doc.dispatchEvent(makeEvent('pointerdown', ariaTriggerBtn))
+  const menuA = makeWorkspaceMenu(body, { id: 'explicit-id-a', editTitle: 'Old ID A' })
+  assert.equal(menuA.editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit')
+
+  doc.dispatchEvent(makeEvent('pointerdown', ariaTriggerBtn))
+  let menuB
+  batchMutations(() => {
+    ariaTriggerBtn.setAttribute('aria-controls', 'explicit-id-b')
+    menuB = makeWorkspaceMenu(body, { id: 'explicit-id-b', editTitle: 'New ID B' })
+    menuA.menu.remove()
+  })
+  assert.equal(menuA.editItem.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false)
+  assert.equal(menuA.editItem.getAttribute('title'), 'Old ID A')
+  assert.equal(menuB.editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit', 'replacement menu with changed ID must be guarded')
+  const clickB = makeEvent('click', menuB.deleteItem)
+  doc.dispatchEvent(clickB)
+  assert.equal(clickB.defaultPrevented, true)
+  assert.equal(hints.length, 2)
+  assert.equal(hints[1].kind, 'delete')
+  menuB.menu.remove()
+})
+
+test('installRemoteWorkspaceGuard clears retained menu on delayed hide (hidden/aria-hidden/style) and delayed unmount after Escape', async (t) => {
+  const dom = createMockDom()
+  const { trackCleanup } = installMockGlobals(t, dom)
+  const { doc, body, makeEl, makeEvent, makeWorkspaceMenu, batchMutations } = dom
+
+  const remoteRow = body.appendChild(makeEl('div', { role: 'treeitem', 'data-row-key': 'workspace:zr~srv1~ws-1' }))
+  const remoteMenuBtn = remoteRow.appendChild(makeEl('button', { 'data-context-menu-trigger': 'true' }, '...'))
+
+  const hints = []
+  let cleanup
+  installRemoteWorkspaceGuard(
+    {
+      effect(fn) {
+        cleanup = fn()
+        trackCleanup(() => cleanup?.())
+      },
+    },
+    {
+      probeRole: async () => 'client',
+      lang: () => 'en',
+      toastDurationMs: 60_000,
+      onHint: (kind, message) => hints.push({ kind, message }),
+    },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+
+  // 1. Delayed hide via hidden / aria-hidden / style AFTER Escape microtask restores titles and clears pending state.
+  for (const hideFn of [
+    (m) => m.setAttribute('hidden', ''),
+    (m) => m.setAttribute('aria-hidden', 'true'),
+    (m) => { m.style.display = 'none' },
+  ]) {
+    doc.dispatchEvent(makeEvent('pointerdown', remoteMenuBtn))
+    const retained = makeWorkspaceMenu(body, { editTitle: 'Delayed hide title' })
+    // Re-trigger same row so guardedMenuRetained = true.
+    doc.dispatchEvent(makeEvent('click', remoteMenuBtn))
+    assert.equal(retained.editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit')
+
+    doc.dispatchEvent(makeEvent('keydown', retained.editItem, { key: 'Escape' }))
+    await new Promise((r) => setTimeout(r, 0))
+    assert.equal(retained.editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit', 'still visible after Escape microtask')
+
+    // Hide happens later via attribute/style mutation.
+    batchMutations(() => {
+      hideFn(retained.menu)
+    })
+    assert.equal(retained.editItem.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false, 'delayed hide must clear annotations')
+    assert.equal(retained.editItem.getAttribute('title'), 'Delayed hide title', 'delayed hide must restore original title')
+
+    // Next unrelated menu must NOT be mis-blocked by dangling pendingRemoteWorkspaceId.
+    const nextUnrelated = makeWorkspaceMenu(body, { editTitle: 'Unrelated after hide' })
+    assert.equal(nextUnrelated.editItem.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false)
+    const nextClick = makeEvent('click', nextUnrelated.editItem)
+    doc.dispatchEvent(nextClick)
+    assert.equal(nextClick.defaultPrevented, false)
+    nextUnrelated.menu.remove()
+    retained.menu.remove()
+  }
+
+  // 2. Delayed unmount of a retained menu AFTER Escape microtask clears pending state so next unrelated menu is untouched.
+  doc.dispatchEvent(makeEvent('pointerdown', remoteMenuBtn))
+  const retainedUnmount = makeWorkspaceMenu(body, { editTitle: 'Delayed unmount title' })
+  doc.dispatchEvent(makeEvent('click', remoteMenuBtn))
+  assert.equal(retainedUnmount.editItem.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit')
+
+  doc.dispatchEvent(makeEvent('keydown', retainedUnmount.editItem, { key: 'Escape' }))
+  await new Promise((r) => setTimeout(r, 0))
+
+  batchMutations(() => {
+    retainedUnmount.menu.remove()
+  })
+  assert.equal(retainedUnmount.editItem.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false)
+  assert.equal(retainedUnmount.editItem.getAttribute('title'), 'Delayed unmount title')
+
+  const unrelatedAfterUnmount = makeWorkspaceMenu(body, { editTitle: 'Unrelated after unmount' })
+  assert.equal(unrelatedAfterUnmount.editItem.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), false, 'dangling pending state must not mis-block next unrelated menu')
+  const clickAfterUnmount = makeEvent('click', unrelatedAfterUnmount.editItem)
+  doc.dispatchEvent(clickAfterUnmount)
+  assert.equal(clickAfterUnmount.defaultPrevented, false)
+  assert.equal(hints.length, 0)
+  unrelatedAfterUnmount.menu.remove()
 })
 
 test('installRemoteWorkspaceGuard awaits in-flight refetch on remount instead of reading stale probeAnswer', async (t) => {
