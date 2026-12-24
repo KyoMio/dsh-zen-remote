@@ -34,7 +34,7 @@ import { installKeyboardGuard } from './effects/keyboard-guard.ts'
 import { installKeyboardAvoid } from './effects/keyboard-avoid.ts'
 import { SharePreview } from './share/share-preview.tsx'
 import { NS } from './locales.ts'
-import { markPwaAuthLost } from './pwa-auth-lost.ts'
+import { isPwaAuthLost, markPwaAuthLost } from './pwa-auth-lost.ts'
 import type { MobileNavKey } from './locales.ts'
 import { SettingsSection } from './settings/SettingsSection.tsx'
 import { registerSettingsPage } from './settings/register-settings.ts'
@@ -173,15 +173,6 @@ function takeInjectedPendingNotificationSession(): string {
     }
   } catch {
     return ''
-  }
-}
-
-function isPwaAuthLost(): boolean {
-  try {
-    if (typeof window === 'undefined') return false
-    return (window as { __DSH_PWA__?: { authLost?: unknown } }).__DSH_PWA__?.authLost === true
-  } catch {
-    return false
   }
 }
 
