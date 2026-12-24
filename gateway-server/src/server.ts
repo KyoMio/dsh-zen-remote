@@ -49,18 +49,45 @@ import {
 import type { SelfHostedPwaTunnel } from './pwa-tunnel/tunnel-proxy.js';
 import { ApiError } from './http/auth.js';
 import { StoreError } from './store/types.js';
-import type { ExtendedSystemSettings, GatewayStore } from './store/types.js';
+import type { ExtendedSystemSettings, GatewayStore, PwaMemberLookup } from './store/types.js';
 
 export type { GatewayTlsBridge } from './tls/dual-protocol-server.js';
 
 const SETTINGS_CACHE_TTL_MS = 2000;
-const storeSettingsInvalidators = new WeakMap<GatewayStore, Set<() => void>>();
+const MEMBER_ROUTE_POSITIVE_TTL_MS = 3000;
+const MEMBER_ROUTE_NEGATIVE_TTL_MS = 1500;
+const MEMBER_ROUTE_CACHE_MAX_ENTRIES = 1024;
 
-function attachStoreInvalidator(store: GatewayStore, invalidate: () => void): void {
-  let listeners = storeSettingsInvalidators.get(store);
+const SETTINGS_MUTATOR_METHODS = [
+  'updateExtendedSettings',
+  'updateSettings',
+  'updateUserGroup',
+  'deleteUserGroup',
+] as const satisfies readonly (keyof GatewayStore)[];
+
+const MEMBER_ROUTE_MUTATOR_METHODS = [
+  'updateMemberProfile',
+  'transitionMemberStatus',
+  'upsertMemberJoinAttempt',
+  'removeMember',
+  'deleteNetwork',
+  'deleteUser',
+] as const satisfies readonly (keyof GatewayStore)[];
+
+const storeSettingsInvalidators = new WeakMap<GatewayStore, Set<() => void>>();
+const storeMemberRouteInvalidators = new WeakMap<GatewayStore, Set<() => void>>();
+const cachedGatewayStores = new WeakSet<GatewayStore>();
+
+function attachMethodInvalidators(
+  store: GatewayStore,
+  registry: WeakMap<GatewayStore, Set<() => void>>,
+  methods: readonly (keyof GatewayStore)[],
+  invalidate: () => void,
+): void {
+  let listeners = registry.get(store);
   if (listeners === undefined) {
     listeners = new Set();
-    storeSettingsInvalidators.set(store, listeners);
+    registry.set(store, listeners);
     const wrapMutator = (method: keyof GatewayStore): void => {
       const orig = (store[method] as unknown) as ((...args: unknown[]) => Promise<unknown>) | undefined;
       if (typeof orig !== 'function') return;
@@ -72,7 +99,7 @@ function attachStoreInvalidator(store: GatewayStore, invalidate: () => void): vo
             try {
               return await orig.apply(store, args);
             } finally {
-              for (const cb of storeSettingsInvalidators.get(store) ?? []) cb();
+              for (const cb of registry.get(store) ?? []) cb();
             }
           },
         });
@@ -80,12 +107,167 @@ function attachStoreInvalidator(store: GatewayStore, invalidate: () => void): vo
         /* frozen or non-configurable store mock */
       }
     };
-    wrapMutator('updateExtendedSettings');
-    wrapMutator('updateSettings');
-    wrapMutator('updateUserGroup');
-    wrapMutator('deleteUserGroup');
+    for (const method of methods) {
+      wrapMutator(method);
+    }
   }
   listeners.add(invalidate);
+}
+
+export interface CachedGatewayStoreOptions {
+  settingsTtlMs?: number;
+  memberPositiveTtlMs?: number;
+  memberNegativeTtlMs?: number;
+  memberMaxEntries?: number;
+  now?: () => number;
+}
+
+interface MemberRouteCacheEntry {
+  value: PwaMemberLookup | null;
+  expiresAt: number;
+}
+
+function defineCachedMethod<K extends keyof GatewayStore>(
+  target: GatewayStore,
+  key: K,
+  value: GatewayStore[K],
+): void {
+  Object.defineProperty(target, key, {
+    configurable: true,
+    writable: true,
+    enumerable: true,
+    value,
+  });
+}
+
+export function createCachedGatewayStore(
+  store: GatewayStore,
+  options: CachedGatewayStoreOptions = {},
+): GatewayStore {
+  if (cachedGatewayStores.has(store)) {
+    return store;
+  }
+
+  const settingsTtlMs = options.settingsTtlMs ?? SETTINGS_CACHE_TTL_MS;
+  const memberPositiveTtlMs = options.memberPositiveTtlMs ?? MEMBER_ROUTE_POSITIVE_TTL_MS;
+  const memberNegativeTtlMs = options.memberNegativeTtlMs ?? MEMBER_ROUTE_NEGATIVE_TTL_MS;
+  const memberMaxEntries = options.memberMaxEntries ?? MEMBER_ROUTE_CACHE_MAX_ENTRIES;
+  const nowFn = options.now ?? Date.now;
+
+  let cachedSettings: ExtendedSystemSettings | null = null;
+  let cachedSettingsAt = 0;
+  let settingsEpoch = 0;
+  let settingsInFlight: Promise<ExtendedSystemSettings> | null = null;
+  const invalidateSettingsCache = (): void => {
+    settingsEpoch += 1;
+    cachedSettings = null;
+    cachedSettingsAt = 0;
+    settingsInFlight = null;
+  };
+  attachMethodInvalidators(store, storeSettingsInvalidators, SETTINGS_MUTATOR_METHODS, invalidateSettingsCache);
+
+  let memberEpoch = 0;
+  const memberCache = new Map<string, MemberRouteCacheEntry>();
+  const memberInFlight = new Map<string, Promise<PwaMemberLookup | null>>();
+  const invalidateMemberRouteCache = (): void => {
+    memberEpoch += 1;
+    memberCache.clear();
+    memberInFlight.clear();
+  };
+  attachMethodInvalidators(store, storeMemberRouteInvalidators, MEMBER_ROUTE_MUTATOR_METHODS, invalidateMemberRouteCache);
+
+  const getExtendedSettingsCached = (): Promise<ExtendedSystemSettings> => {
+    const now = nowFn();
+    if (cachedSettings !== null && now - cachedSettingsAt < settingsTtlMs) {
+      return Promise.resolve(cachedSettings);
+    }
+    if (settingsInFlight !== null) return settingsInFlight;
+    const readEpoch = settingsEpoch;
+    const reqPromise = store
+      .getExtendedSettings()
+      .then((ext) => {
+        if (readEpoch === settingsEpoch) {
+          cachedSettings = ext;
+          cachedSettingsAt = nowFn();
+        }
+        return ext;
+      })
+      .finally(() => {
+        if (settingsInFlight === reqPromise) settingsInFlight = null;
+      });
+    settingsInFlight = reqPromise;
+    return reqPromise;
+  };
+
+  const setMemberCacheEntry = (cacheKey: string, value: PwaMemberLookup | null): void => {
+    const ttlMs = value !== null ? memberPositiveTtlMs : memberNegativeTtlMs;
+    if (memberMaxEntries <= 0 || ttlMs <= 0) return;
+    memberCache.delete(cacheKey);
+    while (memberCache.size >= memberMaxEntries) {
+      const oldestKey = memberCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      memberCache.delete(oldestKey);
+    }
+    memberCache.set(cacheKey, {
+      value,
+      expiresAt: nowFn() + ttlMs,
+    });
+  };
+
+  const lookupMemberCached = (
+    prefix: 'route:' | 'label:',
+    rawKey: string,
+    fetcher: (normalized: string) => Promise<PwaMemberLookup | null>,
+  ): Promise<PwaMemberLookup | null> => {
+    const normalized = rawKey.trim().toLowerCase();
+    const cacheKey = `${prefix}${normalized}`;
+    const now = nowFn();
+    const cached = memberCache.get(cacheKey);
+    if (cached !== undefined) {
+      if (now < cached.expiresAt) {
+        memberCache.delete(cacheKey);
+        memberCache.set(cacheKey, cached);
+        return Promise.resolve(cached.value);
+      }
+      memberCache.delete(cacheKey);
+    }
+
+    const existing = memberInFlight.get(cacheKey);
+    if (existing !== undefined) return existing;
+
+    const readEpoch = memberEpoch;
+    const reqPromise = fetcher(normalized)
+      .then((result) => {
+        if (readEpoch === memberEpoch) {
+          setMemberCacheEntry(cacheKey, result);
+        }
+        return result;
+      })
+      .finally(() => {
+        if (memberInFlight.get(cacheKey) === reqPromise) {
+          memberInFlight.delete(cacheKey);
+        }
+      });
+    memberInFlight.set(cacheKey, reqPromise);
+    return reqPromise;
+  };
+
+  const cachedStore = Object.create(store) as GatewayStore;
+  if (typeof store.getExtendedSettings === 'function') {
+    defineCachedMethod(cachedStore, 'getExtendedSettings', getExtendedSettingsCached);
+  }
+  if (typeof store.findMemberByHostedRouteId === 'function') {
+    defineCachedMethod(cachedStore, 'findMemberByHostedRouteId', (routeId: string) =>
+      lookupMemberCached('route:', routeId, (normalized) => store.findMemberByHostedRouteId(normalized)),
+    );
+  }
+  if (typeof store.findMemberByPwaLabel === 'function') {
+    defineCachedMethod(cachedStore, 'findMemberByPwaLabel', (label: string) =>
+      lookupMemberCached('label:', label, (normalized) => store.findMemberByPwaLabel(normalized)),
+    );
+  }
+  cachedGatewayStores.add(cachedStore);
+  return cachedStore;
 }
 
 export interface GatewayApiServerOptions {
@@ -221,41 +403,7 @@ export function createApiRequestHandler(options: GatewayApiServerOptions): (req:
     ...(options.publicStunHost !== undefined ? { publicStunHost: options.publicStunHost } : {}),
     ...(options.iceServers !== undefined ? { iceServers: options.iceServers } : {}),
   };
-  let cachedSettings: ExtendedSystemSettings | null = null;
-  let cachedSettingsAt = 0;
-  let settingsEpoch = 0;
-  let settingsInFlight: Promise<ExtendedSystemSettings> | null = null;
-  const invalidateSettingsCache = (): void => {
-    settingsEpoch += 1;
-    cachedSettings = null;
-    cachedSettingsAt = 0;
-    settingsInFlight = null;
-  };
-  attachStoreInvalidator(options.store, invalidateSettingsCache);
-  const getExtendedSettingsCached = (): Promise<ExtendedSystemSettings> => {
-    const now = Date.now();
-    if (cachedSettings !== null && now - cachedSettingsAt < SETTINGS_CACHE_TTL_MS) {
-      return Promise.resolve(cachedSettings);
-    }
-    if (settingsInFlight !== null) return settingsInFlight;
-    const readEpoch = settingsEpoch;
-    const reqPromise = options.store
-      .getExtendedSettings()
-      .then((ext) => {
-        if (readEpoch === settingsEpoch) {
-          cachedSettings = ext;
-          cachedSettingsAt = Date.now();
-        }
-        return ext;
-      })
-      .finally(() => {
-        if (settingsInFlight === reqPromise) settingsInFlight = null;
-      });
-    settingsInFlight = reqPromise;
-    return reqPromise;
-  };
-  const cachedStore = Object.create(options.store) as GatewayStore;
-  cachedStore.getExtendedSettings = getExtendedSettingsCached;
+  const cachedStore = createCachedGatewayStore(options.store);
 
   const hasPwaTunnel = options.pwaTunnel !== undefined;
   const probeRegistry = hasPwaTunnel ? (options.pwaTunnel?.probeRegistry ?? new WildcardProbeRegistry()) : null;

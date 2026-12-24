@@ -17,7 +17,7 @@ import type { GatewayConfig } from './config.js';
 import { OwnerPermits, type VerifyJoinPermit } from './peer-hub/owner-permits.js';
 import { loadRelayAuthority } from './peer-hub/relay-authority.js';
 import { loadOrCreateMasterKey } from './master-key.js';
-import { createApiRequestHandler } from './server.js';
+import { createApiRequestHandler, createCachedGatewayStore } from './server.js';
 import type { GatewayTlsBridge } from './server.js';
 import { PgStore } from './store/pg-store.js';
 import { SqliteStore } from './store/sqlite-store.js';
@@ -198,9 +198,10 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
         })
       : undefined;
     let boundListenPort: number | null = config.port > 0 ? config.port : null;
+    const cachedStore = createCachedGatewayStore(store);
     const loadPwaState = () =>
       computePwaTunnelState({
-        store,
+        store: cachedStore,
         tls: tlsBridge,
         configPublicUrl: config.publicUrl,
         fallbackPublicPort: boundListenPort,
@@ -245,7 +246,7 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
           bindRequestTrustedProxies(req, instanceTrustedProxies);
           void resolveIncomingPwaTarget({
             req,
-            store,
+            store: cachedStore,
             tls: tlsBridge,
             configPublicUrl: config.publicUrl,
             fallbackPublicPort: boundListenPort,
@@ -295,7 +296,7 @@ export async function startGateway(config: GatewayConfig, options: StartGatewayO
       },
     });
     const requestHandler = createApiRequestHandler({
-      store,
+      store: cachedStore,
       masterKey,
       ownerPermits,
       relayAuthority,

@@ -15,7 +15,7 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { MAX_ICE_SERVERS_JSON_BYTES, resolveGatewayConfig } from '../dist/config.js';
 import { startGateway } from '../dist/main.js';
 import { loadOrCreateMasterKey, deriveMasterKeyFromSecret, hashPassword } from '../dist/master-key.js';
-import { createGatewayApiServer } from '../dist/server.js';
+import { createCachedGatewayStore, createGatewayApiServer } from '../dist/server.js';
 import { PgStore } from '../dist/store/pg-store.js';
 import { SqliteStore } from '../dist/store/sqlite-store.js';
 import { StoreError } from '../dist/store/types.js';
@@ -3165,5 +3165,365 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
     );
     assert.equal(sameSanitized.origin, `https://${host}`);
     assert.equal(sameSanitized.referer, `https://${host}/chat/1`);
+  });
+
+  test('createCachedGatewayStore: idempotency, bounded LRU positive/negative cache, single-flight, and frozen store safety', async () => {
+    let nowMs = 10_000;
+    const records = new Map([
+      ['0011223344556677', { networkId: 'net1', nodeId: 'node1', status: 'authorized', name: 'A', pwaSubdomain: null }],
+      ['alpha', { networkId: 'net1', nodeId: 'node2', status: 'authorized', name: 'B', pwaSubdomain: 'alpha' }],
+    ]);
+    let routeCalls = 0;
+    let labelCalls = 0;
+    let settingsCalls = 0;
+    let pendingResolve = null;
+
+    const rawStore = {
+      async getExtendedSettings() {
+        settingsCalls += 1;
+        return { pwaTunnelEnabled: true };
+      },
+      async findMemberByHostedRouteId(routeId) {
+        routeCalls += 1;
+        if (routeId === 'deadbeefdeadbeef') {
+          return new Promise((resolve) => {
+            pendingResolve = resolve;
+          });
+        }
+        return records.get(routeId) ?? null;
+      },
+      async findMemberByPwaLabel(label) {
+        labelCalls += 1;
+        return records.get(label) ?? null;
+      },
+      async updateMemberProfile() { return {}; },
+      async transitionMemberStatus() { return {}; },
+      async upsertMemberJoinAttempt() { return null; },
+      async removeMember() {},
+      async deleteNetwork() {},
+      async deleteUser() {},
+    };
+
+    const cached = createCachedGatewayStore(rawStore, {
+      settingsTtlMs: 2000,
+      memberPositiveTtlMs: 3000,
+      memberNegativeTtlMs: 1000,
+      memberMaxEntries: 3,
+      now: () => nowMs,
+    });
+    assert.equal(createCachedGatewayStore(cached), cached, 'createCachedGatewayStore must be idempotent');
+
+    // Positive cache + normalization (trim + lowercase)
+    const r1 = await cached.findMemberByHostedRouteId('  0011223344556677  ');
+    const r2 = await cached.findMemberByHostedRouteId('0011223344556677');
+    assert.equal(r1?.nodeId, 'node1');
+    assert.equal(r2?.nodeId, 'node1');
+    assert.equal(routeCalls, 1);
+
+    // Negative cache + shorter TTL
+    assert.equal(await cached.findMemberByPwaLabel('MISSING-1'), null);
+    assert.equal(await cached.findMemberByPwaLabel(' missing-1 '), null);
+    assert.equal(labelCalls, 1);
+
+    // Negative entry expires at +1000ms while positive entry still hits
+    nowMs += 1000;
+    assert.equal((await cached.findMemberByHostedRouteId('0011223344556677'))?.nodeId, 'node1');
+    assert.equal(routeCalls, 1);
+    assert.equal(await cached.findMemberByPwaLabel('missing-1'), null);
+    assert.equal(labelCalls, 2);
+
+    // LRU eviction under maxEntries=3: cache currently holds [route:0011..., label:missing-1]
+    assert.equal(await cached.findMemberByPwaLabel('missing-2'), null); // [route:0011..., missing-1, missing-2]
+    assert.equal(labelCalls, 3);
+    // Touch route:0011... so missing-1 becomes least recently used
+    assert.equal((await cached.findMemberByHostedRouteId('0011223344556677'))?.nodeId, 'node1');
+    assert.equal(routeCalls, 1);
+    // Insert missing-3 -> evicts missing-1, retains route:0011..., missing-2, missing-3
+    assert.equal(await cached.findMemberByPwaLabel('missing-3'), null);
+    assert.equal(labelCalls, 4);
+    assert.equal(await cached.findMemberByPwaLabel('missing-2'), null);
+    assert.equal(await cached.findMemberByPwaLabel('missing-3'), null);
+    assert.equal(labelCalls, 4, 'most recent entries stay cached');
+    assert.equal(await cached.findMemberByPwaLabel('missing-1'), null);
+    assert.equal(labelCalls, 5, 'least recently used entry was evicted');
+
+    // Single-flight coalescing on concurrent cold misses
+    const pA = cached.findMemberByHostedRouteId('DEADBEEFDEADBEEF');
+    const pB = cached.findMemberByHostedRouteId('  deadbeefdeadbeef ');
+    assert.equal(routeCalls, 2, 'concurrent misses must coalesce into one store call');
+    pendingResolve({ networkId: 'net1', nodeId: 'nodeSF', status: 'authorized', name: 'SF', pwaSubdomain: null });
+    const [resA, resB] = await Promise.all([pA, pB]);
+    assert.equal(resA?.nodeId, 'nodeSF');
+    assert.equal(resB?.nodeId, 'nodeSF');
+
+    // Interleaved in-flight lookup + write invalidation must not poison cache
+    pendingResolve = null;
+    await rawStore.removeMember('net1', 'nodeSF');
+    const stalePromise = cached.findMemberByHostedRouteId('deadbeefdeadbeef');
+    assert.equal(routeCalls, 3);
+    const resolveStale = pendingResolve;
+    assert.equal(typeof resolveStale, 'function');
+    // Write occurs while stalePromise is still in flight
+    await rawStore.updateMemberProfile('net1', 'nodeSF', { pwaSubdomain: 'renamed' });
+    // Now resolve the stale lookup with outdated data
+    resolveStale({ networkId: 'net1', nodeId: 'nodeSF', status: 'authorized', name: 'STALE', pwaSubdomain: null });
+    const staleResult = await stalePromise;
+    assert.equal(staleResult?.name, 'STALE');
+    // Subsequent lookup must miss cache (not poisoned by stale result) and hit store
+    pendingResolve = null;
+    const freshPromise = cached.findMemberByHostedRouteId('deadbeefdeadbeef');
+    assert.equal(routeCalls, 4, 'stale in-flight result must not populate cache after invalidation');
+    pendingResolve({ networkId: 'net1', nodeId: 'nodeSF', status: 'authorized', name: 'FRESH', pwaSubdomain: 'renamed' });
+    const freshResult = await freshPromise;
+    assert.equal(freshResult?.name, 'FRESH');
+
+    // Frozen store mock degrades safely without throwing
+    const frozenMock = Object.freeze({
+      async getExtendedSettings() { return { pwaTunnelEnabled: false }; },
+      async findMemberByHostedRouteId() { return null; },
+      async findMemberByPwaLabel() { return null; },
+      async updateMemberProfile() { return {}; },
+    });
+    const frozenCached = createCachedGatewayStore(frozenMock);
+    assert.equal(await frozenCached.findMemberByHostedRouteId('0011223344556677'), null);
+    assert.equal(await frozenCached.findMemberByPwaLabel('any'), null);
+    assert.equal((await frozenCached.getExtendedSettings()).pwaTunnelEnabled, false);
+    assert.equal(settingsCalls, 0);
+  });
+
+  test('createCachedGatewayStore: all 6 member/cascade write mutators immediately invalidate cached routes', async () => {
+    const dir = fs.mkdtempSync(path.join(TMP_ROOT, 'cache-inv-'));
+    const sqlite = new SqliteStore({ path: path.join(dir, 'gw.sqlite') });
+    try {
+      const cached = createCachedGatewayStore(sqlite, {
+        memberPositiveTtlMs: 60_000,
+        memberNegativeTtlMs: 60_000,
+      });
+
+      const user = await sqlite.createUser({
+        email: 'inv@example.com',
+        passwordHash: await hashPassword('Pass123456!'),
+        role: 'user',
+      });
+      const net = await sqlite.createNetwork({
+        ownerId: user.id,
+        name: 'Inv Net',
+        admissionMode: 'both',
+        joinKeyEnc: 'enc-key',
+        maxPeers: 8,
+      });
+      const nodeId = 'a1b2c3d4';
+      const routeId = deriveHostedRouteId(net.id, nodeId);
+
+      // 1) Negative cache populated before join -> upsertMemberJoinAttempt invalidates
+      assert.equal(await cached.findMemberByHostedRouteId(routeId), null);
+      await sqlite.upsertMemberJoinAttempt({
+        networkId: net.id,
+        nodeId,
+        publicKeyHex: '11'.repeat(32),
+        name: 'Device 1',
+        joinKeyMatched: true,
+      });
+      assert.equal((await cached.findMemberByHostedRouteId(routeId))?.nodeId, nodeId, 'upsertMemberJoinAttempt invalidates negative cache');
+
+      // 2) updateMemberProfile invalidates custom subdomain lookup
+      assert.equal(await cached.findMemberByPwaLabel('desk'), null);
+      await sqlite.updateMemberProfile(net.id, nodeId, { pwaSubdomain: 'desk' });
+      assert.equal((await cached.findMemberByPwaLabel('desk'))?.nodeId, nodeId, 'updateMemberProfile invalidates label cache');
+      assert.equal((await cached.findMemberByHostedRouteId(routeId))?.pwaSubdomain, 'desk', 'updateMemberProfile invalidates route cache');
+
+      // 3) transitionMemberStatus (approve, pause, resume) immediately invalidates
+      await sqlite.transitionMemberStatus(net.id, nodeId, 'approve');
+      assert.equal((await cached.findMemberByPwaLabel('desk'))?.status, 'authorized', 'transitionMemberStatus(approve) invalidates label cache');
+      await sqlite.transitionMemberStatus(net.id, nodeId, 'pause');
+      assert.equal((await cached.findMemberByPwaLabel('desk'))?.status, 'paused', 'transitionMemberStatus(pause) invalidates label cache');
+      assert.equal((await cached.findMemberByHostedRouteId(routeId))?.status, 'paused', 'transitionMemberStatus(pause) invalidates route cache');
+      await sqlite.transitionMemberStatus(net.id, nodeId, 'resume');
+      assert.equal((await cached.findMemberByPwaLabel('desk'))?.status, 'authorized', 'transitionMemberStatus(resume) invalidates label cache');
+      assert.equal((await cached.findMemberByHostedRouteId(routeId))?.status, 'authorized', 'transitionMemberStatus(resume) invalidates route cache');
+
+      // 4) removeMember immediately invalidates
+      const nodeIdB = 'b2c3d4e5';
+      const routeIdB = deriveHostedRouteId(net.id, nodeIdB);
+      await sqlite.upsertMemberJoinAttempt({
+        networkId: net.id,
+        nodeId: nodeIdB,
+        publicKeyHex: '33'.repeat(32),
+        name: 'Device B',
+        joinKeyMatched: true,
+      });
+      await sqlite.updateMemberProfile(net.id, nodeIdB, { pwaSubdomain: 'deskb' });
+      assert.equal((await cached.findMemberByPwaLabel('deskb'))?.nodeId, nodeIdB);
+      assert.equal((await cached.findMemberByHostedRouteId(routeIdB))?.nodeId, nodeIdB);
+      await sqlite.removeMember(net.id, nodeIdB);
+      assert.equal(await cached.findMemberByPwaLabel('deskb'), null, 'removeMember invalidates label cache');
+      assert.equal(await cached.findMemberByHostedRouteId(routeIdB), null, 'removeMember invalidates route cache');
+
+      // 5) deleteNetwork immediately invalidates
+      await sqlite.upsertMemberJoinAttempt({
+        networkId: net.id,
+        nodeId: nodeIdB,
+        publicKeyHex: '33'.repeat(32),
+        name: 'Device B',
+        joinKeyMatched: true,
+      });
+      await sqlite.updateMemberProfile(net.id, nodeIdB, { pwaSubdomain: 'deskb' });
+      assert.equal((await cached.findMemberByPwaLabel('deskb'))?.nodeId, nodeIdB);
+      await sqlite.deleteNetwork(net.id);
+      assert.equal(await cached.findMemberByPwaLabel('deskb'), null, 'deleteNetwork invalidates label cache');
+      assert.equal(await cached.findMemberByHostedRouteId(routeIdB), null, 'deleteNetwork invalidates route cache');
+
+      // 6) deleteUser immediately invalidates
+      const net2 = await sqlite.createNetwork({
+        ownerId: user.id,
+        name: 'Inv Net 2',
+        admissionMode: 'both',
+        joinKeyEnc: 'enc-key-2',
+        maxPeers: 8,
+      });
+      const routeId2 = deriveHostedRouteId(net2.id, nodeId);
+      await sqlite.upsertMemberJoinAttempt({
+        networkId: net2.id,
+        nodeId,
+        publicKeyHex: '22'.repeat(32),
+        name: 'Device 2',
+        joinKeyMatched: true,
+      });
+      await sqlite.updateMemberProfile(net2.id, nodeId, { pwaSubdomain: 'desk2' });
+      assert.equal((await cached.findMemberByPwaLabel('desk2'))?.nodeId, nodeId);
+      assert.equal((await cached.findMemberByHostedRouteId(routeId2))?.nodeId, nodeId);
+      await sqlite.deleteUser(user.id);
+      assert.equal(await cached.findMemberByPwaLabel('desk2'), null, 'deleteUser invalidates label cache');
+      assert.equal(await cached.findMemberByHostedRouteId(routeId2), null, 'deleteUser invalidates route cache');
+    } finally {
+      await sqlite.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('startGateway shares cachedStore across hosted PWA HTTP and WebSocket upgrade paths with immediate write invalidation', async () => {
+    const dataDir = fs.mkdtempSync(path.join(TMP_ROOT, 'gw-shared-cache-'));
+    const cfg = resolveGatewayConfig({
+      ZR_GATEWAY_DATA_DIR: dataDir,
+      ZR_GATEWAY_ADMIN_USER: 'admin@example.com',
+      ZR_GATEWAY_ADMIN_PASSWORD: 'AdminPassword123!',
+      ZR_GATEWAY_PUBLIC_URL: 'https://gw.zr.example.com',
+    });
+    const gw = await startGateway({ ...cfg, dataDir, port: 0, udpAltPort: 0 });
+    try {
+      await gw.store.updateExtendedSettings({
+        pwaTunnelEnabled: true,
+        pwaBaseDomain: 'zr.example.com',
+        pwaExternalProxyVerifiedBase: 'zr.example.com',
+        pwaExternalProxyVerifiedAt: new Date().toISOString(),
+      });
+      const admin = await gw.store.findUserByEmail('admin@example.com');
+      const net = await gw.store.createNetwork({
+        ownerId: admin.id,
+        name: 'Shared Cache Net',
+        admissionMode: 'both',
+        joinKeyEnc: 'enc-key',
+        maxPeers: 8,
+      });
+      const autoNodeId = '11223344';
+      const customNodeId = '55667788';
+      const autoRouteId = deriveHostedRouteId(net.id, autoNodeId);
+      await gw.store.upsertMemberJoinAttempt({
+        networkId: net.id,
+        nodeId: autoNodeId,
+        publicKeyHex: 'aa'.repeat(32),
+        name: 'Auto Device',
+        joinKeyMatched: true,
+      });
+      await gw.store.upsertMemberJoinAttempt({
+        networkId: net.id,
+        nodeId: customNodeId,
+        publicKeyHex: 'bb'.repeat(32),
+        name: 'Custom Device',
+        joinKeyMatched: true,
+      });
+      await gw.store.updateMemberProfile(net.id, customNodeId, { pwaSubdomain: 'studio' });
+
+      // Instrument underlying store read methods to count actual DB queries
+      const counts = { settings: 0, route: 0, label: 0 };
+      const origSettings = gw.store.getExtendedSettings.bind(gw.store);
+      const origRoute = gw.store.findMemberByHostedRouteId.bind(gw.store);
+      const origLabel = gw.store.findMemberByPwaLabel.bind(gw.store);
+      gw.store.getExtendedSettings = async (...args) => {
+        counts.settings += 1;
+        return origSettings(...args);
+      };
+      gw.store.findMemberByHostedRouteId = async (...args) => {
+        counts.route += 1;
+        return origRoute(...args);
+      };
+      gw.store.findMemberByPwaLabel = async (...args) => {
+        counts.label += 1;
+        return origLabel(...args);
+      };
+
+      const attemptWsUpgrade = (hostHeader) =>
+        new Promise((resolve) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${gw.port}/ws`, {
+            headers: { Host: hostHeader },
+          });
+          let settled = false;
+          const done = (status) => {
+            if (settled) return;
+            settled = true;
+            resolve(status);
+          };
+          ws.on('unexpected-response', (_req, res) => {
+            res.resume();
+            done(res.statusCode ?? 0);
+          });
+          ws.on('error', () => done(0));
+          ws.on('close', () => done(0));
+        });
+
+      const autoHost = `d-${autoRouteId}.zr.example.com`;
+      const customHost = 'studio.zr.example.com';
+      const unknownHost = 'nonexistent-scan.zr.example.com';
+
+      // Auto-route: 4 HTTP + 2 WS upgrade requests -> 1 settings query + 1 route query total
+      for (let i = 0; i < 4; i += 1) {
+        const res = await apiJson(gw.base, 'GET', '/', { headers: { host: autoHost } });
+        assert.equal(res.status, 503);
+      }
+      assert.equal(await attemptWsUpgrade(autoHost), 503);
+      assert.equal(await attemptWsUpgrade(autoHost), 503);
+      assert.equal(counts.settings, 1, 'HTTP and WS must share getExtendedSettings cache');
+      assert.equal(counts.route, 1, 'HTTP and WS must share findMemberByHostedRouteId cache');
+      assert.equal(counts.label, 0);
+
+      // Custom subdomain: 4 HTTP + 2 WS upgrade requests -> 1 label query total
+      for (let i = 0; i < 4; i += 1) {
+        const res = await apiJson(gw.base, 'GET', '/', { headers: { host: customHost } });
+        assert.equal(res.status, 503);
+      }
+      assert.equal(await attemptWsUpgrade(customHost), 503);
+      assert.equal(await attemptWsUpgrade(customHost), 503);
+      assert.equal(counts.settings, 1);
+      assert.equal(counts.label, 1, 'HTTP and WS must share findMemberByPwaLabel cache');
+
+      // Unknown subdomain scan: 4 HTTP + 2 WS upgrade requests -> 1 negative-cached label query total
+      for (let i = 0; i < 4; i += 1) {
+        const res = await apiJson(gw.base, 'GET', '/', { headers: { host: unknownHost } });
+        assert.equal(res.status, 404);
+      }
+      assert.equal(await attemptWsUpgrade(unknownHost), 404);
+      assert.equal(await attemptWsUpgrade(unknownHost), 404);
+      assert.equal(counts.label, 2, 'unknown subdomain must hit negative cache across HTTP and WS');
+
+      // Reject (revoke) custom member -> next HTTP & WS immediately reflect 404 without waiting for TTL
+      await gw.store.transitionMemberStatus(net.id, customNodeId, 'reject');
+      const revokedHttp = await apiJson(gw.base, 'GET', '/', { headers: { host: customHost } });
+      assert.equal(revokedHttp.status, 404);
+      assert.equal(await attemptWsUpgrade(customHost), 404);
+      assert.equal(counts.label, 3, 'revocation invalidates cache and re-caches negative result');
+    } finally {
+      await gw.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 });
