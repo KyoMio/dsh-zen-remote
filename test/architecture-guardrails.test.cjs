@@ -3491,7 +3491,22 @@ test('⑱ cross-platform atomic writes go through src/fs-atomic.ts (no bare rena
 // 为 AGENTS.md、CONTRIBUTING.md、docs/testing.md、docs/release.md、docs/codebase-map.md；跳过
 // 围栏代码块、URL、锚点、占位符、lib/ 编译产物路径与根目录外路径。
 // ---------------------------------------------------------------------------
-const ACTIVE_DOCS = ['AGENTS.md', 'CONTRIBUTING.md', 'docs/testing.md', 'docs/release.md', 'docs/codebase-map.md']
+const ACTIVE_DOCS = ['AGENTS.md', 'CONTRIBUTING.md', 'docs/guardrails.md', 'docs/testing.md', 'docs/release.md', 'docs/codebase-map.md']
+const AGENTS_MD_MAX_LINES = 80
+const AGENTS_MD_MAX_BYTES = 6000
+
+function checkAgentsMdBudget(text) {
+  const lines = text.split(/\r?\n/).length
+  const bytes = Buffer.byteLength(text, 'utf8')
+  const errors = []
+  if (lines > AGENTS_MD_MAX_LINES) {
+    errors.push(`AGENTS.md 行数为 ${lines}，超过上限 ${AGENTS_MD_MAX_LINES} 行`)
+  }
+  if (bytes > AGENTS_MD_MAX_BYTES) {
+    errors.push(`AGENTS.md 体积为 ${bytes} 字节，超过上限 ${AGENTS_MD_MAX_BYTES} 字节`)
+  }
+  return { lines, bytes, errors }
+}
 const DOC_FILE_EXTENSIONS = new Set([
   'md', 'markdown', 'json', 'jsonc', 'yml', 'yaml',
   'ts', 'tsx', 'mts', 'cts', 'mjs', 'cjs', 'js', 'jsx',
@@ -3732,6 +3747,21 @@ test('⑲ active docs reference existing non-ignored local files', () => {
     realMissing,
     [],
     '活跃文档引用了不存在的本地文件：\n  ' + realMissing.join('\n  '),
+  )
+})
+
+test('⑲ AGENTS.md stays within index budget (<=80 lines, <=6000 bytes)', () => {
+  const overLines = checkAgentsMdBudget(Array(AGENTS_MD_MAX_LINES + 1).fill('x').join('\n'))
+  assert.ok(overLines.errors.some((e) => e.includes('行数')), 'over-line fixture must fail')
+  const overBytes = checkAgentsMdBudget('测'.repeat(Math.ceil(AGENTS_MD_MAX_BYTES / 3) + 1))
+  assert.ok(overBytes.errors.some((e) => e.includes('字节')), 'over-byte fixture must fail')
+
+  const real = checkAgentsMdBudget(read('AGENTS.md'))
+  assert.deepEqual(
+    real.errors,
+    [],
+    '根 AGENTS.md 超过索引预算：\n  ' + real.errors.join('\n  ')
+      + '\n修复方案：将机器门禁明细迁入 docs/guardrails.md、低频流程迁入深文档或 Skill，根 AGENTS.md 仅保留命令、路由表与不可机检硬约束。',
   )
 })
 
