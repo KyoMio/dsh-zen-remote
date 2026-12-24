@@ -1,0 +1,44 @@
+# 规则与机器门禁索引（dsh-zen-remote）
+
+本页集中登记已编码为脚本与架构护栏单测的规则，供排查或新增门禁时查阅。新增机器门禁请直接写入测试与本页，不要回写根 `AGENTS.md`（受 `AGENTS.md` 体积门禁约束）。
+
+## 机器门禁对照
+
+| 规则 | 机器执行位置（触发方式） |
+| --- | --- |
+| 根 `AGENTS.md` 索引预算（≤ 80 行且 ≤ 6000 字节）与活跃文档断链 | `test/architecture-guardrails.test.cjs` ⑲（`pnpm test`） |
+| `lib/` 与源码严格一一对应，无残留过期产物 | `scripts/check-orphan-lib.mjs`（`pnpm verify`） |
+| 禁止借口类注释、死 `eslint-disable`、`@ts-ignore`/`@ts-nocheck`/无理由 `@ts-expect-error` 与生产站点词汇（扫描覆盖 `.css`） | `scripts/check-excuse-comments.mjs`（`pnpm verify`）+ `test/architecture-guardrails.test.cjs` ⑥（`pnpm test`） |
+| 生产代码评审过程噪音零容忍，存量工单/轮次标注只降不升 | `scripts/check-excuse-comments.mjs` + `scripts/comment-noise-baseline.json`（`pnpm verify`） |
+| 非测试 `src/` 文件进入 `tsconfig` 编译闭包 | `test/architecture-guardrails.test.cjs` ①（`pnpm test`） |
+| 网关保持子进程边界，仅 `lan-gate.mjs` 引用 | `test/architecture-guardrails.test.cjs` ②（`pnpm test`） |
+| 禁止无豁免深层直系链与嵌套 `:has()` 猜层 | `test/architecture-guardrails.test.cjs` ③ + `test/css-depth-allowlist.json`（`pnpm test`） |
+| `via` 网关拒止墙与共享路由例外完整性 | `test/architecture-guardrails.test.cjs` ④（`pnpm test`） |
+| `apply()` 禁止解构 volatile `Config` | `test/architecture-guardrails.test.cjs` ⑤（`pnpm test`） |
+| iOS 独立 PWA 禁用 `black-translucent` 与 `viewport-fit=cover` | `test/architecture-guardrails.test.cjs` ⑦ + `test/gateway.test.cjs`（`pnpm test`） |
+| 输入框统一经 `src/client/compat/composer-input.ts` 识别（禁止裸 `textarea`） | `test/architecture-guardrails.test.cjs` ⑧（`pnpm test`） |
+| WebRTC DataChannel 单点入队发包、无 `sendMessage` 返回值重发、128 KiB 线长硬上限、`lastPongAt` 先刷新与 `DirectAwareWebSocket` 常量 | `test/architecture-guardrails.test.cjs` ⑨ + `test/hosted-pwa-direct.test.cjs`（`pnpm test`） |
+| SWR 会话目录权威 `phase === 'ready'` 门控（`isLiveCatalogReady`）与 `dsh-pwa-auth-lost` 全量清理导出的持久缓存键 | `test/architecture-guardrails.test.cjs` ⑩ + `test/dsh-023-alpha3-compat.test.mjs`（`pnpm test`） |
+| 全量 `pwa/icons/*` 预缓存、0-RTT `NAV_CACHE` `<base href="/">` / `accept: 'text/html'` 与 `#dsh-zen-boot` 跳过 `[data-dsh-boot]` 及层级顺序 | `test/architecture-guardrails.test.cjs` ⑪ + `test/sw.test.cjs` + `test/gateway.test.cjs`（`pnpm test`） |
+| 重启后原图标首开：`NAV_CACHE` 为 `dsh-mobile-pwa-nav-v6`（激活清旧 `v5`），800ms 短竞态优先交付新文档，超时回退完整缓存壳，鉴权恢复中与撤权禁释旧脚本 | `test/sw.test.cjs`、`test/phase2-resilience.test.mjs`（`pnpm test`） |
+| 缓存页脚本预加载与脚本同核版本；版本确认即交付，写盘与预热走后台，撤权后旧写入不可恢复启动页或重启预热 | `test/sw.test.cjs`、`test/phase2-resilience.test.mjs`（`pnpm test`） |
+| 启动脚本可预取会话，列表展示只归 `MobileHome`，不展示简版列表或灰色骨架 | `test/architecture-guardrails.test.cjs` ⑪（`pnpm test`）+ `test/helpers/pwa-startup.mjs` |
+| CLI 官方 OAuth 取消隔离、Web/CLI `/edge/v1/ping` 探测安全齐平、`setup` 参数透传与预检前选语言、命令层零裸 ANSI | `test/architecture-guardrails.test.cjs` ⑫ + `test/cli-peer-commands.test.cjs` + `test/cli-setup.test.cjs`（`pnpm test`） |
+| 手机 PWA 界面去术语、Peer/Host 通道 UI 隔离、内置证书泛域只读锁定、`DeviceDetail` 6 栏网格 + 独立 `PwaMobileCard` 与 `builtInPwaTunnel` 可选装配边界 | `test/architecture-guardrails.test.cjs` ⑬ + `gateway-server/test/pwa-tunnel.test.mjs`（`pnpm test`） |
+| `isPlainObject` / `isRecord` / `isLoopbackOrPrivateHostname` / `isPwaAuthLost` / `isIosUserAgent` 共享单源；两处顶栏共用 `src/client/frame-scheduler.ts` | `test/architecture-guardrails.test.cjs` ⑭（`pnpm test`） |
+| VAPID 热 IPC 保留本机/via 墙、托管 ICE 不进 `pwaBoot` 只经 `/pwa/direct/ice` 下发、透传线路遥测走公开 API | `test/architecture-guardrails.test.cjs` ⑮（`pnpm test`） |
+| 内置默认 VAPID 接线与 PWA 提醒/WebView/iOS 文案不变量 | `test/architecture-guardrails.test.cjs` ⑯（`pnpm test`） |
+| CI 测试健壮性：禁真实 `<100ms` 微期限、禁 `closeBudgetMs < 300`、POSIX 权限断言守卫 `win32`、禁 `t.after()` 先删临时目录后停资源倒置、并发上限 | `test/architecture-guardrails.test.cjs` ⑰ + `scripts/run-tests.mjs` + `docs/testing.md`（`pnpm test`） |
+| 跨平台原子写盘统一走 `src/fs-atomic.ts`，禁在 `src/` 其他文件裸调 `renameSync` | `test/architecture-guardrails.test.cjs` ⑱（`pnpm test`） |
+| 活跃文档本地引用存在且未被 `.gitignore` 忽略，`docs/codebase-map.md` 覆盖全部非测试 `src/` 源码 | `test/architecture-guardrails.test.cjs` ⑲（`pnpm test`） |
+| 网卡枚举统一走 `src/network-interfaces.ts` 的 `safeNetworkInterfaces()`，禁在 `src/` 其他文件直调 `node:os` `networkInterfaces()` | `test/architecture-guardrails.test.cjs` ⑳（`pnpm test`） |
+| PWA 192px `any` 与 `maskable` 图标分离、PNG 快捷方式图标、不透明 `maskable` 资产与 `lan-gate-server.cjs` `APPLE_TOUCH` 不变量 | `test/architecture-guardrails.test.cjs` ㉑（`pnpm test`） |
+| 远程访问方法双表同步、插件适配器可插拔 | `test/intercept-core.test.cjs`、`test/adapters-pluggable.test.cjs`（`pnpm test`） |
+| 会话顶栏共用 `src/client/compat/conversation-header.ts` 的 `CONVERSATION_HEADER`；消息顶部渐隐只由手机前台非空会话顶栏 `::after` 绘制 | `test/architecture-guardrails.test.cjs` ③、`test/native-trigger-overlay.test.cjs`、`test/mobile-css-contracts.test.mjs`（`pnpm test`） |
+| 状态栏背衬手机端挂载与独立模式实色、安全区、实色 `sticky` 顶栏与隐藏浮动底部面板开关 | `test/mobile-viewport-compat.test.mjs`、`test/mobile-css-contracts.test.mjs`（`pnpm test`） |
+
+## PWA 冷启动手工验收清单
+
+- 保留配对，分别记录桌面图标首开、再次打开与 DSH 重启后首次连接，注明入口、浏览器与样本数，局域网与托管域名分开统计。
+- 用已有长列表的隔离 Playwright 页面调用 `test/helpers/pwa-startup.mjs` 的 `measurePwaStartup(page, startUrl)`，计入重定向与自动重试，仅报正式列表可命中且可滚动的耗时，出现后继续观察 20 秒并复测滚动。
+- 空目录另验正常空态；真机须用原主屏图标核对，第二次打开成功不能替代第一次。

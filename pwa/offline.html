@@ -587,7 +587,7 @@
       pollInFlight = true
       var gen = ++pollGeneration
       setPollStatus('checking')
-      fetchWithTimeout(statusEndpoint, { mode: 'cors', cache: 'no-store' }, function (res) {
+      fetchWithTimeout(statusEndpoint, { mode: 'cors', credentials: 'omit', cache: 'no-store' }, function (res) {
         if (!res || !res.ok || typeof res.json !== 'function') throw new Error('status_' + (res ? res.status : 0))
         return res.json()
       })

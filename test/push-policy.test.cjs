@@ -22,6 +22,7 @@ const os = require('node:os')
 const path = require('node:path')
 const http = require('node:http')
 const { pathToFileURL } = require('node:url')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
 const MODULE_URL = pathToFileURL(path.join(__dirname, '..', 'dsh-push.mjs')).href
 let pushPromise
@@ -508,18 +509,18 @@ test('sessionEvents: no reader available ({} or undefined) yields [] → empty s
 })
 
 test('T9: dsh-push honors lan-gate-runtime.json port, rejects NaN approval grace, bounds titlesBySession and clears armed timers on dispose', async (t) => {
-
+  const cleanup = createCleanupStack(t)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-push-t9-'))
   const prevHome = process.env.DSH_HOME
   const prevGrace = process.env.DSH_PUSH_APPROVAL_GRACE_MS
   process.env.DSH_HOME = home
   process.env.DSH_PUSH_APPROVAL_GRACE_MS = 'not-a-number'
-  t.after(() => {
+  cleanup.rmTempDir(home)
+  cleanup.add(() => {
     if (prevHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = prevHome
     if (prevGrace === undefined) delete process.env.DSH_PUSH_APPROVAL_GRACE_MS
     else process.env.DSH_PUSH_APPROVAL_GRACE_MS = prevGrace
-    try { fs.rmSync(home, { recursive: true, force: true }) } catch (e) {}
   })
 
   const received = []
@@ -534,7 +535,7 @@ test('T9: dsh-push honors lan-gate-runtime.json port, rejects NaN approval grace
   })
   await new Promise((r) => srv.listen(0, '127.0.0.1', r))
   const actualPort = srv.address().port
-  t.after(() => new Promise((r) => srv.close(r)))
+  cleanup.add(() => new Promise((r) => srv.close(r)))
 
   fs.writeFileSync(path.join(home, 'lan-gate-runtime.json'), JSON.stringify({ pid: process.pid, port: actualPort }), 'utf8')
 
