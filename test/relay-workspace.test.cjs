@@ -449,7 +449,50 @@ test('CLIENT_REMOTE_STATUS_ROUTE exposes live workspaceManage boolean', async (t
   assert.equal(off.json.workspaceManage, false)
 })
 
+function makeFollowStream(initialFrames, call, onSubscribe) {
+  const queue = [...initialFrames]
+  const waiters = []
+  let done = false
+  const push = (frame) => {
+    if (done) return
+    if (waiters.length > 0) waiters.shift()({ value: frame, done: false })
+    else queue.push(frame)
+  }
+  const close = () => {
+    if (done) return
+    done = true
+    while (waiters.length > 0) waiters.shift()({ value: undefined, done: true })
+  }
+  const sub = { push, close }
+  const unsubscribe = onSubscribe ? onSubscribe(sub) : () => {}
+  call.signal?.addEventListener('abort', () => {
+    unsubscribe()
+    close()
+  }, { once: true })
+  return {
+    push,
+    close,
+    iterable: {
+      [Symbol.asyncIterator]() {
+        return {
+          next: () => {
+            if (queue.length > 0) return Promise.resolve({ value: queue.shift(), done: false })
+            if (done) return Promise.resolve({ value: undefined, done: true })
+            return new Promise((resolve) => waiters.push(resolve))
+          },
+          return: () => {
+            unsubscribe()
+            close()
+            return Promise.resolve({ value: undefined, done: true })
+          },
+        }
+      },
+    },
+  }
+}
+
 function makeRelayHarness(cleanup, base, initial = {}) {
+  const followSubscribers = new Set()
   const state = {
     allow: initial.allow ?? true,
     roots: initial.roots ?? [],
@@ -461,7 +504,14 @@ function makeRelayHarness(cleanup, base, initial = {}) {
     invokeImpl: initial.invokeImpl,
     streamImpl: initial.streamImpl,
     checkSessionActivity: initial.checkSessionActivity,
+    broadcastFollow(frame) {
+      for (const sub of [...followSubscribers]) sub.push(frame)
+    },
   }
+  cleanup.add(() => {
+    for (const sub of [...followSubscribers]) sub.close()
+    followSubscribers.clear()
+  })
   const storePromise = loadShareStore().then(({ createShareStore }) =>
     createShareStore({ file: path.join(base, `shares-${Math.random().toString(36).slice(2)}.json`), idleHours: 48 }),
   )
@@ -507,7 +557,9 @@ function makeRelayHarness(cleanup, base, initial = {}) {
           return { environment: { ...env, resources: [...env.resources] } }
         }
         if (call.namespace === 'workspace' && call.method === 'delete') {
-          state.workspaces.delete(call.args.request.workspaceId)
+          const workspaceId = call.args.request.workspaceId
+          state.workspaces.delete(workspaceId)
+          state.broadcastFollow({ type: 'remove', workspaceId })
           return { deleted: true }
         }
         if (call.namespace === 'session' && call.method === 'create') {
@@ -529,17 +581,19 @@ function makeRelayHarness(cleanup, base, initial = {}) {
           if (override !== undefined) return override
         }
         if (call.namespace === 'workspace' && call.method === 'follow') {
-          return (async function* () {
-            yield {
-              type: 'baseline',
-              value: {
-                items: [...state.workspaces.values()].map((w) => ({ ...w, sessionIds: [...w.sessionIds] })),
-                environments: [...state.environments.values()].map((e) => ({ ...e, resources: [...e.resources] })),
-                archivedSessionIds: [],
-                pinnedSessionIds: [],
-              },
-            }
-          })()
+          const baseline = {
+            type: 'baseline',
+            value: {
+              items: [...state.workspaces.values()].map((w) => ({ ...w, sessionIds: [...w.sessionIds] })),
+              environments: [...state.environments.values()].map((e) => ({ ...e, resources: [...e.resources] })),
+              archivedSessionIds: [],
+              pinnedSessionIds: [],
+            },
+          }
+          return makeFollowStream([baseline], call, (sub) => {
+            followSubscribers.add(sub)
+            return () => followSubscribers.delete(sub)
+          }).iterable
         }
         return (async function* () {})()
       },
@@ -812,12 +866,11 @@ test('I2: delete atomically refuses active sessions with 409 (zero writes) and u
   assert.equal(store.isShared('unrelated-session'), true)
 })
 
-test('P1-01: delete refuses active sessions via session/state (agentAvailable=true) and checkSessionActivity background work', async (t) => {
+test('P1-01: checkSessionActivity supersedes session/state fallback (idle attached agent deletes cleanly when authoritative hook returns [])', async (t) => {
   const cleanup = createCleanupStack(t)
   const base = makeTempDir(cleanup, 'dsh-relay-p101-')
   const activityCalls = []
   let reportBackground = false
-  let stateActive = true
   const { srv, store, state } = await makeRelayHarness(cleanup, base, {
     checkSessionActivity: async (sessionId) => {
       activityCalls.push(sessionId)
@@ -825,7 +878,7 @@ test('P1-01: delete refuses active sessions via session/state (agentAvailable=tr
     },
     invokeImpl: async (call) => {
       if (call.namespace === 'session' && call.method === 'state') {
-        return { cursor: 1, active: stateActive, running: false }
+        return { cursor: 1, active: true, running: false }
       }
       return undefined
     },
@@ -840,18 +893,6 @@ test('P1-01: delete refuses active sessions via session/state (agentAvailable=tr
   })
   store.share('s-agent')
 
-  const refusedState = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/delete', {
-    headers: RELAY_AUTH,
-    body: { workspaceId: 'ws-a' },
-  })
-  assert.equal(refusedState.status, 409)
-  assert.equal(refusedState.json.error.code, 'workspace/sessions-active')
-  assert.equal(refusedState.json.error.activeSessions[0].id, 's-agent')
-  assert.equal(state.calls.some((c) => c.namespace === 'workspace' && c.method === 'delete'), false)
-  assert.equal(state.calls.some((c) => c.namespace === 'session' && c.method === 'state' && c.args.request.sessionId === 's-agent'), true)
-  assert.equal(store.isShared('s-agent'), true)
-
-  stateActive = false
   reportBackground = true
   const refusedBg = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/delete', {
     headers: RELAY_AUTH,
@@ -869,7 +910,48 @@ test('P1-01: delete refuses active sessions via session/state (agentAvailable=tr
     body: { workspaceId: 'ws-a' },
   })
   assert.equal(deleted.status, 200)
+  assert.equal(state.calls.some((c) => c.namespace === 'session' && c.method === 'state'), false)
   assert.equal(store.isShared('s-agent'), false)
+
+  // Fallback path when checkSessionActivity is absent (0.3.x / unit host without hook).
+  const fallbackBase = makeTempDir(cleanup, 'dsh-relay-p101-fb-')
+  let stateActive = true
+  const fallback = await makeRelayHarness(cleanup, fallbackBase, {
+    invokeImpl: async (call) => {
+      if (call.namespace === 'session' && call.method === 'state') {
+        return { cursor: 1, active: stateActive, running: false }
+      }
+      return undefined
+    },
+  })
+  fallback.state.sessions.set('s-agent', { sessionId: 's-agent', running: false, agentAvailable: true, title: 'Agent Active' })
+  fallback.state.workspaces.set('ws-fb', {
+    workspaceId: 'ws-fb',
+    path: fallbackBase,
+    title: 'WS FB',
+    sessionIds: ['s-agent'],
+    defaultEnvironmentId: 'env-fb',
+  })
+  fallback.store.share('s-agent')
+
+  const refusedState = await sendJson(fallback.srv.url, '/_dsh/zen-remote/relay/v1/workspaces/delete', {
+    headers: RELAY_AUTH,
+    body: { workspaceId: 'ws-fb' },
+  })
+  assert.equal(refusedState.status, 409)
+  assert.equal(refusedState.json.error.code, 'workspace/sessions-active')
+  assert.equal(refusedState.json.error.activeSessions[0].id, 's-agent')
+  assert.equal(fallback.state.calls.some((c) => c.namespace === 'workspace' && c.method === 'delete'), false)
+  assert.equal(fallback.state.calls.some((c) => c.namespace === 'session' && c.method === 'state' && c.args.request.sessionId === 's-agent'), true)
+  assert.equal(fallback.store.isShared('s-agent'), true)
+
+  stateActive = false
+  const deletedFb = await sendJson(fallback.srv.url, '/_dsh/zen-remote/relay/v1/workspaces/delete', {
+    headers: RELAY_AUTH,
+    body: { workspaceId: 'ws-fb' },
+  })
+  assert.equal(deletedFb.status, 200)
+  assert.equal(fallback.store.isShared('s-agent'), false)
 })
 
 test('P1-02: delete live-follows workspace upsert mid-check (refuses active joiner, unshares idle joiner)', async (t) => {
@@ -1383,4 +1465,303 @@ test('P2-08: HTTP guard resolves allowed roots lazily so reordering existing pat
   assert.equal(addNew.status, 200)
   assert.equal(addNew.json.result.ok, false)
   assert.equal(addNew.json.result.error.code, 'directory-picker/unavailable')
+})
+
+test('MF-01: concurrent delete waits for create follow-up session/create + share and unshares the new session', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const base = makeTempDir(cleanup, 'dsh-relay-mf01-')
+  const projDir = path.join(base, 'proj')
+  fs.mkdirSync(projDir, { recursive: true })
+
+  let markSessionCreateStarted
+  const sessionCreateStarted = new Promise((resolve) => { markSessionCreateStarted = resolve })
+  let releaseSessionCreate
+  const sessionCreateGate = new Promise((resolve) => { releaseSessionCreate = resolve })
+
+  const { srv, store, state } = await makeRelayHarness(cleanup, base, {
+    invokeImpl: async (call) => {
+      if (call.namespace === 'session' && call.method === 'create') {
+        markSessionCreateStarted()
+        await sessionCreateGate
+      }
+      return undefined
+    },
+  })
+
+  const createPromise = sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/create', {
+    headers: RELAY_AUTH,
+    body: { path: projDir, title: 'Race WS' },
+  })
+  await sessionCreateStarted
+
+  const deletePromise = sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/delete', {
+    headers: RELAY_AUTH,
+    body: { workspaceId: 'ws-1' },
+  })
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  assert.equal(
+    state.calls.some((c) => c.namespace === 'workspace' && c.method === 'delete'),
+    false,
+    'delete must wait until create finishes session/create and share',
+  )
+
+  releaseSessionCreate()
+  const [createRes, deleteRes] = await Promise.all([createPromise, deletePromise])
+  assert.equal(createRes.status, 200)
+  assert.equal(typeof createRes.json.sessionId, 'string')
+  assert.equal(deleteRes.status, 200)
+  assert.equal(deleteRes.json.deleted, true)
+  assert.ok(deleteRes.json.unsharedSessionIds.includes(createRes.json.sessionId))
+  assert.equal(store.isShared(createRes.json.sessionId), false)
+})
+
+test('MF-02: delete fails with 500 without deleting when follow stream throws or ends early, and consumes delayed upsert before remove', async (t) => {
+  const cleanup = createCleanupStack(t)
+
+  // 1. Follow stream throws after baseline.
+  const throwBase = makeTempDir(cleanup, 'dsh-relay-mf02-throw-')
+  const throwHarness = await makeRelayHarness(cleanup, throwBase, {
+    streamImpl: async (call) => {
+      if (call.namespace !== 'workspace' || call.method !== 'follow') return undefined
+      let yielded = false
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            next: async () => {
+              if (!yielded) {
+                yielded = true
+                return {
+                  done: false,
+                  value: {
+                    type: 'baseline',
+                    value: {
+                      items: [...throwHarness.state.workspaces.values()].map((w) => ({ ...w, sessionIds: [...w.sessionIds] })),
+                      environments: [],
+                      archivedSessionIds: [],
+                      pinnedSessionIds: [],
+                    },
+                  },
+                }
+              }
+              throw new Error('follow stream broken')
+            },
+            return: async () => ({ done: true, value: undefined }),
+          }
+        },
+      }
+    },
+  })
+  throwHarness.state.sessions.set('s-throw', { sessionId: 's-throw', running: false, title: 'Idle' })
+  throwHarness.state.workspaces.set('ws-throw', {
+    workspaceId: 'ws-throw',
+    path: throwBase,
+    title: 'Throw WS',
+    sessionIds: ['s-throw'],
+    defaultEnvironmentId: 'env-throw',
+  })
+  throwHarness.store.share('s-throw')
+  const throwRes = await sendJson(throwHarness.srv.url, '/_dsh/zen-remote/relay/v1/workspaces/delete', {
+    headers: RELAY_AUTH,
+    body: { workspaceId: 'ws-throw' },
+  })
+  assert.equal(throwRes.status, 500)
+  assert.equal(throwRes.json.error.code, 'internal')
+  assert.equal(throwHarness.state.calls.some((c) => c.namespace === 'workspace' && c.method === 'delete'), false)
+  assert.equal(throwHarness.store.isShared('s-throw'), true)
+
+  // 2. Follow stream ends prematurely (done: true) after baseline.
+  const eofBase = makeTempDir(cleanup, 'dsh-relay-mf02-eof-')
+  const eofHarness = await makeRelayHarness(cleanup, eofBase, {
+    streamImpl: async (call) => {
+      if (call.namespace !== 'workspace' || call.method !== 'follow') return undefined
+      return (async function* () {
+        yield {
+          type: 'baseline',
+          value: {
+            items: [...eofHarness.state.workspaces.values()].map((w) => ({ ...w, sessionIds: [...w.sessionIds] })),
+            environments: [],
+            archivedSessionIds: [],
+            pinnedSessionIds: [],
+          },
+        }
+      })()
+    },
+  })
+  eofHarness.state.sessions.set('s-eof', { sessionId: 's-eof', running: false, title: 'Idle' })
+  eofHarness.state.workspaces.set('ws-eof', {
+    workspaceId: 'ws-eof',
+    path: eofBase,
+    title: 'EOF WS',
+    sessionIds: ['s-eof'],
+    defaultEnvironmentId: 'env-eof',
+  })
+  eofHarness.store.share('s-eof')
+  const eofRes = await sendJson(eofHarness.srv.url, '/_dsh/zen-remote/relay/v1/workspaces/delete', {
+    headers: RELAY_AUTH,
+    body: { workspaceId: 'ws-eof' },
+  })
+  assert.equal(eofRes.status, 500)
+  assert.equal(eofRes.json.error.code, 'internal')
+  assert.equal(eofHarness.state.calls.some((c) => c.namespace === 'workspace' && c.method === 'delete'), false)
+  assert.equal(eofHarness.store.isShared('s-eof'), true)
+
+  // 3. Delayed member upsert arrives 2 event-loop turns after workspace/delete before remove.
+  const delayedBase = makeTempDir(cleanup, 'dsh-relay-mf02-delayed-')
+  const delayedHarness = await makeRelayHarness(cleanup, delayedBase, {
+    invokeImpl: async (call, state) => {
+      if (call.namespace === 'workspace' && call.method === 'delete') {
+        const wsId = call.args.request.workspaceId
+        state.workspaces.delete(wsId)
+        setImmediate(() => {
+          setImmediate(() => {
+            state.broadcastFollow({
+              type: 'upsert',
+              workspace: {
+                workspaceId: wsId,
+                path: delayedBase,
+                title: 'Delayed WS',
+                sessionIds: ['s-base', 's-delayed'],
+                defaultEnvironmentId: 'env-delayed',
+              },
+            })
+            setImmediate(() => {
+              state.broadcastFollow({ type: 'remove', workspaceId: wsId })
+            })
+          })
+        })
+        return { deleted: true }
+      }
+      return undefined
+    },
+  })
+  delayedHarness.state.sessions.set('s-base', { sessionId: 's-base', running: false, title: 'Base' })
+  delayedHarness.state.sessions.set('s-delayed', { sessionId: 's-delayed', running: false, title: 'Delayed' })
+  delayedHarness.state.workspaces.set('ws-delayed', {
+    workspaceId: 'ws-delayed',
+    path: delayedBase,
+    title: 'Delayed WS',
+    sessionIds: ['s-base'],
+    defaultEnvironmentId: 'env-delayed',
+  })
+  delayedHarness.store.share('s-base')
+  delayedHarness.store.share('s-delayed')
+  const delayedRes = await sendJson(delayedHarness.srv.url, '/_dsh/zen-remote/relay/v1/workspaces/delete', {
+    headers: RELAY_AUTH,
+    body: { workspaceId: 'ws-delayed' },
+  })
+  assert.equal(delayedRes.status, 200)
+  assert.equal(delayedRes.json.deleted, true)
+  assert.deepEqual([...delayedRes.json.unsharedSessionIds].sort(), ['s-base', 's-delayed'])
+  assert.equal(delayedHarness.store.isShared('s-base'), false)
+  assert.equal(delayedHarness.store.isShared('s-delayed'), false)
+})
+
+test('MF-03: physical duplicate detection rejects symlink alias before updateEnvironment without misreporting valid or offline paths', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const base = makeTempDir(cleanup, 'dsh-relay-mf03-')
+  const validA = path.join(base, 'valid-a')
+  const realDir = path.join(base, 'real-dir')
+  const aliasDir = path.join(base, 'alias-dir')
+  const offlineLegacy = path.join(base, 'offline-legacy')
+  fs.mkdirSync(validA, { recursive: true })
+  fs.mkdirSync(realDir, { recursive: true })
+  fs.symlinkSync(realDir, aliasDir, 'dir')
+
+  const { srv, state } = await makeRelayHarness(cleanup, base)
+  state.workspaces.set('ws-sym', {
+    workspaceId: 'ws-sym',
+    path: realDir,
+    title: 'Symlink WS',
+    sessionIds: [],
+    defaultEnvironmentId: 'env-sym',
+  })
+  state.environments.set('env-sym', {
+    environmentId: 'env-sym',
+    resources: [{ kind: 'dir', path: realDir }, { kind: 'dir', path: offlineLegacy }],
+  })
+
+  const res = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+    headers: RELAY_AUTH,
+    body: {
+      workspaceId: 'ws-sym',
+      resources: [
+        { kind: 'dir', path: validA },
+        { kind: 'dir', path: realDir },
+        { kind: 'dir', path: aliasDir },
+      ],
+    },
+  })
+  assert.equal(res.status, 400)
+  assert.equal(res.json.error.code, 'workspace/environment-resources-invalid')
+  assert.deepEqual(res.json.error.invalidPaths, [aliasDir])
+  assert.equal(state.calls.some((c) => c.namespace === 'workspace' && c.method === 'updateEnvironment'), false)
+
+  const withOffline = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+    headers: RELAY_AUTH,
+    body: {
+      workspaceId: 'ws-sym',
+      resources: [
+        { kind: 'dir', path: offlineLegacy },
+        { kind: 'dir', path: validA },
+        { kind: 'dir', path: realDir },
+        { kind: 'dir', path: aliasDir },
+      ],
+    },
+  })
+  assert.equal(withOffline.status, 400)
+  assert.deepEqual(withOffline.json.error.invalidPaths, [aliasDir])
+  assert.equal(state.calls.some((c) => c.namespace === 'workspace' && c.method === 'updateEnvironment'), false)
+})
+
+test('MF-04: edit failure re-check preserves 429 too-many-invokes when fsLimiter saturates during updateEnvironment', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const { createRemoteFsLimiter } = await loadRemoteFs()
+  const base = makeTempDir(cleanup, 'dsh-relay-mf04-')
+  const proj = path.join(base, 'proj')
+  fs.mkdirSync(proj, { recursive: true })
+
+  const fsLimiter = createRemoteFsLimiter(1)
+  let releaseHold
+  let heldPromise
+  const { srv, state } = await makeRelayHarness(cleanup, base, {
+    fsLimiter,
+    invokeImpl: async (call) => {
+      if (call.namespace === 'workspace' && call.method === 'updateEnvironment') {
+        heldPromise = fsLimiter.run(() => new Promise((resolve) => { releaseHold = resolve }))
+        throw Object.assign(new Error('invalid resources'), {
+          code: 'workspace/environment-resources-invalid',
+        })
+      }
+      return undefined
+    },
+  })
+  state.workspaces.set('ws-recheck', {
+    workspaceId: 'ws-recheck',
+    path: proj,
+    title: 'Recheck WS',
+    sessionIds: [],
+    defaultEnvironmentId: 'env-recheck',
+  })
+  state.environments.set('env-recheck', {
+    environmentId: 'env-recheck',
+    resources: [{ kind: 'dir', path: proj }],
+  })
+
+  try {
+    const res = await sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+      headers: RELAY_AUTH,
+      body: {
+        workspaceId: 'ws-recheck',
+        resources: [{ kind: 'dir', path: proj }],
+      },
+    })
+    assert.equal(res.status, 429)
+    assert.equal(res.json.ok, false)
+    assert.equal(res.json.renamed, false)
+    assert.equal(res.json.foldersUpdated, false)
+    assert.equal(res.json.error.code, 'too-many-invokes')
+  } finally {
+    releaseHold?.()
+    await heldPromise
+  }
 })
