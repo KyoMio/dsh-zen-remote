@@ -1,6 +1,6 @@
 import { probeEdgeSampleResult, validateEdgeProbeOrigin } from '../peer/edge-relay.js'
 
-import { RELAY_ID_PATTERN } from '#shared-protocol/relay-frame'
+const RELAY_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/
 const MAX_RELAY_PROBES = 32
 const MAX_RELAY_NAME_LENGTH = 64
 

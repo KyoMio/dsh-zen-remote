@@ -1,34 +1,22 @@
-import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 
-export const EGRESS_TAG_DOMAIN = 'zr-edge-egress-v1|';
+const EGRESS_TAG_DOMAIN = 'zr-edge-egress-v1|';
 
-/**
- * Strict dotted-quad IPv4 parser: rejects non-decimal characters, leading
- * zeros (e.g. `01`, `010`), and out-of-range octets (> 255).
- */
-export function parseIpv4Bytes(ip: string): Uint8Array | null {
-  const parts = ip.split('.');
+function ipv4Octets(raw: string): [number, number, number, number] | null {
+  const parts = raw.split('.');
   if (parts.length !== 4) return null;
-  const bytes = new Uint8Array(4);
-  for (let i = 0; i < 4; i += 1) {
-    const part = parts[i] ?? '';
+  const out: number[] = [];
+  for (const part of parts) {
     if (!/^\d{1,3}$/.test(part)) return null;
     if (part.length > 1 && part.startsWith('0')) return null;
     const value = Number(part);
     if (value > 255) return null;
-    bytes[i] = value;
+    out.push(value);
   }
-  return bytes;
+  return [out[0]!, out[1]!, out[2]!, out[3]!];
 }
 
-export function ipv4Octets(raw: string): [number, number, number, number] | null {
-  const bytes = parseIpv4Bytes(raw);
-  if (bytes === null) return null;
-  return [bytes[0]!, bytes[1]!, bytes[2]!, bytes[3]!];
-}
-
-export function ipv6Bytes(raw: string): Buffer | null {
+function ipv6Bytes(raw: string): Buffer | null {
   let text = raw.trim().toLowerCase();
   if (text.startsWith('[') && text.endsWith(']')) text = text.slice(1, -1);
   const zoneAt = text.indexOf('%');
@@ -73,8 +61,8 @@ export function ipv6Bytes(raw: string): Buffer | null {
 
 /**
  * Stateless egress fingerprint: IPv4 /24 or IPv6 /48 prefix under a fixed
- * public domain separator. Raw addresses never leave this function; only
- * the 12-char tag is compared.
+ * public domain separator. It never contains the raw address and lets a peer
+ * compare what two edges saw with its own STUN mapped address.
  */
 export function egressTagForIp(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string' || raw.trim() === '') return null;
@@ -90,18 +78,4 @@ export function egressTagForIp(raw: string | null | undefined): string | null {
     return createHash('sha256').update(`${EGRESS_TAG_DOMAIN}v4|${v6[12]}.${v6[13]}.${v6[14]}.0`).digest('hex').slice(0, 12);
   }
   return createHash('sha256').update(`${EGRESS_TAG_DOMAIN}v6|${v6.subarray(0, 6).toString('hex')}`).digest('hex').slice(0, 12);
-}
-
-/** STUN's reflexive endpoint is `ip:port` (IPv6 included), so strip the port first. */
-export function egressTagForEndpoint(endpoint: string | null | undefined): string | null {
-  if (typeof endpoint !== 'string' || endpoint.trim() === '') return null;
-  const value = endpoint.trim();
-  if (value.startsWith('[')) {
-    const close = value.indexOf(']:');
-    if (close <= 1) return null;
-    return egressTagForIp(value.slice(1, close));
-  }
-  const colon = value.lastIndexOf(':');
-  const ip = colon > 0 ? value.slice(0, colon) : value;
-  return egressTagForIp(ip);
 }

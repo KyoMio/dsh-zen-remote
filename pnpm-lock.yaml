@@ -146,8 +146,6 @@ importers:
         specifier: ^0.33.7
         version: 0.33.7
 
-  packages/shared-protocol: {}
-
 packages:
 
   '@deepseek-ai/cordis@4.2.1':

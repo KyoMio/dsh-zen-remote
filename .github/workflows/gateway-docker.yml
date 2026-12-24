@@ -122,7 +122,7 @@ jobs:
       - name: Build and push gateway-server image
         uses: docker/build-push-action@v7
         with:
-          context: .
+          context: ./gateway-server
           file: ./gateway-server/Dockerfile
           platforms: ${{ inputs.platforms || 'linux/amd64,linux/arm64' }}
           push: true

@@ -14,7 +14,6 @@ import { createSocket } from 'node:dgram';
 import type { RemoteInfo, Socket, SocketOptions } from 'node:dgram';
 import net from 'node:net';
 
-import { parseIpv4Bytes } from '#shared-protocol/ip';
 import { normalizeNetworkId, normalizeNodeId, normalizePublicKeyHex, verifyStunProbeSignature } from './peer-crypto.js';
 
 export type ServerPortRole = 'primary' | 'alt';
@@ -106,6 +105,21 @@ const STUN_MAGIC_COOKIE = 0x2112a442;
 const STUN_BINDING_REQUEST = 0x0001;
 const STUN_BINDING_RESPONSE = 0x0101;
 const STUN_ATTR_XOR_MAPPED_ADDRESS = 0x0020;
+
+function parseIpv4Bytes(ip: string): Buffer | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  const out = Buffer.allocUnsafe(4);
+  for (let i = 0; i < 4; i += 1) {
+    const part = parts[i] ?? '';
+    if (!/^\d{1,3}$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith('0')) return null;
+    const n = Number(part);
+    if (n > 255) return null;
+    out[i] = n;
+  }
+  return out;
+}
 
 function parseIpv6Bytes(raw: string): Buffer | null {
   const ip = raw.split('%')[0] ?? raw;

@@ -2,41 +2,46 @@ import {
   createCipheriv,
   createDecipheriv,
   createHash,
+  createHmac,
   createPrivateKey,
   createPublicKey,
   diffieHellman,
   generateKeyPairSync,
   hkdfSync,
   sign,
+  timingSafeEqual,
   verify,
 } from 'node:crypto'
 import type { KeyObject } from 'node:crypto'
 
-import {
-  LOWER_HEX,
-  NODE_ID_PATTERN,
-  computeJoinKeyProof,
-  deriveNodeIdFromPublicKey,
-  ed25519PrivateFromRaw,
-  ed25519PublicFromRaw,
-  gatewayAuthMessage,
-  gatewayLeaveMessage,
-  requireHex,
-  requireNetworkId,
-  requireNodeId,
-  requireTimestamp,
-  verifyGatewayChallenge,
-  verifyJoinKeyProof,
-  verifySelfCertifyingNodeId,
-} from '#shared-protocol/peer-crypto'
+import { requireNetworkId } from './invite.js'
 
-export {
-  computeJoinKeyProof,
-  deriveNodeIdFromPublicKey,
-  gatewayLeaveMessage,
-  verifyGatewayChallenge,
-  verifyJoinKeyProof,
-  verifySelfCertifyingNodeId,
+const LOWER_HEX = /^[0-9a-f]+$/
+const NODE_ID_PATTERN = /^[0-9a-f]{8}$/
+
+function requireHex(value: unknown, bytes: number, name: string): string {
+  if (typeof value !== 'string' || value.length !== bytes * 2 || !LOWER_HEX.test(value.toLowerCase())) {
+    throw new TypeError(`${name} must be ${bytes * 2} hex characters (${bytes} bytes)`)
+  }
+  return value.toLowerCase()
+}
+
+function requireNodeId(value: unknown, name: string): string {
+  return requireHex(value, 4, name)
+}
+
+function requireChallengeHex(value: unknown, name: string): string {
+  if (typeof value !== 'string' || value.length === 0 || value.length % 2 !== 0 || !LOWER_HEX.test(value.toLowerCase())) {
+    throw new TypeError(`${name} must be a non-empty even-length hex string`)
+  }
+  return value.toLowerCase()
+}
+
+function requireTimestamp(value: unknown, name: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    throw new TypeError(`${name} must be an integer number of milliseconds`)
+  }
+  return value
 }
 
 function asBufferView(bytes: Uint8Array): Buffer {
@@ -51,6 +56,30 @@ export interface PeerIdentityKeyPair {
   publicKeyHex: string
   privateKeyHex: string
   nodeId: string
+}
+
+function ed25519PublicFromRaw(publicKeyHex: string): KeyObject {
+  // JWK round-trip is the only raw↔KeyObject path node:crypto offers for
+  // OKP keys; `x` is the 32-byte raw public key in base64url.
+  return createPublicKey({
+    key: { kty: 'OKP', crv: 'Ed25519', x: rawKeyBytes(publicKeyHex).toString('base64url') },
+    format: 'jwk',
+  })
+}
+
+function ed25519PrivateFromRaw(publicKeyHex: string, privateKeyHex: string): KeyObject {
+  // The JWK importer requires BOTH `d` (seed) and `x` (public) for a
+  // private OKP key — `d` alone throws ERR_INVALID_ARG_TYPE. That is why
+  // every signing API here takes the public key alongside the seed.
+  return createPrivateKey({
+    key: {
+      kty: 'OKP',
+      crv: 'Ed25519',
+      x: rawKeyBytes(publicKeyHex).toString('base64url'),
+      d: rawKeyBytes(privateKeyHex).toString('base64url'),
+    },
+    format: 'jwk',
+  })
 }
 
 export function signRelayEdgeProof(publicKeyHex: string, privateKeyHex: string, challengeHex: string, ticket: string): string {
@@ -84,6 +113,29 @@ export function generatePeerIdentity(): PeerIdentityKeyPair {
   return { publicKeyHex, privateKeyHex, nodeId: deriveNodeIdFromPublicKey(publicKeyHex) }
 }
 
+/**
+ * The self-certifying nodeId for one raw 32-byte public key:
+ * `sha256(key bytes)` truncated to 8 lowercase hex chars (32 bits).
+ */
+export function deriveNodeIdFromPublicKey(publicKeyHex: string): string {
+  const raw = requireHex(publicKeyHex, 32, 'publicKeyHex')
+  return createHash('sha256').update(Buffer.from(raw, 'hex')).digest('hex').slice(0, 8)
+}
+
+/**
+ * True iff `nodeId` is a well-formed 8-hex id AND is exactly the hash of
+ * `publicKeyHex` — the whole PKI of the peer network in one line.
+ */
+export function verifySelfCertifyingNodeId(nodeId: string, publicKeyHex: string): boolean {
+  if (typeof nodeId !== 'string' || !NODE_ID_PATTERN.test(nodeId)) return false
+  if (typeof publicKeyHex !== 'string') return false
+  try {
+    return deriveNodeIdFromPublicKey(publicKeyHex) === nodeId
+  } catch {
+    return false
+  }
+}
+
 export {
   assembleInviteUri,
   buildKeylessInviteUri,
@@ -95,6 +147,27 @@ export {
   PEER_INVITE_DEFAULT_PORT,
 } from './invite.js'
 export type { AssembleInviteErrorCode, ParsedGatewayJoinInput, ParsedInviteUri } from './invite.js'
+
+const GATEWAY_AUTH_DOMAIN = 'zr-gw-auth-v1'
+const GATEWAY_LEAVE_DOMAIN = 'zr-gw-leave-v1'
+const JOIN_PROOF_DOMAIN = 'zr-join-v1'
+
+interface GatewayChallengeMessageParams {
+  networkId: string
+  nodeId: string
+  challengeHex: string
+  timestamp: number
+  runtimeId?: string
+}
+
+function gatewayAuthMessage(params: GatewayChallengeMessageParams): Buffer {
+  const networkId = requireNetworkId(params.networkId, 'networkId')
+  const nodeId = requireHex(params.nodeId, 4, 'nodeId')
+  const challengeHex = requireChallengeHex(params.challengeHex, 'challengeHex')
+  const timestamp = requireTimestamp(params.timestamp, 'timestamp')
+  const runtime = params.runtimeId === undefined ? '' : `|${requireHex(params.runtimeId, 16, 'runtimeId')}`
+  return Buffer.from(`${GATEWAY_AUTH_DOMAIN}|${networkId}|${nodeId}|${challengeHex}|${timestamp}${runtime}`, 'utf8')
+}
 
 export function signGatewayChallenge(params: {
   privateKeyHex: string
@@ -113,6 +186,41 @@ export function signGatewayChallenge(params: {
   return sign(null, message, privateKey).toString('hex')
 }
 
+/**
+ * Verify a gateway admission signature. The nodeId/publicKey self-
+ * certification is checked BEFORE any signature math, so an identity
+ * whose id is not the hash of its key is refused outright. Malformed
+ * inputs answer `false` — verification is a boundary, it never throws.
+ */
+export function verifyGatewayChallenge(params: {
+  publicKeyHex: string
+  challengeHex: string
+  networkId: string
+  nodeId: string
+  timestamp: number
+  signatureHex: string
+  runtimeId?: string
+}): boolean {
+  if (!verifySelfCertifyingNodeId(params.nodeId, params.publicKeyHex)) return false
+  if (typeof params.signatureHex !== 'string' || !LOWER_HEX.test(params.signatureHex.toLowerCase())
+    || params.signatureHex.length !== 128) return false
+  if (typeof params.timestamp !== 'number' || !Number.isInteger(params.timestamp)) return false
+  try {
+    const message = gatewayAuthMessage(params)
+    const publicKey = ed25519PublicFromRaw(requireHex(params.publicKeyHex, 32, 'publicKeyHex'))
+    return verify(null, message, publicKey, Buffer.from(params.signatureHex, 'hex'))
+  } catch {
+    return false
+  }
+}
+
+export function gatewayLeaveMessage(params: { networkId: string; nodeId: string; timestamp: number }): Buffer {
+  const networkId = requireNetworkId(params.networkId, 'networkId')
+  const nodeId = requireHex(params.nodeId, 4, 'nodeId')
+  const timestamp = requireTimestamp(params.timestamp, 'timestamp')
+  return Buffer.from(`${GATEWAY_LEAVE_DOMAIN}|${networkId}|${nodeId}|${timestamp}`, 'utf8')
+}
+
 export function signGatewayLeave(params: {
   privateKeyHex: string
   publicKeyHex: string
@@ -126,6 +234,42 @@ export function signGatewayLeave(params: {
   )
   const message = gatewayLeaveMessage(params)
   return sign(null, message, privateKey).toString('hex')
+}
+
+function joinKeyProofMessage(params: { networkId: string; nodeId: string; challengeHex: string }): Buffer {
+  const networkId = requireNetworkId(params.networkId, 'networkId')
+  const nodeId = requireHex(params.nodeId, 4, 'nodeId')
+  const challengeHex = requireChallengeHex(params.challengeHex, 'challengeHex')
+  return Buffer.from(`${JOIN_PROOF_DOMAIN}|${networkId}|${nodeId}|${challengeHex}`, 'utf8')
+}
+
+export function computeJoinKeyProof(params: {
+  joinKey: string
+  challengeHex: string
+  networkId: string
+  nodeId: string
+}): string {
+  if (typeof params.joinKey !== 'string') throw new TypeError('joinKey must be a string')
+  const message = joinKeyProofMessage(params)
+  return createHmac('sha256', Buffer.from(params.joinKey, 'utf8')).update(message).digest('hex')
+}
+
+/** Constant-time verification of {@link computeJoinKeyProof} output; malformed input answers `false`. */
+export function verifyJoinKeyProof(params: {
+  joinKey: string
+  challengeHex: string
+  networkId: string
+  nodeId: string
+  proofHex: string
+}): boolean {
+  if (typeof params.joinKey !== 'string' || params.joinKey.length === 0) return false
+  if (typeof params.proofHex !== 'string' || params.proofHex.length !== 64 || !LOWER_HEX.test(params.proofHex.toLowerCase())) return false
+  try {
+    const actual = createHmac('sha256', Buffer.from(params.joinKey, 'utf8')).update(joinKeyProofMessage(params)).digest()
+    return timingSafeEqual(actual, Buffer.from(params.proofHex.toLowerCase(), 'hex'))
+  } catch {
+    return false
+  }
 }
 
 const PEER_HS_DOMAIN = 'zr-peer-hs-v2'

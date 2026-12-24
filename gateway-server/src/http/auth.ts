@@ -35,7 +35,6 @@ import type {
 import type { PwaGrantStore } from '../pwa-tunnel/grants.js';
 import type { ProbeRequestFn, WildcardProbeRegistry } from '../pwa-tunnel/probe.js';
 import type { SelfHostedPwaTunnel } from '../pwa-tunnel/tunnel-proxy.js';
-import { parseIpv4Bytes } from '#shared-protocol/ip';
 import { normalizePublicKeyHex } from '../peer-hub/peer-crypto.js';
 import type { OwnerPermits } from '../peer-hub/owner-permits.js';
 import type {
@@ -416,6 +415,21 @@ function stripIpv6Decorations(raw: string): string | null {
     value = value.slice(0, zone);
   }
   return value;
+}
+
+function parseIpv4Bytes(ip: string): Uint8Array | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  const bytes = new Uint8Array(4);
+  for (let i = 0; i < 4; i++) {
+    const part = parts[i] ?? '';
+    if (!/^\d{1,3}$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith('0')) return null;
+    const value = Number(part);
+    if (value > 255) return null;
+    bytes[i] = value;
+  }
+  return bytes;
 }
 
 function parseIpv6Bytes(ip: string): Uint8Array | null {

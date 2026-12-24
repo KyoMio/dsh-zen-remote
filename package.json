@@ -26,12 +26,6 @@
     "./icon": "./assets/logo/dsh-zen-remote-symbol-app-icon.svg",
     "./package.json": "./package.json"
   },
-  "imports": {
-    "#shared-protocol/*": {
-      "types": "./lib/types/shared-protocol/*.d.ts",
-      "default": "./lib/shared-protocol/*.js"
-    }
-  },
   "files": [
     "bin",
     "lan-gate.mjs",
@@ -58,8 +52,8 @@
     "!docs/formal"
   ],
   "scripts": {
-    "build": "node scripts/clean-build.mjs && node scripts/sync-doc-version.mjs && tsc -p tsconfig.shared-protocol.json && tsc -p tsconfig.json && tsc -p tsconfig.client.json && node scripts/build-client.mjs",
-    "verify": "tsc -p tsconfig.shared-protocol.json --emitDeclarationOnly && tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit && npm run verify:guards",
+    "build": "node scripts/clean-build.mjs && node scripts/sync-doc-version.mjs && tsc -p tsconfig.json && tsc -p tsconfig.client.json && node scripts/build-client.mjs",
+    "verify": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.client.json --noEmit && npm run verify:guards",
     "verify:guards": "node scripts/check-orphan-lib.mjs && node scripts/check-excuse-comments.mjs",
     "test": "node scripts/run-tests.mjs && node scripts/sync-doc-version.mjs --check",
     "test:pwa-ui": "node scripts/verify-pwa-ui.mjs",

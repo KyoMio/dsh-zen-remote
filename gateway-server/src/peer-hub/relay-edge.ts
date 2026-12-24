@@ -1,19 +1,21 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import type { KeyObject } from 'node:crypto';
 import { createServer } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
 import type { ServerOptions } from 'node:https';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { RawData } from 'ws';
-import { egressTagForIp } from '#shared-protocol/ip';
 import type { RelayLease, RelayUsageBatch } from '../store/types.js';
 import type { RelayAdmission, RelayResidence, RelaySnapshot } from './relay-authority.js';
+import { egressTagForIp } from './egress-tag.js';
 import { PeerRateLimiter } from './rate-limiter.js';
 import { readRelayHeader, RELAY_MAX_NON_HELLO_CONTROL_FRAME_BYTES, RELAY_FRAME_TYPE_HELLO } from './relay-frame.js';
 import { RELAY_AUTH_TTL_MS, RELAY_ID_PATTERN, relayPublicKey, verifyRelayProof, verifyRelayTicket } from './relay-ticket.js';
 import type { RelayTicketClaims } from './relay-ticket.js';
 import { RelayUsageMeter } from './relay-usage-meter.js';
 import { UdpStunService } from './udp-stun.js';
+
+export { egressTagForIp } from './egress-tag.js';
 
 const EDGE_PATH = '/edge/v1/ws';
 const MAX_BUFFERED = 4 * 1024 * 1024;
@@ -24,8 +26,6 @@ const IDLE_SEND_MS = 60_000;
 const DATA = 0x03;
 const scopeKey = (networkId: string, nodeId: string) => `${networkId}:${nodeId}`;
 const receiverKey = (networkId: string, nodeId: string, generation: number) => `${scopeKey(networkId, nodeId)}:${generation}`;
-
-export { egressTagForIp };
 
 export interface RelayEdgeOptions {
   relayId: string;

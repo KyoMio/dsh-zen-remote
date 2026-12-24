@@ -4,8 +4,6 @@ import http from 'node:http'
 import https from 'node:https'
 import { isIP } from 'node:net'
 import type { LookupFunction } from 'node:net'
-import { parseIpv4Bytes } from '#shared-protocol/ip'
-import { RELAY_ID_PATTERN } from '#shared-protocol/relay-frame'
 import { isHostedFrameBuffer } from '../hosted-pwa/protocol.js'
 import type { ArqTelemetry } from './arq.js'
 import { signRelayEdgeProof } from './crypto.js'
@@ -329,6 +327,7 @@ const DIAL_CHALLENGE_TIMEOUT_MS = 3_000
 const DIAL_READY_TIMEOUT_MS = 4_500
 const DIAL_SEND_TIMEOUT_MS = 4_500
 const IDLE_SEND_GRACE_MS = 50_000
+const RELAY_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,47}$/
 const EGRESS_TAG_PATTERN = /^[0-9a-f]{12}$/
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '[::1]', 'localhost'])
 const PRIVATE_HOST_SUFFIXES = ['localhost', 'local', 'internal', 'home.arpa', 'lan', 'arpa']
@@ -337,12 +336,24 @@ function stripHostBrackets(hostname: string): string {
   return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname
 }
 
+function parseIpv4Bytes(hostname: string): number[] | null {
+  const parts = hostname.split('.')
+  if (parts.length !== 4) return null
+  const bytes: number[] = []
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null
+    if (part.length > 1 && part.startsWith('0')) return null
+    const value = Number(part)
+    if (value > 255) return null
+    bytes.push(value)
+  }
+  return bytes
+}
+
 function isPublicIpv4(hostname: string): boolean {
   const bytes = parseIpv4Bytes(hostname)
   if (bytes === null) return false
-  const a = bytes[0]!
-  const b = bytes[1]!
-  const c = bytes[2]!
+  const [a, b, c] = bytes as [number, number, number, number]
   if (a === 0 || a === 10 || a === 127) return false
   if (a === 100 && b >= 64 && b <= 127) return false
   if (a === 169 && b === 254) return false

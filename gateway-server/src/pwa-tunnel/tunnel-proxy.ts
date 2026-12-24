@@ -10,7 +10,6 @@ import {
   HOSTED_DEFAULT_WINDOW_BYTES,
   HOSTED_MAX_CONNS_PER_DEVICE,
   HOSTED_MAX_PAYLOAD_BYTES,
-  HOSTED_OPEN_META_MAX_BYTES,
   HostedFrameType,
   decodeHostedFrame,
   encodeHostedFrame,
@@ -883,19 +882,15 @@ export class SelfHostedPwaTunnel {
     memberSet.add(duplex);
 
     const connId = randomBytes(8).toString('hex');
-    const openPayload = encodeOpenPayload(
-      {
-        v: 1,
-        routeId: opts.routeId,
-        generation: opts.generation,
-        connId,
-        sni: opts.sni,
-        clientIp: opts.clientIp,
-        transport: 'plain-http',
-      },
-      undefined,
-      { maxMetaBytes: HOSTED_OPEN_META_MAX_BYTES },
-    );
+    const openPayload = encodeOpenPayload({
+      v: 1,
+      routeId: opts.routeId,
+      generation: opts.generation,
+      connId,
+      sni: opts.sni,
+      clientIp: opts.clientIp,
+      transport: 'plain-http',
+    });
     const openFrame = encodeHostedFrame(HostedFrameType.OPEN, connHash, HOSTED_DEFAULT_WINDOW_BYTES, openPayload);
     if (!this.hub.sendHostedFrame(opts.networkId, opts.nodeId, openFrame)) {
       duplex.abortFromDisconnect(new Error('peer offline'));

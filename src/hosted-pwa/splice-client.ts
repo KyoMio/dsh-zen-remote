@@ -164,7 +164,7 @@ export class HostedSpliceClient {
       this.#sendRst(connHash)
       return
     }
-    const parsed = parseOpenPayload(payload, { allowLegacyUnprefixed: true })
+    const parsed = parseOpenPayload(payload)
     const port = this.opts.getHostedPort()
     const secret = this.opts.getHostedSecret()
     if (parsed === null || port === null || !Number.isInteger(port) || port < 1 || secret === '') {

@@ -1,7 +1,7 @@
-const INVITE_NETWORK_ID_PATTERN = /^[0-9a-fA-F]{16}$/
+const NETWORK_ID_PATTERN = /^[0-9a-fA-F]{16}$/
 
 export function requireNetworkId(value: unknown, name: string): string {
-  if (typeof value !== 'string' || !INVITE_NETWORK_ID_PATTERN.test(value)) {
+  if (typeof value !== 'string' || !NETWORK_ID_PATTERN.test(value)) {
     throw new TypeError(`${name} must be 16 hex characters`)
   }
   return value.toLowerCase()
@@ -105,7 +105,7 @@ export function parseInviteUri(input: string): ParsedInviteUri | null {
   const queryAt = beforeHash.indexOf('?')
   const networkIdPart = queryAt === -1 ? beforeHash : beforeHash.slice(0, queryAt)
   const queryPart = queryAt === -1 ? undefined : beforeHash.slice(queryAt + 1)
-  if (!INVITE_NETWORK_ID_PATTERN.test(networkIdPart)) return null
+  if (!NETWORK_ID_PATTERN.test(networkIdPart)) return null
   const networkId = networkIdPart.toLowerCase()
   let explicitTls: boolean | undefined
   if (queryPart !== undefined) {
@@ -234,7 +234,7 @@ export function parseGatewayJoinInput(input: string): ParsedGatewayJoinInput | n
   }
   let networkId: string | undefined
   if (pathPart !== '') {
-    if (!INVITE_NETWORK_ID_PATTERN.test(pathPart)) return null
+    if (!NETWORK_ID_PATTERN.test(pathPart)) return null
     networkId = pathPart.toLowerCase()
   }
 

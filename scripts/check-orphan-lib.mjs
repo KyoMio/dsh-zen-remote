@@ -56,31 +56,29 @@ function tsconfigInputs(configPath) {
 // outputs that actually land under lib/.
 //   tsconfig.json:        js → lib/<rel>.js        d.ts → lib/types/<rel>.d.ts
 //   tsconfig.client.json: js → .client-build/<rel> d.ts → lib/types/<rel>.d.ts
-function expectedOutputs(srcFile, { jsOutDir, srcPrefix = 'src/', outSubdir = '' }) {
+function expectedOutputs(srcFile, { jsOutDir }) {
   if (!/\.tsx?$/.test(srcFile) || srcFile.endsWith('.d.ts')) return []
   const noExt = srcFile.replace(/\.tsx?$/, '')
-  const rel = noExt.startsWith(srcPrefix) ? noExt.slice(srcPrefix.length) : noExt
-  const sub = outSubdir ? `${outSubdir}/${rel}` : rel
+  const rel = noExt.replace(/^src\//, '')
   const outputs = [
-    `lib/types/${sub}.d.ts`,
-    `lib/types/${sub}.d.ts.map`,
+    `lib/types/${rel}.d.ts`,
+    `lib/types/${rel}.d.ts.map`,
   ]
   if (jsOutDir === 'lib') {
-    outputs.push(`lib/${sub}.js`, `lib/${sub}.js.map`)
+    outputs.push(`lib/${rel}.js`, `lib/${rel}.js.map`)
   }
   return outputs
 }
 
 const expected = new Set()
 const CONFIGS = [
-  ['tsconfig.shared-protocol.json', 'lib', 'packages/shared-protocol/src/', 'shared-protocol'],
-  ['tsconfig.json', 'lib', 'src/', ''],
-  ['tsconfig.client.json', '.client-build', 'src/', ''],
+  ['tsconfig.json', 'lib'],
+  ['tsconfig.client.json', '.client-build'],
 ]
-for (const [cfg, jsOutDir, srcPrefix, outSubdir] of CONFIGS) {
+for (const [cfg, jsOutDir] of CONFIGS) {
   for (const srcFile of tsconfigInputs(join(root, cfg))) {
-    if (!srcFile.startsWith(srcPrefix)) continue
-    for (const out of expectedOutputs(srcFile, { jsOutDir, srcPrefix, outSubdir })) expected.add(out)
+    if (!srcFile.startsWith('src/')) continue
+    for (const out of expectedOutputs(srcFile, { jsOutDir })) expected.add(out)
   }
 }
 
