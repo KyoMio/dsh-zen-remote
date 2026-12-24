@@ -482,11 +482,21 @@ function makeHandleGetHostedStatus(limiter: SlidingWindowRateLimiter) {
       sendOk(ctx.res, { state: 'not_found', checkedAt });
       return;
     }
+    const pwaState = await computePwaTunnelState({
+      store: ctx.store,
+      tls: ctx.tls,
+      configPublicUrl: ctx.config.publicUrl,
+      fallbackPublicPort: ctx.pwaTunnel?.getFallbackPublicPort?.(),
+    });
+    const gatewayTunnelReady = pwaState.status === 'ready';
     const tunnelReady = ctx.pwaTunnel?.tunnel?.isRouteReady(routeId, member.networkId, member.nodeId) ?? false;
     const online = ctx.pwaTunnel?.isPeerOnline !== undefined
       ? ctx.pwaTunnel.isPeerOnline(member.networkId, member.nodeId)
       : tunnelReady;
-    const state = member.status === 'authorized' && online && tunnelReady ? 'ready' : 'desktop_offline';
+    const state =
+      gatewayTunnelReady && member.status === 'authorized' && online && tunnelReady
+        ? 'ready'
+        : 'desktop_offline';
     sendOk(ctx.res, { state, checkedAt });
   };
 }

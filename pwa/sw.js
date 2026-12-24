@@ -2493,6 +2493,7 @@ async function detectHostedOfflineMeta(preloadedMeta) {
     }
     const res = await fetch(statusUrl, {
       mode: 'cors',
+      credentials: 'omit',
       cache: 'no-store',
       ...(signal ? { signal } : {})
     })

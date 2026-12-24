@@ -3101,6 +3101,163 @@ describe('Public STUN Host Fallback & Static TURN iceServers Configuration', () 
     }
   });
 
+  test('handleGetHostedStatus returns desktop_offline when gateway PWA tunnel is disabled while desktop stays online, and recovers when re-enabled', async () => {
+    const dataDir = fs.mkdtempSync(path.join(TMP_ROOT, 'status-tunnel-toggle-'));
+    const certDir = path.join(dataDir, 'certs');
+    fs.mkdirSync(certDir, { recursive: true });
+    const { certPem, keyPem } = generateSanCert({
+      cn: '*.zr.example.com',
+      san: 'DNS:*.zr.example.com',
+    });
+    fs.writeFileSync(path.join(certDir, 'fullchain.pem'), certPem);
+    fs.writeFileSync(path.join(certDir, 'privkey.pem'), keyPem);
+
+    const gw = await startGateway({
+      port: 0,
+      udpAltPort: 0,
+      publicUrl: undefined,
+      dataDir,
+      certDir,
+      databaseUrl: undefined,
+      adminUser: 'admin@local',
+      adminPassword: 'TestAdminPassword!2026',
+      allowSignup: false,
+      defaultMaxPeers: 8,
+      maxNetworksPerUser: 3,
+      relayRateKbps: 4096,
+    }, { ephemeralUdpAltPort: true });
+
+    let peerConn = null;
+    try {
+      const login = await apiJson(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: 'admin@local', password: 'TestAdminPassword!2026' },
+        rejectUnauthorized: false,
+      });
+      assert.equal(login.status, 200);
+      const adminCookie = login.cookie;
+
+      const enableTunnel = await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaTunnelEnabled: true },
+        rejectUnauthorized: false,
+      });
+      assert.equal(enableTunnel.status, 200);
+
+      const created = await apiJson(gw.base, 'POST', '/api/v1/networks', {
+        cookie: adminCookie,
+        body: { name: 'ToggleNet', admissionMode: 'both', maxPeers: 8 },
+        rejectUnauthorized: false,
+      });
+      assert.equal(created.status, 200);
+      const rotateRes = await apiJson(gw.base, 'POST', `/api/v1/networks/${created.json.data.id}/rotate-key`, {
+        cookie: adminCookie,
+        body: { inviteMaxUses: 5, inviteTtlHours: 1 },
+        rejectUnauthorized: false,
+      });
+      assert.equal(rotateRes.status, 200);
+      const net = rotateRes.json.data;
+
+      // Connect desktop peer WebSocket and authenticate.
+      const peer = generatePeerIdentity();
+      const routeId = deriveHostedRouteId(net.id, peer.nodeId);
+      peerConn = await connectWs(`wss://127.0.0.1:${gw.port}/peer/v1/ws`, { rejectUnauthorized: false });
+      const challenge = await peerConn.nextJson();
+      const authTs = Date.now();
+      peerConn.ws.send(
+        JSON.stringify({
+          type: 'auth',
+          networkId: net.id,
+          nodeId: peer.nodeId,
+          publicKeyHex: peer.publicKeyHex,
+          timestamp: authTs,
+          signatureHex: peer.signChallenge(net.id, challenge.challengeHex, authTs),
+          name: 'Online Desktop',
+          joinKeyProofHex: createHmac('sha256', Buffer.from(net.joinKey, 'utf8'))
+            .update(`zr-join-v1|${net.id}|${peer.nodeId}|${challenge.challengeHex}`)
+            .digest('hex'),
+          pauseHold: true,
+        }),
+      );
+      const welcome = await peerConn.nextJson();
+      assert.equal(welcome.type, 'welcome');
+      assert.equal(welcome.status, 'authorized');
+
+      // Mark peer route ready.
+      const readTs = Date.now();
+      const readPath = `/api/v1/hosted-pwa/routes/${routeId}/readiness`;
+      const readOk = await apiJson(gw.base, 'PUT', readPath, {
+        headers: {
+          'x-zr-network-id': net.id,
+          'x-zr-node-id': peer.nodeId,
+          'x-zr-timestamp': String(readTs),
+          'x-zr-signature': peer.signHostedAuth(net.id, 'PUT', readPath, readTs),
+        },
+        body: { ready: true },
+        rejectUnauthorized: false,
+      });
+      assert.equal(readOk.status, 200);
+
+      const deviceHost = `d-${routeId}.zr.example.com:${gw.port}`;
+      const statusPath = `/api/v1/hosted-pwa/status?routeId=${encodeURIComponent(routeId)}`;
+
+      // While gateway PWA tunnel is enabled & desktop is online+ready, status is 'ready'.
+      const readyBefore = await apiJson(gw.base, 'GET', statusPath, {
+        headers: { host: deviceHost },
+        rejectUnauthorized: false,
+      });
+      assert.equal(readyBefore.status, 200);
+      assert.equal(readyBefore.json?.data?.state, 'ready');
+
+      // Admin disables the gateway PWA tunnel while desktop remains connected and ready.
+      const disableTunnel = await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaTunnelEnabled: false },
+        rejectUnauthorized: false,
+      });
+      assert.equal(disableTunnel.status, 200);
+
+      // Page navigation on the device subdomain now returns 503...
+      const navWhileDisabled = await apiJson(gw.base, 'GET', '/', {
+        headers: { host: deviceHost },
+        rejectUnauthorized: false,
+      });
+      assert.equal(navWhileDisabled.status, 503);
+
+      // ...and /api/v1/hosted-pwa/status must NOT report 'ready' (prevents offline.html reload loop).
+      const statusWhileDisabledSubdomain = await apiJson(gw.base, 'GET', statusPath, {
+        headers: { host: deviceHost },
+        rejectUnauthorized: false,
+      });
+      assert.equal(statusWhileDisabledSubdomain.status, 200);
+      assert.equal(statusWhileDisabledSubdomain.json?.data?.state, 'desktop_offline');
+
+      const statusWhileDisabledDirect = await apiJson(gw.base, 'GET', statusPath, {
+        rejectUnauthorized: false,
+      });
+      assert.equal(statusWhileDisabledDirect.status, 200);
+      assert.equal(statusWhileDisabledDirect.json?.data?.state, 'desktop_offline');
+
+      // Admin re-enables the gateway PWA tunnel while desktop is still online -> status recovers to 'ready'.
+      const reenableTunnel = await apiJson(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaTunnelEnabled: true },
+        rejectUnauthorized: false,
+      });
+      assert.equal(reenableTunnel.status, 200);
+
+      const statusAfterReenable = await apiJson(gw.base, 'GET', statusPath, {
+        headers: { host: deviceHost },
+        rejectUnauthorized: false,
+      });
+      assert.equal(statusAfterReenable.status, 200);
+      assert.equal(statusAfterReenable.json?.data?.state, 'ready');
+    } finally {
+      if (peerConn !== null) await peerConn.close();
+      await gw.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   test('mergeHostedIceServers dedupes STUN URLs, keeps empty config empty, and preserves gateway STUN under the 16-entry cap', () => {
     const turn = {
       urls: 'turn:turn.example.com:3478',
