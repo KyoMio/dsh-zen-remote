@@ -85,6 +85,12 @@ import type { RelayClient, RelayClock, RelayState } from './relay-client.js'
 import type { RelayPool } from './relay-pool.js'
 import { checkGatewayShape } from './intercept-shape.js'
 import { CATALOG_V2_CAPABILITY, invokeCatalogCompat, isEndpointMissingError } from './catalog-compat.js'
+import {
+  isEventId,
+  isForwardableCancel,
+  isForwardableWaterfall,
+  parseForwardableSessionEmit,
+} from './shared/events-forward-guard.js'
 import type { GatewayShapeCheck } from './intercept-shape.js'
 import { fromVirtual, isVirtual, toVirtual } from './virtual-id.js'
 import { INVOKE_BINARY_RESULT_METHODS, extractResultAttachments, restoreInvokeBinary, type ResultAttachment } from './invoke-binary.js'
@@ -818,112 +824,6 @@ export interface InterceptHandle {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-/** Non-empty string — the client face's `isRemoteEventId` /
- * `isRemoteEventAgentId` / `validRemoteEventName` (dsh-api-gateway
- * lib/client.js). */
-function isEventId(value: unknown): value is string {
-  return typeof value === 'string' && value !== ''
-}
-
-/**
- * The two `$events` frame shapes this client will show the local UI,
- * mirroring the client face's `parseRemoteEventFrame` exact-keys validation
- * AND the relay server's own forwardable-shape gate (T32-fix2 — the two
- * ends disagree on nothing): one extra or missing field would throw inside
- * the client face and fail the UI's whole `$events` generation, so a frame
- * that does not prove out here is dropped before the UI ever sees it.
- */
-interface ForwardableWaterfallFrame extends Record<string, unknown> {
-  type: 'waterfall'
-  event: string
-  eventId: string
-  agentId: string
-  request: Record<string, unknown>
-}
-
-interface ForwardableCancelFrame extends Record<string, unknown> {
-  type: 'cancel'
-  eventId: string
-}
-
-function isForwardableWaterfall(frame: Record<string, unknown>): frame is ForwardableWaterfallFrame {
-  return (
-    Reflect.ownKeys(frame).length === 5 &&
-    ['type', 'event', 'eventId', 'agentId', 'request'].every((key) => Object.hasOwn(frame, key)) &&
-    isEventId(frame.event) &&
-    isEventId(frame.eventId) &&
-    isEventId(frame.agentId) &&
-    isPlainObject(frame.request) &&
-    !Object.hasOwn(frame.request, 'agent') &&
-    !Object.hasOwn(frame.request, 'signal')
-  )
-}
-
-function isForwardableCancel(frame: Record<string, unknown>): frame is ForwardableCancelFrame {
-  return (
-    Reflect.ownKeys(frame).length === 2 &&
-    Object.hasOwn(frame, 'type') &&
-    Object.hasOwn(frame, 'eventId') &&
-    isEventId(frame.eventId)
-  )
-}
-
-function parseForwardableSessionEmit(
-  frame: Record<string, unknown>,
-): { buildVirtualFrame: (virtualize: (id: string) => string) => { type: 'emit'; event: string; args: unknown[] } } | null {
-  if (
-    Reflect.ownKeys(frame).length !== 3 ||
-    !['type', 'event', 'args'].every((key) => Object.hasOwn(frame, key)) ||
-    !Array.isArray(frame.args)
-  ) {
-    return null
-  }
-  const event = frame.event
-  const args = frame.args
-  if (event === 'goal/activation-changed') {
-    if (args.length !== 1 || !isPlainObject(args[0])) return null
-    const payload = args[0]
-    const sessionId = payload.sessionId
-    if (!isEventId(sessionId)) return null
-    const keys = Reflect.ownKeys(payload)
-    const hasGoal = Object.hasOwn(payload, 'goal')
-    if (keys.length !== (hasGoal ? 2 : 1)) return null
-    if (hasGoal && !isPlainObject(payload.goal)) return null
-    const goal = hasGoal ? { ...(payload.goal as Record<string, unknown>) } : undefined
-    return {
-      buildVirtualFrame: (virtualize) => ({
-        type: 'emit',
-        event,
-        args: [hasGoal ? { sessionId: virtualize(sessionId), goal } : { sessionId: virtualize(sessionId) }],
-      }),
-    }
-  }
-  if (args.length !== 2 || !isEventId(args[0])) return null
-  const sessionId = args[0]
-  const value = args[1]
-  const valid =
-    event === 'api-session/status'
-      ? typeof value === 'boolean'
-      : event === 'api-session/activity'
-        ? typeof value === 'number' && Number.isFinite(value)
-        : event === 'api-session/error'
-          ? typeof value === 'string'
-          : event === 'agent-preset/selected'
-            ? isEventId(value)
-            : false
-  if (!valid || typeof event !== 'string') return null
-  return {
-    buildVirtualFrame: (virtualize) => ({
-      type: 'emit',
-      event,
-      args: [
-        virtualize(sessionId),
-        event === 'agent-preset/selected' ? virtualize(value as string) : value,
-      ],
-    }),
-  }
 }
 
 function messageOf(error: unknown): string {

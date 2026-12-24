@@ -111,8 +111,11 @@ function parseIpv4Bytes(ip: string): Buffer | null {
   if (parts.length !== 4) return null;
   const out = Buffer.allocUnsafe(4);
   for (let i = 0; i < 4; i += 1) {
-    const n = Number(parts[i]);
-    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
+    const part = parts[i] ?? '';
+    if (!/^\d{1,3}$/.test(part)) return null;
+    if (part.length > 1 && part.startsWith('0')) return null;
+    const n = Number(part);
+    if (n > 255) return null;
     out[i] = n;
   }
   return out;

@@ -293,12 +293,13 @@
       navigator.serviceWorker.addEventListener('message', function (ev) {
         if (!ev || !ev.data) return
         if (ev.data.type === 'dsh-pwa-auth-lost') {
-          reportPwaDiag('sw-auth-lost', '')
           authLost = true
+          sessionListPrefetch = null
           if (window.__DSH_PWA__) {
             window.__DSH_PWA__.pendingNotificationSession = null
             window.__DSH_PWA__.authLost = true
           }
+          reportPwaDiag('sw-auth-lost', '')
           warmSignalGeneration += 1
           cancelShellWarmReady()
           stopBootGuard()
@@ -524,6 +525,15 @@
   var waitPhase = 'starting'
   var bootGuardStopped = false
   var authLost = false
+  var sessionListPrefetch = null
+  function isAuthLost() {
+    if (authLost) return true
+    try {
+      return Boolean(window.__DSH_PWA__ && window.__DSH_PWA__.authLost === true)
+    } catch (e) {
+      return false
+    }
+  }
   var unreachableReason = null
   var preparingTimer = null
   var slowTimer = null
@@ -677,6 +687,8 @@
       var modeVal = sanitizeDiagMode(st, pwaObj)
       if (diagRing.length >= DIAG_RING_LIMIT) diagRing.shift()
       diagRing.push({ t: now, ev: evStr, detail: detailStr, mode: modeVal })
+
+      if (authLost || (pwaObj && pwaObj.authLost === true)) return
 
       var fetchFn = window && typeof window.fetch === 'function'
         ? window.fetch.bind(window)
@@ -1722,31 +1734,38 @@
 
   if (isNonDesktop && typeof window.fetch === 'function' && typeof window.Response === 'function') {
     var origFetch = window.fetch.bind(window)
-    var prefetchPromise = origFetch('/api/session/list', {
-      method: 'POST',
-      priority: 'high',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        type: 'client-request',
-        rpcId: 'dsh-boot-prefetch-session-list',
-        method: 'session/list',
-        payload: { args: { _request: {} } }
+    if (!isAuthLost()) {
+      var prefetchPromise = origFetch('/api/session/list', {
+        method: 'POST',
+        priority: 'high',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'client-request',
+          rpcId: 'dsh-boot-prefetch-session-list',
+          method: 'session/list',
+          payload: { args: { _request: {} } }
+        })
+      }).then(function (res) {
+        if (isAuthLost() || !res || !res.ok) return null
+        var ct = res.headers ? String(res.headers.get('content-type') || '').toLowerCase() : ''
+        if (ct.indexOf('application/json') === -1) return null
+        return res.json()
+      }).then(function (data) {
+        if (isAuthLost()) return null
+        return data && data.type === 'server-response' && data.result && data.result.ok ? data : null
+      }).catch(function () {
+        return null
       })
-    }).then(function (res) {
-      if (!res || !res.ok) return null
-      var ct = res.headers ? String(res.headers.get('content-type') || '').toLowerCase() : ''
-      if (ct.indexOf('application/json') === -1) return null
-      return res.json()
-    }).then(function (data) {
-      return data && data.type === 'server-response' && data.result && data.result.ok ? data : null
-    }).catch(function () {
-      return null
-    })
-    var sessionListPrefetch = { expiresAt: Date.now() + 15000, promise: prefetchPromise }
+      sessionListPrefetch = { expiresAt: Date.now() + 15000, promise: prefetchPromise }
+    }
 
     function consumeSessionListPrefetch(input, init) {
       if (!sessionListPrefetch) return null
+      if (isAuthLost()) {
+        sessionListPrefetch = null
+        return null
+      }
       if (Date.now() > sessionListPrefetch.expiresAt) {
         sessionListPrefetch = null
         return null
@@ -1771,7 +1790,7 @@
       var entry = sessionListPrefetch
       sessionListPrefetch = null
       return entry.promise.then(function (data) {
-        if (data) {
+        if (data && !isAuthLost()) {
           return new Response(JSON.stringify(Object.assign({}, data, { rpcId: reqBody.rpcId })), {
             status: 200,
             headers: { 'Content-Type': 'application/json' }

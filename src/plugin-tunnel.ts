@@ -10,6 +10,7 @@ import type { BridgeRegistry, NormalizedBridgeRoute, NormalizedDeclaration } fro
 import type { PluginLoopback } from './plugin-loopback.js'
 import { isPlainObject as isRecord } from './plain-object.js'
 import { ChunkedByteQueue } from './chunked-byte-queue.js'
+import { parseRfc6455FramesFromQueue as parseSharedRfc6455FramesFromQueue } from './rfc6455-frame-parser.js'
 
 /** The shared validation verdict for the two plugin routes (PB-3, reused by
  * the tunnel open in PB-10): the whole chain from the coordinate headers to
@@ -148,7 +149,11 @@ export const MAX_GATE_FRAME_BYTES = 1024 * 1024
 export function parseRfc6455Frames(buffer: Buffer): { frames: Rfc6455Frame[]; consumed: number; violated: boolean } {
   const queue = new ChunkedByteQueue()
   queue.push(buffer)
-  const { frames, violated } = parseQueuedFrames(queue, true)
+  const { frames, violated } = parseSharedRfc6455FramesFromQueue(queue, {
+    maxPayloadBytes: MAX_GATE_FRAME_BYTES,
+    includeRaw: true,
+    copyPayload: true,
+  })
   return { frames, consumed: buffer.length - queue.length, violated }
 }
 
@@ -159,50 +164,11 @@ export function parseRfc6455Frames(buffer: Buffer): { frames: Rfc6455Frame[]; co
  * length exceeds {@link MAX_GATE_FRAME_BYTES}.
  */
 export function parseRfc6455FramesFromQueue(queue: ChunkedByteQueue): { frames: Rfc6455Frame[]; violated: boolean } {
-  return parseQueuedFrames(queue, false)
-}
-
-// The Buffer API returns raw and payload snapshots independent of the caller's
-// input and each other. The streaming path owns its chunks and can use views.
-function parseQueuedFrames(queue: ChunkedByteQueue, copyFrames: boolean): { frames: Rfc6455Frame[]; violated: boolean } {
-  const frames: Rfc6455Frame[] = []
-  while (true) {
-    const remain = queue.length
-    if (remain < 2) break
-    const head2 = queue.peekHeader(2)
-    const fin = (head2[0] & 0x80) !== 0
-    const opcode = head2[0] & 0x0f
-    const masked = (head2[1] & 0x80) !== 0
-    let length = head2[1] & 0x7f
-    let headerLength = 2
-    if (length === 126) {
-      if (remain < 4) break
-      const head4 = queue.peekHeader(4)
-      length = head4.readUInt16BE(2)
-      headerLength = 4
-    } else if (length === 127) {
-      if (remain < 10) break
-      const head10 = queue.peekHeader(10)
-      const declared = head10.readBigUInt64BE(2)
-      if (declared > BigInt(MAX_GATE_FRAME_BYTES)) return { frames, violated: true }
-      length = Number(declared)
-      headerLength = 10
-    }
-    if (length > MAX_GATE_FRAME_BYTES) return { frames, violated: true }
-    const maskLength = masked ? 4 : 0
-    const frameLength = headerLength + maskLength + length
-    if (remain < frameLength) break
-    const bytes = queue.shift(frameLength)
-    const raw = copyFrames ? Buffer.from(bytes) : bytes
-    const body = raw.subarray(headerLength + maskLength)
-    const payload = masked || copyFrames ? Buffer.from(body) : body
-    if (masked) {
-      const mask = raw.subarray(headerLength, headerLength + maskLength)
-      for (let i = 0; i < payload.length; i += 1) payload[i] ^= mask[i % 4]
-    }
-    frames.push({ opcode, fin, payload, raw })
-  }
-  return { frames, violated: false }
+  return parseSharedRfc6455FramesFromQueue(queue, {
+    maxPayloadBytes: MAX_GATE_FRAME_BYTES,
+    includeRaw: true,
+    copyPayload: false,
+  })
 }
 
 /** Encode one RFC 6455 frame. `mask: true` produces the CLIENT side's
