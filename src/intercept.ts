@@ -512,7 +512,7 @@ const INTERCEPT_COPY = {
     workspaceRenameUnsupported: '暂不支持重命名远程工作区，请在服务端本机操作',
     workspaceDeleteUnsupported: '暂不支持删除远程工作区，请在服务端本机操作',
     workspaceEditUnsupported: '暂不支持编辑远程工作区或环境目录，请在服务端本机操作',
-    workspaceUnsupported: '暂不支持创建或编辑远程工作区，请在服务端本机操作',
+    workspaceUnsupported: '远程工作区暂不支持此操作，请在服务端本机操作',
   },
   en: {
     writeOffline: 'Server offline — remote session is temporarily read-only',
@@ -534,7 +534,7 @@ const INTERCEPT_COPY = {
     workspaceRenameUnsupported: 'Renaming remote workspaces is not supported yet — please manage workspaces on the host machine',
     workspaceDeleteUnsupported: 'Deleting remote workspaces is not supported yet — please manage workspaces on the host machine',
     workspaceEditUnsupported: 'Editing remote workspaces or environment directories is not supported yet — please manage workspaces on the host machine',
-    workspaceUnsupported: 'Creating or editing remote workspaces is not supported yet — please manage workspaces on the host machine',
+    workspaceUnsupported: 'This action is not supported on remote workspaces yet — run it on the host machine',
   },
 } as const
 
@@ -1638,7 +1638,6 @@ interface MergedGlobalStreamDeps {
   summarySync: SessionSummarySync
   createSessionInventorySlot?: () => SessionInventorySlot
   workspaceEpochState?: GatewayWorkspaceEpochState
-  onLocalFrame?: (endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   lang?: InterceptLang | (() => InterceptLang) | undefined
 }
@@ -1813,7 +1812,6 @@ async function* mergedGlobalStream(deps: MergedGlobalStreamDeps): AsyncGenerator
         if (isPlainObject(result.value) && (result.value.type === 'baseline' || result.value.type === 'replace')) {
           localBaselineFrame = result.value
         }
-        deps.onLocalFrame?.(endpoint, result.value)
         const out = merger.onLocal(result.value)
         for (const frame of out) channel.push(frame)
         noteForwardedSessions(out)
@@ -2482,7 +2480,6 @@ interface MergedGlobalStreamMultiDeps {
   workspaceEpochs?: Map<string, number>
   removedWorkspaceEpochsByServer?: Map<string, Map<string, number>>
   removedEnvironmentEpochsByServer?: Map<string, Map<string, number>>
-  onLocalFrame?: (endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   onRemoteFrame?: (serverId: string, endpoint: 'workspace/follow' | 'session/control', frame: unknown) => void
   lang?: InterceptLang | (() => InterceptLang) | undefined
 }
@@ -2847,7 +2844,6 @@ async function* mergedGlobalStreamMulti(deps: MergedGlobalStreamMultiDeps): Asyn
   }
 
   const pushLocalWorkspace = (frame: unknown): void => {
-    deps.onLocalFrame?.(endpoint, frame)
     localLists = localWorkspaceLists(frame, localLists)
     for (const slot of [...slots.values()]) {
       for (const out of slot.merger.onLocal(frame)) void out
@@ -4238,118 +4234,6 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     if (latestMatch !== undefined) return { serverId: latestMatch.serverId, sessionId: latestMatch.sessionId }
     return activeRemote
   }
-  type WorkspaceResourceIndex = {
-    workspaces: Map<string, string>
-    environments: Map<string, string[]>
-  }
-  const createWorkspaceResourceIndex = (): WorkspaceResourceIndex => ({
-    workspaces: new Map(),
-    environments: new Map(),
-  })
-  const localWorkspaceResourceIndex = createWorkspaceResourceIndex()
-  const remoteWorkspaceResourceIndex = new Map<string, WorkspaceResourceIndex>()
-  const extractEnvironmentResourcePaths = (env: Record<string, unknown>): string[] => {
-    if (!Array.isArray(env.resources)) return []
-    const paths: string[] = []
-    for (const res of env.resources) {
-      if (isPlainObject(res) && typeof res.path === 'string' && res.path !== '') {
-        paths.push(res.path)
-      }
-    }
-    return paths
-  }
-  const noteWorkspaceResourceFrame = (index: WorkspaceResourceIndex, frame: unknown): void => {
-    if (!isPlainObject(frame)) return
-    const type = frame.type
-    if (type === 'baseline' || type === 'replace') {
-      const value = isPlainObject(frame.value) ? frame.value : undefined
-      if (value === undefined) return
-      if (Array.isArray(value.items)) {
-        index.workspaces.clear()
-        for (const item of value.items) {
-          if (
-            isPlainObject(item) &&
-            typeof item.workspaceId === 'string' &&
-            item.workspaceId !== '' &&
-            typeof item.path === 'string' &&
-            item.path !== ''
-          ) {
-            index.workspaces.set(item.workspaceId, item.path)
-          }
-        }
-      }
-      index.environments.clear()
-      if (Array.isArray(value.environments)) {
-        for (const env of value.environments) {
-          if (isPlainObject(env) && typeof env.environmentId === 'string' && env.environmentId !== '') {
-            const paths = extractEnvironmentResourcePaths(env)
-            if (paths.length > 0) index.environments.set(env.environmentId, paths)
-          }
-        }
-      }
-      return
-    }
-    if (type === 'upsert') {
-      const ws = isPlainObject(frame.workspace) ? frame.workspace : undefined
-      if (ws === undefined || typeof ws.workspaceId !== 'string' || ws.workspaceId === '') return
-      if (typeof ws.path === 'string' && ws.path !== '') {
-        index.workspaces.set(ws.workspaceId, ws.path)
-      } else {
-        index.workspaces.delete(ws.workspaceId)
-      }
-      return
-    }
-    if (type === 'remove') {
-      if (typeof frame.workspaceId === 'string' && frame.workspaceId !== '') {
-        index.workspaces.delete(frame.workspaceId)
-      }
-      return
-    }
-    if (type === 'environment' || type === 'environmentUpsert') {
-      const env = isPlainObject(frame.environment) ? frame.environment : undefined
-      if (env === undefined || typeof env.environmentId !== 'string' || env.environmentId === '') return
-      const paths = extractEnvironmentResourcePaths(env)
-      if (paths.length > 0) index.environments.set(env.environmentId, paths)
-      else index.environments.delete(env.environmentId)
-      return
-    }
-    if (type === 'environmentRemoved' || type === 'environmentRemove') {
-      if (typeof frame.environmentId === 'string' && frame.environmentId !== '') {
-        index.environments.delete(frame.environmentId)
-      }
-    }
-  }
-  const noteRemoteWorkspaceResourceFrame = (serverId: string, frame: unknown): void => {
-    let index = remoteWorkspaceResourceIndex.get(serverId)
-    if (index === undefined) {
-      index = createWorkspaceResourceIndex()
-      remoteWorkspaceResourceIndex.set(serverId, index)
-    }
-    noteWorkspaceResourceFrame(index, frame)
-  }
-  const noteLocalWorkspaceResourceFrame = (frame: unknown): void => {
-    noteWorkspaceResourceFrame(localWorkspaceResourceIndex, frame)
-  }
-  const indexHasExactPath = (index: WorkspaceResourceIndex, rawPath: string): boolean => {
-    for (const wsPath of index.workspaces.values()) {
-      if (wsPath === rawPath) return true
-    }
-    for (const envPaths of index.environments.values()) {
-      if (envPaths.includes(rawPath)) return true
-    }
-    return false
-  }
-  const hasRemoteOnlyWorkspaceResourcePath = (resources: readonly unknown[]): boolean => {
-    for (const resource of resources) {
-      if (!isPlainObject(resource) || typeof resource.path !== 'string' || resource.path === '') continue
-      const rawPath = resource.path
-      if (indexHasExactPath(localWorkspaceResourceIndex, rawPath)) continue
-      for (const index of remoteWorkspaceResourceIndex.values()) {
-        if (indexHasExactPath(index, rawPath)) return true
-      }
-    }
-    return false
-  }
   let serverCatalogCache: { identity: MergerIdentity; value: unknown } | undefined
   let catalogGeneration = 0
   const rememberServerCatalog = (identity: MergerIdentity, value: unknown, generation: number): void => {
@@ -4478,7 +4362,6 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     if (lastFollowedSession?.kind === 'remote' && lastFollowedSession.serverId === oldServerId) {
       lastFollowedSession = undefined
     }
-    remoteWorkspaceResourceIndex.delete(oldServerId)
     catalogGenerations.set(oldServerId, (catalogGenerations.get(oldServerId) ?? 0) + 1)
     serverCatalogCaches.delete(oldServerId)
     bumpServerInvalidationEpoch(oldServerId)
@@ -4495,13 +4378,11 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           catalogGeneration += 1
           serverCatalogCache = undefined
           if (sid !== undefined) {
-            remoteWorkspaceResourceIndex.delete(sid)
             bumpServerInvalidationEpoch(sid)
             historyCache?.deleteServer(sid)
             prewarmScheduler?.onServerRemoved(sid)
           }
           if (lastSingleServerId !== undefined && lastSingleServerId !== sid) {
-            remoteWorkspaceResourceIndex.delete(lastSingleServerId)
             bumpServerInvalidationEpoch(lastSingleServerId)
             historyCache?.deleteServer(lastSingleServerId)
             prewarmScheduler?.onServerRemoved(lastSingleServerId)
@@ -4568,7 +4449,6 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           }
           entryServerIds.set(entry.entryId, serverId)
           if (state === 'unpaired' || state === 'revoked') {
-            remoteWorkspaceResourceIndex.delete(serverId)
             catalogGenerations.set(serverId, (catalogGenerations.get(serverId) ?? 0) + 1)
             serverCatalogCaches.delete(serverId)
             bumpServerInvalidationEpoch(serverId)
@@ -6236,13 +6116,6 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       if (endpoint === 'agentPresets/list') {
         return mergedAgentPresetsListCall(endpoint, payload, signal, peer)
       }
-      if (endpoint === 'workspace/checkResources') {
-        const request = isPlainObject(args) && isPlainObject(args.request) ? args.request : undefined
-        const resources = request !== undefined && Array.isArray(request.resources) ? request.resources : undefined
-        if (resources !== undefined && resources.length > 0 && hasRemoteOnlyWorkspaceResourcePath(resources)) {
-          return failEnvelope(endpoint, 'remote-unsupported', copy().workspaceEditUnsupported)
-        }
-      }
       return (chainTarget.dispatchRpc as (...callArgs: unknown[]) => unknown).call(raw, endpoint, payload, signal, peer)
     }
     if (fields === undefined && endpoint.startsWith('workspace/')) {
@@ -6410,16 +6283,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               removedWorkspaceEpochsByServer,
               removedEnvironmentEpochsByServer,
               lang: options.lang,
-              onLocalFrame: (ep, frame) => {
-                if (ep === 'workspace/follow') noteLocalWorkspaceResourceFrame(frame)
-              },
               onRemoteFrame: (sid, ep, frame) => {
-                if (ep === 'workspace/follow') {
-                  noteRemoteWorkspaceResourceFrame(sid, frame)
-                  prewarmScheduler?.noteWorkspaceFrame(sid, frame)
-                } else {
-                  prewarmScheduler?.noteControlFrame(sid, frame)
-                }
+                if (ep === 'workspace/follow') prewarmScheduler?.noteWorkspaceFrame(sid, frame)
+                else prewarmScheduler?.noteControlFrame(sid, frame)
               },
             })
           }
@@ -6439,16 +6305,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             summarySync,
             workspaceEpochState: epochState,
             lang: options.lang,
-            onLocalFrame: (ep, frame) => {
-              if (ep === 'workspace/follow') noteLocalWorkspaceResourceFrame(frame)
-            },
             onRemoteFrame: (sid, ep, frame) => {
-              if (ep === 'workspace/follow') {
-                noteRemoteWorkspaceResourceFrame(sid, frame)
-                prewarmScheduler?.noteWorkspaceFrame(sid, frame)
-              } else {
-                prewarmScheduler?.noteControlFrame(sid, frame)
-              }
+              if (ep === 'workspace/follow') prewarmScheduler?.noteWorkspaceFrame(sid, frame)
+              else prewarmScheduler?.noteControlFrame(sid, frame)
             },
             ...(createSessionInventorySlot !== undefined
               ? { createSessionInventorySlot: () => createSessionInventorySlot(undefined) }

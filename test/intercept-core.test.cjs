@@ -3689,10 +3689,16 @@ test('T2: session/prompt referencing an unshared session B does not close live s
   handle.uninstall()
 })
 
-test('remote workspace management endpoints return specific localized (zh / en) remote-unsupported messages', async () => {
+test('remote workspace management endpoints return specific localized (zh / en) remote-unsupported messages and neutral fallback for other workspace/* calls', async (t) => {
   const cases = [
     {
       endpoint: 'workspace/updateEnvironment',
+      args: { request: { environmentId: toVirtual(SERVER_ID, '#2~env-1'), resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
+      zhMatch: /编辑远程工作区/,
+      enMatch: /Editing remote workspaces/,
+    },
+    {
+      endpoint: 'workspace/checkResources',
       args: { request: { environmentId: toVirtual(SERVER_ID, '#2~env-1'), resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
       zhMatch: /编辑远程工作区/,
       enMatch: /Editing remote workspaces/,
@@ -3716,10 +3722,16 @@ test('remote workspace management endpoints return specific localized (zh / en) 
       enMatch: /Creating remote workspaces/,
     },
     {
-      endpoint: 'workspace/customAction',
+      endpoint: 'workspace/archiveAllSessions',
       args: { request: { workspaceId: toVirtual(SERVER_ID, 'w-1') } },
-      zhMatch: /创建或编辑远程工作区/,
-      enMatch: /Creating or editing remote workspaces/,
+      zhMatch: /^远程工作区暂不支持此操作，请在服务端本机操作$/,
+      enMatch: /^This action is not supported on remote workspaces yet — run it on the host machine$/,
+    },
+    {
+      endpoint: 'workspace/insertBefore',
+      args: { request: { workspaceId: toVirtual(SERVER_ID, 'w-1'), beforeWorkspaceId: 'lw-1' } },
+      zhMatch: /^远程工作区暂不支持此操作，请在服务端本机操作$/,
+      enMatch: /^This action is not supported on remote workspaces yet — run it on the host machine$/,
     },
   ]
 
@@ -3730,6 +3742,7 @@ test('remote workspace management endpoints return specific localized (zh / en) 
     relay.state = 'offline'
     relay.handshakeInfo = undefined
     const { handle } = install(gateway, relay, { lang })
+    t.after(() => handle.uninstall())
     for (const tc of cases) {
       const res = await gateway.rpcBridge(tc.endpoint, { args: tc.args }, undefined, undefined)
       assert.equal(res.ok, false, `${lang} ${tc.endpoint} should fail`)
@@ -3754,15 +3767,17 @@ test('remote workspace management endpoints return specific localized (zh / en) 
   }
 })
 
-test('workspace/checkResources refuses exact remote-only workspace & environment paths without probing local disk, while keeping local workspaces unaffected', async () => {
+test('workspace/checkResources without virtual IDs always passes through locally, even when a remote peer has the same path', async (t) => {
   const ac = new AbortController()
+  t.after(() => ac.abort())
   const { gateway, localGate } = createMergeGateway(ac.signal)
   const relay = createControllableRelay()
-  let lang = 'zh'
-  const { handle } = install(gateway, relay, { lang: () => lang })
+  const { handle } = install(gateway, relay, { lang: 'zh' })
+  t.after(() => handle.uninstall())
 
   const stream = await gateway.wireStream.open('workspace/follow', { args: {} }, undefined, undefined, ac.signal)
   const iter = stream[Symbol.asyncIterator]()
+  t.after(() => iter.return?.())
   const firstFrame = iter.next()
   await waitForStream(relay, 1)
   const remoteStream = relay.streams[0]
@@ -3770,13 +3785,8 @@ test('workspace/checkResources refuses exact remote-only workspace & environment
   localGate.push({
     type: 'baseline',
     value: {
-      items: [
-        { workspaceId: 'lw-1', name: 'Local', path: '/local/app', sessionIds: [] },
-        { workspaceId: 'lw-shared', name: 'SamePath', path: '/shared/same', sessionIds: [] },
-      ],
-      environments: [
-        { environmentId: 'le-1', resources: [{ kind: 'dir', path: '/local/extra' }] },
-      ],
+      items: [{ workspaceId: 'lw-1', name: 'Local', path: '/local/app', sessionIds: [] }],
+      environments: [{ environmentId: 'le-1', resources: [{ kind: 'dir', path: '/local/extra' }] }],
       archivedSessionIds: [],
       pinnedSessionIds: [],
     },
@@ -3784,13 +3794,8 @@ test('workspace/checkResources refuses exact remote-only workspace & environment
   remoteStream.gate.push({
     type: 'baseline',
     value: {
-      items: [
-        { workspaceId: 'rw-1', name: 'Remote', path: '/srv/project', defaultEnvironmentId: 're-1', sessionIds: ['S-1'] },
-        { workspaceId: 'rw-same', name: 'SamePathRemote', path: '/shared/same', sessionIds: ['S-2'] },
-      ],
-      environments: [
-        { environmentId: 're-1', resources: [{ kind: 'dir', path: '/srv/project' }, { kind: 'dir', path: '/srv/shared-lib' }] },
-      ],
+      items: [{ workspaceId: 'rw-1', name: 'Remote', path: '/srv/project', defaultEnvironmentId: 're-1', sessionIds: ['S-1'] }],
+      environments: [{ environmentId: 're-1', resources: [{ kind: 'dir', path: '/srv/project' }, { kind: 'dir', path: '/srv/lib' }] }],
       archivedSessionIds: [],
       pinnedSessionIds: [],
     },
@@ -3798,88 +3803,26 @@ test('workspace/checkResources refuses exact remote-only workspace & environment
   await firstFrame
   await iter.next()
 
-  // Remote workspace path is refused locally with zh message without touching local gateway or relay.
-  const remoteWsCheck = await gateway.rpcBridge(
+  // Adding local /srv/lib to a local workspace (before it is saved in local environments)
+  // must NOT be rejected just because a remote peer also has /srv/lib.
+  const localAddSamePath = await gateway.rpcBridge(
     'workspace/checkResources',
-    { args: { request: { resources: [{ kind: 'dir', path: '/srv/project' }] } } },
+    { args: { request: { resources: [{ kind: 'dir', path: '/srv/lib' }] } } },
     undefined,
     undefined,
   )
-  assert.equal(remoteWsCheck.ok, false)
-  assert.equal(remoteWsCheck.error.code, 'remote-unsupported')
-  assert.match(remoteWsCheck.error.message, /编辑远程工作区/)
-  assert.equal(gateway.rpcCalls.length, 0, 'must not probe local disk for remote workspace path')
-  assert.equal(relay.invokes.length, 0, 'must not relay workspace/checkResources')
+  assert.equal(localAddSamePath.ok, true)
+  assert.equal(gateway.rpcCalls.length, 1)
+  assert.equal(gateway.rpcCalls[0].endpoint, 'workspace/checkResources')
+  assert.equal(relay.invokes.length, 0, 'workspace/checkResources must never be relayed')
 
-  // Remote environment resource path is also refused locally with en message when lang flips.
-  lang = 'en'
-  const remoteEnvCheck = await gateway.rpcBridge(
-    'workspace/checkResources',
-    { args: { request: { resources: [{ kind: 'dir', path: '/srv/shared-lib' }] } } },
-    undefined,
-    undefined,
-  )
-  assert.equal(remoteEnvCheck.ok, false)
-  assert.equal(remoteEnvCheck.error.code, 'remote-unsupported')
-  assert.match(remoteEnvCheck.error.message, /Editing remote workspaces/)
-  assert.equal(gateway.rpcCalls.length, 0)
-  assert.equal(relay.invokes.length, 0)
-
-  // Local workspace path passes through untouched.
-  const localCheck = await gateway.rpcBridge(
+  const localExisting = await gateway.rpcBridge(
     'workspace/checkResources',
     { args: { request: { resources: [{ kind: 'dir', path: '/local/app' }, { kind: 'dir', path: '/local/extra' }] } } },
     undefined,
     undefined,
   )
-  assert.equal(localCheck.ok, true)
-  assert.equal(gateway.rpcCalls.length, 1)
-
-  // Path present on BOTH local and remote passes through so local workspaces are never falsely blocked.
-  const samePathCheck = await gateway.rpcBridge(
-    'workspace/checkResources',
-    { args: { request: { resources: [{ kind: 'dir', path: '/shared/same' }] } } },
-    undefined,
-    undefined,
-  )
-  assert.equal(samePathCheck.ok, true)
+  assert.equal(localExisting.ok, true)
   assert.equal(gateway.rpcCalls.length, 2)
-
-  // Exact match only (no prefix matching): a sub-path or traversal path is not treated as a prefix match.
-  const subPathCheck = await gateway.rpcBridge(
-    'workspace/checkResources',
-    { args: { request: { resources: [{ kind: 'dir', path: '/srv/project/sub' }] } } },
-    undefined,
-    undefined,
-  )
-  assert.equal(subPathCheck.ok, true)
-  assert.equal(gateway.rpcCalls.length, 3)
-
-  // Cleanup on remove / environmentRemoved allows subsequent calls to pass through.
-  remoteStream.gate.push({ type: 'environmentRemoved', environmentId: 're-1' })
-  await iter.next()
-  const afterEnvRemove = await gateway.rpcBridge(
-    'workspace/checkResources',
-    { args: { request: { resources: [{ kind: 'dir', path: '/srv/shared-lib' }] } } },
-    undefined,
-    undefined,
-  )
-  assert.equal(afterEnvRemove.ok, true)
-  assert.equal(gateway.rpcCalls.length, 4)
-
-  remoteStream.gate.push({ type: 'remove', workspaceId: 'rw-1' })
-  await iter.next()
-  const afterWsRemove = await gateway.rpcBridge(
-    'workspace/checkResources',
-    { args: { request: { resources: [{ kind: 'dir', path: '/srv/project' }] } } },
-    undefined,
-    undefined,
-  )
-  assert.equal(afterWsRemove.ok, true)
-  assert.equal(gateway.rpcCalls.length, 5)
   assert.equal(relay.invokes.length, 0)
-
-  ac.abort()
-  await iter.return?.()
-  handle.uninstall()
 })

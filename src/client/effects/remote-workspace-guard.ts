@@ -19,7 +19,7 @@ const MENU_ITEM_SELECTOR = 'button[role="menuitem"]'
 const DEFAULT_TOAST_DURATION_MS = 3500
 
 export interface RemoteWorkspaceGuardOptions {
-  probeRole?: () => Promise<'host' | 'client' | 'peer' | undefined>
+  probeRole?: (refetch?: boolean) => Promise<'host' | 'client' | 'peer' | undefined>
   lang?: () => RemoteWorkspaceGuardLang
   toastDurationMs?: number
   onHint?: (kind: RemoteWorkspaceActionKind, message: string) => void
@@ -54,6 +54,21 @@ function closestMatching(el: Element | null, selector: string): Element | null {
   return null
 }
 
+function isElementInDocument(el: Element): boolean {
+  if (typeof (el as { isConnected?: unknown }).isConnected === 'boolean') {
+    return (el as { isConnected: boolean }).isConnected
+  }
+  if (document.body !== null && typeof document.body.contains === 'function') {
+    return document.body.contains(el)
+  }
+  let cur: Element | null = el
+  while (cur !== null) {
+    if (cur === document.body || cur === document.documentElement) return true
+    cur = cur.parentElement
+  }
+  return false
+}
+
 /**
  * Guard unsupported workspace management actions on remote (`workspace:zr~`)
  * sidebar rows for `client` / `peer` roles: annotates unsupported menu entries
@@ -77,7 +92,13 @@ export function installRemoteWorkspaceGuard(
     if (typeof document === 'undefined') return () => {}
     let disposed = false
     let active = false
-    let activeRemoteWorkspaceId: string | undefined
+    let roleGeneration = 0
+    let pendingRemoteWorkspaceId: string | undefined
+    let pendingTriggerEl: Element | undefined
+    let pendingTreeItem: Element | undefined
+    let knownMenusBeforeTrigger = new Set<Element>()
+    let guardedMenu: Element | undefined
+    const annotatedItems = new Map<Element, string | null>()
     let observer: MutationObserver | undefined
     let listenersAttached = false
     let toast: HTMLDivElement | undefined
@@ -120,55 +141,155 @@ export function installRemoteWorkspaceGuard(
       toastTimer = setTimeout(removeToast, toastDurationMs)
     }
 
+    const restoreAnnotatedItem = (el: Element): void => {
+      const origTitle = annotatedItems.get(el)
+      el.removeAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR)
+      if (origTitle === null) {
+        el.removeAttribute('title')
+      } else if (origTitle !== undefined) {
+        el.setAttribute('title', origTitle)
+      }
+      annotatedItems.delete(el)
+    }
+
     const clearMenuAnnotations = (): void => {
-      for (const el of document.querySelectorAll(`[${REMOTE_WS_UNSUPPORTED_ITEM_ATTR}]`)) {
-        el.removeAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR)
+      for (const el of [...annotatedItems.keys()]) {
+        restoreAnnotatedItem(el)
       }
     }
 
+    const clearGuardState = (): void => {
+      pendingRemoteWorkspaceId = undefined
+      pendingTriggerEl = undefined
+      pendingTreeItem = undefined
+      knownMenusBeforeTrigger.clear()
+      guardedMenu = undefined
+      clearMenuAnnotations()
+    }
+
+    const resolveGuardedMenu = (): Element | undefined => {
+      if (guardedMenu !== undefined) {
+        if (isElementInDocument(guardedMenu)) return guardedMenu
+        clearGuardState()
+        return undefined
+      }
+      if (pendingRemoteWorkspaceId === undefined) return undefined
+      const menus = Array.from(document.querySelectorAll(CONTEXT_MENU_SELECTOR))
+      let newlyOpened: Element | undefined
+      for (const menu of menus) {
+        if (!knownMenusBeforeTrigger.has(menu)) {
+          newlyOpened = menu
+        }
+      }
+      if (newlyOpened !== undefined) {
+        guardedMenu = newlyOpened
+        return guardedMenu
+      }
+      const controlledIds = [
+        pendingTriggerEl?.getAttribute('aria-controls'),
+        pendingTriggerEl?.getAttribute('aria-owns'),
+      ].filter((id): id is string => typeof id === 'string' && id !== '')
+      if (controlledIds.length > 0) {
+        for (const menu of menus) {
+          const menuId = menu.getAttribute('id')
+          if (menuId !== null && controlledIds.includes(menuId)) {
+            guardedMenu = menu
+            return guardedMenu
+          }
+        }
+      }
+      if (pendingTreeItem !== undefined) {
+        const nested = pendingTreeItem.querySelectorAll(CONTEXT_MENU_SELECTOR)[0]
+        if (nested !== undefined) {
+          guardedMenu = nested
+          return guardedMenu
+        }
+      }
+      return undefined
+    }
+
     const syncMenus = (): void => {
-      if (!active || activeRemoteWorkspaceId === undefined) {
+      if (!active) {
+        clearGuardState()
+        return
+      }
+      const menu = resolveGuardedMenu()
+      if (menu === undefined) {
         clearMenuAnnotations()
         return
       }
       const lang = readLang()
-      for (const menu of document.querySelectorAll(CONTEXT_MENU_SELECTOR)) {
-        for (const button of menu.querySelectorAll(MENU_ITEM_SELECTOR)) {
-          const kind = classifyRemoteWorkspaceMenuLabel(button.textContent ?? '')
-          if (kind !== undefined) {
-            if (button.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR) !== kind) {
-              button.setAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR, kind)
-            }
-            const hint = remoteWorkspaceActionHint(kind, lang)
-            if (button.getAttribute('title') !== hint) {
-              button.setAttribute('title', hint)
-            }
-          } else if (button.hasAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR)) {
-            button.removeAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR)
+      const liveButtons = new Set<Element>()
+      for (const button of menu.querySelectorAll(MENU_ITEM_SELECTOR)) {
+        const kind = classifyRemoteWorkspaceMenuLabel(button.textContent ?? '')
+        if (kind !== undefined) {
+          liveButtons.add(button)
+          if (!annotatedItems.has(button)) {
+            annotatedItems.set(button, button.hasAttribute('title') ? button.getAttribute('title') : null)
           }
+          if (button.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR) !== kind) {
+            button.setAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR, kind)
+          }
+          const hint = remoteWorkspaceActionHint(kind, lang)
+          if (button.getAttribute('title') !== hint) {
+            button.setAttribute('title', hint)
+          }
+        } else if (annotatedItems.has(button)) {
+          restoreAnnotatedItem(button)
+        }
+      }
+      for (const el of [...annotatedItems.keys()]) {
+        if (!liveButtons.has(el)) {
+          restoreAnnotatedItem(el)
         }
       }
     }
 
-    const updateTargetFromEvent = (event: Event): void => {
+    const armRemoteWorkspace = (wsId: string, triggerEl: Element, treeItem: Element): void => {
+      if (guardedMenu !== undefined && isElementInDocument(guardedMenu) && pendingRemoteWorkspaceId === wsId) {
+        pendingTriggerEl = triggerEl
+        pendingTreeItem = treeItem
+        syncMenus()
+        return
+      }
+      if (pendingRemoteWorkspaceId === wsId && guardedMenu === undefined) {
+        pendingTriggerEl = triggerEl
+        pendingTreeItem = treeItem
+        syncMenus()
+        return
+      }
+      clearGuardState()
+      pendingRemoteWorkspaceId = wsId
+      pendingTriggerEl = triggerEl
+      pendingTreeItem = treeItem
+      knownMenusBeforeTrigger = new Set(document.querySelectorAll(CONTEXT_MENU_SELECTOR))
+      syncMenus()
+    }
+
+    const updateTargetFromEvent = (event: Event, allowArm: boolean): void => {
       const targetEl = elementOf(event.target)
       if (targetEl === null) return
+      if (closestMatching(targetEl, CONTEXT_MENU_SELECTOR) !== null) return
       const treeItem = closestMatching(targetEl, '[role="treeitem"]')
       if (treeItem !== null) {
         const key = treeItem.getAttribute('data-row-key') ?? ''
         if (key.startsWith(REMOTE_WORKSPACE_KEY_PREFIX)) {
-          activeRemoteWorkspaceId = key.slice('workspace:'.length)
-          syncMenus()
+          const wsId = key.slice('workspace:'.length)
+          if (allowArm) {
+            armRemoteWorkspace(wsId, targetEl, treeItem)
+          } else if (pendingRemoteWorkspaceId !== undefined && pendingRemoteWorkspaceId !== wsId) {
+            clearGuardState()
+          }
           return
         }
-        activeRemoteWorkspaceId = undefined
-        clearMenuAnnotations()
+        clearGuardState()
         return
       }
-      if (closestMatching(targetEl, CONTEXT_MENU_SELECTOR) === null) {
-        activeRemoteWorkspaceId = undefined
-        clearMenuAnnotations()
-      }
+      clearGuardState()
+    }
+
+    const onTriggerPointerOrContext = (event: Event): void => {
+      updateTargetFromEvent(event, true)
     }
 
     const dismissContextMenu = (): void => {
@@ -182,10 +303,14 @@ export function installRemoteWorkspaceGuard(
     }
 
     const onMenuActivate = (event: Event): void => {
-      if (!active || activeRemoteWorkspaceId === undefined) return
+      if (!active) return
       const targetEl = elementOf(event.target)
       const menuItem = closestMatching(targetEl, MENU_ITEM_SELECTOR)
-      if (menuItem === null || closestMatching(menuItem, CONTEXT_MENU_SELECTOR) === null) return
+      if (menuItem === null) return
+      const menu = closestMatching(menuItem, CONTEXT_MENU_SELECTOR)
+      if (menu === null) return
+      const activeMenu = resolveGuardedMenu()
+      if (activeMenu === undefined || menu !== activeMenu) return
       const kind = classifyRemoteWorkspaceMenuLabel(menuItem.textContent ?? '')
       if (kind === undefined) return
       event.preventDefault()
@@ -194,33 +319,50 @@ export function installRemoteWorkspaceGuard(
         event.stopImmediatePropagation()
       }
       const message = remoteWorkspaceActionHint(kind, readLang())
-      activeRemoteWorkspaceId = undefined
-      clearMenuAnnotations()
+      clearGuardState()
       dismissContextMenu()
       showToast(message)
       options.onHint?.(kind, message)
     }
 
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') {
-        activeRemoteWorkspaceId = undefined
-        clearMenuAnnotations()
-        return
-      }
-      if (event.key === 'Enter' || event.key === ' ') {
+    const onClick = (event: Event): void => {
+      const targetEl = elementOf(event.target)
+      if (targetEl !== null && closestMatching(targetEl, CONTEXT_MENU_SELECTOR) !== null) {
         onMenuActivate(event)
         return
       }
-      updateTargetFromEvent(event)
+      updateTargetFromEvent(event, true)
+    }
+
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        clearGuardState()
+        return
+      }
+      if (event.key === 'Enter' || event.key === ' ') {
+        const targetEl = elementOf(event.target)
+        if (targetEl !== null && closestMatching(targetEl, CONTEXT_MENU_SELECTOR) !== null) {
+          onMenuActivate(event)
+          return
+        }
+        updateTargetFromEvent(event, true)
+        return
+      }
+      updateTargetFromEvent(event, false)
+    }
+
+    const onFocusIn = (event: Event): void => {
+      updateTargetFromEvent(event, false)
     }
 
     const attach = (): void => {
       if (listenersAttached) return
       listenersAttached = true
-      document.addEventListener('pointerdown', updateTargetFromEvent, true)
-      document.addEventListener('contextmenu', updateTargetFromEvent, true)
-      document.addEventListener('click', onMenuActivate, true)
+      document.addEventListener('pointerdown', onTriggerPointerOrContext, true)
+      document.addEventListener('contextmenu', onTriggerPointerOrContext, true)
+      document.addEventListener('click', onClick, true)
       document.addEventListener('keydown', onKeyDown, true)
+      document.addEventListener('focusin', onFocusIn, true)
       if (document.body !== null && typeof MutationObserver === 'function') {
         observer = new MutationObserver((records) => {
           if (
@@ -239,21 +381,24 @@ export function installRemoteWorkspaceGuard(
     const detach = (): void => {
       if (listenersAttached) {
         listenersAttached = false
-        document.removeEventListener('pointerdown', updateTargetFromEvent, true)
-        document.removeEventListener('contextmenu', updateTargetFromEvent, true)
-        document.removeEventListener('click', onMenuActivate, true)
-        document.removeEventListener('keydown', onKeyDown, true)
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('pointerdown', onTriggerPointerOrContext, true)
+          document.removeEventListener('contextmenu', onTriggerPointerOrContext, true)
+          document.removeEventListener('click', onClick, true)
+          document.removeEventListener('keydown', onKeyDown, true)
+          document.removeEventListener('focusin', onFocusIn, true)
+        }
       }
       observer?.disconnect()
       observer = undefined
-      activeRemoteWorkspaceId = undefined
-      clearMenuAnnotations()
+      clearGuardState()
       removeToast()
     }
 
-    const syncRole = (): void => {
-      void probeRole().then((role) => {
-        if (disposed) return
+    const syncRole = (refetch = false): void => {
+      const generation = ++roleGeneration
+      void probeRole(refetch).then((role) => {
+        if (disposed || generation !== roleGeneration) return
         const nextActive = role === 'client' || role === 'peer'
         active = nextActive
         if (active) {
@@ -266,17 +411,18 @@ export function installRemoteWorkspaceGuard(
     }
 
     const onConfigChanged = (): void => {
-      syncRole()
+      syncRole(true)
     }
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener(CLIENT_CONFIG_CHANGED_EVENT, onConfigChanged)
     }
 
-    syncRole()
+    syncRole(false)
 
     return () => {
       disposed = true
       active = false
+      roleGeneration += 1
       if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
         window.removeEventListener(CLIENT_CONFIG_CHANGED_EVENT, onConfigChanged)
       }
