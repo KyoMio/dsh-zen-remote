@@ -220,3 +220,182 @@ test('popTopLayer honors excludeIds so SESSION_LAYER can defer to unstacked over
   assert.equal(layerDepth(), 0)
   assert.equal(h.depth(), 0)
 })
+
+function delayedHarness(t, { withGo = true } = {}) {
+  const prevWindow = Object.getOwnPropertyDescriptor(global, 'window')
+  const prevLocation = Object.getOwnPropertyDescriptor(global, 'location')
+  const prevHistory = Object.getOwnPropertyDescriptor(global, 'history')
+  t.after(() => {
+    if (prevWindow === undefined) delete global.window
+    else Object.defineProperty(global, 'window', prevWindow)
+    if (prevLocation === undefined) delete global.location
+    else Object.defineProperty(global, 'location', prevLocation)
+    if (prevHistory === undefined) delete global.history
+    else Object.defineProperty(global, 'history', prevHistory)
+  })
+  const entries = [{ state: null }]
+  let index = 0
+  let onPop = null
+  const pending = []
+  let backCalls = 0
+  let goCalls = 0
+  const scheduleTo = (nextIndex) => {
+    const clamped = Math.max(0, Math.min(entries.length - 1, nextIndex))
+    if (clamped === index) return
+    index = clamped
+    pending.push(entries[index].state)
+  }
+  global.window = {
+    addEventListener: (type, fn) => { if (type === 'popstate') onPop = fn },
+    removeEventListener: () => {},
+  }
+  global.location = { href: 'https://example.test/' }
+  global.history = {
+    pushState(state) { entries.length = index + 1; entries.push({ state }); index += 1 },
+    back() {
+      backCalls += 1
+      scheduleTo(index - 1)
+    },
+    ...(withGo ? {
+      go(delta) {
+        goCalls += 1
+        scheduleTo(index + delta)
+      },
+    } : {}),
+  }
+  return {
+    depth: () => index,
+    pendingCount: () => pending.length,
+    backCalls: () => backCalls,
+    goCalls: () => goCalls,
+    flush() {
+      while (pending.length > 0) {
+        const state = pending.shift()
+        onPop && onPop({ state })
+      }
+    },
+  }
+}
+
+test('enterBaseLayer unwinds ephemeral modal before pushing SESSION_LAYER across all 3 timings', async (t) => {
+  // (a) enterBaseLayer runs before modal MutationObserver calls popLayer
+  {
+    const h = delayedHarness(t)
+    const { SESSION_LAYER, pushLayer, enterBaseLayer, popLayer, layerDepth, topLayerId } = await load()
+    const closed = []
+    pushLayer({ id: 'modal-1', ephemeral: true, close: () => closed.push('modal-1') })
+    enterBaseLayer({ id: SESSION_LAYER, close: () => closed.push(SESSION_LAYER) })
+    assert.equal(h.backCalls(), 1)
+    assert.equal(h.pendingCount(), 1)
+    popLayer('modal-1')
+    assert.equal(h.backCalls(), 1, 'duplicate popLayer during unwind must not call back() twice')
+    h.flush()
+    assert.deepEqual(closed, ['modal-1'])
+    assert.equal(topLayerId(), SESSION_LAYER)
+    assert.equal(layerDepth(), 1)
+    assert.equal(h.depth(), 1)
+    global.history.back()
+    h.flush()
+    assert.deepEqual(closed, ['modal-1', SESSION_LAYER])
+    assert.equal(layerDepth(), 0)
+    assert.equal(h.depth(), 0)
+  }
+
+  // (b) popLayer starts unwinding modal first; enterBaseLayer arrives before delayed popstate
+  {
+    const h = delayedHarness(t)
+    const { SESSION_LAYER, pushLayer, enterBaseLayer, popLayer, layerDepth, topLayerId } = await load()
+    const closed = []
+    pushLayer({ id: 'modal-1', ephemeral: true, close: () => closed.push('modal-1') })
+    popLayer('modal-1')
+    assert.equal(h.backCalls(), 1)
+    enterBaseLayer({ id: SESSION_LAYER, close: () => closed.push(SESSION_LAYER) })
+    assert.equal(h.backCalls(), 1, 'queued base layer reuses the in-flight modal unwind')
+    h.flush()
+    assert.deepEqual(closed, ['modal-1'])
+    assert.equal(topLayerId(), SESSION_LAYER)
+    assert.equal(layerDepth(), 1)
+    assert.equal(h.depth(), 1)
+    global.history.back()
+    h.flush()
+    assert.deepEqual(closed, ['modal-1', SESSION_LAYER])
+    assert.equal(layerDepth(), 0)
+    assert.equal(h.depth(), 0)
+  }
+
+  // (c) modal popstate settles before enterBaseLayer runs
+  {
+    const h = delayedHarness(t)
+    const { SESSION_LAYER, pushLayer, enterBaseLayer, popLayer, layerDepth, topLayerId } = await load()
+    const closed = []
+    pushLayer({ id: 'modal-1', ephemeral: true, close: () => closed.push('modal-1') })
+    popLayer('modal-1')
+    h.flush()
+    assert.equal(layerDepth(), 0)
+    enterBaseLayer({ id: SESSION_LAYER, close: () => closed.push(SESSION_LAYER) })
+    assert.equal(topLayerId(), SESSION_LAYER)
+    assert.equal(layerDepth(), 1)
+    assert.equal(h.depth(), 1)
+    global.history.back()
+    h.flush()
+    assert.deepEqual(closed, ['modal-1', SESSION_LAYER])
+    assert.equal(layerDepth(), 0)
+    assert.equal(h.depth(), 0)
+  }
+})
+
+test('popLayer(SESSION_LAYER) cancels a queued enterBaseLayer before delayed modal popstate arrives', async (t) => {
+  const h = delayedHarness(t)
+  const { SESSION_LAYER, pushLayer, enterBaseLayer, popLayer, hasLayer, layerDepth } = await load()
+  const closed = []
+  pushLayer({ id: 'modal-1', ephemeral: true, close: () => closed.push('modal-1') })
+  enterBaseLayer({ id: SESSION_LAYER, close: () => closed.push(SESSION_LAYER) })
+  popLayer(SESSION_LAYER)
+  h.flush()
+  assert.deepEqual(closed, ['modal-1'])
+  assert.equal(hasLayer(SESSION_LAYER), false)
+  assert.equal(layerDepth(), 0)
+  assert.equal(h.depth(), 0)
+})
+
+test('enterBaseLayer preserves non-ephemeral layers and handles synchronous fallback without history.go', async (t) => {
+  // Non-ephemeral layer underneath modal stays intact
+  {
+    const h = delayedHarness(t)
+    const { SESSION_LAYER, pushLayer, enterBaseLayer, layerDepth, topLayerId } = await load()
+    const closed = []
+    pushLayer({ id: 'pwa-install-sheet', close: () => closed.push('pwa-install-sheet') })
+    pushLayer({ id: 'modal-1', ephemeral: true, close: () => closed.push('modal-1') })
+    enterBaseLayer({ id: SESSION_LAYER, close: () => closed.push(SESSION_LAYER) })
+    h.flush()
+    assert.deepEqual(closed, ['modal-1'])
+    assert.equal(topLayerId(), SESSION_LAYER)
+    assert.equal(layerDepth(), 2)
+    assert.equal(h.depth(), 2)
+  }
+
+  // No history.go: stacked ephemeral modals unwind synchronously then push SESSION_LAYER
+  {
+    const h = delayedHarness(t, { withGo: false })
+    const { SESSION_LAYER, pushLayer, enterBaseLayer, layerDepth, topLayerId } = await load()
+    const closed = []
+    pushLayer({ id: 'modal-1', ephemeral: true, close: () => closed.push('modal-1') })
+    pushLayer({ id: 'modal-2', ephemeral: true, close: () => closed.push('modal-2') })
+    enterBaseLayer({ id: SESSION_LAYER, close: () => closed.push(SESSION_LAYER) })
+    assert.deepEqual(closed, ['modal-2', 'modal-1'])
+    assert.equal(topLayerId(), SESSION_LAYER)
+    assert.equal(layerDepth(), 1)
+    assert.equal(h.depth(), 3, 'without history.go the fallback cannot rewind the two modal entries before pushing')
+  }
+
+  // No ephemeral layer and nothing unwinding: pushes synchronously without deferring
+  {
+    const h = delayedHarness(t)
+    const { SESSION_LAYER, pushLayer, enterBaseLayer, layerDepth, topLayerId } = await load()
+    pushLayer({ id: 'pwa-install-sheet', close: () => {} })
+    enterBaseLayer({ id: SESSION_LAYER, close: () => {} })
+    assert.equal(topLayerId(), SESSION_LAYER)
+    assert.equal(layerDepth(), 2)
+    assert.equal(h.depth(), 2)
+  }
+})

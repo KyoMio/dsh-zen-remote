@@ -39,6 +39,8 @@ export interface HistoryLayer {
    * unwinds to the browser's history depth and calls `close()`.
    */
   isBusy?: () => boolean
+  /** Marks transient modal overlays that `enterBaseLayer` must unwind before pushing. */
+  ephemeral?: boolean
 }
 
 export type PopTopLayerResult = 'popped' | 'blocked' | 'empty'
@@ -48,6 +50,7 @@ interface NavState { dshNav: number }
 let stack: HistoryLayer[] = []
 let wired = false
 let pendingTargetDepth: number | null = null
+let pendingBaseLayer: HistoryLayer | null = null
 
 function depthOf(state: unknown): number {
   if (typeof state !== 'object' || state === null) return 0
@@ -76,6 +79,21 @@ function onPopState(event: PopStateEvent): void {
   if (pendingTargetDepth !== null && (target <= pendingTargetDepth || stack.length <= pendingTargetDepth)) {
     pendingTargetDepth = null
   }
+  if (pendingBaseLayer !== null && pendingTargetDepth === null) {
+    const ephLayer = stack.find((entry) => entry.ephemeral === true)
+    if (ephLayer !== undefined) {
+      unwindFromLayer(ephLayer.id)
+    }
+    if (
+      pendingBaseLayer !== null
+      && pendingTargetDepth === null
+      && !stack.some((entry) => entry.ephemeral === true)
+    ) {
+      const next = pendingBaseLayer
+      pendingBaseLayer = null
+      pushLayer(next)
+    }
+  }
 }
 
 function wire(): void {
@@ -89,14 +107,46 @@ export function pushLayer(layer: HistoryLayer): void {
   const existing = stack.findIndex((entry) => entry.id === layer.id)
   if (existing >= 0) {
     stack[existing] = layer
+    if (pendingTargetDepth === null) pendingBaseLayer = null
     return
   }
+  if (pendingTargetDepth === null) pendingBaseLayer = null
   stack.push(layer)
   pendingTargetDepth = null
   history.pushState({ dshNav: stack.length } satisfies NavState, '', location.href)
 }
 
+export function enterBaseLayer(layer: HistoryLayer): void {
+  wire()
+  const existing = stack.findIndex((entry) => entry.id === layer.id)
+  if (existing >= 0 && existing < effectiveDepth()) {
+    stack[existing] = layer
+    pendingBaseLayer = null
+    return
+  }
+  const ephIdx = stack.findIndex((entry) => entry.ephemeral === true)
+  if (ephIdx < 0 && pendingTargetDepth === null) {
+    pendingBaseLayer = null
+    pushLayer(layer)
+    return
+  }
+  pendingBaseLayer = layer
+  const ephLayer = ephIdx >= 0 ? stack[ephIdx] : undefined
+  if (pendingTargetDepth === null && ephLayer !== undefined) {
+    unwindFromLayer(ephLayer.id)
+  }
+  if (
+    pendingBaseLayer === layer
+    && pendingTargetDepth === null
+    && !stack.some((entry) => entry.ephemeral === true)
+  ) {
+    pendingBaseLayer = null
+    pushLayer(layer)
+  }
+}
+
 export function popLayer(id: string): void {
+  if (pendingBaseLayer?.id === id) pendingBaseLayer = null
   const index = stack.findIndex((entry) => entry.id === id)
   if (index < 0) return
   const currentEffective = effectiveDepth()
@@ -127,6 +177,7 @@ export function popLayer(id: string): void {
  * `history.go` fall back to closing the layers top-down synchronously.
  */
 export function unwindFromLayer(id: string): void {
+  if (pendingBaseLayer?.id === id) pendingBaseLayer = null
   const index = stack.findIndex((entry) => entry.id === id)
   if (index < 0) return
   const currentEffective = effectiveDepth()
@@ -195,4 +246,5 @@ export function resetLayers(): void {
   stack = []
   wired = false
   pendingTargetDepth = null
+  pendingBaseLayer = null
 }

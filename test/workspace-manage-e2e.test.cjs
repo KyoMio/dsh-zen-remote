@@ -946,10 +946,35 @@ test('E2 + A1 + A5: 3-node Host A <-> Peer B <-> Peer C non-cascading, confused 
   storeB.share('sB-local')
   const rawGatewayB = {
     operatorPeer: () => hostB.gateway.operatorPeer(),
-    invoke: (...args) => hostB.gateway.invoke(...args),
-    stream: (...args) => hostB.gateway.stream(...args),
+    invoke: async ({ namespace, method, args, signal, peer }) => {
+      const res = await rawGatewayB.dispatchRpc(`${namespace}/${method}`, { args }, signal, peer)
+      if (res && typeof res === 'object' && 'ok' in res) {
+        if (!res.ok) {
+          const err = new Error(res.error?.message ?? `rpc failed: ${namespace}/${method}`)
+          if (res.error?.code) err.code = res.error.code
+          throw err
+        }
+        return res.value
+      }
+      return res
+    },
+    stream: ({ namespace, method, args, uplink, peer, signal, uplinkWindow }) =>
+      rawGatewayB.openWireStream(`${namespace}/${method}`, { args }, uplink, peer, signal, undefined, uplinkWindow),
     openWireStream: (...args) => hostB.gateway.wireStream.open(...args),
-    dispatchRpc: (...args) => hostB.gateway.dispatchRpc(...args),
+    dispatchRpc: async (endpoint, payload, signal, peer) => {
+      if (endpoint === 'session/list') {
+        return hostB.gateway.dispatchRpc(endpoint, payload, signal, peer)
+      }
+      const slash = endpoint.indexOf('/')
+      if (slash > 0) {
+        const namespace = endpoint.slice(0, slash)
+        const method = endpoint.slice(slash + 1)
+        const args = payload && typeof payload === 'object' && 'args' in payload ? payload.args : payload
+        const value = await hostB.gateway.invoke({ namespace, method, args, signal, peer })
+        return { ok: true, value }
+      }
+      return hostB.gateway.dispatchRpc(endpoint, payload, signal, peer)
+    },
   }
   rawGatewayB.wireStream = {
     open: (...args) => rawGatewayB.openWireStream(...args),
@@ -1048,6 +1073,25 @@ test('E2 + A1 + A5: 3-node Host A <-> Peer B <-> Peer C non-cascading, confused 
 
   await waitFor(() => wsFramesB.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === virtWsIdA), { label: 'Peer B sees Host A workspace' })
 
+  const ctrlFrames = []
+  const ctrlAc = new AbortController()
+  const ctrlStream = (await rawGatewayB.stream({
+    namespace: 'workspace',
+    method: 'follow',
+    args: {},
+    signal: ctrlAc.signal,
+  }))[Symbol.asyncIterator]()
+  drainStream(ctrlStream, ctrlFrames)
+  try {
+    await waitFor(
+      () => ctrlFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === virtWsIdA),
+      { label: 'control: unwrapped rawGatewayB.stream traverses installIntercept and exposes Host A virtual workspace' },
+    )
+  } finally {
+    ctrlAc.abort()
+    await ctrlStream.return?.()
+  }
+
   const wsAFollow = await rawGatewayB.openWireStream('session/follow', { args: { request: { address: { kind: 'session', sessionId: toVirtual(SRV_A, rawSessIdA) } } } })
   const wsAFollowIter = wsAFollow[Symbol.asyncIterator]()
   await wsAFollowIter.next()
@@ -1145,6 +1189,19 @@ test('E2 + A1 + A5: 3-node Host A <-> Peer B <-> Peer C non-cascading, confused 
 
   await waitFor(() => wsFramesB.some((f) => f.type === 'remove' && f.workspaceId === virtWsIdA), { label: 'Peer B workspace remove' })
   await waitFor(() => evFramesB.some((f) => f.event === 'api-session/removed' && f.args?.[0] === toVirtual(SRV_A, rawSessIdA)), { label: 'Peer B session remove event' })
+  await hostB.gateway.invoke({
+    namespace: 'workspace',
+    method: 'rename',
+    args: { request: { workspaceId: 'wsB-local', title: 'Peer B Post-Delete Sync' } },
+  })
+  await waitFor(
+    () => cWsFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === 'wsB-local' && f.workspace?.title === 'Peer B Post-Delete Sync'),
+    { label: 'Peer C live stream receives Peer B post-delete sync rename' },
+  )
+  assert.equal(
+    cWsFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === 'wsB-local' && f.workspace?.title === 'Peer B Local Updated'),
+    true,
+  )
   await flushAsync(10)
   for (const frame of cWsFrames) {
     const serialized = JSON.stringify(frame)

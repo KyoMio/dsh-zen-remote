@@ -20,7 +20,7 @@ import {
 import { NS } from './locales.ts'
 import { isPwaAuthLost, markPwaAuthLost } from './pwa-auth-lost.ts'
 import { GO_HOME_EVENT, OPEN_SESSION_VIEW_EVENT, readSavedWorkspaceTitle, writeSavedWorkspaceTitle } from './nav-store.ts'
-import { SESSION_LAYER, hasLayer, popLayer, pushLayer } from './history-nav.ts'
+import { SESSION_LAYER, enterBaseLayer, hasLayer, popLayer, pushLayer } from './history-nav.ts'
 import { isVirtual } from '../virtual-id.ts'
 
 const PWA_INSTALL_LAYER = 'pwa-install-sheet'
@@ -998,15 +998,16 @@ export function MobileHome({
       if (!phone || !isPhoneViewport() || isPwaAuthLost()) return
       setSheet(null)
       actions.show('session')
-      if (!hasLayer(SESSION_LAYER)) {
-        pushLayer({ id: SESSION_LAYER, close: () => actions.show('home') })
-      }
+      enterBaseLayer({ id: SESSION_LAYER, close: () => actions.show('home') })
     }
     const pendingSessionId = isPhoneViewport() && !isPwaAuthLost() ? consumePendingNotificationSession() : null
     if (pendingSessionId !== null) showSessionView()
     const onGoHome = (): void => {
       if (hasLayer(SESSION_LAYER)) popLayer(SESSION_LAYER)
-      else actions.show('home')
+      else {
+        popLayer(SESSION_LAYER)
+        actions.show('home')
+      }
     }
     const onNotificationClick = (event: Event): void => {
       if (!phone || !isPhoneViewport() || isPwaAuthLost()) return

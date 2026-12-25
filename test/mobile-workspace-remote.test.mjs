@@ -2478,6 +2478,278 @@ test('MF-1: phone remote session opener switches MobileHome to session view and 
   }
 })
 
+test('R2-01 (MF-1): real installModalBack + history-nav + MobileHome + createRemoteSessionOpener coordinate delayed modal unwind across all 3 timings', async () => {
+  const prevMutationObserver = Object.getOwnPropertyDescriptor(globalThis, 'MutationObserver')
+  const prevKeyboardEvent = Object.getOwnPropertyDescriptor(globalThis, 'KeyboardEvent')
+  const observers = []
+  class FakeMutationObserver {
+    constructor(cb) { this.cb = cb }
+    observe() { observers.push(this) }
+    disconnect() {
+      const idx = observers.indexOf(this)
+      if (idx >= 0) observers.splice(idx, 1)
+    }
+  }
+  const flushMutations = () => {
+    for (const obs of [...observers]) obs.cb()
+  }
+  Object.defineProperty(globalThis, 'MutationObserver', { value: FakeMutationObserver, configurable: true, writable: true })
+  if (prevKeyboardEvent === undefined) {
+    Object.defineProperty(globalThis, 'KeyboardEvent', {
+      value: class FakeKeyboardEvent extends Event {
+        constructor(type, init = {}) {
+          super(type, init)
+          this.key = init.key
+        }
+      },
+      configurable: true,
+      writable: true,
+    })
+  }
+
+  try {
+    for (const timing of ['sync-before-observer', 'microtask-before-popstate', 'after-popstate']) {
+      observers.length = 0
+      const listeners = new Set()
+      const byId = {}
+      const notify = () => {
+        for (const listener of [...listeners]) listener()
+      }
+      const opened = []
+      const uiWorkspace = {
+        openSession(id) { opened.push(id) },
+        startSession() {},
+        archiveSession: async () => {},
+      }
+      const sessionsService = {
+        list: {
+          getSnapshot: () => ({ byId }),
+          subscribe(fn) {
+            listeners.add(fn)
+            return () => listeners.delete(fn)
+          },
+        },
+      }
+      const modals = new Set()
+      const { windowStub, documentStub } = makeBrowserGlobals({ phone: true })
+      documentStub.querySelectorAll = (sel) => (
+        sel.includes('[aria-modal="true"]') ? [...modals].filter((el) => el.isConnected) : []
+      )
+      const entries = [{ state: null }]
+      let index = 0
+      const pendingPops = []
+      let backCalls = 0
+      const scheduleTo = (nextIndex) => {
+        const clamped = Math.max(0, Math.min(entries.length - 1, nextIndex))
+        if (clamped === index) return
+        index = clamped
+        pendingPops.push(entries[index].state)
+      }
+      const delayedHistory = {
+        pushState(state) {
+          entries.length = index + 1
+          entries.push({ state })
+          index += 1
+        },
+        replaceState(state) {
+          entries[index] = { state }
+        },
+        back() {
+          backCalls += 1
+          scheduleTo(index - 1)
+        },
+        go(delta) {
+          scheduleTo(index + delta)
+        },
+        depth: () => index,
+        pendingCount: () => pendingPops.length,
+        backCalls: () => backCalls,
+        flushPopStates() {
+          while (pendingPops.length > 0) {
+            const state = pendingPops.shift()
+            windowStub.dispatchEvent({ type: 'popstate', state })
+          }
+        },
+      }
+      windowStub.location = {
+        origin: 'https://example.test',
+        href: 'https://example.test/',
+        pathname: '/',
+        search: '',
+        hash: '',
+      }
+      windowStub.history = delayedHistory
+      windowStub.__DSH_PWA__ = { standalone: true }
+      const baseMatchMedia = windowStub.matchMedia.bind(windowStub)
+      windowStub.matchMedia = (query) => (
+        query.includes('display-mode: standalone')
+          ? { media: query, matches: true, addEventListener() {}, removeEventListener() {} }
+          : baseMatchMedia(query)
+      )
+
+      const prevDocument = globalThis.document
+      const prevLocalStorage = globalThis.localStorage
+      const prevFetch = globalThis.fetch
+      const prevHistory = globalThis.history
+      const prevLocation = globalThis.location
+      const { storage } = makeStorage({})
+      Object.defineProperty(globalThis, 'document', { value: documentStub, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true, writable: true })
+      globalThis.fetch = async () => ({ ok: false })
+      Object.defineProperty(globalThis, 'location', { value: windowStub.location, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'history', { value: delayedHistory, configurable: true, writable: true })
+
+      const runtime = createHookRuntime()
+      const mods = loadClientModules({
+        index: './client/index.js',
+        home: './client/MobileHome.js',
+        historyNav: './client/history-nav.js',
+      }, {
+        react: runtime.react,
+        'react/jsx-runtime': makeJsxRuntime(),
+        '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
+      }, windowStub)
+
+      const effects = []
+      const slotConfigs = []
+      const ctx = {
+        effect(producer, label) { effects.push({ label, producer }); return () => {} },
+        inject() { return () => {} },
+        locale: { register() { return () => {} } },
+        slots: {
+          inject(name, factory) {
+            if (name === 'shell.overlay' && typeof factory === 'function') factory()
+            return () => {}
+          },
+          register(config) {
+            slotConfigs.push(config)
+            return () => {}
+          },
+        },
+        get(name) {
+          if (name === 'uiWorkspace') return uiWorkspace
+          if (name === 'sessions') return sessionsService
+          return undefined
+        },
+        sessions: { binding: () => undefined, fork: async () => {} },
+        workspaces: { archiveSession: async () => {}, items: [] },
+        sessionLogDownload: { download() {} },
+        layout: { toggleSidebar() {}, selectPanel() {} },
+      }
+      const storeState = { view: 'home', workspace: 'all' }
+      const actions = {
+        filter(value) { storeState.workspace = value },
+        show(value) { storeState.view = value },
+      }
+      const homeProps = {
+        useStore: (sel) => sel(storeState),
+        useSessions: (sel) => sel({ ids: [], byId: {}, phase: 'ready' }),
+        useWorkspaces: (sel) => sel({ items: [WS_ITEM('local-1', 'Local')], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null }),
+        useSessionPendingInteraction: (sel) => sel(new Map()),
+        useConnectionState: (sel) => sel('connected'),
+        actions,
+        openSession() {},
+        startSession() {},
+        downloadSessionLog() {},
+        archiveSession: async () => {},
+        t: (key) => en[key] ?? key,
+      }
+
+      try {
+        mods.index.apply(ctx)
+        const modalBackEffect = effects.find((e) => e.label === 'dsh-zen-remote: modal back gesture')
+        assert.ok(modalBackEffect, 'installModalBack effect registered')
+        const disposeModalBack = modalBackEffect.producer()
+        const routingEffect = effects.find((e) => e.label === 'dsh-mobile-nav: notification click session routing')
+        assert.ok(routingEffect, 'routing effect registered')
+        routingEffect.producer()
+        runtime.render(mods.home.MobileHome, homeProps)
+
+        const modalSlot = slotConfigs.find((cfg) => cfg.id === 'zr-remote-workspace-modals')
+        assert.ok(modalSlot, 'zr-remote-workspace-modals slot registered')
+        const openRemoteSession = modalSlot.inject().openSession
+        const newId = `zr~116c6717~session-${timing}`
+
+        // Mount RemoteWorkspaceModals [aria-modal="true"] and verify installModalBack stacks it.
+        const modalEl = {
+          isConnected: true,
+          getAttribute: () => null,
+          dispatchEvent: () => true,
+        }
+        modals.add(modalEl)
+        flushMutations()
+        assert.equal(delayedHistory.depth(), 1, `${timing}: modal pushes depth 1`)
+        assert.equal(mods.historyNav.layerDepth(), 1, `${timing}: modal layer stacked`)
+        assert.match(mods.historyNav.topLayerId(), /^modal-/)
+
+        const closeModal = () => {
+          modalEl.isConnected = false
+          modals.delete(modalEl)
+        }
+
+        if (timing === 'sync-before-observer') {
+          byId[newId] = { sessionId: newId }
+          closeModal()
+          openRemoteSession(newId)
+          flushMutations()
+          assert.equal(delayedHistory.backCalls(), 1, `${timing}: modal unwind fires back() once`)
+          delayedHistory.flushPopStates()
+        } else if (timing === 'microtask-before-popstate') {
+          closeModal()
+          openRemoteSession(newId)
+          flushMutations()
+          assert.equal(delayedHistory.pendingCount(), 1, `${timing}: modal unwind awaiting delayed popstate`)
+          byId[newId] = { sessionId: newId }
+          notify()
+          await Promise.resolve()
+          assert.equal(delayedHistory.backCalls(), 1, `${timing}: queued SESSION_LAYER reuses in-flight unwind`)
+          delayedHistory.flushPopStates()
+        } else {
+          closeModal()
+          openRemoteSession(newId)
+          flushMutations()
+          delayedHistory.flushPopStates()
+          assert.equal(delayedHistory.depth(), 0, `${timing}: modal fully settled before session arrives`)
+          byId[newId] = { sessionId: newId }
+          notify()
+          await Promise.resolve()
+        }
+
+        assert.deepEqual(opened, [newId], `${timing}: uiWorkspace.openSession called once`)
+        assert.equal(storeState.view, 'session', `${timing}: final view is session`)
+        assert.equal(delayedHistory.depth(), 1, `${timing}: final history depth is 1`)
+        assert.equal(mods.historyNav.layerDepth(), 1, `${timing}: final layer depth is 1`)
+        assert.equal(mods.historyNav.topLayerId(), 'session', `${timing}: SESSION_LAYER on top`)
+
+        delayedHistory.back()
+        delayedHistory.flushPopStates()
+        assert.equal(storeState.view, 'home', `${timing}: single system back returns to home`)
+        assert.equal(delayedHistory.depth(), 0, `${timing}: single system back unwinds to depth 0`)
+        assert.equal(mods.historyNav.layerDepth(), 0, `${timing}: single system back clears layer stack`)
+        disposeModalBack?.()
+      } finally {
+        mods.historyNav.resetLayers()
+        runtime.cleanup()
+        if (prevDocument === undefined) delete globalThis.document
+        else Object.defineProperty(globalThis, 'document', { value: prevDocument, configurable: true, writable: true })
+        if (prevLocalStorage === undefined) delete globalThis.localStorage
+        else Object.defineProperty(globalThis, 'localStorage', { value: prevLocalStorage, configurable: true, writable: true })
+        if (prevFetch === undefined) delete globalThis.fetch
+        else globalThis.fetch = prevFetch
+        if (prevHistory === undefined) delete globalThis.history
+        else Object.defineProperty(globalThis, 'history', { value: prevHistory, configurable: true, writable: true })
+        if (prevLocation === undefined) delete globalThis.location
+        else Object.defineProperty(globalThis, 'location', { value: prevLocation, configurable: true, writable: true })
+      }
+    }
+  } finally {
+    if (prevMutationObserver === undefined) delete globalThis.MutationObserver
+    else Object.defineProperty(globalThis, 'MutationObserver', prevMutationObserver)
+    if (prevKeyboardEvent === undefined) delete globalThis.KeyboardEvent
+    else Object.defineProperty(globalThis, 'KeyboardEvent', prevKeyboardEvent)
+  }
+})
+
 test('MF-2: MobileHome filter sheet includes pinned blank remote workspace while keeping unpinned blank remote workspace hidden', async () => {
   const pinnedId = `zr~${SERVER_IDS.online}~ws-pinned`
   const unpinnedId = `zr~${SERVER_IDS.online}~ws-unpinned`
