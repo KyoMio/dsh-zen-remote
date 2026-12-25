@@ -14,6 +14,7 @@ import { LAYOUT_CSS } from '../src/client/styles/layout.css.ts'
 import { MISC_CSS } from '../src/client/styles/misc.css.ts'
 import { MOBILE_CSS } from '../src/client/styles/index.ts'
 import { WORKSPACE_DIALOGS_CSS } from '../src/client/styles/workspace-dialogs.css.ts'
+import { WORKSPACE_MANAGE_CSS } from '../src/client/styles/workspace-manage.css.ts'
 import { SETTINGS_CSS } from '../src/client/settings/settings-css.ts'
 import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
 import { en, zh } from '../src/client/locales.ts'
@@ -1541,4 +1542,87 @@ test('MF-07 & MF-08: workspace-dialogs touch targets and ws-create-btn WCAG 2.2 
   }
   assert.ok(contrast(A11Y_LIGHT_COLORS.accent, '#ffffff') >= 4.5, 'light accent contrast on #ffffff must be >= 4.5:1')
   assert.ok(contrast(A11Y_DARK_COLORS.accent, '#181b20') >= 4.5, 'dark accent contrast on #181b20 must be >= 4.5:1')
+})
+
+test('workspace-manage mobile CSS binds visual viewport/safe-area, 16px inputs, and stacked folder rows without altering desktop base rules', () => {
+  const clean = stripCssComments(WORKSPACE_MANAGE_CSS)
+  const phoneStart = clean.indexOf('@media (max-width: 767px)')
+  const landscapeStart = clean.indexOf('@media (max-width: 1023px) and (max-height: 480px) and (orientation: landscape)')
+  const forcedStart = clean.indexOf('@media (forced-colors: active)')
+  assert.ok(phoneStart > 0 && landscapeStart > phoneStart && forcedStart > landscapeStart)
+
+  const desktopBase = clean.slice(0, phoneStart)
+  const phoneBlock = clean.slice(phoneStart, landscapeStart)
+  const landscapeBlock = clean.slice(landscapeStart, forcedStart)
+
+  // Desktop base rules stay untouched (no mobile visual-viewport vars or vertical folder stacking).
+  assert.doesNotMatch(desktopBase, /--mnav-vvh|--mnav-vvt|--mnav-sat|--mnav-sab/)
+  const baseFolderRow = ruleBody(desktopBase, '[data-zen-remote="ws-manage-modal"] .zr-ws-folderRow', 'desktop folderRow')
+  assert.doesNotMatch(baseFolderRow, /flex-direction:\s*column/)
+
+  // Phone (<768px): visual viewport + safe-area insets on backdrops and modals.
+  const phoneBackdrop = ruleBody(
+    phoneBlock,
+    '[data-zen-remote="ws-manage-backdrop"],\n  [data-zen-remote="compact-dir-browser-backdrop"]',
+    'phone ws-manage backdrop',
+  )
+  assert.match(phoneBackdrop, /padding-top:\s*calc\(12px \+ var\(--mnav-sat, 0px\) \+ var\(--mnav-vvt, 0px\)\);/)
+  assert.match(phoneBackdrop, /padding-bottom:\s*calc\(12px \+ var\(--mnav-sab, 0px\) \+ max\(0px, calc\(100dvh - var\(--mnav-vvt, 0px\) - var\(--mnav-vvh, 100dvh\)\)\)\);/)
+
+  const phoneModal = ruleBody(
+    phoneBlock,
+    '[data-zen-remote="ws-manage-modal"],\n  [data-zen-remote="compact-dir-browser"]',
+    'phone ws-manage modal',
+  )
+  assert.match(phoneModal, /max-height:\s*min\(680px,\s*calc\(var\(--mnav-vvh, 100dvh\) - 24px - var\(--mnav-sat, 0px\) - var\(--mnav-sab, 0px\)\)\);/)
+  assert.match(phoneModal, /overflow-y:\s*auto;/)
+  const phoneDir = /\}\s*\[data-zen-remote="compact-dir-browser"\]\s*\{([^}]*)\}/.exec(phoneBlock)
+  assert.ok(phoneDir, 'phone compact-dir-browser height rule missing')
+  assert.match(phoneDir[1], /height:\s*min\(560px,\s*calc\(var\(--mnav-vvh, 100dvh\) - 24px - var\(--mnav-sat, 0px\) - var\(--mnav-sab, 0px\)\)\);/)
+  const phoneDirBody = ruleBody(phoneBlock, '[data-zen-remote="compact-dir-browser"] .zr-dir-body', 'phone dir body')
+  assert.match(phoneDirBody, /min-height:\s*72px;/)
+
+  // Phone (<768px): 16px font-size on inputs/selects to prevent iOS auto-zoom.
+  const phoneInputs = ruleBody(
+    phoneBlock,
+    '[data-zen-remote="ws-manage-modal"] .zr-ws-input,\n  [data-zen-remote="ws-manage-modal"] .zr-ws-select,\n  [data-zen-remote="compact-dir-browser"] .zr-dir-input',
+    'phone 16px inputs',
+  )
+  assert.match(phoneInputs, /min-height:\s*44px;/)
+  assert.match(phoneInputs, /font-size:\s*16px;/)
+
+  // Phone (<768px): vertical folder row stacking with right-aligned wrapping actions.
+  const phoneFolderRow = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-folderRow', 'phone folderRow')
+  assert.match(phoneFolderRow, /flex-direction:\s*column;/)
+  assert.match(phoneFolderRow, /align-items:\s*stretch;/)
+  const phoneFolderMeta = ruleBody(
+    phoneBlock,
+    '[data-zen-remote="ws-manage-modal"] .zr-ws-folderMeta,\n  [data-zen-remote="ws-manage-modal"] .zr-ws-folderPath',
+    'phone folderMeta/folderPath',
+  )
+  assert.match(phoneFolderMeta, /width:\s*100%;/)
+  const phoneFolderActions = ruleBody(phoneBlock, '[data-zen-remote="ws-manage-modal"] .zr-ws-folderActions', 'phone folderActions')
+  assert.match(phoneFolderActions, /justify-content:\s*flex-end;/)
+  assert.match(phoneFolderActions, /flex-wrap:\s*wrap;/)
+
+  // Short landscape (<=1023px): visual viewport + safe-area compact sizing, overflow fallback, and 16px/44px inputs.
+  assert.match(landscapeBlock, /var\(--mnav-sat, 0px\)/)
+  assert.match(landscapeBlock, /var\(--mnav-sab, 0px\)/)
+  assert.match(landscapeBlock, /var\(--mnav-vvt, 0px\)/)
+  assert.match(landscapeBlock, /var\(--mnav-vvh, 100dvh\)/)
+  const landscapeModal = ruleBody(
+    landscapeBlock,
+    '[data-zen-remote="ws-manage-modal"],\n  [data-zen-remote="compact-dir-browser"]',
+    'landscape ws-manage modal',
+  )
+  assert.match(landscapeModal, /overflow-y:\s*auto;/)
+  const landscapeDirBody = ruleBody(landscapeBlock, '[data-zen-remote="compact-dir-browser"] .zr-dir-body', 'landscape dir body')
+  assert.match(landscapeDirBody, /min-height:\s*72px;/)
+  const landscapeInputs = ruleBody(
+    landscapeBlock,
+    '[data-zen-remote="ws-manage-modal"] .zr-ws-input,\n  [data-zen-remote="ws-manage-modal"] .zr-ws-select,\n  [data-zen-remote="compact-dir-browser"] .zr-dir-input',
+    'landscape 16px inputs',
+  )
+  assert.match(landscapeInputs, /min-height:\s*44px;/)
+  assert.match(landscapeInputs, /font-size:\s*16px;/)
 })

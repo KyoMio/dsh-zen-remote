@@ -458,6 +458,7 @@ function loadMobileHomeModule(runtime, jsxRuntime, windowStub) {
     home: './client/MobileHome.js',
     chips: './client/MobileHomeChips.js',
     nav: './client/nav-store.js',
+    history: './client/history-nav.js',
     cache: './client/session-list-cache.js',
     vis: './client-data/remote-workspace-visibility.js',
     status: './client-data/remote-status.js',
@@ -602,13 +603,40 @@ function renderHarness(input) {
   Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true, writable: true })
   globalThis.fetch = fetchStub
   Object.defineProperty(globalThis, 'location', { value: { href: 'https://example.test/' }, configurable: true, writable: true })
-  Object.defineProperty(globalThis, 'history', {
-    value: {
-      pushed: [],
-      pushState(state, _title, url) { this.pushed.push({ state, url }) },
-      replaceState(state, _title, url) { this.replaced = { state, url } },
-      back() {},
+  const historyEntries = [{ state: null }]
+  let historyIndex = 0
+  const pendingPopstates = []
+  const deliverPopstate = (state) => {
+    windowStub.dispatchEvent({ type: 'popstate', state })
+  }
+  const navigateHistory = (nextIndex) => {
+    const clamped = Math.max(0, Math.min(historyEntries.length - 1, nextIndex))
+    if (clamped === historyIndex) return
+    historyIndex = clamped
+    const state = historyEntries[historyIndex].state
+    if (input.delayedHistory) pendingPopstates.push(state)
+    else deliverPopstate(state)
+  }
+  const flushPopstate = () => {
+    while (pendingPopstates.length > 0) deliverPopstate(pendingPopstates.shift())
+  }
+  const historyStub = {
+    pushed: [],
+    pushState(state, _title, url) {
+      this.pushed.push({ state, url })
+      historyEntries.length = historyIndex + 1
+      historyEntries.push({ state })
+      historyIndex += 1
     },
+    replaceState(state, _title, url) {
+      this.replaced = { state, url }
+      historyEntries[historyIndex] = { state }
+    },
+    back() { navigateHistory(historyIndex - 1) },
+    go(delta) { navigateHistory(historyIndex + delta) },
+  }
+  Object.defineProperty(globalThis, 'history', {
+    value: historyStub,
     configurable: true,
     writable: true,
   })
@@ -696,10 +724,12 @@ function renderHarness(input) {
     if (prevLocation === undefined) delete globalThis.location
     else Object.defineProperty(globalThis, 'location', { value: prevLocation, configurable: true, writable: true })
   }
+  const unmount = () => runtime.cleanup()
   return {
-    render, renderChips, cleanup, fetched, actions, data, started, windowStub, home,
+    render, renderChips, unmount, cleanup, fetched, actions, data, started, windowStub, home,
     workspacesSnapshot, sessionsSnapshot, advanceTime, storeState, connRef,
-    storage, chips: mods.chips, nav: mods.nav, cache: mods.cache, vis: mods.vis, status: mods.status,
+    storage, chips: mods.chips, nav: mods.nav, historyNav: mods.history, cache: mods.cache, vis: mods.vis, status: mods.status,
+    historyStub, flushPopstate, historyIndex: () => historyIndex,
   }
 }
 
@@ -2984,6 +3014,112 @@ test('MF-1 & MF-2: MobileHome filter sheet stays fresh on overlapping newer snap
     const recoveredTree = harness.render()
     assert.equal(findAll(recoveredTree, byMobileNav('ws-create-btn')).length, 1, 'create button recovers after healthy poll')
     assert.equal(findAll(recoveredTree, byMobileNav('ws-row-manage')).length, 2, 'row manage buttons recover after healthy poll')
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome registers HOME_SHEET_LAYER on history-nav, closes sheet on popstate, and avoids race when opening workspace manage', () => {
+  const harness = renderHarness({
+    phone: true,
+    delayedHistory: true,
+    workspaces: [WS_ITEM('local-1', 'Local Alpha')],
+  })
+  try {
+    const dispatched = []
+    const onOpen = (ev) => dispatched.push(ev.detail)
+    harness.windowStub.addEventListener('dsh-zen-remote:workspace-manage-open', onOpen)
+
+    const initial = harness.render()
+    assert.equal(harness.historyStub.pushed.length, 0)
+    assert.equal(harness.storeState.view, 'home')
+
+    // 1. Opening home-sheet pushes HOME_SHEET_LAYER; Android system back closes only the sheet.
+    findOne(initial, byMobileNav('ws-switch')).props.onClick()
+    const opened = harness.render()
+    assert.equal(findAll(opened, byMobileNav('home-sheet')).length, 1)
+    assert.equal(harness.historyStub.pushed.length, 1)
+    assert.equal(harness.historyIndex(), 1)
+
+    harness.historyStub.back()
+    harness.flushPopstate()
+    const afterBack = harness.render()
+    assert.equal(findAll(afterBack, byMobileNav('home-sheet')).length, 0, 'popstate closes home-sheet')
+    assert.equal(harness.storeState.view, 'home', 'closing home-sheet stays on home view')
+    assert.equal(harness.historyIndex(), 0)
+
+    // 2. Clicking "New workspace" inside home-sheet unwinds HOME_SHEET_LAYER first before dispatching open event.
+    findOne(afterBack, byMobileNav('ws-switch')).props.onClick()
+    const reopened = harness.render()
+    assert.equal(harness.historyIndex(), 1)
+
+    findOne(reopened, byMobileNav('ws-create-btn')).props.onClick()
+    assert.deepEqual(dispatched, [], 'workspace-manage-open must wait until home-sheet popstate unwinds')
+    harness.flushPopstate()
+    assert.deepEqual(dispatched, [{ mode: 'create', target: 'local' }], 'workspace-manage-open fires once home-sheet layer unwinds')
+    const afterCreate = harness.render()
+    assert.equal(findAll(afterCreate, byMobileNav('home-sheet')).length, 0)
+    assert.equal(harness.historyIndex(), 0)
+
+    // 3. Clicking row manage inside home-sheet also waits for home-sheet popstate before dispatching.
+    findOne(afterCreate, byMobileNav('ws-switch')).props.onClick()
+    const reopenedForEdit = harness.render()
+    findOne(reopenedForEdit, byMobileNav('ws-row-manage')).props.onClick()
+    assert.equal(dispatched.length, 1, 'edit dispatch must wait for home-sheet popstate')
+    harness.flushPopstate()
+    assert.equal(dispatched.length, 2)
+    assert.deepEqual(dispatched[1], { mode: 'edit', target: 'local', workspaceId: 'local-1' })
+
+    harness.windowStub.removeEventListener('dsh-zen-remote:workspace-manage-open', onOpen)
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MobileHome unmount while home-sheet is open pops HOME_SHEET_LAYER and remount starts clean', () => {
+  const harness = renderHarness({
+    phone: true,
+    delayedHistory: true,
+    workspaces: [WS_ITEM('local-1', 'Local Alpha')],
+  })
+  try {
+    const dispatched = []
+    const onOpen = (ev) => dispatched.push(ev.detail)
+    harness.windowStub.addEventListener('dsh-zen-remote:workspace-manage-open', onOpen)
+
+    const initial = harness.render()
+    findOne(initial, byMobileNav('ws-switch')).props.onClick()
+    const opened = harness.render()
+    assert.equal(findAll(opened, byMobileNav('home-sheet')).length, 1)
+    assert.equal(harness.historyNav.hasLayer('home-sheet'), true)
+    assert.equal(harness.historyNav.layerDepth(), 1)
+    assert.equal(harness.historyIndex(), 1)
+
+    // Unmount while home-sheet is open: clears pending callback and pops HOME_SHEET_LAYER.
+    harness.unmount()
+    harness.flushPopstate()
+    assert.equal(harness.historyNav.hasLayer('home-sheet'), false, 'unmount releases HOME_SHEET_LAYER')
+    assert.equal(harness.historyNav.layerDepth(), 0, 'unmount leaves no dangling history depth')
+    assert.equal(harness.historyIndex(), 0)
+    assert.deepEqual(dispatched, [])
+
+    // Remount starts cleanly with sheet closed, and opening/closing sheet works normally.
+    const remounted = harness.render()
+    assert.equal(findAll(remounted, byMobileNav('home-sheet')).length, 0)
+    findOne(remounted, byMobileNav('ws-switch')).props.onClick()
+    const reopened = harness.render()
+    assert.equal(findAll(reopened, byMobileNav('home-sheet')).length, 1)
+    assert.equal(harness.historyNav.hasLayer('home-sheet'), true)
+    assert.equal(harness.historyNav.layerDepth(), 1)
+
+    harness.historyStub.back()
+    harness.flushPopstate()
+    const afterBack = harness.render()
+    assert.equal(findAll(afterBack, byMobileNav('home-sheet')).length, 0)
+    assert.equal(harness.historyNav.layerDepth(), 0)
+    assert.equal(harness.historyIndex(), 0)
+
+    harness.windowStub.removeEventListener('dsh-zen-remote:workspace-manage-open', onOpen)
   } finally {
     harness.cleanup()
   }

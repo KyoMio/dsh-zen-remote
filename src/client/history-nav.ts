@@ -69,15 +69,16 @@ function effectiveDepth(): number {
  */
 function onPopState(event: PopStateEvent): void {
   const target = depthOf(event.state)
-  while (stack.length > target) {
-    const layer = stack.pop()
+  const closing = stack.length > target ? stack.splice(target) : []
+  if (pendingTargetDepth !== null && (target <= pendingTargetDepth || stack.length <= pendingTargetDepth)) {
+    pendingTargetDepth = null
+  }
+  while (closing.length > 0) {
+    const layer = closing.pop()
     try {
       layer?.close()
     } catch {
     }
-  }
-  if (pendingTargetDepth !== null && (target <= pendingTargetDepth || stack.length <= pendingTargetDepth)) {
-    pendingTargetDepth = null
   }
   if (pendingBaseLayer !== null && pendingTargetDepth === null) {
     const ephLayer = stack.find((entry) => entry.ephemeral === true)

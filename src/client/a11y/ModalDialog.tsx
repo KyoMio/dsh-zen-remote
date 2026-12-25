@@ -82,6 +82,7 @@ export function ModalDialog({
 
   const mergedBackdropClass = [backdropClassName, backdropProps?.className].filter(Boolean).join(' ') || undefined
   const mergedDialogClass = [dialogClassName, dialogProps?.className].filter(Boolean).join(' ') || undefined
+  const ariaBusy = closeDisabled ? 'true' : dialogProps?.['aria-busy']
 
   return (
     <div
@@ -95,6 +96,7 @@ export function ModalDialog({
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
+        aria-busy={ariaBusy}
         aria-label={ariaLabel}
         aria-labelledby={ariaLabelledBy}
         tabIndex={dialogProps?.tabIndex ?? -1}
