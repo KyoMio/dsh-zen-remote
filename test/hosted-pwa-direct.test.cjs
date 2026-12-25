@@ -1432,23 +1432,26 @@ test('direct-client.js: falls back to road-b and schedules ICE restart when Data
   }
 })
 
-test('toNdcIceServers maps TURN-TLS/TCP/UDP and STUN entries for node-datachannel', async () => {
+test('toNdcIceServers filters unsupported TURN-TLS/TCP and keeps TurnUdp and STUN for node-datachannel', async () => {
   const { toNdcIceServers } = await import(DIRECT_URL)
   const { normalizeIceServerList } = await import(GUIDANCE_URL)
   const ndc = await import('node-datachannel')
   const normalized = normalizeIceServerList([
     { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
+    { urls: ['turns:relay-bare.example.test:5349', 'turns:relay-udp.example.test:5349?transport=udp'], username: 'u1b', credential: 'p1b' },
     { urls: ['stun:stun.example.test:3478', 'turn:relay.example.test:3478?transport=udp'], username: 'u2', credential: 'p2' },
     { urls: 'turn:relay.example.test:3478?transport=tcp', username: 'u3', credential: 'p3' },
+    { urls: 'turn:relay-default.example.test:3478', username: 'u4', credential: 'p4' },
     { urls: ['stun:[2001:db8::1]:3478', 'stun:[2001:db8::2]', 'stuns:stun.example.test:5349'] },
     { urls: 'http://evil.example.test:3478', username: 'bad', credential: 'bad' },
   ])
-  const mapped = toNdcIceServers(normalized)
+  const diag = { unsupportedTurnDropped: 0 }
+  const mapped = toNdcIceServers(normalized, diag)
+  assert.equal(diag.unsupportedTurnDropped, 4)
   assert.deepEqual(mapped, [
-    { hostname: 'relay.example.test', port: 5349, username: 'u1', password: 'p1', relayType: 'TurnTls' },
     { hostname: 'stun.example.test', port: 3478 },
     { hostname: 'relay.example.test', port: 3478, username: 'u2', password: 'p2', relayType: 'TurnUdp' },
-    { hostname: 'relay.example.test', port: 3478, username: 'u3', password: 'p3', relayType: 'TurnTcp' },
+    { hostname: 'relay-default.example.test', port: 3478, username: 'u4', password: 'p4', relayType: 'TurnUdp' },
     { hostname: '2001:db8::1', port: 3478 },
     { hostname: '2001:db8::2', port: 3478 },
   ])
@@ -1462,15 +1465,19 @@ test('HostedDirectBridge keeps desktop ICE authoritative and rejects client over
   const ndc = await import('node-datachannel')
   const servers = normalizeIceServerList([
     { urls: 'turns:127.0.0.1:1?transport=tcp', username: 'u', credential: 'p' },
+    { urls: 'turn:127.0.0.1:1?transport=udp', username: 'u', credential: 'p' },
     { urls: 'stun:127.0.0.1:1' },
   ])
+  const desktopDiag = { unsupportedTurnDropped: 0 }
   const desktopMapped = resolveHostedIceServers(
     servers,
     ['stun:127.0.0.1:1'],
     ['stun:client.example.test:3478', 'turns:evil.example.test:5349?transport=tcp'],
+    desktopDiag,
   )
+  assert.equal(desktopDiag.unsupportedTurnDropped, 1)
   assert.deepEqual(desktopMapped, [
-    { hostname: '127.0.0.1', port: 1, username: 'u', password: 'p', relayType: 'TurnTls' },
+    { hostname: '127.0.0.1', port: 1, username: 'u', password: 'p', relayType: 'TurnUdp' },
     { hostname: '127.0.0.1', port: 1 },
   ])
   const desktopIpv6Stun = resolveHostedIceServers(
@@ -1508,6 +1515,18 @@ test('HostedDirectBridge keeps desktop ICE authoritative and rejects client over
     [],
     'desktop ICE config with only stuns: must not fall back to STUN or client input',
   )
+  const tcpOnlyDiag = { unsupportedTurnDropped: 0 }
+  assert.deepEqual(
+    resolveHostedIceServers(
+      [{ urls: ['turns:desk.example.test:5349?transport=tcp', 'turn:desk.example.test:3478?transport=tcp'], username: 'u', credential: 'p' }],
+      ['stun:desk.example.test:3478'],
+      ['stun:client.example.test:3478'],
+      tcpOnlyDiag,
+    ),
+    [],
+    'desktop ICE config with only TCP/TLS TURN must not fall back to STUN or client input',
+  )
+  assert.equal(tcpOnlyDiag.unsupportedTurnDropped, 2)
   assert.deepEqual(
     resolveHostedIceServers([], ['stuns:desk.example.test:5349'], ['stun:client.example.test:3478']),
     [],
@@ -6453,7 +6472,7 @@ test('HostedDirectBridge telemetry dedup: onIceStateChange(failed) before answer
   assert.deepEqual(telemetry, ['webrtc_ice_timeout'], 'standalone answer-timeout must still emit webrtc_ice_timeout')
 })
 
-test('hasTurnIceServer detects TURN objects and desktop ICE budgets stay strictly below 8000ms client abort', async () => {
+test('hasTurnIceServer detects only libjuice-supported UDP TURN and desktop ICE budgets stay strictly below 8000ms client abort', async () => {
   const {
     hasTurnIceServer,
     resolveHostedIceServers,
@@ -6464,6 +6483,15 @@ test('hasTurnIceServer detects TURN objects and desktop ICE budgets stay strictl
   assert.equal(hasTurnIceServer([]), false)
   assert.equal(hasTurnIceServer(['stun:stun.example.test:3478']), false)
   assert.equal(hasTurnIceServer([{ hostname: 'stun.example.test', port: 3478 }]), false)
+  assert.equal(hasTurnIceServer(['turns:turn.example.test:5349?transport=tcp']), false)
+  assert.equal(hasTurnIceServer(['turns:turn.example.test:5349']), false)
+  assert.equal(hasTurnIceServer(['turns:turn.example.test:5349?transport=udp']), false)
+  assert.equal(hasTurnIceServer(['turn:turn.example.test:3478?transport=tcp']), false)
+  assert.equal(hasTurnIceServer([{ hostname: 'turn.example.test', port: 5349, relayType: 'TurnTls' }]), false)
+  assert.equal(hasTurnIceServer([{ hostname: 'turn.example.test', port: 3478, relayType: 'TurnTcp' }]), false)
+  assert.equal(hasTurnIceServer(['turn:turn.example.test:3478?transport=udp']), true)
+  assert.equal(hasTurnIceServer(['turn:turn.example.test:3478']), true)
+  assert.equal(hasTurnIceServer([{ hostname: 'turn.example.test', port: 3478, relayType: 'TurnUdp' }]), true)
   assert.equal(
     hasTurnIceServer(resolveHostedIceServers([{ urls: 'stun:stun.example.test:3478' }], undefined)),
     false,
@@ -6474,6 +6502,21 @@ test('hasTurnIceServer detects TURN objects and desktop ICE budgets stay strictl
         [
           { urls: 'stun:stun.example.test:3478' },
           { urls: 'turns:turn.example.test:5349?transport=tcp', username: 'u', credential: 'p' },
+          { urls: 'turns:turn.example.test:5349', username: 'u', credential: 'p' },
+          { urls: 'turns:turn.example.test:5349?transport=udp', username: 'u', credential: 'p' },
+          { urls: 'turn:turn.example.test:3478?transport=tcp', username: 'u', credential: 'p' },
+        ],
+        undefined,
+      ),
+    ),
+    false,
+  )
+  assert.equal(
+    hasTurnIceServer(
+      resolveHostedIceServers(
+        [
+          { urls: 'stun:stun.example.test:3478' },
+          { urls: 'turn:turn.example.test:3478?transport=udp', username: 'u', credential: 'p' },
         ],
         undefined,
       ),
@@ -6498,7 +6541,7 @@ test('HostedDirectBridge.handleSignal: TURN-aware ICE gathering preserves late r
 
   const turnIce = [
     { urls: 'stun:stun.example.test:3478' },
-    { urls: 'turns:turn.example.test:5349?transport=tcp', username: 'u', credential: 'p' },
+    { urls: 'turn:turn.example.test:3478?transport=udp', username: 'u', credential: 'p' },
   ]
 
   // 1. STUN-only keeps fast 400ms settle after first srflx.
@@ -6593,8 +6636,107 @@ test('HostedDirectBridge.handleSignal: TURN-aware ICE gathering preserves late r
     assert.equal(resolved.candidates.length, 2)
     assert.equal(bridge.stats().lastGatherTurnConfigured, true)
     assert.equal(bridge.stats().lastGatherHasRelay, false)
+    assert.equal(bridge.stats().unsupportedTurnServersDropped, 0)
     assert.ok(logs.some((line) => line.includes('turn=true') && line.includes('relay=false')))
     await p
+  }
+
+  // 4. TCP/TLS-only TURN: filtered for libjuice, increments unsupportedTurnServersDropped,
+  // logs a warning, marks lastGatherTurnConfigured=false, and lets srflx trigger 400ms settle.
+  {
+    const { peers, module } = createMockNdcModule()
+    const logs = []
+    const bridge = new HostedDirectBridge({
+      getTargetPort: () => 3080,
+      getIceServers: () => [
+        { urls: 'stun:stun.example.test:3478' },
+        { urls: 'turns:turn.example.test:5349?transport=tcp', username: 'u', credential: 'p' },
+        { urls: 'turn:turn.example.test:3478?transport=tcp', username: 'u', credential: 'p' },
+      ],
+      loadNdc: async () => module,
+      onLog: (msg) => logs.push(msg),
+    })
+    t.after(() => bridge.close())
+    let resolved = null
+    const p = bridge.handleSignal({ deviceId: 'dev-turn-tcp-only', offerSdp: 'v=0' }).then((r) => { resolved = r; return r })
+    await flushMicrotasks()
+    assert.deepEqual(peers[0].config.iceServers, [{ hostname: 'stun.example.test', port: 3478 }])
+    peers[0].emitDescription('v=0\r\ntcp-only-answer', 'answer')
+    peers[0].emitCandidate('candidate:1 1 UDP 2122252543 192.168.1.20 50000 typ host', '0')
+    t.mock.timers.tick(50)
+    peers[0].emitCandidate('candidate:2 1 UDP 1686052607 203.0.113.9 50001 typ srflx raddr 192.168.1.20 rport 50000', '0')
+    t.mock.timers.tick(DEFAULT_ICE_GATHER_SETTLE_MS - 1)
+    await flushMicrotasks()
+    assert.equal(resolved, null)
+    t.mock.timers.tick(1)
+    await flushMicrotasks()
+    assert.ok(resolved, 'TCP/TLS-only TURN must settle 400ms after first srflx instead of waiting 2200ms')
+    assert.equal(resolved.ok, true)
+    assert.equal(bridge.stats().lastGatherTurnConfigured, false)
+    assert.equal(bridge.stats().lastGatherHasRelay, false)
+    assert.equal(bridge.stats().unsupportedTurnServersDropped, 2)
+    assert.ok(
+      logs.some(
+        (line) =>
+          line.includes('dropped 2 unsupported TCP/TLS TURN URL(s) for libjuice') &&
+          line.includes('(add turn:...?transport=udp for desktop relay)'),
+      ),
+    )
+    await p
+
+    // Second signal increments the cumulative unsupportedTurnServersDropped counter.
+    const p2 = bridge.handleSignal({ deviceId: 'dev-turn-tcp-only-2', offerSdp: 'v=0' })
+    await flushMicrotasks()
+    peers[1].emitDescription('v=0\r\ntcp-only-answer-2', 'answer')
+    peers[1].emitGatheringState('complete')
+    t.mock.timers.tick(200)
+    await p2
+    assert.equal(bridge.stats().unsupportedTurnServersDropped, 4)
+  }
+
+  // 5. Dual-transport README shape (UDP TURN + TLS TURN): preserves TurnUdp, marks
+  // lastGatherTurnConfigured=true, increments unsupportedTurnServersDropped, and logs
+  // a neutral drop notice without the misleading add-UDP-TURN action hint.
+  {
+    const { peers, module } = createMockNdcModule()
+    const logs = []
+    const bridge = new HostedDirectBridge({
+      getTargetPort: () => 3080,
+      getIceServers: () => [
+        { urls: 'stun:stun.example.test:3478' },
+        {
+          urls: [
+            'turn:turn.example.com:3478?transport=udp',
+            'turns:turn.example.com:5349?transport=tcp',
+          ],
+          username: 'u',
+          credential: 'p',
+        },
+      ],
+      loadNdc: async () => module,
+      onLog: (msg) => logs.push(msg),
+    })
+    t.after(() => bridge.close())
+    const p = bridge.handleSignal({ deviceId: 'dev-turn-dual', offerSdp: 'v=0' })
+    await flushMicrotasks()
+    assert.deepEqual(peers[0].config.iceServers, [
+      { hostname: 'stun.example.test', port: 3478 },
+      { hostname: 'turn.example.com', port: 3478, username: 'u', password: 'p', relayType: 'TurnUdp' },
+    ])
+    peers[0].emitDescription('v=0\r\ndual-turn-answer', 'answer')
+    peers[0].emitCandidate('candidate:1 1 UDP 41885438 198.51.100.8 50003 typ relay raddr 203.0.113.9 rport 50001', '0')
+    peers[0].emitGatheringState('complete')
+    t.mock.timers.tick(200)
+    const res = await p
+    assert.equal(res.ok, true)
+    assert.equal(bridge.stats().lastGatherTurnConfigured, true)
+    assert.equal(bridge.stats().lastGatherHasRelay, true)
+    assert.equal(bridge.stats().unsupportedTurnServersDropped, 1)
+    assert.ok(logs.some((line) => line.includes('dropped 1 unsupported TCP/TLS TURN URL(s) for libjuice')))
+    assert.ok(
+      !logs.some((line) => line.includes('add turn:...?transport=udp')),
+      'must not emit add-UDP-TURN hint when UDP TURN is already configured',
+    )
   }
 })
 
