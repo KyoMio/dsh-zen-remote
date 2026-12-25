@@ -59,6 +59,18 @@
   var dcDrainTimer = null
   var dcDrainWaiters = []
   var dcPumping = false
+  var sharedTextEncoder = null
+  var sharedTextDecoder = null
+
+  function getTextEncoder() {
+    if (!sharedTextEncoder) sharedTextEncoder = new TextEncoder()
+    return sharedTextEncoder
+  }
+
+  function getTextDecoder() {
+    if (!sharedTextDecoder) sharedTextDecoder = new TextDecoder()
+    return sharedTextDecoder
+  }
 
   function emptyCandidateCounts() {
     return { host: 0, srflx: 0, prflx: 0, relay: 0, other: 0 }
@@ -278,7 +290,11 @@
     })
   }
 
+  var B64_CHUNK = 0x2000
+
   function b64ToBytes(b64) {
+    if (!b64) return new Uint8Array(0)
+    if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(b64)
     var bin = atob(b64)
     var arr = new Uint8Array(bin.length)
     for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i)
@@ -286,8 +302,13 @@
   }
 
   function bytesToB64(bytes) {
+    var len = bytes ? bytes.length : 0
+    if (len === 0) return ''
+    if (typeof bytes.toBase64 === 'function') return bytes.toBase64()
     var s = ''
-    for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i])
+    for (var i = 0; i < len; i += B64_CHUNK) {
+      s += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(len, i + B64_CHUNK)))
+    }
     return btoa(s)
   }
 
@@ -1373,7 +1394,7 @@
     }
     if (init && init.body != null) {
       if (typeof init.body === 'string') {
-        bodyPromise = Promise.resolve(new TextEncoder().encode(init.body))
+        bodyPromise = Promise.resolve(getTextEncoder().encode(init.body))
       } else if (init.body instanceof Uint8Array) {
         var copiedUint8 = init.body.slice()
         fallbackInit = Object.assign({}, init, { body: copiedUint8 })
@@ -1618,7 +1639,7 @@
         var isBin = typeof data !== 'string'
         var bytes = isBin
           ? (data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
-          : new TextEncoder().encode(String(data))
+          : getTextEncoder().encode(String(data))
         var frames = []
         var totalWireBytes = 0
         if (bytes.length <= MAX_CHUNK_BYTES) {
@@ -1729,8 +1750,10 @@
       },
       _messageFromBridge: function (bytes, isBin) {
         var data = isBin
-          ? (wsObj.binaryType === 'blob' && typeof Blob === 'function' ? new Blob([bytes]) : bytes.slice().buffer)
-          : new TextDecoder().decode(bytes)
+          ? (wsObj.binaryType === 'blob' && typeof Blob === 'function'
+            ? new Blob([bytes])
+            : (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes.buffer : bytes.slice().buffer))
+          : getTextDecoder().decode(bytes)
         dispatchWs('message', 'onmessage', { type: 'message', data: data })
       },
       _closeFromBridge: function (code, reason) {
