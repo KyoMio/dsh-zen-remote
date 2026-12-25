@@ -36,10 +36,18 @@ function readRpcErrorMessage(error: unknown): string {
   return String(error)
 }
 
-function safeFocus(element: HTMLElement | null | undefined): void {
-  if (element !== null && element !== undefined && typeof element.focus === 'function') {
-    element.focus()
-  }
+function isElementDisabled(element: HTMLElement): boolean {
+  const maybeDisabled = element as HTMLElement & { disabled?: unknown }
+  if (maybeDisabled.disabled === true) return true
+  if (typeof element.hasAttribute === 'function' && element.hasAttribute('disabled')) return true
+  return false
+}
+
+function safeFocus(element: HTMLElement | null | undefined): boolean {
+  if (element === null || element === undefined || typeof element.focus !== 'function') return false
+  if (isElementDisabled(element)) return false
+  element.focus()
+  return true
 }
 
 function isElementInside(container: HTMLElement | null | undefined, target: unknown): boolean {
@@ -51,13 +59,40 @@ function isElementInside(container: HTMLElement | null | undefined, target: unkn
   return false
 }
 
-function stopEscapeEvent(event: ReactKeyboardEvent<HTMLElement>): void {
-  if (typeof event.preventDefault === 'function') event.preventDefault()
+function isFocusOnBodyOrOutsideDialog(bodyEl: HTMLElement | null): {
+  readonly focusOnBody: boolean
+  readonly focusOutsideDialog: boolean
+} {
+  const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
+  const dialogEl =
+    bodyEl !== null && typeof bodyEl.closest === 'function'
+      ? bodyEl.closest<HTMLElement>('[role="dialog"]')
+      : (bodyEl?.parentElement ?? null)
+  const docBody = typeof document !== 'undefined' ? document.body : null
+  const focusOnBody = bodyEl !== null && activeEl === bodyEl
+  const focusOutsideDialog =
+    activeEl === null
+    || activeEl === docBody
+    || (dialogEl !== null && !isElementInside(dialogEl, activeEl))
+  return { focusOnBody, focusOutsideDialog }
+}
+
+function isImeComposing(event: ReactKeyboardEvent<HTMLElement>): boolean {
+  const native = event.nativeEvent as { isComposing?: boolean; keyCode?: number } | undefined
+  return native?.isComposing === true || event.keyCode === 229 || native?.keyCode === 229
+}
+
+function stopEscapePropagation(event: ReactKeyboardEvent<HTMLElement>): void {
   if (typeof event.stopPropagation === 'function') event.stopPropagation()
   const native = event.nativeEvent as { stopPropagation?: () => void } | undefined
   if (native !== undefined && typeof native.stopPropagation === 'function') {
     native.stopPropagation()
   }
+}
+
+function stopEscapeEvent(event: ReactKeyboardEvent<HTMLElement>): void {
+  if (typeof event.preventDefault === 'function') event.preventDefault()
+  stopEscapePropagation(event)
 }
 
 export function CompactRemoteDirectoryBrowser({
@@ -81,10 +116,8 @@ export function CompactRemoteDirectoryBrowser({
   listDirRef.current = listDirectory
 
   const bodyRef = useRef<HTMLDivElement | null>(null)
-  const pathFormRef = useRef<HTMLFormElement | null>(null)
   const pathInputRef = useRef<HTMLInputElement | null>(null)
   const editPathBtnRef = useRef<HTMLButtonElement | null>(null)
-  const mkdirFormRef = useRef<HTMLFormElement | null>(null)
   const mkdirInputRef = useRef<HTMLInputElement | null>(null)
   const mkdirTriggerRef = useRef<HTMLButtonElement | null>(null)
   const entryMainRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
@@ -92,12 +125,14 @@ export function CompactRemoteDirectoryBrowser({
   const prevMkdirOpenRef = useRef(false)
   const prevEditingPathRef = useRef(false)
   const restoreEditPathFocusRef = useRef(false)
-  const prevLoadingRef = useRef(false)
+  const prevCreatingRef = useRef(false)
+  const lastHandledLoadDoneSeqRef = useRef(0)
 
   const [listing, setListing] = useState<DirectoryListing | null>(null)
   const [selectedPath, setSelectedPath] = useState<string | null>(null)
   const [activePath, setActivePath] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
+  const [loadDoneSeq, setLoadDoneSeq] = useState(0)
   const [error, setError] = useState<string | null>(null)
   const [showHidden, setShowHidden] = useState(false)
   const [editingPath, setEditingPath] = useState(false)
@@ -130,11 +165,7 @@ export function CompactRemoteDirectoryBrowser({
     const controller = typeof AbortController === 'function' ? new AbortController() : null
     abortRef.current = controller
     const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
-    const inUnmountingArea =
-      isElementInside(bodyRef.current, activeEl)
-      || isElementInside(pathFormRef.current, activeEl)
-      || isElementInside(mkdirFormRef.current, activeEl)
-    if (inUnmountingArea) {
+    if (isElementInside(bodyRef.current, activeEl)) {
       safeFocus(bodyRef.current)
     }
     setLoading(true)
@@ -148,6 +179,7 @@ export function CompactRemoteDirectoryBrowser({
         setPathDraft(next.path)
         setEditingPath(false)
         setLoading(false)
+        setLoadDoneSeq((n) => n + 1)
       },
       (err: unknown) => {
         if (seq !== seqRef.current || controller?.signal.aborted) return
@@ -156,6 +188,7 @@ export function CompactRemoteDirectoryBrowser({
         setMkdirOpen(false)
         setError(readRpcErrorMessage(err))
         setLoading(false)
+        setLoadDoneSeq((n) => n + 1)
       },
     )
   }, [])
@@ -170,7 +203,7 @@ export function CompactRemoteDirectoryBrowser({
       prevMkdirOpenRef.current = false
       prevEditingPathRef.current = false
       restoreEditPathFocusRef.current = false
-      prevLoadingRef.current = false
+      prevCreatingRef.current = false
       return
     }
     setListing(null)
@@ -187,7 +220,7 @@ export function CompactRemoteDirectoryBrowser({
     prevMkdirOpenRef.current = false
     prevEditingPathRef.current = false
     restoreEditPathFocusRef.current = false
-    prevLoadingRef.current = false
+    prevCreatingRef.current = false
     loadDirectory(undefined)
     return () => {
       openRef.current = false
@@ -202,7 +235,9 @@ export function CompactRemoteDirectoryBrowser({
     const wasOpen = prevMkdirOpenRef.current
     prevMkdirOpenRef.current = mkdirOpen
     if (!wasOpen && mkdirOpen) {
-      safeFocus(mkdirInputRef.current)
+      if (!safeFocus(mkdirInputRef.current)) {
+        safeFocus(bodyRef.current)
+      }
     }
   }, [mkdirOpen])
 
@@ -210,40 +245,48 @@ export function CompactRemoteDirectoryBrowser({
     const wasEditing = prevEditingPathRef.current
     prevEditingPathRef.current = editingPath
     if (!wasEditing && editingPath) {
-      safeFocus(pathInputRef.current)
+      if (!safeFocus(pathInputRef.current)) {
+        safeFocus(bodyRef.current)
+      }
     } else if (wasEditing && !editingPath && restoreEditPathFocusRef.current) {
       restoreEditPathFocusRef.current = false
-      safeFocus(editPathBtnRef.current)
+      if (!safeFocus(editPathBtnRef.current)) {
+        safeFocus(bodyRef.current)
+      }
     }
   }, [editingPath])
 
   useEffect(() => {
-    const wasLoading = prevLoadingRef.current
-    prevLoadingRef.current = loading
-    if (!open || !wasLoading || loading) return
-    const activeEl = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
+    const wasCreating = prevCreatingRef.current
+    prevCreatingRef.current = creating
+    if (!open || !wasCreating || creating || !mkdirOpen) return
     const bodyEl = bodyRef.current
-    const dialogEl =
-      bodyEl !== null && typeof bodyEl.closest === 'function'
-        ? bodyEl.closest<HTMLElement>('[role="dialog"]')
-        : (bodyEl?.parentElement ?? null)
-    const docBody = typeof document !== 'undefined' ? document.body : null
-    const focusOnBody = bodyEl !== null && activeEl === bodyEl
-    const focusOutsideDialog =
-      activeEl === null
-      || activeEl === docBody
-      || (dialogEl !== null && !isElementInside(dialogEl, activeEl))
+    const { focusOnBody, focusOutsideDialog } = isFocusOnBodyOrOutsideDialog(bodyEl)
+    if (!focusOnBody && !focusOutsideDialog) return
+    if (!safeFocus(mkdirInputRef.current)) {
+      safeFocus(bodyEl)
+    }
+  }, [open, creating, mkdirOpen])
+
+  useEffect(() => {
+    if (!open || loading || loadDoneSeq === lastHandledLoadDoneSeqRef.current) return
+    lastHandledLoadDoneSeqRef.current = loadDoneSeq
+    const bodyEl = bodyRef.current
+    const { focusOnBody, focusOutsideDialog } = isFocusOnBodyOrOutsideDialog(bodyEl)
     if (!focusOnBody && !focusOutsideDialog) return
 
     if (visibleEntries.length > 0) {
       const selectedTarget = selectedPath !== null ? entryMainRefs.current.get(selectedPath) : undefined
       const firstEntry = visibleEntries[0]
       const fallbackTarget = firstEntry !== undefined ? entryMainRefs.current.get(firstEntry.path) : undefined
-      safeFocus(selectedTarget ?? fallbackTarget ?? bodyEl)
+      const focused = safeFocus(selectedTarget) || safeFocus(fallbackTarget)
+      if (!focused) {
+        safeFocus(bodyEl)
+      }
     } else if (focusOutsideDialog) {
       safeFocus(bodyEl)
     }
-  }, [open, loading, listing, selectedPath, showHidden])
+  }, [open, loading, loadDoneSeq, listing, selectedPath, showHidden])
 
   if (!open) return null
 
@@ -252,7 +295,9 @@ export function CompactRemoteDirectoryBrowser({
   const closeMkdirAndRestoreFocus = (): void => {
     setMkdirOpen(false)
     setMkdirError(null)
-    safeFocus(mkdirTriggerRef.current)
+    if (!safeFocus(mkdirTriggerRef.current)) {
+      safeFocus(bodyRef.current)
+    }
   }
 
   const closePathEditAndRestoreFocus = (): void => {
@@ -276,6 +321,10 @@ export function CompactRemoteDirectoryBrowser({
 
   const handlePathKeyDown = (event: ReactKeyboardEvent<HTMLElement>): void => {
     if (event.key !== 'Escape') return
+    if (isImeComposing(event)) {
+      stopEscapePropagation(event)
+      return
+    }
     stopEscapeEvent(event)
     if (locked) return
     closePathEditAndRestoreFocus()
@@ -283,6 +332,10 @@ export function CompactRemoteDirectoryBrowser({
 
   const handleMkdirKeyDown = (event: ReactKeyboardEvent<HTMLElement>): void => {
     if (event.key !== 'Escape') return
+    if (isImeComposing(event)) {
+      stopEscapePropagation(event)
+      return
+    }
     stopEscapeEvent(event)
     if (locked) return
     closeMkdirAndRestoreFocus()
@@ -293,6 +346,7 @@ export function CompactRemoteDirectoryBrowser({
     index: number,
     entryPath: string,
   ): void => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
     if (visibleEntries.length === 0) return
     let nextIndex: number | null = null
     if (event.key === 'ArrowDown') {
@@ -386,7 +440,6 @@ export function CompactRemoteDirectoryBrowser({
       <div className="zr-dir-nav">
         {editingPath ? (
           <form
-            ref={pathFormRef}
             className="zr-dir-pathForm"
             onSubmit={handlePathSubmit}
             onKeyDown={handlePathKeyDown}
@@ -457,7 +510,7 @@ export function CompactRemoteDirectoryBrowser({
           <p className="zr-dir-notice">{t('wsManage.dirEmpty')}</p>
         ) : null}
         {!loading && visibleEntries.length > 0 ? (
-          <ul className="zr-dir-list" aria-label={t(isLocal ? 'wsManage.localPathLabel' : 'wsManage.folderLabel')}>
+          <ul className="zr-dir-list" role="list" aria-label={t(isLocal ? 'wsManage.localPathLabel' : 'wsManage.folderLabel')}>
             {visibleEntries.map((entry, idx) => {
               const selected = selectedPath === entry.path
               const rowTabIndex = idx === effectiveActiveIndex ? 0 : -1
@@ -513,7 +566,6 @@ export function CompactRemoteDirectoryBrowser({
 
       {createDirectory !== undefined && listing !== null && mkdirOpen ? (
         <form
-          ref={mkdirFormRef}
           className="zr-dir-mkdir"
           onSubmit={handleCreateDirectory}
           onKeyDown={handleMkdirKeyDown}
