@@ -3,6 +3,49 @@
 This file tracks user-visible changes (Compatibility / Added / Improved / Fixed), mirrored into each GitHub Release body (English first, Chinese second, from this release onward). Older releases are archived in [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases).
 本文件记录用户可感知的变化，自本版本起采用英文在前、中文在后的双语格式；更早归档见 [GitHub Releases](https://github.com/KyoMio/dsh-zen-remote/releases)。
 
+## 3.1.8（2026-12-25）
+
+### English
+
+#### Added
+
+- **Remote workspace management.** Create, browse, edit, and delete workspaces on remote computers from desktop or mobile, with a switch on the host to control remote edits.
+- **DeepSeek Harness 0.4.0 support.** Works with DeepSeek Harness 0.4.0 and syncs remote workspace environments automatically.
+- **Mobile back and dismiss gestures.** Swipe from the left edge to go back and drag down to close the share sheet.
+
+#### Improved
+
+- Switching local networks keeps active direct connections alive instead of disconnecting.
+- Mobile connections fall back and recover more steadily on restrictive networks.
+- Remote Git actions such as push, pull, and commit message generation wait longer before timing out.
+- Improved dark mode contrast, narrow-screen layouts, and gateway console responsiveness.
+
+#### Fixed
+
+- Fixed mobile sheet placement, landscape settings scrolling, and missing header controls when editing remote folder paths.
+- Fixed repeated sign-in or offline loops on phone pages and Windows remote path errors.
+
+---
+
+### 中文
+
+#### 新增
+
+- **远程工作区管理。** 在电脑端和手机端都能直接新建、浏览、编辑和删除远程电脑上的工作区，主机端可自行开关远程修改权限。
+- **支持 DeepSeek Harness 0.4.0。** 新增支持 0.4.0 版本并自动同步远程工作区环境。
+- **手机手势操作。** 支持从屏幕左边缘右滑返回，以及下拉关闭分享弹窗。
+
+#### 优化
+
+- 切换局域网或网卡时不再打断已建立的直连，弱网或受限网络下手机连接更稳。
+- 远程 Git 推送、拉取和生成提交信息等待时间更长，减少大仓库超时。
+- 优化深色模式对比度、手机窄屏弹窗排版与网关控制台加载速度。
+
+#### 修复
+
+- 修复手机端弹窗错位、横屏设置页无法滚动及编辑远程路径时顶栏消失的问题。
+- 修复手机页面退出登录后循环刷新，以及 Windows 远程文件夹路径识别异常的问题。
+
 ## 3.1.7（2026-12-23）
 
 ### English
