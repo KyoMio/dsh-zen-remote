@@ -2313,11 +2313,32 @@ test('Perf: single-copy header-reserved TX queue handles tail coalescing, standa
   }
   await Promise.all([j1, jFin])
   assert.deepEqual(Buffer.concat(receivedParts), jumboData)
+
+  // Non-zero byteOffset Uint8Array view + post-write() caller mutation must not corrupt queued/coalesced payloads.
+  session.setChunkSize(20)
+  const backing = new ArrayBuffer(32)
+  const fullView = new Uint8Array(backing)
+  fullView.set(Buffer.from('XXXXfirst-partYYsecondZZ____1234'))
+  const viewA = new Uint8Array(backing, 4, 10) // 'first-part'
+  const viewB = new Uint8Array(backing, 16, 6) // 'second'
+  const fillWin = session.write(5, Buffer.alloc(20, 0xbb))
+  const m1 = session.write(5, viewA)
+  const m2 = session.write(5, viewB)
+  // Mutate caller's backing ArrayBuffer immediately after write() returns.
+  fullView.fill(0x21)
+  sent.length = 0
+  session.handleFrame(PeerFrameType.ACK, 5, Buffer.alloc(0), 1)
+  await fillWin
+  assert.equal(sent.length, 1)
+  assert.deepEqual(subheaderOf(sent[0].payload).data, Buffer.from('first-partsecond'))
+  session.handleFrame(PeerFrameType.ACK, 5, Buffer.alloc(0), 2)
+  await Promise.all([m1, m2])
+
   session.closeAll()
   assert.equal(clock.pendingCount(), 0)
 })
 
-test('Perf: receiver in-order fast path handles direct delivery, backpressure+resume, reset/closeAll, and re-entrant handleFrame', () => {
+test('Perf: receiver onData preserves maxSessionBytes cap, re-entrant duplicate seq, and unified reset/closeAll SACK guard', () => {
   const mkDataFrame = (seq, text, fin = false) => {
     const data = Buffer.from(text)
     const buf = Buffer.allocUnsafe(STREAM_HEADER_BYTES + data.byteLength)
@@ -2357,35 +2378,51 @@ test('Perf: receiver in-order fast path handles direct delivery, backpressure+re
   assert.equal(rxSent.at(-1).ack, 2, 'resume sends updated SACK')
   rxSession.closeAll()
 
-  // 2) Synchronous reset() inside onStreamData aborts without sending a stale SACK.
-  const resetSends = []
-  const resetSession = new PeerArqSession({
-    clock: manualClock(),
-    sendFrame: (ft, sid, payload, ack) => {
-      resetSends.push({ ft, sid, payload: Buffer.from(payload), ack })
-    },
-    onStreamData: (sid) => {
-      resetSession.reset(sid)
-    },
-  })
-  resetSession.handleFrame(PeerFrameType.DATA, 7, mkDataFrame(0, 'boom'), 0)
-  assert.equal(resetSends.some((f) => f.ft === PeerFrameType.RST && f.sid === 7), true)
-  assert.equal(resetSends.some((f) => f.ft === PeerFrameType.SACK && f.sid === 7), false, 'no SACK after synchronous reset')
-  resetSession.closeAll()
+  // 2) Synchronous reset() inside onStreamData aborts without sending a stale SACK (in-order and gap-fill flush).
+  for (const mode of ['in-order', 'gap-fill']) {
+    const resetSends = []
+    const resetSession = new PeerArqSession({
+      clock: manualClock(),
+      sendFrame: (ft, sid, payload, ack) => {
+        resetSends.push({ ft, sid, payload: Buffer.from(payload), ack })
+      },
+      onStreamData: (sid, chunk) => {
+        if (mode === 'in-order' || chunk.toString() === 'second') {
+          resetSession.reset(sid)
+        }
+      },
+    })
+    if (mode === 'gap-fill') {
+      resetSession.handleFrame(PeerFrameType.DATA, 7, mkDataFrame(1, 'second'), 0)
+      resetSends.length = 0
+    }
+    resetSession.handleFrame(PeerFrameType.DATA, 7, mkDataFrame(0, 'boom'), 0)
+    assert.equal(resetSends.some((f) => f.ft === PeerFrameType.RST && f.sid === 7), true, `${mode}: RST emitted`)
+    assert.equal(resetSends.some((f) => f.ft === PeerFrameType.SACK && f.sid === 7), false, `${mode}: no stale SACK after synchronous reset`)
+    resetSession.closeAll()
+  }
 
-  // 3) Synchronous closeAll() inside onStreamData aborts cleanly with no SACK.
-  const closeSends = []
-  const closeSession = new PeerArqSession({
-    clock: manualClock(),
-    sendFrame: (ft, sid, payload, ack) => {
-      closeSends.push({ ft, sid, payload: Buffer.from(payload), ack })
-    },
-    onStreamData: () => {
-      closeSession.closeAll()
-    },
-  })
-  closeSession.handleFrame(PeerFrameType.DATA, 9, mkDataFrame(0, 'bye'), 0)
-  assert.equal(closeSends.length, 0, 'no frames emitted after closeAll inside onStreamData')
+  // 3) Synchronous closeAll() inside onStreamData aborts cleanly with no SACK (in-order and gap-fill flush).
+  for (const mode of ['in-order', 'gap-fill']) {
+    const closeSends = []
+    const closeSession = new PeerArqSession({
+      clock: manualClock(),
+      sendFrame: (ft, sid, payload, ack) => {
+        closeSends.push({ ft, sid, payload: Buffer.from(payload), ack })
+      },
+      onStreamData: (_sid, chunk) => {
+        if (mode === 'in-order' || chunk.toString() === 'second') {
+          closeSession.closeAll()
+        }
+      },
+    })
+    if (mode === 'gap-fill') {
+      closeSession.handleFrame(PeerFrameType.DATA, 9, mkDataFrame(1, 'second'), 0)
+      closeSends.length = 0
+    }
+    closeSession.handleFrame(PeerFrameType.DATA, 9, mkDataFrame(0, 'bye'), 0)
+    assert.equal(closeSends.length, 0, `${mode}: no frames emitted after closeAll inside onStreamData`)
+  }
 
   // 4) Re-entrant handleFrame inside onStreamData delivers subsequent frames in order with zero receiveBytes leak.
   const reentrantDelivered = []
@@ -2411,6 +2448,49 @@ test('Perf: receiver in-order fast path handles direct delivery, backpressure+re
   assert.equal(reentrantSession.isRxComplete(11), true)
   assert.equal(reentrantSession.bufferedReceiveBytes(), 0)
   reentrantSession.closeAll()
+
+  // 5) maxSessionBytes hard cap holds under re-entrant handleFrame + backpressure across streams.
+  let capReentrantDone = false
+  const capSession = new PeerArqSession({
+    clock: manualClock(),
+    sendFrame: () => {},
+    maxSessionBytes: 100,
+    onStreamData: (sid) => {
+      if (sid === 1 && !capReentrantDone) {
+        capReentrantDone = true
+        capSession.handleFrame(PeerFrameType.DATA, 3, mkDataFrame(0, 'b'.repeat(60)), 0)
+      }
+      return false
+    },
+  })
+  capSession.handleFrame(PeerFrameType.DATA, 1, mkDataFrame(0, 'a'.repeat(60)), 0)
+  assert.equal(capSession.bufferedReceiveBytes(), 60, 're-entrant frame exceeding maxSessionBytes is rejected')
+  capSession.closeAll()
+
+  // 6) Re-entrant duplicate seq cannot overwrite original backpressured payload or FIN flag.
+  const dupDelivered = []
+  let dupInjected = false
+  let dupBackpressure = true
+  const dupSession = new PeerArqSession({
+    clock: manualClock(),
+    sendFrame: () => {},
+    onStreamData: (sid, chunk, fin) => {
+      if (!dupInjected) {
+        dupInjected = true
+        dupSession.handleFrame(PeerFrameType.DATA, sid, mkDataFrame(0, 'SPOOF', true), 0)
+      }
+      if (dupBackpressure) {
+        dupBackpressure = false
+        return false
+      }
+      dupDelivered.push({ text: chunk.toString(), fin })
+    },
+  })
+  dupSession.handleFrame(PeerFrameType.DATA, 1, mkDataFrame(0, 'ORIG', false), 0)
+  assert.deepEqual(dupDelivered, [])
+  dupSession.resume(1)
+  assert.deepEqual(dupDelivered, [{ text: 'ORIG', fin: false }], 'original backpressured payload and FIN are preserved')
+  dupSession.closeAll()
 })
 
 test('Perf: in-order SACK reuses static EMPTY_SACK_BITMAP and onSack skips inflight scan without holes while preserving fast retransmit', async () => {

@@ -68,6 +68,7 @@ const TELEMETRY_MAX_ENTRIES = 4_096
 const SACK_BITMAP_MIN_BYTES = 8
 const SACK_BITMAP_MAX_BYTES = 192
 const SACK_BITMAP_MAX_BITS = SACK_BITMAP_MAX_BYTES * 8
+/** Shared zeroed SACK bitmap passed read-only to `ArqFrameSender` when no OOO frames are buffered. */
 const EMPTY_SACK_BITMAP = Buffer.alloc(SACK_BITMAP_MIN_BYTES)
 const RX_BUFFER_MAX = 2560
 
@@ -88,6 +89,10 @@ const realClock: ArqClock = {
  * physical path is current (UDP direct socket or gateway WS relay).
  * Read at every (re)transmit — replace the property to hot-swap paths;
  * unconfirmed fragments then retransmit over the new path untouched.
+ *
+ * Implementations MUST treat `payload` as read-only: the session may retain
+ * and reuse the underlying buffer across transmissions (e.g. inflight DATA
+ * fragments for retransmit and the shared zero `EMPTY_SACK_BITMAP`).
  */
 export type ArqFrameSender = (frameType: number, streamId: number, payload: Uint8Array, ack: number) => string | null | void
 
@@ -1313,60 +1318,19 @@ export class PeerArqSession {
       return
     }
     const expectedBefore = rx.expected
-    let isDuplicate = false
-    if (!rx.flushing && rx.buffered.size === 0 && seq === rx.expected) {
-      if (this.receiveBytes + data.length > this.maxSessionBytes) {
+    const isDuplicate = rx.buffered.has(seq)
+    if (!isDuplicate) {
+      const reserve = seq === rx.expected ? 0 : Math.min(this.maxSessionBytes, this.maxStreams * ARQ_CHUNK_MAX_BYTES)
+      if (rx.buffered.size >= RX_BUFFER_MAX - (seq === rx.expected ? 0 : 1) ||
+          this.receiveBytes + data.length > this.maxSessionBytes - reserve) {
         this.sendImmediateSack(streamId, rx)
         return
       }
-      const chunk = Buffer.from(data)
-      let backpressured = false
-      rx.flushing = true
-      try {
-        const accepted = this.onStreamData?.(streamId, chunk, fin)
-        if (this.rxStreams.get(streamId) !== rx) return
-        if (accepted === false) {
-          backpressured = true
-          if (!rx.buffered.has(seq)) {
-            rx.buffered.set(seq, { data: chunk, fin })
-            this.receiveBytes += chunk.length
-          }
-        } else {
-          rx.expected += 1
-          if (rx.buffered.size > 0) {
-            const stale = rx.buffered.get(seq)
-            if (stale) {
-              rx.buffered.delete(seq)
-              this.receiveBytes -= stale.data.length
-            }
-          }
-          if (fin) {
-            rx.gotFin = true
-            for (const fragment of rx.buffered.values()) this.receiveBytes -= fragment.data.length
-            rx.buffered.clear()
-            this.maybeClose(streamId)
-          }
-        }
-      } finally {
-        rx.flushing = false
-      }
-      if (!backpressured && this.rxStreams.get(streamId) === rx && rx.buffered.size > 0 && !rx.gotFin) {
-        this.flush(streamId, rx)
-      }
-    } else {
-      isDuplicate = rx.buffered.has(seq)
-      if (!isDuplicate) {
-        const reserve = seq === rx.expected ? 0 : Math.min(this.maxSessionBytes, this.maxStreams * ARQ_CHUNK_MAX_BYTES)
-        if (rx.buffered.size >= RX_BUFFER_MAX - (seq === rx.expected ? 0 : 1) ||
-            this.receiveBytes + data.length > this.maxSessionBytes - reserve) {
-          this.sendImmediateSack(streamId, rx)
-          return
-        }
-        rx.buffered.set(seq, { data: Buffer.from(data), fin })
-        this.receiveBytes += data.length
-      }
-      this.flush(streamId, rx)
+      rx.buffered.set(seq, { data: Buffer.from(data), fin })
+      this.receiveBytes += data.length
     }
+    this.flush(streamId, rx)
+    if (this.closed || (!rx.gotFin && this.rxStreams.get(streamId) !== rx)) return
     if (
       this.sackCoalesceFrames > 1 &&
       !isDuplicate &&
