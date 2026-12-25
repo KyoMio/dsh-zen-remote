@@ -11,6 +11,7 @@ const crypto = require('node:crypto')
 const { Readable } = require('node:stream')
 const { pathToFileURL } = require('node:url')
 const { createCleanupStack } = require('./helpers/cleanup.cjs')
+const { waitFor } = require('./helpers/wait.cjs')
 const { startGateway, pairDevice, pairDesktop, stopAll, REMOTE_HEADERS } = require('./util.cjs')
 
 const ROOT = path.join(__dirname, '..')
@@ -36,7 +37,9 @@ function makeTempDir(cleanup, prefix = 'dsh-relay-ws-') {
 }
 
 async function startServer(cleanup, handler) {
+  let activeHandlers = 0
   const server = http.createServer((req, res) => {
+    activeHandlers += 1
     Promise.resolve(handler(req, res)).catch((err) => {
       if (!res.headersSent) {
         res.writeHead(500, { 'content-type': 'application/json' })
@@ -44,15 +47,20 @@ async function startServer(cleanup, handler) {
       } else {
         res.end()
       }
+    }).finally(() => {
+      activeHandlers -= 1
     })
   })
   await new Promise((resolve, reject) => {
     server.once('error', reject)
     server.listen(0, '127.0.0.1', resolve)
   })
-  cleanup.add(() => new Promise((resolve) => server.close(() => resolve())))
+  cleanup.add(() => new Promise((resolve) => {
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections()
+    server.close(() => resolve())
+  }))
   const port = server.address().port
-  return { server, port, url: `http://127.0.0.1:${port}` }
+  return { server, port, url: `http://127.0.0.1:${port}`, getActiveHandlers: () => activeHandlers }
 }
 
 async function sendJson(url, reqPath, { method = 'POST', headers = {}, body } = {}) {
@@ -1060,6 +1068,9 @@ test('P1-02: concurrent mutations on the same workspaceId are serialized', async
   const base = makeTempDir(cleanup, 'dsh-relay-p102-lock-')
   let inFlight = 0
   let maxInFlight = 0
+  let followCalls = 0
+  let firstRenameFinished = false
+  let sawSecondFollowBeforeFirstRenameDone = false
   let markFirstRename
   const firstRenameStarted = new Promise((resolve) => {
     markFirstRename = resolve
@@ -1069,6 +1080,15 @@ test('P1-02: concurrent mutations on the same workspaceId are serialized', async
     releaseFirstRename = resolve
   })
   const { srv, state } = await makeRelayHarness(cleanup, base, {
+    streamImpl: async (call) => {
+      if (call.namespace === 'workspace' && call.method === 'follow') {
+        followCalls += 1
+        if (followCalls >= 2 && !firstRenameFinished) {
+          sawSecondFollowBeforeFirstRenameDone = true
+        }
+      }
+      return undefined
+    },
     invokeImpl: async (call) => {
       if (call.namespace === 'workspace' && call.method === 'rename') {
         inFlight += 1
@@ -1076,6 +1096,7 @@ test('P1-02: concurrent mutations on the same workspaceId are serialized', async
         if (call.args.request.title === 'First') {
           markFirstRename()
           await firstRenameGate
+          firstRenameFinished = true
         }
         inFlight -= 1
       }
@@ -1090,23 +1111,49 @@ test('P1-02: concurrent mutations on the same workspaceId are serialized', async
     defaultEnvironmentId: 'env-lock',
   })
 
-  const p1 = sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
-    headers: RELAY_AUTH,
-    body: { workspaceId: 'ws-lock', title: 'First' },
-  })
-  await firstRenameStarted
-  const p2 = sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
-    headers: RELAY_AUTH,
-    body: { workspaceId: 'ws-lock', title: 'Second' },
-  })
-  await new Promise((resolve) => setTimeout(resolve, 25))
-  assert.equal(maxInFlight, 1, 'second mutation on same workspaceId must wait for first')
-  releaseFirstRename()
-  const [r1, r2] = await Promise.all([p1, p2])
-  assert.equal(r1.status, 200)
-  assert.equal(r2.status, 200)
-  assert.equal(maxInFlight, 1)
-  assert.equal(state.workspaces.get('ws-lock').title, 'Second')
+  let editBodiesRead = 0
+  const onRequest = (req) => {
+    if (req.url === '/_dsh/zen-remote/relay/v1/workspaces/edit') {
+      req.once('end', () => { editBodiesRead += 1 })
+    }
+  }
+  srv.server.on('request', onRequest)
+  cleanup.add(() => srv.server.off('request', onRequest))
+
+  let p1
+  let p2
+  try {
+    p1 = sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+      headers: RELAY_AUTH,
+      body: { workspaceId: 'ws-lock', title: 'First' },
+    })
+    p1.catch(() => {})
+    await firstRenameStarted
+    p2 = sendJson(srv.url, '/_dsh/zen-remote/relay/v1/workspaces/edit', {
+      headers: RELAY_AUTH,
+      body: { workspaceId: 'ws-lock', title: 'Second' },
+    })
+    p2.catch(() => {})
+    await waitFor(() => editBodiesRead >= 2, { label: 'second edit request body read' })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(
+      sawSecondFollowBeforeFirstRenameDone,
+      false,
+      'second edit must not open workspace/follow before first rename finishes',
+    )
+    assert.equal(maxInFlight, 1, 'second mutation on same workspaceId must wait for first')
+    releaseFirstRename()
+    const [r1, r2] = await Promise.all([p1, p2])
+    assert.equal(r1.status, 200)
+    assert.equal(r2.status, 200)
+    assert.equal(followCalls, 2)
+    assert.equal(sawSecondFollowBeforeFirstRenameDone, false)
+    assert.equal(maxInFlight, 1)
+    assert.equal(state.workspaces.get('ws-lock').title, 'Second')
+  } finally {
+    releaseFirstRename()
+    await Promise.allSettled([p1, p2].filter(Boolean))
+  }
 })
 
 test('P1-03: replayRequestBody cancels cleanly under Readable.toWeb(req).getReader().cancel() with zero uncaught errors', async (t) => {
@@ -1160,6 +1207,7 @@ test('P1-04: client disconnect during rename prevents subsequent updateEnvironme
   fs.mkdirSync(dirA, { recursive: true })
   fs.mkdirSync(dirB, { recursive: true })
 
+  let renameSignal
   let markRenameStarted
   const renameStarted = new Promise((resolve) => {
     markRenameStarted = resolve
@@ -1171,6 +1219,7 @@ test('P1-04: client disconnect during rename prevents subsequent updateEnvironme
   const { srv, state } = await makeRelayHarness(cleanup, base, {
     invokeImpl: async (call) => {
       if (call.namespace === 'workspace' && call.method === 'rename') {
+        renameSignal = call.signal
         markRenameStarted()
         await renameGate
       }
@@ -1186,13 +1235,14 @@ test('P1-04: client disconnect during rename prevents subsequent updateEnvironme
   })
   state.environments.set('env-abort', {
     environmentId: 'env-abort',
-    resources: [{ kind: 'dir', path: dirA }],
+    resources: [{ kind: 'dir', path: dirA }, { kind: 'dir', path: dirB }],
   })
+  cleanup.add(() => releaseRename())
 
   const payload = JSON.stringify({
     workspaceId: 'ws-abort',
     title: 'New',
-    resources: [{ kind: 'dir', path: dirA }, { kind: 'dir', path: dirB }],
+    resources: [{ kind: 'dir', path: dirB }, { kind: 'dir', path: dirA }],
   })
   const req = http.request({
     host: '127.0.0.1',
@@ -1209,10 +1259,12 @@ test('P1-04: client disconnect during rename prevents subsequent updateEnvironme
   req.end(payload)
 
   await renameStarted
+  assert.ok(renameSignal, 'workspace/rename must receive an AbortSignal')
+  assert.equal(renameSignal.aborted, false, 'rename signal must not be aborted before client disconnect')
   req.destroy()
-  await new Promise((resolve) => setTimeout(resolve, 25))
+  await waitFor(() => renameSignal.aborted === true, { label: 'rename AbortSignal aborted on client disconnect' })
   releaseRename()
-  await new Promise((resolve) => setTimeout(resolve, 25))
+  await waitFor(() => srv.getActiveHandlers() === 0, { label: 'edit handler settled after disconnect' })
   assert.equal(
     state.calls.some((c) => c.namespace === 'workspace' && c.method === 'updateEnvironment'),
     false,
