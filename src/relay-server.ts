@@ -356,6 +356,19 @@ export function loadServerId(home: string): string {
  * from here (compositions without that package installed — tests, Electron —
  * report `'unknown'`). Never throws.
  */
+/**
+ * Return the OS home directory with symlinks resolved (e.g. `/tmp` ->
+ * `/private/tmp` on macOS) so `~/` abbreviation matches realpathed paths.
+ */
+export function canonicalHome(): string {
+  const home = homedir()
+  try {
+    return realpathSync(home)
+  } catch {
+    return home
+  }
+}
+
 export function resolveDshVersion(): string {
   const fromEnv = process.env.DSH_CLIENT_VERSION
   if (typeof fromEnv === 'string' && fromEnv !== '') return fromEnv
@@ -1242,7 +1255,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       allow: options.getAllowRemoteWorkspaceManage?.() === true,
       allowedRoots: options.getRemoteWorkspaceRoots?.() ?? [],
       platform: process.platform,
-      homeDir: homedir(),
+      homeDir: canonicalHome(),
     }),
     fsLimiter: options.fsLimiter,
     checkSessionActivity: options.checkSessionActivity,
@@ -1314,7 +1327,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         // Advertise supported relay capabilities so upgraded clients can target
         // `models/catalog` directly while older relays stay on `session/modelCatalog`.
         capabilities,
-        ...(allowWorkspaceManage ? { hostPlatform: process.platform, hostHome: homedir() } : {}),
+        ...(allowWorkspaceManage ? { hostPlatform: process.platform, hostHome: canonicalHome() } : {}),
         ...(deviceNameHeaderOf(req) !== undefined ? { deviceName: deviceNameHeaderOf(req) } : {}),
       })
       return

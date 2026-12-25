@@ -218,6 +218,108 @@ function removeSessionQueryParam(): void {
   }
 }
 
+const REMOTE_SESSION_OPEN_TIMEOUT_MS = 8_000
+
+/**
+ * Open a freshly created remote session only after `sessions.list` delivers
+ * it via `session/follow`. Calling `uiWorkspace.openSession` earlier throws
+ * `sessions.retain: unknown session`. At most one waiter stays active.
+ */
+function createRemoteSessionOpener(ctx: ClientContext): { open(id: SessionId): void; dispose(): void } {
+  let cancelPending: (() => void) | undefined
+  let disposed = false
+  let seq = 0
+  const cancel = (): void => {
+    seq += 1
+    const stop = cancelPending
+    cancelPending = undefined
+    stop?.()
+  }
+  const open = (id: SessionId): void => {
+    if (disposed) return
+    cancel()
+    const mySeq = seq
+    const sessions = ctx.get('sessions') as {
+      list?: {
+        getSnapshot(): { byId?: Readonly<Record<string, unknown>> }
+        subscribe(fn: () => void): () => void
+      }
+    } | undefined
+    const readyUi = (): UiWorkspaceLike | undefined => {
+      const ui = ctx.get('uiWorkspace') as UiWorkspaceLike | undefined
+      if (ui === undefined) return undefined
+      if (sessions?.list !== undefined && sessions.list.getSnapshot()?.byId?.[id] === undefined) {
+        return undefined
+      }
+      return ui
+    }
+    const immediateUi = readyUi()
+    if (immediateUi !== undefined) {
+      try {
+        immediateUi.openSession(id)
+      } catch {
+      }
+      return
+    }
+    const list = sessions?.list
+    if (list === undefined || typeof list.subscribe !== 'function') {
+      const ui = ctx.get('uiWorkspace') as UiWorkspaceLike | undefined
+      if (ui === undefined) {
+        console.warn('[dsh-zen-remote] uiWorkspace service unavailable; cannot open session', id)
+        return
+      }
+      try {
+        ui.openSession(id)
+      } catch {
+      }
+      return
+    }
+    let done = false
+    let off: (() => void) | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const finish = (): void => {
+      if (done) return
+      done = true
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+      const unsubscribe = off
+      off = undefined
+      unsubscribe?.()
+      if (cancelPending === finish) cancelPending = undefined
+    }
+    const scheduleOpen = (ui: UiWorkspaceLike): void => {
+      finish()
+      const invoke = (): void => {
+        if (disposed || mySeq !== seq) return
+        try {
+          ui.openSession(id)
+        } catch {
+        }
+      }
+      if (typeof queueMicrotask === 'function') queueMicrotask(invoke)
+      else setTimeout(invoke, 0)
+    }
+    const onUpdate = (): void => {
+      if (done || disposed || mySeq !== seq) return
+      const ui = readyUi()
+      if (ui !== undefined) scheduleOpen(ui)
+    }
+    cancelPending = finish
+    timer = setTimeout(finish, REMOTE_SESSION_OPEN_TIMEOUT_MS)
+    off = list.subscribe(onUpdate)
+    onUpdate()
+  }
+  return {
+    open,
+    dispose: () => {
+      disposed = true
+      cancel()
+    },
+  }
+}
+
 function openSessionFromRoute(ctx: ClientContext, sessionId: SessionId): () => void {
   let consumed = false
   let cancelled = false
@@ -407,6 +509,8 @@ export function apply(ctx: ClientContext): void {
       ),
     )
   }
+  const remoteSessionOpener = createRemoteSessionOpener(ctx)
+  ctx.effect(() => () => remoteSessionOpener.dispose(), 'dsh-zen-remote: remote workspace open session')
   ctx.slots.inject('shell.overlay', () => {
     const workspacesExt = ctx.workspaces as unknown as {
       environments?: {
@@ -422,9 +526,7 @@ export function apply(ctx: ClientContext): void {
         locale: NS,
         inject: () => ({
           openSession: (id: SessionId) => {
-            const ui = ctx.get('uiWorkspace') as UiWorkspaceLike | undefined
-            if (ui === undefined) console.warn('[dsh-zen-remote] uiWorkspace service unavailable; cannot open session', id)
-            else ui.openSession(id)
+            remoteSessionOpener.open(id)
           },
           hooks: {
             environments: workspacesExt.environments ?? NO_ENVIRONMENTS_SOURCE,

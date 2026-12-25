@@ -199,7 +199,7 @@ html[data-ds-theme-source="light"] [data-zen-remote="compact-dir-browser"] {
   flex: 1 1 180px;
   min-width: 0;
   min-height: 36px;
-  padding: 7px 10px;
+  padding: 8px 10px;
   box-sizing: border-box;
   border-radius: 8px;
   border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
@@ -207,11 +207,11 @@ html[data-ds-theme-source="light"] [data-zen-remote="compact-dir-browser"] {
   color: var(--dsw-alias-label-primary, var(--zr-label-primary, ${A11Y_LIGHT_COLORS.labelPrimary}));
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12.5px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  display: flex;
-  align-items: center;
+  display: block;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.4;
 }
 [data-zen-remote="ws-manage-modal"] .zr-ws-pathValue[data-empty="true"] {
   color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, ${A11Y_LIGHT_COLORS.labelSecondary}));
@@ -248,9 +248,10 @@ html[data-ds-theme-source="light"] [data-zen-remote="compact-dir-browser"] {
 [data-zen-remote="ws-manage-modal"] .zr-ws-folderPath {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12.5px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.4;
 }
 [data-zen-remote="ws-manage-modal"] .zr-ws-badges {
   display: flex;

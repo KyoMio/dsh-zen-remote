@@ -4,6 +4,10 @@ import type { RenderFactorySlot } from '@deepseek-ai/dsh-client-ui-slots'
 import { ModalDialog } from '../a11y/ModalDialog.tsx'
 import type { SessionId } from '../compat/types.ts'
 import { abbreviateRemotePath } from '../../client-data/remote-path.ts'
+import {
+  pinVisibleRemoteWorkspace,
+  unpinVisibleRemoteWorkspace,
+} from '../../client-data/remote-workspace-visibility.ts'
 import { getRemoteStatusStore, type RemoteStatusSnapshot, type RemoteStatusStore } from '../../client-data/remote-status.ts'
 import { parseRemoteWorkspaceTitle } from '../../client-data/remote-workspace-sidebar.ts'
 import {
@@ -717,15 +721,23 @@ export function RemoteWorkspaceModals({
           setErrorMessage(res.error.message || t('wsManage.genericError'))
           return
         }
-        if (res.virtualSessionId !== null && res.virtualSessionId !== '') {
-          openSession(res.virtualSessionId as SessionId)
+        if (!isLocalSelected && typeof res.virtualWorkspaceId === 'string' && res.virtualWorkspaceId !== '') {
+          pinVisibleRemoteWorkspace(res.virtualWorkspaceId)
         }
         const warnings: string[] = []
         if (!res.created) warnings.push(t('wsManage.createExistingNotice'))
         if (res.renameError) warnings.push(t('wsManage.createRenameWarn', { message: res.renameError }))
         if (res.initialSessionError) warnings.push(t('wsManage.createSessionWarn', { message: res.initialSessionError }))
         if (warnings.length > 0) showToast(warnings.join(' '))
+        const nextSessionId = res.virtualSessionId
         closeModal()
+        if (nextSessionId !== null && nextSessionId !== '') {
+          try {
+            openSession(nextSessionId as SessionId)
+          } catch {
+            // Host session store may not have received session/follow yet.
+          }
+        }
       },
       (err: unknown) => {
         if (actionSeq !== actionSeqRef.current || reqSeq !== requestSeqRef.current || controller?.signal.aborted) {
@@ -816,6 +828,12 @@ export function RemoteWorkspaceModals({
           }
           return
         }
+        if (!isLocalSelected) {
+          unpinVisibleRemoteWorkspace(request.workspaceId)
+          if (typeof res.virtualWorkspaceId === 'string' && res.virtualWorkspaceId !== '') {
+            unpinVisibleRemoteWorkspace(res.virtualWorkspaceId)
+          }
+        }
         setDeletePhase('awaiting-follow-remove')
       },
       (err: unknown) => {
@@ -889,10 +907,10 @@ export function RemoteWorkspaceModals({
     : (activeServer !== undefined ? formatHostBadge(activeServer) : undefined)
   const unavailableSet = new Set(editDraft?.unavailablePaths ?? [])
   const modalTitle = request.mode === 'create'
-    ? t('wsManage.createTitle')
+    ? t(isLocalSelected ? 'wsManage.localCreateTitle' : 'wsManage.createTitle')
     : request.mode === 'edit'
-      ? t('wsManage.editTitle')
-      : t('wsManage.deleteTitle')
+      ? t(isLocalSelected ? 'wsManage.localEditTitle' : 'wsManage.editTitle')
+      : t(isLocalSelected ? 'wsManage.localDeleteTitle' : 'wsManage.deleteTitle')
 
   const statusNoticeNode = !effectiveReady ? (
     <p className="zr-ws-notice" role="status">{t('wsManage.checkingHost')}</p>
@@ -959,7 +977,7 @@ export function RemoteWorkspaceModals({
               ) : null}
 
               <div className="zr-ws-field">
-                <span className="zr-ws-label">{t('wsManage.folderLabel')}</span>
+                <span className="zr-ws-label">{t(isLocalSelected ? 'wsManage.localPathLabel' : 'wsManage.folderLabel')}</span>
                 <div className="zr-ws-pathRow">
                   <span
                     className="zr-ws-pathValue"
@@ -968,7 +986,7 @@ export function RemoteWorkspaceModals({
                   >
                     {selectedPath !== ''
                       ? abbreviateRemotePath(selectedPath, displayHome, displayPlatform)
-                      : t('wsManage.noFolderSelected')}
+                      : t(isLocalSelected ? 'wsManage.localNoFolderSelected' : 'wsManage.noFolderSelected')}
                   </span>
                   <button
                     type="button"
@@ -976,7 +994,7 @@ export function RemoteWorkspaceModals({
                     disabled={!canInteractWithServer || controlsLocked}
                     onClick={() => setDirBrowserOpen(true)}
                   >
-                    {t('wsManage.browseFolder')}
+                    {t(isLocalSelected ? 'wsManage.localBrowseBtn' : 'wsManage.browseFolder')}
                   </button>
                 </div>
               </div>
@@ -1189,7 +1207,7 @@ export function RemoteWorkspaceModals({
                 <span className="zr-ws-hostBadge">{activeHostBadge}</span>
               ) : null}
               <p className="zr-ws-deleteText">
-                {t('wsManage.deleteConfirmBody', { name: cleanDisplayName || request.workspaceId })}
+                {t(isLocalSelected ? 'wsManage.localDeleteConfirm' : 'wsManage.deleteConfirmBody', { name: cleanDisplayName || request.workspaceId })}
               </p>
               <p className="zr-ws-deleteHint">{t('wsManage.deleteSafeNote')}</p>
               {deletePhase === 'awaiting-follow-remove' ? (

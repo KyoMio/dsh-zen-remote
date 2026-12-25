@@ -3,8 +3,11 @@ import { test } from 'node:test'
 
 import {
   REMOTE_HIDDEN_WORKSPACE_ATTR,
+  clearPinnedVisibleRemoteWorkspaces,
   hasActiveRemoteSession,
   hiddenRemoteWorkspaceIds,
+  pinVisibleRemoteWorkspace,
+  unpinVisibleRemoteWorkspace,
 } from '../src/client-data/remote-workspace-visibility.ts'
 import { installRemoteWorkspaceVisibility } from '../src/client/effects/remote-workspace-visibility.ts'
 import { CLIENT_CONFIG_CHANGED_EVENT } from '../src/client/client-config.ts'
@@ -317,4 +320,75 @@ test('T9: MutationObserver coalesces burst DOM mutations into a single syncDom p
   assert.equal(rafQueue.length, 1)
   for (const stop of cleanups) stop()
   assert.equal(rafQueue.length, 0, 'disposal must cancel pending rAF')
+})
+
+test('pinned remote workspace stays visible with only a blank session while unpinned blank stays hidden', async (t) => {
+  const srv = 'feedface'
+  const pinnedWsId = `zr~${srv}~created-ws`
+  const defaultWsId = `zr~${srv}~default-workspace`
+  clearPinnedVisibleRemoteWorkspaces()
+  t.after(() => clearPinnedVisibleRemoteWorkspaces())
+
+  const body = makeElement('body')
+  const tree = body.appendChild(makeElement('div', { role: 'tree' }))
+  const pinnedSection = tree.appendChild(makeElement('div'))
+  const pinnedRow = pinnedSection.appendChild(makeElement('div', { role: 'treeitem', 'data-row-key': `workspace:${pinnedWsId}` }))
+  const defaultSection = tree.appendChild(makeElement('div'))
+  const defaultRow = defaultSection.appendChild(makeElement('div', { role: 'treeitem', 'data-row-key': `workspace:${defaultWsId}` }))
+
+  const originalDoc = globalThis.document
+  const originalWin = globalThis.window
+  globalThis.document = { body, querySelectorAll: (sel) => body.querySelectorAll(sel) }
+  globalThis.window = { addEventListener: () => {}, removeEventListener: () => {} }
+  t.after(() => {
+    globalThis.document = originalDoc
+    globalThis.window = originalWin
+  })
+
+  const wsSnap = {
+    items: [
+      { workspaceId: pinnedWsId, sessionIds: [`zr~${srv}~s-new-blank`] },
+      { workspaceId: defaultWsId, sessionIds: [`zr~${srv}~s-default-blank`] },
+    ],
+    archivedSessionIds: [],
+  }
+  const sessSnap = {
+    byId: {
+      [`zr~${srv}~s-new-blank`]: { blank: true },
+      [`zr~${srv}~s-default-blank`]: { blank: true },
+      [`zr~${srv}~s-other`]: { blank: false },
+    },
+  }
+  const cleanups = []
+  const ctx = {
+    get: (name) => {
+      if (name === 'workspaces') return { list: { getSnapshot: () => wsSnap, subscribe: () => () => {} } }
+      if (name === 'sessions') return { list: { getSnapshot: () => sessSnap, subscribe: () => () => {} } }
+      if (name === 'uiSession') return { current: { value: { key: `zr~${srv}~s-other` }, subscribe: () => () => {} } }
+      return undefined
+    },
+    effect: (fn) => {
+      const stop = fn()
+      if (typeof stop === 'function') cleanups.push(stop)
+    },
+  }
+  t.after(() => {
+    for (const stop of cleanups) stop()
+  })
+
+  installRemoteWorkspaceVisibility(ctx, {
+    probeRole: async () => 'client',
+    readConfig: async () => ({ hideInactiveRemoteWorkspaces: true }),
+  })
+  await new Promise((r) => setTimeout(r, 0))
+
+  assert.equal(pinnedRow.getAttribute(REMOTE_HIDDEN_WORKSPACE_ATTR), '1')
+  assert.equal(defaultRow.getAttribute(REMOTE_HIDDEN_WORKSPACE_ATTR), '1')
+
+  pinVisibleRemoteWorkspace(pinnedWsId)
+  assert.equal(pinnedRow.getAttribute(REMOTE_HIDDEN_WORKSPACE_ATTR), null, 'pinned blank remote workspace stays visible')
+  assert.equal(defaultRow.getAttribute(REMOTE_HIDDEN_WORKSPACE_ATTR), '1', 'unpinned default-workspace stays hidden')
+
+  unpinVisibleRemoteWorkspace(pinnedWsId)
+  assert.equal(pinnedRow.getAttribute(REMOTE_HIDDEN_WORKSPACE_ATTR), '1', 'unpinning restores hide behavior')
 })

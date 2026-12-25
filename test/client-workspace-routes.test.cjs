@@ -3964,3 +3964,48 @@ test('R6 MF-6: revoked and unpaired clear cwd children, lastFollowedSession, and
     }
   }
 })
+
+test('Bug C: remote-status returns canonicalized top-level hostHome/hostPlatform when workspaceManage is enabled', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const fs = require('node:fs')
+  const os = require('node:os')
+  const routes = await loadRoutes()
+  const remoteStatus = await loadRemoteStatus()
+  const { canonicalHome } = await import(pathToFileURL(path.join(ROOT, 'lib', 'relay-server.js')).href)
+
+  const expectedHome = fs.realpathSync(os.homedir())
+  assert.equal(canonicalHome(), expectedHome)
+
+  const srvA = makeFakeWsClient({ serverId: SRV_A })
+  const pool = fakePool([
+    { entryId: 'e1', serverId: SRV_A, serverName: 'Host A', serverUrl: 'http://10.0.0.1:3080', client: srvA.client },
+  ])
+  const { url: poolUrl } = await startServer(cleanup, routes.createClientHandler({
+    admit: () => ({ peer: {} }),
+    getRowConfig: () => ({ role: 'peer' }),
+    pool,
+    getAllowRemoteWorkspaceManage: () => true,
+  }))
+  const poolBody = await (await fetch(`${poolUrl}${routes.CLIENT_REMOTE_STATUS_ROUTE}`)).json()
+  assert.equal(poolBody.workspaceManage, true)
+  assert.equal(poolBody.hostHome, expectedHome)
+  assert.equal(poolBody.hostPlatform, process.platform)
+  const parsedPool = remoteStatus.parseRemoteStatusBody(poolBody, 42)
+  assert.equal(parsedPool.hostHome, expectedHome)
+  assert.equal(parsedPool.hostPlatform, process.platform)
+  assert.equal(parsedPool.servers[SRV_A].hostHome, '/Users/dev')
+
+  const { url: hostUrl } = await startServer(cleanup, routes.createClientHandler({
+    admit: () => ({ peer: {} }),
+    getRowConfig: () => ({ role: 'host' }),
+    remoteStatusOnly: true,
+    getAllowRemoteWorkspaceManage: () => true,
+  }))
+  const hostBody = await (await fetch(`${hostUrl}${routes.CLIENT_REMOTE_STATUS_ROUTE}`)).json()
+  assert.equal(hostBody.workspaceManage, true)
+  assert.equal(hostBody.hostHome, expectedHome)
+  assert.equal(hostBody.hostPlatform, process.platform)
+  const parsedHost = remoteStatus.parseRemoteStatusBody(hostBody, 43)
+  assert.equal(parsedHost.hostHome, expectedHome)
+  assert.equal(parsedHost.hostPlatform, process.platform)
+})

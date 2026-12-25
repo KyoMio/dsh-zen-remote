@@ -216,7 +216,10 @@ function relayPathOk(url) {
   var raw = String(url || '/').split('?')[0]
   var normalized
   try { normalized = new URL(raw, 'http://x').pathname } catch (e) { return false }
-  return normalized === raw && raw.indexOf(RELAY_PREFIX) === 0
+  if (normalized !== raw || raw.indexOf(RELAY_PREFIX) !== 0) return false
+  var decoded
+  try { decoded = decodeURIComponent(raw) } catch (e) { return false }
+  return decoded === raw
 }
 const PAIR_CODE_TTL_MS = 10 * 60 * 1000
 const PAIR_MAX_FAILS = 5

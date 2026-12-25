@@ -2294,3 +2294,167 @@ test('MF-06: RemoteWorkspaceModals requires fresh refresh() resolution before al
   assert.equal(failedBtn.props.disabled, true, 'failed refresh must keep controls disabled')
   reactHarness.unmount('mf06')
 })
+
+test('Bug A & B: remote create pins virtualWorkspaceId and closes modal even when openSession throws; delete unpins it', async (t) => {
+  const prevWindow = globalThis.window
+  globalThis.window = createFakeWindow()
+  t.after(() => { globalThis.window = prevWindow })
+
+  const reactHarness = createReactHarness()
+  const loadTs = createTsLoader({
+    react: reactHarness.fakeReact,
+    'react/jsx-runtime': reactHarness.fakeJsxRuntime,
+  })
+  const locales = loadTs('client/locales.ts')
+  const visMod = loadTs('client-data/remote-workspace-visibility.ts')
+  const modalsMod = loadTs('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  visMod.clearPinnedVisibleRemoteWorkspaces()
+  t.after(() => visMod.clearPinnedVisibleRemoteWorkspaces())
+
+  const srv = 'a1b2c3d4'
+  const virtWsId = `zr~${srv}~ws-new`
+  const virtSessId = `zr~${srv}~sess-new`
+  const opened = []
+  const statusStore = createFakeStatusStore({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'Host A',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        [srv]: {
+          state: 'online',
+          versionMismatch: false,
+          serverName: 'Host A',
+          bridgedPlugins: [],
+          capabilities: ['directory-picker/browse', 'workspace/manage'],
+          hostHome: '/Users/dev',
+          hostPlatform: 'darwin',
+        },
+      },
+      hasServersMap: true,
+      asOf: 1,
+    },
+  })
+  const api = {
+    async fsList() { return { path: '/Users/dev/proj', home: '/Users/dev', crumbs: [], entries: [], truncated: false } },
+    async fsMkdir() { return '/Users/dev/proj' },
+    async workspaceCreate() {
+      return { ok: true, created: true, workspace: { workspaceId: 'ws-new' }, virtualWorkspaceId: virtWsId, virtualSessionId: virtSessId }
+    },
+    async workspaceCheckResources() { return { ok: true, unavailable: [] } },
+    async workspaceEdit() { return { ok: true, renamed: true, foldersUpdated: false } },
+    async workspaceDelete() { return { ok: true, deleted: true, virtualWorkspaceId: virtWsId } },
+  }
+  const createProps = {
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession: (id) => {
+      opened.push(id)
+      throw new Error(`sessions.retain: unknown session ${id}`)
+    },
+    statusStore,
+    api,
+    t: (key, params) => {
+      let s = locales.en[key] ?? key
+      if (params) s = s.replace(/\{(\w+)\}/g, (_, k) => String(params[k] ?? `{${k}}`))
+      return s
+    },
+    initialRequest: { mode: 'create', serverId: srv },
+  }
+  let tree = reactHarness.settle('bug-ab-create', () => modalsMod.RemoteWorkspaceModals(createProps), 4)
+  findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Browse remote folder…')[0].props.onClick()
+  tree = reactHarness.settle('bug-ab-create', () => modalsMod.RemoteWorkspaceModals(createProps), 4)
+  const picker = findNodes(tree, (n) => typeof n.props?.onOpen === 'function')[0]
+  picker.props.onOpen('/Users/dev/proj')
+  tree = reactHarness.settle('bug-ab-create', () => modalsMod.RemoteWorkspaceModals(createProps), 4)
+  findNodes(tree, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+
+  tree = reactHarness.settle('bug-ab-create', () => modalsMod.RemoteWorkspaceModals(createProps), 4)
+  assert.equal(tree, null, 'create modal must close even when openSession throws')
+  assert.deepEqual(opened, [virtSessId])
+  assert.equal(visMod.getPinnedVisibleRemoteWorkspaces().has(virtWsId), true, 'remote create must pin virtualWorkspaceId')
+  reactHarness.unmount('bug-ab-create')
+
+  const deleteProps = {
+    ...createProps,
+    openSession() {},
+    useWorkspaces: (sel) => sel({ items: [{ workspaceId: virtWsId, title: 'Proj', path: '/Users/dev/proj' }] }),
+    initialRequest: { mode: 'delete', workspaceId: virtWsId, serverId: srv },
+  }
+  let delTree = reactHarness.settle('bug-ab-delete', () => modalsMod.RemoteWorkspaceModals(deleteProps), 4)
+  findNodes(delTree, (n) => n.type === 'button' && n.props?.['data-variant'] === 'danger')[0].props.onClick()
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(visMod.getPinnedVisibleRemoteWorkspaces().has(virtWsId), false, 'remote delete must unpin virtualWorkspaceId')
+  reactHarness.unmount('bug-ab-delete')
+})
+
+test('Defect D: local modals use local copy keys instead of remote copy', () => {
+  const reactHarness = createReactHarness()
+  const loadTs = createTsLoader({
+    react: reactHarness.fakeReact,
+    'react/jsx-runtime': reactHarness.fakeJsxRuntime,
+  })
+  const locales = loadTs('client/locales.ts')
+  const modalsMod = loadTs('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const statusStore = createFakeStatusStore({
+    ready: true,
+    view: { state: 'online', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: true, servers: {}, hasServersMap: true, asOf: 1 },
+  })
+  const localApi = {
+    canEditFolders: true,
+    async fsList() { return { path: '/a', home: '/a', crumbs: [], entries: [], truncated: false } },
+    async fsMkdir() { return '/a/b' },
+    async workspaceCreate() { return { ok: true, created: true, workspace: { workspaceId: 'local-1' }, virtualSessionId: null } },
+    async workspaceCheckResources() { return { ok: true, unavailable: [] } },
+    async workspaceEdit() { return { ok: true, renamed: true, foldersUpdated: false } },
+    async workspaceDelete() { return { ok: true, deleted: true } },
+  }
+  const t = (key, params) => {
+    let s = locales.en[key] ?? key
+    if (params) s = s.replace(/\{(\w+)\}/g, (_, k) => String(params[k] ?? `{${k}}`))
+    return s
+  }
+  const baseProps = {
+    useWorkspaces: (sel) => sel({ items: [{ workspaceId: 'local-1', title: 'MyRepo', path: '/a', defaultEnvironmentId: 'env-1' }] }),
+    useEnvironments: (sel) => sel([{ environmentId: 'env-1', resources: [{ kind: 'dir', path: '/a' }] }]),
+    openSession() {},
+    statusStore,
+    localApi,
+    t,
+  }
+
+  const createTree = reactHarness.settle('d-create', () => modalsMod.RemoteWorkspaceModals({ ...baseProps, initialRequest: { mode: 'create', target: 'local' } }), 4)
+  assert.match(textOf(createTree), /New workspace/)
+  assert.match(textOf(createTree), /Browse folders…/)
+  assert.equal(/remote workspace|Remote folder|Browse remote folder/.test(textOf(createTree)), false)
+  reactHarness.unmount('d-create')
+
+  const tZh = (key, params) => {
+    let s = locales.zh[key] ?? key
+    if (params) s = s.replace(/\{(\w+)\}/g, (_, k) => String(params[k] ?? `{${k}}`))
+    return s
+  }
+  const createTreeZh = reactHarness.settle('d-create-zh', () => modalsMod.RemoteWorkspaceModals({ ...baseProps, t: tZh, initialRequest: { mode: 'create', target: 'local' } }), 4)
+  assert.match(textOf(createTreeZh), /新建工作区/)
+  assert.match(textOf(createTreeZh), /尚未选择目录/)
+  assert.match(textOf(createTreeZh), /浏览目录…/)
+  assert.equal(/远端|远程/.test(textOf(createTreeZh)), false, 'local create modal ZH must not mention remote')
+  reactHarness.unmount('d-create-zh')
+
+  const editTree = reactHarness.settle('d-edit', () => modalsMod.RemoteWorkspaceModals({ ...baseProps, initialRequest: { mode: 'edit', target: 'local', workspaceId: 'local-1' } }), 4)
+  assert.match(textOf(editTree), /Edit workspace/)
+  assert.equal(/remote workspace/i.test(textOf(editTree)), false)
+  reactHarness.unmount('d-edit')
+
+  const deleteTree = reactHarness.settle('d-delete', () => modalsMod.RemoteWorkspaceModals({ ...baseProps, initialRequest: { mode: 'delete', target: 'local', workspaceId: 'local-1' } }), 4)
+  assert.match(textOf(deleteTree), /Delete workspace/)
+  assert.match(textOf(deleteTree), /Remove workspace "MyRepo" from the list\?/)
+  assert.equal(/remote workspace/i.test(textOf(deleteTree)), false)
+  reactHarness.unmount('d-delete')
+})

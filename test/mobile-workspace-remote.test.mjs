@@ -2376,3 +2376,51 @@ test('MF-06: MobileHome hides manage buttons on filter reopen until a fresh remo
     harness.cleanup()
   }
 })
+
+test('Bug A re-entrancy: remote session opener unsubscribes before ui.openSession so synchronous sessions.list notifications never loop', async () => {
+  const listeners = new Set()
+  const byId = {}
+  const notify = () => {
+    for (const listener of [...listeners]) listener()
+  }
+  const opened = []
+  const uiWorkspace = {
+    openSession(id) {
+      opened.push(id)
+      if (opened.length > 5) throw new Error('re-entrancy loop detected')
+      notify()
+    },
+    startSession() {},
+    archiveSession: async () => {},
+  }
+  const sessionsService = {
+    list: {
+      getSnapshot: () => ({ byId }),
+      subscribe(fn) {
+        listeners.add(fn)
+        return () => listeners.delete(fn)
+      },
+    },
+  }
+  const harness = createRoutingHarness({ phone: false, uiWorkspace })
+  try {
+    const origGet = harness.ctx.get
+    harness.ctx.get = (name) => (name === 'sessions' ? sessionsService : origGet(name))
+    harness.applyIndex()
+    const modalSlot = harness.slotConfigs.find((cfg) => cfg.id === 'zr-remote-workspace-modals')
+    assert.ok(modalSlot, 'zr-remote-workspace-modals slot registered')
+    const injected = modalSlot.inject()
+    const newId = 'zr~116c6717~session-fresh-1'
+    injected.openSession(newId)
+    assert.deepEqual(opened, [], 'must wait until sessions.list delivers the new session')
+    assert.equal(listeners.size, 1, 'subscribed to sessions.list')
+
+    byId[newId] = { sessionId: newId }
+    notify()
+    assert.equal(listeners.size, 0, 'must unsubscribe before invoking ui.openSession')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.deepEqual(opened, [newId], 'must call ui.openSession exactly once even when openSession notifies sessions.list')
+  } finally {
+    harness.cleanup()
+  }
+})

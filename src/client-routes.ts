@@ -33,7 +33,7 @@ import { relayCredentialsDigest, RelayError } from './relay-client.js'
 import type { RelayClient, RelayDirResourceInput, RelayHttpResult, RelayJsonResult } from './relay-client.js'
 import { MAX_PAIRED_SERVERS } from './relay-pool.js'
 import type { RelayPool, RelayPoolEntryView } from './relay-pool.js'
-import { resolveDshVersion } from './relay-server.js'
+import { canonicalHome, resolveDshVersion } from './relay-server.js'
 import { clearPairingOAuthIfMatches, readPairingOAuth, writePairingOAuth } from './state-store.js'
 import type { TelemetryClient } from './telemetry/client.js'
 import {
@@ -1596,6 +1596,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
                     ? 'unpaired'
                     : 'offline'
                 : remoteStatusStateOf(undefined)
+          const workspaceManage = options.getAllowRemoteWorkspaceManage?.() ?? true
           responseJson(res, 200, {
             state: topState,
             versionMismatch: (first?.client.compat?.different?.length ?? 0) > 0,
@@ -1603,7 +1604,8 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             closed: Object.fromEntries((intercept?.closedSessions ?? []).map((record) => [record.sessionId, record.reason])),
             bridgedPlugins: first !== undefined ? bridgedOf(first.serverId, first.client) : [],
             servers,
-            workspaceManage: options.getAllowRemoteWorkspaceManage?.() ?? true,
+            workspaceManage,
+            ...(workspaceManage ? { hostHome: canonicalHome(), hostPlatform: process.platform } : {}),
             ...(peerEngine !== undefined ? { peerMode: true } : {}),
             ...(peerStatus !== undefined && req.headers['x-zen-remote-via'] !== undefined
               ? { peerOverview: peerOverview(peerStatus) } : {}),
@@ -1611,6 +1613,8 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           return
         }
         const relay = options.getRelayClient?.()
+        const extras = handshakeExtras(relay?.handshakeInfo)
+        const workspaceManage = options.getAllowRemoteWorkspaceManage?.() ?? true
         responseJson(res, 200, {
           state: remoteStatusStateOf(relay),
           versionMismatch: (relay?.compat?.different?.length ?? 0) > 0,
@@ -1620,8 +1624,11 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             .filter((status) => status.bridged)
             .map((status) => status.plugin)
             .sort(),
-          ...handshakeExtras(relay?.handshakeInfo),
-          workspaceManage: options.getAllowRemoteWorkspaceManage?.() ?? true,
+          ...extras,
+          workspaceManage,
+          ...(workspaceManage && relay === undefined
+            ? { hostHome: canonicalHome(), hostPlatform: process.platform }
+            : {}),
         })
         return
       }
