@@ -187,17 +187,7 @@ function drainStream(iter, out) {
 }
 
 async function waitFor(predicate, label, timeoutMs = 1500) {
-  try {
-    return await waitForMonotonic(predicate, {
-      label: typeof label === 'function' ? 'condition' : label,
-      timeoutMs,
-    })
-  } catch (err) {
-    if (typeof label === 'function') {
-      throw new Error(`Timed out waiting for ${label()} (${err.message})`)
-    }
-    throw err
-  }
+  return waitForMonotonic(predicate, { label, timeoutMs })
 }
 
 test('I7 Guardrail ④: client workspace proxy routes enforce dual-switch via-gateway wall while other /client/* routes stay unconditionally locked', async (t) => {
@@ -3548,8 +3538,7 @@ test('R5 MF-3: remove and replace purge expanded multi-level descendants from ar
           return makeAsyncQueue().iterable
         },
       })
-      let nowCalls = 0
-      const clock = { now: () => { nowCalls += 1; return nowMs }, setTimeout, clearTimeout }
+      const clock = { now: () => nowMs, setTimeout, clearTimeout }
       const handle = installIntercept(
         mode === 'pool'
           ? {
@@ -3591,11 +3580,11 @@ test('R5 MF-3: remove and replace purge expanded multi-level descendants from ar
       await rawGateway.dispatchRpc('session/list', { args: { _request: {} } })
 
       // Make c_hidden a closed tombstone owned by w2, advance clock past hide grace.
-      const prevNowCalls = nowCalls
+      const beforeW2UpsertIdx = wsFrames.length
       remoteWs.push({ type: 'upsert', workspace: { workspaceId: 'w2', title: 'W2', sessionIds: ['keep'] } })
       await waitFor(
-        () => nowCalls > prevNowCalls,
-        `${mode}/${op} c_hidden tombstone recorded`,
+        () => wsFrames.slice(beforeW2UpsertIdx).some((f) => f.type === 'upsert' && f.workspace?.workspaceId === toVirtual(SRV_A, 'w2')),
+        `${mode}/${op} second w2 upsert`,
       )
       nowMs += 2_001
       handle.currentSessionChanged()

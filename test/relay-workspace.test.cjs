@@ -1173,6 +1173,7 @@ test('P1-04: client disconnect during rename prevents subsequent updateEnvironme
   fs.mkdirSync(dirA, { recursive: true })
   fs.mkdirSync(dirB, { recursive: true })
 
+  let renameSignal
   let markRenameStarted
   const renameStarted = new Promise((resolve) => {
     markRenameStarted = resolve
@@ -1184,6 +1185,7 @@ test('P1-04: client disconnect during rename prevents subsequent updateEnvironme
   const { srv, state } = await makeRelayHarness(cleanup, base, {
     invokeImpl: async (call) => {
       if (call.namespace === 'workspace' && call.method === 'rename') {
+        renameSignal = call.signal
         markRenameStarted()
         await renameGate
       }
@@ -1200,13 +1202,6 @@ test('P1-04: client disconnect during rename prevents subsequent updateEnvironme
   state.environments.set('env-abort', {
     environmentId: 'env-abort',
     resources: [{ kind: 'dir', path: dirA }],
-  })
-
-  let serverSawDisconnect = false
-  srv.server.on('request', (serverReq) => {
-    serverReq.once('close', () => {
-      serverSawDisconnect = true
-    })
   })
 
   const payload = JSON.stringify({
@@ -1229,8 +1224,10 @@ test('P1-04: client disconnect during rename prevents subsequent updateEnvironme
   req.end(payload)
 
   await renameStarted
+  assert.ok(renameSignal, 'workspace/rename must receive an AbortSignal')
+  assert.equal(renameSignal.aborted, false, 'rename signal must not be aborted before client disconnect')
   req.destroy()
-  await waitFor(() => serverSawDisconnect, { label: 'server observed client disconnect' })
+  await waitFor(() => renameSignal.aborted === true, { label: 'rename AbortSignal aborted on client disconnect' })
   releaseRename()
   await waitFor(() => srv.getActiveHandlers() === 0, { label: 'edit handler settled after disconnect' })
   assert.equal(
