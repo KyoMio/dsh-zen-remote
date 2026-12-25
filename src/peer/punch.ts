@@ -799,6 +799,21 @@ export interface PunchPeerInfo {
    *   explicitly provided (including `null`).
    */
   candidateSyncMode?: CandidateSyncMode
+  /**
+   * When true and `beginPunch` replaces an existing `idle` session with the
+   * same `peerPublicKeyHex`, preserve its previously learned working
+   * `endpoint` in the rebuilt session's candidates (so ordinary UDP outages
+   * can still recover on the existing mapping).
+   */
+  preserveLearnedEndpoint?: boolean
+  /**
+   * Optional bounded number of subsequent quick reprobe windows that may
+   * re-arm `predictedTargets` after the initial punch window expires.
+   * Cleared on `completeDirect`, `dropPeer`, `clearPredictedRetries`, or when
+   * prediction eligibility is lost; `predictedTargets` is always `[]` while
+   * `idle` so steady-state reprobes never spray unboundedly.
+   */
+  predictedRetryBudget?: number
 }
 
 function buildCappedCandidates(
@@ -976,6 +991,7 @@ export interface PeerPunchOptions {
    *  2-slot `pendingPings` ring. Disabled when omitted/0. */
   pingRetryDelayMs?: number
   onDirectReady?: (peerNodeId: string, info: DirectReadyInfo) => void
+  onDirectEndpointChanged?: (peerNodeId: string, info: { mode: 'lan' | 'p2p'; endpoint: string }) => void
   onPunchFallback?: (peerNodeId: string, reason: PunchFallbackReason) => void
   /** Fired once per real punch cycle started by `startPunchRounds`: the initial
    *  beginPunch, a scheduled reprobe, or an idle HELLO revival. Duplicate
@@ -1016,6 +1032,9 @@ interface PunchSession {
   predictedTargets: string[]
   /** Predicted HELLOs already sent inside the current punch round. */
   predictedSentInRound: number
+  /** Bounded retry cache for predicted targets across initial quick reprobes. */
+  predictedRetryTargets: string[]
+  predictedRetryBudget: number
   reflexiveEndpoint: string | null
   reflexiveWindowResets: number
   endpoint: string | null
@@ -1556,6 +1575,13 @@ export class PeerPunchManager {
     return [...this.lanEndpointList]
   }
 
+  /** Classify an endpoint (`lan` vs `p2p`) against current local interface IPs. */
+  classifyEndpoint(endpoint: string, prefetched?: NetworkInterfacesDict | null): 'lan' | 'p2p' {
+    const nets = prefetched !== undefined ? prefetched : this.safeReadInterfaces()
+    const localIps = nets !== null ? (this.lastLocalIps = collectLocalIps(nets)) : this.lastLocalIps
+    return classifyPunchEndpoint(endpoint, localIps)
+  }
+
   /**
    * Start (or restart) the 1000ms priority punch toward a peer: fresh
    * X25519 key, fresh nonce, HELLOs to every candidate endpoint —
@@ -1588,6 +1614,7 @@ export class PeerPunchManager {
       }
     }
     const existing = this.sessions.get(nodeId)
+    let preservedEndpoint: string | null = null
     if (existing) {
       if (existing.state === 'direct' && existing.peerPublicKeyHex === peer.peerPublicKeyHex && existing.ciphers) {
         const synced = syncSessionCandidates(existing, lanCandidates, nextReflexive, explicitReflexive, syncMode)
@@ -1595,6 +1622,8 @@ export class PeerPunchManager {
         existing.candidates = synced.candidates
         existing.predictedTargets = []
         existing.predictedSentInRound = 0
+        existing.predictedRetryTargets = []
+        existing.predictedRetryBudget = 0
         return
       }
       if (existing.state === 'punching' && existing.peerPublicKeyHex === peer.peerPublicKeyHex) {
@@ -1603,6 +1632,16 @@ export class PeerPunchManager {
           const synced = syncSessionCandidates(existing, lanCandidates, nextReflexive, explicitReflexive, syncMode)
           existing.reflexiveEndpoint = synced.reflexiveEndpoint
           existing.candidates = synced.candidates
+          const predictionPeer: PunchPeerInfo = explicitReflexive
+            ? peer
+            : { ...peer, reflexiveEndpoint: existing.reflexiveEndpoint }
+          const nextPredicted = buildPredictedEndpoints(predictionPeer, existing.candidates)
+          if (nextPredicted.length === 0) {
+            existing.predictedRetryTargets = []
+            existing.predictedRetryBudget = 0
+          } else if (existing.predictedRetryBudget > 0) {
+            existing.predictedRetryTargets = [...nextPredicted]
+          }
           return
         }
         const prevCandidates = new Set(existing.candidates)
@@ -1616,6 +1655,12 @@ export class PeerPunchManager {
           : { ...peer, reflexiveEndpoint: existing.reflexiveEndpoint }
         const nextPredicted = buildPredictedEndpoints(predictionPeer, existing.candidates)
         existing.predictedTargets = nextPredicted
+        if (nextPredicted.length === 0) {
+          existing.predictedRetryTargets = []
+          existing.predictedRetryBudget = 0
+        } else if (existing.predictedRetryBudget > 0) {
+          existing.predictedRetryTargets = [...nextPredicted]
+        }
         const addedPredicted = nextPredicted.filter((ep) => !prevPredicted.has(ep))
         const shouldResetWindow =
           peer.resetWindow === true &&
@@ -1630,16 +1675,73 @@ export class PeerPunchManager {
         }
         return
       }
+      if (
+        peer.preserveLearnedEndpoint === true &&
+        existing.peerPublicKeyHex === peer.peerPublicKeyHex &&
+        existing.endpoint !== null &&
+        parseEndpoint(existing.endpoint) !== null
+      ) {
+        preservedEndpoint = existing.endpoint
+      }
       this.clearSessionTimers(existing)
       this.sessions.delete(nodeId)
     }
+    const basePool = nextReflexive !== null ? [...lanCandidates, nextReflexive] : [...lanCandidates]
+    if (preservedEndpoint !== null) basePool.push(preservedEndpoint)
     const candidates = buildCappedCandidates(
-      nextReflexive !== null ? [...lanCandidates, nextReflexive] : lanCandidates,
-      [nextReflexive],
+      basePool,
+      [nextReflexive, preservedEndpoint],
     )
     const predictedTargets = buildPredictedEndpoints(peer, candidates)
-    const session = this.createSession(nodeId, peer.peerPublicKeyHex, candidates, predictedTargets, nextReflexive)
+    const retryBudget =
+      predictedTargets.length > 0 &&
+      typeof peer.predictedRetryBudget === 'number' &&
+      Number.isInteger(peer.predictedRetryBudget) &&
+      peer.predictedRetryBudget > 0
+        ? peer.predictedRetryBudget
+        : 0
+    const session = this.createSession(
+      nodeId,
+      peer.peerPublicKeyHex,
+      candidates,
+      predictedTargets,
+      nextReflexive,
+      retryBudget,
+    )
     this.startPunchRounds(session)
+  }
+
+  /**
+   * Ensure an eligible zero-candidate peer remains admitted in passive `idle`
+   * state so inbound signed `HELLO` packets can still revive a direct
+   * handshake without starting active punch rounds or emitting a
+   * `zero-candidates` fallback.
+   */
+  admitPassivePeer(peerNodeId: string, peerPublicKeyHex: string): void {
+    if (this.closed) return
+    const nodeId = peerNodeId.toLowerCase()
+    if (!verifySelfCertifyingNodeId(nodeId, peerPublicKeyHex)) {
+      throw new TypeError('peerNodeId is not the self-certifying hash of peerPublicKeyHex')
+    }
+    if (nodeId === this.identity.nodeId) throw new TypeError('cannot punch ourselves')
+    const existing = this.sessions.get(nodeId)
+    if (existing) {
+      if (existing.state === 'idle' && existing.peerPublicKeyHex === peerPublicKeyHex) {
+        return
+      }
+      this.clearSessionTimers(existing)
+      this.sessions.delete(nodeId)
+    }
+    const session = this.createSession(nodeId, peerPublicKeyHex, [], [], null, 0)
+    session.state = 'idle'
+    session.awaitingAck = false
+  }
+
+  clearPredictedRetries(peerNodeId: string): void {
+    const session = this.sessions.get(peerNodeId.toLowerCase())
+    if (!session) return
+    session.predictedRetryTargets = []
+    session.predictedRetryBudget = 0
   }
 
   /**
@@ -1803,6 +1905,8 @@ export class PeerPunchManager {
       this.clearSessionTimers(session)
       session.predictedTargets = []
       session.predictedSentInRound = 0
+      session.predictedRetryTargets = []
+      session.predictedRetryBudget = 0
     }
     this.sessions.delete(nodeId)
   }
@@ -1869,6 +1973,7 @@ export class PeerPunchManager {
     candidates: string[],
     predictedTargets: string[],
     reflexiveEndpoint: string | null = null,
+    predictedRetryBudget = 0,
   ): PunchSession {
     const session: PunchSession = {
       peerNodeId: nodeId,
@@ -1883,6 +1988,8 @@ export class PeerPunchManager {
       candidates,
       predictedTargets,
       predictedSentInRound: 0,
+      predictedRetryTargets: predictedRetryBudget > 0 && predictedTargets.length > 0 ? [...predictedTargets] : [],
+      predictedRetryBudget: predictedRetryBudget > 0 && predictedTargets.length > 0 ? predictedRetryBudget : 0,
       reflexiveEndpoint,
       reflexiveWindowResets: 0,
       endpoint: null,
@@ -2138,6 +2245,13 @@ export class PeerPunchManager {
       : this.reprobeIntervalMsOrDefault()
     this.armTimer(session, () => {
       if (this.closed || session.state !== 'idle') return
+      if (session.predictedRetryBudget > 0 && session.predictedRetryTargets.length > 0) {
+        session.predictedRetryBudget -= 1
+        session.predictedTargets = session.predictedRetryTargets.filter((ep) => !session.candidates.includes(ep))
+        if (session.predictedRetryBudget === 0) {
+          session.predictedRetryTargets = []
+        }
+      }
       this.startPunchRounds(session)
     }, delay)
   }
@@ -2162,7 +2276,9 @@ export class PeerPunchManager {
       this.clearPingRetryTimer(session)
       session.pendingPings.length = 0
       this.options.onDirectLost?.(session.peerNodeId)
-      this.scheduleReprobe(session)
+      if (this.sessions.get(session.peerNodeId) === session && session.state === 'idle') {
+        this.scheduleReprobe(session)
+      }
     }
     const initialRemaining = session.lastSeen + lostAfterMs - this.clock.now()
     this.armTimer(session, onLossDeadline, Math.max(1, initialRemaining))
@@ -2421,19 +2537,37 @@ export class PeerPunchManager {
       session.peerEphPubHex = peerEphPubHex
       session.ciphers = ciphers
     }
-    session.endpoint = formatEndpoint(rinfo.address, rinfo.port)
+    const prevEndpoint = session.endpoint
+    const nextEndpoint = formatEndpoint(rinfo.address, rinfo.port)
+    session.endpoint = nextEndpoint
     this.clearDirectRetryTimer(session)
     const pairKey = `${session.myEph.publicKeyHex}|${peerEphPubHex}`
-    if (session.state === 'direct' && session.derivedPair === pairKey) return true
+    if (session.state === 'direct' && session.derivedPair === pairKey) {
+      if (prevEndpoint !== nextEndpoint) {
+        this.notifyDirectEndpointChanged(session, nextEndpoint)
+      }
+      return true
+    }
     session.derivedPair = pairKey
     this.completeDirect(session, session.ciphers)
     return true
+  }
+
+  private notifyDirectEndpointChanged(session: PunchSession, endpoint: string): void {
+    const mode = this.classifyEndpoint(endpoint)
+    try {
+      this.options.onDirectEndpointChanged?.(session.peerNodeId, { mode, endpoint })
+    } catch {
+      // A listener bug must never wound the state machine.
+    }
   }
 
   private completeDirect(session: PunchSession, ciphers: PeerSessionCiphers): void {
     session.state = 'direct'
     session.predictedTargets = []
     session.predictedSentInRound = 0
+    session.predictedRetryTargets = []
+    session.predictedRetryBudget = 0
     session.lastSeen = this.clock.now()
     // New direct epoch: the silent-reprobe backoff restarts at 5s and a
     // stale outstanding PING from a previous epoch is forgotten (otherwise
@@ -2445,10 +2579,8 @@ export class PeerPunchManager {
     this.clearSessionTimers(session)
     this.startKeepalive(session)
     const endpoint = session.endpoint ?? ''
-    const nets = this.safeReadInterfaces()
-    const localIps = nets !== null ? (this.lastLocalIps = collectLocalIps(nets)) : this.lastLocalIps
     this.options.onDirectReady?.(session.peerNodeId, {
-      mode: classifyPunchEndpoint(endpoint, localIps),
+      mode: this.classifyEndpoint(endpoint),
       endpoint,
       rttMs: session.rttMs ?? 0,
       ciphers,
@@ -2486,10 +2618,14 @@ export class PeerPunchManager {
     rinfo: { address: string; port: number },
   ): void {
     session.lastSeen = this.clock.now()
-    session.endpoint = formatEndpoint(rinfo.address, rinfo.port)
+    const prevEndpoint = session.endpoint
+    const nextEndpoint = formatEndpoint(rinfo.address, rinfo.port)
+    session.endpoint = nextEndpoint
     if (session.state !== 'direct' && session.ciphers && session.peerEphPubHex) {
       session.derivedPair = `${session.myEph.publicKeyHex}|${session.peerEphPubHex}`
       this.completeDirect(session, session.ciphers)
+    } else if (session.state === 'direct' && prevEndpoint !== nextEndpoint) {
+      this.notifyDirectEndpointChanged(session, nextEndpoint)
     }
     if (header.frameType === PeerFrameType.PING) {
       if (session.state === 'direct') {
