@@ -4316,6 +4316,28 @@ test('CompactRemoteDirectoryBrowser real ModalDialog + useFocusTrap: inline form
   assert.equal(byPlaceholder('Enter remote absolute path')[0].value, '/new/draft', 'cancelled jump resolving late must not overwrite new pathDraft')
   assert.equal(doc.activeElement, byPlaceholder('Enter remote absolute path')[0])
 
+  // P1 Item 1c: submitting /b and editing pathInput to /c before /b resolves must keep editingPath open with /c and retain focus
+  byPlaceholder('Enter remote absolute path')[0].props.onChange({ target: { value: '/b' } })
+  mounted.settle()
+  const editDuringSubmitDeferred = createDeferred()
+  nextListDeferred = editDuringSubmitDeferred
+  byClass('zr-dir-pathForm')[0].props.onSubmit({ preventDefault() {} })
+  mounted.settle()
+  byPlaceholder('Enter remote absolute path')[0].props.onChange({ target: { value: '/c' } })
+  mounted.settle()
+  editDuringSubmitDeferred.resolve({
+    path: '/b',
+    home: '/home/dev',
+    crumbs: [{ name: 'b', path: '/b', hidden: false }],
+    entries: [{ name: 'child-b', path: '/b/child-b', hidden: false }],
+    truncated: false,
+  })
+  await flushAsync()
+  mounted.settle()
+  assert.equal(byClass('zr-dir-pathForm').length, 1, 'editing pathInput while submit is in-flight must keep editingPath open when /b resolves')
+  assert.equal(byPlaceholder('Enter remote absolute path')[0].value, '/c', 'in-flight /b resolving after edit to /c must not overwrite pathDraft')
+  assert.equal(doc.activeElement, byPlaceholder('Enter remote absolute path')[0], 'in-flight /b resolving after edit to /c must keep focus on pathInput')
+
   // Escape while locked (busy=true) must not close path form or modal (tested via real Escape dispatch)
   busy = true
   mounted.settle()

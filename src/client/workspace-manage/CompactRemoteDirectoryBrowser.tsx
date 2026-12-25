@@ -511,7 +511,10 @@ export function CompactRemoteDirectoryBrowser({
               placeholder={t(isLocal ? 'wsManage.localDirPathPlaceholder' : 'wsManage.dirPathPlaceholder')}
               aria-label={t(isLocal ? 'wsManage.localDirPathPlaceholder' : 'wsManage.dirPathPlaceholder')}
               disabled={locked}
-              onChange={(e) => setPathDraft(e.target.value)}
+              onChange={(e) => {
+                pathEditSeqRef.current += 1
+                setPathDraft(e.target.value)
+              }}
               onKeyDown={handlePathKeyDown}
             />
             <button type="submit" className="zr-dir-btn" disabled={locked || pathDraft.trim() === ''}>
