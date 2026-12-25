@@ -187,7 +187,17 @@ function drainStream(iter, out) {
 }
 
 async function waitFor(predicate, label, timeoutMs = 1500) {
-  return waitForMonotonic(predicate, { label, timeoutMs })
+  try {
+    return await waitForMonotonic(predicate, {
+      label: typeof label === 'function' ? 'condition' : label,
+      timeoutMs,
+    })
+  } catch (err) {
+    if (typeof label === 'function' && err instanceof Error && err.message.startsWith('Timed out waiting for ')) {
+      throw new Error(`Timed out waiting for ${label()} (${err.message})`)
+    }
+    throw err
+  }
 }
 
 test('I7 Guardrail ④: client workspace proxy routes enforce dual-switch via-gateway wall while other /client/* routes stay unconditionally locked', async (t) => {
