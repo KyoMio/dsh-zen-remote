@@ -2153,3 +2153,319 @@ test('Fix MF-125-2: cumulative ACK plus SACK bitmap on one frame invokes pump() 
   session.closeAll()
   assert.equal(clock.pendingCount(), 0)
 })
+
+test('Perf: lazy progress timer registers once across 100 cumulative ACKs, auto-extends, caps at 3x on non-advancing SACKs, and rearms after drain', async () => {
+  const baseClock = manualClock()
+  const progressDelays = []
+  const clock = {
+    now: () => baseClock.now(),
+    setTimeout(fn, ms) {
+      assert.ok(Number.isFinite(ms) && ms >= 0, `timer delay must be finite non-negative, got ${ms}`)
+      if (ms >= 1000 && ms !== ARQ_DEFAULT_RTO_MAX_MS) {
+        progressDelays.push({ at: baseClock.now(), ms })
+      }
+      return baseClock.setTimeout(fn, ms)
+    },
+    clearTimeout: (id) => baseClock.clearTimeout(id),
+    advance: (ms) => baseClock.advance(ms),
+    pendingCount: () => baseClock.pendingCount(),
+  }
+
+  const { session, sent } = makeSession({ chunkSize: 100, windowSize: 16, rtoMs: 120, rtoMaxMs: 1000, retryTimeoutMs: 30_000 }, clock)
+  // Write 101 fragments: 100 will be cumulatively ACKed one by one, leaving seq 100 inflight.
+  const write1 = session.write(1, Buffer.alloc(101 * 100, 0x41))
+  assert.equal(progressDelays.length, 1, 'initial send registers exactly 1 progress timer')
+  assert.equal(progressDelays[0].ms, 30_000)
+
+  for (let ack = 1; ack <= 100; ack++) {
+    clock.advance(15)
+    session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), ack)
+  }
+  // Last cumulative progress was at t = 1_500ms -> deadline is t = 31_500ms.
+  assert.equal(progressDelays.length, 1, '100 sequential cumulative ACKs reuse the single lazy progress timer')
+
+  // Advance to t = 30_000ms: initial timer fires and auto-extends by remaining 1_500ms to t = 31_500ms.
+  clock.advance(28_500)
+  assert.equal(progressDelays.length, 2, 'timer re-arms once at t=30_000ms for remaining deadline')
+  assert.deepEqual(progressDelays[1], { at: 30_000, ms: 1_500 })
+  assert.equal(sent.some((f) => f.frameType === PeerFrameType.RST), false, 'stream stays alive before extended deadline')
+
+  // Advance 1_499ms (t = 31_499ms): still alive; 1ms later (t = 31_500ms): times out and sends RST.
+  clock.advance(1_499)
+  assert.equal(sent.some((f) => f.frameType === PeerFrameType.RST), false)
+  clock.advance(1)
+  await assert.rejects(write1, /DATA no-progress timeout/)
+  assert.equal(sent.some((f) => f.streamId === 1 && f.frameType === PeerFrameType.RST), true, 'timeout sends RST')
+  session.closeAll()
+  assert.equal(clock.pendingCount(), 0)
+
+  // Non-advancing SACKs extend up to 3x retryTimeoutMs (90_000ms) cap and expire at exact cap.
+  const capClock = manualClock()
+  const { session: capSession, sent: capSent } = makeSession(
+    { chunkSize: 100, windowSize: 8, rtoMs: 120, rtoMaxMs: 1000, retryTimeoutMs: 30_000 },
+    capClock,
+  )
+  const capWrite = capSession.write(3, Buffer.alloc(100, 0x42))
+  for (let step = 1; step <= 8; step++) {
+    capClock.advance(10_000)
+    capSession.handleFrame(PeerFrameType.SACK, 3, emptyBitmap(), 0)
+  }
+  // Now at t = 80_000ms, still alive; advance to t = 89_999ms still alive, t = 90_000ms times out.
+  capClock.advance(9_999)
+  assert.equal(capSent.some((f) => f.frameType === PeerFrameType.RST), false)
+  capClock.advance(1)
+  await assert.rejects(capWrite, /DATA no-progress timeout/)
+  assert.equal(capSent.some((f) => f.streamId === 3 && f.frameType === PeerFrameType.RST), true)
+  capSession.closeAll()
+  assert.equal(capClock.pendingCount(), 0)
+
+  // Queue + inflight drain clears progress timer and next write re-arms cleanly.
+  const drainClock = manualClock()
+  const { session: drainSession, sent: drainSent } = makeSession(
+    { chunkSize: 100, windowSize: 8, retryTimeoutMs: 30_000 },
+    drainClock,
+  )
+  const first = drainSession.write(5, Buffer.alloc(100, 0x43))
+  drainClock.advance(50)
+  drainSession.handleFrame(PeerFrameType.ACK, 5, Buffer.alloc(0), 1)
+  await first
+  assert.equal(drainClock.pendingCount(), 0, 'all timers cleared after drain')
+
+  drainClock.advance(100_000)
+  const second = drainSession.write(5, Buffer.alloc(100, 0x44))
+  drainClock.advance(29_999)
+  assert.equal(drainSent.some((f) => f.frameType === PeerFrameType.RST), false)
+  drainClock.advance(1)
+  await assert.rejects(second, /DATA no-progress timeout/)
+  drainSession.closeAll()
+  assert.equal(drainClock.pendingCount(), 0)
+})
+
+test('Perf: single-copy header-reserved TX queue handles tail coalescing, standalone empty FIN, and setChunkSize shrink', async () => {
+  const { session, sent, clock } = makeSession({ chunkSize: 20, windowSize: 1, maxChunkSize: 64 })
+  // Fill window with seq 0 so subsequent writes sit in tx.queue.
+  const w0 = session.write(1, Buffer.from('01234567890123456789'))
+  assert.equal(sent.length, 1)
+  assert.deepEqual(subheaderOf(sent[0].payload).data, Buffer.from('01234567890123456789'))
+
+  // Two small writes merge onto the same queued tail fragment (6 + 5 = 11 <= 20).
+  const w1 = session.write(1, Buffer.from('hello '))
+  const w2 = session.write(1, Buffer.from('world'))
+  assert.equal(session.queuedTotal(), 1, 'small writes coalesce onto tail')
+
+  // ACK seq 0 -> merged seq 1 sends with valid 5-byte header + exact concatenated payload.
+  sent.length = 0
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 1)
+  await w0
+  assert.equal(sent.length, 1)
+  const mergedSub = subheaderOf(sent[0].payload)
+  assert.equal(mergedSub.seq, 1)
+  assert.equal(mergedSub.flags, 0)
+  assert.deepEqual(mergedSub.data, Buffer.from('hello world'))
+
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 2)
+  await Promise.all([w1, w2])
+
+  // Standalone empty finish() when queue is empty emits a 5-byte FIN-only frame.
+  sent.length = 0
+  const finP = session.finish(1)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].payload.byteLength, STREAM_HEADER_BYTES)
+  const finSub = subheaderOf(sent[0].payload)
+  assert.equal(finSub.seq, 2)
+  assert.equal(finSub.flags, STREAM_FLAG_FIN)
+  assert.equal(finSub.data.byteLength, 0)
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 3)
+  await finP
+
+  // setChunkSize() shrinks queued jumbo fragment + attached FIN and tracks waiter remaining count.
+  session.setChunkSize(64)
+  const j0 = session.write(3, Buffer.alloc(64, 0xaa))
+  const jumboData = Buffer.from('ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789')
+  const j1 = session.write(3, jumboData)
+  const jFin = session.finish(3)
+  assert.equal(session.queuedTotal(), 1)
+
+  session.setChunkSize(10)
+  assert.equal(session.queuedTotal(), 4, '36-byte queued fragment splits into 10+10+10+6')
+
+  sent.length = 0
+  session.handleFrame(PeerFrameType.ACK, 3, Buffer.alloc(0), 1)
+  await j0
+  const receivedParts = []
+  let resolvedJ1 = false
+  let resolvedJFin = false
+  j1.then(() => { resolvedJ1 = true })
+  jFin.then(() => { resolvedJFin = true })
+
+  for (let seq = 1; seq <= 4; seq++) {
+    const frame = sent.find((f) => f.streamId === 3 && subheaderOf(f.payload).seq === seq)
+    assert.ok(frame, `seq ${seq} emitted`)
+    const sub = subheaderOf(frame.payload)
+    receivedParts.push(sub.data)
+    assert.equal(sub.flags, seq === 4 ? STREAM_FLAG_FIN : 0, `only final split seq carries FIN`)
+    session.handleFrame(PeerFrameType.ACK, 3, Buffer.alloc(0), seq + 1)
+    await Promise.resolve()
+    if (seq < 4) {
+      assert.equal(resolvedJ1, false, 'write waiter must not resolve before last split fragment is ACKed')
+      assert.equal(resolvedJFin, false, 'fin waiter must not resolve before last split fragment is ACKed')
+    }
+  }
+  await Promise.all([j1, jFin])
+  assert.deepEqual(Buffer.concat(receivedParts), jumboData)
+  session.closeAll()
+  assert.equal(clock.pendingCount(), 0)
+})
+
+test('Perf: receiver in-order fast path handles direct delivery, backpressure+resume, reset/closeAll, and re-entrant handleFrame', () => {
+  const mkDataFrame = (seq, text, fin = false) => {
+    const data = Buffer.from(text)
+    const buf = Buffer.allocUnsafe(STREAM_HEADER_BYTES + data.byteLength)
+    buf[0] = fin ? STREAM_FLAG_FIN : 0
+    buf.writeUInt32BE(seq, 1)
+    data.copy(buf, STREAM_HEADER_BYTES)
+    return buf
+  }
+
+  // 1) Direct in-order delivery + backpressure fallback to rx.buffered + resume() recovery.
+  const delivered = []
+  let pauseNext = false
+  const { session: rxSession, sent: rxSent } = makeSession({
+    onStreamData: (_sid, chunk, fin) => {
+      if (pauseNext) {
+        pauseNext = false
+        return false
+      }
+      delivered.push({ text: chunk.toString(), fin })
+    },
+  })
+
+  rxSession.handleFrame(PeerFrameType.DATA, 1, mkDataFrame(0, 'aaa'), 0)
+  assert.deepEqual(delivered, [{ text: 'aaa', fin: false }])
+  assert.equal(rxSession.bufferedReceiveBytes(), 0)
+  assert.equal(rxSent.at(-1).ack, 1)
+
+  pauseNext = true
+  rxSession.handleFrame(PeerFrameType.DATA, 1, mkDataFrame(1, 'bbbb'), 0)
+  assert.deepEqual(delivered, [{ text: 'aaa', fin: false }], 'backpressured frame is not delivered yet')
+  assert.equal(rxSession.bufferedReceiveBytes(), 4, 'backpressured frame accounted in receiveBytes')
+  assert.equal(rxSent.at(-1).ack, 1, 'ack does not advance while backpressured')
+
+  rxSession.resume(1)
+  assert.deepEqual(delivered, [{ text: 'aaa', fin: false }, { text: 'bbbb', fin: false }])
+  assert.equal(rxSession.bufferedReceiveBytes(), 0, 'receiveBytes released after resume')
+  assert.equal(rxSent.at(-1).ack, 2, 'resume sends updated SACK')
+  rxSession.closeAll()
+
+  // 2) Synchronous reset() inside onStreamData aborts without sending a stale SACK.
+  const resetSends = []
+  const resetSession = new PeerArqSession({
+    clock: manualClock(),
+    sendFrame: (ft, sid, payload, ack) => {
+      resetSends.push({ ft, sid, payload: Buffer.from(payload), ack })
+    },
+    onStreamData: (sid) => {
+      resetSession.reset(sid)
+    },
+  })
+  resetSession.handleFrame(PeerFrameType.DATA, 7, mkDataFrame(0, 'boom'), 0)
+  assert.equal(resetSends.some((f) => f.ft === PeerFrameType.RST && f.sid === 7), true)
+  assert.equal(resetSends.some((f) => f.ft === PeerFrameType.SACK && f.sid === 7), false, 'no SACK after synchronous reset')
+  resetSession.closeAll()
+
+  // 3) Synchronous closeAll() inside onStreamData aborts cleanly with no SACK.
+  const closeSends = []
+  const closeSession = new PeerArqSession({
+    clock: manualClock(),
+    sendFrame: (ft, sid, payload, ack) => {
+      closeSends.push({ ft, sid, payload: Buffer.from(payload), ack })
+    },
+    onStreamData: () => {
+      closeSession.closeAll()
+    },
+  })
+  closeSession.handleFrame(PeerFrameType.DATA, 9, mkDataFrame(0, 'bye'), 0)
+  assert.equal(closeSends.length, 0, 'no frames emitted after closeAll inside onStreamData')
+
+  // 4) Re-entrant handleFrame inside onStreamData delivers subsequent frames in order with zero receiveBytes leak.
+  const reentrantDelivered = []
+  let injected = false
+  const reentrantSession = new PeerArqSession({
+    clock: manualClock(),
+    sendFrame: () => {},
+    onStreamData: (sid, chunk, fin) => {
+      reentrantDelivered.push({ text: chunk.toString(), fin })
+      if (!injected) {
+        injected = true
+        // Inject both a duplicate of seq 0 and the next frame seq 1 + FIN while seq 0 is flushing.
+        reentrantSession.handleFrame(PeerFrameType.DATA, sid, mkDataFrame(0, 'first'), 0)
+        reentrantSession.handleFrame(PeerFrameType.DATA, sid, mkDataFrame(1, 'second', true), 0)
+      }
+    },
+  })
+  reentrantSession.handleFrame(PeerFrameType.DATA, 11, mkDataFrame(0, 'first'), 0)
+  assert.deepEqual(reentrantDelivered, [
+    { text: 'first', fin: false },
+    { text: 'second', fin: true },
+  ])
+  assert.equal(reentrantSession.isRxComplete(11), true)
+  assert.equal(reentrantSession.bufferedReceiveBytes(), 0)
+  reentrantSession.closeAll()
+})
+
+test('Perf: in-order SACK reuses static EMPTY_SACK_BITMAP and onSack skips inflight scan without holes while preserving fast retransmit', async () => {
+  // Verify EMPTY_SACK_BITMAP buffer identity reuse across sequential in-order SACKs.
+  const rawSackPayloads = []
+  const rxSession = new PeerArqSession({
+    clock: manualClock(),
+    sendFrame: (ft, _sid, payload) => {
+      if (ft === PeerFrameType.SACK) rawSackPayloads.push(payload)
+    },
+    onStreamData: () => {},
+  })
+  for (let seq = 0; seq < 5; seq++) {
+    const frame = Buffer.alloc(STREAM_HEADER_BYTES + 4)
+    frame.writeUInt32BE(seq, 1)
+    rxSession.handleFrame(PeerFrameType.DATA, 1, frame, 0)
+  }
+  assert.equal(rawSackPayloads.length, 5)
+  for (const buf of rawSackPayloads) {
+    assert.equal(buf, rawSackPayloads[0], 'all empty in-order SACKs reuse the same static zero bitmap')
+    assert.deepEqual(buf, emptyBitmap())
+  }
+  rxSession.closeAll()
+
+  // Verify onSack skips tx.inflight.keys() when there is no hole, yet still fast-retransmits when a hole exists.
+  const { session: txSession, sent, clock } = makeSession({ chunkSize: 100, windowSize: 16 })
+  const write = txSession.write(1, Buffer.alloc(10 * 100, 0x55))
+  const tx = txSession.txStreams.get(1)
+  let keysCalls = 0
+  const origKeys = tx.inflight.keys.bind(tx.inflight)
+  tx.inflight.keys = () => {
+    keysCalls += 1
+    return origKeys()
+  }
+
+  // Sequential in-order SACKs advancing cumulative past dupThresh (3) must NOT scan tx.inflight.keys().
+  for (let ack = 1; ack <= 5; ack++) {
+    txSession.handleFrame(PeerFrameType.SACK, 1, emptyBitmap(), ack)
+  }
+  assert.equal(keysCalls, 0, 'in-order SACKs with no hole skip tx.inflight.keys() scan')
+
+  // Introduce a hole at seq 5 by SACKing seqs 6, 7, 8 -> fast retransmit of seq 5 triggers.
+  sent.length = 0
+  const bitmap = Buffer.alloc(8)
+  bitmap[0] = 0b1110 // bits 1, 2, 3 relative to ack=5 -> seqs 6, 7, 8
+  txSession.handleFrame(PeerFrameType.SACK, 1, bitmap, 5)
+  assert.ok(keysCalls >= 1, 'out-of-order hole enters fast-retransmit scan')
+  assert.deepEqual(
+    sent.filter((f) => f.frameType === PeerFrameType.DATA).map((f) => subheaderOf(f.payload).seq),
+    [5],
+    'missing seq 5 fast-retransmits on 3 SACKed packets above it',
+  )
+
+  txSession.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 10)
+  await write
+  txSession.closeAll()
+  assert.equal(clock.pendingCount(), 0)
+})

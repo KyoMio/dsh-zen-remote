@@ -68,6 +68,7 @@ const TELEMETRY_MAX_ENTRIES = 4_096
 const SACK_BITMAP_MIN_BYTES = 8
 const SACK_BITMAP_MAX_BYTES = 192
 const SACK_BITMAP_MAX_BITS = SACK_BITMAP_MAX_BYTES * 8
+const EMPTY_SACK_BITMAP = Buffer.alloc(SACK_BITMAP_MIN_BYTES)
 const RX_BUFFER_MAX = 2560
 
 export interface ArqClock {
@@ -156,7 +157,7 @@ interface TxFragment {
 }
 
 interface QueuedFragment {
-  data: Buffer
+  payload: Buffer
   fin: boolean
   waiters: TxWaiter[]
   finWaiter: TxWaiter | null
@@ -174,6 +175,8 @@ interface TxStream {
   highestSacked: number
   lastProgressAt: number
   progressTimer: unknown
+  progressDeadline: number | undefined
+  progressTimerAt: number
   rtoTimer: unknown
   rtoTimerAt: number
   pacingTimer: unknown
@@ -389,15 +392,21 @@ export class PeerArqSession {
     void waiter.promise.then(release, release)
     waiter.remaining = 0
     for (let offset = 0; offset < data.byteLength; offset += this.chunkSize) {
-      const slice = data.subarray(offset, Math.min(offset + this.chunkSize, data.byteLength))
+      const sliceEnd = Math.min(offset + this.chunkSize, data.byteLength)
+      const sliceLen = sliceEnd - offset
       const tail = tx.queue.length > tx.queueHead ? tx.queue[tx.queue.length - 1]! : null
-      if (tail && !tail.fin && tail.data.byteLength + slice.byteLength <= this.chunkSize) {
-        tail.data = Buffer.concat([tail.data, slice])
+      if (tail && !tail.fin && (tail.payload.byteLength - STREAM_HEADER_BYTES) + sliceLen <= this.chunkSize) {
+        const merged = Buffer.allocUnsafe(tail.payload.byteLength + sliceLen)
+        tail.payload.copy(merged, STREAM_HEADER_BYTES, STREAM_HEADER_BYTES)
+        data.copy(merged, tail.payload.byteLength, offset, sliceEnd)
+        tail.payload = merged
         tail.waiters.push(waiter)
         waiter.remaining += 1
       } else {
+        const payload = Buffer.allocUnsafe(STREAM_HEADER_BYTES + sliceLen)
+        data.copy(payload, STREAM_HEADER_BYTES, offset, sliceEnd)
         tx.queue.push({
-          data: Buffer.from(slice),
+          payload,
           fin: false,
           waiters: [waiter],
           finWaiter: null,
@@ -424,7 +433,7 @@ export class PeerArqSession {
       last.fin = true
       last.finWaiter = finWaiter
     } else {
-      tx.queue.push({ data: Buffer.alloc(0), fin: true, waiters: [], finWaiter })
+      tx.queue.push({ payload: Buffer.allocUnsafe(STREAM_HEADER_BYTES), fin: true, waiters: [], finWaiter })
     }
     this.pump(sid, tx)
     return finWaiter.promise
@@ -695,21 +704,25 @@ export class PeerArqSession {
       const rebuilt: QueuedFragment[] = []
       for (let i = tx.queueHead; i < tx.queue.length; i += 1) {
         const entry = tx.queue[i]!
-        if (entry.data.byteLength <= nextChunkSize) {
+        const dataLen = entry.payload.byteLength - STREAM_HEADER_BYTES
+        if (dataLen <= nextChunkSize) {
           rebuilt.push(entry)
           continue
         }
         modified = true
         const slices: Buffer[] = []
-        for (let off = 0; off < entry.data.byteLength; off += nextChunkSize) {
-          slices.push(Buffer.from(entry.data.subarray(off, Math.min(off + nextChunkSize, entry.data.byteLength))))
+        for (let off = 0; off < dataLen; off += nextChunkSize) {
+          const end = Math.min(off + nextChunkSize, dataLen)
+          const buf = Buffer.allocUnsafe(STREAM_HEADER_BYTES + (end - off))
+          entry.payload.copy(buf, STREAM_HEADER_BYTES, STREAM_HEADER_BYTES + off, STREAM_HEADER_BYTES + end)
+          slices.push(buf)
         }
         for (let idx = 0; idx < slices.length; idx++) {
           if (idx === slices.length - 1) {
-            rebuilt.push({ data: slices[idx], fin: entry.fin, waiters: entry.waiters, finWaiter: entry.finWaiter })
+            rebuilt.push({ payload: slices[idx], fin: entry.fin, waiters: entry.waiters, finWaiter: entry.finWaiter })
           } else {
             for (const waiter of entry.waiters) waiter.remaining += 1
-            rebuilt.push({ data: slices[idx], fin: false, waiters: [...entry.waiters], finWaiter: null })
+            rebuilt.push({ payload: slices[idx], fin: false, waiters: [...entry.waiters], finWaiter: null })
           }
         }
       }
@@ -946,12 +959,37 @@ export class PeerArqSession {
   }
 
   private armProgress(id: number, tx: TxStream, timeoutMs = this.retryTimeoutMs): void {
-    this.clock.clearTimeout(tx.progressTimer)
+    const now = this.clock.now()
+    const targetDeadline = now + timeoutMs
+    tx.progressDeadline = targetDeadline
+    if (tx.progressTimer !== null && targetDeadline >= tx.progressTimerAt) {
+      return
+    }
+    if (tx.progressTimer !== null) {
+      this.clock.clearTimeout(tx.progressTimer)
+      tx.progressTimer = null
+      tx.progressTimerAt = Infinity
+    }
+    this.scheduleProgressTimer(id, tx, targetDeadline, now)
+  }
+
+  private scheduleProgressTimer(id: number, tx: TxStream, deadline: number, now: number): void {
+    const delay = Math.max(0, deadline - now)
+    tx.progressTimerAt = deadline
     tx.progressTimer = this.clock.setTimeout(() => {
-      if (this.txStreams.get(id) !== tx) return
+      if (this.closed || this.txStreams.get(id) !== tx) return
+      tx.progressTimer = null
+      tx.progressTimerAt = Infinity
+      if (tx.progressDeadline === undefined) return
+      const firedAt = this.clock.now()
+      const remaining = tx.progressDeadline - firedAt
+      if (remaining > 0) {
+        this.scheduleProgressTimer(id, tx, tx.progressDeadline, firedAt)
+        return
+      }
       this.retire(id, new Error(`stream ${id} DATA no-progress timeout`))
       this.startReset(id)
-    }, timeoutMs)
+    }, delay)
   }
 
   private startReset(id: number): void {
@@ -992,6 +1030,8 @@ export class PeerArqSession {
         highestSacked: -1,
         lastProgressAt: this.clock.now(),
         progressTimer: null,
+        progressDeadline: undefined,
+        progressTimerAt: Infinity,
         rtoTimer: null,
         rtoTimerAt: Infinity,
         pacingTimer: null,
@@ -1153,10 +1193,9 @@ export class PeerArqSession {
         tx.queueHead = 0
       }
       const seq = tx.nextSeq++
-      const payload = Buffer.allocUnsafe(STREAM_HEADER_BYTES + queued.data.byteLength)
+      const payload = queued.payload
       payload[0] = queued.fin ? STREAM_FLAG_FIN : 0
       payload.writeUInt32BE(seq, 1)
-      queued.data.copy(payload, STREAM_HEADER_BYTES)
       const rto = this.effectiveInitialRto()
       const frag: TxFragment = {
         seq,
@@ -1250,7 +1289,7 @@ export class PeerArqSession {
     if (this.isRetired(streamId) || (this.admissionClosed && !this.active.has(streamId))) {
       const terminal = this.terminal.get(streamId)
       if (terminal && terminal.until > this.clock.now() && terminal.ack > 0) {
-        this.trySendFrame(PeerFrameType.SACK, streamId, Buffer.alloc(8), terminal.ack)
+        this.trySendFrame(PeerFrameType.SACK, streamId, EMPTY_SACK_BITMAP, terminal.ack)
       } else this.trySendFrame(PeerFrameType.RST, streamId, Buffer.alloc(0), 0)
       return
     }
@@ -1274,18 +1313,60 @@ export class PeerArqSession {
       return
     }
     const expectedBefore = rx.expected
-    const isDuplicate = rx.buffered.has(seq)
-    if (!isDuplicate) {
-      const reserve = seq === rx.expected ? 0 : Math.min(this.maxSessionBytes, this.maxStreams * ARQ_CHUNK_MAX_BYTES)
-      if (rx.buffered.size >= RX_BUFFER_MAX - (seq === rx.expected ? 0 : 1) ||
-          this.receiveBytes + data.length > this.maxSessionBytes - reserve) {
+    let isDuplicate = false
+    if (!rx.flushing && rx.buffered.size === 0 && seq === rx.expected) {
+      if (this.receiveBytes + data.length > this.maxSessionBytes) {
         this.sendImmediateSack(streamId, rx)
         return
       }
-      rx.buffered.set(seq, { data: Buffer.from(data), fin })
-      this.receiveBytes += data.length
+      const chunk = Buffer.from(data)
+      let backpressured = false
+      rx.flushing = true
+      try {
+        const accepted = this.onStreamData?.(streamId, chunk, fin)
+        if (this.rxStreams.get(streamId) !== rx) return
+        if (accepted === false) {
+          backpressured = true
+          if (!rx.buffered.has(seq)) {
+            rx.buffered.set(seq, { data: chunk, fin })
+            this.receiveBytes += chunk.length
+          }
+        } else {
+          rx.expected += 1
+          if (rx.buffered.size > 0) {
+            const stale = rx.buffered.get(seq)
+            if (stale) {
+              rx.buffered.delete(seq)
+              this.receiveBytes -= stale.data.length
+            }
+          }
+          if (fin) {
+            rx.gotFin = true
+            for (const fragment of rx.buffered.values()) this.receiveBytes -= fragment.data.length
+            rx.buffered.clear()
+            this.maybeClose(streamId)
+          }
+        }
+      } finally {
+        rx.flushing = false
+      }
+      if (!backpressured && this.rxStreams.get(streamId) === rx && rx.buffered.size > 0 && !rx.gotFin) {
+        this.flush(streamId, rx)
+      }
+    } else {
+      isDuplicate = rx.buffered.has(seq)
+      if (!isDuplicate) {
+        const reserve = seq === rx.expected ? 0 : Math.min(this.maxSessionBytes, this.maxStreams * ARQ_CHUNK_MAX_BYTES)
+        if (rx.buffered.size >= RX_BUFFER_MAX - (seq === rx.expected ? 0 : 1) ||
+            this.receiveBytes + data.length > this.maxSessionBytes - reserve) {
+          this.sendImmediateSack(streamId, rx)
+          return
+        }
+        rx.buffered.set(seq, { data: Buffer.from(data), fin })
+        this.receiveBytes += data.length
+      }
+      this.flush(streamId, rx)
     }
-    this.flush(streamId, rx)
     if (
       this.sackCoalesceFrames > 1 &&
       !isDuplicate &&
@@ -1351,6 +1432,10 @@ export class PeerArqSession {
   }
 
   private sendSack(streamId: number, rx: RxStream): void {
+    if (rx.buffered.size === 0) {
+      this.trySendFrame(PeerFrameType.SACK, streamId, EMPTY_SACK_BITMAP, rx.expected)
+      return
+    }
     let maxDelta = 0
     for (const [seq, fragment] of rx.buffered) {
       const delta = seq - rx.expected
@@ -1411,7 +1496,13 @@ export class PeerArqSession {
       if (cumulativeAccepted || settledAny) this.pump(streamId, tx)
     }
     const dupThresh = this.reliableTransport ? 1 : 3
-    if (tx && this.txStreams.get(streamId) === tx && tx.highestSacked >= dupThresh && tx.inflight.size > 0) {
+    if (
+      tx &&
+      this.txStreams.get(streamId) === tx &&
+      tx.highestSacked >= dupThresh &&
+      tx.highestSacked >= tx.cumulative &&
+      tx.inflight.size > 0
+    ) {
       let inflightUpToHighest = 0
       for (const seq of tx.inflight.keys()) {
         if (seq > tx.highestSacked) break
@@ -1495,8 +1586,12 @@ export class PeerArqSession {
     }
     if (!deferPump) this.pump(streamId, tx)
     if (tx.inflight.size === 0 && tx.queueHead >= tx.queue.length) {
-      this.clock.clearTimeout(tx.progressTimer)
-      tx.progressTimer = null
+      if (tx.progressTimer !== null) {
+        this.clock.clearTimeout(tx.progressTimer)
+        tx.progressTimer = null
+      }
+      tx.progressTimerAt = Infinity
+      tx.progressDeadline = undefined
     }
     if (tx.inflight.size === 0) {
       if (tx.rtoTimer !== null) {
@@ -1527,7 +1622,12 @@ export class PeerArqSession {
 
   private teardownTx(streamId: number, tx: TxStream | undefined, error: Error): void {
     if (!tx) return
-    this.clock.clearTimeout(tx.progressTimer)
+    if (tx.progressTimer !== null) {
+      this.clock.clearTimeout(tx.progressTimer)
+      tx.progressTimer = null
+    }
+    tx.progressTimerAt = Infinity
+    tx.progressDeadline = undefined
     this.clock.clearTimeout(tx.rtoTimer)
     tx.rtoTimer = null
     tx.rtoTimerAt = Infinity
