@@ -3399,3 +3399,136 @@ test('MF-1..MF-8 regressions: stale fail-closed, overlapping poll recovery, dupl
   harness.unmount('mf7-hdr')
   harness.unmount('mf7-mod')
 })
+
+test('R2 P1 & P2: repeated slow 503 marks stale and locks modal; hung open refresh yields immediately to stale snapshot', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 10_000 })
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 8; i += 1) await Promise.resolve()
+  }
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const modalsMod = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const { createRemoteStatusStore } = await import('../src/client-data/remote-status.ts')
+  const tEn = makeTranslator('en')
+
+  // Case 1 (P1): 15s poll cadence with 20s slow 503s MUST mark stale and lock an open create modal, then recover on 200.
+  let mode = 'ok'
+  let calls = 0
+  const store = createRemoteStatusStore(
+    (_url, init) => {
+      calls += 1
+      if (mode === 'ok') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            state: 'online',
+            versionMismatch: false,
+            serverName: 'Host A',
+            closed: {},
+            workspaceManage: true,
+            servers: {
+              s1: {
+                state: 'online',
+                versionMismatch: false,
+                serverName: 'Host A',
+                hostPlatform: 'darwin',
+                bridgedPlugins: [],
+                capabilities: ['workspace/manage', 'directory-picker/browse'],
+              },
+            },
+          }),
+        })
+      }
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => resolve({ ok: false, status: 503, json: async () => ({}) }), 20_000)
+        init?.signal?.addEventListener?.('abort', () => {
+          clearTimeout(timer)
+          resolve({ ok: false, status: 503, json: async () => ({}) })
+        })
+      })
+    },
+    { visible: () => true, subscribe: () => () => {} },
+    15_000,
+  )
+
+  let createCalls = 0
+  const props = {
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: store,
+    viaGateway: true,
+    api: {
+      async fsList() { return { path: '/', home: '/', crumbs: [], entries: [], truncated: false } },
+      async fsMkdir() { return '/x' },
+      async workspaceCreate() { createCalls += 1; return { ok: true, created: true, workspace: { workspaceId: 'w1' }, virtualWorkspaceId: 'zr~s1~w1', virtualSessionId: null } },
+      async workspaceCheckResources() { return { ok: true, unavailable: [] } },
+      async workspaceEdit() { return { ok: true, renamed: true, foldersUpdated: false } },
+      async workspaceDelete() { return { ok: true, deleted: true } },
+    },
+    t: tEn,
+    initialRequest: { mode: 'create', serverId: 's1' },
+  }
+
+  harness.settle('r2-slow-503', () => modalsMod.RemoteWorkspaceModals(props), 4)
+  await flushMicrotasks()
+  let tree = harness.settle('r2-slow-503', () => modalsMod.RemoteWorkspaceModals(props), 5)
+  const browseBefore = findNodes(tree, (n) => n.type === 'button' && textOf(n).includes('Browse remote folder'))[0]
+  assert.equal(browseBefore.props.disabled, false)
+
+  mode = 'slow-503'
+  t.mock.timers.tick(15_000) // poll starts slow 20s 503
+  await flushMicrotasks()
+  t.mock.timers.tick(10_000) // bounded 10s request timeout fires before next 15s tick
+  await flushMicrotasks()
+  assert.equal(store.getSnapshot().stale, true, 'bounded timeout marks snapshot stale on slow 503')
+  tree = harness.settle('r2-slow-503', () => modalsMod.RemoteWorkspaceModals(props), 4)
+  const browseLocked = findNodes(tree, (n) => n.type === 'button' && textOf(n).includes('Browse remote folder'))[0]
+  assert.equal(browseLocked.props.disabled, true)
+  assert.ok(textOf(tree).includes(tEn('wsManage.statusUnavailableNotice')))
+  assert.equal(createCalls, 0)
+
+  // Recovery when 200 resumes on next poll tick.
+  mode = 'ok'
+  t.mock.timers.tick(5_000) // reaches 30s tick with activeTicket === 0
+  await flushMicrotasks()
+  assert.equal('stale' in store.getSnapshot(), false)
+  assert.ok(calls >= 3)
+  harness.unmount('r2-slow-503')
+
+  // Case 2 (P2): Hung open refresh A while store publishes stale:true immediately replaces checkingHost with statusUnavailableNotice.
+  const staleStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: 'Host A',
+        closed: {},
+        bridgedPlugins: [],
+        workspaceManage: true,
+        servers: {
+          s1: { state: 'online', versionMismatch: false, serverName: 'Host A', hostPlatform: 'darwin', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+        },
+        hasServersMap: true,
+        asOf: 1,
+      },
+    }),
+    { refresh: () => new Promise(() => {}) },
+  )
+  const p2Props = { ...props, statusStore: staleStore }
+  let pendingTree = harness.settle('r2-hung-stale', () => modalsMod.RemoteWorkspaceModals(p2Props), 4)
+  assert.ok(textOf(pendingTree).includes(tEn('wsManage.checkingHost')))
+
+  staleStore.setSnapshot({ ...staleStore.getSnapshot(), stale: true })
+  const staleTree = harness.settle('r2-hung-stale', () => modalsMod.RemoteWorkspaceModals(p2Props), 4)
+  assert.equal(textOf(staleTree).includes(tEn('wsManage.checkingHost')), false, 'stale snapshot supersedes checkingHost immediately')
+  assert.ok(textOf(staleTree).includes(tEn('wsManage.statusUnavailableNotice')))
+  const disabledBrowse = findNodes(staleTree, (n) => n.type === 'button' && textOf(n).includes('Browse remote folder'))[0]
+  assert.equal(disabledBrowse.props.disabled, true)
+  harness.unmount('r2-hung-stale')
+})

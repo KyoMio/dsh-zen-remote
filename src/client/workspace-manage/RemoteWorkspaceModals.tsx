@@ -528,7 +528,10 @@ export function RemoteWorkspaceModals({
     && statusSnap.view !== undefined
     && statusSnap.view !== openedView
   const localStatusFresh = localRefreshState === 'ready' || refreshedByNewerSnapshot
-  const localStatusSettled = localRefreshState === 'ready' || localRefreshState === 'failed' || refreshedByNewerSnapshot
+  const localStatusSettled = localRefreshState === 'ready'
+    || localRefreshState === 'failed'
+    || refreshedByNewerSnapshot
+    || statusSnap.stale === true
   const gatewayAllowsManage = canManageViaGateway(statusSnap.view, {
     viaGateway,
     statusFresh: localStatusFresh,
@@ -537,7 +540,7 @@ export function RemoteWorkspaceModals({
   const effectiveReady = !requiresStatusReady
     ? true
     : viaGateway
-      ? (localStatusSettled && (localRefreshState === 'failed' || statusSnap.ready))
+      ? (localStatusSettled && (localRefreshState === 'failed' || statusSnap.stale === true || statusSnap.ready))
       : statusSnap.ready
   const manageableServers = gatewayAllowsManage ? listManageableRemoteServers(statusSnap.view) : []
   const headerMenuItemsKey = manageableServers.map((s) => s.serverId).join(',')

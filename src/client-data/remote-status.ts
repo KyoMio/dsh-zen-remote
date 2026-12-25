@@ -431,6 +431,11 @@ export interface RemoteStatusStore {
  * (T34: 15 秒). */
 export const REMOTE_STATUS_POLL_MS = 15_000
 
+/** Hard upper bound for one status GET before marking the snapshot stale and
+ * freeing the poll slot so repeated slow failures cannot outrun the 15s
+ * cadence indefinitely. */
+export const REMOTE_STATUS_REQUEST_TIMEOUT_MS = 10_000
+
 /** The minimum gap between two client-side network hints — the same 3s the
  * host's `networkRestored()` enforces, so the two never fight. `hintGapMs`
  * injects a smaller one (tests). */
@@ -456,6 +461,8 @@ export function createRemoteStatusStore(
    * same anti-storm gap the host enforces). Exists for tests, like
    * `pollMs`: the shipped gap is far too slow to observe. */
   hintGapMs: number = NETWORK_HINT_CLIENT_GAP_MS,
+  /** per-request timeout, ms; default 10000 (< 15000 poll cadence). */
+  requestTimeoutMs: number = REMOTE_STATUS_REQUEST_TIMEOUT_MS,
 ): RemoteStatusStore {
   const gate = createLatestGate()
   const listeners = new Set<() => void>()
@@ -467,23 +474,30 @@ export function createRemoteStatusStore(
     for (const listener of [...listeners]) listener()
   }
 
-  let latestPromise: Promise<boolean> | undefined
-  let latestSettledTicket = 0
-  let latestSettledOk = false
+  let activeTicket = 0
+  let activeAbort: AbortController | undefined
+  let activeTimer: ReturnType<typeof setTimeout> | undefined
+  const pendingWaiters: Array<{ ticket: number; resolve: (ok: boolean) => void }> = []
 
-  const settleLatest = (ticket: number, ok: boolean): boolean => {
-    if (ticket >= latestSettledTicket) {
-      latestSettledTicket = ticket
-      latestSettledOk = ok
+  const clearActiveFlight = (ticket: number): void => {
+    if (activeTicket !== ticket) return
+    activeTicket = 0
+    if (activeTimer !== undefined) {
+      clearTimeout(activeTimer)
+      activeTimer = undefined
     }
-    if (gate.isLatest(ticket)) {
-      latestPromise = undefined
-    }
-    return ok
+    activeAbort = undefined
   }
 
-  const resolveSuperseded = (): Promise<boolean> | boolean =>
-    latestPromise !== undefined ? latestPromise : latestSettledOk
+  const settleUpTo = (ticket: number, ok: boolean): void => {
+    for (let i = pendingWaiters.length - 1; i >= 0; i -= 1) {
+      const waiter = pendingWaiters[i]!
+      if (waiter.ticket <= ticket) {
+        pendingWaiters.splice(i, 1)
+        waiter.resolve(ok)
+      }
+    }
+  }
 
   const markStale = (): void => {
     if (snapshot.stale === true) return
@@ -498,32 +512,65 @@ export function createRemoteStatusStore(
 
   const refresh = (): Promise<boolean> => {
     const ticket = gate.next()
-    const run = (async (): Promise<boolean> => {
+    if (activeTimer !== undefined) {
+      clearTimeout(activeTimer)
+      activeTimer = undefined
+    }
+    if (activeAbort !== undefined) {
+      activeAbort.abort()
+      activeAbort = undefined
+    }
+    const controller = typeof AbortController === 'function' ? new AbortController() : undefined
+    activeTicket = ticket
+    activeAbort = controller
+    const promise = new Promise<boolean>((resolve) => {
+      pendingWaiters.push({ ticket, resolve })
+    })
+    if (Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0) {
+      const timerHandle = setTimeout(() => {
+        if (activeTicket !== ticket) return
+        controller?.abort()
+        clearActiveFlight(ticket)
+        markStale()
+        settleUpTo(ticket, false)
+      }, requestTimeoutMs)
+      ;(timerHandle as { unref?: () => void }).unref?.()
+      activeTimer = timerHandle
+    }
+    void (async () => {
       try {
-        const res = await fetchImpl(REMOTE_STATUS_ROUTE, { cache: 'no-store' })
-        if (!gate.isLatest(ticket)) return await resolveSuperseded()
+        const res = await fetchImpl(
+          REMOTE_STATUS_ROUTE,
+          controller !== undefined ? { cache: 'no-store', signal: controller.signal } : { cache: 'no-store' },
+        )
+        if (activeTicket !== ticket) return
         // 404 during a plugin reload, a 5xx, a broken body — all fail exactly
         // this round: keep the last view, mark stale, retry next tick.
         if (!res.ok) {
+          clearActiveFlight(ticket)
           markStale()
-          return settleLatest(ticket, false)
+          settleUpTo(ticket, false)
+          return
         }
         const body = await res.json().catch(() => undefined) as unknown
-        if (!gate.isLatest(ticket)) return await resolveSuperseded()
+        if (activeTicket !== ticket) return
         if (body === undefined || body === null || typeof body !== 'object') {
+          clearActiveFlight(ticket)
           markStale()
-          return settleLatest(ticket, false)
+          settleUpTo(ticket, false)
+          return
         }
+        clearActiveFlight(ticket)
         applyBody(body)
-        return settleLatest(ticket, true)
+        settleUpTo(ticket, true)
       } catch {
-        if (!gate.isLatest(ticket)) return await resolveSuperseded()
+        if (activeTicket !== ticket) return
+        clearActiveFlight(ticket)
         markStale()
-        return settleLatest(ticket, false)
+        settleUpTo(ticket, false)
       }
     })()
-    if (gate.isLatest(ticket)) latestPromise = run
-    return run
+    return promise
   }
 
   const unshare = async (sessionId: string): Promise<RemoteUnshareOutcome> => {
@@ -552,7 +599,11 @@ export function createRemoteStatusStore(
   }
 
   const startTimer = (): void => {
-    if (timer === undefined) timer = setInterval(() => { void refresh() }, pollMs)
+    if (timer === undefined) {
+      timer = setInterval(() => {
+        if (activeTicket === 0) void refresh()
+      }, pollMs)
+    }
   }
 
   const stopTimer = (): void => {
