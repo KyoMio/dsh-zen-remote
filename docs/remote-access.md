@@ -370,7 +370,7 @@ sudo cloudflared service install      # 通了再装成常驻服务
 | `LAN_GATE_LOG_LEVEL` | `info` | `ctx.logger` 与诊断日志环的日志级别：`info` / `debug` / `warn`；`debug` 额外记录逐请求明细行。现场读取，改了不用重载插件行 |
 | `LAN_GATE_RELAY_SECRET` | （自动生成） | 中继共享密钥，2.0 起桌面应用端的请求靠它向 DSH 的中继路由自证「标记头是网关写的」。**由插件在每次加载主入口时现生成**（32 字节随机数经环境变量交给网关子进程，无条件覆盖），**不可由外部指定**——宿主环境里手工设置的值会在子进程启动时被覆盖或删除；插件没带（client 角色、旧式独立加载）时密钥功能关闭，网关对空密钥不加头 |
 | `LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT` | `true`（裸跑网关默认 `false`） | 设 `true` / `1` 允许网关托管手机 PWA 的同账号免确认自动放行，设 `false` / `0`（或其余非空值）改为需桌面端手动审批（对应配置键 `hostedAutoApproveSameAccount`，也可在控制台或设置页切换） |
-| `LAN_GATE_REMOTE_WORKSPACE_ROOTS` | 空 | 允许远程目录浏览与工作区管理访问的根目录列表（按平台路径分隔符 `path.delimiter` 或逗号/换行分隔的绝对路径，现场读取，覆盖插件行与文件层的 `remoteWorkspaceRoots`；留空则允许服务进程可读的任意目录） |
+| `LAN_GATE_REMOTE_WORKSPACE_ROOTS` | 空 | 允许远程目录浏览与工作区管理访问的根目录列表（以逗号、分号或换行分隔的绝对路径，不按冒号 `:` 拆分以保留 Windows 盘符前缀；现场读取，覆盖插件行与文件层的 `remoteWorkspaceRoots`；留空则允许服务进程可读的任意目录） |
 | `DSH_PUSH_ENABLED` | `true` | 设 `0` 关闭宿主自动事件推送（仅精确 `0` 生效；对应配置键 `pushEnabled`） |
 | `DSH_PUSH_SESSION_NAME` | `false` | 设 `1` 在推送通知正文首行附带会话标题（仅精确 `1` 生效；对应配置键 `pushSessionName`） |
 | `DSH_PUSH_LANG` | `zh` | 推送通知本身的文案语言（等授权 / 等回答 / 回合完成）。2.0 起它只是对设置里 `lang` 的环境变量覆盖；都不设时中文。这里**不做自动探测**：通知是宿主进程生成的，既没有请求头，`launchd` 也不给它 `LANG`（中文用户的机器上 `Intl` 照样报 `en-US`）。要英文就显式设 `en` |
@@ -468,7 +468,7 @@ sudo cloudflared service install      # 通了再装成常驻服务
 | 路由 | 方法 | 作用 |
 | --- | --- | --- |
 | `/ping` | GET | 存活探测，`{ok:true}` |
-| `/v1/handshake` | POST | 握手：交换中继协议版本、服务端 id / 显示名、DSH 版本号、21+1 分组接口指纹表（`session`、`workspace`、`job`、`files`、`subagent`、`goal`、`terminal`、`officeKit`、`agentTeam`、`userQuestions`、`actionCards`、`trajectory`、`forge`、`sessionStatus`、`models`、`fileReferences`、`sidechat`、`environmentOption`、`execHostOption`、`rewind`、`agentPresets` 及转发事件组 `events`）。中继协议版本不一致即拒绝连接；回包带 `serverName`（服务端显示名）、`deviceName`（本设备在服务端记录里的名字）、`capabilities`（当 `allowRemoteWorkspaceManage` 开启时含 `'workspace-manage'`）、`hostPlatform` 与 `hostHome` |
+| `/v1/handshake` | POST | 握手：交换中继协议版本、服务端 id / 显示名、DSH 版本号、21+1 分组接口指纹表（`session`、`workspace`、`job`、`files`、`subagent`、`goal`、`terminal`、`officeKit`、`agentTeam`、`userQuestions`、`actionCards`、`trajectory`、`forge`、`sessionStatus`、`models`、`fileReferences`、`sidechat`、`environmentOption`、`execHostOption`、`rewind`、`agentPresets` 及转发事件组 `events`）。中继协议版本不一致即拒绝连接；回包带 `serverName`（服务端显示名）、`deviceName`（本设备在服务端记录里的名字）、`capabilities`（始终含 `'models/catalog'`；当 `allowRemoteWorkspaceManage` 开启时追加 `'directory-picker/browse'`，且在宿主支持工作区管理（`hasWorkspaceManageSupport`）时再追加 `'workspace/manage'`），以及仅在 `allowRemoteWorkspaceManage` 开启时附带的 `hostPlatform` 与 `hostHome` |
 | `/v1/device/name` | POST | 设备改名：**网关自己处理、不转发给 DSH**——只对已配对的桌面应用端开放，只改调用者自己的设备记录；请求体 `{"name":"…"}`（1–40 字），改名经流心跳（约 15 秒）与握手刷新（约 30 秒）同步到对端 |
 | `/v1/invoke` | POST | 在已共享会话上执行一次 DSH 远程调用（单次，JSON 进出；请求体上限 72 MiB 以容纳 50 MiB base64 图片内联；`workspaceFiles/readBytes` 这类二进制结果以 `{"$zr-u8": <base64>}` 标记承载，子客户端还原成 `Uint8Array`——见 `src/invoke-binary.ts`） |
 | `/v1/stream` | POST | 打开一条 DSH 流式订阅。**NDJSON 格式**：响应体每行一条 JSON；`{"type":"ping"}` 心跳行（默认 15 秒一条）防止反代把闲置流掐掉，每条都带当下的 `serverName` / `deviceName`（服务端改名约 15 秒内到达所有客户端）；共享关闭/订阅失效时补一行 `{"type":"error","error":{"code":"unshared"}}` 再结束。**增量恢复**：对 `session/follow` 支持可选 `knownCursor` 请求字段，命中或小步可追平时首帧输出 `{"type":"snapshot-sync","mode":"unchanged"|"delta",...}` 避免重传完整历史窗口（旧服务端忽略该字段直接回全量 `snapshot`）。**双工流**：方法声明带 uplink 且请求体带 `uplink: true` 时，服务端先写出一行 `{"type":"uplink","streamId":"<32-hex>"}` 握手行再转发任何帧，此后客户端可经 `/v1/stream-uplink` 向这条流上行帧；不认识这行的旧客户端自动忽略，单向流（不带 `uplink: true`）行为一字不变 |
