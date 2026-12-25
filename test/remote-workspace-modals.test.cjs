@@ -139,8 +139,8 @@ function createReactHarness() {
 
   const fakeJsxRuntime = {
     Fragment: fakeReact.Fragment,
-    jsx(type, props) { return { type, props: props ?? {} } },
-    jsxs(type, props) { return { type, props: props ?? {} } },
+    jsx(type, props, key) { return { type, props: props ?? {}, key } },
+    jsxs(type, props, key) { return { type, props: props ?? {}, key } },
   }
 
   function render(id, fn) {
@@ -637,14 +637,17 @@ test('CompactRemoteDirectoryBrowser filters hidden entries, guards stale respons
   await flushAsync()
   tree = harness.settle('dir-1', () => CompactRemoteDirectoryBrowser(props))
 
-  let options = findNodes(tree, (n) => n.type === 'li' && n.props.role === 'option')
+  let options = findNodes(tree, (n) => n.type === 'li' && n.props.className === 'zr-dir-entry')
   assert.equal(options.length, 1)
+  assert.equal(options[0].props.role, undefined)
+  assert.equal(options[0].props['aria-selected'], undefined)
+  assert.equal(options[0].props['data-selected'], 'false')
   assert.equal(textOf(options[0]).includes('.git'), false)
 
   const hiddenCheckbox = findNodes(tree, (n) => n.type === 'input' && n.props.type === 'checkbox')[0]
   hiddenCheckbox.props.onChange({ target: { checked: true } })
   tree = harness.settle('dir-1', () => CompactRemoteDirectoryBrowser(props))
-  options = findNodes(tree, (n) => n.type === 'li' && n.props.role === 'option')
+  options = findNodes(tree, (n) => n.type === 'li' && n.props.className === 'zr-dir-entry')
   assert.equal(options.length, 2)
 
   const newFolderBtn = findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'New folder')[0]
@@ -2680,9 +2683,11 @@ test('MF-3: local modal states and directory browser emit zero remote copy in zh
     browserTree = reactHarness.settle(`mf3-dir-${cfg.lang}`, () => CompactRemoteDirectoryBrowser(browserProps), 4)
     assert.ok(textOf(browserTree).includes(cfg.browserTitle))
     const crumbs = findNodes(browserTree, (n) => n.type === 'nav')[0]
-    const listbox = findNodes(browserTree, (n) => n.type === 'ul' && n.props.role === 'listbox')[0]
+    const dirList = findNodes(browserTree, (n) => n.type === 'ul' && n.props.className === 'zr-dir-list')[0]
+    assert.ok(dirList)
+    assert.equal(dirList.props.role, 'list')
     assert.equal(crumbs.props['aria-label'], cfg.folderAria)
-    assert.equal(listbox.props['aria-label'], cfg.folderAria)
+    assert.equal(dirList.props['aria-label'], cfg.folderAria)
     const editPathBtn = findNodes(browserTree, (n) => n.type === 'button' && n.props.className === 'zr-dir-btn')[0]
     editPathBtn.props.onClick()
     browserTree = reactHarness.settle(`mf3-dir-${cfg.lang}`, () => CompactRemoteDirectoryBrowser(browserProps), 4)
@@ -3531,4 +3536,1043 @@ test('R2 P1 & P2: repeated slow 503 marks stale and locks modal; hung open refre
   const disabledBrowse = findNodes(staleTree, (n) => n.type === 'button' && textOf(n).includes('Browse remote folder'))[0]
   assert.equal(disabledBrowse.props.disabled, true)
   harness.unmount('r2-hung-stale')
+})
+
+function createInteractiveModalDom() {
+  class FakeElement {
+    constructor(tag, doc) {
+      this.tagName = tag.toUpperCase()
+      this.ownerDocument = doc
+      this.parentElement = null
+      this.parentNode = null
+      this.children = []
+      this.attributes = new Map()
+      this.style = {}
+      this.inert = false
+      this.isConnected = false
+      this.disabled = false
+      this.id = ''
+      this.className = ''
+      this.textContent = ''
+      this.props = {}
+    }
+
+    setAttribute(name, value) {
+      const key = name.toLowerCase()
+      const str = String(value)
+      this.attributes.set(key, str)
+      if (key === 'id') this.id = str
+      if (key === 'class') this.className = str
+      if (key === 'inert') this.inert = true
+      if (key === 'disabled') this.disabled = true
+    }
+
+    getAttribute(name) {
+      const val = this.attributes.get(name.toLowerCase())
+      return val === undefined ? null : val
+    }
+
+    hasAttribute(name) {
+      return this.attributes.has(name.toLowerCase())
+    }
+
+    removeAttribute(name) {
+      const key = name.toLowerCase()
+      this.attributes.delete(key)
+      if (key === 'inert') this.inert = false
+      if (key === 'disabled') this.disabled = false
+      if (key === 'class') this.className = ''
+    }
+
+    appendChild(child) {
+      if (child.parentElement) child.remove()
+      child.parentElement = this
+      child.parentNode = this
+      this.children.push(child)
+      child._setConnected(this.isConnected)
+      return child
+    }
+
+    remove() {
+      if (this.parentElement) {
+        const idx = this.parentElement.children.indexOf(this)
+        if (idx !== -1) this.parentElement.children.splice(idx, 1)
+        this.parentElement = null
+        this.parentNode = null
+      }
+      this._setConnected(false)
+    }
+
+    _setConnected(connected) {
+      this.isConnected = connected
+      for (const child of this.children) child._setConnected(connected)
+    }
+
+    contains(node) {
+      if (node === null || node === undefined) return false
+      let cur = node
+      while (cur !== null && cur !== undefined) {
+        if (cur === this) return true
+        cur = cur.parentElement ?? null
+      }
+      return false
+    }
+
+    closest(selector) {
+      let cur = this
+      while (cur !== null && cur !== undefined) {
+        if (selector === '[role="dialog"]' && cur.getAttribute('role') === 'dialog') return cur
+        if (selector.startsWith('.') && cur.className.split(/\s+/).includes(selector.slice(1))) return cur
+        cur = cur.parentElement ?? null
+      }
+      return null
+    }
+
+    focus() {
+      if (!this.isConnected || this.disabled) return
+      this.ownerDocument.activeElement = this
+      this.ownerDocument.focusLog.push(this)
+      if (typeof this.props?.onFocus === 'function') {
+        this.props.onFocus({ target: this, currentTarget: this })
+      }
+    }
+
+    matchesSimpleFocusable() {
+      const tag = this.tagName
+      if (tag === 'A' || tag === 'AREA') return this.hasAttribute('href')
+      if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'TEXTAREA') return !this.disabled && !this.hasAttribute('disabled')
+      if (tag === 'INPUT') return !this.disabled && !this.hasAttribute('disabled') && this.getAttribute('type') !== 'hidden'
+      if (tag === 'SUMMARY' || tag === 'IFRAME') return true
+      if (this.hasAttribute('contenteditable') && this.getAttribute('contenteditable') !== 'false') return true
+      if (this.hasAttribute('tabindex') && this.getAttribute('tabindex') !== '-1') return true
+      return false
+    }
+
+    querySelectorAll() {
+      const out = []
+      const walk = (node) => {
+        for (const child of node.children) {
+          if (child.matchesSimpleFocusable()) out.push(child)
+          walk(child)
+        }
+      }
+      walk(this)
+      return out
+    }
+
+    findAll(predicate, out = []) {
+      if (predicate(this)) out.push(this)
+      for (const child of this.children) child.findAll(predicate, out)
+      return out
+    }
+  }
+
+  class FakeDocument {
+    constructor() {
+      this.body = new FakeElement('body', this)
+      this.body.isConnected = true
+      this.activeElement = this.body
+      this.listeners = new Map()
+      this.focusLog = []
+    }
+
+    createElement(tag) {
+      return new FakeElement(tag, this)
+    }
+
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set())
+      this.listeners.get(type).add(fn)
+    }
+
+    removeEventListener(type, fn) {
+      this.listeners.get(type)?.delete(fn)
+    }
+
+    listenerCount(type) {
+      return this.listeners.get(type)?.size ?? 0
+    }
+
+    dispatchKey(key, extra = {}) {
+      let defaultPrevented = false
+      let propagationStopped = false
+      const event = {
+        type: 'keydown',
+        key,
+        keyCode: extra.keyCode ?? 0,
+        shiftKey: Boolean(extra.shiftKey),
+        altKey: Boolean(extra.altKey),
+        ctrlKey: Boolean(extra.ctrlKey),
+        metaKey: Boolean(extra.metaKey),
+        isComposing: Boolean(extra.isComposing),
+        preventDefault() { defaultPrevented = true },
+        stopPropagation() { propagationStopped = true },
+        get defaultPrevented() { return defaultPrevented },
+        get propagationStopped() { return propagationStopped },
+      }
+      const set = this.listeners.get('keydown')
+      if (set) {
+        for (const fn of [...set]) fn(event)
+      }
+      return event
+    }
+
+    pressKey(targetEl, key, extra = {}) {
+      let defaultPrevented = false
+      let syntheticStopped = false
+      let nativeStopped = false
+      const nativeEvent = {
+        type: 'keydown',
+        key,
+        keyCode: extra.keyCode ?? 0,
+        shiftKey: Boolean(extra.shiftKey),
+        altKey: Boolean(extra.altKey),
+        ctrlKey: Boolean(extra.ctrlKey),
+        metaKey: Boolean(extra.metaKey),
+        isComposing: Boolean(extra.isComposing),
+        preventDefault() { defaultPrevented = true },
+        stopPropagation() { nativeStopped = true },
+        get defaultPrevented() { return defaultPrevented },
+        get propagationStopped() { return nativeStopped },
+      }
+      const syntheticEvent = {
+        type: 'keydown',
+        key,
+        keyCode: extra.keyCode ?? 0,
+        shiftKey: Boolean(extra.shiftKey),
+        altKey: Boolean(extra.altKey),
+        ctrlKey: Boolean(extra.ctrlKey),
+        metaKey: Boolean(extra.metaKey),
+        nativeEvent,
+        preventDefault() { defaultPrevented = true },
+        stopPropagation() { syntheticStopped = true },
+        get defaultPrevented() { return defaultPrevented },
+        get propagationStopped() { return syntheticStopped },
+      }
+      let cur = targetEl ?? this.activeElement
+      while (cur && !syntheticStopped) {
+        if (typeof cur.props?.onKeyDown === 'function') {
+          cur.props.onKeyDown(syntheticEvent)
+        }
+        cur = cur.parentElement
+      }
+      if (!nativeStopped) {
+        const set = this.listeners.get('keydown')
+        if (set) {
+          for (const fn of [...set]) fn(nativeEvent)
+        }
+      }
+      return {
+        defaultPrevented,
+        syntheticStopped,
+        nativeStopped,
+      }
+    }
+  }
+
+  const doc = new FakeDocument()
+  const win = {
+    getComputedStyle: (el) => ({
+      display: el.style?.display ?? 'block',
+      visibility: el.style?.visibility ?? 'visible',
+    }),
+  }
+  return { doc, win }
+}
+
+function attachRef(ref, value) {
+  if (!ref) return
+  if (typeof ref === 'function') ref(value)
+  else if (typeof ref === 'object') ref.current = value
+}
+
+function mountInteractiveTree(harness, rootId, renderRootFn, doc) {
+  const mountRoot = doc.createElement('div')
+  doc.body.appendChild(mountRoot)
+  const domRecords = new Map()
+  const mountedCompIds = new Set()
+
+  function syncHostAttributes(el, props) {
+    el.props = props
+    el.attributes.clear()
+    el.id = ''
+    el.className = ''
+    el.disabled = false
+    el.inert = false
+    for (const [k, v] of Object.entries(props)) {
+      if (k === 'children' || k === 'ref' || k === 'style' || k.startsWith('on')) continue
+      if (v === undefined || v === null || v === false) continue
+      if (k === 'className') {
+        el.setAttribute('class', String(v))
+      } else if (k === 'tabIndex') {
+        el.setAttribute('tabindex', String(v))
+      } else if (k === 'disabled') {
+        el.setAttribute('disabled', '')
+      } else if (k === 'checked' || k === 'value') {
+        el[k] = v
+      } else {
+        el.setAttribute(k, v === true ? 'true' : String(v))
+      }
+    }
+    if (el.disabled && doc.activeElement === el) {
+      doc.activeElement = doc.body
+    }
+  }
+
+  function renderAndCommit() {
+    const nextCompIds = []
+    const nextDomKeys = new Set()
+    const pendingRefs = []
+
+    function expand(node, pathKey) {
+      if (node === null || node === undefined || typeof node === 'boolean') return null
+      if (typeof node === 'string' || typeof node === 'number') return node
+      if (Array.isArray(node)) {
+        return node.map((child, idx) => expand(child, `${pathKey}[${idx}]`))
+      }
+      if (node.type === harness.fakeReact.Fragment) {
+        const fragKey = node.key !== undefined ? `${pathKey}:frag(${String(node.key)})` : `${pathKey}:frag`
+        return expand(node.props?.children, fragKey)
+      }
+      if (typeof node.type === 'function') {
+        const compKey = node.key !== undefined
+          ? `${pathKey}:${node.type.name || 'Comp'}(${String(node.key)})`
+          : `${pathKey}:${node.type.name || 'Comp'}`
+        const compId = `${rootId}::${compKey}`
+        const rendered = harness.render(compId, () => node.type(node.props))
+        const expanded = expand(rendered, compKey)
+        nextCompIds.push(compId)
+        return expanded
+      }
+      const domKey = node.key !== undefined
+        ? `${pathKey}:${String(node.type)}(${String(node.key)})`
+        : `${pathKey}:${String(node.type)}`
+      const children = expand(node.props?.children, domKey)
+      return { kind: 'host', tag: node.type, props: node.props, domKey, children }
+    }
+
+    const rootTree = harness.render(rootId, renderRootFn)
+    const expanded = expand(rootTree, 'root')
+    nextCompIds.push(rootId)
+
+    function reconcile(vnode, parentEl) {
+      if (vnode === null || vnode === undefined) return ''
+      if (typeof vnode === 'string' || typeof vnode === 'number') return String(vnode)
+      if (Array.isArray(vnode)) {
+        return vnode.map((child) => reconcile(child, parentEl)).join('')
+      }
+      const { tag, props, domKey, children } = vnode
+      nextDomKeys.add(domKey)
+      let rec = domRecords.get(domKey)
+      if (!rec || rec.tag !== tag) {
+        if (rec) {
+          attachRef(rec.ref, null)
+          if (doc.activeElement === rec.el || rec.el.contains(doc.activeElement)) {
+            doc.activeElement = doc.body
+          }
+          rec.el.remove()
+        }
+        rec = { tag, el: doc.createElement(tag), ref: null }
+        domRecords.set(domKey, rec)
+      }
+      const el = rec.el
+      syncHostAttributes(el, props)
+      parentEl.appendChild(el)
+      el.children = []
+      const text = reconcile(children, el)
+      el.textContent = text
+      if (rec.ref !== props.ref) {
+        if (rec.ref) attachRef(rec.ref, null)
+        rec.ref = props.ref ?? null
+        if (rec.ref) pendingRefs.push({ ref: rec.ref, el })
+      } else if (typeof rec.ref === 'function') {
+        pendingRefs.push({ ref: rec.ref, el })
+      }
+      return text
+    }
+
+    mountRoot.children = []
+    reconcile(expanded, mountRoot)
+
+    // Clear refs and detach any DOM nodes that unmounted in this commit
+    for (const [domKey, rec] of [...domRecords.entries()]) {
+      if (!nextDomKeys.has(domKey)) {
+        attachRef(rec.ref, null)
+        if (doc.activeElement === rec.el || rec.el.contains(doc.activeElement)) {
+          doc.activeElement = doc.body
+        }
+        rec.el.remove()
+        domRecords.delete(domKey)
+      }
+    }
+    for (const { ref, el } of pendingRefs) {
+      attachRef(ref, el)
+    }
+
+    // Unmount function components that disappeared
+    const nextCompSet = new Set(nextCompIds)
+    for (const compId of [...mountedCompIds]) {
+      if (!nextCompSet.has(compId)) {
+        harness.unmount(compId)
+        mountedCompIds.delete(compId)
+      }
+    }
+    for (const compId of nextCompIds) {
+      mountedCompIds.add(compId)
+      harness.flushEffects(compId)
+    }
+
+    return rootTree
+  }
+
+  function settle(rounds = 3) {
+    let tree
+    for (let i = 0; i < rounds; i += 1) {
+      tree = renderAndCommit()
+    }
+    return tree
+  }
+
+  function unmount() {
+    for (const rec of domRecords.values()) {
+      attachRef(rec.ref, null)
+      rec.el.remove()
+    }
+    domRecords.clear()
+    mountRoot.remove()
+    for (const compId of [...mountedCompIds]) {
+      harness.unmount(compId)
+    }
+    mountedCompIds.clear()
+    if (doc.activeElement && !doc.activeElement.isConnected) {
+      doc.activeElement = doc.body
+    }
+  }
+
+  return { mountRoot, settle, unmount }
+}
+
+test('CompactRemoteDirectoryBrowser uses semantic list, aria-pressed, roving tabIndex, boundary clamping, secondary-button nav, and duplicate-path symlink keys', async (t) => {
+  const prevDoc = globalThis.document
+  const prevWin = globalThis.window
+  const { doc, win } = createInteractiveModalDom()
+  globalThis.document = doc
+  globalThis.window = win
+  let mounted = null
+  t.after(() => {
+    mounted?.unmount()
+    globalThis.document = prevDoc
+    globalThis.window = prevWin
+  })
+
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { CompactRemoteDirectoryBrowser } = load('client/workspace-manage/CompactRemoteDirectoryBrowser.tsx')
+  const tFn = makeTranslator('en')
+
+  const listedPaths = []
+  const openedPaths = []
+  let busy = false
+
+  let currentListing = {
+    path: '/home/dev',
+    home: '/home/dev',
+    crumbs: [{ name: 'dev', path: '/home/dev', hidden: false }],
+    entries: [
+      { name: '.hidden', path: '/home/dev/.hidden', hidden: true },
+      { name: 'alpha', path: '/home/dev/alpha', hidden: false },
+      { name: 'beta', path: '/home/dev/beta', hidden: false },
+      { name: 'gamma', path: '/home/dev/gamma', hidden: false },
+    ],
+    truncated: false,
+  }
+
+  const listDirectory = async (targetPath) => {
+    listedPaths.push(targetPath)
+    return currentListing
+  }
+
+  const renderProps = () => ({
+    open: true,
+    busy,
+    listDirectory,
+    onOpen(p) { openedPaths.push(p) },
+    onClose() {},
+    t: tFn,
+  })
+
+  mounted = mountInteractiveTree(harness, 'dir-kbd', () => CompactRemoteDirectoryBrowser(renderProps()), doc)
+
+  const byClass = (cls) => mounted.mountRoot.findAll((el) => el.className.split(/\s+/).includes(cls))
+
+  mounted.settle()
+  await flushAsync()
+  mounted.settle()
+
+  // Initial load must preserve useFocusTrap's initial focus on close button rather than stealing focus to row 0
+  const closeBtn = byClass('zr-dir-close')[0]
+  assert.ok(closeBtn)
+  assert.equal(doc.activeElement, closeBtn, 'initial load must not steal focus from dialog close button to row 0')
+
+  // Semantic list: role="list" for Safari/iOS VoiceOver with list-style: none; no listbox/option/aria-selected
+  const ul = byClass('zr-dir-list')[0]
+  assert.ok(ul)
+  assert.equal(ul.getAttribute('role'), 'list')
+  assert.equal(ul.getAttribute('aria-label'), tFn('wsManage.folderLabel'))
+
+  const items = byClass('zr-dir-entry')
+  assert.equal(items.length, 3)
+  for (const li of items) {
+    assert.equal(li.getAttribute('role'), null)
+    assert.equal(li.getAttribute('aria-selected'), null)
+    assert.equal(li.getAttribute('data-selected'), 'false')
+  }
+
+  // Initial roving tabIndex: row 0 has 0 on both buttons, rows 1..2 have -1
+  let mains = byClass('zr-dir-entryMain')
+  let enters = byClass('zr-dir-entryEnter')
+  assert.deepEqual(mains.map((b) => b.getAttribute('tabindex')), ['0', '-1', '-1'])
+  assert.deepEqual(enters.map((b) => b.getAttribute('tabindex')), ['0', '-1', '-1'])
+  assert.deepEqual(mains.map((b) => b.getAttribute('aria-pressed')), [null, null, null])
+
+  // Boundary clamping: ArrowUp on row 0 stays on row 0 (does NOT wrap to last row)
+  mains[0].focus()
+  let ev = doc.pressKey(mains[0], 'ArrowUp')
+  mounted.settle()
+  assert.equal(ev.defaultPrevented, true)
+  assert.equal(doc.activeElement, mains[0], 'ArrowUp at row 0 must clamp at row 0 rather than wrap')
+  assert.deepEqual(byClass('zr-dir-entryMain').map((b) => b.getAttribute('tabindex')), ['0', '-1', '-1'])
+
+  // Clicking row 1 sets aria-pressed="true", data-selected="true", and moves roving tabIndex
+  mains[1].props.onClick()
+  mounted.settle()
+  mains = byClass('zr-dir-entryMain')
+  enters = byClass('zr-dir-entryEnter')
+  const updatedItems = byClass('zr-dir-entry')
+  assert.deepEqual(mains.map((b) => b.getAttribute('aria-pressed')), [null, 'true', null])
+  assert.deepEqual(updatedItems.map((li) => li.getAttribute('data-selected')), ['false', 'true', 'false'])
+  assert.deepEqual(mains.map((b) => b.getAttribute('tabindex')), ['-1', '0', '-1'])
+  assert.deepEqual(enters.map((b) => b.getAttribute('tabindex')), ['-1', '0', '-1'])
+
+  // ArrowDown moves focus & roving tabIndex to row 2
+  ev = doc.pressKey(mains[1], 'ArrowDown')
+  mounted.settle()
+  assert.equal(ev.defaultPrevented, true)
+  assert.equal(doc.activeElement, mains[2])
+  assert.deepEqual(byClass('zr-dir-entryMain').map((b) => b.getAttribute('tabindex')), ['-1', '-1', '0'])
+
+  // Boundary clamping: ArrowDown on last row stays on last row (does NOT wrap to row 0)
+  ev = doc.pressKey(mains[2], 'ArrowDown')
+  mounted.settle()
+  assert.equal(ev.defaultPrevented, true)
+  assert.equal(doc.activeElement, mains[2], 'ArrowDown at last row must clamp at last row rather than wrap')
+  assert.deepEqual(byClass('zr-dir-entryMain').map((b) => b.getAttribute('tabindex')), ['-1', '-1', '0'])
+
+  // Secondary button (.zr-dir-entryEnter) keyboard navigation: ArrowUp, Home, End, ArrowDown, ArrowRight
+  enters = byClass('zr-dir-entryEnter')
+  enters[2].focus()
+  ev = doc.pressKey(enters[2], 'ArrowUp')
+  mounted.settle()
+  assert.equal(ev.defaultPrevented, true)
+  assert.equal(doc.activeElement, byClass('zr-dir-entryMain')[1], 'ArrowUp on secondary enter button must move focus to previous row')
+
+  enters = byClass('zr-dir-entryEnter')
+  enters[1].focus()
+  ev = doc.pressKey(enters[1], 'Home')
+  mounted.settle()
+  assert.equal(ev.defaultPrevented, true)
+  assert.equal(doc.activeElement, byClass('zr-dir-entryMain')[0], 'Home on secondary enter button must jump to row 0')
+
+  enters = byClass('zr-dir-entryEnter')
+  enters[0].focus()
+  ev = doc.pressKey(enters[0], 'End')
+  mounted.settle()
+  assert.equal(ev.defaultPrevented, true)
+  assert.equal(doc.activeElement, byClass('zr-dir-entryMain')[2], 'End on secondary enter button must jump to last row')
+
+  enters = byClass('zr-dir-entryEnter')
+  const listedBeforeEnterRight = listedPaths.length
+  ev = doc.pressKey(enters[1], 'ArrowRight')
+  await flushAsync()
+  mounted.settle()
+  assert.equal(ev.defaultPrevented, true)
+  assert.equal(listedPaths.length, listedBeforeEnterRight + 1)
+  assert.equal(listedPaths[listedPaths.length - 1], '/home/dev/beta', 'ArrowRight on secondary enter button must enter subdirectory')
+
+  // Modifier-key chords (Alt/Ctrl/Meta/Shift) must pass through untouched on both main and enter buttons
+  mains = byClass('zr-dir-entryMain')
+  enters = byClass('zr-dir-entryEnter')
+  mains[1].focus()
+  const listedBeforeMod = listedPaths.length
+  for (const mod of [
+    { key: 'ArrowRight', metaKey: true },
+    { key: 'ArrowRight', altKey: true },
+    { key: 'ArrowDown', ctrlKey: true },
+    { key: 'ArrowUp', shiftKey: true },
+    { key: 'Home', metaKey: true },
+    { key: 'End', altKey: true },
+  ]) {
+    const resMain = doc.pressKey(mains[1], mod.key, mod)
+    const resEnter = doc.pressKey(enters[1], mod.key, mod)
+    assert.equal(resMain.defaultPrevented, false, 'modifier-key chords on main button must not call preventDefault')
+    assert.equal(resEnter.defaultPrevented, false, 'modifier-key chords on enter button must not call preventDefault')
+  }
+  assert.equal(doc.activeElement, mains[1], 'modifier-key chords must not move focus')
+  assert.equal(listedPaths.length, listedBeforeMod, 'Cmd/Alt+ArrowRight must not enter folder')
+
+  // ArrowRight is blocked when locked (busy=true)
+  busy = true
+  mounted.settle()
+  const listedBeforeLocked = listedPaths.length
+  doc.pressKey(byClass('zr-dir-entryMain')[1], 'ArrowRight')
+  assert.equal(listedPaths.length, listedBeforeLocked, 'ArrowRight must not navigate while locked')
+  busy = false
+  mounted.settle()
+
+  // Unchecking showHidden when a hidden row was active falls back roving tabIndex safely to index 0
+  const hiddenToggle = mounted.mountRoot.findAll((el) => el.tagName === 'INPUT' && el.getAttribute('type') === 'checkbox')[0]
+  hiddenToggle.props.onChange({ target: { checked: true } })
+  mounted.settle()
+  byClass('zr-dir-entryMain')[0].props.onClick() // selects and activates .hidden
+  mounted.settle()
+  mounted.mountRoot.findAll((el) => el.tagName === 'INPUT' && el.getAttribute('type') === 'checkbox')[0].props.onChange({ target: { checked: false } })
+  mounted.settle()
+  assert.deepEqual(byClass('zr-dir-entryMain').map((b) => b.getAttribute('tabindex')), ['0', '-1', '-1'])
+
+  // P1 Item 2: symlinks sharing canonical entry.path with a real directory must keep distinct keys, refs, aria-pressed, and roving focus
+  currentListing = {
+    path: '/home/dev',
+    home: '/home/dev',
+    crumbs: [{ name: 'dev', path: '/home/dev', hidden: false }],
+    entries: [
+      { name: 'alpha', path: '/home/dev/alpha', hidden: false },
+      { name: 'inside-link', path: '/home/dev/alpha', hidden: false },
+    ],
+    truncated: false,
+  }
+  byClass('zr-dir-crumb')[0].props.onClick()
+  await flushAsync()
+  const symlinkTree = mounted.settle()
+  const symlinkLiNodes = findNodes(symlinkTree, (n) => n.type === 'li' && n.props.className === 'zr-dir-entry')
+  assert.equal(symlinkLiNodes.length, 2)
+  assert.notEqual(symlinkLiNodes[0].key, symlinkLiNodes[1].key, 'duplicate canonical-path symlink rows must have distinct React keys')
+
+  let symMains = byClass('zr-dir-entryMain')
+  assert.equal(symMains.length, 2)
+  assert.notEqual(symMains[0], symMains[1])
+
+  // Selecting row 0 must only mark row 0 pressed (not row 1)
+  symMains[0].props.onClick()
+  mounted.settle()
+  symMains = byClass('zr-dir-entryMain')
+  assert.deepEqual(symMains.map((b) => b.getAttribute('aria-pressed')), ['true', null])
+  assert.deepEqual(byClass('zr-dir-entry').map((li) => li.getAttribute('data-selected')), ['true', 'false'])
+
+  // Selecting row 1 must only mark row 1 pressed (not row 0)
+  symMains[1].props.onClick()
+  mounted.settle()
+  symMains = byClass('zr-dir-entryMain')
+  assert.deepEqual(symMains.map((b) => b.getAttribute('aria-pressed')), [null, 'true'])
+  assert.deepEqual(byClass('zr-dir-entry').map((li) => li.getAttribute('data-selected')), ['false', 'true'])
+
+  // ArrowUp / Home from row 1 must focus row 0 (not get trapped on row 1) and move tabIndex to row 0
+  symMains[1].focus()
+  doc.pressKey(symMains[1], 'ArrowUp')
+  mounted.settle()
+  assert.equal(doc.activeElement, symMains[0], 'ArrowUp from symlink row must focus real directory row 0')
+  assert.deepEqual(byClass('zr-dir-entryMain').map((b) => b.getAttribute('tabindex')), ['0', '-1'])
+
+  doc.pressKey(symMains[0], 'ArrowDown')
+  mounted.settle()
+  assert.equal(doc.activeElement, symMains[1], 'ArrowDown from row 0 must focus symlink row 1')
+  assert.deepEqual(byClass('zr-dir-entryMain').map((b) => b.getAttribute('tabindex')), ['-1', '0'])
+
+  doc.pressKey(symMains[1], 'Home')
+  mounted.settle()
+  assert.equal(doc.activeElement, symMains[0], 'Home from symlink row must focus row 0')
+
+  // Confirming and entering still pass canonical entry.path
+  const openBtn = mounted.mountRoot.findAll((el) => el.tagName === 'BUTTON' && el.textContent === 'Open')[0]
+  openBtn.props.onClick()
+  assert.equal(openedPaths[openedPaths.length - 1], '/home/dev/alpha')
+  doc.pressKey(symMains[1], 'ArrowRight')
+  await flushAsync()
+  assert.equal(listedPaths[listedPaths.length - 1], '/home/dev/alpha')
+})
+
+test('CompactRemoteDirectoryBrowser real ModalDialog + useFocusTrap: inline forms, Escape layering, in-flight path edit races, Tab during creating, and hidden/truncated mkdir', async (t) => {
+  const prevDoc = globalThis.document
+  const prevWin = globalThis.window
+  const { doc, win } = createInteractiveModalDom()
+  globalThis.document = doc
+  globalThis.window = win
+  let mounted = null
+  t.after(() => {
+    mounted?.unmount()
+    globalThis.document = prevDoc
+    globalThis.window = prevWin
+  })
+
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { CompactRemoteDirectoryBrowser } = load('client/workspace-manage/CompactRemoteDirectoryBrowser.tsx')
+  const { getActiveFocusTrapCount } = load('client/a11y/useFocusTrap.ts')
+  const tFn = makeTranslator('en')
+
+  let nextListDeferred = createDeferred()
+  let lastListSignal = null
+  let nextCreateImpl = async (parent, name) => `${parent}/${name}`
+  let closeCount = 0
+  let busy = false
+  const openedPaths = []
+
+  const renderProps = () => ({
+    open: true,
+    busy,
+    listDirectory: (_targetPath, signal) => {
+      lastListSignal = signal
+      return nextListDeferred.promise
+    },
+    createDirectory: (parent, name) => nextCreateImpl(parent, name),
+    onOpen(p) { openedPaths.push(p) },
+    onClose() { closeCount += 1 },
+    t: tFn,
+  })
+
+  mounted = mountInteractiveTree(harness, 'dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()), doc)
+
+  const byClass = (cls) => mounted.mountRoot.findAll((el) => el.className.split(/\s+/).includes(cls))
+  const byText = (tag, text) => mounted.mountRoot.findAll((el) => el.tagName === tag && el.textContent === text)
+  const byPlaceholder = (ph) => mounted.mountRoot.findAll((el) => el.tagName === 'INPUT' && el.getAttribute('placeholder') === ph)
+  const getDialogEl = () => mounted.mountRoot.findAll((el) => el.getAttribute('role') === 'dialog')[0]
+
+  // Mount triggers initial load and activates real useFocusTrap (focuses close button)
+  mounted.settle()
+  assert.equal(getActiveFocusTrapCount(), 1, 'real ModalDialog + useFocusTrap must be active')
+  assert.equal(doc.listenerCount('keydown'), 1, 'useFocusTrap must attach document keydown listener')
+  assert.equal(doc.activeElement, byClass('zr-dir-close')[0], 'useFocusTrap must focus first focusable control on mount')
+
+  // P1 Item 1a: clicking "Edit path" during a slow initial load must NOT be overwritten when initial load resolves
+  byText('BUTTON', 'Edit path')[0].props.onClick()
+  mounted.settle()
+  const earlyPathInput = byPlaceholder('Enter remote absolute path')[0]
+  assert.equal(doc.activeElement, earlyPathInput, 'opening Edit path during initial load focuses pathInput')
+  earlyPathInput.props.onChange({ target: { value: '/custom/typing' } })
+  mounted.settle()
+
+  nextListDeferred.resolve({
+    path: '/home/dev',
+    home: '/home/dev',
+    crumbs: [{ name: 'dev', path: '/home/dev', hidden: false }],
+    entries: [
+      { name: 'alpha', path: '/home/dev/alpha', hidden: false },
+      { name: 'beta', path: '/home/dev/beta', hidden: false },
+    ],
+    truncated: false,
+  })
+  await flushAsync()
+  mounted.settle()
+  assert.equal(byClass('zr-dir-pathForm').length, 1, 'in-flight initial load must not close active path editing')
+  assert.equal(byPlaceholder('Enter remote absolute path')[0].value, '/custom/typing', 'in-flight initial load must not overwrite pathDraft')
+  assert.equal(doc.activeElement, byPlaceholder('Enter remote absolute path')[0], 'in-flight initial load must not steal focus from pathInput')
+
+  // P1 Item 1b: cancelling an in-flight manual path jump via Escape aborts/invalidates it and settles loading
+  const inFlightJumpDeferred = createDeferred()
+  nextListDeferred = inFlightJumpDeferred
+  byClass('zr-dir-pathForm')[0].props.onSubmit({ preventDefault() {} })
+  mounted.settle()
+  const jumpSignal = lastListSignal
+  assert.equal(byClass('zr-dir-notice').some((el) => el.getAttribute('role') === 'status'), true, 'manual path jump enters loading state')
+
+  const cancelEv = doc.pressKey(byPlaceholder('Enter remote absolute path')[0], 'Escape')
+  mounted.settle()
+  assert.equal(cancelEv.defaultPrevented, true)
+  assert.equal(closeCount, 0, 'Escape on path input must not close modal via useFocusTrap')
+  assert.equal(jumpSignal?.aborted, true, 'cancelling in-flight manual path jump must abort the request')
+  assert.equal(byClass('zr-dir-notice').some((el) => el.getAttribute('role') === 'status'), false, 'cancelling in-flight manual path jump must settle loading')
+  assert.equal(doc.activeElement, byText('BUTTON', 'Edit path')[0], 'Escape on path input must restore focus to Edit path button')
+
+  // Re-open Edit path and start typing a new path; late resolution of the cancelled jump must be ignored
+  byText('BUTTON', 'Edit path')[0].props.onClick()
+  mounted.settle()
+  byPlaceholder('Enter remote absolute path')[0].props.onChange({ target: { value: '/new/draft' } })
+  mounted.settle()
+  inFlightJumpDeferred.resolve({
+    path: '/custom/typing',
+    home: '/home/dev',
+    crumbs: [{ name: 'typing', path: '/custom/typing', hidden: false }],
+    entries: [{ name: 'stale-jump', path: '/custom/typing/stale-jump', hidden: false }],
+    truncated: false,
+  })
+  await flushAsync()
+  mounted.settle()
+  assert.equal(byClass('zr-dir-pathForm').length, 1, 'cancelled manual path jump resolving late must not exit editingPath')
+  assert.equal(byPlaceholder('Enter remote absolute path')[0].value, '/new/draft', 'cancelled jump resolving late must not overwrite new pathDraft')
+  assert.equal(doc.activeElement, byPlaceholder('Enter remote absolute path')[0])
+
+  // P1 Item 1c: submitting /b and editing pathInput to /c before /b resolves must keep editingPath open with /c and retain focus
+  byPlaceholder('Enter remote absolute path')[0].props.onChange({ target: { value: '/b' } })
+  mounted.settle()
+  const editDuringSubmitDeferred = createDeferred()
+  nextListDeferred = editDuringSubmitDeferred
+  byClass('zr-dir-pathForm')[0].props.onSubmit({ preventDefault() {} })
+  mounted.settle()
+  byPlaceholder('Enter remote absolute path')[0].props.onChange({ target: { value: '/c' } })
+  mounted.settle()
+  editDuringSubmitDeferred.resolve({
+    path: '/b',
+    home: '/home/dev',
+    crumbs: [{ name: 'b', path: '/b', hidden: false }],
+    entries: [{ name: 'child-b', path: '/b/child-b', hidden: false }],
+    truncated: false,
+  })
+  await flushAsync()
+  mounted.settle()
+  assert.equal(byClass('zr-dir-pathForm').length, 1, 'editing pathInput while submit is in-flight must keep editingPath open when /b resolves')
+  assert.equal(byPlaceholder('Enter remote absolute path')[0].value, '/c', 'in-flight /b resolving after edit to /c must not overwrite pathDraft')
+  assert.equal(doc.activeElement, byPlaceholder('Enter remote absolute path')[0], 'in-flight /b resolving after edit to /c must keep focus on pathInput')
+
+  // Escape while locked (busy=true) must not close path form or modal (tested via real Escape dispatch)
+  busy = true
+  mounted.settle()
+  doc.pressKey(byClass('zr-dir-pathForm')[0], 'Escape')
+  mounted.settle()
+  assert.equal(byClass('zr-dir-pathForm').length, 1, 'Escape must not close path form while locked')
+  assert.equal(closeCount, 0)
+  busy = false
+  mounted.settle()
+
+  // Close path edit via Escape so we are back in normal listing view
+  doc.pressKey(byPlaceholder('Enter remote absolute path')[0], 'Escape')
+  mounted.settle()
+  assert.equal(byClass('zr-dir-pathForm').length, 0)
+  assert.equal(doc.activeElement, byText('BUTTON', 'Edit path')[0])
+
+  const bodyEl = byClass('zr-dir-body')[0]
+  assert.equal(bodyEl.getAttribute('tabindex'), '-1')
+
+  // Opening New folder sets aria-expanded=true and auto-focuses mkdirName input
+  let newFolderBtn = byText('BUTTON', 'New folder')[0]
+  assert.equal(newFolderBtn.getAttribute('aria-expanded'), null)
+  newFolderBtn.props.onClick()
+  mounted.settle()
+  newFolderBtn = byText('BUTTON', 'New folder')[0]
+  assert.equal(newFolderBtn.getAttribute('aria-expanded'), 'true')
+  assert.equal(doc.activeElement, byPlaceholder('New folder name')[0], 'opening New folder must auto-focus mkdir input')
+
+  // IME composition Escape (isComposing / keyCode 229) stops native propagation so real useFocusTrap does NOT close modal
+  const imeEv = doc.pressKey(byPlaceholder('New folder name')[0], 'Escape', { isComposing: true })
+  mounted.settle()
+  assert.equal(imeEv.defaultPrevented, false, 'IME Escape must not call preventDefault')
+  assert.equal(imeEv.syntheticStopped, true)
+  assert.equal(imeEv.nativeStopped, true, 'IME Escape must stop native propagation before useFocusTrap')
+  assert.equal(byClass('zr-dir-mkdir').length, 1, 'IME Escape must not close mkdir form')
+  assert.equal(closeCount, 0, 'IME Escape must not close modal via useFocusTrap')
+
+  // Escape via real document keydown (useFocusTrap -> ModalDialog onEscape) while mkdir is open closes mkdir form, NOT modal
+  byClass('zr-dir-close')[0].focus()
+  doc.dispatchKey('Escape')
+  mounted.settle()
+  assert.equal(closeCount, 0, 'document Escape via useFocusTrap must close mkdir form before closing dialog')
+  assert.equal(byClass('zr-dir-mkdir').length, 0)
+  assert.equal(doc.activeElement, byText('BUTTON', 'New folder')[0])
+
+  // Real document Escape when both inline forms are closed invokes onClose through useFocusTrap
+  doc.dispatchKey('Escape')
+  assert.equal(closeCount, 1, 'document Escape via useFocusTrap calls onClose when no inline form is open')
+
+  // P2 Item 3a: pressing Tab while creating === true makes useFocusTrap focus [role="dialog"]; failed create must recover focus to mkdirInput
+  byText('BUTTON', 'New folder')[0].props.onClick()
+  mounted.settle()
+  byPlaceholder('New folder name')[0].props.onChange({ target: { value: 'fail-dir' } })
+  mounted.settle()
+
+  const failedCreateDeferred = createDeferred()
+  nextCreateImpl = () => failedCreateDeferred.promise
+  byClass('zr-dir-mkdir')[0].props.onSubmit({ preventDefault() {} })
+  mounted.settle()
+  assert.equal(byPlaceholder('New folder name')[0].disabled, true)
+
+  // Press Tab via real useFocusTrap while all controls are disabled -> focus lands on [role="dialog"]
+  const tabDuringCreate = doc.dispatchKey('Tab')
+  assert.equal(tabDuringCreate.defaultPrevented, true, 'useFocusTrap must intercept Tab while all controls are disabled')
+  assert.equal(doc.activeElement, getDialogEl(), 'useFocusTrap focuses [role="dialog"] when all controls are disabled')
+
+  failedCreateDeferred.reject(new Error('EACCES: permission denied'))
+  await flushAsync()
+  mounted.settle()
+  assert.equal(byPlaceholder('New folder name')[0].disabled, false)
+  assert.equal(doc.activeElement, byPlaceholder('New folder name')[0], 'failed createDirectory must recover focus from [role="dialog"] back to mkdirInput')
+
+  // P2 Item 3b + P2 Item 4a: pressing Tab during creating === true + creating hidden folder (.work) with showHidden === false
+  // Must auto-enable showHidden, select/focus .work (recovering from [role="dialog"]), and submit /home/dev/.work
+  byPlaceholder('New folder name')[0].props.onChange({ target: { value: '.work' } })
+  mounted.settle()
+  const hiddenCreateDeferred = createDeferred()
+  nextCreateImpl = () => hiddenCreateDeferred.promise
+  nextListDeferred = createDeferred()
+  byClass('zr-dir-mkdir')[0].props.onSubmit({ preventDefault() {} })
+  mounted.settle()
+
+  doc.dispatchKey('Tab')
+  assert.equal(doc.activeElement, getDialogEl(), 'Tab while creating focuses [role="dialog"]')
+
+  hiddenCreateDeferred.resolve('/home/dev/.work')
+  nextListDeferred.resolve({
+    path: '/home/dev',
+    home: '/home/dev',
+    crumbs: [{ name: 'dev', path: '/home/dev', hidden: false }],
+    entries: [
+      { name: '.work', path: '/home/dev/.work', hidden: true },
+      { name: 'alpha', path: '/home/dev/alpha', hidden: false },
+    ],
+    truncated: false,
+  })
+  await flushAsync()
+  mounted.settle()
+
+  const showHiddenCheckbox = mounted.mountRoot.findAll((el) => el.tagName === 'INPUT' && el.getAttribute('type') === 'checkbox')[0]
+  assert.equal(showHiddenCheckbox.checked, true, 'creating a hidden directory must auto-enable showHidden')
+  const workBtn = byClass('zr-dir-entryMain').find((el) => el.textContent === '.work')
+  assert.ok(workBtn, 'newly created hidden directory .work must be visible')
+  assert.equal(workBtn.getAttribute('aria-pressed'), 'true')
+  assert.equal(doc.activeElement, workBtn, 'successful createDirectory must recover focus from [role="dialog"] onto created hidden row')
+  byText('BUTTON', 'Open')[0].props.onClick()
+  assert.equal(openedPaths[openedPaths.length - 1], '/home/dev/.work')
+
+  // P2 Item 4b: creating a directory that is absent from a truncated listing must NOT keep an invisible selection
+  byText('BUTTON', 'New folder')[0].props.onClick()
+  mounted.settle()
+  byPlaceholder('New folder name')[0].props.onChange({ target: { value: 'zzz-truncated' } })
+  mounted.settle()
+  nextCreateImpl = async (parent, name) => `${parent}/${name}`
+  nextListDeferred = createDeferred()
+  nextListDeferred.resolve({
+    path: '/home/dev',
+    home: '/home/dev',
+    crumbs: [{ name: 'dev', path: '/home/dev', hidden: false }],
+    entries: [
+      { name: 'alpha', path: '/home/dev/alpha', hidden: false },
+      { name: 'beta', path: '/home/dev/beta', hidden: false },
+    ],
+    truncated: true,
+  })
+  byClass('zr-dir-mkdir')[0].props.onSubmit({ preventDefault() {} })
+  await flushAsync()
+  mounted.settle()
+
+  const truncMains = byClass('zr-dir-entryMain')
+  assert.equal(truncMains[0].getAttribute('aria-pressed'), null, 'row 0 must not be aria-pressed when created entry is absent')
+  assert.equal(doc.activeElement, truncMains[0], 'batched truncated refresh focuses row 0')
+  byText('BUTTON', 'Open')[0].props.onClick()
+  assert.equal(openedPaths[openedPaths.length - 1], '/home/dev', 'effectiveTarget must fall back to listing.path when created entry is absent from truncated listing')
+
+  // Failed manual path submit retains focus in pathInput instead of stealing focus to stale entries
+  byText('BUTTON', 'Edit path')[0].props.onClick()
+  mounted.settle()
+  const pathInput = byPlaceholder('Enter remote absolute path')[0]
+  assert.equal(doc.activeElement, pathInput)
+  const pathImeEv = doc.pressKey(pathInput, 'Escape', { keyCode: 229 })
+  mounted.settle()
+  assert.equal(pathImeEv.defaultPrevented, false)
+  assert.equal(pathImeEv.nativeStopped, true)
+  assert.equal(byClass('zr-dir-pathForm').length, 1)
+
+  pathInput.props.onChange({ target: { value: '/does/not/exist' } })
+  mounted.settle()
+  nextListDeferred = createDeferred()
+  byClass('zr-dir-pathForm')[0].props.onSubmit({ preventDefault() {} })
+  mounted.settle()
+  assert.equal(doc.activeElement, pathInput)
+  nextListDeferred.reject(new Error('ENOENT: no such directory'))
+  await flushAsync()
+  mounted.settle()
+  assert.equal(doc.activeElement, pathInput, 'failed manual path submit must retain focus in pathInput')
+
+  // Successful manual path submit unmounts pathForm and moves focus to new listing
+  pathInput.props.onChange({ target: { value: '/home/dev/valid' } })
+  mounted.settle()
+  nextListDeferred = createDeferred()
+  byClass('zr-dir-pathForm')[0].props.onSubmit({ preventDefault() {} })
+  nextListDeferred.resolve({
+    path: '/home/dev/valid',
+    home: '/home/dev',
+    crumbs: [{ name: 'valid', path: '/home/dev/valid', hidden: false }],
+    entries: [{ name: 'child1', path: '/home/dev/valid/child1', hidden: false }],
+    truncated: false,
+  })
+  await flushAsync()
+  mounted.settle()
+  assert.equal(byClass('zr-dir-pathForm').length, 0)
+  assert.equal(doc.activeElement, byClass('zr-dir-entryMain')[0])
+
+  // User-moved focus during load is preserved (post-load must not steal focus)
+  nextListDeferred = createDeferred()
+  byClass('zr-dir-entryEnter')[0].props.onClick()
+  assert.equal(doc.activeElement, bodyEl, 'entering folder from list moves focus to .zr-dir-body before unmounting list')
+  mounted.settle()
+  const cancelBtn = byText('BUTTON', 'Cancel')[0]
+  cancelBtn.focus()
+  nextListDeferred.resolve({
+    path: '/home/dev/valid/child1',
+    home: '/home/dev',
+    crumbs: [{ name: 'child1', path: '/home/dev/valid/child1', hidden: false }],
+    entries: [{ name: 'leaf', path: '/home/dev/valid/child1/leaf', hidden: false }],
+    truncated: false,
+  })
+  await flushAsync()
+  mounted.settle()
+  assert.equal(doc.activeElement, cancelBtn, 'post-load must not steal focus from user-focused dialog control')
+
+  // Empty directory load keeps focus safely on .zr-dir-body
+  byClass('zr-dir-entryMain')[0].focus()
+  nextListDeferred = createDeferred()
+  byClass('zr-dir-entryEnter')[0].props.onClick()
+  mounted.settle()
+  nextListDeferred.resolve({
+    path: '/home/dev/valid/child1/leaf',
+    home: '/home/dev',
+    crumbs: [{ name: 'leaf', path: '/home/dev/valid/child1/leaf', hidden: false }],
+    entries: [],
+    truncated: false,
+  })
+  await flushAsync()
+  mounted.settle()
+  assert.equal(doc.activeElement, bodyEl)
+
+  // Disabled targets fall back to .zr-dir-body instead of dropping focus to document.body
+  byText('BUTTON', 'New folder')[0].props.onClick()
+  mounted.settle()
+  nextListDeferred = createDeferred()
+  byClass('zr-dir-crumb')[0].props.onClick()
+  mounted.settle()
+  assert.equal(byText('BUTTON', 'New folder')[0].disabled, true)
+  doc.pressKey(byClass('zr-dir-mkdir')[0], 'Escape')
+  mounted.settle()
+  assert.equal(doc.activeElement, bodyEl, 'Escape with disabled mkdirTrigger must fall back to .zr-dir-body')
+
+  busy = true
+  doc.activeElement = doc.body
+  nextListDeferred.resolve({
+    path: '/home/dev/valid/child1/leaf',
+    home: '/home/dev',
+    crumbs: [{ name: 'leaf', path: '/home/dev/valid/child1/leaf', hidden: false }],
+    entries: [{ name: 'locked-row', path: '/home/dev/valid/child1/leaf/locked-row', hidden: false }],
+    truncated: false,
+  })
+  await flushAsync()
+  mounted.settle()
+  assert.equal(byClass('zr-dir-entryMain')[0].disabled, true)
+  assert.equal(doc.activeElement, bodyEl, 'post-load with disabled entry buttons must fall back to .zr-dir-body')
+
+  // Unmount cleans up useFocusTrap listener and trap stack
+  mounted.unmount()
+  assert.equal(getActiveFocusTrapCount(), 0, 'unmounting dialog must remove active focus trap')
+  assert.equal(doc.listenerCount('keydown'), 0, 'unmounting dialog must remove document keydown listener')
 })
