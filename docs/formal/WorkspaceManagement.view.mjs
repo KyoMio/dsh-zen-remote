@@ -59,7 +59,8 @@ export const step = (action, from, to) => {
     case "HostRevokeDevice":
       return "吊销设备配对";
     case "ClientRefreshCapability":
-      return to.capabilityDropped ? "刷新感知失能 -> 锁定并中止" : null;
+    case "ClientObserveRevocation":
+      return to.capabilityDropped ? "失能(刷新200)/吊销(断流401) -> 锁定并中止" : null;
     case "ClientShowWorkspace":
       return "首次展示工作区";
     case "HostExternalRemove":
@@ -84,26 +85,20 @@ export const step = (action, from, to) => {
     case "HostAndClientEdit":
       if (to.hostWriteResult === "edit_ok") return "编辑成功并关闭";
       if (to.hostWriteResult === "edit_partial") return "改名成功 / 目录失败";
-      if (
-        to.hostWriteResult === "rejected_403"
-        || to.hostWriteResult === "rejected_401"
-        || to.hostWriteResult === "rejected_404"
-      ) return "宿主拒绝 (403/401/404)";
+      if (to.hostWriteResult === "rejected_401") return "宿主拒 401 -> 感知吊销并锁定";
+      if (to.hostWriteResult === "rejected_403" || to.hostWriteResult === "rejected_404") return "宿主拒绝 (403/404)";
       return "编辑返回";
     case "ClientSubmitDelete":
       return "确认发起删除";
     case "HostAndClientDelete":
       if (to.hostWriteResult === "delete_ok") return "删除成功并清分享 -> 等移除";
       if (to.hostWriteResult === "rejected_409") return "活跃会话拒 409";
-      if (
-        to.hostWriteResult === "rejected_403"
-        || to.hostWriteResult === "rejected_401"
-        || to.hostWriteResult === "rejected_404"
-      ) return "宿主拒绝 (403/401/404)";
+      if (to.hostWriteResult === "rejected_401") return "宿主拒 401 -> 感知吊销并锁定";
+      if (to.hostWriteResult === "rejected_403" || to.hostWriteResult === "rejected_404") return "宿主拒绝 (403/404)";
       return "删除返回";
     case "ClientCloseAfterDeleteFollow":
       return "移除已同步 -> 关闭删除窗";
-    case "DiscardStaleResponse":
+    case "SettleLateResponse":
     case "QuiescentDone":
       return null;
     default:

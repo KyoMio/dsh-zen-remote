@@ -6,17 +6,21 @@
 (*   - src/relay-workspace.ts (createRelayWorkspaceHandler: edit, delete,  *)
 (*       withWorkspaceLock, openLiveWorkspaceTracker, policy.allow gate)   *)
 (*   - src/relay-server.ts (handleRelay auth gate, dynamic capabilities)   *)
-(*   - src/relay-client.ts (refreshInfo capabilities sync)                 *)
+(*   - src/relay-client.ts (refreshInfo 200 OK capability sync vs          *)
+(*       401 unpaired revocation in failureOf/exchange)                    *)
 (*   - src/client-data/workspace-manage.ts (computeEditDiff,               *)
-(*       applyWorkspaceEditFailure)                                        *)
+(*       applyWorkspaceEditFailure, canManageRemoteServer)                 *)
 (*   - src/client/workspace-manage/RemoteWorkspaceModals.tsx (edit/delete  *)
 (*       modals, abortInFlightNetwork, disappear close, awaiting remove,   *)
-(*       capabilityDropped lock, stale sequence discard)                   *)
+(*       capabilityDropped lock, reqSeq/actionSeq/abort guard)             *)
 (*   - src/merge-streams.ts (remove cascade, shown-gated epoch bump)       *)
 (*   - src/intercept.ts (purgeRemovedWorkspaceSessions,                    *)
 (*       workspaceSessionRemovalSinks)                                     *)
 (***************************************************************************)
 EXTENDS Integers, TLC
+
+MaxGen == 1
+NextGen(g) == IF g < MaxGen THEN g + 1 ELSE g
 
 VARIABLES
   \* ---- Host & Capability State ----
@@ -39,9 +43,9 @@ VARIABLES
   wasShownAtRemove,  \* "none" | "shown" | "hidden" (wsShown when remove arrived)
 
   \* ---- Client Capability & Modal State (RemoteWorkspaceModals.tsx) ----
-  clientKnowsManage, \* TRUE while handshakeInfo.capabilities has 'workspace/manage'
-  sawManageable,     \* TRUE after modal observed manageable capability (wasManageableRef)
-  capabilityDropped, \* TRUE after capability flip locked the open modal
+  clientKnowsManage, \* TRUE while client is online and capabilities has 'workspace/manage'
+  openedManageable,  \* TRUE from OpenEditModal/OpenDeleteModal until modal closes
+  capabilityDropped, \* TRUE after capability drop or revocation locked the open modal
   modalMode,         \* "none" | "edit" | "delete"
   sawWorkspace,      \* TRUE after edit modal observed workspace (sawWorkspaceSeqRef)
   editPhase,         \* "idle" | "partial"
@@ -50,17 +54,23 @@ VARIABLES
   renameCount,       \* 0..2 (counts host workspace/rename executions in edit session)
   deletePhase,       \* "confirm" | "deleting" | "awaiting_remove"
   inFlight,          \* "none" | "edit_save" | "delete"
+  currentGen,        \* 0..MaxGen (bounded request/action generation counter)
+  inFlightGen,       \* 0..MaxGen (generation captured at request start)
+  inFlightAborted,   \* BOOLEAN (controller.signal.aborted for active in-flight op)
   staleRespPending,  \* TRUE after abort while an earlier request may still settle
-  staleApplied,      \* TRUE iff a stale response mutated client state (must stay FALSE)
+  staleGen,          \* 0..MaxGen (generation captured on aborted request)
+  staleAborted,      \* BOOLEAN (aborted flag captured on aborted request)
+  staleApplied,      \* TRUE iff a stale response passed guard and mutated client state
   lastCloseReason    \* "none" | "disappear" | "edit_done" | "delete_done"
 
 vars == <<
   hostAccess, wsOnHost, wsSession, hostSharesPresent, hostTitle, hostFolders,
   hostEnvSource, hostWriteResult, hostWriteAccess,
   wsShown, clientHasWs, clientMapsDirty, removedEpoch, wasShownAtRemove,
-  clientKnowsManage, sawManageable, capabilityDropped, modalMode, sawWorkspace,
+  clientKnowsManage, openedManageable, capabilityDropped, modalMode, sawWorkspace,
   editPhase, baselineTitle, clientEnvArg, renameCount, deletePhase, inFlight,
-  staleRespPending, staleApplied, lastCloseReason
+  currentGen, inFlightGen, inFlightAborted, staleRespPending, staleGen, staleAborted,
+  staleApplied, lastCloseReason
 >>
 
 TypeOK ==
@@ -82,7 +92,7 @@ TypeOK ==
   /\ removedEpoch \in {0, 1}
   /\ wasShownAtRemove \in {"none", "shown", "hidden"}
   /\ clientKnowsManage \in BOOLEAN
-  /\ sawManageable \in BOOLEAN
+  /\ openedManageable \in BOOLEAN
   /\ capabilityDropped \in BOOLEAN
   /\ modalMode \in {"none", "edit", "delete"}
   /\ sawWorkspace \in BOOLEAN
@@ -92,7 +102,12 @@ TypeOK ==
   /\ renameCount \in {0, 1, 2}
   /\ deletePhase \in {"confirm", "deleting", "awaiting_remove"}
   /\ inFlight \in {"none", "edit_save", "delete"}
+  /\ currentGen \in 0..MaxGen
+  /\ inFlightGen \in 0..MaxGen
+  /\ inFlightAborted \in BOOLEAN
   /\ staleRespPending \in BOOLEAN
+  /\ staleGen \in 0..MaxGen
+  /\ staleAborted \in BOOLEAN
   /\ staleApplied \in BOOLEAN
   /\ lastCloseReason \in {"none", "disappear", "edit_done", "delete_done"}
 
@@ -112,7 +127,7 @@ Init ==
   /\ removedEpoch = 0
   /\ wasShownAtRemove = "none"
   /\ clientKnowsManage = TRUE
-  /\ sawManageable = FALSE
+  /\ openedManageable = FALSE
   /\ capabilityDropped = FALSE
   /\ modalMode = "none"
   /\ sawWorkspace = FALSE
@@ -122,7 +137,12 @@ Init ==
   /\ renameCount = 0
   /\ deletePhase = "confirm"
   /\ inFlight = "none"
+  /\ currentGen = 0
+  /\ inFlightGen = 0
+  /\ inFlightAborted = FALSE
   /\ staleRespPending = FALSE
+  /\ staleGen = 0
+  /\ staleAborted = FALSE
   /\ staleApplied = FALSE
   /\ lastCloseReason = "none"
 
@@ -140,9 +160,10 @@ HostSessionToggle ==
        hostAccess, wsOnHost, hostSharesPresent, hostTitle, hostFolders,
        hostEnvSource, hostWriteResult, hostWriteAccess,
        wsShown, clientHasWs, clientMapsDirty, removedEpoch, wasShownAtRemove,
-       clientKnowsManage, sawManageable, capabilityDropped, modalMode,
+       clientKnowsManage, openedManageable, capabilityDropped, modalMode,
        sawWorkspace, editPhase, baselineTitle, clientEnvArg, renameCount,
-       deletePhase, inFlight, staleRespPending, staleApplied, lastCloseReason
+       deletePhase, inFlight, currentGen, inFlightGen, inFlightAborted,
+       staleRespPending, staleGen, staleAborted, staleApplied, lastCloseReason
      >>
 
 \* Host hot-flips allowRemoteWorkspaceManage = FALSE (src/relay-workspace.ts:546-550).
@@ -153,12 +174,13 @@ HostDisableManage ==
        wsOnHost, wsSession, hostSharesPresent, hostTitle, hostFolders,
        hostEnvSource, hostWriteResult, hostWriteAccess,
        wsShown, clientHasWs, clientMapsDirty, removedEpoch, wasShownAtRemove,
-       clientKnowsManage, sawManageable, capabilityDropped, modalMode,
+       clientKnowsManage, openedManageable, capabilityDropped, modalMode,
        sawWorkspace, editPhase, baselineTitle, clientEnvArg, renameCount,
-       deletePhase, inFlight, staleRespPending, staleApplied, lastCloseReason
+       deletePhase, inFlight, currentGen, inFlightGen, inFlightAborted,
+       staleRespPending, staleGen, staleAborted, staleApplied, lastCloseReason
      >>
 
-\* Host revokes device pairing (src/relay-server.ts:1267-1275).
+\* Host revokes device pairing (lan-gate-server.cjs:1807-1816, killDeviceSockets:1585-1590).
 HostRevokeDevice ==
   /\ hostAccess = "ok"
   /\ hostAccess' = "revoked"
@@ -166,22 +188,30 @@ HostRevokeDevice ==
        wsOnHost, wsSession, hostSharesPresent, hostTitle, hostFolders,
        hostEnvSource, hostWriteResult, hostWriteAccess,
        wsShown, clientHasWs, clientMapsDirty, removedEpoch, wasShownAtRemove,
-       clientKnowsManage, sawManageable, capabilityDropped, modalMode,
+       clientKnowsManage, openedManageable, capabilityDropped, modalMode,
        sawWorkspace, editPhase, baselineTitle, clientEnvArg, renameCount,
-       deletePhase, inFlight, staleRespPending, staleApplied, lastCloseReason
+       deletePhase, inFlight, currentGen, inFlightGen, inFlightAborted,
+       staleRespPending, staleGen, staleAborted, staleApplied, lastCloseReason
      >>
 
-\* refreshInfo() syncs capabilities and locks any open modal (relay-client.ts:1169-1267,
-\* RemoteWorkspaceModals.tsx:511-528).
-ClientRefreshCapability ==
-  /\ clientKnowsManage
-  /\ hostAccess /= "ok"
+\* Shared client lock + abort transition when capability drops or device is revoked
+\* (RemoteWorkspaceModals.tsx:239-248, 511-528). openedManageable is preserved until modal closes.
+DropManageAndAbortIfOpen ==
   /\ clientKnowsManage' = FALSE
-  /\ IF modalMode /= "none" /\ sawManageable
+  /\ IF modalMode /= "none" /\ openedManageable
      THEN /\ capabilityDropped' = TRUE
-          /\ sawManageable' = FALSE
-          /\ staleRespPending' = (staleRespPending \/ inFlight /= "none")
-          /\ inFlight' = "none"
+          /\ IF inFlight /= "none"
+             THEN /\ staleRespPending' = TRUE
+                  /\ staleGen' = inFlightGen
+                  /\ staleAborted' = TRUE
+                  /\ currentGen' = NextGen(currentGen)
+                  /\ inFlight' = "none"
+                  /\ inFlightGen' = 0
+                  /\ inFlightAborted' = FALSE
+             ELSE UNCHANGED <<
+                    staleRespPending, staleGen, staleAborted, currentGen,
+                    inFlight, inFlightGen, inFlightAborted
+                  >>
           /\ hostWriteResult' = "none"
           /\ hostWriteAccess' = "none"
           /\ hostEnvSource' = "none"
@@ -189,13 +219,33 @@ ClientRefreshCapability ==
           /\ deletePhase' = IF deletePhase = "deleting" THEN "confirm" ELSE deletePhase
           /\ UNCHANGED lastCloseReason
      ELSE /\ lastCloseReason' = "none"
-          /\ UNCHANGED <<capabilityDropped, sawManageable, staleRespPending, inFlight, hostWriteResult, hostWriteAccess, hostEnvSource, clientEnvArg, deletePhase>>
+          /\ UNCHANGED <<
+               capabilityDropped, staleRespPending, staleGen, staleAborted,
+               currentGen, inFlight, inFlightGen, inFlightAborted,
+               hostWriteResult, hostWriteAccess, hostEnvSource, clientEnvArg,
+               deletePhase
+             >>
   /\ UNCHANGED <<
        hostAccess, wsOnHost, wsSession, hostSharesPresent, hostTitle, hostFolders,
        wsShown, clientHasWs, clientMapsDirty, removedEpoch, wasShownAtRemove,
-       modalMode, sawWorkspace, editPhase, baselineTitle,
+       modalMode, sawWorkspace, openedManageable, editPhase, baselineTitle,
        renameCount, staleApplied
      >>
+
+\* refreshInfo() receives HTTP 200 OK with updated capabilities missing 'workspace/manage'
+\* (src/relay-client.ts:1185-1267). Does NOT fire on 401 (returns early at line 1189).
+ClientRefreshCapability ==
+  /\ clientKnowsManage
+  /\ hostAccess = "disabled"
+  /\ DropManageAndAbortIfOpen
+
+\* Existing WS/SSE stream termination (killDeviceSockets) or a normal relay RPC returning
+\* 401 unpaired transitions RelayClient state to 'revoked' (src/relay-client.ts:1363-1369,
+\* 1963-1968), making canManageRemoteServer() return FALSE (workspace-manage.ts:59-64).
+ClientObserveRevocation ==
+  /\ clientKnowsManage
+  /\ hostAccess = "revoked"
+  /\ DropManageAndAbortIfOpen
 
 \* ---- Client Stream Projection & Removal Cascade ----
 
@@ -209,9 +259,10 @@ ClientShowWorkspace ==
        hostAccess, wsOnHost, wsSession, hostSharesPresent, hostTitle, hostFolders,
        hostEnvSource, hostWriteResult, hostWriteAccess,
        clientHasWs, clientMapsDirty, removedEpoch, wasShownAtRemove,
-       clientKnowsManage, sawManageable, capabilityDropped, modalMode,
+       clientKnowsManage, openedManageable, capabilityDropped, modalMode,
        sawWorkspace, editPhase, baselineTitle, clientEnvArg, renameCount,
-       deletePhase, inFlight, staleRespPending, staleApplied, lastCloseReason
+       deletePhase, inFlight, currentGen, inFlightGen, inFlightAborted,
+       staleRespPending, staleGen, staleAborted, staleApplied, lastCloseReason
      >>
 
 \* External removal on host while idle (e.g. local desktop deleted workspace).
@@ -228,9 +279,10 @@ HostExternalRemove ==
   /\ UNCHANGED <<
        hostAccess, wsSession, hostTitle, hostFolders,
        wsShown, clientHasWs, clientMapsDirty, removedEpoch, wasShownAtRemove,
-       clientKnowsManage, sawManageable, capabilityDropped, modalMode,
+       clientKnowsManage, openedManageable, capabilityDropped, modalMode,
        sawWorkspace, editPhase, baselineTitle, renameCount,
-       deletePhase, inFlight, staleRespPending, staleApplied, lastCloseReason
+       deletePhase, inFlight, currentGen, inFlightGen, inFlightAborted,
+       staleRespPending, staleGen, staleAborted, staleApplied, lastCloseReason
      >>
 
 \* merge-streams processes workspace/follow `remove` (merge-streams.ts:743-810,
@@ -246,15 +298,30 @@ ClientFollowRemove ==
   /\ IF modalMode = "edit" /\ sawWorkspace
      THEN /\ modalMode' = "none"
           /\ sawWorkspace' = FALSE
-          /\ sawManageable' = FALSE
+          /\ openedManageable' = FALSE
           /\ capabilityDropped' = FALSE
           /\ editPhase' = "idle"
           /\ baselineTitle' = "old"
           /\ renameCount' = 0
-          /\ staleRespPending' = (staleRespPending \/ inFlight /= "none")
-          /\ inFlight' = "none"
+          /\ currentGen' = NextGen(currentGen)
+          /\ IF inFlight /= "none"
+             THEN /\ staleRespPending' = TRUE
+                  /\ staleGen' = inFlightGen
+                  /\ staleAborted' = TRUE
+                  /\ inFlight' = "none"
+                  /\ inFlightGen' = 0
+                  /\ inFlightAborted' = FALSE
+             ELSE UNCHANGED <<
+                    staleRespPending, staleGen, staleAborted,
+                    inFlight, inFlightGen, inFlightAborted
+                  >>
           /\ lastCloseReason' = "disappear"
-     ELSE /\ UNCHANGED <<modalMode, sawWorkspace, sawManageable, capabilityDropped, editPhase, baselineTitle, renameCount, staleRespPending, inFlight, lastCloseReason>>
+     ELSE UNCHANGED <<
+            modalMode, sawWorkspace, openedManageable, capabilityDropped,
+            editPhase, baselineTitle, renameCount, currentGen,
+            staleRespPending, staleGen, staleAborted,
+            inFlight, inFlightGen, inFlightAborted, lastCloseReason
+          >>
   /\ hostTitle' = "old"
   /\ hostFolders' = "old"
   /\ hostEnvSource' = "none"
@@ -277,7 +344,7 @@ OpenEditModal ==
   /\ hostFolders = "old"
   /\ modalMode' = "edit"
   /\ sawWorkspace' = TRUE
-  /\ sawManageable' = TRUE
+  /\ openedManageable' = TRUE
   /\ capabilityDropped' = FALSE
   /\ editPhase' = "idle"
   /\ baselineTitle' = hostTitle
@@ -289,7 +356,9 @@ OpenEditModal ==
   /\ UNCHANGED <<
        hostAccess, wsOnHost, wsSession, hostSharesPresent, hostTitle, hostFolders,
        wsShown, clientHasWs, clientMapsDirty, removedEpoch, wasShownAtRemove,
-       clientKnowsManage, clientEnvArg, deletePhase, inFlight, staleRespPending, staleApplied
+       clientKnowsManage, clientEnvArg, deletePhase, inFlight,
+       currentGen, inFlightGen, inFlightAborted,
+       staleRespPending, staleGen, staleAborted, staleApplied
      >>
 
 OpenDeleteModal ==
@@ -300,7 +369,7 @@ OpenDeleteModal ==
   /\ hostTitle = "old"
   /\ hostFolders = "old"
   /\ modalMode' = "delete"
-  /\ sawManageable' = TRUE
+  /\ openedManageable' = TRUE
   /\ capabilityDropped' = FALSE
   /\ deletePhase' = "confirm"
   /\ hostEnvSource' = "none"
@@ -311,7 +380,8 @@ OpenDeleteModal ==
        hostAccess, wsOnHost, wsSession, hostSharesPresent, hostTitle, hostFolders,
        wsShown, clientHasWs, clientMapsDirty, removedEpoch, wasShownAtRemove,
        clientKnowsManage, sawWorkspace, editPhase, baselineTitle, clientEnvArg,
-       renameCount, inFlight, staleRespPending, staleApplied
+       renameCount, inFlight, currentGen, inFlightGen, inFlightAborted,
+       staleRespPending, staleGen, staleAborted, staleApplied
      >>
 
 UserCloseModal ==
@@ -320,7 +390,7 @@ UserCloseModal ==
   /\ (deletePhase /= "awaiting_remove" \/ capabilityDropped)
   /\ modalMode' = "none"
   /\ sawWorkspace' = FALSE
-  /\ sawManageable' = FALSE
+  /\ openedManageable' = FALSE
   /\ capabilityDropped' = FALSE
   /\ editPhase' = "idle"
   /\ deletePhase' = "confirm"
@@ -330,8 +400,18 @@ UserCloseModal ==
   /\ hostEnvSource' = "none"
   /\ hostWriteResult' = "none"
   /\ hostWriteAccess' = "none"
-  /\ staleRespPending' = (staleRespPending \/ inFlight /= "none")
-  /\ inFlight' = "none"
+  /\ currentGen' = NextGen(currentGen)
+  /\ IF inFlight /= "none"
+     THEN /\ staleRespPending' = TRUE
+          /\ staleGen' = inFlightGen
+          /\ staleAborted' = TRUE
+          /\ inFlight' = "none"
+          /\ inFlightGen' = 0
+          /\ inFlightAborted' = FALSE
+     ELSE UNCHANGED <<
+            staleRespPending, staleGen, staleAborted,
+            inFlight, inFlightGen, inFlightAborted
+          >>
   /\ lastCloseReason' = "none"
   /\ UNCHANGED <<
        hostAccess, wsOnHost, wsSession, hostSharesPresent, hostTitle, hostFolders,
@@ -349,47 +429,63 @@ ClientSubmitEdit(envArg) ==
   /\ inFlight = "none"
   /\ hostFolders = "old"
   /\ inFlight' = "edit_save"
+  /\ inFlightGen' = currentGen
+  /\ inFlightAborted' = FALSE
   /\ clientEnvArg' = envArg
   /\ UNCHANGED <<
        hostAccess, wsOnHost, wsSession, hostSharesPresent, hostTitle, hostFolders,
        hostEnvSource, hostWriteResult, hostWriteAccess,
        wsShown, clientHasWs, clientMapsDirty, removedEpoch, wasShownAtRemove,
-       clientKnowsManage, sawManageable, capabilityDropped, modalMode,
+       clientKnowsManage, openedManageable, capabilityDropped, modalMode,
        sawWorkspace, editPhase, baselineTitle, renameCount, deletePhase,
-       staleRespPending, staleApplied, lastCloseReason
+       currentGen, staleRespPending, staleGen, staleAborted, staleApplied,
+       lastCloseReason
      >>
 
 ClientSubmitEditClean == ClientSubmitEdit("none")
-ClientSubmitEditUntrustedEnv == ClientSubmitEdit("untrusted")
+\* Bound the crafted environmentId probe to the initial healthy edit slot so the full graph
+\* stays inside the 500-state statechart budget while still interleaving disable/revoke/remove.
+ClientSubmitEditUntrustedEnv ==
+  /\ editPhase = "idle"
+  /\ currentGen = 0
+  /\ wsOnHost
+  /\ hostAccess = "ok"
+  /\ ClientSubmitEdit("untrusted")
 
 \* Host executes rename + updateEnvironment atomically per phase (src/relay-workspace.ts:831-1122).
+\* On hostAccess = "revoked", gateway returns 401 unpaired (zero host writes) and client
+\* transitions to revoked via failureOf/exchange (src/relay-client.ts:1363-1369, 1963-1968).
 HostAndClientEdit(foldersOk) ==
   /\ inFlight = "edit_save"
   /\ hostWriteAccess' = hostAccess
   /\ clientEnvArg' = "none"
+  /\ inFlight' = "none"
+  /\ inFlightGen' = 0
+  /\ inFlightAborted' = FALSE
   /\ IF hostAccess = "disabled"
      THEN /\ hostWriteResult' = "rejected_403"
-          /\ inFlight' = "none"
           /\ UNCHANGED <<
                wsOnHost, hostTitle, hostFolders, hostEnvSource, renameCount,
-               editPhase, baselineTitle, modalMode, sawWorkspace, sawManageable,
-               lastCloseReason
+               editPhase, baselineTitle, modalMode, sawWorkspace, openedManageable,
+               clientKnowsManage, capabilityDropped, currentGen, lastCloseReason
              >>
      ELSE IF hostAccess = "revoked"
      THEN /\ hostWriteResult' = "rejected_401"
-          /\ inFlight' = "none"
+          /\ clientKnowsManage' = FALSE
+          /\ capabilityDropped' = IF modalMode /= "none" /\ openedManageable
+                                  THEN TRUE
+                                  ELSE capabilityDropped
           /\ UNCHANGED <<
                wsOnHost, hostTitle, hostFolders, hostEnvSource, renameCount,
-               editPhase, baselineTitle, modalMode, sawWorkspace, sawManageable,
-               lastCloseReason
+               editPhase, baselineTitle, modalMode, sawWorkspace, openedManageable,
+               currentGen, lastCloseReason
              >>
      ELSE IF ~wsOnHost
      THEN /\ hostWriteResult' = "rejected_404"
-          /\ inFlight' = "none"
           /\ UNCHANGED <<
                wsOnHost, hostTitle, hostFolders, hostEnvSource, renameCount,
-               editPhase, baselineTitle, modalMode, sawWorkspace, sawManageable,
-               lastCloseReason
+               editPhase, baselineTitle, modalMode, sawWorkspace, openedManageable,
+               clientKnowsManage, capabilityDropped, currentGen, lastCloseReason
              >>
      ELSE /\ hostEnvSource' = "from_workspace"
           /\ LET needRename == baselineTitle /= "new"
@@ -402,20 +498,21 @@ HostAndClientEdit(foldersOk) ==
                         /\ editPhase' = "idle"
                         /\ modalMode' = "none"
                         /\ sawWorkspace' = FALSE
-                        /\ sawManageable' = FALSE
-                        /\ inFlight' = "none"
+                        /\ openedManageable' = FALSE
+                        /\ currentGen' = NextGen(currentGen)
                         /\ lastCloseReason' = "edit_done"
                    ELSE /\ hostWriteResult' = "edit_partial"
                         /\ baselineTitle' = "new"
                         /\ editPhase' = "partial"
-                        /\ inFlight' = "none"
-                        /\ UNCHANGED <<hostFolders, modalMode, sawWorkspace, sawManageable, lastCloseReason>>
-          /\ UNCHANGED wsOnHost
+                        /\ UNCHANGED <<
+                             hostFolders, modalMode, sawWorkspace,
+                             openedManageable, currentGen, lastCloseReason
+                           >>
+          /\ UNCHANGED <<wsOnHost, clientKnowsManage, capabilityDropped>>
   /\ UNCHANGED <<
        hostAccess, wsSession, hostSharesPresent,
        wsShown, clientHasWs, clientMapsDirty, removedEpoch, wasShownAtRemove,
-       clientKnowsManage, capabilityDropped, deletePhase,
-       staleRespPending, staleApplied
+       deletePhase, staleRespPending, staleGen, staleAborted, staleApplied
      >>
 
 EditSucceeds == HostAndClientEdit(TRUE)
@@ -431,14 +528,17 @@ ClientSubmitDelete ==
   /\ ~capabilityDropped
   /\ inFlight = "none"
   /\ inFlight' = "delete"
+  /\ inFlightGen' = currentGen
+  /\ inFlightAborted' = FALSE
   /\ deletePhase' = "deleting"
   /\ UNCHANGED <<
        hostAccess, wsOnHost, wsSession, hostSharesPresent, hostTitle, hostFolders,
        hostEnvSource, hostWriteResult, hostWriteAccess,
        wsShown, clientHasWs, clientMapsDirty, removedEpoch, wasShownAtRemove,
-       clientKnowsManage, sawManageable, capabilityDropped, modalMode,
+       clientKnowsManage, openedManageable, capabilityDropped, modalMode,
        sawWorkspace, editPhase, baselineTitle, clientEnvArg, renameCount,
-       staleRespPending, staleApplied, lastCloseReason
+       currentGen, staleRespPending, staleGen, staleAborted, staleApplied,
+       lastCloseReason
      >>
 
 \* Host checks active sessions before workspace/delete and unshares on success
@@ -446,37 +546,40 @@ ClientSubmitDelete ==
 HostAndClientDelete ==
   /\ inFlight = "delete"
   /\ hostWriteAccess' = hostAccess
+  /\ inFlight' = "none"
+  /\ inFlightGen' = 0
+  /\ inFlightAborted' = FALSE
   /\ IF hostAccess = "disabled"
      THEN /\ hostWriteResult' = "rejected_403"
           /\ deletePhase' = "confirm"
-          /\ inFlight' = "none"
-          /\ UNCHANGED <<wsOnHost, hostSharesPresent>>
+          /\ UNCHANGED <<wsOnHost, hostSharesPresent, clientKnowsManage, capabilityDropped>>
      ELSE IF hostAccess = "revoked"
      THEN /\ hostWriteResult' = "rejected_401"
           /\ deletePhase' = "confirm"
-          /\ inFlight' = "none"
+          /\ clientKnowsManage' = FALSE
+          /\ capabilityDropped' = IF modalMode /= "none" /\ openedManageable
+                                  THEN TRUE
+                                  ELSE capabilityDropped
           /\ UNCHANGED <<wsOnHost, hostSharesPresent>>
      ELSE IF ~wsOnHost
      THEN /\ hostWriteResult' = "rejected_404"
           /\ deletePhase' = "confirm"
-          /\ inFlight' = "none"
-          /\ UNCHANGED <<wsOnHost, hostSharesPresent>>
+          /\ UNCHANGED <<wsOnHost, hostSharesPresent, clientKnowsManage, capabilityDropped>>
      ELSE IF wsSession = "active"
      THEN /\ hostWriteResult' = "rejected_409"
           /\ deletePhase' = "confirm"
-          /\ inFlight' = "none"
-          /\ UNCHANGED <<wsOnHost, hostSharesPresent>>
+          /\ UNCHANGED <<wsOnHost, hostSharesPresent, clientKnowsManage, capabilityDropped>>
      ELSE /\ hostWriteResult' = "delete_ok"
           /\ wsOnHost' = FALSE
           /\ hostSharesPresent' = FALSE
           /\ deletePhase' = "awaiting_remove"
-          /\ inFlight' = "none"
+          /\ UNCHANGED <<clientKnowsManage, capabilityDropped>>
   /\ UNCHANGED <<
        hostAccess, wsSession, hostTitle, hostFolders, hostEnvSource,
        wsShown, clientHasWs, clientMapsDirty, removedEpoch, wasShownAtRemove,
-       clientKnowsManage, sawManageable, capabilityDropped, modalMode,
-       sawWorkspace, editPhase, baselineTitle, clientEnvArg, renameCount,
-       staleRespPending, staleApplied, lastCloseReason
+       openedManageable, modalMode, sawWorkspace, editPhase, baselineTitle,
+       clientEnvArg, renameCount, currentGen,
+       staleRespPending, staleGen, staleAborted, staleApplied, lastCloseReason
      >>
 
 \* Client closes delete modal only once workspace/follow remove drops workspace
@@ -487,31 +590,38 @@ ClientCloseAfterDeleteFollow ==
   /\ ~clientHasWs
   /\ modalMode' = "none"
   /\ deletePhase' = "confirm"
-  /\ sawManageable' = FALSE
+  /\ openedManageable' = FALSE
   /\ capabilityDropped' = FALSE
+  /\ currentGen' = NextGen(currentGen)
   /\ lastCloseReason' = "delete_done"
   /\ UNCHANGED <<
        hostAccess, wsOnHost, wsSession, hostSharesPresent, hostTitle, hostFolders,
        hostEnvSource, hostWriteResult, hostWriteAccess,
        wsShown, clientHasWs, clientMapsDirty, removedEpoch, wasShownAtRemove,
        clientKnowsManage, sawWorkspace, editPhase, baselineTitle, clientEnvArg,
-       renameCount, inFlight, staleRespPending, staleApplied
+       renameCount, inFlight, inFlightGen, inFlightAborted,
+       staleRespPending, staleGen, staleAborted, staleApplied
      >>
 
 \* ---- Stale Response Arrival (I-REV-3) ----
 
-\* Late response from an aborted request arrives and is discarded by seq/abort guard
-\* (RemoteWorkspaceModals.tsx:783,818).
-DiscardStaleResponse ==
+\* Late response from an aborted request arrives and is evaluated against
+\* reqSeq/actionSeq/signal.aborted guard (RemoteWorkspaceModals.tsx:783, 818).
+SettleLateResponse ==
   /\ staleRespPending
-  /\ staleRespPending' = FALSE
+  /\ LET guardPasses == (staleGen = currentGen /\ ~staleAborted)
+     IN /\ staleRespPending' = FALSE
+        /\ staleGen' = 0
+        /\ staleAborted' = FALSE
+        /\ staleApplied' = IF guardPasses THEN TRUE ELSE staleApplied
   /\ UNCHANGED <<
        hostAccess, wsOnHost, wsSession, hostSharesPresent, hostTitle, hostFolders,
        hostEnvSource, hostWriteResult, hostWriteAccess,
        wsShown, clientHasWs, clientMapsDirty, removedEpoch, wasShownAtRemove,
-       clientKnowsManage, sawManageable, capabilityDropped, modalMode,
+       clientKnowsManage, openedManageable, capabilityDropped, modalMode,
        sawWorkspace, editPhase, baselineTitle, clientEnvArg, renameCount,
-       deletePhase, inFlight, staleApplied, lastCloseReason
+       deletePhase, inFlight, currentGen, inFlightGen, inFlightAborted,
+       lastCloseReason
      >>
 
 \* Quiescent end-state self-loop to avoid spurious deadlock on terminal configs.
@@ -529,6 +639,7 @@ Next ==
   \/ HostDisableManage
   \/ HostRevokeDevice
   \/ ClientRefreshCapability
+  \/ ClientObserveRevocation
   \/ ClientShowWorkspace
   \/ HostExternalRemove
   \/ ClientFollowRemove
@@ -542,7 +653,7 @@ Next ==
   \/ ClientSubmitDelete
   \/ HostAndClientDelete
   \/ ClientCloseAfterDeleteFollow
-  \/ DiscardStaleResponse
+  \/ SettleLateResponse
   \/ QuiescentDone
 
 Spec == Init /\ [][Next]_vars
@@ -579,7 +690,7 @@ InvHiddenRemoveNeverBumpsEpoch ==
 InvRevokedOrDisabledBlocksWrite ==
   /\ (hostWriteResult \in {"edit_ok", "edit_partial", "delete_ok"}) => (hostWriteAccess = "ok")
   /\ (hostWriteResult = "delete_ok") => ~hostSharesPresent
-  /\ (sawManageable /\ ~clientKnowsManage /\ modalMode /= "none") => (capabilityDropped /\ inFlight = "none")
+  /\ (modalMode /= "none" /\ openedManageable /\ ~clientKnowsManage) => (capabilityDropped /\ inFlight = "none")
 
 InvStaleResponseDiscarded ==
   ~staleApplied

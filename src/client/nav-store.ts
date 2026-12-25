@@ -21,6 +21,13 @@ export type WorkspaceFilter = WorkspaceId | 'all' | null
 export const GO_HOME_EVENT = 'dsh-mobile-nav:go-home'
 
 /**
+ * `window` event dispatched after a freshly created remote session opens via
+ * `uiWorkspace.openSession` so the phone shell transitions from `home` to
+ * `session` and pushes `SESSION_LAYER`.
+ */
+export const OPEN_SESSION_VIEW_EVENT = 'dsh-mobile-nav:open-session-view'
+
+/**
  * `window` event the header's ⓘ button (`conversation.session.header.utilities`,
  * session scope) fires to open the session-info sheet (S4, MobileSessionInfo.tsx)
  * — a second, sibling entry on the SAME slot. Not a store handle for the same

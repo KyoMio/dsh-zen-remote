@@ -19,7 +19,7 @@ import {
 } from './compat/host-contracts.ts'
 import { NS } from './locales.ts'
 import { isPwaAuthLost, markPwaAuthLost } from './pwa-auth-lost.ts'
-import { GO_HOME_EVENT, readSavedWorkspaceTitle, writeSavedWorkspaceTitle } from './nav-store.ts'
+import { GO_HOME_EVENT, OPEN_SESSION_VIEW_EVENT, readSavedWorkspaceTitle, writeSavedWorkspaceTitle } from './nav-store.ts'
 import { SESSION_LAYER, hasLayer, popLayer, pushLayer } from './history-nav.ts'
 import { isVirtual } from '../virtual-id.ts'
 
@@ -35,7 +35,11 @@ import {
   dispatchOpenWorkspaceManage,
   listManageableRemoteServers,
 } from '../client-data/workspace-manage.ts'
-import { hiddenRemoteWorkspaceIds } from '../client-data/remote-workspace-visibility.ts'
+import {
+  getPinnedVisibleRemoteWorkspaces,
+  hiddenRemoteWorkspaceIds,
+  subscribePinnedVisibleRemoteWorkspaces,
+} from '../client-data/remote-workspace-visibility.ts'
 import { normalizeSidebarLang } from '../client-data/remote-workspace-sidebar.ts'
 import type { RemoteWorkspaceDisplay, SidebarLang } from '../client-data/remote-workspace-sidebar.ts'
 import {
@@ -249,6 +253,7 @@ function MobileWorkspaceSheetRows({
   canManageRow,
   manageLabelFor,
   manageTitle,
+  manageTitleFor,
 }: {
   groups: MobileWorkspaceGroups<WorkspaceId>
   selected?: WorkspaceId | 'all'
@@ -258,6 +263,7 @@ function MobileWorkspaceSheetRows({
   canManageRow?: (row: MobileWorkspaceRow<WorkspaceId>) => boolean
   manageLabelFor?: (name: string) => string
   manageTitle?: string
+  manageTitleFor?: (row: MobileWorkspaceRow<WorkspaceId>) => string
 }) {
   const renderRow = (row: MobileWorkspaceRow<WorkspaceId>) => {
     const selectButton = row.kind === 'remote' ? (
@@ -290,6 +296,7 @@ function MobileWorkspaceSheetRows({
     }
     const rowName = row.kind === 'remote' ? (row.display.workspaceName || row.title) : row.title
     const ariaLabel = manageLabelFor !== undefined ? manageLabelFor(rowName) : rowName
+    const title = manageTitleFor !== undefined ? manageTitleFor(row) : manageTitle
     return (
       <div key={row.workspaceId} data-mobile-nav="home-sheet-row">
         {selectButton}
@@ -297,7 +304,7 @@ function MobileWorkspaceSheetRows({
           type="button"
           data-mobile-nav="ws-row-manage"
           aria-label={ariaLabel}
-          title={manageTitle}
+          title={title}
           onClick={() => onManage(row)}
         >
           <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -613,6 +620,7 @@ export function MobileHome({
   const [installGuideOpen, setInstallGuideOpen] = useState(false)
   const [linkCopied, setLinkCopied] = useState(false)
   const [hideInactiveRemote, setHideInactiveRemote] = useState(true)
+  const [pinnedWsVersion, setPinnedWsVersion] = useState(0)
   const [standalonePwa, setStandalonePwa] = useState(() =>
     isStandaloneDisplayMode(
       typeof window !== 'undefined' ? (window as DshPwaRuntime) : undefined,
@@ -827,14 +835,17 @@ export function MobileHome({
     }
   }, [phone, selectedWorkspace, missingSavedWorkspace, actions])
 
+  useEffect(() => subscribePinnedVisibleRemoteWorkspaces(() => setPinnedWsVersion((v) => v + 1)), [])
+
   const hiddenFilterWorkspaceIds = useMemo(() => {
     if (!hideInactiveRemote) return new Set<string>()
     return hiddenRemoteWorkspaceIds(workspaces.items, {
       archivedIds: workspaces.archivedSessionIds,
       sessionsById: sessions.byId,
       currentSessionId: current,
+      pinnedWorkspaceIds: getPinnedVisibleRemoteWorkspaces(),
     })
-  }, [hideInactiveRemote, workspaces.items, workspaces.archivedSessionIds, sessions.byId, current])
+  }, [hideInactiveRemote, workspaces.items, workspaces.archivedSessionIds, sessions.byId, current, pinnedWsVersion])
 
   const filterWorkspaces = useMemo(
     () => workspaces.items.filter((item) => !hiddenFilterWorkspaceIds.has(item.workspaceId) || selected === item.workspaceId),
@@ -1006,11 +1017,13 @@ export function MobileHome({
       showSessionView()
     }
     window.addEventListener(GO_HOME_EVENT, onGoHome)
+    window.addEventListener(OPEN_SESSION_VIEW_EVENT, showSessionView)
     window.addEventListener(NOTIFICATION_CLICK_EVENT, onNotificationClick)
     const releaseMounted = markMobileHomeMounted()
     return () => {
       releaseMounted()
       window.removeEventListener(GO_HOME_EVENT, onGoHome)
+      window.removeEventListener(OPEN_SESSION_VIEW_EVENT, showSessionView)
       window.removeEventListener(NOTIFICATION_CLICK_EVENT, onNotificationClick)
     }
   }, [actions, phone])
@@ -1601,7 +1614,7 @@ export function MobileHome({
                     }}
                     canManageRow={canManageRow}
                     manageLabelFor={(name) => t('wsManage.manageWorkspaceAria', { name })}
-                    manageTitle={t('wsManage.editTitle')}
+                    manageTitleFor={(row) => t(row.kind === 'local' ? 'wsManage.localEditTitle' : 'wsManage.editTitle')}
                     onManage={(row) => {
                       if (!canManageRow(row)) return
                       setSheet(null)

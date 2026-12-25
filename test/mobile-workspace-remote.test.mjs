@@ -459,6 +459,7 @@ function loadMobileHomeModule(runtime, jsxRuntime, windowStub) {
     chips: './client/MobileHomeChips.js',
     nav: './client/nav-store.js',
     cache: './client/session-list-cache.js',
+    vis: './client-data/remote-workspace-visibility.js',
   }, {
     react: runtime.react,
     'react/jsx-runtime': jsxRuntime,
@@ -648,7 +649,10 @@ function renderHarness(input) {
     startSession(id) { started.push(id) },
     downloadSessionLog() {},
     archiveSession: async () => {},
-    t: (key) => locale[key] ?? key,
+    t: (key, params) => {
+      const raw = locale[key] ?? key
+      return params ? String(raw).replace(/\{(\w+)\}/g, (_, k) => String(params[k] ?? `{${k}}`)) : raw
+    },
   }
   const render = () => runtime.render(home.MobileHome, props)
   const renderChips = (chipProps = {}) => runtime.render(mods.chips.MobileHomeChips, {
@@ -691,7 +695,7 @@ function renderHarness(input) {
   return {
     render, renderChips, cleanup, fetched, actions, data, started, windowStub, home,
     workspacesSnapshot, sessionsSnapshot, advanceTime, storeState, connRef,
-    storage, chips: mods.chips, nav: mods.nav, cache: mods.cache,
+    storage, chips: mods.chips, nav: mods.nav, cache: mods.cache, vis: mods.vis,
   }
 }
 
@@ -2422,5 +2426,139 @@ test('Bug A re-entrancy: remote session opener unsubscribes before ui.openSessio
     assert.deepEqual(opened, [newId], 'must call ui.openSession exactly once even when openSession notifies sessions.list')
   } finally {
     harness.cleanup()
+  }
+})
+
+test('MF-1: phone remote session opener switches MobileHome to session view and pushes SESSION_LAYER', async () => {
+  const listeners = new Set()
+  const byId = {}
+  const notify = () => {
+    for (const listener of [...listeners]) listener()
+  }
+  const opened = []
+  const uiWorkspace = {
+    openSession(id) { opened.push(id) },
+    startSession() {},
+    archiveSession: async () => {},
+  }
+  const sessionsService = {
+    list: {
+      getSnapshot: () => ({ byId }),
+      subscribe(fn) {
+        listeners.add(fn)
+        return () => listeners.delete(fn)
+      },
+    },
+  }
+  const harness = createRoutingHarness({ phone: true, uiWorkspace })
+  try {
+    const origGet = harness.ctx.get
+    harness.ctx.get = (name) => (name === 'sessions' ? sessionsService : origGet(name))
+    harness.applyIndex()
+    harness.renderMobileHome()
+    const pushedBefore = harness.historyStub.pushed.length
+
+    const modalSlot = harness.slotConfigs.find((cfg) => cfg.id === 'zr-remote-workspace-modals')
+    assert.ok(modalSlot, 'zr-remote-workspace-modals slot registered')
+    const newId = 'zr~116c6717~session-phone-1'
+    modalSlot.inject().openSession(newId)
+    assert.deepEqual(opened, [])
+    assert.deepEqual(harness.actions.shows, [])
+    assert.equal(harness.historyStub.pushed.length, pushedBefore)
+
+    byId[newId] = { sessionId: newId }
+    notify()
+    await Promise.resolve()
+    assert.deepEqual(opened, [newId])
+    assert.deepEqual(harness.actions.shows, ['session'])
+    assert.equal(harness.historyStub.pushed.length, pushedBefore + 1)
+    assert.equal(harness.historyStub.pushed[pushedBefore].state.dshNav, pushedBefore + 1)
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MF-2: MobileHome filter sheet includes pinned blank remote workspace while keeping unpinned blank remote workspace hidden', async () => {
+  const pinnedId = `zr~${SERVER_IDS.online}~ws-pinned`
+  const unpinnedId = `zr~${SERVER_IDS.online}~ws-unpinned`
+  const pinnedSessionId = `zr~${SERVER_IDS.online}~s-pinned`
+  const unpinnedSessionId = `zr~${SERVER_IDS.online}~s-unpinned`
+  const harness = renderHarness({
+    phone: true,
+    selected: 'all',
+    workspaces: [
+      WS_ITEM('local-1', 'Local Alpha'),
+      WS_ITEM(pinnedId, 'mac-mini · Pinned Blank', [pinnedSessionId]),
+      WS_ITEM(unpinnedId, 'mac-mini · Unpinned Blank', [unpinnedSessionId]),
+    ],
+    sessions: {
+      ids: [pinnedSessionId, unpinnedSessionId],
+      byId: {
+        [pinnedSessionId]: { ...SESSION_ROW(pinnedSessionId, 'Blank 1'), blank: true },
+        [unpinnedSessionId]: { ...SESSION_ROW(unpinnedSessionId, 'Blank 2'), blank: true },
+      },
+      phase: 'ready',
+    },
+    remoteStatusBody: {
+      state: 'online',
+      servers: {
+        [SERVER_IDS.online]: {
+          state: 'online',
+          serverName: 'mac-mini',
+          capabilities: ['workspace/manage'],
+          bridgedPlugins: [],
+        },
+      },
+      closed: {},
+      bridgedPlugins: [],
+    },
+  })
+  try {
+    const initial = harness.render()
+    findOne(initial, byMobileNav('ws-switch')).props.onClick()
+    harness.render()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const beforePin = harness.render()
+    const beforeLabels = findAll(beforePin, byMobileNav('home-sheet-item')).map((el) => textOf(el))
+    assert.equal(beforeLabels.some((label) => label.includes('Pinned Blank')), false)
+    assert.equal(beforeLabels.some((label) => label.includes('Unpinned Blank')), false)
+
+    harness.vis.pinVisibleRemoteWorkspace(pinnedId)
+    const afterPin = harness.render()
+    const afterLabels = findAll(afterPin, byMobileNav('home-sheet-item')).map((el) => textOf(el))
+    assert.equal(afterLabels.some((label) => label.includes('Pinned Blank')), true)
+    assert.equal(afterLabels.some((label) => label.includes('Unpinned Blank')), false)
+    const manageLabels = findAll(afterPin, byMobileNav('ws-row-manage')).map((btn) => btn.props['aria-label'])
+    assert.equal(manageLabels.some((label) => label.includes('Pinned Blank')), true)
+    assert.equal(manageLabels.some((label) => label.includes('Unpinned Blank')), false)
+  } finally {
+    harness.vis.clearPinnedVisibleRemoteWorkspaces()
+    harness.cleanup()
+  }
+})
+
+test('MF-3: MobileHome filter sheet local manage button uses local title and aria-label without remote copy (zh & en)', () => {
+  for (const { lang, expectedTitle, expectedAria } of [
+    { lang: 'zh', expectedTitle: '编辑工作区', expectedAria: '管理工作区 本地项目' },
+    { lang: 'en', expectedTitle: 'Edit workspace', expectedAria: 'Manage workspace 本地项目' },
+  ]) {
+    const harness = renderHarness({
+      phone: true,
+      lang,
+      selected: 'all',
+      workspaces: [WS_ITEM('local-1', '本地项目')],
+    })
+    try {
+      const tree = harness.render()
+      findOne(tree, byMobileNav('ws-switch')).props.onClick()
+      const sheetTree = harness.render()
+      const manageBtn = findOne(sheetTree, byMobileNav('ws-row-manage'))
+      assert.equal(manageBtn.props.title, expectedTitle)
+      assert.equal(manageBtn.props['aria-label'], expectedAria)
+      assert.equal(/远端|远程|remote/i.test(manageBtn.props.title), false)
+      assert.equal(/远端|远程|remote/i.test(manageBtn.props['aria-label']), false)
+    } finally {
+      harness.cleanup()
+    }
   }
 })

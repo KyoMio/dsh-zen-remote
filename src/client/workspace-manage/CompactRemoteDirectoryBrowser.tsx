@@ -21,6 +21,7 @@ export type WorkspaceManageTranslator = (
 
 export interface CompactRemoteDirectoryBrowserProps extends DirectoryBrowserDialogProps {
   readonly t: WorkspaceManageTranslator
+  readonly isLocal?: boolean | undefined
 }
 
 function readRpcErrorMessage(error: unknown): string {
@@ -44,6 +45,7 @@ export function CompactRemoteDirectoryBrowser({
   onOpen,
   onClose,
   t,
+  isLocal = false,
 }: CompactRemoteDirectoryBrowserProps): ReactNode {
   const headingId = useId()
   const seqRef = useRef(0)
@@ -181,7 +183,7 @@ export function CompactRemoteDirectoryBrowser({
     >
       <div className="zr-dir-head">
         <h2 id={headingId} className="zr-dir-title">
-          {title ?? t('wsManage.dirBrowserTitle')}
+          {title ?? t(isLocal ? 'wsManage.localDirBrowserTitle' : 'wsManage.dirBrowserTitle')}
         </h2>
         <button
           type="button"
@@ -201,8 +203,8 @@ export function CompactRemoteDirectoryBrowser({
               type="text"
               className="zr-dir-input"
               value={pathDraft}
-              placeholder={t('wsManage.dirPathPlaceholder')}
-              aria-label={t('wsManage.dirPathPlaceholder')}
+              placeholder={t(isLocal ? 'wsManage.localDirPathPlaceholder' : 'wsManage.dirPathPlaceholder')}
+              aria-label={t(isLocal ? 'wsManage.localDirPathPlaceholder' : 'wsManage.dirPathPlaceholder')}
               disabled={locked}
               onChange={(e) => setPathDraft(e.target.value)}
               onKeyDown={(e) => {
@@ -219,7 +221,7 @@ export function CompactRemoteDirectoryBrowser({
           </form>
         ) : (
           <>
-            <nav className="zr-dir-crumbs" aria-label={t('wsManage.folderLabel')}>
+            <nav className="zr-dir-crumbs" aria-label={t(isLocal ? 'wsManage.localPathLabel' : 'wsManage.folderLabel')}>
               {listing?.crumbs.map((crumb, idx) => {
                 const isHome = listing.home !== '' && crumb.path === listing.home
                 const label = isHome ? t('wsManage.dirHome') : crumb.name
@@ -267,7 +269,7 @@ export function CompactRemoteDirectoryBrowser({
           <p className="zr-dir-notice">{t('wsManage.dirEmpty')}</p>
         ) : null}
         {!loading && visibleEntries.length > 0 ? (
-          <ul className="zr-dir-list" role="listbox" aria-label={t('wsManage.folderLabel')}>
+          <ul className="zr-dir-list" role="listbox" aria-label={t(isLocal ? 'wsManage.localPathLabel' : 'wsManage.folderLabel')}>
             {visibleEntries.map((entry) => {
               const selected = selectedPath === entry.path
               return (

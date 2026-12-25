@@ -2458,3 +2458,213 @@ test('Defect D: local modals use local copy keys instead of remote copy', () => 
   assert.equal(/remote workspace/i.test(textOf(deleteTree)), false)
   reactHarness.unmount('d-delete')
 })
+
+test('MF-3: local modal states and directory browser emit zero remote copy in zh and en', async (t) => {
+  const prevWindow = globalThis.window
+  globalThis.window = createFakeWindow()
+  t.after(() => { globalThis.window = prevWindow })
+
+  const reactHarness = createReactHarness()
+  const loadTs = createTsLoader({
+    react: reactHarness.fakeReact,
+    'react/jsx-runtime': reactHarness.fakeJsxRuntime,
+  })
+  const localesMod = loadTs('client/locales.ts')
+  const modalsMod = loadTs('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const { CompactRemoteDirectoryBrowser } = loadTs('client/workspace-manage/CompactRemoteDirectoryBrowser.tsx')
+  const remoteWord = /远端|远程|remote/i
+
+  const makeT = (lang) => (key, params) => {
+    let s = (lang === 'zh' ? localesMod.zh : localesMod.en)[key] ?? key
+    if (params) s = s.replace(/\{(\w+)\}/g, (_, k) => String(params[k] ?? `{${k}}`))
+    return s
+  }
+
+  for (const cfg of [
+    {
+      lang: 'zh',
+      checkingFolders: '正在校验目录…',
+      deleteAwaiting: '正在同步删除结果…',
+      foldersReadOnly: '当前未获取到完整目录列表，仅支持修改名称，暂不支持增删目录',
+      missing: '未找到该工作区，可能已被移除。',
+      removed: '该工作区已被移除，弹窗已关闭。',
+      unavailable: '当前未开启工作区管理权限。',
+      dropped: '工作区管理权限已关闭或连接已断开，操作已锁定。',
+      browserTitle: '选择目录',
+      pathPlaceholder: '输入绝对路径',
+      folderAria: '目录',
+    },
+    {
+      lang: 'en',
+      checkingFolders: 'Checking folders…',
+      deleteAwaiting: 'Syncing deletion…',
+      foldersReadOnly: 'Full folder list is unavailable; you can still rename this workspace, but folder edits are disabled.',
+      missing: 'This workspace could not be found. It may have been removed.',
+      removed: 'This workspace was removed. The dialog has been closed.',
+      unavailable: 'Workspace management is currently disabled.',
+      dropped: 'Workspace management was disabled or the connection dropped. Controls are locked.',
+      browserTitle: 'Select folder',
+      pathPlaceholder: 'Enter absolute path',
+      folderAria: 'Folder',
+    },
+  ]) {
+    const tFn = makeT(cfg.lang)
+    const statusStore = createFakeStatusStore({
+      ready: true,
+      view: { state: 'online', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: true, servers: {}, hasServersMap: true, asOf: 1 },
+    })
+    const pendingCheck = createDeferred()
+    const localApi = {
+      canEditFolders: true,
+      async fsList() { return { path: '/a', home: '/a', crumbs: [{ name: 'a', path: '/a', hidden: false }], entries: [], truncated: false } },
+      async fsMkdir() { return '/a/b' },
+      async workspaceCreate() { return { ok: true, created: true, workspace: { workspaceId: 'local-1' }, virtualSessionId: null } },
+      workspaceCheckResources() { return pendingCheck.promise },
+      async workspaceEdit() { return { ok: true, renamed: true, foldersUpdated: false } },
+      async workspaceDelete() { return { ok: true, deleted: true } },
+    }
+    const items = [{ workspaceId: 'local-1', title: 'MyRepo', path: '/a', defaultEnvironmentId: 'env-1' }]
+    const envs = [{ environmentId: 'env-1', resources: [{ kind: 'dir', path: '/a' }] }]
+    const baseProps = {
+      useWorkspaces: (sel) => sel({ items }),
+      useEnvironments: (sel) => sel(envs),
+      openSession() {},
+      statusStore,
+      localApi,
+      t: tFn,
+    }
+
+    const editPendingTree = reactHarness.settle(`mf3-edit-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals({
+      ...baseProps,
+      initialRequest: { mode: 'edit', target: 'local', workspaceId: 'local-1' },
+    }), 4)
+    const editPendingText = textOf(editPendingTree)
+    assert.ok(editPendingText.includes(cfg.checkingFolders), `${cfg.lang}: missing local checkingFolders`)
+    assert.equal(remoteWord.test(editPendingText), false, `${cfg.lang}: local checkingFolders leaked remote copy: ${editPendingText}`)
+    pendingCheck.resolve({ ok: true, unavailable: [] })
+    await flushAsync()
+    reactHarness.unmount(`mf3-edit-${cfg.lang}`)
+
+    const deleteTree = reactHarness.settle(`mf3-del-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals({
+      ...baseProps,
+      initialRequest: { mode: 'delete', target: 'local', workspaceId: 'local-1' },
+    }), 4)
+    findNodes(deleteTree, (n) => n.type === 'button' && n.props?.['data-variant'] === 'danger')[0].props.onClick()
+    await flushAsync()
+    const awaitingTree = reactHarness.settle(`mf3-del-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals({
+      ...baseProps,
+      initialRequest: { mode: 'delete', target: 'local', workspaceId: 'local-1' },
+    }), 4)
+    const awaitingText = textOf(awaitingTree)
+    assert.ok(awaitingText.includes(cfg.deleteAwaiting), `${cfg.lang}: missing local deleteAwaiting`)
+    assert.equal(remoteWord.test(awaitingText), false, `${cfg.lang}: local deleteAwaiting leaked remote copy: ${awaitingText}`)
+    reactHarness.unmount(`mf3-del-${cfg.lang}`)
+
+    const readOnlyTree = reactHarness.settle(`mf3-ro-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals({
+      ...baseProps,
+      localApi: { ...localApi, canEditFolders: false },
+      useEnvironments: (sel) => sel([]),
+      initialRequest: { mode: 'edit', target: 'local', workspaceId: 'local-1' },
+    }), 4)
+    const readOnlyText = textOf(readOnlyTree)
+    assert.ok(readOnlyText.includes(cfg.foldersReadOnly))
+    assert.equal(remoteWord.test(readOnlyText), false, `${cfg.lang}: local foldersReadOnly leaked remote copy`)
+    reactHarness.unmount(`mf3-ro-${cfg.lang}`)
+
+    const missingTree = reactHarness.settle(`mf3-missing-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals({
+      ...baseProps,
+      useWorkspaces: (sel) => sel({ items: [] }),
+      initialRequest: { mode: 'edit', target: 'local', workspaceId: 'local-1' },
+    }), 4)
+    assert.ok(textOf(missingTree).includes(cfg.missing))
+    assert.equal(remoteWord.test(textOf(missingTree)), false, `${cfg.lang}: local workspaceMissing leaked remote copy`)
+    reactHarness.unmount(`mf3-missing-${cfg.lang}`)
+
+    let liveItems = items
+    const removedProps = {
+      ...baseProps,
+      useWorkspaces: (sel) => sel({ items: liveItems }),
+      useEnvironments: (sel) => sel([]),
+      initialRequest: { mode: 'edit', target: 'local', workspaceId: 'local-1' },
+    }
+    reactHarness.settle(`mf3-removed-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals(removedProps), 4)
+    liveItems = []
+    const removedTree = reactHarness.settle(`mf3-removed-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals(removedProps), 4)
+    assert.ok(textOf(removedTree).includes(cfg.removed))
+    assert.equal(remoteWord.test(textOf(removedTree)), false, `${cfg.lang}: local workspaceRemovedNotice leaked remote copy`)
+    reactHarness.unmount(`mf3-removed-${cfg.lang}`)
+
+    const gatewayStore = Object.assign(
+      createFakeStatusStore({
+        ready: true,
+        view: { state: 'online', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: false, servers: {}, hasServersMap: true, asOf: 1 },
+      }),
+      { refresh: async () => true },
+    )
+    const unavailableTree = reactHarness.settle(`mf3-unavail-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals({
+      ...baseProps,
+      viaGateway: true,
+      statusStore: gatewayStore,
+      initialRequest: { mode: 'edit', target: 'local', workspaceId: 'local-1' },
+    }), 4)
+    await flushAsync()
+    const unavailableSettled = reactHarness.settle(`mf3-unavail-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals({
+      ...baseProps,
+      viaGateway: true,
+      statusStore: gatewayStore,
+      initialRequest: { mode: 'edit', target: 'local', workspaceId: 'local-1' },
+    }), 4)
+    assert.ok(textOf(unavailableSettled).includes(cfg.unavailable))
+    assert.equal(remoteWord.test(textOf(unavailableSettled)), false, `${cfg.lang}: local serverUnavailable leaked remote copy`)
+    reactHarness.unmount(`mf3-unavail-${cfg.lang}`)
+
+    gatewayStore.setSnapshot({
+      ready: true,
+      view: { state: 'online', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: true, servers: {}, hasServersMap: true, asOf: 2 },
+    })
+    const droppedProps = {
+      ...baseProps,
+      viaGateway: true,
+      statusStore: gatewayStore,
+      initialRequest: { mode: 'delete', target: 'local', workspaceId: 'local-1' },
+    }
+    reactHarness.settle(`mf3-drop-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals(droppedProps), 4)
+    await flushAsync()
+    reactHarness.settle(`mf3-drop-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals(droppedProps), 4)
+    gatewayStore.setSnapshot({
+      ready: true,
+      view: { state: 'online', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: false, servers: {}, hasServersMap: true, asOf: 3 },
+    })
+    const droppedTree = reactHarness.settle(`mf3-drop-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals(droppedProps), 4)
+    assert.ok(textOf(droppedTree).includes(cfg.dropped))
+    assert.equal(remoteWord.test(textOf(droppedTree)), false, `${cfg.lang}: local serverDroppedNotice leaked remote copy`)
+    reactHarness.unmount(`mf3-drop-${cfg.lang}`)
+
+    const browserProps = {
+      open: true,
+      busy: false,
+      isLocal: true,
+      listDirectory: async () => ({ path: '/a', home: '/a', crumbs: [{ name: 'a', path: '/a', hidden: false }], entries: [{ name: 'sub', path: '/a/sub', hidden: false }], truncated: false }),
+      onOpen() {},
+      onClose() {},
+      t: tFn,
+    }
+    let browserTree = reactHarness.settle(`mf3-dir-${cfg.lang}`, () => CompactRemoteDirectoryBrowser(browserProps), 4)
+    await flushAsync()
+    browserTree = reactHarness.settle(`mf3-dir-${cfg.lang}`, () => CompactRemoteDirectoryBrowser(browserProps), 4)
+    assert.ok(textOf(browserTree).includes(cfg.browserTitle))
+    const crumbs = findNodes(browserTree, (n) => n.type === 'nav')[0]
+    const listbox = findNodes(browserTree, (n) => n.type === 'ul' && n.props.role === 'listbox')[0]
+    assert.equal(crumbs.props['aria-label'], cfg.folderAria)
+    assert.equal(listbox.props['aria-label'], cfg.folderAria)
+    const editPathBtn = findNodes(browserTree, (n) => n.type === 'button' && n.props.className === 'zr-dir-btn')[0]
+    editPathBtn.props.onClick()
+    browserTree = reactHarness.settle(`mf3-dir-${cfg.lang}`, () => CompactRemoteDirectoryBrowser(browserProps), 4)
+    const pathInput = findNodes(browserTree, (n) => n.type === 'input' && n.props.type === 'text')[0]
+    assert.equal(pathInput.props.placeholder, cfg.pathPlaceholder)
+    assert.equal(pathInput.props['aria-label'], cfg.pathPlaceholder)
+    assert.equal(remoteWord.test(textOf(browserTree)), false, `${cfg.lang}: local dir browser leaked remote copy`)
+    reactHarness.unmount(`mf3-dir-${cfg.lang}`)
+    assert.ok(unavailableTree)
+  }
+})

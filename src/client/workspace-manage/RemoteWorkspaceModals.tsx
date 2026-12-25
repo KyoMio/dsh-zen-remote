@@ -565,7 +565,7 @@ export function RemoteWorkspaceModals({
     }
     if (sawWorkspaceSeqRef.current === reqSeq) {
       closeModal()
-      showToast(t('wsManage.workspaceRemovedNotice'))
+      showToast(t(isLocalSelected ? 'wsManage.localWorkspaceRemovedNotice' : 'wsManage.workspaceRemovedNotice'))
     }
   }, [request, workspace, envDirs, foldersDirty, isLocalSelected, activeServer?.serverName, targetCanManage, runCheckResources, closeModal, showToast, t])
 
@@ -863,7 +863,7 @@ export function RemoteWorkspaceModals({
     onClose: handleDirBrowserClose,
   }
 
-  const fallbackBrowser = <CompactRemoteDirectoryBrowser {...browserProps} t={t} />
+  const fallbackBrowser = <CompactRemoteDirectoryBrowser {...browserProps} isLocal={isLocalSelected} t={t} />
   const dirBrowserNode = browserProps.open
     ? (typeof renderFactorySlot === 'function'
         ? (renderFactorySlot as unknown as RenderFactorySlotFn)('directory.browser.dialog', browserProps, { fallback: fallbackBrowser })
@@ -915,9 +915,9 @@ export function RemoteWorkspaceModals({
   const statusNoticeNode = !effectiveReady ? (
     <p className="zr-ws-notice" role="status">{t('wsManage.checkingHost')}</p>
   ) : capabilityDropped ? (
-    <p className="zr-ws-notice" data-tone="error" role="alert">{t('wsManage.serverDroppedNotice')}</p>
+    <p className="zr-ws-notice" data-tone="error" role="alert">{t(isLocalSelected ? 'wsManage.localServerDroppedNotice' : 'wsManage.serverDroppedNotice')}</p>
   ) : !targetCanManage ? (
-    <p className="zr-ws-notice" data-tone="error" role="alert">{t('wsManage.serverUnavailable')}</p>
+    <p className="zr-ws-notice" data-tone="error" role="alert">{t(isLocalSelected ? 'wsManage.localServerUnavailable' : 'wsManage.serverUnavailable')}</p>
   ) : null
 
   return (
@@ -1037,7 +1037,7 @@ export function RemoteWorkspaceModals({
             <>
               <div className="zr-ws-body">
                 {statusNoticeNode}
-                <p className="zr-ws-notice" role="status">{t('wsManage.workspaceMissing')}</p>
+                <p className="zr-ws-notice" role="status">{t(isLocalSelected ? 'wsManage.localWorkspaceMissing' : 'wsManage.workspaceMissing')}</p>
               </div>
               <div className="zr-ws-foot">
                 <button type="button" className="zr-ws-btn" onClick={closeModal}>
@@ -1082,10 +1082,10 @@ export function RemoteWorkspaceModals({
                     </button>
                   </div>
                   {!hasCompleteEnvironmentFolders ? (
-                    <p className="zr-ws-notice" role="status">{t('wsManage.foldersReadOnlyNotice')}</p>
+                    <p className="zr-ws-notice" role="status">{t(isLocalSelected ? 'wsManage.localFoldersReadOnlyNotice' : 'wsManage.foldersReadOnlyNotice')}</p>
                   ) : null}
                   {checkingFolders ? (
-                    <p className="zr-ws-notice" role="status">{t('wsManage.checkingFolders')}</p>
+                    <p className="zr-ws-notice" role="status">{t(isLocalSelected ? 'wsManage.localCheckingFolders' : 'wsManage.checkingFolders')}</p>
                   ) : null}
                   <ul className="zr-ws-folderList">
                     {editDraft.folders.map((folder, index) => {
@@ -1211,7 +1211,7 @@ export function RemoteWorkspaceModals({
               </p>
               <p className="zr-ws-deleteHint">{t('wsManage.deleteSafeNote')}</p>
               {deletePhase === 'awaiting-follow-remove' ? (
-                <p className="zr-ws-notice" role="status">{t('wsManage.deleteAwaiting')}</p>
+                <p className="zr-ws-notice" role="status">{t(isLocalSelected ? 'wsManage.localDeleteAwaiting' : 'wsManage.deleteAwaiting')}</p>
               ) : null}
               {errorMessage !== null ? (
                 <div className="zr-ws-notice" data-tone="error" role="alert">
@@ -1240,7 +1240,7 @@ export function RemoteWorkspaceModals({
                 {deletePhase === 'deleting'
                   ? t('wsManage.deleting')
                   : deletePhase === 'awaiting-follow-remove'
-                    ? t('wsManage.deleteAwaiting')
+                    ? t(isLocalSelected ? 'wsManage.localDeleteAwaiting' : 'wsManage.deleteAwaiting')
                     : t('wsManage.deleteSubmit')}
               </button>
             </div>

@@ -6,6 +6,7 @@ const http = require('node:http')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const vm = require('node:vm')
 const { pathToFileURL } = require('node:url')
 const ts = require('typescript')
 const { createCleanupStack } = require('./helpers/cleanup.cjs')
@@ -910,7 +911,7 @@ test('E2 + A1 + A5: 3-node Host A <-> Peer B <-> Peer C non-cascading, confused 
   const relayClientMod = await loadRelayClient()
   const { createClientHandler } = await loadClientRoutes()
   const { createRemoteFsLimiter } = await loadRemoteFs()
-  const { installIntercept } = await loadIntercept()
+  const { installIntercept, createLocalOnlyGateway } = await loadIntercept()
   const { createSessionHistoryCache } = await loadHistoryCache()
   const { toVirtual } = await loadVirtualId()
 
@@ -943,10 +944,20 @@ test('E2 + A1 + A5: 3-node Host A <-> Peer B <-> Peer C non-cascading, confused 
   hostB.seedWorkspace({ workspaceId: 'wsB-local', title: 'Peer B Local', dirPath: dirBLocal, sessionIds: ['sB-local'] })
   const storeB = createShareStore({ file: path.join(rootB, 'shares-b.json'), idleHours: 48 })
   storeB.share('sB-local')
+  const rawGatewayB = {
+    operatorPeer: () => hostB.gateway.operatorPeer(),
+    invoke: (...args) => hostB.gateway.invoke(...args),
+    stream: (...args) => hostB.gateway.stream(...args),
+    openWireStream: (...args) => hostB.gateway.wireStream.open(...args),
+    dispatchRpc: (...args) => hostB.gateway.dispatchRpc(...args),
+  }
+  rawGatewayB.wireStream = {
+    open: (...args) => rawGatewayB.openWireStream(...args),
+  }
   const relayB = createRelayHandler({
     secret: SECRET_B,
     store: storeB,
-    gateway: hostB.gateway,
+    gateway: createLocalOnlyGateway(rawGatewayB),
     serverInfo: { serverId: SRV_B, serverName: () => 'Peer B', dshVersion: '0.4.0-alpha.1' },
     getAllowRemoteWorkspaceManage: () => true,
     getRemoteWorkspaceRoots: () => [rootB],
@@ -968,12 +979,31 @@ test('E2 + A1 + A5: 3-node Host A <-> Peer B <-> Peer C non-cascading, confused 
     { entryId: 'e-a', serverId: SRV_A, serverName: 'Host A', serverUrl: proxyA.url, client: clientBtoA, createdAt: 1 },
   ])
   const historyCacheB = createSessionHistoryCache()
-  const rawGatewayB = {
-    openWireStream: (...args) => hostB.gateway.wireStream.open(...args),
-    dispatchRpc: (...args) => hostB.gateway.dispatchRpc(...args),
-  }
   const interceptB = installIntercept({ raw: rawGatewayB, pool: poolB, historyCache: historyCacheB, prewarm: false })
   cleanup.add(() => interceptB.uninstall())
+
+  const clientCtoB = connectClient(cleanup, relayClientMod, proxyB.url, 'tok-c-to-b')
+  await clientCtoB.connect()
+  assert.equal(clientCtoB.state, 'online')
+  const poolC = fakePool([
+    { entryId: 'e-b', serverId: SRV_B, serverName: 'Peer B', serverUrl: proxyB.url, client: clientCtoB, createdAt: 1 },
+  ])
+  const clientHttpC = await startHttpServer(cleanup, createClientHandler({
+    admit: () => ({ peer: { id: 'owner-c' } }),
+    getRowConfig: () => ({ role: 'client' }),
+    pool: poolC,
+  }))
+  const cWsFrames = []
+  const streamAcC = new AbortController()
+  const cWsStream = (await clientCtoB.openStream('workspace', 'follow', {}, streamAcC.signal))[Symbol.asyncIterator]()
+  const cBaseline = (await cWsStream.next()).value
+  cWsFrames.push(cBaseline)
+  drainStream(cWsStream, cWsFrames)
+  cleanup.add(() => {
+    streamAcC.abort()
+    void cWsStream.return?.()
+  })
+  assert.deepEqual(cBaseline.value.items.map((w) => w.workspaceId), ['wsB-local'])
 
   const wsFramesB = []
   const evFramesB = []
@@ -1065,23 +1095,6 @@ test('E2 + A1 + A5: 3-node Host A <-> Peer B <-> Peer C non-cascading, confused 
   assert.equal(rawMismatch.json.error.code, 'remote-mismatch')
   assert.equal(hostA.invokeLog.length, invokeCountBeforeA1)
 
-  const clientCtoB = connectClient(cleanup, relayClientMod, proxyB.url, 'tok-c-to-b')
-  await clientCtoB.connect()
-  assert.equal(clientCtoB.state, 'online')
-  const poolC = fakePool([
-    { entryId: 'e-b', serverId: SRV_B, serverName: 'Peer B', serverUrl: proxyB.url, client: clientCtoB, createdAt: 1 },
-  ])
-  const clientHttpC = await startHttpServer(cleanup, createClientHandler({
-    admit: () => ({ peer: { id: 'owner-c' } }),
-    getRowConfig: () => ({ role: 'client' }),
-    pool: poolC,
-  }))
-
-  const cWsStream = (await clientCtoB.openStream('workspace', 'follow', {}))[Symbol.asyncIterator]()
-  const cBaseline = (await cWsStream.next()).value
-  await cWsStream.return?.()
-  assert.deepEqual(cBaseline.value.items.map((w) => w.workspaceId), ['wsB-local'])
-
   const cCountBefore = hostA.invokeLog.length
   const cEditRawA = await postJson(clientHttpC.url, `/_dsh/zen-remote/client/servers/${SRV_B}/workspaces/edit`, {
     workspaceId: toVirtual(SRV_B, rawWsIdA),
@@ -1099,6 +1112,16 @@ test('E2 + A1 + A5: 3-node Host A <-> Peer B <-> Peer C non-cascading, confused 
   const cListRootA = await postJson(clientHttpC.url, `/_dsh/zen-remote/client/servers/${SRV_B}/fs/list`, { path: rootA }, sameOrigin(clientHttpC.port))
   assert.equal(cListRootA.json.ok, false)
   assert.equal(hostA.invokeLog.length, cCountBefore)
+
+  await hostB.gateway.invoke({
+    namespace: 'workspace',
+    method: 'rename',
+    args: { request: { workspaceId: 'wsB-local', title: 'Peer B Local Updated' } },
+  })
+  await waitFor(
+    () => cWsFrames.some((f) => f.type === 'upsert' && f.workspace?.workspaceId === 'wsB-local' && f.workspace?.title === 'Peer B Local Updated'),
+    { label: 'Peer C live stream receives Peer B local rename' },
+  )
 
   hostA.activeSessions.add(rawSessIdA)
   const blockedDelete = await postJson(clientHttpB.url, `/_dsh/zen-remote/client/servers/${SRV_A}/workspaces/delete`, {
@@ -1122,6 +1145,15 @@ test('E2 + A1 + A5: 3-node Host A <-> Peer B <-> Peer C non-cascading, confused 
 
   await waitFor(() => wsFramesB.some((f) => f.type === 'remove' && f.workspaceId === virtWsIdA), { label: 'Peer B workspace remove' })
   await waitFor(() => evFramesB.some((f) => f.event === 'api-session/removed' && f.args?.[0] === toVirtual(SRV_A, rawSessIdA)), { label: 'Peer B session remove event' })
+  await flushAsync(10)
+  for (const frame of cWsFrames) {
+    const serialized = JSON.stringify(frame)
+    assert.equal(serialized.includes(rawWsIdA), false, `Peer C leaked rawWsIdA: ${serialized}`)
+    assert.equal(serialized.includes(virtWsIdA), false, `Peer C leaked virtWsIdA: ${serialized}`)
+    assert.equal(serialized.includes(SRV_A), false, `Peer C leaked SRV_A: ${serialized}`)
+    assert.equal(serialized.includes('Alpha A'), false, `Peer C leaked Alpha A: ${serialized}`)
+    assert.equal(serialized.includes('Alpha Renamed'), false, `Peer C leaked Alpha Renamed: ${serialized}`)
+  }
   assert.equal(historyCacheB.getSnapshot(SRV_A, rawSessIdA), undefined)
   assert.equal(interceptB.resolveRemoteFileScope(path.join(appAlphaPath, 'a.txt')), undefined)
   assert.equal(interceptB.diagnostics().closedSessions.some((c) => c.sessionId === toVirtual(SRV_A, rawSessIdA)), false)
@@ -1295,7 +1327,7 @@ test('E4: delete modal stays locked in awaiting-follow-remove until merge-stream
   const relayClientMod = await loadRelayClient()
   const { createClientHandler } = await loadClientRoutes()
   const { createRemoteFsLimiter } = await loadRemoteFs()
-  const { installIntercept } = await loadIntercept()
+  const { installIntercept, createLocalOnlyGateway } = await loadIntercept()
   const { createSessionHistoryCache } = await loadHistoryCache()
   const { toVirtual } = await loadVirtualId()
 
@@ -1419,12 +1451,13 @@ test('E4: delete modal stays locked in awaiting-follow-remove until merge-stream
   assert.equal(tree, null)
 })
 
-test('E5: PWA NAV_CACHE >= v7, cached shell bakes zero toggle booleans, and live flip updates remote-status', async (t) => {
+test('E5: PWA NAV_CACHE >= v7, real Service Worker caches rewritten shell, hits NAV_CACHE, and live flip updates remote-status', async (t) => {
   const cleanup = createCleanupStack(t)
   const { createClientHandler } = await loadClientRoutes()
   const swText = fs.readFileSync(path.join(ROOT, 'pwa', 'sw.js'), 'utf8')
   const match = /const NAV_CACHE = 'dsh-mobile-pwa-nav-v(\d+)'/.exec(swText)
   assert.ok(match && Number(match[1]) >= 7, `expected NAV_CACHE >= v7, got ${match?.[0]}`)
+  const navCacheName = `dsh-mobile-pwa-nav-v${match[1]}`
 
   let allowManage = true
   const statusHandler = createClientHandler({
@@ -1433,11 +1466,21 @@ test('E5: PWA NAV_CACHE >= v7, cached shell bakes zero toggle booleans, and live
     remoteStatusOnly: true,
     getAllowRemoteWorkspaceManage: () => allowManage,
   })
-  const upstreamHtml = '<!doctype html><html><head><script>globalThis["__DSH_DIRECTORY_PICKER_BACKEND__"] = {"kind":"native"}</script></head><body><div id="root"></div></body></html>'
+  const bootGraph = {
+    rev: 'rev-e5-1',
+    entries: [{ id: 'dsh-zen-remote', rev: 'abc12345', url: '/plugins/??dsh-zen-remote/client.js&rev=abc12345' }],
+    batches: [{ phase: 'boot', url: '/plugins/??dsh-zen-remote/client.js&rev=abc12345', rev: 'abc12345', entries: ['dsh-zen-remote'] }],
+  }
+  const upstreamHtml = `<!doctype html><html><head><script>globalThis["__DSH_DIRECTORY_PICKER_BACKEND__"] = {"kind":"native"}</script><script>globalThis["__DSH_BOOT__"] = ${JSON.stringify(bootGraph)}</script><script type="module" src="/assets/index-HashOne1.js"></script></head><body><div id="root"></div><div id="dsh-zen-boot"></div></body></html>`
   const upstream = await startHttpServer(cleanup, async (req, res) => {
     const pathname = new URL(req.url ?? '/', 'http://dsh.internal').pathname
     if (pathname === '/_dsh/zen-remote/client/remote-status') {
       await statusHandler(req, res)
+      return
+    }
+    if (pathname === '/assets/index-HashOne1.js') {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' })
+      res.end('export default {}')
       return
     }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
@@ -1446,23 +1489,127 @@ test('E5: PWA NAV_CACHE >= v7, cached shell bakes zero toggle booleans, and live
   const { port: gwPort, url: gwUrl } = await startGatewayChild(cleanup, upstream.port, { LAN_GATE_RELAY_SECRET: SECRET_A })
   const { cookie } = await pairDevice(gwPort, 'e5-cache-phone')
 
-  const shellTrue = await (await fetch(`${gwUrl}/`, { headers: { ...REMOTE_HEADERS, cookie, accept: 'text/html' } })).text()
-  assert.ok(shellTrue.includes('{"kind":"browse"}'))
-  assert.equal(/allowRemoteWorkspaceManage|workspaceManage/.test(shellTrue), false)
+  const swTimers = new Set()
+  cleanup.add(() => {
+    for (const handle of swTimers) clearTimeout(handle)
+    swTimers.clear()
+  })
+  const cacheStores = new Map()
+  const listeners = {}
+  const navGatewayStatuses = []
+  const keyOf = (reqOrKey) => (typeof reqOrKey === 'string' ? reqOrKey : reqOrKey.url)
+  const caches = {
+    open: async (name) => {
+      if (!cacheStores.has(name)) cacheStores.set(name, new Map())
+      const store = cacheStores.get(name)
+      return {
+        match: async (reqOrKey) => {
+          const value = store.get(keyOf(reqOrKey))
+          return value instanceof Response ? value.clone() : value
+        },
+        put: async (reqOrKey, res) => { store.set(keyOf(reqOrKey), res) },
+        delete: async (reqOrKey) => store.delete(keyOf(reqOrKey)),
+        keys: async () => Array.from(store.keys(), (u) => ({ url: u })),
+        addAll: async () => {},
+      }
+    },
+    keys: async () => Array.from(cacheStores.keys()),
+    delete: async (name) => cacheStores.delete(name),
+  }
+  const swFetch = async (req) => {
+    const reqUrl = typeof req === 'string' ? req : req.url
+    const reqHeaders = req && typeof req === 'object' && req.headers ? Object.fromEntries(new Headers(req.headers).entries()) : {}
+    const res = await fetch(reqUrl, {
+      method: (req && typeof req === 'object' && req.method) || 'GET',
+      headers: { ...reqHeaders, ...REMOTE_HEADERS, cookie },
+    })
+    if (new URL(reqUrl).pathname === '/') navGatewayStatuses.push(res.status)
+    return res
+  }
+  const self = {
+    location: { origin: gwUrl },
+    skipWaiting() {},
+    clients: { claim() {}, matchAll: async () => [] },
+    addEventListener: (type, fn) => { listeners[type] = fn },
+  }
+  const context = vm.createContext({
+    self,
+    caches,
+    fetch: swFetch,
+    URL,
+    Set,
+    Headers,
+    Response,
+    Request,
+    console,
+    ReadableStream,
+    TextEncoder,
+    setTimeout: (fn, ms, ...args) => {
+      const handle = setTimeout((...cbArgs) => {
+        swTimers.delete(handle)
+        return fn(...cbArgs)
+      }, ms, ...args)
+      swTimers.add(handle)
+      return handle
+    },
+    clearTimeout: (handle) => {
+      swTimers.delete(handle)
+      clearTimeout(handle)
+    },
+  })
+  vm.runInContext(swText, context, { filename: 'sw.js' })
+  const dispatchSwFetch = async (req) => {
+    let respondedWith
+    const waitPromises = []
+    listeners.fetch({
+      request: req,
+      respondWith: (p) => { respondedWith = Promise.resolve(p) },
+      waitUntil: (p) => { waitPromises.push(Promise.resolve(p)) },
+    })
+    if (typeof listeners.message === 'function') {
+      listeners.message({ data: { type: 'dsh-pwa-shell-ready' }, waitUntil: () => {} })
+    }
+    const res = await respondedWith
+    await Promise.all(waitPromises)
+    return res
+  }
 
-  const st1 = await (await fetch(`${gwUrl}/_dsh/zen-remote/client/remote-status`, { headers: { ...REMOTE_HEADERS, cookie } })).json()
+  const nav1 = await dispatchSwFetch({ method: 'GET', url: `${gwUrl}/`, mode: 'navigate' })
+  assert.equal(nav1.status, 200)
+  const nav1Html = await nav1.text()
+  assert.ok(nav1Html.includes('{"kind":"browse"}'))
+  assert.equal(/allowRemoteWorkspaceManage|workspaceManage/.test(nav1Html), false)
+  const navStore = cacheStores.get(navCacheName)
+  const cachedShell = navStore?.get('/__dsh_app_shell__')
+  assert.ok(cachedShell, 'SW populated NAV_CACHE with rewritten shell')
+  const cachedText = await cachedShell.clone().text()
+  assert.ok(cachedText.includes('{"kind":"browse"}'))
+  assert.equal(/allowRemoteWorkspaceManage|workspaceManage/.test(cachedText), false)
+  const navCountAfterWarm = navGatewayStatuses.length
+  assert.ok(navCountAfterWarm >= 1)
+
+  const st1 = await (await dispatchSwFetch({ method: 'GET', url: `${gwUrl}/_dsh/zen-remote/client/remote-status`, mode: 'cors' })).json()
   assert.equal(st1.workspaceManage, true)
 
   allowManage = false
-  const shellFalse = await (await fetch(`${gwUrl}/`, { headers: { ...REMOTE_HEADERS, cookie, accept: 'text/html' } })).text()
-  assert.ok(shellFalse.includes('{"kind":"browse"}'))
-  assert.equal(/allowRemoteWorkspaceManage|workspaceManage/.test(shellFalse), false)
-  const st2 = await (await fetch(`${gwUrl}/_dsh/zen-remote/client/remote-status`, { headers: { ...REMOTE_HEADERS, cookie } })).json()
+  const nav2 = await dispatchSwFetch({ method: 'GET', url: `${gwUrl}/`, mode: 'navigate' })
+  assert.equal(nav2.headers.get('X-DSH-SW-Shell'), '1')
+  assert.equal(nav2.headers.get('X-DSH-SW-Cache'), 'cached')
+  assert.equal(navGatewayStatuses.at(-1), 304, 'gateway validated cached shell with 304 Not Modified')
+  const nav2Html = await nav2.text()
+  assert.ok(nav2Html.includes('{"kind":"browse"}'))
+  assert.equal(/allowRemoteWorkspaceManage|workspaceManage/.test(nav2Html), false)
+  const st2 = await (await dispatchSwFetch({ method: 'GET', url: `${gwUrl}/_dsh/zen-remote/client/remote-status`, mode: 'cors' })).json()
   assert.equal(st2.workspaceManage, false)
+  assert.equal(cacheStores.get('dsh-mobile-pwa-runtime-v4')?.has(`${gwUrl}/_dsh/zen-remote/client/remote-status`) ?? false, false)
 
   allowManage = true
-  const st3 = await (await fetch(`${gwUrl}/_dsh/zen-remote/client/remote-status`, { headers: { ...REMOTE_HEADERS, cookie } })).json()
+  const st3 = await (await dispatchSwFetch({ method: 'GET', url: `${gwUrl}/_dsh/zen-remote/client/remote-status`, mode: 'cors' })).json()
   assert.equal(st3.workspaceManage, true)
+  const nav3 = await dispatchSwFetch({ method: 'GET', url: `${gwUrl}/`, mode: 'navigate' })
+  assert.equal(nav3.headers.get('X-DSH-SW-Shell'), '1')
+  assert.equal(nav3.headers.get('X-DSH-SW-Cache'), 'cached')
+  assert.equal(navGatewayStatuses.at(-1), 304)
 })
 
 test('A2: real gateway rejects HTTP path-traversal smuggling on relay prefix before reaching upstream', async (t) => {

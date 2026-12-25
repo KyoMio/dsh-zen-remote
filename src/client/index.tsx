@@ -16,7 +16,7 @@ import { MobileHeaderActions, MobileHeaderUtilities } from './MobileSessionHeade
 import { MobileSessionInfo } from './MobileSessionInfo.tsx'
 import { MobileAttachButton } from './MobileAttachButton.tsx'
 import { MobileAttachChips } from './MobileAttachChips.tsx'
-import { createNavStore } from './nav-store.ts'
+import { OPEN_SESSION_VIEW_EVENT, createNavStore } from './nav-store.ts'
 import { MOBILE_CSS } from './styles/index.ts'
 import { installDebugBadge } from './debug.ts'
 import { installPhoneChrome, installSunkInset, installViewportHeal } from './effects/phone-chrome.ts'
@@ -235,6 +235,16 @@ function createRemoteSessionOpener(ctx: ClientContext): { open(id: SessionId): v
     cancelPending = undefined
     stop?.()
   }
+  const notifyPhoneSessionView = (): void => {
+    if (
+      isPhoneViewport()
+      && !isPwaAuthLost()
+      && typeof window !== 'undefined'
+      && typeof window.dispatchEvent === 'function'
+    ) {
+      window.dispatchEvent(new CustomEvent(OPEN_SESSION_VIEW_EVENT))
+    }
+  }
   const open = (id: SessionId): void => {
     if (disposed) return
     cancel()
@@ -257,6 +267,7 @@ function createRemoteSessionOpener(ctx: ClientContext): { open(id: SessionId): v
     if (immediateUi !== undefined) {
       try {
         immediateUi.openSession(id)
+        notifyPhoneSessionView()
       } catch {
       }
       return
@@ -270,6 +281,7 @@ function createRemoteSessionOpener(ctx: ClientContext): { open(id: SessionId): v
       }
       try {
         ui.openSession(id)
+        notifyPhoneSessionView()
       } catch {
       }
       return
@@ -295,6 +307,7 @@ function createRemoteSessionOpener(ctx: ClientContext): { open(id: SessionId): v
         if (disposed || mySeq !== seq) return
         try {
           ui.openSession(id)
+          notifyPhoneSessionView()
         } catch {
         }
       }
