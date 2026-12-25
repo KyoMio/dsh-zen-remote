@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
+import { A11Y_DARK_COLORS, A11Y_LIGHT_COLORS, A11Y_TOKENS_CSS } from '../src/client/styles/a11y-tokens.css.ts'
 import { BASE_CSS } from '../src/client/styles/base.css.ts'
 import { COMPAT_CSS } from '../src/client/styles/compat.css.ts'
 import { COMPOSER_CSS } from '../src/client/styles/composer.css.ts'
@@ -12,6 +13,7 @@ import { INFO_CSS } from '../src/client/styles/info.css.ts'
 import { LAYOUT_CSS } from '../src/client/styles/layout.css.ts'
 import { MISC_CSS } from '../src/client/styles/misc.css.ts'
 import { MOBILE_CSS } from '../src/client/styles/index.ts'
+import { WORKSPACE_DIALOGS_CSS } from '../src/client/styles/workspace-dialogs.css.ts'
 import { SETTINGS_CSS } from '../src/client/settings/settings-css.ts'
 import { WIZARD_CSS } from '../src/client/wizard/wizard-css.ts'
 import { en, zh } from '../src/client/locales.ts'
@@ -1032,31 +1034,73 @@ test('HOME_CSS adds tablet-scoped (768px–1023px) session-conn-banner styles wi
   const phoneBlock = HOME_CSS.slice(phoneStart, tabletStart)
   for (const [label, block] of [['phone', phoneBlock], ['tablet', tabletBlock]]) {
     const session = ruleBody(block, '[data-mobile-nav="session-conn-banner"]', `HOME_CSS ${label} session-conn-banner`)
-    assert.match(session, /background:\s*#eef2ff;/, `${label} floating banner keeps an opaque light fallback`)
-    assert.match(session, /background:\s*color-mix\(in srgb, var\(--dsw-alias-bg-base, #ffffff\) 88%, #3D5CFF\);/, `${label} floating banner mixes an opaque base for the connecting state`)
+    assert.match(session, /border:\s*1px solid var\(--zr-session-conn-banner-border, rgba\(61, 92, 255, \.28\)\);/)
+    assert.match(session, /background:\s*var\(--zr-session-conn-banner-bg-fallback, #eef2ff\);/, `${label} floating banner keeps an opaque light fallback token`)
+    assert.match(
+      session,
+      /background:\s*color-mix\(in srgb, var\(--dsw-alias-bg-base, var\(--zr-session-conn-banner-mix-base, #ffffff\)\) 88%, var\(--zr-session-conn-banner-mix-accent, #3D5CFF\)\);/,
+      `${label} floating banner mixes an opaque host base with theme tokens for the connecting state`,
+    )
+    assert.match(session, /color:\s*var\(--dsw-alias-label-primary, var\(--zr-label-primary, #111827\)\);/)
     assert.doesNotMatch(session, /background:\s*rgba\(/, `${label} floating banner must not use a translucent background`)
 
     const sessionState = /\[data-mobile-nav="session-conn-banner"\]\[data-state="disconnected"\],\s*\[data-mobile-nav="session-conn-banner"\]\[data-state="offline"\]\s*\{([^}]*)\}/.exec(block)
     assert.ok(sessionState, `HOME_CSS ${label} session-conn-banner disconnected/offline rule is present`)
-    assert.match(sessionState[1], /background:\s*#fef3c7;/)
-    assert.match(sessionState[1], /background:\s*color-mix\(in srgb, var\(--dsw-alias-bg-base, #ffffff\) 86%, #d97706\);/)
+    assert.match(sessionState[1], /border-color:\s*var\(--zr-conn-banner-warn-border, rgba\(217, 119, 6, \.34\)\);/)
+    assert.match(sessionState[1], /background:\s*var\(--zr-session-conn-banner-warn-bg-fallback, #fef3c7\);/)
+    assert.match(
+      sessionState[1],
+      /background:\s*color-mix\(in srgb, var\(--dsw-alias-bg-base, var\(--zr-session-conn-banner-mix-base, #ffffff\)\) 86%, var\(--zr-session-conn-banner-warn-mix-accent, #d97706\)\);/,
+    )
     assert.doesNotMatch(sessionState[1], /background:\s*rgba\(/)
 
-    const sessionDark = /body\[data-ds-dark-theme\] \[data-mobile-nav="session-conn-banner"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="session-conn-banner"\]\s*\{([^}]*)\}/.exec(block)
-    assert.ok(sessionDark, `HOME_CSS ${label} session-conn-banner dark rule is present`)
-    assert.match(sessionDark[1], /background:\s*#1c1f26;/)
-    assert.match(sessionDark[1], /background:\s*color-mix\(in srgb, var\(--dsw-alias-bg-base, #151517\) 88%, #8299ff\);/)
-
-    const sessionDarkState = /body\[data-ds-dark-theme\] \[data-mobile-nav="session-conn-banner"\]\[data-state="disconnected"\],\s*body\[data-ds-dark-theme\] \[data-mobile-nav="session-conn-banner"\]\[data-state="offline"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="session-conn-banner"\]\[data-state="disconnected"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="session-conn-banner"\]\[data-state="offline"\]\s*\{([^}]*)\}/.exec(block)
-    assert.ok(sessionDarkState, `HOME_CSS ${label} session-conn-banner dark disconnected/offline rule is present`)
-    assert.match(sessionDarkState[1], /background:\s*#3b2a12;/)
-    assert.match(sessionDarkState[1], /background:\s*color-mix\(in srgb, var\(--dsw-alias-bg-base, #151517\) 86%, #f59e0b\);/)
-    assert.doesNotMatch(sessionDarkState[1], /background:\s*rgba\(/)
+    assert.doesNotMatch(block, /body\[data-ds-dark-theme\]|html\[data-ds-theme-source=/, `HOME_CSS ${label} block must not duplicate dark-theme selectors`)
 
     const retry = ruleBody(block, '[data-mobile-nav="conn-banner-retry"]', `HOME_CSS ${label} conn-banner-retry`)
     assert.match(retry, /min-height:\s*var\(--zr-target-min, 24px\);/)
     assert.match(retry, /min-width:\s*var\(--zr-target-min, 24px\);/)
   }
+
+  // Phone-only rules consume centralized --zr-* tokens instead of body[data-ds-dark-theme]-only overrides.
+  const connBanner = ruleBody(phoneBlock, '[data-mobile-nav="conn-banner"]', 'HOME_CSS phone conn-banner')
+  assert.match(connBanner, /border:\s*1px solid var\(--zr-conn-banner-border, rgba\(61, 92, 255, \.24\)\);/)
+  assert.match(connBanner, /background:\s*var\(--zr-conn-banner-bg, rgba\(61, 92, 255, \.08\)\);/)
+  const connBannerWarn = /\[data-mobile-nav="conn-banner"\]\[data-state="disconnected"\],\s*\[data-mobile-nav="conn-banner"\]\[data-state="offline"\]\s*\{([^}]*)\}/.exec(phoneBlock)
+  assert.ok(connBannerWarn, 'HOME_CSS phone conn-banner disconnected/offline rule is present')
+  assert.match(connBannerWarn[1], /border-color:\s*var\(--zr-conn-banner-warn-border, rgba\(217, 119, 6, \.34\)\);/)
+  assert.match(connBannerWarn[1], /background:\s*var\(--zr-conn-banner-warn-bg, rgba\(217, 119, 6, \.12\)\);/)
+
+  const installNote = ruleBody(phoneBlock, '[data-mobile-nav="pwa-install-note"]', 'HOME_CSS phone pwa-install-note')
+  assert.match(installNote, /border:\s*1px solid var\(--zr-install-note-border, rgba\(61, 92, 255, \.24\)\);/)
+  assert.match(installNote, /background:\s*var\(--zr-install-note-bg, rgba\(61, 92, 255, \.08\)\);/)
+
+  const homeSwipe = ruleBody(phoneBlock, '[data-mobile-nav="home-swipe"]', 'HOME_CSS phone home-swipe')
+  assert.match(homeSwipe, /box-shadow:\s*var\(--zr-home-swipe-shadow,/)
+  const homeSwipeActive = ruleBody(phoneBlock, '[data-mobile-nav="home-swipe"]:has([data-mobile-nav="home-row"]:active)', 'HOME_CSS phone home-swipe active')
+  assert.match(homeSwipeActive, /box-shadow:\s*var\(--zr-home-swipe-active-shadow,/)
+  const homeRow = ruleBody(phoneBlock, '[data-mobile-nav="home-row"]', 'HOME_CSS phone home-row')
+  assert.match(homeRow, /box-shadow:\s*var\(--zr-home-row-shadow-outer,[\s\S]*inset 0 0 0 var\(--zr-home-row-inset-width, 0px\) var\(--dsw-alias-border-l2, var\(--zr-home-row-inset-border,/)
+  const homeRowActive = ruleBody(phoneBlock, '[data-mobile-nav="home-row"]:active', 'HOME_CSS phone home-row active')
+  assert.match(homeRowActive, /box-shadow:\s*var\(--zr-home-row-active-shadow-outer,[\s\S]*inset 0 0 0 var\(--zr-home-row-inset-width, 0px\) var\(--dsw-alias-border-l2, var\(--zr-home-row-inset-border,/)
+
+  // Centralized token layer preserves light/dark opaque fallbacks and color-mix endpoints across all 4 theme blocks.
+  const darkBlockMatch = /body\[data-ds-dark-theme\],\s*\nhtml\[data-ds-theme-source="dark"\]\s*\{([^}]*)\}/.exec(A11Y_TOKENS_CSS)
+  const systemDarkMatch = /@media \(prefers-color-scheme: dark\)\s*\{\s*:root:not\(\[data-ds-theme-source="light"\]\)\s*\{([^}]*)\}\s*\}/.exec(A11Y_TOKENS_CSS)
+  const lightBlockMatch = /html\[data-ds-theme-source="light"\]\s*\{([^}]*)\}/.exec(A11Y_TOKENS_CSS)
+  assert.ok(darkBlockMatch && systemDarkMatch && lightBlockMatch, 'A11Y_TOKENS_CSS must declare pinned dark, system dark, and explicit light blocks')
+  for (const [label, body] of [['dark', darkBlockMatch[1]], ['system-dark', systemDarkMatch[1]]]) {
+    assert.match(body, /--zr-session-conn-banner-bg-fallback:\s*#1c1f26;/, `${label} opaque connecting fallback`)
+    assert.match(body, /--zr-session-conn-banner-mix-base:\s*#151517;/, `${label} opaque mix base`)
+    assert.match(body, /--zr-session-conn-banner-mix-accent:\s*#8299ff;/, `${label} connecting mix accent`)
+    assert.match(body, /--zr-session-conn-banner-warn-bg-fallback:\s*#3b2a12;/, `${label} opaque warn fallback`)
+    assert.match(body, /--zr-session-conn-banner-warn-mix-accent:\s*#f59e0b;/, `${label} warn mix accent`)
+    assert.doesNotMatch(body, /--zr-session-conn-banner-(?:warn-)?bg-fallback:\s*rgba\(/, `${label} floating banner fallback must stay opaque`)
+  }
+  assert.match(lightBlockMatch[1], /--zr-session-conn-banner-bg-fallback:\s*#eef2ff;/)
+  assert.match(lightBlockMatch[1], /--zr-session-conn-banner-mix-base:\s*#ffffff;/)
+  assert.match(lightBlockMatch[1], /--zr-session-conn-banner-mix-accent:\s*#3D5CFF;/)
+  assert.match(lightBlockMatch[1], /--zr-session-conn-banner-warn-bg-fallback:\s*#fef3c7;/)
+  assert.match(lightBlockMatch[1], /--zr-session-conn-banner-warn-mix-accent:\s*#d97706;/)
 })
 
 test('mobile --mnav-vvh/--mnav-vvt visual-viewport modal sizing in Settings and Wizard CSS', () => {
@@ -1080,9 +1124,91 @@ test('mobile --mnav-vvh/--mnav-vvt visual-viewport modal sizing in Settings and 
     'SETTINGS_CSS <=767px modal',
   )
   assert.match(settingsModal, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*32px\);/)
-  const settingsOutside = outsideMediaBlocks(SETTINGS_CSS, settingsPhoneBlocks)
+
+  // 1b. Settings CSS: <=1023px short landscape keeps settings modals scrollable inside the viewport
+  const settingsShortLandscapeBlocks = mediaBlocks(
+    SETTINGS_CSS,
+    'max-width:\\s*1023px\\s*\\)\\s*and\\s*\\(max-height:\\s*480px\\s*\\)\\s*and\\s*\\(orientation:\\s*landscape',
+  )
+  assert.equal(
+    settingsShortLandscapeBlocks.length,
+    1,
+    'SETTINGS_CSS must gate short-landscape modal scroll to <=1023px',
+  )
+  const settingsShortLandscape = settingsShortLandscapeBlocks[0]
+  assert.ok(
+    settingsShortLandscape.start > settingsPhoneBlocks[0].end,
+    'SETTINGS_CSS short-landscape block must come after @media (max-width: 767px)',
+  )
+  const settingsShortBackdrop = ruleBody(
+    settingsShortLandscape.body,
+    '[data-zen-remote="settings"] .zr-settings-modalBackdrop',
+    'SETTINGS_CSS short-landscape modalBackdrop',
+  )
+  assert.match(settingsShortBackdrop, /box-sizing:\s*border-box;/)
+  assert.match(settingsShortBackdrop, /padding:\s*6px;/)
+  assert.match(settingsShortBackdrop, /padding-top:\s*calc\(6px\s*\+\s*var\(--mnav-vvt,\s*0px\)\);/)
+  assert.match(
+    settingsShortBackdrop,
+    /padding-bottom:\s*calc\(6px\s*\+\s*max\(0px,\s*calc\(100dvh\s*-\s*var\(--mnav-vvt,\s*0px\)\s*-\s*var\(--mnav-vvh,\s*100dvh\)\)\)\);/,
+  )
+  const settingsShortModal = ruleBody(
+    settingsShortLandscape.body,
+    '[data-zen-remote="settings"] .zr-settings-modal',
+    'SETTINGS_CSS short-landscape modal',
+  )
+  assert.match(settingsShortModal, /box-sizing:\s*border-box;/)
+  assert.match(settingsShortModal, /max-height:\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*12px\);/)
+  assert.match(settingsShortModal, /overflow-y:\s*auto;/)
+
+  const settingsOutside = outsideMediaBlocks(SETTINGS_CSS, [...settingsPhoneBlocks, settingsShortLandscape])
   assert.ok(!settingsOutside.includes('--mnav-vvh') && !settingsOutside.includes('--mnav-vvt'),
-    'SETTINGS_CSS --mnav-vvh/--mnav-vvt rules must stay inside @media (max-width: 767px)')
+    'SETTINGS_CSS --mnav-vvh/--mnav-vvt rules must stay inside the phone and short-landscape blocks')
+
+  // 1c. Layout CSS: <=1023px host settings modal consumes --mnav-vvt and --mnav-vvh with 100vh/100dvh fallbacks
+  const layoutMobileBlocks = mediaBlocks(MOBILE_CSS, 'max-width:\\s*1023px')
+  assert.ok(layoutMobileBlocks.length >= 1, 'MOBILE_CSS must have a @media (max-width: 1023px) block')
+  const layoutMobileBody = layoutMobileBlocks.map((b) => b.body).join('\n')
+  const hostSettingsSelector = '[aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"])):has([class$="_navList"])'
+  assert.ok(
+    LAYOUT_CSS.indexOf('@media (max-width: 1023px)') >= 0
+      && LAYOUT_CSS.indexOf(hostSettingsSelector) > LAYOUT_CSS.indexOf('@media (max-width: 1023px)'),
+    'LAYOUT_CSS host settings modal rule must live inside @media (max-width: 1023px)',
+  )
+  const hostSettingsRule = ruleBody(layoutMobileBody, hostSettingsSelector, 'LAYOUT_CSS <=1023px host settings modal')
+  assert.match(
+    hostSettingsRule,
+    /top:\s*calc\(var\(--mnav-sat\)\s*\+\s*var\(--mnav-vvt,\s*0px\)\s*\+\s*12px\)\s*!important;/,
+  )
+  assert.match(
+    hostSettingsRule,
+    /max-height:\s*min\(800px,\s*calc\(100vh\s*-\s*24px\s*-\s*var\(--mnav-sat\)\s*-\s*var\(--mnav-sab\)\)\)\s*!important;/,
+  )
+  assert.match(
+    hostSettingsRule,
+    /max-height:\s*min\(800px,\s*calc\(100dvh\s*-\s*24px\s*-\s*var\(--mnav-sat\)\s*-\s*var\(--mnav-sab\)\)\)\s*!important;/,
+  )
+  assert.match(
+    hostSettingsRule,
+    /max-height:\s*min\(800px,\s*calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*24px\s*-\s*var\(--mnav-sat\)\s*-\s*var\(--mnav-sab\)\)\)\s*!important;/,
+  )
+  const layoutBeforeMedia = LAYOUT_CSS.slice(0, LAYOUT_CSS.indexOf('@media (max-width: 1023px)'))
+  assert.ok(
+    !layoutBeforeMedia.includes('--mnav-vvh') && !layoutBeforeMedia.includes('--mnav-vvt'),
+    'LAYOUT_CSS --mnav-vvh/--mnav-vvt rules must stay inside @media (max-width: 1023px)',
+  )
+
+  // 1d. ShareRangeSheet: constrains height to visual viewport + safe areas and enables vertical scroll
+  const shareSheetSource = fs.readFileSync(new URL('../src/client/share/share-sheet.tsx', import.meta.url), 'utf8')
+  const sheetStyleMatch = /const SHEET_STYLE:\s*CSSProperties\s*=\s*\{([\s\S]*?)\n\}/.exec(shareSheetSource)
+  assert.ok(sheetStyleMatch, 'share-sheet.tsx must define SHEET_STYLE')
+  const sheetStyleBody = sheetStyleMatch[1]
+  assert.match(
+    sheetStyleBody,
+    /maxHeight:\s*['"]calc\(var\(--mnav-vvh,\s*100dvh\)\s*-\s*var\(--mnav-sat,\s*0px\)\s*-\s*var\(--mnav-sab,\s*0px\)\s*-\s*16px\)['"]/,
+  )
+  assert.match(sheetStyleBody, /overflowY:\s*['"]auto['"]/)
+  assert.match(sheetStyleBody, /overscrollBehavior:\s*['"]contain['"]/)
 
   // 2. Wizard CSS: <=767px --mnav-vvh modal height and backdrop bottom padding
   const wizardPhoneBlocks = mediaBlocks(WIZARD_CSS, 'max-width:\\s*767px')
@@ -1178,4 +1304,241 @@ test('mobile --mnav-vvh/--mnav-vvt visual-viewport modal sizing in Settings and 
     !wizardVarsOutside.includes('--mnav-vvh') && !wizardVarsOutside.includes('--mnav-vvt'),
     'WIZARD_CSS --mnav-vvh/--mnav-vvt rules must stay inside the phone and landscape blocks',
   )
+})
+
+test('info-sheet badges use block display and border-box for narrow-screen ellipsis without overflow', () => {
+  const infoPhoneBlocks = mediaBlocks(INFO_CSS, 'max-width:\\s*767px')
+  assert.ok(infoPhoneBlocks.length >= 1, 'INFO_CSS must have a @media (max-width: 767px) block')
+  const infoPhoneBody = infoPhoneBlocks.map((b) => b.body).join('\n')
+
+  const badgeRule = ruleBody(
+    infoPhoneBody,
+    '[data-mobile-nav="info-badge"],\n  [data-mobile-nav="info-badge-cwd"]',
+    'INFO_CSS <=767px info badges',
+  )
+  assert.match(badgeRule, /display:\s*block;/)
+  assert.doesNotMatch(badgeRule, /display:\s*(?:inline-)?flex\b/)
+  assert.match(badgeRule, /box-sizing:\s*border-box;/)
+  assert.match(badgeRule, /min-width:\s*0;/)
+  assert.match(badgeRule, /max-width:\s*100%;/)
+  assert.match(badgeRule, /overflow:\s*hidden;/)
+  assert.match(badgeRule, /text-overflow:\s*ellipsis;/)
+  assert.match(badgeRule, /white-space:\s*nowrap;/)
+})
+
+test('unified header-height and overlay-top clearance tokens align session-conn-banner and agent-teams', () => {
+  const rootVars = /:root\s*\{([^}]*)\}/.exec(stripCssComments(BASE_CSS))
+  assert.ok(rootVars, 'BASE_CSS must define :root custom properties')
+  assert.match(rootVars[1], /--mnav-sat:\s*env\(safe-area-inset-top,\s*0px\);/)
+  assert.match(rootVars[1], /--mnav-sab:\s*env\(safe-area-inset-bottom,\s*0px\);/)
+  assert.match(rootVars[1], /--mnav-header-height:\s*48px;/)
+  assert.match(rootVars[1], /--mnav-overlay-top:\s*calc\(var\(--mnav-sat\)\s*\+\s*var\(--mnav-header-height\)\s*\+\s*8px\);/)
+
+  const headerPhone = HEADER_CSS.slice(HEADER_CSS.indexOf('@media (max-width: 767px)'))
+  const headerRoot = ruleBody(headerPhone, ':root', 'HEADER_CSS phone :root')
+  assert.match(headerRoot, /--mnav-header-height:\s*76px;/)
+
+  const phoneStart = HOME_CSS.indexOf('@media (max-width: 767px)')
+  const tabletStart = HOME_CSS.indexOf('@media (min-width: 768px) and (max-width: 1023px)')
+  const phoneBanner = ruleBody(HOME_CSS.slice(phoneStart, tabletStart), '[data-mobile-nav="session-conn-banner"]', 'HOME_CSS phone session-conn-banner')
+  const tabletBanner = ruleBody(HOME_CSS.slice(tabletStart), '[data-mobile-nav="session-conn-banner"]', 'HOME_CSS tablet session-conn-banner')
+  for (const [label, rule] of [['phone', phoneBanner], ['tablet', tabletBanner]]) {
+    assert.match(rule, /top:\s*var\(--mnav-overlay-top\);/, `${label} session-conn-banner must use --mnav-overlay-top`)
+    assert.match(rule, /box-sizing:\s*border-box;/, `${label} session-conn-banner must declare box-sizing: border-box`)
+  }
+
+  const agentTeamsFloater = ruleBody(
+    COMPAT_CSS,
+    '[data-agent-teams-host] [class$="_badge"],\n    [data-agent-teams-host] [class$="_panel"]',
+    'COMPAT_CSS agent-teams floater',
+  )
+  assert.match(agentTeamsFloater, /top:\s*var\(--mnav-overlay-top\)\s*!important;/)
+  const afterFloater = COMPAT_CSS.slice(COMPAT_CSS.indexOf(agentTeamsFloater) + agentTeamsFloater.length)
+  const agentTeamsPanel = ruleBody(afterFloater, '[data-agent-teams-host] [class$="_panel"]', 'COMPAT_CSS agent-teams panel')
+  assert.match(agentTeamsPanel, /max-height:\s*calc\(100dvh\s*-\s*var\(--mnav-overlay-top\)\s*-\s*var\(--mnav-sab\)\s*-\s*76px\)\s*!important;/)
+})
+
+test('aionui explorer, preview drawer, and fullscreen preview reserve --mnav-sab bottom safe area', () => {
+  const explorer = ruleBody(COMPAT_CSS, '[data-aionui-explorer-col]', 'COMPAT_CSS explorer col')
+  assert.match(explorer, /bottom:\s*calc\(var\(--mnav-sab\)\s*\+\s*36px\)\s*!important;/)
+  assert.match(explorer, /max-height:\s*calc\(100dvh\s*-\s*var\(--mnav-sat\)\s*-\s*var\(--mnav-sab\)\s*-\s*44px\)\s*!important;/)
+
+  const afterExplorer = COMPAT_CSS.slice(COMPAT_CSS.indexOf(explorer) + explorer.length)
+  const preview = ruleBody(afterExplorer, '[data-aionui-preview-col]', 'COMPAT_CSS preview col')
+  assert.match(preview, /bottom:\s*calc\(var\(--mnav-sab\)\s*\+\s*40px\)\s*!important;/)
+  assert.match(preview, /max-height:\s*calc\(100dvh\s*-\s*var\(--mnav-sat\)\s*-\s*var\(--mnav-sab\)\s*-\s*48px\)\s*!important;/)
+  assert.match(preview, /padding-top\s+\.24s\s+var\(--ds-ease-out,\s*ease-in-out\),\s*padding-bottom\s+\.24s\s+var\(--ds-ease-out,\s*ease-in-out\)\s*!important;/)
+
+  const fullscreen = ruleBody(
+    COMPAT_CSS,
+    '[data-mobile-nav="frame"][data-aionui-preview-open][data-mobile-preview-full] [data-aionui-preview-col]',
+    'COMPAT_CSS fullscreen preview',
+  )
+  assert.match(fullscreen, /padding-top:\s*var\(--mnav-sat\)\s*!important;/)
+  assert.match(fullscreen, /padding-bottom:\s*var\(--mnav-sab\)\s*!important;/)
+})
+
+test('mobile session header wraps viewrow and activity pills in a shared flex header-subrow without overlap', () => {
+  const headerSrc = fs.readFileSync(
+    path.join(import.meta.dirname, '..', 'src', 'client', 'MobileSessionHeader.tsx'),
+    'utf8',
+  )
+  assert.match(
+    headerSrc,
+    /<div\s+data-mobile-nav="header-subrow">[\s\S]*?data-mobile-nav="header-viewrow"[\s\S]*?data-mobile-nav="header-activity"[\s\S]*?<\/div>/,
+    'MobileSessionHeader must wrap header-viewrow and header-activity in header-subrow',
+  )
+
+  const phoneStart = HEADER_CSS.indexOf('@media (max-width: 767px)')
+  assert.ok(phoneStart > 0)
+  const globalPrefix = HEADER_CSS.slice(0, phoneStart)
+  const phoneBlock = HEADER_CSS.slice(phoneStart)
+
+  assert.match(
+    globalPrefix,
+    /\[data-mobile-nav="header-subrow"\][\s\S]*?\{\s*display:\s*none;\s*\}/,
+    'header-subrow must stay hidden on desktop/tablet',
+  )
+
+  const slotReshow = ruleBody(
+    phoneBlock,
+    '[data-slot="conversation.header"] header [data-slot="conversation.session.header.actions"] [data-mobile-nav="header-subrow"]',
+    'HEADER_CSS <=767px header-subrow slot re-show',
+  )
+  assert.match(slotReshow, /display:\s*flex\s*!important;/)
+
+  const subrow = ruleBody(phoneBlock, '[data-mobile-nav="header-subrow"]', 'HEADER_CSS <=767px header-subrow')
+  assert.match(subrow, /position:\s*absolute;/)
+  assert.match(subrow, /left:\s*0;/)
+  assert.match(subrow, /right:\s*0;/)
+  assert.match(subrow, /top:\s*100%;/)
+  assert.match(subrow, /display:\s*flex;/)
+  assert.match(subrow, /align-items:\s*center;/)
+  assert.match(subrow, /gap:\s*6px;/)
+  assert.match(subrow, /height:\s*28px;/)
+  assert.match(subrow, /min-width:\s*0;/)
+  assert.doesNotMatch(subrow, /z-index:/)
+
+  const viewrow = ruleBody(phoneBlock, '[data-mobile-nav="header-viewrow"]', 'HEADER_CSS <=767px header-viewrow')
+  assert.doesNotMatch(viewrow, /position:\s*absolute/)
+  assert.match(viewrow, /flex:\s*1 1 auto;/)
+  assert.match(viewrow, /min-width:\s*0;/)
+  assert.match(viewrow, /justify-content:\s*center;/)
+  assert.match(viewrow, /height:\s*28px;/)
+
+  const viewrowLabel = ruleBody(
+    phoneBlock,
+    '[data-mobile-nav="header-viewrow-label"]',
+    'HEADER_CSS <=767px header-viewrow-label',
+  )
+  assert.match(viewrowLabel, /min-width:\s*0;/)
+  assert.match(viewrowLabel, /overflow:\s*hidden;/)
+  assert.match(viewrowLabel, /text-overflow:\s*ellipsis;/)
+  assert.match(viewrowLabel, /white-space:\s*nowrap;/)
+
+  const viewrowDots = ruleBody(
+    phoneBlock,
+    '[data-mobile-nav="header-viewrow-dots"]',
+    'HEADER_CSS <=767px header-viewrow-dots',
+  )
+  assert.match(viewrowDots, /flex-shrink:\s*0;/)
+
+  const activity = ruleBody(phoneBlock, '[data-mobile-nav="header-activity"]', 'HEADER_CSS <=767px header-activity')
+  assert.match(activity, /position:\s*relative;/)
+  assert.match(activity, /flex:\s*0 0 auto;/)
+  assert.match(activity, /margin-left:\s*auto;/)
+  assert.match(activity, /z-index:\s*1;/)
+  assert.doesNotMatch(activity, /position:\s*absolute/)
+})
+
+test('info-sheet stats and actions grids use minmax(0, 1fr), min-width: 0, and wrapping constraints', () => {
+  const infoPhoneBlocks = mediaBlocks(INFO_CSS, 'max-width:\\s*767px')
+  assert.ok(infoPhoneBlocks.length >= 1, 'INFO_CSS must have a @media (max-width: 767px) block')
+  const infoPhoneBody = infoPhoneBlocks.map((b) => b.body).join('\n')
+
+  const stats = ruleBody(infoPhoneBody, '[data-mobile-nav="info-stats"]', 'INFO_CSS <=767px info-stats')
+  assert.match(stats, /grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\);/)
+
+  const stat = ruleBody(infoPhoneBody, '[data-mobile-nav="info-stat"]', 'INFO_CSS <=767px info-stat')
+  assert.match(stat, /min-width:\s*0;/)
+
+  for (const name of ['info-stat-value', 'info-stat-label', 'info-stat-sub']) {
+    const rule = ruleBody(infoPhoneBody, `[data-mobile-nav="${name}"]`, `INFO_CSS <=767px ${name}`)
+    assert.match(rule, /max-width:\s*100%;/)
+    assert.match(rule, /overflow-wrap:\s*anywhere;/)
+  }
+
+  const actions = ruleBody(infoPhoneBody, '[data-mobile-nav="info-actions"]', 'INFO_CSS <=767px info-actions')
+  assert.match(actions, /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/)
+
+  const action = ruleBody(infoPhoneBody, '[data-mobile-nav="info-action"]', 'INFO_CSS <=767px info-action')
+  assert.match(action, /min-width:\s*0;/)
+  assert.match(action, /text-align:\s*center;/)
+  assert.match(action, /overflow-wrap:\s*anywhere;/)
+
+  const actionSvg = ruleBody(infoPhoneBody, '[data-mobile-nav="info-action"] svg', 'INFO_CSS <=767px info-action svg')
+  assert.match(actionSvg, /flex-shrink:\s*0;/)
+
+  const actionSpan = ruleBody(infoPhoneBody, '[data-mobile-nav="info-action"] span', 'INFO_CSS <=767px info-action span')
+  assert.match(actionSpan, /min-width:\s*0;/)
+})
+
+test('MF-07 & MF-08: workspace-dialogs touch targets and ws-create-btn WCAG 2.2 AA contrast', () => {
+  const stripped = stripCssComments(WORKSPACE_DIALOGS_CSS).trim()
+  assert.match(stripped, /^@media \(max-width: 767px\) \{[\s\S]*\}$/)
+  assert.equal(stripped.includes(':has('), false)
+  assert.equal(stripped.includes('>'), false, 'workspace-dialogs CSS must use zero > combinators')
+
+  assert.match(
+    stripped,
+    /\[class\$="_millerRow"\] button\[class\*="_row "\],\s*\[class\$="_millerRow"\] button\[class\$="_row"\],\s*\[class\$="_millerRow"\] \[class\$="_rowSelected"\]\s*\{[^}]*min-height:\s*44px;[^}]*height:\s*auto;[^}]*padding:\s*8px 10px;/,
+  )
+  assert.match(
+    stripped,
+    /\[class\$="_footerBar"\] \[class\$="_showHiddenToggle"\],\s*\[class\$="_footerBar"\] \[class\$="_showHiddenToggleActive"\]\s*\{[^}]*min-height:\s*44px;[^}]*padding:\s*0 6px;/,
+  )
+  assert.match(stripped, /\[class\$="_footerBar"\] button\s*\{[^}]*min-height:\s*44px;/)
+  assert.match(
+    stripped,
+    /\[class\$="_folderList"\] \[class\$="_folderRow"\] button\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;[^}]*display:\s*inline-flex;[^}]*align-items:\s*center;[^}]*justify-content:\s*center;/,
+  )
+  assert.match(stripped, /\[class\$="_dialog"\] \[class\$="_close"\]\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/)
+  assert.match(stripped, /\[class\$="_crumbBar"\] \[class\$="_crumbEditZone"\]\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;[^}]*height:\s*44px;/)
+  assert.match(stripped, /\[class\$="_crumbBar"\] \[class\$="_pathInput"\]\s*\{[^}]*width:\s*100%;[^}]*min-height:\s*44px;[^}]*height:\s*44px;[^}]*font-size:\s*16px;/)
+
+  // Every host-settings modal rule in MOBILE_CSS that matches the generic
+  // `:has(> :first-child > :last-child > button)` shape MUST also require
+  // `:has([class$="_navList"])`. Otherwise DirectoryBrowser in path-edit mode
+  // (where `<span role="navigation">` is replaced by `.pathInput` and modern
+  // DSH versions no longer emit the legacy `ZuhsRW` hash) matches the
+  // `> :first-child > :first-child { display: none !important }` rule and
+  // hides the entire top header + path input on mobile.
+  const positiveSettingsMatches = [...stripCssComments(MOBILE_CSS).matchAll(
+    /\[aria-modal="true"\]:has\(> :first-child > :last-child > button\)[^,{]*/g,
+  )]
+  assert.ok(positiveSettingsMatches.length >= 10, `expected >=10 host settings modal selectors, found ${positiveSettingsMatches.length}`)
+  for (const [sel] of positiveSettingsMatches) {
+    assert.ok(
+      sel.includes(':has([class$="_navList"])'),
+      `host settings modal selector missing :has([class$="_navList"]) gate (will hide DirectoryBrowser path input in edit mode): ${sel}`,
+    )
+  }
+
+  const createBtn = ruleBody(HOME_CSS, '[data-mobile-nav="ws-create-btn"]', 'HOME_CSS ws-create-btn')
+  assert.match(createBtn, /color:\s*var\(--zr-accent,\s*#2f55c6\);/)
+  assert.doesNotMatch(createBtn, /--dsw-alias-state-business-primary/)
+
+  const luminance = (hex) => {
+    const clean = hex.replace('#', '')
+    const ch = [0, 2, 4].map((i) => parseInt(clean.slice(i, i + 2), 16) / 255)
+      .map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4))
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]
+  }
+  const contrast = (a, b) => {
+    const l1 = luminance(a)
+    const l2 = luminance(b)
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
+  }
+  assert.ok(contrast(A11Y_LIGHT_COLORS.accent, '#ffffff') >= 4.5, 'light accent contrast on #ffffff must be >= 4.5:1')
+  assert.ok(contrast(A11Y_DARK_COLORS.accent, '#181b20') >= 4.5, 'dark accent contrast on #181b20 must be >= 4.5:1')
 })

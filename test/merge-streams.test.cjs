@@ -171,10 +171,11 @@ test('remote remove: virtual remove + merged order; the group\'s tombstones die 
   m.onRemote(REMOTE_BASELINE)
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) })
   const out = m.onRemote({ type: 'remove', workspaceId: 'w-1' })
-  // No archived frame: CP4-client-fix2 removed the orphan hiding — a remove
+  // Deleting w-1 purges its archived session s2 from remoteArchived (I-DEL-3).
   assert.deepEqual(out, [
     { type: 'remove', workspaceId: V('w-1') },
     { type: 'order', workspaceIds: [V('w-2'), 'ws-local'] },
+    { type: 'archived', archivedSessionIds: [] },
   ])
   const recreated = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '新组', ['s9']) })
   assert.deepEqual(recreated[0].workspace.sessionIds, [V('s9')])
@@ -350,27 +351,26 @@ function recordingMerger() {
 test('PB-25b: the inventory report carries the full sessionHome set per change — tombstones included', () => {
   const { m, reports } = recordingMerger()
   m.onLocal(LOCAL_BASELINE)
-  // The baseline learns per workspace record — w-1:{s1,s2} then w-2:{s3} —
-  // each report the FULL set as of that record.
+  // A baseline batches all learned workspaces into a single full-set report.
   m.onRemote(REMOTE_BASELINE)
-  assert.deepEqual(reports, [['s1', 's2'], ['s1', 's2', 's3']])
+  assert.deepEqual(reports, [['s1', 's2', 's3']])
   // An upsert dropping s2 from w-1 tombstones it — the UI keeps the id (its
   // group still lists it as a zr~ row), so the inventory keeps it too.
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s1']) })
-  assert.deepEqual(reports[2], ['s1', 's2', 's3'])
+  assert.deepEqual(reports[1], ['s1', 's2', 's3'])
   // A frame that touches no session registry reports nothing.
   m.onRemote({ type: 'order', workspaceIds: ['w-2', 'w-1'] })
-  assert.equal(reports.length, 3, 'an order frame reports nothing')
+  assert.equal(reports.length, 2, 'an order frame reports nothing')
   // An upsert adding a session reports exactly the full new set.
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-2', '远端二', ['s3', 's4']) })
-  assert.deepEqual(reports[3], ['s1', 's2', 's3', 's4'])
+  assert.deepEqual(reports[2], ['s1', 's2', 's3', 's4'])
 })
 
 test('PB-25b: a session that leaves the inventory (its workspace diffed away) drops out of the report — the replace seam', () => {
   const { m, reports } = recordingMerger()
   m.onLocal(LOCAL_BASELINE)
   m.onRemote(REMOTE_BASELINE)
-  // The reconnecting baseline diffs w-2 away: forgetWorkspace takes s3 out
+  // The reconnecting baseline diffs w-2 away: forgetting it takes s3 out
   // and the SAME refresh reports the set without it — the consumer never
   // holds a gone id (the wiring's scan stops rewriting it immediately).
   m.onRemote({ type: 'baseline', value: { items: [W1], archivedSessionIds: [], pinnedSessionIds: [] } })
@@ -1360,7 +1360,7 @@ test('T58/T65: with no readable current session the tombstone behavior is exactl
   assert.deepEqual(none, [{ type: 'archived', archivedSessionIds: ['session-l1', V('s1')] }])
 })
 
-test('T58/T65: a hidden session stays hidden when its workspace is deleted; onRemoteGone clears it with the identity', () => {
+test('T58/T65: deleting a workspace purges its hidden session from archived immediately (I-DEL-3)', () => {
   const { m, advance } = clockedMerger()
   m.onLocal(T58_LOCAL_BASELINE)
   m.onRemote(T58_BASELINE)
@@ -1369,18 +1369,16 @@ test('T58/T65: a hidden session stays hidden when its workspace is deleted; onRe
   advance(2_001)
   m.setCurrentSession('session-l2') // the poll's re-judge hides
 
-  // the server DELETES w-1: the shown group removes (T56 rule), but the
-  // hidden session must NOT resurface as a 「未分组」 stray
+  // When w-1 is deleted, the delete cascade drops s1 from hiddenSessions
+  // alongside emitting remove/order/archived so no zombie zr~ stays archived.
   assert.deepEqual(m.onRemote({ type: 'remove', workspaceId: 'w-1' }), [
     { type: 'remove', workspaceId: V('w-1') },
     { type: 'order', workspaceIds: [V('w-2'), 'ws-local'] },
+    { type: 'archived', archivedSessionIds: ['session-l1'] },
   ])
   assert.deepEqual(m.onRemote({ type: 'archived', archivedSessionIds: [] }), [
-    { type: 'archived', archivedSessionIds: ['session-l1', V('s1')] },
+    { type: 'archived', archivedSessionIds: ['session-l1'] },
   ])
-
-  // the identity ends: the hidden set dies with it (the new server mints new
-  // ids) and the archived list restores local-only
   m.onRemoteGone()
   assert.deepEqual(m.onRemote({ type: 'archived', archivedSessionIds: [] }), [
     { type: 'archived', archivedSessionIds: ['session-l1'] },
@@ -1473,10 +1471,8 @@ test('T58-fix: a local archived frame and a local baseline merge instead of pass
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) }).forEach(ui.apply) // s1 closed (in grace)
   m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-2', '远端二', []) }).forEach(ui.apply) // s3 closed (in grace)
   advance(2_001)
-  m.setCurrentSession('session-l2').forEach(ui.apply) // the poll's re-judge hides both
-  m.onRemote({ type: 'remove', workspaceId: 'w-1' }).forEach(ui.apply)
-  m.onRemote({ type: 'remove', workspaceId: 'w-2' }).forEach(ui.apply)
-  assert.equal(ui.ids(), 'ws-local')
+  m.setCurrentSession('session-l2').forEach(ui.apply) // the poll's re-judge hides both while w-1 and w-2 remain present
+  assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`)
 
   // the user archives a local session: the local-only list must arrive
   // MERGED — verbatim it would wipe the hidden ids out of the UI's archived
@@ -1524,16 +1520,12 @@ test('T65: a group whose only session is hidden still forwards with its tombston
 })
 
 test('T58-fix: onRemoteGone with ONLY hidden sessions left still restores the archived list', () => {
-  const { m, advance } = clockedMerger()
+  const { m } = clockedMerger()
   m.onLocal(LOCAL_BASELINE)
+  m.setStatus('unpaired')
+  // Workspaces remain unshown while unpaired, so shown is empty and only hiddenSessions carries remote IDs.
   m.onRemote(T58_BASELINE)
   m.setCurrentSession('session-l2')
-  m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) }) // s1 closed (in grace)
-  m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-2', '远端二', []) }) // s3 closed (in grace)
-  advance(2_001)
-  m.setCurrentSession('session-l2') // the poll's re-judge hides both
-  m.onRemote({ type: 'remove', workspaceId: 'w-1' }) // group deleted — s1 sticky-hidden
-  m.onRemote({ type: 'remove', workspaceId: 'w-2' })
   // nothing shown and both server lists empty — but the hidden ids sit in
   // the UI's archived set and must leave it with the identity
   const out = m.onRemoteGone()
@@ -1904,6 +1896,170 @@ test('API-6 mergeSessionSearch, mergeAgentPresetRosters & agentPreset projection
   )
 })
 
+test('virtualizeProjectionValues and control merger mirror forgeWorktree <-> sessionWorktree without overwriting real keys', () => {
+  const wt = {
+    path: '/srv/wt/feat',
+    branch: 'feat',
+    from: 'refs/heads/main',
+    baseCommit: 'abcdef1234',
+    repositoryRoot: '/srv/repo',
+  }
+  const from04 = virtualizeProjectionValues({ sessionWorktree: wt }, SID)
+  assert.deepEqual(from04, { sessionWorktree: wt, forgeWorktree: wt })
+
+  const from03 = virtualizeProjectionValues({ forgeWorktree: wt }, SID)
+  assert.deepEqual(from03, { forgeWorktree: wt, sessionWorktree: wt })
+
+  // Authoritative null on sibling key must not be overwritten
+  const preserved = virtualizeProjectionValues({ sessionWorktree: wt, forgeWorktree: null }, SID)
+  assert.deepEqual(preserved, { sessionWorktree: wt, forgeWorktree: null })
+
+  const merger = createControlMerger({ serverId: SID, serverName: 'Server' })
+  merger.onLocal({ type: 'baseline', value: { projections: {} } })
+  const baseline = merger.onRemote({
+    type: 'baseline',
+    value: { projections: { 's-1': { asOfSeq: 4, values: { sessionWorktree: wt } } } },
+  })
+  assert.deepEqual(baseline, [
+    { type: 'projection', sessionId: V('s-1'), key: 'sessionWorktree', value: wt, seq: 4, changes: [{ key: 'sessionWorktree', val: wt }] },
+    { type: 'projection', sessionId: V('s-1'), key: 'forgeWorktree', value: wt, seq: 4, changes: [{ key: 'forgeWorktree', val: wt }] },
+  ])
+  const delta = merger.onRemote({
+    type: 'projection',
+    sessionId: 's-1b',
+    key: 'forgeWorktree',
+    value: wt,
+    seq: 5,
+  })
+  assert.deepEqual(delta, [
+    { type: 'projection', sessionId: V('s-1b'), key: 'forgeWorktree', value: wt, seq: 5, changes: [{ key: 'forgeWorktree', val: wt }] },
+    { type: 'projection', sessionId: V('s-1b'), key: 'sessionWorktree', value: wt, seq: 5, changes: [{ key: 'sessionWorktree', val: wt }] },
+  ])
+
+  // R3: baseline declaring both keys (including authoritative null) prevents later single-key delta from overwriting it
+  const m2 = createControlMerger({ serverId: SID, serverName: 'Server' })
+  m2.onLocal({ type: 'baseline', value: { projections: {} } })
+  const baseBoth = m2.onRemote({
+    type: 'baseline',
+    value: { projections: { 's-2': { asOfSeq: 4, values: { sessionWorktree: wt, forgeWorktree: null } } } },
+  })
+  assert.deepEqual(baseBoth, [
+    { type: 'projection', sessionId: V('s-2'), key: 'sessionWorktree', value: wt, seq: 4, changes: [{ key: 'sessionWorktree', val: wt }] },
+    { type: 'projection', sessionId: V('s-2'), key: 'forgeWorktree', value: null, seq: 4, changes: [{ key: 'forgeWorktree', val: null }] },
+  ])
+  const wtB = { ...wt, branch: 'feat-b' }
+  const deltaAfterBoth = m2.onRemote({
+    type: 'projection',
+    sessionId: 's-2',
+    key: 'sessionWorktree',
+    value: wtB,
+    seq: 5,
+  })
+  assert.deepEqual(deltaAfterBoth, [
+    { type: 'projection', sessionId: V('s-2'), key: 'sessionWorktree', value: wtB, seq: 5, changes: [{ key: 'sessionWorktree', val: wtB }] },
+  ])
+
+  // Batched projection frame carrying both keys at the same seq emits no conflicting mirror frames
+  const m3 = createControlMerger({ serverId: SID, serverName: 'Server' })
+  m3.onLocal({ type: 'baseline', value: { projections: {} } })
+  const batched = m3.onRemote({
+    type: 'projection',
+    sessionId: 's-3',
+    seq: 6,
+    changes: [
+      { key: 'sessionWorktree', val: wt },
+      { key: 'forgeWorktree', val: null },
+    ],
+  })
+  assert.deepEqual(batched, [
+    { type: 'projection', sessionId: V('s-3'), key: 'sessionWorktree', value: wt, seq: 6, changes: [{ key: 'sessionWorktree', val: wt }] },
+    { type: 'projection', sessionId: V('s-3'), key: 'forgeWorktree', value: null, seq: 6, changes: [{ key: 'forgeWorktree', val: null }] },
+  ])
+  // Simulate upstream ProjectionValueStore (seq <= row.seq drops same-seq duplicates)
+  const store = new Map()
+  for (const frame of batched) {
+    const prev = store.get(frame.key)
+    if (prev !== undefined && frame.seq <= prev.seq) continue
+    store.set(frame.key, { seq: frame.seq, value: frame.value })
+  }
+  assert.deepEqual(store.get('sessionWorktree'), { seq: 6, value: wt })
+  assert.deepEqual(store.get('forgeWorktree'), { seq: 6, value: null })
+
+  // T4: same-server rename (retarget with same serverId) keeps nativeKeysBySession
+  m2.retarget({ serverId: SID, serverName: 'Renamed Server' })
+  const deltaAfterRename = m2.onRemote({
+    type: 'projection',
+    sessionId: 's-2',
+    key: 'sessionWorktree',
+    value: wtB,
+    seq: 6,
+  })
+  assert.deepEqual(deltaAfterRename, [
+    { type: 'projection', sessionId: V('s-2'), key: 'sessionWorktree', value: wtB, seq: 6, changes: [{ key: 'sessionWorktree', val: wtB }] },
+  ])
+
+  // T4: new authoritative baseline (e.g. 0.3 -> 0.4 upgrade reconnect) rebuilds nativeKeysBySession
+  const newBaseline = m2.onRemote({
+    type: 'baseline',
+    value: { projections: { 's-2': { asOfSeq: 7, values: { sessionWorktree: wt } } } },
+  })
+  assert.deepEqual(newBaseline, [
+    { type: 'projection', sessionId: V('s-2'), key: 'sessionWorktree', value: wt, seq: 7, changes: [{ key: 'sessionWorktree', val: wt }] },
+    { type: 'projection', sessionId: V('s-2'), key: 'forgeWorktree', value: wt, seq: 7, changes: [{ key: 'forgeWorktree', val: wt }] },
+  ])
+  const deltaAfterUpgrade = m2.onRemote({
+    type: 'projection',
+    sessionId: 's-2',
+    key: 'sessionWorktree',
+    value: wtB,
+    seq: 8,
+  })
+  assert.deepEqual(deltaAfterUpgrade, [
+    { type: 'projection', sessionId: V('s-2'), key: 'sessionWorktree', value: wtB, seq: 8, changes: [{ key: 'sessionWorktree', val: wtB }] },
+    { type: 'projection', sessionId: V('s-2'), key: 'forgeWorktree', value: wtB, seq: 8, changes: [{ key: 'forgeWorktree', val: wtB }] },
+  ])
+
+  // Cross-server retarget clears native key tracking (seed both native keys first to prove clearing is non-vacuous)
+  m2.onRemote({
+    type: 'baseline',
+    value: { projections: { 's-2': { asOfSeq: 9, values: { sessionWorktree: wt, forgeWorktree: null } } } },
+  })
+  assert.equal(
+    m2.onRemote({ type: 'projection', sessionId: 's-2', key: 'sessionWorktree', value: wtB, seq: 10 }).length,
+    1,
+    'both native keys active before cross-server retarget',
+  )
+  m2.retarget({ serverId: 'deadbeef', serverName: 'Other' })
+  const afterCrossRetarget = m2.onRemote({
+    type: 'projection',
+    sessionId: 's-2',
+    key: 'sessionWorktree',
+    value: wt,
+    seq: 1,
+  })
+  assert.equal(afterCrossRetarget.length, 2)
+
+  // onRemoteGone clears native key tracking (seed both native keys first to prove clearing is non-vacuous)
+  m2.onRemote({
+    type: 'baseline',
+    value: { projections: { 's-2': { asOfSeq: 11, values: { sessionWorktree: wt, forgeWorktree: null } } } },
+  })
+  assert.equal(
+    m2.onRemote({ type: 'projection', sessionId: 's-2', key: 'sessionWorktree', value: wtB, seq: 12 }).length,
+    1,
+    'both native keys active before onRemoteGone',
+  )
+  m2.onRemoteGone()
+  const afterGone = m2.onRemote({
+    type: 'projection',
+    sessionId: 's-2',
+    key: 'sessionWorktree',
+    value: wt,
+    seq: 1,
+  })
+  assert.equal(afterGone.length, 2)
+})
+
 test('D23-5 createSessionStatusMerger(): holds until local baseline, virtualizes per server, re-baselines on shrink or removeServer', () => {
   const m = createSessionStatusMerger()
   const rec = (sessionId, completedTurn = 1, readTurn = 0, manualUnread = false) => ({
@@ -2037,4 +2193,584 @@ test('local replace frame merges active remote workspaces, archived, and pinned 
   assert.equal(ui.ids(), `${V('w-1')},${V('w-2')},ws-local`)
   assert.deepEqual(ui.model.archivedSessionIds, ['l-arch', V('s2')])
   assert.deepEqual(ui.model.pinnedSessionIds, ['l-pin', V('s3')])
+})
+
+test('workspace merger: cross-workspace migration in upsert and baseline drops old tombstones regardless of order', () => {
+  const { m, advance } = clockedMerger()
+  m.onLocal(LOCAL_BASELINE)
+  m.onRemote({
+    type: 'baseline',
+    value: {
+      items: [
+        remoteWorkspace('w-1', '远端一', ['s1', 's2', 's3']),
+        remoteWorkspace('w-2', '远端二', ['s4']),
+      ],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  m.setCurrentSession('session-l1')
+
+  // Close s3 then s1 (reverse order): tombstones must still follow sessionHome insertion order [s1, s3].
+  m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s1', 's2']) })
+  const afterSecondClose = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) })
+  assert.deepEqual(afterSecondClose[0].workspace.sessionIds, [V('s2'), V('s1'), V('s3')])
+  assert.equal(m.hasPendingHide, true)
+
+  // Hide both tombstones after grace, then revive s1 into w-2 (cross-workspace tombstone revival).
+  advance(2_001)
+  assert.deepEqual(m.setCurrentSession('session-l1'), [
+    { type: 'archived', archivedSessionIds: [V('s1'), V('s3')] },
+  ])
+  assert.equal(m.hasPendingHide, false)
+
+  const migrated = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-2', '远端二', ['s4', 's1']) })
+  assert.deepEqual(migrated, [
+    { type: 'upsert', workspace: { ...remoteWorkspace('w-2', '远端二', ['s4', 's1']), workspaceId: V('w-2'), title: `${NAME} · 远端二`, sessionIds: [V('s4'), V('s1')] } },
+    { type: 'archived', archivedSessionIds: [V('s3')] },
+  ])
+  // Refreshing w-1 no longer carries s1 as a tombstone, only s3.
+  const w1Refresh = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) })
+  assert.deepEqual(w1Refresh[0].workspace.sessionIds, [V('s2'), V('s3')])
+
+  // Single-baseline live migration where destination w-2 appears BEFORE source w-1:
+  // s2 moves from w-1 to w-2 and must not become a tombstone of w-1.
+  const baselineMigrated = m.onRemote({
+    type: 'baseline',
+    value: {
+      items: [
+        remoteWorkspace('w-2', '远端二', ['s4', 's1', 's2']),
+        remoteWorkspace('w-1', '远端一', []),
+      ],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  const w2Out = baselineMigrated.find((f) => f.type === 'upsert' && f.workspace.workspaceId === V('w-2'))
+  const w1Out = baselineMigrated.find((f) => f.type === 'upsert' && f.workspace.workspaceId === V('w-1'))
+  assert.deepEqual(w2Out.workspace.sessionIds, [V('s4'), V('s1'), V('s2')])
+  assert.deepEqual(w1Out.workspace.sessionIds, [V('s3')])
+  assert.equal(m.hasPendingHide, false)
+})
+
+test('workspace merger: disconnect hiding and reconnect recovery track hasPendingHide accurately after workspace remove', () => {
+  const { m, advance } = clockedMerger()
+  m.onLocal(LOCAL_BASELINE)
+  m.onRemote({
+    type: 'baseline',
+    value: {
+      items: [
+        remoteWorkspace('w-1', '远端一', ['s1', 's2']),
+        remoteWorkspace('w-2', '远端二', ['s3']),
+      ],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  m.setCurrentSession(V('s3'))
+
+  // Tombstone and hide s1, then remove w-1 so s1 is purged from hiddenSessions.
+  m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) })
+  advance(2_001)
+  m.setCurrentSession(V('s3'))
+  m.onRemote({ type: 'remove', workspaceId: 'w-1' })
+  assert.equal(m.hasPendingHide, false)
+
+  // Unpair while viewing s3: s3 stays visible so hasPendingHide must be true until navigating away.
+  m.setStatus('unpaired')
+  m.onStatusChanged()
+  assert.equal(m.hasPendingHide, true, 'active remote session s3 is still unhidden while unpaired')
+
+  // Navigating away hides s3 as well, clearing hasPendingHide (s1 was purged on w-1 remove).
+  const hidS3 = m.setCurrentSession('session-l1')
+  assert.deepEqual(hidS3, [{ type: 'archived', archivedSessionIds: [V('s3')] }])
+  assert.equal(m.hasPendingHide, false)
+
+  // Reconnecting reveals live s3 and leaves no zombie s1 archived.
+  m.setStatus('none')
+  const restored = m.onStatusChanged()
+  const archivedFrame = restored.find((f) => f.type === 'archived')
+  assert.deepEqual(archivedFrame, { type: 'archived', archivedSessionIds: [] })
+  assert.equal(m.hasPendingHide, false)
+})
+
+test('workspace merger: onRemote baseline batches multi-workspace removal into one onKnownSessions report', () => {
+  const { m, reports } = recordingMerger()
+  m.onLocal(LOCAL_BASELINE)
+  m.onRemote({
+    type: 'baseline',
+    value: {
+      items: [
+        remoteWorkspace('w-1', '远端一', ['s1', 's2']),
+        remoteWorkspace('w-2', '远端二', ['s3']),
+        remoteWorkspace('w-3', '远端三', ['s4', 's5']),
+      ],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  assert.deepEqual(reports, [['s1', 's2', 's3', 's4', 's5']])
+
+  // Tombstone s2 under w-1, then drop both w-1 and w-3 in one baseline while adding w-4.
+  m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s1']) })
+  const countBefore = reports.length
+  const out = m.onRemote({
+    type: 'baseline',
+    value: {
+      items: [
+        remoteWorkspace('w-2', '远端二', ['s3']),
+        remoteWorkspace('w-4', '远端四', ['s6']),
+      ],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  assert.equal(reports.length, countBefore + 1, 'baseline learning + multi-workspace forgetting emit a single inventory report')
+  assert.deepEqual(reports[reports.length - 1], ['s3', 's6'])
+  assert.deepEqual(
+    out.filter((f) => f.type === 'remove').map((f) => f.workspaceId),
+    [V('w-1'), V('w-3')],
+  )
+})
+
+test('workspace merger: onRemoteGone clears workspaces and tombstones', () => {
+  const { m, advance } = clockedMerger()
+  m.onLocal(LOCAL_BASELINE)
+  m.onRemote(REMOTE_BASELINE)
+  m.setCurrentSession('session-l1')
+  m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', ['s2']) }) // s1 tombstoned
+  assert.equal(m.hasPendingHide, true)
+
+  m.onRemoteGone()
+  assert.equal(m.hasPendingHide, false, 'no pending tombstones after remote gone')
+
+  // Re-attach under a new server id with the same raw workspace/session ids: no leftover tombstones or grace stamps.
+  m.retarget({ serverId: 'bbbb2222', serverName: '新机' })
+  const reborn = m.onRemote({
+    type: 'baseline',
+    value: {
+      items: [remoteWorkspace('w-1', '远端一', ['s2'])],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  assert.deepEqual(reborn[0].workspace.sessionIds, [toVirtual('bbbb2222', 's2')])
+  assert.equal(m.hasPendingHide, false)
+
+  // Closing s2 now triggers fresh tombstone tracking and grace hide.
+  m.setCurrentSession('session-l1')
+  const closed = m.onRemote({ type: 'upsert', workspace: remoteWorkspace('w-1', '远端一', []) })
+  assert.deepEqual(closed[0].workspace.sessionIds, [toVirtual('bbbb2222', 's2')])
+  assert.equal(m.hasPendingHide, true)
+  advance(2_001)
+  assert.deepEqual(m.setCurrentSession('session-l1'), [
+    { type: 'archived', archivedSessionIds: [toVirtual('bbbb2222', 's2')] },
+  ])
+  assert.equal(m.hasPendingHide, false)
+})
+
+
+test('workspace merger: successive remote baselines before local startup drop removed homes in one report', () => {
+  const { m, reports } = recordingMerger()
+  assert.deepEqual(m.onRemote(REMOTE_BASELINE), [])
+  assert.deepEqual(m.onRemote({ type: 'baseline', value: { items: [W1] } }), [])
+  assert.deepEqual(m.onRemote({ type: 'baseline', value: { items: [] } }), [])
+  assert.deepEqual(reports, [['s1', 's2', 's3'], ['s1', 's2'], []])
+})
+
+test('0.4.0-alpha.1 workspace merger: buffers environments before localSeen, aligns defaultEnvironmentId/environmentId epochs, handles replace/delete and offline/remount recovery', () => {
+  const removedWorkspaceEpochs = new Map()
+  const removedEnvironmentEpochs = new Map()
+  const m = createWorkspaceMerger({
+    serverId: SID,
+    serverName: NAME,
+    workspaceEpoch: 2,
+    removedWorkspaceEpochs,
+    removedEnvironmentEpochs,
+  })
+  const VEpoch = (epoch, id) => toVirtual(SID, `#${epoch}~${id}`)
+  const envView = (environmentId, paths, updatedAt = '2026-12-23T00:00:00.000Z') => ({
+    environmentId,
+    resources: paths.map((p) => ({ kind: 'dir', path: p })),
+    createdAt: '2026-12-23T00:00:00.000Z',
+    updatedAt,
+  })
+  const w1WithEnv = { ...W1, defaultEnvironmentId: 'env-1' }
+
+  // Remote baseline + incremental environment updates before localSeen are buffered silently
+  assert.deepEqual(
+    m.onRemote({
+      type: 'baseline',
+      value: {
+        items: [w1WithEnv],
+        environments: [envView('env-1', ['/srv/w1']), envView('env-stale', ['/srv/stale'])],
+        archivedSessionIds: [],
+        pinnedSessionIds: [],
+      },
+    }),
+    [],
+  )
+  assert.deepEqual(
+    m.onRemote({
+      type: 'environment',
+      environment: envView('env-1', ['/srv/w1-updated'], '2026-12-23T00:05:00.000Z'),
+    }),
+    [],
+  )
+  assert.deepEqual(m.onRemote({ type: 'environmentRemoved', environmentId: 'env-stale' }), [])
+
+  // Local baseline flushes merged environments (remote virtualized first, then local)
+  // and WorkspaceView.defaultEnvironmentId matches EnvironmentView.environmentId
+  const localEnv = envView('env-local', ['/local'])
+  const merged = m.onLocal({
+    type: 'baseline',
+    value: {
+      items: [{ ...LOCAL_WS, defaultEnvironmentId: 'env-local' }],
+      environments: [localEnv],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  assert.equal(merged[0].type, 'baseline')
+  assert.equal(merged[0].value.items[0].workspaceId, VEpoch(2, 'w-1'))
+  assert.equal(merged[0].value.items[0].defaultEnvironmentId, VEpoch(2, 'env-1'))
+  assert.deepEqual(merged[0].value.environments, [
+    envView(VEpoch(2, 'env-1'), ['/srv/w1-updated'], '2026-12-23T00:05:00.000Z'),
+    localEnv,
+  ])
+
+  // Incremental environment and replace/delete after localSeen
+  const envInc = m.onRemote({
+    type: 'environment',
+    environment: envView('env-1', ['/srv/w1-v2', '/srv/shared'], '2026-12-23T00:10:00.000Z'),
+  })
+  assert.deepEqual(envInc, [
+    {
+      type: 'environment',
+      environment: envView(VEpoch(2, 'env-1'), ['/srv/w1-v2', '/srv/shared'], '2026-12-23T00:10:00.000Z'),
+    },
+  ])
+
+  const env2Add = m.onRemote({
+    type: 'environment',
+    environment: envView('env-2', ['/srv/w2']),
+  })
+  assert.deepEqual(env2Add, [
+    { type: 'environment', environment: envView(VEpoch(2, 'env-2'), ['/srv/w2']) },
+  ])
+
+  // replace frame dropping env-2 emits environmentRemoved for env-2 and keeps env-1
+  const replaced = m.onRemote({
+    type: 'replace',
+    value: {
+      items: [w1WithEnv],
+      environments: [envView('env-1', ['/srv/w1-v3'], '2026-12-23T00:15:00.000Z')],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  assert.deepEqual(
+    replaced.filter((f) => f.type === 'environment'),
+    [{ type: 'environment', environment: envView(VEpoch(2, 'env-1'), ['/srv/w1-v3'], '2026-12-23T00:15:00.000Z') }],
+  )
+  assert.deepEqual(
+    replaced.filter((f) => f.type === 'environmentRemoved'),
+    [{ type: 'environmentRemoved', environmentId: VEpoch(2, 'env-2') }],
+  )
+  assert.equal(removedEnvironmentEpochs.get('env-2'), 3, 'removed environment bumps per-env epoch')
+
+  // Transient offline recovery: onRemoteDown emits nothing and reconnect updates in place
+  assert.deepEqual(m.onRemoteDown(), [])
+  const reconnected = m.onRemote({
+    type: 'baseline',
+    value: {
+      items: [w1WithEnv],
+      environments: [envView('env-1', ['/srv/w1-recovered'], '2026-12-23T00:20:00.000Z')],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  assert.deepEqual(
+    reconnected.filter((f) => f.type === 'environment'),
+    [{ type: 'environment', environment: envView(VEpoch(2, 'env-1'), ['/srv/w1-recovered'], '2026-12-23T00:20:00.000Z') }],
+  )
+  assert.deepEqual(reconnected.filter((f) => f.type === 'environmentRemoved'), [])
+
+  // onRemoteGone emits environmentRemoved for shown remote environments and bumps epoch for remount
+  const gone = m.onRemoteGone()
+  assert.deepEqual(
+    gone.filter((f) => f.type === 'remove'),
+    [{ type: 'remove', workspaceId: VEpoch(2, 'w-1') }],
+  )
+  assert.deepEqual(
+    gone.filter((f) => f.type === 'environmentRemoved'),
+    [{ type: 'environmentRemoved', environmentId: VEpoch(2, 'env-1') }],
+  )
+  assert.equal(removedEnvironmentEpochs.get('env-1'), 3)
+  assert.deepEqual(m.onRemoteGone(), [], 'onRemoteGone remains idempotent')
+
+  // Re-mounting after onRemoteGone uses bumped epoch (#3~) to bypass ClientWorkspaceModel.removedEnvironmentIds
+  const mRemount = createWorkspaceMerger({
+    serverId: SID,
+    serverName: NAME,
+    workspaceEpoch: 3,
+    removedWorkspaceEpochs,
+    removedEnvironmentEpochs,
+  })
+  mRemount.onLocal({
+    type: 'baseline',
+    value: { items: [LOCAL_WS], environments: [localEnv], archivedSessionIds: [], pinnedSessionIds: [] },
+  })
+  const remountOut = mRemount.onRemote({
+    type: 'baseline',
+    value: {
+      items: [w1WithEnv],
+      environments: [envView('env-1', ['/srv/w1-remounted'])],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  assert.equal(remountOut.find((f) => f.type === 'upsert').workspace.defaultEnvironmentId, VEpoch(3, 'env-1'))
+  assert.equal(remountOut.find((f) => f.type === 'environment').environment.environmentId, VEpoch(3, 'env-1'))
+})
+
+test('0.4.0-alpha.1 composeMergedWorkspaceFrames: isolates multi-host same-name environments and preserves 0.3 <-> 0.4 interop', () => {
+  const envView = (environmentId, path) => ({
+    environmentId,
+    resources: [{ kind: 'dir', path }],
+    createdAt: '2026-12-23T00:00:00.000Z',
+    updatedAt: '2026-12-23T00:00:00.000Z',
+  })
+  // Multi-host same-name environmentId ("env-default") across Local, Host A, and Host B
+  const mA = createWorkspaceMerger({ serverId: 'aaa11111', serverName: 'A' })
+  const mB = createWorkspaceMerger({ serverId: 'bbb22222', serverName: 'B', workspaceEpoch: 3 })
+  const localEnv = envView('env-default', '/local')
+  const localFrame = {
+    type: 'baseline',
+    value: {
+      items: [{ ...LOCAL_WS, defaultEnvironmentId: 'env-default' }],
+      environments: [localEnv],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  }
+  mA.onLocal(localFrame)
+  mB.onLocal(localFrame)
+  mA.onRemote({
+    type: 'baseline',
+    value: {
+      items: [{ ...remoteWorkspace('w-a', 'A工作区', []), defaultEnvironmentId: 'env-default' }],
+      environments: [envView('env-default', '/host-a/repo')],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  mB.onRemote({
+    type: 'baseline',
+    value: {
+      items: [{ ...remoteWorkspace('w-b', 'B工作区', []), defaultEnvironmentId: 'env-default' }],
+      environments: [envView('env-default', '/host-b/repo')],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+
+  const composed = composeMergedWorkspaceFrames(
+    { orderIds: ['ws-local'], archivedIds: [], pinnedIds: [] },
+    [mA.parts().remote, mB.parts().remote],
+  )
+  assert.deepEqual(composed.environments, [
+    envView(toVirtual('aaa11111', 'env-default'), '/host-a/repo'),
+    envView(toVirtual('bbb22222', '#3~env-default'), '/host-b/repo'),
+  ])
+  assert.equal(composed.workspaces[0].defaultEnvironmentId, toVirtual('aaa11111', 'env-default'))
+  assert.equal(composed.workspaces[1].defaultEnvironmentId, toVirtual('bbb22222', '#3~env-default'))
+
+  // 0.3.x <-> 0.4.0 interop:
+  // (a) Local 0.4.0 + Remote 0.3.x (no environments, no defaultEnvironmentId)
+  const mLegacyRemote = createWorkspaceMerger({ serverId: 'ccc33333', serverName: 'Legacy' })
+  mLegacyRemote.onRemote({
+    type: 'baseline',
+    value: { items: [remoteWorkspace('w-old', 'Old', [])], archivedSessionIds: [], pinnedSessionIds: [] },
+  })
+  const merged04Local = mLegacyRemote.onLocal(localFrame)
+  assert.deepEqual(merged04Local[0].value.environments, [localEnv])
+  assert.equal('defaultEnvironmentId' in merged04Local[0].value.items[0], false)
+
+  // (b) Local 0.3.x (no environments) + Remote 0.4.0 (with environments)
+  const mLegacyLocal = createWorkspaceMerger({ serverId: 'ddd44444', serverName: 'NewRemote' })
+  mLegacyLocal.onRemote({
+    type: 'baseline',
+    value: {
+      items: [{ ...remoteWorkspace('w-new', 'New', []), defaultEnvironmentId: 'env-new' }],
+      environments: [envView('env-new', '/new')],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  const merged03Local = mLegacyLocal.onLocal({
+    type: 'baseline',
+    value: { items: [LOCAL_WS], archivedSessionIds: [], pinnedSessionIds: [] },
+  })
+  assert.equal('environments' in merged03Local[0].value, false, '0.3.x local baseline omits environments')
+
+  // (c) Both 0.3.x (neither has environments) -> environments field stays omitted
+  const mBothLegacy = createWorkspaceMerger({ serverId: 'eee55555', serverName: 'OldRemote' })
+  mBothLegacy.onRemote({
+    type: 'baseline',
+    value: { items: [remoteWorkspace('w-old', 'Old', [])], archivedSessionIds: [], pinnedSessionIds: [] },
+  })
+  const mergedBothLegacy = mBothLegacy.onLocal({
+    type: 'baseline',
+    value: { items: [LOCAL_WS], archivedSessionIds: [], pinnedSessionIds: [] },
+  })
+  assert.equal('environments' in mergedBothLegacy[0].value, false)
+})
+
+test('0.4.0-alpha.1 WorkspaceMerger: 0.3.x local consumer never receives environment or environmentRemoved increments', () => {
+  const envView = (environmentId, path) => ({
+    environmentId,
+    resources: [{ kind: 'dir', path }],
+    createdAt: '2026-12-23T00:00:00.000Z',
+    updatedAt: '2026-12-23T00:00:00.000Z',
+  })
+  const assertNoEnvIncrements = (frames, label) => {
+    const forbidden = frames.filter((f) => f && (f.type === 'environment' || f.type === 'environmentRemoved'))
+    assert.deepEqual(forbidden, [], `${label}: must not emit environment or environmentRemoved increments to 0.3.x consumer`)
+  }
+  const local03Baseline = {
+    type: 'baseline',
+    value: { items: [LOCAL_WS], archivedSessionIds: [], pinnedSessionIds: [] },
+  }
+  const remote04Baseline = {
+    type: 'baseline',
+    value: {
+      items: [{ ...W1, defaultEnvironmentId: 'env-1' }],
+      environments: [envView('env-1', '/srv/w1')],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  }
+
+  // (1) Local-first startup order
+  const mLocalFirst = createWorkspaceMerger({ serverId: SID, serverName: NAME })
+  assertNoEnvIncrements(mLocalFirst.onLocal(local03Baseline), 'local-first local baseline')
+  assertNoEnvIncrements(mLocalFirst.onRemote(remote04Baseline), 'local-first remote baseline')
+  assert.deepEqual(mLocalFirst.onRemote({ type: 'environment', environment: envView('env-1', '/srv/w1-v2') }), [])
+  assert.deepEqual(mLocalFirst.onRemote({ type: 'environmentRemoved', environmentId: 'env-1' }), [])
+  assertNoEnvIncrements(
+    mLocalFirst.onRemote({
+      type: 'replace',
+      value: {
+        items: [{ ...W1, defaultEnvironmentId: 'env-2' }],
+        environments: [envView('env-2', '/srv/w2')],
+        archivedSessionIds: [],
+        pinnedSessionIds: [],
+      },
+    }),
+    'local-first remote replace',
+  )
+  mLocalFirst.onRemoteDown()
+  assertNoEnvIncrements(mLocalFirst.onRemote(remote04Baseline), 'local-first reconnect baseline')
+  assert.equal('environments' in mLocalFirst.parts().remote, false)
+  assertNoEnvIncrements(mLocalFirst.onRemoteGone(), 'local-first onRemoteGone')
+
+  // (2) Remote-first startup order + status transition from unpaired -> online
+  const mRemoteFirst = createWorkspaceMerger({ serverId: SID, serverName: NAME })
+  mRemoteFirst.setStatus('unpaired')
+  assert.deepEqual(mRemoteFirst.onRemote(remote04Baseline), [])
+  const merged = mRemoteFirst.onLocal(local03Baseline)
+  assertNoEnvIncrements(merged, 'remote-first local baseline')
+  assert.equal('environments' in merged[0].value, false)
+  mRemoteFirst.setStatus('none')
+  assertNoEnvIncrements(mRemoteFirst.onStatusChanged(), 'remote-first onStatusChanged')
+  assert.deepEqual(mRemoteFirst.onRemote({ type: 'environment', environment: envView('env-1', '/srv/w1-v2') }), [])
+  assert.deepEqual(mRemoteFirst.onRemote({ type: 'environmentRemoved', environmentId: 'env-1' }), [])
+  assertNoEnvIncrements(mRemoteFirst.onRemoteGone(), 'remote-first onRemoteGone')
+
+  // (3) 0.4.0 local consumer with empty environments: [] STILL receives environment frames
+  const mLocal04Empty = createWorkspaceMerger({ serverId: SID, serverName: NAME })
+  mLocal04Empty.onLocal({
+    type: 'baseline',
+    value: { items: [LOCAL_WS], environments: [], archivedSessionIds: [], pinnedSessionIds: [] },
+  })
+  const remoteOut = mLocal04Empty.onRemote(remote04Baseline)
+  assert.equal(remoteOut.filter((f) => f.type === 'environment').length, 1)
+  const removedOut = mLocal04Empty.onRemote({ type: 'environmentRemoved', environmentId: 'env-1' })
+  assert.deepEqual(removedOut, [{ type: 'environmentRemoved', environmentId: toVirtual(SID, 'env-1') }])
+})
+
+test('0.4.0-alpha.1 WorkspaceMerger: recreated default environment bumps virtual ID and synchronously upserts already-shown workspaces (single- and multi-peer)', () => {
+  const envView = (environmentId, path) => ({
+    environmentId,
+    resources: [{ kind: 'dir', path }],
+    createdAt: '2026-12-23T00:00:00.000Z',
+    updatedAt: '2026-12-23T00:00:00.000Z',
+  })
+  const local04Baseline = {
+    type: 'baseline',
+    value: { items: [LOCAL_WS], environments: [], archivedSessionIds: [], pinnedSessionIds: [] },
+  }
+
+  // Single-peer: two workspaces share defaultEnvironmentId 'env', a third references 'env-other'
+  const mA = createWorkspaceMerger({ serverId: 'aaa11111', serverName: 'HostA' })
+  mA.onLocal(local04Baseline)
+  const initA = mA.onRemote({
+    type: 'baseline',
+    value: {
+      items: [
+        { ...remoteWorkspace('w-1', 'One', []), defaultEnvironmentId: 'env' },
+        { ...remoteWorkspace('w-2', 'Two', []), defaultEnvironmentId: 'env' },
+        { ...remoteWorkspace('w-other', 'Other', []), defaultEnvironmentId: 'env-other' },
+      ],
+      environments: [envView('env', '/a/1'), envView('env-other', '/a/other')],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  assert.equal(
+    initA.find((f) => f.type === 'upsert' && f.workspace.workspaceId === toVirtual('aaa11111', 'w-1')).workspace.defaultEnvironmentId,
+    toVirtual('aaa11111', 'env'),
+  )
+
+  // In-place update without removal emits only the environment frame (no redundant workspace upsert)
+  const inPlace = mA.onRemote({ type: 'environment', environment: envView('env', '/a/1-updated') })
+  assert.deepEqual(inPlace.map((f) => f.type), ['environment'])
+  assert.equal(inPlace[0].environment.environmentId, toVirtual('aaa11111', 'env'))
+
+  // Remove 'env' and recreate it with no intervening workspace upsert
+  const removed = mA.onRemote({ type: 'environmentRemoved', environmentId: 'env' })
+  assert.deepEqual(removed, [{ type: 'environmentRemoved', environmentId: toVirtual('aaa11111', 'env') }])
+
+  const recreated = mA.onRemote({ type: 'environment', environment: envView('env', '/a/1-recreated') })
+  assert.deepEqual(recreated.map((f) => f.type), ['environment', 'upsert', 'upsert'])
+  assert.equal(recreated[0].environment.environmentId, toVirtual('aaa11111', '#1~env'))
+  assert.equal(recreated[1].workspace.workspaceId, toVirtual('aaa11111', 'w-1'))
+  assert.equal(recreated[1].workspace.defaultEnvironmentId, toVirtual('aaa11111', '#1~env'))
+  assert.equal(recreated[2].workspace.workspaceId, toVirtual('aaa11111', 'w-2'))
+  assert.equal(recreated[2].workspace.defaultEnvironmentId, toVirtual('aaa11111', '#1~env'))
+
+  // A second removal + recreation bumps again to #2~env and re-upserts both workspaces
+  mA.onRemote({ type: 'environmentRemoved', environmentId: 'env' })
+  const recreated2 = mA.onRemote({ type: 'environment', environment: envView('env', '/a/1-recreated-2') })
+  assert.deepEqual(recreated2.map((f) => f.type), ['environment', 'upsert', 'upsert'])
+  assert.equal(recreated2[0].environment.environmentId, toVirtual('aaa11111', '#2~env'))
+  assert.equal(recreated2[1].workspace.defaultEnvironmentId, toVirtual('aaa11111', '#2~env'))
+  assert.equal(recreated2[2].workspace.defaultEnvironmentId, toVirtual('aaa11111', '#2~env'))
+
+  // Multi-peer isolation: peer B has a same-name 'env' unaffected by peer A's epoch bumps
+  const mB = createWorkspaceMerger({ serverId: 'bbb22222', serverName: 'HostB' })
+  mB.onLocal(local04Baseline)
+  mB.onRemote({
+    type: 'baseline',
+    value: {
+      items: [{ ...remoteWorkspace('w-b', 'B', []), defaultEnvironmentId: 'env' }],
+      environments: [envView('env', '/b/1')],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  assert.equal(mB.parts().remote.workspaces[0].defaultEnvironmentId, toVirtual('bbb22222', 'env'))
+  assert.equal(mB.parts().remote.environments[0].environmentId, toVirtual('bbb22222', 'env'))
+  assert.equal(mA.parts().remote.workspaces[0].defaultEnvironmentId, toVirtual('aaa11111', '#2~env'))
 })

@@ -7,6 +7,7 @@ import { installRemoteWebSocketGuard } from '../remote-fetch.ts'
 import type { ClientAdapterRule, ClientAdapterUnbridgedNote } from '../remote-fetch.ts'
 import { REMOTE_SERVER_ATTRIBUTE } from '../../client-data/model-group-side.ts'
 import { isPwaGatewayContext, isViaGatewayContext } from '../pwa-install-guide.ts'
+import { mutationTouchesSelector } from './dom-observer-bus.ts'
 
 export const REMOTE_EXPORT_ITEM_ATTR = 'data-zen-remote-export-item'
 export const REMOTE_EXPORT_ICON_SELECTOR =
@@ -310,7 +311,18 @@ export function installRemoteSessionGuard(
       syncViaGatewayMenuItems(document)
     }
     sync()
-    const observer = new MutationObserver(sync)
+    // Keep this observer synchronous (outside rAF batching) so newly mounted
+    // context-menu export / via-gateway rows are hidden before first paint.
+    const observer = new MutationObserver((records) => {
+      if (
+        Array.isArray(records)
+        && records.length > 0
+        && !mutationTouchesSelector(records, '[data-context-menu], button[role="menuitem"]', { checkAncestors: true })
+      ) {
+        return
+      }
+      sync()
+    })
     observer.observe(document.body, {
       childList: true,
       subtree: true,

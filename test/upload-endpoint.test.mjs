@@ -5,6 +5,7 @@ import { mkdtemp, mkdir, readFile, readdir, rm, symlink } from 'node:fs/promises
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { createCleanupStack } from './helpers/cleanup.cjs'
 import { UPLOAD_DIR, compactUploadName, handleUpload, safeUploadName, sameOriginPost } from '../lib/index.js'
 import {
   UPLOAD_DIR as CLIENT_UPLOAD_DIR,
@@ -334,8 +335,9 @@ test('compactUploadName preserves short leaves and compacts long ASCII/CJK leave
 
 test('upload endpoint compacts long leaf names while preserving extensions and openUnique suffixes', async (t) => {
   const MAX_BYTES = 4096
+  const cleanup = createCleanupStack(t)
   const workspace = await mkdtemp(join(tmpdir(), 'mnav-compact-'))
-  t.after(() => rm(workspace, { recursive: true, force: true }))
+  cleanup.rmTempDir(workspace)
   const ctx = {
     sessions: { get: (id) => (id === 'session-live' ? { header: { cwd: workspace } } : undefined) },
     logger: { warn: () => {} },
@@ -344,7 +346,7 @@ test('upload endpoint compacts long leaf names while preserving extensions and o
     void handleUpload(ctx, MAX_BYTES, req, res)
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => server.close(resolve)))
+  cleanup.add(() => new Promise((resolve) => server.close(resolve)))
   const base = `http://127.0.0.1:${server.address().port}`
   async function post(name, body) {
     const query = new URLSearchParams({ session: 'session-live', name })
@@ -434,12 +436,11 @@ test('upload endpoint compacts long leaf names while preserving extensions and o
 
 test('upload endpoint integration: disk writes, caps, symlinks, and admission wall', async (t) => {
   const MAX_BYTES = 4096
+  const cleanup = createCleanupStack(t)
   const workspace = await mkdtemp(join(tmpdir(), 'mnav-upload-'))
   const outside = await mkdtemp(join(tmpdir(), 'mnav-outside-'))
-  t.after(async () => {
-    await rm(workspace, { recursive: true, force: true })
-    await rm(outside, { recursive: true, force: true })
-  })
+  cleanup.rmTempDir(workspace)
+  cleanup.rmTempDir(outside)
 
   let logged = 0
   let getSession = (id) => (id === 'session-live' ? { header: { cwd: workspace } } : undefined)
@@ -453,7 +454,7 @@ test('upload endpoint integration: disk writes, caps, symlinks, and admission wa
     void handleUpload(ctx, MAX_BYTES, req, res, admitHandler)
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => server.close(resolve)))
+  cleanup.add(() => new Promise((resolve) => server.close(resolve)))
   const base = `http://127.0.0.1:${server.address().port}`
 
   async function post(query, body, init = {}) {
@@ -522,17 +523,32 @@ test('upload endpoint integration: disk writes, caps, symlinks, and admission wa
   assert.equal(crossSite.status, 403)
   assert.equal(crossSite.body.error.code, 'origin-rejected')
 
-  const trapWorkspace = await mkdtemp(join(tmpdir(), 'mnav-trap-'))
-  t.after(() => rm(trapWorkspace, { recursive: true, force: true }))
-  await mkdir(join(outside, 'loot'), { recursive: true })
-  await symlink(join(outside, 'loot'), join(trapWorkspace, UPLOAD_DIR))
-  getSession = (id) => (id === 'session-trap' ? { header: { cwd: trapWorkspace } } : undefined)
-  const trapped = await post('?session=session-trap&name=a.txt', 'x')
-  assert.equal(trapped.status, 400)
-  assert.equal(trapped.body.error.code, 'path-escape')
-  assert.deepEqual(await readdir(join(outside, 'loot')), [])
+  assert.equal(logged, 6)
+  await t.test('upload refuses a directory link outside the workspace', async (t) => {
+    const trapWorkspace = await mkdtemp(join(tmpdir(), 'mnav-trap-'))
+    t.after(() => rm(trapWorkspace, { recursive: true, force: true }))
+    await mkdir(join(outside, 'loot'), { recursive: true })
+    try {
+      await symlink(
+        join(outside, 'loot'),
+        join(trapWorkspace, UPLOAD_DIR),
+        process.platform === 'win32' ? 'junction' : undefined,
+      )
+    } catch (err) {
+      if (process.platform === 'win32' && err?.code === 'EPERM') {
+        return t.skip('directory junctions are not permitted on this Windows host')
+      }
+      throw err
+    }
+    getSession = (id) => (id === 'session-trap' ? { header: { cwd: trapWorkspace } } : undefined)
+    const trapped = await post('?session=session-trap&name=a.txt', 'x')
+    assert.equal(trapped.status, 400)
+    assert.equal(trapped.body.error.code, 'path-escape')
+    assert.deepEqual(await readdir(join(outside, 'loot')), [])
+    assert.equal(logged, 7)
+  })
 
-  assert.equal(logged, 7)
+  const loggedBeforeAdmission = logged
   assert.deepEqual((await readdir(join(workspace, UPLOAD_DIR))).sort(), [
     '.gitignore', 'blob.bin', 'evil.txt', 'notes-1.txt', 'notes.txt',
   ])
@@ -558,7 +574,7 @@ test('upload endpoint integration: disk writes, caps, symlinks, and admission wa
   assert.deepEqual(await readdir(join(workspace, UPLOAD_DIR)), [
     '.gitignore', 'blob.bin', 'evil.txt', 'notes-1.txt', 'notes.txt',
   ])
-  assert.equal(logged, 7)
+  assert.equal(logged, loggedBeforeAdmission)
 
   currentAdmission = 'peer'
   const allowed = await post('?session=session-live&name=admitted.txt', 'through the wall')

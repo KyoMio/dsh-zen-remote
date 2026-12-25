@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import dgram from 'node:dgram';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 
 import { hashPassword } from '../../dist/master-key.js';
 
@@ -74,27 +74,87 @@ export function getTestTlsPair() {
   }
 }
 
-export async function reserveUdpPort() {
-  const sock = dgram.createSocket('udp4');
-  await new Promise((resolve, reject) => {
-    sock.once('error', reject);
-    sock.bind(0, '127.0.0.1', () => {
-      sock.removeAllListeners('error');
+function sleepWithAbort(ms, signal) {
+  if (!signal) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+  if (signal.aborted) {
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
       resolve();
-    });
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
   });
-  const port = sock.address().port;
-  await new Promise((resolve) => sock.close(() => resolve()));
-  return port;
 }
 
-export async function waitFor(predicate, label = 'condition', timeoutMs = 5000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 10));
+export async function waitFor(predicate, label = 'condition', timeoutMs = 5000, options = {}) {
+  const { signal, intervalMs = 10 } = options ?? {};
+  const deadline = performance.now() + timeoutMs;
+
+  const toAbortError = () => (
+    signal.reason instanceof Error
+      ? signal.reason
+      : new Error(String(signal.reason ?? `waitFor aborted: ${label}`))
+  );
+
+  const checkAborted = () => {
+    if (signal?.aborted) {
+      throw toAbortError();
+    }
+  };
+
+  const evaluatePredicate = () => {
+    checkAborted();
+    const predPromise = Promise.resolve().then(predicate);
+    if (!signal) {
+      return predPromise;
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        reject(toAbortError());
+      };
+      if (signal.aborted) {
+        onAbort();
+        predPromise.catch(() => {});
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+      predPromise.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          if (signal.aborted) {
+            reject(toAbortError());
+            return;
+          }
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          if (signal.aborted) {
+            reject(toAbortError());
+            return;
+          }
+          reject(err);
+        },
+      );
+    });
+  };
+
+  while (performance.now() < deadline) {
+    if (await evaluatePredicate()) return;
+    checkAborted();
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+    await sleepWithAbort(Math.min(intervalMs, remaining), signal);
   }
-  if (!(await predicate())) {
-    throw new Error(`waitFor timeout (${timeoutMs}ms): ${label}`);
-  }
+  if (await evaluatePredicate()) return;
+  checkAborted();
+  throw new Error(`waitFor timeout (${timeoutMs}ms): ${label}`);
 }

@@ -29,7 +29,6 @@ import {
   TENANT_HASH,
   getTestTlsPair,
   makeTmpDir,
-  reserveUdpPort,
 } from './helpers/fixtures.mjs';
 
 const DATA_ROOT = makeTmpDir('zr-full-server-data-');
@@ -54,7 +53,7 @@ function makeDataDir() {
 function makeConfig(overrides = {}) {
   return {
     port: 0,
-    udpAltPort: 0, // 默认关辅助口；UDP 用例自行覆盖为预留端口
+    udpAltPort: 0, // 默认关辅助口；UDP 用例通过 options.ephemeralUdpAltPort 交由内核分配
     publicUrl: undefined,
     dataDir: makeDataDir(),
     databaseUrl: undefined,
@@ -68,9 +67,8 @@ function makeConfig(overrides = {}) {
   };
 }
 
-async function startTestGateway(configOverrides = {}) {
-  const gw = await startGateway(makeConfig(configOverrides));
-  return gw;
+async function startTestGateway(configOverrides = {}, options = {}) {
+  return startGateway(makeConfig(configOverrides), options);
 }
 
 // ---------------------------------------------------------------- REST 客户端
@@ -540,11 +538,14 @@ describe('完整实例：API + WS + UDP 同进程协同', () => {
   });
 
   test('UDP 双端口探测应答，NAT 分类进拓扑', async () => {
-    const altPort = await reserveUdpPort();
-    const gw = await startTestGateway({ udpAltPort: altPort });
+    const gw = await startTestGateway({}, { ephemeralUdpAltPort: true });
     try {
-      assert.equal(gw.udpPorts.altPort, altPort);
+      assert.ok(
+        Number.isInteger(gw.udpPorts.altPort) && gw.udpPorts.altPort >= 1 && gw.udpPorts.altPort <= 65535,
+        `显式临时辅助口应返回有效内核分配端口，实际 ${gw.udpPorts.altPort}`,
+      );
       assert.notEqual(gw.udpPorts.primaryPort, 0);
+      assert.notEqual(gw.udpPorts.altPort, gw.udpPorts.primaryPort);
 
       const cookie = await login(gw.base, ADMIN_EMAIL, ADMIN_PASSWORD);
       const created = await api(gw.base, 'POST', '/api/v1/networks', { body: { name: 'net-udp', admissionMode: 'key', inviteMaxUses: 10 }, cookie });
@@ -565,7 +566,7 @@ describe('完整实例：API + WS + UDP 同进程协同', () => {
         assert.equal(reply1.reflexiveIp, '127.0.0.1');
         assert.equal(reply1.reflexivePort, localPort);
 
-        udpProbe(sock, gw.udpPorts.altPort, node, { networkId: net.id, nonce: 'aa02' });
+        udpProbe(sock, gw.udpPorts.altPort, node, { networkId: net.id, nonce: 'aa01' });
         const reply2 = await udpRecv(sock);
         assert.equal(reply2.serverPortRole, 'alt');
         assert.equal(reply2.reflexivePort, localPort);
@@ -647,11 +648,24 @@ describe('welcome 公布真实 UDP STUN 端口', () => {
     }
   });
 
-  test('自定义辅助端口：welcome.stun 携带主/辅两个实际绑定端口', async () => {
-    const altPort = await reserveUdpPort();
-    const gw = await startTestGateway({ udpAltPort: altPort });
+  test('指定正数辅助端口被占用时启动失败，不自动切换到临时端口', async (t) => {
+    const occupied = await udpSocket();
+    t.after(() => new Promise((resolve) => occupied.close(resolve)));
+    const udpAltPort = occupied.address().port;
+    await assert.rejects(async () => {
+      const gw = await startTestGateway({ udpAltPort });
+      await gw.close();
+    }, { code: 'EADDRINUSE' });
+  });
+
+  test('显式临时辅助端口：welcome.stun 携带主/辅两个实际绑定端口', async () => {
+    const gw = await startTestGateway({}, { ephemeralUdpAltPort: true });
     try {
-      assert.equal(gw.udpPorts.altPort, altPort);
+      const altPort = gw.udpPorts.altPort;
+      assert.ok(
+        Number.isInteger(altPort) && altPort >= 1 && altPort <= 65535,
+        `实际绑定辅助端口应为有效整数，收到 ${altPort}`,
+      );
 
       const cookie = await login(gw.base, ADMIN_EMAIL, ADMIN_PASSWORD);
       const created = await api(gw.base, 'POST', '/api/v1/networks', { body: { name: 'net-stun-alt', admissionMode: 'key', inviteMaxUses: 10 }, cookie });
@@ -767,8 +781,7 @@ describe('UDP 启动窗口：回调安全与端口就绪时序', () => {
 
 describe('无泄漏关停', () => {
   test('close() 后 HTTP 拒连、UDP 静默，重复 close 幂等', async () => {
-    const altPort = await reserveUdpPort();
-    const gw = await startTestGateway({ udpAltPort: altPort });
+    const gw = await startTestGateway({}, { ephemeralUdpAltPort: true });
 
     const alive = await fetch(gw.base + '/');
     assert.equal(alive.status, 200);
@@ -794,7 +807,7 @@ describe('无泄漏关停', () => {
   });
 
   test('close() 归还全部资源：store、hub、udp、server 逐层收尾不悬挂', async () => {
-    const gw = await startTestGateway({ udpAltPort: await reserveUdpPort() });
+    const gw = await startTestGateway({}, { ephemeralUdpAltPort: true });
     const startedAt = Date.now();
     await gw.close();
     const elapsed = Date.now() - startedAt;
@@ -982,6 +995,113 @@ describe('PC-19 第二片：停止接收后补末批与有界退出', () => {
     } finally {
       console.warn = origWarn;
       SqliteStore.prototype.flushMemberTelemetry = original;
+      if (gw !== undefined) await gw.close().catch(() => {});
+    }
+  });
+
+  test('wss.close() 存在前置延迟时末批遥测扣除已耗时间并在总预算内告警放行', async () => {
+    let holdForever = false;
+    const originalFlush = SqliteStore.prototype.flushMemberTelemetry;
+    const origWarn = console.warn;
+    const warnings = [];
+    console.warn = (...args) => warnings.push(args.map(String).join(' '));
+    SqliteStore.prototype.flushMemberTelemetry = async function (updates) {
+      if (holdForever && updates.length > 0) {
+        await new Promise(() => {});
+      }
+      return originalFlush.call(this, updates);
+    };
+    let gw;
+    try {
+      gw = await startGateway(makeConfig(), { closeBudgetMs: 450, abortStepBudgetMs: 180 });
+      await driveRelayTraffic(gw);
+      const origWssClose = gw.hub.wss.close.bind(gw.hub.wss);
+      gw.hub.wss.close = (cb) => {
+        setTimeout(() => origWssClose(cb), 140);
+      };
+      holdForever = true;
+      const startedAt = Date.now();
+      await gw.close();
+      const elapsed = Date.now() - startedAt;
+      assert.ok(elapsed < 2000, `扣除 wss.close() 延迟后仍须在总预算内完成（耗时 ${elapsed}ms）`);
+      assert.ok(
+        warnings.some((line) => /final telemetry flush incomplete/i.test(line) && /unconfirmed/i.test(line)),
+        `扣除延迟后超时必须打印包含未确认信息的 warning，实际：${JSON.stringify(warnings)}`,
+      );
+      await assert.rejects(() => fetch(gw.base + '/'), undefined, '关停后资源停净：HTTP 拒连');
+    } finally {
+      console.warn = origWarn;
+      SqliteStore.prototype.flushMemberTelemetry = originalFlush;
+      if (gw !== undefined) await gw.close().catch(() => {});
+    }
+  });
+
+  test('wss.close() 耗尽遥测截止时间时直接记录未确认告警并跳过等待放行后续关停', async () => {
+    let flushCallsDuringClose = 0;
+    let trackFlush = false;
+    const originalFlush = SqliteStore.prototype.flushMemberTelemetry;
+    const origWarn = console.warn;
+    const warnings = [];
+    console.warn = (...args) => warnings.push(args.map(String).join(' '));
+    SqliteStore.prototype.flushMemberTelemetry = async function (updates) {
+      if (trackFlush && updates.length > 0) {
+        flushCallsDuringClose += 1;
+        await new Promise(() => {});
+      }
+      return originalFlush.call(this, updates);
+    };
+    let gw;
+    try {
+      gw = await startGateway(makeConfig(), { closeBudgetMs: 650, abortStepBudgetMs: 180 });
+      await driveRelayTraffic(gw);
+      const origWssClose = gw.hub.wss.close.bind(gw.hub.wss);
+      gw.hub.wss.close = (cb) => {
+        // 超过 325ms 遥测上限，同时留足约 300ms 尾段预算给 HTTP 与 store 关停
+        setTimeout(() => origWssClose(cb), 350);
+      };
+      trackFlush = true;
+      const startedAt = Date.now();
+      await gw.close();
+      const elapsed = Date.now() - startedAt;
+      assert.ok(elapsed < 2000, `耗尽遥测截止时间时须立即放行并在总预算内完成（耗时 ${elapsed}ms）`);
+      assert.equal(flushCallsDuringClose, 0, '遥测剩余预算 <= 0 时不得再发起阻塞刷盘');
+      assert.ok(
+        warnings.some(
+          (line) =>
+            /final telemetry flush incomplete/i.test(line) &&
+            /exhausted before final flush/i.test(line) &&
+            /unconfirmed:\s*[1-9]\d*\s*bytes across\s*[1-9]\d*\s*members/i.test(line),
+        ),
+        `剩余预算耗尽必须记录包含未确认字节与成员数的 warning，实际：${JSON.stringify(warnings)}`,
+      );
+      await assert.rejects(() => fetch(gw.base + '/'), undefined, '关停后资源停净：HTTP 拒连');
+    } finally {
+      console.warn = origWarn;
+      SqliteStore.prototype.flushMemberTelemetry = originalFlush;
+      if (gw !== undefined) await gw.close().catch(() => {});
+    }
+  });
+
+  test('空闲 hub 关停且遥测预算耗尽时静默返回不打告警日志', async () => {
+    const origWarn = console.warn;
+    const warnings = [];
+    console.warn = (...args) => warnings.push(args.map(String).join(' '));
+    let gw;
+    try {
+      gw = await startGateway(makeConfig(), { closeBudgetMs: 650, abortStepBudgetMs: 180 });
+      const origWssClose = gw.hub.wss.close.bind(gw.hub.wss);
+      gw.hub.wss.close = (cb) => {
+        setTimeout(() => origWssClose(cb), 350);
+      };
+      await gw.close();
+      assert.equal(
+        warnings.filter((line) => /final telemetry flush incomplete/i.test(line)).length,
+        0,
+        `无待刷遥测且无在途 flush 时不应输出未完成刷盘告警，实际：${JSON.stringify(warnings)}`,
+      );
+      await assert.rejects(() => fetch(gw.base + '/'), undefined, '关停后资源停净：HTTP 拒连');
+    } finally {
+      console.warn = origWarn;
       if (gw !== undefined) await gw.close().catch(() => {});
     }
   });

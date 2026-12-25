@@ -79,12 +79,14 @@ interface RelayMethod {
 const RELAY_METHODS: Record<string, RelayMethod> = {
   'session/follow': { fields: ['request.address'], stream: true },
   'session/page': { fields: ['request.address'] },
+  'session/events': { fields: ['request.address'] },
   'session/projections': { fields: ['request.sessionId'] },
   'session/prompt': { fields: ['request.sessionId'] },
   'session/cancel': { fields: ['request.sessionId'] },
   'session/rename': { fields: ['request.sessionId'] },
   'session/selectModel': { fields: ['request.sessionId'] },
   'session/updateQueue': { fields: ['request.sessionId'] },
+  'session/resumeQueue': { fields: ['request.sessionId'] },
   'session/attachment': { fields: ['request.sessionId'] },
   // session/* — creation and forking (T31): the route validates the workspace
   // / source session and auto-shares the NEW session from the result
@@ -127,6 +129,7 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'commands/execute': { fields: ['agentId'] },
   'agentPresets/select': { fields: ['agentId'] },
   'agentPresets/composed': { fields: ['agentId'] },
+  'agentPresets/label': { fields: ['agentId'] },
   // The @ resolver's answer lists EVERY server session with title, cwd and a
   // ready-made mention — it travels only through the row filter that drops
   // inaccessible sessions (relay-server.ts), like session/list.
@@ -276,6 +279,17 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   'forgePanel/merge': { fields: ['sessionId'] },
   'forgePanel/setAutoMerge': { fields: ['sessionId'] },
   'forgePanel/changeRequestStates': { fields: [], stream: true, streamFilter: 'forge-states' },
+  // DSH 0.4.0 split worktree UI controls out of forgePanel into worktreeUi.
+  'worktreeUi/follow': { fields: ['sessionId'], stream: true },
+  'worktreeUi/revisit': { fields: ['sessionId'] },
+  'worktreeUi/worktreeCleanup': { fields: ['sessionId'] },
+  'worktreeUi/worktreeBases': { fields: ['sessionId'] },
+  'worktreeUi/requestWorktree': { fields: ['sessionId'] },
+  'worktreeUi/cancelWorktree': { fields: ['sessionId'] },
+  'worktreeUi/stopCreation': { fields: ['sessionId'] },
+  'worktreeUi/retryWorktree': { fields: ['sessionId'] },
+  'worktreeUi/restoreWorktree': { fields: ['sessionId'] },
+  'worktreeUi/continueInProject': { fields: ['sessionId'] },
   'sessionStatus/mark': { fields: ['sessionId'] },
   'sessionStatus/follow': { fields: [], stream: true, streamFilter: 'session-status' },
   // Remote execution environments (DSH 0.2.3-alpha.4+): `state`, `setSelection`,

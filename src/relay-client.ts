@@ -61,10 +61,17 @@ import {
 import type { ServerPluginEntry } from './plugin-bridge.js'
 import { IF_VERSION_HEADER, PreviewCache, canonicalJson } from './preview-cache.js'
 import { isPlainObject as isRecord } from './plain-object.js'
+import { NdjsonLineAccumulator } from './relay-client/stream-parser.js'
 
 const RELAY_PROTOCOL = 1
 
 const HANDSHAKE_PATH = '/_dsh/zen-remote/relay/v1/handshake'
+const FS_LIST_PATH = '/_dsh/zen-remote/relay/v1/fs/list'
+const FS_MKDIR_PATH = '/_dsh/zen-remote/relay/v1/fs/mkdir'
+const WORKSPACES_CREATE_PATH = '/_dsh/zen-remote/relay/v1/workspaces/create'
+const WORKSPACES_CHECK_RESOURCES_PATH = '/_dsh/zen-remote/relay/v1/workspaces/check-resources'
+const WORKSPACES_EDIT_PATH = '/_dsh/zen-remote/relay/v1/workspaces/edit'
+const WORKSPACES_DELETE_PATH = '/_dsh/zen-remote/relay/v1/workspaces/delete'
 const INVOKE_PATH = '/_dsh/zen-remote/relay/v1/invoke'
 const STREAM_PATH = '/_dsh/zen-remote/relay/v1/stream'
 const SESSION_SNAPSHOT_PATH = '/_dsh/zen-remote/relay/v1/session-snapshot'
@@ -242,6 +249,22 @@ export interface RelayHandshake {
    * vocabulary only", never as "no capabilities at all".
    */
   capabilities?: readonly string[]
+  /** The host OS platform (`process.platform`), omitted when workspace
+   * management is disabled or the relay predates this field. */
+  hostPlatform?: string
+  /** The host user's home directory, omitted when workspace management is
+   * disabled or the relay predates this field. */
+  hostHome?: string
+}
+
+export interface RelayJsonResult {
+  status: number
+  body: Record<string, unknown>
+}
+
+export interface RelayDirResourceInput {
+  readonly kind: 'dir'
+  readonly path: string
 }
 
 /**
@@ -463,6 +486,12 @@ export interface RelayClient {
   pluginTunnelSend(tunnel: string, seq: number, bytes: Uint8Array, signal?: AbortSignal): Promise<void>
   /** Idempotent teardown (PB-10). */
   pluginTunnelClose(tunnel: string, signal?: AbortSignal): Promise<void>
+  fsList(body: { path?: string; includeHidden?: boolean }, signal?: AbortSignal): Promise<RelayJsonResult>
+  fsMkdir(body: { path: string; name: string }, signal?: AbortSignal): Promise<RelayJsonResult>
+  workspaceCreate(body: { path: string; title?: string }, signal?: AbortSignal): Promise<RelayJsonResult>
+  workspaceCheckResources(body: { workspaceId: string; resources: readonly RelayDirResourceInput[] }, signal?: AbortSignal): Promise<RelayJsonResult>
+  workspaceEdit(body: { workspaceId: string; title?: string; resources?: readonly RelayDirResourceInput[] }, signal?: AbortSignal): Promise<RelayJsonResult>
+  workspaceDelete(body: { workspaceId: string }, signal?: AbortSignal): Promise<RelayJsonResult>
 }
 
 /** The inputs of one {@link RelayClient.pluginRequest} round-trip (PB-4) —
@@ -819,6 +848,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
   let nextRetryAt: number | null = null
   let lastError: string | undefined
   let stopped = false
+  let connectionGeneration = 0
   const initialCredentials = currentCredentials()
   let credentialsDigest =
     initialCredentials === undefined ? undefined : relayCredentialsDigest(initialCredentials.url, initialCredentials.token)
@@ -841,7 +871,11 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
 
   function setState(next: RelayState): void {
     if (state === next) return
+    const wasOnline = state === 'online'
     state = next
+    if (next === 'online' || wasOnline) {
+      connectionGeneration += 1
+    }
     // The reconnect hooks ride the transitions (T43): landing offline arms
     // the next wait; online resets the ladder; the three user-action states
     // never reconnect and drop any pending wait; an attempt start leaves the
@@ -1192,15 +1226,42 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
       const incoming = payload.plugins as Record<string, ServerPluginEntry>
       if (canonicalJson(incoming) !== canonicalJson(previous.plugins ?? {})) plugins = incoming
     }
+    const hasCapsArray = Array.isArray(payload.capabilities)
+    let capabilities = previous.capabilities
+    if (hasCapsArray) {
+      const incomingCaps = (payload.capabilities as unknown[]).filter((item): item is string => typeof item === 'string')
+      if (previous.capabilities === undefined || canonicalJson(incomingCaps) !== canonicalJson(previous.capabilities)) {
+        capabilities = incomingCaps
+      }
+    }
+    const incomingHostPlatform = infoString(payload.hostPlatform)
+    const nextHostPlatform = incomingHostPlatform !== undefined
+      ? incomingHostPlatform
+      : hasCapsArray
+        ? undefined
+        : previous.hostPlatform
+    const incomingHostHome = infoString(payload.hostHome)
+    const nextHostHome = incomingHostHome !== undefined
+      ? incomingHostHome
+      : hasCapsArray
+        ? undefined
+        : previous.hostHome
     let changed = previous.serverName !== serverName
     if (deviceName !== undefined && deviceName !== previous.deviceName) changed = true
     if (plugins !== previous.plugins) changed = true
+    if (capabilities !== previous.capabilities) changed = true
+    if (nextHostPlatform !== previous.hostPlatform) changed = true
+    if (nextHostHome !== previous.hostHome) changed = true
     if (!changed) return
+    const { hostPlatform: _prevHostPlatform, hostHome: _prevHostHome, ...basePrevious } = previous
     handshakeInfo = {
-      ...previous,
+      ...basePrevious,
       serverName,
       ...(deviceName !== undefined ? { deviceName } : {}),
       ...(plugins !== previous.plugins ? { plugins } : {}),
+      ...(capabilities !== undefined ? { capabilities } : {}),
+      ...(nextHostPlatform !== undefined ? { hostPlatform: nextHostPlatform } : {}),
+      ...(nextHostHome !== undefined ? { hostHome: nextHostHome } : {}),
     }
     notify()
   }
@@ -1293,7 +1354,7 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
    * and the server's internal secret disagrees — a server-side fault, and
    * unpairing a valid device would be the wrong lesson.
    */
-  function failureOf(status: number, payload: unknown): RelayError {
+  function failureOf(status: number, payload: unknown, mutateState = true): RelayError {
     const body = isRecord(payload) ? payload : {}
     const error = isRecord(body.error) ? body.error : {}
     const code = typeof error.code === 'string' && error.code !== '' ? error.code : undefined
@@ -1301,14 +1362,14 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     const reason = typeof body.reason === 'string' ? body.reason : undefined
     if (status === 401) {
       if (reason === 'unpaired') {
-        setState('revoked')
+        if (mutateState) setState('revoked')
         return new RelayError('revoked', 'the pairing token was rejected by the server gateway', 401)
       }
       if (code === 'relay-unauthorized') return new RelayError('relay-unauthorized', message, 401)
     }
     if (status === 403) {
       if (reason === 'relay-only') {
-        setState('incompatible')
+        if (mutateState) setState('incompatible')
         return new RelayError('incompatible', 'the server refused the relay prefix — it is not running the 2.0.0 relay', 403)
       }
       if (code === 'not-shared' || code === 'no-session' || code === 'forbidden-method') {
@@ -1320,8 +1381,10 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     // reverse proxy answers when the gateway behind it is down (nginx: an
     // HTML 502). That IS the offline case, and the e2e contract expects it.
     if (status === 502 || status === 503 || status === 504) {
-      noteFailure('offline')
-      setState('offline')
+      if (mutateState) {
+        noteFailure('offline')
+        setState('offline')
+      }
       return new RelayError('offline', `the relay chain answered ${status} — the gateway is unreachable`, status)
     }
     return new RelayError(`http-${status}`, `unexpected relay response with status ${status}`, status)
@@ -1551,6 +1614,8 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         ...(Array.isArray(payload.capabilities)
           ? { capabilities: payload.capabilities.filter((item): item is string => typeof item === 'string') }
           : {}),
+        ...(infoString(payload.hostPlatform) !== undefined ? { hostPlatform: infoString(payload.hostPlatform) } : {}),
+        ...(infoString(payload.hostHome) !== undefined ? { hostHome: infoString(payload.hostHome) } : {}),
       }
       // Interface compatibility (T42): compare the handshake's group map
       // against this side's own, right here where both are fresh. A compute
@@ -1826,6 +1891,91 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         return { ok: false, reason: 'unsupported' }
       }
       throw error
+    }
+  }
+
+  async function postRelayJson(pathName: string, body: unknown, signal?: AbortSignal): Promise<RelayJsonResult> {
+    if (stopped || state !== 'online') {
+      throw new RelayError('offline', 'the relay client is not online')
+    }
+    const creds = currentCredentials()
+    if (creds === undefined) {
+      throw new RelayError('offline', 'the relay client is not online')
+    }
+    if (signal?.aborted) throw abortedError()
+    const digestAtStart = credentialsDigest
+    const genAtStart = connectionGeneration
+    const isCurrentConnection = (): boolean =>
+      !stopped && state === 'online' && credentialsDigest === digestAtStart && connectionGeneration === genAtStart
+    const timeoutMs = requestTimeoutMs + peerRecoveryMarginMs
+    const controller = new AbortController()
+    const onExternalAbort = (): void => {
+      controller.abort()
+    }
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+    if (typeof timer.unref === 'function') timer.unref()
+    if (signal !== undefined) {
+      signal.addEventListener('abort', onExternalAbort)
+    }
+    try {
+      let response: Response
+      try {
+        response = await fetchImpl(`${creds.url}${pathName}`, {
+          ...requestInit(creds.token, JSON.stringify(body)),
+          signal: controller.signal,
+        })
+      } catch (error) {
+        if (signal?.aborted) throw abortedError()
+        if (timedOut) {
+          if (isCurrentConnection()) noteFailure('timeout')
+          throw new RelayError('timeout', `no response within ${timeoutMs} ms`)
+        }
+        if (isCurrentConnection()) {
+          noteFailure('offline')
+          setState('offline')
+        }
+        throw new RelayError('offline', messageOf(error))
+      }
+      let payload: unknown
+      try {
+        payload = await readPayload(response, undefined, controller.signal)
+      } catch (error) {
+        if (signal?.aborted) throw abortedError()
+        if (timedOut) {
+          if (isCurrentConnection()) noteFailure('timeout')
+          throw new RelayError('timeout', `no response within ${timeoutMs} ms`)
+        }
+        if (error instanceof RelayError) throw error
+        if (isCurrentConnection()) {
+          noteFailure('offline')
+          setState('offline')
+        }
+        throw new RelayError('offline', messageOf(error))
+      }
+      const parsed = isRecord(payload) ? payload : {}
+      const errorObj = isRecord(parsed.error) ? parsed.error : {}
+      const errCode = typeof errorObj.code === 'string' ? errorObj.code : undefined
+      const bodyReason = typeof parsed.reason === 'string' ? parsed.reason : undefined
+      if (
+        (response.status === 401 && (bodyReason === 'unpaired' || errCode === 'relay-unauthorized')) ||
+        (response.status === 403 && bodyReason === 'relay-only')
+      ) {
+        throw failureOf(response.status, payload, isCurrentConnection())
+      }
+      if (isRecord(payload) && typeof payload.ok === 'boolean') {
+        if (response.status >= 200 && response.status < 300 && payload.ok === true && isCurrentConnection()) {
+          lastError = undefined
+        }
+        return { status: response.status, body: payload }
+      }
+      throw failureOf(response.status, payload, isCurrentConnection())
+    } finally {
+      clearTimeout(timer)
+      if (signal !== undefined) signal.removeEventListener('abort', onExternalAbort)
     }
   }
 
@@ -2509,72 +2659,24 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
         })()
       }
       const decoder = new TextDecoder('utf-8')
-      let pendingChunks: Uint8Array[] = []
-      let pendingBytes = 0
+      const accumulator = new NdjsonLineAccumulator(
+        MAX_STREAM_LINE_BYTES,
+        (limit) => new RelayError('line-too-large', `relay stream line exceeded ${limit} bytes`),
+      )
       reader = response.body.getReader()
       while (true) {
         const { done, value } = await reader.read()
         armIdle()
         if (done) break
         if (value.byteLength === 0) continue
-        let pos = 0
-        while (pos < value.byteLength) {
-          const nl = value.indexOf(0x0a, pos)
-          if (nl === -1) {
-            const tailLen = value.byteLength - pos
-            if (pendingBytes + tailLen > MAX_STREAM_LINE_BYTES) {
-              throw new RelayError('line-too-large', `relay stream line exceeded ${MAX_STREAM_LINE_BYTES} bytes`)
-            }
-            // Copy tail into an independent short buffer so V8 does not pin a multi-MB parent ArrayBuffer.
-            pendingChunks.push(value.slice(pos))
-            pendingBytes += tailLen
-            break
-          }
-          const segLen = nl - pos
-          if (pendingBytes + segLen > MAX_STREAM_LINE_BYTES) {
-            throw new RelayError('line-too-large', `relay stream line exceeded ${MAX_STREAM_LINE_BYTES} bytes`)
-          }
-          let lineBytes: Uint8Array
-          if (pendingChunks.length === 0) {
-            const end = segLen > 0 && value[nl - 1] === 0x0d ? nl - 1 : nl
-            lineBytes = value.subarray(pos, end)
-          } else {
-            const total = pendingBytes + segLen
-            const combined = new Uint8Array(total)
-            let offset = 0
-            for (const chunk of pendingChunks) {
-              combined.set(chunk, offset)
-              offset += chunk.byteLength
-            }
-            if (segLen > 0) combined.set(value.subarray(pos, nl), offset)
-            pendingChunks = []
-            pendingBytes = 0
-            const end = total > 0 && combined[total - 1] === 0x0d ? total - 1 : total
-            lineBytes = end === total ? combined : combined.subarray(0, end)
-          }
-          pos = nl + 1
+        for (const lineBytes of accumulator.pushChunk(value)) {
           const line = decoder.decode(lineBytes)
           const verdict = await parseStreamLine(line, decoder)
           if (yield* emitVerdict(verdict, true)) return
         }
       }
-      if (pendingBytes > 0) {
-        let tailBytes: Uint8Array
-        if (pendingChunks.length === 1) {
-          tailBytes = pendingChunks[0]!
-        } else {
-          tailBytes = new Uint8Array(pendingBytes)
-          let offset = 0
-          for (const chunk of pendingChunks) {
-            tailBytes.set(chunk, offset)
-            offset += chunk.byteLength
-          }
-        }
-        pendingChunks = []
-        pendingBytes = 0
-        if (tailBytes.byteLength > 0 && tailBytes[tailBytes.byteLength - 1] === 0x0d) {
-          tailBytes = tailBytes.subarray(0, tailBytes.byteLength - 1)
-        }
+      const tailBytes = accumulator.flushTail()
+      if (tailBytes !== undefined) {
         const tailLine = decoder.decode(tailBytes)
         if (tailLine.trim() !== '') {
           const verdict = await parseStreamLine(tailLine, decoder)
@@ -2659,5 +2761,11 @@ export function createRelayClient(options: CreateRelayClientOptions): RelayClien
     pluginTunnelOpen,
     pluginTunnelSend,
     pluginTunnelClose,
+    fsList: (body, signal) => postRelayJson(FS_LIST_PATH, body, signal),
+    fsMkdir: (body, signal) => postRelayJson(FS_MKDIR_PATH, body, signal),
+    workspaceCreate: (body, signal) => postRelayJson(WORKSPACES_CREATE_PATH, body, signal),
+    workspaceCheckResources: (body, signal) => postRelayJson(WORKSPACES_CHECK_RESOURCES_PATH, body, signal),
+    workspaceEdit: (body, signal) => postRelayJson(WORKSPACES_EDIT_PATH, body, signal),
+    workspaceDelete: (body, signal) => postRelayJson(WORKSPACES_DELETE_PATH, body, signal),
   }
 }

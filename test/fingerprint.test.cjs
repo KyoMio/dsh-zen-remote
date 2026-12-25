@@ -194,7 +194,7 @@ test('computeFingerprints: anchors fall through when a root lacks the package', 
   )
 })
 
-test('defaultAnchors: a symlinked process entry resolves through to the real closure behind it (T23b2-fix3)', async () => {
+test('defaultAnchors: a symlinked process entry resolves through to the real closure behind it (T23b2-fix3)', async (t) => {
   // The npm global CLI shape: `…/bin/dsh` is a SYMLINK into the real install
   // (whose node_modules sits beside the target). Without the realpath the
   // host anchor would be the bin directory — its upward node_modules walk
@@ -207,7 +207,15 @@ test('defaultAnchors: a symlinked process entry resolves through to the real clo
   const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-zen-remote-fp-bin-'))
   process.on('exit', () => { try { fs.rmSync(bin, { recursive: true, force: true }) } catch {} })
   const link = path.join(bin, 'dsh')
-  fs.symlinkSync(path.join(real.root, 'entry.js'), link)
+  try {
+    fs.symlinkSync(path.join(real.root, 'entry.js'), link)
+  } catch (err) {
+    if (process.platform === 'win32' && err?.code === 'EPERM') {
+      t.skip('file symlinks are not permitted on this Windows host')
+      return
+    }
+    throw err
+  }
   const originalEntry = process.argv[1]
   process.argv[1] = link
   try {
@@ -354,8 +362,10 @@ test('computeFingerprints: the dev closure pins the canonicalized session hash',
     '0.3.0-rc.1': 'r:47f66b2f491b',
     // 0.3.0-rc.4: canonicalized session remote surface unchanged from rc.1 (still 21 endpoints).
     '0.3.0-rc.4': 'r:47f66b2f491b',
+    // 0.3.0-rc.5: canonicalized session remote surface unchanged from rc.4 (still 21 endpoints).
+    '0.3.0-rc.5': 'r:47f66b2f491b',
   }
-  const ENDPOINTS = { '0.2.2-alpha.2': 27, '0.2.2-alpha.3': 27, '0.2.2-rc.1': 27, '0.2.2-rc.2': 27, '0.2.2-rc.3': 27, '0.2.2-rc.4': 27, '0.2.2-rc.5': 27, '0.2.3-alpha.4': 21, '0.3.0-alpha.1': 21, '0.3.0-rc.1': 21, '0.3.0-rc.4': 21 }
+  const ENDPOINTS = { '0.2.2-alpha.2': 27, '0.2.2-alpha.3': 27, '0.2.2-rc.1': 27, '0.2.2-rc.2': 27, '0.2.2-rc.3': 27, '0.2.2-rc.4': 27, '0.2.2-rc.5': 27, '0.2.3-alpha.4': 21, '0.3.0-alpha.1': 21, '0.3.0-rc.1': 21, '0.3.0-rc.4': 21, '0.3.0-rc.5': 21 }
   const { version } = require('../node_modules/@deepseek-ai/dsh-api-session-controller/package.json')
   assert.ok(PINS[version], `no session pin for dsh-api-session-controller ${version}: diff its typert.remote-client.js against the last pinned version, then record the new hash`)
   const remote = await import('../node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.remote-client.js')

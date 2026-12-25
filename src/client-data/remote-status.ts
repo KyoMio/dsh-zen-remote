@@ -59,6 +59,9 @@ export interface RemoteServerStatusView {
   versionMismatch: boolean
   serverName: string
   bridgedPlugins: readonly string[]
+  capabilities?: readonly string[]
+  hostPlatform?: string
+  hostHome?: string
 }
 
 export interface RemoteStatusView {
@@ -71,6 +74,11 @@ export interface RemoteStatusView {
    * nothing is ever considered bridged on a shape the parse does not
    * trust. */
   bridgedPlugins: readonly string[]
+  capabilities?: readonly string[]
+  hostPlatform?: string
+  hostHome?: string
+  /** Whether the local host currently allows remote/PWA workspace management. */
+  workspaceManage?: boolean
   /** Per-server views keyed by the handshake serverId (MS-6). A legacy body
    * without the field parses to the empty dict — the parts then fall back to
    * the top-level mirror. */
@@ -88,6 +96,7 @@ export interface RemoteStatusView {
 export interface RemoteStatusSnapshot {
   ready: boolean
   view: RemoteStatusView | undefined
+  readonly stale?: boolean
 }
 
 /** The tolerant per-entry parse the top level and the `servers` dict share:
@@ -95,6 +104,11 @@ export interface RemoteStatusSnapshot {
  * default — never a throw into the polling loop. */
 function parseServerStatusEntry(value: unknown): RemoteServerStatusView {
   const record = value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+  const capabilities = Array.isArray(record.capabilities)
+    ? record.capabilities.filter((item): item is string => typeof item === 'string' && item !== '')
+    : undefined
+  const hostPlatform = typeof record.hostPlatform === 'string' && record.hostPlatform !== '' ? record.hostPlatform : undefined
+  const hostHome = typeof record.hostHome === 'string' && record.hostHome !== '' ? record.hostHome : undefined
   return {
     state: record.state === 'online' || record.state === 'revoked' || record.state === 'unpaired' ? record.state : 'offline',
     versionMismatch: record.versionMismatch === true,
@@ -102,6 +116,9 @@ function parseServerStatusEntry(value: unknown): RemoteServerStatusView {
     bridgedPlugins: Array.isArray(record.bridgedPlugins)
       ? record.bridgedPlugins.filter((name): name is string => typeof name === 'string' && name !== '')
       : [],
+    ...(capabilities !== undefined ? { capabilities } : {}),
+    ...(hostPlatform !== undefined ? { hostPlatform } : {}),
+    ...(hostHome !== undefined ? { hostHome } : {}),
   }
 }
 
@@ -135,6 +152,7 @@ export function parseRemoteStatusBody(body: unknown, now: number): RemoteStatusV
     closed,
     servers,
     hasServersMap,
+    ...(typeof record.workspaceManage === 'boolean' ? { workspaceManage: record.workspaceManage } : {}),
     ...(record.peerMode === true ? { peerMode: true } : {}),
     asOf: now,
   }
@@ -413,6 +431,11 @@ export interface RemoteStatusStore {
  * (T34: 15 秒). */
 export const REMOTE_STATUS_POLL_MS = 15_000
 
+/** Hard upper bound for one status GET before marking the snapshot stale and
+ * freeing the poll slot so repeated slow failures cannot outrun the 15s
+ * cadence indefinitely. */
+export const REMOTE_STATUS_REQUEST_TIMEOUT_MS = 10_000
+
 /** The minimum gap between two client-side network hints — the same 3s the
  * host's `networkRestored()` enforces, so the two never fight. `hintGapMs`
  * injects a smaller one (tests). */
@@ -438,6 +461,8 @@ export function createRemoteStatusStore(
    * same anti-storm gap the host enforces). Exists for tests, like
    * `pollMs`: the shipped gap is far too slow to observe. */
   hintGapMs: number = NETWORK_HINT_CLIENT_GAP_MS,
+  /** per-request timeout, ms; default 10000 (< 15000 poll cadence). */
+  requestTimeoutMs: number = REMOTE_STATUS_REQUEST_TIMEOUT_MS,
 ): RemoteStatusStore {
   const gate = createLatestGate()
   const listeners = new Set<() => void>()
@@ -449,27 +474,103 @@ export function createRemoteStatusStore(
     for (const listener of [...listeners]) listener()
   }
 
+  let activeTicket = 0
+  let activeAbort: AbortController | undefined
+  let activeTimer: ReturnType<typeof setTimeout> | undefined
+  const pendingWaiters: Array<{ ticket: number; resolve: (ok: boolean) => void }> = []
+
+  const clearActiveFlight = (ticket: number): void => {
+    if (activeTicket !== ticket) return
+    activeTicket = 0
+    if (activeTimer !== undefined) {
+      clearTimeout(activeTimer)
+      activeTimer = undefined
+    }
+    activeAbort = undefined
+  }
+
+  const settleUpTo = (ticket: number, ok: boolean): void => {
+    for (let i = pendingWaiters.length - 1; i >= 0; i -= 1) {
+      const waiter = pendingWaiters[i]!
+      if (waiter.ticket <= ticket) {
+        pendingWaiters.splice(i, 1)
+        waiter.resolve(ok)
+      }
+    }
+  }
+
+  const markStale = (): void => {
+    if (snapshot.stale === true) return
+    snapshot = Object.freeze({ ready: snapshot.ready, view: snapshot.view, stale: true })
+    publish()
+  }
+
   const applyBody = (body: unknown): void => {
     snapshot = Object.freeze({ ready: true, view: Object.freeze(parseRemoteStatusBody(body, Date.now())) })
     publish()
   }
 
-  const refresh = async (): Promise<boolean> => {
+  const refresh = (): Promise<boolean> => {
     const ticket = gate.next()
-    try {
-      const res = await fetchImpl(REMOTE_STATUS_ROUTE, { cache: 'no-store' })
-      if (!gate.isLatest(ticket)) return false
-      // 404 during a plugin reload, a 5xx, a broken body — all fail exactly
-      // this round: keep the last view, answer false, retry next tick.
-      if (!res.ok) return false
-      const body = await res.json().catch(() => undefined) as unknown
-      if (body === undefined || body === null || typeof body !== 'object') return false
-      if (!gate.isLatest(ticket)) return false
-      applyBody(body)
-      return true
-    } catch {
-      return false
+    if (activeTimer !== undefined) {
+      clearTimeout(activeTimer)
+      activeTimer = undefined
     }
+    if (activeAbort !== undefined) {
+      activeAbort.abort()
+      activeAbort = undefined
+    }
+    const controller = typeof AbortController === 'function' ? new AbortController() : undefined
+    activeTicket = ticket
+    activeAbort = controller
+    const promise = new Promise<boolean>((resolve) => {
+      pendingWaiters.push({ ticket, resolve })
+    })
+    if (Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0) {
+      const timerHandle = setTimeout(() => {
+        if (activeTicket !== ticket) return
+        controller?.abort()
+        clearActiveFlight(ticket)
+        markStale()
+        settleUpTo(ticket, false)
+      }, requestTimeoutMs)
+      ;(timerHandle as { unref?: () => void }).unref?.()
+      activeTimer = timerHandle
+    }
+    void (async () => {
+      try {
+        const res = await fetchImpl(
+          REMOTE_STATUS_ROUTE,
+          controller !== undefined ? { cache: 'no-store', signal: controller.signal } : { cache: 'no-store' },
+        )
+        if (activeTicket !== ticket) return
+        // 404 during a plugin reload, a 5xx, a broken body — all fail exactly
+        // this round: keep the last view, mark stale, retry next tick.
+        if (!res.ok) {
+          clearActiveFlight(ticket)
+          markStale()
+          settleUpTo(ticket, false)
+          return
+        }
+        const body = await res.json().catch(() => undefined) as unknown
+        if (activeTicket !== ticket) return
+        if (body === undefined || body === null || typeof body !== 'object') {
+          clearActiveFlight(ticket)
+          markStale()
+          settleUpTo(ticket, false)
+          return
+        }
+        clearActiveFlight(ticket)
+        applyBody(body)
+        settleUpTo(ticket, true)
+      } catch {
+        if (activeTicket !== ticket) return
+        clearActiveFlight(ticket)
+        markStale()
+        settleUpTo(ticket, false)
+      }
+    })()
+    return promise
   }
 
   const unshare = async (sessionId: string): Promise<RemoteUnshareOutcome> => {
@@ -498,7 +599,11 @@ export function createRemoteStatusStore(
   }
 
   const startTimer = (): void => {
-    if (timer === undefined) timer = setInterval(() => { void refresh() }, pollMs)
+    if (timer === undefined) {
+      timer = setInterval(() => {
+        if (activeTicket === 0) void refresh()
+      }, pollMs)
+    }
   }
 
   const stopTimer = (): void => {

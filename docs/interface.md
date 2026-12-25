@@ -31,14 +31,14 @@ v1.0.0（fork 自 [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-
 
 ### 主服务端：共享部件
 
-- **标题行远程图标**（`conversation.session.header.actions`，order 25，排在官方任务入口之后）：灰色为未开启，亮色为已开启，亮色带小圆点表示此刻有桌面应用端正在查看；悬停显示剩余闲置时间；点击开关当前会话的远程，带二次确认。
+- **标题行远程图标**（`conversation.session.header.actions`，order 25，排在官方任务入口之后）：通过 `RemoteBadgeIcon`（`src/client/RemoteBadgeIcon.tsx`）叠加非颜色形状角标，避免仅靠颜色区分状态——灰色无角标（`none`）为未开启，亮色带对勾角标（`check`）为已开启，亮色带实心圆点角标（`dot`）表示此刻有桌面应用端正在查看；悬停显示剩余闲置时间；点击开关当前会话的远程，带二次确认。
 - **会话「…」菜单项**（`sidebar.workspaces.session.menu.item`，order 500，官方归档行之下、分组细线之后）：侧边栏会话行的「…」菜单里直接开启 / 关闭该会话的远程。
 - 这两组部件只在 host 角色渲染与轮询，角色判定与设置页同一套两级决策，角色切换回来时自动恢复。
 
 ### 子客户端：远程部件
 
 - **远程分组**：侧边栏在本地工作区后面按「服务端名 · 工作区名」多出几组，默认收起，里面是服务端已开启远程的会话；服务端的工作区只有其中至少一个会话开启了远程才会成组——没动过的工作区不显示成空分组，已显示过的分组里会话全部关闭后空分组留到刷新页面（DSH 界面对移除过的工作区 id 不再接受，见根 README 已知限制）；服务端离线时分组标注「（离线）」、输入禁用、后台退避重连；解配 / 吊销保留分组只换标注，这两种状态同样禁用输入、也不等自动重连（只能从设置页重新配对才恢复）；仅当换到另一台服务端才整组移除；**多服务端（2.4）**：子客户端最多同时配对 8 台主服务端，各台的分组按**配对顺序**在本地工作区后依次拼接——哪台先连上不打乱顺序；多台服务端重名时显示名按配对顺序自动编号「名称-1」「名称-2」，改名不再重名后编号自动消失；在设置页移除某台服务端时，仅该台的分组与会话从侧边栏撤下，其余服务端的分组与正在运行的流不受任何中断；
-- **标题行连接图标**（同一槽位，order 26）：每个远程会话的连接状态——在线 / 离线 / 版本有差异；点击可关闭该会话的远程（二次确认，文案写明「关闭后需要在服务端重新开启」）；
+- **标题行连接图标**（同一槽位，order 26）：每个远程会话的连接状态——同样通过 `RemoteBadgeIcon` 叠加非颜色形状角标区分在线（`dot`）、版本有差异（`warning`）与离线/已吊销/未配对（`slash`）（与共享图标共用 `dot`/`check`/`warning`/`slash`/`none` 五形）；点击可关闭该会话的远程（二次确认，文案写明「关闭后需要在服务端重新开启」）；
 - **产物下载**：产出台的卡片（`deliverables.file.actions`，order 40）、交付评审文件操作栏（`deliverables.review.file.actions`，order 40）、文档预览头（`sidebar.right.tab.document.actions`，order 40）与不可预览文档占位区（`sidebar.right.tab.document.unpreviewable`，order 40）各多一个「下载到本机」。远程会话里官方只有「预览」和「在服务端机器上打开」，产物此前无法落到子客户端磁盘——这个按钮用中继已放行的 `workspaceFiles/readBytes` 按窗口（默认 2 MiB，宿主的 `maxBytes` 更小时按 `details.limit` 自动缩小）读回字节，再由浏览器落盘；卡片上的入口从卡片自己的预览按钮 `title`（宿主 `resolveWorkspacePath` 的绝对路径）取路径，预览头与不可预览占位区直接用 owner 给的 `absolutePath`。这些入口只在虚拟 id 远端会话或手机 PWA 网关上下文（`isPwaGatewayContext` / `isViaGatewayContext`）渲染（支持系统分享与下载），本机直连会话逐像素 no-op。同一版起 Word/Excel/PPT 预览改由**服务端** LibreOffice 出 PDF（`officeToPdf/render` 登记进中继白名单，PDF 字节走 `INVOKE_BINARY_RESULT_METHODS` 标记），不再报「此功能暂不支持远程会话」。
 - **composer 横幅**（`conversation.input.dock`，order 15）：四种状态——会话被休眠或服务端关闭时显示「远程已关闭」及原因；服务端离线显示「暂时只读，恢复连接后自动可用」；令牌被吊销、解除配对也显示横幅（这两者不会自己恢复，文案指向设置页重新配对）。横幅出现的同时**输入一律禁用**，禁用走宿主自己的 composer-block 契约（`ctx.conversation.blocks.set(sessionId, { reason })`，输入框、发送钮与模型控件一起禁掉，`reason` 成为占位文案），链接恢复或组件卸载时清除，不碰宿主 DOM；
 - 面板长尾：远程会话里带会话 id 的调用自动走中继；改动摘要 / diff 是例外路径——它们不走 typert 网关而是 plain-HTTP GET，浏览器侧的 fetch 包装把带虚拟 id 的 `/api/changes.*` 请求改写到子客户端路由 `/_dsh/zen-remote/client/http/<route>` 再经中继；离线时写一律本地拒绝，`terminal/follow` 与 DSH 0.2.2+ 的 `terminal/attach` 也按写处理（附带会接管终端的输入控制权，离线放行等于悄悄抢走一条不在线连接的控制权，所以离线即拒绝）；`terminal/attach` 是双工流：拦截器不半关闭宿主的上行收件箱，把它和 mux 上行窗口一起交给中继客户端的泵（`/v1/stream-uplink`，单飞行合批、严格保序），键盘输入与 resize 在远程终端上照常生效；认不准数据来源的面板直接隐藏，而不是显示本机错误数据（清单见根 README「已知限制」）。
@@ -52,6 +52,7 @@ v1.0.0（fork 自 [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-
 
 | 部件 | 槽位 | 出现在哪些角色 |
 | --- | --- | --- |
+| 无障碍色板令牌与焦点环样式（`A11Y_TOKENS_CSS`，`src/client/styles/a11y-tokens.css.ts`） | 桌面门前 `ctx.effect` 注入 `<style>`（`--zr-*` 无障碍回退色板、集中式亮暗表面色板令牌 `THEME_LIGHT_SURFACE_TOKENS` / `THEME_DARK_SURFACE_TOKENS` 与限定在自有选择器下的 `:focus-visible`） | 所有角色（供门外设置页、向导与远程部件复用） |
 | 插件设置区块 | `plugins.row.config` | 所有角色（内容按角色不同） |
 | 网关与配对向导（`GatewayWizard`） | 设置区块/引导触发弹窗 | 所有角色 |
 | 桌面端首设 / 官方邀请迁移药丸（`DesktopOnboardingPill`） | `sidebar.footer.action` | 桌面端（按引导/迁移条件显示） |
@@ -63,7 +64,7 @@ v1.0.0（fork 自 [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-
 | 远程工作区侧栏增强（`installRemoteWorkspaceSidebar`）与显隐同步（`installRemoteWorkspaceVisibility`） | 侧栏 DOM 增强效果（仅远程工作区行生效） | client / peer |
 | 模型分组归属标注（`installModelGroupSide`） | 模型菜单分组 DOM 效果 | client / peer |
 
-门外留下的只有这些；手机外壳本体（两级页面栈、composer 重排、手势、调试徽章）仍受门与 `<768px` 断点的双重约束，桌面 ≥1024px 逐像素 no-op 的硬约束不变。
+上述门外设置页、配对向导与远程部件统一复用客户端共享无障碍原语：`ModalDialog`（`src/client/a11y/ModalDialog.tsx`）、`useFocusTrap`（`src/client/a11y/useFocusTrap.ts`）、`FormField`（`src/client/FormField.tsx`）、`LiveRegion`（`src/client/LiveRegion.tsx`）以及复合控件键盘导航原语 `src/client/a11y/roving.tsx`，其样式与焦点环均限定在插件自有选择器下，不干扰宿主桌面端。门外留下的只有这些；手机外壳本体（两级页面栈、composer 重排、手势、调试徽章）仍受门与 `<768px` 断点的双重约束，桌面 ≥1024px 逐像素 no-op 的硬约束不变。
 
 ## 效果
 
@@ -89,7 +90,7 @@ v1.0.0（fork 自 [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-
 
 ### 会话页头部五件套
 
-会话页头部只留五样东西：返回 · 会话名（+ 运行状态点）· 当前视图名（对话/轨迹，带双点指示）· 信息卡入口 · 侧栏入口。官方的 Chat/Trajectory 页签视觉隐藏但 DOM 还在，点信息卡里的分段控件相当于代点它。
+会话页头部只留五样东西：返回 · 会话名（+ 运行状态点）· 当前视图名（对话/轨迹，带双点指示）· 信息卡入口 · 侧栏入口。官方的 Chat/Trajectory 页签视觉隐藏但 DOM 还在，点信息卡里的分段控件相当于代点它。顶栏第二行（28px，总高 `48 + 28 = 76px`）由统一的 flex 容器 `[data-mobile-nav="header-subrow"]` 承载视图切换行（`[data-mobile-nav="header-viewrow"]`，`flex: 1 1 auto; min-width: 0`，视图标签超长省略）与右侧活动药丸（`[data-mobile-nav="header-activity"]`，`flex: 0 0 auto; margin-left: auto`），确保窄屏与放大字号下互不重叠。
 
 侧栏入口按「现场有哪个侧栏」三态路由（2026-09-11 DSH 0.1.5 长出官方右侧栏之后定的规矩；2026-09-21 起官方优先，issue #11 / PR #12）：宿主有右侧栏（0.1.5+）就代点官方角位的展开钮 / 面板里的收起钮——装没装 dsh-better-sidebar 都一样，因为 better-sidebar 0.19 起自己不画右栏了，它注册的全部 tab（文件树 / 文件变动 / 终端 / 浏览器 / 第三方 `registerTab()`）都进了官方右侧栏，而这个面板在手机上由宿主自己切成全屏、自带收起钮；0.19 只剩一个底部工作台（`[data-dsh-bottom-toggle]` / `_bottomPanel`），手机上不开放。没有官方右栏但装了老版 better-sidebar（≤ 0.18，DSH < 0.1.5）就代点它自己的开关（原设计）；两者都没有就不渲染。无论哪种，官方角位的 ExpandButton 与 better-sidebar 自己的按钮在手机端都隐藏——头部只有我们这一枚侧栏钮。锚点、探测和代点集中在 `src/client/sidebar-panels.ts`，头部按钮、左缘回退手势、文件树 @ 引用后自动收起三处共用；全部锚在稳定 DOM 标记（`[data-sidebar-right-panel]` 及两个开合控件的 `data-sidebar-right-*`、老版的 `[data-dsh-better-sidebar]`），不看语言、不看类名散列。
 
@@ -100,12 +101,12 @@ v1.0.0（fork 自 [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-
 - 底排控件全部图标化（附件 · 权限 · 模型 · 上下文环 · 发送），不再是挤在一起的文字按钮；
 - 权限、模型这两个官方弹出菜单被 CSS 整成从底部升起的 sheet 样式（结构还是官方的，只换了皮肤）；
 - `conversation.input.dock` 里的入口（git 分支等）压成一行可横滚的 mini chips，挪到输入卡外上方；
-- 例外是 DSH 原生的待办卡片（`data-testid="todo-panel"`）：它不是 chip 而是可就地展开的卡片，因此单独豁免出 26px 胶囊笼子，保持整行宽度与自然高度——展开后的列表由官方自己限高 180px 并内部滚动，不会顶到输入框；
+- 例外是对 6 类非 chip 的扩展块豁免出 26px 胶囊笼子（`src/client/styles/composer.css.ts`）：DSH 原生待办卡片（`[data-testid="todo-panel"]`，展开后由官方自限高 180px 并内部滚动）、远程会话状态横幅（`[data-zen-remote="remote-banner"]`）、排队消息坞（`[data-queue-dock]`）、附件预览条（`[data-mobile-nav="attach-chips"]`）、目标状态条（`[data-goal-bar]`）与时间线任务进度条（`.timeline-dock`）。其中除 `remote-banner` 外的 5 类换行触发器存在时通过 `:has(...)` 让 dock 自动换行，使扩展块独占整行并保持自然高度，其余 mini chips 仍在顶部横滑行共享空间；
 - 消息列表底部沿用宿主 `composerSeat` 的渐隐。顶部由会话顶栏绘制，滚动区保留原生裁剪。
 
 ### 会话信息卡
 
-会话页头部的 ⓘ 打开一张底部信息卡，把原来占位置的统计栏收纳进来：轮次/步数、输出速度、首字延迟、模型耗时、工具耗时、缓存命中与 Token 收支六格统计、Chat/Trajectory 切换、以及导出日志/重命名/Fork 会话/归档四个操作。
+会话页头部的 ⓘ 打开一张底部信息卡，把原来占位置的统计栏收纳进来：轮次/步数、输出速度、首字延迟、模型耗时、工具耗时、缓存命中与 Token 收支六格统计、Chat/Trajectory 切换、以及导出日志/重命名/Fork 会话/归档/分享图五个操作。六格统计（`[data-mobile-nav="info-stats"]`，3 列）与操作按钮区（`[data-mobile-nav="info-actions"]`，2 列）均采用 `minmax(0, 1fr)` 网格轨道，配合单元格 `min-width: 0` 与 `overflow-wrap: anywhere` 收缩规则，避免窄屏或长文案撑破信息卡。
 
 ### 回合过程折叠
 
@@ -113,8 +114,8 @@ Chat 视图里，同一回合内的推理块、工具调用块默认折叠成一
 
 ### 手势
 
-- 会话页左边缘往右滑 = 返回列表（有浮层或工作台开着的话先关掉它）；
-- 各类底部 sheet（信息卡、chips 自定义单、权限/模型菜单）支持下滑关闭。
+- 会话页左边缘往右滑 = 关闭最顶层浮层/抽屉或返回列表：左缘起滑前先经 `isInsideHorizontallyScrolledContainer` 检查是否位于已横向滚动（`scrollWidth > clientWidth && scrollLeft > 0`）的容器内，避免与代码块、表格或横向 chips 滚动冲突；触发后统一优先调用 `history-nav.ts` 的 `popTopLayer({ excludeIds: [SESSION_LAYER] })`（尊重层级的 `isBusy` 忙碌守卫，非空则直接消费），未命中历史栈顶层时再按优先级依次关闭 `SHEET_SELECTORS` 顶层抽屉、展开的右侧栏，最后在会话视图派发返回列表事件；
+- 4 类插件自有底部 sheet 支持下滑关闭，`SHEET_SELECTORS`（`src/client/effects/gestures.ts`）统一涵盖并按顶层优先级排序：`share-range-sheet`（分享范围选择，叠在信息卡之上）、`info-sheet`（会话信息卡）、`pwa-install-sheet`（PWA 安装引导）与 `home-sheet`（工作区切换 / chips 自定义单）；处于 `aria-busy="true"` 时禁止拖拽或手势关闭。官方权限、模型菜单不参与插件下滑关闭。符合 aria-modal 契约的弹窗由 `effects/modal-back.ts` 入栈并派发 Escape，其余菜单沿用宿主关闭机制。
 
 **安卓系统返回手势（2026-08-20）**：安卓边缘内滑就是浏览器的「后退」，而手机端的
 两级页面栈原本是纯 store 状态、从不压历史记录，于是后退发现无处可退 → 直接退出
@@ -122,12 +123,11 @@ PWA，再进来就是冷启动。插件自己的边缘手势也触发不了—�
 掉，网页收不到 touch。
 
 系统手势**拦不掉**（`systemGestureExclusionRects` 是原生 App 的 API），只能接住：
-`history-nav.ts` 维护一个「可关闭层」栈并镜像进 `history`。进会话压一层、开信息卡
-再压一层，系统返回于是变成「先关信息卡、再退回列表」，在列表按返回才退出应用（根
-页面本该如此）。官方对话框、composer 的权限/模型 sheet、第三方面板由
-`effects/modal-back.ts` 统一接管：它们的开关状态都锁在各自组件里没有公开 setter，
-但共享一个 DOM 契约——打开时是 `[aria-modal="true"]`、按 Escape 关闭，所以按契约
-兜底即可，不必为每个插件写适配。
+`history-nav.ts` 维护一个「可关闭层」栈并镜像进 `history`，同时向自定义手势暴露
+`popTopLayer` 与可选 `isBusy` 守卫（浏览器/系统原生 `popstate` 无法拦截，仍按历史深度回退执行 `close`）。对已入栈的可关闭层（如进会话压一层、开信息卡再压一层，以及 `effects/modal-back.ts` 接管的弹窗），系统返回与左缘右滑统一变成「先关最顶层已入栈弹层、再退回列表」，在列表按返回才退出应用（根
+页面本该如此）；首页工作区切换与 chips 自定义单则通过 `setSheet` 切换本地状态（未压入历史栈），左缘右滑由 `src/client/effects/gestures.ts` 的 `SHEET_SELECTORS` DOM 回退兜底关闭。官方对话框、第三方面板等符合 `aria-modal` 契约的弹窗由
+`effects/modal-back.ts` 入栈并派发 Escape：它们的开关状态锁在各自组件里没有公开 setter，
+但共享打开时为 `[aria-modal="true"]`、按 Escape 关闭的 DOM 契约，按契约兜底即可，不必为每个插件写适配；官方权限、模型菜单不参与插件下滑关闭，其余未声明 `aria-modal` 的菜单沿用宿主关闭机制。
 
 纪律：**层只能单向关闭**。组件不自己把状态改成关，而是调 `popLayer()` 回退历史，
 由 `popstate` 去执行 `close`。两头各改各的必然错位，错位表现为「返回手势没反应」。
@@ -156,7 +156,7 @@ PWA，再进来就是冷启动。插件自己的边缘手势也触发不了—�
 
 ### 分享图
 
-信息卡操作行的第五枚按钮「分享图」把当前会话导出成可保存/转发的 PNG 长图（issue #7：手机上滚动截图拼长图太麻烦）。范围可选「全部对话」或「最近 3/5/10 轮」——后者在服务端裁剪，长会话只传尾部数据；轮次按**真提问**计数（复刻宿主 next-step 收件箱状态机：轮中的插话/授权回复留在轮内、不另起一轮），与 Chat 视图的肉眼轮次一致。
+信息卡操作行的第五枚按钮「分享图」把当前会话导出成可保存/转发的 PNG 长图（issue #7：手机上滚动截图拼长图太麻烦）。范围可选「全部对话」或「最近 3/5/10 轮」——后者在服务端裁剪，长会话只传尾部数据；轮次按**真提问**计数（复刻宿主 next-step 收件箱状态机：轮中的插话/授权回复留在轮内、不另起一轮），与 Chat 视图的肉眼轮次一致。范围选择抽屉 `ShareRangeSheet`（`src/client/share/share-sheet.tsx`）受 `--mnav-vvh` 可视视口高度与上下安全区约束，并在内容超出时启用内部垂直滚动（`overflowY: auto` + `overscrollBehavior: contain`），确保横屏或小屏设备下仍可完整操作。
 
 生成链路：host 侧新路由 `GET /_dsh/mobile-nav/share-export` 从**完整事件日志**折叠出人类视角的转写（append-origin 折叠：模型可见 surface 在替换落定后会抹掉用户已看过的内容，人类转写不能用；只留人类输入与助手正文，推理/工具调用不进图，图片附件 v1 以占位呈现）→ 手机端离屏渲染一张全内联样式的分享卡（头部条带标题/模型/日期/轮数，用户气泡与助手正文，品牌脚注；主题色读宿主 CSS 变量，深浅色自动跟随）→ 按像素预算分片栅格化后在客户端**流式拼接成一张 PNG 长图**（纯 JS 拼接器 + `CompressionStream`，逐片解码逐行写扫描线，任何时刻不整持整图像素）→ 系统分享面板单文件交付，浏览器不支持拼接时退化为多张分片下载。助手正文按 **markdown 子集**渲染（标题/粗斜体/行内代码/链接/删除线/列表/引用/表格/围栏代码块；自写解析器，未闭合标记回退字面量，不出星号乱码），用户消息保持纯文本。
 
@@ -176,11 +176,11 @@ PWA，再进来就是冷启动。插件自己的边缘手势也触发不了—�
 
 ### 安全区体系与 iOS 26.x 视口缩水
 
-页面各表面的安全区留白统一收进两个可注入的 CSS 变量（`--mnav-sat`/`--mnav-sab`），平时读 `env(safe-area-inset-*)`，调试参数在时可以整体假冒——这是后面两层缓解的基础。
+页面各表面的安全区留白统一收进可注入的 CSS 变量（`--mnav-sat`/`--mnav-sab`），平时读 `env(safe-area-inset-*)`，调试参数在时可以整体假冒；在此基础上，`base.css.ts` 与 `header.css.ts` 进一步定义顶栏高度变量 `--mnav-header-height`（默认 `48px`，`<768px` 手机断点覆写为 `76px`）与统一浮层避让偏移变量 `--mnav-overlay-top: calc(var(--mnav-sat) + var(--mnav-header-height) + 8px)`，供会话连接横幅与第三方浮层等表面复用，避免与状态栏及两行会话顶栏重叠。各类移动端弹窗与抽屉按场景分治约束高度与滚动：插件设置页内弹窗（`src/client/settings/settings-css.ts`）在横屏矮屏（`max-width: 1023px`、`max-height: 480px`、`orientation: landscape`）下以 `--mnav-vvt` / `--mnav-vvh` 约束内边距与最大高度并启用 `overflow-y: auto`；宿主设置面板按结构区分：旧版结构（`src/client/styles/layout.css.ts`）以 `calc(var(--mnav-sat) + var(--mnav-vvt, 0px) + 12px)` 定位顶部并以 `min(800px, calc(var(--mnav-vvh, 100dvh) - 24px - var(--mnav-sat) - var(--mnav-sab)))` 封顶高度；DSH `0.2.2+` 的 `_navTitle` 设置面板（`src/client/styles/misc.css.ts`）在手机端（`<768px`）铺满视口（`height: 100%` + 安全区内边距），在平板端（`768–1023px`）以 `min(800px, calc(100dvh - 24px - var(--mnav-sat) - var(--mnav-sab)))` 封顶高度；会话信息卡（`src/client/styles/info.css.ts`）则采用 `max-height: 82dvh` 与内部垂直滚动（`overflow-y: auto` + `overscroll-behavior: contain`）。
 
 这套补偿原本止步于 1023px 断点，若上游页面在非 desktop 设备带了 `viewport-fit=cover`，**宽幅平板的独立 PWA（≥1024px：iPad 横屏、12.9/13 吋 iPad 竖屏恰好 1024、安卓平板）**会画进状态栏下方而无人买单——顶部控件被系统区压住、难以点按。现由 `misc.css.ts` 一条 `(min-width: 1024px) and (display-mode: standalone)` 双门控的规则补偿：锚点是官方 AppFrame（`[data-shell-overlay]` 的直接父层，与 `findFrame()` 同源），`border-box` + 上下两个变量。桌面浏览器（display-mode 不匹配）、桌面 App（整个样式表被 `dshDesktop` 门挡掉）与一切 `env()` 为 0 的环境构造性 no-op，≥1024px 桌面逐像素不变的硬约束不受影响；规则由 `test/mobile-css-contracts.test.mjs` 钉住。
 
-在从主屏打开的 iOS PWA 中，旧版 `black-translucent` 和 `viewport-fit=cover` 组合曾出现状态栏渐隐、底部可用高度减少约 59px 的问题。网关与客户端 `installPhoneChrome` 统一使用 `width=device-width, initial-scale=1`，并移除上述设置及冗余的 Apple 和 theme-color 元标签。
+在从主屏打开的 iOS PWA 中，旧版 `black-translucent` 和 `viewport-fit=cover` 组合曾出现状态栏渐隐、底部可用高度减少约 59px 的问题。网关与客户端 `installPhoneChrome`（`src/client/effects/phone-chrome.ts`）统一将 viewport 设为 `width=device-width, initial-scale=1`，仅移除 `black-translucent`、`viewport-fit=cover` 等旧设置（同时保留 `gesturestart` 守卫与 PWA 禁用原生双指缩放的既有行为）。在窄屏移动端（`max-width: 1023px`）若文档头缺少 `theme-color` 元标签，`installPhoneChrome` 会动态创建并挂载一枚 `meta[name="theme-color"]`，随后通过 `MutationObserver`（监听 `document.body` 的 `data-ds-dark-theme` 与 `document.documentElement` 的 `data-ds-theme-source`）及 `prefers-color-scheme` 的 `matchMedia` 实时同步 `document.body` 背景色；离开窄屏或卸载时仅清理自身创建的该标签（不移除宿主或网关已有的 `theme-color` 标签）。
 
 手机主屏与会话顶栏均使用实色背景和 `position: sticky`。主屏顶栏相对视口留出 `var(--mnav-sat)`，会话容器已由 AppFrame 留出安全区，故会话顶栏用 `top: 0`。独立 PWA 的固定背衬 `[data-mobile-nav="status-bar-cap"]` 至少高 6px，在安全区为零时也能覆盖 WebKit 距顶边 [4px](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/page/PageColorSampler.h#L42) 的 [2px 采样带](https://github.com/WebKit/WebKit/blob/main/Source/WebCore/page/PageColorSampler.cpp#L275-L280)，不增加布局高度。
 
@@ -415,7 +415,7 @@ PWA，再进来就是冷启动。插件自己的边缘手势也触发不了—�
 ## 兼容插件
 
 - [dsh-better-sidebar](https://github.com/omdsh-dev/DSH-better-sidebar)(0.19+:它的全部 tab 都在 DSH 0.1.5 官方右侧栏里,手机上宿主自己切全屏,本插件在会话页头部给它留入口位、左缘回退手势收它、文件树里点 @ 引用后自动收起——面板全屏盖住会话页,草稿变化看不见,收起本身就是点击反馈;≤ 0.18 自绘右栏的老版本:全宽抽屉 + 安全区 + 底部关闭 pill,只在 DSH < 0.1.5 上还会走到)——本机实测 **0.19.1**(老版规则实测 0.15.0)
-- dsh-better-sidebar 的**远程会话处理**（分两档）:**0.25.0、0.26.0、0.26.1、0.28.0-alpha.0、0.28.0、0.28.1、0.28.2、0.30.0、0.30.1、0.33.0、0.34.0-alpha.0、0.34.0-alpha.4、0.34.0、0.34.1、0.35.0、0.35.1 与 0.36.0** 十七版由 zen-remote 的内置适配器(`src/adapters/dsh-better-sidebar/`)**代理**——它的文件浏览、编辑器、git 变动、任务等界面在远程会话里读写的是主服务端的数据(整机数据;该适配器声明了 `defaultConsent: true` 故未显式配置时默认开启,仍可在主服务端设置页随时关闭;`open.external` 远程拒绝、`settings.*` 与 `/sidebar/bundle` 留本机、侧聊转发（子会话继承父会话共享）;0.26 新方法已一并接入(`fs.readPage` 分页读、`sidechat.dequeue` 撤回排队消息、`sidechat.model`/`sidechat.models` 线程切模型、`/sidebar/write` 编辑器保存;0.28.1 再添 `git.history` 分页提交历史读;0.28.2 接口面不变,只把 detached 会话的 cwd 改为读存储 header(不再整份解码会话日志);0.30.1 与 0.33.0 同为 0.30.0 代接口面（同一摘要 `394de9f588d37092` 直接登记）;0.34.0-alpha.0（DSH 0.2.3 alpha 线宿主）接入 `selection.translate` 选区翻译转发（等待预算放宽到覆盖上游最长 90 秒的生成,取消照常）,而 `clues.*` 线索库一族与四条分享路由按 workspaceId 寻址、桥接无可映射的会话授权单位,远程会话整体拒绝（`remote-clues-unsupported`,两端请求钩子与路由拦截三层把关,本机不受影响）;0.34.0-alpha.4 移除自建 `/sidebar/sidechat-image`、`/sidebar/ws/sidechat` 与 9 个 `sidechat.*` 方法并切至官方 `@deepseek-ai/dsh-client-ui-sidechat`（`sidechat/fork` 已接入主中继）,接口摘要更新为 `3a32d16ca2975659`;0.34.0、0.34.1、0.35.0 与 0.35.1 进一步接入 `git.init` 与 `git.commit-info`,对应接口摘要 `7614a30a431915da`,四条 `/sidebar/clues/share/*` 拒止路由按 `CLUES_SHARE_SURFACES` 四代摘要（`4988812a1d408484`、`3a32d16ca2975659`、`7614a30a431915da`、`2a00a0507b8e4e25`）保留激活,同时保留旧侧聊条目兼容 `0.25.0`–`0.34.0-alpha.0`;0.36.0 再接入 `media.list`、`fs.realpath`、`git.repositories`、`git.publish` 与 `selection.rewrite`（`selection.translate`/`selection.rewrite` 等待 120 秒，`git.publish` 等待 60 秒覆盖上游 30 秒 Git 命令预算，其余方法保持默认），接口摘要更新为 `2a00a0507b8e4e25`——线索标签页、入口胶囊与分享/范围/打包/详情浮动窗口外壳（`[data-floating-window]:has(...)` 与内层容器）在远程会话里**不论桥接与否都隐藏**,后台请求由可插拔规则（`src/client/adapter-rules/dsh-better-sidebar.ts` 驱动通用 `src/client/remote-fetch.ts`）在浏览器 fetch 层直接拦截不出网,切回本机会话同一帧恢复（仅 `client` / `peer` 角色由浏览器包装层对本机线索调用附请求级面板上下文并保留原 `Request.headers`,纯 `host` 角色完全不改写也不加头;仅线索接口的拒绝钩子读它,首个读取不再被共享上报的滞后值误拒;其他路由按原规则判断不受影响,主服务端统一拒绝墙不变）;`ws/sidechat` 侧聊推送也已桥接（升级 URL 不带参数、会话 id 在连接后的 JSON 帧里,客户端把 watch 帧里的虚拟 id 还原成真实 id 才转发,插件推送的 `threadId` 换算回虚拟 id 才给浏览器,未共享的线程 id 在两侧都会被拒、连接即断）))。**其他版本维持隐藏**:那些版本的界面都带 `{sessionId, cwd}` 语境调它自己的 `/sidebar/api/*` 接口,远程会话里这些请求落到子客户端本机——文件树会显示本机同名文件、编辑会真的写本机文件;远程会话(`html[data-zr-remote-session="1"]`)里按插件自己的挂载/渲染标记隐藏这些界面,选择器在 `src/client/adapter-rules/dsh-better-sidebar.ts`,未安装时一条都不命中。因为它接管了宿主的「文件」标签,未桥接的远程会话里暂时没有侧栏文件浏览;聊天或交付物里的文件链接(`dsh-resource://file/**`)会被它的编辑器注册抢先接住,展开一个空的右栏(根治要等 zen-remote 自己的远程文件树)。隐藏档的定位仍是**隐藏而非代理**:插件组件保持挂载并继续静默发只读请求,但所有写控件都在被隐藏的界面里,不会误写本机。显示规则按桥接状态生效:已桥接(适配版本且主服务端同意)时远程会话里**照常显示**(面板数据经适配器来自主服务端,隐藏规则全部让位);未桥接时维持隐藏,已打开的 tab 空态改为一行说明占位(better-sidebar 未在远程会话桥接——中英双语,随浏览器语言),空白工作台浮动按钮与 0.33.0 起始页接管的「更多」菜单入口一并隐藏
+- dsh-better-sidebar 的**远程会话处理**（分两档）:**0.25.0、0.26.0、0.26.1、0.28.0-alpha.0、0.28.0、0.28.1、0.28.2、0.30.0、0.30.1、0.33.0、0.34.0-alpha.0、0.34.0-alpha.4、0.34.0、0.34.1、0.35.0、0.35.1 与 0.36.0** 十七版由 zen-remote 的内置适配器(`src/adapters/dsh-better-sidebar/`)**代理**——它的文件浏览、编辑器、git 变动、任务等界面在远程会话里读写的是主服务端的数据(整机数据;该适配器声明了 `defaultConsent: true` 故未显式配置时默认开启,仍可在主服务端设置页随时关闭;`open.external` 远程拒绝、`settings.*` 与 `/sidebar/bundle` 留本机、侧聊转发（子会话继承父会话共享）;0.26 新方法已一并接入(`fs.readPage` 分页读、`sidechat.dequeue` 撤回排队消息、`sidechat.model`/`sidechat.models` 线程切模型、`/sidebar/write` 编辑器保存;0.28.1 再添 `git.history` 分页提交历史读;0.28.2 接口面不变,只把 detached 会话的 cwd 改为读存储 header(不再整份解码会话日志);0.30.1 与 0.33.0 同为 0.30.0 代接口面（同一摘要 `394de9f588d37092` 直接登记）;0.34.0-alpha.0（DSH 0.2.3 alpha 线宿主）接入 `selection.translate` 选区翻译转发（等待预算放宽到覆盖上游最长 90 秒的生成,取消照常）,而 `clues.*` 线索库一族与四条分享路由按 workspaceId 寻址、桥接无可映射的会话授权单位,远程会话整体拒绝（`remote-clues-unsupported`,两端请求钩子与路由拦截三层把关,本机不受影响）;0.34.0-alpha.4 移除自建 `/sidebar/sidechat-image`、`/sidebar/ws/sidechat` 与 9 个 `sidechat.*` 方法并切至官方 `@deepseek-ai/dsh-client-ui-sidechat`（`sidechat/fork` 已接入主中继）,接口摘要更新为 `3a32d16ca2975659`;0.34.0、0.34.1、0.35.0 与 0.35.1 进一步接入 `git.init` 与 `git.commit-info`,对应接口摘要 `7614a30a431915da`,四条 `/sidebar/clues/share/*` 拒止路由按 `CLUES_SHARE_SURFACES` 四代摘要（`4988812a1d408484`、`3a32d16ca2975659`、`7614a30a431915da`、`2a00a0507b8e4e25`）保留激活,同时保留旧侧聊条目兼容 `0.25.0`–`0.34.0-alpha.0`;0.36.0 再接入 `media.list`、`fs.realpath`、`git.repositories`、`git.publish` 与 `selection.rewrite`（`selection.translate`/`selection.rewrite` 等待 120 秒，`git.publish`/`git.push`/`git.pull`/`git.suggest-message` 等待 60 秒覆盖上游 30 秒 Git 命令与提交信息生成预算，其余方法保持默认），接口摘要更新为 `2a00a0507b8e4e25`——线索标签页、入口胶囊与分享/范围/打包/详情浮动窗口外壳（`[data-floating-window]:has(...)` 与内层容器）在远程会话里**不论桥接与否都隐藏**,后台请求由可插拔规则（`src/client/adapter-rules/dsh-better-sidebar.ts` 驱动通用 `src/client/remote-fetch.ts`）在浏览器 fetch 层直接拦截不出网,切回本机会话同一帧恢复（仅 `client` / `peer` 角色由浏览器包装层对本机线索调用附请求级面板上下文并保留原 `Request.headers`,纯 `host` 角色完全不改写也不加头;仅线索接口的拒绝钩子读它,首个读取不再被共享上报的滞后值误拒;其他路由按原规则判断不受影响,主服务端统一拒绝墙不变）;`ws/sidechat` 侧聊推送也已桥接（升级 URL 不带参数、会话 id 在连接后的 JSON 帧里,客户端把 watch 帧里的虚拟 id 还原成真实 id 才转发,插件推送的 `threadId` 换算回虚拟 id 才给浏览器,未共享的线程 id 在两侧都会被拒、连接即断）))。**其他版本维持隐藏**:那些版本的界面都带 `{sessionId, cwd}` 语境调它自己的 `/sidebar/api/*` 接口,远程会话里这些请求落到子客户端本机——文件树会显示本机同名文件、编辑会真的写本机文件;远程会话(`html[data-zr-remote-session="1"]`)里按插件自己的挂载/渲染标记隐藏这些界面,选择器在 `src/client/adapter-rules/dsh-better-sidebar.ts`,未安装时一条都不命中。因为它接管了宿主的「文件」标签,未桥接的远程会话里暂时没有侧栏文件浏览;聊天或交付物里的文件链接(`dsh-resource://file/**`)会被它的编辑器注册抢先接住,展开一个空的右栏(根治要等 zen-remote 自己的远程文件树)。隐藏档的定位仍是**隐藏而非代理**:插件组件保持挂载并继续静默发只读请求,但所有写控件都在被隐藏的界面里,不会误写本机。显示规则按桥接状态生效:已桥接(适配版本且主服务端同意)时远程会话里**照常显示**(面板数据经适配器来自主服务端,隐藏规则全部让位);未桥接时维持隐藏,已打开的 tab 空态改为一行说明占位(better-sidebar 未在远程会话桥接——中英双语,随浏览器语言),空白工作台浮动按钮与 0.33.0 起始页接管的「更多」菜单入口一并隐藏
 - [@nanmicoder/dsh-agent-teams](https://github.com/NanmiCoder/dsh-agent-teams)(AgentTeams 活动浮层:手机端挪到会话头部下方、避开安全区,会话列表页隐藏;子代理会话头部保留可点的父会话面包屑用于切回)——本机实测 **0.1.9**
 - [@ychris12138/dsh-usage-stats](https://github.com/Ychris12138/dsh-usage-stats)(用量与余额,主屏 chips 行可直接打开;旧包名 `dsh-usage-stats` 已废弃,两个名字同时留在 profile 里会因重复的 `usage-stats` 行让 DSH 起不来)——本机实测 **0.2.9**
 - [@opendsh/dsh-plugin-scheduled-tasks](https://github.com/Ceelog/dsh-plugins)(定时任务,主屏 chips 行自动收割入口)——本机实测 **0.2.3**
@@ -432,7 +432,7 @@ PWA，再进来就是冷启动。插件自己的边缘手势也触发不了—�
 dsh plugin --profile web add dsh-zen-remote
 ```
 
-装完重启桌面端 App 或 `dsh web`。命令行不接受 `--profile desktop`（桌面端 profile 由 App 独占管理）；手动写法与本地开发装法见[根 README](../README.zh-CN.md#安装)。
+装完重启桌面端 App 或 `dsh web`。命令行不接受 `--profile desktop`（桌面端 profile 由 App 独占管理）；手动写法与本地开发装法见 [remote-access.md](remote-access.md#1-安装插件)。
 
 ## 构建
 

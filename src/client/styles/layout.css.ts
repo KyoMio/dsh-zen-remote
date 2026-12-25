@@ -1,5 +1,14 @@
 import { CONVERSATION_HEADER } from '../compat/conversation-header.ts'
 
+// Shared gate for every host Settings-modal rule below: requiring
+// `:has([class$="_navList"])` alongside the structural gate prevents
+// non-settings modals whose footer holds <button> children (especially
+// DirectoryBrowser in path-edit mode, where `<span role="navigation">` is
+// replaced by `.pathInput` and modern DSH versions no longer emit the old
+// `ZuhsRW` CSS Module hash) from matching and losing their `.header`.
+const HOST_SETTINGS_MODAL =
+  '[aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"])):has([class$="_navList"])'
+
 // layout — split from the former mobile stylesheet (2026-08-16), order preserved.
 // Do not reorder: styles/index.ts concatenates in this exact order.
 
@@ -390,34 +399,35 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
      offset below still applies inside the portal (the constants live on
      :root, so they cross the portal boundary). The bottom inset is
      subtracted too — a tall panel must not run under the home indicator. */
-  [aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"])):has([class$="_navList"]) {
+  ${HOST_SETTINGS_MODAL} {
     position: absolute !important;
     left: 8px !important;
     /* Fixed top (no translateY): a transform on the panel combined with the
        panel overflowing the max-content drawer shifts the fixed overlay's
        coordinate frame, dragging the whole sidebar content off-screen. The
        safe-area inset keeps the sheet below the status bar / notch. */
-    top: calc(var(--mnav-sat) + 12px) !important;
+    top: calc(var(--mnav-sat) + var(--mnav-vvt, 0px) + 12px) !important;
     width: calc(100vw - 16px) !important;
     max-width: calc(100vw - 16px) !important;
     /* Height follows the content (no dead space under a short page); it
-       caps at 100dvh-24 (less both safe-area insets) and the options area
-       scrolls only then. */
+       caps at the visual viewport height minus margins and safe-area insets
+       (falling back to 100dvh / 100vh) and the options area scrolls only then. */
     height: auto !important;
     max-height: min(800px, calc(100vh - 24px - var(--mnav-sat) - var(--mnav-sab))) !important;
     max-height: min(800px, calc(100dvh - 24px - var(--mnav-sat) - var(--mnav-sab))) !important;
+    max-height: min(800px, calc(var(--mnav-vvh, 100dvh) - 24px - var(--mnav-sat) - var(--mnav-sab))) !important;
     flex-direction: column !important;
     border-radius: 14px !important;
     animation: dsh-mobile-nav-sheet-in .22s var(--ds-ease-out, ease-in-out);
   }
   /* The settings sheet's dimmed mask fades in with the panel (the mask is
      the first child of the overlay that directly contains the sheet). */
-  :has(> [aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"]))) > :first-child {
+  :has(> ${HOST_SETTINGS_MODAL}) > :first-child {
     animation: dsh-mobile-nav-fade .18s var(--ds-ease-out, ease-in-out);
   }
   @media (prefers-reduced-motion: reduce) {
-    [aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"])),
-    :has(> [aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"]))) > :first-child {
+    ${HOST_SETTINGS_MODAL},
+    :has(> ${HOST_SETTINGS_MODAL}) > :first-child {
       animation: none !important;
     }
   }
@@ -442,14 +452,14 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
   /* Nav bar: hide the "Settings" caption (redundant on a full-width sheet)
      and wrap the tab list so every tab is visible — a horizontal scroll cut
      the last tab ("Plugins") off with no affordance to scroll. */
-  [aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"])) > :first-child {
+  ${HOST_SETTINGS_MODAL} > :first-child {
     width: 100% !important;
     flex-direction: row !important;
     align-items: center !important;
     gap: 6px !important;
     padding: 10px 12px 8px !important;
   }
-  [aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"])) > :first-child > :first-child {
+  ${HOST_SETTINGS_MODAL} > :first-child > :first-child {
     display: none !important;
   }
   /* The tab list scrolls in the space left by the toolbar: the toolbar
@@ -469,7 +479,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
      tab, no hidden scroll cut-off); with the thin scrollbar affordance now
      in compat.css.ts the single scrolling row is the better trade, so the
      two declarations live there and this rule no longer contradicts them. */
-  [aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"])) > :first-child [class$="_navList"] {
+  ${HOST_SETTINGS_MODAL} > :first-child [class$="_navList"] {
     flex: 1 1 auto !important;
     min-width: 0 !important;
     flex-direction: row !important;
@@ -484,7 +494,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
      that would defeat flex-end, so neutralize them. The close button gets
      a round tappable base so it reads as its own control, not part of the
      outline button. */
-  [aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"])) [class$="_header"] {
+  ${HOST_SETTINGS_MODAL} [class$="_header"] {
     flex: 0 0 auto !important;
     justify-content: flex-end !important;
     align-items: center !important;
@@ -492,11 +502,11 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
     padding: 0 0 0 4px !important;
     min-height: 40px !important;
   }
-  [aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"])) [class$="_header"] > * {
+  ${HOST_SETTINGS_MODAL} [class$="_header"] > * {
     margin-left: 0 !important;
     margin-right: 0 !important;
   }
-  [aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"])) [class$="_header"] > :last-child {
+  ${HOST_SETTINGS_MODAL} [class$="_header"] > :last-child {
     width: 32px !important;
     height: 32px !important;
     border-radius: 50% !important;
@@ -530,11 +540,11 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
   }
   /* Content: the options scroll area gets bottom breathing room so the last
      row never sits flush against the sheet's rounded corner. */
-  [aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"])) > :last-child {
+  ${HOST_SETTINGS_MODAL} > :last-child {
     flex: 1 1 auto !important;
     min-height: 0 !important;
   }
-  [aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"])) > :last-child > :last-child {
+  ${HOST_SETTINGS_MODAL} > :last-child > :last-child {
     padding: 0 12px 24px !important;
   }
 `

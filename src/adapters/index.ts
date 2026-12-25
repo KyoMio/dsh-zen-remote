@@ -13,6 +13,9 @@
  */
 
 import type { BridgeAdapter } from './types.js'
+import { assertValidAdapters } from '../plugin-adapter-core.js'
 import { dshBetterSidebarAdapter } from './dsh-better-sidebar/index.js'
 
 export const ADAPTERS: readonly BridgeAdapter[] = [dshBetterSidebarAdapter]
+
+assertValidAdapters(ADAPTERS)

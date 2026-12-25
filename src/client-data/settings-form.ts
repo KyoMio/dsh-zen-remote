@@ -1,5 +1,6 @@
 import { RESTART_FIELDS } from '../restart-fields.ts'
 import { derivePluginBridgeStatuses, type PluginBridgeStatusView } from './plugin-bridge.ts'
+import { isFullyQualifiedPath } from './remote-path.ts'
 import type { HostedPwaGuidance, HostedPwaTunnelMode } from '../hosted-pwa/guidance.ts'
 export type { HostedPwaGuidance, HostedPwaTunnelMode }
 
@@ -1072,6 +1073,52 @@ export function boolField(field: string, defaultValue = false): SettingsFieldSpe
   }
 }
 
+function isValidWorkspaceRootSyntax(entry: string): boolean {
+  if (entry.startsWith('//')) return isFullyQualifiedPath(entry, 'win32')
+  return isFullyQualifiedPath(entry, 'posix') || isFullyQualifiedPath(entry, 'win32')
+}
+
+export function normalizeValidWorkspaceRoots(value: unknown): string[] | undefined {
+  if (Array.isArray(value) && value.every((item) => typeof item === 'string')) {
+    if (value.length === 0) return []
+    const cleaned = value.map((item) => item.trim()).filter((item) => item.length > 0)
+    if (cleaned.length === 0 || !cleaned.every(isValidWorkspaceRootSyntax)) return undefined
+    return cleaned
+  }
+  if (typeof value === 'string') {
+    const cleaned = value.split(/[,;\r\n]+/).map((item) => item.trim()).filter((item) => item.length > 0)
+    if (cleaned.length === 0 || !cleaned.every(isValidWorkspaceRootSyntax)) return undefined
+    return cleaned
+  }
+  return undefined
+}
+
+export function workspaceRootsField(field: string): SettingsFieldSpec {
+  return {
+    field,
+    format: (value) => {
+      if (Array.isArray(value)) return value.filter((item): item is string => typeof item === 'string').join('\n')
+      if (typeof value === 'string') return value
+      return ''
+    },
+    parse: (text) => {
+      if (text.trim() === '') return { kind: 'clear' }
+      const cleaned = text.split(/[\r\n,;]+/).map((item) => item.trim()).filter((item) => item.length > 0)
+      if (cleaned.length === 0) return { kind: 'clear' }
+      if (!cleaned.every(isValidWorkspaceRootSyntax)) return undefined
+      return { kind: 'set', value: cleaned }
+    },
+  }
+}
+
+function sameFieldValue(a: unknown, b: unknown): boolean {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false
+    return a.every((item, idx) => item === b[idx])
+  }
+  return Object.is(a, b)
+}
+
 export function consentField(field: string): SettingsFieldSpec {
   const format = (value: unknown): string => {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) return '{}'
@@ -1121,6 +1168,8 @@ export type SettingsFieldName =
   | 'idleHours'
   | 'autoShareNewSessions'
   | 'allowRemoteEnvironments'
+  | 'allowRemoteWorkspaceManage'
+  | 'remoteWorkspaceRoots'
   | 'hideInactiveRemoteWorkspaces'
   | 'telemetryEnabled'
   | 'pluginBridgeConsent'
@@ -1148,6 +1197,8 @@ export const SETTINGS_FIELDS: readonly SettingsFieldSpec[] = [
   hoursField('idleHours', IDLE_HOURS_MAX),
   boolField('autoShareNewSessions'),
   boolField('allowRemoteEnvironments'),
+  boolField('allowRemoteWorkspaceManage', true),
+  workspaceRootsField('remoteWorkspaceRoots'),
   boolField('hideInactiveRemoteWorkspaces', true),
   boolField('telemetryEnabled', true),
   consentField('pluginBridgeConsent'),
@@ -1340,6 +1391,8 @@ export interface ZenRemoteFormState extends SettingsFormShellState {
   idleHours: SettingsFieldState
   autoShareNewSessions: SettingsFieldState
   allowRemoteEnvironments: SettingsFieldState
+  allowRemoteWorkspaceManage: SettingsFieldState
+  remoteWorkspaceRoots: SettingsFieldState
   hideInactiveRemoteWorkspaces: SettingsFieldState
   telemetryEnabled: SettingsFieldState
   /** The consent map's staged state (PB-5). No text control renders it — the
@@ -1580,8 +1633,16 @@ export class ZenRemoteSettingsForm {
     return this.scope.getSnapshot().value?.[field]
   }
 
+  private isWorkspaceRootsDisabled(): boolean {
+    const draft = this.staged.get('allowRemoteWorkspaceManage')
+    if (draft !== undefined && 'text' in draft) return draft.text === 'false'
+    if (draft !== undefined && 'clear' in draft) return false
+    return this.displayValue('allowRemoteWorkspaceManage') === false
+  }
+
   private anyInvalid(): boolean {
     return SETTINGS_FIELDS.some((spec) => {
+      if (spec.field === 'remoteWorkspaceRoots' && this.isWorkspaceRootsDisabled()) return false
       const draft = this.staged.get(spec.field)
       return draft !== undefined && 'text' in draft && spec.parse(draft.text) === undefined
     })
@@ -1597,9 +1658,12 @@ export class ZenRemoteSettingsForm {
         if (this.stored(spec.field)) ops.push({ op: 'unset', path: [spec.field] })
         continue
       }
-      if (draft.text === spec.format(this.displayValue(spec.field))) continue
+      const currentVal = this.displayValue(spec.field)
+      if (draft.text === spec.format(currentVal)) continue
       const write = spec.parse(draft.text)
       if (write === undefined) continue
+      if (write.kind === 'set' && sameFieldValue(write.value, currentVal)) continue
+      if (write.kind === 'clear' && Array.isArray(currentVal) && currentVal.length === 0) continue
       ops.push(write.kind === 'clear'
         ? { op: 'unset', path: [spec.field] }
         : { op: 'set', path: [spec.field], value: write.value })
@@ -1625,7 +1689,9 @@ export class ZenRemoteSettingsForm {
         : 'clear' in draft
           ? false
           : spec.parse(draft.text)?.kind === 'set'
-      const invalid = stagedText !== undefined && spec.parse(stagedText) === undefined
+      const invalid = !(spec.field === 'remoteWorkspaceRoots' && this.isWorkspaceRootsDisabled())
+        && stagedText !== undefined
+        && spec.parse(stagedText) === undefined
       fields[spec.field as SettingsFieldName] = {
         text,
         overridden,

@@ -483,7 +483,7 @@ test('sw: auth loss races reject in-flight plugin fetches/reads/401s without del
     assert.strictEqual(pluginFetches, 1, 'plugin 401 never falls back to a second whole-batch fetch')
     assert.strictEqual(harness.putCalls.length, putsBefore, 'plugin 401 writes no cache entries')
     assert.ok(harness.clientMessages.some((m) => m.type === 'dsh-pwa-auth-lost'), 'plugin 401 broadcasts auth-lost')
-    assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-nav-v6'))
+    assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-nav-v7'))
     assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-runtime-v4'))
     assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-plugins-v1'))
     assert.ok(harness.deletedCaches.includes('dsh-mobile-pwa-shell-v8'))

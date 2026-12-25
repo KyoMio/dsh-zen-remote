@@ -690,6 +690,41 @@ test('repinPeerKey: only an explicit call moves the anchor, and it verifies firs
   assert.equal(readStateFile(file).pinnedPeers[fresh.nodeId].publicKeyHex, fresh.publicKeyHex)
 })
 
+test('verifyOrPinPeerKey and repinPeerKey reject uppercase nodeId so existing pins cannot be bypassed or dropped on reload', (t) => {
+  const { verifyOrPinPeerKey, repinPeerKey, writeStateFile, readStateFile } = mod
+  const file = tempStateFile(t)
+
+  let peer = peerCrypto.generatePeerIdentity()
+  while (!/[a-f]/.test(peer.nodeId)) peer = peerCrypto.generatePeerIdentity()
+  const upperId = peer.nodeId.toUpperCase()
+  const other = peerCrypto.generatePeerIdentity()
+
+  // Seed an existing lowercase pin for peer.nodeId holding a different key.
+  writeStateFile(file, (current) => ({
+    ...current,
+    version: 1,
+    pinnedPeers: { [peer.nodeId]: { publicKeyHex: other.publicKeyHex, firstSeenAt: 10, updatedAt: 20 } },
+  }))
+
+  // Passing uppercase nodeId must be rejected as invalid-self-cert, never bypass
+  // the existing pin with pinned-new, and never persist an uppercase key.
+  assert.deepEqual(verifyOrPinPeerKey(file, upperId, peer.publicKeyHex, 30), { ok: false, code: 'invalid-self-cert' })
+  assert.equal(repinPeerKey(file, upperId, peer.publicKeyHex, 30), false)
+  const rawAfter = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.deepEqual(Object.keys(rawAfter.pinnedPeers), [peer.nodeId])
+  assert.equal(readStateFile(file).pinnedPeers[peer.nodeId].publicKeyHex, other.publicKeyHex)
+
+  // Even for an unpinned peer, uppercase nodeId must not be written (otherwise
+  // normalizePinnedPeers would silently drop it on the next read).
+  let fresh = peerCrypto.generatePeerIdentity()
+  while (!/[a-f]/.test(fresh.nodeId)) fresh = peerCrypto.generatePeerIdentity()
+  const freshUpper = fresh.nodeId.toUpperCase()
+  assert.deepEqual(verifyOrPinPeerKey(file, freshUpper, fresh.publicKeyHex, 40), { ok: false, code: 'invalid-self-cert' })
+  assert.equal(repinPeerKey(file, freshUpper, fresh.publicKeyHex, 40), false)
+  assert.equal(readStateFile(file).pinnedPeers[fresh.nodeId], undefined)
+  assert.equal(readStateFile(file).pinnedPeers[freshUpper], undefined)
+})
+
 test('the peer fields ride the write belt: a pairing write never wipes identity/network/pins (PG-2)', (t) => {
   const { ensurePeerIdentity, writePeerNetwork, verifyOrPinPeerKey, upsertPairedServer, readStateFile } = mod
   const file = tempStateFile(t)

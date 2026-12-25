@@ -11,6 +11,7 @@ const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
 const INDEX_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'index.js')).href
 const STATE_STORE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'state-store.js')).href
@@ -347,16 +348,17 @@ function makeMinimalApplyCtx() {
 test('MF-03: overlapping apply rows share one client per state file and dispose only after the last lease releases', async (t) => {
   const index = await import(INDEX_URL)
   const { readPairingOAuth, writePairingOAuth } = await import(STATE_STORE_URL)
+  const cleanup = createCleanupStack(t)
   const previousHome = process.env.DSH_HOME
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-oauth-mf03-'))
   process.env.DSH_HOME = home
-  t.after(() => {
+  cleanup.rmTempDir(home)
+  cleanup.add(() => {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
-    fs.rmSync(home, { recursive: true, force: true })
   })
   const gateway = await startCompactRefreshGateway({ refreshDelayMs: 60 })
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
   const file = path.join(home, 'zen-remote-state.json')
   const now = Date.now()
   writePairingOAuth(file, {
@@ -392,6 +394,7 @@ test('MF-03: overlapping apply rows share one client per state file and dispose 
 test('MF-06: VAPID 5s-style polling respects refresh backoff and never profiles an expired access token', async (t) => {
   const index = await import(INDEX_URL)
   const { readPairingOAuth, writePairingOAuth } = await import(STATE_STORE_URL)
+  const cleanup = createCleanupStack(t)
   const previousHome = process.env.DSH_HOME
   const previousVapidEnv = process.env.LAN_GATE_VAPID_SUBJECT
   const previousTelemetryEnv = process.env.ZR_TELEMETRY
@@ -399,17 +402,17 @@ test('MF-06: VAPID 5s-style polling respects refresh backoff and never profiles 
   delete process.env.LAN_GATE_VAPID_SUBJECT
   process.env.ZR_TELEMETRY = '0'
   process.env.DSH_HOME = home
-  t.after(() => {
+  cleanup.rmTempDir(home)
+  cleanup.add(() => {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
     if (previousVapidEnv === undefined) delete process.env.LAN_GATE_VAPID_SUBJECT
     else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
     if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
     else process.env.ZR_TELEMETRY = previousTelemetryEnv
-    fs.rmSync(home, { recursive: true, force: true })
   })
   const gateway = await startCompactRefreshGateway({ mode: '503' })
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
   const file = path.join(home, 'zen-remote-state.json')
   const now = Date.now()
   writePairingOAuth(file, {
@@ -425,7 +428,7 @@ test('MF-06: VAPID 5s-style polling respects refresh backoff and never profiles 
     webServer: { register: () => () => {} },
     connection: { admit: () => ({ peer: {} }) },
   })
-  t.after(() => { for (const stop of harness.record.effects) stop() })
+  cleanup.add(() => { for (const stop of harness.record.effects) stop() })
   index.apply(harness.ctx, { role: 'host', port: gateway.port, vapidSubject: 'mailto:admin@localhost' })
   const gw = harness.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway').config
   gw.gatewayEvent('spawn', { port: gateway.port, generation: 1 })
@@ -447,6 +450,7 @@ test('MF-06: VAPID 5s-style polling respects refresh backoff and never profiles 
 test('MF-06: earlyExpiry access token in backoff serves profile at most once and never storms /token', async (t) => {
   const index = await import(INDEX_URL)
   const { readPairingOAuth, writePairingOAuth } = await import(STATE_STORE_URL)
+  const cleanup = createCleanupStack(t)
   const previousHome = process.env.DSH_HOME
   const previousVapidEnv = process.env.LAN_GATE_VAPID_SUBJECT
   const previousTelemetryEnv = process.env.ZR_TELEMETRY
@@ -454,17 +458,17 @@ test('MF-06: earlyExpiry access token in backoff serves profile at most once and
   delete process.env.LAN_GATE_VAPID_SUBJECT
   process.env.ZR_TELEMETRY = '0'
   process.env.DSH_HOME = home
-  t.after(() => {
+  cleanup.rmTempDir(home)
+  cleanup.add(() => {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
     if (previousVapidEnv === undefined) delete process.env.LAN_GATE_VAPID_SUBJECT
     else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
     if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
     else process.env.ZR_TELEMETRY = previousTelemetryEnv
-    fs.rmSync(home, { recursive: true, force: true })
   })
   const gateway = await startCompactRefreshGateway({ mode: '503' })
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
   const file = path.join(home, 'zen-remote-state.json')
   const now = Date.now()
   writePairingOAuth(file, {
@@ -480,7 +484,7 @@ test('MF-06: earlyExpiry access token in backoff serves profile at most once and
     webServer: { register: () => () => {} },
     connection: { admit: () => ({ peer: {} }) },
   })
-  t.after(() => { for (const stop of harness.record.effects) stop() })
+  cleanup.add(() => { for (const stop of harness.record.effects) stop() })
   index.apply(harness.ctx, { role: 'host', port: gateway.port, vapidSubject: 'mailto:admin@localhost' })
   const gw = harness.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway').config
   gw.gatewayEvent('spawn', { port: gateway.port, generation: 1 })
@@ -502,6 +506,7 @@ test('MF-06: earlyExpiry access token in backoff serves profile at most once and
 test('R2-06: switching away from the applied OAuth account clears its VAPID subject while respecting the new account backoff', async (t) => {
   const index = await import(INDEX_URL)
   const { readPairingOAuth, writePairingOAuth } = await import(STATE_STORE_URL)
+  const cleanup = createCleanupStack(t)
   const previousHome = process.env.DSH_HOME
   const previousVapidEnv = process.env.LAN_GATE_VAPID_SUBJECT
   const previousTelemetryEnv = process.env.ZR_TELEMETRY
@@ -509,17 +514,17 @@ test('R2-06: switching away from the applied OAuth account clears its VAPID subj
   delete process.env.LAN_GATE_VAPID_SUBJECT
   process.env.ZR_TELEMETRY = '0'
   process.env.DSH_HOME = home
-  t.after(() => {
+  cleanup.rmTempDir(home)
+  cleanup.add(() => {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
     if (previousVapidEnv === undefined) delete process.env.LAN_GATE_VAPID_SUBJECT
     else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
     if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
     else process.env.ZR_TELEMETRY = previousTelemetryEnv
-    fs.rmSync(home, { recursive: true, force: true })
   })
   const gateway = await startCompactRefreshGateway({ mode: 'ok' })
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
   const file = path.join(home, 'zen-remote-state.json')
   const now = Date.now()
   writePairingOAuth(file, {
@@ -535,7 +540,7 @@ test('R2-06: switching away from the applied OAuth account clears its VAPID subj
     webServer: { register: () => () => {} },
     connection: { admit: () => ({ peer: {} }) },
   })
-  t.after(() => { for (const stop of harness.record.effects) stop() })
+  cleanup.add(() => { for (const stop of harness.record.effects) stop() })
   index.apply(harness.ctx, { role: 'host', port: gateway.port, vapidSubject: 'mailto:admin@localhost' })
   const gw = harness.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway').config
   gw.gatewayEvent('spawn', { port: gateway.port, generation: 1 })
@@ -576,6 +581,7 @@ test('R2-06: switching away from the applied OAuth account clears its VAPID subj
 test('R2-06: same applied account identity keeps the VAPID subject while its access token refreshes in backoff', async (t) => {
   const index = await import(INDEX_URL)
   const { readPairingOAuth, writePairingOAuth } = await import(STATE_STORE_URL)
+  const cleanup = createCleanupStack(t)
   const previousHome = process.env.DSH_HOME
   const previousVapidEnv = process.env.LAN_GATE_VAPID_SUBJECT
   const previousTelemetryEnv = process.env.ZR_TELEMETRY
@@ -583,17 +589,17 @@ test('R2-06: same applied account identity keeps the VAPID subject while its acc
   delete process.env.LAN_GATE_VAPID_SUBJECT
   process.env.ZR_TELEMETRY = '0'
   process.env.DSH_HOME = home
-  t.after(() => {
+  cleanup.rmTempDir(home)
+  cleanup.add(() => {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
     if (previousVapidEnv === undefined) delete process.env.LAN_GATE_VAPID_SUBJECT
     else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
     if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
     else process.env.ZR_TELEMETRY = previousTelemetryEnv
-    fs.rmSync(home, { recursive: true, force: true })
   })
   const gateway = await startCompactRefreshGateway({ mode: 'ok' })
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
   const file = path.join(home, 'zen-remote-state.json')
   const now = Date.now()
   writePairingOAuth(file, {
@@ -609,7 +615,7 @@ test('R2-06: same applied account identity keeps the VAPID subject while its acc
     webServer: { register: () => () => {} },
     connection: { admit: () => ({ peer: {} }) },
   })
-  t.after(() => { for (const stop of harness.record.effects) stop() })
+  cleanup.add(() => { for (const stop of harness.record.effects) stop() })
   index.apply(harness.ctx, { role: 'host', port: gateway.port, vapidSubject: 'mailto:admin@localhost' })
   const gw = harness.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway').config
   gw.gatewayEvent('spawn', { port: gateway.port, generation: 1 })
@@ -641,6 +647,7 @@ test('R2-06: same applied account identity keeps the VAPID subject while its acc
 test('R3-02: in-flight first VAPID write keeps its applied key so switching to a backed-off account clears A', async (t) => {
   const index = await import(INDEX_URL)
   const { readPairingOAuth, writePairingOAuth } = await import(STATE_STORE_URL)
+  const cleanup = createCleanupStack(t)
   const previousHome = process.env.DSH_HOME
   const previousVapidEnv = process.env.LAN_GATE_VAPID_SUBJECT
   const previousTelemetryEnv = process.env.ZR_TELEMETRY
@@ -648,17 +655,17 @@ test('R3-02: in-flight first VAPID write keeps its applied key so switching to a
   delete process.env.LAN_GATE_VAPID_SUBJECT
   process.env.ZR_TELEMETRY = '0'
   process.env.DSH_HOME = home
-  t.after(() => {
+  cleanup.rmTempDir(home)
+  cleanup.add(() => {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
     if (previousVapidEnv === undefined) delete process.env.LAN_GATE_VAPID_SUBJECT
     else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
     if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
     else process.env.ZR_TELEMETRY = previousTelemetryEnv
-    fs.rmSync(home, { recursive: true, force: true })
   })
   const gateway = await startCompactRefreshGateway({ mode: 'ok', hotDelayMs: 180 })
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
   const file = path.join(home, 'zen-remote-state.json')
   const now = Date.now()
   writePairingOAuth(file, {
@@ -674,7 +681,7 @@ test('R3-02: in-flight first VAPID write keeps its applied key so switching to a
     webServer: { register: () => () => {} },
     connection: { admit: () => ({ peer: {} }) },
   })
-  t.after(() => { for (const stop of harness.record.effects) stop() })
+  cleanup.add(() => { for (const stop of harness.record.effects) stop() })
   index.apply(harness.ctx, { role: 'host', port: gateway.port, vapidSubject: 'mailto:admin@localhost' })
   const gw = harness.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway').config
   gw.gatewayEvent('spawn', { port: gateway.port, generation: 1 })
@@ -710,11 +717,11 @@ test('R3-02: in-flight first VAPID write keeps its applied key so switching to a
   assert.deepEqual(readPairingOAuth(file), accountB)
 })
 
-test('R3-02: explicit logout with clear failure leaves the shared client canceled and still clears the gateway OAuth VAPID slot', async (t) => {
-  if (process.platform === 'win32') return
+test('R3-02: explicit logout with clear failure leaves the shared client canceled and still clears the gateway OAuth VAPID slot', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
   const index = await import(INDEX_URL)
   const routes = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'client-routes.js')).href)
   const { readPairingOAuth, writePairingOAuth } = await import(STATE_STORE_URL)
+  const cleanup = createCleanupStack(t)
   const previousHome = process.env.DSH_HOME
   const previousVapidEnv = process.env.LAN_GATE_VAPID_SUBJECT
   const previousTelemetryEnv = process.env.ZR_TELEMETRY
@@ -723,18 +730,20 @@ test('R3-02: explicit logout with clear failure leaves the shared client cancele
   delete process.env.LAN_GATE_VAPID_SUBJECT
   process.env.ZR_TELEMETRY = '0'
   process.env.DSH_HOME = home
-  t.after(() => {
-    try { fs.chmodSync(home, originalMode) } catch {}
+  cleanup.rmTempDir(home)
+  cleanup.add(() => {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
     if (previousVapidEnv === undefined) delete process.env.LAN_GATE_VAPID_SUBJECT
     else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
     if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
     else process.env.ZR_TELEMETRY = previousTelemetryEnv
-    fs.rmSync(home, { recursive: true, force: true })
+  })
+  cleanup.add(() => {
+    try { fs.chmodSync(home, originalMode) } catch {}
   })
   const gateway = await startCompactRefreshGateway({ mode: 'ok' })
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
   const file = path.join(home, 'zen-remote-state.json')
   const now = Date.now()
   const seeded = {
@@ -757,7 +766,7 @@ test('R3-02: explicit logout with clear failure leaves the shared client cancele
     },
     connection: { admit: () => ({ peer: {} }) },
   })
-  t.after(() => { for (const stop of harness.record.effects) stop() })
+  cleanup.add(() => { for (const stop of harness.record.effects) stop() })
   index.apply(harness.ctx, { role: 'peer', port: gateway.port, vapidSubject: 'mailto:admin@localhost' })
   assert.ok(registeredHandler, 'client route handler registered')
   const gw = harness.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway').config
@@ -768,7 +777,7 @@ test('R3-02: explicit logout with clear failure leaves the shared client cancele
 
   const server = http.createServer((req, res) => { void registeredHandler(req, res) })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  t.after(async () => {
+  cleanup.add(async () => {
     server.closeAllConnections?.()
     await new Promise((resolve) => server.close(() => resolve()))
   })
@@ -798,6 +807,7 @@ test('R3-02: explicit logout with clear failure leaves the shared client cancele
 test('R4-01: failed B VAPID write keeps A possibly applied so B expiry in backoff clears A', async (t) => {
   const index = await import(INDEX_URL)
   const { readPairingOAuth, writePairingOAuth } = await import(STATE_STORE_URL)
+  const cleanup = createCleanupStack(t)
   const previousHome = process.env.DSH_HOME
   const previousVapidEnv = process.env.LAN_GATE_VAPID_SUBJECT
   const previousTelemetryEnv = process.env.ZR_TELEMETRY
@@ -805,17 +815,17 @@ test('R4-01: failed B VAPID write keeps A possibly applied so B expiry in backof
   delete process.env.LAN_GATE_VAPID_SUBJECT
   process.env.ZR_TELEMETRY = '0'
   process.env.DSH_HOME = home
-  t.after(() => {
+  cleanup.rmTempDir(home)
+  cleanup.add(() => {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
     if (previousVapidEnv === undefined) delete process.env.LAN_GATE_VAPID_SUBJECT
     else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
     if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
     else process.env.ZR_TELEMETRY = previousTelemetryEnv
-    fs.rmSync(home, { recursive: true, force: true })
   })
   const gateway = await startCompactRefreshGateway({ mode: 'ok' })
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
   const file = path.join(home, 'zen-remote-state.json')
   const now = Date.now()
   writePairingOAuth(file, {
@@ -831,7 +841,7 @@ test('R4-01: failed B VAPID write keeps A possibly applied so B expiry in backof
     webServer: { register: () => () => {} },
     connection: { admit: () => ({ peer: {} }) },
   })
-  t.after(() => { for (const stop of harness.record.effects) stop() })
+  cleanup.add(() => { for (const stop of harness.record.effects) stop() })
   index.apply(harness.ctx, { role: 'host', port: gateway.port, vapidSubject: 'mailto:admin@localhost' })
   const gw = harness.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway').config
   gw.gatewayEvent('spawn', { port: gateway.port, generation: 1 })
@@ -898,6 +908,7 @@ test('R4-01: failed B VAPID write keeps A possibly applied so B expiry in backof
 test('R5-01: same-email authorization key switch only converges the possible-applied set after confirmation', async (t) => {
   const index = await import(INDEX_URL)
   const { readPairingOAuth, writePairingOAuth } = await import(STATE_STORE_URL)
+  const cleanup = createCleanupStack(t)
   const previousHome = process.env.DSH_HOME
   const previousVapidEnv = process.env.LAN_GATE_VAPID_SUBJECT
   const previousTelemetryEnv = process.env.ZR_TELEMETRY
@@ -905,17 +916,17 @@ test('R5-01: same-email authorization key switch only converges the possible-app
   delete process.env.LAN_GATE_VAPID_SUBJECT
   process.env.ZR_TELEMETRY = '0'
   process.env.DSH_HOME = home
-  t.after(() => {
+  cleanup.rmTempDir(home)
+  cleanup.add(() => {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
     if (previousVapidEnv === undefined) delete process.env.LAN_GATE_VAPID_SUBJECT
     else process.env.LAN_GATE_VAPID_SUBJECT = previousVapidEnv
     if (previousTelemetryEnv === undefined) delete process.env.ZR_TELEMETRY
     else process.env.ZR_TELEMETRY = previousTelemetryEnv
-    fs.rmSync(home, { recursive: true, force: true })
   })
   const gateway = await startCompactRefreshGateway({ mode: 'ok' })
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
   const file = path.join(home, 'zen-remote-state.json')
   const now = Date.now()
   const subject = 'mailto:oauth-user@example.com'
@@ -933,7 +944,7 @@ test('R5-01: same-email authorization key switch only converges the possible-app
     webServer: { register: () => () => {} },
     connection: { admit: () => ({ peer: {} }) },
   })
-  t.after(() => { for (const stop of harness.record.effects) stop() })
+  cleanup.add(() => { for (const stop of harness.record.effects) stop() })
   index.apply(harness.ctx, { role: 'host', port: gateway.port, vapidSubject: 'mailto:admin@localhost' })
   const gw = harness.record.plugins.find((p) => p.module?.name === 'dsh-zen-remote-gateway').config
   gw.gatewayEvent('spawn', { port: gateway.port, generation: 1 })

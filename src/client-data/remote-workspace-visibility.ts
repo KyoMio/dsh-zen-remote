@@ -20,12 +20,49 @@ export interface RemoteWorkspaceVisibilityState {
   readonly archivedIds: readonly string[]
   readonly sessionsById: Readonly<Record<string, RemoteSessionVisibilityInfo | undefined>>
   readonly currentSessionId?: string | undefined
+  readonly pinnedWorkspaceIds?: ReadonlySet<string> | undefined
+}
+
+const pinnedVisibleRemoteWorkspaces = new Set<string>()
+const pinnedVisibleListeners = new Set<() => void>()
+
+function notifyPinnedVisibleListeners(): void {
+  for (const listener of [...pinnedVisibleListeners]) listener()
+}
+
+export function pinVisibleRemoteWorkspace(workspaceId: string): void {
+  if (workspaceId === '' || !isVirtual(workspaceId) || pinnedVisibleRemoteWorkspaces.has(workspaceId)) return
+  pinnedVisibleRemoteWorkspaces.add(workspaceId)
+  notifyPinnedVisibleListeners()
+}
+
+export function unpinVisibleRemoteWorkspace(workspaceId: string): void {
+  if (!pinnedVisibleRemoteWorkspaces.delete(workspaceId)) return
+  notifyPinnedVisibleListeners()
+}
+
+export function clearPinnedVisibleRemoteWorkspaces(): void {
+  if (pinnedVisibleRemoteWorkspaces.size === 0) return
+  pinnedVisibleRemoteWorkspaces.clear()
+  notifyPinnedVisibleListeners()
+}
+
+export function getPinnedVisibleRemoteWorkspaces(): ReadonlySet<string> {
+  return pinnedVisibleRemoteWorkspaces
+}
+
+export function subscribePinnedVisibleRemoteWorkspaces(listener: () => void): () => void {
+  pinnedVisibleListeners.add(listener)
+  return () => {
+    pinnedVisibleListeners.delete(listener)
+  }
 }
 
 /**
  * Return true when a workspace should remain visible in the sidebar when
  * "hide inactive remote workspaces" is enabled:
  * - Local workspaces (non-`zr~` ids) are ALWAYS visible.
+ * - A pinned remote workspace (freshly created in this session) stays visible.
  * - A remote workspace hosting `currentSessionId` is visible while open.
  * - Otherwise, at least one session in `sessionIds` must be non-archived and
  *   neither a subagent nor an unopen blank placeholder.
@@ -36,6 +73,7 @@ export function hasActiveRemoteSession(
   archivedSet: ReadonlySet<string> = new Set(state.archivedIds),
 ): boolean {
   if (!isVirtual(workspace.workspaceId)) return true
+  if (state.pinnedWorkspaceIds?.has(workspace.workspaceId) === true) return true
   if (state.currentSessionId !== undefined && workspace.sessionIds.includes(state.currentSessionId)) {
     return true
   }

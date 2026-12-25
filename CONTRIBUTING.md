@@ -27,10 +27,11 @@ Thanks for your interest in contributing to `dsh-zen-remote`! This repository is
 ### Commands
 
 ```sh
-pnpm install   # install workspace dependencies
-pnpm build     # clean and build lib/ (gitignored; generated on prepack for npm)
-pnpm verify    # typecheck (host + client) + orphan-lib check + comment governance
-pnpm test      # full test suite + doc-version check (set ZR_TEST_CONCURRENCY=2 if needed)
+pnpm install      # install workspace dependencies
+pnpm build        # clean and build lib/ (gitignored; generated on prepack for npm)
+pnpm verify       # typecheck (host + client) + orphan-lib check + comment governance
+pnpm test         # full test suite + doc-version check (set ZR_TEST_CONCURRENCY=2 if needed)
+pnpm test:pwa-ui  # Playwright PWA/mobile/desktop UI contract check (scripts/verify-pwa-ui.mjs)
 ```
 
 If your change touches `gateway-server/`, also run its own suite:
@@ -90,10 +91,11 @@ By contributing to this repository, you agree that your contributions will be li
 #### 常用命令
 
 ```sh
-pnpm install   # 安装依赖
-pnpm build     # 清理并编译 lib/（不入 Git，npm 发包时由 prepack 自动构建）
-pnpm verify    # 前后端类型检查 + 残留产物门禁 + 注释治理门禁
-pnpm test      # 全量测试 + 文档版本一致性检查（低配环境可加 ZR_TEST_CONCURRENCY=2）
+pnpm install      # 安装依赖
+pnpm build        # 清理并编译 lib/（不入 Git，npm 发包时由 prepack 自动构建）
+pnpm verify       # 前后端类型检查 + 残留产物门禁 + 注释治理门禁
+pnpm test         # 全量测试 + 文档版本一致性检查（低配环境可加 ZR_TEST_CONCURRENCY=2）
+pnpm test:pwa-ui  # Playwright 移动端/PWA/桌面 UI 契约校验（scripts/verify-pwa-ui.mjs）
 ```
 
 如果改动涉及 `gateway-server/`，请同时跑通网关子包校验：

@@ -32,6 +32,7 @@ import { readFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { join } from 'node:path'
 import z from '@deepseek-ai/schemastery'
+import { isFullyQualifiedPath } from './client-data/remote-path.js'
 
 /** Where a resolved field value came from, in resolution order. */
 export type ConfigSource = 'env' | 'row' | 'file' | 'default'
@@ -138,6 +139,13 @@ export interface ZenRemoteConfig {
   /** Authorize paired remote clients to inspect and select this host's remote
    * execution environments (`environmentOption/*`). Default: false. */
   allowRemoteEnvironments: boolean
+  /** Authorize PWA and paired remote clients to browse directories and manage
+   * workspaces on this host. Volatile, read live per request. Default: true. */
+  allowRemoteWorkspaceManage: boolean
+  /** Optional allowlist of absolute directory roots for remote directory
+   * browsing and workspace management. Empty means all directories readable by
+   * the host account. Volatile, read live per request. Default: []. */
+  remoteWorkspaceRoots: string[]
   /** Anonymous diagnostics default to on. ZR_TELEMETRY=0 and DO_NOT_TRACK=1 override this setting. */
   telemetryEnabled: boolean
 }
@@ -177,6 +185,8 @@ export const DEFAULTS: ZenRemoteConfig = {
   hideInactiveRemoteWorkspaces: true,
   hostedAutoApproveSameAccount: true,
   allowRemoteEnvironments: false,
+  allowRemoteWorkspaceManage: true,
+  remoteWorkspaceRoots: [],
   telemetryEnabled: true,
 }
 
@@ -326,6 +336,47 @@ function boolLike(value: unknown): boolean | undefined {
   if (value === true || value === 1 || value === '1') return true
   if (value === false || value === 0 || value === '0') return false
   return undefined
+}
+
+/** Split an env/string root list on commas, semicolons, or newlines (never
+ * colons, so Windows drive prefixes such as `C:\work` stay intact). */
+function splitWorkspaceRoots(raw: string): string[] {
+  return raw.split(/[,;\r\n]+/).map((item) => item.trim()).filter((item) => item.length > 0)
+}
+
+function isValidWorkspaceRootSyntax(entry: string): boolean {
+  if (entry.startsWith('//')) return isFullyQualifiedPath(entry, 'win32')
+  return isFullyQualifiedPath(entry, 'posix') || isFullyQualifiedPath(entry, 'win32')
+}
+
+function parseWorkspaceRoots(cleaned: string[]): string[] | undefined {
+  if (cleaned.length === 0) return undefined
+  return cleaned.every(isValidWorkspaceRootSyntax) ? cleaned : undefined
+}
+
+/** `remoteWorkspaceRoots`: an array of strings (trimmed, empty entries dropped)
+ * or a comma/semicolon/newline-separated string. An explicit empty array `[]`
+ * clears the allowlist; a non-empty array or string containing only blanks or
+ * any syntactically invalid path stays transparent so a typo falls back to
+ * the next layer instead of clobbering it. */
+function workspaceRoots(value: unknown): string[] | undefined {
+  if (Array.isArray(value) && value.every((item) => typeof item === 'string')) {
+    if (value.length === 0) return []
+    const cleaned = value.map((item) => item.trim()).filter((item) => item.length > 0)
+    return parseWorkspaceRoots(cleaned)
+  }
+  if (typeof value === 'string') {
+    return parseWorkspaceRoots(splitWorkspaceRoots(value))
+  }
+  return undefined
+}
+
+function envWorkspaceRoots(name: string): (env: NodeJS.ProcessEnv) => string[] | undefined {
+  return (env) => {
+    const raw = env[name]
+    if (raw === undefined) return undefined
+    return parseWorkspaceRoots(splitWorkspaceRoots(raw))
+  }
 }
 
 /** Comma-separated proxy list: a string verbatim, or an all-string array
@@ -531,6 +582,8 @@ const FIELDS: { [K in keyof ZenRemoteConfig]: FieldResolver<ZenRemoteConfig[K]> 
   hideInactiveRemoteWorkspaces: { row: boolLike, file: boolLike },
   hostedAutoApproveSameAccount: { env: envBool('LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT', (raw) => raw === 'true' || raw === '1'), row: boolLike, file: boolLike },
   allowRemoteEnvironments: { row: boolLike, file: boolLike },
+  allowRemoteWorkspaceManage: { row: boolLike, file: boolLike },
+  remoteWorkspaceRoots: { env: envWorkspaceRoots('LAN_GATE_REMOTE_WORKSPACE_ROOTS'), row: workspaceRoots, file: workspaceRoots },
   telemetryEnabled: {
     env: (env) => {
       const dnt = env.DO_NOT_TRACK?.trim().toLowerCase()
@@ -638,6 +691,8 @@ export function resolveConfig(
     hideInactiveRemoteWorkspaces: resolveField('hideInactiveRemoteWorkspaces', safeRow, safeFile, env, sources),
     hostedAutoApproveSameAccount: resolveField('hostedAutoApproveSameAccount', safeRow, safeFile, env, sources),
     allowRemoteEnvironments: resolveField('allowRemoteEnvironments', safeRow, safeFile, env, sources),
+    allowRemoteWorkspaceManage: resolveField('allowRemoteWorkspaceManage', safeRow, safeFile, env, sources),
+    remoteWorkspaceRoots: resolveField('remoteWorkspaceRoots', safeRow, safeFile, env, sources),
     telemetryEnabled: resolveField('telemetryEnabled', safeRow, safeFile, env, sources),
   }
   return { values, sources }
@@ -776,6 +831,8 @@ export const Config = z.object({
   hideInactiveRemoteWorkspaces: z.any().volatile(),
   hostedAutoApproveSameAccount: z.any().volatile(),
   allowRemoteEnvironments: z.any().volatile(),
+  allowRemoteWorkspaceManage: z.any().volatile(),
+  remoteWorkspaceRoots: z.any().volatile(),
   telemetryEnabled: z.any().volatile(),
   // Client-half knobs (T16): where the phone finds the gateway, and the
   // pairing token it presents. `role('secret')` keeps the token out of every

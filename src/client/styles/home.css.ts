@@ -229,24 +229,9 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
        old single black favicon or the new white one) to a black silhouette,
        making light mode correct for both hosts; the dark-theme rules below
        re-invert it to white. */
-    filter: brightness(0);
-  }
-  /* Dark theme (real-device report, 2026-08-17): force a white silhouette
-     regardless of the source image's own colors — brightness(0) collapses
-     every opaque pixel to black first, invert(1) then flips that to white;
-     transparent pixels stay transparent either way. Three dark signals,
-     deliberately redundant: the pre-rc.3 body[data-ds-dark-theme] marker,
-     and rc.3's resolved <html data-ds-theme-source> ("dark" pinned, or
-     "system" under a dark OS — rc.3 stamps the resolved scheme on
-     html[style] with no body attribute until the first theme flip). */
-  body[data-ds-dark-theme] [data-mobile-nav="home-logo"],
-  html[data-ds-theme-source="dark"] [data-mobile-nav="home-logo"] {
-    filter: brightness(0) invert(1);
-  }
-  @media (prefers-color-scheme: dark) {
-    html[data-ds-theme-source="system"] [data-mobile-nav="home-logo"] {
-      filter: brightness(0) invert(1);
-    }
+    /* Theme-aware silhouette filter driven by --zr-home-logo-filter in
+       a11y-tokens.css.ts (black in light theme, white in all dark paths). */
+    filter: var(--zr-home-logo-filter, brightness(0));
   }
   [data-mobile-nav="ws-switch"] {
     display: inline-flex;
@@ -297,12 +282,12 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     margin-right: auto;
     flex: 0 0 auto;
     overflow: visible;
-    --zr-mws-online-dot: var(--dsw-alias-state-success-primary, #16a34a);
-    --zr-mws-offline-dot: var(--dsw-alias-label-tertiary, #9ca3af);
-    --zr-mws-unknown-dot: var(--dsw-alias-state-warn-primary, #d97706);
-    --zr-mws-error-dot: var(--dsw-alias-state-error-primary, #dc2626);
-    --zr-mws-online-pulse: rgba(22, 163, 74, 0.45);
-    --zr-mws-unknown-pulse: rgba(217, 119, 6, 0.35);
+    --zr-mws-online-dot: var(--dsw-alias-state-success-primary, var(--zr-ok, #1e7346));
+    --zr-mws-offline-dot: var(--dsw-alias-label-tertiary, var(--zr-label-tertiary, #595f6b));
+    --zr-mws-unknown-dot: var(--dsw-alias-state-warn-primary, var(--zr-warn, #8a5508));
+    --zr-mws-error-dot: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
+    --zr-mws-online-pulse: var(--zr-pulse-online, rgba(22, 163, 74, 0.45));
+    --zr-mws-unknown-pulse: var(--zr-pulse-unknown, rgba(217, 119, 6, 0.35));
   }
   [data-mobile-nav="ws-switch"] > [data-mobile-nav="ws-remote-meta"] {
     overflow: visible;
@@ -316,9 +301,9 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     font-size: 10px;
     line-height: 16px;
     font-weight: 500;
-    color: var(--dsw-alias-label-secondary, #4b5563);
-    background: var(--dsw-alias-bg-module-platform, rgba(0, 0, 0, 0.06));
-    border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12));
+    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
+    background: var(--dsw-alias-bg-module-platform, var(--zr-ws-host-bg, rgba(0, 0, 0, 0.06)));
+    border: 0.5px solid var(--dsw-alias-border-l2, var(--zr-ws-host-border, rgba(0, 0, 0, 0.12)));
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -382,34 +367,6 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
       animation: none;
     }
   }
-  body[data-ds-dark-theme] [data-mobile-nav="ws-remote-host"],
-  html[data-ds-theme-source="dark"] [data-mobile-nav="ws-remote-host"] {
-    color: var(--dsw-alias-label-secondary, #d1d5db);
-    background: var(--dsw-alias-bg-module-platform, rgba(255, 255, 255, 0.08));
-    border-color: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.16));
-  }
-  body[data-ds-dark-theme] [data-mobile-nav="ws-remote-meta"],
-  html[data-ds-theme-source="dark"] [data-mobile-nav="ws-remote-meta"] {
-    --zr-mws-online-dot: var(--dsw-alias-state-success-primary, #22c55e);
-    --zr-mws-unknown-dot: var(--dsw-alias-state-warn-primary, #fbbf24);
-    --zr-mws-error-dot: var(--dsw-alias-state-error-primary, #f87171);
-    --zr-mws-online-pulse: rgba(34, 197, 94, 0.4);
-    --zr-mws-unknown-pulse: rgba(251, 191, 36, 0.35);
-  }
-  @media (prefers-color-scheme: dark) {
-    html[data-ds-theme-source="system"] [data-mobile-nav="ws-remote-host"] {
-      color: var(--dsw-alias-label-secondary, #d1d5db);
-      background: var(--dsw-alias-bg-module-platform, rgba(255, 255, 255, 0.08));
-      border-color: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.16));
-    }
-    html[data-ds-theme-source="system"] [data-mobile-nav="ws-remote-meta"] {
-      --zr-mws-online-dot: var(--dsw-alias-state-success-primary, #22c55e);
-      --zr-mws-unknown-dot: var(--dsw-alias-state-warn-primary, #fbbf24);
-      --zr-mws-error-dot: var(--dsw-alias-state-error-primary, #f87171);
-      --zr-mws-online-pulse: rgba(34, 197, 94, 0.4);
-      --zr-mws-unknown-pulse: rgba(251, 191, 36, 0.35);
-    }
-  }
 
   /* Session list: rounded cards, not bordered rows (real-device round 2
      follow-up, 2026-08-17 — reference: Claude Code mobile app's session
@@ -449,18 +406,12 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
        list scrolls. */
     flex: 0 0 auto;
     touch-action: pan-y;
-    box-shadow: 0 1px 3px rgba(0, 0, 0, .06), 0 4px 12px rgba(0, 0, 0, .05);
-  }
-  body[data-ds-dark-theme] [data-mobile-nav="home-swipe"] {
-    box-shadow: none;
+    box-shadow: var(--zr-home-swipe-shadow, 0 1px 3px rgba(0, 0, 0, .06), 0 4px 12px rgba(0, 0, 0, .05));
   }
   /* Press = settle toward the page (mirrors the card's own :active swap,
      which the clip made invisible at wrapper level). */
   [data-mobile-nav="home-swipe"]:has([data-mobile-nav="home-row"]:active) {
-    box-shadow: 0 1px 2px rgba(0, 0, 0, .05);
-  }
-  body[data-ds-dark-theme] [data-mobile-nav="home-swipe"]:has([data-mobile-nav="home-row"]:active) {
-    box-shadow: none;
+    box-shadow: var(--zr-home-swipe-active-shadow, 0 1px 2px rgba(0, 0, 0, .05));
   }
   [data-mobile-nav="home-swipe-card"] {
     position: relative;
@@ -521,43 +472,18 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     cursor: pointer;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
-    /* Card edge definition (2026-08-17). Light theme only — see the dark
-       override below. Two stacked shadows in the iOS idiom: a tight 1px
-       contact shadow that draws the edge itself, plus a wide soft one that
-       lifts the card off the page. Both are deliberately weak (.06/.05):
-       the page sits on --dsw-specific-sidebar-fill and the card on
-       --dsw-alias-bg-base, so there is already a slight tonal step here and
-       the shadow only has to sharpen it, not carry it alone. */
-    box-shadow: 0 1px 3px rgba(0, 0, 0, .06), 0 4px 12px rgba(0, 0, 0, .05);
+    /* Card edge definition: light theme casts two subtle shadows; dark theme
+       swaps to a 1px inset hairline via --zr-home-row-inset-width while
+       preserving host --dsw-alias-border-l2 precedence at the row element. */
+    box-shadow: var(--zr-home-row-shadow-outer, 0 1px 3px rgba(0, 0, 0, .06), 0 4px 12px rgba(0, 0, 0, .05)),
+                inset 0 0 0 var(--zr-home-row-inset-width, 0px) var(--dsw-alias-border-l2, var(--zr-home-row-inset-border, rgba(255, 255, 255, .12)));
   }
   [data-mobile-nav="home-row"]:active {
     background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06));
-    /* Press = settle toward the page. Dropping the wide shadow and keeping a
-       tighter contact one reads as the card pushing in, which is what the
-       darkening background already implies; leaving the lifted shadow under
-       a pressed card is the combination that looks wrong. */
-    box-shadow: 0 1px 2px rgba(0, 0, 0, .05);
-  }
-  /* Dark theme: a black shadow on a near-black page is invisible, so the
-     edge is drawn instead of cast. A 1px hairline at --dsw-alias-border-l2
-     weight, delivered as an INSET box-shadow rather than a real border so
-     the card's geometry is untouched (a real 1px border would grow every
-     row by 2px unless box-sizing cooperated) and so it overrides the light
-     shadow through the same property instead of fighting it.
-
-     Chosen over "brighten the card face" because in dark theme the card
-     (--dsw-alias-bg-base, bluish-950) is already DARKER than the page
-     (--dsw-specific-sidebar-fill, bluish-900); lightening the card past the
-     page would invert the layering that the light theme establishes, while
-     a hairline keeps both themes reading as "page behind, card in front".
-
-     Theme is read from body[data-ds-dark-theme], never prefers-color-scheme:
-     the app hardcodes color-scheme: light on <html> and switches themes with
-     this attribute, so a media query would never fire (AGENTS.md). This
-     selector also outranks the :active rule above (0,2,1 vs 0,2,0), so one
-     declaration covers the pressed state too. */
-  body[data-ds-dark-theme] [data-mobile-nav="home-row"] {
-    box-shadow: inset 0 0 0 1px var(--dsw-alias-border-l2, rgba(255, 255, 255, .12));
+    /* Press = settle toward the page in light theme; keep the 1px inset
+       hairline in dark theme. */
+    box-shadow: var(--zr-home-row-active-shadow-outer, 0 1px 2px rgba(0, 0, 0, .05)),
+                inset 0 0 0 var(--zr-home-row-inset-width, 0px) var(--dsw-alias-border-l2, var(--zr-home-row-inset-border, rgba(255, 255, 255, .12)));
   }
   [data-mobile-nav="home-row"][data-current] [data-mobile-nav="home-row-title"] {
     font-weight: 600;
@@ -599,7 +525,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     white-space: nowrap;
   }
   [data-mobile-nav="home-row-status"] {
-    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .5));
+    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
     font-size: 12.5px;
     line-height: 17px;
     overflow: hidden;
@@ -609,7 +535,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   [data-mobile-nav="home-row-time"] {
     flex: none;
     align-self: flex-start;
-    color: var(--dsw-alias-label-tertiary, rgba(0, 0, 0, .4));
+    color: var(--dsw-alias-label-tertiary, var(--zr-label-tertiary, #595f6b));
     font-size: 12.5px;
     line-height: 18px;
   }
@@ -620,7 +546,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     border-radius: 22px;
     /* Stands in for the rows, so it carries the rows' surface. */
     background: var(--dsw-specific-sidebar-fill, #f5f5f5);
-    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .5));
+    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
     font-size: 15px;
     text-align: center;
   }
@@ -706,10 +632,76 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
       animation: none !important;
     }
   }
+  [data-mobile-nav="home-sheet-head"] {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-right: 4px;
+  }
   [data-mobile-nav="home-sheet-title"] {
     padding: 10px 12px 6px;
-    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .5));
+    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
     font-size: 13px;
+    min-width: 0;
+  }
+  [data-mobile-nav="ws-create-btn"] {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: 0 0 auto;
+    min-height: 44px;
+    padding: 0 12px;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--zr-accent, #2f55c6);
+    font-family: inherit;
+    font-size: 13.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+  [data-mobile-nav="ws-create-btn"]:active {
+    background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06));
+  }
+  [data-mobile-nav="home-sheet-row"] {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+  }
+  [data-mobile-nav="home-sheet-row"] [data-mobile-nav="home-sheet-item"] {
+    flex: 1 1 auto;
+    min-width: 0;
+    width: auto;
+  }
+  [data-mobile-nav="ws-row-manage"] {
+    flex: 0 0 44px;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
+    cursor: pointer;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+  [data-mobile-nav="ws-row-manage"]:active {
+    background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, .06));
+  }
+  [data-mobile-nav="ws-create-btn"]:focus-visible,
+  [data-mobile-nav="ws-row-manage"]:focus-visible {
+    outline: 2px solid var(--zr-focus-ring, #2f55c6);
+    outline-offset: 2px;
   }
   [data-mobile-nav="home-sheet-item"] {
     display: flex;
@@ -746,8 +738,8 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     gap: 8px;
     margin: 8px 8px 4px;
     padding: 6px 4px 2px;
-    border-top: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08));
-    color: var(--dsw-alias-label-tertiary, #6b7280);
+    border-top: 0.5px solid var(--dsw-alias-border-l2, var(--zr-ws-section-border, rgba(0, 0, 0, 0.08)));
+    color: var(--dsw-alias-label-tertiary, var(--zr-label-tertiary, #595f6b));
     font-size: 11px;
     line-height: 16px;
     user-select: none;
@@ -786,17 +778,6 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   [data-mobile-nav="home-sheet-item"][data-selected][data-zr-ws-state="revoked"],
   [data-mobile-nav="home-sheet-item"][data-selected][data-zr-ws-state="unpaired"] {
     opacity: 0.9;
-  }
-  body[data-ds-dark-theme] [data-mobile-nav="home-sheet-section"],
-  html[data-ds-theme-source="dark"] [data-mobile-nav="home-sheet-section"] {
-    color: var(--dsw-alias-label-tertiary, #9ca3af);
-    border-top-color: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
-  }
-  @media (prefers-color-scheme: dark) {
-    html[data-ds-theme-source="system"] [data-mobile-nav="home-sheet-section"] {
-      color: var(--dsw-alias-label-tertiary, #9ca3af);
-      border-top-color: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12));
-    }
   }
 
   /* --- hero fallback back button ---
@@ -899,7 +880,7 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     display: grid;
     place-items: center;
     background: transparent;
-    color: var(--dsw-alias-label-secondary, rgba(0, 0, 0, .5));
+    color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
     cursor: pointer;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
@@ -967,15 +948,11 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     margin: 0 0 14px;
     padding: 10px 12px;
     border-radius: 11px;
-    border: 1px solid rgba(61, 92, 255, .24);
-    background: rgba(61, 92, 255, .08);
+    border: 1px solid var(--zr-install-note-border, rgba(61, 92, 255, .24));
+    background: var(--zr-install-note-bg, rgba(61, 92, 255, .08));
     font-size: 12.5px;
     line-height: 1.5;
     color: var(--dsw-alias-label-primary, inherit);
-  }
-  body[data-ds-dark-theme] [data-mobile-nav="pwa-install-note"] {
-    border-color: rgba(110, 139, 255, .28);
-    background: rgba(110, 139, 255, .12);
   }
   [data-mobile-nav="pwa-install-switch"] {
     margin: 0 0 12px;
@@ -1059,29 +1036,30 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
     margin: 2px 16px 8px;
     padding: 8px 12px;
     border-radius: 10px;
-    border: 1px solid rgba(61, 92, 255, .24);
-    background: rgba(61, 92, 255, .08);
-    color: var(--dsw-alias-label-primary, #111318);
+    border: 1px solid var(--zr-conn-banner-border, rgba(61, 92, 255, .24));
+    background: var(--zr-conn-banner-bg, rgba(61, 92, 255, .08));
+    color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
     font-size: 12.5px;
     line-height: 1.35;
     flex: 0 0 auto;
   }
   [data-mobile-nav="session-conn-banner"] {
     position: fixed;
-    top: calc(var(--mnav-sat) + 52px);
+    top: var(--mnav-overlay-top);
     left: 50%;
     transform: translateX(-50%);
     z-index: 25;
     display: inline-flex;
     align-items: center;
     gap: 8px;
+    box-sizing: border-box;
     max-width: calc(100vw - 32px);
     padding: 6px 12px;
     border-radius: 999px;
-    border: 1px solid rgba(61, 92, 255, .28);
-    background: #eef2ff;
-    background: color-mix(in srgb, var(--dsw-alias-bg-base, #ffffff) 88%, #3D5CFF);
-    color: var(--dsw-alias-label-primary, #111318);
+    border: 1px solid var(--zr-session-conn-banner-border, rgba(61, 92, 255, .28));
+    background: var(--zr-session-conn-banner-bg-fallback, #eef2ff);
+    background: color-mix(in srgb, var(--dsw-alias-bg-base, var(--zr-session-conn-banner-mix-base, #ffffff)) 88%, var(--zr-session-conn-banner-mix-accent, #3D5CFF));
+    color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
     font-size: 12px;
     line-height: 1.3;
     box-shadow: 0 4px 16px rgba(0, 0, 0, .14);
@@ -1089,40 +1067,14 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   }
   [data-mobile-nav="conn-banner"][data-state="disconnected"],
   [data-mobile-nav="conn-banner"][data-state="offline"] {
-    border-color: rgba(217, 119, 6, .34);
-    background: rgba(217, 119, 6, .12);
+    border-color: var(--zr-conn-banner-warn-border, rgba(217, 119, 6, .34));
+    background: var(--zr-conn-banner-warn-bg, rgba(217, 119, 6, .12));
   }
   [data-mobile-nav="session-conn-banner"][data-state="disconnected"],
   [data-mobile-nav="session-conn-banner"][data-state="offline"] {
-    border-color: rgba(217, 119, 6, .34);
-    background: #fef3c7;
-    background: color-mix(in srgb, var(--dsw-alias-bg-base, #ffffff) 86%, #d97706);
-  }
-  body[data-ds-dark-theme] [data-mobile-nav="conn-banner"],
-  html[data-ds-theme-source="dark"] [data-mobile-nav="conn-banner"] {
-    border-color: rgba(110, 139, 255, .28);
-    background: rgba(110, 139, 255, .14);
-    color: var(--dsw-alias-label-primary, #f4f5f7);
-  }
-  body[data-ds-dark-theme] [data-mobile-nav="session-conn-banner"],
-  html[data-ds-theme-source="dark"] [data-mobile-nav="session-conn-banner"] {
-    border-color: rgba(110, 139, 255, .32);
-    background: #1c1f26;
-    background: color-mix(in srgb, var(--dsw-alias-bg-base, #151517) 88%, #8299ff);
-    color: var(--dsw-alias-label-primary, #f4f5f7);
-  }
-  body[data-ds-dark-theme] [data-mobile-nav="conn-banner"][data-state="disconnected"],
-  body[data-ds-dark-theme] [data-mobile-nav="conn-banner"][data-state="offline"] {
-    border-color: rgba(245, 158, 11, .38);
-    background: rgba(245, 158, 11, .16);
-  }
-  body[data-ds-dark-theme] [data-mobile-nav="session-conn-banner"][data-state="disconnected"],
-  body[data-ds-dark-theme] [data-mobile-nav="session-conn-banner"][data-state="offline"],
-  html[data-ds-theme-source="dark"] [data-mobile-nav="session-conn-banner"][data-state="disconnected"],
-  html[data-ds-theme-source="dark"] [data-mobile-nav="session-conn-banner"][data-state="offline"] {
-    border-color: rgba(245, 158, 11, .38);
-    background: #3b2a12;
-    background: color-mix(in srgb, var(--dsw-alias-bg-base, #151517) 86%, #f59e0b);
+    border-color: var(--zr-conn-banner-warn-border, rgba(217, 119, 6, .34));
+    background: var(--zr-session-conn-banner-warn-bg-fallback, #fef3c7);
+    background: color-mix(in srgb, var(--dsw-alias-bg-base, var(--zr-session-conn-banner-mix-base, #ffffff)) 86%, var(--zr-session-conn-banner-warn-mix-accent, #d97706));
   }
   [data-mobile-nav="conn-banner-dot"] {
     width: 7px;
@@ -1196,20 +1148,21 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
 @media (min-width: 768px) and (max-width: 1023px) {
   [data-mobile-nav="session-conn-banner"] {
     position: fixed;
-    top: calc(var(--mnav-sat) + 52px);
+    top: var(--mnav-overlay-top);
     left: 50%;
     transform: translateX(-50%);
     z-index: 25;
     display: inline-flex;
     align-items: center;
     gap: 8px;
+    box-sizing: border-box;
     max-width: calc(100vw - 32px);
     padding: 6px 12px;
     border-radius: 999px;
-    border: 1px solid rgba(61, 92, 255, .28);
-    background: #eef2ff;
-    background: color-mix(in srgb, var(--dsw-alias-bg-base, #ffffff) 88%, #3D5CFF);
-    color: var(--dsw-alias-label-primary, #111318);
+    border: 1px solid var(--zr-session-conn-banner-border, rgba(61, 92, 255, .28));
+    background: var(--zr-session-conn-banner-bg-fallback, #eef2ff);
+    background: color-mix(in srgb, var(--dsw-alias-bg-base, var(--zr-session-conn-banner-mix-base, #ffffff)) 88%, var(--zr-session-conn-banner-mix-accent, #3D5CFF));
+    color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
     font-size: 12px;
     line-height: 1.3;
     box-shadow: 0 4px 16px rgba(0, 0, 0, .14);
@@ -1217,24 +1170,9 @@ export const HOME_CSS = `/* ---------- phone app shell (< 768px) ---------- */
   }
   [data-mobile-nav="session-conn-banner"][data-state="disconnected"],
   [data-mobile-nav="session-conn-banner"][data-state="offline"] {
-    border-color: rgba(217, 119, 6, .34);
-    background: #fef3c7;
-    background: color-mix(in srgb, var(--dsw-alias-bg-base, #ffffff) 86%, #d97706);
-  }
-  body[data-ds-dark-theme] [data-mobile-nav="session-conn-banner"],
-  html[data-ds-theme-source="dark"] [data-mobile-nav="session-conn-banner"] {
-    border-color: rgba(110, 139, 255, .32);
-    background: #1c1f26;
-    background: color-mix(in srgb, var(--dsw-alias-bg-base, #151517) 88%, #8299ff);
-    color: var(--dsw-alias-label-primary, #f4f5f7);
-  }
-  body[data-ds-dark-theme] [data-mobile-nav="session-conn-banner"][data-state="disconnected"],
-  body[data-ds-dark-theme] [data-mobile-nav="session-conn-banner"][data-state="offline"],
-  html[data-ds-theme-source="dark"] [data-mobile-nav="session-conn-banner"][data-state="disconnected"],
-  html[data-ds-theme-source="dark"] [data-mobile-nav="session-conn-banner"][data-state="offline"] {
-    border-color: rgba(245, 158, 11, .38);
-    background: #3b2a12;
-    background: color-mix(in srgb, var(--dsw-alias-bg-base, #151517) 86%, #f59e0b);
+    border-color: var(--zr-conn-banner-warn-border, rgba(217, 119, 6, .34));
+    background: var(--zr-session-conn-banner-warn-bg-fallback, #fef3c7);
+    background: color-mix(in srgb, var(--dsw-alias-bg-base, var(--zr-session-conn-banner-mix-base, #ffffff)) 86%, var(--zr-session-conn-banner-warn-mix-accent, #d97706));
   }
   [data-mobile-nav="conn-banner-dot"] {
     width: 7px;

@@ -6,19 +6,31 @@ import { COMPAT_CSS } from '../src/client/styles/compat.css.ts'
 import { COMPOSER_CSS } from '../src/client/styles/composer.css.ts'
 import { HEADER_CSS } from '../src/client/styles/header.css.ts'
 import { INFO_CSS } from '../src/client/styles/info.css.ts'
+import {
+  getClientBundleSource,
+  loadClientModule,
+  loadClientModules,
+  makeJsxRuntime,
+} from './helpers/client-bundle-harness.mjs'
 
 const ROOT = join(import.meta.dirname, '..')
 
-test('D23-a3 manifest: peerDependencies.react admits React 18 and 19 and engines.dsh admits 0.3.0-alpha.1', () => {
+test('D23-a3 manifest: peerDependencies.react admits React 18 and 19 and engines.dsh admits 0.3.x and 0.4.0-alpha.1', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
   assert.match(pkg.peerDependencies.react, /\^18\.2\.0/)
   assert.match(pkg.peerDependencies.react, /\^19\.0\.0/)
-  assert.equal(pkg.engines.dsh, '>=0.2.1-alpha.2 <0.4.0-0')
+  assert.equal(pkg.engines.dsh, '>=0.2.1-alpha.2 <0.5.0-0')
   assert.match(pkg.peerDependencies['@deepseek-ai/dsh-session'], /\^0\.3\.0-alpha\.1/)
+  assert.match(pkg.peerDependencies['@deepseek-ai/dsh-session'], /\^0\.4\.0-alpha\.1/)
+  for (const [dep, range] of Object.entries(pkg.peerDependencies)) {
+    if (!dep.startsWith('@deepseek-ai/dsh-')) continue
+    assert.match(range, /\^0\.3\.0-alpha\.1/, `${dep} must keep 0.3.x peer range`)
+    assert.match(range, /\^0\.4\.0-alpha\.1/, `${dep} must include 0.4.x peer range`)
+  }
 })
 
 test('D23-a3 module loader: lib/client.js registers via __ModuleLoader__.load and requires only platform externals', () => {
-  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
+  const bundle = getClientBundleSource()
   const registrations = []
   const platformModules = new Set([
     'react',
@@ -68,7 +80,7 @@ test('D23-a3 list-item roots: header, info, composer, and compat CSS cover [data
 
   assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.right"\] > :not\(\[data-slot-item\]\)/)
   assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.right"\] > \[data-slot-item\] > \*/)
-  assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.dock"\]:has\(\[data-queue-dock\], \[data-mobile-nav="attach-chips"\], \[data-testid="todo-panel"\], \[data-goal-bar\]\)/)
+  assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.dock"\]:has\(\[data-queue-dock\], \[data-mobile-nav="attach-chips"\], \[data-testid="todo-panel"\], \[data-goal-bar\], \.timeline-dock\)/)
   assert.match(COMPOSER_CSS, /\[data-slot="conversation\.input\.dock"\] \[data-queue-dock\] > \*/)
   assert.match(COMPOSER_CSS, /\[data-slot="conversation\.composer\.dock"\] > \[data-slot-item\] > \[class\$="_root"\]/)
   assert.match(COMPOSER_CSS, /\[data-slot="conversation\.composer\.dock"\] > \[data-slot-item\] > \[data-composer-stat\]/)
@@ -130,23 +142,10 @@ test('D23-a3 MobileHomeChips: scanHarvestFrom unwraps [data-slot-item] roots and
     querySelector: () => null,
   }
 
-  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
-  const stubs = {
+  const chipsMod = loadClientModule('./client/MobileHomeChips.js', {
     react: { useEffect() {}, useState: (init) => [typeof init === 'function' ? init() : init, () => {}] },
-    'react/jsx-runtime': { jsx() {}, jsxs() {}, Fragment: Symbol('Fragment') },
+    'react/jsx-runtime': makeJsxRuntime(),
     '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
-  }
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    'return __localRequire("./client/MobileHomeChips.js");',
-  )
-  let chipsMod
-  new Function('window', patched)({
-    __ModuleLoader__: {
-      load(reg) {
-        chipsMod = reg.factory((id) => stubs[id] ?? {})
-      },
-    },
   })
   const { scanHarvestFrom } = chipsMod
   const slotContainer = makeEl('div', { 'data-slot': 'sidebar.footer.action' })
@@ -224,12 +223,6 @@ test('D23-a3 MobileAttachButton: findHostFileInput locates composer host file in
   tools.appendChild(leftSlot)
   bar.appendChild(tools)
 
-  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    'return __localRequire("./client/MobileAttachButton.js");',
-  )
-  let attachMod
   const effects = []
   let stateReady = false
   let stateCall = 0
@@ -246,11 +239,7 @@ test('D23-a3 MobileAttachButton: findHostFileInput locates composer host file in
       },
       useEffect: (fn) => { effects.push(fn) },
     },
-    'react/jsx-runtime': {
-      jsx: (type, props) => { const n = { type, props }; jsxNodes.push(n); return n },
-      jsxs: (type, props) => { const n = { type, props }; jsxNodes.push(n); return n },
-      Fragment: Symbol('Fragment'),
-    },
+    'react/jsx-runtime': makeJsxRuntime({ onCreate: (n) => { jsxNodes.push(n) } }),
     '@deepseek-ai/dsh-client-ui-primitives': { IconPaperclipOutlineRegular: () => null },
   }
   globalThis.document = { body: bar }
@@ -259,13 +248,7 @@ test('D23-a3 MobileAttachButton: findHostFileInput locates composer host file in
     disconnect() {}
   }
 
-  new Function('window', patched)({
-    __ModuleLoader__: {
-      load(reg) {
-        attachMod = reg.factory((id) => stubs[id] ?? {})
-      },
-    },
-  })
+  const attachMod = loadClientModule('./client/MobileAttachButton.js', stubs)
 
   assert.equal(attachMod.findHostFileInput(anchor), hostInput)
 
@@ -506,19 +489,7 @@ test('MobileHomeChips: scanPanelListFrom harvests panel rows, excludes More/unpi
     '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
   }
 
-  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    'return __localRequire("./client/MobileHomeChips.js");',
-  )
-  let chipsMod
-  new Function('window', patched)({
-    __ModuleLoader__: {
-      load(reg) {
-        chipsMod = reg.factory((id) => stubs[id] ?? {})
-      },
-    },
-  })
+  const chipsMod = loadClientModule('./client/MobileHomeChips.js', stubs)
 
   const panels = chipsMod.scanPanelListFrom(nav)
   assert.deepEqual(panels.map((p) => p.name), ['插件', 'Skill / MCP', '自动化任务', '插件市场', '工作台'])
@@ -565,18 +536,9 @@ test('MobileHomeChips: scanPanelListFrom harvests panel rows, excludes More/unpi
 })
 
 test('Mobile Settings (DSH 0.2.2+): applies safe-area insets without squeezing width or reparenting _header', () => {
-  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    'return { LAYOUT_CSS: __localRequire("./client/styles/layout.css.js").LAYOUT_CSS, MISC_CSS: __localRequire("./client/styles/misc.css.js").MISC_CSS };',
-  )
-  let styles
-  new Function('window', patched)({
-    __ModuleLoader__: {
-      load(reg) {
-        styles = reg.factory(() => ({}))
-      },
-    },
+  const styles = loadClientModules({
+    LAYOUT_CSS: ['./client/styles/layout.css.js', 'LAYOUT_CSS'],
+    MISC_CSS: ['./client/styles/misc.css.js', 'MISC_CSS'],
   })
 
   assert.match(
@@ -631,28 +593,17 @@ test('MobileHome: inline Zen badge resolution, cached harvested chips hydration,
       },
       useSyncExternalStore(_sub, getSnap) { return getSnap() },
     },
-    'react/jsx-runtime': {
-      jsx: (type, props) => ({ type, props }),
-      jsxs: (type, props) => ({ type, props }),
-      Fragment: Symbol('Fragment'),
-    },
+    'react/jsx-runtime': makeJsxRuntime(),
     '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
   }
 
   try {
-    const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
-    const patched = bundle.replace(
-      '__modules["client/index.js"](__localRequire, module, module.exports);',
-      'return { home: __localRequire("./client/MobileHome.js"), chips: __localRequire("./client/MobileHomeChips.js"), nav: __localRequire("./client/nav-store.js"), cache: __localRequire("./client/session-list-cache.js") };',
-    )
-    let mods
-    new Function('window', patched)({
-      __ModuleLoader__: {
-        load(reg) {
-          mods = reg.factory((id) => stubs[id] ?? {})
-        },
-      },
-    })
+    const mods = loadClientModules({
+      home: './client/MobileHome.js',
+      chips: './client/MobileHomeChips.js',
+      nav: './client/nav-store.js',
+      cache: './client/session-list-cache.js',
+    }, stubs)
 
     // 1. Inline Zen badge SVG resolution
     assert.deepEqual(mods.home.resolveSiteIcon('/pwa/icons/icon.svg', 'https://example.com'), {
@@ -813,19 +764,10 @@ test('MobileHome: the connection banner follows catalog readiness and connectivi
   assert.ok(zh.loadingSessions && en.loadingSessions)
 
   // Verify resolveMobileConnectionBanner pure helper compiled into lib/client.js.
-  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    'return { home: __localRequire("./client/MobileHome.js") };',
+  const mods = loadClientModules(
+    { home: './client/MobileHome.js' },
+    () => new Proxy({}, { get: () => () => null }),
   )
-  let mods
-  new Function('window', patched)({
-    __ModuleLoader__: {
-      load(reg) {
-        mods = reg.factory(() => new Proxy({}, { get: () => () => null }))
-      },
-    },
-  })
   assert.equal(typeof mods.home.resolveMobileConnectionBanner, 'function', 'MobileHome must export resolveMobileConnectionBanner')
   assert.equal(mods.home.resolveMobileConnectionBanner({ connectionState: 'connected', browserOffline: false, revalidationUnreachable: false, liveCatalogReady: true }), null)
   assert.equal(mods.home.resolveMobileConnectionBanner({ connectionState: 'connected', browserOffline: false, revalidationUnreachable: true, liveCatalogReady: true }), null)

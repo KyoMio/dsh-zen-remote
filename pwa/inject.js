@@ -293,15 +293,19 @@
       navigator.serviceWorker.addEventListener('message', function (ev) {
         if (!ev || !ev.data) return
         if (ev.data.type === 'dsh-pwa-auth-lost') {
-          reportPwaDiag('sw-auth-lost', '')
           authLost = true
+          sessionListPrefetch = null
           if (window.__DSH_PWA__) {
             window.__DSH_PWA__.pendingNotificationSession = null
             window.__DSH_PWA__.authLost = true
           }
+          reportPwaDiag('sw-auth-lost', '')
           warmSignalGeneration += 1
           cancelShellWarmReady()
           stopBootGuard()
+          pendingShellUpdate = false
+          hideUpdateBanner()
+          stopPendingShellWatcher()
           showBoot('issue', T.authLost)
           try {
             localStorage.removeItem('dsh-mobile-nav.session-list')
@@ -521,6 +525,15 @@
   var waitPhase = 'starting'
   var bootGuardStopped = false
   var authLost = false
+  var sessionListPrefetch = null
+  function isAuthLost() {
+    if (authLost) return true
+    try {
+      return Boolean(window.__DSH_PWA__ && window.__DSH_PWA__.authLost === true)
+    } catch (e) {
+      return false
+    }
+  }
   var unreachableReason = null
   var preparingTimer = null
   var slowTimer = null
@@ -674,6 +687,8 @@
       var modeVal = sanitizeDiagMode(st, pwaObj)
       if (diagRing.length >= DIAG_RING_LIMIT) diagRing.shift()
       diagRing.push({ t: now, ev: evStr, detail: detailStr, mode: modeVal })
+
+      if (authLost || (pwaObj && pwaObj.authLost === true)) return
 
       var fetchFn = window && typeof window.fetch === 'function'
         ? window.fetch.bind(window)
@@ -1340,7 +1355,11 @@
 
   var pendingShellUpdate = false
   var updateBanner = null
-  var pendingShellWatcher = null
+  var pendingShellWatcher = false
+  var pendingShellObserver = null
+  var pendingShellTimer = null
+  var pendingShellVisibilityListener = null
+  var pendingShellPopstateListener = null
   var UPDATE_BANNER_CSS =
     '#dsh-zen-update-banner{position:fixed;top:max(8px,env(safe-area-inset-top));left:max(8px,env(safe-area-inset-left));right:max(8px,env(safe-area-inset-right));z-index:2147483008;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 10px 8px 14px;border-radius:12px;border:1px solid rgba(15,17,21,.12);background:rgba(255,255,255,.96);color:#111318;font:13px/1.4 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.14);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}' +
     '#dsh-zen-update-banner button{appearance:none;border:0;border-radius:999px;padding:6px 14px;min-height:32px;background:#3D5CFF;color:#fff;font:inherit;font-weight:600;cursor:pointer;touch-action:manipulation}' +
@@ -1458,6 +1477,7 @@
         if (reloadOnce()) {
           pendingShellUpdate = false
           hideUpdateBanner()
+          stopPendingShellWatcher()
         }
       })
     }
@@ -1467,12 +1487,37 @@
     updateBanner = el
   }
 
+  function stopPendingShellWatcher() {
+    pendingShellWatcher = false
+    var observer = pendingShellObserver
+    var timer = pendingShellTimer
+    var visibilityListener = pendingShellVisibilityListener
+    var popstateListener = pendingShellPopstateListener
+    pendingShellObserver = null
+    pendingShellTimer = null
+    pendingShellVisibilityListener = null
+    pendingShellPopstateListener = null
+    if (observer && typeof observer.disconnect === 'function') {
+      try { observer.disconnect() } catch (e) {}
+    }
+    if (timer !== null && typeof clearInterval === 'function') {
+      try { clearInterval(timer) } catch (e) {}
+    }
+    if (visibilityListener && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      try { document.removeEventListener('visibilitychange', visibilityListener) } catch (e) {}
+    }
+    if (popstateListener && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      try { window.removeEventListener('popstate', popstateListener) } catch (e) {}
+    }
+  }
+
   function maybeReloadPendingShell() {
     if (!pendingShellUpdate || authLost || retryStarted || isRetryNavigation()) return
     if (isDesktopWidth() || !isIdleOnHome()) return
     if (reloadOnce()) {
       pendingShellUpdate = false
       hideUpdateBanner()
+      stopPendingShellWatcher()
     }
   }
 
@@ -1481,24 +1526,32 @@
     pendingShellWatcher = true
     if (typeof MutationObserver === 'function') {
       try {
-        var observer = new MutationObserver(maybeReloadPendingShell)
-        var root = document.getElementById('root')
-        if (root) observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-hidden', 'aria-busy', 'data-mobile-nav'] })
+        var root = typeof document !== 'undefined' && typeof document.getElementById === 'function' ? document.getElementById('root') : null
+        if (root) {
+          var observer = new MutationObserver(maybeReloadPendingShell)
+          observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-hidden', 'aria-busy', 'data-mobile-nav'] })
+          pendingShellObserver = observer
+        }
       } catch (e) {}
     }
     if (typeof setInterval === 'function') {
-      var timer = setInterval(function () {
-        if (!pendingShellUpdate) {
-          clearInterval(timer)
-          pendingShellWatcher = false
+      pendingShellTimer = setInterval(function () {
+        if (!pendingShellUpdate || authLost) {
+          stopPendingShellWatcher()
           return
         }
         maybeReloadPendingShell()
       }, 1000)
     }
-    if (typeof window.addEventListener === 'function') {
-      window.addEventListener('visibilitychange', maybeReloadPendingShell)
-      window.addEventListener('popstate', maybeReloadPendingShell)
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      pendingShellVisibilityListener = function () {
+        if (document.visibilityState === 'visible') maybeReloadPendingShell()
+      }
+      document.addEventListener('visibilitychange', pendingShellVisibilityListener)
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      pendingShellPopstateListener = maybeReloadPendingShell
+      window.addEventListener('popstate', pendingShellPopstateListener)
     }
   }
 
@@ -1514,6 +1567,7 @@
       if (reloadOnce()) {
         pendingShellUpdate = false
         hideUpdateBanner()
+        stopPendingShellWatcher()
         return
       }
     }
@@ -1680,31 +1734,38 @@
 
   if (isNonDesktop && typeof window.fetch === 'function' && typeof window.Response === 'function') {
     var origFetch = window.fetch.bind(window)
-    var prefetchPromise = origFetch('/api/session/list', {
-      method: 'POST',
-      priority: 'high',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        type: 'client-request',
-        rpcId: 'dsh-boot-prefetch-session-list',
-        method: 'session/list',
-        payload: { args: { _request: {} } }
+    if (!isAuthLost()) {
+      var prefetchPromise = origFetch('/api/session/list', {
+        method: 'POST',
+        priority: 'high',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'client-request',
+          rpcId: 'dsh-boot-prefetch-session-list',
+          method: 'session/list',
+          payload: { args: { _request: {} } }
+        })
+      }).then(function (res) {
+        if (isAuthLost() || !res || !res.ok) return null
+        var ct = res.headers ? String(res.headers.get('content-type') || '').toLowerCase() : ''
+        if (ct.indexOf('application/json') === -1) return null
+        return res.json()
+      }).then(function (data) {
+        if (isAuthLost()) return null
+        return data && data.type === 'server-response' && data.result && data.result.ok ? data : null
+      }).catch(function () {
+        return null
       })
-    }).then(function (res) {
-      if (!res || !res.ok) return null
-      var ct = res.headers ? String(res.headers.get('content-type') || '').toLowerCase() : ''
-      if (ct.indexOf('application/json') === -1) return null
-      return res.json()
-    }).then(function (data) {
-      return data && data.type === 'server-response' && data.result && data.result.ok ? data : null
-    }).catch(function () {
-      return null
-    })
-    var sessionListPrefetch = { expiresAt: Date.now() + 15000, promise: prefetchPromise }
+      sessionListPrefetch = { expiresAt: Date.now() + 15000, promise: prefetchPromise }
+    }
 
     function consumeSessionListPrefetch(input, init) {
       if (!sessionListPrefetch) return null
+      if (isAuthLost()) {
+        sessionListPrefetch = null
+        return null
+      }
       if (Date.now() > sessionListPrefetch.expiresAt) {
         sessionListPrefetch = null
         return null
@@ -1729,7 +1790,7 @@
       var entry = sessionListPrefetch
       sessionListPrefetch = null
       return entry.promise.then(function (data) {
-        if (data) {
+        if (data && !isAuthLost()) {
           return new Response(JSON.stringify(Object.assign({}, data, { rpcId: reqBody.rpcId })), {
             status: 200,
             headers: { 'Content-Type': 'application/json' }

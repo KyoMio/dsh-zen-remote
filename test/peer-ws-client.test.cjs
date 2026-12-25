@@ -79,9 +79,10 @@ test('handshake timeout rejects invalid bounds before dialing', () => {
 test('successful upgrade clears handshake deadline', async t => {
   const server = await serverFor(t);
   server.on('upgrade', upgrade);
-  const client = dial(t, server, 'ws', 'localhost', { handshakeTimeoutMs: 40 });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const client = dial(t, server, 'ws', 'localhost', { handshakeTimeoutMs: 1000 });
   await once(client, 'open');
-  await delay(100);
+  t.mock.timers.tick(1001);
   assert.equal(client.state, 'open');
 });
 
@@ -146,13 +147,16 @@ test('close cancels pending request, emits close once, and never accepts a late 
 test('upgrade wait expires and closes a silent HTTP connection', async t => {
   const server = await serverFor(t);
   const pending = once(server, 'upgrade');
-  const client = dial(t, server, 'ws', 'localhost', { handshakeTimeoutMs: 40 });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const client = dial(t, server, 'ws', 'localhost', { handshakeTimeoutMs: 1000 });
   const errors = [], closes = [];
   client.on('error', error => errors.push(error.message));
   client.on('close', code => closes.push(code));
   const [, socket] = await pending;
   socket.on('end', () => socket.end());
-  await delay(120);
+  const closed = once(socket, 'close');
+  t.mock.timers.tick(1001);
+  await closed;
   assert.equal(client.state, 'closed');
   assert.deepEqual(closes, [1006]);
   assert.match(errors[0], /handshake timeout/);
@@ -551,5 +555,154 @@ test('authentication deadline rejects invalid timing options', async t => {
   const { options } = await setupAuth(t);
   for (const wsAuthTimeoutMs of [0, -1, NaN, Infinity, 1.5, 2_147_483_648]) {
     assert.throws(() => createPeerEngine({ ...options, wsAuthTimeoutMs }), /wsAuthTimeoutMs/);
+  }
+});
+
+function buildServerFrame(opcode, fin, payload, masked = false) {
+  const b0 = (fin ? 0x80 : 0x00) | (opcode & 0x0f);
+  const maskBit = masked ? 0x80 : 0x00;
+  const len = payload.length;
+  let hdr;
+  if (len < 126) {
+    hdr = Buffer.from([b0, maskBit | len]);
+  } else if (len < 65536) {
+    hdr = Buffer.alloc(4);
+    hdr[0] = b0;
+    hdr[1] = maskBit | 126;
+    hdr.writeUInt16BE(len, 2);
+  } else {
+    hdr = Buffer.alloc(10);
+    hdr[0] = b0;
+    hdr[1] = maskBit | 127;
+    hdr.writeBigUInt64BE(BigInt(len), 2);
+  }
+  if (!masked) return Buffer.concat([hdr, payload]);
+  const mask = Buffer.from([0xaa, 0xbb, 0xcc, 0xdd]);
+  const body = Buffer.from(payload);
+  for (let i = 0; i < body.length; i += 1) body[i] ^= mask[i & 3];
+  return Buffer.concat([hdr, mask, body]);
+}
+
+test('WsClient parses split 2/4/10-byte headers, masked & unmasked payloads, and coalesced frames', async t => {
+  const server = await serverFor(t);
+  let serverSocket = null;
+  server.on('upgrade', (req, socket) => {
+    upgrade(req, socket);
+    serverSocket = socket;
+  });
+  const client = dial(t, server, 'ws', 'localhost', { pingIntervalMs: 0 });
+  const received = [];
+  client.on('message', (data, isBinary) => received.push({ data: Buffer.from(data), isBinary }));
+  await once(client, 'open');
+
+  const smallText = Buffer.from('hello-2byte');
+  const medBin = Buffer.alloc(300, 0x42);
+  const bigBin = Buffer.alloc(70_000, 0x7a);
+
+  // 1. 2-byte unmasked + 4-byte masked + 10-byte unmasked coalesced, then split across header boundaries
+  const f1 = buildServerFrame(0x1, true, smallText, false);
+  const f2 = buildServerFrame(0x2, true, medBin, true);
+  const f3 = buildServerFrame(0x2, true, bigBin, false);
+  const combined = Buffer.concat([f1, f2, f3]);
+
+  const cutPoints = [1, 2, f1.length + 1, f1.length + 3, f1.length + 6, f1.length + f2.length + 1, f1.length + f2.length + 5, f1.length + f2.length + 10, f1.length + f2.length + 20_000];
+  let prev = 0;
+  for (const cut of cutPoints) {
+    serverSocket.write(combined.subarray(prev, cut));
+    prev = cut;
+    await delay(2);
+  }
+  serverSocket.write(combined.subarray(prev));
+
+  const deadline = Date.now() + 2000;
+  while (received.length < 3 && Date.now() < deadline) await delay(5);
+  assert.equal(received.length, 3);
+  assert.equal(received[0].isBinary, false);
+  assert.deepEqual(received[0].data, smallText);
+  assert.equal(received[1].isBinary, true);
+  assert.deepEqual(received[1].data, medBin);
+  assert.equal(received[2].isBinary, true);
+  assert.deepEqual(received[2].data, bigBin);
+});
+
+test('WsClient immediately rejects oversize 64-bit header (> 64MiB) without waiting for payload', async t => {
+  const server = await serverFor(t);
+  let serverSocket = null;
+  server.on('upgrade', (req, socket) => {
+    upgrade(req, socket);
+    serverSocket = socket;
+  });
+  const client = dial(t, server, 'ws', 'localhost', { pingIntervalMs: 0 });
+  const errors = [];
+  client.on('error', err => errors.push(err.message));
+  const closed = new Promise(resolve => client.once('close', (code, reason) => resolve([code, reason])));
+  await once(client, 'open');
+
+  const hdr = Buffer.alloc(10);
+  hdr[0] = 0x82;
+  hdr[1] = 127;
+  hdr.writeBigUInt64BE(BigInt(64 * 1024 * 1024 + 1), 2);
+  // Split 10-byte header across two writes, sending 0 payload bytes
+  serverSocket.write(hdr.subarray(0, 4));
+  await delay(5);
+  assert.equal(client.state, 'open');
+  serverSocket.write(hdr.subarray(4));
+
+  const [code] = await closed;
+  assert.equal(code, 1006);
+  assert.equal(client.state, 'closed');
+  assert.ok(errors.includes('ws client: frame exceeds 64MiB'), `unexpected errors: ${JSON.stringify(errors)}`);
+});
+
+test('WsClient stops parsing trailing frames in the same TCP chunk after close frame or synchronous abandon', async t => {
+  // Case A: close frame followed by data frame in the same chunk
+  {
+    const server = await serverFor(t);
+    let serverSocket = null;
+    server.on('upgrade', (req, socket) => {
+      upgrade(req, socket);
+      serverSocket = socket;
+    });
+    const client = dial(t, server, 'ws', 'localhost', { pingIntervalMs: 0 });
+    const msgs = [];
+    client.on('message', data => msgs.push(data.toString('utf8')));
+    const closed = once(client, 'close');
+    await once(client, 'open');
+
+    const closeBody = Buffer.alloc(2);
+    closeBody.writeUInt16BE(1000, 0);
+    serverSocket.write(Buffer.concat([
+      buildServerFrame(0x1, true, Buffer.from('before-close'), false),
+      buildServerFrame(0x8, true, closeBody, false),
+      buildServerFrame(0x1, true, Buffer.from('after-close'), false),
+    ]));
+    const [code] = await closed;
+    assert.equal(code, 1000);
+    assert.deepEqual(msgs, ['before-close']);
+  }
+
+  // Case B: listener synchronously abandons connection on first frame in a coalesced chunk
+  {
+    const server = await serverFor(t);
+    let serverSocket = null;
+    server.on('upgrade', (req, socket) => {
+      upgrade(req, socket);
+      serverSocket = socket;
+    });
+    const client = dial(t, server, 'ws', 'localhost', { pingIntervalMs: 0 });
+    const msgs = [];
+    client.on('message', data => {
+      msgs.push(data.toString('utf8'));
+      client.abandon();
+    });
+    const closed = once(client, 'close');
+    await once(client, 'open');
+
+    serverSocket.write(Buffer.concat([
+      buildServerFrame(0x1, true, Buffer.from('first'), false),
+      buildServerFrame(0x1, true, Buffer.from('second-must-not-fire'), false),
+    ]));
+    await closed;
+    assert.deepEqual(msgs, ['first']);
   }
 });

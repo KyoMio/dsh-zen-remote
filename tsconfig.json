@@ -28,6 +28,7 @@
     "src/peer/arq.ts",
     "src/peer/punch.ts",
     "src/peer/mux.ts",
+    "src/peer/engine-mounts.ts",
     "src/peer/engine.ts",
     "src/peer/ws-client.ts",
     "src/cli/config-writer.ts",
@@ -48,6 +49,9 @@
     "src/cli/main.ts",
     "src/client-data/qr.ts",
     "src/client-data/desktop-onboarding.ts",
+    "src/client-data/remote-path.ts",
+    "src/remote-fs.ts",
+    "src/relay-workspace.ts",
     "src/wizard/status.ts",
     "src/wizard/binary.ts",
     "src/wizard/binary-io.ts",
@@ -60,7 +64,8 @@
     "src/wizard/proxy-snippets.ts",
     "src/wizard/probe.ts",
     "src/wizard/verify.ts",
-    "src/hosted-pwa/*.ts"
+    "src/hosted-pwa/*.ts",
+    "src/plugin-route-intercept/*.ts"
   ],
   "exclude": [
     "src/client",

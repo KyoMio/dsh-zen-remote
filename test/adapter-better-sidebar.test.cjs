@@ -22,7 +22,11 @@ const os = require('node:os')
 const http = require('node:http')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
-const { waitFor } = require('./helpers/plugin-bridge-harness.cjs')
+const {
+  waitFor,
+  startFakeHost: createFakeHost,
+  createMemoryRelayClient,
+} = require('./helpers/plugin-bridge-harness.cjs')
 
 /** Scratch space for the server-side share store — OUTSIDE the repository
  * (a store file in the repo root once landed in the commit staging by
@@ -226,161 +230,59 @@ async function loadAdapter(version = '0.25.0') {
   return { adapter: core.normalizeAdapter(adapter, version, { surfaceDigest: SURFACE_DIGEST_BY_VERSION[version] }), rawAdapter: adapter }
 }
 
-function startFakeHost() {
-  const hits = { local: 0, localWs: 0, localSidechat: 0, localHeaders: [] }
-  let raw
-  const server = http.createServer((req, res) => {
-    Promise.resolve(raw.match(new URL(req.url ?? '/', 'http://x').pathname)).then(async (route) => {
-      if (route !== undefined) {
-        await route.handler(req, res)
-        return
-      }
-      res.writeHead(404)
-      res.end()
-    }).catch(() => { try { res.destroy() } catch { /* gone */ } })
-  })
-  // Without an 'upgrade' listener node destroys every upgrading socket —
-  // the fake host dispatches them through the raw table (the interceptor
-  // shadows `upgrades.get`). Upgraded sockets also ESCAPE
-  // closeAllConnections (the PB-10 finding), so they are tracked and
-  // destroyed at teardown by hand.
-  const upgradeSockets = new Set()
-  server.on('upgrade', (req, socket, head) => {
-    upgradeSockets.add(socket)
-    socket.on('close', () => upgradeSockets.delete(socket))
-    const route = raw.upgrades.get(new URL(req.url ?? '/', 'http://x').pathname)
-    if (route !== undefined) {
-      route.handler(req, socket, head)
-      return
-    }
-    socket.destroy()
-  })
-  return new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', () => {
-      const port = server.address().port
-      raw = {
-        exact: new Map(), prefixes: new Map(), upgrades: new Map(),
-        match(pathname) {
-          const exact = this.exact.get(pathname)
-          if (exact !== undefined) return exact
-          for (const [prefix, route] of this.prefixes) {
-            if (pathname === prefix || pathname.startsWith(`${prefix}/`)) return route
-          }
-          return undefined
-        },
-        register(route) {
-          ;(route.kind === 'exact' ? this.exact : this.prefixes).set(route.path, route)
-          return () => undefined
-        },
-      }
-      raw.register({
-        kind: 'prefix', path: '/sidebar/api',
-        handler: async (req, res) => {
-          hits.local += 1
-          hits.localHeaders.push({ pathname: req.url, panelSession: req.headers['x-zen-remote-panel-session'] })
-          res.writeHead(200, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ ok: true, value: { local: true } }))
-        },
-      })
-      raw.register({
-        kind: 'prefix', path: '/sidebar/bundle',
-        handler: async (req, res) => {
-          hits.local += 1
-          res.writeHead(200, { 'content-type': 'text/javascript' })
-          res.end('/* bundle */')
-        },
-      })
-      // The LOCAL WS endpoint the adapter's upgrade routes shadow: a LOCAL
-      // session's upgrade must land HERE, never in the tunnel (the PB-13
-      // fix's direct assertion). The accept is computed for real — undici
-      // validates it and fails the connection otherwise.
-      raw.upgrades.set('/sidebar/ws/fs-watch', {
-        path: '/sidebar/ws/fs-watch',
-        handler: (req, socket) => {
-          hits.localWs += 1
-          const key = req.headers['sec-websocket-key']
-          const accept = key === undefined
-            ? 'invalid'
-            : require('node:crypto').createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
-          socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
-        },
-      })
-      // The LOCAL sidechat ws endpoint (PB-26b): a LOCAL watch thread lands
-      // HERE through the frame half's in-memory pipe — the handler answers
-      // with its own 101 (which the frame half strips — the browser already
-      // has one) and echoes the watched thread ids back.
-      raw.upgrades.set('/sidebar/ws/sidechat', {
-        path: '/sidebar/ws/sidechat',
-        handler: (req, socket) => {
-          hits.localSidechat += 1
-          const key = req.headers['sec-websocket-key']
-          const accept = key === undefined
-            ? 'invalid'
-            : require('node:crypto').createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
-          socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
-          socket.on('data', (chunk) => {
-            const frame = wsDecodeClientFrame(chunk)
-            if (frame === null || frame.opcode !== 0x1) return
-            const message = JSON.parse(frame.text)
-            socket.write(wsEncodeText(JSON.stringify({ local: true, watched: message.threadIds ?? [] })))
-          })
-        },
-      })
-      resolve({
-        raw, hits, port,
-        get: (pathWithQuery, init = {}) => fetch(`http://127.0.0.1:${port}${pathWithQuery}`, init),
-        stop: () => new Promise((done) => {
-          for (const socket of upgradeSockets) socket.destroy()
-          server.closeAllConnections()
-          server.close(done)
-        }),
-      })
+async function startFakeHost() {
+  const host = await createFakeHost({ local: 0, localWs: 0, localSidechat: 0, localHeaders: [] }, (raw, hits) => {
+    raw.register({
+      kind: 'prefix', path: '/sidebar/api',
+      handler: async (req, res) => {
+        hits.local += 1
+        hits.localHeaders.push({ pathname: req.url, panelSession: req.headers['x-zen-remote-panel-session'] })
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, value: { local: true } }))
+      },
+    })
+    raw.register({
+      kind: 'prefix', path: '/sidebar/bundle',
+      handler: async (req, res) => {
+        hits.local += 1
+        res.writeHead(200, { 'content-type': 'text/javascript' })
+        res.end('/* bundle */')
+      },
+    })
+    raw.upgrades.set('/sidebar/ws/fs-watch', {
+      path: '/sidebar/ws/fs-watch',
+      handler: (req, socket) => {
+        hits.localWs += 1
+        const key = req.headers['sec-websocket-key']
+        const accept = key === undefined
+          ? 'invalid'
+          : require('node:crypto').createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+        socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+      },
+    })
+    raw.upgrades.set('/sidebar/ws/sidechat', {
+      path: '/sidebar/ws/sidechat',
+      handler: (req, socket) => {
+        hits.localSidechat += 1
+        const key = req.headers['sec-websocket-key']
+        const accept = key === undefined
+          ? 'invalid'
+          : require('node:crypto').createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+        socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+        socket.on('data', (chunk) => {
+          const frame = wsDecodeClientFrame(chunk)
+          if (frame === null || frame.opcode !== 0x1) return
+          const message = JSON.parse(frame.text)
+          socket.write(wsEncodeText(JSON.stringify({ local: true, watched: message.threadIds ?? [] })))
+        })
+      },
     })
   })
+  host.registerLocalPlugin()
+  return host
 }
 
-function fakeRelayClient({ failSends = false } = {}) {
-  const forwarded = []
-  const answers = new Map()
-  // PB-26b: the frame half's tunnel doors — recorded so a client-side test
-  // can assert the re-framed watch bytes without a full relay stack.
-  const tunnelOpens = []
-  const tunnelSends = []
-  return {
-    forwarded,
-    tunnelOpens,
-    tunnelSends,
-    answer(path, answer) { answers.set(path, answer) },
-    pluginRequest: async (request) => {
-      const bodyChunks = []
-      if (request.body !== undefined && request.body !== null) {
-        for await (const chunk of request.body) bodyChunks.push(Buffer.from(chunk))
-      }
-      forwarded.push({
-        plugin: request.plugin, version: request.version, digest: request.digest,
-        path: request.path, query: request.query, method: request.method,
-        headerTimeoutMs: request.headerTimeoutMs,
-        body: bodyChunks.length > 0 ? Buffer.concat(bodyChunks).toString('utf8') : undefined,
-      })
-      const answer = answers.get(request.path) ?? { status: 200, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ok: true, value: {} }) }
-      return new Response(answer.body, { status: answer.status, headers: answer.headers })
-    },
-    // The frames stream never yields (the downstream pump parks on it until
-    // the socket closes) — a client-side test drives only the upstream.
-    pluginTunnelOpen: async (request) => {
-      tunnelOpens.push(request)
-      return {
-        tunnel: `t-${tunnelOpens.length}`,
-        frames: { [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) },
-      }
-    },
-    pluginTunnelSend: async (tunnel, seq, bytes) => {
-      if (failSends) throw Object.assign(new Error('send died'), { code: 'offline' })
-      tunnelSends.push({ tunnel, seq, bytes: Buffer.from(bytes) })
-    },
-    pluginTunnelClose: async () => {},
-  }
-}
+const fakeRelayClient = ({ failSends = false } = {}) => createMemoryRelayClient({ withTunnel: true, failSends })
 
 async function installedIntercept(host, relay, adapter, { currentSession } = {}) {
   const mod = await importLib('plugin-route-intercept.js')
@@ -1208,9 +1110,10 @@ test('0.34.0-alpha.0: a clue call that somehow classifies remote dies on the for
     assert.deepEqual(verdict, { allow: false, reason: 'remote-clues-unsupported' }, `${sharePath} never crosses the relay`)
   }
   // selection.translate passes the wall — with its widened header budget
-  // verdict (PB-27 finding 3, the 90 s upstream budget) — and the pre-0.34
-  // families forward with the plain verdict.
-  for (const name of ['fs.tree', 'git.suggest-message']) {
+  // verdict (PB-27 finding 3, the 90 s upstream budget) — git.suggest-message
+  // carries its 60 s header budget, and regular pre-0.34 methods forward with
+  // the plain verdict.
+  for (const name of ['fs.tree', 'git.status']) {
     const verdict = hook({
       method: 'POST',
       pathname: `/sidebar/api/${name}`,
@@ -1220,6 +1123,14 @@ test('0.34.0-alpha.0: a clue call that somehow classifies remote dies on the for
     })
     assert.deepEqual(verdict, { allow: true }, `${name} still forwards`)
   }
+  const suggest = hook({
+    method: 'POST',
+    pathname: '/sidebar/api/git.suggest-message',
+    route: adapterMod.dshBetterSidebarAdapter.routes[0],
+    query: new URLSearchParams(),
+    body: { sessionId: 'session-a' },
+  })
+  assert.deepEqual(suggest, { allow: true, headerTimeoutMs: 60_000 }, 'git.suggest-message forwards with the widened header budget')
   const translate = hook({
     method: 'POST',
     pathname: '/sidebar/api/selection.translate',
@@ -1941,6 +1852,197 @@ test('0.36.0: git.publish header budget covers the 30s upstream git command — 
   // plain 15 s budget: the success above comes from the adapter's override.
   upstreamDelayMs = 20_000
   const plain = client.pluginRequest({ ...request, headerTimeoutMs: undefined })
+  await Promise.resolve()
+  t.mock.timers.tick(15_000)
+  await assert.rejects(
+    () => plain,
+    (error) => error instanceof relayMod.RelayError && error.code === 'request-timeout',
+  )
+  assert.equal(client.state, 'online')
+})
+
+const GIT_LONG_HEADER_TIMEOUT_MS = 60_000
+
+test('git.suggest-message, git.push and git.pull forward a 60s header timeout while regular /sidebar/api/* methods keep the default budget', async () => {
+  const core = await importLib('plugin-adapter-core.js')
+  const adaptersMod = await importLib('adapters/index.js')
+  const raw = adaptersMod.ADAPTERS.find((entry) => entry.plugin === 'dsh-better-sidebar')
+  const normalized = core.normalizeAdapter(raw, '0.36.0', { surfaceDigest: '2a00a0507b8e4e25' })
+
+  const cases = [
+    {
+      method: 'git.suggest-message',
+      body: (sessionId) => ({ sessionId, repoRoot: '/srv/mono' }),
+      answer: { ok: true, value: { message: 'chore: update deps' } },
+      headerTimeoutMs: GIT_LONG_HEADER_TIMEOUT_MS,
+    },
+    {
+      method: 'git.push',
+      body: (sessionId) => ({ sessionId, repoRoot: '/srv/mono' }),
+      answer: { ok: true, value: { ok: true } },
+      headerTimeoutMs: GIT_LONG_HEADER_TIMEOUT_MS,
+    },
+    {
+      method: 'git.pull',
+      body: (sessionId) => ({ sessionId, repoRoot: '/srv/mono' }),
+      answer: { ok: true, value: { ok: true } },
+      headerTimeoutMs: GIT_LONG_HEADER_TIMEOUT_MS,
+    },
+    {
+      method: 'git.status',
+      body: (sessionId) => ({ sessionId, repoRoot: '/srv/mono' }),
+      answer: { ok: true, value: { files: [] } },
+      headerTimeoutMs: undefined,
+    },
+    {
+      method: 'fs.tree',
+      body: (sessionId) => ({ sessionId }),
+      answer: { ok: true, value: { entries: [] } },
+      headerTimeoutMs: undefined,
+    },
+  ]
+
+  for (const entry of cases) {
+    const verdict = raw.client.request({
+      method: 'POST',
+      pathname: `/sidebar/api/${entry.method}`,
+      route: raw.routes[0],
+      query: new URLSearchParams(),
+      body: entry.body('session-a'),
+    })
+    assert.deepEqual(
+      verdict,
+      entry.headerTimeoutMs === undefined
+        ? { allow: true }
+        : { allow: true, headerTimeoutMs: entry.headerTimeoutMs },
+      `${entry.method} returns the expected header-timeout verdict`,
+    )
+  }
+
+  const host = await startFakeHost()
+  const relay = fakeRelayClient()
+  const handle = await installedIntercept(host, relay, normalized, { currentSession: virtual('session-a') })
+  try {
+    for (const entry of cases) {
+      relay.answer(`/sidebar/api/${entry.method}`, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(entry.answer),
+      })
+      const res = await host.get(`/sidebar/api/${entry.method}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(entry.body(virtual('session-a'))),
+      })
+      assert.equal(res.status, 200, `${entry.method} forwards for a remote session`)
+      assert.deepEqual(await res.json(), entry.answer)
+    }
+    assert.equal(relay.forwarded.length, cases.length)
+    for (let i = 0; i < cases.length; i += 1) {
+      const entry = cases[i]
+      assert.equal(relay.forwarded[i].path, `/sidebar/api/${entry.method}`)
+      assert.equal(
+        relay.forwarded[i].headerTimeoutMs,
+        entry.headerTimeoutMs,
+        entry.headerTimeoutMs === undefined
+          ? `${entry.method} keeps the plain relay header budget`
+          : `${entry.method} forwards its ${entry.headerTimeoutMs} ms header budget`,
+      )
+    }
+  } finally {
+    handle.uninstall()
+    await host.stop()
+  }
+})
+
+test('git.suggest-message, git.push and git.pull header budgets cover 30s upstream operations — 20s and 29s answers still return 200 under a virtual clock', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.after(() => t.mock.timers.reset())
+
+  const adaptersMod = await importLib('adapters/index.js')
+  const relayMod = await importLib('relay-client.js')
+  const raw = adaptersMod.ADAPTERS.find((entry) => entry.plugin === 'dsh-better-sidebar')
+
+  let upstreamDelayMs = 20_000
+  const client = relayMod.createRelayClient({
+    getServerUrl: () => 'http://127.0.0.1:1',
+    getToken: () => 'tok-git-long',
+    // requestTimeoutMs omitted: the relay's plain 15 s budget is under test.
+    infoRefreshMs: 0,
+    fetchImpl: async (url, init) => {
+      if (new URL(String(url)).pathname.endsWith('/v1/handshake')) {
+        return new Response(JSON.stringify({
+          ok: true, relayProtocol: 1, serverId: 'abcd1234', serverName: 'srv',
+          dshVersion: '0.3.0', fingerprints: { algo: 'sha256' },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          resolve(new Response('{"ok":true,"value":{"ok":true}}', {
+            status: 200, headers: { 'content-type': 'application/json' },
+          }))
+        }, upstreamDelayMs)
+        init?.signal?.addEventListener('abort', () => {
+          clearTimeout(timer)
+          reject(new DOMException('Aborted', 'AbortError'))
+        }, { once: true })
+      })
+    },
+  })
+  t.after(() => client.stop())
+  await client.connect()
+  assert.equal(client.state, 'online')
+
+  for (const method of ['git.suggest-message', 'git.push', 'git.pull']) {
+    const verdict = raw.client.request({
+      method: 'POST',
+      pathname: `/sidebar/api/${method}`,
+      route: raw.routes[0],
+      query: new URLSearchParams(),
+      body: { sessionId: 'session-a', repoRoot: '/srv/mono' },
+    })
+    assert.deepEqual(verdict, { allow: true, headerTimeoutMs: GIT_LONG_HEADER_TIMEOUT_MS }, `${method} gets 60 s headerTimeoutMs`)
+
+    const request = {
+      plugin: 'dsh-better-sidebar',
+      version: '0.36.0',
+      digest: 'd',
+      path: `/sidebar/api/${method}`,
+      query: '',
+      method: 'POST',
+      headerTimeoutMs: verdict.headerTimeoutMs,
+    }
+    for (const delay of [20_000, 29_000]) {
+      upstreamDelayMs = delay
+      const pending = client.pluginRequest(request)
+      await Promise.resolve()
+      t.mock.timers.tick(delay)
+      const response = await pending
+      assert.equal(response.status, 200, `${method}: ${delay / 1000}s upstream answer arrives inside the widened budget`)
+      assert.deepEqual(await response.json(), { ok: true, value: { ok: true } })
+    }
+  }
+
+  // A regular method without an override still uses the relay's plain 15 s budget.
+  const regularVerdict = raw.client.request({
+    method: 'POST',
+    pathname: '/sidebar/api/git.status',
+    route: raw.routes[0],
+    query: new URLSearchParams(),
+    body: { sessionId: 'session-a', repoRoot: '/srv/mono' },
+  })
+  assert.deepEqual(regularVerdict, { allow: true })
+
+  upstreamDelayMs = 20_000
+  const plain = client.pluginRequest({
+    plugin: 'dsh-better-sidebar',
+    version: '0.36.0',
+    digest: 'd',
+    path: '/sidebar/api/git.status',
+    query: '',
+    method: 'POST',
+    headerTimeoutMs: regularVerdict.headerTimeoutMs,
+  })
   await Promise.resolve()
   t.mock.timers.tick(15_000)
   await assert.rejects(

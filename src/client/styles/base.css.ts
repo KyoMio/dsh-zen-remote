@@ -12,6 +12,8 @@ export const BASE_CSS = `
 :root {
   --mnav-sat: env(safe-area-inset-top, 0px);
   --mnav-sab: env(safe-area-inset-bottom, 0px);
+  --mnav-header-height: 48px;
+  --mnav-overlay-top: calc(var(--mnav-sat) + var(--mnav-header-height) + 8px);
   --zr-target-min: 24px;
 }
 

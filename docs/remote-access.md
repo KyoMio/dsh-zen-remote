@@ -15,7 +15,7 @@
 | 📡 **远程中继** | 桌面应用端与主服务端之间走 zen-remote 自己的中继协议（HTTP 单次调用 + NDJSON 流式订阅），服务端按「方法允许清单」逐请求复核会话归属，未共享会话的数据一步都出不来 |
 | 🕸️ **节点组网** | `role: peer`：一条 `zr-net://` 邀请链接加入自建虚拟网络，网内电脑自动双向发现并把已开启远程的会话挂进彼此侧边栏；局域网 / UDP 打洞直连优先，1 秒无感降级网关端到端加密中转；详见下方[「节点端（peer）与虚拟网络组网」](#️-节点端peer与虚拟网络组网) |
 | 📱 **真 PWA** | `manifest.json` + service worker：反代带来 HTTPS 后，手机浏览器「添加到主屏」真正生效，全屏独立窗口运行，带图标/启动屏/主题色；冷启动时直接呈现统一启动页 |
-| 🌐 **离线可用** | service worker（`SHELL_CACHE` v7 / `NAV_CACHE` v6 / `PLUGIN_CACHE` v1）：静态壳与**所有内容寻址 URL**（Vite 文件名哈希、DSH 带 `?rev=<构建修订>`（mtime/ctime/size 的 sha1 截断）的插件批次）缓存优先，二次冷启动走 800ms 短竞态非阻塞 SWR 交付壳，其余（无哈希 JS/CSS、API、页面 HTML）一律网络优先——新版本换 URL 而不是换同一个 URL 下的内容，手机上既快又不会残留旧 CSS |
+| 🌐 **离线可用** | service worker（`SHELL_CACHE` v8 / `NAV_CACHE` v6 / `PLUGIN_CACHE` v1）：静态壳与**所有内容寻址 URL**（Vite 文件名哈希、DSH 带 `?rev=<构建修订>`（mtime/ctime/size 的 sha1 截断）的插件批次）缓存优先，二次冷启动走 800ms 短竞态非阻塞 SWR 交付壳，其余（无哈希 JS/CSS、API、页面 HTML）一律网络优先——新版本换 URL 而不是换同一个 URL 下的内容，手机上既快又不会残留旧 CSS |
 | ⚡ **首帧不白屏** | 网关把启动页内联进首帧 HTML，手机首页有可用的会话列表或已确认的空状态时直接切换。显式桌面设备不注入，宽度达到 1024px 时隐藏 |
 | 👆 **触屏手势** | 捏合缩放字体（可重置）；左缘返回手势已让位给界面半边（见下方「分工」），下拉刷新已整体移除（误触发全页重载会把人从对话中间弹回列表） |
 | 🔔 **卡住了就推送** | 真 Web Push（VAPID 签名 + aes128gcm 加密）。默认只在**真正需要你**的时候推：某个工具在等授权、模型在等你回答问题。「回合结束」默认不推（设 `DSH_PUSH_TURN_END=1` 打开）。通知里默认不带对话内容 |
@@ -43,7 +43,7 @@
 ```
 
 - 网关是独立子进程，与 DSH 主进程隔离：挂掉不影响主服务，插件停止时自动终止；主进程若死于非正常退出（崩溃、`kill -9`），子进程每 5 秒自检一次父进程存活，发现不在就自己退出，不占着端口。
-- DSH 主服务本身仍然只监听 `127.0.0.1`，网关不改它的任何配置，也不碰它 `/api` 的信任栅栏。转发目标端口自动发现（桌面端构建的 Web UI 端口可配置，网关读宿主的实际值）。
+- DSH 主服务默认监听 `127.0.0.1`，网关不改它的任何配置，也不碰它 `/api` 的信任栅栏。转发目标端口、主机与协议默认从宿主 `webServer` 自动发现（桌面端构建的 Web UI 端口可配置，通配符主机自动映射到回环地址），也支持通过 `LAN_GATE_TARGET_HOST` / `LAN_GATE_TARGET_PROTOCOL`（及文件层 `targetHost` / `targetProtocol`）自定义上游主机与协议；当上游使用 HTTPS 且目标为回环主机（`127.0.0.1`、`localhost`、`::1`）时，网关自动启用回环 HTTPS TLS 转发并放宽自签证书校验（非回环 HTTPS 上游仍严格校验证书）。
 - 唯一保留的「按 IP 信任」：回环 socket 且不带任何 `X-Forwarded-*` 头、且 **Host 去掉端口后是 `127.0.0.1` / `localhost` / `[::1]` 之一**的请求，判定为坐在这台机器前面的本机用户——这是管理面的唯一入口。经反代进来的请求一定带转发头，天然进不去。Host 检查挡的是 DNS 重绑定：攻击者自己的域名解析到 127.0.0.1 时，请求虽然从回环进来，Host 却不是回环名，进不了管理面。**注意这也是已知限制的根源**：同机联调时子客户端必须用局域网 IP 连网关，回环地址会被当成「本机直连」而不校验令牌。
 
 ---
@@ -64,7 +64,7 @@
 ## 📲 安装细节的几处修复
 
 - **manifest 不再被上游标签挡住**:DSH 自己的页面已经带了一个 `<link rel="manifest">`,浏览器只认页面里第一个 manifest 链接——网关这边手机定制的 manifest(正确图标、背景色、安装名)以前排在后面,被上游那份通用 manifest 静默盖掉。现在网关会把上游的 manifest 标签剥掉,只留自己注入的这份。
-- **manifest 与图标享有凭证豁免**:manifest 和它引用的三个图标现在不挡在配对墙后面——浏览器抓取 manifest/图标时按规范是不带 Cookie 的,挡在墙后会让 Chrome/Android 直接看不到安装按钮(iOS Safari 因为这次请求照样带 Cookie,所以之前只有 iOS 能装,不是巧合是 bug)。
+- **manifest 与图标享有凭证豁免**:manifest 和它引用的 5 个图标（192/512 `any`、192/512 `maskable` 与 96 `monochrome`）现在不挡在配对墙后面——浏览器抓取 manifest/图标时按规范是不带 Cookie 的,挡在墙后会让 Chrome/Android 直接看不到安装按钮(iOS Safari 因为这次请求照样带 Cookie,所以之前只有 iOS 能装,不是巧合是 bug)。
 - **service worker 作用域修复**:注册时显式声明 `scope: '/'`,网关也在 `sw.js` 响应上带 `Service-Worker-Allowed: /`——以前没声明作用域,SW 默认只管它自己所在的 `/pwa/` 目录,从来没真正接管过整个 app。
 - **安装名固定为「Zen Remote」**:`pwa/manifest.json` 的 `short_name` 就是安装到主屏后图标下面显示的名字。
 - **首帧规范化视口元标签**:网关第一帧 HTML 统一规范为标准 `<meta name="viewport" content="width=device-width, initial-scale=1">`（不附带 `viewport-fit=cover`，并移除旧版 `black-translucent`），让 iOS 26/27 独立 PWA 在安全区内排版并配合客户端实色顶栏消除顶部系统模糊带，同时不破坏桌面端（`kind=desktop`）原有标签。
@@ -77,7 +77,7 @@ DSH 的网页外壳是一个空的 `<div id="root">`，冷启动需等 HTML、�
 
 - **统一启动页** `#dsh-zen-boot` 随首帧 HTML 内联。常规启动保留“首次加载需耐心等待，后续加载将会更快”，底栏轻量展示当前网关路径与缓存状态并在正式 UI 挂载后自动移除。等待 8 秒后显示准备提示，12 秒后进入慢加载态并提供可点击重试按钮（内联兜底与正常接管统一为 12 秒，移除无条件 30 秒 CSS 淡出白屏）。确认离线时立即提示原因。宿主的 `[data-dsh-boot]` 占位节点不会关闭启动页，真实界面挂载后才移除。桌面设备不注入，宽度达到 1024px 时隐藏。
 - **手机桌面图标启动** 已配对的设备直接校验首页，缺少设备凭据时才重新交接。加载期间只显示统一启动页。正式首页可以使用已缓存的真实会话，同时后台更新目录。没有可显示的缓存时，等会话和工作区就绪后再显示正式列表或空状态。进入应用后，短暂断线不会重新遮住页面，断线持续 3 秒才在顶部提示。
-- **网关 Gzip 压缩与客户端瘦身**：网关对 HTML 与 `/pwa/*.{js,css,html,svg,json}` 文本资源在客户端支持 `Accept-Encoding: gzip` 且体积 ≥1024 字节时自动压缩输出并带 `Vary: Accept-Encoding`；构建期同步剥离 `lib/client.js` 中的 TS 与 CSS 注释（保留声明文件 `lib/types/` 注释）。
+- **网关静态资源预缓存、Gzip 压缩与客户端瘦身**：网关启动时通过 `loadPwaAssetCache()` 将全部 `pwa/*` 文件一次性预加载到内存，并对 ≥1024 字节的可压缩文本资源预计算 gzip 产物与弱 ETag（直接支持 `If-None-Match` → `304` 响应）；对动态 HTML 响应也在客户端支持 `Accept-Encoding: gzip` 且体积 ≥1024 字节时自动压缩输出并带 `Vary: Accept-Encoding`；构建期同步剥离 `lib/client.js` 中的 TS 与 CSS 注释（保留声明文件 `lib/types/` 注释）。
 - **`t=0` 会话目录预取与 SWR 本地秒开（`pwa/inject.js` + `session-list-cache.ts`）**：非桌面设备在解析 `<head>` 时立即并发预取全量 `POST /api/session/list` 与插件 JS 包同跑，DSH 启动后首笔未过滤列表请求直接命中内存预取结果（同步重写 `rpcId`）；同时手机端 `localStorage` 按最近 80 条缓存会话目录，冷启动主屏挂载即绘出会话列表并在远端同步后无感替换（收到 `dsh-pwa-auth-lost` 时一并清理本地目录缓存）。
 - **Service Worker 壳缓存与预热（`NAV_CACHE` `v6` + `SHELL_CACHE` + `RUNTIME_CACHE` + `PLUGIN_CACHE`）**：首访落地 `/` 后，网关侧写入的引导脚本在 WebSocket 就绪后（含 10 秒兜底）触发带 `launchId` 隔离的 `{ type: 'dsh-warm-shell' }`，异步缓存剥离 `?handoff=` 且将 `<base href="./">` 归一化为 `<base href="/">` 的 app shell（`dsh-mobile-pwa-nav-v6`，激活时自动淘汰含旧 30 秒淡出规则的 `v5` 缓存），并后台预热 `<head>` 声明的不可变 `/assets/*`、`/plugins/??*rev=*` 批次与 `/pwa/{app.css,touch-gestures.js,direct-client.js}`（`SHELL_CACHE` `v8` 同步预缓存全量 PWA 图标）。
 - **800ms 短竞态 + 非阻塞 SWR 启动**：二次从桌面图标冷启动 `/lan-gate/pwa-handoff` 或 `/` 时，Service Worker 并发携带 `Accept: text/html` 校验 `/` 并与 800ms 短竞态窗口竞速——800ms 内拿到新文档或匹配 `304` 立即交付并按单调代次更新缓存；普通慢网超过 800ms 则直接交付完整缓存壳非阻塞启动，后台静默校验并在版本变更时通知刷新（同版页面去重不二次自刷）。若首次根检查已返回 `401/403` 进入 `handoff` 鉴权恢复或最终撤权，**严格禁止**释放旧可执行脚本；最终撤权立即清空四类缓存并广播 `dsh-pwa-auth-lost` 退回配对墙，同时取消页面侧预热兜底。重试导航（`?__dsh_pwa_retry=1`）已与绕过 `PLUGIN_CACHE`/`RUNTIME_CACHE` 解耦，且收到 `401/403` 同样触发撤权清理。
@@ -92,7 +92,72 @@ DSH 的网页外壳是一个空的 `<div id="root">`，冷启动需等 HTML、�
 dsh plugin --profile web add dsh-zen-remote
 ```
 
-装完重启桌面端 App 或 `dsh web`。命令行不接受 `--profile desktop`（桌面端 profile 由 App 独占管理）；手动写法与本地开发装法见[根 README](../README.zh-CN.md#安装)；不走插件管理的静态挂载见 [`cordis.patch.yml.example`](../cordis.patch.yml.example)。
+装完重启桌面端 App 或 `dsh web`。命令行不接受 `--profile desktop`（桌面端 profile 由 App 独占管理）；不走插件管理的静态挂载见 [`cordis.patch.yml.example`](../cordis.patch.yml.example)。
+
+#### 无头服务器 CLI 工具（`dsh-zen-remote`）
+
+CLI 通过本机 `0600` 权限的 IPC socket（`~/.dsh/zen-remote-cli.sock`）驱动运行中的插件进程，Caddy 与 `cloudflared` 始终由插件进程托管；`setup` 在未显式传入 `--lang zh|en` 或 `ZEN_REMOTE_LANG` 时会先在终端交互选择界面语言，TTY 下支持方向键（`↑/↓`、`Space`、`Enter`）操作，非交互脚本可加 `--yes` 附带参数零提问完成。
+
+```sh
+# 节点端命令（role 为 peer 时可用，支持 OAuth 授权入网或自建 zr-net:// 邀请链接）
+npx dsh-zen-remote setup --role peer                             # 交互向导：选语言 → OAuth（浏览器 / 设备码）或 zr-net:// → 测速选节点
+dsh-zen-remote peer join --oauth-device [--network <id>] [--relay <id|auto>]
+dsh-zen-remote peer join --oauth-browser [--network <id>] [--relay <id|auto>]
+npx dsh-zen-remote setup --role peer --invite "zr-net://gw.example.com/0123456789abcdef#join-key" [--yes]
+dsh-zen-remote peer join "zr-net://gw.example.com/0123456789abcdef#join-key" [--name My-Mac] [--yes]
+dsh-zen-remote peer status                                     # 查看 nodeId、准入状态、网内设备、实时连接路径与 RTT（支持 --json）
+dsh-zen-remote peer trust <nodeId>                             # 对端身份变更拦截后，在本机显式信任新身份
+dsh-zen-remote peer leave [--yes]                              # 退出虚拟网络
+
+# 主服务端命令（role 为 host 时可用）
+dsh-zen-remote host device pair --device-role web              # 生成手机/浏览器配对二维码与 8 位码（或 desktop-client）
+dsh-zen-remote host device list                                # 列出全部已配对设备（支持 --json）
+dsh-zen-remote host device revoke <id|--all> [--yes]           # 吊销单台或全部已配对设备
+dsh-zen-remote host ingress start --mode lan                   # 配置并启动入口（caddy | cloudflared | external | lan）
+dsh-zen-remote host ingress stop [--yes]                       # 停止托管的 Caddy / Cloudflare Tunnel 进程
+dsh-zen-remote host ingress verify [--no-wait]                 # 三灯连通自检并同时打印手机二维码与桌面客户端配对码
+dsh-zen-remote host ingress snippet [--proxy nginx|caddy|lucky] # 打印反向代理配置片段
+
+# 子客户端命令（role 为 client 时可用，最多同时连接 8 台主服务端）
+dsh-zen-remote client pair http://192.168.1.2:3088 --code 12345678 [--name My-Mac]
+dsh-zen-remote client list                                     # 列出已配对的主服务端及在线状态
+dsh-zen-remote client unpair <hostUrl|entryId|--all> [--yes]   # 移除单台或全部已配对的主服务端
+
+# 诊断导出与匿名遥测
+dsh-zen-remote status --debug                                  # 导出脱敏诊断报告
+dsh-zen-remote setup --telemetry off                           # 在无头配置中显式关闭匿名遥测
+dsh-zen-remote telemetry <on|off|status|preview>               # 开关遥测、查看状态或预览最近 20 条上报
+```
+
+#### 手动编辑 Profile / 本地开发（`link:` 安装）
+
+把依赖写进 profile 的 `package.json`（桌面端在 `~/.dsh/profiles/desktop`，Web 端在 `~/.dsh/profiles/web`），并确保 `"dsh-zen-remote"` 已加入同文件 `dsh.profile.bundles` 数组末尾：
+
+```jsonc
+// ~/.dsh/profiles/desktop/package.json
+{
+  "dependencies": {
+    "dsh-zen-remote": "^3.1.7"        // 本地开发换成 "link:/path/to/dsh-zen-remote"
+  },
+  "dsh": {
+    "profile": {
+      "bundles": ["dsh-zen-remote"]
+    }
+  }
+}
+```
+
+```sh
+cd /path/to/dsh-zen-remote && pnpm install && pnpm build
+cd ~/.dsh/profiles/desktop && pnpm install
+```
+
+#### 升级与卸载
+
+- **开着 HMR 升级插件**：先卸载再添加（`dsh plugin --profile <name> remove dsh-zen-remote` 后再 `add`），直接在运行中的旧版上覆盖安装不会被干净接管。
+- **DSH 0.2.1-alpha.3+ 模板重置**：`dsh --profile <name> --from-default-profile <模板>` 会用新副本覆盖自定义 profile，执行前请先备份 `~/.dsh/profiles/<name>`。
+- **从 1.x 升级**：2.0 起挂载层合并为 `dsh-zen-remote` 单行，请删掉 `cordis.patch.yml` 里旧的 `dsh-zen-remote-gateway` / `dsh-zen-remote-push` / `dsh-push.mjs` 行。原有配置与已配对设备全部自动保留。
+- **彻底卸载**：在「插件」页点「卸载」后重启。若需连同配对与共享记录一并清空，删除 `~/.dsh/lan-gate-state.json`、`~/.dsh/lan-gate.config.json` 与 `~/.dsh/zen-remote-state.json`。
 
 ### 2. 配你自己的反代
 
@@ -129,7 +194,8 @@ server {
         proxy_set_header Connection $connection_upgrade;
 
         # 网关靠这两个头识别真实客户端和协议，缺了它们配对/推送都会出问题
-        proxy_set_header Host $host;
+        # 保留公开主机名和非默认端口，供 HTTP 和 WebSocket 核对来源。
+        proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
 
@@ -293,6 +359,8 @@ sudo cloudflared service install      # 通了再装成常驻服务
 | --- | --- | --- |
 | `LAN_GATE_PORT` | `3088` | 网关监听端口；被占用会自动往上 +1 重试（最多 +20） |
 | `LAN_GATE_HOST` | `127.0.0.1` | 网关监听地址。留默认值 + 反代是推荐做法；只有你清楚自己在干什么时才改成别的 |
+| `LAN_GATE_TARGET_HOST` | （自动发现，回退 `127.0.0.1`） | 上游 DSH Web UI 主机地址（自动发现时将 `*`/`0.0.0.0` 映射为 `127.0.0.1`，`::` 映射为 `::1`；支持 `lan-gate.config.json` 的 `targetHost`） |
+| `LAN_GATE_TARGET_PROTOCOL` | （自动发现，回退 `http:`） | 上游 DSH Web UI 协议（`http:` 或 `https:`；支持 `lan-gate.config.json` 的 `targetProtocol`）。为 `https:` 且上游主机是 `127.0.0.1`、`localhost` 或 `::1` 时自动启用回环 HTTPS TLS 转发并跳过自签证书校验 |
 | `LAN_GATE_TARGET_PORT` | （自动发现，回退 `3080`） | 本机 DSH Web UI 端口，网关反代到这里（默认从宿主实际监听端口自动发现；仅通过环境变量或插件行覆盖，不从 `lan-gate.config.json` 读取） |
 | `LAN_GATE_RATE_LIMIT` | `120` | **只对未配对/未认证请求**按真实客户端 IP 计的每分钟上限（保护配对页和配对接口）。本机和已配对设备不受限——它们的防线是令牌与吊销 |
 | `LAN_GATE_TRUSTED_PROXIES` | 空 | 逗号分隔的 IP 列表。反代和网关不在同一台机器（回环地址）时，把反代的出口 IP 填进来，网关才会信任它带来的 `X-Forwarded-For`/`X-Forwarded-Proto` |
@@ -309,7 +377,41 @@ sudo cloudflared service install      # 通了再装成常驻服务
 | `DO_NOT_TRACK` | 未设置 | 设为 `1`/`true` 时与 `ZR_TELEMETRY=0` 同样强制关闭全部匿名遥测 |
 | `ZR_OFFICIAL_PAIRING_ORIGIN` | （构建默认） | 运行期覆盖官方配对/遥测源地址；设为 `none` 或 `off` 时关闭官方配对源与匿名遥测上报 |
 
-除了环境变量，**推荐在 DSH「插件」页的设置区块里改配置**（全部字段的字段表见根 README）；`~/.dsh/lan-gate.config.json` 作为旧配置仍然生效。每个字段的优先级是 **环境变量 > 插件行设置 > `lan-gate.config.json` > 默认值**，某层的值不合法时该层视为未设置（手写坏 `port: "abc"` 会露出文件层的端口，而不是报错）。文件键名 = 环境变量去掉前缀转小驼峰：
+除了环境变量，**推荐在 DSH「插件」页的设置区块里改配置**（完整字段见下表）；`~/.dsh/lan-gate.config.json` 作为旧配置仍然生效。每个字段的优先级是 **环境变量 > 插件行设置 > `lan-gate.config.json` > 默认值**，某层的值不合法时该层视为未设置（手写坏 `port: "abc"` 会露出文件层的端口，而不是报错）。文件键名 = 环境变量去掉前缀转小驼峰：
+
+### 插件行配置字段参考
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `role` | `host` | `peer` 加入官方或自建虚拟网络（跨机互联 + 经网关提供手机 PWA 与推送）；`host` 运行独立单机本地网关（`:3088`）+ 推送 + 点对点共享；`client` 仅作为桌面客户端连接远端 |
+| `serverName` | 电脑名 | **设备名称**（≤ 40 字），作工作区侧边栏前缀或登记名（客户端改名会向已配对服务端单向广播） |
+| `port` | `3088` | 本地网关端口；被占用时自动向上递增重试（最多 `+20`） |
+| `host` | `127.0.0.1` | 网关监听地址；本机反代/隧道保持 `127.0.0.1`，局域网/Tailscale 直连设为 `0.0.0.0` |
+| `targetPort` | （自动） | 本机 DSH Web UI 端口，留空自动探测宿主实际监听端口 |
+| `rateLimit` | `120` | 未配对请求每分钟速率上限（按真实客户端 IP 计数） |
+| `trustedProxies` | 空 | 逗号分隔的受信任反代 IP（反代不在本机时配置） |
+| `vapidSubject` | `mailto:support@zen-remote.com` | Web Push 联系标识；内置默认值可路由、iOS 开箱即用，需要时可改为自己的 `mailto:` 邮箱或 `https://` 网址 |
+| `lang` | `auto` | 网关页面与通知语言：`auto`（跟随浏览器）、`zh`、`en` |
+| `pushEnabled` | 开 | 会话通知总开关；关闭后停用全部自动推送及 `push_notify` 工具 |
+| `pushSessionName` | 关 | 推送正文第一行加 `来源会话：<会话名>` |
+| `pushTurnEnd` | 关 | 普通回合结束时是否也发送推送 |
+| `pushEvents` | `agent/turn-stopping` | 触发回合结束推送的事件名（逗号分隔） |
+| `pushDebounceMs` | `15000` | 两条自动推送之间的最小间隔毫秒数 |
+| `pushSummary` | 关 | 推送正文是否附带 120 字以内的最终回复摘要 |
+| `pushTool` | 开 | 是否向模型注册 `push_notify` 工具 |
+| `idleHours` | `48` | 远程共享会话的闲置自动休眠时长（小时，范围 `(0, 8760]`） |
+| `maxServers` | `8` | 最多同时挂载几台服务端（`1..64`，现场读取；环境变量 `LAN_GATE_MAX_SERVERS` 优先）。`peer` 模式下远端挂载上限为 `min(maxPeers - 1, maxServers)` |
+| `logLevel` | `info` | `ctx.logger` 与诊断日志环级别：`info` / `debug` / `warn`（现场读取；环境变量 `LAN_GATE_LOG_LEVEL` 优先） |
+| `autoShareNewSessions` | 关 | 新建会话是否自动开启远程共享 |
+| `hideInactiveRemoteWorkspaces` | 开 | 在侧栏与手机工作区筛选抽屉中隐藏没有活跃共享会话的远程工作区分组（新建会话选择工作区时仍显示全部） |
+| `hostedAutoApproveSameAccount` | 开 | `peer` 模式下网关手机扫码 / 预授权链接直登时默认免桌面端二次确认，关掉则需在桌面端点击允许 |
+| `allowRemoteEnvironments` | 关 | 允许已配对桌面端查看并切换本机配置的远程执行环境（仅宿主启用该服务时显示，隐藏期间保留原设置） |
+| `telemetryEnabled` | 开 | 匿名诊断开关；可在启动前设置 `ZR_TELEMETRY=0` 或 `DO_NOT_TRACK=1` 禁用上报 |
+| `pluginBridgeConsent` | `{}` | 插件桥整机数据授权表（插件名 → 布尔值） |
+| `serverUrl` / `deviceToken` | 空 | 旧版单服务端客户端字段，首次启动时自动迁入 `~/.dsh/zen-remote-state.json` |
+| `turnFoldDesktop` | 关 | 是否在桌面端宽度也默认折叠回合中间过程（仅插件行生效） |
+| `keyboardLiftRatio` / `keyboardLiftMaxPx` / `keyboardSafetyPadPx` | `0.42` / `400` / `15` | 软键盘高度不可见环境下的输入框抬升校准参数（仅插件行生效） |
+| `maxUploadBytes` | `20 MiB` | 手机端输入框单次附件上传大小上限（仅插件行生效，与中继二进制上传上限 `500 MiB` 独立） |
 
 ```json
 {
@@ -320,7 +422,7 @@ sudo cloudflared service install      # 通了再装成常驻服务
 }
 ```
 
-推送半边另有 `pushEnabled` / `pushSessionName` / `pushTurnEnd` / `pushEvents` / `pushDebounceMs` / `pushSummary` / `pushTool`，语言只有一个键 `lang`，两边共用：网关认 `auto`（跟随浏览器）/`zh`/`en`，推送半边只认 `en`，其余一律中文——所以 `"lang": "auto"` 的意思是「页面跟随浏览器、通知保持中文」。不在设置面板里的隐藏键是 `pushApprovalGraceMs`（等授权推送的等待窗口，默认 `5000` 毫秒，也可用环境变量 `DSH_PUSH_APPROVAL_GRACE_MS`）。`lan-gate.config.json` 文件层同样读取 `role`（`host`/`client`/`peer`）、`serverName`、`idleHours`、`maxServers`、`autoShareNewSessions`、`pluginBridgeConsent`、`ingress*`（`ingressMode`/`ingressDomain`/`ingressHttpsPort`/`ingressAcmeEmail`/`ingressPublicUrl`）、`logLevel`、`hideInactiveRemoteWorkspaces`、`hostedAutoApproveSameAccount`、`allowRemoteEnvironments` 与 `telemetryEnabled`；例外是 `targetPort`（仅环境变量与插件行生效，不从文件层读取），而 `serverUrl` / `deviceToken` 仅属于旧版单机迁移字段，不在当前 `ZenRemoteConfig` 文件层键中。
+推送半边另有 `pushEnabled` / `pushSessionName` / `pushTurnEnd` / `pushEvents` / `pushDebounceMs` / `pushSummary` / `pushTool`，语言只有一个键 `lang`，两边共用：网关认 `auto`（跟随浏览器）/`zh`/`en`，推送半边只认 `en`，其余一律中文——所以 `"lang": "auto"` 的意思是「页面跟随浏览器、通知保持中文」。不在设置面板里的隐藏键是 `pushApprovalGraceMs`（等授权推送的等待窗口，默认 `5000` 毫秒，也可用环境变量 `DSH_PUSH_APPROVAL_GRACE_MS`）。`lan-gate.config.json` 文件层同样读取 `targetHost`、`targetProtocol`、`role`（`host`/`client`/`peer`）、`serverName`、`idleHours`、`maxServers`、`autoShareNewSessions`、`pluginBridgeConsent`、`ingress*`（`ingressMode`/`ingressDomain`/`ingressHttpsPort`/`ingressAcmeEmail`/`ingressPublicUrl`）、`logLevel`、`hideInactiveRemoteWorkspaces`、`hostedAutoApproveSameAccount`、`allowRemoteEnvironments` 与 `telemetryEnabled`；例外是 `targetPort`（仅环境变量与插件行生效，不从文件层读取），而 `serverUrl` / `deviceToken` 仅属于旧版单机迁移字段，不在当前 `ZenRemoteConfig` 文件层键中。
 
 改完需要重启网关/推送的字段（`role`、`port`、`host`、`targetPort`、`rateLimit`、`trustedProxies`、`vapidSubject`、`lang` 与推送各字段），插件自己检测指纹变化并重载插件行，网关子进程随之重启——不用手动重启 App。
 
@@ -337,7 +439,7 @@ sudo cloudflared service install      # 通了再装成常驻服务
 | `/lan-gate/pair` | POST | 生成一个新的一次性配对码（10 分钟有效）。**码与角色绑定** | `role`（可选）：`desktop-client` 生成桌面应用端码；缺省/无法解析时为 Web 应用端码。响应带 `role` |
 | `/lan-gate/status` | GET | 查看运行状态、当前配对码、已配对设备列表（每台带 `role`） | 无 |
 | `/lan-gate/action` | POST | 管理设备与托管登录审批 | `action`: `set-role` / `set-kind` / `set-push` / `rename` / `revoke` / `revoke-all` / `approve-hosted` / `reject-hosted` / `set-hosted-auto-approve`（以及仅限本机直连、不经 `src/admin-routes.ts` 转发的 `new-code`）；`id`: 设备 id（`revoke-all` / `set-hosted-auto-approve` 不需要，`approve-hosted` / `reject-hosted` 接受 `pendingId` 或 `id`）；`set-role` 需 `role`（`web`/`desktop-client`，改成 `desktop-client` 时推送订阅一并删除）；`set-kind` 需 `kind`（`phone`/`desktop`/`auto`）；`set-push` 与 `set-hosted-auto-approve` 需 `enabled`（布尔）；`rename` 需 `name`（`approve-hosted` 可选传 `name`） |
-| `/pwa/push/send` | POST | 给所有已订阅设备发一条推送 | `title`、`body`（都是纯文字，不含对话内容） |
+| `/pwa/push/send` | POST | 给所有已订阅设备发一条推送 | `title`、`body`（由调用方提供的纯文字）；可选 `tag`（通知分组/去重标签，默认 `dsh-agent-done`）、`url`（点击通知跳转的同源相对路径，默认 `/`）与 `sessionId`（目标会话 ID，供点击通知按会话路由；`url` 与 `sessionId` 也可放在 `data` 对象内） |
 
 配对兑换入口是仅有的对外开放例外，靠码本身（一次性、10 分钟过期）和失败锁定（连续 5 次错码锁该 IP 15 分钟）防护，不需要本机身份，两个通道各认各的角色：
 
@@ -394,7 +496,7 @@ sudo cloudflared service install      # 通了再装成常驻服务
 - 终端是有意开放的（桌面应用端是可信设备）：开的是**服务端**的 PTY，以服务端用户身份运行、不受智能体沙箱与审批限制；关闭会话的远程时终端流一并终止。DSH 0.2.2+ 的 `terminal/attach` 是双工流：下行是 `snapshot` / `output` / `state` / `ack` 帧，上行经 `/v1/stream-uplink` 送 `write` / `resize` 命令——拦截器不半关闭宿主的上行收件箱，而是把它和 mux 的上行窗口（形状校验，畸形丢弃）一起交给中继客户端的泵；≤ 0.2.1 的 `terminal/follow|write|resize` 三件套保留登记，两代 DSH 都能远程终端；
 - `workspaceFiles/read` 等文件预览接口不限制在会话目录内（DSH 自身就不限制），服务端进程可读的文件都能读——信任前提与终端相同；
 - 服务方在「插件桥」中逐插件管理整机数据权限。所有角色均以显式设置为准。未设置时，仅 `dsh-better-sidebar` 默认开启，其余插件默认关闭。回环执行带操作者 cookie，插件接口看到的权限与本机浏览器相同，因此桥接的边界就是声明登记的路径（exact 相等，`prefix: true` 路由含其子路径，前缀尾巴还要过原样字节形状红线）加会话共享表，**不做**参数级扫描；
-- **适配器（better-sidebar）**：协作声明之外，zen-remote 为 `dsh-better-sidebar` **0.25.0 至 0.35.1 之间的十六个版本**内置了一个适配器（`src/adapters/`，不配合的第三方插件由它代为桥接，路由按前缀/路径段匹配、会话 id 在 JSON 体与路径段里改写；0.30.1 与 0.33.0 均与 0.30.0 同接口面，以同一摘要 `394de9f588d37092` 直接登记；0.34.0-alpha.0 新增 `selection.translate` 选区翻译（会话级写，随会话转发，等待响应头超时放宽至 120 秒）与整个 `clues.*` 线索库方法族；0.34.0/0.34.1/0.35.0/0.35.1 持续扩展至三组 `CLUES_SHARE_SURFACES` 摘要，其中 `7614a30a431915da` 补充了 `git.init` 与 `git.commit-info`——线索按 workspaceId 寻址、不带会话 id，桥接的定位/授权/改写全部以会话 id 为轴、没有可映射的授权单位，所以**远程会话里线索面整体拒绝**（`remote-clues-unsupported`，子客户端路由 `deny`、`client.request` 转发墙与主服务端 `server.request` 钩子三层对称把关，宁缺毋滥，不让子客户端本机的线索库混进远程会话视图），四条 `requiresSurface` 分代门控的 clue pack 分享路由同例（只在 `0.34+` 代次表面摘要下入表，且列举版本带门控路由时对 `surfaces` 白名单同样失败关闭；浏览器端由通用 `remote-fetch` 配合独立规则模块在远程会话拦截、且仅 `client`/`peer` 角色为本机线索请求加面板注解，`host` 角色零触碰，同时隐藏全部线索标签、入口及含外层 `[data-floating-window]` 壳与详情窗在内的五类浮窗）；本机会话不受任何影响）。前缀命中的尾巴过形状红线：`?`/`#`/`..`（含编码形态）或空白一律 400 `bad-request`（与协作段同一条）。**开启整机数据转发（默认开启），等于让已配对的桌面应用端读写主服务端整盘文件、执行 git 写操作（提交、推送、回滚……），并通过提交信息生成消耗主服务端的模型额度**——产品上的决定就是「读写都接、不加路径围栏」，主服务端主人应当把它当成给对方一台本机终端级别的信任，不需要时应关闭；`open.external`（在宿主机起进程）对远程会话拒绝，`settings.*` 与 `/sidebar/bundle` 留在子客户端本机；0.34.0-alpha.4 改用 DSH 原生旁聊接口，不再桥接插件的旁聊路由。较旧版本的三条 WebSocket（`/sidebar/ws/fs-watch` 文件树监视、`/sidebar/ws/agent-opens` 打开推送、`/sidebar/ws/sidechat` 侧聊推送）经字节隧道桥接——前两条的升级 URL 带会话 query，帧原样透传（浏览器不消费推送里的会话 id）；`ws/sidechat` 的升级 URL 不带任何参数，会话 id 在连接建立后的 JSON 文本帧里（`{"op":"watch","threadIds":[…]}`），走逐帧闸门：客户端把 watch 帧里的虚拟 id 逐个还原成真实 id 再转发（空数组 = 全部退订，原样放行），服务端对每个文本帧先按共享表核对、通过才交给插件（未共享的线程 id 到不了插件，连接即断），插件推回的 `{"threadId":…}` 顶层 id 换算回虚拟 id 才给浏览器（better-sidebar 的订阅比对要求虚拟 id 精确匹配）；侧聊（`sidechat.*`）转发——侧聊子会话带 `meta.parentSession`，按祖先链自动继承父会话的共享，`sidechat.start` 响应里的 `childId` 会换算成虚拟 id 回给浏览器；0.28（alpha.0 与正式版）的 `changes.ops` 长轮询（`wait: true`，最长挂 25 秒，超过中继 15 秒的响应头等待）在服务端去掉 `wait`，远程会话的「本轮文件」退回 0.26 的 2.5 秒轮询；`sidechat.models` 的模型选择器显示的是**子客户端本机**的模型目录，而选择经 `sidechat.model` 作用在**服务端**——两机目录不一致时以服务端实际生效为准；
+- **适配器（better-sidebar）**：协作声明之外，zen-remote 为 `dsh-better-sidebar` **0.25.0 至 0.36.0 之间的十七个版本**内置了一个适配器（`src/adapters/`，不配合的第三方插件由它代为桥接，路由按前缀/路径段匹配、会话 id 在 JSON 体与路径段里改写；0.30.1 与 0.33.0 均与 0.30.0 同接口面，以同一摘要 `394de9f588d37092` 直接登记；0.34.0-alpha.0 新增 `selection.translate` 选区翻译（会话级写，随会话转发）与整个 `clues.*` 线索库方法族；0.34.0/0.34.1/0.35.0/0.35.1 与 0.36.0 持续扩展至四组 `CLUES_SHARE_SURFACES` 摘要，其中 `7614a30a431915da` 补充了 `git.init` 与 `git.commit-info`，`2a00a0507b8e4e25`（0.36.0）新增 `media.list`、`fs.realpath`、`git.repositories`、`git.publish` 与 `selection.rewrite`，并为六项长耗时调用放宽响应头等待超时：`selection.translate` / `selection.rewrite` 120 秒，`git.publish` / `git.push` / `git.pull` / `git.suggest-message` 60 秒——线索按 workspaceId 寻址、不带会话 id，桥接的定位/授权/改写全部以会话 id 为轴、没有可映射的授权单位，所以**远程会话里线索面整体拒绝**（`remote-clues-unsupported`，子客户端路由 `deny`、`client.request` 转发墙与主服务端 `server.request` 钩子三层对称把关，宁缺毋滥，不让子客户端本机的线索库混进远程会话视图），四条 `requiresSurface` 分代门控的 clue pack 分享路由同例（只在 `0.34+` 代次表面摘要下入表，且列举版本带门控路由时对 `surfaces` 白名单同样失败关闭；浏览器端由通用 `remote-fetch` 配合独立规则模块在远程会话拦截、且仅 `client`/`peer` 角色为本机线索请求加面板注解，`host` 角色零触碰，同时隐藏全部线索标签、入口及含外层 `[data-floating-window]` 壳与详情窗在内的五类浮窗）；本机会话不受任何影响）。前缀命中的尾巴过形状红线：`?`/`#`/`..`（含编码形态）或空白一律 400 `bad-request`（与协作段同一条）。**开启整机数据转发（默认开启），等于让已配对的桌面应用端读写主服务端整盘文件、执行 git 写操作（提交、推送、回滚……），并通过提交信息生成消耗主服务端的模型额度**——产品上的决定就是「读写都接、不加路径围栏」，主服务端主人应当把它当成给对方一台本机终端级别的信任，不需要时应关闭；`open.external`（在宿主机起进程）对远程会话拒绝，`settings.*` 与 `/sidebar/bundle` 留在子客户端本机；0.34.0-alpha.4 改用 DSH 原生旁聊接口，不再桥接插件的旁聊路由。较旧版本的三条 WebSocket（`/sidebar/ws/fs-watch` 文件树监视、`/sidebar/ws/agent-opens` 打开推送、`/sidebar/ws/sidechat` 侧聊推送）经字节隧道桥接——前两条的升级 URL 带会话 query，帧原样透传（浏览器不消费推送里的会话 id）；`ws/sidechat` 的升级 URL 不带任何参数，会话 id 在连接建立后的 JSON 文本帧里（`{"op":"watch","threadIds":[…]}`），走逐帧闸门：客户端把 watch 帧里的虚拟 id 逐个还原成真实 id 再转发（空数组 = 全部退订，原样放行），服务端对每个文本帧先按共享表核对、通过才交给插件（未共享的线程 id 到不了插件，连接即断），插件推回的 `{"threadId":…}` 顶层 id 换算回虚拟 id 才给浏览器（better-sidebar 的订阅比对要求虚拟 id 精确匹配）；侧聊（`sidechat.*`）转发——侧聊子会话带 `meta.parentSession`，按祖先链自动继承父会话的共享，`sidechat.start` 响应里的 `childId` 会换算成虚拟 id 回给浏览器；0.28（alpha.0 与正式版）的 `changes.ops` 长轮询（`wait: true`，最长挂 25 秒，超过中继 15 秒的响应头等待）在服务端去掉 `wait`，远程会话的「本轮文件」退回 0.26 的 2.5 秒轮询；`sidechat.models` 的模型选择器显示的是**子客户端本机**的模型目录，而选择经 `sidechat.model` 作用在**服务端**——两机目录不一致时以服务端实际生效为准；
 - 每台设备并发流数有上限（32）、同时在途的 invoke 数也有上限（32，超出 429 `too-many-invokes`）；`*/internal` 形状的错误码（`gateway/internal` 等）只回码不带消息——那类消息引用的是服务端内部细节。事件应答按「转发时的订阅 + 设备」核对归属。审批/提问的转发是**先到先得**：服务端自己的界面和子客户端谁先应答谁生效，后答的一方被网关拒绝、同步成「已处理」。中继**不代答**：未共享会话的审批/提问事件不会被转发，服务端界面也不在线时这个审批就一直等待——网关会把仍未应答的事件转交给下一个连上来的订阅，等，而不是替你拒绝（代答会把整批待审批一次性判死，砸掉「推送 → 唤醒 → 审批」链路）。未共享会话的**通知类**事件（EMIT 帧：会话列表摘要、账号到期之类的服务端全局状态）一律不转发；例外仅限已共享会话（含其子会话）的 5 条会话级事件（`api-session/status`、`api-session/activity`、`api-session/error`、`agent-preset/selected`、`goal/activation-changed`），它们只描述单个会话的运行状态、活动时间、错误信息、所选预设与目标激活，逐帧按共享表判定后虚拟化转发（断线期间的运行状态由重连后补拉列表纠正）。
 
 
@@ -488,7 +590,7 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 
 - 统一只用 `zr-net://` 一种 scheme，默认按主机名推断传输：回环 / 内网 IPv4 / 链路本地 / IPv6 ULA / CGNAT（Tailscale 的 `100.64.0.0/10`）/ `localhost` / `.local` / `.lan` 走明文，其余公网地址走 TLS。`?tls=0` / `?tls=1` 只在需要推翻主机默认推断时附加——公网明文站（如裸公网 IP 直连网关）的链接必然带 `?tls=0`，私网 IP 挂了 TLS 反代则带 `?tls=1`。省略 `:port` 一律按 19393 处理；经标准端口反代（HTTPS 443 / HTTP 80）的链接会显式带 `:443` / `:80`，避免被误回落到 19393。
 - 历史 scheme `zr-nets://…`（强制 TLS，wss / https）与 `zr-net+insecure://…`（强制明文 HTTP/WS）仍能被解析，旧链接继续可用；但它们只是向后兼容的读取口径，新建链接不再使用这两种前缀——一律以网关控制台输出的 `zr-net://` 链接为准。
-- 自建 `gateway-server` 默认支持**单端口（`19393/tcp`）原生 TLS**，也继续兼容 HTTP/WS 直连与外置 Nginx/Caddy 反代：管理员可挂载 `/certs` 目录或直接在控制台「网关管理 → 网关与发信设置 → TLS 与证书」上传/选择证书热开启 HTTPS/WSS，无需为了套反代放弃 `19393/tcp` 与 `19393/udp` + `19394/udp` 的统一端口方案。TLS 模式下节点严格校验证书信任链和主机名，失败不会静默改走明文；HTTP/WS 不提供网关控制面的 TLS 身份验证，节点会话内容仍使用独立的端到端加密和本地 TOFU。
+- 自建 `gateway-server` 默认支持**单端口（`19393/tcp`）原生 TLS**，也继续兼容 HTTP/WS 直连与外置 Nginx/Caddy 反代：管理员可挂载 `/certs` 目录或直接在控制台「网关管理 → TLS 与证书」（与「网关设置」「发信服务」并列的顶级标签页）上传/选择证书热开启 HTTPS/WSS，无需为了套反代放弃 `19393/tcp` 与 `19393/udp` + `19394/udp` 的统一端口方案。TLS 模式下节点严格校验证书信任链和主机名，失败不会静默改走明文；HTTP/WS 不提供网关控制面的 TLS 身份验证，节点会话内容仍使用独立的端到端加密和本地 TOFU。
 - `#<joinKey>` 只是**首次入网凭证**：入网挑战应答握手用它完成身份绑定，此后从不在 URL 路径里明文传输。
 - 链接在网关 Web 控制台生成；解析实现见 `src/peer/crypto.ts` 的 `parseInviteUri`。
 - CLI 入网：`npx dsh-zen-remote setup`（未显式传 `--lang` / `ZEN_REMOTE_LANG` 时先交互选语言，TTY 下支持方向键操作；`--role peer` 默认提供 OAuth 浏览器 / SSH 设备码 + 终端二维码登录、选网/建网与边缘节点延迟探测，或切换 `zr-net://` 邀请链接），或 `dsh-zen-remote peer join --oauth` / `--oauth-browser` / `--oauth-device`（支持 `--network <id>` 与 `--relay <id|auto>`） / `<uri>`；`peer status` 查看本机 nodeId、准入状态与网内设备的连接路径；`peer trust <nodeId>` 在身份变更拦截后显式信任新身份；`peer leave` 退网。
@@ -501,7 +603,7 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 2. **`p2p` UDP 打洞直连**：网关双 UDP 端口（主口 + 辅口，见网关部署文档）交换打洞坐标后直连；
 3. **`relay` 网关密文中转**：1000ms 打洞窗口内直连未就绪时自动降级，流量改走网关 WebSocket——内容仍是端到端密文，网关无法解读。
 
-后台静默重探默认按 `3s → 8s → 25s` 递增退避，打通后经首包 + `200ms` 快速复检通过延迟上限（若启用）即自动切回直连；已有直连按最后有效收包时间加 15 秒（`onDirectLost` 唯一拆会话判据）判定丢失，再回切中转（连续 2 个未获回应的 PING 也会触发降级）。保活层维护容量为 2 的在途 `pendingPings` 环（新 5s 保活周期清空上一轮过期槽位以拒绝陈旧 PONG，同周期 `+200ms` 快速确认与周期内补发则保留前槽以兼容偶发高延迟 PONG），并默认开启周期内短超时补发（`pingRetryDelayMs = 1500ms`，在 `+1.5s` 与 `+3.0s` 连续 2 次未获应答即于 `~3s` 快速触发 `demoteDirect`，而不提前销毁 15s `PunchSession`）；数据面 ARQ 在已有 RTO 定时器上检测有在途分片且连续 `stallSuspectMs`（默认 `3.5s`）零有效 ACK/SACK 的停滞流（兼容长流空闲与接收端背压零推进 SACK，回调同步 `flushInflight()` 具备重入早退保护），按 `10s` 冷却通知引擎主动降级，解决「小包 PING 通但大包 DATA 黑洞」与单向断流。主动故障降级（`setRelayPath(nodeId, true)`）无论 `arq.inflightTotal()` 是否为 0 均立即经网关发送 1 帧密封 WS `PING(streamId=0)` 降级信标，对端收到后 `0ms` 跳过晋升宽限期与乱序排空窗同步切回中转（重锚 `resetPeerForReanchor` 传 `sendDemoteBeacon = false` 不发信标，避免互锁 30s 冷却）；晋升直连并收到首帧 UDP 后的 `500ms` 乱序排空窗（`WS_REORDER_GRACE_MS`）内吸收晋升前在途旧 WS 普通帧（超 `500ms` 的普通帧仍兼容旧端触发降级），宽限期内迟到或同钥重放的 `HELLO` 仅回 `ACK` 不踢直连，换钥成功后自动重置入站 WS 序号计数；一侧升直连（`promoteDirect`）时立即发 1 帧 0 字节 UDP `ACK(streamId=0)` 解锁帧清零对端 `peerRelayHoldUntil` 30s 冷却锁，并配合 5s 冷却门控的 `triggerFastProbe` 在 `~300–500ms` 内完成双边对称追平（`punch-coordinate` 缺省 `pluginVersion` 时保留既有对端版本号）。冷启动期间 `PeerMux` 按 `relayHandlerWaitMs`（引擎默认 `3000ms`、`50ms` 轮询，独立 `PeerMux` 默认 `0`）等待宿主中继路由挂载就绪后再透传，消除启动瞬时 `503 relay-unavailable` 退避。控制面 WebSocket 内置 `10s` Ping / `15s` Pong 心跳保活以清理半开断网连接；当本机重连控制面、本机局域网接口变化或对端网关连接纪元（`connSeq`）推进时，两端对称重置会话状态并立即以中转接管再重新打洞锚定，同时由 `mux` 层自动重拉握手、并在 `p2p` 路径启用有界滑动窗与基于 RTT 的自适应 RTO（`16` 窗 / `120–1000ms`）以防大载荷丢包抖动。恢复仍需要可用的网关与对端，不能把这些默认计时理解成任意断网都能无损恢复的保证。
+后台静默重探默认按 `3s → 8s → 25s` 递增退避，打通后经首包 + `200ms` 快速复检通过延迟上限（若启用）即自动切回直连；网关下发打洞坐标时附带 `startAfterMs: 20` 同步双端起打时刻，若在打洞窗口内收到迟到的反射地址（reflexive endpoint）则保持窗口并在落盘时重置（保留既有临时密钥与 nonce），引擎也会在空闲保活（`60s`）、丢包降级（`2.5s` 冷却）或本机接口变化时刷新 STUN 映射。已有直连按最后有效收包时间加 15 秒（`onDirectLost` 唯一拆会话判据）判定丢失，再回切中转（连续 2 个未获回应的 PING 也会触发降级）。保活层维护容量为 2 的在途 `pendingPings` 环（新 5s 保活周期清空上一轮过期槽位以拒绝陈旧 PONG，同周期 `+200ms` 快速确认与周期内补发则保留前槽以兼容偶发高延迟 PONG），并默认开启周期内短超时补发（`pingRetryDelayMs = 1500ms`，在 `+1.5s` 与 `+3.0s` 连续 2 次未获应答即于 `~3s` 快速触发 `demoteDirect`，而不提前销毁 15s `PunchSession`）；数据面 ARQ 在已有 RTO 定时器上检测有在途分片且连续 `stallSuspectMs`（默认 `3.5s`）零有效 ACK/SACK 的停滞流（兼容长流空闲与接收端背压零推进 SACK，回调同步 `flushInflight()` 具备重入早退保护），按 `10s` 冷却通知引擎主动降级，解决「小包 PING 通但大包 DATA 黑洞」与单向断流。主动故障降级（`setRelayPath(nodeId, true)`）无论 `arq.inflightTotal()` 是否为 0 均立即经网关发送 1 帧密封 WS `PING(streamId=0)` 降级信标，对端收到后 `0ms` 跳过晋升宽限期与乱序排空窗同步切回中转（重锚 `resetPeerForReanchor` 传 `sendDemoteBeacon = false` 不发信标，避免互锁 30s 冷却），同时引擎通过 `relayHoldCharged` 保证同一次连续故障只记账一次中转冷却（避免保活降级与随后的 `onDirectLost` 重复叠加或升级冷却步长）；晋升直连并收到首帧 UDP 后的 `2000ms` 乱序排空窗（`WS_REORDER_GRACE_MS` 默认 `2000ms`，可调范围 `500–10000ms`，`500ms` 仅为最小下界）内吸收晋升前在途旧 WS 普通帧（超过该窗口的普通帧仍兼容旧端触发降级），宽限期内迟到或同钥重放的 `HELLO` 仅回 `ACK` 不踢直连，换钥成功后自动重置入站 WS 序号计数；一侧升直连（`promoteDirect`）时立即发 1 帧 0 字节 UDP `ACK(streamId=0)` 解锁帧清零对端 `peerRelayHoldUntil` 30s 冷却锁，并配合 5s 冷却门控的 `triggerFastProbe` 在 `~300–500ms` 内完成双边对称追平（`punch-coordinate` 缺省 `pluginVersion` 时保留既有对端版本号）。冷启动期间 `PeerMux` 按 `relayHandlerWaitMs`（引擎默认 `3000ms`、`50ms` 轮询，独立 `PeerMux` 默认 `0`）等待宿主中继路由挂载就绪后再透传，消除启动瞬时 `503 relay-unavailable` 退避。控制面 WebSocket 内置 `10s` Ping / `15s` Pong 心跳保活以清理半开断网连接；当本机重连控制面、本机局域网接口变化或对端网关连接纪元（`connSeq`）推进时，两端对称重置会话状态并立即以中转接管再重新打洞锚定，同时由 `mux` 层自动重拉握手、并在 `p2p` 路径启用有界滑动窗与基于 RTT 的自适应 RTO（初始窗口 `64`、动态范围 `32–512` / `120–1000ms`）以防大载荷丢包抖动。恢复仍需要可用的网关与对端，不能把这些默认计时理解成任意断网都能无损恢复的保证。
 
 普通已知长度的 peer 上传与 `RelayClient` 全调用路径（除既有的 `invoke` / `openStream` / `fetchSessionSnapshot` 外，含 `connect`、`postEventResult`、`unshare`、`http`、`pluginRequest`、`pluginTunnelOpen`、`pluginTunnelSend` 与 `streamLines` 上行共 8 处路径）均叠加 `peerRecoveryMarginMs`（默认 20 秒）恢复预算，仅 `probeHealth()` 保持 `<= 8s` 封顶以免阻塞连接池巡检（中继降级窗口 `~3–4s` 短超时/停滞降级与 `15s` 无收包兜底、网关对端背压放行控制帧）。隔离正常功能验证已覆盖直连→中转、中转→直连的上传中热切，接收端字节数与 SHA256 一致、业务转发一次；不代表未知长度流、任意文件大小或所有真实 NAT 环境均已验收。`peer` 角色下 `/_dsh/zen-remote/client/*` 除 `remote-status` 外的全部管理与配对接口若携带 `x-zen-remote-via` 网关转发标记一律返 `403 via-gateway`。
 
@@ -519,7 +621,7 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 
 - **域名分配与预授权登录**：设备入网后自动获得 `https://d-<routeId>.<baseDomain>`（非 `443` 端口自动携带 `:端口`）；管理员或网络所有者可在控制台设备详情页下方的独立 **`手机快速访问`（`PwaMobileCard`）** 卡片内设置自定义子域名（如 `studio.<baseDomain>`），或签发 5 分钟单次 `?grant=` 预授权链接与二维码直接免配对码登录。
 - **证书锁定与外置反代识别**：网关内置 TLS 开启时，由 `activeCert` 识别 `*.<base>` 并**锁定只读 `pwaBaseDomain`**（后端拒改返回 `PWA_BASE_DOMAIN_TLS_LOCKED`，更换需替换证书）；外置 Nginx / Caddy / OpenResty 反代模式下需在网关控制台填入基础域名并点击「主动验证泛域名 HTTPS」（通过随机探针域名校验 DNS + 可信 CA 证书链）。若仅配置单域名证书，PC 间 `peer` 组网仍可正常运作，但不开启该多机手机 PWA 入口。
-- **插件侧状态同步**：节点在 `/peer/v1/ws` 的 `welcome` 与实时 `hosted-pwa-updated` 事件中接收 `hostedPwa` 状态，并同步体现在 `/_dsh/zen-remote/admin/status` 的 `hostedGuidance` 与扁平化向导 / 设置页「手机 / 浏览器接入（PWA）」卡片内。就绪时自动拉起本机 `lan-gate` 托管回环监听并用 `ZRH1P` 前导行承载 `gateway-tls` 明文 HTTP/WebSocket 复用流（继续强制 `isLocalDirect = false` 与管理/配对路径 `403` 隔离，并以 gateway 下发的 STUN 地址尝试 WebRTC 直连升级）；处于 `unconfigured_external`（外置反代尚未配置泛域名）或证书缺少泛域名时，向导与设置页同步展示直白引导、教程链接（`https://zen-remote.com/docs/gateway`）与网关控制台入口。
+- **插件侧状态同步**：节点在 `/peer/v1/ws` 的 `welcome` 与实时 `hosted-pwa-updated` 事件中接收 `hostedPwa` 状态，并同步体现在 `/_dsh/zen-remote/admin/status` 的 `hostedGuidance` 与扁平化向导 / 设置页「手机 / 浏览器接入（PWA）」卡片内。就绪时自动拉起本机 `lan-gate` 托管回环监听并用 `ZRH1P` 前导行承载 `gateway-tls` 明文 HTTP/WebSocket 复用流（继续强制 `isLocalDirect = false` 与管理/配对路径 `403` 隔离，并以 gateway 下发的 STUN 与静态 TURN `iceServers` 尝试 WebRTC 直连升级；桌面端 `HostedDirectBridge` 默认限制总计 `16` 个、单设备 `2` 个并发 WebRTC 会话，客户端与桌面端均采用自适应 ICE 收集/排空参数：未配置可用 TURN 时在收到首个远端候选后等待 `400ms` 稳定窗，配置可用 TURN 时（桌面端需 UDP TURN，浏览器端支持任意 TURN）则等待 `relay` 候选后再触发 `400ms` 稳定窗，均受最长收集 `2200ms` 上限约束，应答超时 `3500ms`）；处于 `unconfigured_external`（外置反代尚未配置泛域名）或证书缺少泛域名时，向导与设置页同步展示直白引导、教程链接（`https://zen-remote.com/docs/gateway`）与网关控制台入口。
 - **安全边界差异**：该模式下手机 HTTPS TLS 终结在用户自建的 `gateway-server`（或其前置反代）；用户面向界面不展示内部 TLS 徽标。网关代理时会剥离控制台 `zr_gw_session` Cookie 与伪造的 `x-zen-remote-*` 头；设备身份仍由电脑本机 `lan-gate` 签发的 `lg_device` HttpOnly Cookie 与配对审批壁垒保护。
 
 ### 网关与节点升级顺序
@@ -555,9 +657,9 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 
 - VAPID 密钥对首次启动时自动生成，存在 `~/.dsh/lan-gate-state.json` 里（目录可用 `DSH_HOME` 环境变量改），公钥通过注入脚本下发给页面。
 - 订阅接口 `/pwa/push/subscribe` 要求带有效的设备令牌 Cookie（也就是必须先配对成功），每台设备最多一条订阅，全局最多 20 条，防止陌生人往你服务器塞订阅、也防止借这个接口对外发请求。
-- 推送内容只有标题和一句简短正文（比如「DSH 任务完成」），**不携带任何对话内容**——走的是标准 Web Push（VAPID 签名 + aes128gcm 加密），只有推送服务商和你的浏览器能看到密文。
-- 设备被吊销时，它的推送订阅一并删除；推送目标返回 404/410（订阅已失效）时网关会自动清掉这条订阅。
-- 手机浏览器要求页面必须是 HTTPS 才会注册 Service Worker，所以推送和离线能力都依赖第 2 步配好的反代——反代没配好之前，这两项在真机上都不会生效。
+- 自动通知**默认不含对话正文**。开启 `pushSessionName` 会附带会话名称，开启 `pushSummary` 可能显示问题或回合摘要。手动调用和模型工具可以指定通知文字。Web Push 使用 VAPID 签名和 aes128gcm 端到端加密，浏览器解密后，系统可能在锁屏和通知中心展示内容。
+- 设备被吊销时，它的推送订阅一并删除；推送目标返回 404/410（订阅已失效）时网关会自动清掉这条订阅。Service Worker 侧还会监听 `pushsubscriptionchange` 自动使用缓存的 VAPID 公钥续订并重新上报 `/pwa/push/subscribe`（若设备已被吊销返回 401/403 则自动退订并触发 `dsh-pwa-auth-lost` 清理），页面侧通过 `dsh-pwa-vapid` 消息将最新 VAPID 公钥同步给 SW；点击通知（`notificationclick`）时若携带 `sessionId` 会聚焦已有窗口并投递会话路由消息（无窗口时按 `url` 打开对应会话）。
+- 手机上的推送和离线功能需要第 2 步配置的 HTTPS。自 [iOS 和 iPadOS 16.4](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/) 起，先「添加到主屏幕」，再从图标打开 Web App 并授权推送。插件通过 `Macintosh` 和 `maxTouchPoints > 1` 识别使用桌面 UA 的 iPad。设备识别无法判断系统是否支持推送。
 - 「什么时候推」由可选宿主插件 `dsh-push.mjs` 决定：它监听 DSH 事件总线并调用本机 `/pwa/push/send`。分两条腿。**事件腿（默认开、必推）**：某个工具在等你授权（会话事件 `approval/asked` 在 5 秒内未等到配对的 `approval/decided`，默认 `5000` ms，可用 `DSH_PUSH_APPROVAL_GRACE_MS` 调整），或者模型调了 `ask_user_question` 在等你回答（会话事件 `tool/call`）——这两类不受去抖压制，子代理里发生的也照推。**回合结束（默认关）**：想要「干完活就响一下」的老行为，设 `DSH_PUSH_TURN_END=1`（1.0.3 之前这是默认行为，现在改成了要显式打开）；打开之后只有顶层会话会推，子代理跑完永远不推。算哪些事件仍由 `DSH_PUSH_EVENTS`（逗号分隔）配置，默认 `agent/turn-stopping`——官方文档定义的「回合即将关闭」检查点；DSH 版本不同导致事件名对不上时用它覆盖。`DSH_PUSH_DEBOUNCE_MS`（默认 15000）控制两条通知的最小间隔。想让通知带上这回合的结果摘要？设 `DSH_PUSH_SUMMARY=1`，正文会换成本回合的**最终文本回复**（只取 `text` 内容块，思考过程不会漏出来；整回合没说话就退回「最后执行了 <工具名>」；截 120 字）——推送 payload 本身是 aes128gcm 端到端加密的，Google/Apple 的推送服务器只见密文，剩下的暴露面是你自己的锁屏和通知中心（两大系统都支持「锁屏隐藏通知内容」，介意就开）。不装它也可以自己在任何脚本里 `curl -X POST http://127.0.0.1:3088/pwa/push/send -H 'Content-Type: application/json' -d '{"title":"DSH 任务完成"}'` 手动触发。
 - 「模型主动推送」由同一个 `dsh-push.mjs` 额外注册一个模型工具 `push_notify`（`title` 必填、`body` 可选），走的是同一条 `/pwa/push/send` 加密发送通道。工具描述里同时写清了**该调**和**不该调**的场景（只写前者会变成每回合都调），同一段文字还通过 `ctx.systemPrompt` 作为会话上下文再强化一遍，两处共用同一个常量、不会各改各的。宿主装了工具注册服务（`ctx.tools`）且没关闭时才会出现；`lan-gate.config.json` 的 `pushTool: false`（或环境变量 `DSH_PUSH_TOOL=0`）可以整体关掉。宿主侧限流独立于上面的自动推送：同一会话 60 秒内最多发 1 条，全部会话合计每小时最多 20 条，超出直接跳过（不发送、不算错误），避免模型高频调用把你手机刷成消息轰炸；发出去之后它会把去抖时钟拨到当下，所以紧跟其后的自动推送会被压掉。
 
@@ -656,7 +758,7 @@ npm test   # 起 mock 上游，跑 gateway/auth/push 三组测试：反代与注
 - **稳定选择器**：用 `[data-slot=...]` / ARIA 而非 hash 类名，避免前端构建后失效。
 - **注入页的单引号坑**：`lan-gate-server.cjs` 里的注入脚本字符串，历史上有「双引号套双引号」bug，注意字面量转义。
 - **本机直连判定**：新增/修改路由前先看 `isLocalDirect`——它是管理面 403 防护的唯一依据，别绕过它。
-- **改 `pwa/inject.js` 要重启网关**：`lan-gate-server.cjs` 在网关子进程启动时把 `pwa/inject.js` 一次性读进内存常量 `INJECT_JS`（`readPwaText('inject.js')`，用于拼装首帧 HTML 的注入脚本），之后不再读盘——本地改完 `pwa/inject.js` 必须重启网关子进程（或重启 DSH）才会出现在响应里。
+- **改 `pwa/*` 要重启网关**：`lan-gate-server.cjs` 在网关子进程启动时通过 `loadPwaAssetCache()` 将全部 `pwa/*` 文件一次性预加载到内存并预计算 gzip 产物与弱 ETag（同时将 `pwa/inject.js` 读入内存常量 `INJECT_JS` 用于拼装首帧 HTML），之后不再读盘——本地改完 `pwa/*` 下的任意文件都必须重启网关子进程（或重启 DSH）才会出现在响应里。
 
 ---
 

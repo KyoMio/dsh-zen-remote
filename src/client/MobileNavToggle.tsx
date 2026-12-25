@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { IconFolderOpenOutlineRegular, IconPanelLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import { NS } from './locales.ts'
+import { createFrameScheduler } from './frame-scheduler.ts'
 
 export interface MobileNavToggleProps extends PropsRuntime<'conversation.session.header.actions'>, PropsLocale<typeof NS> {
   toggleSidebar: () => void
@@ -44,30 +45,13 @@ export function MobileNavToggle({ toggleSidebar, t }: MobileNavToggleProps) {
     if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return
     const narrow = window.matchMedia('(max-width: 1023px)')
     let observer: MutationObserver | null = null
-    let rafId: number | null = null
     const sync = (): void => {
       const next = readFrameState()
       setFrameState((prev) =>
         prev.drawerOpen === next.drawerOpen && prev.explorerOpen === next.explorerOpen ? prev : next,
       )
     }
-    const cancelScheduled = (): void => {
-      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(rafId)
-      }
-      rafId = null
-    }
-    const scheduleSync = (): void => {
-      if (typeof requestAnimationFrame !== 'function') {
-        sync()
-        return
-      }
-      if (rafId !== null) return
-      rafId = requestAnimationFrame(() => {
-        rafId = null
-        sync()
-      })
-    }
+    const { schedule: scheduleSync, cancel: cancelScheduled } = createFrameScheduler(sync)
     const disconnect = (): void => {
       observer?.disconnect()
       observer = null

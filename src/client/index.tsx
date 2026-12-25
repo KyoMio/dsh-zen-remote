@@ -16,7 +16,7 @@ import { MobileHeaderActions, MobileHeaderUtilities } from './MobileSessionHeade
 import { MobileSessionInfo } from './MobileSessionInfo.tsx'
 import { MobileAttachButton } from './MobileAttachButton.tsx'
 import { MobileAttachChips } from './MobileAttachChips.tsx'
-import { createNavStore } from './nav-store.ts'
+import { OPEN_SESSION_VIEW_EVENT, createNavStore } from './nav-store.ts'
 import { MOBILE_CSS } from './styles/index.ts'
 import { installDebugBadge } from './debug.ts'
 import { installPhoneChrome, installSunkInset, installViewportHeal } from './effects/phone-chrome.ts'
@@ -34,7 +34,7 @@ import { installKeyboardGuard } from './effects/keyboard-guard.ts'
 import { installKeyboardAvoid } from './effects/keyboard-avoid.ts'
 import { SharePreview } from './share/share-preview.tsx'
 import { NS } from './locales.ts'
-import { markPwaAuthLost } from './pwa-auth-lost.ts'
+import { isPwaAuthLost, markPwaAuthLost } from './pwa-auth-lost.ts'
 import type { MobileNavKey } from './locales.ts'
 import { SettingsSection } from './settings/SettingsSection.tsx'
 import { registerSettingsPage } from './settings/register-settings.ts'
@@ -48,7 +48,7 @@ import { RemoteStatusIcon } from './RemoteStatusIcon.tsx'
 import { RemoteComposerBanner } from './RemoteComposerBanner.tsx'
 import { registerRemoteStatusUi } from './remote-status-register.ts'
 import { mountCurrentSessionReporter } from './current-session-report.ts'
-import { isPwaGatewayContext } from './pwa-install-guide.ts'
+import { isViaGatewayContext } from './pwa-install-guide.ts'
 import { mountRemoteDropGuard } from './effects/remote-drop.ts'
 import { mountRemoteGroupExpansionKeeper } from './remote-group-expansion.ts'
 import { installRemoteApiFetch } from './remote-fetch.ts'
@@ -57,6 +57,15 @@ import { installRemoteSessionGuard } from './effects/remote-session.ts'
 import { installModelGroupSide } from './effects/model-group-side.ts'
 import { installRemoteWorkspaceVisibility } from './effects/remote-workspace-visibility.ts'
 import { installRemoteWorkspaceSidebar } from './effects/remote-workspace-sidebar.ts'
+import { installRemoteWorkspaceGuard } from './effects/remote-workspace-guard.ts'
+import { getRemoteStatusStore } from '../client-data/remote-status.ts'
+import { createLocalWorkspaceApi, type LocalWorkspacesServiceLike } from '../client-data/workspace-manage.ts'
+import { WORKSPACE_MANAGE_CSS } from './styles/workspace-manage.css.ts'
+import { RemoteWorkspaceHeaderAction } from './workspace-manage/RemoteWorkspaceHeaderAction.tsx'
+import {
+  RemoteWorkspaceModals,
+  type RemoteEnvironmentLike,
+} from './workspace-manage/RemoteWorkspaceModals.tsx'
 import { mountLegacyGatewayUpgradePrompt } from './effects/legacy-gateway-prompt.ts'
 import {
   DeliverableDownload,
@@ -128,6 +137,12 @@ const NO_CONNECTION_SOURCE = {
   subscribe: (): (() => void) => () => {},
 }
 
+const NO_ENVIRONMENTS_SNAPSHOT = Object.freeze([]) as readonly RemoteEnvironmentLike[]
+const NO_ENVIRONMENTS_SOURCE = {
+  getSnapshot: (): readonly RemoteEnvironmentLike[] => NO_ENVIRONMENTS_SNAPSHOT,
+  subscribe: (): (() => void) => () => {},
+}
+
 function connectionInject(ctx: ClientContext) {
   const conn = ctx.get('connection') as ConnectionLike | undefined
   return {
@@ -176,15 +191,6 @@ function takeInjectedPendingNotificationSession(): string {
   }
 }
 
-function isPwaAuthLost(): boolean {
-  try {
-    if (typeof window === 'undefined') return false
-    return (window as { __DSH_PWA__?: { authLost?: unknown } }).__DSH_PWA__?.authLost === true
-  } catch {
-    return false
-  }
-}
-
 function removeSessionQueryParam(): void {
   try {
     if (typeof window === 'undefined' || !window.location || !window.history || typeof window.history.replaceState !== 'function') return
@@ -209,6 +215,121 @@ function removeSessionQueryParam(): void {
     window.history.replaceState(window.history.state ?? null, '', `${pathname}${search}${hash}`)
   } catch {
     // Leave the URL untouched when the History API or location is unavailable.
+  }
+}
+
+const REMOTE_SESSION_OPEN_TIMEOUT_MS = 8_000
+
+/**
+ * Open a freshly created remote session only after `sessions.list` delivers
+ * it via `session/follow`. Calling `uiWorkspace.openSession` earlier throws
+ * `sessions.retain: unknown session`. At most one waiter stays active.
+ */
+function createRemoteSessionOpener(ctx: ClientContext): { open(id: SessionId): void; dispose(): void } {
+  let cancelPending: (() => void) | undefined
+  let disposed = false
+  let seq = 0
+  const cancel = (): void => {
+    seq += 1
+    const stop = cancelPending
+    cancelPending = undefined
+    stop?.()
+  }
+  const notifyPhoneSessionView = (): void => {
+    if (
+      isPhoneViewport()
+      && !isPwaAuthLost()
+      && typeof window !== 'undefined'
+      && typeof window.dispatchEvent === 'function'
+    ) {
+      window.dispatchEvent(new CustomEvent(OPEN_SESSION_VIEW_EVENT))
+    }
+  }
+  const open = (id: SessionId): void => {
+    if (disposed) return
+    cancel()
+    const mySeq = seq
+    const sessions = ctx.get('sessions') as {
+      list?: {
+        getSnapshot(): { byId?: Readonly<Record<string, unknown>> }
+        subscribe(fn: () => void): () => void
+      }
+    } | undefined
+    const readyUi = (): UiWorkspaceLike | undefined => {
+      const ui = ctx.get('uiWorkspace') as UiWorkspaceLike | undefined
+      if (ui === undefined) return undefined
+      if (sessions?.list !== undefined && sessions.list.getSnapshot()?.byId?.[id] === undefined) {
+        return undefined
+      }
+      return ui
+    }
+    const immediateUi = readyUi()
+    if (immediateUi !== undefined) {
+      try {
+        immediateUi.openSession(id)
+        notifyPhoneSessionView()
+      } catch {
+      }
+      return
+    }
+    const list = sessions?.list
+    if (list === undefined || typeof list.subscribe !== 'function') {
+      const ui = ctx.get('uiWorkspace') as UiWorkspaceLike | undefined
+      if (ui === undefined) {
+        console.warn('[dsh-zen-remote] uiWorkspace service unavailable; cannot open session', id)
+        return
+      }
+      try {
+        ui.openSession(id)
+        notifyPhoneSessionView()
+      } catch {
+      }
+      return
+    }
+    let done = false
+    let off: (() => void) | undefined
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const finish = (): void => {
+      if (done) return
+      done = true
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+      const unsubscribe = off
+      off = undefined
+      unsubscribe?.()
+      if (cancelPending === finish) cancelPending = undefined
+    }
+    const scheduleOpen = (ui: UiWorkspaceLike): void => {
+      finish()
+      const invoke = (): void => {
+        if (disposed || mySeq !== seq) return
+        try {
+          ui.openSession(id)
+          notifyPhoneSessionView()
+        } catch {
+        }
+      }
+      if (typeof queueMicrotask === 'function') queueMicrotask(invoke)
+      else setTimeout(invoke, 0)
+    }
+    const onUpdate = (): void => {
+      if (done || disposed || mySeq !== seq) return
+      const ui = readyUi()
+      if (ui !== undefined) scheduleOpen(ui)
+    }
+    cancelPending = finish
+    timer = setTimeout(finish, REMOTE_SESSION_OPEN_TIMEOUT_MS)
+    off = list.subscribe(onUpdate)
+    onUpdate()
+  }
+  return {
+    open,
+    dispose: () => {
+      disposed = true
+      cancel()
+    },
   }
 }
 
@@ -317,7 +438,8 @@ export function apply(ctx: ClientContext): void {
   // 服务端的页面探测一次后就静默。
   // Both management endpoints reject requests through the gateway, including
   // auto-detected phones that have no data-lan-device attribute.
-  const viaGateway = typeof window !== 'undefined' && isPwaGatewayContext(window)
+  const viaGateway = typeof window !== 'undefined'
+    && isViaGatewayContext(window, typeof document !== 'undefined' ? document : undefined)
   if (!viaGateway) mountCurrentSessionReporter(ctx)
   // 远程会话拖拽附件（RD-2）：document 级 capture 阶段的 drop 拦截。桌面端
   // 的同机零拷贝会把拖入的文件变成 `@本机绝对路径` chip，远程会话里服务端
@@ -377,6 +499,58 @@ export function apply(ctx: ClientContext): void {
   // 以及无远程行时零写入。同样必须在桌面门之前挂载，桌面壳内的子客户端
   // / 节点端同样生效。
   installRemoteWorkspaceSidebar(ctx)
+  installRemoteWorkspaceGuard(ctx)
+  ctx.effect(() => {
+    const tag = document.createElement('style')
+    tag.dataset.plugin = 'dsh-zen-remote-workspace-manage'
+    tag.textContent = WORKSPACE_MANAGE_CSS
+    document.head.appendChild(tag)
+    return () => {
+      tag.remove()
+    }
+  }, 'dsh-zen-remote: workspace manage css')
+  ctx.slots.inject('sidebar.workspaces.header.action', () =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.workspaces.header.action',
+        id: 'zr-remote-workspace-add',
+        order: 20,
+        locale: NS,
+        inject: () => ({ viaGateway }),
+      },
+      RemoteWorkspaceHeaderAction,
+    ),
+  )
+  const remoteSessionOpener = createRemoteSessionOpener(ctx)
+  ctx.effect(() => () => remoteSessionOpener.dispose(), 'dsh-zen-remote: remote workspace open session')
+  ctx.slots.inject('shell.overlay', () => {
+    const workspacesExt = ctx.workspaces as unknown as {
+      environments?: {
+        getSnapshot(): readonly RemoteEnvironmentLike[]
+        subscribe(listener: () => void): () => void
+      }
+    }
+    return ctx.slots.register(
+      {
+        name: 'shell.overlay',
+        id: 'zr-remote-workspace-modals',
+        order: 80,
+        locale: NS,
+        inject: () => ({
+          openSession: (id: SessionId) => {
+            remoteSessionOpener.open(id)
+          },
+          hooks: {
+            environments: workspacesExt.environments ?? NO_ENVIRONMENTS_SOURCE,
+          },
+          statusStore: getRemoteStatusStore(),
+          localApi: createLocalWorkspaceApi(ctx.workspaces as unknown as LocalWorkspacesServiceLike),
+          viaGateway,
+        }),
+      },
+      RemoteWorkspaceModals,
+    )
+  })
   if (!viaGateway) mountLegacyGatewayUpgradePrompt(ctx)
 
   // 2.2.6 远程会话产物下载：子客户端最常见的诉求是「把服务端工作区里刚产出的

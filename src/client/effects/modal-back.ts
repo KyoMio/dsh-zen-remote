@@ -51,10 +51,12 @@ export function installModalBack(ctx: ClientContext): void {
         tracked.set(el, id)
         pushLayer({
           id,
+          ephemeral: true,
           close: () => {
             tracked.delete(el)
             if (el.isConnected) escapeTo(el)
           },
+          isBusy: () => el.getAttribute('aria-busy') === 'true',
         })
       }
 

@@ -1,0 +1,3534 @@
+'use strict'
+const assert = require('node:assert/strict')
+const { readFileSync } = require('node:fs')
+const path = require('node:path')
+const { test } = require('node:test')
+const ts = require('typescript')
+
+const ROOT = path.resolve(__dirname, '..')
+const SRC_ROOT = path.join(ROOT, 'src')
+
+const transpiledCache = new Map()
+
+function getTranspiledFactory(fullPath) {
+  let factory = transpiledCache.get(fullPath)
+  if (factory) return factory
+  const source = readFileSync(fullPath, 'utf8')
+  const { outputText } = ts.transpileModule(source, {
+    fileName: fullPath,
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.ReactJSX,
+      esModuleInterop: true,
+    },
+  })
+  factory = new Function('require', 'module', 'exports', outputText)
+  transpiledCache.set(fullPath, factory)
+  return factory
+}
+
+function createTsLoader(extraMocks = {}) {
+  const moduleCache = new Map()
+  function loadTs(relFromSrc) {
+    const full = path.join(SRC_ROOT, relFromSrc)
+    if (moduleCache.has(full)) return moduleCache.get(full).exports
+    const mod = { exports: {} }
+    moduleCache.set(full, mod)
+    const factory = getTranspiledFactory(full)
+    const localRequire = (spec) => {
+      if (Object.prototype.hasOwnProperty.call(extraMocks, spec)) return extraMocks[spec]
+      if (spec.startsWith('.')) {
+        const resolved = path.relative(SRC_ROOT, path.resolve(path.dirname(full), spec))
+        return loadTs(resolved)
+      }
+      return require(spec)
+    }
+    factory(localRequire, mod, mod.exports)
+    return mod.exports
+  }
+  return loadTs
+}
+
+function createReactHarness() {
+  const instances = new Map()
+  let activeId = null
+  let cursor = 0
+
+  function getInstance(id) {
+    if (!instances.has(id)) {
+      instances.set(id, { slots: [], pendingEffects: [], cleanups: new Map() })
+    }
+    return instances.get(id)
+  }
+
+  function depsChanged(prev, next) {
+    if (prev === undefined || next === undefined) return true
+    if (prev.length !== next.length) return true
+    for (let i = 0; i < prev.length; i += 1) {
+      if (!Object.is(prev[i], next[i])) return true
+    }
+    return false
+  }
+
+  const fakeReact = {
+    Fragment: Symbol.for('react.fragment'),
+    useRef(initial) {
+      const inst = getInstance(activeId)
+      const idx = cursor++
+      if (!(idx in inst.slots)) inst.slots[idx] = { current: initial }
+      return inst.slots[idx]
+    },
+    useState(initial) {
+      const inst = getInstance(activeId)
+      const idx = cursor++
+      if (!(idx in inst.slots)) {
+        inst.slots[idx] = { current: typeof initial === 'function' ? initial() : initial }
+      }
+      const slot = inst.slots[idx]
+      const setState = (next) => {
+        slot.current = typeof next === 'function' ? next(slot.current) : next
+      }
+      return [slot.current, setState]
+    },
+    useCallback(fn, deps) {
+      const inst = getInstance(activeId)
+      const idx = cursor++
+      const prev = inst.slots[idx]
+      if (!prev || prev.kind !== 'callback' || depsChanged(prev.deps, deps)) {
+        inst.slots[idx] = { kind: 'callback', deps, value: fn }
+      }
+      return inst.slots[idx].value
+    },
+    useMemo(fn, deps) {
+      const inst = getInstance(activeId)
+      const idx = cursor++
+      const prev = inst.slots[idx]
+      if (!prev || prev.kind !== 'memo' || depsChanged(prev.deps, deps)) {
+        inst.slots[idx] = { kind: 'memo', deps, value: fn() }
+      }
+      return inst.slots[idx].value
+    },
+    useId() {
+      const inst = getInstance(activeId)
+      const idx = cursor++
+      if (!inst.slots[idx]) inst.slots[idx] = { kind: 'id', value: `zr-id-${idx}` }
+      return inst.slots[idx].value
+    },
+    useSyncExternalStore(subscribe, getSnapshot) {
+      const inst = getInstance(activeId)
+      const idx = cursor++
+      const prev = inst.slots[idx]
+      if (!prev || prev.subscribe !== subscribe) {
+        if (prev?.unsubscribe) prev.unsubscribe()
+        const unsubscribe = subscribe(() => {})
+        inst.slots[idx] = { kind: 'syncStore', subscribe, unsubscribe }
+        inst.cleanups.set(idx, unsubscribe)
+      }
+      return getSnapshot()
+    },
+    useEffect(fn, deps) {
+      const inst = getInstance(activeId)
+      const idx = cursor++
+      const prev = inst.slots[idx]
+      if (!prev || depsChanged(prev.deps, deps)) {
+        inst.pendingEffects.push({ idx, fn, deps })
+      }
+    },
+  }
+
+  const fakeJsxRuntime = {
+    Fragment: fakeReact.Fragment,
+    jsx(type, props) { return { type, props: props ?? {} } },
+    jsxs(type, props) { return { type, props: props ?? {} } },
+  }
+
+  function render(id, fn) {
+    activeId = id
+    cursor = 0
+    try {
+      return fn()
+    } finally {
+      activeId = null
+    }
+  }
+
+  function flushEffects(id) {
+    const inst = getInstance(id)
+    const pending = inst.pendingEffects.splice(0)
+    for (const item of pending) {
+      const prevCleanup = inst.cleanups.get(item.idx)
+      if (typeof prevCleanup === 'function') prevCleanup()
+      const nextCleanup = item.fn()
+      inst.slots[item.idx] = { kind: 'effect', deps: item.deps }
+      if (typeof nextCleanup === 'function') inst.cleanups.set(item.idx, nextCleanup)
+      else inst.cleanups.delete(item.idx)
+    }
+  }
+
+  function unmount(id) {
+    const inst = instances.get(id)
+    if (!inst) return
+    for (const cleanup of inst.cleanups.values()) {
+      if (typeof cleanup === 'function') cleanup()
+    }
+    inst.cleanups.clear()
+    instances.delete(id)
+  }
+
+  function settle(id, renderFn, rounds = 3) {
+    let tree
+    for (let i = 0; i < rounds; i += 1) {
+      tree = render(id, renderFn)
+      flushEffects(id)
+    }
+    return tree
+  }
+
+  return { fakeReact, fakeJsxRuntime, render, flushEffects, settle, unmount }
+}
+
+function findNodes(node, predicate, out = []) {
+  if (node === null || node === undefined || typeof node !== 'object') return out
+  if (Array.isArray(node)) {
+    for (const item of node) findNodes(item, predicate, out)
+    return out
+  }
+  if (predicate(node)) out.push(node)
+  if (node.props && node.props.children !== undefined) {
+    findNodes(node.props.children, predicate, out)
+  }
+  return out
+}
+
+function textOf(node) {
+  if (node === null || node === undefined || typeof node === 'boolean') return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textOf).join('')
+  if (typeof node === 'object' && node.props && node.props.children !== undefined) {
+    return textOf(node.props.children)
+  }
+  return ''
+}
+
+function createFakeStatusStore(initialSnapshot) {
+  let snapshot = initialSnapshot
+  const listeners = new Set()
+  let subscribeCalls = 0
+  let unsubscribeCalls = 0
+  return {
+    get subscribeCalls() { return subscribeCalls },
+    get unsubscribeCalls() { return unsubscribeCalls },
+    get activeSubscribers() { return listeners.size },
+    getSnapshot() { return snapshot },
+    subscribe(listener) {
+      subscribeCalls += 1
+      listeners.add(listener)
+      return () => {
+        unsubscribeCalls += 1
+        listeners.delete(listener)
+      }
+    },
+    setSnapshot(next) {
+      snapshot = next
+      for (const listener of [...listeners]) listener()
+    },
+  }
+}
+
+function createFakeWindow() {
+  const listeners = new Map()
+  return {
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set())
+      listeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn)
+    },
+    dispatchEvent(event) {
+      for (const fn of [...(listeners.get(event.type) ?? [])]) fn(event)
+      return true
+    },
+  }
+}
+
+function createDeferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+const flushAsync = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+const pureLoad = createTsLoader()
+const wsManage = pureLoad('client-data/workspace-manage.ts')
+const locales = pureLoad('client/locales.ts')
+
+function makeTranslator(lang = 'en') {
+  const dict = lang === 'zh' ? locales.zh : locales.en
+  return (key, params) => {
+    let text = dict[key] ?? key
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        text = text.replaceAll(`{${k}}`, String(v))
+      }
+    }
+    return text
+  }
+}
+
+test('workspace-manage pure helpers: server discovery, capability check, platform labels, and virtual id parsing', () => {
+  assert.deepEqual(wsManage.listManageableRemoteServers(undefined), [])
+
+  const legacyView = {
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'Legacy Host',
+    closed: {},
+    bridgedPlugins: [],
+    capabilities: ['workspace/manage'],
+    servers: {},
+    hasServersMap: false,
+    asOf: 1,
+  }
+  assert.deepEqual(wsManage.listManageableRemoteServers(legacyView), [])
+
+  const multiView = {
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'Dev Box',
+    closed: {},
+    bridgedPlugins: [],
+    servers: {
+      'bbbb2222': {
+        state: 'online',
+        versionMismatch: false,
+        serverName: 'Alpha',
+        bridgedPlugins: [],
+        capabilities: ['workspace/manage'],
+        hostPlatform: 'linux',
+        hostHome: '/home/dev',
+      },
+      'aaaa1111': {
+        state: 'online',
+        versionMismatch: false,
+        serverName: 'Alpha',
+        bridgedPlugins: [],
+        capabilities: ['workspace/manage', 'directory-picker/browse'],
+        hostPlatform: 'darwin',
+        hostHome: '/Users/dev',
+      },
+      'cccc3333': {
+        state: 'offline',
+        versionMismatch: false,
+        serverName: 'Offline Box',
+        bridgedPlugins: [],
+        capabilities: ['workspace/manage', 'directory-picker/browse'],
+      },
+      'dddd4444': {
+        state: 'online',
+        versionMismatch: false,
+        serverName: 'ReadOnly 0.3',
+        bridgedPlugins: [],
+      },
+    },
+    hasServersMap: true,
+    asOf: 2,
+  }
+
+  const list = wsManage.listManageableRemoteServers(multiView)
+  assert.deepEqual(
+    list.map((s) => ({ serverId: s.serverId, serverName: s.serverName, canBrowse: s.canBrowse, hostPlatform: s.hostPlatform })),
+    [
+      { serverId: 'aaaa1111', serverName: 'Alpha-1', canBrowse: true, hostPlatform: 'darwin' },
+      { serverId: 'bbbb2222', serverName: 'Alpha-2', canBrowse: false, hostPlatform: 'linux' },
+    ],
+  )
+  assert.equal(wsManage.canManageRemoteServer(multiView, 'aaaa1111'), true)
+  assert.equal(wsManage.canManageRemoteServer(multiView, 'cccc3333'), false)
+  assert.equal(wsManage.canManageRemoteServer(multiView, 'dddd4444'), false)
+  assert.equal(wsManage.canManageRemoteServer(multiView, 'deadbeef'), false)
+
+  assert.equal(wsManage.formatRemotePlatformLabel('darwin'), 'macOS')
+  assert.equal(wsManage.formatRemotePlatformLabel('win32'), 'Windows')
+  assert.equal(wsManage.formatRemotePlatformLabel('linux'), 'Linux')
+  assert.equal(wsManage.formatRemotePlatformLabel('freebsd'), 'freebsd')
+  assert.equal(wsManage.formatRemotePlatformLabel('  '), '')
+  assert.equal(wsManage.formatRemotePlatformLabel(undefined), '')
+
+  assert.equal(wsManage.extractServerIdFromVirtualWorkspace('zr~a1b2c3d4~ws-1'), 'a1b2c3d4')
+  assert.equal(wsManage.extractServerIdFromVirtualWorkspace('zr~srv1~ws-1'), undefined)
+  assert.equal(wsManage.extractServerIdFromVirtualWorkspace('ws-local'), undefined)
+})
+
+test('createRemoteWorkspaceApi encodes endpoints, sends includeHidden:true, attaches rpcError, and preserves structured payloads', async () => {
+  const calls = []
+  const responses = [
+    { status: 200, ok: true, body: { ok: true, listing: { path: '/srv', home: '/home/dev', crumbs: [], entries: [], truncated: false } } },
+    { status: 403, ok: false, body: { ok: false, error: { code: 'directory-picker/unavailable', message: 'Outside allowed roots' } } },
+    { status: 200, ok: true, body: { ok: true, path: '/srv/sub' } },
+    { status: 409, ok: false, body: { ok: false, error: { code: 'directory-picker/exists', message: 'Folder exists' } } },
+    { status: 200, ok: true, body: { ok: true, created: false, workspace: { workspaceId: 'ws-1' }, virtualWorkspaceId: 'zr~a1b2c3d4~ws-1', virtualSessionId: 'zr~a1b2c3d4~s-1', initialSessionError: 'boom' } },
+    { status: 200, ok: true, body: { ok: true, unavailable: ['/missing'] } },
+    { status: 400, ok: false, body: { ok: false, renamed: true, foldersUpdated: false, error: { code: 'workspace/environment-resources-invalid', message: 'Bad dir', invalidPaths: ['/bad'] } } },
+    { status: 409, ok: false, body: { ok: false, error: { code: 'workspace/sessions-active', message: 'Running', activeSessions: [{ id: 's-1', title: 'Build' }] } } },
+  ]
+  const fakeFetch = async (url, init) => {
+    calls.push({ url, init })
+    const next = responses.shift()
+    return { status: next.status, ok: next.ok, json: async () => next.body }
+  }
+  const api = wsManage.createRemoteWorkspaceApi(fakeFetch)
+
+  const listing = await api.fsList('a1b2c3d4', { path: '/srv' })
+  assert.equal(listing.path, '/srv')
+  assert.equal(calls[0].url, '/_dsh/zen-remote/client/servers/a1b2c3d4/fs/list')
+  assert.equal(calls[0].init.cache, 'no-store')
+  assert.deepEqual(JSON.parse(calls[0].init.body), { includeHidden: true, path: '/srv' })
+
+  await assert.rejects(
+    () => api.fsList('a1b2c3d4'),
+    (err) => err.message === 'Outside allowed roots' && err.rpcError.code === 'directory-picker/unavailable' && err.rpcError.message === 'Outside allowed roots',
+  )
+
+  const createdPath = await api.fsMkdir('a1b2c3d4', { path: '/srv', name: 'sub' })
+  assert.equal(createdPath, '/srv/sub')
+  await assert.rejects(
+    () => api.fsMkdir('a1b2c3d4', { path: '/srv', name: 'sub' }),
+    (err) => err.rpcError.code === 'directory-picker/exists' && err.message === 'Folder exists',
+  )
+
+  const created = await api.workspaceCreate('a1b2c3d4', { path: '/srv', title: 'App' })
+  assert.equal(created.ok, true)
+  assert.equal(created.created, false)
+  assert.equal(created.virtualSessionId, 'zr~a1b2c3d4~s-1')
+  assert.equal(created.initialSessionError, 'boom')
+
+  const checked = await api.workspaceCheckResources('a1b2c3d4', 'zr~a1b2c3d4~ws-1', [{ kind: 'dir', path: '/missing' }])
+  assert.deepEqual(checked, { ok: true, unavailable: ['/missing'] })
+
+  const editFail = await api.workspaceEdit('a1b2c3d4', {
+    workspaceId: 'zr~a1b2c3d4~ws-1',
+    title: 'Renamed',
+    resources: [{ kind: 'dir', path: '/bad' }],
+  })
+  assert.equal(editFail.ok, false)
+  assert.equal(editFail.renamed, true)
+  assert.equal(editFail.foldersUpdated, false)
+  assert.deepEqual(editFail.error.invalidPaths, ['/bad'])
+
+  const deleteFail = await api.workspaceDelete('a1b2c3d4', 'zr~a1b2c3d4~ws-1')
+  assert.equal(deleteFail.ok, false)
+  assert.deepEqual(deleteFail.error.activeSessions, [{ id: 's-1', title: 'Build' }])
+})
+
+test('two-phase edit statechart advances baselineTitle after partial failure and manages folder order cleanly', () => {
+  let draft = wsManage.createWorkspaceEditDraft('Old Name', [{ kind: 'dir', path: '/a' }])
+  assert.equal(wsManage.computeEditDiff(draft).canSubmit, false)
+
+  draft = wsManage.addFolderToDraft(draft, '/a')
+  assert.equal(draft.folders.length, 1)
+  draft = wsManage.addFolderToDraft(draft, '/b')
+  assert.equal(draft.folders.length, 2)
+  draft = wsManage.makePrimaryFolderInDraft(draft, '/b')
+  assert.deepEqual(draft.folders.map((f) => f.path), ['/b', '/a'])
+
+  draft = { ...draft, title: 'New Name' }
+  assert.deepEqual(wsManage.computeEditDiff(draft), {
+    titleChanged: true,
+    foldersChanged: true,
+    trimmedTitle: 'New Name',
+    canSubmit: true,
+  })
+
+  const partial = wsManage.applyWorkspaceEditFailure(draft, {
+    ok: false,
+    renamed: true,
+    foldersUpdated: false,
+    error: { code: 'workspace/environment-resources-invalid', message: 'bad dir', invalidPaths: ['/b', '/b'] },
+  })
+  assert.equal(partial.partialFailure, true)
+  assert.equal(partial.baselineTitle, 'New Name')
+  assert.deepEqual(partial.unavailablePaths, ['/b'])
+  assert.deepEqual(wsManage.computeEditDiff(partial), {
+    titleChanged: false,
+    foldersChanged: true,
+    trimmedTitle: 'New Name',
+    canSubmit: true,
+  })
+
+  const unrenamed = wsManage.applyWorkspaceEditFailure(draft, {
+    ok: false,
+    renamed: false,
+    foldersUpdated: false,
+    error: { code: 'forbidden-method', message: 'disabled', invalidPaths: ['/c'] },
+  })
+  assert.equal(unrenamed.partialFailure, false)
+  assert.equal(unrenamed.baselineTitle, 'Old Name')
+  assert.deepEqual(unrenamed.unavailablePaths, ['/c'])
+
+  const removed = wsManage.removeFolderFromDraft(partial, '/b')
+  assert.deepEqual(removed.folders.map((f) => f.path), ['/a'])
+  assert.deepEqual(removed.unavailablePaths, [])
+  assert.equal(wsManage.removeFolderFromDraft(removed, '/a').folders.length, 1)
+})
+
+test('RemoteWorkspaceHeaderAction stays silent without subscribing on host role and toggles split-dropdown chevron on client role', async (t) => {
+  const prevWin = globalThis.window
+  const prevCustomEvent = globalThis.CustomEvent
+  const win = createFakeWindow()
+  globalThis.window = win
+  globalThis.CustomEvent = class FakeCustomEvent {
+    constructor(type, init = {}) { this.type = type; this.detail = init.detail }
+  }
+  t.after(() => {
+    globalThis.window = prevWin
+    globalThis.CustomEvent = prevCustomEvent
+  })
+
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { RemoteWorkspaceHeaderAction } = load('client/workspace-manage/RemoteWorkspaceHeaderAction.tsx')
+  const { setWorkspaceHeaderMenuOpen, WORKSPACE_HEADER_MENU_EVENT } = load('client-data/workspace-manage.ts')
+  t.after(() => setWorkspaceHeaderMenuOpen(false))
+  const tFn = makeTranslator('en')
+  const store = createFakeStatusStore({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'Studio',
+      closed: {},
+      bridgedPlugins: [],
+      workspaceManage: false,
+      servers: {
+        a1b2c3d4: {
+          state: 'online',
+          versionMismatch: false,
+          serverName: 'Studio',
+          bridgedPlugins: [],
+          capabilities: ['workspace/manage'],
+        },
+      },
+      hasServersMap: true,
+      asOf: 1,
+    },
+  })
+
+  let role = 'host'
+  const renderHost = () => RemoteWorkspaceHeaderAction({
+    t: tFn,
+    statusStore: store,
+    probeRole: async () => role,
+  })
+  let tree = harness.settle('hdr-host', renderHost)
+  await flushAsync()
+  tree = harness.settle('hdr-host', renderHost)
+  assert.equal(tree, null)
+  assert.equal(store.subscribeCalls, 0)
+  harness.unmount('hdr-host')
+
+  role = 'client'
+  const toggled = []
+  win.addEventListener(WORKSPACE_HEADER_MENU_EVENT, (ev) => toggled.push(ev.detail))
+  const renderClient = (viaGateway = false) => RemoteWorkspaceHeaderAction({
+    busy: false,
+    viaGateway,
+    t: tFn,
+    statusStore: store,
+    probeRole: async () => role,
+  })
+  harness.settle('hdr-client', () => renderClient(false))
+  await flushAsync()
+  tree = harness.settle('hdr-client', () => renderClient(false))
+  assert.equal(store.activeSubscribers, 1)
+  const btns = findNodes(tree, (n) => n.type === 'button' && n.props['data-zen-remote'] === 'remote-ws-add-btn')
+  assert.equal(btns.length, 1)
+  assert.equal(btns[0].props['data-split'], 'chevron')
+  assert.equal(btns[0].props['aria-haspopup'], 'menu')
+  assert.equal(btns[0].props['aria-expanded'], false)
+  assert.equal(btns[0].props['aria-controls'], 'zr-remote-ws-add-menu')
+  assert.equal(btns[0].props['aria-label'], 'More add workspace options')
+  btns[0].props.onClick()
+  assert.deepEqual(toggled, [{ left: 0, top: 0, right: 0, bottom: 0 }])
+
+  let prevented = false
+  btns[0].props.onKeyDown({ key: 'ArrowDown', preventDefault() { prevented = true } })
+  assert.equal(prevented, true)
+  assert.equal(toggled.length, 2)
+
+  setWorkspaceHeaderMenuOpen(true)
+  tree = harness.settle('hdr-client', () => renderClient(false))
+  const expandedBtn = findNodes(tree, (n) => n.type === 'button' && n.props['data-zen-remote'] === 'remote-ws-add-btn')[0]
+  assert.equal(expandedBtn.props['aria-expanded'], true)
+  setWorkspaceHeaderMenuOpen(false)
+
+  assert.equal(harness.settle('hdr-client', () => renderClient(true)), null)
+  store.setSnapshot({
+    ready: true,
+    view: { ...store.getSnapshot().view, workspaceManage: true },
+  })
+  const gwTree = harness.settle('hdr-client', () => renderClient(true))
+  assert.equal(findNodes(gwTree, (n) => n.type === 'button' && n.props['data-zen-remote'] === 'remote-ws-add-btn').length, 1)
+
+  role = 'host'
+  const { CLIENT_CONFIG_CHANGED_EVENT } = load('client/client-config.ts')
+  win.dispatchEvent(new CustomEvent(CLIENT_CONFIG_CHANGED_EVENT))
+  await flushAsync()
+  tree = harness.settle('hdr-client', () => renderClient(false))
+  assert.equal(tree, null)
+  assert.equal(store.activeSubscribers, 0)
+  harness.unmount('hdr-client')
+})
+
+test('CompactRemoteDirectoryBrowser filters hidden entries, guards stale responses, and refreshes after mkdir', async () => {
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { CompactRemoteDirectoryBrowser } = load('client/workspace-manage/CompactRemoteDirectoryBrowser.tsx')
+  const tFn = makeTranslator('en')
+
+  const firstLoad = createDeferred()
+  const secondLoad = createDeferred()
+  const refreshLoad = createDeferred()
+  const signals = []
+  let callIndex = 0
+  const listDirectory = (_p, signal) => {
+    signals.push(signal)
+    callIndex += 1
+    if (callIndex === 1) return firstLoad.promise
+    if (callIndex === 2) return secondLoad.promise
+    return refreshLoad.promise
+  }
+  const createdCalls = []
+  const opened = []
+  const props = {
+    open: true,
+    title: 'Studio · Select folder',
+    busy: false,
+    listDirectory,
+    createDirectory: async (parentPath, name) => {
+      createdCalls.push({ parentPath, name })
+      return `${parentPath}/${name}`
+    },
+    onOpen: (p) => opened.push(p),
+    onClose: () => {},
+    t: tFn,
+  }
+
+  let tree = harness.settle('dir-1', () => CompactRemoteDirectoryBrowser(props))
+  firstLoad.resolve({
+    path: '/home/dev',
+    home: '/home/dev',
+    crumbs: [{ name: '/', path: '/', hidden: false }, { name: 'dev', path: '/home/dev', hidden: false }],
+    entries: [
+      { name: '.git', path: '/home/dev/.git', hidden: true },
+      { name: 'projects', path: '/home/dev/projects', hidden: false },
+    ],
+    truncated: false,
+  })
+  await flushAsync()
+  tree = harness.settle('dir-1', () => CompactRemoteDirectoryBrowser(props))
+
+  let options = findNodes(tree, (n) => n.type === 'li' && n.props.role === 'option')
+  assert.equal(options.length, 1)
+  assert.equal(textOf(options[0]).includes('.git'), false)
+
+  const hiddenCheckbox = findNodes(tree, (n) => n.type === 'input' && n.props.type === 'checkbox')[0]
+  hiddenCheckbox.props.onChange({ target: { checked: true } })
+  tree = harness.settle('dir-1', () => CompactRemoteDirectoryBrowser(props))
+  options = findNodes(tree, (n) => n.type === 'li' && n.props.role === 'option')
+  assert.equal(options.length, 2)
+
+  const newFolderBtn = findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'New folder')[0]
+  newFolderBtn.props.onClick()
+  tree = harness.settle('dir-1', () => CompactRemoteDirectoryBrowser(props))
+  const mkdirInput = findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'New folder name')[0]
+  mkdirInput.props.onChange({ target: { value: 'demo' } })
+  tree = harness.settle('dir-1', () => CompactRemoteDirectoryBrowser(props))
+  const mkdirForm = findNodes(tree, (n) => n.type === 'form' && n.props.className === 'zr-dir-mkdir')[0]
+  mkdirForm.props.onSubmit({ preventDefault() {} })
+  await flushAsync()
+  assert.deepEqual(createdCalls, [{ parentPath: '/home/dev', name: 'demo' }])
+  secondLoad.resolve({
+    path: '/home/dev',
+    home: '/home/dev',
+    crumbs: [{ name: 'dev', path: '/home/dev', hidden: false }],
+    entries: [{ name: 'demo', path: '/home/dev/demo', hidden: false }],
+    truncated: false,
+  })
+  await flushAsync()
+  tree = harness.settle('dir-1', () => CompactRemoteDirectoryBrowser(props))
+  const openBtn = findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Open')[0]
+  openBtn.props.onClick()
+  assert.deepEqual(opened, ['/home/dev/demo'])
+
+  // Stale response check: trigger enter-folder then immediately navigate via crumb
+  const enterBtn = findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryEnter')[0]
+  enterBtn.props.onClick()
+  const slowStale = refreshLoad
+  const fastFresh = createDeferred()
+  callIndex = 99
+  props.listDirectory = (_p, signal) => {
+    signals.push(signal)
+    return fastFresh.promise
+  }
+  tree = harness.settle('dir-1', () => CompactRemoteDirectoryBrowser(props))
+  const crumbBtn = findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-crumb')[0]
+  crumbBtn.props.onClick()
+  fastFresh.resolve({
+    path: '/fast',
+    home: '/home/dev',
+    crumbs: [{ name: 'fast', path: '/fast', hidden: false }],
+    entries: [{ name: 'fresh-dir', path: '/fast/fresh-dir', hidden: false }],
+    truncated: false,
+  })
+  await flushAsync()
+  slowStale.resolve({
+    path: '/stale',
+    home: '/home/dev',
+    crumbs: [{ name: 'stale', path: '/stale', hidden: false }],
+    entries: [{ name: 'stale-dir', path: '/stale/stale-dir', hidden: false }],
+    truncated: false,
+  })
+  await flushAsync()
+  tree = harness.settle('dir-1', () => CompactRemoteDirectoryBrowser(props))
+  assert.match(textOf(tree), /fresh-dir/)
+  assert.doesNotMatch(textOf(tree), /stale-dir/)
+  harness.unmount('dir-1')
+})
+
+test('RemoteWorkspaceModals: idle zero-subscribe, renderFactorySlot delegation, 0.3.x fallback, and partial edit retry (I-EDIT-1..3)', async () => {
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { RemoteWorkspaceModals } = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const { CompactRemoteDirectoryBrowser } = load('client/workspace-manage/CompactRemoteDirectoryBrowser.tsx')
+  const tFn = makeTranslator('en')
+
+  const onlineStore = createFakeStatusStore({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'Studio',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        a1b2c3d4: {
+          state: 'online',
+          versionMismatch: false,
+          serverName: 'Studio',
+          bridgedPlugins: [],
+          capabilities: ['workspace/manage', 'directory-picker/browse'],
+          hostPlatform: 'darwin',
+          hostHome: '/Users/dev',
+        },
+      },
+      hasServersMap: true,
+      asOf: 1,
+    },
+  })
+
+  const idleTree = harness.settle('modals-idle', () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession: () => {},
+    statusStore: onlineStore,
+    t: tFn,
+  }))
+  assert.equal(idleTree, null)
+  assert.equal(onlineStore.subscribeCalls, 0)
+  harness.unmount('modals-idle')
+
+  const editCalls = []
+  let factoryCall = null
+  const wsItem = {
+    workspaceId: 'zr~a1b2c3d4~ws-1',
+    title: 'Studio · Demo App',
+    path: '/Users/dev/demo',
+    defaultEnvironmentId: 'zr~a1b2c3d4~env-1',
+  }
+  const envItem = {
+    environmentId: 'zr~a1b2c3d4~env-1',
+    resources: [{ kind: 'dir', path: '/Users/dev/demo' }],
+  }
+  const fakeApi = {
+    fsList: async () => ({ path: '/Users/dev', home: '/Users/dev', crumbs: [], entries: [], truncated: false }),
+    fsMkdir: async () => '/Users/dev/new',
+    workspaceCreate: async () => ({ ok: true, created: true, workspace: {}, virtualSessionId: null }),
+    workspaceCheckResources: async () => ({ ok: true, unavailable: [] }),
+    workspaceEdit: async (serverId, input) => {
+      editCalls.push({ serverId, input })
+      if (editCalls.length === 1) {
+        return {
+          ok: false,
+          renamed: true,
+          foldersUpdated: false,
+          error: {
+            code: 'workspace/environment-resources-invalid',
+            message: 'Missing folder',
+            invalidPaths: ['/Users/dev/missing'],
+          },
+        }
+      }
+      return { ok: true, renamed: false, foldersUpdated: true }
+    },
+    workspaceDelete: async () => ({ ok: true, deleted: true }),
+  }
+
+  const renderEditWithFactory = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [wsItem] }),
+    useEnvironments: (sel) => sel([envItem]),
+    openSession: () => {},
+    statusStore: onlineStore,
+    api: fakeApi,
+    t: tFn,
+    initialRequest: { mode: 'edit', workspaceId: wsItem.workspaceId, serverId: 'a1b2c3d4' },
+    renderFactorySlot: (name, props, options) => {
+      factoryCall = { name, props, options }
+      return { type: 'factory-browser', props }
+    },
+  })
+
+  let tree = harness.settle('modals-edit', renderEditWithFactory)
+  await flushAsync()
+  tree = harness.settle('modals-edit', renderEditWithFactory)
+
+  const nameInput = findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'Enter workspace name')[0]
+  assert.equal(nameInput.props.value, 'Demo App')
+
+  const addFolderBtn = findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Add folder')[0]
+  addFolderBtn.props.onClick()
+  tree = harness.settle('modals-edit', renderEditWithFactory)
+  assert.equal(factoryCall.name, 'directory.browser.dialog')
+  assert.equal(typeof factoryCall.props.createDirectory, 'function')
+  assert.equal(factoryCall.options.fallback.type, CompactRemoteDirectoryBrowser)
+
+  factoryCall.props.onOpen('/Users/dev/missing')
+  tree = harness.settle('modals-edit', renderEditWithFactory)
+  const updatedNameInput = findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'Enter workspace name')[0]
+  updatedNameInput.props.onChange({ target: { value: 'Renamed App' } })
+  tree = harness.settle('modals-edit', renderEditWithFactory)
+
+  const form = findNodes(tree, (n) => n.type === 'form')[0]
+  form.props.onSubmit({ preventDefault() {} })
+  await flushAsync()
+  tree = harness.settle('modals-edit', renderEditWithFactory)
+
+  assert.equal(editCalls.length, 1)
+  assert.equal(editCalls[0].input.title, 'Renamed App')
+  assert.deepEqual(editCalls[0].input.resources, [
+    { kind: 'dir', path: '/Users/dev/demo' },
+    { kind: 'dir', path: '/Users/dev/missing' },
+  ])
+  assert.match(textOf(tree), /Name saved, but folders failed to save: Missing folder/)
+  const badRow = findNodes(tree, (n) => n.type === 'li' && n.props['data-unavailable'] === 'true')
+  assert.equal(badRow.length, 1)
+
+  const formRetry = findNodes(tree, (n) => n.type === 'form')[0]
+  formRetry.props.onSubmit({ preventDefault() {} })
+  await flushAsync()
+  assert.equal(editCalls.length, 2)
+  assert.equal('title' in editCalls[1].input, false, 'retry must omit title after phase-1 rename committed')
+  assert.deepEqual(editCalls[1].input.resources, [
+    { kind: 'dir', path: '/Users/dev/demo' },
+    { kind: 'dir', path: '/Users/dev/missing' },
+  ])
+  harness.unmount('modals-edit')
+
+  // 0.3.x fallback when renderFactorySlot is absent
+  const renderNoFactory = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession: () => {},
+    statusStore: onlineStore,
+    api: fakeApi,
+    t: tFn,
+    initialRequest: { mode: 'create', serverId: 'a1b2c3d4' },
+  })
+  tree = harness.settle('modals-fallback', renderNoFactory)
+  const browseBtn = findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Browse remote folder…')[0]
+  browseBtn.props.onClick()
+  tree = harness.settle('modals-fallback', renderNoFactory)
+  assert.equal(findNodes(tree, (n) => n.type === CompactRemoteDirectoryBrowser).length, 1)
+  harness.unmount('modals-fallback')
+})
+
+test('RemoteWorkspaceModals: I-EDIT-4 disappearance aborts in-flight check and closes, I-DEL-1/2 and I-REV-5 hold', async () => {
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { RemoteWorkspaceModals } = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const tFn = makeTranslator('en')
+
+  const onlineStore = createFakeStatusStore({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'Studio',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        a1b2c3d4: {
+          state: 'online',
+          versionMismatch: false,
+          serverName: 'Studio',
+          bridgedPlugins: [],
+          capabilities: ['workspace/manage', 'directory-picker/browse'],
+        },
+      },
+      hasServersMap: true,
+      asOf: 1,
+    },
+  })
+
+  // I-EDIT-4: workspace removed while check-resources is in flight
+  const checkDeferred = createDeferred()
+  let checkSignal
+  let workspacesList = [{ workspaceId: 'zr~a1b2c3d4~ws-1', title: 'Studio · Temp', path: '/tmp/a', defaultEnvironmentId: 'zr~a1b2c3d4~env-1' }]
+  const editEnvs = [{ environmentId: 'zr~a1b2c3d4~env-1', resources: [{ kind: 'dir', path: '/tmp/a' }] }]
+  const editApi = {
+    fsList: async () => ({ path: '/tmp', home: '/tmp', crumbs: [], entries: [], truncated: false }),
+    fsMkdir: async () => '/tmp/new',
+    workspaceCreate: async () => ({ ok: true, created: true, workspace: {}, virtualSessionId: null }),
+    workspaceCheckResources: async (_s, _w, _r, signal) => {
+      checkSignal = signal
+      return checkDeferred.promise
+    },
+    workspaceEdit: async () => ({ ok: true, renamed: true, foldersUpdated: false }),
+    workspaceDelete: async () => ({ ok: true, deleted: true }),
+  }
+  const renderEditDisappear = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: workspacesList }),
+    useEnvironments: (sel) => sel(editEnvs),
+    openSession: () => {},
+    statusStore: onlineStore,
+    api: editApi,
+    t: tFn,
+    initialRequest: { mode: 'edit', workspaceId: 'zr~a1b2c3d4~ws-1', serverId: 'a1b2c3d4' },
+  })
+  harness.settle('i-edit-4', renderEditDisappear)
+  assert.equal(checkSignal.aborted, false)
+  workspacesList = []
+  const closedTree = harness.settle('i-edit-4', renderEditDisappear)
+  assert.equal(checkSignal.aborted, true)
+  assert.match(textOf(closedTree), /This remote workspace was removed/)
+  harness.unmount('i-edit-4')
+
+  // I-DEL-1 & I-DEL-2: active session refusal list, then awaiting-follow-remove until ws disappears
+  let deleteItems = [{ workspaceId: 'zr~a1b2c3d4~ws-2', title: 'Studio · Delete Me', path: '/tmp/b' }]
+  let deleteAttempt = 0
+  const deleteApi = {
+    ...editApi,
+    workspaceDelete: async () => {
+      deleteAttempt += 1
+      if (deleteAttempt === 1) {
+        return {
+          ok: false,
+          error: {
+            code: 'workspace/sessions-active',
+            message: 'active',
+            activeSessions: [{ id: 's-1', title: 'Deploy Script' }],
+          },
+        }
+      }
+      return { ok: true, deleted: true }
+    },
+  }
+  const renderDelete = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: deleteItems }),
+    useEnvironments: (sel) => sel([]),
+    openSession: () => {},
+    statusStore: onlineStore,
+    api: deleteApi,
+    t: tFn,
+    deleteFollowTimeoutMs: 5000,
+    initialRequest: { mode: 'delete', workspaceId: 'zr~a1b2c3d4~ws-2', serverId: 'a1b2c3d4' },
+  })
+  let delTree = harness.settle('i-del', renderDelete)
+  findNodes(delTree, (n) => n.type === 'button' && n.props['data-variant'] === 'danger')[0].props.onClick()
+  await flushAsync()
+  delTree = harness.settle('i-del', renderDelete)
+  assert.match(textOf(delTree), /Deploy Script/)
+
+  findNodes(delTree, (n) => n.type === 'button' && n.props['data-variant'] === 'danger')[0].props.onClick()
+  await flushAsync()
+  delTree = harness.settle('i-del', renderDelete)
+  const modalNode = findNodes(delTree, (n) => n.props?.dialogProps?.['data-zen-remote'] === 'ws-manage-modal')[0]
+  assert.equal(modalNode.props.closeDisabled, true, 'must stay locked in awaiting-follow-remove')
+  assert.match(textOf(delTree), /Syncing remote deletion/)
+
+  deleteItems = []
+  delTree = harness.settle('i-del', renderDelete)
+  assert.equal(delTree, null, 'closes as soon as follow removes workspace')
+  harness.unmount('i-del')
+
+  // I-REV-5: mid-flight offline drop aborts request and locks controls
+  const createReqDeferred = createDeferred()
+  let createSignal
+  const revApi = {
+    ...editApi,
+    workspaceCreate: async (_s, _i, signal) => {
+      createSignal = signal
+      return createReqDeferred.promise
+    },
+  }
+  const revStore = createFakeStatusStore(onlineStore.getSnapshot())
+  const renderRev = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession: () => {},
+    statusStore: revStore,
+    api: revApi,
+    t: tFn,
+    initialRequest: { mode: 'create', serverId: 'a1b2c3d4' },
+  })
+  let revTree = harness.settle('i-rev', renderRev)
+  const browseBtn = findNodes(revTree, (n) => n.type === 'button' && textOf(n) === 'Browse remote folder…')[0]
+  browseBtn.props.onClick()
+  revTree = harness.settle('i-rev', renderRev)
+  const createForm = findNodes(revTree, (n) => n.type === 'form')[0]
+  // Select path first via directory browser fallback callback
+  const fallbackBrowserNode = findNodes(revTree, (n) => typeof n.props?.onOpen === 'function')[0]
+  fallbackBrowserNode.props.onOpen('/tmp/work')
+  revTree = harness.settle('i-rev', renderRev)
+  findNodes(revTree, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  assert.equal(createSignal.aborted, false)
+
+  revStore.setSnapshot({
+    ready: true,
+    view: {
+      state: 'offline',
+      versionMismatch: false,
+      serverName: 'Studio',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        a1b2c3d4: {
+          state: 'offline',
+          versionMismatch: false,
+          serverName: 'Studio',
+          bridgedPlugins: [],
+          capabilities: [],
+        },
+      },
+      hasServersMap: true,
+      asOf: 2,
+    },
+  })
+  revTree = harness.settle('i-rev', renderRev)
+  assert.equal(createSignal.aborted, true)
+  assert.match(textOf(revTree), /Controls are locked/)
+  const submitBtn = findNodes(revTree, (n) => n.type === 'button' && n.props.type === 'submit')[0]
+  assert.equal(submitBtn.props.disabled, true)
+  assert.notEqual(createForm, undefined)
+  harness.unmount('i-rev')
+})
+
+test('MF-01: Create mode pins initial host so Host A drop never submits Host A path to Host B and explicit switch clears path', async () => {
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { RemoteWorkspaceModals } = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const tFn = makeTranslator('en')
+  const createCalls = []
+  const store = createFakeStatusStore({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'Alpha',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        aaaa1111: { state: 'online', versionMismatch: false, serverName: 'Alpha', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+        bbbb2222: { state: 'online', versionMismatch: false, serverName: 'Beta', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+      },
+      hasServersMap: true,
+      asOf: 1,
+    },
+  })
+  const api = {
+    fsList: async () => ({ path: '/home/dev', home: '/home/dev', crumbs: [], entries: [], truncated: false }),
+    fsMkdir: async () => '/home/dev/new',
+    workspaceCreate: async (serverId, input) => {
+      createCalls.push({ serverId, input })
+      return { ok: true, created: true, workspace: {}, virtualSessionId: null }
+    },
+    workspaceCheckResources: async () => ({ ok: true, unavailable: [] }),
+    workspaceEdit: async () => ({ ok: true, renamed: false, foldersUpdated: false }),
+    workspaceDelete: async () => ({ ok: true, deleted: true }),
+  }
+  const render = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession: () => {},
+    statusStore: store,
+    api,
+    t: tFn,
+    initialRequest: { mode: 'create' },
+  })
+  let tree = harness.settle('mf01', render)
+  let select = findNodes(tree, (n) => n.type === 'select')[0]
+  assert.equal(select.props.value, 'aaaa1111')
+
+  findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Browse remote folder…')[0].props.onClick()
+  tree = harness.settle('mf01', render)
+  findNodes(tree, (n) => typeof n.props?.onOpen === 'function')[0].props.onOpen('/home/dev/site')
+  tree = harness.settle('mf01', render)
+
+  // Drop Host A offline while Host B stays online
+  store.setSnapshot({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'Beta',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        aaaa1111: { state: 'offline', versionMismatch: false, serverName: 'Alpha', bridgedPlugins: [], capabilities: ['workspace/manage'] },
+        bbbb2222: { state: 'online', versionMismatch: false, serverName: 'Beta', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+      },
+      hasServersMap: true,
+      asOf: 2,
+    },
+  })
+  tree = harness.settle('mf01', render)
+  select = findNodes(tree, (n) => n.type === 'select')[0]
+  assert.equal(select.props.value, 'aaaa1111', 'pinned serverId must never silently switch to Host B')
+  assert.equal(select.props.disabled, false, 'host select stays enabled so user can explicitly switch')
+  const disabledHostOpt = findNodes(select, (n) => n.type === 'option' && n.props.value === 'aaaa1111')[0]
+  assert.equal(disabledHostOpt.props.disabled, true)
+  assert.match(textOf(tree), /Controls are locked/)
+  const submitBtn = findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0]
+  assert.equal(submitBtn.props.disabled, true)
+  findNodes(tree, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  assert.equal(createCalls.length, 0, 'dropped pinned host must never submit to Host B')
+
+  // Explicitly switching to Host B clears selectedPath and unlocks
+  select.props.onChange({ target: { value: 'bbbb2222' } })
+  tree = harness.settle('mf01', render)
+  assert.equal(findNodes(tree, (n) => n.props?.className === 'zr-ws-hostBadge')[0].props.children, 'Beta')
+  assert.equal(findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Browse remote folder…')[0].props.disabled, false)
+  assert.match(textOf(tree), /No folder selected yet/)
+  assert.equal(findNodes(tree, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled, true)
+  harness.unmount('mf01')
+})
+
+test('MF-02: Edit mode locks folder controls when environment is missing and hydrates late-arriving environment preserving typed title', async () => {
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { RemoteWorkspaceModals } = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const tFn = makeTranslator('en')
+  const editCalls = []
+  const checkCalls = []
+  let envs = []
+  const wsItem = {
+    workspaceId: 'zr~a1b2c3d4~ws-1',
+    title: 'Studio · Site',
+    path: '/home/dev/site',
+    defaultEnvironmentId: 'zr~a1b2c3d4~env-1',
+  }
+  const store = createFakeStatusStore({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'Studio',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        a1b2c3d4: { state: 'online', versionMismatch: false, serverName: 'Studio', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+      },
+      hasServersMap: true,
+      asOf: 1,
+    },
+  })
+  const api = {
+    fsList: async () => ({ path: '/home/dev', home: '/home/dev', crumbs: [], entries: [], truncated: false }),
+    fsMkdir: async () => '/home/dev/new',
+    workspaceCreate: async () => ({ ok: true, created: true, workspace: {}, virtualSessionId: null }),
+    workspaceCheckResources: async (_s, _w, resources) => {
+      checkCalls.push(resources)
+      return { ok: true, unavailable: [] }
+    },
+    workspaceEdit: async (_s, input) => {
+      editCalls.push(input)
+      return { ok: true, renamed: true, foldersUpdated: false }
+    },
+    workspaceDelete: async () => ({ ok: true, deleted: true }),
+  }
+  const render = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [wsItem] }),
+    useEnvironments: (sel) => sel(envs),
+    openSession: () => {},
+    statusStore: store,
+    api,
+    t: tFn,
+    initialRequest: { mode: 'edit', workspaceId: wsItem.workspaceId, serverId: 'a1b2c3d4' },
+  })
+  let tree = harness.settle('mf02', render)
+  assert.match(textOf(tree), /Full remote folder list is unavailable/)
+  assert.equal(findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Add folder')[0].props.disabled, true)
+  assert.equal(findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Remove')[0].props.disabled, true)
+  assert.equal(checkCalls.length, 0, 'must not run check-resources on fallback path')
+
+  const input = findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'Enter workspace name')[0]
+  input.props.onChange({ target: { value: 'Typed Title' } })
+  tree = harness.settle('mf02', render)
+
+  // Save rename while env is still absent -> must omit resources
+  findNodes(tree, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await flushAsync()
+  assert.equal(editCalls.length, 1)
+  assert.equal(editCalls[0].title, 'Typed Title')
+  assert.equal('resources' in editCalls[0], false)
+  harness.unmount('mf02')
+
+  // Now test late-arriving environment preserving typed title
+  envs = []
+  let tree2 = harness.settle('mf02-late', render)
+  findNodes(tree2, (n) => n.type === 'input' && n.props.placeholder === 'Enter workspace name')[0].props.onChange({ target: { value: 'Keep This Title' } })
+  tree2 = harness.settle('mf02-late', render)
+  envs = [{
+    environmentId: 'zr~a1b2c3d4~env-1',
+    resources: [
+      { kind: 'dir', path: '/home/dev/site' },
+      { kind: 'dir', path: '/shared' },
+    ],
+  }]
+  tree2 = harness.settle('mf02-late', render)
+  assert.equal(findNodes(tree2, (n) => n.type === 'input' && n.props.placeholder === 'Enter workspace name')[0].props.value, 'Keep This Title')
+  const folderRows = findNodes(tree2, (n) => n.type === 'li' && n.props.className === 'zr-ws-folderRow')
+  assert.deepEqual(folderRows.map((row) => findNodes(row, (n) => n.props?.className === 'zr-ws-folderPath')[0].props.title), ['/home/dev/site', '/shared'])
+  assert.equal(findNodes(tree2, (n) => n.type === 'button' && textOf(n) === 'Add folder')[0].props.disabled, false)
+  assert.equal(findNodes(tree2, (n) => n.type === 'button' && textOf(n) === 'Set as primary')[0].props.disabled, false)
+  assert.equal(checkCalls.length, 1)
+  assert.deepEqual(checkCalls[0], [{ kind: 'dir', path: '/home/dev/site' }, { kind: 'dir', path: '/shared' }])
+  harness.unmount('mf02-late')
+})
+
+test('MF-03: Delete modal unlocks on capability drop during deleting and awaiting-follow-remove, and ignores workspace object churn', async (t) => {
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { RemoteWorkspaceModals } = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const tFn = makeTranslator('en')
+
+  const onlineSnap = {
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'Studio',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        a1b2c3d4: { state: 'online', versionMismatch: false, serverName: 'Studio', bridgedPlugins: [], capabilities: ['workspace/manage'] },
+      },
+      hasServersMap: true,
+      asOf: 1,
+    },
+  }
+  const offlineSnap = {
+    ready: true,
+    view: {
+      state: 'offline',
+      versionMismatch: false,
+      serverName: 'Studio',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        a1b2c3d4: { state: 'offline', versionMismatch: false, serverName: 'Studio', bridgedPlugins: [], capabilities: [] },
+      },
+      hasServersMap: true,
+      asOf: 2,
+    },
+  }
+
+  // Case A: drop during deleting resets phase and unlocks close
+  const delDeferred = createDeferred()
+  let delSignal
+  const storeA = createFakeStatusStore(onlineSnap)
+  const apiA = {
+    fsList: async () => ({ path: '/', home: '/', crumbs: [], entries: [], truncated: false }),
+    fsMkdir: async () => '/new',
+    workspaceCreate: async () => ({ ok: true, created: true, workspace: {}, virtualSessionId: null }),
+    workspaceCheckResources: async () => ({ ok: true, unavailable: [] }),
+    workspaceEdit: async () => ({ ok: true, renamed: false, foldersUpdated: false }),
+    workspaceDelete: async (_s, _w, signal) => {
+      delSignal = signal
+      return delDeferred.promise
+    },
+  }
+  const renderA = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [{ workspaceId: 'zr~a1b2c3d4~ws-1', title: 'Studio · App', path: '/a' }] }),
+    useEnvironments: (sel) => sel([]),
+    openSession: () => {},
+    statusStore: storeA,
+    api: apiA,
+    t: tFn,
+    initialRequest: { mode: 'delete', workspaceId: 'zr~a1b2c3d4~ws-1', serverId: 'a1b2c3d4' },
+  })
+  let treeA = harness.settle('mf03-a', renderA)
+  findNodes(treeA, (n) => n.type === 'button' && n.props['data-variant'] === 'danger')[0].props.onClick()
+  treeA = harness.settle('mf03-a', renderA)
+  assert.equal(findNodes(treeA, (n) => n.props?.dialogProps?.['data-zen-remote'] === 'ws-manage-modal')[0].props.closeDisabled, true)
+  storeA.setSnapshot(offlineSnap)
+  treeA = harness.settle('mf03-a', renderA)
+  assert.equal(delSignal.aborted, true)
+  assert.equal(findNodes(treeA, (n) => n.props?.dialogProps?.['data-zen-remote'] === 'ws-manage-modal')[0].props.closeDisabled, false)
+  assert.equal(findNodes(treeA, (n) => n.type === 'button' && textOf(n) === 'Cancel')[0].props.disabled, false)
+  harness.unmount('mf03-a')
+
+  // Case B: drop during awaiting-follow-remove keeps close unlocked AND timer fires without reset on workspace churn
+  const prevSetTimeout = globalThis.setTimeout
+  const prevClearTimeout = globalThis.clearTimeout
+  const scheduled = []
+  let clearedCount = 0
+  let nextTimerId = 1
+  globalThis.setTimeout = (fn, ms) => {
+    const entry = { id: nextTimerId++, fn, ms, cleared: false }
+    scheduled.push(entry)
+    return entry.id
+  }
+  globalThis.clearTimeout = (id) => {
+    const hit = scheduled.find((e) => e.id === id)
+    if (hit && hit.ms === 3000) {
+      hit.cleared = true
+      clearedCount += 1
+    }
+  }
+  t.after(() => {
+    globalThis.setTimeout = prevSetTimeout
+    globalThis.clearTimeout = prevClearTimeout
+  })
+
+  const storeB = createFakeStatusStore(onlineSnap)
+  let wsRow = { workspaceId: 'zr~a1b2c3d4~ws-2', title: 'Studio · App', path: '/a' }
+  const apiB = {
+    ...apiA,
+    workspaceDelete: async () => ({ ok: true, deleted: true }),
+  }
+  const renderB = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [wsRow] }),
+    useEnvironments: (sel) => sel([]),
+    openSession: () => {},
+    statusStore: storeB,
+    api: apiB,
+    t: tFn,
+    deleteFollowTimeoutMs: 3000,
+    initialRequest: { mode: 'delete', workspaceId: 'zr~a1b2c3d4~ws-2', serverId: 'a1b2c3d4' },
+  })
+  let treeB = harness.settle('mf03-b', renderB)
+  findNodes(treeB, (n) => n.type === 'button' && n.props['data-variant'] === 'danger')[0].props.onClick()
+  await new Promise((r) => prevSetTimeout(r, 0))
+  treeB = harness.settle('mf03-b', renderB)
+  const followTimers = () => scheduled.filter((e) => e.ms === 3000)
+  assert.equal(followTimers().length, 1)
+
+  // Replace workspace object with same ID -> must NOT clear/reset timer
+  wsRow = { workspaceId: 'zr~a1b2c3d4~ws-2', title: 'Studio · App (refreshed)', path: '/a' }
+  treeB = harness.settle('mf03-b', renderB)
+  assert.equal(clearedCount, 0)
+  assert.equal(followTimers().length, 1)
+
+  // Drop capability during awaiting-follow-remove -> modal becomes closable, timer stays alive & closes modal
+  storeB.setSnapshot(offlineSnap)
+  treeB = harness.settle('mf03-b', renderB)
+  assert.equal(findNodes(treeB, (n) => n.props?.dialogProps?.['data-zen-remote'] === 'ws-manage-modal')[0].props.closeDisabled, false)
+  assert.equal(findNodes(treeB, (n) => n.type === 'button' && textOf(n) === 'Cancel')[0].props.disabled, false)
+  assert.equal(clearedCount, 0, 'capability drop must not clear delete follow timer')
+  followTimers()[0].fn()
+  treeB = harness.settle('mf03-b', renderB)
+  assert.equal(treeB, null, 'follow timer must still close modal after capability drop')
+  harness.unmount('mf03-b')
+})
+
+test('MF-05 & MF-06: DirectoryBrowser callbacks stay stable across status polls and fsMkdir aborts on drop/close/switch/disappear', async () => {
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { RemoteWorkspaceModals } = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const { CompactRemoteDirectoryBrowser } = load('client/workspace-manage/CompactRemoteDirectoryBrowser.tsx')
+  const tFn = makeTranslator('en')
+
+  const makeSnap = (asOf, extraServers = {}) => ({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'Alpha',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        aaaa1111: { state: 'online', versionMismatch: false, serverName: 'Alpha', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+        ...extraServers,
+      },
+      hasServersMap: true,
+      asOf,
+    },
+  })
+
+  const store = createFakeStatusStore(makeSnap(1, {
+    bbbb2222: { state: 'online', versionMismatch: false, serverName: 'Beta', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+  }))
+  let fsListCalls = 0
+  const mkdirSignals = []
+  const api = {
+    fsList: async () => {
+      fsListCalls += 1
+      return { path: '/home/dev', home: '/home/dev', crumbs: [], entries: [], truncated: false }
+    },
+    fsMkdir: async (_s, _i, signal) => {
+      mkdirSignals.push(signal)
+      return createDeferred().promise
+    },
+    workspaceCreate: async () => ({ ok: true, created: true, workspace: {}, virtualSessionId: null }),
+    workspaceCheckResources: async () => ({ ok: true, unavailable: [] }),
+    workspaceEdit: async () => ({ ok: true, renamed: false, foldersUpdated: false }),
+    workspaceDelete: async () => ({ ok: true, deleted: true }),
+  }
+
+  let latestProps = null
+  let prevListDir
+  const MockBrowser = (props) => {
+    latestProps = props
+    harness.fakeReact.useEffect(() => {
+      void props.listDirectory(undefined)
+    }, [props.open, props.listDirectory])
+    return { type: 'mock-browser', props }
+  }
+
+  const renderCreate = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession: () => {},
+    statusStore: store,
+    api,
+    t: tFn,
+    initialRequest: { mode: 'create', serverId: 'aaaa1111' },
+    renderFactorySlot: (_name, props) => {
+      latestProps = props
+      return { type: MockBrowser, props }
+    },
+  })
+  const settleWithMockBrowser = (id, renderFn) => {
+    let tree
+    for (let i = 0; i < 3; i += 1) {
+      tree = harness.settle(id, renderFn, 1)
+      const slotNode = findNodes(tree, (n) => n.type === MockBrowser)[0]
+      if (slotNode) {
+        harness.settle(`${id}-browser`, () => MockBrowser(slotNode.props), 1)
+      }
+    }
+    return tree
+  }
+
+  let tree = settleWithMockBrowser('mf05', renderCreate)
+  findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Browse remote folder…')[0].props.onClick()
+  tree = settleWithMockBrowser('mf05', renderCreate)
+  assert.equal(fsListCalls, 1)
+  prevListDir = latestProps.listDirectory
+  const prevCreateDir = latestProps.createDirectory
+  const prevOnOpen = latestProps.onOpen
+  const prevOnClose = latestProps.onClose
+
+  // Simulate 15s statusStore poll with brand-new view object
+  store.setSnapshot(makeSnap(2, {
+    bbbb2222: { state: 'online', versionMismatch: false, serverName: 'Beta', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+  }))
+  settleWithMockBrowser('mf05', renderCreate)
+  assert.equal(latestProps.listDirectory, prevListDir)
+  assert.equal(latestProps.createDirectory, prevCreateDir)
+  assert.equal(latestProps.onOpen, prevOnOpen)
+  assert.equal(latestProps.onClose, prevOnClose)
+  assert.equal(fsListCalls, 1, 'status poll must not re-trigger DirectoryBrowser listDirectory')
+
+  // MF-06a: capability drop aborts fsMkdir
+  void latestProps.createDirectory('/home/dev', 'a')
+  assert.equal(mkdirSignals[0].aborted, false)
+  store.setSnapshot({
+    ready: true,
+    view: {
+      state: 'offline',
+      versionMismatch: false,
+      serverName: 'Alpha',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        aaaa1111: { state: 'offline', versionMismatch: false, serverName: 'Alpha', bridgedPlugins: [], capabilities: [] },
+        bbbb2222: { state: 'online', versionMismatch: false, serverName: 'Beta', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+      },
+      hasServersMap: true,
+      asOf: 3,
+    },
+  })
+  tree = settleWithMockBrowser('mf05', renderCreate)
+  assert.equal(mkdirSignals[0].aborted, true)
+
+  // MF-06b: server switch aborts fsMkdir
+  store.setSnapshot(makeSnap(4, {
+    bbbb2222: { state: 'online', versionMismatch: false, serverName: 'Beta', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+  }))
+  tree = settleWithMockBrowser('mf05', renderCreate)
+  findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Browse remote folder…')[0].props.onClick()
+  tree = settleWithMockBrowser('mf05', renderCreate)
+  void latestProps.createDirectory('/home/dev', 'b')
+  assert.equal(mkdirSignals[1].aborted, false)
+  findNodes(tree, (n) => n.type === 'select')[0].props.onChange({ target: { value: 'bbbb2222' } })
+  tree = settleWithMockBrowser('mf05', renderCreate)
+  assert.equal(mkdirSignals[1].aborted, true)
+
+  // MF-06c: modal close aborts fsMkdir
+  findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Browse remote folder…')[0].props.onClick()
+  tree = settleWithMockBrowser('mf05', renderCreate)
+  void latestProps.createDirectory('/home/dev', 'c')
+  assert.equal(mkdirSignals[2].aborted, false)
+  findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Cancel')[0].props.onClick()
+  tree = settleWithMockBrowser('mf05', renderCreate)
+  assert.equal(mkdirSignals[2].aborted, true)
+  harness.unmount('mf05-browser')
+  harness.unmount('mf05')
+
+  // MF-06d: workspace disappearance aborts fsMkdir in Edit mode
+  let editItems = [{ workspaceId: 'zr~aaaa1111~ws-1', title: 'Alpha · Site', path: '/home/dev/site', defaultEnvironmentId: 'env-1' }]
+  const editEnvs = [{ environmentId: 'env-1', resources: [{ kind: 'dir', path: '/home/dev/site' }] }]
+  const storeEdit = createFakeStatusStore(makeSnap(5))
+  let editBrowserProps = null
+  const renderEdit = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: editItems }),
+    useEnvironments: (sel) => sel(editEnvs),
+    openSession: () => {},
+    statusStore: storeEdit,
+    api,
+    t: tFn,
+    initialRequest: { mode: 'edit', workspaceId: 'zr~aaaa1111~ws-1', serverId: 'aaaa1111' },
+    renderFactorySlot: (_name, props) => {
+      editBrowserProps = props
+      return { type: 'stub', props }
+    },
+  })
+  let editTree = harness.settle('mf06-edit', renderEdit)
+  findNodes(editTree, (n) => n.type === 'button' && textOf(n) === 'Add folder')[0].props.onClick()
+  editTree = harness.settle('mf06-edit', renderEdit)
+  void editBrowserProps.createDirectory('/home/dev', 'd')
+  assert.equal(mkdirSignals[3].aborted, false)
+  editItems = []
+  harness.settle('mf06-edit', renderEdit)
+  assert.equal(mkdirSignals[3].aborted, true)
+  harness.unmount('mf06-edit')
+
+  // MF-06e: CompactRemoteDirectoryBrowser discards late mkdir resolution after close/reopen
+  const mkdirDef = createDeferred()
+  let listCalls = 0
+  let browserOpen = true
+  const renderCompact = () => CompactRemoteDirectoryBrowser({
+    open: browserOpen,
+    busy: false,
+    listDirectory: async () => {
+      listCalls += 1
+      return { path: '/home/dev', home: '/home/dev', crumbs: [], entries: [], truncated: false }
+    },
+    createDirectory: async () => mkdirDef.promise,
+    onOpen: () => {},
+    onClose: () => {},
+    t: tFn,
+  })
+  let cTree = harness.settle('mf06-compact', renderCompact)
+  await flushAsync()
+  cTree = harness.settle('mf06-compact', renderCompact)
+  findNodes(cTree, (n) => n.type === 'button' && textOf(n) === 'New folder')[0].props.onClick()
+  cTree = harness.settle('mf06-compact', renderCompact)
+  findNodes(cTree, (n) => n.type === 'input' && n.props.placeholder === 'New folder name')[0].props.onChange({ target: { value: 'late' } })
+  cTree = harness.settle('mf06-compact', renderCompact)
+  findNodes(cTree, (n) => n.type === 'form' && n.props.className === 'zr-dir-mkdir')[0].props.onSubmit({ preventDefault() {} })
+  const callsBeforeClose = listCalls
+  browserOpen = false
+  harness.settle('mf06-compact', renderCompact)
+  mkdirDef.resolve('/home/dev/late')
+  await flushAsync()
+  assert.equal(listCalls, callsBeforeClose, 'late mkdir resolution after close must not reload directory')
+  harness.unmount('mf06-compact')
+})
+
+test('MF-07: Submitting Edit aborts in-flight check-resources so late pre-check cannot wipe invalidPaths', async () => {
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { RemoteWorkspaceModals } = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const tFn = makeTranslator('en')
+  const checkDeferred = createDeferred()
+  let checkSignal
+  const store = createFakeStatusStore({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'Studio',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        a1b2c3d4: { state: 'online', versionMismatch: false, serverName: 'Studio', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+      },
+      hasServersMap: true,
+      asOf: 1,
+    },
+  })
+  const wsItem = { workspaceId: 'zr~a1b2c3d4~ws-1', title: 'Studio · App', path: '/good', defaultEnvironmentId: 'env-1' }
+  const envs = [{ environmentId: 'env-1', resources: [{ kind: 'dir', path: '/good' }] }]
+  const api = {
+    fsList: async () => ({ path: '/', home: '/', crumbs: [], entries: [], truncated: false }),
+    fsMkdir: async () => '/new',
+    workspaceCreate: async () => ({ ok: true, created: true, workspace: {}, virtualSessionId: null }),
+    workspaceCheckResources: async (_s, _w, _r, signal) => {
+      checkSignal = signal
+      return checkDeferred.promise
+    },
+    workspaceEdit: async () => ({
+      ok: false,
+      renamed: false,
+      foldersUpdated: false,
+      error: {
+        code: 'workspace/environment-resources-invalid',
+        message: 'Invalid folder',
+        invalidPaths: ['/bad'],
+      },
+    }),
+    workspaceDelete: async () => ({ ok: true, deleted: true }),
+  }
+  const render = () => RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [wsItem] }),
+    useEnvironments: (sel) => sel(envs),
+    openSession: () => {},
+    statusStore: store,
+    api,
+    t: tFn,
+    initialRequest: { mode: 'edit', workspaceId: wsItem.workspaceId, serverId: 'a1b2c3d4' },
+    renderFactorySlot: (_name, props) => ({ type: 'stub', props }),
+  })
+  let tree = harness.settle('mf07', render)
+  assert.equal(checkSignal.aborted, false)
+
+  findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Add folder')[0].props.onClick()
+  tree = harness.settle('mf07', render)
+  findNodes(tree, (n) => typeof n.props?.onOpen === 'function')[0].props.onOpen('/bad')
+  tree = harness.settle('mf07', render)
+  const preCheckSignal = checkSignal
+  assert.equal(preCheckSignal.aborted, false)
+
+  findNodes(tree, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  assert.equal(preCheckSignal.aborted, true, 'submitting edit must abort in-flight check-resources')
+  await flushAsync()
+  tree = harness.settle('mf07', render)
+  assert.equal(findNodes(tree, (n) => n.type === 'li' && n.props['data-unavailable'] === 'true').length, 1)
+
+  checkDeferred.resolve({ ok: true, unavailable: [] })
+  await flushAsync()
+  tree = harness.settle('mf07', render)
+  assert.equal(findNodes(tree, (n) => n.type === 'li' && n.props['data-unavailable'] === 'true').length, 1, 'late empty check must not wipe invalidPaths')
+  harness.unmount('mf07')
+})
+
+test('MF-08: CompactRemoteDirectoryBrowser handles nav failure, showHidden uncheck, loading mkdir guard, and virtual root', async () => {
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { CompactRemoteDirectoryBrowser } = load('client/workspace-manage/CompactRemoteDirectoryBrowser.tsx')
+  const tFn = makeTranslator('en')
+
+  let nextListImpl = async () => ({
+    path: '/home/dev',
+    home: '/home/dev',
+    crumbs: [{ name: 'dev', path: '/home/dev', hidden: false }],
+    entries: [
+      { name: '.secret', path: '/home/dev/.secret', hidden: true },
+      { name: 'app', path: '/home/dev/app', hidden: false },
+    ],
+    truncated: false,
+  })
+  let mkdirCalls = 0
+  const opened = []
+  const render = () => CompactRemoteDirectoryBrowser({
+    open: true,
+    busy: false,
+    listDirectory: (p, signal) => nextListImpl(p, signal),
+    createDirectory: async (parent, name) => {
+      mkdirCalls += 1
+      return `${parent}/${name}`
+    },
+    onOpen: (p) => opened.push(p),
+    onClose: () => {},
+    t: tFn,
+  })
+
+  let tree = harness.settle('mf08', render)
+  await flushAsync()
+  tree = harness.settle('mf08', render)
+
+  // 2. Unchecking showHidden clears selected hidden entry
+  findNodes(tree, (n) => n.type === 'input' && n.props.type === 'checkbox')[0].props.onChange({ target: { checked: true } })
+  tree = harness.settle('mf08', render)
+  const hiddenBtn = findNodes(tree, (n) => n.type === 'button' && textOf(n) === '.secret')[0]
+  hiddenBtn.props.onClick()
+  tree = harness.settle('mf08', render)
+  assert.equal(findNodes(tree, (n) => n.type === 'li' && n.props['data-selected'] === 'true').length, 1)
+  findNodes(tree, (n) => n.type === 'input' && n.props.type === 'checkbox')[0].props.onChange({ target: { checked: false } })
+  tree = harness.settle('mf08', render)
+  findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Open')[0].props.onClick()
+  assert.deepEqual(opened, ['/home/dev'], 'unchecking showHidden must clear hidden selection')
+
+  // 1. Failed manual path navigation disables Open and never emits stale directory
+  nextListImpl = async () => {
+    throw Object.assign(new Error('No such directory'), { rpcError: { code: 'not-found', message: 'No such directory' } })
+  }
+  findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Edit path')[0].props.onClick()
+  tree = harness.settle('mf08', render)
+  findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'Enter remote absolute path')[0].props.onChange({ target: { value: '/nope' } })
+  tree = harness.settle('mf08', render)
+  findNodes(tree, (n) => n.type === 'form' && n.props.className === 'zr-dir-pathForm')[0].props.onSubmit({ preventDefault() {} })
+  await flushAsync()
+  tree = harness.settle('mf08', render)
+  assert.match(textOf(tree), /No such directory/)
+  const openAfterFail = findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Open')[0]
+  assert.equal(openAfterFail.props.disabled, true)
+  openAfterFail.props.onClick()
+  assert.equal(opened.length, 1)
+  const newFolderAfterFail = findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'New folder')[0]
+  assert.equal(newFolderAfterFail.props.disabled, true, 'navigation failure must also disable New folder')
+  assert.equal(findNodes(tree, (n) => n.type === 'form' && n.props.className === 'zr-dir-mkdir').length, 0)
+  assert.equal(mkdirCalls, 0)
+
+  // 3. Loading guard disables New folder and blocks mkdir submission
+  const slowLoad = createDeferred()
+  nextListImpl = async () => slowLoad.promise
+  findNodes(tree, (n) => n.type === 'form' && n.props.className === 'zr-dir-pathForm')[0].props.onSubmit({ preventDefault() {} })
+  tree = harness.settle('mf08', render)
+  assert.equal(findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'New folder')[0].props.disabled, true)
+  slowLoad.resolve({
+    path: '/home/dev',
+    home: '/home/dev',
+    crumbs: [{ name: 'dev', path: '/home/dev', hidden: false }],
+    entries: [{ name: 'sub', path: '/home/dev/sub', hidden: false }],
+    truncated: false,
+  })
+  await flushAsync()
+  tree = harness.settle('mf08', render)
+  findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'New folder')[0].props.onClick()
+  tree = harness.settle('mf08', render)
+  findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'New folder name')[0].props.onChange({ target: { value: 'blocked' } })
+  const slowEnter = createDeferred()
+  nextListImpl = async () => slowEnter.promise
+  findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryEnter')[0].props.onClick()
+  tree = harness.settle('mf08', render)
+  const mkdirForm = findNodes(tree, (n) => n.type === 'form' && n.props.className === 'zr-dir-mkdir')[0]
+  assert.equal(findNodes(mkdirForm, (n) => n.type === 'button' && n.props.type === 'submit')[0].props.disabled, true)
+  mkdirForm.props.onSubmit({ preventDefault() {} })
+  assert.equal(mkdirCalls, 0)
+
+  // 4. Multi-root virtual root disables New folder and disables Open until a child root is selected
+  slowEnter.resolve({
+    path: '',
+    home: '',
+    crumbs: [],
+    entries: [{ name: 'data', path: '/mnt/data', hidden: false }],
+    truncated: false,
+  })
+  await flushAsync()
+  tree = harness.settle('mf08', render)
+  assert.equal(findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'New folder')[0].props.disabled, true)
+  assert.equal(findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Open')[0].props.disabled, true)
+  findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'data')[0].props.onClick()
+  tree = harness.settle('mf08', render)
+  const openRootBtn = findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Open')[0]
+  assert.equal(openRootBtn.props.disabled, false)
+  openRootBtn.props.onClick()
+  assert.deepEqual(opened, ['/home/dev', '/mnt/data'])
+  harness.unmount('mf08')
+})
+
+test('MF-10: workspace-manage CSS meets WCAG 2.2 AA contrast ratios across light and dark hover, placeholder, badge, and error tokens', () => {
+  const { WORKSPACE_MANAGE_CSS } = pureLoad('client/styles/workspace-manage.css.ts')
+  const parseHex = (hex) => {
+    const clean = hex.replace('#', '')
+    return [parseInt(clean.slice(0, 2), 16), parseInt(clean.slice(2, 4), 16), parseInt(clean.slice(4, 6), 16)]
+  }
+  const lum = (rgb) => {
+    const c = rgb.map((v) => {
+      const s = v / 255
+      return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+    })
+    return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+  }
+  const ratio = (a, b) => {
+    const l1 = lum(parseHex(a))
+    const l2 = lum(parseHex(b))
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
+  }
+
+  assert.match(WORKSPACE_MANAGE_CSS, /\.zr-ws-btn:not\(\[data-variant="primary"\]\):not\(\[data-variant="danger"\]\):hover:not\(:disabled\)/)
+  assert.match(WORKSPACE_MANAGE_CSS, /\.zr-dir-btn:not\(\[data-variant="primary"\]\):not\(\[data-variant="danger"\]\):hover:not\(:disabled\)/)
+  assert.match(WORKSPACE_MANAGE_CSS, /body\[data-ds-dark-theme\] \[data-zen-remote="ws-manage-modal"\]/)
+  assert.match(WORKSPACE_MANAGE_CSS, /html\[data-ds-theme-source="dark"\] \[data-zen-remote="ws-manage-modal"\]/)
+  assert.match(WORKSPACE_MANAGE_CSS, /@media \(prefers-color-scheme: dark\)/)
+  assert.match(WORKSPACE_MANAGE_CSS, /:root:not\(\[data-ds-theme-source="light"\]\) \[data-zen-remote="ws-manage-modal"\]/)
+  assert.match(WORKSPACE_MANAGE_CSS, /html\[data-ds-theme-source="light"\] \[data-zen-remote="ws-manage-modal"\]/)
+  assert.doesNotMatch(WORKSPACE_MANAGE_CSS, /:has\(/)
+  assert.doesNotMatch(WORKSPACE_MANAGE_CSS, />/)
+
+  assert.ok(ratio('#2342a6', '#ffffff') >= 4.5, 'light primary hover')
+  assert.ok(ratio('#2e50bf', '#ffffff') >= 4.5, 'dark primary hover')
+  assert.ok(ratio('#9f2c2c', '#ffffff') >= 4.5, 'light danger hover')
+  assert.ok(ratio('#a12b2b', '#ffffff') >= 4.5, 'dark danger hover')
+  assert.ok(ratio('#4d5664', '#f5f6f8') >= 4.5, 'light placeholder')
+  assert.ok(ratio('#b3bac4', '#181b20') >= 4.5, 'dark placeholder')
+  assert.ok(ratio('#2f55c6', '#ffffff') >= 4.5, 'light primary badge')
+  assert.ok(ratio('#2e50bf', '#ffffff') >= 4.5, 'dark primary badge')
+  assert.ok(ratio('#b91c1c', '#f5f6f8') >= 4.5, 'light error text')
+  assert.ok(ratio('#fca5a5', '#282d36') >= 4.5, 'dark error text on elevated folder row')
+})
+
+test('MF-11 & MF-12: fsList/fsMkdir wrap network errors with rpcError while preserving AbortError, and ZH copy is accurate', async () => {
+  const networkErr = new TypeError('Failed to fetch')
+  const abortErr = Object.assign(new Error('Aborted'), { name: 'AbortError' })
+  const netApi = wsManage.createRemoteWorkspaceApi(async () => { throw networkErr })
+  await assert.rejects(
+    () => netApi.fsList('a1b2c3d4'),
+    (err) => err.message === 'Failed to fetch' && err.rpcError?.code === 'network-error' && err.rpcError?.message === 'Failed to fetch',
+  )
+  await assert.rejects(
+    () => netApi.fsMkdir('a1b2c3d4', { path: '/tmp', name: 'sub' }),
+    (err) => err.message === 'Failed to fetch' && err.rpcError?.code === 'network-error' && err.rpcError?.message === 'Failed to fetch',
+  )
+
+  const abortApi = wsManage.createRemoteWorkspaceApi(async () => { throw abortErr })
+  await assert.rejects(
+    () => abortApi.fsList('a1b2c3d4'),
+    (err) => err === abortErr,
+  )
+  await assert.rejects(
+    () => abortApi.fsMkdir('a1b2c3d4', { path: '/tmp', name: 'sub' }),
+    (err) => err === abortErr,
+  )
+
+  const ac = new AbortController()
+  ac.abort()
+  const nonAbortAfterSignal = new TypeError('socket closed')
+  const abortedSignalApi = wsManage.createRemoteWorkspaceApi(async () => { throw nonAbortAfterSignal })
+  await assert.rejects(
+    () => abortedSignalApi.fsList('a1b2c3d4', {}, ac.signal),
+    (err) => err === nonAbortAfterSignal,
+  )
+
+  const bodyAbortErr = Object.assign(new Error('Body read aborted'), { name: 'AbortError' })
+  const bodyAbortApi = wsManage.createRemoteWorkspaceApi(async () => ({
+    status: 200,
+    ok: true,
+    async json() { throw bodyAbortErr },
+  }))
+  await assert.rejects(
+    () => bodyAbortApi.fsList('a1b2c3d4'),
+    (err) => err === bodyAbortErr,
+  )
+  await assert.rejects(
+    () => bodyAbortApi.fsMkdir('a1b2c3d4', { path: '/tmp', name: 'sub' }),
+    (err) => err === bodyAbortErr,
+  )
+
+  const bodyNetErr = new TypeError('body stream terminated')
+  const bodyNetApi = wsManage.createRemoteWorkspaceApi(async () => ({
+    status: 200,
+    ok: true,
+    async json() { throw bodyNetErr },
+  }))
+  await assert.rejects(
+    () => bodyNetApi.fsList('a1b2c3d4'),
+    (err) => err.rpcError?.code === 'network-error' && err.rpcError?.message === 'body stream terminated',
+  )
+  await assert.rejects(
+    () => bodyNetApi.fsMkdir('a1b2c3d4', { path: '/tmp', name: 'sub' }),
+    (err) => err.rpcError?.code === 'network-error' && err.rpcError?.message === 'body stream terminated',
+  )
+
+  const malformedJsonApi = wsManage.createRemoteWorkspaceApi(async () => ({
+    status: 502,
+    ok: false,
+    async json() { throw new SyntaxError('Unexpected token <') },
+  }))
+  await assert.rejects(
+    () => malformedJsonApi.fsList('a1b2c3d4'),
+    (err) => err.rpcError?.code === 'http-502',
+  )
+
+  assert.equal(locales.zh['wsManage.createExistingNotice'], '该目录已存在对应工作区，无需重复创建。')
+  assert.equal(locales.zh['wsManage.createExistingNotice'].includes('已为你打开'), false)
+  assert.ok(locales.zh['wsManage.foldersReadOnlyNotice'].length > 0)
+  assert.ok(locales.en['wsManage.foldersReadOnlyNotice'].length > 0)
+})
+
+test('Unit 5: createLocalTypertDirectoryApi sends Typert envelopes, extracts { path }, preserves AbortError, and wraps network errors', async () => {
+  const wsManage = createTsLoader()('client-data/workspace-manage.ts')
+  const calls = []
+  const listing = {
+    path: '/Users/alice/projects',
+    home: '/Users/alice',
+    crumbs: [{ name: 'alice', path: '/Users/alice', hidden: false }],
+    entries: [{ name: 'app', path: '/Users/alice/projects/app', hidden: false }],
+    truncated: false,
+  }
+  const okApi = wsManage.createLocalTypertDirectoryApi(async (url, init) => {
+    const body = JSON.parse(init.body)
+    calls.push({ url, body, cache: init.cache })
+    if (url === '/api/directoryPicker/list') {
+      return {
+        status: 200,
+        ok: true,
+        async json() { return { type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: listing } } },
+      }
+    }
+    return {
+      status: 200,
+      ok: true,
+      async json() { return { type: 'server-response', rpcId: body.rpcId, result: { ok: true, value: { path: '/Users/alice/projects/new' } } } },
+    }
+  })
+
+  assert.deepEqual(await okApi.fsList('/Users/alice/projects'), listing)
+  assert.equal(calls[0].url, '/api/directoryPicker/list')
+  assert.equal(calls[0].cache, 'no-store')
+  assert.equal(calls[0].body.type, 'client-request')
+  assert.equal(typeof calls[0].body.rpcId, 'string')
+  assert.ok(calls[0].body.rpcId.length > 0)
+  assert.equal(calls[0].body.method, 'directoryPicker/list')
+  assert.deepEqual(calls[0].body.payload.args, { path: '/Users/alice/projects' })
+
+  assert.equal(await okApi.fsMkdir('/Users/alice/projects', 'new'), '/Users/alice/projects/new')
+  assert.equal(calls[1].url, '/api/directoryPicker/createDirectory')
+  assert.equal(calls[1].body.type, 'client-request')
+  assert.equal(typeof calls[1].body.rpcId, 'string')
+  assert.ok(calls[1].body.rpcId.length > 0)
+  assert.equal(calls[1].body.method, 'directoryPicker/createDirectory')
+  assert.deepEqual(calls[1].body.payload.args, { path: '/Users/alice/projects', name: 'new' })
+
+  const rpcErrApi = wsManage.createLocalTypertDirectoryApi(async () => ({
+    status: 200,
+    ok: true,
+    async json() {
+      return {
+        type: 'server-response',
+        rpcId: 'x',
+        result: { ok: false, error: { code: 'directory-picker/unreadable', message: 'denied' } },
+      }
+    },
+  }))
+  await assert.rejects(
+    () => rpcErrApi.fsList('/secret'),
+    (err) => err.rpcError?.code === 'directory-picker/unreadable' && err.rpcError?.message === 'denied',
+  )
+
+  const abortErr = Object.assign(new Error('aborted'), { name: 'AbortError' })
+  const abortApi = wsManage.createLocalTypertDirectoryApi(async () => { throw abortErr })
+  await assert.rejects(() => abortApi.fsList('/tmp'), (err) => err === abortErr)
+  await assert.rejects(() => abortApi.fsMkdir('/tmp', 'a'), (err) => err === abortErr)
+
+  const netErrApi = wsManage.createLocalTypertDirectoryApi(async () => { throw new TypeError('offline') })
+  await assert.rejects(
+    () => netErrApi.fsList('/tmp'),
+    (err) => err.rpcError?.code === 'network-error' && err.rpcError?.message === 'offline',
+  )
+  await assert.rejects(
+    () => netErrApi.fsMkdir('/tmp', 'a'),
+    (err) => err.rpcError?.code === 'network-error' && err.rpcError?.message === 'offline',
+  )
+})
+
+test('Unit 5: createLocalWorkspaceApi covers create/rename-warn, checkResources, two-phase edit, and active-session delete refusal', async () => {
+  const wsManage = createTsLoader()('client-data/workspace-manage.ts')
+  let unavailableSet = new Set(['/gone'])
+  const calls = []
+  const localApi = wsManage.createLocalWorkspaceApi({
+    list: { getSnapshot: () => ({ phase: 'ready', items: [] }) },
+    async create(input) {
+      calls.push(['create', input])
+      return { workspaceId: 'ws-local-1', title: 'proj', path: input.path, defaultEnvironmentId: 'env-1' }
+    },
+    async rename(id, title) {
+      calls.push(['rename', id, title])
+      if (title === 'fail-rename') throw Object.assign(new Error('rename blocked'), { rpcError: { code: 'bad', message: 'rename blocked' } })
+    },
+    async checkResources(resources) {
+      calls.push(['checkResources', resources])
+    },
+    unavailableDirectories: { getSnapshot: () => unavailableSet },
+    async updateEnvironment(envId, resources) {
+      calls.push(['updateEnvironment', envId, resources])
+      throw Object.assign(new Error('invalid dir'), {
+        rpcError: { code: 'workspace/environment-resources-invalid', message: 'invalid dir', details: { invalidPaths: ['/bad'] } },
+      })
+    },
+    async delete(id) {
+      calls.push(['delete', id])
+      throw Object.assign(new Error('active'), {
+        rpcError: { code: 'workspace/sessions-active', message: 'busy', details: { activeSessions: [{ id: 's1', title: 'Run' }] } },
+      })
+    },
+  }, async () => ({ status: 500, ok: false, async json() { return {} } }))
+
+  const created = await localApi.workspaceCreate({ path: '/work/proj', title: 'fail-rename' })
+  assert.equal(created.ok, true)
+  assert.equal(created.renameError, 'rename blocked')
+
+  const checked = await localApi.workspaceCheckResources([{ kind: 'dir', path: '/ok' }, { kind: 'dir', path: '/gone' }])
+  assert.deepEqual(checked, { ok: true, unavailable: ['/gone'] })
+
+  const edited = await localApi.workspaceEdit({
+    workspaceId: 'ws-local-1',
+    defaultEnvironmentId: 'env-1',
+    title: 'New Name',
+    resources: [{ kind: 'dir', path: '/bad' }],
+  })
+  assert.equal(edited.ok, false)
+  assert.equal(edited.renamed, true)
+  assert.equal(edited.foldersUpdated, false)
+  assert.deepEqual(edited.error.invalidPaths, ['/bad'])
+
+  const deleted = await localApi.workspaceDelete('ws-local-1')
+  assert.equal(deleted.ok, false)
+  assert.equal(deleted.error.code, 'workspace/sessions-active')
+  assert.deepEqual(deleted.error.activeSessions, [{ id: 's1', title: 'Run' }])
+})
+
+test('Unit 5: RemoteWorkspaceModals supports local PWA target, live workspaceManage drop locking, Edit->Delete switch, and allowLocal host picker', async (t) => {
+  const prevWindow = globalThis.window
+  const fakeWindow = createFakeWindow()
+  globalThis.window = fakeWindow
+  t.after(() => { globalThis.window = prevWindow })
+
+  const reactHarness = createReactHarness()
+  const loadTs = createTsLoader({
+    react: reactHarness.fakeReact,
+    'react/jsx-runtime': reactHarness.fakeJsxRuntime,
+  })
+  const locales = loadTs('client/locales.ts')
+  const modalsMod = loadTs('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const wsManage = loadTs('client-data/workspace-manage.ts')
+
+  const statusStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: '',
+        closed: {},
+        bridgedPlugins: [],
+        workspaceManage: true,
+        hostHome: '/Users/alice',
+        servers: {
+          s1: { state: 'online', versionMismatch: false, serverName: 'Studio', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+        },
+        hasServersMap: true,
+        asOf: 1,
+      },
+    }),
+    { refresh: async () => true },
+  )
+
+  const localCalls = []
+  let deleteResolve
+  const localApi = {
+    canEditFolders: true,
+    async fsList() { return { path: '/Users/alice/app', home: '/Users/alice', crumbs: [], entries: [], truncated: false } },
+    async fsMkdir() { return '/Users/alice/app/sub' },
+    async workspaceCreate(input) {
+      localCalls.push(['create', input])
+      return { ok: true, created: true, workspace: { workspaceId: 'ws-local-1' }, virtualSessionId: null }
+    },
+    async workspaceCheckResources() { return { ok: true, unavailable: [] } },
+    async workspaceEdit(input) {
+      localCalls.push(['edit', input])
+      return { ok: true, renamed: true, foldersUpdated: false }
+    },
+    workspaceDelete(id, signal) {
+      localCalls.push(['delete', id, signal])
+      return new Promise((resolve) => { deleteResolve = resolve })
+    },
+  }
+
+  const workspaces = [{ workspaceId: 'ws-local-1', title: 'Local App', path: '/Users/alice/app', defaultEnvironmentId: 'env-1' }]
+  const environments = [{ environmentId: 'env-1', resources: [{ kind: 'dir', path: '/Users/alice/app' }] }]
+  const tr = (key, params) => {
+    let text = locales.en[key] ?? key
+    if (params) {
+      for (const [k, v] of Object.entries(params)) text = text.replaceAll(`{${k}}`, String(v))
+    }
+    return text
+  }
+
+  const renderTree = (props) => reactHarness.settle('m', () => modalsMod.RemoteWorkspaceModals(props), 5)
+
+  // 1. allowLocal with online remote server shows host select including __local__.
+  const createTree = renderTree({
+    useWorkspaces: (sel) => sel({ items: workspaces }),
+    useEnvironments: (sel) => sel(environments),
+    openSession() {},
+    statusStore,
+    localApi,
+    viaGateway: false,
+    t: tr,
+    initialRequest: { mode: 'create', allowLocal: true },
+  })
+  const hostSelect = findNodes(createTree, (n) => n.type === 'select')[0]
+  assert.ok(hostSelect, 'host selector renders when allowLocal and remote servers exist')
+  const optionValues = findNodes(hostSelect, (n) => n.type === 'option').map((n) => n.props.value)
+  assert.deepEqual(optionValues, [wsManage.LOCAL_HOST_SENTINEL, 's1'])
+
+  // 2. Local Edit modal has Edit->Delete switch button that transitions cleanly to local Delete mode.
+  reactHarness.unmount('m')
+  const editProps = {
+    useWorkspaces: (sel) => sel({ items: workspaces }),
+    useEnvironments: (sel) => sel(environments),
+    openSession() {},
+    statusStore,
+    localApi,
+    viaGateway: true,
+    t: tr,
+    initialRequest: { mode: 'edit', target: 'local', workspaceId: 'ws-local-1' },
+  }
+  renderTree(editProps)
+  await Promise.resolve()
+  const editTree = renderTree(editProps)
+  const switchDeleteBtn = findNodes(editTree, (n) => n.props?.['data-zen-remote'] === 'ws-manage-switch-delete')[0]
+  assert.ok(switchDeleteBtn, 'Edit modal exposes secondary Delete switch button')
+  assert.equal(switchDeleteBtn.props.disabled, false)
+  switchDeleteBtn.props.onClick()
+  renderTree(editProps)
+  await Promise.resolve()
+  const deleteTree = renderTree(editProps)
+  const modal = findNodes(deleteTree, (n) => n.props?.dialogProps?.['data-zen-remote'] === 'ws-manage-modal')[0]
+  assert.equal(modal.props.dialogProps['data-mode'], 'delete')
+
+  // 3. Live capability drop on viaGateway aborts in-flight delete and locks controls (I-REV-5).
+  const confirmDeleteBtn = findNodes(deleteTree, (n) => n.type === 'button' && n.props?.['data-variant'] === 'danger')[0]
+  confirmDeleteBtn.props.onClick()
+  const signal = localCalls[0][2]
+  assert.equal(signal.aborted, false)
+
+  statusStore.setSnapshot({
+    ready: true,
+    view: { ...statusStore.getSnapshot().view, workspaceManage: false },
+  })
+  const droppedTree = renderTree(editProps)
+  assert.equal(signal.aborted, true, 'live workspaceManage=false aborts in-flight local request')
+  const lockedBtn = findNodes(droppedTree, (n) => n.type === 'button' && n.props?.['data-variant'] === 'danger')[0]
+  assert.equal(lockedBtn.props.disabled, true)
+  deleteResolve?.({ ok: true, deleted: true })
+  reactHarness.unmount('m')
+})
+
+test('MF-02 & MF-03: local workspaceCreate skips rename for existing workspace and honors AbortSignal across phases', async () => {
+  const wsManage = createTsLoader()('client-data/workspace-manage.ts')
+
+  const dupCalls = []
+  const dupListApi = wsManage.createLocalWorkspaceApi({
+    list: { getSnapshot: () => ({ items: [{ workspaceId: 'ws-existing' }] }) },
+    async create(input) {
+      dupCalls.push(['create', input])
+      return { workspaceId: 'ws-existing', title: 'Keep Original Name' }
+    },
+    async rename(id, title) { dupCalls.push(['rename', id, title]) },
+    async delete(id) { dupCalls.push(['delete', id]) },
+  })
+  const dupByList = await dupListApi.workspaceCreate({ path: '/work/existing', title: 'Do Not Overwrite' })
+  assert.equal(dupByList.ok, true)
+  assert.equal(dupByList.created, false)
+  assert.equal(dupByList.virtualSessionId, null)
+  assert.deepEqual(dupCalls, [['create', { path: '/work/existing' }]])
+
+  const flagCalls = []
+  const dupFlagApi = wsManage.createLocalWorkspaceApi({
+    async create(input) {
+      flagCalls.push(['create', input])
+      return { workspaceId: 'ws-flag', title: 'Original', created: false }
+    },
+    async rename(id, title) { flagCalls.push(['rename', id, title]) },
+    async delete(id) { flagCalls.push(['delete', id]) },
+  })
+  const dupByFlag = await dupFlagApi.workspaceCreate({ path: '/work/flag', title: 'Renamed' })
+  assert.equal(dupByFlag.ok, true)
+  assert.equal(dupByFlag.created, false)
+  assert.deepEqual(flagCalls, [['create', { path: '/work/flag' }]])
+
+  const pendingCalls = []
+  const pendingListApi = wsManage.createLocalWorkspaceApi({
+    list: { getSnapshot: () => ({ phase: 'pending', items: [] }) },
+    async create(input) {
+      pendingCalls.push(['create', input])
+      return { workspaceId: 'existing-ws', title: 'Original' }
+    },
+    async rename(id, title) { pendingCalls.push(['rename', id, title]) },
+    async delete(id) { pendingCalls.push(['delete', id]) },
+  })
+  const pendingResult = await pendingListApi.workspaceCreate({ path: '/work/existing', title: 'Should Not Rename' })
+  assert.equal(pendingResult.ok, true)
+  assert.equal(pendingResult.created, false)
+  assert.equal(pendingResult.virtualSessionId, null)
+  assert.deepEqual(pendingCalls, [['create', { path: '/work/existing' }]])
+
+  const createAbort = new AbortController()
+  const createPhaseCalls = []
+  const createAbortApi = wsManage.createLocalWorkspaceApi({
+    async create(input) {
+      createPhaseCalls.push(['create', input])
+      createAbort.abort()
+      return { workspaceId: 'ws-new', title: 'New' }
+    },
+    async rename(id, title) { createPhaseCalls.push(['rename', id, title]) },
+    async delete(id) { createPhaseCalls.push(['delete', id]) },
+  })
+  await assert.rejects(
+    () => createAbortApi.workspaceCreate({ path: '/work/new', title: 'Custom' }, createAbort.signal),
+    (err) => err.name === 'AbortError',
+  )
+  assert.deepEqual(createPhaseCalls, [['create', { path: '/work/new' }]])
+
+  const editAbort = new AbortController()
+  const editPhaseCalls = []
+  const editAbortApi = wsManage.createLocalWorkspaceApi({
+    async create(input) { return { workspaceId: 'ws-e', path: input.path } },
+    async rename(id, title) {
+      editPhaseCalls.push(['rename', id, title])
+      editAbort.abort()
+    },
+    async updateEnvironment(envId, resources) { editPhaseCalls.push(['updateEnvironment', envId, resources]) },
+    async delete(id) { editPhaseCalls.push(['delete', id]) },
+  })
+  await assert.rejects(
+    () => editAbortApi.workspaceEdit({
+      workspaceId: 'ws-e',
+      defaultEnvironmentId: 'env-1',
+      title: 'Renamed',
+      resources: [{ kind: 'dir', path: '/work/new' }],
+    }, editAbort.signal),
+    (err) => err.name === 'AbortError',
+  )
+  assert.deepEqual(editPhaseCalls, [['rename', 'ws-e', 'Renamed']])
+
+  const preAborted = new AbortController()
+  preAborted.abort()
+  const preCalls = []
+  const preAbortApi = wsManage.createLocalWorkspaceApi({
+    async create(input) { preCalls.push(['create', input]); return { workspaceId: 'ws-x' } },
+    async rename(id, title) { preCalls.push(['rename', id, title]) },
+    async checkResources(res) { preCalls.push(['checkResources', res]) },
+    unavailableDirectories: { getSnapshot: () => [] },
+    async delete(id) { preCalls.push(['delete', id]) },
+  })
+  await assert.rejects(() => preAbortApi.workspaceCreate({ path: '/a' }, preAborted.signal), (err) => err.name === 'AbortError')
+  await assert.rejects(() => preAbortApi.workspaceCheckResources([{ kind: 'dir', path: '/a' }], preAborted.signal), (err) => err.name === 'AbortError')
+  await assert.rejects(() => preAbortApi.workspaceEdit({ workspaceId: 'ws-x', title: 'T' }, preAborted.signal), (err) => err.name === 'AbortError')
+  await assert.rejects(() => preAbortApi.workspaceDelete('ws-x', preAborted.signal), (err) => err.name === 'AbortError')
+  assert.deepEqual(preCalls, [])
+})
+
+test('MF-06: RemoteWorkspaceModals requires fresh refresh() resolution before allowing local manage under viaGateway', async (t) => {
+  const prevWindow = globalThis.window
+  globalThis.window = createFakeWindow()
+  t.after(() => { globalThis.window = prevWindow })
+
+  const reactHarness = createReactHarness()
+  const loadTs = createTsLoader({
+    react: reactHarness.fakeReact,
+    'react/jsx-runtime': reactHarness.fakeJsxRuntime,
+  })
+  const locales = loadTs('client/locales.ts')
+  const modalsMod = loadTs('client/workspace-manage/RemoteWorkspaceModals.tsx')
+
+  let resolveRefresh
+  const refreshPromise = new Promise((resolve) => { resolveRefresh = resolve })
+  const statusStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: '',
+        closed: {},
+        bridgedPlugins: [],
+        workspaceManage: true,
+        servers: {},
+        hasServersMap: true,
+        asOf: 1,
+      },
+    }),
+    { refresh: () => refreshPromise },
+  )
+  const localApi = {
+    canEditFolders: true,
+    async fsList() { return { path: '/a', home: '/a', crumbs: [], entries: [], truncated: false } },
+    async fsMkdir() { return '/a/b' },
+    async workspaceCreate() { return { ok: true, created: true, workspace: { workspaceId: 'ws-1' }, virtualSessionId: null } },
+    async workspaceCheckResources() { return { ok: true, unavailable: [] } },
+    async workspaceEdit() { return { ok: true, renamed: true, foldersUpdated: false } },
+    async workspaceDelete() { return { ok: true, deleted: true } },
+  }
+  const props = {
+    useWorkspaces: (sel) => sel({ items: [{ workspaceId: 'ws-1', title: 'Local', path: '/a', defaultEnvironmentId: 'env-1' }] }),
+    useEnvironments: (sel) => sel([{ environmentId: 'env-1', resources: [{ kind: 'dir', path: '/a' }] }]),
+    openSession() {},
+    statusStore,
+    localApi,
+    viaGateway: true,
+    t: (key) => locales.en[key] ?? key,
+    initialRequest: { mode: 'delete', target: 'local', workspaceId: 'ws-1' },
+  }
+
+  const pendingTree = reactHarness.settle('mf06', () => modalsMod.RemoteWorkspaceModals(props), 5)
+  const pendingBtn = findNodes(pendingTree, (n) => n.type === 'button' && n.props?.['data-variant'] === 'danger')[0]
+  assert.equal(pendingBtn.props.disabled, true, 'cached workspaceManage=true must stay disabled until fresh refresh resolves')
+
+  resolveRefresh(false)
+  await Promise.resolve()
+  await Promise.resolve()
+  const failedTree = reactHarness.settle('mf06', () => modalsMod.RemoteWorkspaceModals(props), 5)
+  const failedBtn = findNodes(failedTree, (n) => n.type === 'button' && n.props?.['data-variant'] === 'danger')[0]
+  assert.equal(failedBtn.props.disabled, true, 'failed refresh must keep controls disabled')
+  reactHarness.unmount('mf06')
+})
+
+test('Bug A & B: remote create pins virtualWorkspaceId and closes modal even when openSession throws; delete unpins it', async (t) => {
+  const prevWindow = globalThis.window
+  globalThis.window = createFakeWindow()
+  t.after(() => { globalThis.window = prevWindow })
+
+  const reactHarness = createReactHarness()
+  const loadTs = createTsLoader({
+    react: reactHarness.fakeReact,
+    'react/jsx-runtime': reactHarness.fakeJsxRuntime,
+  })
+  const locales = loadTs('client/locales.ts')
+  const visMod = loadTs('client-data/remote-workspace-visibility.ts')
+  const modalsMod = loadTs('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  visMod.clearPinnedVisibleRemoteWorkspaces()
+  t.after(() => visMod.clearPinnedVisibleRemoteWorkspaces())
+
+  const srv = 'a1b2c3d4'
+  const virtWsId = `zr~${srv}~ws-new`
+  const virtSessId = `zr~${srv}~sess-new`
+  const opened = []
+  const statusStore = createFakeStatusStore({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: 'Host A',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        [srv]: {
+          state: 'online',
+          versionMismatch: false,
+          serverName: 'Host A',
+          bridgedPlugins: [],
+          capabilities: ['directory-picker/browse', 'workspace/manage'],
+          hostHome: '/Users/dev',
+          hostPlatform: 'darwin',
+        },
+      },
+      hasServersMap: true,
+      asOf: 1,
+    },
+  })
+  const api = {
+    async fsList() { return { path: '/Users/dev/proj', home: '/Users/dev', crumbs: [], entries: [], truncated: false } },
+    async fsMkdir() { return '/Users/dev/proj' },
+    async workspaceCreate() {
+      return { ok: true, created: true, workspace: { workspaceId: 'ws-new' }, virtualWorkspaceId: virtWsId, virtualSessionId: virtSessId }
+    },
+    async workspaceCheckResources() { return { ok: true, unavailable: [] } },
+    async workspaceEdit() { return { ok: true, renamed: true, foldersUpdated: false } },
+    async workspaceDelete() { return { ok: true, deleted: true, virtualWorkspaceId: virtWsId } },
+  }
+  const createProps = {
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession: (id) => {
+      opened.push(id)
+      throw new Error(`sessions.retain: unknown session ${id}`)
+    },
+    statusStore,
+    api,
+    t: (key, params) => {
+      let s = locales.en[key] ?? key
+      if (params) s = s.replace(/\{(\w+)\}/g, (_, k) => String(params[k] ?? `{${k}}`))
+      return s
+    },
+    initialRequest: { mode: 'create', serverId: srv },
+  }
+  let tree = reactHarness.settle('bug-ab-create', () => modalsMod.RemoteWorkspaceModals(createProps), 4)
+  findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Browse remote folder…')[0].props.onClick()
+  tree = reactHarness.settle('bug-ab-create', () => modalsMod.RemoteWorkspaceModals(createProps), 4)
+  const picker = findNodes(tree, (n) => typeof n.props?.onOpen === 'function')[0]
+  picker.props.onOpen('/Users/dev/proj')
+  tree = reactHarness.settle('bug-ab-create', () => modalsMod.RemoteWorkspaceModals(createProps), 4)
+  findNodes(tree, (n) => n.type === 'form')[0].props.onSubmit({ preventDefault() {} })
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+
+  tree = reactHarness.settle('bug-ab-create', () => modalsMod.RemoteWorkspaceModals(createProps), 4)
+  assert.equal(tree, null, 'create modal must close even when openSession throws')
+  assert.deepEqual(opened, [virtSessId])
+  assert.equal(visMod.getPinnedVisibleRemoteWorkspaces().has(virtWsId), true, 'remote create must pin virtualWorkspaceId')
+  reactHarness.unmount('bug-ab-create')
+
+  const deleteProps = {
+    ...createProps,
+    openSession() {},
+    useWorkspaces: (sel) => sel({ items: [{ workspaceId: virtWsId, title: 'Proj', path: '/Users/dev/proj' }] }),
+    initialRequest: { mode: 'delete', workspaceId: virtWsId, serverId: srv },
+  }
+  let delTree = reactHarness.settle('bug-ab-delete', () => modalsMod.RemoteWorkspaceModals(deleteProps), 4)
+  findNodes(delTree, (n) => n.type === 'button' && n.props?.['data-variant'] === 'danger')[0].props.onClick()
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(visMod.getPinnedVisibleRemoteWorkspaces().has(virtWsId), false, 'remote delete must unpin virtualWorkspaceId')
+  reactHarness.unmount('bug-ab-delete')
+})
+
+test('Defect D: local modals use local copy keys instead of remote copy', () => {
+  const reactHarness = createReactHarness()
+  const loadTs = createTsLoader({
+    react: reactHarness.fakeReact,
+    'react/jsx-runtime': reactHarness.fakeJsxRuntime,
+  })
+  const locales = loadTs('client/locales.ts')
+  const modalsMod = loadTs('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const statusStore = createFakeStatusStore({
+    ready: true,
+    view: { state: 'online', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: true, servers: {}, hasServersMap: true, asOf: 1 },
+  })
+  const localApi = {
+    canEditFolders: true,
+    async fsList() { return { path: '/a', home: '/a', crumbs: [], entries: [], truncated: false } },
+    async fsMkdir() { return '/a/b' },
+    async workspaceCreate() { return { ok: true, created: true, workspace: { workspaceId: 'local-1' }, virtualSessionId: null } },
+    async workspaceCheckResources() { return { ok: true, unavailable: [] } },
+    async workspaceEdit() { return { ok: true, renamed: true, foldersUpdated: false } },
+    async workspaceDelete() { return { ok: true, deleted: true } },
+  }
+  const t = (key, params) => {
+    let s = locales.en[key] ?? key
+    if (params) s = s.replace(/\{(\w+)\}/g, (_, k) => String(params[k] ?? `{${k}}`))
+    return s
+  }
+  const baseProps = {
+    useWorkspaces: (sel) => sel({ items: [{ workspaceId: 'local-1', title: 'MyRepo', path: '/a', defaultEnvironmentId: 'env-1' }] }),
+    useEnvironments: (sel) => sel([{ environmentId: 'env-1', resources: [{ kind: 'dir', path: '/a' }] }]),
+    openSession() {},
+    statusStore,
+    localApi,
+    t,
+  }
+
+  const createTree = reactHarness.settle('d-create', () => modalsMod.RemoteWorkspaceModals({ ...baseProps, initialRequest: { mode: 'create', target: 'local' } }), 4)
+  assert.match(textOf(createTree), /New workspace/)
+  assert.match(textOf(createTree), /Browse folders…/)
+  assert.equal(/remote workspace|Remote folder|Browse remote folder/.test(textOf(createTree)), false)
+  reactHarness.unmount('d-create')
+
+  const tZh = (key, params) => {
+    let s = locales.zh[key] ?? key
+    if (params) s = s.replace(/\{(\w+)\}/g, (_, k) => String(params[k] ?? `{${k}}`))
+    return s
+  }
+  const createTreeZh = reactHarness.settle('d-create-zh', () => modalsMod.RemoteWorkspaceModals({ ...baseProps, t: tZh, initialRequest: { mode: 'create', target: 'local' } }), 4)
+  assert.match(textOf(createTreeZh), /新建工作区/)
+  assert.match(textOf(createTreeZh), /尚未选择目录/)
+  assert.match(textOf(createTreeZh), /浏览目录…/)
+  assert.equal(/远端|远程/.test(textOf(createTreeZh)), false, 'local create modal ZH must not mention remote')
+  reactHarness.unmount('d-create-zh')
+
+  const editTree = reactHarness.settle('d-edit', () => modalsMod.RemoteWorkspaceModals({ ...baseProps, initialRequest: { mode: 'edit', target: 'local', workspaceId: 'local-1' } }), 4)
+  assert.match(textOf(editTree), /Edit workspace/)
+  assert.equal(/remote workspace/i.test(textOf(editTree)), false)
+  reactHarness.unmount('d-edit')
+
+  const deleteTree = reactHarness.settle('d-delete', () => modalsMod.RemoteWorkspaceModals({ ...baseProps, initialRequest: { mode: 'delete', target: 'local', workspaceId: 'local-1' } }), 4)
+  assert.match(textOf(deleteTree), /Delete workspace/)
+  assert.match(textOf(deleteTree), /Remove workspace "MyRepo" from the list\?/)
+  assert.equal(/remote workspace/i.test(textOf(deleteTree)), false)
+  reactHarness.unmount('d-delete')
+})
+
+test('MF-3: local modal states and directory browser emit zero remote copy in zh and en', async (t) => {
+  const prevWindow = globalThis.window
+  globalThis.window = createFakeWindow()
+  t.after(() => { globalThis.window = prevWindow })
+
+  const reactHarness = createReactHarness()
+  const loadTs = createTsLoader({
+    react: reactHarness.fakeReact,
+    'react/jsx-runtime': reactHarness.fakeJsxRuntime,
+  })
+  const localesMod = loadTs('client/locales.ts')
+  const modalsMod = loadTs('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const { CompactRemoteDirectoryBrowser } = loadTs('client/workspace-manage/CompactRemoteDirectoryBrowser.tsx')
+  const remoteWord = /远端|远程|remote/i
+
+  const makeT = (lang) => (key, params) => {
+    let s = (lang === 'zh' ? localesMod.zh : localesMod.en)[key] ?? key
+    if (params) s = s.replace(/\{(\w+)\}/g, (_, k) => String(params[k] ?? `{${k}}`))
+    return s
+  }
+
+  for (const cfg of [
+    {
+      lang: 'zh',
+      checkingFolders: '正在校验目录…',
+      deleteAwaiting: '正在同步删除结果…',
+      foldersReadOnly: '当前未获取到完整目录列表，仅支持修改名称，暂不支持增删目录',
+      missing: '未找到该工作区，可能已被移除。',
+      removed: '该工作区已被移除，弹窗已关闭。',
+      unavailable: '当前节点已关闭远程工作区管理权限，操作已锁定。',
+      dropped: '当前节点已关闭远程工作区管理权限，操作已锁定。',
+      browserTitle: '选择目录',
+      pathPlaceholder: '输入绝对路径',
+      folderAria: '目录',
+    },
+    {
+      lang: 'en',
+      checkingFolders: 'Checking folders…',
+      deleteAwaiting: 'Syncing deletion…',
+      foldersReadOnly: 'Full folder list is unavailable; you can still rename this workspace, but folder edits are disabled.',
+      missing: 'This workspace could not be found. It may have been removed.',
+      removed: 'This workspace was removed. The dialog has been closed.',
+      unavailable: 'Remote workspace management is turned off on this node. Actions are locked.',
+      dropped: 'Remote workspace management is turned off on this node. Actions are locked.',
+      browserTitle: 'Select folder',
+      pathPlaceholder: 'Enter absolute path',
+      folderAria: 'Folder',
+    },
+  ]) {
+    const tFn = makeT(cfg.lang)
+    const statusStore = createFakeStatusStore({
+      ready: true,
+      view: { state: 'online', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: true, servers: {}, hasServersMap: true, asOf: 1 },
+    })
+    const pendingCheck = createDeferred()
+    const localApi = {
+      canEditFolders: true,
+      async fsList() { return { path: '/a', home: '/a', crumbs: [{ name: 'a', path: '/a', hidden: false }], entries: [], truncated: false } },
+      async fsMkdir() { return '/a/b' },
+      async workspaceCreate() { return { ok: true, created: true, workspace: { workspaceId: 'local-1' }, virtualSessionId: null } },
+      workspaceCheckResources() { return pendingCheck.promise },
+      async workspaceEdit() { return { ok: true, renamed: true, foldersUpdated: false } },
+      async workspaceDelete() { return { ok: true, deleted: true } },
+    }
+    const items = [{ workspaceId: 'local-1', title: 'MyRepo', path: '/a', defaultEnvironmentId: 'env-1' }]
+    const envs = [{ environmentId: 'env-1', resources: [{ kind: 'dir', path: '/a' }] }]
+    const baseProps = {
+      useWorkspaces: (sel) => sel({ items }),
+      useEnvironments: (sel) => sel(envs),
+      openSession() {},
+      statusStore,
+      localApi,
+      t: tFn,
+    }
+
+    const editPendingTree = reactHarness.settle(`mf3-edit-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals({
+      ...baseProps,
+      initialRequest: { mode: 'edit', target: 'local', workspaceId: 'local-1' },
+    }), 4)
+    const editPendingText = textOf(editPendingTree)
+    assert.ok(editPendingText.includes(cfg.checkingFolders), `${cfg.lang}: missing local checkingFolders`)
+    assert.equal(remoteWord.test(editPendingText), false, `${cfg.lang}: local checkingFolders leaked remote copy: ${editPendingText}`)
+    pendingCheck.resolve({ ok: true, unavailable: [] })
+    await flushAsync()
+    reactHarness.unmount(`mf3-edit-${cfg.lang}`)
+
+    const deleteTree = reactHarness.settle(`mf3-del-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals({
+      ...baseProps,
+      initialRequest: { mode: 'delete', target: 'local', workspaceId: 'local-1' },
+    }), 4)
+    findNodes(deleteTree, (n) => n.type === 'button' && n.props?.['data-variant'] === 'danger')[0].props.onClick()
+    await flushAsync()
+    const awaitingTree = reactHarness.settle(`mf3-del-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals({
+      ...baseProps,
+      initialRequest: { mode: 'delete', target: 'local', workspaceId: 'local-1' },
+    }), 4)
+    const awaitingText = textOf(awaitingTree)
+    assert.ok(awaitingText.includes(cfg.deleteAwaiting), `${cfg.lang}: missing local deleteAwaiting`)
+    assert.equal(remoteWord.test(awaitingText), false, `${cfg.lang}: local deleteAwaiting leaked remote copy: ${awaitingText}`)
+    reactHarness.unmount(`mf3-del-${cfg.lang}`)
+
+    const readOnlyTree = reactHarness.settle(`mf3-ro-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals({
+      ...baseProps,
+      localApi: { ...localApi, canEditFolders: false },
+      useEnvironments: (sel) => sel([]),
+      initialRequest: { mode: 'edit', target: 'local', workspaceId: 'local-1' },
+    }), 4)
+    const readOnlyText = textOf(readOnlyTree)
+    assert.ok(readOnlyText.includes(cfg.foldersReadOnly))
+    assert.equal(remoteWord.test(readOnlyText), false, `${cfg.lang}: local foldersReadOnly leaked remote copy`)
+    reactHarness.unmount(`mf3-ro-${cfg.lang}`)
+
+    const missingTree = reactHarness.settle(`mf3-missing-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals({
+      ...baseProps,
+      useWorkspaces: (sel) => sel({ items: [] }),
+      initialRequest: { mode: 'edit', target: 'local', workspaceId: 'local-1' },
+    }), 4)
+    assert.ok(textOf(missingTree).includes(cfg.missing))
+    assert.equal(remoteWord.test(textOf(missingTree)), false, `${cfg.lang}: local workspaceMissing leaked remote copy`)
+    reactHarness.unmount(`mf3-missing-${cfg.lang}`)
+
+    let liveItems = items
+    const removedProps = {
+      ...baseProps,
+      useWorkspaces: (sel) => sel({ items: liveItems }),
+      useEnvironments: (sel) => sel([]),
+      initialRequest: { mode: 'edit', target: 'local', workspaceId: 'local-1' },
+    }
+    reactHarness.settle(`mf3-removed-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals(removedProps), 4)
+    liveItems = []
+    const removedTree = reactHarness.settle(`mf3-removed-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals(removedProps), 4)
+    assert.ok(textOf(removedTree).includes(cfg.removed))
+    assert.equal(remoteWord.test(textOf(removedTree)), false, `${cfg.lang}: local workspaceRemovedNotice leaked remote copy`)
+    reactHarness.unmount(`mf3-removed-${cfg.lang}`)
+
+    const gatewayStore = Object.assign(
+      createFakeStatusStore({
+        ready: true,
+        view: { state: 'online', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: false, servers: {}, hasServersMap: true, asOf: 1 },
+      }),
+      { refresh: async () => true },
+    )
+    const unavailableTree = reactHarness.settle(`mf3-unavail-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals({
+      ...baseProps,
+      viaGateway: true,
+      statusStore: gatewayStore,
+      initialRequest: { mode: 'edit', target: 'local', workspaceId: 'local-1' },
+    }), 4)
+    await flushAsync()
+    const unavailableSettled = reactHarness.settle(`mf3-unavail-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals({
+      ...baseProps,
+      viaGateway: true,
+      statusStore: gatewayStore,
+      initialRequest: { mode: 'edit', target: 'local', workspaceId: 'local-1' },
+    }), 4)
+    assert.ok(textOf(unavailableSettled).includes(cfg.unavailable))
+    reactHarness.unmount(`mf3-unavail-${cfg.lang}`)
+
+    gatewayStore.setSnapshot({
+      ready: true,
+      view: { state: 'online', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: true, servers: {}, hasServersMap: true, asOf: 2 },
+    })
+    const droppedProps = {
+      ...baseProps,
+      viaGateway: true,
+      statusStore: gatewayStore,
+      initialRequest: { mode: 'delete', target: 'local', workspaceId: 'local-1' },
+    }
+    reactHarness.settle(`mf3-drop-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals(droppedProps), 4)
+    await flushAsync()
+    reactHarness.settle(`mf3-drop-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals(droppedProps), 4)
+    gatewayStore.setSnapshot({
+      ready: true,
+      view: { state: 'online', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: false, servers: {}, hasServersMap: true, asOf: 3 },
+    })
+    const droppedTree = reactHarness.settle(`mf3-drop-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals(droppedProps), 4)
+    assert.ok(textOf(droppedTree).includes(cfg.dropped))
+    reactHarness.unmount(`mf3-drop-${cfg.lang}`)
+
+    const browserProps = {
+      open: true,
+      busy: false,
+      isLocal: true,
+      listDirectory: async () => ({ path: '/a', home: '/a', crumbs: [{ name: 'a', path: '/a', hidden: false }], entries: [{ name: 'sub', path: '/a/sub', hidden: false }], truncated: false }),
+      onOpen() {},
+      onClose() {},
+      t: tFn,
+    }
+    let browserTree = reactHarness.settle(`mf3-dir-${cfg.lang}`, () => CompactRemoteDirectoryBrowser(browserProps), 4)
+    await flushAsync()
+    browserTree = reactHarness.settle(`mf3-dir-${cfg.lang}`, () => CompactRemoteDirectoryBrowser(browserProps), 4)
+    assert.ok(textOf(browserTree).includes(cfg.browserTitle))
+    const crumbs = findNodes(browserTree, (n) => n.type === 'nav')[0]
+    const listbox = findNodes(browserTree, (n) => n.type === 'ul' && n.props.role === 'listbox')[0]
+    assert.equal(crumbs.props['aria-label'], cfg.folderAria)
+    assert.equal(listbox.props['aria-label'], cfg.folderAria)
+    const editPathBtn = findNodes(browserTree, (n) => n.type === 'button' && n.props.className === 'zr-dir-btn')[0]
+    editPathBtn.props.onClick()
+    browserTree = reactHarness.settle(`mf3-dir-${cfg.lang}`, () => CompactRemoteDirectoryBrowser(browserProps), 4)
+    const pathInput = findNodes(browserTree, (n) => n.type === 'input' && n.props.type === 'text')[0]
+    assert.equal(pathInput.props.placeholder, cfg.pathPlaceholder)
+    assert.equal(pathInput.props['aria-label'], cfg.pathPlaceholder)
+    assert.equal(remoteWord.test(textOf(browserTree)), false, `${cfg.lang}: local dir browser leaked remote copy`)
+    reactHarness.unmount(`mf3-dir-${cfg.lang}`)
+    assert.ok(unavailableTree)
+  }
+})
+
+test('Split-dropdown menu in RemoteWorkspaceModals renders single/multi host items, handles keyboard/outside dismissal, and gates on viaGateway refresh', async (t) => {
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  const prevCustomEvent = globalThis.CustomEvent
+  const win = createFakeWindow()
+  win.innerWidth = 1024
+  win.innerHeight = 768
+  const docListeners = new Map()
+  const focused = []
+  const triggerEl = { focus: () => focused.push('trigger') }
+  const doc = {
+    activeElement: null,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set())
+      docListeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn) },
+    dispatchEvent(ev) {
+      for (const fn of [...(docListeners.get(ev.type) ?? [])]) fn(ev)
+    },
+    querySelector(sel) {
+      if (sel === '[data-zen-remote="remote-ws-add-btn"]') return triggerEl
+      return null
+    },
+  }
+  globalThis.window = win
+  globalThis.document = doc
+  globalThis.CustomEvent = class FakeCustomEvent {
+    constructor(type, init = {}) { this.type = type; this.detail = init.detail }
+  }
+  t.after(() => {
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+    globalThis.CustomEvent = prevCustomEvent
+  })
+
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const locales = load('client/locales.ts')
+  const modalsMod = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const wm = load('client-data/workspace-manage.ts')
+  const tr = (key) => locales.en[key] ?? key
+
+  const oneServerStore = createFakeStatusStore({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: '',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        s1: { state: 'online', versionMismatch: false, serverName: 'QA-Host-Mac', hostPlatform: 'darwin', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+      },
+      hasServersMap: true,
+      asOf: 1,
+    },
+  })
+  const renderOne = () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: oneServerStore,
+    t: tr,
+  })
+
+  assert.equal(harness.settle('menu-one', renderOne), null)
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 220, top: 60, right: 244, bottom: 88 })
+  const oneMenuTree = harness.settle('menu-one', renderOne)
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), true)
+  const oneMenu = findNodes(oneMenuTree, (n) => n.props?.['data-zen-remote'] === 'remote-ws-add-menu')[0]
+  assert.ok(oneMenu, 'single-host dropdown menu renders in overlay')
+  assert.equal(oneMenu.props.id, 'zr-remote-ws-add-menu')
+  assert.equal(oneMenu.props.role, 'menu')
+  assert.equal(oneMenu.props.style.position, 'fixed')
+  assert.equal(oneMenu.props.style.top, '92px')
+  assert.equal(oneMenu.props.style.left, '220px')
+  const singleItems = findNodes(oneMenu, (n) => n.type === 'button' && n.props.role === 'menuitem')
+  assert.equal(singleItems.length, 1)
+  assert.equal(findNodes(oneMenu, (n) => n.props?.className === 'zr-ws-addMenuHeader').length, 0)
+  assert.ok(textOf(singleItems[0]).includes('New remote workspace'))
+  assert.ok(textOf(singleItems[0]).includes('QA-Host-Mac · macOS'))
+
+  doc.dispatchEvent({
+    type: 'pointerdown',
+    target: { closest: (sel) => (sel === '[data-zen-remote="remote-ws-add-btn"]' ? {} : null) },
+  })
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), true)
+  doc.dispatchEvent({
+    type: 'pointerdown',
+    target: { closest: () => null },
+  })
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false)
+  assert.equal(harness.settle('menu-one', renderOne), null)
+
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 220, top: 60, right: 244, bottom: 88 })
+  const reopenedOne = harness.settle('menu-one', renderOne)
+  findNodes(reopenedOne, (n) => n.type === 'button' && n.props.role === 'menuitem')[0].props.onClick()
+  assert.deepEqual(focused, ['trigger'], 'selecting menuitem focuses trigger synchronously before opening modal')
+  focused.length = 0
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false)
+  const modalTree = harness.settle('menu-one', renderOne)
+  assert.ok(findNodes(modalTree, (n) => n.props?.dialogProps?.['data-zen-remote'] === 'ws-manage-modal')[0])
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 220, top: 60, right: 244, bottom: 88 })
+  harness.settle('menu-one', renderOne)
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false, 'header menu toggle ignored while modal is open')
+  harness.unmount('menu-one')
+
+  const twoServerStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: '',
+        closed: {},
+        bridgedPlugins: [],
+        workspaceManage: true,
+        servers: {
+          s1: { state: 'online', versionMismatch: false, serverName: 'Mac Mini', hostPlatform: 'darwin', bridgedPlugins: [], capabilities: ['workspace/manage'] },
+          s2: { state: 'online', versionMismatch: false, serverName: 'Linux Box', hostPlatform: 'linux', bridgedPlugins: [], capabilities: ['workspace/manage'] },
+        },
+        hasServersMap: true,
+        asOf: 1,
+      },
+    }),
+    { refresh: async () => true },
+  )
+  const renderTwo = (viaGateway) => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: twoServerStore,
+    viaGateway,
+    t: tr,
+  })
+  harness.settle('menu-two', () => renderTwo(true))
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 1000, top: 60, right: 1024, bottom: 88 })
+  const checkingTree = harness.settle('menu-two', () => renderTwo(true))
+  assert.equal(checkingTree, null, 'viaGateway menu stays hidden until fresh refresh resolves')
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false, 'aria-expanded stays false until menu is visible')
+  await flushAsync()
+  const twoMenuTree = harness.settle('menu-two', () => renderTwo(true))
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), true)
+  const twoMenu = findNodes(twoMenuTree, (n) => n.props?.['data-zen-remote'] === 'remote-ws-add-menu')[0]
+  assert.ok(twoMenu)
+  assert.equal(twoMenu.props.style.left, '716px', 'menu clamps cleanly within viewport width for 300px max-width')
+  assert.equal(findNodes(twoMenu, (n) => n.props?.className === 'zr-ws-addMenuHeader').length, 1)
+  const twoItems = findNodes(twoMenu, (n) => n.type === 'button' && n.props.role === 'menuitem')
+  assert.equal(twoItems.length, 2)
+
+  const itemFocusLog = []
+  const menuItemEls = [
+    { focus() { doc.activeElement = menuItemEls[0]; itemFocusLog.push(0) } },
+    { focus() { doc.activeElement = menuItemEls[1]; itemFocusLog.push(1) } },
+  ]
+  twoMenu.props.ref.current = {
+    querySelector: () => menuItemEls[0],
+    querySelectorAll: () => menuItemEls,
+    contains: () => false,
+  }
+  doc.activeElement = menuItemEls[0]
+  twoMenu.props.onKeyDown({ key: 'ArrowDown', preventDefault() {}, stopPropagation() {} })
+  twoMenu.props.onKeyDown({ key: 'ArrowDown', preventDefault() {}, stopPropagation() {} })
+  twoMenu.props.onKeyDown({ key: 'ArrowUp', preventDefault() {}, stopPropagation() {} })
+  twoMenu.props.onKeyDown({ key: 'Home', preventDefault() {}, stopPropagation() {} })
+  twoMenu.props.onKeyDown({ key: 'End', preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(itemFocusLog, [1, 0, 1, 0, 1], 'ArrowDown/ArrowUp/Home/End cycle focus across menu items')
+
+  twoMenu.props.onKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} })
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false)
+  assert.deepEqual(focused, ['trigger'])
+  assert.equal(harness.settle('menu-two', () => renderTwo(true)), null)
+
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 1000, top: 60, right: 1024, bottom: 88 })
+  harness.settle('menu-two', () => renderTwo(true))
+  await flushAsync()
+  const tabMenuTree = harness.settle('menu-two', () => renderTwo(true))
+  const tabMenu = findNodes(tabMenuTree, (n) => n.props?.['data-zen-remote'] === 'remote-ws-add-menu')[0]
+  assert.ok(tabMenu)
+  tabMenu.props.onKeyDown({ key: 'Tab', preventDefault() {}, stopPropagation() {} })
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false)
+  assert.equal(harness.settle('menu-two', () => renderTwo(true)), null)
+  harness.unmount('menu-two')
+
+  const denyStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: '',
+        closed: {},
+        bridgedPlugins: [],
+        workspaceManage: true,
+        servers: {
+          s1: { state: 'online', versionMismatch: false, serverName: 'Mac Mini', bridgedPlugins: [], capabilities: ['workspace/manage'] },
+        },
+        hasServersMap: true,
+        asOf: 1,
+      },
+    }),
+    { refresh: async () => false },
+  )
+  const renderDeny = () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: denyStore,
+    viaGateway: true,
+    t: tr,
+  })
+  harness.settle('menu-deny', renderDeny)
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 100, top: 60, right: 124, bottom: 88 })
+  harness.settle('menu-deny', renderDeny)
+  await flushAsync()
+  assert.equal(harness.settle('menu-deny', renderDeny), null)
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false)
+  harness.unmount('menu-deny')
+})
+
+test('RemoteWorkspaceModals over viaGateway exposes both local and mounted remote hosts when workspaceManage is true and locks on drop', async (t) => {
+  const prevWin = globalThis.window
+  globalThis.window = createFakeWindow()
+  t.after(() => { globalThis.window = prevWin })
+
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const locales = load('client/locales.ts')
+  const modalsMod = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const wm = load('client-data/workspace-manage.ts')
+  const tr = (key) => locales.en[key] ?? key
+
+  let refreshCount = 0
+  let resolveRefresh
+  const statusStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: '',
+        closed: {},
+        bridgedPlugins: [],
+        workspaceManage: true,
+        hostHome: '/Users/peer',
+        servers: {
+          s1: { state: 'online', versionMismatch: false, serverName: 'Host A', hostPlatform: 'darwin', hostHome: '/Users/hosta', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+        },
+        hasServersMap: true,
+        asOf: 1,
+      },
+    }),
+    {
+      refresh() {
+        refreshCount += 1
+        return new Promise((resolve) => { resolveRefresh = resolve })
+      },
+    },
+  )
+  const localApi = {
+    canEditFolders: true,
+    async fsList() { return { path: '/Users/peer', home: '/Users/peer', crumbs: [], entries: [], truncated: false } },
+    async fsMkdir() { return '/Users/peer/new' },
+    async workspaceCreate() { return { ok: true, created: true, workspace: { workspaceId: 'local-new' }, virtualSessionId: null } },
+    async workspaceCheckResources() { return { ok: true, unavailable: [] } },
+    async workspaceEdit() { return { ok: true, renamed: true, foldersUpdated: false } },
+    async workspaceDelete() { return { ok: true, deleted: true } },
+  }
+  const remoteApi = {
+    async fsList() { return { path: '/Users/hosta', home: '/Users/hosta', crumbs: [], entries: [], truncated: false } },
+    async fsMkdir(_sid, input) { return `${input.path}/${input.name}` },
+    async workspaceCreate() {
+      return { ok: true, created: true, workspace: { workspaceId: 'ws-a' }, virtualWorkspaceId: 'zr~s1~ws-a', virtualSessionId: null }
+    },
+    async workspaceCheckResources() { return { ok: true, unavailable: [] } },
+    async workspaceEdit() { return { ok: true, renamed: true, foldersUpdated: false } },
+    async workspaceDelete() { return { ok: true, deleted: true } },
+  }
+  const props = {
+    useWorkspaces: (sel) => sel({ items: [{ workspaceId: 'zr~s1~ws-a', title: 'Host A · Alpha', path: '/Users/hosta/alpha', defaultEnvironmentId: 'env-a' }] }),
+    useEnvironments: (sel) => sel([{ environmentId: 'env-a', resources: [{ kind: 'dir', path: '/Users/hosta/alpha' }] }]),
+    openSession() {},
+    statusStore,
+    api: remoteApi,
+    localApi,
+    viaGateway: true,
+    t: tr,
+    initialRequest: { mode: 'create', allowLocal: true },
+  }
+
+  const pendingTree = harness.settle('gw-combo', () => modalsMod.RemoteWorkspaceModals(props), 4)
+  assert.equal(refreshCount, 1)
+  assert.equal(findNodes(pendingTree, (n) => n.type === 'select').length, 0)
+
+  resolveRefresh(true)
+  await flushAsync()
+  const readyTree = harness.settle('gw-combo', () => modalsMod.RemoteWorkspaceModals(props), 5)
+  const hostSelect = findNodes(readyTree, (n) => n.type === 'select')[0]
+  assert.ok(hostSelect)
+  assert.deepEqual(
+    findNodes(hostSelect, (n) => n.type === 'option').map((n) => n.props.value),
+    [wm.LOCAL_HOST_SENTINEL, 's1'],
+  )
+
+  hostSelect.props.onChange({ target: { value: 's1' } })
+  const remoteSelectedTree = harness.settle('gw-combo', () => modalsMod.RemoteWorkspaceModals(props), 4)
+  const browseBtn = findNodes(remoteSelectedTree, (n) => n.type === 'button' && textOf(n).includes('Browse remote folder'))[0]
+  assert.ok(browseBtn)
+  assert.equal(browseBtn.props.disabled, false)
+
+  statusStore.setSnapshot({
+    ready: true,
+    view: { ...statusStore.getSnapshot().view, workspaceManage: false },
+  })
+  const lockedTree = harness.settle('gw-combo', () => modalsMod.RemoteWorkspaceModals(props), 4)
+  const lockedBrowse = findNodes(lockedTree, (n) => n.type === 'button' && textOf(n).includes('Browse remote folder'))[0]
+  assert.equal(lockedBrowse.props.disabled, true)
+  harness.unmount('gw-combo')
+
+  let resolveEditRefresh
+  statusStore.setSnapshot({
+    ready: true,
+    view: { ...statusStore.getSnapshot().view, workspaceManage: true },
+  })
+  statusStore.refresh = () => {
+    refreshCount += 1
+    return new Promise((resolve) => { resolveEditRefresh = resolve })
+  }
+  const editProps = {
+    ...props,
+    initialRequest: { mode: 'edit', target: 'remote', workspaceId: 'zr~s1~ws-a', serverId: 's1' },
+  }
+  const editPending = harness.settle('gw-edit', () => modalsMod.RemoteWorkspaceModals(editProps), 4)
+  assert.equal(refreshCount, 2, 'remote edit under viaGateway must trigger fresh refresh()')
+  const pendingInput = findNodes(editPending, (n) => n.type === 'input')[0]
+  assert.equal(pendingInput.props.disabled, true)
+  resolveEditRefresh(true)
+  await flushAsync()
+  const editReady = harness.settle('gw-edit', () => modalsMod.RemoteWorkspaceModals(editProps), 4)
+  const readyInput = findNodes(editReady, (n) => n.type === 'input')[0]
+  assert.equal(readyInput.props.disabled, false)
+  harness.unmount('gw-edit')
+})
+
+test('MF-1..MF-8 regressions: stale fail-closed, overlapping poll recovery, duplicate same-platform labels, Tab during wait, focus restore, peer->host close, shrink refocus, and lock notices', async (t) => {
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  const prevCustomEvent = globalThis.CustomEvent
+  const win = createFakeWindow()
+  win.innerWidth = 1024
+  win.innerHeight = 768
+  const docListeners = new Map()
+  const focusLog = []
+  const bodyEl = { nodeName: 'BODY', isConnected: true }
+  const triggerEl = {
+    isConnected: true,
+    focus() {
+      doc.activeElement = triggerEl
+      focusLog.push('trigger')
+    },
+  }
+  const doc = {
+    body: bodyEl,
+    activeElement: null,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set())
+      docListeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn) },
+    dispatchEvent(ev) {
+      for (const fn of [...(docListeners.get(ev.type) ?? [])]) fn(ev)
+    },
+    querySelector(sel) {
+      if (sel === '[data-zen-remote="remote-ws-add-btn"]') return triggerEl
+      return null
+    },
+  }
+  globalThis.window = win
+  globalThis.document = doc
+  globalThis.CustomEvent = class FakeCustomEvent {
+    constructor(type, init = {}) { this.type = type; this.detail = init.detail }
+  }
+  t.after(() => {
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+    globalThis.CustomEvent = prevCustomEvent
+  })
+
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const localesMod = load('client/locales.ts')
+  const modalsMod = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const { RemoteWorkspaceHeaderAction } = load('client/workspace-manage/RemoteWorkspaceHeaderAction.tsx')
+  const { CLIENT_CONFIG_CHANGED_EVENT } = load('client/client-config.ts')
+  const wm = load('client-data/workspace-manage.ts')
+  const tEn = (key) => localesMod.en[key] ?? key
+  const tZh = (key) => localesMod.zh[key] ?? key
+
+  // MF-3: duplicate serverName on the same platform (darwin) disambiguates across list, menu, select, and badge.
+  const dupView = {
+    state: 'online',
+    versionMismatch: false,
+    serverName: '',
+    closed: {},
+    bridgedPlugins: [],
+    workspaceManage: true,
+    servers: {
+      s2: { state: 'online', versionMismatch: false, serverName: ' Studio ', hostPlatform: 'darwin', bridgedPlugins: [], capabilities: ['workspace/manage'] },
+      s1: { state: 'online', versionMismatch: false, serverName: 'Studio', hostPlatform: 'darwin', bridgedPlugins: [], capabilities: ['workspace/manage'] },
+      s3: { state: 'online', versionMismatch: false, serverName: 'Studio-1', hostPlatform: 'darwin', bridgedPlugins: [], capabilities: ['workspace/manage'] },
+      s4: { state: 'online', versionMismatch: false, serverName: '', hostPlatform: 'darwin', bridgedPlugins: [], capabilities: ['workspace/manage'] },
+    },
+    hasServersMap: true,
+    asOf: 1,
+  }
+  const dupList = wm.listManageableRemoteServers(dupView)
+  assert.deepEqual(
+    dupList.map((s) => [s.serverId, s.serverName]),
+    [['s4', 's4'], ['s1', 'Studio-1'], ['s2', 'Studio-2'], ['s3', 'Studio-1']],
+  )
+  const twoSamePlatformStore = createFakeStatusStore({
+    ready: true,
+    view: {
+      ...dupView,
+      servers: {
+        s1: dupView.servers.s1,
+        s2: dupView.servers.s2,
+      },
+    },
+  })
+  const renderDup = () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: twoSamePlatformStore,
+    t: tEn,
+  })
+  harness.settle('mf3-dup', renderDup)
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 100, top: 40, right: 120, bottom: 64 })
+  const dupMenuTree = harness.settle('mf3-dup', renderDup)
+  const dupItems = findNodes(dupMenuTree, (n) => n.type === 'button' && n.props.role === 'menuitem')
+  assert.deepEqual(dupItems.map((n) => textOf(n)), ['Studio-1macOS', 'Studio-2macOS'])
+  // MF-6: clicking menu item synchronously focuses trigger before closing menu & opening modal,
+  // and closing modal restores focus to trigger when activeElement falls back to document.body.
+  focusLog.length = 0
+  doc.activeElement = { isConnected: false }
+  dupItems[0].props.onClick()
+  assert.deepEqual(focusLog, ['trigger'], 'trigger focused synchronously before modal mounts')
+  const dupModalTree = harness.settle('mf3-dup', renderDup)
+  const dupSelectOptions = findNodes(dupModalTree, (n) => n.type === 'option')
+  assert.deepEqual(dupSelectOptions.map((o) => textOf(o)), ['Studio-1 · macOS', 'Studio-2 · macOS'])
+  const closeBtn = findNodes(dupModalTree, (n) => n.type === 'button' && n.props.className === 'zr-ws-close')[0]
+  focusLog.length = 0
+  doc.activeElement = bodyEl
+  closeBtn.props.onClick()
+  await flushAsync()
+  assert.deepEqual(focusLog, ['trigger'], 'closing modal opened from dropdown restores focus to trigger')
+
+  // Opening a modal from another entry point must NOT steal focus to the header trigger.
+  wm.dispatchOpenWorkspaceManage({ mode: 'create', serverId: 's1' })
+  const otherModalTree = harness.settle('mf3-dup', renderDup)
+  const otherCloseBtn = findNodes(otherModalTree, (n) => n.type === 'button' && n.props.className === 'zr-ws-close')[0]
+  focusLog.length = 0
+  doc.activeElement = bodyEl
+  otherCloseBtn.props.onClick()
+  await flushAsync()
+  assert.deepEqual(focusLog, [], 'modal not opened from dropdown must not steal focus to header trigger')
+  harness.unmount('mf3-dup')
+
+  // MF-1 & MF-2 & MF-8: overlapping poll bumps asOf while refresh returns false (stays fresh),
+  // then stale:true immediately locks with statusUnavailableNotice, then healthy snapshot recovers.
+  let resolveRaceRefresh
+  const raceStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: { ...dupView, servers: { s1: dupView.servers.s1 }, asOf: 10 },
+    }),
+    { refresh: () => new Promise((resolve) => { resolveRaceRefresh = resolve }) },
+  )
+  const renderRace = (tFn = tEn) => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: raceStore,
+    viaGateway: true,
+    t: tFn,
+    initialRequest: { mode: 'create', serverId: 's1' },
+  })
+  const racePending = harness.settle('mf1-race', () => renderRace(tEn), 4)
+  assert.equal(findNodes(racePending, (n) => n.type === 'input')[0].props.disabled, true)
+  raceStore.setSnapshot({
+    ready: true,
+    view: { ...dupView, servers: { s1: dupView.servers.s1 }, asOf: 11 },
+  })
+  resolveRaceRefresh(false)
+  await flushAsync()
+  const raceFresh = harness.settle('mf1-race', () => renderRace(tEn), 4)
+  assert.equal(findNodes(raceFresh, (n) => n.type === 'input')[0].props.disabled, false, 'newer healthy asOf keeps modal fresh even if superseded refresh resolved false')
+
+  raceStore.setSnapshot({
+    ready: true,
+    view: { ...dupView, servers: { s1: dupView.servers.s1 }, asOf: 11 },
+    stale: true,
+  })
+  const raceStale = harness.settle('mf1-race', () => renderRace(tZh), 4)
+  assert.equal(findNodes(raceStale, (n) => n.type === 'input')[0].props.disabled, true, 'stale:true locks modal immediately')
+  assert.ok(textOf(raceStale).includes(localesMod.zh['wsManage.statusUnavailableNotice']))
+  assert.ok(textOf(harness.settle('mf1-race', () => renderRace(tEn), 4)).includes(localesMod.en['wsManage.statusUnavailableNotice']))
+
+  raceStore.setSnapshot({
+    ready: true,
+    view: { ...dupView, servers: { s1: dupView.servers.s1 }, asOf: 12 },
+  })
+  const raceRecovered = harness.settle('mf1-race', () => renderRace(tEn), 4)
+  assert.equal(findNodes(raceRecovered, (n) => n.type === 'input')[0].props.disabled, false, 'clearing stale recovers modal')
+  harness.unmount('mf1-race')
+
+  // MF-8: peerDisabled vs statusUnavailable (refresh failed) vs target host unavailable (zh & en).
+  const failedStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: { ...dupView, servers: { s1: dupView.servers.s1 }, asOf: 1 },
+    }),
+    { refresh: async () => false },
+  )
+  harness.settle('mf8-fail', () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: failedStore,
+    viaGateway: true,
+    t: tZh,
+    initialRequest: { mode: 'create', serverId: 's1' },
+  }), 4)
+  await flushAsync()
+  const failTreeZh = harness.settle('mf8-fail', () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: failedStore,
+    viaGateway: true,
+    t: tZh,
+    initialRequest: { mode: 'create', serverId: 's1' },
+  }), 4)
+  assert.ok(textOf(failTreeZh).includes(localesMod.zh['wsManage.statusUnavailableNotice']))
+  harness.unmount('mf8-fail')
+
+  const targetDownStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: {
+        ...dupView,
+        workspaceManage: true,
+        servers: { s1: { ...dupView.servers.s1, state: 'offline' } },
+        asOf: 1,
+      },
+    }),
+    { refresh: async () => true },
+  )
+  harness.settle('mf8-host', () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: targetDownStore,
+    viaGateway: true,
+    t: tEn,
+    initialRequest: { mode: 'create', serverId: 's1' },
+  }), 4)
+  await flushAsync()
+  const hostDownTree = harness.settle('mf8-host', () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: targetDownStore,
+    viaGateway: true,
+    t: tEn,
+    initialRequest: { mode: 'create', serverId: 's1' },
+  }), 4)
+  assert.ok(textOf(hostDownTree).includes(localesMod.en['wsManage.serverUnavailable']))
+  harness.unmount('mf8-host')
+
+  // MF-5: Tab during viaGateway refresh wait cancels pending menu open without preventDefault().
+  let resolveTabWait
+  const tabStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: { ...dupView, servers: { s1: dupView.servers.s1 }, asOf: 1 },
+    }),
+    { refresh: () => new Promise((resolve) => { resolveTabWait = resolve }) },
+  )
+  const renderTab = () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: tabStore,
+    viaGateway: true,
+    t: tEn,
+  })
+  harness.settle('mf5-tab', renderTab)
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 100, top: 40, right: 120, bottom: 64 })
+  harness.settle('mf5-tab', renderTab)
+  let tabPrevented = false
+  doc.dispatchEvent({ key: 'Tab', type: 'keydown', preventDefault() { tabPrevented = true }, stopPropagation() {} })
+  assert.equal(tabPrevented, false, 'Tab must not call preventDefault')
+  resolveTabWait(true)
+  await flushAsync()
+  assert.equal(harness.settle('mf5-tab', renderTab), null, 'menu must stay closed after refresh resolves when Tab cancelled it')
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false)
+  harness.unmount('mf5-tab')
+
+  // MF-7: peer -> host hot-switch dispatches WORKSPACE_HEADER_MENU_CLOSE_EVENT, closes menu, drops store subs to 0,
+  // and shrinking multi-host menu to single-host refocuses the remaining menuitem.
+  let role = 'peer'
+  let closeEvents = 0
+  win.addEventListener(wm.WORKSPACE_HEADER_MENU_CLOSE_EVENT, () => { closeEvents += 1 })
+  const headerStore = createFakeStatusStore({
+    ready: true,
+    view: {
+      ...dupView,
+      servers: { s1: dupView.servers.s1, s2: dupView.servers.s2 },
+      asOf: 1,
+    },
+  })
+  const renderHeader = () => RemoteWorkspaceHeaderAction({
+    t: tEn,
+    viaGateway: true,
+    statusStore: headerStore,
+    probeRole: async () => role,
+  })
+  const renderModals = () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: headerStore,
+    t: tEn,
+  })
+  harness.settle('mf7-hdr', renderHeader)
+  await flushAsync()
+  harness.settle('mf7-hdr', renderHeader)
+  assert.equal(closeEvents, 0)
+  harness.settle('mf7-mod', renderModals)
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 100, top: 40, right: 120, bottom: 64 })
+  let shrinkTree = harness.settle('mf7-mod', renderModals)
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), true)
+  assert.equal(headerStore.activeSubscribers, 2)
+
+  // Shrink 2 hosts -> 1 host while activeElement is outside menu: focus moves to the single remaining menuitem.
+  headerStore.setSnapshot({
+    ready: true,
+    view: {
+      ...dupView,
+      servers: { s1: dupView.servers.s1 },
+      asOf: 2,
+    },
+  })
+  shrinkTree = harness.settle('mf7-mod', renderModals)
+  const shrunkMenu = findNodes(shrinkTree, (n) => n.props?.['data-zen-remote'] === 'remote-ws-add-menu')[0]
+  assert.ok(shrunkMenu)
+  let shrunkFocused = 0
+  const shrunkItemEl = { focus() { shrunkFocused += 1 } }
+  shrunkMenu.props.ref.current = {
+    contains: () => false,
+    querySelector: () => shrunkItemEl,
+  }
+  doc.activeElement = bodyEl
+  await flushAsync()
+  assert.equal(shrunkFocused, 1, 'shrinking multi-host menu to single-host focuses the remaining menuitem')
+
+  // Hot-switch peer -> host closes the open menu and releases modal subscription.
+  role = 'host'
+  win.dispatchEvent(new CustomEvent(CLIENT_CONFIG_CHANGED_EVENT))
+  await flushAsync()
+  harness.settle('mf7-hdr', renderHeader)
+  const afterHostSwitch = harness.settle('mf7-mod', renderModals)
+  assert.equal(closeEvents, 1)
+  assert.equal(afterHostSwitch, null)
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false)
+  assert.equal(headerStore.activeSubscribers, 0, 'all status subscriptions drop on peer -> host hot-switch')
+
+  // Initial host mount must not dispatch close events.
+  const initialHostEvents = closeEvents
+  harness.settle('mf7-hdr-init-host', () => RemoteWorkspaceHeaderAction({
+    t: tEn,
+    viaGateway: true,
+    statusStore: headerStore,
+    probeRole: async () => 'host',
+  }))
+  await flushAsync()
+  assert.equal(closeEvents, initialHostEvents)
+
+  harness.unmount('mf7-hdr-init-host')
+  harness.unmount('mf7-hdr')
+  harness.unmount('mf7-mod')
+})
+
+test('R2 P1 & P2: repeated slow 503 marks stale and locks modal; hung open refresh yields immediately to stale snapshot', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 10_000 })
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 8; i += 1) await Promise.resolve()
+  }
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const modalsMod = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const { createRemoteStatusStore } = await import('../src/client-data/remote-status.ts')
+  const tEn = makeTranslator('en')
+
+  // Case 1 (P1): 15s poll cadence with 20s slow 503s MUST mark stale and lock an open create modal, then recover on 200.
+  let mode = 'ok'
+  let calls = 0
+  const store = createRemoteStatusStore(
+    (_url, init) => {
+      calls += 1
+      if (mode === 'ok') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            state: 'online',
+            versionMismatch: false,
+            serverName: 'Host A',
+            closed: {},
+            workspaceManage: true,
+            servers: {
+              s1: {
+                state: 'online',
+                versionMismatch: false,
+                serverName: 'Host A',
+                hostPlatform: 'darwin',
+                bridgedPlugins: [],
+                capabilities: ['workspace/manage', 'directory-picker/browse'],
+              },
+            },
+          }),
+        })
+      }
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => resolve({ ok: false, status: 503, json: async () => ({}) }), 20_000)
+        init?.signal?.addEventListener?.('abort', () => {
+          clearTimeout(timer)
+          resolve({ ok: false, status: 503, json: async () => ({}) })
+        })
+      })
+    },
+    { visible: () => true, subscribe: () => () => {} },
+    15_000,
+  )
+
+  let createCalls = 0
+  const props = {
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: store,
+    viaGateway: true,
+    api: {
+      async fsList() { return { path: '/', home: '/', crumbs: [], entries: [], truncated: false } },
+      async fsMkdir() { return '/x' },
+      async workspaceCreate() { createCalls += 1; return { ok: true, created: true, workspace: { workspaceId: 'w1' }, virtualWorkspaceId: 'zr~s1~w1', virtualSessionId: null } },
+      async workspaceCheckResources() { return { ok: true, unavailable: [] } },
+      async workspaceEdit() { return { ok: true, renamed: true, foldersUpdated: false } },
+      async workspaceDelete() { return { ok: true, deleted: true } },
+    },
+    t: tEn,
+    initialRequest: { mode: 'create', serverId: 's1' },
+  }
+
+  harness.settle('r2-slow-503', () => modalsMod.RemoteWorkspaceModals(props), 4)
+  await flushMicrotasks()
+  let tree = harness.settle('r2-slow-503', () => modalsMod.RemoteWorkspaceModals(props), 5)
+  const browseBefore = findNodes(tree, (n) => n.type === 'button' && textOf(n).includes('Browse remote folder'))[0]
+  assert.equal(browseBefore.props.disabled, false)
+
+  mode = 'slow-503'
+  t.mock.timers.tick(15_000) // poll starts slow 20s 503
+  await flushMicrotasks()
+  t.mock.timers.tick(10_000) // bounded 10s request timeout fires before next 15s tick
+  await flushMicrotasks()
+  assert.equal(store.getSnapshot().stale, true, 'bounded timeout marks snapshot stale on slow 503')
+  tree = harness.settle('r2-slow-503', () => modalsMod.RemoteWorkspaceModals(props), 4)
+  const browseLocked = findNodes(tree, (n) => n.type === 'button' && textOf(n).includes('Browse remote folder'))[0]
+  assert.equal(browseLocked.props.disabled, true)
+  assert.ok(textOf(tree).includes(tEn('wsManage.statusUnavailableNotice')))
+  assert.equal(createCalls, 0)
+
+  // Recovery when 200 resumes on next poll tick.
+  mode = 'ok'
+  t.mock.timers.tick(5_000) // reaches 30s tick with activeTicket === 0
+  await flushMicrotasks()
+  assert.equal('stale' in store.getSnapshot(), false)
+  assert.ok(calls >= 3)
+  harness.unmount('r2-slow-503')
+
+  // Case 2 (P2): Hung open refresh A while store publishes stale:true immediately replaces checkingHost with statusUnavailableNotice.
+  const staleStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: 'Host A',
+        closed: {},
+        bridgedPlugins: [],
+        workspaceManage: true,
+        servers: {
+          s1: { state: 'online', versionMismatch: false, serverName: 'Host A', hostPlatform: 'darwin', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+        },
+        hasServersMap: true,
+        asOf: 1,
+      },
+    }),
+    { refresh: () => new Promise(() => {}) },
+  )
+  const p2Props = { ...props, statusStore: staleStore }
+  let pendingTree = harness.settle('r2-hung-stale', () => modalsMod.RemoteWorkspaceModals(p2Props), 4)
+  assert.ok(textOf(pendingTree).includes(tEn('wsManage.checkingHost')))
+
+  staleStore.setSnapshot({ ...staleStore.getSnapshot(), stale: true })
+  const staleTree = harness.settle('r2-hung-stale', () => modalsMod.RemoteWorkspaceModals(p2Props), 4)
+  assert.equal(textOf(staleTree).includes(tEn('wsManage.checkingHost')), false, 'stale snapshot supersedes checkingHost immediately')
+  assert.ok(textOf(staleTree).includes(tEn('wsManage.statusUnavailableNotice')))
+  const disabledBrowse = findNodes(staleTree, (n) => n.type === 'button' && textOf(n).includes('Browse remote folder'))[0]
+  assert.equal(disabledBrowse.props.disabled, true)
+  harness.unmount('r2-hung-stale')
+})

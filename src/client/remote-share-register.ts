@@ -33,22 +33,31 @@ export type RemoteShareMenuComponent = (props: RemoteShareMenuProps) => ReactNod
 
 let probeAnswer: 'host' | 'client' | 'peer' | undefined
 let probeInFlight: Promise<'host' | 'client' | 'peer' | undefined> | undefined
+let probeGeneration = 0
 export function probeClientConfigRole(refetch = false): Promise<'host' | 'client' | 'peer' | undefined> {
   if (!refetch) {
     if (probeAnswer !== undefined) return Promise.resolve(probeAnswer)
     if (probeInFlight !== undefined) return probeInFlight
+  } else {
+    probeAnswer = undefined
   }
-  probeInFlight = fetch(CLIENT_CONFIG_ROUTE)
+  const generation = ++probeGeneration
+  const req = fetch(CLIENT_CONFIG_ROUTE)
     .then((res) => (res.ok ? res.json() as Promise<ClientConfigBody> : undefined))
     .then((body) => {
       const answer: 'host' | 'client' | 'peer' | undefined =
         body === undefined ? undefined : body.role === 'client' ? 'client' : body.role === 'peer' ? 'peer' : 'host'
-      if (answer !== undefined) probeAnswer = answer
+      if (generation === probeGeneration && answer !== undefined) {
+        probeAnswer = answer
+      }
       return answer
     })
     .catch(() => undefined)
-    .finally(() => { probeInFlight = undefined })
-  return probeInFlight
+    .finally(() => {
+      if (probeInFlight === req) probeInFlight = undefined
+    })
+  probeInFlight = req
+  return req
 }
 
 /** How one probe is issued — the real route reader, or the check/test

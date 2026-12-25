@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode, TouchEvent as ReactTouchEvent } from 'react'
 import type { PropsLocale, PropsRuntime, PropsStore } from '@deepseek-ai/dsh-client-ui-slots'
 import {
@@ -18,19 +18,28 @@ import {
   reportContractDegraded,
 } from './compat/host-contracts.ts'
 import { NS } from './locales.ts'
-import { markPwaAuthLost } from './pwa-auth-lost.ts'
-import { GO_HOME_EVENT, readSavedWorkspaceTitle, writeSavedWorkspaceTitle } from './nav-store.ts'
-import { hasLayer, popLayer, pushLayer } from './history-nav.ts'
+import { isPwaAuthLost, markPwaAuthLost } from './pwa-auth-lost.ts'
+import { GO_HOME_EVENT, OPEN_SESSION_VIEW_EVENT, readSavedWorkspaceTitle, writeSavedWorkspaceTitle } from './nav-store.ts'
+import { SESSION_LAYER, enterBaseLayer, hasLayer, popLayer, pushLayer } from './history-nav.ts'
 import { isVirtual } from '../virtual-id.ts'
 
-const SESSION_LAYER = 'session'
+const PWA_INSTALL_LAYER = 'pwa-install-sheet'
 import type { createNavStore } from './nav-store.ts'
 import type { MobileNavKey } from './locales.ts'
 import { dotState } from './session-dot.ts'
 import { decideNewSessionAction } from '../client-data/new-session.ts'
 import { getRemoteStatusStore } from '../client-data/remote-status.ts'
-import type { RemoteStatusView } from '../client-data/remote-status.ts'
-import { hiddenRemoteWorkspaceIds } from '../client-data/remote-workspace-visibility.ts'
+import type { RemoteStatusSnapshot, RemoteStatusView } from '../client-data/remote-status.ts'
+import {
+  canManageRemoteServer,
+  dispatchOpenWorkspaceManage,
+  listManageableRemoteServers,
+} from '../client-data/workspace-manage.ts'
+import {
+  getPinnedVisibleRemoteWorkspaces,
+  hiddenRemoteWorkspaceIds,
+  subscribePinnedVisibleRemoteWorkspaces,
+} from '../client-data/remote-workspace-visibility.ts'
 import { normalizeSidebarLang } from '../client-data/remote-workspace-sidebar.ts'
 import type { RemoteWorkspaceDisplay, SidebarLang } from '../client-data/remote-workspace-sidebar.ts'
 import {
@@ -54,6 +63,7 @@ import {
   detectPwaInstallPlatform,
   isPwaInstallGuideEligible,
   isPwaGatewayContext,
+  isViaGatewayContext,
   isStandaloneDisplayMode,
   readPwaInstallSnooze,
   shouldOfferCopyLink,
@@ -126,7 +136,6 @@ export const NOTIFICATION_CLICK_EVENT = 'dsh-pwa:notification-click'
 
 let pendingNotificationSession: string | null = null
 let mountedMobileHomes = 0
-let authLostObserved = false
 
 export function setPendingNotificationSession(sessionId: string | null): void {
   pendingNotificationSession = typeof sessionId === 'string' && sessionId.trim() !== ''
@@ -169,16 +178,6 @@ function matchLiveMobileShell(): boolean | undefined {
   }
 }
 
-function isPwaAuthLost(): boolean {
-  if (authLostObserved) return true
-  try {
-    if (typeof window === 'undefined') return false
-    return (window as { __DSH_PWA__?: { authLost?: unknown } }).__DSH_PWA__?.authLost === true
-  } catch {
-    return false
-  }
-}
-
 /**
  * Peer cold start can deliver the local workspace baseline before the remote
  * workspace upsert arrives. A pinned remote id missing from a loaded catalog
@@ -195,15 +194,17 @@ const EMPTY_CONNECTION_HOOK: UseConnectionState =
   <S,>(sel: (state: ConnectionStateLike | undefined) => S) => sel(undefined)
 
 const NOOP_REMOTE_STATUS_SUBSCRIBE = (): (() => void) => () => {}
-const NOOP_REMOTE_STATUS_VIEW = (): RemoteStatusView | undefined => undefined
+const EMPTY_REMOTE_STATUS_SNAPSHOT: RemoteStatusSnapshot = Object.freeze({ ready: false, view: undefined })
+const NOOP_REMOTE_STATUS_SNAPSHOT = (): RemoteStatusSnapshot => EMPTY_REMOTE_STATUS_SNAPSHOT
 
 /**
  * Subscribe to the shared remote-status store only while the catalog
- * actually contains a `zr~` workspace. A local-only host (including one
- * whose cached selection still names a remote workspace) never calls
- * `getRemoteStatusStore()`, so it never opens a remote-status request.
+ * actually contains a `zr~` workspace or the filter sheet is open. A
+ * local-only host (including one whose cached selection still names a remote
+ * workspace) never calls `getRemoteStatusStore()`, so it never opens a
+ * remote-status request.
  */
-function useRemoteWorkspaceStatusView(enabled: boolean): RemoteStatusView | undefined {
+function useRemoteWorkspaceStatusSnapshot(enabled: boolean): RemoteStatusSnapshot {
   const store = useMemo(
     () => (enabled ? getRemoteStatusStore() : undefined),
     [enabled],
@@ -212,8 +213,8 @@ function useRemoteWorkspaceStatusView(enabled: boolean): RemoteStatusView | unde
     () => (store === undefined ? NOOP_REMOTE_STATUS_SUBSCRIBE : store.subscribe),
     [store],
   )
-  const getSnapshot = useMemo<() => RemoteStatusView | undefined>(
-    () => (store === undefined ? NOOP_REMOTE_STATUS_VIEW : () => store.getSnapshot().view),
+  const getSnapshot = useMemo<() => RemoteStatusSnapshot>(
+    () => (store === undefined ? NOOP_REMOTE_STATUS_SNAPSHOT : () => store.getSnapshot()),
     [store],
   )
   return useSyncExternalStore(subscribe, getSnapshot)
@@ -250,38 +251,73 @@ function MobileWorkspaceSheetRows({
   selected,
   firstSection = false,
   onSelect,
+  onManage,
+  canManageRow,
+  manageLabelFor,
+  manageTitle,
+  manageTitleFor,
 }: {
   groups: MobileWorkspaceGroups<WorkspaceId>
   selected?: WorkspaceId | 'all'
   firstSection?: boolean
   onSelect: (row: MobileWorkspaceRow<WorkspaceId>) => void
+  onManage?: (row: MobileWorkspaceRow<WorkspaceId>) => void
+  canManageRow?: (row: MobileWorkspaceRow<WorkspaceId>) => boolean
+  manageLabelFor?: (name: string) => string
+  manageTitle?: string
+  manageTitleFor?: (row: MobileWorkspaceRow<WorkspaceId>) => string
 }) {
-  const remoteButtons = groups.remote.map((row) => (
-    <button
-      key={row.workspaceId}
-      type="button"
-      data-mobile-nav="home-sheet-item"
-      data-zr-ws-state={row.display.state}
-      data-selected={selected === row.workspaceId ? '' : undefined}
-      aria-current={selected === row.workspaceId ? 'true' : undefined}
-      onClick={() => onSelect(row)}
-    >
-      <span data-mobile-nav="ws-item-name">{row.display.workspaceName}</span>
-      <RemoteWorkspaceMeta display={row.display} />
-    </button>
-  ))
-  const localButtons = groups.local.map((row) => (
-    <button
-      key={row.workspaceId}
-      type="button"
-      data-mobile-nav="home-sheet-item"
-      data-selected={selected === row.workspaceId ? '' : undefined}
-      aria-current={selected === row.workspaceId ? 'true' : undefined}
-      onClick={() => onSelect(row)}
-    >
-      {row.title}
-    </button>
-  ))
+  const renderRow = (row: MobileWorkspaceRow<WorkspaceId>) => {
+    const selectButton = row.kind === 'remote' ? (
+      <button
+        key={onManage ? undefined : row.workspaceId}
+        type="button"
+        data-mobile-nav="home-sheet-item"
+        data-zr-ws-state={row.display.state}
+        data-selected={selected === row.workspaceId ? '' : undefined}
+        aria-current={selected === row.workspaceId ? 'true' : undefined}
+        onClick={() => onSelect(row)}
+      >
+        <span data-mobile-nav="ws-item-name">{row.display.workspaceName}</span>
+        <RemoteWorkspaceMeta display={row.display} />
+      </button>
+    ) : (
+      <button
+        key={onManage ? undefined : row.workspaceId}
+        type="button"
+        data-mobile-nav="home-sheet-item"
+        data-selected={selected === row.workspaceId ? '' : undefined}
+        aria-current={selected === row.workspaceId ? 'true' : undefined}
+        onClick={() => onSelect(row)}
+      >
+        {row.title}
+      </button>
+    )
+    if (onManage === undefined || (canManageRow !== undefined && !canManageRow(row))) {
+      return selectButton
+    }
+    const rowName = row.kind === 'remote' ? (row.display.workspaceName || row.title) : row.title
+    const ariaLabel = manageLabelFor !== undefined ? manageLabelFor(rowName) : rowName
+    const title = manageTitleFor !== undefined ? manageTitleFor(row) : manageTitle
+    return (
+      <div key={row.workspaceId} data-mobile-nav="home-sheet-row">
+        {selectButton}
+        <button
+          type="button"
+          data-mobile-nav="ws-row-manage"
+          aria-label={ariaLabel}
+          title={title}
+          onClick={() => onManage(row)}
+        >
+          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M13.5 3.5a2.1 2.1 0 0 1 3 3L7 16l-4 1 1-4 9.5-9.5Z" />
+          </svg>
+        </button>
+      </div>
+    )
+  }
+  const remoteButtons = groups.remote.map(renderRow)
+  const localButtons = groups.local.map(renderRow)
   return (
     <>
       {groups.remoteHeader !== undefined ? (
@@ -586,6 +622,7 @@ export function MobileHome({
   const [installGuideOpen, setInstallGuideOpen] = useState(false)
   const [linkCopied, setLinkCopied] = useState(false)
   const [hideInactiveRemote, setHideInactiveRemote] = useState(true)
+  const [pinnedWsVersion, setPinnedWsVersion] = useState(0)
   const [standalonePwa, setStandalonePwa] = useState(() =>
     isStandaloneDisplayMode(
       typeof window !== 'undefined' ? (window as DshPwaRuntime) : undefined,
@@ -747,8 +784,46 @@ export function MobileHome({
     && (!pinnedIsRemote || (pinned !== null && remoteGraceExpiredFor === pinned))
   const awaitingRemoteWorkspace = pinnedIsRemote && selectedWorkspaceMissing && !missingSavedWorkspace
   const selected: WorkspaceId | 'all' = missingSavedWorkspace ? 'all' : (pinned ?? 'all')
+  const viaGatewayContext = isViaGatewayContext(
+    typeof window !== 'undefined' ? (window as DshPwaRuntime) : undefined,
+    typeof document !== 'undefined' ? document : undefined,
+  )
   const needsRemoteWorkspaceStatus = shouldSubscribeRemoteWorkspaceStatus(workspaces.items)
-  const remoteStatusView = useRemoteWorkspaceStatusView(phone && needsRemoteWorkspaceStatus)
+  const remoteStatusSnap = useRemoteWorkspaceStatusSnapshot(phone && (needsRemoteWorkspaceStatus || sheet === 'filter'))
+  const remoteStatusView = remoteStatusSnap.view
+  const [filterStatusFresh, setFilterStatusFresh] = useState(false)
+  const filterRefreshSeqRef = useRef(0)
+  const filterBaselineRef = useRef<{ active: boolean; view: RemoteStatusView | undefined } | null>(null)
+  const filterGatewayActive = phone && viaGatewayContext && sheet === 'filter'
+  if (filterGatewayActive) {
+    if (filterBaselineRef.current === null || !filterBaselineRef.current.active) {
+      filterBaselineRef.current = {
+        active: true,
+        view: remoteStatusSnap.view,
+      }
+    }
+  } else {
+    filterBaselineRef.current = null
+  }
+  const filterOpenedView = filterBaselineRef.current?.view
+  useEffect(() => {
+    const seq = ++filterRefreshSeqRef.current
+    if (!filterGatewayActive) {
+      setFilterStatusFresh(false)
+      return
+    }
+    setFilterStatusFresh(false)
+    void getRemoteStatusStore().refresh().then(
+      (ok) => {
+        if (seq !== filterRefreshSeqRef.current) return
+        setFilterStatusFresh(ok)
+      },
+      () => {
+        if (seq !== filterRefreshSeqRef.current) return
+        setFilterStatusFresh(false)
+      },
+    )
+  }, [filterGatewayActive])
 
   useEffect(() => {
     if (!phone) {
@@ -776,14 +851,17 @@ export function MobileHome({
     }
   }, [phone, selectedWorkspace, missingSavedWorkspace, actions])
 
+  useEffect(() => subscribePinnedVisibleRemoteWorkspaces(() => setPinnedWsVersion((v) => v + 1)), [])
+
   const hiddenFilterWorkspaceIds = useMemo(() => {
     if (!hideInactiveRemote) return new Set<string>()
     return hiddenRemoteWorkspaceIds(workspaces.items, {
       archivedIds: workspaces.archivedSessionIds,
       sessionsById: sessions.byId,
       currentSessionId: current,
+      pinnedWorkspaceIds: getPinnedVisibleRemoteWorkspaces(),
     })
-  }, [hideInactiveRemote, workspaces.items, workspaces.archivedSessionIds, sessions.byId, current])
+  }, [hideInactiveRemote, workspaces.items, workspaces.archivedSessionIds, sessions.byId, current, pinnedWsVersion])
 
   const filterWorkspaces = useMemo(
     () => workspaces.items.filter((item) => !hiddenFilterWorkspaceIds.has(item.workspaceId) || selected === item.workspaceId),
@@ -936,15 +1014,16 @@ export function MobileHome({
       if (!phone || !isPhoneViewport() || isPwaAuthLost()) return
       setSheet(null)
       actions.show('session')
-      if (!hasLayer(SESSION_LAYER)) {
-        pushLayer({ id: SESSION_LAYER, close: () => actions.show('home') })
-      }
+      enterBaseLayer({ id: SESSION_LAYER, close: () => actions.show('home') })
     }
     const pendingSessionId = isPhoneViewport() && !isPwaAuthLost() ? consumePendingNotificationSession() : null
     if (pendingSessionId !== null) showSessionView()
     const onGoHome = (): void => {
       if (hasLayer(SESSION_LAYER)) popLayer(SESSION_LAYER)
-      else actions.show('home')
+      else {
+        popLayer(SESSION_LAYER)
+        actions.show('home')
+      }
     }
     const onNotificationClick = (event: Event): void => {
       if (!phone || !isPhoneViewport() || isPwaAuthLost()) return
@@ -955,18 +1034,19 @@ export function MobileHome({
       showSessionView()
     }
     window.addEventListener(GO_HOME_EVENT, onGoHome)
+    window.addEventListener(OPEN_SESSION_VIEW_EVENT, showSessionView)
     window.addEventListener(NOTIFICATION_CLICK_EVENT, onNotificationClick)
     const releaseMounted = markMobileHomeMounted()
     return () => {
       releaseMounted()
       window.removeEventListener(GO_HOME_EVENT, onGoHome)
+      window.removeEventListener(OPEN_SESSION_VIEW_EVENT, showSessionView)
       window.removeEventListener(NOTIFICATION_CLICK_EVENT, onNotificationClick)
     }
   }, [actions, phone])
 
   useEffect(() => {
     const onAuthLost = (): void => {
-      authLostObserved = true
       markPwaAuthLost()
       consumePendingNotificationSession()
     }
@@ -1153,10 +1233,30 @@ export function MobileHome({
     now: Date.now(),
     manualOpen: installGuideOpen,
   })
-  const dismissPwaInstall = (): void => {
+  const closePwaInstallState = useCallback((): void => {
     setInstallGuideOpen(false)
     setInstallSnoozedUntil(writePwaInstallSnooze(Date.now(), typeof localStorage !== 'undefined' ? localStorage : null))
-  }
+  }, [])
+  const dismissPwaInstall = useCallback((): void => {
+    if (hasLayer(PWA_INSTALL_LAYER)) {
+      popLayer(PWA_INSTALL_LAYER)
+      return
+    }
+    closePwaInstallState()
+  }, [closePwaInstallState])
+  useEffect(() => {
+    if (showPwaInstallGuide && !hasLayer(SESSION_LAYER) && !isPwaAuthLost()) {
+      pushLayer({
+        id: PWA_INSTALL_LAYER,
+        close: closePwaInstallState,
+        isBusy: () => document.querySelector('[data-mobile-nav="pwa-install-sheet"]')?.getAttribute('aria-busy') === 'true',
+      })
+      return
+    }
+    if (view === 'home' && hasLayer(PWA_INSTALL_LAYER) && !hasLayer(SESSION_LAYER)) {
+      popLayer(PWA_INSTALL_LAYER)
+    }
+  }, [showPwaInstallGuide, view, closePwaInstallState])
 
   useFocusTrap(homeSheetRef, {
     active: phone && sheet !== null,
@@ -1212,6 +1312,21 @@ export function MobileHome({
   const newSessionGroups = sheet === 'new-session'
     ? buildMobileWorkspaceGroups({ items: workspaces.items, statusView: remoteStatusView, lang })
     : undefined
+  const effectiveFilterFresh = !viaGatewayContext
+    || (remoteStatusSnap.stale !== true && (
+      filterStatusFresh
+      || (remoteStatusSnap.ready && remoteStatusSnap.view !== undefined && remoteStatusSnap.view !== filterOpenedView)
+    ))
+  const gatewayAllowsManage = !viaGatewayContext || (effectiveFilterFresh && remoteStatusView?.workspaceManage === true)
+  const canManageLocal = gatewayAllowsManage
+  const manageableRemoteServers = gatewayAllowsManage ? listManageableRemoteServers(remoteStatusView) : []
+  const canCreateWorkspace = canManageLocal || manageableRemoteServers.length > 0
+  const canManageRow = (row: MobileWorkspaceRow<WorkspaceId>): boolean => {
+    if (row.kind === 'local') return canManageLocal
+    return gatewayAllowsManage
+      && row.display.serverId !== undefined
+      && canManageRemoteServer(remoteStatusView, row.display.serverId)
+  }
 
   const installPlatform = showPwaInstallGuide
     ? detectPwaInstallPlatform(
@@ -1382,6 +1497,7 @@ export function MobileHome({
 
       <MobileHomeChips
         t={t}
+        active={view === 'home'}
         sessionId={current}
         downloadSessionLog={(id) => downloadSessionLog(id as SessionId)}
         onOpenPanel={enter}
@@ -1469,7 +1585,33 @@ export function MobileHome({
           >
             {sheet === 'filter' && (
               <>
-                <div data-mobile-nav="home-sheet-title">{t('switchWorkspace')}</div>
+                <div data-mobile-nav="home-sheet-head">
+                  <div data-mobile-nav="home-sheet-title">{t('switchWorkspace')}</div>
+                  {canCreateWorkspace && (
+                    <button
+                      type="button"
+                      data-mobile-nav="ws-create-btn"
+                      onClick={() => {
+                        setSheet(null)
+                        if (canManageLocal && manageableRemoteServers.length > 0) {
+                          dispatchOpenWorkspaceManage({ mode: 'create', allowLocal: true })
+                        } else if (canManageLocal) {
+                          dispatchOpenWorkspaceManage({ mode: 'create', target: 'local' })
+                        } else {
+                          const first = manageableRemoteServers[0]
+                          dispatchOpenWorkspaceManage({
+                            mode: 'create',
+                            target: 'remote',
+                            ...(first !== undefined ? { serverId: first.serverId } : {}),
+                          })
+                        }
+                      }}
+                    >
+                      <IconPlusOutlineRegular size={14} />
+                      <span>{t('wsManage.newWorkspaceShort')}</span>
+                    </button>
+                  )}
+                </div>
                 <button
                   type="button"
                   data-mobile-nav="home-sheet-item"
@@ -1490,6 +1632,21 @@ export function MobileHome({
                       writeSavedWorkspaceTitle(row.title)
                       actions.filter(row.workspaceId)
                       setSheet(null)
+                    }}
+                    canManageRow={canManageRow}
+                    manageLabelFor={(name) => t('wsManage.manageWorkspaceAria', { name })}
+                    manageTitleFor={(row) => t(row.kind === 'local' ? 'wsManage.localEditTitle' : 'wsManage.editTitle')}
+                    onManage={(row) => {
+                      if (!canManageRow(row)) return
+                      setSheet(null)
+                      dispatchOpenWorkspaceManage({
+                        mode: 'edit',
+                        target: row.kind,
+                        workspaceId: row.workspaceId,
+                        ...(row.kind === 'remote' && row.display.serverId !== undefined
+                          ? { serverId: row.display.serverId }
+                          : {}),
+                      })
                     }}
                   />
                 )}

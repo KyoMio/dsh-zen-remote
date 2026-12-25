@@ -8,12 +8,14 @@ import {
   type SessionPanelSectionId,
 } from './compat/host-contracts.ts'
 import { createSessionPanelBridge, type SessionPanelBridge } from './effects/session-panel-bridge.ts'
+import { mutationTouchesSelector, subscribeBodyMutations } from './effects/dom-observer-bus.ts'
 import { useEffect, useRef, useState } from 'react'
 import type { ReactElement } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { IconChevronLeftOutlineRegular, IconInfoOutlineRegular, IconPanelLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SessionId, UseJobs } from './compat/types.ts'
 import { NS } from './locales.ts'
+import { createFrameScheduler } from './frame-scheduler.ts'
 import { GO_HOME_EVENT, SESSION_INFO_EVENT } from './nav-store.ts'
 import { BETTER_TOGGLE, betterSidebarOpen, officialSidebarOpen, readSidebarTarget, toggleSidebarTarget } from './sidebar-panels.ts'
 import type { SidebarTarget } from './sidebar-panels.ts'
@@ -100,15 +102,15 @@ function useSessionPanelExpanded(): boolean | null {
       read()
     }
     bind()
-    if (typeof MutationObserver !== 'function' || document.body === undefined || document.body === null) {
-      return () => {
-        attributeObserver?.disconnect()
-      }
-    }
-    const bodyObserver = new MutationObserver(bind)
-    bodyObserver.observe(document.body, { childList: true, subtree: true })
+    const unsubscribe = subscribeBodyMutations({
+      childList: true,
+      filter: (records) =>
+        (toggle !== null && toggle.isConnected === false)
+        || mutationTouchesSelector(records, SESSION_PANEL_TOGGLE, { checkAncestors: true }),
+      onMutation: bind,
+    })
     return () => {
-      bodyObserver.disconnect()
+      unsubscribe()
       attributeObserver?.disconnect()
     }
   }, [])
@@ -179,19 +181,34 @@ export function readViewTabs(): ViewTabInfo[] {
   }))
 }
 
+function sameViewTabs(a: readonly ViewTabInfo[], b: readonly ViewTabInfo[]): boolean {
+  return (
+    a.length === b.length &&
+    a.every((tab, index) => {
+      const other = b[index]
+      return other !== undefined && tab.label === other.label && tab.active === other.active && tab.el === other.el
+    })
+  )
+}
+
 export function useViewTabs(): ViewTabInfo[] {
   const [tabs, setTabs] = useState<ViewTabInfo[]>(() => [])
   useEffect(() => {
-    const sync = (): void => setTabs(readViewTabs())
+    const sync = (): void => {
+      const next = readViewTabs()
+      setTabs((prev) => (sameViewTabs(prev, next) ? prev : next))
+    }
     sync()
-    const observer = new MutationObserver(sync)
-    observer.observe(document.body, {
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['aria-selected'],
+    return subscribeBodyMutations({
       childList: true,
+      attributes: ['aria-selected'],
+      filter: (records) =>
+        records.some((record) =>
+          record.type === 'attributes'
+          || mutationTouchesSelector([record], `${VIEW_TABLIST_SELECTOR}, [role="tab"]`, { checkAncestors: true }),
+        ),
+      onMutation: sync,
     })
-    return () => observer.disconnect()
   }, [])
   return tabs
 }
@@ -258,6 +275,8 @@ export function MobileHeaderActions({
     openInfoCard()
   }
 
+  const hasViewRow = tabs.length > 1 && active !== undefined
+
   return (
     <>
       <button
@@ -269,41 +288,45 @@ export function MobileHeaderActions({
       >
         <IconChevronLeftOutlineRegular size={20} />
       </button>
-      {tabs.length > 1 && active !== undefined && (
-        <button
-          type="button"
-          data-mobile-nav="header-viewrow"
-          aria-label={`${active.label} - ${t('switchView')}`}
-          onClick={() => tabs.find((tab) => !tab.active)?.el.click()}
-        >
-          <span data-mobile-nav="header-viewrow-label">{active.label}</span>
-          <span data-mobile-nav="header-viewrow-dots" aria-hidden="true">
-            {tabs.map((tab, index) => (
-              <i key={index} data-active={tab.active ? '' : undefined} />
-            ))}
-          </span>
-        </button>
-      )}
-      {hasActivity && (
-        <div data-mobile-nav="header-activity">
-          <ActivityPill
-            kind="subagent"
-            count={subagents.length}
-            state={subagentState}
-            label={t('infoSubagents', { count: subagents.length })}
-            expanded={panelExpanded}
-            onActivate={() => activatePill('subagent')}
-            Icon={IconSubagentGlyph}
-          />
-          <ActivityPill
-            kind="job"
-            count={jobs.length}
-            state={jobState}
-            label={t('infoJobs', { count: jobs.length })}
-            expanded={panelExpanded}
-            onActivate={() => activatePill('job')}
-            Icon={IconTaskGlyph}
-          />
+      {(hasViewRow || hasActivity) && (
+        <div data-mobile-nav="header-subrow">
+          {tabs.length > 1 && active !== undefined && (
+            <button
+              type="button"
+              data-mobile-nav="header-viewrow"
+              aria-label={`${active.label} - ${t('switchView')}`}
+              onClick={() => tabs.find((tab) => !tab.active)?.el.click()}
+            >
+              <span data-mobile-nav="header-viewrow-label">{active.label}</span>
+              <span data-mobile-nav="header-viewrow-dots" aria-hidden="true">
+                {tabs.map((tab, index) => (
+                  <i key={index} data-active={tab.active ? '' : undefined} />
+                ))}
+              </span>
+            </button>
+          )}
+          {hasActivity && (
+            <div data-mobile-nav="header-activity">
+              <ActivityPill
+                kind="subagent"
+                count={subagents.length}
+                state={subagentState}
+                label={t('infoSubagents', { count: subagents.length })}
+                expanded={panelExpanded}
+                onActivate={() => activatePill('subagent')}
+                Icon={IconSubagentGlyph}
+              />
+              <ActivityPill
+                kind="job"
+                count={jobs.length}
+                state={jobState}
+                label={t('infoJobs', { count: jobs.length })}
+                expanded={panelExpanded}
+                onActivate={() => activatePill('job')}
+                Icon={IconTaskGlyph}
+              />
+            </div>
+          )}
         </div>
       )}
     </>
@@ -343,10 +366,11 @@ function useSidebarTarget(): SidebarTarget {
   const [target, setTarget] = useState<SidebarTarget>(readSidebarTarget)
   useEffect(() => {
     const check = (): void => setTarget(readSidebarTarget())
-    const observer = new MutationObserver(check)
-    observer.observe(document.body, { childList: true, subtree: true })
     check()
-    return () => observer.disconnect()
+    return subscribeBodyMutations({
+      childList: true,
+      onMutation: check,
+    })
   }, [])
   return target
 }
@@ -438,30 +462,13 @@ export function MobileHeaderUtilities({ t }: MobileHeaderUtilitiesProps) {
     if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return
     const narrow = window.matchMedia('(max-width: 1023px)')
     let observer: MutationObserver | null = null
-    let rafId: number | null = null
     const sync = (): void => {
       setInfoOpen(document.querySelector('[data-mobile-nav="info-sheet"]') !== null)
       setSidebarOpen(
         sidebar === 'official' ? officialSidebarOpen() : sidebar === 'better' ? betterSidebarOpen() : false,
       )
     }
-    const cancelScheduled = (): void => {
-      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(rafId)
-      }
-      rafId = null
-    }
-    const scheduleSync = (): void => {
-      if (typeof requestAnimationFrame !== 'function') {
-        sync()
-        return
-      }
-      if (rafId !== null) return
-      rafId = requestAnimationFrame(() => {
-        rafId = null
-        sync()
-      })
-    }
+    const { schedule: scheduleSync, cancel: cancelScheduled } = createFrameScheduler(sync)
     const disconnect = (): void => {
       observer?.disconnect()
       observer = null

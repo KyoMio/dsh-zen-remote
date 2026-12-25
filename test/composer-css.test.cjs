@@ -9,6 +9,7 @@ const ROOT = '[data-slot="conversation.composer.bar"] > [class$="_root"]'
 const TRAILING = ':is([class$="_trailing"], [class*="_trailing "])'
 const STD = `${ROW} > ${TRAILING} > [class$="_standardControls"]`
 const MODEL = `${STD} > [data-slot="conversation.input.model"] > *:not([data-mobile-nav])`
+const MODEL_TRIGGER = ':is([class$="_trigger"], [class*="_trigger "])'
 const ESC = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 let sheet
@@ -22,18 +23,19 @@ const getCss = async () => {
 test('composer dock lines: every full-width entry claims order 1..4 and gates flex-wrap', async () => {
   const composer = await getCss()
   const FULL_WIDTH = [
-    ['data-testid="todo-panel"', 1],
-    ['data-goal-bar', 2],
-    ['data-queue-dock', 3],
-    ['data-mobile-nav="attach-chips"', 4],
+    ['[data-testid="todo-panel"]', 1],
+    ['[data-goal-bar]', 2],
+    ['.timeline-dock', 2],
+    ['[data-queue-dock]', 3],
+    ['[data-mobile-nav="attach-chips"]', 4],
   ]
 
   for (const [marker, order] of FULL_WIDTH) {
-    const legacySel = `[data-slot="conversation.input.dock"] > [${marker}]`
-    const itemSel = `[data-slot="conversation.input.dock"] > [data-slot-item] > [${marker}]`
+    const legacySel = `[data-slot="conversation.input.dock"] > ${marker}`
+    const itemSel = `[data-slot="conversation.input.dock"] > [data-slot-item] > ${marker}`
     const head = `${legacySel},\n  ${itemSel} {`
     const at = composer.indexOf(head)
-    assert.ok(at !== -1, `the dual-gen dock rule for [${marker}] must exist`)
+    assert.ok(at !== -1, `the dual-gen dock rule for ${marker} must exist`)
     const body = composer.slice(at + head.length)
     const decls = strip(body.slice(0, body.indexOf('\n  }')))
     assert.match(decls, /flex: 1 0 100% !important;/)
@@ -49,8 +51,19 @@ test('composer dock lines: every full-width entry claims order 1..4 and gates fl
   const gate = /\[data-slot="conversation\.input\.dock"\]:has\(([^)]*)\) \{\s*flex-wrap: wrap/.exec(composer)
   assert.ok(gate, 'the wrap gate must exist')
   for (const [marker] of FULL_WIDTH) {
-    assert.ok(gate[1].includes(marker), `wrap gate missing [${marker}]`)
+    assert.ok(gate[1].includes(marker), `wrap gate missing ${marker}`)
   }
+
+  assert.match(
+    strip(composer),
+    /\[data-slot="conversation\.input\.dock"\] > \.timeline-dock,\s*\[data-slot="conversation\.input\.dock"\] > \[data-slot-item\] > \.timeline-dock \{[^}]*min-height: 0 !important;[^}]*max-height: none !important;[^}]*overflow: visible !important;/,
+    '.timeline-dock must opt out of the 26px pill cage without clipping its 36px bar',
+  )
+  assert.match(
+    strip(composer),
+    /\[data-slot="conversation\.input\.dock"\] \.timeline-dock-bar \{[^}]*width: 100% !important;[^}]*max-width: none !important;/,
+    '.timeline-dock-bar must span the full mobile dock width',
+  )
 })
 
 test('composer row gap: model seat drops margin-right:auto, trailing/ring owns the gap, ContextMeter lifts to dock', async () => {
@@ -93,7 +106,9 @@ test('composer row shrink: modes does not shrink, model seat matches any plugin 
   assert.match(composer, /\[data-slot="conversation\.input\.model"\] > \*/)
   assert.doesNotMatch(composer, /\[data-slot="conversation\.input\.model"\] > \[class\$="_root"\]/)
   assert.match(composer, new RegExp(`${ESC(MODEL)} > button \\{[^}]*text-overflow: ellipsis !important;`))
-  assert.match(composer, new RegExp(`${ESC(MODEL)} > \\[class\\$="_trigger"\\],\\s*${ESC(MODEL)} > button \\{`))
+  assert.match(composer, new RegExp(`${ESC(MODEL)} > ${ESC(MODEL_TRIGGER)},\\s*${ESC(MODEL)} > button \\{`))
+  assert.match(composer, new RegExp(`${ESC(MODEL)} > ${ESC(MODEL_TRIGGER)} > \\[class\\$="_triggerLabel"\\] \\{[^}]*text-overflow: ellipsis !important;[^}]*white-space: nowrap !important;`))
+  assert.match(composer, new RegExp(`${ESC(MODEL)} > ${ESC(MODEL_TRIGGER)} > :is\\(\\[class\\$="_triggerEffort"\\], \\[class\\$="_triggerCaption"\\]\\) \\{[^}]*flex: none !important;[^}]*white-space: nowrap !important;`))
   assert.match(section, /flex-wrap: nowrap !important;/)
 })
 

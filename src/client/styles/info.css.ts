@@ -160,8 +160,9 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
   }
   [data-mobile-nav="info-badge"],
   [data-mobile-nav="info-badge-cwd"] {
-    display: inline-flex;
-    align-items: center;
+    display: block;
+    box-sizing: border-box;
+    min-width: 0;
     max-width: 100%;
     padding: 4px 10px;
     border-radius: 999px;
@@ -180,7 +181,7 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
   /* --- six-cell stats grid --- */
   [data-mobile-nav="info-stats"] {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 8px;
     margin-bottom: 12px;
   }
@@ -189,6 +190,7 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     flex-direction: column;
     align-items: center;
     gap: 2px;
+    min-width: 0;
     min-height: 48px;
     padding: 8px 4px;
     border-radius: 12px;
@@ -196,21 +198,27 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     text-align: center;
   }
   [data-mobile-nav="info-stat-value"] {
+    max-width: 100%;
     color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
     font-size: 17px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
     line-height: 1.2;
+    overflow-wrap: anywhere;
   }
   [data-mobile-nav="info-stat-label"] {
+    max-width: 100%;
     color: var(--dsw-alias-label-tertiary, var(--zr-label-tertiary, #595f6b));
     font-size: 11px;
     line-height: 1.3;
+    overflow-wrap: anywhere;
   }
   [data-mobile-nav="info-stat-sub"] {
+    max-width: 100%;
     color: var(--dsw-alias-label-tertiary, var(--zr-label-tertiary, #595f6b));
     font-size: 10px;
     line-height: 1.2;
+    overflow-wrap: anywhere;
   }
 
   /* --- T67: the remote-access row (label + live description + switch) --- */
@@ -309,7 +317,7 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
   /* --- action row: export / rename / fork / archive --- */
   [data-mobile-nav="info-actions"] {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
   }
   [data-mobile-nav="info-action"] {
@@ -317,17 +325,26 @@ export const INFO_CSS = `/* ---------- session-info sheet (< 768px) ---------- *
     align-items: center;
     justify-content: center;
     gap: 6px;
+    min-width: 0;
     min-height: 48px;
-    padding: 0 10px;
+    padding: 6px 10px;
     border: 1px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, .12));
     border-radius: 12px;
     background: transparent;
     color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
     font-family: inherit;
     font-size: 13px;
+    text-align: center;
+    overflow-wrap: anywhere;
     cursor: pointer;
     touch-action: manipulation;
     -webkit-tap-highlight-color: transparent;
+  }
+  [data-mobile-nav="info-action"] svg {
+    flex-shrink: 0;
+  }
+  [data-mobile-nav="info-action"] span {
+    min-width: 0;
   }
   [data-mobile-nav="info-action"]:active:not(:disabled) {
     background: var(--dsw-alias-interactive-bg-hover, var(--zr-surface-bg, #f5f6f8));

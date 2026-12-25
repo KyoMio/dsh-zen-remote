@@ -4,6 +4,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { Readable, Transform } from 'node:stream'
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
@@ -14,6 +15,12 @@ import { createDeferredRewindTracker, type DeferredRewindTracker } from './share
 import { ensureServerIdMigrated, readStateFile, STATE_FILE_NAME, writeStateFile } from './state-store.js'
 import { decideHttpRoute, decideInvoke, decideStream, decideUploadQuery, parseEventResultBody } from './relay-access.js'
 import { isEndpointMissingError } from './catalog-compat.js'
+import {
+  isEventId,
+  isForwardableCancel,
+  isForwardableWaterfall,
+  parseForwardableSessionEmit,
+} from './shared/events-forward-guard.js'
 import {
   createForgeStatesState,
   createWorkspaceFollowState,
@@ -45,6 +52,8 @@ import { IF_VERSION_HEADER } from './preview-cache.js'
 import { MAX_INVOKE_BODY_BYTES, MAX_UPLOAD_BYTES } from './upload-limits.js'
 import type { NormalizedAdapter, AdapterVerdict } from './plugin-adapter-core.js'
 import { matchAdapterRoute, adapterTailShapeViolation, locateAdapterIds, adapterOwnsRegistryEntry, AdapterMultiValueQueryError } from './plugin-adapter-core.js'
+import { createRelayWorkspaceHandler } from './relay-workspace.js'
+import type { RemoteFsLimiter } from './remote-fs.js'
 import { isPlainObject } from './plain-object.js'
 
 /**
@@ -209,6 +218,20 @@ export interface RelayHandlerOptions {
    * select this host's remote execution environments (`environmentOption/*`).
    * Defaults to `false` (off). */
   getAllowRemoteEnvironments?: () => boolean
+  /** Live volatile toggle authorizing paired remote clients to browse
+   * directories and manage workspaces. Defaults to `false` when omitted. */
+  getAllowRemoteWorkspaceManage?: () => boolean
+  /** Live volatile optional directory allowlist for remote workspace browsing
+   * and management. Empty means full account-readable filesystem. */
+  getRemoteWorkspaceRoots?: () => readonly string[]
+  /** Live probe reporting whether this Host exposes workspace create, rename,
+   * delete, and updateEnvironment RPCs. */
+  hasWorkspaceManageSupport?: () => boolean
+  /** Shared concurrency limiter guarding Host filesystem operations. */
+  fsLimiter?: RemoteFsLimiter
+  /** Authoritative Host session activity probe (e.g. Cordis `workspace/session-activity`
+   * waterfall) consulted before deleting a workspace. */
+  checkSessionActivity?: (sessionId: string, signal: AbortSignal) => Promise<readonly unknown[]>
   /** The host's `/api` shared-fetch dispatcher (T41b), probed lazily per
    * request: `undefined` — no connection service, or no shared handler —
    * answers 501 `unsupported` instead of touching the network. The wiring
@@ -333,6 +356,20 @@ export function loadServerId(home: string): string {
  * from here (compositions without that package installed — tests, Electron —
  * report `'unknown'`). Never throws.
  */
+/**
+ * Return the OS home directory with symlinks and Windows 8.3 short names
+ * resolved (matching `fs.promises.realpath`) so `~/` abbreviation matches
+ * realpathed paths.
+ */
+export function canonicalHome(): string {
+  const home = homedir()
+  try {
+    return realpathSync.native(home)
+  } catch {
+    return home
+  }
+}
+
 export function resolveDshVersion(): string {
   const fromEnv = process.env.DSH_CLIENT_VERSION
   if (typeof fromEnv === 'string' && fromEnv !== '') return fromEnv
@@ -751,99 +788,6 @@ function pumpUploadBody(
   }
 }
 
-function isEventId(value: unknown): value is string {
-  return typeof value === 'string' && value !== ''
-}
-
-interface ForwardableWaterfallFrame extends Record<string, unknown> {
-  type: 'waterfall'
-  event: string
-  eventId: string
-  agentId: string
-  request: Record<string, unknown>
-}
-
-interface ForwardableCancelFrame extends Record<string, unknown> {
-  type: 'cancel'
-  eventId: string
-}
-
-interface ForwardableSessionEmit {
-  sessionId: string
-  buildFrame: () => { type: 'emit'; event: string; args: unknown[] }
-}
-
-function parseForwardableSessionEmit(frame: Record<string, unknown>): ForwardableSessionEmit | null {
-  if (
-    Reflect.ownKeys(frame).length !== 3 ||
-    !['type', 'event', 'args'].every((key) => Object.hasOwn(frame, key)) ||
-    !Array.isArray(frame.args)
-  ) {
-    return null
-  }
-  const event = frame.event
-  const args = frame.args
-  if (event === 'goal/activation-changed') {
-    if (args.length !== 1 || !isPlainObject(args[0])) return null
-    const payload = args[0]
-    const sessionId = payload.sessionId
-    if (!isEventId(sessionId)) return null
-    const keys = Reflect.ownKeys(payload)
-    const hasGoal = Object.hasOwn(payload, 'goal')
-    if (keys.length !== (hasGoal ? 2 : 1)) return null
-    if (hasGoal && !isPlainObject(payload.goal)) return null
-    const goal = hasGoal ? { ...(payload.goal as Record<string, unknown>) } : undefined
-    return {
-      sessionId,
-      buildFrame: () => ({
-        type: 'emit',
-        event,
-        args: [hasGoal ? { sessionId, goal } : { sessionId }],
-      }),
-    }
-  }
-  if (args.length !== 2 || !isEventId(args[0])) return null
-  const sessionId = args[0]
-  const value = args[1]
-  const valid =
-    event === 'api-session/status'
-      ? typeof value === 'boolean'
-      : event === 'api-session/activity'
-        ? typeof value === 'number' && Number.isFinite(value)
-        : event === 'api-session/error'
-          ? typeof value === 'string'
-          : event === 'agent-preset/selected'
-            ? isEventId(value)
-            : false
-  if (!valid || typeof event !== 'string') return null
-  return {
-    sessionId,
-    buildFrame: () => ({ type: 'emit', event, args: [sessionId, value] }),
-  }
-}
-
-function isForwardableWaterfall(frame: Record<string, unknown>): frame is ForwardableWaterfallFrame {
-  return (
-    Reflect.ownKeys(frame).length === 5 &&
-    ['type', 'event', 'eventId', 'agentId', 'request'].every((key) => Object.hasOwn(frame, key)) &&
-    isEventId(frame.event) &&
-    isEventId(frame.eventId) &&
-    isEventId(frame.agentId) &&
-    isPlainObject(frame.request) &&
-    !Object.hasOwn(frame.request, 'agent') &&
-    !Object.hasOwn(frame.request, 'signal')
-  )
-}
-
-function isForwardableCancel(frame: Record<string, unknown>): frame is ForwardableCancelFrame {
-  return (
-    Reflect.ownKeys(frame).length === 2 &&
-    Object.hasOwn(frame, 'type') &&
-    Object.hasOwn(frame, 'eventId') &&
-    isEventId(frame.eventId)
-  )
-}
-
 function secretsMatch(provided: string | undefined, secret: string): boolean {
   if (secret === '' || provided === undefined) return false
   const left = Buffer.from(provided, 'utf8')
@@ -967,6 +911,34 @@ function errorEnvelopeOf(error: unknown): { ok: false; error: Record<string, unk
   const inner: Record<string, unknown> = message === undefined ? { code } : { code, message }
   if (details !== undefined) inner.details = details
   return { ok: false, error: inner }
+}
+
+const FORGE_TO_WORKTREE_UI_METHODS: ReadonlySet<string> = new Set([
+  'worktreeCleanup',
+  'worktreeBases',
+  'cancelWorktree',
+  'stopCreation',
+  'retryWorktree',
+  'continueInProject',
+])
+
+function isArgumentsInvalidError(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false
+  const code = (error as { code?: unknown }).code
+  return code === 'gateway/arguments-invalid' || code === 'arguments-invalid'
+}
+
+function remapWorktreeErrorToForge(error: unknown): unknown {
+  if (error === null || typeof error !== 'object') return error
+  const code = (error as { code?: unknown }).code
+  if (typeof code !== 'string' || !code.startsWith('worktreeUi/')) return error
+  const mapped = new Error(error instanceof Error ? error.message : String(error)) as Error & {
+    code: string
+    details?: unknown
+  }
+  mapped.code = `forgePanel/${code.slice('worktreeUi/'.length)}`
+  if ('details' in error) mapped.details = (error as { details?: unknown }).details
+  return mapped
 }
 
 function errorOf(error: unknown): { code: string; message?: string; details?: Record<string, unknown> } {
@@ -1262,6 +1234,37 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
     return null
   }
 
+  const acquiresInvokeSlot = (device: string): (() => void) | null => {
+    if ((invokesByDevice.get(device) ?? 0) >= MAX_INVOKES_PER_DEVICE) return null
+    invokesByDevice.set(device, (invokesByDevice.get(device) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const remaining = (invokesByDevice.get(device) ?? 1) - 1
+      if (remaining <= 0) invokesByDevice.delete(device)
+      else invokesByDevice.set(device, remaining)
+    }
+  }
+
+  const handleRelayWorkspace = createRelayWorkspaceHandler({
+    prefix: RELAY_PREFIX,
+    gateway,
+    store,
+    getPeer: options.getPeer,
+    getPolicy: () => ({
+      allow: options.getAllowRemoteWorkspaceManage?.() === true,
+      allowedRoots: options.getRemoteWorkspaceRoots?.() ?? [],
+      platform: process.platform,
+      homeDir: canonicalHome(),
+    }),
+    fsLimiter: options.fsLimiter,
+    checkSessionActivity: options.checkSessionActivity,
+    readBody: readBodyOrRespond,
+    sendJson: responseJson,
+    acquireInvokeSlot: acquiresInvokeSlot,
+  })
+
   const handle: RelayHandler = async function handleRelay(req, res) {
     if (
       !secretsMatch(headerValue(req, 'x-zen-remote-secret'), secret) ||
@@ -1306,6 +1309,14 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       } catch {
         plugins = {}
       }
+      const allowWorkspaceManage = options.getAllowRemoteWorkspaceManage?.() === true
+      const capabilities = ['models/catalog']
+      if (allowWorkspaceManage) {
+        capabilities.push('directory-picker/browse')
+        if (options.hasWorkspaceManageSupport?.() === true) {
+          capabilities.push('workspace/manage')
+        }
+      }
       responseJson(res, 200, {
         ok: true,
         relayProtocol: RELAY_PROTOCOL,
@@ -1316,7 +1327,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         plugins,
         // Advertise supported relay capabilities so upgraded clients can target
         // `models/catalog` directly while older relays stay on `session/modelCatalog`.
-        capabilities: ['models/catalog'],
+        capabilities,
+        ...(allowWorkspaceManage ? { hostPlatform: process.platform, hostHome: canonicalHome() } : {}),
         ...(deviceNameHeaderOf(req) !== undefined ? { deviceName: deviceNameHeaderOf(req) } : {}),
       })
       return
@@ -1523,9 +1535,10 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           responseJson(res, 403, { ok: false, error: { code: 'not-shared' } })
           return
         }
-        // Dual-endpoint translation between `models/catalog` and
-        // `session/modelCatalog`: retry with the sibling endpoint only on
-        // missing-endpoint codes so business and permission errors pass through.
+        // Dual-endpoint translation between `models/catalog` ↔ `session/modelCatalog`
+        // and `session/events` ↔ `session/page` (0.4.0 removed `session/page`):
+        // retry with the sibling endpoint only on missing-endpoint codes so
+        // business and permission errors pass through.
         let value: unknown
         if ((namespace === 'models' && method === 'catalog') || (namespace === 'session' && method === 'modelCatalog')) {
           const alt = namespace === 'models' ? { namespace: 'session', method: 'modelCatalog' } : { namespace: 'models', method: 'catalog' }
@@ -1534,6 +1547,52 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
           } catch (error) {
             if (!isEndpointMissingError(error)) throw error
             value = await gateway.invoke(withPeer({ ...alt, args, signal: hangUp.signal }, options.getPeer))
+          }
+        } else if (namespace === 'session' && (method === 'events' || method === 'page')) {
+          const alt = method === 'events' ? { namespace: 'session', method: 'page' } : { namespace: 'session', method: 'events' }
+          try {
+            value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+          } catch (error) {
+            if (!isEndpointMissingError(error)) throw error
+            value = await gateway.invoke(withPeer({ ...alt, args, signal: hangUp.signal }, options.getPeer))
+          }
+        } else if (namespace === 'forgePanel' && method === 'requestWorktree') {
+          const hasExplicitWorktreeArgs =
+            isPlainObject(args) &&
+            (Object.prototype.hasOwnProperty.call(args, 'from') ||
+              Object.prototype.hasOwnProperty.call(args, 'name'))
+          if (hasExplicitWorktreeArgs) {
+            try {
+              value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+            } catch (error) {
+              if (!isArgumentsInvalidError(error) && !isEndpointMissingError(error)) throw error
+              try {
+                value = await gateway.invoke(withPeer({ namespace: 'worktreeUi', method: 'requestWorktree', args, signal: hangUp.signal }, options.getPeer))
+              } catch (fallbackError) {
+                throw isEndpointMissingError(fallbackError) ? error : remapWorktreeErrorToForge(fallbackError)
+              }
+            }
+          } else {
+            // Try explicit null defaults first so 0.3 SRC hosts never receive
+            // undefined args; only fall back on strict schema rejection.
+            const expandedArgs = { ...(isPlainObject(args) ? args : {}), from: null, name: null }
+            try {
+              value = await gateway.invoke(withPeer({ namespace, method, args: expandedArgs, signal: hangUp.signal }, options.getPeer))
+            } catch (error) {
+              if (!isArgumentsInvalidError(error)) throw error
+              value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+            }
+          }
+        } else if (namespace === 'forgePanel' && FORGE_TO_WORKTREE_UI_METHODS.has(method)) {
+          try {
+            value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+          } catch (error) {
+            if (!isEndpointMissingError(error)) throw error
+            try {
+              value = await gateway.invoke(withPeer({ namespace: 'worktreeUi', method, args, signal: hangUp.signal }, options.getPeer))
+            } catch (fallbackError) {
+              throw isEndpointMissingError(fallbackError) ? error : remapWorktreeErrorToForge(fallbackError)
+            }
           }
         } else if (namespace === 'rewind' && method === 'rewind') {
           if (options.hasRewind?.() === false) {
@@ -2663,9 +2722,17 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             if (typeof result.asOfSeq !== 'number' || !Number.isSafeInteger(result.asOfSeq) || result.asOfSeq < 0) return
             const values = isPlainObject(result.values) ? result.values : {}
             const seq = result.asOfSeq
-            for (const key of Object.keys(values)) {
-              void writeLine({ type: 'frame', frame: controlProjectionFrame(sessionId, key, values[key], seq) })
-            }
+            const keys = Object.keys(values)
+            if (keys.length === 0) return
+            void writeLine({
+              type: 'frame',
+              frame: {
+                type: 'projection',
+                sessionId,
+                seq,
+                changes: keys.map((key) => ({ key, val: values[key] })),
+              },
+            })
           }
           unsubscribe = store.subscribe((event) => {
             if (event.type !== 'shared' || finished || clientGone) return
@@ -2923,6 +2990,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
       }
       return
     }
+
+    if (await handleRelayWorkspace(req, res, pathname)) return
 
     responseJson(res, 404, { ok: false, error: { code: 'not-found' } })
   }

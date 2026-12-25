@@ -548,6 +548,8 @@ test('a fully populated Config row resolves with EVERY source = row (T17)', asyn
     hideInactiveRemoteWorkspaces: false,
     hostedAutoApproveSameAccount: false,
     allowRemoteEnvironments: true,
+    allowRemoteWorkspaceManage: false,
+    remoteWorkspaceRoots: ['/work'],
     telemetryEnabled: false,
     serverUrl: 'https://gw.example', deviceToken: 'tok',
     turnFoldDesktop: true, keyboardLiftRatio: 0.5, keyboardLiftMaxPx: 300, keyboardSafetyPadPx: 10, maxUploadBytes: 1024,
@@ -671,6 +673,116 @@ test('allowRemoteEnvironments: default false, volatile, not a restart field', as
   assert.equal(resolveConfig({ allowRemoteEnvironments: 'bad' }, {}, {}).values.allowRemoteEnvironments, false)
   assert.ok(!RESTART_FIELDS.includes('allowRemoteEnvironments'))
   assert.equal(Config.dict.allowRemoteEnvironments.meta?.volatile, true)
+})
+
+test('allowRemoteWorkspaceManage: default true, volatile, not a restart field (U10)', async () => {
+  const { resolveConfig, DEFAULTS, Config } = await load()
+  const { RESTART_FIELDS } = await import(RESTART_FIELDS_URL)
+  assert.equal(DEFAULTS.allowRemoteWorkspaceManage, true)
+  assert.equal(resolveConfig({}, {}, {}).values.allowRemoteWorkspaceManage, true)
+  assert.equal(resolveConfig({}, {}, {}).sources.allowRemoteWorkspaceManage, 'default')
+  assert.equal(resolveConfig({ allowRemoteWorkspaceManage: false }, {}, {}).values.allowRemoteWorkspaceManage, false)
+  assert.equal(resolveConfig({ allowRemoteWorkspaceManage: false }, {}, {}).sources.allowRemoteWorkspaceManage, 'row')
+  assert.equal(resolveConfig({}, { allowRemoteWorkspaceManage: false }, {}).values.allowRemoteWorkspaceManage, false)
+  assert.equal(resolveConfig({}, { allowRemoteWorkspaceManage: 0 }, {}).values.allowRemoteWorkspaceManage, false)
+  assert.equal(resolveConfig({ allowRemoteWorkspaceManage: 'bad' }, { allowRemoteWorkspaceManage: false }, {}).values.allowRemoteWorkspaceManage, false)
+  assert.equal(resolveConfig({ allowRemoteWorkspaceManage: 'bad' }, {}, {}).values.allowRemoteWorkspaceManage, true)
+  assert.ok(!RESTART_FIELDS.includes('allowRemoteWorkspaceManage'))
+  assert.equal(Config.dict.allowRemoteWorkspaceManage.meta?.volatile, true)
+})
+
+test('remoteWorkspaceRoots: default [], parses arrays and env/string lists without splitting Windows colons, volatile, not a restart field (U10)', async () => {
+  const { resolveConfig, DEFAULTS, Config } = await load()
+  const { RESTART_FIELDS } = await import(RESTART_FIELDS_URL)
+  assert.deepEqual(DEFAULTS.remoteWorkspaceRoots, [])
+  assert.deepEqual(resolveConfig({}, {}, {}).values.remoteWorkspaceRoots, [])
+  assert.equal(resolveConfig({}, {}, {}).sources.remoteWorkspaceRoots, 'default')
+
+  const fromRow = resolveConfig({ remoteWorkspaceRoots: [' /work ', '', '  ', '/repos'] }, {}, {})
+  assert.deepEqual(fromRow.values.remoteWorkspaceRoots, ['/work', '/repos'])
+  assert.equal(fromRow.sources.remoteWorkspaceRoots, 'row')
+
+  const explicitEmpty = resolveConfig({ remoteWorkspaceRoots: [] }, { remoteWorkspaceRoots: ['/file-root'] }, {})
+  assert.deepEqual(explicitEmpty.values.remoteWorkspaceRoots, [])
+  assert.equal(explicitEmpty.sources.remoteWorkspaceRoots, 'row')
+
+  const fromEnvWin = resolveConfig(
+    { remoteWorkspaceRoots: ['/row-root'] },
+    { remoteWorkspaceRoots: ['/file-root'] },
+    { LAN_GATE_REMOTE_WORKSPACE_ROOTS: 'C:\\work; D:\\repos, E:\\code\nF:\\apps' },
+  )
+  assert.deepEqual(fromEnvWin.values.remoteWorkspaceRoots, ['C:\\work', 'D:\\repos', 'E:\\code', 'F:\\apps'])
+  assert.equal(fromEnvWin.sources.remoteWorkspaceRoots, 'env')
+
+  const fromFile = resolveConfig({}, { remoteWorkspaceRoots: 'C:\\a;D:\\b' }, {})
+  assert.deepEqual(fromFile.values.remoteWorkspaceRoots, ['C:\\a', 'D:\\b'])
+  assert.equal(fromFile.sources.remoteWorkspaceRoots, 'file')
+
+  const blankEnvDoesNotWiden = resolveConfig({ remoteWorkspaceRoots: ['/safe'] }, {}, { LAN_GATE_REMOTE_WORKSPACE_ROOTS: '   ' })
+  assert.deepEqual(blankEnvDoesNotWiden.values.remoteWorkspaceRoots, ['/safe'])
+  assert.equal(blankEnvDoesNotWiden.sources.remoteWorkspaceRoots, 'row')
+
+  for (const bad of [42, true, null, ['/a', 1], ['   '], ['relative'], ['./foo'], ['~/foo'], ['/a\0b'], ['\\\\server'], ['\\\\.\\pipe\\x'], ['//./pipe/x'], ['//?/C:/foo'], ['//server'], ['/a', 'relative']]) {
+    const rescued = resolveConfig({ remoteWorkspaceRoots: bad }, { remoteWorkspaceRoots: ['/fallback'] }, {})
+    assert.deepEqual(rescued.values.remoteWorkspaceRoots, ['/fallback'], `invalid row ${JSON.stringify(bad)} must stay transparent`)
+    assert.equal(rescued.sources.remoteWorkspaceRoots, 'file')
+  }
+
+  for (const badSlashPath of ['//./pipe/x', '//?/C:/foo', '//server']) {
+    const envToRow = resolveConfig(
+      { remoteWorkspaceRoots: ['/row-root'] },
+      { remoteWorkspaceRoots: ['/file-root'] },
+      { LAN_GATE_REMOTE_WORKSPACE_ROOTS: badSlashPath },
+    )
+    assert.deepEqual(envToRow.values.remoteWorkspaceRoots, ['/row-root'], `${badSlashPath} env falls back to row`)
+    assert.equal(envToRow.sources.remoteWorkspaceRoots, 'row')
+
+    const rowToFile = resolveConfig(
+      { remoteWorkspaceRoots: [badSlashPath] },
+      { remoteWorkspaceRoots: ['/file-root'] },
+      {},
+    )
+    assert.deepEqual(rowToFile.values.remoteWorkspaceRoots, ['/file-root'], `${badSlashPath} row falls back to file`)
+    assert.equal(rowToFile.sources.remoteWorkspaceRoots, 'file')
+
+    const fileToDefaultArray = resolveConfig({}, { remoteWorkspaceRoots: [badSlashPath] }, {})
+    assert.deepEqual(fileToDefaultArray.values.remoteWorkspaceRoots, [], `${badSlashPath} file array falls back to default`)
+    assert.equal(fileToDefaultArray.sources.remoteWorkspaceRoots, 'default')
+
+    const fileToDefaultString = resolveConfig({}, { remoteWorkspaceRoots: badSlashPath }, {})
+    assert.deepEqual(fileToDefaultString.values.remoteWorkspaceRoots, [], `${badSlashPath} file string falls back to default`)
+    assert.equal(fileToDefaultString.sources.remoteWorkspaceRoots, 'default')
+  }
+
+  const validUncAndPosix = resolveConfig({ remoteWorkspaceRoots: ['//server/share/dir', '/a/b'] }, {}, {})
+  assert.deepEqual(validUncAndPosix.values.remoteWorkspaceRoots, ['//server/share/dir', '/a/b'])
+  assert.equal(validUncAndPosix.sources.remoteWorkspaceRoots, 'row')
+
+  for (const badEnv of ['relative', './foo', '~/foo', '\\\\server', '\\\\.\\pipe\\x', '//./pipe/x', '//?/C:/foo', '//server', '/a,relative', '/a\0b']) {
+    const rescuedEnv = resolveConfig(
+      { remoteWorkspaceRoots: ['/a'] },
+      { remoteWorkspaceRoots: ['/fallback'] },
+      { LAN_GATE_REMOTE_WORKSPACE_ROOTS: badEnv },
+    )
+    assert.deepEqual(rescuedEnv.values.remoteWorkspaceRoots, ['/a'], `invalid env ${JSON.stringify(badEnv)} must fall back to row`)
+    assert.equal(rescuedEnv.sources.remoteWorkspaceRoots, 'row')
+  }
+
+  const nonexistentFq = resolveConfig(
+    { remoteWorkspaceRoots: ['/a'] },
+    {},
+    { LAN_GATE_REMOTE_WORKSPACE_ROOTS: '/nonexistent/workspace-root' },
+  )
+  assert.deepEqual(nonexistentFq.values.remoteWorkspaceRoots, ['/nonexistent/workspace-root'])
+  assert.equal(nonexistentFq.sources.remoteWorkspaceRoots, 'env')
+  const { resolveAllowedRoots, RemoteFsError } = await import(pathToFileURL(path.join(__dirname, '..', 'lib', 'remote-fs.js')).href)
+  await assert.rejects(
+    () => resolveAllowedRoots(nonexistentFq.values.remoteWorkspaceRoots, { platform: 'posix' }),
+    (err) => err instanceof RemoteFsError && err.code === 'directory-picker/unavailable',
+  )
+
+  assert.ok(!RESTART_FIELDS.includes('remoteWorkspaceRoots'))
+  assert.equal(Config.dict.remoteWorkspaceRoots.meta?.volatile, true)
 })
 
 test('telemetryEnabled: default true, volatile, not a restart field, env only hard-disables and never overrides opt-out', async () => {

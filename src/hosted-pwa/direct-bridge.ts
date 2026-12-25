@@ -1,7 +1,9 @@
 import { randomBytes } from 'node:crypto'
 import http from 'node:http'
 import type net from 'node:net'
+import { ChunkedByteQueue } from '../chunked-byte-queue.js'
 import { safeNetworkInterfaces } from '../network-interfaces.js'
+import { readNextRfc6455Frame } from '../rfc6455-frame-parser.js'
 import { normalizeIceServerList, normalizeStunServerList, parseIceUrl, type HostedIceServer } from './guidance.js'
 
 export interface NdcDataChannel {
@@ -23,6 +25,7 @@ export interface NdcPeerConnection {
   onLocalCandidate(cb: (candidate: string, mid: string) => void): void
   onGatheringStateChange(cb: (state: string) => void): void
   onStateChange(cb: (state: string) => void): void
+  onIceStateChange?(cb: (state: string) => void): void
   onDataChannel(cb: (dc: NdcDataChannel) => void): void
   setRemoteDescription(sdp: string, type: string): void
   addRemoteCandidate(candidate: string, mid: string): void
@@ -137,12 +140,19 @@ export interface HostedDirectBridgeStats {
   signalSucceeded: number
   signalFailures: Record<string, number>
   gatherTimeouts: number
+  handshakeTimeouts: number
+  disconnectGraceTimeouts: number
+  lastGatherTurnConfigured: boolean
+  lastGatherHasRelay: boolean
+  unsupportedTurnServersDropped: number
   candidatesByType: HostedDirectCandidateCounts
+  iceFailed: number
   pcFailed: number
   pcClosed: number
   dcErrors: number
   dcClosed: number
   callbackErrors: number
+  remoteCandidateErrors: number
 }
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000
@@ -159,6 +169,15 @@ export const DEFAULT_ICE_ANSWER_TIMEOUT_MS = 3500
 
 const ICE_CANDIDATE_TYPE_RE = /\btyp\s+(host|srflx|prflx|relay)\b/i
 const ICE_MDNS_HOST_RE = /\.local\b/i
+const KNOWN_ICE_STATES: ReadonlySet<string> = new Set([
+  'new',
+  'checking',
+  'connected',
+  'completed',
+  'failed',
+  'disconnected',
+  'closed',
+])
 
 export function classifyIceCandidateType(candidate: string): IceCandidateType | null {
   if (typeof candidate !== 'string' || candidate.length === 0) return null
@@ -174,33 +193,60 @@ export function isRemoteIceCandidateType(type: IceCandidateType | null): boolean
   return type === 'srflx' || type === 'relay' || type === 'prflx'
 }
 
-function formatIceHost(host: string): string {
-  return host.includes(':') ? `[${host}]` : host
+export function hasTurnIceServer(servers: ReadonlyArray<string | NdcIceServerObject>): boolean {
+  return servers.some((entry) => {
+    if (typeof entry === 'string') {
+      const parsed = parseIceUrl(entry)
+      return parsed !== null && parsed.scheme === 'turn' && parsed.transport === 'udp'
+    }
+    return (
+      typeof entry === 'object' &&
+      entry !== null &&
+      typeof entry.hostname === 'string' &&
+      entry.relayType === 'TurnUdp'
+    )
+  })
+}
+
+export interface NdcIceServerDiagnostics {
+  unsupportedTurnDropped: number
 }
 
 /**
- * Convert WebRTC-shaped iceServers into node-datachannel's config shape:
- * STUN stays a URL string, TURN becomes a native object so credentials are
- * never re-encoded into the URL and TLS/TCP/UDP relay type is explicit.
+ * Convert WebRTC-shaped iceServers into node-datachannel's native object
+ * shape: STUN becomes `{ hostname, port }` (with IPv6 brackets stripped by
+ * `parseIceUrl`), unsupported `stuns:` entries are skipped, and only UDP TURN
+ * (`TurnUdp`) is emitted because node-datachannel's libjuice backend silently
+ * drops TCP and TLS TURN transports.
  */
-export function toNdcIceServers(servers: HostedIceServer[]): (string | NdcIceServerObject)[] {
-  const out: (string | NdcIceServerObject)[] = []
+export function toNdcIceServers(
+  servers: HostedIceServer[],
+  diagnostics?: NdcIceServerDiagnostics,
+): NdcIceServerObject[] {
+  const out: NdcIceServerObject[] = []
   for (const server of servers) {
     const urls = Array.isArray(server.urls) ? server.urls : [server.urls]
     for (const raw of urls) {
       const parsed = parseIceUrl(raw)
       if (parsed === null) continue
-      if (parsed.scheme === 'stun' || parsed.scheme === 'stuns') {
-        out.push(`${parsed.scheme}:${formatIceHost(parsed.host)}:${parsed.port}`)
+      if (parsed.scheme === 'stuns') continue
+      if (parsed.scheme === 'stun') {
+        out.push({
+          hostname: parsed.host,
+          port: parsed.port,
+        })
         continue
       }
-      const relayType = parsed.scheme === 'turns' ? 'TurnTls' : parsed.transport === 'tcp' ? 'TurnTcp' : 'TurnUdp'
+      if (parsed.scheme === 'turns' || parsed.transport === 'tcp') {
+        if (diagnostics) diagnostics.unsupportedTurnDropped += 1
+        continue
+      }
       out.push({
         hostname: parsed.host,
         port: parsed.port,
         username: server.username ?? '',
         password: server.credential ?? '',
-        relayType,
+        relayType: 'TurnUdp',
       })
     }
   }
@@ -209,17 +255,27 @@ export function toNdcIceServers(servers: HostedIceServer[]): (string | NdcIceSer
 
 const MAX_LEGACY_CLIENT_STUN_SERVERS = 8
 
-function sanitizeLegacyClientStunServers(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return []
-  const out: string[] = []
+function toNdcStunServers(raw: readonly unknown[], maxServers?: number): NdcIceServerObject[] {
+  const out: NdcIceServerObject[] = []
+  const seen = new Set<string>()
   for (const item of raw) {
-    if (out.length >= MAX_LEGACY_CLIENT_STUN_SERVERS) break
+    if (maxServers !== undefined && out.length >= maxServers) break
     const parsed = parseIceUrl(item)
-    if (parsed === null || (parsed.scheme !== 'stun' && parsed.scheme !== 'stuns')) continue
-    const value = (item as string).trim()
-    if (!out.includes(value)) out.push(value)
+    if (parsed === null || parsed.scheme !== 'stun') continue
+    const key = `${parsed.host.toLowerCase()}:${parsed.port}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({
+      hostname: parsed.host,
+      port: parsed.port,
+    })
   }
   return out
+}
+
+function sanitizeLegacyClientStunServers(raw: unknown): NdcIceServerObject[] {
+  if (!Array.isArray(raw)) return []
+  return toNdcStunServers(raw, MAX_LEGACY_CLIENT_STUN_SERVERS)
 }
 
 /**
@@ -231,11 +287,12 @@ export function resolveHostedIceServers(
   desktopIceRaw: unknown,
   desktopStunRaw: unknown,
   clientStunRaw?: unknown,
-): (string | NdcIceServerObject)[] {
+  diagnostics?: NdcIceServerDiagnostics,
+): NdcIceServerObject[] {
   const desktopIce = normalizeIceServerList(desktopIceRaw)
-  if (desktopIce.length > 0) return toNdcIceServers(desktopIce)
+  if (desktopIce.length > 0) return toNdcIceServers(desktopIce, diagnostics)
   if (Array.isArray(desktopStunRaw) && desktopStunRaw.length > 0) {
-    return normalizeStunServerList(desktopStunRaw)
+    return toNdcStunServers(normalizeStunServerList(desktopStunRaw))
   }
   return sanitizeLegacyClientStunServers(clientStunRaw)
 }
@@ -375,44 +432,6 @@ function encodeWsClientFrame(payload: Buffer, opcode: number): Buffer {
   return out
 }
 
-function parseWsServerFrames(buf: Buffer): { frames: Array<{ fin: boolean; opcode: number; payload: Buffer }>; rest: Buffer } {
-  const frames: Array<{ fin: boolean; opcode: number; payload: Buffer }> = []
-  let pos = 0
-  while (pos + 2 <= buf.length) {
-    const b0 = buf[pos]!
-    const b1 = buf[pos + 1]!
-    const fin = (b0 & 0x80) !== 0
-    const opcode = b0 & 0x0f
-    const masked = (b1 & 0x80) !== 0
-    let len = b1 & 0x7f
-    let off = pos + 2
-    if (len === 126) {
-      if (off + 2 > buf.length) break
-      len = buf.readUInt16BE(off)
-      off += 2
-    } else if (len === 127) {
-      if (off + 8 > buf.length) break
-      len = Number(buf.readBigUInt64BE(off))
-      off += 8
-    }
-    if (masked) {
-      if (off + 4 > buf.length) break
-      off += 4
-    }
-    if (off + len > buf.length) break
-    let payload = buf.subarray(off, off + len)
-    if (masked) {
-      const maskKey = buf.subarray(off - 4, off)
-      const unmasked = Buffer.allocUnsafe(len)
-      for (let i = 0; i < len; i += 1) unmasked[i] = payload[i]! ^ maskKey[i % 4]!
-      payload = unmasked
-    }
-    frames.push({ fin, opcode, payload })
-    pos = off + len
-  }
-  return { frames, rest: buf.subarray(pos) }
-}
-
 interface WsInboundAssembly {
   total: number
   binary: boolean
@@ -434,6 +453,7 @@ interface DirectSession {
   upstreamResponses: Set<http.IncomingMessage>
   pauseTargets: Set<{ pause(): void; resume(): void }>
   outQueue: string[]
+  outQueueHead: number
   drainTimer: ReturnType<typeof setTimeout> | null
   handshakeTimer: ReturnType<typeof setTimeout> | null
   idleTimer: ReturnType<typeof setTimeout> | null
@@ -462,6 +482,11 @@ export class HostedDirectBridge {
   #signalSucceeded = 0
   readonly #signalFailures = new Map<string, number>()
   #gatherTimeouts = 0
+  #handshakeTimeouts = 0
+  #disconnectGraceTimeouts = 0
+  #lastGatherTurnConfigured = false
+  #lastGatherHasRelay = false
+  #unsupportedTurnServersDropped = 0
   readonly #candidatesByType: HostedDirectCandidateCounts = {
     host: 0,
     srflx: 0,
@@ -469,11 +494,13 @@ export class HostedDirectBridge {
     prflx: 0,
     other: 0,
   }
+  #iceFailed = 0
   #pcFailed = 0
   #pcClosed = 0
   #dcErrors = 0
   #dcClosed = 0
   #callbackErrors = 0
+  #remoteCandidateErrors = 0
 
   constructor(private readonly opts: HostedDirectBridgeOptions) {}
 
@@ -497,12 +524,19 @@ export class HostedDirectBridge {
       signalSucceeded: this.#signalSucceeded,
       signalFailures,
       gatherTimeouts: this.#gatherTimeouts,
+      handshakeTimeouts: this.#handshakeTimeouts,
+      disconnectGraceTimeouts: this.#disconnectGraceTimeouts,
+      lastGatherTurnConfigured: this.#lastGatherTurnConfigured,
+      lastGatherHasRelay: this.#lastGatherHasRelay,
+      unsupportedTurnServersDropped: this.#unsupportedTurnServersDropped,
       candidatesByType: { ...this.#candidatesByType },
+      iceFailed: this.#iceFailed,
       pcFailed: this.#pcFailed,
       pcClosed: this.#pcClosed,
       dcErrors: this.#dcErrors,
       dcClosed: this.#dcClosed,
       callbackErrors: this.#callbackErrors,
+      remoteCandidateErrors: this.#remoteCandidateErrors,
     }
   }
 
@@ -530,7 +564,7 @@ export class HostedDirectBridge {
    */
   #emitSessionTelemetry(
     session: DirectSession,
-    errorCode: 'webrtc_ice_failed' | 'webrtc_dc_error',
+    errorCode: 'webrtc_ice_timeout' | 'webrtc_ice_failed' | 'webrtc_dc_error',
   ): void {
     if (session.closed || session.closedCleanly || session.telemetryEmitted) return
     session.telemetryEmitted = true
@@ -603,6 +637,9 @@ export class HostedDirectBridge {
     const timer = setTimeout(() => {
       session.handshakeTimer = null
       if (!session.closed) {
+        this.#handshakeTimeouts += 1
+        this.opts.onLog?.(`handshake timeout session=${session.sessionId.slice(0, 8)}`)
+        this.#emitSessionTelemetry(session, 'webrtc_ice_timeout')
         this.#closeSession(session.sessionId)
       }
     }, this.#handshakeTimeoutMs())
@@ -638,6 +675,9 @@ export class HostedDirectBridge {
     const timer = setTimeout(() => {
       session.disconnectGraceTimer = null
       if (!session.closed) {
+        this.#disconnectGraceTimeouts += 1
+        this.opts.onLog?.(`disconnect grace timeout session=${session.sessionId.slice(0, 8)}`)
+        this.#emitSessionTelemetry(session, 'webrtc_ice_timeout')
         this.#closeSession(session.sessionId)
       }
     }, this.#disconnectGraceMs())
@@ -720,11 +760,24 @@ export class HostedDirectBridge {
     }
 
     const sessionId = randomBytes(12).toString('hex')
+    const iceDiag: NdcIceServerDiagnostics = { unsupportedTurnDropped: 0 }
     const iceServers = resolveHostedIceServers(
       this.opts.getIceServers?.(),
       this.opts.getStunServers?.(),
       input.stunServers,
+      iceDiag,
     )
+    const turnConfigured = hasTurnIceServer(iceServers)
+    if (iceDiag.unsupportedTurnDropped > 0) {
+      this.#unsupportedTurnServersDropped += iceDiag.unsupportedTurnDropped
+      const udpHint = turnConfigured ? '' : ' (add turn:...?transport=udp for desktop relay)'
+      this.opts.onLog?.(
+        `dropped ${iceDiag.unsupportedTurnDropped} unsupported TCP/TLS TURN URL(s) for libjuice${udpHint} session=${sessionId.slice(0, 8)}`,
+      )
+    }
+    let gatherHasRelay = false
+    this.#lastGatherTurnConfigured = turnConfigured
+    this.#lastGatherHasRelay = false
 
     let pc: NdcPeerConnection
     try {
@@ -747,6 +800,7 @@ export class HostedDirectBridge {
       upstreamResponses: new Set(),
       pauseTargets: new Set(),
       outQueue: [],
+      outQueueHead: 0,
       drainTimer: null,
       handshakeTimer: null,
       idleTimer: null,
@@ -875,7 +929,12 @@ export class HostedDirectBridge {
           this.#candidatesByType[candType ?? 'other'] += 1
           if (settled) return
           localCandidates.push({ candidate, mid })
-          if (isRemoteIceCandidateType(candType)) {
+          if (candType === 'relay') {
+            gatherHasRelay = true
+            this.#lastGatherHasRelay = true
+          }
+          const shouldArmSettle = turnConfigured ? candType === 'relay' : isRemoteIceCandidateType(candType)
+          if (shouldArmSettle) {
             armSettleTimer()
           }
           if (completeDrainDeadline !== null) finishWhenReady()
@@ -920,6 +979,21 @@ export class HostedDirectBridge {
       }
     })
 
+    pc.onIceStateChange?.((state) => {
+      try {
+        if (session.closed) return
+        const normalized = typeof state === 'string' ? state.toLowerCase() : ''
+        const safeState = KNOWN_ICE_STATES.has(normalized) ? normalized : 'unknown'
+        this.opts.onLog?.(`ice state ${safeState} session=${sessionId.slice(0, 8)}`)
+        if (safeState === 'failed') {
+          this.#iceFailed += 1
+          this.#emitSessionTelemetry(session, 'webrtc_ice_failed')
+        }
+      } catch {
+        this.#recordCallbackError('onIceStateChange')
+      }
+    })
+
     pc.onDataChannel((dc) => {
       try {
         if (session.closed) {
@@ -932,6 +1006,7 @@ export class HostedDirectBridge {
             session.drainTimer = null
           }
           session.outQueue.length = 0
+          session.outQueueHead = 0
           session.pumping = false
           for (const target of session.pauseTargets) {
             try { target.resume() } catch { /* ignore */ }
@@ -998,17 +1073,23 @@ export class HostedDirectBridge {
 
     try {
       pc.setRemoteDescription(input.offerSdp, input.offerType || 'offer')
-      if (Array.isArray(input.candidates)) {
-        for (const c of input.candidates) {
-          if (c && typeof c.candidate === 'string' && c.candidate.length > 0) {
-            pc.addRemoteCandidate(c.candidate, c.sdpMid || '0')
-          }
-        }
-      }
     } catch {
       this.#recordSignalFailure('invalid-offer', !session.telemetryEmitted && !session.closedCleanly)
       this.#discardUnregisteredSession(session)
       return { ok: false, reason: 'invalid-offer' }
+    }
+
+    if (Array.isArray(input.candidates)) {
+      for (const c of input.candidates) {
+        if (c && typeof c.candidate === 'string' && c.candidate.length > 0) {
+          try {
+            pc.addRemoteCandidate(c.candidate, c.sdpMid || '0')
+          } catch {
+            this.#remoteCandidateErrors += 1
+            this.opts.onLog?.(`remote candidate error session=${sessionId.slice(0, 8)} count=${this.#remoteCandidateErrors}`)
+          }
+        }
+      }
     }
 
     const admission = this.#planAdmission(deviceId, input.sessionId)
@@ -1025,6 +1106,8 @@ export class HostedDirectBridge {
     this.#sessions.set(sessionId, session)
 
     await gatherPromise
+    this.#lastGatherTurnConfigured = turnConfigured
+    this.#lastGatherHasRelay = gatherHasRelay
     if (session.closed) {
       // A terminal PC/DC error already owns this session's single telemetry
       // event, and a clean DC close during gathering is not an unexpected
@@ -1034,13 +1117,13 @@ export class HostedDirectBridge {
     }
     if (gatherTimedOut && !gathered) {
       this.#gatherTimeouts += 1
-      this.opts.onLog?.(`ice gather timeout session=${sessionId.slice(0, 8)} candidates=${localCandidates.length}`)
+      this.opts.onLog?.(`ice gather timeout session=${sessionId.slice(0, 8)} candidates=${localCandidates.length} turn=${turnConfigured} relay=${gatherHasRelay}`)
       if (answerSdp !== null) {
         try { this.opts.onTelemetryError?.({ subsystem: 'hosted_webrtc', errorCode: 'webrtc_ice_timeout' }) } catch {}
       }
     }
     if (answerSdp === null) {
-      this.#recordSignalFailure('answer-timeout')
+      this.#recordSignalFailure('answer-timeout', !session.telemetryEmitted && !session.closedCleanly)
       this.#closeSession(sessionId)
       return { ok: false, reason: 'answer-timeout' }
     }
@@ -1130,6 +1213,7 @@ export class HostedDirectBridge {
     }
     this.#clearDisconnectGraceTimer(s)
     s.outQueue.length = 0
+    s.outQueueHead = 0
     for (const res of [...s.upstreamResponses]) {
       try { res.destroy() } catch { /* ignore */ }
     }
@@ -1156,13 +1240,17 @@ export class HostedDirectBridge {
     try { s.pc.close() } catch { /* ignore */ }
   }
 
+  #outQueueLength(session: DirectSession): number {
+    return session.outQueue.length - session.outQueueHead
+  }
+
   #pumpOutQueue(session: DirectSession): void {
     if (session.pumping || session.closed) return
     const dc = session.dc
     if (!dc || !dc.isOpen()) return
     session.pumping = true
     try {
-      while (session.outQueue.length > 0 && !session.closed) {
+      while (session.outQueueHead < session.outQueue.length && !session.closed) {
         if (!dc.isOpen()) {
           this.#closeSession(session.sessionId)
           return
@@ -1179,7 +1267,9 @@ export class HostedDirectBridge {
           }
           break
         }
-        const head = session.outQueue.shift()!
+        const head = session.outQueue[session.outQueueHead]!
+        session.outQueue[session.outQueueHead] = ''
+        session.outQueueHead += 1
         try {
           dc.sendMessage(head)
         } catch {
@@ -1188,7 +1278,14 @@ export class HostedDirectBridge {
           return
         }
       }
-      if (session.outQueue.length <= 16) {
+      if (session.outQueueHead >= session.outQueue.length) {
+        session.outQueue.length = 0
+        session.outQueueHead = 0
+      } else if (session.outQueueHead >= 256 && session.outQueueHead * 2 >= session.outQueue.length) {
+        session.outQueue = session.outQueue.slice(session.outQueueHead)
+        session.outQueueHead = 0
+      }
+      if (this.#outQueueLength(session) <= 16) {
         for (const target of session.pauseTargets) {
           try { target.resume() } catch { /* ignore */ }
         }
@@ -1207,13 +1304,14 @@ export class HostedDirectBridge {
       this.#closeSession(session.sessionId)
       return false
     }
-    if (session.outQueue.length >= 4096) {
-      this.opts.onLog?.(`datachannel outbound queue full (${session.outQueue.length}), closing session ${session.sessionId}`)
+    const queued = this.#outQueueLength(session)
+    if (queued >= 4096) {
+      this.opts.onLog?.(`datachannel outbound queue full (${queued}), closing session ${session.sessionId}`)
       this.#closeSession(session.sessionId)
       return false
     }
     session.outQueue.push(serialized)
-    if (session.outQueue.length >= 64) {
+    if (this.#outQueueLength(session) >= 64) {
       for (const target of session.pauseTargets) {
         try { target.pause() } catch { /* ignore */ }
       }
@@ -1474,7 +1572,7 @@ export class HostedDirectBridge {
         }
         session.wsSockets.set(id, sock)
         session.pauseTargets.add(sock)
-        let rxBuf: Buffer = Buffer.alloc(0)
+        const rxQueue = new ChunkedByteQueue()
         let fragOpcode: number | null = null
         let fragChunks: Buffer[] = []
         let fragBytes = 0
@@ -1482,6 +1580,10 @@ export class HostedDirectBridge {
         const closeSocket = (code: number, reason: string): void => {
           if (wsClosed) return
           wsClosed = true
+          rxQueue.clear()
+          fragOpcode = null
+          fragChunks = []
+          fragBytes = 0
           session.pauseTargets.delete(sock)
           session.wsSockets.delete(id)
           session.wsInChunks.delete(id)
@@ -1489,11 +1591,17 @@ export class HostedDirectBridge {
           this.#sendJson(session, dc, { t: 'wsClose', id, code, reason })
         }
         const processData = (chunk: Buffer | string): void => {
+          if (wsClosed) return
           const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-          rxBuf = Buffer.concat([rxBuf, b])
-          const parsed = parseWsServerFrames(rxBuf)
-          rxBuf = parsed.rest
-          for (const f of parsed.frames) {
+          rxQueue.push(b)
+          for (;;) {
+            const parsed = readNextRfc6455Frame(rxQueue, { maxPayloadBytes: MAX_WS_OUTBOUND_BYTES })
+            if (parsed.status === 'incomplete') break
+            if (parsed.status === 'oversize') {
+              closeSocket(1009, 'message-too-big')
+              return
+            }
+            const f = parsed.frame
             if (f.opcode === 0x8) {
               closeSocket(1000, '')
               return
@@ -1514,9 +1622,6 @@ export class HostedDirectBridge {
                 fragChunks = [f.payload]
                 fragBytes = f.payload.length
                 if (fragBytes > MAX_WS_OUTBOUND_BYTES) {
-                  fragOpcode = null
-                  fragChunks = []
-                  fragBytes = 0
                   closeSocket(1009, 'message-too-big')
                   return
                 }
@@ -1524,9 +1629,6 @@ export class HostedDirectBridge {
             } else if (f.opcode === 0x0 && fragOpcode !== null) {
               fragBytes += f.payload.length
               if (fragBytes > MAX_WS_OUTBOUND_BYTES) {
-                fragOpcode = null
-                fragChunks = []
-                fragBytes = 0
                 closeSocket(1009, 'message-too-big')
                 return
               }
@@ -1540,6 +1642,7 @@ export class HostedDirectBridge {
                 this.#sendWsFrame(session, dc, id, full, binary)
               }
             }
+            if (wsClosed) return
           }
         }
         this.#sendJson(session, dc, { t: 'wsOpenAck', id })

@@ -4,7 +4,9 @@ import { CLIENT_CONFIG_CHANGED_EVENT, clientConfig } from '../client-config.ts'
 import { probeClientConfigRole } from '../remote-share-register.ts'
 import {
   REMOTE_HIDDEN_WORKSPACE_ATTR,
+  getPinnedVisibleRemoteWorkspaces,
   hiddenRemoteWorkspaceIds,
+  subscribePinnedVisibleRemoteWorkspaces,
   type RemoteSessionVisibilityInfo,
   type RemoteWorkspaceEntry,
 } from '../../client-data/remote-workspace-visibility.ts'
@@ -117,6 +119,7 @@ export function installRemoteWorkspaceVisibility(
         archivedIds: wsSnap.archivedSessionIds,
         sessionsById: sessSnap.byId,
         currentSessionId: currentMainSessionIdOf(ctx),
+        pinnedWorkspaceIds: getPinnedVisibleRemoteWorkspaces(),
       })
 
       for (const row of document.querySelectorAll(WORKSPACE_ROW_SELECTOR)) {
@@ -200,6 +203,7 @@ export function installRemoteWorkspaceVisibility(
     if (typeof uiSession?.current?.subscribe === 'function') {
       offs.push(uiSession.current.subscribe(syncDom))
     }
+    offs.push(subscribePinnedVisibleRemoteWorkspaces(syncDom))
 
     const onConfigChanged = (): void => {
       loadSettings()

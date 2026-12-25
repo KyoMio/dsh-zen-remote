@@ -12,6 +12,7 @@ export interface FormFieldProps {
   label: ReactNode
   labelClassName?: string | undefined
   headClassName?: string | undefined
+  headExtra?: ReactNode
   className?: string | undefined
   style?: CSSProperties | undefined
   hint?: ReactNode
@@ -29,6 +30,7 @@ export function FormField({
   label,
   labelClassName,
   headClassName,
+  headExtra,
   className,
   style,
   hint,
@@ -70,7 +72,10 @@ export function FormField({
   return (
     <div className={className} style={style}>
       {headClassName !== undefined ? (
-        <div className={headClassName}>{labelNode}</div>
+        <div className={headClassName}>
+          {labelNode}
+          {headExtra}
+        </div>
       ) : (
         labelNode
       )}

@@ -283,24 +283,29 @@ test('applyDelta merges contiguous records and updates projections/cursor', () =
   assert.deepEqual(merged.projections, { asOfSeq: 12, values: { title: 'Updated' } })
 })
 
-test('session/page cache ignores throughSeq in key and enforces independent maxPageBytes/maxPages and global budget', () => {
-  const p1 = { items: ['a'.repeat(100)] }
+test('session/page cache includes throughSeq in key and enforces independent maxPageBytes/maxPages and global budget', () => {
+  const p1 = { records: [makeRecord(5)], hasMore: true, cursor: 15 }
+  const p2 = { records: [makeRecord(6)], hasMore: true, cursor: 20 }
   const pSize = estimateValueBytes(p1)
   const cache = createSessionHistoryCache({
     maxPageBytes: Math.floor(pSize * 2.5),
     maxPages: 2,
     maxTotalBytes: Math.floor(pSize * 10),
   })
-  assert.equal(cache.putPage('srv-1', 's-1', { beforeSeq: 50, maxMessages: 20, minMessages: 5, minTurns: 1 }, p1), true)
-  // Lookup with identical window params succeeds (throughSeq not part of key)
-  assert.deepEqual(cache.getPage('srv-1', 's-1', { beforeSeq: 50, maxMessages: 20, minMessages: 5, minTurns: 1 }), p1)
+  assert.equal(cache.putPage('srv-1', 's-1', { beforeSeq: 50, throughSeq: 15, maxMessages: 20, minMessages: 5, minTurns: 1 }, p1), true)
+  // Exact window params including throughSeq hit cache
+  assert.deepEqual(cache.getPage('srv-1', 's-1', { beforeSeq: 50, throughSeq: 15, maxMessages: 20, minMessages: 5, minTurns: 1 }), p1)
+  // Different throughSeq misses cache
+  assert.equal(cache.getPage('srv-1', 's-1', { beforeSeq: 50, throughSeq: 20, maxMessages: 20, minMessages: 5, minTurns: 1 }), undefined)
+  assert.equal(cache.getPage('srv-1', 's-1', { beforeSeq: 50, maxMessages: 20, minMessages: 5, minTurns: 1 }), undefined)
 
-  assert.equal(cache.putPage('srv-1', 's-1', { beforeSeq: 30, maxMessages: 20, minMessages: 5, minTurns: 1 }, p1), true)
+  // Storing a different throughSeq keeps both entries independently within budget
+  assert.equal(cache.putPage('srv-1', 's-1', { beforeSeq: 50, throughSeq: 20, maxMessages: 20, minMessages: 5, minTurns: 1 }, p2), true)
   // Touch first page so second becomes LRU
-  cache.getPage('srv-1', 's-1', { beforeSeq: 50, maxMessages: 20, minMessages: 5, minTurns: 1 })
-  assert.equal(cache.putPage('srv-1', 's-1', { beforeSeq: 10, maxMessages: 20, minMessages: 5, minTurns: 1 }, p1), true)
-  assert.equal(cache.getPage('srv-1', 's-1', { beforeSeq: 30, maxMessages: 20, minMessages: 5, minTurns: 1 }), undefined)
-  assert.deepEqual(cache.getPage('srv-1', 's-1', { beforeSeq: 50, maxMessages: 20, minMessages: 5, minTurns: 1 }), p1)
+  assert.deepEqual(cache.getPage('srv-1', 's-1', { beforeSeq: 50, throughSeq: 15, maxMessages: 20, minMessages: 5, minTurns: 1 }), p1)
+  assert.equal(cache.putPage('srv-1', 's-1', { beforeSeq: 10, throughSeq: 15, maxMessages: 20, minMessages: 5, minTurns: 1 }, p1), true)
+  assert.equal(cache.getPage('srv-1', 's-1', { beforeSeq: 50, throughSeq: 20, maxMessages: 20, minMessages: 5, minTurns: 1 }), undefined)
+  assert.deepEqual(cache.getPage('srv-1', 's-1', { beforeSeq: 50, throughSeq: 15, maxMessages: 20, minMessages: 5, minTurns: 1 }), p1)
   assert.equal(cache.stats().pageCount, 2)
 })
 
@@ -1490,4 +1495,208 @@ test('putPage evicting a server prewarmed snapshot bumps that server reclaim seq
   assert.equal(cache.putPage('srv-1', 'pg-1', { beforeSeq: 10 }, page), true)
   assert.equal(cache.peekSnapshotMeta('srv-1', 's-1'), undefined)
   assert.ok(cache.serverReclaimSeq('srv-1') > seqBefore)
+})
+
+test('appendRecord 600-record steady state across multiple compaction cycles preserves exact window, bytes, and view isolation', () => {
+  const cache = createSessionHistoryCache()
+  const initialRecords = []
+  for (let s = 1; s <= DEFAULT_MAX_RECORDS_PER_SESSION; s += 1) {
+    initialRecords.push(makeRecord(s, s % 25 === 1 ? 'turn/start' : 'message'))
+  }
+  assert.equal(cache.putSnapshot('srv-1', 's-steady', makeSnapshot(DEFAULT_MAX_RECORDS_PER_SESSION, initialRecords), 'visited'), true)
+
+  // Append 2,000 more events (triggers multiple compaction cycles past head >= 600)
+  for (let s = DEFAULT_MAX_RECORDS_PER_SESSION + 1; s <= DEFAULT_MAX_RECORDS_PER_SESSION + 2000; s += 1) {
+    assert.equal(
+      cache.appendRecord('srv-1', 's-steady', makeRecord(s, s % 25 === 1 ? 'turn/start' : 'message')),
+      true,
+    )
+  }
+
+  const finalSeq = DEFAULT_MAX_RECORDS_PER_SESSION + 2000
+  const view = cache.getSnapshot('srv-1', 's-steady')
+  assert.ok(view)
+  assert.equal(view.cursor, finalSeq)
+  assert.equal(view.snapshot.cursor, finalSeq)
+  assert.equal(view.snapshot.hasMore, true)
+  assert.equal(view.truncatedUnsafe, false)
+  assert.ok(view.snapshot.records.length > 0 && view.snapshot.records.length <= DEFAULT_MAX_RECORDS_PER_SESSION)
+  assert.equal(view.snapshot.records[0].event.type, 'turn/start', 'trimmed window must start on turn/start')
+  assert.equal(view.snapshot.records.at(-1).event.seq, finalSeq)
+  // Verify contiguous seqs in retained window
+  const firstSeq = view.snapshot.records[0].event.seq
+  assert.equal(view.snapshot.records.length, finalSeq - firstSeq + 1)
+  for (let i = 0; i < view.snapshot.records.length; i += 1) {
+    assert.equal(view.snapshot.records[i].event.seq, firstSeq + i)
+  }
+
+  // Verify byteLength matches freshly stored equivalent snapshot
+  const refCache = createSessionHistoryCache()
+  assert.equal(refCache.putSnapshot('srv-1', 's-steady', view.snapshot, 'visited'), true)
+  assert.equal(cache.stats().totalBytes, refCache.stats().totalBytes)
+  assert.equal(view.byteLength, refCache.getSnapshot('srv-1', 's-steady').byteLength)
+
+  // Verify snapshotView returns an isolated array copy
+  view.snapshot.records.push(makeRecord(999999))
+  assert.equal(cache.getSnapshot('srv-1', 's-steady').snapshot.records.length, finalSeq - firstSeq + 1)
+})
+
+test('appendRecord preserves sourceEventSeqs boundaries and marks truncatedUnsafe across compactions', () => {
+  const cache = createSessionHistoryCache({ maxRecordsPerSession: 4 })
+  // Window [1..4]: seq 3 and seq 4 both depend on seq 1, so no cut in [1..3] is safe
+  assert.equal(
+    cache.putSnapshot(
+      'srv-1',
+      's-unsafe',
+      makeSnapshot(4, [
+        makeRecord(1, 'turn/start'),
+        makeRecord(2, 'message', { sourceEventSeqs: [1, 2] }),
+        makeRecord(3, 'turn/start', { sourceEventSeqs: [1, 3] }),
+        makeRecord(4, 'message', { sourceEventSeqs: [1, 4] }),
+      ]),
+      'visited',
+    ),
+    true,
+  )
+
+  // Appending seq 5 (also referencing seq 1) forces unsafe minDrop cut of 1 record
+  assert.equal(cache.appendRecord('srv-1', 's-unsafe', makeRecord(5, 'message', { sourceEventSeqs: [1, 5] })), true)
+  const snap1 = cache.getSnapshot('srv-1', 's-unsafe')
+  assert.equal(snap1.truncatedUnsafe, true)
+  assert.equal(snap1.snapshot.hasMore, true)
+  assert.deepEqual(snap1.snapshot.records.map((r) => r.event.seq), [2, 3, 4, 5])
+
+  // Continue appending across compaction threshold (head >= 4) with clean turn/start at seq 6
+  assert.equal(cache.appendRecord('srv-1', 's-unsafe', makeRecord(6, 'turn/start')), true)
+  assert.equal(cache.appendRecord('srv-1', 's-unsafe', makeRecord(7, 'message', { sourceEventSeqs: [6, 7] })), true)
+  assert.equal(cache.appendRecord('srv-1', 's-unsafe', makeRecord(8, 'message', { sourceEventSeqs: [6, 8] })), true)
+  assert.equal(cache.appendRecord('srv-1', 's-unsafe', makeRecord(9, 'message', { sourceEventSeqs: [6, 9] })), true)
+  assert.equal(cache.appendRecord('srv-1', 's-unsafe', makeRecord(10, 'turn/start')), true)
+  const snap2 = cache.getSnapshot('srv-1', 's-unsafe')
+  assert.equal(snap2.truncatedUnsafe, true, 'truncatedUnsafe remains sticky once set')
+  assert.deepEqual(snap2.snapshot.records.map((r) => r.event.seq), [10])
+})
+
+test('applyDelta works correctly on entries with non-zero head and preserves atomic rollback', () => {
+  const cache = createSessionHistoryCache({ maxRecordsPerSession: 5 })
+  assert.equal(
+    cache.putSnapshot(
+      'srv-1',
+      's-delta',
+      makeSnapshot(5, [
+        makeRecord(1, 'turn/start'),
+        makeRecord(2, 'message'),
+        makeRecord(3, 'turn/start'),
+        makeRecord(4, 'message'),
+        makeRecord(5, 'message'),
+      ]),
+      'visited',
+    ),
+    true,
+  )
+  // Trigger trim (drops [1, 2], head becomes 2 < maxRecordsPerSession so not yet compacted)
+  assert.equal(cache.appendRecord('srv-1', 's-delta', makeRecord(6, 'message')), true)
+  assert.deepEqual(cache.getSnapshot('srv-1', 's-delta').snapshot.records.map((r) => r.event.seq), [3, 4, 5, 6])
+
+  // Apply delta on non-zero head entry (adds seq 7, 8 -> triggers trim to keep [3..8] trimmed)
+  const merged = cache.applyDelta('srv-1', 's-delta', {
+    baseCursor: 6,
+    cursor: 8,
+    records: [makeRecord(7, 'turn/start'), makeRecord(8, 'message')],
+    hasMore: false,
+  })
+  assert.ok(merged)
+  assert.equal(merged.cursor, 8)
+  assert.equal(merged.hasMore, true)
+  assert.deepEqual(merged.records.map((r) => r.event.seq), [7, 8])
+
+  // Verify firstSeqAfter === 0 still clears hasMore on untrimmed entry
+  assert.equal(
+    cache.putSnapshot('srv-1', 's-zero', makeSnapshot(0, [makeRecord(0, 'turn/start')], { hasMore: true }), 'visited'),
+    true,
+  )
+  const zeroMerged = cache.applyDelta('srv-1', 's-zero', {
+    baseCursor: 0,
+    cursor: 1,
+    records: [makeRecord(1, 'message')],
+    hasMore: true,
+  })
+  assert.ok(zeroMerged)
+  assert.equal(zeroMerged.hasMore, false)
+})
+
+test('appendRecord leaves entry untouched on quota-server and quota-global rejection and evicts on oversized', () => {
+  const baseSnap = (id, text = 'x'.repeat(200)) =>
+    makeSnapshot(
+      3,
+      [
+        makeRecord(1, 'turn/start', { text }),
+        makeRecord(2, 'message', { text }),
+        makeRecord(3, 'message', { text }),
+      ],
+      { id },
+    )
+  const oneSize = estimateValueBytes(baseSnap('s-1'))
+
+  // 1. quota-server rejection when trimming would also be triggered
+  const srvQuotaCache = createSessionHistoryCache({
+    maxRecordsPerSession: 3,
+    maxSnapshotBytes: oneSize * 3,
+    maxBytesPerServer: Math.floor(oneSize * 2.2),
+    maxTotalBytes: oneSize * 10,
+  })
+  assert.equal(srvQuotaCache.putSnapshot('srv-1', 'v-1', baseSnap('v-1'), 'visited'), true)
+  assert.equal(srvQuotaCache.putSnapshot('srv-1', 'p-1', baseSnap('p-1'), 'prewarmed'), true)
+  const p1Before = srvQuotaCache.getSnapshot('srv-1', 'p-1')
+  const statsBefore = srvQuotaCache.stats()
+
+  const srvOutcomes = []
+  const hugeRec = makeRecord(4, 'message', { text: 'y'.repeat(Math.floor(oneSize * 0.5)) })
+  assert.equal(
+    srvQuotaCache.appendRecord('srv-1', 'p-1', hugeRec, { onOutcome: (o) => srvOutcomes.push(o) }),
+    false,
+  )
+  assert.deepEqual(srvOutcomes, ['quota-server'])
+  assert.deepEqual(srvQuotaCache.getSnapshot('srv-1', 'p-1'), p1Before)
+  assert.deepEqual(srvQuotaCache.stats(), statsBefore)
+
+  // 2. quota-global rejection leaves entry completely untouched
+  const globalQuotaCache = createSessionHistoryCache({
+    maxRecordsPerSession: 3,
+    maxSnapshotBytes: oneSize * 3,
+    maxBytesPerServer: oneSize * 4,
+    maxTotalBytes: Math.floor(oneSize * 2.2),
+  })
+  assert.equal(globalQuotaCache.putSnapshot('srv-2', 'v-2', baseSnap('v-2'), 'visited'), true)
+  assert.equal(globalQuotaCache.putSnapshot('srv-1', 'p-2', baseSnap('p-2'), 'prewarmed'), true)
+  const p2Before = globalQuotaCache.getSnapshot('srv-1', 'p-2')
+  const globalStatsBefore = globalQuotaCache.stats()
+
+  const globalOutcomes = []
+  assert.equal(
+    globalQuotaCache.appendRecord('srv-1', 'p-2', hugeRec, { onOutcome: (o) => globalOutcomes.push(o) }),
+    false,
+  )
+  assert.deepEqual(globalOutcomes, ['quota-global'])
+  assert.deepEqual(globalQuotaCache.getSnapshot('srv-1', 'p-2'), p2Before)
+  assert.deepEqual(globalQuotaCache.stats(), globalStatsBefore)
+
+  // 3. oversized rejection removes entry and notifies reclaim
+  const oversizedCache = createSessionHistoryCache({
+    maxRecordsPerSession: 3,
+    maxSnapshotBytes: Math.floor(oneSize * 1.2),
+    maxBytesPerServer: oneSize * 4,
+    maxTotalBytes: oneSize * 10,
+  })
+  assert.equal(oversizedCache.putSnapshot('srv-1', 'o-1', baseSnap('o-1'), 'visited'), true)
+  const oversizedOutcomes = []
+  const reclaimBefore = oversizedCache.reclaimSeq()
+  const giantRec = makeRecord(4, 'message', { text: 'z'.repeat(oneSize) })
+  assert.equal(
+    oversizedCache.appendRecord('srv-1', 'o-1', giantRec, { onOutcome: (o) => oversizedOutcomes.push(o) }),
+    false,
+  )
+  assert.deepEqual(oversizedOutcomes, ['oversized'])
+  assert.equal(oversizedCache.getSnapshot('srv-1', 'o-1'), undefined)
+  assert.ok(oversizedCache.reclaimSeq() > reclaimBefore)
 })

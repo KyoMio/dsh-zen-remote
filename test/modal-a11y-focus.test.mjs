@@ -185,6 +185,26 @@ class FakeDocument {
 
 // ── Lightweight React hook runner for .client-build modules ──
 
+const transpiledFactoryCache = new Map()
+
+function getTranspiledFactory(full) {
+  let factory = transpiledFactoryCache.get(full)
+  if (factory) return factory
+  const tsSrc = readFileSync(full, 'utf8')
+  const { outputText } = ts.transpileModule(tsSrc, {
+    fileName: full,
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.CommonJS,
+      jsx: ts.JsxEmit.ReactJSX,
+      esModuleInterop: true,
+    },
+  })
+  factory = new Function('require', 'module', 'exports', outputText)
+  transpiledFactoryCache.set(full, factory)
+  return factory
+}
+
 function loadClientA11yModules() {
   const hookState = {
     instances: new Map(),
@@ -281,16 +301,7 @@ function loadClientA11yModules() {
     if (moduleCache.has(full)) return moduleCache.get(full).exports
     const mod = { exports: {} }
     moduleCache.set(full, mod)
-    const tsSrc = readFileSync(full, 'utf8')
-    const { outputText } = ts.transpileModule(tsSrc, {
-      fileName: full,
-      compilerOptions: {
-        target: ts.ScriptTarget.ES2022,
-        module: ts.ModuleKind.CommonJS,
-        jsx: ts.JsxEmit.ReactJSX,
-        esModuleInterop: true,
-      },
-    })
+    const fn = getTranspiledFactory(full)
     const localRequire = (spec) => {
       if (spec === 'react') return fakeReact
       if (spec === 'react/jsx-runtime') return fakeJsxRuntime
@@ -303,7 +314,6 @@ function loadClientA11yModules() {
       }
       return require(spec)
     }
-    const fn = new Function('require', 'module', 'exports', outputText)
     fn(localRequire, mod, mod.exports)
     return mod.exports
   }
@@ -1422,6 +1432,83 @@ test('MF-01A: single info layer unwinds with one delayed history.back and preser
   // Returning to phone does not resurrect the dismissed sheet.
   h.setPhone(true)
   assert.equal(h.render(), null)
+})
+
+test('MobileSessionInfo: busy info-sheet sets aria-busy and blocks custom popTopLayer while popstate still pops directly', async (t) => {
+  const h = createMobileInfoHarness(t)
+  const pendingFork = deferred()
+  let sessionClosed = 0
+  h.historyMod.pushLayer({ id: h.historyMod.SESSION_LAYER, close: () => { sessionClosed += 1 } })
+
+  const renderWithFork = () => h.renderInfo('info', { forkSession: () => pendingFork.promise })
+  assert.equal(renderWithFork(), null, 'info sheet starts closed')
+
+  h.emitWindow('dsh-mobile-nav:session-info')
+  let tree = renderWithFork()
+  const findInfoSheet = (node) => collectTreeNodes(node, (n) => n.props?.['data-mobile-nav'] === 'info-sheet')[0] ?? null
+  let infoSheet = findInfoSheet(tree)
+  assert.ok(infoSheet, 'info-sheet renders when opened')
+  assert.equal(infoSheet.props['aria-busy'], undefined, 'idle info-sheet omits aria-busy')
+  assert.equal(h.historyMod.isTopLayerBusy(), false)
+
+  // Trigger an in-flight action on info-sheet (forkSession) to enter busy state.
+  const forkBtn = findInfoAction(tree, 'infoFork')
+  assert.ok(forkBtn, 'expected fork action button')
+  forkBtn.props.onClick()
+  tree = renderWithFork()
+  infoSheet = findInfoSheet(tree)
+  assert.ok(infoSheet)
+  assert.equal(infoSheet.props['aria-busy'], 'true', 'busy info-sheet sets aria-busy="true"')
+  assert.equal(h.historyMod.isTopLayerBusy(), true, 'INFO_LAYER reports busy via busyRef')
+  assert.equal(
+    h.historyMod.popTopLayer({ excludeIds: [h.historyMod.SESSION_LAYER] }),
+    'blocked',
+    'custom edge-swipe dismissal (popTopLayer) is blocked while info-sheet is busy',
+  )
+  assert.equal(h.historyCalls.back, 0, 'blocked popTopLayer does not rewind history')
+  assert.equal(h.historyMod.hasLayer('session-info'), true)
+
+  // Once the action settles with an error, info-sheet returns to idle and popTopLayer succeeds.
+  pendingFork.reject(new Error('fork failed'))
+  await flushMicrotasks()
+  tree = renderWithFork()
+  infoSheet = findInfoSheet(tree)
+  assert.ok(infoSheet, 'info-sheet stays open after failed fork')
+  assert.equal(infoSheet.props['aria-busy'], undefined, 'aria-busy clears when idle')
+  assert.equal(h.historyMod.isTopLayerBusy(), false)
+  assert.equal(
+    h.historyMod.popTopLayer({ excludeIds: [h.historyMod.SESSION_LAYER] }),
+    'popped',
+    'custom dismissal resumes once info-sheet is idle',
+  )
+  assert.equal(h.historyCalls.back, 1)
+  h.flushPopstate()
+  assert.equal(renderWithFork(), null, 'info-sheet closes after popstate')
+  assert.equal(h.historyMod.hasLayer('session-info'), false)
+  assert.equal(h.historyMod.hasLayer(h.historyMod.SESSION_LAYER), true)
+  assert.equal(sessionClosed, 0)
+
+  // Re-open and enter busy state again to verify the browser/system back boundary:
+  // popstate still pops INFO_LAYER directly because browser back cannot be cancelled.
+  const pendingFork2 = deferred()
+  const renderWithFork2 = () => h.renderInfo('info', { forkSession: () => pendingFork2.promise })
+  h.emitWindow('dsh-mobile-nav:session-info')
+  tree = renderWithFork2()
+  const forkBtn2 = findInfoAction(tree, 'infoFork')
+  assert.ok(forkBtn2)
+  forkBtn2.props.onClick()
+  tree = renderWithFork2()
+  assert.equal(findInfoSheet(tree)?.props['aria-busy'], 'true')
+  assert.equal(
+    h.historyMod.popTopLayer({ excludeIds: [h.historyMod.SESSION_LAYER] }),
+    'blocked',
+  )
+
+  h.systemBack()
+  assert.equal(h.historyMod.hasLayer('session-info'), false, 'system back (popstate) pops busy INFO_LAYER directly')
+  assert.equal(renderWithFork2(), null, 'info-sheet closes on system back')
+  assert.equal(h.historyMod.hasLayer(h.historyMod.SESSION_LAYER), true, 'session layer below INFO_LAYER remains intact')
+  assert.equal(sessionClosed, 0)
 })
 
 test('MF-01A: double layer unwinds INFO_LAYER and SHARE_LAYER with one delayed history.go(-2)', (t) => {

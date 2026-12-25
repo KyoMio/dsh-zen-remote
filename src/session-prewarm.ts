@@ -618,7 +618,7 @@ export function createSessionPrewarmScheduler(deps: SessionPrewarmSchedulerDeps)
 
   function noteWorkspaceFrame(serverId: string, frame: unknown): void {
     if (disposed || !isRecord(frame) || typeof serverId !== 'string' || serverId === '') return
-    if (frame.type === 'baseline' && isRecord(frame.value) && Array.isArray(frame.value.items)) {
+    if ((frame.type === 'baseline' || frame.type === 'replace') && isRecord(frame.value) && Array.isArray(frame.value.items)) {
       const state = getOrCreateState(serverId)
       state.workspaceSessions.clear()
       for (const ws of frame.value.items) {

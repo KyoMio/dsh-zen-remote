@@ -16,6 +16,7 @@ const zlib = require('node:zlib')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
+const { waitFor } = require('./helpers/wait.cjs')
 const { createRelayHandler, loadServerId, encodeSessionReferenceUri, decodeSessionReferenceUri } = require('../lib/relay-server.js')
 const { decodeBinaryEnvelope, BINARY_ENVELOPE_ENCODING } = require('../lib/invoke-binary.js')
 const { createShareStore } = require('../lib/share-store.js')
@@ -329,6 +330,349 @@ test('invoke: T52 平移不吞业务错误——端点存在但执行失败原�
     assert.equal(body.error.code, 'models/provider-models-unavailable')
     assert.equal(parts.calls.length, 1, 'no fallback on a business failure')
   } finally { await server.stop() }
+})
+
+test('invoke: session/events ↔ session/page 双向平移——0.3/0.4 跨版本互访并穿透业务错误', async () => {
+  const missing = new Error('no active Remote method exports this endpoint')
+  missing.code = 'gateway/invocation-unavailable'
+
+  // 1. 0.4 client -> old host (only session/page exists): events translates to page
+  {
+    const parts = makeParts('invoke-events-to-page', {
+      invokeImpl: (call) => {
+        if (call.namespace === 'session' && call.method === 'events') throw missing
+        if (call.namespace === 'session' && call.method === 'page') {
+          return {
+            records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1700000000000, data: { text: 'hi' } } }],
+            hasMore: false,
+            cursor: 1,
+          }
+        }
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const args = { request: { address: { kind: 'session', sessionId: 'session-a' }, throughSeq: 1 } }
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'events', args }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, true)
+      assert.equal(body.value.cursor, 1)
+      assert.deepEqual(parts.calls.map((c) => `${c.namespace}/${c.method}`), ['session/events', 'session/page'])
+    } finally { await server.stop() }
+  }
+
+  // 2. 0.3 client -> 0.4 host (only session/events exists): page translates to events
+  {
+    const parts = makeParts('invoke-page-to-events', {
+      invokeImpl: (call) => {
+        if (call.namespace === 'session' && call.method === 'page') throw missing
+        if (call.namespace === 'session' && call.method === 'events') {
+          return {
+            records: [{ type: 'event', event: { type: 'user/message', seq: 2, time: 1700000001000, data: { text: 'next' } } }],
+            hasMore: false,
+            cursor: 2,
+          }
+        }
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const args = { request: { address: { kind: 'session', sessionId: 'session-a' }, throughSeq: 2 } }
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'page', args }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, true)
+      assert.equal(body.value.cursor, 2)
+      assert.deepEqual(parts.calls.map((c) => `${c.namespace}/${c.method}`), ['session/page', 'session/events'])
+    } finally { await server.stop() }
+  }
+
+  // 3. Business error passes through without fallback
+  {
+    const biz = new Error('session not found')
+    biz.code = 'session/not-found'
+    const parts = makeParts('invoke-events-bizerr', {
+      invokeImpl: () => { throw biz },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const args = { request: { address: { kind: 'session', sessionId: 'session-a' } } }
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'session', method: 'events', args }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, false)
+      assert.equal(body.error.code, 'session/not-found')
+      assert.equal(parts.calls.length, 1, 'no fallback on business error')
+    } finally { await server.stop() }
+  }
+})
+
+test('invoke: forgePanel/requestWorktree and removed worktree RPCs translate across 0.3 and 0.4 hosts without dropping params', async () => {
+  const argsInvalid = new Error('arguments do not match descriptor')
+  argsInvalid.code = 'gateway/arguments-invalid'
+  const missing = new Error('no active Remote method exports this endpoint')
+  missing.code = 'gateway/invocation-unavailable'
+
+  // 1. 0.3 client (sessionId, from, name) -> 0.4 host: routes to worktreeUi/requestWorktree with exact args
+  {
+    const parts = makeParts('invoke-wt-03-to-04', {
+      invokeImpl: (call) => {
+        if (call.namespace === 'forgePanel' && call.method === 'requestWorktree') throw argsInvalid
+        if (call.namespace === 'worktreeUi' && call.method === 'requestWorktree') return { ok: true }
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const args = { sessionId: 'session-a', from: 'refs/heads/main', name: 'feat-x' }
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'forgePanel', method: 'requestWorktree', args }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, true)
+      assert.deepEqual(parts.calls.map((c) => [`${c.namespace}/${c.method}`, c.args]), [
+        ['forgePanel/requestWorktree', args],
+        ['worktreeUi/requestWorktree', args],
+      ])
+    } finally { await server.stop() }
+  }
+
+  // 2. 0.3 client (from, name) -> 0.4 host with worktreeUi unavailable: refuses rather than dropping params
+  {
+    const parts = makeParts('invoke-wt-03-to-04-missing', {
+      invokeImpl: (call) => {
+        if (call.namespace === 'forgePanel' && call.method === 'requestWorktree') throw argsInvalid
+        if (call.namespace === 'worktreeUi' && call.method === 'requestWorktree') throw missing
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const args = { sessionId: 'session-a', from: 'refs/heads/main', name: 'feat-x' }
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'forgePanel', method: 'requestWorktree', args }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, false)
+      assert.equal(body.error.code, 'gateway/arguments-invalid')
+      assert.deepEqual(parts.calls.map((c) => `${c.namespace}/${c.method}`), ['forgePanel/requestWorktree', 'worktreeUi/requestWorktree'])
+    } finally { await server.stop() }
+  }
+
+  // 3. 0.3 client (from, name) -> worktreeUi error code remaps to forgePanel/*
+  {
+    const branchExists = new Error('branch already exists')
+    branchExists.code = 'worktreeUi/branch-exists'
+    const parts = makeParts('invoke-wt-err-remap', {
+      invokeImpl: (call) => {
+        if (call.namespace === 'forgePanel' && call.method === 'requestWorktree') throw argsInvalid
+        if (call.namespace === 'worktreeUi' && call.method === 'requestWorktree') throw branchExists
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const args = { sessionId: 'session-a', from: 'refs/heads/main', name: 'feat-dup' }
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'forgePanel', method: 'requestWorktree', args }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, false)
+      assert.equal(body.error.code, 'forgePanel/branch-exists')
+    } finally { await server.stop() }
+  }
+
+  // 4a. 0.4 client ({ sessionId }) -> 0.3 strict host: dual-null succeeds on first call
+  {
+    const parts = makeParts('invoke-wt-04-to-03-strict', {
+      invokeImpl: (call) => {
+        if (call.namespace === 'forgePanel' && call.method === 'requestWorktree') {
+          if (!('from' in call.args) || !('name' in call.args)) throw argsInvalid
+          return { mode: '0.3-strict' }
+        }
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'forgePanel', method: 'requestWorktree', args: { sessionId: 'session-a' } }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, true)
+      assert.equal(parts.calls.length, 1)
+      assert.deepEqual(parts.calls[0].args, { sessionId: 'session-a', from: null, name: null })
+    } finally { await server.stop() }
+  }
+
+  // 4b. 0.4 client ({ sessionId }) -> 0.3 SRC host (omitted args would throw TypeError/internal): dual-null succeeds on first call
+  {
+    const parts = makeParts('invoke-wt-04-to-03-src', {
+      invokeImpl: (call) => {
+        if (call.namespace === 'forgePanel' && call.method === 'requestWorktree') {
+          if (call.args.from === undefined || call.args.name === undefined) {
+            throw new TypeError("Cannot read properties of undefined (reading 'length')")
+          }
+          return { mode: '0.3-src' }
+        }
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'forgePanel', method: 'requestWorktree', args: { sessionId: 'session-a' } }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, true)
+      assert.equal(parts.calls.length, 1)
+      assert.deepEqual(parts.calls[0].args, { sessionId: 'session-a', from: null, name: null })
+    } finally { await server.stop() }
+  }
+
+  // 4c. 0.4 client ({ sessionId }) -> 0.4 strict host: dual-null rejected with gateway/arguments-invalid, falls back to { sessionId }
+  {
+    const parts = makeParts('invoke-wt-04-to-04-strict', {
+      invokeImpl: (call) => {
+        if (call.namespace === 'forgePanel' && call.method === 'requestWorktree') {
+          if ('from' in call.args || 'name' in call.args) throw argsInvalid
+          return { mode: '0.4-strict' }
+        }
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'forgePanel', method: 'requestWorktree', args: { sessionId: 'session-a' } }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, true)
+      assert.equal(parts.calls.length, 2)
+      assert.deepEqual(parts.calls[0].args, { sessionId: 'session-a', from: null, name: null })
+      assert.deepEqual(parts.calls[1].args, { sessionId: 'session-a' })
+    } finally { await server.stop() }
+  }
+
+  // 4d. 0.4 client ({ sessionId }) -> internal error must NEVER replay the write
+  {
+    const internalErr = new Error('boom')
+    internalErr.code = 'internal'
+    const parts = makeParts('invoke-wt-04-no-replay-internal', {
+      invokeImpl: () => { throw internalErr },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'forgePanel', method: 'requestWorktree', args: { sessionId: 'session-a' } }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, false)
+      assert.equal(parts.calls.length, 1, 'internal error must never replay requestWorktree')
+    } finally { await server.stop() }
+  }
+
+  // 5. Removed 0.4 forgePanel/* worktree RPCs fall back to worktreeUi/* on endpoint-missing
+  for (const [method, args] of [
+    ['worktreeCleanup', { sessionId: 'session-a', revision: null }],
+    ['worktreeBases', { sessionId: 'session-a', query: '' }],
+    ['cancelWorktree', { sessionId: 'session-a' }],
+    ['stopCreation', { sessionId: 'session-a' }],
+    ['retryWorktree', { sessionId: 'session-a', fetch: true }],
+    ['continueInProject', { sessionId: 'session-a' }],
+  ]) {
+    const parts = makeParts(`invoke-wt-sib-${method}`, {
+      invokeImpl: (call) => {
+        if (call.namespace === 'forgePanel' && call.method === method) throw missing
+        if (call.namespace === 'worktreeUi' && call.method === method) return { via: 'worktreeUi', method }
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    parts.store.share('session-a')
+    const server = await startServer(parts.handler)
+    try {
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/invoke', post('/i', { namespace: 'forgePanel', method, args }, AUTH))
+      assert.equal(res.status, 200)
+      const body = await res.json()
+      assert.equal(body.ok, true)
+      assert.deepEqual(body.value, { via: 'worktreeUi', method })
+      assert.deepEqual(parts.calls.map((c) => `${c.namespace}/${c.method}`), [`forgePanel/${method}`, `worktreeUi/${method}`])
+    } finally { await server.stop() }
+  }
+
+  // 6. R3: session/control syncProjections on share emits one batched frame preserving both sessionWorktree and authoritative null forgeWorktree
+  {
+    const wt = {
+      path: '/srv/wt/feat',
+      branch: 'feat',
+      from: 'refs/heads/main',
+      baseCommit: 'abcdef1234',
+      repositoryRoot: '/srv/repo',
+    }
+    const parts = makeParts('control-sync-batched-wt', {
+      stream: (call) => (async function* () {
+        yield { type: 'baseline', value: { projections: {} } }
+        await new Promise((resolve) => {
+          if (call.signal?.aborted) resolve()
+          else call.signal?.addEventListener('abort', resolve, { once: true })
+        })
+      })(),
+      invokeImpl: (call) => {
+        if (call.namespace === 'session' && call.method === 'projections') {
+          return { asOfSeq: 7, values: { sessionWorktree: wt, forgeWorktree: null } }
+        }
+        throw new Error(`unexpected ${call.namespace}/${call.method}`)
+      },
+    })
+    const server = await startServer(parts.handler)
+    const ac = new AbortController()
+    try {
+      const res = await server.fetch('/_dsh/zen-remote/relay/v1/stream', {
+        method: 'POST',
+        headers: { ...AUTH, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ namespace: 'session', method: 'control', args: {} }),
+        signal: ac.signal,
+      })
+      assert.equal(res.status, 200)
+      const reader = res.body.getReader()
+      const dec = new TextDecoder()
+      let buf = ''
+      const readLine = async () => {
+        while (!buf.includes('\n')) {
+          const { value, done } = await reader.read()
+          if (done) return undefined
+          buf += dec.decode(value, { stream: true })
+        }
+        const idx = buf.indexOf('\n')
+        const line = buf.slice(0, idx)
+        buf = buf.slice(idx + 1)
+        return JSON.parse(line)
+      }
+      const first = await readLine()
+      assert.equal(first.frame.type, 'baseline')
+      parts.store.share('session-a')
+      const synced = await readLine()
+      assert.equal(synced.type, 'frame')
+      assert.deepEqual(synced.frame, {
+        type: 'projection',
+        sessionId: 'session-a',
+        seq: 7,
+        changes: [
+          { key: 'sessionWorktree', val: wt },
+          { key: 'forgeWorktree', val: null },
+        ],
+      })
+    } finally {
+      ac.abort()
+      await server.stop()
+    }
+  }
 })
 
 test('invoke: request.sessionId methods forward through the same gate', async () => {
@@ -1707,13 +2051,6 @@ test('T51-fix upload: the 9th concurrent upload of one device answers 429, a rel
   const parts = makeUploadParts('t51-fix-budget', { getApiFetch: () => api.dispatch })
   parts.store.share('session-1')
   const server = await startServer(parts.handler)
-  const waitFor = async (predicate, ms = 3000) => {
-    const start = Date.now()
-    while (!predicate()) {
-      if (Date.now() - start > ms) throw new Error('waitFor timeout')
-      await new Promise((resolve) => setTimeout(resolve, 10))
-    }
-  }
   const uploadPath = '/_dsh/zen-remote/relay/v1/upload?sessionId=session-1'
   /** One request whose body STAYS OPEN (1 byte, never ended): it holds a slot. */
   const stalled = []
@@ -1735,7 +2072,7 @@ test('T51-fix upload: the 9th concurrent upload of one device answers 429, a rel
   })
   try {
     for (let i = 0; i < 8; i += 1) void stallOnce()
-    await waitFor(() => inFlight === 8)
+    await waitFor(() => inFlight === 8, { timeoutMs: 3000, intervalMs: 10, label: 'inFlight === 8' })
     const ninth = await emptyUpload()
     assert.equal(ninth.status, 429, 'the over-budget upload is refused')
     assert.deepEqual(JSON.parse(ninth.body), { ok: false, error: { code: 'too-many-uploads' } })
@@ -1744,9 +2081,9 @@ test('T51-fix upload: the 9th concurrent upload of one device answers 429, a rel
     // (Single-device saturation is the case above; the counter is keyed by
     // x-zen-remote-device, covered by the shared gate test shape.)
     stalled[0].destroy()
-    await waitFor(() => abortedCount === 1 && inFlight === 7)
+    await waitFor(() => abortedCount === 1 && inFlight === 7, { timeoutMs: 3000, intervalMs: 10, label: 'abortedCount === 1 && inFlight === 7' })
     const tenth = emptyUpload()
-    await waitFor(() => inFlight === 8)
+    await waitFor(() => inFlight === 8, { timeoutMs: 3000, intervalMs: 10, label: 'inFlight === 8 after release' })
     pending[pending.length - 1](new Response(JSON.stringify({ ok: true, value: {} }), { status: 200, headers: { 'content-type': 'application/json' } }))
     const done = await tenth
     assert.equal(done.status, 200, 'the released slot admits the next upload')
@@ -1861,13 +2198,6 @@ test('T5x upload slot: a synthetic-request build failure leaves the device budge
   const parts = makeUploadParts('t5x-slot-build-fail', { getApiFetch: () => api.dispatch })
   parts.store.share('session-1')
   const server = await startServer(parts.handler)
-  const waitFor = async (predicate, ms = 3000) => {
-    const start = Date.now()
-    while (!predicate()) {
-      if (Date.now() - start > ms) throw new Error('waitFor timeout')
-      await new Promise((resolve) => setTimeout(resolve, 10))
-    }
-  }
   const stalled = []
   const stallOnce = () => new Promise((resolve) => {
     const req = http.request({ host: '127.0.0.1', port: server.port, method: 'POST', path: '/_dsh/zen-remote/relay/v1/upload?sessionId=session-1', headers: { ...AUTH, 'content-type': 'application/octet-stream' }, agent: false }, (res) => { res.resume(); resolve(res.statusCode) })
@@ -1886,7 +2216,7 @@ test('T5x upload slot: a synthetic-request build failure leaves the device budge
   })
   try {
     for (let i = 0; i < 7; i += 1) void stallOnce()
-    await waitFor(() => inFlight === 7)
+    await waitFor(() => inFlight === 7, { timeoutMs: 3000, intervalMs: 10, label: 'inFlight === 7' })
     // The 8th upload fails to BUILD its synthetic request: 502 on the wire.
     const RealRequest = globalThis.Request
     globalThis.Request = class { constructor() { throw new TypeError('boom') } }
@@ -1902,7 +2232,7 @@ test('T5x upload slot: a synthetic-request build failure leaves the device budge
     // The slot was not leaked: the NEXT upload is the 8th IN FLIGHT, not a
     // 429 — with the pre-T5x leak this exact request answers too-many-uploads.
     const ninth = emptyUpload()
-    await waitFor(() => inFlight === 8)
+    await waitFor(() => inFlight === 8, { timeoutMs: 3000, intervalMs: 10, label: 'inFlight === 8 after failed build' })
     pending[pending.length - 1](new Response(JSON.stringify({ ok: true, value: {} }), { status: 200, headers: { 'content-type': 'application/json' } }))
     const done = await ninth
     assert.equal(done.status, 200, 'the budget still had room after the failed build')
@@ -1912,14 +2242,6 @@ test('T5x upload slot: a synthetic-request build failure leaves the device budge
     await server.stop()
   }
 })
-
-async function waitFor(predicate, ms = 2000, label = '') {
-  const start = Date.now()
-  while (!predicate()) {
-    if (Date.now() - start > ms) throw new Error(`waitFor timeout${label === '' ? '' : `: ${label}`}`)
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-}
 
 /** Open one stream with a RAW node:http request and collect its NDJSON lines
  * (the same harness relay-stream.test.cjs drives; a plain fetch would pool
@@ -2035,12 +2357,12 @@ test('TA-1 uplink: attach with uplink:true answers the handshake line, passes th
     // before it may POST a single frame. (openStream resolves on HEADERS —
     // the first data chunk lands a tick later; the gate's snapshot frame may
     // already have followed it.)
-    await waitFor(() => open.lines.length >= 1, 2000, 'handshake line')
+    await waitFor(() => open.lines.length >= 1, { timeoutMs: 2000, intervalMs: 10, label: 'handshake line' })
     assert.equal(open.lines[0].type, 'uplink')
     assert.match(open.lines[0].streamId, /^[0-9a-f]{32}$/, 'a fresh 16-byte hex id per stream')
     const streamId = open.lines[0].streamId
 
-    await waitFor(() => gates.length === 1)
+    await waitFor(() => gates.length === 1, { timeoutMs: 2000, intervalMs: 10, label: 'gates.length === 1' })
     const gate = gates[0]
     assert.equal(gate.call.namespace, 'terminal')
     assert.equal(gate.call.method, 'attach')
@@ -2051,12 +2373,12 @@ test('TA-1 uplink: attach with uplink:true answers the handshake line, passes th
     const first = await uplinkPost(server, { streamId, seq: 1, items: [{ type: 'write', data: 'ls\n' }] })
     assert.equal(first.status, 200)
     assert.deepEqual(await first.json(), { ok: true })
-    await waitFor(() => consume.received.length >= 1)
+    await waitFor(() => consume.received.length >= 1, { timeoutMs: 2000, intervalMs: 10, label: 'consume.received.length >= 1' })
     assert.deepEqual(consume.received, [{ type: 'write', data: 'ls\n' }], 'the frame reached the gateway queue in order')
 
     const second = await uplinkPost(server, { streamId, seq: 2, end: true })
     assert.equal(second.status, 200)
-    await waitFor(consume.settled)
+    await waitFor(consume.settled, { timeoutMs: 2000, intervalMs: 10, label: 'consume.settled' })
     assert.equal(consume.error(), undefined, 'end:true finishes the queue cleanly')
     assert.deepEqual(consume.received, [{ type: 'write', data: 'ls\n' }])
 
@@ -2065,7 +2387,7 @@ test('TA-1 uplink: attach with uplink:true answers the handshake line, passes th
     const late = await uplinkPost(server, { streamId, seq: 3, items: [{ type: 'write', data: 'x' }] })
     assert.equal(late.status, 400)
     assert.deepEqual(await late.json(), { ok: false, error: { code: 'uplink-after-end' } })
-    await waitFor(() => gate.aborted, 2000)
+    await waitFor(() => gate.aborted, { timeoutMs: 2000, intervalMs: 10, label: 'gate.aborted' })
 
     gate.finish()
     await open.done
@@ -2088,9 +2410,9 @@ test('TA-1 uplink: unknown stream and foreign device 404, out-of-order 409, unsh
       namespace: 'terminal', method: 'attach',
       args: { agentId: 'S-a', id: 'term-1' }, uplink: true,
     })
-    await waitFor(() => open.lines.length >= 1, 2000, 'handshake line')
+    await waitFor(() => open.lines.length >= 1, { timeoutMs: 2000, intervalMs: 10, label: 'handshake line' })
     const streamId = open.lines[0].streamId
-    await waitFor(() => gates.length === 1)
+    await waitFor(() => gates.length === 1, { timeoutMs: 2000, intervalMs: 10, label: 'gates.length === 1' })
     const gate = gates[0]
 
     // Unknown id: no live stream by that name.
@@ -2112,7 +2434,7 @@ test('TA-1 uplink: unknown stream and foreign device 404, out-of-order 409, unsh
     const consume = consumeUplink(gate.call.uplink)
     const first = await uplinkPost(server, { streamId, seq: 1, items: [{ type: 'write', data: 'ok' }] })
     assert.equal(first.status, 200)
-    await waitFor(() => consume.received.length >= 1)
+    await waitFor(() => consume.received.length >= 1, { timeoutMs: 2000, intervalMs: 10, label: 'consume.received.length >= 1' })
 
     // Shape validation, before any ownership check.
     for (const [label, body] of [
@@ -2157,15 +2479,15 @@ test('TA-1 uplink: unknown stream and foreign device 404, out-of-order 409, unsh
       args: { agentId: 'S-a', id: 'term-2' }, uplink: true,
       uplinkWindow: { maxBytes: 0, frameOverheadBytes: -1 },
     })
-    await waitFor(() => openB.lines.length >= 1, 2000, 'handshake line B')
+    await waitFor(() => openB.lines.length >= 1, { timeoutMs: 2000, intervalMs: 10, label: 'handshake line B' })
     const streamIdB = openB.lines[0].streamId
-    await waitFor(() => gates.length === 2)
+    await waitFor(() => gates.length === 2, { timeoutMs: 2000, intervalMs: 10, label: 'gates.length === 2' })
     const gateB = gates[1]
     assert.equal(gateB.call.uplinkWindow, undefined, 'an illegal uplinkWindow is dropped, not forwarded')
     const big = await uplinkPost(server, { streamId: streamIdB, seq: 1, items: [{ type: 'write', data: 'x'.repeat(270_000) }] })
     assert.equal(big.status, 413)
     assert.deepEqual(await big.json(), { ok: false, error: { code: 'uplink-overflow' } })
-    await waitFor(() => gateB.aborted, 2000)
+    await waitFor(() => gateB.aborted, { timeoutMs: 2000, intervalMs: 10, label: 'gateB.aborted' })
     assert.equal(gateB.aborted, true, 'the overflow aborted the downstream stream')
   } finally { await server.stop() }
 })
@@ -2183,7 +2505,7 @@ test('TA-1 uplink: a single-direction stream carries no handshake line and no qu
   try {
     const open = await openStream(server, { namespace: 'terminal', method: 'follow', args: { agentId: 'S-a', id: 'term-1' } })
     assert.equal(open.status, 200)
-    await waitFor(() => gates.length === 1, 2000, 'gateway stream')
+    await waitFor(() => gates.length === 1, { timeoutMs: 2000, intervalMs: 10, label: 'gateway stream' })
     gates[0].push({ type: 'output', data: 'hi' })
     gates[0].finish()
     await open.done
@@ -2209,14 +2531,14 @@ test('TA-1 uplink: closeAll closes every live queue — posts answer unknown-str
       namespace: 'terminal', method: 'attach',
       args: { agentId: 'S-a', id: 'term-1' }, uplink: true,
     })
-    await waitFor(() => open.lines.length >= 1, 2000, 'handshake line')
+    await waitFor(() => open.lines.length >= 1, { timeoutMs: 2000, intervalMs: 10, label: 'handshake line' })
     const streamId = open.lines[0].streamId
-    await waitFor(() => gates.length === 1)
+    await waitFor(() => gates.length === 1, { timeoutMs: 2000, intervalMs: 10, label: 'gates.length === 1' })
     const consume = consumeUplink(gates[0].call.uplink)
     assert.equal(consume.settled(), false, 'the consumer is parked on the queue')
 
     parts.handler.closeAll('row reload')
-    await waitFor(consume.settled)
+    await waitFor(consume.settled, { timeoutMs: 2000, intervalMs: 10, label: 'consume.settled' })
     assert.equal(consume.error(), undefined, 'close() finishes the parked consumer instead of hanging it')
     assert.deepEqual(consume.received, [])
 
@@ -2851,7 +3173,7 @@ test('PR78-R2-M1: gzip-negotiated sessionStatus/follow rechecks accessibility on
     ),
   )
 
-  while (!pushFrame) await new Promise((r) => setTimeout(r, 5))
+  await waitFor(() => Boolean(pushFrame), { timeoutMs: 2000, intervalMs: 5, label: 'sessionStatus/follow pushFrame registered' })
 
   const mkState = (sessionId, turn, extra = {}) => ({
     sessionId,
@@ -3539,5 +3861,78 @@ test('0.3.0-alpha.1 rewind/rewind: rechecks authorization on rejection (source/c
     } finally {
       await server.stop()
     }
+  }
+})
+
+test('0.4.0-alpha.1 relay-server: workspace/updateEnvironment and workspace/checkResources stay local-only and are rejected by relay', async () => {
+  const env1 = {
+    environmentId: 'env-1',
+    resources: [{ kind: 'dir', path: '/srv/w-1' }],
+    createdAt: '2026-12-23T00:00:00.000Z',
+    updatedAt: '2026-12-23T00:00:00.000Z',
+  }
+  const parts = makeParts('dsh-040-server', {
+    stream: async function* (call) {
+      if (call.namespace === 'workspace' && call.method === 'follow') {
+        yield {
+          type: 'baseline',
+          value: {
+            items: [{ ...WORKSPACE('w-1', '/srv/w-1'), defaultEnvironmentId: 'env-1' }],
+            environments: [env1],
+            archivedSessionIds: [],
+            pinnedSessionIds: [],
+          },
+        }
+      }
+    },
+  })
+  parts.gateway.invoke = async (call) => {
+    parts.calls.push(call)
+    return { ok: true }
+  }
+  const server = await startServer(parts.handler)
+  try {
+    // workspace/updateEnvironment is rejected even for an owned environmentId
+    const updateDenied = await server.fetch(
+      '/_dsh/zen-remote/relay/v1/invoke',
+      post(
+        '/i',
+        {
+          namespace: 'workspace',
+          method: 'updateEnvironment',
+          args: {
+            request: {
+              environmentId: 'env-1',
+              resources: [
+                { kind: 'dir', path: '/srv/w-1' },
+                { kind: 'dir', path: '/srv/shared' },
+              ],
+            },
+          },
+        },
+        AUTH,
+      ),
+    )
+    assert.equal(updateDenied.status, 403)
+    assert.deepEqual(await updateDenied.json(), { ok: false, error: { code: 'forbidden-method' } })
+
+    // workspace/checkResources is not relayed (local-only)
+    const checkDenied = await server.fetch(
+      '/_dsh/zen-remote/relay/v1/invoke',
+      post(
+        '/i',
+        {
+          namespace: 'workspace',
+          method: 'checkResources',
+          args: { request: { resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
+        },
+        AUTH,
+      ),
+    )
+    assert.equal(checkDenied.status, 403)
+    assert.deepEqual(await checkDenied.json(), { ok: false, error: { code: 'forbidden-method' } })
+    assert.equal(parts.calls.length, 0, 'workspace/updateEnvironment and workspace/checkResources never reach gateway.invoke')
+  } finally {
+    await server.stop()
   }
 })

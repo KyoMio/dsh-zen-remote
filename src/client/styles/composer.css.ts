@@ -26,6 +26,8 @@ const STD = `${ROW} > ${TRAILING} > [class$="_standardControls"]`
  * reading as the model seat, should one ever be mounted there.
  */
 const MODEL = `${STD} > [data-slot="conversation.input.model"] > *:not([data-mobile-nav])`
+/** Model selector trigger button; Agent Team mode appends `_teamMode`, so match with or without a trailing token. */
+const MODEL_TRIGGER = ':is([class$="_trigger"], [class*="_trigger "])'
 const PERM = `${ROW} > [class$="_tools"] > [class$="_modes"]`
 /**
  * ModelSelect's popup, wherever the host renders it: inline under the pill
@@ -293,7 +295,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      caps the pill so the row's elastic gap survives extreme model ids;
      the label rules below override the <=1023px grow rules in
      layout.css.ts (flex 1 1 auto) that would otherwise pad the pill. */
-  ${MODEL} > [class$="_trigger"],
+  ${MODEL} > ${MODEL_TRIGGER},
   ${MODEL} > button {
     background: var(--dsw-specific-selector, rgba(127, 127, 127, .12)) !important;
     height: 30px !important;
@@ -307,7 +309,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     touch-action: manipulation !important;
     font-size: 12px !important;
   }
-  ${MODEL} > [class$="_trigger"] > [class$="_triggerLabel"] {
+  ${MODEL} > ${MODEL_TRIGGER} > [class$="_triggerLabel"] {
     display: block !important;
     flex: 0 1 auto !important;
     min-width: 0 !important;
@@ -315,7 +317,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     text-overflow: ellipsis !important;
     white-space: nowrap !important;
   }
-  ${MODEL} > [class$="_trigger"] > [class$="_triggerEffort"] {
+  ${MODEL} > ${MODEL_TRIGGER} > :is([class$="_triggerEffort"], [class$="_triggerCaption"]) {
     display: block !important;
     flex: none !important;
     white-space: nowrap !important;
@@ -367,10 +369,14 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   body > div[role="menu"][data-zen-sheet="workspace"],
   ${MODEL_MENU} {
     position: fixed !important;
+    position-area: none !important;
+    position-anchor: auto !important;
+    position-try-fallbacks: none !important;
     left: 0 !important;
     right: 0 !important;
     bottom: 0 !important;
     top: auto !important;
+    margin: 0 !important;
     transform: none !important;
     width: 100% !important;
     min-width: 0 !important;
@@ -389,10 +395,14 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   }
   ${MODEL_MENU_PORTAL} {
     position: fixed !important;
+    position-area: none !important;
+    position-anchor: auto !important;
+    position-try-fallbacks: none !important;
     left: 0 !important;
     right: 0 !important;
     bottom: 0 !important;
     top: auto !important;
+    margin: 0 !important;
     transform: none !important;
     width: 100% !important;
     min-width: 0 !important;
@@ -826,7 +836,7 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      sits closest to the input it will be sent from. The rail only wraps
      while one of the two full-width entries exists, so a session with
      neither keeps the original single scrolling chip line. */
-  [data-slot="conversation.input.dock"]:has([data-queue-dock], [data-mobile-nav="attach-chips"], [data-testid="todo-panel"], [data-goal-bar]) {
+  [data-slot="conversation.input.dock"]:has([data-queue-dock], [data-mobile-nav="attach-chips"], [data-testid="todo-panel"], [data-goal-bar], .timeline-dock) {
     flex-wrap: wrap !important;
   }
   [data-slot="conversation.input.dock"] > [data-queue-dock],
@@ -860,6 +870,34 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     overflow: visible !important;
     font-size: 13px !important;
     line-height: normal !important;
+  }
+  /* dsh-timeline's task-tree progress strip (.timeline-dock) renders a 36px
+     flex bar (.timeline-dock-bar) with title, progress track, percentage, and
+     expand button. The 26px pill cage clipped its bottom 10px via
+     max-height:26px + overflow:hidden, pushing the centered text toward the
+     bottom edge and capping its width at 70%. Opt it out onto its own full-
+     width line with natural height so every child aligns on the bar's true
+     vertical center. */
+  [data-slot="conversation.input.dock"] > .timeline-dock,
+  [data-slot="conversation.input.dock"] > [data-slot-item] > .timeline-dock {
+    flex: 1 0 100% !important;
+    order: 2 !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    margin: 0 !important;
+    border-radius: var(--dsw-radius-md, 12px) !important;
+    overflow: visible !important;
+    font-size: 13px !important;
+    line-height: 20px !important;
+  }
+  [data-slot="conversation.input.dock"] .timeline-dock-bar {
+    width: 100% !important;
+    max-width: none !important;
+  }
+  [data-slot="conversation.input.dock"] .timeline-dock-percent {
+    text-box: trim-both cap alphabetic;
   }
 
   /* The panel is the dock's only child; upstream rounds its top corners only

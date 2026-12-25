@@ -551,3 +551,224 @@ test('peerMode remote-status uses peer-specific offline/revoked/unjoined copy an
   assert.deepEqual(describeRemoteStatus(unjoined, tKey, 'zr~bbbb2222~s2'), { state: 'unpaired', hoverText: '#remoteStatusPeerUnjoined' })
   assert.equal(bannerText(unjoined, 'zr~bbbb2222~s2', tKey), '#remoteBannerPeerUnjoined')
 })
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+const okJson = (serverName) => ({
+  ok: true,
+  status: 200,
+  json: async () => ({ state: 'online', versionMismatch: false, serverName, closed: {}, workspaceManage: true }),
+})
+
+test('MF-1: overlapping refresh awaits latest outcome and stale flag tracks failures cleanly', async () => {
+  const { createRemoteStatusStore } = await importStore()
+
+  // 1. Superseded call 1 awaits successful call 2 and both resolve to true (no stale flag on healthy snapshot).
+  {
+    const reqs = [deferred(), deferred()]
+    let idx = 0
+    const store = createRemoteStatusStore(() => reqs[idx++].promise, ALWAYS_VISIBLE, 60_000)
+    const p1 = store.refresh()
+    const p2 = store.refresh()
+    reqs[0].resolve({ ok: false, status: 500, json: async () => ({}) })
+    reqs[1].resolve(okJson('fresh-2'))
+    const [r1, r2] = await Promise.all([p1, p2])
+    assert.equal(r1, true)
+    assert.equal(r2, true)
+    assert.equal(store.getSnapshot().view?.serverName, 'fresh-2')
+    assert.equal('stale' in store.getSnapshot(), false)
+  }
+
+  // 2. Superseded call 1 resolves to false when newer call 2 fails; last healthy view is kept and stale:true is published once.
+  {
+    const d1 = deferred()
+    const d2 = deferred()
+    const reqs = [okJson('initial'), d1.promise, d2.promise, { ok: false, status: 503, json: async () => ({}) }]
+    let idx = 0
+    const store = createRemoteStatusStore(() => {
+      const next = reqs[idx++]
+      return next && typeof next.then === 'function' ? next : Promise.resolve(next)
+    }, ALWAYS_VISIBLE, 60_000)
+    let publishes = 0
+    const off = store.subscribe(() => { publishes += 1 })
+    try {
+      await settle()
+      assert.equal(store.getSnapshot().view?.serverName, 'initial')
+      assert.equal('stale' in store.getSnapshot(), false)
+      const afterInit = publishes
+
+      const p1 = store.refresh()
+      const p2 = store.refresh()
+      d1.resolve(okJson('old-1'))
+      d2.resolve({ ok: false, status: 502, json: async () => ({}) })
+      const [r1, r2] = await Promise.all([p1, p2])
+      assert.equal(r1, false)
+      assert.equal(r2, false)
+      assert.equal(store.getSnapshot().ready, true)
+      assert.equal(store.getSnapshot().view?.serverName, 'initial')
+      assert.equal(store.getSnapshot().stale, true)
+      assert.equal(publishes, afterInit + 1)
+
+      // Consecutive failure does not republish stale:true redundantly.
+      assert.equal(await store.refresh(), false)
+      assert.equal(store.getSnapshot().stale, true)
+      assert.equal(publishes, afterInit + 1)
+    } finally { off() }
+  }
+
+  // 2b. Hung request A (never resolves) settles IMMEDIATELY when newer request B resolves or fails.
+  {
+    const hungA = new Promise(() => {})
+    const dB = deferred()
+    let idx = 0
+    const store = createRemoteStatusStore(() => (idx++ === 0 ? hungA : dB.promise), ALWAYS_VISIBLE, 60_000)
+    const pA = store.refresh()
+    const pB = store.refresh()
+    dB.resolve(okJson('settled-fast'))
+    assert.deepEqual(await Promise.all([pA, pB]), [true, true])
+    assert.equal(store.getSnapshot().view?.serverName, 'settled-fast')
+
+    const hungC = new Promise(() => {})
+    const dD = deferred()
+    let idx2 = 0
+    const store2 = createRemoteStatusStore(() => (idx2++ === 0 ? okJson('seed') : idx2 === 2 ? hungC : dD.promise), ALWAYS_VISIBLE, 60_000)
+    assert.equal(await store2.refresh(), true)
+    const pC = store2.refresh()
+    const pD = store2.refresh()
+    dD.resolve({ ok: false, status: 503, json: async () => ({}) })
+    assert.deepEqual(await Promise.all([pC, pD]), [false, false])
+    assert.equal(store2.getSnapshot().stale, true)
+    assert.equal(store2.getSnapshot().view?.serverName, 'seed')
+  }
+
+  // 3. Call 2 succeeds BEFORE call 1 throws: call 1 returns true and does NOT mark snapshot stale.
+  {
+    const req1 = deferred()
+    const req2 = deferred()
+    let idx = 0
+    const store = createRemoteStatusStore(() => (idx++ === 0 ? req1.promise : req2.promise), ALWAYS_VISIBLE, 60_000)
+    const p1 = store.refresh()
+    const p2 = store.refresh()
+    req2.resolve(okJson('winner-2'))
+    assert.equal(await p2, true)
+    assert.equal(store.getSnapshot().view?.serverName, 'winner-2')
+    assert.equal('stale' in store.getSnapshot(), false)
+
+    req1.reject(new Error('late network error'))
+    assert.equal(await p1, true)
+    assert.equal(store.getSnapshot().view?.serverName, 'winner-2')
+    assert.equal('stale' in store.getSnapshot(), false)
+  }
+
+  // 4. Invalid JSON, !res.ok, and thrown fetch mark stale:true; subsequent success clears stale.
+  for (const failMode of ['http', 'json', 'throw']) {
+    let shouldFail = false
+    const store = createRemoteStatusStore(async () => {
+      if (!shouldFail) return okJson('healthy')
+      if (failMode === 'http') return { ok: false, status: 500, json: async () => ({}) }
+      if (failMode === 'json') return { ok: true, status: 200, json: async () => { throw new SyntaxError('bad json') } }
+      throw new TypeError('offline')
+    }, ALWAYS_VISIBLE, 60_000)
+    assert.equal(await store.refresh(), true)
+    assert.equal('stale' in store.getSnapshot(), false)
+
+    shouldFail = true
+    assert.equal(await store.refresh(), false)
+    assert.equal(store.getSnapshot().ready, true)
+    assert.equal(store.getSnapshot().view?.serverName, 'healthy')
+    assert.equal(store.getSnapshot().stale, true)
+
+    shouldFail = false
+    assert.equal(await store.refresh(), true)
+    assert.equal('stale' in store.getSnapshot(), false)
+    assert.equal(store.getSnapshot().view?.serverName, 'healthy')
+  }
+})
+
+test('R2 P1: slow 503 exceeding 15s poll cadence marks stale via bounded timeout and non-overlapping timer, then recovers', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 10_000 })
+  const { createRemoteStatusStore } = await importStore()
+
+  // A: default bounded timeout (10s < 15s poll) aborts slow 20s 503 and marks stale at 10s.
+  {
+    let mode = 'ok'
+    let aborts = 0
+    const store = createRemoteStatusStore(
+      (_url, init) => {
+        if (mode === 'ok') return Promise.resolve(okJson('up'))
+        return new Promise((resolve) => {
+          const timer = setTimeout(() => resolve({ ok: false, status: 503, json: async () => ({}) }), 20_000)
+          init?.signal?.addEventListener?.('abort', () => {
+            aborts += 1
+            clearTimeout(timer)
+            resolve({ ok: false, status: 503, json: async () => ({}) })
+          })
+        })
+      },
+      ALWAYS_VISIBLE,
+      15_000,
+    )
+    const off = store.subscribe(() => {})
+    try {
+      await settle()
+      assert.equal(store.getSnapshot().view?.serverName, 'up')
+      mode = 'slow-503'
+      t.mock.timers.tick(15_000)
+      await settle()
+      assert.equal('stale' in store.getSnapshot(), false)
+      t.mock.timers.tick(10_000)
+      await settle()
+      assert.equal(store.getSnapshot().stale, true)
+      assert.equal(aborts, 1)
+
+      mode = 'ok'
+      t.mock.timers.tick(5_000)
+      await settle()
+      assert.equal('stale' in store.getSnapshot(), false)
+    } finally { off() }
+  }
+
+  // B: even with timeout disabled (Infinity), periodic poll skips while in-flight so 20s 503 still marks stale.
+  {
+    let mode = 'ok'
+    let slowStarted = 0
+    const store = createRemoteStatusStore(
+      () => {
+        if (mode === 'ok') return Promise.resolve(okJson('up-b'))
+        slowStarted += 1
+        return new Promise((resolve) => {
+          setTimeout(() => resolve({ ok: false, status: 503, json: async () => ({}) }), 20_000)
+        })
+      },
+      ALWAYS_VISIBLE,
+      15_000,
+      undefined,
+      undefined,
+      Number.POSITIVE_INFINITY,
+    )
+    const off = store.subscribe(() => {})
+    try {
+      await settle()
+      mode = 'slow-503'
+      t.mock.timers.tick(15_000) // starts slow 20s 503
+      await settle()
+      assert.equal(slowStarted, 1)
+      t.mock.timers.tick(15_000) // tick at 30s sees active flight and does NOT supersede
+      await settle()
+      assert.equal(slowStarted, 1)
+      t.mock.timers.tick(5_000) // at 35s the 20s 503 returns and marks stale
+      await settle()
+      assert.equal(store.getSnapshot().stale, true)
+
+      mode = 'ok'
+      t.mock.timers.tick(10_000) // tick at 45s retries and recovers
+      await settle()
+      assert.equal('stale' in store.getSnapshot(), false)
+    } finally { off() }
+  }
+})

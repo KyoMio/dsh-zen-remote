@@ -2133,6 +2133,10 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
         activeElement: body,
         createElement: (tag) => makeEl(tag),
         addEventListener: (t, fn) => { (docListeners[t] ||= []).push(fn) },
+        removeEventListener: (t, fn) => {
+          if (!docListeners[t]) return
+          docListeners[t] = docListeners[t].filter((f) => f !== fn)
+        },
         getElementById: (id) => findById(body, id),
         querySelector: (sel) => {
           if (sel === 'script[type="module"][src]') return scriptEl
@@ -2140,6 +2144,10 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
         }
       },
       addEventListener: (t, fn) => { (winListeners[t] ||= []).push(fn) },
+      removeEventListener: (t, fn) => {
+        if (!winListeners[t]) return
+        winListeners[t] = winListeners[t].filter((f) => f !== fn)
+      },
       dispatchEvent: () => true
     }
     const sandbox = {
@@ -2173,7 +2181,7 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
     }
     const notify = () => { for (const obs of observers) { if (!obs.disconnected) obs.cb() } }
     const tick = () => { for (const iv of intervals) { if (!iv.cleared) iv.fn() } }
-    return { body, home, head, win, navigations, emitSw, notify, tick, findById, observers, posted, winListeners, docListeners, scriptEl }
+    return { body, home, head, win, navigations, emitSw, notify, tick, findById, observers, intervals, posted, winListeners, docListeners, scriptEl }
   }
 
   // Chinese active session: banner appears, no reload until Home becomes idle.
@@ -2335,6 +2343,126 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
   })
   assert.deepStrictEqual(crossPage.navigations, ['/?__dsh_pwa_retry=1'],
     'a later B-version shell-updated still refreshes the A-version page')
+
+  // Pending watcher binds visibilitychange on document (not window) and cleans up all resources on reload.
+  const vis = await buildFixture('zh', false)
+  const baseVisCount = (vis.docListeners.visibilitychange || []).length
+  const basePopCount = (vis.winListeners.popstate || []).length
+  const baseObsCount = vis.observers.length
+  const baseIntervalCount = vis.intervals.length
+  vis.emitSw('dsh-pwa-shell-updated')
+  assert.strictEqual((vis.winListeners.visibilitychange || []).length, 0,
+    'visibilitychange must not be bound on window')
+  assert.strictEqual((vis.docListeners.visibilitychange || []).length, baseVisCount + 1,
+    'visibilitychange is bound on document')
+  assert.strictEqual((vis.winListeners.popstate || []).length, basePopCount + 1,
+    'popstate is bound on window')
+  assert.strictEqual(vis.observers.length, baseObsCount + 1, 'mounts one #root MutationObserver')
+  assert.strictEqual(vis.intervals.length, baseIntervalCount + 1, 'starts one polling interval')
+  const visObs = vis.observers[vis.observers.length - 1]
+  const visInterval = vis.intervals[vis.intervals.length - 1]
+  // Repeated shell-updated while pending must not accumulate duplicate watchers.
+  vis.emitSw('dsh-pwa-shell-updated')
+  vis.emitSw('dsh-pwa-entry-changed')
+  assert.strictEqual(vis.observers.length, baseObsCount + 1, 'repeat updates do not add duplicate observers')
+  assert.strictEqual(vis.intervals.length, baseIntervalCount + 1, 'repeat updates do not add duplicate intervals')
+  assert.strictEqual((vis.docListeners.visibilitychange || []).length, baseVisCount + 1,
+    'repeat updates do not add duplicate visibilitychange listeners')
+  assert.strictEqual((vis.winListeners.popstate || []).length, basePopCount + 1,
+    'repeat updates do not add duplicate popstate listeners')
+  // Hidden visibilitychange must not reload even when Home is idle.
+  vis.home.setAttribute('aria-hidden', 'false')
+  vis.win.document.visibilityState = 'hidden'
+  for (const fn of [...(vis.docListeners.visibilitychange || [])]) fn()
+  assert.deepStrictEqual(vis.navigations, [], 'hidden visibilitychange does not trigger reload')
+  assert.strictEqual(visObs.disconnected, false, 'observer remains active while hidden')
+  assert.strictEqual(visInterval.cleared, false, 'interval remains active while hidden')
+  // Returning to foreground (visible) reloads immediately and releases all watcher resources.
+  vis.win.document.visibilityState = 'visible'
+  for (const fn of [...(vis.docListeners.visibilitychange || [])]) fn()
+  assert.deepStrictEqual(vis.navigations, ['/?__dsh_pwa_retry=1'],
+    'document visibilitychange (visible) reloads immediately on idle Home')
+  assert.equal(vis.findById(vis.body, 'dsh-zen-update-banner'), null, 'banner removed on visibility reload')
+  assert.strictEqual(visObs.disconnected, true, '#root MutationObserver disconnected after reload')
+  assert.strictEqual(visInterval.cleared, true, 'polling interval cleared after reload')
+  assert.strictEqual((vis.docListeners.visibilitychange || []).length, baseVisCount,
+    'document visibilitychange listener removed after reload')
+  assert.strictEqual((vis.winListeners.popstate || []).length, basePopCount,
+    'window popstate listener removed after reload')
+
+  // Manual refresh button click also releases observer, timer, and event listeners.
+  const manualCleanup = await buildFixture('en', false)
+  const manualBaseVis = (manualCleanup.docListeners.visibilitychange || []).length
+  const manualBasePop = (manualCleanup.winListeners.popstate || []).length
+  manualCleanup.emitSw('dsh-pwa-shell-updated')
+  const manualObs = manualCleanup.observers[manualCleanup.observers.length - 1]
+  const manualInterval = manualCleanup.intervals[manualCleanup.intervals.length - 1]
+  const manualBtn = manualCleanup.findById(manualCleanup.body, 'dsh-zen-update-banner')
+    .children.find((c) => c.tagName === 'BUTTON')
+  manualBtn.listeners.click[0]()
+  assert.deepStrictEqual(manualCleanup.navigations, ['/?__dsh_pwa_retry=1'])
+  assert.strictEqual(manualObs.disconnected, true, 'manual refresh disconnects observer')
+  assert.strictEqual(manualInterval.cleared, true, 'manual refresh clears interval')
+  assert.strictEqual((manualCleanup.docListeners.visibilitychange || []).length, manualBaseVis,
+    'manual refresh removes visibilitychange listener')
+  assert.strictEqual((manualCleanup.winListeners.popstate || []).length, manualBasePop,
+    'manual refresh removes popstate listener')
+
+  // Auth loss clears pending update banner and releases watcher resources.
+  const authCleanup = await buildFixture('zh', false)
+  const authBaseVis = (authCleanup.docListeners.visibilitychange || []).length
+  const authBasePop = (authCleanup.winListeners.popstate || []).length
+  authCleanup.emitSw('dsh-pwa-shell-updated')
+  const authObs = authCleanup.observers[authCleanup.observers.length - 1]
+  const authInterval = authCleanup.intervals[authCleanup.intervals.length - 1]
+  authCleanup.emitSw('dsh-pwa-auth-lost')
+  assert.equal(authCleanup.findById(authCleanup.body, 'dsh-zen-update-banner'), null,
+    'auth-lost hides update banner')
+  assert.strictEqual(authObs.disconnected, true, 'auth-lost disconnects #root observer')
+  assert.strictEqual(authInterval.cleared, true, 'auth-lost clears polling interval')
+  assert.strictEqual((authCleanup.docListeners.visibilitychange || []).length, authBaseVis,
+    'auth-lost removes visibilitychange listener')
+  assert.strictEqual((authCleanup.winListeners.popstate || []).length, authBasePop,
+    'auth-lost removes popstate listener')
+
+  // Throttled reload keeps watcher active until throttle expires, then cleans up after reload.
+  const throttledVis = await buildFixture('zh', false)
+  const throttledBaseVis = (throttledVis.docListeners.visibilitychange || []).length
+  const throttledBasePop = (throttledVis.winListeners.popstate || []).length
+  throttledVis.win.sessionStorage.setItem('dsh_shell_reload_at', String(Date.now()))
+  throttledVis.emitSw('dsh-pwa-shell-updated')
+  const throttledObs = throttledVis.observers[throttledVis.observers.length - 1]
+  const throttledInterval = throttledVis.intervals[throttledVis.intervals.length - 1]
+  throttledVis.home.setAttribute('aria-hidden', 'false')
+  for (const fn of [...(throttledVis.docListeners.visibilitychange || [])]) fn()
+  assert.deepStrictEqual(throttledVis.navigations, [], 'throttled visibilitychange does not reload')
+  assert.strictEqual(throttledObs.disconnected, false, 'throttled reload keeps observer active')
+  assert.strictEqual(throttledInterval.cleared, false, 'throttled reload keeps interval active')
+  assert.strictEqual((throttledVis.docListeners.visibilitychange || []).length, throttledBaseVis + 1,
+    'throttled reload keeps visibilitychange listener active')
+  assert.strictEqual((throttledVis.winListeners.popstate || []).length, throttledBasePop + 1,
+    'throttled reload keeps popstate listener active')
+  throttledVis.win.sessionStorage.setItem('dsh_shell_reload_at', '0')
+  for (const fn of [...(throttledVis.docListeners.visibilitychange || [])]) fn()
+  assert.deepStrictEqual(throttledVis.navigations, ['/?__dsh_pwa_retry=1'],
+    'reloads on visibilitychange after throttle window expires')
+  assert.strictEqual(throttledObs.disconnected, true, 'observer disconnected once post-throttle reload succeeds')
+  assert.strictEqual(throttledInterval.cleared, true, 'interval cleared once post-throttle reload succeeds')
+  assert.strictEqual((throttledVis.docListeners.visibilitychange || []).length, throttledBaseVis,
+    'visibilitychange listener removed after post-throttle reload')
+  assert.strictEqual((throttledVis.winListeners.popstate || []).length, throttledBasePop,
+    'popstate listener removed after post-throttle reload')
+
+  // Cleanup degrades safely when removeEventListener or #root is missing.
+  const degraded = await buildFixture('zh', false)
+  delete degraded.win.document.removeEventListener
+  delete degraded.win.removeEventListener
+  const degradedRoot = degraded.home.parentNode
+  degradedRoot.remove()
+  assert.doesNotThrow(() => {
+    degraded.emitSw('dsh-pwa-shell-updated')
+    degraded.emitSw('dsh-pwa-auth-lost')
+  }, 'watcher start and cleanup degrade safely without #root or removeEventListener')
 })
 
 test('gateway: plugin-delta rejects cross-chunk oversized bodies, dedupes entries and enforces aggregate limits', async () => {

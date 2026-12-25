@@ -8,10 +8,12 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { request } = require('./util.cjs')
+const { waitFor } = require('./helpers/wait.cjs')
 const routes = require('../lib/client-routes.js')
 const { checkGatewayShape } = require('../lib/intercept-shape.js')
-const { installIntercept, behaviorSelfCheck, runSelfCheck, CLIENT_METHOD_FIELDS, OPTIONAL_CLIENT_METHOD_FIELDS, REMOTE_READ_METHODS, REMOTE_UPLINK_STREAM_METHODS, SESSION_STREAM_HOLD_ENDPOINTS, isRemoteWrite, rewriteRemoteEventFrame } = require('../lib/intercept.js')
+const { installIntercept, behaviorSelfCheck, runSelfCheck, CLIENT_METHOD_FIELDS, OPTIONAL_CLIENT_METHOD_FIELDS, REMOTE_READ_METHODS, REMOTE_UPLINK_STREAM_METHODS, SESSION_STREAM_HOLD_ENDPOINTS, isRemoteWrite, rewriteFrame, rewriteRemoteEventFrame } = require('../lib/intercept.js')
 const { toVirtual } = require('../lib/virtual-id.js')
+const { createSessionHistoryCache } = require('../lib/session-history-cache.js')
 const { encodeSessionReferenceUri, decodeSessionReferenceUri } = require('../lib/relay-server.js')
 const { RelayError } = require('../lib/relay-client.js')
 const { symbols } = require('@deepseek-ai/cordis')
@@ -378,7 +380,20 @@ test('session/follow rewrites snapshot header ids to virtual and relays errors w
   const control = { signal: undefined }
   const iterable = gateway.wireTap('session/follow', { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID }, assistantStream: true } } }, undefined, undefined, undefined, control)
   const frames = await drained(iterable)
-  assert.deepEqual(relay.streams, [{ namespace: 'session', method: 'follow', args: { request: { address: { kind: 'session', sessionId: LOCAL_ID }, assistantStream: true } }, signal: undefined }])
+  assert.equal(relay.streams.length, 1)
+  assert.deepEqual(
+    {
+      namespace: relay.streams[0].namespace,
+      method: relay.streams[0].method,
+      args: relay.streams[0].args,
+    },
+    {
+      namespace: 'session',
+      method: 'follow',
+      args: { request: { address: { kind: 'session', sessionId: LOCAL_ID }, assistantStream: true } },
+    },
+  )
+  assert.ok(relay.streams[0].signal instanceof AbortSignal, 'session/follow passes a cancellable AbortSignal to upstream')
   assert.deepEqual(frames[0].header, { version: 4, id: VIRTUAL_ID, cwd: '/tmp' })
   assert.equal(frames[1], relay.streamFrames[1], 'event frames carry no session id — same object passes through')
 
@@ -2122,6 +2137,7 @@ test('API-4: 31 forgePanel session-scoped endpoints classify read vs write and f
     'forgePanel/changeRequestText',
     'forgePanel/changeRequestViewed',
     'forgePanel/reviewerCandidates',
+    'forgePanel/worktreeCleanup',
   ]) {
     assert.equal(isRemoteWrite(m), false, m)
   }
@@ -2136,7 +2152,6 @@ test('API-4: 31 forgePanel session-scoped endpoints classify read vs write and f
     'forgePanel/restoreWorktree',
     'forgePanel/retryWorktree',
     'forgePanel/stopCreation',
-    'forgePanel/worktreeCleanup',
     'forgePanel/refresh',
     'forgePanel/track',
     'forgePanel/dismiss',
@@ -3070,4 +3085,758 @@ test('0.3.0-alpha.1: agentPresets/composed, sidechat/archiveUnused, terminal/han
   assert.deepEqual(notSharedErrRes.error.details, {})
 
   handle.uninstall()
+})
+
+test('0.4.0-alpha.1: workspace/updateEnvironment and workspace/checkResources stay local-only, workspace/insertSessionBefore virtualizes defaultEnvironmentId, and session/page stays registered', async () => {
+  assert.equal(CLIENT_METHOD_FIELDS['workspace/updateEnvironment'], undefined)
+  assert.equal(CLIENT_METHOD_FIELDS['workspace/checkResources'], undefined)
+  assert.deepEqual(CLIENT_METHOD_FIELDS['session/page'], ['request.address'])
+
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const { handle } = install(gateway, relay)
+
+  // workspace/updateEnvironment stays local-only (consistent with workspace/rename, create, delete):
+  // - a virtual (remote) environmentId is refused client-side as remote-unsupported (never relayed)
+  const epochEnvVirtual = toVirtual(SERVER_ID, '#2~env-1')
+  const resources = [
+    { kind: 'dir', path: '/srv/w-1' },
+    { kind: 'dir', path: '/srv/shared' },
+  ]
+  const remoteUpdateRes = await gateway.rpcBridge(
+    'workspace/updateEnvironment',
+    {
+      args: {
+        request: {
+          environmentId: epochEnvVirtual,
+          resources,
+        },
+      },
+    },
+    undefined,
+    undefined,
+  )
+  assert.equal(remoteUpdateRes.ok, false)
+  assert.equal(remoteUpdateRes.error.code, 'remote-unsupported')
+  assert.equal(relay.invokes.length, 0, 'workspace/updateEnvironment never enters the relay')
+  assert.equal(gateway.rpcCalls.length, 0, 'virtual environmentId does not leak to local gateway')
+
+  // - a local environmentId passes straight to the local gateway (0 relay invokes)
+  const localUpdateRes = await gateway.rpcBridge(
+    'workspace/updateEnvironment',
+    {
+      args: {
+        request: {
+          environmentId: 'env-local',
+          resources: [{ kind: 'dir', path: '/local/repo' }],
+        },
+      },
+    },
+    undefined,
+    undefined,
+  )
+  assert.equal(localUpdateRes.ok, true)
+  assert.equal(relay.invokes.length, 0, 'local workspace/updateEnvironment never enters the relay')
+  assert.equal(gateway.rpcCalls.length, 1)
+  assert.equal(gateway.rpcCalls[0].endpoint, 'workspace/updateEnvironment')
+
+  // workspace/checkResources carries only { resources } and stays local-only
+  const checkRes = await gateway.rpcBridge(
+    'workspace/checkResources',
+    {
+      args: {
+        request: {
+          resources: [{ kind: 'dir', path: '/srv/missing' }],
+        },
+      },
+    },
+    undefined,
+    undefined,
+  )
+  assert.equal(checkRes.ok, true)
+  assert.equal(relay.invokes.length, 0, 'workspace/checkResources never enters the relay')
+  assert.equal(gateway.rpcCalls.length, 2)
+  assert.equal(gateway.rpcCalls[1].endpoint, 'workspace/checkResources')
+
+  // workspace/insertSessionBefore virtualizes returned workspace.defaultEnvironmentId
+  relay.invokeValues['workspace/insertSessionBefore'] = {
+    workspace: {
+      workspaceId: 'w-1',
+      name: 'Alpha',
+      path: '/srv/w-1',
+      defaultEnvironmentId: 'env-1',
+      sessionIds: ['S-1'],
+    },
+  }
+  const insertRes = await gateway.rpcBridge(
+    'workspace/insertSessionBefore',
+    {
+      args: {
+        request: {
+          workspaceId: toVirtual(SERVER_ID, 'w-1'),
+          sessionId: toVirtual(SERVER_ID, 'S-1'),
+        },
+      },
+    },
+    undefined,
+    undefined,
+  )
+  assert.equal(insertRes.ok, true)
+  assert.equal(relay.invokes.length, 1)
+  assert.equal(insertRes.value.workspace.workspaceId, toVirtual(SERVER_ID, 'w-1'))
+  assert.equal(insertRes.value.workspace.defaultEnvironmentId, toVirtual(SERVER_ID, 'env-1'))
+
+  handle.uninstall()
+})
+
+test('0.4.0-alpha.1: session/events, session/resumeQueue, agentPresets/label, and worktreeUi/* forward and rewrite ids', async () => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  const historyCache = createSessionHistoryCache()
+  const { handle } = install(gateway, relay, { historyCache, lang: 'zh' })
+
+  // session/events forwards request.address and participates in historyCache using real SessionEventsPage shape
+  relay.invokeValues['session/events'] = {
+    records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1700000000000, data: { text: 'hi' } } }],
+    hasMore: false,
+    cursor: 10,
+  }
+  const eventsArgs = {
+    request: {
+      address: { kind: 'session', sessionId: VIRTUAL_ID },
+      beforeSeq: 5,
+      throughSeq: 10,
+      maxMessages: 20,
+    },
+  }
+  const ev1 = await gateway.rpcBridge('session/events', { args: eventsArgs }, undefined, undefined)
+  assert.equal(ev1.ok, true)
+  assert.equal(relay.invokes.length, 1)
+  assert.equal(relay.invokes[0].namespace, 'session')
+  assert.equal(relay.invokes[0].method, 'events')
+  assert.equal(relay.invokes[0].args.request.address.sessionId, LOCAL_ID)
+  // Second identical read hits historyCache without hitting relay again
+  const ev2 = await gateway.rpcBridge('session/events', { args: eventsArgs }, undefined, undefined)
+  assert.equal(ev2.ok, true)
+  assert.deepEqual(ev2.value, ev1.value)
+  assert.equal(relay.invokes.length, 1, 'session/events page read should be cached like session/page')
+  // Different throughSeq misses cache and hits relay
+  relay.invokeValues['session/events'] = {
+    records: [{ type: 'event', event: { type: 'user/message', seq: 2, time: 1700000001000, data: { text: 'next' } } }],
+    hasMore: false,
+    cursor: 15,
+  }
+  const ev3 = await gateway.rpcBridge(
+    'session/events',
+    { args: { request: { ...eventsArgs.request, throughSeq: 15 } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(ev3.ok, true)
+  assert.equal(ev3.value.cursor, 15)
+  assert.equal(relay.invokes.length, 2, 'different throughSeq must bypass stale cache entry')
+
+  // session/resumeQueue unwraps request.sessionId and returns { accepted: true }
+  relay.invokeValues['session/resumeQueue'] = { accepted: true }
+  const resumeRes = await gateway.rpcBridge('session/resumeQueue', { args: { request: { sessionId: VIRTUAL_ID } } }, undefined, undefined)
+  assert.equal(resumeRes.ok, true)
+  assert.deepEqual(resumeRes.value, { accepted: true })
+  assert.deepEqual(relay.invokes[2].args, { request: { sessionId: LOCAL_ID } })
+
+  // agentPresets/label virtualizes id, resolves built-in chat preset name + server tag, preserves custom name, and passes null through
+  relay.invokeValues['agentPresets/label'] = { id: 'chat', description: 'Built-in chat' }
+  const labelBuiltIn = await gateway.rpcBridge('agentPresets/label', { args: { agentId: VIRTUAL_ID } }, undefined, undefined)
+  assert.equal(labelBuiltIn.ok, true)
+  assert.deepEqual(relay.invokes[3].args, { agentId: LOCAL_ID })
+  assert.deepEqual(labelBuiltIn.value, {
+    id: toVirtual(SERVER_ID, 'chat'),
+    name: '[测试服务器] 聊天模式',
+    description: 'Built-in chat',
+  })
+
+  relay.invokeValues['agentPresets/label'] = { id: 'custom-1', name: 'Ops Reviewer' }
+  const labelCustom = await gateway.rpcBridge('agentPresets/label', { args: { agentId: VIRTUAL_ID } }, undefined, undefined)
+  assert.equal(labelCustom.ok, true)
+  assert.deepEqual(labelCustom.value, {
+    id: toVirtual(SERVER_ID, 'custom-1'),
+    name: '[测试服务器] Ops Reviewer',
+  })
+
+  relay.invokeValues['agentPresets/label'] = null
+  const labelNull = await gateway.rpcBridge('agentPresets/label', { args: { agentId: VIRTUAL_ID } }, undefined, undefined)
+  assert.equal(labelNull.ok, true)
+  assert.equal(labelNull.value, null)
+
+  // worktreeUi/* read/write invokes and follow stream unwrap sessionId
+  assert.equal(isRemoteWrite('worktreeUi/follow'), false)
+  assert.equal(isRemoteWrite('worktreeUi/revisit'), false)
+  assert.equal(isRemoteWrite('worktreeUi/worktreeBases'), false)
+  assert.equal(isRemoteWrite('worktreeUi/worktreeCleanup'), false)
+  assert.equal(isRemoteWrite('forgePanel/worktreeCleanup'), false)
+  assert.equal(isRemoteWrite('worktreeUi/requestWorktree'), true)
+  assert.equal(isRemoteWrite('session/resumeQueue'), true)
+  assert.equal(isRemoteWrite('session/events'), false)
+  assert.equal(isRemoteWrite('agentPresets/label'), false)
+
+  relay.invokeValues['worktreeUi/worktreeBases'] = { current: { ref: 'refs/heads/main', name: 'main' }, defaults: [], local: [], remotes: [] }
+  const wtBases = await gateway.rpcBridge('worktreeUi/worktreeBases', { args: { sessionId: VIRTUAL_ID, query: '' } }, undefined, undefined)
+  assert.equal(wtBases.ok, true)
+  assert.equal(relay.invokes[6].namespace, 'worktreeUi')
+  assert.equal(relay.invokes[6].method, 'worktreeBases')
+  assert.equal(relay.invokes[6].args.sessionId, LOCAL_ID)
+
+  // worktreeCleanup supports immediate read (revision: null) and revision-wait without being treated as a write
+  relay.invokeValues['worktreeUi/worktreeCleanup'] = { revision: 3, status: 'scheduled' }
+  const wtCleanupNow = await gateway.rpcBridge('worktreeUi/worktreeCleanup', { args: { sessionId: VIRTUAL_ID, revision: null } }, undefined, undefined)
+  assert.equal(wtCleanupNow.ok, true)
+  assert.deepEqual(wtCleanupNow.value, { revision: 3, status: 'scheduled' })
+  assert.deepEqual(relay.invokes[7].args, { sessionId: LOCAL_ID, revision: null })
+
+  relay.invokeValues['worktreeUi/worktreeCleanup'] = { revision: 3, status: 'removed' }
+  const wtCleanupWait = await gateway.rpcBridge('worktreeUi/worktreeCleanup', { args: { sessionId: VIRTUAL_ID, revision: 3 } }, undefined, undefined)
+  assert.equal(wtCleanupWait.ok, true)
+  assert.deepEqual(wtCleanupWait.value, { revision: 3, status: 'removed' })
+  assert.deepEqual(relay.invokes[8].args, { sessionId: LOCAL_ID, revision: 3 })
+
+  relay.invokeValues['worktreeUi/requestWorktree'] = undefined
+  const wtReq = await gateway.rpcBridge('worktreeUi/requestWorktree', { args: { sessionId: VIRTUAL_ID, from: 'main', name: 'feat-x' } }, undefined, undefined)
+  assert.equal(wtReq.ok, true)
+  assert.deepEqual(relay.invokes[9].args, { sessionId: LOCAL_ID, from: 'main', name: 'feat-x' })
+
+  // True write is rejected offline while worktreeCleanup is not blocked by the offline write gate
+  relay.transition('offline')
+  const wtWriteOffline = await gateway.rpcBridge('worktreeUi/requestWorktree', { args: { sessionId: VIRTUAL_ID, from: 'main', name: 'feat-y' } }, undefined, undefined)
+  assert.equal(wtWriteOffline.ok, false)
+  assert.equal(wtWriteOffline.error.code, 'remote-offline')
+  relay.transition('online')
+
+  assert.equal(SESSION_STREAM_HOLD_ENDPOINTS.has('worktreeUi/follow'), false)
+  relay.streamFrames = [
+    { directory: '/srv/repo', checkout: { state: 'none' }, worktree: { state: 'idle', blocker: null } },
+  ]
+  const wtFrames = await drained(
+    gateway.wireTap('worktreeUi/follow', { args: { sessionId: VIRTUAL_ID } }, undefined, undefined, undefined, { signal: undefined }),
+  )
+  assert.equal(relay.streams.length, 1)
+  assert.equal(relay.streams[0].namespace, 'worktreeUi')
+  assert.equal(relay.streams[0].method, 'follow')
+  assert.deepEqual(relay.streams[0].args, { sessionId: LOCAL_ID })
+  assert.equal(wtFrames.length, 1)
+  assert.equal(wtFrames[0].directory, '/srv/repo')
+
+  handle.uninstall()
+})
+
+test('0.4.0-alpha.1 compat: rewriteFrame fills missing 0.3 fields in forgePanel/follow without overwriting 0.4 fields', () => {
+  const created = {
+    path: '/srv/wt/feat',
+    branch: 'feat',
+    from: 'refs/heads/main',
+    baseCommit: 'abcdef1',
+    repositoryRoot: '/srv/repo',
+  }
+  const missing = { branchExists: true }
+  const restoration = { phase: 'prepare' }
+  const slimFrame = {
+    directory: '/srv/wt/feat',
+    checkout: { state: 'ready', checkout: { root: '/srv/wt/feat', branch: 'feat', linked: true, commit: 'abcdef1' } },
+    repository: null,
+    readiness: null,
+    changeRequests: [],
+    worktree: { created, missing, restoration },
+    local: null,
+  }
+  const normalized = rewriteFrame('forgePanel/follow', slimFrame, SERVER_ID)
+  assert.deepEqual(normalized.worktree, {
+    editable: false,
+    blocker: null,
+    namePrefix: '',
+    request: null,
+    created,
+    creation: null,
+    failure: null,
+    missing,
+    restoration,
+    waiting: null,
+  })
+  // Simulate 0.3 WorktreeToggle field access paths with zero TypeError
+  assert.equal(normalized.worktree.editable, false)
+  assert.equal(normalized.worktree.request === null ? null : normalized.worktree.request.from, null)
+  assert.equal(normalized.worktree.creation !== null, false)
+
+  // Full 0.3 frame returns exact original reference untouched
+  const fullFrame = {
+    ...slimFrame,
+    worktree: {
+      editable: true,
+      blocker: null,
+      namePrefix: 'dsh-',
+      request: { from: 'refs/heads/main', name: 'feat' },
+      created: null,
+      creation: null,
+      failure: null,
+      missing: null,
+      restoration: null,
+      waiting: null,
+    },
+  }
+  assert.equal(rewriteFrame('forgePanel/follow', fullFrame, SERVER_ID), fullFrame)
+})
+
+test('worktreeUi/follow reopens in place after post-first-frame relay outage and stops on abort, unshared, or unsupported', async () => {
+  const createQueue = () => {
+    const items = []
+    const waiters = []
+    let closed = false
+    let err
+    const wake = () => {
+      while (waiters.length > 0 && (items.length > 0 || err !== undefined || closed)) {
+        const w = waiters.shift()
+        if (items.length > 0) w.resolve({ value: items.shift(), done: false })
+        else if (err !== undefined) {
+          const e = err
+          err = undefined
+          w.reject(e)
+        } else w.resolve({ value: undefined, done: true })
+      }
+    }
+    return {
+      push(v) { items.push(v); wake() },
+      fail(e) { err = e; wake() },
+      finish() { closed = true; wake() },
+      iterable: {
+        [Symbol.asyncIterator]() {
+          return {
+            next() {
+              if (items.length > 0) return Promise.resolve({ value: items.shift(), done: false })
+              if (err !== undefined) {
+                const e = err
+                err = undefined
+                return Promise.reject(e)
+              }
+              if (closed) return Promise.resolve({ value: undefined, done: true })
+              return new Promise((resolve, reject) => { waiters.push({ resolve, reject }) })
+            },
+          }
+        },
+      },
+    }
+  }
+
+  // 1. Outage after first frame reopens in place and delivers new WorktreeUiState without local reset
+  {
+    const gateway = new FakeTypertGateway()
+    const relay = createFakeRelay()
+    const queues = []
+    relay.openStream = (namespace, method, args) => {
+      const q = createQueue()
+      queues.push(q)
+      relay.streams.push({ namespace, method, args })
+      return q.iterable
+    }
+    const { handle } = install(gateway, relay)
+    const ac = new AbortController()
+    const received = []
+    const done = (async () => {
+      for await (const frame of await gateway.wireTap(
+        'worktreeUi/follow',
+        { args: { sessionId: VIRTUAL_ID } },
+        undefined,
+        undefined,
+        ac.signal,
+        { signal: ac.signal },
+      )) {
+        received.push(frame)
+      }
+    })()
+
+    await waitFor(() => queues.length >= 1, { timeoutMs: 2000, intervalMs: 0, maxIterations: 1000, label: 'worktreeUi/follow initial stream opened' })
+    queues[0].push({ directory: '/srv/a', checkout: { state: 'none' }, worktree: { editable: true, blocker: null } })
+    await waitFor(() => received.length >= 1, { timeoutMs: 2000, intervalMs: 5, label: 'worktreeUi/follow first frame received' })
+
+    relay.transition('offline')
+    queues[0].fail(new RelayError('offline', 'link down'))
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(queues.length, 1, 'waits while offline')
+
+    relay.transition('online')
+    await waitFor(() => queues.length >= 2, { timeoutMs: 2000, intervalMs: 5, label: 'worktreeUi/follow stream reopened after online' })
+    queues[1].push({ directory: '/srv/b', checkout: { state: 'none' }, worktree: { editable: false, blocker: null } })
+    await waitFor(() => received.length >= 2, { timeoutMs: 2000, intervalMs: 5, label: 'worktreeUi/follow second frame received' })
+    assert.equal(received[0].directory, '/srv/a')
+    assert.equal(received[1].directory, '/srv/b')
+
+    ac.abort()
+    queues[1].finish()
+    await done
+    handle.uninstall()
+  }
+
+  // 2. Abort during outage terminates immediately without reopening
+  {
+    const gateway = new FakeTypertGateway()
+    const relay = createFakeRelay()
+    const queues = []
+    relay.openStream = () => {
+      const q = createQueue()
+      queues.push(q)
+      return q.iterable
+    }
+    const { handle } = install(gateway, relay)
+    const ac = new AbortController()
+    const received = []
+    const done = (async () => {
+      for await (const frame of await gateway.wireTap(
+        'worktreeUi/follow',
+        { args: { sessionId: VIRTUAL_ID } },
+        undefined,
+        undefined,
+        ac.signal,
+        { signal: ac.signal },
+      )) {
+        received.push(frame)
+      }
+    })()
+    await waitFor(() => queues.length >= 1, { timeoutMs: 2000, intervalMs: 0, maxIterations: 1000, label: 'worktreeUi/follow stream opened before outage abort' })
+    queues[0].push({ directory: '/srv/a', checkout: { state: 'none' }, worktree: {} })
+    await waitFor(() => received.length >= 1, { timeoutMs: 2000, intervalMs: 5, label: 'worktreeUi/follow frame received before outage abort' })
+
+    relay.transition('offline')
+    queues[0].fail(new RelayError('offline', 'link down'))
+    await new Promise((r) => setTimeout(r, 10))
+    ac.abort()
+    await done
+    assert.equal(queues.length, 1, 'aborted stream must not reopen')
+    handle.uninstall()
+  }
+
+  // 3. unshared / forbidden-method / gateway/invocation-unavailable fail immediately without retry
+  for (const code of ['unshared', 'not-shared', 'forbidden-method', 'gateway/invocation-unavailable']) {
+    const gateway = new FakeTypertGateway()
+    const relay = createFakeRelay()
+    const queues = []
+    relay.openStream = () => {
+      const q = createQueue()
+      queues.push(q)
+      return q.iterable
+    }
+    const { handle } = install(gateway, relay)
+    const ac = new AbortController()
+    await assert.rejects(
+      async () => {
+        const stream = await gateway.wireTap(
+          'worktreeUi/follow',
+          { args: { sessionId: VIRTUAL_ID } },
+          undefined,
+          undefined,
+          ac.signal,
+          { signal: ac.signal },
+        )
+        const iter = stream[Symbol.asyncIterator]()
+        const pending = iter.next()
+        await waitFor(() => queues.length >= 1, { timeoutMs: 2000, intervalMs: 0, maxIterations: 1000, label: `worktreeUi/follow stream opened for ${code}` })
+        queues[0].fail(new RelayError(code, code))
+        await pending
+      },
+      (err) => err.code === code,
+    )
+    assert.equal(queues.length, 1, `${code} must not reopen`)
+    ac.abort()
+    handle.uninstall()
+  }
+})
+
+test('R1/T2/T6: in-flight session/events returning after unshared or not-shared never repopulates cache; RPC not-shared never closes live session', async () => {
+  for (const trigger of ['unshared', 'not-shared']) {
+    const gateway = new FakeTypertGateway()
+    const relay = createFakeRelay()
+    const pendingPages = []
+    const origInvoke = relay.invoke.bind(relay)
+    relay.invoke = (namespace, method, args, signal) => {
+      if (relay.state !== 'online') return Promise.reject(new RelayError('offline', 'offline'))
+      if (namespace === 'session' && method === 'events') {
+        return new Promise((resolve, reject) => {
+          pendingPages.push({ resolve, reject })
+        })
+      }
+      if (namespace === 'session' && method === 'rename' && trigger === 'not-shared') {
+        return Promise.reject(new RelayError('not-shared', 'revoked', undefined, 'manual'))
+      }
+      return origInvoke(namespace, method, args, signal)
+    }
+    let failFollow
+    relay.openStream = (_namespace, _method, _args, signal) => ({
+      [Symbol.asyncIterator]() {
+        let sent = false
+        return {
+          next() {
+            if (!sent) {
+              sent = true
+              return Promise.resolve({
+                value: { type: 'snapshot', cursor: 1, records: [], hasMore: false, header: { id: LOCAL_ID, cwd: '/srv/repo' } },
+                done: false,
+              })
+            }
+            return new Promise((resolve, reject) => {
+              failFollow = reject
+              if (signal?.aborted) resolve({ value: undefined, done: true })
+              else signal?.addEventListener('abort', () => resolve({ value: undefined, done: true }), { once: true })
+            })
+          },
+        }
+      },
+    })
+
+    const { handle } = install(gateway, relay)
+    const ac = new AbortController()
+    const followDone = (async () => {
+      try {
+        for await (const _frame of await gateway.wireTap(
+          'session/follow',
+          { args: { request: { address: { kind: 'session', sessionId: VIRTUAL_ID } } } },
+          undefined,
+          undefined,
+          ac.signal,
+          { signal: ac.signal },
+        )) {
+          // wait for closure
+        }
+      } catch {
+        // expected on unshared
+      }
+    })()
+
+    const pageArgs = {
+      request: {
+        address: { kind: 'session', sessionId: VIRTUAL_ID },
+        beforeSeq: 5,
+        throughSeq: 10,
+        maxMessages: 20,
+      },
+    }
+    const seedPageArgs = {
+      request: {
+        address: { kind: 'session', sessionId: VIRTUAL_ID },
+        beforeSeq: 2,
+        throughSeq: 10,
+        maxMessages: 20,
+      },
+    }
+    // Seed one cached page so stats().pageCount proves real eviction (T6)
+    const seedPromise = gateway.rpcBridge('session/events', { args: seedPageArgs }, undefined, undefined)
+    await waitFor(() => pendingPages.length >= 1, { timeoutMs: 2000, intervalMs: 5, label: 'seed session/events request captured' })
+    pendingPages[0].resolve({
+      records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1700000000000, data: { text: 'seed' } } }],
+      hasMore: false,
+      cursor: 10,
+    })
+    assert.equal((await seedPromise).ok, true)
+    assert.equal(handle.historyCacheStats().pageCount, 1)
+
+    const inFlightPage = gateway.rpcBridge('session/events', { args: pageArgs }, undefined, undefined)
+    await waitFor(() => pendingPages.length >= 2 && failFollow !== undefined, { timeoutMs: 2000, intervalMs: 5, label: 'in-flight session/events and session/follow registered' })
+
+    if (trigger === 'unshared') {
+      failFollow(new RelayError('unshared', 'gone', undefined, 'manual'))
+      await waitFor(() => handle.diagnostics().closedSessions.length > 0, { timeoutMs: 2000, intervalMs: 5, label: 'unshared session recorded in closedSessions' })
+      assert.deepEqual(handle.diagnostics().closedSessions, [{ sessionId: VIRTUAL_ID, reason: 'manual' }])
+    } else {
+      const revoked = await gateway.rpcBridge('session/rename', { args: { request: { sessionId: VIRTUAL_ID, title: 'x' } } }, undefined, undefined)
+      assert.equal(revoked.ok, false)
+      assert.equal(revoked.error.code, 'not-shared')
+      // T2: RPC not-shared invalidates cache without falsely registering closedSessions
+      assert.deepEqual(handle.diagnostics().closedSessions, [])
+    }
+
+    // Late-arriving in-flight session/events must neither repopulate cache nor clear closedSessions
+    pendingPages[1].resolve({
+      records: [{ type: 'event', event: { type: 'user/message', seq: 1, time: 1700000000000, data: { text: 'stale' } } }],
+      hasMore: false,
+      cursor: 10,
+    })
+    const lateRes = await inFlightPage
+    assert.equal(lateRes.ok, true)
+    assert.equal(handle.historyCacheStats().pageCount, 0, `${trigger}: stale in-flight page must not repopulate cache`)
+    if (trigger === 'unshared') {
+      assert.deepEqual(handle.diagnostics().closedSessions, [{ sessionId: VIRTUAL_ID, reason: 'manual' }], 'unshared: stale in-flight page must not clear closedSessions')
+    }
+
+    // Subsequent offline session/page must NOT hit the stale page
+    relay.transition('offline')
+    const offlinePage = await gateway.rpcBridge('session/page', { args: pageArgs }, undefined, undefined)
+    assert.equal(offlinePage.ok, false, `${trigger}: offline session/page must miss after revocation`)
+    ac.abort()
+    await followDone
+    handle.uninstall()
+  }
+})
+
+test('T2: session/prompt referencing an unshared session B does not close live shared session A', async () => {
+  const gateway = new FakeTypertGateway()
+  const relay = createFakeRelay()
+  relay.invokeThrow = new RelayError('not-shared', 'referenced session is not shared', undefined, 'manual')
+  const { handle } = install(gateway, relay)
+  const refUri = encodeSessionReferenceUri(toVirtual(SERVER_ID, 'other'))
+
+  const promptRes = await gateway.rpcBridge(
+    'session/prompt',
+    {
+      args: {
+        request: {
+          sessionId: VIRTUAL_ID,
+          content: [{ type: 'text', text: `see ${refUri}` }],
+        },
+      },
+    },
+    undefined,
+    undefined,
+  )
+  assert.equal(promptRes.ok, false)
+  assert.equal(promptRes.error.code, 'not-shared')
+  assert.deepEqual(handle.diagnostics().closedSessions, [], 'referencing an unshared session must not close session A')
+  // Confirm the canonical URI was actually parsed and restored before sending to the relay
+  assert.equal(relay.invokes.length, 1)
+  assert.equal(
+    relay.invokes[0].args.request.content[0].text,
+    `see ${encodeSessionReferenceUri('other')}`,
+  )
+  handle.uninstall()
+})
+
+test('remote workspace management endpoints return specific localized (zh / en) remote-unsupported messages and neutral fallback for other workspace/* calls', async (t) => {
+  const cases = [
+    {
+      endpoint: 'workspace/updateEnvironment',
+      args: { request: { environmentId: toVirtual(SERVER_ID, '#2~env-1'), resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
+      zhMatch: /编辑远程工作区/,
+      enMatch: /Editing remote workspaces/,
+    },
+    {
+      endpoint: 'workspace/checkResources',
+      args: { request: { environmentId: toVirtual(SERVER_ID, '#2~env-1'), resources: [{ kind: 'dir', path: '/srv/w-1' }] } },
+      zhMatch: /编辑远程工作区/,
+      enMatch: /Editing remote workspaces/,
+    },
+    {
+      endpoint: 'workspace/rename',
+      args: { request: { workspaceId: toVirtual(SERVER_ID, 'w-1'), name: 'Renamed' } },
+      zhMatch: /重命名远程工作区/,
+      enMatch: /Renaming remote workspaces/,
+    },
+    {
+      endpoint: 'workspace/delete',
+      args: { request: { workspaceId: toVirtual(SERVER_ID, 'w-1') } },
+      zhMatch: /删除远程工作区/,
+      enMatch: /Deleting remote workspaces/,
+    },
+    {
+      endpoint: 'workspace/create',
+      args: { request: { workspaceId: toVirtual(SERVER_ID, 'w-new'), path: '/srv/new' } },
+      zhMatch: /创建远程工作区/,
+      enMatch: /Creating remote workspaces/,
+    },
+    {
+      endpoint: 'workspace/archiveAllSessions',
+      args: { request: { workspaceId: toVirtual(SERVER_ID, 'w-1') } },
+      zhMatch: /^远程工作区暂不支持此操作，请在服务端本机操作$/,
+      enMatch: /^This action is not supported on remote workspaces yet — run it on the host machine$/,
+    },
+    {
+      endpoint: 'workspace/insertBefore',
+      args: { request: { workspaceId: toVirtual(SERVER_ID, 'w-1'), beforeWorkspaceId: 'lw-1' } },
+      zhMatch: /^远程工作区暂不支持此操作，请在服务端本机操作$/,
+      enMatch: /^This action is not supported on remote workspaces yet — run it on the host machine$/,
+    },
+  ]
+
+  for (const lang of ['zh', 'en']) {
+    const gateway = new FakeTypertGateway()
+    const relay = createFakeRelay()
+    // Even while offline / not connected, unsupported remote workspace endpoints still return remote-unsupported.
+    relay.state = 'offline'
+    relay.handshakeInfo = undefined
+    const { handle } = install(gateway, relay, { lang })
+    t.after(() => handle.uninstall())
+    for (const tc of cases) {
+      const res = await gateway.rpcBridge(tc.endpoint, { args: tc.args }, undefined, undefined)
+      assert.equal(res.ok, false, `${lang} ${tc.endpoint} should fail`)
+      assert.equal(res.error.code, 'remote-unsupported', `${lang} ${tc.endpoint} should return remote-unsupported`)
+      assert.match(res.error.message, lang === 'zh' ? tc.zhMatch : tc.enMatch)
+      assert.doesNotMatch(res.error.message, /远程会话|remote sessions/, `${lang} ${tc.endpoint} should not use generic session wording`)
+    }
+    assert.equal(relay.invokes.length, 0, `${lang}: remote workspace endpoints never enter relay`)
+    assert.equal(gateway.rpcCalls.length, 0, `${lang}: virtual workspace IDs never reach local gateway`)
+
+    // Local workspace calls remain completely unaffected.
+    const localRename = await gateway.rpcBridge(
+      'workspace/rename',
+      { args: { request: { workspaceId: 'local-w-1', name: 'Local' } } },
+      undefined,
+      undefined,
+    )
+    assert.equal(localRename.ok, true)
+    assert.equal(gateway.rpcCalls.length, 1)
+    assert.equal(gateway.rpcCalls[0].endpoint, 'workspace/rename')
+    handle.uninstall()
+  }
+})
+
+test('workspace/checkResources without virtual IDs always passes through locally, even when a remote peer has the same path', async (t) => {
+  const ac = new AbortController()
+  t.after(() => ac.abort())
+  const { gateway, localGate } = createMergeGateway(ac.signal)
+  const relay = createControllableRelay()
+  const { handle } = install(gateway, relay, { lang: 'zh' })
+  t.after(() => handle.uninstall())
+
+  const stream = await gateway.wireStream.open('workspace/follow', { args: {} }, undefined, undefined, ac.signal)
+  const iter = stream[Symbol.asyncIterator]()
+  t.after(() => iter.return?.())
+  const firstFrame = iter.next()
+  await waitForStream(relay, 1)
+  const remoteStream = relay.streams[0]
+
+  localGate.push({
+    type: 'baseline',
+    value: {
+      items: [{ workspaceId: 'lw-1', name: 'Local', path: '/local/app', sessionIds: [] }],
+      environments: [{ environmentId: 'le-1', resources: [{ kind: 'dir', path: '/local/extra' }] }],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  remoteStream.gate.push({
+    type: 'baseline',
+    value: {
+      items: [{ workspaceId: 'rw-1', name: 'Remote', path: '/srv/project', defaultEnvironmentId: 're-1', sessionIds: ['S-1'] }],
+      environments: [{ environmentId: 're-1', resources: [{ kind: 'dir', path: '/srv/project' }, { kind: 'dir', path: '/srv/lib' }] }],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+    },
+  })
+  await firstFrame
+  await iter.next()
+
+  // Adding local /srv/lib to a local workspace (before it is saved in local environments)
+  // must NOT be rejected just because a remote peer also has /srv/lib.
+  const localAddSamePath = await gateway.rpcBridge(
+    'workspace/checkResources',
+    { args: { request: { resources: [{ kind: 'dir', path: '/srv/lib' }] } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(localAddSamePath.ok, true)
+  assert.equal(gateway.rpcCalls.length, 1)
+  assert.equal(gateway.rpcCalls[0].endpoint, 'workspace/checkResources')
+  assert.equal(relay.invokes.length, 0, 'workspace/checkResources must never be relayed')
+
+  const localExisting = await gateway.rpcBridge(
+    'workspace/checkResources',
+    { args: { request: { resources: [{ kind: 'dir', path: '/local/app' }, { kind: 'dir', path: '/local/extra' }] } } },
+    undefined,
+    undefined,
+  )
+  assert.equal(localExisting.ok, true)
+  assert.equal(gateway.rpcCalls.length, 2)
+  assert.equal(relay.invokes.length, 0)
 })

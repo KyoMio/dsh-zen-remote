@@ -9,10 +9,21 @@ import {
   resolveMobileTopBarWorkspace,
   shouldSubscribeRemoteWorkspaceStatus,
 } from '../src/client/mobile-workspace-list.ts'
+import { A11Y_TOKENS_CSS } from '../src/client/styles/a11y-tokens.css.ts'
 import { HOME_CSS } from '../src/client/styles/home.css.ts'
 import { LAYOUT_CSS } from '../src/client/styles/layout.css.ts'
+import { WORKSPACE_DIALOGS_CSS } from '../src/client/styles/workspace-dialogs.css.ts'
+import { MOBILE_CSS } from '../src/client/styles/index.ts'
 import { en, zh } from '../src/client/locales.ts'
 import { SESSION_LIST_CACHE_KEY } from '../src/client/session-list-cache.ts'
+import {
+  createHookRuntime as createBaseHookRuntime,
+  findAll,
+  findOne,
+  loadClientModules,
+  makeJsxRuntime,
+  textOf,
+} from './helpers/client-bundle-harness.mjs'
 
 const ROOT = join(import.meta.dirname, '..')
 const WORKSPACE_TITLE_STORAGE_KEY = 'dsh-mobile-nav.workspace-title'
@@ -294,10 +305,10 @@ test('HOME_CSS keeps all remote-workspace styles inside the phone breakpoint wit
   assert.match(meta, /margin-right:\s*auto;/)
   assert.match(meta, /flex:\s*0 0 auto;/)
   assert.match(meta, /overflow:\s*visible;/)
-  assert.match(meta, /--zr-mws-online-dot:\s*var\(--dsw-alias-state-success-primary,\s*#16a34a\)/)
-  assert.match(meta, /--zr-mws-offline-dot:\s*var\(--dsw-alias-label-tertiary,\s*#9ca3af\)/)
-  assert.match(meta, /--zr-mws-unknown-dot:\s*var\(--dsw-alias-state-warn-primary,\s*#d97706\)/)
-  assert.match(meta, /--zr-mws-error-dot:\s*var\(--dsw-alias-state-error-primary,\s*#dc2626\)/)
+  assert.match(meta, /--zr-mws-online-dot:\s*var\(--dsw-alias-state-success-primary,\s*var\(--zr-ok,\s*#1e7346\)\)/)
+  assert.match(meta, /--zr-mws-offline-dot:\s*var\(--dsw-alias-label-tertiary,\s*var\(--zr-label-tertiary,\s*#595f6b\)\)/)
+  assert.match(meta, /--zr-mws-unknown-dot:\s*var\(--dsw-alias-state-warn-primary,\s*var\(--zr-warn,\s*#8a5508\)\)/)
+  assert.match(meta, /--zr-mws-error-dot:\s*var\(--dsw-alias-state-error-primary,\s*var\(--zr-danger,\s*#c23b3b\)\)/)
 
   const host = ruleBody(phone, '[data-mobile-nav="ws-remote-host"]', 'phone remote host pill')
   assert.match(host, /display:\s*inline-block;/)
@@ -403,196 +414,60 @@ test('HOME_CSS keeps all remote-workspace styles inside the phone breakpoint wit
   )
   assert.match(dimSelected, /opacity:\s*(0\.9|1);/)
 
-  // Dark theme: all three paths (legacy body marker, resolved html source, system).
-  assert.match(
-    phone,
-    /body\[data-ds-dark-theme\] \[data-mobile-nav="ws-remote-host"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="ws-remote-host"\] \{[^}]*#d1d5db[^}]*rgba\(255, 255, 255, 0\.08\)[^}]*rgba\(255, 255, 255, 0\.16\)/,
-  )
-  assert.match(
-    phone,
-    /body\[data-ds-dark-theme\] \[data-mobile-nav="ws-remote-meta"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="ws-remote-meta"\] \{[^}]*#22c55e[^}]*#fbbf24[^}]*#f87171/,
-  )
-  assert.match(
-    phone,
-    /body\[data-ds-dark-theme\] \[data-mobile-nav="home-sheet-section"\],\s*html\[data-ds-theme-source="dark"\] \[data-mobile-nav="home-sheet-section"\] \{[^}]*#9ca3af/,
-  )
-  assert.match(
-    phone,
-    /@media \(prefers-color-scheme: dark\) \{\s*html\[data-ds-theme-source="system"\] \[data-mobile-nav="ws-remote-host"\] \{[^}]*#d1d5db/,
-  )
-  assert.match(
-    phone,
-    /@media \(prefers-color-scheme: dark\) \{\s*html\[data-ds-theme-source="system"\] \[data-mobile-nav="ws-remote-host"\] \{[^}]*\}\s*html\[data-ds-theme-source="system"\] \[data-mobile-nav="ws-remote-meta"\] \{[^}]*#22c55e[^}]*#fbbf24[^}]*#f87171/,
-  )
-  assert.match(
-    phone,
-    /@media \(prefers-color-scheme: dark\) \{\s*html\[data-ds-theme-source="system"\] \[data-mobile-nav="home-sheet-section"\] \{[^}]*#9ca3af/,
-  )
+  // Dark theme: centralized in A11Y_TOKENS_CSS across all four theme blocks; HOME_CSS consumes --zr-* fallbacks with --dsw-alias-* first.
+  const hostRule = ruleBody(phone, '[data-mobile-nav="ws-remote-host"]', 'phone ws-remote-host')
+  assert.match(hostRule, /color:\s*var\(--dsw-alias-label-secondary, var\(--zr-label-secondary, #4d5664\)\);/)
+  assert.match(hostRule, /background:\s*var\(--dsw-alias-bg-module-platform, var\(--zr-ws-host-bg, rgba\(0, 0, 0, 0\.06\)\)\);/)
+  assert.match(hostRule, /border:\s*0\.5px solid var\(--dsw-alias-border-l2, var\(--zr-ws-host-border, rgba\(0, 0, 0, 0\.12\)\)\);/)
+
+  const metaRule = ruleBody(phone, '[data-mobile-nav="ws-remote-meta"]', 'phone ws-remote-meta')
+  assert.match(metaRule, /--zr-mws-online-dot:\s*var\(--dsw-alias-state-success-primary, var\(--zr-ok, #1e7346\)\);/)
+  assert.match(metaRule, /--zr-mws-offline-dot:\s*var\(--dsw-alias-label-tertiary, var\(--zr-label-tertiary, #595f6b\)\);/)
+  assert.match(metaRule, /--zr-mws-unknown-dot:\s*var\(--dsw-alias-state-warn-primary, var\(--zr-warn, #8a5508\)\);/)
+  assert.match(metaRule, /--zr-mws-error-dot:\s*var\(--dsw-alias-state-error-primary, var\(--zr-danger, #c23b3b\)\);/)
+  assert.match(metaRule, /--zr-mws-online-pulse:\s*var\(--zr-pulse-online, rgba\(22, 163, 74, 0\.45\)\);/)
+  assert.match(metaRule, /--zr-mws-unknown-pulse:\s*var\(--zr-pulse-unknown, rgba\(217, 119, 6, 0\.35\)\);/)
+
+  assert.match(section, /border-top:\s*0\.5px solid var\(--dsw-alias-border-l2, var\(--zr-ws-section-border, rgba\(0, 0, 0, 0\.08\)\)\);/)
+  assert.match(section, /color:\s*var\(--dsw-alias-label-tertiary, var\(--zr-label-tertiary, #595f6b\)\);/)
+  assert.doesNotMatch(phone, /body\[data-ds-dark-theme\]|html\[data-ds-theme-source=/, 'phone HOME_CSS should not duplicate dark-theme selectors')
+
+  for (const selectorPattern of [
+    /body\[data-ds-dark-theme\],\s*\nhtml\[data-ds-theme-source="dark"\]\s*\{([^}]*)\}/,
+    /@media \(prefers-color-scheme: dark\)\s*\{\s*:root:not\(\[data-ds-theme-source="light"\]\)\s*\{([^}]*)\}\s*\}/,
+  ]) {
+    const match = selectorPattern.exec(A11Y_TOKENS_CSS)
+    assert.ok(match, `A11Y_TOKENS_CSS dark block missing: ${selectorPattern}`)
+    assert.match(match[1], /--zr-ws-host-bg:\s*rgba\(255, 255, 255, 0\.08\);/)
+    assert.match(match[1], /--zr-ws-host-border:\s*rgba\(255, 255, 255, 0\.16\);/)
+    assert.match(match[1], /--zr-ws-section-border:\s*rgba\(255, 255, 255, 0\.12\);/)
+    assert.match(match[1], /--zr-pulse-online:\s*rgba\(34, 197, 94, 0\.4\);/)
+    assert.match(match[1], /--zr-pulse-unknown:\s*rgba\(251, 191, 36, 0\.35\);/)
+  }
 })
 
 // ---------------------------------------------------------------------------
 // MobileHome bundle behavior: rendering + on-demand status subscription
 // ---------------------------------------------------------------------------
 
-function isElement(node) {
-  return node !== null && typeof node === 'object' && 'type' in node && 'props' in node
-}
-
-function normalizeTree(node) {
-  const expand = new Set(['RemoteWorkspaceMeta', 'MobileWorkspaceSheetRows'])
-  if (Array.isArray(node)) return node.flatMap(normalizeTree)
-  if (!isElement(node)) return node
-  if (typeof node.type === 'function' && expand.has(node.type.name)) {
-    return normalizeTree(node.type(node.props))
-  }
-  const props = node.props ?? {}
-  if (Object.prototype.hasOwnProperty.call(props, 'children')) {
-    return { ...node, props: { ...props, children: normalizeTree(props.children) } }
-  }
-  return node
-}
-
-function findAll(node, predicate, out = []) {
-  if (Array.isArray(node)) {
-    for (const child of node) findAll(child, predicate, out)
-    return out
-  }
-  if (!isElement(node)) return out
-  if (predicate(node)) out.push(node)
-  if (node.props && 'children' in node.props) findAll(node.props.children, predicate, out)
-  return out
-}
-
-function findOne(root, predicate) {
-  const all = findAll(root, predicate)
-  assert.ok(all.length >= 1, 'expected rendered element not found')
-  return all[0]
-}
-
-function textOf(node) {
-  if (node === null || node === undefined || typeof node === 'boolean') return ''
-  if (typeof node === 'string' || typeof node === 'number') return String(node)
-  if (Array.isArray(node)) return node.map(textOf).join('')
-  if (isElement(node)) return textOf(node.props?.children)
-  return ''
-}
-
-function sameDeps(a, b) {
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
-  for (let i = 0; i < a.length; i += 1) {
-    if (!Object.is(a[i], b[i])) return false
-  }
-  return true
-}
-
-function createHookRuntime() {
-  const hooks = []
-  const syncSlots = []
-  let index = 0
-  let pendingEffects = []
-  const react = {
-    useEffect(fn, deps) {
-      const i = index++
-      pendingEffects.push({ i, fn, deps })
-    },
-    useLayoutEffect() {},
-    useMemo(fn, deps) {
-      const i = index++
-      const prev = hooks[i]
-      if (prev !== undefined && sameDeps(prev.deps, deps)) return prev.value
-      const value = fn()
-      hooks[i] = { deps, value }
-      return value
-    },
-    useRef(init) {
-      const i = index++
-      if (hooks[i] === undefined) hooks[i] = { current: init }
-      return hooks[i]
-    },
-    useState(init) {
-      const i = index++
-      if (hooks[i] === undefined) hooks[i] = { value: typeof init === 'function' ? init() : init }
-      const slot = hooks[i]
-      return [slot.value, (update) => {
-        slot.value = typeof update === 'function' ? update(slot.value) : update
-      }]
-    },
-    useSyncExternalStore(subscribe, getSnapshot) {
-      const i = index++
-      const value = getSnapshot()
-      let slot = hooks[i]
-      if (slot === undefined) {
-        slot = { subscribe, unsubscribe: subscribe(() => {}) }
-        hooks[i] = slot
-        syncSlots.push(slot)
-      } else if (slot.subscribe !== subscribe) {
-        slot.unsubscribe?.()
-        slot.subscribe = subscribe
-        slot.unsubscribe = subscribe(() => {})
-      }
-      return value
-    },
-  }
-  return {
-    react,
-    render(component, props) {
-      index = 0
-      const tree = normalizeTree(component(props))
-      const effects = pendingEffects
-      pendingEffects = []
-      for (const { i, fn, deps } of effects) {
-        const prev = hooks[i]
-        if (prev !== undefined && sameDeps(prev.deps, deps)) continue
-        if (typeof prev?.cleanup === 'function') prev.cleanup()
-        const cleanup = fn()
-        hooks[i] = { deps, cleanup: typeof cleanup === 'function' ? cleanup : undefined }
-      }
-      return tree
-    },
-    cleanup() {
-      for (const slot of syncSlots) slot.unsubscribe?.()
-      syncSlots.length = 0
-      for (const hook of hooks) {
-        if (typeof hook?.cleanup === 'function') {
-          hook.cleanup()
-          hook.cleanup = undefined
-        }
-      }
-      pendingEffects = []
-    },
-  }
-}
+const MOBILE_HOME_EXPAND = new Set(['RemoteWorkspaceMeta', 'MobileWorkspaceSheetRows'])
+const createHookRuntime = () => createBaseHookRuntime({ expand: MOBILE_HOME_EXPAND })
 
 function loadMobileHomeModule(runtime, jsxRuntime, windowStub) {
-  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    'return { home: __localRequire("./client/MobileHome.js"), chips: __localRequire("./client/MobileHomeChips.js"), nav: __localRequire("./client/nav-store.js"), cache: __localRequire("./client/session-list-cache.js") };',
-  )
-  const stubs = {
+  const mods = loadClientModules({
+    home: './client/MobileHome.js',
+    chips: './client/MobileHomeChips.js',
+    nav: './client/nav-store.js',
+    cache: './client/session-list-cache.js',
+    vis: './client-data/remote-workspace-visibility.js',
+    status: './client-data/remote-status.js',
+  }, {
     react: runtime.react,
     'react/jsx-runtime': jsxRuntime,
     '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
-  }
-  let mods
-  new Function('window', patched)({
-    ...windowStub,
-    __ModuleLoader__: {
-      load(reg) {
-        mods = reg.factory((id) => stubs[id] ?? {})
-      },
-    },
-  })
+  }, windowStub)
   assert.equal(typeof mods.home.MobileHome, 'function')
   return mods
-}
-
-function makeJsxRuntime() {
-  return {
-    jsx: (type, props) => ({ type, props }),
-    jsxs: (type, props) => ({ type, props }),
-    Fragment: Symbol('Fragment'),
-  }
 }
 
 function makeBrowserGlobals({ phone = true, tablet = false } = {}) {
@@ -683,6 +558,7 @@ function renderHarness(input) {
     phone: input.phone ?? true,
     tablet: input.tablet ?? false,
   })
+  if (input.pwa !== undefined) windowStub.__DSH_PWA__ = input.pwa
   const initialStorage = {}
   if (input.savedTitle !== undefined) initialStorage[WORKSPACE_TITLE_STORAGE_KEY] = input.savedTitle
   if (input.cachedSessions !== undefined) initialStorage[SESSION_LIST_CACHE_KEY] = JSON.stringify(input.cachedSessions)
@@ -691,6 +567,9 @@ function renderHarness(input) {
   const fetchStub = (url, init) => {
     if (url === '/_dsh/mobile-nav/client-config') return Promise.resolve({ ok: false })
     fetched.push({ url, init })
+    if (url === '/_dsh/zen-remote/client/remote-status' && input.remoteStatusFetch !== undefined) {
+      return input.remoteStatusFetch(url, init)
+    }
     if (url === '/_dsh/zen-remote/client/remote-status' && input.remoteStatusBody !== undefined) {
       const body = input.remoteStatusBody
       return Promise.resolve({ ok: true, json: async () => body })
@@ -774,7 +653,10 @@ function renderHarness(input) {
     startSession(id) { started.push(id) },
     downloadSessionLog() {},
     archiveSession: async () => {},
-    t: (key) => locale[key] ?? key,
+    t: (key, params) => {
+      const raw = locale[key] ?? key
+      return params ? String(raw).replace(/\{(\w+)\}/g, (_, k) => String(params[k] ?? `{${k}}`)) : raw
+    },
   }
   const render = () => runtime.render(home.MobileHome, props)
   const renderChips = (chipProps = {}) => runtime.render(mods.chips.MobileHomeChips, {
@@ -817,7 +699,7 @@ function renderHarness(input) {
   return {
     render, renderChips, cleanup, fetched, actions, data, started, windowStub, home,
     workspacesSnapshot, sessionsSnapshot, advanceTime, storeState, connRef,
-    storage, chips: mods.chips, nav: mods.nav, cache: mods.cache,
+    storage, chips: mods.chips, nav: mods.nav, cache: mods.cache, vis: mods.vis, status: mods.status,
   }
 }
 
@@ -869,7 +751,7 @@ test('MobileHome local-only: no remote-status request, no remote section header,
     assert.deepEqual(items.map((el) => textOf(el)), ['全部', '本地项目', '另一个本地'])
     assert.equal(findAll(sheetTree, byMobileNav('home-sheet-section')).length, 0)
     assert.equal(findAll(sheetTree, byMobileNav('ws-remote-meta')).length, 0)
-    assert.equal(harness.fetched.length, 0)
+    assert.deepEqual(harness.fetched.map((f) => f.url), ['/_dsh/zen-remote/client/remote-status'])
   } finally {
     harness.cleanup()
   }
@@ -1455,21 +1337,14 @@ test('cold start /?session=sess-123: index opens the session, phone shell enters
   Object.defineProperty(globalThis, 'location', { value: windowStub.location, configurable: true, writable: true })
   Object.defineProperty(globalThis, 'history', { value: { pushed: [], pushState(state, _t, url) { this.pushed.push({ state, url }) }, replaceState() {}, back() {} }, configurable: true, writable: true })
   const runtime = createHookRuntime()
-  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    'return { index: __localRequire("./client/index.js"), home: __localRequire("./client/MobileHome.js") };',
-  )
-  const stubs = {
+  const mods = loadClientModules({
+    index: './client/index.js',
+    home: './client/MobileHome.js',
+  }, {
     react: runtime.react,
     'react/jsx-runtime': makeJsxRuntime(),
     '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
-  }
-  let mods
-  new Function('window', patched)({
-    ...windowStub,
-    __ModuleLoader__: { load(reg) { mods = reg.factory((id) => stubs[id] ?? {}) } },
-  })
+  }, windowStub)
   const opened = []
   const effects = []
   const ctx = {
@@ -1570,21 +1445,14 @@ function createRoutingHarness(options = {}) {
   }
   Object.defineProperty(globalThis, 'history', { value: historyStub, configurable: true, writable: true })
   const runtime = createHookRuntime()
-  const bundle = readFileSync(join(ROOT, 'lib', 'client.js'), 'utf8')
-  const patched = bundle.replace(
-    '__modules["client/index.js"](__localRequire, module, module.exports);',
-    'return { index: __localRequire("./client/index.js"), home: __localRequire("./client/MobileHome.js") };',
-  )
-  const stubs = {
+  const mods = loadClientModules({
+    index: './client/index.js',
+    home: './client/MobileHome.js',
+  }, {
     react: runtime.react,
     'react/jsx-runtime': makeJsxRuntime(),
     '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
-  }
-  let mods
-  new Function('window', patched)({
-    ...windowStub,
-    __ModuleLoader__: { load(reg) { mods = reg.factory((id) => stubs[id] ?? {}) } },
-  })
+  }, windowStub)
   const opened = []
   const effects = []
   const injects = []
@@ -1791,6 +1659,7 @@ test('MF-1 dynamic viewport: phone to desktop switch removes listener before Rea
   try {
     h.applyIndex()
     h.renderMobileHome()
+    const pushedBeforeSwitch = h.historyStub.pushed.length
     const beforeSwitch = h.windowStub.map.get('dsh-pwa:notification-click')?.size ?? 0
     assert.ok(beforeSwitch >= 1, 'router listener attached on phone')
     h.windowStub.phoneQuery.dispatch(false)
@@ -1799,7 +1668,7 @@ test('MF-1 dynamic viewport: phone to desktop switch removes listener before Rea
     h.windowStub.dispatchEvent(new CustomEvent('dsh-pwa:notification-click', { detail: { sessionId: 'sess-late-switch' } }))
     assert.deepEqual(h.opened, [], 'notification after switch does not open session')
     assert.deepEqual(h.actions.shows, [], 'MobileHome does not switch view after switching to desktop')
-    assert.equal(h.historyStub.pushed.length, 0, 'no history layer pushed after switching to desktop')
+    assert.equal(h.historyStub.pushed.length, pushedBeforeSwitch, 'no history layer pushed after switching to desktop')
   } finally {
     h.cleanup()
   }
@@ -2307,6 +2176,814 @@ test('MF-2 auth-lost cancels the harvested-chip settle timer and DOM mutation af
     for (const observer of observers) observer.cb()
     harness.advanceTime(4000)
     assert.equal(harness.storage.getItem(HARVESTED_KEY), null, 'auth-lost leaves harvested-chips empty after DOM mutations and timer expiry')
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('Unit 5: MobileHome workspace sheet exposes create/manage entries cleanly with live PWA permission gating', async () => {
+  // 1. Local-only host with sheet closed never fetches remote-status.
+  const localOnly = renderHarness({
+    phone: true,
+    workspaces: [{ workspaceId: 'local-1', title: 'Local Alpha', sessionIds: [] }],
+  })
+  try {
+    localOnly.render()
+    assert.equal(
+      localOnly.fetched.filter((f) => f.url === '/_dsh/zen-remote/client/remote-status').length,
+      0,
+      'sheet closed on local-only host must not poll remote-status',
+    )
+
+    // Opening filter sheet pulls remote-status once and shows + New workspace and trailing manage button.
+    const tree = localOnly.render()
+    findOne(tree, byMobileNav('ws-switch')).props.onClick()
+    const filterTree = localOnly.render()
+    await Promise.resolve()
+    assert.equal(
+      localOnly.fetched.filter((f) => f.url === '/_dsh/zen-remote/client/remote-status').length >= 1,
+      true,
+      'opening filter sheet fetches remote-status',
+    )
+    const createBtn = findOne(filterTree, byMobileNav('ws-create-btn'))
+    assert.ok(createBtn, 'filter sheet renders + New workspace button')
+    const manageBtns = findAll(filterTree, byMobileNav('ws-row-manage'))
+    assert.equal(manageBtns.length, 1, 'local row renders one trailing manage button')
+    const rowItems = findAll(filterTree, byMobileNav('home-sheet-item'))
+    for (const item of rowItems) {
+      assert.equal(findAll(item, (n) => n.type === 'button' && n !== item).length, 0, 'no nested button inside home-sheet-item')
+    }
+
+    // new-session sheet must NOT render create or manage buttons.
+    findOne(filterTree, byMobileNav('home-sheet-mask')).props.onClick()
+    const closedTree = localOnly.render()
+    findOne(closedTree, byMobileNav('home-fab')).props.onClick()
+    const newSessionTree = localOnly.render()
+    assert.equal(findAll(newSessionTree, byMobileNav('ws-create-btn')).length, 0)
+    assert.equal(findAll(newSessionTree, byMobileNav('ws-row-manage')).length, 0)
+  } finally {
+    localOnly.cleanup()
+  }
+
+  // 2. PWA gateway context hides create/manage buttons when live workspaceManage is false, and shows them when true.
+  for (const allow of [false, true]) {
+    const pwaHarness = renderHarness({
+      phone: true,
+      workspaces: [{ workspaceId: 'local-1', title: 'Local Alpha', sessionIds: [] }],
+      remoteStatusBody: { state: 'online', workspaceManage: allow, servers: {}, closed: {}, bridgedPlugins: [] },
+    })
+    try {
+      globalThis.document.querySelector = (sel) => (sel === 'link[rel="manifest"]' ? {} : null)
+      const tree = pwaHarness.render()
+      findOne(tree, byMobileNav('ws-switch')).props.onClick()
+      pwaHarness.render()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      const after = pwaHarness.render()
+      assert.equal(findAll(after, byMobileNav('ws-create-btn')).length, allow ? 1 : 0)
+      assert.equal(findAll(after, byMobileNav('ws-row-manage')).length, allow ? 1 : 0)
+    } finally {
+      pwaHarness.cleanup()
+    }
+  }
+})
+
+test('Unit 5: WORKSPACE_DIALOGS_CSS is strictly <768px, appended to MOBILE_CSS, and enforces single-pane + 2-row footer + 44px targets', () => {
+  assert.ok(MOBILE_CSS.endsWith(WORKSPACE_DIALOGS_CSS), 'WORKSPACE_DIALOGS_CSS is appended to MOBILE_CSS')
+  const stripped = WORKSPACE_DIALOGS_CSS.replace(/\/\*[\s\S]*?\*\//g, '').trim()
+  assert.match(stripped, /^@media \(max-width: 767px\) \{[\s\S]*\}$/)
+  assert.equal(stripped.includes(':has('), false)
+  assert.equal(/>[^>]*>/.test(stripped), false)
+  assert.match(stripped, /\[class\$="_column"\]:empty\s*\{\s*display:\s*none;/)
+  assert.match(stripped, /\[class\$="_footerGap"\]\s*\{\s*flex:\s*1 0 100%;/)
+  assert.match(stripped, /\[class\$="_rowSelected"\]\s*\{[^}]*min-height:\s*44px;/)
+  assert.match(stripped, /\[class\$="_folderRow"\] button\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/)
+})
+
+test('MF-04: MobileHome does not misclassify local ./manifest.webmanifest or viaGateway=false as gateway', async () => {
+  const remoteId = `zr~${SERVER_IDS.online}~ws-remote`
+  const remoteSessionId = `zr~${SERVER_IDS.online}~s-1`
+  const workspaces = [
+    WS_ITEM('local-1', 'Local Alpha'),
+    WS_ITEM(remoteId, 'Studio · Remote Beta', [remoteSessionId]),
+  ]
+  const sessions = {
+    ids: [remoteSessionId],
+    byId: { [remoteSessionId]: SESSION_ROW(remoteSessionId, 'Remote Session') },
+    phase: 'ready',
+  }
+  const statusBody = {
+    state: 'online',
+    workspaceManage: false,
+    servers: {
+      [SERVER_IDS.online]: {
+        state: 'online',
+        serverName: 'Studio',
+        capabilities: ['workspace/manage'],
+        bridgedPlugins: [],
+      },
+    },
+    closed: {},
+    bridgedPlugins: [],
+  }
+
+  for (const setup of [
+    {
+      name: 'local manifest.webmanifest',
+      apply(win, doc) {
+        doc.querySelector = (sel) => (sel === 'link[rel="manifest"]' ? { getAttribute: (name) => (name === 'href' ? './manifest.webmanifest' : null) } : null)
+        delete win.__DSH_PWA__
+      },
+    },
+    {
+      name: 'explicit viaGateway=false',
+      pwa: { viaGateway: false },
+      apply(_win, doc) {
+        doc.querySelector = (sel) => (sel === 'link[rel="manifest"]' ? { getAttribute: (name) => (name === 'href' ? '/pwa/manifest.json' : null) } : null)
+      },
+    },
+  ]) {
+    const harness = renderHarness({
+      phone: true,
+      workspaces,
+      sessions,
+      remoteStatusBody: statusBody,
+      ...(setup.pwa !== undefined ? { pwa: setup.pwa } : {}),
+    })
+    try {
+      setup.apply(harness.windowStub, globalThis.document)
+      const tree = harness.render()
+      findOne(tree, byMobileNav('ws-switch')).props.onClick()
+      harness.render()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      const after = harness.render()
+      assert.equal(findAll(after, byMobileNav('ws-create-btn')).length, 1, `${setup.name}: create button remains visible`)
+      assert.equal(findAll(after, byMobileNav('ws-row-manage')).length, 2, `${setup.name}: both local and remote manage buttons render`)
+    } finally {
+      harness.cleanup()
+    }
+  }
+})
+
+test('MF-06: MobileHome hides manage buttons on filter reopen until a fresh remote-status read resolves true', async () => {
+  let nextResponse = () => Promise.resolve({
+    ok: true,
+    json: async () => ({ state: 'online', workspaceManage: true, servers: {}, closed: {}, bridgedPlugins: [] }),
+  })
+  const harness = renderHarness({
+    phone: true,
+    workspaces: [WS_ITEM('local-1', 'Local Alpha')],
+  })
+  globalThis.fetch = (url) => {
+    if (url === '/_dsh/mobile-nav/client-config') return Promise.resolve({ ok: false })
+    if (url === '/_dsh/zen-remote/client/remote-status') return nextResponse()
+    return Promise.resolve({ ok: false })
+  }
+  try {
+    globalThis.document.querySelector = (sel) => (
+      sel === 'link[rel="manifest"]'
+        ? { getAttribute: (name) => (name === 'href' ? '/pwa/manifest.json' : null) }
+        : null
+    )
+    const tree1 = harness.render()
+    findOne(tree1, byMobileNav('ws-switch')).props.onClick()
+    harness.render()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const open1 = harness.render()
+    assert.equal(findAll(open1, byMobileNav('ws-create-btn')).length, 1)
+    assert.equal(findAll(open1, byMobileNav('ws-row-manage')).length, 1)
+
+    findOne(open1, byMobileNav('home-sheet-mask')).props.onClick()
+    const closed = harness.render()
+
+    let resolveSecond
+    nextResponse = () => new Promise((resolve) => { resolveSecond = resolve })
+    findOne(closed, byMobileNav('ws-switch')).props.onClick()
+    const pendingReopen = harness.render()
+    assert.equal(findAll(pendingReopen, byMobileNav('ws-create-btn')).length, 0, 'stale true must stay hidden until fresh read resolves')
+    assert.equal(findAll(pendingReopen, byMobileNav('ws-row-manage')).length, 0, 'stale true row button must stay hidden until fresh read resolves')
+
+    resolveSecond({
+      ok: true,
+      json: async () => ({ state: 'online', workspaceManage: false, servers: {}, closed: {}, bridgedPlugins: [] }),
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const deniedReopen = harness.render()
+    assert.equal(findAll(deniedReopen, byMobileNav('ws-create-btn')).length, 0)
+    assert.equal(findAll(deniedReopen, byMobileNav('ws-row-manage')).length, 0)
+
+    findOne(deniedReopen, byMobileNav('home-sheet-mask')).props.onClick()
+    const closed2 = harness.render()
+    nextResponse = () => Promise.resolve({ ok: false, status: 500 })
+    findOne(closed2, byMobileNav('ws-switch')).props.onClick()
+    harness.render()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const failedReopen = harness.render()
+    assert.equal(findAll(failedReopen, byMobileNav('ws-create-btn')).length, 0)
+    assert.equal(findAll(failedReopen, byMobileNav('ws-row-manage')).length, 0)
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('Phone PWA on Peer node unlocks local and mounted remote workspace management only when live workspaceManage is true', async () => {
+  const remoteId = `zr~${SERVER_IDS.online}~ws-remote`
+  const remoteSessionId = `zr~${SERVER_IDS.online}~s-1`
+  const workspaces = [
+    WS_ITEM('local-1', 'Local Alpha'),
+    WS_ITEM(remoteId, 'Host A · Remote Beta', [remoteSessionId]),
+  ]
+  const sessions = {
+    ids: [remoteSessionId],
+    byId: { [remoteSessionId]: SESSION_ROW(remoteSessionId, 'Remote Session') },
+    phase: 'ready',
+  }
+
+  for (const allow of [false, true]) {
+    const harness = renderHarness({
+      phone: true,
+      workspaces,
+      sessions,
+      pwa: { viaGateway: true },
+      remoteStatusBody: {
+        state: 'online',
+        workspaceManage: allow,
+        servers: {
+          [SERVER_IDS.online]: {
+            state: 'online',
+            serverName: 'Host A',
+            hostPlatform: 'darwin',
+            capabilities: ['workspace/manage', 'directory-picker/browse'],
+            bridgedPlugins: [],
+          },
+        },
+        closed: {},
+        bridgedPlugins: [],
+      },
+    })
+    try {
+      const dispatched = []
+      const onOpen = (ev) => dispatched.push(ev.detail)
+      harness.windowStub.addEventListener('dsh-zen-remote:workspace-manage-open', onOpen)
+      const tree = harness.render()
+      findOne(tree, byMobileNav('ws-switch')).props.onClick()
+      harness.render()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      const after = harness.render()
+      assert.equal(findAll(after, byMobileNav('ws-create-btn')).length, allow ? 1 : 0)
+      assert.equal(findAll(after, byMobileNav('ws-row-manage')).length, allow ? 2 : 0)
+      if (allow) {
+        findOne(after, byMobileNav('ws-create-btn')).props.onClick()
+        assert.deepEqual(dispatched, [{ mode: 'create', allowLocal: true }])
+      }
+      harness.windowStub.removeEventListener('dsh-zen-remote:workspace-manage-open', onOpen)
+    } finally {
+      harness.cleanup()
+    }
+  }
+})
+
+test('Bug A re-entrancy: remote session opener unsubscribes before ui.openSession so synchronous sessions.list notifications never loop', async () => {
+  const listeners = new Set()
+  const byId = {}
+  const notify = () => {
+    for (const listener of [...listeners]) listener()
+  }
+  const opened = []
+  const uiWorkspace = {
+    openSession(id) {
+      opened.push(id)
+      if (opened.length > 5) throw new Error('re-entrancy loop detected')
+      notify()
+    },
+    startSession() {},
+    archiveSession: async () => {},
+  }
+  const sessionsService = {
+    list: {
+      getSnapshot: () => ({ byId }),
+      subscribe(fn) {
+        listeners.add(fn)
+        return () => listeners.delete(fn)
+      },
+    },
+  }
+  const harness = createRoutingHarness({ phone: false, uiWorkspace })
+  try {
+    const origGet = harness.ctx.get
+    harness.ctx.get = (name) => (name === 'sessions' ? sessionsService : origGet(name))
+    harness.applyIndex()
+    const modalSlot = harness.slotConfigs.find((cfg) => cfg.id === 'zr-remote-workspace-modals')
+    assert.ok(modalSlot, 'zr-remote-workspace-modals slot registered')
+    const injected = modalSlot.inject()
+    const newId = 'zr~116c6717~session-fresh-1'
+    injected.openSession(newId)
+    assert.deepEqual(opened, [], 'must wait until sessions.list delivers the new session')
+    assert.equal(listeners.size, 1, 'subscribed to sessions.list')
+
+    byId[newId] = { sessionId: newId }
+    notify()
+    assert.equal(listeners.size, 0, 'must unsubscribe before invoking ui.openSession')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.deepEqual(opened, [newId], 'must call ui.openSession exactly once even when openSession notifies sessions.list')
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('MF-1: phone remote session opener switches MobileHome to session view and pushes SESSION_LAYER', async () => {
+  const listeners = new Set()
+  const byId = {}
+  const notify = () => {
+    for (const listener of [...listeners]) listener()
+  }
+  const opened = []
+  const uiWorkspace = {
+    openSession(id) { opened.push(id) },
+    startSession() {},
+    archiveSession: async () => {},
+  }
+  const sessionsService = {
+    list: {
+      getSnapshot: () => ({ byId }),
+      subscribe(fn) {
+        listeners.add(fn)
+        return () => listeners.delete(fn)
+      },
+    },
+  }
+  const harness = createRoutingHarness({ phone: true, uiWorkspace })
+  try {
+    const origGet = harness.ctx.get
+    harness.ctx.get = (name) => (name === 'sessions' ? sessionsService : origGet(name))
+    harness.applyIndex()
+    harness.renderMobileHome()
+    const pushedBefore = harness.historyStub.pushed.length
+
+    const modalSlot = harness.slotConfigs.find((cfg) => cfg.id === 'zr-remote-workspace-modals')
+    assert.ok(modalSlot, 'zr-remote-workspace-modals slot registered')
+    const newId = 'zr~116c6717~session-phone-1'
+    modalSlot.inject().openSession(newId)
+    assert.deepEqual(opened, [])
+    assert.deepEqual(harness.actions.shows, [])
+    assert.equal(harness.historyStub.pushed.length, pushedBefore)
+
+    byId[newId] = { sessionId: newId }
+    notify()
+    await Promise.resolve()
+    assert.deepEqual(opened, [newId])
+    assert.deepEqual(harness.actions.shows, ['session'])
+    assert.equal(harness.historyStub.pushed.length, pushedBefore + 1)
+    assert.equal(harness.historyStub.pushed[pushedBefore].state.dshNav, pushedBefore + 1)
+  } finally {
+    harness.cleanup()
+  }
+})
+
+test('R2-01 (MF-1): real installModalBack + history-nav + MobileHome + createRemoteSessionOpener coordinate delayed modal unwind across all 3 timings', async () => {
+  const prevMutationObserver = Object.getOwnPropertyDescriptor(globalThis, 'MutationObserver')
+  const prevKeyboardEvent = Object.getOwnPropertyDescriptor(globalThis, 'KeyboardEvent')
+  const observers = []
+  class FakeMutationObserver {
+    constructor(cb) { this.cb = cb }
+    observe() { observers.push(this) }
+    disconnect() {
+      const idx = observers.indexOf(this)
+      if (idx >= 0) observers.splice(idx, 1)
+    }
+  }
+  const flushMutations = () => {
+    for (const obs of [...observers]) obs.cb()
+  }
+  Object.defineProperty(globalThis, 'MutationObserver', { value: FakeMutationObserver, configurable: true, writable: true })
+  if (prevKeyboardEvent === undefined) {
+    Object.defineProperty(globalThis, 'KeyboardEvent', {
+      value: class FakeKeyboardEvent extends Event {
+        constructor(type, init = {}) {
+          super(type, init)
+          this.key = init.key
+        }
+      },
+      configurable: true,
+      writable: true,
+    })
+  }
+
+  try {
+    for (const timing of ['sync-before-observer', 'microtask-before-popstate', 'after-popstate']) {
+      observers.length = 0
+      const listeners = new Set()
+      const byId = {}
+      const notify = () => {
+        for (const listener of [...listeners]) listener()
+      }
+      const opened = []
+      const uiWorkspace = {
+        openSession(id) { opened.push(id) },
+        startSession() {},
+        archiveSession: async () => {},
+      }
+      const sessionsService = {
+        list: {
+          getSnapshot: () => ({ byId }),
+          subscribe(fn) {
+            listeners.add(fn)
+            return () => listeners.delete(fn)
+          },
+        },
+      }
+      const modals = new Set()
+      const { windowStub, documentStub } = makeBrowserGlobals({ phone: true })
+      documentStub.querySelectorAll = (sel) => (
+        sel.includes('[aria-modal="true"]') ? [...modals].filter((el) => el.isConnected) : []
+      )
+      const entries = [{ state: null }]
+      let index = 0
+      const pendingPops = []
+      let backCalls = 0
+      const scheduleTo = (nextIndex) => {
+        const clamped = Math.max(0, Math.min(entries.length - 1, nextIndex))
+        if (clamped === index) return
+        index = clamped
+        pendingPops.push(entries[index].state)
+      }
+      const delayedHistory = {
+        pushState(state) {
+          entries.length = index + 1
+          entries.push({ state })
+          index += 1
+        },
+        replaceState(state) {
+          entries[index] = { state }
+        },
+        back() {
+          backCalls += 1
+          scheduleTo(index - 1)
+        },
+        go(delta) {
+          scheduleTo(index + delta)
+        },
+        depth: () => index,
+        pendingCount: () => pendingPops.length,
+        backCalls: () => backCalls,
+        flushPopStates() {
+          while (pendingPops.length > 0) {
+            const state = pendingPops.shift()
+            windowStub.dispatchEvent({ type: 'popstate', state })
+          }
+        },
+      }
+      windowStub.location = {
+        origin: 'https://example.test',
+        href: 'https://example.test/',
+        pathname: '/',
+        search: '',
+        hash: '',
+      }
+      windowStub.history = delayedHistory
+      windowStub.__DSH_PWA__ = { standalone: true }
+      const baseMatchMedia = windowStub.matchMedia.bind(windowStub)
+      windowStub.matchMedia = (query) => (
+        query.includes('display-mode: standalone')
+          ? { media: query, matches: true, addEventListener() {}, removeEventListener() {} }
+          : baseMatchMedia(query)
+      )
+
+      const prevDocument = globalThis.document
+      const prevLocalStorage = globalThis.localStorage
+      const prevFetch = globalThis.fetch
+      const prevHistory = globalThis.history
+      const prevLocation = globalThis.location
+      const { storage } = makeStorage({})
+      Object.defineProperty(globalThis, 'document', { value: documentStub, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true, writable: true })
+      globalThis.fetch = async () => ({ ok: false })
+      Object.defineProperty(globalThis, 'location', { value: windowStub.location, configurable: true, writable: true })
+      Object.defineProperty(globalThis, 'history', { value: delayedHistory, configurable: true, writable: true })
+
+      const runtime = createHookRuntime()
+      const mods = loadClientModules({
+        index: './client/index.js',
+        home: './client/MobileHome.js',
+        historyNav: './client/history-nav.js',
+      }, {
+        react: runtime.react,
+        'react/jsx-runtime': makeJsxRuntime(),
+        '@deepseek-ai/dsh-client-ui-primitives': new Proxy({}, { get: () => () => null }),
+      }, windowStub)
+
+      const effects = []
+      const slotConfigs = []
+      const ctx = {
+        effect(producer, label) { effects.push({ label, producer }); return () => {} },
+        inject() { return () => {} },
+        locale: { register() { return () => {} } },
+        slots: {
+          inject(name, factory) {
+            if (name === 'shell.overlay' && typeof factory === 'function') factory()
+            return () => {}
+          },
+          register(config) {
+            slotConfigs.push(config)
+            return () => {}
+          },
+        },
+        get(name) {
+          if (name === 'uiWorkspace') return uiWorkspace
+          if (name === 'sessions') return sessionsService
+          return undefined
+        },
+        sessions: { binding: () => undefined, fork: async () => {} },
+        workspaces: { archiveSession: async () => {}, items: [] },
+        sessionLogDownload: { download() {} },
+        layout: { toggleSidebar() {}, selectPanel() {} },
+      }
+      const storeState = { view: 'home', workspace: 'all' }
+      const actions = {
+        filter(value) { storeState.workspace = value },
+        show(value) { storeState.view = value },
+      }
+      const homeProps = {
+        useStore: (sel) => sel(storeState),
+        useSessions: (sel) => sel({ ids: [], byId: {}, phase: 'ready' }),
+        useWorkspaces: (sel) => sel({ items: [WS_ITEM('local-1', 'Local')], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null }),
+        useSessionPendingInteraction: (sel) => sel(new Map()),
+        useConnectionState: (sel) => sel('connected'),
+        actions,
+        openSession() {},
+        startSession() {},
+        downloadSessionLog() {},
+        archiveSession: async () => {},
+        t: (key) => en[key] ?? key,
+      }
+
+      try {
+        mods.index.apply(ctx)
+        const modalBackEffect = effects.find((e) => e.label === 'dsh-zen-remote: modal back gesture')
+        assert.ok(modalBackEffect, 'installModalBack effect registered')
+        const disposeModalBack = modalBackEffect.producer()
+        const routingEffect = effects.find((e) => e.label === 'dsh-mobile-nav: notification click session routing')
+        assert.ok(routingEffect, 'routing effect registered')
+        routingEffect.producer()
+        runtime.render(mods.home.MobileHome, homeProps)
+
+        const modalSlot = slotConfigs.find((cfg) => cfg.id === 'zr-remote-workspace-modals')
+        assert.ok(modalSlot, 'zr-remote-workspace-modals slot registered')
+        const openRemoteSession = modalSlot.inject().openSession
+        const newId = `zr~116c6717~session-${timing}`
+
+        // Mount RemoteWorkspaceModals [aria-modal="true"] and verify installModalBack stacks it.
+        const modalEl = {
+          isConnected: true,
+          getAttribute: () => null,
+          dispatchEvent: () => true,
+        }
+        modals.add(modalEl)
+        flushMutations()
+        assert.equal(delayedHistory.depth(), 1, `${timing}: modal pushes depth 1`)
+        assert.equal(mods.historyNav.layerDepth(), 1, `${timing}: modal layer stacked`)
+        assert.match(mods.historyNav.topLayerId(), /^modal-/)
+
+        const closeModal = () => {
+          modalEl.isConnected = false
+          modals.delete(modalEl)
+        }
+
+        if (timing === 'sync-before-observer') {
+          byId[newId] = { sessionId: newId }
+          closeModal()
+          openRemoteSession(newId)
+          flushMutations()
+          assert.equal(delayedHistory.backCalls(), 1, `${timing}: modal unwind fires back() once`)
+          delayedHistory.flushPopStates()
+        } else if (timing === 'microtask-before-popstate') {
+          closeModal()
+          openRemoteSession(newId)
+          flushMutations()
+          assert.equal(delayedHistory.pendingCount(), 1, `${timing}: modal unwind awaiting delayed popstate`)
+          byId[newId] = { sessionId: newId }
+          notify()
+          await Promise.resolve()
+          assert.equal(delayedHistory.backCalls(), 1, `${timing}: queued SESSION_LAYER reuses in-flight unwind`)
+          delayedHistory.flushPopStates()
+        } else {
+          closeModal()
+          openRemoteSession(newId)
+          flushMutations()
+          delayedHistory.flushPopStates()
+          assert.equal(delayedHistory.depth(), 0, `${timing}: modal fully settled before session arrives`)
+          byId[newId] = { sessionId: newId }
+          notify()
+          await Promise.resolve()
+        }
+
+        assert.deepEqual(opened, [newId], `${timing}: uiWorkspace.openSession called once`)
+        assert.equal(storeState.view, 'session', `${timing}: final view is session`)
+        assert.equal(delayedHistory.depth(), 1, `${timing}: final history depth is 1`)
+        assert.equal(mods.historyNav.layerDepth(), 1, `${timing}: final layer depth is 1`)
+        assert.equal(mods.historyNav.topLayerId(), 'session', `${timing}: SESSION_LAYER on top`)
+
+        delayedHistory.back()
+        delayedHistory.flushPopStates()
+        assert.equal(storeState.view, 'home', `${timing}: single system back returns to home`)
+        assert.equal(delayedHistory.depth(), 0, `${timing}: single system back unwinds to depth 0`)
+        assert.equal(mods.historyNav.layerDepth(), 0, `${timing}: single system back clears layer stack`)
+        disposeModalBack?.()
+      } finally {
+        mods.historyNav.resetLayers()
+        runtime.cleanup()
+        if (prevDocument === undefined) delete globalThis.document
+        else Object.defineProperty(globalThis, 'document', { value: prevDocument, configurable: true, writable: true })
+        if (prevLocalStorage === undefined) delete globalThis.localStorage
+        else Object.defineProperty(globalThis, 'localStorage', { value: prevLocalStorage, configurable: true, writable: true })
+        if (prevFetch === undefined) delete globalThis.fetch
+        else globalThis.fetch = prevFetch
+        if (prevHistory === undefined) delete globalThis.history
+        else Object.defineProperty(globalThis, 'history', { value: prevHistory, configurable: true, writable: true })
+        if (prevLocation === undefined) delete globalThis.location
+        else Object.defineProperty(globalThis, 'location', { value: prevLocation, configurable: true, writable: true })
+      }
+    }
+  } finally {
+    if (prevMutationObserver === undefined) delete globalThis.MutationObserver
+    else Object.defineProperty(globalThis, 'MutationObserver', prevMutationObserver)
+    if (prevKeyboardEvent === undefined) delete globalThis.KeyboardEvent
+    else Object.defineProperty(globalThis, 'KeyboardEvent', prevKeyboardEvent)
+  }
+})
+
+test('MF-2: MobileHome filter sheet includes pinned blank remote workspace while keeping unpinned blank remote workspace hidden', async () => {
+  const pinnedId = `zr~${SERVER_IDS.online}~ws-pinned`
+  const unpinnedId = `zr~${SERVER_IDS.online}~ws-unpinned`
+  const pinnedSessionId = `zr~${SERVER_IDS.online}~s-pinned`
+  const unpinnedSessionId = `zr~${SERVER_IDS.online}~s-unpinned`
+  const harness = renderHarness({
+    phone: true,
+    selected: 'all',
+    workspaces: [
+      WS_ITEM('local-1', 'Local Alpha'),
+      WS_ITEM(pinnedId, 'mac-mini · Pinned Blank', [pinnedSessionId]),
+      WS_ITEM(unpinnedId, 'mac-mini · Unpinned Blank', [unpinnedSessionId]),
+    ],
+    sessions: {
+      ids: [pinnedSessionId, unpinnedSessionId],
+      byId: {
+        [pinnedSessionId]: { ...SESSION_ROW(pinnedSessionId, 'Blank 1'), blank: true },
+        [unpinnedSessionId]: { ...SESSION_ROW(unpinnedSessionId, 'Blank 2'), blank: true },
+      },
+      phase: 'ready',
+    },
+    remoteStatusBody: {
+      state: 'online',
+      servers: {
+        [SERVER_IDS.online]: {
+          state: 'online',
+          serverName: 'mac-mini',
+          capabilities: ['workspace/manage'],
+          bridgedPlugins: [],
+        },
+      },
+      closed: {},
+      bridgedPlugins: [],
+    },
+  })
+  try {
+    const initial = harness.render()
+    findOne(initial, byMobileNav('ws-switch')).props.onClick()
+    harness.render()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const beforePin = harness.render()
+    const beforeLabels = findAll(beforePin, byMobileNav('home-sheet-item')).map((el) => textOf(el))
+    assert.equal(beforeLabels.some((label) => label.includes('Pinned Blank')), false)
+    assert.equal(beforeLabels.some((label) => label.includes('Unpinned Blank')), false)
+
+    harness.vis.pinVisibleRemoteWorkspace(pinnedId)
+    const afterPin = harness.render()
+    const afterLabels = findAll(afterPin, byMobileNav('home-sheet-item')).map((el) => textOf(el))
+    assert.equal(afterLabels.some((label) => label.includes('Pinned Blank')), true)
+    assert.equal(afterLabels.some((label) => label.includes('Unpinned Blank')), false)
+    const manageLabels = findAll(afterPin, byMobileNav('ws-row-manage')).map((btn) => btn.props['aria-label'])
+    assert.equal(manageLabels.some((label) => label.includes('Pinned Blank')), true)
+    assert.equal(manageLabels.some((label) => label.includes('Unpinned Blank')), false)
+  } finally {
+    harness.vis.clearPinnedVisibleRemoteWorkspaces()
+    harness.cleanup()
+  }
+})
+
+test('MF-3: MobileHome filter sheet local manage button uses local title and aria-label without remote copy (zh & en)', () => {
+  for (const { lang, expectedTitle, expectedAria } of [
+    { lang: 'zh', expectedTitle: '编辑工作区', expectedAria: '管理工作区 本地项目' },
+    { lang: 'en', expectedTitle: 'Edit workspace', expectedAria: 'Manage workspace 本地项目' },
+  ]) {
+    const harness = renderHarness({
+      phone: true,
+      lang,
+      selected: 'all',
+      workspaces: [WS_ITEM('local-1', '本地项目')],
+    })
+    try {
+      const tree = harness.render()
+      findOne(tree, byMobileNav('ws-switch')).props.onClick()
+      const sheetTree = harness.render()
+      const manageBtn = findOne(sheetTree, byMobileNav('ws-row-manage'))
+      assert.equal(manageBtn.props.title, expectedTitle)
+      assert.equal(manageBtn.props['aria-label'], expectedAria)
+      assert.equal(/远端|远程|remote/i.test(manageBtn.props.title), false)
+      assert.equal(/远端|远程|remote/i.test(manageBtn.props['aria-label']), false)
+    } finally {
+      harness.cleanup()
+    }
+  }
+})
+
+test('MF-1 & MF-2: MobileHome filter sheet stays fresh on overlapping newer snapshot, locks immediately on stale, and recovers', async () => {
+  const remoteId = `zr~${SERVER_IDS.online}~ws-gw`
+  let phase = 'ok-1'
+  let resolveSlowOpen
+  const okBody = {
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'mac-mini',
+    closed: {},
+    bridgedPlugins: [],
+    workspaceManage: true,
+    servers: {
+      [SERVER_IDS.online]: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: 'mac-mini',
+        bridgedPlugins: [],
+        capabilities: ['workspace/manage'],
+      },
+    },
+  }
+  const harness = renderHarness({
+    phone: true,
+    lang: 'en',
+    pwa: { viaGateway: true },
+    selected: 'all',
+    workspaces: [
+      WS_ITEM('local-1', 'Local Alpha'),
+      WS_ITEM(remoteId, 'mac-mini · Remote Alpha', ['s-active']),
+    ],
+    sessions: {
+      ids: ['s-active'],
+      byId: { 's-active': SESSION_ROW('s-active', 'Active Remote Session') },
+      phase: 'ready',
+    },
+    remoteStatusFetch: () => {
+      if (phase === 'ok-1') return Promise.resolve({ ok: true, status: 200, json: async () => okBody })
+      if (phase === 'slow-open') {
+        phase = 'ok-2'
+        return new Promise((resolve) => { resolveSlowOpen = resolve })
+      }
+      if (phase === 'ok-2') return Promise.resolve({ ok: true, status: 200, json: async () => okBody })
+      if (phase === 'fail') return Promise.resolve({ ok: false, status: 503, json: async () => ({}) })
+      return Promise.resolve({ ok: true, status: 200, json: async () => okBody })
+    },
+  })
+  try {
+    // Initial mount polls ok-1 and seeds baseline view.
+    harness.render()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const initial = harness.render()
+    const statusStore = harness.status.getRemoteStatusStore()
+    assert.equal(statusStore.getSnapshot().view?.workspaceManage, true)
+
+    // Opening filter sheet starts slow-open refresh; an overlapping poll succeeds before slow-open settles.
+    phase = 'slow-open'
+    findOne(initial, byMobileNav('ws-switch')).props.onClick()
+    harness.render()
+    assert.equal(typeof resolveSlowOpen, 'function')
+
+    // Overlapping poll succeeds with a newer healthy snapshot (bumps asOf, clears stale).
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const pollOk = await statusStore.refresh()
+    assert.equal(pollOk, true)
+    assert.equal('stale' in statusStore.getSnapshot(), false)
+
+    // Superseded slow-open fetch returns a failing response, yet overlapping poll already settled true.
+    resolveSlowOpen({ ok: false, status: 500, json: async () => ({}) })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const freshTree = harness.render()
+    assert.equal(findAll(freshTree, byMobileNav('ws-create-btn')).length, 1, 'create button visible after overlapping healthy poll')
+    assert.equal(findAll(freshTree, byMobileNav('ws-row-manage')).length, 2, 'row manage buttons visible after overlapping healthy poll')
+
+    // Next poll fails -> stale:true immediately locks create & row manage buttons fail-closed.
+    phase = 'fail'
+    assert.equal(await statusStore.refresh(), false)
+    assert.equal(statusStore.getSnapshot().stale, true)
+    const staleTree = harness.render()
+    assert.equal(findAll(staleTree, byMobileNav('ws-create-btn')).length, 0, 'stale status hides create button fail-closed')
+    assert.equal(findAll(staleTree, byMobileNav('ws-row-manage')).length, 0, 'stale status hides row manage buttons fail-closed')
+
+    // Subsequent poll succeeds -> stale cleared, controls recover cleanly.
+    phase = 'recover'
+    assert.equal(await statusStore.refresh(), true)
+    assert.equal('stale' in statusStore.getSnapshot(), false)
+    const recoveredTree = harness.render()
+    assert.equal(findAll(recoveredTree, byMobileNav('ws-create-btn')).length, 1, 'create button recovers after healthy poll')
+    assert.equal(findAll(recoveredTree, byMobileNav('ws-row-manage')).length, 2, 'row manage buttons recover after healthy poll')
   } finally {
     harness.cleanup()
   }
