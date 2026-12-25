@@ -637,14 +637,17 @@ test('CompactRemoteDirectoryBrowser filters hidden entries, guards stale respons
   await flushAsync()
   tree = harness.settle('dir-1', () => CompactRemoteDirectoryBrowser(props))
 
-  let options = findNodes(tree, (n) => n.type === 'li' && n.props.role === 'option')
+  let options = findNodes(tree, (n) => n.type === 'li' && n.props.className === 'zr-dir-entry')
   assert.equal(options.length, 1)
+  assert.equal(options[0].props.role, undefined)
+  assert.equal(options[0].props['aria-selected'], undefined)
+  assert.equal(options[0].props['data-selected'], 'false')
   assert.equal(textOf(options[0]).includes('.git'), false)
 
   const hiddenCheckbox = findNodes(tree, (n) => n.type === 'input' && n.props.type === 'checkbox')[0]
   hiddenCheckbox.props.onChange({ target: { checked: true } })
   tree = harness.settle('dir-1', () => CompactRemoteDirectoryBrowser(props))
-  options = findNodes(tree, (n) => n.type === 'li' && n.props.role === 'option')
+  options = findNodes(tree, (n) => n.type === 'li' && n.props.className === 'zr-dir-entry')
   assert.equal(options.length, 2)
 
   const newFolderBtn = findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'New folder')[0]
@@ -2680,9 +2683,11 @@ test('MF-3: local modal states and directory browser emit zero remote copy in zh
     browserTree = reactHarness.settle(`mf3-dir-${cfg.lang}`, () => CompactRemoteDirectoryBrowser(browserProps), 4)
     assert.ok(textOf(browserTree).includes(cfg.browserTitle))
     const crumbs = findNodes(browserTree, (n) => n.type === 'nav')[0]
-    const listbox = findNodes(browserTree, (n) => n.type === 'ul' && n.props.role === 'listbox')[0]
+    const dirList = findNodes(browserTree, (n) => n.type === 'ul' && n.props.className === 'zr-dir-list')[0]
+    assert.ok(dirList)
+    assert.equal(dirList.props.role, undefined)
     assert.equal(crumbs.props['aria-label'], cfg.folderAria)
-    assert.equal(listbox.props['aria-label'], cfg.folderAria)
+    assert.equal(dirList.props['aria-label'], cfg.folderAria)
     const editPathBtn = findNodes(browserTree, (n) => n.type === 'button' && n.props.className === 'zr-dir-btn')[0]
     editPathBtn.props.onClick()
     browserTree = reactHarness.settle(`mf3-dir-${cfg.lang}`, () => CompactRemoteDirectoryBrowser(browserProps), 4)
@@ -3531,4 +3536,443 @@ test('R2 P1 & P2: repeated slow 503 marks stale and locks modal; hung open refre
   const disabledBrowse = findNodes(staleTree, (n) => n.type === 'button' && textOf(n).includes('Browse remote folder'))[0]
   assert.equal(disabledBrowse.props.disabled, true)
   harness.unmount('r2-hung-stale')
+})
+
+test('CompactRemoteDirectoryBrowser uses semantic list, aria-pressed, roving tabIndex, and arrow-key navigation', async () => {
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { CompactRemoteDirectoryBrowser } = load('client/workspace-manage/CompactRemoteDirectoryBrowser.tsx')
+  const tFn = makeTranslator('en')
+
+  const focusLog = []
+  const entryEls = new Map()
+  const listedPaths = []
+  let busy = false
+
+  const baseListing = {
+    path: '/home/dev',
+    home: '/home/dev',
+    crumbs: [{ name: 'dev', path: '/home/dev', hidden: false }],
+    entries: [
+      { name: '.hidden', path: '/home/dev/.hidden', hidden: true },
+      { name: 'alpha', path: '/home/dev/alpha', hidden: false },
+      { name: 'beta', path: '/home/dev/beta', hidden: false },
+      { name: 'gamma', path: '/home/dev/gamma', hidden: false },
+    ],
+    truncated: false,
+  }
+
+  const listDirectory = async (targetPath) => {
+    listedPaths.push(targetPath)
+    return baseListing
+  }
+
+  const renderProps = () => ({
+    open: true,
+    busy,
+    listDirectory,
+    onOpen() {},
+    onClose() {},
+    t: tFn,
+  })
+
+  function bindEntryRefs(tree) {
+    entryEls.clear()
+    const mains = findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryMain')
+    for (const btn of mains) {
+      const el = {
+        path: btn.props.title,
+        focus() { focusLog.push(btn.props.title) },
+      }
+      entryEls.set(btn.props.title, el)
+      if (typeof btn.props.ref === 'function') btn.props.ref(el)
+    }
+  }
+
+  let tree = harness.settle('dir-kbd', () => CompactRemoteDirectoryBrowser(renderProps()))
+  await flushAsync()
+  tree = harness.settle('dir-kbd', () => CompactRemoteDirectoryBrowser(renderProps()))
+  bindEntryRefs(tree)
+
+  // Semantic list: no role="listbox" or role="option" or aria-selected
+  const ul = findNodes(tree, (n) => n.type === 'ul' && n.props.className === 'zr-dir-list')[0]
+  assert.ok(ul)
+  assert.equal(ul.props.role, undefined)
+  assert.equal(ul.props['aria-label'], tFn('wsManage.folderLabel'))
+
+  const items = findNodes(tree, (n) => n.type === 'li' && n.props.className === 'zr-dir-entry')
+  assert.equal(items.length, 3)
+  for (const li of items) {
+    assert.equal(li.props.role, undefined)
+    assert.equal(li.props['aria-selected'], undefined)
+    assert.equal(li.props['data-selected'], 'false')
+  }
+
+  // Initial roving tabIndex: row 0 has 0 on both buttons, rows 1..2 have -1
+  let mains = findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryMain')
+  let enters = findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryEnter')
+  assert.deepEqual(mains.map((b) => b.props.tabIndex), [0, -1, -1])
+  assert.deepEqual(enters.map((b) => b.props.tabIndex), [0, -1, -1])
+  assert.deepEqual(mains.map((b) => b.props['aria-pressed']), [false, false, false])
+
+  // Clicking row 1 sets aria-pressed=true, data-selected="true", and moves roving tabIndex
+  mains[1].props.onClick()
+  tree = harness.settle('dir-kbd', () => CompactRemoteDirectoryBrowser(renderProps()))
+  bindEntryRefs(tree)
+  mains = findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryMain')
+  enters = findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryEnter')
+  const updatedItems = findNodes(tree, (n) => n.type === 'li' && n.props.className === 'zr-dir-entry')
+  assert.deepEqual(mains.map((b) => b.props['aria-pressed']), [false, true, false])
+  assert.deepEqual(updatedItems.map((li) => li.props['data-selected']), ['false', 'true', 'false'])
+  assert.deepEqual(mains.map((b) => b.props.tabIndex), [-1, 0, -1])
+  assert.deepEqual(enters.map((b) => b.props.tabIndex), [-1, 0, -1])
+
+  // ArrowDown moves focus & roving tabIndex to row 2
+  let prevented = 0
+  mains[1].props.onKeyDown({ key: 'ArrowDown', preventDefault() { prevented += 1 } })
+  tree = harness.settle('dir-kbd', () => CompactRemoteDirectoryBrowser(renderProps()))
+  bindEntryRefs(tree)
+  assert.equal(prevented, 1)
+  assert.equal(focusLog[focusLog.length - 1], '/home/dev/gamma')
+  mains = findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryMain')
+  assert.deepEqual(mains.map((b) => b.props.tabIndex), [-1, -1, 0])
+
+  // Home jumps to row 0, End jumps to row 2, ArrowUp moves to row 1
+  mains[2].props.onKeyDown({ key: 'Home', preventDefault() { prevented += 1 } })
+  tree = harness.settle('dir-kbd', () => CompactRemoteDirectoryBrowser(renderProps()))
+  bindEntryRefs(tree)
+  assert.equal(focusLog[focusLog.length - 1], '/home/dev/alpha')
+
+  mains = findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryMain')
+  mains[0].props.onKeyDown({ key: 'End', preventDefault() { prevented += 1 } })
+  tree = harness.settle('dir-kbd', () => CompactRemoteDirectoryBrowser(renderProps()))
+  bindEntryRefs(tree)
+  assert.equal(focusLog[focusLog.length - 1], '/home/dev/gamma')
+
+  mains = findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryMain')
+  mains[2].props.onKeyDown({ key: 'ArrowUp', preventDefault() { prevented += 1 } })
+  tree = harness.settle('dir-kbd', () => CompactRemoteDirectoryBrowser(renderProps()))
+  bindEntryRefs(tree)
+  assert.equal(focusLog[focusLog.length - 1], '/home/dev/beta')
+
+  // ArrowRight enters subdirectory when unlocked, and is blocked when locked (busy=true)
+  const beforeCount = listedPaths.length
+  busy = true
+  tree = harness.settle('dir-kbd', () => CompactRemoteDirectoryBrowser(renderProps()))
+  mains = findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryMain')
+  mains[1].props.onKeyDown({ key: 'ArrowRight', preventDefault() { prevented += 1 } })
+  assert.equal(listedPaths.length, beforeCount, 'ArrowRight must not navigate while locked')
+
+  busy = false
+  tree = harness.settle('dir-kbd', () => CompactRemoteDirectoryBrowser(renderProps()))
+  mains = findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryMain')
+  mains[1].props.onKeyDown({ key: 'ArrowRight', preventDefault() { prevented += 1 } })
+  await flushAsync()
+  tree = harness.settle('dir-kbd', () => CompactRemoteDirectoryBrowser(renderProps()))
+  assert.equal(listedPaths[listedPaths.length - 1], '/home/dev/beta')
+
+  // Unchecking showHidden when a hidden row was active falls back roving tabIndex safely to index 0
+  const hiddenToggle = findNodes(tree, (n) => n.type === 'input' && n.props.type === 'checkbox')[0]
+  hiddenToggle.props.onChange({ target: { checked: true } })
+  tree = harness.settle('dir-kbd', () => CompactRemoteDirectoryBrowser(renderProps()))
+  mains = findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryMain')
+  mains[0].props.onClick() // selects and activates .hidden
+  tree = harness.settle('dir-kbd', () => CompactRemoteDirectoryBrowser(renderProps()))
+  findNodes(tree, (n) => n.type === 'input' && n.props.type === 'checkbox')[0].props.onChange({ target: { checked: false } })
+  tree = harness.settle('dir-kbd', () => CompactRemoteDirectoryBrowser(renderProps()))
+  mains = findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryMain')
+  assert.deepEqual(mains.map((b) => b.props.tabIndex), [0, -1, -1])
+
+  harness.unmount('dir-kbd')
+})
+
+test('CompactRemoteDirectoryBrowser manages inline form auto-focus, layered Escape, and loadDirectory focus preservation', async (t) => {
+  const prevDoc = globalThis.document
+  const focusEvents = []
+  const fakeDocBody = { tag: 'body', focus() { fakeDoc.activeElement = fakeDocBody } }
+  const fakeDoc = {
+    body: fakeDocBody,
+    activeElement: fakeDocBody,
+    addEventListener() {},
+    removeEventListener() {},
+  }
+  globalThis.document = fakeDoc
+  t.after(() => {
+    globalThis.document = prevDoc
+  })
+
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { CompactRemoteDirectoryBrowser } = load('client/workspace-manage/CompactRemoteDirectoryBrowser.tsx')
+  const { ModalDialog } = load('client/a11y/ModalDialog.tsx')
+  const tFn = makeTranslator('en')
+
+  function makeEl(name, parent = null) {
+    const children = new Set()
+    const el = {
+      name,
+      parentElement: parent,
+      children,
+      focus() {
+        fakeDoc.activeElement = el
+        focusEvents.push(name)
+      },
+      contains(target) {
+        if (target === el) return true
+        for (const child of children) {
+          if (child === target || (typeof child.contains === 'function' && child.contains(target))) return true
+        }
+        return false
+      },
+      closest(sel) {
+        if (sel === '[role="dialog"]') return dialogEl
+        return null
+      },
+    }
+    if (parent !== null) parent.children.add(el)
+    return el
+  }
+
+  const dialogEl = makeEl('dialog')
+  const bodyEl = makeEl('body-container', dialogEl)
+  const pathFormEl = makeEl('path-form', dialogEl)
+  const pathInputEl = makeEl('path-input', pathFormEl)
+  const editPathBtnEl = makeEl('edit-path-btn', dialogEl)
+  const mkdirFormEl = makeEl('mkdir-form', dialogEl)
+  const mkdirInputEl = makeEl('mkdir-input', mkdirFormEl)
+  const mkdirTriggerEl = makeEl('mkdir-trigger', dialogEl)
+  const cancelBtnEl = makeEl('cancel-btn', dialogEl)
+  const entryElMap = new Map()
+
+  function syncRefs(tree) {
+    const bodyNode = findNodes(tree, (n) => n.type === 'div' && n.props.className === 'zr-dir-body')[0]
+    if (bodyNode?.props.ref && typeof bodyNode.props.ref === 'object') bodyNode.props.ref.current = bodyEl
+
+    const pathFormNode = findNodes(tree, (n) => n.type === 'form' && n.props.className === 'zr-dir-pathForm')[0]
+    if (pathFormNode?.props.ref && typeof pathFormNode.props.ref === 'object') pathFormNode.props.ref.current = pathFormEl
+
+    const pathInputNode = findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'Enter remote absolute path')[0]
+    if (pathInputNode?.props.ref && typeof pathInputNode.props.ref === 'object') pathInputNode.props.ref.current = pathInputEl
+
+    const editBtnNode = findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Edit path')[0]
+    if (editBtnNode?.props.ref && typeof editBtnNode.props.ref === 'object') editBtnNode.props.ref.current = editPathBtnEl
+
+    const mkdirFormNode = findNodes(tree, (n) => n.type === 'form' && n.props.className === 'zr-dir-mkdir')[0]
+    if (mkdirFormNode?.props.ref && typeof mkdirFormNode.props.ref === 'object') mkdirFormNode.props.ref.current = mkdirFormEl
+
+    const mkdirInputNode = findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'New folder name')[0]
+    if (mkdirInputNode?.props.ref && typeof mkdirInputNode.props.ref === 'object') mkdirInputNode.props.ref.current = mkdirInputEl
+
+    const mkdirTriggerNode = findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'New folder')[0]
+    if (mkdirTriggerNode?.props.ref && typeof mkdirTriggerNode.props.ref === 'object') mkdirTriggerNode.props.ref.current = mkdirTriggerEl
+
+    bodyEl.children.clear()
+    const entryMainNodes = findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryMain')
+    for (const node of entryMainNodes) {
+      let el = entryElMap.get(node.props.title)
+      if (!el) {
+        el = makeEl(`entry:${node.props.title}`, bodyEl)
+        entryElMap.set(node.props.title, el)
+      } else {
+        bodyEl.children.add(el)
+      }
+      if (typeof node.props.ref === 'function') node.props.ref(el)
+    }
+  }
+
+  function settleWithRefs(id, renderFn, rounds = 3) {
+    let tree
+    for (let i = 0; i < rounds; i += 1) {
+      tree = harness.render(id, renderFn)
+      syncRefs(tree)
+      harness.flushEffects(id)
+    }
+    return tree
+  }
+
+  let nextListDeferred = createDeferred()
+  let closeCount = 0
+  let busy = false
+
+  const renderProps = () => ({
+    open: true,
+    busy,
+    listDirectory: () => nextListDeferred.promise,
+    createDirectory: async (parent, name) => `${parent}/${name}`,
+    onOpen() {},
+    onClose() { closeCount += 1 },
+    t: tFn,
+  })
+
+  let tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  nextListDeferred.resolve({
+    path: '/home/dev',
+    home: '/home/dev',
+    crumbs: [{ name: 'dev', path: '/home/dev', hidden: false }],
+    entries: [
+      { name: 'alpha', path: '/home/dev/alpha', hidden: false },
+      { name: 'beta', path: '/home/dev/beta', hidden: false },
+    ],
+    truncated: false,
+  })
+  await flushAsync()
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+
+  const bodyNode = findNodes(tree, (n) => n.type === 'div' && n.props.className === 'zr-dir-body')[0]
+  assert.equal(bodyNode.props.tabIndex, -1)
+
+  // 1. Opening New folder sets aria-expanded=true and auto-focuses mkdirName input
+  let newFolderBtn = findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'New folder')[0]
+  assert.equal(newFolderBtn.props['aria-expanded'], false)
+  newFolderBtn.props.onClick()
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  newFolderBtn = findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'New folder')[0]
+  assert.equal(newFolderBtn.props['aria-expanded'], true)
+  assert.equal(fakeDoc.activeElement, mkdirInputEl, 'opening New folder must auto-focus mkdir input')
+
+  // Escape on mkdirName input closes inline form, restores focus to trigger, and does not call onClose
+  let escapedPrevented = 0
+  let escapedStopped = 0
+  const mkdirInput = findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'New folder name')[0]
+  mkdirInput.props.onKeyDown({
+    key: 'Escape',
+    preventDefault() { escapedPrevented += 1 },
+    stopPropagation() { escapedStopped += 1 },
+  })
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  assert.equal(escapedPrevented, 1)
+  assert.equal(escapedStopped, 1)
+  assert.equal(closeCount, 0)
+  assert.equal(findNodes(tree, (n) => n.type === 'form' && n.props.className === 'zr-dir-mkdir').length, 0)
+  assert.equal(fakeDoc.activeElement, mkdirTriggerEl, 'Escape on mkdir input must restore focus to New folder button')
+
+  // Escape via ModalDialog onEscape while mkdir is open closes mkdir form instead of closing modal
+  findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'New folder')[0].props.onClick()
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  assert.equal(fakeDoc.activeElement, mkdirInputEl)
+  const modalNodeForMkdir = findNodes(tree, (n) => n.type === ModalDialog)[0]
+  modalNodeForMkdir.props.onEscape()
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  assert.equal(closeCount, 0, 'ModalDialog onEscape must close mkdir form before closing dialog')
+  assert.equal(findNodes(tree, (n) => n.type === 'form' && n.props.className === 'zr-dir-mkdir').length, 0)
+  assert.equal(fakeDoc.activeElement, mkdirTriggerEl)
+
+  // 2. Opening Edit path auto-focuses path input; Escape cancels and restores focus to Edit path button
+  findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'Edit path')[0].props.onClick()
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  assert.equal(fakeDoc.activeElement, pathInputEl, 'opening Edit path must auto-focus path input')
+
+  // Escape while locked (busy=true) must not close path edit or modal
+  busy = true
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  findNodes(tree, (n) => n.type === 'form' && n.props.className === 'zr-dir-pathForm')[0].props.onKeyDown({
+    key: 'Escape',
+    preventDefault() {},
+    stopPropagation() {},
+  })
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  assert.equal(findNodes(tree, (n) => n.type === 'form' && n.props.className === 'zr-dir-pathForm').length, 1, 'Escape must not close path form while locked')
+  assert.equal(closeCount, 0)
+
+  busy = false
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'Enter remote absolute path')[0].props.onKeyDown({
+    key: 'Escape',
+    preventDefault() {},
+    stopPropagation() {},
+  })
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  assert.equal(closeCount, 0)
+  assert.equal(findNodes(tree, (n) => n.type === 'form' && n.props.className === 'zr-dir-pathForm').length, 0)
+  assert.equal(fakeDoc.activeElement, editPathBtnEl, 'Escape on path input must restore focus to Edit path button')
+
+  // When both inline forms are closed, ModalDialog onEscape calls onClose
+  findNodes(tree, (n) => n.type === ModalDialog)[0].props.onEscape()
+  assert.equal(closeCount, 1, 'ModalDialog onEscape calls onClose when no inline form is open')
+
+  // 3. loadDirectory preserves focus via .zr-dir-body and focuses first entry after load
+  const alphaEl = entryElMap.get('/home/dev/alpha')
+  alphaEl.focus()
+  assert.equal(fakeDoc.activeElement, alphaEl)
+  nextListDeferred = createDeferred()
+  findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryEnter')[0].props.onClick()
+  assert.equal(fakeDoc.activeElement, bodyEl, 'loadDirectory must move focus to .zr-dir-body before unmounting list')
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  nextListDeferred.resolve({
+    path: '/home/dev/alpha',
+    home: '/home/dev',
+    crumbs: [{ name: 'alpha', path: '/home/dev/alpha', hidden: false }],
+    entries: [
+      { name: 'child1', path: '/home/dev/alpha/child1', hidden: false },
+      { name: 'child2', path: '/home/dev/alpha/child2', hidden: false },
+    ],
+    truncated: false,
+  })
+  await flushAsync()
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  assert.equal(fakeDoc.activeElement, entryElMap.get('/home/dev/alpha/child1'), 'after load completes, focus moves to first entry')
+
+  // 4. If user moves focus to another control inside dialog during load, post-load must not steal focus
+  nextListDeferred = createDeferred()
+  findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryEnter')[0].props.onClick()
+  assert.equal(fakeDoc.activeElement, bodyEl)
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  cancelBtnEl.focus()
+  nextListDeferred.resolve({
+    path: '/home/dev/alpha/child1',
+    home: '/home/dev',
+    crumbs: [{ name: 'child1', path: '/home/dev/alpha/child1', hidden: false }],
+    entries: [{ name: 'leaf', path: '/home/dev/alpha/child1/leaf', hidden: false }],
+    truncated: false,
+  })
+  await flushAsync()
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  assert.equal(fakeDoc.activeElement, cancelBtnEl, 'post-load must not steal focus from user-focused dialog control')
+
+  // 5. Creating a folder selects and focuses the newly created row after refresh
+  findNodes(tree, (n) => n.type === 'button' && textOf(n) === 'New folder')[0].props.onClick()
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  findNodes(tree, (n) => n.type === 'input' && n.props.placeholder === 'New folder name')[0].props.onChange({ target: { value: 'brand-new' } })
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  nextListDeferred = createDeferred()
+  findNodes(tree, (n) => n.type === 'form' && n.props.className === 'zr-dir-mkdir')[0].props.onSubmit({ preventDefault() {} })
+  await flushAsync()
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  assert.equal(fakeDoc.activeElement, bodyEl)
+  nextListDeferred.resolve({
+    path: '/home/dev/alpha/child1',
+    home: '/home/dev',
+    crumbs: [{ name: 'child1', path: '/home/dev/alpha/child1', hidden: false }],
+    entries: [
+      { name: 'aaa', path: '/home/dev/alpha/child1/aaa', hidden: false },
+      { name: 'brand-new', path: '/home/dev/alpha/child1/brand-new', hidden: false },
+    ],
+    truncated: false,
+  })
+  await flushAsync()
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  assert.equal(fakeDoc.activeElement, entryElMap.get('/home/dev/alpha/child1/brand-new'), 'mkdir refresh must focus newly created row')
+
+  // 6. Empty directory load keeps focus safely on .zr-dir-body without throwing
+  nextListDeferred = createDeferred()
+  findNodes(tree, (n) => n.type === 'button' && n.props.className === 'zr-dir-entryEnter')[0].props.onClick()
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  nextListDeferred.resolve({
+    path: '/home/dev/alpha/child1/aaa',
+    home: '/home/dev',
+    crumbs: [{ name: 'aaa', path: '/home/dev/alpha/child1/aaa', hidden: false }],
+    entries: [],
+    truncated: false,
+  })
+  await flushAsync()
+  tree = settleWithRefs('dir-focus', () => CompactRemoteDirectoryBrowser(renderProps()))
+  assert.equal(fakeDoc.activeElement, bodyEl)
+
+  harness.unmount('dir-focus')
 })
