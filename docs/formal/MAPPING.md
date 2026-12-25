@@ -1,8 +1,8 @@
-# ZR-7 形式化模型 ↔ 源码实现逐条对照（R3 修订版，TLC 基线 `140d7c88` / `bd920bc7`，行号同步至 `dev@3e681f3c`）
+# ZR-7 形式化模型 ↔ 源码实现逐条对照（R3 修订版，TLC 基线 `140d7c88` / `bd920bc7` / `dcf64d1d`，子系统 1–4 行号同步至 `dev@3e681f3c`，子系统 5 行号同步至 `feat/workspace-management@dcf64d1d`）
 
-本文记录 `docs/formal/` 下 4 份 TLA+ 规约（`PairingWizardReconnect.tla`、`PluginBridgeRouting.tla`、`GatewayRateLimitAuth.tla`、`OAuthTokenRenewal.tla`）与 `dsh-zen-remote` 源码的逐动作对照、反向变异（able-to-fail）结果、R2 发现与 R3 修复对照，以及模型边界与未建模假设。
+本文记录 `docs/formal/` 下 5 份 TLA+ 规约（`PairingWizardReconnect.tla`、`PluginBridgeRouting.tla`、`GatewayRateLimitAuth.tla`、`OAuthTokenRenewal.tla`、`WorkspaceManagement.tla`）与 `dsh-zen-remote` 源码的逐动作对照、反向变异（able-to-fail）结果、R2 发现与 R3 修复对照，以及模型边界与未建模假设。
 
-- **分支 / 同步基线**：TLC 实测基线仍为 `dev@140d7c88`（子系统 1–3，KMN-22 开源网关鉴权与代理信任对齐）与 `dev@bd920bc7`（子系统 4，`OAuthTokenRenewal.tla`）；本文源码行号与语义对照已按 `dev@3e681f3c` 刷新（未重跑全部 5 项 TLC 配置，故保留上述 TLC 已确认基线 SHA，与源码行号同步基线明确区分）
+- **分支 / 同步基线**：子系统 1–3 行号同步基线 `dev@3e681f3c`（原 TLC 基线 `dev@140d7c88`），子系统 4 行号同步基线 `dev@3e681f3c`（原 TLC 基线 `dev@bd920bc7`），子系统 5（`WorkspaceManagement.tla`）TLC 与行号基线均为 `feat/workspace-management@dcf64d1d`；全部 6 项 TLC 配置已于 `feat/workspace-management@dcf64d1d` 重跑通过（exit 0，0 反例）。
 - **工具**：TLC `2.19`（`/opt/homebrew/bin/tlc` + OpenJDK 17）与 `$pstack-statechart`
 - **R2 修订说明**：消除 `CompleteProbe` 残留硬编码，并以 `ResolveHttpIsHttps` / `ResolveHttpClientIp` 算子把 Gap #3a/#3b 挂接到 cookie 签发与用户限流路径。
 - **R3 修订说明（KMN-22）**：`AuthorizeHttp` 对齐全路由 Bearer 优先且无效/空 Bearer 绝不回退 Cookie（受保护路由 `401`、`/auth/me` 匿名 `200`、`/auth/logout` 仅处理 Bearer 且不清理不匹配 Cookie）；`ResolveHttpIsHttps` / `ResolveHttpClientIp` 对齐 `trustedProxies`（支持 IPv4/IPv6 CIDR、IPv4-mapped IPv6 与 `cloudflare` 关键字展开，HTTP 侧按请求绑定 WeakMap 隔离多实例）；新增显式活跃管理员 `reset_password`（发信、吊销全部 Cookie/Bearer 会话、`otpMintedSession = FALSE`）与已存在管理员 `signup` 拒发（`otpDelivered = FALSE`、`otpSessionsRevoked = FALSE`、`otpMintedSession = FALSE`）两个 OTP 分支，HTTP 鉴权请求与 OTP 请求为互斥请求通道（`HttpAuthCase` 前置 `otpPurpose = "none"`，`OtpCase` 前置 `reqRouteKind = "none"`），`OtpRequest` 为两分支并集；`InvAdminOtpOnlyResetWithoutSession` 同时断言两个管理员分支，取代旧 `InvAdminRefusedAllOtpDelivery`。4 份 TLC 配置全部 exit 0、0 反例（`GatewayRateLimitAuth` 两个配置均为 273 distinct states）。
@@ -89,6 +89,30 @@
 
 ---
 
+## 三之三、子系统 5：`WorkspaceManagement.tla` ↔ 实现
+
+| TLA+ 动作 | 实现位置（`feat/workspace-management@dcf64d1d`） | 语义对照与抽象说明 |
+|---|---|---|
+| `HostSessionToggle` | `src/relay-workspace.ts:1152-1231`（会话活跃状态读取）、`src/relay-workspace.ts:478-480` (`isSessionActive`) | 工作区存在且管理可用、删除确认弹窗空闲时，宿主会话可在 `"idle"` 与 `"active"` 间切换。 |
+| `HostDisableManage` | `src/relay-workspace.ts:546-550` (`policy.allow !== true` -> `403 forbidden-method`)、`src/relay-server.ts:1254-1259,1311-1318` (实时读取 `allowRemoteWorkspaceManage` 并动态计算 `capabilities`) | 宿主热关闭 `allowRemoteWorkspaceManage` 后，`hostAccess` 迁至 `"disabled"`；后续写请求在入口即返回 `403 forbidden-method`，不触碰注册表或 `shareStore`。 |
+| `HostRevokeDevice` | `src/relay-server.ts:1267-1275` (`handleRelay` 校验密钥与角色 -> `401 relay-unauthorized`)、`src/client-routes.ts:1772-1779` (离线 `409 remote-offline` / 无能力 `403 remote-unsupported`) | 吊销设备配对后，`hostAccess` 迁至 `"revoked"`；后续中继写请求在鉴权门禁返回 `401`，零写入。 |
+| `ClientRefreshCapability` | `src/relay-client.ts:1169-1267` (`refreshInfo` 按 `canonicalJson` 比对更新 `capabilities`/`hostPlatform`/`hostHome`)、`src/client/workspace-manage/RemoteWorkspaceModals.tsx:239-248,511-528` (`wasManageableRef` 翻转触发 `abortInFlightNetwork`、`setDeletePhase(prev === 'deleting' ? 'confirm' : prev)` 与 `setCapabilityDropped(true)`) | 闲置或弹窗打开期间刷新感知失能，立即中止在途请求（使旧响应落入 `staleRespPending`）、将 `deleting` 退回 `confirm` 并锁定弹窗控件。 |
+| `ClientShowWorkspace` | `src/merge-streams.ts:391-405` (`forwardVisible` 将工作区登记进 `shown`) | 仅在客户端已连接且允许展示时才把工作区写入 `shown`；未经过此步的隐藏缓存项保持 `wsShown = FALSE`。 |
+| `HostExternalRemove` | `src/relay-workspace.ts:1130-1248`（他端或本机删除工作区） | 宿主空闲工作区被外部删除，置 `wsOnHost = FALSE`、`hostSharesPresent = FALSE` 并清空先前请求结果（供 `ClientFollowRemove` 与 `404` 路径复现）。 |
+| `ClientFollowRemove` | `src/merge-streams.ts:202-211` (`emitRemove` 仅对 `shown.get(id) !== undefined` 递增 `removedWorkspaceEpochs`)、`:743-810` (`case 'remove'` 清理 `sessionHome`/`closedAt`/`remoteArchived`/`remotePinned`/`hiddenSessions`)、`src/intercept.ts:4703-4797` (`purgeRemovedWorkspaceSessions` 清理 `attachedChildrenByParent`/`activeRemoteFollows`/`knownVirtualSessionsByServer`/`remoteSessionCwds`/`closedSessions`/`lastFollowedSession`/`historyCache.deleteSessionFamily`/`workspaceSessionRemovalSinks`)、`src/client/workspace-manage/RemoteWorkspaceModals.tsx:566-569` (编辑弹窗 `workspace === undefined` 时 `closeModal()`) | 单工作区 `remove` 级联清空全部客户端跟踪映射（`clientMapsDirty' = FALSE`），仅在 `wsShown = TRUE` 时递增 `removedEpoch`；若编辑弹窗曾看到该工作区，则立即中止在途请求并关闭弹窗。 |
+| `OpenEditModal` / `OpenDeleteModal` / `UserCloseModal` | `src/client/workspace-manage/RemoteWorkspaceModals.tsx:250-302,675-678` (`closeModal` / `openRequest` 递增 `requestSeqRef` 并调 `abortInFlightNetwork()`；`modalCloseDisabled = controlsLocked && !capabilityDropped`) | 单一 `request` 槽位同一时刻仅打开一种弹窗；关闭弹窗递增代次并中止在途请求（使旧请求转入 `staleRespPending`），重置 `capabilityDropped`。`awaiting_remove` 阶段仅在 `capabilityDropped = TRUE` 时解锁允许用户关闭（置 `lastCloseReason' = "none"`，不伪造 `"delete_done"`）。 |
+| `ClientSubmitEdit` (`Clean` / `UntrustedEnv`) | `src/client-data/workspace-manage.ts:139-150` (`computeEditDiff`)、`src/client/workspace-manage/RemoteWorkspaceModals.tsx:752-780` (`handleEditSubmit` 远端模式不传 `defaultEnvironmentId`) | 覆盖客户端正常请求与伪造/过期 `clientEnvArg = "untrusted"` 两种线上载荷。 |
+| `HostAndClientEdit` (`EditSucceeds` / `EditFoldersFailPartial`) | `src/relay-workspace.ts:831-1122` (`withWorkspaceLock`、`hostResolvedEnvId = existingWorkspace.defaultEnvironmentId` 于 `:875-877`、`workspace/rename` 于 `:912-917`、`workspace/updateEnvironment` 于 `:1052-1057` 返回 `{ ok: false, renamed, foldersUpdated: false, error: { ..., invalidPaths } }`)、`src/client-data/workspace-manage.ts:152-171` (`applyWorkspaceEditFailure` 推进 `baselineTitle`) | 入口校验 `hostAccess`（`403`/`401`）与工作区存在性（`404`）；始终由 `workspaceId` 反查 `defaultEnvironmentId`（忽略 `clientEnvArg`）。阶段 1 改名成功后即使阶段 2 目录更新失败也返回 `edit_partial` 并推进 `baselineTitle' = "new"`，二次重试仅发 `updateEnvironment`，绝不重复 `rename`（`renameCount <= 1`）。 |
+| `ClientSubmitDelete` / `HostAndClientDelete` | `src/client/workspace-manage/RemoteWorkspaceModals.tsx:803-842` (`setDeletePhase('deleting')` -> `'awaiting-follow-remove'`)、`src/relay-workspace.ts:1124-1263` (`openLiveWorkspaceTracker`、循环校验 `session/list` + `checkSessionActivity`/`session/state`、活跃返回 `409 workspace/sessions-active` 零写入、空闲后执行 `workspace/delete` 并逐个调 `options.store.unshare(sessionId, 'manual')`) | 入口校验 `hostAccess`（`403`/`401`）与存在性（`404`）；活跃会话检查原子阻断删除且不改动注册表与 `shareStore`；空闲删除完成后清理宿主分享并让弹窗保持 `awaiting_remove`，不提前关闭。 |
+| `ClientCloseAfterDeleteFollow` | `src/client/workspace-manage/RemoteWorkspaceModals.tsx:574-579` (`!workspacePresent` 时 `closeModal()`) | 仅在客户端投影移除该工作区后关闭删除弹窗，避免关闭瞬间残留幽灵行。 |
+| `DiscardStaleResponse` | `src/client/workspace-manage/RemoteWorkspaceModals.tsx:783,818` (`actionSeq !== actionSeqRef.current \|\| reqSeq !== requestSeqRef.current \|\| controller?.signal.aborted` 丢弃晚到响应) | 已被中止、关闭、消失或失能锁定的旧请求响应到达后直接丢弃，不修改任何弹窗或草稿状态（`staleApplied = FALSE`）。 |
+| `QuiescentDone` | — | 终态（工作区已删且客户端已移除，或宿主已禁/吊销且客户端已同步）自环，避免 `CHECK_DEADLOCK TRUE` 误报合法终态。 |
+
+- **模型验证结果（`WorkspaceManagement.cfg`，TLC 基线 `feat/workspace-management@dcf64d1d`）**：375 distinct states，1,412 states generated，深度 14，10 条领域不变量 + `TypeOK` + `NoDeadlock` 全通过（0 反例，exit 0；全部 17 个关键动作分支均有 > 0 覆盖，含 `EditFirstTrySucceeds`、`EditRetryAfterPartialSucceeds`、`EditReopenSucceeds`、`EditFoldersFailPartial` 与 `UserCloseAwaitingAfterDrop`）。
+- **状态图**：[workspace-management.mmd](./workspace-management.mmd)（17 态 / 42 边，3 个正交区域：`宿主权限与工作区`、`弹窗操作状态机`、`客户端投影与缓存`；报告见 [workspace-management-statechart-report.md](./workspace-management-statechart-report.md)，记录 TLC 375 states / 1,153 steps，90 步留在同一图状态内未绘制，视图隐藏 165 步：`ClientRefreshCapability` 未锁定分支、`DiscardStaleResponse`、`QuiescentDone`）。
+
+---
+
 ## 四、R2 开源发现与 R3 修复对照（全部关闭，模型未弱化）
 
 R2 的 `GatewayRateLimitAuth-finding.cfg` 曾捕获 3 处开源代码行为差异；KMN-22 在代码与模型中同步修复并重新验证：
@@ -129,6 +153,15 @@ R2 的 `GatewayRateLimitAuth-finding.cfg` 曾捕获 3 处开源代码行为差�
 | **Mut3H** | `LogoutClearsCookie` 对任意 Bearer 都清理 Cookie | `InvLogoutMismatchedCookiePreserved` | exit 12（12 distinct states） |
 | **Mut3I** | `AuthorizeHttp` 在 user `empty_bearer` 时回落 `cookie_user` | `InvProtectedRoutesRejectInvalidBearer` | exit 12（10 distinct states） |
 | **Mut3J** | `OtpCase` 对 admin `signup` 置 `otpDelivered = TRUE`（模型变异） | `InvAdminOtpOnlyResetWithoutSession` | exit 12（15 distinct states） |
+| **Mut5A** | `HostAndClientEdit` 重试忽略 `baselineTitle` 无条件重跑 `rename`（反例 State 7 `renameCount = 2`） | `InvEditRetryNeverRepeatsRename` | exit 12（386 generated / 165 distinct states） |
+| **Mut5B** | `HostAndClientDelete` 跳过 `wsSession = "active"` 检查 | `InvActiveSessionBlocksDelete` | exit 12（234 generated / 110 distinct states） |
+| **Mut5C** | `ClientFollowRemove` 在 `~wsShown` 时仍递增 `removedEpoch` | `InvHiddenRemoveNeverBumpsEpoch` | exit 12（18 generated / 15 distinct states） |
+| **Mut5D** | `HostAndClientEdit` 跳过 `hostAccess = "disabled"` 守卫 | `InvRevokedOrDisabledBlocksWrite` | exit 12（147 generated / 76 distinct states） |
+| **Mut5E** | `DiscardStaleResponse` 违规应用晚到响应（`staleApplied' = TRUE`） | `InvStaleResponseDiscarded` | exit 12（273 generated / 123 distinct states） |
+| **Mut5F** | `HostAndClientEdit` 在 `clientEnvArg = "untrusted"` 时采信客户端 `environmentId` | `InvHostResolvesEnvironment` | exit 12（113 generated / 62 distinct states） |
+| **Mut5G** | `HostAndClientDelete` 在 `clientHasWs = TRUE` 时立即关闭删除弹窗 | `InvNoGhostRowAfterDeleteClose` | exit 12（122 generated / 66 distinct states） |
+| **Mut5H** | `ClientFollowRemove` 跳过 `clientMapsDirty` 级联清理 | `InvDeletePurgesClientMaps` | exit 12（18 generated / 15 distinct states） |
+| **Mut5I** | `ClientFollowRemove` 在工作区消失后仍保留编辑弹窗开启 | `InvDisappearAbortsAndCloses` | exit 12（98 generated / 55 distinct states） |
 
 ---
 
@@ -145,3 +178,9 @@ R2 的 `GatewayRateLimitAuth-finding.cfg` 曾捕获 3 处开源代码行为差�
    - **托管 WebRTC 直连桥**（PR #150/#151/#152/#158）：`src/hosted-pwa/direct-bridge.ts` 与 `pwa/direct-client.js`（自适应 ICE 收集截止、收集完成后候选排空防抖、桌面侧会话上限与客户端恢复状态机）。
    - **双栈 UDP STUN 与静态 TURN 配置**（PR #154）：`gateway-server/src/peer-hub/udp-stun.ts`、`gateway-server/src/config.ts` 与 `gateway-server/src/pwa-tunnel/routes.ts`（IPv4/IPv6 双栈 UDP STUN、STUN 主机回退及静态 TURN 凭据下发）。
    - **Web Push SSRF 校验与订阅续订流程**（PR #101/#143）：`lan-gate-server.cjs`（Web Push 端点与 DNS 解析 IP 的 SSRF 校验及异步订阅竞态防护）、`dsh-push.mjs`、`pwa/inject.js` 与 `pwa/sw.js`（VAPID 密钥变更感知重同步与订阅续订队列/代次控制）。
+8. **子系统 5（`WorkspaceManagement.tla`）未建模边界（如实声明）**：
+   - **入口鉴权与在途配置热切换窗口**：`src/relay-workspace.ts:546-550` 在请求入口检查 `policy.allow`；若请求通过入口校验后 `allowRemoteWorkspaceManage` 才热翻转为 `false`，当前请求仍可能完成，下一请求立即返回 `403 forbidden-method`，且客户端 `refreshInfo()` 感知后立即锁定弹窗。
+   - **React 提交微任务与兜底超时**：`RemoteWorkspaceModals.tsx:566-569` 的消失关窗 `useEffect` 在 React commit 微任务运行（渲染层 `:1035` 已同帧卸载编辑表单）；`RemoteWorkspaceModals.tsx:580-584` 的 `deleteFollowTimeoutMs`（默认 `3000ms`）兜底防卡死定时器未建模为连续时钟；模型将 `check-resources` 与 `edit_save` 的中止路径合并为 `inFlight = "edit_save"`。
+   - **单工作区抽象与单调失能**：模型覆盖单个代表性工作区、单弹窗槽位、单调 `hostAccess`（`"ok" -> "disabled" | "revoked"`）与有界 `removedEpoch \in {0, 1}`，未展开 `workspace/create` 自动创建空会话、`src/remote-fs.ts` 文件系统路径/白名单校验、多客户端并发以及 `eventRemovalSinks`（注：`eventRemovalSinks` 仅在整机移除 `purgeRemovedServer` `:4701` 触发，单工作区移除走 `workspaceSessionRemovalSinks` `:4795`）。
+   - **运行态 `src/relay-workspace.ts:1249` `waitForRemove(500)`**：宿主删除后的 500ms 等待窗口折叠为 `HostAndClientDelete` 内的 `unshare` 清理步骤；实际实现中若 follow 流卡顿超过 500ms 仍会继续执行 `unshare` 并返回 `200`。
+   - **全量 6 项 TLC 配置重跑记录（`feat/workspace-management@dcf64d1d`）**：`WorkspaceManagement.cfg`（1,412 generated / 375 distinct / depth 14，审计修正 `renameCount'` 冲突与 `capabilityDropped` 解锁关窗后重跑）、`PairingWizardReconnect.cfg`（1,265 / 251 / 15）、`PluginBridgeRouting.cfg`（925 / 94 / 6）、`GatewayRateLimitAuth.cfg`（1,727 / 273 / 5）、`GatewayRateLimitAuth-finding.cfg`（1,727 / 273 / 5）、`OAuthTokenRenewal.cfg`（138,847 / 17,536 / 22），均 exit 0、0 反例。
