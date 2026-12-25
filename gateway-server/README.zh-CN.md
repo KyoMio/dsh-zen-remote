@@ -31,7 +31,7 @@ docker compose up -d
 docker compose logs -f zr-gateway
 ```
 
-如需锁定版本而非 `latest`，可将 `image:` 改为 `kyomio/zen-remote-gateway:0.2` 或 `kyomio/zen-remote-gateway:0.2.7`。
+如需锁定版本而非 `latest`，可将 `image:` 改为 `kyomio/zen-remote-gateway:0.2` 或 `kyomio/zen-remote-gateway:0.2.8`。
 
 ### 方式二：`docker run` / 本地源码构建
 

@@ -20,7 +20,7 @@ v1.0.0（fork 自 [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-
 
 设置区块挂在 DSH「插件」页的 `plugins.row.config` 槽位上（`src/client/settings/`），是 2.0 唯一的配置与管理界面：
 
-- **主服务端区块**：角色（角色卡里带两角色共用的**设备名称**字段，即 `serverName`：host 上是其他设备侧边栏分组标题里的名字；子客户端侧改名后向其已配对的各主服务端单向广播，不再由服务端反写）→ 网关与反代（host/port/可信反代/限流）→ 配对（先选设备角色、显示书面指引，再生成）→ 设备列表（名称、角色、最近在线、是否订阅推送；改名 / `set-role` / 吊销）→ 推送（各策略字段 + 测试推送）→ 远程共享（闲置时长、自动开启、已共享会话列表与一键全关）；
+- **主服务端区块**：角色（角色卡里带两角色共用的**设备名称**字段，即 `serverName`：host 上是其他设备侧边栏分组标题里的名字；子客户端侧改名后向其已配对的各主服务端单向广播，不再由服务端反写）→ 网关与反代（host/port/可信反代/限流）→ 配对（先选设备角色、显示书面指引，再生成）→ 设备列表（名称、角色、最近在线、是否订阅推送；改名 / `set-role` / 吊销）→ 推送（各策略字段 + 测试推送）→ 远程共享（闲置时长、自动开启、已共享会话列表与一键全关，以及远程工作区管理开关 `allowRemoteWorkspaceManage` 与允许根目录 `remoteWorkspaceRoots`，向导 `GatewayWizard.tsx` 高级项同步提供这两项配置）；
 - **子客户端区块**：角色（设备名称同一字段，作为配对时注册到各服务端的名字）→ 服务端地址与配对（配对按角色卡里的设备名称注册，名字非法时配对按钮禁用）→ **已配对服务端列表**：卡片标题带「已配对 N / 8 台」徽标，逐台显示显示名（重名自动带 `-1`/`-2`）、地址与连接状态（已连接 / 离线倒计时 / 令牌已吊销 / 不兼容），行级操作「立即重连」（离线时）、「重新配对」（地址回填输入框）、「移除」，列表底部「全部移除」；**最多同时连接 8 台主服务端**，配满时红字标注上限并禁用新地址的配对按钮，输入已有地址仍可覆盖重配令牌 → 连接状态（汇总状态灯与 M / N 台在线明细）→ 诊断（全局拦截器状态 + 逐台服务端的接口指纹差异组、运行时不兼容记录与插件桥状态）；
 - **经网关打开时只读**：手机或其它浏览器经网关打开设置页可以看，但生成配对码、改角色、吊销这些管理动作被拒绝（带 `x-zen-remote-via` 标记的请求一律拒绝 POST）——设备丢了也没法用它再配出新设备；
 - 角色判定读的是 configForms 行文档里的已保存角色；行文档答不上来时回退探测 `/_dsh/mobile-nav/client-config`（该路由两角色都注册，报的是合并后的生效角色）。
@@ -44,7 +44,7 @@ v1.0.0（fork 自 [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-
 - 面板长尾：远程会话里带会话 id 的调用自动走中继；改动摘要 / diff 是例外路径——它们不走 typert 网关而是 plain-HTTP GET，浏览器侧的 fetch 包装把带虚拟 id 的 `/api/changes.*` 请求改写到子客户端路由 `/_dsh/zen-remote/client/http/<route>` 再经中继；离线时写一律本地拒绝，`terminal/follow` 与 DSH 0.2.2+ 的 `terminal/attach` 也按写处理（附带会接管终端的输入控制权，离线放行等于悄悄抢走一条不在线连接的控制权，所以离线即拒绝）；`terminal/attach` 是双工流：拦截器不半关闭宿主的上行收件箱，把它和 mux 上行窗口一起交给中继客户端的泵（`/v1/stream-uplink`，单飞行合批、严格保序），键盘输入与 resize 在远程终端上照常生效；认不准数据来源的面板直接隐藏，而不是显示本机错误数据（清单见根 README「已知限制」）。
 - **关闭的会话与断线恢复**：服务端关闭某会话的远程（或它被闲置休眠扫掉）时，该会话**从侧边栏列表隐藏**——按「已归档」处理（宿主 `sessionVisible` 在默认筛选下不显示 archived 里的会话），打开「显示已归档」筛选仍能找到。唯一的例外是此刻正打开的会话页：页面停在原处——关闭不重试，已出过帧的会话流也不再报错，静默保持到页面自己关掉它（宿主把会话流的任何终止错误都渲染成对话区顶部的「历史加载失败：…」，而关闭原因只该由横幅表达）；若之后服务端重新共享、又有对它的调用成功，关闭记录随之清掉，这条流改为**正常结束**——宿主把它当作载具恢复、带着新历史自动重开。零帧的会话流、其他面板的流以及对它的 typert 单次请求仍以错误结束，但文字统一为「远程已关闭」，不透出服务端的内部报错（改动摘要 / diff 走的 plain-HTTP 转发例外：那里仍是只带错误码的 403）。composer 横幅显示「远程已关闭」及原因，输入经 composer-block 禁用；当前会话绝不进 archived（否则宿主守卫 `clearArchivedCurrent` 会把正打开的页踢回首页，横幅就无从显示），用户切到别的会话后（当前会话信号来自宿主持久化的选择存储，逐帧读取、另有 1 秒轮询兜底）它才转为隐藏。服务端重新共享（id 回到某工作区的 `sessionIds`）即从 archived 移出、回到正常位置。服务端断线期间已打开的远程会话页保持原状：会话流与任务列表类面板在中继恢复后自动续上——已出过帧的流以干净 end 结束，宿主界面把它当作载具错误立即重开、拿到恢复后的新快照；零帧的原位重开，重开同样走退避（1 秒起翻倍、上限 30 秒）。「远程已关闭」与「暂时只读」是真判决，不在续上之列；文件树变更与终端面板断线后需重新打开。
 
-这些部件的数据源是 `GET /_dsh/zen-remote/client/remote-status`，该路由**三种角色都注册**（host 上应答空的 `{state:'unpaired'}` 结论，桌面端 App 里切角色不用换代码路径）；多服务端下该路由按 `serverId` 在 `servers` 字典里给出每台自己的结论（状态 / 版本差异 / 服务端名 / 已桥接插件），顶层字段保留首台服务端的结论以兼容旧页面，标题行图标与 composer 横幅都按当前打开会话的虚拟 id 取**所属那台**的结论。client 前缀下其余路由（claim 配对代理、连接状态、立即重连、移除/全部移除、unshare、plain-HTTP 转发，以及 peer 角色的节点管理路由）在连接角色（client / peer）挂载，host 角色对它们一律 404（最小暴露面）。
+这些部件的数据源是 `GET /_dsh/zen-remote/client/remote-status`，该路由**三种角色都注册**（host 上应答空的 `{state:'unpaired'}` 结论，桌面端 App 里切角色不用换代码路径）；多服务端下该路由按 `serverId` 在 `servers` 字典里给出每台自己的结论（状态 / 版本差异 / 服务端名 / 已桥接插件 / 握手扩展字段 `capabilities`、`hostHome` 与 `hostPlatform`），顶层保留首台服务端的连接状态字段以兼容旧页面，而顶层 `workspaceManage` 始终反映当前本机自身的 `allowRemoteWorkspaceManage` 开关（多服务端/host 模式下开启时顶层 `hostHome` 与 `hostPlatform` 同样为本机值）；标题行图标、composer 横幅与远程工作区管理组件均按所属 `serverId` 取对应结论。client 前缀下其余路由（claim 配对代理、连接状态、立即重连、移除/全部移除、unshare、plain-HTTP 转发、6 条显式 `serverId` 的远程工作区代理路由 `/_dsh/zen-remote/client/servers/<serverId>/{fs/list,fs/mkdir,workspaces/create,workspaces/check-resources,workspaces/edit,workspaces/delete}`，以及 peer 角色的节点管理路由）在连接角色（client / peer）挂载，host 角色在通过准入与 `via-gateway`（`403 via-gateway`）前置校验后，除 `remote-status`、`debug-report` 与 `telemetry-{preview,ack,step}` 外对其余路由返回 404（最小暴露面；经网关转发的 `debug-report` 或遥测请求会在进入 host 角色分派前先被 `403 via-gateway` 拦截）。
 
 ### 桌面端门之外生效的部件清单
 
@@ -62,6 +62,10 @@ v1.0.0（fork 自 [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-
 | 产物下载/分享按钮 | `deliverables.file.actions` / `deliverables.review.file.actions` / `sidebar.right.tab.document.actions` / `sidebar.right.tab.document.unpreviewable` | client / peer（远程会话）与手机 PWA 网关上下文 |
 | 远程分组（流合并进侧边栏） | `workspace/follow` 全局流的运行时包装 | client / peer |
 | 远程工作区侧栏增强（`installRemoteWorkspaceSidebar`）与显隐同步（`installRemoteWorkspaceVisibility`） | 侧栏 DOM 增强效果（仅远程工作区行生效） | client / peer |
+| 远程工作区入口守卫（`installRemoteWorkspaceGuard`） | 桌面门前 DOM 拦截效果（`host` 角色跳过；`viaGateway` 下须 `workspaceManage === true` 才放行编辑/删除弹窗） | client / peer |
+| 远程工作区管理样式（`WORKSPACE_MANAGE_CSS`，`src/client/styles/workspace-manage.css.ts`） | 桌面门前 `ctx.effect` 注入 `<style>`（限定自有选择器，不干扰宿主桌面端） | 所有角色（供门外工作区弹窗、目录浏览器与头部按钮复用） |
+| 侧栏工作区头部分体下拉按钮（`RemoteWorkspaceHeaderAction`） | `sidebar.workspaces.header.action`（仅渲染分体下拉按钮 `data-split="chevron"` 以触发 `#zr-remote-ws-add-menu`，主添加按钮仍由 DSH 自身提供） | client / peer（`host` 角色返回空） |
+| 统一远程/本机工作区管理弹窗（`RemoteWorkspaceModals`） | `shell.overlay`（承载新建/编辑/删除工作区与目录浏览器弹窗及 `#zr-remote-ws-add-menu` 菜单） | 所有角色（按需响应打开请求） |
 | 模型分组归属标注（`installModelGroupSide`） | 模型菜单分组 DOM 效果 | client / peer |
 
 上述门外设置页、配对向导与远程部件统一复用客户端共享无障碍原语：`ModalDialog`（`src/client/a11y/ModalDialog.tsx`）、`useFocusTrap`（`src/client/a11y/useFocusTrap.ts`）、`FormField`（`src/client/FormField.tsx`）、`LiveRegion`（`src/client/LiveRegion.tsx`）以及复合控件键盘导航原语 `src/client/a11y/roving.tsx`，其样式与焦点环均限定在插件自有选择器下，不干扰宿主桌面端。门外留下的只有这些；手机外壳本体（两级页面栈、composer 重排、手势、调试徽章）仍受门与 `<768px` 断点的双重约束，桌面 ≥1024px 逐像素 no-op 的硬约束不变。
@@ -79,7 +83,7 @@ v1.0.0（fork 自 [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-
 启动永远落在这一屏（推送深链直达会话除外），不再是桌面抽屉的窄屏版本：
 
 - 会话按圆角卡片排列（左侧头像色块 + 标题/状态两行 + 右侧时间），运行中的会话带状态点；
-- 顶部就是当前 workspace 名，点开弹出切换单（含「全部」）；
+- 顶部就是当前 workspace 名，点开弹出切换单（含「全部」、以及可新建/编辑本机与具备管理能力的远端工作区入口，复用 `RemoteWorkspaceModals` 与目录浏览器）；
 - 会话列表上方一条可横滑的插件入口 chips（文件浏览、用量、Session log 等，按你实际装的插件动态出现）：手写适配的几个之外，**任何在官方侧栏注册了快捷入口的插件都会被自动发现**，装上就长出对应 chip，卸载后自动消失，不用等插件适配更新；行尾「···」打开显隐自定义单，选择保存在本地，刷新后还在；
 - 右下「＋ 新建会话」文字胶囊，点按直接在当前 workspace 建会话；
 - 右上角设置图标是官方设置弹窗的入口（迁到这里，不再挤在抽屉里）。
@@ -99,7 +103,7 @@ v1.0.0（fork 自 [mexiaosqwq/dsh-web-mobile](https://github.com/mexiaosqwq/dsh-
 输入区整个按 app 输入条的思路重排：
 
 - 底排控件全部图标化（附件 · 权限 · 模型 · 上下文环 · 发送），不再是挤在一起的文字按钮；
-- 权限、模型这两个官方弹出菜单被 CSS 整成从底部升起的 sheet 样式（结构还是官方的，只换了皮肤）；
+- 权限、模型这两个官方弹出菜单被 CSS 整成从底部升起的 sheet 样式（结构还是官方的，只换了皮肤；为兼容新版浏览器 CSS Anchor Positioning，`src/client/styles/composer.css.ts` 显式重置 `position-area: none`、`position-anchor: auto` 与 `position-try-fallbacks: none`，防止底部弹窗被锚点定位拉偏）；
 - `conversation.input.dock` 里的入口（git 分支等）压成一行可横滚的 mini chips，挪到输入卡外上方；
 - 例外是对 6 类非 chip 的扩展块豁免出 26px 胶囊笼子（`src/client/styles/composer.css.ts`）：DSH 原生待办卡片（`[data-testid="todo-panel"]`，展开后由官方自限高 180px 并内部滚动）、远程会话状态横幅（`[data-zen-remote="remote-banner"]`）、排队消息坞（`[data-queue-dock]`）、附件预览条（`[data-mobile-nav="attach-chips"]`）、目标状态条（`[data-goal-bar]`）与时间线任务进度条（`.timeline-dock`）。其中除 `remote-banner` 外的 5 类换行触发器存在时通过 `:has(...)` 让 dock 自动换行，使扩展块独占整行并保持自然高度，其余 mini chips 仍在顶部横滑行共享空间；
 - 消息列表底部沿用宿主 `composerSeat` 的渐隐。顶部由会话顶栏绘制，滚动区保留原生裁剪。
@@ -176,7 +180,7 @@ PWA，再进来就是冷启动。插件自己的边缘手势也触发不了—�
 
 ### 安全区体系与 iOS 26.x 视口缩水
 
-页面各表面的安全区留白统一收进可注入的 CSS 变量（`--mnav-sat`/`--mnav-sab`），平时读 `env(safe-area-inset-*)`，调试参数在时可以整体假冒；在此基础上，`base.css.ts` 与 `header.css.ts` 进一步定义顶栏高度变量 `--mnav-header-height`（默认 `48px`，`<768px` 手机断点覆写为 `76px`）与统一浮层避让偏移变量 `--mnav-overlay-top: calc(var(--mnav-sat) + var(--mnav-header-height) + 8px)`，供会话连接横幅与第三方浮层等表面复用，避免与状态栏及两行会话顶栏重叠。各类移动端弹窗与抽屉按场景分治约束高度与滚动：插件设置页内弹窗（`src/client/settings/settings-css.ts`）在横屏矮屏（`max-width: 1023px`、`max-height: 480px`、`orientation: landscape`）下以 `--mnav-vvt` / `--mnav-vvh` 约束内边距与最大高度并启用 `overflow-y: auto`；宿主设置面板按结构区分：旧版结构（`src/client/styles/layout.css.ts`）以 `calc(var(--mnav-sat) + var(--mnav-vvt, 0px) + 12px)` 定位顶部并以 `min(800px, calc(var(--mnav-vvh, 100dvh) - 24px - var(--mnav-sat) - var(--mnav-sab)))` 封顶高度；DSH `0.2.2+` 的 `_navTitle` 设置面板（`src/client/styles/misc.css.ts`）在手机端（`<768px`）铺满视口（`height: 100%` + 安全区内边距），在平板端（`768–1023px`）以 `min(800px, calc(100dvh - 24px - var(--mnav-sat) - var(--mnav-sab)))` 封顶高度；会话信息卡（`src/client/styles/info.css.ts`）则采用 `max-height: 82dvh` 与内部垂直滚动（`overflow-y: auto` + `overscroll-behavior: contain`）。
+页面各表面的安全区留白统一收进可注入的 CSS 变量（`--mnav-sat`/`--mnav-sab`），平时读 `env(safe-area-inset-*)`，调试参数在时可以整体假冒；在此基础上，`base.css.ts` 与 `header.css.ts` 进一步定义顶栏高度变量 `--mnav-header-height`（默认 `48px`，`<768px` 手机断点覆写为 `76px`）与统一浮层避让偏移变量 `--mnav-overlay-top: calc(var(--mnav-sat) + var(--mnav-header-height) + 8px)`，供会话连接横幅与第三方浮层等表面复用，避免与状态栏及两行会话顶栏重叠。各类移动端弹窗与抽屉按场景分治约束高度与滚动：插件设置页内弹窗（`src/client/settings/settings-css.ts`）在横屏矮屏（`max-width: 1023px`、`max-height: 480px`、`orientation: landscape`）下以 `--mnav-vvt` / `--mnav-vvh` 约束内边距与最大高度并启用 `overflow-y: auto`；宿主设置面板按结构区分，并通过 `:has([class$="_navList"])` 门控 `HOST_SETTINGS_MODAL`（`src/client/styles/layout.css.ts` 与 `src/client/styles/misc.css.ts`），避免误伤 `DirectoryBrowser` / `EditProjectDialog` 等普通模态框：旧版结构（`src/client/styles/layout.css.ts`）以 `calc(var(--mnav-sat) + var(--mnav-vvt, 0px) + 12px)` 定位顶部并以 `min(800px, calc(var(--mnav-vvh, 100dvh) - 24px - var(--mnav-sat) - var(--mnav-sab)))` 封顶高度；DSH `0.2.2+` 的 `_navTitle` 设置面板（`src/client/styles/misc.css.ts`）在手机端（`<768px`）铺满视口（`height: 100%` + 安全区内边距），在平板端（`768–1023px`）以 `min(800px, calc(100dvh - 24px - var(--mnav-sat) - var(--mnav-sab)))` 封顶高度；官方目录浏览器与工作区编辑弹窗的窄屏 `<768px` 响应式排版由 `src/client/styles/workspace-dialogs.css.ts` 独立承载（单栏化 Miller 视图、两行底栏与 `>=44px` 触控热区，全量包在 `@media (max-width: 767px)` 下）；会话信息卡（`src/client/styles/info.css.ts`）则采用 `max-height: 82dvh` 与内部垂直滚动（`overflow-y: auto` + `overscroll-behavior: contain`）。
 
 这套补偿原本止步于 1023px 断点，若上游页面在非 desktop 设备带了 `viewport-fit=cover`，**宽幅平板的独立 PWA（≥1024px：iPad 横屏、12.9/13 吋 iPad 竖屏恰好 1024、安卓平板）**会画进状态栏下方而无人买单——顶部控件被系统区压住、难以点按。现由 `misc.css.ts` 一条 `(min-width: 1024px) and (display-mode: standalone)` 双门控的规则补偿：锚点是官方 AppFrame（`[data-shell-overlay]` 的直接父层，与 `findFrame()` 同源），`border-box` + 上下两个变量。桌面浏览器（display-mode 不匹配）、桌面 App（整个样式表被 `dshDesktop` 门挡掉）与一切 `env()` 为 0 的环境构造性 no-op，≥1024px 桌面逐像素不变的硬约束不受影响；规则由 `test/mobile-css-contracts.test.mjs` 钉住。
 
