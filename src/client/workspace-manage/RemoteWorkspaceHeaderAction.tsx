@@ -6,6 +6,7 @@ import { probeClientConfigRole } from '../remote-share-register.ts'
 import { getRemoteStatusStore, type RemoteStatusSnapshot, type RemoteStatusStore } from '../../client-data/remote-status.ts'
 import {
   canManageViaGateway,
+  dispatchCloseWorkspaceHeaderMenu,
   dispatchToggleWorkspaceHeaderMenu,
   getWorkspaceHeaderMenuOpen,
   listManageableRemoteServers,
@@ -89,10 +90,28 @@ export function RemoteWorkspaceHeaderAction({
   )
   const menuOpen = useSyncExternalStore(subscribeMenuOpen, getMenuOpen, () => false)
 
-  if (!roleActive) return null
-  if (!canManageViaGateway(snap.view, { viaGateway })) return null
   const servers = listManageableRemoteServers(snap.view)
-  if (servers.length === 0) return null
+  const triggerVisible = roleActive
+    && canManageViaGateway(snap.view, { viaGateway, stale: snap.stale })
+    && servers.length > 0
+  const wasTriggerVisibleRef = useRef(false)
+
+  useEffect(() => {
+    const wasVisible = wasTriggerVisibleRef.current
+    wasTriggerVisibleRef.current = triggerVisible
+    if (wasVisible && !triggerVisible) {
+      dispatchCloseWorkspaceHeaderMenu()
+    }
+  }, [triggerVisible])
+
+  useEffect(() => () => {
+    if (wasTriggerVisibleRef.current) {
+      wasTriggerVisibleRef.current = false
+      dispatchCloseWorkspaceHeaderMenu()
+    }
+  }, [])
+
+  if (!triggerVisible) return null
 
   const toggleMenu = (): void => {
     const rect = buttonRef.current?.getBoundingClientRect?.()

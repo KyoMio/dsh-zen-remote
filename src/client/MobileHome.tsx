@@ -29,7 +29,7 @@ import type { MobileNavKey } from './locales.ts'
 import { dotState } from './session-dot.ts'
 import { decideNewSessionAction } from '../client-data/new-session.ts'
 import { getRemoteStatusStore } from '../client-data/remote-status.ts'
-import type { RemoteStatusView } from '../client-data/remote-status.ts'
+import type { RemoteStatusSnapshot, RemoteStatusView } from '../client-data/remote-status.ts'
 import {
   canManageRemoteServer,
   dispatchOpenWorkspaceManage,
@@ -194,15 +194,17 @@ const EMPTY_CONNECTION_HOOK: UseConnectionState =
   <S,>(sel: (state: ConnectionStateLike | undefined) => S) => sel(undefined)
 
 const NOOP_REMOTE_STATUS_SUBSCRIBE = (): (() => void) => () => {}
-const NOOP_REMOTE_STATUS_VIEW = (): RemoteStatusView | undefined => undefined
+const EMPTY_REMOTE_STATUS_SNAPSHOT: RemoteStatusSnapshot = Object.freeze({ ready: false, view: undefined })
+const NOOP_REMOTE_STATUS_SNAPSHOT = (): RemoteStatusSnapshot => EMPTY_REMOTE_STATUS_SNAPSHOT
 
 /**
  * Subscribe to the shared remote-status store only while the catalog
- * actually contains a `zr~` workspace. A local-only host (including one
- * whose cached selection still names a remote workspace) never calls
- * `getRemoteStatusStore()`, so it never opens a remote-status request.
+ * actually contains a `zr~` workspace or the filter sheet is open. A
+ * local-only host (including one whose cached selection still names a remote
+ * workspace) never calls `getRemoteStatusStore()`, so it never opens a
+ * remote-status request.
  */
-function useRemoteWorkspaceStatusView(enabled: boolean): RemoteStatusView | undefined {
+function useRemoteWorkspaceStatusSnapshot(enabled: boolean): RemoteStatusSnapshot {
   const store = useMemo(
     () => (enabled ? getRemoteStatusStore() : undefined),
     [enabled],
@@ -211,8 +213,8 @@ function useRemoteWorkspaceStatusView(enabled: boolean): RemoteStatusView | unde
     () => (store === undefined ? NOOP_REMOTE_STATUS_SUBSCRIBE : store.subscribe),
     [store],
   )
-  const getSnapshot = useMemo<() => RemoteStatusView | undefined>(
-    () => (store === undefined ? NOOP_REMOTE_STATUS_VIEW : () => store.getSnapshot().view),
+  const getSnapshot = useMemo<() => RemoteStatusSnapshot>(
+    () => (store === undefined ? NOOP_REMOTE_STATUS_SNAPSHOT : () => store.getSnapshot()),
     [store],
   )
   return useSyncExternalStore(subscribe, getSnapshot)
@@ -787,12 +789,26 @@ export function MobileHome({
     typeof document !== 'undefined' ? document : undefined,
   )
   const needsRemoteWorkspaceStatus = shouldSubscribeRemoteWorkspaceStatus(workspaces.items)
-  const remoteStatusView = useRemoteWorkspaceStatusView(phone && (needsRemoteWorkspaceStatus || sheet === 'filter'))
+  const remoteStatusSnap = useRemoteWorkspaceStatusSnapshot(phone && (needsRemoteWorkspaceStatus || sheet === 'filter'))
+  const remoteStatusView = remoteStatusSnap.view
   const [filterStatusFresh, setFilterStatusFresh] = useState(false)
   const filterRefreshSeqRef = useRef(0)
+  const filterBaselineRef = useRef<{ active: boolean; view: RemoteStatusView | undefined } | null>(null)
+  const filterGatewayActive = phone && viaGatewayContext && sheet === 'filter'
+  if (filterGatewayActive) {
+    if (filterBaselineRef.current === null || !filterBaselineRef.current.active) {
+      filterBaselineRef.current = {
+        active: true,
+        view: remoteStatusSnap.view,
+      }
+    }
+  } else {
+    filterBaselineRef.current = null
+  }
+  const filterOpenedView = filterBaselineRef.current?.view
   useEffect(() => {
     const seq = ++filterRefreshSeqRef.current
-    if (!phone || !viaGatewayContext || sheet !== 'filter') {
+    if (!filterGatewayActive) {
       setFilterStatusFresh(false)
       return
     }
@@ -800,14 +816,14 @@ export function MobileHome({
     void getRemoteStatusStore().refresh().then(
       (ok) => {
         if (seq !== filterRefreshSeqRef.current) return
-        if (ok) setFilterStatusFresh(true)
+        setFilterStatusFresh(ok)
       },
       () => {
         if (seq !== filterRefreshSeqRef.current) return
         setFilterStatusFresh(false)
       },
     )
-  }, [phone, viaGatewayContext, sheet])
+  }, [filterGatewayActive])
 
   useEffect(() => {
     if (!phone) {
@@ -1296,7 +1312,12 @@ export function MobileHome({
   const newSessionGroups = sheet === 'new-session'
     ? buildMobileWorkspaceGroups({ items: workspaces.items, statusView: remoteStatusView, lang })
     : undefined
-  const gatewayAllowsManage = !viaGatewayContext || (filterStatusFresh && remoteStatusView?.workspaceManage === true)
+  const effectiveFilterFresh = !viaGatewayContext
+    || (remoteStatusSnap.stale !== true && (
+      filterStatusFresh
+      || (remoteStatusSnap.ready && remoteStatusSnap.view !== undefined && remoteStatusSnap.view !== filterOpenedView)
+    ))
+  const gatewayAllowsManage = !viaGatewayContext || (effectiveFilterFresh && remoteStatusView?.workspaceManage === true)
   const canManageLocal = gatewayAllowsManage
   const manageableRemoteServers = gatewayAllowsManage ? listManageableRemoteServers(remoteStatusView) : []
   const canCreateWorkspace = canManageLocal || manageableRemoteServers.length > 0

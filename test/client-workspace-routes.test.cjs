@@ -220,6 +220,38 @@ test('I7 Guardrail ④: client workspace proxy routes enforce dual-switch via-ga
       capabilities: ['models/catalog'],
     },
   })
+  const SRV_BROWSE_ONLY = '22334455'
+  const browseOnlyHost = makeFakeWsClient({
+    serverId: SRV_BROWSE_ONLY,
+    handshakeInfo: {
+      relayProtocol: 1,
+      serverId: SRV_BROWSE_ONLY,
+      serverName: 'Host Browse Only',
+      dshVersion: '0.3.0',
+      fingerprints: {},
+      capabilities: ['models/catalog', 'directory-picker/browse'],
+    },
+    fsList: async () => ({ status: 200, body: { ok: true, listing: { path: '/tmp', home: '/tmp', crumbs: [], entries: [], truncated: false } } }),
+  })
+  const SRV_MANAGE_ONLY = '66778899'
+  const manageOnlyHost = makeFakeWsClient({
+    serverId: SRV_MANAGE_ONLY,
+    handshakeInfo: {
+      relayProtocol: 1,
+      serverId: SRV_MANAGE_ONLY,
+      serverName: 'Host Manage Only',
+      dshVersion: '0.4.0-alpha.1',
+      fingerprints: {},
+      capabilities: ['models/catalog', 'workspace/manage'],
+    },
+    workspaceCreate: async (body) => ({
+      status: 200,
+      body: { ok: true, created: true, workspace: { workspaceId: 'ws-m-1', title: 'M' }, sessionId: 's-m-1', path: body.path },
+    }),
+    workspaceCheckResources: async () => ({ status: 200, body: { ok: true, unavailable: [] } }),
+    workspaceEdit: async () => ({ status: 200, body: { ok: true, renamed: true, foldersUpdated: false } }),
+    workspaceDelete: async () => ({ status: 200, body: { ok: true, deleted: true } }),
+  })
   const pool = {
     ...fakePool([]),
     getByServerId(id) {
@@ -229,6 +261,12 @@ test('I7 Guardrail ④: client workspace proxy routes enforce dual-switch via-ga
       }
       if (id === SRV_B) {
         return { entryId: 'e-b', serverId: SRV_B, serverName: 'Host B Disabled', serverUrl: 'http://b', client: disabledHost.client, createdAt: 1 }
+      }
+      if (id === SRV_BROWSE_ONLY) {
+        return { entryId: 'e-c', serverId: SRV_BROWSE_ONLY, serverName: 'Host Browse Only', serverUrl: 'http://c', client: browseOnlyHost.client, createdAt: 1 }
+      }
+      if (id === SRV_MANAGE_ONLY) {
+        return { entryId: 'e-d', serverId: SRV_MANAGE_ONLY, serverName: 'Host Manage Only', serverUrl: 'http://d', client: manageOnlyHost.client, createdAt: 1 }
       }
       return undefined
     },
@@ -245,7 +283,7 @@ test('I7 Guardrail ④: client workspace proxy routes enforce dual-switch via-ga
       url,
       `${routes.CLIENT_SERVERS_PREFIX}${SRV_A}/${action.path}`,
       action.body,
-      { 'x-zen-remote-via': 'gateway' },
+      { origin: 'https://evil.example', 'sec-fetch-site': 'cross-site', 'x-zen-remote-via': 'gateway' },
     )
     assert.equal(res.status, 403, `${action.path} must return 403 when allowRemoteWorkspaceManage is false`)
     assert.equal(res.json.error.code, 'via-gateway', `${action.path} must reject via-gateway before sameOriginPost`)
@@ -262,6 +300,43 @@ test('I7 Guardrail ④: client workspace proxy routes enforce dual-switch via-ga
     )
     assert.equal(res.status, 200, `${action.path} must succeed over via when allowRemoteWorkspaceManage is true`)
     assert.equal(res.json.ok, true, `${action.path} must return ok: true`)
+  }
+
+  for (const action of ACTIONS) {
+    const body = action.body.workspaceId ? { ...action.body, workspaceId: `zr~${SRV_BROWSE_ONLY}~ws1` } : action.body
+    const viaRes = await postJson(
+      url,
+      `${routes.CLIENT_SERVERS_PREFIX}${SRV_BROWSE_ONLY}/${action.path}`,
+      body,
+      { ...sameOrigin(port), 'x-zen-remote-via': 'gateway' },
+    )
+    assert.equal(viaRes.status, 403, `${action.path} must require workspace/manage over via`)
+    assert.equal(viaRes.json.error.code, 'remote-unsupported', `${action.path} must return remote-unsupported without workspace/manage`)
+  }
+  assert.equal(browseOnlyHost.calls.length, 0, 'browse-only host must receive 0 calls over via')
+  const directBrowseOk = await postJson(
+    url,
+    `${routes.CLIENT_SERVERS_PREFIX}${SRV_BROWSE_ONLY}/fs/list`,
+    { path: '/tmp' },
+    sameOrigin(port),
+  )
+  assert.equal(directBrowseOk.status, 200, 'direct non-via fs/list remains allowed for browse-only host')
+
+  for (const action of ACTIONS) {
+    const body = action.body.workspaceId ? { ...action.body, workspaceId: `zr~${SRV_MANAGE_ONLY}~ws1` } : action.body
+    const viaRes = await postJson(
+      url,
+      `${routes.CLIENT_SERVERS_PREFIX}${SRV_MANAGE_ONLY}/${action.path}`,
+      body,
+      { ...sameOrigin(port), 'x-zen-remote-via': 'gateway' },
+    )
+    if (action.path.startsWith('fs/')) {
+      assert.equal(viaRes.status, 403, `${action.path} must still require directory-picker/browse over via`)
+      assert.equal(viaRes.json.error.code, 'remote-unsupported')
+    } else {
+      assert.equal(viaRes.status, 200, `${action.path} must succeed over via when workspace/manage is present`)
+      assert.equal(viaRes.json.ok, true)
+    }
   }
 
   const csrf = await postJson(
@@ -304,7 +379,13 @@ test('I7 Guardrail ④: client workspace proxy routes enforce dual-switch via-ga
   for (const lockedPath of [
     '/_dsh/zen-remote/client/claim',
     '/_dsh/zen-remote/client/remove',
+    '/_dsh/zen-remote/client/status',
+    '/_dsh/zen-remote/client/unpair',
+    '/_dsh/zen-remote/client/reconnect',
+    '/_dsh/zen-remote/client/network-hint',
     `${routes.CLIENT_SERVERS_PREFIX}${SRV_A}/evil`,
+    `${routes.CLIENT_SERVERS_PREFIX}${SRV_A}/workspaces/unknown`,
+    `${routes.CLIENT_SERVERS_PREFIX}${SRV_A}/fs/delete`,
   ]) {
     const locked = await postJson(
       url,
@@ -315,6 +396,28 @@ test('I7 Guardrail ④: client workspace proxy routes enforce dual-switch via-ga
     assert.equal(locked.status, 403, `${lockedPath} must stay blocked over via-gateway`)
     assert.equal(locked.json.error.code, 'via-gateway', `${lockedPath} must return via-gateway`)
   }
+})
+
+test('MF-3: remote-status pool mode exposes displayName for duplicate serverNames and falls back to serverName', async (t) => {
+  const cleanup = createCleanupStack(t)
+  const routes = await loadRoutes()
+  const a = makeEntry('e1', SRV_A, 'http://10.0.0.1:3080', 'Studio', { displayName: 'Studio-1' })
+  const b = makeEntry('e2', SRV_B, 'http://10.0.0.2:3080', 'Studio', { displayName: 'Studio-2' })
+  const c = makeEntry('e3', '33445566', 'http://10.0.0.3:3080', 'FallbackBox')
+  c.displayName = ''
+  const pool = fakePool([a, b, c])
+  const { url } = await startServer(cleanup, routes.createClientHandler({
+    admit: () => ({ peer: {} }),
+    getRowConfig: () => ({ role: 'client' }),
+    pool,
+  }))
+  const res = await fetch(`${url}${routes.CLIENT_REMOTE_STATUS_ROUTE}`)
+  assert.equal(res.status, 200)
+  const body = await res.json()
+  assert.equal(body.serverName, 'Studio-1')
+  assert.equal(body.servers[SRV_A].serverName, 'Studio-1')
+  assert.equal(body.servers[SRV_B].serverName, 'Studio-2')
+  assert.equal(body.servers['33445566'].serverName, 'FallbackBox')
 })
 
 test('U6: strips virtual prefix and epoch, re-virtualizes create/edit/delete responses using live epoch', async (t) => {

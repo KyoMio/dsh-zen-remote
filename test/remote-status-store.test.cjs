@@ -551,3 +551,114 @@ test('peerMode remote-status uses peer-specific offline/revoked/unjoined copy an
   assert.deepEqual(describeRemoteStatus(unjoined, tKey, 'zr~bbbb2222~s2'), { state: 'unpaired', hoverText: '#remoteStatusPeerUnjoined' })
   assert.equal(bannerText(unjoined, 'zr~bbbb2222~s2', tKey), '#remoteBannerPeerUnjoined')
 })
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+const okJson = (serverName) => ({
+  ok: true,
+  status: 200,
+  json: async () => ({ state: 'online', versionMismatch: false, serverName, closed: {}, workspaceManage: true }),
+})
+
+test('MF-1: overlapping refresh awaits latest outcome and stale flag tracks failures cleanly', async () => {
+  const { createRemoteStatusStore } = await importStore()
+
+  // 1. Superseded call 1 awaits successful call 2 and both resolve to true (no stale flag on healthy snapshot).
+  {
+    const reqs = [deferred(), deferred()]
+    let idx = 0
+    const store = createRemoteStatusStore(() => reqs[idx++].promise, ALWAYS_VISIBLE, 60_000)
+    const p1 = store.refresh()
+    const p2 = store.refresh()
+    reqs[0].resolve({ ok: false, status: 500, json: async () => ({}) })
+    reqs[1].resolve(okJson('fresh-2'))
+    const [r1, r2] = await Promise.all([p1, p2])
+    assert.equal(r1, true)
+    assert.equal(r2, true)
+    assert.equal(store.getSnapshot().view?.serverName, 'fresh-2')
+    assert.equal('stale' in store.getSnapshot(), false)
+  }
+
+  // 2. Superseded call 1 resolves to false when newer call 2 fails; last healthy view is kept and stale:true is published once.
+  {
+    const reqs = [okJson('initial'), deferred(), deferred(), { ok: false, status: 503, json: async () => ({}) }]
+    let idx = 0
+    const store = createRemoteStatusStore(() => {
+      const next = reqs[idx++]
+      return next && typeof next.then === 'function' ? next : Promise.resolve(next)
+    }, ALWAYS_VISIBLE, 60_000)
+    let publishes = 0
+    const off = store.subscribe(() => { publishes += 1 })
+    try {
+      await settle()
+      assert.equal(store.getSnapshot().view?.serverName, 'initial')
+      assert.equal('stale' in store.getSnapshot(), false)
+      const afterInit = publishes
+
+      const p1 = store.refresh()
+      const p2 = store.refresh()
+      reqs[1].resolve(okJson('old-1'))
+      reqs[2].resolve({ ok: false, status: 502, json: async () => ({}) })
+      const [r1, r2] = await Promise.all([p1, p2])
+      assert.equal(r1, false)
+      assert.equal(r2, false)
+      assert.equal(store.getSnapshot().ready, true)
+      assert.equal(store.getSnapshot().view?.serverName, 'initial')
+      assert.equal(store.getSnapshot().stale, true)
+      assert.equal(publishes, afterInit + 1)
+
+      // Consecutive failure does not republish stale:true redundantly.
+      assert.equal(await store.refresh(), false)
+      assert.equal(store.getSnapshot().stale, true)
+      assert.equal(publishes, afterInit + 1)
+    } finally { off() }
+  }
+
+  // 3. Call 2 succeeds BEFORE call 1 throws: call 1 returns true and does NOT mark snapshot stale.
+  {
+    const req1 = deferred()
+    const req2 = deferred()
+    let idx = 0
+    const store = createRemoteStatusStore(() => (idx++ === 0 ? req1.promise : req2.promise), ALWAYS_VISIBLE, 60_000)
+    const p1 = store.refresh()
+    const p2 = store.refresh()
+    req2.resolve(okJson('winner-2'))
+    assert.equal(await p2, true)
+    assert.equal(store.getSnapshot().view?.serverName, 'winner-2')
+    assert.equal('stale' in store.getSnapshot(), false)
+
+    req1.reject(new Error('late network error'))
+    assert.equal(await p1, true)
+    assert.equal(store.getSnapshot().view?.serverName, 'winner-2')
+    assert.equal('stale' in store.getSnapshot(), false)
+  }
+
+  // 4. Invalid JSON, !res.ok, and thrown fetch mark stale:true; subsequent success clears stale.
+  for (const failMode of ['http', 'json', 'throw']) {
+    let shouldFail = false
+    const store = createRemoteStatusStore(async () => {
+      if (!shouldFail) return okJson('healthy')
+      if (failMode === 'http') return { ok: false, status: 500, json: async () => ({}) }
+      if (failMode === 'json') return { ok: true, status: 200, json: async () => { throw new SyntaxError('bad json') } }
+      throw new TypeError('offline')
+    }, ALWAYS_VISIBLE, 60_000)
+    assert.equal(await store.refresh(), true)
+    assert.equal('stale' in store.getSnapshot(), false)
+
+    shouldFail = true
+    assert.equal(await store.refresh(), false)
+    assert.equal(store.getSnapshot().ready, true)
+    assert.equal(store.getSnapshot().view?.serverName, 'healthy')
+    assert.equal(store.getSnapshot().stale, true)
+
+    shouldFail = false
+    assert.equal(await store.refresh(), true)
+    assert.equal('stale' in store.getSnapshot(), false)
+    assert.equal(store.getSnapshot().view?.serverName, 'healthy')
+  }
+})

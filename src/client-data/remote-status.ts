@@ -96,6 +96,7 @@ export interface RemoteStatusView {
 export interface RemoteStatusSnapshot {
   ready: boolean
   view: RemoteStatusView | undefined
+  readonly stale?: boolean
 }
 
 /** The tolerant per-entry parse the top level and the `servers` dict share:
@@ -466,27 +467,63 @@ export function createRemoteStatusStore(
     for (const listener of [...listeners]) listener()
   }
 
+  let latestPromise: Promise<boolean> | undefined
+  let latestSettledTicket = 0
+  let latestSettledOk = false
+
+  const settleLatest = (ticket: number, ok: boolean): boolean => {
+    if (ticket >= latestSettledTicket) {
+      latestSettledTicket = ticket
+      latestSettledOk = ok
+    }
+    if (gate.isLatest(ticket)) {
+      latestPromise = undefined
+    }
+    return ok
+  }
+
+  const resolveSuperseded = (): Promise<boolean> | boolean =>
+    latestPromise !== undefined ? latestPromise : latestSettledOk
+
+  const markStale = (): void => {
+    if (snapshot.stale === true) return
+    snapshot = Object.freeze({ ready: snapshot.ready, view: snapshot.view, stale: true })
+    publish()
+  }
+
   const applyBody = (body: unknown): void => {
     snapshot = Object.freeze({ ready: true, view: Object.freeze(parseRemoteStatusBody(body, Date.now())) })
     publish()
   }
 
-  const refresh = async (): Promise<boolean> => {
+  const refresh = (): Promise<boolean> => {
     const ticket = gate.next()
-    try {
-      const res = await fetchImpl(REMOTE_STATUS_ROUTE, { cache: 'no-store' })
-      if (!gate.isLatest(ticket)) return false
-      // 404 during a plugin reload, a 5xx, a broken body — all fail exactly
-      // this round: keep the last view, answer false, retry next tick.
-      if (!res.ok) return false
-      const body = await res.json().catch(() => undefined) as unknown
-      if (body === undefined || body === null || typeof body !== 'object') return false
-      if (!gate.isLatest(ticket)) return false
-      applyBody(body)
-      return true
-    } catch {
-      return false
-    }
+    const run = (async (): Promise<boolean> => {
+      try {
+        const res = await fetchImpl(REMOTE_STATUS_ROUTE, { cache: 'no-store' })
+        if (!gate.isLatest(ticket)) return await resolveSuperseded()
+        // 404 during a plugin reload, a 5xx, a broken body — all fail exactly
+        // this round: keep the last view, mark stale, retry next tick.
+        if (!res.ok) {
+          markStale()
+          return settleLatest(ticket, false)
+        }
+        const body = await res.json().catch(() => undefined) as unknown
+        if (!gate.isLatest(ticket)) return await resolveSuperseded()
+        if (body === undefined || body === null || typeof body !== 'object') {
+          markStale()
+          return settleLatest(ticket, false)
+        }
+        applyBody(body)
+        return settleLatest(ticket, true)
+      } catch {
+        if (!gate.isLatest(ticket)) return await resolveSuperseded()
+        markStale()
+        return settleLatest(ticket, false)
+      }
+    })()
+    if (gate.isLatest(ticket)) latestPromise = run
+    return run
   }
 
   const unshare = async (sessionId: string): Promise<RemoteUnshareOutcome> => {

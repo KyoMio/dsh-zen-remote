@@ -185,9 +185,9 @@ export function installRemoteWorkspaceGuard(
       if (!allowManage || pendingRemoteWorkspaceId === undefined) return undefined
       const serverId = extractServerIdFromVirtualWorkspace(pendingRemoteWorkspaceId)
       if (serverId === undefined) return undefined
-      const view = activeStatusStore?.getSnapshot().view
-      if (options.allowManage === undefined && viaGateway && view?.workspaceManage !== true) return undefined
-      if (!canManageRemoteServer(view, serverId)) return undefined
+      const snap = activeStatusStore?.getSnapshot()
+      if (options.allowManage === undefined && viaGateway && (snap?.stale === true || snap?.view?.workspaceManage !== true)) return undefined
+      if (!canManageRemoteServer(snap?.view, serverId)) return undefined
       return { workspaceId: pendingRemoteWorkspaceId, serverId }
     }
 

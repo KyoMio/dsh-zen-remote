@@ -1583,7 +1583,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
             servers[entry.serverId] = {
               state: remoteStatusStateOf(entry.client),
               versionMismatch: (entry.client.compat?.different?.length ?? 0) > 0,
-              serverName: entry.serverName ?? '',
+              serverName: entry.displayName || entry.serverName || '',
               bridgedPlugins: bridgedOf(entry.serverId, entry.client),
               ...handshakeExtras(entry.client.handshakeInfo),
             }
@@ -1618,7 +1618,7 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
           responseJson(res, 200, {
             state: topState,
             versionMismatch: (first?.client.compat?.different?.length ?? 0) > 0,
-            serverName: first?.serverName ?? '',
+            serverName: first?.displayName || first?.serverName || '',
             closed: Object.fromEntries((intercept?.closedSessions ?? []).map((record) => [record.sessionId, record.reason])),
             bridgedPlugins: first !== undefined ? bridgedOf(first.serverId, first.client) : [],
             servers,
@@ -1790,6 +1790,19 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
         }
         if (client.state !== 'online') {
           responseJson(res, 409, { ok: false, error: { code: 'remote-offline', message: 'Remote server is offline' } })
+          return
+        }
+        if (
+          req.headers['x-zen-remote-via'] !== undefined
+          && client.handshakeInfo?.capabilities?.includes('workspace/manage') !== true
+        ) {
+          responseJson(res, 403, {
+            ok: false,
+            error: {
+              code: 'remote-unsupported',
+              message: WORKSPACE_PROXY_SPECS['workspaces/create'].unsupportedMessage,
+            },
+          })
           return
         }
         if (client.handshakeInfo?.capabilities?.includes(spec.requiredCapability) !== true) {

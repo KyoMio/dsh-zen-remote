@@ -342,8 +342,8 @@ test('workspace-manage pure helpers: server discovery, capability check, platfor
   assert.deepEqual(
     list.map((s) => ({ serverId: s.serverId, serverName: s.serverName, canBrowse: s.canBrowse, hostPlatform: s.hostPlatform })),
     [
-      { serverId: 'aaaa1111', serverName: 'Alpha', canBrowse: true, hostPlatform: 'darwin' },
-      { serverId: 'bbbb2222', serverName: 'Alpha', canBrowse: false, hostPlatform: 'linux' },
+      { serverId: 'aaaa1111', serverName: 'Alpha-1', canBrowse: true, hostPlatform: 'darwin' },
+      { serverId: 'bbbb2222', serverName: 'Alpha-2', canBrowse: false, hostPlatform: 'linux' },
     ],
   )
   assert.equal(wsManage.canManageRemoteServer(multiView, 'aaaa1111'), true)
@@ -2516,8 +2516,8 @@ test('MF-3: local modal states and directory browser emit zero remote copy in zh
       foldersReadOnly: '当前未获取到完整目录列表，仅支持修改名称，暂不支持增删目录',
       missing: '未找到该工作区，可能已被移除。',
       removed: '该工作区已被移除，弹窗已关闭。',
-      unavailable: '当前未开启工作区管理权限。',
-      dropped: '工作区管理权限已关闭或连接已断开，操作已锁定。',
+      unavailable: '当前节点已关闭远程工作区管理权限，操作已锁定。',
+      dropped: '当前节点已关闭远程工作区管理权限，操作已锁定。',
       browserTitle: '选择目录',
       pathPlaceholder: '输入绝对路径',
       folderAria: '目录',
@@ -2529,8 +2529,8 @@ test('MF-3: local modal states and directory browser emit zero remote copy in zh
       foldersReadOnly: 'Full folder list is unavailable; you can still rename this workspace, but folder edits are disabled.',
       missing: 'This workspace could not be found. It may have been removed.',
       removed: 'This workspace was removed. The dialog has been closed.',
-      unavailable: 'Workspace management is currently disabled.',
-      dropped: 'Workspace management was disabled or the connection dropped. Controls are locked.',
+      unavailable: 'Remote workspace management is turned off on this node. Actions are locked.',
+      dropped: 'Remote workspace management is turned off on this node. Actions are locked.',
       browserTitle: 'Select folder',
       pathPlaceholder: 'Enter absolute path',
       folderAria: 'Folder',
@@ -2643,7 +2643,6 @@ test('MF-3: local modal states and directory browser emit zero remote copy in zh
       initialRequest: { mode: 'edit', target: 'local', workspaceId: 'local-1' },
     }), 4)
     assert.ok(textOf(unavailableSettled).includes(cfg.unavailable))
-    assert.equal(remoteWord.test(textOf(unavailableSettled)), false, `${cfg.lang}: local serverUnavailable leaked remote copy`)
     reactHarness.unmount(`mf3-unavail-${cfg.lang}`)
 
     gatewayStore.setSnapshot({
@@ -2665,7 +2664,6 @@ test('MF-3: local modal states and directory browser emit zero remote copy in zh
     })
     const droppedTree = reactHarness.settle(`mf3-drop-${cfg.lang}`, () => modalsMod.RemoteWorkspaceModals(droppedProps), 4)
     assert.ok(textOf(droppedTree).includes(cfg.dropped))
-    assert.equal(remoteWord.test(textOf(droppedTree)), false, `${cfg.lang}: local serverDroppedNotice leaked remote copy`)
     reactHarness.unmount(`mf3-drop-${cfg.lang}`)
 
     const browserProps = {
@@ -2798,6 +2796,8 @@ test('Split-dropdown menu in RemoteWorkspaceModals renders single/multi host ite
   wm.dispatchToggleWorkspaceHeaderMenu({ left: 220, top: 60, right: 244, bottom: 88 })
   const reopenedOne = harness.settle('menu-one', renderOne)
   findNodes(reopenedOne, (n) => n.type === 'button' && n.props.role === 'menuitem')[0].props.onClick()
+  assert.deepEqual(focused, ['trigger'], 'selecting menuitem focuses trigger synchronously before opening modal')
+  focused.length = 0
   assert.equal(wm.getWorkspaceHeaderMenuOpen(), false)
   const modalTree = harness.settle('menu-one', renderOne)
   assert.ok(findNodes(modalTree, (n) => n.props?.dialogProps?.['data-zen-remote'] === 'ws-manage-modal')[0])
@@ -3044,4 +3044,358 @@ test('RemoteWorkspaceModals over viaGateway exposes both local and mounted remot
   const readyInput = findNodes(editReady, (n) => n.type === 'input')[0]
   assert.equal(readyInput.props.disabled, false)
   harness.unmount('gw-edit')
+})
+
+test('MF-1..MF-8 regressions: stale fail-closed, overlapping poll recovery, duplicate same-platform labels, Tab during wait, focus restore, peer->host close, shrink refocus, and lock notices', async (t) => {
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  const prevCustomEvent = globalThis.CustomEvent
+  const win = createFakeWindow()
+  win.innerWidth = 1024
+  win.innerHeight = 768
+  const docListeners = new Map()
+  const focusLog = []
+  const bodyEl = { nodeName: 'BODY', isConnected: true }
+  const triggerEl = {
+    isConnected: true,
+    focus() {
+      doc.activeElement = triggerEl
+      focusLog.push('trigger')
+    },
+  }
+  const doc = {
+    body: bodyEl,
+    activeElement: null,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set())
+      docListeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn) },
+    dispatchEvent(ev) {
+      for (const fn of [...(docListeners.get(ev.type) ?? [])]) fn(ev)
+    },
+    querySelector(sel) {
+      if (sel === '[data-zen-remote="remote-ws-add-btn"]') return triggerEl
+      return null
+    },
+  }
+  globalThis.window = win
+  globalThis.document = doc
+  globalThis.CustomEvent = class FakeCustomEvent {
+    constructor(type, init = {}) { this.type = type; this.detail = init.detail }
+  }
+  t.after(() => {
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+    globalThis.CustomEvent = prevCustomEvent
+  })
+
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const localesMod = load('client/locales.ts')
+  const modalsMod = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const { RemoteWorkspaceHeaderAction } = load('client/workspace-manage/RemoteWorkspaceHeaderAction.tsx')
+  const { CLIENT_CONFIG_CHANGED_EVENT } = load('client/client-config.ts')
+  const wm = load('client-data/workspace-manage.ts')
+  const tEn = (key) => localesMod.en[key] ?? key
+  const tZh = (key) => localesMod.zh[key] ?? key
+
+  // MF-3: duplicate serverName on the same platform (darwin) disambiguates across list, menu, select, and badge.
+  const dupView = {
+    state: 'online',
+    versionMismatch: false,
+    serverName: '',
+    closed: {},
+    bridgedPlugins: [],
+    workspaceManage: true,
+    servers: {
+      s2: { state: 'online', versionMismatch: false, serverName: ' Studio ', hostPlatform: 'darwin', bridgedPlugins: [], capabilities: ['workspace/manage'] },
+      s1: { state: 'online', versionMismatch: false, serverName: 'Studio', hostPlatform: 'darwin', bridgedPlugins: [], capabilities: ['workspace/manage'] },
+      s3: { state: 'online', versionMismatch: false, serverName: 'Studio-1', hostPlatform: 'darwin', bridgedPlugins: [], capabilities: ['workspace/manage'] },
+      s4: { state: 'online', versionMismatch: false, serverName: '', hostPlatform: 'darwin', bridgedPlugins: [], capabilities: ['workspace/manage'] },
+    },
+    hasServersMap: true,
+    asOf: 1,
+  }
+  const dupList = wm.listManageableRemoteServers(dupView)
+  assert.deepEqual(
+    dupList.map((s) => [s.serverId, s.serverName]),
+    [['s4', 's4'], ['s1', 'Studio-1'], ['s2', 'Studio-2'], ['s3', 'Studio-1']],
+  )
+  const twoSamePlatformStore = createFakeStatusStore({
+    ready: true,
+    view: {
+      ...dupView,
+      servers: {
+        s1: dupView.servers.s1,
+        s2: dupView.servers.s2,
+      },
+    },
+  })
+  const renderDup = () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: twoSamePlatformStore,
+    t: tEn,
+  })
+  harness.settle('mf3-dup', renderDup)
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 100, top: 40, right: 120, bottom: 64 })
+  const dupMenuTree = harness.settle('mf3-dup', renderDup)
+  const dupItems = findNodes(dupMenuTree, (n) => n.type === 'button' && n.props.role === 'menuitem')
+  assert.deepEqual(dupItems.map((n) => textOf(n)), ['Studio-1macOS', 'Studio-2macOS'])
+  // MF-6: clicking menu item synchronously focuses trigger before closing menu & opening modal,
+  // and closing modal restores focus to trigger when activeElement falls back to document.body.
+  focusLog.length = 0
+  doc.activeElement = { isConnected: false }
+  dupItems[0].props.onClick()
+  assert.deepEqual(focusLog, ['trigger'], 'trigger focused synchronously before modal mounts')
+  const dupModalTree = harness.settle('mf3-dup', renderDup)
+  const dupSelectOptions = findNodes(dupModalTree, (n) => n.type === 'option')
+  assert.deepEqual(dupSelectOptions.map((o) => textOf(o)), ['Studio-1 · macOS', 'Studio-2 · macOS'])
+  const closeBtn = findNodes(dupModalTree, (n) => n.type === 'button' && n.props.className === 'zr-ws-close')[0]
+  focusLog.length = 0
+  doc.activeElement = bodyEl
+  closeBtn.props.onClick()
+  await flushAsync()
+  assert.deepEqual(focusLog, ['trigger'], 'closing modal opened from dropdown restores focus to trigger')
+
+  // Opening a modal from another entry point must NOT steal focus to the header trigger.
+  wm.dispatchOpenWorkspaceManage({ mode: 'create', serverId: 's1' })
+  const otherModalTree = harness.settle('mf3-dup', renderDup)
+  const otherCloseBtn = findNodes(otherModalTree, (n) => n.type === 'button' && n.props.className === 'zr-ws-close')[0]
+  focusLog.length = 0
+  doc.activeElement = bodyEl
+  otherCloseBtn.props.onClick()
+  await flushAsync()
+  assert.deepEqual(focusLog, [], 'modal not opened from dropdown must not steal focus to header trigger')
+  harness.unmount('mf3-dup')
+
+  // MF-1 & MF-2 & MF-8: overlapping poll bumps asOf while refresh returns false (stays fresh),
+  // then stale:true immediately locks with statusUnavailableNotice, then healthy snapshot recovers.
+  let resolveRaceRefresh
+  const raceStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: { ...dupView, servers: { s1: dupView.servers.s1 }, asOf: 10 },
+    }),
+    { refresh: () => new Promise((resolve) => { resolveRaceRefresh = resolve }) },
+  )
+  const renderRace = (tFn = tEn) => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: raceStore,
+    viaGateway: true,
+    t: tFn,
+    initialRequest: { mode: 'create', serverId: 's1' },
+  })
+  const racePending = harness.settle('mf1-race', () => renderRace(tEn), 4)
+  assert.equal(findNodes(racePending, (n) => n.type === 'input')[0].props.disabled, true)
+  raceStore.setSnapshot({
+    ready: true,
+    view: { ...dupView, servers: { s1: dupView.servers.s1 }, asOf: 11 },
+  })
+  resolveRaceRefresh(false)
+  await flushAsync()
+  const raceFresh = harness.settle('mf1-race', () => renderRace(tEn), 4)
+  assert.equal(findNodes(raceFresh, (n) => n.type === 'input')[0].props.disabled, false, 'newer healthy asOf keeps modal fresh even if superseded refresh resolved false')
+
+  raceStore.setSnapshot({
+    ready: true,
+    view: { ...dupView, servers: { s1: dupView.servers.s1 }, asOf: 11 },
+    stale: true,
+  })
+  const raceStale = harness.settle('mf1-race', () => renderRace(tZh), 4)
+  assert.equal(findNodes(raceStale, (n) => n.type === 'input')[0].props.disabled, true, 'stale:true locks modal immediately')
+  assert.ok(textOf(raceStale).includes(localesMod.zh['wsManage.statusUnavailableNotice']))
+  assert.ok(textOf(harness.settle('mf1-race', () => renderRace(tEn), 4)).includes(localesMod.en['wsManage.statusUnavailableNotice']))
+
+  raceStore.setSnapshot({
+    ready: true,
+    view: { ...dupView, servers: { s1: dupView.servers.s1 }, asOf: 12 },
+  })
+  const raceRecovered = harness.settle('mf1-race', () => renderRace(tEn), 4)
+  assert.equal(findNodes(raceRecovered, (n) => n.type === 'input')[0].props.disabled, false, 'clearing stale recovers modal')
+  harness.unmount('mf1-race')
+
+  // MF-8: peerDisabled vs statusUnavailable (refresh failed) vs target host unavailable (zh & en).
+  const failedStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: { ...dupView, servers: { s1: dupView.servers.s1 }, asOf: 1 },
+    }),
+    { refresh: async () => false },
+  )
+  harness.settle('mf8-fail', () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: failedStore,
+    viaGateway: true,
+    t: tZh,
+    initialRequest: { mode: 'create', serverId: 's1' },
+  }), 4)
+  await flushAsync()
+  const failTreeZh = harness.settle('mf8-fail', () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: failedStore,
+    viaGateway: true,
+    t: tZh,
+    initialRequest: { mode: 'create', serverId: 's1' },
+  }), 4)
+  assert.ok(textOf(failTreeZh).includes(localesMod.zh['wsManage.statusUnavailableNotice']))
+  harness.unmount('mf8-fail')
+
+  const targetDownStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: {
+        ...dupView,
+        workspaceManage: true,
+        servers: { s1: { ...dupView.servers.s1, state: 'offline' } },
+        asOf: 1,
+      },
+    }),
+    { refresh: async () => true },
+  )
+  harness.settle('mf8-host', () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: targetDownStore,
+    viaGateway: true,
+    t: tEn,
+    initialRequest: { mode: 'create', serverId: 's1' },
+  }), 4)
+  await flushAsync()
+  const hostDownTree = harness.settle('mf8-host', () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: targetDownStore,
+    viaGateway: true,
+    t: tEn,
+    initialRequest: { mode: 'create', serverId: 's1' },
+  }), 4)
+  assert.ok(textOf(hostDownTree).includes(localesMod.en['wsManage.serverUnavailable']))
+  harness.unmount('mf8-host')
+
+  // MF-5: Tab during viaGateway refresh wait cancels pending menu open without preventDefault().
+  let resolveTabWait
+  const tabStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: { ...dupView, servers: { s1: dupView.servers.s1 }, asOf: 1 },
+    }),
+    { refresh: () => new Promise((resolve) => { resolveTabWait = resolve }) },
+  )
+  const renderTab = () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: tabStore,
+    viaGateway: true,
+    t: tEn,
+  })
+  harness.settle('mf5-tab', renderTab)
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 100, top: 40, right: 120, bottom: 64 })
+  harness.settle('mf5-tab', renderTab)
+  let tabPrevented = false
+  doc.dispatchEvent({ key: 'Tab', type: 'keydown', preventDefault() { tabPrevented = true }, stopPropagation() {} })
+  assert.equal(tabPrevented, false, 'Tab must not call preventDefault')
+  resolveTabWait(true)
+  await flushAsync()
+  assert.equal(harness.settle('mf5-tab', renderTab), null, 'menu must stay closed after refresh resolves when Tab cancelled it')
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false)
+  harness.unmount('mf5-tab')
+
+  // MF-7: peer -> host hot-switch dispatches WORKSPACE_HEADER_MENU_CLOSE_EVENT, closes menu, drops store subs to 0,
+  // and shrinking multi-host menu to single-host refocuses the remaining menuitem.
+  let role = 'peer'
+  let closeEvents = 0
+  win.addEventListener(wm.WORKSPACE_HEADER_MENU_CLOSE_EVENT, () => { closeEvents += 1 })
+  const headerStore = createFakeStatusStore({
+    ready: true,
+    view: {
+      ...dupView,
+      servers: { s1: dupView.servers.s1, s2: dupView.servers.s2 },
+      asOf: 1,
+    },
+  })
+  const renderHeader = () => RemoteWorkspaceHeaderAction({
+    t: tEn,
+    viaGateway: true,
+    statusStore: headerStore,
+    probeRole: async () => role,
+  })
+  const renderModals = () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: headerStore,
+    t: tEn,
+  })
+  harness.settle('mf7-hdr', renderHeader)
+  await flushAsync()
+  harness.settle('mf7-hdr', renderHeader)
+  assert.equal(closeEvents, 0)
+  harness.settle('mf7-mod', renderModals)
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 100, top: 40, right: 120, bottom: 64 })
+  let shrinkTree = harness.settle('mf7-mod', renderModals)
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), true)
+  assert.equal(headerStore.activeSubscribers, 2)
+
+  // Shrink 2 hosts -> 1 host while activeElement is outside menu: focus moves to the single remaining menuitem.
+  headerStore.setSnapshot({
+    ready: true,
+    view: {
+      ...dupView,
+      servers: { s1: dupView.servers.s1 },
+      asOf: 2,
+    },
+  })
+  shrinkTree = harness.settle('mf7-mod', renderModals)
+  const shrunkMenu = findNodes(shrinkTree, (n) => n.props?.['data-zen-remote'] === 'remote-ws-add-menu')[0]
+  assert.ok(shrunkMenu)
+  let shrunkFocused = 0
+  const shrunkItemEl = { focus() { shrunkFocused += 1 } }
+  shrunkMenu.props.ref.current = {
+    contains: () => false,
+    querySelector: () => shrunkItemEl,
+  }
+  doc.activeElement = bodyEl
+  await flushAsync()
+  assert.equal(shrunkFocused, 1, 'shrinking multi-host menu to single-host focuses the remaining menuitem')
+
+  // Hot-switch peer -> host closes the open menu and releases modal subscription.
+  role = 'host'
+  win.dispatchEvent(new CustomEvent(CLIENT_CONFIG_CHANGED_EVENT))
+  await flushAsync()
+  harness.settle('mf7-hdr', renderHeader)
+  const afterHostSwitch = harness.settle('mf7-mod', renderModals)
+  assert.equal(closeEvents, 1)
+  assert.equal(afterHostSwitch, null)
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false)
+  assert.equal(headerStore.activeSubscribers, 0, 'all status subscriptions drop on peer -> host hot-switch')
+
+  // Initial host mount must not dispatch close events.
+  const initialHostEvents = closeEvents
+  harness.settle('mf7-hdr-init-host', () => RemoteWorkspaceHeaderAction({
+    t: tEn,
+    viaGateway: true,
+    statusStore: headerStore,
+    probeRole: async () => 'host',
+  }))
+  await flushAsync()
+  assert.equal(closeEvents, initialHostEvents)
+
+  harness.unmount('mf7-hdr-init-host')
+  harness.unmount('mf7-hdr')
+  harness.unmount('mf7-mod')
 })

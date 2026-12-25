@@ -7,6 +7,7 @@ export type { DirectoryCrumb }
 
 export const OPEN_WORKSPACE_MANAGE_EVENT = 'dsh-zen-remote:workspace-manage-open'
 export const WORKSPACE_HEADER_MENU_EVENT = 'dsh-zen-remote:workspace-header-menu'
+export const WORKSPACE_HEADER_MENU_CLOSE_EVENT = 'dsh-zen-remote:workspace-header-menu-close'
 export const LOCAL_HOST_SENTINEL = '__local__'
 
 export interface WorkspaceHeaderMenuAnchor {
@@ -23,6 +24,12 @@ export function dispatchToggleWorkspaceHeaderMenu(anchor: WorkspaceHeaderMenuAnc
   if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return
   if (typeof CustomEvent !== 'function') return
   window.dispatchEvent(new CustomEvent<WorkspaceHeaderMenuAnchor>(WORKSPACE_HEADER_MENU_EVENT, { detail: anchor }))
+}
+
+export function dispatchCloseWorkspaceHeaderMenu(): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return
+  if (typeof CustomEvent !== 'function') return
+  window.dispatchEvent(new CustomEvent(WORKSPACE_HEADER_MENU_CLOSE_EVENT))
 }
 
 export function getWorkspaceHeaderMenuOpen(): boolean {
@@ -45,10 +52,10 @@ export function subscribeWorkspaceHeaderMenuOpen(listener: () => void): () => vo
 
 export function canManageViaGateway(
   view: RemoteStatusView | undefined,
-  options?: { viaGateway?: boolean; statusFresh?: boolean },
+  options?: { viaGateway?: boolean | undefined; statusFresh?: boolean | undefined; stale?: boolean | undefined },
 ): boolean {
   if (options?.viaGateway !== true) return true
-  return options.statusFresh !== false && view?.workspaceManage === true
+  return options.stale !== true && options.statusFresh !== false && view?.workspaceManage === true
 }
 
 export type WorkspaceManageTarget = 'remote' | 'local'
@@ -91,12 +98,28 @@ export function listManageableRemoteServers(view: RemoteStatusView | undefined):
     })
   }
   result.sort((a, b) => {
-    const labelA = a.serverName || a.serverId
-    const labelB = b.serverName || b.serverId
+    const labelA = a.serverName.trim() || a.serverId
+    const labelB = b.serverName.trim() || b.serverId
     const cmp = labelA.localeCompare(labelB, 'en')
     return cmp !== 0 ? cmp : a.serverId.localeCompare(b.serverId, 'en')
   })
-  return result
+  const baseOf = (entry: ManageableRemoteServer): string =>
+    entry.serverName.trim() !== '' ? entry.serverName.trim() : entry.serverId
+  const counts = new Map<string, number>()
+  for (const entry of result) {
+    const base = baseOf(entry)
+    counts.set(base, (counts.get(base) ?? 0) + 1)
+  }
+  const seen = new Map<string, number>()
+  return result.map((entry) => {
+    const base = baseOf(entry)
+    if ((counts.get(base) ?? 0) < 2) {
+      return entry.serverName === base ? entry : { ...entry, serverName: base }
+    }
+    const n = (seen.get(base) ?? 0) + 1
+    seen.set(base, n)
+    return { ...entry, serverName: `${base}-${n}` }
+  })
 }
 
 export function canManageRemoteServer(view: RemoteStatusView | undefined, serverId: string): boolean {

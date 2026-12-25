@@ -460,6 +460,7 @@ function loadMobileHomeModule(runtime, jsxRuntime, windowStub) {
     nav: './client/nav-store.js',
     cache: './client/session-list-cache.js',
     vis: './client-data/remote-workspace-visibility.js',
+    status: './client-data/remote-status.js',
   }, {
     react: runtime.react,
     'react/jsx-runtime': jsxRuntime,
@@ -566,6 +567,9 @@ function renderHarness(input) {
   const fetchStub = (url, init) => {
     if (url === '/_dsh/mobile-nav/client-config') return Promise.resolve({ ok: false })
     fetched.push({ url, init })
+    if (url === '/_dsh/zen-remote/client/remote-status' && input.remoteStatusFetch !== undefined) {
+      return input.remoteStatusFetch(url, init)
+    }
     if (url === '/_dsh/zen-remote/client/remote-status' && input.remoteStatusBody !== undefined) {
       const body = input.remoteStatusBody
       return Promise.resolve({ ok: true, json: async () => body })
@@ -695,7 +699,7 @@ function renderHarness(input) {
   return {
     render, renderChips, cleanup, fetched, actions, data, started, windowStub, home,
     workspacesSnapshot, sessionsSnapshot, advanceTime, storeState, connRef,
-    storage, chips: mods.chips, nav: mods.nav, cache: mods.cache, vis: mods.vis,
+    storage, chips: mods.chips, nav: mods.nav, cache: mods.cache, vis: mods.vis, status: mods.status,
   }
 }
 
@@ -2889,5 +2893,98 @@ test('MF-3: MobileHome filter sheet local manage button uses local title and ari
     } finally {
       harness.cleanup()
     }
+  }
+})
+
+test('MF-1 & MF-2: MobileHome filter sheet stays fresh on overlapping newer snapshot, locks immediately on stale, and recovers', async () => {
+  const remoteId = `zr~${SERVER_IDS.online}~ws-gw`
+  let phase = 'ok-1'
+  let resolveSlowOpen
+  const okBody = {
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'mac-mini',
+    closed: {},
+    bridgedPlugins: [],
+    workspaceManage: true,
+    servers: {
+      [SERVER_IDS.online]: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: 'mac-mini',
+        bridgedPlugins: [],
+        capabilities: ['workspace/manage'],
+      },
+    },
+  }
+  const harness = renderHarness({
+    phone: true,
+    lang: 'en',
+    pwa: { viaGateway: true },
+    selected: 'all',
+    workspaces: [
+      WS_ITEM('local-1', 'Local Alpha'),
+      WS_ITEM(remoteId, 'mac-mini · Remote Alpha', ['s-active']),
+    ],
+    sessions: {
+      ids: ['s-active'],
+      byId: { 's-active': SESSION_ROW('s-active', 'Active Remote Session') },
+      phase: 'ready',
+    },
+    remoteStatusFetch: () => {
+      if (phase === 'ok-1') return Promise.resolve({ ok: true, status: 200, json: async () => okBody })
+      if (phase === 'slow-open') {
+        phase = 'ok-2'
+        return new Promise((resolve) => { resolveSlowOpen = resolve })
+      }
+      if (phase === 'ok-2') return Promise.resolve({ ok: true, status: 200, json: async () => okBody })
+      if (phase === 'fail') return Promise.resolve({ ok: false, status: 503, json: async () => ({}) })
+      return Promise.resolve({ ok: true, status: 200, json: async () => okBody })
+    },
+  })
+  try {
+    // Initial mount polls ok-1 and seeds baseline view.
+    harness.render()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const initial = harness.render()
+    const statusStore = harness.status.getRemoteStatusStore()
+    assert.equal(statusStore.getSnapshot().view?.workspaceManage, true)
+
+    // Opening filter sheet starts slow-open refresh; an overlapping poll succeeds before slow-open settles.
+    phase = 'slow-open'
+    findOne(initial, byMobileNav('ws-switch')).props.onClick()
+    harness.render()
+    assert.equal(typeof resolveSlowOpen, 'function')
+
+    // Overlapping poll succeeds with a newer healthy snapshot (bumps asOf, clears stale).
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const pollOk = await statusStore.refresh()
+    assert.equal(pollOk, true)
+    assert.equal('stale' in statusStore.getSnapshot(), false)
+
+    // Superseded slow-open fetch returns a failing response, yet overlapping poll already settled true.
+    resolveSlowOpen({ ok: false, status: 500, json: async () => ({}) })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    const freshTree = harness.render()
+    assert.equal(findAll(freshTree, byMobileNav('ws-create-btn')).length, 1, 'create button visible after overlapping healthy poll')
+    assert.equal(findAll(freshTree, byMobileNav('ws-row-manage')).length, 2, 'row manage buttons visible after overlapping healthy poll')
+
+    // Next poll fails -> stale:true immediately locks create & row manage buttons fail-closed.
+    phase = 'fail'
+    assert.equal(await statusStore.refresh(), false)
+    assert.equal(statusStore.getSnapshot().stale, true)
+    const staleTree = harness.render()
+    assert.equal(findAll(staleTree, byMobileNav('ws-create-btn')).length, 0, 'stale status hides create button fail-closed')
+    assert.equal(findAll(staleTree, byMobileNav('ws-row-manage')).length, 0, 'stale status hides row manage buttons fail-closed')
+
+    // Subsequent poll succeeds -> stale cleared, controls recover cleanly.
+    phase = 'recover'
+    assert.equal(await statusStore.refresh(), true)
+    assert.equal('stale' in statusStore.getSnapshot(), false)
+    const recoveredTree = harness.render()
+    assert.equal(findAll(recoveredTree, byMobileNav('ws-create-btn')).length, 1, 'create button recovers after healthy poll')
+    assert.equal(findAll(recoveredTree, byMobileNav('ws-row-manage')).length, 2, 'row manage buttons recover after healthy poll')
+  } finally {
+    harness.cleanup()
   }
 })

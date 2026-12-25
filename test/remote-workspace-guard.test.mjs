@@ -2101,6 +2101,27 @@ test('installRemoteWorkspaceGuard blocks real 0.4.0 reveal labels across click/E
   doc.dispatchEvent(makeEvent('click', gwReveal))
   assert.equal(gwHints[1].kind, 'reveal')
 
+  // MF-1/MF-2: stale status snapshot over viaGateway fails closed even when view.workspaceManage is true.
+  let gwStale = true
+  const prevGetSnapshot = gwStore.getSnapshot
+  gwStore.getSnapshot = () => ({ ready: true, view: gwView, ...(gwStale ? { stale: true } : {}) })
+  for (const fn of gwListeners) fn()
+  doc.dispatchEvent(makeEvent('pointerdown', triggerBtn))
+  assert.equal(gwEdit.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit')
+  assert.equal(gwDelete.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'delete')
+  const staleClick = makeEvent('click', gwEdit)
+  doc.dispatchEvent(staleClick)
+  assert.equal(staleClick.defaultPrevented, true)
+  assert.equal(gwManageActions.length, 2, 'stale snapshot must block manage action over viaGateway')
+  assert.equal(gwHints.at(-1).kind, 'edit')
+
+  gwStale = false
+  gwStore.getSnapshot = prevGetSnapshot
+  for (const fn of gwListeners) fn()
+  doc.dispatchEvent(makeEvent('pointerdown', triggerBtn))
+  assert.equal(gwEdit.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), null, 'clearing stale recovers manageability')
+  assert.equal(gwDelete.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), null)
+
   gwMenu.remove()
   pwaCleanup?.()
   delete win.__DSH_PWA__
