@@ -1,10 +1,7 @@
 [
-  "docs/images/wizard-overview.png",
-  "docs/images/gateway-console.png",
-  "docs/images/peer-devices-modal.png",
-  "docs/images/client-sidebar.png",
-  "docs/images/wizard-step1-role-path.png",
-  "docs/images/wizard-step2-peer-join.png",
-  "assets/home.png",
-  "assets/session.png"
+  "docs/images/showcase/01-mobile-pwa-zh-light.webp",
+  "docs/images/showcase/05-scan-and-go-zh-light.webp",
+  "docs/images/showcase/02-lockscreen-push-zh-light.webp",
+  "docs/images/showcase/03-native-remote-workspaces-zh-light.webp",
+  "docs/images/showcase/04-remote-workspace-plugins-zh-light.webp"
 ]
