@@ -1504,6 +1504,25 @@ test('MF-07 & MF-08: workspace-dialogs touch targets and ws-create-btn WCAG 2.2 
   )
   assert.match(stripped, /\[class\$="_dialog"\] \[class\$="_close"\]\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;/)
   assert.match(stripped, /\[class\$="_crumbBar"\] \[class\$="_crumbEditZone"\]\s*\{[^}]*min-width:\s*44px;[^}]*min-height:\s*44px;[^}]*height:\s*44px;/)
+  assert.match(stripped, /\[class\$="_crumbBar"\] \[class\$="_pathInput"\]\s*\{[^}]*width:\s*100%;[^}]*min-height:\s*44px;[^}]*height:\s*44px;[^}]*font-size:\s*16px;/)
+
+  // Every host-settings modal rule in MOBILE_CSS that matches the generic
+  // `:has(> :first-child > :last-child > button)` shape MUST also require
+  // `:has([class$="_navList"])`. Otherwise DirectoryBrowser in path-edit mode
+  // (where `<span role="navigation">` is replaced by `.pathInput` and modern
+  // DSH versions no longer emit the legacy `ZuhsRW` hash) matches the
+  // `> :first-child > :first-child { display: none !important }` rule and
+  // hides the entire top header + path input on mobile.
+  const positiveSettingsMatches = [...stripCssComments(MOBILE_CSS).matchAll(
+    /\[aria-modal="true"\]:has\(> :first-child > :last-child > button\)[^,{]*/g,
+  )]
+  assert.ok(positiveSettingsMatches.length >= 10, `expected >=10 host settings modal selectors, found ${positiveSettingsMatches.length}`)
+  for (const [sel] of positiveSettingsMatches) {
+    assert.ok(
+      sel.includes(':has([class$="_navList"])'),
+      `host settings modal selector missing :has([class$="_navList"]) gate (will hide DirectoryBrowser path input in edit mode): ${sel}`,
+    )
+  }
 
   const createBtn = ruleBody(HOME_CSS, '[data-mobile-nav="ws-create-btn"]', 'HOME_CSS ws-create-btn')
   assert.match(createBtn, /color:\s*var\(--zr-accent,\s*#2f55c6\);/)

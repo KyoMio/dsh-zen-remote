@@ -47,6 +47,7 @@ export const WORKSPACE_DIALOGS_CSS = `/* ---------- narrow-viewport official wor
     height: 44px;
   }
   [class$="_crumbBar"] [class$="_pathInput"] {
+    width: 100%;
     min-height: 44px;
     height: 44px;
     font-size: 16px;
