@@ -648,14 +648,35 @@ html[data-ds-theme-source="light"] [data-zen-remote="compact-dir-browser"] {
   [data-zen-remote="ws-manage-backdrop"],
   [data-zen-remote="compact-dir-browser-backdrop"] {
     padding: 12px;
+    padding-top: calc(12px + var(--mnav-sat, 0px) + var(--mnav-vvt, 0px));
+    padding-bottom: calc(12px + var(--mnav-sab, 0px) + max(0px, calc(100dvh - var(--mnav-vvt, 0px) - var(--mnav-vvh, 100dvh))));
+  }
+  [data-zen-remote="ws-manage-modal"],
+  [data-zen-remote="compact-dir-browser"] {
+    max-height: min(680px, calc(var(--mnav-vvh, 100dvh) - 24px - var(--mnav-sat, 0px) - var(--mnav-sab, 0px)));
+  }
+  [data-zen-remote="compact-dir-browser"] {
+    height: min(560px, calc(var(--mnav-vvh, 100dvh) - 24px - var(--mnav-sat, 0px) - var(--mnav-sab, 0px)));
+  }
+  [data-zen-remote="compact-dir-browser"] .zr-dir-head,
+  [data-zen-remote="compact-dir-browser"] .zr-dir-nav,
+  [data-zen-remote="compact-dir-browser"] .zr-dir-mkdir,
+  [data-zen-remote="compact-dir-browser"] .zr-dir-foot {
+    padding: 8px 14px;
+  }
+  [data-zen-remote="compact-dir-browser"] .zr-dir-body {
+    padding: 6px 14px;
+  }
+  [data-zen-remote="ws-manage-modal"] .zr-ws-input,
+  [data-zen-remote="ws-manage-modal"] .zr-ws-select,
+  [data-zen-remote="compact-dir-browser"] .zr-dir-input {
+    min-height: 44px;
+    font-size: 16px;
   }
   [data-zen-remote="ws-manage-modal"] .zr-ws-close,
   [data-zen-remote="ws-manage-modal"] .zr-ws-btn,
-  [data-zen-remote="ws-manage-modal"] .zr-ws-input,
-  [data-zen-remote="ws-manage-modal"] .zr-ws-select,
   [data-zen-remote="compact-dir-browser"] .zr-dir-close,
   [data-zen-remote="compact-dir-browser"] .zr-dir-btn,
-  [data-zen-remote="compact-dir-browser"] .zr-dir-input,
   [data-zen-remote="compact-dir-browser"] .zr-dir-entryMain,
   [data-zen-remote="compact-dir-browser"] .zr-dir-entryEnter,
   [data-zen-remote="compact-dir-browser"] .zr-dir-crumb,
@@ -667,6 +688,34 @@ html[data-ds-theme-source="light"] [data-zen-remote="compact-dir-browser"] {
   [data-zen-remote="compact-dir-browser"] .zr-dir-close,
   [data-zen-remote="compact-dir-browser"] .zr-dir-entryEnter {
     min-width: 44px;
+  }
+  [data-zen-remote="ws-manage-modal"] .zr-ws-folderRow {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  [data-zen-remote="ws-manage-modal"] .zr-ws-folderMeta,
+  [data-zen-remote="ws-manage-modal"] .zr-ws-folderPath {
+    width: 100%;
+  }
+  [data-zen-remote="ws-manage-modal"] .zr-ws-folderActions {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 1023px) and (max-height: 480px) and (orientation: landscape) {
+  [data-zen-remote="ws-manage-backdrop"],
+  [data-zen-remote="compact-dir-browser-backdrop"] {
+    padding: 6px;
+    padding-top: calc(6px + var(--mnav-sat, 0px) + var(--mnav-vvt, 0px));
+    padding-bottom: calc(6px + var(--mnav-sab, 0px) + max(0px, calc(100dvh - var(--mnav-vvt, 0px) - var(--mnav-vvh, 100dvh))));
+  }
+  [data-zen-remote="ws-manage-modal"],
+  [data-zen-remote="compact-dir-browser"] {
+    max-height: calc(var(--mnav-vvh, 100dvh) - 12px - var(--mnav-sat, 0px) - var(--mnav-sab, 0px));
+  }
+  [data-zen-remote="compact-dir-browser"] {
+    height: calc(var(--mnav-vvh, 100dvh) - 12px - var(--mnav-sat, 0px) - var(--mnav-sab, 0px));
   }
 }
 

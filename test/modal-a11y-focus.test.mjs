@@ -2146,3 +2146,178 @@ test('all client modal surfaces adopt ModalDialog or useFocusTrap without react-
   const onboarding = read('src/client/DesktopOnboardingPill.tsx')
   assert.doesNotMatch(onboarding, /aria-modal="true"/)
 })
+
+test('ModalDialog maps closeDisabled to aria-busy="true" while preserving explicit dialogProps aria-busy', () => {
+  const doc = new FakeDocument()
+  const { modalDialogMod, renderInstance, unmountInstance } = loadClientA11yModules()
+
+  withFakeGlobals(doc, () => {
+    const busyTree = renderInstance('modal-busy', () => modalDialogMod.ModalDialog({
+      'aria-label': 'Saving workspace',
+      closeDisabled: true,
+      children: null,
+    }))
+    const busyDialog = collectTreeNodes(busyTree, (n) => n.props?.role === 'dialog')[0]
+    assert.ok(busyDialog, 'ModalDialog renders role="dialog"')
+    assert.equal(busyDialog.props['aria-modal'], 'true')
+    assert.equal(busyDialog.props['aria-busy'], 'true', 'closeDisabled={true} sets aria-busy="true"')
+    unmountInstance('modal-busy')
+
+    const idleTree = renderInstance('modal-idle', () => modalDialogMod.ModalDialog({
+      'aria-label': 'Idle dialog',
+      closeDisabled: false,
+      children: null,
+    }))
+    const idleDialog = collectTreeNodes(idleTree, (n) => n.props?.role === 'dialog')[0]
+    assert.equal(idleDialog.props['aria-busy'], undefined, 'idle dialog omits aria-busy by default')
+    unmountInstance('modal-idle')
+
+    const explicitTree = renderInstance('modal-explicit', () => modalDialogMod.ModalDialog({
+      'aria-label': 'Explicit busy dialog',
+      closeDisabled: false,
+      dialogProps: { 'aria-busy': 'true' },
+      children: null,
+    }))
+    const explicitDialog = collectTreeNodes(explicitTree, (n) => n.props?.role === 'dialog')[0]
+    assert.equal(explicitDialog.props['aria-busy'], 'true', 'explicit dialogProps aria-busy is preserved')
+    unmountInstance('modal-explicit')
+  })
+})
+
+test('installModalBack respects aria-busy on popTopLayer and restores tracking after busy popstate until unlocked', async (t) => {
+  const doc = new FakeDocument()
+  const windowListeners = new Map()
+  const phoneListeners = new Set()
+  const phoneMedia = {
+    matches: true,
+    addEventListener(_type, fn) { phoneListeners.add(fn) },
+    removeEventListener(_type, fn) { phoneListeners.delete(fn) },
+  }
+  const entries = [{ state: null }]
+  let historyIndex = 0
+  const dispatchPopstate = () => {
+    const event = { state: entries[historyIndex].state }
+    for (const fn of [...(windowListeners.get('popstate') ?? [])]) fn(event)
+  }
+  const historyStub = {
+    pushState(state) {
+      entries.length = historyIndex + 1
+      entries.push({ state })
+      historyIndex += 1
+    },
+    back() {
+      if (historyIndex === 0) return
+      historyIndex -= 1
+      dispatchPopstate()
+    },
+    go(delta) {
+      historyIndex = Math.max(0, Math.min(entries.length - 1, historyIndex + delta))
+      dispatchPopstate()
+    },
+  }
+
+  let observerCb = null
+  let observerOpts = null
+  const prevDoc = globalThis.document
+  const prevWin = globalThis.window
+  const prevHist = globalThis.history
+  const prevLoc = globalThis.location
+  const prevMO = globalThis.MutationObserver
+  const prevKE = globalThis.KeyboardEvent
+
+  t.after(() => {
+    globalThis.document = prevDoc
+    globalThis.window = prevWin
+    globalThis.history = prevHist
+    globalThis.location = prevLoc
+    globalThis.MutationObserver = prevMO
+    globalThis.KeyboardEvent = prevKE
+  })
+
+  const modals = new Set()
+  doc.querySelectorAll = (sel) => {
+    if (sel === '[aria-modal="true"]:not([data-mobile-nav])') {
+      return [...modals].filter((el) => el.isConnected && el.getAttribute('aria-modal') === 'true')
+    }
+    return []
+  }
+
+  globalThis.document = doc
+  globalThis.window = {
+    matchMedia: (q) => (q === '(max-width: 767px)' ? phoneMedia : { matches: false, addEventListener() {}, removeEventListener() {} }),
+    addEventListener(type, fn) {
+      const set = windowListeners.get(type) ?? new Set()
+      set.add(fn)
+      windowListeners.set(type, set)
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn)
+    },
+  }
+  globalThis.history = historyStub
+  globalThis.location = { href: 'https://example.test/' }
+  globalThis.KeyboardEvent = class {
+    constructor(type, init = {}) {
+      this.type = type
+      Object.assign(this, init)
+    }
+  }
+  globalThis.MutationObserver = class {
+    constructor(cb) { observerCb = cb }
+    observe(_target, opts) { observerOpts = opts }
+    disconnect() { observerCb = null }
+  }
+
+  const { loadTs } = loadClientA11yModules()
+  const historyMod = loadTs('client/history-nav.ts')
+  const modalBackMod = loadTs('client/effects/modal-back.ts')
+
+  let dispose = () => {}
+  modalBackMod.installModalBack({
+    effect(fn) { dispose = fn() },
+  })
+  t.after(() => {
+    dispose()
+    historyMod.resetLayers()
+  })
+
+  assert.deepEqual(observerOpts?.attributeFilter, ['aria-modal', 'aria-busy'], 'MutationObserver must watch aria-busy alongside aria-modal')
+
+  const modalEl = doc.createElement('div', { role: 'dialog', 'aria-modal': 'true', 'aria-busy': 'true' })
+  doc.body.appendChild(modalEl)
+  modals.add(modalEl)
+  let escapeCount = 0
+  modalEl.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape') return
+    escapeCount += 1
+    if (modalEl.getAttribute('aria-busy') !== 'true') {
+      modalEl.remove()
+      modals.delete(modalEl)
+    }
+  })
+
+  observerCb?.()
+  assert.equal(historyMod.layerDepth(), 1)
+  assert.equal(historyMod.isTopLayerBusy(), true)
+
+  // Custom swipe-back (popTopLayer) is blocked while aria-busy="true" and preserves tracking.
+  assert.equal(historyMod.popTopLayer(), 'blocked')
+  assert.equal(escapeCount, 0)
+  assert.equal(historyMod.layerDepth(), 1)
+
+  // System popstate fires while busy: Escape is ignored, modal stays connected, microtask restores layer.
+  historyStub.back()
+  assert.equal(escapeCount, 1)
+  assert.equal(modalEl.isConnected, true)
+  await flushMicrotasks()
+  assert.equal(historyMod.layerDepth(), 1, 'busy modal still in DOM must re-register its history layer after popstate')
+  assert.equal(historyMod.popTopLayer(), 'blocked', 'restored layer continues to block while still busy')
+
+  // Busy clears -> next back gesture closes the modal cleanly.
+  modalEl.removeAttribute('aria-busy')
+  observerCb?.()
+  assert.equal(historyMod.isTopLayerBusy(), false)
+  assert.equal(historyMod.popTopLayer(), 'popped')
+  assert.equal(modalEl.isConnected, false, 'modal closes once aria-busy clears')
+  assert.equal(historyMod.layerDepth(), 0)
+})
