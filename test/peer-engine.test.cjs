@@ -8165,3 +8165,296 @@ test('lan-endpoints-update: adding a local interface while WS stays online syncs
   assert.equal(gateway.clientMessages.filter((m) => m.type === 'lan-endpoints-update').length, 1)
 })
 
+test('local NIC change via addressWatch followed by punch-coordinate preserves healthy direct session, RTT, and emits immediate encrypted PING', async (t) => {
+  let includeDockerBridge = false
+  const readNets = () => ({
+    lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    en0: [{ address: '192.0.2.10', netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: '192.0.2.10/24' }],
+    ...(includeDockerBridge
+      ? {
+          docker0: [{ address: '172.17.0.1', netmask: '255.255.0.0', family: 'IPv4', mac: '02:42:ac:11:00:01', internal: false, cidr: '172.17.0.1/16' }],
+        }
+      : {}),
+  })
+  const env = await buildRttPair(t, {
+    cap: 300,
+    welcomeExtra: { continuityId: CONTINUITY_ID },
+    engineOptions: { networkInterfaces: readNets },
+  })
+  await env.waitReady()
+  await env.sample(40)
+  await env.sample(40)
+  assert.equal(env.peerOf().path, 'lan')
+  assert.equal(env.peerOf().directRttMs, 40)
+
+  const pingsBeforeWatch = env.sniffA.pings.length
+  includeDockerBridge = true
+  env.clock.advance(500)
+  assert.equal(env.sniffA.pings.length, pingsBeforeWatch + 1, 'addressWatch emits immediate encrypted PING on NIC change')
+
+  env.logs.length = 0
+  const pingsBeforeCoord = env.sniffA.pings.length
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: [endpointOf(env.socketB)],
+    reflexiveEndpoint: '203.0.113.9:4100',
+  })
+  await waitFor(
+    () => env.logs.some((l) => l.includes(`beginPunch(${env.identityB.nodeId}) candidates=2 `)),
+    'punch-coordinate synced candidates non-destructively',
+  )
+  await sleep(30)
+
+  assert.equal(env.logs.some((l) => l.includes('re-anchored')), false, 'healthy direct session must not re-anchor after NIC change + punch-coordinate')
+  assert.equal(env.peerOf().path, 'lan', 'direct LAN path preserved')
+  assert.equal(env.peerOf().directRttMs, 40, 'direct RTT preserved without reset')
+  assert.equal(env.sniffA.pings.length, pingsBeforeCoord + 1, 'announcePeer emits one immediate encrypted PING for direct peer on selfLanEpochChanged')
+  const probePing = env.sniffA.pings.at(-1)
+  assert.equal(probePing.port, env.socketB.address().port, 'probe PING targets established peer endpoint')
+  assert.equal(probePing.host, '127.0.0.1')
+})
+
+test('local NIC change first detected in announcePeer probes target and healthy direct siblings once without tearing down, while re-anchoring relay sibling', async (t) => {
+  let includeVpn = false
+  const readNets = () => ({
+    lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    en0: [{ address: '192.0.2.10', netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: '192.0.2.10/24' }],
+    ...(includeVpn
+      ? {
+          utun3: [{ address: '198.51.100.42', netmask: '255.255.255.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: false, cidr: '198.51.100.42/24' }],
+        }
+      : {}),
+  })
+  const env = await buildRttPair(t, {
+    cap: 0,
+    welcomeExtra: { continuityId: CONTINUITY_ID },
+    engineOptions: {
+      networkInterfaces: readNets,
+      punch: {
+        keepAliveMs: KEEPALIVE_MS,
+        keepAliveLostFrames: 3,
+        punchWindowMs: 400,
+        reprobeInitialDelaysMs: [60_000, 120_000],
+        reprobeIntervalMs: 60_000,
+        fastConfirmDelayMs: 0,
+      },
+    },
+  })
+  await env.waitReady()
+  await env.sample(40)
+  assert.equal(env.peerOf().path, 'lan')
+  assert.equal(env.peerOf().directRttMs, 40)
+
+  // Add a healthy direct sibling C.
+  const socketC = await openUdp()
+  const identityC = generatePeerIdentity()
+  const mgrC = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: identityC,
+    socket: socketC,
+    clock: env.clock,
+    keepAliveMs: KEEPALIVE_MS,
+    keepAliveLostFrames: 3,
+    reprobeInitialDelaysMs: [5_000, 15_000],
+    reprobeIntervalMs: 800,
+  })
+  await mgrC.ready()
+
+  // Add a relay-state sibling D (unreachable sink that never completes handshake).
+  const sinkD = await openPacketSink(t)
+  const identityD = generatePeerIdentity()
+
+  t.after(async () => {
+    const closingC = waitClose(socketC)
+    mgrC.close()
+    await closingC
+  })
+
+  mgrC.beginPunch({
+    peerNodeId: env.identityA.nodeId,
+    peerPublicKeyHex: env.identityA.publicKeyHex,
+    lanEndpoints: [],
+  })
+  env.gateway.send({
+    type: 'peer-joined',
+    nodeId: identityC.nodeId,
+    publicKeyHex: identityC.publicKeyHex,
+    name: 'peer-C',
+    lanEndpoints: [endpointOf(socketC)],
+    reflexiveEndpoint: null,
+  })
+  await waitFor(
+    () => env.engine.status().peers.find((p) => p.nodeId === identityC.nodeId)?.path === 'lan',
+    'sibling peer C reached direct LAN',
+  )
+
+  env.gateway.send({
+    type: 'peer-joined',
+    nodeId: identityD.nodeId,
+    publicKeyHex: identityD.publicKeyHex,
+    name: 'peer-D',
+    lanEndpoints: [sinkD.endpoint],
+    reflexiveEndpoint: null,
+  })
+  await waitFor(() => sinkD.packets.length >= 1, 'initial HELLO sent to sibling D')
+  // Advance past D's 400ms punch window without crossing keepAliveMs for B and C.
+  env.clock.advance(450)
+  await sleep(30)
+  assert.equal(env.engine.status().peers.find((p) => p.nodeId === identityD.nodeId)?.path, 'relay', 'sibling peer D fell back to relay')
+  assert.equal(env.engine.status().peers.find((p) => p.nodeId === identityC.nodeId)?.path, 'lan')
+
+  const portB = env.socketB.address().port
+  const portC = socketC.address().port
+  const rttBBefore = env.peerOf().directRttMs
+  assert.ok(typeof rttBBefore === 'number' && rttBBefore > 0, 'target peer B has a measured RTT before NIC change')
+  const pingsBBefore = env.sniffA.pings.filter((p) => p.port === portB).length
+  const pingsCBefore = env.sniffA.pings.filter((p) => p.port === portC).length
+  const packetsDBefore = sinkD.packets.length
+  env.logs.length = 0
+
+  // Mutate NICs WITHOUT advancing addressWatch, so announcePeer is first to detect selfLanChanged.
+  includeVpn = true
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: [endpointOf(env.socketB)],
+    reflexiveEndpoint: '203.0.113.10:4200',
+  })
+  await waitFor(
+    () => env.logs.some((l) => l.includes(`beginPunch(${env.identityB.nodeId}) candidates=2 `)),
+    'announcePeer processed target peer B',
+  )
+  await waitFor(() => sinkD.packets.length > packetsDBefore, 'relay sibling D received new HELLO after re-anchor')
+  await sleep(30)
+
+  assert.equal(
+    env.logs.some((l) => l.includes(`re-anchored ${env.identityB.nodeId}`)),
+    false,
+    'target direct peer B must not be re-anchored',
+  )
+  assert.equal(
+    env.logs.some((l) => l.includes(`re-anchored ${identityC.nodeId}`)),
+    false,
+    'healthy direct sibling C must not be re-anchored',
+  )
+  assert.ok(
+    env.logs.some((l) => l.includes(`re-anchored ${identityD.nodeId}`) && l.includes('local network changed')),
+    'relay sibling D must be re-anchored on local network change',
+  )
+  assert.equal(env.peerOf().path, 'lan', 'target peer B remains direct LAN')
+  assert.equal(env.peerOf().directRttMs, rttBBefore, 'target peer B RTT preserved')
+  assert.equal(
+    env.engine.status().peers.find((p) => p.nodeId === identityC.nodeId)?.path,
+    'lan',
+    'healthy sibling C remains direct LAN',
+  )
+  assert.equal(
+    env.sniffA.pings.filter((p) => p.port === portB).length,
+    pingsBBefore + 1,
+    'target peer B receives exactly one immediate encrypted PING',
+  )
+  assert.equal(
+    env.sniffA.pings.filter((p) => p.port === portC).length,
+    pingsCBefore + 1,
+    'healthy sibling C receives exactly one immediate encrypted PING (no redundant probe)',
+  )
+
+  // A subsequent punch-coordinate for sibling C in the same epoch must not re-anchor or emit another probe.
+  env.logs.length = 0
+  const pingsCAfterFirst = env.sniffA.pings.filter((p) => p.port === portC).length
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: identityC.nodeId,
+    publicKeyHex: identityC.publicKeyHex,
+    lanEndpoints: [endpointOf(socketC)],
+    reflexiveEndpoint: null,
+  })
+  await waitFor(
+    () => env.logs.some((l) => l.includes(`beginPunch(${identityC.nodeId}) candidates=1 `)),
+    'follow-up coordinate for sibling C processed',
+  )
+  await sleep(30)
+  assert.equal(env.logs.some((l) => l.includes('re-anchored')), false, 'no re-anchor on follow-up coordinate for sibling C')
+  assert.equal(
+    env.sniffA.pings.filter((p) => p.port === portC).length,
+    pingsCAfterFirst,
+    'sibling C already advanced reanchoredAtSelfLanEpoch so no duplicate probe PING is sent',
+  )
+})
+
+test('local NIC change still re-anchors stale direct peer past keepAliveMs and active-endpoint removal immediately', async (t) => {
+  let currentLanIp = '192.0.2.10'
+  const readNets = () => ({
+    lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    en0: [{ address: currentLanIp, netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: `${currentLanIp}/24` }],
+  })
+  const env = await buildRttPair(t, {
+    cap: 0,
+    welcomeExtra: { continuityId: CONTINUITY_ID },
+    engineOptions: {
+      networkInterfaces: readNets,
+      punch: {
+        keepAliveMs: KEEPALIVE_MS,
+        keepAliveLostFrames: 5,
+        reprobeInitialDelaysMs: [5_000, 15_000],
+        reprobeIntervalMs: 800,
+        fastConfirmDelayMs: 0,
+      },
+    },
+  })
+  await env.waitReady()
+  await env.sample(40)
+  assert.equal(env.peerOf().path, 'lan')
+
+  // Drop traffic from B and advance past keepAliveMs while still before onDirectLost.
+  env.gateB.dropAll = true
+  env.clock.advance(KEEPALIVE_MS + 100)
+  assert.equal(env.logs.some((l) => l.includes('direct lost')), false, 'session still direct before keepAliveLostFrames elapses')
+
+  env.logs.length = 0
+  currentLanIp = '192.0.2.20'
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: [endpointOf(env.socketB)],
+    reflexiveEndpoint: null,
+  })
+  await waitFor(
+    () => env.logs.some((l) => l.includes(`re-anchored ${env.identityB.nodeId}`) && l.includes('local network changed')),
+    'stale direct peer re-anchors immediately on local NIC change',
+  )
+  await waitFor(
+    () => env.logs.some((l) => l.includes(`beginPunch(${env.identityB.nodeId}) candidates=1 `)),
+    'beginPunch triggered after re-anchor',
+  )
+  assert.equal(env.peerOf().path, 'relay')
+  assert.equal(env.peerOf().directRttMs, null)
+
+  // Re-establish healthy direct session, then verify that removing the active remote endpoint
+  // concurrently with a local NIC change still re-anchors immediately with reason "endpoints changed".
+  env.gateB.dropAll = false
+  env.mgrB.beginPunch({ peerNodeId: env.identityA.nodeId, peerPublicKeyHex: env.identityA.publicKeyHex, lanEndpoints: [] })
+  env.clock.advance(250)
+  await waitFor(() => env.peerOf().path === 'lan', 'direct LAN re-established')
+  await env.sample(40)
+  env.logs.length = 0
+  currentLanIp = '192.0.2.30'
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: ['127.0.0.1:1'],
+    reflexiveEndpoint: null,
+  })
+  await waitFor(
+    () => env.logs.some((l) => l.includes(`re-anchored ${env.identityB.nodeId}`) && l.includes('endpoints changed')),
+    'active endpoint removal re-anchors even when local NIC also changed',
+  )
+  assert.equal(env.peerOf().path, 'relay')
+})
+
+

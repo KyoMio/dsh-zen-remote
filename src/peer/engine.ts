@@ -932,6 +932,35 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     schedulePathReport()
   }
 
+  const getDirectOrPunchingState = (nodeId: string) => {
+    const keepAliveMs = options.punch?.keepAliveMs ?? 5_000
+    const pState = punch?.peerState(nodeId) ?? null
+    const keepDirectOrPunching =
+      pState !== null &&
+      (pState.state === 'punching' ||
+        (pState.state === 'direct' && pState.recentRxAgeMs !== null && pState.recentRxAgeMs <= keepAliveMs))
+    return { pState, keepDirectOrPunching }
+  }
+
+  const reconcileSiblingsForSelfLanChange = (excludeNodeId: string): void => {
+    if (stopped || forceRelayFromGateway || gatewayState !== 'authorized' || punch === null) return
+    for (const other of members.values()) {
+      if (other.nodeId === excludeNodeId || other.state !== 'eligible' || other.reanchoredAtSelfLanEpoch === selfLanReanchorEpoch) continue
+      other.reanchoredAtSelfLanEpoch = selfLanReanchorEpoch
+      const { pState: otherState, keepDirectOrPunching: keepOther } = getDirectOrPunchingState(other.nodeId)
+      if (keepOther) {
+        if (otherState?.state === 'direct') {
+          try { punch.probeDirectPeer(other.nodeId) } catch {}
+        }
+        continue
+      }
+      resetPeerForReanchor(other, 'local network changed', false)
+      try {
+        punch.beginPunch(buildPunchPeerInfo(other))
+      } catch {}
+    }
+  }
+
   const announcePeer = (info: {
     nodeId: string
     publicKeyHex: string
@@ -955,11 +984,6 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (mux === null) return
     const nets = info.prefetchedNets !== undefined ? info.prefetchedNets : readNetworkInterfaces()
     const selfLanChanged = syncSelfLanKey(nets, { triggerRepunch: false })
-    if (selfLanChanged) {
-      // Repunch sibling peers now while deferring `nodeId` until its updated
-      // endpoints are recorded below so obsolete endpoints are never punched.
-      repunchEligiblePeers({ excludeNodeId: nodeId })
-    }
     const net = readPeerNetwork(stateFile)
     const disabled = net?.disabledNodes?.includes(nodeId) === true
     let member = members.get(nodeId)
@@ -1065,6 +1089,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       mux.dropSession(nodeId)
       punch?.dropPeer(nodeId)
       if (!info.deferMount) refreshMounts()
+      if (selfLanChanged && !info.deferMount) reconcileSiblingsForSelfLanChange(nodeId)
       return
     }
 
@@ -1074,6 +1099,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       member.publicKeyHex = info.publicKeyHex
       markMismatch(member)
       if (!info.deferMount) refreshMounts()
+      if (selfLanChanged && !info.deferMount) reconcileSiblingsForSelfLanChange(nodeId)
       return
     }
     mounts.deleteOfflinePeer(nodeId)
@@ -1094,12 +1120,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       return
     }
     if (info.startPunch && punch !== null) {
-      const keepAliveMs = options.punch?.keepAliveMs ?? 5_000
-      const pState = punch.peerState(nodeId)
-      const keepDirectOrPunching =
-        pState !== null &&
-        (pState.state === 'punching' ||
-          (pState.state === 'direct' && pState.recentRxAgeMs !== null && pState.recentRxAgeMs <= keepAliveMs))
+      const { pState, keepDirectOrPunching } = getDirectOrPunchingState(nodeId)
       const removedInfo = endpointsChanged
         ? computeRemovedEndpoints(oldLan, oldReflexive, member.lastLanEndpoints, member.lastReflexive)
         : null
@@ -1111,16 +1132,17 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
             : removedInfo.removedLan
       )
       const reflexiveArrived = !isNewMember && oldReflexive === null && member.lastReflexive !== null
+      const selfLanRequiresReanchor = selfLanEpochChanged && !keepDirectOrPunching
       const shouldReanchor = (selfWsEpochChanged && !liveDirectAcrossGatewayRestart)
-        || selfLanEpochChanged
+        || selfLanRequiresReanchor
         || (connSeqChanged && !liveDirectAcrossGatewayRestart)
         || (continuityChanged && !liveDirectAcrossGatewayRestart)
         || endpointRequiresReanchor
         || (endpointsChanged && pState?.state === 'direct' && !keepDirectOrPunching)
       if (shouldReanchor) {
-        const reason = connSeqChanged
+        const reason = connSeqChanged && !liveDirectAcrossGatewayRestart
           ? 'connSeq changed'
-          : selfWsEpochChanged || selfLanEpochChanged
+          : (selfWsEpochChanged && !liveDirectAcrossGatewayRestart) || selfLanRequiresReanchor
             ? 'local network changed'
             : 'endpoints changed'
         resetPeerForReanchor(member, reason, resetMux)
@@ -1132,16 +1154,12 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       } catch (err) {
         log(`peer engine: beginPunch refused for ${nodeId}: ${err instanceof Error ? err.message : String(err)}`)
       }
-    }
-    if (selfLanChanged && !info.deferMount && punch !== null) {
-      for (const other of members.values()) {
-        if (other === member || other.state !== 'eligible' || other.reanchoredAtSelfLanEpoch === selfLanReanchorEpoch) continue
-        other.reanchoredAtSelfLanEpoch = selfLanReanchorEpoch
-        resetPeerForReanchor(other, 'local network changed', false)
-        try {
-          punch.beginPunch(buildPunchPeerInfo(other))
-        } catch {}
+      if (!shouldReanchor && selfLanEpochChanged && pState?.state === 'direct') {
+        try { punch.probeDirectPeer(nodeId) } catch {}
       }
+    }
+    if (selfLanChanged && !info.deferMount) {
+      reconcileSiblingsForSelfLanChange(nodeId)
     }
   }
 
