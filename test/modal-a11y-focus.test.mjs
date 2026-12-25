@@ -2321,3 +2321,138 @@ test('installModalBack respects aria-busy on popTopLayer and restores tracking a
   assert.equal(modalEl.isConnected, false, 'modal closes once aria-busy clears')
   assert.equal(historyMod.layerDepth(), 0)
 })
+
+test('installModalBack silently untracks modals on breakpoint exit (!phone.matches) and disposal under delayed popstate', async (t) => {
+  const doc = new FakeDocument()
+  const windowListeners = new Map()
+  const phoneListeners = new Set()
+  const phoneMedia = {
+    matches: true,
+    addEventListener(_type, fn) { phoneListeners.add(fn) },
+    removeEventListener(_type, fn) { phoneListeners.delete(fn) },
+  }
+  const entries = [{ state: null }]
+  let historyIndex = 0
+  const pendingNavigations = []
+  const flushPopstate = () => {
+    for (const delta of pendingNavigations.splice(0)) {
+      historyIndex = Math.max(0, Math.min(entries.length - 1, historyIndex + delta))
+      const event = { state: entries[historyIndex].state }
+      for (const fn of [...(windowListeners.get('popstate') ?? [])]) fn(event)
+    }
+  }
+  const historyStub = {
+    pushState(state) {
+      entries.length = historyIndex + 1
+      entries.push({ state })
+      historyIndex += 1
+    },
+    back() {
+      if (historyIndex === 0) return
+      pendingNavigations.push(-1)
+    },
+    go(delta) {
+      pendingNavigations.push(delta)
+    },
+  }
+
+  let observerCb = null
+  const prevDoc = globalThis.document
+  const prevWin = globalThis.window
+  const prevHist = globalThis.history
+  const prevLoc = globalThis.location
+  const prevMO = globalThis.MutationObserver
+  const prevKE = globalThis.KeyboardEvent
+
+  t.after(() => {
+    globalThis.document = prevDoc
+    globalThis.window = prevWin
+    globalThis.history = prevHist
+    globalThis.location = prevLoc
+    globalThis.MutationObserver = prevMO
+    globalThis.KeyboardEvent = prevKE
+  })
+
+  const modals = new Set()
+  doc.querySelectorAll = (sel) => {
+    if (sel === '[aria-modal="true"]:not([data-mobile-nav])') {
+      return [...modals].filter((el) => el.isConnected && el.getAttribute('aria-modal') === 'true')
+    }
+    return []
+  }
+
+  globalThis.document = doc
+  globalThis.window = {
+    matchMedia: (q) => (q === '(max-width: 767px)' ? phoneMedia : { matches: false, addEventListener() {}, removeEventListener() {} }),
+    addEventListener(type, fn) {
+      const set = windowListeners.get(type) ?? new Set()
+      set.add(fn)
+      windowListeners.set(type, set)
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn)
+    },
+  }
+  globalThis.history = historyStub
+  globalThis.location = { href: 'https://example.test/' }
+  globalThis.KeyboardEvent = class {
+    constructor(type, init = {}) {
+      this.type = type
+      Object.assign(this, init)
+    }
+  }
+  globalThis.MutationObserver = class {
+    constructor(cb) { observerCb = cb }
+    observe() {}
+    disconnect() { observerCb = null }
+  }
+
+  const { loadTs } = loadClientA11yModules()
+  const historyMod = loadTs('client/history-nav.ts')
+  const modalBackMod = loadTs('client/effects/modal-back.ts')
+
+  let dispose = () => {}
+  modalBackMod.installModalBack({
+    effect(fn) { dispose = fn() },
+  })
+  t.after(() => {
+    dispose()
+    flushPopstate()
+    historyMod.resetLayers()
+  })
+
+  const modalEl = doc.createElement('div', { role: 'dialog', 'aria-modal': 'true' })
+  doc.body.appendChild(modalEl)
+  modals.add(modalEl)
+  let escapeCount = 0
+  modalEl.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape') return
+    escapeCount += 1
+    modalEl.remove()
+    modals.delete(modalEl)
+  })
+
+  observerCb?.()
+  assert.equal(historyMod.layerDepth(), 1)
+
+  // Rotate phone past 767px -> !phone.matches triggers silent untrack; delayed popstate must NOT close modal.
+  phoneMedia.matches = false
+  for (const fn of [...phoneListeners]) fn({ matches: false })
+  flushPopstate()
+  await flushMicrotasks()
+  assert.equal(escapeCount, 0, 'breakpoint exit must not dispatch Escape to open modal')
+  assert.equal(modalEl.isConnected, true, 'open modal and unsaved draft stay intact on rotate >= 768px')
+  assert.equal(historyMod.layerDepth(), 0)
+
+  // Rotate back to phone -> modal is tracked again; effect disposal also untracks silently under delayed popstate.
+  phoneMedia.matches = true
+  for (const fn of [...phoneListeners]) fn({ matches: true })
+  assert.equal(historyMod.layerDepth(), 1)
+
+  dispose()
+  flushPopstate()
+  await flushMicrotasks()
+  assert.equal(escapeCount, 0, 'effect disposal must not dispatch Escape to open modal')
+  assert.equal(modalEl.isConnected, true, 'open modal remains connected on effect disposal')
+  assert.equal(historyMod.layerDepth(), 0)
+})

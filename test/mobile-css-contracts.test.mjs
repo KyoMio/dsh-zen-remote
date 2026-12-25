@@ -1575,9 +1575,12 @@ test('workspace-manage mobile CSS binds visual viewport/safe-area, 16px inputs, 
     'phone ws-manage modal',
   )
   assert.match(phoneModal, /max-height:\s*min\(680px,\s*calc\(var\(--mnav-vvh, 100dvh\) - 24px - var\(--mnav-sat, 0px\) - var\(--mnav-sab, 0px\)\)\);/)
+  assert.match(phoneModal, /overflow-y:\s*auto;/)
   const phoneDir = /\}\s*\[data-zen-remote="compact-dir-browser"\]\s*\{([^}]*)\}/.exec(phoneBlock)
   assert.ok(phoneDir, 'phone compact-dir-browser height rule missing')
   assert.match(phoneDir[1], /height:\s*min\(560px,\s*calc\(var\(--mnav-vvh, 100dvh\) - 24px - var\(--mnav-sat, 0px\) - var\(--mnav-sab, 0px\)\)\);/)
+  const phoneDirBody = ruleBody(phoneBlock, '[data-zen-remote="compact-dir-browser"] .zr-dir-body', 'phone dir body')
+  assert.match(phoneDirBody, /min-height:\s*72px;/)
 
   // Phone (<768px): 16px font-size on inputs/selects to prevent iOS auto-zoom.
   const phoneInputs = ruleBody(
@@ -1602,9 +1605,24 @@ test('workspace-manage mobile CSS binds visual viewport/safe-area, 16px inputs, 
   assert.match(phoneFolderActions, /justify-content:\s*flex-end;/)
   assert.match(phoneFolderActions, /flex-wrap:\s*wrap;/)
 
-  // Short landscape (<=1023px): visual viewport + safe-area compact sizing.
+  // Short landscape (<=1023px): visual viewport + safe-area compact sizing, overflow fallback, and 16px/44px inputs.
   assert.match(landscapeBlock, /var\(--mnav-sat, 0px\)/)
   assert.match(landscapeBlock, /var\(--mnav-sab, 0px\)/)
   assert.match(landscapeBlock, /var\(--mnav-vvt, 0px\)/)
   assert.match(landscapeBlock, /var\(--mnav-vvh, 100dvh\)/)
+  const landscapeModal = ruleBody(
+    landscapeBlock,
+    '[data-zen-remote="ws-manage-modal"],\n  [data-zen-remote="compact-dir-browser"]',
+    'landscape ws-manage modal',
+  )
+  assert.match(landscapeModal, /overflow-y:\s*auto;/)
+  const landscapeDirBody = ruleBody(landscapeBlock, '[data-zen-remote="compact-dir-browser"] .zr-dir-body', 'landscape dir body')
+  assert.match(landscapeDirBody, /min-height:\s*72px;/)
+  const landscapeInputs = ruleBody(
+    landscapeBlock,
+    '[data-zen-remote="ws-manage-modal"] .zr-ws-input,\n  [data-zen-remote="ws-manage-modal"] .zr-ws-select,\n  [data-zen-remote="compact-dir-browser"] .zr-dir-input',
+    'landscape 16px inputs',
+  )
+  assert.match(landscapeInputs, /min-height:\s*44px;/)
+  assert.match(landscapeInputs, /font-size:\s*16px;/)
 })

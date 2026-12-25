@@ -654,6 +654,7 @@ html[data-ds-theme-source="light"] [data-zen-remote="compact-dir-browser"] {
   [data-zen-remote="ws-manage-modal"],
   [data-zen-remote="compact-dir-browser"] {
     max-height: min(680px, calc(var(--mnav-vvh, 100dvh) - 24px - var(--mnav-sat, 0px) - var(--mnav-sab, 0px)));
+    overflow-y: auto;
   }
   [data-zen-remote="compact-dir-browser"] {
     height: min(560px, calc(var(--mnav-vvh, 100dvh) - 24px - var(--mnav-sat, 0px) - var(--mnav-sab, 0px)));
@@ -666,6 +667,7 @@ html[data-ds-theme-source="light"] [data-zen-remote="compact-dir-browser"] {
   }
   [data-zen-remote="compact-dir-browser"] .zr-dir-body {
     padding: 6px 14px;
+    min-height: 72px;
   }
   [data-zen-remote="ws-manage-modal"] .zr-ws-input,
   [data-zen-remote="ws-manage-modal"] .zr-ws-select,
@@ -713,9 +715,26 @@ html[data-ds-theme-source="light"] [data-zen-remote="compact-dir-browser"] {
   [data-zen-remote="ws-manage-modal"],
   [data-zen-remote="compact-dir-browser"] {
     max-height: calc(var(--mnav-vvh, 100dvh) - 12px - var(--mnav-sat, 0px) - var(--mnav-sab, 0px));
+    overflow-y: auto;
   }
   [data-zen-remote="compact-dir-browser"] {
     height: calc(var(--mnav-vvh, 100dvh) - 12px - var(--mnav-sat, 0px) - var(--mnav-sab, 0px));
+  }
+  [data-zen-remote="compact-dir-browser"] .zr-dir-head,
+  [data-zen-remote="compact-dir-browser"] .zr-dir-nav,
+  [data-zen-remote="compact-dir-browser"] .zr-dir-mkdir,
+  [data-zen-remote="compact-dir-browser"] .zr-dir-foot {
+    padding: 8px 14px;
+  }
+  [data-zen-remote="compact-dir-browser"] .zr-dir-body {
+    padding: 6px 14px;
+    min-height: 72px;
+  }
+  [data-zen-remote="ws-manage-modal"] .zr-ws-input,
+  [data-zen-remote="ws-manage-modal"] .zr-ws-select,
+  [data-zen-remote="compact-dir-browser"] .zr-dir-input {
+    min-height: 44px;
+    font-size: 16px;
   }
 }
 

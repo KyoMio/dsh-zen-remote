@@ -1214,6 +1214,7 @@ export function MobileHome({
   const pendingAfterSheetCloseRef = useRef<(() => void) | null>(null)
   useEffect(() => () => {
     pendingAfterSheetCloseRef.current = null
+    if (hasLayer(HOME_SHEET_LAYER)) popLayer(HOME_SHEET_LAYER)
   }, [])
 
   const lanDeviceAttr = typeof document !== 'undefined' ? document.documentElement?.dataset?.lanDevice : undefined
