@@ -741,6 +741,316 @@ test('direct-client.js: upgrades fetch/WS to DataChannel, tolerates weak-network
   assert.equal(Date.now, origDateNow)
 })
 
+test('direct-client.js: chunked base64 boundaries, lazy TextEncoder/TextDecoder reuse, UTF-8 round-trips, and zero-copy binary delivery', async () => {
+  function bootDirectVm({ includeBlob = true, stubNativeB64 = false } = {}) {
+    let latestDc = null
+    let encoderConstructions = 0
+    let decoderConstructions = 0
+    let nativeToB64Calls = 0
+    let nativeFromB64Calls = 0
+
+    class CountingTextEncoder extends TextEncoder {
+      constructor() {
+        super()
+        encoderConstructions += 1
+      }
+    }
+    class CountingTextDecoder extends TextDecoder {
+      constructor(...args) {
+        super(...args)
+        decoderConstructions += 1
+      }
+    }
+
+    const receivedReqs = []
+    const chunkedReqs = new Map()
+    const receivedWsFrames = []
+    const wsChunkAcc = new Map()
+
+    class FakeDc {
+      constructor(label) {
+        this.label = label
+        this.readyState = 'connecting'
+        this.bufferedAmount = 0
+        this.sent = []
+      }
+      send(raw) {
+        this.sent.push(raw)
+        const msg = JSON.parse(raw)
+        if (msg.t === 'ping') {
+          this.onmessage?.({ data: JSON.stringify({ t: 'pong', ts: msg.ts }) })
+        } else if (msg.t === 'req') {
+          receivedReqs.push({ id: msg.id, bodyB64: msg.bodyB64, path: msg.path })
+          this.onmessage?.({ data: JSON.stringify({ t: 'res', id: msg.id, status: 200, headers: {} }) })
+          if (msg.bodyB64) {
+            this.onmessage?.({ data: JSON.stringify({ t: 'resChunk', id: msg.id, dataB64: msg.bodyB64 }) })
+          }
+          this.onmessage?.({ data: JSON.stringify({ t: 'resEnd', id: msg.id }) })
+        } else if (msg.t === 'reqStart') {
+          chunkedReqs.set(msg.id, { path: msg.path, chunks: [] })
+        } else if (msg.t === 'reqChunk') {
+          chunkedReqs.get(msg.id).chunks.push(msg.dataB64)
+        } else if (msg.t === 'reqEnd') {
+          const entry = chunkedReqs.get(msg.id)
+          chunkedReqs.delete(msg.id)
+          const fullBuf = Buffer.concat(entry.chunks.map((c) => Buffer.from(c, 'base64')))
+          receivedReqs.push({ id: msg.id, path: entry.path, chunks: entry.chunks, fullBuf })
+          this.onmessage?.({ data: JSON.stringify({ t: 'res', id: msg.id, status: 200, headers: {} }) })
+          for (const c of entry.chunks) {
+            this.onmessage?.({ data: JSON.stringify({ t: 'resChunk', id: msg.id, dataB64: c }) })
+          }
+          this.onmessage?.({ data: JSON.stringify({ t: 'resEnd', id: msg.id }) })
+        } else if (msg.t === 'wsOpen') {
+          this.onmessage?.({ data: JSON.stringify({ t: 'wsOpenAck', id: msg.id }) })
+        } else if (msg.t === 'wsFrame') {
+          receivedWsFrames.push({ id: msg.id, binary: msg.binary, dataB64: msg.dataB64 })
+        } else if (msg.t === 'wsFrameChunk') {
+          let acc = wsChunkAcc.get(msg.id)
+          if (!acc) {
+            acc = { total: msg.total, binary: msg.binary, chunks: [] }
+            wsChunkAcc.set(msg.id, acc)
+          }
+          acc.chunks.push(msg.dataB64)
+          if (acc.chunks.length === acc.total) {
+            wsChunkAcc.delete(msg.id)
+            receivedWsFrames.push({
+              id: msg.id,
+              binary: acc.binary,
+              chunks: acc.chunks,
+              fullBuf: Buffer.concat(acc.chunks.map((c) => Buffer.from(c, 'base64')))
+            })
+          }
+        }
+      }
+      close() { this.readyState = 'closed' }
+    }
+
+    class FakePeerConnection {
+      constructor() {
+        this.iceConnectionState = 'new'
+        this.iceGatheringState = 'complete'
+        this.localDescription = { sdp: 'v=0', type: 'offer' }
+      }
+      createDataChannel(label) { latestDc = new FakeDc(label); return latestDc }
+      createOffer() { return Promise.resolve({ sdp: 'v=0', type: 'offer' }) }
+      setLocalDescription() { return Promise.resolve() }
+      setRemoteDescription() {
+        this.iceConnectionState = 'connected'
+        latestDc.readyState = 'open'
+        latestDc.onopen?.()
+        return Promise.resolve()
+      }
+      addIceCandidate() { return Promise.resolve() }
+      close() { this.iceConnectionState = 'closed' }
+    }
+
+    const fakeWindow = {
+      location: { origin: 'https://pwa.test', host: 'pwa.test', protocol: 'https:' },
+      __DSH_PWA__: { hosted: { routeId: 'abcd', stunServers: ['stun:s.test:19393'] } },
+      RTCPeerConnection: FakePeerConnection,
+      WebSocket: function FakeNativeWs(url) { this.url = url; this.native = true },
+      fetch: async (url) => {
+        if (String(url).includes('/pwa/direct/ice')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, iceServers: [], stunServers: ['stun:s.test:19393'] }) }
+        }
+        if (String(url).includes('/pwa/direct/signal')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, sessionId: 's-codec', answerSdp: 'v=0', answerType: 'answer', candidates: [] }) }
+        }
+        throw new Error('unexpected Road B fetch: ' + url)
+      }
+    }
+
+    const sandbox = {
+      window: fakeWindow,
+      document: { visibilityState: 'visible', addEventListener: () => {} },
+      RTCPeerConnection: FakePeerConnection,
+      Headers: globalThis.Headers,
+      ReadableStream: globalThis.ReadableStream,
+      Response: globalThis.Response,
+      URL,
+      TextEncoder: CountingTextEncoder,
+      TextDecoder: CountingTextDecoder,
+      Uint8Array,
+      ArrayBuffer,
+      Map,
+      Date,
+      atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+      btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+      setInterval: () => 1,
+      clearInterval: () => {},
+      setTimeout: () => 1,
+      clearTimeout: () => {}
+    }
+    if (includeBlob) sandbox.Blob = globalThis.Blob
+
+    const ctx = vm.createContext(sandbox)
+    if (stubNativeB64) {
+      vm.runInContext(`
+        Uint8Array.prototype.toBase64 = function () {
+          __nativeToB64();
+          return __bufToB64(this);
+        };
+        Uint8Array.fromBase64 = function (s) {
+          __nativeFromB64();
+          return __b64ToBuf(s);
+        };
+      `, Object.assign(ctx, {
+        __nativeToB64: () => { nativeToB64Calls += 1 },
+        __nativeFromB64: () => { nativeFromB64Calls += 1 },
+        __bufToB64: (u8) => Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength).toString('base64'),
+        __b64ToBuf: (s) => {
+          const b = Buffer.from(s, 'base64')
+          return new Uint8Array(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength))
+        }
+      }))
+    } else {
+      // Ensure the VM realm's fallback path is exercised when native base64 helpers are absent.
+      vm.runInContext('delete Uint8Array.prototype.toBase64; delete Uint8Array.fromBase64;', ctx)
+    }
+
+    vm.runInContext(DIRECT_CLIENT_JS, ctx)
+    return {
+      fakeWindow,
+      getDc: () => latestDc,
+      getEncoderConstructions: () => encoderConstructions,
+      getDecoderConstructions: () => decoderConstructions,
+      getNativeB64Calls: () => ({ to: nativeToB64Calls, from: nativeFromB64Calls }),
+      receivedReqs,
+      receivedWsFrames,
+      flush: async () => { for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r)) }
+    }
+  }
+
+  function makePatternBytes(size) {
+    const out = new Uint8Array(size)
+    for (let i = 0; i < size; i += 1) out[i] = (i * 31 + 17) & 0xff
+    return out
+  }
+
+  // 1. Fallback path (0x2000 chunked String.fromCharCode.apply + atob): boundary sizes, UTF-8, singleton reuse, zero-copy & subview safety.
+  {
+    const env = bootDirectVm({ includeBlob: true, stubNativeB64: false })
+    // Lazy construction: neither encoder nor decoder is allocated at script load time.
+    assert.equal(env.getEncoderConstructions(), 0)
+    assert.equal(env.getDecoderConstructions(), 0)
+    await env.flush()
+    assert.equal(env.fakeWindow.__DSH_PWA__.directStats().mode, 'direct')
+
+    // HTTP fetch binary round-trips across 0 B, 1 B, 8192 B (0x2000), 16384 B (MAX_CHUNK_BYTES), and 70000 B (>64 KiB multi-chunk).
+    for (const size of [0, 1, 8192, 16384, 70000]) {
+      const payload = makePatternBytes(size)
+      const res = await env.fakeWindow.fetch('/api/bin-' + size, { method: 'POST', body: payload })
+      const echoed = new Uint8Array(await res.arrayBuffer())
+      assert.equal(echoed.length, size, `HTTP echo length mismatch for ${size} B`)
+      assert.ok(Buffer.from(echoed).equals(Buffer.from(payload)), `HTTP echo byte mismatch for ${size} B`)
+      const lastReq = env.receivedReqs[env.receivedReqs.length - 1]
+      if (size <= 16384) {
+        assert.equal(lastReq.bodyB64, Buffer.from(payload).toString('base64'), `single-frame base64 mismatch for ${size} B`)
+      } else {
+        assert.ok(lastReq.chunks.length === Math.ceil(size / 16384))
+        assert.ok(lastReq.fullBuf.equals(Buffer.from(payload)))
+      }
+    }
+
+    // HTTP fetch string bodies (UTF-8 Chinese + Emoji) reuse a single TextEncoder.
+    for (const text of ['', 'hello', '你好，世界！', 'emoji 🚀🎉👨‍👩‍👧‍👦 end']) {
+      const res = await env.fakeWindow.fetch('/api/txt', { method: 'POST', body: text })
+      assert.equal(await res.text(), text)
+    }
+    assert.equal(env.getEncoderConstructions(), 1, 'TextEncoder must be lazily constructed once across HTTP requests')
+
+    // WebSocket text & binary round-trips (0 B, 16 KiB, >64 KiB) + invalid UTF-8 replacement without state leakage.
+    const ws = new env.fakeWindow.WebSocket('wss://pwa.test/ws')
+    const dc = env.getDc()
+    const wsId = JSON.parse(dc.sent.find((s) => JSON.parse(s).t === 'wsOpen')).id
+    const receivedMsgs = []
+    ws.onmessage = (ev) => receivedMsgs.push(ev.data)
+
+    ws.send('')
+    ws.send('中文消息 🚀')
+    const wsBigBin = makePatternBytes(70000)
+    ws.send(wsBigBin)
+    assert.equal(env.getEncoderConstructions(), 1, 'WebSocket.send must reuse the shared TextEncoder')
+    assert.equal(env.receivedWsFrames[0].dataB64, '')
+    assert.equal(Buffer.from(env.receivedWsFrames[1].dataB64, 'base64').toString('utf8'), '中文消息 🚀')
+    assert.ok(env.receivedWsFrames[2].fullBuf.equals(Buffer.from(wsBigBin)))
+
+    // Receive text frames including multi-byte UTF-8 and invalid UTF-8 bytes.
+    dc.onmessage({ data: JSON.stringify({ t: 'wsFrame', id: wsId, binary: false, dataB64: Buffer.from('你好🚀', 'utf8').toString('base64') }) })
+    dc.onmessage({ data: JSON.stringify({ t: 'wsFrame', id: wsId, binary: false, dataB64: Buffer.from([0xff, 0xfe, 0x41]).toString('base64') }) })
+    dc.onmessage({ data: JSON.stringify({ t: 'wsFrame', id: wsId, binary: false, dataB64: Buffer.from('clean-恢复-🎉', 'utf8').toString('base64') }) })
+    assert.equal(receivedMsgs[0], '你好🚀')
+    assert.equal(receivedMsgs[1], '\uFFFD\uFFFDA')
+    assert.equal(receivedMsgs[2], 'clean-恢复-🎉')
+    assert.equal(env.getDecoderConstructions(), 1, 'TextDecoder must be lazily constructed once across WS text frames')
+
+    // Binary delivery in default 'blob' mode.
+    assert.equal(ws.binaryType, 'blob')
+    const blobSrc = makePatternBytes(32)
+    dc.onmessage({ data: JSON.stringify({ t: 'wsFrame', id: wsId, binary: true, dataB64: Buffer.from(blobSrc).toString('base64') }) })
+    assert.ok(receivedMsgs[3] instanceof Blob, 'binaryType=blob must deliver a Blob')
+    assert.ok(Buffer.from(await receivedMsgs[3].arrayBuffer()).equals(Buffer.from(blobSrc)))
+
+    // Binary delivery in 'arraybuffer' mode: single frame, multi-chunk (>64 KiB), direct full-buffer zero-copy, and subview copy safety.
+    ws.binaryType = 'arraybuffer'
+    const singleBin = makePatternBytes(16384)
+    dc.onmessage({ data: JSON.stringify({ t: 'wsFrame', id: wsId, binary: true, dataB64: Buffer.from(singleBin).toString('base64') }) })
+    assert.ok(receivedMsgs[4] instanceof ArrayBuffer)
+    assert.ok(Buffer.from(new Uint8Array(receivedMsgs[4])).equals(Buffer.from(singleBin)))
+
+    const multiBin = makePatternBytes(70000)
+    const totalChunks = Math.ceil(multiBin.length / 16384)
+    for (let seq = 0; seq < totalChunks; seq += 1) {
+      const slice = multiBin.subarray(seq * 16384, Math.min(multiBin.length, (seq + 1) * 16384))
+      dc.onmessage({ data: JSON.stringify({ t: 'wsFrameChunk', id: wsId, seq, total: totalChunks, binary: true, dataB64: Buffer.from(slice).toString('base64') }) })
+    }
+    assert.ok(receivedMsgs[5] instanceof ArrayBuffer)
+    assert.ok(Buffer.from(new Uint8Array(receivedMsgs[5])).equals(Buffer.from(multiBin)))
+
+    // Direct _messageFromBridge check: full-buffer Uint8Array is delivered zero-copy.
+    const owned = makePatternBytes(64)
+    ws._messageFromBridge(owned, true)
+    assert.equal(receivedMsgs[6], owned.buffer, 'full-buffer Uint8Array must be delivered zero-copy')
+
+    // Subview with byteOffset > 0 or byteLength < buffer.byteLength must slice-copy to avoid leaking surrounding bytes.
+    const backing = new Uint8Array([0xaa, 0xbb, 1, 2, 3, 4, 0xcc, 0xdd])
+    const subviewOffset = backing.subarray(2, 6)
+    ws._messageFromBridge(subviewOffset, true)
+    assert.notEqual(receivedMsgs[7], backing.buffer, 'offset subview must not expose backing ArrayBuffer')
+    assert.deepEqual(Array.from(new Uint8Array(receivedMsgs[7])), [1, 2, 3, 4])
+
+    const subviewPrefix = backing.subarray(0, 4)
+    ws._messageFromBridge(subviewPrefix, true)
+    assert.notEqual(receivedMsgs[8], backing.buffer, 'shortened subview must not expose backing ArrayBuffer')
+    assert.deepEqual(Array.from(new Uint8Array(receivedMsgs[8])), [0xaa, 0xbb, 1, 2])
+  }
+
+  // 2. Environment without Blob falls back to ArrayBuffer even when binaryType === 'blob'.
+  {
+    const env = bootDirectVm({ includeBlob: false, stubNativeB64: false })
+    await env.flush()
+    const ws = new env.fakeWindow.WebSocket('wss://pwa.test/ws-noblo')
+    const msgs = []
+    ws.onmessage = (ev) => msgs.push(ev.data)
+    const owned = makePatternBytes(16)
+    ws._messageFromBridge(owned, true)
+    assert.equal(msgs[0], owned.buffer)
+  }
+
+  // 3. Native Uint8Array.prototype.toBase64 / Uint8Array.fromBase64 fast path when available.
+  {
+    const env = bootDirectVm({ includeBlob: true, stubNativeB64: true })
+    await env.flush()
+    const payload = makePatternBytes(20000)
+    const res = await env.fakeWindow.fetch('/api/native-b64', { method: 'POST', body: payload })
+    const echoed = new Uint8Array(await res.arrayBuffer())
+    assert.ok(Buffer.from(echoed).equals(Buffer.from(payload)))
+    const calls = env.getNativeB64Calls()
+    assert.ok(calls.to > 0, 'native Uint8Array.prototype.toBase64 should be used when present')
+    assert.ok(calls.from > 0, 'native Uint8Array.fromBase64 should be used when present')
+  }
+})
+
 function buildServerWsFrame(opcode, payload, fin = true) {
   const b0 = (fin ? 0x80 : 0x00) | (opcode & 0x0f)
   let hdr
