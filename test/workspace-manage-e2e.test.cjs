@@ -272,7 +272,7 @@ async function flushAsync(ticks = 12) {
 function makeTempDir(cleanup, prefix = 'dsh-ws-e2e-') {
   const raw = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
   cleanup.rmTempDir(raw)
-  return fs.realpathSync(raw)
+  return fs.realpathSync.native(raw)
 }
 
 async function startHttpServer(cleanup, handler) {
@@ -893,7 +893,7 @@ test('E1 + A3 + A9: PWA via browse vs direct native coexistence, CSRF/spoof reje
   })
   const statusOnBody = await statusOn.json()
   assert.equal(statusOnBody.workspaceManage, true)
-  assert.equal(statusOnBody.hostHome, fs.realpathSync(os.homedir()))
+  assert.equal(statusOnBody.hostHome, fs.realpathSync.native(os.homedir()))
   assert.equal(statusOnBody.hostPlatform, process.platform)
   const restoredCreate = await postJson(gwUrl, '/api/workspace/create', typertBody('r-ws-on', { request: { path: createdOnDisk } }), {
     ...REMOTE_HEADERS,
@@ -998,7 +998,7 @@ test('E2 + A1 + A5: 3-node Host A <-> Peer B <-> Peer C non-cascading, confused 
   assert.equal(clientBtoA.state, 'online')
   assert.ok(clientBtoA.handshakeInfo.capabilities.includes('workspace/manage'))
   assert.ok(clientBtoA.handshakeInfo.capabilities.includes('directory-picker/browse'))
-  assert.equal(clientBtoA.handshakeInfo.hostHome, fs.realpathSync(os.homedir()))
+  assert.equal(clientBtoA.handshakeInfo.hostHome, fs.realpathSync.native(os.homedir()))
 
   const poolB = fakePool([
     { entryId: 'e-a', serverId: SRV_A, serverName: 'Host A', serverUrl: proxyA.url, client: clientBtoA, createdAt: 1 },

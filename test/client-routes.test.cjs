@@ -964,7 +964,7 @@ test('T34 remote-status: no relay client reads unpaired; an offline relay reads 
   const { server, port } = await startClientServer(row)
   try {
     const body = JSON.parse((await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })).body)
-    const expectedHome = (() => { try { return fs.realpathSync(os.homedir()) } catch { return os.homedir() } })()
+    const expectedHome = (() => { try { return fs.realpathSync.native(os.homedir()) } catch { return os.homedir() } })()
     assert.deepEqual(body, { state: 'unpaired', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: true, hostHome: expectedHome, hostPlatform: process.platform })
   } finally { await closeServer(server) }
 
@@ -1113,7 +1113,7 @@ test('T41a-fix2 remoteStatusOnly: the host mount serves remote-status alone — 
   try {
     const status = await request(port, { method: 'GET', path: routes.CLIENT_REMOTE_STATUS_ROUTE })
     assert.equal(status.status, 200)
-    const expectedHome = (() => { try { return fs.realpathSync(os.homedir()) } catch { return os.homedir() } })()
+    const expectedHome = (() => { try { return fs.realpathSync.native(os.homedir()) } catch { return os.homedir() } })()
     assert.deepEqual(JSON.parse(status.body), { state: 'unpaired', versionMismatch: false, serverName: '', closed: {}, bridgedPlugins: [], workspaceManage: true, hostHome: expectedHome, hostPlatform: process.platform })
   } finally { await closeServer(server) }
 

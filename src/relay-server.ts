@@ -357,13 +357,14 @@ export function loadServerId(home: string): string {
  * report `'unknown'`). Never throws.
  */
 /**
- * Return the OS home directory with symlinks resolved (e.g. `/tmp` ->
- * `/private/tmp` on macOS) so `~/` abbreviation matches realpathed paths.
+ * Return the OS home directory with symlinks and Windows 8.3 short names
+ * resolved (matching `fs.promises.realpath`) so `~/` abbreviation matches
+ * realpathed paths.
  */
 export function canonicalHome(): string {
   const home = homedir()
   try {
-    return realpathSync(home)
+    return realpathSync.native(home)
   } catch {
     return home
   }

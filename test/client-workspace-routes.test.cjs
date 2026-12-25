@@ -37,7 +37,7 @@ const ACTIONS = [
 function makeTempDir(cleanup, prefix = 'dsh-client-ws-') {
   const raw = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
   cleanup.rmTempDir(raw)
-  return fs.realpathSync(raw)
+  return fs.realpathSync.native(raw)
 }
 
 async function startServer(cleanup, handler) {
@@ -3973,7 +3973,7 @@ test('Bug C: remote-status returns canonicalized top-level hostHome/hostPlatform
   const remoteStatus = await loadRemoteStatus()
   const { canonicalHome } = await import(pathToFileURL(path.join(ROOT, 'lib', 'relay-server.js')).href)
 
-  const expectedHome = fs.realpathSync(os.homedir())
+  const expectedHome = fs.realpathSync.native(os.homedir())
   assert.equal(canonicalHome(), expectedHome)
 
   const srvA = makeFakeWsClient({ serverId: SRV_A })

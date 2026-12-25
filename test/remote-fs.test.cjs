@@ -18,7 +18,7 @@ function makeTempWorkspace(t, prefix = 'dsh-remote-fs-') {
   const cleanup = createCleanupStack(t)
   const rawBase = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
   cleanup.rmTempDir(rawBase)
-  return fs.realpathSync(rawBase)
+  return fs.realpathSync.native(rawBase)
 }
 
 function makeFakeDirent(name, { dir = true, symlink = false } = {}) {

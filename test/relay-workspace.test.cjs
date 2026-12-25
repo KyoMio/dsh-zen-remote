@@ -32,7 +32,7 @@ const VIA = { 'x-zen-remote-via': 'gateway' }
 function makeTempDir(cleanup, prefix = 'dsh-relay-ws-') {
   const raw = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
   cleanup.rmTempDir(raw)
-  return fs.realpathSync(raw)
+  return fs.realpathSync.native(raw)
 }
 
 async function startServer(cleanup, handler) {
