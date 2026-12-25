@@ -144,6 +144,7 @@ export interface HostedDirectBridgeStats {
   disconnectGraceTimeouts: number
   lastGatherTurnConfigured: boolean
   lastGatherHasRelay: boolean
+  unsupportedTurnServersDropped: number
   candidatesByType: HostedDirectCandidateCounts
   iceFailed: number
   pcFailed: number
@@ -196,25 +197,32 @@ export function hasTurnIceServer(servers: ReadonlyArray<string | NdcIceServerObj
   return servers.some((entry) => {
     if (typeof entry === 'string') {
       const parsed = parseIceUrl(entry)
-      return parsed !== null && (parsed.scheme === 'turn' || parsed.scheme === 'turns')
+      return parsed !== null && parsed.scheme === 'turn' && parsed.transport === 'udp'
     }
     return (
       typeof entry === 'object' &&
       entry !== null &&
       typeof entry.hostname === 'string' &&
-      (entry.relayType === 'TurnUdp' || entry.relayType === 'TurnTcp' || entry.relayType === 'TurnTls')
+      entry.relayType === 'TurnUdp'
     )
   })
+}
+
+export interface NdcIceServerDiagnostics {
+  unsupportedTurnDropped: number
 }
 
 /**
  * Convert WebRTC-shaped iceServers into node-datachannel's native object
  * shape: STUN becomes `{ hostname, port }` (with IPv6 brackets stripped by
- * `parseIceUrl`), unsupported `stuns:` entries are skipped, and TURN becomes
- * a native object so credentials are never re-encoded into the URL and
- * TLS/TCP/UDP relay type is explicit.
+ * `parseIceUrl`), unsupported `stuns:` entries are skipped, and only UDP TURN
+ * (`TurnUdp`) is emitted because node-datachannel's libjuice backend silently
+ * drops TCP and TLS TURN transports.
  */
-export function toNdcIceServers(servers: HostedIceServer[]): NdcIceServerObject[] {
+export function toNdcIceServers(
+  servers: HostedIceServer[],
+  diagnostics?: NdcIceServerDiagnostics,
+): NdcIceServerObject[] {
   const out: NdcIceServerObject[] = []
   for (const server of servers) {
     const urls = Array.isArray(server.urls) ? server.urls : [server.urls]
@@ -229,13 +237,16 @@ export function toNdcIceServers(servers: HostedIceServer[]): NdcIceServerObject[
         })
         continue
       }
-      const relayType = parsed.scheme === 'turns' ? 'TurnTls' : parsed.transport === 'tcp' ? 'TurnTcp' : 'TurnUdp'
+      if (parsed.scheme === 'turns' || parsed.transport === 'tcp') {
+        if (diagnostics) diagnostics.unsupportedTurnDropped += 1
+        continue
+      }
       out.push({
         hostname: parsed.host,
         port: parsed.port,
         username: server.username ?? '',
         password: server.credential ?? '',
-        relayType,
+        relayType: 'TurnUdp',
       })
     }
   }
@@ -276,9 +287,10 @@ export function resolveHostedIceServers(
   desktopIceRaw: unknown,
   desktopStunRaw: unknown,
   clientStunRaw?: unknown,
+  diagnostics?: NdcIceServerDiagnostics,
 ): NdcIceServerObject[] {
   const desktopIce = normalizeIceServerList(desktopIceRaw)
-  if (desktopIce.length > 0) return toNdcIceServers(desktopIce)
+  if (desktopIce.length > 0) return toNdcIceServers(desktopIce, diagnostics)
   if (Array.isArray(desktopStunRaw) && desktopStunRaw.length > 0) {
     return toNdcStunServers(normalizeStunServerList(desktopStunRaw))
   }
@@ -474,6 +486,7 @@ export class HostedDirectBridge {
   #disconnectGraceTimeouts = 0
   #lastGatherTurnConfigured = false
   #lastGatherHasRelay = false
+  #unsupportedTurnServersDropped = 0
   readonly #candidatesByType: HostedDirectCandidateCounts = {
     host: 0,
     srflx: 0,
@@ -515,6 +528,7 @@ export class HostedDirectBridge {
       disconnectGraceTimeouts: this.#disconnectGraceTimeouts,
       lastGatherTurnConfigured: this.#lastGatherTurnConfigured,
       lastGatherHasRelay: this.#lastGatherHasRelay,
+      unsupportedTurnServersDropped: this.#unsupportedTurnServersDropped,
       candidatesByType: { ...this.#candidatesByType },
       iceFailed: this.#iceFailed,
       pcFailed: this.#pcFailed,
@@ -746,11 +760,19 @@ export class HostedDirectBridge {
     }
 
     const sessionId = randomBytes(12).toString('hex')
+    const iceDiag: NdcIceServerDiagnostics = { unsupportedTurnDropped: 0 }
     const iceServers = resolveHostedIceServers(
       this.opts.getIceServers?.(),
       this.opts.getStunServers?.(),
       input.stunServers,
+      iceDiag,
     )
+    if (iceDiag.unsupportedTurnDropped > 0) {
+      this.#unsupportedTurnServersDropped += iceDiag.unsupportedTurnDropped
+      this.opts.onLog?.(
+        `dropped ${iceDiag.unsupportedTurnDropped} unsupported TCP/TLS TURN server(s) for libjuice (add turn:...?transport=udp for desktop relay) session=${sessionId.slice(0, 8)}`,
+      )
+    }
     const turnConfigured = hasTurnIceServer(iceServers)
     let gatherHasRelay = false
     this.#lastGatherTurnConfigured = turnConfigured
