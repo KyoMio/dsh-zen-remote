@@ -6292,3 +6292,116 @@ test('beginPunch aligns explicit null reflexive clearing and replace vs merge ca
   }
 })
 
+test('preserveLearnedEndpoint, bounded predictedRetryBudget, clearPredictedRetries, and admitPassivePeer preserve invariants', () => {
+  const local = generatePeerIdentity()
+  const clock = manualClock()
+  const sent = []
+  const attempts = []
+  const fallbacks = []
+  const sock = new EventEmitter()
+  sock.address = () => ({ address: '127.0.0.1', port: 55555, family: 'IPv4' })
+  sock.bind = (_opts, cb) => { if (typeof cb === 'function') cb() }
+  sock.setRecvBufferSize = () => {}
+  sock.setSendBufferSize = () => {}
+  sock.close = () => {}
+  sock.send = (buf, port, host) => { sent.push({ at: clock.now(), host, port }) }
+  const mgr = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: local,
+    socket: sock,
+    socket6: null,
+    clock,
+    punchWindowMs: 1000,
+    punchRounds: 2,
+    punchIntervalMs: 200,
+    reprobeInitialDelaysMs: [3_000, 8_000],
+    reprobeIntervalMs: 25_000,
+    onPunchAttempt: (id) => attempts.push(id),
+    onPunchFallback: (id, reason) => fallbacks.push({ id, reason }),
+  })
+  const peer = generatePeerIdentity()
+  const peer2 = generatePeerIdentity()
+  const peer3 = generatePeerIdentity()
+  const baseInfo = (id, overrides = {}) => ({
+    peerNodeId: id.nodeId,
+    peerPublicKeyHex: id.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: '203.0.113.5:41000',
+    localNatType: 'cone',
+    peerNatType: 'symmetric',
+    peerPortDelta: 3,
+    ...overrides,
+  })
+  try {
+    // 1. Seed an idle session with a previously learned working symmetric endpoint 41003.
+    mgr.beginPunch(baseInfo(peer))
+    const initial = mgr.sessions.get(peer.nodeId)
+    initial.endpoint = '203.0.113.5:41003'
+    clock.advance(1_000)
+    assert.equal(mgr.peerState(peer.nodeId)?.state, 'idle')
+
+    // Rebuild with preserveLearnedEndpoint + predictedRetryBudget=2.
+    sent.length = 0
+    mgr.beginPunch(baseInfo(peer, { preserveLearnedEndpoint: true, predictedRetryBudget: 2 }))
+    const rebuilt = mgr.sessions.get(peer.nodeId)
+    assert.ok(rebuilt.candidates.includes('203.0.113.5:41003'), 'learned working endpoint preserved in candidates')
+    assert.ok(rebuilt.candidates.includes('203.0.113.5:41000'), 'gateway reflexive endpoint retained in candidates')
+    assert.ok(rebuilt.predictedTargets.length > 0, 'initial rebuild window arms predictedTargets')
+    assert.equal(rebuilt.predictedTargets.includes('203.0.113.5:41003'), false, 'learned endpoint not duplicated in predictedTargets')
+
+    // Window 0 expires -> idle invariant: predictedTargets must be [].
+    clock.advance(1_000)
+    assert.equal(rebuilt.state, 'idle')
+    assert.deepEqual(rebuilt.predictedTargets, [], 'predictedTargets cleared while idle')
+
+    // Quick reprobe #1 (+3s) re-arms predictedTargets (budget 2 -> 1).
+    sent.length = 0
+    clock.advance(3_000)
+    assert.equal(rebuilt.state, 'punching')
+    assert.ok(rebuilt.predictedTargets.length > 0, 'quick reprobe #1 re-arms predictedTargets')
+    assert.ok(sent.some((e) => e.port === 41003), 'quick reprobe #1 still punches preserved learned endpoint')
+    assert.ok(sent.some((e) => e.port === 41006), 'quick reprobe #1 sprays predicted port 41006')
+    clock.advance(1_000)
+    assert.equal(rebuilt.state, 'idle')
+    assert.deepEqual(rebuilt.predictedTargets, [], 'predictedTargets cleared again after quick reprobe #1')
+
+    // Quick reprobe #2 (+8s) re-arms predictedTargets (budget 1 -> 0).
+    sent.length = 0
+    clock.advance(8_000)
+    assert.equal(rebuilt.state, 'punching')
+    assert.ok(rebuilt.predictedTargets.length > 0, 'quick reprobe #2 re-arms predictedTargets')
+    clock.advance(1_000)
+    assert.equal(rebuilt.state, 'idle')
+    assert.deepEqual(rebuilt.predictedTargets, [])
+
+    // Steady-state reprobe #3 (+25s) must NOT spray predicted targets, but still punches preserved 41003 & 41000.
+    sent.length = 0
+    clock.advance(25_000)
+    assert.equal(rebuilt.state, 'punching')
+    assert.deepEqual(rebuilt.predictedTargets, [], 'steady-state reprobe never sprays predictedTargets after budget exhausted')
+    assert.deepEqual(
+      [...new Set(sent.map((e) => e.port))].sort((a, b) => a - b),
+      [41000, 41003],
+      'steady-state reprobe only punches gateway reflexive and preserved learned endpoint',
+    )
+
+    // 2. clearPredictedRetries clears pending retry budget while idle.
+    mgr.beginPunch(baseInfo(peer2, { predictedRetryBudget: 2 }))
+    clock.advance(1_000)
+    assert.equal(mgr.peerState(peer2.nodeId)?.state, 'idle')
+    mgr.clearPredictedRetries(peer2.nodeId)
+    sent.length = 0
+    clock.advance(3_000)
+    assert.deepEqual(mgr.sessions.get(peer2.nodeId).predictedTargets, [], 'clearPredictedRetries suppresses future predicted spray')
+
+    // 3. admitPassivePeer creates an idle admitted session without punch attempts or zero-candidates fallback.
+    const attemptsBefore = attempts.length
+    const fallbacksBefore = fallbacks.length
+    mgr.admitPassivePeer(peer3.nodeId, peer3.publicKeyHex)
+    assert.equal(mgr.peerState(peer3.nodeId)?.state, 'idle')
+    assert.equal(attempts.length, attemptsBefore, 'admitPassivePeer does not emit punch attempts')
+    assert.equal(fallbacks.length, fallbacksBefore, 'admitPassivePeer does not emit zero-candidates fallback')
+  } finally {
+    mgr.close()
+  }
+})

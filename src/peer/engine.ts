@@ -833,7 +833,10 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       // A local NAT that can no longer predict ports still has to refresh an
       // active window so it drops stale stride targets; an idle session only
       // re-opens when prediction is possible again.
-      if (!predictsPorts && punch.peerState(member.nodeId)?.state !== 'punching') continue
+      if (!predictsPorts) {
+        punch.clearPredictedRetries(member.nodeId)
+        if (punch.peerState(member.nodeId)?.state !== 'punching') continue
+      }
       try {
         punch.beginPunch(buildPunchPeerInfo(member))
       } catch {
@@ -982,7 +985,12 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         continue
       }
       resetPeerForReanchor(other, 'local network changed', false)
-      if (other.lastLanEndpoints.length === 0 && other.lastReflexive === null) continue
+      if (other.lastLanEndpoints.length === 0 && other.lastReflexive === null) {
+        try {
+          punch.admitPassivePeer(other.nodeId, other.publicKeyHex)
+        } catch {}
+        continue
+      }
       try {
         punch.beginPunch(buildPunchPeerInfo(other))
       } catch {}
@@ -2424,7 +2432,11 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         && (member.lastLanEndpoints.length > 0 || member.lastReflexive !== null)
       ) {
         try {
-          punch.beginPunch(buildPunchPeerInfo(member))
+          punch.beginPunch({
+            ...buildPunchPeerInfo(member),
+            preserveLearnedEndpoint: true,
+            predictedRetryBudget: 2,
+          })
         } catch {}
       }
     }
