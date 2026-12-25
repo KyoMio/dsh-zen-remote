@@ -767,13 +767,14 @@ export class HostedDirectBridge {
       input.stunServers,
       iceDiag,
     )
+    const turnConfigured = hasTurnIceServer(iceServers)
     if (iceDiag.unsupportedTurnDropped > 0) {
       this.#unsupportedTurnServersDropped += iceDiag.unsupportedTurnDropped
+      const udpHint = turnConfigured ? '' : ' (add turn:...?transport=udp for desktop relay)'
       this.opts.onLog?.(
-        `dropped ${iceDiag.unsupportedTurnDropped} unsupported TCP/TLS TURN server(s) for libjuice (add turn:...?transport=udp for desktop relay) session=${sessionId.slice(0, 8)}`,
+        `dropped ${iceDiag.unsupportedTurnDropped} unsupported TCP/TLS TURN URL(s) for libjuice${udpHint} session=${sessionId.slice(0, 8)}`,
       )
     }
-    const turnConfigured = hasTurnIceServer(iceServers)
     let gatherHasRelay = false
     this.#lastGatherTurnConfigured = turnConfigured
     this.#lastGatherHasRelay = false

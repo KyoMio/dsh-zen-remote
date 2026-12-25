@@ -1438,6 +1438,7 @@ test('toNdcIceServers filters unsupported TURN-TLS/TCP and keeps TurnUdp and STU
   const ndc = await import('node-datachannel')
   const normalized = normalizeIceServerList([
     { urls: 'turns:relay.example.test:5349?transport=tcp', username: 'u1', credential: 'p1' },
+    { urls: ['turns:relay-bare.example.test:5349', 'turns:relay-udp.example.test:5349?transport=udp'], username: 'u1b', credential: 'p1b' },
     { urls: ['stun:stun.example.test:3478', 'turn:relay.example.test:3478?transport=udp'], username: 'u2', credential: 'p2' },
     { urls: 'turn:relay.example.test:3478?transport=tcp', username: 'u3', credential: 'p3' },
     { urls: 'turn:relay-default.example.test:3478', username: 'u4', credential: 'p4' },
@@ -1446,7 +1447,7 @@ test('toNdcIceServers filters unsupported TURN-TLS/TCP and keeps TurnUdp and STU
   ])
   const diag = { unsupportedTurnDropped: 0 }
   const mapped = toNdcIceServers(normalized, diag)
-  assert.equal(diag.unsupportedTurnDropped, 2)
+  assert.equal(diag.unsupportedTurnDropped, 4)
   assert.deepEqual(mapped, [
     { hostname: 'stun.example.test', port: 3478 },
     { hostname: 'relay.example.test', port: 3478, username: 'u2', password: 'p2', relayType: 'TurnUdp' },
@@ -6483,6 +6484,8 @@ test('hasTurnIceServer detects only libjuice-supported UDP TURN and desktop ICE 
   assert.equal(hasTurnIceServer(['stun:stun.example.test:3478']), false)
   assert.equal(hasTurnIceServer([{ hostname: 'stun.example.test', port: 3478 }]), false)
   assert.equal(hasTurnIceServer(['turns:turn.example.test:5349?transport=tcp']), false)
+  assert.equal(hasTurnIceServer(['turns:turn.example.test:5349']), false)
+  assert.equal(hasTurnIceServer(['turns:turn.example.test:5349?transport=udp']), false)
   assert.equal(hasTurnIceServer(['turn:turn.example.test:3478?transport=tcp']), false)
   assert.equal(hasTurnIceServer([{ hostname: 'turn.example.test', port: 5349, relayType: 'TurnTls' }]), false)
   assert.equal(hasTurnIceServer([{ hostname: 'turn.example.test', port: 3478, relayType: 'TurnTcp' }]), false)
@@ -6499,6 +6502,8 @@ test('hasTurnIceServer detects only libjuice-supported UDP TURN and desktop ICE 
         [
           { urls: 'stun:stun.example.test:3478' },
           { urls: 'turns:turn.example.test:5349?transport=tcp', username: 'u', credential: 'p' },
+          { urls: 'turns:turn.example.test:5349', username: 'u', credential: 'p' },
+          { urls: 'turns:turn.example.test:5349?transport=udp', username: 'u', credential: 'p' },
           { urls: 'turn:turn.example.test:3478?transport=tcp', username: 'u', credential: 'p' },
         ],
         undefined,
@@ -6670,7 +6675,13 @@ test('HostedDirectBridge.handleSignal: TURN-aware ICE gathering preserves late r
     assert.equal(bridge.stats().lastGatherTurnConfigured, false)
     assert.equal(bridge.stats().lastGatherHasRelay, false)
     assert.equal(bridge.stats().unsupportedTurnServersDropped, 2)
-    assert.ok(logs.some((line) => line.includes('dropped 2 unsupported TCP/TLS TURN')))
+    assert.ok(
+      logs.some(
+        (line) =>
+          line.includes('dropped 2 unsupported TCP/TLS TURN URL(s) for libjuice') &&
+          line.includes('(add turn:...?transport=udp for desktop relay)'),
+      ),
+    )
     await p
 
     // Second signal increments the cumulative unsupportedTurnServersDropped counter.
@@ -6681,6 +6692,51 @@ test('HostedDirectBridge.handleSignal: TURN-aware ICE gathering preserves late r
     t.mock.timers.tick(200)
     await p2
     assert.equal(bridge.stats().unsupportedTurnServersDropped, 4)
+  }
+
+  // 5. Dual-transport README shape (UDP TURN + TLS TURN): preserves TurnUdp, marks
+  // lastGatherTurnConfigured=true, increments unsupportedTurnServersDropped, and logs
+  // a neutral drop notice without the misleading add-UDP-TURN action hint.
+  {
+    const { peers, module } = createMockNdcModule()
+    const logs = []
+    const bridge = new HostedDirectBridge({
+      getTargetPort: () => 3080,
+      getIceServers: () => [
+        { urls: 'stun:stun.example.test:3478' },
+        {
+          urls: [
+            'turn:turn.example.com:3478?transport=udp',
+            'turns:turn.example.com:5349?transport=tcp',
+          ],
+          username: 'u',
+          credential: 'p',
+        },
+      ],
+      loadNdc: async () => module,
+      onLog: (msg) => logs.push(msg),
+    })
+    t.after(() => bridge.close())
+    const p = bridge.handleSignal({ deviceId: 'dev-turn-dual', offerSdp: 'v=0' })
+    await flushMicrotasks()
+    assert.deepEqual(peers[0].config.iceServers, [
+      { hostname: 'stun.example.test', port: 3478 },
+      { hostname: 'turn.example.com', port: 3478, username: 'u', password: 'p', relayType: 'TurnUdp' },
+    ])
+    peers[0].emitDescription('v=0\r\ndual-turn-answer', 'answer')
+    peers[0].emitCandidate('candidate:1 1 UDP 41885438 198.51.100.8 50003 typ relay raddr 203.0.113.9 rport 50001', '0')
+    peers[0].emitGatheringState('complete')
+    t.mock.timers.tick(200)
+    const res = await p
+    assert.equal(res.ok, true)
+    assert.equal(bridge.stats().lastGatherTurnConfigured, true)
+    assert.equal(bridge.stats().lastGatherHasRelay, true)
+    assert.equal(bridge.stats().unsupportedTurnServersDropped, 1)
+    assert.ok(logs.some((line) => line.includes('dropped 1 unsupported TCP/TLS TURN URL(s) for libjuice')))
+    assert.ok(
+      !logs.some((line) => line.includes('add turn:...?transport=udp')),
+      'must not emit add-UDP-TURN hint when UDP TURN is already configured',
+    )
   }
 })
 
