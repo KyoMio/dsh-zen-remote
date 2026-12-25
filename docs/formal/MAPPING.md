@@ -1,8 +1,8 @@
-# ZR-7 形式化模型 ↔ 源码实现逐条对照（R3 修订版，TLC 基线 `140d7c88` / `bd920bc7` / `7d634e12`（已合入 `dev`），子系统 1–5 源码行号统一同步至 `dev@df0beeaf`）
+# ZR-7 形式化模型 ↔ 源码实现逐条对照（R3 修订版，TLC 基线 `140d7c88` / `fbe21eb1` / `bd920bc7` / `a40adda5`（均已合入 `dev`），子系统 1–5 源码行号统一同步至 `dev@df0beeaf`）
 
 本文记录 `docs/formal/` 下 5 份 TLA+ 规约（`PairingWizardReconnect.tla`、`PluginBridgeRouting.tla`、`GatewayRateLimitAuth.tla`、`OAuthTokenRenewal.tla`、`WorkspaceManagement.tla`）与 `dsh-zen-remote` 源码的逐动作对照、反向变异（able-to-fail）结果、R2 发现与 R3 修复对照，以及模型边界与未建模假设。
 
-- **分支 / 同步基线**：全量 5 个子系统源码行号统一同步至 `dev@df0beeaf`；已实测确认的 TLC 基线分别为子系统 1–3 `dev@140d7c88`、子系统 4 `dev@bd920bc7`、子系统 5（`WorkspaceManagement.tla`）`7d634e12`（原 `feat/workspace-management` post-`92c8ba1c`，现已合入 `dev`）；全部 6 项 TLC 配置在对应基线实测通过（exit 0，0 反例）。
+- **分支 / 同步基线**：全量 5 个子系统源码行号统一同步至 `dev@df0beeaf`；已实测确认的 TLC 基线分别为子系统 1–2 `dev@140d7c88`、子系统 3（`GatewayRateLimitAuth.tla`，R3 / KMN-22 273 态模型与报告）`dev@fbe21eb1`、子系统 4（`OAuthTokenRenewal.tla`）`dev@bd920bc7`、子系统 5（`WorkspaceManagement.tla`，MF-4/MF-5 修订 493 态模型与报告）`a40adda5`（原 `feat/workspace-management` post-`92c8ba1c`，现已合入 `dev`）；全部 6 项 TLC 配置在对应基线实测通过（exit 0，0 反例）。
 - **工具**：TLC `2.19`（`/opt/homebrew/bin/tlc` + OpenJDK 17）与 `$pstack-statechart`
 - **R2 修订说明**：消除 `CompleteProbe` 残留硬编码，并以 `ResolveHttpIsHttps` / `ResolveHttpClientIp` 算子把 Gap #3a/#3b 挂接到 cookie 签发与用户限流路径。
 - **R3 修订说明（KMN-22）**：`AuthorizeHttp` 对齐全路由 Bearer 优先且无效/空 Bearer 绝不回退 Cookie（受保护路由 `401`、`/auth/me` 匿名 `200`、`/auth/logout` 仅处理 Bearer 且不清理不匹配 Cookie）；`ResolveHttpIsHttps` / `ResolveHttpClientIp` 对齐 `trustedProxies`（支持 IPv4/IPv6 CIDR、IPv4-mapped IPv6 与 `cloudflare` 关键字展开，HTTP 侧按请求绑定 WeakMap 隔离多实例）；新增显式活跃管理员 `reset_password`（发信、吊销全部 Cookie/Bearer 会话、`otpMintedSession = FALSE`）与已存在管理员 `signup` 拒发（`otpDelivered = FALSE`、`otpSessionsRevoked = FALSE`、`otpMintedSession = FALSE`）两个 OTP 分支，HTTP 鉴权请求与 OTP 请求为互斥请求通道（`HttpAuthCase` 前置 `otpPurpose = "none"`，`OtpCase` 前置 `reqRouteKind = "none"`），`OtpRequest` 为两分支并集；`InvAdminOtpOnlyResetWithoutSession` 同时断言两个管理员分支，取代旧 `InvAdminRefusedAllOtpDelivery`。4 份 TLC 配置全部 exit 0、0 反例（`GatewayRateLimitAuth` 两个配置均为 273 distinct states）。
@@ -27,7 +27,7 @@
 | `HintSuppressedWhileOnline` | `src/client-data/remote-status.ts:662-668` (`if (snapshot.view?.state === 'online') return` 于 `:667`) | `viewState === "online"` 时健康链路门控吞掉 hint，不发 `POST /client/network-hint`。 |
 | `SendNetworkHint` | `src/client-data/remote-status.ts:662-684` → `src/client-routes.ts:1529-1561` → `src/relay-client.ts:1676-1730` | 仅受 `viewState /= "online"`、在飞槽位与 3s 间隔门控，记录 `lastHintAt` 并发起正交的 `probeHealth()`（可与 `ManualRetry` / `connecting` / `online` 并发交错）。 |
 | `CompleteProbe` (`ProbeSucceeds` / `ProbeFails`) | `src/client-routes.ts:1553-1560`、`src/relay-client.ts:1676-1718` (`healthProbeEpoch` / `invalidateHealthProbe` / `probeHealth`)、`:1722-1730` (`networkRestored`)、`:1748,1777` (`credentialsChanged` / `stop` 调 `invalidateHealthProbe`) | `probeHealth()` 在单调递增的 `healthProbeEpoch` 代次内去重并在返回前校验 `healthProbeEpoch === epoch && response.ok`；`credentialsChanged()`（`:1748`）与 `stop()`（`:1777`）调用 `invalidateHealthProbe()` 作废在途探针。仅当 `probeHealth()` 返回 `true` 才调用 `networkRestored()`（仅当 `relayState = "offline"` 且超过 3s 间隔才推进 `connecting`）；失败或代次作废直接返回 `reachable: false`，绝不调用 `networkRestored()`。 |
-| `ManualRetry` / `ConnectSucceeds` / `ConnectFails` | `src/client-routes.ts:1483-1528`、`src/relay-client.ts:1386,1466,1515,1663-1668` | 手动重连可与在飞 `hintInFlight` 交错；`reconnect()` 只对 `offline` 生效，成功路径 `setState('online')`（`viewState` 仍由 `StatusPollSync` 异步追平）。 |
+| `ManualRetry` / `ConnectSucceeds` / `ConnectFails` | `src/client-routes.ts:1483-1528`、`src/relay-client.ts:1386,1466,1515,1553-1587,1636-1639,1663-1668` | 手动重连可与在飞 `hintInFlight` 交错；`reconnect()`（`:1663-1668`）只对 `offline` 生效，`connect()`（`:1553-1587`）失败回落状态、成功路径于 `:1638` 执行 `setState('online')`（`viewState` 仍由 `StatusPollSync` 异步追平）。 |
 
 - **模型验证结果**：251 distinct states，1265 states generated，深度 15，5 条不变量 + `NoDeadlock` 全通过（0 反例，exit 0）。
 - **状态图**：[pairing-wizard-reconnect.mmd](./pairing-wizard-reconnect.mmd)（13 态 / 41 边）。
@@ -91,7 +91,7 @@
 
 ## 三之三、子系统 5：`WorkspaceManagement.tla` ↔ 实现
 
-| TLA+ 动作 | 实现位置（源码行号同步至 `dev@df0beeaf`，原 TLC 基线 `7d634e12`） | 语义对照与抽象说明 |
+| TLA+ 动作 | 实现位置（源码行号同步至 `dev@df0beeaf`，493 态 TLC 基线 `a40adda5`） | 语义对照与抽象说明 |
 |---|---|---|
 | `HostSessionToggle` | `src/relay-workspace.ts:1152-1231`（会话活跃状态读取）、`src/relay-workspace.ts:478-480` (`isSessionActive`) | 工作区存在且管理可用、删除确认弹窗空闲时，宿主会话可在 `"idle"` 与 `"active"` 间切换。 |
 | `HostDisableManage` | `src/relay-workspace.ts:546-550` (`policy.allow !== true` -> `403 forbidden-method`)、`src/relay-server.ts:1254-1259,1311-1318` (实时读取 `allowRemoteWorkspaceManage` 并动态计算 `capabilities`) | 宿主热关闭 `allowRemoteWorkspaceManage` 后，`hostAccess` 迁至 `"disabled"`；后续写请求在入口即返回 `403 forbidden-method`，不触碰注册表或 `shareStore`。 |
@@ -109,7 +109,7 @@
 | `SettleLateResponse` | `src/client/workspace-manage/RemoteWorkspaceModals.tsx:1105,1116,1140,1162` (`actionSeq !== actionSeqRef.current \|\| reqSeq !== requestSeqRef.current \|\| controller?.signal.aborted` 丢弃晚到响应) | 取代旧版恒假动作 `DiscardStaleResponse`。晚到响应真实求值 `guardPasses == (staleGen = currentGen /\ ~staleAborted)`，仅当 `guardPasses` 为真才置 `staleApplied' = TRUE`；因真实中止/关窗路径置 `staleAborted' = TRUE` 并（在未饱和时）推进 `currentGen`，全图 74 次求值（其中 41 次满足 `staleGen = currentGen`）均被正确拦截。 |
 | `QuiescentDone` | — | 终态（工作区已删且客户端已移除，或宿主已禁/吊销且客户端已同步）自环，避免 `CHECK_DEADLOCK TRUE` 误报合法终态。 |
 
-- **模型验证结果（`WorkspaceManagement.cfg`，`feat/workspace-management` post-`92c8ba1c`）**：493 distinct states，1,850 states generated，深度 14，10 条领域不变量 + `TypeOK` + `NoDeadlock` 全通过（0 反例，exit 0）。`-coverage 1` 确认：
+- **模型验证结果（`WorkspaceManagement.cfg`，TLC 基线 `a40adda5` / `feat/workspace-management` post-`92c8ba1c`）**：493 distinct states，1,850 states generated，深度 14，10 条领域不变量 + `TypeOK` + `NoDeadlock` 全通过（0 反例，exit 0）。`-coverage 1` 确认：
   - `InvRevokedOrDisabledBlocksWrite` 前件 `modalMode /= "none" /\ openedManageable /\ ~clientKnowsManage` 在 **108 / 493** 个可达状态成立（非空；旧版为 0 / 375）。
   - `SettleLateResponse` 执行 74 次，其中 `staleGen = currentGen` 命中 **41** 次（非空），均由 `~staleAborted` 拦截。
   - `NonVac_CapDrop`（`~(modalMode /= "none" /\ openedManageable /\ ~clientKnowsManage)`）exit 12（69 gen / 42 distinct）；`NonVac_StaleGenEq` exit 12（531 gen / 226 distinct）；`NonVac_StaleGenNe` exit 12（151 gen / 83 distinct）。
