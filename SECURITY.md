@@ -34,6 +34,12 @@ you ask otherwise.
 - The pairing-code gateway, device tokens, relay shared secret, plugin
   bridge's share checks, peer end-to-end encryption & local TOFU identity
   pinning, and the self-hosted `gateway-server/` are in scope.
+- Remote filesystem browsing & workspace management security boundaries are
+  also in scope: `allowRemoteWorkspaceManage` (default `true`),
+  `remoteWorkspaceRoots` / `LAN_GATE_REMOTE_WORKSPACE_ROOTS` `realpath`
+  root-boundary checks (blocking out-of-root paths and symlink escapes), the
+  authenticated `x-zen-remote-via` guard in `src/http.ts`, and the relay
+  workspace routes (`/_dsh/zen-remote/relay/v1/{fs,workspaces}/*`).
 - Literal "secrets" under `test/` (e.g. `'a1b2c3d4'.repeat(8)`, `tok-gateway`)
   are synthetic fixtures for the test suite, not real credentials.
 
@@ -44,4 +50,6 @@ you ask otherwise.
 - 仅 npm 上的最新大版本（当前 3.x）接收安全修复。
 - 请勿公开提 issue / PR；请走 GitHub 私密漏洞报告：仓库 Security → Advisories →
   Report a vulnerability。表单不可用时，开一个只请求私下联系方式的 issue（不写细节）。
+- 范围说明：配对码网关、设备令牌、中继共享密钥、插件桥共享校验、对等端端到端加密与本地 TOFU 身份锚定，以及自建 `gateway-server/` 均在安全报告范围内。
+- 远程文件系统与工作区管理安全边界同样在范围内：包括 `allowRemoteWorkspaceManage`（默认开启）、`remoteWorkspaceRoots` / `LAN_GATE_REMOTE_WORKSPACE_ROOTS` 基于 `realpath` 的根目录与符号链接逃逸限制、`src/http.ts` 的已鉴权 `x-zen-remote-via` 守卫，以及中继工作区路由（`/_dsh/zen-remote/relay/v1/{fs,workspaces}/*`）。
 - `test/` 里的字面量“密钥”都是测试夹具，不是真实凭据。

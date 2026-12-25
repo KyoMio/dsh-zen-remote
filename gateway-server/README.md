@@ -31,7 +31,7 @@ docker compose up -d
 docker compose logs -f zr-gateway
 ```
 
-To pin a release instead of `latest`, change `image:` to `kyomio/zen-remote-gateway:0.2` or `kyomio/zen-remote-gateway:0.2.7`.
+To pin a release instead of `latest`, change `image:` to `kyomio/zen-remote-gateway:0.2` or `kyomio/zen-remote-gateway:0.2.8`.
 
 ### Option B: `docker run` / Local Image Build
 

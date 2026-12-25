@@ -47,7 +47,7 @@ pnpm --dir gateway-server test
 
 ### Testing Locally Inside DSH
 
-Point your DSH profile's `package.json` to your local checkout (`"dsh-zen-remote": "link:/path/to/dsh-zen-remote"`), run `pnpm install && pnpm build` inside this repository, then run `pnpm install` in your DSH profile directory. See [`README.md`](README.md) for profile paths.
+Point your DSH profile's `package.json` to your local checkout (`"dsh-zen-remote": "link:/path/to/dsh-zen-remote"`), run `pnpm install && pnpm build` inside this repository, then run `pnpm install` in your DSH profile directory. See [`docs/remote-access.en.md`](docs/remote-access.en.md#manual-profile-edit--local-development-link) for profile paths.
 
 ## Project Architecture & Conventions
 
@@ -111,7 +111,7 @@ pnpm --dir gateway-server test
 
 #### 在本地 DSH 中联调
 
-在 DSH 对应 profile 的 `package.json` 中写入 `"dsh-zen-remote": "link:/path/to/dsh-zen-remote"`，在本仓库执行 `pnpm install && pnpm build` 后，再去 profile 目录执行 `pnpm install`。具体路径见 [`README.zh-CN.md`](README.zh-CN.md)。
+在 DSH 对应 profile 的 `package.json` 中写入 `"dsh-zen-remote": "link:/path/to/dsh-zen-remote"`，在本仓库执行 `pnpm install && pnpm build` 后，再去 profile 目录执行 `pnpm install`。具体路径见 [`docs/remote-access.md`](docs/remote-access.md#手动编辑-profile--本地开发link-安装)。
 
 ### 架构与工程约定
 
