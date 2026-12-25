@@ -8414,8 +8414,9 @@ test('local NIC change still re-anchors stale direct peer past keepAliveMs and a
   await env.sample(40)
   assert.equal(env.peerOf().path, 'lan')
 
-  // Drop traffic from B and advance past keepAliveMs while still before onDirectLost.
+  // Drop traffic from B and drain any in-flight loopback datagrams before advancing past keepAliveMs.
   env.gateB.dropAll = true
+  await sleep(30)
   env.clock.advance(KEEPALIVE_MS + 100)
   assert.equal(env.logs.some((l) => l.includes('direct lost')), false, 'session still direct before keepAliveLostFrames elapses')
 
@@ -9571,9 +9572,16 @@ test('zero-candidate eligible peers retain passive inbound HELLO admission acros
   }, 'E2 established direct UDP via inbound HELLO')
 
   // Make E2 stale (past keepAliveMs, before keepAliveLostFrames) while keeping B healthy.
+  // Drain any in-flight loopback handshake packets before advancing the virtual clock so
+  // late delivery cannot stamp E2's lastSeen at the post-advance timestamp.
   peerE2.gate.dropAll = true
-  env.clock.advance(KEEPALIVE_MS + 100)
+  await sleep(30)
+  const e2SilencedAt = env.clock.now()
   await env.sample(40)
+  const e2SilentMs = env.clock.now() - e2SilencedAt
+  if (e2SilentMs <= KEEPALIVE_MS) {
+    env.clock.advance(KEEPALIVE_MS + 100 - e2SilentMs)
+  }
   assert.equal(env.peerOf().path, 'lan', 'B remains healthy direct')
   assert.equal(
     env.engine.status().peers.find((p) => p.nodeId === peerE2.id.nodeId)?.path,
