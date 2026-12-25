@@ -976,6 +976,7 @@ export interface PeerPunchOptions {
    *  2-slot `pendingPings` ring. Disabled when omitted/0. */
   pingRetryDelayMs?: number
   onDirectReady?: (peerNodeId: string, info: DirectReadyInfo) => void
+  onDirectEndpointChanged?: (peerNodeId: string, info: { mode: 'lan' | 'p2p'; endpoint: string }) => void
   onPunchFallback?: (peerNodeId: string, reason: PunchFallbackReason) => void
   /** Fired once per real punch cycle started by `startPunchRounds`: the initial
    *  beginPunch, a scheduled reprobe, or an idle HELLO revival. Duplicate
@@ -1554,6 +1555,13 @@ export class PeerPunchManager {
   lanEndpoints(prefetched?: NetworkInterfacesDict | null): string[] {
     this.refreshLanEndpoints(prefetched)
     return [...this.lanEndpointList]
+  }
+
+  /** Classify an endpoint (`lan` vs `p2p`) against current local interface IPs. */
+  classifyEndpoint(endpoint: string, prefetched?: NetworkInterfacesDict | null): 'lan' | 'p2p' {
+    const nets = prefetched !== undefined ? prefetched : this.safeReadInterfaces()
+    const localIps = nets !== null ? (this.lastLocalIps = collectLocalIps(nets)) : this.lastLocalIps
+    return classifyPunchEndpoint(endpoint, localIps)
   }
 
   /**
@@ -2162,7 +2170,9 @@ export class PeerPunchManager {
       this.clearPingRetryTimer(session)
       session.pendingPings.length = 0
       this.options.onDirectLost?.(session.peerNodeId)
-      this.scheduleReprobe(session)
+      if (this.sessions.get(session.peerNodeId) === session && session.state === 'idle') {
+        this.scheduleReprobe(session)
+      }
     }
     const initialRemaining = session.lastSeen + lostAfterMs - this.clock.now()
     this.armTimer(session, onLossDeadline, Math.max(1, initialRemaining))
@@ -2421,13 +2431,29 @@ export class PeerPunchManager {
       session.peerEphPubHex = peerEphPubHex
       session.ciphers = ciphers
     }
-    session.endpoint = formatEndpoint(rinfo.address, rinfo.port)
+    const prevEndpoint = session.endpoint
+    const nextEndpoint = formatEndpoint(rinfo.address, rinfo.port)
+    session.endpoint = nextEndpoint
     this.clearDirectRetryTimer(session)
     const pairKey = `${session.myEph.publicKeyHex}|${peerEphPubHex}`
-    if (session.state === 'direct' && session.derivedPair === pairKey) return true
+    if (session.state === 'direct' && session.derivedPair === pairKey) {
+      if (prevEndpoint !== nextEndpoint) {
+        this.notifyDirectEndpointChanged(session, nextEndpoint)
+      }
+      return true
+    }
     session.derivedPair = pairKey
     this.completeDirect(session, session.ciphers)
     return true
+  }
+
+  private notifyDirectEndpointChanged(session: PunchSession, endpoint: string): void {
+    const mode = this.classifyEndpoint(endpoint)
+    try {
+      this.options.onDirectEndpointChanged?.(session.peerNodeId, { mode, endpoint })
+    } catch {
+      // A listener bug must never wound the state machine.
+    }
   }
 
   private completeDirect(session: PunchSession, ciphers: PeerSessionCiphers): void {
@@ -2445,10 +2471,8 @@ export class PeerPunchManager {
     this.clearSessionTimers(session)
     this.startKeepalive(session)
     const endpoint = session.endpoint ?? ''
-    const nets = this.safeReadInterfaces()
-    const localIps = nets !== null ? (this.lastLocalIps = collectLocalIps(nets)) : this.lastLocalIps
     this.options.onDirectReady?.(session.peerNodeId, {
-      mode: classifyPunchEndpoint(endpoint, localIps),
+      mode: this.classifyEndpoint(endpoint),
       endpoint,
       rttMs: session.rttMs ?? 0,
       ciphers,
@@ -2486,10 +2510,14 @@ export class PeerPunchManager {
     rinfo: { address: string; port: number },
   ): void {
     session.lastSeen = this.clock.now()
-    session.endpoint = formatEndpoint(rinfo.address, rinfo.port)
+    const prevEndpoint = session.endpoint
+    const nextEndpoint = formatEndpoint(rinfo.address, rinfo.port)
+    session.endpoint = nextEndpoint
     if (session.state !== 'direct' && session.ciphers && session.peerEphPubHex) {
       session.derivedPair = `${session.myEph.publicKeyHex}|${session.peerEphPubHex}`
       this.completeDirect(session, session.ciphers)
+    } else if (session.state === 'direct' && prevEndpoint !== nextEndpoint) {
+      this.notifyDirectEndpointChanged(session, nextEndpoint)
     }
     if (header.frameType === PeerFrameType.PING) {
       if (session.state === 'direct') {

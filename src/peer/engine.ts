@@ -286,6 +286,7 @@ interface MemberRec {
   relayHoldStep: number
   relayHoldCharged: boolean
   directPromotedAt: number
+  directPreservedAcrossLanChange: boolean
 }
 
 interface StunProbeContext {
@@ -893,7 +894,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       if (gatewayState === 'authorized' && !forceRelayFromGateway && cur !== '') {
         const edge = edgeRelayEnabled ? edgeRelay.stunRoute : null
         runStunProbeOnce(edge === null ? lastWelcomeStun : edge.stun, edge ?? undefined, true)
-        if (opts.triggerRepunch !== false) repunchEligiblePeers()
+        if (opts.triggerRepunch !== false) reconcilePeersForSelfLanChange(undefined, nets)
       }
       return true
     }
@@ -922,6 +923,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     member.relayHoldStep = 0
     member.relayHoldCharged = false
     member.directPromotedAt = 0
+    member.directPreservedAcrossLanChange = false
     if (resetMux) {
       mux?.enableRelayPath(member.nodeId)
     } else {
@@ -942,19 +944,45 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     return { pState, keepDirectOrPunching }
   }
 
-  const reconcileSiblingsForSelfLanChange = (excludeNodeId: string): void => {
+  const updateDirectMode = (member: MemberRec, nextMode: 'lan' | 'p2p'): void => {
+    if (member.directMode === nextMode) return
+    member.directMode = nextMode
+    if (member.directActive) {
+      member.path = nextMode
+      applyArqProfile(member, nextMode, true)
+      schedulePathReport()
+    }
+  }
+
+  const reclassifyDirectMember = (
+    member: MemberRec,
+    activeEndpoint: string | null,
+    prefetchedNets?: NetworkInterfacesDict | null,
+  ): void => {
+    if (punch === null || activeEndpoint === null || activeEndpoint === '') return
+    updateDirectMode(member, punch.classifyEndpoint(activeEndpoint, prefetchedNets))
+  }
+
+  const reconcilePeersForSelfLanChange = (
+    excludeNodeId?: string,
+    prefetchedNets?: NetworkInterfacesDict | null,
+  ): void => {
     if (stopped || forceRelayFromGateway || gatewayState !== 'authorized' || punch === null) return
     for (const other of members.values()) {
-      if (other.nodeId === excludeNodeId || other.state !== 'eligible' || other.reanchoredAtSelfLanEpoch === selfLanReanchorEpoch) continue
+      if (excludeNodeId !== undefined && other.nodeId === excludeNodeId) continue
+      if (other.state !== 'eligible' || other.reanchoredAtSelfLanEpoch === selfLanReanchorEpoch) continue
       other.reanchoredAtSelfLanEpoch = selfLanReanchorEpoch
       const { pState: otherState, keepDirectOrPunching: keepOther } = getDirectOrPunchingState(other.nodeId)
       if (keepOther) {
         if (otherState?.state === 'direct') {
+          other.directPreservedAcrossLanChange = true
+          reclassifyDirectMember(other, otherState.activeEndpoint, prefetchedNets)
           try { punch.probeDirectPeer(other.nodeId) } catch {}
         }
         continue
       }
       resetPeerForReanchor(other, 'local network changed', false)
+      if (other.lastLanEndpoints.length === 0 && other.lastReflexive === null) continue
       try {
         punch.beginPunch(buildPunchPeerInfo(other))
       } catch {}
@@ -1029,6 +1057,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         relayHoldStep: 0,
         relayHoldCharged: false,
         directPromotedAt: 0,
+        directPreservedAcrossLanChange: false,
       }
       members.set(nodeId, member)
     }
@@ -1089,7 +1118,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       mux.dropSession(nodeId)
       punch?.dropPeer(nodeId)
       if (!info.deferMount) refreshMounts()
-      if (selfLanChanged && !info.deferMount) reconcileSiblingsForSelfLanChange(nodeId)
+      if (selfLanChanged && !info.deferMount) reconcilePeersForSelfLanChange(nodeId, nets)
       return
     }
 
@@ -1099,7 +1128,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       member.publicKeyHex = info.publicKeyHex
       markMismatch(member)
       if (!info.deferMount) refreshMounts()
-      if (selfLanChanged && !info.deferMount) reconcileSiblingsForSelfLanChange(nodeId)
+      if (selfLanChanged && !info.deferMount) reconcilePeersForSelfLanChange(nodeId, nets)
       return
     }
     mounts.deleteOfflinePeer(nodeId)
@@ -1155,11 +1184,13 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         log(`peer engine: beginPunch refused for ${nodeId}: ${err instanceof Error ? err.message : String(err)}`)
       }
       if (!shouldReanchor && selfLanEpochChanged && pState?.state === 'direct') {
+        member.directPreservedAcrossLanChange = true
+        reclassifyDirectMember(member, pState.activeEndpoint, nets)
         try { punch.probeDirectPeer(nodeId) } catch {}
       }
     }
     if (selfLanChanged && !info.deferMount) {
-      reconcileSiblingsForSelfLanChange(nodeId)
+      reconcilePeersForSelfLanChange(nodeId, nets)
     }
   }
 
@@ -2070,6 +2101,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       member.relayHoldStep = 0
       member.relayHoldCharged = false
       member.directPromotedAt = 0
+      member.directPreservedAcrossLanChange = false
     }
     log('peer engine: gateway enabled forceRelay — switching all peers to relay')
     schedulePathReport()
@@ -2107,6 +2139,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     member.lastArqRtoMs = null
     member.lastArqReliable = null
     member.directPromotedAt = 0
+    member.directPreservedAcrossLanChange = false
     if (clock.now() >= member.peerRelayHoldUntil && directCap() <= 0) {
       member.path = info.mode
       member.directActive = true
@@ -2122,6 +2155,13 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       mux?.enableRelayPath(nodeId)
     }
     schedulePathReport()
+  }
+
+  const onDirectEndpointChanged = (nodeId: string, info: { mode: 'lan' | 'p2p'; endpoint: string }): void => {
+    if (forceRelayFromGateway) return
+    const member = members.get(nodeId.toLowerCase())
+    if (member === undefined || member.state !== 'eligible') return
+    updateDirectMode(member, info.mode)
   }
 
   const onPunchFallback = (nodeId: string, reason: PunchFallbackReason = 'hello-timeout'): void => {
@@ -2359,6 +2399,9 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
     if (!(member.directDemoted && member.lastDirectDemoteReason !== null)) {
       member.lastDirectDemoteReason = member.directDemoteReason ?? 'path-lost'
     }
+    const needsRebuildPunch = member.directPreservedAcrossLanChange
+      || (member.natType === 'symmetric' && member.lastReflexive !== null && (natType === 'cone' || natType === 'public'))
+    member.directPreservedAcrossLanChange = false
     member.directMode = null
     member.directSmoothedRtt = null
     member.directGoodStreak = 0
@@ -2373,6 +2416,16 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
         lastLossStunProbeAt = now
         const edge = edgeRelayEnabled ? edgeRelay.stunRoute : null
         runStunProbeOnce(edge === null ? lastWelcomeStun : edge.stun, edge ?? undefined, true)
+      }
+      if (
+        needsRebuildPunch
+        && punch !== null
+        && member.state === 'eligible'
+        && (member.lastLanEndpoints.length > 0 || member.lastReflexive !== null)
+      ) {
+        try {
+          punch.beginPunch(buildPunchPeerInfo(member))
+        } catch {}
       }
     }
   }
@@ -2436,6 +2489,7 @@ export function createPeerEngine(options: PeerEngineOptions): PeerEngine {
       ...(options.punch ?? {}),
       ...(options.networkInterfaces !== undefined ? { interfaces: options.networkInterfaces } : {}),
       onDirectReady,
+      onDirectEndpointChanged,
       onPunchFallback,
       onPunchAttempt: (peerNodeId) => {
         const member = members.get(peerNodeId)

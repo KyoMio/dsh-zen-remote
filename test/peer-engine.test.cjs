@@ -8,6 +8,7 @@ const os = require('node:os')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const { createHash } = require('node:crypto')
+const { EventEmitter } = require('node:events')
 const { pathToFileURL } = require('node:url')
 const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
@@ -8191,6 +8192,9 @@ test('local NIC change via addressWatch followed by punch-coordinate preserves h
   includeDockerBridge = true
   env.clock.advance(500)
   assert.equal(env.sniffA.pings.length, pingsBeforeWatch + 1, 'addressWatch emits immediate encrypted PING on NIC change')
+  const probePing = env.sniffA.pings.at(-1)
+  assert.equal(probePing.port, env.socketB.address().port, 'probe PING targets established peer endpoint')
+  assert.equal(probePing.host, '127.0.0.1')
 
   env.logs.length = 0
   const pingsBeforeCoord = env.sniffA.pings.length
@@ -8210,10 +8214,11 @@ test('local NIC change via addressWatch followed by punch-coordinate preserves h
   assert.equal(env.logs.some((l) => l.includes('re-anchored')), false, 'healthy direct session must not re-anchor after NIC change + punch-coordinate')
   assert.equal(env.peerOf().path, 'lan', 'direct LAN path preserved')
   assert.equal(env.peerOf().directRttMs, 40, 'direct RTT preserved without reset')
-  assert.equal(env.sniffA.pings.length, pingsBeforeCoord + 1, 'announcePeer emits one immediate encrypted PING for direct peer on selfLanEpochChanged')
-  const probePing = env.sniffA.pings.at(-1)
-  assert.equal(probePing.port, env.socketB.address().port, 'probe PING targets established peer endpoint')
-  assert.equal(probePing.host, '127.0.0.1')
+  assert.equal(
+    env.sniffA.pings.length,
+    pingsBeforeCoord,
+    'addressWatch already consumed the selfLanReanchorEpoch so punch-coordinate in the same epoch does not emit a duplicate probe PING',
+  )
 })
 
 test('local NIC change first detected in announcePeer probes target and healthy direct siblings once without tearing down, while re-anchoring relay sibling', async (t) => {
@@ -8457,4 +8462,565 @@ test('local NIC change still re-anchors stale direct peer past keepAliveMs and a
   assert.equal(env.peerOf().path, 'relay')
 })
 
+test('addressWatch NIC change consumes selfLanReanchorEpoch so later unrelated relay-hold cooldown is not wiped and zero-candidate siblings do not punch', async (t) => {
+  let includeDockerBridge = false
+  const readNets = () => ({
+    lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    en0: [{ address: '192.0.2.10', netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: '192.0.2.10/24' }],
+    ...(includeDockerBridge
+      ? {
+          docker0: [{ address: '172.17.0.1', netmask: '255.255.0.0', family: 'IPv4', mac: '02:42:ac:11:00:01', internal: false, cidr: '172.17.0.1/16' }],
+        }
+      : {}),
+  })
+  const env = await buildRttPair(t, {
+    cap: 300,
+    welcomeExtra: { continuityId: CONTINUITY_ID },
+    engineOptions: {
+      networkInterfaces: readNets,
+      punch: {
+        keepAliveMs: KEEPALIVE_MS,
+        keepAliveLostFrames: 5,
+        punchWindowMs: 400,
+        reprobeInitialDelaysMs: [60_000, 120_000],
+        reprobeIntervalMs: 60_000,
+        fastConfirmDelayMs: 0,
+      },
+    },
+  })
+  await env.waitReady()
+  await env.sample(40)
+  await env.sample(40)
+  assert.equal(env.peerOf().path, 'lan')
 
+  // Add a zero-candidate sibling peer E (no LAN or reflexive candidates).
+  const identityE = generatePeerIdentity()
+  env.gateway.send({
+    type: 'peer-joined',
+    nodeId: identityE.nodeId,
+    publicKeyHex: identityE.publicKeyHex,
+    name: 'peer-E-zero-candidates',
+    lanEndpoints: [],
+    reflexiveEndpoint: null,
+  })
+  await waitFor(
+    () => env.engine.status().peers.some((p) => p.nodeId === identityE.nodeId),
+    'zero-candidate sibling E registered',
+  )
+  env.clock.advance(450)
+  await sleep(20)
+  const zeroCandBefore = env.engine.status().punchCounters.zeroCandidatePunches
+
+  // addressWatch detects local NIC change -> probes B once and advances reanchoredAtSelfLanEpoch
+  // for all eligible peers without triggering a bogus zero-candidates punch on E.
+  const pingsBeforeWatch = env.sniffA.pings.length
+  includeDockerBridge = true
+  env.clock.advance(500)
+  assert.equal(env.sniffA.pings.length, pingsBeforeWatch + 1, 'addressWatch probes direct peer B once')
+  env.clock.advance(450)
+  await sleep(20)
+  assert.equal(
+    env.engine.status().punchCounters.zeroCandidatePunches,
+    zeroCandBefore,
+    'zero-candidate sibling must not emit bogus zero-candidates punch fallback on NIC change',
+  )
+
+  // Later unrelated UDP outage: 2 missed keepalive pings demote B to relay and arm 30s relay hold.
+  env.gateB.dropAll = true
+  env.clock.advanceUntil(() => env.peerOf().path === 'relay', KEEPALIVE_MS * 4, 250)
+  assert.equal(env.peerOf().path, 'relay', 'B demoted to relay with 30s cooldown')
+  const demotedAt = env.clock.now()
+
+  // Restore UDP and deliver an endpoint-unchanged punch-coordinate while relay hold is active.
+  env.gateB.dropAll = false
+  env.logs.length = 0
+  env.gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: env.identityB.nodeId,
+    publicKeyHex: env.identityB.publicKeyHex,
+    lanEndpoints: [endpointOf(env.socketB)],
+    reflexiveEndpoint: null,
+  })
+  await waitFor(
+    () => env.logs.some((l) => l.includes(`beginPunch(${env.identityB.nodeId}) candidates=1 `)),
+    'endpoint-unchanged punch-coordinate processed during relay hold',
+  )
+  await sleep(20)
+  assert.equal(
+    env.logs.some((l) => l.includes(`re-anchored ${env.identityB.nodeId}`)),
+    false,
+    'stale selfLanReanchorEpoch must not re-anchor peer B and wipe relay-hold cooldown',
+  )
+
+  // Good RTT samples inside the 30s hold window must NOT promote B early.
+  await env.sample(40)
+  await env.sample(40)
+  assert.ok(env.clock.now() - demotedAt < 30_000, 'still inside 30s relay-hold cooldown')
+  assert.equal(env.peerOf().path, 'relay', 'relay-hold cooldown remained intact after punch-coordinate')
+
+  // Advance through the 30s hold using keepalive samples so the direct UDP session stays alive,
+  // verifying B stays in relay throughout the hold and promotes back to LAN once it expires.
+  while (env.clock.now() < demotedAt + 30_000) {
+    assert.equal(env.peerOf().path, 'relay', 'B stays in relay while hold cooldown is active')
+    await env.sample(40)
+  }
+  await env.sample(40)
+  await env.sample(40)
+  assert.equal(env.peerOf().path, 'lan', 'B promotes back to direct LAN after relay hold expires')
+})
+
+test('symmetric NAT direct session auto-recovers after primary NIC / public-IP change without manual reprobe', async (t) => {
+  const routes = new Map()
+  const makeVirtualSocket = (localIp, localPort, onOutbound) => {
+    const sock = new EventEmitter()
+    let closed = false
+    sock.address = () => ({ address: localIp, port: localPort, family: 'IPv4' })
+    sock.bind = (_opts, cb) => { if (typeof cb === 'function') cb() }
+    sock.setRecvBufferSize = () => {}
+    sock.setSendBufferSize = () => {}
+    sock.close = (cb) => {
+      if (closed) return
+      closed = true
+      if (typeof cb === 'function') cb()
+      sock.emit('close')
+    }
+    sock.send = (buf, port, host, cb) => {
+      if (closed) {
+        if (typeof cb === 'function') cb(new Error('socket closed'))
+        return
+      }
+      onOutbound(Buffer.from(buf), host, port)
+      if (typeof cb === 'function') cb(null)
+    }
+    return sock
+  }
+  const deliver = (srcIp, srcPort, dstIp, dstPort, buf) => {
+    const handler = routes.get(`${dstIp}:${dstPort}`)
+    if (handler) handler(Buffer.from(buf), { address: srcIp, port: srcPort })
+  }
+
+  // Cone NAT for A whose external public IP switches on primary NIC change.
+  let coneExtIp = '198.51.100.10'
+  const coneExtPort = 40000
+  const coneAllowed = new Map() // extIp -> Set<remote>
+  const getAllowed = (ip) => {
+    let set = coneAllowed.get(ip)
+    if (!set) {
+      set = new Set()
+      coneAllowed.set(ip, set)
+    }
+    return set
+  }
+  const sockA = makeVirtualSocket('10.0.0.10', 40000, (buf, dstIp, dstPort) => {
+    const activeExtIp = coneExtIp
+    getAllowed(activeExtIp).add(`${dstIp}:${dstPort}`)
+    queueMicrotask(() => deliver(activeExtIp, coneExtPort, dstIp, dstPort, buf))
+  })
+  const registerConeRoute = (extIp) => {
+    routes.set(`${extIp}:${coneExtPort}`, (buf, rinfo) => {
+      if (coneExtIp !== extIp) return
+      if (!getAllowed(extIp).has(`${rinfo.address}:${rinfo.port}`)) return
+      sockA.emit('message', buf, rinfo)
+    })
+  }
+  registerConeRoute('198.51.100.10')
+  registerConeRoute('203.0.113.20')
+
+  // Symmetric NAT for B: primary STUN port 42000, stride +3 -> 42003 for A's old IP, 42006 for A's new IP.
+  const symExtIp = '192.0.2.50'
+  const symStunPrimary = `${symExtIp}:42000`
+  let nextSymPort = 42000
+  const symDstToPort = new Map()
+  const sockB = makeVirtualSocket('10.1.0.20', 42000, (buf, dstIp, dstPort) => {
+    const dstKey = `${dstIp}:${dstPort}`
+    let mappedPort = symDstToPort.get(dstKey)
+    if (mappedPort === undefined) {
+      nextSymPort += 3
+      mappedPort = nextSymPort
+      symDstToPort.set(dstKey, mappedPort)
+      routes.set(`${symExtIp}:${mappedPort}`, (inBuf, rinfo) => {
+        if (`${rinfo.address}:${rinfo.port}` !== dstKey) return
+        sockB.emit('message', inBuf, rinfo)
+      })
+    }
+    queueMicrotask(() => deliver(symExtIp, mappedPort, dstIp, dstPort, buf))
+  })
+
+  const clock = manualClock()
+  const gateway = await startFakeWsGateway({ challenge: true })
+  const identityB = generatePeerIdentity()
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: identityB,
+    socket: sockB,
+    socket6: null,
+    clock,
+    keepAliveMs: KEEPALIVE_MS,
+    keepAliveLostFrames: 3,
+    punchIntervalMs: 100,
+    punchRounds: 6,
+    punchWindowMs: 1000,
+    reprobeInitialDelaysMs: [3_000, 8_000],
+    reprobeIntervalMs: 25_000,
+    fastConfirmDelayMs: 0,
+  })
+  await mgrB.ready()
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-sym-nic-switch-'))
+  const cleanup = createCleanupStack(t)
+  cleanup.rmTempDir(home)
+  const stateFile = path.join(home, 'zen-remote-state.json')
+  const identityA = ensurePeerIdentity(stateFile)
+  writePeerNetwork(stateFile, {
+    gatewayWsUrl: `ws://127.0.0.1:${gateway.port}`,
+    gatewayHttpOrigin: `http://127.0.0.1:${gateway.port}`,
+    networkId: NET_ID,
+    joinedAt: 1,
+  })
+
+  let currentLocalIp = '10.0.0.10'
+  const readNets = () => ({
+    lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    en0: [{ address: currentLocalIp, netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: `${currentLocalIp}/24` }],
+  })
+
+  gateway.welcome = authorizedWelcome({
+    continuityId: CONTINUITY_ID,
+    peerDirectMaxRttMs: 0,
+    peers: [{
+      nodeId: identityB.nodeId,
+      publicKeyHex: identityB.publicKeyHex,
+      name: 'sym-B',
+      lanEndpoints: [],
+      reflexiveEndpoint: symStunPrimary,
+      natType: 'symmetric',
+      portDelta: 3,
+      connSeq: 1,
+      continuityId: 'sym-b-rt',
+    }],
+  })
+
+  const logs = []
+  const engine = createPeerEngine({
+    stateFile,
+    identity: identityA,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'test',
+    serverName: () => 'cone-A',
+    clock,
+    networkInterfaces: readNets,
+    udpSocket: sockA,
+    udpProbe: null,
+    directMaxRttMs: () => 0,
+    punch: {
+      enableIpv6: false,
+      keepAliveMs: KEEPALIVE_MS,
+      keepAliveLostFrames: 3,
+      punchIntervalMs: 100,
+      punchRounds: 6,
+      punchWindowMs: 1000,
+      reprobeInitialDelaysMs: [3_000, 8_000],
+      reprobeIntervalMs: 25_000,
+      fastConfirmDelayMs: 0,
+    },
+    log: (line) => logs.push(line),
+  })
+  cleanup.add(async () => {
+    engine.stop()
+    mgrB.close()
+    await gateway.close()
+  })
+
+  engine.resumeFromState()
+  await waitFor(() => engine.status().gatewayState === 'authorized', 'A authorized')
+
+  // Local NAT becomes 'cone' -> triggers predicted spray for symmetric B, while B punches A's initial cone endpoint.
+  mgrB.beginPunch({
+    peerNodeId: identityA.nodeId,
+    peerPublicKeyHex: identityA.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: `198.51.100.10:${coneExtPort}`,
+    localNatType: 'symmetric',
+    peerNatType: 'cone',
+  })
+  gateway.send({ type: 'nat-updated', natType: 'cone' })
+  await waitFor(
+    () => engine.status().peers.find((p) => p.nodeId === identityB.nodeId)?.path === 'p2p',
+    'initial cone-to-symmetric direct P2P established',
+  )
+  assert.equal(symDstToPort.get(`198.51.100.10:${coneExtPort}`), 42003, 'initial symmetric mapping allocated port 42003')
+
+  // Primary NIC / public IP switch on A (198.51.100.10 -> 203.0.113.20) within keepAliveMs of last RX.
+  // B's own STUN reflexive endpoint and portDelta remain unchanged, while B begins punching A's new IP
+  // (allocating a new symmetric mapping port 42006).
+  currentLocalIp = '10.0.0.99'
+  coneExtIp = '203.0.113.20'
+  logs.length = 0
+
+  gateway.send({
+    type: 'punch-coordinate',
+    peerNodeId: identityB.nodeId,
+    publicKeyHex: identityB.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: symStunPrimary,
+    natType: 'symmetric',
+    portDelta: 3,
+  })
+  await waitFor(
+    () => logs.some((l) => l.includes(`beginPunch(${identityB.nodeId}) candidates=1 `)),
+    'A processed punch-coordinate while preserving direct session',
+  )
+  assert.equal(
+    logs.some((l) => l.includes(`re-anchored ${identityB.nodeId}`)),
+    false,
+    'healthy direct session initially preserved on NIC switch',
+  )
+
+  // Advance clock until the dead old symmetric mapping (42003) triggers onDirectLost on A.
+  clock.advanceUntil(
+    () => logs.some((l) => l.includes(`direct lost ${identityB.nodeId}`)),
+    KEEPALIVE_MS * 4,
+    250,
+  )
+  assert.ok(logs.some((l) => l.includes(`direct lost ${identityB.nodeId}`)), 'A detected direct lost on dead old symmetric port')
+
+  // B punches A's new public IP (allocating symmetric port 42006). A's onDirectLost must have rebuilt
+  // predictedTargets from member natType/portDelta and automatically recover direct P2P on 42006
+  // without any manual reprobePunch() or natType change.
+  mgrB.dropPeer(identityA.nodeId)
+  mgrB.beginPunch({
+    peerNodeId: identityA.nodeId,
+    peerPublicKeyHex: identityA.publicKeyHex,
+    lanEndpoints: [],
+    reflexiveEndpoint: `203.0.113.20:${coneExtPort}`,
+    localNatType: 'symmetric',
+    peerNatType: 'cone',
+  })
+  await waitFor(async () => {
+    clock.advance(100)
+    await sleep(5)
+    return mgrB.peerState(identityA.nodeId)?.state === 'direct'
+  }, 'symmetric B re-established direct UDP on new mapping port 42006')
+  assert.equal(symDstToPort.get(`203.0.113.20:${coneExtPort}`), 42006, 'B allocated new symmetric port 42006 for A new IP')
+  assert.ok(
+    logs.some((l) => l.includes(`direct ready ${identityB.nodeId} via p2p ${symExtIp}:42006`)),
+    'A automatically recovered direct P2P on B new predicted symmetric port 42006',
+  )
+
+  // Advance past relay hold and confirm A promotes back to path === 'p2p' automatically.
+  clock.advance(35_000)
+  await waitFor(async () => {
+    clock.advance(KEEPALIVE_MS)
+    await sleep(5)
+    return engine.status().peers.find((p) => p.nodeId === identityB.nodeId)?.path === 'p2p'
+  }, 'A automatically promoted back to p2p after NIC switch without manual reprobe')
+})
+
+test('preserved direct session reclassifies lan vs p2p path mode and ARQ profile on cross-subnet NIC and endpoint migration', async (t) => {
+  const routes = new Map()
+  const makeVirtualSocket = (localIp, localPort, onOutbound) => {
+    const sock = new EventEmitter()
+    let closed = false
+    sock.address = () => ({ address: localIp, port: localPort, family: 'IPv4' })
+    sock.bind = (_opts, cb) => { if (typeof cb === 'function') cb() }
+    sock.setRecvBufferSize = () => {}
+    sock.setSendBufferSize = () => {}
+    sock.close = (cb) => {
+      if (closed) return
+      closed = true
+      if (typeof cb === 'function') cb()
+      sock.emit('close')
+    }
+    sock.send = (buf, port, host, cb) => {
+      if (closed) {
+        if (typeof cb === 'function') cb(new Error('socket closed'))
+        return
+      }
+      onOutbound(Buffer.from(buf), host, port)
+      if (typeof cb === 'function') cb(null)
+    }
+    return sock
+  }
+
+  let currentLocalIp = '192.168.1.10'
+  let peerSourceIp = '192.168.1.20'
+  let peerSourcePort = 50000
+  const clock = manualClock()
+
+  const sockA = makeVirtualSocket('192.168.1.10', 45000, (buf, dstIp, dstPort) => {
+    const handler = routes.get(`${dstIp}:${dstPort}`)
+    if (handler) queueMicrotask(() => handler(Buffer.from(buf), { address: currentLocalIp, port: 45000 }))
+  })
+  const sockB = makeVirtualSocket('192.168.1.20', 50000, (buf) => {
+    const header = decodeFrameHeader(buf)
+    const srcIp = peerSourceIp
+    const srcPort = peerSourcePort
+    if (header && header.frameType === PeerFrameType.PONG) {
+      clock.setTimeout(() => sockA.emit('message', Buffer.from(buf), { address: srcIp, port: srcPort }), 40)
+      return
+    }
+    queueMicrotask(() => sockA.emit('message', Buffer.from(buf), { address: srcIp, port: srcPort }))
+  })
+  routes.set('192.168.1.20:50000', (buf, rinfo) => sockB.emit('message', buf, rinfo))
+  routes.set('10.42.0.20:50001', (buf, rinfo) => sockB.emit('message', buf, rinfo))
+
+  const profileUpdates = []
+  const origSetProfile = PeerMux.prototype.setPeerTransportProfile
+  PeerMux.prototype.setPeerTransportProfile = function spySetProfile(nodeId, profile) {
+    profileUpdates.push({ nodeId, profile: { ...profile } })
+    return origSetProfile.call(this, nodeId, profile)
+  }
+  t.after(() => {
+    PeerMux.prototype.setPeerTransportProfile = origSetProfile
+  })
+
+  const gateway = await startFakeWsGateway({ challenge: true })
+  const identityB = generatePeerIdentity()
+  const mgrB = new PeerPunchManager({
+    networkId: NET_ID,
+    identity: identityB,
+    socket: sockB,
+    socket6: null,
+    clock,
+    keepAliveMs: KEEPALIVE_MS,
+    keepAliveLostFrames: 3,
+    fastConfirmDelayMs: 0,
+  })
+  await mgrB.ready()
+
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-reclassify-'))
+  const cleanup = createCleanupStack(t)
+  cleanup.rmTempDir(home)
+  const stateFile = path.join(home, 'zen-remote-state.json')
+  const identityA = ensurePeerIdentity(stateFile)
+  writePeerNetwork(stateFile, {
+    gatewayWsUrl: `ws://127.0.0.1:${gateway.port}`,
+    gatewayHttpOrigin: `http://127.0.0.1:${gateway.port}`,
+    networkId: NET_ID,
+    joinedAt: 1,
+  })
+
+  const readNets = () => ({
+    lo0: [{ address: '127.0.0.1', netmask: '255.0.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal: true, cidr: '127.0.0.1/8' }],
+    en0: [{ address: currentLocalIp, netmask: '255.255.255.0', family: 'IPv4', mac: '00:11:22:33:44:55', internal: false, cidr: `${currentLocalIp}/24` }],
+  })
+
+  gateway.welcome = authorizedWelcome({
+    continuityId: CONTINUITY_ID,
+    peerDirectMaxRttMs: 0,
+    peers: [{
+      nodeId: identityB.nodeId,
+      publicKeyHex: identityB.publicKeyHex,
+      name: 'peer-B',
+      lanEndpoints: ['192.168.1.20:50000'],
+      reflexiveEndpoint: null,
+      connSeq: 1,
+      continuityId: 'peer-b-rt',
+    }],
+  })
+
+  const logs = []
+  const engine = createPeerEngine({
+    stateFile,
+    identity: identityA,
+    relayPool: fakePool(),
+    relayHandler: () => undefined,
+    relaySecret: () => 'test',
+    serverName: () => 'node-A',
+    clock,
+    networkInterfaces: readNets,
+    udpSocket: sockA,
+    udpProbe: null,
+    directMaxRttMs: () => 0,
+    punch: {
+      enableIpv6: false,
+      keepAliveMs: KEEPALIVE_MS,
+      keepAliveLostFrames: 3,
+      fastConfirmDelayMs: 0,
+    },
+    log: (line) => logs.push(line),
+  })
+  cleanup.add(async () => {
+    engine.stop()
+    mgrB.close()
+    await gateway.close()
+  })
+
+  mgrB.beginPunch({
+    peerNodeId: identityA.nodeId,
+    peerPublicKeyHex: identityA.publicKeyHex,
+    lanEndpoints: [],
+  })
+  engine.resumeFromState()
+  await waitFor(
+    () => engine.status().peers.find((p) => p.nodeId === identityB.nodeId)?.path === 'lan',
+    'initial same-subnet direct LAN established',
+  )
+  // Trigger a keepalive PING->PONG once both sides are direct to record RTT = 40ms.
+  await waitFor(() => mgrB.peerState(identityA.nodeId)?.state === 'direct', 'B also reached direct')
+  clock.advance(KEEPALIVE_MS)
+  await sleep(10)
+  clock.advance(40)
+  await waitFor(
+    () => engine.status().peers.find((p) => p.nodeId === identityB.nodeId)?.directRttMs === 40,
+    'initial RTT sample of 40ms recorded',
+  )
+  const lastLanProfile = profileUpdates.filter((u) => u.nodeId === identityB.nodeId).at(-1)?.profile
+  assert.equal(lastLanProfile?.windowSize, 512)
+  assert.equal(lastLanProfile?.pacing, false)
+  assert.equal(lastLanProfile?.rtoMs, 120)
+
+  // Migrate local NIC from 192.168.1.10 to cross-subnet 10.42.0.10 while UDP remains reachable to 192.168.1.20:50000.
+  logs.length = 0
+  profileUpdates.length = 0
+  currentLocalIp = '10.42.0.10'
+  clock.advance(500)
+  await sleep(10)
+
+  assert.equal(logs.some((l) => l.includes('re-anchored')), false, 'session preserved without re-anchoring')
+  assert.equal(logs.some((l) => l.includes('direct lost')), false, 'session preserved without direct lost')
+  assert.equal(
+    engine.status().peers.find((p) => p.nodeId === identityB.nodeId)?.path,
+    'p2p',
+    'cross-subnet NIC migration reclassifies direct path from lan to p2p',
+  )
+  assert.equal(
+    engine.status().peers.find((p) => p.nodeId === identityB.nodeId)?.directRttMs,
+    40,
+    'RTT preserved across reclassification',
+  )
+  const p2pProfile = profileUpdates.filter((u) => u.nodeId === identityB.nodeId).at(-1)?.profile
+  assert.deepEqual(p2pProfile, {
+    windowSize: DEFAULT_PEER_TUNING.p2pWindowMax,
+    initialWindowSize: DEFAULT_PEER_TUNING.p2pWindowInitial,
+    minWindowSize: DEFAULT_PEER_TUNING.p2pWindowMin,
+    rtoMs: 130,
+    rtoMaxMs: 1000,
+    pacing: true,
+    reliableTransport: false,
+  })
+
+  // Reverse migration via authenticated UDP frame arriving from same-subnet 10.42.0.20:50001.
+  profileUpdates.length = 0
+  peerSourceIp = '10.42.0.20'
+  peerSourcePort = 50001
+  mgrB.probeDirectPeer(identityA.nodeId)
+  await waitFor(
+    () => engine.status().peers.find((p) => p.nodeId === identityB.nodeId)?.path === 'lan',
+    'authenticated frame from same-subnet endpoint reclassifies direct path back to lan',
+  )
+  assert.equal(
+    engine.status().peers.find((p) => p.nodeId === identityB.nodeId)?.directRttMs,
+    40,
+    'RTT preserved across reverse reclassification',
+  )
+  const backToLanProfile = profileUpdates.filter((u) => u.nodeId === identityB.nodeId).at(-1)?.profile
+  assert.deepEqual(backToLanProfile, {
+    windowSize: DEFAULT_PEER_TUNING.lanWindowMax,
+    rtoMs: 120,
+    rtoMaxMs: 1000,
+    pacing: false,
+    reliableTransport: false,
+  })
+})
