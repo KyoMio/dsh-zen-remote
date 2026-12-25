@@ -192,22 +192,54 @@ async function waitFor(predicate, label, timeoutMs = 1500) {
   throw new Error(`timed out waiting for ${text}`)
 }
 
-test('I7 Guardrail ④: all 6 client workspace proxy routes reject x-zen-remote-via before sameOriginPost and pool lookup', async (t) => {
+test('I7 Guardrail ④: client workspace proxy routes enforce dual-switch via-gateway wall while other /client/* routes stay unconditionally locked', async (t) => {
   const cleanup = createCleanupStack(t)
   const routes = await loadRoutes()
+  let allowManage = false
+  let authenticated = true
   let poolLookups = 0
+  const fakeA = makeFakeWsClient({
+    workspaceCreate: async (body) => ({
+      status: 200,
+      body: { ok: true, created: true, workspace: { workspaceId: 'ws-via-1', title: 'Via' }, sessionId: 's-via-1', path: body.path },
+    }),
+    fsList: async () => ({ status: 200, body: { ok: true, listing: { path: '/tmp', home: '/tmp', crumbs: [], entries: [], truncated: false } } }),
+    fsMkdir: async () => ({ status: 200, body: { ok: true, path: '/tmp/sub' } }),
+    workspaceCheckResources: async () => ({ status: 200, body: { ok: true, unavailable: [] } }),
+    workspaceEdit: async () => ({ status: 200, body: { ok: true, renamed: true, foldersUpdated: false } }),
+    workspaceDelete: async () => ({ status: 200, body: { ok: true, deleted: true } }),
+  })
+  const disabledHost = makeFakeWsClient({
+    serverId: SRV_B,
+    handshakeInfo: {
+      relayProtocol: 1,
+      serverId: SRV_B,
+      serverName: 'Host B Disabled',
+      dshVersion: '0.4.0-alpha.1',
+      fingerprints: {},
+      capabilities: ['models/catalog'],
+    },
+  })
   const pool = {
     ...fakePool([]),
-    getByServerId() {
+    getByServerId(id) {
       poolLookups += 1
-      throw new Error('pool lookup must not execute behind via-gateway')
+      if (id === SRV_A) {
+        return { entryId: 'e-a', serverId: SRV_A, serverName: 'Host A', serverUrl: 'http://a', client: fakeA.client, createdAt: 1 }
+      }
+      if (id === SRV_B) {
+        return { entryId: 'e-b', serverId: SRV_B, serverName: 'Host B Disabled', serverUrl: 'http://b', client: disabledHost.client, createdAt: 1 }
+      }
+      return undefined
     },
   }
-  const { url } = await startServer(cleanup, routes.createClientHandler({
-    admit: () => ({ peer: {} }),
-    getRowConfig: () => ({ role: 'client' }),
+  const { url, port } = await startServer(cleanup, routes.createClientHandler({
+    admit: () => (authenticated ? { peer: {} } : { rejection: 401 }),
+    getRowConfig: () => ({ role: 'peer' }),
+    getAllowRemoteWorkspaceManage: () => allowManage,
     pool,
   }))
+
   for (const action of ACTIONS) {
     const res = await postJson(
       url,
@@ -215,10 +247,74 @@ test('I7 Guardrail ④: all 6 client workspace proxy routes reject x-zen-remote-
       action.body,
       { 'x-zen-remote-via': 'gateway' },
     )
-    assert.equal(res.status, 403, `${action.path} must return 403`)
+    assert.equal(res.status, 403, `${action.path} must return 403 when allowRemoteWorkspaceManage is false`)
     assert.equal(res.json.error.code, 'via-gateway', `${action.path} must reject via-gateway before sameOriginPost`)
   }
-  assert.equal(poolLookups, 0)
+  assert.equal(poolLookups, 0, 'pool lookup must not execute behind closed via-gateway wall')
+
+  allowManage = true
+  for (const action of ACTIONS) {
+    const res = await postJson(
+      url,
+      `${routes.CLIENT_SERVERS_PREFIX}${SRV_A}/${action.path}`,
+      action.body,
+      { ...sameOrigin(port), 'x-zen-remote-via': 'gateway' },
+    )
+    assert.equal(res.status, 200, `${action.path} must succeed over via when allowRemoteWorkspaceManage is true`)
+    assert.equal(res.json.ok, true, `${action.path} must return ok: true`)
+  }
+
+  const csrf = await postJson(
+    url,
+    `${routes.CLIENT_SERVERS_PREFIX}${SRV_A}/workspaces/create`,
+    { path: '/tmp' },
+    { origin: 'https://evil.example', 'sec-fetch-site': 'cross-site', 'x-zen-remote-via': 'gateway' },
+  )
+  assert.equal(csrf.status, 403)
+  assert.equal(csrf.json.error.code, 'origin-rejected')
+
+  authenticated = false
+  const unauth = await postJson(
+    url,
+    `${routes.CLIENT_SERVERS_PREFIX}${SRV_A}/workspaces/create`,
+    { path: '/tmp' },
+    { ...sameOrigin(port), 'x-zen-remote-via': 'gateway' },
+  )
+  assert.equal(unauth.status, 401)
+  authenticated = true
+
+  const disabled = await postJson(
+    url,
+    `${routes.CLIENT_SERVERS_PREFIX}${SRV_B}/workspaces/create`,
+    { path: '/tmp' },
+    { ...sameOrigin(port), 'x-zen-remote-via': 'gateway' },
+  )
+  assert.equal(disabled.status, 403)
+  assert.equal(disabled.json.error.code, 'remote-unsupported')
+
+  const mismatch = await postJson(
+    url,
+    `${routes.CLIENT_SERVERS_PREFIX}${SRV_A}/workspaces/edit`,
+    { workspaceId: `zr~${SRV_B}~ws1`, title: 'Wrong' },
+    { ...sameOrigin(port), 'x-zen-remote-via': 'gateway' },
+  )
+  assert.equal(mismatch.status, 400)
+  assert.equal(mismatch.json.error.code, 'remote-mismatch')
+
+  for (const lockedPath of [
+    '/_dsh/zen-remote/client/claim',
+    '/_dsh/zen-remote/client/remove',
+    `${routes.CLIENT_SERVERS_PREFIX}${SRV_A}/evil`,
+  ]) {
+    const locked = await postJson(
+      url,
+      lockedPath,
+      {},
+      { ...sameOrigin(port), 'x-zen-remote-via': 'gateway' },
+    )
+    assert.equal(locked.status, 403, `${lockedPath} must stay blocked over via-gateway`)
+    assert.equal(locked.json.error.code, 'via-gateway', `${lockedPath} must return via-gateway`)
+  }
 })
 
 test('U6: strips virtual prefix and epoch, re-virtualizes create/edit/delete responses using live epoch', async (t) => {

@@ -922,6 +922,8 @@ test('E2 + A1 + A5: 3-node Host A <-> Peer B <-> Peer C non-cascading, confused 
   fs.mkdirSync(dirAExtra)
   fs.mkdirSync(dirBLocal)
 
+  let allowHostAManage = true
+  let allowPeerBManage = true
   const hostA = createHostController({ prefix: 'wsA' })
   cleanup.add(() => hostA.closeAll())
   const storeA = createShareStore({ file: path.join(rootA, 'shares-a.json'), idleHours: 48 })
@@ -930,7 +932,7 @@ test('E2 + A1 + A5: 3-node Host A <-> Peer B <-> Peer C non-cascading, confused 
     store: storeA,
     gateway: hostA.gateway,
     serverInfo: { serverId: SRV_A, serverName: () => 'Host A', dshVersion: '0.4.0-alpha.1' },
-    getAllowRemoteWorkspaceManage: () => true,
+    getAllowRemoteWorkspaceManage: () => allowHostAManage,
     getRemoteWorkspaceRoots: () => [rootA],
     hasWorkspaceManageSupport: () => true,
     fsLimiter: createRemoteFsLimiter(4),
@@ -993,7 +995,7 @@ test('E2 + A1 + A5: 3-node Host A <-> Peer B <-> Peer C non-cascading, confused 
   const tokensB = new Map([['tok-c-to-b', 'dev-peer-c']])
   const proxyB = await startRelayAuthProxy(cleanup, relayB, SECRET_B, tokensB)
 
-  const clientBtoA = connectClient(cleanup, relayClientMod, proxyA.url, 'tok-b-to-a')
+  const clientBtoA = connectClient(cleanup, relayClientMod, proxyA.url, 'tok-b-to-a', { infoRefreshMs: 50 })
   await clientBtoA.connect()
   assert.equal(clientBtoA.state, 'online')
   assert.ok(clientBtoA.handshakeInfo.capabilities.includes('workspace/manage'))
@@ -1046,6 +1048,7 @@ test('E2 + A1 + A5: 3-node Host A <-> Peer B <-> Peer C non-cascading, confused 
   const clientHttpB = await startHttpServer(cleanup, createClientHandler({
     admit: () => ({ peer: { id: 'owner-b' } }),
     getRowConfig: () => ({ role: 'peer' }),
+    getAllowRemoteWorkspaceManage: () => allowPeerBManage,
     pool: poolB,
     virtualizeWorkspaceId: (sid, rawId) => interceptB.virtualizeWorkspaceId(sid, rawId),
   }))
@@ -1167,6 +1170,53 @@ test('E2 + A1 + A5: 3-node Host A <-> Peer B <-> Peer C non-cascading, confused 
     { label: 'Peer C live stream receives Peer B local rename' },
   )
 
+  // Peer B web PWA (x-zen-remote-via) can list/create/edit/delete mounted Host A workspaces
+  // only when both Peer B and Host A have allowRemoteWorkspaceManage enabled.
+  const viaHeadersB = { ...sameOrigin(clientHttpB.port), 'x-zen-remote-via': 'gateway' }
+  const appViaPath = path.join(rootA, 'app-via')
+  fs.mkdirSync(appViaPath)
+  const viaList = await postJson(clientHttpB.url, `/_dsh/zen-remote/client/servers/${SRV_A}/fs/list`, { path: rootA, includeHidden: true }, viaHeadersB)
+  assert.equal(viaList.status, 200)
+  assert.ok(viaList.json.listing.entries.some((e) => e.name === 'app-via'))
+
+  const viaCreated = await postJson(clientHttpB.url, `/_dsh/zen-remote/client/servers/${SRV_A}/workspaces/create`, { path: appViaPath, title: 'Via Workspace' }, viaHeadersB)
+  assert.equal(viaCreated.status, 200)
+  assert.equal(viaCreated.json.ok, true)
+  const viaRawWsId = viaCreated.json.workspace.workspaceId
+  const viaVirtWsId = viaCreated.json.virtualWorkspaceId
+
+  const viaEdited = await postJson(clientHttpB.url, `/_dsh/zen-remote/client/servers/${SRV_A}/workspaces/edit`, { workspaceId: viaVirtWsId, title: 'Via Renamed' }, viaHeadersB)
+  assert.equal(viaEdited.status, 200)
+  assert.equal(viaEdited.json.ok, true)
+  assert.equal(hostA.workspaces.get(viaRawWsId).title, 'Via Renamed')
+
+  allowPeerBManage = false
+  const peerBlocked = await postJson(clientHttpB.url, `/_dsh/zen-remote/client/servers/${SRV_A}/workspaces/delete`, { workspaceId: viaVirtWsId }, viaHeadersB)
+  assert.equal(peerBlocked.status, 403)
+  assert.equal(peerBlocked.json.error.code, 'via-gateway')
+  assert.equal(hostA.workspaces.has(viaRawWsId), true)
+
+  allowPeerBManage = true
+  allowHostAManage = false
+  await waitFor(
+    () => !clientBtoA.handshakeInfo.capabilities.includes('workspace/manage'),
+    { label: 'Host A live capability drop via infoRefreshMs' },
+  )
+  const hostBlocked = await postJson(clientHttpB.url, `/_dsh/zen-remote/client/servers/${SRV_A}/workspaces/delete`, { workspaceId: viaVirtWsId }, viaHeadersB)
+  assert.equal(hostBlocked.status, 403)
+  assert.equal(hostBlocked.json.error.code, 'remote-unsupported')
+  assert.equal(hostA.workspaces.has(viaRawWsId), true)
+
+  allowHostAManage = true
+  await waitFor(
+    () => clientBtoA.handshakeInfo.capabilities.includes('workspace/manage'),
+    { label: 'Host A live capability restore via infoRefreshMs' },
+  )
+  const viaDeleted = await postJson(clientHttpB.url, `/_dsh/zen-remote/client/servers/${SRV_A}/workspaces/delete`, { workspaceId: viaVirtWsId }, viaHeadersB)
+  assert.equal(viaDeleted.status, 200)
+  assert.equal(viaDeleted.json.deleted, true)
+  assert.equal(hostA.workspaces.has(viaRawWsId), false)
+
   hostA.activeSessions.add(rawSessIdA)
   const blockedDelete = await postJson(clientHttpB.url, `/_dsh/zen-remote/client/servers/${SRV_A}/workspaces/delete`, {
     workspaceId: virtWsIdA,
@@ -1210,6 +1260,8 @@ test('E2 + A1 + A5: 3-node Host A <-> Peer B <-> Peer C non-cascading, confused 
     assert.equal(serialized.includes(SRV_A), false, `Peer C leaked SRV_A: ${serialized}`)
     assert.equal(serialized.includes('Alpha A'), false, `Peer C leaked Alpha A: ${serialized}`)
     assert.equal(serialized.includes('Alpha Renamed'), false, `Peer C leaked Alpha Renamed: ${serialized}`)
+    assert.equal(serialized.includes('Via Workspace'), false, `Peer C leaked Via Workspace: ${serialized}`)
+    assert.equal(serialized.includes('Via Renamed'), false, `Peer C leaked Via Renamed: ${serialized}`)
   }
   assert.equal(historyCacheB.getSnapshot(SRV_A, rawSessIdA), undefined)
   assert.equal(interceptB.resolveRemoteFileScope(path.join(appAlphaPath, 'a.txt')), undefined)

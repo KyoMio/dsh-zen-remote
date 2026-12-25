@@ -6,7 +6,50 @@ import { resolveServerStatusView, type RemoteStatusView } from './remote-status.
 export type { DirectoryCrumb }
 
 export const OPEN_WORKSPACE_MANAGE_EVENT = 'dsh-zen-remote:workspace-manage-open'
+export const WORKSPACE_HEADER_MENU_EVENT = 'dsh-zen-remote:workspace-header-menu'
 export const LOCAL_HOST_SENTINEL = '__local__'
+
+export interface WorkspaceHeaderMenuAnchor {
+  readonly left: number
+  readonly top: number
+  readonly right: number
+  readonly bottom: number
+}
+
+let workspaceHeaderMenuOpen = false
+const workspaceHeaderMenuListeners = new Set<() => void>()
+
+export function dispatchToggleWorkspaceHeaderMenu(anchor: WorkspaceHeaderMenuAnchor): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return
+  if (typeof CustomEvent !== 'function') return
+  window.dispatchEvent(new CustomEvent<WorkspaceHeaderMenuAnchor>(WORKSPACE_HEADER_MENU_EVENT, { detail: anchor }))
+}
+
+export function getWorkspaceHeaderMenuOpen(): boolean {
+  return workspaceHeaderMenuOpen
+}
+
+export function setWorkspaceHeaderMenuOpen(open: boolean): void {
+  const next = Boolean(open)
+  if (workspaceHeaderMenuOpen === next) return
+  workspaceHeaderMenuOpen = next
+  for (const listener of [...workspaceHeaderMenuListeners]) listener()
+}
+
+export function subscribeWorkspaceHeaderMenuOpen(listener: () => void): () => void {
+  workspaceHeaderMenuListeners.add(listener)
+  return () => {
+    workspaceHeaderMenuListeners.delete(listener)
+  }
+}
+
+export function canManageViaGateway(
+  view: RemoteStatusView | undefined,
+  options?: { viaGateway?: boolean; statusFresh?: boolean },
+): boolean {
+  if (options?.viaGateway !== true) return true
+  return options.statusFresh !== false && view?.workspaceManage === true
+}
 
 export type WorkspaceManageTarget = 'remote' | 'local'
 

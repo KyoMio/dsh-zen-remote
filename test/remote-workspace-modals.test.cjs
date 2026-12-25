@@ -475,7 +475,7 @@ test('two-phase edit statechart advances baselineTitle after partial failure and
   assert.equal(wsManage.removeFolderFromDraft(removed, '/a').folders.length, 1)
 })
 
-test('RemoteWorkspaceHeaderAction stays silent without subscribing on host role and opens create modal on client role', async (t) => {
+test('RemoteWorkspaceHeaderAction stays silent without subscribing on host role and toggles split-dropdown chevron on client role', async (t) => {
   const prevWin = globalThis.window
   const prevCustomEvent = globalThis.CustomEvent
   const win = createFakeWindow()
@@ -494,6 +494,8 @@ test('RemoteWorkspaceHeaderAction stays silent without subscribing on host role 
     'react/jsx-runtime': harness.fakeJsxRuntime,
   })
   const { RemoteWorkspaceHeaderAction } = load('client/workspace-manage/RemoteWorkspaceHeaderAction.tsx')
+  const { setWorkspaceHeaderMenuOpen, WORKSPACE_HEADER_MENU_EVENT } = load('client-data/workspace-manage.ts')
+  t.after(() => setWorkspaceHeaderMenuOpen(false))
   const tFn = makeTranslator('en')
   const store = createFakeStatusStore({
     ready: true,
@@ -503,6 +505,7 @@ test('RemoteWorkspaceHeaderAction stays silent without subscribing on host role 
       serverName: 'Studio',
       closed: {},
       bridgedPlugins: [],
+      workspaceManage: false,
       servers: {
         a1b2c3d4: {
           state: 'online',
@@ -531,28 +534,53 @@ test('RemoteWorkspaceHeaderAction stays silent without subscribing on host role 
   harness.unmount('hdr-host')
 
   role = 'client'
-  const dispatched = []
-  win.addEventListener(wsManage.OPEN_WORKSPACE_MANAGE_EVENT, (ev) => dispatched.push(ev.detail))
-  const renderClient = () => RemoteWorkspaceHeaderAction({
+  const toggled = []
+  win.addEventListener(WORKSPACE_HEADER_MENU_EVENT, (ev) => toggled.push(ev.detail))
+  const renderClient = (viaGateway = false) => RemoteWorkspaceHeaderAction({
     busy: false,
+    viaGateway,
     t: tFn,
     statusStore: store,
     probeRole: async () => role,
   })
-  harness.settle('hdr-client', renderClient)
+  harness.settle('hdr-client', () => renderClient(false))
   await flushAsync()
-  tree = harness.settle('hdr-client', renderClient)
+  tree = harness.settle('hdr-client', () => renderClient(false))
   assert.equal(store.activeSubscribers, 1)
   const btns = findNodes(tree, (n) => n.type === 'button' && n.props['data-zen-remote'] === 'remote-ws-add-btn')
   assert.equal(btns.length, 1)
+  assert.equal(btns[0].props['data-split'], 'chevron')
+  assert.equal(btns[0].props['aria-haspopup'], 'menu')
+  assert.equal(btns[0].props['aria-expanded'], false)
+  assert.equal(btns[0].props['aria-controls'], 'zr-remote-ws-add-menu')
+  assert.equal(btns[0].props['aria-label'], 'More add workspace options')
   btns[0].props.onClick()
-  assert.deepEqual(dispatched, [{ mode: 'create' }])
+  assert.deepEqual(toggled, [{ left: 0, top: 0, right: 0, bottom: 0 }])
+
+  let prevented = false
+  btns[0].props.onKeyDown({ key: 'ArrowDown', preventDefault() { prevented = true } })
+  assert.equal(prevented, true)
+  assert.equal(toggled.length, 2)
+
+  setWorkspaceHeaderMenuOpen(true)
+  tree = harness.settle('hdr-client', () => renderClient(false))
+  const expandedBtn = findNodes(tree, (n) => n.type === 'button' && n.props['data-zen-remote'] === 'remote-ws-add-btn')[0]
+  assert.equal(expandedBtn.props['aria-expanded'], true)
+  setWorkspaceHeaderMenuOpen(false)
+
+  assert.equal(harness.settle('hdr-client', () => renderClient(true)), null)
+  store.setSnapshot({
+    ready: true,
+    view: { ...store.getSnapshot().view, workspaceManage: true },
+  })
+  const gwTree = harness.settle('hdr-client', () => renderClient(true))
+  assert.equal(findNodes(gwTree, (n) => n.type === 'button' && n.props['data-zen-remote'] === 'remote-ws-add-btn').length, 1)
 
   role = 'host'
   const { CLIENT_CONFIG_CHANGED_EVENT } = load('client/client-config.ts')
   win.dispatchEvent(new CustomEvent(CLIENT_CONFIG_CHANGED_EVENT))
   await flushAsync()
-  tree = harness.settle('hdr-client', renderClient)
+  tree = harness.settle('hdr-client', () => renderClient(false))
   assert.equal(tree, null)
   assert.equal(store.activeSubscribers, 0)
   harness.unmount('hdr-client')
@@ -2667,4 +2695,353 @@ test('MF-3: local modal states and directory browser emit zero remote copy in zh
     reactHarness.unmount(`mf3-dir-${cfg.lang}`)
     assert.ok(unavailableTree)
   }
+})
+
+test('Split-dropdown menu in RemoteWorkspaceModals renders single/multi host items, handles keyboard/outside dismissal, and gates on viaGateway refresh', async (t) => {
+  const prevWin = globalThis.window
+  const prevDoc = globalThis.document
+  const prevCustomEvent = globalThis.CustomEvent
+  const win = createFakeWindow()
+  win.innerWidth = 1024
+  win.innerHeight = 768
+  const docListeners = new Map()
+  const focused = []
+  const triggerEl = { focus: () => focused.push('trigger') }
+  const doc = {
+    activeElement: null,
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, new Set())
+      docListeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) { docListeners.get(type)?.delete(fn) },
+    dispatchEvent(ev) {
+      for (const fn of [...(docListeners.get(ev.type) ?? [])]) fn(ev)
+    },
+    querySelector(sel) {
+      if (sel === '[data-zen-remote="remote-ws-add-btn"]') return triggerEl
+      return null
+    },
+  }
+  globalThis.window = win
+  globalThis.document = doc
+  globalThis.CustomEvent = class FakeCustomEvent {
+    constructor(type, init = {}) { this.type = type; this.detail = init.detail }
+  }
+  t.after(() => {
+    globalThis.window = prevWin
+    globalThis.document = prevDoc
+    globalThis.CustomEvent = prevCustomEvent
+  })
+
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const locales = load('client/locales.ts')
+  const modalsMod = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const wm = load('client-data/workspace-manage.ts')
+  const tr = (key) => locales.en[key] ?? key
+
+  const oneServerStore = createFakeStatusStore({
+    ready: true,
+    view: {
+      state: 'online',
+      versionMismatch: false,
+      serverName: '',
+      closed: {},
+      bridgedPlugins: [],
+      servers: {
+        s1: { state: 'online', versionMismatch: false, serverName: 'QA-Host-Mac', hostPlatform: 'darwin', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+      },
+      hasServersMap: true,
+      asOf: 1,
+    },
+  })
+  const renderOne = () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: oneServerStore,
+    t: tr,
+  })
+
+  assert.equal(harness.settle('menu-one', renderOne), null)
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 220, top: 60, right: 244, bottom: 88 })
+  const oneMenuTree = harness.settle('menu-one', renderOne)
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), true)
+  const oneMenu = findNodes(oneMenuTree, (n) => n.props?.['data-zen-remote'] === 'remote-ws-add-menu')[0]
+  assert.ok(oneMenu, 'single-host dropdown menu renders in overlay')
+  assert.equal(oneMenu.props.id, 'zr-remote-ws-add-menu')
+  assert.equal(oneMenu.props.role, 'menu')
+  assert.equal(oneMenu.props.style.position, 'fixed')
+  assert.equal(oneMenu.props.style.top, '92px')
+  assert.equal(oneMenu.props.style.left, '220px')
+  const singleItems = findNodes(oneMenu, (n) => n.type === 'button' && n.props.role === 'menuitem')
+  assert.equal(singleItems.length, 1)
+  assert.equal(findNodes(oneMenu, (n) => n.props?.className === 'zr-ws-addMenuHeader').length, 0)
+  assert.ok(textOf(singleItems[0]).includes('New remote workspace'))
+  assert.ok(textOf(singleItems[0]).includes('QA-Host-Mac · macOS'))
+
+  doc.dispatchEvent({
+    type: 'pointerdown',
+    target: { closest: (sel) => (sel === '[data-zen-remote="remote-ws-add-btn"]' ? {} : null) },
+  })
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), true)
+  doc.dispatchEvent({
+    type: 'pointerdown',
+    target: { closest: () => null },
+  })
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false)
+  assert.equal(harness.settle('menu-one', renderOne), null)
+
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 220, top: 60, right: 244, bottom: 88 })
+  const reopenedOne = harness.settle('menu-one', renderOne)
+  findNodes(reopenedOne, (n) => n.type === 'button' && n.props.role === 'menuitem')[0].props.onClick()
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false)
+  const modalTree = harness.settle('menu-one', renderOne)
+  assert.ok(findNodes(modalTree, (n) => n.props?.dialogProps?.['data-zen-remote'] === 'ws-manage-modal')[0])
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 220, top: 60, right: 244, bottom: 88 })
+  harness.settle('menu-one', renderOne)
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false, 'header menu toggle ignored while modal is open')
+  harness.unmount('menu-one')
+
+  const twoServerStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: '',
+        closed: {},
+        bridgedPlugins: [],
+        workspaceManage: true,
+        servers: {
+          s1: { state: 'online', versionMismatch: false, serverName: 'Mac Mini', hostPlatform: 'darwin', bridgedPlugins: [], capabilities: ['workspace/manage'] },
+          s2: { state: 'online', versionMismatch: false, serverName: 'Linux Box', hostPlatform: 'linux', bridgedPlugins: [], capabilities: ['workspace/manage'] },
+        },
+        hasServersMap: true,
+        asOf: 1,
+      },
+    }),
+    { refresh: async () => true },
+  )
+  const renderTwo = (viaGateway) => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: twoServerStore,
+    viaGateway,
+    t: tr,
+  })
+  harness.settle('menu-two', () => renderTwo(true))
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 1000, top: 60, right: 1024, bottom: 88 })
+  const checkingTree = harness.settle('menu-two', () => renderTwo(true))
+  assert.equal(checkingTree, null, 'viaGateway menu stays hidden until fresh refresh resolves')
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false, 'aria-expanded stays false until menu is visible')
+  await flushAsync()
+  const twoMenuTree = harness.settle('menu-two', () => renderTwo(true))
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), true)
+  const twoMenu = findNodes(twoMenuTree, (n) => n.props?.['data-zen-remote'] === 'remote-ws-add-menu')[0]
+  assert.ok(twoMenu)
+  assert.equal(twoMenu.props.style.left, '716px', 'menu clamps cleanly within viewport width for 300px max-width')
+  assert.equal(findNodes(twoMenu, (n) => n.props?.className === 'zr-ws-addMenuHeader').length, 1)
+  const twoItems = findNodes(twoMenu, (n) => n.type === 'button' && n.props.role === 'menuitem')
+  assert.equal(twoItems.length, 2)
+
+  const itemFocusLog = []
+  const menuItemEls = [
+    { focus() { doc.activeElement = menuItemEls[0]; itemFocusLog.push(0) } },
+    { focus() { doc.activeElement = menuItemEls[1]; itemFocusLog.push(1) } },
+  ]
+  twoMenu.props.ref.current = {
+    querySelector: () => menuItemEls[0],
+    querySelectorAll: () => menuItemEls,
+    contains: () => false,
+  }
+  doc.activeElement = menuItemEls[0]
+  twoMenu.props.onKeyDown({ key: 'ArrowDown', preventDefault() {}, stopPropagation() {} })
+  twoMenu.props.onKeyDown({ key: 'ArrowDown', preventDefault() {}, stopPropagation() {} })
+  twoMenu.props.onKeyDown({ key: 'ArrowUp', preventDefault() {}, stopPropagation() {} })
+  twoMenu.props.onKeyDown({ key: 'Home', preventDefault() {}, stopPropagation() {} })
+  twoMenu.props.onKeyDown({ key: 'End', preventDefault() {}, stopPropagation() {} })
+  assert.deepEqual(itemFocusLog, [1, 0, 1, 0, 1], 'ArrowDown/ArrowUp/Home/End cycle focus across menu items')
+
+  twoMenu.props.onKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} })
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false)
+  assert.deepEqual(focused, ['trigger'])
+  assert.equal(harness.settle('menu-two', () => renderTwo(true)), null)
+
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 1000, top: 60, right: 1024, bottom: 88 })
+  harness.settle('menu-two', () => renderTwo(true))
+  await flushAsync()
+  const tabMenuTree = harness.settle('menu-two', () => renderTwo(true))
+  const tabMenu = findNodes(tabMenuTree, (n) => n.props?.['data-zen-remote'] === 'remote-ws-add-menu')[0]
+  assert.ok(tabMenu)
+  tabMenu.props.onKeyDown({ key: 'Tab', preventDefault() {}, stopPropagation() {} })
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false)
+  assert.equal(harness.settle('menu-two', () => renderTwo(true)), null)
+  harness.unmount('menu-two')
+
+  const denyStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: '',
+        closed: {},
+        bridgedPlugins: [],
+        workspaceManage: true,
+        servers: {
+          s1: { state: 'online', versionMismatch: false, serverName: 'Mac Mini', bridgedPlugins: [], capabilities: ['workspace/manage'] },
+        },
+        hasServersMap: true,
+        asOf: 1,
+      },
+    }),
+    { refresh: async () => false },
+  )
+  const renderDeny = () => modalsMod.RemoteWorkspaceModals({
+    useWorkspaces: (sel) => sel({ items: [] }),
+    useEnvironments: (sel) => sel([]),
+    openSession() {},
+    statusStore: denyStore,
+    viaGateway: true,
+    t: tr,
+  })
+  harness.settle('menu-deny', renderDeny)
+  wm.dispatchToggleWorkspaceHeaderMenu({ left: 100, top: 60, right: 124, bottom: 88 })
+  harness.settle('menu-deny', renderDeny)
+  await flushAsync()
+  assert.equal(harness.settle('menu-deny', renderDeny), null)
+  assert.equal(wm.getWorkspaceHeaderMenuOpen(), false)
+  harness.unmount('menu-deny')
+})
+
+test('RemoteWorkspaceModals over viaGateway exposes both local and mounted remote hosts when workspaceManage is true and locks on drop', async (t) => {
+  const prevWin = globalThis.window
+  globalThis.window = createFakeWindow()
+  t.after(() => { globalThis.window = prevWin })
+
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const locales = load('client/locales.ts')
+  const modalsMod = load('client/workspace-manage/RemoteWorkspaceModals.tsx')
+  const wm = load('client-data/workspace-manage.ts')
+  const tr = (key) => locales.en[key] ?? key
+
+  let refreshCount = 0
+  let resolveRefresh
+  const statusStore = Object.assign(
+    createFakeStatusStore({
+      ready: true,
+      view: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: '',
+        closed: {},
+        bridgedPlugins: [],
+        workspaceManage: true,
+        hostHome: '/Users/peer',
+        servers: {
+          s1: { state: 'online', versionMismatch: false, serverName: 'Host A', hostPlatform: 'darwin', hostHome: '/Users/hosta', bridgedPlugins: [], capabilities: ['workspace/manage', 'directory-picker/browse'] },
+        },
+        hasServersMap: true,
+        asOf: 1,
+      },
+    }),
+    {
+      refresh() {
+        refreshCount += 1
+        return new Promise((resolve) => { resolveRefresh = resolve })
+      },
+    },
+  )
+  const localApi = {
+    canEditFolders: true,
+    async fsList() { return { path: '/Users/peer', home: '/Users/peer', crumbs: [], entries: [], truncated: false } },
+    async fsMkdir() { return '/Users/peer/new' },
+    async workspaceCreate() { return { ok: true, created: true, workspace: { workspaceId: 'local-new' }, virtualSessionId: null } },
+    async workspaceCheckResources() { return { ok: true, unavailable: [] } },
+    async workspaceEdit() { return { ok: true, renamed: true, foldersUpdated: false } },
+    async workspaceDelete() { return { ok: true, deleted: true } },
+  }
+  const remoteApi = {
+    async fsList() { return { path: '/Users/hosta', home: '/Users/hosta', crumbs: [], entries: [], truncated: false } },
+    async fsMkdir(_sid, input) { return `${input.path}/${input.name}` },
+    async workspaceCreate() {
+      return { ok: true, created: true, workspace: { workspaceId: 'ws-a' }, virtualWorkspaceId: 'zr~s1~ws-a', virtualSessionId: null }
+    },
+    async workspaceCheckResources() { return { ok: true, unavailable: [] } },
+    async workspaceEdit() { return { ok: true, renamed: true, foldersUpdated: false } },
+    async workspaceDelete() { return { ok: true, deleted: true } },
+  }
+  const props = {
+    useWorkspaces: (sel) => sel({ items: [{ workspaceId: 'zr~s1~ws-a', title: 'Host A · Alpha', path: '/Users/hosta/alpha', defaultEnvironmentId: 'env-a' }] }),
+    useEnvironments: (sel) => sel([{ environmentId: 'env-a', resources: [{ kind: 'dir', path: '/Users/hosta/alpha' }] }]),
+    openSession() {},
+    statusStore,
+    api: remoteApi,
+    localApi,
+    viaGateway: true,
+    t: tr,
+    initialRequest: { mode: 'create', allowLocal: true },
+  }
+
+  const pendingTree = harness.settle('gw-combo', () => modalsMod.RemoteWorkspaceModals(props), 4)
+  assert.equal(refreshCount, 1)
+  assert.equal(findNodes(pendingTree, (n) => n.type === 'select').length, 0)
+
+  resolveRefresh(true)
+  await flushAsync()
+  const readyTree = harness.settle('gw-combo', () => modalsMod.RemoteWorkspaceModals(props), 5)
+  const hostSelect = findNodes(readyTree, (n) => n.type === 'select')[0]
+  assert.ok(hostSelect)
+  assert.deepEqual(
+    findNodes(hostSelect, (n) => n.type === 'option').map((n) => n.props.value),
+    [wm.LOCAL_HOST_SENTINEL, 's1'],
+  )
+
+  hostSelect.props.onChange({ target: { value: 's1' } })
+  const remoteSelectedTree = harness.settle('gw-combo', () => modalsMod.RemoteWorkspaceModals(props), 4)
+  const browseBtn = findNodes(remoteSelectedTree, (n) => n.type === 'button' && textOf(n).includes('Browse remote folder'))[0]
+  assert.ok(browseBtn)
+  assert.equal(browseBtn.props.disabled, false)
+
+  statusStore.setSnapshot({
+    ready: true,
+    view: { ...statusStore.getSnapshot().view, workspaceManage: false },
+  })
+  const lockedTree = harness.settle('gw-combo', () => modalsMod.RemoteWorkspaceModals(props), 4)
+  const lockedBrowse = findNodes(lockedTree, (n) => n.type === 'button' && textOf(n).includes('Browse remote folder'))[0]
+  assert.equal(lockedBrowse.props.disabled, true)
+  harness.unmount('gw-combo')
+
+  let resolveEditRefresh
+  statusStore.setSnapshot({
+    ready: true,
+    view: { ...statusStore.getSnapshot().view, workspaceManage: true },
+  })
+  statusStore.refresh = () => {
+    refreshCount += 1
+    return new Promise((resolve) => { resolveEditRefresh = resolve })
+  }
+  const editProps = {
+    ...props,
+    initialRequest: { mode: 'edit', target: 'remote', workspaceId: 'zr~s1~ws-a', serverId: 's1' },
+  }
+  const editPending = harness.settle('gw-edit', () => modalsMod.RemoteWorkspaceModals(editProps), 4)
+  assert.equal(refreshCount, 2, 'remote edit under viaGateway must trigger fresh refresh()')
+  const pendingInput = findNodes(editPending, (n) => n.type === 'input')[0]
+  assert.equal(pendingInput.props.disabled, true)
+  resolveEditRefresh(true)
+  await flushAsync()
+  const editReady = harness.settle('gw-edit', () => modalsMod.RemoteWorkspaceModals(editProps), 4)
+  const readyInput = findNodes(editReady, (n) => n.type === 'input')[0]
+  assert.equal(readyInput.props.disabled, false)
+  harness.unmount('gw-edit')
 })

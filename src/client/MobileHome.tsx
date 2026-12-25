@@ -1296,14 +1296,13 @@ export function MobileHome({
   const newSessionGroups = sheet === 'new-session'
     ? buildMobileWorkspaceGroups({ items: workspaces.items, statusView: remoteStatusView, lang })
     : undefined
-  const canManageLocal = viaGatewayContext
-    ? (filterStatusFresh && remoteStatusView?.workspaceManage === true)
-    : true
-  const manageableRemoteServers = viaGatewayContext ? [] : listManageableRemoteServers(remoteStatusView)
+  const gatewayAllowsManage = !viaGatewayContext || (filterStatusFresh && remoteStatusView?.workspaceManage === true)
+  const canManageLocal = gatewayAllowsManage
+  const manageableRemoteServers = gatewayAllowsManage ? listManageableRemoteServers(remoteStatusView) : []
   const canCreateWorkspace = canManageLocal || manageableRemoteServers.length > 0
   const canManageRow = (row: MobileWorkspaceRow<WorkspaceId>): boolean => {
     if (row.kind === 'local') return canManageLocal
-    return !viaGatewayContext
+    return gatewayAllowsManage
       && row.display.serverId !== undefined
       && canManageRemoteServer(remoteStatusView, row.display.serverId)
   }

@@ -27,6 +27,102 @@ export const WORKSPACE_MANAGE_CSS = `
   outline: 2px solid var(--zr-focus-ring, ${A11Y_LIGHT_COLORS.focusRing});
   outline-offset: 2px;
 }
+button[data-zen-remote="remote-ws-add-btn"][data-split="chevron"] {
+  width: 24px;
+  min-width: 24px;
+  height: 28px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: 6px;
+}
+button[data-zen-remote="remote-ws-add-btn"][data-split="chevron"][aria-expanded="true"] {
+  background: var(--dsw-alias-interactive-bg-hover, var(--zr-ws-hover-bg, rgba(0, 0, 0, 0.05)));
+  color: var(--dsw-alias-label-primary, var(--zr-label-primary, ${A11Y_LIGHT_COLORS.labelPrimary}));
+}
+[data-zen-remote="remote-ws-add-menu"] {
+  position: fixed;
+  z-index: 1040;
+  min-width: 210px;
+  max-width: min(300px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
+  background: var(--dsw-alias-bg-layer-2, var(--zr-surface-card, ${A11Y_LIGHT_COLORS.surfaceCard}));
+  color: var(--dsw-alias-label-primary, var(--zr-label-primary, ${A11Y_LIGHT_COLORS.labelPrimary}));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.2);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+[data-zen-remote="remote-ws-add-menu"] .zr-ws-addMenuHeader {
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, ${A11Y_LIGHT_COLORS.labelSecondary}));
+}
+[data-zen-remote="remote-ws-add-menu"] .zr-ws-addMenuItem {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 10px;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary, var(--zr-label-primary, ${A11Y_LIGHT_COLORS.labelPrimary}));
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+}
+[data-zen-remote="remote-ws-add-menu"] .zr-ws-addMenuItem:hover,
+[data-zen-remote="remote-ws-add-menu"] .zr-ws-addMenuItem:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover, var(--zr-ws-hover-bg, rgba(0, 0, 0, 0.06)));
+}
+[data-zen-remote="remote-ws-add-menu"] .zr-ws-addMenuItem:focus-visible {
+  outline: 2px solid var(--zr-focus-ring, ${A11Y_LIGHT_COLORS.focusRing});
+  outline-offset: -2px;
+}
+[data-zen-remote="remote-ws-add-menu"] .zr-ws-addMenuTitle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+[data-zen-remote="remote-ws-add-menu"] .zr-ws-addMenuMeta {
+  flex-shrink: 0;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
+  background: var(--zr-ws-host-bg, rgba(0, 0, 0, 0.05));
+  color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, ${A11Y_LIGHT_COLORS.labelSecondary}));
+}
+body[data-ds-dark-theme] [data-zen-remote="remote-ws-add-menu"],
+html[data-ds-theme-source="dark"] [data-zen-remote="remote-ws-add-menu"] {
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.46);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-ds-theme-source="light"]) [data-zen-remote="remote-ws-add-menu"] {
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.46);
+  }
+}
+html[data-ds-theme-source="light"] [data-zen-remote="remote-ws-add-menu"] {
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.2);
+}
 
 [data-zen-remote="ws-manage-backdrop"],
 [data-zen-remote="compact-dir-browser-backdrop"] {
@@ -576,6 +672,7 @@ html[data-ds-theme-source="light"] [data-zen-remote="compact-dir-browser"] {
 
 @media (forced-colors: active) {
   [data-zen-remote="remote-ws-add-btn"]:focus-visible,
+  [data-zen-remote="remote-ws-add-menu"] .zr-ws-addMenuItem:focus-visible,
   [data-zen-remote="ws-manage-modal"] button:focus-visible,
   [data-zen-remote="ws-manage-modal"] input:focus-visible,
   [data-zen-remote="ws-manage-modal"] select:focus-visible,

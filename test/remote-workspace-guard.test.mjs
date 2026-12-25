@@ -2026,18 +2026,82 @@ test('installRemoteWorkspaceGuard blocks real 0.4.0 reveal labels across click/E
   gwCleanup?.()
   menu.remove()
 
-  // Default allowManage derives !isPwaGatewayContext(window)
-  win.__DSH_PWA__ = { lang: 'zh' }
+  // Default viaGateway mode stays read-only while workspaceManage is absent/false,
+  // and takes over edit/delete (while still blocking reveal) once workspaceManage is true.
+  win.__DSH_PWA__ = { lang: 'zh', viaGateway: true }
+  const gwListeners = new Set()
+  let gwView = {
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'Studio',
+    closed: {},
+    bridgedPlugins: [],
+    workspaceManage: false,
+    servers: {
+      a1b2c3d4: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: 'Studio',
+        bridgedPlugins: [],
+        capabilities: ['workspace/manage'],
+      },
+    },
+    hasServersMap: true,
+    asOf: 1,
+  }
+  const gwStore = {
+    getSnapshot: () => ({ ready: true, view: gwView }),
+    subscribe(listener) {
+      gwListeners.add(listener)
+      return () => gwListeners.delete(listener)
+    },
+  }
+  const gwHints = []
+  const gwManageActions = []
   let pwaCleanup
   installRemoteWorkspaceGuard(
     { effect(fn) { pwaCleanup = fn(); trackCleanup(() => pwaCleanup?.()) } },
     {
-      probeRole: async () => 'client',
-      statusStore: manageableStore,
+      probeRole: async () => 'peer',
+      lang: () => 'zh',
+      statusStore: gwStore,
+      onHint: (kind, message) => gwHints.push({ kind, message }),
+      onManageAction: (req) => gwManageActions.push(req),
     },
   )
   await new Promise((r) => setTimeout(r, 0))
-  assert.equal(manageableStore.subscribeCalls, 0, 'PWA gateway window must default allowManage to false')
+  assert.equal(gwListeners.size, 1, 'default viaGateway subscribes so live workspaceManage flips apply')
+
+  const gwMenu = body.appendChild(makeEl('div', { id: 'gw-menu', 'data-context-menu': '' }))
+  const gwEdit = gwMenu.appendChild(makeEl('button', { role: 'menuitem' }, '编辑工作区…'))
+  const gwDelete = gwMenu.appendChild(makeEl('button', { role: 'menuitem' }, '删除工作区'))
+  const gwReveal = gwMenu.appendChild(makeEl('button', { role: 'menuitem' }, '在文件夹显示'))
+
+  doc.dispatchEvent(makeEvent('pointerdown', triggerBtn))
+  assert.equal(gwEdit.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'edit')
+  assert.equal(gwDelete.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'delete')
+  assert.equal(gwReveal.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'reveal')
+  doc.dispatchEvent(makeEvent('click', gwEdit))
+  assert.equal(gwManageActions.length, 0)
+  assert.equal(gwHints[0].kind, 'edit')
+
+  gwView = { ...gwView, workspaceManage: true, asOf: 2 }
+  for (const fn of gwListeners) fn()
+  doc.dispatchEvent(makeEvent('pointerdown', triggerBtn))
+  assert.equal(gwEdit.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), null)
+  assert.equal(gwDelete.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), null)
+  assert.equal(gwReveal.getAttribute(REMOTE_WS_UNSUPPORTED_ITEM_ATTR), 'reveal')
+
+  doc.dispatchEvent(makeEvent('click', gwEdit))
+  assert.deepEqual(gwManageActions, [{ mode: 'edit', workspaceId: 'zr~a1b2c3d4~ws-1', serverId: 'a1b2c3d4' }])
+  doc.dispatchEvent(makeEvent('pointerdown', triggerBtn))
+  doc.dispatchEvent(makeEvent('click', gwDelete))
+  assert.deepEqual(gwManageActions[1], { mode: 'delete', workspaceId: 'zr~a1b2c3d4~ws-1', serverId: 'a1b2c3d4' })
+  doc.dispatchEvent(makeEvent('pointerdown', triggerBtn))
+  doc.dispatchEvent(makeEvent('click', gwReveal))
+  assert.equal(gwHints[1].kind, 'reveal')
+
+  gwMenu.remove()
   pwaCleanup?.()
   delete win.__DSH_PWA__
 })

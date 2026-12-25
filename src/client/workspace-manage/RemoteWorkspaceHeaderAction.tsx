@@ -1,11 +1,15 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
-import type { ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react'
 import { CLIENT_CONFIG_CHANGED_EVENT } from '../client-config.ts'
+import { isViaGatewayContext } from '../pwa-install-guide.ts'
 import { probeClientConfigRole } from '../remote-share-register.ts'
 import { getRemoteStatusStore, type RemoteStatusSnapshot, type RemoteStatusStore } from '../../client-data/remote-status.ts'
 import {
-  dispatchOpenWorkspaceManage,
+  canManageViaGateway,
+  dispatchToggleWorkspaceHeaderMenu,
+  getWorkspaceHeaderMenuOpen,
   listManageableRemoteServers,
+  subscribeWorkspaceHeaderMenuOpen,
 } from '../../client-data/workspace-manage.ts'
 import type { WorkspaceManageTranslator } from './CompactRemoteDirectoryBrowser.tsx'
 
@@ -26,6 +30,7 @@ export interface RemoteWorkspaceHeaderActionProps {
   readonly t: WorkspaceManageTranslator
   readonly statusStore?: Pick<RemoteStatusStore, 'getSnapshot' | 'subscribe'> | undefined
   readonly probeRole?: ((refetch?: boolean) => Promise<'host' | 'client' | 'peer' | undefined>) | undefined
+  readonly viaGateway?: boolean | undefined
 }
 
 export function RemoteWorkspaceHeaderAction({
@@ -33,8 +38,11 @@ export function RemoteWorkspaceHeaderAction({
   t,
   statusStore,
   probeRole = probeClientConfigRole,
+  viaGateway = typeof window !== 'undefined'
+    && isViaGatewayContext(window, typeof document !== 'undefined' ? document : undefined),
 }: RemoteWorkspaceHeaderActionProps): ReactNode {
   const [roleActive, setRoleActive] = useState(false)
+  const buttonRef = useRef<HTMLButtonElement | null>(null)
 
   useEffect(() => {
     let disposed = false
@@ -71,35 +79,65 @@ export function RemoteWorkspaceHeaderAction({
   )
   const snap = useSyncExternalStore(subscribe, getSnapshot, () => EMPTY_STATUS_SNAPSHOT)
 
+  const subscribeMenuOpen = useCallback(
+    (listener: () => void) => (roleActive ? subscribeWorkspaceHeaderMenuOpen(listener) : () => {}),
+    [roleActive],
+  )
+  const getMenuOpen = useCallback(
+    () => (roleActive ? getWorkspaceHeaderMenuOpen() : false),
+    [roleActive],
+  )
+  const menuOpen = useSyncExternalStore(subscribeMenuOpen, getMenuOpen, () => false)
+
   if (!roleActive) return null
+  if (!canManageViaGateway(snap.view, { viaGateway })) return null
   const servers = listManageableRemoteServers(snap.view)
   if (servers.length === 0) return null
 
-  const label = t('wsManage.addRemoteWorkspace')
+  const toggleMenu = (): void => {
+    const rect = buttonRef.current?.getBoundingClientRect?.()
+    dispatchToggleWorkspaceHeaderMenu({
+      left: rect?.left ?? 0,
+      top: rect?.top ?? 0,
+      right: rect?.right ?? 0,
+      bottom: rect?.bottom ?? 0,
+    })
+  }
+
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>): void => {
+    if (event.key !== 'ArrowDown') return
+    event.preventDefault()
+    toggleMenu()
+  }
+
+  const label = t('wsManage.addMenuTrigger')
   return (
     <button
+      ref={buttonRef}
       type="button"
       data-zen-remote="remote-ws-add-btn"
+      data-split="chevron"
+      aria-haspopup="menu"
+      aria-expanded={menuOpen}
+      aria-controls="zr-remote-ws-add-menu"
       aria-label={label}
       title={label}
       disabled={Boolean(busy)}
-      onClick={() => dispatchOpenWorkspaceManage({ mode: 'create' })}
+      onClick={toggleMenu}
+      onKeyDown={handleKeyDown}
     >
       <svg
-        width="16"
-        height="16"
-        viewBox="0 0 16 16"
+        width="12"
+        height="12"
+        viewBox="0 0 12 12"
         fill="none"
         stroke="currentColor"
-        strokeWidth="1.4"
+        strokeWidth="1.5"
         strokeLinecap="round"
         strokeLinejoin="round"
         aria-hidden="true"
       >
-        <path d="M1.75 4.25a1.25 1.25 0 0 1 1.25-1.25h3l1.35 1.5H13a1.25 1.25 0 0 1 1.25 1.25v2.25" />
-        <path d="M8.5 12.75H3a1.25 1.25 0 0 1-1.25-1.25V4.25" />
-        <path d="M11.75 9.25v5" />
-        <path d="M9.25 11.75h5" />
+        <path d="M2.5 4.5 6 8l3.5-3.5" />
       </svg>
     </button>
   )

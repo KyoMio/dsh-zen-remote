@@ -377,6 +377,14 @@ const WORKSPACE_PROXY_SPECS: Record<WorkspaceProxyAction, WorkspaceProxySpec> = 
 
 const WORKSPACE_PROXY_ROUTE_RE = /^([^/]+)\/(fs\/list|fs\/mkdir|workspaces\/create|workspaces\/check-resources|workspaces\/edit|workspaces\/delete)$/
 
+function isWorkspaceProxyRoute(route: string): boolean {
+  if (!route.startsWith(CLIENT_SERVERS_PREFIX)) return false
+  const match = WORKSPACE_PROXY_ROUTE_RE.exec(route.slice(CLIENT_SERVERS_PREFIX.length))
+  if (match === null) return false
+  const action = match[2] as WorkspaceProxyAction
+  return Object.prototype.hasOwnProperty.call(WORKSPACE_PROXY_SPECS, action)
+}
+
 function isDirResourceArray(value: unknown): value is readonly RelayDirResourceInput[] {
   return (
     Array.isArray(value) &&
@@ -1052,18 +1060,28 @@ export function createClientHandler(options: ClientHandlerOptions): ClientHandle
     try {
       // Unified gateway-via wall BEFORE any dispatch (except
       // remote-status, which is the mobile/remote device's own read-only
-      // status endpoint). Any request wearing `x-zen-remote-via` arrived
-      // through a gateway/proxy rather than from this machine directly;
-      // remote devices must never read or mutate host/peer local client state.
+      // status endpoint, and the 6 mounted-server workspace proxy routes).
+      // For workspace proxy routes, via-gateway POST is NOT refused when
+      // this node's allowRemoteWorkspaceManage is enabled; the route handler
+      // still enforces admit, POST, sameOriginPost, pool lookup, online
+      // state, target capability, and fromVirtual matching, while the
+      // target host enforces its own allowRemoteWorkspaceManage and
+      // remoteWorkspaceRoots. When this node's toggle is false, the wall
+      // rejects 403 via-gateway BEFORE sameOriginPost and pool lookup.
+      // Every other /client/* route remains unconditionally blocked.
       if (route !== CLIENT_REMOTE_STATUS_ROUTE && req.headers['x-zen-remote-via'] !== undefined) {
-        responseJson(res, 403, {
-          ok: false,
-          error: {
-            code: 'via-gateway',
-            message: resolveLang() === 'en' ? 'This setting can only be accessed on this machine' : '此设置只能在本机查看和修改',
-          },
-        })
-        return
+        const allowViaWorkspaceProxy = isWorkspaceProxyRoute(route)
+          && (options.getAllowRemoteWorkspaceManage?.() ?? true)
+        if (!allowViaWorkspaceProxy) {
+          responseJson(res, 403, {
+            ok: false,
+            error: {
+              code: 'via-gateway',
+              message: resolveLang() === 'en' ? 'This setting can only be accessed on this machine' : '此设置只能在本机查看和修改',
+            },
+          })
+          return
+        }
       }
       const isTelemetryRoute = (
         route === CLIENT_TELEMETRY_PREVIEW_ROUTE

@@ -13,9 +13,11 @@ import { parseRemoteWorkspaceTitle } from '../../client-data/remote-workspace-si
 import {
   LOCAL_HOST_SENTINEL,
   OPEN_WORKSPACE_MANAGE_EVENT,
+  WORKSPACE_HEADER_MENU_EVENT,
   addFolderToDraft,
   applyWorkspaceEditFailure,
   canManageRemoteServer,
+  canManageViaGateway,
   computeEditDiff,
   createRemoteWorkspaceApi,
   createWorkspaceEditDraft,
@@ -23,12 +25,14 @@ import {
   listManageableRemoteServers,
   makePrimaryFolderInDraft,
   removeFolderFromDraft,
+  setWorkspaceHeaderMenuOpen,
   type ActiveSessionSummary,
   type DirResource,
   type LocalWorkspaceApi,
   type ManageableRemoteServer,
   type RemoteWorkspaceApi,
   type WorkspaceEditDraft,
+  type WorkspaceHeaderMenuAnchor,
   type WorkspaceManageRequest,
 } from '../../client-data/workspace-manage.ts'
 import {
@@ -124,6 +128,29 @@ function formatHostBadge(server: ManageableRemoteServer): string {
   return platform !== '' ? `${name} · ${platform}` : name
 }
 
+function computeHeaderMenuPosition(
+  anchor: WorkspaceHeaderMenuAnchor,
+  itemCount: number,
+  hasHeader: boolean,
+): { top: number; left: number } {
+  const vw = typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 0
+    ? window.innerWidth
+    : 1024
+  const vh = typeof window !== 'undefined' && typeof window.innerHeight === 'number' && window.innerHeight > 0
+    ? window.innerHeight
+    : 768
+  const estimatedWidth = 300
+  const estimatedHeight = (hasHeader ? 28 : 0) + Math.max(1, itemCount) * 40 + 12
+  const maxLeft = Math.max(8, vw - estimatedWidth - 8)
+  const maxTop = Math.max(8, vh - estimatedHeight - 8)
+  const left = Math.min(Math.max(8, anchor.left), maxLeft)
+  const topBelow = anchor.bottom + 4
+  const top = topBelow <= maxTop
+    ? Math.max(8, topBelow)
+    : Math.max(8, Math.min(anchor.top - estimatedHeight - 4, maxTop))
+  return { top, left }
+}
+
 function initialServerSelection(req: WorkspaceManageRequest | null): string {
   if (req === null) return ''
   if (req.mode === 'create' && req.target === 'local') return LOCAL_HOST_SENTINEL
@@ -169,6 +196,7 @@ export function RemoteWorkspaceModals({
   localApiRef.current = localApi
 
   const [request, setRequest] = useState<WorkspaceManageRequest | null>(initialRequest)
+  const [headerMenuAnchor, setHeaderMenuAnchor] = useState<WorkspaceHeaderMenuAnchor | null>(null)
   const [selectedServerId, setSelectedServerId] = useState<string>(() => initialServerSelection(initialRequest))
   const [localHostHome, setLocalHostHome] = useState<string | undefined>(undefined)
   const [selectedPath, setSelectedPath] = useState('')
@@ -183,16 +211,13 @@ export function RemoteWorkspaceModals({
   const [activeSessions, setActiveSessions] = useState<readonly ActiveSessionSummary[]>([])
   const [capabilityDropped, setCapabilityDropped] = useState(false)
   const [localRefreshState, setLocalRefreshState] = useState<'idle' | 'loading' | 'ready' | 'failed'>(() => (
-    viaGateway && initialRequest !== null && (
-      initialRequest.mode === 'create'
-        ? initialRequest.target === 'local'
-        : initialRequest.target === 'local'
-    )
-      ? 'loading'
-      : 'idle'
+    viaGateway && initialRequest !== null ? 'loading' : 'idle'
   ))
   const [toastMessage, setToastMessage] = useState<string | null>(null)
 
+  const headerMenuRef = useRef<HTMLDivElement | null>(null)
+  const headerMenuAnchorRef = useRef<WorkspaceHeaderMenuAnchor | null>(headerMenuAnchor)
+  headerMenuAnchorRef.current = headerMenuAnchor
   const requestSeqRef = useRef(0)
   const localFreshSeqRef = useRef(0)
   const actionSeqRef = useRef(0)
@@ -272,8 +297,15 @@ export function RemoteWorkspaceModals({
     setFoldersDirty(false)
   }, [abortInFlightNetwork, clearDeleteFollowTimer])
 
+  const closeHeaderMenu = useCallback((): void => {
+    headerMenuAnchorRef.current = null
+    setHeaderMenuAnchor(null)
+    setWorkspaceHeaderMenuOpen(false)
+  }, [])
+
   const openRequest = useCallback((nextReq: WorkspaceManageRequest): void => {
     const seededServer = initialServerSelection(nextReq)
+    closeHeaderMenu()
     requestSeqRef.current += 1
     localFreshSeqRef.current += 1
     abortInFlightNetwork()
@@ -298,8 +330,37 @@ export function RemoteWorkspaceModals({
     setDeletePhase('confirm')
     setActiveSessions([])
     setCapabilityDropped(false)
-    setLocalRefreshState(viaGateway && nextReq.target === 'local' ? 'loading' : 'idle')
-  }, [abortInFlightNetwork, clearDeleteFollowTimer, viaGateway])
+    setLocalRefreshState(viaGateway ? 'loading' : 'idle')
+  }, [abortInFlightNetwork, clearDeleteFollowTimer, closeHeaderMenu, viaGateway])
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+    const onToggleHeaderMenu = (event: Event): void => {
+      const detail = (event as CustomEvent<WorkspaceHeaderMenuAnchor | undefined>).detail
+      if (detail === undefined || detail === null || typeof detail !== 'object') return
+      if (requestRef.current !== null) return
+      if (headerMenuAnchorRef.current !== null) {
+        closeHeaderMenu()
+        return
+      }
+      const anchor: WorkspaceHeaderMenuAnchor = {
+        left: typeof detail.left === 'number' && Number.isFinite(detail.left) ? detail.left : 0,
+        top: typeof detail.top === 'number' && Number.isFinite(detail.top) ? detail.top : 0,
+        right: typeof detail.right === 'number' && Number.isFinite(detail.right) ? detail.right : 0,
+        bottom: typeof detail.bottom === 'number' && Number.isFinite(detail.bottom) ? detail.bottom : 0,
+      }
+      headerMenuAnchorRef.current = anchor
+      setHeaderMenuAnchor(anchor)
+      if (viaGateway) {
+        setLocalRefreshState('loading')
+      }
+    }
+    window.addEventListener(WORKSPACE_HEADER_MENU_EVENT, onToggleHeaderMenu)
+    return () => {
+      window.removeEventListener(WORKSPACE_HEADER_MENU_EVENT, onToggleHeaderMenu)
+      setWorkspaceHeaderMenuOpen(false)
+    }
+  }, [closeHeaderMenu, viaGateway])
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
@@ -348,15 +409,16 @@ export function RemoteWorkspaceModals({
     clearToastTimer()
   }, [abortInFlightNetwork, clearDeleteFollowTimer, clearToastTimer])
 
+  const isHeaderMenuOpen = headerMenuAnchor !== null
   const isLocalSelected = request !== null && (
     request.mode === 'create'
       ? selectedServerId === LOCAL_HOST_SENTINEL
       : request.target === 'local'
   )
   const requiresStatusReady = request !== null && (!isLocalSelected || viaGateway)
-  const needsStatusStore = request !== null && (
+  const needsStatusStore = isHeaderMenuOpen || (request !== null && (
     requiresStatusReady || (request.mode === 'create' && request.allowLocal === true)
-  )
+  ))
   const activeStore = needsStatusStore ? (statusStore ?? getRemoteStatusStore()) : undefined
   const subscribeStatus = useCallback(
     (listener: () => void) => (activeStore !== undefined ? activeStore.subscribe(listener) : () => {}),
@@ -380,7 +442,7 @@ export function RemoteWorkspaceModals({
 
   useEffect(() => {
     const seq = ++localFreshSeqRef.current
-    if (!viaGateway || request === null || !isLocalSelected) {
+    if (!viaGateway || (request === null && !isHeaderMenuOpen)) {
       setLocalRefreshState('idle')
       return
     }
@@ -402,16 +464,18 @@ export function RemoteWorkspaceModals({
         setLocalRefreshState('failed')
       },
     )
-  }, [viaGateway, request, isLocalSelected, activeStore])
+  }, [viaGateway, request, headerMenuAnchor, activeStore])
 
   const localStatusFresh = localRefreshState === 'ready'
   const localStatusSettled = localRefreshState === 'ready' || localRefreshState === 'failed'
+  const gatewayAllowsManage = canManageViaGateway(statusSnap.view, { viaGateway, statusFresh: localStatusFresh })
+    && (!viaGateway || statusSnap.ready)
   const effectiveReady = !requiresStatusReady
     ? true
-    : (viaGateway && isLocalSelected)
+    : viaGateway
       ? (localStatusSettled && (localRefreshState === 'failed' || statusSnap.ready))
       : statusSnap.ready
-  const manageableServers = viaGateway ? [] : listManageableRemoteServers(statusSnap.view)
+  const manageableServers = gatewayAllowsManage ? listManageableRemoteServers(statusSnap.view) : []
   const firstManageableId = manageableServers[0]?.serverId ?? ''
   const effectiveServerId = request === null
     ? ''
@@ -419,15 +483,12 @@ export function RemoteWorkspaceModals({
       ? selectedServerId
       : (request.serverId ?? '')
   const activeServer = isLocalSelected ? undefined : manageableServers.find((entry) => entry.serverId === effectiveServerId)
-  const localCapabilityActive = localApi !== undefined && (
-    viaGateway
-      ? (localStatusFresh && statusSnap.ready && statusSnap.view?.workspaceManage === true)
-      : true
-  )
+  const localCapabilityActive = localApi !== undefined && gatewayAllowsManage
   const canBrowse = isLocalSelected ? localApi !== undefined : activeServer?.canBrowse === true
   const targetCanManage = isLocalSelected
     ? localCapabilityActive
-    : (!viaGateway && statusSnap.ready && effectiveServerId !== '' && canManageRemoteServer(statusSnap.view, effectiveServerId))
+    : (gatewayAllowsManage && statusSnap.ready && effectiveServerId !== '' && canManageRemoteServer(statusSnap.view, effectiveServerId))
+  const headerMenuVisible = request === null && isHeaderMenuOpen && gatewayAllowsManage && manageableServers.length > 0
   const canInteractWithServer = effectiveReady
     && targetCanManage
     && !capabilityDropped
@@ -493,8 +554,86 @@ export function RemoteWorkspaceModals({
   }, [getApi])
 
   useEffect(() => {
+    setWorkspaceHeaderMenuOpen(headerMenuVisible)
+  }, [headerMenuVisible])
+
+  useEffect(() => {
+    if (!isHeaderMenuOpen) return
+    if (viaGateway && !localStatusSettled) return
+    if (!gatewayAllowsManage || manageableServers.length === 0) {
+      closeHeaderMenu()
+    }
+  }, [isHeaderMenuOpen, viaGateway, localStatusSettled, gatewayAllowsManage, manageableServers.length, closeHeaderMenu])
+
+  useEffect(() => {
+    if (!headerMenuVisible) return
+    let cancelled = false
+    const focusFirst = (): void => {
+      if (cancelled) return
+      const first = headerMenuRef.current?.querySelector?.('[role="menuitem"]') as { focus?: () => void } | null | undefined
+      if (typeof first?.focus === 'function') first.focus()
+    }
+    if (typeof queueMicrotask === 'function') queueMicrotask(focusFirst)
+    else setTimeout(focusFirst, 0)
+    return () => {
+      cancelled = true
+    }
+  }, [headerMenuVisible])
+
+  useEffect(() => {
+    if (!isHeaderMenuOpen) return
+    const containsMenu = (target: unknown): boolean => {
+      const node = headerMenuRef.current as { contains?: (n: unknown) => boolean } | null
+      return node !== null && target !== null && typeof node.contains === 'function' && node.contains(target)
+    }
+    const onPointerDown = (event: Event): void => {
+      const target = event.target as { closest?: (sel: string) => Element | null } | null
+      if (containsMenu(target)) return
+      if (target !== null && typeof target.closest === 'function' && target.closest('[data-zen-remote="remote-ws-add-btn"]') !== null) {
+        return
+      }
+      closeHeaderMenu()
+    }
+    const onScroll = (event: Event): void => {
+      if (containsMenu(event.target)) return
+      closeHeaderMenu()
+    }
+    const onResize = (): void => {
+      closeHeaderMenu()
+    }
+    const onEscape = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      closeHeaderMenu()
+      const trigger = typeof document !== 'undefined'
+        ? (document.querySelector?.('[data-zen-remote="remote-ws-add-btn"]') as { focus?: () => void } | null | undefined)
+        : null
+      if (typeof trigger?.focus === 'function') trigger.focus()
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('pointerdown', onPointerDown, true)
+      document.addEventListener('scroll', onScroll, true)
+      document.addEventListener('keydown', onEscape, true)
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', onResize)
+    }
+    return () => {
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('pointerdown', onPointerDown, true)
+        document.removeEventListener('scroll', onScroll, true)
+        document.removeEventListener('keydown', onEscape, true)
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('resize', onResize)
+      }
+    }
+  }, [isHeaderMenuOpen, closeHeaderMenu])
+
+  useEffect(() => {
     if (request === null || request.mode !== 'create') return
-    if (!statusSnap.ready && (viaGateway || request.target !== 'local')) return
+    if (!effectiveReady) return
     if (selectedServerId === '' && pinnedCreateServerRef.current === '') {
       if (request.allowLocal === true && localCapabilityActive) {
         pinnedCreateServerRef.current = LOCAL_HOST_SENTINEL
@@ -506,7 +645,7 @@ export function RemoteWorkspaceModals({
         setSelectedServerId(firstManageableId)
       }
     }
-  }, [request, statusSnap.ready, viaGateway, selectedServerId, localCapabilityActive, firstManageableId])
+  }, [request, effectiveReady, selectedServerId, localCapabilityActive, firstManageableId])
 
   useEffect(() => {
     if (request === null) return
@@ -664,13 +803,120 @@ export function RemoteWorkspaceModals({
     setDirBrowserOpen(false)
   }, [])
 
+  const handleHeaderMenuKeyDown = (event: {
+    key: string
+    preventDefault: () => void
+    stopPropagation: () => void
+  }): void => {
+    if (event.key === 'Tab') {
+      closeHeaderMenu()
+      return
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      closeHeaderMenu()
+      const trigger = typeof document !== 'undefined'
+        ? (document.querySelector?.('[data-zen-remote="remote-ws-add-btn"]') as { focus?: () => void } | null | undefined)
+        : null
+      if (typeof trigger?.focus === 'function') trigger.focus()
+      return
+    }
+    if (
+      event.key !== 'ArrowDown'
+      && event.key !== 'ArrowUp'
+      && event.key !== 'Home'
+      && event.key !== 'End'
+    ) {
+      return
+    }
+    const nodes = headerMenuRef.current?.querySelectorAll?.('[role="menuitem"]')
+    const items = nodes !== undefined ? Array.from(nodes) as Array<{ focus?: () => void }> : []
+    if (items.length === 0) return
+    event.preventDefault()
+    event.stopPropagation()
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null
+    const currentIdx = activeEl !== null ? items.indexOf(activeEl as { focus?: () => void }) : -1
+    let nextIdx = 0
+    if (event.key === 'Home') nextIdx = 0
+    else if (event.key === 'End') nextIdx = items.length - 1
+    else if (event.key === 'ArrowDown') nextIdx = currentIdx < 0 ? 0 : (currentIdx + 1) % items.length
+    else nextIdx = currentIdx <= 0 ? items.length - 1 : currentIdx - 1
+    const nextItem = items[nextIdx]
+    if (typeof nextItem?.focus === 'function') nextItem.focus()
+  }
+
+  const headerMenuNode = headerMenuVisible && headerMenuAnchor !== null ? (() => {
+    const hasHeader = manageableServers.length >= 2
+    const pos = computeHeaderMenuPosition(headerMenuAnchor, manageableServers.length, hasHeader)
+    return (
+      <div
+        ref={headerMenuRef}
+        id="zr-remote-ws-add-menu"
+        role="menu"
+        data-zen-remote="remote-ws-add-menu"
+        aria-label={t('wsManage.addMenuTrigger')}
+        style={{ position: 'fixed', top: `${pos.top}px`, left: `${pos.left}px` }}
+        onKeyDown={handleHeaderMenuKeyDown}
+      >
+        {manageableServers.length === 1 ? (() => {
+          const singleServer = manageableServers[0]!
+          return (
+            <button
+              type="button"
+              role="menuitem"
+              className="zr-ws-addMenuItem"
+              onClick={() => {
+                closeHeaderMenu()
+                openRequest({ mode: 'create', serverId: singleServer.serverId })
+              }}
+            >
+              <span className="zr-ws-addMenuTitle">{t('wsManage.addRemoteWorkspace')}</span>
+              <span className="zr-ws-addMenuMeta">{formatHostBadge(singleServer)}</span>
+            </button>
+          )
+        })() : (
+          <>
+            <div className="zr-ws-addMenuHeader" role="presentation">{t('wsManage.addRemoteWorkspace')}</div>
+            {manageableServers.map((srv) => {
+              const platform = formatRemotePlatformLabel(srv.hostPlatform)
+              return (
+                <button
+                  key={srv.serverId}
+                  type="button"
+                  role="menuitem"
+                  className="zr-ws-addMenuItem"
+                  onClick={() => {
+                    closeHeaderMenu()
+                    openRequest({ mode: 'create', serverId: srv.serverId })
+                  }}
+                >
+                  <span className="zr-ws-addMenuTitle">{srv.serverName || srv.serverId}</span>
+                  {platform !== '' ? <span className="zr-ws-addMenuMeta">{platform}</span> : null}
+                </button>
+              )
+            })}
+          </>
+        )}
+      </div>
+    )
+  })() : null
+
   const toastNode = toastMessage !== null ? (
     <div data-zen-remote="ws-manage-toast" role="status" aria-live="polite">
       {toastMessage}
     </div>
   ) : null
 
-  if (request === null) return toastNode
+  if (request === null) {
+    if (headerMenuNode === null) return toastNode
+    return (
+      <>
+        {headerMenuNode}
+        {toastNode}
+      </>
+    )
+  }
 
   const controlsLocked = submitting
     || deletePhase === 'deleting'
@@ -690,7 +936,7 @@ export function RemoteWorkspaceModals({
     setCapabilityDropped(false)
     wasManageableRef.current = nextServerId === LOCAL_HOST_SENTINEL
       ? localCapabilityActive
-      : (!viaGateway && canManageRemoteServer(statusSnap.view, nextServerId))
+      : (gatewayAllowsManage && canManageRemoteServer(statusSnap.view, nextServerId))
   }
 
   const handleCreateSubmit = (event: FormEvent): void => {

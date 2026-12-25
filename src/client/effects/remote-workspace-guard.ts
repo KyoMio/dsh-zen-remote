@@ -155,11 +155,9 @@ export function installRemoteWorkspaceGuard(
   const probeRole = options.probeRole ?? probeClientConfigRole
   const readLang = options.lang ?? detectGuardLang
   const toastDurationMs = options.toastDurationMs ?? DEFAULT_TOAST_DURATION_MS
-  const allowManage = options.allowManage ?? (
-    typeof window === 'undefined'
-      ? true
-      : !isViaGatewayContext(window, typeof document !== 'undefined' ? document : undefined)
-  )
+  const viaGateway = typeof window !== 'undefined'
+    && isViaGatewayContext(window, typeof document !== 'undefined' ? document : undefined)
+  const allowManage = options.allowManage ?? true
 
   ctx.effect(() => {
     if (typeof document === 'undefined') return () => {}
@@ -187,7 +185,9 @@ export function installRemoteWorkspaceGuard(
       if (!allowManage || pendingRemoteWorkspaceId === undefined) return undefined
       const serverId = extractServerIdFromVirtualWorkspace(pendingRemoteWorkspaceId)
       if (serverId === undefined) return undefined
-      if (!canManageRemoteServer(activeStatusStore?.getSnapshot().view, serverId)) return undefined
+      const view = activeStatusStore?.getSnapshot().view
+      if (options.allowManage === undefined && viaGateway && view?.workspaceManage !== true) return undefined
+      if (!canManageRemoteServer(view, serverId)) return undefined
       return { workspaceId: pendingRemoteWorkspaceId, serverId }
     }
 

@@ -2381,6 +2381,63 @@ test('MF-06: MobileHome hides manage buttons on filter reopen until a fresh remo
   }
 })
 
+test('Phone PWA on Peer node unlocks local and mounted remote workspace management only when live workspaceManage is true', async () => {
+  const remoteId = `zr~${SERVER_IDS.online}~ws-remote`
+  const remoteSessionId = `zr~${SERVER_IDS.online}~s-1`
+  const workspaces = [
+    WS_ITEM('local-1', 'Local Alpha'),
+    WS_ITEM(remoteId, 'Host A · Remote Beta', [remoteSessionId]),
+  ]
+  const sessions = {
+    ids: [remoteSessionId],
+    byId: { [remoteSessionId]: SESSION_ROW(remoteSessionId, 'Remote Session') },
+    phase: 'ready',
+  }
+
+  for (const allow of [false, true]) {
+    const harness = renderHarness({
+      phone: true,
+      workspaces,
+      sessions,
+      pwa: { viaGateway: true },
+      remoteStatusBody: {
+        state: 'online',
+        workspaceManage: allow,
+        servers: {
+          [SERVER_IDS.online]: {
+            state: 'online',
+            serverName: 'Host A',
+            hostPlatform: 'darwin',
+            capabilities: ['workspace/manage', 'directory-picker/browse'],
+            bridgedPlugins: [],
+          },
+        },
+        closed: {},
+        bridgedPlugins: [],
+      },
+    })
+    try {
+      const dispatched = []
+      const onOpen = (ev) => dispatched.push(ev.detail)
+      harness.windowStub.addEventListener('dsh-zen-remote:workspace-manage-open', onOpen)
+      const tree = harness.render()
+      findOne(tree, byMobileNav('ws-switch')).props.onClick()
+      harness.render()
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      const after = harness.render()
+      assert.equal(findAll(after, byMobileNav('ws-create-btn')).length, allow ? 1 : 0)
+      assert.equal(findAll(after, byMobileNav('ws-row-manage')).length, allow ? 2 : 0)
+      if (allow) {
+        findOne(after, byMobileNav('ws-create-btn')).props.onClick()
+        assert.deepEqual(dispatched, [{ mode: 'create', allowLocal: true }])
+      }
+      harness.windowStub.removeEventListener('dsh-zen-remote:workspace-manage-open', onOpen)
+    } finally {
+      harness.cleanup()
+    }
+  }
+})
+
 test('Bug A re-entrancy: remote session opener unsubscribes before ui.openSession so synchronous sessions.list notifications never loop', async () => {
   const listeners = new Set()
   const byId = {}

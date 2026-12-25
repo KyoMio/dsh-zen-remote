@@ -499,7 +499,7 @@ export function apply(ctx: ClientContext): void {
   // 以及无远程行时零写入。同样必须在桌面门之前挂载，桌面壳内的子客户端
   // / 节点端同样生效。
   installRemoteWorkspaceSidebar(ctx)
-  installRemoteWorkspaceGuard(ctx, { allowManage: !viaGateway })
+  installRemoteWorkspaceGuard(ctx)
   ctx.effect(() => {
     const tag = document.createElement('style')
     tag.dataset.plugin = 'dsh-zen-remote-workspace-manage'
@@ -509,19 +509,18 @@ export function apply(ctx: ClientContext): void {
       tag.remove()
     }
   }, 'dsh-zen-remote: workspace manage css')
-  if (!viaGateway) {
-    ctx.slots.inject('sidebar.workspaces.header.action', () =>
-      ctx.slots.register(
-        {
-          name: 'sidebar.workspaces.header.action',
-          id: 'zr-remote-workspace-add',
-          order: 20,
-          locale: NS,
-        },
-        RemoteWorkspaceHeaderAction,
-      ),
-    )
-  }
+  ctx.slots.inject('sidebar.workspaces.header.action', () =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.workspaces.header.action',
+        id: 'zr-remote-workspace-add',
+        order: 20,
+        locale: NS,
+        inject: () => ({ viaGateway }),
+      },
+      RemoteWorkspaceHeaderAction,
+    ),
+  )
   const remoteSessionOpener = createRemoteSessionOpener(ctx)
   ctx.effect(() => () => remoteSessionOpener.dispose(), 'dsh-zen-remote: remote workspace open session')
   ctx.slots.inject('shell.overlay', () => {
