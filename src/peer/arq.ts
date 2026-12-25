@@ -895,6 +895,7 @@ export class PeerArqSession {
     const beforeExpected = rx.expected
     const beforeBuffered = rx.buffered.size
     this.flush(streamId, rx)
+    if (this.closed || (!rx.gotFin && this.rxStreams.get(streamId) !== rx)) return
     if (rx.expected !== beforeExpected || rx.buffered.size !== beforeBuffered) {
       this.sendImmediateSack(streamId, rx)
     }
@@ -961,6 +962,15 @@ export class PeerArqSession {
   private maybeClose(id: number): void {
     const tx = this.txStreams.get(id)
     if (tx?.finAcked && tx.queueHead >= tx.queue.length && !tx.inflight.size && this.rxStreams.get(id)?.gotFin) this.retire(id)
+  }
+
+  private clearProgressTimer(tx: TxStream): void {
+    if (tx.progressTimer !== null) {
+      this.clock.clearTimeout(tx.progressTimer)
+      tx.progressTimer = null
+    }
+    tx.progressTimerAt = Infinity
+    tx.progressDeadline = undefined
   }
 
   private armProgress(id: number, tx: TxStream, timeoutMs = this.retryTimeoutMs): void {
@@ -1165,7 +1175,13 @@ export class PeerArqSession {
     const effectiveWindow = Math.min(this.windowSize, Math.max(1, Math.floor(this.cwnd)))
     const pacingRtt = this.minRttMs ?? this.srttMs
     const shouldPace = this.pacing && pacingRtt !== null && pacingRtt >= 5 && effectiveWindow >= 16
-    if (shouldPace && tx.pacingTimer !== null) return
+    if (shouldPace && tx.pacingTimer !== null) {
+      if (tx.queueHead < tx.queue.length && tx.progressTimer === null) {
+        tx.lastProgressAt = this.clock.now()
+        this.armProgress(streamId, tx)
+      }
+      return
+    }
     const pacingGain = this.cwnd < this.ssthresh ? 1.25 : 1.05
     const framesPerMs = shouldPace ? (effectiveWindow * pacingGain) / Math.max(5, pacingRtt as number) : Infinity
     const sliceMs = 2
@@ -1178,6 +1194,10 @@ export class PeerArqSession {
         if (tx.nextPaceAt < now - maxCatchupMs) tx.nextPaceAt = now
         if (tx.nextPaceAt > now + sliceMs) {
           if (pushed) this.armRto(streamId, tx, minNewDeadline)
+          if (tx.progressTimer === null) {
+            tx.lastProgressAt = now
+            this.armProgress(streamId, tx)
+          }
           const delayMs = Math.max(1, Math.min(20, Math.ceil(tx.nextPaceAt - now)))
           tx.pacingTimer = this.clock.setTimeout(() => {
             if (this.closed || this.txStreams.get(streamId) !== tx) return
@@ -1235,6 +1255,10 @@ export class PeerArqSession {
       }
     }
     if (pushed) this.armRto(streamId, tx, minNewDeadline)
+    if (!this.closed && this.txStreams.get(streamId) === tx && tx.queueHead < tx.queue.length && tx.progressTimer === null) {
+      tx.lastProgressAt = this.clock.now()
+      this.armProgress(streamId, tx)
+    }
   }
 
   private onRto(streamId: number, seq: number): void {
@@ -1458,6 +1482,9 @@ export class PeerArqSession {
     }
     if (tx && this.txStreams.get(streamId) === tx) {
       if (cumulativeAccepted || settledAny) this.pump(streamId, tx)
+      if (this.txStreams.get(streamId) === tx && tx.inflight.size === 0 && tx.queueHead >= tx.queue.length) {
+        this.clearProgressTimer(tx)
+      }
     }
     const dupThresh = this.reliableTransport ? 1 : 3
     if (
@@ -1549,13 +1576,9 @@ export class PeerArqSession {
       this.settle(tx, frag)
     }
     if (!deferPump) this.pump(streamId, tx)
+    if (this.txStreams.get(streamId) !== tx) return true
     if (tx.inflight.size === 0 && tx.queueHead >= tx.queue.length) {
-      if (tx.progressTimer !== null) {
-        this.clock.clearTimeout(tx.progressTimer)
-        tx.progressTimer = null
-      }
-      tx.progressTimerAt = Infinity
-      tx.progressDeadline = undefined
+      this.clearProgressTimer(tx)
     }
     if (tx.inflight.size === 0) {
       if (tx.rtoTimer !== null) {
@@ -1586,12 +1609,7 @@ export class PeerArqSession {
 
   private teardownTx(streamId: number, tx: TxStream | undefined, error: Error): void {
     if (!tx) return
-    if (tx.progressTimer !== null) {
-      this.clock.clearTimeout(tx.progressTimer)
-      tx.progressTimer = null
-    }
-    tx.progressTimerAt = Infinity
-    tx.progressDeadline = undefined
+    this.clearProgressTimer(tx)
     this.clock.clearTimeout(tx.rtoTimer)
     tx.rtoTimer = null
     tx.rtoTimerAt = Infinity

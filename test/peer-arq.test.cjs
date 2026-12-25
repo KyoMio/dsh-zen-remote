@@ -2549,3 +2549,205 @@ test('Perf: in-order SACK reuses static EMPTY_SACK_BITMAP and onSack skips infli
   txSession.closeAll()
   assert.equal(clock.pendingCount(), 0)
 })
+
+test('Fix: window filled with SACKed fragments arms progressTimer for queued write/finish (timeout and recovery)', async () => {
+  // 1) Queued finish() blocked by window full of SACKed fragments times out instead of hanging forever.
+  const { session, sent, clock } = makeSession({ chunkSize: 10, windowSize: 2, rtoMs: 120, retryTimeoutMs: 30_000 })
+  const w0 = session.write(1, Buffer.alloc(10, 0x01))
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 1)
+  await w0
+
+  // Fill window=2 with seq 1 and seq 2, then SACK both while cumulative ACK stays at 1.
+  const w12 = session.write(1, Buffer.alloc(20, 0x02))
+  const sackBoth = Buffer.alloc(8)
+  sackBoth[0] = 0b11 // ack=1 -> seq 1 (bit 0) and seq 2 (bit 1)
+  session.handleFrame(PeerFrameType.SACK, 1, sackBoth, 1)
+  await w12
+  assert.equal(session.inflightTotal(), 0)
+  assert.equal(session.queuedTotal(), 0)
+
+  // Reverse DATA carrying piggyAck=1 enters applyCumulative() with inflight=0, queue=0 -> clears progressTimer.
+  const revData = Buffer.alloc(STREAM_HEADER_BYTES + 1)
+  revData.writeUInt32BE(0, 1)
+  session.handleFrame(PeerFrameType.DATA, 1, revData, 1)
+  assert.equal(clock.pendingCount(), 0, 'idle stream after piggyAck has no timers')
+
+  // Queue finish() while nextSeq - cumulative === windowSize (3 - 1 === 2): pump() cannot send yet, must arm progressTimer.
+  sent.length = 0
+  const finP = session.finish(1)
+  assert.equal(session.inflightTotal(), 0)
+  assert.equal(session.queuedTotal(), 1)
+  assert.equal(clock.pendingCount(), 1, 'progressTimer armed even when window blocks sending')
+
+  clock.advance(29_999)
+  assert.equal(sent.some((f) => f.frameType === PeerFrameType.RST), false)
+  clock.advance(1)
+  await assert.rejects(finP, /DATA no-progress timeout/)
+  assert.equal(sent.some((f) => f.streamId === 1 && f.frameType === PeerFrameType.RST), true)
+  session.closeAll()
+  assert.equal(clock.pendingCount(), 0)
+
+  // 2) Queued write() blocked by window full of SACKed fragments recovers when cumulative ACK arrives before timeout.
+  const { session: recSession, sent: recSent, clock: recClock } = makeSession({
+    chunkSize: 10,
+    windowSize: 2,
+    rtoMs: 120,
+    retryTimeoutMs: 30_000,
+  })
+  const rw0 = recSession.write(3, Buffer.alloc(10, 0x11))
+  recSession.handleFrame(PeerFrameType.ACK, 3, Buffer.alloc(0), 1)
+  await rw0
+  const rw12 = recSession.write(3, Buffer.alloc(20, 0x22))
+  recSession.handleFrame(PeerFrameType.SACK, 3, sackBoth, 1)
+  await rw12
+
+  recSent.length = 0
+  const rw3 = recSession.write(3, Buffer.alloc(10, 0x33))
+  assert.equal(recSession.inflightTotal(), 0)
+  assert.equal(recSession.queuedTotal(), 1)
+  assert.equal(recClock.pendingCount(), 1)
+
+  recClock.advance(10_000)
+  recSession.handleFrame(PeerFrameType.ACK, 3, Buffer.alloc(0), 3)
+  assert.deepEqual(
+    recSent.filter((f) => f.frameType === PeerFrameType.DATA).map((f) => subheaderOf(f.payload).seq),
+    [3],
+    'queued seq 3 transmits once cumulative ACK frees window',
+  )
+  recSession.handleFrame(PeerFrameType.ACK, 3, Buffer.alloc(0), 4)
+  await rw3
+  assert.equal(recClock.pendingCount(), 0)
+  recSession.closeAll()
+})
+
+test('Fix: SACK bitmap draining the last inflight fragment clears progressTimer and does not RST idle stream', async () => {
+  const { session, sent, clock } = makeSession({ chunkSize: 10, windowSize: 8, rtoMs: 120, retryTimeoutMs: 30_000 })
+  const w = session.write(1, Buffer.alloc(20, 0x5a))
+  assert.equal(session.inflightTotal(), 2)
+
+  // Cumulative ACK settles seq 0 and SACK bitmap settles the final inflight seq 1 in onSack().
+  const bitmap = Buffer.alloc(8)
+  bitmap[0] = 0b01 // ack=1 + bit 0 -> seq 1
+  session.handleFrame(PeerFrameType.SACK, 1, bitmap, 1)
+  await w
+
+  assert.equal(session.inflightTotal(), 0)
+  assert.equal(session.queuedTotal(), 0)
+  assert.equal(clock.pendingCount(), 0, 'progressTimer and rtoTimer are both cleared after bitmap drain')
+
+  // Advance well past retryTimeoutMs: idle stream must stay open with no RST.
+  sent.length = 0
+  clock.advance(60_000)
+  assert.equal(sent.some((f) => f.frameType === PeerFrameType.RST), false, 'idle stream must not be RST')
+
+  // Stream remains usable for subsequent writes.
+  const w2 = session.write(1, Buffer.alloc(10, 0x5b))
+  assert.deepEqual(
+    sent.filter((f) => f.frameType === PeerFrameType.DATA).map((f) => subheaderOf(f.payload).seq),
+    [2],
+  )
+  session.handleFrame(PeerFrameType.ACK, 1, Buffer.alloc(0), 3)
+  await w2
+  assert.equal(clock.pendingCount(), 0)
+  session.closeAll()
+})
+
+test('Fix: resume() suppresses stale SACK after reset/closeAll/peer RST inside onStreamData while preserving normal FIN SACK', async () => {
+  const mkDataFrame = (seq, text, fin = false) => {
+    const data = Buffer.from(text)
+    const buf = Buffer.allocUnsafe(STREAM_HEADER_BYTES + data.byteLength)
+    buf[0] = fin ? STREAM_FLAG_FIN : 0
+    buf.writeUInt32BE(seq, 1)
+    data.copy(buf, STREAM_HEADER_BYTES)
+    return buf
+  }
+
+  for (const termination of ['reset', 'closeAll', 'peerRst']) {
+    const sent = []
+    let backpressure = true
+    const session = new PeerArqSession({
+      clock: manualClock(),
+      sendFrame: (ft, sid, payload, ack) => {
+        sent.push({ ft, sid, payload: Buffer.from(payload), ack })
+      },
+      onStreamData: (sid, chunk) => {
+        if (backpressure) return false
+        if (chunk.toString() === 'second') {
+          if (termination === 'reset') {
+            session.reset(sid)
+          } else if (termination === 'closeAll') {
+            session.closeAll()
+          } else {
+            session.handleFrame(PeerFrameType.RST, sid, Buffer.from([1]), 0)
+          }
+        }
+      },
+    })
+
+    // Buffer seq 0 and seq 1 under backpressure.
+    session.handleFrame(PeerFrameType.DATA, 5, mkDataFrame(0, 'first'), 0)
+    session.handleFrame(PeerFrameType.DATA, 5, mkDataFrame(1, 'second'), 0)
+    sent.length = 0
+
+    // Resume: seq 0 is accepted (advancing rx.expected to 1), then seq 1 terminates the stream/session.
+    backpressure = false
+    session.resume(5)
+
+    assert.equal(
+      sent.some((f) => f.ft === PeerFrameType.SACK && f.sid === 5),
+      false,
+      `${termination}: resume() must not emit a stale SACK after termination during flush()`,
+    )
+    if (termination === 'reset') {
+      assert.equal(sent.some((f) => f.ft === PeerFrameType.RST && f.sid === 5), true, 'reset emits RST')
+    } else if (termination === 'closeAll') {
+      assert.equal(sent.length, 0, 'closeAll emits no frames')
+    } else {
+      assert.equal(
+        sent.some((f) => f.ft === PeerFrameType.RST && f.sid === 5 && f.payload[0] === 2),
+        true,
+        'peer RST(1) still emits RST(2) ack',
+      )
+    }
+    session.closeAll()
+  }
+
+  // Normal FIN delivered during resume() must still emit the final SACK (both half-open and full close/retire).
+  for (const fullClose of [false, true]) {
+    const sent = []
+    const delivered = []
+    let backpressure = true
+    const session = new PeerArqSession({
+      clock: manualClock(),
+      sendFrame: (ft, sid, payload, ack) => {
+        sent.push({ ft, sid, payload: Buffer.from(payload), ack })
+      },
+      onStreamData: (_sid, chunk, fin) => {
+        if (backpressure) return false
+        delivered.push({ text: chunk.toString(), fin })
+      },
+    })
+
+    if (fullClose) {
+      const finP = session.finish(7)
+      session.handleFrame(PeerFrameType.ACK, 7, Buffer.alloc(0), 1)
+      await finP
+    }
+
+    session.handleFrame(PeerFrameType.DATA, 7, mkDataFrame(0, 'first', false), 0)
+    session.handleFrame(PeerFrameType.DATA, 7, mkDataFrame(1, 'last', true), 0)
+    sent.length = 0
+
+    backpressure = false
+    session.resume(7)
+
+    assert.deepEqual(delivered, [
+      { text: 'first', fin: false },
+      { text: 'last', fin: true },
+    ])
+    const sacks = sent.filter((f) => f.ft === PeerFrameType.SACK && f.sid === 7)
+    assert.equal(sacks.length, 1, `fullClose=${fullClose}: resume() emits final SACK on FIN`)
+    assert.equal(sacks[0].ack, 2, `fullClose=${fullClose}: final SACK acks both seq 0 and seq 1 FIN`)
+    session.closeAll()
+  }
+})
