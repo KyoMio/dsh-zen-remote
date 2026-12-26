@@ -383,7 +383,7 @@ export function MobileHeaderUtilities({ t }: MobileHeaderUtilitiesProps) {
       : false,
   )
   const [sidebarOpen, setSidebarOpen] = useState(() =>
-    sidebar === 'official' ? officialSidebarOpen() : false,
+    sidebar !== null && officialSidebarOpen(),
   )
 
   useEffect(() => {
@@ -393,7 +393,7 @@ export function MobileHeaderUtilities({ t }: MobileHeaderUtilitiesProps) {
     let observer: MutationObserver | null = null
     const sync = (): void => {
       setInfoOpen(document.querySelector('[data-mobile-nav="info-sheet"]') !== null)
-      setSidebarOpen(sidebar === 'official' ? officialSidebarOpen() : false)
+      setSidebarOpen(sidebar !== null && officialSidebarOpen())
     }
     const { schedule: scheduleSync, cancel: cancelScheduled } = createFrameScheduler(sync)
     const disconnect = (): void => {

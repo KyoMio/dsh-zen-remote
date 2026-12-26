@@ -670,7 +670,6 @@ test('DesktopOnboardingPill renders zero DOM on narrow viewports or configured s
 })
 
 test('DesktopOnboardingPill renders compat_soft (snoozable) and compat_hard (non-snoozable) across host, client, peer, and viaGateway', async () => {
-  // 1. Configured host with deprecated DSH + deprecated better-sidebar -> compat_soft with Open Plugins + session/7d snooze.
   let pluginOpens = 0
   const softLocal = new Map()
   const softSession = new Map()
@@ -720,7 +719,6 @@ test('DesktopOnboardingPill renders compat_soft (snoozable) and compat_hard (non
     softHostHarness.dispose()
   }
 
-  // 2. Client role (404 on /admin/status) with blocked bridge -> compat_hard, NO snooze/dismiss buttons.
   const hardClientHarness = mountPillHarness({
     isDesktop: true,
     fetchFn: async (url) => {
@@ -770,7 +768,6 @@ test('DesktopOnboardingPill renders compat_soft (snoozable) and compat_hard (non
     hardClientHarness.dispose()
   }
 
-  // 3. viaGateway desktop browser: healthy host stays hidden, host compat warning shows without openWizard.
   const healthyViaHarness = mountPillHarness({
     isDesktop: true,
     viaGateway: true,
@@ -828,7 +825,6 @@ test('DesktopOnboardingPill renders compat_soft (snoozable) and compat_hard (non
     hardViaHarness.dispose()
   }
 
-  // 4. Peer role fetches /client/status alongside /client/peer/status and surfaces connected peer bridge drift as compat_soft.
   const peerFetched = []
   const peerDriftHarness = mountPillHarness({
     isDesktop: true,

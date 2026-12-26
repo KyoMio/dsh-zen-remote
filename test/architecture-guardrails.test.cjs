@@ -5756,7 +5756,6 @@ test('㉒ DSH engines/peerDependencies floor matches DSH_COMPAT_POLICY and shim 
   const pkg = JSON.parse(read('package.json'))
   assert.ok(Array.isArray(compatRegistry) && compatRegistry.length > 0, 'compat-sunset-registry.cjs must list active sunset shims')
 
-  // Negative proof (a): advancing currentMinDsh to 0.3.0 must fail every Era B / Era D / pre-0.34.0 shim
   const expiredOffenders = scanCompatSunsetGuardrail({
     pkg,
     minSupported: DSH_COMPAT_POLICY.minSupported,
@@ -5779,7 +5778,6 @@ test('㉒ DSH engines/peerDependencies floor matches DSH_COMPAT_POLICY and shim 
     `must flag pre-0.34.0 better-sidebar shim: ${JSON.stringify(expiredOffenders)}`,
   )
 
-  // Negative proof (b): Era A peerDependency regression and engines.dsh drift are caught
   const badPkg = structuredClone(pkg)
   badPkg.engines.dsh = '>=0.2.0 <0.5.0-0'
   badPkg.peerDependencies['@deepseek-ai/dsh-session'] = '^0.2.0-rc.1 || ^0.3.0-alpha.1'
@@ -5793,7 +5791,6 @@ test('㉒ DSH engines/peerDependencies floor matches DSH_COMPAT_POLICY and shim 
   assert.ok(policyOffenders.some((m) => m.includes('diverges from DSH_COMPAT_POLICY.minSupported')), `must catch engines.dsh drift: ${JSON.stringify(policyOffenders)}`)
   assert.ok(policyOffenders.some((m) => m.includes('^0.2.0-rc.1')), `must catch Era A peerDependency regression: ${JSON.stringify(policyOffenders)}`)
 
-  // Negative proof (c): drifted registry marker is caught before expiry
   const driftOffenders = scanCompatSunsetGuardrail({
     pkg,
     minSupported: DSH_COMPAT_POLICY.minSupported,
@@ -5803,7 +5800,6 @@ test('㉒ DSH engines/peerDependencies floor matches DSH_COMPAT_POLICY and shim 
   })
   assert.ok(driftOffenders.some((m) => m.includes('drifted-shim') && m.includes('was not found')), `must catch stale marker: ${JSON.stringify(driftOffenders)}`)
 
-  // Real repo must pass cleanly
   const offenders = scanCompatSunsetGuardrail({
     pkg,
     minSupported: DSH_COMPAT_POLICY.minSupported,

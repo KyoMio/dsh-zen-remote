@@ -14,6 +14,7 @@ import {
   BETTER_SIDEBAR_COMPAT_POLICY,
   compareVersionDirection,
   evaluateBetterSidebarSupport,
+  olderSideOfDirection,
   type SupportVerdict,
 } from '../compat-policy.ts'
 
@@ -144,8 +145,7 @@ export function derivePluginBridgeStatuses(value: unknown): PluginBridgeStatusVi
         : undefined
     let olderSide: PluginOlderSide | undefined
     if (serverVersion !== undefined && serverVersion !== '' && localVersion !== '' && serverVersion !== localVersion) {
-      const direction = compareVersionDirection(localVersion, serverVersion)
-      olderSide = direction === 'local-older' ? 'local' : direction === 'server-older' ? 'server' : 'unknown'
+      olderSide = olderSideOfDirection(compareVersionDirection(localVersion, serverVersion))
     } else if (record.olderSide === 'local' || record.olderSide === 'server' || record.olderSide === 'unknown') {
       olderSide = record.olderSide
     }

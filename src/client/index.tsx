@@ -622,6 +622,12 @@ export function apply(ctx: ClientContext): void {
       tag.remove()
     }
   }, 'dsh-zen-remote: desktop onboarding css')
+  const openPluginsPanel = (): void => {
+    try {
+      ctx.layout.selectPanel('plugins' as MainPanelId)
+    } catch {
+    }
+  }
   ctx.slots.inject('sidebar.footer.action', () =>
     ctx.slots.register(
       {
@@ -629,14 +635,7 @@ export function apply(ctx: ClientContext): void {
         id: 'zr-desktop-onboarding',
         order: 1,
         locale: NS,
-        inject: () => ({
-          openPluginsPanel: () => {
-            try {
-              ctx.layout.selectPanel('plugins' as MainPanelId)
-            } catch {
-            }
-          },
-        }),
+        inject: () => ({ openPluginsPanel }),
       },
       DesktopOnboardingPill,
     ),
@@ -881,12 +880,7 @@ export function apply(ctx: ClientContext): void {
         nav.open({ section: 'general' })
         return true
       },
-      openPluginsPanel: () => {
-        try {
-          ctx.layout.selectPanel('plugins' as MainPanelId)
-        } catch {
-        }
-      },
+      openPluginsPanel,
     }),
   }, MobileHome))
 

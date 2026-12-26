@@ -45,7 +45,10 @@ test('T70/UX-3 css: portaled perm & workspace sheets, 44pt rows, :has gates, swi
   assert.ok(lockBlock.includes('pointer-events: none !important;'))
   assert.ok(lockBlock.includes('opacity: .6 !important;'))
 
-  const rowRule = sheet.slice(sheet.indexOf('/* 44pt+ rows in both sheets'), sheet.indexOf('min-height: 48px !important;'))
+  const rowRule = sheet.slice(
+    sheet.indexOf('body > div[role="menu"][data-zen-sheet="perm"] [role="menuitem"]'),
+    sheet.indexOf('min-height: 48px !important;'),
+  )
   assert.ok(rowRule.includes(`${MODEL_MENU} [role="menuitemradio"]`))
   assert.ok(rowRule.includes(`${MODEL_MENU} [role="menuitem"],`))
 })

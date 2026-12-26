@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { compareVersionDirection, sameMajorMinorTrack } from './compat-policy.js'
+import { compareVersionDirection, olderSideOfDirection, sameMajorMinorTrack } from './compat-policy.js'
 import { MAX_UPLOAD_BYTES } from './upload-limits.js'
 import { isPlainObject } from './plain-object.js'
 
@@ -167,10 +167,7 @@ export function routeRewriteFieldsOf(route: NormalizedBridgeRoute): readonly str
 }
 
 /** A declaration after validation: every route field filled, routes sorted
- * by path, and the 16-hex-char digest both ends will compare. Adapters
- * additionally carry version-independent digests (`routeTableDigest`,
- * `surfaceDigest`, `backendDigest`) and `adapterCompat: true` so compatible
- * patch/backend-identical versions can bridge across exact version drift. */
+ * by path, and the 16-hex-char digest both ends will compare. */
 export interface NormalizedDeclaration {
   plugin: string
   version: string
@@ -185,6 +182,27 @@ export interface NormalizedDeclaration {
 export type PluginBridgeCompatibility = 'exact' | 'patch-drift' | 'backend-identical'
 
 export type PluginOlderSide = 'local' | 'server' | 'unknown'
+
+export interface PluginCompatFields {
+  adapterCompat?: boolean
+  routeTableDigest?: string
+  surfaceDigest?: string
+  backendDigest?: string
+}
+
+export function pluginCompatFields(source: {
+  readonly adapterCompat?: unknown
+  readonly routeTableDigest?: unknown
+  readonly surfaceDigest?: unknown
+  readonly backendDigest?: unknown
+}): PluginCompatFields {
+  return {
+    ...(source.adapterCompat === true ? { adapterCompat: true } : {}),
+    ...(typeof source.routeTableDigest === 'string' ? { routeTableDigest: source.routeTableDigest } : {}),
+    ...(typeof source.surfaceDigest === 'string' ? { surfaceDigest: source.surfaceDigest } : {}),
+    ...(typeof source.backendDigest === 'string' ? { backendDigest: source.backendDigest } : {}),
+  }
+}
 
 export interface PluginIdentityDescriptor {
   readonly version: string
@@ -201,17 +219,6 @@ export type PluginIdentityMatch =
 
 const HEX_16 = /^[0-9a-f]{16}$/u
 
-/**
- * Single source of truth for matching local and remote plugin bridge
- * identities across handshake comparison, HTTP relay forwarding, and WebSocket
- * tunnel opening.
- *
- * Exact versions always require identical `digest` (unchanged for cooperative
- * plugins and older peers). Version drift is permitted only when both sides
- * opt in with `adapterCompat: true`, agree on `routeTableDigest`, and satisfy
- * either identical backend files (`backendDigest` + optional `surfaceDigest`)
- * or a same-`major.minor` track with identical `surfaceDigest`.
- */
 export function matchPluginIdentity(
   local: PluginIdentityDescriptor,
   remote: PluginIdentityDescriptor,
@@ -640,10 +647,7 @@ export function compareBridges(
     const remoteDescriptor: PluginIdentityDescriptor = {
       version: serverVersion,
       digest: record.digest,
-      ...(typeof record.routeTableDigest === 'string' ? { routeTableDigest: record.routeTableDigest } : {}),
-      ...(typeof record.surfaceDigest === 'string' ? { surfaceDigest: record.surfaceDigest } : {}),
-      ...(typeof record.backendDigest === 'string' ? { backendDigest: record.backendDigest } : {}),
-      ...(record.adapterCompat === true ? { adapterCompat: true } : {}),
+      ...pluginCompatFields(record),
     }
     const match = matchPluginIdentity(declaration, remoteDescriptor)
     if (!match.ok) return { ...localStatus, reason: match.reason, serverVersion }
@@ -654,9 +658,9 @@ export function compareBridges(
     if (match.compatibility === 'exact') {
       return { plugin: declaration.plugin, bridged: true, localVersion: declaration.version, serverVersion }
     }
-    const direction = compareVersionDirection(declaration.version, serverVersion)
-    const olderSide: PluginOlderSide =
-      direction === 'local-older' ? 'local' : direction === 'server-older' ? 'server' : 'unknown'
+    const olderSide: PluginOlderSide = olderSideOfDirection(
+      compareVersionDirection(declaration.version, serverVersion),
+    )
     return {
       plugin: declaration.plugin,
       bridged: true,

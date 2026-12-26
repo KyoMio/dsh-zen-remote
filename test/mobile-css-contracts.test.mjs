@@ -916,7 +916,12 @@ test('KMN-59 turn-tail and phase _actions/_root rules exclude presented file car
     'CONTENT_CSS turn-tail actions rules leaked outside @media (max-width: 767px)')
 
   const layoutTabletBlocks = mediaBlocks(MOBILE_CSS, 'max-width:\\s*1023px')
-  assert.ok(layoutTabletBlocks.length === 1, 'MOBILE_CSS must carry exactly one complete @media (max-width: 1023px) block')
+  assert.ok(layoutTabletBlocks.length >= 1, 'MOBILE_CSS must carry at least one complete @media (max-width: 1023px) block')
+  assert.equal(
+    mediaBlocks(`${LAYOUT_CSS}\n${COMPAT_CSS}\n${MISC_CSS}`, 'max-width:\\s*1023px').length,
+    1,
+    'LAYOUT_CSS..MISC_CSS must carry one unbroken @media (max-width: 1023px) envelope',
+  )
   const phaseActionsSelector = '[data-phase] [class$="_actions"]:not([data-presented-file] *)'
   assert.ok(layoutTabletBlocks[0].body.includes(phaseActionsSelector),
     'LAYOUT_CSS phase actions rules must live inside @media (max-width: 1023px)')
@@ -933,7 +938,12 @@ test('KMN-59 turn-tail and phase _actions/_root rules exclude presented file car
 
 test('mobile conversation root clips overflow and hides desktop width handles inside <=1023px', () => {
   const layoutTabletBlocks = mediaBlocks(MOBILE_CSS, 'max-width:\\s*1023px')
-  assert.equal(layoutTabletBlocks.length, 1, 'MOBILE_CSS must carry exactly one complete @media (max-width: 1023px) block')
+  assert.ok(layoutTabletBlocks.length >= 1, 'MOBILE_CSS must carry at least one complete @media (max-width: 1023px) block')
+  assert.equal(
+    mediaBlocks(`${LAYOUT_CSS}\n${COMPAT_CSS}\n${MISC_CSS}`, 'max-width:\\s*1023px').length,
+    1,
+    'LAYOUT_CSS..MISC_CSS must carry one unbroken @media (max-width: 1023px) envelope',
+  )
   const body = layoutTabletBlocks[0].body
   const outside = outsideMediaBlocks(MOBILE_CSS, layoutTabletBlocks)
   const desktopBlocks = mediaBlocks(MOBILE_CSS, 'min-width:\\s*1024px')

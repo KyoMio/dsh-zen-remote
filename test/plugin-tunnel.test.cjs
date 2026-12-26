@@ -741,35 +741,30 @@ test('multi-digest WS tunnel open: 0.34.0<->0.35.1 and 0.34.0<->0.34.1 open; 0.3
     }
   }
 
-  // 0.34.0 -> 0.35.1 backend-identical opens cleanly
   const crossMinor = await runOpen({
     clientVersion: '0.34.0', clientSurface: SURF_34, clientBackend: BACK_34,
     serverVersion: '0.35.1', serverSurface: SURF_34, serverBackend: BACK_34,
   })
   assert.deepEqual(crossMinor, { ok: true, upstreamHits: 1 })
 
-  // 0.34.0 -> 0.34.1 patch-drift (different backendDigest, same surfaceDigest) opens cleanly
   const patchDrift = await runOpen({
     clientVersion: '0.34.0', clientSurface: SURF_34, clientBackend: BACK_34,
     serverVersion: '0.34.1', serverSurface: SURF_34, serverBackend: BACK_34_PATCH,
   })
   assert.deepEqual(patchDrift, { ok: true, upstreamHits: 1 })
 
-  // 0.30.1 -> 0.31.0 (different minor, same surfaceDigest, different backendDigest) fails closed 409
   const minorJump = await runOpen({
     clientVersion: '0.30.1', clientSurface: SURF_30, clientBackend: BACK_30,
     serverVersion: '0.31.0', serverSurface: SURF_30, serverBackend: BACK_31,
   })
   assert.deepEqual(minorJump, { ok: false, status: 409, code: 'plugin-mismatch', upstreamHits: 0 })
 
-  // 0.35.1 -> 0.36.0 fails closed 409
   const surfaceJump = await runOpen({
     clientVersion: '0.35.1', clientSurface: SURF_34, clientBackend: BACK_34,
     serverVersion: '0.36.0', serverSurface: SURF_36, serverBackend: BACK_36,
   })
   assert.deepEqual(surfaceJump, { ok: false, status: 409, code: 'plugin-mismatch', upstreamHits: 0 })
 
-  // Older client without compat headers fails closed 409
   const olderClient = await runOpen({
     clientVersion: '0.34.0', clientSurface: SURF_34, clientBackend: BACK_34,
     serverVersion: '0.35.1', serverSurface: SURF_34, serverBackend: BACK_34,
@@ -777,7 +772,6 @@ test('multi-digest WS tunnel open: 0.34.0<->0.35.1 and 0.34.0<->0.34.1 open; 0.3
   })
   assert.deepEqual(olderClient, { ok: false, status: 409, code: 'plugin-mismatch', upstreamHits: 0 })
 
-  // Cooperative server rejects forged compat headers 409
   const coop = await runOpen({
     clientVersion: '0.34.0', clientSurface: SURF_34, clientBackend: BACK_34,
     serverVersion: '0.35.1', serverSurface: SURF_34, serverBackend: BACK_34,

@@ -56,7 +56,6 @@ export interface DeriveCompatWarningsInput {
   readonly localDshVersion?: string | undefined
   readonly localPlugins?: readonly LocalPluginInfo[] | undefined
   readonly servers?: readonly CompatServerInput[] | undefined
-  readonly viaGateway?: boolean | undefined
 }
 
 export interface CompatWarningStorageLike {
@@ -222,11 +221,9 @@ export function deriveCompatWarnings(input: DeriveCompatWarningsInput): CompatWa
       }
     }
 
-    const blockedPlugins = new Set<string>()
     for (const row of server.pluginBridge ?? []) {
       const blockedReason = BLOCKED_BRIDGE_REASONS[row.stateKey]
       if (blockedReason !== undefined) {
-        blockedPlugins.add(row.plugin)
         addItem({
           id: `server:${serverKey}:plugin:${row.plugin}:bridge`,
           fingerprint: `server:${serverKey}:plugin:${row.plugin}:blocked:${blockedReason}:${row.localVersion}:${row.serverVersion ?? ''}`,
@@ -267,7 +264,6 @@ export function deriveCompatWarnings(input: DeriveCompatWarningsInput): CompatWa
       if (
         row.stateKey !== 'settings.bridge.stateOffline'
         && row.serverSupport === 'deprecated'
-        && !blockedPlugins.has(row.plugin)
       ) {
         addItem({
           id: `server:${serverKey}:plugin:${row.plugin}:deprecated`,
@@ -298,7 +294,7 @@ export function deriveCompatWarnings(input: DeriveCompatWarningsInput): CompatWa
   })
 }
 
-export function compatServersFromRemoteStatusView(
+function compatServersFromRemoteStatusView(
   view: RemoteStatusView | undefined | null,
 ): CompatServerInput[] {
   if (view === undefined || view === null) return []
@@ -322,14 +318,12 @@ export function compatServersFromRemoteStatusView(
 
 export function deriveCompatWarningsFromRemoteStatus(
   view: RemoteStatusView | undefined | null,
-  options?: { readonly viaGateway?: boolean | undefined },
 ): CompatWarningItem[] {
   if (view === undefined || view === null) return []
   return deriveCompatWarnings({
     localDshVersion: view.localDshVersion,
     localPlugins: view.localPlugins,
     servers: compatServersFromRemoteStatusView(view),
-    viaGateway: options?.viaGateway,
   })
 }
 

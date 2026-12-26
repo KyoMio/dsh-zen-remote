@@ -957,7 +957,6 @@ test('resolveAdapterBackendDigest: deterministic hashing, optional ENOENT skip, 
     fs.mkdirSync(path.join(pkgDir, 'lib'), { recursive: true })
     fs.writeFileSync(path.join(pkgDir, 'lib', 'index.js'), 'export const v = 1;\n')
 
-    // Primary only (optional lib/clues.js absent -> ENOENT skipped cleanly)
     const warnsNoClues = []
     const digestWithoutClues = index.resolveAdapterBackendDigest(
       { plugin: 'some-panel', backendFiles: ['lib/index.js', 'lib/clues.js'] },
@@ -967,7 +966,6 @@ test('resolveAdapterBackendDigest: deterministic hashing, optional ENOENT skip, 
     assert.match(digestWithoutClues, /^[0-9a-f]{16}$/)
     assert.deepEqual(warnsNoClues, [])
 
-    // Adding lib/clues.js changes backendDigest deterministically
     fs.writeFileSync(path.join(pkgDir, 'lib', 'clues.js'), 'export const clues = 1;\n')
     const warnsWithClues = []
     const digestWithClues = index.resolveAdapterBackendDigest(
@@ -979,7 +977,6 @@ test('resolveAdapterBackendDigest: deterministic hashing, optional ENOENT skip, 
     assert.notEqual(digestWithClues, digestWithoutClues)
     assert.deepEqual(warnsWithClues, [])
 
-    // Mutating lib/clues.js changes backendDigest
     fs.writeFileSync(path.join(pkgDir, 'lib', 'clues.js'), 'export const clues = 2;\n')
     const digestChangedClues = index.resolveAdapterBackendDigest(
       { plugin: 'some-panel', backendFiles: ['lib/index.js', 'lib/clues.js'] },
@@ -988,7 +985,6 @@ test('resolveAdapterBackendDigest: deterministic hashing, optional ENOENT skip, 
     )
     assert.notEqual(digestChangedClues, digestWithClues)
 
-    // Non-ENOENT error on optional file (directory at lib/clues.js) warns and returns undefined
     fs.rmSync(path.join(pkgDir, 'lib', 'clues.js'))
     fs.mkdirSync(path.join(pkgDir, 'lib', 'clues.js'))
     const warnsDir = []
@@ -1000,7 +996,6 @@ test('resolveAdapterBackendDigest: deterministic hashing, optional ENOENT skip, 
     assert.equal(digestDirErr, undefined)
     assert.equal(warnsDir.length, 1)
 
-    // Missing primary entry file warns and returns undefined
     const missingDir = path.join(workDir, 'missing')
     fs.mkdirSync(missingDir, { recursive: true })
     const warnsMissing = []
@@ -1015,7 +1010,6 @@ test('resolveAdapterBackendDigest: deterministic hashing, optional ENOENT skip, 
     assert.equal(warnsMissing.length, 1)
     assert.match(warnsMissing[0], /primary backend file/)
 
-    // Unsafe paths are rejected in both resolveAdapterBackendDigest and normalizeAdapter
     for (const badPath of ['../secret.js', '/etc/passwd', 'C:\\index.js']) {
       const warnsBad = []
       assert.equal(
@@ -1204,7 +1198,6 @@ test('multi-digest HTTP relay end-to-end: 0.34.0<->0.35.1 and 0.34.0<->0.34.1 br
     }
   }
 
-  // 1. 0.34.0 <-> 0.35.1 backend-identical bridges end-to-end through handshake, relay, and surrogate
   const crossMinor = await runPair({
     clientVersion: '0.34.0', clientSurface: SURF_34, clientBackend: BACK_34,
     serverVersion: '0.35.1', serverSurface: SURF_34, serverBackend: BACK_34,
@@ -1215,7 +1208,6 @@ test('multi-digest HTTP relay end-to-end: 0.34.0<->0.35.1 and 0.34.0<->0.34.1 br
   assert.equal(crossMinor.surrogateStatus, 200)
   assert.equal(crossMinor.loopbackCount, 2)
 
-  // 2. 0.34.0 <-> 0.34.1 patch-drift (different backendDigest, same surfaceDigest) bridges end-to-end
   const patchDrift = await runPair({
     clientVersion: '0.34.0', clientSurface: SURF_34, clientBackend: BACK_34,
     serverVersion: '0.34.1', serverSurface: SURF_34, serverBackend: BACK_34_PATCH,
@@ -1226,7 +1218,6 @@ test('multi-digest HTTP relay end-to-end: 0.34.0<->0.35.1 and 0.34.0<->0.34.1 br
   assert.equal(patchDrift.surrogateStatus, 200)
   assert.equal(patchDrift.loopbackCount, 2)
 
-  // 3. 0.30.1 <-> 0.31.0 (different minor, same surfaceDigest, different backendDigest) FAILS CLOSED
   const minorJump = await runPair({
     clientVersion: '0.30.1', clientSurface: SURF_30, clientBackend: BACK_30,
     serverVersion: '0.31.0', serverSurface: SURF_30, serverBackend: BACK_31,
@@ -1237,7 +1228,6 @@ test('multi-digest HTTP relay end-to-end: 0.34.0<->0.35.1 and 0.34.0<->0.34.1 br
   assert.equal(minorJump.directJson.error.code, 'plugin-mismatch')
   assert.equal(minorJump.loopbackCount, 0)
 
-  // 4. 0.35.1 <-> 0.36.0 FAILS CLOSED
   const surfaceJump = await runPair({
     clientVersion: '0.35.1', clientSurface: SURF_34, clientBackend: BACK_34,
     serverVersion: '0.36.0', serverSurface: SURF_36, serverBackend: BACK_36,
@@ -1248,7 +1238,6 @@ test('multi-digest HTTP relay end-to-end: 0.34.0<->0.35.1 and 0.34.0<->0.34.1 br
   assert.equal(surfaceJump.directJson.error.code, 'plugin-mismatch')
   assert.equal(surfaceJump.loopbackCount, 0)
 
-  // 5. Older client without compat headers against drifted server FAILS CLOSED
   const olderClient = await runPair({
     clientVersion: '0.34.0', clientSurface: SURF_34, clientBackend: BACK_34,
     serverVersion: '0.35.1', serverSurface: SURF_34, serverBackend: BACK_34,
@@ -1257,7 +1246,6 @@ test('multi-digest HTTP relay end-to-end: 0.34.0<->0.35.1 and 0.34.0<->0.34.1 br
   assert.equal(olderClient.directStatus, 409)
   assert.equal(olderClient.directJson.error.code, 'plugin-mismatch')
 
-  // 6. Cooperative server rejects forged compat headers on version drift
   const cooperative = await runPair({
     clientVersion: '0.34.0', clientSurface: SURF_34, clientBackend: BACK_34,
     serverVersion: '0.35.1', serverSurface: SURF_34, serverBackend: BACK_34,

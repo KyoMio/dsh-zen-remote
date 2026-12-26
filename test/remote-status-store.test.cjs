@@ -926,13 +926,11 @@ test('compat metadata in remote-status: parses dshVersion/localDshVersion/localP
     assert.equal(first.view.servers.aaaa1111.pluginBridge[0].compatibility, 'backend-identical')
     assert.equal(first.view.servers.aaaa1111.pluginBridge[0].olderSide, 'local')
 
-    // Structurally identical poll must not notify.
     notifications = 0
     assert.equal(await store.refresh(), true)
     assert.equal(notifications, 0)
     assert.equal(store.getSnapshot(), first)
 
-    // Changing compatibility / dshVersion / localPlugins must notify.
     payload = {
       ...payload,
       servers: {

@@ -52,7 +52,7 @@ import {
 } from '../../client-data/settings-form.ts'
 import { BETTER_SIDEBAR_COMPAT_POLICY } from '../../compat-policy.ts'
 import { deriveCompatWarnings } from '../../client-data/compat-warnings.ts'
-import { bridgeSectionState, parseLocalPlugins, pluginBridgeHintKey, togglePluginConsent } from '../../client-data/plugin-bridge.ts'
+import { bridgeSectionState, pluginBridgeHintKey, togglePluginConsent } from '../../client-data/plugin-bridge.ts'
 import type { PluginBridgeStatusView } from '../../client-data/plugin-bridge.ts'
 import { formatCompatWarningCopy } from '../compat-warning-copy.ts'
 import { derivePeerOverviewSummary } from '../../client-data/wizard.ts'
@@ -558,18 +558,6 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
 
   const clientView = clientLoad.state === 'ready' || clientLoad.state === 'stale' ? clientLoad.view : undefined
   const adminBody = (load.state === 'ready' || load.state === 'stale') ? load.body : undefined
-  const localCompatDsh = adminBody?.dshVersion ?? clientView?.localDshVersion
-  const localCompatPlugins = useMemo(
-    () => parseLocalPlugins(adminBody?.localPlugins) ?? clientView?.localPlugins,
-    [adminBody?.localPlugins, clientView?.localPlugins],
-  )
-  const localCompatWarnings = useMemo(
-    () => deriveCompatWarnings({ localDshVersion: localCompatDsh, localPlugins: localCompatPlugins }),
-    [localCompatDsh, localCompatPlugins],
-  )
-  const localCompatSeverity: 'hard' | 'soft' = localCompatWarnings.some((item) => item.severity === 'hard')
-    ? 'hard'
-    : 'soft'
   const hostedGateway = adminBody?.gateway?.hosted
   const showRemoteEnvironments = load.state === 'ready' && shouldShowRemoteEnvironments(load.body)
   const serverRows: readonly ClientServerView[] = clientView?.servers ?? []
@@ -654,6 +642,13 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const data = load.state === 'ready' || load.state === 'stale'
     ? deriveSettingsView(load.body, { now, rowUser: config.rowUser() })
     : undefined
+  const localCompatWarnings = deriveCompatWarnings({
+    localDshVersion: data?.dshVersion ?? clientView?.localDshVersion,
+    localPlugins: data?.localPlugins ?? clientView?.localPlugins,
+  })
+  const localCompatSeverity: 'hard' | 'soft' = localCompatWarnings.some((item) => item.severity === 'hard')
+    ? 'hard'
+    : 'soft'
   const clientRole = config.savedRoleIsClient()
   const peerRole = config.savedRoleIsPeer()
   const hostedPresentation = resolveHostedPwaPresentation({

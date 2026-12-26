@@ -378,12 +378,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
      list holds <button> tabs, so the transient export dialog (the same
      primitives Modal, header(title+close)+description+body) keeps its
      official centered card layout. Requires :has() support
-     (Chromium 105+, 2022).
-
-     The directory picker (dsh-client-ui-directory-picker-browse) is excluded
-     by :has([class$="_navList"]) even in edit mode (when the breadcrumb
-     role="navigation" is replaced by the path input). The picker family
-     keeps the official layout on mobile in every mode. */
+     (Chromium 105+, 2022). */
   /* DSH 0.2.1-rc.2 renders this dialog as a body PORTAL
      (body > overlay > panel), so the placement below must key off the nav
      list the panel owns, not off a guessed child depth: that is both the

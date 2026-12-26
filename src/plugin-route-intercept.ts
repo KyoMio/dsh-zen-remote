@@ -5,6 +5,7 @@
  */
 
 import {
+  pluginCompatFields,
   routeDeniesRemoteOf,
   routeLocatorOf,
   routeMaxBodyOf,
@@ -137,10 +138,7 @@ export function installPluginRouteIntercept(options: InstallPluginRouteIntercept
             plugin: declaration.plugin,
             version: declaration.version,
             digest: declaration.digest,
-            ...(declaration.adapterCompat === true ? { adapterCompat: true } : {}),
-            ...(declaration.routeTableDigest !== undefined ? { routeTableDigest: declaration.routeTableDigest } : {}),
-            ...(declaration.surfaceDigest !== undefined ? { surfaceDigest: declaration.surfaceDigest } : {}),
-            ...(declaration.backendDigest !== undefined ? { backendDigest: declaration.backendDigest } : {}),
+            ...pluginCompatFields(declaration),
             path: route.path,
             sessionParam: route.sessionParam,
             deny: routeDeniesRemoteOf(route),

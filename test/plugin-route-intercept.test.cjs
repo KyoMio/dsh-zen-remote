@@ -1200,7 +1200,6 @@ test('ws-surrogate and ws-json-body propagate adapter multi-digest identity fiel
   })
   t.after(() => handle.uninstall())
 
-  // 1. Query-locator WS upgrade (ws-surrogate.ts)
   const qReq = Object.assign(new EventEmitter(), {
     url: `/adapted-ws/query?sessionId=${encodeURIComponent(VIRTUAL)}`,
     method: 'GET',
@@ -1214,7 +1213,6 @@ test('ws-surrogate and ws-json-body propagate adapter multi-digest identity fiel
   assert.equal(openedRequests[0].surfaceDigest, SURF)
   assert.equal(openedRequests[0].backendDigest, BACK)
 
-  // 2. JSON-body WS upgrade (ws-json-body.ts)
   const bReq = Object.assign(new EventEmitter(), {
     url: '/adapted-ws/body',
     method: 'GET',

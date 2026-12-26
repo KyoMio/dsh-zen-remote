@@ -123,7 +123,6 @@ export type RenameResult = Promise<
   | { readonly ok: false; readonly error: { readonly message: string } }
 >
 
-/** Optional pending-interaction selector hook when provided by the host slot runtime. */
 export type UsePendingInteractions =
   <S>(sel: (m: ReadonlyMap<SessionId, unknown>) => S, eq?: (a: S, b: S) => boolean) => S
 

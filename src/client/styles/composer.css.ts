@@ -1,4 +1,4 @@
-import { MODEL_MENU_PORTAL_SELECTOR } from '../compat/host-contracts.ts'
+import { MODEL_MENU_BODY_SELECTOR, MODEL_MENU_PORTAL_SELECTOR } from '../compat/host-contracts.ts'
 
 //
 
@@ -29,8 +29,7 @@ const MODEL = `${STD} > [data-slot="conversation.input.model"] > *:not([data-mob
 /** Model selector trigger button; Agent Team mode appends `_teamMode`, so match with or without a trailing token. */
 const MODEL_TRIGGER = ':is([class$="_trigger"], [class*="_trigger "])'
 const PERM = `${ROW} > [class$="_tools"] > [class$="_modes"]`
-const MODEL_MENU = 'body > [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"])'
-/** DSH 0.3.0-rc.3 document portal wrapper carrying [data-model-menu]. */
+const MODEL_MENU = MODEL_MENU_BODY_SELECTOR
 const MODEL_MENU_PORTAL = MODEL_MENU_PORTAL_SELECTOR
 
 export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- */
@@ -317,7 +316,6 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      the pill now shows the model name + effort text itself, so an icon would
      just eat label width. */
 
-  /* --- 4. both menus become bottom sheets --- */
   body > div[role="menu"][data-zen-sheet="perm"],
   body > div[role="menu"][data-zen-sheet="workspace"],
   ${MODEL_MENU} {
@@ -368,7 +366,6 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     z-index: 60 !important;
     box-shadow: 0 -8px 32px rgba(0, 0, 0, .18) !important;
   }
-  /* 44pt+ rows in both sheets (Menu items, model options, and model sheet root cells). */
   body > div[role="menu"][data-zen-sheet="perm"] [role="menuitem"],
   body > div[role="menu"][data-zen-sheet="workspace"] [role="menuitem"],
   ${MODEL_MENU} [role="menuitem"],

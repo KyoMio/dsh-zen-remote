@@ -19,6 +19,7 @@ import {
   locateAdapterIds,
   rewriteAdapterRequest,
 } from '../plugin-adapter-core.js'
+import { pluginCompatFields } from '../plugin-bridge.js'
 import { pumpResponse, writeChunksWithBackpressure } from './http-pipeline.js'
 import type { OriginalHttpHandler, ProxyContext } from './types.js'
 
@@ -249,10 +250,7 @@ export function createAdapterSurrogateHandler(
             plugin,
             version: adapter.declaration.version,
             digest: adapter.digest,
-            ...(adapter.declaration.adapterCompat === true ? { adapterCompat: true } : {}),
-            ...(adapter.declaration.routeTableDigest !== undefined ? { routeTableDigest: adapter.declaration.routeTableDigest } : {}),
-            ...(adapter.declaration.surfaceDigest !== undefined ? { surfaceDigest: adapter.declaration.surfaceDigest } : {}),
-            ...(adapter.declaration.backendDigest !== undefined ? { backendDigest: adapter.declaration.backendDigest } : {}),
+            ...pluginCompatFields(adapter.declaration),
             path: rewrite.pathname,
             query: rewrite.query.toString(),
             method,

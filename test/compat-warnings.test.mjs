@@ -137,7 +137,6 @@ test('deriveCompatWarnings covers all 8 kinds, canOpenPlugins, offline/consent-o
   assert.equal(byPlugin.get('p-absent').canOpenPlugins, false)
   assert.equal(byPlugin.get('p-unlisted').canOpenPlugins, true)
   assert.equal(byPlugin.get('p-old').canOpenPlugins, false)
-  // Blocked dsh-better-sidebar with deprecated serverVersion must NOT also emit soft remote_plugin_deprecated.
   assert.equal(allBlockedReasons.some((item) => item.kind === 'remote_plugin_deprecated'), false)
 
   const mixed = deriveCompatWarnings({
@@ -170,7 +169,6 @@ test('deriveCompatWarnings covers all 8 kinds, canOpenPlugins, offline/consent-o
           compatibility: 'patch-drift',
         }]),
       },
-      // Duplicate serverId with same id must deduplicate cleanly.
       {
         serverId: 'srv-a',
         serverName: 'Beta',
@@ -202,11 +200,9 @@ test('deriveCompatWarnings covers all 8 kinds, canOpenPlugins, offline/consent-o
   assert.equal(driftGamma.compatibility, 'patch-drift')
   assert.equal(driftGamma.canOpenPlugins, false)
 
-  // Local unsupported DSH & unsupported local better-sidebar + viaGateway host plugin remain actionable.
   const localHard = deriveCompatWarnings({
     localDshVersion: '0.2.0',
     localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.24.0' }],
-    viaGateway: true,
   })
   assert.equal(localHard.length, 2)
   assert.equal(localHard[0].kind, 'dsh_unsupported')
@@ -236,26 +232,22 @@ test('snooze helpers: session snooze, 7-day expiry, version-change invalidation,
   const softItems = initial.filter((item) => item.severity === 'soft')
   assert.ok(hardItem && softItems.length === 2)
 
-  // Even manual storage entries for a hard item fingerprint cannot snooze it.
   sessionStore.setItem(`${COMPAT_WARN_SESSION_PREFIX}${hardItem.fingerprint}`, '1')
   localStore.setItem(`${COMPAT_WARN_7D_PREFIX}${hardItem.fingerprint}`, String(now + COMPAT_WARN_SNOOZE_7D_MS))
   assert.equal(isCompatWarningSnoozed(hardItem, now, sessionStore, localStore), false)
 
-  // Session snooze hides only soft items; hard stays visible.
   snoozeCompatWarningsSession(initial, sessionStore)
   const afterSession = filterVisibleCompatWarnings(initial, now, sessionStore, localStore)
   assert.equal(afterSession.visibleHard.length, 1)
   assert.equal(afterSession.visibleSoft.length, 0)
   assert.equal(afterSession.visible.length, 1)
 
-  // Fresh session (cleared sessionStorage) with 7-day snooze in localStorage.
   const freshSession = makeMemoryStorage()
   snoozeCompatWarnings7Days(initial, now, localStore)
   assert.equal(filterVisibleCompatWarnings(initial, now + COMPAT_WARN_SNOOZE_7D_MS - 1, freshSession, localStore).visibleSoft.length, 0)
   assert.equal(filterVisibleCompatWarnings(initial, now + COMPAT_WARN_SNOOZE_7D_MS, freshSession, localStore).visibleSoft.length, 2)
   assert.equal(filterVisibleCompatWarnings(initial, now + COMPAT_WARN_SNOOZE_7D_MS + 1000, freshSession, localStore).visibleSoft.length, 2)
 
-  // Version change invalidates fingerprint immediately even while 7-day snooze is unexpired.
   const changed = deriveCompatWarnings({
     localDshVersion: '0.2.3',
     localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.33.1' }],
@@ -263,7 +255,6 @@ test('snooze helpers: session snooze, 7-day expiry, version-change invalidation,
   const afterChange = filterVisibleCompatWarnings(changed, now + 1000, sessionStore, localStore)
   assert.equal(afterChange.visibleSoft.length, 2, 'new version fingerprint must immediately reappear')
 
-  // Throwing storage never throws.
   const brokenStorage = {
     getItem() { throw new Error('blocked') },
     setItem() { throw new Error('quota') },
@@ -335,23 +326,18 @@ test('deriveSessionHardCompatBanner scopes strictly to virtual session serverId 
     },
   }, 1_700_000_000_000)
 
-  // Server A has both remote_dsh_unsupported and plugin_bridge_blocked -> remote_dsh_unsupported wins.
   const bannerA = deriveSessionHardCompatBanner(view, 'zr~aaaa1111~sess-1')
   assert.equal(bannerA?.kind, 'remote_dsh_unsupported')
   assert.equal(bannerA?.serverId, 'aaaa1111')
 
-  // Server B has only soft warnings -> no hard banner (never leaks A onto B).
   assert.equal(deriveSessionHardCompatBanner(view, 'zr~bbbb2222~sess-2'), undefined)
 
-  // Server C has plugin_bridge_blocked with olderSide === 'server'.
   const bannerC = deriveSessionHardCompatBanner(view, 'zr~cccc3333~sess-3')
   assert.equal(bannerC?.kind, 'plugin_bridge_blocked')
   assert.equal(bannerC?.olderSide, 'server')
 
-  // Offline Server D yields undefined (offline banner handles it).
   assert.equal(deriveSessionHardCompatBanner(view, 'zr~dddd4444~sess-4'), undefined)
 
-  // Local session IDs never receive a remote session banner, even on legacy bodies without servers map.
   assert.equal(deriveSessionHardCompatBanner(view, 'local-sess-1'), undefined)
   const legacyView = parseRemoteStatusBody({
     state: 'online',
@@ -377,23 +363,19 @@ test('deriveDesktopOnboardingState enforces priority compat_hard > official_invi
     clientPaired: false,
   }
 
-  // compat_hard outranks first_run_unconfigured and carries both hard + soft items.
   const hardOverSetup = deriveDesktopOnboardingState({ ...base, compatHardItems: hard, compatSoftItems: soft })
   assert.equal(hardOverSetup.kind, 'compat_hard')
   assert.equal(hardOverSetup.items.length, 2)
 
-  // first_run_unconfigured outranks compat_soft when not dismissed/snoozed.
   assert.deepEqual(
     deriveDesktopOnboardingState({ ...base, compatSoftItems: soft }),
     { kind: 'first_run_unconfigured' },
   )
 
-  // Dismissed first_run_unconfigured falls through to compat_soft.
   const softAfterDismiss = deriveDesktopOnboardingState({ ...base, firstRunDismissed: true, compatSoftItems: soft })
   assert.equal(softAfterDismiss.kind, 'compat_soft')
   assert.equal(softAfterDismiss.items.length, 1)
 
-  // official_invite_migration outranks compat_soft, but compat_hard outranks migration, and snoozed migration falls through to compat_soft.
   const peerBase = {
     ...base,
     role: 'peer',
@@ -403,7 +385,6 @@ test('deriveDesktopOnboardingState enforces priority compat_hard > official_invi
   assert.equal(deriveDesktopOnboardingState({ ...peerBase, compatHardItems: hard, compatSoftItems: soft }).kind, 'compat_hard')
   assert.equal(deriveDesktopOnboardingState({ ...peerBase, migrationSnoozed: true, compatSoftItems: soft }).kind, 'compat_soft')
 
-  // viaGateway suppresses onboarding kinds while still displaying compat_hard and compat_soft.
   assert.deepEqual(deriveDesktopOnboardingState({ ...base, viaGateway: true }), { kind: 'hidden' })
   assert.equal(deriveDesktopOnboardingState({ ...base, viaGateway: true, compatSoftItems: soft }).kind, 'compat_soft')
   assert.equal(deriveDesktopOnboardingState({ ...base, viaGateway: true, compatHardItems: hard }).kind, 'compat_hard')
@@ -525,7 +506,6 @@ test('RemoteComposerBanner renders non-blocking hard compat banner scoped to ses
   const blockCalls = []
   const setComposerBlock = (reason) => { blockCalls.push(reason) }
 
-  // Server A: renders persistent non-blocking hard compat banner; setComposerBlock is NOT called.
   const treeA = runtime.render(mod.RemoteComposerBanner, {
     sessionId: 'zr~aaaa1111~s1',
     status: store,
@@ -539,7 +519,6 @@ test('RemoteComposerBanner renders non-blocking hard compat banner scoped to ses
   assert.match(textOf(treeA), /v0\.36\.0/)
   assert.deepEqual(blockCalls, [], 'hard compat banner must not disable composer input')
 
-  // Server B: healthy -> returns null.
   const treeB = runtime.render(mod.RemoteComposerBanner, {
     sessionId: 'zr~bbbb2222~s2',
     status: store,
@@ -548,7 +527,6 @@ test('RemoteComposerBanner renders non-blocking hard compat banner scoped to ses
   })
   assert.equal(treeB, null)
 
-  // Server C: offline takes precedence over hard compat and DOES call setComposerBlock.
   const treeC = runtime.render(mod.RemoteComposerBanner, {
     sessionId: 'zr~cccc3333~s3',
     status: store,
@@ -659,7 +637,6 @@ test('MobileHome renders hard compat banner and collapsible snoozable soft compa
     return { tree, render, localStore, sessionStore, getOpenedPlugins: () => openedPlugins, cleanup: () => runtime.cleanup() }
   }
 
-  // 1. waitingForRows suppresses compat banner during boot handoff.
   {
     const h = await runMobileScenario({
       workspacesPhase: 'loading',
@@ -673,7 +650,6 @@ test('MobileHome renders hard compat banner and collapsible snoozable soft compa
     }
   }
 
-  // 2. Hard block renders persistent compat-banner with Open Plugins for local unsupported plugin and NO snooze buttons.
   {
     const h = await runMobileScenario({
       remoteStatusBody: {
@@ -700,7 +676,6 @@ test('MobileHome renders hard compat banner and collapsible snoozable soft compa
     }
   }
 
-  // 3. Soft warning renders collapsed compat-pill; tapping expands inline card and 7-day snooze hides it.
   {
     const h = await runMobileScenario({
       remoteStatusBody: {
@@ -736,7 +711,6 @@ test('MobileHome renders hard compat banner and collapsible snoozable soft compa
     }
   }
 
-  // 4. Tablet PWA viewport renders floating compat wrap when warnings exist and null when healthy.
   {
     const tabletWarn = await runMobileScenario({
       phone: false,
@@ -888,7 +862,7 @@ test('deriveCompatWarningsFromRemoteStatus reads legacy and multi-server remote-
     dshVersion: '0.2.3',
     localDshVersion: '0.3.0',
   }, 1_700_000_000_000)
-  const warnings = deriveCompatWarningsFromRemoteStatus(view, { viaGateway: true })
+  const warnings = deriveCompatWarningsFromRemoteStatus(view)
   assert.equal(warnings.length, 1)
   assert.equal(warnings[0].kind, 'remote_dsh_deprecated')
 })

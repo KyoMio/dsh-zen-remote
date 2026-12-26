@@ -277,9 +277,6 @@ export function validateSurfaceExtractor(value: unknown): AdapterSurfaceExtracto
   }
 }
 
-/** Validate an adapter's optional `backendFiles` list. Exported so host wiring
- * checks every path before touching disk, using the same rules as
- * `normalizeAdapter`. */
 export function validateBackendFiles(value: unknown): readonly string[] | undefined {
   if (value === undefined) return undefined
   if (!Array.isArray(value) || value.length === 0) {
@@ -761,15 +758,11 @@ export function normalizeAdapter(
   return { plugin, versions: [...versions] as string[], routes: normalized, digest, declaration, defaultConsent: defaultConsent === true, hooks }
 }
 
-/** The digest of one adapter's route table: sha256 over a canonical JSON of
- * `{plugin, version, routes}` — the locator and the match mode INCLUDED (a
- * different locating rule is a different adapter), hex, first 16 chars.
- * Routes arrive path-sorted, so order never moves the hash. */
-export function adapterDigestOf(plugin: string, version: string, routes: NormalizedAdapterRoute[]): string {
+function hashAdapterRoutes(payload: { plugin: string; version?: string; routes: NormalizedAdapterRoute[] }): string {
   const canonical = JSON.stringify({
-    plugin,
-    version,
-    routes: routes.map((route) => ({
+    plugin: payload.plugin,
+    ...(payload.version !== undefined ? { version: payload.version } : {}),
+    routes: payload.routes.map((route) => ({
       path: route.path,
       match: route.match,
       methods: route.methods,
@@ -783,23 +776,16 @@ export function adapterDigestOf(plugin: string, version: string, routes: Normali
   return createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 16)
 }
 
-/** Version-independent digest of one adapter's route table: sha256 over
- * canonical `{plugin, routes}` (omitting `version`), hex, first 16 chars. */
+/** The digest of one adapter's route table: sha256 over a canonical JSON of
+ * `{plugin, version, routes}` — the locator and the match mode INCLUDED (a
+ * different locating rule is a different adapter), hex, first 16 chars.
+ * Routes arrive path-sorted, so order never moves the hash. */
+export function adapterDigestOf(plugin: string, version: string, routes: NormalizedAdapterRoute[]): string {
+  return hashAdapterRoutes({ plugin, version, routes })
+}
+
 export function adapterRouteTableDigestOf(plugin: string, routes: NormalizedAdapterRoute[]): string {
-  const canonical = JSON.stringify({
-    plugin,
-    routes: routes.map((route) => ({
-      path: route.path,
-      match: route.match,
-      methods: route.methods,
-      maxBody: route.maxBody,
-      stream: route.stream,
-      upgrade: route.upgrade,
-      locator: route.locator,
-      local: route.local,
-    })),
-  })
-  return createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 16)
+  return hashAdapterRoutes({ plugin, routes })
 }
 
 /** The prefix-match rule, shared verbatim by both halves: equality, or any

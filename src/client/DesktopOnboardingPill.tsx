@@ -430,7 +430,7 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
           authorizedDevicesCount: 0,
           clientPaired: false,
           peerView: undefined,
-          compatWarnings: deriveCompatWarningsFromRemoteStatus(remoteView, { viaGateway: true }),
+          compatWarnings: deriveCompatWarningsFromRemoteStatus(remoteView),
         })
         return
       }
@@ -453,7 +453,6 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
             localDshVersion: clientView.localDshVersion,
             localPlugins: clientView.localPlugins,
             servers: compatServersFromClientView(clientView),
-            viaGateway: false,
           }),
         })
         return
@@ -512,7 +511,6 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
         localDshVersion,
         localPlugins,
         servers: clientView !== undefined ? compatServersFromClientView(clientView) : undefined,
-        viaGateway: false,
       })
 
       setSnapshot({

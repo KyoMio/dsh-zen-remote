@@ -4,7 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
 import { pluginBridgeError, responseJson } from './http.js'
 import { adapterPathMatches, adapterTailShapeViolation, locateAdapterIds, type NormalizedAdapterRoute } from './plugin-adapter-core.js'
-import { matchPluginIdentity, routeLocatorOf, routeMaxBodyOf, routeMethodsOf, routePrefixOf, routeUpgradesOf } from './plugin-bridge.js'
+import { matchPluginIdentity, pluginCompatFields, routeLocatorOf, routeMaxBodyOf, routeMethodsOf, routePrefixOf, routeUpgradesOf } from './plugin-bridge.js'
 import type { BridgeRegistry, NormalizedBridgeRoute, NormalizedDeclaration, PluginIdentityDescriptor } from './plugin-bridge.js'
 import type { PluginLoopback } from './plugin-loopback.js'
 import { isPlainObject as isRecord } from './plain-object.js'
@@ -71,10 +71,7 @@ export async function validatePluginCall(
   const clientIdentity: PluginIdentityDescriptor = {
     version: coords.pluginVersion,
     digest: coords.pluginDigest,
-    ...(coords.adapterCompat === true ? { adapterCompat: true } : {}),
-    ...(coords.routeTableDigest !== undefined ? { routeTableDigest: coords.routeTableDigest } : {}),
-    ...(coords.surfaceDigest !== undefined ? { surfaceDigest: coords.surfaceDigest } : {}),
-    ...(coords.backendDigest !== undefined ? { backendDigest: coords.backendDigest } : {}),
+    ...pluginCompatFields(coords),
   }
   if (!matchPluginIdentity(declaration, clientIdentity).ok) {
     return { ok: false, status: 409, code: 'plugin-mismatch' }
@@ -364,18 +361,16 @@ export function createPluginTunnel(options: CreatePluginTunnelOptions): PluginTu
         }
       }
 
-      const pluginAdapterCompat = coordOf(req, 'x-zr-plugin-adapter-compat') === '1'
-      const pluginRouteDigest = coordOf(req, 'x-zr-plugin-route-digest')
-      const pluginSurfaceDigest = coordOf(req, 'x-zr-plugin-surface-digest')
-      const pluginBackendDigest = coordOf(req, 'x-zr-plugin-backend-digest')
       const coords = {
         pluginName: coordOf(req, 'x-zr-plugin') ?? '',
         pluginVersion: coordOf(req, 'x-zr-plugin-version') ?? '',
         pluginDigest: coordOf(req, 'x-zr-plugin-digest') ?? '',
-        ...(pluginAdapterCompat ? { adapterCompat: true } : {}),
-        ...(pluginRouteDigest !== undefined ? { routeTableDigest: pluginRouteDigest } : {}),
-        ...(pluginSurfaceDigest !== undefined ? { surfaceDigest: pluginSurfaceDigest } : {}),
-        ...(pluginBackendDigest !== undefined ? { backendDigest: pluginBackendDigest } : {}),
+        ...pluginCompatFields({
+          adapterCompat: coordOf(req, 'x-zr-plugin-adapter-compat') === '1',
+          routeTableDigest: coordOf(req, 'x-zr-plugin-route-digest'),
+          surfaceDigest: coordOf(req, 'x-zr-plugin-surface-digest'),
+          backendDigest: coordOf(req, 'x-zr-plugin-backend-digest'),
+        }),
         routePath: coordOf(req, 'x-zr-path') ?? '',
         rawQuery: coordOf(req, 'x-zr-query') ?? '',
       }

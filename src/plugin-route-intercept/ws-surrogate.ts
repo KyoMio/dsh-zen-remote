@@ -4,6 +4,7 @@
 
 import type { IncomingMessage } from 'node:http'
 import type { Socket } from 'node:net'
+import { pluginCompatFields } from '../plugin-bridge.js'
 import { fromVirtual, isVirtual } from '../virtual-id.js'
 import { runJsonBodyUpgrade } from './ws-json-body.js'
 import type { DeclaredUpgrade, ProxyContext } from './types.js'
@@ -118,10 +119,7 @@ export function createSurrogateUpgradeHandler(
               plugin: declared.plugin,
               version: declared.version,
               digest: declared.digest,
-              ...(declared.adapterCompat === true ? { adapterCompat: true } : {}),
-              ...(declared.routeTableDigest !== undefined ? { routeTableDigest: declared.routeTableDigest } : {}),
-              ...(declared.surfaceDigest !== undefined ? { surfaceDigest: declared.surfaceDigest } : {}),
-              ...(declared.backendDigest !== undefined ? { backendDigest: declared.backendDigest } : {}),
+              ...pluginCompatFields(declared),
               path: declared.path,
               query: query.toString(),
               wsHeaders: {

@@ -94,7 +94,7 @@ import { ADAPTERS } from './adapters/index.js'
 import { createRelayHandler, loadServerId, RELAY_PREFIX, resolveDshVersion } from './relay-server.js'
 import { compareSemver, parseSemver, sanitizeConsoleOrigin } from './peer/version-sync.js'
 import type { RelayGateway, RelayHandler } from './relay-server.js'
-import { createBridgeRegistry, compareBridges } from './plugin-bridge.js'
+import { createBridgeRegistry, compareBridges, pluginCompatFields } from './plugin-bridge.js'
 import { createWizardHandler, WIZARD_ROUTE_PREFIX } from './wizard/routes.js'
 import type { WizardHandlerOptions } from './wizard/routes.js'
 import { createCaddyManager } from './wizard/caddy-process.js'
@@ -861,10 +861,6 @@ export function resolveAdapterSurfaceDigest(
   return digest
 }
 
-/** Hash an adapter's declared host-side `backendFiles` relative to `found.dir`
- * into a 16-hex digest. The primary entry (`backendFiles[0]`) must exist and be
- * readable; additional files are hashed when present and skipped on `ENOENT`.
- * Any unsafe path or read error warns and returns `undefined`. */
 export function resolveAdapterBackendDigest(
   adapter: {
     plugin: string
@@ -1110,14 +1106,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
         const unlisted = !adapter.versions.includes(installedVersion)
         const surfaceDigest = resolveAdapterSurfaceDigest(adapter, installedVersion, found, adapterWarn)
         const backendDigest = resolveAdapterBackendDigest(adapter, found, adapterWarn)
-        const normalizeOptions =
-          surfaceDigest === undefined && backendDigest === undefined
-            ? undefined
-            : {
-                ...(surfaceDigest !== undefined ? { surfaceDigest } : {}),
-                ...(backendDigest !== undefined ? { backendDigest } : {}),
-              }
-        const normalized = normalizeAdapter(adapter, installedVersion, normalizeOptions)
+        const normalized = normalizeAdapter(adapter, installedVersion, { surfaceDigest, backendDigest })
         if (registry.get(normalized.plugin) !== undefined) {
           adapterWarn(`${normalized.plugin}: the plugin registers its own bridge declaration; the adapter yields`)
           continue
@@ -2664,10 +2653,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
                   version: declaration.version,
                   digest: declaration.digest,
                   serverScopeConsent: consent[declaration.plugin] === true,
-                  ...(declaration.adapterCompat === true ? { adapterCompat: true } : {}),
-                  ...(declaration.routeTableDigest !== undefined ? { routeTableDigest: declaration.routeTableDigest } : {}),
-                  ...(declaration.surfaceDigest !== undefined ? { surfaceDigest: declaration.surfaceDigest } : {}),
-                  ...(declaration.backendDigest !== undefined ? { backendDigest: declaration.backendDigest } : {}),
+                  ...pluginCompatFields(declaration),
                 }
               }
               return table

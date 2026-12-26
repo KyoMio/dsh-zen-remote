@@ -131,3 +131,7 @@ export function compareVersionDirection(
   if (cmp > 0) return 'server-older'
   return 'equal'
 }
+
+export function olderSideOfDirection(direction: VersionDirection): 'local' | 'server' | 'unknown' {
+  return direction === 'local-older' ? 'local' : direction === 'server-older' ? 'server' : 'unknown'
+}

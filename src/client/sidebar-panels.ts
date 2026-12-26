@@ -1,7 +1,3 @@
-/**
- * Selectors and controls for DSH's native right sidebar panel on mobile.
- */
-
 export const OFFICIAL_PANEL = '[data-sidebar-right-panel]'
 export const OFFICIAL_PANEL_OPEN = '[data-sidebar-right-panel][data-sidebar-right-open]'
 export const OFFICIAL_EXPAND = '[data-sidebar-right-expand]'

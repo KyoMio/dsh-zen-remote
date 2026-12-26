@@ -204,6 +204,12 @@ const NOOP_REMOTE_STATUS_SUBSCRIBE = (): (() => void) => () => {}
 const EMPTY_REMOTE_STATUS_SNAPSHOT: RemoteStatusSnapshot = Object.freeze({ ready: false, view: undefined })
 const NOOP_REMOTE_STATUS_SNAPSHOT = (): RemoteStatusSnapshot => EMPTY_REMOTE_STATUS_SNAPSHOT
 
+function readLocalStorage(): Storage | undefined {
+  return typeof window !== 'undefined' && window.localStorage !== undefined
+    ? window.localStorage
+    : (typeof localStorage !== 'undefined' ? localStorage : undefined)
+}
+
 /**
  * Subscribe to the shared remote-status store only while the catalog
  * actually contains a `zr~` workspace or the filter sheet is open. A
@@ -798,13 +804,10 @@ export function MobileHome({
         visibleSoft: [] as readonly CompatWarningItem[],
       }
     }
-    const items = deriveCompatWarningsFromRemoteStatus(remoteStatusSnap.view, { viaGateway: viaGatewayContext })
+    const items = deriveCompatWarningsFromRemoteStatus(remoteStatusSnap.view)
     const sessionStore = typeof window !== 'undefined' ? window.sessionStorage : undefined
-    const localStore = typeof window !== 'undefined' && window.localStorage !== undefined
-      ? window.localStorage
-      : (typeof localStorage !== 'undefined' ? localStorage : undefined)
-    return filterVisibleCompatWarnings(items, Date.now(), sessionStore, localStore)
-  }, [remoteStatusSnap.ready, remoteStatusSnap.view, viaGatewayContext, compatSnoozeTick])
+    return filterVisibleCompatWarnings(items, Date.now(), sessionStore, readLocalStorage())
+  }, [remoteStatusSnap.ready, remoteStatusSnap.view, compatSnoozeTick])
   const [filterStatusFresh, setFilterStatusFresh] = useState(false)
   const filterRefreshSeqRef = useRef(0)
   const filterBaselineRef = useRef<{ active: boolean; view: RemoteStatusView | undefined } | null>(null)
@@ -1321,6 +1324,20 @@ export function MobileHome({
     openSettings()
   }
 
+  const renderCompatList = (items: readonly CompatWarningItem[]): ReactNode => (
+    <div data-mobile-nav="compat-list">
+      {items.map((item) => {
+        const copy = formatCompatWarningCopy(item, t)
+        return (
+          <div key={item.id} data-mobile-nav="compat-item" data-severity={item.severity}>
+            <span data-mobile-nav="compat-item-title">{copy.title}</span>
+            <span data-mobile-nav="compat-item-detail">{copy.detail}</span>
+          </div>
+        )
+      })}
+    </div>
+  )
+
   const renderCompatNotice = (): ReactNode => {
     if (!remoteStatusSnap.ready) return null
     if (compatState.visibleHard.length > 0) {
@@ -1332,17 +1349,7 @@ export function MobileHome({
             <span data-mobile-nav="compat-dot" aria-hidden="true" />
             <span data-mobile-nav="compat-title">{t('compat.popover.hardTitle')}</span>
           </div>
-          <div data-mobile-nav="compat-list">
-            {items.map((item) => {
-              const copy = formatCompatWarningCopy(item, t)
-              return (
-                <div key={item.id} data-mobile-nav="compat-item" data-severity={item.severity}>
-                  <span data-mobile-nav="compat-item-title">{copy.title}</span>
-                  <span data-mobile-nav="compat-item-detail">{copy.detail}</span>
-                </div>
-              )
-            })}
-          </div>
+          {renderCompatList(items)}
           {canOpen ? (
             <div data-mobile-nav="compat-actions">
               <button type="button" data-mobile-nav="compat-action-primary" onClick={handleOpenPlugins}>
@@ -1358,9 +1365,6 @@ export function MobileHome({
     const canOpen = softItems.some((item) => item.canOpenPlugins)
     const pillLabel = formatCompatPillLabel('soft', softItems.length, t)
     const sessionStore = typeof window !== 'undefined' ? window.sessionStorage : undefined
-    const localStore = typeof window !== 'undefined' && window.localStorage !== undefined
-      ? window.localStorage
-      : (typeof localStorage !== 'undefined' ? localStorage : undefined)
     return (
       <div data-mobile-nav="compat-soft-wrap">
         <button
@@ -1377,17 +1381,7 @@ export function MobileHome({
         </button>
         {compatExpanded ? (
           <div data-mobile-nav="compat-card" data-severity="soft" role="status">
-            <div data-mobile-nav="compat-list">
-              {softItems.map((item) => {
-                const copy = formatCompatWarningCopy(item, t)
-                return (
-                  <div key={item.id} data-mobile-nav="compat-item" data-severity={item.severity}>
-                    <span data-mobile-nav="compat-item-title">{copy.title}</span>
-                    <span data-mobile-nav="compat-item-detail">{copy.detail}</span>
-                  </div>
-                )
-              })}
-            </div>
+            {renderCompatList(softItems)}
             <div data-mobile-nav="compat-actions">
               {canOpen ? (
                 <button type="button" data-mobile-nav="compat-action-primary" onClick={handleOpenPlugins}>
@@ -1409,7 +1403,7 @@ export function MobileHome({
                 type="button"
                 data-mobile-nav="compat-action-subtle"
                 onClick={() => {
-                  snoozeCompatWarnings7Days(softItems, Date.now(), localStore)
+                  snoozeCompatWarnings7Days(softItems, Date.now(), readLocalStorage())
                   setCompatExpanded(false)
                   setCompatSnoozeTick((n) => n + 1)
                 }}

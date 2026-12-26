@@ -1106,7 +1106,6 @@ test('matchPluginIdentity & compareBridges: multi-digest patch-drift and backend
   const d0301 = makeAdaptedDecl('0.30.1', { digest: '0000000000000301', surfaceDigest: SURF_30, backendDigest: BACK_30 })
   const d0310 = makeAdaptedDecl('0.31.0', { digest: '0000000000000310', surfaceDigest: SURF_30, backendDigest: BACK_31 })
 
-  // Cross-minor backend-identical (0.34.0 <-> 0.35.1) bridges with compatibility + olderSide.
   assert.deepEqual(matchPluginIdentity(d0340, d0351), { ok: true, compatibility: 'backend-identical' })
   const bridgedCrossMinor = compareBridges(
     [d0340],
@@ -1132,7 +1131,6 @@ test('matchPluginIdentity & compareBridges: multi-digest patch-drift and backend
     olderSide: 'local',
   }])
 
-  // Reverse direction reports olderSide: 'server'.
   const bridgedReverse = compareBridges(
     [d0351],
     {
@@ -1150,7 +1148,6 @@ test('matchPluginIdentity & compareBridges: multi-digest patch-drift and backend
   )
   assert.equal(bridgedReverse[0].olderSide, 'server')
 
-  // Consent wall still applies to compatible drift.
   const unconsented = compareBridges(
     [d0340],
     {
@@ -1169,7 +1166,6 @@ test('matchPluginIdentity & compareBridges: multi-digest patch-drift and backend
   assert.equal(unconsented[0].bridged, false)
   assert.equal(unconsented[0].reason, 'consent-off')
 
-  // Same major.minor patch-drift bridges even when backendDigest differs.
   assert.deepEqual(matchPluginIdentity(d0340, d0341DiffBack), { ok: true, compatibility: 'patch-drift' })
   const bridgedPatch = compareBridges(
     [d0340],
@@ -1195,20 +1191,16 @@ test('matchPluginIdentity & compareBridges: multi-digest patch-drift and backend
     olderSide: 'local',
   }])
 
-  // Wire-changing minor jumps MUST fail closed.
   assert.deepEqual(matchPluginIdentity(d0301, d0310), { ok: false, reason: 'version-mismatch' })
   assert.deepEqual(matchPluginIdentity(d0351, d0360), { ok: false, reason: 'version-mismatch' })
-  // Mismatched routeTableDigest fails closed even if backendDigest matches.
   assert.deepEqual(
     matchPluginIdentity(d0340, { ...d0351, routeTableDigest: ROUTE_B }),
     { ok: false, reason: 'version-mismatch' },
   )
-  // Missing surfaceDigest on one side when the other defines it fails closed.
   assert.deepEqual(
     matchPluginIdentity(d0340, { ...d0351, surfaceDigest: undefined }),
     { ok: false, reason: 'version-mismatch' },
   )
-  // Cooperative plugin (adapterCompat absent) strictly requires exact version + digest.
   const coopLocal = normalizeDeclaration({ ...DECL, version: '1.0.0' })
   const coopRemote = normalizeDeclaration({ ...DECL, version: '1.0.1' })
   assert.deepEqual(
@@ -1221,7 +1213,6 @@ test('matchPluginIdentity & compareBridges: multi-digest patch-drift and backend
     }),
     { ok: false, reason: 'version-mismatch' },
   )
-  // Older peer (missing adapterCompat) fails closed on drift, keeps exact match shape on exact version.
   assert.deepEqual(
     matchPluginIdentity(d0340, { version: '0.35.1', digest: d0351.digest }),
     { ok: false, reason: 'version-mismatch' },
