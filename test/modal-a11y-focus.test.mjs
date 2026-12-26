@@ -1395,6 +1395,223 @@ test('pwa/inject.js: #dsh-pwa-notif-hint stays non-modal and Escape dismisses wh
   assert.equal(win.__DSH_PWA__.pushFallback, null, 'successful resync clears pushFallback')
 })
 
+test('pwa/inject.js: non-standalone iOS push guidance card persists 7-day SNOOZE_KEY on close and Escape', () => {
+  const injectSrc = readFileSync(path.join(root, 'pwa', 'inject.js'), 'utf8')
+  const storage = new Map()
+  const SNOOZE_MS = 7 * 24 * 3600 * 1000
+
+  function mountIosSandbox({ readyState = 'complete', throwOnSetItem = false } = {}) {
+    const keyListeners = new Set()
+    let modalPresent = false
+
+    function makeEl(tag) {
+      const el = {
+        tagName: tag.toUpperCase(),
+        id: '',
+        innerHTML: '',
+        textContent: '',
+        children: [],
+        attributes: {},
+        parentNode: null,
+        isConnected: false,
+        _listeners: new Map(),
+        _buttons: new Map(),
+        setAttribute(k, v) { this.attributes[k] = String(v) },
+        getAttribute(k) { return this.attributes[k] ?? null },
+        appendChild(child) {
+          child.parentNode = this
+          child.isConnected = true
+          this.children.push(child)
+          return child
+        },
+        remove() {
+          if (this.parentNode) {
+            const i = this.parentNode.children.indexOf(this)
+            if (i !== -1) this.parentNode.children.splice(i, 1)
+            this.parentNode = null
+          }
+          this.isConnected = false
+        },
+        contains(node) {
+          if (node === this) return true
+          for (const btn of this._buttons.values()) {
+            if (btn === node) return true
+          }
+          return false
+        },
+        focus() { doc.activeElement = this },
+        addEventListener(type, fn) {
+          if (!this._listeners.has(type)) this._listeners.set(type, new Set())
+          this._listeners.get(type).add(fn)
+        },
+        querySelector(sel) {
+          const m = /\[data-act="([^"]+)"\]/.exec(sel)
+          if (!m) return null
+          if (!this._buttons.has(m[1])) {
+            const btn = makeEl('button')
+            btn.parentNode = this
+            btn.isConnected = true
+            this._buttons.set(m[1], btn)
+          }
+          return this._buttons.get(m[1])
+        },
+      }
+      return el
+    }
+
+    const head = makeEl('head')
+    head.isConnected = true
+    const body = makeEl('body')
+    body.isConnected = true
+    const pageBtn = makeEl('button')
+    body.appendChild(pageBtn)
+
+    const doc = {
+      head,
+      body,
+      documentElement: { lang: 'en', dataset: {}, getAttribute: () => null },
+      title: 'DSH',
+      readyState,
+      visibilityState: 'visible',
+      activeElement: pageBtn,
+      createElement: makeEl,
+      getElementById(id) {
+        return body.children.find((c) => c.id === id) || head.children.find((c) => c.id === id) || null
+      },
+      querySelector(selector) {
+        return modalPresent && selector === '[aria-modal="true"]' ? {} : null
+      },
+      addEventListener(type, fn) {
+        if (type === 'keydown') keyListeners.add(fn)
+      },
+      removeEventListener(type, fn) {
+        if (type === 'keydown') keyListeners.delete(fn)
+      },
+    }
+
+    const win = {
+      document: doc,
+      location: { protocol: 'https:', hostname: 'example.com', href: 'https://example.com/' },
+      navigator: {
+        userAgent: 'Mozilla/5.0 (iPad; CPU OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1',
+        language: 'en-US',
+        onLine: true,
+        standalone: false,
+      },
+      matchMedia: () => ({ matches: false }),
+      localStorage: {
+        getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+        setItem: (k, v) => {
+          if (throwOnSetItem) throw new Error('QuotaExceededError')
+          storage.set(k, String(v))
+        },
+        removeItem: (k) => storage.delete(k),
+      },
+      sessionStorage: {
+        getItem: () => null,
+        setItem: () => {},
+        removeItem: () => {},
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setTimeout,
+      clearTimeout,
+      fetch: () => Promise.resolve({ ok: true }),
+      console,
+      atob,
+      Uint8Array,
+      Date,
+    }
+    win.window = win
+    win.self = win
+
+    vm.runInNewContext(injectSrc, {
+      ...win,
+      window: win,
+      document: doc,
+      navigator: win.navigator,
+      localStorage: win.localStorage,
+      sessionStorage: win.sessionStorage,
+      location: win.location,
+    }, { filename: 'pwa/inject.js' })
+
+    return {
+      win,
+      doc,
+      pageBtn,
+      keyListeners,
+      setModalPresent: (v) => { modalPresent = v },
+    }
+  }
+
+  // 1. Initial load on large-screen non-standalone iOS auto-opens iosCard; clicking [data-act="off"]
+  //    removes the card, cleans up keydown listener, restores focus, and writes SNOOZE_KEY.
+  const first = mountIosSandbox()
+  const card1 = first.doc.getElementById('dsh-pwa-notif-hint')
+  assert.ok(card1, 'non-standalone large-screen iOS auto-opens push guidance card on initial load')
+  assert.equal(first.keyListeners.size, 1, 'iosCard registers Escape key listener')
+  const closeBtn1 = card1.querySelector('[data-act="off"]')
+  closeBtn1.focus()
+  assert.equal(first.doc.activeElement, closeBtn1)
+  for (const fn of [...(closeBtn1._listeners.get('click') || [])]) fn()
+  assert.equal(first.doc.getElementById('dsh-pwa-notif-hint'), null, 'clicking close removes #dsh-pwa-notif-hint')
+  assert.equal(first.keyListeners.size, 0, 'clicking close cleans up Escape listener')
+  assert.equal(first.doc.activeElement, first.pageBtn, 'clicking close restores focus to previous control')
+  assert.ok(Number(storage.get('dsh-pwa-notif-snooze')) > 0, 'clicking close writes dsh-pwa-notif-snooze')
+
+  // 2. Reloading within the 7-day snooze window does NOT auto-open iosCard,
+  //    while explicit askPush(true) still shows it.
+  const reloaded = mountIosSandbox()
+  assert.equal(reloaded.doc.getElementById('dsh-pwa-notif-hint'), null, 'snoozed reload does not auto-show iosCard')
+  assert.equal(reloaded.keyListeners.size, 0, 'no Escape listener when iosCard is suppressed by snooze')
+
+  reloaded.win.__DSH_PWA__.askPush(true)
+  const card2 = reloaded.doc.getElementById('dsh-pwa-notif-hint')
+  assert.ok(card2, 'explicit askPush(true) opens iosCard even while snoozed')
+  assert.equal(reloaded.keyListeners.size, 1)
+  const closeBtn2 = card2.querySelector('[data-act="off"]')
+  closeBtn2.focus()
+  storage.delete('dsh-pwa-notif-snooze')
+
+  // Escape yields when a modal dialog is open and must not dismiss or write SNOOZE_KEY.
+  let escPrevented = false
+  reloaded.setModalPresent(true)
+  for (const fn of [...reloaded.keyListeners]) {
+    fn({ key: 'Escape', preventDefault: () => { escPrevented = true } })
+  }
+  assert.ok(reloaded.doc.getElementById('dsh-pwa-notif-hint'), 'modal present: Escape leaves iosCard open')
+  assert.equal(escPrevented, false, 'modal present: Escape is not prevented by iosCard')
+  assert.equal(storage.has('dsh-pwa-notif-snooze'), false, 'modal present: Escape does not write SNOOZE_KEY')
+  reloaded.setModalPresent(false)
+
+  // Pressing Escape without a modal dismisses iosCard, cleans up listener, restores focus, and writes SNOOZE_KEY.
+  for (const fn of [...reloaded.keyListeners]) {
+    fn({ key: 'Escape', preventDefault: () => { escPrevented = true } })
+  }
+  assert.equal(escPrevented, true, 'Escape handles iosCard dismissal')
+  assert.equal(reloaded.doc.getElementById('dsh-pwa-notif-hint'), null, 'Escape removes iosCard')
+  assert.equal(reloaded.keyListeners.size, 0, 'Escape cleans up listener for iosCard')
+  assert.equal(reloaded.doc.activeElement, reloaded.pageBtn, 'Escape restores focus for iosCard')
+  assert.ok(Number(storage.get('dsh-pwa-notif-snooze')) > 0, 'Escape writes dsh-pwa-notif-snooze for iosCard')
+
+  // 3. After >7 days, reloading auto-opens iosCard again.
+  storage.set('dsh-pwa-notif-snooze', String(Date.now() - SNOOZE_MS - 1000))
+  const expired = mountIosSandbox()
+  assert.ok(expired.doc.getElementById('dsh-pwa-notif-hint'), 'reload after 7-day snooze expires auto-shows iosCard')
+
+  // 4. Storage write errors (e.g. private browsing) must not block dismissing iosCard or restoring focus.
+  storage.delete('dsh-pwa-notif-snooze')
+  const restricted = mountIosSandbox({ throwOnSetItem: true })
+  const card4 = restricted.doc.getElementById('dsh-pwa-notif-hint')
+  assert.ok(card4)
+  const closeBtn4 = card4.querySelector('[data-act="off"]')
+  closeBtn4.focus()
+  for (const fn of [...(closeBtn4._listeners.get('click') || [])]) fn()
+  assert.equal(restricted.doc.getElementById('dsh-pwa-notif-hint'), null, 'storage error still removes iosCard')
+  assert.equal(restricted.keyListeners.size, 0, 'storage error still cleans up listener')
+  assert.equal(restricted.doc.activeElement, restricted.pageBtn, 'storage error still restores focus')
+})
+
 test('MF-01A: single info layer unwinds with one delayed history.back and preserves the session layer', (t) => {
   const h = createMobileInfoHarness(t)
   let sessionClosed = 0
