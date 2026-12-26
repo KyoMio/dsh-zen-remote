@@ -457,6 +457,8 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [reconnectBusy, setReconnectBusy] = useState(false)
   const [reconnectFailed, setReconnectFailed] = useState(false)
   const reconnectSeqRef = useRef(0)
+  const deviceTokenConfiguredRef = useRef(form.deviceToken.configured)
+  deviceTokenConfiguredRef.current = form.deviceToken.configured
   const [entryBusy, setEntryBusy] = useState<string | null>(null)
   const [entryActionFailed, setEntryActionFailed] = useState(false)
   const pairCodeRef = useRef<HTMLInputElement | null>(null)
@@ -677,6 +679,12 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     setHostedTicketFailed(false)
   }, [clientRole, peerRole, peerView?.networkId, hostedGateway?.networkId, hostedGateway?.routeId, effectiveHostedReadyUrl])
 
+  useEffect(() => () => {
+    hostedTicketSeqRef.current += 1
+    reconnectSeqRef.current += 1
+    unpairSeqRef.current += 1
+  }, [])
+
   useEffect(() => {
     reconnectSeqRef.current += 1
     unpairSeqRef.current += 1
@@ -687,9 +695,16 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   }, [clientRole])
 
   useEffect(() => {
-    unpairSeqRef.current += 1
-    setUnpairBusy(false)
-    if (!form.deviceToken.configured) setUnpairFailed(false)
+    reconnectSeqRef.current += 1
+    setReconnectBusy(false)
+    setReconnectFailed(false)
+    if (form.deviceToken.configured) {
+      unpairSeqRef.current += 1
+      setUnpairBusy(false)
+      setUnpairFailed(false)
+    } else {
+      setUnpairFailed(false)
+    }
   }, [form.deviceToken.configured])
 
   const peerSummary = peerView !== undefined
@@ -1192,14 +1207,19 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
       const landed = await config.clearDeviceToken()
       if (seq !== unpairSeqRef.current) return
       if (landed) {
+        reconnectSeqRef.current += 1
+        setReconnectBusy(false)
+        setReconnectFailed(false)
         setUnpairDone(true)
         loadClientStatus()
-      } else {
+      } else if (deviceTokenConfiguredRef.current) {
         setUnpairFailed(true)
       }
     } catch {
       if (seq !== unpairSeqRef.current) return
-      setUnpairFailed(true)
+      if (deviceTokenConfiguredRef.current) {
+        setUnpairFailed(true)
+      }
     } finally {
       if (seq === unpairSeqRef.current) {
         setUnpairBusy(false)
@@ -2543,8 +2563,11 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               disabled={clientLoad.state === 'loading'}
               onClick={() => {
                 reconnectSeqRef.current += 1
+                unpairSeqRef.current += 1
                 setReconnectBusy(false)
                 setReconnectFailed(false)
+                setUnpairBusy(false)
+                setUnpairFailed(false)
                 runClientStatus()
               }}
             >

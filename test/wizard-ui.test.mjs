@@ -8928,6 +8928,7 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
   let m3Role = 'client'
   let m3HasToken = true
   let m3ClientState = 'offline'
+  let m3ClientStatusCalls = 0
   let m3ReconnectDeferred = null
   let m3UnpairDeferred = null
   const m3Listeners = new Set()
@@ -8961,6 +8962,7 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
     fetch: async (url) => {
       const target = String(url)
       if (target.endsWith('/client/status')) {
+        m3ClientStatusCalls += 1
         return new Response(JSON.stringify({ state: m3ClientState, serverUrl: 'https://host.example.test', servers: [] }), { status: 200 })
       }
       if (target.endsWith('/client/reconnect')) {
@@ -9025,6 +9027,56 @@ test('M1–M3 async race guards: stale responses never pollute reopened modals, 
   staleUnpair.resolve(false)
   await hM3Client.settle()
   assert.equal(m3ActionFails().length, 0, 'stale unpair false after token cleared must not leave settings.actionFail')
+
+  // M3-2 path 1: runUnpair pending -> manual refresh shows connected -> old runUnpair resolves false -> no settings.actionFail
+  m3HasToken = true
+  m3ClientState = 'offline'
+  emitM3Scope()
+  m3RefreshBtn().props.onClick()
+  await hM3Client.settle()
+  m3UnpairBtn().props.onClick()
+  await hM3Client.settle()
+  const staleUnpairAfterRefresh = m3UnpairDeferred
+  m3ClientState = 'online'
+  m3RefreshBtn().props.onClick()
+  await hM3Client.settle()
+  staleUnpairAfterRefresh.resolve(false)
+  await hM3Client.settle()
+  assert.equal(m3ActionFails().length, 0, 'stale unpair false after manual refresh must not show settings.actionFail')
+
+  // M3-1 + M3-2 path 2: runReconnect pending -> normal runUnpair publishes configured:false snapshot BEFORE resolving true -> unpairDone + loadClientStatus() run, and late reconnect 409 is ignored
+  m3HasToken = true
+  m3ClientState = 'offline'
+  emitM3Scope()
+  m3RefreshBtn().props.onClick()
+  await hM3Client.settle()
+  assert.ok(hM3Client.textOf(hM3Client.getTree()).includes('settings.client.statusUnreachable'), 'precondition: offline client displays unreachable status')
+  m3ReconnectBtn().props.onClick()
+  await hM3Client.settle()
+  const staleReconnectBeforeUnpair = m3ReconnectDeferred
+
+  m3UnpairBtn().props.onClick()
+  await hM3Client.settle()
+  const realUnpairDeferred = m3UnpairDeferred
+  // Host config controller publishes configured:false snapshot BEFORE clearDeviceToken() resolves true
+  m3HasToken = false
+  m3ClientState = 'unpaired'
+  emitM3Scope()
+  await hM3Client.settle()
+  const statusCallsBeforeResolve = m3ClientStatusCalls
+  // Now resolve clearDeviceToken() -> true
+  realUnpairDeferred.resolve(true)
+  await hM3Client.settle()
+  assert.ok(m3ClientStatusCalls > statusCallsBeforeResolve, 'runUnpair must actively call loadClientStatus() after clearDeviceToken() resolves true')
+  assert.equal(hM3Client.textOf(hM3Client.getTree()).includes('settings.client.tokenSet'), false, 'token badge must disappear after unpair')
+  assert.equal(hM3Client.textOf(hM3Client.getTree()).includes('settings.client.unpairDone'), true, 'unpairDone must remain visible when configured:false snapshot precedes clearDeviceToken() true')
+  assert.equal(hM3Client.textOf(hM3Client.getTree()).includes('settings.client.statusUnpaired'), true, 'loadClientStatus() must run after unpair to transition status from unreachable to unpaired')
+  assert.equal(hM3Client.textOf(hM3Client.getTree()).includes('settings.client.statusUnreachable'), false, 'page must not remain stuck on unreachable after normal unpair')
+  // Late reconnect 409 arriving after unpair + token clear must be ignored
+  staleReconnectBeforeUnpair.resolve(new Response(JSON.stringify({ ok: false }), { status: 409 }))
+  await hM3Client.settle()
+  assert.equal(m3ActionFails().length, 0, 'late reconnect 409 after unpair/token clear must not show settings.actionFail')
+  assert.equal(hM3Client.textOf(hM3Client.getTree()).includes('settings.client.unpairDone'), true, 'unpairDone must still be visible after stale reconnect 409 is ignored')
   hM3Client.dispose()
 
   // --- M3d: SettingsSection hosted ticket pending in peer -> switch to host with identical network/route/readyUrl -> old 500 ignored ---
