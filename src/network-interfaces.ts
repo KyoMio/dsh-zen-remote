@@ -19,6 +19,19 @@ export interface NetworkInterfaceEntryLike {
 
 export type NetworkInterfacesDict = Record<string, ReadonlyArray<NetworkInterfaceEntryLike> | undefined>
 
+export const EXCLUDED_VIRTUAL_INTERFACE_RE =
+  /^(?:docker\d*|br-[0-9a-f]{6,}$|veth(?!ernet\b)|cni\d*|flannel|virbr\d*|cali|awdl\d*|llw\d*|anpi\d*|vEthernet\s*\(\s*(?:Default Switch|WSL(?:\b|Core\b)|DockerNAT\b|nat\b|HNS\b|Internal\b|Private\b)|WSL|Loopback)/iu
+
+/**
+ * 统一虚拟网卡排除判定：过滤容器桥（如 `docker*`、`br-<hex>`、`veth*`、`cni*`）、
+ * 内部虚拟交换机（如 Hyper-V `vEthernet (Default Switch)`、`vEthernet (WSL)`、
+ * `vEthernet (DockerNAT)`）与 macOS 本地虚拟接口，同时保留物理网卡、正常 LAN 桥
+ * （如 `br-lan`、`vEthernet (External)`）及 Tailscale / utun / WireGuard / ZeroTier 等 overlay VPN 接口。
+ */
+export function isExcludedVirtualInterface(name: string): boolean {
+  return EXCLUDED_VIRTUAL_INTERFACE_RE.test(name)
+}
+
 export function safeNetworkInterfaces(): NetworkInterfacesMap | null
 export function safeNetworkInterfaces(reader: (() => NetworkInterfacesDict) | undefined): NetworkInterfacesDict | null
 export function safeNetworkInterfaces(
