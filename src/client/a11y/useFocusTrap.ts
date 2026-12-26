@@ -198,13 +198,18 @@ export function useFocusTrap(
     }
 
     return () => {
-      if (typeof document.removeEventListener === 'function') {
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
         document.removeEventListener('keydown', onKeyDown)
       }
       const wasTopmost = isTopmostTrap(entry)
       removeTrap(entry)
       if (!wasTopmost || !restoreFocus) return
-      if (previousFocus !== null && previousFocus.isConnected !== false && !isHiddenOrInert(previousFocus, document.body)) {
+      if (
+        previousFocus !== null
+        && previousFocus.isConnected !== false
+        && typeof document !== 'undefined'
+        && !isHiddenOrInert(previousFocus, document.body)
+      ) {
         safeFocus(previousFocus)
         return
       }

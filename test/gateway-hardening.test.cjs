@@ -36,6 +36,7 @@ const os = require('node:os')
 const path = require('node:path')
 const { spawn, spawnSync } = require('node:child_process')
 const { GATEWAY, REMOTE_HEADERS, startMockAuthTarget, startGateway, startGatewayAt, request, stopAll, pairDevice, pairDesktop } = require('./util.cjs')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
 // The current gateway/target pair; tests run sequentially in this file, so
 // each test's boot overwrites them freely (module scope mirrors relay-e2e's
@@ -450,9 +451,10 @@ test('orphan guard: a gateway whose parent died exits within a few seconds', { t
     'if (c.pid) process.stdout.write("[spawner] child_pid=" + c.pid + "\\n");' +
     'c.stdout.on("data", (d) => process.stdout.write(d)); c.stderr.on("data", (d) => process.stderr.write(d));' +
     'c.on("exit", () => process.exit(0))'
+  const cleanup = createCleanupStack(t)
   const dummyTarget = net.createServer(() => {})
   await new Promise((resolve) => dummyTarget.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => dummyTarget.close(resolve)))
+  cleanup.add(() => new Promise((resolve) => dummyTarget.close(resolve)))
   const parent = spawn(process.execPath, ['-e', SPAWNER], {
     env: {
       ...process.env,
@@ -484,7 +486,7 @@ test('orphan guard: a gateway whose parent died exits within a few seconds', { t
     grandchildCleaned = true
     try { process.kill(grandchildPid, 'SIGKILL') } catch (e) {}
   }
-  t.after(() => { killParent(); cleanupGrandchild() })
+  cleanup.add(() => { killParent(); cleanupGrandchild() })
   parent.stdout.on('data', (d) => { out += d; parser.feed(d); syncParsed() })
   parent.stderr.on('data', (d) => { out += d })
   parent.stdout.on('end', () => { parser.end(); syncParsed() })
