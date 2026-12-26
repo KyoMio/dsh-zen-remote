@@ -15,6 +15,7 @@ const tls = require('node:tls')
 const { pathToFileURL } = require('node:url')
 const vm = require('node:vm')
 const { request, startGateway } = require('./util.cjs')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 const { waitFor } = require('./helpers/wait.cjs')
 
 const DIRECT_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'hosted-pwa', 'direct-bridge.js')).href
@@ -309,11 +310,26 @@ function filterSrflxCandidates(candidates) {
   return candidates.filter((c) => typeof c?.candidate === 'string' && /\btyp\s+srflx\b/i.test(c.candidate))
 }
 
-test('HostedDirectBridge: real node-datachannel pure srflx E2E over local RFC 5389 STUN (HTTP GET 200 + WS echo)', async () => {
+function extractSrflxEndpoints(sdp, candidates) {
+  const endpoints = new Set()
+  const lines = [
+    ...sdp.split(/\r?\n/).filter((line) => /^a=candidate:/i.test(line)),
+    ...candidates.map((c) => c?.candidate ?? ''),
+  ]
+  for (const line of lines) {
+    const match = /\bUDP\s+\d+\s+(\S+)\s+(\d+)\s+typ\s+srflx\b/i.exec(line)
+    if (match) endpoints.add(`${match[1]}:${match[2]}`)
+  }
+  return endpoints
+}
+
+test('HostedDirectBridge: real node-datachannel pure srflx E2E over local RFC 5389 STUN (HTTP GET 200 + WS echo)', async (t) => {
+  const cleanup = createCleanupStack(t)
   const { HostedDirectBridge } = await import(DIRECT_URL)
   const ndc = await import('node-datachannel')
 
   const seenUpstream = []
+  const upgradedSockets = new Set()
   const upstream = http.createServer((req, res) => {
     const chunks = []
     req.on('data', (c) => chunks.push(c))
@@ -324,6 +340,8 @@ test('HostedDirectBridge: real node-datachannel pure srflx E2E over local RFC 53
     })
   })
   upstream.on('upgrade', (req, socket) => {
+    upgradedSockets.add(socket)
+    socket.once('close', () => upgradedSockets.delete(socket))
     socket.on('error', () => {})
     seenUpstream.push({ upgrade: true, url: req.url, headers: req.headers })
     const accept = crypto.createHash('sha1').update(String(req.headers['sec-websocket-key']) + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
@@ -345,17 +363,32 @@ test('HostedDirectBridge: real node-datachannel pure srflx E2E over local RFC 53
     })
   })
   await new Promise((r) => upstream.listen(0, '127.0.0.1', r))
+  cleanup.add(() => {
+    const closePromise = new Promise((resolve) => upstream.close(() => resolve()))
+    for (const socket of upgradedSockets) socket.destroy()
+    upstream.closeAllConnections?.()
+    return closePromise
+  })
   const upstreamPort = upstream.address().port
 
   const stun = await startLocalRfc5389StunServer()
+  cleanup.add(() => stun.close())
+
+  cleanup.add(() => {
+    try { (ndc.cleanup || ndc.default?.cleanup)?.() } catch {}
+  })
   const bridge = new HostedDirectBridge({
     getTargetPort: () => upstreamPort,
     getIceServers: () => [{ urls: stun.stunUrl }],
     gatherTimeoutMs: 2500,
   })
+  cleanup.add(() => bridge.close())
   assert.equal(await bridge.isAvailable(), true)
 
   const clientPc = new ndc.PeerConnection('mobile-srflx-test', { iceServers: [stun.stunUrl] })
+  cleanup.add(() => {
+    try { if (clientPc.state?.() !== 'closed') clientPc.close() } catch {}
+  })
   const clientCands = []
   let offerSdp = null
   const dcMessages = []
@@ -375,6 +408,9 @@ test('HostedDirectBridge: real node-datachannel pure srflx E2E over local RFC 53
   clientPc.onLocalDescription((sdp) => { offerSdp = sdp })
 
   const dc = clientPc.createDataChannel('dsh-direct')
+  cleanup.add(() => {
+    try { dc.close() } catch {}
+  })
   const dcOpenPromise = new Promise((r) => dc.onOpen(r))
   dc.onMessage((raw) => {
     const msg = JSON.parse(String(raw))
@@ -387,85 +423,99 @@ test('HostedDirectBridge: real node-datachannel pure srflx E2E over local RFC 53
     }
   })
 
-  try {
-    await waitFor(
-      () => Boolean(
-        offerSdp &&
-        (filterSrflxCandidates(clientCands).length > 0 ||
-          countSrflxCandidatesInSdp(offerSdp) > 0),
-      ),
-      { timeoutMs: 5000, intervalMs: 20, label: 'client offer and srflx candidate' },
-    )
-    assert.ok(offerSdp)
+  await waitFor(
+    () => Boolean(
+      offerSdp &&
+      (filterSrflxCandidates(clientCands).length > 0 ||
+        countSrflxCandidatesInSdp(offerSdp) > 0),
+    ),
+    { timeoutMs: 5000, intervalMs: 20, label: 'client offer and srflx candidate' },
+  )
+  assert.ok(offerSdp)
 
-    const srflxOfferSdp = stripHostCandidatesFromSdp(offerSdp)
-    const clientSrflxCands = filterSrflxCandidates(clientCands)
-    const clientSrflxTotal = countSrflxCandidatesInSdp(srflxOfferSdp) + clientSrflxCands.length
-    assert.ok(clientSrflxTotal >= 1, `expected client typ srflx candidate, got ${clientSrflxTotal}`)
-    assert.equal(/^a=candidate:.*\btyp\s+host\b/im.test(srflxOfferSdp), false, 'offerSdp must strip all typ host candidates')
+  const srflxOfferSdp = stripHostCandidatesFromSdp(offerSdp)
+  const clientSrflxCands = filterSrflxCandidates(clientCands)
+  const clientSrflxEndpoints = extractSrflxEndpoints(srflxOfferSdp, clientSrflxCands)
+  const clientSrflxTotal = countSrflxCandidatesInSdp(srflxOfferSdp) + clientSrflxCands.length
+  assert.ok(clientSrflxCands.length >= 1, 'expected client to trickle at least one typ srflx candidate')
+  assert.ok(clientSrflxTotal >= 1, `expected client typ srflx candidate, got ${clientSrflxTotal}`)
+  assert.equal(/^a=candidate:.*\btyp\s+host\b/im.test(srflxOfferSdp), false, 'offerSdp must strip all typ host candidates')
 
-    const signalRes = await bridge.handleSignal({
-      deviceId: 'dev-direct-srflx-1',
-      offerSdp: srflxOfferSdp,
-      candidates: clientSrflxCands,
-      authCookie: 'dsh-auth-srflx=signed-cookie-value',
-    })
-    assert.equal(signalRes.ok, true)
-    assert.ok(signalRes.answerSdp)
-    assert.ok(Array.isArray(signalRes.candidates))
+  const signalRes = await bridge.handleSignal({
+    deviceId: 'dev-direct-srflx-1',
+    offerSdp: srflxOfferSdp,
+    candidates: clientSrflxCands,
+    authCookie: 'dsh-auth-srflx=signed-cookie-value',
+  })
+  assert.equal(signalRes.ok, true)
+  assert.ok(signalRes.answerSdp)
+  assert.ok(Array.isArray(signalRes.candidates))
 
-    const srflxAnswerSdp = stripHostCandidatesFromSdp(signalRes.answerSdp)
-    const serverSrflxCands = filterSrflxCandidates(signalRes.candidates)
-    const serverSrflxTotal = countSrflxCandidatesInSdp(srflxAnswerSdp) + serverSrflxCands.length
-    assert.ok(serverSrflxTotal >= 1, `expected desktop typ srflx candidate, got ${serverSrflxTotal}`)
-    assert.equal(/^a=candidate:.*\btyp\s+host\b/im.test(srflxAnswerSdp), false, 'answerSdp must strip all typ host candidates')
+  const srflxAnswerSdp = stripHostCandidatesFromSdp(signalRes.answerSdp)
+  const serverSrflxCands = filterSrflxCandidates(signalRes.candidates)
+  const serverSrflxEndpoints = extractSrflxEndpoints(srflxAnswerSdp, serverSrflxCands)
+  const serverSrflxTotal = countSrflxCandidatesInSdp(srflxAnswerSdp) + serverSrflxCands.length
+  assert.ok(serverSrflxCands.length >= 1, 'expected desktop to return at least one trickled typ srflx candidate')
+  assert.ok(serverSrflxTotal >= 1, `expected desktop typ srflx candidate, got ${serverSrflxTotal}`)
+  assert.equal(/^a=candidate:.*\btyp\s+host\b/im.test(srflxAnswerSdp), false, 'answerSdp must strip all typ host candidates')
 
-    const stunStats = stun.getStats()
-    assert.ok(stunStats.binaryStunReplied >= 2, `expected binaryStunReplied >= 2, got ${stunStats.binaryStunReplied}`)
-    assert.equal(stunStats.replySendErrors, 0)
-    assert.ok(bridge.stats().candidatesByType.srflx >= 1, `expected bridge srflx candidate count >= 1, got ${JSON.stringify(bridge.stats().candidatesByType)}`)
+  const stunStats = stun.getStats()
+  assert.ok(stunStats.binaryStunReplied >= 2, `expected binaryStunReplied >= 2, got ${stunStats.binaryStunReplied}`)
+  assert.equal(stunStats.replySendErrors, 0)
+  assert.ok(bridge.stats().candidatesByType.srflx >= 1, `expected bridge srflx candidate count >= 1, got ${JSON.stringify(bridge.stats().candidatesByType)}`)
+  assert.equal(bridge.stats().remoteCandidateErrors, 0)
 
-    clientPc.setRemoteDescription(srflxAnswerSdp, signalRes.answerType || 'answer')
-    for (const c of serverSrflxCands) clientPc.addRemoteCandidate(c.candidate, c.mid || '0')
+  clientPc.setRemoteDescription(srflxAnswerSdp, signalRes.answerType || 'answer')
+  for (const c of serverSrflxCands) clientPc.addRemoteCandidate(c.candidate, c.mid || '0')
 
-    let dcOpenTimer = null
-    await Promise.race([
-      dcOpenPromise,
-      new Promise((_, reject) => {
-        dcOpenTimer = setTimeout(() => reject(new Error('pure srflx datachannel open timeout')), 5000)
-      }),
-    ]).finally(() => clearTimeout(dcOpenTimer))
+  let dcOpenTimer = null
+  await Promise.race([
+    dcOpenPromise,
+    new Promise((_, reject) => {
+      dcOpenTimer = setTimeout(() => reject(new Error('pure srflx datachannel open timeout')), 5000)
+    }),
+  ]).finally(() => clearTimeout(dcOpenTimer))
 
-    // 1. HTTP GET 200 over pure srflx DataChannel.
-    dc.sendMessage(JSON.stringify({ t: 'req', id: 'srflx-r1', method: 'GET', path: '/api/srflx-ping' }))
-    const r1Head = await waitMsg((m) => m.t === 'res' && m.id === 'srflx-r1')
-    assert.equal(r1Head.status, 200)
-    const r1Chunk = await waitMsg((m) => m.t === 'resChunk' && m.id === 'srflx-r1')
-    await waitMsg((m) => m.t === 'resEnd' && m.id === 'srflx-r1')
-    const r1Json = JSON.parse(Buffer.from(r1Chunk.dataB64, 'base64').toString('utf8'))
-    assert.equal(r1Json.ok, true)
-    assert.equal(r1Json.echo, '/api/srflx-ping')
-    assert.equal(r1Json.via, 'gateway')
-    const pingHit = seenUpstream.find((h) => h.url === '/api/srflx-ping')
-    assert.equal(pingHit?.headers.cookie, 'dsh-auth-srflx=signed-cookie-value')
-    assert.ok(bridge.stats().directRequests >= 1)
+  assert.equal(bridge.stats().remoteCandidateErrors, 0)
+  const selectedPair = clientPc.getSelectedCandidatePair()
+  assert.ok(selectedPair, 'expected selected candidate pair after DataChannel open')
+  assert.equal(selectedPair.local?.type, 'srflx', `expected local selected candidate type srflx, got ${JSON.stringify(selectedPair)}`)
+  assert.ok(
+    selectedPair.remote?.type === 'srflx' || selectedPair.remote?.type === 'prflx',
+    `expected remote selected candidate type srflx or prflx (never host), got ${JSON.stringify(selectedPair)}`,
+  )
+  const localEndpoint = `${selectedPair.local?.address}:${selectedPair.local?.port}`
+  const remoteEndpoint = `${selectedPair.remote?.address}:${selectedPair.remote?.port}`
+  assert.ok(
+    clientSrflxEndpoints.has(localEndpoint),
+    `expected local selected endpoint ${localEndpoint} in ${JSON.stringify([...clientSrflxEndpoints])}`,
+  )
+  assert.ok(
+    serverSrflxEndpoints.has(remoteEndpoint),
+    `expected remote selected endpoint ${remoteEndpoint} in ${JSON.stringify([...serverSrflxEndpoints])}`,
+  )
 
-    // 2. WebSocket frame echo over pure srflx DataChannel.
-    dc.sendMessage(JSON.stringify({ t: 'wsOpen', id: 'srflx-ws1', path: '/ws/srflx' }))
-    await waitMsg((m) => m.t === 'wsOpenAck' && m.id === 'srflx-ws1')
-    dc.sendMessage(JSON.stringify({ t: 'wsFrame', id: 'srflx-ws1', dataB64: Buffer.from('srflx-ping').toString('base64'), binary: false }))
-    const wsReply = await waitMsg((m) => m.t === 'wsFrame' && m.id === 'srflx-ws1')
-    assert.equal(Buffer.from(wsReply.dataB64, 'base64').toString('utf8'), 'ws-echo:srflx-ping')
-    dc.sendMessage(JSON.stringify({ t: 'wsClose', id: 'srflx-ws1' }))
-  } finally {
-    try { dc.close() } catch {}
-    try { clientPc.close() } catch {}
-    bridge.close()
-    await stun.close()
-    upstream.closeAllConnections?.()
-    upstream.close()
-    try { (ndc.cleanup || ndc.default?.cleanup)?.() } catch {}
-  }
+  // 1. HTTP GET 200 over pure srflx DataChannel.
+  dc.sendMessage(JSON.stringify({ t: 'req', id: 'srflx-r1', method: 'GET', path: '/api/srflx-ping' }))
+  const r1Head = await waitMsg((m) => m.t === 'res' && m.id === 'srflx-r1')
+  assert.equal(r1Head.status, 200)
+  const r1Chunk = await waitMsg((m) => m.t === 'resChunk' && m.id === 'srflx-r1')
+  await waitMsg((m) => m.t === 'resEnd' && m.id === 'srflx-r1')
+  const r1Json = JSON.parse(Buffer.from(r1Chunk.dataB64, 'base64').toString('utf8'))
+  assert.equal(r1Json.ok, true)
+  assert.equal(r1Json.echo, '/api/srflx-ping')
+  assert.equal(r1Json.via, 'gateway')
+  const pingHit = seenUpstream.find((h) => h.url === '/api/srflx-ping')
+  assert.equal(pingHit?.headers.cookie, 'dsh-auth-srflx=signed-cookie-value')
+  assert.ok(bridge.stats().directRequests >= 1)
+
+  // 2. WebSocket frame echo over pure srflx DataChannel.
+  dc.sendMessage(JSON.stringify({ t: 'wsOpen', id: 'srflx-ws1', path: '/ws/srflx' }))
+  await waitMsg((m) => m.t === 'wsOpenAck' && m.id === 'srflx-ws1')
+  dc.sendMessage(JSON.stringify({ t: 'wsFrame', id: 'srflx-ws1', dataB64: Buffer.from('srflx-ping').toString('base64'), binary: false }))
+  const wsReply = await waitMsg((m) => m.t === 'wsFrame' && m.id === 'srflx-ws1')
+  assert.equal(Buffer.from(wsReply.dataB64, 'base64').toString('utf8'), 'ws-echo:srflx-ping')
+  dc.sendMessage(JSON.stringify({ t: 'wsClose', id: 'srflx-ws1' }))
 })
 
 test('HostedDirectBridge: sanitizeDirectPath & isHostedForbiddenPath block CRLF, spaces, encoded admin paths, and double slashes', async () => {

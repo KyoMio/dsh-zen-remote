@@ -911,6 +911,18 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       sdp.split(/\r?\n/).filter((line) => /^a=candidate:/i.test(line) && /\btyp\s+srflx\b/i.test(line)).length;
     const filterSrflxCandidates = (candidates) =>
       candidates.filter((c) => typeof c?.candidate === 'string' && /\btyp\s+srflx\b/i.test(c.candidate));
+    const extractSrflxEndpoints = (sdp, candidates) => {
+      const endpoints = new Set();
+      const lines = [
+        ...sdp.split(/\r?\n/).filter((line) => /^a=candidate:/i.test(line)),
+        ...candidates.map((c) => c?.candidate ?? ''),
+      ];
+      for (const line of lines) {
+        const match = /\bUDP\s+\d+\s+(\S+)\s+(\d+)\s+typ\s+srflx\b/i.exec(line);
+        if (match) endpoints.add(`${match[1]}:${match[2]}`);
+      }
+      return endpoints;
+    };
 
     const hostedSecret = crypto.randomBytes(24).toString('hex');
     const relaySecret = crypto.randomBytes(24).toString('hex');
@@ -974,13 +986,14 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       defaultMaxPeers: 8,
       relayRateKbps: 10240,
       publicUrl: 'https://zr.local',
+      publicStunHost: '127.0.0.1',
     });
     cleanup.add(() => gw.close());
 
-    const stunUrl = `stun:127.0.0.1:${gw.udpPorts.primaryPort}`;
+    const expectedStunUrl = `stun:127.0.0.1:${gw.udpPorts.primaryPort}`;
     directBridge = new HostedDirectBridge({
       getTargetPort: () => upstreamPort,
-      getIceServers: () => [{ urls: stunUrl }],
+      getStunServers: () => manager?.assignment?.stunServers ?? [],
       gatherTimeoutMs: 2500,
     });
     assert.equal(await directBridge.isAvailable(), true);
@@ -1090,9 +1103,18 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       assert.equal(iceRes.status, 200, iceRes.text);
       assert.equal(iceRes.json?.ok, true);
       assert.ok(Array.isArray(iceRes.json?.iceServers));
+      assert.ok(Array.isArray(iceRes.json?.stunServers));
+      assert.ok(
+        iceRes.json.stunServers.includes(expectedStunUrl),
+        `expected /pwa/direct/ice stunServers to include ${expectedStunUrl}, got ${JSON.stringify(iceRes.json.stunServers)}`,
+      );
+      assert.ok(
+        manager?.assignment?.stunServers?.includes(expectedStunUrl),
+        `expected manager.assignment.stunServers to include ${expectedStunUrl}, got ${JSON.stringify(manager?.assignment?.stunServers)}`,
+      );
 
-      // 2. Create real node-datachannel PeerConnection + DataChannel pointing to gateway UdpStunService
-      clientPc = new ndc.PeerConnection('e2e-mobile-srflx', { iceServers: [stunUrl] });
+      // 2. Create real node-datachannel PeerConnection + DataChannel using gateway-delivered stunServers
+      clientPc = new ndc.PeerConnection('e2e-mobile-srflx', { iceServers: iceRes.json.stunServers });
       const clientCands = [];
       let offerSdp = '';
       clientPc.onLocalCandidate((cand, mid) => clientCands.push({ candidate: cand, sdpMid: mid }));
@@ -1124,6 +1146,8 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
 
       const srflxOfferSdp = stripHostCandidatesFromSdp(offerSdp);
       const clientSrflxCands = filterSrflxCandidates(clientCands);
+      const clientSrflxEndpoints = extractSrflxEndpoints(srflxOfferSdp, clientSrflxCands);
+      assert.ok(clientSrflxCands.length >= 1, 'expected client to trickle at least one typ srflx candidate');
       assert.ok(
         countSrflxCandidatesInSdp(srflxOfferSdp) + clientSrflxCands.length >= 1,
         'expected client to gather at least one typ srflx candidate from gateway UdpStunService',
@@ -1141,6 +1165,8 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
 
       const srflxAnswerSdp = stripHostCandidatesFromSdp(sigRes.json.answerSdp);
       const serverSrflxCands = filterSrflxCandidates(sigRes.json.candidates ?? []);
+      const serverSrflxEndpoints = extractSrflxEndpoints(srflxAnswerSdp, serverSrflxCands);
+      assert.ok(serverSrflxCands.length >= 1, 'expected desktop HostedDirectBridge to return at least one trickled typ srflx candidate');
       assert.ok(
         countSrflxCandidatesInSdp(srflxAnswerSdp) + serverSrflxCands.length >= 1,
         'expected desktop HostedDirectBridge to return at least one typ srflx candidate',
@@ -1152,16 +1178,36 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
       assert.equal(stunStats.replySendErrors, 0);
       assert.equal(stunStats.drops.invalidBinaryStun, 0);
       assert.ok(directBridge.stats().candidatesByType.srflx >= 1);
+      assert.equal(directBridge.stats().remoteCandidateErrors, 0);
 
       clientPc.setRemoteDescription(srflxAnswerSdp, sigRes.json.answerType || 'answer');
       for (const c of serverSrflxCands) {
-        try { clientPc.addRemoteCandidate(c.candidate, c.mid || '0'); } catch {}
+        clientPc.addRemoteCandidate(c.candidate, c.mid || '0');
       }
       let dcOpenWatchdog = null;
       await Promise.race([
         dcOpen,
         new Promise((_, reject) => { dcOpenWatchdog = setTimeout(() => reject(new Error('srflx dc open timeout')), 5000); }),
       ]).finally(() => clearTimeout(dcOpenWatchdog));
+
+      assert.equal(directBridge.stats().remoteCandidateErrors, 0);
+      const selectedPair = clientPc.getSelectedCandidatePair();
+      assert.ok(selectedPair, 'expected selected candidate pair after DataChannel open');
+      assert.equal(selectedPair.local?.type, 'srflx', `expected local selected candidate type srflx, got ${JSON.stringify(selectedPair)}`);
+      assert.ok(
+        selectedPair.remote?.type === 'srflx' || selectedPair.remote?.type === 'prflx',
+        `expected remote selected candidate type srflx or prflx (never host), got ${JSON.stringify(selectedPair)}`,
+      );
+      const localEndpoint = `${selectedPair.local?.address}:${selectedPair.local?.port}`;
+      const remoteEndpoint = `${selectedPair.remote?.address}:${selectedPair.remote?.port}`;
+      assert.ok(
+        clientSrflxEndpoints.has(localEndpoint),
+        `expected local selected endpoint ${localEndpoint} in ${JSON.stringify([...clientSrflxEndpoints])}`,
+      );
+      assert.ok(
+        serverSrflxEndpoints.has(remoteEndpoint),
+        `expected remote selected endpoint ${remoteEndpoint} in ${JSON.stringify([...serverSrflxEndpoints])}`,
+      );
 
       // 3. Direct HTTP 200 round-trip over pure srflx WebRTC DataChannel
       dc.sendMessage(JSON.stringify({ t: 'req', id: 'req-srflx-1', method: 'GET', path: '/direct-srflx-e2e-check' }));
