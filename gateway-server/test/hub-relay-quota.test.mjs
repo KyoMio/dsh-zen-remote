@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 
 import { HubRelayQuotaManager } from '../dist/peer-hub/hub-relay-quota.js';
 import { PeerRateLimiter } from '../dist/peer-hub/rate-limiter.js';
+import { PeerWsHub } from '../dist/peer-hub/ws-hub.js';
+import { deriveMasterKeyFromSecret } from '../dist/master-key.js';
 import { SqliteStore } from '../dist/store/sqlite-store.js';
 import { currentUtcYearMonth } from '../dist/store/types.js';
 
@@ -32,6 +34,7 @@ function makeFakeWs(bufferedAmount = 0) {
       sent.push(payload);
       if (typeof cb === 'function') cb();
     },
+    terminate() {},
   };
 }
 
@@ -670,6 +673,218 @@ describe('HubRelayQuotaManager', () => {
         assert.equal(mgr.ownerQuotaByNetwork.get(id)?.relayRateKbps, 256);
       }
     } finally {
+      await store.close();
+    }
+  });
+
+  test('PeerWsHub flush interleaving: refresh seeing already-committed DB bytes counts flushed bytes exactly once', async () => {
+    const store = new SqliteStore();
+    const nowMs = Date.UTC(2026, 4, 15, 12, 0, 0);
+    const masterKey = deriveMasterKeyFromSecret('flush-interleave-double-count-test');
+    const hub = new PeerWsHub({ store, masterKey, now: () => nowMs, rateTickMs: null, flushMs: null });
+    try {
+      const def = await store.getUserGroupByCode('default');
+      assert.ok(def);
+      await store.updateUserGroup(def.id, { relayRateKbps: 1024, monthlyRelayQuotaBytes: 1500 });
+      const user = await store.createUser({ email: 'flush-interleave@local', passwordHash: 'h', role: 'user' });
+      const net = await store.createNetwork({ ownerId: user.id, name: 'flush-interleave-net', admissionMode: 'key', maxPeers: 4 });
+      await store.upsertMemberJoinAttempt({ networkId: net.id, nodeId: '11111111', name: 'src', publicKeyHex: 'a'.repeat(64), joinKeyMatched: true, verifiedJoinKeyEnc: '' });
+      await store.upsertMemberJoinAttempt({ networkId: net.id, nodeId: '22222222', name: 'dst', publicKeyHex: 'b'.repeat(64), joinKeyMatched: true, verifiedJoinKeyEnc: '' });
+
+      const srcWs = makeFakeWs();
+      const dstWs = makeFakeWs();
+      const src = makeConn(net.id, '11111111', user.id, srcWs);
+      const dst = makeConn(net.id, '22222222', user.id, dstWs);
+      hub.conns.set(net.id, new Map([[src.nodeId, src], [dst.nodeId, dst]]));
+
+      // Warm quota cache at dbUsedBytes = 0
+      await hub.relayQuota.loadOwnerQuota(net.id);
+      assert.equal(hub.relayQuota.ownerQuotaByNetwork.get(net.id)?.dbUsedBytes, 0);
+
+      // Relay 1000B DATA frame (quota 1500B)
+      hub.relayQuota.relayBinary(src, makeRelayFrame(src.nodeId, dst.nodeId, FRAME_TYPE_DATA, 1000));
+      assert.equal(dstWs.sent.length, 1);
+      assert.equal(hub.relayQuota.pendingRelayBytesByOwner.get(user.id), 1000);
+
+      // Case 1: SQLite commits 1000B, pauses before reconcileFlushedBytes; concurrent refreshQuota reads 1000B,
+      // pauses before applyInFlightFlushes; flush reconciles; then refreshQuota completes.
+      const origFlush = store.flushMemberTelemetry.bind(store);
+      const origResolve = store.resolveNetworkOwnerQuotas.bind(store);
+      let flushCommitted;
+      const flushCommittedP = new Promise((resolve) => { flushCommitted = resolve; });
+      let releaseFlush;
+      const releaseFlushP = new Promise((resolve) => { releaseFlush = resolve; });
+      let resolveRead;
+      const releaseReadP = new Promise((resolve) => { resolveRead = resolve; });
+      let readStarted;
+      const readStartedP = new Promise((resolve) => { readStarted = resolve; });
+
+      store.flushMemberTelemetry = async (list) => {
+        await origFlush(list);
+        flushCommitted();
+        await releaseFlushP;
+      };
+      store.resolveNetworkOwnerQuotas = async (ids, atMs) => {
+        const res = await origResolve(ids, atMs);
+        readStarted();
+        await releaseReadP;
+        return res;
+      };
+
+      const flushP = hub.flushTelemetry();
+      await flushCommittedP;
+
+      const refreshP = hub.refreshQuota();
+      await readStartedP;
+
+      // Flush finishes and runs reconcileFlushedBytes while refreshQuota is still awaiting its post-commit snapshot
+      releaseFlush();
+      await flushP;
+
+      // Now refreshQuota resumes with dbUsedBytes = 1000 from SQLite
+      resolveRead();
+      await refreshP;
+
+      store.flushMemberTelemetry = origFlush;
+      store.resolveNetworkOwnerQuotas = origResolve;
+
+      assert.equal(
+        hub.relayQuota.ownerQuotaByNetwork.get(net.id)?.dbUsedBytes,
+        1000,
+        'post-commit DB read + reconcileFlushedBytes must count 1000B once, not 2000B',
+      );
+
+      // Subsequent normal refresh must remain at 1000B
+      await hub.refreshQuota();
+      assert.equal(hub.relayQuota.ownerQuotaByNetwork.get(net.id)?.dbUsedBytes, 1000);
+
+      // Subsequent 64B DATA frame must be allowed (1000 + 0 < 1500)
+      hub.relayQuota.relayBinary(src, makeRelayFrame(src.nodeId, dst.nodeId, FRAME_TYPE_DATA, 64));
+      assert.equal(dstWs.sent.length, 2, '64B frame under 1500B quota must not be rejected');
+      assert.equal(hub.relayQuota.getMonthlyQuotaDroppedCount(net.id), 0);
+
+      // Case 2: Flush commits additional 436B (total 1500B) and pauses before reconcileFlushedBytes;
+      // refreshQuota completes entirely before reconcileFlushedBytes runs.
+      hub.relayQuota.relayBinary(src, makeRelayFrame(src.nodeId, dst.nodeId, FRAME_TYPE_DATA, 436));
+      assert.equal(dstWs.sent.length, 3);
+
+      let flush2Committed;
+      const flush2CommittedP = new Promise((resolve) => { flush2Committed = resolve; });
+      let releaseFlush2;
+      const releaseFlush2P = new Promise((resolve) => { releaseFlush2 = resolve; });
+      store.flushMemberTelemetry = async (list) => {
+        await origFlush(list);
+        flush2Committed();
+        await releaseFlush2P;
+      };
+
+      const flush2P = hub.flushTelemetry();
+      await flush2CommittedP;
+      await hub.refreshQuota();
+      releaseFlush2();
+      await flush2P;
+      store.flushMemberTelemetry = origFlush;
+
+      assert.equal(
+        hub.relayQuota.ownerQuotaByNetwork.get(net.id)?.dbUsedBytes,
+        1500,
+        'reconcileFlushedBytes after post-commit refresh must not double-add 500B',
+      );
+      hub.relayQuota.relayBinary(src, makeRelayFrame(src.nodeId, dst.nodeId, FRAME_TYPE_DATA, 64));
+      assert.equal(dstWs.sent.length, 3, 'frame at 1500B quota must be dropped');
+      assert.equal(hub.relayQuota.getMonthlyQuotaDroppedCount(net.id), 1);
+    } finally {
+      await hub.close();
+      await store.close();
+    }
+  });
+
+  test('PeerWsHub cold-load microtask interleaving: flush arriving right after loadOwnerQuota settles is never lost', async () => {
+    const store = new SqliteStore();
+    const nowMs = Date.UTC(2026, 4, 15, 12, 0, 0);
+    const masterKey = deriveMasterKeyFromSecret('cold-load-microtask-interleave-test');
+    const hub = new PeerWsHub({ store, masterKey, now: () => nowMs, rateTickMs: null, flushMs: null });
+    try {
+      const def = await store.getUserGroupByCode('default');
+      assert.ok(def);
+      await store.updateUserGroup(def.id, { relayRateKbps: 1024, monthlyRelayQuotaBytes: 1500 });
+      const user = await store.createUser({ email: 'cold-load-interleave@local', passwordHash: 'h', role: 'user' });
+      const net = await store.createNetwork({ ownerId: user.id, name: 'cold-load-net', admissionMode: 'key', maxPeers: 4 });
+      await store.upsertMemberJoinAttempt({ networkId: net.id, nodeId: '11111111', name: 'src', publicKeyHex: 'a'.repeat(64), joinKeyMatched: true, verifiedJoinKeyEnc: '' });
+      await store.upsertMemberJoinAttempt({ networkId: net.id, nodeId: '22222222', name: 'dst', publicKeyHex: 'b'.repeat(64), joinKeyMatched: true, verifiedJoinKeyEnc: '' });
+
+      const srcWs = makeFakeWs();
+      const dstWs = makeFakeWs();
+      const src = makeConn(net.id, '11111111', user.id, srcWs);
+      const dst = makeConn(net.id, '22222222', user.id, dstWs);
+      hub.conns.set(net.id, new Map([[src.nodeId, src], [dst.nodeId, dst]]));
+
+      // Cold cache: intercept resolveNetworkOwnerQuotas so it captures pre-flush dbUsedBytes = 0
+      const origResolve = store.resolveNetworkOwnerQuotas.bind(store);
+      let releaseColdRead;
+      const releaseColdReadP = new Promise((resolve) => { releaseColdRead = resolve; });
+      let coldReadReady;
+      const coldReadReadyP = new Promise((resolve) => { coldReadReady = resolve; });
+      store.resolveNetworkOwnerQuotas = async (ids, atMs) => {
+        const preFlushResult = await origResolve(ids, atMs);
+        coldReadReady();
+        await releaseColdReadP;
+        return preFlushResult;
+      };
+
+      // First two DATA frames (2 x 750B = 1500B, within RELAY_MAX_FRAME_BYTES) trigger cold loadOwnerQuota while cache is empty
+      hub.relayQuota.relayBinary(src, makeRelayFrame(src.nodeId, dst.nodeId, FRAME_TYPE_DATA, 750));
+      hub.relayQuota.relayBinary(src, makeRelayFrame(src.nodeId, dst.nodeId, FRAME_TYPE_DATA, 750));
+      assert.equal(dstWs.sent.length, 2);
+      assert.equal(hub.relayQuota.pendingRelayBytesByOwner.get(user.id), 1500);
+      await coldReadReadyP;
+
+      // Also simulate an external caller chaining .then(storeOwnerQuota) on the same in-flight load
+      const loadP = hub.relayQuota.loadOwnerQuota(net.id);
+      const externalStoreP = loadP.then((snap) => hub.relayQuota.storeOwnerQuota(net.id, snap));
+
+      // Deterministically fire flush reconciliation at the exact moment loadOwnerQuota's finally
+      // removes net.id from ownerQuotaLoading (before any .then(storeOwnerQuota) microtask runs).
+      let sawCacheBeforeLoadingRemoved = false;
+      const loadingMap = hub.relayQuota.ownerQuotaLoading;
+      const origDelete = loadingMap.delete.bind(loadingMap);
+      loadingMap.delete = (key) => {
+        const removed = origDelete(key);
+        if (key === net.id) {
+          sawCacheBeforeLoadingRemoved = hub.relayQuota.ownerQuotaByNetwork.has(net.id);
+          // Reconcile the 1500B flush right in the microtask window before externalStoreP runs
+          hub.relayQuota.reconcileFlushedBytes(
+            [{ networkId: net.id, bytes: 1500 }],
+            new Date(nowMs).toISOString(),
+          );
+        }
+        return removed;
+      };
+
+      // Release cold read (returns dbUsedBytes = 0)
+      releaseColdRead();
+      await externalStoreP;
+      loadingMap.delete = origDelete;
+      store.resolveNetworkOwnerQuotas = origResolve;
+
+      assert.equal(
+        sawCacheBeforeLoadingRemoved,
+        true,
+        'loadOwnerQuota must write cache before clearing ownerQuotaLoading',
+      );
+      assert.equal(
+        hub.relayQuota.ownerQuotaByNetwork.get(net.id)?.dbUsedBytes,
+        1500,
+        'flush arriving in the microtask window after loadOwnerQuota must not be overwritten back to 0B',
+      );
+      assert.equal(hub.relayQuota.pendingRelayBytesByOwner.get(user.id) ?? 0, 0);
+
+      // Over-quota DATA frame must now be rejected
+      hub.relayQuota.relayBinary(src, makeRelayFrame(src.nodeId, dst.nodeId, FRAME_TYPE_DATA, 64));
+      assert.equal(dstWs.sent.length, 2, 'over-quota frame must be rejected after cold-load + flush interleave');
+      assert.equal(hub.relayQuota.getMonthlyQuotaDroppedCount(net.id), 1);
+    } finally {
+      await hub.close();
       await store.close();
     }
   });

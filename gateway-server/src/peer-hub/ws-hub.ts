@@ -2604,14 +2604,19 @@ export class PeerWsHub {
     for (const update of list) {
       update.lastSeenAt = seenAt; // 只要这次有变更就顺手记 lastSeenAt
     }
-    await this.store.flushMemberTelemetry(list);
-    // DB 成功才确认该批：扣减快照字节；NAT 条目仅当仍是快照那份 record（引用
-    // 相等）时摘除——在途新观测是新对象，保留待下轮。失败时确认整体不发生，
-    // 待写累计原样保留待下轮。
-    this.limiter.confirmFlushed(byteBatch);
-    for (const [key, record] of natBatch) {
-      if (this.pendingNat.get(key) === record) this.pendingNat.delete(key);
+    const flushId = byteBatch.length > 0 ? this.relayQuota.beginTelemetryFlush(seenAt) : undefined;
+    try {
+      await this.store.flushMemberTelemetry(list);
+      // DB 成功才确认该批：扣减快照字节；NAT 条目仅当仍是快照那份 record（引用
+      // 相等）时摘除——在途新观测是新对象，保留待下轮。失败时确认整体不发生，
+      // 待写累计原样保留待下轮。
+      this.limiter.confirmFlushed(byteBatch);
+      for (const [key, record] of natBatch) {
+        if (this.pendingNat.get(key) === record) this.pendingNat.delete(key);
+      }
+      this.relayQuota.reconcileFlushedBytes(byteBatch, seenAt, flushId);
+    } finally {
+      if (flushId !== undefined) this.relayQuota.endTelemetryFlush(flushId);
     }
-    this.relayQuota.reconcileFlushedBytes(byteBatch, seenAt);
   }
 }
