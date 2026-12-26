@@ -39,23 +39,24 @@ export const SETTINGS_CSS = `
   flex-direction: column;
   gap: 8px;
   border-radius: 12px;
-  border: 1px solid var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508)) 36%, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
   background: var(--dsw-alias-state-warn-bg, var(--zr-warn-bg, #fbf5e8));
   color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
   padding: 12px 14px;
 }
 [data-zen-remote="settings"] .zr-settings-compat[data-severity="hard"] {
-  border-color: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
-  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 10%, var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8)));
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 40%, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 9%, var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8)));
 }
 [data-zen-remote="settings"] .zr-settings-compat-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
 }
 [data-zen-remote="settings"] .zr-settings-compat-dot {
   width: 7px;
   height: 7px;
+  margin-top: 5px;
   border-radius: 999px;
   flex-shrink: 0;
   background: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));

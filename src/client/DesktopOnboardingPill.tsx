@@ -72,11 +72,11 @@ export const DESKTOP_ONBOARDING_CSS = `
 }
 [data-zen-remote="desktop-onboarding"][data-kind="official_invite_migration"] .zr-onboarding-pill,
 [data-zen-remote="desktop-onboarding"][data-kind="compat_soft"] .zr-onboarding-pill {
-  border-color: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508)) 48%, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
   background: var(--dsw-alias-state-warn-bg, var(--zr-warn-bg, #fbf5e8));
 }
 [data-zen-remote="desktop-onboarding"][data-kind="compat_hard"] .zr-onboarding-pill {
-  border-color: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 52%, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25)));
   background: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 10%, var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8)));
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-pillText {
@@ -203,7 +203,7 @@ export const DESKTOP_ONBOARDING_CSS = `
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 260px;
+  max-height: min(320px, calc(100vh - 180px));
   overflow-y: auto;
 }
 [data-zen-remote="desktop-onboarding"] .zr-compat-item {
@@ -216,16 +216,16 @@ export const DESKTOP_ONBOARDING_CSS = `
   background: var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8));
 }
 [data-zen-remote="desktop-onboarding"] .zr-compat-item[data-severity="soft"] {
-  border-color: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508)) 28%, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.2)));
   background: var(--dsw-alias-state-warn-bg, var(--zr-warn-bg, #fbf5e8));
 }
 [data-zen-remote="desktop-onboarding"] .zr-compat-item[data-severity="hard"] {
-  border-color: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
-  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 10%, var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8)));
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 34%, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.2)));
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 9%, var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8)));
 }
 [data-zen-remote="desktop-onboarding"] .zr-compat-itemHead {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
   font-size: 12px;
   line-height: 17px;
@@ -235,6 +235,7 @@ export const DESKTOP_ONBOARDING_CSS = `
 [data-zen-remote="desktop-onboarding"] .zr-compat-itemDot {
   width: 7px;
   height: 7px;
+  margin-top: 5px;
   border-radius: 999px;
   flex-shrink: 0;
   background: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));

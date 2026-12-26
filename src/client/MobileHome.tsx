@@ -1377,7 +1377,9 @@ export function MobileHome({
         >
           <span data-mobile-nav="compat-dot" aria-hidden="true" />
           <span data-mobile-nav="compat-pill-text">{pillLabel}</span>
-          <IconChevronDownOutlineRegular size={14} />
+          <span data-mobile-nav="compat-pill-chevron" aria-hidden="true">
+            <IconChevronDownOutlineRegular size={14} />
+          </span>
         </button>
         {compatExpanded ? (
           <div data-mobile-nav="compat-card" data-severity="soft" role="status">
