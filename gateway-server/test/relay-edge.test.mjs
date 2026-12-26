@@ -64,6 +64,7 @@ test('relay performs device-key authentication, forwards traffic and settles dur
   const server = createGatewayApiServer({ store, masterKey: randomBytes(32), relayAuthority: authority, onRelayNat: observe });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
+  cleanup.add(() => new Promise((resolve) => server.close(resolve)));
   const origin = `http://127.0.0.1:${server.address().port}`;
   const a = generatePeerIdentity();
   const b = generatePeerIdentity();
@@ -78,8 +79,7 @@ test('relay performs device-key authentication, forwards traffic and settles dur
   let edgeClosed = false;
   cleanup.add(async () => {
     for (const socket of sockets) socket.terminate();
-    try { if (!edgeClosed) await edge.close(); }
-    finally { await new Promise((resolve) => server.close(resolve)); }
+    if (!edgeClosed) await edge.close();
   });
   async function dial(admission, identity, purpose) {
     const ticket = authority.issue(admission, relayId, purpose, 'in');
@@ -191,14 +191,12 @@ test('edge ping exposes relay id and deterministic egress tag without leaking th
   const server = createGatewayApiServer({ store, masterKey: randomBytes(32), relayAuthority: authority, onRelayNat: () => {} });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
+  cleanup.add(() => new Promise((resolve) => server.close(resolve)));
   const origin = `http://127.0.0.1:${server.address().port}`;
   const edge = await startRelayEdge({
     relayId, authority: origin, credential, host: '127.0.0.1', port: 0, journalPath: path.join(dir, 'edge.sqlite'),
   });
-  cleanup.add(async () => {
-    try { await edge.close(); }
-    finally { await new Promise((resolve) => server.close(resolve)); }
-  });
+  cleanup.add(() => edge.close());
   const pingUrl = `http://127.0.0.1:${edge.server.address().port}/edge/v1/ping`;
   const first = await fetch(pingUrl);
   const second = await fetch(pingUrl);

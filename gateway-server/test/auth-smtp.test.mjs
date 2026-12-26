@@ -8,6 +8,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
+import { createCleanupStack } from '../../test/helpers/cleanup.cjs';
 
 import { createGatewayApiServer } from '../dist/server.js';
 import { SqliteStore } from '../dist/store/sqlite-store.js';
@@ -769,11 +770,12 @@ for (const backend of ['SQLite', 'PostgreSQL']) {
 test(`${backend}: signup cooldown, wrong-code lockout and expiry stay identical after restarts`, {
   skip: backend === 'PostgreSQL' && !process.env.ZR_TEST_PG_URL && !process.env.ZR_TEST_PG_URL_FILE,
 }, async (t) => {
+  const cleanup = createCleanupStack(t);
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   otpSendRateLimiter.clear();
   const smtp = createMockSmtp();
   const port = await listen(smtp.server);
-  t.after(() => closeServer(smtp.server));
+  cleanup.add(() => closeServer(smtp.server));
   const seed = seedSettings({ allowSignup: true, requireEmailVerification: true,
     smtpConfigEnc: encodeSmtpConfig({ host: HOST, port, security: 'none', username: 'mailer@gateway.local', password: 'smtp-test-pass', fromAddress: 'gateway@example.com' }, MASTER_KEY) });
   let openStore;
@@ -781,7 +783,7 @@ test(`${backend}: signup cooldown, wrong-code lockout and expiry stay identical 
   let schema;
   let directory;
   let handle;
-  t.after(async () => {
+  cleanup.add(async () => {
     try {
       if (handle) await stopServer(handle);
     } finally {
@@ -857,14 +859,15 @@ test(`${backend}: signup cooldown, wrong-code lockout and expiry stay identical 
 }
 
 test('signup delivery failure is logged but returns normal success and cooldown', async (t) => {
+  const cleanup = createCleanupStack(t);
   otpSendRateLimiter.clear();
   const smtp = createMockSmtp();
   const port = await listen(smtp.server);
-  t.after(() => closeServer(smtp.server));
+  cleanup.add(() => closeServer(smtp.server));
   const handle = await startServer({ seed: seedSettings({ allowSignup: true, requireEmailVerification: true,
     smtpConfigEnc: encodeSmtpConfig({ host: HOST, port, security: 'none', username: 'invalid', password: 'invalid', fromAddress: 'gateway@example.com' }, MASTER_KEY) }) });
-  t.after(() => stopServer(handle));
-  t.after(() => otpSendRateLimiter.clear());
+  cleanup.add(() => otpSendRateLimiter.clear());
+  cleanup.add(() => stopServer(handle));
   const log = t.mock.method(console, 'error', () => {});
   await handle.store.createUser({ email: 'registered-failure@example.com', passwordHash: TENANT_HASH, role: 'user' });
   const send = email => api(handle.base, 'POST', '/api/v1/auth/send-otp', { body: { email, purpose: 'signup' } });

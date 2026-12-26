@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+import { createCleanupStack } from '../../test/helpers/cleanup.cjs';
 
 import { extractTarGzSafely, packTarGz } from '../dist/update/archive.js';
 import {
@@ -755,7 +756,8 @@ describe('T5 IdleAutoUpdateScheduler', () => {
       res.writeHead(404);
       res.end();
     });
-    t.after(() => srv.close());
+    const cleanup = createCleanupStack(t);
+    cleanup.add(() => srv.close());
 
     const mgr = new UpdateManager({
       dataDir,
@@ -780,7 +782,7 @@ describe('T5 IdleAutoUpdateScheduler', () => {
       },
       idleConfirmDelayMs: 25,
     });
-    t.after(() => scheduler.stop());
+    cleanup.add(() => scheduler.stop());
 
     const busyOutcome = await scheduler.runOnce();
     assert.equal(busyOutcome, 'deferred-busy');
@@ -819,7 +821,8 @@ describe('T5 IdleAutoUpdateScheduler', () => {
       res.writeHead(404);
       res.end();
     });
-    t.after(() => srv.close());
+    const cleanup = createCleanupStack(t);
+    cleanup.add(() => srv.close());
 
     const mgr1 = new UpdateManager({
       dataDir: dataDir1,
@@ -840,7 +843,7 @@ describe('T5 IdleAutoUpdateScheduler', () => {
       checkIntervalMs: 60_000,
     });
     t.mock.timers.enable({ apis: ['setTimeout'] });
-    t.after(() => scheduler1.stop());
+    cleanup.add(() => scheduler1.stop());
     const firstCheck = t.mock.method(scheduler1, 'runOnce');
     scheduler1.start();
     t.mock.timers.tick(24);

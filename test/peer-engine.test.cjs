@@ -1458,8 +1458,8 @@ async function startProbeListener() {
   return { port: sock.address().port, packets, replyNonce, close: () => new Promise((resolve) => sock.close(resolve)) }
 }
 
-async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, networkInterfaces, relayPool, clock, pathReportMs, stunKeepFreshMs, stunProbeTimeoutMs, punch } = {}) {
-  const cleanup = createCleanupStack(t)
+async function startBareNode(tOrCleanup, gateway, { udpProbe, edgeRelayOrigin, networkInterfaces, relayPool, clock, pathReportMs, stunKeepFreshMs, stunProbeTimeoutMs, punch } = {}) {
+  const cleanup = typeof tOrCleanup?.rmTempDir === 'function' ? tOrCleanup : createCleanupStack(tOrCleanup)
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-bare-node-'))
   cleanup.rmTempDir(home)
   const stateFile = path.join(home, 'zen-remote-state.json')
@@ -1498,12 +1498,13 @@ async function startBareNode(t, gateway, { udpProbe, edgeRelayOrigin, networkInt
 const authorizedWelcome = (extra = {}) => ({ type: 'welcome', status: 'authorized', maxPeers: 8, peers: [], ...extra })
 
 test('PC-01b: missing/malformed welcome stun degrades to unknown; explicit udpProbe null/object overrides work', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway()
   const listener = await startProbeListener()
-  t.after(async () => { await listener.close(); await gateway.close() })
+  cleanup.add(async () => { await listener.close(); await gateway.close() })
 
   gateway.welcome = authorizedWelcome()
-  const n1 = await startBareNode(t, gateway)
+  const n1 = await startBareNode(cleanup, gateway)
   await waitFor(() => n1.engine.status().gatewayState === 'authorized', 'n1 auth')
   await waitFor(() => n1.engine.status().natType === 'unknown', 'n1 unknown')
   await sleep(30)
@@ -1513,14 +1514,14 @@ test('PC-01b: missing/malformed welcome stun degrades to unknown; explicit udpPr
 
   for (const bad of ['x', 42, [], {}, { primaryPort: 0 }, { primaryPort: 70000 }, { primaryPort: 8080.5 }, { primaryPort: '8080' }, { primaryPort: 8080, altPort: 0 }, { primaryPort: 8080, altPort: 'x' }]) {
     gateway.welcome = authorizedWelcome({ stun: bad })
-    const nb = await startBareNode(t, gateway)
+    const nb = await startBareNode(cleanup, gateway)
     await waitFor(() => nb.engine.status().natType === 'unknown', `bad stun ${JSON.stringify(bad)}`)
     nb.engine.stop()
   }
   assert.equal(listener.packets.length, 0)
 
   gateway.welcome = authorizedWelcome({ stun: { primaryPort: listener.port, altPort: null } })
-  const nNull = await startBareNode(t, gateway, { udpProbe: null })
+  const nNull = await startBareNode(cleanup, gateway, { udpProbe: null })
   await waitFor(() => nNull.engine.status().gatewayState === 'authorized', 'nNull auth')
   await sleep(30)
   assert.equal(listener.packets.length, 0)
@@ -1528,9 +1529,9 @@ test('PC-01b: missing/malformed welcome stun degrades to unknown; explicit udpPr
   nNull.engine.stop()
 
   const welcomeListener = await startProbeListener()
-  t.after(() => welcomeListener.close())
+  cleanup.add(() => welcomeListener.close())
   gateway.welcome = authorizedWelcome({ stun: { primaryPort: welcomeListener.port, altPort: null } })
-  const nOverride = await startBareNode(t, gateway, { udpProbe: { primaryPort: listener.port, altPort: 0 } })
+  const nOverride = await startBareNode(cleanup, gateway, { udpProbe: { primaryPort: listener.port, altPort: 0 } })
   await waitFor(() => listener.packets.length >= 1, 'explicit udpProbe receives packet')
   await sleep(30)
   assert.equal(welcomeListener.packets.length, 0)
@@ -1539,13 +1540,14 @@ test('PC-01b: missing/malformed welcome stun degrades to unknown; explicit udpPr
 })
 
 test('PC-01b/fix1: STUN follows WS connection generation, deduplicates resend, drops stale replies & honors leave/stop/rejoin', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway()
   const listener1 = await startProbeListener()
   const listener2 = await startProbeListener()
-  t.after(async () => { await listener2.close(); await listener1.close(); await gateway.close() })
+  cleanup.add(async () => { await listener2.close(); await listener1.close(); await gateway.close() })
 
   gateway.welcome = authorizedWelcome({ stun: { primaryPort: listener1.port, altPort: listener2.port } })
-  const node = await startBareNode(t, gateway)
+  const node = await startBareNode(cleanup, gateway)
   await waitFor(() => listener1.packets.length >= 1 && listener2.packets.length >= 1, 'initial probe')
   const staleNonce1 = listener1.packets[0].parsed.nonce
   const staleNonce2 = listener2.packets[0].parsed.nonce
@@ -1579,12 +1581,13 @@ test('PC-01b/fix1: STUN follows WS connection generation, deduplicates resend, d
 })
 
 test('nat-updated control message sets natType and reprobePunch re-triggers STUN probe', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway()
   const listener = await startProbeListener()
-  t.after(async () => { await listener.close(); await gateway.close() })
+  cleanup.add(async () => { await listener.close(); await gateway.close() })
 
   gateway.welcome = authorizedWelcome({ stun: { primaryPort: listener.port, altPort: null } })
-  const node = await startBareNode(t, gateway)
+  const node = await startBareNode(cleanup, gateway)
   await waitFor(() => listener.packets.length >= 1, 'initial STUN packet sent')
   await waitFor(() => node.engine.status().natType === 'unknown', 'initial unknown after timeout')
 
@@ -1599,11 +1602,12 @@ test('nat-updated control message sets natType and reprobePunch re-triggers STUN
 })
 
 test('self-hosted gateway disables multi-edge relay probing and selection when edgeRelayOrigin mismatches', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway()
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
 
   gateway.welcome = authorizedWelcome()
-  const node = await startBareNode(t, gateway, { udpProbe: null, edgeRelayOrigin: 'https://official.example' })
+  const node = await startBareNode(cleanup, gateway, { udpProbe: null, edgeRelayOrigin: 'https://official.example' })
   await waitFor(() => node.engine.status().gatewayState === 'authorized', 'self-hosted authorized')
 
   gateway.send({
@@ -1621,11 +1625,12 @@ test('self-hosted gateway disables multi-edge relay probing and selection when e
 })
 
 test('gateway control signaling: manual pending, paused/resume & denied/removed revocation notice', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway()
-  t.after(() => gateway.close())
+  cleanup.add(() => gateway.close())
 
   gateway.welcome = { type: 'welcome', status: 'pending', maxPeers: 8, peers: [] }
-  const node = await startBareNode(t, gateway, { udpProbe: null })
+  const node = await startBareNode(cleanup, gateway, { udpProbe: null })
   await waitFor(() => node.engine.status().gatewayState === 'pending-approval', 'pending-approval')
 
   gateway.send({ type: 'welcome', status: 'authorized', maxPeers: 8, peers: [] })
@@ -4855,11 +4860,12 @@ test('PeerEngine skips STUN while the primary UDP socket is recovering and probe
 })
 
 test('syncSelfLanKey: interface change triggers forced STUN probe and re-punches eligible peers while respecting forceRelay', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway()
   const listener = await startProbeListener()
   const peerSock = await openUdp()
   const disabledPeerSock = await openUdp()
-  t.after(async () => {
+  cleanup.add(async () => {
     const closing = waitClose(peerSock)
     const disabledClosing = waitClose(disabledPeerSock)
     peerSock.close()
@@ -4923,7 +4929,7 @@ test('syncSelfLanKey: interface change triggers forced STUN probe and re-punches
       },
     ],
   })
-  const node = await startBareNode(t, gateway, {
+  const node = await startBareNode(cleanup, gateway, {
     clock,
     networkInterfaces: readNets,
     relayPool: fakePool(),
@@ -4979,15 +4985,16 @@ test('syncSelfLanKey: interface change triggers forced STUN probe and re-punches
 })
 
 test('armPathReport: refreshes STUN on stunKeepFreshMs for idle and LAN-only nodes and skips under forceRelay', async (t) => {
+  const cleanup = createCleanupStack(t)
   // Part 1: idle node (0 eligible peers) with verified natType='cone'
   {
     const gateway = await startFakeWsGateway()
     const listener = await startProbeListener()
-    t.after(async () => { await listener.close(); await gateway.close() })
+    cleanup.add(async () => { await listener.close(); await gateway.close() })
 
     const clock = manualClock()
     gateway.welcome = authorizedWelcome({ stun: { primaryPort: listener.port, altPort: null } })
-    const node = await startBareNode(t, gateway, {
+    const node = await startBareNode(cleanup, gateway, {
       clock,
       pathReportMs: 15_000,
       stunKeepFreshMs: 60_000,
@@ -5025,8 +5032,8 @@ test('armPathReport: refreshes STUN on stunKeepFreshMs for idle and LAN-only nod
   // Part 2: LAN-only node (single eligible peer on direct LAN)
   {
     const listener = await startProbeListener()
-    t.after(() => listener.close())
-    const env = await buildRttPair(t, {
+    cleanup.add(() => listener.close())
+    const env = await buildRttPair(cleanup, {
       cap: 300,
       engineOptions: {
         udpProbe: { primaryPort: listener.port },
@@ -5057,9 +5064,10 @@ test('armPathReport: refreshes STUN on stunKeepFreshMs for idle and LAN-only nod
 })
 
 test('onDirectLost: triggers immediate forced STUN probe without waiting for pathReportMs', async (t) => {
+  const cleanup = createCleanupStack(t)
   const listener = await startProbeListener()
-  t.after(() => listener.close())
-  const env = await buildRttPair(t, {
+  cleanup.add(() => listener.close())
+  const env = await buildRttPair(cleanup, {
     cap: 300,
     engineOptions: {
       udpProbe: { primaryPort: listener.port },
@@ -5848,13 +5856,13 @@ async function startManualClockEngine(tOrCleanup, options = {}) {
   return { clock, gateway, engine, logs, pool, sock, stateFile, identity }
 }
 
-async function openPacketSink(t) {
+async function openPacketSink(tOrCleanup) {
   const socket = await openUdp()
   const packets = []
   socket.on('message', (buf) => {
     try { packets.push(JSON.parse(buf.toString('utf8'))) } catch {}
   })
-  t.after(async () => {
+  const closeSink = async () => {
     const closed = new Promise((resolve) => socket.once('close', resolve))
     try {
       socket.close()
@@ -5862,7 +5870,12 @@ async function openPacketSink(t) {
       return
     }
     await closed
-  })
+  }
+  if (typeof tOrCleanup?.add === 'function') {
+    tOrCleanup.add(closeSink)
+  } else {
+    tOrCleanup.after(closeSink)
+  }
   return { socket, endpoint: endpointOf(socket), packets }
 }
 
@@ -5918,10 +5931,11 @@ test('punch-coordinate invalid startAfterMs values execute synchronously without
 })
 
 test('delayed reflexive punch-coordinate crossing the original window deadline preserves key/nonce and sends the first reflexive HELLO at t+startAfterMs', async (t) => {
+  const cleanup = createCleanupStack(t)
   for (const [arrivalAt, expectedAt] of [[980, 1000], [990, 1010]]) {
-    const env = await startManualClockEngine(t)
-    const lan = await openPacketSink(t)
-    const reflexive = await openPacketSink(t)
+    const lan = await openPacketSink(cleanup)
+    const reflexive = await openPacketSink(cleanup)
+    const env = await startManualClockEngine(cleanup)
     const peer = generatePeerIdentity()
     env.gateway.send({
       type: 'peer-joined',
@@ -6185,9 +6199,10 @@ test('authorized welcome preserves an existing direct member offline grace inste
 })
 
 test('repeated delayed punch-coordinate after the first window reset cannot push fallback past 1600ms', async (t) => {
-  const env = await startManualClockEngine(t)
-  const lan = await openPacketSink(t)
-  const reflexive = await openPacketSink(t)
+  const cleanup = createCleanupStack(t)
+  const lan = await openPacketSink(cleanup)
+  const reflexive = await openPacketSink(cleanup)
+  const env = await startManualClockEngine(cleanup)
   const peer = generatePeerIdentity()
   const fallbackCount = () => env.logs.filter((line) => line.includes('punch fallback')).length
   env.gateway.send({
@@ -6252,9 +6267,10 @@ test('repeated delayed punch-coordinate after the first window reset cannot push
 })
 
 test('welcome clearing a delayed punch-coordinate restores the original 1000ms fallback deadline', async (t) => {
-  const env = await startManualClockEngine(t)
-  const lan = await openPacketSink(t)
-  const reflexive = await openPacketSink(t)
+  const cleanup = createCleanupStack(t)
+  const lan = await openPacketSink(cleanup)
+  const reflexive = await openPacketSink(cleanup)
+  const env = await startManualClockEngine(cleanup)
   const peer = generatePeerIdentity()
   const fallbackCount = () => env.logs.filter((line) => line.includes('punch fallback')).length
   env.gateway.send({
@@ -6299,10 +6315,11 @@ test('welcome clearing a delayed punch-coordinate restores the original 1000ms f
 })
 
 test('replacing a pending delayed punch-coordinate during its hold preserves the window, key/nonce, and single reset', async (t) => {
-  const env = await startManualClockEngine(t)
-  const lan = await openPacketSink(t)
-  const ref1 = await openPacketSink(t)
-  const ref2 = await openPacketSink(t)
+  const cleanup = createCleanupStack(t)
+  const lan = await openPacketSink(cleanup)
+  const ref1 = await openPacketSink(cleanup)
+  const ref2 = await openPacketSink(cleanup)
+  const env = await startManualClockEngine(cleanup)
   const peer = generatePeerIdentity()
   const fallbackCount = () => env.logs.filter((line) => line.includes('punch fallback')).length
   env.gateway.send({
@@ -6397,10 +6414,11 @@ test('replacing a pending delayed punch-coordinate during its hold preserves the
 })
 
 test('replacing an active hold with a shorter delay never shortens the original punch window', async (t) => {
-  const env = await startManualClockEngine(t)
-  const lan = await openPacketSink(t)
-  const ref1 = await openPacketSink(t)
-  const ref2 = await openPacketSink(t)
+  const cleanup = createCleanupStack(t)
+  const lan = await openPacketSink(cleanup)
+  const ref1 = await openPacketSink(cleanup)
+  const ref2 = await openPacketSink(cleanup)
+  const env = await startManualClockEngine(cleanup)
   const peer = generatePeerIdentity()
   const fallbackCount = () => env.logs.filter((line) => line.includes('punch fallback')).length
   env.gateway.send({
@@ -6461,13 +6479,14 @@ test('replacing an active hold with a shorter delay never shortens the original 
 })
 
 test('an overdue unheld punch window at deadline+1ms refuses hold and reset without extending its key/nonce', async (t) => {
+  const cleanup = createCleanupStack(t)
   for (const scenario of [
     { label: 'delayed hold attempt', startAfterMs: 20 },
     { label: 'immediate reset attempt', startAfterMs: 0 },
   ]) {
-    const env = await startManualClockEngine(t)
-    const lan = await openPacketSink(t)
-    const reflexive = await openPacketSink(t)
+    const lan = await openPacketSink(cleanup)
+    const reflexive = await openPacketSink(cleanup)
+    const env = await startManualClockEngine(cleanup)
     const peer = generatePeerIdentity()
     const fallbackCount = () => env.logs.filter((line) => line.includes('punch fallback')).length
     env.gateway.send({
@@ -6515,6 +6534,7 @@ test('an overdue unheld punch window at deadline+1ms refuses hold and reset with
 })
 
 test('cancelling a replaced delayed coordinate releases the transferred hold and falls back at the original deadline', async (t) => {
+  const cleanup = createCleanupStack(t)
   for (const scenario of [
     {
       label: 'welcome',
@@ -6541,10 +6561,10 @@ test('cancelling a replaced delayed coordinate releases the transferred hold and
       }),
     },
   ]) {
-    const env = await startManualClockEngine(t)
-    const lan = await openPacketSink(t)
-    const ref1 = await openPacketSink(t)
-    const ref2 = await openPacketSink(t)
+    const lan = await openPacketSink(cleanup)
+    const ref1 = await openPacketSink(cleanup)
+    const ref2 = await openPacketSink(cleanup)
+    const env = await startManualClockEngine(cleanup)
     const peer = generatePeerIdentity()
     const fallbackCount = () => env.logs.filter((line) => line.includes('punch fallback')).length
     env.gateway.send({
@@ -6605,10 +6625,11 @@ test('cancelling a replaced delayed coordinate releases the transferred hold and
 })
 
 test('delayed punch-coordinate absorbs 20ms timer jitter and preserves reflexive endpoint for silent reprobe after extreme lag', async (t) => {
+  const cleanup = createCleanupStack(t)
   // Part 1: 20ms timer jitter still lands inside the hold grace window and reuses the session.
-  const env = await startManualClockEngine(t)
-  const lan = await openPacketSink(t)
-  const reflexive = await openPacketSink(t)
+  const lan = await openPacketSink(cleanup)
+  const reflexive = await openPacketSink(cleanup)
+  const env = await startManualClockEngine(cleanup)
   const peer = generatePeerIdentity()
   const fallbackCount = () => env.logs.filter((line) => line.includes('punch fallback')).length
   env.gateway.send({
@@ -6654,9 +6675,9 @@ test('delayed punch-coordinate absorbs 20ms timer jitter and preserves reflexive
 
   // Part 2: extreme lag past holdUntil triggers fallback with no immediate HELLO,
   // then silent reprobe probes the new reflexive endpoint with a fresh handshake.
-  const env2 = await startManualClockEngine(t)
-  const lan2 = await openPacketSink(t)
-  const reflexive2 = await openPacketSink(t)
+  const lan2 = await openPacketSink(cleanup)
+  const reflexive2 = await openPacketSink(cleanup)
+  const env2 = await startManualClockEngine(cleanup)
   const peer2 = generatePeerIdentity()
   const fallbackCount2 = () => env2.logs.filter((line) => line.includes('punch fallback')).length
   env2.gateway.send({
@@ -6706,9 +6727,10 @@ test('delayed punch-coordinate absorbs 20ms timer jitter and preserves reflexive
 })
 
 test('MF-1: 13 rapid forceRelay toggles keep STUN probe listeners bounded, emit no MaxListenersExceededWarning, and send no STUN after forceRelay=true', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway()
   const listener = await startProbeListener()
-  t.after(async () => { await listener.close(); await gateway.close() })
+  cleanup.add(async () => { await listener.close(); await gateway.close() })
   const clock = manualClock()
   const sockets = []
   const origCreateSocket = dgram.createSocket.bind(dgram)
@@ -6720,10 +6742,10 @@ test('MF-1: 13 rapid forceRelay toggles keep STUN probe listeners bounded, emit 
   const warnings = []
   const onWarning = (warning) => warnings.push(warning)
   process.on('warning', onWarning)
-  t.after(() => process.removeListener('warning', onWarning))
+  cleanup.add(() => process.removeListener('warning', onWarning))
 
   gateway.welcome = authorizedWelcome({ stun: { primaryPort: listener.port, altPort: null } })
-  const node = await startBareNode(t, gateway, {
+  const node = await startBareNode(cleanup, gateway, {
     clock,
     stunProbeTimeoutMs: 60_000,
     punch: { enableIpv6: false },
@@ -6755,12 +6777,13 @@ test('MF-1: 13 rapid forceRelay toggles keep STUN probe listeners bounded, emit 
 })
 
 test('MF-2: WS reconnect welcome after a LAN IP change never punches removed peer A or stale peer B endpoints', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway()
   const clock = manualClock()
   const sockA = await openUdp()
   const sockBOld = await openUdp()
   const sockBNew = await openUdp()
-  t.after(async () => {
+  cleanup.add(async () => {
     const closes = [sockA, sockBOld, sockBNew].map((sock) => waitClose(sock))
     for (const sock of [sockA, sockBOld, sockBNew]) sock.close()
     await Promise.all(closes)
@@ -6785,7 +6808,7 @@ test('MF-2: WS reconnect welcome after a LAN IP change never punches removed pee
     { nodeId: peerA.nodeId, publicKeyHex: peerA.publicKeyHex, name: 'peer-a', lanEndpoints: [endpointOf(sockA)], reflexiveEndpoint: null, connSeq: 1 },
     { nodeId: peerB.nodeId, publicKeyHex: peerB.publicKeyHex, name: 'peer-b', lanEndpoints: [endpointOf(sockBOld)], reflexiveEndpoint: null, connSeq: 1 },
   ])
-  const node = await startBareNode(t, gateway, {
+  const node = await startBareNode(cleanup, gateway, {
     clock,
     networkInterfaces: readNets,
     relayPool: fakePool(),
@@ -6917,10 +6940,11 @@ test('MF-4: one continuous outage with relayHoldBaseMs=10s charges a single hold
 })
 
 test('MF-5: same-connection forceRelay welcome cancels an in-flight idle STUN refresh and ignores its late reply', async (t) => {
+  const cleanup = createCleanupStack(t)
   const gateway = await startFakeWsGateway()
   const primary = await startProbeListener()
   const alt = await startProbeListener()
-  t.after(async () => { await alt.close(); await primary.close(); await gateway.close() })
+  cleanup.add(async () => { await alt.close(); await primary.close(); await gateway.close() })
   const clock = manualClock()
   const sockets = []
   const origCreateSocket = dgram.createSocket.bind(dgram)
@@ -6931,7 +6955,7 @@ test('MF-5: same-connection forceRelay welcome cancels an in-flight idle STUN re
   })
   const stun = { primaryPort: primary.port, altPort: alt.port }
   gateway.welcome = authorizedWelcome({ stun })
-  const node = await startBareNode(t, gateway, {
+  const node = await startBareNode(cleanup, gateway, {
     clock,
     pathReportMs: 15_000,
     stunKeepFreshMs: 15_000,

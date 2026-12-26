@@ -410,7 +410,9 @@ async function waitPeerOnline(node, peerNodeId, timeoutMs = 8000) {
 }
 
 test('PeerEngine routes through its peer’s edge and falls back without remounting the session', { timeout: 25000 }, async (t) => {
+  const cleanup = createCleanupStack(t);
   const dir = makeTmpDir('zr-peer-edge-e2e-');
+  cleanup.rmTempDir(dir);
   const config = {
     ...resolveGatewayConfig({
       ZR_GATEWAY_DATA_DIR: dir,
@@ -422,13 +424,8 @@ test('PeerEngine routes through its peer’s edge and falls back without remount
   };
   let gw = await startGateway(config);
   let edge;
-  t.after(async () => {
-    try { await edge?.close(); }
-    finally {
-      await gw?.close();
-      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
-    }
-  });
+  cleanup.add(() => gw?.close());
+  cleanup.add(() => edge?.close());
   gw.adminCookie = (await seedSession(gw.store, { email: ADMIN_EMAIL, role: 'admin' })).cookie;
   const network = await createNetwork(gw);
   await gw.close();
@@ -495,8 +492,8 @@ test('PeerEngine routes through its peer’s edge and falls back without remount
       await closeProbe();
     }
   }
-  const A = await startNode(t, gw, { name: 'edge-a-device', firewall: true, shared: ['s-edge'] });
-  const B = await startNode(t, gw, { name: 'edge-b-device', firewall: true });
+  const A = await startNode(cleanup, gw, { name: 'edge-a-device', firewall: true, shared: ['s-edge'] });
+  const B = await startNode(cleanup, gw, { name: 'edge-b-device', firewall: true });
   const invite = inviteUri(gw, network.id, network.joinKey);
   const permit = await passwordPermit(gw, network.id, A.engine.pairingIdentity().publicKeyHex);
   assert.deepEqual(await A.engine.joinNetwork(inviteUri(gw, network.id), permit), { ok: true });
@@ -1005,7 +1002,9 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
   });
 
   test('8. secondary STUN port disabled (udpAltPort=0) still publishes primary reflexive endpoint & connects direct', async (t) => {
+    const cleanup = createCleanupStack(t);
     const dir = makeTmpDir('zr-peer-e2e-alt0-');
+    cleanup.rmTempDir(dir);
     const inst = await startGateway(
       {
         ...resolveGatewayConfig({
@@ -1020,16 +1019,13 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
       },
       { closeBudgetMs: 450, abortStepBudgetMs: 180 },
     );
-    t.after(async () => {
-      await inst.close();
-      fs.rmSync(dir, { recursive: true, force: true });
-    });
+    cleanup.add(() => inst.close());
     assert.equal(inst.udpPorts.altPort, null);
     inst.adminCookie = (await seedSession(inst.store, { email: ADMIN_EMAIL, role: 'admin' })).cookie;
     const net = await createNetwork(inst, { mode: 'key' });
 
-    const A = await startNode(t, inst, { name: 'alt0-a', shared: ['s-1'], useDefaultWelcomeStun: true });
-    const B = await startNode(t, inst, { name: 'alt0-b', useDefaultWelcomeStun: true });
+    const A = await startNode(cleanup, inst, { name: 'alt0-a', shared: ['s-1'], useDefaultWelcomeStun: true });
+    const B = await startNode(cleanup, inst, { name: 'alt0-b', useDefaultWelcomeStun: true });
     await A.engine.joinNetwork(inviteUri(inst, net.id, net.joinKey));
     await B.engine.joinNetwork(inviteUri(inst, net.id, net.joinKey));
     await waitFor(() => A.engine.status().natType === 'unknown' && B.engine.status().natType === 'unknown', 'single-port natType unknown');

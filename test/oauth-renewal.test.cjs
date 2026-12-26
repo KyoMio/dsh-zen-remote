@@ -423,6 +423,7 @@ test('restart with expired access token refreshes silently for status, networks,
     refreshExpiresAt: now + 30 * 24 * 60 * 60_000,
   })
   const client = new mods.PairingOAuthClient(fetch, storageFor(mods, file))
+  cleanup.add(() => client.dispose())
 
   // Before touching the network, sync status must not misreport the refreshable
   // credential as expired (that is what used to force a needless re-login).
@@ -458,6 +459,7 @@ test('restart with expired access token refreshes silently for status, networks,
   const fileB = makeTempState(cleanup)
   seedRecord(mods, fileB, gatewayB, { expiresAt: Date.now() - 30 * 60_000, generation: 1 })
   const cold = new mods.PairingOAuthClient(fetch, storageFor(mods, fileB))
+  cleanup.add(() => cold.dispose())
   const permit = await cold.permit('0123456789abcdef', 'a'.repeat(64))
   assert.equal(permit.gateway.origin, gatewayB.origin)
   assert.match(permit.permit, /^[A-Za-z0-9_-]{43}$/)
@@ -477,6 +479,7 @@ test('five concurrent entry points share the single-flight refresh lock and issu
   const now = Date.now()
   seedRecord(mods, file, gateway, { expiresAt: now - 30 * 60_000 })
   const client = new mods.PairingOAuthClient(fetch, storageFor(mods, file))
+  cleanup.add(() => client.dispose())
 
   const results = await Promise.all([
     client.networks(),
@@ -509,6 +512,7 @@ test('a dropped rotation response keeps the old refresh token; a fresh instance 
   const file = makeTempState(cleanup)
   const seeded = seedRecord(mods, file, gateway, { expiresAt: Date.now() - 30 * 60_000 })
   const first = new mods.PairingOAuthClient(fetch, storageFor(mods, file))
+  cleanup.add(() => first.dispose())
   const statusAfterDrop = await first.status({ refresh: true })
   assert.equal(statusAfterDrop.state, 'ready', 'transient refresh failure does not collapse the session to expired')
   assert.equal(gateway.state.refreshRequests.length, 1)
@@ -520,6 +524,7 @@ test('a dropped rotation response keeps the old refresh token; a fresh instance 
 
   gateway.setMode('ok')
   const restarted = new mods.PairingOAuthClient(fetch, storageFor(mods, file))
+  cleanup.add(() => restarted.dispose())
   const networks = await restarted.networks()
   assert.equal(networks.length, 1)
   assert.equal(gateway.state.refreshRequests.length, 2)
@@ -617,6 +622,7 @@ test('terminal invalid_grant clears pairingOAuth, stops backoff and reports expi
   const fileB = makeTempState(cleanup)
   seedRecord(mods, fileB, gateway, { expiresAt: Date.now() - 30 * 60_000 })
   const foreground = new mods.PairingOAuthClient(fetch, storageFor(mods, fileB))
+  cleanup.add(() => foreground.dispose())
   await assert.rejects(() => foreground.networks(), (error) => error?.code === 'unauthorized_client')
   assert.equal(mods.readPairingOAuth(fileB), undefined)
   assert.equal(foreground.status().state, 'expired')
@@ -678,6 +684,7 @@ test('a 401 from a business request refreshes once and retries the original requ
   const file = makeTempState(cleanup)
   seedRecord(mods, file, gateway, { expiresAt: Date.now() + 10 * 60_000 })
   const client = new mods.PairingOAuthClient(fetch, storageFor(mods, file))
+  cleanup.add(() => client.dispose())
   const networks = await client.networks()
   assert.equal(networks.length, 1)
   assert.equal(gateway.state.refreshRequests.length, 1, '401 triggered exactly one refresh')
@@ -839,6 +846,7 @@ test('persist-before-swap keeps memory and disk on the old pair when the atomic 
     clear: () => mods.writePairingOAuth(file, undefined),
   }
   const client = new mods.PairingOAuthClient(fetch, storage)
+  cleanup.add(() => client.dispose())
   await assert.rejects(() => client.networks(), (error) => error?.code === 'storage-unavailable')
   assert.deepEqual(mods.readPairingOAuth(file), seeded, 'failed save leaves the persisted record untouched')
   assert.equal(client.status().state, 'ready', 'failed save does not swap the in-memory flow or collapse it')
@@ -867,6 +875,7 @@ test('a newer external storage generation during an in-flight refresh is adopted
   const now = Date.now()
   seedRecord(mods, file, gateway, { expiresAt: now - 30 * 60_000, generation: 1 })
   const client = new mods.PairingOAuthClient(fetch, storageFor(mods, file))
+  cleanup.add(() => client.dispose())
   const refreshPromise = client.status({ refresh: true })
   assert.equal(await waitFor(() => gateway.state.refreshRequests.length === 1, 1000, 5), true)
   const externalToken = randomToken()
@@ -902,6 +911,7 @@ test('refreshExpiresAt in the past is terminal: clears storage and reports expir
     refreshExpiresAt: now - 1000,
   })
   const client = new mods.PairingOAuthClient(fetch, storageFor(mods, file))
+  cleanup.add(() => client.dispose())
   const status = await client.status({ refresh: true })
   assert.equal(status.state, 'expired')
   assert.equal(mods.readPairingOAuth(file), undefined)
@@ -916,6 +926,7 @@ test('refreshExpiresAt in the past is terminal: clears storage and reports expir
     refreshExpiresAt: now - 1000,
   })
   const clientB = new mods.PairingOAuthClient(fetch, storageFor(mods, fileB))
+  cleanup.add(() => clientB.dispose())
   assert.equal((await clientB.status({ refresh: true })).state, 'expired')
   assert.equal(mods.readPairingOAuth(fileB), undefined)
   assert.equal(gateway.state.refreshRequests.length, 0)
@@ -1074,6 +1085,7 @@ test('MF-04: dispose() during an in-flight ensureReady() prevents tail persisten
   const file = makeTempState(cleanup)
   const seeded = seedRecord(mods, file, gateway, { expiresAt: Date.now() - 30 * 60_000 })
   const client = new mods.PairingOAuthClient(fetch, storageFor(mods, file))
+  cleanup.add(() => client.dispose())
   const pending = client.ensureReady()
   assert.equal(await waitFor(() => gateway.state.refreshRequests.length === 1, 1000, 5), true)
   client.dispose()

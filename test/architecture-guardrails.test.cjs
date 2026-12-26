@@ -3009,38 +3009,75 @@ function callbackRestoresEnvironment(callbackNode) {
 
 const SERVER_CLOSE_RECEIVER_RE = /(?:server|srv|gateway|edge|http|https|wss|listener)/i
 
-function isServerLikeReceiver(expr) {
-  const target = unwrapParens(expr)
-  if (ts.isIdentifier(target)) {
-    return SERVER_CLOSE_RECEIVER_RE.test(target.text)
+const SERVER_FACTORY_CALL_RE = /^(?:start|create).*?(?:Server|Gateway|Edge|Listener)(?:[A-Z]|$)/
+
+function isServerFactoryCall(expr) {
+  let target = unwrapParens(expr)
+  while (target && ts.isAwaitExpression(target)) {
+    target = unwrapParens(target.expression)
   }
-  if (ts.isPropertyAccessExpression(target)) {
-    return SERVER_CLOSE_RECEIVER_RE.test(target.name.text)
+  if (!target || !ts.isCallExpression(target)) return false
+  const callee = unwrapParens(target.expression)
+  if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'createServer') {
+    return true
+  }
+  if (ts.isIdentifier(callee) && SERVER_FACTORY_CALL_RE.test(callee.text)) {
+    return true
   }
   return false
 }
 
-function callbackClosesServer(callbackNode) {
+function isServerLikeReceiver(expr, serverVars = null) {
+  const target = unwrapParens(expr)
+  if (ts.isIdentifier(target)) {
+    return SERVER_CLOSE_RECEIVER_RE.test(target.text) || Boolean(serverVars?.has(target.text))
+  }
+  if (ts.isPropertyAccessExpression(target)) {
+    return SERVER_CLOSE_RECEIVER_RE.test(target.name.text) || Boolean(serverVars?.has(target.name.text))
+  }
+  return false
+}
+
+function isServerCloseCall(callNode, serverVars = null) {
+  if (!ts.isCallExpression(callNode)) return false
+  const callee = unwrapParens(callNode.expression)
+  if (ts.isPropertyAccessExpression(callee) && SERVER_CLOSE_METHODS.has(callee.name.text)) {
+    if (callee.name.text === 'closeAllConnections' || isServerLikeReceiver(callee.expression, serverVars)) {
+      return true
+    }
+  }
+  if (ts.isIdentifier(callee) && /^close(?:Server|Gateway|Edge|Listener)(?:[A-Z]|$)/.test(callee.text)) {
+    return true
+  }
+  return false
+}
+
+function callbackClosesServer(callbackNode, serverVars = null) {
   let found = false
   const visit = (node) => {
     if (found) return
-    if (ts.isCallExpression(node)) {
-      const callee = unwrapParens(node.expression)
-      if (ts.isPropertyAccessExpression(callee) && SERVER_CLOSE_METHODS.has(callee.name.text)) {
-        if (callee.name.text === 'closeAllConnections' || isServerLikeReceiver(callee.expression)) {
-          found = true
-          return
-        }
-      }
-      if (ts.isIdentifier(callee) && /^close(?:Server|Gateway|Edge|Listener)(?:[A-Z]|$)/.test(callee.text)) {
-        found = true
-        return
-      }
+    if (isServerCloseCall(node, serverVars)) {
+      found = true
+      return
     }
     ts.forEachChild(node, visit)
   }
   ts.forEachChild(callbackNode, visit)
   return found
+}
+
+function classifyPrereqCleanup(callbackNode, helperName = null, serverVars = null) {
+  const prefix = helperName ? `辅助函数 ${helperName} 注册的` : ''
+  if (callbackRemovesTempDir(callbackNode)) {
+    return { kind: 'temp-dir', priority: 3, label: `${prefix}临时目录删除`, helperName }
+  }
+  if (callbackRestoresEnvironment(callbackNode)) {
+    return { kind: 'env-restore', priority: 2, label: `${prefix}环境恢复`, helperName }
+  }
+  if (callbackClosesServer(callbackNode, serverVars)) {
+    return { kind: 'server-close', priority: 1, label: `${prefix}服务端关闭`, helperName }
+  }
+  return null
 }
 
 function nodeContainsCallExpression(node) {
@@ -3071,12 +3108,15 @@ function expressionMatchesCleanupName(node) {
   return found
 }
 
-function callbackTearsDownResource(callbackNode) {
+function callbackTearsDownResource(callbackNode, { excludeServerClose = false, serverVars = null } = {}) {
   let found = false
   const visit = (node) => {
     if (found) return
     if (ts.isCallExpression(node)) {
       if (isMockTimersResetCall(node)) {
+        return
+      }
+      if (excludeServerClose && isServerCloseCall(node, serverVars)) {
         return
       }
       const callee = unwrapParens(node.expression)
@@ -3111,6 +3151,27 @@ function callbackTearsDownResource(callbackNode) {
   return found
 }
 
+function findCreateCleanupStackParamIndex(expr, paramIndexByName, shadowed) {
+  let matched = null
+  const visit = (node) => {
+    if (matched !== null || !node) return
+    if (ts.isFunctionLike(node)) return
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapParens(node.expression)
+      if (ts.isIdentifier(callee) && callee.text === 'createCleanupStack' && node.arguments.length >= 1) {
+        const arg = unwrapParens(node.arguments[0])
+        if (arg && ts.isIdentifier(arg) && paramIndexByName.has(arg.text) && !shadowed.has(arg.text)) {
+          matched = paramIndexByName.get(arg.text)
+          return
+        }
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(expr)
+  return matched
+}
+
 function collectLocalAfterCleanupHelpers(sf) {
   const helpers = new Map()
   const inspectHelper = (name, fnNode) => {
@@ -3123,7 +3184,41 @@ function collectLocalAfterCleanupHelpers(sf) {
     })
     if (paramIndexByName.size === 0) return
 
-    let matched = null
+    const summaryByParam = new Map()
+    const recordCallback = (paramIndex, cb) => {
+      const current = summaryByParam.get(paramIndex) ?? {
+        paramIndex,
+        prereq: null,
+        tearsDownResource: false,
+        tearsDownNonServerResource: false,
+      }
+      const nextPrereq = classifyPrereqCleanup(cb, name)
+      if (nextPrereq && (!current.prereq || nextPrereq.priority > current.prereq.priority)) {
+        current.prereq = nextPrereq
+      }
+      if (callbackTearsDownResource(cb)) {
+        current.tearsDownResource = true
+      }
+      if (callbackTearsDownResource(cb, { excludeServerClose: true })) {
+        current.tearsDownNonServerResource = true
+      }
+      summaryByParam.set(paramIndex, current)
+    }
+    const recordTempDir = (paramIndex) => {
+      const current = summaryByParam.get(paramIndex) ?? {
+        paramIndex,
+        prereq: null,
+        tearsDownResource: false,
+        tearsDownNonServerResource: false,
+      }
+      const nextPrereq = { kind: 'temp-dir', priority: 3, label: `辅助函数 ${name} 注册的临时目录删除`, helperName: name }
+      if (!current.prereq || nextPrereq.priority > current.prereq.priority) {
+        current.prereq = nextPrereq
+      }
+      summaryByParam.set(paramIndex, current)
+    }
+
+    const cleanupStackParamByVar = new Map()
     const visit = (node, shadowed) => {
       if (node !== fnNode && ts.isFunctionLike(node)) {
         const nextShadowed = new Set(shadowed)
@@ -3133,31 +3228,43 @@ function collectLocalAfterCleanupHelpers(sf) {
         ts.forEachChild(node, (child) => visit(child, nextShadowed))
         return
       }
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+        const stackParamIndex = findCreateCleanupStackParamIndex(node.initializer, paramIndexByName, shadowed)
+        if (stackParamIndex !== null) {
+          cleanupStackParamByVar.set(node.name.text, stackParamIndex)
+        }
+      }
       if (ts.isCallExpression(node)) {
         const callee = unwrapParens(node.expression)
-        if (
-          ts.isPropertyAccessExpression(callee)
-          && ts.isIdentifier(callee.expression)
-          && callee.name.text === 'after'
-          && node.arguments.length >= 1
-          && paramIndexByName.has(callee.expression.text)
-          && !shadowed.has(callee.expression.text)
-        ) {
-          const paramIndex = paramIndexByName.get(callee.expression.text)
-          const cb = node.arguments[0]
-          if (callbackRemovesTempDir(cb)) {
-            matched = { paramIndex, kind: 'temp-dir', label: `辅助函数 ${name} 注册的临时目录删除` }
-          } else if (callbackRestoresEnvironment(cb) && matched?.kind !== 'temp-dir') {
-            matched = { paramIndex, kind: 'env-restore', label: `辅助函数 ${name} 注册的环境恢复` }
-          } else if (callbackClosesServer(cb) && !matched) {
-            matched = { paramIndex, kind: 'server-close', label: `辅助函数 ${name} 注册的服务端关闭` }
+        if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) {
+          const receiverName = callee.expression.text
+          const methodName = callee.name.text
+          if (
+            methodName === 'after'
+            && node.arguments.length >= 1
+            && paramIndexByName.has(receiverName)
+            && !shadowed.has(receiverName)
+          ) {
+            recordCallback(paramIndexByName.get(receiverName), node.arguments[0])
+          } else if (cleanupStackParamByVar.has(receiverName) && !shadowed.has(receiverName)) {
+            const stackParamIndex = cleanupStackParamByVar.get(receiverName)
+            if (methodName === 'rmTempDir') {
+              recordTempDir(stackParamIndex)
+            } else if (methodName === 'add' && node.arguments.length >= 1) {
+              recordCallback(stackParamIndex, node.arguments[0])
+            }
           }
         }
       }
       ts.forEachChild(node, (child) => visit(child, shadowed))
     }
     visit(fnNode.body, new Set())
-    if (matched) helpers.set(name, matched)
+    for (const summary of summaryByParam.values()) {
+      if (summary.prereq || summary.tearsDownResource) {
+        helpers.set(name, summary)
+        break
+      }
+    }
   }
 
   for (const stmt of sf.statements) {
@@ -3223,11 +3330,18 @@ function scanInvertedCleanupAfterCalls(files) {
       const firstParam = fnNode.parameters[0]
       if (!firstParam || !ts.isIdentifier(firstParam.name)) return
       const tName = firstParam.name.text
+      const serverVars = new Set()
       let reported = false
 
       const scanNode = (node, firstPrereq) => {
         if (!node || reported) return firstPrereq
         if (node !== fnNode && ts.isFunctionLike(node)) return firstPrereq
+
+        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+          if (isServerFactoryCall(node.initializer)) {
+            serverVars.add(node.name.text)
+          }
+        }
 
         if (ts.isCallExpression(node)) {
           const callee = unwrapParens(node.expression)
@@ -3239,7 +3353,7 @@ function scanInvertedCleanupAfterCalls(files) {
             && node.arguments.length >= 1
           ) {
             const cb = node.arguments[0]
-            if (firstPrereq && callbackTearsDownResource(cb)) {
+            if (firstPrereq && callbackTearsDownResource(cb, { excludeServerClose: firstPrereq.kind === 'server-close', serverVars })) {
               const prereqLine = lineOf(sf, firstPrereq.node)
               const teardownLine = lineOf(sf, node)
               offenders.push(
@@ -3250,23 +3364,37 @@ function scanInvertedCleanupAfterCalls(files) {
               reported = true
               return firstPrereq
             }
-            if (!firstPrereq) {
-              if (callbackRemovesTempDir(cb)) {
-                return { node, kind: 'temp-dir', label: '临时目录删除' }
-              }
-              if (callbackRestoresEnvironment(cb)) {
-                return { node, kind: 'env-restore', label: '环境恢复' }
-              }
+            const nextPrereq = classifyPrereqCleanup(cb, null, serverVars)
+            if (nextPrereq && (!firstPrereq || nextPrereq.priority > firstPrereq.priority)) {
+              return { node, ...nextPrereq }
             }
             return firstPrereq
           }
 
-          if (!firstPrereq && ts.isIdentifier(callee) && localHelpers.has(callee.text)) {
+          if (ts.isIdentifier(callee) && localHelpers.has(callee.text)) {
             const helperInfo = localHelpers.get(callee.text)
             const arg = node.arguments[helperInfo.paramIndex]
             const unwrappedArg = arg ? unwrapParens(arg) : null
             if (unwrappedArg && ts.isIdentifier(unwrappedArg) && unwrappedArg.text === tName) {
-              return { node, kind: helperInfo.kind, label: helperInfo.label }
+              const isSiblingSelfContainedHelper = firstPrereq?.helperName === callee.text && helperInfo.tearsDownNonServerResource
+              const helperTearsDown = firstPrereq?.kind === 'server-close'
+                ? helperInfo.tearsDownNonServerResource
+                : helperInfo.tearsDownResource
+              if (firstPrereq && helperTearsDown && !isSiblingSelfContainedHelper) {
+                const prereqLine = lineOf(sf, firstPrereq.node)
+                const teardownLine = lineOf(sf, node)
+                offenders.push(
+                  `${file}:${teardownLine} ${tName}.after() 清理顺序倒置：先在第 ${prereqLine} 行注册${firstPrereq.label}，随后在第 ${teardownLine} 行经辅助函数 ${callee.text} 注册资源释放。`
+                  + `node:test 的 t.after() 按先进先出顺序执行，会在资源尚未停止前销毁目录、服务端或环境并触发文件句柄占用或并发清理竞态。`
+                  + `请改用 createCleanupStack(t) 并向辅助函数共享同一个清理栈按后进先出顺序清理。`,
+                )
+                reported = true
+                return firstPrereq
+              }
+              if (helperInfo.prereq && (!firstPrereq || helperInfo.prereq.priority > firstPrereq.priority)) {
+                return { node, ...helperInfo.prereq }
+              }
+              return firstPrereq
             }
           }
         }
@@ -3548,10 +3676,26 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
       file: CLEANUP_ORDER_INVERTED_TEST_FILE,
       text: "test('http.request restore before bridge.close', async (t) => {\n  t.after(() => { http.request = originalRequest })\n  t.after(() => bridge.close())\n})\n",
     },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "test('inline server.close before relay.reset', async (t) => {\n  t.after(() => server.close())\n  t.after(() => relay.reset())\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "function startClient(t) {\n  t.after(() => client.stop())\n}\ntest('inline rmSync before helper teardown', async (t) => {\n  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n  startClient(t)\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "function startBareNode(t) {\n  const cleanup = createCleanupStack(t)\n  cleanup.rmTempDir(dir)\n  cleanup.add(() => engine.stop())\n}\ntest('inline gateway.close before helper cleanup stack', async (t) => {\n  t.after(() => gateway.close())\n  startBareNode(t)\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "function startGatewayHelper(t) {\n  t.after(() => gateway.close())\n}\nfunction startClientHelper(t) {\n  t.after(() => client.stop())\n}\ntest('two helpers server close before client stop', async (t) => {\n  startGatewayHelper(t)\n  startClientHelper(t)\n})\n",
+    },
   ])
   assert.equal(
     invertedCleanupSamples.length,
-    12,
+    16,
     'expected scanner to catch inline/helper temp-dir, server-close, and env-restore inversions before resource/effect teardown: ' + JSON.stringify(invertedCleanupSamples),
   )
   assert.ok(
@@ -3599,6 +3743,18 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
       {
         file: CLEANUP_ORDER_OK_TEST_FILE,
         text: "function makeTempState(cleanup) {\n  cleanup.rmTempDir(dir)\n  return dir\n}\ntest('helper using cleanup stack', async (t) => {\n  const cleanup = createCleanupStack(t)\n  makeTempState(cleanup)\n  cleanup.add(() => client.dispose())\n})\n",
+      },
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "test('single standalone server.close', async (t) => {\n  t.after(() => server.close())\n})\n",
+      },
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "test('two independent server.close hooks', async (t) => {\n  t.after(() => serverA.close())\n  t.after(() => serverB.close())\n})\n",
+      },
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "function startNode(t, gw) {\n  t.after(() => {\n    node.stop()\n    fs.rmSync(home, { recursive: true, force: true })\n  })\n}\ntest('two sibling node helpers', async (t) => {\n  startNode(t, gw)\n  startNode(t, gw)\n})\n",
       },
     ]),
     [],

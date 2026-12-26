@@ -12,6 +12,7 @@ const path = require('node:path');
 const { WsClient } = require('../lib/peer/ws-client.js');
 const { createPeerEngine } = require('../lib/peer/engine.js');
 const { ensurePeerIdentity, writePeerNetwork } = require('../lib/state-store.js');
+const { createCleanupStack } = require('./helpers/cleanup.cjs');
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 let certDir, credentials;
 before(() => {
@@ -27,25 +28,34 @@ after(() => {
   }
 });
 
-async function serverFor(t, secure = false) {
+async function serverFor(tOrCleanup, secure = false) {
   const server = secure ? https.createServer(credentials) : http.createServer();
   const sockets = new Set();
   server.on('connection', socket => { sockets.add(socket); socket.on('error', () => {}); });
   await new Promise(resolve => server.listen(0, resolve));
-  t.after(async () => {
+  const closeServer = async () => {
     for (const socket of sockets) socket.destroy();
     await new Promise(resolve => server.close(resolve));
-  });
+  };
+  if (typeof tOrCleanup?.add === 'function') {
+    tOrCleanup.add(closeServer);
+  } else {
+    tOrCleanup.after(closeServer);
+  }
   return server;
 }
 function upgrade(req, socket) {
   const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
 }
-function dial(t, server, scheme = 'ws', host = 'localhost', options) {
+function dial(tOrCleanup, server, scheme = 'ws', host = 'localhost', options) {
   const client = new WsClient(`${scheme}://${host}:${server.address().port}/peer/v1/ws`, {}, options);
   client.on('error', () => {});
-  t.after(() => client.close());
+  if (typeof tOrCleanup?.add === 'function') {
+    tOrCleanup.add(() => client.close());
+  } else {
+    tOrCleanup.after(() => client.close());
+  }
   return client;
 }
 
@@ -77,27 +87,30 @@ test('handshake timeout rejects invalid bounds before dialing', () => {
 });
 
 test('successful upgrade clears handshake deadline', async t => {
-  const server = await serverFor(t);
+  const cleanup = createCleanupStack(t);
+  const server = await serverFor(cleanup);
   server.on('upgrade', upgrade);
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const client = dial(t, server, 'ws', 'localhost', { handshakeTimeoutMs: 1000 });
+  const client = dial(cleanup, server, 'ws', 'localhost', { handshakeTimeoutMs: 1000 });
   await once(client, 'open');
   t.mock.timers.tick(1001);
   assert.equal(client.state, 'open');
 });
 
 test('plain WS remains usable without certificates or reverse proxy', async t => {
-  const server = await serverFor(t);
+  const cleanup = createCleanupStack(t);
+  const server = await serverFor(cleanup);
   server.on('upgrade', upgrade);
-  const client = dial(t, server);
+  const client = dial(cleanup, server);
   await once(client, 'open');
   assert.equal(client.state, 'open');
 });
 
 test('WSS rejects an untrusted self-signed certificate', async t => {
-  const server = await serverFor(t, true);
+  const cleanup = createCleanupStack(t);
+  const server = await serverFor(cleanup, true);
   server.on('upgrade', upgrade);
-  const client = dial(t, server, 'wss');
+  const client = dial(cleanup, server, 'wss');
   const outcome = await new Promise(resolve => {
     client.once('open', () => resolve('open'));
     client.once('error', error => resolve(error.code));
@@ -107,15 +120,16 @@ test('WSS rejects an untrusted self-signed certificate', async t => {
 });
 
 test('WSS accepts trusted hostname but rejects trusted certificate for another hostname', async t => {
+  const cleanup = createCleanupStack(t);
   const previous = https.globalAgent.options.ca;
   https.globalAgent.options.ca = credentials.cert;
-  t.after(() => { https.globalAgent.options.ca = previous; });
-  const server = await serverFor(t, true);
+  cleanup.add(() => { https.globalAgent.options.ca = previous; });
+  const server = await serverFor(cleanup, true);
   server.on('upgrade', upgrade);
-  const trusted = dial(t, server, 'wss');
+  const trusted = dial(cleanup, server, 'wss');
   await once(trusted, 'open');
   assert.equal(trusted.state, 'open');
-  const mismatch = dial(t, server, 'wss', '127.0.0.1');
+  const mismatch = dial(cleanup, server, 'wss', '127.0.0.1');
   const outcome = await new Promise(resolve => {
     mismatch.once('open', () => resolve('open'));
     mismatch.once('error', error => resolve(error.code));
@@ -124,9 +138,10 @@ test('WSS accepts trusted hostname but rejects trusted certificate for another h
 });
 
 test('close cancels pending request, emits close once, and never accepts a late upgrade', async t => {
-  const server = await serverFor(t);
+  const cleanup = createCleanupStack(t);
+  const server = await serverFor(cleanup);
   const pending = once(server, 'upgrade');
-  const client = dial(t, server);
+  const client = dial(cleanup, server);
   let opens = 0, closes = 0, errors = 0;
   client.on('open', () => opens++);
   client.on('close', () => closes++);
@@ -145,10 +160,11 @@ test('close cancels pending request, emits close once, and never accepts a late 
 });
 
 test('upgrade wait expires and closes a silent HTTP connection', async t => {
-  const server = await serverFor(t);
+  const cleanup = createCleanupStack(t);
+  const server = await serverFor(cleanup);
   const pending = once(server, 'upgrade');
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const client = dial(t, server, 'ws', 'localhost', { handshakeTimeoutMs: 1000 });
+  const client = dial(cleanup, server, 'ws', 'localhost', { handshakeTimeoutMs: 1000 });
   const errors = [], closes = [];
   client.on('error', error => errors.push(error.message));
   client.on('close', code => closes.push(code));
@@ -170,19 +186,21 @@ test('keepalive options reject invalid bounds before dialing and accept zero to 
   for (const pongTimeoutMs of [0, -1, NaN, Infinity, 0.5, 2_147_483_648]) {
     assert.throws(() => new WsClient('ws://localhost:1', {}, { pongTimeoutMs }), /invalid pongTimeoutMs/);
   }
-  const server = await serverFor(t);
+  const cleanup = createCleanupStack(t);
+  const server = await serverFor(cleanup);
   server.on('upgrade', (req, socket) => {
     upgrade(req, socket);
     socket.on('data', () => {});
   });
-  const client = dial(t, server, 'ws', 'localhost', { pingIntervalMs: 0, pongTimeoutMs: 20 });
+  const client = dial(cleanup, server, 'ws', 'localhost', { pingIntervalMs: 0, pongTimeoutMs: 20 });
   await once(client, 'open');
   await delay(100);
   assert.equal(client.state, 'open');
 });
 
 test('keepalive closes a silent server connection after ping/pong timeout', async t => {
-  const server = await serverFor(t);
+  const cleanup = createCleanupStack(t);
+  const server = await serverFor(cleanup);
   let pings = 0;
   server.on('upgrade', (req, socket) => {
     upgrade(req, socket);
@@ -200,7 +218,7 @@ test('keepalive closes a silent server connection after ping/pong timeout', asyn
       }
     });
   });
-  const client = dial(t, server, 'ws', 'localhost', { pingIntervalMs: 40, pongTimeoutMs: 60 });
+  const client = dial(cleanup, server, 'ws', 'localhost', { pingIntervalMs: 40, pongTimeoutMs: 60 });
   const errors = [];
   client.on('error', err => errors.push(err.message));
   const closed = new Promise((resolve, reject) => {
@@ -216,7 +234,8 @@ test('keepalive closes a silent server connection after ping/pong timeout', asyn
 });
 
 test('keepalive stays open when server replies with RFC6455 pong or sends data frames', async t => {
-  const server = await serverFor(t);
+  const cleanup = createCleanupStack(t);
+  const server = await serverFor(cleanup);
   let pongsSent = 0;
   server.on('upgrade', (req, socket) => {
     upgrade(req, socket);
@@ -243,7 +262,7 @@ test('keepalive stays open when server replies with RFC6455 pong or sends data f
       }
     });
   });
-  const client = dial(t, server, 'ws', 'localhost', { pingIntervalMs: 30, pongTimeoutMs: 45 });
+  const client = dial(cleanup, server, 'ws', 'localhost', { pingIntervalMs: 30, pongTimeoutMs: 45 });
   await once(client, 'open');
   await delay(180);
   assert.equal(client.state, 'open');
@@ -251,14 +270,15 @@ test('keepalive stays open when server replies with RFC6455 pong or sends data f
 });
 
 test('keepalive stays open when server sends application frames without pong', async t => {
-  const server = await serverFor(t);
+  const cleanup = createCleanupStack(t);
+  const server = await serverFor(cleanup);
   let serverSocket = null;
   server.on('upgrade', (req, socket) => {
     serverSocket = socket;
     upgrade(req, socket);
     socket.on('data', () => {});
   });
-  const client = dial(t, server, 'ws', 'localhost', { pingIntervalMs: 35, pongTimeoutMs: 55 });
+  const client = dial(cleanup, server, 'ws', 'localhost', { pingIntervalMs: 35, pongTimeoutMs: 55 });
   await once(client, 'open');
   const timer = setInterval(() => {
     if (serverSocket && !serverSocket.destroyed) {
@@ -266,7 +286,7 @@ test('keepalive stays open when server sends application frames without pong', a
       serverSocket.write(Buffer.concat([Buffer.from([0x81, msg.length]), msg]));
     }
   }, 25);
-  t.after(() => clearInterval(timer));
+  cleanup.add(() => clearInterval(timer));
   await delay(180);
   assert.equal(client.state, 'open');
 });
@@ -584,13 +604,14 @@ function buildServerFrame(opcode, fin, payload, masked = false) {
 }
 
 test('WsClient parses split 2/4/10-byte headers, masked & unmasked payloads, and coalesced frames', async t => {
-  const server = await serverFor(t);
+  const cleanup = createCleanupStack(t);
+  const server = await serverFor(cleanup);
   let serverSocket = null;
   server.on('upgrade', (req, socket) => {
     upgrade(req, socket);
     serverSocket = socket;
   });
-  const client = dial(t, server, 'ws', 'localhost', { pingIntervalMs: 0 });
+  const client = dial(cleanup, server, 'ws', 'localhost', { pingIntervalMs: 0 });
   const received = [];
   client.on('message', (data, isBinary) => received.push({ data: Buffer.from(data), isBinary }));
   await once(client, 'open');
@@ -626,13 +647,14 @@ test('WsClient parses split 2/4/10-byte headers, masked & unmasked payloads, and
 });
 
 test('WsClient immediately rejects oversize 64-bit header (> 64MiB) without waiting for payload', async t => {
-  const server = await serverFor(t);
+  const cleanup = createCleanupStack(t);
+  const server = await serverFor(cleanup);
   let serverSocket = null;
   server.on('upgrade', (req, socket) => {
     upgrade(req, socket);
     serverSocket = socket;
   });
-  const client = dial(t, server, 'ws', 'localhost', { pingIntervalMs: 0 });
+  const client = dial(cleanup, server, 'ws', 'localhost', { pingIntervalMs: 0 });
   const errors = [];
   client.on('error', err => errors.push(err.message));
   const closed = new Promise(resolve => client.once('close', (code, reason) => resolve([code, reason])));
@@ -655,15 +677,16 @@ test('WsClient immediately rejects oversize 64-bit header (> 64MiB) without wait
 });
 
 test('WsClient stops parsing trailing frames in the same TCP chunk after close frame or synchronous abandon', async t => {
+  const cleanup = createCleanupStack(t);
   // Case A: close frame followed by data frame in the same chunk
   {
-    const server = await serverFor(t);
+    const server = await serverFor(cleanup);
     let serverSocket = null;
     server.on('upgrade', (req, socket) => {
       upgrade(req, socket);
       serverSocket = socket;
     });
-    const client = dial(t, server, 'ws', 'localhost', { pingIntervalMs: 0 });
+    const client = dial(cleanup, server, 'ws', 'localhost', { pingIntervalMs: 0 });
     const msgs = [];
     client.on('message', data => msgs.push(data.toString('utf8')));
     const closed = once(client, 'close');
@@ -683,13 +706,13 @@ test('WsClient stops parsing trailing frames in the same TCP chunk after close f
 
   // Case B: listener synchronously abandons connection on first frame in a coalesced chunk
   {
-    const server = await serverFor(t);
+    const server = await serverFor(cleanup);
     let serverSocket = null;
     server.on('upgrade', (req, socket) => {
       upgrade(req, socket);
       serverSocket = socket;
     });
-    const client = dial(t, server, 'ws', 'localhost', { pingIntervalMs: 0 });
+    const client = dial(cleanup, server, 'ws', 'localhost', { pingIntervalMs: 0 });
     const msgs = [];
     client.on('message', data => {
       msgs.push(data.toString('utf8'));
