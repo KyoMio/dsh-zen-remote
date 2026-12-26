@@ -852,6 +852,7 @@ function buildCappedCandidates(
   pool: readonly string[],
   reserved: readonly (string | null | undefined)[],
   limit = MAX_PUNCH_CANDIDATES,
+  minIpv6 = MIN_IPV6_LAN_ENDPOINTS,
 ): string[] {
   const validReserved: string[] = []
   const reservedSet = new Set<string>()
@@ -862,6 +863,8 @@ function buildCappedCandidates(
     }
   }
   const maxOther = Math.max(0, limit - validReserved.length)
+  const reservedIpv6Count = validReserved.reduce((count, ep) => count + (ep.startsWith('[') ? 1 : 0), 0)
+  const remainingMinIpv6 = Math.max(0, minIpv6 - reservedIpv6Count)
   const nonReservedPool: string[] = []
   const seen = new Set<string>()
   for (const ep of pool) {
@@ -871,7 +874,7 @@ function buildCappedCandidates(
       nonReservedPool.push(ep)
     }
   }
-  const selectedOther = new Set(capDualStackEndpoints(nonReservedPool, maxOther))
+  const selectedOther = new Set(capDualStackEndpoints(nonReservedPool, maxOther, remainingMinIpv6))
   const result: string[] = []
   const emitted = new Set<string>()
   for (const ep of pool) {
@@ -897,6 +900,7 @@ function syncSessionCandidates(
   nextReflexive: string | null,
   explicitReflexive: boolean,
   mode: CandidateSyncMode,
+  minIpv6 = MIN_IPV6_LAN_ENDPOINTS,
 ): { candidates: string[]; reflexiveEndpoint: string | null } {
   const activeEndpoint =
     existing.state === 'direct' &&
@@ -929,7 +933,7 @@ function syncSessionCandidates(
     pool.push(effectiveReflexive)
   }
   return {
-    candidates: buildCappedCandidates(pool, [activeEndpoint, effectiveReflexive]),
+    candidates: buildCappedCandidates(pool, [activeEndpoint, effectiveReflexive], MAX_PUNCH_CANDIDATES, minIpv6),
     reflexiveEndpoint: effectiveReflexive,
   }
 }
@@ -1650,11 +1654,12 @@ export class PeerPunchManager {
         }
       }
     }
+    const candidateMinIpv6 = this.candidateMinIpv6Quota()
     const existing = this.sessions.get(nodeId)
     let preservedEndpoint: string | null = null
     if (existing) {
       if (existing.state === 'direct' && existing.peerPublicKeyHex === peer.peerPublicKeyHex && existing.ciphers) {
-        const synced = syncSessionCandidates(existing, lanCandidates, nextReflexive, explicitReflexive, syncMode)
+        const synced = syncSessionCandidates(existing, lanCandidates, nextReflexive, explicitReflexive, syncMode, candidateMinIpv6)
         existing.reflexiveEndpoint = synced.reflexiveEndpoint
         existing.candidates = synced.candidates
         existing.predictedTargets = []
@@ -1666,7 +1671,7 @@ export class PeerPunchManager {
       if (existing.state === 'punching' && existing.peerPublicKeyHex === peer.peerPublicKeyHex) {
         if (!this.isWindowLive(existing)) {
           this.onPunchWindowExpired(existing)
-          const synced = syncSessionCandidates(existing, lanCandidates, nextReflexive, explicitReflexive, syncMode)
+          const synced = syncSessionCandidates(existing, lanCandidates, nextReflexive, explicitReflexive, syncMode, candidateMinIpv6)
           existing.reflexiveEndpoint = synced.reflexiveEndpoint
           existing.candidates = synced.candidates
           const predictionPeer: PunchPeerInfo = explicitReflexive
@@ -1682,7 +1687,7 @@ export class PeerPunchManager {
           return
         }
         const prevCandidates = new Set(existing.candidates)
-        const synced = syncSessionCandidates(existing, lanCandidates, nextReflexive, explicitReflexive, syncMode)
+        const synced = syncSessionCandidates(existing, lanCandidates, nextReflexive, explicitReflexive, syncMode, candidateMinIpv6)
         existing.reflexiveEndpoint = synced.reflexiveEndpoint
         existing.candidates = synced.candidates
         const addedCandidates = synced.candidates.filter((ep) => !prevCandidates.has(ep))
@@ -1728,6 +1733,8 @@ export class PeerPunchManager {
     const candidates = buildCappedCandidates(
       basePool,
       [nextReflexive, preservedEndpoint],
+      MAX_PUNCH_CANDIDATES,
+      candidateMinIpv6,
     )
     const predictedTargets = buildPredictedEndpoints(peer, candidates)
     const retryBudget =
@@ -2162,6 +2169,15 @@ export class PeerPunchManager {
       if (parsed.family === 4) return port4 > 0 && parsed.port === port4
       return port6 > 0 && parsed.port === port6
     })
+  }
+
+  private supportsIpv6(): boolean {
+    if (this.closed) return false
+    return this.socket6 !== null || this.recoveringSocket6
+  }
+
+  private candidateMinIpv6Quota(): number {
+    return this.supportsIpv6() ? MIN_IPV6_LAN_ENDPOINTS : 0
   }
 
   private socketForFamily(family: 4 | 6): DgramSocket | null {
