@@ -303,7 +303,7 @@ function ChangeEmailSection(props: {
           <p className="field-hint" style={{ margin: '0 0 4px' }}>
             {t('auth.codeHint')}
           </p>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div className="otp-row">
             <OtpInput
               id="account-email-otp"
               value={otpCode}
@@ -320,7 +320,6 @@ function ChangeEmailSection(props: {
               disabled={busy || cooldown.seconds > 0}
               title={cooldown.seconds > 0 ? t('auth.resendCooldown', { n: cooldown.seconds }) : undefined}
               onClick={() => void resend()}
-              style={{ flex: 'none', whiteSpace: 'nowrap' }}
             >
               {cooldown.seconds > 0 ? t('auth.resendCooldown', { n: cooldown.seconds }) : t('auth.sendCode')}
             </button>

@@ -331,7 +331,7 @@ export function LoginView(props: LoginViewProps) {
       <p className="field-hint" style={{ margin: '0 0 4px' }}>
         {t('auth.codeHint')}
       </p>
-      <div style={{ display: 'flex', gap: 8 }}>
+      <div className="otp-row">
         <OtpInput id="login-otp" value={otpCode} required onChange={setOtpCode} t={t} />
         <button
           type="button"
@@ -339,7 +339,6 @@ export function LoginView(props: LoginViewProps) {
           disabled={busy || !emailLooksComplete(email) || cooldown.seconds > 0}
           title={cooldown.seconds > 0 ? t('auth.resendCooldown', { n: cooldown.seconds }) : undefined}
           onClick={() => void handleSendCode()}
-          style={{ flex: 'none', whiteSpace: 'nowrap' }}
         >
           {cooldown.seconds > 0 ? t('auth.resendCooldown', { n: cooldown.seconds }) : t('auth.sendCode')}
         </button>
@@ -355,7 +354,7 @@ export function LoginView(props: LoginViewProps) {
   return (
     <ContentRoot className="login-view">
       {/* 登录前右上角轻控件：语言 + 主题，与主界面共用同一份状态（GC-8） */}
-      <div style={{ position: 'fixed', top: 16, right: 16, zIndex: 10, display: 'flex', gap: 8 }}>
+      <div className="login-toolbar">
         <button
           type="button"
           className="btn ghost"
