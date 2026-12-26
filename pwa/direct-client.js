@@ -7,6 +7,14 @@
   var NativeFetch = window.fetch.bind(window)
   var NativeWebSocket = window.WebSocket
   var MAX_CHUNK_BYTES = 16384
+  var BINARY_PROTOCOL_VERSION = 2
+  var BIN_MAGIC_0 = 0x5a
+  var BIN_MAGIC_1 = 0x52
+  var BIN_FRAME_REQ_CHUNK = 0x01
+  var BIN_FRAME_RES_CHUNK = 0x02
+  var BIN_FRAME_WS_FRAME = 0x03
+  var BIN_FRAME_WS_FRAME_CHUNK = 0x04
+  var BIN_FLAG_WS_BINARY = 0x01
   var WS_CONNECTING = 0
   var WS_OPEN = 1
   var WS_CLOSING = 2
@@ -14,6 +22,7 @@
   var mode = 'road-b' // 'road-b' | 'direct'
   var pc = null
   var dc = null
+  var dcBinaryEnabled = false
   var sessionId = null
   var pendingHttp = new Map() // id -> { resolve, reject, controller, writer }
   var pendingWs = new Map()   // id -> wrapper
@@ -312,6 +321,41 @@
     return btoa(s)
   }
 
+  function encodeBinaryDataFrame(type, flags, id, payload, seq, total) {
+    var idBytes = getTextEncoder().encode(String(id))
+    if (idBytes.length === 0 || idBytes.length > 255) return null
+    var isChunk = type === BIN_FRAME_WS_FRAME_CHUNK
+    var headerLen = 5 + idBytes.length + (isChunk ? 8 : 0)
+    var payloadLen = payload ? payload.byteLength : 0
+    var out = new Uint8Array(headerLen + payloadLen)
+    out[0] = BIN_MAGIC_0
+    out[1] = BIN_MAGIC_1
+    out[2] = type
+    out[3] = flags & 0xff
+    out[4] = idBytes.length
+    out.set(idBytes, 5)
+    var off = 5 + idBytes.length
+    if (isChunk) {
+      var s = seq >>> 0
+      var t = total >>> 0
+      out[off] = (s >>> 24) & 0xff
+      out[off + 1] = (s >>> 16) & 0xff
+      out[off + 2] = (s >>> 8) & 0xff
+      out[off + 3] = s & 0xff
+      out[off + 4] = (t >>> 24) & 0xff
+      out[off + 5] = (t >>> 16) & 0xff
+      out[off + 6] = (t >>> 8) & 0xff
+      out[off + 7] = t & 0xff
+      off += 8
+    }
+    if (payloadLen > 0) out.set(payload, off)
+    return out
+  }
+
+  function readUint32BE(bytes, off) {
+    return (((bytes[off] << 24) >>> 0) + (bytes[off + 1] << 16) + (bytes[off + 2] << 8) + bytes[off + 3]) >>> 0
+  }
+
   function getDcBufferedAmount(channel) {
     if (!channel) return 0
     var n = channel.bufferedAmount
@@ -581,6 +625,7 @@
     var peer = pc
     dc = null
     pc = null
+    dcBinaryEnabled = false
     var httpList = []
     pendingHttp.forEach(function (entry) { httpList.push(entry) })
     pendingHttp.clear()
@@ -703,9 +748,89 @@
     }, HEARTBEAT_INTERVAL_MS)
   }
 
+  function handleResChunk(id, bytes) {
+    var hc = pendingHttp.get(id)
+    if (hc && hc.controller && bytes && bytes.byteLength > 0) {
+      hc.controller.enqueue(bytes)
+    }
+  }
+
+  function handleWsFrame(id, bytes, isBin) {
+    var ws = pendingWs.get(id)
+    if (ws) ws._messageFromBridge(bytes, isBin)
+  }
+
+  function handleWsFrameChunk(id, seq, total, chunkBytes, isBin) {
+    var ws = pendingWs.get(id)
+    if (!ws) return
+    var entry = ws._rxChunks
+    if (!entry) {
+      if (seq !== 0 || total <= 0 || total > 8192) {
+        fallbackToRoadB('ws-chunk-mismatch', true)
+        return
+      }
+      entry = { total: total, binary: isBin, parts: new Array(total), received: 0, bytes: 0 }
+      ws._rxChunks = entry
+    }
+    if (total !== entry.total || seq !== entry.received || seq < 0 || seq >= entry.total || entry.bytes + chunkBytes.byteLength > 64 * 1024 * 1024) {
+      ws._rxChunks = null
+      fallbackToRoadB('ws-chunk-mismatch', true)
+      return
+    }
+    entry.parts[seq] = chunkBytes
+    entry.received += 1
+    entry.bytes += chunkBytes.byteLength
+    if (entry.received === entry.total) {
+      ws._rxChunks = null
+      var full = new Uint8Array(entry.bytes)
+      var offset = 0
+      for (var ci = 0; ci < entry.parts.length; ci += 1) {
+        var part = entry.parts[ci]
+        full.set(part, offset)
+        offset += part.byteLength
+      }
+      ws._messageFromBridge(full, entry.binary)
+    }
+  }
+
+  function handleDcBinaryMessage(bytes) {
+    if (!bytes || bytes.byteLength < 6 || bytes[0] !== BIN_MAGIC_0 || bytes[1] !== BIN_MAGIC_1) return
+    var type = bytes[2]
+    var flags = bytes[3]
+    var idLen = bytes[4]
+    if (idLen === 0 || 5 + idLen > bytes.byteLength) return
+    var id = getTextDecoder().decode(bytes.subarray(5, 5 + idLen))
+    var off = 5 + idLen
+    if (type === BIN_FRAME_RES_CHUNK) {
+      handleResChunk(id, bytes.subarray(off))
+      return
+    }
+    if (type === BIN_FRAME_WS_FRAME) {
+      handleWsFrame(id, bytes.subarray(off), (flags & BIN_FLAG_WS_BINARY) !== 0)
+      return
+    }
+    if (type === BIN_FRAME_WS_FRAME_CHUNK) {
+      if (off + 8 > bytes.byteLength) return
+      var seq = readUint32BE(bytes, off)
+      var total = readUint32BE(bytes, off + 4)
+      handleWsFrameChunk(id, seq, total, bytes.subarray(off + 8), (flags & BIN_FLAG_WS_BINARY) !== 0)
+    }
+  }
+
   function onDcMessage(ev) {
-    var msg
-    try { msg = JSON.parse(ev.data) } catch (e) { return }
+    var raw = ev ? ev.data : null
+    var msg = null
+    var binBytes = null
+    if (typeof raw === 'string') {
+      try { msg = JSON.parse(raw) } catch (e) { return }
+      if (!msg || typeof msg !== 'object') return
+    } else if (raw instanceof ArrayBuffer || Object.prototype.toString.call(raw) === '[object ArrayBuffer]') {
+      binBytes = new Uint8Array(raw)
+    } else if (raw && ArrayBuffer.isView(raw)) {
+      binBytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+    } else {
+      return
+    }
     var settledResumeProbe = false
     if (resumeProbeTimer) {
       clearTimeout(resumeProbeTimer)
@@ -713,6 +838,11 @@
       settledResumeProbe = true
     }
     lastPongAt = Date.now()
+    if (binBytes !== null) {
+      if (settledResumeProbe) reconcileIceAfterResume()
+      handleDcBinaryMessage(binBytes)
+      return
+    }
     var t = msg.t
     if (t === 'pong') {
       if (settledResumeProbe) reconcileIceAfterResume()
@@ -720,6 +850,20 @@
       return
     }
     if (settledResumeProbe) reconcileIceAfterResume()
+    if (t === 'hello') {
+      var canBin = msg.binary === true
+      dcBinaryEnabled = canBin
+      try {
+        if (dc && dc.readyState === 'open') {
+          dc.send(JSON.stringify({ t: 'helloAck', v: BINARY_PROTOCOL_VERSION, binary: canBin }))
+        }
+      } catch (e) {}
+      return
+    }
+    if (t === 'helloAck') {
+      dcBinaryEnabled = msg.binary === true
+      return
+    }
     var id = msg.id
     if (t === 'res') {
       var h = pendingHttp.get(id)
@@ -744,9 +888,8 @@
       return
     }
     if (t === 'resChunk') {
-      var hc = pendingHttp.get(id)
-      if (hc && hc.controller && msg.dataB64) {
-        hc.controller.enqueue(b64ToBytes(msg.dataB64))
+      if (msg.dataB64) {
+        handleResChunk(id, b64ToBytes(msg.dataB64))
       }
       return
     }
@@ -766,39 +909,12 @@
     var ws = pendingWs.get(id)
     if (ws) {
       if (t === 'wsOpenAck') ws._openFromBridge()
-      else if (t === 'wsFrame') ws._messageFromBridge(msg.dataB64 ? b64ToBytes(msg.dataB64) : new Uint8Array(0), Boolean(msg.binary))
+      else if (t === 'wsFrame') handleWsFrame(id, msg.dataB64 ? b64ToBytes(msg.dataB64) : new Uint8Array(0), Boolean(msg.binary))
       else if (t === 'wsFrameChunk') {
         var seq = msg.seq | 0
         var total = msg.total | 0
         var chunkBytes = msg.dataB64 ? b64ToBytes(msg.dataB64) : new Uint8Array(0)
-        var entry = ws._rxChunks
-        if (!entry) {
-          if (seq !== 0 || total <= 0 || total > 8192) {
-            fallbackToRoadB('ws-chunk-mismatch', true)
-            return
-          }
-          entry = { total: total, binary: Boolean(msg.binary), parts: new Array(total), received: 0, bytes: 0 }
-          ws._rxChunks = entry
-        }
-        if (total !== entry.total || seq !== entry.received || seq < 0 || seq >= entry.total || entry.bytes + chunkBytes.length > 64 * 1024 * 1024) {
-          ws._rxChunks = null
-          fallbackToRoadB('ws-chunk-mismatch', true)
-          return
-        }
-        entry.parts[seq] = chunkBytes
-        entry.received += 1
-        entry.bytes += chunkBytes.length
-        if (entry.received === entry.total) {
-          ws._rxChunks = null
-          var full = new Uint8Array(entry.bytes)
-          var offset = 0
-          for (var ci = 0; ci < entry.parts.length; ci += 1) {
-            var part = entry.parts[ci]
-            full.set(part, offset)
-            offset += part.length
-          }
-          ws._messageFromBridge(full, entry.binary)
-        }
+        handleWsFrameChunk(id, seq, total, chunkBytes, Boolean(msg.binary))
       } else if (t === 'wsClose') {
         pendingWs.delete(id)
         ws._rxChunks = null
@@ -1084,6 +1200,7 @@
     try {
       peer = new RTCPeerConnection({ iceServers: iceServers, iceTransportPolicy: iceTransportPolicy })
       channel = peer.createDataChannel('dsh-direct')
+      channel.binaryType = 'arraybuffer'
     } catch (e) {
       try { if (peer) peer.close() } catch (e2) {}
       connecting = false
@@ -1092,6 +1209,7 @@
     }
     pc = peer
     dc = channel
+    dcBinaryEnabled = false
     clearDcOutbound('channel-replaced')
     try { channel.bufferedAmountLowThreshold = DC_BUFFERED_LOW_THRESHOLD } catch (e) {}
 
@@ -1531,7 +1649,8 @@
                 return
               }
               var slice = bodyBytes.subarray(off, Math.min(bodyBytes.length, off + MAX_CHUNK_BYTES))
-              if (!sendHttpPayload(JSON.stringify({ t: 'reqChunk', id: id, dataB64: bytesToB64(slice) }), false)) {
+              var reqChunkWire = dcBinaryEnabled ? encodeBinaryDataFrame(BIN_FRAME_REQ_CHUNK, 0, id, slice) : null
+              if (!sendHttpPayload(reqChunkWire || JSON.stringify({ t: 'reqChunk', id: id, dataB64: bytesToB64(slice) }), false)) {
                 return
               }
               off += MAX_CHUNK_BYTES
@@ -1642,13 +1761,20 @@
           : getTextEncoder().encode(String(data))
         var frames = []
         var totalWireBytes = 0
+        var binFlags = isBin ? BIN_FLAG_WS_BINARY : 0
         if (bytes.length <= MAX_CHUNK_BYTES) {
-          var singlePayload = JSON.stringify({ t: 'wsFrame', id: id, dataB64: bytesToB64(bytes), binary: isBin })
+          var singlePayload = dcBinaryEnabled
+            ? encodeBinaryDataFrame(BIN_FRAME_WS_FRAME, binFlags, id, bytes)
+            : null
+          if (!singlePayload) {
+            singlePayload = JSON.stringify({ t: 'wsFrame', id: id, dataB64: bytesToB64(bytes), binary: isBin })
+          }
           var singleBytes = bytes.length
-          totalWireBytes = singlePayload.length
+          var singleWireBytes = typeof singlePayload === 'string' ? singlePayload.length : singlePayload.byteLength
+          totalWireBytes = singleWireBytes
           frames.push({
             payload: singlePayload,
-            bytes: singlePayload.length,
+            bytes: singleWireBytes,
             errReason: 'ws-send-err',
             isCancelled: isWsCancelled,
             onSent: function () {
@@ -1664,12 +1790,18 @@
           var total = Math.ceil(bytes.length / MAX_CHUNK_BYTES)
           for (var seq = 0, off = 0; off < bytes.length; seq += 1, off += MAX_CHUNK_BYTES) {
             var slice = bytes.subarray(off, Math.min(bytes.length, off + MAX_CHUNK_BYTES))
-            var chunkPayload = JSON.stringify({ t: 'wsFrameChunk', id: id, seq: seq, total: total, binary: isBin, dataB64: bytesToB64(slice) })
+            var chunkPayload = dcBinaryEnabled
+              ? encodeBinaryDataFrame(BIN_FRAME_WS_FRAME_CHUNK, binFlags, id, slice, seq, total)
+              : null
+            if (!chunkPayload) {
+              chunkPayload = JSON.stringify({ t: 'wsFrameChunk', id: id, seq: seq, total: total, binary: isBin, dataB64: bytesToB64(slice) })
+            }
             var chunkLen = slice.length
-            totalWireBytes += chunkPayload.length
+            var chunkWireBytes = typeof chunkPayload === 'string' ? chunkPayload.length : chunkPayload.byteLength
+            totalWireBytes += chunkWireBytes
             frames.push({
               payload: chunkPayload,
-              bytes: chunkPayload.length,
+              bytes: chunkWireBytes,
               errReason: 'ws-send-err',
               isCancelled: isWsCancelled,
               onSent: (function (len) {

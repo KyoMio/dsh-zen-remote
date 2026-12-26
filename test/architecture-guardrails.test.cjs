@@ -1289,8 +1289,11 @@ function scanWebRtcDirectProtocolViolations({ bridgeText, clientText }) {
   const bridgeSf = ts.createSourceFile('src/hosted-pwa/direct-bridge.ts', bridgeText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
   let maxChunkBytes = null
   let maxDcMsgBytes = null
-  let hasSendJsonWireCap = false
+  let hasEnqueueWireCap = false
+  let sendJsonEnqueues = false
+  let sendBinaryEnqueues = false
   const sendMessageCalls = []
+  const sendMessageBinaryCalls = []
 
   const visitBridge = (node, enclosingMethod) => {
     let nextMethod = enclosingMethod
@@ -1303,8 +1306,17 @@ function scanWebRtcDirectProtocolViolations({ bridgeText, clientText }) {
       if (node.name.text === 'MAX_DC_MESSAGE_BYTES') maxDcMsgBytes = evalNumericLiteralExpr(node.initializer)
     }
 
-    if (nextMethod === '#sendJson' && ts.isIdentifier(node) && node.text === 'MAX_DC_MESSAGE_BYTES') {
-      hasSendJsonWireCap = true
+    if (nextMethod === '#enqueueOutbound' && ts.isIdentifier(node) && node.text === 'MAX_DC_MESSAGE_BYTES') {
+      hasEnqueueWireCap = true
+    }
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      ts.isPrivateIdentifier(node.expression.name) &&
+      node.expression.name.text === '#enqueueOutbound'
+    ) {
+      if (nextMethod === '#sendJson') sendJsonEnqueues = true
+      if (nextMethod === '#sendBinary') sendBinaryEnqueues = true
     }
 
     if (
@@ -1325,14 +1337,16 @@ function scanWebRtcDirectProtocolViolations({ bridgeText, clientText }) {
     if (
       ts.isCallExpression(node) &&
       ts.isPropertyAccessExpression(node.expression) &&
-      node.expression.name.text === 'sendMessage'
+      (node.expression.name.text === 'sendMessage' || node.expression.name.text === 'sendMessageBinary')
     ) {
-      sendMessageCalls.push({ line: lineOf(bridgeSf, node), method: nextMethod, parentKind: node.parent?.kind })
+      const fnName = node.expression.name.text
+      const bucket = fnName === 'sendMessage' ? sendMessageCalls : sendMessageBinaryCalls
+      bucket.push({ line: lineOf(bridgeSf, node), method: nextMethod, parentKind: node.parent?.kind })
       if (nextMethod !== '#pumpOutQueue') {
-        offenders.push(`direct-bridge:${lineOf(bridgeSf, node)} sendMessage() called outside #pumpOutQueue`)
+        offenders.push(`direct-bridge:${lineOf(bridgeSf, node)} ${fnName}() called outside #pumpOutQueue`)
       }
       if (!ts.isExpressionStatement(node.parent)) {
-        offenders.push(`direct-bridge:${lineOf(bridgeSf, node)} sendMessage() return value must not be inspected (false means queued, not dropped)`)
+        offenders.push(`direct-bridge:${lineOf(bridgeSf, node)} ${fnName}() return value must not be inspected (false means queued, not dropped)`)
       }
     }
     ts.forEachChild(node, (child) => visitBridge(child, nextMethod))
@@ -1342,11 +1356,14 @@ function scanWebRtcDirectProtocolViolations({ bridgeText, clientText }) {
   if (sendMessageCalls.length !== 1) {
     offenders.push(`direct-bridge: expected exactly 1 sendMessage() site inside #pumpOutQueue, found ${sendMessageCalls.length}`)
   }
+  if (sendMessageBinaryCalls.length !== 1) {
+    offenders.push(`direct-bridge: expected exactly 1 sendMessageBinary() site inside #pumpOutQueue, found ${sendMessageBinaryCalls.length}`)
+  }
   if (maxChunkBytes === null || maxChunkBytes > 65536) {
     offenders.push(`direct-bridge: MAX_CHUNK_BYTES must be <= 65536 (got ${String(maxChunkBytes)})`)
   }
-  if (maxDcMsgBytes === null || maxDcMsgBytes >= 262144 || !hasSendJsonWireCap) {
-    offenders.push(`direct-bridge: MAX_DC_MESSAGE_BYTES must be < 262144 and enforced inside #sendJson (got ${String(maxDcMsgBytes)}, guarded=${hasSendJsonWireCap})`)
+  if (maxDcMsgBytes === null || maxDcMsgBytes >= 262144 || !hasEnqueueWireCap || !sendJsonEnqueues || !sendBinaryEnqueues) {
+    offenders.push(`direct-bridge: MAX_DC_MESSAGE_BYTES must be < 262144 and enforced inside #enqueueOutbound for both #sendJson and #sendBinary (got ${String(maxDcMsgBytes)}, guarded=${hasEnqueueWireCap}, json=${sendJsonEnqueues}, bin=${sendBinaryEnqueues})`)
   }
 
   // Client AST checks
@@ -1387,6 +1404,7 @@ function scanWebRtcDirectProtocolViolations({ bridgeText, clientText }) {
     offenders.push('direct-client: onDcMessage function missing')
   } else {
     let lastPongAssignPos = null
+    let binaryDispatchPos = null
     let pongBranchPos = null
     const scanOnDc = (node) => {
       if (
@@ -1398,14 +1416,28 @@ function scanWebRtcDirectProtocolViolations({ bridgeText, clientText }) {
       ) {
         lastPongAssignPos = node.getStart(clientSf)
       }
+      if (
+        binaryDispatchPos === null &&
+        ts.isCallExpression(node) &&
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === 'handleDcBinaryMessage'
+      ) {
+        binaryDispatchPos = node.getStart(clientSf)
+      }
       if (pongBranchPos === null && ts.isStringLiteralLike(node) && node.text === 'pong') {
         pongBranchPos = node.getStart(clientSf)
       }
       ts.forEachChild(node, scanOnDc)
     }
     ts.forEachChild(onDcMessageFn.body, scanOnDc)
-    if (lastPongAssignPos === null || pongBranchPos === null || lastPongAssignPos > pongBranchPos) {
-      offenders.push('direct-client: onDcMessage must refresh lastPongAt before branching on pong')
+    if (
+      lastPongAssignPos === null ||
+      binaryDispatchPos === null ||
+      pongBranchPos === null ||
+      lastPongAssignPos > binaryDispatchPos ||
+      lastPongAssignPos > pongBranchPos
+    ) {
+      offenders.push('direct-client: onDcMessage must refresh lastPongAt before branching on binary frames or pong')
     }
   }
 
@@ -1416,7 +1448,7 @@ test('⑨ WebRTC DataChannel protocol invariants (single queued send, no false-r
   const realBridge = read('src/hosted-pwa/direct-bridge.ts')
   const realClient = read('pwa/direct-client.js')
 
-  // Negative proof (a): unqueued direct sendMessage() outside #pumpOutQueue
+  // Negative proof (a): unqueued direct sendMessage() / sendMessageBinary() outside #pumpOutQueue
   const badDirectSend = scanWebRtcDirectProtocolViolations({
     bridgeText: realBridge.replace(
       'this.#sendJson(session, dc, { t: \'wsFrame\', id, dataB64: payload.toString(\'base64\'), binary })',
@@ -1424,14 +1456,29 @@ test('⑨ WebRTC DataChannel protocol invariants (single queued send, no false-r
     ),
     clientText: realClient,
   })
-  assert.ok(badDirectSend.some((msg) => msg.includes('outside #pumpOutQueue')), `missed direct sendMessage: ${JSON.stringify(badDirectSend)}`)
+  assert.ok(badDirectSend.some((msg) => msg.includes('sendMessage() called outside #pumpOutQueue')), `missed direct sendMessage: ${JSON.stringify(badDirectSend)}`)
 
-  // Negative proof (b): testing sendMessage() return value to retry-on-false
+  const badDirectBinarySend = scanWebRtcDirectProtocolViolations({
+    bridgeText: realBridge.replace(
+      'this.#sendBinary(session, dc, bin)',
+      'dc.sendMessageBinary(bin)',
+    ),
+    clientText: realClient,
+  })
+  assert.ok(badDirectBinarySend.some((msg) => msg.includes('sendMessageBinary() called outside #pumpOutQueue')), `missed direct sendMessageBinary: ${JSON.stringify(badDirectBinarySend)}`)
+
+  // Negative proof (b): testing sendMessage() / sendMessageBinary() return value to retry-on-false
   const badRetry = scanWebRtcDirectProtocolViolations({
     bridgeText: realBridge.replace('dc.sendMessage(head)', 'if (!dc.sendMessage(head)) session.outQueue.unshift(head)'),
     clientText: realClient,
   })
-  assert.ok(badRetry.some((msg) => msg.includes('must not be inspected')), `missed retry-on-false: ${JSON.stringify(badRetry)}`)
+  assert.ok(badRetry.some((msg) => msg.includes('sendMessage() return value must not be inspected')), `missed retry-on-false: ${JSON.stringify(badRetry)}`)
+
+  const badBinaryRetry = scanWebRtcDirectProtocolViolations({
+    bridgeText: realBridge.replace('dc.sendMessageBinary(head)', 'if (!dc.sendMessageBinary(head)) session.outQueue.unshift(head)'),
+    clientText: realClient,
+  })
+  assert.ok(badBinaryRetry.some((msg) => msg.includes('sendMessageBinary() return value must not be inspected')), `missed binary retry-on-false: ${JSON.stringify(badBinaryRetry)}`)
 
   // Negative proof (c): oversized chunk limit / missing wire-size cap
   const badCap = scanWebRtcDirectProtocolViolations({
@@ -1441,12 +1488,27 @@ test('⑨ WebRTC DataChannel protocol invariants (single queued send, no false-r
   })
   assert.ok(badCap.some((msg) => msg.includes('MAX_CHUNK_BYTES')) && badCap.some((msg) => msg.includes('MAX_DC_MESSAGE_BYTES')), `missed size cap: ${JSON.stringify(badCap)}`)
 
-  // Negative proof (d): lastPongAt updated only inside pong branch
-  const badKeepalive = scanWebRtcDirectProtocolViolations({
+  // Negative proof (d): lastPongAt updated only after binary branch or inside pong branch
+  const badKeepalivePong = scanWebRtcDirectProtocolViolations({
     bridgeText: realBridge,
-    clientText: realClient.replace('lastPongAt = Date.now()\n    var t = msg.t\n    if (t === \'pong\') {', 'var t = msg.t\n    if (t === \'pong\') {\n      lastPongAt = Date.now()'),
+    clientText: realClient.replace(
+      'lastPongAt = Date.now()\n    if (binBytes !== null) {',
+      'if (binBytes !== null) {',
+    ).replace(
+      'if (t === \'pong\') {',
+      'if (t === \'pong\') {\n      lastPongAt = Date.now()',
+    ),
   })
-  assert.ok(badKeepalive.some((msg) => msg.includes('lastPongAt')), `missed keepalive ordering: ${JSON.stringify(badKeepalive)}`)
+  assert.ok(badKeepalivePong.some((msg) => msg.includes('lastPongAt')), `missed keepalive ordering (pong): ${JSON.stringify(badKeepalivePong)}`)
+
+  const badKeepaliveBin = scanWebRtcDirectProtocolViolations({
+    bridgeText: realBridge,
+    clientText: realClient.replace(
+      'lastPongAt = Date.now()\n    if (binBytes !== null) {\n      if (settledResumeProbe) reconcileIceAfterResume()\n      handleDcBinaryMessage(binBytes)\n      return\n    }',
+      'if (binBytes !== null) {\n      if (settledResumeProbe) reconcileIceAfterResume()\n      handleDcBinaryMessage(binBytes)\n      return\n    }\n    lastPongAt = Date.now()',
+    ),
+  })
+  assert.ok(badKeepaliveBin.some((msg) => msg.includes('lastPongAt')), `missed keepalive ordering (binary): ${JSON.stringify(badKeepaliveBin)}`)
 
   // Negative proof (e): raw net.connect() or hand-crafted HTTP/1.1 wire string in direct-bridge
   const badRawHttp = scanWebRtcDirectProtocolViolations({
@@ -1463,7 +1525,7 @@ test('⑨ WebRTC DataChannel protocol invariants (single queued send, no false-r
   assert.deepEqual(
     offenders,
     [],
-    `WebRTC DataChannel 协议护栏失败（命中：${offenders[0] ?? ''}）。请保持 16 KiB 分片、#sendJson <128 KiB 线长上限、仅在 #pumpOutQueue 单点无条件调用 sendMessage() 及任意消息刷新 lastPongAt。`,
+    `WebRTC DataChannel 协议护栏失败（命中：${offenders[0] ?? ''}）。请保持 16 KiB 分片、#enqueueOutbound <128 KiB 线长上限、仅在 #pumpOutQueue 单点无条件调用 sendMessage()/sendMessageBinary() 及任意消息（含二进制帧）刷新 lastPongAt。`,
   )
 })
 
