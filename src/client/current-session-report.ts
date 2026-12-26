@@ -67,12 +67,16 @@ export function startCurrentSessionReporter(options: CurrentSessionReporterOptio
   const visibility = options.visibility ?? documentVisibility
   const intervalMs = options.intervalMs ?? CHECK_INTERVAL_MS
 
+  type TickMode = 'visible' | 'hidden-change-only'
+
   let lastReported: CurrentSessionReport | undefined
   let lastReportedLang: 'zh' | 'en' | undefined
   let lastSentAt = 0
   const resendEveryMs = options.resendIntervalMs ?? RESEND_INTERVAL_MS
   let role: 'host' | 'client' | 'peer' | undefined
   let inFlight = false
+  let pendingMode: TickMode | undefined
+  let wasVisible = visibility.visible()
   let disposed = false
   let timer: ReturnType<typeof setInterval> | undefined
   let offVisibility: (() => void) | undefined
@@ -89,12 +93,13 @@ export function startCurrentSessionReporter(options: CurrentSessionReporterOptio
   }
 
   const onStorage = (): void => {
-    if (!disposed && visibility.visible()) tickOnce()
+    if (!disposed && visibility.visible()) tickOnce('visible', true)
   }
 
   const dispose = (): void => {
     if (disposed) return
     disposed = true
+    pendingMode = undefined
     stopTimer()
     globalObj.window?.removeEventListener('storage', onStorage)
     if (offVisibility !== undefined) {
@@ -103,7 +108,7 @@ export function startCurrentSessionReporter(options: CurrentSessionReporterOptio
     }
   }
 
-  const tick = async (): Promise<void> => {
+  const tick = async (mode: TickMode): Promise<void> => {
     if (disposed) return
     if (role === undefined) {
       const answer = await probeRole()
@@ -115,15 +120,16 @@ export function startCurrentSessionReporter(options: CurrentSessionReporterOptio
       return
     }
     if (role !== 'client' && role !== 'peer') return
-    if (!visibility.visible()) return
+    if (mode === 'visible' && !visibility.visible()) return
     const report = parseCurrentSessionStorage(readRaw())
     if (report.kind === 'unavailable') return
     const lang = readLang()
     const now = Date.now()
     // T66: inside the re-send window an unchanged value says nothing; once
     // the window passes, the CURRENT value re-posts even unchanged — the
-    // backend may have been reset underneath the page.
-    const resendDue = now - lastSentAt >= resendEveryMs
+    // backend may have been reset underneath the page. On visible -> hidden,
+    // only sync actual changes so backgrounding never triggers a resend POST.
+    const resendDue = mode === 'visible' && now - lastSentAt >= resendEveryMs
     if (
       !resendDue &&
       lastReported !== undefined &&
@@ -140,31 +146,56 @@ export function startCurrentSessionReporter(options: CurrentSessionReporterOptio
     } catch {
     }
   }
-  const tickOnce = (): void => {
-    if (disposed || inFlight) return
+
+  const startTick = (mode: TickMode): void => {
     inFlight = true
-    void tick().finally(() => { inFlight = false })
+    void tick(mode).finally(() => {
+      inFlight = false
+      if (disposed || pendingMode === undefined) {
+        pendingMode = undefined
+        return
+      }
+      const nextMode = pendingMode
+      pendingMode = undefined
+      if (nextMode === 'visible' && !visibility.visible()) return
+      startTick(nextMode)
+    })
+  }
+
+  const tickOnce = (mode: TickMode = 'visible', queueIfBusy = false): void => {
+    if (disposed) return
+    if (inFlight) {
+      if (queueIfBusy) pendingMode = mode
+      return
+    }
+    startTick(mode)
   }
 
   const startTimer = (): void => {
     if (disposed || timer !== undefined) return
-    timer = setInterval(() => { tickOnce() }, intervalMs)
+    timer = setInterval(() => { tickOnce('visible') }, intervalMs)
   }
 
   const onVisibility = (): void => {
     if (disposed) return
-    if (visibility.visible()) {
-      tickOnce()
+    const nextVisible = visibility.visible()
+    if (nextVisible) {
+      wasVisible = true
+      tickOnce('visible', true)
       startTimer()
     } else {
       stopTimer()
+      if (wasVisible) {
+        wasVisible = false
+        tickOnce('hidden-change-only', true)
+      }
     }
   }
 
   globalObj.window?.addEventListener('storage', onStorage)
   offVisibility = visibility.subscribe(onVisibility)
-  if (visibility.visible()) {
-    tickOnce()
+  if (wasVisible) {
+    tickOnce('visible')
     startTimer()
   }
   return dispose
