@@ -2743,11 +2743,17 @@ test('T3 /v1/session-snapshot: cold-safe single-next+return, post-await share re
     })
     const p1 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, AUTH))
     const p2 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, AUTH))
-    await waitFor(() => gates.length >= 2, { label: '2 in-flight snapshot requests' })
-    const third = await server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, AUTH))
-    assert.equal(third.status, 429)
-    assert.deepEqual(await third.json(), { ok: false, error: { code: 'too-many-snapshots' } })
-    gates.forEach((fn) => fn())
+    try {
+      await waitFor(() => gates.length >= 2, { label: '2 in-flight snapshot requests' })
+      const third = await server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', {
+        ...post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, AUTH),
+        signal: AbortSignal.timeout(2000),
+      })
+      assert.equal(third.status, 429)
+      assert.deepEqual(await third.json(), { ok: false, error: { code: 'too-many-snapshots' } })
+    } finally {
+      gates.forEach((fn) => fn())
+    }
     const [r1, r2] = await Promise.all([p1, p2])
     assert.equal(r1.status, 200)
     assert.equal(r2.status, 200)
@@ -2800,9 +2806,11 @@ test('T2 /v1/session-snapshot: cross-device global cap = 3 and finally release o
   t.after(() => server.stop())
 
   const pA1 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devA))
+  await waitFor(() => gates.length >= 1, { label: '1st in-flight snapshot request (pA1)' })
   const pA2 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devA))
+  await waitFor(() => gates.length >= 2, { label: '2nd in-flight snapshot request (pA2)' })
   const pB1 = server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devB))
-  await waitFor(() => gates.length >= 3, { label: '3 in-flight snapshot requests' })
+  await waitFor(() => gates.length >= 3, { label: '3rd in-flight snapshot request (pB1)' })
 
   const rejectedB = await server.fetch('/_dsh/zen-remote/relay/v1/session-snapshot', {
     ...post('/s', { address: { kind: 'session', sessionId: 'S-a' } }, devB),
