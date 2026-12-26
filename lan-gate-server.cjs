@@ -489,6 +489,7 @@ function commitVapidSubject(nextOAuth, nextHosted) {
   OAUTH_VAPID_SUBJECT = nextOAuth
   HOSTED_VAPID_FALLBACK = nextHosted
   VAPID_SUBJECT = nextSubject
+  invalidateHtmlInjectCaches()
   return { ok: true, changed: changed }
 }
 function syncVapidDetails() {
@@ -2230,7 +2231,7 @@ function eachHtmlTag(html, fn, includeClosing) {
     var openEnd = findHtmlTagEnd(text, nameEnd)
     if (openEnd < 0) break
     var attrs = text.slice(nameEnd, openEnd)
-    var tag = { name: tagName, attrs: attrs, start: lt, end: openEnd + 1, closeStart: -1, closeEnd: -1 }
+    var tag = { name: tagName, attrs: attrs, start: lt, end: openEnd + 1, closeStart: -1, closeEnd: -1, foreignDepth: foreignDepth }
     var htmlRawText = RAW_TEXT_TAG[tagName] === true &&
       (nameEnd === len || /[\t\n\f\r />]/.test(text.charAt(nameEnd)))
     var selfClosing = isSelfClosingTag(attrs)
@@ -2340,24 +2341,34 @@ function normalizeBootPathContext(ctx) {
   if (ctx && typeof ctx.home === 'string' && HOSTED_RELAY_ID_RE.test(ctx.home)) out.home = ctx.home
   return out
 }
-function bootShellMarkup(lang, pathContext) {
-  var initialMsg = lang === 'en' ? 'Starting…' : '正在启动…'
-  var loadTip = copyOf(lang).pairLoadHint
+function bootShellPathAttrs(pathContext) {
   var ctx = normalizeBootPathContext(pathContext)
   var pathAttrs = ' data-zr-path="' + ctx.path + '" data-zr-cache="live"'
   if (ctx.edge) pathAttrs += ' data-zr-edge="' + ctx.edge + '"'
   if (ctx.home) pathAttrs += ' data-zr-home="' + ctx.home + '"'
-  return '<div id="dsh-zen-boot" data-state="starting" lang="' + (lang === 'en' ? 'en' : 'zh-CN') + '"' + pathAttrs + '>' +
-    '<svg class="zb-mark" viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">' +
-    '<path d="M74 35 H182 L236 128 L224 149 H136 L181 71 H53 Z"/>' +
-    '<path d="M182 221 H74 L20 128 L32 107 H120 L75 185 H203 Z"/>' +
-    '</svg>' +
-    '<div class="zb-title">Zen Remote</div>' +
-    '<div class="zb-track" aria-hidden="true"><div class="zb-bar" id="dsh-zen-boot-bar"></div></div>' +
-    '<div class="zb-msg" id="dsh-zen-boot-msg" role="status">' + initialMsg + '</div>' +
-    '<div class="zb-tip">' + loadTip + '</div>' +
-    '<div class="zb-actions"><button type="button" data-act="retry" hidden>' + (lang === 'en' ? 'Retry' : '重试') + '</button></div>' +
-    '</div>'
+  return pathAttrs
+}
+function bootShellMarkupParts(lang) {
+  var initialMsg = lang === 'en' ? 'Starting…' : '正在启动…'
+  var loadTip = copyOf(lang).pairLoadHint
+  return {
+    prefix: '<div id="dsh-zen-boot" data-state="starting" lang="' + (lang === 'en' ? 'en' : 'zh-CN') + '"',
+    suffix: '>' +
+      '<svg class="zb-mark" viewBox="0 0 256 256" fill="currentColor" aria-hidden="true">' +
+      '<path d="M74 35 H182 L236 128 L224 149 H136 L181 71 H53 Z"/>' +
+      '<path d="M182 221 H74 L20 128 L32 107 H120 L75 185 H203 Z"/>' +
+      '</svg>' +
+      '<div class="zb-title">Zen Remote</div>' +
+      '<div class="zb-track" aria-hidden="true"><div class="zb-bar" id="dsh-zen-boot-bar"></div></div>' +
+      '<div class="zb-msg" id="dsh-zen-boot-msg" role="status">' + initialMsg + '</div>' +
+      '<div class="zb-tip">' + loadTip + '</div>' +
+      '<div class="zb-actions"><button type="button" data-act="retry" hidden>' + (lang === 'en' ? 'Retry' : '重试') + '</button></div>' +
+      '</div>'
+  }
+}
+function bootShellMarkup(lang, pathContext) {
+  var parts = bootShellMarkupParts(lang)
+  return parts.prefix + bootShellPathAttrs(pathContext) + parts.suffix
 }
 function bootShellScript(lang) {
   // Start the clock as soon as the shell is parsed, even during a streamed
@@ -2539,7 +2550,39 @@ function sanitizeHostedStunServers(raw) {
   return out
 }
 
-function pwaBoot(lang, viaGateway) {
+const PWA_BOOT_CACHE_MAX = 24
+var pwaBootCache = new Map()
+const HTML_INJECT_CACHE_MAX = 24
+var htmlInjectCache = new Map()
+
+function invalidateHtmlInjectCaches() {
+  if (pwaBootCache) pwaBootCache.clear()
+  if (htmlInjectCache) htmlInjectCache.clear()
+}
+
+function pwaBootCacheKey(lang, viaGateway) {
+  var vapidPub = state.vapid && state.vapid.publicKey ? state.vapid.publicKey : ''
+  return JSON.stringify([
+    String(lang || ''),
+    viaGateway === true,
+    vapidPub,
+    vapidSubjectStatus(),
+    Boolean(HOSTED_ENABLED),
+    HOSTED_ROUTE_ID,
+    HOSTED_STATUS_URL,
+    HOSTED_STUN_SERVERS,
+    HOSTED_ICE_SERVERS.length > 0
+  ])
+}
+
+function getPwaBootEntry(lang, viaGateway) {
+  var key = pwaBootCacheKey(lang, viaGateway)
+  var cached = pwaBootCache.get(key)
+  if (cached) {
+    pwaBootCache.delete(key)
+    pwaBootCache.set(key, cached)
+    return cached
+  }
   var hostedPart = ''
   if (HOSTED_ENABLED || HOSTED_ROUTE_ID || HOSTED_STATUS_URL || HOSTED_STUN_SERVERS.length || HOSTED_ICE_SERVERS.length) {
     var hostedObj = {}
@@ -2550,9 +2593,29 @@ function pwaBoot(lang, viaGateway) {
     hostedPart = ',hosted:' + JSON.stringify(hostedObj).replace(/</g, '\\u003c')
   }
   var vapidPub = state.vapid && state.vapid.publicKey ? state.vapid.publicKey : ''
-  return '<script>window.__DSH_PWA__={vapid:"' + esc(vapidPub) + '",lang:"' + lang + '"' + hostedPart +
+  var body = 'window.__DSH_PWA__={vapid:"' + esc(vapidPub) + '",lang:"' + lang + '"' + hostedPart +
     '};window.__DSH_PWA__.vapidSubjectStatus="' + vapidSubjectStatus() + '"' +
-    ';window.__DSH_PWA__.viaGateway=' + (viaGateway === true ? 'true' : 'false') + ';' + INJECT_JS + '</script>'
+    ';window.__DSH_PWA__.viaGateway=' + (viaGateway === true ? 'true' : 'false') + ';' + INJECT_JS
+  var script = '<script>' + body + '</script>'
+  var bootTag = '<script>' + UUID_POLYFILL + '</script>' + script
+  var entry = {
+    key: key,
+    script: script,
+    bodyHash: hashText(body),
+    digest: hashText(script + (viaGateway === true ? '|picker:browse-v1' : '|picker:native')),
+    bootTag: bootTag,
+    hasBodyTag: /<body[^>]*>/i.test(bootTag)
+  }
+  if (pwaBootCache.size >= PWA_BOOT_CACHE_MAX) {
+    var oldest = pwaBootCache.keys().next().value
+    if (oldest !== undefined) pwaBootCache.delete(oldest)
+  }
+  pwaBootCache.set(key, entry)
+  return entry
+}
+
+function pwaBoot(lang, viaGateway) {
+  return getPwaBootEntry(lang, viaGateway).script
 }
 
 var DIRECTORY_PICKER_BACKEND_RE = /(globalThis\s*\[\s*(["'])__DSH_DIRECTORY_PICKER_BACKEND__\2\s*\]\s*=\s*\{\s*(?:(["'])kind\3|kind)\s*:\s*)(["'])native\4/
@@ -2579,39 +2642,164 @@ function rewriteDirectoryPickerBackend(html) {
   return out + text.slice(cursor)
 }
 
-function injectHtml(html, kind, lang, manifestHref, pathContext, viaGateway) {
-  try { rememberBootManifestFromHtml(html) } catch (e) {}
-  if (viaGateway === true) html = rewriteDirectoryPickerBackend(html)
-  html = injectDeviceAttr(html, kind)
-  if (kind !== 'desktop') html = coverViewport(html)
-  html = stripExistingManifestLink(html)
-  html = stripExistingIconLinks(html)
-  html = stripExistingAppleMeta(html)
-  let headInsert = -1
-  let headClose = -1
-  eachHtmlTag(html, function (tagName, attrs, tag) {
-    if (tagName !== 'head') return
-    if (tag.closing) {
-      if (headInsert >= 0 && headClose < 0) headClose = tag.start
+function scanUpstreamHtml(rawHtml, kind, viaGateway, collectSig) {
+  var text = String(rawHtml || '')
+  text = injectDeviceAttr(text, kind)
+  if (kind !== 'desktop') text = coverViewport(text)
+  APPLE_META_RE.lastIndex = 0
+  if (APPLE_META_RE.test(text)) {
+    text = rewriteHtmlTags(text, function (tagName, attrs) {
+      if (tagName !== 'link') return null
+      var relTokens = readHtmlAttr(attrs, 'rel').toLowerCase().split(/\s+/)
+      return (relTokens.indexOf('manifest') !== -1 || relTokens.indexOf('icon') !== -1) ? '' : null
+    })
+    text = text.replace(APPLE_META_RE, '')
+  }
+  var edits = []
+  var delta = 0
+  var headInsert = -1
+  var headClose = -1
+  var firstAsset = -1
+  var firstBodyStart = -1
+  var firstBodyEnd = -1
+  var identities = collectSig ? [] : null
+  var shellHead = collectSig ? [] : null
+  var inline = collectSig ? [] : null
+  var hasEntryScript = false
+  var scriptInvalid = false
+  var emptyHash = collectSig ? (typeof EMPTY_STRING_HASH === 'string' ? EMPTY_STRING_HASH : hashText('')) : ''
+  eachHtmlTag(text, function (tagName, attrs, tag) {
+    if (tagName === 'head') {
+      if (tag.closing) {
+        if (headInsert >= 0 && headClose < 0) headClose = tag.start + delta
+        return
+      }
+      if (headInsert < 0) headInsert = tag.end + delta
       return
     }
-    if (headInsert < 0) headInsert = tag.end
+    if (tag.closing) return
+    var cleanedPos = tag.start + delta
+    if (tagName === 'body' && firstBodyStart < 0 && tag.foreignDepth === 0) {
+      firstBodyStart = cleanedPos
+      firstBodyEnd = tag.end + delta
+      return
+    }
+    if (tagName === 'link') {
+      var rel = readHtmlAttr(attrs, 'rel').toLowerCase()
+      var relTokens = rel.split(/\s+/)
+      if (relTokens.indexOf('manifest') !== -1 || relTokens.indexOf('icon') !== -1 || relTokens.indexOf('apple-touch-icon') !== -1) {
+        edits.push({ start: tag.start, end: tag.end, text: '' })
+        delta -= (tag.end - tag.start)
+        return
+      }
+      if (headInsert >= 0 && headClose < 0 && firstAsset < 0 && /\b(?:preload|modulepreload|stylesheet)\b/.test(rel)) {
+        firstAsset = cleanedPos
+      }
+      if (collectSig) {
+        var as = readHtmlAttr(attrs, 'as').toLowerCase()
+        var href = decodeHtmlAttr(readHtmlAttr(attrs, 'href'))
+        if (href) {
+          var isPreload = rel.indexOf('preload') !== -1 || rel.indexOf('modulepreload') !== -1
+          var isStyle = rel.indexOf('stylesheet') !== -1 || as === 'style'
+          if (isPreload || isStyle || as === 'script') {
+            identities.push({ pos: cleanedPos, val: 'link:' + rel + ':' + as + ':' + normalizeRouteKey(href) })
+          }
+        }
+      }
+      return
+    }
+    if (tagName === 'meta') {
+      if (collectSig) {
+        var metaName = readHtmlAttr(attrs, 'name').toLowerCase()
+        if (metaName === 'mobile-web-app-capable' || metaName === 'apple-mobile-web-app-title') {
+          shellHead.push({ pos: cleanedPos, val: 'meta:' + metaName + ':' + decodeHtmlAttr(readHtmlAttr(attrs, 'content')) })
+        }
+      }
+      return
+    }
+    if (tagName === 'script') {
+      var rawSrc = readHtmlAttr(attrs, 'src')
+      if (rawSrc) {
+        if (headInsert >= 0 && headClose < 0 && firstAsset < 0) firstAsset = cleanedPos
+        if (collectSig) {
+          if (tag.closeStart < 0) {
+            scriptInvalid = true
+          } else {
+            inline.push({ pos: cleanedPos, val: tag.end === tag.closeStart ? emptyHash : hashText(text.slice(tag.end, tag.closeStart)) })
+            var src = decodeHtmlAttr(rawSrc)
+            var type = readHtmlAttr(attrs, 'type').toLowerCase()
+            var isEntry = type === 'module' && /^(?:\.\/|\/)?assets\/index-[\w-]+\.js$/.test(src)
+            var isBootstrap = /^(?:\.\/|\/)?plugins\/\?\?@deepseek-ai\/dsh-client-modules\/client\.js&rev=[A-Za-z0-9._-]{1,128}$/i.test(src)
+            if (!isEntry && !isBootstrap) scriptInvalid = true
+            else if (isEntry) hasEntryScript = true
+            identities.push({ pos: cleanedPos, val: 'script:' + normalizeRouteKey(src) })
+          }
+        }
+        return
+      }
+      if (tag.closeStart < 0) {
+        scriptInvalid = true
+        return
+      }
+      var body = text.slice(tag.end, tag.closeStart)
+      if (viaGateway === true && DIRECTORY_PICKER_BACKEND_RE.test(body)) {
+        var nextBody = body.replace(DIRECTORY_PICKER_BACKEND_RE, function (_, prefix, _keyQ, _kindQ, valQ) {
+          return prefix + valQ + 'browse' + valQ
+        })
+        if (nextBody !== body) {
+          edits.push({ start: tag.end, end: tag.closeStart, text: nextBody })
+          delta += nextBody.length - body.length
+          body = nextBody
+        }
+      }
+      if (collectSig) {
+        inline.push({ pos: cleanedPos, val: body === '' ? emptyHash : hashText(body) })
+      }
+    }
   }, true)
-  if (headInsert < 0) return html
-  const headTail = headClose > headInsert ? headClose : html.length
-  const manifestTag = manifestHref ? ('<link rel="manifest" href="' + esc(manifestHref) + '">') : MANIFEST_LINK
-  const head = html.slice(headInsert, headTail)
-  // Start the authenticated catalog read before the large DSH batches can
-  // occupy the tunnel. Leave the host's metadata and stylesheet order intact.
-  const firstAsset = kind === 'desktop' || !SPA_ROOT_RE.test(html) ? -1 :
-    firstLaunchAssetIndex(head)
-  const boot = '<script>' + UUID_POLYFILL + '</script>' + pwaBoot(lang, viaGateway)
-  const links = FAVICON_LINK + manifestTag + THEME_META + APPLE_META + APPLE_TOUCH +
+  var cleaned = text
+  if (edits.length) {
+    var out = ''
+    var cursor = 0
+    for (var i = 0; i < edits.length; i++) {
+      if (edits[i].start < cursor) continue
+      out += text.slice(cursor, edits[i].start) + edits[i].text
+      cursor = edits[i].end
+    }
+    cleaned = out + text.slice(cursor)
+  }
+  return {
+    cleaned: cleaned,
+    headInsert: headInsert,
+    headClose: headClose,
+    firstAsset: firstAsset,
+    firstBodyStart: firstBodyStart,
+    firstBodyEnd: firstBodyEnd,
+    identities: identities,
+    shellHead: shellHead,
+    inline: inline,
+    hasEntryScript: hasEntryScript,
+    scriptInvalid: scriptInvalid
+  }
+}
+
+function injectHtml(html, kind, lang, manifestHref, pathContext, viaGateway) {
+  try { rememberBootManifestFromHtml(html) } catch (e) {}
+  var scan = scanUpstreamHtml(html, kind, viaGateway, false)
+  var cleaned = scan.cleaned
+  if (scan.headInsert < 0) return cleaned
+  var headTail = scan.headClose > scan.headInsert ? scan.headClose : cleaned.length
+  var manifestTag = manifestHref ? ('<link rel="manifest" href="' + esc(manifestHref) + '">') : MANIFEST_LINK
+  var useFirstAsset = kind !== 'desktop' && SPA_ROOT_RE.test(cleaned) && scan.firstAsset >= 0
+  var boot = typeof getPwaBootEntry === 'function'
+    ? getPwaBootEntry(lang, viaGateway).bootTag
+    : ('<script>' + UUID_POLYFILL + '</script>' + pwaBoot(lang, viaGateway))
+  var links = FAVICON_LINK + manifestTag + THEME_META + APPLE_META + APPLE_TOUCH +
     '<link rel="stylesheet" href="/pwa/app.css">'
-  const content = firstAsset < 0 ? head + links + boot :
-    head.slice(0, firstAsset) + boot + head.slice(firstAsset) + links
-  html = html.slice(0, headInsert) + content + html.slice(headTail)
-  return kind === 'desktop' ? html : injectBootShell(html, lang, pathContext)
+  var out = useFirstAsset
+    ? (cleaned.slice(0, scan.firstAsset) + boot + cleaned.slice(scan.firstAsset, headTail) + links + cleaned.slice(headTail))
+    : (cleaned.slice(0, headTail) + links + boot + cleaned.slice(headTail))
+  return kind === 'desktop' ? out : injectBootShell(out, lang, pathContext)
 }
 function firstLaunchAssetIndex(head) {
   var first = -1
@@ -3204,8 +3392,7 @@ function extractBootGraphFromHtml(html) {
     return graph
   } catch (e) { return null }
 }
-function bootGraphSignatureFromHtml(html) {
-  var graph = extractBootGraphFromHtml(html)
+function bootGraphSignatureFromGraph(graph) {
   if (!graph) return null
   var entries = []
   for (var i = 0; i < graph.entries.length; i++) {
@@ -3233,7 +3420,11 @@ function bootGraphSignatureFromHtml(html) {
     batches: batches
   })
 }
+function bootGraphSignatureFromHtml(html) {
+  return bootGraphSignatureFromGraph(extractBootGraphFromHtml(html))
+}
 function pwaBootDigest(lang, viaGateway) {
+  if (typeof getPwaBootEntry === 'function') return getPwaBootEntry(lang, viaGateway).digest
   return hashText(pwaBoot(lang, viaGateway) + (viaGateway === true ? '|picker:browse-v1' : '|picker:native'))
 }
 function readHtmlAttr(attrs, name) {
@@ -3366,6 +3557,250 @@ function ifNoneMatchMatches(header, etag) {
   }
   return false
 }
+
+// Precomputed startup constants for single-pass HTML injection & ETag signing.
+const UUID_POLYFILL_HASH = hashText(UUID_POLYFILL)
+const EMPTY_STRING_HASH = hashText('')
+const INJECTED_LINKS_SUFFIX = THEME_META + APPLE_META + APPLE_TOUCH + '<link rel="stylesheet" href="/pwa/app.css">'
+const BOOT_SHELL_SCRIPT_BY_LANG = {
+  en: bootShellScript('en'),
+  zh: bootShellScript('zh')
+}
+const BOOT_SHELL_SCRIPT_HASH_BY_LANG = {
+  en: hashText(BOOT_SHELL_SCRIPT_BY_LANG.en.slice('<script>'.length, -'</script>'.length)),
+  zh: hashText(BOOT_SHELL_SCRIPT_BY_LANG.zh.slice('<script>'.length, -'</script>'.length))
+}
+const BOOT_SHELL_MARKUP_PARTS_BY_LANG = {
+  en: bootShellMarkupParts('en'),
+  zh: bootShellMarkupParts('zh')
+}
+const INJECTED_LINKS_SIG = (function () {
+  var sample = FAVICON_LINK + MANIFEST_LINK + INJECTED_LINKS_SUFFIX
+  var identities = []
+  var shellHead = []
+  eachHtmlTag(sample, function (tag, attrs) {
+    if (tag === 'meta') {
+      var metaName = readHtmlAttr(attrs, 'name').toLowerCase()
+      if (metaName === 'mobile-web-app-capable' || metaName === 'apple-mobile-web-app-title') {
+        shellHead.push('meta:' + metaName + ':' + decodeHtmlAttr(readHtmlAttr(attrs, 'content')))
+      }
+      return
+    }
+    if (tag !== 'link') return
+    var rel = readHtmlAttr(attrs, 'rel').toLowerCase()
+    var as = readHtmlAttr(attrs, 'as').toLowerCase()
+    var href = decodeHtmlAttr(readHtmlAttr(attrs, 'href'))
+    if (!href) return
+    var isPreload = rel.indexOf('preload') !== -1 || rel.indexOf('modulepreload') !== -1
+    var isStyle = rel.indexOf('stylesheet') !== -1 || as === 'style'
+    if (isPreload || isStyle || as === 'script') {
+      identities.push('link:' + rel + ':' + as + ':' + normalizeRouteKey(href))
+      return
+    }
+    var relTokens = rel.split(/\s+/)
+    if (relTokens.indexOf('icon') !== -1 || relTokens.indexOf('apple-touch-icon') !== -1 || relTokens.indexOf('manifest') !== -1) {
+      var type = decodeHtmlAttr(readHtmlAttr(attrs, 'type'))
+      var sizes = decodeHtmlAttr(readHtmlAttr(attrs, 'sizes'))
+      var shellHref = normalizeRouteKey(href)
+      if (relTokens.indexOf('manifest') !== -1) shellHref = shellHref.split('?')[0]
+      shellHead.push('link:' + rel + ':' + type + ':' + sizes + ':' + shellHref)
+    }
+  })
+  return { identities: identities, shellHead: shellHead }
+})()
+
+function mergeOrderedSigItems(items, insertions) {
+  var out = []
+  var insIdx = 0
+  for (var i = 0; i < items.length; i++) {
+    while (insIdx < insertions.length && insertions[insIdx].pos <= items[i].pos) {
+      var vals = insertions[insIdx].values
+      for (var v = 0; v < vals.length; v++) out.push(vals[v])
+      insIdx++
+    }
+    out.push(items[i].val)
+  }
+  while (insIdx < insertions.length) {
+    var rest = insertions[insIdx].values
+    for (var r = 0; r < rest.length; r++) out.push(rest[r])
+    insIdx++
+  }
+  return out
+}
+
+function isUpstreamHtmlCacheable(req, upRes) {
+  if (!req || req.method !== 'GET') return false
+  if (!upRes || (upRes.statusCode || 0) !== 200) return false
+  var cc = String((upRes.headers && upRes.headers['cache-control']) || '')
+  if (cc) {
+    var directives = cc.split(',')
+    for (var i = 0; i < directives.length; i++) {
+      var name = directives[i].trim().split('=')[0].trim().toLowerCase()
+      if (name === 'private' || name === 'no-store') return false
+    }
+  }
+  return true
+}
+
+function evaluateInjectedHtml(html, pwaDigest) {
+  var graph = extractBootGraphFromHtml(html)
+  var bootSig = bootGraphSignatureFromGraph(graph)
+  var parsedManifest = parseBootManifestFromGraph(graph)
+  var structureValid = Boolean(bootSig) && Boolean(parsedManifest) && isLaunchStructureValid(html)
+  var etag = structureValid
+    ? weakEtagForSignature(launchSignatureFromHtml(html, bootSig, pwaDigest))
+    : null
+  return { structureValid: structureValid, etag: etag, bootManifest: parsedManifest }
+}
+
+function prepareHtmlInjection(upstreamBuf, kind, lang, viaGateway) {
+  var upstreamHash = crypto.createHash('sha256').update(upstreamBuf).digest('base64')
+  var pwaEntry = getPwaBootEntry(lang, viaGateway)
+  var cacheKey = upstreamHash + '\u0000' + (kind || '') + '\u0000' + pwaEntry.key
+  var cached = htmlInjectCache.get(cacheKey)
+  if (cached) {
+    htmlInjectCache.delete(cacheKey)
+    htmlInjectCache.set(cacheKey, cached)
+    if (cached.bootManifest) bootManifest = cached.bootManifest
+    else if (cached.hasSpaRootRaw) bootManifest = null
+    return cached
+  }
+
+  var rawHtml = upstreamBuf.toString('utf8')
+  var hasSpaRootRaw = SPA_ROOT_RE.test(rawHtml)
+  var scan = scanUpstreamHtml(rawHtml, kind, viaGateway, true)
+  var cleaned = scan.cleaned
+  var render
+  var minInjectedBytes
+  var structureValid = false
+  var etag = null
+  var parsedManifest = null
+  var needsPostValidation = false
+  var cacheable = false
+
+  if (scan.headInsert < 0) {
+    try { rememberBootManifestFromHtml(rawHtml) } catch (e) {}
+    render = function () { return cleaned }
+    minInjectedBytes = Buffer.byteLength(cleaned, 'utf8')
+    var noHeadEval = evaluateInjectedHtml(cleaned, pwaEntry.digest)
+    structureValid = noHeadEval.structureValid
+    etag = noHeadEval.etag
+    parsedManifest = noHeadEval.bootManifest
+  } else {
+    var headTail = scan.headClose > scan.headInsert ? scan.headClose : cleaned.length
+    var hasSpaRoot = SPA_ROOT_RE.test(cleaned)
+    var useFirstAsset = kind !== 'desktop' && hasSpaRoot && scan.firstAsset >= 0
+    var alreadyHasBootShell = cleaned.indexOf('id="dsh-zen-boot"') !== -1
+    var bodyOpen = (kind !== 'desktop' && hasSpaRoot && !alreadyHasBootShell) ? cleaned.search(/<body[^>]*>/i) : -1
+    var bodyAt = bodyOpen >= 0 ? (cleaned.indexOf('>', bodyOpen) + 1) : -1
+    var willInjectBootShell = bodyAt > 0
+    var langKey = lang === 'en' ? 'en' : 'zh'
+    var shellParts = BOOT_SHELL_MARKUP_PARTS_BY_LANG[langKey]
+    var shellScript = BOOT_SHELL_SCRIPT_BY_LANG[langKey]
+    var shellScriptHash = BOOT_SHELL_SCRIPT_HASH_BY_LANG[langKey]
+
+    var part0 = useFirstAsset
+      ? (cleaned.slice(0, scan.firstAsset) + pwaEntry.bootTag + cleaned.slice(scan.firstAsset, headTail) + FAVICON_LINK)
+      : (cleaned.slice(0, headTail) + FAVICON_LINK)
+    var afterManifestHead = useFirstAsset ? INJECTED_LINKS_SUFFIX : (INJECTED_LINKS_SUFFIX + pwaEntry.bootTag)
+
+    if (willInjectBootShell && bodyAt >= headTail) {
+      var part1 = afterManifestHead + cleaned.slice(headTail, bodyAt) + BOOT_SHELL_STYLE + shellParts.prefix
+      var part2 = shellParts.suffix + shellScript + cleaned.slice(bodyAt)
+      render = function (manifestHref, pathContext) {
+        var manifestTag = manifestHref ? ('<link rel="manifest" href="' + esc(manifestHref) + '">') : MANIFEST_LINK
+        return part0 + manifestTag + part1 + bootShellPathAttrs(pathContext) + part2
+      }
+      minInjectedBytes = Buffer.byteLength(part0, 'utf8') + Buffer.byteLength(MANIFEST_LINK, 'utf8') +
+        Buffer.byteLength(part1, 'utf8') + Buffer.byteLength(' data-zr-path="lan" data-zr-cache="live"', 'utf8') +
+        Buffer.byteLength(part2, 'utf8')
+    } else if (willInjectBootShell) {
+      var tailAll = afterManifestHead + cleaned.slice(headTail)
+      render = function (manifestHref, pathContext) {
+        var manifestTag = manifestHref ? ('<link rel="manifest" href="' + esc(manifestHref) + '">') : MANIFEST_LINK
+        return injectBootShell(part0 + manifestTag + tailAll, lang, pathContext)
+      }
+      minInjectedBytes = 0
+    } else {
+      var part1NoShell = afterManifestHead + cleaned.slice(headTail)
+      render = function (manifestHref) {
+        var manifestTag = manifestHref ? ('<link rel="manifest" href="' + esc(manifestHref) + '">') : MANIFEST_LINK
+        return part0 + manifestTag + part1NoShell
+      }
+      minInjectedBytes = Buffer.byteLength(part0, 'utf8') + Buffer.byteLength(MANIFEST_LINK, 'utf8') +
+        Buffer.byteLength(part1NoShell, 'utf8')
+    }
+
+    var bootInsertPos = useFirstAsset ? scan.firstAsset : headTail
+    var bodyBoundarySafe = !willInjectBootShell || (
+      scan.firstBodyStart >= 0 &&
+      bodyOpen === scan.firstBodyStart &&
+      bodyAt === scan.firstBodyEnd &&
+      bodyAt >= headTail &&
+      !pwaEntry.hasBodyTag
+    )
+    var safeFastPath = scan.headClose > scan.headInsert && bodyBoundarySafe
+
+    if (!safeFastPath) {
+      try { rememberBootManifestFromHtml(rawHtml) } catch (e) {}
+      needsPostValidation = true
+    } else {
+      var bootGraph = extractBootGraphFromHtml(cleaned)
+      parsedManifest = parseBootManifestFromGraph(bootGraph)
+      var bootSig = bootGraphSignatureFromGraph(bootGraph)
+      if (parsedManifest) bootManifest = parsedManifest
+      else if (hasSpaRootRaw) bootManifest = null
+
+      if (Boolean(bootSig) && Boolean(parsedManifest) && hasSpaRoot &&
+          (alreadyHasBootShell || willInjectBootShell) && !scan.scriptInvalid && scan.hasEntryScript) {
+        var bodyEnd = uniqueLaunchBodyCloseIndex(cleaned)
+        var suffixValid = bodyEnd >= 0 &&
+          scan.headClose >= 0 && scan.headClose <= bodyEnd &&
+          (!willInjectBootShell || bodyAt <= bodyEnd) &&
+          isValidLaunchSuffix(cleaned.slice(bodyEnd))
+        if (suffixValid) {
+          structureValid = true
+          var finalIdentities = mergeOrderedSigItems(scan.identities, [{ pos: headTail, values: INJECTED_LINKS_SIG.identities }])
+          var finalShellHead = mergeOrderedSigItems(scan.shellHead, [{ pos: headTail, values: INJECTED_LINKS_SIG.shellHead }])
+          var inlineInsertions = [{ pos: bootInsertPos, values: [UUID_POLYFILL_HASH, pwaEntry.bodyHash] }]
+          if (willInjectBootShell) {
+            if (bodyAt < bootInsertPos) inlineInsertions.unshift({ pos: bodyAt, values: [shellScriptHash] })
+            else inlineInsertions.push({ pos: bodyAt, values: [shellScriptHash] })
+          }
+          var finalInline = mergeOrderedSigItems(scan.inline, inlineInsertions)
+          var sigJson = JSON.stringify({
+            identities: finalIdentities,
+            shellHead: finalShellHead,
+            inline: finalInline,
+            boot: bootSig,
+            pwaBoot: pwaEntry.digest
+          })
+          etag = weakEtagForSignature(sigJson)
+          cacheable = true
+        }
+      }
+    }
+  }
+
+  var entry = {
+    bootManifest: parsedManifest,
+    hasSpaRootRaw: hasSpaRootRaw,
+    structureValid: structureValid,
+    etag: etag,
+    pwaDigest: pwaEntry.digest,
+    needsPostValidation: needsPostValidation,
+    minInjectedBytes: minInjectedBytes,
+    render: render
+  }
+  if (cacheable) {
+    if (htmlInjectCache.size >= HTML_INJECT_CACHE_MAX) {
+      var oldestKey = htmlInjectCache.keys().next().value
+      if (oldestKey !== undefined) htmlInjectCache.delete(oldestKey)
+    }
+    htmlInjectCache.set(cacheKey, entry)
+  }
+  return entry
+}
 // ---- plugin boot manifest + individual part cache ---------------------------
 // DSH injects `globalThis["__DSH_BOOT__"] = {...}` into the index HTML. The
 // gateway keeps the latest graph so combo batches can be rebuilt from
@@ -3412,8 +3847,7 @@ function normalizeRouteKey(rawUrl) {
     return parsed.pathname + parsed.search
   } catch (e) { return '' }
 }
-function parseBootManifestFromHtml(html) {
-  var graph = extractBootGraphFromHtml(html)
+function parseBootManifestFromGraph(graph) {
   if (!graph) return null
   var entries = new Map()
   for (var i = 0; i < graph.entries.length; i++) {
@@ -3448,6 +3882,9 @@ function parseBootManifestFromHtml(html) {
     singles.set(constructedKey, [entry.id])
   })
   return { rev: typeof graph.rev === 'string' ? graph.rev : '', entries: entries, batches: batches, singles: singles }
+}
+function parseBootManifestFromHtml(html) {
+  return parseBootManifestFromGraph(extractBootGraphFromHtml(html))
 }
 function rememberBootManifestFromHtml(html) {
   var parsed = parseBootManifestFromHtml(html)
@@ -4084,10 +4521,39 @@ function sendUpstreamResponse(req, res, device, upRes, extraSetCookies) {
   var kind = device && (device.kind === 'phone' || device.kind === 'desktop') ? device.kind : undefined
   var viaGateway = Boolean(device)
   if (isHtml) {
+    var cacheableUpstream = isUpstreamHtmlCacheable(req, upRes)
     outHeaders['cache-control'] = 'no-store'
     delete outHeaders['etag']
     delete outHeaders['last-modified']
     var chunks = [], size = 0, done = false
+    function finishRenderedHtml(statusCode, html, pwaDigest) {
+      var evalRes = evaluateInjectedHtml(html, pwaDigest)
+      var directEtag = evalRes.etag
+      if (statusCode === 200 && directEtag) outHeaders['etag'] = directEtag
+      if (directEtag && statusCode === 200 && (req.method === 'GET' || req.method === 'HEAD') &&
+          String(req.headers['x-dsh-sw-revalidate'] || '') === '1' &&
+          ifNoneMatchMatches(req.headers['if-none-match'], directEtag)) {
+        delete outHeaders['content-length']
+        delete outHeaders['content-encoding']
+        var direct304Headers = sanitizeOutHeaders(req, { 'Cache-Control': 'no-store', 'ETag': directEtag })
+        var directUpstreamVary = outHeaders.vary !== undefined ? outHeaders.vary : outHeaders.Vary
+        if (directUpstreamVary !== undefined) direct304Headers['Vary'] = String(directUpstreamVary)
+        appendSetCookies(direct304Headers, extraSetCookies)
+        if (Buffer.byteLength(html, 'utf8') >= 1024) appendVaryAcceptEncoding(direct304Headers)
+        res.writeHead(304, direct304Headers)
+        res.end()
+        return
+      }
+      delete outHeaders['content-length']
+      var directBuf = Buffer.from(html, 'utf8')
+      maybeGzip(req, directBuf, outHeaders, function (payload) {
+        if (res.writableEnded || res.destroyed || res.headersSent) return
+        try {
+          res.writeHead(statusCode, outHeaders)
+          res.end(payload)
+        } catch (e) { try { res.end() } catch (e2) {} }
+      })
+    }
     upRes.on('data', function (chunk) {
       if (done) { return }
       size += chunk.length
@@ -4103,18 +4569,30 @@ function sendUpstreamResponse(req, res, device, upRes, extraSetCookies) {
       if (done) return
       done = true
       try {
-        var manifestHref = (device && device.role !== 'desktop-client' && kind !== 'desktop')
-          ? ('/pwa/manifest.json?handoff=' + encodeURIComponent(issueInstallHandoff(device)))
-          : ''
         var lang = langOf(req)
-        var html = injectHtml(Buffer.concat(chunks).toString('utf8'), kind, lang, manifestHref, bootPathContextFromReq(req), viaGateway)
-        var bootSig = bootGraphSignatureFromHtml(html)
-        var structureValid = isLaunchStructureValid(html) && Boolean(bootSig) && Boolean(parseBootManifestFromHtml(html))
-        var etag = structureValid
-          ? weakEtagForSignature(launchSignatureFromHtml(html, bootSig, pwaBootDigest(lang, viaGateway)))
-          : null
-        if ((upRes.statusCode || 0) === 200 && etag) outHeaders['etag'] = etag
-        if (etag && (upRes.statusCode || 0) === 200 && (req.method === 'GET' || req.method === 'HEAD') &&
+        var statusCode = upRes.statusCode || 502
+        var pathContext = bootPathContextFromReq(req)
+        var rawBufIn = Buffer.concat(chunks)
+        if (!cacheableUpstream) {
+          var directManifestHref = (device && device.role !== 'desktop-client' && kind !== 'desktop')
+            ? ('/pwa/manifest.json?handoff=' + encodeURIComponent(issueInstallHandoff(device)))
+            : ''
+          var directHtml = injectHtml(rawBufIn.toString('utf8'), kind, lang, directManifestHref, pathContext, viaGateway)
+          finishRenderedHtml(statusCode, directHtml, pwaBootDigest(lang, viaGateway))
+          return
+        }
+        var prepared = prepareHtmlInjection(rawBufIn, kind, lang, viaGateway)
+        if (prepared.needsPostValidation) {
+          var fallbackManifestHref = (device && device.role !== 'desktop-client' && kind !== 'desktop')
+            ? ('/pwa/manifest.json?handoff=' + encodeURIComponent(issueInstallHandoff(device)))
+            : ''
+          var fallbackHtml = prepared.render(fallbackManifestHref, pathContext)
+          finishRenderedHtml(statusCode, fallbackHtml, prepared.pwaDigest)
+          return
+        }
+        var etag = prepared.etag
+        if (statusCode === 200 && etag) outHeaders['etag'] = etag
+        if (etag && statusCode === 200 && (req.method === 'GET' || req.method === 'HEAD') &&
             String(req.headers['x-dsh-sw-revalidate'] || '') === '1' &&
             ifNoneMatchMatches(req.headers['if-none-match'], etag)) {
           delete outHeaders['content-length']
@@ -4123,14 +4601,23 @@ function sendUpstreamResponse(req, res, device, upRes, extraSetCookies) {
           var upstreamVary = outHeaders.vary !== undefined ? outHeaders.vary : outHeaders.Vary
           if (upstreamVary !== undefined) notModifiedHeaders['Vary'] = String(upstreamVary)
           appendSetCookies(notModifiedHeaders, extraSetCookies)
-          if (Buffer.byteLength(html, 'utf8') >= 1024) appendVaryAcceptEncoding(notModifiedHeaders)
+          var varyForGzip = prepared.minInjectedBytes >= 1024
+          if (!varyForGzip) {
+            var estBytes = Buffer.byteLength(prepared.render('', pathContext), 'utf8')
+            if (device && device.role !== 'desktop-client' && kind !== 'desktop') estBytes += 41
+            varyForGzip = estBytes >= 1024
+          }
+          if (varyForGzip) appendVaryAcceptEncoding(notModifiedHeaders)
           res.writeHead(304, notModifiedHeaders)
           res.end()
           return
         }
+        var manifestHref = (device && device.role !== 'desktop-client' && kind !== 'desktop')
+          ? ('/pwa/manifest.json?handoff=' + encodeURIComponent(issueInstallHandoff(device)))
+          : ''
+        var html = prepared.render(manifestHref, pathContext)
         delete outHeaders['content-length']
         var rawBuf = Buffer.from(html, 'utf8')
-        var statusCode = upRes.statusCode || 502
         maybeGzip(req, rawBuf, outHeaders, function (payload) {
           if (res.writableEnded || res.destroyed || res.headersSent) return
           try {
@@ -4529,6 +5016,7 @@ function handleHttpRequest(req, res) {
         hostedSecureCtx = null
         hostedTickets.clear()
         hostedPendingApprovals.clear()
+        invalidateHtmlInjectCaches()
         json(req, res, 200, { ok: true, cleared: true, mode: HOSTED_MODE, certLoaded: false, ready: false, networkId: null, routeId: null, fqdn: null, publicUrl: null, vapidSubjectStatus: vapidSubjectStatus() })
         return
       }
@@ -4586,6 +5074,7 @@ function handleHttpRequest(req, res) {
       if (Array.isArray(body.iceServers)) HOSTED_ICE_SERVERS = sanitizeHostedIceServers(body.iceServers)
       if (typeof body.grantVerifyUrl === 'string') HOSTED_GRANT_VERIFY_URL = body.grantVerifyUrl
       if (typeof body.autoApproveSameAccount === 'boolean') HOSTED_AUTO_APPROVE_SAME_ACCOUNT = body.autoApproveSameAccount
+      invalidateHtmlInjectCaches()
       var ready = isHostedReady()
       json(req, res, 200, { ok: true, mode: HOSTED_MODE, certLoaded: hostedSecureCtx !== null, ready: ready, networkId: HOSTED_NETWORK_ID || null, routeId: HOSTED_ROUTE_ID || null, fqdn: HOSTED_FQDN || null, publicUrl: hostedUrlBase(), vapidSubjectStatus: vapidSubjectStatus() })
     })
