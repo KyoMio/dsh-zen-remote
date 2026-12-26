@@ -8,6 +8,20 @@
   - 纯 TS / Web 控制台改动保持 `CURRENT_BASE_COMPAT_EPOCH` 不变，容器直接经 `/data/releases` 秒级热更新（`15s` 健康确认，超时自动回滚）；**只有改动原生依赖、`gateway-server/Dockerfile` 系统层、`gateway-server/src/bootstrap.ts` 守护契约或提高 Node 主版本下限时**，才递增 `gateway-server/src/update/update-manager.ts` 的 `CURRENT_BASE_COMPAT_EPOCH`（或调高 `gateway-server/scripts/pack-release.mjs` 的 `minNodeMajor`），让旧容器自动拒收热包并提示 `docker compose pull && docker compose up -d`。
   - **破坏性协议变更**：仅当握手或帧格式无法向后兼容时，才同步上调 `src/peer/version-sync.ts` 的 `PEER_WIRE_COMPAT_LEVEL` 与 `gateway-server/src/update/version.ts` 的 `GATEWAY_WIRE_COMPAT_LEVEL`（及允许区间），触发 `incompatible` 停连提示。
 
+## DSH 与内置适配器滑动支持窗口
+
+为防止历史版本分支无限堆积，DSH 宿主与内置适配器（`dsh-better-sidebar`）统一实行按官方 RC 轨道推进的滑动支持窗口，由 `src/compat-policy.ts` 作为单一事实源，并由 `test/architecture-guardrails.test.cjs` 护栏 ㉒ 机器校验：
+
+- **单源与当前窗口**：`DSH_COMPAT_POLICY`（当前 `minSupported: '0.2.1-alpha.2'`、`sunsetBefore: '0.3.0'`、`nextMinTrigger: '0.4.0-rc'`）与 `package.json` 的 `engines.dsh`、`peerDependencies` 保持锁步；`BETTER_SIDEBAR_COMPAT_POLICY`（当前 `minSupported: '0.25.0'`、`sunsetBefore: '0.34.0'`）与 DSH 窗口联动。处于 `[minSupported, sunsetBefore)` 区间的旧版本会在前台显示可按会话或 7 天静音的退场软预警。
+- **预发布零保留**：已过期的 `-alpha`/`-rc` 中间态桥接在下一阶段版本就绪后不永久留存，随对应窗口一并收缩。
+- **新增版本垫片规约**：优先用握手能力协商与运行时特性探测替代版本号分支；确需按版本分支的兼容垫片，必须同步登记到 `test/compat-sunset-registry.cjs`（写明 `removeWhenMinSupportedReaches` 退役门槛与源码锚点），禁止静默叠加无期限垫片。
+- **窗口滚动收缩流程（Contract）**：当官方发布 `nextMinTrigger`（例如 `0.4.0-rc`）后，按以下步骤一次性清理到期适配：
+  1. 更新 `src/compat-policy.ts` 的 `DSH_COMPAT_POLICY` 与 `BETTER_SIDEBAR_COMPAT_POLICY`，同步抬升 `package.json` 的 `engines.dsh` 与 `peerDependencies` 下限；
+  2. 运行 `pnpm test`，护栏 ㉒ 会列出 `test/compat-sunset-registry.cjs` 中所有已到期的兼容垫片；
+  3. 逐项删除到期垫片、对应旧测试和 `test/compat-sunset-registry.cjs` 过期条目，并同步收窄 `src/adapters/dsh-better-sidebar/index.ts` 的过期 `versions`/`surfaces` 清单；
+  4. 跑完 `pnpm build && pnpm verify && pnpm test`，确认 `scripts/sync-doc-version.mjs` 已同步两份 README 顶部的 DSH 支持版本徽章。
+- **适配器新版本维护**：`dsh-better-sidebar` 发新版时核验其 `engines.dsh`、`surfaceExtractor` 线面摘要与 `backendFiles`（`lib/index.js` 及可选 `lib/clues.js`）哈希；线面未变时跨补丁及后端字节一致版本自动经 `matchPluginIdentity`（详见 `docs/plugin-bridge.md`）放行，线面变化时再补录新代次并保持跨代硬阻断。
+
 ## 发版流程（双端同改时：先发网关、再发主包）
 
 1. **网关子包发版（`gateway-v*`）**：升好 `gateway-server/package.json#version`、跑通网关三件套并提交推送后，打匹配 tag 推送：
