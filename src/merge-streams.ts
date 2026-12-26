@@ -1696,6 +1696,126 @@ export function mergeSessionSearch(localResult: unknown, remoteResult: unknown, 
   return { ...localResult, items: [...localResult.items, ...remoteItems], hasMore }
 }
 
+const SEARCH_MATCH_FIELDS: ReadonlySet<string> = new Set([
+  'title',
+  'prompt',
+  'response',
+  'thinking',
+  'tool-call',
+  'tool-result',
+])
+
+export function normalizeLegacySearchItem(item: Record<string, unknown>): Record<string, unknown> {
+  const field = typeof item.field === 'string' && SEARCH_MATCH_FIELDS.has(item.field) ? item.field : 'response'
+  const highlights = Array.isArray(item.highlights)
+    ? item.highlights.filter(
+        (h) => isPlainObject(h) && typeof h.start === 'number' && typeof h.end === 'number',
+      )
+    : []
+  const snippet = typeof item.snippet === 'string' ? item.snippet : ''
+  return { ...item, field, snippet, highlights }
+}
+
+export interface SearchStreamDoneState {
+  readonly hasMore: boolean
+  readonly available: boolean
+  readonly complete: boolean
+  readonly progress?: Record<string, unknown>
+}
+
+export function splitSearchStreamRequest(
+  args: unknown,
+  serverIds: readonly string[],
+): { localArgs: unknown; remoteArgsByServer: Map<string, unknown> } {
+  const remoteArgsByServer = new Map<string, unknown>()
+  if (!isPlainObject(args) || !isPlainObject(args.request)) {
+    for (const sid of serverIds) remoteArgsByServer.set(sid, isPlainObject(args) ? { ...args } : {})
+    return { localArgs: args, remoteArgsByServer }
+  }
+  const request = args.request
+  if (!Array.isArray(request.seen)) {
+    const baseRequest: Record<string, unknown> = { ...request }
+    delete baseRequest.seen
+    for (const sid of serverIds) {
+      remoteArgsByServer.set(sid, { ...args, request: { ...baseRequest } })
+    }
+    return { localArgs: { ...args, request: { ...baseRequest } }, remoteArgsByServer }
+  }
+  const localSeen: string[] = []
+  const remoteSeenByServer = new Map<string, string[]>()
+  for (const sid of serverIds) remoteSeenByServer.set(sid, [])
+  for (const entry of request.seen) {
+    if (typeof entry !== 'string') continue
+    const parts = fromVirtual(entry)
+    if (parts === undefined) {
+      localSeen.push(entry)
+    } else {
+      remoteSeenByServer.get(parts.serverId)?.push(parts.id)
+    }
+  }
+  const localArgs = { ...args, request: { ...request, seen: localSeen } }
+  for (const sid of serverIds) {
+    remoteArgsByServer.set(sid, { ...args, request: { ...request, seen: remoteSeenByServer.get(sid) ?? [] } })
+  }
+  return { localArgs, remoteArgsByServer }
+}
+
+export function virtualizeSearchStreamFrame(
+  frame: unknown,
+  serverId: string,
+): { kind: 'matches'; frame: Record<string, unknown> } | { kind: 'done'; done: SearchStreamDoneState } | null {
+  if (!isPlainObject(frame)) return null
+  if (frame.type === 'matches') {
+    if (!Array.isArray(frame.items)) return null
+    const items: Record<string, unknown>[] = []
+    for (const item of frame.items) {
+      if (!isPlainObject(item) || typeof item.sessionId !== 'string' || item.sessionId === '') continue
+      items.push({ ...item, sessionId: toVirtual(serverId, item.sessionId) })
+    }
+    if (items.length === 0) return null
+    return { kind: 'matches', frame: { ...frame, type: 'matches', items } }
+  }
+  if (frame.type === 'done') {
+    const progress = isPlainObject(frame.progress) ? frame.progress : undefined
+    return {
+      kind: 'done',
+      done: {
+        hasMore: Boolean(frame.hasMore),
+        available: Boolean(frame.available),
+        complete: Boolean(frame.complete),
+        ...(progress !== undefined ? { progress } : {}),
+      },
+    }
+  }
+  return null
+}
+
+export function mergeSearchStreamDone(
+  localDone: SearchStreamDoneState | undefined,
+  remoteDones: readonly SearchStreamDoneState[],
+): Record<string, unknown> {
+  const all: SearchStreamDoneState[] = [
+    ...(localDone !== undefined ? [localDone] : []),
+    ...remoteDones,
+  ]
+  const hasMore = all.some((d) => d.hasMore)
+  const available = all.some((d) => d.available)
+  const complete = all.length === 0 ? true : all.every((d) => d.complete)
+  let progress: Record<string, unknown> | undefined
+  if (!complete) {
+    progress =
+      all.find((d) => d.progress !== undefined && d.progress.state === 'indexing')?.progress ??
+      all.find((d) => d.progress !== undefined)?.progress
+  }
+  return {
+    type: 'done',
+    hasMore,
+    available,
+    complete,
+    ...(progress !== undefined ? { progress } : {}),
+  }
+}
+
 const BUILTIN_PRESET_NAMES: Record<MergerLang, Readonly<Record<string, string>>> = {
   zh: {
     standard: '标准模式',

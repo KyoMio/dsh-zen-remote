@@ -11,7 +11,7 @@
 const { test } = require('node:test')
 const assert = require('node:assert/strict')
 
-const { createWorkspaceMerger, createControlMerger, createForgeStatesMerger, createSessionStatusMerger, mergeSessionList, mergeModelCatalogs, mergeSessionSearch, mergeAgentPresetRosters, resolveRemotePresetName, virtualizeProjectionValue, virtualizeProjectionValues, sessionSummaryAddedFrames, virtualSessionIdsInWorkspaceFrames, virtualizeModelSelectionValue, localWorkspaceLists, composeMergedWorkspaceFrames } = require('../lib/merge-streams.js')
+const { createWorkspaceMerger, createControlMerger, createForgeStatesMerger, createSessionStatusMerger, mergeSessionList, mergeModelCatalogs, mergeSessionSearch, mergeSearchStreamDone, mergeAgentPresetRosters, resolveRemotePresetName, splitSearchStreamRequest, virtualizeProjectionValue, virtualizeProjectionValues, virtualizeSearchStreamFrame, sessionSummaryAddedFrames, virtualSessionIdsInWorkspaceFrames, virtualizeModelSelectionValue, localWorkspaceLists, composeMergedWorkspaceFrames } = require('../lib/merge-streams.js')
 const { toVirtual, VIRTUAL_GROUP_NAME_MARK, encodeServerIdZeroWidth, decodeServerIdZeroWidth } = require('../lib/virtual-id.js')
 
 const SID = 'a1b2c3d4'
@@ -2773,4 +2773,112 @@ test('0.4.0-alpha.1 WorkspaceMerger: recreated default environment bumps virtual
   assert.equal(mB.parts().remote.workspaces[0].defaultEnvironmentId, toVirtual('bbb22222', 'env'))
   assert.equal(mB.parts().remote.environments[0].environmentId, toVirtual('bbb22222', 'env'))
   assert.equal(mA.parts().remote.workspaces[0].defaultEnvironmentId, toVirtual('aaa11111', '#2~env'))
+})
+
+test('0.4.0-alpha.2 searchStream helpers: splitSearchStreamRequest, virtualizeSearchStreamFrame, mergeSearchStreamDone', () => {
+  const srvA = 'aaaa1111'
+  const srvB = 'bbbb2222'
+  const srvUnknown = 'cccc3333'
+
+  // When seen is omitted, keep it omitted on both local and remote
+  const noSeen = splitSearchStreamRequest(
+    { request: { query: 'deploy', archived: 'exclude', expanded: true, continuation: false } },
+    [srvA, srvB],
+  )
+  assert.equal('seen' in noSeen.localArgs.request, false)
+  assert.deepEqual(noSeen.localArgs, {
+    request: { query: 'deploy', archived: 'exclude', expanded: true, continuation: false },
+  })
+  assert.equal('seen' in noSeen.remoteArgsByServer.get(srvA).request, false)
+  assert.deepEqual(noSeen.remoteArgsByServer.get(srvB), {
+    request: { query: 'deploy', archived: 'exclude', expanded: true, continuation: false },
+  })
+
+  // When seen is an array, split local vs per-server raw IDs and drop unknown servers
+  const withSeen = splitSearchStreamRequest(
+    {
+      request: {
+        query: 'deploy',
+        archived: 'include',
+        expanded: false,
+        continuation: true,
+        seen: ['local-1', toVirtual(srvA, 'r-a1'), toVirtual(srvB, 'r-b1'), toVirtual(srvUnknown, 'r-c1'), 'local-2', toVirtual(srvA, 'r-a2')],
+      },
+    },
+    [srvA, srvB],
+  )
+  assert.deepEqual(withSeen.localArgs, {
+    request: { query: 'deploy', archived: 'include', expanded: false, continuation: true, seen: ['local-1', 'local-2'] },
+  })
+  assert.deepEqual(withSeen.remoteArgsByServer.get(srvA), {
+    request: { query: 'deploy', archived: 'include', expanded: false, continuation: true, seen: ['r-a1', 'r-a2'] },
+  })
+  assert.deepEqual(withSeen.remoteArgsByServer.get(srvB), {
+    request: { query: 'deploy', archived: 'include', expanded: false, continuation: true, seen: ['r-b1'] },
+  })
+
+  // virtualizeSearchStreamFrame virtualizes matches, drops empty/malformed, extracts done
+  assert.deepEqual(
+    virtualizeSearchStreamFrame(
+      {
+        type: 'matches',
+        items: [
+          { sessionId: 'r-1', field: 'prompt', snippet: 'hello', highlights: [{ start: 0, end: 5 }] },
+          { sessionId: '', field: 'prompt', snippet: '', highlights: [] },
+          null,
+        ],
+      },
+      srvA,
+    ),
+    {
+      kind: 'matches',
+      frame: {
+        type: 'matches',
+        items: [
+          { sessionId: toVirtual(srvA, 'r-1'), field: 'prompt', snippet: 'hello', highlights: [{ start: 0, end: 5 }] },
+        ],
+      },
+    },
+  )
+  assert.equal(virtualizeSearchStreamFrame({ type: 'matches', items: [] }, srvA), null)
+  assert.equal(virtualizeSearchStreamFrame({ type: 'other' }, srvA), null)
+  assert.deepEqual(
+    virtualizeSearchStreamFrame(
+      { type: 'done', hasMore: true, available: true, complete: false, progress: { state: 'indexing' } },
+      srvA,
+    ),
+    {
+      kind: 'done',
+      done: { hasMore: true, available: true, complete: false, progress: { state: 'indexing' } },
+    },
+  )
+
+  // mergeSearchStreamDone: hasMore OR, available OR, complete AND, progress selection
+  assert.deepEqual(
+    mergeSearchStreamDone(
+      { hasMore: false, available: false, complete: true },
+      [{ hasMore: true, available: true, complete: true }],
+    ),
+    { type: 'done', hasMore: true, available: true, complete: true },
+  )
+  assert.deepEqual(
+    mergeSearchStreamDone(undefined, []),
+    { type: 'done', hasMore: false, available: false, complete: true },
+  )
+  assert.deepEqual(
+    mergeSearchStreamDone(
+      { hasMore: false, available: true, complete: false, progress: { state: 'warming' } },
+      [{ hasMore: false, available: true, complete: false, progress: { state: 'indexing', pct: 50 } }],
+    ),
+    { type: 'done', hasMore: false, available: true, complete: false, progress: { state: 'indexing', pct: 50 } },
+    'prefers first progress with state === indexing when incomplete',
+  )
+  assert.deepEqual(
+    mergeSearchStreamDone(
+      { hasMore: false, available: true, complete: false, progress: { state: 'warming' } },
+      [{ hasMore: false, available: true, complete: true }],
+    ),
+    { type: 'done', hasMore: false, available: true, complete: false, progress: { state: 'warming' } },
+    'falls back to first defined progress when none is indexing',
+  )
 })

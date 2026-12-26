@@ -1,5 +1,5 @@
 import { withPeer } from './owner-peer.js'
-import { controlProjectionFrame } from './merge-streams.js'
+import { controlProjectionFrame, normalizeLegacySearchItem } from './merge-streams.js'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { Readable, Transform } from 'node:stream'
 import { realpathSync } from 'node:fs'
@@ -29,6 +29,7 @@ import {
   filterModelCatalogResult,
   filterSessionListResult,
   filterSessionSearchResult,
+  filterSessionSearchStreamFrame,
   filterSessionStatusFrame,
   filterWorkspaceFrame,
   filterWorkspaceValueResult,
@@ -928,6 +929,46 @@ function isArgumentsInvalidError(error: unknown): boolean {
   return code === 'gateway/arguments-invalid' || code === 'arguments-invalid'
 }
 
+export function alternateWorkspaceFilesArgs(args: unknown): unknown | undefined {
+  if (!isPlainObject(args)) return undefined
+  if (typeof args.path === 'string' && !('location' in args)) {
+    const { path: filePath, ...rest } = args
+    return { ...rest, location: { path: filePath } }
+  }
+  if (
+    isPlainObject(args.location) &&
+    typeof args.location.path === 'string' &&
+    args.location.hostId === undefined &&
+    !('path' in args)
+  ) {
+    const { location, ...rest } = args
+    return { ...rest, path: location.path }
+  }
+  return undefined
+}
+
+async function* streamWithZeroFrameFallback(
+  openPrimary: () => Promise<AsyncIterable<unknown>>,
+  shouldFallback: (error: unknown) => boolean,
+  openFallback: () => Promise<AsyncIterable<unknown>>,
+): AsyncGenerator<unknown> {
+  let yielded = false
+  try {
+    const primary = await openPrimary()
+    for await (const frame of primary) {
+      yielded = true
+      yield frame
+    }
+    return
+  } catch (error) {
+    if (yielded || !shouldFallback(error)) throw error
+  }
+  const fallback = await openFallback()
+  for await (const frame of fallback) {
+    yield frame
+  }
+}
+
 function remapWorktreeErrorToForge(error: unknown): unknown {
   if (error === null || typeof error !== 'object') return error
   const code = (error as { code?: unknown }).code
@@ -1593,6 +1634,47 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
             } catch (fallbackError) {
               throw isEndpointMissingError(fallbackError) ? error : remapWorktreeErrorToForge(fallbackError)
             }
+          }
+        } else if (namespace === 'workspaceFiles') {
+          try {
+            value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+          } catch (error) {
+            if (!isArgumentsInvalidError(error)) throw error
+            const altArgs = alternateWorkspaceFilesArgs(args)
+            if (altArgs === undefined) throw error
+            value = await gateway.invoke(withPeer({ namespace, method, args: altArgs, signal: hangUp.signal }, options.getPeer))
+          }
+        } else if (namespace === 'session' && method === 'search') {
+          try {
+            value = await gateway.invoke(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+          } catch (error) {
+            if (!isEndpointMissingError(error)) throw error
+            const request = isPlainObject(args) && isPlainObject(args.request) ? args.request : {}
+            const query = typeof request.query === 'string' ? request.query : ''
+            const stream = await gateway.stream(
+              withPeer(
+                {
+                  namespace: 'session',
+                  method: 'searchStream',
+                  args: { request: { query, archived: 'include' } },
+                  signal: hangUp.signal,
+                },
+                options.getPeer,
+              ),
+            )
+            const items: Record<string, unknown>[] = []
+            let hasMore = false
+            for await (const frame of stream) {
+              if (!isPlainObject(frame)) continue
+              if (frame.type === 'matches' && Array.isArray(frame.items)) {
+                for (const item of frame.items) {
+                  if (isPlainObject(item) && typeof item.sessionId === 'string') items.push(item)
+                }
+              } else if (frame.type === 'done') {
+                hasMore = Boolean(frame.hasMore)
+              }
+            }
+            value = { items, hasMore }
           }
         } else if (namespace === 'rewind' && method === 'rewind') {
           if (options.hasRewind?.() === false) {
@@ -2817,6 +2899,8 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
               void writeLine({ type: 'frame', frame: { type: 'changed', state } }, false, sessionStatusPrepare)
             }
           })
+        } else if (decision.filter === 'session-search') {
+          // Finite search stream filtered per frame without share-table subscription.
         } else if (eventsSub !== undefined) {
           unsubscribe = store.subscribe((event) => {
             if (event.type !== 'unshared' || finished || clientGone) return
@@ -2857,7 +2941,9 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
                   ? (frame) => forgeState!.filterUpstreamFrame(frame, isAccessible)
                   : decision.filter === 'session-status'
                     ? (frame) => sessionStatusFilter!(frame)
-                    : namespace === 'job' && method === 'list'
+                    : decision.filter === 'session-search'
+                      ? (frame) => filterSessionSearchStreamFrame(frame, isAccessible)
+                      : namespace === 'job' && method === 'list'
                     ? (frame) => filterJobListFrame(frame, ownerSessionIdOf(args))
                     : (frame) => frame
 
@@ -2918,22 +3004,72 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
                 }
               })()
             }
-            const iterable =
-              eventsSub !== undefined
-                ? await openEventsStream(hangUp.signal)
-                : await gateway.stream(
-                    withPeer(
-                      {
-                        namespace,
-                        method,
-                        args,
-                        signal: hangUp.signal,
-                        ...(uplinkQueue !== undefined ? { uplink: uplinkQueue } : {}),
-                        ...(uplinkWindow !== undefined ? { uplinkWindow } : {}),
-                      },
-                      options.getPeer,
-                    ),
-                  )
+            const openGatewayStream = async (): Promise<AsyncIterable<unknown>> => {
+              if (eventsSub !== undefined) return openEventsStream(hangUp.signal)
+              if (namespace === 'workspaceFiles' && method === 'changes') {
+                const altArgs = alternateWorkspaceFilesArgs(args)
+                if (altArgs === undefined) {
+                  return gateway.stream(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer))
+                }
+                return streamWithZeroFrameFallback(
+                  () => gateway.stream(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer)),
+                  isArgumentsInvalidError,
+                  () => gateway.stream(withPeer({ namespace, method, args: altArgs, signal: hangUp.signal }, options.getPeer)),
+                )
+              }
+              if (namespace === 'session' && method === 'searchStream') {
+                return streamWithZeroFrameFallback(
+                  () => gateway.stream(withPeer({ namespace, method, args, signal: hangUp.signal }, options.getPeer)),
+                  isEndpointMissingError,
+                  async () => {
+                    async function* fallbackFromUnary(): AsyncGenerator<unknown> {
+                      const request = isPlainObject(args) && isPlainObject(args.request) ? args.request : {}
+                      if (request.archived === 'only') {
+                        yield { type: 'done', hasMore: false, available: true, complete: true }
+                        return
+                      }
+                      const query = typeof request.query === 'string' ? request.query : ''
+                      const seenSet = new Set(
+                        Array.isArray(request.seen)
+                          ? request.seen.filter((id): id is string => typeof id === 'string')
+                          : [],
+                      )
+                      const value = await gateway.invoke(
+                        withPeer(
+                          { namespace: 'session', method: 'search', args: { request: { query } }, signal: hangUp.signal },
+                          options.getPeer,
+                        ),
+                      )
+                      const rawItems = isPlainObject(value) && Array.isArray(value.items) ? value.items : []
+                      const items: Record<string, unknown>[] = []
+                      for (const item of rawItems) {
+                        if (!isPlainObject(item) || typeof item.sessionId !== 'string' || item.sessionId === '') continue
+                        if (seenSet.has(item.sessionId)) continue
+                        items.push(normalizeLegacySearchItem(item))
+                      }
+                      if (items.length > 0) yield { type: 'matches', items }
+                      const hasMore = isPlainObject(value) ? Boolean(value.hasMore) : false
+                      yield { type: 'done', hasMore, available: true, complete: true }
+                    }
+                    return fallbackFromUnary()
+                  },
+                )
+              }
+              return gateway.stream(
+                withPeer(
+                  {
+                    namespace,
+                    method,
+                    args,
+                    signal: hangUp.signal,
+                    ...(uplinkQueue !== undefined ? { uplink: uplinkQueue } : {}),
+                    ...(uplinkWindow !== undefined ? { uplinkWindow } : {}),
+                  },
+                  options.getPeer,
+                ),
+              )
+            }
+            const iterable = await openGatewayStream()
             let isFirstFrame = true
             for await (const frame of iterable) {
               if (finished || clientGone) break

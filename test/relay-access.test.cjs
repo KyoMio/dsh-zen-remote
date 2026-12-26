@@ -1109,3 +1109,18 @@ test('0.4.0-alpha.1: workspace/updateEnvironment and workspace/checkResources st
     assert.deepEqual(decideStream('execHostOption', method, args, yes), { allow: false, reason: 'forbidden-method' }, `execHostOption/${method} stream`)
   }
 })
+
+test('0.4.0-alpha.2 decideStream/decideInvoke: session/searchStream allowed as filtered stream and refused on invoke', () => {
+  assert.deepEqual(
+    decideStream('session', 'searchStream', { request: { query: 'hello' } }, no),
+    { allow: true, filter: 'session-search', sessionIds: [] },
+  )
+  assert.deepEqual(
+    decideStream('session', 'searchStream', {}, no),
+    { allow: true, filter: 'session-search', sessionIds: [] },
+  )
+  assert.deepEqual(
+    decideInvoke('session', 'searchStream', { request: { query: 'hello' } }, yes),
+    { allow: false, reason: 'forbidden-method' },
+  )
+})

@@ -2936,3 +2936,118 @@ test('0.4.0-alpha.1 mergedGlobalStreamMulti: recreated default environment upser
   assert.equal(updatedB[0].type, 'environment')
   assert.equal(updatedB[0].environment.environmentId, VB('env'))
 })
+
+test('0.4.0-alpha.2 session/searchStream pool fan-out: splits seen per server, streams incrementally, mixes native + legacy fallback + degraded failure', async (t) => {
+  const SID_C = 'ccc33333'
+  const relayA = createMultiRelay(SID_A)
+  const relayB = createMultiRelay(SID_B)
+  const relayC = createMultiRelay(SID_C)
+
+  // Server B is an older relay returning forbidden-method on searchStream -> falls back to unary session/search
+  relayB.openStream = (namespace, method, args, signal) => {
+    relayB.streams.push({ namespace, method, args, signal })
+    return (async function* () {
+      throw new RelayError('forbidden-method', 'old server', 403)
+    })()
+  }
+  relayB.invokeValues['session/search'] = {
+    items: [
+      { sessionId: 'b-seen', title: 'Skip', snippet: 'skip' },
+      { sessionId: 'b-hit', title: 'Legacy B', snippet: 'hit from B' },
+    ],
+    hasMore: false,
+  }
+
+  // Server C fails with offline -> degrades gracefully without breaking local or A/B
+  relayC.openStream = (namespace, method, args, signal) => {
+    relayC.streams.push({ namespace, method, args, signal })
+    return (async function* () {
+      throw new RelayError('offline', 'server C down', 503)
+    })()
+  }
+
+  const pool = createFakePool([
+    makeEntry(SID_A, 'A', relayA),
+    makeEntry(SID_B, 'B', relayB),
+    makeEntry(SID_C, 'C', relayC),
+  ])
+  const localGate = createGate(undefined)
+  const gateway = new FakeTypertGateway()
+  gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+    gateway.streamCalls.push({ endpoint, payload, uplink, peer, signal: legSignal, control })
+    return localGate.iterable
+  }
+  const { handle } = installPool(gateway, pool)
+  t.after(() => handle.uninstall())
+
+  const stream = await gateway.wireStream.open(
+    'session/searchStream',
+    {
+      args: {
+        request: {
+          query: 'token',
+          seen: ['l-seen', VA('a-seen'), VB('b-seen'), toVirtual('dddd4444', 'unknown')],
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+  )
+  const iter = stream[Symbol.asyncIterator]()
+  const firstPromise = iter.next()
+  await waitFor(() => relayA.streams.length >= 1, { timeoutMs: 2000, intervalMs: 5, label: 'server A searchStream opened' })
+
+  assert.deepEqual(gateway.streamCalls[0].payload.args, {
+    request: { query: 'token', seen: ['l-seen'] },
+  })
+  assert.deepEqual(relayA.streams[0].args, {
+    request: { query: 'token', seen: ['a-seen'] },
+  })
+  assert.deepEqual(relayB.streams[0].args, {
+    request: { query: 'token', seen: ['b-seen'] },
+  })
+
+  relayA.streams[0].gate.push({
+    type: 'matches',
+    items: [{ sessionId: 'a-hit', field: 'prompt', snippet: 'hit from A', highlights: [{ start: 0, end: 3 }] }],
+  })
+  relayA.streams[0].gate.push({
+    type: 'done',
+    hasMore: true,
+    available: true,
+    complete: false,
+    progress: { state: 'indexing' },
+  })
+  relayA.streams[0].gate.finish()
+
+  localGate.push({
+    type: 'matches',
+    items: [{ sessionId: 'l-hit', field: 'title', snippet: 'hit from local', highlights: [] }],
+  })
+  localGate.push({ type: 'done', hasMore: false, available: true, complete: true })
+  localGate.finish()
+
+  const frames = []
+  const firstStep = await firstPromise
+  if (!firstStep.done) frames.push(firstStep.value)
+  for await (const f of { [Symbol.asyncIterator]: () => iter }) frames.push(f)
+
+  const matchItems = frames.filter((f) => f.type === 'matches').flatMap((f) => f.items)
+  assert.deepEqual(
+    matchItems.map((i) => i.sessionId).sort(),
+    ['l-hit', VA('a-hit'), VB('b-hit')].sort(),
+  )
+  assert.deepEqual(
+    matchItems.find((i) => i.sessionId === VB('b-hit')),
+    { sessionId: VB('b-hit'), title: 'Legacy B', snippet: 'hit from B', field: 'response', highlights: [] },
+  )
+  assert.deepEqual(frames[frames.length - 1], {
+    type: 'done',
+    hasMore: true,
+    available: true,
+    complete: false,
+    progress: { state: 'indexing' },
+  })
+  assert.equal(handle.diagnostics().recentFailures.some((f) => f.endpoint === 'session/searchStream' && f.code === 'offline'), true)
+})

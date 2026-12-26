@@ -20,6 +20,7 @@ const {
   createForgeStatesState,
   filterWorkspaceValueResult,
   filterSessionSearchResult,
+  filterSessionSearchStreamFrame,
   filterSessionStatusFrame,
 } = require('../lib/relay-filter.js')
 
@@ -527,4 +528,60 @@ test('0.4.0-alpha.1 filterWorkspaceFrame: preserves baseline/replace environment
   // Unknown frame types remain fail-closed
   assert.equal(filterWorkspaceFrame({ type: 'environmentUnknown', environmentId: 'env-1' }, yes), null)
   assert.equal(filterWorkspaceFrame({ type: 'futureFrame' }, yes), null)
+})
+
+test('0.4.0-alpha.2 filterSessionSearchStreamFrame: narrows matches, drops empty matches, passes done with progress, drops unknown', () => {
+  const matchesFrame = {
+    type: 'matches',
+    items: [
+      { sessionId: 'S-shared', title: 'Hit', field: 'response', snippet: 'ok', highlights: [{ start: 0, end: 2 }] },
+      { sessionId: 'S-secret', title: 'Hidden', field: 'title', snippet: 'nope', highlights: [] },
+      { bad: true },
+      { sessionId: '', field: 'prompt', snippet: '', highlights: [] },
+    ],
+  }
+  const input = snapshot(matchesFrame)
+  assert.deepEqual(filterSessionSearchStreamFrame(matchesFrame, only(['S-shared'])), {
+    type: 'matches',
+    items: [
+      { sessionId: 'S-shared', title: 'Hit', field: 'response', snippet: 'ok', highlights: [{ start: 0, end: 2 }] },
+    ],
+  })
+  assert.deepEqual(matchesFrame, input, 'input matches frame untouched')
+
+  assert.equal(
+    filterSessionSearchStreamFrame(
+      { type: 'matches', items: [{ sessionId: 'S-secret', field: 'response', snippet: 'x', highlights: [] }] },
+      only(['S-shared']),
+    ),
+    null,
+    'matches frame filtered down to zero items is dropped',
+  )
+  assert.equal(filterSessionSearchStreamFrame({ type: 'matches', items: [] }, yes), null)
+  assert.equal(filterSessionSearchStreamFrame({ type: 'matches', items: 'bad' }, yes), null)
+
+  const doneWithProgress = {
+    type: 'done',
+    hasMore: 1,
+    available: 1,
+    complete: 0,
+    progress: { state: 'indexing', indexed: 3, total: 10 },
+  }
+  assert.deepEqual(filterSessionSearchStreamFrame(doneWithProgress, no), {
+    type: 'done',
+    hasMore: true,
+    available: true,
+    complete: false,
+    progress: { state: 'indexing', indexed: 3, total: 10 },
+  })
+  assert.deepEqual(filterSessionSearchStreamFrame({ type: 'done', hasMore: false, available: true, complete: true }, no), {
+    type: 'done',
+    hasMore: false,
+    available: true,
+    complete: true,
+  })
+
+  for (const unknown of [null, undefined, 'x', {}, { type: 'unknown' }]) {
+    assert.equal(filterSessionSearchStreamFrame(unknown, yes), null)
+  }
 })

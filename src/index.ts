@@ -37,6 +37,7 @@ import type {} from '@deepseek-ai/dsh-session'
 declare module '@deepseek-ai/cordis' {
   interface Events {
     'loader/volatile-update'(paths: string[][]): void
+    'workspace/session-deleted'(req: { readonly sessionIds?: readonly string[] } | undefined): void
   }
 }
 import { readFileConfig, resolveConfig, unwrapVolatile, servesRole, connectsRole, classifyVapidSubject, isRoutableVapidSubject, vapidSubjectFromEmail } from './config.js'
@@ -1605,6 +1606,23 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
       })
     } catch (error) {
       logWarn('dsh-zen-remote cannot listen on "agent/created": %s', message(error))
+    }
+    try {
+      ctx.on('workspace/session-deleted', (req) => {
+        try {
+          const ids = req?.sessionIds
+          if (!Array.isArray(ids)) return
+          for (const id of ids) {
+            if (typeof id !== 'string' || id === '') continue
+            store.unshare(id, 'manual')
+            manuallyUnshared.delete(id)
+          }
+        } catch (error) {
+          logWarn('dsh-zen-remote cannot clean deleted sessions: %s', message(error))
+        }
+      })
+    } catch (error) {
+      logWarn('dsh-zen-remote cannot listen on "workspace/session-deleted": %s', message(error))
     }
     // Busy restore (T33a): `busy` is never persisted, so right after a row
     // restart every shared session believes itself idle — including one whose

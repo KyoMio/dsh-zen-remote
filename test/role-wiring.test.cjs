@@ -634,7 +634,7 @@ test('T22c + T17: the host role subscribes session/event and starts sweeper + re
     // T33a adds the fresh-creation feed right behind the activity feed; T17b
     // adds the loader's volatile-update signal (the restart watcher's
     // immediate trigger) with the watcher effect.
-    ['webserver/request', 'session/event', 'agent/created', 'loader/volatile-update'],
+    ['webserver/request', 'session/event', 'agent/created', 'workspace/session-deleted', 'loader/volatile-update'],
     'the host guards browser delegation, subscribes to session feeds and watches volatile updates',
   )
   assert.equal(typeof host.listeners[0].listener, 'function')
@@ -2511,4 +2511,56 @@ test('D23-3: index relayCtx pluginLoopback resolves token via webserver/entry-ur
   })
   assert.equal(res.status, 200)
   assert.deepEqual(await res.json(), { ok: true, from: 'loopback-entry-url' })
+})
+
+test('0.4.0-alpha.2 host role: workspace/session-deleted unshares deleted sessions, clears manuallyUnshared, swallows errors, and stays absent on client role', async () => {
+  const index = await import(INDEX_URL)
+  const { ctx, listeners, warns } = makeCtx()
+  const sharesFile = path.join(TEMP_HOME, 'zen-remote-state.json')
+  try { fs.unlinkSync(sharesFile) } catch {}
+
+  index.apply(ctx, { role: 'host', autoShareNewSessions: true })
+  const onCreated = listeners.find((l) => l.event === 'agent/created')?.listener
+  const onEvent = listeners.find((l) => l.event === 'session/event')?.listener
+  const onDeleted = listeners.find((l) => l.event === 'workspace/session-deleted')?.listener
+  assert.equal(typeof onDeleted, 'function', 'host role subscribes workspace/session-deleted')
+
+  const stamp = Date.now()
+  for (const id of ['del-s1', 'del-s2', 'keep-s3']) {
+    onCreated({
+      agent: { id, session: { header: { version: 4, id, createdAt: stamp, isSeeded: false } } },
+      source: 'startup',
+    })
+  }
+  let state = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
+  assert.ok(state.sessions['del-s1'])
+  assert.ok(state.sessions['del-s2'])
+  assert.ok(state.sessions['keep-s3'])
+
+  // Deleting del-s1 and del-s2 removes both from share store while keeping keep-s3; ignores empty/non-string ids
+  onDeleted({ sessionIds: ['del-s1', '', 42, 'del-s2', 'never-shared'] })
+  state = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
+  assert.equal(state.sessions['del-s1'], undefined)
+  assert.equal(state.sessions['del-s2'], undefined)
+  assert.ok(state.sessions['keep-s3'])
+
+  // manuallyUnshared was also cleared for del-s1, so a subsequent live Turn 1 blank event is not blocked
+  onEvent(
+    { id: 'del-s1', header: { version: 4, id: 'del-s1', createdAt: stamp, isSeeded: false } },
+    { type: 'turn/start', data: { turn: 1 } },
+  )
+  state = JSON.parse(fs.readFileSync(sharesFile, 'utf8'))
+  assert.ok(state.sessions['del-s1'], 'deleted session id was purged from manuallyUnshared')
+
+  // Malformed/undefined payloads and throwing getter are swallowed cleanly
+  assert.doesNotThrow(() => onDeleted(undefined))
+  assert.doesNotThrow(() => onDeleted({ sessionIds: 'not-an-array' }))
+  const warnsBefore = warns.length
+  assert.doesNotThrow(() => onDeleted({ get sessionIds() { throw new Error('boom') } }))
+  assert.equal(warns.length, warnsBefore + 1)
+
+  // Client role never subscribes workspace/session-deleted
+  const client = makeCtx()
+  index.apply(client.ctx, { role: 'client' })
+  assert.equal(client.listeners.filter((l) => l.event === 'workspace/session-deleted').length, 0)
 })

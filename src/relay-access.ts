@@ -28,7 +28,7 @@ type SessionField =
  * (`src/relay-filter.ts` owns both implementations; the `$zr/events`
  * forwarding subscription is filtered by relay-server.ts itself — it needs
  * the per-eventId registry, not a pure frame function). */
-export type StreamFilter = 'workspace' | 'control' | 'forge-states' | 'session-status'
+export type StreamFilter = 'workspace' | 'control' | 'forge-states' | 'session-status' | 'session-search'
 
 /** Which standing filter the caller must apply to an invoke result before it
  * travels: `session-list` narrows the unscoped `session/list` items
@@ -238,6 +238,7 @@ const RELAY_METHODS: Record<string, RelayMethod> = {
   // any preset's YAML document (system prompt and sub-plugin manifests
   // included) in full; there is no per-preset or per-share filtering.
   'session/search': { fields: [], resultFilter: 'session-search' },
+  'session/searchStream': { fields: [], stream: true, streamFilter: 'session-search' },
   'agentPresets/list': { fields: [] },
   'agentPresets/read': { fields: [] },
   'workspace/follow': { fields: [], stream: true, streamFilter: 'workspace' },

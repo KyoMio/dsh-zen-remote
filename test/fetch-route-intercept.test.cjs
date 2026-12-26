@@ -742,7 +742,7 @@ test('file (P55-2): GET forwards readBytes, restores the $zr-u8 bytes and answer
     assert.equal(relay.invokes.length, 1)
     assert.deepEqual(
       { namespace: relay.invokes[0].namespace, method: relay.invokes[0].method, args: relay.invokes[0].args },
-      { namespace: 'workspaceFiles', method: 'readBytes', args: { workspaceFileScopeId: LOCAL_ID, path: '/srv/work/chart.png', options: {} } },
+      { namespace: 'workspaceFiles', method: 'readBytes', args: { workspaceFileScopeId: LOCAL_ID, location: { path: '/srv/work/chart.png' }, options: {} } },
       'the REAL session id and the absolute path ride to the server',
     )
     assert.equal(relay.invokes[0].signal, request.signal, 'the browser abort rides along')
@@ -791,8 +791,8 @@ test('file (P55-2): HEAD forwards stat and answers Content-Length without a body
     assert.equal(relay.invokes.length, 1)
     assert.deepEqual(
       { namespace: relay.invokes[0].namespace, method: relay.invokes[0].method, args: relay.invokes[0].args },
-      { namespace: 'workspaceFiles', method: 'stat', args: { workspaceFileScopeId: LOCAL_ID, path: '/srv/work/chart.png' } },
-      'stat takes the scope and the path, no options',
+      { namespace: 'workspaceFiles', method: 'stat', args: { workspaceFileScopeId: LOCAL_ID, location: { path: '/srv/work/chart.png' } } },
+      'stat takes the scope and the location, no options',
     )
     assert.equal(connection.seen.file.length, 0)
   } finally { handle.uninstall() }
@@ -993,4 +993,115 @@ test('file (P55-2): with a resolver a late-registered media entry attaches via t
 test('file (P55-2): the pinned cap and the media route path name', () => {
   assert.equal(FILE_MEDIA_PATH, '/api/file')
   assert.equal(MAX_FILE_MEDIA_BYTES, 20 * 1024 * 1024)
+})
+
+test('0.4.0-alpha.2 file: dual-format fallback (location <-> path) with WeakMap caching, explicit hostId fail-closed, and host error mapping', async () => {
+  const connection = fakeConnection()
+  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47])
+  let acceptShape = 'path'
+  const invokes = []
+  const relay = {
+    state: 'online',
+    handshakeInfo: { relayProtocol: 1, serverId: SERVER_ID, serverName: 'Server', dshVersion: '0.3.0', fingerprints: {} },
+    async upload() { throw new Error('unused') },
+    async invoke(namespace, method, args, signal) {
+      invokes.push({ namespace, method, args, signal })
+      if (acceptShape === 'path' && 'location' in args) {
+        throw new RelayError('gateway/arguments-invalid', 'unexpected location', 400)
+      }
+      if (acceptShape === 'location' && 'path' in args) {
+        throw new RelayError('gateway/arguments-invalid', 'expected location', 400)
+      }
+      if (method === 'stat') return { absolutePath: '/srv/work/a.png', version: 'v1', bytes: PNG.length }
+      return bytesAnswer(PNG)
+    },
+  }
+  const handle = installFile(connection, relay)
+  try {
+    // 1. First GET probes `location`, receives gateway/arguments-invalid, falls back to `path` and caches style
+    let res = await connection.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/a.png'))
+    assert.equal(res.status, 200)
+    assert.equal(invokes.length, 2)
+    assert.deepEqual(invokes[0].args, { workspaceFileScopeId: LOCAL_ID, location: { path: '/srv/work/a.png' }, options: {} })
+    assert.deepEqual(invokes[1].args, { workspaceFileScopeId: LOCAL_ID, path: '/srv/work/a.png', options: {} })
+
+    // 2. Subsequent HEAD reuses cached `path` style directly in 1 call (no extra probe)
+    res = await connection.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/a.png', { method: 'HEAD' }))
+    assert.equal(res.status, 200)
+    assert.equal(res.headers.get('content-length'), String(PNG.length))
+    assert.equal(invokes.length, 3)
+    assert.deepEqual(invokes[2].args, { workspaceFileScopeId: LOCAL_ID, path: '/srv/work/a.png' })
+
+    // 3. Remote upgrades to 0.4.0-alpha.2: `path` fails arguments-invalid -> self-heals back to `location`
+    acceptShape = 'location'
+    res = await connection.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/b.png'))
+    assert.equal(res.status, 200)
+    assert.equal(invokes.length, 5)
+    assert.deepEqual(invokes[3].args, { workspaceFileScopeId: LOCAL_ID, path: '/srv/work/b.png', options: {} })
+    assert.deepEqual(invokes[4].args, { workspaceFileScopeId: LOCAL_ID, location: { path: '/srv/work/b.png' }, options: {} })
+
+    // 4. Subsequent GET stays on `location` in 1 call
+    res = await connection.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/c.png'))
+    assert.equal(res.status, 200)
+    assert.equal(invokes.length, 6)
+    assert.deepEqual(invokes[5].args, { workspaceFileScopeId: LOCAL_ID, location: { path: '/srv/work/c.png' }, options: {} })
+  } finally {
+    handle.uninstall()
+  }
+
+  // 5. Explicit scope.hostId always sends location.hostId and NEVER falls back to legacy path
+  const connectionHost = fakeConnection()
+  const hostInvokes = []
+  const relayHost = {
+    state: 'online',
+    handshakeInfo: { relayProtocol: 1, serverId: SERVER_ID, serverName: 'Server', dshVersion: '0.3.0', fingerprints: {} },
+    async upload() { throw new Error('unused') },
+    async invoke(namespace, method, args) {
+      hostInvokes.push({ namespace, method, args })
+      if (args.location?.path === '/exec/ok.png') return bytesAnswer(PNG)
+      throw new RelayError('gateway/arguments-invalid', 'legacy host rejects location', 400)
+    },
+  }
+  const handleHost = installFile(connectionHost, relayHost, () => ({
+    serverId: SERVER_ID,
+    sessionId: LOCAL_ID,
+    hostId: 'ssh-prod',
+  }))
+  try {
+    const okRes = await connectionHost.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/exec/ok.png'))
+    assert.equal(okRes.status, 200)
+    assert.deepEqual(hostInvokes[0].args, {
+      workspaceFileScopeId: LOCAL_ID,
+      location: { path: '/exec/ok.png', hostId: 'ssh-prod' },
+      options: {},
+    })
+
+    const failRes = await connectionHost.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/exec/fail.png'))
+    assert.equal(failRes.status, 502)
+    assert.equal(hostInvokes.length, 2, 'explicit hostId must NEVER retry with legacy path')
+    assert.deepEqual(hostInvokes[1].args, {
+      workspaceFileScopeId: LOCAL_ID,
+      location: { path: '/exec/fail.png', hostId: 'ssh-prod' },
+      options: {},
+    })
+  } finally {
+    handleHost.uninstall()
+  }
+
+  // 6. New 0.4.0-alpha.2 host error codes map to 403 / 503
+  for (const [code, expectedStatus] of [
+    ['workspace-file/host-not-authorized', 403],
+    ['workspace-file/host-unavailable', 503],
+  ]) {
+    const connErr = fakeConnection()
+    const relayErr = fakeRelay()
+    relayErr.setInvokePlay(new RelayError(code, 'host error', expectedStatus))
+    const handleErr = installFile(connErr, relayErr)
+    try {
+      const errRes = await connErr.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/err.png'))
+      assert.equal(errRes.status, expectedStatus, `${code} -> ${expectedStatus}`)
+    } finally {
+      handleErr.uninstall()
+    }
+  }
 })

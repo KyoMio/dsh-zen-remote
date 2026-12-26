@@ -3936,3 +3936,298 @@ test('0.4.0-alpha.1 relay-server: workspace/updateEnvironment and workspace/chec
     await server.stop()
   }
 })
+
+test('0.4.0-alpha.2 relay-server: session/searchStream filtering and bidirectional search <-> searchStream fallback', async () => {
+  // 1. Native session/searchStream filters unshared items, drops all-unshared matches frames, passes done, leaves viewerCount at 0
+  {
+    const parts = makeParts('alpha2-search-stream-filter', {
+      stream: async function* (call) {
+        if (call.namespace === 'session' && call.method === 'searchStream') {
+          yield {
+            type: 'matches',
+            items: [
+              { sessionId: 'S-secret', field: 'title', snippet: 'secret', highlights: [] },
+            ],
+          }
+          yield {
+            type: 'matches',
+            items: [
+              { sessionId: 'S-shared', field: 'prompt', snippet: 'shared hit', highlights: [{ start: 0, end: 6 }] },
+              { sessionId: 'S-secret', field: 'response', snippet: 'hidden', highlights: [] },
+            ],
+          }
+          yield { type: 'done', hasMore: true, available: true, complete: false, progress: { state: 'indexing' } }
+        }
+      },
+    })
+    parts.store.share('S-shared')
+    const server = await startServer(parts.handler)
+    try {
+      const s = await openStream(server, { namespace: 'session', method: 'searchStream', args: { request: { query: 'hit' } } })
+      assert.equal(s.status, 200)
+      await s.done
+      const frames = s.lines.filter((l) => l.type === 'frame').map((l) => l.frame)
+      assert.deepEqual(frames, [
+        {
+          type: 'matches',
+          items: [{ sessionId: 'S-shared', field: 'prompt', snippet: 'shared hit', highlights: [{ start: 0, end: 6 }] }],
+        },
+        { type: 'done', hasMore: true, available: true, complete: false, progress: { state: 'indexing' } },
+      ])
+      assert.equal(s.lines[s.lines.length - 1].type, 'end')
+      assert.equal(parts.handler.viewerCount('S-shared'), 0)
+    } finally {
+      await server.stop()
+    }
+  }
+
+  // 2. session/searchStream -> legacy unary session/search fallback (seen filtering, field/highlights defaults, archived:only short-circuit)
+  {
+    const parts = makeParts('alpha2-search-stream-to-unary', {
+      stream: async () => {
+        throw Object.assign(new Error('missing'), { code: 'gateway/invocation-unavailable' })
+      },
+      invokeImpl: async (call) => {
+        if (call.namespace === 'session' && call.method === 'search') {
+          return {
+            items: [
+              { sessionId: 'S-seen', title: 'Seen', snippet: 'already seen' },
+              { sessionId: 'S-shared-1', title: 'Hit 1', snippet: 'match one' },
+              { sessionId: 'S-shared-2', title: 'Hit 2', field: 'title', snippet: 'match two', highlights: [{ start: 0, end: 5 }] },
+              { sessionId: 'S-shared-3', title: 'Bad field', field: 'bogus', snippet: 'norm' },
+              { sessionId: 'S-secret', title: 'Secret', snippet: 'never leaked' },
+            ],
+            hasMore: true,
+          }
+        }
+        return {}
+      },
+    })
+    parts.store.share('S-seen')
+    parts.store.share('S-shared-1')
+    parts.store.share('S-shared-2')
+    parts.store.share('S-shared-3')
+    const server = await startServer(parts.handler)
+    try {
+      const s = await openStream(server, {
+        namespace: 'session',
+        method: 'searchStream',
+        args: { request: { query: 'match', seen: ['S-seen'] } },
+      })
+      await s.done
+      const frames = s.lines.filter((l) => l.type === 'frame').map((l) => l.frame)
+      assert.deepEqual(frames, [
+        {
+          type: 'matches',
+          items: [
+            { sessionId: 'S-shared-1', title: 'Hit 1', snippet: 'match one', field: 'response', highlights: [] },
+            { sessionId: 'S-shared-2', title: 'Hit 2', field: 'title', snippet: 'match two', highlights: [{ start: 0, end: 5 }] },
+            { sessionId: 'S-shared-3', title: 'Bad field', field: 'response', snippet: 'norm', highlights: [] },
+          ],
+        },
+        { type: 'done', hasMore: true, available: true, complete: true },
+      ])
+      assert.equal(parts.calls.length, 1)
+      assert.deepEqual(parts.calls[0].args, { request: { query: 'match' } })
+
+      // archived: 'only' yields empty done without calling legacy unary search
+      const sArchived = await openStream(server, {
+        namespace: 'session',
+        method: 'searchStream',
+        args: { request: { query: 'match', archived: 'only' } },
+      })
+      await sArchived.done
+      const archivedFrames = sArchived.lines.filter((l) => l.type === 'frame').map((l) => l.frame)
+      assert.deepEqual(archivedFrames, [
+        { type: 'done', hasMore: false, available: true, complete: true },
+      ])
+      assert.equal(parts.calls.length, 1, 'archived:only must not invoke legacy session/search')
+    } finally {
+      await server.stop()
+    }
+  }
+
+  // 3. Legacy unary session/search -> 0.4.0-alpha.2 session/searchStream fallback (passes archived:include, aggregates & filters)
+  {
+    const parts = makeParts('alpha2-unary-to-search-stream', {
+      invokeImpl: async () => {
+        throw Object.assign(new Error('missing'), { code: 'gateway/invocation-unavailable' })
+      },
+      stream: async function* (call) {
+        if (call.namespace === 'session' && call.method === 'searchStream') {
+          yield {
+            type: 'matches',
+            items: [
+              { sessionId: 'S-shared', title: 'One', field: 'response', snippet: 'first', highlights: [] },
+              { sessionId: 'S-secret', title: 'Hidden', field: 'response', snippet: 'nope', highlights: [] },
+            ],
+          }
+          yield {
+            type: 'matches',
+            items: [{ sessionId: 'S-shared-2', title: 'Two', field: 'title', snippet: 'second', highlights: [{ start: 0, end: 3 }] }],
+          }
+          yield { type: 'done', hasMore: true, available: true, complete: true }
+        }
+      },
+    })
+    parts.store.share('S-shared')
+    parts.store.share('S-shared-2')
+    const server = await startServer(parts.handler)
+    try {
+      const res = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'session', method: 'search', args: { request: { query: 'hello' } } }, AUTH),
+      )
+      assert.equal(res.status, 200)
+      assert.deepEqual(await res.json(), {
+        ok: true,
+        value: {
+          items: [
+            { sessionId: 'S-shared', title: 'One', field: 'response', snippet: 'first', highlights: [] },
+            { sessionId: 'S-shared-2', title: 'Two', field: 'title', snippet: 'second', highlights: [{ start: 0, end: 3 }] },
+          ],
+          hasMore: true,
+        },
+      })
+      assert.equal(parts.streamCalls.length, 1)
+      assert.deepEqual(parts.streamCalls[0].args, { request: { query: 'hello', archived: 'include' } })
+    } finally {
+      await server.stop()
+    }
+  }
+})
+
+test('0.4.0-alpha.2 relay-server: workspaceFiles/* bidirectional bridge on invoke & stream never strips explicit location.hostId', async () => {
+  // 1. Legacy path -> location:{path} on 0.4.0-alpha.2 host (invoke + stream)
+  {
+    const parts = makeParts('alpha2-wf-legacy-to-new', {
+      invokeImpl: async (call) => {
+        if (call.namespace === 'workspaceFiles' && !('location' in call.args)) {
+          throw Object.assign(new Error('expected location'), { code: 'gateway/arguments-invalid' })
+        }
+        return { ok: true, echoed: call.args }
+      },
+      stream: async (call) => {
+        if (call.namespace === 'workspaceFiles' && call.method === 'changes' && !('location' in call.args)) {
+          throw Object.assign(new Error('expected location'), { code: 'gateway/arguments-invalid' })
+        }
+        return (async function* () {
+          yield { type: 'changed', echoed: call.args }
+        })()
+      },
+    })
+    parts.store.share('S-a')
+    const server = await startServer(parts.handler)
+    try {
+      const res = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'read', args: { workspaceFileScopeId: 'S-a', path: 'src/a.ts', options: { maxBytes: 64 } } }, AUTH),
+      )
+      assert.deepEqual(await res.json(), {
+        ok: true,
+        value: { ok: true, echoed: { workspaceFileScopeId: 'S-a', options: { maxBytes: 64 }, location: { path: 'src/a.ts' } } },
+      })
+      assert.equal(parts.calls.length, 2)
+
+      const s = await openStream(server, {
+        namespace: 'workspaceFiles',
+        method: 'changes',
+        args: { workspaceFileScopeId: 'S-a', path: 'src' },
+      })
+      await s.done
+      const frames = s.lines.filter((l) => l.type === 'frame').map((l) => l.frame)
+      assert.deepEqual(frames, [{ type: 'changed', echoed: { workspaceFileScopeId: 'S-a', location: { path: 'src' } } }])
+      assert.equal(parts.streamCalls.length, 2)
+    } finally {
+      await server.stop()
+    }
+  }
+
+  // 2. New location:{path} -> legacy path on 0.3.x host, while explicit location.hostId FAILS CLOSED (never stripped!)
+  {
+    const parts = makeParts('alpha2-wf-new-to-legacy', {
+      invokeImpl: async (call) => {
+        if (call.namespace === 'workspaceFiles' && 'location' in call.args) {
+          throw Object.assign(new Error('unexpected location'), { code: 'gateway/arguments-invalid' })
+        }
+        return { ok: true, echoed: call.args }
+      },
+      stream: async (call) => {
+        if (call.namespace === 'workspaceFiles' && call.method === 'changes' && 'location' in call.args) {
+          throw Object.assign(new Error('unexpected location'), { code: 'gateway/arguments-invalid' })
+        }
+        return (async function* () {
+          yield { type: 'changed', echoed: call.args }
+        })()
+      },
+    })
+    parts.store.share('S-a')
+    const server = await startServer(parts.handler)
+    try {
+      // Without hostId -> bridges cleanly to legacy path
+      const okRes = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'stat', args: { workspaceFileScopeId: 'S-a', location: { path: 'README.md' } } }, AUTH),
+      )
+      assert.deepEqual(await okRes.json(), {
+        ok: true,
+        value: { ok: true, echoed: { workspaceFileScopeId: 'S-a', path: 'README.md' } },
+      })
+      assert.equal(parts.calls.length, 2)
+
+      // Stream without hostId -> bridges cleanly to legacy path
+      const sOk = await openStream(server, {
+        namespace: 'workspaceFiles',
+        method: 'changes',
+        args: { workspaceFileScopeId: 'S-a', location: { path: '.' } },
+      })
+      await sOk.done
+      assert.deepEqual(
+        sOk.lines.filter((l) => l.type === 'frame').map((l) => l.frame),
+        [{ type: 'changed', echoed: { workspaceFileScopeId: 'S-a', path: '.' } }],
+      )
+      assert.equal(parts.streamCalls.length, 2)
+
+      // CRITICAL SECURITY INVARIANT: explicit location.hostId (even empty string) MUST NOT be stripped on invoke or stream
+      for (const hostId of ['ssh-prod', '']) {
+        const beforeInvoke = parts.calls.length
+        const failInvoke = await server.fetch(
+          '/_dsh/zen-remote/relay/v1/invoke',
+          post('/i', { namespace: 'workspaceFiles', method: 'read', args: { workspaceFileScopeId: 'S-a', location: { path: '/etc/hostname', hostId } } }, AUTH),
+        )
+        const failBody = await failInvoke.json()
+        assert.equal(failBody.ok, false)
+        assert.equal(failBody.error.code, 'gateway/arguments-invalid')
+        assert.equal(parts.calls.length, beforeInvoke + 1, `invoke with hostId=${JSON.stringify(hostId)} must not retry stripped`)
+
+        const beforeStream = parts.streamCalls.length
+        const sFail = await openStream(server, {
+          namespace: 'workspaceFiles',
+          method: 'changes',
+          args: { workspaceFileScopeId: 'S-a', location: { path: '/etc', hostId } },
+        })
+        await sFail.done
+        assert.equal(sFail.lines.some((l) => l.type === 'error' && l.error.code === 'gateway/arguments-invalid'), true)
+        assert.equal(parts.streamCalls.length, beforeStream + 1, `stream with hostId=${JSON.stringify(hostId)} must not retry stripped`)
+      }
+
+      // Non-arguments-invalid errors (e.g. workspace-file/not-found) must not trigger fallback retry
+      parts.gateway.invoke = async (call) => {
+        parts.calls.push(call)
+        throw Object.assign(new Error('not found'), { code: 'workspace-file/not-found' })
+      }
+      const beforeNotFound = parts.calls.length
+      const notFoundRes = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'stat', args: { workspaceFileScopeId: 'S-a', location: { path: 'missing.txt' } } }, AUTH),
+      )
+      assert.deepEqual(await notFoundRes.json(), {
+        ok: false,
+        error: { code: 'workspace-file/not-found', message: 'not found' },
+      })
+      assert.equal(parts.calls.length, beforeNotFound + 1)
+    } finally {
+      await server.stop()
+    }
+  }
+})

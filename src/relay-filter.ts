@@ -460,6 +460,34 @@ export function filterSessionSearchResult(value: unknown, isAccessible: Accessib
   return { ...value, items, hasMore: Boolean(value.hasMore) }
 }
 
+export function filterSessionSearchStreamFrame(
+  frame: unknown,
+  isAccessible: Accessibility,
+): Record<string, unknown> | null {
+  if (!isPlainObject(frame)) return null
+  if (frame.type === 'matches') {
+    if (!Array.isArray(frame.items)) return null
+    const items: unknown[] = []
+    for (const item of frame.items) {
+      if (!isPlainObject(item) || typeof item.sessionId !== 'string' || item.sessionId === '') continue
+      if (!isAccessible(item.sessionId)) continue
+      items.push(item)
+    }
+    if (items.length === 0) return null
+    return { ...frame, type: 'matches', items }
+  }
+  if (frame.type === 'done') {
+    return {
+      ...frame,
+      type: 'done',
+      hasMore: Boolean(frame.hasMore),
+      available: Boolean(frame.available),
+      complete: Boolean(frame.complete),
+    }
+  }
+  return null
+}
+
 export interface SessionReadState extends Record<string, unknown> {
   readonly sessionId: string
   readonly completedTurn: number
