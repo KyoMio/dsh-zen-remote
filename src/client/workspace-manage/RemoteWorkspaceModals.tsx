@@ -78,7 +78,7 @@ export interface RemoteWorkspaceModalsProps {
   readonly useWorkspaces: UseWorkspacesHookLike
   readonly useEnvironments: UseEnvironmentsHookLike
   readonly openSession: (sessionId: SessionId) => void
-  readonly statusStore?: (Pick<RemoteStatusStore, 'getSnapshot' | 'subscribe'> & Partial<Pick<RemoteStatusStore, 'refresh'>>) | undefined
+  readonly statusStore?: (Pick<RemoteStatusStore, 'getSnapshot' | 'subscribe'> & Partial<Pick<RemoteStatusStore, 'refresh' | 'getVerifiedSeq'>>) | undefined
   readonly renderFactorySlot?: RenderFactorySlot | RenderFactorySlotFn | undefined
   readonly t: WorkspaceManageTranslator
   readonly api?: RemoteWorkspaceApi | undefined
@@ -243,8 +243,9 @@ export function RemoteWorkspaceModals({
     viaGateway: boolean
     request: WorkspaceManageRequest | null
     anchor: WorkspaceHeaderMenuAnchor | null
-    store: (Pick<RemoteStatusStore, 'getSnapshot' | 'subscribe'> & Partial<Pick<RemoteStatusStore, 'refresh'>>) | undefined
+    store: (Pick<RemoteStatusStore, 'getSnapshot' | 'subscribe'> & Partial<Pick<RemoteStatusStore, 'refresh' | 'getVerifiedSeq'>>) | undefined
     view: RemoteStatusView | undefined
+    verifiedSeq: number | undefined
   } | null>(null)
 
   const focusHeaderTrigger = useCallback((): void => {
@@ -501,6 +502,9 @@ export function RemoteWorkspaceModals({
     )
   }, [viaGateway, request, headerMenuAnchor, activeStore])
 
+  const currentVerifiedSeq = typeof activeStore?.getVerifiedSeq === 'function'
+    ? activeStore.getVerifiedSeq()
+    : undefined
   if (viaGateway && (request !== null || isHeaderMenuOpen)) {
     const prev = refreshKeyRef.current
     if (
@@ -516,17 +520,22 @@ export function RemoteWorkspaceModals({
         anchor: headerMenuAnchor,
         store: activeStore,
         view: activeStore?.getSnapshot().view,
+        verifiedSeq: currentVerifiedSeq,
       }
     }
   } else {
     refreshKeyRef.current = null
   }
   const openedView = refreshKeyRef.current?.view
+  const openedVerifiedSeq = refreshKeyRef.current?.verifiedSeq
+  const verifiedSeqAdvanced = openedVerifiedSeq !== undefined
+    && currentVerifiedSeq !== undefined
+    && currentVerifiedSeq > openedVerifiedSeq
   const refreshedByNewerSnapshot = viaGateway
     && statusSnap.ready
     && statusSnap.stale !== true
     && statusSnap.view !== undefined
-    && statusSnap.view !== openedView
+    && (verifiedSeqAdvanced || statusSnap.view !== openedView)
   const localStatusFresh = localRefreshState === 'ready' || refreshedByNewerSnapshot
   const localStatusSettled = localRefreshState === 'ready'
     || localRefreshState === 'failed'

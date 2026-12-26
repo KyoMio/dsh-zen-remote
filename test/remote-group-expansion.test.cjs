@@ -306,3 +306,93 @@ test('T66 keeper: a group whose row DISAPPEARS may be restored once more when it
     env.stop()
   }
 })
+
+test('visibility & host-role guard: pauses timer while hidden, runs once on visible, and disposes on host role', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const mod = await loadKeeper()
+
+  // 1. Visibility pause and resume.
+  {
+    let visible = true
+    const visListeners = new Set()
+    const visibility = {
+      visible: () => visible,
+      subscribe(fn) {
+        visListeners.add(fn)
+        return () => { visListeners.delete(fn) }
+      },
+    }
+    let storageReads = 0
+    let domQueries = 0
+    const stop = mod.startRemoteGroupExpansionKeeper({
+      storage: {
+        getItem: () => { storageReads += 1; return null },
+        setItem: () => {},
+      },
+      probeRole: async () => 'client',
+      queryRows: () => { domQueries += 1; return [] },
+      intervalMs: 100,
+      visibility,
+    })
+    try {
+      await flushMicrotasks()
+      assert.equal(domQueries, 1)
+      assert.ok(storageReads > 0)
+
+      // Hide page: 0 storage reads or DOM queries across many ticks.
+      visible = false
+      for (const fn of [...visListeners]) fn()
+      const readsAtHide = storageReads
+      const queriesAtHide = domQueries
+      t.mock.timers.tick(500)
+      await flushMicrotasks()
+      assert.equal(storageReads, readsAtHide, 'hidden tab must perform 0 localStorage reads')
+      assert.equal(domQueries, queriesAtHide, 'hidden tab must perform 0 DOM queries')
+
+      // Return to visible: immediately runs one check and resumes interval.
+      visible = true
+      for (const fn of [...visListeners]) fn()
+      await flushMicrotasks()
+      assert.equal(domQueries, queriesAtHide + 1, 'becoming visible immediately triggers 1 check')
+      t.mock.timers.tick(100)
+      await flushMicrotasks()
+      assert.equal(domQueries, queriesAtHide + 2, 'periodic interval resumes after becoming visible')
+    } finally {
+      stop()
+    }
+    assert.equal(visListeners.size, 0, 'dispose unsubscribes visibility listener')
+  }
+
+  // 2. Host role immediately disposes interval and visibility listener.
+  {
+    const visListeners = new Set()
+    const visibility = {
+      visible: () => true,
+      subscribe(fn) {
+        visListeners.add(fn)
+        return () => { visListeners.delete(fn) }
+      },
+    }
+    let probeCalls = 0
+    let domQueries = 0
+    const stop = mod.startRemoteGroupExpansionKeeper({
+      storage: { getItem: () => null, setItem: () => {} },
+      probeRole: async () => { probeCalls += 1; return 'host' },
+      queryRows: () => { domQueries += 1; return [] },
+      intervalMs: 100,
+      visibility,
+    })
+    try {
+      await flushMicrotasks()
+      assert.equal(probeCalls, 1)
+      assert.equal(domQueries, 0)
+      assert.equal(visListeners.size, 0, 'host role must unsubscribe visibility listener')
+      t.mock.timers.tick(500)
+      await flushMicrotasks()
+      assert.equal(probeCalls, 1, 'host role must stop periodic timer')
+      assert.equal(domQueries, 0)
+    } finally {
+      stop()
+    }
+  }
+})

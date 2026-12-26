@@ -212,3 +212,120 @@ test('I18N-3 reporter: forwards UI language and re-posts when language changes',
     env.stop()
   }
 })
+
+test('visibility & host-role guard: pauses timer and resend POSTs while hidden, catches up on visible, and disposes on host role', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'] })
+  const mod = await loadReporter()
+
+  // 1. Visibility pause stops 1s reads and 30s background re-POSTs; returning to visible immediately catches up.
+  {
+    let visible = true
+    const visListeners = new Set()
+    const visibility = {
+      visible: () => visible,
+      subscribe(fn) {
+        visListeners.add(fn)
+        return () => { visListeners.delete(fn) }
+      },
+    }
+    let storageReads = 0
+    const posted = []
+    let storageValue = JSON.stringify({ sessionId: 'zr~721b94fb~s1' })
+    const stop = mod.startCurrentSessionReporter({
+      storage: {
+        getItem: (key) => {
+          storageReads += 1
+          return key === 'dsh.sessions.current' ? storageValue : null
+        },
+      },
+      fetchImpl: async (url, init) => {
+        posted.push({ url, body: JSON.parse(init.body) })
+        return { ok: true }
+      },
+      probeRole: async () => 'client',
+      intervalMs: 100,
+      resendIntervalMs: 500,
+      visibility,
+    })
+    try {
+      await flushMicrotasks()
+      assert.equal(posted.length, 1)
+
+      // Hide page and advance past resendIntervalMs: 0 storage reads and 0 background POSTs.
+      visible = false
+      for (const fn of [...visListeners]) fn()
+      const readsAtHide = storageReads
+      t.mock.timers.tick(2_000)
+      await flushMicrotasks()
+      assert.equal(storageReads, readsAtHide, 'hidden tab must perform 0 localStorage reads')
+      assert.equal(posted.length, 1, 'hidden tab must perform 0 background re-POSTs')
+
+      // Return to visible: immediately triggers tickOnce and re-posts because resend window elapsed.
+      visible = true
+      for (const fn of [...visListeners]) fn()
+      await flushMicrotasks()
+      assert.equal(posted.length, 2, 'becoming visible immediately catches up overdue resend')
+
+      // Periodic timer resumes while visible.
+      storageValue = JSON.stringify({ sessionId: 'zr~721b94fb~s2' })
+      t.mock.timers.tick(100)
+      await flushMicrotasks()
+      assert.equal(posted.length, 3)
+      assert.deepEqual(posted[2].body, { sessionId: 'zr~721b94fb~s2' })
+    } finally {
+      stop()
+    }
+    assert.equal(visListeners.size, 0, 'dispose unsubscribes visibility listener')
+  }
+
+  // 2. Host role immediately disposes interval, storage listener, and visibility listener.
+  {
+    const savedWindow = globalThis.window
+    const windowListeners = new Map()
+    globalThis.window = {
+      addEventListener(type, fn) {
+        const set = windowListeners.get(type) ?? new Set()
+        set.add(fn)
+        windowListeners.set(type, set)
+      },
+      removeEventListener(type, fn) {
+        windowListeners.get(type)?.delete(fn)
+      },
+    }
+    t.after(() => {
+      if (savedWindow === undefined) delete globalThis.window
+      else globalThis.window = savedWindow
+    })
+
+    const visListeners = new Set()
+    const visibility = {
+      visible: () => true,
+      subscribe(fn) {
+        visListeners.add(fn)
+        return () => { visListeners.delete(fn) }
+      },
+    }
+    let probeCalls = 0
+    let storageReads = 0
+    const stop = mod.startCurrentSessionReporter({
+      storage: { getItem: () => { storageReads += 1; return '{}' } },
+      fetchImpl: async () => ({ ok: true }),
+      probeRole: async () => { probeCalls += 1; return 'host' },
+      intervalMs: 100,
+      visibility,
+    })
+    try {
+      await flushMicrotasks()
+      assert.equal(probeCalls, 1)
+      assert.equal(storageReads, 0)
+      assert.equal(visListeners.size, 0, 'host role must unsubscribe visibility listener')
+      assert.equal(windowListeners.get('storage')?.size ?? 0, 0, 'host role must remove window storage listener')
+      t.mock.timers.tick(500)
+      await flushMicrotasks()
+      assert.equal(probeCalls, 1, 'host role must stop periodic timer')
+      assert.equal(storageReads, 0)
+    } finally {
+      stop()
+    }
+  }
+})

@@ -3536,6 +3536,60 @@ test('R2 P1 & P2: repeated slow 503 marks stale and locks modal; hung open refre
   const disabledBrowse = findNodes(staleTree, (n) => n.type === 'button' && textOf(n).includes('Browse remote folder'))[0]
   assert.equal(disabledBrowse.props.disabled, true)
   harness.unmount('r2-hung-stale')
+
+  // Case 3: Real createRemoteStatusStore returning an unchanged healthy body reuses the snapshot reference
+  // yet still unlocks RemoteWorkspaceModals via verifiedSeq (including when a superseded refresh resolves false).
+  const unchangedBody = {
+    state: 'online',
+    versionMismatch: false,
+    serverName: 'Host A',
+    closed: {},
+    workspaceManage: true,
+    servers: {
+      s1: {
+        state: 'online',
+        versionMismatch: false,
+        serverName: 'Host A',
+        hostPlatform: 'darwin',
+        bridgedPlugins: [],
+        capabilities: ['workspace/manage', 'directory-picker/browse'],
+      },
+    },
+  }
+  const realStore = createRemoteStatusStore(
+    async () => ({ ok: true, status: 200, json: async () => structuredClone(unchangedBody) }),
+    { visible: () => true, subscribe: () => () => {} },
+    60_000,
+  )
+  assert.equal(await realStore.refresh(), true)
+  const snapBeforeOpen = realStore.getSnapshot()
+  assert.equal(realStore.getVerifiedSeq(), 1)
+
+  let resolveWrappedRefresh
+  const wrappedRealStore = {
+    getSnapshot: () => realStore.getSnapshot(),
+    getVerifiedSeq: () => realStore.getVerifiedSeq(),
+    subscribe: (listener) => realStore.subscribe(listener),
+    refresh: () => new Promise((resolve) => { resolveWrappedRefresh = resolve }),
+  }
+  const realSeqProps = { ...props, statusStore: wrappedRealStore }
+  const lockedBeforeRefresh = harness.settle('real-verified-seq', () => modalsMod.RemoteWorkspaceModals(realSeqProps), 4)
+  assert.equal(findNodes(lockedBeforeRefresh, (n) => n.type === 'input')[0].props.disabled, true)
+
+  // Concurrent healthy poll lands with the exact same body: snapshot reference stays identical, verifiedSeq increments.
+  assert.equal(await realStore.refresh(), true)
+  assert.equal(realStore.getSnapshot(), snapBeforeOpen, 'unchanged healthy poll keeps the same snapshot reference')
+  assert.equal(realStore.getVerifiedSeq(), 2)
+
+  resolveWrappedRefresh(false)
+  await flushMicrotasks()
+  const unlockedBySeq = harness.settle('real-verified-seq', () => modalsMod.RemoteWorkspaceModals(realSeqProps), 4)
+  assert.equal(
+    findNodes(unlockedBySeq, (n) => n.type === 'input')[0].props.disabled,
+    false,
+    'verifiedSeq advancement unlocks gateway modal even when snapshot reference is unchanged and superseded refresh resolved false',
+  )
+  harness.unmount('real-verified-seq')
 })
 
 function createInteractiveModalDom() {

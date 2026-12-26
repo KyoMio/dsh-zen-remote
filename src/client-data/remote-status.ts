@@ -411,9 +411,62 @@ export type RemoteUnshareOutcome =
   | { ok: true }
   | { ok: false, code?: string, message?: string }
 
+/** Compare two optional string arrays by element order and value. */
+function stringArrayEquals(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === b) return true
+  if (a === undefined || b === undefined || a.length !== b.length) return false
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
+}
+
+function serverStatusViewEquals(a: RemoteServerStatusView, b: RemoteServerStatusView): boolean {
+  return a.state === b.state
+    && a.versionMismatch === b.versionMismatch
+    && a.serverName === b.serverName
+    && a.hostPlatform === b.hostPlatform
+    && a.hostHome === b.hostHome
+    && stringArrayEquals(a.bridgedPlugins, b.bridgedPlugins)
+    && stringArrayEquals(a.capabilities, b.capabilities)
+}
+
+function closedMapEquals(
+  a: Readonly<Record<string, RemoteClosedReason>>,
+  b: Readonly<Record<string, RemoteClosedReason>>,
+): boolean {
+  const aKeys = Object.keys(a)
+  const bKeys = Object.keys(b)
+  if (aKeys.length !== bKeys.length) return false
+  for (const key of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(b, key) || a[key] !== b[key]) return false
+  }
+  return true
+}
+
+/** Structural equality for RemoteStatusView, ignoring the parse timestamp `asOf`. */
+function remoteStatusViewEquals(a: RemoteStatusView, b: RemoteStatusView): boolean {
+  if (!serverStatusViewEquals(a, b)) return false
+  if (a.workspaceManage !== b.workspaceManage) return false
+  if (a.peerMode !== b.peerMode) return false
+  if (a.hasServersMap !== b.hasServersMap) return false
+  if (!closedMapEquals(a.closed, b.closed)) return false
+  const aServerKeys = Object.keys(a.servers)
+  const bServerKeys = Object.keys(b.servers)
+  if (aServerKeys.length !== bServerKeys.length) return false
+  for (const key of aServerKeys) {
+    if (!Object.prototype.hasOwnProperty.call(b.servers, key)) return false
+    if (!serverStatusViewEquals(a.servers[key]!, b.servers[key]!)) return false
+  }
+  return true
+}
+
 /** The store face the two T34 parts share. */
 export interface RemoteStatusStore {
   getSnapshot(): RemoteStatusSnapshot
+  /** Monotonic sequence incremented on every healthy status response without
+   * triggering subscriber notifications when the view is structurally unchanged. */
+  getVerifiedSeq(): number
   subscribe(listener: () => void): () => void
   /** GET now (latest-wins). @returns whether an ok body landed. */
   refresh(): Promise<boolean>
@@ -467,6 +520,7 @@ export function createRemoteStatusStore(
   const gate = createLatestGate()
   const listeners = new Set<() => void>()
   let snapshot: RemoteStatusSnapshot = Object.freeze({ ready: false, view: undefined })
+  let verifiedSeq = 0
   let timer: ReturnType<typeof setInterval> | undefined
   let offVisibility: (() => void) | undefined
 
@@ -506,7 +560,17 @@ export function createRemoteStatusStore(
   }
 
   const applyBody = (body: unknown): void => {
-    snapshot = Object.freeze({ ready: true, view: Object.freeze(parseRemoteStatusBody(body, Date.now())) })
+    verifiedSeq += 1
+    const nextView = parseRemoteStatusBody(body, Date.now())
+    if (
+      snapshot.ready
+      && snapshot.stale !== true
+      && snapshot.view !== undefined
+      && remoteStatusViewEquals(snapshot.view, nextView)
+    ) {
+      return
+    }
+    snapshot = Object.freeze({ ready: true, view: Object.freeze(nextView) })
     publish()
   }
 
@@ -691,6 +755,7 @@ export function createRemoteStatusStore(
 
   return {
     getSnapshot: () => snapshot,
+    getVerifiedSeq: () => verifiedSeq,
     subscribe(listener: () => void): () => void {
       listeners.add(listener)
       syncPolling()

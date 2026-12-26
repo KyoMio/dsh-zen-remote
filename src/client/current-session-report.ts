@@ -1,5 +1,6 @@
 import { CURRENT_SESSION_STORAGE_KEY, currentSessionReportEquals, parseCurrentSessionStorage } from '../client-data/current-session.ts'
 import type { CurrentSessionReport } from '../client-data/current-session.ts'
+import { documentVisibility, type VisibilitySource } from '../client-data/remote-status.ts'
 import { probeClientConfigRole } from './remote-share-register.ts'
 
 const CURRENT_SESSION_ROUTE = '/_dsh/zen-remote/client/current-session'
@@ -28,6 +29,7 @@ export interface CurrentSessionReporterOptions {
   intervalMs?: number
   resendIntervalMs?: number
   getLang?: () => 'zh' | 'en' | undefined
+  visibility?: VisibilitySource
 }
 
 type ReportableReport = Exclude<CurrentSessionReport, { kind: 'unavailable' }>
@@ -62,6 +64,8 @@ export function startCurrentSessionReporter(options: CurrentSessionReporterOptio
     })
   }
   const probeRole = options.probeRole ?? probeClientConfigRole
+  const visibility = options.visibility ?? documentVisibility
+  const intervalMs = options.intervalMs ?? CHECK_INTERVAL_MS
 
   let lastReported: CurrentSessionReport | undefined
   let lastReportedLang: 'zh' | 'en' | undefined
@@ -69,13 +73,49 @@ export function startCurrentSessionReporter(options: CurrentSessionReporterOptio
   const resendEveryMs = options.resendIntervalMs ?? RESEND_INTERVAL_MS
   let role: 'host' | 'client' | 'peer' | undefined
   let inFlight = false
+  let disposed = false
+  let timer: ReturnType<typeof setInterval> | undefined
+  let offVisibility: (() => void) | undefined
+
+  const globalObj = globalThis as {
+    window?: { addEventListener(type: string, fn: () => void): void, removeEventListener(type: string, fn: () => void): void }
+  }
+
+  const stopTimer = (): void => {
+    if (timer !== undefined) {
+      clearInterval(timer)
+      timer = undefined
+    }
+  }
+
+  const onStorage = (): void => {
+    if (!disposed && visibility.visible()) tickOnce()
+  }
+
+  const dispose = (): void => {
+    if (disposed) return
+    disposed = true
+    stopTimer()
+    globalObj.window?.removeEventListener('storage', onStorage)
+    if (offVisibility !== undefined) {
+      offVisibility()
+      offVisibility = undefined
+    }
+  }
 
   const tick = async (): Promise<void> => {
+    if (disposed) return
     if (role === undefined) {
       const answer = await probeRole()
+      if (disposed) return
       if (answer !== undefined) role = answer
     }
+    if (role === 'host') {
+      dispose()
+      return
+    }
     if (role !== 'client' && role !== 'peer') return
+    if (!visibility.visible()) return
     const report = parseCurrentSessionStorage(readRaw())
     if (report.kind === 'unavailable') return
     const lang = readLang()
@@ -101,26 +141,33 @@ export function startCurrentSessionReporter(options: CurrentSessionReporterOptio
     }
   }
   const tickOnce = (): void => {
-    if (inFlight) return
+    if (disposed || inFlight) return
     inFlight = true
     void tick().finally(() => { inFlight = false })
   }
 
-  const globalObj = globalThis as {
-    window?: { addEventListener(type: string, fn: () => void): void, removeEventListener(type: string, fn: () => void): void }
-    document?: { addEventListener(type: string, fn: () => void): void, removeEventListener(type: string, fn: () => void): void }
+  const startTimer = (): void => {
+    if (disposed || timer !== undefined) return
+    timer = setInterval(() => { tickOnce() }, intervalMs)
   }
-  const onStorage = (): void => { tickOnce() }
-  const onVisibility = (): void => { tickOnce() }
+
+  const onVisibility = (): void => {
+    if (disposed) return
+    if (visibility.visible()) {
+      tickOnce()
+      startTimer()
+    } else {
+      stopTimer()
+    }
+  }
+
   globalObj.window?.addEventListener('storage', onStorage)
-  globalObj.document?.addEventListener('visibilitychange', onVisibility)
-  const timer = setInterval(() => { tickOnce() }, options.intervalMs ?? CHECK_INTERVAL_MS)
-  tickOnce()
-  return () => {
-    clearInterval(timer)
-    globalObj.window?.removeEventListener('storage', onStorage)
-    globalObj.document?.removeEventListener('visibilitychange', onVisibility)
+  offVisibility = visibility.subscribe(onVisibility)
+  if (visibility.visible()) {
+    tickOnce()
+    startTimer()
   }
+  return dispose
 }
 
 export function mountCurrentSessionReporter(ctx: { effect(fn: () => () => void, name: string): void }, options: CurrentSessionReporterOptions = {}): void {
