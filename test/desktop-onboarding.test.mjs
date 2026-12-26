@@ -164,6 +164,7 @@ function mountPillHarness(opts) {
   }
 
   globalThis.window = {
+    ...(opts.viaGateway ? { __DSH_PWA__: { viaGateway: true } } : {}),
     location: opts.viaGateway ? { origin: 'https://pwa.example.com', href: 'https://pwa.example.com/', search: '' } : { origin: 'http://127.0.0.1:3080', href: 'http://127.0.0.1:3080/', search: '' },
     innerWidth: opts.isDesktop === false ? 375 : 1440,
     innerHeight: 900,
@@ -665,5 +666,214 @@ test('DesktopOnboardingPill renders zero DOM on narrow viewports or configured s
     assert.equal(exactMainClicked, 1, 'must click exact scoped plugin detail button')
   } finally {
     scopeGuardHarness.dispose()
+  }
+})
+
+test('DesktopOnboardingPill renders compat_soft (snoozable) and compat_hard (non-snoozable) across host, client, peer, and viaGateway', async () => {
+  // 1. Configured host with deprecated DSH + deprecated better-sidebar -> compat_soft with Open Plugins + session/7d snooze.
+  let pluginOpens = 0
+  const softLocal = new Map()
+  const softSession = new Map()
+  const softHostHarness = mountPillHarness({
+    isDesktop: true,
+    localStorageMap: softLocal,
+    sessionStorageMap: softSession,
+    fetchFn: async () => new Response(JSON.stringify({
+      ok: true,
+      ingressMode: 'caddy',
+      dshVersion: '0.2.3',
+      localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.33.0', adapted: true }],
+      config: { values: { role: 'host' } },
+      gateway: { devices: [] },
+    }), { status: 200 }),
+    openPluginsPanel: () => { pluginOpens += 1 },
+  })
+  try {
+    await softHostHarness.settle()
+    const wrap = softHostHarness.getTree()
+    assert.equal(wrap.props['data-kind'], 'compat_soft')
+    const pill = softHostHarness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    assert.ok(pill)
+    pill.props.onClick()
+    await softHostHarness.settle()
+
+    const dialog = softHostHarness.collect(softHostHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    assert.ok(dialog)
+    const buttons = softHostHarness.collect(dialog, (n) => n.type === 'button')
+    const openPluginsBtn = buttons.find((b) => softHostHarness.textOf(b) === en['compat.action.openPlugins'])
+    const snoozeSessionBtn = buttons.find((b) => softHostHarness.textOf(b) === en['compat.action.snoozeSession'])
+    const snooze7dBtn = buttons.find((b) => softHostHarness.textOf(b) === en['compat.action.snooze7d'])
+    assert.ok(openPluginsBtn && snoozeSessionBtn && snooze7dBtn)
+
+    openPluginsBtn.props.onClick()
+    await softHostHarness.settle()
+    assert.equal(pluginOpens, 1)
+
+    pill.props.onClick()
+    await softHostHarness.settle()
+    const snoozeBtn = softHostHarness.collect(softHostHarness.getTree(), (n) => n.type === 'button' && softHostHarness.textOf(n) === en['compat.action.snooze7d'])[0]
+    snoozeBtn.props.onClick()
+    await softHostHarness.settle()
+    assert.equal(softHostHarness.getTree(), null, '7-day snooze hides soft compat pill')
+    assert.equal([...softLocal.keys()].some((k) => k.startsWith('zr-compat-warn-7d:')), true)
+  } finally {
+    softHostHarness.dispose()
+  }
+
+  // 2. Client role (404 on /admin/status) with blocked bridge -> compat_hard, NO snooze/dismiss buttons.
+  const hardClientHarness = mountPillHarness({
+    isDesktop: true,
+    fetchFn: async (url) => {
+      const u = String(url)
+      if (u.endsWith('/admin/status')) return new Response('not found', { status: 404 })
+      if (u.endsWith('/client/status')) {
+        return new Response(JSON.stringify({
+          state: 'connected',
+          localDshVersion: '0.3.0',
+          servers: [{
+            entryId: 'e1',
+            serverId: 'aaaa1111',
+            serverUrl: 'http://192.168.1.10:3088',
+            serverName: 'Studio',
+            displayName: 'Studio',
+            state: 'online',
+            dshVersion: '0.3.0',
+            pluginBridge: [{
+              plugin: 'dsh-better-sidebar',
+              bridged: false,
+              reason: 'version-mismatch',
+              localVersion: '0.36.0',
+              serverVersion: '0.34.0',
+            }],
+          }],
+        }), { status: 200 })
+      }
+      return new Response('{}', { status: 200 })
+    },
+    openPluginsPanel: () => {},
+  })
+  try {
+    await hardClientHarness.settle()
+    const wrap = hardClientHarness.getTree()
+    assert.equal(wrap.props['data-kind'], 'compat_hard')
+    const pill = hardClientHarness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    pill.props.onClick()
+    await hardClientHarness.settle()
+
+    const dialog = hardClientHarness.collect(hardClientHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    assert.ok(dialog)
+    const labels = hardClientHarness.collect(dialog, (n) => n.type === 'button').map((b) => hardClientHarness.textOf(b))
+    assert.equal(labels.includes(en['compat.action.openDiagnostics']), true)
+    assert.equal(labels.includes(en['compat.action.snoozeSession']), false, 'hard block must never offer session dismiss')
+    assert.equal(labels.includes(en['compat.action.snooze7d']), false, 'hard block must never offer 7-day snooze')
+  } finally {
+    hardClientHarness.dispose()
+  }
+
+  // 3. viaGateway desktop browser: healthy host stays hidden, host compat warning shows without openWizard.
+  const healthyViaHarness = mountPillHarness({
+    isDesktop: true,
+    viaGateway: true,
+    fetchFn: async (url) => {
+      assert.equal(String(url).endsWith('/client/remote-status'), true, 'viaGateway must fetch remote-status only')
+      return new Response(JSON.stringify({
+        state: 'online',
+        closed: {},
+        bridgedPlugins: [],
+        localDshVersion: '0.3.0',
+        localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.35.0' }],
+        servers: {},
+      }), { status: 200 })
+    },
+    openPluginsPanel: () => {},
+  })
+  try {
+    await healthyViaHarness.settle()
+    assert.equal(healthyViaHarness.getTree(), null, 'healthy viaGateway desktop stays hidden')
+  } finally {
+    healthyViaHarness.dispose()
+  }
+
+  let viaPluginOpens = 0
+  const hardViaHarness = mountPillHarness({
+    isDesktop: true,
+    viaGateway: true,
+    fetchFn: async () => new Response(JSON.stringify({
+      state: 'online',
+      closed: {},
+      bridgedPlugins: [],
+      localDshVersion: '0.2.0',
+      localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.24.0' }],
+      servers: {},
+    }), { status: 200 }),
+    openPluginsPanel: () => { viaPluginOpens += 1 },
+  })
+  try {
+    await hardViaHarness.settle()
+    const wrap = hardViaHarness.getTree()
+    assert.equal(wrap.props['data-kind'], 'compat_hard')
+    const pill = hardViaHarness.collect(wrap, (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    pill.props.onClick()
+    await hardViaHarness.settle()
+    const dialog = hardViaHarness.collect(hardViaHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    const buttons = hardViaHarness.collect(dialog, (n) => n.type === 'button')
+    const labels = buttons.map((b) => hardViaHarness.textOf(b))
+    assert.equal(labels.includes(en['compat.action.openPlugins']), true)
+    assert.equal(labels.includes(en['compat.action.openDiagnostics']), false, 'viaGateway must never show local-only openWizard')
+    const openBtn = buttons.find((b) => hardViaHarness.textOf(b) === en['compat.action.openPlugins'])
+    openBtn.props.onClick()
+    await hardViaHarness.settle()
+    assert.equal(viaPluginOpens, 1)
+  } finally {
+    hardViaHarness.dispose()
+  }
+
+  // 4. Peer role fetches /client/status alongside /client/peer/status and surfaces connected peer bridge drift as compat_soft.
+  const peerFetched = []
+  const peerDriftHarness = mountPillHarness({
+    isDesktop: true,
+    fetchFn: async (url) => {
+      const u = String(url)
+      peerFetched.push(u)
+      if (u.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          dshVersion: '0.3.0',
+          config: { values: { role: 'peer', ingressMode: 'off' } },
+          gateway: { devices: [] },
+        }), { status: 200 })
+      }
+      if (u.endsWith('/client/status')) {
+        return new Response(JSON.stringify({
+          state: 'connected',
+          servers: [{
+            entryId: 'peer-1',
+            serverId: 'bbbb2222',
+            serverUrl: 'https://peer.example.com',
+            serverName: 'PeerBox',
+            displayName: 'PeerBox',
+            state: 'online',
+            dshVersion: '0.3.0',
+            pluginBridge: [{
+              plugin: 'dsh-better-sidebar',
+              bridged: true,
+              localVersion: '0.34.0',
+              serverVersion: '0.35.1',
+              compatibility: 'backend-identical',
+            }],
+          }],
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ configured: true, gatewayState: 'authorized', peers: [] }), { status: 200 })
+    },
+    openPluginsPanel: () => {},
+  })
+  try {
+    await peerDriftHarness.settle()
+    assert.equal(peerFetched.some((u) => u.endsWith('/client/status')), true, 'peer role must fetch /client/status for bridge compat')
+    const wrap = peerDriftHarness.getTree()
+    assert.equal(wrap.props['data-kind'], 'compat_soft')
+  } finally {
+    peerDriftHarness.dispose()
   }
 })

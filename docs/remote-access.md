@@ -154,6 +154,7 @@ cd ~/.dsh/profiles/desktop && pnpm install
 
 #### 升级与卸载
 
+- **DSH 滚动支持窗口与前台兼容提醒**：本插件按 RC 对齐的滚动支持窗口维护兼容基线——当前最低支持 `DSH >= 0.2.1-alpha.2`，并计划在 `DSH 0.4.0-rc` 起将最低支持基线滚动至 `>= 0.3.0`（`dsh-better-sidebar` 同步滚动至 `>= 0.34.0`）。仍在 `0.2.x` / 即将退场版本或跨端插件版本偏移时，桌面侧栏、远程会话横幅、手机/平板 PWA 首页与设置页诊断区会展示统一的前台升级提醒（软提醒支持本次会话忽略或 7 天暂缓，版本变化立即重置；硬阻断不可永久关闭）。经网关访问（`via-gateway`）时故意保留 `/api/pluginManager/*` 放行，方便直连手机/浏览器 PWA 用户在 DSH 插件页查看并升级宿主插件。
 - **开着 HMR 升级插件**：先卸载再添加（`dsh plugin --profile <name> remove dsh-zen-remote` 后再 `add`），直接在运行中的旧版上覆盖安装不会被干净接管。
 - **DSH 0.2.1-alpha.3+ 模板重置**：`dsh --profile <name> --from-default-profile <模板>` 会用新副本覆盖自定义 profile，执行前请先备份 `~/.dsh/profiles/<name>`。
 - **从 1.x 升级**：2.0 起挂载层合并为 `dsh-zen-remote` 单行，请删掉 `cordis.patch.yml` 里旧的 `dsh-zen-remote-gateway` / `dsh-zen-remote-push` / `dsh-push.mjs` 行。原有配置与已配对设备全部自动保留。

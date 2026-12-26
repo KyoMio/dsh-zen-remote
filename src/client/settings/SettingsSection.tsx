@@ -50,8 +50,11 @@ import {
   type PeerStatusDeviceView,
   type PeerStatusView,
 } from '../../client-data/settings-form.ts'
-import { bridgeSectionState, pluginBridgeHintKey, togglePluginConsent } from '../../client-data/plugin-bridge.ts'
+import { BETTER_SIDEBAR_COMPAT_POLICY } from '../../compat-policy.ts'
+import { deriveCompatWarnings } from '../../client-data/compat-warnings.ts'
+import { bridgeSectionState, parseLocalPlugins, pluginBridgeHintKey, togglePluginConsent } from '../../client-data/plugin-bridge.ts'
 import type { PluginBridgeStatusView } from '../../client-data/plugin-bridge.ts'
+import { formatCompatWarningCopy } from '../compat-warning-copy.ts'
 import { derivePeerOverviewSummary } from '../../client-data/wizard.ts'
 import { CURRENT_SESSION_STORAGE_KEY, parseCurrentSessionStorage } from '../../client-data/current-session.ts'
 import { isRemoteSessionId } from '../../client-data/remote-drop.ts'
@@ -88,17 +91,56 @@ function BridgeDiagnosticRow({
   withPrefix: boolean
   t: PropsLocale<typeof NS>['t']
 }) {
+  const isDriftedBridge = row.stateKey === 'settings.bridge.stateBridged' && row.compatibility !== undefined
   const statusText = row.stateKey === 'settings.bridge.stateVersionMismatch'
     ? t(row.stateKey, { version: row.serverVersion ?? '?' })
-    : t(row.stateKey)
+    : isDriftedBridge
+      ? t('settings.bridge.stateBridgedDrift', { version: row.serverVersion ?? '?' })
+      : t(row.stateKey)
   const hintKey = pluginBridgeHintKey(row.stateKey)
+  const hintText = row.stateKey === 'settings.bridge.stateVersionMismatch'
+    ? row.olderSide === 'local'
+      ? t('settings.bridge.hintVersionMismatchOlderLocal')
+      : row.olderSide === 'server'
+        ? t('settings.bridge.hintVersionMismatchOlderServer')
+        : t('settings.bridge.hintVersionMismatch')
+    : isDriftedBridge
+      ? row.olderSide === 'local'
+        ? t('settings.bridge.hintDriftOlderLocal')
+        : row.olderSide === 'server'
+          ? t('settings.bridge.hintDriftOlderServer')
+          : t('settings.bridge.hintDriftUnknown')
+      : hintKey !== undefined
+        ? t(hintKey)
+        : undefined
+  const localDeprecated = row.localSupport === 'deprecated'
+  const serverDeprecated = row.serverSupport === 'deprecated'
+  const sunsetText = localDeprecated && serverDeprecated
+    ? t('settings.bridge.sunsetBoth', {
+      nextMin: BETTER_SIDEBAR_COMPAT_POLICY.nextMinSupported,
+      trigger: BETTER_SIDEBAR_COMPAT_POLICY.nextMinTrigger,
+    })
+    : localDeprecated
+      ? t('settings.bridge.sunsetLocal', {
+        version: row.localVersion !== '' ? row.localVersion : '?',
+        nextMin: BETTER_SIDEBAR_COMPAT_POLICY.nextMinSupported,
+        trigger: BETTER_SIDEBAR_COMPAT_POLICY.nextMinTrigger,
+      })
+      : serverDeprecated
+        ? t('settings.bridge.sunsetServer', {
+          version: row.serverVersion ?? '?',
+          nextMin: BETTER_SIDEBAR_COMPAT_POLICY.nextMinSupported,
+          trigger: BETTER_SIDEBAR_COMPAT_POLICY.nextMinTrigger,
+        })
+        : undefined
   return (
     <div>
       <p className="zr-settings-hint" data-invalid={hintKey !== undefined ? 'true' : undefined}>
         {withPrefix ? `${t('settings.bridge.title')} · ` : ''}
         {row.plugin} · {row.localVersion !== '' ? `v${row.localVersion}` : '—'} · {statusText}
       </p>
-      {hintKey !== undefined && <p className="zr-settings-hint">{t(hintKey)}</p>}
+      {hintText !== undefined && <p className="zr-settings-hint">{hintText}</p>}
+      {sunsetText !== undefined && <p className="zr-settings-hint">{sunsetText}</p>}
     </div>
   )
 }
@@ -516,6 +558,18 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
 
   const clientView = clientLoad.state === 'ready' || clientLoad.state === 'stale' ? clientLoad.view : undefined
   const adminBody = (load.state === 'ready' || load.state === 'stale') ? load.body : undefined
+  const localCompatDsh = adminBody?.dshVersion ?? clientView?.localDshVersion
+  const localCompatPlugins = useMemo(
+    () => parseLocalPlugins(adminBody?.localPlugins) ?? clientView?.localPlugins,
+    [adminBody?.localPlugins, clientView?.localPlugins],
+  )
+  const localCompatWarnings = useMemo(
+    () => deriveCompatWarnings({ localDshVersion: localCompatDsh, localPlugins: localCompatPlugins }),
+    [localCompatDsh, localCompatPlugins],
+  )
+  const localCompatSeverity: 'hard' | 'soft' = localCompatWarnings.some((item) => item.severity === 'hard')
+    ? 'hard'
+    : 'soft'
   const hostedGateway = adminBody?.gateway?.hosted
   const showRemoteEnvironments = load.state === 'ready' && shouldShowRemoteEnvironments(load.body)
   const serverRows: readonly ClientServerView[] = clientView?.servers ?? []
@@ -1585,6 +1639,30 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
         <p className="zr-settings-hint" data-invalid="true">{t('settings.refreshFailed')}</p>
       )}
       {data?.viaGateway === true && <p className="zr-settings-notice">{t('settings.remoteNotice')}</p>}
+      {localCompatWarnings.length > 0 && (
+        <div
+          className="zr-settings-compat"
+          data-zen-remote="settings-compat"
+          data-severity={localCompatSeverity}
+          role="status"
+        >
+          <div className="zr-settings-compat-head">
+            <span className="zr-settings-compat-dot" aria-hidden="true" />
+            <span className="zr-settings-compat-title">
+              {t(localCompatSeverity === 'hard' ? 'settings.compat.hardTitle' : 'settings.compat.softTitle')}
+            </span>
+          </div>
+          {localCompatWarnings.map((item) => {
+            const copy = formatCompatWarningCopy(item, t)
+            return (
+              <div key={item.id} className="zr-settings-compat-item">
+                <p className="zr-settings-compat-item-title">{copy.title}</p>
+                <p className="zr-settings-compat-item-detail">{copy.detail}</p>
+              </div>
+            )
+          })}
+        </div>
+      )}
 
       <div className="zr-settings-card">
         <SettingsForm

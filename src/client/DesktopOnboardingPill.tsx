@@ -1,5 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import {
+  deriveCompatWarnings,
+  deriveCompatWarningsFromRemoteStatus,
+  filterVisibleCompatWarnings,
+  snoozeCompatWarnings7Days,
+  snoozeCompatWarningsSession,
+  type CompatServerInput,
+  type CompatWarningItem,
+} from '../client-data/compat-warnings.ts'
 import {
   DESKTOP_ONBOARDING_DISMISS_STORAGE_KEY,
   DESKTOP_ONBOARDING_SNOOZE_SESSION_KEY,
@@ -12,15 +21,21 @@ import {
   writeOnboardingFlag,
   type OpenWizardFocus,
 } from '../client-data/desktop-onboarding.ts'
+import { parseLocalPlugins } from '../client-data/plugin-bridge.ts'
+import { REMOTE_STATUS_ROUTE, parseRemoteStatusBody } from '../client-data/remote-status.ts'
 import {
   ADMIN_STATUS_ROUTE,
   CLIENT_PEER_STATUS_ROUTE,
   CLIENT_STATUS_ROUTE,
+  deriveClientStatusView,
   derivePeerStatusView,
   type AdminStatusBody,
+  type ClientConnectionView,
+  type ClientStatusBody,
   type PeerStatusView,
 } from '../client-data/settings-form.ts'
-import { isPwaGatewayContext } from './pwa-install-guide.ts'
+import { formatCompatPillLabel, formatCompatWarningCopy } from './compat-warning-copy.ts'
+import { isViaGatewayContext } from './pwa-install-guide.ts'
 import { getFocusableElements } from './a11y/useFocusTrap.ts'
 import { useVisibilityPolling } from './visibility-polling.ts'
 import { NS } from './locales.ts'
@@ -55,9 +70,14 @@ export const DESKTOP_ONBOARDING_CSS = `
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-pill:hover {
   background: var(--dsw-alias-interactive-bg-hover, var(--zr-surface-bg, #f5f6f8));
 }
-[data-zen-remote="desktop-onboarding"][data-kind="official_invite_migration"] .zr-onboarding-pill {
+[data-zen-remote="desktop-onboarding"][data-kind="official_invite_migration"] .zr-onboarding-pill,
+[data-zen-remote="desktop-onboarding"][data-kind="compat_soft"] .zr-onboarding-pill {
   border-color: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));
   background: var(--dsw-alias-state-warn-bg, var(--zr-warn-bg, #fbf5e8));
+}
+[data-zen-remote="desktop-onboarding"][data-kind="compat_hard"] .zr-onboarding-pill {
+  border-color: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 10%, var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8)));
 }
 [data-zen-remote="desktop-onboarding"] .zr-onboarding-pillText {
   overflow: hidden;
@@ -74,8 +94,12 @@ export const DESKTOP_ONBOARDING_CSS = `
 [data-zen-remote="desktop-onboarding"][data-kind="first_run_unconfigured"] .zr-onboarding-dot {
   animation: zrOnboardingPulse 2.2s ease-in-out infinite;
 }
-[data-zen-remote="desktop-onboarding"][data-kind="official_invite_migration"] .zr-onboarding-dot {
+[data-zen-remote="desktop-onboarding"][data-kind="official_invite_migration"] .zr-onboarding-dot,
+[data-zen-remote="desktop-onboarding"][data-kind="compat_soft"] .zr-onboarding-dot {
   background: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));
+}
+[data-zen-remote="desktop-onboarding"][data-kind="compat_hard"] .zr-onboarding-dot {
+  background: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
 }
 @keyframes zrOnboardingPulse {
   0%, 100% { opacity: 1; transform: scale(1); }
@@ -175,6 +199,56 @@ export const DESKTOP_ONBOARDING_CSS = `
   background: transparent;
   color: var(--dsw-alias-label-tertiary, var(--zr-label-tertiary, #595f6b));
 }
+[data-zen-remote="desktop-onboarding"] .zr-compat-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+[data-zen-remote="desktop-onboarding"] .zr-compat-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
+  background: var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8));
+}
+[data-zen-remote="desktop-onboarding"] .zr-compat-item[data-severity="soft"] {
+  border-color: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));
+  background: var(--dsw-alias-state-warn-bg, var(--zr-warn-bg, #fbf5e8));
+}
+[data-zen-remote="desktop-onboarding"] .zr-compat-item[data-severity="hard"] {
+  border-color: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b)) 10%, var(--dsw-alias-bg-layer-3, var(--zr-surface-bg, #f5f6f8)));
+}
+[data-zen-remote="desktop-onboarding"] .zr-compat-itemHead {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 17px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary, var(--zr-label-primary, #111827));
+}
+[data-zen-remote="desktop-onboarding"] .zr-compat-itemDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--dsw-alias-state-warning-primary, var(--zr-warn, #8a5508));
+}
+[data-zen-remote="desktop-onboarding"] .zr-compat-item[data-severity="hard"] .zr-compat-itemDot {
+  background: var(--dsw-alias-state-error-primary, var(--zr-danger, #c23b3b));
+}
+[data-zen-remote="desktop-onboarding"] .zr-compat-itemMeta {
+  margin: 0;
+  padding-left: 13px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-secondary, var(--zr-label-secondary, #4d5664));
+}
 @media (max-width: 1023px) {
   [data-zen-remote="desktop-onboarding"] {
     display: none !important;
@@ -193,6 +267,7 @@ interface ProbeSnapshot {
   authorizedDevicesCount: number
   clientPaired: boolean
   peerView: PeerStatusView | undefined
+  compatWarnings: readonly CompatWarningItem[]
 }
 
 const INITIAL_PROBE: ProbeSnapshot = {
@@ -202,6 +277,28 @@ const INITIAL_PROBE: ProbeSnapshot = {
   authorizedDevicesCount: 0,
   clientPaired: false,
   peerView: undefined,
+  compatWarnings: [],
+}
+
+function compatServersFromClientView(view: ClientConnectionView): CompatServerInput[] {
+  if (view.servers.length > 0) {
+    return view.servers.map((server) => ({
+      serverId: server.serverId || server.entryId,
+      serverName: server.displayName || server.serverName || server.serverUrl,
+      state: server.state,
+      dshVersion: server.dshVersion,
+      pluginBridge: server.pluginBridge,
+    }))
+  }
+  if (view.state === 'connected') {
+    return [{
+      serverName: view.serverName || view.serverUrl,
+      state: view.state,
+      dshVersion: view.dshVersion,
+      pluginBridge: view.pluginBridge,
+    }]
+  }
+  return []
 }
 
 function isDesktopViewportNow(): boolean {
@@ -285,7 +382,8 @@ function clickPluginDetailEntry(clickedTargets?: WeakSet<Element>): boolean {
 }
 
 export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboardingPillProps) {
-  const viaGateway = typeof window !== 'undefined' && isPwaGatewayContext(window)
+  const viaGateway = typeof window !== 'undefined'
+    && isViaGatewayContext(window, typeof document !== 'undefined' ? document : undefined)
   const [isDesktopViewport, setIsDesktopViewport] = useState<boolean>(isDesktopViewportNow)
   const [snapshot, setSnapshot] = useState<ProbeSnapshot>(INITIAL_PROBE)
   const [firstRunDismissed, setFirstRunDismissed] = useState<boolean>(() =>
@@ -297,6 +395,7 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
   const [migrationSnoozed, setMigrationSnoozed] = useState<boolean>(() =>
     readOnboardingFlag(typeof window !== 'undefined' ? window.sessionStorage : undefined, OFFICIAL_MIGRATION_SNOOZE_SESSION_KEY),
   )
+  const [compatSnoozeTick, setCompatSnoozeTick] = useState(0)
   const [popoverOpen, setPopoverOpen] = useState(false)
   const [popoverAnchor, setPopoverAnchor] = useState<{ left: number; bottom: number }>({ left: 12, bottom: 56 })
   const rootRef = useRef<HTMLDivElement | null>(null)
@@ -316,9 +415,49 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
   }, [])
 
   const loadSnapshot = useCallback(async ({ signal }: { signal: AbortSignal }): Promise<void> => {
-    if (viaGateway || !isDesktopViewport) return
+    if (!isDesktopViewport) return
     try {
+      if (viaGateway) {
+        const remoteRes = await fetch(REMOTE_STATUS_ROUTE, { signal })
+        if (!remoteRes.ok) return
+        const remoteBody = (await remoteRes.json().catch(() => undefined)) as unknown
+        if (signal.aborted || remoteBody === undefined || remoteBody === null || typeof remoteBody !== 'object') return
+        const remoteView = parseRemoteStatusBody(remoteBody, Date.now())
+        setSnapshot({
+          loaded: true,
+          role: 'host',
+          ingressMode: 'off',
+          authorizedDevicesCount: 0,
+          clientPaired: false,
+          peerView: undefined,
+          compatWarnings: deriveCompatWarningsFromRemoteStatus(remoteView, { viaGateway: true }),
+        })
+        return
+      }
+
       const adminRes = await fetch(ADMIN_STATUS_ROUTE, { signal })
+      if (adminRes.status === 404) {
+        const clientRes = await fetch(CLIENT_STATUS_ROUTE, { signal })
+        if (!clientRes.ok) return
+        const clientBody = (await clientRes.json().catch(() => undefined)) as ClientStatusBody | undefined
+        if (signal.aborted || clientBody === undefined) return
+        const clientView = deriveClientStatusView(clientBody)
+        setSnapshot({
+          loaded: true,
+          role: 'client',
+          ingressMode: 'off',
+          authorizedDevicesCount: 0,
+          clientPaired: clientView.servers.length > 0 || clientView.state !== 'unpaired',
+          peerView: undefined,
+          compatWarnings: deriveCompatWarnings({
+            localDshVersion: clientView.localDshVersion,
+            localPlugins: clientView.localPlugins,
+            servers: compatServersFromClientView(clientView),
+            viaGateway: false,
+          }),
+        })
+        return
+      }
       if (!adminRes.ok) return
       const adminBody = (await adminRes.json().catch(() => undefined)) as AdminStatusBody | undefined
       if (signal.aborted || !adminBody || adminBody.ok !== true) return
@@ -337,15 +476,19 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
       const authorizedDevicesCount = Array.isArray(rawDevices) ? rawDevices.length : 0
 
       let clientPaired = adminBody.config?.values?.deviceToken === '[configured]'
-      if (role === 'client') {
+      let clientView: ClientConnectionView | undefined
+      if (role === 'client' || role === 'peer') {
         const clientRes = await fetch(CLIENT_STATUS_ROUTE, { signal })
         if (clientRes.ok) {
-          const clientBody = (await clientRes.json().catch(() => undefined)) as { state?: unknown; servers?: unknown[] } | undefined
+          const clientBody = (await clientRes.json().catch(() => undefined)) as ClientStatusBody | undefined
           if (clientBody !== undefined) {
-            if (Array.isArray(clientBody.servers)) {
-              clientPaired = clientBody.servers.length > 0 || clientPaired
-            } else if (typeof clientBody.state === 'string' && clientBody.state !== 'unpaired') {
-              clientPaired = true
+            clientView = deriveClientStatusView(clientBody)
+            if (role === 'client') {
+              if (Array.isArray(clientBody.servers)) {
+                clientPaired = clientBody.servers.length > 0 || clientPaired
+              } else if (typeof clientBody.state === 'string' && clientBody.state !== 'unpaired') {
+                clientPaired = true
+              }
             }
           }
         }
@@ -361,6 +504,17 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
       }
 
       if (signal.aborted) return
+      const localDshVersion = typeof adminBody.dshVersion === 'string' && adminBody.dshVersion !== ''
+        ? adminBody.dshVersion
+        : clientView?.localDshVersion
+      const localPlugins = parseLocalPlugins(adminBody.localPlugins) ?? clientView?.localPlugins
+      const compatWarnings = deriveCompatWarnings({
+        localDshVersion,
+        localPlugins,
+        servers: clientView !== undefined ? compatServersFromClientView(clientView) : undefined,
+        viaGateway: false,
+      })
+
       setSnapshot({
         loaded: true,
         role,
@@ -368,10 +522,18 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
         authorizedDevicesCount,
         clientPaired,
         peerView,
+        compatWarnings,
       })
     } catch {
     }
   }, [viaGateway, isDesktopViewport])
+
+  const filteredCompat = useMemo(() => {
+    void compatSnoozeTick
+    const sessionStore = typeof window !== 'undefined' ? window.sessionStorage : undefined
+    const localStore = typeof window !== 'undefined' ? window.localStorage : undefined
+    return filterVisibleCompatWarnings(snapshot.compatWarnings, Date.now(), sessionStore, localStore)
+  }, [snapshot.compatWarnings, compatSnoozeTick])
 
   const state = deriveDesktopOnboardingState({
     viaGateway,
@@ -385,9 +547,11 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
     firstRunDismissed,
     firstRunSnoozed,
     migrationSnoozed,
+    compatHardItems: filteredCompat.visibleHard,
+    compatSoftItems: filteredCompat.visibleSoft,
   })
 
-  const active = !viaGateway && isDesktopViewport
+  const active = isDesktopViewport
   const runSnapshot = useVisibilityPolling(loadSnapshot, snapshot.loaded && state.kind === 'hidden' ? null : 15_000, {
     enabled: active,
   })
@@ -499,8 +663,26 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
 
   if (state.kind === 'hidden') return null
 
+  const isCompat = state.kind === 'compat_hard' || state.kind === 'compat_soft'
   const isMigration = state.kind === 'official_invite_migration'
-  const pillLabel = t(isMigration ? 'onboarding.pill.migration' : 'onboarding.pill.setup')
+  const pillLabel = isCompat
+    ? formatCompatPillLabel(state.kind === 'compat_hard' ? 'hard' : 'soft', state.items.length, t)
+    : t(isMigration ? 'onboarding.pill.migration' : 'onboarding.pill.setup')
+  const dialogTitle = isCompat
+    ? t(state.kind === 'compat_hard' ? 'compat.popover.hardTitle' : 'compat.popover.softTitle')
+    : t(isMigration ? 'onboarding.popover.migrationTitle' : 'onboarding.popover.setupTitle')
+  const compatCanOpenPlugins = isCompat && state.items.some((item) => item.canOpenPlugins)
+  const compatHasRemoteDiag = isCompat && !viaGateway && (
+    state.kind === 'compat_hard'
+    || state.items.some((item) =>
+      item.serverId !== undefined
+      || item.kind === 'plugin_bridge_blocked'
+      || item.kind === 'plugin_bridge_drift'
+      || item.kind === 'remote_dsh_unsupported'
+      || item.kind === 'remote_dsh_deprecated'
+      || item.kind === 'remote_plugin_deprecated',
+    )
+  )
 
   return (
     <div ref={rootRef} className="zr-onboarding-wrap" data-zen-remote="desktop-onboarding" data-kind={state.kind}>
@@ -524,14 +706,12 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
           ref={popoverRef}
           className="zr-onboarding-popover"
           role="dialog"
-          aria-label={t(isMigration ? 'onboarding.popover.migrationTitle' : 'onboarding.popover.setupTitle')}
+          aria-label={dialogTitle}
           tabIndex={-1}
           style={{ left: `${popoverAnchor.left}px`, bottom: `${popoverAnchor.bottom}px` }}
         >
           <div className="zr-onboarding-popoverHead">
-            <p className="zr-onboarding-popoverTitle">
-              {t(isMigration ? 'onboarding.popover.migrationTitle' : 'onboarding.popover.setupTitle')}
-            </p>
+            <p className="zr-onboarding-popoverTitle">{dialogTitle}</p>
             <button
               type="button"
               className="zr-onboarding-close"
@@ -541,58 +721,134 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
               ×
             </button>
           </div>
-          <p className="zr-onboarding-popoverBody">
-            {isMigration
-              ? t('onboarding.popover.migrationBody')
-              : t('onboarding.popover.setupBody')}
-          </p>
-          <div className="zr-onboarding-popoverActions">
-            <button
-              type="button"
-              className="zr-onboarding-btnPrimary"
-              onClick={() => openWizard(isMigration ? 'official_oauth' : 'default')}
-            >
-              {t(isMigration ? 'onboarding.popover.migrationAction' : 'onboarding.popover.setupAction')}
-            </button>
-            {isMigration ? (
-              <button
-                type="button"
-                className="zr-onboarding-btn"
-                onClick={() => {
-                  writeOnboardingFlag(typeof window !== 'undefined' ? window.sessionStorage : undefined, OFFICIAL_MIGRATION_SNOOZE_SESSION_KEY)
-                  setMigrationSnoozed(true)
-                  setPopoverOpen(false)
-                }}
-              >
-                {t('onboarding.popover.migrationLater')}
-              </button>
-            ) : (
-              <>
+          {isCompat ? (
+            <>
+              <div className="zr-compat-list">
+                {state.items.map((item) => {
+                  const copy = formatCompatWarningCopy(item, t)
+                  return (
+                    <div key={item.id} className="zr-compat-item" data-severity={item.severity}>
+                      <div className="zr-compat-itemHead">
+                        <span className="zr-compat-itemDot" aria-hidden="true" />
+                        <span>{copy.title}</span>
+                      </div>
+                      <p className="zr-compat-itemMeta">{copy.detail}</p>
+                    </div>
+                  )
+                })}
+              </div>
+              <div className="zr-onboarding-popoverActions">
+                {compatCanOpenPlugins ? (
+                  <button
+                    type="button"
+                    className="zr-onboarding-btnPrimary"
+                    onClick={() => {
+                      setPopoverOpen(false)
+                      openPluginsPanel()
+                    }}
+                  >
+                    {t('compat.action.openPlugins')}
+                  </button>
+                ) : compatHasRemoteDiag ? (
+                  <button
+                    type="button"
+                    className="zr-onboarding-btnPrimary"
+                    onClick={() => openWizard('default')}
+                  >
+                    {t('compat.action.openDiagnostics')}
+                  </button>
+                ) : null}
+                {state.kind === 'compat_soft' ? (
+                  <>
+                    <button
+                      type="button"
+                      className="zr-onboarding-btn"
+                      onClick={() => {
+                        snoozeCompatWarningsSession(
+                          state.items,
+                          typeof window !== 'undefined' ? window.sessionStorage : undefined,
+                        )
+                        setCompatSnoozeTick((n) => n + 1)
+                        setPopoverOpen(false)
+                      }}
+                    >
+                      {t('compat.action.snoozeSession')}
+                    </button>
+                    <button
+                      type="button"
+                      className="zr-onboarding-btnSubtle"
+                      onClick={() => {
+                        snoozeCompatWarnings7Days(
+                          state.items,
+                          Date.now(),
+                          typeof window !== 'undefined' ? window.localStorage : undefined,
+                        )
+                        setCompatSnoozeTick((n) => n + 1)
+                        setPopoverOpen(false)
+                      }}
+                    >
+                      {t('compat.action.snooze7d')}
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="zr-onboarding-popoverBody">
+                {isMigration
+                  ? t('onboarding.popover.migrationBody')
+                  : t('onboarding.popover.setupBody')}
+              </p>
+              <div className="zr-onboarding-popoverActions">
                 <button
                   type="button"
-                  className="zr-onboarding-btn"
-                  onClick={() => {
-                    writeOnboardingFlag(typeof window !== 'undefined' ? window.sessionStorage : undefined, DESKTOP_ONBOARDING_SNOOZE_SESSION_KEY)
-                    setFirstRunSnoozed(true)
-                    setPopoverOpen(false)
-                  }}
+                  className="zr-onboarding-btnPrimary"
+                  onClick={() => openWizard(isMigration ? 'official_oauth' : 'default')}
                 >
-                  {t('onboarding.popover.later')}
+                  {t(isMigration ? 'onboarding.popover.migrationAction' : 'onboarding.popover.setupAction')}
                 </button>
-                <button
-                  type="button"
-                  className="zr-onboarding-btnSubtle"
-                  onClick={() => {
-                    writeOnboardingFlag(typeof window !== 'undefined' ? window.localStorage : undefined, DESKTOP_ONBOARDING_DISMISS_STORAGE_KEY)
-                    setFirstRunDismissed(true)
-                    setPopoverOpen(false)
-                  }}
-                >
-                  {t('onboarding.popover.dismiss')}
-                </button>
-              </>
-            )}
-          </div>
+                {isMigration ? (
+                  <button
+                    type="button"
+                    className="zr-onboarding-btn"
+                    onClick={() => {
+                      writeOnboardingFlag(typeof window !== 'undefined' ? window.sessionStorage : undefined, OFFICIAL_MIGRATION_SNOOZE_SESSION_KEY)
+                      setMigrationSnoozed(true)
+                      setPopoverOpen(false)
+                    }}
+                  >
+                    {t('onboarding.popover.migrationLater')}
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="zr-onboarding-btn"
+                      onClick={() => {
+                        writeOnboardingFlag(typeof window !== 'undefined' ? window.sessionStorage : undefined, DESKTOP_ONBOARDING_SNOOZE_SESSION_KEY)
+                        setFirstRunSnoozed(true)
+                        setPopoverOpen(false)
+                      }}
+                    >
+                      {t('onboarding.popover.later')}
+                    </button>
+                    <button
+                      type="button"
+                      className="zr-onboarding-btnSubtle"
+                      onClick={() => {
+                        writeOnboardingFlag(typeof window !== 'undefined' ? window.localStorage : undefined, DESKTOP_ONBOARDING_DISMISS_STORAGE_KEY)
+                        setFirstRunDismissed(true)
+                        setPopoverOpen(false)
+                      }}
+                    >
+                      {t('onboarding.popover.dismiss')}
+                    </button>
+                  </>
+                )}
+              </div>
+            </>
+          )}
         </div>
       ) : null}
     </div>

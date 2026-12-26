@@ -33,6 +33,7 @@
 | 活跃文档本地引用存在且未被 `.gitignore` 忽略，`docs/codebase-map.md` 覆盖全部非测试 `src/` 源码 | `test/architecture-guardrails.test.cjs` ⑲（`pnpm test`） |
 | 网卡枚举统一走 `src/network-interfaces.ts` 的 `safeNetworkInterfaces()`，禁在 `src/` 其他文件直调 `node:os` `networkInterfaces()` | `test/architecture-guardrails.test.cjs` ⑳（`pnpm test`） |
 | PWA 192px `any` 与 `maskable` 图标分离、PNG 快捷方式图标、不透明 `maskable` 资产与 `lan-gate-server.cjs` `APPLE_TOUCH` 不变量 | `test/architecture-guardrails.test.cjs` ㉑（`pnpm test`） |
+| DSH `engines.dsh` / `peerDependencies` 兼容下限与 `DSH_COMPAT_POLICY.minSupported` 同步，以及 `test/compat-sunset-registry.cjs` 兼容垫片退场期限与源码锚点保鲜校验 | `test/architecture-guardrails.test.cjs` ㉒（`pnpm test`） |
 | 远程访问方法双表同步、插件适配器可插拔 | `test/intercept-core.test.cjs`、`test/adapters-pluggable.test.cjs`（`pnpm test`） |
 | 会话顶栏共用 `src/client/compat/conversation-header.ts` 的 `CONVERSATION_HEADER`；消息顶部渐隐只由手机前台非空会话顶栏 `::after` 绘制 | `test/architecture-guardrails.test.cjs` ③、`test/native-trigger-overlay.test.cjs`、`test/mobile-css-contracts.test.mjs`（`pnpm test`） |
 | 状态栏背衬手机端挂载与独立模式实色、安全区、实色 `sticky` 顶栏与隐藏浮动底部面板开关 | `test/mobile-viewport-compat.test.mjs`、`test/mobile-css-contracts.test.mjs`（`pnpm test`） |

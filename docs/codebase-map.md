@@ -75,7 +75,8 @@
 | `src/client/remote-file-save.ts` + `src/client/RemoteFileDownload.tsx` | 远程与跨执行主机文件下载/Web Share 交接：兼容 `0.3.x` 字符串 `path` 与 `0.4.0-alpha.2` `WorkspaceFileLocation`（`{ path, hostId? }`）、经 `remote:workspaceFiles` 优先查找与 `typert.remotes` 零往返探测 + `WeakMap` 双向自愈；支持文档槽位 `hostId` 透传与 `workingDirectoryHost` 投影回退（带 `hostId` 时闭环不剥离、跳过本机 `file-ticket` 并按 `hostId` 隔离 `readyCache`） |
 | `src/client/FormField.tsx` | 客户端通用表单字段包装器：基于 `useId()` 关联 `<label>`、提示文案与校验错误（`htmlFor` / `aria-invalid` / `aria-describedby`），供设置页与向导表单共用 |
 | `src/client/a11y/roving.tsx` | 客户端自定义复合控件共享键盘导航原语：`useRovingList`、`RadioGroup`、`RadioOption`、`TabList`、`TabPanel`（roving `tabIndex`、Arrow/Home/End 键与禁用项跳过） |
-| `src/client/DesktopOnboardingPill.tsx` | 桌面端首设 / 官方邀请迁移提示药丸入口（可关闭与暂缓，挂载到宿主侧栏底部操作槽位 `sidebar.footer.action`） |
+| `src/client/DesktopOnboardingPill.tsx` | 桌面端首设 / 官方邀请迁移与前景版本兼容提醒药丸入口（可关闭与暂缓，挂载到宿主侧栏底部操作槽位 `sidebar.footer.action`） |
+| `src/client/compat-warning-copy.ts` | 版本退场与插件版本偏移前台文案格式化单源，供桌面药丸、远程会话横幅、手机/平板首页与设置页诊断共用 |
 | `src/client/visibility-polling.ts` | 共享可见性感知单飞轮询与时钟原语（`isDocumentVisible` / `useSingleFlight` / `useVisibilityPolling` / `useVisibilityClock`）：隐藏标签页暂停定时器、切回前台单飞补拉并在途去重，供 `DesktopOnboardingPill`、`GatewayWizard` 与 `SettingsSection` 共用 |
 | `src/client/a11y/useFocusTrap.ts` | 模态对话框栈感知焦点陷阱 Hook 与可聚焦元素查询工具：仅栈顶陷阱接管 Tab/Shift+Tab 与 Escape，支持忙碌锁抑制与关闭后焦点恢复 |
 | `src/client/a11y/ModalDialog.tsx` | 原地渲染的无障碍模态对话框包装器（无 `react-dom` portal）：统一 `role="dialog"`、`aria-modal="true"`、`closeDisabled` 自动映射 `aria-busy="true"`、必需可访问名称与 `useFocusTrap` |
@@ -103,7 +104,8 @@
 | `src/peer/version-sync.ts` → `lib/peer/version-sync.js` | 零依赖纯逻辑双向版本同步判定（semver 比较、旧 `0.1.0` 网关推断、脱敏 `sanitizeConsoleOrigin`、`versionDismissKey`），供 `PeerEngine` 与 `/client/peer/status` 共享，与网关侧副本由 `test/shared-core-parity.test.mjs` 对齐 |
 | `src/client-data/current-session.ts` + `src/client/current-session-report.ts` | 当前会话信号浏览器上报（T62）：拦截层读不到浏览器 localStorage，由浏览器端解析宿主选择存储、变化时 POST `client/current-session`；纯函数（解析 + 变化判定）与上报循环分居，上报循环内置 `host` 角色自停守卫、页面不可见时停表（仅在可见→隐藏切换做一次变更同步）与 `currentSessionReportEquals` 去重 |
 | `src/client-data/remote-group-expansion.ts` + `src/client/remote-group-expansion.ts` | 服务端分组展开记忆与恢复（T64）：宿主 retainAccountKeys 每次加载清掉 zr~ 分组记录，浏览器端镜像进自己存储、按记录（默认展开）点击行恢复；纯函数与 keeper 循环分居，keeper 循环内置 `host` 角色自停守卫、页面不可见时停表与单飞防重入 |
-| `src/client-data/desktop-onboarding.ts` | 桌面端新手引导 / 官方邀请迁移状态机与本地存储标记（配合 `src/client/DesktopOnboardingPill.tsx`） |
+| `src/client-data/compat-warnings.ts` | 纯浏览器端兼容告警派生、会话/7 天按指纹暂缓与单会话硬阻断横幅过滤（零 React/DOM/Node 依赖） |
+| `src/client-data/desktop-onboarding.ts` | 桌面端新手引导 / 官方邀请迁移 / 版本兼容告警状态机与本地存储标记（配合 `src/client/DesktopOnboardingPill.tsx`） |
 | `src/client-data/model-group-side.ts` | 模型菜单分组归属判定纯函数（区分本地/远程侧，供 `src/client/effects/model-group-side.ts` 消费） |
 | `src/client-data/new-session.ts` | 手机首页新建会话 FAB 决策纯函数（按已选/可用工作区决定直接新建或先弹工作区抽屉） |
 | `src/client-data/qr.ts` | 纯函数二维码编码器（字节模式 v1–v8、ECC L、固定掩码，返回模块矩阵或 null） |

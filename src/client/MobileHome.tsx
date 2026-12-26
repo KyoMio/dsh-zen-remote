@@ -29,8 +29,16 @@ import type { createNavStore } from './nav-store.ts'
 import type { MobileNavKey } from './locales.ts'
 import { dotState } from './session-dot.ts'
 import { decideNewSessionAction } from '../client-data/new-session.ts'
+import {
+  deriveCompatWarningsFromRemoteStatus,
+  filterVisibleCompatWarnings,
+  snoozeCompatWarnings7Days,
+  snoozeCompatWarningsSession,
+  type CompatWarningItem,
+} from '../client-data/compat-warnings.ts'
 import { getRemoteStatusStore } from '../client-data/remote-status.ts'
 import type { RemoteStatusSnapshot, RemoteStatusView } from '../client-data/remote-status.ts'
+import { formatCompatPillLabel, formatCompatWarningCopy } from './compat-warning-copy.ts'
 import {
   canManageRemoteServer,
   dispatchOpenWorkspaceManage,
@@ -125,6 +133,7 @@ export type MobileHomeProps =
     useConnectionState?: UseConnectionState
     reconnectHost?: (opts?: ReconnectHostOptions) => void
     openSettingsDirect?: () => boolean
+    openPluginsPanel?: () => void
   }
 
 export const PHONE_QUERY = '(max-width: 767px)'
@@ -581,6 +590,7 @@ export function MobileHome({
   useConnectionState,
   reconnectHost,
   openSettingsDirect,
+  openPluginsPanel,
   useStore,
   actions,
   openSession,
@@ -625,6 +635,8 @@ export function MobileHome({
   const [installSnoozedUntil, setInstallSnoozedUntil] = useState(() =>
     readPwaInstallSnooze(typeof localStorage !== 'undefined' ? localStorage : null),
   )
+  const [compatExpanded, setCompatExpanded] = useState(false)
+  const [compatSnoozeTick, setCompatSnoozeTick] = useState(0)
   const [remoteGraceExpiredFor, setRemoteGraceExpiredFor] = useState<WorkspaceId | null>(null)
   const runningIdsRef = useRef<Set<string>>(new Set())
   useEffect(() => {
@@ -772,8 +784,27 @@ export function MobileHome({
     typeof document !== 'undefined' ? document : undefined,
   )
   const needsRemoteWorkspaceStatus = shouldSubscribeRemoteWorkspaceStatus(workspaces.items)
-  const remoteStatusSnap = useRemoteWorkspaceStatusSnapshot(phone && (needsRemoteWorkspaceStatus || sheet === 'filter'))
+  const remoteStatusSnap = useRemoteWorkspaceStatusSnapshot(
+    (phone || tablet) && (needsRemoteWorkspaceStatus || viaGatewayContext || sheet === 'filter'),
+  )
   const remoteStatusView = remoteStatusSnap.view
+  const compatState = useMemo(() => {
+    void compatSnoozeTick
+    if (!remoteStatusSnap.ready || remoteStatusSnap.view === undefined) {
+      return {
+        all: [] as readonly CompatWarningItem[],
+        visible: [] as readonly CompatWarningItem[],
+        visibleHard: [] as readonly CompatWarningItem[],
+        visibleSoft: [] as readonly CompatWarningItem[],
+      }
+    }
+    const items = deriveCompatWarningsFromRemoteStatus(remoteStatusSnap.view, { viaGateway: viaGatewayContext })
+    const sessionStore = typeof window !== 'undefined' ? window.sessionStorage : undefined
+    const localStore = typeof window !== 'undefined' && window.localStorage !== undefined
+      ? window.localStorage
+      : (typeof localStorage !== 'undefined' ? localStorage : undefined)
+    return filterVisibleCompatWarnings(items, Date.now(), sessionStore, localStore)
+  }, [remoteStatusSnap.ready, remoteStatusSnap.view, viaGatewayContext, compatSnoozeTick])
   const [filterStatusFresh, setFilterStatusFresh] = useState(false)
   const filterRefreshSeqRef = useRef(0)
   const filterBaselineRef = useRef<{ active: boolean; view: RemoteStatusView | undefined } | null>(null)
@@ -1281,6 +1312,117 @@ export function MobileHome({
     onEscape: dismissPwaInstall,
   })
 
+  const handleOpenPlugins = (): void => {
+    if (typeof openPluginsPanel === 'function') {
+      if (phone) enter(() => openPluginsPanel())
+      else openPluginsPanel()
+      return
+    }
+    openSettings()
+  }
+
+  const renderCompatNotice = (): ReactNode => {
+    if (!remoteStatusSnap.ready) return null
+    if (compatState.visibleHard.length > 0) {
+      const items = compatState.visible
+      const canOpen = items.some((item) => item.canOpenPlugins)
+      return (
+        <div data-mobile-nav="compat-banner" data-severity="hard" role="status">
+          <div data-mobile-nav="compat-head">
+            <span data-mobile-nav="compat-dot" aria-hidden="true" />
+            <span data-mobile-nav="compat-title">{t('compat.popover.hardTitle')}</span>
+          </div>
+          <div data-mobile-nav="compat-list">
+            {items.map((item) => {
+              const copy = formatCompatWarningCopy(item, t)
+              return (
+                <div key={item.id} data-mobile-nav="compat-item" data-severity={item.severity}>
+                  <span data-mobile-nav="compat-item-title">{copy.title}</span>
+                  <span data-mobile-nav="compat-item-detail">{copy.detail}</span>
+                </div>
+              )
+            })}
+          </div>
+          {canOpen ? (
+            <div data-mobile-nav="compat-actions">
+              <button type="button" data-mobile-nav="compat-action-primary" onClick={handleOpenPlugins}>
+                {t('compat.action.openPlugins')}
+              </button>
+            </div>
+          ) : null}
+        </div>
+      )
+    }
+    if (compatState.visibleSoft.length === 0) return null
+    const softItems = compatState.visibleSoft
+    const canOpen = softItems.some((item) => item.canOpenPlugins)
+    const pillLabel = formatCompatPillLabel('soft', softItems.length, t)
+    const sessionStore = typeof window !== 'undefined' ? window.sessionStorage : undefined
+    const localStore = typeof window !== 'undefined' && window.localStorage !== undefined
+      ? window.localStorage
+      : (typeof localStorage !== 'undefined' ? localStorage : undefined)
+    return (
+      <div data-mobile-nav="compat-soft-wrap">
+        <button
+          type="button"
+          data-mobile-nav="compat-pill"
+          data-severity="soft"
+          data-expanded={compatExpanded ? '1' : undefined}
+          aria-expanded={compatExpanded}
+          onClick={() => setCompatExpanded((open) => !open)}
+        >
+          <span data-mobile-nav="compat-dot" aria-hidden="true" />
+          <span data-mobile-nav="compat-pill-text">{pillLabel}</span>
+          <IconChevronDownOutlineRegular size={14} />
+        </button>
+        {compatExpanded ? (
+          <div data-mobile-nav="compat-card" data-severity="soft" role="status">
+            <div data-mobile-nav="compat-list">
+              {softItems.map((item) => {
+                const copy = formatCompatWarningCopy(item, t)
+                return (
+                  <div key={item.id} data-mobile-nav="compat-item" data-severity={item.severity}>
+                    <span data-mobile-nav="compat-item-title">{copy.title}</span>
+                    <span data-mobile-nav="compat-item-detail">{copy.detail}</span>
+                  </div>
+                )
+              })}
+            </div>
+            <div data-mobile-nav="compat-actions">
+              {canOpen ? (
+                <button type="button" data-mobile-nav="compat-action-primary" onClick={handleOpenPlugins}>
+                  {t('compat.action.openPlugins')}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                data-mobile-nav="compat-action-btn"
+                onClick={() => {
+                  snoozeCompatWarningsSession(softItems, sessionStore)
+                  setCompatExpanded(false)
+                  setCompatSnoozeTick((n) => n + 1)
+                }}
+              >
+                {t('compat.action.snoozeSession')}
+              </button>
+              <button
+                type="button"
+                data-mobile-nav="compat-action-subtle"
+                onClick={() => {
+                  snoozeCompatWarnings7Days(softItems, Date.now(), localStore)
+                  setCompatExpanded(false)
+                  setCompatSnoozeTick((n) => n + 1)
+                }}
+              >
+                {t('compat.action.snooze7d')}
+              </button>
+            </div>
+          </div>
+        ) : null}
+      </div>
+    )
+  }
+
   const bannerState = showConnection ? connectionBanner : null
   const bannerText = bannerState === 'offline'
     ? t('connOffline')
@@ -1291,8 +1433,8 @@ export function MobileHome({
         : null
 
   if (!phone) {
-    if (tablet && bannerState !== null && bannerText !== null) {
-      return (
+    if (tablet) {
+      const tabletConn = bannerState !== null && bannerText !== null ? (
         <div data-mobile-nav="session-conn-banner" data-state={bannerState} role="status" aria-live="polite">
           <span data-mobile-nav="conn-banner-dot" aria-hidden="true" />
           <span data-mobile-nav="conn-banner-text">{bannerText}</span>
@@ -1302,6 +1444,15 @@ export function MobileHome({
             </button>
           )}
         </div>
+      ) : null
+      const tabletCompat = renderCompatNotice()
+      if (tabletConn === null && tabletCompat === null) return null
+      if (tabletCompat === null) return tabletConn
+      return (
+        <>
+          {tabletConn}
+          <div data-mobile-nav="tablet-compat-wrap">{tabletCompat}</div>
+        </>
       )
     }
     return null
@@ -1508,6 +1659,8 @@ export function MobileHome({
           )}
         </div>
       )}
+
+      {view === 'home' && !waitingForRows && renderCompatNotice()}
 
       <MobileHomeChips
         t={t}

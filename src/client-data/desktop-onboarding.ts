@@ -1,7 +1,11 @@
+import type { CompatWarningItem } from './compat-warnings.ts'
+
 export type DesktopOnboardingState =
   | { readonly kind: 'hidden' }
   | { readonly kind: 'first_run_unconfigured' }
   | { readonly kind: 'official_invite_migration'; readonly gatewayHost: string }
+  | { readonly kind: 'compat_hard'; readonly items: readonly CompatWarningItem[] }
+  | { readonly kind: 'compat_soft'; readonly items: readonly CompatWarningItem[] }
 
 export const DESKTOP_ONBOARDING_DISMISS_STORAGE_KEY = 'zr-desktop-onboarding-dismissed'
 export const DESKTOP_ONBOARDING_SNOOZE_SESSION_KEY = 'zr-desktop-onboarding-snoozed'
@@ -51,6 +55,8 @@ export interface DeriveDesktopOnboardingInput {
   readonly firstRunDismissed?: boolean | undefined
   readonly firstRunSnoozed?: boolean | undefined
   readonly migrationSnoozed?: boolean | undefined
+  readonly compatHardItems?: readonly CompatWarningItem[] | undefined
+  readonly compatSoftItems?: readonly CompatWarningItem[] | undefined
 }
 
 export interface OnboardingStorageLike {
@@ -70,26 +76,41 @@ function gatewayHostOf(origin: string | undefined): string {
 }
 
 export function deriveDesktopOnboardingState(input: DeriveDesktopOnboardingInput): DesktopOnboardingState {
-  if (input.viaGateway || !input.isDesktopViewport || !input.loaded) {
+  if (!input.isDesktopViewport || !input.loaded) {
     return { kind: 'hidden' }
   }
-  if (input.role === 'peer' && input.peerView?.joinedOfficialViaInvite === true) {
-    if (input.migrationSnoozed === true) return { kind: 'hidden' }
+  const compatHard = input.compatHardItems ?? []
+  const compatSoft = input.compatSoftItems ?? []
+  if (compatHard.length > 0) {
     return {
-      kind: 'official_invite_migration',
-      gatewayHost: gatewayHostOf(input.peerView.gatewayOrigin),
+      kind: 'compat_hard',
+      items: [...compatHard, ...compatSoft],
     }
   }
-  if (input.firstRunDismissed === true || input.firstRunSnoozed === true) {
-    return { kind: 'hidden' }
+  if (!input.viaGateway) {
+    if (input.role === 'peer' && input.peerView?.joinedOfficialViaInvite === true) {
+      if (input.migrationSnoozed !== true) {
+        return {
+          kind: 'official_invite_migration',
+          gatewayHost: gatewayHostOf(input.peerView.gatewayOrigin),
+        }
+      }
+    } else if (
+      input.firstRunDismissed !== true
+      && input.firstRunSnoozed !== true
+      && input.role === 'host'
+      && input.ingressMode === 'off'
+      && input.authorizedDevicesCount === 0
+      && !input.clientPaired
+    ) {
+      return { kind: 'first_run_unconfigured' }
+    }
   }
-  if (
-    input.role === 'host'
-    && input.ingressMode === 'off'
-    && input.authorizedDevicesCount === 0
-    && !input.clientPaired
-  ) {
-    return { kind: 'first_run_unconfigured' }
+  if (compatSoft.length > 0) {
+    return {
+      kind: 'compat_soft',
+      items: compatSoft,
+    }
   }
   return { kind: 'hidden' }
 }

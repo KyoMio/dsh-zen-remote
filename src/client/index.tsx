@@ -613,36 +613,34 @@ export function apply(ctx: ClientContext): void {
     ),
   )
 
-  if (!viaGateway) {
-    ctx.effect(() => {
-      const tag = document.createElement('style')
-      tag.dataset.plugin = 'dsh-zen-remote-desktop-onboarding'
-      tag.textContent = DESKTOP_ONBOARDING_CSS
-      document.head.appendChild(tag)
-      return () => {
-        tag.remove()
-      }
-    }, 'dsh-zen-remote: desktop onboarding css')
-    ctx.slots.inject('sidebar.footer.action', () =>
-      ctx.slots.register(
-        {
-          name: 'sidebar.footer.action',
-          id: 'zr-desktop-onboarding',
-          order: 1,
-          locale: NS,
-          inject: () => ({
-            openPluginsPanel: () => {
-              try {
-                ctx.layout.selectPanel('plugins' as MainPanelId)
-              } catch {
-              }
-            },
-          }),
-        },
-        DesktopOnboardingPill,
-      ),
-    )
-  }
+  ctx.effect(() => {
+    const tag = document.createElement('style')
+    tag.dataset.plugin = 'dsh-zen-remote-desktop-onboarding'
+    tag.textContent = DESKTOP_ONBOARDING_CSS
+    document.head.appendChild(tag)
+    return () => {
+      tag.remove()
+    }
+  }, 'dsh-zen-remote: desktop onboarding css')
+  ctx.slots.inject('sidebar.footer.action', () =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.footer.action',
+        id: 'zr-desktop-onboarding',
+        order: 1,
+        locale: NS,
+        inject: () => ({
+          openPluginsPanel: () => {
+            try {
+              ctx.layout.selectPanel('plugins' as MainPanelId)
+            } catch {
+            }
+          },
+        }),
+      },
+      DesktopOnboardingPill,
+    ),
+  )
 
   // Desktop gate (DSH 0.1.7): the official Electron shell can be dragged
   // down to ~520px wide, where every width-based gate would flip the phone
@@ -882,6 +880,12 @@ export function apply(ctx: ClientContext): void {
         if (nav === undefined || nav === null || typeof nav.open !== 'function') return false
         nav.open({ section: 'general' })
         return true
+      },
+      openPluginsPanel: () => {
+        try {
+          ctx.layout.selectPanel('plugins' as MainPanelId)
+        } catch {
+        }
       },
     }),
   }, MobileHome))
