@@ -2875,8 +2875,10 @@ function testHygieneScanInputs() {
 
 const TEMP_DIR_ALWAYS_REMOVE_CALLEES = new Set(['rmdirSync', 'rmdir', 'rmTempDirSync'])
 const TEMP_DIR_CONDITIONAL_REMOVE_CALLEES = new Set(['rmSync', 'rm'])
-const RESOURCE_TEARDOWN_METHODS = new Set(['stop', 'close', 'kill'])
-const RESOURCE_TEARDOWN_HELPER_RE = /^(?:close|stop|kill)(?:[A-Z]|$)/
+const RESOURCE_TEARDOWN_METHODS = new Set(['stop', 'close', 'kill', 'dispose', 'reset'])
+const RESOURCE_TEARDOWN_HELPER_RE = /^(?:close|stop|kill|dispose)(?:[A-Z]|$)/
+const SERVER_CLOSE_METHODS = new Set(['close', 'closeAllConnections', 'destroy'])
+const CLEANUP_LOOP_NAME_RE = /cleanup|dispose|unmount|teardown/i
 
 function rmCallHasRecursiveOption(callNode) {
   if (callNode.arguments.length < 2) return false
@@ -2939,17 +2941,62 @@ function callbackRemovesTempDir(callbackNode) {
   return found
 }
 
-function callbackTearsDownResource(callbackNode) {
+function isMockTimersResetCall(callNode) {
+  if (!ts.isCallExpression(callNode)) return false
+  const callee = unwrapParens(callNode.expression)
+  if (!ts.isPropertyAccessExpression(callee) || callee.name.text !== 'reset') return false
+  const timersExpr = unwrapParens(callee.expression)
+  if (!ts.isPropertyAccessExpression(timersExpr) || timersExpr.name.text !== 'timers') return false
+  const mockExpr = unwrapParens(timersExpr.expression)
+  return ts.isPropertyAccessExpression(mockExpr) && mockExpr.name.text === 'mock'
+}
+
+function isGlobalThisPropAccess(node) {
+  const expr = unwrapParens(node)
+  if (ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr)) {
+    const base = unwrapParens(expr.expression)
+    return ts.isIdentifier(base) && (base.text === 'globalThis' || base.text === 'global')
+  }
+  return false
+}
+
+function isHttpRequestPropAccess(node) {
+  const expr = unwrapParens(node)
+  if (!ts.isPropertyAccessExpression(expr) || expr.name.text !== 'request') return false
+  const base = unwrapParens(expr.expression)
+  return ts.isIdentifier(base) && (base.text === 'http' || base.text === 'https')
+}
+
+function callbackRestoresEnvironment(callbackNode) {
   let found = false
   const visit = (node) => {
     if (found) return
     if (ts.isCallExpression(node)) {
-      const callee = unwrapParens(node.expression)
-      if (ts.isPropertyAccessExpression(callee) && (RESOURCE_TEARDOWN_METHODS.has(callee.name.text) || RESOURCE_TEARDOWN_HELPER_RE.test(callee.name.text))) {
+      if (isMockTimersResetCall(node)) {
         found = true
         return
       }
-      if (ts.isIdentifier(callee) && RESOURCE_TEARDOWN_HELPER_RE.test(callee.text)) {
+      const callee = unwrapParens(node.expression)
+      if (
+        ts.isPropertyAccessExpression(callee)
+        && ts.isIdentifier(callee.expression)
+        && callee.expression.text === 'Object'
+        && callee.name.text === 'defineProperty'
+        && node.arguments.length >= 1
+      ) {
+        const target = unwrapParens(node.arguments[0])
+        if (ts.isIdentifier(target) && (target.text === 'globalThis' || target.text === 'global')) {
+          found = true
+          return
+        }
+      }
+    } else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      if (isGlobalThisPropAccess(node.left) || isHttpRequestPropAccess(node.left)) {
+        found = true
+        return
+      }
+    } else if (ts.isDeleteExpression(node)) {
+      if (isGlobalThisPropAccess(node.expression)) {
         found = true
         return
       }
@@ -2958,6 +3005,302 @@ function callbackTearsDownResource(callbackNode) {
   }
   ts.forEachChild(callbackNode, visit)
   return found
+}
+
+const SERVER_CLOSE_RECEIVER_RE = /(?:server|srv|gateway|edge|http|https|wss|listener)/i
+
+const SERVER_FACTORY_CALL_RE = /^(?:start|create).*?(?:Server|Gateway|Edge|Listener)(?:[A-Z]|$)/
+
+function isServerFactoryCall(expr) {
+  let target = unwrapParens(expr)
+  while (target && ts.isAwaitExpression(target)) {
+    target = unwrapParens(target.expression)
+  }
+  if (!target || !ts.isCallExpression(target)) return false
+  const callee = unwrapParens(target.expression)
+  if (ts.isPropertyAccessExpression(callee) && callee.name.text === 'createServer') {
+    return true
+  }
+  if (ts.isIdentifier(callee) && SERVER_FACTORY_CALL_RE.test(callee.text)) {
+    return true
+  }
+  return false
+}
+
+function isServerLikeReceiver(expr, serverVars = null) {
+  const target = unwrapParens(expr)
+  if (ts.isIdentifier(target)) {
+    return SERVER_CLOSE_RECEIVER_RE.test(target.text) || Boolean(serverVars?.has(target.text))
+  }
+  if (ts.isPropertyAccessExpression(target)) {
+    return SERVER_CLOSE_RECEIVER_RE.test(target.name.text) || Boolean(serverVars?.has(target.name.text))
+  }
+  return false
+}
+
+function isServerCloseCall(callNode, serverVars = null) {
+  if (!ts.isCallExpression(callNode)) return false
+  const callee = unwrapParens(callNode.expression)
+  if (ts.isPropertyAccessExpression(callee) && SERVER_CLOSE_METHODS.has(callee.name.text)) {
+    if (callee.name.text === 'closeAllConnections' || isServerLikeReceiver(callee.expression, serverVars)) {
+      return true
+    }
+  }
+  if (ts.isIdentifier(callee) && /^close(?:Server|Gateway|Edge|Listener)(?:[A-Z]|$)/.test(callee.text)) {
+    return true
+  }
+  return false
+}
+
+function callbackClosesServer(callbackNode, serverVars = null) {
+  let found = false
+  const visit = (node) => {
+    if (found) return
+    if (isServerCloseCall(node, serverVars)) {
+      found = true
+      return
+    }
+    ts.forEachChild(node, visit)
+  }
+  ts.forEachChild(callbackNode, visit)
+  return found
+}
+
+function classifyPrereqCleanup(callbackNode, helperName = null, serverVars = null) {
+  const prefix = helperName ? `辅助函数 ${helperName} 注册的` : ''
+  if (callbackRemovesTempDir(callbackNode)) {
+    return { kind: 'temp-dir', priority: 3, label: `${prefix}临时目录删除`, helperName }
+  }
+  if (callbackRestoresEnvironment(callbackNode)) {
+    return { kind: 'env-restore', priority: 2, label: `${prefix}环境恢复`, helperName }
+  }
+  if (callbackClosesServer(callbackNode, serverVars)) {
+    return { kind: 'server-close', priority: 1, label: `${prefix}服务端关闭`, helperName }
+  }
+  return null
+}
+
+function nodeContainsCallExpression(node) {
+  let found = false
+  const visit = (child) => {
+    if (found) return
+    if (ts.isCallExpression(child)) {
+      found = true
+      return
+    }
+    ts.forEachChild(child, visit)
+  }
+  visit(node)
+  return found
+}
+
+function expressionMatchesCleanupName(node) {
+  let found = false
+  const visit = (child) => {
+    if (found) return
+    if (ts.isIdentifier(child) && CLEANUP_LOOP_NAME_RE.test(child.text)) {
+      found = true
+      return
+    }
+    ts.forEachChild(child, visit)
+  }
+  visit(node)
+  return found
+}
+
+function callbackTearsDownResource(callbackNode, { excludeServerClose = false, serverVars = null } = {}) {
+  let found = false
+  const visit = (node) => {
+    if (found) return
+    if (ts.isCallExpression(node)) {
+      if (isMockTimersResetCall(node)) {
+        return
+      }
+      if (excludeServerClose && isServerCloseCall(node, serverVars)) {
+        return
+      }
+      const callee = unwrapParens(node.expression)
+      if (ts.isPropertyAccessExpression(callee)) {
+        if (RESOURCE_TEARDOWN_METHODS.has(callee.name.text) || RESOURCE_TEARDOWN_HELPER_RE.test(callee.name.text)) {
+          found = true
+          return
+        }
+        if (callee.name.text === 'forEach' && expressionMatchesCleanupName(callee.expression)) {
+          found = true
+          return
+        }
+      }
+      if (ts.isIdentifier(callee) && RESOURCE_TEARDOWN_HELPER_RE.test(callee.text)) {
+        found = true
+        return
+      }
+    } else if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
+      if (expressionMatchesCleanupName(node.expression) && nodeContainsCallExpression(node.statement)) {
+        found = true
+        return
+      }
+    } else if (ts.isForStatement(node)) {
+      if (expressionMatchesCleanupName(node) && nodeContainsCallExpression(node.statement)) {
+        found = true
+        return
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  ts.forEachChild(callbackNode, visit)
+  return found
+}
+
+function findCreateCleanupStackParamIndex(expr, paramIndexByName, shadowed) {
+  let matched = null
+  const visit = (node) => {
+    if (matched !== null || !node) return
+    if (ts.isFunctionLike(node)) return
+    if (ts.isCallExpression(node)) {
+      const callee = unwrapParens(node.expression)
+      if (ts.isIdentifier(callee) && callee.text === 'createCleanupStack' && node.arguments.length >= 1) {
+        const arg = unwrapParens(node.arguments[0])
+        if (arg && ts.isIdentifier(arg) && paramIndexByName.has(arg.text) && !shadowed.has(arg.text)) {
+          matched = paramIndexByName.get(arg.text)
+          return
+        }
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(expr)
+  return matched
+}
+
+function collectServerVar(node, serverVars) {
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+    if (isServerFactoryCall(node.initializer)) {
+      serverVars.add(node.name.text)
+    }
+  } else if (
+    ts.isBinaryExpression(node)
+    && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    && ts.isIdentifier(node.left)
+    && isServerFactoryCall(node.right)
+  ) {
+    serverVars.add(node.left.text)
+  }
+}
+
+function pickHigherPriorityPrereq(a, b) {
+  if (!a) return b ?? null
+  if (!b) return a
+  return b.priority > a.priority ? b : a
+}
+
+function collectLocalAfterCleanupHelpers(sf) {
+  const helpers = new Map()
+  const inspectHelper = (name, fnNode) => {
+    if (!name || !fnNode || !fnNode.body || !fnNode.parameters || fnNode.parameters.length === 0) return
+    const paramIndexByName = new Map()
+    fnNode.parameters.forEach((param, idx) => {
+      if (ts.isIdentifier(param.name)) {
+        paramIndexByName.set(param.name.text, idx)
+      }
+    })
+    if (paramIndexByName.size === 0) return
+
+    const summaryByParam = new Map()
+    const serverVars = new Set()
+    const recordCallback = (paramIndex, cb) => {
+      const current = summaryByParam.get(paramIndex) ?? {
+        paramIndex,
+        prereq: null,
+        tearsDownResource: false,
+        tearsDownNonServerResource: false,
+      }
+      const nextPrereq = classifyPrereqCleanup(cb, name, serverVars)
+      current.prereq = pickHigherPriorityPrereq(current.prereq, nextPrereq)
+      if (callbackTearsDownResource(cb, { serverVars })) {
+        current.tearsDownResource = true
+      }
+      if (callbackTearsDownResource(cb, { excludeServerClose: true, serverVars })) {
+        current.tearsDownNonServerResource = true
+      }
+      summaryByParam.set(paramIndex, current)
+    }
+    const recordTempDir = (paramIndex) => {
+      const current = summaryByParam.get(paramIndex) ?? {
+        paramIndex,
+        prereq: null,
+        tearsDownResource: false,
+        tearsDownNonServerResource: false,
+      }
+      const nextPrereq = { kind: 'temp-dir', priority: 3, label: `辅助函数 ${name} 注册的临时目录删除`, helperName: name }
+      current.prereq = pickHigherPriorityPrereq(current.prereq, nextPrereq)
+      summaryByParam.set(paramIndex, current)
+    }
+
+    const cleanupStackParamByVar = new Map()
+    const visit = (node, shadowed) => {
+      if (node !== fnNode && ts.isFunctionLike(node)) {
+        const nextShadowed = new Set(shadowed)
+        for (const p of node.parameters ?? []) {
+          if (ts.isIdentifier(p.name)) nextShadowed.add(p.name.text)
+        }
+        ts.forEachChild(node, (child) => visit(child, nextShadowed))
+        return
+      }
+      collectServerVar(node, serverVars)
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+        const stackParamIndex = findCreateCleanupStackParamIndex(node.initializer, paramIndexByName, shadowed)
+        if (stackParamIndex !== null) {
+          cleanupStackParamByVar.set(node.name.text, stackParamIndex)
+        }
+      }
+      if (ts.isCallExpression(node)) {
+        const callee = unwrapParens(node.expression)
+        if (ts.isPropertyAccessExpression(callee) && ts.isIdentifier(callee.expression)) {
+          const receiverName = callee.expression.text
+          const methodName = callee.name.text
+          if (
+            methodName === 'after'
+            && node.arguments.length >= 1
+            && paramIndexByName.has(receiverName)
+            && !shadowed.has(receiverName)
+          ) {
+            recordCallback(paramIndexByName.get(receiverName), node.arguments[0])
+          } else if (cleanupStackParamByVar.has(receiverName) && !shadowed.has(receiverName)) {
+            const stackParamIndex = cleanupStackParamByVar.get(receiverName)
+            if (methodName === 'rmTempDir') {
+              recordTempDir(stackParamIndex)
+            } else if (methodName === 'add' && node.arguments.length >= 1) {
+              recordCallback(stackParamIndex, node.arguments[0])
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, (child) => visit(child, shadowed))
+    }
+    visit(fnNode.body, new Set())
+    for (const summary of summaryByParam.values()) {
+      if (summary.prereq || summary.tearsDownResource) {
+        helpers.set(name, summary)
+        break
+      }
+    }
+  }
+
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      inspectHelper(stmt.name.text, stmt)
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.initializer) {
+          const init = unwrapParens(decl.initializer)
+          if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+            inspectHelper(decl.name.text, init)
+          }
+        }
+      }
+    }
+  }
+  return helpers
 }
 
 function statementAlwaysExits(stmt) {
@@ -3000,16 +3343,20 @@ function scanInvertedCleanupAfterCalls(files) {
   for (const { file, text } of files) {
     if (!/\.\s*after\s*\(/.test(text)) continue
     const { sf } = parseTestHygieneSource(file, text)
+    const localHelpers = collectLocalAfterCleanupHelpers(sf)
     const inspectTestCallback = (fnNode) => {
       if (!fnNode.body) return
       const firstParam = fnNode.parameters[0]
       if (!firstParam || !ts.isIdentifier(firstParam.name)) return
       const tName = firstParam.name.text
+      const serverVars = new Set()
       let reported = false
 
-      const scanNode = (node, firstRmCall) => {
-        if (!node || reported) return firstRmCall
-        if (node !== fnNode && ts.isFunctionLike(node)) return firstRmCall
+      const scanNode = (node, firstPrereq) => {
+        if (!node || reported) return firstPrereq
+        if (node !== fnNode && ts.isFunctionLike(node)) return firstPrereq
+
+        collectServerVar(node, serverVars)
 
         if (ts.isCallExpression(node)) {
           const callee = unwrapParens(node.expression)
@@ -3021,69 +3368,97 @@ function scanInvertedCleanupAfterCalls(files) {
             && node.arguments.length >= 1
           ) {
             const cb = node.arguments[0]
-            if (firstRmCall && callbackTearsDownResource(cb)) {
-              const rmLine = lineOf(sf, firstRmCall)
+            if (firstPrereq && callbackTearsDownResource(cb, { excludeServerClose: firstPrereq.kind === 'server-close', serverVars })) {
+              const prereqLine = lineOf(sf, firstPrereq.node)
               const teardownLine = lineOf(sf, node)
               offenders.push(
-                `${file}:${teardownLine} ${tName}.after() 清理顺序倒置：先在第 ${rmLine} 行注册临时目录删除，随后在第 ${teardownLine} 行注册资源释放（.stop()/.close()/.kill() 或本地关闭助手）。`
-                + `node:test 的 t.after() 按先进先出顺序执行，会在资源尚未停止前删除目录并触发 Windows 文件句柄占用失败或并发清理竞态。`
+                `${file}:${teardownLine} ${tName}.after() 清理顺序倒置：先在第 ${prereqLine} 行注册${firstPrereq.label}，随后在第 ${teardownLine} 行注册资源释放（.stop()/.close()/.kill()/.dispose()/.reset()、本地关闭助手或副作用清理循环）。`
+                + `node:test 的 t.after() 按先进先出顺序执行，会在资源尚未停止前销毁目录或环境并触发文件句柄占用或并发清理竞态。`
                 + `请改用 createCleanupStack(t)（cleanup.rmTempDir(...) + cleanup.add(...)）按后进先出顺序清理。`,
               )
               reported = true
-              return firstRmCall
+              return firstPrereq
             }
-            if (!firstRmCall && callbackRemovesTempDir(cb)) {
-              return node
+            const nextPrereq = classifyPrereqCleanup(cb, null, serverVars)
+            if (nextPrereq && (!firstPrereq || nextPrereq.priority > firstPrereq.priority)) {
+              return { node, ...nextPrereq }
             }
-            return firstRmCall
+            return firstPrereq
+          }
+
+          if (ts.isIdentifier(callee) && localHelpers.has(callee.text)) {
+            const helperInfo = localHelpers.get(callee.text)
+            const arg = node.arguments[helperInfo.paramIndex]
+            const unwrappedArg = arg ? unwrapParens(arg) : null
+            if (unwrappedArg && ts.isIdentifier(unwrappedArg) && unwrappedArg.text === tName) {
+              const isSiblingSelfContainedHelper = firstPrereq?.helperName === callee.text && helperInfo.tearsDownNonServerResource
+              const helperTearsDown = firstPrereq?.kind === 'server-close'
+                ? helperInfo.tearsDownNonServerResource
+                : helperInfo.tearsDownResource
+              if (firstPrereq && helperTearsDown && !isSiblingSelfContainedHelper) {
+                const prereqLine = lineOf(sf, firstPrereq.node)
+                const teardownLine = lineOf(sf, node)
+                offenders.push(
+                  `${file}:${teardownLine} ${tName}.after() 清理顺序倒置：先在第 ${prereqLine} 行注册${firstPrereq.label}，随后在第 ${teardownLine} 行经辅助函数 ${callee.text} 注册资源释放。`
+                  + `node:test 的 t.after() 按先进先出顺序执行，会在资源尚未停止前销毁目录、服务端或环境并触发文件句柄占用或并发清理竞态。`
+                  + `请改用 createCleanupStack(t) 并向辅助函数共享同一个清理栈按后进先出顺序清理。`,
+                )
+                reported = true
+                return firstPrereq
+              }
+              if (helperInfo.prereq && (!firstPrereq || helperInfo.prereq.priority > firstPrereq.priority)) {
+                return { node, ...helperInfo.prereq }
+              }
+              return firstPrereq
+            }
           }
         }
 
         if (ts.isIfStatement(node)) {
-          const condRm = scanNode(node.expression, firstRmCall)
-          const thenRm = scanNode(node.thenStatement, condRm)
-          const elseRm = node.elseStatement ? scanNode(node.elseStatement, condRm) : condRm
+          const condPrereq = scanNode(node.expression, firstPrereq)
+          const thenPrereq = scanNode(node.thenStatement, condPrereq)
+          const elsePrereq = node.elseStatement ? scanNode(node.elseStatement, condPrereq) : condPrereq
           const thenReachesAfter = !statementAlwaysExits(node.thenStatement)
           const elseReachesAfter = !node.elseStatement || !statementAlwaysExits(node.elseStatement)
-          if (thenReachesAfter && elseReachesAfter) return thenRm || elseRm
-          if (thenReachesAfter) return thenRm
-          if (elseReachesAfter) return elseRm
-          return firstRmCall
+          if (thenReachesAfter && elseReachesAfter) return pickHigherPriorityPrereq(thenPrereq, elsePrereq)
+          if (thenReachesAfter) return thenPrereq
+          if (elseReachesAfter) return elsePrereq
+          return firstPrereq
         }
 
         if (ts.isConditionalExpression(node)) {
-          const condRm = scanNode(node.condition, firstRmCall)
-          const trueRm = scanNode(node.whenTrue, condRm)
-          const falseRm = scanNode(node.whenFalse, condRm)
-          return trueRm || falseRm
+          const condPrereq = scanNode(node.condition, firstPrereq)
+          const truePrereq = scanNode(node.whenTrue, condPrereq)
+          const falsePrereq = scanNode(node.whenFalse, condPrereq)
+          return pickHigherPriorityPrereq(truePrereq, falsePrereq)
         }
 
         if (ts.isSwitchStatement(node)) {
-          const exprRm = scanNode(node.expression, firstRmCall)
-          let mergedRm = null
-          let fallthroughRm = null
+          const exprPrereq = scanNode(node.expression, firstPrereq)
+          let mergedPrereq = null
+          let fallthroughPrereq = null
           for (const clause of node.caseBlock.clauses) {
-            let clauseRm = fallthroughRm || exprRm
+            let clausePrereq = pickHigherPriorityPrereq(fallthroughPrereq, exprPrereq)
             for (const stmt of clause.statements) {
-              clauseRm = scanNode(stmt, clauseRm)
+              clausePrereq = scanNode(stmt, clausePrereq)
             }
             if (switchClauseFallsThrough(clause)) {
-              fallthroughRm = clauseRm
+              fallthroughPrereq = clausePrereq
             } else {
-              fallthroughRm = null
+              fallthroughPrereq = null
               if (!statementAlwaysExits(clause.statements[clause.statements.length - 1])) {
-                mergedRm = mergedRm || clauseRm
+                mergedPrereq = pickHigherPriorityPrereq(mergedPrereq, clausePrereq)
               }
             }
           }
-          return mergedRm || fallthroughRm || exprRm
+          return pickHigherPriorityPrereq(pickHigherPriorityPrereq(mergedPrereq, fallthroughPrereq), exprPrereq)
         }
 
-        let currentRm = firstRmCall
+        let currentPrereq = firstPrereq
         ts.forEachChild(node, (child) => {
-          currentRm = scanNode(child, currentRm)
+          currentPrereq = scanNode(child, currentPrereq)
         })
-        return currentRm
+        return currentPrereq
       }
 
       scanNode(fnNode.body, null)
@@ -3292,11 +3667,67 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
       file: CLEANUP_ORDER_INVERTED_TEST_FILE,
       text: "test('rmSync in branch before post-branch close', async (t) => {\n  if (flag) {\n    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n  }\n  t.after(() => closeServer(server))\n})\n",
     },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "function makeTempState(t) {\n  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n  return dir\n}\ntest('helper temp dir before dispose', async (t) => {\n  const file = makeTempState(t)\n  t.after(() => client.dispose())\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "function startMockEdgeServer(t) {\n  server.listen(0, () => {\n    t.after(async () => {\n      for (const s of sockets) s.destroy()\n      await new Promise((done) => server.close(done))\n    })\n  })\n}\ntest('helper server close before relay.reset', async (t) => {\n  await startMockEdgeServer(t)\n  t.after(() => relay.reset())\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "function trackTimers(t) {\n  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })\n  t.after(() => t.mock.timers.reset())\n}\ntest('helper mock timers reset before bridge.close', async (t) => {\n  trackTimers(t)\n  t.after(() => bridge.close())\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "test('inline mock timers reset before bridge.close', async (t) => {\n  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })\n  t.after(() => t.mock.timers.reset())\n  t.after(() => bridge.close())\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "test('globalThis restore before cleanups loop', async (t) => {\n  t.after(() => {\n    globalThis.fetch = savedFetch\n    delete globalThis.document\n  })\n  t.after(() => {\n    for (const cleanup of cleanups) cleanup?.()\n  })\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "test('http.request restore before bridge.close', async (t) => {\n  t.after(() => { http.request = originalRequest })\n  t.after(() => bridge.close())\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "test('inline server.close before relay.reset', async (t) => {\n  t.after(() => server.close())\n  t.after(() => relay.reset())\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "function startClient(t) {\n  t.after(() => client.stop())\n}\ntest('inline rmSync before helper teardown', async (t) => {\n  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n  startClient(t)\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "function startBareNode(t) {\n  const cleanup = createCleanupStack(t)\n  cleanup.rmTempDir(dir)\n  cleanup.add(() => engine.stop())\n}\ntest('inline gateway.close before helper cleanup stack', async (t) => {\n  t.after(() => gateway.close())\n  startBareNode(t)\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "function startGatewayHelper(t) {\n  t.after(() => gateway.close())\n}\nfunction startClientHelper(t) {\n  t.after(() => client.stop())\n}\ntest('two helpers server close before client stop', async (t) => {\n  startGatewayHelper(t)\n  startClientHelper(t)\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "test('if/else server-close branch does not shadow temp-dir branch before serverB.close', async (t) => {\n  if (flag) {\n    t.after(() => serverA.close())\n  } else {\n    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n  }\n  t.after(() => serverB.close())\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "test('ternary server-close branch does not shadow temp-dir branch before serverB.close', async (t) => {\n  flag ? t.after(() => serverA.close()) : t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n  t.after(() => serverB.close())\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "test('switch server-close branch does not shadow temp-dir branch before serverB.close', async (t) => {\n  switch (mode) {\n    case 'a':\n      t.after(() => serverA.close())\n      break\n    default:\n      t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n      break\n  }\n  t.after(() => serverB.close())\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "async function bootGateway(t) {\n  const gw = await startGateway()\n  t.after(() => gw.close())\n  return gw\n}\ntest('helper serverVar gw.close before client.stop', async (t) => {\n  await bootGateway(t)\n  t.after(() => client.stop())\n})\n",
+    },
   ])
   assert.equal(
     invertedCleanupSamples.length,
-    6,
-    'expected scanner to catch rmSync/rm before .stop()/.close()/.kill() or local close helpers across linear and post-branch flows: ' + JSON.stringify(invertedCleanupSamples),
+    20,
+    'expected scanner to catch inline/helper temp-dir, server-close, and env-restore inversions before resource/effect teardown: ' + JSON.stringify(invertedCleanupSamples),
   )
   assert.ok(
     invertedCleanupSamples.every((line) => line.includes(CLEANUP_ORDER_INVERTED_TEST_FILE) && line.includes('createCleanupStack(t)')),
@@ -3332,9 +3763,37 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
         file: CLEANUP_ORDER_OK_TEST_FILE,
         text: "test('early return before close', async (t) => {\n  if (onlyDir) {\n    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n    return\n  }\n  t.after(() => server.close())\n})\n",
       },
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "test('close before mock timers reset', async (t) => {\n  t.after(() => bridge.close())\n  t.after(() => t.mock.timers.reset())\n})\n",
+      },
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "test('single combined env restore and teardown', async (t) => {\n  t.after(() => {\n    for (const fn of cleanups) fn?.()\n    globalThis.fetch = savedFetch\n    delete globalThis.document\n  })\n})\n",
+      },
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "function makeTempState(cleanup) {\n  cleanup.rmTempDir(dir)\n  return dir\n}\ntest('helper using cleanup stack', async (t) => {\n  const cleanup = createCleanupStack(t)\n  makeTempState(cleanup)\n  cleanup.add(() => client.dispose())\n})\n",
+      },
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "test('single standalone server.close', async (t) => {\n  t.after(() => server.close())\n})\n",
+      },
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "test('two independent server.close hooks', async (t) => {\n  t.after(() => serverA.close())\n  t.after(() => serverB.close())\n})\n",
+      },
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "function startNode(t, gw) {\n  t.after(() => {\n    node.stop()\n    fs.rmSync(home, { recursive: true, force: true })\n  })\n}\ntest('two sibling node helpers', async (t) => {\n  startNode(t, gw)\n  startNode(t, gw)\n})\n",
+      },
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "async function bootGateway(t) {\n  const gw = await startGateway()\n  t.after(() => gw.close())\n  return gw\n}\ntest('two independent serverVar gateway helpers', async (t) => {\n  await bootGateway(t)\n  await bootGateway(t)\n})\n",
+      },
     ]),
     [],
-    'correct t.after order, createCleanupStack(t), plain-file rmSync, mutually exclusive branches, early-return branches, single combined t.after, and sibling tests must pass',
+    'correct t.after order, createCleanupStack(t), plain-file rmSync, mutually exclusive branches, early-return branches, single combined t.after, cleanup-stack helpers, and sibling tests must pass',
   )
 
   const inputs = testHygieneScanInputs()

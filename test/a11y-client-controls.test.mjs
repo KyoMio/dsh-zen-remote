@@ -11,6 +11,7 @@ import {
   makeJsxRuntime,
   textOf,
 } from './helpers/client-bundle-harness.mjs'
+import { createCleanupStack, patchGlobals } from './helpers/cleanup.cjs'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 
@@ -18,7 +19,7 @@ const FORM_FIELD_EXPAND = { expand: ['FormField'] }
 const collectNodes = (node, predicate) => findAll(node, predicate, FORM_FIELD_EXPAND)
 const textOfNode = (node) => textOf(node, FORM_FIELD_EXPAND)
 
-function createHookHarness(t, entry, opts = {}) {
+function createHookHarness(tOrCleanup, entry, opts = {}) {
   const runtime = createHookRuntime()
   let tree = null
   const ButtonStub = (props) => ({ type: 'ButtonStub', props })
@@ -65,7 +66,11 @@ function createHookHarness(t, entry, opts = {}) {
     resetDirty: () => runtime.resetDirty(),
     dispose: () => runtime.dispose(),
   }
-  t.after(() => api.dispose())
+  if (typeof tOrCleanup?.add === 'function') {
+    tOrCleanup.add(() => api.dispose())
+  } else {
+    tOrCleanup.after(() => api.dispose())
+  }
   return api
 }
 
@@ -747,47 +752,41 @@ test('MobileNavToggle and MobileHeaderUtilities attach no document.body Mutation
 })
 
 test('SettingsSection keeps form-level peer join failures off input aria-invalid and marks only field-level offenders', async (t) => {
-  const savedDocument = globalThis.document
-  const savedFetch = globalThis.fetch
-  t.after(() => {
-    if (savedDocument === undefined) delete globalThis.document
-    else globalThis.document = savedDocument
-    if (savedFetch === undefined) delete globalThis.fetch
-    else globalThis.fetch = savedFetch
-  })
-
+  const cleanup = createCleanupStack(t)
   let joinError = { status: 429, code: 'rate-limited' }
-  globalThis.document = {
-    visibilityState: 'visible',
-    addEventListener() {},
-    removeEventListener() {},
-    body: {},
-  }
-  globalThis.fetch = async (url) => {
-    const target = String(url)
-    if (target.endsWith('/client/peer/join')) {
-      return new Response(JSON.stringify({ ok: false, error: { code: joinError.code } }), { status: joinError.status })
-    }
-    if (target.endsWith('/admin/status')) {
-      return new Response(JSON.stringify({
-        ok: true,
-        gatewayReachable: true,
-        viaGateway: false,
-        gateway: { devices: [] },
-        config: { values: { role: 'peer' }, sources: {} },
-      }), { status: 200 })
-    }
-    if (target.endsWith('/admin/plugin-bridge')) {
-      return new Response(JSON.stringify({ value: { plugins: [] } }), { status: 200 })
-    }
-    if (target.endsWith('/client/peer/status')) {
-      return new Response(JSON.stringify({ configured: false }), { status: 200 })
-    }
-    if (target.endsWith('/client/telemetry-preview')) {
-      return new Response(JSON.stringify({ ok: false }), { status: 403 })
-    }
-    return new Response(JSON.stringify({ ok: true }), { status: 200 })
-  }
+  cleanup.add(patchGlobals({
+    document: {
+      visibilityState: 'visible',
+      addEventListener() {},
+      removeEventListener() {},
+      body: {},
+    },
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/join')) {
+        return new Response(JSON.stringify({ ok: false, error: { code: joinError.code } }), { status: joinError.status })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          gateway: { devices: [] },
+          config: { values: { role: 'peer' }, sources: {} },
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/plugin-bridge')) {
+        return new Response(JSON.stringify({ value: { plugins: [] } }), { status: 200 })
+      }
+      if (target.endsWith('/client/peer/status')) {
+        return new Response(JSON.stringify({ configured: false }), { status: 200 })
+      }
+      if (target.endsWith('/client/telemetry-preview')) {
+        return new Response(JSON.stringify({ ok: false }), { status: 403 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+  }))
 
   const rowValue = { role: 'peer' }
   const form = new ZenRemoteSettingsForm({
@@ -801,7 +800,7 @@ test('SettingsSection keeps form-level peer join failures off input aria-invalid
     unshare: async () => ({ ok: true }),
     unshareAll: async () => ({ ok: true }),
   }
-  const h = createHookHarness(t, './client/settings/SettingsSection.js', {
+  const h = createHookHarness(cleanup, './client/settings/SettingsSection.js', {
     render: (mod) => {
       const rootEl = mod.SettingsSection({
         t: (k) => k,

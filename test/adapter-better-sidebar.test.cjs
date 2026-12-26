@@ -22,6 +22,7 @@ const os = require('node:os')
 const http = require('node:http')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 const {
   waitFor,
   startFakeHost: createFakeHost,
@@ -1784,8 +1785,9 @@ test('0.36.0 generation: digest is whitelisted, gated share routes stay active, 
 })
 
 test('0.36.0: git.publish header budget covers the 30s upstream git command — 20s and 29s answers still return 200 under a virtual clock', async (t) => {
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
 
   const adaptersMod = await importLib('adapters/index.js')
   const relayMod = await importLib('relay-client.js')
@@ -1825,7 +1827,7 @@ test('0.36.0: git.publish header budget covers the 30s upstream git command — 
       })
     },
   })
-  t.after(() => client.stop())
+  cleanup.add(() => client.stop())
   await client.connect()
   assert.equal(client.state, 'online')
 
@@ -1956,8 +1958,9 @@ test('git.suggest-message, git.push and git.pull forward a 60s header timeout wh
 })
 
 test('git.suggest-message, git.push and git.pull header budgets cover 30s upstream operations — 20s and 29s answers still return 200 under a virtual clock', async (t) => {
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
 
   const adaptersMod = await importLib('adapters/index.js')
   const relayMod = await importLib('relay-client.js')
@@ -1989,7 +1992,7 @@ test('git.suggest-message, git.push and git.pull header budgets cover 30s upstre
       })
     },
   })
-  t.after(() => client.stop())
+  cleanup.add(() => client.stop())
   await client.connect()
   assert.equal(client.state, 'online')
 

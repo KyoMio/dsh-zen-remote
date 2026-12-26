@@ -2419,8 +2419,9 @@ test('D23-3: index relayCtx pluginLoopback resolves token via webserver/entry-ur
     res.writeHead(401)
     res.end('unauthorized')
   })
+  const cleanup = createCleanupStack(t)
   const dshBase = await listen(dshServer)
-  t.after(() => { dshServer.closeAllConnections(); return close(dshServer) })
+  cleanup.add(() => { dshServer.closeAllConnections(); return close(dshServer) })
   const dshPort = Number(new URL(dshBase).port)
 
   const webRoutes = []
@@ -2462,7 +2463,7 @@ test('D23-3: index relayCtx pluginLoopback resolves token via webserver/entry-ur
       }
     },
   }
-  t.after(() => { while (disposers.length > 0) disposers.pop()() })
+  cleanup.add(() => { while (disposers.length > 0) disposers.pop()() })
 
   index.apply(ctx, { role: 'peer', autoShareNewSessions: true, pluginBridgeConsent: { 'entry-url-panel': true } })
   const onCreated = listeners.find((l) => l.event === 'agent/created')?.listener
@@ -2478,7 +2479,7 @@ test('D23-3: index relayCtx pluginLoopback resolves token via webserver/entry-ur
 
   const relaySrv = http.createServer((req, res) => { void relayEntry.handler(req, res) })
   const relayBase = await listen(relaySrv)
-  t.after(() => { relaySrv.closeAllConnections(); return close(relaySrv) })
+  cleanup.add(() => { relaySrv.closeAllConnections(); return close(relaySrv) })
 
   const hsRes = await fetch(`${relayBase}/_dsh/zen-remote/relay/v1/handshake`, {
     method: 'POST',

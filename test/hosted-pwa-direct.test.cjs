@@ -2630,8 +2630,9 @@ test('HostedDirectBridge isolates remote candidate errors per candidate and reco
 
 test('HostedDirectBridge telemetry guards: gathering-phase failures emit once, clean DC close and late capacity callbacks emit nothing, constructor failure is normalized', async (t) => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
   const telemetry = []
   const harness = createMockNdcHarness()
   const BasePeerConnection = harness.ndc.PeerConnection
@@ -2649,7 +2650,7 @@ test('HostedDirectBridge telemetry guards: gathering-phase failures emit once, c
     loadNdc: async () => harness.ndc,
     onTelemetryError: (ev) => telemetry.push(ev.errorCode),
   })
-  t.after(() => bridge.close())
+  cleanup.add(() => bridge.close())
 
   const runSignal = async (input) => {
     const pending = bridge.handleSignal(input)
@@ -2715,7 +2716,7 @@ test('HostedDirectBridge telemetry guards: gathering-phase failures emit once, c
       loadNdc: async () => capHarness.ndc,
       onTelemetryError: (ev) => capTelemetry.push(ev.errorCode),
     })
-    t.after(() => capBridge.close())
+    cleanup.add(() => capBridge.close())
     const firstPending = capBridge.handleSignal({ deviceId: 'dev-holder', offerSdp: 'v=0' })
     await flushMicrotasks()
     t.mock.timers.tick(50)
@@ -2759,7 +2760,7 @@ test('HostedDirectBridge telemetry guards: gathering-phase failures emit once, c
       }),
       onTelemetryError: (ev) => throwTelemetry.push(ev.errorCode),
     })
-    t.after(() => throwBridge.close())
+    cleanup.add(() => throwBridge.close())
     const resE = await throwBridge.handleSignal({ deviceId: 'dev-ctor', offerSdp: 'v=0' })
     assert.deepEqual(resE, { ok: false, reason: 'pc-init-failed' })
     assert.equal(throwBridge.stats().signalFailures['pc-init-failed'], 1)
@@ -3449,8 +3450,9 @@ test('HostedDirectBridge.handleSignal: adaptive ICE gathering finishes fast on c
 
 test('HostedDirectBridge.handleSignal: post-complete drain wins over an already-expired candidate budget', async (t) => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
   const flushMicrotasks = async () => {
     for (let i = 0; i < 6; i += 1) await Promise.resolve()
   }
@@ -3460,7 +3462,7 @@ test('HostedDirectBridge.handleSignal: post-complete drain wins over an already-
   {
     const { peers, module } = createMockNdcModule()
     const bridge = new HostedDirectBridge({ getTargetPort: () => 3080, loadNdc: async () => module })
-    t.after(() => bridge.close())
+    cleanup.add(() => bridge.close())
     let resolved = null
     const p = bridge.handleSignal({ deviceId: 'dev-settle-before-answer', offerSdp: 'v=0' }).then((r) => { resolved = r; return r })
     await flushMicrotasks()
@@ -3497,7 +3499,7 @@ test('HostedDirectBridge.handleSignal: post-complete drain wins over an already-
   {
     const { peers, module } = createMockNdcModule()
     const bridge = new HostedDirectBridge({ getTargetPort: () => 3080, loadNdc: async () => module })
-    t.after(() => bridge.close())
+    cleanup.add(() => bridge.close())
     let resolved = null
     const p = bridge.handleSignal({ deviceId: 'dev-max-before-answer', offerSdp: 'v=0' }).then((r) => { resolved = r; return r })
     await flushMicrotasks()
@@ -4298,8 +4300,9 @@ test('direct-client.js: resets restartAttempt backoff to 0 and reconnects immedi
 
 test('HostedDirectBridge: debounces post-complete candidates up to the 150 ms cap', async (t) => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
 
   const flushMicrotasks = async () => {
     for (let i = 0; i < 6; i += 1) await Promise.resolve()
@@ -4340,7 +4343,7 @@ test('HostedDirectBridge: debounces post-complete candidates up to the 150 ms ca
       gatherTimeoutMs: 500,
       loadNdc: async () => fake.module,
     })
-    t.after(() => bridge.close())
+    cleanup.add(() => bridge.close())
 
     let resolved = null
     const pending = bridge.handleSignal({ deviceId: 'win-staggered', offerSdp: 'v=0' }).then((res) => {
@@ -4394,7 +4397,7 @@ test('HostedDirectBridge: debounces post-complete candidates up to the 150 ms ca
       gatherTimeoutMs: 500,
       loadNdc: async () => fake.module,
     })
-    t.after(() => bridge.close())
+    cleanup.add(() => bridge.close())
 
     let resolved = null
     const pending = bridge.handleSignal({ deviceId: 'win-trickle', offerSdp: 'v=0' }).then((res) => {
@@ -4436,7 +4439,7 @@ test('HostedDirectBridge: debounces post-complete candidates up to the 150 ms ca
       gatherTimeoutMs: 500,
       loadNdc: async () => fake.module,
     })
-    t.after(() => bridge.close())
+    cleanup.add(() => bridge.close())
 
     let resolved = null
     const pending = bridge.handleSignal({ deviceId: 'win-zero', offerSdp: 'v=0' }).then((res) => {
@@ -4460,9 +4463,9 @@ test('HostedDirectBridge: debounces post-complete candidates up to the 150 ms ca
   }
 })
 
-function trackDirectMockTimers(t) {
+function trackDirectMockTimers(t, cleanup) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
   const mockSetTimeout = globalThis.setTimeout
   const mockClearTimeout = globalThis.clearTimeout
   const active = new Set()
@@ -4514,14 +4517,15 @@ const flushDirectMicrotasks = async () => {
 
 test('HostedDirectBridge: complete drain clears gatherTimeoutMs so debounced candidates survive past 500 ms', async (t) => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
-  const activeTimers = trackDirectMockTimers(t)
+  const cleanup = createCleanupStack(t)
+  const activeTimers = trackDirectMockTimers(t, cleanup)
   const fake = createDirectTestNdc()
   const bridge = new HostedDirectBridge({
     getTargetPort: () => 3080,
     gatherTimeoutMs: 500,
     loadNdc: async () => fake.module,
   })
-  t.after(() => bridge.close())
+  cleanup.add(() => bridge.close())
 
   let resolved = null
   const pending = bridge.handleSignal({ deviceId: 'dev-drain', offerSdp: 'v=0' }).then((res) => {
@@ -4579,7 +4583,8 @@ test('HostedDirectBridge: complete drain clears gatherTimeoutMs so debounced can
 
 test('HostedDirectBridge: session close during debounce or signal error clears timers and never returns ok', async (t) => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
-  const activeTimers = trackDirectMockTimers(t)
+  const cleanup = createCleanupStack(t)
+  const activeTimers = trackDirectMockTimers(t, cleanup)
 
   const expectClosed = async (bridge, pending, getResolved, reason) => {
     await flushDirectMicrotasks()
@@ -4599,7 +4604,7 @@ test('HostedDirectBridge: session close during debounce or signal error clears t
       gatherTimeoutMs: 500,
       loadNdc: async () => fake.module,
     })
-    t.after(() => bridge.close())
+    cleanup.add(() => bridge.close())
     let resolved = null
     const pending = bridge.handleSignal({ deviceId: 'dev-close', offerSdp: 'v=0' }).then((res) => {
       resolved = res
@@ -4632,7 +4637,7 @@ test('HostedDirectBridge: session close during debounce or signal error clears t
     gatherTimeoutMs: 500,
     loadNdc: async () => fake.module,
   })
-  t.after(() => bridge.close())
+  cleanup.add(() => bridge.close())
   let resolved = null
   const pending = bridge.handleSignal({ deviceId: 'dev-remote-fail', offerSdp: 'v=0' }).then((res) => {
     resolved = res
@@ -4981,7 +4986,8 @@ test('HostedDirectBridge: dc.onError ignores stale DataChannel callbacks from cl
 
 test('HostedDirectBridge: evicting a session mid-gather cancels gather timers and resolves handleSignal as session-closed', async (t) => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
-  const activeTimers = trackDirectMockTimers(t)
+  const cleanup = createCleanupStack(t)
+  const activeTimers = trackDirectMockTimers(t, cleanup)
   const fake = createDirectTestNdc()
   const bridge = new HostedDirectBridge({
     getTargetPort: () => 3080,
@@ -4990,7 +4996,7 @@ test('HostedDirectBridge: evicting a session mid-gather cancels gather timers an
     idleTimeoutMs: 5000,
     loadNdc: async () => fake.module,
   })
-  t.after(() => bridge.close())
+  cleanup.add(() => bridge.close())
 
   let resolvedA = null
   const pendingA = bridge.handleSignal({ deviceId: 'dev-evict', offerSdp: 'v=0' }).then((res) => {
@@ -5419,8 +5425,9 @@ test('HostedDirectBridge: a failed offer at full cap does not evict the healthy 
 test('HostedDirectBridge: session close destroys paused upstream HTTP responses and ended requests', async (t) => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
   const { EventEmitter } = require('node:events')
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
   const harness = createMockNdcHarness()
   const originalRequest = http.request
   let resPaused = 0
@@ -5450,7 +5457,7 @@ test('HostedDirectBridge: session close destroys paused upstream HTTP responses 
     destroy() { reqDestroyed += 1 }
   }
   http.request = (_options, onResponse) => new FakeUpstreamReq(onResponse)
-  t.after(() => { http.request = originalRequest })
+  cleanup.add(() => { http.request = originalRequest })
   const bridge = new HostedDirectBridge({
     getTargetPort: () => 3080,
     gatherTimeoutMs: 150,
@@ -5458,7 +5465,7 @@ test('HostedDirectBridge: session close destroys paused upstream HTTP responses 
     idleTimeoutMs: 5000,
     loadNdc: async () => harness.ndc,
   })
-  t.after(() => bridge.close())
+  cleanup.add(() => bridge.close())
 
   await signalAndDrain(bridge, { deviceId: 'dev-upstream', offerSdp: 'v=0' }, t)
   const pc = harness.peers[0]
@@ -5613,8 +5620,9 @@ test('HostedDirectBridge: replacing the DataChannel discards queued outbound fra
 test('HostedDirectBridge: outQueue backpressure pauses upstream at >= 64 frames and resumes at <= 16 frames', async (t) => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
   const { EventEmitter } = require('node:events')
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
   const harness = createMockNdcHarness()
   const originalRequest = http.request
   let resPaused = 0
@@ -5643,7 +5651,7 @@ test('HostedDirectBridge: outQueue backpressure pauses upstream at >= 64 frames 
     destroy() {}
   }
   http.request = (_options, onResponse) => new FakeUpstreamReq(onResponse)
-  t.after(() => { http.request = originalRequest })
+  cleanup.add(() => { http.request = originalRequest })
 
   const bridge = new HostedDirectBridge({
     getTargetPort: () => 3080,
@@ -5652,7 +5660,7 @@ test('HostedDirectBridge: outQueue backpressure pauses upstream at >= 64 frames 
     idleTimeoutMs: 5000,
     loadNdc: async () => harness.ndc,
   })
-  t.after(() => bridge.close())
+  cleanup.add(() => bridge.close())
 
   await signalAndDrain(bridge, { deviceId: 'dev-watermarks', offerSdp: 'v=0' }, t)
   const pc = harness.peers[0]
@@ -5704,8 +5712,9 @@ test('HostedDirectBridge: outQueue backpressure pauses upstream at >= 64 frames 
 
 test('HostedDirectBridge: outQueue prefix compaction preserves strict FIFO order across repeated partial drains', async (t) => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
   const harness = createMockNdcHarness()
   const bridge = new HostedDirectBridge({
     getTargetPort: () => 3080,
@@ -5714,7 +5723,7 @@ test('HostedDirectBridge: outQueue prefix compaction preserves strict FIFO order
     idleTimeoutMs: 5000,
     loadNdc: async () => harness.ndc,
   })
-  t.after(() => bridge.close())
+  cleanup.add(() => bridge.close())
 
   await signalAndDrain(bridge, { deviceId: 'dev-compact', offerSdp: 'v=0' }, t)
   const pc = harness.peers[0]
@@ -5764,8 +5773,9 @@ test('HostedDirectBridge: outQueue prefix compaction preserves strict FIFO order
 
 test('HostedDirectBridge: outQueue 4096 hard cap tracks logical queued count after partial drains and logs exact count', async (t) => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
   const harness = createMockNdcHarness()
   const logs = []
   const bridge = new HostedDirectBridge({
@@ -5776,7 +5786,7 @@ test('HostedDirectBridge: outQueue 4096 hard cap tracks logical queued count aft
     onLog: (line) => logs.push(line),
     loadNdc: async () => harness.ndc,
   })
-  t.after(() => bridge.close())
+  cleanup.add(() => bridge.close())
 
   await signalAndDrain(bridge, { deviceId: 'dev-cap', offerSdp: 'v=0' }, t)
   const pc = harness.peers[0]
@@ -5821,8 +5831,9 @@ test('HostedDirectBridge: outQueue 4096 hard cap tracks logical queued count aft
 
 test('HostedDirectBridge: replacing DataChannel after partial drain resets outQueueHead to zero', async (t) => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
   const harness = createMockNdcHarness()
   const bridge = new HostedDirectBridge({
     getTargetPort: () => 3080,
@@ -5831,7 +5842,7 @@ test('HostedDirectBridge: replacing DataChannel after partial drain resets outQu
     idleTimeoutMs: 5000,
     loadNdc: async () => harness.ndc,
   })
-  t.after(() => bridge.close())
+  cleanup.add(() => bridge.close())
 
   await signalAndDrain(bridge, { deviceId: 'dev-reset-head', offerSdp: 'v=0' }, t)
   const pc = harness.peers[0]
@@ -6916,8 +6927,9 @@ test('direct-client.js diagnostics: retains local and remote candidate type dist
 
 test('HostedDirectBridge observability: handshake/disconnect timeouts and onIceStateChange', async (t) => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
   const logs = []
   const telemetry = []
   const harness = createMockNdcHarness()
@@ -6932,7 +6944,7 @@ test('HostedDirectBridge observability: handshake/disconnect timeouts and onIceS
     onLog: (m) => logs.push(m),
     onTelemetryError: (ev) => telemetry.push(ev.errorCode),
   })
-  t.after(() => bridge.close())
+  cleanup.add(() => bridge.close())
 
   // 1. Handshake timeout increments handshakeTimeouts, logs, and emits one webrtc_ice_timeout.
   const res1 = await signalAndDrain(bridge, { deviceId: 'dev-obs-1', offerSdp: 'v=0' }, t)
@@ -6981,8 +6993,9 @@ test('HostedDirectBridge observability: handshake/disconnect timeouts and onIceS
 
 test('HostedDirectBridge telemetry dedup: onIceStateChange(failed) before answer-timeout emits one terminal event while keeping counters', async (t) => {
   const { HostedDirectBridge } = await import(DIRECT_URL)
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
   const telemetry = []
   const harness = createMockNdcHarness()
   const BasePeerConnection = harness.ndc.PeerConnection
@@ -7005,7 +7018,7 @@ test('HostedDirectBridge telemetry dedup: onIceStateChange(failed) before answer
     loadNdc: async () => harness.ndc,
     onTelemetryError: (ev) => telemetry.push(ev.errorCode),
   })
-  t.after(() => bridge.close())
+  cleanup.add(() => bridge.close())
 
   // 1. ICE fails before any answer is produced, then gather times out -> answer-timeout.
   //    Per-stage counters both increment, but only the first terminal telemetry event fires.
@@ -7100,8 +7113,9 @@ test('HostedDirectBridge.handleSignal: TURN-aware ICE gathering preserves late r
     DEFAULT_ICE_GATHER_MAX_MS,
   } = await import(DIRECT_URL)
 
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
 
   const turnIce = [
     { urls: 'stun:stun.example.test:3478' },
@@ -7116,7 +7130,7 @@ test('HostedDirectBridge.handleSignal: TURN-aware ICE gathering preserves late r
       getIceServers: () => [{ urls: 'stun:stun.example.test:3478' }],
       loadNdc: async () => module,
     })
-    t.after(() => bridge.close())
+    cleanup.add(() => bridge.close())
     let resolved = null
     const p = bridge.handleSignal({ deviceId: 'dev-stun-only', offerSdp: 'v=0' }).then((r) => { resolved = r; return r })
     await flushMicrotasks()
@@ -7144,7 +7158,7 @@ test('HostedDirectBridge.handleSignal: TURN-aware ICE gathering preserves late r
       getIceServers: () => turnIce,
       loadNdc: async () => module,
     })
-    t.after(() => bridge.close())
+    cleanup.add(() => bridge.close())
     let resolved = null
     const p = bridge.handleSignal({ deviceId: 'dev-turn-late-relay', offerSdp: 'v=0' }).then((r) => { resolved = r; return r })
     await flushMicrotasks()
@@ -7182,7 +7196,7 @@ test('HostedDirectBridge.handleSignal: TURN-aware ICE gathering preserves late r
       loadNdc: async () => module,
       onLog: (msg) => logs.push(msg),
     })
-    t.after(() => bridge.close())
+    cleanup.add(() => bridge.close())
     let resolved = null
     const p = bridge.handleSignal({ deviceId: 'dev-turn-unreachable', offerSdp: 'v=0' }).then((r) => { resolved = r; return r })
     await flushMicrotasks()
@@ -7220,7 +7234,7 @@ test('HostedDirectBridge.handleSignal: TURN-aware ICE gathering preserves late r
       loadNdc: async () => module,
       onLog: (msg) => logs.push(msg),
     })
-    t.after(() => bridge.close())
+    cleanup.add(() => bridge.close())
     let resolved = null
     const p = bridge.handleSignal({ deviceId: 'dev-turn-tcp-only', offerSdp: 'v=0' }).then((r) => { resolved = r; return r })
     await flushMicrotasks()
@@ -7280,7 +7294,7 @@ test('HostedDirectBridge.handleSignal: TURN-aware ICE gathering preserves late r
       loadNdc: async () => module,
       onLog: (msg) => logs.push(msg),
     })
-    t.after(() => bridge.close())
+    cleanup.add(() => bridge.close())
     const p = bridge.handleSignal({ deviceId: 'dev-turn-dual', offerSdp: 'v=0' })
     await flushMicrotasks()
     assert.deepEqual(peers[0].config.iceServers, [

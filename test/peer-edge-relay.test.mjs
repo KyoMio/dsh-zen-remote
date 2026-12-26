@@ -14,6 +14,7 @@ import { PeerMux } from '../lib/peer/mux.js'
 import { egressTagForEndpoint, egressTagForIp } from '../lib/peer/punch.js'
 import { encodeFrameHeader, PEER_FRAME_MAGIC, PEER_FRAME_VERSION, PeerFrameType } from '../lib/peer/wire.js'
 import { waitFor } from './helpers/wait.cjs'
+import { createCleanupStack } from './helpers/cleanup.cjs'
 
 function encodeWsText(text) {
   const payload = Buffer.from(text, 'utf8')
@@ -128,8 +129,9 @@ test('probeEdgePing uses direct HTTP and measures keep-alive second sample', asy
 })
 
 test('single ping miss does not bypass hysteresis while receiver WS is open, and dial failure clears candidate', async (t) => {
+  const cleanup = createCleanupStack(t)
   const identity = testIdentity()
-  const edge2Origin = await startMockRelayEdgeServer(t, { generation: 2 })
+  const edge2Origin = await startMockRelayEdgeServer(cleanup, { generation: 2 })
   const edge2Port = Number(new URL(edge2Origin).port)
   let edge2UpgradeRequests = 0
   const origHttpRequest = http.request
@@ -268,7 +270,7 @@ test('single ping miss does not bypass hysteresis while receiver WS is open, and
   }
 })
 
-function startMockRelayEdgeServer(t, options = {}) {
+function startMockRelayEdgeServer(cleanup, options = {}) {
   const sockets = new Set()
   let connections = 0
   const server = http.createServer((req, res) => {
@@ -326,7 +328,7 @@ function startMockRelayEdgeServer(t, options = {}) {
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address()
-      t.after(async () => {
+      cleanup.add(async () => {
         for (const s of sockets) s.destroy()
         await new Promise((done) => server.close(done))
       })
@@ -336,8 +338,9 @@ function startMockRelayEdgeServer(t, options = {}) {
 }
 
 test('manual preferredRelayId switches immediately, stays pinned over faster edges, and null restores auto', async (t) => {
-  const fastOrigin = await startMockRelayEdgeServer(t, { generation: 1 })
-  const slowOrigin = await startMockRelayEdgeServer(t, { generation: 2 })
+  const cleanup = createCleanupStack(t)
+  const fastOrigin = await startMockRelayEdgeServer(cleanup, { generation: 1 })
+  const slowOrigin = await startMockRelayEdgeServer(cleanup, { generation: 2 })
   const rtts = new Map([[fastOrigin, 10], [slowOrigin, 80]])
   const routeEvents = []
   const relay = new PeerEdgeRelay({
@@ -352,7 +355,7 @@ test('manual preferredRelayId switches immediately, stays pinned over faster edg
     routeChanged() {},
     receiveRouteChanged(edge) { if (edge !== null) routeEvents.push(edge.origin) },
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   const catalog = {
     type: 'relay-catalog',
     relays: [
@@ -395,10 +398,9 @@ test('manual preferredRelayId switches immediately, stays pinned over faster edg
 })
 
 test('pinned preferredRelayId retries on short interval and reclaims route after transient fallback', async (t) => {
-  let relay
-  t.after(() => relay?.reset())
-  const pinnedOrigin = await startMockRelayEdgeServer(t, { generation: 11 })
-  const backupOrigin = await startMockRelayEdgeServer(t, { generation: 12 })
+  const cleanup = createCleanupStack(t)
+  const pinnedOrigin = await startMockRelayEdgeServer(cleanup, { generation: 11 })
+  const backupOrigin = await startMockRelayEdgeServer(cleanup, { generation: 12 })
 
   const scheduled = []
   const origSetTimeout = globalThis.setTimeout
@@ -417,7 +419,7 @@ test('pinned preferredRelayId retries on short interval and reclaims route after
     ],
     residences: [],
   }
-  relay = new PeerEdgeRelay({
+  const relay = new PeerEdgeRelay({
     identity: testIdentity(),
     probeImpl: async (origin) => (origin === pinnedOrigin ? 140 : 60),
     control(message) {
@@ -433,6 +435,7 @@ test('pinned preferredRelayId retries on short interval and reclaims route after
     routeChanged() {},
     receiveRouteChanged() {},
   })
+  cleanup.add(() => relay.reset())
 
   relay.setPreferredRelay('pinned')
   relay.handle(catalog)
@@ -463,13 +466,12 @@ test('pinned preferredRelayId retries on short interval and reclaims route after
 })
 
 test('short-lived preferred receive sockets yield to a stable backup without changing the preference', async (t) => {
-  let relay
-  t.after(() => relay?.reset())
+  const cleanup = createCleanupStack(t)
   let now = 1000
   t.mock.method(Date, 'now', () => now)
   let socket
-  const pinned = await startMockRelayEdgeServer(t, { onConnection: (s) => { socket = s } })
-  const backup = await startMockRelayEdgeServer(t)
+  const pinned = await startMockRelayEdgeServer(cleanup, { onConnection: (s) => { socket = s } })
+  const backup = await startMockRelayEdgeServer(cleanup)
   const catalog = {
     type: 'relay-catalog',
     relays: [{ relayId: 'pinned', origin: pinned }, { relayId: 'backup', origin: backup }],
@@ -477,7 +479,7 @@ test('short-lived preferred receive sockets yield to a stable backup without cha
   }
   let reachable = true
   const events = []
-  relay = new PeerEdgeRelay({
+  const relay = new PeerEdgeRelay({
     identity: testIdentity(),
     probeImpl: async (origin) => origin === pinned ? (reachable ? 45 : null) : 140,
     control(message) {
@@ -488,6 +490,7 @@ test('short-lived preferred receive sockets yield to a stable backup without cha
     routeChanged() {},
     receiveRouteChanged(edge) { events.push(edge?.origin ?? null) },
   })
+  cleanup.add(() => relay.reset())
   async function waitForRoutes(count) {
     for (let i = 0; i < 60 && events.length < count; i++) await new Promise((resolve) => setTimeout(resolve, 10))
     assert.equal(events.length, count)
@@ -753,10 +756,11 @@ test('PeerArqSession telemetry reports rolling-window loss rate and retransmits'
 })
 
 test('closed-loop ARQ loss ejects fake-fast sj-1, converges to tw-1, and ignores periodic HTTP probes and 3s hiccups', async (t) => {
+  const cleanup = createCleanupStack(t)
   let now = 1_000_000
   t.mock.method(Date, 'now', () => now)
-  const sjOrigin = await startMockRelayEdgeServer(t, { generation: 1 })
-  const twOrigin = await startMockRelayEdgeServer(t, { generation: 2 })
+  const sjOrigin = await startMockRelayEdgeServer(cleanup, { generation: 1 })
+  const twOrigin = await startMockRelayEdgeServer(cleanup, { generation: 2 })
   const samples = new Map([
     [sjOrigin, { rttMs: 18, p50Ms: 18, rttvarMs: 0, lossRate: 0, scoreMs: 18, egressTag: 'aaaaaaaaaaaa', relayId: 'sj-1' }],
     [twOrigin, { rttMs: 62, p50Ms: 62, rttvarMs: 0, lossRate: 0, scoreMs: 62, egressTag: 'bbbbbbbbbbbb', relayId: 'tw-1' }],
@@ -773,7 +777,7 @@ test('closed-loop ARQ loss ejects fake-fast sj-1, converges to tw-1, and ignores
     routeChanged() {},
     receiveRouteChanged(edge) { routeEvents.push(edge?.origin ?? null) },
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   const catalog = {
     type: 'relay-catalog',
     relays: [
@@ -831,6 +835,7 @@ test('closed-loop ARQ loss ejects fake-fast sj-1, converges to tw-1, and ignores
 })
 
 test('vantage mismatch flags edges whose egress tag diverges from the STUN mapped address hash', async (t) => {
+  const cleanup = createCleanupStack(t)
   const directTag = egressTagForIp('203.0.113.5')
   const proxyTag = egressTagForIp('198.51.100.7')
   assert.notEqual(directTag, proxyTag)
@@ -838,8 +843,8 @@ test('vantage mismatch flags edges whose egress tag diverges from the STUN mappe
   assert.equal(egressTagForEndpoint('2001:db8:abcd::1:4567'), egressTagForIp('2001:db8:abcd::1'))
   assert.equal(egressTagForEndpoint('not-an-ip:1234'), null)
   assert.equal(egressTagForEndpoint(null), null)
-  const proxyOrigin = await startMockRelayEdgeServer(t, { generation: 1 })
-  const directOrigin = await startMockRelayEdgeServer(t, { generation: 2 })
+  const proxyOrigin = await startMockRelayEdgeServer(cleanup, { generation: 1 })
+  const directOrigin = await startMockRelayEdgeServer(cleanup, { generation: 2 })
   const samples = new Map([
     [proxyOrigin, { rttMs: 30, p50Ms: 30, rttvarMs: 0, lossRate: 0, scoreMs: 30, egressTag: proxyTag, relayId: 'proxy' }],
     [directOrigin, { rttMs: 50, p50Ms: 50, rttvarMs: 0, lossRate: 0, scoreMs: 50, egressTag: directTag, relayId: 'direct' }],
@@ -857,7 +862,7 @@ test('vantage mismatch flags edges whose egress tag diverges from the STUN mappe
       routeChanged() {},
       receiveRouteChanged() {},
     })
-    t.after(() => relay.reset())
+    cleanup.add(() => relay.reset())
     return relay
   }
   const catalog = {
@@ -896,8 +901,9 @@ test('vantage mismatch flags edges whose egress tag diverges from the STUN mappe
 })
 
 test('Happy Eyeballs races the top two candidates when the primary blackholes', async (t) => {
-  const blackhole = await startMockRelayEdgeServer(t, { blackhole: true })
-  const fast = await startMockRelayEdgeServer(t, { generation: 2 })
+  const cleanup = createCleanupStack(t)
+  const blackhole = await startMockRelayEdgeServer(cleanup, { blackhole: true })
+  const fast = await startMockRelayEdgeServer(cleanup, { generation: 2 })
   const samples = new Map([
     [blackhole, { rttMs: 10, p50Ms: 10, rttvarMs: 0, lossRate: 0, scoreMs: 10, egressTag: null, relayId: 'blackhole' }],
     [fast, { rttMs: 60, p50Ms: 60, rttvarMs: 0, lossRate: 0, scoreMs: 60, egressTag: null, relayId: 'fast' }],
@@ -913,7 +919,7 @@ test('Happy Eyeballs races the top two candidates when the primary blackholes', 
     routeChanged() {},
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   const startedAt = performance.now()
   relay.handle({
     type: 'relay-catalog',
@@ -930,13 +936,14 @@ test('Happy Eyeballs races the top two candidates when the primary blackholes', 
 })
 
 test('Happy Eyeballs closes the losing websocket when a slow primary connects after the secondary wins', async (t) => {
+  const cleanup = createCleanupStack(t)
   let primaryClosed = false
-  const primary = await startMockRelayEdgeServer(t, {
+  const primary = await startMockRelayEdgeServer(cleanup, {
     generation: 1,
     upgradeDelayMs: 220,
     onConnection: (socket) => { socket.on('close', () => { primaryClosed = true }) },
   })
-  const secondary = await startMockRelayEdgeServer(t, { generation: 2 })
+  const secondary = await startMockRelayEdgeServer(cleanup, { generation: 2 })
   const samples = new Map([
     [primary, { rttMs: 10, p50Ms: 10, rttvarMs: 0, lossRate: 0, scoreMs: 10, egressTag: null, relayId: 'primary' }],
     [secondary, { rttMs: 60, p50Ms: 60, rttvarMs: 0, lossRate: 0, scoreMs: 60, egressTag: null, relayId: 'secondary' }],
@@ -952,7 +959,7 @@ test('Happy Eyeballs closes the losing websocket when a slow primary connects af
     routeChanged() {},
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   relay.handle({
     type: 'relay-catalog',
     relays: [
@@ -968,10 +975,10 @@ test('Happy Eyeballs closes the losing websocket when a slow primary connects af
   assert.equal(relay.relayId, 'secondary')
 })
 
-async function loadRealRelayAuthority(t) {
+async function loadRealRelayAuthority(cleanup) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-relay-authority-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  cleanup.rmTempDir(dir)
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ type: 'module' }))
   for (const name of ['peer-crypto', 'relay-ticket', 'relay-authority']) {
     const source = fs.readFileSync(path.join(root, 'gateway-server', 'src', 'peer-hub', `${name}.ts`), 'utf8')
@@ -1031,7 +1038,7 @@ function parseClientWsTextFrames(buf) {
   return { frames, pings, binaryFrames, rest: buf.subarray(pos) }
 }
 
-function startAuthorityEdgeServer(t, options) {
+function startAuthorityEdgeServer(cleanup, options) {
   const sockets = new Set()
   const server = http.createServer((req, res) => {
     if (req.url === '/edge/v1/ping') {
@@ -1106,7 +1113,7 @@ function startAuthorityEdgeServer(t, options) {
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
       const { port } = server.address()
-      t.after(async () => {
+      cleanup.add(async () => {
         for (const socket of sockets) socket.destroy()
         await new Promise((done) => server.close(done))
       })
@@ -1116,7 +1123,8 @@ function startAuthorityEdgeServer(t, options) {
 }
 
 test('M12: Happy Eyeballs authorizes only the first challenge winner and never adopts a losing candidate', async (t) => {
-  const { RelayAuthority, RelayTicketSigner } = await loadRealRelayAuthority(t)
+  const cleanup = createCleanupStack(t)
+  const { RelayAuthority, RelayTicketSigner } = await loadRealRelayAuthority(cleanup)
   const identity = testIdentity()
   const networkId = '1122334455667788'
   const signer = new RelayTicketSigner(generateKeyPairSync('ed25519').privateKey)
@@ -1139,11 +1147,7 @@ test('M12: Happy Eyeballs authorizes only the first challenge winner and never a
   const edgeBConnected = new Promise((resolve) => { releaseEdgeA = resolve })
   let releaseEdgeB = () => {}
   const edgeBHold = new Promise((resolve) => { releaseEdgeB = resolve })
-  t.after(() => {
-    releaseEdgeA()
-    releaseEdgeB()
-  })
-  const originA = await startAuthorityEdgeServer(t, {
+  const originA = await startAuthorityEdgeServer(cleanup, {
     relayId: 'edge-a',
     authority,
     adoptCalls,
@@ -1152,7 +1156,7 @@ test('M12: Happy Eyeballs authorizes only the first challenge winner and never a
   })
   let loserConnections = 0
   let loserClosed = 0
-  const originB = await startAuthorityEdgeServer(t, {
+  const originB = await startAuthorityEdgeServer(cleanup, {
     relayId: 'edge-b',
     authority,
     adoptCalls,
@@ -1166,6 +1170,10 @@ test('M12: Happy Eyeballs authorizes only the first challenge winner and never a
         releaseEdgeB()
       })
     },
+  })
+  cleanup.add(() => {
+    releaseEdgeA()
+    releaseEdgeB()
   })
   const tickets = []
   const relay = new PeerEdgeRelay({
@@ -1182,7 +1190,7 @@ test('M12: Happy Eyeballs authorizes only the first challenge winner and never a
     routeChanged() {},
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   relay.handle({
     type: 'relay-catalog',
     relays: [
@@ -1209,7 +1217,8 @@ test('M12: Happy Eyeballs authorizes only the first challenge winner and never a
 })
 
 test('M12: winner ticket failure closes that socket and falls back to the next candidate with a higher generation', async (t) => {
-  const { RelayAuthority, RelayTicketSigner } = await loadRealRelayAuthority(t)
+  const cleanup = createCleanupStack(t)
+  const { RelayAuthority, RelayTicketSigner } = await loadRealRelayAuthority(cleanup)
   const identity = testIdentity()
   const networkId = '2233445566778899'
   const signer = new RelayTicketSigner(generateKeyPairSync('ed25519').privateKey)
@@ -1228,10 +1237,10 @@ test('M12: winner ticket failure closes that socket and falls back to the next c
   assert.ok(admission)
   authority.heartbeat('edge-a', true, [])
   authority.heartbeat('edge-b', false, [])
-  const originA = await startAuthorityEdgeServer(t, {
+  const originA = await startAuthorityEdgeServer(cleanup, {
     relayId: 'edge-a', authority, adoptCalls, authFrames,
   })
-  const originB = await startAuthorityEdgeServer(t, {
+  const originB = await startAuthorityEdgeServer(cleanup, {
     relayId: 'edge-b', authority, adoptCalls, authFrames,
   })
   const relay = new PeerEdgeRelay({
@@ -1247,7 +1256,7 @@ test('M12: winner ticket failure closes that socket and falls back to the next c
     routeChanged() {},
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   relay.handle({
     type: 'relay-catalog',
     relays: [
@@ -1264,8 +1273,9 @@ test('M12: winner ticket failure closes that socket and falls back to the next c
 })
 
 test('M13: reset cancels in-flight receive dials before any ticket request or auth', async (t) => {
+  const cleanup = createCleanupStack(t)
   let connected = false
-  const origin = await startMockRelayEdgeServer(t, {
+  const origin = await startMockRelayEdgeServer(cleanup, {
     upgradeDelayMs: 150,
     onConnection: () => { connected = true },
   })
@@ -1280,7 +1290,7 @@ test('M13: reset cancels in-flight receive dials before any ticket request or au
     routeChanged() {},
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   relay.handle({ type: 'relay-catalog', relays: [{ relayId: 'edge-a', origin }], residences: [] })
   for (let i = 0; i < 50 && !connected; i += 1) await sleep(5)
   assert.equal(connected, true)
@@ -1291,8 +1301,9 @@ test('M13: reset cancels in-flight receive dials before any ticket request or au
 })
 
 test('M13: reset during ticket wait drops the late ticket and never sends auth', async (t) => {
+  const cleanup = createCleanupStack(t)
   const authFrames = []
-  const origin = await startMockRelayEdgeServer(t, {
+  const origin = await startMockRelayEdgeServer(cleanup, {
     onConnection: (socket) => {
       socket.on('data', (chunk) => {
         const parsed = parseClientWsTextFrames(chunk)
@@ -1316,7 +1327,7 @@ test('M13: reset during ticket wait drops the late ticket and never sends auth',
     routeChanged() {},
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   relay.handle({ type: 'relay-catalog', relays: [{ relayId: 'edge-a', origin }], residences: [] })
   for (let i = 0; i < 80 && pendingTickets.length === 0; i += 1) await sleep(5)
   assert.equal(pendingTickets.length, 1)
@@ -1510,9 +1521,10 @@ test('M14: other-edge and central WS ARQ loss are excluded from the current rece
 })
 
 test('M14: 40s gap and zero-traffic samples reset the sustained loss timer without ejecting', async (t) => {
+  const cleanup = createCleanupStack(t)
   let now = 2_000_000
   t.mock.method(Date, 'now', () => now)
-  const origin = await startMockRelayEdgeServer(t, { generation: 1 })
+  const origin = await startMockRelayEdgeServer(cleanup, { generation: 1 })
   const relay = new PeerEdgeRelay({
     identity: testIdentity(),
     probeImpl: async () => 10,
@@ -1523,7 +1535,7 @@ test('M14: 40s gap and zero-traffic samples reset the sustained loss timer witho
     routeChanged() {},
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   relay.handle({ type: 'relay-catalog', relays: [{ relayId: 'edge-a', origin }], residences: [] })
   for (let i = 0; i < 100 && relay.relayId !== 'edge-a'; i += 1) await sleep(10)
   assert.equal(relay.relayId, 'edge-a')
@@ -1545,12 +1557,13 @@ test('M14: 40s gap and zero-traffic samples reset the sustained loss timer witho
 })
 
 test('M14: healthy current receiver is never re-dialed when force-switching to a faster edge', async (t) => {
+  const cleanup = createCleanupStack(t)
   let currentConnections = 0
-  const currentOrigin = await startMockRelayEdgeServer(t, {
+  const currentOrigin = await startMockRelayEdgeServer(cleanup, {
     generation: 1,
     onConnection: () => { currentConnections += 1 },
   })
-  const fasterOrigin = await startMockRelayEdgeServer(t, { generation: 2 })
+  const fasterOrigin = await startMockRelayEdgeServer(cleanup, { generation: 2 })
   const relay = new PeerEdgeRelay({
     identity: testIdentity(),
     happyEyeballsDelayMs: 20,
@@ -1562,7 +1575,7 @@ test('M14: healthy current receiver is never re-dialed when force-switching to a
     routeChanged() {},
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   const catalog = {
     type: 'relay-catalog',
     relays: [
@@ -1583,6 +1596,7 @@ test('M14: healthy current receiver is never re-dialed when force-switching to a
 })
 
 test('M15: edge relay rejects a mismatched X-ZR-Relay-Id and accepts legacy edges without the header', async (t) => {
+  const cleanup = createCleanupStack(t)
   let header = 'other-edge'
   const server = http.createServer((req, res) => {
     if (req.url !== '/edge/v1/ping') {
@@ -1595,7 +1609,7 @@ test('M15: edge relay rejects a mismatched X-ZR-Relay-Id and accepts legacy edge
     }).end()
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => server.close(resolve)))
+  cleanup.add(() => new Promise((resolve) => server.close(resolve)))
   const origin = `http://127.0.0.1:${server.address().port}`
   assert.equal(await probeEdgeSample(origin, { expectedRelayId: 'edge-a' }), null)
   const rejectedResult = await probeEdgeSampleResult(origin, { expectedRelayId: 'edge-a' })
@@ -1615,7 +1629,7 @@ test('M15: edge relay rejects a mismatched X-ZR-Relay-Id and accepts legacy edge
   assert.equal(matchedResult.identityRejected, false)
   assert.equal(matchedResult.sample?.identityVerified, true)
 
-  const mockOrigin = await startMockRelayEdgeServer(t, { generation: 3 })
+  const mockOrigin = await startMockRelayEdgeServer(cleanup, { generation: 3 })
   const tickets = []
   const relay = new PeerEdgeRelay({
     identity: testIdentity(),
@@ -1632,7 +1646,7 @@ test('M15: edge relay rejects a mismatched X-ZR-Relay-Id and accepts legacy edge
     routeChanged() {},
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   relay.handle({ type: 'relay-catalog', relays: [{ relayId: 'edge-a', origin: mockOrigin }], residences: [] })
   await sleep(40)
   assert.equal(relay.relayId, null)
@@ -1700,7 +1714,8 @@ test('M15: probe burst has an absolute deadline and honors AbortSignal on a hang
 })
 
 test('M15: one hanging edge does not block dialing the fast edge and is aborted at round deadline', async (t) => {
-  const fastOrigin = await startMockRelayEdgeServer(t, { generation: 2 })
+  const cleanup = createCleanupStack(t)
+  const fastOrigin = await startMockRelayEdgeServer(cleanup, { generation: 2 })
   const slowOrigin = 'https://slow.example.test'
   let slowSignal = null
   const relay = new PeerEdgeRelay({
@@ -1721,7 +1736,7 @@ test('M15: one hanging edge does not block dialing the fast edge and is aborted 
     routeChanged() {},
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   const started = performance.now()
   relay.handle({
     type: 'relay-catalog',
@@ -1766,13 +1781,14 @@ test('M15: reset aborts an in-flight probe round', async (t) => {
 })
 
 test('M14: real PeerMux + PeerEdgeRelay line identity drives ejection and isolates route generations', async (t) => {
+  const cleanup = createCleanupStack(t)
   let now = 5_000_000
   t.mock.method(Date, 'now', () => now)
-  const edgeAOrigin = await startMockRelayEdgeServer(t, {
+  const edgeAOrigin = await startMockRelayEdgeServer(cleanup, {
     generation: 1,
     purposeForConnection: (index) => (index === 1 ? 'receive' : 'send'),
   })
-  const edgeBOrigin = await startMockRelayEdgeServer(t, { generation: 2 })
+  const edgeBOrigin = await startMockRelayEdgeServer(cleanup, { generation: 2 })
   const relay = new PeerEdgeRelay({
     identity: testIdentity(),
     happyEyeballsDelayMs: 20,
@@ -1786,7 +1802,7 @@ test('M14: real PeerMux + PeerEdgeRelay line identity drives ejection and isolat
     routeChanged: (nodeId) => { reporter?.routeChanged(nodeId) },
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   let reporter = null
   const a = generatePeerIdentity()
   const b = generatePeerIdentity()
@@ -1854,7 +1870,7 @@ test('M14: real PeerMux + PeerEdgeRelay line identity drives ejection and isolat
     relayHandler: () => async (_req, res) => { res.end('via relay') },
     relaySecret: () => 'test',
   })
-  t.after(() => { A.close(); B.close() })
+  cleanup.add(() => { A.close(); B.close() })
   A.ensureSession(b.nodeId, b.publicKeyHex, 'B')
   B.ensureSession(a.nodeId, a.publicKeyHex, 'A')
   A.setPeerTransportProfile(b.nodeId, { rtoMs: 20, rtoMaxMs: 100, stallSuspectMs: 60_000 })
@@ -1925,8 +1941,9 @@ test('M14: real PeerMux + PeerEdgeRelay line identity drives ejection and isolat
 })
 
 test('M15: identity-rejected preferredRelayId is never ticketed or dialed and recovers when identity matches', async (t) => {
-  const pinnedOrigin = await startMockRelayEdgeServer(t, { generation: 1 })
-  const backupOrigin = await startMockRelayEdgeServer(t, { generation: 2 })
+  const cleanup = createCleanupStack(t)
+  const pinnedOrigin = await startMockRelayEdgeServer(cleanup, { generation: 1 })
+  const backupOrigin = await startMockRelayEdgeServer(cleanup, { generation: 2 })
   let pinnedRelayId = 'wrong-edge'
   const tickets = []
   const relay = new PeerEdgeRelay({
@@ -1950,7 +1967,7 @@ test('M15: identity-rejected preferredRelayId is never ticketed or dialed and re
     routeChanged() {},
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   relay.setPreferredRelay('pinned')
   relay.handle({
     type: 'relay-catalog',
@@ -1981,7 +1998,7 @@ test('M15: identity-rejected preferredRelayId is never ticketed or dialed and re
     routeChanged() {},
     receiveRouteChanged() {},
   })
-  t.after(() => onlyRelay.reset())
+  cleanup.add(() => onlyRelay.reset())
   onlyRelay.setPreferredRelay('pinned')
   onlyRelay.handle({ type: 'relay-catalog', relays: [{ relayId: 'pinned', origin: pinnedOrigin }], residences: [] })
   await sleep(60)
@@ -1997,8 +2014,9 @@ test('M15: identity-rejected preferredRelayId is never ticketed or dialed and re
 })
 
 test('M15: identity-rejected edge on a send route requests no send ticket and does not block fallback', async (t) => {
+  const cleanup = createCleanupStack(t)
   let connections = 0
-  const origin = await startMockRelayEdgeServer(t, {
+  const origin = await startMockRelayEdgeServer(cleanup, {
     generation: 1,
     onConnection: () => { connections += 1 },
     purposeForConnection: (index) => (index === 1 ? 'receive' : 'send'),
@@ -2020,7 +2038,7 @@ test('M15: identity-rejected edge on a send route requests no send ticket and do
     routeChanged() {},
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   const catalog = {
     type: 'relay-catalog',
     relays: [{ relayId: 'edge-a', origin }],
@@ -2063,7 +2081,8 @@ test('M15: identity-rejected edge on a send route requests no send ticket and do
 })
 
 test('M15: identity-rejected preferredRelayId stays isolated through a failed probe round and recovers on matching identity', async (t) => {
-  const pinnedOrigin = await startMockRelayEdgeServer(t, { generation: 1 })
+  const cleanup = createCleanupStack(t)
+  const pinnedOrigin = await startMockRelayEdgeServer(cleanup, { generation: 1 })
   let mode = 'mismatch'
   let probeCalls = 0
   const tickets = []
@@ -2090,7 +2109,7 @@ test('M15: identity-rejected preferredRelayId stays isolated through a failed pr
     routeChanged() {},
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   relay.setPreferredRelay('pinned')
   const catalog = {
     type: 'relay-catalog',
@@ -2123,9 +2142,10 @@ test('M15: identity-rejected preferredRelayId stays isolated through a failed pr
 })
 
 test('M15: a legacy 204 probe without X-ZR-Relay-Id cannot clear a persisted identity rejection', async (t) => {
+  const cleanup = createCleanupStack(t)
   let pingHeaders = { 'x-zr-relay-id': 'wrong-edge', 'x-zr-egress-tag': 'aaaaaaaaaaaa' }
   let connections = 0
-  const origin = await startMockRelayEdgeServer(t, {
+  const origin = await startMockRelayEdgeServer(cleanup, {
     generation: 1,
     pingHeaders: () => pingHeaders,
     purposeForConnection: (index) => (index === 1 ? 'receive' : 'send'),
@@ -2145,7 +2165,7 @@ test('M15: a legacy 204 probe without X-ZR-Relay-Id cannot clear a persisted ide
     routeChanged() {},
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   const catalog = {
     type: 'relay-catalog',
     relays: [{ relayId: 'edge-a', origin }],
@@ -2202,9 +2222,10 @@ test('M15: a legacy 204 probe without X-ZR-Relay-Id cannot clear a persisted ide
 })
 
 test('M15: send dial discards a late relay ticket once the relay is identity-rejected', async (t) => {
+  const cleanup = createCleanupStack(t)
   let connections = 0
   let authFrames = 0
-  const origin = await startMockRelayEdgeServer(t, {
+  const origin = await startMockRelayEdgeServer(cleanup, {
     generation: 1,
     onConnection(socket) {
       connections += 1
@@ -2244,7 +2265,7 @@ test('M15: send dial discards a late relay ticket once the relay is identity-rej
     routeChanged() {},
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   const catalog = {
     type: 'relay-catalog',
     relays: [{ relayId: 'edge-a', origin }],
@@ -2293,12 +2314,13 @@ test('M15: send dial discards a late relay ticket once the relay is identity-rej
 })
 
 test('M15: relay-miss on an established sender pauses the route, refreshes and stops old-route sends', async (t) => {
+  const cleanup = createCleanupStack(t)
   const identity = testIdentity()
   let sendSocket = null
   let sendBuffer = Buffer.alloc(0)
   const sendTextFrames = []
   let sendBinaryFrames = 0
-  const origin = await startMockRelayEdgeServer(t, {
+  const origin = await startMockRelayEdgeServer(cleanup, {
     generation: 1,
     purposeForConnection: (index) => (index === 1 ? 'receive' : 'send'),
     onConnection(socket, index) {
@@ -2330,7 +2352,7 @@ test('M15: relay-miss on an established sender pauses the route, refreshes and s
     routeChanged: (nodeId) => { routeEvents.push(nodeId) },
     receiveRouteChanged() {},
   })
-  t.after(() => relay.reset())
+  cleanup.add(() => relay.reset())
   const catalog = {
     type: 'relay-catalog',
     relays: [{ relayId: 'edge-a', origin }],
