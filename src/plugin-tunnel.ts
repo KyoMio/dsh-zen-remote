@@ -1,6 +1,5 @@
 import { connect as netConnect } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
-import { randomBytes } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Socket } from 'node:net'
 import { pluginBridgeError, responseJson } from './http.js'
@@ -171,36 +170,7 @@ export function parseRfc6455FramesFromQueue(queue: ChunkedByteQueue): { frames: 
   })
 }
 
-/** Encode one RFC 6455 frame. `mask: true` produces the CLIENT side's
- * masked form (4 fresh random bytes, payload XORed) — the bytes the sub-
- * client forwards must look like the browser's own. `false` is the server
- * side's plain form (frames toward the browser). `fin` (default true) is
- * the frame's FIN bit — a fragmented frame keeps its fragmentation shape
- * when the gate re-frames it. */
-export function encodeRfc6455Frame(opcode: number, payload: Buffer, mask: boolean, fin = true): Buffer {
-  const firstByte = (fin ? 0x80 : 0x00) | (opcode & 0x0f)
-  const maskBit = mask ? 0x80 : 0
-  const length = payload.length
-  let head: Buffer
-  if (length < 126) {
-    head = Buffer.from([firstByte, maskBit | length])
-  } else if (length < 65536) {
-    head = Buffer.alloc(4)
-    head[0] = firstByte
-    head[1] = maskBit | 126
-    head.writeUInt16BE(length, 2)
-  } else {
-    head = Buffer.alloc(10)
-    head[0] = firstByte
-    head[1] = maskBit | 127
-    head.writeBigUInt64BE(BigInt(length), 2)
-  }
-  if (!mask) return Buffer.concat([head, payload])
-  const maskKey = randomBytes(4)
-  const masked = Buffer.from(payload)
-  for (let i = 0; i < masked.length; i += 1) masked[i] ^= maskKey[i % 4]
-  return Buffer.concat([head, maskKey, masked])
-}
+export { encodeRfc6455Frame } from './rfc6455-frame-parser.js'
 
 function frameShareVerdict(route: NormalizedBridgeRoute, frame: Rfc6455Frame, isAccessible: (sessionId: string) => boolean): { ok: true } | { ok: false; status: number; code: string } {
   if (!frame.fin || frame.opcode === 0x0) return { ok: false, status: 400, code: 'bad-request' }

@@ -194,3 +194,92 @@ test('readNextRfc6455Frame & parseRfc6455FramesFromQueue: coalesced multi-frame 
   assert.deepEqual(batch.frames.map((f) => f.opcode), [0x1, 0x8, 0x1])
   assert.equal(q2.length, 0)
 })
+
+test('encodeRfc6455Frame: boundary lengths, fin/mask combinations, and round-trip with readNextRfc6455Frame', async () => {
+  const { ChunkedByteQueue } = await import(queueModUrl)
+  const { encodeRfc6455Frame, readNextRfc6455Frame } = await import(parserModUrl)
+
+  const lengths = [0, 1, 3, 4, 5, 125, 126, 127, 65535, 65536, 70000]
+  for (const len of lengths) {
+    const payload = Buffer.allocUnsafe(len)
+    for (let i = 0; i < len; i += 1) payload[i] = (i * 31 + 17) & 0xff
+    const payloadSnapshot = Buffer.from(payload)
+
+    for (const mask of [false, true]) {
+      for (const fin of [true, false]) {
+        const opcode = len % 2 === 0 ? 0x2 : 0x1
+        const wire = encodeRfc6455Frame(opcode, payload, mask, fin)
+
+        // Source payload must never be mutated
+        assert.deepEqual(payload, payloadSnapshot, `len=${len} mask=${mask} fin=${fin}: payload mutated`)
+
+        // Verify wire header framing
+        const expectedHdrLen = len < 126 ? 2 : len < 65536 ? 4 : 10
+        assert.equal(wire.length, expectedHdrLen + (mask ? 4 : 0) + len, `len=${len} mask=${mask} fin=${fin}: wire length`)
+        assert.equal(wire[0], (fin ? 0x80 : 0x00) | opcode, `len=${len} mask=${mask} fin=${fin}: byte 0`)
+        assert.equal((wire[1] & 0x80) !== 0, mask, `len=${len} mask=${mask} fin=${fin}: mask bit`)
+
+        // Round-trip through readNextRfc6455Frame
+        const q = new ChunkedByteQueue()
+        q.push(wire)
+        const parsed = readNextRfc6455Frame(q, { maxPayloadBytes: 1024 * 1024, includeRaw: true })
+        assert.equal(parsed.status, 'frame', `len=${len} mask=${mask} fin=${fin}: parsed status`)
+        assert.equal(q.length, 0)
+        assert.equal(parsed.frame.opcode, opcode)
+        assert.equal(parsed.frame.fin, fin)
+        assert.deepEqual(parsed.frame.payload, payloadSnapshot)
+        assert.deepEqual(parsed.frame.raw, wire)
+      }
+    }
+  }
+})
+
+test('encodeRfc6455Frame: masks high dirty opcode bits, supports Uint8Array offset views, and refills 4096-byte mask pool', async () => {
+  const { ChunkedByteQueue } = await import(queueModUrl)
+  const { encodeRfc6455Frame, readNextRfc6455Frame } = await import(parserModUrl)
+  const pluginTunnelModUrl = pathToFileURL(path.join(__dirname, '..', 'lib', 'plugin-tunnel.js')).href
+  const pluginTunnel = await import(pluginTunnelModUrl)
+
+  // plugin-tunnel re-exports the shared encoder directly
+  assert.equal(pluginTunnel.encodeRfc6455Frame, encodeRfc6455Frame)
+
+  // Dirty high bits in opcode (e.g. 0xf1) must be masked to low 4 bits (0x01)
+  const dirtyMasked = encodeRfc6455Frame(0xf1, Buffer.from('abc'), true, true)
+  assert.equal(dirtyMasked[0], 0x81)
+  const dirtyUnmaskedNoFin = encodeRfc6455Frame(0xfa, Buffer.from('xyz'), false, false)
+  assert.equal(dirtyUnmaskedNoFin[0], 0x0a)
+
+  // Plain Uint8Array subview with non-zero byteOffset (masked & unmasked, non-mutating)
+  const backing = new Uint8Array(64)
+  for (let i = 0; i < backing.length; i += 1) backing[i] = (i * 7 + 3) & 0xff
+  const backingSnapshot = new Uint8Array(backing)
+  const view = new Uint8Array(backing.buffer, 7, 19)
+  const expected = Buffer.from(view)
+
+  for (const mask of [false, true]) {
+    const wire = encodeRfc6455Frame(0x2, view, mask)
+    assert.deepEqual(backing, backingSnapshot, `mask=${mask}: Uint8Array backing mutated`)
+    const q = new ChunkedByteQueue()
+    q.push(wire)
+    const parsed = readNextRfc6455Frame(q, { maxPayloadBytes: 1024 })
+    assert.equal(parsed.status, 'frame')
+    assert.equal(parsed.frame.opcode, 0x2)
+    assert.equal(parsed.frame.fin, true)
+    assert.deepEqual(parsed.frame.payload, expected)
+  }
+
+  // Mask pool wrap-around across the 4096-byte boundary (> 1024 masked frames)
+  const sample = Buffer.from('pool-boundary-check-12345')
+  const seenMasks = new Set()
+  const q = new ChunkedByteQueue()
+  for (let i = 0; i < 1100; i += 1) {
+    const wire = encodeRfc6455Frame(0x1, sample, true)
+    seenMasks.add(wire.subarray(2, 6).toString('hex'))
+    q.push(wire)
+    const parsed = readNextRfc6455Frame(q, { maxPayloadBytes: 1024 })
+    assert.equal(parsed.status, 'frame', `pool frame ${i}`)
+    assert.deepEqual(parsed.frame.payload, sample, `pool frame ${i} payload mismatch`)
+  }
+  assert.equal(q.length, 0)
+  assert.ok(seenMasks.size > 1024, `expected > 1024 unique masks across 4096-byte pool refill, got ${seenMasks.size}`)
+})

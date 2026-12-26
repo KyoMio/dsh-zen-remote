@@ -890,6 +890,367 @@ describe('Cross-Package Self-Hosted PWA Tunnel E2E (gateway-server <-> PeerEngin
     }
   });
 
+  test('WebRTC direct pure srflx upgrade via real gateway UdpStunService and Road B fallback on DataChannel close', { timeout: 25_000 }, async (t) => {
+    const ndc = await import('node-datachannel');
+    const cleanup = createCleanupStack(t);
+    const tmpRoot = makeTmpDir('zr-cross-pwa-webrtc-srflx-');
+    cleanup.rmTempDir(tmpRoot);
+    const gwDataDir = path.join(tmpRoot, 'gw-data');
+    const pluginHome = path.join(tmpRoot, 'plugin-home');
+    fs.mkdirSync(gwDataDir, { recursive: true });
+    fs.mkdirSync(pluginHome, { recursive: true });
+
+    const stripHostCandidatesFromSdp = (sdp) => {
+      const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
+      return sdp
+        .split(/\r?\n/)
+        .filter((line) => !/^a=candidate:/i.test(line) || /\btyp\s+srflx\b/i.test(line))
+        .join(eol);
+    };
+    const countSrflxCandidatesInSdp = (sdp) =>
+      sdp.split(/\r?\n/).filter((line) => /^a=candidate:/i.test(line) && /\btyp\s+srflx\b/i.test(line)).length;
+    const filterSrflxCandidates = (candidates) =>
+      candidates.filter((c) => typeof c?.candidate === 'string' && /\btyp\s+srflx\b/i.test(c.candidate));
+    const extractSrflxEndpoints = (sdp, candidates) => {
+      const endpoints = new Set();
+      const lines = [
+        ...sdp.split(/\r?\n/).filter((line) => /^a=candidate:/i.test(line)),
+        ...candidates.map((c) => c?.candidate ?? ''),
+      ];
+      for (const line of lines) {
+        const match = /\bUDP\s+\d+\s+(\S+)\s+(\d+)\s+typ\s+srflx\b/i.exec(line);
+        if (match) endpoints.add(`${match[1]}:${match[2]}`);
+      }
+      return endpoints;
+    };
+
+    const hostedSecret = crypto.randomBytes(24).toString('hex');
+    const relaySecret = crypto.randomBytes(24).toString('hex');
+
+    let manager = null;
+    let directBridge = null;
+    let forwardedCandidates;
+    const upstreamServer = http.createServer((req, res) => {
+      if (req.url === '/_dsh/zen-remote/hosted/direct-signal' && req.method === 'POST') {
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          if (req.headers['x-zen-remote-hosted-secret'] !== hostedSecret) {
+            res.writeHead(403, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, reason: 'forbidden' }));
+            return;
+          }
+          let body = {};
+          try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch {}
+          forwardedCandidates = body.candidates;
+          Promise.resolve(directBridge.handleSignal({
+            deviceId: typeof body.deviceId === 'string' ? body.deviceId : 'web',
+            offerSdp: typeof body.offerSdp === 'string' ? body.offerSdp : '',
+            offerType: typeof body.offerType === 'string' ? body.offerType : 'offer',
+            candidates: Array.isArray(body.candidates) ? body.candidates : [],
+            stunServers: Array.isArray(body.stunServers) ? body.stunServers : [],
+          }))
+            .then((out) => {
+              res.writeHead(out.ok ? 200 : 503, { 'content-type': 'application/json' });
+              res.end(JSON.stringify(out));
+            })
+            .catch(() => {
+              res.writeHead(500, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ ok: false, reason: 'signal-error' }));
+            });
+        });
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        url: req.url,
+        via: req.headers['x-zen-remote-via'] ?? null,
+      }));
+    });
+    upstreamServer.listen(0, '127.0.0.1');
+    await once(upstreamServer, 'listening');
+    const upstreamPort = upstreamServer.address().port;
+    cleanup.add(() => {
+      upstreamServer.closeAllConnections?.();
+      return new Promise((resolve) => upstreamServer.close(() => resolve()));
+    });
+
+    const gw = await startGateway({
+      port: 0,
+      udpAltPort: 0,
+      dataDir: gwDataDir,
+      certDir: path.join(gwDataDir, 'certs'),
+      adminUser: ADMIN_EMAIL,
+      adminPassword: ADMIN_PASSWORD,
+      allowSignup: false,
+      maxNetworksPerUser: 5,
+      defaultMaxPeers: 8,
+      relayRateKbps: 10240,
+      publicUrl: 'https://zr.local',
+      publicStunHost: '127.0.0.1',
+    });
+    cleanup.add(() => gw.close());
+
+    const expectedStunUrl = `stun:127.0.0.1:${gw.udpPorts.primaryPort}`;
+    directBridge = new HostedDirectBridge({
+      getTargetPort: () => upstreamPort,
+      getStunServers: () => manager?.assignment?.stunServers ?? [],
+      gatherTimeoutMs: 2500,
+    });
+    assert.equal(await directBridge.isAvailable(), true);
+    cleanup.add(() => directBridge.close());
+
+    const lanChild = startManagedLanGate(null, {
+      DSH_HOME: pluginHome,
+      LAN_GATE_TARGET_PORT: String(upstreamPort),
+      LAN_GATE_RELAY_SECRET: relaySecret,
+      LAN_GATE_HOSTED_SECRET: hostedSecret,
+      LAN_GATE_HOSTED_AUTO_APPROVE_SAME_ACCOUNT: 'true',
+    });
+    cleanup.add(() => lanChild.stop());
+
+    let peerEngine = null;
+    let splice = null;
+    let clientPc = null;
+    let dc = null;
+    const relayPool = createRelayPool({
+      stateFile: path.join(pluginHome, 'zen-remote-state.json'),
+      skipPersistedServers: true,
+    });
+
+    try {
+      const runtimePath = path.join(pluginHome, 'lan-gate-runtime.json');
+      const { port: lanPort, hostedPort: hostedLoopPort } = await waitForLanGateRuntime(
+        lanChild,
+        runtimePath,
+        { requireHostedPort: true, label: 'both gateway listeners' },
+      );
+
+      const login = await httpRequest(gw.base, 'POST', '/api/v1/auth/login', {
+        body: { email: ADMIN_EMAIL, password: ADMIN_PASSWORD },
+      });
+      assert.equal(login.status, 200);
+      const adminCookie = login.setCookies[0].split(';', 1)[0];
+
+      const netRes = await httpRequest(gw.base, 'POST', '/api/v1/networks', {
+        cookie: adminCookie,
+        body: { name: 'WebRTC srflx E2E Net', admissionMode: 'both', maxPeers: 8 },
+      });
+      assert.equal(netRes.status, 200);
+      const rotRes = await httpRequest(gw.base, 'POST', `/api/v1/networks/${netRes.json.data.id}/rotate-key`, {
+        cookie: adminCookie,
+        body: { inviteMaxUses: 8, inviteTtlHours: 1 },
+      });
+      const network = rotRes.json.data;
+      const identity = ensurePeerIdentity(path.join(pluginHome, 'zen-remote-state.json'));
+      const routeId = deriveHostedRouteId(network.id, identity.nodeId);
+
+      let guidance = null;
+      splice = new HostedSpliceClient({
+        getHostedPort: () => hostedLoopPort,
+        getHostedSecret: () => hostedSecret,
+        sendFrame: (buf) => peerEngine.sendHostedFrame(buf),
+      });
+      peerEngine = createPeerEngine({
+        stateFile: path.join(pluginHome, 'zen-remote-state.json'),
+        identity,
+        relayPool,
+        relayHandler: () => undefined,
+        relaySecret: () => relaySecret,
+        serverName: () => 'WebRTC-srflx-E2E-Desktop',
+        onHostedFrame: (buf) => splice.handleFrame(buf),
+        onHostedGuidance: (g) => { guidance = g; },
+        onHostedUpdated: () => { void manager.syncNow(); },
+      });
+      manager = new HostedPwaManager({
+        dshHome: pluginHome,
+        identity,
+        getContext: () => peerEngine.hostedContext(),
+        getLocalGatewayPort: () => lanPort,
+        getHostedSecret: () => hostedSecret,
+        allowedModes: ['gateway-tls'],
+        onGuidance: (g) => { guidance = g; },
+      });
+
+      const joinRes = await peerEngine.joinNetwork(`zr-net+insecure://127.0.0.1:${gw.port}/${network.id}#${network.joinKey}`);
+      assert.equal(joinRes.ok, true);
+      await waitFor(() => peerEngine.status().gatewayState === 'authorized', 5000);
+
+      const patchRes = await httpRequest(gw.base, 'PATCH', '/api/v1/admin/settings', {
+        cookie: adminCookie,
+        body: { pwaTunnelEnabled: true, pwaBaseDomain: 'zr.local', pwaAllowUserSubdomain: true },
+      });
+      assert.equal(patchRes.status, 200);
+      await waitFor(() => guidance?.status === 'ready', 5000);
+
+      const autoHost = `d-${routeId}.zr.local`;
+      const ticketRes = await httpRequest(`http://127.0.0.1:${lanPort}`, 'POST', '/lan-gate/hosted/preapproved-ticket', {
+        body: { name: 'WebRTC srflx Phone' },
+        sendOrigin: false,
+      });
+      assert.equal(ticketRes.status, 200);
+      const redeemPath = new URL(ticketRes.json.loginUrl).pathname + new URL(ticketRes.json.loginUrl).search;
+      const redeemRes = await httpRequest(gw.base, 'GET', redeemPath, {
+        headers: { host: autoHost, accept: 'application/json' },
+      });
+      assert.equal(redeemRes.status, 200, redeemRes.text);
+      const deviceCookie = redeemRes.setCookies.find((c) => c.startsWith('lg_device=')).split(';', 1)[0];
+
+      // 1. Fetch /pwa/direct/ice through the live gateway tunnel
+      const iceRes = await httpRequest(gw.base, 'GET', '/pwa/direct/ice', {
+        headers: { host: autoHost },
+        cookie: deviceCookie,
+      });
+      assert.equal(iceRes.status, 200, iceRes.text);
+      assert.equal(iceRes.json?.ok, true);
+      assert.ok(Array.isArray(iceRes.json?.iceServers));
+      assert.ok(Array.isArray(iceRes.json?.stunServers));
+      assert.ok(
+        iceRes.json.stunServers.includes(expectedStunUrl),
+        `expected /pwa/direct/ice stunServers to include ${expectedStunUrl}, got ${JSON.stringify(iceRes.json.stunServers)}`,
+      );
+      assert.ok(
+        manager?.assignment?.stunServers?.includes(expectedStunUrl),
+        `expected manager.assignment.stunServers to include ${expectedStunUrl}, got ${JSON.stringify(manager?.assignment?.stunServers)}`,
+      );
+
+      // 2. Create real node-datachannel PeerConnection + DataChannel using gateway-delivered stunServers
+      clientPc = new ndc.PeerConnection('e2e-mobile-srflx', { iceServers: iceRes.json.stunServers });
+      const clientCands = [];
+      let offerSdp = '';
+      clientPc.onLocalCandidate((cand, mid) => clientCands.push({ candidate: cand, sdpMid: mid }));
+      clientPc.onLocalDescription((sdp) => { offerSdp = sdp; });
+      dc = clientPc.createDataChannel('zr-direct-v1');
+      const dcOpen = new Promise((resolve) => { dc.onOpen(() => resolve()); });
+      const dcMessages = [];
+      const waiters = [];
+      dc.onMessage((raw) => {
+        const msg = JSON.parse(typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8'));
+        const idx = waiters.findIndex((w) => w.pred(msg));
+        if (idx >= 0) waiters.splice(idx, 1)[0].resolve(msg);
+        else dcMessages.push(msg);
+      });
+      const waitDcMsg = (pred, ms = 4000) => new Promise((resolve, reject) => {
+        const idx = dcMessages.findIndex(pred);
+        if (idx >= 0) { resolve(dcMessages.splice(idx, 1)[0]); return; }
+        const timer = setTimeout(() => reject(new Error('dc msg timeout')), ms);
+        waiters.push({ pred, resolve: (m) => { clearTimeout(timer); resolve(m); } });
+      });
+
+      await waitFor(
+        () => Boolean(
+          offerSdp &&
+          (countSrflxCandidatesInSdp(offerSdp) > 0 || filterSrflxCandidates(clientCands).length > 0),
+        ),
+        5000,
+      );
+
+      const srflxOfferSdp = stripHostCandidatesFromSdp(offerSdp);
+      const clientSrflxCands = filterSrflxCandidates(clientCands);
+      const clientSrflxEndpoints = extractSrflxEndpoints(srflxOfferSdp, clientSrflxCands);
+      assert.ok(clientSrflxCands.length >= 1, 'expected client to trickle at least one typ srflx candidate');
+      assert.ok(
+        countSrflxCandidatesInSdp(srflxOfferSdp) + clientSrflxCands.length >= 1,
+        'expected client to gather at least one typ srflx candidate from gateway UdpStunService',
+      );
+      assert.equal(/^a=candidate:.*\btyp\s+host\b/im.test(srflxOfferSdp), false);
+
+      const sigRes = await httpRequest(gw.base, 'POST', '/pwa/direct/signal', {
+        headers: { host: autoHost, origin: `https://${autoHost}` },
+        cookie: deviceCookie,
+        body: { offerSdp: srflxOfferSdp, offerType: 'offer', candidates: clientSrflxCands },
+      });
+      assert.equal(sigRes.status, 200, sigRes.text);
+      assert.equal(sigRes.json?.ok, true);
+      assert.ok(sigRes.json?.answerSdp);
+      assert.deepEqual(forwardedCandidates, clientSrflxCands);
+
+      const srflxAnswerSdp = stripHostCandidatesFromSdp(sigRes.json.answerSdp);
+      const serverSrflxCands = filterSrflxCandidates(sigRes.json.candidates ?? []);
+      const serverSrflxEndpoints = extractSrflxEndpoints(srflxAnswerSdp, serverSrflxCands);
+      assert.ok(serverSrflxCands.length >= 1, 'expected desktop HostedDirectBridge to return at least one trickled typ srflx candidate');
+      assert.ok(
+        countSrflxCandidatesInSdp(srflxAnswerSdp) + serverSrflxCands.length >= 1,
+        'expected desktop HostedDirectBridge to return at least one typ srflx candidate',
+      );
+      assert.equal(/^a=candidate:.*\btyp\s+host\b/im.test(srflxAnswerSdp), false);
+
+      const stunStats = gw.udp.getStats();
+      assert.ok(stunStats.binaryStunReplied >= 2, `expected gateway binaryStunReplied >= 2, got ${stunStats.binaryStunReplied}`);
+      assert.equal(stunStats.replySendErrors, 0);
+      assert.equal(stunStats.drops.invalidBinaryStun, 0);
+      assert.ok(directBridge.stats().candidatesByType.srflx >= 1);
+      assert.equal(directBridge.stats().remoteCandidateErrors, 0);
+
+      clientPc.setRemoteDescription(srflxAnswerSdp, sigRes.json.answerType || 'answer');
+      for (const c of serverSrflxCands) {
+        clientPc.addRemoteCandidate(c.candidate, c.mid || '0');
+      }
+      let dcOpenWatchdog = null;
+      await Promise.race([
+        dcOpen,
+        new Promise((_, reject) => { dcOpenWatchdog = setTimeout(() => reject(new Error('srflx dc open timeout')), 5000); }),
+      ]).finally(() => clearTimeout(dcOpenWatchdog));
+
+      assert.equal(directBridge.stats().remoteCandidateErrors, 0);
+      const selectedPair = clientPc.getSelectedCandidatePair();
+      assert.ok(selectedPair, 'expected selected candidate pair after DataChannel open');
+      assert.equal(selectedPair.local?.type, 'srflx', `expected local selected candidate type srflx, got ${JSON.stringify(selectedPair)}`);
+      assert.ok(
+        selectedPair.remote?.type === 'srflx' || selectedPair.remote?.type === 'prflx',
+        `expected remote selected candidate type srflx or prflx (never host), got ${JSON.stringify(selectedPair)}`,
+      );
+      const localEndpoint = `${selectedPair.local?.address}:${selectedPair.local?.port}`;
+      const remoteEndpoint = `${selectedPair.remote?.address}:${selectedPair.remote?.port}`;
+      assert.ok(
+        clientSrflxEndpoints.has(localEndpoint),
+        `expected local selected endpoint ${localEndpoint} in ${JSON.stringify([...clientSrflxEndpoints])}`,
+      );
+      assert.ok(
+        serverSrflxEndpoints.has(remoteEndpoint),
+        `expected remote selected endpoint ${remoteEndpoint} in ${JSON.stringify([...serverSrflxEndpoints])}`,
+      );
+
+      // 3. Direct HTTP 200 round-trip over pure srflx WebRTC DataChannel
+      dc.sendMessage(JSON.stringify({ t: 'req', id: 'req-srflx-1', method: 'GET', path: '/direct-srflx-e2e-check' }));
+      const resMeta = await waitDcMsg((m) => m.t === 'res' && m.id === 'req-srflx-1');
+      assert.equal(resMeta.status, 200);
+      const chunks = [];
+      for (;;) {
+        const frame = await waitDcMsg((m) => (m.t === 'resChunk' || m.t === 'resEnd') && m.id === 'req-srflx-1');
+        if (frame.t === 'resChunk' && frame.dataB64) chunks.push(Buffer.from(frame.dataB64, 'base64'));
+        if (frame.t === 'resEnd') break;
+      }
+      const directBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      assert.equal(directBody.url, '/direct-srflx-e2e-check');
+      assert.ok(directBridge.stats().directRequests >= 1);
+
+      // 4. Close DataChannel -> bridge records dcClosed and Road B tunnel continues serving HTTP
+      dc.close();
+      dc = null;
+      await waitFor(() => directBridge.stats().dcClosed >= 1, 5000);
+
+      const roadBRes = await httpRequest(gw.base, 'GET', '/road-b-srflx-fallback-check', {
+        headers: { host: autoHost },
+        cookie: deviceCookie,
+      });
+      assert.equal(roadBRes.status, 200, roadBRes.text);
+      assert.equal(roadBRes.json?.url, '/road-b-srflx-fallback-check');
+      assert.equal(roadBRes.json?.via, 'gateway');
+    } finally {
+      try { dc?.close(); } catch {}
+      try { if (clientPc && clientPc.state?.() !== 'closed') clientPc.close(); } catch {}
+      try { directBridge?.close(); } catch {}
+      try { await gw.udp.close(); } catch {}
+      try { ndc.cleanup?.(); } catch {}
+      manager?.stop();
+      splice?.reset();
+      peerEngine?.stop();
+      relayPool.stop();
+    }
+  });
+
   test('HostedPwaManager delivers gateway STUN fallback and static TURN iceServers strictly via /pwa/direct/ice and not pwaBoot HTML', { timeout: 25_000 }, async (t) => {
     const cleanup = createCleanupStack(t);
     const tmpRoot = makeTmpDir('zr-cross-ice-e2e-');

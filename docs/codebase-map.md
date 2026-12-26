@@ -65,7 +65,7 @@
 | `src/plain-object.ts` | host 侧 `isPlainObject` 唯一实现；`isRecord` 只是调用方别名，其他模块不得重复定义（护栏 ⑭） |
 | `src/shared/events-forward-guard.ts` | `$events` 转发帧白名单守卫单源（`isEventId` / `isForwardableWaterfall` / `isForwardableCancel` / `parseForwardableSessionEmit`），供 `src/intercept.ts` 与 `src/relay-server.ts` 共用 |
 | `src/chunked-byte-queue.ts` | 共享分块字节队列：`ChunkedByteQueue` 维护队头游标与阈值压缩，支持零拷贝单块切片、跨块 `peekHeader`/`indexOf` 与按需线性拼接 |
-| `src/rfc6455-frame-parser.ts` | 零依赖共享流式 RFC 6455 帧解析器：基于 `ChunkedByteQueue` 仅窥探 2/4/10 字节帧头并在声明长度超限时立即拒绝，支持按调用方配置上限、`includeRaw` 与 `copyPayload`，供 `src/hosted-pwa/direct-bridge.ts`、`src/peer/ws-client.ts` 与 `src/plugin-tunnel.ts` 共用 |
+| `src/rfc6455-frame-parser.ts` | 零依赖共享 RFC 6455 帧编解码器：提供单次分配 + 4096B 池化掩码 + 32 位字长 XOR 的统一帧编码（`encodeRfc6455Frame`），以及基于 `ChunkedByteQueue` 的流式帧解析（仅窥探 2/4/10 字节帧头、超限即拒、32 位字长解掩码，支持调用方上限、`includeRaw` 与 `copyPayload`），供 `src/hosted-pwa/direct-bridge.ts`、`src/peer/ws-client.ts` 与 `src/plugin-tunnel.ts` 共用 |
 | `src/plugin-tunnel.ts` | 插件桥升级请求隧道转发：复用校验链、路由定位与方法校验，并经 `ChunkedByteQueue` 流式解析 RFC 6455 帧与泵送下游背压队列 |
 | `src/preview-cache.ts` | 条件 `v1/invoke` 二进制预览的纯内存 LRU：字节/条目上限、克隆隔离、禁用原型污染键 |
 | `src/upstream-token.ts` | 上游浏览器认证 token URL 解析：兼容 DSH 移除 `authenticatedUrl` 后的 `webserver/entry-url` 事件 |
@@ -76,7 +76,7 @@
 | `src/client/DesktopOnboardingPill.tsx` | 桌面端首设 / 官方邀请迁移提示药丸入口（可关闭与暂缓，挂载到宿主侧栏底部操作槽位 `sidebar.footer.action`） |
 | `src/client/visibility-polling.ts` | 共享可见性感知单飞轮询与时钟原语（`isDocumentVisible` / `useSingleFlight` / `useVisibilityPolling` / `useVisibilityClock`）：隐藏标签页暂停定时器、切回前台单飞补拉并在途去重，供 `DesktopOnboardingPill`、`GatewayWizard` 与 `SettingsSection` 共用 |
 | `src/client/a11y/useFocusTrap.ts` | 模态对话框栈感知焦点陷阱 Hook 与可聚焦元素查询工具：仅栈顶陷阱接管 Tab/Shift+Tab 与 Escape，支持忙碌锁抑制与关闭后焦点恢复 |
-| `src/client/a11y/ModalDialog.tsx` | 原地渲染的无障碍模态对话框包装器（无 `react-dom` portal）：统一 `role="dialog"`、`aria-modal="true"`、必需可访问名称与 `useFocusTrap` |
+| `src/client/a11y/ModalDialog.tsx` | 原地渲染的无障碍模态对话框包装器（无 `react-dom` portal）：统一 `role="dialog"`、`aria-modal="true"`、`closeDisabled` 自动映射 `aria-busy="true"`、必需可访问名称与 `useFocusTrap` |
 | `src/client/LiveRegion.tsx` | 共享 ARIA 实时区域原语（`FormError` / `StatusNotice` / `useAnnouncer`）：持久挂载 `role="alert"` 与 `role="status"` 容器、内联 `.sr-only` 样式保桌面 `>=1024px` 零全局样式副作用、重复同文案先清空后下一帧回填；纯文本签名逻辑与 `gateway-server/src/web/components/LiveRegion.tsx` 由 `test/live-region-parity.test.mjs` 对齐 |
 | `src/client/RemoteBadgeIcon.tsx` | 远程连接与共享状态共用的带角标地球图标（`dot` / `slash` / `warning` / `check` / `none` 五形，不单靠颜色区分状态，保持 `16x16` 避免挤压 `28x28` 顶栏槽位） |
 | `src/client/frame-scheduler.ts` | 客户端按帧合批调度器单源（`createFrameScheduler`，护栏 ⑭）：供 `MobileNavToggle` 与 `MobileSessionHeader` 共用，每帧最多触发一次回调、断连自动取消、无 `requestAnimationFrame` 时同步回退 |
@@ -87,11 +87,11 @@
 | `src/client/compat/host-contracts.ts` | 手机/PWA 依赖的宿主选择器与 DOM 契约单源（会话面板、旧触发器等），不含 React 与样式依赖 |
 | `src/client/effects/remote-workspace-sidebar.ts` | 桌面侧栏远程工作区增强：状态徽标/标题槽、隐藏与折叠策略，仅在存在远程工作区行时注入样式 |
 | `src/client/effects/remote-workspace-guard.ts` | 远程工作区管理入口守卫（桌面门前挂载，`host` 角色静默且不订阅状态轮询）：`reveal` 类本地文件管理器操作始终拦截提示；`viaGateway` 下额外校验 `snap?.view?.workspaceManage === true`，所属主机在线且具备 `workspace/manage` 时接管 `edit`/`rename`/`delete` 打开远程弹窗，否则平滑退化至只读提示 |
-| `src/client/workspace-manage/CompactRemoteDirectoryBrowser.tsx` | DSH `0.3.x` 回退远端目录浏览器弹窗（实现 `DirectoryBrowserDialogProps`：面包屑、路径直输、隐藏文件切换、受控新建子目录、序列号防竞态与焦点陷阱） |
+| `src/client/workspace-manage/CompactRemoteDirectoryBrowser.tsx` | DSH `0.3.x` 回退远端目录浏览器弹窗（实现 `DirectoryBrowserDialogProps`：面包屑、路径直输、隐藏文件切换、受控新建子目录、序列号防竞态、语义列表 `ul[role="list"]` / `aria-pressed` / roving `tabIndex`、`ArrowUp`/`ArrowDown`/`Home`/`End`/`ArrowRight` 键盘导航、IME 安全的 `Escape` 处理、焦点陷阱与焦点恢复） |
 | `src/client/workspace-manage/RemoteWorkspaceHeaderAction.tsx` | 侧栏工作区头部 `sidebar.workspaces.header.action` 远端新建分体下拉按钮（`data-split="chevron"`、`aria-controls="zr-remote-ws-add-menu"`；`host` 角色不订阅状态轮询并返回空） |
 | `src/client/workspace-manage/RemoteWorkspaceModals.tsx` | `shell.overlay` 统一工作区管理弹窗与 `#zr-remote-ws-add-menu` 头部新建菜单（同时支持远程与本机 PWA `target: 'local'`、新建/编辑/删除与编辑→删除跳转、复用 `renderFactorySlot('directory.browser.dialog')` 与 `CompactRemoteDirectoryBrowser` 回退、两阶段编辑重试、删除活跃会话拒绝与 `awaiting-follow-remove`、能力热撤锁控） |
 | `src/client/styles/workspace-dialogs.css.ts` | 窄屏 `<768px` 官方 `DirectoryBrowser` 与 `EditProjectDialog` 响应修正（单栏化 Miller 视图、两行底栏与 `>=44px` 触控热区，全量包裹于 `@media (max-width: 767px)`，桌面端严格无操作） |
-| `src/client/styles/workspace-manage.css.ts` | 远程工作区管理弹窗、回退目录浏览器与侧栏头部按钮样式（严格作用域限定、兼容亮暗与强制高对比主题及窄屏 `>=44px` 触控热区） |
+| `src/client/styles/workspace-manage.css.ts` | 远程工作区管理弹窗、回退目录浏览器与侧栏头部按钮样式（严格作用域限定、兼容亮暗与强制高对比主题、`<768px` 与横屏矮屏视口高度/安全区适配、`16px` 输入/选择框字号防 iOS 自动缩放、窄屏 `>=44px` 触控热区与 `.zr-ws-folderRow` 纵向堆叠） |
 | `src/client/effects/dom-observer-bus.ts` | 移动端共享按帧批处理 `document.body` `MutationObserver` 调度器：合并容忍一帧延迟的订阅方、`requestAnimationFrame` 合帧派发、按节点/属性过滤并在零订阅时自动断开；`MAX_PENDING_RECORDS = 256` 队列硬上限与 `document.hidden` 后台折叠为单次全量重扫，防后台标签无界积压 |
 | `src/client/effects/session-panel-bridge.ts` | 手机活动药丸与会话面板的桥接状态机（0.2.x 无面板时交回旧触发 overlay） |
 | `src/client/mobile-workspace-list.ts` | 手机 PWA 工作区列表整形纯函数（本地/远程分组、标题与状态摘要、目录订阅判定） |

@@ -427,3 +427,97 @@ test('T67 mobile info-card remote view and wiring', () => {
   assert.notEqual(injectAt, -1)
   assert.ok(index.slice(injectAt, index.indexOf('MobileSessionInfo)', injectAt)).includes('shares: getSharesStore()'))
 })
+
+test('shares store snapshot equality guard: empty & unchanged busy lists skip redundant publishes; real changes publish', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval'], now: NOW })
+
+  // 1. 20 consecutive polls returning empty shares [] emit 0 redundant notifications after initial ready.
+  {
+    const store = createSharesStore(
+      async () => jsonRes(200, { ok: true, shares: [] }),
+      documentVisibility,
+      SHARES_POLL_MS,
+    )
+    store.setRole('host')
+    let notifications = 0
+    const offA = store.subscribe(() => { notifications += 1 })
+    const offB = store.subscribe(() => { notifications += 1 })
+    try {
+      await flushMicrotasks()
+      assert.equal(notifications, 2, 'initial ready notifies both subscribers once')
+      const readySnap = store.getSnapshot()
+
+      notifications = 0
+      for (let i = 0; i < 20; i += 1) {
+        t.mock.timers.tick(SHARES_POLL_MS)
+        await flushMicrotasks()
+      }
+      assert.equal(notifications, 0, '20 empty-list polls must emit 0 redundant notifications')
+      assert.equal(store.getSnapshot(), readySnap, 'empty-list polls must preserve snapshot reference')
+    } finally {
+      offA()
+      offB()
+    }
+  }
+
+  // 2. Unchanged busy list skips redundant publishes; remainingMs decrement and entry changes publish normally.
+  {
+    let sharesPayload = [
+      { sessionId: 's-busy', sharedAt: NOW, lastActivityAt: NOW, busy: true, remainingMs: null, viewers: 1, title: 'Busy' },
+    ]
+    const store = createSharesStore(
+      async () => jsonRes(200, { ok: true, shares: structuredClone(sharesPayload) }),
+      documentVisibility,
+      SHARES_POLL_MS,
+    )
+    store.setRole('host')
+    let notifications = 0
+    const offA = store.subscribe(() => { notifications += 1 })
+    const offB = store.subscribe(() => { notifications += 1 })
+    try {
+      await flushMicrotasks()
+      assert.equal(notifications, 2)
+      const busySnap = store.getSnapshot()
+
+      notifications = 0
+      for (let i = 0; i < 20; i += 1) {
+        t.mock.timers.tick(SHARES_POLL_MS)
+        await flushMicrotasks()
+      }
+      assert.equal(notifications, 0, '20 unchanged busy polls must emit 0 redundant notifications')
+      assert.equal(store.getSnapshot(), busySnap)
+
+      // Transition to idle with countdown remainingMs -> publishes.
+      sharesPayload = [
+        { sessionId: 's-busy', sharedAt: NOW, lastActivityAt: NOW, busy: false, remainingMs: 600_000, viewers: 1, title: 'Busy' },
+      ]
+      notifications = 0
+      assert.equal(await store.refresh(), true)
+      assert.equal(notifications, 2)
+      const idleSnap = store.getSnapshot()
+      assert.notEqual(idleSnap, busySnap)
+
+      // remainingMs decrements -> publishes with updated snapshot.
+      sharesPayload = [
+        { sessionId: 's-busy', sharedAt: NOW, lastActivityAt: NOW, busy: false, remainingMs: 570_000, viewers: 1, title: 'Busy' },
+      ]
+      notifications = 0
+      assert.equal(await store.refresh(), true)
+      assert.equal(notifications, 2)
+      assert.notEqual(store.getSnapshot(), idleSnap)
+
+      // Adding another entry -> publishes.
+      sharesPayload = [
+        ...sharesPayload,
+        { sessionId: 's-2', sharedAt: NOW, lastActivityAt: NOW, busy: true, remainingMs: null, viewers: 0, title: null },
+      ]
+      notifications = 0
+      assert.equal(await store.refresh(), true)
+      assert.equal(notifications, 2)
+      assert.equal(store.getSnapshot().entries.length, 2)
+    } finally {
+      offA()
+      offB()
+    }
+  }
+})

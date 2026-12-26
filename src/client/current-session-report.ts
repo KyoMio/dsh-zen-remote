@@ -1,5 +1,6 @@
 import { CURRENT_SESSION_STORAGE_KEY, currentSessionReportEquals, parseCurrentSessionStorage } from '../client-data/current-session.ts'
 import type { CurrentSessionReport } from '../client-data/current-session.ts'
+import { documentVisibility, type VisibilitySource } from '../client-data/remote-status.ts'
 import { probeClientConfigRole } from './remote-share-register.ts'
 
 const CURRENT_SESSION_ROUTE = '/_dsh/zen-remote/client/current-session'
@@ -28,6 +29,7 @@ export interface CurrentSessionReporterOptions {
   intervalMs?: number
   resendIntervalMs?: number
   getLang?: () => 'zh' | 'en' | undefined
+  visibility?: VisibilitySource
 }
 
 type ReportableReport = Exclude<CurrentSessionReport, { kind: 'unavailable' }>
@@ -62,6 +64,10 @@ export function startCurrentSessionReporter(options: CurrentSessionReporterOptio
     })
   }
   const probeRole = options.probeRole ?? probeClientConfigRole
+  const visibility = options.visibility ?? documentVisibility
+  const intervalMs = options.intervalMs ?? CHECK_INTERVAL_MS
+
+  type TickMode = 'visible' | 'hidden-change-only'
 
   let lastReported: CurrentSessionReport | undefined
   let lastReportedLang: 'zh' | 'en' | undefined
@@ -69,21 +75,61 @@ export function startCurrentSessionReporter(options: CurrentSessionReporterOptio
   const resendEveryMs = options.resendIntervalMs ?? RESEND_INTERVAL_MS
   let role: 'host' | 'client' | 'peer' | undefined
   let inFlight = false
+  let pendingMode: TickMode | undefined
+  let wasVisible = visibility.visible()
+  let disposed = false
+  let timer: ReturnType<typeof setInterval> | undefined
+  let offVisibility: (() => void) | undefined
 
-  const tick = async (): Promise<void> => {
+  const globalObj = globalThis as {
+    window?: { addEventListener(type: string, fn: () => void): void, removeEventListener(type: string, fn: () => void): void }
+  }
+
+  const stopTimer = (): void => {
+    if (timer !== undefined) {
+      clearInterval(timer)
+      timer = undefined
+    }
+  }
+
+  const onStorage = (): void => {
+    if (!disposed && visibility.visible()) tickOnce('visible', true)
+  }
+
+  const dispose = (): void => {
+    if (disposed) return
+    disposed = true
+    pendingMode = undefined
+    stopTimer()
+    globalObj.window?.removeEventListener('storage', onStorage)
+    if (offVisibility !== undefined) {
+      offVisibility()
+      offVisibility = undefined
+    }
+  }
+
+  const tick = async (mode: TickMode): Promise<void> => {
+    if (disposed) return
     if (role === undefined) {
       const answer = await probeRole()
+      if (disposed) return
       if (answer !== undefined) role = answer
     }
+    if (role === 'host') {
+      dispose()
+      return
+    }
     if (role !== 'client' && role !== 'peer') return
+    if (mode === 'visible' && !visibility.visible()) return
     const report = parseCurrentSessionStorage(readRaw())
     if (report.kind === 'unavailable') return
     const lang = readLang()
     const now = Date.now()
     // T66: inside the re-send window an unchanged value says nothing; once
     // the window passes, the CURRENT value re-posts even unchanged — the
-    // backend may have been reset underneath the page.
-    const resendDue = now - lastSentAt >= resendEveryMs
+    // backend may have been reset underneath the page. On visible -> hidden,
+    // only sync actual changes so backgrounding never triggers a resend POST.
+    const resendDue = mode === 'visible' && now - lastSentAt >= resendEveryMs
     if (
       !resendDue &&
       lastReported !== undefined &&
@@ -100,27 +146,59 @@ export function startCurrentSessionReporter(options: CurrentSessionReporterOptio
     } catch {
     }
   }
-  const tickOnce = (): void => {
-    if (inFlight) return
+
+  const startTick = (mode: TickMode): void => {
     inFlight = true
-    void tick().finally(() => { inFlight = false })
+    void tick(mode).finally(() => {
+      inFlight = false
+      if (disposed || pendingMode === undefined) {
+        pendingMode = undefined
+        return
+      }
+      const nextMode = pendingMode
+      pendingMode = undefined
+      if (nextMode === 'visible' && !visibility.visible()) return
+      startTick(nextMode)
+    })
   }
 
-  const globalObj = globalThis as {
-    window?: { addEventListener(type: string, fn: () => void): void, removeEventListener(type: string, fn: () => void): void }
-    document?: { addEventListener(type: string, fn: () => void): void, removeEventListener(type: string, fn: () => void): void }
+  const tickOnce = (mode: TickMode = 'visible', queueIfBusy = false): void => {
+    if (disposed) return
+    if (inFlight) {
+      if (queueIfBusy) pendingMode = mode
+      return
+    }
+    startTick(mode)
   }
-  const onStorage = (): void => { tickOnce() }
-  const onVisibility = (): void => { tickOnce() }
+
+  const startTimer = (): void => {
+    if (disposed || timer !== undefined) return
+    timer = setInterval(() => { tickOnce('visible') }, intervalMs)
+  }
+
+  const onVisibility = (): void => {
+    if (disposed) return
+    const nextVisible = visibility.visible()
+    if (nextVisible) {
+      wasVisible = true
+      tickOnce('visible', true)
+      startTimer()
+    } else {
+      stopTimer()
+      if (wasVisible) {
+        wasVisible = false
+        tickOnce('hidden-change-only', true)
+      }
+    }
+  }
+
   globalObj.window?.addEventListener('storage', onStorage)
-  globalObj.document?.addEventListener('visibilitychange', onVisibility)
-  const timer = setInterval(() => { tickOnce() }, options.intervalMs ?? CHECK_INTERVAL_MS)
-  tickOnce()
-  return () => {
-    clearInterval(timer)
-    globalObj.window?.removeEventListener('storage', onStorage)
-    globalObj.document?.removeEventListener('visibilitychange', onVisibility)
+  offVisibility = visibility.subscribe(onVisibility)
+  if (wasVisible) {
+    tickOnce('visible')
+    startTimer()
   }
+  return dispose
 }
 
 export function mountCurrentSessionReporter(ctx: { effect(fn: () => () => void, name: string): void }, options: CurrentSessionReporterOptions = {}): void {

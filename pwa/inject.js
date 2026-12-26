@@ -2241,6 +2241,9 @@
 
   window.__DSH_PWA__.askPush = function askPush(manual) {
     clearNotifCard()
+    function snoozePrompt() {
+      try { localStorage.setItem(SNOOZE_KEY, String(Date.now())) } catch (e) {}
+    }
     if (manual && window.__DSH_PWA__.vapidSubjectStatus === 'missing') {
       showPushFailureCard('vapid-invalid', true)
       return
@@ -2248,12 +2251,12 @@
     if (!pushSupported || (isIOS && !isStandalone)) {
       if (isIOS && !isStandalone) {
         markPushFailure('unsupported')
-        var iosCard = card(T.cardTitle, T.iosBody + '<div style="margin-top:6px">' + T.pushBrowserGuidance + '</div>' + vapidMissingHintHtml(), BTN_CLOSE)
+        var iosCard = card(T.cardTitle, T.iosBody + '<div style="margin-top:6px">' + T.pushBrowserGuidance + '</div>' + vapidMissingHintHtml(), BTN_CLOSE, snoozePrompt)
         var iosClose = iosCard.querySelector('[data-act="off"]')
         if (iosClose && typeof iosClose.addEventListener === 'function') {
           iosClose.addEventListener('click', function () {
-            if (typeof iosCard.__dshDismiss === 'function') iosCard.__dshDismiss(false)
-            else clearNotifCard()
+            if (typeof iosCard.__dshDismiss === 'function') iosCard.__dshDismiss(true)
+            else { snoozePrompt(); clearNotifCard() }
           })
         }
       } else if (manual) {
@@ -2270,9 +2273,6 @@
     }
     if (window.Notification.permission === 'granted') { resyncPush(); return }
 
-    function snoozePrompt() {
-      try { localStorage.setItem(SNOOZE_KEY, String(Date.now())) } catch (e) {}
-    }
     var el = card(T.cardTitle, T.cardBody + vapidMissingHintHtml(), BTN_ON + BTN_OFF, snoozePrompt)
     el.querySelector('[data-act="on"]').addEventListener('click', function () {
       if (typeof el.__dshDismiss === 'function') el.__dshDismiss(false)

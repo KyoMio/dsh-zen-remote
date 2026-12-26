@@ -6,6 +6,7 @@ import test from 'node:test'
 import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
+import { createCleanupStack, patchGlobals } from './helpers/cleanup.cjs'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const require = createRequire(import.meta.url)
@@ -1394,6 +1395,223 @@ test('pwa/inject.js: #dsh-pwa-notif-hint stays non-modal and Escape dismisses wh
   assert.equal(win.__DSH_PWA__.pushFallback, null, 'successful resync clears pushFallback')
 })
 
+test('pwa/inject.js: non-standalone iOS push guidance card persists 7-day SNOOZE_KEY on close and Escape', () => {
+  const injectSrc = readFileSync(path.join(root, 'pwa', 'inject.js'), 'utf8')
+  const storage = new Map()
+  const SNOOZE_MS = 7 * 24 * 3600 * 1000
+
+  function mountIosSandbox({ readyState = 'complete', throwOnSetItem = false } = {}) {
+    const keyListeners = new Set()
+    let modalPresent = false
+
+    function makeEl(tag) {
+      const el = {
+        tagName: tag.toUpperCase(),
+        id: '',
+        innerHTML: '',
+        textContent: '',
+        children: [],
+        attributes: {},
+        parentNode: null,
+        isConnected: false,
+        _listeners: new Map(),
+        _buttons: new Map(),
+        setAttribute(k, v) { this.attributes[k] = String(v) },
+        getAttribute(k) { return this.attributes[k] ?? null },
+        appendChild(child) {
+          child.parentNode = this
+          child.isConnected = true
+          this.children.push(child)
+          return child
+        },
+        remove() {
+          if (this.parentNode) {
+            const i = this.parentNode.children.indexOf(this)
+            if (i !== -1) this.parentNode.children.splice(i, 1)
+            this.parentNode = null
+          }
+          this.isConnected = false
+        },
+        contains(node) {
+          if (node === this) return true
+          for (const btn of this._buttons.values()) {
+            if (btn === node) return true
+          }
+          return false
+        },
+        focus() { doc.activeElement = this },
+        addEventListener(type, fn) {
+          if (!this._listeners.has(type)) this._listeners.set(type, new Set())
+          this._listeners.get(type).add(fn)
+        },
+        querySelector(sel) {
+          const m = /\[data-act="([^"]+)"\]/.exec(sel)
+          if (!m) return null
+          if (!this._buttons.has(m[1])) {
+            const btn = makeEl('button')
+            btn.parentNode = this
+            btn.isConnected = true
+            this._buttons.set(m[1], btn)
+          }
+          return this._buttons.get(m[1])
+        },
+      }
+      return el
+    }
+
+    const head = makeEl('head')
+    head.isConnected = true
+    const body = makeEl('body')
+    body.isConnected = true
+    const pageBtn = makeEl('button')
+    body.appendChild(pageBtn)
+
+    const doc = {
+      head,
+      body,
+      documentElement: { lang: 'en', dataset: {}, getAttribute: () => null },
+      title: 'DSH',
+      readyState,
+      visibilityState: 'visible',
+      activeElement: pageBtn,
+      createElement: makeEl,
+      getElementById(id) {
+        return body.children.find((c) => c.id === id) || head.children.find((c) => c.id === id) || null
+      },
+      querySelector(selector) {
+        return modalPresent && selector === '[aria-modal="true"]' ? {} : null
+      },
+      addEventListener(type, fn) {
+        if (type === 'keydown') keyListeners.add(fn)
+      },
+      removeEventListener(type, fn) {
+        if (type === 'keydown') keyListeners.delete(fn)
+      },
+    }
+
+    const win = {
+      document: doc,
+      location: { protocol: 'https:', hostname: 'example.com', href: 'https://example.com/' },
+      navigator: {
+        userAgent: 'Mozilla/5.0 (iPad; CPU OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1',
+        language: 'en-US',
+        onLine: true,
+        standalone: false,
+      },
+      matchMedia: () => ({ matches: false }),
+      localStorage: {
+        getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+        setItem: (k, v) => {
+          if (throwOnSetItem) throw new Error('QuotaExceededError')
+          storage.set(k, String(v))
+        },
+        removeItem: (k) => storage.delete(k),
+      },
+      sessionStorage: {
+        getItem: () => null,
+        setItem: () => {},
+        removeItem: () => {},
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setTimeout,
+      clearTimeout,
+      fetch: () => Promise.resolve({ ok: true }),
+      console,
+      atob,
+      Uint8Array,
+      Date,
+    }
+    win.window = win
+    win.self = win
+
+    vm.runInNewContext(injectSrc, {
+      ...win,
+      window: win,
+      document: doc,
+      navigator: win.navigator,
+      localStorage: win.localStorage,
+      sessionStorage: win.sessionStorage,
+      location: win.location,
+    }, { filename: 'pwa/inject.js' })
+
+    return {
+      win,
+      doc,
+      pageBtn,
+      keyListeners,
+      setModalPresent: (v) => { modalPresent = v },
+    }
+  }
+
+  // 1. Initial load on large-screen non-standalone iOS auto-opens iosCard; clicking [data-act="off"]
+  //    removes the card, cleans up keydown listener, restores focus, and writes SNOOZE_KEY.
+  const first = mountIosSandbox()
+  const card1 = first.doc.getElementById('dsh-pwa-notif-hint')
+  assert.ok(card1, 'non-standalone large-screen iOS auto-opens push guidance card on initial load')
+  assert.equal(first.keyListeners.size, 1, 'iosCard registers Escape key listener')
+  const closeBtn1 = card1.querySelector('[data-act="off"]')
+  closeBtn1.focus()
+  assert.equal(first.doc.activeElement, closeBtn1)
+  for (const fn of [...(closeBtn1._listeners.get('click') || [])]) fn()
+  assert.equal(first.doc.getElementById('dsh-pwa-notif-hint'), null, 'clicking close removes #dsh-pwa-notif-hint')
+  assert.equal(first.keyListeners.size, 0, 'clicking close cleans up Escape listener')
+  assert.equal(first.doc.activeElement, first.pageBtn, 'clicking close restores focus to previous control')
+  assert.ok(Number(storage.get('dsh-pwa-notif-snooze')) > 0, 'clicking close writes dsh-pwa-notif-snooze')
+
+  // 2. Reloading within the 7-day snooze window does NOT auto-open iosCard,
+  //    while explicit askPush(true) still shows it.
+  const reloaded = mountIosSandbox()
+  assert.equal(reloaded.doc.getElementById('dsh-pwa-notif-hint'), null, 'snoozed reload does not auto-show iosCard')
+  assert.equal(reloaded.keyListeners.size, 0, 'no Escape listener when iosCard is suppressed by snooze')
+
+  reloaded.win.__DSH_PWA__.askPush(true)
+  const card2 = reloaded.doc.getElementById('dsh-pwa-notif-hint')
+  assert.ok(card2, 'explicit askPush(true) opens iosCard even while snoozed')
+  assert.equal(reloaded.keyListeners.size, 1)
+  const closeBtn2 = card2.querySelector('[data-act="off"]')
+  closeBtn2.focus()
+  storage.delete('dsh-pwa-notif-snooze')
+
+  // Escape yields when a modal dialog is open and must not dismiss or write SNOOZE_KEY.
+  let escPrevented = false
+  reloaded.setModalPresent(true)
+  for (const fn of [...reloaded.keyListeners]) {
+    fn({ key: 'Escape', preventDefault: () => { escPrevented = true } })
+  }
+  assert.ok(reloaded.doc.getElementById('dsh-pwa-notif-hint'), 'modal present: Escape leaves iosCard open')
+  assert.equal(escPrevented, false, 'modal present: Escape is not prevented by iosCard')
+  assert.equal(storage.has('dsh-pwa-notif-snooze'), false, 'modal present: Escape does not write SNOOZE_KEY')
+  reloaded.setModalPresent(false)
+
+  // Pressing Escape without a modal dismisses iosCard, cleans up listener, restores focus, and writes SNOOZE_KEY.
+  for (const fn of [...reloaded.keyListeners]) {
+    fn({ key: 'Escape', preventDefault: () => { escPrevented = true } })
+  }
+  assert.equal(escPrevented, true, 'Escape handles iosCard dismissal')
+  assert.equal(reloaded.doc.getElementById('dsh-pwa-notif-hint'), null, 'Escape removes iosCard')
+  assert.equal(reloaded.keyListeners.size, 0, 'Escape cleans up listener for iosCard')
+  assert.equal(reloaded.doc.activeElement, reloaded.pageBtn, 'Escape restores focus for iosCard')
+  assert.ok(Number(storage.get('dsh-pwa-notif-snooze')) > 0, 'Escape writes dsh-pwa-notif-snooze for iosCard')
+
+  // 3. After >7 days, reloading auto-opens iosCard again.
+  storage.set('dsh-pwa-notif-snooze', String(Date.now() - SNOOZE_MS - 1000))
+  const expired = mountIosSandbox()
+  assert.ok(expired.doc.getElementById('dsh-pwa-notif-hint'), 'reload after 7-day snooze expires auto-shows iosCard')
+
+  // 4. Storage write errors (e.g. private browsing) must not block dismissing iosCard or restoring focus.
+  storage.delete('dsh-pwa-notif-snooze')
+  const restricted = mountIosSandbox({ throwOnSetItem: true })
+  const card4 = restricted.doc.getElementById('dsh-pwa-notif-hint')
+  assert.ok(card4)
+  const closeBtn4 = card4.querySelector('[data-act="off"]')
+  closeBtn4.focus()
+  for (const fn of [...(closeBtn4._listeners.get('click') || [])]) fn()
+  assert.equal(restricted.doc.getElementById('dsh-pwa-notif-hint'), null, 'storage error still removes iosCard')
+  assert.equal(restricted.keyListeners.size, 0, 'storage error still cleans up listener')
+  assert.equal(restricted.doc.activeElement, restricted.pageBtn, 'storage error still restores focus')
+})
+
 test('MF-01A: single info layer unwinds with one delayed history.back and preserves the session layer', (t) => {
   const h = createMobileInfoHarness(t)
   let sessionClosed = 0
@@ -2184,7 +2402,7 @@ test('ModalDialog maps closeDisabled to aria-busy="true" while preserving explic
   })
 })
 
-test('installModalBack respects aria-busy on popTopLayer and restores tracking after busy popstate until unlocked', async (t) => {
+function setupModalBackFixture(t, { delayedPopstate = false } = {}) {
   const doc = new FakeDocument()
   const windowListeners = new Map()
   const phoneListeners = new Set()
@@ -2195,9 +2413,16 @@ test('installModalBack respects aria-busy on popTopLayer and restores tracking a
   }
   const entries = [{ state: null }]
   let historyIndex = 0
+  const pendingNavigations = []
   const dispatchPopstate = () => {
     const event = { state: entries[historyIndex].state }
     for (const fn of [...(windowListeners.get('popstate') ?? [])]) fn(event)
+  }
+  const flushPopstate = () => {
+    for (const delta of pendingNavigations.splice(0)) {
+      historyIndex = Math.max(0, Math.min(entries.length - 1, historyIndex + delta))
+      dispatchPopstate()
+    }
   }
   const historyStub = {
     pushState(state) {
@@ -2207,10 +2432,18 @@ test('installModalBack respects aria-busy on popTopLayer and restores tracking a
     },
     back() {
       if (historyIndex === 0) return
+      if (delayedPopstate) {
+        pendingNavigations.push(-1)
+        return
+      }
       historyIndex -= 1
       dispatchPopstate()
     },
     go(delta) {
+      if (delayedPopstate) {
+        pendingNavigations.push(delta)
+        return
+      }
       historyIndex = Math.max(0, Math.min(entries.length - 1, historyIndex + delta))
       dispatchPopstate()
     },
@@ -2218,22 +2451,6 @@ test('installModalBack respects aria-busy on popTopLayer and restores tracking a
 
   let observerCb = null
   let observerOpts = null
-  const prevDoc = globalThis.document
-  const prevWin = globalThis.window
-  const prevHist = globalThis.history
-  const prevLoc = globalThis.location
-  const prevMO = globalThis.MutationObserver
-  const prevKE = globalThis.KeyboardEvent
-
-  t.after(() => {
-    globalThis.document = prevDoc
-    globalThis.window = prevWin
-    globalThis.history = prevHist
-    globalThis.location = prevLoc
-    globalThis.MutationObserver = prevMO
-    globalThis.KeyboardEvent = prevKE
-  })
-
   const modals = new Set()
   doc.querySelectorAll = (sel) => {
     if (sel === '[aria-modal="true"]:not([data-mobile-nav])') {
@@ -2242,31 +2459,34 @@ test('installModalBack respects aria-busy on popTopLayer and restores tracking a
     return []
   }
 
-  globalThis.document = doc
-  globalThis.window = {
-    matchMedia: (q) => (q === '(max-width: 767px)' ? phoneMedia : { matches: false, addEventListener() {}, removeEventListener() {} }),
-    addEventListener(type, fn) {
-      const set = windowListeners.get(type) ?? new Set()
-      set.add(fn)
-      windowListeners.set(type, set)
+  const cleanup = createCleanupStack(t)
+  cleanup.add(patchGlobals({
+    document: doc,
+    window: {
+      matchMedia: (q) => (q === '(max-width: 767px)' ? phoneMedia : { matches: false, addEventListener() {}, removeEventListener() {} }),
+      addEventListener(type, fn) {
+        const set = windowListeners.get(type) ?? new Set()
+        set.add(fn)
+        windowListeners.set(type, set)
+      },
+      removeEventListener(type, fn) {
+        windowListeners.get(type)?.delete(fn)
+      },
     },
-    removeEventListener(type, fn) {
-      windowListeners.get(type)?.delete(fn)
+    history: historyStub,
+    location: { href: 'https://example.test/' },
+    KeyboardEvent: class {
+      constructor(type, init = {}) {
+        this.type = type
+        Object.assign(this, init)
+      }
     },
-  }
-  globalThis.history = historyStub
-  globalThis.location = { href: 'https://example.test/' }
-  globalThis.KeyboardEvent = class {
-    constructor(type, init = {}) {
-      this.type = type
-      Object.assign(this, init)
-    }
-  }
-  globalThis.MutationObserver = class {
-    constructor(cb) { observerCb = cb }
-    observe(_target, opts) { observerOpts = opts }
-    disconnect() { observerCb = null }
-  }
+    MutationObserver: class {
+      constructor(cb) { observerCb = cb }
+      observe(_target, opts) { observerOpts = opts }
+      disconnect() { observerCb = null }
+    },
+  }))
 
   const { loadTs } = loadClientA11yModules()
   const historyMod = loadTs('client/history-nav.ts')
@@ -2276,12 +2496,39 @@ test('installModalBack respects aria-busy on popTopLayer and restores tracking a
   modalBackMod.installModalBack({
     effect(fn) { dispose = fn() },
   })
-  t.after(() => {
+  cleanup.add(() => {
     dispose()
+    if (delayedPopstate) flushPopstate()
     historyMod.resetLayers()
   })
 
-  assert.deepEqual(observerOpts?.attributeFilter, ['aria-modal', 'aria-busy'], 'MutationObserver must watch aria-busy alongside aria-modal')
+  return {
+    doc,
+    modals,
+    windowListeners,
+    phoneListeners,
+    phoneMedia,
+    historyStub,
+    flushPopstate,
+    historyMod,
+    cleanup,
+    dispose: () => dispose(),
+    triggerObserver: () => observerCb?.(),
+    getObserverOpts: () => observerOpts,
+  }
+}
+
+test('installModalBack respects aria-busy on popTopLayer and restores tracking after busy popstate until unlocked', async (t) => {
+  const {
+    doc,
+    modals,
+    historyStub,
+    historyMod,
+    triggerObserver,
+    getObserverOpts,
+  } = setupModalBackFixture(t)
+
+  assert.deepEqual(getObserverOpts()?.attributeFilter, ['aria-modal', 'aria-busy'], 'MutationObserver must watch aria-busy alongside aria-modal')
 
   const modalEl = doc.createElement('div', { role: 'dialog', 'aria-modal': 'true', 'aria-busy': 'true' })
   doc.body.appendChild(modalEl)
@@ -2296,7 +2543,7 @@ test('installModalBack respects aria-busy on popTopLayer and restores tracking a
     }
   })
 
-  observerCb?.()
+  triggerObserver()
   assert.equal(historyMod.layerDepth(), 1)
   assert.equal(historyMod.isTopLayerBusy(), true)
 
@@ -2315,7 +2562,7 @@ test('installModalBack respects aria-busy on popTopLayer and restores tracking a
 
   // Busy clears -> next back gesture closes the modal cleanly.
   modalEl.removeAttribute('aria-busy')
-  observerCb?.()
+  triggerObserver()
   assert.equal(historyMod.isTopLayerBusy(), false)
   assert.equal(historyMod.popTopLayer(), 'popped')
   assert.equal(modalEl.isConnected, false, 'modal closes once aria-busy clears')
@@ -2323,103 +2570,16 @@ test('installModalBack respects aria-busy on popTopLayer and restores tracking a
 })
 
 test('installModalBack silently untracks modals on breakpoint exit (!phone.matches) and disposal under delayed popstate', async (t) => {
-  const doc = new FakeDocument()
-  const windowListeners = new Map()
-  const phoneListeners = new Set()
-  const phoneMedia = {
-    matches: true,
-    addEventListener(_type, fn) { phoneListeners.add(fn) },
-    removeEventListener(_type, fn) { phoneListeners.delete(fn) },
-  }
-  const entries = [{ state: null }]
-  let historyIndex = 0
-  const pendingNavigations = []
-  const flushPopstate = () => {
-    for (const delta of pendingNavigations.splice(0)) {
-      historyIndex = Math.max(0, Math.min(entries.length - 1, historyIndex + delta))
-      const event = { state: entries[historyIndex].state }
-      for (const fn of [...(windowListeners.get('popstate') ?? [])]) fn(event)
-    }
-  }
-  const historyStub = {
-    pushState(state) {
-      entries.length = historyIndex + 1
-      entries.push({ state })
-      historyIndex += 1
-    },
-    back() {
-      if (historyIndex === 0) return
-      pendingNavigations.push(-1)
-    },
-    go(delta) {
-      pendingNavigations.push(delta)
-    },
-  }
-
-  let observerCb = null
-  const prevDoc = globalThis.document
-  const prevWin = globalThis.window
-  const prevHist = globalThis.history
-  const prevLoc = globalThis.location
-  const prevMO = globalThis.MutationObserver
-  const prevKE = globalThis.KeyboardEvent
-
-  t.after(() => {
-    globalThis.document = prevDoc
-    globalThis.window = prevWin
-    globalThis.history = prevHist
-    globalThis.location = prevLoc
-    globalThis.MutationObserver = prevMO
-    globalThis.KeyboardEvent = prevKE
-  })
-
-  const modals = new Set()
-  doc.querySelectorAll = (sel) => {
-    if (sel === '[aria-modal="true"]:not([data-mobile-nav])') {
-      return [...modals].filter((el) => el.isConnected && el.getAttribute('aria-modal') === 'true')
-    }
-    return []
-  }
-
-  globalThis.document = doc
-  globalThis.window = {
-    matchMedia: (q) => (q === '(max-width: 767px)' ? phoneMedia : { matches: false, addEventListener() {}, removeEventListener() {} }),
-    addEventListener(type, fn) {
-      const set = windowListeners.get(type) ?? new Set()
-      set.add(fn)
-      windowListeners.set(type, set)
-    },
-    removeEventListener(type, fn) {
-      windowListeners.get(type)?.delete(fn)
-    },
-  }
-  globalThis.history = historyStub
-  globalThis.location = { href: 'https://example.test/' }
-  globalThis.KeyboardEvent = class {
-    constructor(type, init = {}) {
-      this.type = type
-      Object.assign(this, init)
-    }
-  }
-  globalThis.MutationObserver = class {
-    constructor(cb) { observerCb = cb }
-    observe() {}
-    disconnect() { observerCb = null }
-  }
-
-  const { loadTs } = loadClientA11yModules()
-  const historyMod = loadTs('client/history-nav.ts')
-  const modalBackMod = loadTs('client/effects/modal-back.ts')
-
-  let dispose = () => {}
-  modalBackMod.installModalBack({
-    effect(fn) { dispose = fn() },
-  })
-  t.after(() => {
-    dispose()
-    flushPopstate()
-    historyMod.resetLayers()
-  })
+  const {
+    doc,
+    modals,
+    phoneListeners,
+    phoneMedia,
+    flushPopstate,
+    historyMod,
+    dispose,
+    triggerObserver,
+  } = setupModalBackFixture(t, { delayedPopstate: true })
 
   const modalEl = doc.createElement('div', { role: 'dialog', 'aria-modal': 'true' })
   doc.body.appendChild(modalEl)
@@ -2432,7 +2592,7 @@ test('installModalBack silently untracks modals on breakpoint exit (!phone.match
     modals.delete(modalEl)
   })
 
-  observerCb?.()
+  triggerObserver()
   assert.equal(historyMod.layerDepth(), 1)
 
   // Rotate phone past 767px -> !phone.matches triggers silent untrack; delayed popstate must NOT close modal.
@@ -2455,4 +2615,28 @@ test('installModalBack silently untracks modals on breakpoint exit (!phone.match
   assert.equal(escapeCount, 0, 'effect disposal must not dispatch Escape to open modal')
   assert.equal(modalEl.isConnected, true, 'open modal remains connected on effect disposal')
   assert.equal(historyMod.layerDepth(), 0)
+})
+
+test('installModalBack fixture tears down dispose and resetLayers before restoring globals even while modal is open', async (t) => {
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window')
+  const {
+    doc,
+    modals,
+    windowListeners,
+    historyMod,
+    cleanup,
+    triggerObserver,
+  } = setupModalBackFixture(t)
+
+  const modalEl = doc.createElement('div', { role: 'dialog', 'aria-modal': 'true' })
+  doc.body.appendChild(modalEl)
+  modals.add(modalEl)
+  triggerObserver()
+  assert.equal(historyMod.layerDepth(), 1)
+  assert.equal(windowListeners.get('popstate')?.size, 1)
+
+  await assert.doesNotReject(() => cleanup.run(), 'LIFO teardown must dispose and resetLayers while history/window are still active')
+  assert.equal(historyMod.layerDepth(), 0)
+  assert.equal(windowListeners.get('popstate')?.size ?? 0, 0, 'resetLayers must remove popstate listener before window is restored')
+  assert.equal(Object.prototype.hasOwnProperty.call(globalThis, 'window'), hadWindow)
 })
