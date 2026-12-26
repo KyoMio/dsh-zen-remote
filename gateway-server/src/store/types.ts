@@ -317,6 +317,18 @@ export interface EffectiveUserQuota {
   monthlyRelayUsedBytes: number;
 }
 
+/** 批量解析网络属主有效配额与当月已用中转字节（供 HubRelayQuotaManager 一次加载） */
+export interface NetworkOwnerQuotaRecord {
+  ownerId: string;
+  isAdmin: boolean;
+  relayRateKbps: number;
+  monthlyRelayQuotaBytes: number | null;
+  dbUsedBytes: number;
+  yearMonth: string;
+  groupExpiresAt: string | null;
+  isExpiredFallback: boolean;
+}
+
 /** 默认组行缺失（损坏库）时的兜底：按当前 system_settings 合成 grp_default 记录 */
 export function buildSyntheticDefaultGroup(settings: SystemSettings): UserGroupRecord {
   const epoch = new Date(0).toISOString();
@@ -852,6 +864,13 @@ export interface GatewayStore {
   resolveEffectiveUserQuota(userId: string, nowMs?: number): Promise<EffectiveUserQuota>;
   /** 网络属主的有效配额；网络不存在抛 network-not-found */
   resolveNetworkEffectiveQuota(networkId: string, nowMs?: number): Promise<EffectiveUserQuota>;
+  /** 批量解析网络属主的有效中转限速（kbps）；跳过 monthly_relay_usage，缺失网络不在返回 Map 中 */
+  resolveNetworkRelayRates(networkIds: ReadonlyArray<string>, nowMs?: number): Promise<Map<string, number>>;
+  /** 批量解析网络属主的有效配额与当月（UTC）已用字节；缺失网络不在返回 Map 中 */
+  resolveNetworkOwnerQuotas(
+    networkIds: ReadonlyArray<string>,
+    nowMs?: number,
+  ): Promise<Map<string, NetworkOwnerQuotaRecord>>;
 
   /** 用户在指定 UTC 年月（YYYY-MM）已累计的中转字节；无行返回 0 */
   getMonthlyRelayUsage(userId: string, yearMonth: string): Promise<number>;

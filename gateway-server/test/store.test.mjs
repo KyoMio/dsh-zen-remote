@@ -3089,6 +3089,224 @@ describe('buildSyntheticDefaultGroup and resolveEffectiveGroupFromMap', () => {
       await store.close();
     }
   });
+
+  test('SqliteStore batch quota methods handle missing group, corrupted default, synthetic fallback, chunking, and 1-query bound', async () => {
+    const store = new SqliteStore({ seed: { ...settings, relayRateKbps: 640 } });
+    try {
+      const pro = await store.createUserGroup({
+        code: 'batch_pro',
+        name: 'Batch Pro',
+        maxNetworks: 100,
+        maxPeersPerNetwork: 8,
+        relayRateKbps: 2048,
+        monthlyRelayQuotaBytes: 123_456,
+      });
+      const admin = await store.createUser({ email: 'batch-admin@local', passwordHash: 'h', role: 'admin', groupId: pro.id });
+      const missingGroupUser = await store.createUser({ email: 'batch-missing@local', passwordHash: 'h', role: 'user', groupId: pro.id });
+      store.db.prepare('UPDATE users SET group_id = ? WHERE id = ?').run('grp_missing00000000', missingGroupUser.id);
+
+      const missingNet = await store.createNetwork({ ownerId: missingGroupUser.id, name: 'Missing Group Net', admissionMode: 'key', maxPeers: 4 });
+      const missingRates = await store.resolveNetworkRelayRates([missingNet.id], T0);
+      const missingQuotas = await store.resolveNetworkOwnerQuotas([missingNet.id], T0);
+      assert.equal(missingRates.get(missingNet.id), 640);
+      assert.equal(missingQuotas.get(missingNet.id)?.relayRateKbps, 640);
+      assert.equal(missingQuotas.get(missingNet.id)?.isExpiredFallback, false);
+
+      // Query count assertion for N=50 networks
+      const fiftyNetIds = [];
+      for (let i = 0; i < 50; i += 1) {
+        const net = await store.createNetwork({ ownerId: admin.id, name: `net-${i}`, admissionMode: 'key', maxPeers: 4 });
+        fiftyNetIds.push(net.id);
+      }
+
+      const executedSql = [];
+      const origPrepare = store.db.prepare.bind(store.db);
+      store.db.prepare = (sql) => {
+        executedSql.push(sql);
+        return origPrepare(sql);
+      };
+      try {
+        // Empty input -> 0 queries
+        assert.equal((await store.resolveNetworkRelayRates([], T0)).size, 0);
+        assert.equal((await store.resolveNetworkOwnerQuotas([], T0)).size, 0);
+        assert.equal(executedSql.length, 0);
+
+        // N=50 rates -> 1 query, no monthly_relay_usage
+        const rates50 = await store.resolveNetworkRelayRates(fiftyNetIds, T0);
+        assert.equal(rates50.size, 50);
+        assert.equal(executedSql.length, 1);
+        assert.equal(executedSql[0].includes('monthly_relay_usage'), false);
+
+        // N=50 owner quotas -> 1 query, single users join
+        executedSql.length = 0;
+        const quotas50 = await store.resolveNetworkOwnerQuotas(fiftyNetIds, T0);
+        assert.equal(quotas50.size, 50);
+        assert.equal(executedSql.length, 1);
+        assert.equal((executedSql[0].match(/\busers\b/g) ?? []).length, 1);
+
+        // Chunking > 500 IDs: place real networks at 500th (index 499, chunk 1) and 501st (index 500, chunk 2)
+        store.db.prepare = origPrepare;
+        const chunk2Group = await store.createUserGroup({
+          code: 'batch_chunk2',
+          name: 'Batch Chunk 2',
+          maxNetworks: 10,
+          maxPeersPerNetwork: 8,
+          relayRateKbps: 3072,
+          monthlyRelayQuotaBytes: 333_333,
+        });
+        const chunk2User = await store.createUser({
+          email: 'batch-chunk2@local',
+          passwordHash: 'h',
+          role: 'user',
+          groupId: chunk2Group.id,
+        });
+        const netAt500 = await store.createNetwork({ ownerId: admin.id, name: 'net-pos-500', admissionMode: 'key', maxPeers: 4 });
+        const netAt501 = await store.createNetwork({ ownerId: chunk2User.id, name: 'net-pos-501', admissionMode: 'key', maxPeers: 4 });
+        const ids520 = [...fiftyNetIds.slice(0, 49)];
+        for (let i = 0; i < 450; i += 1) ids520.push(`ghost${String(i).padStart(11, '0')}`);
+        ids520.push(netAt500.id); // index 499 (500th ID, end of chunk 1)
+        ids520.push(netAt501.id); // index 500 (501st ID, start of chunk 2)
+        for (let i = 0; i < 19; i += 1) ids520.push(`tail${String(i).padStart(12, '0')}`);
+        assert.equal(ids520.length, 520);
+
+        store.db.prepare = (sql) => {
+          executedSql.push(sql);
+          return origPrepare(sql);
+        };
+        executedSql.length = 0;
+        const rates520 = await store.resolveNetworkRelayRates(ids520, T0);
+        assert.equal(rates520.size, 51);
+        assert.equal(executedSql.length, 2);
+        assert.equal(rates520.get(netAt500.id), 2048);
+        assert.equal(rates520.get(netAt501.id), 3072);
+
+        executedSql.length = 0;
+        const quotas520 = await store.resolveNetworkOwnerQuotas(ids520, T0);
+        assert.equal(quotas520.size, 51);
+        assert.equal(executedSql.length, 2);
+        assert.equal(quotas520.get(netAt500.id)?.ownerId, admin.id);
+        assert.equal(quotas520.get(netAt500.id)?.relayRateKbps, 2048);
+        assert.equal(quotas520.get(netAt500.id)?.monthlyRelayQuotaBytes, 123_456);
+        assert.equal(quotas520.get(netAt501.id)?.ownerId, chunk2User.id);
+        assert.equal(quotas520.get(netAt501.id)?.relayRateKbps, 3072);
+        assert.equal(quotas520.get(netAt501.id)?.monthlyRelayQuotaBytes, 333_333);
+      } finally {
+        store.db.prepare = origPrepare;
+      }
+
+      // Fallback priority chain with distinct rates and monthly quotas at every layer:
+      // 1) Active is_default=1 group (non-grp_default): rate 1111, quota 111_000
+      const customDefault = await store.createUserGroup({
+        code: 'batch_custom_def',
+        name: 'Batch Custom Default',
+        maxNetworks: 10,
+        maxPeersPerNetwork: 8,
+        relayRateKbps: 1111,
+        monthlyRelayQuotaBytes: 111_000,
+      });
+      await store.updateUserGroup(customDefault.id, { isDefault: true });
+      // 2) grp_default (is_default=0): rate 2222, quota 222_000 (distinct from both active default and synthetic settings)
+      store.db
+        .prepare("UPDATE user_groups SET relay_rate_kbps = 2222, monthly_relay_quota_bytes = 222000 WHERE id = 'grp_default'")
+        .run();
+      // 3) Synthetic default from system_settings: rate 640, quota null
+      store.db.prepare("UPDATE system_settings SET value = '640' WHERE key = 'relay_rate_kbps'").run();
+
+      // Layer 1: active is_default=1 wins over grp_default and synthetic
+      assert.equal((await store.resolveNetworkRelayRates([missingNet.id], T0)).get(missingNet.id), 1111);
+      const activeDefQuota = (await store.resolveNetworkOwnerQuotas([missingNet.id], T0)).get(missingNet.id);
+      assert.equal(activeDefQuota?.relayRateKbps, 1111);
+      assert.equal(activeDefQuota?.monthlyRelayQuotaBytes, 111_000);
+
+      // Layer 2: is_default = 0 on all groups -> falls back to grp_default (NOT synthetic)
+      store.db.prepare('UPDATE user_groups SET is_default = 0').run();
+      assert.equal((await store.resolveNetworkRelayRates([missingNet.id], T0)).get(missingNet.id), 2222);
+      const grpDefQuota = (await store.resolveNetworkOwnerQuotas([missingNet.id], T0)).get(missingNet.id);
+      assert.equal(grpDefQuota?.relayRateKbps, 2222);
+      assert.equal(grpDefQuota?.monthlyRelayQuotaBytes, 222_000);
+
+      // Layer 3: user_groups empty -> falls back to buildSyntheticDefaultGroup(settings)
+      store.db.prepare('DELETE FROM user_groups').run();
+      const synthetic = buildSyntheticDefaultGroup(await store.getSettings());
+      assert.notEqual(synthetic.relayRateKbps, 2222);
+      assert.notEqual(synthetic.monthlyRelayQuotaBytes, 222_000);
+      assert.equal((await store.resolveNetworkRelayRates([missingNet.id], T0)).get(missingNet.id), synthetic.relayRateKbps);
+      const synthQuota = (await store.resolveNetworkOwnerQuotas([missingNet.id], T0)).get(missingNet.id);
+      assert.equal(synthQuota?.relayRateKbps, synthetic.relayRateKbps);
+      assert.equal(synthQuota?.monthlyRelayQuotaBytes, synthetic.monthlyRelayQuotaBytes);
+      assert.equal(synthQuota?.isExpiredFallback, false);
+    } finally {
+      await store.close();
+    }
+  });
+
+  test('PgStore batch quota methods execute single ANY($1::text[]) query and handle empty and fallback cases', async () => {
+    const calls = [];
+    const store = new PgStore(async (sql, params = []) => {
+      calls.push({ sql, params });
+      if (sql.includes('FROM system_settings')) {
+        return { rows: [{ key: 'relay_rate_kbps', value: '777' }] };
+      }
+      if (sql.includes('monthly_relay_usage')) {
+        return {
+          rows: [
+            {
+              network_id: 'net1',
+              owner_id: 'u1',
+              owner_role: 'admin',
+              group_expires_at: new Date('2026-11-01T00:00:00.000Z'),
+              assigned_rate_kbps: 2048,
+              assigned_quota_bytes: '99999',
+              default_rate_kbps: null,
+              default_quota_bytes: null,
+              relay_bytes: '1234',
+            },
+          ],
+        };
+      }
+      return {
+        rows: [
+          {
+            network_id: 'net1',
+            group_expires_at: new Date('2026-11-01T00:00:00.000Z'),
+            assigned_rate_kbps: 2048,
+            default_rate_kbps: 512,
+          },
+        ],
+      };
+    });
+
+    // Empty input -> 0 queries
+    assert.equal((await store.resolveNetworkRelayRates([], T0)).size, 0);
+    assert.equal((await store.resolveNetworkOwnerQuotas([], T0)).size, 0);
+    assert.equal(calls.length, 0);
+
+    // Relay rates -> 1 query with ANY($1::text[]), no monthly_relay_usage
+    const expiredAt = Date.parse('2026-11-02T00:00:00.000Z');
+    const rates = await store.resolveNetworkRelayRates(['net1', 'net1', 'net2'], expiredAt);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].sql.includes('ANY($1::text[])'), true);
+    assert.equal(calls[0].sql.includes('monthly_relay_usage'), false);
+    assert.deepEqual(calls[0].params[0], ['net1', 'net2']);
+    assert.equal(rates.get('net1'), 512);
+    assert.equal(rates.has('net2'), false);
+
+    // Owner quotas with missing default group -> falls back to synthetic default settings
+    calls.length = 0;
+    const quotas = await store.resolveNetworkOwnerQuotas(['net1'], expiredAt);
+    assert.equal(calls.length, 2); // 1 batch query + 1 lazy system_settings fallback
+    assert.equal(calls[0].sql.includes('ANY($1::text[])'), true);
+    assert.deepEqual(quotas.get('net1'), {
+      ownerId: 'u1',
+      isAdmin: true,
+      relayRateKbps: 777,
+      monthlyRelayQuotaBytes: null,
+      dbUsedBytes: 1234,
+      yearMonth: '2026-11',
+      groupExpiresAt: '2026-11-01T00:00:00.000Z',
+      isExpiredFallback: true,
+    });
+  });
 });
 
 const ALLOWED_MEMBER_RAW_COLUMNS = new Set([

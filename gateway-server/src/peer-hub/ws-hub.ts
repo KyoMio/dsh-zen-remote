@@ -647,6 +647,7 @@ export class PeerWsHub {
 
   private async doClose(telemetryDeadlineMs: number): Promise<void> {
     this.closed = true;
+    this.relayQuota.markClosed();
     for (const { timer } of this.reconnecting.values()) clearTimeout(timer);
     this.reconnecting.clear();
     if (this.rateTimer !== null) clearInterval(this.rateTimer);
@@ -2604,14 +2605,22 @@ export class PeerWsHub {
     for (const update of list) {
       update.lastSeenAt = seenAt; // 只要这次有变更就顺手记 lastSeenAt
     }
-    await this.store.flushMemberTelemetry(list);
-    // DB 成功才确认该批：扣减快照字节；NAT 条目仅当仍是快照那份 record（引用
-    // 相等）时摘除——在途新观测是新对象，保留待下轮。失败时确认整体不发生，
-    // 待写累计原样保留待下轮。
-    this.limiter.confirmFlushed(byteBatch);
-    for (const [key, record] of natBatch) {
-      if (this.pendingNat.get(key) === record) this.pendingNat.delete(key);
+    const hasBytes = byteBatch.length > 0;
+    const flushToken = hasBytes ? this.relayQuota.beginTelemetryFlush(byteBatch) : null;
+    try {
+      await this.store.flushMemberTelemetry(list);
+      // DB 成功才确认该批：扣减快照字节；NAT 条目仅当仍是快照那份 record（引用
+      // 相等）时摘除——在途新观测是新对象，保留待下轮。失败时确认整体不发生，
+      // 待写累计原样保留待下轮。
+      this.limiter.confirmFlushed(byteBatch);
+      for (const [key, record] of natBatch) {
+        if (this.pendingNat.get(key) === record) this.pendingNat.delete(key);
+      }
+      if (hasBytes) {
+        this.relayQuota.reconcileFlushedBytes(byteBatch, seenAt);
+      }
+    } finally {
+      if (flushToken !== null) this.relayQuota.endTelemetryFlush(flushToken);
     }
-    this.relayQuota.reconcileFlushedBytes(byteBatch, seenAt);
   }
 }
