@@ -236,11 +236,35 @@ export function createSharesStore(
     for (const listener of [...listeners]) listener()
   }
 
+  const shareEntriesEqual = (a: readonly ShareEntryView[], b: readonly ShareEntryView[]): boolean => {
+    if (a.length !== b.length) return false
+    for (let i = 0; i < a.length; i += 1) {
+      const left = a[i]!
+      const right = b[i]!
+      if (
+        left.sessionId !== right.sessionId
+        || left.sharedAt !== right.sharedAt
+        || left.lastActivityAt !== right.lastActivityAt
+        || left.busy !== right.busy
+        || left.remainingMs !== right.remainingMs
+        || left.viewers !== right.viewers
+        || left.title !== right.title
+      ) {
+        return false
+      }
+    }
+    return true
+  }
+
   const applyBody = (body: unknown): void => {
+    const nextEntries = parseSharesBody(body, Date.now())
+    if (snapshot.ready && snapshot.role === role && shareEntriesEqual(snapshot.entries, nextEntries)) {
+      return
+    }
     snapshot = Object.freeze({
       role,
       ready: true,
-      entries: Object.freeze(parseSharesBody(body, Date.now())),
+      entries: Object.freeze(nextEntries),
     })
     publish()
   }
