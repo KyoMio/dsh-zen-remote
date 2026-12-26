@@ -13,6 +13,7 @@ import { PeerEdgeRelay, RelayLineReporter, probeEdgePing, probeEdgeSample, probe
 import { PeerMux } from '../lib/peer/mux.js'
 import { egressTagForEndpoint, egressTagForIp } from '../lib/peer/punch.js'
 import { encodeFrameHeader, PEER_FRAME_MAGIC, PEER_FRAME_VERSION, PeerFrameType } from '../lib/peer/wire.js'
+import { waitFor } from './helpers/wait.cjs'
 
 function encodeWsText(text) {
   const payload = Buffer.from(text, 'utf8')
@@ -129,6 +130,28 @@ test('probeEdgePing uses direct HTTP and measures keep-alive second sample', asy
 test('single ping miss does not bypass hysteresis while receiver WS is open, and dial failure clears candidate', async (t) => {
   const identity = testIdentity()
   const edge2Origin = await startMockRelayEdgeServer(t, { generation: 2 })
+  const edge2Port = Number(new URL(edge2Origin).port)
+  let edge2UpgradeRequests = 0
+  const origHttpRequest = http.request
+  t.mock.method(http, 'request', function mockHttpRequest(...args) {
+    const first = args[0]
+    const second = args[1]
+    const opts = typeof first === 'string' || first instanceof URL
+      ? (second && typeof second === 'object' ? second : {})
+      : (first && typeof first === 'object' ? first : {})
+    const parsedUrl = typeof first === 'string'
+      ? new URL(first)
+      : first instanceof URL
+        ? first
+        : null
+    const port = parsedUrl ? Number(parsedUrl.port) : Number(opts.port)
+    const reqPath = parsedUrl ? parsedUrl.pathname : opts.path
+    const upgrade = Object.entries(opts.headers ?? {}).find(([k]) => k.toLowerCase() === 'upgrade')?.[1]
+    if (port === edge2Port && reqPath === '/edge/v1/ws' && String(upgrade ?? '').toLowerCase() === 'websocket') {
+      edge2UpgradeRequests += 1
+    }
+    return origHttpRequest.apply(this, args)
+  })
   const sockets = new Set()
   const server = http.createServer((_req, res) => res.writeHead(404).end())
   server.on('upgrade', (req, socket) => {
@@ -158,10 +181,12 @@ test('single ping miss does not bypass hysteresis while receiver WS is open, and
   const edgePort = server.address().port
 
   let round = 0
+  let probeCalls = 0
   const controls = []
   const relay = new PeerEdgeRelay({
     identity,
     probeImpl: async (origin) => {
+      probeCalls += 1
       if (origin.endsWith(`:${edgePort}`)) {
         // Round 1: edge1 responds 80ms; Round 2: edge1 misses once; Round 3: edge1 responds 80ms;
         // Rounds 4 & 5: edge2 is faster (10ms) for 2 rounds, triggering switch attempt (which fails dial).
@@ -192,28 +217,49 @@ test('single ping miss does not bypass hysteresis while receiver WS is open, and
     }
     round = 1
     relay.handle(catalog)
-    await new Promise((r) => setTimeout(r, 80))
+    await waitFor(() => relay.relayId === 'edge1', { timeoutMs: 3000, label: 'edge1 initial connect' })
     assert.equal(relay.relayId, 'edge1')
 
     // Single transient ping miss on edge1 must NOT switch to edge2
+    const beforeRound2 = probeCalls
     round = 2
     relay.handle(catalog)
-    await new Promise((r) => setTimeout(r, 50))
+    await waitFor(
+      () => probeCalls >= beforeRound2 + 2 && relay.probes.find((p) => p.relayId === 'edge1')?.rttMs === null,
+      { timeoutMs: 3000, label: 'round 2 probe completion' },
+    )
+    await new Promise(setImmediate)
     assert.equal(relay.relayId, 'edge1')
+    assert.equal(edge2UpgradeRequests, 0)
     assert.equal(controls.filter((c) => c.type === 'relay-ticket' && c.relayId === 'edge2').length, 0)
 
     // Rounds 4 & 5: edge2 qualifies (10ms vs 80ms), tries dial -> ticket null -> clears candidate
+    const beforeRound4 = probeCalls
     round = 4
     relay.handle(catalog)
-    await new Promise((r) => setTimeout(r, 50))
+    await waitFor(
+      () => probeCalls >= beforeRound4 + 2 && relay.probes.find((p) => p.relayId === 'edge2')?.rttMs === 10,
+      { timeoutMs: 3000, label: 'round 4 probe completion' },
+    )
+    await new Promise(setImmediate)
     round = 5
     relay.handle(catalog)
-    await new Promise((r) => setTimeout(r, 50))
+    await waitFor(
+      () => controls.filter((c) => c.type === 'relay-ticket' && c.relayId === 'edge2').length === 1,
+      { timeoutMs: 3000, label: 'round 5 edge2 ticket request' },
+    )
+    assert.equal(edge2UpgradeRequests, 1)
     assert.equal(controls.filter((c) => c.type === 'relay-ticket' && c.relayId === 'edge2').length, 1)
     // Next round starts streak from 1 again instead of retrying dial immediately on 1 sample
+    const beforeRound6 = probeCalls
     round = 6
     relay.handle(catalog)
-    await new Promise((r) => setTimeout(r, 50))
+    await waitFor(
+      () => probeCalls >= beforeRound6 + 2,
+      { timeoutMs: 3000, label: 'round 6 probe completion' },
+    )
+    await new Promise(setImmediate)
+    assert.equal(edge2UpgradeRequests, 1)
     assert.equal(controls.filter((c) => c.type === 'relay-ticket' && c.relayId === 'edge2').length, 1)
   } finally {
     relay.reset()
@@ -841,10 +887,11 @@ test('vantage mismatch flags edges whose egress tag diverges from the STUN mappe
   assert.equal(late.probes.find((probe) => probe.relayId === 'proxy')?.vantageMismatch, true)
   late.setLocalEgressTag(directTag)
   assert.equal(late.probes.find((probe) => probe.relayId === 'proxy')?.vantageMismatch, true)
-  for (let i = 0; i < 5 && late.relayId !== 'direct'; i += 1) {
-    await sleep(30)
+  await waitFor(() => {
+    if (late.relayId === 'direct') return true
     late.handle(catalog)
-  }
+    return false
+  }, { timeoutMs: 3000, intervalMs: 25, label: 'late relay switch to direct after localEgressTag update' })
   assert.equal(late.relayId, 'direct')
 })
 
@@ -1042,8 +1089,19 @@ function startAuthorityEdgeServer(t, options) {
         }
       })
     }
-    if (options.upgradeDelayMs) setTimeout(respond, options.upgradeDelayMs)
-    else respond()
+    const scheduleRespond = () => {
+      if (socket.destroyed) return
+      if (options.upgradeDelayMs) setTimeout(respond, options.upgradeDelayMs)
+      else respond()
+    }
+    if (options.waitBeforeUpgrade !== undefined) {
+      const gate = typeof options.waitBeforeUpgrade === 'function'
+        ? options.waitBeforeUpgrade(socket)
+        : options.waitBeforeUpgrade
+      Promise.resolve(gate).then(scheduleRespond, () => {})
+    } else {
+      scheduleRespond()
+    }
   })
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
@@ -1077,8 +1135,20 @@ test('M12: Happy Eyeballs authorizes only the first challenge winner and never a
   assert.ok(admission)
   authority.heartbeat('edge-a', false, [])
   authority.heartbeat('edge-b', false, [])
+  let releaseEdgeA = () => {}
+  const edgeBConnected = new Promise((resolve) => { releaseEdgeA = resolve })
+  let releaseEdgeB = () => {}
+  const edgeBHold = new Promise((resolve) => { releaseEdgeB = resolve })
+  t.after(() => {
+    releaseEdgeA()
+    releaseEdgeB()
+  })
   const originA = await startAuthorityEdgeServer(t, {
-    relayId: 'edge-a', authority, adoptCalls, authFrames, upgradeDelayMs: 60,
+    relayId: 'edge-a',
+    authority,
+    adoptCalls,
+    authFrames,
+    waitBeforeUpgrade: () => edgeBConnected,
   })
   let loserConnections = 0
   let loserClosed = 0
@@ -1087,10 +1157,14 @@ test('M12: Happy Eyeballs authorizes only the first challenge winner and never a
     authority,
     adoptCalls,
     authFrames,
-    upgradeDelayMs: 95,
+    waitBeforeUpgrade: () => edgeBHold,
     onConnection: (socket) => {
       loserConnections += 1
-      socket.once('close', () => { loserClosed += 1 })
+      releaseEdgeA()
+      socket.once('close', () => {
+        loserClosed += 1
+        releaseEdgeB()
+      })
     },
   })
   const tickets = []
@@ -1117,9 +1191,13 @@ test('M12: Happy Eyeballs authorizes only the first challenge winner and never a
     ],
     residences: [],
   })
-  for (let i = 0; i < 120 && relay.relayId !== 'edge-a'; i += 1) await sleep(10)
+  await waitFor(() => relay.relayId === 'edge-a', { timeoutMs: 3000, label: 'M12 edge-a win' })
+  releaseEdgeB()
   assert.equal(relay.relayId, 'edge-a')
-  for (let i = 0; i < 300 && !(loserConnections > 0 && loserClosed === loserConnections); i += 1) await sleep(5)
+  await waitFor(
+    () => loserConnections > 0 && loserClosed === loserConnections,
+    { timeoutMs: 3000, label: 'M12 losing candidate socket close' },
+  )
   assert.ok(loserConnections > 0, 'the slower candidate was dialed')
   assert.equal(loserClosed, loserConnections, 'the losing candidate connection was abandoned before auth')
   assert.deepEqual(tickets, [{ relayId: 'edge-a', purpose: 'receive' }])
@@ -2130,8 +2208,16 @@ test('M15: send dial discards a late relay ticket once the relay is identity-rej
     generation: 1,
     onConnection(socket) {
       connections += 1
+      let buf = Buffer.alloc(0)
       socket.on('data', (chunk) => {
-        if (chunk.toString('utf8').includes('"type":"auth"')) authFrames += 1
+        buf = Buffer.concat([buf, chunk])
+        const parsed = parseClientWsTextFrames(buf)
+        buf = parsed.rest
+        for (const text of parsed.frames) {
+          let msg
+          try { msg = JSON.parse(text) } catch { continue }
+          if (msg?.type === 'auth') authFrames += 1
+        }
       })
     },
   })
