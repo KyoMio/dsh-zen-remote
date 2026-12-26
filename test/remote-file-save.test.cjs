@@ -1397,6 +1397,13 @@ test('0.4.0-alpha.2 remote-file-save: explicit hostId & workingDirectoryHost fal
   const ctx = {
     get(name) {
       if (name === 'remote:workspaceFiles') return face
+      if (name === 'typert') {
+        return {
+          remotes: {
+            get: (ep) => (ep === 'workspaceFiles/readBytes' ? { parameters: [{ wire: 'workspaceFileScopeId' }, { wire: 'location' }] } : undefined),
+          },
+        }
+      }
       if (name === 'sessions') {
         return {
           binding: (sid) => (sid === 'local-session' ? {
@@ -1446,7 +1453,7 @@ test('0.4.0-alpha.2 remote-file-save: explicit hostId & workingDirectoryHost fal
   assert.equal(await savedBlobs.at(-1).text(), 'BYTES-HOST-A')
 
   assert.equal(await actions.download('local-session', '/ws/report.pdf'), 'downloaded')
-  assert.deepEqual(ticketCalls, [], 'session workingDirectoryHost fallback must skip local file-ticket route')
+  assert.deepEqual(ticketCalls, [], '0.4.0-alpha.2 session workingDirectoryHost fallback must skip local file-ticket route')
   assert.deepEqual(seenTargets.at(-1), ['readBytes', { path: '/ws/report.pdf', hostId: 'proj-host' }])
   assert.equal(await savedBlobs.at(-1).text(), 'BYTES-PROJ-HOST')
 
@@ -1502,6 +1509,138 @@ test('0.4.0-alpha.2 remote-file-save: explicit hostId & workingDirectoryHost fal
   })
   assert.equal(await throwingActions.download('zr~aaaa1111~s1', '/ws/safe.pdf'), 'downloaded')
   throwingActions.dispose()
+})
+
+test('0.4.0-alpha.2 remote-file-save: 0.3.0 zero regression ignores workingDirectoryHost projection when wire style is path, while explicit hostId & unadvertised 0.4 self-heal work', async () => {
+  const { createRemoteFileActions } = await import('../src/client/remote-file-save.ts')
+
+  for (const typert of [
+    undefined,
+    { remotes: { get: () => ({ parameters: [{ wire: 'workspaceFileScopeId' }, { wire: 'path' }] }) } },
+  ]) {
+    const calls = []
+    const ticketCalls = []
+    const legacyFace = {
+      async stat(_sid, target) {
+        calls.push(['stat', target])
+        if (typeof target !== 'string') return { ok: false, error: { code: 'gateway/arguments-invalid' } }
+        return { ok: true, value: { bytes: 77 } }
+      },
+      async readBytes(_sid, target) {
+        calls.push(['readBytes', target])
+        if (typeof target !== 'string') return { ok: false, error: { code: 'gateway/arguments-invalid' } }
+        return { ok: true, value: { data: new TextEncoder().encode('LEGACY-030'), eof: true } }
+      },
+    }
+    const ctx030 = {
+      get(name) {
+        if (name === 'remote:workspaceFiles') return legacyFace
+        if (name === 'typert') return typert
+        if (name === 'sessions') {
+          return {
+            binding: () => ({
+              session: {
+                projections: {
+                  faceOf: (k) => (k === 'workingDirectoryHost' ? { getSnapshot: () => ({ id: 'ssh-exec', cwd: '/exec' }) } : undefined),
+                },
+              },
+            }),
+          }
+        }
+        return undefined
+      },
+    }
+    const actions030 = createRemoteFileActions(ctx030, {
+      window: { __DSH_PWA__: {} },
+      document: fakeDocument(),
+      fetch: async (url) => {
+        ticketCalls.push(url)
+        return new Response(JSON.stringify({ ok: true, ticket: 't-030' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+      createObjectURL: () => 'blob:030',
+      revokeObjectURL: () => {},
+    })
+
+    assert.equal(await actions030.statSize('local-030', '/ws/a.txt'), 77)
+    assert.deepEqual(calls, [['stat', '/ws/a.txt']], '0.3.0 statSize sends string path with 0 retries despite workingDirectoryHost')
+
+    assert.equal(await actions030.download('local-030', '/ws/a.txt'), 'downloaded')
+    assert.deepEqual(ticketCalls, ['/_dsh/zen-remote/file-ticket'], '0.3.0 non-virtual viaGateway download still uses local file-ticket')
+
+    assert.equal(await actions030.download('zr~aaaa1111~s-030', '/ws/b.txt'), 'downloaded')
+    assert.deepEqual(calls[1], ['readBytes', '/ws/b.txt'], '0.3.0 virtual session download sends string path with 0 retries')
+    assert.equal(calls.length, 2)
+
+    const beforeExplicit = calls.length
+    await assert.rejects(
+      () => actions030.download('local-030', '/ws/c.txt', 'ssh-explicit'),
+      /gateway\/arguments-invalid/,
+    )
+    assert.deepEqual(calls[beforeExplicit], ['readBytes', { path: '/ws/c.txt', hostId: 'ssh-explicit' }])
+    assert.equal(calls.length, beforeExplicit + 1, 'explicit caller hostId always sends { path, hostId } and fails closed without typert')
+    assert.equal(ticketCalls.length, 1, 'explicit caller hostId skips file-ticket even without typert')
+    actions030.dispose()
+  }
+
+  const selfHealCalls = []
+  const selfHealTickets = []
+  const unadvertisedAlpha2Face = {
+    async stat(_sid, target) {
+      selfHealCalls.push(['stat', target])
+      if (typeof target === 'string') return { ok: false, error: { code: 'gateway/arguments-invalid' } }
+      return { ok: true, value: { bytes: target.hostId === 'ssh-exec' ? 99 : 1 } }
+    },
+    async readBytes(_sid, target) {
+      selfHealCalls.push(['readBytes', target])
+      if (typeof target === 'string') return { ok: false, error: { code: 'gateway/arguments-invalid' } }
+      return { ok: true, value: { data: new TextEncoder().encode(`HOST:${target.hostId}`), eof: true } }
+    },
+  }
+  const savedBlobs = []
+  const selfHealActions = createRemoteFileActions({
+    get(name) {
+      if (name === 'remote:workspaceFiles') return unadvertisedAlpha2Face
+      if (name === 'sessions') {
+        return {
+          binding: () => ({
+            session: {
+              projections: {
+                faceOf: (k) => (k === 'workingDirectoryHost' ? { getSnapshot: () => ({ id: 'ssh-exec', cwd: '/exec' }) } : undefined),
+              },
+            },
+          }),
+        }
+      }
+      return undefined
+    },
+  }, {
+    window: { __DSH_PWA__: {} },
+    document: fakeDocument(),
+    fetch: async (url) => {
+      selfHealTickets.push(url)
+      return new Response(JSON.stringify({ ok: true, ticket: 'nope' }), { status: 200, headers: { 'content-type': 'application/json' } })
+    },
+    createObjectURL: (blob) => {
+      savedBlobs.push(blob)
+      return 'blob:heal'
+    },
+    revokeObjectURL: () => {},
+  })
+
+  assert.equal(await selfHealActions.statSize('local-s', '/exec/f.bin'), 99)
+  assert.deepEqual(selfHealCalls, [
+    ['stat', '/exec/f.bin'],
+    ['stat', { path: '/exec/f.bin', hostId: 'ssh-exec' }],
+  ], 'unadvertised 0.4 self-heal flips to location and attaches workingDirectoryHost on retry')
+
+  assert.equal(await selfHealActions.download('local-s', '/exec/f.bin'), 'downloaded')
+  assert.deepEqual(selfHealTickets, [], 'after self-heal caches location style, download skips local file-ticket')
+  assert.deepEqual(selfHealCalls[2], ['readBytes', { path: '/exec/f.bin', hostId: 'ssh-exec' }])
+  assert.equal(await savedBlobs[0].text(), 'HOST:ssh-exec')
+  selfHealActions.dispose()
 })
 
 test('0.4.0-alpha.2 remote-file-save: resolveFilesFace prefers remote:workspaceFiles over remote.workspaceFiles and remote.workspaceFiles fallback', async () => {

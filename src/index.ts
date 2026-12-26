@@ -2514,6 +2514,43 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           hasWorkspaceManageSupport,
           fsLimiter: remoteFsLimiter,
           checkSessionActivity,
+          resolveWorkspaceLocalRoot: async (sessionId, signal) => {
+            try {
+              const wf = reflectNow()?.get('workspaceFiles') as {
+                scopeOf?: (id: string, sig?: AbortSignal) => Promise<unknown> | unknown
+              } | undefined
+              if (typeof wf?.scopeOf !== 'function') return undefined
+              const scope = await wf.scopeOf(sessionId, signal)
+              if (!isPlainObject(scope)) return undefined
+              if (typeof scope.workspaceRoot === 'string' && scope.workspaceRoot !== '') {
+                return scope.workspaceRoot
+              }
+              if (Array.isArray(scope.roots)) {
+                for (const entry of scope.roots) {
+                  if (
+                    isPlainObject(entry) &&
+                    isPlainObject(entry.host) &&
+                    entry.host.kind === 'local' &&
+                    typeof entry.rootDir === 'string' &&
+                    entry.rootDir !== ''
+                  ) {
+                    return entry.rootDir
+                  }
+                }
+              }
+              return undefined
+            } catch {
+              return undefined
+            }
+          },
+          getArchivedSessionIds: () => {
+            try {
+              const reg = reflectNow()?.get('workspaceRegistry') as { archivedSessionIds?: readonly string[] } | undefined
+              return Array.isArray(reg?.archivedSessionIds) ? [...reg.archivedSessionIds] : undefined
+            } catch {
+              return undefined
+            }
+          },
           serverInfo: {
             serverId: loadServerId(home),
             // serverName is a volatile row setting ({ get() } wrapped) that

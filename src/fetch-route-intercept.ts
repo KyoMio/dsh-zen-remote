@@ -294,6 +294,20 @@ type WorkspaceFilesWireStyle = 'location' | 'path'
 
 const workspaceFilesWireStyle = new WeakMap<object, WorkspaceFilesWireStyle>()
 
+export function initialWorkspaceFilesWireStyle(dshVersion: string | undefined): WorkspaceFilesWireStyle {
+  if (typeof dshVersion !== 'string' || dshVersion === '') return 'location'
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/u.exec(dshVersion.trim())
+  if (match === null) return 'location'
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  const patch = Number(match[3])
+  const prerelease = match[4]
+  if (major === 0 && minor === 0 && patch === 0 && prerelease === undefined) return 'location'
+  if (major === 0 && (minor === 2 || minor === 3)) return 'path'
+  if (major === 0 && minor === 4 && patch === 0 && prerelease === 'alpha.1') return 'path'
+  return 'location'
+}
+
 function isWorkspaceFilesArgsInvalid(error: unknown): boolean {
   return (
     error instanceof RelayError &&
@@ -344,7 +358,8 @@ async function invokeWorkspaceFile(
       signal,
     )
   }
-  const style: WorkspaceFilesWireStyle = workspaceFilesWireStyle.get(target) ?? 'location'
+  const style: WorkspaceFilesWireStyle =
+    workspaceFilesWireStyle.get(target) ?? initialWorkspaceFilesWireStyle(target.handshakeInfo?.dshVersion)
   try {
     return await target.invoke(
       'workspaceFiles',
@@ -730,8 +745,10 @@ export function installFetchRouteIntercept(options: InstallFetchRouteInterceptOp
       // stale): a not-found answer falls back to the LOCAL route once —
       // its 200 is adopted, anything else becomes our 404.
       if (code === 'workspace-file/not-found' || code === 'FS_NOT_FOUND') {
-        const local = await passthrough()
-        if (local.status === 200) return local
+        if (scope.hostId === undefined) {
+          const local = await passthrough()
+          if (local.status === 200) return local
+        }
         counters.fileRefused += 1
         return statusFailure(404, 'file-not-found', copy().fileNotFound)
       }

@@ -4103,6 +4103,7 @@ test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, strea
   }
 
   {
+    const localWsGate = createGate()
     const gateway = new FakeTypertGateway({
       stream: {
         'session/searchStream': [
@@ -4111,19 +4112,54 @@ test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, strea
         ],
       },
     })
-    const relay = createFakeRelay()
-    relay.streamThrow = new RelayError('forbidden-method', 'old relay', 403)
-    relay.invokeValue = {
-      items: [
-        { sessionId: 'r-seen', title: 'Seen', snippet: 'skip' },
-        { sessionId: 'r-new', title: 'Legacy Remote', snippet: 'found' },
-      ],
-      hasMore: true,
+    const origOpen = gateway.openWireStream.bind(gateway)
+    gateway.openWireStream = async function (endpoint, payload, uplink, peer, sig, ctrl) {
+      if (endpoint === 'workspace/follow') return localWsGate.iterable
+      return origOpen(endpoint, payload, uplink, peer, sig, ctrl)
+    }
+    const relay = createControllableRelay()
+    const origRelayOpen = relay.openStream.bind(relay)
+    const wsSnapshots = []
+    relay.openStream = function (ns, method, args, sig) {
+      if (ns === 'session' && method === 'searchStream') {
+        return (async function* () {
+          throw new RelayError('forbidden-method', 'old relay', 403)
+        })()
+      }
+      const stream = origRelayOpen(ns, method, args, sig)
+      if (ns === 'workspace' && method === 'follow') wsSnapshots.push(relay.streams[relay.streams.length - 1])
+      return stream
+    }
+    relay.invoke = async (ns, method, args, sig) => {
+      relay.invokes.push({ namespace: ns, method, args, signal: sig })
+      return {
+        items: [
+          { sessionId: 'r-seen', title: 'Seen', snippet: 'skip' },
+          { sessionId: 'r-active', title: 'Legacy Active', snippet: 'found' },
+          { sessionId: 'r-arch-1', title: 'Archived One', snippet: 'found old 1' },
+          { sessionId: 'r-arch-2', title: 'Archived Two', snippet: 'found old 2' },
+        ],
+        hasMore: true,
+      }
     }
     const { handle } = install(gateway, relay)
     t.after(() => handle.uninstall())
 
-    const frames = []
+    const wsStream = await gateway.wireStream.open('workspace/follow', { args: {} }, undefined, undefined, undefined)
+    const wsIter = wsStream[Symbol.asyncIterator]()
+    const wsFirst = wsIter.next()
+    await waitForStream(relay, 1)
+    localWsGate.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+    await wsFirst
+    wsSnapshots[0].gate.push({
+      type: 'baseline',
+      value: { items: [], archivedSessionIds: ['r-arch-1'], pinnedSessionIds: [] },
+    })
+    wsSnapshots[0].gate.push({ type: 'archived', archivedSessionIds: ['r-arch-1', 'r-arch-2'] })
+    await wsIter.next()
+    await wsIter.next()
+
+    const defaultFrames = []
     for await (const f of await gateway.wireStream.open(
       'session/searchStream',
       { args: { request: { query: 'found', seen: [toVirtual(SERVER_ID, 'r-seen')] } } },
@@ -4131,18 +4167,41 @@ test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, strea
       undefined,
       undefined,
     )) {
-      frames.push(f)
+      defaultFrames.push(f)
     }
     assert.equal(relay.invokes.length, 1)
-    assert.deepEqual(relay.invokes[0], { namespace: 'session', method: 'search', args: { request: { query: 'found' } }, signal: relay.invokes[0].signal })
-    const matchIds = frames.filter((f) => f.type === 'matches').flatMap((f) => f.items)
-    assert.deepEqual(
-      matchIds.find((item) => item.sessionId === toVirtual(SERVER_ID, 'r-new')),
-      { sessionId: toVirtual(SERVER_ID, 'r-new'), title: 'Legacy Remote', snippet: 'found', field: 'response', highlights: [] },
-    )
-    assert.deepEqual(frames[frames.length - 1], { type: 'done', hasMore: true, available: true, complete: true })
+    assert.deepEqual(relay.invokes[0].args, { request: { query: 'found' } })
+    const defaultRemoteIds = defaultFrames
+      .filter((f) => f.type === 'matches')
+      .flatMap((f) => f.items)
+      .filter((item) => item.sessionId.startsWith(`zr~${SERVER_ID}~`))
+    assert.deepEqual(defaultRemoteIds, [
+      { sessionId: toVirtual(SERVER_ID, 'r-active'), title: 'Legacy Active', snippet: 'found', field: 'response', highlights: [] },
+    ])
+    assert.deepEqual(defaultFrames[defaultFrames.length - 1], { type: 'done', hasMore: true, available: true, complete: true })
+    assert.equal(wsSnapshots.length, 1, 'live workspace/follow archived cache avoids opening extra workspace/follow streams')
 
-    const archivedFrames = []
+    const includeFrames = []
+    for await (const f of await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'found', archived: 'include', seen: [toVirtual(SERVER_ID, 'r-seen')] } } },
+      undefined,
+      undefined,
+      undefined,
+    )) {
+      includeFrames.push(f)
+    }
+    const includeRemoteIds = includeFrames
+      .filter((f) => f.type === 'matches')
+      .flatMap((f) => f.items.map((item) => item.sessionId))
+      .filter((id) => id.startsWith(`zr~${SERVER_ID}~`))
+    assert.deepEqual(includeRemoteIds, [
+      toVirtual(SERVER_ID, 'r-active'),
+      toVirtual(SERVER_ID, 'r-arch-1'),
+      toVirtual(SERVER_ID, 'r-arch-2'),
+    ])
+
+    const onlyFrames = []
     for await (const f of await gateway.wireStream.open(
       'session/searchStream',
       { args: { request: { query: 'found', archived: 'only' } } },
@@ -4150,10 +4209,101 @@ test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, strea
       undefined,
       undefined,
     )) {
-      archivedFrames.push(f)
+      onlyFrames.push(f)
     }
-    assert.equal(relay.invokes.length, 1, 'archived:only must not call legacy unary search')
-    assert.equal(archivedFrames[archivedFrames.length - 1].type, 'done')
+    const onlyRemoteIds = onlyFrames
+      .filter((f) => f.type === 'matches')
+      .flatMap((f) => f.items.map((item) => item.sessionId))
+      .filter((id) => id.startsWith(`zr~${SERVER_ID}~`))
+    assert.deepEqual(onlyRemoteIds, [toVirtual(SERVER_ID, 'r-arch-1'), toVirtual(SERVER_ID, 'r-arch-2')])
+    await wsIter.return()
+  }
+
+  {
+    const gateway = new FakeTypertGateway({
+      stream: {
+        'session/searchStream': [
+          { type: 'done', hasMore: false, available: true, complete: true },
+        ],
+      },
+    })
+    const relay = createFakeRelay()
+    let snapshotStreamsOpened = 0
+    let snapshotAborted = false
+    relay.openStream = (ns, method, _args, sig) => {
+      if (ns === 'session' && method === 'searchStream') {
+        return (async function* () {
+          throw new RelayError('forbidden-method', 'old relay', 403)
+        })()
+      }
+      if (ns === 'workspace' && method === 'follow') {
+        snapshotStreamsOpened += 1
+        sig?.addEventListener('abort', () => { snapshotAborted = true }, { once: true })
+        return (async function* () {
+          yield { type: 'baseline', value: { items: [], archivedSessionIds: ['r-arch'], pinnedSessionIds: [] } }
+          await new Promise(() => {})
+        })()
+      }
+      return (async function* () {})()
+    }
+    relay.invokeValue = {
+      items: [
+        { sessionId: 'r-active', title: 'Active', snippet: 'hit' },
+        { sessionId: 'r-arch', title: 'Archived', snippet: 'hit' },
+      ],
+      hasMore: false,
+    }
+    const { handle } = install(gateway, relay)
+    t.after(() => handle.uninstall())
+
+    const onlyFrames = []
+    for await (const f of await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'hit', archived: 'only' } } },
+      undefined,
+      undefined,
+      undefined,
+    )) {
+      onlyFrames.push(f)
+    }
+    assert.deepEqual(
+      onlyFrames.filter((f) => f.type === 'matches').flatMap((f) => f.items.map((i) => i.sessionId)),
+      [toVirtual(SERVER_ID, 'r-arch')],
+    )
+    assert.equal(snapshotStreamsOpened, 1)
+    assert.equal(snapshotAborted, true, 'on-demand workspace/follow snapshot stream aborts right after baseline')
+
+    const excludeFrames = []
+    for await (const f of await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'hit', archived: 'exclude' } } },
+      undefined,
+      undefined,
+      undefined,
+    )) {
+      excludeFrames.push(f)
+    }
+    assert.deepEqual(
+      excludeFrames.filter((f) => f.type === 'matches').flatMap((f) => f.items.map((i) => i.sessionId)),
+      [toVirtual(SERVER_ID, 'r-active')],
+    )
+    assert.equal(snapshotStreamsOpened, 2)
+
+    const includeFrames = []
+    for await (const f of await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'hit', archived: 'include' } } },
+      undefined,
+      undefined,
+      undefined,
+    )) {
+      includeFrames.push(f)
+    }
+    assert.deepEqual(
+      includeFrames.filter((f) => f.type === 'matches').flatMap((f) => f.items.map((i) => i.sessionId)),
+      [toVirtual(SERVER_ID, 'r-active'), toVirtual(SERVER_ID, 'r-arch')],
+    )
+    assert.equal(snapshotStreamsOpened, 2, 'archived:include does not open workspace/follow snapshot')
   }
 
   {
@@ -4215,11 +4365,30 @@ test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, strea
   }
 
   {
+    let localAborted = false
+    let localCleaned = false
     let currentLocalGate = createGate()
+    const makeTrackedLocal = (gate, sig) => {
+      localAborted = false
+      localCleaned = false
+      sig?.addEventListener('abort', () => { localAborted = true }, { once: true })
+      return {
+        [Symbol.asyncIterator]() {
+          const inner = gate.iterable[Symbol.asyncIterator]()
+          return {
+            next: () => inner.next(),
+            return: () => {
+              localCleaned = true
+              return inner.return()
+            },
+          }
+        },
+      }
+    }
     const gateway = new FakeTypertGateway()
     const origOpen = gateway.openWireStream.bind(gateway)
     gateway.openWireStream = async function (endpoint, payload, uplink, peer, sig, ctrl) {
-      if (endpoint === 'session/searchStream') return currentLocalGate.iterable
+      if (endpoint === 'session/searchStream') return makeTrackedLocal(currentLocalGate, sig)
       return origOpen(endpoint, payload, uplink, peer, sig, ctrl)
     }
     const relay = createControllableRelay()
@@ -4241,6 +4410,7 @@ test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, strea
     const res = await nextPromise
     assert.equal(res.done, true)
     assert.equal(relay.streams[0].aborted, true)
+    assert.equal(localAborted, true)
 
     currentLocalGate = createGate()
     const stream2 = await gateway.wireStream.open(
@@ -4259,6 +4429,44 @@ test('0.4.0-alpha.2 session/searchStream single-server merge: splits seen, strea
     })
     assert.equal((await pending2).done, false)
     await iter2.return()
-    assert.equal(relay.streams[1].aborted, true)
+    assert.equal(relay.streams[1].aborted, true, 'early return aborts remote stream')
+    assert.equal(localAborted, true, 'early return aborts local stream signal')
+    assert.equal(localCleaned, true, 'early return closes local stream iterator')
+
+    currentLocalGate = createGate()
+    const acBuffered = new AbortController()
+    const stream3 = await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'buffered-abort' } } },
+      undefined,
+      undefined,
+      acBuffered.signal,
+    )
+    const iter3 = stream3[Symbol.asyncIterator]()
+    const firstBuffered = iter3.next()
+    await waitForStream(relay, 3)
+    relay.streams[2].gate.push({
+      type: 'matches',
+      items: [{ sessionId: 'b1', field: 'title', snippet: 'first', highlights: [] }],
+    })
+    assert.equal((await firstBuffered).done, false)
+    relay.streams[2].gate.push({
+      type: 'matches',
+      items: [{ sessionId: 'b2', field: 'title', snippet: 'queued-1', highlights: [] }],
+    })
+    relay.streams[2].gate.push({
+      type: 'matches',
+      items: [{ sessionId: 'b3', field: 'title', snippet: 'queued-2', highlights: [] }],
+    })
+    currentLocalGate.push({
+      type: 'matches',
+      items: [{ sessionId: 'l-queued', field: 'title', snippet: 'local-queued', highlights: [] }],
+    })
+    await new Promise((r) => setTimeout(r, 15))
+    acBuffered.abort()
+    const afterAbort = await iter3.next()
+    assert.deepEqual(afterAbort, { done: true, value: undefined }, 'abort yields zero stale buffered frames')
+    assert.equal(relay.streams[2].aborted, true)
+    assert.equal(localAborted, true)
   }
 })

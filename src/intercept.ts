@@ -4385,6 +4385,27 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
   }
   type RemoteFileScope = { serverId: string; sessionId: string; hostId?: string }
   const remoteSessionCwds = new Map<string, RemoteSessionCwd>()
+  const remoteArchivedByServer = new Map<string, Set<string>>()
+  const noteRemoteWorkspaceArchived = (serverId: string, frame: unknown): void => {
+    if (serverId === '' || !isPlainObject(frame)) return
+    let rawIds: unknown
+    if (
+      (frame.type === 'baseline' || frame.type === 'replace' || frame.type === 'snapshot') &&
+      isPlainObject(frame.value) &&
+      Array.isArray(frame.value.archivedSessionIds)
+    ) {
+      rawIds = frame.value.archivedSessionIds
+    } else if (frame.type === 'archived' && Array.isArray(frame.archivedSessionIds)) {
+      rawIds = frame.archivedSessionIds
+    } else {
+      return
+    }
+    const set = new Set<string>()
+    for (const id of rawIds as unknown[]) {
+      if (typeof id === 'string' && id !== '') set.add(id)
+    }
+    remoteArchivedByServer.set(serverId, set)
+  }
   const knownVirtualSessionsByServer = new Map<string, Set<string>>()
   const MAX_KNOWN_VIRTUAL_SESSIONS_PER_SERVER = 2000
   const rememberVirtualSessionId = (virtualId: unknown): void => {
@@ -4760,6 +4781,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     for (const [vid, rec] of [...remoteSessionCwds]) {
       if (rec.serverId === serverId) remoteSessionCwds.delete(vid)
     }
+    remoteArchivedByServer.delete(serverId)
     if (lastFollowedSession?.kind === 'remote' && lastFollowedSession.serverId === serverId) {
       lastFollowedSession = undefined
     }
@@ -4950,6 +4972,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         }
         if (state === 'offline') {
           if (sid !== undefined) {
+            remoteArchivedByServer.delete(sid)
             historyCache?.markServerOffline(sid)
             prewarmScheduler?.onServerOffline(sid)
           }
@@ -5017,6 +5040,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             return
           }
           if (state === 'offline') {
+            remoteArchivedByServer.delete(serverId)
             historyCache?.markServerOffline(serverId)
             prewarmScheduler?.onServerOffline(serverId)
             return
@@ -5044,6 +5068,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
           entryServerIds.delete(entryId)
           if (oldServerId !== undefined && !entries.some((candidate) => candidate.serverId === oldServerId)) {
             if (transientOfflineServers.has(oldServerId)) {
+              remoteArchivedByServer.delete(oldServerId)
               historyCache?.markServerOffline(oldServerId)
               prewarmScheduler?.onServerOffline(oldServerId)
             } else {
@@ -6828,15 +6853,57 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
     return { args: { ...args, location: { ...args.location, hostId: hostParts.id } } }
   }
 
+  const resolveRemoteArchivedIds = async (
+    serverId: string,
+    client: RelayClient,
+    parentSignal: AbortSignal,
+  ): Promise<ReadonlySet<string>> => {
+    const cached = remoteArchivedByServer.get(serverId)
+    if (cached !== undefined) return cached
+    const snapshotAbort = createLinkedAbort(parentSignal)
+    let iterator: AsyncIterator<unknown> | undefined
+    try {
+      const stream = client.openStream('workspace', 'follow', {}, snapshotAbort.signal)
+      iterator = stream[Symbol.asyncIterator]()
+      while (!snapshotAbort.signal.aborted) {
+        const step = await iterator.next()
+        if (step.done) break
+        const frame = step.value
+        if (!isPlainObject(frame)) continue
+        if (frame.type === 'baseline' || frame.type === 'replace' || frame.type === 'snapshot') {
+          const set = new Set<string>()
+          if (isPlainObject(frame.value) && Array.isArray(frame.value.archivedSessionIds)) {
+            for (const id of frame.value.archivedSessionIds) {
+              if (typeof id === 'string' && id !== '') set.add(id)
+            }
+          }
+          return set
+        }
+      }
+      return new Set<string>()
+    } catch {
+      return new Set<string>()
+    } finally {
+      snapshotAbort.abort()
+      snapshotAbort.dispose()
+      if (iterator !== undefined) {
+        void Promise.resolve(iterator.return?.()).catch(() => {})
+      }
+    }
+  }
+
   async function* mergedSessionSearchStream(
     local: AsyncIterable<unknown>,
     targets: ReadonlyArray<{ serverId: string; client: RelayClient }>,
     remoteArgsByServer: Map<string, unknown>,
-    signal: AbortSignal | undefined,
+    childAbort: { signal: AbortSignal; abort: () => void; dispose: () => void },
   ): AsyncGenerator<unknown, void, undefined> {
-    if (signal?.aborted === true) return
+    if (childAbort.signal.aborted) {
+      childAbort.abort()
+      childAbort.dispose()
+      return
+    }
     const endpoint = 'session/searchStream'
-    const childAbort = createLinkedAbort(signal)
     const channel = createFrameChannel()
     const emittedSessionIds = new Set<string>()
     let localDone: SearchStreamDoneState | undefined
@@ -6915,10 +6982,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         if (closed || childAbort.signal.aborted) return
         if (!receivedAnyFrame && error instanceof RelayError && SEARCH_STREAM_UNSUPPORTED_CODES.has(error.code)) {
           const request = isPlainObject(remoteArgs) && isPlainObject(remoteArgs.request) ? remoteArgs.request : {}
-          if (request.archived === 'only') {
-            remoteDones.push({ hasMore: false, available: true, complete: true })
-            return
-          }
+          const archivedMode: 'exclude' | 'include' | 'only' =
+            request.archived === 'include' || request.archived === 'only' ? request.archived : 'exclude'
           const query = typeof request.query === 'string' ? request.query : ''
           const seenSet = new Set(
             Array.isArray(request.seen)
@@ -6926,6 +6991,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               : [],
           )
           try {
+            const archivedSet =
+              archivedMode === 'include' ? undefined : await resolveRemoteArchivedIds(serverId, client, childAbort.signal)
+            if (closed || childAbort.signal.aborted) return
             const value = await client.invoke('session', 'search', { request: { query } }, childAbort.signal)
             if (closed || childAbort.signal.aborted) return
             const rawItems = isPlainObject(value) && Array.isArray(value.items) ? value.items : []
@@ -6933,6 +7001,8 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             for (const item of rawItems) {
               if (!isPlainObject(item) || typeof item.sessionId !== 'string' || item.sessionId === '') continue
               if (seenSet.has(item.sessionId)) continue
+              if (archivedMode === 'exclude' && archivedSet!.has(item.sessionId)) continue
+              if (archivedMode === 'only' && !archivedSet!.has(item.sessionId)) continue
               items.push({ ...normalizeLegacySearchItem(item), sessionId: toVirtual(serverId, item.sessionId) })
             }
             if (items.length > 0) {
@@ -6962,8 +7032,9 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
 
     try {
       while (true) {
+        if (closed || (!localFailed && childAbort.signal.aborted)) return
         const step = await channel.next()
-        if (step.done) return
+        if (step.done || closed || (!localFailed && childAbort.signal.aborted)) return
         yield step.value
       }
     } finally {
@@ -6971,6 +7042,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       childAbort.signal.removeEventListener('abort', onChildAbort)
       childAbort.abort()
       childAbort.dispose()
+      channel.end()
       if (localIterator !== undefined) {
         void Promise.resolve(localIterator.return?.()).catch(() => {})
       }
@@ -7265,10 +7337,22 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
         )
         const localPayload = isPlainObject(payload) ? { ...payload, args: localArgs } : payload
         const open = chainTarget.openWireStream as (this: unknown, ...callArgs: unknown[]) => unknown
+        const childAbort = createLinkedAbort(signal)
         return (async (): Promise<unknown> => {
-          const local = await open.call(raw, endpoint, localPayload, uplink, peer, signal, control, uplinkWindow)
-          if (!isAsyncIterable(local)) return local
-          return mergedSessionSearchStream(local, targets, remoteArgsByServer, signal)
+          let local: unknown
+          try {
+            local = await open.call(raw, endpoint, localPayload, uplink, peer, childAbort.signal, control, uplinkWindow)
+          } catch (error) {
+            childAbort.abort()
+            childAbort.dispose()
+            throw error
+          }
+          if (!isAsyncIterable(local)) {
+            childAbort.abort()
+            childAbort.dispose()
+            return local
+          }
+          return mergedSessionSearchStream(local, targets, remoteArgsByServer, childAbort)
         })()
       }
       if (endpoint === 'session/follow') {
@@ -7362,8 +7446,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
               removedEnvironmentEpochsByServer,
               lang: options.lang,
               onRemoteFrame: (sid, ep, frame) => {
-                if (ep === 'workspace/follow') prewarmScheduler?.noteWorkspaceFrame(sid, frame)
-                else {
+                if (ep === 'workspace/follow') {
+                  noteRemoteWorkspaceArchived(sid, frame)
+                  prewarmScheduler?.noteWorkspaceFrame(sid, frame)
+                } else {
                   noteRemoteControlWorkingDirectoryHosts(sid, frame)
                   prewarmScheduler?.noteControlFrame(sid, frame)
                 }
@@ -7388,8 +7474,10 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
             workspaceEpochState: epochState,
             lang: options.lang,
             onRemoteFrame: (sid, ep, frame) => {
-              if (ep === 'workspace/follow') prewarmScheduler?.noteWorkspaceFrame(sid, frame)
-              else {
+              if (ep === 'workspace/follow') {
+                noteRemoteWorkspaceArchived(sid, frame)
+                prewarmScheduler?.noteWorkspaceFrame(sid, frame)
+              } else {
                 noteRemoteControlWorkingDirectoryHosts(sid, frame)
                 prewarmScheduler?.noteControlFrame(sid, frame)
               }
@@ -7750,6 +7838,7 @@ export function installIntercept(options: InstallInterceptOptions): InterceptHan
       installed = false
       offRememberSummary()
       remoteSessionCwds.clear()
+      remoteArchivedByServer.clear()
       attachedChildrenByParent.clear()
       knownVirtualSessionsByServer.clear()
       eventRemovalSinks.clear()

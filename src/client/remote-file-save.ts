@@ -608,8 +608,20 @@ function resolveSessionHostId(ctx: ClientContext, sessionId: SessionId): string 
   return undefined
 }
 
-function resolveEffectiveHostId(ctx: ClientContext, sessionId: SessionId, hostId: string | undefined): string | undefined {
-  if (typeof hostId === 'string' && hostId !== '') return hostId
+function explicitHostIdOf(hostId: string | undefined): string | undefined {
+  return typeof hostId === 'string' && hostId !== '' ? hostId : undefined
+}
+
+function resolveEffectiveHostId(
+  ctx: ClientContext,
+  files: RemoteFilesFace | undefined,
+  sessionId: SessionId,
+  hostId: string | undefined,
+): string | undefined {
+  const explicit = explicitHostIdOf(hostId)
+  if (explicit !== undefined) return explicit
+  const style = files !== undefined ? resolveWorkspaceFilesWireStyle(ctx, files) : detectWorkspaceFilesWireStyle(ctx)
+  if (style !== 'location') return undefined
   return resolveSessionHostId(ctx, sessionId)
 }
 
@@ -676,6 +688,7 @@ function workspaceFileTargetFor(
 async function invokeWorkspaceFile<T extends { readonly ok: boolean; readonly error?: { readonly code?: string } }>(
   ctx: ClientContext,
   files: RemoteFilesFace,
+  sessionId: SessionId,
   path: string,
   hostId: string | undefined,
   call: (target: WorkspaceFileTarget) => Promise<T>,
@@ -686,17 +699,21 @@ async function invokeWorkspaceFile<T extends { readonly ok: boolean; readonly er
   }
   const style = resolveWorkspaceFilesWireStyle(ctx, files)
   const nextStyle: WorkspaceFilesWireStyle = style === 'location' ? 'path' : 'location'
+  const retryTarget = (): WorkspaceFileTarget => {
+    const inferredHostId = nextStyle === 'location' ? resolveSessionHostId(ctx, sessionId) : undefined
+    return workspaceFileTargetFor(nextStyle, path, inferredHostId)
+  }
   try {
     const result = await call(workspaceFileTargetFor(style, path, undefined))
     if (!result.ok && isRecord(result.error) && isArgumentsInvalidCode(result.error.code)) {
       workspaceFilesWireStyle.set(files, nextStyle)
-      return await call(workspaceFileTargetFor(nextStyle, path, undefined))
+      return await call(retryTarget())
     }
     return result
   } catch (error) {
     if (!isArgumentsInvalidError(error)) throw error
     workspaceFilesWireStyle.set(files, nextStyle)
-    return await call(workspaceFileTargetFor(nextStyle, path, undefined))
+    return await call(retryTarget())
   }
 }
 
@@ -709,7 +726,7 @@ function statRemoteFile(
 ): Promise<RemoteStatWindow> | undefined {
   const statMethod = files.stat
   if (typeof statMethod !== 'function') return undefined
-  return invokeWorkspaceFile(ctx, files, path, hostId, (target) => statMethod.call(files, sessionId, target, undefined))
+  return invokeWorkspaceFile(ctx, files, sessionId, path, hostId, (target) => statMethod.call(files, sessionId, target, undefined))
 }
 
 function readWholeRemoteFile(
@@ -721,7 +738,7 @@ function readWholeRemoteFile(
   maxBytes?: number,
 ): Promise<Uint8Array> {
   return collectRemoteFile(
-    (range) => invokeWorkspaceFile(ctx, files, path, hostId, (target) => files.readBytes(sessionId, target, { range }, undefined)),
+    (range) => invokeWorkspaceFile(ctx, files, sessionId, path, hostId, (target) => files.readBytes(sessionId, target, { range }, undefined)),
     DOWNLOAD_CHUNK_BYTES,
     maxBytes,
   )
@@ -805,7 +822,7 @@ export function createRemoteFileActions(ctx: ClientContext, env: RemoteFileActio
   const statSize = async (sessionId: SessionId, path: string, hostId?: string): Promise<number | undefined> => {
     const files = resolveFilesFace(ctx)
     if (files === undefined) return undefined
-    const effectiveHostId = resolveEffectiveHostId(ctx, sessionId, hostId)
+    const effectiveHostId = resolveEffectiveHostId(ctx, files, sessionId, hostId)
     const pending = statRemoteFile(ctx, files, sessionId, path, effectiveHostId)
     if (pending === undefined) return undefined
     try {
@@ -819,7 +836,8 @@ export function createRemoteFileActions(ctx: ClientContext, env: RemoteFileActio
   }
 
   const download = async (sessionId: SessionId, path: string, hostId?: string): Promise<FileActionOutcome> => {
-    const effectiveHostId = resolveEffectiveHostId(ctx, sessionId, hostId)
+    const files = resolveFilesFace(ctx)
+    const effectiveHostId = resolveEffectiveHostId(ctx, files, sessionId, hostId)
     const doc = globalDocumentOf(env)
     const win = globalWindowOf(env)
     const viaGateway = win !== undefined && doc !== undefined
@@ -849,7 +867,6 @@ export function createRemoteFileActions(ctx: ClientContext, env: RemoteFileActio
         return 'downloaded'
       }
     }
-    const files = resolveFilesFace(ctx)
     if (files === undefined) throw new Error('remote-unavailable')
     const data = await readWholeRemoteFile(ctx, files, sessionId, path, effectiveHostId)
     saveBytes(data, path, doc, env)
@@ -871,7 +888,8 @@ export function createRemoteFileActions(ctx: ClientContext, env: RemoteFileActio
 
   const share = async (sessionId: SessionId, path: string, hostId?: string): Promise<FileActionOutcome> => {
     if (disposed) return 'aborted'
-    const effectiveHostId = resolveEffectiveHostId(ctx, sessionId, hostId)
+    const files = resolveFilesFace(ctx)
+    const effectiveHostId = resolveEffectiveHostId(ctx, files, sessionId, hostId)
     const key = shareFileKey(sessionId, path, effectiveHostId)
     const nav = globalNavigatorOf(env)
     const cached = readyCache.get(key)
@@ -885,14 +903,13 @@ export function createRemoteFileActions(ctx: ClientContext, env: RemoteFileActio
       }
       if (outcome === 'ready') {
         if (disposed) return 'aborted'
-        return await download(sessionId, path, effectiveHostId)
+        return await download(sessionId, path, hostId)
       }
       return outcome
     }
     if (cached !== undefined) deleteReadyEntry(key)
     const fileName = downloadFileNameOf(path)
-    if (!canWebShareFileName(fileName, nav)) return download(sessionId, path, effectiveHostId)
-    const files = resolveFilesFace(ctx)
+    if (!canWebShareFileName(fileName, nav)) return download(sessionId, path, hostId)
     if (files === undefined) throw new Error('remote-unavailable')
     const pendingStat = statRemoteFile(ctx, files, sessionId, path, effectiveHostId)
     if (pendingStat !== undefined) {
@@ -900,20 +917,21 @@ export function createRemoteFileActions(ctx: ClientContext, env: RemoteFileActio
       if (!stated.ok) throw new Error(stated.error.code ?? 'workspace-file/stat-failed')
       const size = stated.value.bytes ?? stated.value.byteLength ?? stated.value.size
       if (typeof size !== 'number' || !Number.isFinite(size) || size > WEB_SHARE_MAX_BYTES) {
-        return download(sessionId, path, effectiveHostId)
+        return download(sessionId, path, hostId)
       }
     }
     let data: Uint8Array
     try {
-      data = await readWholeRemoteFile(ctx, files, sessionId, path, effectiveHostId, WEB_SHARE_MAX_BYTES)
+      const currentHostId = resolveEffectiveHostId(ctx, files, sessionId, hostId)
+      data = await readWholeRemoteFile(ctx, files, sessionId, path, currentHostId, WEB_SHARE_MAX_BYTES)
     } catch (error) {
       if (error instanceof RemoteFileTooLargeError
         || (error instanceof Error && error.message === 'workspace-file/too-large')) {
-        return download(sessionId, path, effectiveHostId)
+        return download(sessionId, path, hostId)
       }
       throw error
     }
-    if (data.byteLength > WEB_SHARE_MAX_BYTES) return download(sessionId, path, effectiveHostId)
+    if (data.byteLength > WEB_SHARE_MAX_BYTES) return download(sessionId, path, hostId)
     const file = new File([data as unknown as BlobPart], fileName, { type: shareMimeTypeForFileName(fileName) })
     if (nav !== undefined && typeof nav.canShare === 'function') {
       let allowed = false
@@ -922,12 +940,13 @@ export function createRemoteFileActions(ctx: ClientContext, env: RemoteFileActio
       } catch {
         allowed = false
       }
-      if (!allowed) return download(sessionId, path, effectiveHostId)
+      if (!allowed) return download(sessionId, path, hostId)
     }
     const outcome = await performShare(nav, file)
     if (outcome === 'ready') {
       if (disposed) return 'aborted'
-      setReadyEntry(key, file)
+      const readyKey = shareFileKey(sessionId, path, resolveEffectiveHostId(ctx, files, sessionId, hostId))
+      setReadyEntry(readyKey, file)
       trimReadyCache()
     }
     return outcome
@@ -938,15 +957,16 @@ export function createRemoteFileActions(ctx: ClientContext, env: RemoteFileActio
     share,
     statSize,
     smart: async (sessionId, path, hostId) => {
-      const effectiveHostId = resolveEffectiveHostId(ctx, sessionId, hostId)
+      const files = resolveFilesFace(ctx)
+      const effectiveHostId = resolveEffectiveHostId(ctx, files, sessionId, hostId)
       const key = shareFileKey(sessionId, path, effectiveHostId)
       const nav = globalNavigatorOf(env)
       const cached = readyCache.get(key)
       if (cached !== undefined && cached.expiresAt <= now()) deleteReadyEntry(key)
       if ((cached !== undefined && cached.expiresAt > now()) || canWebShareFileName(downloadFileNameOf(path), nav)) {
-        return share(sessionId, path, effectiveHostId)
+        return share(sessionId, path, hostId)
       }
-      return download(sessionId, path, effectiveHostId)
+      return download(sessionId, path, hostId)
     },
     dispose: () => {
       disposed = true
