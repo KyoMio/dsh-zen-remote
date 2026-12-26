@@ -55,7 +55,7 @@
 - **本仓库只管「壳」和「通道」**：配对认证、令牌、限流、PWA 安装清单、service worker、首帧安全区注入；
 - **排版全部交给界面半边**：字号、弹窗、composer 外观、气泡样式这些「长什么样」的规则一律不在本仓库管。
 
-这不是设计初衷，是一次热修的结果：`pwa/app.css` 早期有 163 行,和界面半边抢同一批元素的样式,现在裁到 95 行,只剩壳级规则(iOS 输入框防缩放、安全区滚动补偿、pinch 缩放变量、代码块横向滚动)。裁剪时漏了一处——网关 `lan-gate-server.cjs` 里还内联着一份没人记得的 `DEVICE_CSS` 副本,和裁剪前的 `app.css` 一样,其中一条「全屏弹窗」规则会把**任何**带 `role="dialog" aria-modal="true"` 的浮层撑满整个视口,包括界面半边自己的会话信息卡——症状是「经网关访问时信息卡整卡溢出屏幕、直连 DSH 却正常」,看着像内核差异,其实是网关注入的这份死代码在捣鬼。这份 `DEVICE_CSS` 现已整体删除。
+这不是设计初衷，是一次热修的结果：`pwa/app.css` 早期有 163 行,和界面半边抢同一批元素的样式,裁剪剥离排版规则后目前保留约 155 行壳级规则(iOS 输入框防缩放、安全区滚动补偿、pinch 缩放变量、代码块横向滚动与启动/离线壳级样式)。裁剪时漏了一处——网关 `lan-gate-server.cjs` 里还内联着一份没人记得的 `DEVICE_CSS` 副本,和裁剪前的 `app.css` 一样,其中一条「全屏弹窗」规则会把**任何**带 `role="dialog" aria-modal="true"` 的浮层撑满整个视口,包括界面半边自己的会话信息卡——症状是「经网关访问时信息卡整卡溢出屏幕、直连 DSH 却正常」,看着像内核差异,其实是网关注入的这份死代码在捣鬼。这份 `DEVICE_CSS` 现已整体删除。
 
 手势也重新分了工:下拉刷新已经从 `touch-gestures.js` 里整体移除(用户反馈:不小心多滑一下就触发全页重载,把人从对话中间弹回会话列表);左缘右滑返回的 24px 边缘热区也让了出来,现在归界面半边的手势系统(关掉打开的浮层、或回到会话列表),本仓库这边原来的边缘返回本来就对 DSH 的前端路由不起作用(`history.back()` 在单页应用里是空操作)。捏合缩放字体保留在本仓库。
 
@@ -600,7 +600,7 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 
 - 统一只用 `zr-net://` 一种 scheme，默认按主机名推断传输：回环 / 内网 IPv4 / 链路本地 / IPv6 ULA / CGNAT（Tailscale 的 `100.64.0.0/10`）/ `localhost` / `.local` / `.lan` 走明文，其余公网地址走 TLS。`?tls=0` / `?tls=1` 只在需要推翻主机默认推断时附加——公网明文站（如裸公网 IP 直连网关）的链接必然带 `?tls=0`，私网 IP 挂了 TLS 反代则带 `?tls=1`。省略 `:port` 一律按 19393 处理；经标准端口反代（HTTPS 443 / HTTP 80）的链接会显式带 `:443` / `:80`，避免被误回落到 19393。
 - 历史 scheme `zr-nets://…`（强制 TLS，wss / https）与 `zr-net+insecure://…`（强制明文 HTTP/WS）仍能被解析，旧链接继续可用；但它们只是向后兼容的读取口径，新建链接不再使用这两种前缀——一律以网关控制台输出的 `zr-net://` 链接为准。
-- 自建 `gateway-server` 默认支持**单端口（`19393/tcp`）原生 TLS**，也继续兼容 HTTP/WS 直连与外置 Nginx/Caddy 反代：管理员可挂载 `/certs` 目录或直接在控制台「网关管理 → TLS 与证书」（与「网关设置」「发信服务」并列的顶级标签页）上传/选择证书热开启 HTTPS/WSS，无需为了套反代放弃 `19393/tcp` 与 `19393/udp` + `19394/udp` 的统一端口方案。TLS 模式下节点严格校验证书信任链和主机名，失败不会静默改走明文；HTTP/WS 不提供网关控制面的 TLS 身份验证，节点会话内容仍使用独立的端到端加密和本地 TOFU。
+- 自建 `gateway-server` 默认支持**单端口（`19393/tcp`）原生 TLS**，也继续兼容 HTTP/WS 直连与外置 Nginx/Caddy 反代：管理员可挂载 `/certs` 目录（`ZR_GATEWAY_CERT_DIR`）或直接在控制台「网关管理 → TLS 与证书」（与「网关设置」「发信服务」并列的顶级标签页）上传/选择证书热开启 HTTPS/WSS，无需为了套反代放弃 `19393/tcp` 与 `19393/udp` + `19394/udp` 的统一端口方案。TLS 模式下节点严格校验证书信任链和主机名，失败不会静默改走明文；HTTP/WS 不提供网关控制面的 TLS 身份验证，节点会话内容仍使用独立的端到端加密和本地 TOFU。
 - `#<joinKey>` 只是**首次入网凭证**：入网挑战应答握手用它完成身份绑定，此后从不在 URL 路径里明文传输。
 - 链接在网关 Web 控制台生成；解析实现见 `src/peer/crypto.ts` 的 `parseInviteUri`。
 - CLI 入网：`npx dsh-zen-remote setup`（未显式传 `--lang` / `ZEN_REMOTE_LANG` 时先交互选语言，TTY 下支持方向键操作；`--role peer` 默认提供 OAuth 浏览器 / SSH 设备码 + 终端二维码登录、选网/建网与边缘节点延迟探测，或切换 `zr-net://` 邀请链接），或 `dsh-zen-remote peer join --oauth` / `--oauth-browser` / `--oauth-device`（支持 `--network <id>` 与 `--relay <id|auto>`） / `<uri>`；`peer status` 查看本机 nodeId、准入状态与网内设备的连接路径；`peer trust <nodeId>` 在身份变更拦截后显式信任新身份；`peer leave` 退网。
@@ -669,7 +669,7 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 - 订阅接口 `/pwa/push/subscribe` 要求带有效的设备令牌 Cookie（也就是必须先配对成功），每台设备最多一条订阅，全局最多 20 条，防止陌生人往你服务器塞订阅、也防止借这个接口对外发请求。
 - 自动通知**默认不含对话正文**。开启 `pushSessionName` 会附带会话名称，开启 `pushSummary` 可能显示问题或回合摘要。手动调用和模型工具可以指定通知文字。Web Push 使用 VAPID 签名和 aes128gcm 端到端加密，浏览器解密后，系统可能在锁屏和通知中心展示内容。
 - 设备被吊销时，它的推送订阅一并删除；推送目标返回 404/410（订阅已失效）时网关会自动清掉这条订阅。Service Worker 侧还会监听 `pushsubscriptionchange` 自动使用缓存的 VAPID 公钥续订并重新上报 `/pwa/push/subscribe`（若设备已被吊销返回 401/403 则自动退订并触发 `dsh-pwa-auth-lost` 清理），页面侧通过 `dsh-pwa-vapid` 消息将最新 VAPID 公钥同步给 SW；点击通知（`notificationclick`）时若携带 `sessionId` 会聚焦已有窗口并投递会话路由消息（无窗口时按 `url` 打开对应会话）。
-- 手机上的推送和离线功能需要第 2 步配置的 HTTPS。自 [iOS 和 iPadOS 16.4](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/) 起，先「添加到主屏幕」，再从图标打开 Web App 并授权推送。插件通过 `Macintosh` 和 `maxTouchPoints > 1` 识别使用桌面 UA 的 iPad。设备识别无法判断系统是否支持推送。
+- 手机上的推送和离线功能需要第 2 步配置的 HTTPS。自 [iOS 和 iPadOS 16.4](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/) 起，先「添加到主屏幕」，再从图标打开 Web App 并授权推送。在非独立 Safari 标签页中弹出添加到主屏幕提示卡片并被用户关闭后，页面会通过 `localStorage` 的 `dsh-pwa-notif-snooze` 静默 7 天，避免每次打开都重复打扰。插件通过 `Macintosh` 和 `maxTouchPoints > 1` 识别使用桌面 UA 的 iPad。设备识别无法判断系统是否支持推送。
 - 「什么时候推」由可选宿主插件 `dsh-push.mjs` 决定：它监听 DSH 事件总线并调用本机 `/pwa/push/send`。分两条腿。**事件腿（默认开、必推）**：某个工具在等你授权（会话事件 `approval/asked` 在 5 秒内未等到配对的 `approval/decided`，默认 `5000` ms，可用 `DSH_PUSH_APPROVAL_GRACE_MS` 调整），或者模型调了 `ask_user_question` 在等你回答（会话事件 `tool/call`）——这两类不受去抖压制，子代理里发生的也照推。**回合结束（默认关）**：想要「干完活就响一下」的老行为，设 `DSH_PUSH_TURN_END=1`（1.0.3 之前这是默认行为，现在改成了要显式打开）；打开之后只有顶层会话会推，子代理跑完永远不推。算哪些事件仍由 `DSH_PUSH_EVENTS`（逗号分隔）配置，默认 `agent/turn-stopping`——官方文档定义的「回合即将关闭」检查点；DSH 版本不同导致事件名对不上时用它覆盖。`DSH_PUSH_DEBOUNCE_MS`（默认 15000）控制两条通知的最小间隔。想让通知带上这回合的结果摘要？设 `DSH_PUSH_SUMMARY=1`，正文会换成本回合的**最终文本回复**（只取 `text` 内容块，思考过程不会漏出来；整回合没说话就退回「最后执行了 <工具名>」；截 120 字）——推送 payload 本身是 aes128gcm 端到端加密的，Google/Apple 的推送服务器只见密文，剩下的暴露面是你自己的锁屏和通知中心（两大系统都支持「锁屏隐藏通知内容」，介意就开）。不装它也可以自己在任何脚本里 `curl -X POST http://127.0.0.1:3088/pwa/push/send -H 'Content-Type: application/json' -d '{"title":"DSH 任务完成"}'` 手动触发。
 - 「模型主动推送」由同一个 `dsh-push.mjs` 额外注册一个模型工具 `push_notify`（`title` 必填、`body` 可选），走的是同一条 `/pwa/push/send` 加密发送通道。工具描述里同时写清了**该调**和**不该调**的场景（只写前者会变成每回合都调），同一段文字还通过 `ctx.systemPrompt` 作为会话上下文再强化一遍，两处共用同一个常量、不会各改各的。宿主装了工具注册服务（`ctx.tools`）且没关闭时才会出现；`lan-gate.config.json` 的 `pushTool: false`（或环境变量 `DSH_PUSH_TOOL=0`）可以整体关掉。宿主侧限流独立于上面的自动推送：同一会话 60 秒内最多发 1 条，全部会话合计每小时最多 20 条，超出直接跳过（不发送、不算错误），避免模型高频调用把你手机刷成消息轰炸；发出去之后它会把去抖时钟拨到当下，所以紧跟其后的自动推送会被压掉。
 
@@ -726,7 +726,7 @@ zr-net://<host>[:port]/<networkId>[?tls=0|1][#<joinKey>]
 ## ⚙️ 本机测试
 
 ```bash
-npm test   # 起 mock 上游，跑 gateway/auth/push 三组测试：反代与注入、配对流程、推送发送
+npm test   # 运行全量测试（scripts/run-tests.mjs）与文档版本同步校验（scripts/sync-doc-version.mjs --check）
 ```
 
 ---
