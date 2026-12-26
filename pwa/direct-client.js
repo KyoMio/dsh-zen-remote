@@ -2,9 +2,29 @@
   'use strict'
   var pwa = window.__DSH_PWA__
   if (!pwa || !pwa.hosted) return
-  var iceUrlUtils = (window && window.__DSH_ICE_URL_UTILS__) || (typeof globalThis !== 'undefined' && globalThis.__DSH_ICE_URL_UTILS__)
-  if (!iceUrlUtils) return
   if (typeof window.RTCPeerConnection !== 'function') return
+  if (window.__DSH_DIRECT_CLIENT_STARTED__) return
+
+  function getIceUrlUtils() {
+    return (window && window.__DSH_ICE_URL_UTILS__) ||
+      (typeof globalThis !== 'undefined' && globalThis.__DSH_ICE_URL_UTILS__) ||
+      null
+  }
+
+  function isPreloadAuthLost() {
+    try {
+      return Boolean(window.__DSH_PWA__ && window.__DSH_PWA__.authLost === true)
+    } catch (e) {
+      return false
+    }
+  }
+
+  var booted = false
+
+  function bootDirectClient(iceUrlUtils) {
+    if (booted || window.__DSH_DIRECT_CLIENT_STARTED__ || isPreloadAuthLost()) return
+    booted = true
+    window.__DSH_DIRECT_CLIENT_STARTED__ = true
 
   var NativeFetch = window.fetch.bind(window)
   var NativeWebSocket = window.WebSocket
@@ -810,10 +830,6 @@
         }
       }
     }
-  }
-
-  function parseIceUrl(raw) {
-    return iceUrlUtils.parseIceUrl(raw)
   }
 
   function sanitizeIceServers(raw) {
@@ -1824,4 +1840,101 @@
   if (!isAuthLost()) {
     connectDirect()
   }
+  }
+
+  var initialUtils = getIceUrlUtils()
+  if (initialUtils) {
+    bootDirectClient(initialUtils)
+    return
+  }
+
+  if (isPreloadAuthLost()) return
+  if (typeof document === 'undefined' || !document.head || typeof document.createElement !== 'function' || typeof document.head.appendChild !== 'function') {
+    return
+  }
+
+  var UTILS_RETRY_DELAYS = [1000, 3000, 8000]
+  var preloadStopped = false
+  var utilsInFlight = false
+  var utilsRetryTimer = null
+  var utilsRetries = 0
+
+  function clearUtilsRetryTimer() {
+    if (utilsRetryTimer) {
+      if (typeof clearTimeout === 'function') clearTimeout(utilsRetryTimer)
+      utilsRetryTimer = null
+    }
+  }
+
+  function cleanupPreloadListeners() {
+    clearUtilsRetryTimer()
+    if (typeof window.removeEventListener === 'function') {
+      window.removeEventListener('dsh-pwa:auth-lost', onPreloadAuthLost)
+      window.removeEventListener('online', onPreloadOnline)
+    }
+  }
+
+  function onPreloadAuthLost() {
+    preloadStopped = true
+    cleanupPreloadListeners()
+  }
+
+  function onPreloadOnline() {
+    if (preloadStopped || booted || isPreloadAuthLost() || utilsInFlight) return
+    clearUtilsRetryTimer()
+    utilsRetries = 0
+    loadIceUrlUtilsScript()
+  }
+
+  function scheduleUtilsRetry() {
+    if (preloadStopped || booted || isPreloadAuthLost() || utilsInFlight || utilsRetryTimer) return
+    if (utilsRetries >= UTILS_RETRY_DELAYS.length) return
+    if (typeof setTimeout !== 'function') return
+    var delay = UTILS_RETRY_DELAYS[utilsRetries]
+    utilsRetries += 1
+    utilsRetryTimer = setTimeout(function () {
+      utilsRetryTimer = null
+      loadIceUrlUtilsScript()
+    }, delay)
+  }
+
+  function loadIceUrlUtilsScript() {
+    if (preloadStopped || booted || isPreloadAuthLost() || utilsInFlight) return
+    var existing = getIceUrlUtils()
+    if (existing) {
+      cleanupPreloadListeners()
+      bootDirectClient(existing)
+      return
+    }
+    utilsInFlight = true
+    var u = document.createElement('script')
+    u.src = '/pwa/ice-url-utils.js'
+    u.async = false
+    u.onload = function () {
+      utilsInFlight = false
+      if (preloadStopped || booted || isPreloadAuthLost()) return
+      var loaded = getIceUrlUtils()
+      if (loaded) {
+        cleanupPreloadListeners()
+        bootDirectClient(loaded)
+      } else {
+        scheduleUtilsRetry()
+      }
+    }
+    u.onerror = function () {
+      utilsInFlight = false
+      if (u.parentNode && typeof u.parentNode.removeChild === 'function') {
+        try { u.parentNode.removeChild(u) } catch (e) {}
+      }
+      scheduleUtilsRetry()
+    }
+    document.head.appendChild(u)
+  }
+
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('dsh-pwa:auth-lost', onPreloadAuthLost)
+    window.addEventListener('online', onPreloadOnline)
+  }
+
+  loadIceUrlUtilsScript()
 })()

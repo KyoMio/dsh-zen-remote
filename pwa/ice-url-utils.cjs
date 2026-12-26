@@ -69,7 +69,7 @@
     var query = queryAt >= 0 ? rest.slice(queryAt + 1) : ''
     if (authority.indexOf('/') >= 0 || authority.indexOf('#') >= 0 || authority.indexOf('@') >= 0) return null
     var transport = 'udp'
-    if (query !== '') {
+    if (queryAt >= 0) {
       if (scheme === 'stun' || scheme === 'stuns') return null
       var transportMatch = TURN_QUERY_RE.exec(query)
       if (!transportMatch) return null

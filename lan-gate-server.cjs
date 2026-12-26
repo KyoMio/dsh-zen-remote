@@ -2448,14 +2448,6 @@ function injectBootShell(html, lang, pathContext) {
   return html.slice(0, at) + BOOT_SHELL_STYLE + bootShellMarkup(lang, pathContext) + bootShellScript(lang) + html.slice(at)
 }
 
-function parseHostedIceUrl(raw) {
-  return iceUrlUtils.parseIceUrl(raw)
-}
-
-function validHostedIceHost(host) {
-  return iceUrlUtils.validIceHost(host)
-}
-
 function sanitizeHostedIceServers(raw) {
   return iceUrlUtils.normalizeIceServerList(raw)
 }
