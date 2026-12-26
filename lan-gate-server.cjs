@@ -2231,7 +2231,7 @@ function eachHtmlTag(html, fn, includeClosing) {
     var openEnd = findHtmlTagEnd(text, nameEnd)
     if (openEnd < 0) break
     var attrs = text.slice(nameEnd, openEnd)
-    var tag = { name: tagName, attrs: attrs, start: lt, end: openEnd + 1, closeStart: -1, closeEnd: -1 }
+    var tag = { name: tagName, attrs: attrs, start: lt, end: openEnd + 1, closeStart: -1, closeEnd: -1, foreignDepth: foreignDepth }
     var htmlRawText = RAW_TEXT_TAG[tagName] === true &&
       (nameEnd === len || /[\t\n\f\r />]/.test(text.charAt(nameEnd)))
     var selfClosing = isSelfClosingTag(attrs)
@@ -2597,12 +2597,14 @@ function getPwaBootEntry(lang, viaGateway) {
     '};window.__DSH_PWA__.vapidSubjectStatus="' + vapidSubjectStatus() + '"' +
     ';window.__DSH_PWA__.viaGateway=' + (viaGateway === true ? 'true' : 'false') + ';' + INJECT_JS
   var script = '<script>' + body + '</script>'
+  var bootTag = '<script>' + UUID_POLYFILL + '</script>' + script
   var entry = {
     key: key,
     script: script,
     bodyHash: hashText(body),
     digest: hashText(script + (viaGateway === true ? '|picker:browse-v1' : '|picker:native')),
-    bootTag: '<script>' + UUID_POLYFILL + '</script>' + script
+    bootTag: bootTag,
+    hasBodyTag: /<body[^>]*>/i.test(bootTag)
   }
   if (pwaBootCache.size >= PWA_BOOT_CACHE_MAX) {
     var oldest = pwaBootCache.keys().next().value
@@ -2658,10 +2660,11 @@ function scanUpstreamHtml(rawHtml, kind, viaGateway, collectSig) {
   var headInsert = -1
   var headClose = -1
   var firstAsset = -1
+  var firstBodyStart = -1
+  var firstBodyEnd = -1
   var identities = collectSig ? [] : null
   var shellHead = collectSig ? [] : null
   var inline = collectSig ? [] : null
-  var rawTextRanges = collectSig ? [] : null
   var hasEntryScript = false
   var scriptInvalid = false
   var emptyHash = collectSig ? (typeof EMPTY_STRING_HASH === 'string' ? EMPTY_STRING_HASH : hashText('')) : ''
@@ -2676,8 +2679,10 @@ function scanUpstreamHtml(rawHtml, kind, viaGateway, collectSig) {
     }
     if (tag.closing) return
     var cleanedPos = tag.start + delta
-    if (collectSig && RAW_TEXT_TAG[tagName] === true && tag.closeStart >= 0) {
-      rawTextRanges.push({ start: tag.end + delta, end: tag.closeStart + delta })
+    if (tagName === 'body' && firstBodyStart < 0 && tag.foreignDepth === 0) {
+      firstBodyStart = cleanedPos
+      firstBodyEnd = tag.end + delta
+      return
     }
     if (tagName === 'link') {
       var rel = readHtmlAttr(attrs, 'rel').toLowerCase()
@@ -2744,9 +2749,6 @@ function scanUpstreamHtml(rawHtml, kind, viaGateway, collectSig) {
         if (nextBody !== body) {
           edits.push({ start: tag.end, end: tag.closeStart, text: nextBody })
           delta += nextBody.length - body.length
-          if (collectSig && rawTextRanges.length) {
-            rawTextRanges[rawTextRanges.length - 1].end += nextBody.length - body.length
-          }
           body = nextBody
         }
       }
@@ -2771,10 +2773,11 @@ function scanUpstreamHtml(rawHtml, kind, viaGateway, collectSig) {
     headInsert: headInsert,
     headClose: headClose,
     firstAsset: firstAsset,
+    firstBodyStart: firstBodyStart,
+    firstBodyEnd: firstBodyEnd,
     identities: identities,
     shellHead: shellHead,
     inline: inline,
-    rawTextRanges: rawTextRanges,
     hasEntryScript: hasEntryScript,
     scriptInvalid: scriptInvalid
   }
@@ -3625,11 +3628,29 @@ function mergeOrderedSigItems(items, insertions) {
   return out
 }
 
-function posInsideRawText(pos, ranges) {
-  for (var i = 0; i < ranges.length; i++) {
-    if (pos >= ranges[i].start && pos <= ranges[i].end) return true
+function isUpstreamHtmlCacheable(req, upRes) {
+  if (!req || req.method !== 'GET') return false
+  if (!upRes || (upRes.statusCode || 0) !== 200) return false
+  var cc = String((upRes.headers && upRes.headers['cache-control']) || '')
+  if (cc) {
+    var directives = cc.split(',')
+    for (var i = 0; i < directives.length; i++) {
+      var name = directives[i].trim().split('=')[0].trim().toLowerCase()
+      if (name === 'private' || name === 'no-store') return false
+    }
   }
-  return false
+  return true
+}
+
+function evaluateInjectedHtml(html, pwaDigest) {
+  var graph = extractBootGraphFromHtml(html)
+  var bootSig = bootGraphSignatureFromGraph(graph)
+  var parsedManifest = parseBootManifestFromGraph(graph)
+  var structureValid = Boolean(bootSig) && Boolean(parsedManifest) && isLaunchStructureValid(html)
+  var etag = structureValid
+    ? weakEtagForSignature(launchSignatureFromHtml(html, bootSig, pwaDigest))
+    : null
+  return { structureValid: structureValid, etag: etag, bootManifest: parsedManifest }
 }
 
 function prepareHtmlInjection(upstreamBuf, kind, lang, viaGateway) {
@@ -3646,27 +3667,25 @@ function prepareHtmlInjection(upstreamBuf, kind, lang, viaGateway) {
   }
 
   var rawHtml = upstreamBuf.toString('utf8')
-  var bootGraph = extractBootGraphFromHtml(rawHtml)
-  var parsedManifest = parseBootManifestFromGraph(bootGraph)
-  var bootSig = bootGraphSignatureFromGraph(bootGraph)
   var hasSpaRootRaw = SPA_ROOT_RE.test(rawHtml)
-  if (parsedManifest) bootManifest = parsedManifest
-  else if (hasSpaRootRaw) bootManifest = null
-
   var scan = scanUpstreamHtml(rawHtml, kind, viaGateway, true)
   var cleaned = scan.cleaned
   var render
   var minInjectedBytes
   var structureValid = false
   var etag = null
+  var parsedManifest = null
+  var needsPostValidation = false
+  var cacheable = false
 
   if (scan.headInsert < 0) {
+    try { rememberBootManifestFromHtml(rawHtml) } catch (e) {}
     render = function () { return cleaned }
     minInjectedBytes = Buffer.byteLength(cleaned, 'utf8')
-    structureValid = Boolean(bootSig) && Boolean(parsedManifest) && isLaunchStructureValid(cleaned)
-    if (structureValid) {
-      etag = weakEtagForSignature(launchSignatureFromHtml(cleaned, bootSig, pwaEntry.digest))
-    }
+    var noHeadEval = evaluateInjectedHtml(cleaned, pwaEntry.digest)
+    structureValid = noHeadEval.structureValid
+    etag = noHeadEval.etag
+    parsedManifest = noHeadEval.bootManifest
   } else {
     var headTail = scan.headClose > scan.headInsert ? scan.headClose : cleaned.length
     var hasSpaRoot = SPA_ROOT_RE.test(cleaned)
@@ -3701,7 +3720,7 @@ function prepareHtmlInjection(upstreamBuf, kind, lang, viaGateway) {
         var manifestTag = manifestHref ? ('<link rel="manifest" href="' + esc(manifestHref) + '">') : MANIFEST_LINK
         return injectBootShell(part0 + manifestTag + tailAll, lang, pathContext)
       }
-      minInjectedBytes = Buffer.byteLength(render('', null), 'utf8')
+      minInjectedBytes = 0
     } else {
       var part1NoShell = afterManifestHead + cleaned.slice(headTail)
       render = function (manifestHref) {
@@ -3713,41 +3732,52 @@ function prepareHtmlInjection(upstreamBuf, kind, lang, viaGateway) {
     }
 
     var bootInsertPos = useFirstAsset ? scan.firstAsset : headTail
-    var pathologicalInsert = (willInjectBootShell && posInsideRawText(bodyAt, scan.rawTextRanges)) ||
-      posInsideRawText(bootInsertPos, scan.rawTextRanges) ||
-      posInsideRawText(headTail, scan.rawTextRanges)
+    var bodyBoundarySafe = !willInjectBootShell || (
+      scan.firstBodyStart >= 0 &&
+      bodyOpen === scan.firstBodyStart &&
+      bodyAt === scan.firstBodyEnd &&
+      bodyAt >= headTail &&
+      !pwaEntry.hasBodyTag
+    )
+    var safeFastPath = scan.headClose > scan.headInsert && bodyBoundarySafe
 
-    if (pathologicalInsert) {
-      var sampleHtml = render('', null)
-      structureValid = Boolean(bootSig) && Boolean(parsedManifest) && isLaunchStructureValid(sampleHtml)
-      if (structureValid) {
-        etag = weakEtagForSignature(launchSignatureFromHtml(sampleHtml, bootSig, pwaEntry.digest))
-      }
-    } else if (Boolean(bootSig) && Boolean(parsedManifest) && hasSpaRoot &&
-               (alreadyHasBootShell || willInjectBootShell) && !scan.scriptInvalid && scan.hasEntryScript) {
-      var bodyEnd = uniqueLaunchBodyCloseIndex(cleaned)
-      var suffixValid = bodyEnd >= 0 &&
-        scan.headClose >= 0 && scan.headClose <= bodyEnd &&
-        (!willInjectBootShell || bodyAt <= bodyEnd) &&
-        isValidLaunchSuffix(cleaned.slice(bodyEnd))
-      if (suffixValid) {
-        structureValid = true
-        var finalIdentities = mergeOrderedSigItems(scan.identities, [{ pos: headTail, values: INJECTED_LINKS_SIG.identities }])
-        var finalShellHead = mergeOrderedSigItems(scan.shellHead, [{ pos: headTail, values: INJECTED_LINKS_SIG.shellHead }])
-        var inlineInsertions = [{ pos: bootInsertPos, values: [UUID_POLYFILL_HASH, pwaEntry.bodyHash] }]
-        if (willInjectBootShell) {
-          if (bodyAt < bootInsertPos) inlineInsertions.unshift({ pos: bodyAt, values: [shellScriptHash] })
-          else inlineInsertions.push({ pos: bodyAt, values: [shellScriptHash] })
+    if (!safeFastPath) {
+      try { rememberBootManifestFromHtml(rawHtml) } catch (e) {}
+      needsPostValidation = true
+    } else {
+      var bootGraph = extractBootGraphFromHtml(cleaned)
+      parsedManifest = parseBootManifestFromGraph(bootGraph)
+      var bootSig = bootGraphSignatureFromGraph(bootGraph)
+      if (parsedManifest) bootManifest = parsedManifest
+      else if (hasSpaRootRaw) bootManifest = null
+
+      if (Boolean(bootSig) && Boolean(parsedManifest) && hasSpaRoot &&
+          (alreadyHasBootShell || willInjectBootShell) && !scan.scriptInvalid && scan.hasEntryScript) {
+        var bodyEnd = uniqueLaunchBodyCloseIndex(cleaned)
+        var suffixValid = bodyEnd >= 0 &&
+          scan.headClose >= 0 && scan.headClose <= bodyEnd &&
+          (!willInjectBootShell || bodyAt <= bodyEnd) &&
+          isValidLaunchSuffix(cleaned.slice(bodyEnd))
+        if (suffixValid) {
+          structureValid = true
+          var finalIdentities = mergeOrderedSigItems(scan.identities, [{ pos: headTail, values: INJECTED_LINKS_SIG.identities }])
+          var finalShellHead = mergeOrderedSigItems(scan.shellHead, [{ pos: headTail, values: INJECTED_LINKS_SIG.shellHead }])
+          var inlineInsertions = [{ pos: bootInsertPos, values: [UUID_POLYFILL_HASH, pwaEntry.bodyHash] }]
+          if (willInjectBootShell) {
+            if (bodyAt < bootInsertPos) inlineInsertions.unshift({ pos: bodyAt, values: [shellScriptHash] })
+            else inlineInsertions.push({ pos: bodyAt, values: [shellScriptHash] })
+          }
+          var finalInline = mergeOrderedSigItems(scan.inline, inlineInsertions)
+          var sigJson = JSON.stringify({
+            identities: finalIdentities,
+            shellHead: finalShellHead,
+            inline: finalInline,
+            boot: bootSig,
+            pwaBoot: pwaEntry.digest
+          })
+          etag = weakEtagForSignature(sigJson)
+          cacheable = true
         }
-        var finalInline = mergeOrderedSigItems(scan.inline, inlineInsertions)
-        var sigJson = JSON.stringify({
-          identities: finalIdentities,
-          shellHead: finalShellHead,
-          inline: finalInline,
-          boot: bootSig,
-          pwaBoot: pwaEntry.digest
-        })
-        etag = weakEtagForSignature(sigJson)
       }
     }
   }
@@ -3757,14 +3787,18 @@ function prepareHtmlInjection(upstreamBuf, kind, lang, viaGateway) {
     hasSpaRootRaw: hasSpaRootRaw,
     structureValid: structureValid,
     etag: etag,
+    pwaDigest: pwaEntry.digest,
+    needsPostValidation: needsPostValidation,
     minInjectedBytes: minInjectedBytes,
     render: render
   }
-  if (htmlInjectCache.size >= HTML_INJECT_CACHE_MAX) {
-    var oldestKey = htmlInjectCache.keys().next().value
-    if (oldestKey !== undefined) htmlInjectCache.delete(oldestKey)
+  if (cacheable) {
+    if (htmlInjectCache.size >= HTML_INJECT_CACHE_MAX) {
+      var oldestKey = htmlInjectCache.keys().next().value
+      if (oldestKey !== undefined) htmlInjectCache.delete(oldestKey)
+    }
+    htmlInjectCache.set(cacheKey, entry)
   }
-  htmlInjectCache.set(cacheKey, entry)
   return entry
 }
 // ---- plugin boot manifest + individual part cache ---------------------------
@@ -4487,10 +4521,39 @@ function sendUpstreamResponse(req, res, device, upRes, extraSetCookies) {
   var kind = device && (device.kind === 'phone' || device.kind === 'desktop') ? device.kind : undefined
   var viaGateway = Boolean(device)
   if (isHtml) {
+    var cacheableUpstream = isUpstreamHtmlCacheable(req, upRes)
     outHeaders['cache-control'] = 'no-store'
     delete outHeaders['etag']
     delete outHeaders['last-modified']
     var chunks = [], size = 0, done = false
+    function finishRenderedHtml(statusCode, html, pwaDigest) {
+      var evalRes = evaluateInjectedHtml(html, pwaDigest)
+      var directEtag = evalRes.etag
+      if (statusCode === 200 && directEtag) outHeaders['etag'] = directEtag
+      if (directEtag && statusCode === 200 && (req.method === 'GET' || req.method === 'HEAD') &&
+          String(req.headers['x-dsh-sw-revalidate'] || '') === '1' &&
+          ifNoneMatchMatches(req.headers['if-none-match'], directEtag)) {
+        delete outHeaders['content-length']
+        delete outHeaders['content-encoding']
+        var direct304Headers = sanitizeOutHeaders(req, { 'Cache-Control': 'no-store', 'ETag': directEtag })
+        var directUpstreamVary = outHeaders.vary !== undefined ? outHeaders.vary : outHeaders.Vary
+        if (directUpstreamVary !== undefined) direct304Headers['Vary'] = String(directUpstreamVary)
+        appendSetCookies(direct304Headers, extraSetCookies)
+        if (Buffer.byteLength(html, 'utf8') >= 1024) appendVaryAcceptEncoding(direct304Headers)
+        res.writeHead(304, direct304Headers)
+        res.end()
+        return
+      }
+      delete outHeaders['content-length']
+      var directBuf = Buffer.from(html, 'utf8')
+      maybeGzip(req, directBuf, outHeaders, function (payload) {
+        if (res.writableEnded || res.destroyed || res.headersSent) return
+        try {
+          res.writeHead(statusCode, outHeaders)
+          res.end(payload)
+        } catch (e) { try { res.end() } catch (e2) {} }
+      })
+    }
     upRes.on('data', function (chunk) {
       if (done) { return }
       size += chunk.length
@@ -4507,10 +4570,29 @@ function sendUpstreamResponse(req, res, device, upRes, extraSetCookies) {
       done = true
       try {
         var lang = langOf(req)
-        var prepared = prepareHtmlInjection(Buffer.concat(chunks), kind, lang, viaGateway)
+        var statusCode = upRes.statusCode || 502
+        var pathContext = bootPathContextFromReq(req)
+        var rawBufIn = Buffer.concat(chunks)
+        if (!cacheableUpstream) {
+          var directManifestHref = (device && device.role !== 'desktop-client' && kind !== 'desktop')
+            ? ('/pwa/manifest.json?handoff=' + encodeURIComponent(issueInstallHandoff(device)))
+            : ''
+          var directHtml = injectHtml(rawBufIn.toString('utf8'), kind, lang, directManifestHref, pathContext, viaGateway)
+          finishRenderedHtml(statusCode, directHtml, pwaBootDigest(lang, viaGateway))
+          return
+        }
+        var prepared = prepareHtmlInjection(rawBufIn, kind, lang, viaGateway)
+        if (prepared.needsPostValidation) {
+          var fallbackManifestHref = (device && device.role !== 'desktop-client' && kind !== 'desktop')
+            ? ('/pwa/manifest.json?handoff=' + encodeURIComponent(issueInstallHandoff(device)))
+            : ''
+          var fallbackHtml = prepared.render(fallbackManifestHref, pathContext)
+          finishRenderedHtml(statusCode, fallbackHtml, prepared.pwaDigest)
+          return
+        }
         var etag = prepared.etag
-        if ((upRes.statusCode || 0) === 200 && etag) outHeaders['etag'] = etag
-        if (etag && (upRes.statusCode || 0) === 200 && (req.method === 'GET' || req.method === 'HEAD') &&
+        if (statusCode === 200 && etag) outHeaders['etag'] = etag
+        if (etag && statusCode === 200 && (req.method === 'GET' || req.method === 'HEAD') &&
             String(req.headers['x-dsh-sw-revalidate'] || '') === '1' &&
             ifNoneMatchMatches(req.headers['if-none-match'], etag)) {
           delete outHeaders['content-length']
@@ -4521,7 +4603,7 @@ function sendUpstreamResponse(req, res, device, upRes, extraSetCookies) {
           appendSetCookies(notModifiedHeaders, extraSetCookies)
           var varyForGzip = prepared.minInjectedBytes >= 1024
           if (!varyForGzip) {
-            var estBytes = Buffer.byteLength(prepared.render('', bootPathContextFromReq(req)), 'utf8')
+            var estBytes = Buffer.byteLength(prepared.render('', pathContext), 'utf8')
             if (device && device.role !== 'desktop-client' && kind !== 'desktop') estBytes += 41
             varyForGzip = estBytes >= 1024
           }
@@ -4533,10 +4615,9 @@ function sendUpstreamResponse(req, res, device, upRes, extraSetCookies) {
         var manifestHref = (device && device.role !== 'desktop-client' && kind !== 'desktop')
           ? ('/pwa/manifest.json?handoff=' + encodeURIComponent(issueInstallHandoff(device)))
           : ''
-        var html = prepared.render(manifestHref, bootPathContextFromReq(req))
+        var html = prepared.render(manifestHref, pathContext)
         delete outHeaders['content-length']
         var rawBuf = Buffer.from(html, 'utf8')
-        var statusCode = upRes.statusCode || 502
         maybeGzip(req, rawBuf, outHeaders, function (payload) {
           if (res.writableEnded || res.destroyed || res.headersSent) return
           try {
