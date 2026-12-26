@@ -225,6 +225,7 @@ export function PeerOAuthPairing({
   hostedPresentation,
   hostedTicket,
   hostedTicketBusy,
+  hostedTicketFailed,
   onMintHostedTicket,
   onNetworkContextChange,
   disabled,
@@ -247,6 +248,7 @@ export function PeerOAuthPairing({
   hostedPresentation?: HostedPwaPresentation | undefined
   hostedTicket?: HostedSuccessTicket | null | undefined
   hostedTicketBusy?: boolean | undefined
+  hostedTicketFailed?: boolean | undefined
   onMintHostedTicket?: (() => void) | undefined
   onNetworkContextChange?: ((networkId: string | null) => void) | undefined
   disabled?: boolean | undefined
@@ -1047,6 +1049,7 @@ export function PeerOAuthPairing({
         hostedPresentation={hostedPresentation}
         hostedTicket={hostedTicket}
         hostedTicketBusy={hostedTicketBusy}
+        hostedTicketFailed={hostedTicketFailed}
         onMintHostedTicket={onMintHostedTicket}
         disabled={disabled}
       />}

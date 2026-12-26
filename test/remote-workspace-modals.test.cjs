@@ -4630,3 +4630,191 @@ test('CompactRemoteDirectoryBrowser real ModalDialog + useFocusTrap: inline form
   assert.equal(getActiveFocusTrapCount(), 0, 'unmounting dialog must remove active focus trap')
   assert.equal(doc.listenerCount('keydown'), 0, 'unmounting dialog must remove document keydown listener')
 })
+
+test('CompactRemoteDirectoryBrowser path edit shows visible Cancel button and exits edit mode on subdirectory navigation', async (t) => {
+  const prevDoc = globalThis.document
+  const prevWin = globalThis.window
+  const { doc, win } = createInteractiveModalDom()
+  globalThis.document = doc
+  globalThis.window = win
+  let mounted = null
+  t.after(() => {
+    mounted?.unmount()
+    globalThis.document = prevDoc
+    globalThis.window = prevWin
+  })
+
+  const harness = createReactHarness()
+  const load = createTsLoader({
+    react: harness.fakeReact,
+    'react/jsx-runtime': harness.fakeJsxRuntime,
+  })
+  const { CompactRemoteDirectoryBrowser } = load('client/workspace-manage/CompactRemoteDirectoryBrowser.tsx')
+  const tFn = makeTranslator('en')
+
+  let nextListDeferred = createDeferred()
+  let lastListSignal = null
+  let busy = false
+
+  mounted = mountInteractiveTree(
+    harness,
+    'dir-path-cancel',
+    () => CompactRemoteDirectoryBrowser({
+      open: true,
+      busy,
+      listDirectory: (_targetPath, signal) => {
+        lastListSignal = signal
+        return nextListDeferred.promise
+      },
+      onOpen() {},
+      onClose() {},
+      t: tFn,
+    }),
+    doc,
+  )
+
+  const byClass = (cls) => mounted.mountRoot.findAll((el) => el.className.split(/\s+/).includes(cls))
+  const byText = (tag, text) => mounted.mountRoot.findAll((el) => el.tagName === tag && el.textContent === text)
+  const byPlaceholder = (ph) => mounted.mountRoot.findAll((el) => el.tagName === 'INPUT' && el.getAttribute('placeholder') === ph)
+
+  mounted.settle()
+  nextListDeferred.resolve({
+    path: '/home/dev',
+    home: '/home/dev',
+    crumbs: [{ name: 'dev', path: '/home/dev', hidden: false }],
+    entries: [
+      { name: 'alpha', path: '/home/dev/alpha', hidden: false },
+      { name: 'beta', path: '/home/dev/beta', hidden: false },
+    ],
+    truncated: false,
+  })
+  await flushAsync()
+  mounted.settle()
+
+  // 1. Entering path edit mode renders Go + visible Cancel button in .zr-dir-pathForm
+  byText('BUTTON', 'Edit path')[0].props.onClick()
+  mounted.settle()
+  const pathForm = byClass('zr-dir-pathForm')[0]
+  assert.ok(pathForm, 'path edit form should be rendered')
+  const formButtons = pathForm.findAll((el) => el.tagName === 'BUTTON')
+  assert.deepEqual(
+    formButtons.map((btn) => ({ type: btn.getAttribute('type'), cls: btn.className, text: btn.textContent })),
+    [
+      { type: 'submit', cls: 'zr-dir-btn', text: 'Go' },
+      { type: 'button', cls: 'zr-dir-btn', text: 'Cancel' },
+    ],
+  )
+
+  // Editing draft then clicking Cancel restores breadcrumbs, resets draft, and restores focus to Edit path
+  byPlaceholder('Enter remote absolute path')[0].props.onChange({ target: { value: '/unsaved/draft' } })
+  mounted.settle()
+  formButtons[1].props.onClick()
+  mounted.settle()
+  assert.equal(byClass('zr-dir-pathForm').length, 0, 'Cancel button must exit editingPath')
+  assert.equal(byClass('zr-dir-crumbs').length, 1, 'Cancel button must restore breadcrumbs')
+  assert.equal(doc.activeElement, byText('BUTTON', 'Edit path')[0], 'Cancel button must restore focus to Edit path')
+
+  // Re-opening Edit path confirms draft was reset to current listing path
+  byText('BUTTON', 'Edit path')[0].props.onClick()
+  mounted.settle()
+  assert.equal(byPlaceholder('Enter remote absolute path')[0].value, '/home/dev')
+
+  // Cancel button aborts an in-flight manual path jump just like Escape
+  const jumpDeferred = createDeferred()
+  nextListDeferred = jumpDeferred
+  byClass('zr-dir-pathForm')[0].props.onSubmit({ preventDefault() {} })
+  mounted.settle()
+  const jumpSignal = lastListSignal
+  byClass('zr-dir-pathForm')[0].findAll((el) => el.tagName === 'BUTTON')[1].props.onClick()
+  mounted.settle()
+  assert.equal(jumpSignal?.aborted, true, 'Cancel button must abort in-flight manual path jump')
+  assert.equal(byClass('zr-dir-pathForm').length, 0)
+
+  // 2. Clicking subdirectory enter button while in editingPath exits editingPath and updates breadcrumbs + draft
+  byText('BUTTON', 'Edit path')[0].props.onClick()
+  mounted.settle()
+  byPlaceholder('Enter remote absolute path')[0].props.onChange({ target: { value: '/stale/draft' } })
+  mounted.settle()
+  nextListDeferred = createDeferred()
+  byClass('zr-dir-entryEnter')[0].props.onClick()
+  mounted.settle()
+  nextListDeferred.resolve({
+    path: '/home/dev/alpha',
+    home: '/home/dev',
+    crumbs: [
+      { name: 'dev', path: '/home/dev', hidden: false },
+      { name: 'alpha', path: '/home/dev/alpha', hidden: false },
+    ],
+    entries: [{ name: 'nested', path: '/home/dev/alpha/nested', hidden: false }],
+    truncated: false,
+  })
+  await flushAsync()
+  mounted.settle()
+  assert.equal(byClass('zr-dir-pathForm').length, 0, 'entering subdirectory via enter button must exit editingPath')
+  assert.deepEqual(byClass('zr-dir-crumb').map((el) => el.textContent), ['Home', 'alpha'])
+
+  // Re-opening Edit path shows the new subdirectory path
+  byText('BUTTON', 'Edit path')[0].props.onClick()
+  mounted.settle()
+  assert.equal(byPlaceholder('Enter remote absolute path')[0].value, '/home/dev/alpha')
+
+  // 3. Double-clicking subdirectory row while in editingPath also exits editingPath
+  nextListDeferred = createDeferred()
+  byClass('zr-dir-entryMain')[0].props.onDoubleClick()
+  mounted.settle()
+  nextListDeferred.resolve({
+    path: '/home/dev/alpha/nested',
+    home: '/home/dev',
+    crumbs: [
+      { name: 'dev', path: '/home/dev', hidden: false },
+      { name: 'alpha', path: '/home/dev/alpha', hidden: false },
+      { name: 'nested', path: '/home/dev/alpha/nested', hidden: false },
+    ],
+    entries: [],
+    truncated: false,
+  })
+  await flushAsync()
+  mounted.settle()
+  assert.equal(byClass('zr-dir-pathForm').length, 0, 'double-clicking subdirectory must exit editingPath')
+  assert.deepEqual(byClass('zr-dir-crumb').map((el) => el.textContent), ['Home', 'alpha', 'nested'])
+
+  // 4. Typing in pathInput while a subdirectory load is in-flight preserves editingPath and user draft
+  byText('BUTTON', 'Edit path')[0].props.onClick()
+  mounted.settle()
+  byClass('zr-dir-pathForm')[0].findAll((el) => el.tagName === 'BUTTON')[1].props.onClick()
+  mounted.settle()
+  // Go back to /home/dev so we have entries to click
+  nextListDeferred = createDeferred()
+  byClass('zr-dir-crumb')[0].props.onClick()
+  nextListDeferred.resolve({
+    path: '/home/dev',
+    home: '/home/dev',
+    crumbs: [{ name: 'dev', path: '/home/dev', hidden: false }],
+    entries: [{ name: 'beta', path: '/home/dev/beta', hidden: false }],
+    truncated: false,
+  })
+  await flushAsync()
+  mounted.settle()
+
+  byText('BUTTON', 'Edit path')[0].props.onClick()
+  mounted.settle()
+  nextListDeferred = createDeferred()
+  byClass('zr-dir-entryEnter')[0].props.onClick()
+  mounted.settle()
+  byPlaceholder('Enter remote absolute path')[0].props.onChange({ target: { value: '/typed/during/nav' } })
+  mounted.settle()
+  nextListDeferred.resolve({
+    path: '/home/dev/beta',
+    home: '/home/dev',
+    crumbs: [
+      { name: 'dev', path: '/home/dev', hidden: false },
+      { name: 'beta', path: '/home/dev/beta', hidden: false },
+    ],
+    entries: [],
+    truncated: false,
+  })
+  await flushAsync()
+  mounted.settle()
+  assert.equal(byClass('zr-dir-pathForm').length, 1, 'typing while subdirectory load is in-flight must keep editingPath open')
+  assert.equal(byPlaceholder('Enter remote absolute path')[0].value, '/typed/during/nav')
+})

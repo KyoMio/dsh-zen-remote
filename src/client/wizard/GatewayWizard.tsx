@@ -416,12 +416,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [pairTarget, setPairTarget] = useState<'web' | 'desktop-client'>('web')
   const [desktopPairing, setDesktopPairing] = useState<{ code: string; expiresAt: number } | undefined>()
   const [desktopPairBusy, setDesktopPairBusy] = useState(false)
+  const [desktopPairFailed, setDesktopPairFailed] = useState(false)
   const [desktopCopied, setDesktopCopied] = useState(false)
   const [hostedStatus, setHostedStatus] = useState<GatewayHostedStatus | null>(null)
   const [hostedGuidance, setHostedGuidance] = useState<HostedPwaGuidance | null>(null)
   const [hostedTicketModal, setHostedTicketModal] = useState<HostedSuccessTicket | null>(null)
   const [inlineHostedTicket, setInlineHostedTicket] = useState<HostedSuccessTicket | null>(null)
   const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
+  const [hostedTicketFailed, setHostedTicketFailed] = useState(false)
+  const [inlineHostedTicketFailed, setInlineHostedTicketFailed] = useState(false)
   const inlineTicketSeqRef = useRef(0)
   const modalTicketSeqRef = useRef(0)
   const activeOAuthNetworkRef = useRef<string | null>(null)
@@ -434,6 +437,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [hostedTicketCopied, setHostedTicketCopied] = useState(false)
   const [hostedWebPair, setHostedWebPair] = useState<{ code: string; expiresAt: number } | null>(null)
   const [hostedWebPairBusy, setHostedWebPairBusy] = useState(false)
+  const [hostedWebPairFailed, setHostedWebPairFailed] = useState(false)
   const [hostedWebPairCopied, setHostedWebPairCopied] = useState(false)
   const [hostedAutoApproveBusy, setHostedAutoApproveBusy] = useState(false)
   const [hostedActionBusyId, setHostedActionBusyId] = useState<string | null>(null)
@@ -607,6 +611,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const [clientView, setClientView] = useState<ClientConnectionView | undefined>()
   const [clientRefreshing, setClientRefreshing] = useState(false)
   const [clientUnpairBusy, setClientUnpairBusy] = useState(false)
+  const [clientUnpairFailed, setClientUnpairFailed] = useState(false)
   const [serversModalOpen, setServersModalOpen] = useState(false)
   const [activeClientEntryId, setActiveClientEntryId] = useState<string | undefined>()
   const [serverBusyEntry, setServerBusyEntry] = useState<string | null>(null)
@@ -762,6 +767,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     inlineTicketSeqRef.current += 1
     activeOAuthNetworkRef.current = null
     setInlineHostedTicket(null)
+    setInlineHostedTicketFailed(false)
+    setDesktopPairFailed(false)
+    setClientUnpairFailed(false)
     setPeerSelfHosted(false)
     setPeerStep(0)
     setPeerJoin(emptyPeerJoin('invite'))
@@ -771,6 +779,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     setPeerCandidateNetworks([])
     setPeerSelectedNetId('')
   }, [modalOpen])
+
+  useEffect(() => {
+    setInlineHostedTicketFailed(false)
+    setDesktopPairFailed(false)
+    setClientUnpairFailed(false)
+  }, [step, pairTarget, wizardRole])
 
   useEffect(() => {
     if (!effectivePeer) return
@@ -1735,6 +1749,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const runDesktopPair = async (): Promise<void> => {
     setDesktopPairBusy(true)
     setDesktopCopied(false)
+    setDesktopPairFailed(false)
     try {
       const response = await fetch(ADMIN_PAIR_ROUTE, {
         method: 'POST',
@@ -1745,9 +1760,14 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         const body = (await response.json()) as { ok?: unknown; code?: unknown; expiresAt?: unknown }
         if (body?.ok === true && typeof body.code === 'string' && typeof body.expiresAt === 'number') {
           setDesktopPairing({ code: body.code, expiresAt: body.expiresAt })
+        } else {
+          setDesktopPairFailed(true)
         }
+      } else {
+        setDesktopPairFailed(true)
       }
     } catch {
+      setDesktopPairFailed(true)
     } finally {
       setDesktopPairBusy(false)
     }
@@ -1878,11 +1898,17 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
 
   const runClientUnpair = async (): Promise<void> => {
     setClientUnpairBusy(true)
+    setClientUnpairFailed(false)
     try {
-      await config.clearDeviceToken()
+      const landed = await config.clearDeviceToken()
+      if (!landed) {
+        setClientUnpairFailed(true)
+        return
+      }
       await loadClientStatus()
       setStep('configure')
     } catch {
+      setClientUnpairFailed(true)
     } finally {
       setClientUnpairBusy(false)
     }
@@ -2068,8 +2094,12 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   const requestHostedTicket = async (scope?: {
     networkId?: string | null
     routeId?: string | null
-  }): Promise<HostedSuccessTicket | null> => {
-    if (hostedTicketBusy || disabled) return null
+  }): Promise<
+    | { kind: 'ok'; ticket: HostedSuccessTicket }
+    | { kind: 'ignored' }
+    | { kind: 'failed' }
+  > => {
+    if (hostedTicketBusy || disabled) return { kind: 'ignored' }
     setHostedTicketBusy(true)
     setHostedTicketCopied(false)
     try {
@@ -2092,8 +2122,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         if (body?.ok === true && typeof body.loginUrl === 'string' && body.loginUrl !== '' && typeof body.expiresAt === 'number') {
           const responseNetId = typeof body.networkId === 'string' && body.networkId !== '' ? body.networkId : null
           const responseRouteId = typeof body.routeId === 'string' && body.routeId !== '' ? body.routeId : null
-          if (scope?.networkId && responseNetId !== null && responseNetId !== scope.networkId) return null
-          if (scope?.routeId && responseRouteId !== null && responseRouteId !== scope.routeId) return null
+          if (scope?.networkId && responseNetId !== null && responseNetId !== scope.networkId) return { kind: 'ignored' }
+          if (scope?.routeId && responseRouteId !== null && responseRouteId !== scope.routeId) return { kind: 'ignored' }
           const ticket: HostedSuccessTicket = {
             loginUrl: body.loginUrl,
             qrDataUrl: qrPngDataUrl(body.loginUrl, { scale: 6, margin: 4 }),
@@ -2102,15 +2132,16 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
             ...(responseRouteId !== null ? { routeId: responseRouteId } : scope?.routeId ? { routeId: scope.routeId } : {}),
           }
           setNow(Date.now())
-          return ticket
+          return { kind: 'ok', ticket }
         }
       }
+      return { kind: 'failed' }
     } catch (err) {
       console.warn('[dsh-zen-remote] hosted ticket mint failed:', err)
+      return { kind: 'failed' }
     } finally {
       setHostedTicketBusy(false)
     }
-    return null
   }
 
   const mintHostedTicket = async (): Promise<void> => {
@@ -2121,11 +2152,19 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     const expectedRouteId = hostedStatus?.routeId ?? null
     const scopeNetworkId = hostedStatus?.networkId === undefined ? undefined : expectedNetId
     const seq = ++modalTicketSeqRef.current
-    const ticket = await requestHostedTicket({
+    setHostedTicketFailed(false)
+    setHostedWebPairFailed(false)
+    const result = await requestHostedTicket({
       ...(scopeNetworkId !== undefined ? { networkId: scopeNetworkId } : {}),
       routeId: expectedRouteId,
     })
-    if (ticket === null || seq !== modalTicketSeqRef.current) return
+    if (seq !== modalTicketSeqRef.current) return
+    if (result.kind === 'failed') {
+      setHostedTicketFailed(true)
+      return
+    }
+    if (result.kind !== 'ok') return
+    const ticket = result.ticket
     if (expectedNetId !== null && ticket.networkId !== undefined && ticket.networkId !== null && ticket.networkId !== expectedNetId) return
     setHostedTicketModal({
       ...ticket,
@@ -2140,7 +2179,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
       modalTicketSeqRef.current += 1
       activeOAuthNetworkRef.current = nextNetworkId
       setInlineHostedTicket(null)
+      setInlineHostedTicketFailed(false)
       setHostedTicketModal(null)
+      setHostedTicketFailed(false)
     }
   }, [])
 
@@ -2151,9 +2192,11 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     if (prevId !== undefined && prevId !== nextId) {
       modalTicketSeqRef.current += 1
       setHostedTicketModal(null)
+      setHostedTicketFailed(false)
       if (activeOAuthNetworkRef.current === null) {
         inlineTicketSeqRef.current += 1
         setInlineHostedTicket(null)
+        setInlineHostedTicketFailed(false)
       }
     }
   }, [peerView?.configured, peerView?.networkId])
@@ -2161,6 +2204,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
   useEffect(() => {
     modalTicketSeqRef.current += 1
     setHostedTicketModal(null)
+    setHostedTicketFailed(false)
+    setHostedWebPairFailed(false)
   }, [peerView?.networkId, hostedStatus?.networkId, hostedStatus?.routeId, hostedStatus?.ready])
 
   useEffect(() => {
@@ -2176,11 +2221,18 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     const expectedRouteId = hostedStatus.routeId ?? null
     const scopeNetworkId = hostedStatus.networkId === undefined ? undefined : expectedNetId
     const seq = ++inlineTicketSeqRef.current
-    const ticket = await requestHostedTicket({
+    setInlineHostedTicketFailed(false)
+    const result = await requestHostedTicket({
       ...(scopeNetworkId !== undefined ? { networkId: scopeNetworkId } : {}),
       routeId: expectedRouteId,
     })
-    if (ticket === null || seq !== inlineTicketSeqRef.current) return
+    if (seq !== inlineTicketSeqRef.current) return
+    if (result.kind === 'failed') {
+      setInlineHostedTicketFailed(true)
+      return
+    }
+    if (result.kind !== 'ok') return
+    const ticket = result.ticket
     if (expectedNetId !== null && ticket.networkId !== undefined && ticket.networkId !== null && ticket.networkId !== expectedNetId) return
     if (activeOAuthNetworkRef.current !== null && activeOAuthNetworkRef.current !== expectedNetId) return
     setInlineHostedTicket({
@@ -2194,6 +2246,8 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
     if (hostedWebPairBusy || disabled) return
     setHostedWebPairBusy(true)
     setHostedWebPairCopied(false)
+    setHostedWebPairFailed(false)
+    setHostedTicketFailed(false)
     try {
       const response = await fetch(ADMIN_PAIR_ROUTE, {
         method: 'POST',
@@ -2205,10 +2259,15 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
         if (body?.ok === true && typeof body.code === 'string' && typeof body.expiresAt === 'number') {
           setHostedWebPair({ code: body.code, expiresAt: body.expiresAt })
           setNow(Date.now())
+        } else {
+          setHostedWebPairFailed(true)
         }
+      } else {
+        setHostedWebPairFailed(true)
       }
     } catch (err) {
       console.warn('[dsh-zen-remote] hosted web pair failed:', err)
+      setHostedWebPairFailed(true)
     } finally {
       setHostedWebPairBusy(false)
     }
@@ -3473,6 +3532,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                       {t('wizard.peer.managePairedDevices')}
                     </button>
                   </div>
+                  <FormError className="zr-wizard-notice" data-tone="error">
+                    {hostedTicketFailed || hostedWebPairFailed ? t('wizard.peer.actionFailed') : null}
+                  </FormError>
                   {hostedWebPair !== null && hostedWebPair.expiresAt > now ? (
                     <div className="zr-wizard-inlineCard" data-zen-remote="wizard-hosted-pair-code">
                       <div className="zr-wizard-row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
@@ -3834,6 +3896,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                             hostedPresentation={hostedPresentation}
                             hostedTicket={inlineHostedTicket}
                             hostedTicketBusy={hostedTicketBusy}
+                            hostedTicketFailed={inlineHostedTicketFailed}
                             onMintHostedTicket={() => { void mintInlineHostedTicket() }}
                             onNetworkContextChange={handlePeerNetworkContextChange}
                             disabled={disabled}
@@ -4501,6 +4564,7 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                         hostedPresentation={hostedPresentation}
                         hostedTicket={inlineHostedTicket}
                         hostedTicketBusy={hostedTicketBusy}
+                        hostedTicketFailed={inlineHostedTicketFailed}
                         onMintHostedTicket={() => { void mintInlineHostedTicket() }}
                         disabled={disabled}
                         hideEdgeSelector
@@ -4773,6 +4837,9 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                               </button>
                             ) : null}
                           </div>
+                          <FormError className="zr-wizard-notice" data-tone="error">
+                            {desktopPairFailed ? t('wizard.peer.actionFailed') : null}
+                          </FormError>
                         </div>
                       )}
                       </TabPanel>
@@ -4869,16 +4936,21 @@ export function GatewayWizard(props: GatewayWizardProps): ReactNode {
                           its token in the row — unpairing it stays possible
                           even with no pool rows on screen. */}
                       {serverRows.length === 0 && roleSnapshot.deviceToken.configured ? (
-                        <div className="zr-wizard-row">
-                          <button
-                            type="button"
-                            className="zr-wizard-btn"
-                            disabled={clientUnpairBusy}
-                            onClick={() => { void runClientUnpair() }}
-                          >
-                            {clientUnpairBusy ? t('settings.client.unpairBusy') : t('settings.client.unpair')}
-                          </button>
-                        </div>
+                        <>
+                          <div className="zr-wizard-row">
+                            <button
+                              type="button"
+                              className="zr-wizard-btn"
+                              disabled={clientUnpairBusy}
+                              onClick={() => { void runClientUnpair() }}
+                            >
+                              {clientUnpairBusy ? t('settings.client.unpairBusy') : t('settings.client.unpair')}
+                            </button>
+                          </div>
+                          <FormError className="zr-wizard-notice" data-tone="error">
+                            {clientUnpairFailed ? t('wizard.peer.actionFailed') : null}
+                          </FormError>
+                        </>
                       ) : null}
                     </>
                   )}

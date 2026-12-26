@@ -440,6 +440,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   })
   const [hostedUrlCopied, setHostedUrlCopied] = useState(false)
   const [hostedTicketBusy, setHostedTicketBusy] = useState(false)
+  const [hostedTicketFailed, setHostedTicketFailed] = useState(false)
   const [hostedTicketCopied, setHostedTicketCopied] = useState(false)
   const [hostedTicketBox, setHostedTicketBox] = useState<HostedSuccessTicket | null>(null)
   const hostedTicketSeqRef = useRef(0)
@@ -451,7 +452,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [claimFail, setClaimFail] = useState<PairFail | null>(null)
   const [unpairBusy, setUnpairBusy] = useState(false)
   const [unpairDone, setUnpairDone] = useState(false)
+  const [unpairFailed, setUnpairFailed] = useState(false)
   const [reconnectBusy, setReconnectBusy] = useState(false)
+  const [reconnectFailed, setReconnectFailed] = useState(false)
   const [entryBusy, setEntryBusy] = useState<string | null>(null)
   const [entryActionFailed, setEntryActionFailed] = useState(false)
   const pairCodeRef = useRef<HTMLInputElement | null>(null)
@@ -565,6 +568,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
 
   const runReconnect = async (): Promise<void> => {
     setReconnectBusy(true)
+    setReconnectFailed(false)
     try {
       const res = await fetch(CLIENT_RECONNECT_ROUTE, {
         method: 'POST',
@@ -574,10 +578,14 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
       if (res.ok) {
         loadClientStatus()
         refreshTimers.current.push(window.setTimeout(() => { loadClientStatus() }, 1500))
+      } else {
+        setReconnectFailed(true)
       }
     } catch {
+      setReconnectFailed(true)
+    } finally {
+      setReconnectBusy(false)
     }
-    setReconnectBusy(false)
   }
 
   const data = load.state === 'ready' || load.state === 'stale'
@@ -658,7 +666,17 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   useEffect(() => {
     hostedTicketSeqRef.current += 1
     setHostedTicketBox(null)
+    setHostedTicketFailed(false)
   }, [peerView?.networkId, hostedGateway?.networkId, hostedGateway?.routeId, effectiveHostedReadyUrl])
+
+  useEffect(() => {
+    setReconnectFailed(false)
+    setUnpairFailed(false)
+  }, [clientRole])
+
+  useEffect(() => {
+    if (!form.deviceToken.configured) setUnpairFailed(false)
+  }, [form.deviceToken.configured])
 
   const peerSummary = peerView !== undefined
     ? derivePeerOverviewSummary(peerView.peers, {
@@ -1133,6 +1151,8 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
         setPairCode('')
         if (typeof body.serverUrl === 'string' && body.serverUrl !== '') setPairUrl(body.serverUrl)
         setUnpairDone(false)
+        setUnpairFailed(false)
+        setReconnectFailed(false)
         loadClientStatus()
       } else {
         const fail: PairFail = { code: typeof body.code === 'string' && body.code !== '' ? body.code : 'unexpected' }
@@ -1148,11 +1168,19 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const runUnpair = async (): Promise<void> => {
     if (!window.confirm(t('settings.client.unpairConfirm'))) return
     setUnpairBusy(true)
-    const landed = await config.clearDeviceToken()
-    setUnpairBusy(false)
-    if (landed) {
-      setUnpairDone(true)
-      loadClientStatus()
+    setUnpairFailed(false)
+    try {
+      const landed = await config.clearDeviceToken()
+      if (landed) {
+        setUnpairDone(true)
+        loadClientStatus()
+      } else {
+        setUnpairFailed(true)
+      }
+    } catch {
+      setUnpairFailed(true)
+    } finally {
+      setUnpairBusy(false)
     }
   }
 
@@ -2122,6 +2150,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                     const seq = ++hostedTicketSeqRef.current
                     setHostedTicketBusy(true)
                     setHostedTicketCopied(false)
+                    setHostedTicketFailed(false)
                     void fetch(ADMIN_HOSTED_TICKET_ROUTE, {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
@@ -2131,7 +2160,10 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                       }),
                     })
                       .then(async (res) => {
-                        if (!res.ok) return
+                        if (!res.ok) {
+                          if (seq === hostedTicketSeqRef.current) setHostedTicketFailed(true)
+                          return
+                        }
                         const body = (await res.json()) as {
                           ok?: unknown
                           loginUrl?: unknown
@@ -2152,10 +2184,16 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                             ...(responseNetId !== null ? { networkId: responseNetId } : scopeNetworkId ? { networkId: scopeNetworkId } : {}),
                             ...(responseRouteId !== null ? { routeId: responseRouteId } : expectedRouteId ? { routeId: expectedRouteId } : {}),
                           })
+                          setHostedTicketFailed(false)
                           setNow(Date.now())
+                        } else {
+                          setHostedTicketFailed(true)
                         }
                       })
-                      .catch((err) => { console.warn('[dsh-zen-remote] hosted ticket mint failed:', err) })
+                      .catch((err) => {
+                        console.warn('[dsh-zen-remote] hosted ticket mint failed:', err)
+                        if (seq === hostedTicketSeqRef.current) setHostedTicketFailed(true)
+                      })
                       .finally(() => { setHostedTicketBusy(false) })
                   }}
                 >
@@ -2177,6 +2215,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                   {hostedUrlCopied ? t('wizard.card.copied') : t('wizard.peer.pwaCopyUrl')}
                 </Button>
               </div>
+              <FormError className="zr-settings-hint" data-invalid="true">
+                {hostedTicketFailed ? t('wizard.peer.actionFailed') : null}
+              </FormError>
               {activeHostedTicketBox !== null && (
                 <div className="zr-settings-ticket" data-zen-remote="settings-hosted-ticket">
                   <span className="zr-settings-head-title">{t('wizard.peer.pwaTicketTitle')}</span>
@@ -2470,10 +2511,21 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
             >
               {reconnectBusy ? t('settings.client.reconnectBusy') : t('settings.client.reconnect')}
             </Button>
-            <Button variant="outline" size="sm" disabled={clientLoad.state === 'loading'} onClick={runClientStatus}>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={clientLoad.state === 'loading'}
+              onClick={() => {
+                setReconnectFailed(false)
+                runClientStatus()
+              }}
+            >
               {clientLoad.state === 'loading' ? t('settings.client.statusRefreshing') : t('settings.client.statusRefresh')}
             </Button>
           </div>
+          <FormError className="zr-settings-hint" data-invalid="true">
+            {reconnectFailed ? t('settings.actionFail') : null}
+          </FormError>
           {form.deviceToken.configured && (
             <div className="zr-settings-row" style={{ paddingBottom: 12 }}>
               <span className="zr-settings-badge">{t('settings.client.tokenSet')}</span>
@@ -2482,6 +2534,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               </Button>
             </div>
           )}
+          <FormError className="zr-settings-hint" data-invalid="true">
+            {unpairFailed ? t('settings.actionFail') : null}
+          </FormError>
           {unpairDone && <p className="zr-settings-hint" style={{ paddingBottom: 12 }}>{t('settings.client.unpairDone')}</p>}
 
           {diagVisible && clientView !== undefined && (

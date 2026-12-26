@@ -66,6 +66,7 @@ function getEntryKey(entry: { readonly name: string; readonly path: string }): s
 interface LoadDirectoryOptions {
   readonly selectAfter?: { readonly path: string; readonly name?: string } | undefined
   readonly fromPathEdit?: boolean | undefined
+  readonly exitPathEdit?: boolean | undefined
 }
 
 function isFocusOnBodyOrOutsideDialog(bodyEl: HTMLElement | null): {
@@ -178,6 +179,7 @@ export function CompactRemoteDirectoryBrowser({
     const seq = ++seqRef.current
     const startedEditSeq = pathEditSeqRef.current
     const fromPathEdit = options?.fromPathEdit === true
+    const exitPathEdit = options?.exitPathEdit === true
     const selectAfter = options?.selectAfter
     abortRef.current?.abort()
     const controller = typeof AbortController === 'function' ? new AbortController() : null
@@ -207,9 +209,10 @@ export function CompactRemoteDirectoryBrowser({
         setSelectedKey(matchedKey)
         setActiveKey(matchedKey)
         const belongsToEditSession = startedEditSeq === pathEditSeqRef.current
-        if (!editingPathRef.current || (fromPathEdit && belongsToEditSession)) {
+        const shouldSyncPathEdit = (fromPathEdit || exitPathEdit) && belongsToEditSession
+        if (!editingPathRef.current || shouldSyncPathEdit) {
           setPathDraft(next.path)
-          if (fromPathEdit && belongsToEditSession) {
+          if (shouldSyncPathEdit) {
             editingPathRef.current = false
             setEditingPath(false)
           }
@@ -414,7 +417,7 @@ export function CompactRemoteDirectoryBrowser({
       nextIndex = visibleEntries.length - 1
     } else if (event.key === 'ArrowRight') {
       if (typeof event.preventDefault === 'function') event.preventDefault()
-      if (!locked) loadDirectory(entryPath)
+      if (!locked) loadDirectory(entryPath, { exitPathEdit: true })
       return
     }
     if (nextIndex === null) return
@@ -520,6 +523,14 @@ export function CompactRemoteDirectoryBrowser({
             <button type="submit" className="zr-dir-btn" disabled={locked || pathDraft.trim() === ''}>
               {t('wsManage.dirGo')}
             </button>
+            <button
+              type="button"
+              className="zr-dir-btn"
+              disabled={locked}
+              onClick={closePathEditAndRestoreFocus}
+            >
+              {t('wsManage.cancel')}
+            </button>
           </form>
         ) : (
           <>
@@ -601,7 +612,7 @@ export function CompactRemoteDirectoryBrowser({
                       setSelectedKey(entryKey)
                       setActiveKey(entryKey)
                     }}
-                    onDoubleClick={() => loadDirectory(entry.path)}
+                    onDoubleClick={() => loadDirectory(entry.path, { exitPathEdit: true })}
                     onKeyDown={(e) => handleEntryKeyDown(e, idx, entry.path)}
                   >
                     <span className="zr-dir-entryName">{entry.name}</span>
@@ -614,7 +625,7 @@ export function CompactRemoteDirectoryBrowser({
                     tabIndex={rowTabIndex}
                     disabled={locked}
                     onFocus={() => setActiveKey(entryKey)}
-                    onClick={() => loadDirectory(entry.path)}
+                    onClick={() => loadDirectory(entry.path, { exitPathEdit: true })}
                     onKeyDown={(e) => handleEntryKeyDown(e, idx, entry.path)}
                   >
                     ›
