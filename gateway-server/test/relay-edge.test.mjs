@@ -14,6 +14,7 @@ import { createGatewayApiServer } from '../dist/server.js';
 import { SqliteStore } from '../dist/store/sqlite-store.js';
 import { currentUtcYearMonth } from '../dist/store/types.js';
 import { makeTmpDir, TENANT_HASH } from './helpers/fixtures.mjs';
+import { createCleanupStack } from '../../test/helpers/cleanup.cjs';
 
 const pluginLib = process.env.ZR_TEST_PLUGIN_LIB === undefined
   ? new URL('../../lib/', import.meta.url)
@@ -21,13 +22,18 @@ const pluginLib = process.env.ZR_TEST_PLUGIN_LIB === undefined
 const { generatePeerIdentity, signRelayEdgeProof } = await import(new URL('peer/crypto.js', pluginLib).href);
 const { egressTagForIp: peerEgressTagForIp, probeStunNatType } = await import(new URL('peer/punch.js', pluginLib).href);
 
-async function setup(t, name) {
+async function setup(tOrCleanup, name) {
   const dir = makeTmpDir(`zr-${name}-`);
   const store = new SqliteStore();
-  t.after(async () => {
-    await store.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
+  if (typeof tOrCleanup?.rmTempDir === 'function') {
+    tOrCleanup.rmTempDir(dir);
+    tOrCleanup.add(() => store.close());
+  } else {
+    tOrCleanup.after(async () => {
+      await store.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+  }
   const group = await store.createUserGroup({
     code: 'relay', name: 'Relay', maxNetworks: 1, maxPeersPerNetwork: 8, relayRateKbps: 128, monthlyRelayQuotaBytes: 1000,
   });
@@ -37,7 +43,8 @@ async function setup(t, name) {
 }
 
 test('relay performs device-key authentication, forwards traffic and settles durable usage', { timeout: 8000 }, async (t) => {
-  const { dir, store, owner, network } = await setup(t, 'edge-forward');
+  const cleanup = createCleanupStack(t);
+  const { dir, store, owner, network } = await setup(cleanup, 'edge-forward');
   const dataRequested = Promise.withResolvers();
   const dataGranted = Promise.withResolvers();
   const reserve = store.reserveRelayLease.bind(store);
@@ -69,7 +76,7 @@ test('relay performs device-key authentication, forwards traffic and settles dur
   });
   const sockets = [];
   let edgeClosed = false;
-  t.after(async () => {
+  cleanup.add(async () => {
     for (const socket of sockets) socket.terminate();
     try { if (!edgeClosed) await edge.close(); }
     finally { await new Promise((resolve) => server.close(resolve)); }
@@ -175,7 +182,8 @@ test('usage journal replays a committed batch whose acknowledgement was lost', {
 });
 
 test('edge ping exposes relay id and deterministic egress tag without leaking the raw IP', { timeout: 8000 }, async (t) => {
-  const { dir, store, network } = await setup(t, 'edge-ping');
+  const cleanup = createCleanupStack(t);
+  const { dir, store, network } = await setup(cleanup, 'edge-ping');
   const relayId = 'edge-ping';
   const credential = randomBytes(32).toString('base64url');
   const signer = new RelayTicketSigner(generateKeyPairSync('ed25519').privateKey);
@@ -187,7 +195,7 @@ test('edge ping exposes relay id and deterministic egress tag without leaking th
   const edge = await startRelayEdge({
     relayId, authority: origin, credential, host: '127.0.0.1', port: 0, journalPath: path.join(dir, 'edge.sqlite'),
   });
-  t.after(async () => {
+  cleanup.add(async () => {
     try { await edge.close(); }
     finally { await new Promise((resolve) => server.close(resolve)); }
   });

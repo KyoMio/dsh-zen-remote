@@ -15,6 +15,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
 const MODULE_URL = pathToFileURL(path.join(__dirname, '..', 'lib', 'relay-pool.js')).href
 
@@ -23,9 +24,13 @@ test.before(async () => {
   mod = await import(MODULE_URL)
 })
 
-function tempStateFile(t) {
+function tempStateFile(tOrCleanup) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-relay-pool-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  if (typeof tOrCleanup?.rmTempDir === 'function') {
+    tOrCleanup.rmTempDir(dir)
+  } else {
+    tOrCleanup.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  }
   return path.join(dir, 'zen-remote-state.json')
 }
 
@@ -971,7 +976,8 @@ test('pool.stop() wakes queued probe waiters before in-flight probes settle', as
 })
 
 test('probeAndRestoreAll re-probes with new credentials after a same-URL re-pair', async (t) => {
-  const stateFile = tempStateFile(t)
+  const cleanup = createCleanupStack(t)
+  const stateFile = tempStateFile(cleanup)
   const requests = []
   const pendingPings = []
   const fetchImpl = async (url, init) => {
@@ -993,7 +999,7 @@ test('probeAndRestoreAll re-probes with new credentials after a same-URL re-pair
     requestTimeoutMs: 5_000,
     infoRefreshMs: 0,
   })
-  t.after(() => pool.stop())
+  cleanup.add(() => pool.stop())
 
   const paired = await pool.pair({ serverUrl: 'http://10.7.0.1:3088', token: 'tok-old' })
   assert.equal(paired.ok, true)

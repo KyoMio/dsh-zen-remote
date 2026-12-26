@@ -4,6 +4,7 @@ import http from 'node:http'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { createCleanupStack, patchGlobals } from './helpers/cleanup.cjs'
 import {
   caddyFailureCopy,
   configureReadiness,
@@ -154,7 +155,7 @@ test('the rejoin and self-hosted result back actions return to peer configuratio
 })
 
 test('PeerOAuthPairing does not kick joining or online back to select when initial props update during GatewayWizard polling', async (t) => {
-  const savedFetch = globalThis.fetch
+  const cleanup = createCleanupStack(t)
   const bundle = CLIENT_BUNDLE
   const patched = bundle.replace(
     '__modules["client/index.js"](__localRequire, module, module.exports);',
@@ -163,44 +164,43 @@ test('PeerOAuthPairing does not kick joining or online back to select when initi
 
   let peerStatusPollCount = 0
   let finishJoinStatus = false
-  globalThis.fetch = async (url, init) => {
-    const target = String(url)
-    if (target.endsWith('/pairing')) {
-      const body = JSON.parse(String(init?.body ?? '{}'))
-      if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready' }), { status: 200 })
-      if (body.action === 'networks') {
-        return new Response(JSON.stringify({
-          ok: true,
-          networks: [{ id: 'net-1', name: 'Main', admissionMode: 'both' }],
+  cleanup.add(patchGlobals({
+    fetch: async (url, init) => {
+      const target = String(url)
+      if (target.endsWith('/pairing')) {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        if (body.action === 'status') return new Response(JSON.stringify({ ok: true, state: 'ready' }), { status: 200 })
+        if (body.action === 'networks') {
+          return new Response(JSON.stringify({
+            ok: true,
+            networks: [{ id: 'net-1', name: 'Main', admissionMode: 'both' }],
+          }), { status: 200 })
+        }
+        if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
+        if (body.action === 'relays') return new Response(JSON.stringify({ ok: true, relays: [] }), { status: 200 })
+        if (body.action === 'join') return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (target.endsWith('/status')) {
+        peerStatusPollCount += 1
+        return new Response(JSON.stringify(finishJoinStatus ? {
+          configured: true,
+          networkId: 'net-1',
+          nodeId: 'node-1',
+          gatewayState: 'authorized',
+          preferredRelayId: 'tw-1',
+          peers: [],
+        } : {
+          configured: true,
+          networkId: 'net-1',
+          nodeId: 'node-1',
+          gatewayState: 'connecting',
+          preferredRelayId: 'tw-1',
+          peers: [],
         }), { status: 200 })
       }
-      if (body.action === 'profile') return new Response(JSON.stringify({ ok: true, email: 'user@example.com' }), { status: 200 })
-      if (body.action === 'relays') return new Response(JSON.stringify({ ok: true, relays: [] }), { status: 200 })
-      if (body.action === 'join') return new Response(JSON.stringify({ ok: true }), { status: 200 })
-    }
-    if (target.endsWith('/status')) {
-      peerStatusPollCount += 1
-      return new Response(JSON.stringify(finishJoinStatus ? {
-        configured: true,
-        networkId: 'net-1',
-        nodeId: 'node-1',
-        gatewayState: 'authorized',
-        preferredRelayId: 'tw-1',
-        peers: [],
-      } : {
-        configured: true,
-        networkId: 'net-1',
-        nodeId: 'node-1',
-        gatewayState: 'connecting',
-        preferredRelayId: 'tw-1',
-        peers: [],
-      }), { status: 200 })
-    }
-    return new Response(JSON.stringify({ ok: false }), { status: 404 })
-  }
-  t.after(() => {
-    globalThis.fetch = savedFetch
-  })
+      return new Response(JSON.stringify({ ok: false }), { status: 404 })
+    },
+  }))
 
   const states = []
   const refs = []
@@ -301,8 +301,8 @@ test('PeerOAuthPairing does not kick joining or online back to select when initi
     renderCycle(nextProps)
   }
 
-  t.after(() => {
-    for (const cleanup of cleanups) cleanup?.()
+  cleanup.add(() => {
+    for (const fn of cleanups) fn?.()
   })
 
   await settle()
@@ -1127,98 +1127,89 @@ test('wizard consolidates secondary switches into Advanced Options modal and avo
   assert.match(wizard, /useVisibilityPolling\(loadClientStatus,\s*5000,/)
   assert.match(WIZARD_CSS, /\[data-zen-remote="wizard"\] \.zr-wizard-lightName\s*\{[^}]*font-size:\s*13px;/)
 
-  const savedFetch = globalThis.fetch
-  const savedSetInterval = globalThis.setInterval
-  const savedClearInterval = globalThis.clearInterval
-  const savedDocument = globalThis.document
+  const cleanup = createCleanupStack(t)
   const intervals = []
   let nextIntervalId = 1
   const docListeners = new Map()
-  globalThis.document = {
-    addEventListener(type, fn) {
-      const set = docListeners.get(type) ?? new Set()
-      set.add(fn)
-      docListeners.set(type, set)
-    },
-    removeEventListener(type, fn) {
-      docListeners.get(type)?.delete(fn)
-    },
-  }
-  globalThis.setInterval = (fn, ms) => {
-    const id = nextIntervalId++
-    intervals.push({ id, fn, ms, cleared: false })
-    return id
-  }
-  globalThis.clearInterval = (id) => {
-    const item = intervals.find((entry) => entry.id === id)
-    if (item) item.cleared = true
-  }
-
   let deferredPeerResolve = null
   let deferNextPeerFetch = false
   let adminDshVersion = '0.2.3-alpha.4'
   let adminRemoteEnvsSupported = true
-  globalThis.fetch = async (url) => {
-    const target = String(url)
-    if (target.endsWith('/client/peer/status')) {
-      if (deferNextPeerFetch) {
-        deferNextPeerFetch = false
-        return await new Promise((resolve) => {
-          deferredPeerResolve = () => resolve(new Response(JSON.stringify({
-            configured: true,
-            networkId: 'net-1',
-            nodeId: 'node-1',
-            gatewayState: 'authorized',
-            peers: [],
-          }), { status: 200 }))
-        })
+  cleanup.add(patchGlobals({
+    document: {
+      addEventListener(type, fn) {
+        const set = docListeners.get(type) ?? new Set()
+        set.add(fn)
+        docListeners.set(type, set)
+      },
+      removeEventListener(type, fn) {
+        docListeners.get(type)?.delete(fn)
+      },
+    },
+    setInterval: (fn, ms) => {
+      const id = nextIntervalId++
+      intervals.push({ id, fn, ms, cleared: false })
+      return id
+    },
+    clearInterval: (id) => {
+      const item = intervals.find((entry) => entry.id === id)
+      if (item) item.cleared = true
+    },
+    fetch: async (url) => {
+      const target = String(url)
+      if (target.endsWith('/client/peer/status')) {
+        if (deferNextPeerFetch) {
+          deferNextPeerFetch = false
+          return await new Promise((resolve) => {
+            deferredPeerResolve = () => resolve(new Response(JSON.stringify({
+              configured: true,
+              networkId: 'net-1',
+              nodeId: 'node-1',
+              gatewayState: 'authorized',
+              peers: [],
+            }), { status: 200 }))
+          })
+        }
+        return new Response(JSON.stringify({
+          configured: true,
+          networkId: 'net-1',
+          nodeId: 'node-1',
+          gatewayState: 'authorized',
+          peers: [],
+        }), { status: 200 })
       }
-      return new Response(JSON.stringify({
-        configured: true,
-        networkId: 'net-1',
-        nodeId: 'node-1',
-        gatewayState: 'authorized',
-        peers: [],
-      }), { status: 200 })
-    }
-    if (target.endsWith('/wizard/status')) {
-      return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
-    }
-    if (target.endsWith('/admin/status')) {
-      return new Response(JSON.stringify({
-        ok: true,
-        gatewayReachable: true,
-        viaGateway: false,
-        dshVersion: adminDshVersion,
-        remoteEnvironmentsSupported: adminRemoteEnvsSupported,
-        gateway: {
-          devices: [],
-          hosted: {
-            enabled: true,
-            certLoaded: true,
-            fqdn: 'd-test.pwa.example.com',
-            autoApproveSameAccount: true,
-            pendingApprovals: [],
+      if (target.endsWith('/wizard/status')) {
+        return new Response(JSON.stringify({ ok: true, mode: 'off', gatewayActualPort: 3088 }), { status: 200 })
+      }
+      if (target.endsWith('/admin/status')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          gatewayReachable: true,
+          viaGateway: false,
+          dshVersion: adminDshVersion,
+          remoteEnvironmentsSupported: adminRemoteEnvsSupported,
+          gateway: {
+            devices: [],
+            hosted: {
+              enabled: true,
+              certLoaded: true,
+              fqdn: 'd-test.pwa.example.com',
+              autoApproveSameAccount: true,
+              pendingApprovals: [],
+            },
           },
-        },
-      }), { status: 200 })
-    }
-    if (target.endsWith('/admin/plugin-bridge')) {
-      return new Response(JSON.stringify({
-        value: {
-          plugins: [{ plugin: 'dsh-better-sidebar', version: '1.0.0', hasServerScope: true, consent: true, adapted: false }],
-        },
-      }), { status: 200 })
-    }
-    return new Response(JSON.stringify({ ok: true }), { status: 200 })
-  }
-  t.after(() => {
-    globalThis.fetch = savedFetch
-    globalThis.setInterval = savedSetInterval
-    globalThis.clearInterval = savedClearInterval
-    if (savedDocument === undefined) delete globalThis.document
-    else globalThis.document = savedDocument
-  })
+        }), { status: 200 })
+      }
+      if (target.endsWith('/admin/plugin-bridge')) {
+        return new Response(JSON.stringify({
+          value: {
+            plugins: [{ plugin: 'dsh-better-sidebar', version: '1.0.0', hasServerScope: true, consent: true, adapted: false }],
+          },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    },
+  }))
 
   const states = []
   const refs = []
@@ -1356,8 +1347,8 @@ test('wizard consolidates secondary switches into Advanced Options modal and avo
     }
     renderCycle()
   }
-  t.after(() => {
-    for (const cleanup of cleanups) cleanup?.()
+  cleanup.add(() => {
+    for (const fn of cleanups) fn?.()
   })
 
   await settle()

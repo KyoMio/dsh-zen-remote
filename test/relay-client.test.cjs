@@ -17,6 +17,7 @@ const assert = require('node:assert/strict')
 const http = require('node:http')
 const zlib = require('node:zlib')
 const { startResetServer } = require('./util.cjs')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 const { createRelayClient, relayCredentialsDigest, volatileUpdateTouchesServerName, uploadBudgetMs, PEER_UPLOAD_RECOVERY_MARGIN_MS, RelayError } = require('../lib/relay-client.js')
 const { encodeBinaryEnvelope, BINARY_ENVELOPE_REQUEST_HEADER, BINARY_ENVELOPE_ENCODING } = require('../lib/invoke-binary.js')
 
@@ -3268,8 +3269,9 @@ test('T4 peerRecoveryMarginMs: covers all 8 additional paths while probeHealth k
 })
 
 test('T4 probeHealth: remains capped at 8_000ms without adding peerRecoveryMarginMs', async (t) => {
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
 
   let capturedSignal
   const client = createRelayClient({
@@ -3285,7 +3287,7 @@ test('T4 probeHealth: remains capped at 8_000ms without adding peerRecoveryMargi
       })
     },
   })
-  t.after(() => client.stop())
+  cleanup.add(() => client.stop())
 
   const probing = client.probeHealth()
   await Promise.resolve()
@@ -3298,8 +3300,9 @@ test('T4 probeHealth: remains capped at 8_000ms without adding peerRecoveryMargi
 })
 
 test('Task 2: invoke scales at 10s/MiB and body-read timeout with timeoutSetsOffline:false preserves online state', async (t) => {
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
 
   let mode = 'scale'
   const client = createRelayClient({
@@ -3337,7 +3340,7 @@ test('Task 2: invoke scales at 10s/MiB and body-read timeout with timeoutSetsOff
       })
     },
   })
-  t.after(() => client.stop())
+  cleanup.add(() => client.stop())
 
   await client.connect()
   assert.equal(client.state, 'online')
@@ -3363,8 +3366,9 @@ test('Task 2: invoke scales at 10s/MiB and body-read timeout with timeoutSetsOff
 })
 
 test('Task 2: Content-Length response extends body budget beyond header timeout and handles caller abort cleanly', async (t) => {
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
 
   const largePayload = JSON.stringify({ ok: true, value: 'X'.repeat(2 * 1024 * 1024) })
   const contentLength = Buffer.byteLength(largePayload, 'utf8')
@@ -3404,7 +3408,7 @@ test('Task 2: Content-Length response extends body budget beyond header timeout 
       })
     },
   })
-  t.after(() => client.stop())
+  cleanup.add(() => client.stop())
   await client.connect()
 
   // 2 MiB Content-Length response arrives at 5_000 ms (> 100 ms header timeout, < 20_100 ms body budget)
@@ -3425,8 +3429,9 @@ test('Task 2: Content-Length response extends body budget beyond header timeout 
 })
 
 test('Task 2: chunked invoke response resets idle timer on chunk progress while stalled chunked stream times out as request-timeout', async (t) => {
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
 
   let controllerRef
   const client = createRelayClient({
@@ -3447,7 +3452,7 @@ test('Task 2: chunked invoke response resets idle timer on chunk progress while 
       return new Response(stream, { status: 200, headers: { 'content-type': 'application/json' } })
     },
   })
-  t.after(() => client.stop())
+  cleanup.add(() => client.stop())
   await client.connect()
 
   // 1. Trickling chunks every 20_000 ms for 60_000 ms total (> 30_000 ms idle, > 100 ms header budget) succeeds
@@ -3480,8 +3485,9 @@ test('Task 2: chunked invoke response resets idle timer on chunk progress while 
 })
 
 test('Task 2: bodyless pluginRequest GET timeout throws request-timeout without flipping offline, while real transport error sets offline', async (t) => {
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
 
   let mode = 'timeout'
   const client = createRelayClient({
@@ -3501,7 +3507,7 @@ test('Task 2: bodyless pluginRequest GET timeout throws request-timeout without 
       })
     },
   })
-  t.after(() => client.stop())
+  cleanup.add(() => client.stop())
   await client.connect()
   assert.equal(client.state, 'online')
 
@@ -3684,8 +3690,9 @@ test('Slice 3: relay-client PreviewCache sends x-zr-if-version, reuses cached by
 })
 
 test('PB-27: a per-call headerTimeoutMs override outlives the plain budget; a call without it still times out on time; caller abort still wins over the long budget', async (t) => {
+  const cleanup = createCleanupStack(t)
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  t.after(() => t.mock.timers.reset())
+  cleanup.add(() => t.mock.timers.reset())
 
   // The slow upstream: answers 200 at the 200 ms tick — past the plain
   // 120 ms request budget, inside a 300 ms per-call override. Resolves are
@@ -3710,7 +3717,7 @@ test('PB-27: a per-call headerTimeoutMs override outlives the plain budget; a ca
       })
     },
   })
-  t.after(() => client.stop())
+  cleanup.add(() => client.stop())
   await client.connect()
   assert.equal(client.state, 'online')
 

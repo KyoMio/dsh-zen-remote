@@ -13,6 +13,7 @@ import { createRelayHandler, loadServerId } from '../../lib/relay-server.js';
 import { ensurePeerIdentity, readPeerNetwork, readPeerRevokedNotice } from '../../lib/state-store.js';
 import { createShareStore } from '../../lib/share-store.js';
 import { toVirtual } from '../../lib/virtual-id.js';
+import { createCleanupStack } from '../../test/helpers/cleanup.cjs';
 
 import { startGateway } from '../dist/main.js';
 import { startRelayEdge } from '../dist/peer-hub/relay-edge.js';
@@ -205,7 +206,7 @@ async function getTopology(gw, networkId) {
   return res.json.data;
 }
 
-async function startNode(t, gw, {
+async function startNode(tOrCleanup, gw, {
   name,
   firewall = false,
   firewallOpen = false,
@@ -378,10 +379,15 @@ async function startNode(t, gw, {
       try { punchSocket.close(); } catch { /* closed */ }
     },
   };
-  t.after(() => {
-    node.stop();
-    fs.rmSync(home, { recursive: true, force: true });
-  });
+  if (typeof tOrCleanup?.rmTempDir === 'function') {
+    tOrCleanup.rmTempDir(home);
+    tOrCleanup.add(() => node.stop());
+  } else {
+    tOrCleanup.after(() => {
+      node.stop();
+      fs.rmSync(home, { recursive: true, force: true });
+    });
+  }
   return node;
 }
 
@@ -876,9 +882,10 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
   });
 
   test('5. manual approval escalation, pause/resume, kick/removed, offline removal & wrong joinKey deniedReason', async (t) => {
+    const cleanup = createCleanupStack(t);
     const manualNet = await createNetwork(gw, { mode: 'manual' });
-    const A = await startNode(t, gw, { name: 'adm-a', shared: ['s-m1'] });
-    const B = await startNode(t, gw, { name: 'adm-b' });
+    const A = await startNode(cleanup, gw, { name: 'adm-a', shared: ['s-m1'] });
+    const B = await startNode(cleanup, gw, { name: 'adm-b' });
 
     await A.engine.joinNetwork(inviteUri(gw, manualNet.id, manualNet.joinKey));
     await B.engine.joinNetwork(inviteUri(gw, manualNet.id, manualNet.joinKey));
@@ -918,7 +925,7 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
       serverName: () => 'adm-b',
       udpProbe: null,
     });
-    t.after(() => { b2.stop(); b2Pool.stop(); });
+    cleanup.add(() => { b2.stop(); b2Pool.stop(); });
     assert.equal(b2.resumeFromState(), true);
     await waitFor(() => b2.status().gatewayState === 'revoked', 'B2 blocked on reconnect');
     assert.equal(readPeerNetwork(B.stateFile), undefined);

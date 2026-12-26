@@ -870,7 +870,7 @@ async function startRttGateway({ peers, rttCap, welcomeExtra }) {
   }
 }
 
-async function buildRttPair(t, { cap, rttCap, engineOptions, welcomeExtra }) {
+async function buildRttPair(tOrCleanup, { cap, rttCap, engineOptions, welcomeExtra }) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'zr-rtt-cap-'))
   const clock = manualClock()
   const logs = []
@@ -946,16 +946,29 @@ async function buildRttPair(t, { cap, rttCap, engineOptions, welcomeExtra }) {
     networkId: NET_ID,
     joinedAt: 1,
   })
-  t.after(async () => {
-    const closingB = waitClose(socketB)
-    const closingA = waitClose(socketA)
-    mgrB.close()
-    engine.stop()
-    await closingB
-    await closingA
-    await gateway.close()
-    fs.rmSync(home, { recursive: true, force: true })
-  })
+  if (typeof tOrCleanup?.rmTempDir === 'function') {
+    tOrCleanup.rmTempDir(home)
+    tOrCleanup.add(async () => {
+      const closingB = waitClose(socketB)
+      const closingA = waitClose(socketA)
+      mgrB.close()
+      engine.stop()
+      await closingB
+      await closingA
+      await gateway.close()
+    })
+  } else {
+    tOrCleanup.after(async () => {
+      const closingB = waitClose(socketB)
+      const closingA = waitClose(socketA)
+      mgrB.close()
+      engine.stop()
+      await closingB
+      await closingA
+      await gateway.close()
+      fs.rmSync(home, { recursive: true, force: true })
+    })
+  }
   engine.resumeFromState()
   mgrB.beginPunch({ peerNodeId: identityA.nodeId, peerPublicKeyHex: identityA.publicKeyHex, lanEndpoints: [] })
 
@@ -1078,8 +1091,9 @@ test('RTT cap: single spike vs sustained highs demotion, recovery streak & live 
 })
 
 test('RTT cap is gateway-owned: welcome wins, network-updated applies live, invalid ignored, resume seeds', async (t) => {
+  const cleanup = createCleanupStack(t)
   {
-    const env = await buildRttPair(t, { cap: 0, rttCap: 100 })
+    const env = await buildRttPair(cleanup, { cap: 0, rttCap: 100 })
     await env.waitReady()
     assert.equal(env.engine.status().directCapMs, 100)
     assert.equal(env.engine.status().directCapSource, 'gateway')
@@ -1102,7 +1116,7 @@ test('RTT cap is gateway-owned: welcome wins, network-updated applies live, inva
       directMaxRttMs: () => 0,
       punch: { keepAliveMs: KEEPALIVE_MS, keepAliveLostFrames: 3, reprobeIntervalMs: 800 },
     })
-    t.after(() => engine2.stop())
+    cleanup.add(() => engine2.stop())
     assert.equal(engine2.status().directCapMs, 0)
     engine2.resumeFromState()
     assert.equal(engine2.status().directCapMs, 100)
@@ -1181,8 +1195,9 @@ test('RTT cap: two unanswered PINGs demote; loss wipes flag and re-gates re-esta
 })
 
 test('re-anchoring: changed endpoints re-anchor, unchanged/additive STUN preserve direct, WS reconnect clears reflexive', async (t) => {
+  const cleanup = createCleanupStack(t)
   {
-    const env = await buildRttPair(t, { cap: 300 })
+    const env = await buildRttPair(cleanup, { cap: 300 })
     await env.waitReady()
     await env.sample(50)
     await env.sample(50)
@@ -1210,7 +1225,7 @@ test('re-anchoring: changed endpoints re-anchor, unchanged/additive STUN preserv
       keepAliveMs: KEEPALIVE_MS, keepAliveLostFrames: 3, reprobeIntervalMs: 800,
     })
     await mgrB2.ready()
-    t.after(async () => { const c = waitClose(socketB2); mgrB2.close(); await c })
+    cleanup.add(async () => { const c = waitClose(socketB2); mgrB2.close(); await c })
     mgrB2.beginPunch({ peerNodeId: env.identityA.nodeId, peerPublicKeyHex: env.identityA.publicKeyHex, lanEndpoints: [] })
     env.gateway.send({
       type: 'punch-coordinate',
@@ -5783,7 +5798,7 @@ async function startStrideSpyEngine(t, welcome) {
   return { gateway, engine, clock, logs, sentPorts }
 }
 
-async function startManualClockEngine(t, options = {}) {
+async function startManualClockEngine(tOrCleanup, options = {}) {
   const clock = manualClock()
   const gateway = await startFakeWsGateway({ challenge: true })
   gateway.welcome = options.welcome ?? authorizedWelcome()
@@ -5813,12 +5828,21 @@ async function startManualClockEngine(t, options = {}) {
     punch: { punchIntervalMs: 100, punchRounds: 10, punchWindowMs: 1000 },
     log: (line) => logs.push(line),
   })
-  t.after(async () => {
-    engine.stop()
-    await gateway.close()
-    try { sock.close() } catch {}
-    fs.rmSync(home, { recursive: true, force: true })
-  })
+  if (typeof tOrCleanup?.rmTempDir === 'function') {
+    tOrCleanup.rmTempDir(home)
+    tOrCleanup.add(async () => {
+      engine.stop()
+      await gateway.close()
+      try { sock.close() } catch {}
+    })
+  } else {
+    tOrCleanup.after(async () => {
+      engine.stop()
+      await gateway.close()
+      try { sock.close() } catch {}
+      fs.rmSync(home, { recursive: true, force: true })
+    })
+  }
   engine.resumeFromState()
   await waitFor(() => engine.status().gatewayState === 'authorized', 'manual-clock engine authorized')
   return { clock, gateway, engine, logs, pool, sock, stateFile, identity }
@@ -6099,9 +6123,10 @@ test('an immediate announcePeer for the same node clears its pending delayed pun
 })
 
 test('authorized welcome preserves an existing direct member offline grace instead of letting a stale delayed coordinate cancel it', async (t) => {
-  const env = await startManualClockEngine(t, { welcome: authorizedWelcome({ peerDirectMaxRttMs: 0 }) })
+  const cleanup = createCleanupStack(t)
+  const env = await startManualClockEngine(cleanup, { welcome: authorizedWelcome({ peerDirectMaxRttMs: 0 }) })
   const sockB = await openUdp()
-  t.after(async () => {
+  cleanup.add(async () => {
     const closed = new Promise((resolve) => sockB.once('close', resolve))
     try {
       sockB.close()
@@ -7889,7 +7914,8 @@ test('active-endpoint-aware re-anchoring: LAN direct preserves session and RTT a
 })
 
 test('active-endpoint-aware re-anchoring: symmetric NAT direct on non-reflexive active endpoint survives reflexive rotation', async (t) => {
-  const env = await startManualClockEngine(t, { welcome: authorizedWelcome({ peerDirectMaxRttMs: 0 }) })
+  const cleanup = createCleanupStack(t)
+  const env = await startManualClockEngine(cleanup, { welcome: authorizedWelcome({ peerDirectMaxRttMs: 0 }) })
   const sockB = await openUdp()
   const idB = generatePeerIdentity()
   const mgrB = new PeerPunchManager({
@@ -7902,7 +7928,7 @@ test('active-endpoint-aware re-anchoring: symmetric NAT direct on non-reflexive 
     reprobeIntervalMs: 800,
   })
   await mgrB.ready()
-  t.after(async () => {
+  cleanup.add(async () => {
     const closed = waitClose(sockB)
     mgrB.close()
     await closed
@@ -7951,11 +7977,12 @@ test('active-endpoint-aware re-anchoring: symmetric NAT direct on non-reflexive 
 })
 
 test('active-endpoint-aware re-anchoring: reflexive rotation while punching merges new candidate without re-anchoring or rotating handshake nonce', async (t) => {
-  const env = await startManualClockEngine(t)
+  const cleanup = createCleanupStack(t)
+  const env = await startManualClockEngine(cleanup)
   const peer = generatePeerIdentity()
   const refSock1 = await openUdp()
   const refSock2 = await openUdp()
-  t.after(async () => {
+  cleanup.add(async () => {
     for (const s of [refSock1, refSock2]) {
       const closed = new Promise((resolve) => s.once('close', resolve))
       try { s.close() } catch { continue }
@@ -8232,7 +8259,8 @@ test('local NIC change first detected in announcePeer probes target and healthy 
         }
       : {}),
   })
-  const env = await buildRttPair(t, {
+  const cleanup = createCleanupStack(t)
+  const env = await buildRttPair(cleanup, {
     cap: 0,
     welcomeExtra: { continuityId: CONTINUITY_ID },
     engineOptions: {
@@ -8271,7 +8299,7 @@ test('local NIC change first detected in announcePeer probes target and healthy 
   const sinkD = await openPacketSink(t)
   const identityD = generatePeerIdentity()
 
-  t.after(async () => {
+  cleanup.add(async () => {
     const closingC = waitClose(socketC)
     mgrC.close()
     await closingC
