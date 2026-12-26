@@ -991,6 +991,9 @@ test('PWA boot shell and overlay CSS support legacy body[data-ds-dark-theme]; ma
   assert.ok(updateLegacyBtnIdx > updateLegacyIdx, 'UPDATE_BANNER_CSS missing body[data-ds-dark-theme] button rule')
   assert.ok(updateLightIdx > updateLegacyBtnIdx, 'UPDATE_BANNER_CSS html[data-ds-theme-source="light"] must follow body[data-ds-dark-theme]')
   assert.ok(updateDarkIdx > updateLightIdx, 'UPDATE_BANNER_CSS missing html[data-ds-theme-source="dark"] rule')
+  assert.ok(injectSrc.includes('body[data-ds-dark-theme] #dsh-zen-update-banner button[data-act="dismiss"]{'), 'UPDATE_BANNER_CSS missing legacy dark dismiss button rule')
+  assert.ok(injectSrc.includes('html[data-ds-theme-source="light"] #dsh-zen-update-banner button[data-act="dismiss"]{'), 'UPDATE_BANNER_CSS missing explicit light dismiss button rule')
+  assert.ok(injectSrc.includes('html[data-ds-theme-source="dark"] #dsh-zen-update-banner button[data-act="dismiss"]{'), 'UPDATE_BANNER_CSS missing explicit dark dismiss button rule')
 
   const notifMediaIdx = injectSrc.indexOf('@media (prefers-color-scheme:dark){#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{')
   const notifLegacyIdx = injectSrc.indexOf('@media (max-width:1023px){body[data-ds-dark-theme] #dsh-pwa-notif-hint,body[data-ds-dark-theme] #dsh-pwa-foreground-reminder{')

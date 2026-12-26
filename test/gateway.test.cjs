@@ -2192,10 +2192,13 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
   const style = zh.findById(zh.head, 'dsh-zen-update-banner-style')
   assert.ok(style, 'banner injects its stylesheet')
   assert.match(style.textContent, /@media \(min-width:1024px\)\{#dsh-zen-update-banner\{display:none!important\}\}/, 'banner hidden at desktop width')
+  assert.match(style.textContent, /top:max\(80px,calc\(env\(safe-area-inset-top\) \+ 80px\)\)/, 'banner sits below the 76px mobile conversation header')
   assert.match(style.textContent, /env\(safe-area-inset-top\)/, 'banner respects the top safe area')
   assert.match(style.textContent, /prefers-color-scheme:dark/, 'banner carries a dark theme')
+  assert.match(style.textContent, /#dsh-zen-update-banner button\[data-act="dismiss"\]/, 'banner styles the secondary dismiss button')
   assert.ok(banner.children.some((c) => c.textContent === '发现新版本'), 'zh title')
   assert.ok(banner.children.some((c) => c.textContent === '刷新'), 'zh refresh action')
+  assert.ok(banner.children.some((c) => c.getAttribute('data-act') === 'dismiss' && c.textContent === '稍后'), 'zh dismiss action')
   assert.deepStrictEqual(zh.navigations, [], 'no reload while the user is not idle on Home')
   zh.home.setAttribute('aria-hidden', 'false')
   zh.notify()
@@ -2212,6 +2215,8 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
   assert.ok(enBanner.children.some((c) => c.textContent === 'Update available'), 'en title')
   const refreshButton = enBanner.children.find((c) => c.tagName === 'BUTTON')
   assert.strictEqual(refreshButton.textContent, 'Refresh', 'en refresh action')
+  const enDismissButton = enBanner.children.find((c) => c.tagName === 'BUTTON' && c.getAttribute('data-act') === 'dismiss')
+  assert.ok(enDismissButton && enDismissButton.textContent === 'Later', 'en dismiss action')
   refreshButton.listeners.click[0]()
   assert.deepStrictEqual(enActive.navigations, ['/?__dsh_pwa_retry=1'])
 
@@ -2452,6 +2457,68 @@ test('gateway + inject.js: active session shows an update banner and reloads onc
     'visibilitychange listener removed after post-throttle reload')
   assert.strictEqual((throttledVis.winListeners.popstate || []).length, throttledBasePop,
     'popstate listener removed after post-throttle reload')
+
+  // Dismissing ("Later") hides the banner, suppresses the same version, re-shows on a newer version,
+  // and still reloads once when returning to idle Home.
+  const dismissVersioned = await buildFixture('zh', false)
+  const v1 = {
+    assets: 'https://d.example/assets/style-v1.css',
+    bootSig: 'v1-boot-sig',
+    entry: dismissVersioned.scriptEl.src,
+    etag: 'W/"v1"'
+  }
+  const v2 = {
+    assets: 'https://d.example/assets/style-v2.css',
+    bootSig: 'v2-boot-sig',
+    entry: dismissVersioned.scriptEl.src,
+    etag: 'W/"v2"'
+  }
+  dismissVersioned.emitSw('dsh-pwa-shell-updated', v1)
+  const v1Banner = dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner')
+  assert.ok(v1Banner, 'v1 update shows banner')
+  const v1Buttons = v1Banner.children.filter((c) => c.tagName === 'BUTTON')
+  assert.strictEqual(v1Buttons[0].getAttribute('data-act'), 'refresh', 'refresh remains the first BUTTON child')
+  assert.strictEqual(v1Buttons[1].getAttribute('data-act'), 'dismiss', 'dismiss follows refresh')
+  assert.strictEqual(v1Buttons[1].textContent, '稍后', 'zh dismiss label')
+  const dismissObs = dismissVersioned.observers[dismissVersioned.observers.length - 1]
+  const dismissInterval = dismissVersioned.intervals[dismissVersioned.intervals.length - 1]
+  v1Buttons[1].listeners.click[0]()
+  assert.equal(dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner'), null,
+    'clicking dismiss removes the banner immediately')
+  assert.deepStrictEqual(dismissVersioned.navigations, [], 'clicking dismiss does not reload immediately')
+  assert.strictEqual(dismissObs.disconnected, false, 'dismiss keeps #root observer running for idle-home reload')
+  assert.strictEqual(dismissInterval.cleared, false, 'dismiss keeps polling interval running for idle-home reload')
+  dismissVersioned.emitSw('dsh-pwa-shell-updated', v1)
+  assert.equal(dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner'), null,
+    'repeat shell-updated for the dismissed version does not re-show the banner')
+  dismissVersioned.emitSw('dsh-pwa-shell-updated', v2)
+  const v2Banner = dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner')
+  assert.ok(v2Banner, 'a newer version resets dismissal and re-shows the banner')
+  v2Banner.children.find((c) => c.getAttribute('data-act') === 'dismiss').listeners.click[0]()
+  assert.equal(dismissVersioned.findById(dismissVersioned.body, 'dsh-zen-update-banner'), null,
+    'dismissing v2 hides the banner again')
+  dismissVersioned.home.setAttribute('aria-hidden', 'false')
+  dismissVersioned.notify()
+  assert.deepStrictEqual(dismissVersioned.navigations, ['/?__dsh_pwa_retry=1'],
+    'returning to idle Home after dismiss still auto-reloads once')
+  assert.strictEqual(dismissObs.disconnected, true, 'post-dismiss idle reload disconnects observer')
+  assert.strictEqual(dismissInterval.cleared, true, 'post-dismiss idle reload clears interval')
+
+  // Anonymous shell-updated (no version fields) stays suppressed after dismiss until idle Home reload.
+  const dismissAnon = await buildFixture('en', false)
+  dismissAnon.emitSw('dsh-pwa-shell-updated')
+  const anonBanner = dismissAnon.findById(dismissAnon.body, 'dsh-zen-update-banner')
+  assert.ok(anonBanner, 'anonymous update shows banner')
+  anonBanner.children.find((c) => c.getAttribute('data-act') === 'dismiss').listeners.click[0]()
+  assert.equal(dismissAnon.findById(dismissAnon.body, 'dsh-zen-update-banner'), null,
+    'dismissing anonymous update hides banner')
+  dismissAnon.emitSw('dsh-pwa-shell-updated')
+  assert.equal(dismissAnon.findById(dismissAnon.body, 'dsh-zen-update-banner'), null,
+    'repeat anonymous shell-updated stays suppressed after dismiss')
+  dismissAnon.home.setAttribute('aria-hidden', 'false')
+  dismissAnon.notify()
+  assert.deepStrictEqual(dismissAnon.navigations, ['/?__dsh_pwa_retry=1'],
+    'returning to idle Home still reloads once after anonymous dismiss')
 
   // Cleanup degrades safely when removeEventListener or #root is missing.
   const degraded = await buildFixture('zh', false)

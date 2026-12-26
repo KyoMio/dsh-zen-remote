@@ -48,6 +48,7 @@
       pair: '重新配对',
       updateAvailable: '发现新版本',
       refresh: '刷新',
+      later: '稍后',
       retry: '重试',
       retrying: '正在重试…',
       stillUnreachable: '仍无法连接，请检查网络后重试'
@@ -82,6 +83,7 @@
       pair: 'Pair again',
       updateAvailable: 'Update available',
       refresh: 'Refresh',
+      later: 'Later',
       retry: 'Retry',
       retrying: 'Retrying…',
       stillUnreachable: 'Still unable to connect. Check your network and try again.'
@@ -304,6 +306,8 @@
           cancelShellWarmReady()
           stopBootGuard()
           pendingShellUpdate = false
+          pendingShellVersionKey = null
+          dismissedShellVersionKey = null
           hideUpdateBanner()
           stopPendingShellWatcher()
           showBoot('issue', T.authLost)
@@ -1354,6 +1358,8 @@
   }
 
   var pendingShellUpdate = false
+  var pendingShellVersionKey = null
+  var dismissedShellVersionKey = null
   var updateBanner = null
   var pendingShellWatcher = false
   var pendingShellObserver = null
@@ -1361,12 +1367,14 @@
   var pendingShellVisibilityListener = null
   var pendingShellPopstateListener = null
   var UPDATE_BANNER_CSS =
-    '#dsh-zen-update-banner{position:fixed;top:max(8px,env(safe-area-inset-top));left:max(8px,env(safe-area-inset-left));right:max(8px,env(safe-area-inset-right));z-index:2147483008;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 10px 8px 14px;border-radius:12px;border:1px solid rgba(15,17,21,.12);background:rgba(255,255,255,.96);color:#111318;font:13px/1.4 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.14);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}' +
-    '#dsh-zen-update-banner button{appearance:none;border:0;border-radius:999px;padding:6px 14px;min-height:32px;background:#3D5CFF;color:#fff;font:inherit;font-weight:600;cursor:pointer;touch-action:manipulation}' +
-    '@media (prefers-color-scheme:dark){#dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}#dsh-zen-update-banner button{background:#8299ff;color:#151517}}' +
-    'body[data-ds-dark-theme] #dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}body[data-ds-dark-theme] #dsh-zen-update-banner button{background:#8299ff;color:#151517}' +
-    'html[data-ds-theme-source="light"] #dsh-zen-update-banner{background:rgba(255,255,255,.96);color:#111318;border-color:rgba(15,17,21,.12)}html[data-ds-theme-source="light"] #dsh-zen-update-banner button{background:#3D5CFF;color:#fff}' +
-    'html[data-ds-theme-source="dark"] #dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}html[data-ds-theme-source="dark"] #dsh-zen-update-banner button{background:#8299ff;color:#151517}' +
+    '#dsh-zen-update-banner{position:fixed;top:max(80px,calc(env(safe-area-inset-top) + 80px));left:max(8px,env(safe-area-inset-left));right:max(8px,env(safe-area-inset-right));z-index:2147483008;box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px 8px 14px;border-radius:12px;border:1px solid rgba(15,17,21,.12);background:rgba(255,255,255,.96);color:#111318;font:13px/1.4 -apple-system,system-ui,"Segoe UI","PingFang SC",sans-serif;box-shadow:0 6px 20px rgba(0,0,0,.14);-webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px)}' +
+    '#dsh-zen-update-banner span{min-width:0;flex:1 1 auto}' +
+    '#dsh-zen-update-banner button{appearance:none;border:0;border-radius:999px;padding:6px 14px;min-height:32px;flex-shrink:0;background:#3D5CFF;color:#fff;font:inherit;font-weight:600;cursor:pointer;touch-action:manipulation}' +
+    '#dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(15,17,21,.08);color:#111318;font-weight:500}' +
+    '@media (prefers-color-scheme:dark){#dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}#dsh-zen-update-banner button{background:#8299ff;color:#151517}#dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(255,255,255,.12);color:#f4f5f7}}' +
+    'body[data-ds-dark-theme] #dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}body[data-ds-dark-theme] #dsh-zen-update-banner button{background:#8299ff;color:#151517}body[data-ds-dark-theme] #dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(255,255,255,.12);color:#f4f5f7}' +
+    'html[data-ds-theme-source="light"] #dsh-zen-update-banner{background:rgba(255,255,255,.96);color:#111318;border-color:rgba(15,17,21,.12)}html[data-ds-theme-source="light"] #dsh-zen-update-banner button{background:#3D5CFF;color:#fff}html[data-ds-theme-source="light"] #dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(15,17,21,.08);color:#111318}' +
+    'html[data-ds-theme-source="dark"] #dsh-zen-update-banner{background:rgba(28,31,38,.96);color:#f4f5f7;border-color:rgba(255,255,255,.14)}html[data-ds-theme-source="dark"] #dsh-zen-update-banner button{background:#8299ff;color:#151517}html[data-ds-theme-source="dark"] #dsh-zen-update-banner button[data-act="dismiss"]{background:rgba(255,255,255,.12);color:#f4f5f7}' +
     '@media (min-width:1024px){#dsh-zen-update-banner{display:none!important}}'
   var NOTIF_BELL_SVG =
     '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
@@ -1442,6 +1450,16 @@
     return true
   }
 
+  function shellUpdateVersionKey(detail) {
+    if (!detail || typeof detail !== 'object') return '__anonymous__'
+    var assets = typeof detail.assets === 'string' ? detail.assets : ''
+    var bootSig = typeof detail.bootSig === 'string' ? detail.bootSig : ''
+    var entry = typeof detail.entry === 'string' ? normalizeVersionEntry(detail.entry) : ''
+    var etag = typeof detail.etag === 'string' ? detail.etag : ''
+    if (!assets && !bootSig && !entry && !etag) return '__anonymous__'
+    return JSON.stringify([assets, bootSig, entry, etag])
+  }
+
   function hideUpdateBanner() {
     if (updateBanner && updateBanner.parentNode) updateBanner.remove()
     updateBanner = null
@@ -1476,13 +1494,26 @@
       button.addEventListener('click', function () {
         if (reloadOnce()) {
           pendingShellUpdate = false
+          pendingShellVersionKey = null
+          dismissedShellVersionKey = null
           hideUpdateBanner()
           stopPendingShellWatcher()
         }
       })
     }
+    var dismissButton = document.createElement('button')
+    dismissButton.type = 'button'
+    dismissButton.setAttribute('data-act', 'dismiss')
+    dismissButton.textContent = T.later
+    if (typeof dismissButton.addEventListener === 'function') {
+      dismissButton.addEventListener('click', function () {
+        dismissedShellVersionKey = pendingShellVersionKey || '__anonymous__'
+        hideUpdateBanner()
+      })
+    }
     el.appendChild(label)
     el.appendChild(button)
+    el.appendChild(dismissButton)
     document.body.appendChild(el)
     updateBanner = el
   }
@@ -1516,6 +1547,8 @@
     if (isDesktopWidth() || !isIdleOnHome()) return
     if (reloadOnce()) {
       pendingShellUpdate = false
+      pendingShellVersionKey = null
+      dismissedShellVersionKey = null
       hideUpdateBanner()
       stopPendingShellWatcher()
     }
@@ -1566,13 +1599,22 @@
     } else if (isIdleOnHome()) {
       if (reloadOnce()) {
         pendingShellUpdate = false
+        pendingShellVersionKey = null
+        dismissedShellVersionKey = null
         hideUpdateBanner()
         stopPendingShellWatcher()
         return
       }
     }
+    var versionKey = shellUpdateVersionKey(detail)
     pendingShellUpdate = true
-    showUpdateBanner()
+    pendingShellVersionKey = versionKey
+    if (dismissedShellVersionKey !== null && dismissedShellVersionKey !== versionKey) {
+      dismissedShellVersionKey = null
+    }
+    if (dismissedShellVersionKey !== versionKey) {
+      showUpdateBanner()
+    }
     startPendingShellWatcher()
   }
 
