@@ -1,6 +1,6 @@
 import type { WebSocket } from 'ws';
 import { DEFAULT_SETTINGS, currentUtcYearMonth } from '../store/types.js';
-import type { GatewayStore } from '../store/types.js';
+import type { GatewayStore, NetworkOwnerQuotaRecord } from '../store/types.js';
 import { DEFAULT_ADVANCED_TUNING } from '../store/advanced-tuning.js';
 import type { RuntimeStatsSnapshot } from '../http/auth.js';
 import {
@@ -57,7 +57,7 @@ export type RelayTrafficDecision =
   | { kind: 'unavailable' };
 
 export interface HubRelayQuotaDeps {
-  store: Pick<GatewayStore, 'getNetwork' | 'findUserById' | 'resolveEffectiveUserQuota'>;
+  store: Pick<GatewayStore, 'resolveNetworkOwnerQuotas'>;
   limiter: PeerRateLimiter;
   relayAuthority: RelayAuthority | undefined;
   relayMeter: RelayUsageMeter | undefined;
@@ -80,6 +80,8 @@ export class HubRelayQuotaManager {
   readonly pendingRelayBytesByOwner = new Map<string, number>();
   readonly monthlyQuotaDroppedByNetwork = new Map<string, number>();
   private readonly networkOwnerById = new Map<string, string>();
+  private readonly lastDisabledSeqByOwner = new Map<string, number>();
+  private userDisabledSeq = 0;
   private committedFlushSeq = 0;
 
   constructor(deps: HubRelayQuotaDeps) {
@@ -110,6 +112,7 @@ export class HubRelayQuotaManager {
   }
 
   onUserDisabled(userId: string): void {
+    this.lastDisabledSeqByOwner.set(userId, ++this.userDisabledSeq);
     for (const [networkId, entry] of [...this.ownerQuotaByNetwork]) {
       if (entry.ownerId !== userId) continue;
       this.ownerQuotaByNetwork.delete(networkId);
@@ -272,35 +275,50 @@ export class HubRelayQuotaManager {
     return { allowed: true, retryAfterMs: 0 };
   }
 
+  private buildOwnerQuotaSnapshot(record: NetworkOwnerQuotaRecord, seqBeforeRead: number): OwnerQuotaSnapshot {
+    const parsedExpiresAt = record.groupExpiresAt !== null ? Date.parse(record.groupExpiresAt) : Number.NaN;
+    const expiresAtMs =
+      !record.isExpiredFallback && record.groupExpiresAt !== null && Number.isFinite(parsedExpiresAt)
+        ? parsedExpiresAt
+        : null;
+    return {
+      ownerId: record.ownerId,
+      isAdmin: record.isAdmin,
+      relayRateKbps: record.relayRateKbps,
+      monthlyRelayQuotaBytes: record.monthlyRelayQuotaBytes,
+      dbUsedBytes: record.dbUsedBytes,
+      yearMonth: record.yearMonth,
+      expiresAtMs,
+      seqBeforeRead,
+    };
+  }
+
   async loadOwnerQuota(networkId: string): Promise<OwnerQuotaSnapshot | null> {
     const inFlight = this.ownerQuotaLoading.get(networkId);
     if (inFlight !== undefined) return inFlight;
     const load = (async (): Promise<OwnerQuotaSnapshot | null> => {
       try {
-        const network = await this.deps.store.getNetwork(networkId);
-        if (network === null) return null;
-        this.networkOwnerById.set(networkId, network.ownerId);
-        const owner = await this.deps.store.findUserById(network.ownerId);
-        if (owner === null) return null;
         const seqBeforeRead = this.committedFlushSeq;
-        const disabledEpochAtRead = this.deps.getOwnerDisabledEpoch(network.ownerId);
-        const quota = await this.deps.store.resolveEffectiveUserQuota(network.ownerId, this.deps.now());
-        if (this.deps.getOwnerDisabledEpoch(network.ownerId) !== disabledEpochAtRead) return null;
-        const parsedExpiresAt = quota.groupExpiresAt !== null ? Date.parse(quota.groupExpiresAt) : Number.NaN;
-        const expiresAtMs =
-          !quota.isExpiredFallback && quota.groupExpiresAt !== null && Number.isFinite(parsedExpiresAt)
-            ? parsedExpiresAt
-            : null;
-        return {
-          ownerId: network.ownerId,
-          isAdmin: owner.role === 'admin',
-          relayRateKbps: quota.group.relayRateKbps,
-          monthlyRelayQuotaBytes: quota.group.monthlyRelayQuotaBytes,
-          dbUsedBytes: quota.monthlyRelayUsedBytes,
-          yearMonth: quota.yearMonth,
-          expiresAtMs,
-          seqBeforeRead,
-        };
+        const disabledSeqBefore = this.userDisabledSeq;
+        const knownOwnerId =
+          this.networkOwnerById.get(networkId) ?? this.ownerQuotaByNetwork.get(networkId)?.ownerId;
+        const disabledEpochAtRead =
+          knownOwnerId !== undefined ? this.deps.getOwnerDisabledEpoch(knownOwnerId) : undefined;
+        const resolved = await this.deps.store.resolveNetworkOwnerQuotas([networkId], this.deps.now());
+        const record = resolved.get(networkId);
+        if (record === undefined) return null;
+        this.networkOwnerById.set(networkId, record.ownerId);
+        if (
+          knownOwnerId === record.ownerId &&
+          disabledEpochAtRead !== undefined &&
+          this.deps.getOwnerDisabledEpoch(record.ownerId) !== disabledEpochAtRead
+        ) {
+          return null;
+        }
+        if ((this.lastDisabledSeqByOwner.get(record.ownerId) ?? 0) > disabledSeqBefore) {
+          return null;
+        }
+        return this.buildOwnerQuotaSnapshot(record, seqBeforeRead);
       } catch {
         return null;
       } finally {
@@ -331,15 +349,39 @@ export class HubRelayQuotaManager {
 
   async refreshQuota(userId?: string): Promise<void> {
     const targets: string[] = [];
+    const disabledEpochByOwner = new Map<string, number>();
     for (const [networkId, entry] of this.ownerQuotaByNetwork) {
-      if (userId === undefined || entry.ownerId === userId) targets.push(networkId);
+      if (userId === undefined || entry.ownerId === userId) {
+        targets.push(networkId);
+        if (!disabledEpochByOwner.has(entry.ownerId)) {
+          disabledEpochByOwner.set(entry.ownerId, this.deps.getOwnerDisabledEpoch(entry.ownerId));
+        }
+      }
     }
+    if (targets.length === 0) return;
     for (const networkId of targets) this.ownerQuotaByNetwork.delete(networkId);
-    await Promise.all(
-      targets.map((networkId) =>
-        this.loadOwnerQuota(networkId).then((snapshot) => this.storeOwnerQuota(networkId, snapshot)),
-      ),
-    );
+    const seqBeforeRead = this.committedFlushSeq;
+    const disabledSeqBefore = this.userDisabledSeq;
+    let resolved: Map<string, NetworkOwnerQuotaRecord>;
+    try {
+      resolved = await this.deps.store.resolveNetworkOwnerQuotas(targets, this.deps.now());
+    } catch {
+      return;
+    }
+    if (this.deps.isClosed()) return;
+    for (const networkId of targets) {
+      const record = resolved.get(networkId);
+      if (record === undefined) continue;
+      this.networkOwnerById.set(networkId, record.ownerId);
+      const epochBefore = disabledEpochByOwner.get(record.ownerId);
+      if (epochBefore !== undefined && this.deps.getOwnerDisabledEpoch(record.ownerId) !== epochBefore) {
+        continue;
+      }
+      if ((this.lastDisabledSeqByOwner.get(record.ownerId) ?? 0) > disabledSeqBefore) {
+        continue;
+      }
+      this.storeOwnerQuota(networkId, this.buildOwnerQuotaSnapshot(record, seqBeforeRead));
+    }
   }
 
   getMonthlyQuotaDroppedCount(networkId?: string): number {

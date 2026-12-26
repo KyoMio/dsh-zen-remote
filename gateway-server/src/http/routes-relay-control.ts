@@ -34,14 +34,19 @@ export function buildRelayControlRoutes(authority: RelayAuthority, onNat?: (reco
       }
       const snapshot = authority.heartbeat(params.relayId ?? '', body['draining'], live);
       if (snapshot === null) throw new ApiError(404, 'RELAY_NOT_FOUND', 'relay not found');
-      const networkIds = new Set(snapshot.members.map(({ networkId }) => networkId));
-      const rates = await Promise.all([...networkIds].map(async (id) => {
-        try {
-          const { group } = await ctx.store.resolveNetworkEffectiveQuota(id);
-          return [id, authority.rateShare(group.relayRateKbps)] as const;
-        } catch { return [id, 0] as const; }
-      }));
-      sendOk(ctx.res, { ...snapshot, rates: Object.fromEntries(rates) });
+      const networkIds = [...new Set(snapshot.members.map(({ networkId }) => networkId))];
+      let resolvedRates: Map<string, number>;
+      try {
+        resolvedRates = networkIds.length > 0 ? await ctx.store.resolveNetworkRelayRates(networkIds) : new Map();
+      } catch {
+        resolvedRates = new Map();
+      }
+      const rates: Record<string, number> = {};
+      for (const id of networkIds) {
+        const rateKbps = resolvedRates.get(id);
+        rates[id] = rateKbps === undefined ? 0 : authority.rateShare(rateKbps);
+      }
+      sendOk(ctx.res, { ...snapshot, rates });
     }),
     route('residence', async (ctx, params) => {
       const body = await readJsonObjectBody(ctx.req, 4096);

@@ -477,6 +477,170 @@ export function registerStoreContractSuite(label, createFixture, options) {
       assert.equal(await store.getUserGroup(pro.id), null);
     });
 
+    test('resolveNetworkRelayRates and resolveNetworkOwnerQuotas match per-network semantics', async (t) => {
+      const { store, cleanup } = await createFixture({ maxNetworksPerUser: 10, defaultMaxPeers: 8, relayRateKbps: 512 });
+      t.after(cleanup);
+
+      const defaultGroup = (await store.listUserGroups()).find((g) => g.isDefault);
+      assert.ok(defaultGroup);
+      await store.updateUserGroup(defaultGroup.id, { relayRateKbps: 512, monthlyRelayQuotaBytes: 50_000 });
+
+      const paidGroup = await store.createUserGroup({
+        code: 'paid_batch',
+        name: 'Paid Batch',
+        maxNetworks: 10,
+        maxPeersPerNetwork: 16,
+        relayRateKbps: 4096,
+        monthlyRelayQuotaBytes: 250_000,
+      });
+      const vipGroup = await store.createUserGroup({
+        code: 'vip_batch',
+        name: 'VIP Batch',
+        maxNetworks: 10,
+        maxPeersPerNetwork: 16,
+        relayRateKbps: 16384,
+        monthlyRelayQuotaBytes: null,
+      });
+
+      const expiresIso = '2026-11-10T00:00:00.000Z';
+      const beforeExpiry = Date.parse('2026-11-09T23:59:59.000Z');
+      const afterExpiry = Date.parse('2026-11-10T00:00:01.000Z');
+
+      const admin = await store.createUser({
+        email: 'batch-admin@contract.test',
+        passwordHash: 'hash',
+        role: 'admin',
+        groupId: paidGroup.id,
+      });
+      const paidUser = await store.createUser({
+        email: 'batch-paid@contract.test',
+        passwordHash: 'hash',
+        role: 'user',
+        groupId: paidGroup.id,
+        groupExpiresAt: expiresIso,
+      });
+      const vipUser = await store.createUser({
+        email: 'batch-vip@contract.test',
+        passwordHash: 'hash',
+        role: 'user',
+        groupId: vipGroup.id,
+      });
+
+      const adminNet = await store.createNetwork({ ownerId: admin.id, name: 'Admin Net', admissionMode: 'key', maxPeers: 4 });
+      const paidNet = await store.createNetwork({ ownerId: paidUser.id, name: 'Paid Net', admissionMode: 'key', maxPeers: 4 });
+      const vipNet = await store.createNetwork({ ownerId: vipUser.id, name: 'VIP Net', admissionMode: 'key', maxPeers: 4 });
+
+      // Record monthly relay usage in 2026-11 for paidUser via member telemetry
+      await store.upsertMemberJoinAttempt({
+        networkId: paidNet.id,
+        nodeId: 'b0000001',
+        publicKeyHex: 'ab'.repeat(32),
+        joinKeyMatched: true,
+      });
+      await store.flushMemberTelemetry([
+        {
+          networkId: paidNet.id,
+          nodeId: 'b0000001',
+          relayBytesDelta: 12_345,
+          lastSeenAt: '2026-11-09T12:00:00.000Z',
+        },
+      ]);
+
+      // Empty input returns empty Map
+      assert.equal((await store.resolveNetworkRelayRates([], beforeExpiry)).size, 0);
+      assert.equal((await store.resolveNetworkOwnerQuotas([], beforeExpiry)).size, 0);
+
+      const queryIds = [adminNet.id, paidNet.id, vipNet.id, '0000000000000000', paidNet.id];
+
+      // Before expiry: paidUser gets paidGroup, vipUser gets unlimited quota, admin gets isAdmin=true, missing omitted
+      const ratesBefore = await store.resolveNetworkRelayRates(queryIds, beforeExpiry);
+      const quotasBefore = await store.resolveNetworkOwnerQuotas(queryIds, beforeExpiry);
+      assert.equal(ratesBefore.size, 3);
+      assert.equal(quotasBefore.size, 3);
+      assert.equal(ratesBefore.has('0000000000000000'), false);
+      assert.equal(quotasBefore.has('0000000000000000'), false);
+
+      assert.equal(ratesBefore.get(adminNet.id), 4096);
+      assert.equal(ratesBefore.get(paidNet.id), 4096);
+      assert.equal(ratesBefore.get(vipNet.id), 16384);
+
+      assert.deepEqual(quotasBefore.get(adminNet.id), {
+        ownerId: admin.id,
+        isAdmin: true,
+        relayRateKbps: 4096,
+        monthlyRelayQuotaBytes: 250_000,
+        dbUsedBytes: 0,
+        yearMonth: '2026-11',
+        groupExpiresAt: null,
+        isExpiredFallback: false,
+      });
+      assert.deepEqual(quotasBefore.get(paidNet.id), {
+        ownerId: paidUser.id,
+        isAdmin: false,
+        relayRateKbps: 4096,
+        monthlyRelayQuotaBytes: 250_000,
+        dbUsedBytes: 12_345,
+        yearMonth: '2026-11',
+        groupExpiresAt: expiresIso,
+        isExpiredFallback: false,
+      });
+      assert.deepEqual(quotasBefore.get(vipNet.id), {
+        ownerId: vipUser.id,
+        isAdmin: false,
+        relayRateKbps: 16384,
+        monthlyRelayQuotaBytes: null,
+        dbUsedBytes: 0,
+        yearMonth: '2026-11',
+        groupExpiresAt: null,
+        isExpiredFallback: false,
+      });
+
+      // After expiry: paidUser falls back to active default group with isExpiredFallback=true
+      const ratesAfter = await store.resolveNetworkRelayRates(queryIds, afterExpiry);
+      const quotasAfter = await store.resolveNetworkOwnerQuotas(queryIds, afterExpiry);
+      assert.equal(ratesAfter.get(paidNet.id), 512);
+      assert.deepEqual(quotasAfter.get(paidNet.id), {
+        ownerId: paidUser.id,
+        isAdmin: false,
+        relayRateKbps: 512,
+        monthlyRelayQuotaBytes: 50_000,
+        dbUsedBytes: 12_345,
+        yearMonth: '2026-11',
+        groupExpiresAt: expiresIso,
+        isExpiredFallback: true,
+      });
+
+      // Exact parity with resolveNetworkEffectiveQuota
+      for (const netId of [adminNet.id, paidNet.id, vipNet.id]) {
+        const single = await store.resolveNetworkEffectiveQuota(netId, afterExpiry);
+        const batch = quotasAfter.get(netId);
+        assert.ok(batch);
+        assert.equal(batch.relayRateKbps, single.group.relayRateKbps);
+        assert.equal(batch.monthlyRelayQuotaBytes, single.group.monthlyRelayQuotaBytes);
+        assert.equal(batch.dbUsedBytes, single.monthlyRelayUsedBytes);
+        assert.equal(batch.yearMonth, single.yearMonth);
+        assert.equal(batch.groupExpiresAt, single.groupExpiresAt);
+        assert.equal(batch.isExpiredFallback, single.isExpiredFallback);
+        assert.equal(ratesAfter.get(netId), single.group.relayRateKbps);
+      }
+
+      // Switching active default group to a non-grp_default group is honored on expired fallback
+      const customDefault = await store.createUserGroup({
+        code: 'custom_def_batch',
+        name: 'Custom Default',
+        maxNetworks: 10,
+        maxPeersPerNetwork: 8,
+        relayRateKbps: 768,
+        monthlyRelayQuotaBytes: 88_000,
+      });
+      await store.updateUserGroup(customDefault.id, { isDefault: true });
+      const ratesCustomDefault = await store.resolveNetworkRelayRates([paidNet.id], afterExpiry);
+      const quotasCustomDefault = await store.resolveNetworkOwnerQuotas([paidNet.id], afterExpiry);
+      assert.equal(ratesCustomDefault.get(paidNet.id), 768);
+      assert.equal(quotasCustomDefault.get(paidNet.id)?.monthlyRelayQuotaBytes, 88_000);
+      assert.equal(quotasCustomDefault.get(paidNet.id)?.isExpiredFallback, true);
+    });
+
     test('member status transitions, mismatch repin, and maxPeersCap enforcement', async (t) => {
       const { store, cleanup } = await createFixture({ maxNetworksPerUser: 5, defaultMaxPeers: 8 });
       t.after(cleanup);

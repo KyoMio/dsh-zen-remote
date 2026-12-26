@@ -352,3 +352,93 @@ for (const scenario of [
     } finally { await meter.close(); }
   });
 }
+
+test('relay-control heartbeat executes 1 SQL query for 50 active networks without touching monthly_relay_usage', { timeout: 10000 }, async (t) => {
+  const { store, owner } = await setup(t, 'edge-hb-batch');
+  const relayId = 'edge-batch';
+  const credential = randomBytes(32).toString('base64url');
+  const signer = new RelayTicketSigner(generateKeyPairSync('ed25519').privateKey);
+  const proGroup = await store.createUserGroup({
+    code: 'hb_pro',
+    name: 'HB Pro',
+    maxNetworks: 100,
+    maxPeersPerNetwork: 8,
+    relayRateKbps: 2048,
+    monthlyRelayQuotaBytes: 1_000_000,
+  });
+  await store.updateUserByAdmin(owner.id, { groupId: proGroup.id });
+
+  const activeNetIds = [];
+  for (let i = 0; i < 50; i += 1) {
+    const net = await store.createNetwork({
+      ownerId: owner.id,
+      name: `hb-net-${i}`,
+      admissionMode: 'key',
+      maxPeers: 4,
+    });
+    activeNetIds.push(net.id);
+  }
+  const missingNetId = 'deadbeef00000001';
+  const authority = new RelayAuthority(
+    signer,
+    [{ relayId, origin: 'http://127.0.0.1:9988', credential }],
+    new Set([...activeNetIds, missingNetId]),
+    () => {},
+  );
+  const server = createGatewayApiServer({
+    store,
+    masterKey: randomBytes(32),
+    relayAuthority: authority,
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  try {
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    const postHeartbeat = () => fetch(`${origin}/api/v1/relay-control/${relayId}/heartbeat`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${credential}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ draining: false, live: [] }),
+    });
+
+    // Warm up server-level cached settings read so the spy measures only heartbeat route SQL
+    assert.equal((await postHeartbeat()).status, 200);
+
+    const executedSql = [];
+    const origPrepare = store.db.prepare.bind(store.db);
+    store.db.prepare = (sql) => {
+      executedSql.push(sql);
+      return origPrepare(sql);
+    };
+    try {
+      // Empty members -> 0 SQL queries
+      const emptyRes = await postHeartbeat();
+      assert.equal(emptyRes.status, 200);
+      const emptyBody = await emptyRes.json();
+      assert.deepEqual(emptyBody.data.rates, {});
+      assert.equal(executedSql.length, 0);
+
+      // Register 50 real networks + 1 missing network
+      for (const netId of [...activeNetIds, missingNetId]) {
+        const identity = generatePeerIdentity();
+        authority.register({ networkId: netId, nodeId: identity.nodeId, publicKeyHex: identity.publicKeyHex });
+      }
+
+      const batchRes = await postHeartbeat();
+      assert.equal(batchRes.status, 200);
+      const batchBody = await batchRes.json();
+      assert.equal(executedSql.length, 1, `expected 1 SQL query for 50+1 networks, got ${executedSql.length}`);
+      assert.equal(executedSql[0].includes('monthly_relay_usage'), false, 'heartbeat must not query monthly_relay_usage');
+      const expectedRate = authority.rateShare(2048);
+      for (const netId of activeNetIds) {
+        assert.equal(batchBody.data.rates[netId], expectedRate);
+      }
+      assert.equal(batchBody.data.rates[missingNetId], 0, 'missing network must degrade to rate 0');
+    } finally {
+      store.db.prepare = origPrepare;
+    }
+  } finally {
+    const closing = new Promise((resolve) => server.close(resolve));
+    server.closeAllConnections?.();
+    await closing;
+  }
+});
