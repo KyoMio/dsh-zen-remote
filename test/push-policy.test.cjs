@@ -466,7 +466,7 @@ test('wiring: sessionName rides fire() into the body, resolved from the session 
   const original = global.fetch
   global.fetch = async (url, opts) => { sent.push(JSON.parse(opts.body)); return { ok: true, status: 200, json: async () => ({ ok: true, sent: 1 }) } }
   try {
-    const session = { id: 's-named', events: [{ type: 'session/title', data: { title: '  排查 \n 推送 ' } }] }
+    const session = { id: 's-named', snapshotEvents: () => [{ type: 'session/title', data: { title: '  排查 \n 推送 ' } }] }
     onSessionEvent(session, { type: 'tool/call', data: { name: 'ask_user_question', arguments: '{"questions":[{"question":"继续吗？"}]}' } })
     onSessionEvent(session, { type: 'approval/asked', data: { id: 'w-named', toolName: 'bash' } })
     t.mock.timers.tick(60)
@@ -477,19 +477,7 @@ test('wiring: sessionName rides fire() into the body, resolved from the session 
   } finally { global.fetch = original; delete process.env.DSH_PUSH_APPROVAL_GRACE_MS }
 })
 
-test('sessionEvents: 0.1.1 array form feeds turnSummary identically to a bare array', async () => {
-  const { sessionEvents, turnSummary } = await freshImport()
-  const events = [
-    { type: 'tool/call', data: { turn: 7, step: 0, name: 'bash', arguments: '{}' } },
-    { type: 'assistant/message', data: { turn: 7, step: 1, message: { content: [{ type: 'text', text: '改完收工' }] } } }
-  ]
-  const direct = turnSummary(events, 7)
-  const viaGetter = turnSummary(sessionEvents({ events }), 7)
-  assert.strictEqual(viaGetter, direct)
-  assert.match(viaGetter, /改完收工/)
-})
-
-test('sessionEvents: 0.1.2 method form produces the exact same summary as the array form', async () => {
+test('sessionEvents: snapshotEvents() feeds turnSummary identically to a bare array', async () => {
   const { sessionEvents, turnSummary } = await freshImport()
   const events = [
     { type: 'tool/call', data: { turn: 7, step: 0, name: 'bash', arguments: '{}' } },
@@ -497,7 +485,8 @@ test('sessionEvents: 0.1.2 method form produces the exact same summary as the ar
   ]
   const direct = turnSummary(events, 7)
   const viaMethod = turnSummary(sessionEvents({ snapshotEvents: () => events }), 7)
-  assert.strictEqual(viaMethod, direct, 'both DSH readers must yield byte-identical summaries')
+  assert.strictEqual(viaMethod, direct)
+  assert.match(viaMethod, /改完收工/)
 })
 
 test('sessionEvents: no reader available ({} or undefined) yields [] → empty summary', async () => {

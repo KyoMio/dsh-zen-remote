@@ -157,16 +157,6 @@ test('T74 heading: a dangling aria-labelledby falls through to the 0.2.0 heading
   assert.equal(headingTextOf(section, byId({})), 'menu heading')
 })
 
-test('T74 heading: with neither, the first id-bearing child stands in (the 0.1.7 shape)', async () => {
-  const { headingTextOf } = await loadEffect()
-  const section = el({
-    getAttribute: () => null,
-    querySelector: () => null,
-    children: [el({ id: '', textContent: 'not this one' }), el({ id: 'sel-1-model-group', textContent: 'id heading' })],
-  })
-  assert.equal(headingTextOf(section, byId({})), 'id heading')
-})
-
 test('T74 heading: nothing resolvable → null', async () => {
   const { headingTextOf } = await loadEffect()
   const section = el({ getAttribute: () => null, querySelector: () => null, children: [] })

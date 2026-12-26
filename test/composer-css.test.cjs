@@ -112,17 +112,6 @@ test('composer row shrink: modes does not shrink, model seat matches any plugin 
   assert.match(section, /flex-wrap: nowrap !important;/)
 })
 
-test('#31 attach restore: phone block hides the second official _add paperclip (< 768px only)', async () => {
-  const composer = await getCss()
-  const phoneStart = composer.indexOf('@media (max-width: 767px)')
-  const phoneEnd = composer.indexOf('@media (min-width: 768px)')
-  assert.ok(phoneStart !== -1 && phoneEnd !== -1 && phoneStart < phoneEnd)
-  assert.match(
-    composer.slice(phoneStart, phoneEnd),
-    new RegExp(`${ESC(ROW)} > \\[class\\$="_tools"\\] > button\\[class\\$="_add"\\]:nth-of-type\\(2\\)\\s*\\{[^}]*display: none !important`),
-  )
-})
-
 test('voice input activity: respects [hidden] on _tools/_standardControls, orders _activity, and expands _activityExpanded cleanly', async () => {
   const composer = await getCss()
   const phoneStart = composer.indexOf('@media (max-width: 767px)')

@@ -5,13 +5,6 @@
     "client/styles/composer.css.js#COMPOSER_CSS": {
       "reason": "the composer-bar anatomy (card/row/trailing/tools/modes/dock) and conversation.input.dock are the host composer component's documented part structure — section comments in composer.css.ts explain each rule's mechanics.",
       "selectors": [
-        ":is([data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > :is([class$=\"_trailing\"], [class*=\"_trailing \"]) > [class$=\"_standardControls\"] > [data-slot=\"conversation.input.model\"] > *:not([data-mobile-nav]) > [class$=\"_menu\"], body > [id$=\"-menu\"][class$=\"_menu\"]:is([role=\"menu\"], [role=\"group\"]))",
-        ":is([data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > :is([class$=\"_trailing\"], [class*=\"_trailing \"]) > [class$=\"_standardControls\"] > [data-slot=\"conversation.input.model\"] > *:not([data-mobile-nav]) > [class$=\"_menu\"], body > [id$=\"-menu\"][class$=\"_menu\"]:is([role=\"menu\"], [role=\"group\"])) [class$=\"_cell\"]",
-        ":is([data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > :is([class$=\"_trailing\"], [class*=\"_trailing \"]) > [class$=\"_standardControls\"] > [data-slot=\"conversation.input.model\"] > *:not([data-mobile-nav]) > [class$=\"_menu\"], body > [id$=\"-menu\"][class$=\"_menu\"]:is([role=\"menu\"], [role=\"group\"])) [class$=\"_option\"]",
-        ":is([data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > :is([class$=\"_trailing\"], [class*=\"_trailing \"]) > [class$=\"_standardControls\"] > [data-slot=\"conversation.input.model\"] > *:not([data-mobile-nav]) > [class$=\"_menu\"], body > [id$=\"-menu\"][class$=\"_menu\"]:is([role=\"menu\"], [role=\"group\"])) [role=\"menuitem\"]",
-        ":is([data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > :is([class$=\"_trailing\"], [class*=\"_trailing \"]) > [class$=\"_standardControls\"] > [data-slot=\"conversation.input.model\"] > *:not([data-mobile-nav]) > [class$=\"_menu\"], body > [id$=\"-menu\"][class$=\"_menu\"]:is([role=\"menu\"], [role=\"group\"])) [role=\"menuitemradio\"]",
-        ":is([data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > :is([class$=\"_trailing\"], [class*=\"_trailing \"]) > [class$=\"_standardControls\"] > [data-slot=\"conversation.input.model\"] > *:not([data-mobile-nav]) > [class$=\"_menu\"], body > [id$=\"-menu\"][class$=\"_menu\"]:is([role=\"menu\"], [role=\"group\"])) [role=\"menuitemradio\"][data-highlighted]:not(:focus-visible):not(:active)",
-        ":is([data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > :is([class$=\"_trailing\"], [class*=\"_trailing \"]) > [class$=\"_standardControls\"] > [data-slot=\"conversation.input.model\"] > *:not([data-mobile-nav]) > [class$=\"_menu\"], body > [id$=\"-menu\"][class$=\"_menu\"]:is([role=\"menu\"], [role=\"group\"]))[data-zen-model-search=\"1\"]",
         "[data-slot=\"conversation.composer.bar\"] > [class$=\"_root\"] > [class$=\"_dock\"]",
         "[data-slot=\"conversation.composer.bar\"] > [class$=\"_root\"] > [class$=\"_dock\"] button[class$=\"_trigger\"]",
         "[data-slot=\"conversation.composer.bar\"] > [class$=\"_root\"] > [class$=\"_dock\"] button[class$=\"_trigger\"] > span",
@@ -27,10 +20,7 @@
         "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_tools\"] > [class$=\"_modes\"]",
         "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_tools\"] > [class$=\"_modes\"] > span:has(> button[class$=\"_trigger\"])",
         "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_tools\"] > [class$=\"_modes\"] [class$=\"_triggerLabel\"]",
-        "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_tools\"] > [class$=\"_modes\"] [role=\"menu\"]",
-        "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_tools\"] > [class$=\"_modes\"] [role=\"menu\"] [role=\"menuitem\"]",
         "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_tools\"] > [class$=\"_modes\"] button[class$=\"_trigger\"]",
-        "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_tools\"] > button[class$=\"_add\"]:nth-of-type(2)",
         "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > :is([class$=\"_trailing\"], [class*=\"_trailing \"])",
         "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > :is([class$=\"_trailing\"], [class*=\"_trailing \"]) > [class$=\"_activity\"]",
         "[data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > :is([class$=\"_trailing\"], [class*=\"_trailing \"]) > [class$=\"_activity\"]:empty",
@@ -52,9 +42,7 @@
         "[data-slot=\"conversation.input.dock\"] > [data-slot-item] > [data-mobile-nav=\"attach-chips\"]",
         "[data-slot=\"conversation.input.dock\"] > [data-slot-item] > [data-queue-dock]",
         "[data-slot=\"conversation.input.dock\"] > [data-slot-item] > [data-testid=\"todo-panel\"]",
-        "[data-slot=\"conversation.input.dock\"] > [data-slot-item] > [data-zen-remote=\"remote-banner\"]",
-        "body:has([data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > [class$=\"_tools\"] > [class$=\"_modes\"] [role=\"menu\"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$=\"_toBottomSlot\"])",
-        "body:has([data-slot=\"conversation.composer.bar\"] [class$=\"_card\"] > [class$=\"_row\"] > :is([class$=\"_trailing\"], [class*=\"_trailing \"]) > [class$=\"_standardControls\"] > [data-slot=\"conversation.input.model\"] > *:not([data-mobile-nav]) > [class$=\"_menu\"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$=\"_toBottomSlot\"])"
+        "[data-slot=\"conversation.input.dock\"] > [data-slot-item] > [data-zen-remote=\"remote-banner\"]"
       ]
     },
     "client/styles/compat.css.js#COMPAT_CSS": {
@@ -67,16 +55,16 @@
     "client/styles/layout.css.js#LAYOUT_CSS": {
       "reason": "mobile modal/settings-dialog structure ([aria-modal=\"true\"] header/navList/footer), header cluster/trigger reflow, and composer pill composition documented in layout.css.ts.",
       "selectors": [
-        ":has(> [aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):not(:has([class*=\"ZuhsRW\"])):has([class$=\"_navList\"])) > :first-child",
-        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):not(:has([class*=\"ZuhsRW\"])):has([class$=\"_navList\"])",
-        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):not(:has([class*=\"ZuhsRW\"])):has([class$=\"_navList\"]) > :first-child",
-        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):not(:has([class*=\"ZuhsRW\"])):has([class$=\"_navList\"]) > :first-child > :first-child",
-        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):not(:has([class*=\"ZuhsRW\"])):has([class$=\"_navList\"]) > :first-child [class$=\"_navList\"]",
-        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):not(:has([class*=\"ZuhsRW\"])):has([class$=\"_navList\"]) > :last-child",
-        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):not(:has([class*=\"ZuhsRW\"])):has([class$=\"_navList\"]) > :last-child > :last-child",
-        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):not(:has([class*=\"ZuhsRW\"])):has([class$=\"_navList\"]) [class$=\"_header\"]",
-        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):not(:has([class*=\"ZuhsRW\"])):has([class$=\"_navList\"]) [class$=\"_header\"] > *",
-        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):not(:has([class*=\"ZuhsRW\"])):has([class$=\"_navList\"]) [class$=\"_header\"] > :last-child",
+        ":has(> [aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):has([class$=\"_navList\"])) > :first-child",
+        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):has([class$=\"_navList\"])",
+        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):has([class$=\"_navList\"]) > :first-child",
+        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):has([class$=\"_navList\"]) > :first-child > :first-child",
+        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):has([class$=\"_navList\"]) > :first-child [class$=\"_navList\"]",
+        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):has([class$=\"_navList\"]) > :last-child",
+        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):has([class$=\"_navList\"]) > :last-child > :last-child",
+        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):has([class$=\"_navList\"]) [class$=\"_header\"]",
+        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):has([class$=\"_navList\"]) [class$=\"_header\"] > *",
+        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):has([class$=\"_navList\"]) [class$=\"_header\"] > :last-child",
         "[aria-modal=\"true\"]:not(:has(> :first-child > :last-child > button)):not([data-mobile-nav=\"info-sheet\"]):not([data-mobile-nav=\"share-range-sheet\"]):not([data-mobile-nav=\"home-sheet\"]):not([data-mobile-nav=\"pwa-install-sheet\"]):not([data-shortcut-modal=\"settings\"])",
         "[data-slot=\"conversation.header\"] header > :first-child > :last-child",
         "[data-slot=\"conversation.header\"] header [class$=\"_label\"]:has(> svg) > svg",
@@ -87,7 +75,7 @@
     "client/styles/misc.css.js#MISC_CSS": {
       "reason": "mobile modal shell discrimination (close-button header vs generic sheet) for safe-area and stacking rules documented in misc.css.ts.",
       "selectors": [
-        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):not(:has([class*=\"ZuhsRW\"])):has([class$=\"_navList\"])",
+        "[aria-modal=\"true\"]:has(> :first-child > :last-child > button):not(:has([role=\"navigation\"])):has([class$=\"_navList\"])",
         "[aria-modal=\"true\"]:not(:has(> :first-child > :last-child > button))"
       ]
     },

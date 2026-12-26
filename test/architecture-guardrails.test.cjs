@@ -1185,10 +1185,9 @@ test('⑦ iOS standalone PWA meta invariants (no black-translucent or viewport-f
 
 // ---------------------------------------------------------------------------
 // ⑧ Composer input detection must go through src/client/compat/composer-input.ts
-// so DSH >= 0.1.5 Lexical [data-composer-input] hosts are never missed.
+// so Lexical [data-composer-input] hosts are never missed.
 // ---------------------------------------------------------------------------
 const COMPOSER_TEXTAREA_ALLOWLIST = new Set([
-  'src/client/compat/composer-input.ts',
   'src/client/clipboard.ts',
   'src/client/effects/turn-fold.ts',
   'src/client/effects/phone-chrome.ts',
@@ -1597,7 +1596,7 @@ test('⑩ SWR catalog readiness uses isLiveCatalogReady and auth-lost clears all
   // Negative proof (a): 9a8efc80 regression (evicting SWR cache on partial pending sessions.ids.length > 0)
   const badHome = realHome
     .replace('const liveCatalogReady = isLiveCatalogReady({', 'const liveSessionsReady = sessions.ids.length > 0; const liveCatalogReady = liveSessionsReady && ({')
-    .replace(/sessionsPhase,\n\s*workspacesPhase,\n\s*sessionCount: sessions\.ids\.length,\n\s*workspaceCount: workspaces\.items\.length,\n\s*\}\)/, 'sessionCount: true }).sessionCount')
+    .replace(/sessionsPhase,\n\s*workspacesPhase,\n\s*\}\)/, 'ready: true }).ready')
   const homeOffenders = scanSwrCatalogAndAuthCleanupViolations({ mobileHomeText: badHome, injectText: realInject, cacheKeys: realKeys })
   assert.ok(homeOffenders.some((m) => m.includes('isLiveCatalogReady') && m.includes('liveSessionsReady')), `missed partial-count eviction bug: ${JSON.stringify(homeOffenders)}`)
 

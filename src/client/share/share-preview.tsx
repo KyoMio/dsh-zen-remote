@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import { useFocusTrap } from '../a11y/useFocusTrap.ts'
-import { agentPresetOf, mainSessionIdOf } from '../compat/types.ts'
+import { mainSessionIdOf } from '../compat/types.ts'
 import { NS } from '../locales.ts'
 import { StatusNotice } from '../LiveRegion.tsx'
 import { fetchShareExport } from './fetch-share.ts'
@@ -224,7 +224,6 @@ export function SharePreview({ useSessions, t }: SharePreviewProps) {
     generatedBy: t('shareCardGeneratedBy'),
     image: t('shareCardImage'),
   }
-  const preset = agentPresetOf(row)
 
   return (
     <div
@@ -264,7 +263,6 @@ export function SharePreview({ useSessions, t }: SharePreviewProps) {
       <div ref={cardHostRef} style={{ padding: '16px', display: 'flex', justifyContent: 'center', minHeight: '120px' }}>
         <ShareCard
           title={state.source === 'live' ? (row?.displayTitle ?? FIXTURE_TITLE) : FIXTURE_TITLE}
-          {...(preset !== undefined ? { subtitle: preset } : {})}
           {...(state.createdAt !== undefined ? { createdAt: state.createdAt } : {})}
           turns={state.turns}
           copy={copy}

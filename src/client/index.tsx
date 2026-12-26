@@ -795,12 +795,13 @@ export function apply(ctx: ClientContext): void {
         else ui.openSession(id)
       },
       renameSession: (id: SessionId, title: string) => ctx.sessions.binding(id)?.session.rename(title),
-      // 0.1.2 的界面级归档在 uiWorkspace（顺带清当前选中）；懒查——回调是用户
-      // 点击才跑，那时服务必已注册。本插件的 inject 不包含 uiWorkspace，
-      // 所以启动时不能查一次就用：可能早于它注册。
       archiveSession: (id: SessionId) => {
         const ui = ctx.get('uiWorkspace') as UiWorkspaceLike | undefined
-        return ui === undefined ? ctx.workspaces.archiveSession(id) : ui.archiveSession(id)
+        if (ui === undefined) {
+          console.warn('[dsh-zen-remote] uiWorkspace service unavailable; cannot archive session', id)
+          return Promise.resolve()
+        }
+        return ui.archiveSession(id)
       },
       downloadSessionLog: (id: SessionId) => ctx.sessionLogDownload.download(id),
     }),
@@ -868,13 +869,13 @@ export function apply(ctx: ClientContext): void {
       },
       // S5 session-log chip — the same service call MobileDrawerFooter uses.
       downloadSessionLog: (id: SessionId) => ctx.sessionLogDownload.download(id),
-      // Row swipe action — the same binding MobileSessionInfo archives with;
-      // on 0.1.2 the uiWorkspace variant also clears the current selection
-      // when the archived session is the one selected. Same lazy lookup as
-      // the session-info sheet's archive binding above.
       archiveSession: (id: SessionId) => {
         const ui = ctx.get('uiWorkspace') as UiWorkspaceLike | undefined
-        return ui === undefined ? ctx.workspaces.archiveSession(id) : ui.archiveSession(id)
+        if (ui === undefined) {
+          console.warn('[dsh-zen-remote] uiWorkspace service unavailable; cannot archive session', id)
+          return Promise.resolve()
+        }
+        return ui.archiveSession(id)
       },
       openSettingsDirect: () => {
         const nav = ctx.get('settingsNavigation') as { open?: (target: { section: string }) => void } | undefined

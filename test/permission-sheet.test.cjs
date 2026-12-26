@@ -8,12 +8,7 @@ const loadEffect = () => import('../src/client/effects/permission-sheet.ts?' + M
 const loadComposerCss = () => import('../src/client/styles/composer.css.ts')
 
 const ROOT = join(__dirname, '..')
-const ROW = '[data-slot="conversation.composer.bar"] [class$="_card"] > [class$="_row"]'
-const TRAILING = ':is([class$="_trailing"], [class*="_trailing "])'
-const STD = `${ROW} > ${TRAILING} > [class$="_standardControls"]`
-const MODEL = `${STD} > [data-slot="conversation.input.model"] > *:not([data-mobile-nav])`
-const MODEL_MENU = `:is(${MODEL} > [class$="_menu"], body > [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"]))`
-const PERM = `${ROW} > [class$="_tools"] > [class$="_modes"]`
+const MODEL_MENU = 'body > [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"])'
 
 const PORTAL_RULE = 'body > div[role="menu"][data-zen-sheet="perm"]'
 const WS_RULE = 'body > div[role="menu"][data-zen-sheet="workspace"]'
@@ -25,10 +20,6 @@ test('T70/UX-3 css: portaled perm & workspace sheets, 44pt rows, :has gates, swi
   assert.ok(sheet.includes(`${PORTAL_RULE},`) && sheet.indexOf(PORTAL_RULE) < sheet.indexOf(WS_RULE))
   assert.ok(sheet.includes(`${PORTAL_RULE} [role="menuitem"],`))
   assert.ok(sheet.includes('body:has(> div[role="menu"][data-zen-sheet="perm"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"])'))
-
-  assert.ok(sheet.includes(`${PERM} [role="menu"],`))
-  assert.ok(sheet.includes(`${PERM} [role="menu"] [role="menuitem"],`))
-  assert.ok(sheet.includes(`body:has(${PERM} [role="menu"])`))
 
   const blockStart = sheet.indexOf('@media (max-width: 767px)')
   assert.notEqual(blockStart, -1)
@@ -55,9 +46,8 @@ test('T70/UX-3 css: portaled perm & workspace sheets, 44pt rows, :has gates, swi
   assert.ok(lockBlock.includes('opacity: .6 !important;'))
 
   const rowRule = sheet.slice(sheet.indexOf('/* 44pt+ rows in both sheets'), sheet.indexOf('min-height: 48px !important;'))
-  assert.ok(rowRule.includes(`${MODEL_MENU} [role="menuitemradio"],`))
+  assert.ok(rowRule.includes(`${MODEL_MENU} [role="menuitemradio"]`))
   assert.ok(rowRule.includes(`${MODEL_MENU} [role="menuitem"],`))
-  assert.ok(rowRule.includes(`${MODEL_MENU} [class$="_option"],`))
 })
 
 const candidate = (over = {}) => ({

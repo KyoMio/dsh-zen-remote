@@ -443,7 +443,7 @@ function writeCleanSourceFixture(root) {
   );
   write(
     'compat/composer-input.ts',
-    "export const COMPOSER_INPUT_SELECTOR = ':is(textarea, [data-composer-input])';\n",
+    "export const COMPOSER_INPUT_SELECTOR = '[data-composer-input]';\n",
   );
   write(
     'DesktopOnboardingPill.tsx',

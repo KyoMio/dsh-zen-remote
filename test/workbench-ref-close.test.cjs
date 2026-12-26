@@ -47,10 +47,8 @@ test('installWorkbenchRefClose: capture-phase tap on _explorerRef defers closeOp
   const state = {
     phone: true,
     officialOpen: false,
-    betterOpen: false,
     listeners: [],
     officialCollapse: new FakeElement(),
-    betterToggle: new FakeElement(),
   }
 
   globalThis.Element = FakeElement
@@ -67,8 +65,6 @@ test('installWorkbenchRefClose: capture-phase tap on _explorerRef defers closeOp
     querySelector: (sel) => {
       if (sel === '[data-sidebar-right-panel][data-sidebar-right-open]') return state.officialOpen ? new FakeElement() : null
       if (sel === '[data-sidebar-right-toggle]') return state.officialCollapse
-      if (sel === '[data-dsh-better-sidebar] [class$="_panel"]') return state.betterOpen ? new FakeElement() : null
-      if (sel === '[data-dsh-better-sidebar] button[class$="_toggleButton"]') return state.betterToggle
       return null
     },
   }
@@ -93,19 +89,12 @@ test('installWorkbenchRefClose: capture-phase tap on _explorerRef defers closeOp
   t.mock.timers.tick(0)
   assert.equal(state.officialCollapse.clicks, 1, 'official collapse clicked after setTimeout(0)')
 
+  state.officialOpen = true
+  click(officialRef)
   state.officialOpen = false
-  state.betterOpen = true
-  const betterRef = new FakeElement({ matchesTags: new Set(['[data-dsh-better-sidebar] [class$="_explorerRef"]']) })
-  click(betterRef)
-  state.betterOpen = false
   t.mock.timers.tick(0)
-  assert.equal(state.betterToggle.clicks, 0, 'closed panel is never re-opened')
+  assert.equal(state.officialCollapse.clicks, 1, 'closed panel is not clicked again')
   assert.equal(closeOpenSidebar(), false)
-
-  state.betterOpen = true
-  click(betterRef)
-  t.mock.timers.tick(0)
-  assert.equal(state.betterToggle.clicks, 1)
 
   state.phone = false
   state.officialOpen = true

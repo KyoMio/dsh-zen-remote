@@ -1,13 +1,11 @@
 import { CONVERSATION_HEADER } from '../compat/conversation-header.ts'
 
-// Shared gate for every host Settings-modal rule below: requiring
-// `:has([class$="_navList"])` alongside the structural gate prevents
-// non-settings modals whose footer holds <button> children (especially
-// DirectoryBrowser in path-edit mode, where `<span role="navigation">` is
-// replaced by `.pathInput` and modern DSH versions no longer emit the old
-// `ZuhsRW` CSS Module hash) from matching and losing their `.header`.
+// Shared gate for host Settings-modal rules: `:has([class$="_navList"])`
+// excludes non-settings modals whose footer holds <button> children (such as
+// DirectoryBrowser in path-edit mode where `<span role="navigation">` is
+// replaced by `.pathInput`).
 const HOST_SETTINGS_MODAL =
-  '[aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"])):has([class$="_navList"])'
+  '[aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):has([class$="_navList"])'
 
 // layout — split from the former mobile stylesheet (2026-08-16), order preserved.
 // Do not reorder: styles/index.ts concatenates in this exact order.
@@ -382,16 +380,10 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
      official centered card layout. Requires :has() support
      (Chromium 105+, 2022).
 
-     The directory picker (dsh-client-ui-directory-picker-browse) must be
-     excluded too: its footer bar holds <button> children AND its breadcrumb
-     trail (role="navigation") — which the role gate relies on to exclude
-     it — is REPLACED by the path input in edit mode (pencil button), so
-     without the ZuhsRW exclusion clicking the pencil would suddenly match
-     this sheet rule: the dialog jumps to the top of the screen, the header
-     (with the path input) is hidden by the > :first-child > :first-child
-     display:none rule below, and the user can no longer type a path
-     (issue #12, 2026-08-16). The picker family keeps the official layout
-     on mobile in every mode. */
+     The directory picker (dsh-client-ui-directory-picker-browse) is excluded
+     by :has([class$="_navList"]) even in edit mode (when the breadcrumb
+     role="navigation" is replaced by the path input). The picker family
+     keeps the official layout on mobile in every mode. */
   /* DSH 0.2.1-rc.2 renders this dialog as a body PORTAL
      (body > overlay > panel), so the placement below must key off the nav
      list the panel owns, not off a guessed child depth: that is both the
@@ -438,8 +430,7 @@ export const LAYOUT_CSS = `/* ---------- mobile-only layout ---------- */
      semantics for a bottom sheet with a scrim) and has no button as its
      first-child's last-child, so without this exclusion it silently matched
      this generic selector too — measured 358px (100vw-32px) instead of the
-     374px its own left:8px/right:8px margins specify. Same category of bug
-     as the ZuhsRW directory-picker collision below; same fix shape.
+     374px its own left:8px/right:8px margins specify.
      :not([data-mobile-nav="share-range-sheet"]) (share-image, 2026-09-10):
      the share range picker rides the same role="dialog" aria-modal bottom
      -sheet shape and the same margins, so it hit the identical clamp.

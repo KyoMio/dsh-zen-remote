@@ -29,27 +29,8 @@ const MODEL = `${STD} > [data-slot="conversation.input.model"] > *:not([data-mob
 /** Model selector trigger button; Agent Team mode appends `_teamMode`, so match with or without a trailing token. */
 const MODEL_TRIGGER = ':is([class$="_trigger"], [class*="_trigger "])'
 const PERM = `${ROW} > [class$="_tools"] > [class$="_modes"]`
-/**
- * ModelSelect's popup, wherever the host renders it: inline under the pill
- * (≤ 0.1.2) or portaled to document.body (0.1.5+: `createPortal(..., body)`,
- * id `${useId()}-menu` — the only body-level menu that carries such an id;
- * the Menu primitive's menus have none). `:is()` takes the specificity of
- * its heaviest argument, so the body form inherits the long inline path's
- * weight instead of needing its own.
- *
- * T72: the portaled body form accepts BOTH roles. 0.1.5–rc.1 rendered the
- * whole popup as one `role=menu`; rc.2 re-roles the portaled div by pane —
- * `role=menu` on the root/effort pane, `role=group` on the model pane (the
- * one with the search row and the `menuitemradio` options) — and only the
- * `role=menu` spelling stopped matching there, dropping the bottom sheet on
- * the second layer. The `[class$="_menu"]` narrowing (rc.1 `xevZdG_menu`,
- * rc.2 `cl2Rlq_menu` — both end in `_menu`) keeps a hypothetical unrelated
- * body-level `-menu` id from ever matching. The one place this cannot be
- * used is the body:has() gate below — a relative selector inside :has()
- * cannot start at body — which spells the body form out.
- */
-const MODEL_MENU = `:is(${MODEL} > [class$="_menu"], body > [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"]))`
-/** DSH 0.3.0-rc.3 document portal wrapper carrying [data-model-menu]; kept as its own branch so the deep legacy :is() allowlist stays stable. */
+const MODEL_MENU = 'body > [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"])'
+/** DSH 0.3.0-rc.3 document portal wrapper carrying [data-model-menu]. */
 const MODEL_MENU_PORTAL = MODEL_MENU_PORTAL_SELECTOR
 
 export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- */
@@ -107,14 +88,6 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
   }
   ${ROW} > [class$="_tools"] > [class$="_add"] {
     order: 2 !important;
-  }
-  /* DSH ≤ 0.1.5 still renders that second _add button (the standalone
-     paperclip) as a direct _tools child; hide it below 768px so the row
-     keeps exactly one attach control — ours, which uploads into the session
-     workspace the phone can actually reach. On 0.2.x the only button in
-     _tools is the first of its type, so this never matches. */
-  ${ROW} > [class$="_tools"] > button[class$="_add"]:nth-of-type(2) {
-    display: none !important;
   }
   ${ROW} > [class$="_tools"] > [class$="_modes"] {
     order: 3 !important;
@@ -344,28 +317,8 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      the pill now shows the model name + effort text itself, so an icon would
      just eat label width. */
 
-  /* --- 4. both menus become bottom sheets ---
-     The permission menu is the Menu primitive (role=menu, absolute, side=top)
-     and the model menu is ModelSelect's own \`_menu\` (absolute, bottom+right
-     under the pill on ≤ 0.1.2; a body portal on 0.1.5+ — see MODEL_MENU).
-     Neither has a transformed ancestor between it and the viewport, so
-     position:fixed re-anchors both to the screen edge. Only the shell moves —
-     the items, the two-level model panes and every selection handler stay
-     official. */
-  ${PERM} [role="menu"],
-  /* T70: the SAME permission menu, portaled to body on DSH 0.2.0 — the
-     descendant selector above cannot reach it there. The marker is written
-     by effects/permission-sheet.ts: the trigger's click arms a short window
-     and the first body-level menu to land inside it is ours — the host has
-     many other portal Menus (preset pickers, preference rows, the sidebar's
-     …, open-in-app, deliverables, …), and none opens through this trigger
-     while no marked menu is up. */
+  /* --- 4. both menus become bottom sheets --- */
   body > div[role="menu"][data-zen-sheet="perm"],
-  /* UX-3: the hero page's workspace menu, marked by the same effect through
-     its own two triggers (the WorkspaceChip and the placeholder card) with
-     the workspace value — a distinct marker so the pick that starts the
-     workspace switch (effects/permission-sheet.ts) can key on THIS sheet
-     without ever touching permission options. */
   body > div[role="menu"][data-zen-sheet="workspace"],
   ${MODEL_MENU} {
     position: fixed !important;
@@ -415,29 +368,17 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
     z-index: 60 !important;
     box-shadow: 0 -8px 32px rgba(0, 0, 0, .18) !important;
   }
-  /* 44pt+ rows in both sheets (Menu items, model options, and the model
-     sheet's two root cells that drill into the model / effort panes).
-     The model panes are matched by ROLE too: on DSH 0.2.0 the selected
-     option's class list ends in \`_selected\` (\`…_option …_selected\`), so the
-     class-suffix selector missed exactly the checked row — it fell back to
-     the host's 34px pill while its siblings got 48px. The root cells are
-     role=menuitem, the options role=menuitemradio; the class forms stay for
-     older hosts. */
-  ${PERM} [role="menu"] [role="menuitem"],
+  /* 44pt+ rows in both sheets (Menu items, model options, and model sheet root cells). */
   body > div[role="menu"][data-zen-sheet="perm"] [role="menuitem"],
   body > div[role="menu"][data-zen-sheet="workspace"] [role="menuitem"],
   ${MODEL_MENU} [role="menuitem"],
-  ${MODEL_MENU} [role="menuitemradio"],
-  ${MODEL_MENU} [class$="_option"],
-  ${MODEL_MENU} [class$="_cell"] {
+  ${MODEL_MENU} [role="menuitemradio"] {
     min-height: 48px !important;
     border-radius: 12px !important;
     font-size: 15px !important;
   }
   ${MODEL_MENU_PORTAL} [role="menuitem"],
-  ${MODEL_MENU_PORTAL} [role="menuitemradio"],
-  ${MODEL_MENU_PORTAL} [class$="_option"],
-  ${MODEL_MENU_PORTAL} [class$="_cell"] {
+  ${MODEL_MENU_PORTAL} [role="menuitemradio"] {
     min-height: 48px !important;
     border-radius: 12px !important;
     font-size: 15px !important;
@@ -588,8 +529,6 @@ export const COMPOSER_CSS = `/* ---------- phone composer (< 768px) ---------- *
      the message column, and the button's wrapper is its only sibling
      (ChatView only ever renders the column and, conditionally, this one
      slot), so the adjacent-sibling combinator pins it precisely. */
-  body:has(${PERM} [role="menu"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]),
-  body:has(${MODEL} > [class$="_menu"]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]),
   body:has(> [id$="-menu"][class$="_menu"]:is([role="menu"], [role="group"])) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]),
   /* DSH 0.3.0-rc.3 document portal wrapper for the model menu. */
   body:has([data-document-portal] [data-model-menu]) :is([data-chat-flow] + div:not([data-chat-turn-spacer]), [class$="_toBottomSlot"]),

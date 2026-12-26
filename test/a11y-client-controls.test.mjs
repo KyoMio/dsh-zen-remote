@@ -718,9 +718,9 @@ test('MobileNavToggle and MobileHeaderUtilities attach no document.body Mutation
     )
 
     headerMod.MobileHeaderUtilities({ t: (k) => k })
-    // Effect order in MobileHeaderUtilities: [0]=useSidebarTarget, [1]=legacy better-sidebar-close, [2]=aria-expanded sync
-    assert.equal(effects.length, 3)
-    const cleanup = effects[2]()
+    // Effect order in MobileHeaderUtilities: [0]=useSidebarTarget, [1]=aria-expanded sync
+    assert.equal(effects.length, 2)
+    const cleanup = effects[1]()
     assert.equal(observers.length, 0, 'MobileHeaderUtilities must not attach any document.body MutationObserver on desktop (>=1024px)')
     assert.equal(mq.listeners.size, 1)
 

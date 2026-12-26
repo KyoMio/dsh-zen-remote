@@ -9,8 +9,8 @@ import {
   StateDot,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
-import { agentPresetOf, mainSessionIdOf } from './compat/types.ts'
-import type { ConnectionStateLike, MobileSessionRow, SessionId, UseConnectionState, UsePendingInteractions, WorkspaceId } from './compat/types.ts'
+import { mainSessionIdOf } from './compat/types.ts'
+import type { ConnectionStateLike, SessionId, UseConnectionState, UsePendingInteractions, WorkspaceId } from './compat/types.ts'
 import {
   SETTINGS_AREA_SELECTOR,
   SETTINGS_MODAL_SELECTOR,
@@ -121,10 +121,6 @@ export type MobileHomeProps =
     startSession: (workspaceId?: WorkspaceId) => void
     downloadSessionLog: (id: SessionId) => void
     archiveSession: (id: SessionId) => Promise<void>
-    /**
-     * 0.1.2 的待处理交互选择器标准 prop；0.1.1 没有这个 prop，运行时读到
-     * undefined（见组件里 EMPTY_PENDING_HOOK 兜底）。
-     */
     useSessionPendingInteraction?: UsePendingInteractions
     useConnectionState?: UseConnectionState
     reconnectHost?: (opts?: ReconnectHostOptions) => void
@@ -562,22 +558,11 @@ function relativeTime(at: number): string {
   return shortDate.format(at)
 }
 
-/**
- * Card status subline (real-device round 2 follow-up, 2026-08-17): reuses
- * `dotState`'s own state read (the same ongoing/warning/done semantics the
- * dot already encodes) plus `agentPreset` from the same session row — no
- * new data source. Returns undefined when there is neither a
- * state nor a preset to show, so the caller can skip the subline entirely
- * rather than render an empty row.
- */
-function statusLine(row: MobileSessionRow, dot: StateDotState | undefined, t: (key: MobileNavKey) => string): string | undefined {
-  const preset = agentPresetOf(row)
-  const state = dot === 'ongoing' ? t('homeStatusOngoing')
+function statusLine(dot: StateDotState | undefined, t: (key: MobileNavKey) => string): string | undefined {
+  return dot === 'ongoing' ? t('homeStatusOngoing')
     : dot === 'warning' ? t('homeStatusWarning')
     : dot === 'done' ? t('homeStatusDone')
     : undefined
-  if (state !== undefined && preset !== undefined) return `${state} · ${preset}`
-  return state ?? preset
 }
 
 /**
@@ -753,9 +738,6 @@ export function MobileHome({
   }, [])
   /** The one row whose archive action is swiped open (null = none). */
   const [swipeOpen, setSwipeOpen] = useState<SessionId | null>(null)
-  // 0.1.2 的待处理交互来源；0.1.1 没有这个标准 prop，读到 undefined 时用一个
-  // 恒返回空 Map 的替身，保证 hook 调用次数与顺序在两版之间一致（hooks 规则：
-  // 真实 hook 只在 0.1.2 被调用，且每次渲染同一位置无条件调用一次）。
   const pendingHook = useSessionPendingInteraction ?? EMPTY_PENDING_HOOK
   const pending = pendingHook((m) => m)
 
@@ -773,11 +755,9 @@ export function MobileHome({
   // pick). One read shared by the filter default, the highlight row, and the
   // two page-stack props below.
   const current = mainSessionIdOf(sessions.byId)
-  const sessionsPhase = (sessions as { phase?: CatalogPhase }).phase
-  const workspacesPhase = (workspaces as { phase?: CatalogPhase }).phase
-  const workspacesLoaded = workspacesPhase !== undefined
-    ? workspacesPhase === 'ready'
-    : workspaces.items.length > 0
+  const sessionsPhase: CatalogPhase = sessions.phase
+  const workspacesPhase: CatalogPhase = workspaces.phase
+  const workspacesLoaded = workspacesPhase === 'ready'
   const selectedWorkspace = pinned === null || pinned === 'all'
     ? undefined
     : workspaces.items.find((item) => item.workspaceId === pinned)
@@ -909,22 +889,11 @@ export function MobileHome({
   }, [allVisibleRows, selected, selectedWorkspace])
 
   const cachedAll = useMemo(() => readCachedSessionRows(), [])
-  const [cacheExpired, setCacheExpired] = useState(false)
-  const hasAuthoritativePhase = sessionsPhase !== undefined && workspacesPhase !== undefined
   const liveCatalogReady = isLiveCatalogReady({
     sessionsPhase,
     workspacesPhase,
-    sessionCount: sessions.ids.length,
-    workspaceCount: workspaces.items.length,
   })
-  const useCached = (!cacheExpired || hasAuthoritativePhase) && !liveCatalogReady && cachedAll.length > 0
-
-  useEffect(() => {
-    if (hasAuthoritativePhase || liveCatalogReady || cacheExpired) return
-    const timer = setTimeout(() => setCacheExpired(true), 10000)
-    ;(timer as { unref?: () => void }).unref?.()
-    return () => clearTimeout(timer)
-  }, [hasAuthoritativePhase, liveCatalogReady, cacheExpired])
+  const useCached = !liveCatalogReady && cachedAll.length > 0
 
   const lastCacheDigestRef = useRef<string>('')
   useEffect(() => {
@@ -940,7 +909,7 @@ export function MobileHome({
     const snapshot: CachedSessionRow[] = []
     for (const row of allVisibleRows.slice(0, MAX_CACHED_SESSION_ROWS)) {
       const dot = dotState(row, pending.has(row.id))
-      const status = statusLine(row, dot, t)
+      const status = statusLine(dot, t)
       const entry: CachedSessionRow = {
         id: row.id,
         displayTitle: row.displayTitle,
@@ -981,7 +950,7 @@ export function MobileHome({
     }
     return rows.map((row) => {
       const dot = dotState(row, pending.has(row.id))
-      const status = statusLine(row, dot, t)
+      const status = statusLine(dot, t)
       const out: {
         id: SessionId
         displayTitle: string
@@ -1202,7 +1171,7 @@ export function MobileHome({
     connectionState,
     browserOffline,
     revalidationUnreachable,
-    liveCatalogReady: liveCatalogReady || cacheExpired,
+    liveCatalogReady,
   })
   const waitingForConnection = (phone || tablet) && connectionBanner !== null
   const [showConnection, setShowConnection] = useState(false)
@@ -1340,7 +1309,7 @@ export function MobileHome({
 
   // Only the initial launch observes this flag. A cached catalog uses the
   // same interactive rows as a live one, including the workspace filter.
-  const waitingForRows = (!liveCatalogReady && !cacheExpired && !(useCached && displayRows.length > 0))
+  const waitingForRows = (!liveCatalogReady && !(useCached && displayRows.length > 0))
     || (awaitingRemoteWorkspace && displayRows.length === 0)
   const lang: SidebarLang = normalizeSidebarLang(t('allWorkspaces') === 'All' ? 'en' : 'zh')
   const topBarWorkspace = resolveMobileTopBarWorkspace({

@@ -1,19 +1,8 @@
 import type { ClientContext } from '../compat/types.ts'
-import { BETTER_ROOT, OFFICIAL_PANEL, closeOpenSidebar } from '../sidebar-panels.ts'
+import { OFFICIAL_PANEL, closeOpenSidebar } from '../sidebar-panels.ts'
 
-/** Phone breakpoint — same query every phone-only effect in this plugin uses. */
 const PHONE_QUERY = '(max-width: 767px)'
-
-/**
- * The file tree's per-row @-reference button: dsh-better-sidebar's
- * `_explorerRef` class suffix (stable across its releases; the hash prefix
- * is not), scoped to the panel hosting the tree so the selector misses
- * entirely when the plugin is not installed. Two hosts: the plugin's own
- * panel under its root marker (≤ 0.18), or DSH 0.1.5's native right panel
- * (0.19+ renders the explorer in there). Covers the search results too:
- * TreePanel renders both through the same row-actions slot.
- */
-const REF_SELECTOR = `${OFFICIAL_PANEL} [class$="_explorerRef"], ${BETTER_ROOT} [class$="_explorerRef"]`
+const REF_SELECTOR = `${OFFICIAL_PANEL} [class$="_explorerRef"]`
 
 /**
  * Phone: an @-file reference tap in the workbench closes the workbench.

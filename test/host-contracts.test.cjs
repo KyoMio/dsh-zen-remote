@@ -33,7 +33,7 @@ test('host-contracts exports the single-source selectors and metadata table', as
   )
   assert.ok(contracts.CHAT_RUNNING_SELECTOR.includes('[data-chat-running]'))
   assert.equal(contracts.SETTINGS_AREA_SELECTOR, '[class$="_settingsArea"]')
-  assert.equal(contracts.COMPOSER_INPUT_SELECTOR, ':is(textarea, [data-composer-input])')
+  assert.equal(contracts.COMPOSER_INPUT_SELECTOR, '[data-composer-input]')
   assert.ok(contracts.VIEW_TABLIST_SELECTOR.includes('[role="tablist"]'))
   assert.ok(contracts.AUTO_RESUME_CARD_SELECTOR.includes('[data-plugin="@deepseek-ai/dsh-session-auto-resume"]'))
   assert.ok(contracts.AUTO_RESUME_CARD_SELECTOR.includes('[data-slot-item="session-auto-resume.card"]'))

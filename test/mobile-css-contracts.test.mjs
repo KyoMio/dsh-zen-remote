@@ -1330,7 +1330,7 @@ test('mobile --mnav-vvh/--mnav-vvt visual-viewport modal sizing in Settings and 
   const layoutMobileBlocks = mediaBlocks(MOBILE_CSS, 'max-width:\\s*1023px')
   assert.ok(layoutMobileBlocks.length >= 1, 'MOBILE_CSS must have a @media (max-width: 1023px) block')
   const layoutMobileBody = layoutMobileBlocks.map((b) => b.body).join('\n')
-  const hostSettingsSelector = '[aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):not(:has([class*="ZuhsRW"])):has([class$="_navList"])'
+  const hostSettingsSelector = '[aria-modal="true"]:has(> :first-child > :last-child > button):not(:has([role="navigation"])):has([class$="_navList"])'
   assert.ok(
     LAYOUT_CSS.indexOf('@media (max-width: 1023px)') >= 0
       && LAYOUT_CSS.indexOf(hostSettingsSelector) > LAYOUT_CSS.indexOf('@media (max-width: 1023px)'),

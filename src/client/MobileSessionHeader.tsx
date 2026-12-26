@@ -17,7 +17,7 @@ import type { SessionId, UseJobs } from './compat/types.ts'
 import { NS } from './locales.ts'
 import { createFrameScheduler } from './frame-scheduler.ts'
 import { GO_HOME_EVENT, SESSION_INFO_EVENT } from './nav-store.ts'
-import { BETTER_TOGGLE, betterSidebarOpen, officialSidebarOpen, readSidebarTarget, toggleSidebarTarget } from './sidebar-panels.ts'
+import { officialSidebarOpen, readSidebarTarget, toggleSidebarTarget } from './sidebar-panels.ts'
 import type { SidebarTarget } from './sidebar-panels.ts'
 
 /*
@@ -375,78 +375,7 @@ function useSidebarTarget(): SidebarTarget {
   return target
 }
 
-/**
- * Session header, right lane: the session-info entry (S4 owns the actual
- * sheet — this fires a hook event for it to pick up) and the sidebar entry.
- * The sidebar button routes per {@link SidebarTarget}: the official right
- * sidebar's controls, else legacy better-sidebar's own toggle (no public
- * "open the panel" API — BetterSidebarService.openTab only auto-expands for
- * a content open, not a bare type-only open, so it clicks the plugin's real
- * toggle through its root marker plus the `_toggleButton` class suffix,
- * verified live on 0.15.0, 2026-08-17), or nothing when neither exists.
- */
 export function MobileHeaderUtilities({ t }: MobileHeaderUtilitiesProps) {
-  // LEGACY better-sidebar (≤ 0.18, own right panel) phone close button
-  // (S3.1 follow-up, 2026-08-17). On 0.19+ / DSH 0.1.5 the phone opens the
-  // host's full-screen native panel instead, which carries its own collapse
-  // control, and this pill's CSS gate below matches nothing (the 0.19 panel
-  // class is `_bottomPanel`) — it stays for the older combination only.
-  // The panel's own top-right toggle cluster is hidden below 768px
-  // (styles/compat.css.ts) because it duplicates the workbench button
-  // below — but that cluster is also the panel's ONLY close control, so
-  // hiding it blindly leaves an open panel with no way out. This button is
-  // appended straight to document.body, mirroring the existing
-  // preview-full-toggle pattern in MobileNavOverlay.tsx (raw DOM, not a
-  // React portal — react-dom is not among this plugin's platform-module
-  // imports, see AGENTS.md "client import purity"): never inside the
-  // panel's own subtree (the third party's React re-renders would wipe
-  // it) and never under any transformed/backdrop-filter ancestor (the S4
-  // info-card WebKit lesson in AGENTS.md — position:fixed would re-anchor
-  // to that ancestor instead of the viewport). It clicks the SAME hidden
-  // official toggle the workbench button below uses. Visibility is pure
-  // CSS (styles/compat.css.ts: `body:has([data-dsh-better-sidebar]
-  // [class$="_panel"])` — the panel's class ends in "_panel" only while
-  // open, "_panelHidden" is appended once closed), so this effect only
-  // has to guarantee the node exists — no MutationObserver needed to
-  // track open/closed state. Icon paths copied verbatim from
-  // IconCloseOutlineRegular (primitives) for the same reason the subagent
-  // and task glyphs above are hand-built: this button lives outside the
-  // React tree, so it cannot render a primitives component directly.
-  useEffect(() => {
-    const button = document.createElement('button')
-    button.type = 'button'
-    button.dataset.mobileNav = 'better-sidebar-close'
-    button.setAttribute('aria-label', t('workbenchClose'))
-    button.title = t('workbenchClose')
-    // Bottom-center labeled pill (real-device follow-up, 2026-08-17): the
-    // icon markup is a static trusted string (safe as innerHTML), but the
-    // locale label is untrusted-shaped text — built as a real text node via
-    // textContent, not string-concatenated into the same innerHTML, so a
-    // translation can never be parsed as markup.
-    button.innerHTML = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true">'
-      + '<path d="M14.1168 13.197L13.197 14.1167L1.8833 2.80303L2.80309 1.88324L14.1168 13.197Z" fill="currentColor"/>'
-      + '<path d="M13.197 1.88326L14.1168 2.80305L2.80309 14.1168L1.8833 13.197L13.197 1.88326Z" fill="currentColor"/>'
-      + '</svg>'
-    const label = document.createElement('span')
-    label.textContent = t('workbenchClose')
-    button.appendChild(label)
-    const onClick = (): void => {
-      document.querySelector<HTMLButtonElement>(BETTER_TOGGLE)?.click()
-    }
-    button.addEventListener('click', onClick)
-    document.body.appendChild(button)
-    return () => {
-      button.removeEventListener('click', onClick)
-      button.remove()
-    }
-  }, [t])
-
-  // Sidebar routing: the official right sidebar (DSH 0.1.5+) when the host
-  // has one; else legacy better-sidebar's toggle; else the button stays
-  // hidden — it used to be a dead control without the plugin (2026-08-17
-  // user question), and the same must hold for a host with no right sidebar
-  // either. The close pill above keeps its own better-sidebar CSS :has()
-  // gate, unchanged.
   const sidebar = useSidebarTarget()
   const [infoOpen, setInfoOpen] = useState(() =>
     typeof document !== 'undefined' && typeof document.querySelector === 'function'
@@ -454,7 +383,7 @@ export function MobileHeaderUtilities({ t }: MobileHeaderUtilitiesProps) {
       : false,
   )
   const [sidebarOpen, setSidebarOpen] = useState(() =>
-    sidebar === 'official' ? officialSidebarOpen() : sidebar === 'better' ? betterSidebarOpen() : false,
+    sidebar === 'official' ? officialSidebarOpen() : false,
   )
 
   useEffect(() => {
@@ -464,9 +393,7 @@ export function MobileHeaderUtilities({ t }: MobileHeaderUtilitiesProps) {
     let observer: MutationObserver | null = null
     const sync = (): void => {
       setInfoOpen(document.querySelector('[data-mobile-nav="info-sheet"]') !== null)
-      setSidebarOpen(
-        sidebar === 'official' ? officialSidebarOpen() : sidebar === 'better' ? betterSidebarOpen() : false,
-      )
+      setSidebarOpen(sidebar === 'official' ? officialSidebarOpen() : false)
     }
     const { schedule: scheduleSync, cancel: cancelScheduled } = createFrameScheduler(sync)
     const disconnect = (): void => {
@@ -511,16 +438,11 @@ export function MobileHeaderUtilities({ t }: MobileHeaderUtilitiesProps) {
         type="button"
         data-mobile-nav="header-workbench"
         data-sidebar-target={sidebar}
-        aria-label={t(sidebar === 'better' ? 'workbench' : 'sidebar')}
+        aria-label={t('sidebar')}
         aria-expanded={sidebarOpen}
-        title={t(sidebar === 'better' ? 'workbench' : 'sidebar')}
+        title={t('sidebar')}
         onClick={() => { toggleSidebarTarget(sidebar) }}
       >
-        {/* No panel-RIGHT glyph in primitives (re-checked against the
-            0.1.7-rc.2 exports) — mirrored via CSS (styles/header.css.ts)
-            instead of hand-drawing a new glyph. The panel icon's "left
-            column" reads as "right column" flipped, which is exactly the
-            workbench's own right-side-panel semantics. */}
         <IconPanelLeftOutlineRegular size={20} />
       </button>}
     </>
