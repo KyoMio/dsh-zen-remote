@@ -8,7 +8,7 @@ description: Formally verify pairing/wizard reload/probe reconnect, plugin bridg
 ## Coverage & Sync Commit
 
 - **Confirmed TLC sync commit**: Subsystems 1–2 (`PairingWizardReconnect.tla`, `PluginBridgeRouting.tla`) at `140d7c88` (branch `dev`); Subsystem 3 (`GatewayRateLimitAuth.tla`, R3 / KMN-22 273-state passing model and reports) at `fbe21eb1` (branch `dev`); Subsystem 4 (`OAuthTokenRenewal.tla`) at `bd920bc7` (branch `dev`); Subsystem 5 (`WorkspaceManagement.tla`, MF-4/MF-5 revised 493-state model and report) at `a40adda5` (originally `feat/workspace-management` post-`92c8ba1c`, now merged into `dev`, 1,850 generated / 493 distinct states, depth 14, 0 counterexamples). All six TLC configurations were confirmed clean at those baselines (exit `0`, identical state counts for Subsystems 1–4).
-- **Source line-reference sync commit**: Subsystems 1–5 unified at `dev@df0beeaf`.
+- **Source line-reference sync commit**: Subsystems 1–5 unified at `dev@c43399fe`.
 - **Rule**: Only advance the confirmed TLC sync commit SHAs above after re-running all six TLC checks and confirming every action/line reference in `docs/formal/MAPPING.md` still matches the modified source files.
 
 | Model (`docs/formal/`) | Covered Source Files & Functions | Plain-Sentence Guarantee |
