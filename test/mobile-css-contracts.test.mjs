@@ -981,16 +981,176 @@ test('PWA boot shell and overlay CSS support legacy body[data-ds-dark-theme]; ma
 
   // 2. UPDATE_BANNER_CSS and NOTIF_HINT_CSS in pwa/inject.js
   const injectSrc = fs.readFileSync(path.join(repoRoot, 'pwa', 'inject.js'), 'utf8')
-  const updateMediaIdx = injectSrc.indexOf('@media (prefers-color-scheme:dark){#dsh-zen-update-banner{')
-  const updateLegacyIdx = injectSrc.indexOf('body[data-ds-dark-theme] #dsh-zen-update-banner{')
-  const updateLegacyBtnIdx = injectSrc.indexOf('body[data-ds-dark-theme] #dsh-zen-update-banner button{')
-  const updateLightIdx = injectSrc.indexOf('html[data-ds-theme-source="light"] #dsh-zen-update-banner{')
-  const updateDarkIdx = injectSrc.indexOf('html[data-ds-theme-source="dark"] #dsh-zen-update-banner{')
-  assert.ok(updateMediaIdx >= 0, 'UPDATE_BANNER_CSS missing prefers-color-scheme:dark rule')
-  assert.ok(updateLegacyIdx > updateMediaIdx, 'UPDATE_BANNER_CSS missing body[data-ds-dark-theme] rule after prefers-color-scheme')
-  assert.ok(updateLegacyBtnIdx > updateLegacyIdx, 'UPDATE_BANNER_CSS missing body[data-ds-dark-theme] button rule')
-  assert.ok(updateLightIdx > updateLegacyBtnIdx, 'UPDATE_BANNER_CSS html[data-ds-theme-source="light"] must follow body[data-ds-dark-theme]')
-  assert.ok(updateDarkIdx > updateLightIdx, 'UPDATE_BANNER_CSS missing html[data-ds-theme-source="dark"] rule')
+  const updateCssMatch = /var UPDATE_BANNER_CSS\s*=\s*([\s\S]*?)\n\s*var NOTIF_BELL_SVG\s*=/.exec(injectSrc)
+  assert.ok(updateCssMatch, 'UPDATE_BANNER_CSS definition is missing in pwa/inject.js')
+  const updateBannerCss = Array.from(updateCssMatch[1].matchAll(/'([^']*)'/g), (m) => m[1]).join('')
+  assert.ok(updateBannerCss.length > 0, 'UPDATE_BANNER_CSS must not be empty')
+
+  const parseBannerCssRules = (css, media = null, out = []) => {
+    let i = 0
+    while (i < css.length) {
+      while (i < css.length && /\s/.test(css[i])) i++
+      if (i >= css.length) break
+      if (css.startsWith('@media', i)) {
+        const openIdx = css.indexOf('{', i)
+        if (openIdx === -1) break
+        const cond = css.slice(i + 6, openIdx).trim().replace(/\s+/g, ' ')
+        let depth = 1
+        let j = openIdx + 1
+        while (j < css.length && depth > 0) {
+          if (css[j] === '{') depth++
+          else if (css[j] === '}') depth--
+          j++
+        }
+        parseBannerCssRules(css.slice(openIdx + 1, j - 1), cond, out)
+        i = j
+        continue
+      }
+      const openIdx = css.indexOf('{', i)
+      if (openIdx === -1) break
+      const closeIdx = css.indexOf('}', openIdx + 1)
+      if (closeIdx === -1) break
+      const rawSelector = css.slice(i, openIdx).trim()
+      const body = css.slice(openIdx + 1, closeIdx)
+      const decls = []
+      for (const part of body.split(';')) {
+        const trimmed = part.trim()
+        if (!trimmed) continue
+        const colon = trimmed.indexOf(':')
+        if (colon === -1) continue
+        decls.push({ prop: trimmed.slice(0, colon).trim().toLowerCase(), value: trimmed.slice(colon + 1).trim() })
+      }
+      const selectors = rawSelector.split(',').map((s) => s.trim().replace(/\s+/g, ' '))
+      out.push({ media, rawSelector, selectors, decls, order: out.length })
+      i = closeIdx + 1
+    }
+    return out
+  }
+  const effectiveBannerDecl = (rules, media, selector, prop) => {
+    let value = null
+    let lastOrder = -1
+    for (const r of rules) {
+      if (r.media !== media || !r.selectors.includes(selector)) continue
+      for (const d of r.decls) {
+        if (d.prop === prop) {
+          value = d.value
+          lastOrder = r.order
+        }
+      }
+    }
+    return { value, lastOrder }
+  }
+
+  const bannerRules = parseBannerCssRules(updateBannerCss)
+  // Base positioning: exact effective `position` and `top` (catches margin-top or trailing top:0 overrides).
+  const basePos = effectiveBannerDecl(bannerRules, null, '#dsh-zen-update-banner', 'position')
+  const baseTop = effectiveBannerDecl(bannerRules, null, '#dsh-zen-update-banner', 'top')
+  assert.equal(basePos.value, 'fixed', 'UPDATE_BANNER_CSS base rule must set position:fixed')
+  assert.equal(
+    baseTop.value,
+    'max(80px,calc(env(safe-area-inset-top) + 80px))',
+    'UPDATE_BANNER_CSS effective top must clear the 76px mobile conversation header and respect safe-area-inset-top',
+  )
+  // Coexistence with session-conn-banner (84-122px) via both JS attribute and CSS :has().
+  const avoidAttrTop = effectiveBannerDecl(bannerRules, null, '#dsh-zen-update-banner[data-avoid-conn="1"]', 'top')
+  const avoidHasTop = effectiveBannerDecl(
+    bannerRules,
+    null,
+    'body:has([data-mobile-nav="session-conn-banner"]:not([aria-hidden="true"])) #dsh-zen-update-banner',
+    'top',
+  )
+  assert.equal(avoidAttrTop.value, 'max(130px,calc(env(safe-area-inset-top) + 130px))', 'UPDATE_BANNER_CSS data-avoid-conn must shift below session-conn-banner')
+  assert.equal(avoidHasTop.value, 'max(130px,calc(env(safe-area-inset-top) + 130px))', 'UPDATE_BANNER_CSS :has(session-conn-banner) must shift below session-conn-banner')
+  assert.ok(avoidAttrTop.lastOrder > baseTop.lastOrder, 'UPDATE_BANNER_CSS session-conn-banner avoidance rule must follow base rule')
+  // 768-1023px tablet/landscape clearance for [data-mobile-nav="fab"] (x=10-48px) and >=1024px desktop hide.
+  const tabletLeft = effectiveBannerDecl(bannerRules, '(min-width:768px) and (max-width:1023px)', '#dsh-zen-update-banner', 'left')
+  const desktopDisplay = effectiveBannerDecl(bannerRules, '(min-width:1024px)', '#dsh-zen-update-banner', 'display')
+  assert.equal(tabletLeft.value, 'max(58px,calc(env(safe-area-inset-left) + 58px))', 'UPDATE_BANNER_CSS 768-1023px rule must clear the 10-48px sidebar FAB')
+  assert.equal(desktopDisplay.value, 'none!important', 'UPDATE_BANNER_CSS >=1024px desktop rule must keep display:none!important')
+  assert.ok(desktopDisplay.lastOrder > tabletLeft.lastOrder, 'UPDATE_BANNER_CSS >=1024px hide rule must follow 768-1023px rule')
+
+  // All 5 theme blocks: verify exact cascade order and non-empty effective background/color declarations
+  // on banner, primary button, and secondary button[data-act="dismiss"].
+  const themeExpectations = [
+    {
+      label: 'default light',
+      media: null,
+      prefix: '',
+      bannerBg: 'rgba(255,255,255,.96)',
+      bannerColor: '#111318',
+      primaryBg: '#3D5CFF',
+      primaryColor: '#fff',
+      dismissBg: 'rgba(15,17,21,.08)',
+      dismissColor: '#111318',
+    },
+    {
+      label: '@media (prefers-color-scheme:dark)',
+      media: '(prefers-color-scheme:dark)',
+      prefix: '',
+      bannerBg: 'rgba(28,31,38,.96)',
+      bannerColor: '#f4f5f7',
+      primaryBg: '#8299ff',
+      primaryColor: '#151517',
+      dismissBg: 'rgba(255,255,255,.12)',
+      dismissColor: '#f4f5f7',
+    },
+    {
+      label: 'legacy body[data-ds-dark-theme]',
+      media: null,
+      prefix: 'body[data-ds-dark-theme] ',
+      bannerBg: 'rgba(28,31,38,.96)',
+      bannerColor: '#f4f5f7',
+      primaryBg: '#8299ff',
+      primaryColor: '#151517',
+      dismissBg: 'rgba(255,255,255,.12)',
+      dismissColor: '#f4f5f7',
+    },
+    {
+      label: 'explicit html[data-ds-theme-source="light"]',
+      media: null,
+      prefix: 'html[data-ds-theme-source="light"] ',
+      bannerBg: 'rgba(255,255,255,.96)',
+      bannerColor: '#111318',
+      primaryBg: '#3D5CFF',
+      primaryColor: '#fff',
+      dismissBg: 'rgba(15,17,21,.08)',
+      dismissColor: '#111318',
+    },
+    {
+      label: 'explicit html[data-ds-theme-source="dark"]',
+      media: null,
+      prefix: 'html[data-ds-theme-source="dark"] ',
+      bannerBg: 'rgba(28,31,38,.96)',
+      bannerColor: '#f4f5f7',
+      primaryBg: '#8299ff',
+      primaryColor: '#151517',
+      dismissBg: 'rgba(255,255,255,.12)',
+      dismissColor: '#f4f5f7',
+    },
+  ]
+  let prevThemeLastOrder = -1
+  for (const spec of themeExpectations) {
+    const selBanner = `${spec.prefix}#dsh-zen-update-banner`
+    const selBtn = `${spec.prefix}#dsh-zen-update-banner button`
+    const selDismiss = `${spec.prefix}#dsh-zen-update-banner button[data-act="dismiss"]`
+    const bBg = effectiveBannerDecl(bannerRules, spec.media, selBanner, 'background')
+    const bColor = effectiveBannerDecl(bannerRules, spec.media, selBanner, 'color')
+    const pBg = effectiveBannerDecl(bannerRules, spec.media, selBtn, 'background')
+    const pColor = effectiveBannerDecl(bannerRules, spec.media, selBtn, 'color')
+    const dBg = effectiveBannerDecl(bannerRules, spec.media, selDismiss, 'background')
+    const dColor = effectiveBannerDecl(bannerRules, spec.media, selDismiss, 'color')
+    assert.equal(bBg.value, spec.bannerBg, `UPDATE_BANNER_CSS ${spec.label} banner background`)
+    assert.equal(bColor.value, spec.bannerColor, `UPDATE_BANNER_CSS ${spec.label} banner color`)
+    assert.equal(pBg.value, spec.primaryBg, `UPDATE_BANNER_CSS ${spec.label} primary button background`)
+    assert.equal(pColor.value, spec.primaryColor, `UPDATE_BANNER_CSS ${spec.label} primary button color`)
+    assert.equal(dBg.value, spec.dismissBg, `UPDATE_BANNER_CSS ${spec.label} dismiss button background`)
+    assert.equal(dColor.value, spec.dismissColor, `UPDATE_BANNER_CSS ${spec.label} dismiss button color`)
+    assert.ok(bBg.lastOrder > prevThemeLastOrder, `UPDATE_BANNER_CSS ${spec.label} must follow previous theme block`)
+    assert.ok(pBg.lastOrder > bBg.lastOrder, `UPDATE_BANNER_CSS ${spec.label} primary button must follow banner rule`)
+    assert.ok(dBg.lastOrder > pBg.lastOrder, `UPDATE_BANNER_CSS ${spec.label} dismiss button must follow primary button rule`)
+    assert.ok(dColor.lastOrder > pColor.lastOrder, `UPDATE_BANNER_CSS ${spec.label} dismiss button color must follow primary button`)
+    prevThemeLastOrder = dBg.lastOrder
+  }
 
   const notifMediaIdx = injectSrc.indexOf('@media (prefers-color-scheme:dark){#dsh-pwa-notif-hint,#dsh-pwa-foreground-reminder{')
   const notifLegacyIdx = injectSrc.indexOf('@media (max-width:1023px){body[data-ds-dark-theme] #dsh-pwa-notif-hint,body[data-ds-dark-theme] #dsh-pwa-foreground-reminder{')
