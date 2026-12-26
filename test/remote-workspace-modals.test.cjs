@@ -4817,4 +4817,56 @@ test('CompactRemoteDirectoryBrowser path edit shows visible Cancel button and ex
   mounted.settle()
   assert.equal(byClass('zr-dir-pathForm').length, 1, 'typing while subdirectory load is in-flight must keep editingPath open')
   assert.equal(byPlaceholder('Enter remote absolute path')[0].value, '/typed/during/nav')
+
+  // 5. Navigating via ArrowRight while in editingPath exits editingPath and updates breadcrumbs + draft on success
+  byClass('zr-dir-pathForm')[0].findAll((el) => el.tagName === 'BUTTON')[1].props.onClick()
+  mounted.settle()
+  nextListDeferred = createDeferred()
+  byClass('zr-dir-crumb')[0].props.onClick()
+  nextListDeferred.resolve({
+    path: '/home/dev',
+    home: '/home/dev',
+    crumbs: [{ name: 'dev', path: '/home/dev', hidden: false }],
+    entries: [{ name: 'gamma', path: '/home/dev/gamma', hidden: false }],
+    truncated: false,
+  })
+  await flushAsync()
+  mounted.settle()
+
+  byText('BUTTON', 'Edit path')[0].props.onClick()
+  mounted.settle()
+  byPlaceholder('Enter remote absolute path')[0].props.onChange({ target: { value: '/draft/before/arrow' } })
+  mounted.settle()
+  nextListDeferred = createDeferred()
+  byClass('zr-dir-entryMain')[0].props.onKeyDown({ key: 'ArrowRight', preventDefault() {} })
+  mounted.settle()
+  nextListDeferred.resolve({
+    path: '/home/dev/gamma',
+    home: '/home/dev',
+    crumbs: [
+      { name: 'dev', path: '/home/dev', hidden: false },
+      { name: 'gamma', path: '/home/dev/gamma', hidden: false },
+    ],
+    entries: [{ name: 'locked-dir', path: '/home/dev/gamma/locked-dir', hidden: false }],
+    truncated: false,
+  })
+  await flushAsync()
+  mounted.settle()
+  assert.equal(byClass('zr-dir-pathForm').length, 0, 'ArrowRight subdirectory navigation must exit editingPath on success')
+  assert.deepEqual(byClass('zr-dir-crumb').map((el) => el.textContent), ['Home', 'gamma'])
+  byText('BUTTON', 'Edit path')[0].props.onClick()
+  mounted.settle()
+  assert.equal(byPlaceholder('Enter remote absolute path')[0].value, '/home/dev/gamma')
+
+  // 6. Subdirectory navigation failure while in editingPath preserves editingPath and user's draft
+  byPlaceholder('Enter remote absolute path')[0].props.onChange({ target: { value: '/keep/my/draft' } })
+  mounted.settle()
+  nextListDeferred = createDeferred()
+  byClass('zr-dir-entryMain')[0].props.onKeyDown({ key: 'ArrowRight', preventDefault() {} })
+  mounted.settle()
+  nextListDeferred.reject(new Error('permission denied'))
+  await flushAsync()
+  mounted.settle()
+  assert.equal(byClass('zr-dir-pathForm').length, 1, 'failed subdirectory navigation must keep editingPath open')
+  assert.equal(byPlaceholder('Enter remote absolute path')[0].value, '/keep/my/draft', 'failed subdirectory navigation must preserve user draft')
 })

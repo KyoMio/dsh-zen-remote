@@ -453,8 +453,10 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   const [unpairBusy, setUnpairBusy] = useState(false)
   const [unpairDone, setUnpairDone] = useState(false)
   const [unpairFailed, setUnpairFailed] = useState(false)
+  const unpairSeqRef = useRef(0)
   const [reconnectBusy, setReconnectBusy] = useState(false)
   const [reconnectFailed, setReconnectFailed] = useState(false)
+  const reconnectSeqRef = useRef(0)
   const [entryBusy, setEntryBusy] = useState<string | null>(null)
   const [entryActionFailed, setEntryActionFailed] = useState(false)
   const pairCodeRef = useRef<HTMLInputElement | null>(null)
@@ -567,6 +569,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
   }, [clientCountingDown, clientRetryAt, runClientStatus])
 
   const runReconnect = async (): Promise<void> => {
+    const seq = ++reconnectSeqRef.current
     setReconnectBusy(true)
     setReconnectFailed(false)
     try {
@@ -575,6 +578,7 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
         headers: { 'Content-Type': 'application/json' },
         body: '{}',
       })
+      if (seq !== reconnectSeqRef.current) return
       if (res.ok) {
         loadClientStatus()
         refreshTimers.current.push(window.setTimeout(() => { loadClientStatus() }, 1500))
@@ -582,9 +586,12 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
         setReconnectFailed(true)
       }
     } catch {
+      if (seq !== reconnectSeqRef.current) return
       setReconnectFailed(true)
     } finally {
-      setReconnectBusy(false)
+      if (seq === reconnectSeqRef.current) {
+        setReconnectBusy(false)
+      }
     }
   }
 
@@ -665,16 +672,23 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
     : null
   useEffect(() => {
     hostedTicketSeqRef.current += 1
+    setHostedTicketBusy(false)
     setHostedTicketBox(null)
     setHostedTicketFailed(false)
-  }, [peerView?.networkId, hostedGateway?.networkId, hostedGateway?.routeId, effectiveHostedReadyUrl])
+  }, [clientRole, peerRole, peerView?.networkId, hostedGateway?.networkId, hostedGateway?.routeId, effectiveHostedReadyUrl])
 
   useEffect(() => {
+    reconnectSeqRef.current += 1
+    unpairSeqRef.current += 1
+    setReconnectBusy(false)
     setReconnectFailed(false)
+    setUnpairBusy(false)
     setUnpairFailed(false)
   }, [clientRole])
 
   useEffect(() => {
+    unpairSeqRef.current += 1
+    setUnpairBusy(false)
     if (!form.deviceToken.configured) setUnpairFailed(false)
   }, [form.deviceToken.configured])
 
@@ -1150,6 +1164,10 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
         }
         setPairCode('')
         if (typeof body.serverUrl === 'string' && body.serverUrl !== '') setPairUrl(body.serverUrl)
+        reconnectSeqRef.current += 1
+        unpairSeqRef.current += 1
+        setReconnectBusy(false)
+        setUnpairBusy(false)
         setUnpairDone(false)
         setUnpairFailed(false)
         setReconnectFailed(false)
@@ -1167,10 +1185,12 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
 
   const runUnpair = async (): Promise<void> => {
     if (!window.confirm(t('settings.client.unpairConfirm'))) return
+    const seq = ++unpairSeqRef.current
     setUnpairBusy(true)
     setUnpairFailed(false)
     try {
       const landed = await config.clearDeviceToken()
+      if (seq !== unpairSeqRef.current) return
       if (landed) {
         setUnpairDone(true)
         loadClientStatus()
@@ -1178,9 +1198,12 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
         setUnpairFailed(true)
       }
     } catch {
+      if (seq !== unpairSeqRef.current) return
       setUnpairFailed(true)
     } finally {
-      setUnpairBusy(false)
+      if (seq === unpairSeqRef.current) {
+        setUnpairBusy(false)
+      }
     }
   }
 
@@ -2160,8 +2183,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                       }),
                     })
                       .then(async (res) => {
+                        if (seq !== hostedTicketSeqRef.current) return
                         if (!res.ok) {
-                          if (seq === hostedTicketSeqRef.current) setHostedTicketFailed(true)
+                          setHostedTicketFailed(true)
                           return
                         }
                         const body = (await res.json()) as {
@@ -2194,7 +2218,9 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
                         console.warn('[dsh-zen-remote] hosted ticket mint failed:', err)
                         if (seq === hostedTicketSeqRef.current) setHostedTicketFailed(true)
                       })
-                      .finally(() => { setHostedTicketBusy(false) })
+                      .finally(() => {
+                        if (seq === hostedTicketSeqRef.current) setHostedTicketBusy(false)
+                      })
                   }}
                 >
                   {hostedTicketBusy ? t('settings.pairingGenerating') : t('wizard.peer.pwaDirectQr')}
@@ -2516,6 +2542,8 @@ function SettingsSectionPage({ config, shares, t }: SettingsSectionProps) {
               size="sm"
               disabled={clientLoad.state === 'loading'}
               onClick={() => {
+                reconnectSeqRef.current += 1
+                setReconnectBusy(false)
                 setReconnectFailed(false)
                 runClientStatus()
               }}
