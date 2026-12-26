@@ -3892,6 +3892,7 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           return
         }
         const resolved = resolveConfig(config, readFileConfig(), process.env)
+        const localDshVersion = resolveDshVersion()
         responseJson(res, 200, {
           role: resolved.values.role,
           hideInactiveRemoteWorkspaces: resolved.values.hideInactiveRemoteWorkspaces,
@@ -3899,6 +3900,8 @@ export function apply(ctx: Context, config: MobileNavConfig = {}): void {
           ...clamped('keyboardLiftRatio', unwrapVolatile(config.keyboardLiftRatio) as number | undefined, 0, 1),
           ...clamped('keyboardLiftMaxPx', unwrapVolatile(config.keyboardLiftMaxPx) as number | undefined, 0, 2000),
           ...clamped('keyboardSafetyPadPx', unwrapVolatile(config.keyboardSafetyPadPx) as number | undefined, 0, 200),
+          ...(localDshVersion !== '' ? { localDshVersion } : {}),
+          localPlugins: localPluginsSnapshot(),
         })
       },
     }

@@ -1480,6 +1480,12 @@ test('T17: the client-config route re-reads volatile row fields and the effectiv
     assert.equal(first.turnFoldDesktop, false)
     assert.equal(first.hideInactiveRemoteWorkspaces, true)
     assert.ok(!('keyboardLiftRatio' in first), 'an unset knob is omitted, not zeroed')
+    assert.equal(typeof first.localDshVersion, 'string')
+    assert.notEqual(first.localDshVersion, '')
+    assert.ok(Array.isArray(first.localPlugins), 'client-config exposes localPlugins array')
+
+    const reg = index.getBridgeRegistry()
+    reg.register({ plugin: 'probe-local-plugin', version: '0.33.0', routes: [{ path: '/probe/x', scope: 'session' }] })
 
     // Same process, same route, same row object: only the volatile getters
     // moved. An apply-time snapshot would keep answering the old values.
@@ -1492,6 +1498,11 @@ test('T17: the client-config route re-reads volatile row fields and the effectiv
     assert.equal(second.hideInactiveRemoteWorkspaces, false)
     assert.equal(second.keyboardLiftRatio, 0.9)
     assert.equal(second.role, 'client', 'the role follows the row without a reload')
+    assert.equal(second.localDshVersion, first.localDshVersion)
+    assert.ok(
+      second.localPlugins.some((p) => p.plugin === 'probe-local-plugin' && p.version === '0.33.0' && p.adapted === false),
+      'client-config reflects live localPlugins snapshot',
+    )
   } finally {
     await close(server)
   }

@@ -15,6 +15,7 @@ import {
   OFFICIAL_MIGRATION_SNOOZE_SESSION_KEY,
   ONBOARDING_REFRESH_EVENT,
   OPEN_WIZARD_EVENT,
+  consumePendingOpenWizardFocus,
   deriveDesktopOnboardingState,
   readOnboardingFlag,
   setPendingOpenWizardFocus,
@@ -551,7 +552,7 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
   })
 
   const active = isDesktopViewport
-  const runSnapshot = useVisibilityPolling(loadSnapshot, snapshot.loaded && state.kind === 'hidden' ? null : 15_000, {
+  const runSnapshot = useVisibilityPolling(loadSnapshot, snapshot.loaded && state.kind === 'hidden' ? 30_000 : 15_000, {
     enabled: active,
   })
 
@@ -629,24 +630,28 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
     }
   }, [popoverOpen])
 
-  const openWizard = (focus: OpenWizardFocus): void => {
+  const openPluginDetail = (wizardFocus?: OpenWizardFocus): void => {
     setPopoverOpen(false)
-    setPendingOpenWizardFocus(focus)
+    if (wizardFocus !== undefined) {
+      setPendingOpenWizardFocus(wizardFocus)
+    } else {
+      consumePendingOpenWizardFocus()
+    }
     if (retryTimerRef.current !== undefined) {
       clearTimeout(retryTimerRef.current)
       retryTimerRef.current = undefined
     }
     openPluginsPanel()
-    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
-      window.dispatchEvent(new CustomEvent(OPEN_WIZARD_EVENT, { detail: { focus } }))
+    if (wizardFocus !== undefined && typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(OPEN_WIZARD_EVENT, { detail: { focus: wizardFocus } }))
     }
     let attempts = 0
     const clickedTargets = new WeakSet<Element>()
     const tryNavigateDetail = (): void => {
       if (clickPluginDetailEntry(clickedTargets)) {
         retryTimerRef.current = undefined
-        if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
-          window.dispatchEvent(new CustomEvent(OPEN_WIZARD_EVENT, { detail: { focus } }))
+        if (wizardFocus !== undefined && typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent(OPEN_WIZARD_EVENT, { detail: { focus: wizardFocus } }))
         }
         return
       }
@@ -660,9 +665,14 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
     retryTimerRef.current = setTimeout(tryNavigateDetail, 0)
   }
 
+  const openWizard = (focus: OpenWizardFocus): void => {
+    openPluginDetail(focus)
+  }
+
   if (state.kind === 'hidden') return null
 
   const isCompat = state.kind === 'compat_hard' || state.kind === 'compat_soft'
+  const softCompatItems = isCompat ? state.items.filter((item) => item.severity === 'soft') : []
   const isMigration = state.kind === 'official_invite_migration'
   const pillLabel = isCompat
     ? formatCompatPillLabel(state.kind === 'compat_hard' ? 'hard' : 'soft', state.items.length, t)
@@ -752,23 +762,23 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
                   <button
                     type="button"
                     className="zr-onboarding-btnPrimary"
-                    onClick={() => openWizard('default')}
+                    onClick={() => openPluginDetail()}
                   >
                     {t('compat.action.openDiagnostics')}
                   </button>
                 ) : null}
-                {state.kind === 'compat_soft' ? (
+                {softCompatItems.length > 0 ? (
                   <>
                     <button
                       type="button"
                       className="zr-onboarding-btn"
                       onClick={() => {
                         snoozeCompatWarningsSession(
-                          state.items,
+                          softCompatItems,
                           typeof window !== 'undefined' ? window.sessionStorage : undefined,
                         )
                         setCompatSnoozeTick((n) => n + 1)
-                        setPopoverOpen(false)
+                        if (state.kind === 'compat_soft') setPopoverOpen(false)
                       }}
                     >
                       {t('compat.action.snoozeSession')}
@@ -778,12 +788,12 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
                       className="zr-onboarding-btnSubtle"
                       onClick={() => {
                         snoozeCompatWarnings7Days(
-                          state.items,
+                          softCompatItems,
                           Date.now(),
                           typeof window !== 'undefined' ? window.localStorage : undefined,
                         )
                         setCompatSnoozeTick((n) => n + 1)
-                        setPopoverOpen(false)
+                        if (state.kind === 'compat_soft') setPopoverOpen(false)
                       }}
                     >
                       {t('compat.action.snooze7d')}

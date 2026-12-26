@@ -175,6 +175,8 @@ function mountPillHarness(opts) {
     }),
     localStorage: storageOf(localMap),
     sessionStorage: storageOf(sessionMap),
+    ...(opts.setInterval ? { setInterval: opts.setInterval } : {}),
+    ...(opts.clearInterval ? { clearInterval: opts.clearInterval } : {}),
     addEventListener: () => {},
     removeEventListener: () => {},
     dispatchEvent: (ev) => {
@@ -719,8 +721,29 @@ test('DesktopOnboardingPill renders compat_soft (snoozable) and compat_hard (non
     softHostHarness.dispose()
   }
 
+  consumePendingOpenWizardFocus()
+  let diagPanelOpens = 0
+  let diagCardClicks = 0
+  const diagCardTrigger = {
+    closest: () => null,
+    click: () => { diagCardClicks += 1 },
+  }
+  const diagCardElement = {
+    tagName: 'LI',
+    closest: () => null,
+    matches: () => false,
+    querySelector: () => diagCardTrigger,
+  }
   const hardClientHarness = mountPillHarness({
     isDesktop: true,
+    documentMock: {
+      querySelector: () => null,
+      querySelectorAll: (selector) => (
+        selector.includes('data-plugin-package="dsh-zen-remote"') ? [diagCardElement] : []
+      ),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    },
     fetchFn: async (url) => {
       const u = String(url)
       if (u.endsWith('/admin/status')) return new Response('not found', { status: 404 })
@@ -748,7 +771,7 @@ test('DesktopOnboardingPill renders compat_soft (snoozable) and compat_hard (non
       }
       return new Response('{}', { status: 200 })
     },
-    openPluginsPanel: () => {},
+    openPluginsPanel: () => { diagPanelOpens += 1 },
   })
   try {
     await hardClientHarness.settle()
@@ -760,10 +783,28 @@ test('DesktopOnboardingPill renders compat_soft (snoozable) and compat_hard (non
 
     const dialog = hardClientHarness.collect(hardClientHarness.getTree(), (n) => n.props?.role === 'dialog')[0]
     assert.ok(dialog)
-    const labels = hardClientHarness.collect(dialog, (n) => n.type === 'button').map((b) => hardClientHarness.textOf(b))
+    const dialogButtons = hardClientHarness.collect(dialog, (n) => n.type === 'button')
+    const labels = dialogButtons.map((b) => hardClientHarness.textOf(b))
     assert.equal(labels.includes(en['compat.action.openDiagnostics']), true)
     assert.equal(labels.includes(en['compat.action.snoozeSession']), false, 'hard block must never offer session dismiss')
     assert.equal(labels.includes(en['compat.action.snooze7d']), false, 'hard block must never offer 7-day snooze')
+
+    const openDiagBtn = dialogButtons.find((b) => hardClientHarness.textOf(b) === en['compat.action.openDiagnostics'])
+    assert.ok(openDiagBtn)
+    openDiagBtn.props.onClick()
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(diagPanelOpens, 1, 'Open Diagnostics must open the Plugins panel')
+    assert.equal(diagCardClicks, 1, 'Open Diagnostics must navigate to dsh-zen-remote plugin detail')
+    assert.equal(
+      hardClientHarness.dispatched.filter((e) => e.type === OPEN_WIZARD_EVENT).length,
+      0,
+      'Open Diagnostics must not dispatch OPEN_WIZARD_EVENT',
+    )
+    assert.equal(
+      consumePendingOpenWizardFocus(),
+      null,
+      'Open Diagnostics must not arm pendingOpenWizardFocus',
+    )
   } finally {
     hardClientHarness.dispose()
   }
@@ -871,5 +912,144 @@ test('DesktopOnboardingPill renders compat_soft (snoozable) and compat_hard (non
     assert.equal(wrap.props['data-kind'], 'compat_soft')
   } finally {
     peerDriftHarness.dispose()
+  }
+})
+
+test('DesktopOnboardingPill keeps visibility-aware polling active while hidden and surfaces late remote conflicts without focus', async () => {
+  const intervals = new Map()
+  let nextIntervalId = 1
+  let remoteOnlineConflict = false
+
+  const harness = mountPillHarness({
+    isDesktop: true,
+    setInterval: (fn, ms) => {
+      const id = nextIntervalId++
+      intervals.set(id, { fn, ms })
+      return id
+    },
+    clearInterval: (id) => {
+      intervals.delete(id)
+    },
+    fetchFn: async (url) => {
+      const u = String(url)
+      if (u.endsWith('/admin/status')) return new Response('not found', { status: 404 })
+      if (u.endsWith('/client/status')) {
+        return new Response(JSON.stringify({
+          state: 'connected',
+          localDshVersion: '0.3.0',
+          servers: [{
+            entryId: 'e1',
+            serverId: 'aaaa1111',
+            serverUrl: 'http://192.168.1.10:3088',
+            serverName: 'Studio',
+            displayName: 'Studio',
+            state: remoteOnlineConflict ? 'online' : 'offline',
+            dshVersion: '0.3.0',
+            pluginBridge: remoteOnlineConflict ? [{
+              plugin: 'dsh-better-sidebar',
+              bridged: false,
+              reason: 'version-mismatch',
+              localVersion: '0.36.0',
+              serverVersion: '0.35.1',
+            }] : [],
+          }],
+        }), { status: 200 })
+      }
+      return new Response('{}', { status: 200 })
+    },
+    openPluginsPanel: () => {},
+  })
+  try {
+    await harness.settle()
+    assert.equal(harness.getTree(), null, 'offline healthy remote initially renders hidden')
+    assert.equal(intervals.size, 1, 'visibility-aware polling must stay scheduled while pill is hidden')
+    assert.equal([...intervals.values()][0].ms, 30_000, 'hidden state polls at the 30s background cadence')
+
+    remoteOnlineConflict = true
+    for (const entry of [...intervals.values()]) entry.fn()
+    await harness.settle()
+
+    const wrap = harness.getTree()
+    assert.ok(wrap, 'late remote conflict must surface without dispatching focus')
+    assert.equal(wrap.props['data-kind'], 'compat_hard')
+    assert.equal(intervals.size, 1)
+    assert.equal([...intervals.values()][0].ms, 15_000, 'visible compat_hard pill resumes the 15s polling cadence')
+  } finally {
+    harness.dispose()
+  }
+})
+
+test('DesktopOnboardingPill mixed hard+soft state allows independently snoozing soft warnings while keeping hard warnings open', async () => {
+  const localMap = new Map()
+  const sessionMap = new Map()
+  const harness = mountPillHarness({
+    isDesktop: true,
+    localStorageMap: localMap,
+    sessionStorageMap: sessionMap,
+    fetchFn: async (url) => {
+      const u = String(url)
+      if (u.endsWith('/admin/status')) return new Response('not found', { status: 404 })
+      if (u.endsWith('/client/status')) {
+        return new Response(JSON.stringify({
+          state: 'connected',
+          localDshVersion: '0.2.3',
+          servers: [{
+            entryId: 'e1',
+            serverId: 'aaaa1111',
+            serverUrl: 'http://192.168.1.10:3088',
+            serverName: 'Studio',
+            displayName: 'Studio',
+            state: 'online',
+            dshVersion: '0.3.0',
+            pluginBridge: [{
+              plugin: 'dsh-better-sidebar',
+              bridged: false,
+              reason: 'version-mismatch',
+              localVersion: '0.36.0',
+              serverVersion: '0.35.1',
+            }],
+          }],
+        }), { status: 200 })
+      }
+      return new Response('{}', { status: 200 })
+    },
+    openPluginsPanel: () => {},
+  })
+  try {
+    await harness.settle()
+    assert.equal(harness.getTree().props['data-kind'], 'compat_hard')
+    const pill = harness.collect(harness.getTree(), (n) => n.type === 'button' && String(n.props?.className ?? '').includes('zr-onboarding-pill'))[0]
+    pill.props.onClick()
+    await harness.settle()
+
+    const dialog = harness.collect(harness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    assert.ok(dialog)
+    const itemsBefore = harness.collect(dialog, (n) => n.props?.className === 'zr-compat-item')
+    assert.equal(itemsBefore.length, 2)
+    assert.equal(itemsBefore.filter((n) => n.props['data-severity'] === 'hard').length, 1)
+    assert.equal(itemsBefore.filter((n) => n.props['data-severity'] === 'soft').length, 1)
+
+    const buttonsBefore = harness.collect(dialog, (n) => n.type === 'button')
+    const snoozeSessionBtn = buttonsBefore.find((b) => harness.textOf(b) === en['compat.action.snoozeSession'])
+    const snooze7dBtn = buttonsBefore.find((b) => harness.textOf(b) === en['compat.action.snooze7d'])
+    assert.ok(snoozeSessionBtn && snooze7dBtn, 'mixed hard+soft popover must offer soft snooze buttons')
+
+    snooze7dBtn.props.onClick()
+    await harness.settle()
+
+    assert.equal(harness.getTree().props['data-kind'], 'compat_hard', 'hard warning stays active after snoozing soft warnings')
+    const dialogAfter = harness.collect(harness.getTree(), (n) => n.props?.role === 'dialog')[0]
+    assert.ok(dialogAfter, 'mixed hard+soft popover stays open after snoozing soft warnings')
+    const itemsAfter = harness.collect(dialogAfter, (n) => n.props?.className === 'zr-compat-item')
+    assert.equal(itemsAfter.length, 1)
+    assert.equal(itemsAfter[0].props['data-severity'], 'hard')
+
+    const labelsAfter = harness.collect(dialogAfter, (n) => n.type === 'button').map((b) => harness.textOf(b))
+    assert.equal(labelsAfter.includes(en['compat.action.snoozeSession']), false, 'snooze buttons disappear once 0 soft warnings remain')
+    assert.equal(labelsAfter.includes(en['compat.action.snooze7d']), false)
+    assert.equal([...localMap.keys()].filter((k) => k.startsWith('zr-compat-warn-7d:')).length, 1)
+    assert.equal([...localMap.keys()].some((k) => k.includes(':blocked:')), false, 'hard warning must never be snoozed')
+  } finally {
+    harness.dispose()
   }
 })

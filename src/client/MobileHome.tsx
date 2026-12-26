@@ -30,12 +30,14 @@ import type { MobileNavKey } from './locales.ts'
 import { dotState } from './session-dot.ts'
 import { decideNewSessionAction } from '../client-data/new-session.ts'
 import {
+  deriveCompatWarnings,
   deriveCompatWarningsFromRemoteStatus,
   filterVisibleCompatWarnings,
   snoozeCompatWarnings7Days,
   snoozeCompatWarningsSession,
   type CompatWarningItem,
 } from '../client-data/compat-warnings.ts'
+import type { LocalPluginInfo } from '../client-data/plugin-bridge.ts'
 import { getRemoteStatusStore } from '../client-data/remote-status.ts'
 import type { RemoteStatusSnapshot, RemoteStatusView } from '../client-data/remote-status.ts'
 import { formatCompatPillLabel, formatCompatWarningCopy } from './compat-warning-copy.ts'
@@ -626,6 +628,10 @@ export function MobileHome({
   const [installGuideOpen, setInstallGuideOpen] = useState(false)
   const [linkCopied, setLinkCopied] = useState(false)
   const [hideInactiveRemote, setHideInactiveRemote] = useState(true)
+  const [localCompatConfig, setLocalCompatConfig] = useState<{
+    readonly localDshVersion?: string
+    readonly localPlugins?: readonly LocalPluginInfo[]
+  }>({})
   const [pinnedWsVersion, setPinnedWsVersion] = useState(0)
   const [standalonePwa, setStandalonePwa] = useState(() =>
     isStandaloneDisplayMode(
@@ -744,7 +750,12 @@ export function MobileHome({
     let cancelled = false
     const load = (): void => {
       void clientConfig().then((cfg) => {
-        if (!cancelled) setHideInactiveRemote(cfg.hideInactiveRemoteWorkspaces)
+        if (cancelled) return
+        setHideInactiveRemote(cfg.hideInactiveRemoteWorkspaces)
+        setLocalCompatConfig({
+          ...(cfg.localDshVersion !== undefined ? { localDshVersion: cfg.localDshVersion } : {}),
+          ...(cfg.localPlugins !== undefined ? { localPlugins: cfg.localPlugins } : {}),
+        })
       })
     }
     load()
@@ -796,7 +807,29 @@ export function MobileHome({
   const remoteStatusView = remoteStatusSnap.view
   const compatState = useMemo(() => {
     void compatSnoozeTick
-    if (!remoteStatusSnap.ready || remoteStatusSnap.view === undefined) {
+    let items: readonly CompatWarningItem[] = []
+    if (remoteStatusSnap.ready && remoteStatusSnap.view !== undefined) {
+      const mergedView: RemoteStatusView = {
+        ...remoteStatusSnap.view,
+        ...(remoteStatusSnap.view.localDshVersion === undefined && localCompatConfig.localDshVersion !== undefined
+          ? { localDshVersion: localCompatConfig.localDshVersion }
+          : {}),
+        ...(remoteStatusSnap.view.localPlugins === undefined && localCompatConfig.localPlugins !== undefined
+          ? { localPlugins: localCompatConfig.localPlugins }
+          : {}),
+      }
+      items = deriveCompatWarningsFromRemoteStatus(mergedView)
+    } else if (
+      localCompatConfig.localDshVersion !== undefined
+      || localCompatConfig.localPlugins !== undefined
+    ) {
+      items = deriveCompatWarnings({
+        localDshVersion: localCompatConfig.localDshVersion,
+        localPlugins: localCompatConfig.localPlugins,
+        servers: [],
+      })
+    }
+    if (items.length === 0) {
       return {
         all: [] as readonly CompatWarningItem[],
         visible: [] as readonly CompatWarningItem[],
@@ -804,10 +837,9 @@ export function MobileHome({
         visibleSoft: [] as readonly CompatWarningItem[],
       }
     }
-    const items = deriveCompatWarningsFromRemoteStatus(remoteStatusSnap.view)
     const sessionStore = typeof window !== 'undefined' ? window.sessionStorage : undefined
     return filterVisibleCompatWarnings(items, Date.now(), sessionStore, readLocalStorage())
-  }, [remoteStatusSnap.ready, remoteStatusSnap.view, compatSnoozeTick])
+  }, [remoteStatusSnap.ready, remoteStatusSnap.view, localCompatConfig, compatSnoozeTick])
   const [filterStatusFresh, setFilterStatusFresh] = useState(false)
   const filterRefreshSeqRef = useRef(0)
   const filterBaselineRef = useRef<{ active: boolean; view: RemoteStatusView | undefined } | null>(null)
@@ -1339,22 +1371,82 @@ export function MobileHome({
   )
 
   const renderCompatNotice = (): ReactNode => {
-    if (!remoteStatusSnap.ready) return null
+    if (compatState.visible.length === 0) return null
+    const sessionStore = typeof window !== 'undefined' ? window.sessionStorage : undefined
     if (compatState.visibleHard.length > 0) {
       const items = compatState.visible
+      const softItems = compatState.visibleSoft
       const canOpen = items.some((item) => item.canOpenPlugins)
-      return (
-        <div data-mobile-nav="compat-banner" data-severity="hard" role="status">
-          <div data-mobile-nav="compat-head">
-            <span data-mobile-nav="compat-dot" aria-hidden="true" />
-            <span data-mobile-nav="compat-title">{t('compat.popover.hardTitle')}</span>
-          </div>
-          {renderCompatList(items)}
+      const actionsNode = canOpen || softItems.length > 0 ? (
+        <div data-mobile-nav="compat-actions">
           {canOpen ? (
-            <div data-mobile-nav="compat-actions">
-              <button type="button" data-mobile-nav="compat-action-primary" onClick={handleOpenPlugins}>
-                {t('compat.action.openPlugins')}
+            <button type="button" data-mobile-nav="compat-action-primary" onClick={handleOpenPlugins}>
+              {t('compat.action.openPlugins')}
+            </button>
+          ) : null}
+          {softItems.length > 0 ? (
+            <>
+              <button
+                type="button"
+                data-mobile-nav="compat-action-btn"
+                onClick={() => {
+                  snoozeCompatWarningsSession(softItems, sessionStore)
+                  setCompatSnoozeTick((n) => n + 1)
+                }}
+              >
+                {t('compat.action.snoozeSession')}
               </button>
+              <button
+                type="button"
+                data-mobile-nav="compat-action-subtle"
+                onClick={() => {
+                  snoozeCompatWarnings7Days(softItems, Date.now(), readLocalStorage())
+                  setCompatSnoozeTick((n) => n + 1)
+                }}
+              >
+                {t('compat.action.snooze7d')}
+              </button>
+            </>
+          ) : null}
+        </div>
+      ) : null
+      if (phone) {
+        return (
+          <div data-mobile-nav="compat-banner" data-severity="hard" role="status">
+            <div data-mobile-nav="compat-head">
+              <span data-mobile-nav="compat-dot" aria-hidden="true" />
+              <span data-mobile-nav="compat-title">{t('compat.popover.hardTitle')}</span>
+            </div>
+            {renderCompatList(items)}
+            {actionsNode}
+          </div>
+        )
+      }
+      const hardPillLabel = formatCompatPillLabel('hard', items.length, t)
+      return (
+        <div data-mobile-nav="compat-hard-wrap">
+          <button
+            type="button"
+            data-mobile-nav="compat-pill"
+            data-severity="hard"
+            data-expanded={compatExpanded ? '1' : undefined}
+            aria-expanded={compatExpanded}
+            onClick={() => setCompatExpanded((open) => !open)}
+          >
+            <span data-mobile-nav="compat-dot" aria-hidden="true" />
+            <span data-mobile-nav="compat-pill-text">{hardPillLabel}</span>
+            <span data-mobile-nav="compat-pill-chevron" aria-hidden="true">
+              <IconChevronDownOutlineRegular size={14} />
+            </span>
+          </button>
+          {compatExpanded ? (
+            <div data-mobile-nav="compat-card" data-severity="hard" role="status">
+              <div data-mobile-nav="compat-head">
+                <span data-mobile-nav="compat-dot" aria-hidden="true" />
+                <span data-mobile-nav="compat-title">{t('compat.popover.hardTitle')}</span>
+              </div>
+              {renderCompatList(items)}
+              {actionsNode}
             </div>
           ) : null}
         </div>
@@ -1364,7 +1456,6 @@ export function MobileHome({
     const softItems = compatState.visibleSoft
     const canOpen = softItems.some((item) => item.canOpenPlugins)
     const pillLabel = formatCompatPillLabel('soft', softItems.length, t)
-    const sessionStore = typeof window !== 'undefined' ? window.sessionStorage : undefined
     return (
       <div data-mobile-nav="compat-soft-wrap">
         <button

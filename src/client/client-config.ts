@@ -16,6 +16,8 @@
  * value all fall back to the defaults rather than throwing into an effect.
  */
 
+import { parseLocalPlugins, type LocalPluginInfo } from '../client-data/plugin-bridge.ts'
+
 export const CLIENT_CONFIG_ROUTE = '/_dsh/mobile-nav/client-config'
 
 /**
@@ -48,6 +50,8 @@ export interface ClientConfig {
   turnFoldDesktop: boolean
   hideInactiveRemoteWorkspaces: boolean
   keyboard: KeyboardTuning
+  localDshVersion?: string
+  localPlugins?: readonly LocalPluginInfo[]
 }
 
 function num(value: unknown, fallback: number): number {
@@ -58,6 +62,9 @@ export function parseClientConfig(body: unknown): ClientConfig {
   const row: Record<string, unknown> = typeof body === 'object' && body !== null
     ? body as Record<string, unknown>
     : {}
+  const rawDshVersion = typeof row['localDshVersion'] === 'string' ? row['localDshVersion'].trim() : ''
+  const localDshVersion = rawDshVersion !== '' ? rawDshVersion : undefined
+  const localPlugins = parseLocalPlugins(row['localPlugins'])
   return {
     turnFoldDesktop: row['turnFoldDesktop'] === true,
     hideInactiveRemoteWorkspaces: row['hideInactiveRemoteWorkspaces'] !== false,
@@ -66,6 +73,8 @@ export function parseClientConfig(body: unknown): ClientConfig {
       liftMaxPx: num(row['keyboardLiftMaxPx'], KEYBOARD_DEFAULTS.liftMaxPx),
       safetyPadPx: num(row['keyboardSafetyPadPx'], KEYBOARD_DEFAULTS.safetyPadPx),
     },
+    ...(localDshVersion !== undefined ? { localDshVersion } : {}),
+    ...(localPlugins !== undefined ? { localPlugins } : {}),
   }
 }
 

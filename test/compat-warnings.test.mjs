@@ -19,6 +19,7 @@ import { parseRemoteStatusBody } from '../src/client-data/remote-status.ts'
 import { ZenRemoteSettingsForm } from '../src/client-data/settings-form.ts'
 import { formatCompatPillLabel, formatCompatWarningCopy } from '../src/client/compat-warning-copy.ts'
 import { en, zh } from '../src/client/locales.ts'
+import { HOME_CSS } from '../src/client/styles/home.css.ts'
 import {
   createHookRuntime,
   findAll,
@@ -562,6 +563,8 @@ test('MobileHome renders hard compat banner and collapsible snoozable soft compa
 
   const runMobileScenario = async ({
     remoteStatusBody,
+    clientConfigBody,
+    viaGateway = true,
     workspacesPhase = 'ready',
     sessionsPhase = 'ready',
     phone = true,
@@ -569,8 +572,9 @@ test('MobileHome renders hard compat banner and collapsible snoozable soft compa
   }) => {
     const localStore = makeMemoryStorage()
     const sessionStore = makeMemoryStorage()
+    const fetchedUrls = []
     const windowStub = {
-      __DSH_PWA__: { viaGateway: true },
+      ...(viaGateway ? { __DSH_PWA__: { viaGateway: true } } : {}),
       location: { origin: 'https://pwa.example.test', href: 'https://pwa.example.test/' },
       matchMedia: (q) => ({
         matches: (q === '(max-width: 767px)' && phone) || (q === '(min-width: 768px) and (max-width: 1023px)' && tablet),
@@ -599,7 +603,12 @@ test('MobileHome renders hard compat banner and collapsible snoozable soft compa
     Object.defineProperty(globalThis, 'location', { value: windowStub.location, configurable: true, writable: true })
     Object.defineProperty(globalThis, 'history', { value: { pushState() {}, replaceState() {}, back() {} }, configurable: true, writable: true })
     globalThis.fetch = async (url) => {
-      if (url === '/_dsh/zen-remote/client/remote-status') {
+      const target = String(url)
+      fetchedUrls.push(target)
+      if (target === '/_dsh/mobile-nav/client-config' && clientConfigBody !== undefined) {
+        return { ok: true, status: 200, json: async () => clientConfigBody }
+      }
+      if (target === '/_dsh/zen-remote/client/remote-status' && remoteStatusBody !== undefined) {
         return { ok: true, status: 200, json: async () => remoteStatusBody }
       }
       return { ok: false, status: 404, json: async () => ({}) }
@@ -634,7 +643,7 @@ test('MobileHome renders hard compat banner and collapsible snoozable soft compa
     render()
     await new Promise((r) => setTimeout(r, 15))
     const tree = render()
-    return { tree, render, localStore, sessionStore, getOpenedPlugins: () => openedPlugins, cleanup: () => runtime.cleanup() }
+    return { tree, render, localStore, sessionStore, fetchedUrls, getOpenedPlugins: () => openedPlugins, cleanup: () => runtime.cleanup() }
   }
 
   {
@@ -731,6 +740,282 @@ test('MobileHome renders hard compat banner and collapsible snoozable soft compa
       tabletWarn.cleanup()
     }
   }
+
+  // Tablet hard warnings render a persistent collapsed red pill that expands into a hard card.
+  {
+    const tabletHard = await runMobileScenario({
+      phone: false,
+      tablet: true,
+      remoteStatusBody: {
+        state: 'online',
+        closed: {},
+        bridgedPlugins: [],
+        localDshVersion: '0.2.0',
+        servers: {},
+      },
+    })
+    try {
+      const wrap = findOne(tabletHard.tree, (n) => n.props?.['data-mobile-nav'] === 'tablet-compat-wrap')
+      assert.ok(wrap)
+      assert.equal(findAll(wrap, (n) => n.props?.['data-mobile-nav'] === 'compat-banner').length, 0, 'tablet hard warning must use compact pill+popover instead of open banner')
+      const pill = findOne(wrap, (n) => n.props?.['data-mobile-nav'] === 'compat-pill')
+      assert.ok(pill)
+      assert.equal(pill.props['data-severity'], 'hard')
+      assert.equal(pill.props['aria-expanded'], false, 'tablet hard pill starts collapsed')
+      assert.equal(findAll(wrap, (n) => n.props?.['data-mobile-nav'] === 'compat-card').length, 0)
+
+      pill.props.onClick()
+      const expanded = tabletHard.render()
+      const card = findOne(expanded, (n) => n.props?.['data-mobile-nav'] === 'compat-card')
+      assert.ok(card)
+      assert.equal(card.props['data-severity'], 'hard')
+      assert.equal(findAll(card, (n) => n.props?.['data-mobile-nav'] === 'compat-action-btn').length, 0)
+      assert.equal(findAll(card, (n) => n.props?.['data-mobile-nav'] === 'compat-action-subtle').length, 0)
+
+      const pillExpanded = findOne(expanded, (n) => n.props?.['data-mobile-nav'] === 'compat-pill')
+      pillExpanded.props.onClick()
+      const collapsedAgain = tabletHard.render()
+      assert.ok(findOne(collapsedAgain, (n) => n.props?.['data-mobile-nav'] === 'compat-pill' && n.props?.['data-severity'] === 'hard'), 'hard pill remains persistent after collapse')
+      assert.equal(findAll(collapsedAgain, (n) => n.props?.['data-mobile-nav'] === 'compat-card').length, 0)
+    } finally {
+      tabletHard.cleanup()
+    }
+  }
+
+  // Phone and tablet mixed hard+soft state allow independently snoozing soft items while preserving hard items.
+  {
+    const phoneMixed = await runMobileScenario({
+      phone: true,
+      remoteStatusBody: {
+        state: 'online',
+        closed: {},
+        bridgedPlugins: [],
+        localDshVersion: '0.2.3',
+        localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.24.0' }],
+        servers: {},
+      },
+    })
+    try {
+      const banner = findOne(phoneMixed.tree, (n) => n.props?.['data-mobile-nav'] === 'compat-banner')
+      assert.ok(banner)
+      assert.equal(findAll(banner, (n) => n.props?.['data-mobile-nav'] === 'compat-item').length, 2)
+      const snoozeSession = findOne(banner, (n) => n.props?.['data-mobile-nav'] === 'compat-action-btn')
+      const snooze7d = findOne(banner, (n) => n.props?.['data-mobile-nav'] === 'compat-action-subtle')
+      assert.ok(snoozeSession && snooze7d, 'mixed phone hard banner exposes soft snooze controls')
+
+      snoozeSession.props.onClick()
+      const afterTree = phoneMixed.render()
+      const bannerAfter = findOne(afterTree, (n) => n.props?.['data-mobile-nav'] === 'compat-banner')
+      assert.ok(bannerAfter)
+      const itemsAfter = findAll(bannerAfter, (n) => n.props?.['data-mobile-nav'] === 'compat-item')
+      assert.equal(itemsAfter.length, 1)
+      assert.equal(itemsAfter[0].props['data-severity'], 'hard')
+      assert.equal(findAll(bannerAfter, (n) => n.props?.['data-mobile-nav'] === 'compat-action-btn').length, 0)
+      assert.equal(findAll(bannerAfter, (n) => n.props?.['data-mobile-nav'] === 'compat-action-subtle').length, 0)
+      assert.equal([...phoneMixed.sessionStore.map.keys()].filter((k) => k.startsWith(COMPAT_WARN_SESSION_PREFIX)).length, 1)
+    } finally {
+      phoneMixed.cleanup()
+    }
+  }
+
+  {
+    const tabletMixed = await runMobileScenario({
+      phone: false,
+      tablet: true,
+      remoteStatusBody: {
+        state: 'online',
+        closed: {},
+        bridgedPlugins: [],
+        localDshVersion: '0.2.3',
+        localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.24.0' }],
+        servers: {},
+      },
+    })
+    try {
+      const pill = findOne(tabletMixed.tree, (n) => n.props?.['data-mobile-nav'] === 'compat-pill')
+      assert.equal(pill.props['data-severity'], 'hard')
+      pill.props.onClick()
+      const expanded = tabletMixed.render()
+      const card = findOne(expanded, (n) => n.props?.['data-mobile-nav'] === 'compat-card')
+      assert.equal(findAll(card, (n) => n.props?.['data-mobile-nav'] === 'compat-item').length, 2)
+      const snooze7d = findOne(card, (n) => n.props?.['data-mobile-nav'] === 'compat-action-subtle')
+      assert.ok(snooze7d)
+
+      snooze7d.props.onClick()
+      const after = tabletMixed.render()
+      const cardAfter = findOne(after, (n) => n.props?.['data-mobile-nav'] === 'compat-card')
+      assert.ok(cardAfter, 'tablet hard card remains open after snoozing coexisting soft warnings')
+      const itemsAfter = findAll(cardAfter, (n) => n.props?.['data-mobile-nav'] === 'compat-item')
+      assert.equal(itemsAfter.length, 1)
+      assert.equal(itemsAfter[0].props['data-severity'], 'hard')
+      assert.equal(findAll(cardAfter, (n) => n.props?.['data-mobile-nav'] === 'compat-action-btn').length, 0)
+      assert.equal(findAll(cardAfter, (n) => n.props?.['data-mobile-nav'] === 'compat-action-subtle').length, 0)
+      assert.equal([...tabletMixed.localStore.map.keys()].filter((k) => k.startsWith(COMPAT_WARN_7D_PREFIX)).length, 1)
+    } finally {
+      tabletMixed.cleanup()
+    }
+  }
+
+  // 17-item multi-server pool renders inside the scroll-bounded compat-list on phone and collapsed pill on tablet.
+  {
+    const servers = {}
+    for (let i = 1; i <= 17; i += 1) {
+      const sid = `srv${String(i).padStart(5, '0')}`
+      servers[sid] = {
+        state: 'online',
+        versionMismatch: false,
+        serverName: `Node-${i}`,
+        bridgedPlugins: [],
+        dshVersion: '0.2.0',
+      }
+    }
+    const phoneMany = await runMobileScenario({
+      phone: true,
+      remoteStatusBody: { state: 'online', closed: {}, bridgedPlugins: [], localDshVersion: '0.3.0', servers },
+    })
+    try {
+      const list = findOne(phoneMany.tree, (n) => n.props?.['data-mobile-nav'] === 'compat-list')
+      assert.ok(list)
+      assert.equal(findAll(list, (n) => n.props?.['data-mobile-nav'] === 'compat-item').length, 17)
+    } finally {
+      phoneMany.cleanup()
+    }
+
+    const tabletMany = await runMobileScenario({
+      phone: false,
+      tablet: true,
+      remoteStatusBody: { state: 'online', closed: {}, bridgedPlugins: [], localDshVersion: '0.3.0', servers },
+    })
+    try {
+      const pill = findOne(tabletMany.tree, (n) => n.props?.['data-mobile-nav'] === 'compat-pill')
+      assert.equal(pill.props['data-severity'], 'hard')
+      assert.match(textOf(pill), /17/)
+      assert.equal(findAll(tabletMany.tree, (n) => n.props?.['data-mobile-nav'] === 'compat-card').length, 0)
+      pill.props.onClick()
+      const expanded = tabletMany.render()
+      const list = findOne(expanded, (n) => n.props?.['data-mobile-nav'] === 'compat-list')
+      assert.equal(findAll(list, (n) => n.props?.['data-mobile-nav'] === 'compat-item').length, 17)
+    } finally {
+      tabletMany.cleanup()
+    }
+  }
+
+  // Non-gateway local-only phone/tablet derives local compat warnings from client-config without fetching remote-status.
+  {
+    const localOnlyPhone = await runMobileScenario({
+      phone: true,
+      viaGateway: false,
+      clientConfigBody: {
+        role: 'host',
+        hideInactiveRemoteWorkspaces: true,
+        localDshVersion: '0.2.3',
+        localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.33.0', adapted: true }],
+      },
+      remoteStatusBody: {
+        state: 'unpaired',
+        closed: {},
+        bridgedPlugins: [],
+        servers: {},
+      },
+    })
+    try {
+      assert.equal(
+        localOnlyPhone.fetchedUrls.includes('/_dsh/zen-remote/client/remote-status'),
+        false,
+        'local-only non-gateway phone must not fetch /client/remote-status on initial render',
+      )
+      const pill = findOne(localOnlyPhone.tree, (n) => n.props?.['data-mobile-nav'] === 'compat-pill')
+      assert.ok(pill, 'local sunset warnings render from client-config')
+      assert.equal(pill.props['data-severity'], 'soft')
+      assert.match(textOf(pill), /2/)
+
+      const wsSwitch = findOne(localOnlyPhone.tree, (n) => n.props?.['data-mobile-nav'] === 'ws-switch')
+      wsSwitch.props.onClick()
+      const sheetOpenImmediate = localOnlyPhone.render()
+      assert.ok(
+        findOne(sheetOpenImmediate, (n) => n.props?.['data-mobile-nav'] === 'compat-pill'),
+        'local warnings stay stable immediately when opening filter sheet',
+      )
+      await new Promise((r) => setTimeout(r, 15))
+      const sheetOpenResolved = localOnlyPhone.render()
+      assert.ok(
+        findOne(sheetOpenResolved, (n) => n.props?.['data-mobile-nav'] === 'compat-pill'),
+        'local warnings stay stable after remote-status resolves even if remote-status omits local fields',
+      )
+      const mask = findOne(sheetOpenResolved, (n) => n.props?.['data-mobile-nav'] === 'home-sheet-mask')
+      mask.props.onClick()
+      const sheetClosed = localOnlyPhone.render()
+      assert.ok(
+        findOne(sheetClosed, (n) => n.props?.['data-mobile-nav'] === 'compat-pill'),
+        'local warnings remain visible after closing filter sheet',
+      )
+    } finally {
+      localOnlyPhone.cleanup()
+    }
+
+    const localOnlyTablet = await runMobileScenario({
+      phone: false,
+      tablet: true,
+      viaGateway: false,
+      clientConfigBody: {
+        role: 'host',
+        hideInactiveRemoteWorkspaces: true,
+        localDshVersion: '0.2.3',
+        localPlugins: [{ plugin: 'dsh-better-sidebar', version: '0.33.0', adapted: true }],
+      },
+    })
+    try {
+      assert.equal(
+        localOnlyTablet.fetchedUrls.includes('/_dsh/zen-remote/client/remote-status'),
+        false,
+        'local-only non-gateway tablet must not fetch /client/remote-status',
+      )
+      const wrap = findOne(localOnlyTablet.tree, (n) => n.props?.['data-mobile-nav'] === 'tablet-compat-wrap')
+      assert.ok(wrap)
+      const pill = findOne(wrap, (n) => n.props?.['data-mobile-nav'] === 'compat-pill')
+      assert.ok(pill)
+      assert.match(textOf(pill), /2/)
+    } finally {
+      localOnlyTablet.cleanup()
+    }
+  }
+})
+
+test('HOME_CSS bounds compat-list internal scroll and anchors tablet-compat-wrap at top-right away from composer', () => {
+  const mobileCompatEnd = HOME_CSS.indexOf('@media (max-width: 767px)')
+  const tabletStart = HOME_CSS.indexOf('@media (min-width: 768px) and (max-width: 1023px)')
+  assert.ok(mobileCompatEnd > 0 && tabletStart > mobileCompatEnd)
+
+  const sharedBlock = HOME_CSS.slice(0, mobileCompatEnd)
+  const listMatch = /\[data-mobile-nav="compat-list"\]\s*\{([^}]*)\}/.exec(sharedBlock)
+  assert.ok(listMatch)
+  assert.match(listMatch[1], /max-height:\s*min\(260px,\s*34vh\);/)
+  assert.match(listMatch[1], /overflow-y:\s*auto;/)
+  assert.match(listMatch[1], /overscroll-behavior:\s*contain;/)
+  assert.match(listMatch[1], /min-height:\s*0;/)
+
+  const boxMatch = /\[data-mobile-nav="compat-banner"\],\s*\[data-mobile-nav="compat-card"\]\s*\{([^}]*)\}/.exec(sharedBlock)
+  assert.ok(boxMatch)
+  assert.match(boxMatch[1], /max-height:\s*45vh;/)
+  assert.match(boxMatch[1], /min-height:\s*0;/)
+
+  const hardPillMatch = /\[data-mobile-nav="compat-pill"\]\[data-severity="hard"\]\s*\{([^}]*)\}/.exec(sharedBlock)
+  assert.ok(hardPillMatch)
+  assert.match(hardPillMatch[1], /--dsw-alias-state-error-primary/)
+  assert.match(hardPillMatch[1], /--zr-danger/)
+
+  const tabletBlock = HOME_CSS.slice(tabletStart)
+  const tabletWrapMatch = /\[data-mobile-nav="tablet-compat-wrap"\]\s*\{([^}]*)\}/.exec(tabletBlock)
+  assert.ok(tabletWrapMatch)
+  assert.match(tabletWrapMatch[1], /top:\s*calc\(var\(--mnav-sat,\s*0px\)\s*\+\s*56px\);/)
+  assert.match(tabletWrapMatch[1], /right:\s*16px;/)
+  assert.match(tabletWrapMatch[1], /bottom:\s*auto;/)
+  assert.match(tabletWrapMatch[1], /max-height:\s*calc\(100vh\s*-\s*96px\);/)
+  assert.doesNotMatch(tabletWrapMatch[1], /bottom:\s*(?:calc\([^;]*16px|16px)/)
+
+  const tabletListMatch = /\[data-mobile-nav="tablet-compat-wrap"\]\s+\[data-mobile-nav="compat-list"\]\s*\{([^}]*)\}/.exec(tabletBlock)
+  assert.ok(tabletListMatch)
+  assert.match(tabletListMatch[1], /max-height:\s*min\(280px,\s*calc\(100vh\s*-\s*220px\)\);/)
 })
 
 test('SettingsSection renders local compat notice card and directional/drift/sunset BridgeDiagnosticRow copy', async (t) => {
