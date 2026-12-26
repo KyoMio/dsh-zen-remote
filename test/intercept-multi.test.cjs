@@ -3049,3 +3049,104 @@ test('0.4.0-alpha.2 session/searchStream pool fan-out: splits seen per server, s
   })
   assert.equal(handle.diagnostics().recentFailures.some((f) => f.endpoint === 'session/searchStream' && f.code === 'offline'), true)
 })
+
+test('0.4.0-alpha.2 session/searchStream pool: invalidates archived cache when workspace/follow ends while online', async (t) => {
+  let serverBArchived = []
+  let wsBOpenCount = 0
+  let onDemandB = false
+  const wsBStreams = []
+  const relayB = createMultiRelay(SID_B)
+  const origOpenB = relayB.openStream.bind(relayB)
+  relayB.openStream = (namespace, method, args, signal) => {
+    if (namespace === 'session' && method === 'searchStream') {
+      relayB.streams.push({ namespace, method, args, signal })
+      return (async function* () {
+        throw new RelayError('forbidden-method', 'old server', 403)
+      })()
+    }
+    if (namespace === 'workspace' && method === 'follow') {
+      wsBOpenCount += 1
+      if (onDemandB) {
+        const snapshotIds = [...serverBArchived]
+        return (async function* () {
+          yield { type: 'baseline', value: { items: [], archivedSessionIds: snapshotIds, pinnedSessionIds: [] } }
+          await new Promise((resolve) => {
+            if (signal?.aborted) resolve()
+            else signal?.addEventListener('abort', resolve, { once: true })
+          })
+        })()
+      }
+      const stream = origOpenB(namespace, method, args, signal)
+      wsBStreams.push(relayB.streams[relayB.streams.length - 1])
+      return stream
+    }
+    return origOpenB(namespace, method, args, signal)
+  }
+  relayB.invokeValues['session/search'] = {
+    items: [
+      { sessionId: 'b-active', title: 'B Active', snippet: 'hit' },
+      { sessionId: 'b-arch', title: 'B Archived', snippet: 'hit' },
+    ],
+    hasMore: false,
+  }
+
+  const pool = createFakePool([makeEntry(SID_B, 'B', relayB)])
+  const localWsGate = createGate(undefined)
+  const gateway = new FakeTypertGateway({
+    stream: {
+      'session/searchStream': [
+        { type: 'done', hasMore: false, available: true, complete: true },
+      ],
+    },
+  })
+  const origGwOpen = gateway.openWireStream.bind(gateway)
+  gateway.openWireStream = async function (endpoint, payload, uplink, peer, legSignal, control) {
+    if (endpoint === 'workspace/follow') return localWsGate.iterable
+    return origGwOpen(endpoint, payload, uplink, peer, legSignal, control)
+  }
+  const { handle } = installPool(gateway, pool)
+  t.after(() => handle.uninstall())
+
+  const searchB = async (archived) => {
+    const frames = []
+    for await (const f of await gateway.wireStream.open(
+      'session/searchStream',
+      { args: { request: { query: 'hit', archived } } },
+      undefined,
+      undefined,
+      undefined,
+    )) {
+      frames.push(f)
+    }
+    return frames
+      .filter((f) => f.type === 'matches')
+      .flatMap((f) => f.items.map((item) => item.sessionId))
+      .filter((id) => id.startsWith(`zr~${SID_B}~`))
+  }
+
+  const wsStream = await gateway.wireStream.open('workspace/follow', { args: {} }, undefined, undefined, undefined)
+  const wsIter = wsStream[Symbol.asyncIterator]()
+  const wsFirst = wsIter.next()
+  await waitFor(() => wsBStreams.length >= 1, { timeoutMs: 2000, intervalMs: 5 })
+  localWsGate.push({ type: 'baseline', value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] } })
+  await wsFirst
+  wsBStreams[0].gate.push({
+    type: 'baseline',
+    value: { items: [], archivedSessionIds: [], pinnedSessionIds: [] },
+  })
+  await readSome(wsIter, 1)
+  assert.equal(wsBOpenCount, 1)
+
+  assert.deepEqual(await searchB('only'), [])
+  assert.equal(wsBOpenCount, 1)
+
+  await wsIter.return()
+  assert.equal(relayB.state, 'online')
+
+  serverBArchived = ['b-arch']
+  onDemandB = true
+  assert.deepEqual(await searchB('only'), [VB('b-arch')])
+  assert.equal(wsBOpenCount, 2, 'closing pool workspace/follow invalidates server archived cache immediately')
+  assert.deepEqual(await searchB('exclude'), [VB('b-active')])
+  assert.equal(wsBOpenCount, 3)
+})

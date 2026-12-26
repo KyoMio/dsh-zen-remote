@@ -956,6 +956,18 @@ function resolveWorkspacePath(rootDir: string, relPath: string): string {
   return isWindowsWorkspacePath(rootDir) ? win32.resolve(rootDir, relPath) : posix.resolve(rootDir, relPath)
 }
 
+function expandWorkspaceHomePrefix(requested: string, homeDir: string): string {
+  if (!isAbsoluteWorkspacePath(homeDir)) return requested
+  const isWinHome = isWindowsWorkspacePath(homeDir)
+  if (requested !== '~' && !requested.startsWith('~/') && !(isWinHome && requested.startsWith('~\\'))) {
+    return requested
+  }
+  if (requested === '~') return homeDir
+  const suffix = requested.slice(1)
+  const trimmed = isWinHome ? homeDir.replace(/[/\\]+$/u, '') : homeDir.replace(/\/+$/u, '')
+  return `${trimmed}${suffix}`
+}
+
 function normalizeWorkspaceRoot(p: string): string {
   if (isWindowsWorkspacePath(p)) {
     let norm = win32.normalize(p)
@@ -984,7 +996,7 @@ function wireStyleOfWorkspaceFilesArgs(method: string, args: unknown): Workspace
   return undefined
 }
 
-function workspaceFilesAltNeedsLocalRoot(method: string, args: unknown): boolean {
+function workspaceFilesAltNeedsLocalRoot(method: string, args: unknown, homeDir: string = homedir()): boolean {
   if (!isPlainObject(args)) return false
   if (method === 'search') {
     if ('request' in args && !('location' in args) && !('path' in args)) return true
@@ -1000,10 +1012,10 @@ function workspaceFilesAltNeedsLocalRoot(method: string, args: unknown): boolean
       return (
         args.options.baseFile !== '' &&
         !args.options.baseFile.includes('\0') &&
-        !isAbsoluteWorkspacePath(args.options.baseFile)
+        !isAbsoluteWorkspacePath(expandWorkspaceHomePrefix(args.options.baseFile, homeDir))
       )
     }
-    return !args.path.includes('\0') && !isAbsoluteWorkspacePath(args.path)
+    return !args.path.includes('\0') && !isAbsoluteWorkspacePath(expandWorkspaceHomePrefix(args.path, homeDir))
   }
   return false
 }
@@ -1012,6 +1024,7 @@ export function alternateWorkspaceFilesArgs(
   method: string,
   args: unknown,
   localRoot?: string,
+  homeDir: string = homedir(),
 ): unknown | undefined {
   if (!isPlainObject(args)) return undefined
   const validLocalRoot = isAbsoluteWorkspacePath(localRoot) ? localRoot : undefined
@@ -1036,21 +1049,27 @@ export function alternateWorkspaceFilesArgs(
     if (method === 'readBytes' && isPlainObject(args.options) && typeof args.options.baseFile === 'string') {
       const rawBaseFile = args.options.baseFile
       if (rawBaseFile === '' || rawBaseFile.includes('\0')) return undefined
-      if (isAbsoluteWorkspacePath(rawBaseFile)) {
-        return { ...rest, location: { path: filePath } }
+      const expandedBaseFile = expandWorkspaceHomePrefix(rawBaseFile, homeDir)
+      if (isAbsoluteWorkspacePath(expandedBaseFile)) {
+        return {
+          ...rest,
+          location: { path: filePath },
+          ...(expandedBaseFile !== rawBaseFile ? { options: { ...args.options, baseFile: expandedBaseFile } } : {}),
+        }
       }
       if (validLocalRoot === undefined) return undefined
       return {
         ...rest,
         location: { path: filePath },
-        options: { ...args.options, baseFile: resolveWorkspacePath(validLocalRoot, rawBaseFile) },
+        options: { ...args.options, baseFile: resolveWorkspacePath(validLocalRoot, expandedBaseFile) },
       }
     }
-    if (isAbsoluteWorkspacePath(filePath)) {
-      return { ...rest, location: { path: filePath } }
+    const expandedPath = expandWorkspaceHomePrefix(filePath, homeDir)
+    if (isAbsoluteWorkspacePath(expandedPath)) {
+      return { ...rest, location: { path: expandedPath } }
     }
     if (validLocalRoot === undefined) return undefined
-    return { ...rest, location: { path: resolveWorkspacePath(validLocalRoot, filePath) } }
+    return { ...rest, location: { path: resolveWorkspacePath(validLocalRoot, expandedPath) } }
   }
 
   if (
@@ -1341,8 +1360,9 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
     args: unknown,
     signal: AbortSignal,
   ): Promise<unknown | undefined> => {
+    const homeDir = homedir()
     let localRoot: string | undefined
-    if (workspaceFilesAltNeedsLocalRoot(method, args)) {
+    if (workspaceFilesAltNeedsLocalRoot(method, args, homeDir)) {
       const sessionId =
         isPlainObject(args) && typeof args.workspaceFileScopeId === 'string' ? args.workspaceFileScopeId : ''
       if (sessionId !== '' && options.resolveWorkspaceLocalRoot !== undefined) {
@@ -1353,7 +1373,7 @@ export function createRelayHandler(options: RelayHandlerOptions): RelayHandler {
         }
       }
     }
-    return alternateWorkspaceFilesArgs(method, args, localRoot)
+    return alternateWorkspaceFilesArgs(method, args, localRoot, homeDir)
   }
 
   const resolveArchivedSessionIds = async (signal: AbortSignal): Promise<Set<string>> => {

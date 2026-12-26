@@ -21,9 +21,11 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { toVirtual } = require('../lib/virtual-id.js')
+const { installIntercept } = require('../lib/intercept.js')
 const { MAX_UPLOAD_BYTES, createRelayHandler } = require('../lib/relay-server.js')
 const { createRelayClient, RelayError } = require('../lib/relay-client.js')
 const { createShareStore } = require('../lib/share-store.js')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 
 const SERVER_ID = '721b94fb'
 const LOCAL_ID = 'session-712828e2-492f-4ad1-8a88-ece10ecc4cc0'
@@ -1208,8 +1210,9 @@ test('0.4.0-alpha.2 file: handshakeInfo.dshVersion selects initial wire style (0
     }
   }
 
+  const cleanup = createCleanupStack(t)
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-fetch-e2e-030-'))
-  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+  cleanup.rmTempDir(tmpDir)
   const secret = 'a1b2c3d4'.repeat(8)
   const store = createShareStore({ file: path.join(tmpDir, 'shares.json'), idleHours: 48 })
   store.share(LOCAL_ID)
@@ -1242,7 +1245,7 @@ test('0.4.0-alpha.2 file: handshakeInfo.dshVersion selects initial wire style (0
     relayHandler(req, res).catch(() => { try { res.destroy() } catch {} })
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-  t.after(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve) }))
+  cleanup.add(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve) }))
   const baseUrl = `http://127.0.0.1:${server.address().port}`
   const client = createRelayClient({
     getServerUrl: () => baseUrl,
@@ -1258,14 +1261,14 @@ test('0.4.0-alpha.2 file: handshakeInfo.dshVersion selects initial wire style (0
       },
     }),
   })
-  t.after(() => client.stop())
+  cleanup.add(() => client.stop())
   await client.connect()
   assert.equal(client.state, 'online')
   assert.equal(client.handshakeInfo?.dshVersion, '0.3.0')
 
   const e2eConn = fakeConnection()
   const e2eHandle = installFile(e2eConn, client)
-  t.after(() => e2eHandle.uninstall())
+  cleanup.add(() => e2eHandle.uninstall())
 
   const headRes = await e2eConn.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest('/srv/work/e2e.png', { method: 'HEAD' }))
   assert.equal(headRes.status, 200)
@@ -1279,4 +1282,182 @@ test('0.4.0-alpha.2 file: handshakeInfo.dshVersion selects initial wire style (0
   assert.deepEqual(gatewayCalls[0].args, { workspaceFileScopeId: LOCAL_ID, path: '/srv/work/e2e.png' })
   assert.deepEqual(gatewayCalls[1].args, { workspaceFileScopeId: LOCAL_ID, path: '/srv/work/e2e.png', options: {} })
   assert.equal(gatewayCalls.some((c) => 'location' in c.args), false)
+})
+
+test('0.4.0-alpha.2 file e2e: chained installIntercept + installFetchRouteIntercept + createRelayHandler with workingDirectoryHost snapshot on 0.3.0 and 0.4.0-alpha.2', async (t) => {
+  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+
+  class MinimalTypertGateway {
+    constructor() {
+      this.wireStream = {
+        open: (endpoint, payload, uplink, peer, signal) => this.openWireStream(endpoint, payload, uplink, peer, signal, { signal }),
+      }
+      this.rpcBridge = (endpoint, payload, signal, peer) => this.dispatchRpc(endpoint, payload, signal, peer)
+      this.wireTap = (endpoint, payload, uplink, peer, signal, control, window) =>
+        this.openWireStream(endpoint, payload, uplink, peer, control.signal, control, window)
+    }
+    operatorPeer() { return { id: 'operator-peer' } }
+    dispatchRpc(endpoint) { return Promise.resolve({ ok: true, value: { endpoint } }) }
+    async openWireStream() { return (async function* () {})() }
+  }
+
+  const cleanup = createCleanupStack(t)
+  for (const scenario of [
+    {
+      dshVersion: '0.3.0',
+      hostId: 'local-host',
+      execCwd: '/srv/work',
+      filePath: '/srv/work/e2e.png',
+      expectLocation: false,
+    },
+    {
+      dshVersion: '0.4.0-alpha.2',
+      hostId: 'ssh-prod',
+      execCwd: '/remote/work',
+      filePath: '/remote/work/e2e.png',
+      expectLocation: true,
+    },
+  ]) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `dsh-chain-${scenario.dshVersion}-`))
+    cleanup.rmTempDir(tmpDir)
+    const secret = 'b2c3d4e5'.repeat(8)
+    const store = createShareStore({ file: path.join(tmpDir, 'shares.json'), idleHours: 48 })
+    store.share(LOCAL_ID)
+    const gatewayCalls = []
+    const relayHandler = createRelayHandler({
+      secret,
+      store,
+      serverInfo: {
+        serverId: SERVER_ID,
+        serverName: () => `Srv-${scenario.dshVersion}`,
+        dshVersion: scenario.dshVersion,
+      },
+      gateway: {
+        async invoke(call) {
+          gatewayCalls.push(call)
+          if (call.namespace === 'workspaceFiles') {
+            if (!scenario.expectLocation && 'location' in call.args) {
+              throw Object.assign(new Error('unexpected location on 0.3.0'), { code: 'gateway/arguments-invalid' })
+            }
+            if (scenario.expectLocation) {
+              if (!('location' in call.args) || call.args.location?.hostId !== scenario.hostId) {
+                throw Object.assign(new Error('expected location+hostId on 0.4.0-alpha.2'), { code: 'gateway/arguments-invalid' })
+              }
+            }
+            if (call.method === 'stat') {
+              return { absolutePath: scenario.filePath, version: 'v1', bytes: PNG.length }
+            }
+            return { data: new Uint8Array(PNG), eof: true }
+          }
+          return {}
+        },
+        async stream(call) {
+          if (call.namespace === 'session' && call.method === 'follow') {
+            return (async function* () {
+              yield {
+                type: 'snapshot',
+                cursor: 1,
+                records: [],
+                hasMore: false,
+                header: { id: LOCAL_ID, cwd: '/host/ws' },
+                projections: {
+                  asOfSeq: 1,
+                  values: { workingDirectoryHost: { id: scenario.hostId, cwd: scenario.execCwd } },
+                },
+              }
+              await new Promise((resolve) => {
+                if (call.signal?.aborted) resolve()
+                else call.signal?.addEventListener('abort', resolve, { once: true })
+              })
+            })()
+          }
+          return (async function* () {})()
+        },
+      },
+    })
+    const server = http.createServer((req, res) => {
+      relayHandler(req, res).catch(() => { try { res.destroy() } catch {} })
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    cleanup.add(() => new Promise((resolve) => { server.closeAllConnections(); server.close(resolve) }))
+    const baseUrl = `http://127.0.0.1:${server.address().port}`
+    const client = createRelayClient({
+      getServerUrl: () => baseUrl,
+      getToken: () => 'unused',
+      fetchImpl: (url, init = {}) => fetch(url, {
+        ...init,
+        headers: {
+          'x-zen-remote-secret': secret,
+          'x-zen-remote-via': 'gateway',
+          'x-zen-remote-role': 'desktop-client',
+          'x-zen-remote-device': 'dev-1',
+          ...(init.headers ?? {}),
+        },
+      }),
+    })
+    cleanup.add(() => client.stop())
+    await client.connect()
+    assert.equal(client.state, 'online')
+    assert.equal(client.handshakeInfo?.dshVersion, scenario.dshVersion)
+
+    const localGw = new MinimalTypertGateway()
+    const interceptHandle = installIntercept({
+      raw: localGw,
+      relay: client,
+      getServerId: () => client.handshakeInfo?.serverId,
+    })
+    cleanup.add(() => interceptHandle.uninstall())
+
+    const followAc = new AbortController()
+    cleanup.add(() => followAc.abort())
+    const followStream = await localGw.wireTap(
+      'session/follow',
+      { args: { request: { address: { kind: 'session', sessionId: toVirtual(SERVER_ID, LOCAL_ID) } } } },
+      undefined,
+      undefined,
+      followAc.signal,
+      { signal: followAc.signal },
+    )
+    const followIter = followStream[Symbol.asyncIterator]()
+    cleanup.add(() => followIter.return?.())
+    const snap = await followIter.next()
+    assert.equal(snap.done, false)
+
+    const conn = fakeConnection()
+    const fetchHandle = installFetchRouteIntercept({
+      connection: conn,
+      relay: client,
+      getServerId: () => client.handshakeInfo?.serverId,
+      resolveRemoteFileScope: interceptHandle.resolveRemoteFileScope,
+      attachRetryMs: 10,
+      attachAttempts: 5,
+    })
+    cleanup.add(() => fetchHandle.uninstall())
+
+    const headRes = await conn.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest(scenario.filePath, { method: 'HEAD' }))
+    assert.equal(headRes.status, 200, `${scenario.dshVersion}: HEAD returns 200`)
+    assert.equal(headRes.headers.get('content-length'), String(PNG.length))
+
+    const getRes = await conn.fetchRoutes.get(FILE_MEDIA_PATH).fetch(fileRequest(scenario.filePath))
+    assert.equal(getRes.status, 200, `${scenario.dshVersion}: GET returns 200`)
+    assert.ok(Buffer.from(await getRes.arrayBuffer()).equals(PNG))
+
+    const wfCalls = gatewayCalls.filter((c) => c.namespace === 'workspaceFiles')
+    assert.equal(wfCalls.length, 2, `${scenario.dshVersion}: exactly 1 stat + 1 readBytes`)
+    if (!scenario.expectLocation) {
+      assert.deepEqual(wfCalls[0].args, { workspaceFileScopeId: LOCAL_ID, path: scenario.filePath })
+      assert.deepEqual(wfCalls[1].args, { workspaceFileScopeId: LOCAL_ID, path: scenario.filePath, options: {} })
+      assert.equal(wfCalls.some((c) => 'location' in c.args), false)
+    } else {
+      assert.deepEqual(wfCalls[0].args, {
+        workspaceFileScopeId: LOCAL_ID,
+        location: { path: scenario.filePath, hostId: scenario.hostId },
+      })
+      assert.deepEqual(wfCalls[1].args, {
+        workspaceFileScopeId: LOCAL_ID,
+        location: { path: scenario.filePath, hostId: scenario.hostId },
+        options: {},
+      })
+    }
+  }
 })

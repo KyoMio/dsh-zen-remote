@@ -4431,7 +4431,7 @@ test('0.4.0-alpha.2 relay-server: workspaceFiles/* method-aware cross-version br
         post('/i', {
           namespace: 'workspaceFiles',
           method: 'readBytes',
-          args: { workspaceFileScopeId: 'S-a', path: '../img.png', options: { baseFile: 'docs/guide.md' } },
+          args: { workspaceFileScopeId: 'S-a', path: '../img.png', options: { baseFile: 'notes/guide.md' } },
         }, AUTH),
       )
       assert.deepEqual(await baseFileRelRes.json(), {
@@ -4441,7 +4441,7 @@ test('0.4.0-alpha.2 relay-server: workspaceFiles/* method-aware cross-version br
           echoed: {
             workspaceFileScopeId: 'S-a',
             location: { path: '../img.png' },
-            options: { baseFile: '/repo/docs/guide.md' },
+            options: { baseFile: '/repo/notes/guide.md' },
           },
         },
       })
@@ -4452,7 +4452,7 @@ test('0.4.0-alpha.2 relay-server: workspaceFiles/* method-aware cross-version br
         post('/i', {
           namespace: 'workspaceFiles',
           method: 'readBytes',
-          args: { workspaceFileScopeId: 'S-a', path: './icon.png', options: { baseFile: '/repo/docs/guide.md' } },
+          args: { workspaceFileScopeId: 'S-a', path: './icon.png', options: { baseFile: '/repo/notes/guide.md' } },
         }, AUTH),
       )
       assert.deepEqual(await baseFileAbsRes.json(), {
@@ -4462,7 +4462,7 @@ test('0.4.0-alpha.2 relay-server: workspaceFiles/* method-aware cross-version br
           echoed: {
             workspaceFileScopeId: 'S-a',
             location: { path: './icon.png' },
-            options: { baseFile: '/repo/docs/guide.md' },
+            options: { baseFile: '/repo/notes/guide.md' },
           },
         },
       })
@@ -4670,5 +4670,159 @@ test('0.4.0-alpha.2 relay-server: workspaceFiles/* method-aware cross-version br
       ),
       undefined,
     )
+
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: '~/note.txt' }, undefined, '/home/demo'),
+      { workspaceFileScopeId: 'S-h', location: { path: '/home/demo/note.txt' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('stat', { workspaceFileScopeId: 'S-h', path: '~' }, undefined, '/home/demo'),
+      { workspaceFileScopeId: 'S-h', location: { path: '/home/demo' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: '~/note.txt' }, undefined, '/home/demo/'),
+      { workspaceFileScopeId: 'S-h', location: { path: '/home/demo/note.txt' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: '~/note.txt' }, undefined, '/'),
+      { workspaceFileScopeId: 'S-h', location: { path: '/note.txt' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs(
+        'readBytes',
+        { workspaceFileScopeId: 'S-h', path: 'img.png', options: { baseFile: '~/docs/guide.md' } },
+        undefined,
+        '/home/demo',
+      ),
+      {
+        workspaceFileScopeId: 'S-h',
+        location: { path: 'img.png' },
+        options: { baseFile: '/home/demo/docs/guide.md' },
+      },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: './~/note.txt' }, '/repo', '/home/demo'),
+      { workspaceFileScopeId: 'S-h', location: { path: '/repo/~/note.txt' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: '~other/note.txt' }, '/repo', '/home/demo'),
+      { workspaceFileScopeId: 'S-h', location: { path: '/repo/~other/note.txt' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: '~\\note.txt' }, '/repo', '/home/demo'),
+      { workspaceFileScopeId: 'S-h', location: { path: '/repo/~\\note.txt' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: '~\\note.txt' }, undefined, 'C:\\Users\\demo'),
+      { workspaceFileScopeId: 'S-h', location: { path: 'C:\\Users\\demo\\note.txt' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: '~/note.txt' }, undefined, 'C:\\Users\\demo'),
+      { workspaceFileScopeId: 'S-h', location: { path: 'C:\\Users\\demo/note.txt' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('stat', { workspaceFileScopeId: 'S-h', path: '~' }, undefined, 'C:\\Users\\demo'),
+      { workspaceFileScopeId: 'S-h', location: { path: 'C:\\Users\\demo' } },
+    )
+    assert.deepEqual(
+      alternateWorkspaceFilesArgs('read', { workspaceFileScopeId: 'S-h', path: '~/note.txt' }, '/repo', ''),
+      { workspaceFileScopeId: 'S-h', location: { path: '/repo/~/note.txt' } },
+    )
+  }
+
+  {
+    const home = os.homedir()
+    const homeBase = home.replace(/[/\\]+$/u, '')
+    let rootResolveCalls = 0
+    const parts = makeParts('alpha2-wf-home-prefix', {
+      resolveWorkspaceLocalRoot: (sessionId) => {
+        rootResolveCalls += 1
+        return sessionId === 'S-a' ? '/repo' : undefined
+      },
+      invokeImpl: async (call) => {
+        validateAlpha2(call)
+        return { ok: true, echoed: call.args }
+      },
+      stream: async (call) => {
+        validateAlpha2(call)
+        return (async function* () {
+          yield { type: 'changed', echoed: call.args }
+        })()
+      },
+    })
+    parts.store.share('S-a')
+    const server = await startServer(parts.handler)
+    try {
+      const tildeFile = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'read', args: { workspaceFileScopeId: 'S-a', path: '~/note.txt' } }, AUTH),
+      )
+      assert.deepEqual(await tildeFile.json(), {
+        ok: true,
+        value: { ok: true, echoed: { workspaceFileScopeId: 'S-a', location: { path: `${homeBase}/note.txt` } } },
+      })
+
+      const tildeRoot = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'stat', args: { workspaceFileScopeId: 'S-a', path: '~' } }, AUTH),
+      )
+      assert.deepEqual(await tildeRoot.json(), {
+        ok: true,
+        value: { ok: true, echoed: { workspaceFileScopeId: 'S-a', location: { path: home } } },
+      })
+
+      const tildeBaseFile = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', {
+          namespace: 'workspaceFiles',
+          method: 'readBytes',
+          args: { workspaceFileScopeId: 'S-a', path: 'img.png', options: { baseFile: '~/docs/guide.md' } },
+        }, AUTH),
+      )
+      assert.deepEqual(await tildeBaseFile.json(), {
+        ok: true,
+        value: {
+          ok: true,
+          echoed: {
+            workspaceFileScopeId: 'S-a',
+            location: { path: 'img.png' },
+            options: { baseFile: `${homeBase}/docs/guide.md` },
+          },
+        },
+      })
+
+      const tildeStream = await openStream(server, {
+        namespace: 'workspaceFiles',
+        method: 'changes',
+        args: { workspaceFileScopeId: 'S-a', path: '~/notes' },
+      })
+      await tildeStream.done
+      assert.deepEqual(
+        tildeStream.lines.filter((l) => l.type === 'frame').map((l) => l.frame),
+        [{ type: 'changed', echoed: { workspaceFileScopeId: 'S-a', location: { path: `${homeBase}/notes` } } }],
+      )
+      assert.equal(rootResolveCalls, 0, 'home-prefixed paths do not trigger resolveWorkspaceLocalRoot')
+
+      const dotTilde = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'read', args: { workspaceFileScopeId: 'S-a', path: './~/note.txt' } }, AUTH),
+      )
+      assert.deepEqual(await dotTilde.json(), {
+        ok: true,
+        value: { ok: true, echoed: { workspaceFileScopeId: 'S-a', location: { path: '/repo/~/note.txt' } } },
+      })
+
+      const otherUser = await server.fetch(
+        '/_dsh/zen-remote/relay/v1/invoke',
+        post('/i', { namespace: 'workspaceFiles', method: 'read', args: { workspaceFileScopeId: 'S-a', path: '~other/note.txt' } }, AUTH),
+      )
+      assert.deepEqual(await otherUser.json(), {
+        ok: true,
+        value: { ok: true, echoed: { workspaceFileScopeId: 'S-a', location: { path: '/repo/~other/note.txt' } } },
+      })
+      assert.equal(rootResolveCalls, 2)
+    } finally {
+      await server.stop()
+    }
   }
 })
