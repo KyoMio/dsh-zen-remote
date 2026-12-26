@@ -552,7 +552,10 @@ export function DesktopOnboardingPill({ t, openPluginsPanel }: DesktopOnboarding
   })
 
   const active = isDesktopViewport
-  const runSnapshot = useVisibilityPolling(loadSnapshot, snapshot.loaded && state.kind === 'hidden' ? 30_000 : 15_000, {
+  const pollInterval = snapshot.loaded && state.kind === 'hidden'
+    ? (viaGateway || snapshot.role !== 'host' ? 30_000 : null)
+    : 15_000
+  const runSnapshot = useVisibilityPolling(loadSnapshot, pollInterval, {
     enabled: active,
   })
 
