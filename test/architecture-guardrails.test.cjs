@@ -3172,6 +3172,27 @@ function findCreateCleanupStackParamIndex(expr, paramIndexByName, shadowed) {
   return matched
 }
 
+function collectServerVar(node, serverVars) {
+  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+    if (isServerFactoryCall(node.initializer)) {
+      serverVars.add(node.name.text)
+    }
+  } else if (
+    ts.isBinaryExpression(node)
+    && node.operatorToken.kind === ts.SyntaxKind.EqualsToken
+    && ts.isIdentifier(node.left)
+    && isServerFactoryCall(node.right)
+  ) {
+    serverVars.add(node.left.text)
+  }
+}
+
+function pickHigherPriorityPrereq(a, b) {
+  if (!a) return b ?? null
+  if (!b) return a
+  return b.priority > a.priority ? b : a
+}
+
 function collectLocalAfterCleanupHelpers(sf) {
   const helpers = new Map()
   const inspectHelper = (name, fnNode) => {
@@ -3185,6 +3206,7 @@ function collectLocalAfterCleanupHelpers(sf) {
     if (paramIndexByName.size === 0) return
 
     const summaryByParam = new Map()
+    const serverVars = new Set()
     const recordCallback = (paramIndex, cb) => {
       const current = summaryByParam.get(paramIndex) ?? {
         paramIndex,
@@ -3192,14 +3214,12 @@ function collectLocalAfterCleanupHelpers(sf) {
         tearsDownResource: false,
         tearsDownNonServerResource: false,
       }
-      const nextPrereq = classifyPrereqCleanup(cb, name)
-      if (nextPrereq && (!current.prereq || nextPrereq.priority > current.prereq.priority)) {
-        current.prereq = nextPrereq
-      }
-      if (callbackTearsDownResource(cb)) {
+      const nextPrereq = classifyPrereqCleanup(cb, name, serverVars)
+      current.prereq = pickHigherPriorityPrereq(current.prereq, nextPrereq)
+      if (callbackTearsDownResource(cb, { serverVars })) {
         current.tearsDownResource = true
       }
-      if (callbackTearsDownResource(cb, { excludeServerClose: true })) {
+      if (callbackTearsDownResource(cb, { excludeServerClose: true, serverVars })) {
         current.tearsDownNonServerResource = true
       }
       summaryByParam.set(paramIndex, current)
@@ -3212,9 +3232,7 @@ function collectLocalAfterCleanupHelpers(sf) {
         tearsDownNonServerResource: false,
       }
       const nextPrereq = { kind: 'temp-dir', priority: 3, label: `辅助函数 ${name} 注册的临时目录删除`, helperName: name }
-      if (!current.prereq || nextPrereq.priority > current.prereq.priority) {
-        current.prereq = nextPrereq
-      }
+      current.prereq = pickHigherPriorityPrereq(current.prereq, nextPrereq)
       summaryByParam.set(paramIndex, current)
     }
 
@@ -3228,6 +3246,7 @@ function collectLocalAfterCleanupHelpers(sf) {
         ts.forEachChild(node, (child) => visit(child, nextShadowed))
         return
       }
+      collectServerVar(node, serverVars)
       if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
         const stackParamIndex = findCreateCleanupStackParamIndex(node.initializer, paramIndexByName, shadowed)
         if (stackParamIndex !== null) {
@@ -3337,11 +3356,7 @@ function scanInvertedCleanupAfterCalls(files) {
         if (!node || reported) return firstPrereq
         if (node !== fnNode && ts.isFunctionLike(node)) return firstPrereq
 
-        if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
-          if (isServerFactoryCall(node.initializer)) {
-            serverVars.add(node.name.text)
-          }
-        }
+        collectServerVar(node, serverVars)
 
         if (ts.isCallExpression(node)) {
           const callee = unwrapParens(node.expression)
@@ -3405,7 +3420,7 @@ function scanInvertedCleanupAfterCalls(files) {
           const elsePrereq = node.elseStatement ? scanNode(node.elseStatement, condPrereq) : condPrereq
           const thenReachesAfter = !statementAlwaysExits(node.thenStatement)
           const elseReachesAfter = !node.elseStatement || !statementAlwaysExits(node.elseStatement)
-          if (thenReachesAfter && elseReachesAfter) return thenPrereq || elsePrereq
+          if (thenReachesAfter && elseReachesAfter) return pickHigherPriorityPrereq(thenPrereq, elsePrereq)
           if (thenReachesAfter) return thenPrereq
           if (elseReachesAfter) return elsePrereq
           return firstPrereq
@@ -3415,7 +3430,7 @@ function scanInvertedCleanupAfterCalls(files) {
           const condPrereq = scanNode(node.condition, firstPrereq)
           const truePrereq = scanNode(node.whenTrue, condPrereq)
           const falsePrereq = scanNode(node.whenFalse, condPrereq)
-          return truePrereq || falsePrereq
+          return pickHigherPriorityPrereq(truePrereq, falsePrereq)
         }
 
         if (ts.isSwitchStatement(node)) {
@@ -3423,7 +3438,7 @@ function scanInvertedCleanupAfterCalls(files) {
           let mergedPrereq = null
           let fallthroughPrereq = null
           for (const clause of node.caseBlock.clauses) {
-            let clausePrereq = fallthroughPrereq || exprPrereq
+            let clausePrereq = pickHigherPriorityPrereq(fallthroughPrereq, exprPrereq)
             for (const stmt of clause.statements) {
               clausePrereq = scanNode(stmt, clausePrereq)
             }
@@ -3432,11 +3447,11 @@ function scanInvertedCleanupAfterCalls(files) {
             } else {
               fallthroughPrereq = null
               if (!statementAlwaysExits(clause.statements[clause.statements.length - 1])) {
-                mergedPrereq = mergedPrereq || clausePrereq
+                mergedPrereq = pickHigherPriorityPrereq(mergedPrereq, clausePrereq)
               }
             }
           }
-          return mergedPrereq || fallthroughPrereq || exprPrereq
+          return pickHigherPriorityPrereq(pickHigherPriorityPrereq(mergedPrereq, fallthroughPrereq), exprPrereq)
         }
 
         let currentPrereq = firstPrereq
@@ -3692,10 +3707,26 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
       file: CLEANUP_ORDER_INVERTED_TEST_FILE,
       text: "function startGatewayHelper(t) {\n  t.after(() => gateway.close())\n}\nfunction startClientHelper(t) {\n  t.after(() => client.stop())\n}\ntest('two helpers server close before client stop', async (t) => {\n  startGatewayHelper(t)\n  startClientHelper(t)\n})\n",
     },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "test('if/else server-close branch does not shadow temp-dir branch before serverB.close', async (t) => {\n  if (flag) {\n    t.after(() => serverA.close())\n  } else {\n    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n  }\n  t.after(() => serverB.close())\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "test('ternary server-close branch does not shadow temp-dir branch before serverB.close', async (t) => {\n  flag ? t.after(() => serverA.close()) : t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n  t.after(() => serverB.close())\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "test('switch server-close branch does not shadow temp-dir branch before serverB.close', async (t) => {\n  switch (mode) {\n    case 'a':\n      t.after(() => serverA.close())\n      break\n    default:\n      t.after(() => fs.rmSync(dir, { recursive: true, force: true }))\n      break\n  }\n  t.after(() => serverB.close())\n})\n",
+    },
+    {
+      file: CLEANUP_ORDER_INVERTED_TEST_FILE,
+      text: "async function bootGateway(t) {\n  const gw = await startGateway()\n  t.after(() => gw.close())\n  return gw\n}\ntest('helper serverVar gw.close before client.stop', async (t) => {\n  await bootGateway(t)\n  t.after(() => client.stop())\n})\n",
+    },
   ])
   assert.equal(
     invertedCleanupSamples.length,
-    16,
+    20,
     'expected scanner to catch inline/helper temp-dir, server-close, and env-restore inversions before resource/effect teardown: ' + JSON.stringify(invertedCleanupSamples),
   )
   assert.ok(
@@ -3755,6 +3786,10 @@ test('⑰ test robustness: short real deadlines, narrow close budgets, and ungua
       {
         file: CLEANUP_ORDER_OK_TEST_FILE,
         text: "function startNode(t, gw) {\n  t.after(() => {\n    node.stop()\n    fs.rmSync(home, { recursive: true, force: true })\n  })\n}\ntest('two sibling node helpers', async (t) => {\n  startNode(t, gw)\n  startNode(t, gw)\n})\n",
+      },
+      {
+        file: CLEANUP_ORDER_OK_TEST_FILE,
+        text: "async function bootGateway(t) {\n  const gw = await startGateway()\n  t.after(() => gw.close())\n  return gw\n}\ntest('two independent serverVar gateway helpers', async (t) => {\n  await bootGateway(t)\n  await bootGateway(t)\n})\n",
       },
     ]),
     [],

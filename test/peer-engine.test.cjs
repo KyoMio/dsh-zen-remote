@@ -4070,13 +4070,14 @@ function netsWithoutLocal() {
 }
 
 test('500ms addressWatch survives transient networkInterfaces ERR_SYSTEM_ERROR without abandoning ws', async (t) => {
+  const cleanup = createCleanupStack(t)
   const uncaught = []
   const onUncaught = (err) => { uncaught.push(err) }
-  let gateway
-  let node
   process.on('uncaughtException', onUncaught)
+  cleanup.add(() => process.removeListener('uncaughtException', onUncaught))
   try {
-    gateway = await startFakeWsGateway()
+    const gateway = await startFakeWsGateway()
+    cleanup.add(() => gateway.close())
     let mode = 'ok'
     let calls = 0
     let callsInTurn = 0
@@ -4091,7 +4092,7 @@ test('500ms addressWatch survives transient networkInterfaces ERR_SYSTEM_ERROR w
       return netsWithLocal()
     }
     gateway.welcome = authorizedWelcome({ continuityId: CONTINUITY_ID })
-    node = await startBareNode(t, gateway, { networkInterfaces: readNets })
+    const node = await startBareNode(cleanup, gateway, { networkInterfaces: readNets })
     await waitFor(() => node.engine.status().gatewayState === 'authorized', 'authorized')
     maxCallsInTurn = 0
 
@@ -4120,24 +4121,20 @@ test('500ms addressWatch survives transient networkInterfaces ERR_SYSTEM_ERROR w
     assert.equal(node.engine.status().gatewayState, 'authorized')
     assert.deepEqual(uncaught, [])
   } finally {
-    try {
-      node?.engine.stop()
-      if (gateway !== undefined) await gateway.close()
-    } finally {
-      process.removeListener('uncaughtException', onUncaught)
-    }
+    await cleanup.run()
   }
   assert.deepEqual(uncaught, [])
 })
 
 test('challenge/welcome transient networkInterfaces failure still authorizes, mounts addressWatch, and initializes lan key cleanly', async (t) => {
+  const cleanup = createCleanupStack(t)
   const uncaught = []
   const onUncaught = (err) => { uncaught.push(err) }
-  let gateway
-  let node
   process.on('uncaughtException', onUncaught)
+  cleanup.add(() => process.removeListener('uncaughtException', onUncaught))
   try {
-    gateway = await startFakeWsGateway({ challenge: true })
+    const gateway = await startFakeWsGateway({ challenge: true })
+    cleanup.add(() => gateway.close())
     let mode = 'fail'
     let calls = 0
     let callsInTurn = 0
@@ -4152,7 +4149,7 @@ test('challenge/welcome transient networkInterfaces failure still authorizes, mo
       return netsWithLocal()
     }
     gateway.welcome = authorizedWelcome({ continuityId: CONTINUITY_ID })
-    node = await startBareNode(t, gateway, { networkInterfaces: readNets })
+    const node = await startBareNode(cleanup, gateway, { networkInterfaces: readNets })
     await waitFor(() => node.engine.status().gatewayState === 'authorized', 'authorized despite failing reads')
     const authMessages = gateway.clientMessages.filter((message) => message.type === 'auth')
     assert.equal(authMessages.length, 1, 'challenge/auth handshake completed before welcome')
@@ -4189,22 +4186,17 @@ test('challenge/welcome transient networkInterfaces failure still authorizes, mo
     assert.equal(node.engine.status().gatewayState, 'authorized')
     assert.deepEqual(uncaught, [])
   } finally {
-    try {
-      node?.engine.stop()
-      if (gateway !== undefined) await gateway.close()
-    } finally {
-      process.removeListener('uncaughtException', onUncaught)
-    }
+    await cleanup.run()
   }
   assert.deepEqual(uncaught, [])
 })
 
 test('welcome with two peers reads networkInterfaces once when healthy and under forceRelay', async (t) => {
+  const cleanup = createCleanupStack(t)
   const uncaught = []
   const onUncaught = (err) => { uncaught.push(err) }
-  let gateway
-  let node
   process.on('uncaughtException', onUncaught)
+  cleanup.add(() => process.removeListener('uncaughtException', onUncaught))
   try {
     let calls = 0
     let callsAtAuth = 0
@@ -4212,7 +4204,8 @@ test('welcome with two peers reads networkInterfaces once when healthy and under
       calls += 1
       return netsWithLocal()
     }
-    gateway = await startFakeWsGateway({ challenge: true, onAuth: () => { callsAtAuth = calls } })
+    const gateway = await startFakeWsGateway({ challenge: true, onAuth: () => { callsAtAuth = calls } })
+    cleanup.add(() => gateway.close())
     const peerA = generatePeerIdentity()
     const peerB = generatePeerIdentity()
     const peers = [
@@ -4220,7 +4213,7 @@ test('welcome with two peers reads networkInterfaces once when healthy and under
       { nodeId: peerB.nodeId, publicKeyHex: peerB.publicKeyHex, name: 'peer-b', lanEndpoints: [], reflexiveEndpoint: null, connSeq: 1 },
     ]
     gateway.welcome = authorizedWelcome({ peers })
-    node = await startBareNode(t, gateway, { networkInterfaces: readNets, relayPool: fakePool() })
+    const node = await startBareNode(cleanup, gateway, { networkInterfaces: readNets, relayPool: fakePool() })
     await waitFor(
       () => node.engine.status().gatewayState === 'authorized' && node.engine.status().peers.length === 2,
       'authorized with two peers',
@@ -4234,22 +4227,17 @@ test('welcome with two peers reads networkInterfaces once when healthy and under
     assert.equal(calls - callsBeforeForceRelay, 1, 'forceRelay welcome with two peers also reads networkInterfaces once')
     assert.deepEqual(uncaught, [])
   } finally {
-    try {
-      node?.engine.stop()
-      if (gateway !== undefined) await gateway.close()
-    } finally {
-      process.removeListener('uncaughtException', onUncaught)
-    }
+    await cleanup.run()
   }
   assert.deepEqual(uncaught, [])
 })
 
 test('welcome with two peers reads networkInterfaces once when the first read fails', async (t) => {
+  const cleanup = createCleanupStack(t)
   const uncaught = []
   const onUncaught = (err) => { uncaught.push(err) }
-  let gateway
-  let node
   process.on('uncaughtException', onUncaught)
+  cleanup.add(() => process.removeListener('uncaughtException', onUncaught))
   try {
     let calls = 0
     let callsAtAuth = 0
@@ -4257,7 +4245,8 @@ test('welcome with two peers reads networkInterfaces once when the first read fa
       calls += 1
       throw transientSystemError()
     }
-    gateway = await startFakeWsGateway({ challenge: true, onAuth: () => { callsAtAuth = calls } })
+    const gateway = await startFakeWsGateway({ challenge: true, onAuth: () => { callsAtAuth = calls } })
+    cleanup.add(() => gateway.close())
     const peerA = generatePeerIdentity()
     const peerB = generatePeerIdentity()
     gateway.welcome = authorizedWelcome({
@@ -4266,7 +4255,7 @@ test('welcome with two peers reads networkInterfaces once when the first read fa
         { nodeId: peerB.nodeId, publicKeyHex: peerB.publicKeyHex, name: 'peer-b', lanEndpoints: [], reflexiveEndpoint: null, connSeq: 1 },
       ],
     })
-    node = await startBareNode(t, gateway, { networkInterfaces: readNets, relayPool: fakePool() })
+    const node = await startBareNode(cleanup, gateway, { networkInterfaces: readNets, relayPool: fakePool() })
     await waitFor(
       () => node.engine.status().gatewayState === 'authorized' && node.engine.status().peers.length === 2,
       'authorized with two peers despite failing reads',
@@ -4282,12 +4271,7 @@ test('welcome with two peers reads networkInterfaces once when the first read fa
     )
     assert.deepEqual(uncaught, [])
   } finally {
-    try {
-      node?.engine.stop()
-      if (gateway !== undefined) await gateway.close()
-    } finally {
-      process.removeListener('uncaughtException', onUncaught)
-    }
+    await cleanup.run()
   }
   assert.deepEqual(uncaught, [])
 })
@@ -5095,13 +5079,15 @@ test('onDirectLost: triggers immediate forced STUN probe without waiting for pat
 
 test('stunKeepFreshMs: invalid NaN/0/negative/Infinity values fall back to the 60s default cadence', async (t) => {
   for (const invalid of [NaN, 0, -100, Infinity]) {
-    const gateway = await startFakeWsGateway()
-    const listener = await startProbeListener()
-    let node = null
+    const cleanup = createCleanupStack(t)
     try {
+      const gateway = await startFakeWsGateway()
+      cleanup.add(() => gateway.close())
+      const listener = await startProbeListener()
+      cleanup.add(() => listener.close())
       const clock = manualClock()
       gateway.welcome = authorizedWelcome({ stun: { primaryPort: listener.port, altPort: null } })
-      node = await startBareNode(t, gateway, {
+      const node = await startBareNode(cleanup, gateway, {
         clock,
         pathReportMs: 15_000,
         stunKeepFreshMs: invalid,
@@ -5132,9 +5118,7 @@ test('stunKeepFreshMs: invalid NaN/0/negative/Infinity values fall back to the 6
         `stunKeepFreshMs=${String(invalid)} keep-fresh settled`,
       )
     } finally {
-      if (node !== null) node.engine.stop()
-      await listener.close()
-      await gateway.close()
+      await cleanup.run()
     }
   }
 })

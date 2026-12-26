@@ -929,7 +929,7 @@ describe('peer-client-e2e (cross-package PeerEngine + RelayPool + gateway-server
     assert.equal(readPeerRevokedNotice(B.stateFile)?.deviceName, 'adm-b');
 
     const keyNet = await createNetwork(gw, { mode: 'key' });
-    const C = await startNode(t, gw, { name: 'bad-key' });
+    const C = await startNode(cleanup, gw, { name: 'bad-key' });
     await C.engine.joinNetwork(inviteUri(gw, keyNet.id, 'wrong-key'));
     await waitFor(() => C.engine.status().gatewayState === 'revoked', 'C denied');
     assert.equal(C.engine.status().revokedNotice, null);
