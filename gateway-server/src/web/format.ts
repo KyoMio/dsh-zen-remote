@@ -19,13 +19,67 @@ export interface NetworkSettingsDraft {
   admissionMode: NetworkSettingsValues['admissionMode'];
 }
 
+export type NetworkNameError = 'empty' | 'tooLong';
+export type NetworkMaxPeersError = 'invalid' | 'belowMin' | 'aboveCap';
+export type NetworkDirectRttError = 'empty' | 'invalid' | 'outOfRange';
+
+export interface NetworkSettingsValidation {
+  valid: boolean;
+  maxPeersCap: number;
+  name: NetworkNameError | null;
+  maxPeers: NetworkMaxPeersError | null;
+  peerDirectMaxRttMs: NetworkDirectRttError | null;
+}
+
+export function validateNetworkSettingsDraft(
+  name: string,
+  peers: string,
+  rtt: string,
+  peerCap: number,
+): NetworkSettingsValidation {
+  const maxPeersCap = Math.min(64, peerCap);
+  const trimmedName = name.trim();
+  const nameError: NetworkNameError | null =
+    trimmedName.length === 0 ? 'empty' : trimmedName.length > 32 ? 'tooLong' : null;
+
+  const trimmedPeers = peers.trim();
+  const count = Number(trimmedPeers);
+  const maxPeersError: NetworkMaxPeersError | null =
+    trimmedPeers === '' || !Number.isInteger(count)
+      ? 'invalid'
+      : count < 2
+        ? 'belowMin'
+        : count > maxPeersCap
+          ? 'aboveCap'
+          : null;
+
+  const trimmedRtt = rtt.trim();
+  const latency = Number(trimmedRtt);
+  const rttError: NetworkDirectRttError | null =
+    trimmedRtt === ''
+      ? 'empty'
+      : !Number.isInteger(latency)
+        ? 'invalid'
+        : latency < 0 || latency > 10000
+          ? 'outOfRange'
+          : null;
+
+  return {
+    valid: nameError === null && maxPeersError === null && rttError === null,
+    maxPeersCap,
+    name: nameError,
+    maxPeers: maxPeersError,
+    peerDirectMaxRttMs: rttError,
+  };
+}
+
 export function buildNetworkSettingsPatch(baseline: NetworkSettingsValues, draft: NetworkSettingsDraft, peerCap: number): Partial<NetworkSettingsValues> | null {
   const patch: Partial<NetworkSettingsValues> = {};
   const name = draft.name.trim();
   const peers = Number(draft.maxPeers);
   const rtt = Number(draft.peerDirectMaxRttMs);
   if (name !== baseline.name) patch.name = name;
-  if (peers !== baseline.maxPeers) patch.maxPeers = peers;
+  if (peers !== baseline.maxPeers || draft.maxPeers.trim() === '') patch.maxPeers = peers;
   if (rtt !== baseline.peerDirectMaxRttMs || draft.peerDirectMaxRttMs.trim() === '') patch.peerDirectMaxRttMs = rtt;
   if (draft.admissionMode !== baseline.admissionMode) patch.admissionMode = draft.admissionMode;
   if (!validNetworkSettingsDraft(patch.name ?? baseline.name,
@@ -35,11 +89,7 @@ export function buildNetworkSettingsPatch(baseline: NetworkSettingsValues, draft
 }
 
 export function validNetworkSettingsDraft(name: string, peers: string, rtt: string, peerCap: number): boolean {
-  const count = Number(peers);
-  const latency = Number(rtt);
-  return name.trim().length >= 1 && name.trim().length <= 32
-    && Number.isInteger(count) && count >= 2 && count <= Math.min(64, peerCap)
-    && rtt.trim() !== '' && Number.isInteger(latency) && latency >= 0 && latency <= 10000;
+  return validateNetworkSettingsDraft(name, peers, rtt, peerCap).valid;
 }
 
 /**

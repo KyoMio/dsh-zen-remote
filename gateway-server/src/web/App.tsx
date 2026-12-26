@@ -16,6 +16,12 @@
 // joinUri）。
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
+declare module 'react' {
+  interface HTMLAttributes<T> {
+    popover?: '' | 'auto' | 'manual';
+  }
+}
+
 import { AccountSettingsModal } from './components/AccountSettingsModal';
 import { AdminView } from './components/AdminView';
 import { copyTextToClipboard } from './clipboard';
@@ -154,6 +160,7 @@ export function App() {
   const [bootFailed, setBootFailed] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [toast, setToast] = useState<{ key: LocaleKey; at: number } | null>(null);
+  const toastRef = useRef<HTMLDivElement | null>(null);
 
   const t = useCallback((key: LocaleKey, vars?: TranslateVars) => translate(locale, key, vars), [locale]);
 
@@ -186,9 +193,31 @@ export function App() {
   }, [confirmTarget]);
 
   useEffect(() => {
+    const el = toastRef.current as (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void }) | null;
+    if (el !== null && typeof el.showPopover === 'function' && typeof el.hidePopover === 'function') {
+      if (toast === null) {
+        try {
+          el.hidePopover();
+        } catch {
+          // Already hidden or disconnected
+        }
+      } else {
+        // 先重置再 showPopover，确保吐司永远位于当前已打开的 <dialog> 之上
+        try {
+          el.hidePopover();
+        } catch {
+          // Not currently open
+        }
+        try {
+          el.showPopover();
+        } catch {
+          // Fallback to fixed positioning if Popover API rejects
+        }
+      }
+    }
     if (toast === null) return;
     const timer = setTimeout(() => {
-      setToast((current) => (current !== null && current.at === toast.at ? null : current));
+      setToast((current) => (current === toast ? null : current));
     }, TOAST_TTL_MS);
     return () => clearTimeout(timer);
   }, [toast]);
@@ -696,17 +725,18 @@ export function App() {
   );
 
   const handlePatchNetwork = useCallback(
-    async (networkId: string, patch: NetworkPatchInput): Promise<boolean> => {
+    async (networkId: string, patch: NetworkPatchInput): Promise<LocaleKey | null> => {
       setActionBusy(true);
       try {
         store.updateNetwork(await client.patchNetwork(networkId, patch));
         showToast('toast.saved');
         void refreshTopology(networkId);
         void refreshNetworks();
-        return true;
+        return null;
       } catch (err) {
-        showToast(authErrorToKey(err));
-        return false;
+        const errorKey = authErrorToKey(err);
+        showToast(errorKey);
+        return errorKey;
       } finally {
         setActionBusy(false);
       }
@@ -715,14 +745,17 @@ export function App() {
   );
 
   const handleRotateInviteKey = useCallback(
-    async (networkId: string, toastKey: LocaleKey = 'toast.inviteReset'): Promise<void> => {
+    async (networkId: string, toastKey: LocaleKey = 'toast.inviteReset'): Promise<LocaleKey | null> => {
       setActionBusy(true);
       try {
         store.updateNetwork(await client.rotateInviteKey(networkId));
         void refreshNetworks();
         showToast(toastKey);
+        return null;
       } catch (err) {
-        showToast(authErrorToKey(err));
+        const errorKey = authErrorToKey(err);
+        showToast(errorKey);
+        return errorKey;
       } finally {
         setActionBusy(false);
       }
@@ -731,7 +764,7 @@ export function App() {
   );
 
   const handleDeleteNetwork = useCallback(
-    async (networkId: string): Promise<void> => {
+    async (networkId: string): Promise<LocaleKey | null> => {
       setActionBusy(true);
       try {
         await client.deleteNetwork(networkId);
@@ -746,8 +779,11 @@ export function App() {
         } catch {
         }
         showToast('toast.networkDeleted');
+        return null;
       } catch (err) {
-        showToast(authErrorToKey(err));
+        const errorKey = authErrorToKey(err);
+        showToast(errorKey);
+        return errorKey;
       } finally {
         setActionBusy(false);
       }
@@ -758,7 +794,7 @@ export function App() {
   /** 创建网络（GC-9 弹窗扩展形态）：第二参透传设备上限与入网方式，未传按
    * 后端默认落库；成功后拉 /auth/me 让建网额度（quota.usedNetworks）即时刷新 */
   const handleCreateNetwork = useCallback(
-    async (name: string, details?: NewNetworkInput): Promise<void> => {
+    async (name: string, details?: NewNetworkInput): Promise<LocaleKey | null> => {
       setActionBusy(true);
       try {
         const created = await client.createNetwork({
@@ -772,8 +808,11 @@ export function App() {
         } catch {
         }
         setSelectedNetworkId(created.id);
+        return null;
       } catch (err) {
-        showToast(authErrorToKey(err));
+        const errorKey = authErrorToKey(err);
+        showToast(errorKey);
+        return errorKey;
       } finally {
         setActionBusy(false);
       }
@@ -974,7 +1013,7 @@ export function App() {
           onUi={handleUi}
           busy={actionBusy}
           quota={state.quota}
-          onCreate={(name, details) => void handleCreateNetwork(name, details)}
+          onCreate={(name, details) => handleCreateNetwork(name, details)}
         />
       )}
 
@@ -990,7 +1029,7 @@ export function App() {
         />
       )}
 
-      <div className="toast" role="status" aria-live="polite">
+      <div ref={toastRef} className="toast" popover="manual" role="status" aria-live="polite">
         {toast !== null ? t(toast.key) : ''}
       </div>
     </div>

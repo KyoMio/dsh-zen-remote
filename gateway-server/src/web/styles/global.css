@@ -1706,16 +1706,27 @@ html[data-theme='dark'] dialog.modal::backdrop {
 
 .toast {
   position: fixed;
-  bottom: 24px;
-  left: 50%;
+  inset: auto auto 24px 50%;
+  margin: 0;
   transform: translateX(-50%);
   z-index: 300;
+  width: fit-content;
+  max-width: calc(100vw - 24px);
   padding: 8px 16px;
   background: var(--surface);
   border: 1px solid var(--line-strong);
   border-radius: 6px;
   font-size: 13px;
   color: var(--ink);
+}
+
+.toast[popover] {
+  inset: auto auto 24px 50%;
+  margin: 0;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  overflow: visible;
 }
 
 .toast:empty {

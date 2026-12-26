@@ -183,4 +183,57 @@ describe('Gateway Web A11y: FormField, accessible names, toggle states, and .sr-
       /useEffect\(\(\)\s*=>\s*\{[\s\S]*?if\s*\(dialog === null \|\| !dialog\.open\)\s*return;[\s\S]*?!dialog\.contains\(active\)[\s\S]*?titleRef\.current\?\.focus\(\);[\s\S]*?\},\s*\[children\]\);/,
     );
   });
+
+  test('EditUserModal binds account switch to positive label and reactive active/disabled status', () => {
+    const usersSrc = fs.readFileSync(path.join(WEB_DIR, 'components/AdminUsersGroups.tsx'), 'utf8');
+    assert.match(usersSrc, /id="admin-edit-active-label">\{t\('admin\.accountActive'\)\}<\/span>/);
+    assert.match(usersSrc, /id="admin-edit-active-status"[\s\S]*?\{active \? t\('admin\.activeTag'\) : t\('admin\.disabledTag'\)\}/);
+    assert.match(usersSrc, /aria-labelledby="admin-edit-active-label"/);
+    assert.match(usersSrc, /aria-describedby="admin-edit-active-status"/);
+    assert.doesNotMatch(usersSrc, /user\.active \? t\('admin\.disable'\) : t\('admin\.enable'\)/);
+
+    for (const key of ['admin.accountActive', 'admin.activeTag', 'admin.disabledTag']) {
+      assert.ok(LOCALES.zh[key] && LOCALES.zh[key].trim().length > 0, `missing zh locale key ${key}`);
+      assert.ok(LOCALES.en[key] && LOCALES.en[key].trim().length > 0, `missing en locale key ${key}`);
+    }
+  });
+
+  test('NetworkSettingsModal and NewNetworkModal wire FormField inline errors and persistent FormError', () => {
+    const netSrc = fs.readFileSync(path.join(WEB_DIR, 'components/NetworkView.tsx'), 'utf8');
+    assert.match(netSrc, /<FormField[\s\S]*?id="network-settings-name"[\s\S]*?error=\{nameError\}[\s\S]*?invalid=\{nameError !== undefined\}/);
+    assert.match(netSrc, /<FormField[\s\S]*?id="network-settings-max-peers"[\s\S]*?error=\{maxPeersError\}[\s\S]*?invalid=\{maxPeersError !== undefined\}/);
+    assert.match(netSrc, /<FormField[\s\S]*?id="network-settings-rtt-cap"[\s\S]*?error=\{rttCapError\}[\s\S]*?invalid=\{rttCapError !== undefined\}/);
+    assert.match(netSrc, /<FormField[\s\S]*?id="new-network-name"[\s\S]*?error=\{nameError\}[\s\S]*?invalid=\{nameError !== undefined\}/);
+    assert.match(netSrc, /<FormField[\s\S]*?id="new-network-max-peers"[\s\S]*?error=\{maxPeersError\}[\s\S]*?invalid=\{maxPeersError !== undefined\}/);
+    assert.match(netSrc, /<FormError>\{actionErrorKey !== null \? t\(actionErrorKey\) : null\}<\/FormError>/);
+    assert.match(netSrc, /<FormError>\{submitErrorKey !== null \? t\(submitErrorKey\) : null\}<\/FormError>/);
+    assert.doesNotMatch(netSrc, /error=\{!maxPeersValid \? t\('error\.peerLimitByGroup'\)/);
+
+    for (const key of [
+      'network.errorNameRequired',
+      'network.errorNameTooLong',
+      'network.errorMaxPeersRange',
+      'network.errorMaxPeersAboveCap',
+      'network.errorDirectRttRequired',
+      'network.errorDirectRttRange',
+    ]) {
+      assert.ok(LOCALES.zh[key] && LOCALES.zh[key].trim().length > 0, `missing zh locale key ${key}`);
+      assert.ok(LOCALES.en[key] && LOCALES.en[key].trim().length > 0, `missing en locale key ${key}`);
+    }
+  });
+
+  test('App renders global toast with popover="manual" top-layer sync and global.css resets .toast[popover] defaults', () => {
+    const appSrc = fs.readFileSync(path.join(WEB_DIR, 'App.tsx'), 'utf8');
+    assert.match(appSrc, /<div ref=\{toastRef\} className="toast" popover="manual" role="status" aria-live="polite">/);
+    assert.match(appSrc, /typeof el\.showPopover === 'function' && typeof el\.hidePopover === 'function'/);
+    assert.match(appSrc, /el\.hidePopover\(\);[\s\S]*?el\.showPopover\(\);/);
+
+    const css = fs.readFileSync(path.join(WEB_DIR, 'styles/global.css'), 'utf8');
+    const popoverRule = css.match(/\.toast\[popover\]\s*\{([^}]+)\}/);
+    assert.ok(popoverRule, 'expected .toast[popover] rule in global.css');
+    assert.match(popoverRule[1], /inset:\s*auto auto 24px 50%;/);
+    assert.match(popoverRule[1], /margin:\s*0;/);
+    assert.match(popoverRule[1], /border:\s*1px solid var\(--line-strong\);/);
+    assert.match(popoverRule[1], /background:\s*var\(--surface\);/);
+  });
 });
