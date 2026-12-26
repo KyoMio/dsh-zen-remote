@@ -17,6 +17,7 @@ const assert = require('node:assert/strict')
 const http = require('node:http')
 const zlib = require('node:zlib')
 const { startResetServer } = require('./util.cjs')
+const { createCleanupStack } = require('./helpers/cleanup.cjs')
 const { createRelayClient, relayCredentialsDigest, volatileUpdateTouchesServerName, uploadBudgetMs, PEER_UPLOAD_RECOVERY_MARGIN_MS, RelayError } = require('../lib/relay-client.js')
 const { encodeBinaryEnvelope, BINARY_ENVELOPE_REQUEST_HEADER, BINARY_ENVELOPE_ENCODING } = require('../lib/invoke-binary.js')
 
@@ -137,6 +138,7 @@ function makeClient(port, overrides = {}) {
     infoRefreshMs: overrides.infoRefreshMs ?? 0,
     ...(overrides.clock !== undefined ? { clock: overrides.clock } : {}),
     ...(overrides.computeOwnFingerprints !== undefined ? { computeOwnFingerprints: overrides.computeOwnFingerprints } : {}),
+    ...(overrides.fetchImpl !== undefined ? { fetchImpl: overrides.fetchImpl } : {}),
   })
   return { client, setUrl: (v) => { url = v }, setToken: (v) => { token = v } }
 }
@@ -162,6 +164,57 @@ async function collect(iterable) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const NOT_FOUND_RESPONSE = () => new Response(
+  JSON.stringify({ ok: false, error: { code: 'not-found' } }),
+  { status: 404, headers: { 'content-type': 'application/json' } },
+)
+
+function trackPromise(promise) {
+  const state = { done: false, rejected: false, value: undefined, error: undefined }
+  promise.then(
+    (value) => { state.done = true; state.value = value },
+    (error) => { state.done = true; state.rejected = true; state.error = error },
+  )
+  return state
+}
+
+async function flushMicrotasks(turns = 16) {
+  for (let i = 0; i < turns; i += 1) await Promise.resolve()
+}
+
+async function waitForBounded(predicate, label, maxMicrotasks = 64, maxImmediates = 16) {
+  for (let i = 0; i < maxMicrotasks; i += 1) {
+    if (predicate()) return
+    await Promise.resolve()
+  }
+  for (let i = 0; i < maxImmediates; i += 1) {
+    if (predicate()) return
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  assert.fail(`${label} was not satisfied within bounded microtask/immediate turns`)
+}
+
+async function readStreamBytes(stream) {
+  assert.ok(stream instanceof ReadableStream, 'upload request must carry a ReadableStream body')
+  const reader = stream.getReader()
+  const chunks = []
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    chunks.push(Buffer.from(value))
+  }
+  return Buffer.concat(chunks)
+}
+
+function assertUploadMeta(meta, { sessionId = 'session-a', expectedBody = 'x' } = {}) {
+  assert.equal(meta.pathname, UPLOAD)
+  assert.equal(meta.sessionId, sessionId)
+  assert.equal(meta.method, 'POST')
+  assert.equal(meta.authorization, 'Bearer tok-1')
+  assert.equal(meta.contentType, 'application/octet-stream')
+  assert.equal(meta.bodyText, expectedBody)
+}
 
 test('unpaired: no token, no address — every entry point throws without touching the network', async () => {
   const relay = await startFakeRelay()
@@ -233,32 +286,70 @@ test('handshake: a foreign relayProtocol is incompatible and the state says so',
   } finally { await relay.stop() }
 })
 
-test('T23a-fix: the request timeout only bounds the headers — a pinged stream outlives it', async () => {
-  const relay = await startFakeRelay()
-  relay.scenario.stream = (req, res) => {
-    res.writeHead(200, { 'content-type': 'application/x-ndjson' })
-    res.flushHeaders()
-    let pings = 0
-    const timer = setInterval(() => {
-      pings += 1
-      if (pings > 10) {
-        // 10 × 30ms = 300ms+ of pings — far past the 80ms request timeout.
-        clearInterval(timer)
-        res.end('{"type":"frame","frame":{"n":9}}')
-        return
+test('T23a-fix: the request timeout only bounds the headers — a pinged stream outlives it', async (t) => {
+  const cleanup = createCleanupStack(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  cleanup.add(() => t.mock.timers.reset())
+
+  let streamHits = 0
+  let streamSignal
+  const { client } = makeClient(1, {
+    requestTimeoutMs: 80,
+    fetchImpl: async (url, init) => {
+      const route = new URL(String(url)).pathname
+      if (route === HANDSHAKE) {
+        return new Response(JSON.stringify(HANDSHAKE_OK()[1]), { status: 200, headers: { 'content-type': 'application/json' } })
       }
-      try { res.write('{"type":"ping"}\n') } catch { clearInterval(timer) }
-    }, 30)
-    res.on('close', () => clearInterval(timer))
+      if (route === STREAM) {
+        streamHits += 1
+        streamSignal = init?.signal
+        const stream = new ReadableStream({
+          start(controller) {
+            let timer
+            init?.signal?.addEventListener('abort', () => {
+              if (timer !== undefined) clearTimeout(timer)
+              try { controller.error(new Error('aborted')) } catch {}
+            }, { once: true })
+            let pings = 0
+            const sendNext = () => {
+              if (init?.signal?.aborted) return
+              pings += 1
+              if (pings > 10) {
+                // 10 × 30ms = 300ms+ of pings — far past the 80ms request timeout.
+                controller.enqueue(Buffer.from('{"type":"frame","frame":{"n":9}}'))
+                controller.close()
+                return
+              }
+              controller.enqueue(Buffer.from('{"type":"ping"}\n'))
+              timer = setTimeout(sendNext, 30)
+            }
+            timer = setTimeout(sendNext, 30)
+          },
+        })
+        return new Response(stream, { status: 200, headers: { 'content-type': 'application/x-ndjson' } })
+      }
+      return NOT_FOUND_RESPONSE()
+    },
+  })
+  cleanup.add(() => client.stop())
+
+  await client.connect()
+  const tracked = trackPromise(collect(client.openStream('session', 'follow', {})))
+  await waitForBounded(() => streamSignal !== undefined, 'stream request issued')
+  for (let i = 0; i < 11; i += 1) {
+    t.mock.timers.tick(30)
+    await flushMicrotasks()
+    if (i < 10) {
+      assert.equal(streamSignal.aborted, false, `healthy pinged stream must stay un-aborted after ${(i + 1) * 30}ms`)
+    }
   }
-  try {
-    const { client } = makeClient(relay.port, { requestTimeoutMs: 80 })
-    await client.connect()
-    const { frames, error } = await collect(client.openStream('session', 'follow', {}))
-    assert.equal(error, undefined, `a healthy stream must outlive requestTimeoutMs: ${error}`)
-    assert.deepEqual(frames, [{ n: 9 }])
-    assert.equal(client.state, 'online')
-  } finally { await relay.stop() }
+  await waitForBounded(() => tracked.done, 'pinged stream settles after final frame')
+  assert.equal(tracked.rejected, false)
+  const { frames, error } = tracked.value
+  assert.equal(streamHits, 1)
+  assert.equal(error, undefined, `a healthy stream must outlive requestTimeoutMs: ${error}`)
+  assert.deepEqual(frames, [{ n: 9 }])
+  assert.equal(client.state, 'online')
 })
 
 test('T23a-fix: connect failures that change no state restore the entry state instead of sticking on connecting', async () => {
@@ -286,28 +377,54 @@ test('T23a-fix: connect failures that change no state restore the entry state in
   } finally { await relay.stop() }
 })
 
-test('T23a-fix2: 4xx headers with a never-ending body fail within the request timeout instead of hanging', async () => {
-  const relay = await startFakeRelay()
-  relay.scenario.stream = (req, res) => {
-    // The refusal headers go out, the body never does: with the header clock
-    // disarmed too early this would hang the stream forever.
-    res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' })
-    res.flushHeaders()
-  }
-  try {
-    const { client } = makeClient(relay.port, { requestTimeoutMs: 80 })
-    await client.connect()
-    const settled = await Promise.race([
-      collect(client.openStream('workspace', 'follow', {})).then(
-        ({ frames, error }) => ({ frames, error }),
-        (error) => ({ frames: [], error }),
-      ),
-      sleep(1000).then(() => null),
-    ])
-    assert.notEqual(settled, null, 'the stream must not hang on a bodyless refusal')
-    assert.ok(settled.error instanceof RelayError && settled.error.code === 'offline', `expected offline, got: ${settled.error}`)
-    assert.equal(client.state, 'offline')
-  } finally { await relay.stop() }
+test('T23a-fix2: 4xx headers with a never-ending body fail within the request timeout instead of hanging', async (t) => {
+  const cleanup = createCleanupStack(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  cleanup.add(() => t.mock.timers.reset())
+
+  let streamHits = 0
+  let streamSignal
+  const { client } = makeClient(1, {
+    requestTimeoutMs: 80,
+    fetchImpl: async (url, init) => {
+      const route = new URL(String(url)).pathname
+      if (route === HANDSHAKE) {
+        return new Response(JSON.stringify(HANDSHAKE_OK()[1]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (route === STREAM) {
+        streamHits += 1
+        streamSignal = init?.signal
+        // The refusal headers go out, the body never does: with the header clock
+        // disarmed too early this would hang the stream forever.
+        const stream = new ReadableStream({
+          start(controller) {
+            init?.signal?.addEventListener('abort', () => {
+              controller.error(new Error('aborted'))
+            }, { once: true })
+          },
+        })
+        return new Response(stream, { status: 403, headers: { 'content-type': 'application/json; charset=utf-8' } })
+      }
+      return NOT_FOUND_RESPONSE()
+    },
+  })
+  cleanup.add(() => client.stop())
+
+  await client.connect()
+  const tracked = trackPromise(collect(client.openStream('workspace', 'follow', {})))
+  await waitForBounded(() => streamSignal !== undefined, '403 stream request issued')
+  t.mock.timers.tick(79)
+  await flushMicrotasks()
+  assert.equal(streamSignal.aborted, false, '403 body read must not abort before 80ms')
+  assert.equal(tracked.done, false, '403 stream must not settle before 80ms')
+  t.mock.timers.tick(1)
+  assert.equal(streamSignal.aborted, true, '403 body read must abort at 80ms')
+  await waitForBounded(() => tracked.done, '403 stream settles after 80ms timeout')
+  assert.equal(tracked.rejected, false)
+  assert.equal(streamHits, 1)
+  const settled = tracked.value
+  assert.ok(settled.error instanceof RelayError && settled.error.code === 'offline', `expected offline, got: ${settled.error}`)
+  assert.equal(client.state, 'offline')
 })
 
 test('T23a-fix2: a second connect() while one is in flight joins it — the server sees one handshake', async () => {
@@ -394,41 +511,129 @@ test('invoke: a transport failure lands offline and the next success lifts it ba
   }
 })
 
-test('invoke: a timeout fails the CALL but leaves the connection state alone (T31-fix)', async () => {
+test('invoke: a timeout fails the CALL but leaves the connection state alone (T31-fix)', async (t) => {
   // A slow call is not a dead link: a big inline-image prompt may need
   // minutes on the wire. The timeout error says so, the state stays online,
   // and the reconnect ladder stays disarmed (no retry was scheduled).
-  const relay = await startFakeRelay()
-  relay.scenario.invoke = (req, res) => {
-    setTimeout(() => { if (!res.destroyed) sendJson(res, 200, { ok: true, value: 'late' }) }, 500)
-  }
-  try {
-    const { client } = makeClient(relay.port, { requestTimeoutMs: 80 })
-    await client.connect()
-    assert.equal(client.state, 'online')
-    await assert.rejects(() => client.invoke('session', 'page', {}), (error) => error.code === 'request-timeout')
-    assert.equal(client.state, 'online', 'an invoke timeout never judges the link')
-    assert.equal(client.nextRetryAt, null, 'no reconnect was armed for a slow call')
-    assert.equal(client.lastError, 'request-timeout')
-  } finally { await relay.stop() }
+  const cleanup = createCleanupStack(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  cleanup.add(() => t.mock.timers.reset())
+
+  let invokeHits = 0
+  let invokeSignal
+  const { client } = makeClient(1, {
+    requestTimeoutMs: 80,
+    fetchImpl: async (url, init) => {
+      const route = new URL(String(url)).pathname
+      if (route === HANDSHAKE) {
+        return new Response(JSON.stringify(HANDSHAKE_OK()[1]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (route === INVOKE) {
+        invokeHits += 1
+        invokeSignal = init?.signal
+        return await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            resolve(new Response(JSON.stringify({ ok: true, value: 'late' }), { status: 200, headers: { 'content-type': 'application/json' } }))
+          }, 500)
+          init?.signal?.addEventListener('abort', () => {
+            clearTimeout(timer)
+            reject(new Error('aborted'))
+          }, { once: true })
+        })
+      }
+      return NOT_FOUND_RESPONSE()
+    },
+  })
+  cleanup.add(() => client.stop())
+
+  await client.connect()
+  assert.equal(client.state, 'online')
+  const tracked = trackPromise(client.invoke('session', 'page', {}))
+  await waitForBounded(() => invokeSignal !== undefined, 'invoke request issued')
+  t.mock.timers.tick(79)
+  await flushMicrotasks()
+  assert.equal(invokeSignal.aborted, false, 'invoke must not abort before 80ms')
+  assert.equal(tracked.done, false, 'invoke must not settle before 80ms')
+  t.mock.timers.tick(1)
+  assert.equal(invokeSignal.aborted, true, 'invoke must abort at 80ms')
+  await waitForBounded(() => tracked.done, 'invoke settles after 80ms timeout')
+  assert.equal(invokeHits, 1)
+  assert.equal(tracked.rejected, true)
+  assert.ok(tracked.error instanceof RelayError && tracked.error.code === 'request-timeout', `expected request-timeout, got: ${tracked.error}`)
+  assert.equal(client.state, 'online', 'an invoke timeout never judges the link')
+  assert.equal(client.nextRetryAt, null, 'no reconnect was armed for a slow call')
+  assert.equal(client.lastError, 'request-timeout')
 })
 
-test('invoke: the round-trip budget scales with the body size (T31-fix)', async () => {
-  // Base budget 30 ms; the body carries 2 MiB, buying +4 s. A server that
-  // answers in 120 ms — four times the base budget, far inside the scaled
-  // one — must succeed. It would have timed out under a flat budget.
-  const relay = await startFakeRelay()
-  relay.scenario.invoke = (req, res) => {
-    setTimeout(() => { if (!res.destroyed) sendJson(res, 200, { ok: true, value: 'slow but in budget' }) }, 120)
-  }
-  try {
-    const { client } = makeClient(relay.port, { requestTimeoutMs: 30 })
-    await client.connect()
-    const bigArgs = { request: { sessionId: 'session-a', content: [{ type: 'image', mediaType: 'image/png', data: 'A'.repeat(2 * 1024 * 1024) }] } }
-    const value = await client.invoke('session', 'prompt', bigArgs)
-    assert.equal(value, 'slow but in budget')
-    assert.equal(client.state, 'online')
-  } finally { await relay.stop() }
+test('invoke: the round-trip budget scales with the body size (T31-fix)', async (t) => {
+  // Base budget 30 ms; the body carries 2 MiB, buying +20 s (10 s/MiB -> 20,030 ms).
+  // A server that answers in 120 ms — four times the base budget, far inside
+  // the scaled one — must succeed, while a stalled same-size call must still
+  // abort at the exact scaled bound (20,030 ms).
+  const cleanup = createCleanupStack(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  cleanup.add(() => t.mock.timers.reset())
+
+  let invokeHits = 0
+  let invokeSignal
+  let stallInvoke = false
+  const { client } = makeClient(1, {
+    requestTimeoutMs: 30,
+    fetchImpl: async (url, init) => {
+      const route = new URL(String(url)).pathname
+      if (route === HANDSHAKE) {
+        return new Response(JSON.stringify(HANDSHAKE_OK()[1]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (route === INVOKE) {
+        invokeHits += 1
+        invokeSignal = init?.signal
+        return await new Promise((resolve, reject) => {
+          const timer = stallInvoke
+            ? undefined
+            : setTimeout(() => {
+              resolve(new Response(JSON.stringify({ ok: true, value: 'slow but in budget' }), { status: 200, headers: { 'content-type': 'application/json' } }))
+            }, 120)
+          init?.signal?.addEventListener('abort', () => {
+            if (timer !== undefined) clearTimeout(timer)
+            reject(new Error('aborted'))
+          }, { once: true })
+        })
+      }
+      return NOT_FOUND_RESPONSE()
+    },
+  })
+  cleanup.add(() => client.stop())
+
+  await client.connect()
+  const bigArgs = { request: { sessionId: 'session-a', content: [{ type: 'image', mediaType: 'image/png', data: 'A'.repeat(2 * 1024 * 1024) }] } }
+  const first = trackPromise(client.invoke('session', 'prompt', bigArgs))
+  await waitForBounded(() => invokeSignal !== undefined, 'first 2 MiB invoke issued')
+  t.mock.timers.tick(30)
+  await flushMicrotasks()
+  assert.equal(invokeSignal.aborted, false, '2 MiB invoke must outlive the 30ms base budget')
+  t.mock.timers.tick(90)
+  await waitForBounded(() => first.done, 'first 2 MiB invoke settles at 120ms')
+  assert.equal(first.rejected, false)
+  assert.equal(first.value, 'slow but in budget')
+  assert.equal(client.state, 'online')
+
+  // Reverse verification: same 2 MiB payload with no response must still abort
+  // at 30 + 2 * 10_000 = 20,030 ms (not unbounded / not 900s cap).
+  stallInvoke = true
+  invokeSignal = undefined
+  const stalled = trackPromise(client.invoke('session', 'prompt', bigArgs))
+  await waitForBounded(() => invokeSignal !== undefined, 'stalled 2 MiB invoke issued')
+  t.mock.timers.tick(20_029)
+  await flushMicrotasks()
+  assert.equal(invokeSignal.aborted, false, '2 MiB invoke must not abort before 20,030ms')
+  assert.equal(stalled.done, false, '2 MiB invoke must not settle before 20,030ms')
+  t.mock.timers.tick(1)
+  assert.equal(invokeSignal.aborted, true, '2 MiB invoke must abort at 20,030ms')
+  await waitForBounded(() => stalled.done, 'stalled 2 MiB invoke settles at 20,030ms')
+  assert.equal(invokeHits, 2)
+  assert.equal(stalled.rejected, true)
+  assert.ok(stalled.error instanceof RelayError && stalled.error.code === 'request-timeout', `expected request-timeout, got: ${stalled.error}`)
+  assert.equal(client.state, 'online')
 })
 
 test('invoke: a 413 payload-too-large answers its body code without a state change', async () => {
@@ -606,40 +811,142 @@ test('upload: 413 payload-too-large answers its body code without a state change
   } finally { await relay.stop() }
 })
 
-test('upload: a timeout fails the CALL and leaves the connection state alone (the T31-fix rule)', async () => {
-  const relay = await startFakeRelay()
-  relay.scenario.upload = () => undefined
-  try {
-    const { client } = makeClient(relay.port, { requestTimeoutMs: 80 })
-    await client.connect()
-    assert.equal(client.state, 'online')
-    // A DECLARED size of 0 keeps the base budget (80 ms); an UNDECLARED one
-    // would get the five-minute cap — exactly why the bytes hint exists.
-    await assert.rejects(
-      () => client.upload({ sessionId: 'session-a', body: byteStreamOf(Buffer.from('x')), bytes: 0 }),
-      (error) => error.code === 'request-timeout',
-    )
-    assert.equal(client.state, 'online', 'an upload timeout never judges the link')
-    assert.equal(client.nextRetryAt, null, 'no reconnect was armed for a slow upload')
-    assert.equal(client.lastError, 'request-timeout')
-  } finally { await relay.stop() }
+test('upload: a timeout fails the CALL and leaves the connection state alone (the T31-fix rule)', async (t) => {
+  const cleanup = createCleanupStack(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  cleanup.add(() => t.mock.timers.reset())
+
+  const seenUploads = []
+  let uploadSignal
+  const { client } = makeClient(1, {
+    requestTimeoutMs: 80,
+    fetchImpl: async (url, init) => {
+      const parsed = new URL(String(url))
+      const route = parsed.pathname
+      if (route === HANDSHAKE) {
+        return new Response(JSON.stringify(HANDSHAKE_OK()[1]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (route === UPLOAD) {
+        const bodyText = (await readStreamBytes(init?.body)).toString('utf8')
+        seenUploads.push({
+          pathname: route,
+          sessionId: parsed.searchParams.get('sessionId'),
+          method: init?.method,
+          authorization: init?.headers?.authorization,
+          contentType: init?.headers?.['content-type'],
+          bodyText,
+        })
+        return await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true })
+          uploadSignal = init?.signal
+        })
+      }
+      return NOT_FOUND_RESPONSE()
+    },
+  })
+  cleanup.add(() => client.stop())
+
+  await client.connect()
+  assert.equal(client.state, 'online')
+  // A DECLARED size of 0 keeps the base budget (80 ms); an UNDECLARED one
+  // would get the five-minute cap — exactly why the bytes hint exists.
+  const tracked = trackPromise(client.upload({ sessionId: 'session-a', body: byteStreamOf(Buffer.from('x')), bytes: 0 }))
+  await waitForBounded(() => uploadSignal !== undefined, 'upload request issued')
+  t.mock.timers.tick(79)
+  await flushMicrotasks()
+  assert.equal(uploadSignal.aborted, false, 'upload must not abort before 80ms')
+  assert.equal(tracked.done, false, 'upload must not settle before 80ms')
+  t.mock.timers.tick(1)
+  assert.equal(uploadSignal.aborted, true, 'upload must abort at 80ms')
+  await waitForBounded(() => tracked.done, 'upload settles after 80ms timeout')
+  assert.equal(seenUploads.length, 1)
+  assertUploadMeta(seenUploads[0])
+  assert.equal(tracked.rejected, true)
+  assert.ok(tracked.error instanceof RelayError && tracked.error.code === 'request-timeout', `expected request-timeout, got: ${tracked.error}`)
+  assert.equal(client.state, 'online', 'an upload timeout never judges the link')
+  assert.equal(client.nextRetryAt, null, 'no reconnect was armed for a slow upload')
+  assert.equal(client.lastError, 'request-timeout')
 })
 
-test('upload: the budget scales with the declared size (the T31-fix rule)', async () => {
-  // Base budget 30 ms; a declared 2 MiB buys +4 s. A server that answers in
-  // 120 ms — four times the base budget, far inside the scaled one — must
-  // succeed; it would have timed out under a flat budget.
-  const relay = await startFakeRelay()
-  relay.scenario.upload = (req, res) => {
-    setTimeout(() => { if (!res.destroyed) sendJson(res, 200, RECEIPT_ENVELOPE) }, 120)
-  }
-  try {
-    const { client } = makeClient(relay.port, { requestTimeoutMs: 30 })
-    await client.connect()
-    const result = await client.upload({ sessionId: 'session-a', body: byteStreamOf(Buffer.from('x')), bytes: 2 * 1024 * 1024 })
-    assert.equal(result.status, 200)
-    assert.equal(client.state, 'online')
-  } finally { await relay.stop() }
+test('upload: the budget scales with the declared size (the T31-fix rule)', async (t) => {
+  // Base budget 30 ms; a declared 2 MiB buys +20 s (10 s/MiB -> 20,030 ms).
+  // A server that answers in 120 ms — four times the base budget, far inside
+  // the scaled one — must succeed, while a stalled same-size upload must still
+  // abort at the exact scaled bound (20,030 ms).
+  const cleanup = createCleanupStack(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  cleanup.add(() => t.mock.timers.reset())
+
+  const seenUploads = []
+  let uploadSignal
+  let stallUpload = false
+  const { client } = makeClient(1, {
+    requestTimeoutMs: 30,
+    fetchImpl: async (url, init) => {
+      const parsed = new URL(String(url))
+      const route = parsed.pathname
+      if (route === HANDSHAKE) {
+        return new Response(JSON.stringify(HANDSHAKE_OK()[1]), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      if (route === UPLOAD) {
+        const bodyText = (await readStreamBytes(init?.body)).toString('utf8')
+        seenUploads.push({
+          pathname: route,
+          sessionId: parsed.searchParams.get('sessionId'),
+          method: init?.method,
+          authorization: init?.headers?.authorization,
+          contentType: init?.headers?.['content-type'],
+          bodyText,
+        })
+        return await new Promise((resolve, reject) => {
+          const timer = stallUpload
+            ? undefined
+            : setTimeout(() => {
+              resolve(new Response(JSON.stringify(RECEIPT_ENVELOPE), { status: 200, headers: { 'content-type': 'application/json' } }))
+            }, 120)
+          init?.signal?.addEventListener('abort', () => {
+            if (timer !== undefined) clearTimeout(timer)
+            reject(new Error('aborted'))
+          }, { once: true })
+          uploadSignal = init?.signal
+        })
+      }
+      return NOT_FOUND_RESPONSE()
+    },
+  })
+  cleanup.add(() => client.stop())
+
+  await client.connect()
+  const first = trackPromise(client.upload({ sessionId: 'session-a', body: byteStreamOf(Buffer.from('x')), bytes: 2 * 1024 * 1024 }))
+  await waitForBounded(() => uploadSignal !== undefined, 'first 2 MiB upload issued')
+  t.mock.timers.tick(30)
+  await flushMicrotasks()
+  assert.equal(uploadSignal.aborted, false, '2 MiB upload must outlive the 30ms base budget')
+  t.mock.timers.tick(90)
+  await waitForBounded(() => first.done, 'first 2 MiB upload settles at 120ms')
+  assert.equal(first.rejected, false)
+  assert.equal(first.value.status, 200)
+  assert.equal(client.state, 'online')
+
+  // Reverse verification: same declared 2 MiB with no response must still abort
+  // at 30 + 2 * 10_000 = 20,030 ms (not unbounded / not 900s cap).
+  stallUpload = true
+  uploadSignal = undefined
+  const stalled = trackPromise(client.upload({ sessionId: 'session-a', body: byteStreamOf(Buffer.from('x')), bytes: 2 * 1024 * 1024 }))
+  await waitForBounded(() => uploadSignal !== undefined, 'stalled 2 MiB upload issued')
+  t.mock.timers.tick(20_029)
+  await flushMicrotasks()
+  assert.equal(uploadSignal.aborted, false, '2 MiB upload must not abort before 20,030ms')
+  assert.equal(stalled.done, false, '2 MiB upload must not settle before 20,030ms')
+  t.mock.timers.tick(1)
+  assert.equal(uploadSignal.aborted, true, '2 MiB upload must abort at 20,030ms')
+  await waitForBounded(() => stalled.done, 'stalled 2 MiB upload settles at 20,030ms')
+  assert.equal(seenUploads.length, 2)
+  assertUploadMeta(seenUploads[0])
+  assertUploadMeta(seenUploads[1])
+  assert.equal(stalled.rejected, true)
+  assert.ok(stalled.error instanceof RelayError && stalled.error.code === 'request-timeout', `expected request-timeout, got: ${stalled.error}`)
+  assert.equal(client.state, 'online')
 })
 
 test('upload: a null body rides as an empty stream', async () => {
@@ -716,30 +1023,80 @@ test('PC-05 contract: uploadBudgetMs adds ONE recovery margin to KNOWN lengths, 
   assert.equal(uploadBudgetMs(15_000, 500 * MIB, PEER_UPLOAD_RECOVERY_MARGIN_MS), 900_000, 'a size budget already at the cap stays there')
 })
 
-test('PC-05: a virtual client\'s known-length upload rides out the recovery window; a plain client still times out at the old budget', async () => {
+test('PC-05: a virtual client\'s known-length upload rides out the recovery window; a plain client still times out at the old budget', async (t) => {
   // Base 80 ms; the server answers after 200 ms — past the plain budget
   // (80 ms at a 0 MiB declaration), inside base + injected margin (380 ms).
   // The margin rides its option seam with a small value so no wall clock
   // waits the production 20 s: the production figure is pinned by the
   // contract test above, the real pool wiring by the peer upload e2e.
-  const relay = await startFakeRelay()
-  relay.scenario.upload = (req, res) => {
-    setTimeout(() => { if (!res.destroyed) sendJson(res, 200, RECEIPT_ENVELOPE) }, 200)
+  const cleanup = createCleanupStack(t)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  cleanup.add(() => t.mock.timers.reset())
+
+  const seenUploads = []
+  let currentSignal
+  const fetchImpl = async (url, init) => {
+    const parsed = new URL(String(url))
+    const route = parsed.pathname
+    if (route === HANDSHAKE) {
+      return new Response(JSON.stringify(HANDSHAKE_OK()[1]), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (route === UPLOAD) {
+      const bodyText = (await readStreamBytes(init?.body)).toString('utf8')
+      seenUploads.push({
+        pathname: route,
+        sessionId: parsed.searchParams.get('sessionId'),
+        method: init?.method,
+        authorization: init?.headers?.authorization,
+        contentType: init?.headers?.['content-type'],
+        bodyText,
+      })
+      return await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          resolve(new Response(JSON.stringify(RECEIPT_ENVELOPE), { status: 200, headers: { 'content-type': 'application/json' } }))
+        }, 200)
+        init?.signal?.addEventListener('abort', () => {
+          clearTimeout(timer)
+          reject(new Error('aborted'))
+        }, { once: true })
+        currentSignal = init?.signal
+      })
+    }
+    return NOT_FOUND_RESPONSE()
   }
-  try {
-    const plain = makeClient(relay.port, { requestTimeoutMs: 80 })
-    await plain.client.connect()
-    await assert.rejects(
-      () => plain.client.upload({ sessionId: 'session-a', body: byteStreamOf(Buffer.from('x')), bytes: 0 }),
-      (error) => error.code === 'request-timeout',
-      'the plain client keeps the T51 budget — no margin',
-    )
-    const virtual = makeClient(relay.port, { requestTimeoutMs: 80, uploadRecoveryMarginMs: 300 })
-    await virtual.client.connect()
-    const result = await virtual.client.upload({ sessionId: 'session-a', body: byteStreamOf(Buffer.from('x')), bytes: 0 })
-    assert.equal(result.status, 200, 'the virtual client\'s known-length upload survived the recovery window')
-    assert.equal(virtual.client.state, 'online')
-  } finally { await relay.stop() }
+
+  const plain = makeClient(1, { requestTimeoutMs: 80, fetchImpl })
+  cleanup.add(() => plain.client.stop())
+  await plain.client.connect()
+  const plainTracked = trackPromise(plain.client.upload({ sessionId: 'session-a', body: byteStreamOf(Buffer.from('x')), bytes: 0 }))
+  await waitForBounded(() => currentSignal !== undefined, 'plain upload request issued')
+  t.mock.timers.tick(79)
+  await flushMicrotasks()
+  assert.equal(currentSignal.aborted, false, 'plain upload must not abort before 80ms')
+  assert.equal(plainTracked.done, false, 'plain upload must not settle before 80ms')
+  t.mock.timers.tick(1)
+  assert.equal(currentSignal.aborted, true, 'plain upload must abort at 80ms')
+  await waitForBounded(() => plainTracked.done, 'plain upload settles after 80ms timeout')
+  assert.equal(plainTracked.rejected, true, 'the plain client keeps the T51 budget — no margin')
+  assert.ok(plainTracked.error instanceof RelayError && plainTracked.error.code === 'request-timeout', `expected request-timeout, got: ${plainTracked.error}`)
+
+  currentSignal = undefined
+  const virtual = makeClient(1, { requestTimeoutMs: 80, uploadRecoveryMarginMs: 300, fetchImpl })
+  cleanup.add(() => virtual.client.stop())
+  await virtual.client.connect()
+  const virtualTracked = trackPromise(virtual.client.upload({ sessionId: 'session-a', body: byteStreamOf(Buffer.from('x')), bytes: 0 }))
+  await waitForBounded(() => currentSignal !== undefined, 'virtual upload request issued')
+  t.mock.timers.tick(80)
+  await flushMicrotasks()
+  assert.equal(currentSignal.aborted, false, 'virtual upload must survive past 80ms plain budget')
+  t.mock.timers.tick(120)
+  await waitForBounded(() => virtualTracked.done, 'virtual upload settles at 200ms')
+  assert.equal(virtualTracked.rejected, false)
+  assert.equal(virtualTracked.value.status, 200, 'the virtual client\'s known-length upload survived the recovery window')
+  assert.equal(virtual.client.state, 'online')
+  assert.equal(seenUploads.length, 2)
+  assertUploadMeta(seenUploads[0])
+  assertUploadMeta(seenUploads[1])
 })
 
 test('PC-05: the margin is armed once — a stalled virtual upload fails bounded at base+margin, one fetch, no retry', async () => {
@@ -1817,6 +2174,7 @@ test('T59: the periodic info refresh re-handshakes while online and folds the fr
     assert.equal(client.state, 'online', 'the refresh never leaves online')
 
     // And the ladder keeps re-arming while online.
+    await waitFor(() => clock.pending > 0)
     relay.scenario.handshake = () => [200, { ok: true, relayProtocol: 1, serverId: 'abcd1234', serverName: '再改', dshVersion: '9.9.9-test', fingerprints: {}, deviceName: '再改的设备名' }]
     clock.advance(30_000)
     await waitFor(() => handshakeBodies() === 3)
@@ -1851,10 +2209,10 @@ test('PB-2: the info refresh folds a changed plugins table — a consent flip ne
 
     // A refresh answer WITHOUT the field (a server that stopped speaking it)
     // keeps the stored table — never silently downgraded to nothing.
+    await waitFor(() => clock.pending > 0)
     relay.scenario.handshake = () => [200, { ok: true, relayProtocol: 1, serverId: 'abcd1234', serverName: '假服务器', dshVersion: '9.9.9-test', fingerprints: {} }]
     clock.advance(30_000)
-    await waitFor(() => handshakeBodies() === 3)
-    await sleep(40)
+    await waitFor(() => handshakeBodies() === 3 && clock.pending > 0)
     assert.deepEqual(client.handshakeInfo.plugins, { 'some-panel': { version: '1.0.0', digest: 'digest-a', serverScopeConsent: true } }, 'the stored table survives a field-less refresh')
   } finally { await relay.stop() }
 })
@@ -1885,8 +2243,7 @@ test('PB-2-fix: an UNCHANGED plugins table refreshes silently — no notify, sam
       plugins: { 'some-panel': { serverScopeConsent: false, digest: 'digest-a', version: '1.0.0' } },
     }]
     clock.advance(30_000)
-    await waitFor(() => handshakeBodies() === 2, 3000, 'the unchanged-content refresh still ran')
-    await sleep(40)
+    await waitFor(() => handshakeBodies() === 2 && clock.pending > 0, 3000)
     assert.equal(notifications, 0, 'an unchanged table never wakes a subscriber')
     assert.equal(client.handshakeInfo.plugins, tableBefore, 'the previous object is kept — identity is the nothing-moved proof')
 
@@ -1897,7 +2254,8 @@ test('PB-2-fix: an UNCHANGED plugins table refreshes silently — no notify, sam
       plugins: { 'some-panel': { version: '1.0.0', digest: 'digest-a', serverScopeConsent: true } },
     }]
     clock.advance(30_000)
-    await waitFor(() => notifications === 1, 3000, 'a real table change wakes the subscriber once')
+    await waitFor(() => handshakeBodies() === 3 && clock.pending > 0, 3000)
+    assert.equal(notifications, 1, 'a real table change wakes the subscriber once')
     assert.equal(client.handshakeInfo.plugins['some-panel'].serverScopeConsent, true)
   } finally { await relay.stop() }
 })
@@ -1974,13 +2332,26 @@ test('T59-fix: an info refresh overlapping a push drops the answer\'s deviceName
     const handshakes = () => relay.seen.filter((hit) => hit.url === HANDSHAKE).length
     // The gateway's table now records the pushed name: the next CLEAN
     // refresh confirms it and retires the local authority.
+    await waitFor(() => clock.pending > 0)
     relay.scenario.handshake = () => [200, { ok: true, relayProtocol: 1, serverId: 'abcd1234', serverName: '改名的服务端', dshVersion: '9.9.9-test', fingerprints: {}, deviceName: 'B' }]
     relay.scenario.stream = undefined
     clock.advance(30_000)
     // connect + the overlap refresh + this tick = three handshakes, the
     // re-armed ladder alive behind them.
-    await waitFor(() => handshakes() === 3, 2000)
+    await waitFor(() => handshakes() === 3 && clock.pending > 0, 2000)
     assert.equal(client.handshakeInfo.deviceName, 'B', 'the clean refresh confirms the pushed name')
+
+    // Prove the clean refresh actually retired deviceNameAuthoritative: a
+    // subsequent heartbeat carrying a new deviceName must now take effect.
+    relay.scenario.stream = (req, res) => {
+      res.writeHead(200, { 'content-type': 'application/x-ndjson' })
+      res.write('{"type":"ping","serverName":"改名的服务端","deviceName":"C"}\n')
+      res.end()
+    }
+    const afterClean = client.openStream('session', 'follow', {})
+    await afterClean.next()
+    await waitFor(() => client.handshakeInfo.deviceName === 'C', 2000)
+    assert.equal(client.handshakeInfo.deviceName, 'C', 'heartbeat deviceName takes effect once clean refresh retires local authority')
   } finally { await relay.stop() }
 })
 
@@ -2026,20 +2397,30 @@ test('T59-fix2: a FAILED push with the link still up retries on the refresh cade
   const clock = fakeClock()
   const relay = await startFakeRelay()
   try {
-    const { client } = makeClient(relay.port, { clock, infoRefreshMs: 30_000 })
+    let deviceNameCompleted = 0
+    const fetchImpl = async (url, init) => {
+      const response = await fetch(url, init)
+      if (new URL(String(url)).pathname === DEVICE_NAME) {
+        Promise.resolve().then(() => Promise.resolve()).then(() => {
+          deviceNameCompleted += 1
+        })
+      }
+      return response
+    }
+    const { client } = makeClient(relay.port, { clock, infoRefreshMs: 30_000, fetchImpl })
     await client.connect()
     // The push draws a 500: the name queues, the link stays up, and with no
     // state transition coming the refresh cadence is the only way out.
     relay.scenario.deviceName = () => [500, { ok: false }]
     client.queueDeviceName('B')
     const pushes = () => relay.seen.filter((hit) => hit.url === DEVICE_NAME).length
-    await waitFor(() => pushes() === 1)
+    await waitFor(() => pushes() === 1 && deviceNameCompleted === 1 && clock.pending > 0)
     assert.equal(client.state, 'online')
     assert.equal(client.deviceNameSyncing, true, 'queued after the failure')
 
     // One refresh tick: the queued name retries (still 500).
     clock.advance(30_000)
-    await waitFor(() => pushes() === 2)
+    await waitFor(() => pushes() === 2 && deviceNameCompleted === 2 && clock.pending > 0)
     assert.equal(client.deviceNameSyncing, true, 'still queued after the second refusal')
 
     // The gateway recovers (the admin's problem went away): the next tick
