@@ -263,16 +263,18 @@ export function renderTunnelErrorHtml(opts: {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#f8fafc">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0f172a">
 <title>${opts.status} · ${escapeHtml(opts.titleZh)} / ${escapeHtml(opts.titleEn)}</title>
 <style>
   :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
   body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; background: #0f172a; color: #e2e8f0; }
-  @media (prefers-color-scheme: light) { body { background: #f8fafc; color: #0f172a; } .card { background: #ffffff; border-color: #e2e8f0; } }
   .card { max-width: 460px; width: 100%; border-radius: 12px; border: 1px solid #334155; background: #1e293b; padding: 24px; box-sizing: border-box; }
   .code { font-size: 13px; font-weight: 600; opacity: 0.7; margin: 0 0 8px; }
   h1 { font-size: 18px; margin: 0 0 12px; line-height: 1.4; }
   p { margin: 0 0 10px; line-height: 1.6; font-size: 14px; opacity: 0.9; }
   .detail { margin-top: 14px; font-size: 12px; opacity: 0.7; word-break: break-all; }
+  @media (prefers-color-scheme: light) { body { background: #f8fafc; color: #0f172a; } .card { background: #ffffff; border-color: #e2e8f0; } }
 </style>
 </head>
 <body>
