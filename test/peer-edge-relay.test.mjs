@@ -130,6 +130,28 @@ test('probeEdgePing uses direct HTTP and measures keep-alive second sample', asy
 test('single ping miss does not bypass hysteresis while receiver WS is open, and dial failure clears candidate', async (t) => {
   const identity = testIdentity()
   const edge2Origin = await startMockRelayEdgeServer(t, { generation: 2 })
+  const edge2Port = Number(new URL(edge2Origin).port)
+  let edge2UpgradeRequests = 0
+  const origHttpRequest = http.request
+  t.mock.method(http, 'request', function mockHttpRequest(...args) {
+    const first = args[0]
+    const second = args[1]
+    const opts = typeof first === 'string' || first instanceof URL
+      ? (second && typeof second === 'object' ? second : {})
+      : (first && typeof first === 'object' ? first : {})
+    const parsedUrl = typeof first === 'string'
+      ? new URL(first)
+      : first instanceof URL
+        ? first
+        : null
+    const port = parsedUrl ? Number(parsedUrl.port) : Number(opts.port)
+    const reqPath = parsedUrl ? parsedUrl.pathname : opts.path
+    const upgrade = Object.entries(opts.headers ?? {}).find(([k]) => k.toLowerCase() === 'upgrade')?.[1]
+    if (port === edge2Port && reqPath === '/edge/v1/ws' && String(upgrade ?? '').toLowerCase() === 'websocket') {
+      edge2UpgradeRequests += 1
+    }
+    return origHttpRequest.apply(this, args)
+  })
   const sockets = new Set()
   const server = http.createServer((_req, res) => res.writeHead(404).end())
   server.on('upgrade', (req, socket) => {
@@ -208,6 +230,7 @@ test('single ping miss does not bypass hysteresis while receiver WS is open, and
     )
     await new Promise(setImmediate)
     assert.equal(relay.relayId, 'edge1')
+    assert.equal(edge2UpgradeRequests, 0)
     assert.equal(controls.filter((c) => c.type === 'relay-ticket' && c.relayId === 'edge2').length, 0)
 
     // Rounds 4 & 5: edge2 qualifies (10ms vs 80ms), tries dial -> ticket null -> clears candidate
@@ -225,6 +248,7 @@ test('single ping miss does not bypass hysteresis while receiver WS is open, and
       () => controls.filter((c) => c.type === 'relay-ticket' && c.relayId === 'edge2').length === 1,
       { timeoutMs: 3000, label: 'round 5 edge2 ticket request' },
     )
+    assert.equal(edge2UpgradeRequests, 1)
     assert.equal(controls.filter((c) => c.type === 'relay-ticket' && c.relayId === 'edge2').length, 1)
     // Next round starts streak from 1 again instead of retrying dial immediately on 1 sample
     const beforeRound6 = probeCalls
@@ -235,6 +259,7 @@ test('single ping miss does not bypass hysteresis while receiver WS is open, and
       { timeoutMs: 3000, label: 'round 6 probe completion' },
     )
     await new Promise(setImmediate)
+    assert.equal(edge2UpgradeRequests, 1)
     assert.equal(controls.filter((c) => c.type === 'relay-ticket' && c.relayId === 'edge2').length, 1)
   } finally {
     relay.reset()
